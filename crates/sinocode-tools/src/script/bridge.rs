@@ -95,13 +95,9 @@ impl ScriptTools {
         Self {
             calls: Arc::new(std::sync::Mutex::new(Vec::new())),
             all_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
-            call_index: Arc::new(std::sync::Mutex::new(
-                std::collections::HashMap::new(),
-            )),
+            call_index: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             results: Arc::new(std::sync::Mutex::new(Vec::new())),
-            paging_chains: Arc::new(std::sync::Mutex::new(
-                std::collections::HashMap::new(),
-            )),
+            paging_chains: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             context: None,
         }
     }
@@ -311,7 +307,10 @@ impl ScriptTools {
         // 修法：造一个 `current_tool_name` 为空的 context 副本，
         // 使 `resolve_path` **必定**走严格分支。
         let strict_ctx = (**context).clone();
-        *strict_ctx.current_tool_name.write().unwrap_or_else(|e| e.into_inner()) = None;
+        *strict_ctx
+            .current_tool_name
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
 
         // 复用与 read_file **完全相同**的路径校验
         let full_path = crate::executor::resolve_path(path, &strict_ctx).map_err(|e| {
@@ -361,7 +360,10 @@ impl ScriptTools {
         map.insert("count".into(), Dynamic::from(count));
         map.insert("first".into(), Dynamic::from(first));
         map.insert("last".into(), Dynamic::from(last));
-        map.insert("truncated".into(), Dynamic::from(stats.truncated_lines as i64));
+        map.insert(
+            "truncated".into(),
+            Dynamic::from(stats.truncated_lines as i64),
+        );
         map.insert("stopped_early".into(), Dynamic::from(stats.stopped_early));
         Ok(Dynamic::from(map))
     }
@@ -439,7 +441,7 @@ impl ScriptTools {
                 Err(_) => return Self::lock_err("paging_chains"),
             };
             match chains.get(path) {
-                None => Some(0),          // 尚未开始：登记首页
+                None => Some(0), // 尚未开始：登记首页
                 Some(chain) if chain.is_empty() => Some(0),
                 Some(chain) if chain.len() >= max_pages => None, // 已达页数上限
                 Some(chain) => match chain.last().and_then(|&i| self.result_at(i)) {
@@ -487,8 +489,7 @@ impl ScriptTools {
         // 用「上限的一半」而非全部：拼接时 `push_str` 本身还要分配中间缓冲，
         // 顶到上限会直接失败。宁可少读几页并如实报告 `clipped`，
         // 也不能让脚本整个崩掉。
-        let accumulate_cap =
-            super::engine::ScriptLimits::default().max_string_size / 2;
+        let accumulate_cap = super::engine::ScriptLimits::default().max_string_size / 2;
         let mut text = String::new();
         let mut pages = 0usize;
         let mut all_ready = true;
@@ -617,10 +618,7 @@ impl ScriptTools {
     ///
     /// 改为读 `all_calls`（累计登记数）后，语义与描述一致且跨趟稳定。
     fn count(&self) -> i64 {
-        self.all_calls
-            .lock()
-            .map(|g| g.len() as i64)
-            .unwrap_or(0)
+        self.all_calls.lock().map(|g| g.len() as i64).unwrap_or(0)
     }
 
     /// [`Self::count`] 的宿主侧版本（供测试断言语义）
@@ -667,7 +665,7 @@ fn io_err_reason(e: &std::io::Error) -> &'static str {
 /// # 为什么必须**按行**匹配而不能用 `rfind`/`find` 搜子串
 ///
 /// 审计发现过一个真实缺陷：最初用 `text.find("next_offset=")` 搜全文，
-/// 命中的是**正文**里的那一处 —— 本仓库自己的 `executor.rs` 里就写着
+/// 命中的是**正文**里的那一处 —— 本仓库自己的 `executor/` 里就写着
 /// `next_offset={}`，任何源码/日志都可能含。
 ///
 /// 改成 `rfind` 也**不够**：测试 `read_all_immune_to_paging_markers_in_file_content`
@@ -737,9 +735,7 @@ fn strip_paging_lines(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
         let t = line.trim_start();
-        if t.starts_with("[FILE_READ_META:")
-            || t.starts_with("[PAGING ")
-            || t.starts_with("[提示]")
+        if t.starts_with("[FILE_READ_META:") || t.starts_with("[PAGING ") || t.starts_with("[提示]")
         {
             continue;
         }
@@ -802,9 +798,10 @@ pub fn register_api(engine: &mut Engine, _limits: &ScriptLimits) {
     // 【实测坑】方法名**不能**叫 `call` —— rhai 把它当保留语法关键字，
     // 解析为函数调用并报 "Data type incorrect: string (expecting Fn)"。
     // 故用 `invoke`（语义也更贴切：本工具确实是在宿主侧执行）。
-    engine.register_fn("invoke", |tools: &mut ScriptTools, name: &str, args_json: &str| {
-        tools.record(name, args_json)
-    });
+    engine.register_fn(
+        "invoke",
+        |tools: &mut ScriptTools, name: &str, args_json: &str| tools.record(name, args_json),
+    );
 
     // ── tools.result(i) -> String：读第 i 个结果 ──
     engine.register_fn("result", |tools: &mut ScriptTools, i: i64| tools.result(i));
@@ -816,7 +813,9 @@ pub fn register_api(engine: &mut Engine, _limits: &ScriptLimits) {
     engine.register_fn("count", |tools: &mut ScriptTools| tools.count());
 
     // ── tools.result_count() -> i64：结果数 ──
-    engine.register_fn("result_count", |tools: &mut ScriptTools| tools.result_count());
+    engine.register_fn("result_count", |tools: &mut ScriptTools| {
+        tools.result_count()
+    });
 
     // ── tools.read_all(path, max_pages) -> map：自动分页读完整份文件 ──
     //
@@ -879,30 +878,28 @@ pub fn register_store_api(engine: &mut Engine) {
     );
 
     // ── store.remove(key)：等价于 pi 的 store(key, undefined) ──
-    engine.register_fn("remove", |view: &mut super::store::ScriptStoreView, key: &str| {
-        view.store(key, None)
-    });
+    engine.register_fn(
+        "remove",
+        |view: &mut super::store::ScriptStoreView, key: &str| view.store(key, None),
+    );
 
     // ── store.load(key) -> Dynamic：键不存在时返回 ()（rhai 的 unit）──
     //
     // 返回 `Dynamic` 而非 String：脚本可直接对结果取字段/索引，
     // 无需自己 parse。缺失键返回 unit，脚本可用 `== ()` 判断。
-    engine.register_fn("load", |view: &mut super::store::ScriptStoreView, key: &str| {
-        match view.load(key) {
+    engine.register_fn(
+        "load",
+        |view: &mut super::store::ScriptStoreView, key: &str| match view.load(key) {
             Some(json) => super::store::json_to_dynamic(&json),
             None => Ok(Dynamic::from(())),
-        }
-    });
+        },
+    );
 
     // ── store.keys() -> Array：列出所有键（便于脚本自省）──
     engine.register_fn(
         "keys",
         |view: &mut super::store::ScriptStoreView| -> Result<Dynamic, Box<rhai::EvalAltResult>> {
-            let mut keys: Vec<Dynamic> = view
-                .load_keys()
-                .into_iter()
-                .map(Dynamic::from)
-                .collect();
+            let mut keys: Vec<Dynamic> = view.load_keys().into_iter().map(Dynamic::from).collect();
             keys.sort_by_key(|a| a.to_string());
             Ok(Dynamic::from_array(keys))
         },
@@ -1057,11 +1054,7 @@ pub fn dynamic_to_string(v: &Dynamic) -> String {
 }
 
 /// 在 scope 中注入只读常量
-pub fn set_const<T: Clone + Send + Sync + 'static>(
-    scope: &mut Scope<'_>,
-    name: &str,
-    value: T,
-) {
+pub fn set_const<T: Clone + Send + Sync + 'static>(scope: &mut Scope<'_>, name: &str, value: T) {
     scope.push_constant(name, value);
 }
 

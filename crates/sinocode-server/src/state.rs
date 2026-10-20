@@ -6,7 +6,7 @@
 
 use crate::session_router::SessionEventRouter;
 use crate::types::SseEvent;
-use sinocode_core::{SinoCodeConfig, SessionStore};
+use sinocode_core::{SessionStore, SinoCodeConfig};
 use sinocode_models::router::ModelRouter;
 use sinocode_plugins::runtime::PluginRuntime;
 use sinocode_sandbox::guard::SandboxGuard;
@@ -103,7 +103,7 @@ impl AppState {
         let mut messages = data.messages.clone();
         let mut changed = false;
 
-        // 使用"活跃集合"模式（与 agent.rs/chat.rs 一致），避免累积 HashSet
+        // 使用"活跃集合"模式（与 agent/、chat.rs 一致），避免累积 HashSet
         // 在 tool_call_id 复用时遗漏补占位消息
         let mut active: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut patches: Vec<(usize, sinocode_models::types::ChatMessage)> = Vec::new();

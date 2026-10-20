@@ -88,5 +88,4 @@ impl SubagentManager {
 
         tools
     }
-
 }

@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 结构化压缩事件追踪 (Compaction Event Tracking)
 // =============================================================================
-// 借鉴 jcode `compaction-core/lib.rs` 的 CompactionEvent 和 CompactionStats：
+// CompactionEvent 和 CompactionStats：
 // - 将每次压缩作为结构化事件记录，包含完整的压缩指标
 // - 支持触发原因、耗时、丢弃消息数、压缩后消息数等关键指标
 // - 提供压缩统计快照，用于可观测性和性能分析
@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use tracing::debug;
 
-/// 压缩触发原因（借鉴 jcode `CompactionEvent.trigger`）
+/// 压缩触发原因
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum CompactionTrigger {
@@ -47,7 +47,7 @@ impl std::fmt::Display for CompactionTrigger {
     }
 }
 
-/// 结构化压缩事件（借鉴 jcode `CompactionEvent`）
+/// 结构化压缩事件
 ///
 /// 记录每次压缩的完整指标，用于可观测性和性能分析。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,7 +100,7 @@ impl CompactionEvent {
     }
 }
 
-/// 压缩统计快照（借鉴 jcode `CompactionStats`）
+/// 压缩统计快照
 ///
 /// 提供当前会话的压缩统计概览。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -121,7 +121,7 @@ pub struct CompactionStats {
     pub last_compaction: Option<CompactionEvent>,
 }
 
-/// 压缩事件追踪器（借鉴 jcode `CompactionStats` 聚合）
+/// 压缩事件追踪器（聚合）
 ///
 /// 记录会话级别的压缩历史，提供统计聚合。
 /// 使用 Mutex 保护，线程安全。

@@ -52,7 +52,8 @@ fn uncommitted_writes_do_not_pollute_store() {
     let store = ScriptStore::new();
     let view = view_with(&[]);
 
-    view.store("dirty", Some("\"garbage\"".to_string())).unwrap();
+    view.store("dirty", Some("\"garbage\"".to_string()))
+        .unwrap();
     // 模拟脚本失败：直接丢弃 view，不 commit
     drop(view);
 
@@ -102,13 +103,18 @@ fn none_value_deletes_key() {
 fn key_count_is_capped() {
     let view = view_with(&[]);
     for i in 0..MAX_STORE_KEYS {
-        view.store(&format!("k{}", i), Some("1".to_string())).unwrap();
+        view.store(&format!("k{}", i), Some("1".to_string()))
+            .unwrap();
     }
     // 第 N+1 个必须被拒
     let err = view
         .store("overflow", Some("1".to_string()))
         .expect_err("键数超限必须报错");
-    assert!(format!("{:?}", err).contains("条目数超限"), "实际: {:?}", err);
+    assert!(
+        format!("{:?}", err).contains("条目数超限"),
+        "实际: {:?}",
+        err
+    );
 }
 
 /// 单值大小上限不得被绕过
@@ -116,10 +122,12 @@ fn key_count_is_capped() {
 fn single_value_size_is_capped() {
     let view = view_with(&[]);
     let big = "x".repeat(MAX_STORE_VALUE_BYTES + 1);
-    let err = view
-        .store("big", Some(big))
-        .expect_err("超限值必须报错");
-    assert!(format!("{:?}", err).contains("超过单值上限"), "实际: {:?}", err);
+    let err = view.store("big", Some(big)).expect_err("超限值必须报错");
+    assert!(
+        format!("{:?}", err).contains("超过单值上限"),
+        "实际: {:?}",
+        err
+    );
 }
 
 /// 总量上限：多个合法值累加超限必须被拒
@@ -201,7 +209,10 @@ fn json_friendly_types_round_trip() {
     assert_eq!(json_to_dynamic("-7").unwrap().as_int().unwrap_or(0), -7);
 
     // 浮点
-    assert_eq!(json_to_dynamic("3.5").unwrap().as_float().unwrap_or(-1.0), 3.5);
+    assert_eq!(
+        json_to_dynamic("3.5").unwrap().as_float().unwrap_or(-1.0),
+        3.5
+    );
 
     // 布尔
     assert!(json_to_dynamic("true").unwrap().as_bool().unwrap_or(false));
@@ -214,7 +225,11 @@ fn json_friendly_types_round_trip() {
     );
 
     // 复合类型
-    for text in [r#"[1,2,3]"#, r#"{"a":1,"b":"two"}"#, r#"[1,[2,3],{"k":"v"}]"#] {
+    for text in [
+        r#"[1,2,3]"#,
+        r#"{"a":1,"b":"two"}"#,
+        r#"[1,[2,3],{"k":"v"}]"#,
+    ] {
         let back = json_to_dynamic(text).unwrap_or_else(|e| panic!("{} 应可回读: {:?}", text, e));
         assert!(
             back.is_array() || back.is_map(),
@@ -372,10 +387,7 @@ fn corrupt_file_degrades_to_empty() {
     std::fs::write(&path, b"{ this is not valid json").unwrap();
 
     let s = ScriptStore::with_persistence(path);
-    assert!(
-        s.is_empty(),
-        "损坏文件应降级为空 store，而不是让构造失败"
-    );
+    assert!(s.is_empty(), "损坏文件应降级为空 store，而不是让构造失败");
 }
 
 /// 版本号不匹配时按空处理（不尝试迁移）
@@ -396,8 +408,11 @@ fn on_disk_format_is_readable_json() {
     let path = dir.file("store.json");
     {
         let s = ScriptStore::with_persistence(path.clone());
-        s.commit(HashMap::from([("k".to_string(), Some("\"v\"".to_string()))]))
-            .unwrap();
+        s.commit(HashMap::from([(
+            "k".to_string(),
+            Some("\"v\"".to_string()),
+        )]))
+        .unwrap();
     }
     let text = std::fs::read_to_string(&path).unwrap();
     let v: serde_json::Value = serde_json::from_str(&text).expect("应是合法 JSON");

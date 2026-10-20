@@ -1,11 +1,11 @@
 // =============================================================================
 // SinoCode Core - Agent Runtime（独立运行时架构）
 // =============================================================================
-// 借鉴 jcode `jcode-agent-runtime` 的独立运行时设计：
+// 独立运行时设计：
 // 将 Agent 执行生命周期与工具执行分离，形成独立的运行时抽象层。
 //
 // ⚠️ 模块状态：孤岛模块（island）
-//    - AgentRuntime 类型已完整实现，但尚未接入 agent.rs 的 Agent Loop
+//    - AgentRuntime 类型已完整实现，但尚未接入 agent/ 的 Agent Loop
 //    - 接入前不应在 UI 或文档中宣称支持
 //    - 接入计划：将 AgentRuntime 包装 AgentLoop，提供策略/指标/生命周期管理
 //
@@ -34,7 +34,7 @@ use tracing::{debug, info};
 // 运行时策略
 // =============================================================================
 
-/// 运行时执行策略（借鉴 jcode `RuntimeStrategy`）
+/// 运行时执行策略
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
@@ -65,7 +65,7 @@ impl RuntimeStrategy {
 // 运行时阶段
 // =============================================================================
 
-/// 运行时阶段（借鉴 jcode `RuntimePhase`）
+/// 运行时阶段
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimePhase {
@@ -103,7 +103,7 @@ impl std::fmt::Display for RuntimePhase {
 // 运行时配置
 // =============================================================================
 
-/// 运行时配置（借鉴 jcode `RuntimeConfig`）
+/// 运行时配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeConfig {
     /// 执行策略
@@ -197,7 +197,7 @@ impl Default for RuntimeConfig {
 // 运行时指标
 // =============================================================================
 
-/// 运行时指标（借鉴 jcode `RuntimeMetrics`）
+/// 运行时指标
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeMetrics {
     /// 开始时间
@@ -336,7 +336,7 @@ impl RuntimeMetrics {
 // 运行时事件
 // =============================================================================
 
-/// 运行时事件（借鉴 jcode `RuntimeEvent`）
+/// 运行时事件
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum RuntimeEvent {
@@ -424,7 +424,7 @@ pub type RuntimeEventCallback = Box<dyn Fn(&RuntimeEvent) + Send + Sync>;
 // Agent Runtime
 // =============================================================================
 
-/// Agent Runtime（借鉴 jcode `AgentRuntime`）
+/// Agent Runtime
 ///
 /// 独立运行时抽象，管理 Agent 执行的完整生命周期。
 /// 与 Agent Loop 互补：Runtime 提供高层控制，Loop 提供底层状态机。

@@ -37,7 +37,7 @@ pub(super) fn token_u32(value: Option<&serde_json::Value>, key: &str) -> u32 {
 
 /// 将 Anthropic 的 stop_reason 映射到 OpenAI 统一 finish_reason 格式。
 ///
-/// 下游 `agent.rs` 通过检查 `finish_reason == Some("length")` 触发自动续写、
+/// 下游 `agent/` 通过检查 `finish_reason == Some("length")` 触发自动续写、
 /// `Some("content_filter")` 触发错误处理、`Some("tool_calls")` 路由工具调用。
 /// 若不映射，Anthropic 返回的 `max_tokens`/`tool_use`/`end_turn` 会导致这些逻辑失效。
 pub(super) fn map_anthropic_finish_reason(stop_reason: Option<&str>) -> String {

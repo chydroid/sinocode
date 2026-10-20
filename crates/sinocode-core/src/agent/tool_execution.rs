@@ -5,19 +5,21 @@
 use super::*;
 
 impl AgentLoop {
-
     // =========================================================================
     // 辅助方法
     // =========================================================================
 
-    /// 自动续写被截断的输出（借鉴 jcode `maybe_continue_incomplete_response`）
+    /// 自动续写被截断的输出
     ///
     /// 当模型输出因 max_tokens/length/incomplete/trunc 被截断时，
     /// 追加一条 "继续" 消息让模型补全剩余内容。
-    /// 最多续写 3 次（借鉴 jcode `MAX_INCOMPLETE_CONTINUATION_ATTEMPTS = 3`），避免无限循环。
-    pub(super) async fn auto_continue_output(&mut self, initial_content: String) -> CoreResult<String> {
+    /// 最多续写 3 次，避免无限循环。
+    pub(super) async fn auto_continue_output(
+        &mut self,
+        initial_content: String,
+    ) -> CoreResult<String> {
         let mut content = initial_content;
-        let max_continues = 3; // 借鉴 jcode MAX_INCOMPLETE_CONTINUATION_ATTEMPTS
+        let max_continues = 3; 
 
         // R7-BUG-011 修复：记录循环开始前的 messages 长度作为回滚点。
         // 每次循环 push 两条临时消息（assistant + user continue），推理后立即 pop。
@@ -32,7 +34,7 @@ impl AgentLoop {
             info!("输出被截断（finish_reason 为截断类），自动续写...");
 
             // 追加 assistant 消息（当前已截断的内容）+ user 续写请求
-            // 借鉴 jcode `continuation_prompt_for_stop_reason`：明确指示不要重复已输出内容
+            // 明确指示不要重复已输出内容
             // 续写前清洗空链接伪语法，避免模型在续写时继续模仿复读轨迹
             self.messages
                 .push(ChatMessage::assistant(Self::strip_empty_link_refs(
@@ -46,7 +48,7 @@ impl AgentLoop {
             let model = self.model_name().to_string();
             let messages_snapshot = self.messages.clone();
             let mut request = ChatRequest::new(model, messages_snapshot);
-            // 借鉴 jcode `tool_definitions`：使用锁定的工具快照以保持 prompt cache 命中率
+            // 使用锁定的工具快照以保持 prompt cache 命中率
             let tools_snapshot = self.tool_definitions().await;
             if !tools_snapshot.is_empty() && self.provider.supports_tools() {
                 request = request.with_tools(tools_snapshot);
@@ -105,7 +107,7 @@ impl AgentLoop {
         )
     }
 
-    /// 判断 finish_reason 是否表示响应被截断（借鉴 jcode `should_continue_after_stop_reason`）
+    /// 判断 finish_reason 是否表示响应被截断
     ///
     /// 以下 finish_reason 表示输出未完成，需要续写：
     /// - `length`：达到 max_tokens 限制
@@ -127,7 +129,7 @@ impl AgentLoop {
         }
     }
 
-    /// 检测 Provider 守门停止并返回用户友好提示（借鉴 jcode `provider_guardrail_notice`）
+    /// 检测 Provider 守门停止并返回用户友好提示
     ///
     /// 当模型因安全策略/内容过滤/拒绝等原因停止时，返回用户友好提示。
     /// 返回 Some(notice) 表示检测到守门停止，None 表示正常停止。
@@ -139,7 +141,7 @@ impl AgentLoop {
         let reason = finish_reason.as_deref()?;
         let lower = reason.to_lowercase();
 
-        // 借鉴 jcode `is_guardrail_stop_reason`：守门类停止原因
+        // 守门类停止原因
         let is_guardrail = lower.contains("refusal")
             || lower.contains("content_filter")
             || lower.contains("content filter")
@@ -387,7 +389,7 @@ impl AgentLoop {
         chars[start..].iter().collect::<String>().trim().to_string()
     }
 
-/// 子代理任务的「交付物合同」片段，task 与 run_subagents_parallel
+    /// 子代理任务的「交付物合同」片段，task 与 run_subagents_parallel
     /// 两条派发路径共用（v1.0.412 在并行路径引入，v1.0.413 抽取并复用到 task）。
     /// 作用：会话实证子代理触顶时易只交回探索过程流水账，
     /// 故在任务 prompt 末尾强制最终回复的结构——结论先行、逐条带证据与状态、
@@ -574,61 +576,69 @@ impl AgentLoop {
             let tx_task = self.event_tx.clone();
             let name_task = task_subagent_name.clone();
             let name_task_step = name_task.clone();
-            manager.set_step_callback(Some(Arc::new(move |e: crate::subagent::SubagentStepEvent| {
-                let action = if e.target.is_empty() {
-                    e.tool.clone()
-                } else {
-                    format!("{} {}", e.tool, e.target)
-                };
-                let _ = tx_step_task.try_send(AgentStreamEvent::SubagentStep {
-                    name: name_task_step.clone(),
-                    completed: 0,
-                    total: 1,
-                    action,
-                });
-            }) as SubagentStepCallback));
-            manager.set_progress_callback(Some(Arc::new(move |e: crate::subagent::SubagentProgressEvent| {
-                // 只关心本次这个子代理的完成事件
-                if e.name != name_task {
-                    return;
-                }
-                let detail = if e.success {
-                    let head = e.result.output.trim().lines().next().unwrap_or("").trim();
-                    if head.is_empty() {
-                        format!("完成（{} 次迭代）", e.result.iterations)
+            manager.set_step_callback(Some(
+                Arc::new(move |e: crate::subagent::SubagentStepEvent| {
+                    let action = if e.target.is_empty() {
+                        e.tool.clone()
                     } else {
-                        format!(
-                            "{}（{} 次迭代）",
-                            head.chars().take(120).collect::<String>(),
-                            e.result.iterations
-                        )
-                    }
-                } else {
-                    let raw = e
-                        .result
-                        .error
-                        .as_deref()
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    let reason = if raw.is_empty() {
-                        e.result.output.trim().lines().next().unwrap_or("未知原因").to_string()
-                    } else {
-                        raw
+                        format!("{} {}", e.tool, e.target)
                     };
-                    format!(
-                        "失败：{}",
-                        reason.replace(&e.result.id, "该子代理").chars().take(200).collect::<String>()
-                    )
-                };
-                let _ = tx_task.try_send(AgentStreamEvent::SubagentProgress {
-                    name: name_task.clone(),
-                    completed: 1,
-                    total: 1,
-                    success: e.success,
-                    detail,
-                });
-            }) as SubagentProgressCallback));
+                    let _ = tx_step_task.try_send(AgentStreamEvent::SubagentStep {
+                        name: name_task_step.clone(),
+                        completed: 0,
+                        total: 1,
+                        action,
+                    });
+                }) as SubagentStepCallback,
+            ));
+            manager.set_progress_callback(Some(Arc::new(
+                move |e: crate::subagent::SubagentProgressEvent| {
+                    // 只关心本次这个子代理的完成事件
+                    if e.name != name_task {
+                        return;
+                    }
+                    let detail = if e.success {
+                        let head = e.result.output.trim().lines().next().unwrap_or("").trim();
+                        if head.is_empty() {
+                            format!("完成（{} 次迭代）", e.result.iterations)
+                        } else {
+                            format!(
+                                "{}（{} 次迭代）",
+                                head.chars().take(120).collect::<String>(),
+                                e.result.iterations
+                            )
+                        }
+                    } else {
+                        let raw = e.result.error.as_deref().unwrap_or("").trim().to_string();
+                        let reason = if raw.is_empty() {
+                            e.result
+                                .output
+                                .trim()
+                                .lines()
+                                .next()
+                                .unwrap_or("未知原因")
+                                .to_string()
+                        } else {
+                            raw
+                        };
+                        format!(
+                            "失败：{}",
+                            reason
+                                .replace(&e.result.id, "该子代理")
+                                .chars()
+                                .take(200)
+                                .collect::<String>()
+                        )
+                    };
+                    let _ = tx_task.try_send(AgentStreamEvent::SubagentProgress {
+                        name: name_task.clone(),
+                        completed: 1,
+                        total: 1,
+                        success: e.success,
+                        detail,
+                    });
+                },
+            ) as SubagentProgressCallback));
         }
         let task_outcome = match manager
             .execute_with_router(config, prompt.to_string(), self.router.clone())
@@ -792,15 +802,16 @@ impl AgentLoop {
             Some(m) => max_tasks.saturating_sub(m.active_count().await),
             None => max_tasks,
         };
-        let planned_batches = match Self::plan_subagent_batches(task_count, max_tasks, available_slots) {
-            Ok(b) => b,
-            Err(reason) => {
-                return Err(sinocode_tools::error::ToolError::InvalidArguments {
-                    tool: "run_subagents_parallel".to_string(),
-                    message: reason,
-                })
-            }
-        };
+        let planned_batches =
+            match Self::plan_subagent_batches(task_count, max_tasks, available_slots) {
+                Ok(b) => b,
+                Err(reason) => {
+                    return Err(sinocode_tools::error::ToolError::InvalidArguments {
+                        tool: "run_subagents_parallel".to_string(),
+                        message: reason,
+                    })
+                }
+            };
         if task_count > available_slots {
             info!(
                 "子代理: 请求 {} 个任务、可用槽位 {}，由子代理层自动分 {} 批执行",
@@ -976,100 +987,104 @@ impl AgentLoop {
             // 这是「谁先完成谁先反馈给主流程」在协议约束下的落地方式。
             let prog_tx = self.async_progress_tx.clone();
             let prog_call_id = call_id.to_string();
-            manager.set_progress_callback(Some(Arc::new(move |e: crate::subagent::SubagentProgressEvent| {
-                // v1.0.462：同步更新批次进度登记，让等待窗口内的
-                // read_tool_result(批次 UUID) 能查到 k/N 与已完成子代理的取回 id。
-                sinocode_tools::tool_result_store::mark_batch_child_done(
-                    &prog_call_id,
-                    &e.result.id,
-                    e.success,
-                );
-                let detail = if e.success {
-                    let head = e.result.output.trim().lines().next().unwrap_or("").trim();
-                    if head.is_empty() {
-                        format!("完成（{} 次迭代，{} token）", e.result.iterations, e.result.output_tokens_used)
+            manager.set_progress_callback(Some(Arc::new(
+                move |e: crate::subagent::SubagentProgressEvent| {
+                    // v1.0.462：同步更新批次进度登记，让等待窗口内的
+                    // read_tool_result(批次 UUID) 能查到 k/N 与已完成子代理的取回 id。
+                    sinocode_tools::tool_result_store::mark_batch_child_done(
+                        &prog_call_id,
+                        &e.result.id,
+                        e.success,
+                    );
+                    let detail = if e.success {
+                        let head = e.result.output.trim().lines().next().unwrap_or("").trim();
+                        if head.is_empty() {
+                            format!(
+                                "完成（{} 次迭代，{} token）",
+                                e.result.iterations, e.result.output_tokens_used
+                            )
+                        } else {
+                            // 结论可能很长，前端只展示首行，这里先截 120 字避免事件膨胀
+                            let head = head.chars().take(120).collect::<String>();
+                            format!("{}（{} 次迭代）", head, e.result.iterations)
+                        }
                     } else {
-                        // 结论可能很长，前端只展示首行，这里先截 120 字避免事件膨胀
-                        let head = head.chars().take(120).collect::<String>();
-                        format!("{}（{} 次迭代）", head, e.result.iterations)
-                    }
-                } else {
-                    // v1.0.436 P1：失败必须带**可执行**的原因。前端此前只显示
-                    // 「已中断」，用户既不知道是哪个子代理，也不知道为何失败。
-                    // 这里把 error 全文首段透出（截 200 字），让「限流/超时/取消」
-                    // 这三类根因在 UI 上直接可读。
-                    let raw = e
+                        // v1.0.436 P1：失败必须带**可执行**的原因。前端此前只显示
+                        // 「已中断」，用户既不知道是哪个子代理，也不知道为何失败。
+                        // 这里把 error 全文首段透出（截 200 字），让「限流/超时/取消」
+                        // 这三类根因在 UI 上直接可读。
+                        let raw = e.result.error.as_deref().unwrap_or("").trim().to_string();
+                        let reason = if raw.is_empty() {
+                            e.result
+                                .output
+                                .trim()
+                                .lines()
+                                .next()
+                                .unwrap_or("未知原因")
+                                .to_string()
+                        } else {
+                            raw
+                        };
+                        // 去掉内部 uuid 前缀噪声，让原因更易读
+                        let reason = reason
+                            .replace(&e.result.id, "该子代理")
+                            .chars()
+                            .take(200)
+                            .collect::<String>();
+                        format!("失败：{}", reason)
+                    };
+                    // 结论首行（截 100 字）：让父层「已完成 k/N」的进度里带上
+                    // 可判断价值的信号，而不是只有一句「完成了」。
+                    let head = e
                         .result
-                        .error
-                        .as_deref()
+                        .output
+                        .trim()
+                        .lines()
+                        .next()
                         .unwrap_or("")
                         .trim()
-                        .to_string();
-                    let reason = if raw.is_empty() {
-                        e.result.output.trim().lines().next().unwrap_or("未知原因").to_string()
-                    } else {
-                        raw
-                    };
-                    // 去掉内部 uuid 前缀噪声，让原因更易读
-                    let reason = reason
-                        .replace(&e.result.id, "该子代理")
                         .chars()
-                        .take(200)
+                        .take(100)
                         .collect::<String>();
-                    format!("失败：{}", reason)
-                };
-                // 结论首行（截 100 字）：让父层「已完成 k/N」的进度里带上
-                // 可判断价值的信号，而不是只有一句「完成了」。
-                let head = e
-                    .result
-                    .output
-                    .trim()
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .chars()
-                    .take(100)
-                    .collect::<String>();
-                if let Some(p_tx) = prog_tx.as_ref() {
-                    let _ = p_tx.send(crate::async_tool::AsyncProgressMsg {
-                        call_id: prog_call_id.clone(),
-                        item: crate::async_tool::AsyncProgressItem {
-                            name: e.name.clone(),
-                            success: e.success,
-                            head,
-                        },
+                    if let Some(p_tx) = prog_tx.as_ref() {
+                        let _ = p_tx.send(crate::async_tool::AsyncProgressMsg {
+                            call_id: prog_call_id.clone(),
+                            item: crate::async_tool::AsyncProgressItem {
+                                name: e.name.clone(),
+                                success: e.success,
+                                head,
+                            },
+                        });
+                    }
+                    let _ = tx.try_send(AgentStreamEvent::SubagentProgress {
+                        name: e.name,
+                        completed: e.completed,
+                        total: e.total,
+                        success: e.success,
+                        detail,
                     });
-                }
-                let _ = tx.try_send(AgentStreamEvent::SubagentProgress {
-                    name: e.name,
-                    completed: e.completed,
-                    total: e.total,
-                    success: e.success,
-                    detail,
-                });
-            }) as SubagentProgressCallback));
-            manager.set_step_callback(Some(Arc::new(move |e: crate::subagent::SubagentStepEvent| {
-                let action = if e.target.is_empty() {
-                    e.tool.clone()
-                } else {
-                    format!("{} {}", e.tool, e.target)
-                };
-                let _ = tx_step.try_send(AgentStreamEvent::SubagentStep {
-                    name: e.name,
-                    completed: e.completed_before,
-                    total: total_for_step,
-                    action,
-                });
-            }) as SubagentStepCallback));
+                },
+            ) as SubagentProgressCallback));
+            manager.set_step_callback(Some(
+                Arc::new(move |e: crate::subagent::SubagentStepEvent| {
+                    let action = if e.target.is_empty() {
+                        e.tool.clone()
+                    } else {
+                        format!("{} {}", e.tool, e.target)
+                    };
+                    let _ = tx_step.try_send(AgentStreamEvent::SubagentStep {
+                        name: e.name,
+                        completed: e.completed_before,
+                        total: total_for_step,
+                        action,
+                    });
+                }) as SubagentStepCallback,
+            ));
         }
 
         // v1.0.410：整批前后触发 SubagentStart/Stop 生命周期 hook（Observer）
-        self.notify_lifecycle_hook(
-            HookEvent::SubagentStart,
-            Some("run_subagents_parallel"),
-        )
-        .await;
+        self.notify_lifecycle_hook(HookEvent::SubagentStart, Some("run_subagents_parallel"))
+            .await;
         // ── v1.0.446：整批**不再阻塞主流程** ──────────────────────────────
         //
         // 此前 `await execute_parallel_with_router(...)` 一直等到最慢的那个子代理
@@ -1108,11 +1123,7 @@ impl AgentLoop {
                 description: c.description.chars().take(80).collect(),
             })
             .collect();
-        sinocode_tools::tool_result_store::register_batch(
-            &batch_id,
-            call_id,
-            batch_children,
-        );
+        sinocode_tools::tool_result_store::register_batch(&batch_id, call_id, batch_children);
 
         self.register_async_tool(
             crate::async_tool::AsyncTaskMeta {
@@ -1445,7 +1456,7 @@ impl AgentLoop {
         result
     }
 
-    /// 多工具调用执行（借鉴 Pi lanes：同一轮多个工具并行执行，仍按索引顺序输出结果）
+    /// 多工具调用执行（同一轮多个工具并行执行，仍按索引顺序输出结果）
     ///
     /// 相比原逐个 `await` 的串行循环，本方法把"通过守卫的本轮工具"先收集成一个
     /// 批次：当且仅当该轮**全部都是只读工具**且数量 ≥ 2 时，用 `FuturesUnordered`
@@ -1655,7 +1666,6 @@ impl AgentLoop {
             }
         }
 
-
         // 差距一：执行前记录工具意图（崩溃时据此判断哪些工具中途断掉）。
         // 只读工具可安全重放（Safe），写工具若中断需注入"中断标记"（Never）。
         if let Some(log) = &self.tool_intent_log {
@@ -1680,7 +1690,10 @@ impl AgentLoop {
         let mut results_by_idx: std::collections::HashMap<
             usize,
             (
-                Result<sinocode_tools::types::ToolExecutionResult, sinocode_tools::error::ToolError>,
+                Result<
+                    sinocode_tools::types::ToolExecutionResult,
+                    sinocode_tools::error::ToolError,
+                >,
                 u64,
             ),
         > = std::collections::HashMap::with_capacity(exec_batch.len());

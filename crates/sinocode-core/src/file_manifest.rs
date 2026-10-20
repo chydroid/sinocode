@@ -214,7 +214,11 @@ fn render_list(tag: &str, files: &BTreeSet<String>) -> Option<String> {
         return None;
     }
     let total = files.len();
-    let mut lines: Vec<&str> = files.iter().take(MAX_FILES_PER_LIST).map(String::as_str).collect();
+    let mut lines: Vec<&str> = files
+        .iter()
+        .take(MAX_FILES_PER_LIST)
+        .map(String::as_str)
+        .collect();
     if total > MAX_FILES_PER_LIST {
         lines.push("... [more files omitted from this list]");
     }
@@ -267,7 +271,11 @@ mod tests {
         );
         assert_eq!(
             m.modified.into_iter().collect::<Vec<_>>(),
-            vec!["src/c.rs".to_string(), "src/d.rs".to_string(), "src/e.patch".to_string()]
+            vec![
+                "src/c.rs".to_string(),
+                "src/d.rs".to_string(),
+                "src/e.patch".to_string()
+            ]
         );
     }
 
@@ -280,7 +288,10 @@ mod tests {
         let refs: Vec<&ChatMessage> = msgs.iter().collect();
         let m = extract_from_messages(&refs);
         assert!(m.read.is_empty());
-        assert_eq!(m.modified.into_iter().collect::<Vec<_>>(), vec!["f".to_string()]);
+        assert_eq!(
+            m.modified.into_iter().collect::<Vec<_>>(),
+            vec!["f".to_string()]
+        );
     }
 
     #[test]

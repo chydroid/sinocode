@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 工具冷却注册表 (Tool Cooldown Registry)
 // =============================================================================
-// 借鉴 jcode `tool_cooldown`：
+
 // - 按工具名粒度的短期禁用机制（区别于全局断路器）
 // - 工具连续失败 N 次后，在冷却窗口内禁用该工具
 // - 冷却期过后自动恢复，支持手动强制恢复
@@ -77,7 +77,7 @@ fn ensure_init() {
     }
 }
 
-/// 记录工具执行失败（借鉴 jcode `record_failure`）
+/// 记录工具执行失败
 ///
 /// 连续失败次数达到阈值后，自动进入冷却。
 /// 冷却时长按指数退避（60s → 120s → 240s ...，上限 600s）。
@@ -129,7 +129,7 @@ pub fn record_failure(
     make_snapshot(tool_name, state, now)
 }
 
-/// 记录工具执行成功（借鉴 jcode `record_success`）
+/// 记录工具执行成功
 ///
 /// R9-IMPROVE-028 (AGENT-017): 改进成功重置策略，修复 flapping 检测失效。
 ///
@@ -170,7 +170,7 @@ pub fn record_success(tool_name: &str) {
     }
 }
 
-/// 检查工具是否处于冷却中（借鉴 jcode `is_cooling_down`）
+/// 检查工具是否处于冷却中
 ///
 /// 若冷却已到期，自动清除冷却状态。
 pub fn is_cooling_down(tool_name: &str) -> bool {
@@ -262,7 +262,7 @@ fn make_snapshot(tool_name: &str, state: &ToolCooldownState, now: Instant) -> To
     }
 }
 
-/// 强制解除工具冷却（手动恢复，借鉴 jcode `force_reset`）
+/// 强制解除工具冷却（手动恢复）
 pub fn force_reset(tool_name: &str) {
     ensure_init();
     let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());

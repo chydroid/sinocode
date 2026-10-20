@@ -622,7 +622,7 @@ pub(crate) async fn send_message(
     let session_store = state.session_store.clone();
     let session_id_clone = session_id.clone();
 
-    // ── Slash 命令解析 & 模式/记忆集成（借鉴 MiMo-Code）──
+    // ── Slash 命令解析 & 模式/记忆集成 ──
     // 1. 如果用户输入以 / 开头，解析为 slash command 并构建增强提示词
     // 2. /mode <target> 特殊处理：先切换 ModeStateMachine 状态
     // 3. 非 Build 模式下，在消息前注入模式系统提示段

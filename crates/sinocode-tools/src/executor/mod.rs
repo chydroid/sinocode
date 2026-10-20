@@ -456,7 +456,7 @@ pub struct ToolExecutor {
 
     /// Doom Loop 检测：最近工具调用记录（tool_name, args_hash）
     ///
-    /// 借鉴 MiMo-Code/OpenCode：当相同工具以相同参数重复调用达到阈值时，
+    /// 当相同工具以相同参数重复调用达到阈值时
     /// 判定为 Doom Loop 并拒绝执行，防止 Agent 陷入死循环浪费 token。
     /// 默认保留最近 12 次调用，阈值为 3 次。
     recent_calls: Arc<Mutex<VecDeque<(String, u64)>>>,
@@ -470,11 +470,11 @@ pub struct ToolExecutor {
     /// 使得 `/permissions` 斜杠命令可以在运行时修改规则而无需重建 executor。
     permission_rules: Arc<RwLock<PermissionRules>>,
 
-    /// 写工具的**按文件**串行队列（借鉴 Pi `tools/file-mutation-queue.ts`）
+    /// 写工具的**按文件**串行队列
     ///
     /// v1.0.419 接线。存在理由（此前本模块是死代码）：
     /// `run_subagents_parallel` 会用 `JoinSet` 真正并发跑多个子代理
-    /// （`subagent.rs` `MAX_CONCURRENT_AGENTS = 4`），而**所有子代理共享同一个
+    /// （`subagent/` `MAX_CONCURRENT_AGENTS = 4`），而**所有子代理共享同一个
     /// `Arc<ToolExecutor>`**。`general` 子代理工具集含 `write_file`/`edit_file`，
     /// 且没有 worktree 目录隔离——于是「两个子代理同时改同一个文件」是**今天就
     /// 存在的真实并发写**，而 `parallelizable = false` 只管单轮内的工具循环，
@@ -496,7 +496,7 @@ pub struct ToolExecutor {
 
     /// 只读幂等工具的结果缓存（tool_name:args_hash → result）
     ///
-    /// 借鉴 MiMo-Code 的工具结果缓存：对 read_file/grep/glob 等只读工具
+    /// 工具结果缓存：对 read_file/grep/glob 等只读工具
     /// 按参数哈希缓存结果，避免重复读取同一文件。写操作执行时自动清空。
     /// 使用 `std::sync::Mutex` 因为锁仅持有极短时间（HashMap 查找/插入），不跨 await。
     ///
@@ -803,12 +803,11 @@ fn current_time_millis() -> u64 {
     epoch.elapsed().as_millis() as u64
 }
 
-
 // =============================================================================
 // 子模块组织
 // =============================================================================
 //
-// 拆分自原单文件 executor.rs（约 1.95 万行），按职责分组：
+// 拆分自原单文件（约 1.95 万行），按职责分组：
 //   - impl_*：`impl ToolExecutor` 的方法分组
 //   - 其余：自由函数按工具/职责分组
 // 自由函数原同属 `executor` 命名空间；这里统一 glob 引入以保持相互可见。
@@ -824,10 +823,10 @@ mod misc_tools;
 mod read_file;
 mod run_command;
 mod search_shell;
-mod web;
-mod write_edit;
 #[cfg(test)]
 mod tests;
+mod web;
+mod write_edit;
 
 use args_truncate::*;
 use format_helpers::*;
@@ -841,9 +840,9 @@ use write_edit::*;
 
 // 以下重导出保持原 `crate::executor::*` 公开路径不变。
 pub use args_truncate::{
-    extract_diagnostic_lines, format_tool_suggestion, suggest_tool_names,
-    truncate_output_smart, truncate_output_smart_v2, TruncationResult,
-    TRUNCATE_BODY_BYTES, TRUNCATE_DEFAULT_MAX_BYTES, TRUNCATE_DEFAULT_MAX_LINES,
+    extract_diagnostic_lines, format_tool_suggestion, suggest_tool_names, truncate_output_smart,
+    truncate_output_smart_v2, TruncationResult, TRUNCATE_BODY_BYTES, TRUNCATE_DEFAULT_MAX_BYTES,
+    TRUNCATE_DEFAULT_MAX_LINES,
 };
 pub use list_grep::normalize_todo_write_args;
 pub use misc_tools::fetch_url_for_context;

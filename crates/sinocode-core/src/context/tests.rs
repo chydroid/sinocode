@@ -183,17 +183,17 @@ fn test_system_prompt_requires_list_newline() {
 #[test]
 fn test_system_prompt_requires_all_required_args_before_tool_call() {
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("调用任何工具之前，必须先准备好该工具的全部必要参数"),
+        DEFAULT_SYSTEM_PROMPT.contains("先备齐必备参数再调用"),
         "系统提示词应包含调用工具前必须备齐全部必填参数的硬约束"
     );
-    // v1.0.478：该条作为「调用工具的铁律」之一列入「工具使用」段
+    // v1.0.478：该条作为「工具使用铁律」之一列入「工具使用」段
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("调用工具的铁律"),
-        "系统提示词应把工具调用规则显式标注为「调用工具的铁律」清单"
+        DEFAULT_SYSTEM_PROMPT.contains("工具使用铁律"),
+        "系统提示词应把工具调用规则显式标注为「工具使用铁律」清单"
     );
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("铁律 1｜先备齐必备参数再调用"),
-        "备齐必备参数应是「调用工具的铁律」第 1 条"
+        DEFAULT_SYSTEM_PROMPT.contains("先备齐必备参数再调用"),
+        "备齐必备参数应是「工具使用铁律」的第 1 条"
     );
 }
 
@@ -492,9 +492,7 @@ fn test_compact_extracts_actions() {
     let messages = vec![
         ChatMessage::system("系统指令"),
         ChatMessage::user("帮我读文件"),
-        ChatMessage::assistant(
-            "读取了 src/main.rs，发现入口函数\n修改了 src/lib.rs，添加了新模块",
-        ),
+        ChatMessage::assistant("读取了 src/main.rs，发现入口函数\n修改了 src/lib.rs，添加了新模块"),
         ChatMessage::user("继续"),
         ChatMessage::assistant("好的"),
         ChatMessage::user("再读一个"),
@@ -557,8 +555,7 @@ fn test_extract_assistant_info_chinese() {
 
 #[test]
 fn test_extract_assistant_info_english() {
-    let info =
-        extract_assistant_info("Read the file\n- Modified the config\nDecided to use async");
+    let info = extract_assistant_info("Read the file\n- Modified the config\nDecided to use async");
     assert!(info.actions.iter().any(|a| a.contains("Read")));
     assert!(info.actions.iter().any(|a| a.contains("Modified")));
     assert!(info.decisions.iter().any(|d| d.contains("Decided")));
@@ -682,7 +679,7 @@ fn test_token_budget_threshold_methods() {
 
 #[test]
 fn test_safe_compaction_cutoff_keeps_tool_use_with_tool_result() {
-    // 借鉴 jcode safe_cutoff_keeps_tool_use_with_tool_result
+    
     // 保留段含 tool_result 时，其配对的 tool_use 必须也保留
     let tool_use = ChatMessage::assistant_with_tools(
         "",
@@ -813,7 +810,10 @@ fn test_hard_cap_tool_output_byte_limit_hits_first() {
 
     let body = result.split("\n\n⚠️").next().unwrap();
     let body_lines = body.split('\n').count();
-    assert!(body_lines < TOOL_OUTPUT_HARD_MAX_LINES, "字节限应先于行限触发");
+    assert!(
+        body_lines < TOOL_OUTPUT_HARD_MAX_LINES,
+        "字节限应先于行限触发"
+    );
     // 整行边界：正文每行仍是完整的 40 字节
     assert!(body.lines().all(|l| l.len() == 40));
     // 正文（不含标记）不超过 50KB
@@ -838,7 +838,10 @@ fn test_hard_cap_tool_output_first_giant_line_cjk_boundary() {
 #[test]
 fn test_guard_context_overflow_applies_hard_cap_even_without_pressure() {
     // 预算充裕（动态阈值绝不命中），但输出 3000 行 → 仍须硬截断
-    let raw: String = (0..3000).map(|i| format!("row{i}")).collect::<Vec<_>>().join("\n");
+    let raw: String = (0..3000)
+        .map(|i| format!("row{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
     let result = guard_context_overflow("read_file", &raw, 0, 10_000_000);
     assert!(
         result.contains("OUTPUT HARD-LIMIT TRUNCATED"),
@@ -1053,8 +1056,7 @@ fn test_compact_boundary_hint_between_summary_and_recent() {
 #[test]
 fn test_extract_assistant_info_chinese_narrative_segmentation() {
     // 修复3：中文连句（非动词开头）应被切分进 narratives，保留推理链，而非整段只留 200 字符
-    let info =
-        extract_assistant_info("我先读取了 src/main.rs；然后修改了配置；因此决定使用 tokio");
+    let info = extract_assistant_info("我先读取了 src/main.rs；然后修改了配置；因此决定使用 tokio");
     assert!(info.narratives.iter().any(|n| n.contains("src/main.rs")));
     assert!(info.narratives.iter().any(|n| n.contains("决定")));
     assert!(info.narratives.len() >= 2);
@@ -1443,7 +1445,11 @@ fn test_layer2_collapse_summary_header_has_no_incrementing_counts() {
     let build = || -> Vec<ChatMessage> {
         let mut msgs: Vec<ChatMessage> = vec![ChatMessage::system("系统指令")];
         for i in 0..12 {
-            msgs.push(ChatMessage::assistant(format!("第{}轮结论：{}", i, "分析".repeat(42))));
+            msgs.push(ChatMessage::assistant(format!(
+                "第{}轮结论：{}",
+                i,
+                "分析".repeat(42)
+            )));
             msgs.push(ChatMessage::tool_result(
                 format!("call_{}", i),
                 format!("输出{}：{}", i, "数据".repeat(30)),
@@ -1458,7 +1464,9 @@ fn test_layer2_collapse_summary_header_has_no_incrementing_counts() {
         "长会话应触发第 2 层裁剪"
     );
     assert!(
-        round1.iter().any(|m| m.content.as_text().contains(COLLAPSED_SUMMARY_MARKER)),
+        round1
+            .iter()
+            .any(|m| m.content.as_text().contains(COLLAPSED_SUMMARY_MARKER)),
         "该用例应走整段折叠出口（实测长会话中这是主出口）"
     );
 
@@ -1666,9 +1674,7 @@ fn test_compact_pipeline_all_layers() {
 
     // 至少第 1 层或第 3 层应该有效果
     assert!(
-        result.tool_result_truncated > 0
-            || result.microcompact_saved > 0
-            || result.snip_compacted
+        result.tool_result_truncated > 0 || result.microcompact_saved > 0 || result.snip_compacted
     );
 }
 
@@ -1896,8 +1902,7 @@ fn test_subagent_batch_output_survives_tool_budget() {
     msg.name = Some("run_subagents_parallel".to_string());
     let mut msgs = vec![msg];
 
-    let truncated =
-        ContextManager::apply_tool_result_budget(&mut msgs, 1000);
+    let truncated = ContextManager::apply_tool_result_budget(&mut msgs, 1000);
 
     assert_eq!(truncated, 0, "子代理聚合结果不应计入截断量");
     assert_eq!(
@@ -1913,9 +1918,10 @@ fn test_subagent_batch_marker_matches_generator_constant() {
     assert!(SUBAGENT_BATCH_MARKER.starts_with('['));
     assert!(SUBAGENT_BATCH_MARKER.contains("SUBAGENT_BATCH"));
     assert!(
-        ContextManager::should_skip_tool_output_processing(
-            &format!("{}xxx", SUBAGENT_BATCH_MARKER)
-        ),
+        ContextManager::should_skip_tool_output_processing(&format!(
+            "{}xxx",
+            SUBAGENT_BATCH_MARKER
+        )),
         "带标记的聚合结果必须命中保护名单"
     );
 }
@@ -2063,7 +2069,7 @@ fn test_rebuild_usage_resets_previous() {
 }
 
 // =========================================================================
-// emergency_strip_large_images / count_images_by_type 测试（借鉴 jcode）
+// emergency_strip_large_images / count_images_by_type 测试
 // =========================================================================
 
 fn make_msg_with_base64_image(text: &str, data_len: usize) -> ChatMessage {
@@ -2358,8 +2364,7 @@ fn test_assemble_prepared_digest_summary_success() {
     }
     ctx.compacted_summary = Some("旧摘要内容".to_string());
 
-    let non_system: Vec<&ChatMessage> =
-        messages.iter().filter(|m| m.role != "system").collect();
+    let non_system: Vec<&ChatMessage> = messages.iter().filter(|m| m.role != "system").collect();
     let w = 10;
     {
         let digest_store = ctx.prepared_digests_store();
@@ -2435,8 +2440,7 @@ fn test_assemble_prepared_digest_middle_too_large() {
     }
     messages.push(ChatMessage::user("最近的消息"));
 
-    let non_system: Vec<&ChatMessage> =
-        messages.iter().filter(|m| m.role != "system").collect();
+    let non_system: Vec<&ChatMessage> = messages.iter().filter(|m| m.role != "system").collect();
     let w = 2;
     {
         let digest_store = ctx.prepared_digests_store();
@@ -2471,8 +2475,7 @@ async fn test_compact_with_llm_cache_aligned_request_form() {
         async fn chat(
             &self,
             request: sinocode_models::types::ChatRequest,
-        ) -> sinocode_models::error::ModelResult<sinocode_models::types::ChatResponse>
-        {
+        ) -> sinocode_models::error::ModelResult<sinocode_models::types::ChatResponse> {
             self.captured.lock().unwrap().push(request);
             Ok(sinocode_models::types::ChatResponse {
                 id: "mock".to_string(),
@@ -2608,8 +2611,7 @@ async fn test_compact_with_llm_carries_tools() {
         async fn chat(
             &self,
             request: sinocode_models::types::ChatRequest,
-        ) -> sinocode_models::error::ModelResult<sinocode_models::types::ChatResponse>
-        {
+        ) -> sinocode_models::error::ModelResult<sinocode_models::types::ChatResponse> {
             self.captured.lock().unwrap().push(request.clone());
             Ok(sinocode_models::types::ChatResponse {
                 id: "mock".to_string(),
@@ -2677,8 +2679,7 @@ async fn test_compact_with_llm_file_manifest_accumulates() {
         async fn chat(
             &self,
             _request: sinocode_models::types::ChatRequest,
-        ) -> sinocode_models::error::ModelResult<sinocode_models::types::ChatResponse>
-        {
+        ) -> sinocode_models::error::ModelResult<sinocode_models::types::ChatResponse> {
             // 模型故意模仿输出清单标签（幻觉文件），宿主必须剥离并替换为权威清单
             Ok(sinocode_models::types::ChatResponse {
                 id: "mock".to_string(),
@@ -2941,10 +2942,8 @@ fn plain_tool_msg(byte_len: usize) -> ChatMessage {
 fn budget_truncation_is_idempotent_fixed_point() {
     let budget = 80_000usize;
     let mut msg = plain_tool_msg(200_000);
-    let first_saved = ContextManager::apply_tool_result_budget(
-        std::slice::from_mut(&mut msg),
-        budget,
-    );
+    let first_saved =
+        ContextManager::apply_tool_result_budget(std::slice::from_mut(&mut msg), budget);
     assert!(first_saved > 0, "首次应发生截断");
     assert!(
         msg.content.as_text().len() <= budget,
@@ -2954,10 +2953,8 @@ fn budget_truncation_is_idempotent_fixed_point() {
     assert!(msg.content.as_text().contains("[工具输出已截断:"));
     let frozen = msg.content.as_text().to_string();
     for round in 0..5 {
-        let saved = ContextManager::apply_tool_result_budget(
-            std::slice::from_mut(&mut msg),
-            budget,
-        );
+        let saved =
+            ContextManager::apply_tool_result_budget(std::slice::from_mut(&mut msg), budget);
         assert_eq!(saved, 0, "第 {round} 轮重复截断，压缩非幂等");
         assert_eq!(
             msg.content.as_text(),
@@ -2977,10 +2974,7 @@ fn legacy_budget_marker_is_frozen() {
     );
     assert!(old.len() > 80_000);
     let mut msg = ChatMessage::tool_result("tc_legacy", &old);
-    let saved = ContextManager::apply_tool_result_budget(
-        std::slice::from_mut(&mut msg),
-        80_000,
-    );
+    let saved = ContextManager::apply_tool_result_budget(std::slice::from_mut(&mut msg), 80_000);
     assert_eq!(saved, 0, "旧截断消息必须原样冻结，不得二次重截");
     assert_eq!(msg.content.as_text(), old);
 }

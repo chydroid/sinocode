@@ -4,7 +4,7 @@
 
 use super::*;
 
-/// P0-2：后台生成缓存对齐的轮次摘要（借鉴 Reasonix 惰性增量折叠）
+/// P0-2：后台生成缓存对齐的轮次摘要（惰性增量折叠）
 ///
 /// 请求形态与主请求共享同一消息前缀（原样重放 + 追加摘要指令），
 /// provider 的 KV 前缀缓存可复用，边际成本很低。
@@ -75,7 +75,7 @@ pub(super) async fn generate_turn_digest(
         .unwrap_or_default())
 }
 
-/// 压缩输入的高保真序列化（借鉴 pi `serializeConversation`）
+/// 压缩输入的高保真序列化
 ///
 /// 相比旧实现（每条消息一律截断 800 字符、tool_calls 完全丢失），本函数按角色
 /// 差异化保留，最大化摘要输入的信息密度：
@@ -382,7 +382,7 @@ pub(super) fn truncate_str(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// 转义 XML 特殊字符（借鉴 pi-app 的 escape_xml_attr，确保结构化标签内容安全）
+/// 转义 XML 特殊字符（escape_xml_attr，确保结构化标签内容安全）
 ///
 /// 在 XML 结构化输出中，文本内容可能包含 `&`、`<`、`>`、`"`、`'` 等字符，
 /// 必须转义为对应的 XML 实体，否则破坏 <tag> 结构并导致 LLM 解析错误。

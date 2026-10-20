@@ -8,7 +8,11 @@ impl SubagentManager {
     /// 执行黑板工具（blackboard_read / blackboard_write）
     ///
     /// 黑板工具不经过 ToolExecutor，直接操作共享黑板。
-    pub(super) async fn execute_blackboard_tool(&self, tool_name: &str, args: &serde_json::Value) -> String {
+    pub(super) async fn execute_blackboard_tool(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> String {
         match tool_name {
             "blackboard_read" => {
                 let key = args.get("key").and_then(|v| v.as_str());
@@ -66,12 +70,12 @@ impl SubagentManager {
                     if let Some(path) = Self::extract_path_from_args(args) {
                         let path_str = path.to_string_lossy();
                         // P6.1: 修复沙箱路径转义漏洞（.. 逃逸）
-                        // 参考 MiMo-Code 54adaac 和本项目 executor.rs:2757 / permission.rs:380 的策略：
+                        // 参考 MiMo-Code 54adaac 和本项目 executor/ 与 permission.rs:380 的策略：
                         // 1. 显式拒绝包含 `..` 组件的路径 — Path::starts_with 不规范化路径，
                         //    `/worktree/.sinocode/../src/x.ts` 的前 3 个组件匹配 `.sinocode`，
                         //    但实际落在 src/，可逃逸沙箱。
                         // 2. canonicalize 在文件不存在时失败回退到未规范化路径，fallback 不安全。
-                        // 3. 模型生成的路径不应包含 `..`，与 executor.rs 和 permission.rs 保持一致。
+                        // 3. 模型生成的路径不应包含 `..`，与 executor/ 和 permission.rs 保持一致。
                         if path
                             .components()
                             .any(|c| c == std::path::Component::ParentDir)
@@ -159,7 +163,11 @@ impl SubagentManager {
     }
 
     /// 检查工具是否在允许列表中
-    pub(super) fn check_tool_allowed(&self, config: &SubagentConfig, tool_name: &str) -> CoreResult<()> {
+    pub(super) fn check_tool_allowed(
+        &self,
+        config: &SubagentConfig,
+        tool_name: &str,
+    ) -> CoreResult<()> {
         if let Some(ref allowed) = config.allowed_tools {
             if !allowed.contains(&tool_name.to_string()) {
                 return Err(CoreError::ToolError(format!(

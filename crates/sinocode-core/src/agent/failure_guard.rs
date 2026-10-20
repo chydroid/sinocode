@@ -5,7 +5,6 @@
 use super::*;
 
 impl AgentLoop {
-
     // =========================================================================
     // D2：语义级写工具重复失败熔断（对齐 Reasonix `repeat_failure_guard.go`）
     // =========================================================================
@@ -166,7 +165,12 @@ impl AgentLoop {
     }
 
     /// 记录一次写工具失败（对齐 `recordRepeatFailure`）。错误分类变化视为新的失败序列。
-    pub(super) fn record_write_failure(&mut self, tool_name: &str, args: &serde_json::Value, err_msg: &str) {
+    pub(super) fn record_write_failure(
+        &mut self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        err_msg: &str,
+    ) {
         if !self.is_anchor_edit_tool(tool_name) {
             return;
         }
@@ -209,7 +213,11 @@ impl AgentLoop {
     /// 对 state_recheck 类（old_string_not_found/not_unique）保留历史，直到复核确认
     /// 锚点已可用——不同编辑不会让旧锚点自动重新匹配；对普通类失败，同路径写成功
     /// 即认为失败条件已解除，直接清除。无法推断受影响路径时保守不清除。
-    pub(super) fn clear_write_failures_after_mutation(&mut self, tool_name: &str, args: &serde_json::Value) {
+    pub(super) fn clear_write_failures_after_mutation(
+        &mut self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) {
         if self.write_failure_records.is_empty() {
             return;
         }
@@ -387,7 +395,7 @@ impl AgentLoop {
 
     /// G9: 记录文件活动到 file_activity 全局追踪器
     ///
-    /// 借鉴 jcode `file_touch_service`：在工具执行后，根据工具名和参数
+    /// 在工具执行后，根据工具名和参数
     /// 推断文件操作类型（Read/Write/Edit/Delete/Rename/Move），记录到
     /// 进程级注册表，用于：
     /// - 会话级文件访问历史（哪些文件被读/写/创建/删除）
@@ -599,7 +607,7 @@ impl AgentLoop {
         }
     }
 
-    /// 发送任务完成邮件通知（借鉴 jcode notify_email）
+    /// 发送任务完成邮件通知
     ///
     /// 若已配置 EmailNotifier，则异步发送通知；失败时静默忽略。
     pub(super) async fn notify_task_completed(&self, result: &str, elapsed_ms: u64) {
@@ -623,7 +631,7 @@ impl AgentLoop {
         }
     }
 
-    /// 发送任务失败邮件通知（借鉴 jcode notify_email）
+    /// 发送任务失败邮件通知
     pub(super) async fn notify_task_failed(&self, error: &str, elapsed_ms: u64) {
         use crate::notify_email::try_global_email_notifier;
         let notifier = try_global_email_notifier();
@@ -645,7 +653,7 @@ impl AgentLoop {
         }
     }
 
-    /// 自动提交 Git 变更（借鉴 Aider 的自动提交机制）
+    /// 自动提交 Git 变更（自动提交机制）
     ///
     /// 在 Agent 完成一轮对话后自动执行：
     /// 1. `git add -A` 暂存所有变更
@@ -755,10 +763,10 @@ impl AgentLoop {
 
     /// 运行编辑后钩子（auto-lint / auto-test）
     ///
-    /// 借鉴 Aider 的自动 lint 和自动测试修复机制：
+    /// 自动 lint 和自动测试修复机制：
     /// 1. 如果启用 auto_lint_after_edit，运行 linter 检查代码质量
     /// 2. 如果启用 auto_test_after_edit，运行测试检查功能回归
-    /// 3. 始终运行密钥扫描（借鉴 SWE-agent），防止密钥泄露
+    /// 3. 始终运行密钥扫描，防止密钥泄露
     /// 4. 将失败结果追加到工具输出，指导 Agent 进行自动修复
     pub(super) async fn run_post_edit_hooks(
         &self,
@@ -777,7 +785,7 @@ impl AgentLoop {
             .and_then(|v| v.as_str())
             .unwrap_or("");
 
-        // 密钥扫描（始终运行，借鉴 SWE-agent 的安全优先策略）
+        // 密钥扫描（始终运行，安全优先策略）
         if !edited_file.is_empty() {
             let file_path = working_dir.join(edited_file);
             let secrets = crate::secrets_scan::scan_file(&file_path).await;
@@ -791,7 +799,7 @@ impl AgentLoop {
         }
 
         // 自动修复循环（format→lint→re-lint，最多 2 轮）
-        // 借鉴 Aider 的自动修复：先格式化减少格式类 lint 错误，再检查
+        // 自动修复：先格式化减少格式类 lint 错误，再检查
         if self.config.auto_fix_after_edit {
             debug!("编辑后自动运行修复循环: {}", edited_file);
             for round in 1..=2u8 {
@@ -903,7 +911,6 @@ impl AgentLoop {
         }
     }
 
-
     /// 执行 MCP 工具调用
     ///
     /// 当工具名不在内置 registry 中时，尝试通过 MCP 客户端执行。
@@ -981,7 +988,7 @@ impl AgentLoop {
                 }
                 // 修复：使用 timeout 包装 call_tool 调用，避免 MCP 服务器无响应时
                 // 永久持有客户端锁导致同一服务器的所有其他操作被阻塞。
-                // 60 秒超时与 executor.rs 中的 execute_mcp_tool 保持一致。
+                // 60 秒超时与 executor/ 中的 execute_mcp_tool 保持一致。
                 let mut client = client_arc.lock().await;
                 let call_result = tokio::time::timeout(
                     std::time::Duration::from_secs(60),

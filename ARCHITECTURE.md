@@ -4,7 +4,7 @@
 
 ## 项目概览
 
-SinoCode 是一个基于 Rust 的 AI 编码框架，采用 Workspace 多 crate 架构 + Tauri 桌面 GUI。核心设计借鉴 Claude Code 与 Codex CLI，提供 Agent Loop、上下文压缩、插件兼容、进程隔离等能力。
+SinoCode 是一个基于 Rust 的 AI 编码框架，采用 Workspace 多 crate 架构 + Tauri 桌面 GUI。核心提供 Agent Loop、上下文压缩、插件兼容、进程隔离等能力。
 
 ## Crates 依赖关系图
 

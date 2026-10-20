@@ -5,7 +5,6 @@
 use super::*;
 
 impl AgentLoop {
-
     // =========================================================================
     // Review / Simplify 命令
     // =========================================================================
@@ -238,8 +237,11 @@ impl AgentLoop {
             files = parse_porcelain(&text);
         }
         if files.is_empty() {
-            if let Some(text) =
-                run_git(&self.project_root, &["diff", "--name-only", "HEAD~1", "HEAD"]).await
+            if let Some(text) = run_git(
+                &self.project_root,
+                &["diff", "--name-only", "HEAD~1", "HEAD"],
+            )
+            .await
             {
                 files = text
                     .lines()
@@ -452,7 +454,7 @@ impl AgentLoop {
 
     /// 生成会话回顾摘要
     ///
-    /// 参考 Claude Code 的 /recap 功能：返回会话时自动总结之前的内容。
+    /// 参考 /recap 功能：返回会话时自动总结之前的内容。
     /// 使用模型生成摘要，如果模型不可用则降级为简单统计。
     pub async fn recap(&mut self) -> CoreResult<String> {
         if self.messages.is_empty() {
@@ -716,7 +718,9 @@ impl AgentLoop {
             self.state.task_current = effective_completed;
         }
 
-        if (steps_changed || statuses_changed || current_changed) && !self.state.task_steps.is_empty() {
+        if (steps_changed || statuses_changed || current_changed)
+            && !self.state.task_steps.is_empty()
+        {
             let _ = self
                 .event_tx
                 .send(AgentStreamEvent::TaskSteps {

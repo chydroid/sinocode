@@ -108,7 +108,10 @@ impl ToolRegistry {
 
     /// 登记会话中途上线的工具名（已登记则保持原位置不动）
     fn mark_late_arrival(&self, name: &str) {
-        let mut late = self.late_arrivals.write().unwrap_or_else(|e| e.into_inner());
+        let mut late = self
+            .late_arrivals
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if !late.iter().any(|n| n == name) {
             late.push(name.to_string());
         }
@@ -144,7 +147,11 @@ impl ToolRegistry {
     /// 会自动路由到这里，两者等价。
     pub fn register_deferred(&self, mut tool: Tool) -> ToolResult<()> {
         tool.deferred = true;
-        if self.deferred.read().unwrap_or_else(|e| e.into_inner()).contains_key(&tool.name)
+        if self
+            .deferred
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&tool.name)
             || self.contains(&tool.name)
         {
             return Err(ToolError::NameConflict(format!(
@@ -256,6 +263,10 @@ impl ToolRegistry {
     /// 生成「可扩展（延迟）工具」索引段，注入 Tier1
     ///
     /// 无延迟工具时返回空字符串。
+    ///
+    /// v1.0.492（token 精简）：索引保留「名字 + 极短用途」而非完整一句话描述。
+    /// 用途文案在首个中文停顿符（，（；:）处截断并限长，只留足以判断"何时该用"
+    /// 的词组；完整指南仍在工具装载那一刻随结果一次性告知模型，故能力不减弱。
     pub fn deferred_tools_section(&self) -> String {
         let rows = self.deferred_catalog();
         if rows.is_empty() {
@@ -263,11 +274,11 @@ impl ToolRegistry {
         }
         let lines: Vec<String> = rows
             .iter()
-            .map(|(name, hint)| format!("- {}: {}", name, hint))
+            .map(|(name, hint)| format!("- {}: {}", name, short_hint(hint)))
             .collect();
         format!(
             "<deferred_tools>\n\
-             以下工具默认不加载完整说明以节省上下文；需要时**直接按名字调用**即可，\
+             以下工具默认不加载完整说明以省上下文；需要时**直接按名字调用**即可，\
              首次调用会自动装载并立即执行，之后照常可用：\n{}\n</deferred_tools>",
             lines.join("\n")
         )
@@ -432,8 +443,7 @@ impl ToolRegistry {
     pub fn visible_to_llm(&self) -> Vec<Tool> {
         let tools = self.tools.read().unwrap_or_else(|e| e.into_inner());
         let late = self.late_arrivals.read().unwrap_or_else(|e| e.into_inner());
-        let late_set: std::collections::HashSet<&str> =
-            late.iter().map(|s| s.as_str()).collect();
+        let late_set: std::collections::HashSet<&str> = late.iter().map(|s| s.as_str()).collect();
 
         // 基础工具（启动期注册）：按名排序，顺序确定
         let mut base: Vec<&Tool> = tools
@@ -609,10 +619,7 @@ impl ToolRegistry {
     /// 展开态整个会话内保持 —— refresh 重新注册时直接进活跃表，
     /// 不会因刷新而把已见 schema 的工具又藏回目录。
     fn mark_mcp_expanded(&self, server_key: &str) {
-        let mut expanded = self
-            .mcp_expanded
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut expanded = self.mcp_expanded.write().unwrap_or_else(|e| e.into_inner());
         if !expanded.iter().any(|s| s == server_key) {
             expanded.push(server_key.to_string());
         }
@@ -662,14 +669,13 @@ impl ToolRegistry {
 
     /// 把 MCP 工具登记进按需目录（目录是完整索引，含已展开服务器）
     fn catalog_merge(&self, key: &str, raw_name: &str, tool: Tool) {
-        let mut catalog = self
-            .mcp_catalog
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let entry = catalog.entry(key.to_string()).or_insert_with(|| McpServerEntry {
-            raw_name: raw_name.to_string(),
-            tools: Vec::new(),
-        });
+        let mut catalog = self.mcp_catalog.write().unwrap_or_else(|e| e.into_inner());
+        let entry = catalog
+            .entry(key.to_string())
+            .or_insert_with(|| McpServerEntry {
+                raw_name: raw_name.to_string(),
+                tools: Vec::new(),
+            });
         if !entry.tools.iter().any(|t| t.name == tool.name) {
             entry.tools.push(tool);
         }
@@ -961,7 +967,7 @@ impl ToolRegistry {
 
     /// 检查工具是否可并发执行
     ///
-    /// 对标 Claude Code 的 isConcurrencySafe 标记。
+    /// 对标 isConcurrencySafe 标记。
     /// 可并发的工具（如只读操作）可以与其他工具并行执行，
     /// 不可并发的工具（如写入操作）需要串行独占执行。
     pub fn is_parallelizable(&self, tool_name: &str) -> bool {
@@ -1069,9 +1075,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "read_file",
-                "读取文件内容。默认只读一页（2000 行 / 256KB），\
-                 若文件更长会在结果末尾给出 next_offset 续读位置。\
-                 只想看文件某几处时先用 search_files 定位行号再取范围，更省。",
+                "读取文件内容（默认一页 2000 行/256KB，更长时末尾给出 next_offset 续读位置）。",
                 ToolCategory::FileSystem,
                 RiskLevel::Low,
             )
@@ -1082,8 +1086,8 @@ impl ToolRegistry {
                 "properties": {
                     "file_path": {"type": "string", "description": "文件绝对路径（必填）"},
                     "offset": {"type": "integer", "description": "起始行号（0-based）"},
-                    "limit": {"type": "integer", "description": "读取行数（不给则按默认一页 2000 行）"},
-                    "with_hashes": {"type": "boolean", "description": "是否输出每行内容哈希"}
+                    "limit": {"type": "integer", "description": "读取行数（默认 2000）"},
+                    "with_hashes": {"type": "boolean", "description": "输出每行内容哈希"}
                 },
                 "required": []
             }))
@@ -1142,13 +1146,17 @@ impl ToolRegistry {
                 "properties": {
                     "file_path": {"type": "string", "description": "文件绝对路径（必填）"},
                     "content": {"type": "string", "description": "完整文件内容"},
-                    "then_run": {"type": "object", "description": "写入成功后立即执行的命令（可选）", "properties": {"command": {"type": "string", "description": "命令"}, "timeout_ms": {"type": "integer", "description": "超时毫秒"}}}
+                    "then_run": {"type": "object", "description": "写后立即执行的命令（可选）", "properties": {"command": {"type": "string", "description": "命令"}, "timeout_ms": {"type": "integer", "description": "超时毫秒"}}}
                 },
                 "required": ["content"]
             }))
             .with_usage_guidelines([
                 "覆盖前先 read_file 确认现有内容，防止误删"
-            ]),
+            ])
+            .with_system_prompt_snippet("创建新文件或整体覆盖写入（改局部优先 edit_file）")
+            // v1.0.492：移入延迟池——新建文件比「改已有文件」低频，其 schema
+            // 不再每轮携带；名字仍在延迟索引中，按名调用即自动装载，功能不变。
+            .with_deferred(),
         )?;
 
         self.register(
@@ -1163,11 +1171,11 @@ impl ToolRegistry {
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string", "description": "文件绝对路径（必填）"},
-                    "old_str": {"type": "string", "description": "旧内容（必填，逐字精确匹配，含缩进空白与换行；在文件中必须唯一）"},
-                    "new_str": {"type": "string", "description": "新内容（必填）。省略本参数即调用失败；要删除这段内容请显式传空字符串 “”，不要留空不写"},
+                    "old_str": {"type": "string", "description": "旧内容（必填，逐字精确匹配含缩进空白换行，须在文件内唯一）"},
+                    "new_str": {"type": "string", "description": "新内容（必填）。省略即调用失败；删除这段请显式传空字符串 \"\""},
                     "start_line": {"type": "integer", "description": "1-based 行号，多匹配时缩小范围"},
                     "replace_all": {"type": "boolean", "description": "替换所有匹配（默认 false）"},
-                    "then_run": {"type": "object", "description": "替换成功后立即执行的命令（可选）", "properties": {"command": {"type": "string", "description": "命令"}, "timeout_ms": {"type": "integer", "description": "超时毫秒"}}}
+                    "then_run": {"type": "object", "description": "替换后立即执行的命令（可选）", "properties": {"command": {"type": "string", "description": "命令"}, "timeout_ms": {"type": "integer", "description": "超时毫秒"}}}
                 },
                 // required 置空：缺失参数时由 executor 给出清晰错误（带正确形态示例，
                 // 比 provider 的 schema 校验回执更能让模型一次改对）。
@@ -1200,11 +1208,11 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "pattern": {"type": "string", "description": "【检索目标】glob 文件名模式，如 **/*.rs、*.toml；裸 *.rs 匹配任意层级"},
+                    "pattern": {"type": "string", "description": "【检索目标】glob 文件名模式，如 **/*.rs、*.toml（裸 *.rs 亦匹配任意层级）"},
                     "path": {"type": "string", "description": "搜索根目录（默认工作目录）"},
                     "content": {"type": "string", "description": "【检索目标】ripgrep 正则；提供后切换为内容搜索"},
                     "grep": {"type": "string", "description": "content 的别名（兼容）"},
-                    "file_pattern": {"type": "string", "description": "【仅过滤器】限定搜索范围的文件 glob，仅在已给出 content 时有意义；别名 include/glob。注意它**不能替代** pattern/content 作为检索目标"},
+                    "file_pattern": {"type": "string", "description": "【仅过滤器】限定范围的文件 glob（别名 include/glob），仅在已给出 content 时有意义，不能替代 pattern/content 作为检索目标"},
                     "case_insensitive": {"type": "boolean", "description": "内容搜索忽略大小写（-i）", "default": false}
                 }
             }))
@@ -1219,7 +1227,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "run_command",
-                "执行 shell 命令（git、cargo、npm、pytest 等），支持后台与超时转后台；文件/目录删除、移动、复制也用本工具（rm/mv/cp 或 Remove/Move/Copy-Item），文件内容编辑用 write_file/edit_file。OS 与 shell 以「环境信息」段为准。",
+                "执行 shell 命令（git、cargo、npm、pytest 等），支持后台与超时转后台；文件/目录删除、移动、复制也用本工具（rm/mv/cp 或 Remove/Move/Copy-Item），内容编辑用 write_file/edit_file。OS 与 shell 以「环境信息」段为准。",
                 ToolCategory::Command,
                 RiskLevel::High,
             )
@@ -1228,7 +1236,7 @@ impl ToolRegistry {
                 "properties": {
                     "command": {"type": "string", "description": "命令"},
                     "cwd": {"type": "string", "description": "工作目录"},
-                    "timeout_ms": {"type": "integer", "description": "前台执行时限（毫秒）。注意：这是「等多久后转后台」而非「等多久就杀掉」——到点后命令会被转入后台继续运行、进程不被终止，系统每 60 秒自动检查一次进度直到结束。长时间任务（编译/装依赖/跑测试）建议省略本参数用默认值，或显式设大（如 600000 = 10 分钟）。"},
+                    "timeout_ms": {"type": "integer", "description": "前台执行时限（毫秒）。注意：到点后命令被转入后台继续运行、进程不终止，系统每 60 秒自动检查进度直到结束。长任务（编译/装依赖/跑测试）建议省略用默认值或显式设大（如 600000）。"},
                     "run_in_background": {"type": "boolean", "description": "后台运行，返回进程 ID", "default": false},
                     "timeout_to_background": {"type": "boolean", "description": "超时后自动转后台", "default": false}
                 },
@@ -1294,7 +1302,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "todo_write",
-                "管理任务列表，追踪多步骤任务进度。参数为 todos 数组，每个元素是一条任务：content / status / priority。",
+                "管理任务列表，追踪多步骤任务进度。",
                 ToolCategory::ProjectManagement,
                 RiskLevel::Low,
             )
@@ -1309,7 +1317,7 @@ impl ToolRegistry {
                             "type": "object",
                             "properties": {
                                 "content": {"type": "string", "description": "任务描述（推荐）"},
-                                "description": {"type": "string", "description": "任务描述（content 的别名，模型常混用）"},
+                                "description": {"type": "string", "description": "任务描述（content 别名）"},
                                 "status": {"type": "string", "enum": ["pending", "in_progress", "completed"], "description": "状态"},
                                 "priority": {"type": "string", "enum": ["high", "medium", "low"], "description": "优先级"}
                             }
@@ -1342,14 +1350,18 @@ impl ToolRegistry {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "目录路径（可省略，默认项目根目录）"},
-                    "recursive": {"type": "boolean", "description": "递归子目录（默认 false）。递归时自动剪枝 node_modules/target/.git 等依赖/构建目录，超 1500 项截断并提示——了解项目整体结构直接 recursive=true，无需逐层展开", "default": false}
+                    "recursive": {"type": "boolean", "description": "递归子目录（默认 false）。递归时自动剪枝 node_modules/target/.git 等并超 1500 项截断——了解项目结构直接 recursive=true，无需逐层展开", "default": false}
                 },
                 "required": []
             }))
             .with_system_prompt_snippet("列出目录文件/子目录；recursive=true 一次拿到项目结构骨架（自动忽略依赖/构建目录）")
             .with_usage_guidelines([
                 "了解项目整体结构用 recursive=true；定位具体文件优先用 search_files"
-            ]),
+            ])
+            // v1.0.492：移入延迟池——基础探索优先用 search_files/read_file 定位，
+            // list_directory 低频；其 schema 不再每轮携带，名字仍在延迟索引中，
+            // 模型需要时按名调用即自动装载，功能不变。
+            .with_deferred(),
         )?;
 
         // v1.0.440：以下全部为「延迟工具」—— 低频、但一旦需要就不可或缺。
@@ -1457,7 +1469,7 @@ impl ToolRegistry {
     /// 注册并行子代理工具（v1.0.440 改为延迟工具，无条件注册）
     ///
     /// run_subagents_parallel 的真正执行在 agent 层的 SubagentManager
-    /// （agent.rs 拦截后分派），tools crate 内仅有"子代理管理器未初始化"
+    /// （agent/ 拦截后分派），tools crate 内仅有"子代理管理器未初始化"
     /// 的失败存根。
     ///
     /// ⚠️ 更正一处长期错误注释：旧注释称"CLI/server/headless 未接线"，
@@ -1524,7 +1536,7 @@ impl ToolRegistry {
     /// 与既有的「每轮按用户消息 FTS5 自动注入」「任务结束自动沉淀」互补 ——
     /// 此前模型在对话中完全无法读写持久化记忆。
     ///
-    /// 两者的真正执行在 agent 层（agent.rs 拦截后经 `persistent_memory` 句柄分派），
+    /// 两者的真正执行在 agent 层（agent/ 拦截后经 `persistent_memory` 句柄分派），
     /// tools crate 内不持有记忆存储，故这里只登记元数据。行为对齐
     /// [`Self::register_session_tools`]：注册为**延迟工具**，靠 `system_prompt_snippet`
     /// 进入延迟工具索引，避免每轮占用输入 token。
@@ -1619,6 +1631,23 @@ fn first_sentence(text: &str) -> String {
     }
 }
 
+/// 把延迟工具索引里的用途文案压到「足以判断何时该用」的最短形态。
+///
+/// 在首个中文停顿符（，（；、:）处截断，并限长 18 字；截断后为空则退回原句
+/// 前 18 字。仅用于 Tier1 索引段的显示，不影响任何执行逻辑。
+fn short_hint(hint: &str) -> String {
+    const MAX: usize = 18;
+    let head = hint.split(['（', '，', '；', '、', ':', '：']).next().unwrap_or("");
+    let head = head.trim();
+    let chosen = if head.is_empty() { hint.trim() } else { head };
+    let out: String = chosen.chars().take(MAX).collect();
+    if out.trim().is_empty() {
+        hint.trim().chars().take(MAX).collect()
+    } else {
+        out
+    }
+}
+
 impl Default for ToolRegistry {
     fn default() -> Self {
         let registry = Self::new();
@@ -1645,7 +1674,6 @@ impl Default for ToolRegistry {
 // =============================================================================
 // 单元测试
 // =============================================================================
-
 
 #[cfg(test)]
 mod tests;

@@ -5,6 +5,7 @@
 // 支持三种权限模式：Suggest、AutoEdit、FullAuto。
 // =============================================================================
 
+use futures::StreamExt;
 use sinocode_core::config::SinoCodeConfig;
 use sinocode_core::convert::tool_to_definition;
 use sinocode_models::effort::EffortLevel as AgentEffortLevel;
@@ -13,7 +14,6 @@ use sinocode_models::types::{ChatMessage, ChatRequest, ChatStreamChunk, ToolCall
 use sinocode_tools::executor::ToolExecutor;
 use sinocode_tools::registry::ToolRegistry;
 use sinocode_tools::types::ToolContext;
-use futures::StreamExt;
 use std::sync::{Arc, RwLock};
 use tracing::{error, warn};
 
@@ -87,7 +87,7 @@ impl OutputFormat {
 
 /// Headless 流式事件（用于 JsonStream 输出格式）
 ///
-/// 借鉴 Cline CLI 的 JSON mode：在执行过程中逐事件输出 JSONL，
+/// JSON mode：在执行过程中逐事件输出 JSONL
 /// 每个 JSON 对象占一行，便于 CI/CD 管道程序化解析。
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -386,10 +386,7 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
                 Ok(v) => v,
                 Err(e) => {
                     // 参数 JSON 解析失败：回传错误让模型修正，而非带空对象盲执行
-                    let err_msg = format!(
-                        "工具参数 JSON 解析失败 ({}): {}",
-                        tool_name, e
-                    );
+                    let err_msg = format!("工具参数 JSON 解析失败 ({}): {}", tool_name, e);
                     emit_event(
                         &HeadlessEvent::ToolCallComplete {
                             iteration: iterations,

@@ -848,12 +848,9 @@ impl ModelRouter {
                 cache
                     .get(provider_name)
                     .filter(|entry| {
-                        entry.fetched_at.elapsed()
-                            < Duration::from_secs(MODEL_CATALOG_TTL_SECS)
+                        entry.fetched_at.elapsed() < Duration::from_secs(MODEL_CATALOG_TTL_SECS)
                     })
-                    .map(|entry| {
-                        Self::merge_catalog(entry.dynamic_models.clone(), &static_models)
-                    })
+                    .map(|entry| Self::merge_catalog(entry.dynamic_models.clone(), &static_models))
             };
             if let Some(models) = fresh {
                 return Some(models);
@@ -1010,7 +1007,7 @@ impl ModelRouter {
         let model = request.model.clone();
 
         // 收集声明支持该模型的提供商
-        // 借鉴 jcode `provider_health`：跳过处于冷却期的提供商
+        // 跳过处于冷却期的提供商
         // R14-FIX-002: 使用 is_model_available() 替代直接访问 available_models
         let claiming: Vec<(&String, &std::sync::Arc<dyn ModelProvider>)> = self
             .providers
@@ -1162,7 +1159,7 @@ impl ModelRouter {
         match self.chat_with_model(request.clone()).await {
             Ok(response) => return Ok(response),
             Err(e) => {
-                // R16-DEEP-051: 借鉴 jcode，使用 FailoverDecision 分类错误
+                // R16-DEEP-051: 使用 FailoverDecision 分类错误
                 // 决定是否标记 provider 不可用，并记录结构化日志
                 let error_msg = format!("{}", e);
                 let decision = crate::failover::classify_failover_error_message(&error_msg);
@@ -1244,7 +1241,7 @@ impl ModelRouter {
             request.model
         );
 
-        // 借鉴 jcode `provider_health`：检查 per-provider 健康状态
+        // 检查 per-provider 健康状态
         // 若主提供商处于冷却期，尝试找到支持同模型的替代提供商
         if crate::provider_health::should_skip_provider(&provider_name) {
             tracing::info!(
@@ -1269,7 +1266,7 @@ impl ModelRouter {
                     }
                     // 流式路径仅在创建失败时记录失败；
                     // 创建成功时不立即记录成功，因为流消费阶段可能仍会失败。
-                    // 流消费失败由 agent.rs 的 circuit_breaker 处理。
+                    // 流消费失败由 agent/ 的 circuit_breaker 处理。
                     return result;
                 }
             }
@@ -1294,7 +1291,7 @@ impl ModelRouter {
                 crate::provider_health::record_failure(&provider_name);
             }
             // 创建成功时不立即记录成功，因为流消费阶段可能仍会失败。
-            // 流消费失败由 agent.rs 的 circuit_breaker 处理。
+            // 流消费失败由 agent/ 的 circuit_breaker 处理。
             result
         } else {
             // 存在候选替代（配置污染/共享模型场景）：
@@ -1816,7 +1813,11 @@ mod tests {
         fn new(static_models: &[&str], dynamic: &[&str]) -> Self {
             let mut config = ProviderConfig::openai("test-key");
             config.available_models = static_models.iter().map(|s| s.to_string()).collect();
-            config.default_model = static_models.first().copied().unwrap_or_default().to_string();
+            config.default_model = static_models
+                .first()
+                .copied()
+                .unwrap_or_default()
+                .to_string();
             Self {
                 config,
                 call_count: Arc::new(AtomicUsize::new(0)),
@@ -1864,7 +1865,12 @@ mod tests {
         let first = router.list_models_cached("p", false).await.unwrap();
         assert_eq!(first, vec!["dyn-a", "dyn-b", "static-a"]);
         assert_eq!(
-            router.get_provider("p").unwrap().config().available_models.len(),
+            router
+                .get_provider("p")
+                .unwrap()
+                .config()
+                .available_models
+                .len(),
             1,
             "动态拉取不应回写污染静态 config"
         );
@@ -1872,7 +1878,10 @@ mod tests {
         // TTL 内第二次非强制调用：命中缓存，不再发起请求
         let second = router.list_models_cached("p", false).await.unwrap();
         assert_eq!(first, second);
-        assert!(router.is_model_known("dyn-a"), "刷新发现的动态模型应被 is_model_known 识别");
+        assert!(
+            router.is_model_known("dyn-a"),
+            "刷新发现的动态模型应被 is_model_known 识别"
+        );
     }
 
     #[tokio::test]
@@ -1887,7 +1896,11 @@ mod tests {
         assert_eq!(count.load(Ordering::Relaxed), 1, "TTL 内只应拉取一次");
 
         router.list_models_cached("p", true).await.unwrap();
-        assert_eq!(count.load(Ordering::Relaxed), 2, "force_refresh 必须绕过 TTL");
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            2,
+            "force_refresh 必须绕过 TTL"
+        );
     }
 
     #[tokio::test]
@@ -1918,10 +1931,7 @@ mod tests {
 
         let models = router.list_models_cached("p", false).await.unwrap();
         // 不支持动态目录时直接返回静态 available_models（openai 默认配置）
-        assert_eq!(
-            models,
-            router.list_models("p").unwrap().to_vec()
-        );
+        assert_eq!(models, router.list_models("p").unwrap().to_vec());
         assert!(router.list_models_cached("missing", false).await.is_none());
     }
 
@@ -1950,7 +1960,11 @@ mod tests {
         let cloned = router.clone();
         let models = cloned.list_models_cached("p", false).await.unwrap();
         assert_eq!(models, vec!["dyn-a", "static-a"]);
-        assert_eq!(count.load(Ordering::Relaxed), 1, "Clone 必须共享动态目录缓存");
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            1,
+            "Clone 必须共享动态目录缓存"
+        );
     }
 
     #[tokio::test]

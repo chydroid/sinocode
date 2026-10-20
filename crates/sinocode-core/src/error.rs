@@ -101,7 +101,7 @@ impl CoreError {
         self.category().is_retryable()
     }
 
-    /// 错误分类（借鉴 jcode `ErrorCategory`）
+    /// 错误分类
     ///
     /// 将错误映射到语义类别，用于遥测统计、重试决策和用户提示。
     /// `Transient` 类别可重试，其他类别为确定性失败。
@@ -193,7 +193,7 @@ impl CoreError {
     }
 }
 
-/// 错误类别（借鉴 jcode `ErrorCategory`）
+/// 错误类别
 ///
 /// 用于遥测分类和重试决策。`Transient` 可重试，其他为确定性失败。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -281,7 +281,10 @@ mod tests {
         assert_eq!(err.category(), ErrorCategory::PermissionDenied);
         assert!(!err.is_retryable(), "门控拒绝不得触发任务重试");
         let rendered = format!("{err}");
-        assert!(rendered.contains("策略不允许"), "错误展示应携带原因: {rendered}");
+        assert!(
+            rendered.contains("策略不允许"),
+            "错误展示应携带原因: {rendered}"
+        );
     }
 
     #[test]

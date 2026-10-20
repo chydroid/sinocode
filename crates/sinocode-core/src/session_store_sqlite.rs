@@ -157,9 +157,7 @@ impl SqliteIndex {
                  SUM(CASE WHEN project_root IS NULL OR TRIM(project_root) = '' THEN 1 ELSE 0 END) \
                  FROM sessions",
                 [],
-                |row| {
-                    Ok((row.get(0)?, row.get::<_, Option<i64>>(1)?.unwrap_or(0)))
-                },
+                |row| Ok((row.get(0)?, row.get::<_, Option<i64>>(1)?.unwrap_or(0))),
             )
             .map_err(|e| CoreError::SessionError(format!("统计会话归属情况失败: {}", e)))?;
         Ok((total as usize, unassigned as usize))
@@ -496,7 +494,10 @@ mod tests {
             "A 项目应只看到 2 条会话（实际 {}）—— 跨项目泄露会让用户误开别的项目的对话",
             got.len()
         );
-        assert!(got.iter().all(|m| m.id.starts_with('a')), "混入了其它项目的会话");
+        assert!(
+            got.iter().all(|m| m.id.starts_with('a')),
+            "混入了其它项目的会话"
+        );
 
         // B 项目只看到自己的 1 条
         let got_b = idx.list_by_project("e:/proj-b").unwrap();
@@ -512,12 +513,18 @@ mod tests {
         );
 
         // 不存在的项目 → 空列表
-        assert!(idx.list_by_project("e:/never-worked-here").unwrap().is_empty());
+        assert!(idx
+            .list_by_project("e:/never-worked-here")
+            .unwrap()
+            .is_empty());
 
         // 旧会话（project_root 为 NULL）不出现在任何项目下 ——
         // 无法确认归属，在任意项目展示都是噪声
         assert!(
-            !idx.list_by_project("e:/proj-a").unwrap().iter().any(|m| m.id == "legacy"),
+            !idx.list_by_project("e:/proj-a")
+                .unwrap()
+                .iter()
+                .any(|m| m.id == "legacy"),
             "旧会话（无项目标识）不应出现在任何项目的历史里"
         );
     }

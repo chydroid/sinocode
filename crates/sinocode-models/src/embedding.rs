@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Models - 本地 Embedding 语义嵌入
 // =============================================================================
-// 借鉴 jcode `jcode-embedding`：提供文本向量化能力，作为语义检索的基础设施。
+// 提供文本向量化能力，作为语义检索的基础设施。
 //
 // 设计策略：
 // - 抽象 Embedder trait：定义统一接口，支持多种后端
@@ -29,7 +29,7 @@ pub const EMBEDDING_DIM: usize = 512;
 /// 嵌入向量
 pub type EmbeddingVec = Vec<f32>;
 
-/// Embedder trait（借鉴 jcode `Embedder` 的接口）
+/// Embedder trait（接口）
 pub trait Embedder: Send + Sync {
     /// 嵌入单条文本
     fn embed(&self, text: &str) -> EmbeddingVec;
@@ -99,7 +99,7 @@ impl Embedder for LocalEmbedder {
         // 由于本地 embedder 无语料库可统计真实的 IDF（inverse document frequency），
         // 采用两个标准技巧近似 IDF：
         // 1. **Sub-linear TF scaling**: 用 `1 + log(tf)` 替代原始 tf，降低高频词
-        //    重复出现的影响（标准 TF-IDF 实践，借鉴 jcode `embed`）。
+        //    重复出现的影响（标准 TF-IDF 实践）。
         // 2. **停用词降权**: 对中英文常见停用词施加 0.1 的权重，近似 IDF 对高频
         //    通用词的抑制效果。
         for token in &tokens {
@@ -599,7 +599,7 @@ pub use onnx_embedder::OnnxEmbedder;
 
 // -------------------- 相似度计算 --------------------
 
-/// 余弦相似度（借鉴 jcode `cosine_similarity`）
+/// 余弦相似度
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
@@ -613,7 +613,7 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     dot / (norm_a * norm_b)
 }
 
-/// 批量余弦相似度（借鉴 jcode `batch_cosine_similarity`）
+/// 批量余弦相似度
 pub fn batch_cosine_similarity(query: &[f32], candidates: &[&[f32]]) -> Vec<f32> {
     candidates
         .iter()
@@ -621,7 +621,7 @@ pub fn batch_cosine_similarity(query: &[f32], candidates: &[&[f32]]) -> Vec<f32>
         .collect()
 }
 
-/// 查找最相似的 N 个候选（借鉴 jcode `find_similar`）
+/// 查找最相似的 N 个候选
 ///
 /// 返回 (索引, 相似度) 元组，按相似度降序排列。
 pub fn find_similar(query: &[f32], candidates: &[EmbeddingVec], top_n: usize) -> Vec<(usize, f32)> {
@@ -659,7 +659,7 @@ pub fn set_global_embedder(embedder: Box<dyn Embedder>) {
 }
 
 // =============================================================================
-// Embedding 缓存（借鉴 jcode `embedding_cache`）
+// Embedding 缓存
 // =============================================================================
 // R14-DEEP-022: 对 embed() 结果做 LRU 缓存。
 //

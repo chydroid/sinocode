@@ -54,7 +54,7 @@ impl SandboxGuard {
     /// 检查并记录操作
     /// 如果操作被拒绝，记录审计日志并返回错误
     ///
-    /// 借鉴 jcode 的审批流程设计，整合 ActionTier 分级和 PermissionRequest 通知：
+    /// 审批流程设计，整合 ActionTier 分级和 PermissionRequest 通知：
     /// 1. 先进行硬性安全检查（危险命令、黑名单、路径越界等），任何拒绝直接终止
     /// 2. 硬性检查通过后，调用 `classify_action` 推导 ActionTier：
     ///    - `AutoAllowed`：白名单内或低风险自动放行，记录审计 tier=AutoAllowed

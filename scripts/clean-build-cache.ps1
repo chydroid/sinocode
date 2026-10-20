@@ -1,24 +1,41 @@
 ﻿# =============================================================================
 # SinoCode 构建缓存清理脚本
-# 防止 target/ 目录无限膨胀（每次增量编译会累积大量旧缓存）
 #
-# 三档模式（2026-10-13 修订）：
-#   默认      轻度清理：target/debug/incremental（实测可膨胀到 22G，也是
-#             rustc ICE 反复发作的根源）+ debug/examples + release/incremental
-#             + vite 缓存。deps 缓存保留 —— 下次构建只重编 workspace 各 crate
-#             （几分钟），不重编全部依赖。
-#   -Deep     深度清理：在默认基础上再清整个 target/debug（含 11G 级 deps）。
-#             下次构建全量重编所有依赖（10 分钟+），仅在构建缓存疑似损坏时用。
-#   -Aggressive cargo clean（等同删整个 target/）。
+# 三档模式 + 体积闸门（2026-10-19 修订）：
+#   默认(-Light)  清各 target 根下的 incremental/ 与 examples/，再清 vite /
+#                 gui/dist 前端缓存。deps 缓存保留 —— 下次构建只重编 workspace
+#                 各 crate（几分钟），不重编全部依赖。
+#   -Deep         默认基础上再清整个 debug/ 目录树（含 70G 级 deps）。
+#   -Aggressive   整个 target 根目录全清（cargo clean 语义，连 release 产物一起删）。
+#   -Guard        仓库总体积超过 -LimitGB（默认 50）时按 默认 → Deep → release
+#                 中间产物 逐级升档清理，每档后重新测量，达标即停。
+#                 publish.ps1 构建完就调这个模式。
+#
+# ⚠ 为什么以前"清了等于没清"（2026-10-19 实测 213 GB 事故根因）
+#   .cargo/config.toml 设了 [build] target = "x86_64-pc-windows-gnu"，所以所有
+#   产物实际落在 target/x86_64-pc-windows-gnu/{debug,release}/，而老版本本脚本
+#   和 build.ps1 删的都是 target/debug/incremental 这类**不带 triple 的路径**。
+#   结果：闸门命中了 176 GB 的 target/，却只删掉一个几乎为空的 target/debug/，
+#   target/x86_64-pc-windows-gnu/debug/incremental 独自涨到 85 GB / 901 个会话目录；
+#   target-gnu-cli / target-gnu-gui / target-gnu-test 三个独立 CARGO_TARGET_DIR
+#   更是完全不在清理范围内。现在改为「按 target 根 + 自动识别 triple 子目录」枚举，
+#   不再依赖硬编码路径。
 #
 # ⚠ 所有删除均走 lib\Permanently.ps1 永久删除（绕回收站）。
 #   历史坑见其头部注释：Remove-Item 会把 target/ 搬进回收站，磁盘已用不降
 #   —— 曾 6 天堆出 262 GB 回收站垃圾。
+#
+# ⚠ 清理永不触碰 release/bundle/（NSIS 安装包）与 release 根下的 *.exe，
+#   否则发版流水线（publish.ps1 复用产物路径）会在清缓存后被断掉。
 # =============================================================================
 
 param(
-    [switch]$Deep,         # 深度清理：连 target/debug 全目录一起清（含 deps）
-    [switch]$Aggressive    # 激进模式：完全清理 target/ 目录（等同于 cargo clean）
+    [switch]$Deep,          # 深度清理：连 debug/ 整目录一起清（含 deps）
+    [switch]$Aggressive,    # 激进模式：target 根目录全清（连 release 产物）
+    [switch]$Guard,         # 体积闸门：超过 -LimitGB 才动手，逐级升档
+    [double]$LimitGB = 50,  # -Guard 阈值（GB）
+    [string[]]$Roots = @(), # 覆盖默认 target 根清单（一般不用传）
+    [switch]$DryRun         # 只列出将要删除的目录和体积，不实际删除
 )
 
 $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Definition
@@ -27,67 +44,191 @@ $projectRoot = Split-Path -Parent $projectRoot
 # 载入永久删除工具（绕回收站直接释放磁盘空间）
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Definition) "lib\Permanently.ps1")
 
+function Die([string]$m) { Write-Host "[中止] $m" -ForegroundColor Red; exit 1 }
+function Info([string]$m) { Write-Host $m -ForegroundColor Cyan }
+function Warn([string]$m) { Write-Host $m -ForegroundColor Yellow }
+
+# ── target 根目录清单 ────────────────────────────────────────────────────────
+# 本仓库同时在用 4 个 target 根：target（历史/裸命令）、target-gnu-cli、
+# target-gnu-gui、target-gnu-test（.sinocode/*.ps1 各自设 CARGO_TARGET_DIR）。
+# 环境变量 CARGO_TARGET_DIR 若被外部脚本改写，也纳入清理范围。
+function Get-TargetRoots {
+    param([string[]]$Override)
+    $list = @()
+    if ($Override -and $Override.Count -gt 0) {
+        foreach ($r in $Override) {
+            $list += $(if ([System.IO.Path]::IsPathRooted($r)) { $r } else { Join-Path $projectRoot $r })
+        }
+        return @($list | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -Unique)
+    }
+    foreach ($n in @("target", "target-gnu-cli", "target-gnu-gui", "target-gnu-test")) {
+        $list += (Join-Path $projectRoot $n)
+    }
+    if ($env:CARGO_TARGET_DIR) {
+        $tr = $env:CARGO_TARGET_DIR
+        if (-not [System.IO.Path]::IsPathRooted($tr)) { $tr = Join-Path $projectRoot $tr }
+        $list += $tr
+    }
+    return @($list | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -Unique)
+}
+
+# ── 自动识别某 target 根下的 profile 目录（debug / release）──────────────────
+# cargo 的布局有两种：<root>/debug 与 <root>/<triple>/debug。判据用「该一级子目录
+# 里是否有 debug/release」，因此无需硬编码 triple 名，交叉编译新增目标也不用改脚本。
+function Get-ProfileDirs {
+    param([string]$TargetRoot)
+    $found = @()
+    foreach ($p in @("debug", "release")) {
+        $d = Join-Path $TargetRoot $p
+        if (Test-Path -LiteralPath $d) { $found += $d }
+    }
+    try {
+        foreach ($sub in @(Get-ChildItem -LiteralPath $TargetRoot -Directory -Force -ErrorAction Stop)) {
+            foreach ($p in @("debug", "release")) {
+                $d = Join-Path $sub.FullName $p
+                if (Test-Path -LiteralPath $d) { $found += $d }
+            }
+        }
+    } catch { }
+    return @($found | Select-Object -Unique)
+}
+
+# ── 目录体积（字节）─────────────────────────────────────────────────────────
+# 手工会栈遍历 + DirectoryInfo.GetFiles()：一次系统调用拿一整目录的长度，
+# 在百万级文件的 target 树上比 Get-ChildItem -Recurse 快一个量级。
+# 跳过 reparse point（symlink/junction）避免重复计数与环路。
+function Get-DirSizeBytes {
+    param([string]$Path)
+    $total = [long]0
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($Path)
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        try {
+            $di = [System.IO.DirectoryInfo]::new($dir)
+            foreach ($f in $di.GetFiles()) {
+                try { $total += $f.Length } catch { }
+            }
+            foreach ($sd in $di.GetDirectories()) {
+                if ($sd.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+                $stack.Push($sd.FullName)
+            }
+        } catch { }
+    }
+    return $total
+}
+
+function Get-RepoSizeGB {
+    $bytes = Get-DirSizeBytes -Path $projectRoot
+    return [math]::Round($bytes / 1GB, 2)
+}
+
+# 永久删除一个路径（目录或按通配符批量删文件），DryRun 时只报告
+$script:FreedGB = 0.0
+function Remove-CachePath {
+    param([string]$Path, [string]$Label)
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    if ($DryRun) {
+        $gb = [math]::Round((Get-DirSizeBytes -Path $Path) / 1GB, 2)
+        Warn "  [DryRun] 将永久删除 $Label（$gb GB）"
+        return
+    }
+    $r = Remove-DirPermanently -Path $Path
+    if ($null -ne $r) { $script:FreedGB += [double]$r }
+}
+
+# ── 档位 1（默认）：增量缓存 + examples + 前端缓存 ──────────────────────────
+# incremental 是最大膨胀源（实测 85 GB / 901 个会话目录），也是 rustc ICE 的
+# 反复发根源；清掉它不动 deps，重编代价最小。
+function Invoke-LightClean {
+    param([string[]]$TargetRoots)
+    foreach ($root in $TargetRoots) {
+        foreach ($prof in (Get-ProfileDirs -TargetRoot $root)) {
+            Remove-CachePath (Join-Path $prof "incremental") "$prof/incremental/"
+            Remove-CachePath (Join-Path $prof "examples") "$prof/examples/"
+        }
+    }
+    Remove-CachePath (Join-Path $projectRoot "gui/node_modules/.vite") "Vite cache"
+    Remove-CachePath (Join-Path $projectRoot "gui/dist") "gui/dist/"
+}
+
+# ── 档位 2（-Deep）：整个 debug 树（含 deps）───────────────────────────────
+# release 树一律保留 —— 发版产物与链接缓存都在那边。
+function Invoke-DeepClean {
+    param([string[]]$TargetRoots)
+    foreach ($root in $TargetRoots) {
+        foreach ($prof in (Get-ProfileDirs -TargetRoot $root)) {
+            if ((Split-Path $prof -Leaf) -eq "debug") {
+                Remove-CachePath $prof "$prof/ (Deep)"
+            }
+        }
+    }
+}
+
+# ── 档位 3（-Guard 的最后一级）：release 中间产物 ──────────────────────────
+# 只删 deps/ 与 build/，保留 bundle/（NSIS 安装包）、release 根下的 *.exe 与
+# resources/。代价：下次 release 构建全量重编依赖。
+function Invoke-ReleaseClean {
+    param([string[]]$TargetRoots)
+    foreach ($root in $TargetRoots) {
+        foreach ($prof in (Get-ProfileDirs -TargetRoot $root)) {
+            if ((Split-Path $prof -Leaf) -ne "release") { continue }
+            Remove-CachePath (Join-Path $prof "deps") "$prof/deps/"
+            Remove-CachePath (Join-Path $prof "build") "$prof/build/"
+        }
+    }
+}
+
+# ── 主流程 ───────────────────────────────────────────────────────────────────
+$targetRoots = Get-TargetRoots -Override $Roots
+if ($targetRoots.Count -eq 0) { Warn "未发现任何 target 根目录（$projectRoot 下无 target*/）" }
+
 if ($Aggressive) {
-    Write-Host "=== Aggressive Clean: removing entire target/ ===" -ForegroundColor Red
-    Set-Location $projectRoot
-    cargo clean
-    Write-Host "=== Done ===" -ForegroundColor Green
+    Warn "=== Aggressive：清空全部 target 根目录（含 release 产物，下次发版必须重编）==="
+    Warn "受影响：$($targetRoots -join ', ')"
+    foreach ($root in $targetRoots) { Remove-CachePath $root "target root: $(Split-Path $root -Leaf)/" }
+    Info ("已永久释放 {0:N2} GB（未进回收站）" -f $script:FreedGB)
     exit 0
 }
 
-Write-Host "=== Cleaning build cache ($(
-    if ($Deep) { 'Deep' } else { 'Light' }) mode) ===" -ForegroundColor Cyan
-
-# 通用小助手：目录存在才清，永久删除
-function Remove-DirIfExists([string]$Path, [string]$Label) {
-    if (Test-Path $Path) {
-        Write-Host "Cleaning $Label..." -ForegroundColor Yellow
-        Remove-DirPermanently -Path $Path | Out-Null
-        Write-Host "  Done" -ForegroundColor Green
+if ($Guard) {
+    $before = Get-RepoSizeGB
+    Info "=== 体积闸门：仓库 $before GB / 阈值 $LimitGB GB ==="
+    if ($before -le $LimitGB) {
+        Write-Host "[OK] 仓库体积 $before GB 未超过 $LimitGB GB，无需清理" -ForegroundColor Green
+        exit 0
     }
-}
+    if (-not $DryRun) { Warn "仓库体积超标，开始逐级升档清理" }
 
-# ── 1. 轻度清理目标（默认与 Deep 都执行）────────────────────────────────────
-# 增量编译缓存：最大膨胀源（实测 22G/246 个会话目录），且是 rustc ICE 的根源；
-# 清除后 deps 缓存（target/debug/deps）原样保留，重编代价小。
-Remove-DirIfExists (Join-Path $projectRoot "target/debug/incremental") "target/debug/incremental/"
-Remove-DirIfExists (Join-Path $projectRoot "target/debug/examples") "target/debug/examples/"
-Remove-DirIfExists (Join-Path $projectRoot "target/release/incremental") "target/release/incremental/"
-
-# ── 2. Deep 附加项：整个 target/debug（含 11G 级 deps，全量重编代价大）──────
-if ($Deep) {
-    Remove-DirIfExists (Join-Path $projectRoot "target/debug") "target/debug/ (Deep)"
-}
-
-# ── 3. release 侧的 pdb / build 中间产物 ────────────────────────────────────
-$releaseDir = Join-Path $projectRoot "target/release"
-if (Test-Path $releaseDir) {
-    # 清理 deps/ 中的 .pdb 和中间产物
-    $releaseDeps = Join-Path $releaseDir "deps"
-    if (Test-Path $releaseDeps) {
-        Write-Host "Cleaning release/deps/*.pdb..." -ForegroundColor Yellow
-        Remove-FilesPermanently -Dir $releaseDeps -Filter "*.pdb" | Out-Null
-        Write-Host "  Done" -ForegroundColor Green
+    $tiers = @(
+        @{ Name = "档位1 增量缓存+examples"; Action = { Invoke-LightClean $targetRoots } },
+        @{ Name = "档位2 debug 全树"; Action = { Invoke-DeepClean $targetRoots } },
+        @{ Name = "档位3 release 中间产物（保留 bundle/ 与 *.exe）"; Action = { Invoke-ReleaseClean $targetRoots } }
+    )
+    foreach ($t in $tiers) {
+        Warn "--- $($t.Name) ---"
+        & $t.Action
+        $now = Get-RepoSizeGB
+        Info ("  当前仓库体积 {0} GB（本轮已释放 {1:N2} GB）" -f $now, $script:FreedGB)
+        if ($now -le $LimitGB) {
+            Write-Host "[OK] 已降到 $now GB（阈值 $LimitGB GB），停止升档" -ForegroundColor Green
+            exit 0
+        }
     }
-
-    # 清理 build/ 目录
-    $releaseBuild = Join-Path $releaseDir "build"
-    Remove-DirIfExists $releaseBuild "release/build/"
+    if ($DryRun) { Warn "演练到最后一档：实际执行会释放上述体积；当前仍为 $now GB > $LimitGB GB"; exit 0 }
+    Warn "已清到最后一档仍为 $now GB > $LimitGB GB：release 依赖缓存也清完了。"
+    Warn "剩余是源码 / .git / gui/node_modules；再压只能 -Aggressive（连发布产物一起删）。"
+    exit 0
 }
 
-# ── 4. 清理前端缓存 ──────────────────────────────────────────────────────────
-$viteCache = Join-Path $projectRoot "gui/node_modules/.vite"
-Remove-DirIfExists $viteCache "Vite cache"
+$mode = if ($Deep) { 'Deep' } else { 'Light' }
+Info "=== Cleaning build cache ($mode mode) ==="
+Invoke-LightClean $targetRoots
+if ($Deep) { Invoke-DeepClean $targetRoots }
 
-$guiDist = Join-Path $projectRoot "gui/dist"
-Remove-DirIfExists $guiDist "gui/dist/"
-
-# ── 5. 显示当前 target/ 大小 ────────────────────────────────────────────────
-$targetDir = Join-Path $projectRoot "target"
-if (Test-Path $targetDir) {
-    $remaining = (Get-ChildItem -Path $targetDir -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
-    $remainingGB = [math]::Round($remaining / 1GB, 2)
-    Write-Host "`nRemaining target/ size: $remainingGB GB" -ForegroundColor Gray
+foreach ($root in $targetRoots) {
+    $gb = [math]::Round((Get-DirSizeBytes -Path $root) / 1GB, 2)
+    Info ("  {0} 剩余 {1} GB" -f (Split-Path $root -Leaf), $gb)
 }
-
-Write-Host "`nCleanup completed! Use -Deep for full debug cleanup, -Aggressive for cargo clean." -ForegroundColor Green
+Info ("已永久释放 {0:N2} GB（未进回收站）" -f $script:FreedGB)
+Info "Clean completed. -Deep 清 debug 全树；-Guard -LimitGB 50 为体积闸门；-Aggressive 全清（含 release）。"

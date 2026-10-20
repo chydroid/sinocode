@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - Subagent 子代理系统
 // =============================================================================
-// 参考 Claude Code 的 Subagent 架构设计：
+// 参考 Subagent 架构设计：
 // - 子代理是拥有独立上下文窗口的隔离 Agent 实例
 // - 子代理从零开始，不继承主对话历史
 // - 多个子代理可以并行执行
@@ -12,6 +12,8 @@
 
 use crate::convert::tool_to_definition;
 use crate::error::{CoreError, CoreResult};
+use futures::FutureExt;
+use serde::{Deserialize, Serialize};
 use sinocode_models::provider::ModelProvider;
 use sinocode_models::router::ModelRouter;
 use sinocode_models::types::{
@@ -20,8 +22,6 @@ use sinocode_models::types::{
 };
 use sinocode_tools::executor::ToolExecutor;
 use sinocode_tools::types::{RiskLevel, Tool, ToolCategory};
-use futures::FutureExt;
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -148,7 +148,7 @@ pub const PLAN_MAX_TOKENS_FALLBACK: usize = 180_000;
 pub const GENERAL_MAX_ITERATIONS: usize = 150;
 pub const GENERAL_MAX_TOKENS_FALLBACK: usize = 180_000;
 
-// 保持旧常量名作为 deprecated alias，让旧代码不会立刻编译挂（agent.rs 里还有多处硬引用）
+// 保持旧常量名作为 deprecated alias，让旧代码不会立刻编译挂（agent/ 里还有多处硬引用）
 pub const EXPLORE_MAX_TOKENS: usize = EXPLORE_MAX_TOKENS_FALLBACK;
 pub const PLAN_MAX_TOKENS: usize = PLAN_MAX_TOKENS_FALLBACK;
 pub const GENERAL_MAX_TOKENS: usize = GENERAL_MAX_TOKENS_FALLBACK;
@@ -394,7 +394,7 @@ pub enum ModelSelectionStrategy {
 
 /// 子代理执行模式
 ///
-/// 参考 Claude Code 的 Fork Subagents 设计：
+/// 参考 Fork Subagents 设计：
 /// - Inline: 同进程同上下文执行（默认）
 /// - Fork: 独立上下文，共享文件系统
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -537,27 +537,27 @@ impl Default for SubagentConfig {
 // =============================================================================
 
 /// 子代理运行中的单步进度（v1.0.425 P5）。
-    ///
-    /// 与 [`SubagentProgressEvent`]（任务**完成**）区别：这是**进行中**的
-    /// 事件，每轮工具调用触发一次，用于长时间等待中展示"它在干什么"。
-    #[derive(Debug, Clone)]
-    pub struct SubagentStepEvent {
-/// 子代理 id（同时是 read_tool_result 的取回键）
-pub id: String,
-/// 子代理名称
-pub name: String,
-/// 当前已迭代轮次（1 起）
-pub iteration: usize,
-/// 迭代上限
-pub max_iterations: usize,
-/// 本轮执行的工具名
-pub tool: String,
-/// 该工具的关键参数摘要（如 read_file 的文件路径）
-pub target: String,
-/// 已消耗 token（输入+输出累计）
-pub tokens_used: usize,
-/// 本批中该子代理的完成次序（0 起，未完成时为当前已完成数）
-pub completed_before: usize,
+///
+/// 与 [`SubagentProgressEvent`]（任务**完成**）区别：这是**进行中**的
+/// 事件，每轮工具调用触发一次，用于长时间等待中展示"它在干什么"。
+#[derive(Debug, Clone)]
+pub struct SubagentStepEvent {
+    /// 子代理 id（同时是 read_tool_result 的取回键）
+    pub id: String,
+    /// 子代理名称
+    pub name: String,
+    /// 当前已迭代轮次（1 起）
+    pub iteration: usize,
+    /// 迭代上限
+    pub max_iterations: usize,
+    /// 本轮执行的工具名
+    pub tool: String,
+    /// 该工具的关键参数摘要（如 read_file 的文件路径）
+    pub target: String,
+    /// 已消耗 token（输入+输出累计）
+    pub tokens_used: usize,
+    /// 本批中该子代理的完成次序（0 起，未完成时为当前已完成数）
+    pub completed_before: usize,
 }
 
 /// 运行中进度回调类型。
@@ -603,44 +603,44 @@ pub fn extract_tool_target(args: &serde_json::Value) -> String {
 /// 子代理执行结果
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubagentResult {
-/// 子代理 ID
-pub id: String,
-/// 子代理名称
-pub name: String,
-/// 子代理类型
-pub agent_type: SubagentType,
-/// 最终文本输出
-pub output: String,
-/// 使用的 Token 总数（= 输入 + 输出，保留以兼容旧字段/IPC 消费方）
-pub tokens_used: usize,
-/// v1.0.392：输入 Token（账单口径：Anthropic 含缓存读取/创建）
-#[serde(default)]
-pub input_tokens_used: usize,
-/// v1.0.392：输出 Token
-#[serde(default)]
-pub output_tokens_used: usize,
-/// 执行的迭代次数
-pub iterations: usize,
-/// 是否成功完成
-pub success: bool,
-/// 错误信息（如果有）
-pub error: Option<String>,
-/// 执行时间（毫秒）
-pub duration_ms: u64,
-/// v1.0.464：「实际落盘」账本 —— 本子代理**成功写入磁盘**的文件路径（去重、保序）。
-///
-/// # 为什么要它
-/// 此前父代理只能读到子代理**自述**的「已修复 / 已改动」，无法区分
-/// 「真的写进了磁盘」与「只是计划、或 edit_file 因 old_str 不匹配而失败后被误报」。
-/// 2026-10-15 会话实证：general-3 自述修好 `bullet.py` 三处，其中一处从未落盘，
-/// 父代理只能逐文件重读核实、再亲手改一遍（多花数轮 + 重复劳动）。
-/// 把执行侧的真实账本随结论回交，父代理可直接判断哪些改动可信、哪些必须亲自补做。
-#[serde(default)]
-pub files_written: Vec<String>,
-/// v1.0.464：写类工具（write_file/edit_file/delete_file/move_file）**执行失败**的次数。
-/// 与 `files_written` 合看：非零且账本为空 = 「只报告未落盘」，是最需要主代理警惕的形态。
-#[serde(default)]
-pub write_failures: usize,
+    /// 子代理 ID
+    pub id: String,
+    /// 子代理名称
+    pub name: String,
+    /// 子代理类型
+    pub agent_type: SubagentType,
+    /// 最终文本输出
+    pub output: String,
+    /// 使用的 Token 总数（= 输入 + 输出，保留以兼容旧字段/IPC 消费方）
+    pub tokens_used: usize,
+    /// v1.0.392：输入 Token（账单口径：Anthropic 含缓存读取/创建）
+    #[serde(default)]
+    pub input_tokens_used: usize,
+    /// v1.0.392：输出 Token
+    #[serde(default)]
+    pub output_tokens_used: usize,
+    /// 执行的迭代次数
+    pub iterations: usize,
+    /// 是否成功完成
+    pub success: bool,
+    /// 错误信息（如果有）
+    pub error: Option<String>,
+    /// 执行时间（毫秒）
+    pub duration_ms: u64,
+    /// v1.0.464：「实际落盘」账本 —— 本子代理**成功写入磁盘**的文件路径（去重、保序）。
+    ///
+    /// # 为什么要它
+    /// 此前父代理只能读到子代理**自述**的「已修复 / 已改动」，无法区分
+    /// 「真的写进了磁盘」与「只是计划、或 edit_file 因 old_str 不匹配而失败后被误报」。
+    /// 2026-10-15 会话实证：general-3 自述修好 `bullet.py` 三处，其中一处从未落盘，
+    /// 父代理只能逐文件重读核实、再亲手改一遍（多花数轮 + 重复劳动）。
+    /// 把执行侧的真实账本随结论回交，父代理可直接判断哪些改动可信、哪些必须亲自补做。
+    #[serde(default)]
+    pub files_written: Vec<String>,
+    /// v1.0.464：写类工具（write_file/edit_file/delete_file/move_file）**执行失败**的次数。
+    /// 与 `files_written` 合看：非零且账本为空 = 「只报告未落盘」，是最需要主代理警惕的形态。
+    #[serde(default)]
+    pub write_failures: usize,
 }
 
 /// 子代理单次运行的原始产出（内部流转用，v1.0.464）
@@ -669,20 +669,20 @@ struct SubagentRunOutcome {
 /// 「谁先完成了」，把等待变成可感知的进度。
 #[derive(Debug, Clone)]
 pub struct SubagentProgressEvent {
-/// 该子代理在批次中的提交序号（0 起）
-pub seq: usize,
-/// 子代理名称（如 `explore-2`）
-pub name: String,
-/// 是否成功
-pub success: bool,
-/// 本个子代理自身耗时（毫秒）
-pub duration_ms: u64,
-/// 截至此刻全批已完成数
-pub completed: usize,
-/// 全批总数
-pub total: usize,
-/// 完整结果（供提前消费；注意模型侧仍等批末统一返回）
-pub result: SubagentResult,
+    /// 该子代理在批次中的提交序号（0 起）
+    pub seq: usize,
+    /// 子代理名称（如 `explore-2`）
+    pub name: String,
+    /// 是否成功
+    pub success: bool,
+    /// 本个子代理自身耗时（毫秒）
+    pub duration_ms: u64,
+    /// 截至此刻全批已完成数
+    pub completed: usize,
+    /// 全批总数
+    pub total: usize,
+    /// 完整结果（供提前消费；注意模型侧仍等批末统一返回）
+    pub result: SubagentResult,
 }
 
 /// 批次内进度回调类型。
@@ -945,18 +945,12 @@ pub fn readonly_subagent_toolset() -> Vec<String> {
 pub fn general_subagent_toolset() -> Vec<String> {
     let mut tools = readonly_subagent_toolset();
     tools.extend(
-        [
-            "write_file",
-            "edit_file",
-            "run_command",
-            "todo_write",
-        ]
-        .iter()
-        .map(|s| s.to_string()),
+        ["write_file", "edit_file", "run_command", "todo_write"]
+            .iter()
+            .map(|s| s.to_string()),
     );
     tools
 }
-
 
 mod impl_core;
 mod impl_execute;

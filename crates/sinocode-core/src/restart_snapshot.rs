@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 重启快照（崩溃恢复）
 // =============================================================================
-// 借鉴 jcode `restart_snapshot`：进程退出前保存当前活跃会话 ID，
+// 进程退出前保存当前活跃会话 ID
 // 下次启动时若快照未过期则自动恢复，避免用户手动 --resume <id>。
 //
 // 核心能力：
@@ -11,7 +11,7 @@
 // 4. set_auto_restore_on_next_start：标记下次启动时自动恢复
 // 5. is_crash_recovery：基于 PID 检测上次是否为崩溃退出
 //
-// 崩溃检测机制（借鉴 jcode `pid_alive` 集成）：
+// 崩溃检测机制（集成）：
 // - save_current_snapshot 保存当前进程 PID 到快照
 // - 下次启动时，检查快照中的 PID 是否仍存活：
 //   * PID 不存活 → 上次进程已退出（可能是崩溃或被 kill）
@@ -21,14 +21,14 @@
 // 快照时效：AUTO_RESTORE_CRASH_MAX_AGE_HOURS = 24 小时
 // =============================================================================
 
-use sinocode_tools::process_tree::{current_pid, is_pid_alive};
 use serde::{Deserialize, Serialize};
+use sinocode_tools::process_tree::{current_pid, is_pid_alive};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
 /// 自动恢复的最大快照年龄（小时）
 ///
-/// 借鉴 jcode `AUTO_RESTORE_CRASH_MAX_AGE_HOURS = 24`：
+
 /// 超过 24 小时的快照视为过期，不自动恢复。
 const AUTO_RESTORE_CRASH_MAX_AGE_HOURS: i64 = 24;
 
@@ -56,7 +56,7 @@ pub struct RestartSnapshot {
     pub auto_restore: bool,
     /// 保存快照时的进程 PID（用于崩溃检测）
     ///
-    /// 借鉴 jcode `pid_alive`：启动时检查该 PID 是否仍存活，
+    /// 启动时检查该 PID 是否仍存活
     /// 若不存活则判定为崩溃/异常退出，触发自动恢复。
     /// 旧格式快照可能缺少此字段（`#[serde(default)]` 兼容）。
     #[serde(default)]
@@ -158,12 +158,12 @@ fn read_snapshot_from(path: &Path) -> Option<RestartSnapshot> {
 // 公共 API
 // =============================================================================
 
-/// 保存当前活跃会话快照（借鉴 jcode `save_current_snapshot`）
+/// 保存当前活跃会话快照
 ///
 /// 在进程退出前调用，记录当前活跃的会话 ID 列表。
 /// 下次启动时，若快照未过期且标记 auto_restore，则自动恢复最后一个会话。
 ///
-/// 借鉴 jcode `pid_alive`：同时保存当前进程 PID，用于崩溃检测。
+/// 同时保存当前进程 PID，用于崩溃检测。
 pub fn save_current_snapshot(sessions: Vec<RestartSnapshotSession>) -> Option<()> {
     let path = snapshot_path()?;
     let snapshot = RestartSnapshot {
@@ -176,7 +176,7 @@ pub fn save_current_snapshot(sessions: Vec<RestartSnapshotSession>) -> Option<()
     write_snapshot_to(&path, &snapshot)
 }
 
-/// 加载快照（借鉴 jcode `load_snapshot`）
+/// 加载快照
 ///
 /// 若快照文件不存在、解析失败或超过 AUTO_RESTORE_CRASH_MAX_AGE_HOURS，返回 None。
 pub fn load_snapshot() -> Option<RestartSnapshot> {
@@ -184,7 +184,7 @@ pub fn load_snapshot() -> Option<RestartSnapshot> {
     read_snapshot_from(&path)
 }
 
-/// 清除快照（借鉴 jcode `clear_snapshot`）
+/// 清除快照
 ///
 /// 在正常退出时调用，避免下次启动时误恢复。
 pub fn clear_snapshot() {
@@ -199,7 +199,7 @@ pub fn clear_snapshot() {
     }
 }
 
-/// 设置下次启动时是否自动恢复（借鉴 jcode `set_auto_restore_on_next_start`）
+/// 设置下次启动时是否自动恢复
 ///
 /// 修改现有快照的 auto_restore 字段。若快照不存在则无操作。
 pub fn set_auto_restore_on_next_start(auto_restore: bool) {
@@ -216,7 +216,7 @@ pub fn set_auto_restore_on_next_start(auto_restore: bool) {
 /// 返回 Some(session_id) 表示应自动恢复该会话，None 表示无需恢复。
 /// 仅当快照存在、未过期、且 auto_restore=true 时返回会话 ID。
 ///
-/// 借鉴 jcode `pid_alive` 集成：若快照中保存了 PID 且该 PID 仍存活，
+/// 集成：若快照中保存了 PID 且该 PID 仍存活
 /// 说明上次进程仍在运行（可能是多实例），不自动恢复。
 pub fn get_restorable_session() -> Option<String> {
     let snapshot = load_snapshot()?;
@@ -244,7 +244,7 @@ pub fn get_restorable_session() -> Option<String> {
     snapshot.sessions.last().map(|s| s.session_id.clone())
 }
 
-/// 检查当前是否为崩溃恢复场景（借鉴 jcode `is_crash_recovery`）
+/// 检查当前是否为崩溃恢复场景
 ///
 /// 判定条件：
 /// 1. 快照存在且未过期

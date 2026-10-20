@@ -165,8 +165,7 @@ impl ScriptEngine {
         // rhai 1.x 没有 `set_max_time`；正规途径是 `on_progress` 回调：
         // 每 N 个操作被调用一次，返回 `Some(token)` 立即终止脚本。
         // 这里用「操作数 × 单操作最坏耗时」估算时间片，保守取值。
-        let deadline = std::time::Instant::now()
-            + Duration::from_millis(limits.timeout_ms.max(1));
+        let deadline = std::time::Instant::now() + Duration::from_millis(limits.timeout_ms.max(1));
         engine.on_progress(move |ops| {
             if std::time::Instant::now() >= deadline {
                 Some(Dynamic::from("__sinocode_script_timeout__"))
@@ -219,11 +218,7 @@ impl ScriptEngine {
     }
 
     /// 带作用域求值
-    pub fn eval_with_scope(
-        &self,
-        scope: &mut Scope,
-        ast: &AST,
-    ) -> Result<Dynamic, ScriptError> {
+    pub fn eval_with_scope(&self, scope: &mut Scope, ast: &AST) -> Result<Dynamic, ScriptError> {
         self.engine
             .eval_ast_with_scope::<Dynamic>(scope, ast)
             .map_err(map_rhai_error)

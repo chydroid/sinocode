@@ -22,7 +22,7 @@ pub(super) async fn execute_read_file(
 
     // ── 参数解析前置（offset/limit/start_line/end_line）：供大文件预检与行切片使用 ──
     // 支持 offset/limit 按行读取（0-based）；同时兼容 start_line/end_line（1-based），
-    // 借鉴 jcode read 的两种行范围风格，二者不可混用。
+    // 两种行范围风格，二者不可混用。
     // R-v1.0.307 对齐 read_file_lines：start_line 兼容 start 别名、end_line 兼容 end 别名、
     // limit 兼容 line_count 别名，避免模型换个参数名就报"缺少必需参数"。
     let offset_arg = get_optional_u64_arg(args, "offset");
@@ -150,10 +150,8 @@ pub(super) async fn execute_read_file(
         if len > READ_STREAM_THRESHOLD_BYTES {
             detect_binary_head(&full_path, len).await?;
 
-            let (page_lines, page_bytes) =
-                read_page_budget(limit, context.max_file_read_size);
-            let page =
-                read_file_page_streaming(&full_path, offset, page_lines, page_bytes).await?;
+            let (page_lines, page_bytes) = read_page_budget(limit, context.max_file_read_size);
+            let page = read_file_page_streaming(&full_path, offset, page_lines, page_bytes).await?;
 
             // 【v1.0.429】元信息一律以**实际跳过的行数**为基准，不用传入的 offset。
             //
@@ -250,7 +248,7 @@ pub(super) async fn execute_read_file(
     let raw_bytes = match tokio::fs::read(&full_path).await {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // 借鉴 jcode read：文件不存在时给出相似文件建议，帮助模型从
+            // 文件不存在时给出相似文件建议，帮助模型从
             // 路径拼写错误/臆造路径中恢复，提升工具调用成功率。
             // 增强：先同目录扫描，无结果时向上层目录递归搜索同名/相似文件，
             // 覆盖模型臆造整个目录（如 config/database.php 实际在 src/Core/Database.php）的场景。
@@ -366,7 +364,7 @@ pub(super) async fn execute_read_file(
                 let mut keep = 0usize;
                 for (i, l) in all_lines[start..end].iter().enumerate() {
                     let cost = format_read_line(l).len() + 8; // +8：行号与制表符开销
-                    // keep>0 才允许中断：保证至少输出一行，不会因单行超限返回空
+                                                              // keep>0 才允许中断：保证至少输出一行，不会因单行超限返回空
                     if acc + cost > byte_budget && keep > 0 {
                         btr = true;
                         break;
@@ -424,13 +422,13 @@ pub(super) async fn execute_read_file(
 pub(super) fn finish_read_file(
     full_path: &Path,
     lines: &[&str],
-    first_line: usize,      // 1-based
+    first_line: usize, // 1-based
     has_more: bool,
-    total_lines: usize,     // 精确值或下界
+    total_lines: usize, // 精确值或下界
     total_is_exact: bool,
     byte_truncated: bool,
     with_hashes: bool,
-    file_is_blank: bool,    // 整个文件是否只有空白
+    file_is_blank: bool, // 整个文件是否只有空白
 ) -> String {
     let shown_lines = lines.len();
 
@@ -520,14 +518,16 @@ pub(super) fn finish_read_file(
             READ_PAGE_MAX_LINES
         ));
         // 参考要点 4：大文件不要从第 1 行硬读，优先搜索定位
-        out.push_str("[提示] 文件较大且只需查特定内容时，建议先用 search_files 的 content 参数定位行号，\
-             再用 offset/limit 读取该处，避免逐页翻。\n");
+        out.push_str(
+            "[提示] 文件较大且只需查特定内容时，建议先用 search_files 的 content 参数定位行号，\
+             再用 offset/limit 读取该处，避免逐页翻。\n",
+        );
     }
 
     out
 }
 
-/// 读取文件时单行最大长度（借鉴 jcode read 的 MAX_LINE_LEN=2000）。
+/// 读取文件时单行最大长度（MAX_LINE_LEN=2000）。
 /// 超过该长度的行截断显示，避免单行超长内容撑爆上下文。
 pub(crate) const MAX_READ_LINE_LEN: usize = 2000;
 
@@ -547,7 +547,10 @@ pub(crate) const MAX_READ_LINE_LEN: usize = 2000;
 ///
 /// 脚本拿大页是双额度的自然延伸：它在沙箱里多读一些，过滤聚合后只把摘要
 /// 交给模型。若脚本与模型共享同一个页额度，它就只是在重复模型已有的工作。
-pub(super) fn read_page_budget(explicit_limit: Option<usize>, max_file_read_size: usize) -> (usize, usize) {
+pub(super) fn read_page_budget(
+    explicit_limit: Option<usize>,
+    max_file_read_size: usize,
+) -> (usize, usize) {
     let script = script_result_mode();
     let (default_lines, default_bytes) = if script {
         (SCRIPT_READ_PAGE_MAX_LINES, SCRIPT_READ_PAGE_MAX_BYTES)
@@ -556,10 +559,7 @@ pub(super) fn read_page_budget(explicit_limit: Option<usize>, max_file_read_size
     };
     match explicit_limit {
         Some(l) => (l.max(1), max_file_read_size.max(1)),
-        None => (
-            default_lines,
-            default_bytes.min(max_file_read_size).max(1),
-        ),
+        None => (default_lines, default_bytes.min(max_file_read_size).max(1)),
     }
 }
 
@@ -809,13 +809,14 @@ pub(crate) async fn count_lines_streaming(
             }
         }
         buf.clear();
-        let n = reader
-            .read_until(b'\n', &mut buf)
-            .await
-            .map_err(|e| ToolError::ExecutionFailed {
-                tool: "read_file".to_string(),
-                message: format!("读取 文件 失败: {}", io_error_reason(&e)),
-            })?;
+        let n =
+            reader
+                .read_until(b'\n', &mut buf)
+                .await
+                .map_err(|e| ToolError::ExecutionFailed {
+                    tool: "read_file".to_string(),
+                    message: format!("读取 文件 失败: {}", io_error_reason(&e)),
+                })?;
         if n == 0 {
             break;
         }
@@ -840,10 +841,12 @@ pub(crate) async fn count_lines_streaming(
 pub(crate) async fn detect_binary_head(path: &std::path::Path, file_len: u64) -> ToolResult<()> {
     use tokio::io::AsyncReadExt;
 
-    let mut f = tokio::fs::File::open(path).await.map_err(|e| ToolError::ExecutionFailed {
-        tool: "read_file".to_string(),
-        message: format!("打开 文件 失败: {}", io_error_reason(&e)),
-    })?;
+    let mut f = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "read_file".to_string(),
+            message: format!("打开 文件 失败: {}", io_error_reason(&e)),
+        })?;
     let mut head = vec![0u8; 8192];
     let n = f.read(&mut head).await.unwrap_or(0);
     if head[..n].contains(&0x00) {
@@ -871,7 +874,7 @@ pub(crate) fn format_read_line(line: &str) -> String {
     }
 }
 
-/// 扫描目标文件所在目录，找出文件名相近的文件作为建议（借鉴 jcode read）。
+/// 扫描目标文件所在目录，找出文件名相近的文件作为建议。
 /// 用于文件不存在时帮助模型从路径拼写错误中恢复。
 pub(crate) fn find_similar_files(path: &Path) -> Vec<String> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -1038,8 +1041,7 @@ pub(super) fn similar_candidate_matches(file_name_lower: &str, stem: &str) -> bo
     // v1.0.463 修复：双向包含若被包含一方仅 1~2 字符，会误匹配几乎所有目标
     // （如目标 "changelog" 含单字符 "r"/"u" → 把 E:\tmp\r.json 这类无关文件当相似建议）。
     // 要求候选 stem 至少 3 个字符，杜绝极短候选污染建议列表。
-    let stem_match =
-        name_stem.len() >= 3 && (name_stem.contains(stem) || stem.contains(name_stem));
+    let stem_match = name_stem.len() >= 3 && (name_stem.contains(stem) || stem.contains(name_stem));
     if !stem_match {
         return false;
     }
@@ -1074,12 +1076,9 @@ pub(super) fn similar_candidate_matches(file_name_lower: &str, stem: &str) -> bo
 /// [ripgrep_list_files] 的同步版本：供 read_file 路径纠错等同步调用点使用，
 /// 返回全部文件路径；rg 缺失或执行失败返回 None 由调用方回退。
 pub(super) fn ripgrep_list_files_blocking(search_base: &Path) -> Option<Vec<PathBuf>> {
-    let rg_program: PathBuf =
-        resolve_bundled_ripgrep().unwrap_or_else(|| PathBuf::from("rg"));
+    let rg_program: PathBuf = resolve_bundled_ripgrep().unwrap_or_else(|| PathBuf::from("rg"));
     let mut cmd = std::process::Command::new(&rg_program);
-    cmd.arg("--files")
-        .arg("--color=never")
-        .arg("--hidden");
+    cmd.arg("--files").arg("--color=never").arg("--hidden");
     for g in rg_ignore_globs() {
         cmd.arg("--glob").arg(g);
     }
@@ -1172,10 +1171,9 @@ pub(crate) fn suggest_path_correction(missing: &Path) -> Option<String> {
             let max_len = first_lower.chars().count().max(cand_lower.chars().count());
             // 典型拼写错误为 1~2 字符偏差；阈值随名称长度放宽，封顶 3
             let threshold = (max_len / 3).clamp(1, 3);
-            if dist <= threshold
-                && best.as_ref().map(|(d, _)| dist < *d).unwrap_or(true) {
-                    best = Some((dist, cand));
-                }
+            if dist <= threshold && best.as_ref().map(|(d, _)| dist < *d).unwrap_or(true) {
+                best = Some((dist, cand));
+            }
         }
     }
     let (_, correction) = best?;
@@ -1239,4 +1237,3 @@ pub(super) fn find_similar_walk(
         }
     }
 }
-

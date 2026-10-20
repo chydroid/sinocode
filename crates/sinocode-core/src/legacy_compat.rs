@@ -79,7 +79,10 @@ fn migrate_legacy_appdata() {
 /// 项目内 `.cncoder/` → `.sinocode/`（含指令文件 `CNCODER.md` 改名）。
 /// 在解析出项目根目录后调用。
 pub fn migrate_legacy_project_dir(project_root: &Path) {
-    if rename_dir_if_legacy(&project_root.join(".cncoder"), &project_root.join(".sinocode")) {
+    if rename_dir_if_legacy(
+        &project_root.join(".cncoder"),
+        &project_root.join(".sinocode"),
+    ) {
         rename_brand_md(&project_root.join(".sinocode"));
     }
 }

@@ -32,7 +32,7 @@ use crate::error::ToolResult;
 use crate::executor::ToolExecutor;
 use crate::registry::ToolRegistry;
 use crate::script::engine::ScriptLimits;
-use crate::types::{Tool, ToolCategory, ToolContext, ToolExecutionResult, RiskLevel};
+use crate::types::{RiskLevel, Tool, ToolCategory, ToolContext, ToolExecutionResult};
 
 /// 构造 executor
 ///
@@ -46,7 +46,7 @@ use crate::types::{Tool, ToolCategory, ToolContext, ToolExecutionResult, RiskLev
 /// ## 2. `ToolContext` 的 `working_dir` 必须是**真实存在的绝对目录**
 ///
 /// 注意 `ToolExecutor::execute` **不使用**调用方传入的 `context`，
-/// 而是用 `self.context`（`executor.rs:1595` `let context = self.context.clone();`）。
+/// 而是用 `self.context`（`executor/` `let context = self.context.clone();`）。
 /// 所以 `run()` 里传给 `execute_script` 的 `ctx()` 对被调工具**无效** ——
 /// 真正决定路径能否解析的是这里 `ToolExecutor::new` 的第二个参数。
 ///
@@ -110,10 +110,7 @@ fn write_temp(content: &str) -> String {
 
 /// 构造 `tools.invoke("read_file", ...)` 的脚本片段
 fn invoke_read(path: &str) -> String {
-    format!(
-        r#"tools.invoke("read_file", "{{\"path\":\"{}\"}}")"#,
-        path
-    )
+    format!(r#"tools.invoke("read_file", "{{\"path\":\"{}\"}}")"#, path)
 }
 
 /// 构造 `tools.invoke("write_file", ...)` 的脚本片段
@@ -155,7 +152,10 @@ async fn run(code: &str) -> ToolResult<ToolExecutionResult> {
     .await
     {
         Ok(r) => r,
-        Err(_) => panic!("execute_script 超时 20s —— 宿主实现可能存在死锁（脚本: {}）", code),
+        Err(_) => panic!(
+            "execute_script 超时 20s —— 宿主实现可能存在死锁（脚本: {}）",
+            code
+        ),
     }
 }
 
@@ -215,7 +215,10 @@ fn custom_limits_are_applied() {
     // R13-DEP-002：预算过小会被钳到 MIN_OUTPUT_BUDGET_BYTES(256)，
     // 因为更小的值放不下「省略 N 字节」标记，finalize_output 只能退化截断。
     // 故此处用 5000 token（= 20000 字节，位于钳制区间之上）验证正常换算。
-    assert_eq!(args.limits.max_output_bytes, 20000, "5000 token × 4 = 20000 字节");
+    assert_eq!(
+        args.limits.max_output_bytes, 20000,
+        "5000 token × 4 = 20000 字节"
+    );
 }
 
 /// R13-DEP-002：过小的输出预算被钳到下界，而非原样透传。
@@ -339,7 +342,11 @@ async fn results_can_be_filtered_in_script() {
     assert!(r.success, "实际错误: {:?}", r.error);
     let out = r.content.unwrap();
     assert!(out.contains("错误率上升"), "实际: {}", out);
-    assert!(!out.contains("格式调整"), "被过滤内容不应出现，实际: {}", out);
+    assert!(
+        !out.contains("格式调整"),
+        "被过滤内容不应出现，实际: {}",
+        out
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -477,10 +484,7 @@ fn build_tool_has_valid_schema() {
     );
     assert!(tool.parameters["properties"]["code"].is_object());
     assert!(tool.requires_approval, "能调其他工具，必须需审批");
-    assert!(
-        !tool.parallelizable,
-        "脚本内已可顺序登记多次，无需外层并发"
-    );
+    assert!(!tool.parallelizable, "脚本内已可顺序登记多次，无需外层并发");
 }
 
 #[test]
@@ -596,12 +600,7 @@ fn hostile_output_and_timeout_args_do_not_panic() {
             });
             // 关键：解析不得 panic
             let parsed = ScriptArgs::from_json(&args);
-            assert!(
-                parsed.is_ok(),
-                "tokens={} tmo={} 解析应成功",
-                tokens,
-                tmo
-            );
+            assert!(parsed.is_ok(), "tokens={} tmo={} 解析应成功", tokens, tmo);
             let p = parsed.unwrap();
             // 预算须落在合理区间（既不为 0，也不大到荒谬）
             assert!(
@@ -1443,7 +1442,13 @@ async fn wide_line_file_reports_clipped_and_streaming_still_works() {
         out.contains("clipped=true"),
         "文本超上限时 read_all 必须如实报告 clipped（不得沉默丢数据），\
          实际输出: {:?}，error: {:?}",
-        out.chars().rev().take(200).collect::<String>().chars().rev().collect::<String>(),
+        out.chars()
+            .rev()
+            .take(200)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect::<String>(),
         res.error
     );
 
@@ -1625,10 +1630,7 @@ async fn grep_lines_returns_summary_not_content() {
 
     assert!(out.contains("count=1"), "应命中 1 条");
     assert!(out.contains("NEEDLE"), "应回显命中行");
-    assert!(
-        !out.contains("FILLER-"),
-        "模型侧不该看到未命中的中间内容"
-    );
+    assert!(!out.contains("FILLER-"), "模型侧不该看到未命中的中间内容");
     // 输出体积应远小于被扫的文件
     assert!(
         out.len() < 1000,
@@ -1675,7 +1677,8 @@ async fn grep_lines_respects_path_restrictions() {
     let code = r#"
         let r = tools.grep_lines("../../../../../../etc/passwd", "root");
         sink.text("count=" + r.count);
-    "#.to_string();
+    "#
+    .to_string();
     let res = run(&code).await;
     if let Ok(r) = res {
         let out = r.content.unwrap_or_default();
@@ -1693,7 +1696,11 @@ async fn grep_lines_respects_path_restrictions() {
 #[tokio::test]
 async fn grep_lines_rejects_binary() {
     let p = std::env::temp_dir().join(format!("sinocode_bin_{}.dat", std::process::id()));
-    std::fs::write(&p, [0u8, 1, 2, 3, b'N', b'E', b'E', b'D', b'L', b'E', 0, 255]).unwrap();
+    std::fs::write(
+        &p,
+        [0u8, 1, 2, 3, b'N', b'E', b'E', b'D', b'L', b'E', 0, 255],
+    )
+    .unwrap();
     let posix = p.to_string_lossy().replace('\\', "/");
 
     let code = format!(
@@ -1731,7 +1738,7 @@ async fn grep_lines_rejects_binary() {
 /// 而 `read_file` 的输出顺序是「元信息 → **正文** → `[PAGING ...]`」，
 /// **正文在机器段之前**。
 ///
-/// 触发条件极其现实：**本仓库自己的 `executor.rs` 里就写着
+/// 触发条件极其现实：**本仓库自己的 `executor/` 里就写着
 /// `next_offset={}`** —— 用 `read_file` 读它，`read_all` 就会解析到正文
 /// 那一处。数字形态下会跳到错误页；`{}` 形态下 parse 失败返回 -1，
 /// 于是**只读一页就停**，且 `complete` 仍为 false，脚本与模型都无从察觉。
@@ -1851,7 +1858,6 @@ async fn grep_lines_stays_strict_when_script_approved() {
 // 只会让这条测试永远通过、给人虚假的安全感。
 // 该修复的正确性依据是代码走查：`.ok()?` → `None` 的唯一触发条件
 // 就是 `duration_since` 对负值返回 Err，改用 `unwrap_or(0)` 即消除。
-
 
 // ============================================================================
 // v1.0.437：script 在**真实生产注册表**下的端到端验证

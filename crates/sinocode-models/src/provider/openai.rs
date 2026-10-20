@@ -176,7 +176,7 @@ impl OpenAiProvider {
             reqwest::header::HeaderValue::from_static("application/json"),
         );
 
-        // 借鉴 jcode：使用共享 HTTP 客户端配置（HTTP/2 keepalive + 连接池）
+        // 使用共享 HTTP 客户端配置（HTTP/2 keepalive + 连接池）
         // 在共享配置基础上追加 default_headers
         let client = build_shared_client_builder()
             .default_headers(headers)
@@ -478,10 +478,7 @@ impl ModelProvider for OpenAiProvider {
             let detailed = if hint.is_empty() {
                 format!("GET {} 返回 HTTP {}: {}", url, status, summary)
             } else {
-                format!(
-                    "GET {} 返回 HTTP {}: {}（{}）",
-                    url, status, summary, hint
-                )
+                format!("GET {} 返回 HTTP {}: {}（{}）", url, status, summary, hint)
             };
             return Err(ModelError::ApiError(detailed));
         }
@@ -554,21 +551,21 @@ impl OpenAiSseStream {
         // 把完整 reasoning 放在最后一个 chunk 的 `choices[].message.reasoning_content`
         // （而非逐 delta 流式）。常规 OpenAI 流没有该字段，这里用 raw JSON 兜底提取，
         // 仅当 delta 阶段未收到任何思考时并入 delta.thinking，避免「只有工具调用、没有思考」。
-        let final_reasoning: Option<String> =
-            match serde_json::from_str::<serde_json::Value>(data) {
-                Ok(v) => v
-                    .get("choices")
-                    .and_then(|c| c.as_array())
-                    .and_then(|arr| arr.first())
-                    .and_then(|ch| ch.get("message").or_else(|| v.get("message")))
-                    .and_then(|m| {
-                        m.get("reasoning_content")
-                            .or_else(|| m.get("reasoning"))
-                            .and_then(|r| r.as_str())
-                            .map(|s| s.to_string())
-                    }),
-                Err(_) => None,
-            };
+        let final_reasoning: Option<String> = match serde_json::from_str::<serde_json::Value>(data)
+        {
+            Ok(v) => v
+                .get("choices")
+                .and_then(|c| c.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|ch| ch.get("message").or_else(|| v.get("message")))
+                .and_then(|m| {
+                    m.get("reasoning_content")
+                        .or_else(|| m.get("reasoning"))
+                        .and_then(|r| r.as_str())
+                        .map(|s| s.to_string())
+                }),
+            Err(_) => None,
+        };
         for choice in &mut chunk.choices {
             if let Some(ref reasoning) = choice.delta.reasoning_content {
                 if !reasoning.is_empty() {

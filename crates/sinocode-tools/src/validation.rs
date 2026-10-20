@@ -1,7 +1,7 @@
 // =============================================================================
-// SinoCode Tools - 工具参数运行时校验器（P0-2 借鉴 Pi ai/validation.ts）
+// SinoCode Tools - 工具参数运行时校验器（P0-2 ）
 // =============================================================================
-// 此前 executor.rs 在每次工具调用入口直接 `JSONSchema::compile(params_schema)`：
+// 此前 executor/ 在每次工具调用入口直接 `JSONSchema::compile(params_schema)`：
 // 每次调用重新编译 schema，且无法控制 additionalProperties 策略（严格/宽松）。
 //
 // 本模块提供：
@@ -437,10 +437,7 @@ mod tests {
         });
         let result = v.validate_params("todo_write", &schema, &serde_json::json!({}));
         let text = SchemaValidator::format_errors("todo_write", &result).unwrap();
-        assert!(
-            !text.contains(": :"),
-            "不得出现孤立冒号，实际: {text}"
-        );
+        assert!(!text.contains(": :"), "不得出现孤立冒号，实际: {text}");
         assert!(text.contains("\"todos\" is a required property"));
     }
 }

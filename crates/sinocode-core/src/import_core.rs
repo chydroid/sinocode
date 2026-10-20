@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - Import 导入功能（从其他工具迁移配置）
 // =============================================================================
-// 借鉴 jcode `jcode-import-core` 的导入设计：
+// 导入设计：
 // 从其他编程 Agent 工具导入配置、会话和设置。
 //
 // ⚠️ 模块状态：孤岛模块（island）
@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 // 导入源类型
 // =============================================================================
 
-/// 导入源类型（借鉴 jcode `ImportSource`）
+/// 导入源类型
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum ImportSource {
@@ -176,7 +176,7 @@ impl ImportSource {
 // 导入配置
 // =============================================================================
 
-/// 导入配置（借鉴 jcode `ImportConfig`）
+/// 导入配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportConfig {
     /// 导入源
@@ -349,7 +349,7 @@ pub struct ImportedMcpConfig {
 // 导入器
 // =============================================================================
 
-/// 导入器（借鉴 jcode `Importer`）
+/// 导入器
 pub struct Importer {
     config: ImportConfig,
 }

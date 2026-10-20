@@ -59,4 +59,3 @@ pub(crate) fn cli_color(s: &str, code: &str) -> String {
         s.to_string()
     }
 }
-

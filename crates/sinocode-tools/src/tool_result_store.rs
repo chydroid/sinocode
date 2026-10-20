@@ -3,7 +3,7 @@
 // =============================================================================
 // 工具输出写入消息流前若被截断/压缩，完整原始内容仍保留于此；模型可调用
 // `read_tool_result` 工具按 tool_call_id 分页读取恢复。
-// 借鉴 Reasonix `session_tool_result` 机制（截断可恢复 + 本地保留完整结果）。
+// 机制（截断可恢复 + 本地保留完整结果）。
 //
 // 存储为进程级全局（与 uri_resolver 的 agent 结果注册表同模式），
 // tool_call_id 全局唯一，跨会话/子代理天然隔离；容量上限防止无界增长。
@@ -456,13 +456,7 @@ pub fn register_batch(batch_id: &str, tool_call_id: &str, children: Vec<BatchChi
         let victim = inner
             .order
             .iter()
-            .find(|id| {
-                inner
-                    .map
-                    .get(*id)
-                    .map(|r| !r.running)
-                    .unwrap_or(false)
-            })
+            .find(|id| inner.map.get(*id).map(|r| !r.running).unwrap_or(false))
             .cloned();
         let Some(victim) = victim else { break };
         inner.order.retain(|id| id != &victim);
@@ -477,11 +471,7 @@ pub fn mark_batch_child_done(tool_call_id: &str, child_id: &str, success: bool) 
         if record.tool_call_id != tool_call_id || !record.running {
             continue;
         }
-        if let Some(state) = record
-            .children
-            .iter_mut()
-            .find(|c| c.child.id == child_id)
-        {
+        if let Some(state) = record.children.iter_mut().find(|c| c.child.id == child_id) {
             state.success = Some(success);
         }
     }
@@ -622,7 +612,10 @@ mod tests {
         retain_only(&live);
 
         assert!(get_result("keep_me").is_some(), "受保护的应存活");
-        assert!(get_result("drop_me").is_none(), "未受保护且不在 live_ids 的应被清理");
+        assert!(
+            get_result("drop_me").is_none(),
+            "未受保护且不在 live_ids 的应被清理"
+        );
 
         clear_results();
     }
@@ -785,7 +778,11 @@ mod tests {
         assert_eq!(snap.completed_count(), 1);
         let rendered = snap.render_running();
         assert!(rendered.contains("已完成 1/2"), "{}", rendered);
-        assert!(rendered.contains("child-id-1"), "已完成子代理必须给出取回 id: {}", rendered);
+        assert!(
+            rendered.contains("child-id-1"),
+            "已完成子代理必须给出取回 id: {}",
+            rendered
+        );
         assert!(rendered.contains("运行中"), "{}", rendered);
 
         // 运行中批次可被 latest_running_batch 找到
@@ -814,10 +811,7 @@ mod tests {
 
         assert_eq!(latest_batch_id().as_deref(), Some("batch-b"));
         // 最近批次运行中 → latest_running_batch 命中 B
-        assert_eq!(
-            latest_running_batch().unwrap().batch_id,
-            "batch-b"
-        );
+        assert_eq!(latest_running_batch().unwrap().batch_id, "batch-b");
         // 已完成批次仍可按 id 取到聚合结果
         assert_eq!(
             get_batch("batch-a").unwrap().result.as_deref(),
@@ -868,7 +862,10 @@ mod tests {
             get_batch("batch-running").is_some(),
             "运行中批次绝不能被容量淘汰"
         );
-        assert!(get_batch("batch-done-0").is_none(), "最老的已完成批次应被淘汰");
+        assert!(
+            get_batch("batch-done-0").is_none(),
+            "最老的已完成批次应被淘汰"
+        );
         // 总数不超过「上限 + 运行中」
         // （map 为私有，靠可查询的键间接验证：latest 与 running 都在）
         assert_eq!(latest_batch_id().as_deref(), Some("batch-done-19"));

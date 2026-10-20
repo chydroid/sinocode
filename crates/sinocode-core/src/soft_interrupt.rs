@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 软中断队列系统 (Soft Interrupt System)
 // =============================================================================
-// 借鉴 jcode `agent/interrupts.rs` + `soft_interrupt_store.rs`：
+// + `soft_interrupt_store.rs`：
 // - 允许用户在 agent 执行期间发送消息，不打断当前工具执行
 // - 消息排队到下一个安全点（工具执行后、流式无工具调用时）注入
 // - 支持 urgent 级别：紧急中断跳过剩余待执行工具，立即注入
@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use tracing::debug;
 
-/// 软中断来源（借鉴 jcode `SoftInterruptSource`）
+/// 软中断来源
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum SoftInterruptSource {
@@ -36,7 +36,7 @@ pub enum SoftInterruptSource {
     ManualCompact,
 }
 
-/// 软中断条目（借鉴 jcode `SoftInterrupt`）
+/// 软中断条目
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SoftInterrupt {
     /// 消息内容
@@ -49,7 +49,7 @@ pub struct SoftInterrupt {
     pub enqueued_at: DateTime<Utc>,
 }
 
-/// 已注入的软中断记录（借鉴 jcode `InjectedSoftInterrupt`）
+/// 已注入的软中断记录
 #[derive(Debug, Clone)]
 pub struct InjectedSoftInterrupt {
     /// 原始软中断
@@ -95,7 +95,7 @@ fn next_persist_tmp_seq() -> u64 {
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// 将软中断入队（借鉴 jcode `queue_soft_interrupt`）
+/// 将软中断入队
 ///
 /// # 参数
 /// - `session_id`: 会话 ID
@@ -190,7 +190,7 @@ pub fn take_source_soft_interrupt(
     taken
 }
 
-/// 在工具执行后取出待注入的软中断（借鉴 jcode `take_post_tool_soft_interrupt`）
+/// 在工具执行后取出待注入的软中断
 ///
 /// 如果有紧急中断，返回所有待注入的软中断（紧急中断会导致跳过剩余工具）。
 /// 如果只有非紧急中断，也返回它们（在工具执行后的安全点注入）。
@@ -217,7 +217,7 @@ pub fn take_post_tool_soft_interrupt(session_id: &str) -> Vec<SoftInterrupt> {
     interrupts
 }
 
-/// 检查是否有紧急中断待处理（借鉴 jcode `has_urgent_interrupt`）
+/// 检查是否有紧急中断待处理
 ///
 /// 用于 agent 主循环在执行工具前检查：如果有紧急中断，
 /// 跳过剩余工具执行，立即进入注入流程。
@@ -247,7 +247,7 @@ pub fn clear_session(session_id: &str) {
     }
 }
 
-/// 持久化软中断到磁盘（借鉴 jcode `persist_soft_interrupt_snapshot`）
+/// 持久化软中断到磁盘
 ///
 /// 将当前队列快照写入 `~/.sinocode/soft-interrupts/{session_id}.json`。
 /// 崩溃恢复后可通过 `restore_persisted_soft_interrupts` 还原。
@@ -295,7 +295,7 @@ fn persist_soft_interrupts(session_id: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// 从磁盘恢复持久化的软中断（借鉴 jcode `restore_persisted_soft_interrupts`）
+/// 从磁盘恢复持久化的软中断
 ///
 /// 会话恢复时调用，将磁盘上的软中断加载回内存队列。
 ///
@@ -340,7 +340,7 @@ pub fn restore_persisted_soft_interrupts(session_id: &str) -> usize {
     count
 }
 
-/// 将软中断转换为系统消息文本（借鉴 jcode `inject_soft_interrupts`）
+/// 将软中断转换为系统消息文本
 ///
 /// 将多条软中断合并为一条系统消息，注入到对话历史中。
 /// 格式：

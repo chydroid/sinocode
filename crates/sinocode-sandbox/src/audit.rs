@@ -20,7 +20,7 @@ pub struct AuditEntry {
     pub risk_level: RiskLevel,
     pub result: ApprovalResult,
     pub details: Option<String>,
-    /// 动作分级（借鉴 jcode `safety::ActionTier`）
+    /// 动作分级
     ///
     /// 记录该操作是被自动放行（AutoAllowed）还是需要审批（RequiresPermission），
     /// 便于审计分析权限策略的有效性。
@@ -89,10 +89,7 @@ const AUTO_FLUSH_THRESHOLD: usize = 32;
 ///
 /// 审计日志的核心价值是「被拒绝/高风险操作」的证据链：这类条目不能等
 /// 队列攒满或进程正常退出，必须在 `log()` 返回前完成写盘。
-fn entry_requires_immediate_flush(
-    result: &ApprovalResult,
-    risk_level: RiskLevel,
-) -> bool {
+fn entry_requires_immediate_flush(result: &ApprovalResult, risk_level: RiskLevel) -> bool {
     !result.is_allowed() || risk_level >= RiskLevel::High
 }
 
@@ -195,7 +192,7 @@ impl AuditLogger {
 
     /// 创建一条审计日志（完整版本，包含 action_tier 和 permission_request_id）
     ///
-    /// 借鉴 jcode 的审计日志设计：记录动作分级和审批请求 ID，
+    /// 审计日志设计：记录动作分级和审批请求 ID
     /// 便于后续审计分析权限策略的有效性，以及追踪完整审批流程。
     pub fn create_entry_with_tier(
         operation: OperationType,

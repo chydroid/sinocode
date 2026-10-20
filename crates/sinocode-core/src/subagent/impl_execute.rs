@@ -363,8 +363,7 @@ impl SubagentManager {
                 return Err(CoreError::Internal(format!(
                     "请求 {} 个子代理但当前只有 {} 个可用槽位（并发上限 {}），\
                      且已超过自动分批上限 {} 批，请自行分批执行：每次最多派 {} 个。",
-                    total, available_slots, max_concurrent, AUTO_SPLIT_MAX_BATCHES,
-                    available_slots,
+                    total, available_slots, max_concurrent, AUTO_SPLIT_MAX_BATCHES, available_slots,
                 )));
             }
             let mut all: Vec<SubagentResult> = Vec::with_capacity(total);
@@ -376,7 +375,10 @@ impl SubagentManager {
                 let chunk: Vec<(SubagentConfig, String)> = rest.drain(..take).collect();
                 info!(
                     "子代理自动分批：第 {}/{} 批，派发 {} 个（剩余 {} 个）",
-                    batch_no, batches, chunk.len(), chunk.len()
+                    batch_no,
+                    batches,
+                    chunk.len(),
+                    chunk.len()
                 );
                 // Box::pin 递归是 E0733（async fn 不允许递归）的标准解法：
                 // 每批的 future 尺寸在同一处固定下来，编译器不再需要推算无限递归类型。
@@ -396,7 +398,7 @@ impl SubagentManager {
         // R7-BUG-005 修复：预生成本批次每个子代理的 id，写入 config.id，
         // 清理僵尸时只处理这些 id，避免误伤其他并发批次的 Running 代理。
         //
-        // v1.0.462：config.id 可能已被父层（agent.rs 批次进度登记）预生成，
+        // v1.0.462：config.id 可能已被父层（agent/ 批次进度登记）预生成，
         // 此时必须沿用 —— 父层用同一批 id 登记「批次 → 子代理」的查询通道，
         // 若在这里另生成新 id，进度回调里的 result.id 将与登记项对不上。
         let tasks: Vec<(SubagentConfig, String)> = tasks
@@ -651,11 +653,14 @@ impl SubagentManager {
         // 只在**本批自己的**结果上统计：墙钟超时被 abort 的 worker 错误文案里
         // 不含「推理超时」关键词（是批次中止而非单 worker 推理超时），因此不会
         // 重复计一次限流；它们的时间损失由批墙钟本身兜住。
-        let timeout_failures = results.iter().filter(|r| !r.success).filter(|r| {
-            let e = r.error.as_deref().unwrap_or("");
-            e.contains("推理超时") || e.contains("无响应")
-        })
-        .count();
+        let timeout_failures = results
+            .iter()
+            .filter(|r| !r.success)
+            .filter(|r| {
+                let e = r.error.as_deref().unwrap_or("");
+                e.contains("推理超时") || e.contains("无响应")
+            })
+            .count();
         if timeout_failures > 0 {
             for _ in 0..timeout_failures {
                 self.note_inference_timeout();
@@ -704,5 +709,4 @@ impl SubagentManager {
         info!("并行子代理执行完成，共 {} 个结果", results.len());
         Ok(results)
     }
-
 }

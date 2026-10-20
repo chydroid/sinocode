@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - Protocol 通信协议层
 // =============================================================================
-// 借鉴 jcode `jcode-protocol`：
+
 // - 定义客户端-服务端通信协议（JSON-over-socket）
 // - 支持请求/响应/事件三种消息类型
 // - 消息路由、订阅管理、流式传输
@@ -37,7 +37,7 @@ pub type AgentId = String;
 
 /// 客户端-服务端请求
 ///
-/// 借鉴 jcode `Request` 枚举，定义所有客户端可以发送给服务端的请求类型。
+/// 枚举，定义所有客户端可以发送给服务端的请求类型。
 /// 使用 serde 内部标签 `type` 进行序列化/反序列化。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -484,7 +484,7 @@ impl ProtocolRequest {
 
 /// 服务端-客户端事件
 ///
-/// 借鉴 jcode `ServerEvent`，定义服务端推送的所有事件类型。
+/// 定义服务端推送的所有事件类型。
 /// 使用 serde 内部标签 `type` 进行序列化。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

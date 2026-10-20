@@ -10,6 +10,10 @@
 // =============================================================================
 
 use clap::{Parser, Subcommand};
+use futures::StreamExt;
+use rustyline::error::ReadlineError;
+use rustyline::history::DefaultHistory;
+use rustyline::Editor;
 use sinocode_core::agent::{
     AgentLoop, AgentLoopConfig, AgentOutput, AgentStreamEvent, ApprovalDecision, ReviewDimension,
     ReviewResult, SimplifyResult,
@@ -19,8 +23,8 @@ use sinocode_core::ambient::{
     AmbientSafetyLimits, AmbientSchedule,
 };
 use sinocode_core::checkpoint::CheckpointManager;
-use sinocode_core::config::SinoCodeConfig;
 use sinocode_core::config::OutputStyle;
+use sinocode_core::config::SinoCodeConfig;
 use sinocode_core::convert::tool_to_definition;
 use sinocode_core::dreaming::{DreamingConfig, DreamingEngine};
 use sinocode_core::scheduler::TaskScheduler;
@@ -44,10 +48,6 @@ use sinocode_tools::registry::ToolRegistry;
 use sinocode_tools::types::CustomToolConfig;
 use sinocode_tools::types::PermissionRules;
 use sinocode_tools::types::ToolContext;
-use futures::StreamExt;
-use rustyline::error::ReadlineError;
-use rustyline::history::DefaultHistory;
-use rustyline::Editor;
 use std::io::IsTerminal;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -231,10 +231,10 @@ async fn main_inner() -> anyhow::Result<()> {
     }
 
     // ── 运行时前置初始化（G17 权限加固 + G18 启动打点 + G20 配置重载回调） ──
-    // 借鉴 jcode 启动流程：在日志系统就绪后、业务逻辑前执行一键加固和打点
+    // 启动流程：在日志系统就绪后、业务逻辑前执行一键加固和打点
     sinocode_core::init_runtime_prerequisites("cli");
 
-    // ── 设置进程标题（借鉴 jcode process_title） ──
+    // ── 设置进程标题 ──
     // 跨平台设置进程标题（Linux/macOS 修改 argv[0]，Windows 设置控制台窗口标题）
     // Linux 上额外通过 prctl(PR_SET_NAME) 设置 killall 名为 "sinocode"，让
     // `killall sinocode` 能精准匹配本进程；无会话时使用 "sinocode:client"
@@ -267,7 +267,7 @@ async fn main_inner() -> anyhow::Result<()> {
         SinoCodeConfig::load()
     };
 
-    // M20: 初始化邮件通知器（借鉴 jcode notify_email）
+    // M20: 初始化邮件通知器
     // 若用户配置了 SMTP，则启动全局 email notifier；失败时静默忽略，不影响主流程
     if config.email.enabled && config.email.is_valid() {
         sinocode_core::notify_email::init_email_notifier(config.email.clone());
@@ -641,7 +641,7 @@ async fn main_inner() -> anyhow::Result<()> {
                             // 恢复对话消息历史
                             session.messages = data.messages;
                             session.session_id = Some(session_id.clone());
-                            // 更新进程标题为会话模式（借鉴 jcode set_client_session_title）
+                            // 更新进程标题为会话模式
                             sinocode_core::process_title::set_client_session_title(&session_id);
                             // 恢复会话后，尝试重建 AgentLoop，保留完整能力
                             session.agent_loop =
@@ -842,7 +842,8 @@ mod tests {
     fn is_valid_iso_date_accepts_valid_dates() {
         assert!(is_valid_iso_date("2026-07-24"));
         assert!(is_valid_iso_date("2000-01-01"));
-        assert!(is_valid_iso_date("9999-12-31"));    }
+        assert!(is_valid_iso_date("9999-12-31"));
+    }
 
     #[test]
     fn is_valid_iso_date_rejects_invalid_formats() {
@@ -857,7 +858,7 @@ mod tests {
 
     #[test]
     fn cleanup_old_logs_preserves_non_log_files() {
-        // 借鉴 jcode cleanup_removes_only_old_jcode_logs 测试：
+        // 测试：
         // 验证清理逻辑不会误删同目录下的非日志数据
         use std::fs;
         use std::time::SystemTime;
@@ -950,7 +951,11 @@ mod tests {
             "应替换为整段 query 脱敏标记，实际: {}",
             out
         );
-        assert!(out.contains("2026-10-02 request failed:"), "前缀应保留: {}", out);
+        assert!(
+            out.contains("2026-10-02 request failed:"),
+            "前缀应保留: {}",
+            out
+        );
     }
 
     #[test]
@@ -959,7 +964,8 @@ mod tests {
         // URL 被切成两次 write，若按 write 处理就会漏掉密钥。
         let shared = SharedBuf::default();
         let mut w = RedactingWriter::new(SharedBuf(shared.0.clone()));
-        w.write_all(b"url=https://api.example.com/v1/models?key=SPLIT-").unwrap();
+        w.write_all(b"url=https://api.example.com/v1/models?key=SPLIT-")
+            .unwrap();
         w.write_all(b"SECRET-TAIL rest\n").unwrap();
         w.flush().unwrap();
 
@@ -981,7 +987,11 @@ mod tests {
         w.flush().unwrap();
 
         let out = drained(&shared);
-        assert!(out.contains("line1 plain text 中文日志"), "中文与普通文本应保留: {}", out);
+        assert!(
+            out.contains("line1 plain text 中文日志"),
+            "中文与普通文本应保留: {}",
+            out
+        );
         assert!(out.contains("line2 no url here"), "多行应逐行保留: {}", out);
         assert!(!out.contains("a=1&b=2"), "URL query 应被脱敏: {}", out);
         // 行数不应变化
@@ -992,7 +1002,8 @@ mod tests {
     fn redacting_writer_keeps_url_without_query_intact() {
         let shared = SharedBuf::default();
         let mut w = RedactingWriter::new(SharedBuf(shared.0.clone()));
-        w.write_all(b"see https://example.com/docs for details\n").unwrap();
+        w.write_all(b"see https://example.com/docs for details\n")
+            .unwrap();
         w.flush().unwrap();
 
         let out = drained(&shared);
@@ -1024,8 +1035,7 @@ mod tests {
         std::fs::write(&png, b"fake-png-bytes").unwrap();
 
         let msg = "请看 @image:shot.png 这张图".to_string();
-        let (text, images, errors) =
-            ReplSession::extract_image_references(&msg, tmp.path());
+        let (text, images, errors) = ReplSession::extract_image_references(&msg, tmp.path());
 
         assert!(errors.is_empty(), "不应有错误: {:?}", errors);
         assert_eq!(images.len(), 1);
@@ -1045,8 +1055,7 @@ mod tests {
         std::fs::write(tmp.path().join("notes.txt"), b"x").unwrap();
 
         let msg = "@image:missing.png @image:notes.txt";
-        let (text, images, errors) =
-            ReplSession::extract_image_references(msg, tmp.path());
+        let (text, images, errors) = ReplSession::extract_image_references(msg, tmp.path());
 
         assert!(images.is_empty());
         assert_eq!(errors.len(), 2);

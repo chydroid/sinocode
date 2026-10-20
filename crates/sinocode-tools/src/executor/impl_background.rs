@@ -5,7 +5,7 @@
 use super::*;
 
 impl ToolExecutor {
-    /// 超时转后台执行 run_command（借鉴 jcode `timeout_to_background`）
+    /// 超时转后台执行 run_command
     ///
     /// 启动命令为后台进程，在超时时间内轮询检查是否完成：
     /// - 若在超时前完成，读取输出并返回（与普通 run_command 一致）
@@ -389,11 +389,7 @@ impl ToolExecutor {
         };
 
         self.background_processes.lock().await.insert(id, handle);
-        Ok(BackgroundLaunch {
-            id,
-            pid,
-            log_path,
-        })
+        Ok(BackgroundLaunch { id, pid, log_path })
     }
 
     /// 后台命令日志文件路径（v1.0.439）
@@ -531,7 +527,11 @@ impl ToolExecutor {
         // 已捕获的部分输出先补写进日志，避免模型读到不完整的开头
         if let Some(lp) = &log_path {
             use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(lp) {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(lp)
+            {
                 let _ = f.write_all(stdout_seed.as_bytes());
                 let _ = f.write_all(stderr_seed.as_bytes());
                 let _ = f.flush();
@@ -569,30 +569,30 @@ impl ToolExecutor {
                                 handle.finished = true;
                                 handle.exit_code = status.code();
                             }
-                        Ok(None) => {}
-                        Err(e) => {
-                            handle.finished = true;
-                            handle.exit_code = None;
-                            // 错误信息稍后在释放锁后写入 stderr，避免在此 await
-                            let stderr_buf = handle.stderr.clone();
-                            tokio::spawn(async move {
-                                let mut s = stderr_buf.lock().await;
-                                s.push_str(&format!("\n[检查状态失败: {}]", e));
-                            });
+                            Ok(None) => {}
+                            Err(e) => {
+                                handle.finished = true;
+                                handle.exit_code = None;
+                                // 错误信息稍后在释放锁后写入 stderr，避免在此 await
+                                let stderr_buf = handle.stderr.clone();
+                                tokio::spawn(async move {
+                                    let mut s = stderr_buf.lock().await;
+                                    s.push_str(&format!("\n[检查状态失败: {}]", e));
+                                });
+                            }
                         }
                     }
-                }
 
-                Some(BackgroundProcessSnapshot {
-                    pid: handle.pid,
-                    command: handle.command.clone(),
-                    cwd: handle.cwd.clone(),
-                    elapsed: handle.started_at.elapsed().as_secs(),
-                    running: !handle.finished,
-                    exit_code: handle.exit_code,
-                    stdout: handle.stdout.clone(),
-                    stderr: handle.stderr.clone(),
-                })
+                    Some(BackgroundProcessSnapshot {
+                        pid: handle.pid,
+                        command: handle.command.clone(),
+                        cwd: handle.cwd.clone(),
+                        elapsed: handle.started_at.elapsed().as_secs(),
+                        running: !handle.finished,
+                        exit_code: handle.exit_code,
+                        stdout: handle.stdout.clone(),
+                        stderr: handle.stderr.clone(),
+                    })
                 }
             }
         };
@@ -771,5 +771,4 @@ impl ToolExecutor {
         processes.remove(&id);
         Ok(())
     }
-
 }

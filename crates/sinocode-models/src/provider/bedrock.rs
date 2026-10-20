@@ -764,7 +764,10 @@ impl BedrockSseStream {
                 let cache_read = token_u32(Some(&parsed["usage"]), "cacheReadInputTokens")
                     .max(token_u32(Some(&parsed["usage"]), "cache_read_input_tokens"));
                 let cache_creation = token_u32(Some(&parsed["usage"]), "cacheWriteInputTokens")
-                    .max(token_u32(Some(&parsed["usage"]), "cache_creation_input_tokens"));
+                    .max(token_u32(
+                        Some(&parsed["usage"]),
+                        "cache_creation_input_tokens",
+                    ));
                 Some(Ok(ChatStreamChunk {
                     id: self.message_id.clone(),
                     model: self.model.clone(),

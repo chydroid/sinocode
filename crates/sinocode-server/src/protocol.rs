@@ -27,8 +27,7 @@ pub const MIN_PROTOCOL_VERSION: u32 = 1;
 /// 协议版本协商头（请求与响应共用）
 pub const PROTOCOL_HEADER: HeaderName = HeaderName::from_static("x-protocol-version");
 /// legacy 客户端提示头（仅响应，不阻断）
-pub const PROTOCOL_DEPRECATED_HEADER: HeaderName =
-    HeaderName::from_static("x-protocol-deprecated");
+pub const PROTOCOL_DEPRECATED_HEADER: HeaderName = HeaderName::from_static("x-protocol-deprecated");
 
 /// v1 协商结果（由协议中间件插入请求扩展）
 ///
@@ -75,10 +74,7 @@ pub fn is_supported_version(version: u32) -> bool {
 
 /// 服务端声明的特性集合（新特性只增不减）
 pub fn server_features() -> Vec<String> {
-    vec![
-        "session-events".to_string(),
-        "models-refresh".to_string(),
-    ]
+    vec!["session-events".to_string(), "models-refresh".to_string()]
 }
 
 /// 426 结构化响应：协议版本不被接受
@@ -133,7 +129,10 @@ pub async fn protocol_middleware(
             let mut response = next.run(request).await;
             let h = response.headers_mut();
             h.insert(&PROTOCOL_HEADER, CURRENT_PROTOCOL_VERSION.into());
-            h.insert(&PROTOCOL_DEPRECATED_HEADER, "missing-handshake".parse().unwrap());
+            h.insert(
+                &PROTOCOL_DEPRECATED_HEADER,
+                "missing-handshake".parse().unwrap(),
+            );
             return response;
         }
         Some(Ok(value)) => value,
@@ -167,9 +166,7 @@ pub async fn protocol_middleware(
         return unsupported_version_response();
     }
 
-    request
-        .extensions_mut()
-        .insert(ProtocolMode { version });
+    request.extensions_mut().insert(ProtocolMode { version });
     let mut response = next.run(request).await;
     response
         .headers_mut()

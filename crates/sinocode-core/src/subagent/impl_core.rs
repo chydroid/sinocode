@@ -82,7 +82,8 @@ impl SubagentManager {
 
     /// 当前最大并发子代理数
     pub fn max_concurrent(&self) -> usize {
-        self.max_concurrent.load(std::sync::atomic::Ordering::Relaxed)
+        self.max_concurrent
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// 派生一个共享全部运行时句柄（executor/活跃表/黑板/令牌深度）、但替换路由器的
@@ -102,8 +103,12 @@ impl SubagentManager {
             // v1.0.436：回调改为内部可变后，derive 副本与原 manager 各持一把锁。
             // 执行用的正是这个副本，故在副本上写的回调必然生效；
             // 同时克隆一份到副本，保证父 manager 后续再派生时仍带着回调。
-            progress_callback: std::sync::RwLock::new(self.progress_callback.read().ok().and_then(|g| g.clone())),
-            step_callback: std::sync::RwLock::new(self.step_callback.read().ok().and_then(|g| g.clone())),
+            progress_callback: std::sync::RwLock::new(
+                self.progress_callback.read().ok().and_then(|g| g.clone()),
+            ),
+            step_callback: std::sync::RwLock::new(
+                self.step_callback.read().ok().and_then(|g| g.clone()),
+            ),
             batch_completed: self.batch_completed.clone(),
             inference_timeouts: self.inference_timeouts.clone(),
         }
@@ -250,5 +255,4 @@ impl SubagentManager {
         self.inference_timeouts
             .store(0, std::sync::atomic::Ordering::Relaxed);
     }
-
 }

@@ -9,14 +9,14 @@ use sinocode_models::types::{FunctionDefinition, ToolDefinition};
 use sinocode_tools::mcp::McpTool;
 use sinocode_tools::types::Tool;
 
-/// intent 字段的描述文本（借鉴 jcode `TOOL_INTENT_DESCRIPTION`）
+/// intent 字段的描述文本
 ///
 /// intent 是模型生成的短自然语言标签，解释本次工具调用的目的，
 /// 用于 UI 紧凑展示（如显示"查找 main 函数"而非完整 grep 命令）。
 /// 保持简短：该描述会注入每一个工具的 JSON schema，冗长文本会随工具数量线性放大输入 token。
 pub const TOOL_INTENT_DESCRIPTION: &str = "界面展示用的一句话调用目的（不影响执行）";
 
-/// 在工具参数 schema 中注入 `intent` 必填字段（借鉴 jcode `ensure_intent_in_schema`）
+/// 在工具参数 schema 中注入 `intent` 必填字段
 ///
 /// **设计意图**：集中给所有工具（包括 MCP 代理工具）的参数 schema 添加共享的
 /// `intent` 属性并标记为必填，无需每个工具单独 wiring。
@@ -81,7 +81,7 @@ fn ensure_intent_in_schema(mut schema: serde_json::Value) -> serde_json::Value {
 /// `type: "object"` 的 JSON Schema。当工具未定义参数（空对象 `{}`）时，
 /// 此处自动补全为标准的空 object schema，避免 HTTP 400 错误。
 ///
-/// JC-IDEA-005 借鉴：调用 `ensure_intent_in_schema` 为所有工具注入
+/// 调用 `ensure_intent_in_schema` 为所有工具注入
 /// `intent` 必填字段，用于前端紧凑展示工具调用意图。
 pub fn tool_to_definition(tool: &Tool) -> ToolDefinition {
     // 如果 parameters 为空对象（{}），补全为标准 object schema
@@ -116,7 +116,7 @@ pub fn tool_to_definition(tool: &Tool) -> ToolDefinition {
 ///
 /// 将 MCP 服务器提供的工具定义转换为模型可识别的格式。
 ///
-/// JC-IDEA-005 借鉴：同样调用 `ensure_intent_in_schema` 注入 intent 字段，
+/// 同样调用 `ensure_intent_in_schema` 注入 intent 字段
 /// 确保 MCP 工具也支持紧凑 UI 展示。
 pub fn mcp_tool_to_definition(mcp: &McpTool) -> ToolDefinition {
     // JC-IDEA-005：注入 intent 必填字段

@@ -14,7 +14,7 @@
 //!
 //! # 展开格式
 //!
-//! 展开后的内容使用 XML 结构化标签（借鉴 pi-app 的 `<file>` 标签格式），
+//! 展开后的内容使用 XML 结构化标签（`<file>` 标签格式）
 //! 确保输出格式确定性、可解析，提升 LLM prefix cache 命中率：
 //!
 //! ```text
@@ -166,7 +166,8 @@ const SYMBOL_CONTEXT_LINES: usize = 2;
 /// `text` 以避免每个 doctest 单独编译成 crate 在本机触发 Windows
 /// `ERROR_PIPE_BUSY`（Os code 231）导致编译失败。
 pub fn parse_references(text: &str) -> Vec<ContextReference> {
-    let re = Regex::new(r"@(?P<type>file|folder|symbol|docs|url|skill):(?P<target>[^\s]+)").unwrap();
+    let re =
+        Regex::new(r"@(?P<type>file|folder|symbol|docs|url|skill):(?P<target>[^\s]+)").unwrap();
     let mut refs = Vec::new();
     let mut in_fenced = false;
 
@@ -264,7 +265,7 @@ pub async fn expand_references_in_text(
 
     let mut result = String::new();
     result.push_str(text);
-    // 使用 XML 结构化标签（借鉴 pi-app 的 `<file>` 标签格式），
+    // 使用 XML 结构化标签（`<file>` 标签格式）
     // 提升 prefix cache 确定性命中率
     result.push_str("\n\n<context_references>\n\n");
     for block in &context_blocks {
@@ -774,7 +775,7 @@ fn collect_files(
     }
 }
 
-/// 生成 XML 结构化标签对（借鉴 pi-app 的确定性结构化格式，提升 prefix cache 命中率）
+/// 生成 XML 结构化标签对（确定性结构化格式，提升 prefix cache 命中率）
 ///
 /// 返回 `(open_tag, close_tag)`，例如 `("<file path=\"src/main.rs\">", "</file>")`。
 fn reference_xml_tags(reference: &ContextReference) -> (String, String) {
@@ -893,7 +894,11 @@ mod tests {
     async fn test_expand_skill_reference_success_and_failure() {
         // 在临时项目里放一个真技能，验证 @skill: 展开注入完整正文
         let tmp = tempfile::tempdir().unwrap();
-        let skill_dir = tmp.path().join(".sinocode").join("skills").join("reg-skill");
+        let skill_dir = tmp
+            .path()
+            .join(".sinocode")
+            .join("skills")
+            .join("reg-skill");
         std::fs::create_dir_all(&skill_dir).unwrap();
         std::fs::write(
             skill_dir.join("SKILL.md"),
@@ -905,18 +910,40 @@ mod tests {
         let (expanded, expansions) =
             expand_references_in_text("请按 @skill:reg-skill 执行", &working_dir).await;
         assert_eq!(expansions.len(), 1);
-        assert!(expansions[0].success, "应展开成功: {:?}", expansions[0].error);
-        assert!(expanded.contains("reg-skill 已显式引用"), "应带显式引用头: {}", expanded);
-        assert!(expanded.contains("这是技能正文，必须被展开。"), "应含技能正文");
-        assert!(expanded.contains("<skill name=\"reg-skill\">"), "应使用 skill XML 标签");
+        assert!(
+            expansions[0].success,
+            "应展开成功: {:?}",
+            expansions[0].error
+        );
+        assert!(
+            expanded.contains("reg-skill 已显式引用"),
+            "应带显式引用头: {}",
+            expanded
+        );
+        assert!(
+            expanded.contains("这是技能正文，必须被展开。"),
+            "应含技能正文"
+        );
+        assert!(
+            expanded.contains("<skill name=\"reg-skill\">"),
+            "应使用 skill XML 标签"
+        );
 
         // 不存在的技能：失败但给出可操作提示（含「插件管理」引导）
         let (expanded2, expansions2) =
             expand_references_in_text("请按 @skill:no-such-skill 执行", &working_dir).await;
         assert!(!expansions2[0].success);
         let err = expansions2[0].error.as_deref().unwrap_or("");
-        assert!(err.contains("插件管理"), "失败提示应引导去插件管理查看: {}", err);
-        assert!(expanded2.contains("[展开失败"), "失败也应占位于 context_references: {}", expanded2);
+        assert!(
+            err.contains("插件管理"),
+            "失败提示应引导去插件管理查看: {}",
+            err
+        );
+        assert!(
+            expanded2.contains("[展开失败"),
+            "失败也应占位于 context_references: {}",
+            expanded2
+        );
     }
 
     #[test]

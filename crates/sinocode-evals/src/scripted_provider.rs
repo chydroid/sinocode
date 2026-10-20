@@ -10,13 +10,13 @@
 // =============================================================================
 
 use async_trait::async_trait;
+use futures::stream;
 use sinocode_models::error::{ModelError, ModelResult};
 use sinocode_models::provider::{ModelProvider, ProviderConfig, ProviderType};
 use sinocode_models::types::{
     ChatMessage, ChatRequest, ChatResponse, ChatStreamChunk, Choice, DeltaMessage, FunctionCall,
     StreamChoice, ToolCall, ToolCallDelta, Usage,
 };
-use futures::stream;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;

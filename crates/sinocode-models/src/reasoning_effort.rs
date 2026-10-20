@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Models - Reasoning Effort 推理努力阶梯
 // =============================================================================
-// 借鉴 jcode `reasoning.rs`：实现 OpenAI Responses API 的 reasoning_effort 阶梯，
+// 实现 OpenAI Responses API 的 reasoning_effort 阶梯
 // 支持 none/minimal/low/medium/high/xhigh/max 等多级推理预算控制。
 //
 // 与现有 EffortLevel（Fast/Normal/High/Ultra）的关系：
@@ -12,7 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// OpenAI Responses API 的推理努力级别（借鉴 jcode `reasoning_effort`）
+/// OpenAI Responses API 的推理努力级别
 ///
 /// 控制 thinking tokens 数量，影响推理深度和成本。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -61,7 +61,7 @@ impl ReasoningEffort {
         }
     }
 
-    /// 从字符串解析（大小写不敏感，借鉴 jcode `canonical_reasoning_effort`）
+    /// 从字符串解析（大小写不敏感）
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
@@ -89,7 +89,7 @@ impl ReasoningEffort {
         }
     }
 
-    /// 估算的 thinking tokens 预算（借鉴 jcode 推理预算控制）
+    /// 估算的 thinking tokens 预算（推理预算控制）
     ///
     /// 返回该 effort 级别对应的大致 thinking tokens 上限。
     /// 实际值由 provider 决定，这里仅用于预算估算和 UI 展示。
@@ -123,7 +123,7 @@ impl ReasoningEffort {
     }
 
     /// 根据提供商和模型推断可用的 effort 阶梯
-    /// （借鉴 jcode `inferred_reasoning_efforts`）
+    
     ///
     /// 不同 provider 支持不同的 effort 阶梯：
     /// - OpenAI/OpenRouter: 完整阶梯

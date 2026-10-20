@@ -119,7 +119,7 @@ export type ChatDisplayItem = (
       body: string;
     }
   | {
-      // 压缩摘要独立卡片（借鉴 pi-app TimelineSummary）：压缩前进展、已读/已改文件分层展示
+      // 压缩摘要独立卡片：压缩前进展、已读/已改文件分层展示
       type: "compaction_summary";
       header: string;
       body: string;
@@ -948,7 +948,7 @@ export function rebuildDisplayItemsFromEvents(
       }
       case "compaction":
         // 压缩摘要独立卡片：把压缩前进展以可折叠方式告知用户，
-        // 避免"压缩后任务无端中断/不可见"（借鉴 pi-app TimelineSummary）
+        // 避免"压缩后任务无端中断/不可见"
         flushAssistant();
         pushCompactionItem(items, event);
         break;

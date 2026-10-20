@@ -358,4 +358,3 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
 
     Ok(())
 }
-

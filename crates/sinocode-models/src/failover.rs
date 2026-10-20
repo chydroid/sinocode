@@ -1,13 +1,13 @@
 // =============================================================================
 // SinoCode Models - Provider 故障转移决策
 // =============================================================================
-// 借鉴 jcode `provider-core::failover`：基于错误文本分类的故障转移决策。
+// 基于错误文本分类的故障转移决策。
 //
 // 核心能力：
 // 1. FailoverDecision 枚举：None / RetryNextProvider / RetryAndMarkUnavailable
 // 2. classify_failover_error_message：按错误文本分类决策
 // 3. should_mark_provider_unavailable：判断是否应标记 provider 不可用
-// 4. error_looks_like_credential_failure：识别凭据失败（J5-004 借鉴 jcode）
+// 4. error_looks_like_credential_failure：识别凭据失败（J5-004 ）
 //
 // 决策矩阵：
 // - 瞬时传输错误（connection reset / TLS / HTTP2）→ None（同 provider 重试）
@@ -20,7 +20,7 @@
 use crate::network_retry::is_transient_transport_error;
 use serde::{Deserialize, Serialize};
 
-/// J5-004 借鉴 jcode `error_looks_like_credential_failure`：
+/// J5-004
 /// 检测错误文本是否表示凭据失败（OAuth token 过期、API key 无效等）。
 ///
 /// 凭据失败的关键特性：**同一 provider 的所有路由都会失败**（因为它们共享凭据）。
@@ -53,7 +53,7 @@ pub fn error_looks_like_credential_failure(error_message: &str) -> bool {
     CREDENTIAL_MARKERS.iter().any(|m| lower.contains(m))
 }
 
-/// 检查错误文本中是否包含独立的状态码（借鉴 jcode `contains_independent_status_code`）
+/// 检查错误文本中是否包含独立的状态码
 ///
 /// 确保不把 "model version 4130 failed" 误判为 413 错误。
 /// 独立 token 定义：状态码前后是非字母数字字符或字符串边界。
@@ -93,7 +93,7 @@ pub fn contains_independent_status_code(text: &str, code: &str) -> bool {
     false
 }
 
-/// 故障转移决策（借鉴 jcode `FailoverDecision`）
+/// 故障转移决策
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FailoverDecision {
     /// 不切换 provider，同 provider 重试（适用于瞬时错误）
@@ -121,7 +121,7 @@ impl FailoverDecision {
     }
 }
 
-/// 按错误消息分类故障转移决策（借鉴 jcode `classify_failover_error_message`）
+/// 按错误消息分类故障转移决策
 ///
 /// 根据错误文本中的标记词决定故障转移策略：
 /// - 瞬时传输错误 → `None`（同 provider 重试，网络问题会自行恢复）
@@ -133,7 +133,7 @@ pub fn classify_failover_error_message(error_message: &str) -> FailoverDecision 
     let lower = error_message.to_ascii_lowercase();
 
     // 1. 配额耗尽 / 付款失败 / 速率限制 → 标记不可用并切换
-    // 借鉴 jcode `should_mark_provider_unavailable`
+    
     let quota_markers = [
         "insufficient_quota",
         "insufficient quota",
@@ -147,7 +147,7 @@ pub fn classify_failover_error_message(error_message: &str) -> FailoverDecision 
         "credit balance is too low",
         "exceeded your current quota",
     ];
-    // 借鉴 jcode `contains_independent_status_code`：确保 429/402 作为独立 token 匹配
+    // 确保 429/402 作为独立 token 匹配
     if quota_markers.iter().any(|m| lower.contains(m))
         || contains_independent_status_code(&lower, "429")
         || contains_independent_status_code(&lower, "402")
@@ -156,7 +156,7 @@ pub fn classify_failover_error_message(error_message: &str) -> FailoverDecision 
     }
 
     // 2. 上下文超限 / payload 过大 → 换 provider（可能上下文窗口更大）
-    // 借鉴 jcode `is_context_length_exceeded`
+    
     let context_markers = [
         "context length exceeded",
         "context_length_exceeded",
@@ -179,7 +179,7 @@ pub fn classify_failover_error_message(error_message: &str) -> FailoverDecision 
     }
 
     // 4. 认证/凭据失败 → 标记不可用并切换
-    // J5-004 借鉴 jcode `error_looks_like_credential_failure`：
+    // J5-004
     // 凭据失败时，同一 provider 的所有路由都会失败（共享凭据）。
     // 原实现返回 None（不切换），导致：
     //   - 单 provider 配置：无 fallback，错误直接传播（行为不变）
@@ -216,7 +216,7 @@ pub fn classify_failover_error_message(error_message: &str) -> FailoverDecision 
     FailoverDecision::None
 }
 
-/// 判断是否应标记 provider 不可用（借鉴 jcode `should_mark_provider_unavailable`）
+/// 判断是否应标记 provider 不可用
 ///
 /// 仅在配额耗尽、速率限制等确定性故障时返回 true。
 pub fn should_mark_provider_unavailable(error_message: &str) -> bool {
@@ -224,7 +224,7 @@ pub fn should_mark_provider_unavailable(error_message: &str) -> bool {
 }
 
 // =============================================================================
-// Provider 故障转移用户提示（借鉴 jcode `ProviderFailoverPrompt`）
+// Provider 故障转移用户提示
 // =============================================================================
 // 在 provider 切换前向用户展示成本估算，避免静默切换导致用户对 token 消耗无感知。
 // 提示信息包含：源/目标 provider、失败原因、重发预估 input tokens。
@@ -232,12 +232,12 @@ pub fn should_mark_provider_unavailable(error_message: &str) -> bool {
 
 /// 字符到 token 的粗略估算系数
 ///
-/// 借鉴 jcode `estimate_tokens_from_chars`：英文约 4 字符/token，
+/// 英文约 4 字符/token
 /// 中文约 1.5 字符/token，混合内容取折中值 3.0 字符/token。
 /// 此估算仅用于用户提示，不参与计费。
 const CHARS_PER_TOKEN: f64 = 3.0;
 
-/// 根据输入字符数粗略估算 token 数（借鉴 jcode `estimate_tokens_from_chars`）
+/// 根据输入字符数粗略估算 token 数
 ///
 /// 仅用于 provider 切换前的成本提示，不参与实际计费。
 /// 向上取整以避免低估。
@@ -249,7 +249,7 @@ pub fn estimate_tokens_from_chars(input_chars: usize) -> u64 {
     tokens.ceil() as u64
 }
 
-/// Provider 故障转移用户提示（借鉴 jcode `ProviderFailoverPrompt`）
+/// Provider 故障转移用户提示
 ///
 /// 在 provider 切换前构造此结构，序列化为带前缀的单行 JSON 用于日志/事件流，
 /// 同时提供 `to_user_notice()` 生成中文用户友好提示（如 "将重发约 1200 input tokens"）。
@@ -296,7 +296,7 @@ impl ProviderFailoverPrompt {
         }
     }
 
-    /// 生成带前缀的单行 JSON 错误消息（借鉴 jcode `to_error_message`）
+    /// 生成带前缀的单行 JSON 错误消息
     ///
     /// 格式：`[provider_failover] {"from_provider":"...","to_provider":"...",...}`
     /// 便于日志解析和事件流过滤。
@@ -323,7 +323,7 @@ impl ProviderFailoverPrompt {
         format!("[provider_failover] {}", single_line)
     }
 
-    /// 生成中文用户友好提示（借鉴 jcode `to_user_notice`）
+    /// 生成中文用户友好提示
     ///
     /// 返回示例：`⚠ provider 切换：openai → anthropy（原因：429 Too Many Requests），将重发约 1200 input tokens`
     pub fn to_user_notice(&self) -> String {
@@ -347,7 +347,7 @@ impl ProviderFailoverPrompt {
         )
     }
 
-    /// 从带前缀的 JSON 消息解析回 `ProviderFailoverPrompt`（借鉴 jcode `parse_error_message`）
+    /// 从带前缀的 JSON 消息解析回 `ProviderFailoverPrompt`
     ///
     /// 用于测试和日志回放。若前缀不匹配或解析失败返回 `None`。
     pub fn parse_error_message(message: &str) -> Option<Self> {
@@ -521,7 +521,7 @@ mod tests {
     }
 
     // =========================================================================
-    // ProviderFailoverPrompt 测试（借鉴 jcode）
+    // ProviderFailoverPrompt 测试
     // =========================================================================
 
     #[test]

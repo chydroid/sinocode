@@ -5,7 +5,6 @@
 use super::*;
 
 impl AgentLoop {
-
     // =========================================================================
     // 信任工具持久化
     // =========================================================================
@@ -31,8 +30,8 @@ impl AgentLoop {
             }
         };
         let path = trusted_dir.join("path_allowlist.json");
-        let data = serde_json::to_string_pretty(&patterns)
-            .map_err(CoreError::SerializationError)?;
+        let data =
+            serde_json::to_string_pretty(&patterns).map_err(CoreError::SerializationError)?;
         tokio::fs::write(&path, data)
             .await
             .map_err(CoreError::IoError)?;
@@ -171,7 +170,7 @@ impl AgentLoop {
 
     /// 设置 Agent 的努力级别（Velocity 模式）
     ///
-    /// 对标 Claude Code 的 /fast、normal、/xhigh 和 Ultra Code 模式。
+    /// 对标 /fast、normal、/xhigh 和 Ultra Code 模式。
     /// 影响模型选择策略、验证深度、子代理并发数等。
     pub fn set_agent_effort_level(&mut self, level: AgentEffortLevel) {
         info!("Agent 努力级别已设置为: {}", level);
@@ -188,8 +187,7 @@ impl AgentLoop {
         // 现在按 effort × 实时性能档位重算（系统吃力时自动降级）。
         if let Some(manager) = self.subagent_manager.as_ref() {
             let tier = crate::perf::current_tier();
-            let resolved =
-                crate::subagent::resolve_parallel_concurrency(level.clone(), Some(tier));
+            let resolved = crate::subagent::resolve_parallel_concurrency(level.clone(), Some(tier));
             manager.set_max_concurrent(resolved);
             info!(
                 "子代理并发度随努力级别调整为: {}（当前性能档位 {:?}）",
@@ -223,7 +221,7 @@ impl AgentLoop {
     /// 每个槽位列出**可接受的别名**，任一存在即视为已提供。
     ///
     /// v1.0.480：改为别名感知并修正错项。这张表必须与
-    /// `crates/sinocode-tools/src/executor.rs` 的实际取参逻辑一致，否则它比 executor
+    /// `crates/sinocode-tools/src/executor/` 的实际取参逻辑一致，否则它比 executor
     /// 更严，会在 run_single 路径上抢先拒掉合法调用，制造出与真实原因无关的
     /// 「missing required parameter」。实测错项：
     ///   · `todo_write` 写成 `todo`，真实参数名是 `todos`；
@@ -295,7 +293,10 @@ impl AgentLoop {
     ///   · 缺的是 `new_str` 时给出删除写法。实测模型把「省略 new_str」当成删除
     ///     （会话事件 304：file_path + intent + old_str，没有 new_str），
     ///     光拒绝不给正确写法，它下一轮只会原样重发。
-    pub(super) fn missing_params_message(tool_name: &str, args: &serde_json::Value) -> Option<String> {
+    pub(super) fn missing_params_message(
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Option<String> {
         let required = Self::required_params(tool_name)?;
         let missing: Vec<String> = required
             .iter()
@@ -337,7 +338,6 @@ impl AgentLoop {
             }
         }
     }
-
 
     /// 将工具完整输出存入全局保留存储（B1，对齐 Reasonix `session_tool_result`）
     ///

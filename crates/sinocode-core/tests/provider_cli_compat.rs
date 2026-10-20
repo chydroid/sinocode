@@ -25,7 +25,7 @@
 //! `crates/sinocode-core/src/config.rs` 里的单元测试（它有 `test_config_paths`
 //! 之类的纯函数用例），**不要**在集成测试里碰真实环境。
 
-use sinocode_core::config::{SinoCodeConfig, ProviderEntry};
+use sinocode_core::config::{ProviderEntry, SinoCodeConfig};
 use sinocode_core::provider_config::{
     lookup_api_key, remove_provider, reorder_providers, sanitize_model_list, upsert_provider,
     validate_provider_name, ProviderUpsertRequest,
@@ -212,7 +212,11 @@ fn write_then_read_round_trip_is_lossless() {
     cfg2.general.providers[0].name = "renamed".into();
     cfg2.save_to_file(&path).unwrap();
     assert_eq!(
-        SinoCodeConfig::load_from_file(&path).unwrap().general.providers[0].name,
+        SinoCodeConfig::load_from_file(&path)
+            .unwrap()
+            .general
+            .providers[0]
+            .name,
         "renamed"
     );
 }
@@ -478,11 +482,7 @@ fn corrupt_config_is_backed_up_not_silently_dropped() {
     let backups: Vec<_> = std::fs::read_dir(parent)
         .unwrap()
         .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .contains("corrupt")
-        })
+        .filter(|e| e.file_name().to_string_lossy().contains("corrupt"))
         .collect();
     assert!(
         !backups.is_empty(),

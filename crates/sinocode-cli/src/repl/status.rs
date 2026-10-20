@@ -71,7 +71,7 @@ impl ReplSession {
 
     /// 生成会话回顾摘要
     ///
-    /// 参考 Claude Code 的 /recap 功能：返回会话时自动总结之前的内容。
+    /// 参考 /recap 功能：返回会话时自动总结之前的内容。
     /// 使用模型生成摘要，如果模型不可用则降级为简单统计。
     pub(crate) async fn execute_recap(&mut self) -> anyhow::Result<()> {
         if self.messages.is_empty() {

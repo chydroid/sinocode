@@ -1,12 +1,12 @@
 // =============================================================================
-// SinoCode Core - 消息级 Rewind（借鉴 jcode `rewind_to_message` / `undo_rewind`）
+// SinoCode Core - 消息级 Rewind（/ `undo_rewind`）
 // =============================================================================
 // 提供对话消息级别的回滚能力：用户可以回退到历史某条消息，并支持一步 undo。
 // 与文件级 checkpoint（`crates/sinocode-core/src/checkpoint.rs`）互补：
 // - checkpoint 关注工作区文件状态的回滚
 // - message_rewind 关注对话消息历史的回滚
 //
-// 设计要点（借鉴 jcode Tier 1 Message Rewind）：
+// 设计要点：
 // 1. 1-based 编号：只对 user/assistant 角色的消息编号，tool 消息不编号
 // 2. 一步 undo：仅保留最近一次 rewind 前的快照（Option 包装）
 // 3. 配对安全：截断时若目标消息是带 tool_calls 的 assistant 消息，
@@ -17,7 +17,7 @@
 use chrono::{DateTime, Utc};
 use sinocode_models::types::ChatMessage;
 
-/// 消息级 Rewind 快照（借鉴 jcode `RewindUndoSnapshot`）
+/// 消息级 Rewind 快照
 ///
 /// 保存回滚前的完整消息列表，用于一步 undo。
 /// 仅保留最近一次 rewind 的快照（`Option<MessageRewindSnapshot>`）。
@@ -59,7 +59,7 @@ pub struct RewindResult {
     pub actual_target: usize,
 }
 
-/// 计算可回滚的消息索引列表（借鉴 jcode `rewind_target_stored_indices`）
+/// 计算可回滚的消息索引列表
 ///
 /// 只对 `role == "user"` 或 `role == "assistant"` 的消息编号（1-based），
 /// 返回这些消息在 `messages` 中的 0-based 索引列表。
@@ -79,7 +79,7 @@ pub fn rewind_target_count(messages: &[ChatMessage]) -> usize {
     compute_rewind_targets(messages).len()
 }
 
-/// 执行消息级 Rewind（借鉴 jcode `rewind_to_message`）
+/// 执行消息级 Rewind
 ///
 /// 将消息列表回滚到第 `message_index` 条可见消息（1-based）。
 /// 返回 `(截断后的消息列表, RewindResult)`。

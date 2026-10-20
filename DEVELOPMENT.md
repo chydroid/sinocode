@@ -87,7 +87,7 @@ SinoCode 对代码质量有严格要求，任何提交合入前都应满足以�
 | Phase 3 | ✅ 完成 | GUI MVP（Tauri 桌面应用） |
 | Phase 4 | ✅ 完成 | 多轮 Bug 修复 + Code Agent 能力补齐（Repo Map / 原子编辑事务 / 调度器 / Web Fetch / Ollama 探测 / GUI DiffViewer） |
 | Phase 5 | ✅ 完成 | 第二轮能力补齐（Git 写操作 / 行级编辑 / 代码执行 / @ 引用 / Token 计数 / 文件监听 / 上下文智能选择 / 批量与语法感知编辑 / MCP 工具发现） |
-| Phase 6 | ✅ 完成 | 借鉴 MiMo-Code 改进（持久化记忆 / 上下文重建 / 目标评估 / Compose 工作流 / Distill 技能提炼 / 树形任务 / Max Mode / 多 Agent 模式 / GUI 增强） |
+| Phase 6 | ✅ 完成 | 改进（持久化记忆 / 上下文重建 / 目标评估 / Compose 工作流 / Distill 技能提炼 / 树形任务 / Max Mode / 多 Agent 模式 / GUI 增强） |
 | Phase 7 | ✅ 完成 | 稳定性打磨、生态兼容、性能优化、UX 精致化（Diff 视觉 / 流式光标 / inline 补全 / CodeGraph 集成） |
 | Phase 8 | ✅ 完成 | 正式发布 v1.0.0 |
 

@@ -13,16 +13,16 @@ use crate::context::{ContextManager, TokenBudget};
 use crate::error::{CoreError, CoreResult};
 use crate::session_store::SessionData;
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use sinocode_models::provider::ModelProvider;
 use sinocode_models::types::ChatMessage;
 use sinocode_tools::executor::ToolExecutor;
-use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::info;
 use uuid::Uuid;
 
 // =============================================================================
-// 品牌化标识符（P1-2，借鉴 Pi durable 的 branded-id 思路）
+// 品牌化标识符（P1-2，branded-id 思路）
 // =============================================================================
 
 /// 唯一的会话 ID（品牌新类型）
@@ -334,7 +334,7 @@ pub struct Session {
     /// 当前快照索引（用于 undo/redo）
     snapshot_index: usize,
 
-    /// 消息级 Rewind 的 undo 快照（借鉴 jcode `RewindUndoSnapshot`）
+    /// 消息级 Rewind 的 undo 快照
     ///
     /// P1-2 起随 SessionData 持久化（`rewind_undo_snapshot` 字段），重开应用
     /// 后仍可 undo；旧会话文件无该字段时恢复为 None。仅保留最近一次 rewind
@@ -598,7 +598,7 @@ impl Session {
     }
 
     // =========================================================================
-    // 消息级 Rewind（借鉴 jcode `rewind_to_message` / `undo_rewind`）
+    // 消息级 Rewind（/ `undo_rewind`）
     // =========================================================================
 
     /// 获取可回滚的消息数量（user/assistant 消息数）
@@ -618,7 +618,7 @@ impl Session {
         self.rewind_undo_snapshot.is_some()
     }
 
-    /// 执行消息级 Rewind（借鉴 jcode `rewind_to_message`）
+    /// 执行消息级 Rewind
     ///
     /// 将对话回滚到第 `message_index` 条可见消息（1-based，只对 user/assistant 编号）。
     /// 回滚前的状态会保存到 `rewind_undo_snapshot`，可通过 `undo_rewind()` 恢复。
@@ -660,7 +660,7 @@ impl Session {
         Ok(result)
     }
 
-    /// 撤销最近一次消息级 Rewind（借鉴 jcode `undo_rewind`）
+    /// 撤销最近一次消息级 Rewind
     ///
     /// 恢复到 rewind 前的消息列表。仅支持一步 undo（再次调用返回错误）。
     ///
@@ -859,7 +859,7 @@ impl Session {
         //
         // 此前 to_data() 直接使用 self.config.clone()，丢失了 agent_loop.config 在运行时
         // 被修改的字段（如 trusted_tools、agent_effort_level、plan_mode、auto_approve_low_risk
-        // 等，这些字段在 agent.rs:2665/2709/4149/4217/4754/4881/4890 被直接修改）。
+        // 等，这些字段在 agent/ 被直接修改）。
         //
         // 修复：用 agent_loop 当前的 config 覆盖 Session.config.agent_config，
         // 确保运行时变更被持久化，下次 from_data() 恢复时能还原。

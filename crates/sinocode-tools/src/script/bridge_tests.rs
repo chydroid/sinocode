@@ -12,10 +12,10 @@ use rhai::Scope;
 use super::bridge::{
     is_tool_allowed, register_api, set_const, to_outcome_raw, OutputSink, ScriptTools,
 };
-use crate::script::engine::{ScriptEngine, ScriptError, ScriptLimits};
 use crate::executor::ToolExecutor;
 use crate::registry::ToolRegistry;
-use crate::types::{Tool, ToolCategory, ToolContext, RiskLevel};
+use crate::script::engine::{ScriptEngine, ScriptError, ScriptLimits};
+use crate::types::{RiskLevel, Tool, ToolCategory, ToolContext};
 
 fn make_executor() -> Arc<ToolExecutor> {
     let registry = Arc::new(ToolRegistry::new());
@@ -193,11 +193,7 @@ fn take_calls_drains_so_second_pass_indices_restart_at_zero() {
         r#"let i = tools.invoke("read_file", "{}"); i"#,
     )
     .unwrap();
-    assert_eq!(
-        v.as_int().unwrap(),
-        0,
-        "第二轮 invoke 应重新编号为 0"
-    );
+    assert_eq!(v.as_int().unwrap(), 0, "第二轮 invoke 应重新编号为 0");
 }
 
 #[test]
@@ -221,8 +217,7 @@ fn out_of_range_result_is_rejected() {
     tools.set_results(vec![(true, "only".into())]);
 
     let mut scope = scope_with(&tools, &sink);
-    let err = run_raw(&engine, &mut scope, r#"tools.result(5)"#)
-        .expect_err("越界索引必须报错");
+    let err = run_raw(&engine, &mut scope, r#"tools.result(5)"#).expect_err("越界索引必须报错");
     assert!(err.to_string().contains("索引越界"), "实际: {}", err);
 }
 
@@ -345,7 +340,12 @@ fn text_appends_to_sink() {
 fn text_line_appends_newline() {
     let (engine, tools, sink) = engine_with_bridge();
     let mut scope = scope_with(&tools, &sink);
-    let _ = run_raw(&engine, &mut scope, r#"sink.text_line("a"); sink.text_line("b");"#).unwrap();
+    let _ = run_raw(
+        &engine,
+        &mut scope,
+        r#"sink.text_line("a"); sink.text_line("b");"#,
+    )
+    .unwrap();
     assert_eq!(sink.snapshot(), "a\nb\n");
 }
 
@@ -358,8 +358,12 @@ fn invalid_json_args_is_rejected_at_script_time() {
     let (engine, tools, sink) = engine_with_bridge();
     let mut scope = scope_with(&tools, &sink);
 
-    let err = run_raw(&engine, &mut scope, r#"tools.invoke("read_file", "not json")"#)
-        .expect_err("非法 JSON 参数必须在脚本内就报错");
+    let err = run_raw(
+        &engine,
+        &mut scope,
+        r#"tools.invoke("read_file", "not json")"#,
+    )
+    .expect_err("非法 JSON 参数必须在脚本内就报错");
     assert!(err.to_string().contains("合法 JSON"), "实际: {}", err);
     // 失败的登记不应留下痕迹
     assert!(tools.take_calls().is_empty());
@@ -419,10 +423,8 @@ fn caller_allowlist_blocks_tools_outside_subagent_scope() {
     let ex = Arc::new(ToolExecutor::new(registry, Default::default()));
 
     // 模拟 explore 子代理：只给只读工具
-    *ex.context().caller_tool_allowlist.write().unwrap() = Some(vec![
-        "read_file".to_string(),
-        "search_files".to_string(),
-    ]);
+    *ex.context().caller_tool_allowlist.write().unwrap() =
+        Some(vec!["read_file".to_string(), "search_files".to_string()]);
 
     assert!(
         is_tool_allowed(&ex, "read_file"),
@@ -558,8 +560,12 @@ fn script_without_tool_calls_needs_only_one_pass() {
     let (engine, tools, sink) = engine_with_bridge();
     let mut scope = scope_with(&tools, &sink);
 
-    let _ = run_raw(&engine, &mut scope, r#"let s = 0; for i in 0..10 { s += i; } sink.text(s);"#)
-        .unwrap();
+    let _ = run_raw(
+        &engine,
+        &mut scope,
+        r#"let s = 0; for i in 0..10 { s += i; } sink.text(s);"#,
+    )
+    .unwrap();
 
     assert_eq!(sink.snapshot(), "45");
     assert!(tools.take_calls().is_empty(), "纯计算不应登记任何调用");

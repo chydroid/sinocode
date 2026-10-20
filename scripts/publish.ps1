@@ -16,6 +16,8 @@
 #   3. CHANGELOG / README 已在编辑阶段写好，这里只校验版本一致性
 #   4. 清理临时分析文件（.sinocode 下的 dump/analysis 脚本，gitignore，不入库）
 #   5. 构建（可选）：GNU 工具链增量构建 CLI + GUI + NSIS；复用模式直接取现成产物
+#   5.5 仓库体积闸门：构建后测整仓体积，超过 -MaxRepoSizeGB（默认 50 GB）就调
+#      clean-build-cache.ps1 -Guard 逐级清构建缓存（只删缓存，不碰 release 产物）
 #   6. git add 全部改动源文件 → commit → tag → push（免交互 PAT）
 #   7. Gitee Release：创建/更新 + 上传附件（幂等覆盖同名）
 #   8. **只保留最新一个 release**：删除其余全部历史 release（除非 -NoPrune）
@@ -31,6 +33,7 @@ param(
   [switch]$Build,          # 默认不构建；加 -Build 才重新编译
   [switch]$NoPrune,        # 不删除历史 release
   [int]$LimitRateKB = 0,   # 附件上传限速（KB/s），0 = 不限速（原全速路径）
+  [double]$MaxRepoSizeGB = 50,  # 仓库体积上限（GB）；构建后超过即触发清理
   [switch]$WhatIf,
   [string]$Branch = "master"
 )
@@ -227,6 +230,32 @@ if (-not $WhatIf) {
 } else {
   Warn "WhatIf：将生成 CLI zip $zipName（sinocode.exe + bin\rg.exe）"
   Warn "WhatIf：将上传附件：$exeName（NSIS 安装包）、$zipName（CLI 便携包）"
+}
+
+# ── 5.5 仓库体积闸门（构建后必查，防止 target 缓存吃穿磁盘）─────────────────
+# 根因：本仓库同时在用 target / target-gnu-cli / target-gnu-gui / target-gnu-test
+# 四个 CARGO_TARGET_DIR，且 .cargo\config.toml 设了 [build] target，产物落在
+# <root>\x86_64-pc-windows-gnu\{debug,release}\。历史上清理脚本按不带 triple 的
+# <root>\debug 路径删，等于没删 —— 实测 target 一路涨到 176 GB，其中
+# debug\incremental 单目录 85 GB / 901 个会话目录（增量缓存只增不收）。
+#
+# 阈值默认 50 GB：超过才动手，由 clean-build-cache.ps1 -Guard 逐级升档
+# （增量缓存 → debug 全树 → release 的 deps/build），每档后复测，达标即停。
+# 三档都不碰 release\bundle\ 与 release\*.exe，所以本次要发布的产物不会被删。
+# 测量为表观体积（硬链接按名计数），比 du 高约 9%，用于阈值判断无影响。
+Step "仓库体积闸门（阈值 $MaxRepoSizeGB GB）"
+$cleanCacheScript = Join-Path $repoRoot "scripts\clean-build-cache.ps1"
+if (-not (Test-Path $cleanCacheScript)) {
+  Warn "缺少 scripts\clean-build-cache.ps1，跳过体积检查"
+} elseif ($WhatIf) {
+  Warn "WhatIf：将执行 clean-build-cache.ps1 -Guard -LimitGB $MaxRepoSizeGB（未超阈值则不动任何东西）"
+} else {
+  & pwsh -NoProfile -ExecutionPolicy Bypass -File $cleanCacheScript -Guard -LimitGB $MaxRepoSizeGB
+  if ($LASTEXITCODE -ne 0) { Warn "体积闸门执行失败（exit=$LASTEXITCODE）；不阻断发布，请事后手工核查磁盘" }
+  # 闸门只该删缓存。若产物因此消失，说明清理逻辑被改坏了 —— 立刻中止，
+  # 别让它拖到第 6 步 git push 之后才以「附件找不到」的形式炸出来。
+  if (-not (Test-Path $cliExe))  { Die "体积闸门之后 CLI 产物消失：$cliExe —— 检查 clean-build-cache.ps1 的保留规则" }
+  if (-not (Test-Path $nsisExe)) { Die "体积闸门之后 NSIS 安装包消失：$nsisExe —— 检查 clean-build-cache.ps1 的保留规则" }
 }
 
 # ── 6. git 提交 / tag / 推送 ────────────────────────────────────────────────
@@ -566,6 +595,7 @@ if ($WhatIf) {
 #     -Version 1.0.465    指定目标版本（默认 1.0.464）
 #     -Build             强制全量重编 CLI + GUI + NSIS（即使版本未变）
 #     -NoPrune           发布但保留 Gitee 历史 release
+#     -MaxRepoSizeGB 50  仓库体积上限；构建后超过则自动逐级清理 target*/ 缓存
 #     -Note "说明"       附到 commit 与 release 正文末尾
 #     -WhatIf            干跑演练
 #

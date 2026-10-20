@@ -402,7 +402,7 @@ impl Default for TaskScheduler {
 /// 包装 `TaskScheduler` 在独立的后台 tokio 任务中运行，使其不依赖 CLI 会话
 /// 保持运行。
 ///
-/// 借鉴 Claude Code 的独立后台任务调度器：
+/// 独立后台任务调度器：
 ///   - 后台 task 使用 `tokio::time::interval` 定时 tick
 ///   - 每次 tick 检查到期任务并触发回调
 ///   - 通过 `stop()` 优雅关闭

@@ -210,7 +210,11 @@ pub(super) fn build_search_url(engine: SearchEngine, query: &str) -> String {
 }
 
 /// 按引擎解析搜索结果 HTML
-pub(super) fn parse_search_results(engine: SearchEngine, html: &str, max: usize) -> Vec<SearchResultItem> {
+pub(super) fn parse_search_results(
+    engine: SearchEngine,
+    html: &str,
+    max: usize,
+) -> Vec<SearchResultItem> {
     match engine {
         SearchEngine::DuckDuckGo => parse_ddg_results(html, max),
         SearchEngine::BingCN => parse_bing_cn_results(html, max),
@@ -891,4 +895,3 @@ pub(crate) async fn resolve_and_check_ssrf(
 
     safe_ip.ok_or_else(|| format!("DNS 未返回有效 IP: {}", host))
 }
-

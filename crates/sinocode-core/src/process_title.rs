@@ -1,4 +1,4 @@
-//! 进程标题管理（借鉴 jcode `crates/jcode-base/src/process_title.rs`）
+//! 进程标题管理
 //!
 //! 提供：
 //! 1. `set_title()`：设置进程标题（argv[0]），跨平台支持 Linux/macOS/Windows
@@ -156,7 +156,10 @@ mod tests {
 
     #[test]
     fn compact_title_empty_name_falls_back_to_prefix() {
-        assert_eq!(compact_process_title("sinocode:c:", Some("")), "sinocode:c:");
+        assert_eq!(
+            compact_process_title("sinocode:c:", Some("")),
+            "sinocode:c:"
+        );
         assert_eq!(
             compact_process_title("sinocode:client", Some("")),
             "sinocode:client"

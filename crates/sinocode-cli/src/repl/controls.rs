@@ -287,7 +287,7 @@ impl ReplSession {
 
     /// 设置 Agent 努力级别（Velocity 模式）
     ///
-    /// 对标 Claude Code 的 /fast、normal、/xhigh 和 Ultra Code。
+    /// 对标 /fast、normal、/xhigh 和 Ultra Code。
     pub(crate) fn set_agent_effort_level(&mut self, level: &str) {
         let effort = match level.to_lowercase().as_str() {
             "fast" => AgentEffortLevel::Fast,
@@ -352,5 +352,4 @@ impl ReplSession {
             self.messages.len()
         );
     }
-
 }

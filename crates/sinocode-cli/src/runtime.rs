@@ -91,7 +91,9 @@ pub(crate) fn create_executor(
         command_idle_timeout_secs: Arc::new(StdRwLock::new(agent_cfg.command_idle_timeout_secs)),
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(StdRwLock::new(None)),
-        session_history_searcher: Some(Arc::new(sinocode_core::session_store::SessionStoreSearcher::new(session_store))),
+        session_history_searcher: Some(Arc::new(
+            sinocode_core::session_store::SessionStoreSearcher::new(session_store),
+        )),
         skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(plugin_runtime))),
         output_callback: Arc::new(StdRwLock::new(None)),
         // R-FIX-2026-10-12（CLI 补齐）：与 GUI 对齐，config.general.allowed_commands
@@ -134,7 +136,7 @@ pub(crate) fn create_executor(
 }
 
 // =============================================================================
-// 权限规则持久化（对标 Claude Code 的 /permissions 命令）
+// 权限规则持久化（对标 /permissions 命令）
 // =============================================================================
 
 /// permissions.json 的默认路径：~/.sinocode/permissions.json
@@ -221,4 +223,3 @@ pub(crate) fn save_permission_rules(rules: &PermissionRules) -> anyhow::Result<(
     std::fs::write(&path, content)?;
     Ok(())
 }
-

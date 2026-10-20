@@ -3,7 +3,7 @@
 // =============================================================================
 // 支持从 Markdown 文件加载自定义 Agent 配置。
 //
-// 对标 Claude Code 的 `.claude/agents/*.md` 和 OpenCode 的 agents 配置。
+// 对标 `.claude/agents/*.md` 和 agents 配置。
 //
 // 文件格式：
 // ```markdown
@@ -51,7 +51,7 @@ pub struct SubagentConfig {
 
 /// 自定义 Agent 配置（从 Markdown 文件加载）
 ///
-/// 对标 Claude Code 的 `.claude/agents/*.md`。
+/// 对标 `.claude/agents/*.md`。
 /// 文件名（去掉 .md）即为 Agent 名称。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomAgent {

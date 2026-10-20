@@ -284,7 +284,12 @@ pub(crate) async fn list_configured_providers(
             available_models,
             is_active,
             base_url: None,
-            api_key_env: config.general.providers.iter().find(|p| p.name == default_provider).and_then(|p| p.api_key_env.clone()),
+            api_key_env: config
+                .general
+                .providers
+                .iter()
+                .find(|p| p.name == default_provider)
+                .and_then(|p| p.api_key_env.clone()),
         });
     }
 

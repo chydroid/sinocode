@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 渲染抽象层 (Render Core)
 // =============================================================================
-// 借鉴 jcode `jcode-render-core` 的渲染抽象设计：
+// 渲染抽象设计：
 // 将输出渲染与内容生成分离，支持多种输出格式和渲染策略。
 //
 // ⚠️ 模块状态：孤岛模块（island）
@@ -30,7 +30,7 @@ use std::collections::HashMap;
 // 渲染格式
 // =============================================================================
 
-/// 渲染输出格式（借鉴 jcode `RenderFormat`）
+/// 渲染输出格式
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
@@ -54,7 +54,7 @@ pub enum RenderFormat {
 // 渲染策略
 // =============================================================================
 
-/// 渲染策略（借鉴 jcode `RenderStrategy`）
+/// 渲染策略
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
@@ -92,7 +92,7 @@ pub enum ColorSupport {
 // 渲染上下文
 // =============================================================================
 
-/// 渲染上下文（借鉴 jcode `RenderContext`）
+/// 渲染上下文
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenderContext {
     /// 输出格式
@@ -295,7 +295,7 @@ pub enum HintLevel {
     Error,
 }
 
-/// 渲染块（借鉴 jcode `RenderChunk`）
+/// 渲染块
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenderChunk {
     /// 块类型
@@ -408,7 +408,7 @@ impl RenderChunk {
 // 渲染管线
 // =============================================================================
 
-/// 渲染管线（借鉴 jcode `RenderPipeline`）
+/// 渲染管线
 ///
 /// 将原始内容转换为渲染块序列，支持不同的渲染策略。
 pub struct RenderPipeline {
@@ -553,7 +553,7 @@ impl RenderPipeline {
 // 渲染器 Trait
 // =============================================================================
 
-/// 渲染器 trait（借鉴 jcode `Renderer`）
+/// 渲染器 trait
 ///
 /// 不同的渲染格式实现此 trait，将渲染块转换为最终输出。
 pub trait Renderer: Send + Sync {

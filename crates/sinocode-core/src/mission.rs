@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 长程任务使命追踪 (Mission System)
 // =============================================================================
-// 借鉴 jcode `mission`：
+
 // - 持久化保存会话的整体目标（objective）和长程意图（long_horizon_intent）
 // - 追踪长任务的状态机：Active / Paused / Blocked
 // - 定期保存进度摘要（MissionCheckpoint），支持中断后续跑
@@ -28,7 +28,7 @@ fn ensure_init() {
     }
 }
 
-/// 使命状态（借鉴 jcode `MissionStatus`）
+/// 使命状态
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
@@ -58,7 +58,7 @@ impl std::fmt::Display for MissionStatus {
     }
 }
 
-/// 使命检查点（借鉴 jcode `MissionCheckpoint`）
+/// 使命检查点
 ///
 /// 在执行过程中定期保存进度摘要，支持中断后续跑。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,7 +77,7 @@ pub struct MissionCheckpoint {
     pub elapsed_ms: u64,
 }
 
-/// 使命（借鉴 jcode `Mission`）
+/// 使命
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Mission {
     /// 关联的会话 ID
@@ -121,7 +121,7 @@ impl Mission {
     }
 }
 
-/// 创建新使命（借鉴 jcode `Mission::new`）
+/// 创建新使命
 ///
 /// 如果该 session 已有使命，会被覆盖。
 pub fn create(session_id: &str, objective: impl Into<String>) -> Mission {
@@ -137,7 +137,7 @@ pub fn create(session_id: &str, objective: impl Into<String>) -> Mission {
     mission
 }
 
-/// 设置长程意图（借鉴 jcode `long_horizon_intent`）
+/// 设置长程意图
 pub fn set_long_horizon_intent(session_id: &str, intent: impl Into<String>) -> bool {
     ensure_init();
     let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
@@ -151,7 +151,7 @@ pub fn set_long_horizon_intent(session_id: &str, intent: impl Into<String>) -> b
     }
 }
 
-/// 添加检查点（借鉴 jcode `MissionCheckpoint`）
+/// 添加检查点
 pub fn add_checkpoint(
     session_id: &str,
     summary: impl Into<String>,
@@ -191,7 +191,7 @@ pub fn add_checkpoint(
     Some(checkpoint)
 }
 
-/// 更新状态（借鉴 jcode `MissionStatus` 转换）
+/// 更新状态（转换）
 pub fn set_status(session_id: &str, status: MissionStatus) -> bool {
     ensure_init();
     let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
@@ -266,7 +266,7 @@ pub fn get(session_id: &str) -> Option<Mission> {
     reg.as_ref()?.get(session_id).cloned()
 }
 
-/// 生成系统提醒（借鉴 jcode `active_system_reminder`）
+/// 生成系统提醒
 ///
 /// 当使命活跃时，生成系统提醒让模型记得整体目标。
 /// 建议在长任务的迭代中定期注入。
@@ -295,7 +295,7 @@ pub fn active_system_reminder(session_id: &str) -> Option<String> {
     Some(reminder)
 }
 
-/// 生成续跑提示（借鉴 jcode `render_mission_continuation_prompt`）
+/// 生成续跑提示
 ///
 /// 中断后恢复时，生成续跑提示让模型快速回到状态。
 pub fn continuation_prompt(session_id: &str) -> Option<String> {

@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - SOP 流水线 (Standard Operating Procedure Pipeline)
 // =============================================================================
-// 借鉴 MetaGPT 的 SOP（标准操作流程）和 ChatDev 的阶段式协作：
+// SOP（标准操作流程）和 ChatDev 的阶段式协作：
 // - 将复杂任务分解为有序的阶段（Plan → Design → Code → Review → Test）
 // - 每个阶段有明确的角色、提示模板和产物类型
 // - 阶段间通过结构化产物传递信息，而非自由对话
@@ -252,7 +252,7 @@ impl PipelinePhase {
 
 /// 流水线定义
 ///
-/// 借鉴 MetaGPT 的 SOP：将复杂任务分解为有序阶段，
+/// SOP：将复杂任务分解为有序阶段
 /// 每个阶段产出结构化产物，传递给下游阶段。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Pipeline {
@@ -310,7 +310,7 @@ impl Pipeline {
 
 /// 预定义流水线：软件开发 SOP
 ///
-/// 借鉴 MetaGPT 的标准软件开发流程：
+/// 标准软件开发流程：
 /// 需求分析 → 系统设计 → 任务拆解 → 代码实现 → 代码审查 → 测试验证
 pub fn software_development_pipeline() -> Pipeline {
     Pipeline::new(
@@ -383,7 +383,7 @@ pub fn software_development_pipeline() -> Pipeline {
 
 /// 预定义流水线：Bug 修复 SOP
 ///
-/// 借鉴 AutoCodeRover 的故障定位-修复流程：
+/// 故障定位-修复流程：
 /// 问题分析 → 故障定位 → 修复方案 → 代码修复 → 验证测试
 pub fn bug_fix_pipeline() -> Pipeline {
     Pipeline::new(

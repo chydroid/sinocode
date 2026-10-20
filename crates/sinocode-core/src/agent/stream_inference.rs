@@ -5,7 +5,6 @@
 use super::*;
 
 impl AgentLoop {
-
     // =========================================================================
     // 流式推理辅助方法
     // =========================================================================
@@ -23,7 +22,7 @@ impl AgentLoop {
         Option<crate::stream_rules::RuleTriggerResult>,
         Option<String>,
     )> {
-        // 借鉴 jcode `log_openai_stream_lifecycle`：记录流式推理生命周期阶段
+        // 记录流式推理生命周期阶段
         let lifecycle_start = std::time::Instant::now();
         let model_name = self.model_name().to_string();
         info!(
@@ -286,7 +285,7 @@ impl AgentLoop {
         // 的 is_cancelled() 检查会终止循环。这避免了"取消即丢弃已生成内容"，
         // 同时仍能快速响应取消信号。
         //
-        // 借鉴 jcode `stream_idle_timeout`：流式 idle 超时
+        // 流式 idle 超时
         // 在两个 chunk 之间若超过 idle_timeout 无数据，认为连接已断，
         // 触发流中断处理（保留已收集内容，避免无限等待）。
         let idle_timeout_secs = self.config.stream_idle_timeout_secs;
@@ -300,7 +299,7 @@ impl AgentLoop {
         // 关键修复：原重试 2 次（共 3 次超时）太长，会导致 LLM 长考时等待时间过长
         const MAX_IDLE_RETRIES: u32 = 1;
 
-        // 借鉴 jcode `stream_keepalive_ticker`：应用层心跳事件
+        // 应用层心跳事件
         //
         // 在流式推理期间定期发送 StreamKeepalive 事件，让客户端知道连接仍然活跃。
         // 防止 SSE 代理/负载均衡器因空闲超时断开连接。
@@ -336,7 +335,7 @@ impl AgentLoop {
                         break;
                     }
                     _ = tokio::time::sleep(timeout_dur) => {
-                        // 借鉴 jcode `stream_idle_timeout`：idle 超时
+                        // idle 超时
                         idle_missed_count += 1;
                         warn!(
                             "流式响应 idle 超时（{}秒无数据），第 {} 次超时（已收集 content 长度={}，tool_calls={}）",
@@ -396,13 +395,13 @@ impl AgentLoop {
 
                     // 提取 usage（最后一个 chunk 可能包含）
                     if let Some(usage) = chunk.usage {
-                        // 借鉴 jcode：流式 usage 实时更新
+                        // 流式 usage 实时更新
                         // 在流式过程中收到 usage 时立即更新会话级统计，
                         // 即使推理被中断（取消或错误），已收到的 usage 也能被记录
                         if let Some(sid) = &self.session_id {
                             // R15-DEEP-037: u32 加法先于 as u64 转换，两者之和超 u32::MAX 时
                             // debug 模式 panic、release 模式 wrap-around，导致 token 统计错误。
-                            // 修复：先转 u64 再相加（对比 agent.rs:3643 的正确写法）。
+                            // 修复：先转 u64 再相加（对比 agent/ 的正确写法）。
                             let total =
                                 (usage.prompt_tokens as u64) + (usage.completion_tokens as u64);
                             let output = usage.completion_tokens as u64;
@@ -686,7 +685,7 @@ impl AgentLoop {
 
         // 修复不完整的工具调用（空工具名或空 ID）
         //
-        // 策略（借鉴 MiMo-Code 的 experimental_repairToolCall 机制）：
+        // 策略（experimental_repairToolCall 机制）：
         // - 不丢弃不完整的 tool_call（会导致模型任务意图丢失，任务直接结束）
         // - name 为空但 id 不为空：保留，让 step_execute 补占位 tool_result 反馈给模型
         // - id 为空但 name 不为空：生成临时 id，确保后续配对正常
@@ -754,7 +753,7 @@ impl AgentLoop {
                 .await;
         }
 
-        // 借鉴 jcode `stream_keepalive_ticker`：流式结束，终止心跳 task
+        // 流式结束，终止心跳 task
         keepalive_handle.abort();
 
         // v1.0.444：持久化本轮累计思考内容（仅当确有思考时），供助手消息携带，

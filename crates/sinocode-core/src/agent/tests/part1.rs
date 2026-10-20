@@ -58,11 +58,10 @@ fn approval_threshold_tightens_to_medium_when_low_risk_off() {
 #[test]
 fn try_fix_truncated_json_completes_unclosed_object() {
     // 截断了最后的闭合 }：{"path": "/foo", "line": 1
-    let fixed = try_fix_truncated_json(r#"{"path": "/foo", "line": 1"#)
-        .expect("未闭合对象应当可被补全");
+    let fixed =
+        try_fix_truncated_json(r#"{"path": "/foo", "line": 1"#).expect("未闭合对象应当可被补全");
     // 修复结果必须是合法 JSON
-    serde_json::from_str::<serde_json::Value>(&fixed)
-        .expect("修复产物必须是合法 JSON");
+    serde_json::from_str::<serde_json::Value>(&fixed).expect("修复产物必须是合法 JSON");
 }
 
 #[test]
@@ -225,7 +224,10 @@ fn readonly_judgement_accepts_simple_reads() {
 fn test_strip_powershell_assignment_scalar() {
     // 事故原句：只读查看 .env，却因赋值前缀+管道被判为非只读
     let cmd = "$c = Get-Content E:/develop/csip-php/.env -ErrorAction SilentlyContinue";
-    assert_eq!(strip_powershell_assignment(cmd), "Get-Content E:/develop/csip-php/.env -ErrorAction SilentlyContinue");
+    assert_eq!(
+        strip_powershell_assignment(cmd),
+        "Get-Content E:/develop/csip-php/.env -ErrorAction SilentlyContinue"
+    );
 }
 
 #[test]
@@ -249,7 +251,10 @@ fn test_strip_powershell_assignment_command_form() {
 #[test]
 fn test_strip_powershell_assignment_leaves_non_assignment() {
     // 非赋值形态必须原样返回 —— 本函数不得扩大放行范围
-    assert_eq!(strip_powershell_assignment("Get-Content .env"), "Get-Content .env");
+    assert_eq!(
+        strip_powershell_assignment("Get-Content .env"),
+        "Get-Content .env"
+    );
     // 变量引用不是赋值
     assert_eq!(strip_powershell_assignment("$env:PATH"), "$env:PATH");
     // == 是比较，不是赋值
@@ -281,9 +286,14 @@ fn test_digest_keeps_evidence_lines() {
     // 超预算时应优先保留带「文件:行」的结论行，丢掉流水账
     let mut s = String::new();
     for i in 0..400 {
-        s.push_str(&format!("这是第 {} 行冗长的探索过程流水账，不含任何结论价值。\n", i));
+        s.push_str(&format!(
+            "这是第 {} 行冗长的探索过程流水账，不含任何结论价值。\n",
+            i
+        ));
     }
-    s.push_str("src/foo.dart:133 | 家长token 作用域混淆 | req.user.sub 未过滤 familyId | 严重 | 已确认\n");
+    s.push_str(
+        "src/foo.dart:133 | 家长token 作用域混淆 | req.user.sub 未过滤 familyId | 严重 | 已确认\n",
+    );
     s.push_str("lib/bar.dart:12-20 | 空断言吞异常 | catch(e){} | 中等 | 存疑\n");
 
     let (d, omitted) = AgentLoop::build_subagent_digest(&s, 400);
@@ -314,7 +324,10 @@ fn test_digest_respects_budget_never_exceeds() {
     // 无论输入多长，摘要都不得超预算（否则又会触发上层紧急压缩）
     let mut s = String::new();
     for i in 0..2000 {
-        s.push_str(&format!("src/mod{}/file.rs:{} | 结论 {} | 证据 | 中等 | 已确认\n", i, i, i));
+        s.push_str(&format!(
+            "src/mod{}/file.rs:{} | 结论 {} | 证据 | 中等 | 已确认\n",
+            i, i, i
+        ));
     }
     for budget in [100usize, 500, 1_000, 2_400] {
         let (d, _) = AgentLoop::build_subagent_digest(&s, budget);
@@ -355,7 +368,9 @@ fn test_digest_unstructured_single_line_prefers_conclusion_tail() {
     // 父代理只能逐页翻完 15 页原文。修复后兜底须取结尾的结论区。
     let mut s = String::from("Hmm, let me reconsider. ");
     s.push_str(&"也许这个 bug 不存在……BUT — hold on，也许又是存在的……".repeat(120));
-    s.push_str("【最终结论】enemy_tank.py:127 向量方向确实反了，已修复；bullet.py 边界为尾项，未改动。");
+    s.push_str(
+        "【最终结论】enemy_tank.py:127 向量方向确实反了，已修复；bullet.py 边界为尾项，未改动。",
+    );
 
     let (d, omitted) = AgentLoop::build_subagent_digest(&s, 300);
     assert!(omitted);
@@ -395,9 +410,21 @@ fn test_digest_prose_dominated_output_prefers_tail_over_musing_head() {
 
     let (d, omitted) = AgentLoop::build_subagent_digest(&s, 200);
     assert!(omitted);
-    assert!(d.contains("最终判断"), "无结构输出须取结尾结论区，实际: {}", d);
-    assert!(!d.contains("reconsider"), "不得再把开头的思维行当结论: {}", d);
-    assert!(!d.contains("BUT — hold on"), "不得再把自问自答当结论: {}", d);
+    assert!(
+        d.contains("最终判断"),
+        "无结构输出须取结尾结论区，实际: {}",
+        d
+    );
+    assert!(
+        !d.contains("reconsider"),
+        "不得再把开头的思维行当结论: {}",
+        d
+    );
+    assert!(
+        !d.contains("BUT — hold on"),
+        "不得再把自问自答当结论: {}",
+        d
+    );
     assert!(d.chars().count() <= 200);
 }
 
@@ -720,7 +747,6 @@ fn test_adaptive_stall_nudge_should_fire() {
     assert_eq!(adaptive_stall_nudge_should_fire(true, 4, 8, false), Some(4));
 }
 
-
 // =======================================================================
 // v1.0.417：step_execute 串/并行双路径补齐回归测试
 // =======================================================================
@@ -783,8 +809,7 @@ async fn test_concurrent_turn_publishes_tool_started_and_completed() {
 
     // 收集本 session 的 Started / Completed
     let mut started: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut completed: std::collections::HashMap<String, bool> =
-        std::collections::HashMap::new();
+    let mut completed: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     while let Some(ev) = bus.try_recv() {
         match ev {
             crate::event_bus::BusEvent::ToolStarted {
@@ -848,16 +873,25 @@ fn test_write_tools_are_never_parallelizable() {
     let registry = ToolRegistry::default();
 
     // 注册表中真实存在的写工具必须全部标记为需串行。
+    // 注意：write_file 自 v1.0.492 起位于**延迟池**，不在活跃表内；用 get()
+    // （它会回退到延迟池）取到工具本体，直接校验其 parallelizable 标记。
+    // 调度侧对未装载/延迟工具一律按不可并发处理，不变量保持。
     for name in ["write_file", "edit_file"] {
+        let tool = registry
+            .get(name)
+            .unwrap_or_else(|| panic!(
+                "写工具 {} 应存在于注册表（活跃表或延迟池；若被移除请同步更新本用例与 step_execute 注释）",
+                name
+            ));
         assert!(
-            registry.contains(name),
-            "写工具 {} 应存在于注册表（若被移除请同步更新本用例与 step_execute 注释）",
+            !tool.parallelizable,
+            "写工具 {} 绝不能标记为 parallelizable=true：会进入并发组，\
+                 使 D3 检查点 / auto_review 门槛 / 锚点回读 / 后台看护 4 项能力静默失效",
             name
         );
         assert!(
             !registry.is_parallelizable(name),
-            "写工具 {} 绝不能标记为 parallelizable=true：会进入并发组，\
-                 使 D3 检查点 / auto_review 门槛 / 锚点回读 / 后台看护 4 项能力静默失效",
+            "写工具 {} 经 is_parallelizable（调度侧实际口径）判定也必须为不可并发",
             name
         );
     }
@@ -900,7 +934,6 @@ fn test_write_tools_are_never_parallelizable() {
              的工具，并发化会让后台看护逻辑在并发路径上漏跑"
     );
 }
-
 
 /// v1.0.422 回归（核心属性）：**串行与并行走同一个 `finalize_tool_call`**。
 ///
@@ -1094,8 +1127,7 @@ async fn test_cross_iteration_poll_dedup_suppresses_unchanged_reads() {
             arguments: "{\"tool_call_id\":\"batch-1\"}".to_string(),
         },
     };
-    let args: serde_json::Value =
-        serde_json::from_str(&poll_call("x").function.arguments).unwrap();
+    let args: serde_json::Value = serde_json::from_str(&poll_call("x").function.arguments).unwrap();
     let ok = |c: &str| {
         Ok(sinocode_tools::types::ToolExecutionResult::success(
             "read_tool_result",
@@ -1105,8 +1137,12 @@ async fn test_cross_iteration_poll_dedup_suppresses_unchanged_reads() {
 
     // 第 1 次读取（内容 C1）→ 原样放行
     let tc1 = poll_call("call_poll_1");
-    let batch_progress =
-        |secs: &str, done: &str| format!("【批次进度】批次 batch-1 正在后台运行（已运行约 {} 秒）：已完成 {}。", secs, done);
+    let batch_progress = |secs: &str, done: &str| {
+        format!(
+            "【批次进度】批次 batch-1 正在后台运行（已运行约 {} 秒）：已完成 {}。",
+            secs, done
+        )
+    };
     agent
         .finalize_tool_call(&tc1, &args, ok(&batch_progress("3", "1/3")))
         .await;
@@ -1160,8 +1196,7 @@ async fn test_cross_iteration_poll_dedup_suppresses_unchanged_reads() {
             arguments: "{\"id\":\"batch-1\"}".to_string(),
         },
     };
-    let args5: serde_json::Value =
-        serde_json::from_str(&tc5.function.arguments).unwrap();
+    let args5: serde_json::Value = serde_json::from_str(&tc5.function.arguments).unwrap();
     agent
         .finalize_tool_call(&tc5, &args5, ok(&batch_progress("59", "3/3（全部完成）")))
         .await;
@@ -1266,7 +1301,6 @@ async fn test_finalize_recoverable_error_continues_with_tool_result() {
         "普通失败必须产出 tool_result 供模型自我纠正"
     );
 }
-
 
 #[test]
 fn test_success_signature_skips_readonly() {
@@ -1658,7 +1692,11 @@ fn test_inject_soft_interrupts_user_role_injection() {
 
     let len_before = agent.messages.len();
     agent.inject_soft_interrupts(interrupts);
-    assert_eq!(agent.messages.len(), len_before + 1, "用户插话应只注入 1 条 user 消息");
+    assert_eq!(
+        agent.messages.len(),
+        len_before + 1,
+        "用户插话应只注入 1 条 user 消息"
+    );
 
     // 注入的是 user role，且含原插话正文 + 内嵌指令 + 兜底
     let last = agent.messages.last().unwrap();
@@ -1712,10 +1750,7 @@ fn test_inject_soft_interrupts_system_role_injection() {
 
     let last = agent.messages.last().unwrap();
     assert_eq!(last.role, "system", "系统通知应以 system role 注入");
-    assert!(
-        last.role != "user",
-        "系统通知不得被误判为 user role"
-    );
+    assert!(last.role != "user", "系统通知不得被误判为 user role");
 }
 
 /// R-插话-001 回归：set_session_id 后 drain_steering_queue 必须真正消费队列
@@ -1900,8 +1935,7 @@ async fn test_run_emits_session_stats_before_done() {
 async fn test_run_tool_call_then_response() {
     // 第一次返回工具调用，第二次返回文本回复
     // 由于 MockProvider 只能返回固定响应，这里用两次调用的方式测试状态机
-    let provider =
-        MockProvider::new_with_tool_call("read_file", r#"{"file_path": "/test.txt"}"#);
+    let provider = MockProvider::new_with_tool_call("read_file", r#"{"file_path": "/test.txt"}"#);
     let mut agent = create_test_agent(provider);
 
     let event_rx = agent.subscribe().unwrap();
@@ -2319,7 +2353,9 @@ fn test_error_classification_tool_not_found() {
         ToolErrorClass::EditConflict
     );
     assert_eq!(
-        ToolErrorClass::from_error_message("部分操作失败: 成功 2, 失败 1\n失败原因：\n- [replace] src/a.php: 未找到要替换的内容"),
+        ToolErrorClass::from_error_message(
+            "部分操作失败: 成功 2, 失败 1\n失败原因：\n- [replace] src/a.php: 未找到要替换的内容"
+        ),
         ToolErrorClass::EditConflict
     );
     assert!(
@@ -3574,4 +3610,3 @@ fn test_agent_loop_state_task_retry_count_serialization() {
     assert_eq!(restored.task_retry_count, 2);
     assert_eq!(restored.iteration, 5);
 }
-

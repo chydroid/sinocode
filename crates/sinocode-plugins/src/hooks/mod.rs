@@ -2,7 +2,7 @@
 // SinoCode Plugins - Hooks 系统
 // =============================================================================
 // Hooks 在 Agent 操作前后强制插入自定义逻辑。
-// 参考 Claude Code 的 Hook 架构，支持 25 个生命周期事件和 3 种 Hook 类型。
+// 参考 Hook 架构，支持 25 个生命周期事件和 3 种 Hook 类型。
 // =============================================================================
 
 use crate::error::PluginResult;
@@ -39,7 +39,7 @@ pub trait HookLlmProvider: Send + Sync {
     async fn judge(&self, system_prompt: &str, user_prompt: &str) -> Result<String, String>;
 }
 
-/// Hook 生命周期事件（参考 Claude Code 的 25 个事件）
+/// Hook 生命周期事件（参考 25 个事件）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "PascalCase")]
 pub enum HookEvent {
@@ -56,13 +56,13 @@ pub enum HookEvent {
     UserPromptSubmit,
     /// P0-1：每轮 LLM 请求发送前（可改写本轮请求：消息/参数/系统提示）
     ///
-    /// 借鉴 Pi `prepareRequest`。默认模式 Gate（插件可拦截/改写请求构建）。
+    ///。默认模式 Gate（插件可拦截/改写请求构建）。
     PrepareRequest,
     /// 模型响应完成后
     Stop,
     /// P0-1：轮次收尾（每轮完成后触发，携带轮次统计）
     ///
-    /// 借鉴 Pi `finishTurn`。默认模式 Observer（统计收集/后处理，不阻塞）。
+    ///。默认模式 Observer（统计收集/后处理，不阻塞）。
     FinishTurn,
 
     // === 会话生命周期 ===
@@ -108,7 +108,7 @@ pub enum HookType {
     Agent,
 }
 
-/// Hook 模式（借鉴 jcode `HookMode`：Observer/Gate 显式分层）
+/// Hook 模式（Observer/Gate 显式分层）
 ///
 /// 区分两类 Hook 的执行语义：
 /// - `Observer`：非阻塞事件通知（fire-and-forget），不参与 proceed 判定，
@@ -143,13 +143,13 @@ impl HookMode {
 
 /// Gate 类 Hook 的默认超时（秒）
 ///
-/// 借鉴 jcode `GATE_DEFAULT_TIMEOUT_SECS`：阻塞审批应快速返回，
+/// 阻塞审批应快速返回
 /// 避免拖慢 agent 主循环。30 秒足够覆盖大多数 lint/format/test 命令。
 pub const GATE_DEFAULT_TIMEOUT_SECS: u64 = 30;
 
 /// Observer 类 Hook 的默认超时（秒）
 ///
-/// 借鉴 jcode `OBSERVER_DEFAULT_TIMEOUT_SECS`：观察者 hook 可执行较重的
+/// 观察者 hook 可执行较重的
 /// 异步任务（如通知、统计上报），给予 60 秒宽松超时。
 pub const OBSERVER_DEFAULT_TIMEOUT_SECS: u64 = 60;
 
@@ -182,7 +182,7 @@ pub struct Hook {
     /// 是否异步执行（fire-and-forget，不阻塞主流程，不参与 proceed 判定）
     #[serde(default)]
     pub async_run: bool,
-    /// 显式 Hook 模式（借鉴 jcode `HookMode`：Observer/Gate 分层）
+    /// 显式 Hook 模式（Observer/Gate 分层）
     ///
     /// - `Some(HookMode::Observer)` 等价于 `async_run = true`
     /// - `Some(HookMode::Gate)` 等价于 `async_run = false`
@@ -210,7 +210,7 @@ pub struct AgentHookConfig {
 }
 
 impl Hook {
-    /// 解析当前 Hook 的有效模式（借鉴 jcode `effective_mode`）
+    /// 解析当前 Hook 的有效模式
     ///
     /// 优先级：
     /// 1. 显式 `mode` 字段（`Some(HookMode::...)`）
@@ -228,7 +228,7 @@ impl Hook {
         }
     }
 
-    /// 解析当前 Hook 的有效超时（秒）（借鉴 jcode `effective_timeout_secs`）
+    /// 解析当前 Hook 的有效超时（秒）
     ///
     /// 优先级：
     /// 1. 显式 `timeout` 字段
@@ -256,7 +256,7 @@ impl Hook {
     }
 }
 
-/// 事件默认模式分类（借鉴 jcode `event_default_mode`）
+/// 事件默认模式分类
 ///
 /// 根据事件的语义推荐默认模式：
 /// - 准入/审批类事件（Pre*）默认 Gate
@@ -584,7 +584,7 @@ impl HookManager {
                 .unwrap_or(true),
         });
 
-        // 解析显式 mode 字段（借鉴 jcode HookMode）
+        // 解析显式 mode 字段
         // 接受 "gate" / "observer" 两种值；未指定时为 None，由 effective_mode 推导
         let mode = value.get("mode").and_then(|v| v.as_str()).and_then(|s| {
             match s.to_ascii_lowercase().as_str() {
@@ -629,7 +629,7 @@ impl HookManager {
     /// 返回所有 Hook 的执行结果。
     /// 如果任何 Hook 返回 proceed=false，则操作被阻止。
     ///
-    /// 递归保护（借鉴 jcode `hooks_suppressed`）：Hook 命令内若再次调用 sinocode，
+    /// 递归保护：Hook 命令内若再次调用 sinocode
     /// 通过 `SINOCODE_HOOK_EVENT` 环境变量检测递归，跳过 Hook 执行避免无限循环。
     pub async fn execute_hooks(&self, event: HookEvent, context: &HookContext) -> Vec<HookResult> {
         // 递归保护：如果当前进程是由 Hook 命令启动的子进程，
@@ -757,7 +757,7 @@ impl HookManager {
         self.hooks.iter().filter(|h| &h.event == event).collect()
     }
 
-    /// 热路径预检：是否为指定事件配置了 Hook（借鉴 jcode `hook_configured`）
+    /// 热路径预检：是否为指定事件配置了 Hook
     ///
     /// 在热路径（如 PreToolUse 前的每次工具调用）先查"是否配置了 hook"，
     /// 无配置则跳过 payload 构造和 execute_hooks 调用，零开销。
@@ -777,7 +777,7 @@ impl HookManager {
         self.hooks.iter().any(|h| &h.event == event && h.enabled)
     }
 
-    /// 派发 Observer 事件（fire-and-forget，借鉴 jcode `dispatch_observer`）
+    /// 派发 Observer 事件（fire-and-forget）
     ///
     /// 用于非阻塞的事件通知（如 PostToolUse、SessionStart、Stop 等 Observer 类 hook）：
     /// - spawn 后台 task 执行所有匹配的 async hook
@@ -1328,31 +1328,31 @@ impl HookManager {
         }
 
         // v1.0.426 根因修复：Windows 上给子进程同时分配 3 个匿名管道
-// （stdin+stdout+stderr）会在管道实例资源紧张时以
-// `ERROR_PIPE_BUSY`(os error 231,「所有的管道范例都在使用中」) **spawn 失败**。
-//
-// 实测对照（最小复现，40/40 全失败）：
-//   null + piped + piped   -> OK
-//   piped + piped + null   -> FAIL(231)
-//   piped + piped + piped  -> FAIL(231)
-//   inherit（无管道）      -> OK
-//   std::process::output() -> OK（Windows 上它用临时文件而非管道）
-//
-// 结论：**只要 stdin 用 piped 就必然失败**，与系统负载无关。
-// 这不是环境问题而是代码缺陷 —— Hook 执行对管道资源的假设过于激进，
-// 在管道受限的机器（如 CI、容器、长期运行的开发环境）上 100% 失效，
-// 导致所有 Command 型 Hook 静默失败。
-//
-// 修法：stdin 管道创建失败时**优雅降级**为 null，
-// 上下文改由环境变量 `SINOCODE_HOOK_CONTEXT` 传入（多数 Hook 命令读环境变量
-// 或直接输出常量，行为不降级；确实需要 stdin 的命令可通过读该环境变量适配）。
-let mut child = match cmd.spawn() {
+        // （stdin+stdout+stderr）会在管道实例资源紧张时以
+        // `ERROR_PIPE_BUSY`(os error 231,「所有的管道范例都在使用中」) **spawn 失败**。
+        //
+        // 实测对照（最小复现，40/40 全失败）：
+        //   null + piped + piped   -> OK
+        //   piped + piped + null   -> FAIL(231)
+        //   piped + piped + piped  -> FAIL(231)
+        //   inherit（无管道）      -> OK
+        //   std::process::output() -> OK（Windows 上它用临时文件而非管道）
+        //
+        // 结论：**只要 stdin 用 piped 就必然失败**，与系统负载无关。
+        // 这不是环境问题而是代码缺陷 —— Hook 执行对管道资源的假设过于激进，
+        // 在管道受限的机器（如 CI、容器、长期运行的开发环境）上 100% 失效，
+        // 导致所有 Command 型 Hook 静默失败。
+        //
+        // 修法：stdin 管道创建失败时**优雅降级**为 null，
+        // 上下文改由环境变量 `SINOCODE_HOOK_CONTEXT` 传入（多数 Hook 命令读环境变量
+        // 或直接输出常量，行为不降级；确实需要 stdin 的命令可通过读该环境变量适配）。
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(first_err) => {
                 // 仅当失败原因是管道资源耗尽时才降级；权限/文件不存在等
                 // 真实错误必须原样抛出，否则会掩盖配置问题。
-                let is_pipe_busy = first_err.raw_os_error() == Some(231)
-                    || first_err.to_string().contains("管道");
+                let is_pipe_busy =
+                    first_err.raw_os_error() == Some(231) || first_err.to_string().contains("管道");
                 if !is_pipe_busy {
                     return Err(first_err.into());
                 }
@@ -1586,7 +1586,6 @@ pub(crate) fn parse_command_hook_payload(
 // =============================================================================
 // 单元测试
 // =============================================================================
-
 
 #[cfg(test)]
 mod tests;

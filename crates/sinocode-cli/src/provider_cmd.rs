@@ -305,7 +305,10 @@ fn handle_list() -> Result<()> {
         return Ok(());
     }
 
-    println!("📋 已配置的 provider（{} 个）:", config.general.providers.len());
+    println!(
+        "📋 已配置的 provider（{} 个）:",
+        config.general.providers.len()
+    );
     println!();
     for (i, p) in config.general.providers.iter().enumerate() {
         let is_default = p.name == config.general.default_provider;
@@ -336,14 +339,17 @@ fn handle_list() -> Result<()> {
 fn describe_key_source(config: &SinoCodeConfig, name: &str, env: Option<&str>) -> Option<String> {
     if let Some(var) = env {
         // 只说「环境变量已配置/未配置」，不读值 —— 少一处泄露面
-        let present = !SinoCodeConfig::env_var_current(var).unwrap_or_default().is_empty();
+        let present = !SinoCodeConfig::env_var_current(var)
+            .unwrap_or_default()
+            .is_empty();
         return Some(if present {
             format!("环境变量 {} ✓", var)
         } else {
             format!("环境变量 {} ⚠️ 变量未设置", var)
         });
     }
-    lookup_api_key(&config.api_keys, name).map(|k| format!("明文 {}（已存于配置文件）", mask_secret(k)))
+    lookup_api_key(&config.api_keys, name)
+        .map(|k| format!("明文 {}（已存于配置文件）", mask_secret(k)))
 }
 
 fn handle_show(name: &str) -> Result<()> {
@@ -369,10 +375,7 @@ fn handle_show(name: &str) -> Result<()> {
     println!("   类型: {}", p.provider_type);
     println!("   默认模型: {}", p.model);
     println!("   可用模型: {}", p.available_models.join(", "));
-    println!(
-        "   地址: {}",
-        p.base_url.as_deref().unwrap_or("（默认）")
-    );
+    println!("   地址: {}", p.base_url.as_deref().unwrap_or("（默认）"));
     match describe_key_source(&config, &p.name, p.api_key_env.as_deref()) {
         Some(s) => println!("   密钥来源: {}", s),
         None => println!("   密钥来源: ⚠️  未配置"),
@@ -457,23 +460,31 @@ fn handle_add(args: ProviderAddArgs) -> Result<()> {
     println!("   配置文件: {}", path.display());
 
     // 明确提示下一步 —— 密钥没就位是最常见的「配了却用不了」
-    match describe_key_source(&config, &outcome.name, config
-        .general
-        .providers
-        .iter()
-        .find(|p| p.name == outcome.name)
-        .and_then(|p| p.api_key_env.clone())
-        .as_deref())
-    {
+    match describe_key_source(
+        &config,
+        &outcome.name,
+        config
+            .general
+            .providers
+            .iter()
+            .find(|p| p.name == outcome.name)
+            .and_then(|p| p.api_key_env.clone())
+            .as_deref(),
+    ) {
         Some(s) if !s.contains("未设置") => println!("   密钥: {}", s),
         _ => {
             println!("   ⚠️  密钥尚未就位，调用会失败。接下来：");
-            let var = args
-                .api_key_env
-                .clone()
-                .unwrap_or_else(|| format!("{}_API_KEY", outcome.name.to_uppercase().replace('-', "_")));
-            println!("       setx {}  \"你的密钥\"    （Windows，注意要重开终端）", var);
-            println!("       sinocode provider set-key-env {} {}", outcome.name, var);
+            let var = args.api_key_env.clone().unwrap_or_else(|| {
+                format!("{}_API_KEY", outcome.name.to_uppercase().replace('-', "_"))
+            });
+            println!(
+                "       setx {}  \"你的密钥\"    （Windows，注意要重开终端）",
+                var
+            );
+            println!(
+                "       sinocode provider set-key-env {} {}",
+                outcome.name, var
+            );
         }
     }
     if !existed {
@@ -507,8 +518,7 @@ fn handle_remove(name: &str, yes: bool) -> Result<()> {
     let providers = &mut config.general.providers;
     let api_keys = &mut config.api_keys;
     let default_provider = &mut config.general.default_provider;
-    remove_provider(providers, api_keys, default_provider, name)
-    .map_err(|e| anyhow::anyhow!(e))?;
+    remove_provider(providers, api_keys, default_provider, name).map_err(|e| anyhow::anyhow!(e))?;
     save_to(&config, &path)?;
     println!("✅ 已删除 provider: {}", name);
     println!("   配置文件: {}", path.display());
@@ -517,7 +527,13 @@ fn handle_remove(name: &str, yes: bool) -> Result<()> {
 
 fn handle_use(name: &str, model: Option<&str>) -> Result<()> {
     let (mut config, path) = load_and_target(&ScopeArg::Active)?;
-    let Some(p) = config.general.providers.iter().find(|p| p.name == name).cloned() else {
+    let Some(p) = config
+        .general
+        .providers
+        .iter()
+        .find(|p| p.name == name)
+        .cloned()
+    else {
         bail!(
             "provider '{}' 不存在。已配置: {}",
             name,
@@ -562,7 +578,7 @@ fn handle_reorder(names: &[String]) -> Result<()> {
     let default_provider = &mut config.general.default_provider;
     let fallback_models = &mut config.general.fallback_models;
     reorder_providers(providers, default_provider, fallback_models, names)
-    .map_err(|e| anyhow::anyhow!(e))?;
+        .map_err(|e| anyhow::anyhow!(e))?;
     save_to(&config, &path)?;
     println!("✅ 排序已更新:");
     for (i, p) in config.general.providers.iter().enumerate() {
@@ -633,7 +649,10 @@ async fn handle_test(name: Option<&str>) -> Result<()> {
                 println!("❌ 构造失败");
                 println!("     {}", e);
                 if key_state.is_none() {
-                    println!("     提示：该 provider 未配置密钥，先跑 sinocode provider show {} 查看", entry.name);
+                    println!(
+                        "     提示：该 provider 未配置密钥，先跑 sinocode provider show {} 查看",
+                        entry.name
+                    );
                 }
                 println!();
                 continue;
@@ -659,7 +678,10 @@ async fn handle_test(name: Option<&str>) -> Result<()> {
             // 把最常见的几类原因翻译成可执行的建议
             let err = result.error.unwrap_or_default().to_lowercase();
             if err.contains("401") || err.contains("unauthorized") || err.contains("api key") {
-                println!("     → 密钥无效或已过期。用 sinocode provider show {} 确认密钥来源", entry.name);
+                println!(
+                    "     → 密钥无效或已过期。用 sinocode provider show {} 确认密钥来源",
+                    entry.name
+                );
             } else if err.contains("404") || err.contains("not found") {
                 println!("     → 地址或模型名不对。检查 --base-url 与 --model");
             } else if err.contains("timeout") || err.contains("timed out") {
@@ -695,7 +717,9 @@ pub async fn handle_slash(args: &str) -> Result<()> {
     let action = match parts.first().copied() {
         None | Some("") | Some("list") | Some("ls") => ProviderAction::List,
         Some("show") => match parts.get(1) {
-            Some(n) => ProviderAction::Show { name: (*n).to_string() },
+            Some(n) => ProviderAction::Show {
+                name: (*n).to_string(),
+            },
             None => {
                 println!("用法: /provider show <名称>");
                 return Ok(());
@@ -787,7 +811,9 @@ mod tests {
     #[test]
     fn describe_key_source_never_exposes_plaintext() {
         let mut config = SinoCodeConfig::default();
-        config.api_keys.insert("myprov".to_string(), "sk-supersecret".to_string());
+        config
+            .api_keys
+            .insert("myprov".to_string(), "sk-supersecret".to_string());
         let s = describe_key_source(&config, "myprov", None).expect("应有密钥来源");
         assert!(
             !s.contains("supersecret"),

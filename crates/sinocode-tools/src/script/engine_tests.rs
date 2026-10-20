@@ -28,11 +28,7 @@ fn sandbox_blocks_filesystem() {
         r#"open("/etc/passwd")"#,
     ] {
         let r = e.eval(code);
-        assert!(
-            r.is_err(),
-            "脚本不应能访问文件系统，但求值成功: {}",
-            code
-        );
+        assert!(r.is_err(), "脚本不应能访问文件系统，但求值成功: {}", code);
     }
 }
 
@@ -106,7 +102,9 @@ fn sandbox_exposes_no_wall_clock_by_default() {
 #[test]
 fn pure_computation_works() {
     let e = engine();
-    let v = e.eval("let x = 0; for i in 0..100 { x += i * i; } x").unwrap();
+    let v = e
+        .eval("let x = 0; for i in 0..100 { x += i * i; } x")
+        .unwrap();
     // rhai 的 0..100 不含右端点，故 i 取 0..99，sum(i^2) = 328350
     assert_eq!(v.as_int().unwrap(), 328350);
 }
@@ -133,9 +131,7 @@ fn supports_map_filter_reduce() {
 #[test]
 fn supports_string_ops() {
     let e = engine();
-    let v = e
-        .eval(r#"let s = "a,b,c"; s.split(",").len()"#)
-        .unwrap();
+    let v = e.eval(r#"let s = "a,b,c"; s.split(",").len()"#).unwrap();
     assert_eq!(v.as_int().unwrap(), 3);
 }
 
@@ -177,7 +173,10 @@ fn timeout_is_enforced() {
 
     assert!(r.is_err(), "超时脚本应返回错误");
     assert!(
-        matches!(r, Err(ScriptError::Timeout(_)) | Err(ScriptError::OperationLimit(_))),
+        matches!(
+            r,
+            Err(ScriptError::Timeout(_)) | Err(ScriptError::OperationLimit(_))
+        ),
         "应返回 Timeout 或 OperationLimit，实际: {:?}",
         r
     );
@@ -266,18 +265,9 @@ fn oversized_output_is_truncated_with_head_and_tail() {
         out.output.len()
     );
     // 首尾都要保留（对齐 pi 的 head/tail 策略）
-    assert!(
-        out.output.contains("HEAD_MARKER"),
-        "应保留输出开头"
-    );
-    assert!(
-        out.output.contains("TAIL_MARKER"),
-        "应保留输出结尾"
-    );
-    assert!(
-        out.output.contains("省略"),
-        "应包含省略标记"
-    );
+    assert!(out.output.contains("HEAD_MARKER"), "应保留输出开头");
+    assert!(out.output.contains("TAIL_MARKER"), "应保留输出结尾");
+    assert!(out.output.contains("省略"), "应包含省略标记");
 }
 
 #[test]

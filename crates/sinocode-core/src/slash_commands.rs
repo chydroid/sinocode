@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 斜杠命令系统 (Slash Commands)
 // =============================================================================
-// 借鉴 GitHub Copilot 和 Continue.dev 的斜杠命令：
+// 和 Continue.dev 的斜杠命令：
 // - /tests  - 为选定代码生成单元测试
 // - /docs   - 自动生成文档
 // - /fix    - 调试和修复代码
@@ -72,7 +72,7 @@ pub enum SlashCommand {
     /// D4: 测试驱动修复循环（/test [max_iterations]）
     ///
     /// 运行项目测试，若失败则将失败信息注入 agent 上下文触发自动修复，
-    /// 循环直到测试通过或达到最大迭代次数。对标 Claude Code 的 /test。
+    /// 循环直到测试通过或达到最大迭代次数。对标 /test。
     Test,
     /// 进度仪表盘（/progress）
     Progress,
@@ -278,7 +278,7 @@ pub struct SlashCommandResult {
 /// 构建斜杠命令的提示词
 ///
 /// 根据命令类型和参数，生成结构化的提示词。
-/// 借鉴 GitHub Copilot 的斜杠命令：每个命令有专门的提示模板。
+/// 斜杠命令：每个命令有专门的提示模板。
 pub fn build_prompt(
     command: &SlashCommand,
     args: &str,
@@ -593,7 +593,7 @@ fn build_security_prompt(args: &str, code: Option<&str>) -> (String, Vec<String>
 }
 
 // =============================================================================
-// 新增模块的命令提示构建（借鉴 MiMo-Code）
+// 新增模块的命令提示构建
 // =============================================================================
 
 fn build_memory_prompt(args: &str) -> (String, Vec<String>) {

@@ -251,10 +251,7 @@ impl ScriptStore {
 
     /// 读取全部键值（供脚本开始时注入只读快照）
     pub fn snapshot(&self) -> HashMap<String, String> {
-        self.inner
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.inner.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     /// 当前所有值的总字节数（测试与诊断用）
@@ -320,7 +317,10 @@ impl ScriptStoreView {
         }
 
         // 先预估写入后的规模：已提交部分 + 本次已有写入 + 这一笔
-        let pending = self.writes.lock().map_err(|_| rhai_err("store 内部锁已中毒"))?;
+        let pending = self
+            .writes
+            .lock()
+            .map_err(|_| rhai_err("store 内部锁已中毒"))?;
         let mut projected = self.reads.clone();
         for (k, v) in pending.iter() {
             match v {

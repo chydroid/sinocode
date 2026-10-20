@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - Swarm 多智能体协调系统基础
 // =============================================================================
-// 借鉴 jcode `jcode-swarm-core` + `server/comm_control.rs`：
+// + `server/comm_control.rs`：
 // 实现多智能体协调基础，支持角色管理、生命周期、通道通信。
 //
 // 核心概念：
@@ -12,17 +12,17 @@
 // - SwarmState：swarm 全局状态
 //
 // 注意：本模块实现基础设施，不涉及实际进程派生。
-// 实际派生可结合 sinocode 现有 subagent.rs 实现。
+// 实际派生可结合 sinocode 现有 subagent/ 实现。
 //
 // =============================================================================
 // ⚠️ 状态：已实现但未接入业务路径（孤岛模块）
 // =============================================================================
-// R9-IMPROVE-029: 本模块已在 lib.rs 注册为 pub mod，但 agent.rs 和其他业务路径
+// R9-IMPROVE-029: 本模块已在 lib.rs 注册为 pub mod，但 agent/ 和其他业务路径
 // 均未调用任何 swarm:: API。核心协调功能（角色管理、通道通信、生命周期）未启用。
 //
 // 当前仅作为基础设施储备，供未来多智能体协调场景接入。
 // 接入前不应在 UI 或文档中宣称"支持多智能体协调"。
-// 参考：subagent.rs 已提供单层子代理能力，swarm 是其多智能体扩展。
+// 参考：subagent/ 已提供单层子代理能力，swarm 是其多智能体扩展。
 // =============================================================================
 
 use chrono::{DateTime, Utc};
@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use tracing::{debug, info, warn};
 
-/// 智能体角色（借鉴 jcode `SwarmRole`）
+/// 智能体角色
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
@@ -43,7 +43,7 @@ pub enum SwarmRole {
     Coordinator,
 }
 
-/// 生命周期状态（借鉴 jcode `SwarmLifecycleStatus`）
+/// 生命周期状态
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
@@ -65,7 +65,7 @@ pub enum SwarmLifecycleStatus {
     Terminated,
 }
 
-/// 通道索引（借鉴 jcode `ChannelIndex`）
+/// 通道索引
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelIndex {
@@ -79,7 +79,7 @@ pub enum ChannelIndex {
     Custom(u32),
 }
 
-/// 智能体成员记录（借鉴 jcode `SwarmMemberRecord`）
+/// 智能体成员记录
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwarmMember {
     /// 成员 ID

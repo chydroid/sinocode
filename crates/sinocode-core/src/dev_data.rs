@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 开发数据收集 (Development Data Collection)
 // =============================================================================
-// 借鉴 Continue.dev 的 Development Data 系统：
+// Development Data 系统：
 // - 自动追踪 AI 使用模式和影响
 // - 记录交互类型、接受率、token 消耗等
 // - 数据存储在本地 .sinocode/dev_data/ 目录
@@ -351,7 +351,7 @@ impl DevDataStats {
 
 /// 开发数据收集器
 ///
-/// 借鉴 Continue.dev 的 Development Data Collection：
+/// Development Data Collection：
 /// - 在内存中累积交互记录
 /// - 可选持久化到本地文件
 /// - 线程安全（使用 Mutex）

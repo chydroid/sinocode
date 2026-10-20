@@ -5,7 +5,6 @@
 use super::*;
 
 impl AgentLoop {
-
     // =========================================================================
     // 核心 run 方法
     // =========================================================================
@@ -32,7 +31,10 @@ impl AgentLoop {
     /// 用户来源（UserMessage）以 `role: user` 注入，让模型把补充信息当作新一轮用户指令来回应；
     /// 其他来源（系统通知等）以 `role: system` 注入。G14 后置注入与迭代边界的
     /// `drain_steering_queue` 共用本方法，保证注入语义一致。
-    pub(super) fn inject_soft_interrupts(&mut self, interrupts: Vec<crate::soft_interrupt::SoftInterrupt>) {
+    pub(super) fn inject_soft_interrupts(
+        &mut self,
+        interrupts: Vec<crate::soft_interrupt::SoftInterrupt>,
+    ) {
         if interrupts.is_empty() {
             return;
         }
@@ -263,7 +265,7 @@ impl AgentLoop {
             }
         }
 
-        // G16: 防休眠守卫（借鉴 jcode power_inhibit）
+        // G16: 防休眠守卫
         // 在自主循环模式（max_iterations > 1）下，启动防休眠守卫防止系统休眠。
         // RAII guard 在 run 方法返回时自动释放 inhibit 锁。
         // 短任务（单轮问答）不需要防休眠，避免不必要的资源占用。
@@ -274,7 +276,7 @@ impl AgentLoop {
             format!("SinoCode 自主任务: {}", truncated_msg),
         );
 
-        // G7: 发布会话开始事件到 Event Bus（借鉴 jcode bus）
+        // G7: 发布会话开始事件到 Event Bus
         if let Some(sid) = &self.session_id {
             crate::event_bus::publish_session_started(sid);
         }
@@ -291,7 +293,7 @@ impl AgentLoop {
             }
         }
 
-        // 借鉴 jcode `turn_cancel_registry`：注册当前 turn 的取消令牌
+        // 注册当前 turn 的取消令牌
         //
         // 注册后，外部 `stop_inference` 命令可通过 `cancel_session(session_id)`
         // 即时取消飞行中的推理，无需获取 agent 锁。
@@ -570,7 +572,8 @@ impl AgentLoop {
                     )))
                     .await;
                 // v1.0.447：提前退出也要收口，别让占位停在「后台执行中」
-                self.settle_all_async_tools("任务已停止，不再等待后台任务").await;
+                self.settle_all_async_tools("任务已停止，不再等待后台任务")
+                    .await;
                 return Ok((
                     AgentOutput::Error(format!(
                         "Agent 连续 {}s 无有效产出（超过总超时 {}s），任务已停止。",
@@ -625,7 +628,8 @@ impl AgentLoop {
                     )))
                     .await;
                 // v1.0.447：提前退出也要收口，别让占位停在「后台执行中」
-                self.settle_all_async_tools("任务已停止，不再等待后台任务").await;
+                self.settle_all_async_tools("任务已停止，不再等待后台任务")
+                    .await;
                 return Ok((
                     AgentOutput::Error(format!(
                         "模型连续 {}s 未输出实际内容（仅思考/工具调用），已自动停止。",
@@ -677,7 +681,8 @@ impl AgentLoop {
                     )))
                     .await;
                 // v1.0.447：提前退出也要收口，别让占位停在「后台执行中」
-                self.settle_all_async_tools("任务已停止，不再等待后台任务").await;
+                self.settle_all_async_tools("任务已停止，不再等待后台任务")
+                    .await;
                 return Ok((
                     AgentOutput::Error(format!(
                         "模型连续 {} 次迭代未输出实际内容（仅思考/工具调用），已自动停止。",
@@ -756,7 +761,8 @@ impl AgentLoop {
                             self.state.error_message = None;
                             self.save_context_snapshot().await;
                             // v1.0.447：提前退出也要收口，别让占位停在「后台执行中」
-                            self.settle_all_async_tools("任务已停止，不再等待后台任务").await;
+                            self.settle_all_async_tools("任务已停止，不再等待后台任务")
+                                .await;
                             return Ok((
                                 AgentOutput::Text(notice),
                                 std::mem::take(&mut self.messages),
@@ -950,7 +956,8 @@ impl AgentLoop {
                                 )))
                                 .await;
                             // v1.0.447：提前退出也要收口，别让占位停在「后台执行中」
-                            self.settle_all_async_tools("任务已停止，不再等待后台任务").await;
+                            self.settle_all_async_tools("任务已停止，不再等待后台任务")
+                                .await;
                             return Ok((
                                 AgentOutput::Error(format!(
                                     "模型连续 {}s 未输出实际内容（仅思考/工具调用），已自动停止。",
@@ -1016,7 +1023,8 @@ impl AgentLoop {
                                 )))
                                 .await;
                             // v1.0.447：提前退出也要收口，别让占位停在「后台执行中」
-                            self.settle_all_async_tools("任务已停止，不再等待后台任务").await;
+                            self.settle_all_async_tools("任务已停止，不再等待后台任务")
+                                .await;
                             return Ok((
                                 AgentOutput::Error(format!("{}，已自动停止。", reason)),
                                 std::mem::take(&mut self.messages),
@@ -1101,8 +1109,8 @@ impl AgentLoop {
                     // 被 drop 的 run_command future 会由 ProcessTreeChild::drop 回收整棵进程树；
                     // 已转入后台的命令仍留在 executor 后台表由看护轮询继续管理，不受影响。
                     const TOOL_PHASE_WALL_SECS: u64 = 1800; // 30 分钟上限，远超任何合法长任务
-                                                              // v1.0.412：从 1200s 放宽——子代理单批墙钟 1200s（150 轮 / 90% 预算），
-                                                              // 需为同批留出余量；编译期护栏见 subagent.rs。
+                                                            // v1.0.412：从 1200s 放宽——子代理单批墙钟 1200s（150 轮 / 90% 预算），
+                                                            // 需为同批留出余量；编译期护栏见 subagent/。
                                                             // step_err/step_aborted 是独立于 self 的局部变量，可在 select 分支内赋值
                                                             // （工具 future 持 &mut self，分支内不得触碰 self）。
                     let mut step_err: Option<crate::error::CoreError> = None;
@@ -1322,7 +1330,7 @@ impl AgentLoop {
                         }
                     }
 
-                    // 自动提交钩子（借鉴 Aider 的自动提交机制）
+                    // 自动提交钩子（自动提交机制）
                     if self.config.auto_commit_after_task {
                         if let Err(e) = self.auto_commit().await {
                             warn!("自动提交失败: {}", e);
@@ -1331,7 +1339,7 @@ impl AgentLoop {
 
                     // 计算任务耗时（需在 final_text 移动前计算）
                     let elapsed_ms = run_start.elapsed().as_millis() as u64;
-                    // 发送任务完成通知（借鉴 jcode notify_email），需在 final_text 移动前调用
+                    // 发送任务完成通知，需在 final_text 移动前调用
                     Self::notify_task_completed(&self, &final_text, elapsed_ms).await;
 
                     // 任务正常完成：把现成最终回复沉淀为决策记忆（无额外 LLM 调用，失败不阻断）
@@ -1377,7 +1385,7 @@ impl AgentLoop {
                             output: output.clone(),
                         })
                         .await;
-                    // G7: 发布会话结束事件到 Event Bus（借鉴 jcode bus）
+                    // G7: 发布会话结束事件到 Event Bus
                     if let Some(sid) = &self.session_id {
                         crate::event_bus::publish_session_ended(
                             sid,
@@ -1385,7 +1393,7 @@ impl AgentLoop {
                         );
                     }
                     info!("Agent Loop 正常结束，共迭代 {} 次", self.state.iteration);
-                    // 发送任务完成通知（借鉴 jcode notify_email）
+                    // 发送任务完成通知
                     // P0-2：任务轮完成后，后台预生成缓存对齐的轮次摘要备用
                     // （不阻塞返回；压缩触发时直接拼装「预生成摘要 + verbatim tail」）
                     // C3：携带与主请求一致的工具 schema，后台摘要请求同样命中输入缓存。
@@ -1437,14 +1445,14 @@ impl AgentLoop {
                         .event_tx
                         .send(AgentStreamEvent::Error(err_msg.clone()))
                         .await;
-                    // G7: 发布会话结束事件到 Event Bus（借鉴 jcode bus）
+                    // G7: 发布会话结束事件到 Event Bus
                     if let Some(sid) = &self.session_id {
                         crate::event_bus::publish_session_ended(
                             sid,
                             crate::event_bus::SessionEndReason::Crashed,
                         );
                     }
-                    // 发送任务失败通知（借鉴 jcode notify_email）
+                    // 发送任务失败通知
                     Self::notify_task_failed(&self, &err_msg, elapsed_ms).await;
                     // v1.0.447：错误退出同样要收口，否则占位永远停在「后台执行中」
                     self.settle_all_async_tools("任务出错退出，不再等待后台任务")
@@ -1754,8 +1762,9 @@ impl AgentLoop {
                                         let overrides =
                                             self.executor.context().runtime_overrides.clone();
                                         {
-                                            let mut w =
-                                                overrides.write().unwrap_or_else(|e| e.into_inner());
+                                            let mut w = overrides
+                                                .write()
+                                                .unwrap_or_else(|e| e.into_inner());
                                             for tc in &self.pending_tool_calls {
                                                 let name = tc.function.name.clone();
                                                 w.insert(name.clone());

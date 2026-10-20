@@ -462,7 +462,10 @@ pub(crate) fn handle_plugin_list(project_root: &std::path::Path) -> anyhow::Resu
 }
 
 /// 搜索市场中的技能
-pub(crate) async fn handle_plugin_search(client: &MarketplaceClient, query: &str) -> anyhow::Result<()> {
+pub(crate) async fn handle_plugin_search(
+    client: &MarketplaceClient,
+    query: &str,
+) -> anyhow::Result<()> {
     println!("🔍 搜索: {}\n", query);
 
     let config = MarketplaceConfig::load().await;
@@ -735,69 +738,61 @@ pub(crate) fn parse_market_ref(input: &str) -> (String, String) {
 /// "Cannot start a runtime from within a runtime"）。
 pub(crate) async fn handle_session(action: SessionAction) -> anyhow::Result<()> {
     match action {
-        SessionAction::List => {
-            match SessionStore::default_path() {
-                Ok(store) => {
-                    match store.list().await {
-                        Ok(sessions) => {
-                            if sessions.is_empty() {
-                                println!("📋 历史会话: (暂无)");
-                            } else {
-                                println!("📋 历史会话 (共 {} 个):", sessions.len());
-                                println!(
-                                    "{:<36} {:<20} {:<8} {:<15} 标题",
-                                    "ID", "更新时间", "消息数", "状态"
-                                );
-                                println!("{}", "─".repeat(100));
-                                for s in &sessions {
-                                    let time_str = s.updated_at.format("%m-%d %H:%M").to_string();
-                                    let title = s.title.as_deref().unwrap_or("未命名");
-                                    println!(
-                                        "{:<36} {:<20} {:<8} {:<15} {}",
-                                        s.id,
-                                        time_str,
-                                        s.message_count,
-                                        format!("{:?}", s.status),
-                                        title
-                                    );
-                                }
-                                println!();
-                                println!("使用 sinocode --resume <ID> 恢复会话");
-                            }
+        SessionAction::List => match SessionStore::default_path() {
+            Ok(store) => match store.list().await {
+                Ok(sessions) => {
+                    if sessions.is_empty() {
+                        println!("📋 历史会话: (暂无)");
+                    } else {
+                        println!("📋 历史会话 (共 {} 个):", sessions.len());
+                        println!(
+                            "{:<36} {:<20} {:<8} {:<15} 标题",
+                            "ID", "更新时间", "消息数", "状态"
+                        );
+                        println!("{}", "─".repeat(100));
+                        for s in &sessions {
+                            let time_str = s.updated_at.format("%m-%d %H:%M").to_string();
+                            let title = s.title.as_deref().unwrap_or("未命名");
+                            println!(
+                                "{:<36} {:<20} {:<8} {:<15} {}",
+                                s.id,
+                                time_str,
+                                s.message_count,
+                                format!("{:?}", s.status),
+                                title
+                            );
                         }
-                        Err(e) => println!("[错误] 列出会话失败: {}", e),
+                        println!();
+                        println!("使用 sinocode --resume <ID> 恢复会话");
                     }
                 }
-                Err(e) => println!("[错误] 无法初始化会话存储: {}", e),
-            }
-        }
+                Err(e) => println!("[错误] 列出会话失败: {}", e),
+            },
+            Err(e) => println!("[错误] 无法初始化会话存储: {}", e),
+        },
         SessionAction::Delete { id } => match SessionStore::default_path() {
-            Ok(store) => {
-                match store.delete(&id).await {
-                    Ok(()) => println!("🗑️ 已删除会话: {}", id),
-                    Err(e) => println!("[错误] 删除会话失败: {}", e),
-                }
-            }
+            Ok(store) => match store.delete(&id).await {
+                Ok(()) => println!("🗑️ 已删除会话: {}", id),
+                Err(e) => println!("[错误] 删除会话失败: {}", e),
+            },
             Err(e) => println!("[错误] 无法初始化会话存储: {}", e),
         },
         SessionAction::Export { id, format } => {
             let fmt = format.unwrap_or_else(|| "json".to_string());
             match SessionStore::default_path() {
-                Ok(store) => {
-                    match store.load(&id).await {
-                        Ok(data) => match fmt.as_str() {
-                            "markdown" | "md" => {
-                                let md = SessionStore::export_markdown(&data);
-                                println!("{}", md);
-                            }
-                            _ => match SessionStore::export_json(&data) {
-                                Ok(json) => println!("{}", json),
-                                Err(e) => println!("[错误] 导出失败: {}", e),
-                            },
+                Ok(store) => match store.load(&id).await {
+                    Ok(data) => match fmt.as_str() {
+                        "markdown" | "md" => {
+                            let md = SessionStore::export_markdown(&data);
+                            println!("{}", md);
+                        }
+                        _ => match SessionStore::export_json(&data) {
+                            Ok(json) => println!("{}", json),
+                            Err(e) => println!("[错误] 导出失败: {}", e),
                         },
-                        Err(e) => println!("[错误] 加载会话失败: {}", e),
-                    }
-                }
+                    },
+                    Err(e) => println!("[错误] 加载会话失败: {}", e),
+                },
                 Err(e) => println!("[错误] 无法初始化会话存储: {}", e),
             }
         }
@@ -1167,4 +1162,3 @@ pub(crate) fn handle_tools() -> anyhow::Result<()> {
 
     Ok(())
 }
-

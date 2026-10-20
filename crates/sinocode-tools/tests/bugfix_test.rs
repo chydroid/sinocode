@@ -232,7 +232,7 @@ fn test_mcp_tool_name_recognition() {
 /// 验证 MCP 超时时间值
 #[test]
 fn test_mcp_call_timeout_value() {
-    // 与 executor.rs 中 execute_mcp_tool 的超时值保持一致
+    // 与 executor/ 中 execute_mcp_tool 的超时值保持一致
     let mcp_timeout = std::time::Duration::from_secs(60);
     assert_eq!(mcp_timeout.as_secs(), 60, "MCP 调用超时应为 60 秒");
     assert_eq!(
@@ -541,7 +541,6 @@ async fn test_unknown_tool_alias_suggests_real_tool() {
     assert!(e.contains("不要臆造"), "应提示不要臆造工具名: {}", e);
 }
 
-
 /// v1.0.480 事故回归：session_202610162240193770000（事件 304/305）
 ///
 /// 模型把 edit_file 写成只有 file_path + old_str，而回执仅一句
@@ -564,7 +563,11 @@ async fn test_edit_file_missing_new_str_error_teaches_correct_shape() {
         .await;
     assert!(r.is_err(), "省略 new_str 必须失败而不是静默成功: {:?}", r);
     let e = format!("{}", r.unwrap_err());
-    assert!(e.contains("缺少必需参数 new_str"), "保留既有可匹配前缀: {}", e);
+    assert!(
+        e.contains("缺少必需参数 new_str"),
+        "保留既有可匹配前缀: {}",
+        e
+    );
     assert!(e.contains("new_string"), "应告知可用别名: {}", e);
     assert!(e.contains("空串"), "应说明删除要显式传空串: {}", e);
     assert!(e.contains("file_path"), "应给出正确形态示例: {}", e);
@@ -575,9 +578,13 @@ async fn test_edit_file_missing_new_str_error_teaches_correct_shape() {
 async fn test_edit_file_empty_new_str_deletes_matched_segment() {
     let tmp = tempfile::tempdir().unwrap();
     let f = tmp.path().join("d.rs");
-    std::fs::write(&f, "keep
+    std::fs::write(
+        &f,
+        "keep
 remove me
-keep2").unwrap();
+keep2",
+    )
+    .unwrap();
     let executor = create_executor(tmp.path());
 
     let r = executor
@@ -586,7 +593,7 @@ keep2").unwrap();
             &serde_json::json!({
                 "file_path": "d.rs",
                 "old_str": "remove me
-",
+            ",
                 "new_str": ""
             }),
         )

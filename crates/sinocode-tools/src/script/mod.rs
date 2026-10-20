@@ -15,7 +15,7 @@ pub mod store;
 
 pub use bridge::{OutputSink, ScriptTools};
 pub use engine::{
-    finalize_output, duration_ms, CallOutcome, ScriptEngine, ScriptError, ScriptLimits,
+    duration_ms, finalize_output, CallOutcome, ScriptEngine, ScriptError, ScriptLimits,
     ScriptOutcome,
 };
 pub use host::{execute_script, ScriptArgs};
@@ -36,4 +36,3 @@ mod host_tests;
 #[cfg(test)]
 #[path = "store_tests.rs"]
 mod store_tests;
-

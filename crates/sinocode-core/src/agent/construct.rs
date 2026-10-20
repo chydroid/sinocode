@@ -272,7 +272,7 @@ impl AgentLoop {
         self.cancellation_token.child_token()
     }
 
-    /// 设置当前会话 ID（借鉴 jcode `turn_cancel_registry`）
+    /// 设置当前会话 ID
     ///
     /// 设置后，`run` 方法会在主循环开始时注册 turn 的取消令牌到
     /// `TurnCancelRegistry`，使外部可通过 `cancel_session(session_id)`

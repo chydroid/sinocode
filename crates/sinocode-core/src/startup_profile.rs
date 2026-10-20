@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 启动性能剖析 (Startup Profile)
 // =============================================================================
-// 借鉴 jcode `startup_profile.rs`：
+
 // - 在启动过程的各个阶段打标记，生成启动性能报告
 // - 用于回归检测和性能优化定位
 // - 输出到日志，便于 CI 启动性能回归检测
@@ -27,7 +27,7 @@ struct StartupProfile {
 /// 进程级全局剖析实例
 static PROFILE: Mutex<Option<StartupProfile>> = Mutex::new(None);
 
-/// 初始化启动剖析（借鉴 jcode `init`）
+/// 初始化启动剖析
 ///
 /// 在程序入口调用，记录启动开始时间。
 pub fn init() {
@@ -38,7 +38,7 @@ pub fn init() {
     });
 }
 
-/// 在启动关键节点打标记（借鉴 jcode `mark`）
+/// 在启动关键节点打标记
 ///
 /// # 参数
 /// - `name`: 阶段名称（如 "config_loaded"、"mcp_connected"、"ui_ready"）
@@ -56,7 +56,7 @@ pub fn mark(name: &str) {
     }
 }
 
-/// 生成启动性能报告（借鉴 jcode `report`）
+/// 生成启动性能报告
 ///
 /// # 返回
 /// 格式化的报告文本，包含每个阶段的 delta 和 from_start
@@ -89,7 +89,7 @@ pub fn report() -> String {
     }
 }
 
-/// 输出启动性能报告到日志（借鉴 jcode `report_to_log`）
+/// 输出启动性能报告到日志
 pub fn report_to_log() {
     let report = report();
     for line in report.lines() {

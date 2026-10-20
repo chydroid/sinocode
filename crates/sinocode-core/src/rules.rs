@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 项目规则系统 (Project Rules System)
 // =============================================================================
-// 借鉴 Cursor 的 .cursorrules 和 Cline 的 .clinerules：
+// .cursorrules 和 .clinerules：
 // - 从项目根目录加载 .sinocoderules 文件
 // - 支持全局规则（~/.sinocode/rules/）和项目级规则（.sinocode/rules/）
 // - 支持规则类型：always（始终注入）、manual（手动触发）、requested（按需）
@@ -10,9 +10,9 @@
 // - 支持 Markdown 格式的规则文件
 //
 // ⚠️ 模块状态：孤岛模块（island）
-//    - 规则引擎已完整实现，但 agent.rs 使用的是 stream_rules 而非本模块
+//    - 规则引擎已完整实现，但 agent/ 使用的是 stream_rules 而非本模块
 //    - 本模块与 stream_rules 功能重叠，需要统一
-//    - 接入计划：将本模块的规则加载逻辑整合到 agent.rs 的系统提示词构建中
+//    - 接入计划：将本模块的规则加载逻辑整合到 agent/ 的系统提示词构建中
 //
 // 解决的问题：
 //   1. 用户无法为项目设置持久化的 AI 行为规则

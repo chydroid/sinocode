@@ -1599,7 +1599,7 @@ pub struct McpClient {
     inner: McpClientInner,
     /// 健康状态标志（health_check 失败后标记为 false，成功后标记为 true）
     healthy: bool,
-    /// 最近一次 ensure_connected 重连失败记录（借鉴 jcode `SharedMcpPool::recent_failure`）
+    /// 最近一次 ensure_connected 重连失败记录
     ///
     /// 记录失败时间和错误消息。在 `ENSURE_CONNECT_COOLDOWN_SECS` 冷却期内，
     /// `ensure_connected` 直接返回缓存的错误，避免每次工具调用都触发昂贵的重连。
@@ -1607,7 +1607,7 @@ pub struct McpClient {
     last_connect_failure: Option<ConnectFailureRecord>,
 }
 
-/// 连接失败记录（借鉴 jcode `FailedConnectRecord`）
+/// 连接失败记录
 #[derive(Debug, Clone)]
 struct ConnectFailureRecord {
     /// 失败发生的时间
@@ -1618,7 +1618,7 @@ struct ConnectFailureRecord {
 
 /// ensure_connected 失败后的冷却期（秒）
 ///
-/// 借鉴 jcode `COOLDOWN_DURATION`：在冷却期内跳过重连尝试，
+/// 在冷却期内跳过重连尝试
 /// 避免不可用的 MCP 服务器持续拖慢工具执行。
 const ENSURE_CONNECT_COOLDOWN_SECS: u64 = 30;
 
@@ -1864,7 +1864,7 @@ impl McpClient {
 
     /// 列出可用工具
     pub async fn list_tools(&mut self) -> ToolResult<Vec<McpTool>> {
-        // 借鉴 jcode `CONNECT_ON_CALL_TIMEOUT`：调用前确保连接存活
+        // 调用前确保连接存活
         self.ensure_connected().await?;
         match &mut self.inner {
             McpClientInner::Stdio(client) => client.list_tools().await,
@@ -1878,7 +1878,7 @@ impl McpClient {
         name: &str,
         arguments: serde_json::Value,
     ) -> ToolResult<ToolExecutionResult> {
-        // 借鉴 jcode `CONNECT_ON_CALL_TIMEOUT`：调用前确保连接存活
+        // 调用前确保连接存活
         self.ensure_connected().await?;
         match &mut self.inner {
             McpClientInner::Stdio(client) => client.call_tool(name, arguments).await,
@@ -1886,7 +1886,7 @@ impl McpClient {
         }
     }
 
-    /// 确保 MCP 服务器已连接（借鉴 jcode `connect-on-first-call` + `recent_failure`）
+    /// 确保 MCP 服务器已连接（+ `recent_failure`）
     ///
     /// 在 `call_tool` / `list_tools` 前调用。如果进程已死，尝试重连。
     /// 重连带 30 秒超时边界，永不挂死。
@@ -1895,7 +1895,7 @@ impl McpClient {
     /// - 进程已死：尝试 `stop` + `start`（30 秒超时），失败则返回错误
     /// - HTTP 客户端：总是返回 Ok（HTTP 是无状态连接）
     ///
-    /// # 近期失败跳过（借鉴 jcode `SharedMcpPool::recent_failure`）
+    /// # 近期失败跳过
     ///
     /// 如果上次 `ensure_connected` 重连失败且在 `ENSURE_CONNECT_COOLDOWN_SECS`
     /// 冷却期内，直接返回缓存的错误，不触发昂贵的重连尝试。
@@ -1906,7 +1906,7 @@ impl McpClient {
             return Ok(());
         }
 
-        // 借鉴 jcode `recent_failure`：检查是否在冷却期内
+        // 检查是否在冷却期内
         if let Some(failure) = &self.last_connect_failure {
             let elapsed = failure.at.elapsed();
             let cooldown = std::time::Duration::from_secs(ENSURE_CONNECT_COOLDOWN_SECS);
@@ -1979,7 +1979,7 @@ impl McpClient {
         }
     }
 
-    /// 清除连接失败记录（借鉴 jcode `finish_connect` 成功路径）
+    /// 清除连接失败记录（成功路径）
     ///
     /// watchdog 后台重连成功后调用，使下次 `ensure_connected` 不再被冷却期阻塞。
     pub fn clear_connect_failure(&mut self) {
@@ -2122,7 +2122,7 @@ impl McpClient {
 /// # 返回
 /// watchdog 任务的 JoinHandle，可用于等待任务结束
 ///
-/// # 借鉴 jcode `SharedMcpPool` 的 retry-after 抑制
+/// # retry-after 抑制
 ///
 /// 当重连失败时，记录失败时间并在 `MCP_RECONNECT_SUPPRESSION_SECS` 内
 /// 跳过重连尝试，避免短时间内反复重连已死亡的服务器（"MCP: Skipping
@@ -2134,7 +2134,7 @@ pub fn spawn_mcp_health_watchdog(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
-        // 借鉴 jcode `SharedMcpPool::last_errors`：记录上次重连失败时间，
+        // 记录上次重连失败时间
         // 在抑制窗口内跳过重连
         let mut last_reconnect_failure: Option<std::time::Instant> = None;
         const MCP_RECONNECT_SUPPRESSION_SECS: u64 = 30;
@@ -2195,7 +2195,7 @@ pub fn spawn_mcp_health_watchdog(
                     // 此时锁会被 health_check 内部的 stop/start 占用较长时间，
                     // 但这是必要的：重连期间必须独占客户端
 
-                    // 借鉴 jcode `SharedMcpPool::last_errors`：检查是否在抑制窗口内
+                    // 检查是否在抑制窗口内
                     if let Some(failure_time) = last_reconnect_failure {
                         let elapsed = failure_time.elapsed();
                         let suppression = std::time::Duration::from_secs(MCP_RECONNECT_SUPPRESSION_SECS);
@@ -2238,7 +2238,7 @@ pub fn spawn_mcp_health_watchdog(
                         tracing::warn!(
                             "MCP 健康 watchdog：重连失败，服务器标记为不健康"
                         );
-                        // 借鉴 jcode：记录失败时间，启动抑制窗口
+                        // 记录失败时间，启动抑制窗口
                         last_reconnect_failure = Some(std::time::Instant::now());
                     } else {
                         tracing::info!(
@@ -2246,7 +2246,7 @@ pub fn spawn_mcp_health_watchdog(
                         );
                         // 重连成功，清除失败记录
                         last_reconnect_failure = None;
-                        // 借鉴 jcode `finish_connect` 成功路径：
+                        // 成功路径：
                         // 清除 ensure_connected 的失败冷却记录，
                         // 使下次工具调用不再被冷却期阻塞
                         if let Ok(mut guard) = client.try_lock() {
@@ -2290,7 +2290,7 @@ fn extract_tool_result_text(result: &serde_json::Value) -> String {
 }
 
 // =============================================================================
-// MCP Schema 磁盘缓存（借鉴 jcode `mcp_schema_cache`）
+// MCP Schema 磁盘缓存
 // =============================================================================
 // 缓存 MCP 工具定义到磁盘，加速启动并避免 prompt cache miss。
 // 当 MCP 服务器不可用或超时时，回退到磁盘缓存。
@@ -2307,7 +2307,7 @@ pub struct CachedMcpSchema {
     pub tools: Vec<McpTool>,
     /// 缓存时间（RFC3339）
     pub cached_at: String,
-    /// 服务器配置指纹（借鉴 jcode `fingerprint_config`）
+    /// 服务器配置指纹
     ///
     /// 对 command + args + env 计算确定性 hash。
     /// 配置变更 → 指纹变 → 缓存自动失效，无需 TTL。
@@ -2386,7 +2386,7 @@ impl McpSchemaCache {
             Ok(content) => {
                 let tmp_path = path.with_extension("json.tmp");
                 // BUG-051 修复：用 File + sync_all 替代 std::fs::write，
-                // 确保数据落盘后再 rename，与 checkpoint.rs/session_store.rs 保持一致。
+                // 确保数据落盘后再 rename，与 checkpoint.rs/session_store/ 保持一致。
                 let write_ok = {
                     let mut file = match std::fs::File::create(&tmp_path) {
                         Ok(f) => f,
@@ -2428,7 +2428,7 @@ impl McpSchemaCache {
     ///
     /// 返回 `Some(Vec<McpTool>)` 表示缓存有效，`None` 表示无缓存、已过期或指纹不匹配。
     ///
-    /// 借鉴 jcode `fingerprint_config`：若提供了 `expected_fingerprint`，
+    /// 若提供了 `expected_fingerprint`
     /// 则校验缓存中的指纹是否匹配。配置变更 → 指纹变 → 缓存自动失效。
     pub fn get(&self, server_name: &str) -> Option<Vec<McpTool>> {
         let cached = self.schemas.get(server_name)?;
@@ -2449,7 +2449,7 @@ impl McpSchemaCache {
         Some(cached.tools.clone())
     }
 
-    /// 带指纹校验的获取（借鉴 jcode `tools_for`）
+    /// 带指纹校验的获取
     ///
     /// 若缓存的 config_fingerprint 与 expected_fingerprint 不匹配，返回 None。
     pub fn get_with_fingerprint(
@@ -2491,7 +2491,7 @@ impl McpSchemaCache {
         );
     }
 
-    /// 带指纹的更新（借鉴 jcode `update`）
+    /// 带指纹的更新
     ///
     /// 返回 true 表示指纹变化（实际更新），false 表示指纹相同（无需重写）。
     pub fn set_with_fingerprint(
@@ -2518,7 +2518,7 @@ impl McpSchemaCache {
         true
     }
 
-    /// 计算服务器配置的指纹（借鉴 jcode `fingerprint_config`）
+    /// 计算服务器配置的指纹
     ///
     /// 对 command + args + env 计算确定性 hash：
     /// - env 字段排序后 hash（避免顺序差异）

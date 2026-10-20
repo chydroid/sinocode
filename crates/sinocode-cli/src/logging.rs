@@ -8,7 +8,7 @@
 
 /// 清理超过指定天数的旧日志文件
 ///
-/// 借鉴 jcode `cleanup_old_logs_in` 的安全策略：
+/// 安全策略：
 /// 1. 严格限定文件名前缀 `sinocode-` 和扩展名 `.log`（含轮转后缀 `.log.N`）
 /// 2. 验证日期部分为合法 `YYYY-MM-DD` 格式，避免误删非日志文件
 /// 3. 验证条目为文件而非目录，避免误删同名子目录
@@ -28,7 +28,7 @@ pub(crate) fn cleanup_old_logs(log_dir: &std::path::Path, max_age_days: i64) {
             }
 
             // 验证条目是文件而非目录
-            // 借鉴 jcode：避免误删同目录下的 memory/ 等子目录
+            // 避免误删同目录下的 memory/ 等子目录
             if !entry.metadata().map(|m| m.is_file()).unwrap_or(false) {
                 continue;
             }
@@ -228,4 +228,3 @@ impl<W: std::io::Write> std::io::Write for RedactingWriter<W> {
         self.inner.flush()
     }
 }
-

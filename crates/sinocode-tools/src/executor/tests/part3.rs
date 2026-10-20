@@ -4,1497 +4,1494 @@
 
 use super::*;
 
-    // 端到端：check_doom_loop 对"同文件不同区段的连续/并行读取"不得触发；
-    // 仅对完全同参的连续空转触发。
-    #[tokio::test]
-    async fn test_doom_loop_allows_paginated_reads_and_distinct_edits() {
-        let temp = TempDir::new().unwrap();
-        let registry = Arc::new(ToolRegistry::default());
-        let mut executor = ToolExecutor::new(registry, test_context(temp.path()));
-        executor.set_doom_loop_threshold(3);
+// 端到端：check_doom_loop 对"同文件不同区段的连续/并行读取"不得触发；
+// 仅对完全同参的连续空转触发。
+#[tokio::test]
+async fn test_doom_loop_allows_paginated_reads_and_distinct_edits() {
+    let temp = TempDir::new().unwrap();
+    let registry = Arc::new(ToolRegistry::default());
+    let mut executor = ToolExecutor::new(registry, test_context(temp.path()));
+    executor.set_doom_loop_threshold(3);
 
-        // 连续翻页读同一大文件的 4 个不同区段：全部放行
-        for (offset, limit) in [(0u64, 100u64), (100, 100), (200, 100), (300, 100)] {
-            let args = serde_json::json!({"file_path": "big.rs", "offset": offset, "limit": limit});
-            assert!(
-                executor.check_doom_loop("read_file", &args).await.is_none(),
-                "翻页读取 offset={} 不应触发 Doom Loop",
-                offset
-            );
-        }
-
-        // 同一推理并行发出的两个不同区段读取：互相不得计为重复
-        let p1 = serde_json::json!({"file_path": "big.rs", "offset": 900, "limit": 50});
-        let p2 = serde_json::json!({"file_path": "big.rs", "offset": 1000, "limit": 50});
-        assert!(executor.check_doom_loop("read_file", &p1).await.is_none());
-        assert!(executor.check_doom_loop("read_file", &p2).await.is_none());
-
-        // 用一个其它工具断开连续串，再对同一文件做 3 处不同编辑：全部放行
-        executor
-            .check_doom_loop("list_directory", &serde_json::json!({"path": "."}))
-            .await;
-        for i in 0..3u32 {
-            let args = serde_json::json!({
-                "file_path": "big.rs",
-                "old_str": format!("old-line-{}", i),
-                "new_str": format!("new-line-{}", i),
-            });
-            assert!(
-                executor.check_doom_loop("edit_file", &args).await.is_none(),
-                "第 {} 处不同编辑不应触发 Doom Loop",
-                i
-            );
-        }
-
-        // 断开连续串后，完全同参连调 3 次：仍须触发（防护不被削弱）
-        executor
-            .check_doom_loop("list_directory", &serde_json::json!({"path": "."}))
-            .await;
-        let same = serde_json::json!({"file_path": "big.rs", "offset": 0, "limit": 100});
-        assert!(executor.check_doom_loop("read_file", &same).await.is_none());
-        assert!(executor.check_doom_loop("read_file", &same).await.is_none());
-        assert_eq!(
-            executor.check_doom_loop("read_file", &same).await,
-            Some(3),
-            "完全相同的连续读取仍应触发 Doom Loop"
+    // 连续翻页读同一大文件的 4 个不同区段：全部放行
+    for (offset, limit) in [(0u64, 100u64), (100, 100), (200, 100), (300, 100)] {
+        let args = serde_json::json!({"file_path": "big.rs", "offset": offset, "limit": limit});
+        assert!(
+            executor.check_doom_loop("read_file", &args).await.is_none(),
+            "翻页读取 offset={} 不应触发 Doom Loop",
+            offset
         );
     }
 
-    // =====================================================================
-    // M6: 取消信号回归测试
-    // =====================================================================
-    // 验证 CancellationToken 已正确嵌入 ToolContext，且工具在调用前/调用中
-    // 能正确响应取消信号。CancellationToken 内部使用 Arc，clone 共享同一状态，
-    // 因此测试中可在 executor 构造后通过外部 clone 的 token 触发取消。
+    // 同一推理并行发出的两个不同区段读取：互相不得计为重复
+    let p1 = serde_json::json!({"file_path": "big.rs", "offset": 900, "limit": 50});
+    let p2 = serde_json::json!({"file_path": "big.rs", "offset": 1000, "limit": 50});
+    assert!(executor.check_doom_loop("read_file", &p1).await.is_none());
+    assert!(executor.check_doom_loop("read_file", &p2).await.is_none());
 
-    #[tokio::test]
-    async fn test_tool_context_default_cancellation_token_not_cancelled() {
-        // 默认构造的 ToolContext 应有未触发的 cancellation_token
-        let ctx = ToolContext::default();
+    // 用一个其它工具断开连续串，再对同一文件做 3 处不同编辑：全部放行
+    executor
+        .check_doom_loop("list_directory", &serde_json::json!({"path": "."}))
+        .await;
+    for i in 0..3u32 {
+        let args = serde_json::json!({
+            "file_path": "big.rs",
+            "old_str": format!("old-line-{}", i),
+            "new_str": format!("new-line-{}", i),
+        });
         assert!(
-            !ctx.cancellation_token.is_cancelled(),
-            "默认 cancellation_token 应处于未取消状态"
+            executor.check_doom_loop("edit_file", &args).await.is_none(),
+            "第 {} 处不同编辑不应触发 Doom Loop",
+            i
         );
     }
 
-    #[tokio::test]
-    async fn test_cancellation_token_shared_via_clone() {
-        // 验证 CancellationToken clone 后共享同一取消状态
-        // 这是 M6 的核心机制：AgentLoop::new 中 clone token 注入 ToolContext，
-        // 二者共享同一取消信号
-        let ctx = ToolContext::default();
-        let external_token = ctx.cancellation_token.clone();
+    // 断开连续串后，完全同参连调 3 次：仍须触发（防护不被削弱）
+    executor
+        .check_doom_loop("list_directory", &serde_json::json!({"path": "."}))
+        .await;
+    let same = serde_json::json!({"file_path": "big.rs", "offset": 0, "limit": 100});
+    assert!(executor.check_doom_loop("read_file", &same).await.is_none());
+    assert!(executor.check_doom_loop("read_file", &same).await.is_none());
+    assert_eq!(
+        executor.check_doom_loop("read_file", &same).await,
+        Some(3),
+        "完全相同的连续读取仍应触发 Doom Loop"
+    );
+}
 
-        // 外部触发取消
-        external_token.cancel();
-        assert!(
-            ctx.cancellation_token.is_cancelled(),
-            "外部 clone 触发取消后，ToolContext 内的 token 也应为取消状态"
-        );
-    }
+// =====================================================================
+// M6: 取消信号回归测试
+// =====================================================================
+// 验证 CancellationToken 已正确嵌入 ToolContext，且工具在调用前/调用中
+// 能正确响应取消信号。CancellationToken 内部使用 Arc，clone 共享同一状态，
+// 因此测试中可在 executor 构造后通过外部 clone 的 token 触发取消。
 
-    #[tokio::test]
-    async fn test_run_command_cancelled_before_execution() {
-        // M6: run_command 非流式模式在调用前检查取消信号
-        // 在执行前触发取消，应立即返回失败结果（不启动命令）
-        let temp_dir = tempfile::tempdir().unwrap();
-        let registry = Arc::new(ToolRegistry::default());
-        let ctx = test_context(temp_dir.path());
-        // 构造后触发取消（模拟 AgentLoop 在调用工具前收到取消信号）
-        ctx.cancellation_token.cancel();
-        let executor = ToolExecutor::new(registry, ctx);
+#[tokio::test]
+async fn test_tool_context_default_cancellation_token_not_cancelled() {
+    // 默认构造的 ToolContext 应有未触发的 cancellation_token
+    let ctx = ToolContext::default();
+    assert!(
+        !ctx.cancellation_token.is_cancelled(),
+        "默认 cancellation_token 应处于未取消状态"
+    );
+}
 
-        let result = executor
-            .execute("run_command", &serde_json::json!({"command": "echo hello"}))
-            .await
-            .unwrap();
-        assert!(
-            !result.success,
-            "取消后 run_command 应返回失败结果，实际 success={}",
-            result.success
-        );
-        let err = result.error.unwrap_or_default();
-        assert!(
-            err.contains("取消"),
-            "期望错误信息包含'取消'，实际: {}",
-            err
-        );
-    }
+#[tokio::test]
+async fn test_cancellation_token_shared_via_clone() {
+    // 验证 CancellationToken clone 后共享同一取消状态
+    // 这是 M6 的核心机制：AgentLoop::new 中 clone token 注入 ToolContext，
+    // 二者共享同一取消信号
+    let ctx = ToolContext::default();
+    let external_token = ctx.cancellation_token.clone();
 
-    #[tokio::test]
-    async fn test_run_python_cancelled_before_execution() {
-        // M6: execute_code_with_sandbox（run_python）在调用前检查取消信号
-        let temp_dir = tempfile::tempdir().unwrap();
-        let registry = Arc::new(ToolRegistry::default());
-        let ctx = test_context(temp_dir.path());
-        ctx.cancellation_token.cancel();
-        let executor = ToolExecutor::new(registry, ctx);
+    // 外部触发取消
+    external_token.cancel();
+    assert!(
+        ctx.cancellation_token.is_cancelled(),
+        "外部 clone 触发取消后，ToolContext 内的 token 也应为取消状态"
+    );
+}
 
-        let result = executor
-            .execute("run_python", &serde_json::json!({"code": "print(1)"}))
-            .await
-            .unwrap();
-        // execute_code_with_sandbox 的 Err 会被 executor.execute 包装为 failure 结果
-        assert!(
-            !result.success,
-            "取消后 run_python 应返回失败结果，实际 success={}",
-            result.success
-        );
-        let err = result.error.unwrap_or_default();
-        assert!(
-            err.contains("取消"),
-            "期望错误信息包含'取消'，实际: {}",
-            err
-        );
-    }
+#[tokio::test]
+async fn test_run_command_cancelled_before_execution() {
+    // M6: run_command 非流式模式在调用前检查取消信号
+    // 在执行前触发取消，应立即返回失败结果（不启动命令）
+    let temp_dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(ToolRegistry::default());
+    let ctx = test_context(temp_dir.path());
+    // 构造后触发取消（模拟 AgentLoop 在调用工具前收到取消信号）
+    ctx.cancellation_token.cancel();
+    let executor = ToolExecutor::new(registry, ctx);
 
-    #[tokio::test]
-    async fn test_run_javascript_cancelled_before_execution() {
-        // M6: execute_code_with_sandbox（run_javascript）在调用前检查取消信号
-        let temp_dir = tempfile::tempdir().unwrap();
-        let registry = Arc::new(ToolRegistry::default());
-        let ctx = test_context(temp_dir.path());
-        ctx.cancellation_token.cancel();
-        let executor = ToolExecutor::new(registry, ctx);
+    let result = executor
+        .execute("run_command", &serde_json::json!({"command": "echo hello"}))
+        .await
+        .unwrap();
+    assert!(
+        !result.success,
+        "取消后 run_command 应返回失败结果，实际 success={}",
+        result.success
+    );
+    let err = result.error.unwrap_or_default();
+    assert!(
+        err.contains("取消"),
+        "期望错误信息包含'取消'，实际: {}",
+        err
+    );
+}
 
-        let result = executor
-            .execute(
-                "run_javascript",
-                &serde_json::json!({"code": "console.log(1)"}),
-            )
-            .await
-            .unwrap();
-        assert!(
-            !result.success,
-            "取消后 run_javascript 应返回失败结果，实际 success={}",
-            result.success
-        );
-        let err = result.error.unwrap_or_default();
-        assert!(
-            err.contains("取消"),
-            "期望错误信息包含'取消'，实际: {}",
-            err
-        );
-    }
+#[tokio::test]
+async fn test_run_python_cancelled_before_execution() {
+    // M6: execute_code_with_sandbox（run_python）在调用前检查取消信号
+    let temp_dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(ToolRegistry::default());
+    let ctx = test_context(temp_dir.path());
+    ctx.cancellation_token.cancel();
+    let executor = ToolExecutor::new(registry, ctx);
 
-    #[tokio::test]
-    async fn test_run_command_not_cancelled_executes_normally() {
-        // 对照测试：未触发取消时 run_command 正常执行
-        let temp_dir = tempfile::tempdir().unwrap();
-        let registry = Arc::new(ToolRegistry::default());
-        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+    let result = executor
+        .execute("run_python", &serde_json::json!({"code": "print(1)"}))
+        .await
+        .unwrap();
+    // execute_code_with_sandbox 的 Err 会被 executor.execute 包装为 failure 结果
+    assert!(
+        !result.success,
+        "取消后 run_python 应返回失败结果，实际 success={}",
+        result.success
+    );
+    let err = result.error.unwrap_or_default();
+    assert!(
+        err.contains("取消"),
+        "期望错误信息包含'取消'，实际: {}",
+        err
+    );
+}
 
-        let result = executor
-            .execute("run_command", &serde_json::json!({"command": "echo m6_ok"}))
-            .await
-            .unwrap();
-        assert!(
-            result.success,
-            "未取消时 run_command 应正常执行，实际 success={}, error={:?}",
-            result.success, result.error
-        );
-        let content = result.content.unwrap_or_default();
-        assert!(
-            content.contains("m6_ok"),
-            "期望输出包含 'm6_ok'，实际: {}",
-            content
-        );
-    }
+#[tokio::test]
+async fn test_run_javascript_cancelled_before_execution() {
+    // M6: execute_code_with_sandbox（run_javascript）在调用前检查取消信号
+    let temp_dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(ToolRegistry::default());
+    let ctx = test_context(temp_dir.path());
+    ctx.cancellation_token.cancel();
+    let executor = ToolExecutor::new(registry, ctx);
 
-    #[tokio::test]
-    async fn test_external_token_cancels_executor_tool() {
-        // M6 端到端：模拟 AgentLoop 持有 external_token，
-        // 通过 external_token.cancel() 触发 ToolContext 内的取消信号
-        let temp_dir = tempfile::tempdir().unwrap();
-        let registry = Arc::new(ToolRegistry::default());
-        let ctx = test_context(temp_dir.path());
-        // 模拟 AgentLoop::new 中的 token 共享：外部 clone 一份
-        let agent_token = ctx.cancellation_token.clone();
-        let executor = ToolExecutor::new(registry, ctx);
+    let result = executor
+        .execute(
+            "run_javascript",
+            &serde_json::json!({"code": "console.log(1)"}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !result.success,
+        "取消后 run_javascript 应返回失败结果，实际 success={}",
+        result.success
+    );
+    let err = result.error.unwrap_or_default();
+    assert!(
+        err.contains("取消"),
+        "期望错误信息包含'取消'，实际: {}",
+        err
+    );
+}
 
-        // Agent 端触发取消（模拟用户中断）
-        agent_token.cancel();
+#[tokio::test]
+async fn test_run_command_not_cancelled_executes_normally() {
+    // 对照测试：未触发取消时 run_command 正常执行
+    let temp_dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
 
-        let result = executor
+    let result = executor
+        .execute("run_command", &serde_json::json!({"command": "echo m6_ok"}))
+        .await
+        .unwrap();
+    assert!(
+        result.success,
+        "未取消时 run_command 应正常执行，实际 success={}, error={:?}",
+        result.success, result.error
+    );
+    let content = result.content.unwrap_or_default();
+    assert!(
+        content.contains("m6_ok"),
+        "期望输出包含 'm6_ok'，实际: {}",
+        content
+    );
+}
+
+#[tokio::test]
+async fn test_external_token_cancels_executor_tool() {
+    // M6 端到端：模拟 AgentLoop 持有 external_token，
+    // 通过 external_token.cancel() 触发 ToolContext 内的取消信号
+    let temp_dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(ToolRegistry::default());
+    let ctx = test_context(temp_dir.path());
+    // 模拟 AgentLoop::new 中的 token 共享：外部 clone 一份
+    let agent_token = ctx.cancellation_token.clone();
+    let executor = ToolExecutor::new(registry, ctx);
+
+    // Agent 端触发取消（模拟用户中断）
+    agent_token.cancel();
+
+    let result = executor
+        .execute(
+            "run_command",
+            &serde_json::json!({"command": "echo should_not_run"}),
+        )
+        .await
+        .unwrap();
+    assert!(!result.success, "外部取消后工具应返回失败");
+    assert!(
+        result
+            .error
+            .as_ref()
+            .map(|e| e.contains("取消"))
+            .unwrap_or(false),
+        "应返回取消错误"
+    );
+}
+
+/// F2 加固回归测试：execute() 主入口统一取消检查
+///
+/// 验证任意工具（这里用 read_file 作为非长任务工具代表）在调用前
+/// 若 cancellation_token 已取消，应立即返回 failure。
+/// 修复前：只有 run_command / run_python 等自行实现入口检查的工具能响应；
+/// 修复后：execute() 主入口统一检查，70+ 工具自动获得"调用前取消"能力。
+#[tokio::test]
+async fn test_f2_execute_entry_unified_cancel_check() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    // 写入一个测试文件
+    std::fs::write(temp_dir.path().join("test.txt"), "hello").unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let ctx = test_context(temp_dir.path());
+    // 提前取消 token
+    ctx.cancellation_token.cancel();
+    let executor = ToolExecutor::new(registry, ctx);
+
+    // 执行 read_file（一个原本没有入口取消检查的工具）
+    let result = executor
+        .execute("read_file", &serde_json::json!({"file_path": "test.txt"}))
+        .await
+        .unwrap();
+
+    // F2 关键断言：应返回取消失败，而非读取文件内容
+    assert!(
+        !result.success,
+        "F2: execute() 主入口应拦截已取消的工具调用"
+    );
+    assert!(
+        result
+            .error
+            .as_ref()
+            .map(|e| e.contains("取消"))
+            .unwrap_or(false),
+        "F2: 错误信息应包含'取消'，实际: {:?}",
+        result.error
+    );
+}
+
+/// F4 加固回归测试：run_command 非流式模式执行中取消
+///
+/// 验证非流式 run_command 在命令执行期间收到取消信号时，
+/// 应立即返回失败而非等待命令自然结束或 timeout。
+/// 修复前：非流式路径无 select! 包裹，取消信号无效；
+/// 修复后：用 select! 监听 cancellation_token，立即返回。
+#[tokio::test]
+async fn test_f4_run_command_non_streaming_cancelled_during_execution() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(ToolRegistry::default());
+    let ctx = test_context(temp_dir.path());
+    let cancel_token = ctx.cancellation_token.clone();
+    let executor = Arc::new(ToolExecutor::new(registry, ctx));
+
+    // 启动一个长时间运行的命令
+    // Windows: ping -n 30 127.0.0.1（约 29 秒）
+    // Unix: sleep 30
+    let command = if cfg!(target_os = "windows") {
+        "ping -n 30 127.0.0.1"
+    } else {
+        "sleep 30"
+    };
+
+    let executor_clone = executor.clone();
+    let cmd_handle = tokio::spawn(async move {
+        executor_clone
             .execute(
                 "run_command",
-                &serde_json::json!({"command": "echo should_not_run"}),
+                &serde_json::json!({
+                    "command": command,
+                    "timeout": 60,
+                    "stream_output": false
+                }),
             )
             .await
-            .unwrap();
-        assert!(!result.success, "外部取消后工具应返回失败");
+    });
+
+    // 100ms 后触发取消
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let start_cancel = std::time::Instant::now();
+    cancel_token.cancel();
+
+    // 等待命令返回
+    let result = cmd_handle.await.unwrap().unwrap();
+    let cancel_elapsed = start_cancel.elapsed();
+
+    // F4 关键断言：取消后应立即返回失败
+    assert!(!result.success, "F4: 非流式 run_command 取消后应返回失败");
+    assert!(
+        result
+            .error
+            .as_ref()
+            .map(|e| e.contains("取消"))
+            .unwrap_or(false),
+        "F4: 错误信息应包含'取消'，实际: {:?}",
+        result.error
+    );
+    // 取消后应在 2 秒内返回（远小于 30 秒的命令时长）
+    assert!(
+        cancel_elapsed < std::time::Duration::from_secs(2),
+        "F4: 取消后应快速返回，实际耗时 {:?}",
+        cancel_elapsed
+    );
+}
+
+// ===================================================================
+// 工具增强测试
+// ===================================================================
+
+/// find_similar_files：文件不存在时给出相似文件建议
+#[test]
+fn test_find_similar_files() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    std::fs::write(temp_dir.path().join("config.json"), "{}").unwrap();
+    std::fs::write(temp_dir.path().join("config.dev.json"), "{}").unwrap();
+    std::fs::write(temp_dir.path().join("README.md"), "# readme").unwrap();
+
+    // 目标 config.jso（拼写错误）应建议 config.json
+    let target = temp_dir.path().join("config.jso");
+    let suggestions = find_similar_files(&target);
+    assert!(
+        suggestions.iter().any(|s| s.ends_with("config.json")),
+        "应建议 config.json，实际: {:?}",
+        suggestions
+    );
+
+    // 完全无关的文件不应有建议
+    let unrelated = temp_dir.path().join("zzz_nonexistent_xyz");
+    let suggestions2 = find_similar_files(&unrelated);
+    assert!(
+        suggestions2.is_empty(),
+        "无关文件不应有建议: {:?}",
+        suggestions2
+    );
+}
+
+/// find_similar_files_deep：同目录无匹配时，跨目录（向下有限深度）找到同名/相似文件
+#[test]
+fn test_find_similar_files_deep_cross_dir() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path();
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    std::fs::create_dir_all(root.join("src").join("Core")).unwrap();
+    std::fs::write(root.join("config").join("app.php"), "<?php").unwrap();
+    // 目标文件实际在深层 src/Core/ 下（模型臆造为 config/database.php 场景的真实落点）
+    std::fs::write(root.join("src").join("Core").join("Database.php"), "<?php").unwrap();
+    std::fs::write(root.join("README.md"), "# readme").unwrap();
+
+    // 臆造路径 config/database.php（同目录无 database.php，仅 app.php，且 app.php 不匹配 stem）
+    let target = root.join("config").join("database.php");
+    let suggestions = find_similar_files_deep(&target, root.to_str().unwrap());
+    assert!(
+        suggestions
+            .iter()
+            .any(|s| s.to_lowercase().ends_with("database.php")),
+        "应跨目录找到 Database.php，实际: {:?}",
+        suggestions
+    );
+    assert!(
+        suggestions.iter().any(
+            |s| s.to_lowercase().contains("src\\core") || s.to_lowercase().contains("src/core")
+        ),
+        "候选应位于 src/Core 深目录，实际: {:?}",
+        suggestions
+    );
+
+    // 完全无关的目标不应有跨目录建议
+    let unrelated = root.join("config").join("zzzz_xyz_qqq.php");
+    let sugg2 = find_similar_files_deep(&unrelated, root.to_str().unwrap());
+    assert!(sugg2.is_empty(), "无关文件不应有跨目录建议: {:?}", sugg2);
+}
+/// find_similar_files：隐藏文件（.env/.git/.cneider 等）不得污染建议列表
+///
+/// 根因修复（v1.0.365）：隐藏文件经 rsplit_once('.') 后 stem 为空，
+/// `"任意字符串".contains("")` 恒为 true，导致 .env/.git/.cneider 等
+/// 对任何目标都"相似"，污染建议并使"无相似文件"的兜底提示永不触发。
+#[test]
+fn test_find_similar_files_skips_hidden_files() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    // 真正与 package 相近的文件
+    std::fs::write(temp_dir.path().join("package-lock.json"), "{}").unwrap();
+    // 各种隐藏文件（stem 为空，修复前会误匹配所有目标）
+    std::fs::write(temp_dir.path().join(".env"), "x").unwrap();
+    std::fs::write(temp_dir.path().join(".gitignore"), "x").unwrap();
+    std::fs::create_dir(temp_dir.path().join(".cneider")).unwrap();
+    std::fs::write(temp_dir.path().join(".config.toml"), "x").unwrap();
+
+    let target = temp_dir.path().join("package.json");
+    let suggestions = find_similar_files(&target);
+
+    // 应当只建议真正相近的 package-lock.json，不含任何隐藏文件
+    assert!(
+        suggestions.iter().any(|s| s.ends_with("package-lock.json")),
+        "应建议 package-lock.json，实际: {:?}",
+        suggestions
+    );
+    for s in &suggestions {
         assert!(
-            result
-                .error
-                .as_ref()
-                .map(|e| e.contains("取消"))
-                .unwrap_or(false),
-            "应返回取消错误"
+            !s.contains(".env")
+                && !s.contains(".git")
+                && !s.contains(".cneider")
+                && !s.contains(".config"),
+            "隐藏文件不得出现在建议中，实际: {:?}",
+            suggestions
         );
     }
+}
 
-    /// F2 加固回归测试：execute() 主入口统一取消检查
-    ///
-    /// 验证任意工具（这里用 read_file 作为非长任务工具代表）在调用前
-    /// 若 cancellation_token 已取消，应立即返回 failure。
-    /// 修复前：只有 run_command / run_python 等自行实现入口检查的工具能响应；
-    /// 修复后：execute() 主入口统一检查，70+ 工具自动获得"调用前取消"能力。
-    #[tokio::test]
-    async fn test_f2_execute_entry_unified_cancel_check() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        // 写入一个测试文件
-        std::fs::write(temp_dir.path().join("test.txt"), "hello").unwrap();
+/// similar_candidate_matches：极短候选 stem（1~2 字符）不得误匹配较长目标
+///
+/// 回归：目标 "changelog" 含单字符 "r"/"u"，旧逻辑会把 E:\tmp\r.json 这类
+/// 无关文件当相似文件建议（见 2026-10-13 会话的"路径不存在"噪声建议）。
+#[test]
+fn test_similar_candidate_rejects_short_stem() {
+    // "r.json" 的 stem 为 "r"（1 字符）→ 不应匹配 "changelog"
+    assert!(
+        !similar_candidate_matches("r.json", "changelog"),
+        "1 字符候选不应匹配较长目标"
+    );
+    // "u.xml" 同理
+    assert!(
+        !similar_candidate_matches("u.xml", "changelog"),
+        "1 字符候选不应匹配较长目标"
+    );
+    // 正常近义（候选 stem ≥3 且双向包含）仍应匹配
+    assert!(similar_candidate_matches("database.php", "database"));
+    assert!(similar_candidate_matches("package-lock.json", "package"));
+}
 
-        let registry = Arc::new(ToolRegistry::default());
-        let ctx = test_context(temp_dir.path());
-        // 提前取消 token
-        ctx.cancellation_token.cancel();
-        let executor = ToolExecutor::new(registry, ctx);
+/// suggest_path_correction：项目根拼写错误（coder/cocoder → sinocode）应被纠正
+///
+/// 对应 2026-10-13 会话中模型把项目根 `sinocode` 写成 `coder`/`cocoder`
+/// 导致 21 次"路径不存在"失败的根因；修复后应给出正确路径建议。
+#[test]
+fn test_suggest_path_correction_fixes_root_typo() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path();
+    // 真实存在的是 sinocode，模型误写成 sinoocde / sinocod
+    std::fs::create_dir_all(root.join("sinocode")).unwrap();
+    std::fs::write(root.join("sinocode").join("CHANGELOG.md"), "# x").unwrap();
 
-        // 执行 read_file（一个原本没有入口取消检查的工具）
-        let result = executor
-            .execute("read_file", &serde_json::json!({"file_path": "test.txt"}))
-            .await
-            .unwrap();
+    // sinoocde → sinocode（o/c 相邻互换，编辑距离 2 ≤ 阈值 2）
+    let bad = root.join("sinoocde").join("CHANGELOG.md");
+    let fixed = suggest_path_correction(&bad).expect("应给出纠错建议");
+    assert!(
+        fixed.replace('\\', "/").ends_with("sinocode/CHANGELOG.md"),
+        "sinoocde 应纠正为 sinocode，实际: {}",
+        fixed
+    );
 
-        // F2 关键断言：应返回取消失败，而非读取文件内容
-        assert!(
-            !result.success,
-            "F2: execute() 主入口应拦截已取消的工具调用"
-        );
-        assert!(
-            result
-                .error
-                .as_ref()
-                .map(|e| e.contains("取消"))
-                .unwrap_or(false),
-            "F2: 错误信息应包含'取消'，实际: {:?}",
-            result.error
-        );
-    }
+    // sinocod 缺尾字符 → sinocode（编辑距离 1）
+    let bad2 = root.join("sinocod").join("CHANGELOG.md");
+    let fixed2 = suggest_path_correction(&bad2).expect("应给出纠错建议");
+    assert!(
+        fixed2.replace('\\', "/").ends_with("sinocode/CHANGELOG.md"),
+        "sinocod 应纠正为 sinocode，实际: {}",
+        fixed2
+    );
+}
 
-    /// F4 加固回归测试：run_command 非流式模式执行中取消
-    ///
-    /// 验证非流式 run_command 在命令执行期间收到取消信号时，
-    /// 应立即返回失败而非等待命令自然结束或 timeout。
-    /// 修复前：非流式路径无 select! 包裹，取消信号无效；
-    /// 修复后：用 select! 监听 cancellation_token，立即返回。
-    #[tokio::test]
-    async fn test_f4_run_command_non_streaming_cancelled_during_execution() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let registry = Arc::new(ToolRegistry::default());
-        let ctx = test_context(temp_dir.path());
-        let cancel_token = ctx.cancellation_token.clone();
-        let executor = Arc::new(ToolExecutor::new(registry, ctx));
+/// suggest_path_correction：无相近兄弟目录时不瞎猜（返回 None）
+#[test]
+fn test_suggest_path_correction_none_when_no_sibling() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path();
+    std::fs::create_dir_all(root.join("alpha")).unwrap();
+    std::fs::create_dir_all(root.join("beta")).unwrap();
+    // 误写成 zzzproj（与 alpha/beta 均差距大）→ 不应给出纠错
+    let bad = root.join("zzzproj").join("x.txt");
+    assert!(
+        suggest_path_correction(&bad).is_none(),
+        "与任何兄弟差距过大时不应给出纠错建议"
+    );
+}
 
-        // 启动一个长时间运行的命令
-        // Windows: ping -n 30 127.0.0.1（约 29 秒）
-        // Unix: sleep 30
-        let command = if cfg!(target_os = "windows") {
-            "ping -n 30 127.0.0.1"
+/// format_read_line：超长行截断
+#[test]
+fn test_format_read_line_truncates_long_lines() {
+    let short = "hello";
+    assert_eq!(format_read_line(short), "hello");
+
+    let long = "x".repeat(3000);
+    let formatted = format_read_line(&long);
+    assert!(formatted.ends_with("..."), "超长行应以省略号结尾");
+    assert!(formatted.chars().count() <= MAX_READ_LINE_LEN + 3);
+}
+
+/// generate_edit_diff：生成带行号的紧凑 diff
+#[test]
+fn test_generate_edit_diff() {
+    let old = "line1\nline2\nline3\nline4";
+    let new = "line1\nline2 modified\nline3\nline4";
+    let diff = generate_edit_diff(old, new, 30);
+    assert!(diff.contains("2- line2"), "应包含删除行: {}", diff);
+    assert!(diff.contains("2+ line2 modified"), "应包含新增行: {}", diff);
+    assert!(!diff.contains("line1"), "未变化行不应出现: {}", diff);
+
+    // 无变化
+    let no_change = generate_edit_diff("same", "same", 30);
+    assert!(
+        no_change.contains("无行级差异"),
+        "无变化时应提示: {}",
+        no_change
+    );
+}
+
+/// read_file 支持 start_line/end_line（1-based）
+#[tokio::test]
+async fn test_read_file_start_line_end_line() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let f = temp_dir.path().join("sample.txt");
+    std::fs::write(&f, "line1\nline2\nline3\nline4\nline5").unwrap();
+
+    let context = test_context(temp_dir.path());
+    let args = serde_json::json!({
+        "file_path": "sample.txt",
+        "start_line": 2,
+        "end_line": 4
+    });
+    let result = execute_read_file(&args, &context).await.unwrap();
+    let content = result.content.unwrap();
+    assert!(content.contains("line2"), "应包含第 2 行: {}", content);
+    assert!(content.contains("line3"));
+    assert!(content.contains("line4"));
+    assert!(!content.contains("line1"), "不应包含第 1 行: {}", content);
+    assert!(!content.contains("line5"), "不应包含第 5 行: {}", content);
+}
+
+/// R47 回归：模型同时传 1-based（start_line/end_line）与 0-based（offset/limit）时必须调和而非报错。
+/// - start_line+offset 同给、无 end_line → 以 offset 为准（0-based）
+/// - start_line+offset+end_line 同给 → 以 start_line..end_line 为准（1-based）
+/// 彻底杜绝 `start_line 与 offset 不能同时使用` 这类把可推进任务打死的无效报错。
+#[tokio::test]
+async fn test_read_file_reconciles_mixed_range_styles() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let f = temp_dir.path().join("mix.txt");
+    std::fs::write(&f, "a1\na2\na3\na4\na5").unwrap();
+    let context = test_context(temp_dir.path());
+
+    // ① start_line + offset（无 end_line）→ offset 胜出（0-based）
+    let args = serde_json::json!({
+        "file_path": "mix.txt",
+        "start_line": 1,
+        "offset": 2,
+        "limit": 2
+    });
+    let result = execute_read_file(&args, &context).await.unwrap();
+    let content = result.content.unwrap();
+    assert!(
+        content.contains("a3") && content.contains("a4"),
+        "应读取第 3-4 行: {}",
+        content
+    );
+    assert!(!content.contains("a1"));
+
+    // ② start_line + offset + end_line → start_line..end_line 胜出（1-based，end 含）
+    let args = serde_json::json!({
+        "file_path": "mix.txt",
+        "start_line": 2,
+        "end_line": 4,
+        "offset": 99
+    });
+    let result = execute_read_file(&args, &context).await.unwrap();
+    let content = result.content.unwrap();
+    assert!(
+        content.contains("a2") && content.contains("a3") && content.contains("a4"),
+        "应读取第 2-4 行: {}",
+        content
+    );
+    assert!(!content.contains("a5"));
+}
+
+/// R-v1.0.307 回归（与 read_file_lines 对齐）：模型只传 end_line 而漏传 start_line 时，
+/// 默认 start_line=1（从头读到 end_line），不再硬报"缺少 start_line"诱发来回重试。
+#[tokio::test]
+async fn test_read_file_end_only_defaults_start_to_1() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let f = temp_dir.path().join("endonly.txt");
+    std::fs::write(&f, "l1\nl2\nl3\nl4\nl5").unwrap();
+    let context = test_context(temp_dir.path());
+
+    // 只给 end_line → 从第 1 行读到 end_line（含）
+    let args = serde_json::json!({
+        "file_path": "endonly.txt",
+        "end_line": 3
+    });
+    let result = execute_read_file(&args, &context).await.unwrap();
+    let content = result.content.unwrap();
+    assert!(
+        content.contains("l1") && content.contains("l2") && content.contains("l3"),
+        "应从第 1 行读到第 3 行: {}",
+        content
+    );
+    assert!(!content.contains("l4"), "不应包含第 4 行: {}", content);
+    assert!(!content.contains("l5"));
+
+    // end_line=0 仍然明确报错
+    let args0 = serde_json::json!({ "file_path": "endonly.txt", "end_line": 0 });
+    assert!(
+        execute_read_file(&args0, &context).await.is_err(),
+        "end_line=0 应报错"
+    );
+}
+
+/// R-v1.0.307 举一反三：read_file 与 read_file_lines 对齐 start/end/line_count 别名，
+/// 模型换参数名也能首次调用成功。
+#[tokio::test]
+async fn test_read_file_accepts_start_end_line_count_aliases() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let f = temp_dir.path().join("alias2.txt");
+    std::fs::write(&f, "b1\nb2\nb3\nb4\nb5").unwrap();
+    let context = test_context(temp_dir.path());
+
+    // start/end 别名（1-based）
+    let args = serde_json::json!({
+        "file_path": "alias2.txt",
+        "start": 2,
+        "end": 4
+    });
+    let result = execute_read_file(&args, &context).await.unwrap();
+    let content = result.content.unwrap();
+    assert!(
+        content.contains("b2") && content.contains("b3") && content.contains("b4"),
+        "start/end 别名应读取 2-4 行: {}",
+        content
+    );
+    assert!(!content.contains("b1") && !content.contains("b5"));
+
+    // line_count 别名等价于 limit（offset 0-based）
+    let args2 = serde_json::json!({
+        "file_path": "alias2.txt",
+        "offset": 1,
+        "line_count": 2
+    });
+    let result2 = execute_read_file(&args2, &context).await.unwrap();
+    let content2 = result2.content.unwrap();
+    assert!(
+        content2.contains("b2") && content2.contains("b3") && !content2.contains("b1"),
+        "line_count 别名应读取第 2-3 行: {}",
+        content2
+    );
+}
+
+/// v1.0.327：list_directory 缺省 path（模型漏传）必须回退项目工作目录并成功，
+/// 而非硬报「缺少必需的路径参数」（2026-09-18 08:36 真实失败）。
+#[tokio::test]
+async fn test_list_directory_missing_path_defaults_to_workdir() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    std::fs::write(temp_dir.path().join("a.txt"), b"x").unwrap();
+    std::fs::create_dir(temp_dir.path().join("sub")).unwrap();
+
+    let context = test_context(temp_dir.path());
+
+    // 完全不传 path（事故现场参数形态：只有 intent + recursive）
+    let args = serde_json::json!({"intent": "看一下项目结构", "recursive": false});
+    let result = execute_list_directory(&args, &context).await;
+    let out = result.expect("缺省 path 不应报错").content.unwrap();
+    assert!(out.contains("a.txt"), "应列出工作目录下文件: {}", out);
+    assert!(
+        out.contains("[DIR]") && out.contains("sub"),
+        "应列出子目录: {}",
+        out
+    );
+    assert!(
+        out.contains("默认列出项目根目录"),
+        "应注明使用了默认目录: {}",
+        out
+    );
+
+    // 空字符串 path 同样回退
+    let args2 = serde_json::json!({"path": "   "});
+    let r2 = execute_list_directory(&args2, &context).await;
+    assert!(r2.is_ok(), "空白 path 也应回退工作目录");
+}
+
+#[tokio::test]
+async fn test_list_directory_recursive_relative_paths() {
+    // 递归输出必须带相对路径与缩进，不能只给 basename（同名文件会无法区分）
+    let temp_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(temp_dir.path().join("src/a")).unwrap();
+    std::fs::write(temp_dir.path().join("src/main.rs"), b"x").unwrap();
+    std::fs::write(temp_dir.path().join("src/a/lib.rs"), b"x").unwrap();
+    std::fs::write(temp_dir.path().join("top.txt"), b"x").unwrap();
+
+    let context = test_context(temp_dir.path());
+    let args = serde_json::json!({"recursive": true});
+    let out = execute_list_directory(&args, &context)
+        .await
+        .expect("递归列出不应报错")
+        .content
+        .unwrap();
+
+    assert!(out.contains("[DIR]  src"), "顶层目录: {}", out);
+    assert!(
+        out.contains("[FILE] src/main.rs"),
+        "嵌套文件须显示相对路径: {}",
+        out
+    );
+    assert!(
+        out.contains("[FILE] src/a/lib.rs"),
+        "深层嵌套文件须显示相对路径: {}",
+        out
+    );
+    assert!(out.contains("[FILE] top.txt"), "顶层文件: {}", out);
+}
+
+/// read_file 文件不存在时给出相似文件建议
+#[tokio::test]
+async fn test_read_file_not_found_suggests_similar() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    std::fs::write(temp_dir.path().join("config.json"), "{}").unwrap();
+
+    let context = test_context(temp_dir.path());
+    let args = serde_json::json!({ "file_path": "config.jso" });
+    let result = execute_read_file(&args, &context).await;
+    assert!(result.is_err(), "文件不存在应报错");
+    let err = result.unwrap_err().to_string();
+    assert!(
+        err.contains("config.json"),
+        "错误信息应包含相似文件建议: {}",
+        err
+    );
+}
+
+/// edit_file：old_str 与 new_str 相同时拒绝
+#[tokio::test]
+async fn test_edit_file_same_old_new_rejected() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let f = temp_dir.path().join("a.txt");
+    std::fs::write(&f, "hello world").unwrap();
+
+    let context = test_context(temp_dir.path());
+    let args = serde_json::json!({
+        "file_path": "a.txt",
+        "old_str": "hello",
+        "new_str": "hello"
+    });
+    let result = execute_edit_file(&args, &context).await;
+    assert!(result.is_err(), "old_str 与 new_str 相同应被拒绝");
+    let err = result.unwrap_err().to_string();
+    assert!(
+        err.contains("相同"),
+        "错误信息应说明相同内容无需编辑: {}",
+        err
+    );
+    // 文件内容不应被修改
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "hello world");
+}
+
+/// edit_file：变更摘要包含带行号 diff
+#[tokio::test]
+async fn test_edit_file_summary_contains_diff() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let f = temp_dir.path().join("b.txt");
+    std::fs::write(&f, "foo\nbar\nbaz").unwrap();
+
+    let context = test_context(temp_dir.path());
+    let args = serde_json::json!({
+        "file_path": "b.txt",
+        "old_str": "bar",
+        "new_str": "BAR"
+    });
+    let result = execute_edit_file(&args, &context).await.unwrap();
+    let content = result.content.unwrap();
+    assert!(
+        content.contains("变更 diff"),
+        "摘要应包含 diff 区块: {}",
+        content
+    );
+    assert!(content.contains("2- bar"), "diff 应包含删除行: {}", content);
+    assert!(content.contains("2+ BAR"), "diff 应包含新增行: {}", content);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "foo\nBAR\nbaz");
+}
+
+#[test]
+fn test_byte_pos_to_line() {
+    let content = "line 1\nline 2\nline 3";
+    // 位置 0（"line 1" 起始）在第 1 行
+    assert_eq!(byte_pos_to_line(content, 0), 1);
+    // 位置 7（"line 2" 起始）在第 2 行
+    assert_eq!(byte_pos_to_line(content, 7), 2);
+    // 位置 14（"line 3" 起始）在第 3 行
+    assert_eq!(byte_pos_to_line(content, 14), 3);
+    // 越界位置钳制到末尾
+    assert_eq!(byte_pos_to_line(content, 9999), 3);
+}
+
+#[test]
+fn test_extract_edit_context_middle() {
+    let content = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10";
+    // 编辑在第 5 行，padding 2 → 显示第 3-7 行
+    let ctx = extract_edit_context(content, 5, 5, 2);
+    assert!(ctx.contains("3\tl3"), "应包含第 3 行: {}", ctx);
+    assert!(ctx.contains("5\tl5"), "应包含第 5 行: {}", ctx);
+    assert!(ctx.contains("7\tl7"), "应包含第 7 行: {}", ctx);
+    assert!(!ctx.contains("l2"), "不应包含第 2 行: {}", ctx);
+    assert!(!ctx.contains("l8"), "不应包含第 8 行: {}", ctx);
+}
+
+#[test]
+fn test_extract_edit_context_at_start() {
+    let content = "l1\nl2\nl3\nl4\nl5";
+    // 编辑在第 1 行，padding 2 → 不越界到负行号
+    let ctx = extract_edit_context(content, 1, 1, 2);
+    assert!(ctx.contains("1\tl1"), "应包含第 1 行: {}", ctx);
+    assert!(!ctx.contains("l0"), "不应出现第 0 行: {}", ctx);
+}
+
+#[test]
+fn test_extract_edit_context_at_end() {
+    let content = "l1\nl2\nl3\nl4\nl5";
+    // 编辑在第 5 行，padding 2 → 不越界到末尾之后
+    let ctx = extract_edit_context(content, 5, 5, 2);
+    assert!(ctx.contains("5\tl5"), "应包含第 5 行: {}", ctx);
+    assert!(!ctx.contains("l6"), "不应出现第 6 行: {}", ctx);
+}
+
+/// edit_file：replace_all 替换所有匹配
+#[tokio::test]
+async fn test_edit_file_replace_all() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let f = temp_dir.path().join("c.txt");
+    std::fs::write(&f, "a\nb\na\nc\na").unwrap();
+
+    let context = test_context(temp_dir.path());
+    let args = serde_json::json!({
+        "file_path": "c.txt",
+        "old_str": "a",
+        "new_str": "X",
+        "replace_all": true
+    });
+    let result = execute_edit_file(&args, &context).await.unwrap();
+    let content = result.content.unwrap();
+    assert!(
+        content.contains("替换: 3 处"),
+        "应显示替换 3 处: {}",
+        content
+    );
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "X\nb\nX\nc\nX");
+}
+
+/// edit_file：摘要包含编辑后上下文回显
+#[tokio::test]
+async fn test_edit_file_context_after_edit() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let f = temp_dir.path().join("d.txt");
+    std::fs::write(&f, "line1\nline2\nline3\nline4\nline5").unwrap();
+
+    let context = test_context(temp_dir.path());
+    let args = serde_json::json!({
+        "file_path": "d.txt",
+        "old_str": "line3",
+        "new_str": "CHANGED"
+    });
+    let result = execute_edit_file(&args, &context).await.unwrap();
+    let content = result.content.unwrap();
+    assert!(
+        content.contains("编辑后上下文"),
+        "摘要应包含编辑后上下文: {}",
+        content
+    );
+    assert!(
+        content.contains("3\tCHANGED"),
+        "上下文应包含修改后的第 3 行: {}",
+        content
+    );
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        "line1\nline2\nCHANGED\nline4\nline5"
+    );
+}
+
+// ── clamp_to_char_boundary 多字节字符测试 ──
+
+#[test]
+fn test_clamp_to_char_boundary_ascii() {
+    let s = "hello world";
+    assert_eq!(clamp_to_char_boundary(s, 0, true), 0);
+    assert_eq!(clamp_to_char_boundary(s, 5, true), 5);
+    assert_eq!(clamp_to_char_boundary(s, 11, false), 11);
+    assert_eq!(clamp_to_char_boundary(s, 20, false), 11);
+}
+
+#[test]
+fn test_clamp_to_char_boundary_multibyte() {
+    let s = "你好世界";
+    // '你' 占 3 字节 (0-2)，'好' (3-5)，'世' (6-8)，'界' (9-11)
+    assert_eq!(clamp_to_char_boundary(s, 0, true), 0);
+    assert_eq!(clamp_to_char_boundary(s, 3, true), 3);
+    assert_eq!(clamp_to_char_boundary(s, 6, true), 6);
+    assert_eq!(clamp_to_char_boundary(s, 9, true), 9);
+    assert_eq!(clamp_to_char_boundary(s, 12, false), 12);
+
+    // 非边界位置：向 start 方向回退
+    assert_eq!(clamp_to_char_boundary(s, 1, true), 0);
+    assert_eq!(clamp_to_char_boundary(s, 4, true), 3);
+    assert_eq!(clamp_to_char_boundary(s, 7, true), 6);
+    assert_eq!(clamp_to_char_boundary(s, 10, true), 9);
+
+    // 非边界位置：向 end 方向前进
+    assert_eq!(clamp_to_char_boundary(s, 1, false), 3);
+    assert_eq!(clamp_to_char_boundary(s, 4, false), 6);
+    assert_eq!(clamp_to_char_boundary(s, 7, false), 9);
+    assert_eq!(clamp_to_char_boundary(s, 10, false), 12);
+}
+
+// ── edit_file 多字节字符集成测试 ──
+
+#[tokio::test]
+async fn test_edit_file_chinese_exact_match() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("chinese.txt");
+    tokio::fs::write(&file_path, "    /** 删除 */\n    /** 分页 */")
+        .await
+        .unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "chinese.txt",
+                "old_str": "    /** 删除 */",
+                "new_str": "    /** 已删除 */"
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert!(result.success);
+
+    let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+    assert!(
+        content.contains("    /** 已删除 */"),
+        "替换后内容: {}",
+        content
+    );
+    assert!(
+        content.contains("    /** 分页 */"),
+        "未修改的内容应保留: {}",
+        content
+    );
+}
+
+#[tokio::test]
+async fn test_edit_file_chinese_fuzzy_match() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("chinese.txt");
+    // old_str（2 空格缩进）是 4 空格缩进行内的逐字子串，new_str 同样带
+    // 2 空格：行内偏移替换后前导 2 空格保留，缩进不变
+    tokio::fs::write(&file_path, "    /** 删除 */\n    /** 分页 */")
+        .await
+        .unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+    // 使用不同的缩进触发模糊匹配
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "chinese.txt",
+                "old_str": "  /** 删除 */",
+                "new_str": "  /** 已删除 */"
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert!(result.success, "行内子串替换应成功: {:?}", result);
+
+    let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+    assert!(
+        content.contains("  /** 已删除 */"),
+        "替换后内容: {}",
+        content
+    );
+}
+
+#[tokio::test]
+async fn test_edit_file_multibyte_no_panic() {
+    // 模拟导致 char boundary panic 的场景：
+    // old_str 包含多字节字符，且映射返回的 end 位置在字符中间
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("php_file.php");
+    // 构造包含中文注释的 PHP 文件内容
+    let content = "<?php\n\nclass BaseModel {\n    /** 删除 */\n    public static function delete() {}\n    /** 查询 */\n    public static function find() {}\n}\n";
+    tokio::fs::write(&file_path, &content).await.unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+    // 精确匹配 "    /** 删除 */"
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "php_file.php",
+                "old_str": "    /** 删除 */",
+                "new_str": "    /** 删除 - 已替换 */"
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert!(result.success, "多字节字符编辑不应 panic: {:?}", result);
+
+    let new_content = tokio::fs::read_to_string(&file_path).await.unwrap();
+    assert!(
+        new_content.contains("    /** 删除 - 已替换 */"),
+        "替换后内容: {}",
+        new_content
+    );
+    assert!(
+        new_content.contains("    /** 查询 */"),
+        "其他内容应保留: {}",
+        new_content
+    );
+}
+
+#[tokio::test]
+async fn test_edit_file_multibyte_crlf_no_panic() {
+    // 测试 Windows CRLF 行尾 + 多字节字符场景
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("crlf_file.txt");
+    let content = "line1\r\n    /** 删除 */\r\nline3\r\n";
+    tokio::fs::write(&file_path, content).await.unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "crlf_file.txt",
+                "old_str": "    /** 删除 */",
+                "new_str": "    /** 已处理 */"
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        result.success,
+        "CRLF + 多字节字符编辑不应 panic: {:?}",
+        result
+    );
+
+    let new_content = tokio::fs::read_to_string(&file_path).await.unwrap();
+    assert!(
+        new_content.contains("    /** 已处理 */"),
+        "替换后内容: {}",
+        new_content
+    );
+}
+
+#[test]
+fn test_php_r_not_dangerous() {
+    // 诊断 php -r 被误杀的根因：测试 PHP 常见函数名是否会命中正则
+    let test_cases: Vec<(&str, bool)> = vec![
+        // 安全的 php -r 不应被拦截
+        (
+            r#"php -r "require 'vendor/autoload.php'; echo 'hello';"#,
+            false,
+        ),
+        (r#"php -r "echo PHP_VERSION;"#, false),
+        (
+            r#"php -r "$pdo = new PDO('mysql:host=localhost'); echo 'ok';"#,
+            false,
+        ),
+        (
+            r#"php -r "$db = new mysqli('localhost','root','','test'); echo 'ok';"#,
+            false,
+        ),
+        (
+            r#"php -r "require 'config.php'; echo json_encode(['a'=>1]);""#,
+            false,
+        ),
+        (
+            r#"php -r "$r = file_get_contents('http://localhost'); echo $r;""#,
+            false,
+        ),
+        (
+            r#"php -r "$c = curl_init('http://test'); curl_exec($c); curl_close($c);""#,
+            false,
+        ),
+        // v1.0.278 回归：对象方法 exec/system 不是 OS 命令执行，不应被误杀
+        // （根因：$pdo->exec('USE db') 的 PDO::exec 是"运行 SQL 语句"，非 exec() 命令执行）
+        (r#"php -r "$pdo->exec('USE csip_exam'); echo 'ok';""#, false),
+        (
+            r#"php -r "$pdo->exec('UPDATE t SET c=1'); echo 'ok';""#,
+            false,
+        ),
+        (r#"php -r "$db->system('ls'); echo 'ok';""#, false),
+        (
+            r#"php -r "$rs = $pdo->query('SELECT * FROM t')->fetchAll();""#,
+            false,
+        ),
+        (
+            r#"php -r "require 'config/app.php'; $pdo->exec('USE csip_exam'); echo json_encode(['a'=>1]);""#,
+            false,
+        ),
+        // 含 eval 应被拦截
+        (r#"php -r "eval($_GET['x']);""#, true),
+        // 含 exec PHP 函数（执行外部命令）应被拦截
+        (r#"php -r "exec('rm -rf /tmp/test');""#, true),
+        // 真实裸 exec() 命令执行必须仍被拦截
+        (r#"php -r "$cmd='whoami'; exec($cmd);""#, true),
+        // 举一反三：危险词作为变量名下划线/文档分隔不应误杀
+        (r#"php -r "$exec = 'hello'; echo $exec;""#, false),
+        (r#"php -r "$eval = [1,2,3]; print_r($eval);""#, false),
+        (r#"php -r "$source = file_get_contents('a.php');""#, false),
+        (r#"php -r "@exec('ls'); echo 'ok';""#, true), // @ 抑制符不改变真 exec 命令执行
+        // 含 shell_exec 应被拦截
+        (r#"php -r "shell_exec('whoami');""#, true),
+        // system PHP 函数应被拦截
+        (r#"php -r "system('ls -la');""#, true),
+    ];
+    for (cmd, expect_danger) in test_cases {
+        let actual = is_dangerous_command(cmd);
+        let status = if actual == expect_danger {
+            "OK"
         } else {
-            "sleep 30"
+            "MISMATCH"
         };
-
-        let executor_clone = executor.clone();
-        let cmd_handle = tokio::spawn(async move {
-            executor_clone
-                .execute(
-                    "run_command",
-                    &serde_json::json!({
-                        "command": command,
-                        "timeout": 60,
-                        "stream_output": false
-                    }),
-                )
-                .await
-        });
-
-        // 100ms 后触发取消
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let start_cancel = std::time::Instant::now();
-        cancel_token.cancel();
-
-        // 等待命令返回
-        let result = cmd_handle.await.unwrap().unwrap();
-        let cancel_elapsed = start_cancel.elapsed();
-
-        // F4 关键断言：取消后应立即返回失败
-        assert!(!result.success, "F4: 非流式 run_command 取消后应返回失败");
-        assert!(
-            result
-                .error
-                .as_ref()
-                .map(|e| e.contains("取消"))
-                .unwrap_or(false),
-            "F4: 错误信息应包含'取消'，实际: {:?}",
-            result.error
+        eprintln!(
+            "{} expect={} actual={} | {}",
+            status,
+            expect_danger,
+            actual,
+            cmd.chars().take(100).collect::<String>()
         );
-        // 取消后应在 2 秒内返回（远小于 30 秒的命令时长）
-        assert!(
-            cancel_elapsed < std::time::Duration::from_secs(2),
-            "F4: 取消后应快速返回，实际耗时 {:?}",
-            cancel_elapsed
-        );
+        assert_eq!(actual, expect_danger, "命令: {}", cmd);
     }
-
-    // ===================================================================
-    // 借鉴 jcode 的工具增强测试
-    // ===================================================================
-
-    /// find_similar_files：文件不存在时给出相似文件建议
-    #[test]
-    fn test_find_similar_files() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        std::fs::write(temp_dir.path().join("config.json"), "{}").unwrap();
-        std::fs::write(temp_dir.path().join("config.dev.json"), "{}").unwrap();
-        std::fs::write(temp_dir.path().join("README.md"), "# readme").unwrap();
-
-        // 目标 config.jso（拼写错误）应建议 config.json
-        let target = temp_dir.path().join("config.jso");
-        let suggestions = find_similar_files(&target);
-        assert!(
-            suggestions.iter().any(|s| s.ends_with("config.json")),
-            "应建议 config.json，实际: {:?}",
-            suggestions
-        );
-
-        // 完全无关的文件不应有建议
-        let unrelated = temp_dir.path().join("zzz_nonexistent_xyz");
-        let suggestions2 = find_similar_files(&unrelated);
-        assert!(
-            suggestions2.is_empty(),
-            "无关文件不应有建议: {:?}",
-            suggestions2
-        );
-    }
-
-    /// find_similar_files_deep：同目录无匹配时，跨目录（向下有限深度）找到同名/相似文件
-    #[test]
-    fn test_find_similar_files_deep_cross_dir() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let root = temp_dir.path();
-        std::fs::create_dir_all(root.join("config")).unwrap();
-        std::fs::create_dir_all(root.join("src").join("Core")).unwrap();
-        std::fs::write(root.join("config").join("app.php"), "<?php").unwrap();
-        // 目标文件实际在深层 src/Core/ 下（模型臆造为 config/database.php 场景的真实落点）
-        std::fs::write(root.join("src").join("Core").join("Database.php"), "<?php").unwrap();
-        std::fs::write(root.join("README.md"), "# readme").unwrap();
-
-        // 臆造路径 config/database.php（同目录无 database.php，仅 app.php，且 app.php 不匹配 stem）
-        let target = root.join("config").join("database.php");
-        let suggestions = find_similar_files_deep(&target, root.to_str().unwrap());
-        assert!(
-            suggestions
-                .iter()
-                .any(|s| s.to_lowercase().ends_with("database.php")),
-            "应跨目录找到 Database.php，实际: {:?}",
-            suggestions
-        );
-        assert!(
-            suggestions
-                .iter()
-                .any(|s| s.to_lowercase().contains("src\\core")
-                    || s.to_lowercase().contains("src/core")),
-            "候选应位于 src/Core 深目录，实际: {:?}",
-            suggestions
-        );
-
-        // 完全无关的目标不应有跨目录建议
-        let unrelated = root.join("config").join("zzzz_xyz_qqq.php");
-        let sugg2 = find_similar_files_deep(&unrelated, root.to_str().unwrap());
-        assert!(sugg2.is_empty(), "无关文件不应有跨目录建议: {:?}", sugg2);
-    }
-    /// find_similar_files：隐藏文件（.env/.git/.cneider 等）不得污染建议列表
-    ///
-    /// 根因修复（v1.0.365）：隐藏文件经 rsplit_once('.') 后 stem 为空，
-    /// `"任意字符串".contains("")` 恒为 true，导致 .env/.git/.cneider 等
-    /// 对任何目标都"相似"，污染建议并使"无相似文件"的兜底提示永不触发。
-    #[test]
-    fn test_find_similar_files_skips_hidden_files() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        // 真正与 package 相近的文件
-        std::fs::write(temp_dir.path().join("package-lock.json"), "{}").unwrap();
-        // 各种隐藏文件（stem 为空，修复前会误匹配所有目标）
-        std::fs::write(temp_dir.path().join(".env"), "x").unwrap();
-        std::fs::write(temp_dir.path().join(".gitignore"), "x").unwrap();
-        std::fs::create_dir(temp_dir.path().join(".cneider")).unwrap();
-        std::fs::write(temp_dir.path().join(".config.toml"), "x").unwrap();
-
-        let target = temp_dir.path().join("package.json");
-        let suggestions = find_similar_files(&target);
-
-        // 应当只建议真正相近的 package-lock.json，不含任何隐藏文件
-        assert!(
-            suggestions.iter().any(|s| s.ends_with("package-lock.json")),
-            "应建议 package-lock.json，实际: {:?}",
-            suggestions
-        );
-        for s in &suggestions {
-            assert!(
-                !s.contains(".env")
-                    && !s.contains(".git")
-                    && !s.contains(".cneider")
-                    && !s.contains(".config"),
-                "隐藏文件不得出现在建议中，实际: {:?}",
-                suggestions
-            );
-        }
-    }
-
-    /// similar_candidate_matches：极短候选 stem（1~2 字符）不得误匹配较长目标
-    ///
-    /// 回归：目标 "changelog" 含单字符 "r"/"u"，旧逻辑会把 E:\tmp\r.json 这类
-    /// 无关文件当相似文件建议（见 2026-10-13 会话的"路径不存在"噪声建议）。
-    #[test]
-    fn test_similar_candidate_rejects_short_stem() {
-        // "r.json" 的 stem 为 "r"（1 字符）→ 不应匹配 "changelog"
-        assert!(
-            !similar_candidate_matches("r.json", "changelog"),
-            "1 字符候选不应匹配较长目标"
-        );
-        // "u.xml" 同理
-        assert!(
-            !similar_candidate_matches("u.xml", "changelog"),
-            "1 字符候选不应匹配较长目标"
-        );
-        // 正常近义（候选 stem ≥3 且双向包含）仍应匹配
-        assert!(similar_candidate_matches("database.php", "database"));
-        assert!(similar_candidate_matches("package-lock.json", "package"));
-    }
-
-    /// suggest_path_correction：项目根拼写错误（coder/cocoder → sinocode）应被纠正
-    ///
-    /// 对应 2026-10-13 会话中模型把项目根 `sinocode` 写成 `coder`/`cocoder`
-    /// 导致 21 次"路径不存在"失败的根因；修复后应给出正确路径建议。
-    #[test]
-    fn test_suggest_path_correction_fixes_root_typo() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let root = temp_dir.path();
-        // 真实存在的是 sinocode，模型误写成 sinoocde / sinocod
-        std::fs::create_dir_all(root.join("sinocode")).unwrap();
-        std::fs::write(root.join("sinocode").join("CHANGELOG.md"), "# x").unwrap();
-
-        // sinoocde → sinocode（o/c 相邻互换，编辑距离 2 ≤ 阈值 2）
-        let bad = root.join("sinoocde").join("CHANGELOG.md");
-        let fixed = suggest_path_correction(&bad).expect("应给出纠错建议");
-        assert!(
-            fixed.replace('\\', "/").ends_with("sinocode/CHANGELOG.md"),
-            "sinoocde 应纠正为 sinocode，实际: {}",
-            fixed
-        );
-
-        // sinocod 缺尾字符 → sinocode（编辑距离 1）
-        let bad2 = root.join("sinocod").join("CHANGELOG.md");
-        let fixed2 = suggest_path_correction(&bad2).expect("应给出纠错建议");
-        assert!(
-            fixed2.replace('\\', "/").ends_with("sinocode/CHANGELOG.md"),
-            "sinocod 应纠正为 sinocode，实际: {}",
-            fixed2
-        );
-    }
-
-    /// suggest_path_correction：无相近兄弟目录时不瞎猜（返回 None）
-    #[test]
-    fn test_suggest_path_correction_none_when_no_sibling() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let root = temp_dir.path();
-        std::fs::create_dir_all(root.join("alpha")).unwrap();
-        std::fs::create_dir_all(root.join("beta")).unwrap();
-        // 误写成 zzzproj（与 alpha/beta 均差距大）→ 不应给出纠错
-        let bad = root.join("zzzproj").join("x.txt");
-        assert!(
-            suggest_path_correction(&bad).is_none(),
-            "与任何兄弟差距过大时不应给出纠错建议"
-        );
-    }
-
-    /// format_read_line：超长行截断
-    #[test]
-    fn test_format_read_line_truncates_long_lines() {
-        let short = "hello";
-        assert_eq!(format_read_line(short), "hello");
-
-        let long = "x".repeat(3000);
-        let formatted = format_read_line(&long);
-        assert!(formatted.ends_with("..."), "超长行应以省略号结尾");
-        assert!(formatted.chars().count() <= MAX_READ_LINE_LEN + 3);
-    }
-
-    /// generate_edit_diff：生成带行号的紧凑 diff
-    #[test]
-    fn test_generate_edit_diff() {
-        let old = "line1\nline2\nline3\nline4";
-        let new = "line1\nline2 modified\nline3\nline4";
-        let diff = generate_edit_diff(old, new, 30);
-        assert!(diff.contains("2- line2"), "应包含删除行: {}", diff);
-        assert!(diff.contains("2+ line2 modified"), "应包含新增行: {}", diff);
-        assert!(!diff.contains("line1"), "未变化行不应出现: {}", diff);
-
-        // 无变化
-        let no_change = generate_edit_diff("same", "same", 30);
-        assert!(
-            no_change.contains("无行级差异"),
-            "无变化时应提示: {}",
-            no_change
-        );
-    }
-
-    /// read_file 支持 start_line/end_line（1-based）
-    #[tokio::test]
-    async fn test_read_file_start_line_end_line() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let f = temp_dir.path().join("sample.txt");
-        std::fs::write(&f, "line1\nline2\nline3\nline4\nline5").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "file_path": "sample.txt",
-            "start_line": 2,
-            "end_line": 4
-        });
-        let result = execute_read_file(&args, &context).await.unwrap();
-        let content = result.content.unwrap();
-        assert!(content.contains("line2"), "应包含第 2 行: {}", content);
-        assert!(content.contains("line3"));
-        assert!(content.contains("line4"));
-        assert!(!content.contains("line1"), "不应包含第 1 行: {}", content);
-        assert!(!content.contains("line5"), "不应包含第 5 行: {}", content);
-    }
-
-    /// R47 回归：模型同时传 1-based（start_line/end_line）与 0-based（offset/limit）时必须调和而非报错。
-    /// - start_line+offset 同给、无 end_line → 以 offset 为准（0-based）
-    /// - start_line+offset+end_line 同给 → 以 start_line..end_line 为准（1-based）
-    /// 彻底杜绝 `start_line 与 offset 不能同时使用` 这类把可推进任务打死的无效报错。
-    #[tokio::test]
-    async fn test_read_file_reconciles_mixed_range_styles() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let f = temp_dir.path().join("mix.txt");
-        std::fs::write(&f, "a1\na2\na3\na4\na5").unwrap();
-        let context = test_context(temp_dir.path());
-
-        // ① start_line + offset（无 end_line）→ offset 胜出（0-based）
-        let args = serde_json::json!({
-            "file_path": "mix.txt",
-            "start_line": 1,
-            "offset": 2,
-            "limit": 2
-        });
-        let result = execute_read_file(&args, &context).await.unwrap();
-        let content = result.content.unwrap();
-        assert!(
-            content.contains("a3") && content.contains("a4"),
-            "应读取第 3-4 行: {}",
-            content
-        );
-        assert!(!content.contains("a1"));
-
-        // ② start_line + offset + end_line → start_line..end_line 胜出（1-based，end 含）
-        let args = serde_json::json!({
-            "file_path": "mix.txt",
-            "start_line": 2,
-            "end_line": 4,
-            "offset": 99
-        });
-        let result = execute_read_file(&args, &context).await.unwrap();
-        let content = result.content.unwrap();
-        assert!(
-            content.contains("a2") && content.contains("a3") && content.contains("a4"),
-            "应读取第 2-4 行: {}",
-            content
-        );
-        assert!(!content.contains("a5"));
-    }
-
-    /// R-v1.0.307 回归（与 read_file_lines 对齐）：模型只传 end_line 而漏传 start_line 时，
-    /// 默认 start_line=1（从头读到 end_line），不再硬报"缺少 start_line"诱发来回重试。
-    #[tokio::test]
-    async fn test_read_file_end_only_defaults_start_to_1() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let f = temp_dir.path().join("endonly.txt");
-        std::fs::write(&f, "l1\nl2\nl3\nl4\nl5").unwrap();
-        let context = test_context(temp_dir.path());
-
-        // 只给 end_line → 从第 1 行读到 end_line（含）
-        let args = serde_json::json!({
-            "file_path": "endonly.txt",
-            "end_line": 3
-        });
-        let result = execute_read_file(&args, &context).await.unwrap();
-        let content = result.content.unwrap();
-        assert!(
-            content.contains("l1") && content.contains("l2") && content.contains("l3"),
-            "应从第 1 行读到第 3 行: {}",
-            content
-        );
-        assert!(!content.contains("l4"), "不应包含第 4 行: {}", content);
-        assert!(!content.contains("l5"));
-
-        // end_line=0 仍然明确报错
-        let args0 = serde_json::json!({ "file_path": "endonly.txt", "end_line": 0 });
-        assert!(
-            execute_read_file(&args0, &context).await.is_err(),
-            "end_line=0 应报错"
-        );
-    }
-
-    /// R-v1.0.307 举一反三：read_file 与 read_file_lines 对齐 start/end/line_count 别名，
-    /// 模型换参数名也能首次调用成功。
-    #[tokio::test]
-    async fn test_read_file_accepts_start_end_line_count_aliases() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let f = temp_dir.path().join("alias2.txt");
-        std::fs::write(&f, "b1\nb2\nb3\nb4\nb5").unwrap();
-        let context = test_context(temp_dir.path());
-
-        // start/end 别名（1-based）
-        let args = serde_json::json!({
-            "file_path": "alias2.txt",
-            "start": 2,
-            "end": 4
-        });
-        let result = execute_read_file(&args, &context).await.unwrap();
-        let content = result.content.unwrap();
-        assert!(
-            content.contains("b2") && content.contains("b3") && content.contains("b4"),
-            "start/end 别名应读取 2-4 行: {}",
-            content
-        );
-        assert!(!content.contains("b1") && !content.contains("b5"));
-
-        // line_count 别名等价于 limit（offset 0-based）
-        let args2 = serde_json::json!({
-            "file_path": "alias2.txt",
-            "offset": 1,
-            "line_count": 2
-        });
-        let result2 = execute_read_file(&args2, &context).await.unwrap();
-        let content2 = result2.content.unwrap();
-        assert!(
-            content2.contains("b2") && content2.contains("b3") && !content2.contains("b1"),
-            "line_count 别名应读取第 2-3 行: {}",
-            content2
-        );
-    }
-
-    /// v1.0.327：list_directory 缺省 path（模型漏传）必须回退项目工作目录并成功，
-    /// 而非硬报「缺少必需的路径参数」（2026-09-18 08:36 真实失败）。
-    #[tokio::test]
-    async fn test_list_directory_missing_path_defaults_to_workdir() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        std::fs::write(temp_dir.path().join("a.txt"), b"x").unwrap();
-        std::fs::create_dir(temp_dir.path().join("sub")).unwrap();
-
-        let context = test_context(temp_dir.path());
-
-        // 完全不传 path（事故现场参数形态：只有 intent + recursive）
-        let args = serde_json::json!({"intent": "看一下项目结构", "recursive": false});
-        let result = execute_list_directory(&args, &context).await;
-        let out = result.expect("缺省 path 不应报错").content.unwrap();
-        assert!(out.contains("a.txt"), "应列出工作目录下文件: {}", out);
-        assert!(
-            out.contains("[DIR]") && out.contains("sub"),
-            "应列出子目录: {}",
-            out
-        );
-        assert!(
-            out.contains("默认列出项目根目录"),
-            "应注明使用了默认目录: {}",
-            out
-        );
-
-        // 空字符串 path 同样回退
-        let args2 = serde_json::json!({"path": "   "});
-        let r2 = execute_list_directory(&args2, &context).await;
-        assert!(r2.is_ok(), "空白 path 也应回退工作目录");
-    }
-
-    #[tokio::test]
-    async fn test_list_directory_recursive_relative_paths() {
-        // 递归输出必须带相对路径与缩进，不能只给 basename（同名文件会无法区分）
-        let temp_dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp_dir.path().join("src/a")).unwrap();
-        std::fs::write(temp_dir.path().join("src/main.rs"), b"x").unwrap();
-        std::fs::write(temp_dir.path().join("src/a/lib.rs"), b"x").unwrap();
-        std::fs::write(temp_dir.path().join("top.txt"), b"x").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({"recursive": true});
-        let out = execute_list_directory(&args, &context)
-            .await
-            .expect("递归列出不应报错")
-            .content
-            .unwrap();
-
-        assert!(out.contains("[DIR]  src"), "顶层目录: {}", out);
-        assert!(
-            out.contains("[FILE] src/main.rs"),
-            "嵌套文件须显示相对路径: {}",
-            out
-        );
-        assert!(
-            out.contains("[FILE] src/a/lib.rs"),
-            "深层嵌套文件须显示相对路径: {}",
-            out
-        );
-        assert!(out.contains("[FILE] top.txt"), "顶层文件: {}", out);
-    }
-
-    /// read_file 文件不存在时给出相似文件建议
-    #[tokio::test]
-    async fn test_read_file_not_found_suggests_similar() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        std::fs::write(temp_dir.path().join("config.json"), "{}").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({ "file_path": "config.jso" });
-        let result = execute_read_file(&args, &context).await;
-        assert!(result.is_err(), "文件不存在应报错");
-        let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("config.json"),
-            "错误信息应包含相似文件建议: {}",
-            err
-        );
-    }
-
-    /// edit_file：old_str 与 new_str 相同时拒绝
-    #[tokio::test]
-    async fn test_edit_file_same_old_new_rejected() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let f = temp_dir.path().join("a.txt");
-        std::fs::write(&f, "hello world").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "file_path": "a.txt",
-            "old_str": "hello",
-            "new_str": "hello"
-        });
-        let result = execute_edit_file(&args, &context).await;
-        assert!(result.is_err(), "old_str 与 new_str 相同应被拒绝");
-        let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("相同"),
-            "错误信息应说明相同内容无需编辑: {}",
-            err
-        );
-        // 文件内容不应被修改
-        assert_eq!(std::fs::read_to_string(&f).unwrap(), "hello world");
-    }
-
-    /// edit_file：变更摘要包含带行号 diff
-    #[tokio::test]
-    async fn test_edit_file_summary_contains_diff() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let f = temp_dir.path().join("b.txt");
-        std::fs::write(&f, "foo\nbar\nbaz").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "file_path": "b.txt",
-            "old_str": "bar",
-            "new_str": "BAR"
-        });
-        let result = execute_edit_file(&args, &context).await.unwrap();
-        let content = result.content.unwrap();
-        assert!(
-            content.contains("变更 diff"),
-            "摘要应包含 diff 区块: {}",
-            content
-        );
-        assert!(content.contains("2- bar"), "diff 应包含删除行: {}", content);
-        assert!(content.contains("2+ BAR"), "diff 应包含新增行: {}", content);
-        assert_eq!(std::fs::read_to_string(&f).unwrap(), "foo\nBAR\nbaz");
-    }
-
-    #[test]
-    fn test_byte_pos_to_line() {
-        let content = "line 1\nline 2\nline 3";
-        // 位置 0（"line 1" 起始）在第 1 行
-        assert_eq!(byte_pos_to_line(content, 0), 1);
-        // 位置 7（"line 2" 起始）在第 2 行
-        assert_eq!(byte_pos_to_line(content, 7), 2);
-        // 位置 14（"line 3" 起始）在第 3 行
-        assert_eq!(byte_pos_to_line(content, 14), 3);
-        // 越界位置钳制到末尾
-        assert_eq!(byte_pos_to_line(content, 9999), 3);
-    }
-
-    #[test]
-    fn test_extract_edit_context_middle() {
-        let content = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10";
-        // 编辑在第 5 行，padding 2 → 显示第 3-7 行
-        let ctx = extract_edit_context(content, 5, 5, 2);
-        assert!(ctx.contains("3\tl3"), "应包含第 3 行: {}", ctx);
-        assert!(ctx.contains("5\tl5"), "应包含第 5 行: {}", ctx);
-        assert!(ctx.contains("7\tl7"), "应包含第 7 行: {}", ctx);
-        assert!(!ctx.contains("l2"), "不应包含第 2 行: {}", ctx);
-        assert!(!ctx.contains("l8"), "不应包含第 8 行: {}", ctx);
-    }
-
-    #[test]
-    fn test_extract_edit_context_at_start() {
-        let content = "l1\nl2\nl3\nl4\nl5";
-        // 编辑在第 1 行，padding 2 → 不越界到负行号
-        let ctx = extract_edit_context(content, 1, 1, 2);
-        assert!(ctx.contains("1\tl1"), "应包含第 1 行: {}", ctx);
-        assert!(!ctx.contains("l0"), "不应出现第 0 行: {}", ctx);
-    }
-
-    #[test]
-    fn test_extract_edit_context_at_end() {
-        let content = "l1\nl2\nl3\nl4\nl5";
-        // 编辑在第 5 行，padding 2 → 不越界到末尾之后
-        let ctx = extract_edit_context(content, 5, 5, 2);
-        assert!(ctx.contains("5\tl5"), "应包含第 5 行: {}", ctx);
-        assert!(!ctx.contains("l6"), "不应出现第 6 行: {}", ctx);
-    }
-
-    /// edit_file：replace_all 替换所有匹配
-    #[tokio::test]
-    async fn test_edit_file_replace_all() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let f = temp_dir.path().join("c.txt");
-        std::fs::write(&f, "a\nb\na\nc\na").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "file_path": "c.txt",
-            "old_str": "a",
-            "new_str": "X",
-            "replace_all": true
-        });
-        let result = execute_edit_file(&args, &context).await.unwrap();
-        let content = result.content.unwrap();
-        assert!(
-            content.contains("替换: 3 处"),
-            "应显示替换 3 处: {}",
-            content
-        );
-        assert_eq!(std::fs::read_to_string(&f).unwrap(), "X\nb\nX\nc\nX");
-    }
-
-    /// edit_file：摘要包含编辑后上下文回显
-    #[tokio::test]
-    async fn test_edit_file_context_after_edit() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let f = temp_dir.path().join("d.txt");
-        std::fs::write(&f, "line1\nline2\nline3\nline4\nline5").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "file_path": "d.txt",
-            "old_str": "line3",
-            "new_str": "CHANGED"
-        });
-        let result = execute_edit_file(&args, &context).await.unwrap();
-        let content = result.content.unwrap();
-        assert!(
-            content.contains("编辑后上下文"),
-            "摘要应包含编辑后上下文: {}",
-            content
-        );
-        assert!(
-            content.contains("3\tCHANGED"),
-            "上下文应包含修改后的第 3 行: {}",
-            content
-        );
-        assert_eq!(
-            std::fs::read_to_string(&f).unwrap(),
-            "line1\nline2\nCHANGED\nline4\nline5"
-        );
-    }
-
-    // ── clamp_to_char_boundary 多字节字符测试 ──
-
-    #[test]
-    fn test_clamp_to_char_boundary_ascii() {
-        let s = "hello world";
-        assert_eq!(clamp_to_char_boundary(s, 0, true), 0);
-        assert_eq!(clamp_to_char_boundary(s, 5, true), 5);
-        assert_eq!(clamp_to_char_boundary(s, 11, false), 11);
-        assert_eq!(clamp_to_char_boundary(s, 20, false), 11);
-    }
-
-    #[test]
-    fn test_clamp_to_char_boundary_multibyte() {
-        let s = "你好世界";
-        // '你' 占 3 字节 (0-2)，'好' (3-5)，'世' (6-8)，'界' (9-11)
-        assert_eq!(clamp_to_char_boundary(s, 0, true), 0);
-        assert_eq!(clamp_to_char_boundary(s, 3, true), 3);
-        assert_eq!(clamp_to_char_boundary(s, 6, true), 6);
-        assert_eq!(clamp_to_char_boundary(s, 9, true), 9);
-        assert_eq!(clamp_to_char_boundary(s, 12, false), 12);
-
-        // 非边界位置：向 start 方向回退
-        assert_eq!(clamp_to_char_boundary(s, 1, true), 0);
-        assert_eq!(clamp_to_char_boundary(s, 4, true), 3);
-        assert_eq!(clamp_to_char_boundary(s, 7, true), 6);
-        assert_eq!(clamp_to_char_boundary(s, 10, true), 9);
-
-        // 非边界位置：向 end 方向前进
-        assert_eq!(clamp_to_char_boundary(s, 1, false), 3);
-        assert_eq!(clamp_to_char_boundary(s, 4, false), 6);
-        assert_eq!(clamp_to_char_boundary(s, 7, false), 9);
-        assert_eq!(clamp_to_char_boundary(s, 10, false), 12);
-    }
-
-    // ── edit_file 多字节字符集成测试 ──
-
-    #[tokio::test]
-    async fn test_edit_file_chinese_exact_match() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("chinese.txt");
-        tokio::fs::write(&file_path, "    /** 删除 */\n    /** 分页 */")
-            .await
-            .unwrap();
-
-        let registry = Arc::new(ToolRegistry::default());
-        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
-
-        let result = executor
-            .execute(
-                "edit_file",
-                &serde_json::json!({
-                    "file_path": "chinese.txt",
-                    "old_str": "    /** 删除 */",
-                    "new_str": "    /** 已删除 */"
-                }),
-            )
-            .await
-            .unwrap();
-
-        assert!(result.success);
-
-        let content = tokio::fs::read_to_string(&file_path).await.unwrap();
-        assert!(
-            content.contains("    /** 已删除 */"),
-            "替换后内容: {}",
-            content
-        );
-        assert!(
-            content.contains("    /** 分页 */"),
-            "未修改的内容应保留: {}",
-            content
-        );
-    }
-
-    #[tokio::test]
-    async fn test_edit_file_chinese_fuzzy_match() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("chinese.txt");
-        // old_str（2 空格缩进）是 4 空格缩进行内的逐字子串，new_str 同样带
-        // 2 空格：行内偏移替换后前导 2 空格保留，缩进不变
-        tokio::fs::write(&file_path, "    /** 删除 */\n    /** 分页 */")
-            .await
-            .unwrap();
-
-        let registry = Arc::new(ToolRegistry::default());
-        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
-
-        // 使用不同的缩进触发模糊匹配
-        let result = executor
-            .execute(
-                "edit_file",
-                &serde_json::json!({
-                    "file_path": "chinese.txt",
-                    "old_str": "  /** 删除 */",
-                    "new_str": "  /** 已删除 */"
-                }),
-            )
-            .await
-            .unwrap();
-
-        assert!(result.success, "行内子串替换应成功: {:?}", result);
-
-        let content = tokio::fs::read_to_string(&file_path).await.unwrap();
-        assert!(
-            content.contains("  /** 已删除 */"),
-            "替换后内容: {}",
-            content
-        );
-    }
-
-    #[tokio::test]
-    async fn test_edit_file_multibyte_no_panic() {
-        // 模拟导致 char boundary panic 的场景：
-        // old_str 包含多字节字符，且映射返回的 end 位置在字符中间
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("php_file.php");
-        // 构造包含中文注释的 PHP 文件内容
-        let content = "<?php\n\nclass BaseModel {\n    /** 删除 */\n    public static function delete() {}\n    /** 查询 */\n    public static function find() {}\n}\n";
-        tokio::fs::write(&file_path, &content).await.unwrap();
-
-        let registry = Arc::new(ToolRegistry::default());
-        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
-
-        // 精确匹配 "    /** 删除 */"
-        let result = executor
-            .execute(
-                "edit_file",
-                &serde_json::json!({
-                    "file_path": "php_file.php",
-                    "old_str": "    /** 删除 */",
-                    "new_str": "    /** 删除 - 已替换 */"
-                }),
-            )
-            .await
-            .unwrap();
-
-        assert!(result.success, "多字节字符编辑不应 panic: {:?}", result);
-
-        let new_content = tokio::fs::read_to_string(&file_path).await.unwrap();
-        assert!(
-            new_content.contains("    /** 删除 - 已替换 */"),
-            "替换后内容: {}",
-            new_content
-        );
-        assert!(
-            new_content.contains("    /** 查询 */"),
-            "其他内容应保留: {}",
-            new_content
-        );
-    }
-
-    #[tokio::test]
-    async fn test_edit_file_multibyte_crlf_no_panic() {
-        // 测试 Windows CRLF 行尾 + 多字节字符场景
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("crlf_file.txt");
-        let content = "line1\r\n    /** 删除 */\r\nline3\r\n";
-        tokio::fs::write(&file_path, content).await.unwrap();
-
-        let registry = Arc::new(ToolRegistry::default());
-        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
-
-        let result = executor
-            .execute(
-                "edit_file",
-                &serde_json::json!({
-                    "file_path": "crlf_file.txt",
-                    "old_str": "    /** 删除 */",
-                    "new_str": "    /** 已处理 */"
-                }),
-            )
-            .await
-            .unwrap();
-
-        assert!(
-            result.success,
-            "CRLF + 多字节字符编辑不应 panic: {:?}",
+}
+
+// ── v1.0.224：move_file / copy_file 覆盖保护测试（M3 修复）──
+
+/// v1.0.224：read_file offset 越界 → 成功返回明确的空结果（TC-8.7 语义）
+#[tokio::test]
+async fn test_read_file_offset_beyond_returns_empty_success() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("short.txt");
+    tokio::fs::write(&file_path, "line1\nline2").await.unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+    let result = executor
+        .execute(
+            "read_file",
+            &serde_json::json!({"file_path": "short.txt", "offset": 1000, "limit": 10}),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        result.success,
+        "offset 越界应返回成功而非报错: {:?}",
+        result.error
+    );
+    let content = result.content.unwrap_or_default();
+    assert!(
+        content.contains("未产生输出") && content.contains("共 2 行"),
+        "应说明行范围未命中且给出总行数: {}",
+        content
+    );
+}
+
+// ── read_tool_result 测试（v1.0.405：注册补齐 + 行为契约）──
+
+#[tokio::test]
+async fn test_read_tool_result_pagination() {
+    // 全局保留存储跨测试共享：用唯一 ID 避免并行测试互相干扰
+    let id = "cn-rtr-test-pagination-001";
+    crate::tool_result_store::store_result(id, "abcdefghijklmnopqrstuvwxyz0123456789");
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
+
+    // 默认 4000 字符/页：36 字符内容一页读完
+    let result = executor
+        .execute("read_tool_result", &serde_json::json!({"tool_call_id": id}))
+        .await
+        .unwrap();
+    let content = result.content.unwrap();
+    assert!(result.success);
+    assert!(
+        content.contains("abcdefghijklmnopqrstuvwxyz0123456789"),
+        "{}",
+        content
+    );
+
+    // 显式小页 size（200 下限）分页：第 1 页只含前 200 字符
+    let long_id = "cn-rtr-test-long-002";
+    crate::tool_result_store::store_result(long_id, &"x".repeat(500));
+    let page0 = executor
+        .execute(
+            "read_tool_result",
+            &serde_json::json!({"tool_call_id": long_id, "page": 0, "page_size": 200}),
+        )
+        .await
+        .unwrap();
+    let c0 = page0.content.unwrap();
+    assert!(c0.contains("页 0/3"), "{}", c0);
+    assert_eq!(
+        c0.chars().filter(|c| *c == 'x').count(),
+        200,
+        "第 0 页应恰好含 200 个 x: {}",
+        c0
+    );
+    let page1 = executor
+        .execute(
+            "read_tool_result",
+            &serde_json::json!({"tool_call_id": long_id, "page": 1, "page_size": 200}),
+        )
+        .await
+        .unwrap();
+    let c1 = page1.content.unwrap();
+    assert!(c1.contains("页 1/3"), "{}", c1);
+}
+
+#[tokio::test]
+async fn test_read_tool_result_out_of_range_hints_valid_pages() {
+    let id = "cn-rtr-test-oob-003";
+    crate::tool_result_store::store_result(id, "12345");
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
+
+    let result = executor
+        .execute(
+            "read_tool_result",
+            &serde_json::json!({"tool_call_id": id, "page": 99}),
+        )
+        .await
+        .unwrap();
+    let content = result.content.unwrap();
+    assert!(result.success, "越界应返回可纠正的成功提示而非失败");
+    assert!(content.contains("超出范围"), "{}", content);
+    assert!(content.contains("最大页码"), "{}", content);
+}
+
+#[tokio::test]
+async fn test_read_tool_result_missing_id_lists_recovery_paths() {
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
+
+    let result = executor
+        .execute(
+            "read_tool_result",
+            &serde_json::json!({"tool_call_id": "cn-rtr-definitely-absent-004"}),
+        )
+        .await;
+    // 未找到 → Ok(失败结果)：success=false，文案在 error 字段
+    let Ok(r) = result else {
+        panic!(
+            "未找到保留结果应返回 Ok 的失败结果（可纠正），而非 Err: {:?}",
             result
         );
+    };
+    assert!(!r.success);
+    let failure = r.error.unwrap_or_default();
+    // 未找到 → 失败结果，且给出**符合事实**的恢复建议（而非无依据的猜测三连）。
+    //
+    // v1.0.457：该 id 从未存在（不是被清理），因此文案必须点明「id 取错了」，
+    // 并特别提醒批次 UUID 不是可读键；旧断言检查的是「常见原因」猜测文案，已废弃。
+    // v1.0.457：该 id 从未存在过，正确的引导不是「重定向/分段读取」（那是
+    // ClearedAfterStore 分支的建议），而是「id 取错了、别编造」。
+    assert!(
+        failure.contains("从未") && failure.contains("批次"),
+        "从未存在过的 id 应明确告知「id 本身取错」+ 批次 UUID 不是键. 实际: {}",
+        failure
+    );
+    // 重定向/分段读取的恢复路径属于「曾存在但已失效」分支，
+    // 由 `read_tool_result_missing_message_covers_both_branches` 覆盖。
+}
 
-        let new_content = tokio::fs::read_to_string(&file_path).await.unwrap();
-        assert!(
-            new_content.contains("    /** 已处理 */"),
-            "替换后内容: {}",
-            new_content
-        );
-    }
+/// 批次相关用例串行化：锁本体在 tool_result_store（同一测试二进制内
+/// 两个模块的批次用例必须共用，否则 clear_batches() 会互清）。
+pub(super) fn batch_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    crate::tool_result_store::test_batch_lock()
+}
 
-    #[test]
-    fn test_php_r_not_dangerous() {
-        // 诊断 php -r 被误杀的根因：测试 PHP 常见函数名是否会命中正则
-        let test_cases: Vec<(&str, bool)> = vec![
-            // 安全的 php -r 不应被拦截
-            (
-                r#"php -r "require 'vendor/autoload.php'; echo 'hello';"#,
-                false,
-            ),
-            (r#"php -r "echo PHP_VERSION;"#, false),
-            (
-                r#"php -r "$pdo = new PDO('mysql:host=localhost'); echo 'ok';"#,
-                false,
-            ),
-            (
-                r#"php -r "$db = new mysqli('localhost','root','','test'); echo 'ok';"#,
-                false,
-            ),
-            (
-                r#"php -r "require 'config.php'; echo json_encode(['a'=>1]);""#,
-                false,
-            ),
-            (
-                r#"php -r "$r = file_get_contents('http://localhost'); echo $r;""#,
-                false,
-            ),
-            (
-                r#"php -r "$c = curl_init('http://test'); curl_exec($c); curl_close($c);""#,
-                false,
-            ),
-            // v1.0.278 回归：对象方法 exec/system 不是 OS 命令执行，不应被误杀
-            // （根因：$pdo->exec('USE db') 的 PDO::exec 是"运行 SQL 语句"，非 exec() 命令执行）
-            (r#"php -r "$pdo->exec('USE csip_exam'); echo 'ok';""#, false),
-            (
-                r#"php -r "$pdo->exec('UPDATE t SET c=1'); echo 'ok';""#,
-                false,
-            ),
-            (r#"php -r "$db->system('ls'); echo 'ok';""#, false),
-            (
-                r#"php -r "$rs = $pdo->query('SELECT * FROM t')->fetchAll();""#,
-                false,
-            ),
-            (
-                r#"php -r "require 'config/app.php'; $pdo->exec('USE csip_exam'); echo json_encode(['a'=>1]);""#,
-                false,
-            ),
-            // 含 eval 应被拦截
-            (r#"php -r "eval($_GET['x']);""#, true),
-            // 含 exec PHP 函数（执行外部命令）应被拦截
-            (r#"php -r "exec('rm -rf /tmp/test');""#, true),
-            // 真实裸 exec() 命令执行必须仍被拦截
-            (r#"php -r "$cmd='whoami'; exec($cmd);""#, true),
-            // 举一反三：危险词作为变量名下划线/文档分隔不应误杀
-            (r#"php -r "$exec = 'hello'; echo $exec;""#, false),
-            (r#"php -r "$eval = [1,2,3]; print_r($eval);""#, false),
-            (r#"php -r "$source = file_get_contents('a.php');""#, false),
-            (r#"php -r "@exec('ls'); echo 'ok';""#, true), // @ 抑制符不改变真 exec 命令执行
-            // 含 shell_exec 应被拦截
-            (r#"php -r "shell_exec('whoami');""#, true),
-            // system PHP 函数应被拦截
-            (r#"php -r "system('ls -la');""#, true),
-        ];
-        for (cmd, expect_danger) in test_cases {
-            let actual = is_dangerous_command(cmd);
-            let status = if actual == expect_danger {
-                "OK"
-            } else {
-                "MISMATCH"
-            };
-            eprintln!(
-                "{} expect={} actual={} | {}",
-                status,
-                expect_danger,
-                actual,
-                cmd.chars().take(100).collect::<String>()
-            );
-            assert_eq!(actual, expect_danger, "命令: {}", cmd);
-        }
-    }
-
-    // ── v1.0.224：move_file / copy_file 覆盖保护测试（M3 修复）──
-
-    /// v1.0.224：read_file offset 越界 → 成功返回明确的空结果（TC-8.7 语义）
-    #[tokio::test]
-    async fn test_read_file_offset_beyond_returns_empty_success() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("short.txt");
-        tokio::fs::write(&file_path, "line1\nline2").await.unwrap();
-
-        let registry = Arc::new(ToolRegistry::default());
-        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
-        let result = executor
-            .execute(
-                "read_file",
-                &serde_json::json!({"file_path": "short.txt", "offset": 1000, "limit": 10}),
-            )
-            .await
-            .unwrap();
-
-        assert!(
-            result.success,
-            "offset 越界应返回成功而非报错: {:?}",
-            result.error
-        );
-        let content = result.content.unwrap_or_default();
-        assert!(
-            content.contains("未产生输出") && content.contains("共 2 行"),
-            "应说明行范围未命中且给出总行数: {}",
-            content
-        );
-    }
-
-    // ── read_tool_result 测试（v1.0.405：注册补齐 + 行为契约）──
-
-    #[tokio::test]
-    async fn test_read_tool_result_pagination() {
-        // 全局保留存储跨测试共享：用唯一 ID 避免并行测试互相干扰
-        let id = "cn-rtr-test-pagination-001";
-        crate::tool_result_store::store_result(id, "abcdefghijklmnopqrstuvwxyz0123456789");
-        let registry = Arc::new(ToolRegistry::default());
-        let executor =
-            ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
-
-        // 默认 4000 字符/页：36 字符内容一页读完
-        let result = executor
-            .execute("read_tool_result", &serde_json::json!({"tool_call_id": id}))
-            .await
-            .unwrap();
-        let content = result.content.unwrap();
-        assert!(result.success);
-        assert!(
-            content.contains("abcdefghijklmnopqrstuvwxyz0123456789"),
-            "{}",
-            content
-        );
-
-        // 显式小页 size（200 下限）分页：第 1 页只含前 200 字符
-        let long_id = "cn-rtr-test-long-002";
-        crate::tool_result_store::store_result(long_id, &"x".repeat(500));
-        let page0 = executor
-            .execute(
-                "read_tool_result",
-                &serde_json::json!({"tool_call_id": long_id, "page": 0, "page_size": 200}),
-            )
-            .await
-            .unwrap();
-        let c0 = page0.content.unwrap();
-        assert!(c0.contains("页 0/3"), "{}", c0);
-        assert_eq!(
-            c0.chars().filter(|c| *c == 'x').count(),
-            200,
-            "第 0 页应恰好含 200 个 x: {}",
-            c0
-        );
-        let page1 = executor
-            .execute(
-                "read_tool_result",
-                &serde_json::json!({"tool_call_id": long_id, "page": 1, "page_size": 200}),
-            )
-            .await
-            .unwrap();
-        let c1 = page1.content.unwrap();
-        assert!(c1.contains("页 1/3"), "{}", c1);
-    }
-
-    #[tokio::test]
-    async fn test_read_tool_result_out_of_range_hints_valid_pages() {
-        let id = "cn-rtr-test-oob-003";
-        crate::tool_result_store::store_result(id, "12345");
-        let registry = Arc::new(ToolRegistry::default());
-        let executor =
-            ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
-
-        let result = executor
-            .execute(
-                "read_tool_result",
-                &serde_json::json!({"tool_call_id": id, "page": 99}),
-            )
-            .await
-            .unwrap();
-        let content = result.content.unwrap();
-        assert!(result.success, "越界应返回可纠正的成功提示而非失败");
-        assert!(content.contains("超出范围"), "{}", content);
-        assert!(content.contains("最大页码"), "{}", content);
-    }
-
-    #[tokio::test]
-    async fn test_read_tool_result_missing_id_lists_recovery_paths() {
-        let registry = Arc::new(ToolRegistry::default());
-        let executor =
-            ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
-
-        let result = executor
-            .execute(
-                "read_tool_result",
-                &serde_json::json!({"tool_call_id": "cn-rtr-definitely-absent-004"}),
-            )
-            .await;
-        // 未找到 → Ok(失败结果)：success=false，文案在 error 字段
-        let Ok(r) = result else {
-            panic!(
-                "未找到保留结果应返回 Ok 的失败结果（可纠正），而非 Err: {:?}",
-                result
-            );
-        };
-        assert!(!r.success);
-        let failure = r.error.unwrap_or_default();
-        // 未找到 → 失败结果，且给出**符合事实**的恢复建议（而非无依据的猜测三连）。
-        //
-        // v1.0.457：该 id 从未存在（不是被清理），因此文案必须点明「id 取错了」，
-        // 并特别提醒批次 UUID 不是可读键；旧断言检查的是「常见原因」猜测文案，已废弃。
-        // v1.0.457：该 id 从未存在过，正确的引导不是「重定向/分段读取」（那是
-        // ClearedAfterStore 分支的建议），而是「id 取错了、别编造」。
-        assert!(
-            failure.contains("从未") && failure.contains("批次"),
-            "从未存在过的 id 应明确告知「id 本身取错」+ 批次 UUID 不是键. 实际: {}",
-            failure
-        );
-        // 重定向/分段读取的恢复路径属于「曾存在但已失效」分支，
-        // 由 `read_tool_result_missing_message_covers_both_branches` 覆盖。
-    }
-
-    /// 批次相关用例串行化：锁本体在 tool_result_store（同一测试二进制内
-    /// 两个模块的批次用例必须共用，否则 clear_batches() 会互清）。
-    pub(super) fn batch_test_lock() -> std::sync::MutexGuard<'static, ()> {
-        crate::tool_result_store::test_batch_lock()
-    }
-
-    /// v1.0.462：运行中批次用批次 UUID 查询必须是**成功**调用，
-    /// 返回 k/N 进度 + 已完成子代理的取回 id（根治等待期 id 幻觉）。
-    // batch_test_lock() 是**故意**持锁跨越 await：锁的用途就是批次用例全测试期
-    // 串行化（两个模块的用例共用同一 store，clear_batches() 会互清）。
-    // tokio::test 是单线程 current_thread 运行时，await 期间不会并发获取该锁，
-    // 无死锁风险，故豁免 clippy::await_holding_lock。
-    #[allow(clippy::await_holding_lock)]
-    #[tokio::test]
-    async fn test_read_tool_result_running_batch_returns_progress() {
-        let _g = batch_test_lock();
-        use crate::tool_result_store as store;
-        store::clear_batches();
-        store::register_batch(
-            "cn-batch-running-001",
-            "cn-batch-call-001",
-            vec![
-                store::BatchChild {
-                    id: "cn-child-a".to_string(),
-                    name: "explore-1".to_string(),
-                    description: "任务A".to_string(),
-                },
-                store::BatchChild {
-                    id: "cn-child-b".to_string(),
-                    name: "explore-2".to_string(),
-                    description: "任务B".to_string(),
-                },
-            ],
-        );
-        store::mark_batch_child_done("cn-batch-call-001", "cn-child-a", true);
-
-        let registry = Arc::new(ToolRegistry::default());
-        let executor =
-            ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
-
-        // ① 批次 UUID → 进度
-        let r = executor
-            .execute(
-                "read_tool_result",
-                &serde_json::json!({"tool_call_id": "cn-batch-running-001"}),
-            )
-            .await
-            .unwrap();
-        assert!(r.success, "运行中批次查询应返回成功进度: {:?}", r.error);
-        let c = r.content.unwrap();
-        assert!(c.contains("已完成 1/2"), "{}", c);
-        assert!(c.contains("cn-child-a"), "已完成子代理必须给出取回 id: {}", c);
-
-        // ② 字面量工具名 → 自动引导到最近批次（会话实证的猜法之一）
-        let r = executor
-            .execute(
-                "read_tool_result",
-                &serde_json::json!({"tool_call_id": "run_subagents_parallel"}),
-            )
-            .await
-            .unwrap();
-        assert!(r.success, "字面量工具名应解析到最近批次: {:?}", r.error);
-        assert!(r.content.unwrap().contains("已完成 1/2"));
-
-        // ③ 自造 id（explore-2）仍失败，但报错后必须附运行中批次进度作为引导
-        let r = executor
-            .execute(
-                "read_tool_result",
-                &serde_json::json!({"tool_call_id": "explore-2"}),
-            )
-            .await
-            .unwrap();
-        assert!(!r.success);
-        assert!(
-            r.error.unwrap().contains("批次进度"),
-            "自造 id 的报错后必须附合法通道（运行批次进度）"
-        );
-
-        store::clear_batches();
-    }
-
-    /// v1.0.462：完成后的批次用批次 UUID 查询 → 分页返回聚合结果。
-    // 同上：测试期串行化锁，故意持锁跨 await（单线程 tokio::test，无死锁风险）。
-    #[allow(clippy::await_holding_lock)]
-    #[tokio::test]
-    async fn test_read_tool_result_completed_batch_returns_aggregate() {
-        let _g = batch_test_lock();
-        use crate::tool_result_store as store;
-        store::clear_batches();
-        store::register_batch(
-            "cn-batch-done-002",
-            "cn-batch-call-002",
-            vec![store::BatchChild {
-                id: "cn-child-c".to_string(),
+/// v1.0.462：运行中批次用批次 UUID 查询必须是**成功**调用，
+/// 返回 k/N 进度 + 已完成子代理的取回 id（根治等待期 id 幻觉）。
+// batch_test_lock() 是**故意**持锁跨越 await：锁的用途就是批次用例全测试期
+// 串行化（两个模块的用例共用同一 store，clear_batches() 会互清）。
+// tokio::test 是单线程 current_thread 运行时，await 期间不会并发获取该锁，
+// 无死锁风险，故豁免 clippy::await_holding_lock。
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn test_read_tool_result_running_batch_returns_progress() {
+    let _g = batch_test_lock();
+    use crate::tool_result_store as store;
+    store::clear_batches();
+    store::register_batch(
+        "cn-batch-running-001",
+        "cn-batch-call-001",
+        vec![
+            store::BatchChild {
+                id: "cn-child-a".to_string(),
                 name: "explore-1".to_string(),
-                description: "任务C".to_string(),
-            }],
-        );
-        store::complete_batch("cn-batch-call-002", true, "聚合结论XYZ");
+                description: "任务A".to_string(),
+            },
+            store::BatchChild {
+                id: "cn-child-b".to_string(),
+                name: "explore-2".to_string(),
+                description: "任务B".to_string(),
+            },
+        ],
+    );
+    store::mark_batch_child_done("cn-batch-call-001", "cn-child-a", true);
 
-        let registry = Arc::new(ToolRegistry::default());
-        let executor =
-            ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
 
-        let r = executor
-            .execute(
-                "read_tool_result",
-                &serde_json::json!({"tool_call_id": "cn-batch-done-002"}),
-            )
-            .await
-            .unwrap();
-        assert!(r.success, "完成批次应返回聚合结果: {:?}", r.error);
-        assert!(r.content.unwrap().contains("聚合结论XYZ"));
+    // ① 批次 UUID → 进度
+    let r = executor
+        .execute(
+            "read_tool_result",
+            &serde_json::json!({"tool_call_id": "cn-batch-running-001"}),
+        )
+        .await
+        .unwrap();
+    assert!(r.success, "运行中批次查询应返回成功进度: {:?}", r.error);
+    let c = r.content.unwrap();
+    assert!(c.contains("已完成 1/2"), "{}", c);
+    assert!(
+        c.contains("cn-child-a"),
+        "已完成子代理必须给出取回 id: {}",
+        c
+    );
 
-        store::clear_batches();
-    }
+    // ② 字面量工具名 → 自动引导到最近批次（会话实证的猜法之一）
+    let r = executor
+        .execute(
+            "read_tool_result",
+            &serde_json::json!({"tool_call_id": "run_subagents_parallel"}),
+        )
+        .await
+        .unwrap();
+    assert!(r.success, "字面量工具名应解析到最近批次: {:?}", r.error);
+    assert!(r.content.unwrap().contains("已完成 1/2"));
 
-    /// 回归（2026-10-08 会话实证）：`read_tool_result` 必须接受 `id` 别名。
-    ///
-    /// 子代理的单条结论以**自身 UUID** 为键落盘（`store_result(&id, ..)`），
-    /// 父代理收到的取回提示写的是「按 id="<uuid>" 取回」。但本工具参数名是
-    /// `tool_call_id`，schema 又强制 `additionalProperties:false` —— 模型照提示传
-    /// `id` 会被参数校验直接拒掉。实测模型连发 4 次 `{"id": "<uuid>"}` 全部失败
-    /// （"tool_call_id is a required property"），「子代理结论完成即落盘可随时取回」
-    /// 这条等效回流链路完全走不通。
-    ///
-    /// 本测试锁定：① `id` 能取回；② `tool_call_id` 仍能用（向后兼容）；
-    /// ③ 二者都不给时给出可读错误（而非 panic 或 schema 硬拒）。
-    #[tokio::test]
-    async fn test_read_tool_result_accepts_id_alias() {
-        let registry = Arc::new(ToolRegistry::default());
-        let executor =
-            ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
+    // ③ 自造 id（explore-2）仍失败，但报错后必须附运行中批次进度作为引导
+    let r = executor
+        .execute(
+            "read_tool_result",
+            &serde_json::json!({"tool_call_id": "explore-2"}),
+        )
+        .await
+        .unwrap();
+    assert!(!r.success);
+    assert!(
+        r.error.unwrap().contains("批次进度"),
+        "自造 id 的报错后必须附合法通道（运行批次进度）"
+    );
 
-        // 用 UUID 形状的键存一条结果，模拟子代理结论落盘
-        let uuid_like = "3f2a1b4c-5d6e-7f80-9a1b-2c3d4e5f6071";
-        crate::tool_result_store::store_result(uuid_like, "SUBAGENT-FULL-CONCLUSION-MARKER");
+    store::clear_batches();
+}
 
-        // ① 关键回归：只给 `id`（复现会话里失败 4 次的调用形态）必须成功
-        let via_id = executor
-            .execute("read_tool_result", &serde_json::json!({"id": uuid_like}))
-            .await
-            .unwrap();
-        assert!(via_id.success, "按 id 取回应成功: {:?}", via_id.error);
-        assert!(
-            via_id
-                .content
-                .unwrap_or_default()
-                .contains("SUBAGENT-FULL-CONCLUSION-MARKER"),
-            "按 id 别名应能取回完整结论"
-        );
+/// v1.0.462：完成后的批次用批次 UUID 查询 → 分页返回聚合结果。
+// 同上：测试期串行化锁，故意持锁跨 await（单线程 tokio::test，无死锁风险）。
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn test_read_tool_result_completed_batch_returns_aggregate() {
+    let _g = batch_test_lock();
+    use crate::tool_result_store as store;
+    store::clear_batches();
+    store::register_batch(
+        "cn-batch-done-002",
+        "cn-batch-call-002",
+        vec![store::BatchChild {
+            id: "cn-child-c".to_string(),
+            name: "explore-1".to_string(),
+            description: "任务C".to_string(),
+        }],
+    );
+    store::complete_batch("cn-batch-call-002", true, "聚合结论XYZ");
 
-        // ② 向后兼容：`tool_call_id` 仍然可用
-        let via_tcid = executor
-            .execute(
-                "read_tool_result",
-                &serde_json::json!({"tool_call_id": uuid_like}),
-            )
-            .await
-            .unwrap();
-        assert!(via_tcid.success, "按 tool_call_id 取回仍应成功");
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
 
-        // ③ 两者都不给 → 可读失败（而非 schema 硬拒/panic）
-        let neither = executor
-            .execute("read_tool_result", &serde_json::json!({}))
-            .await;
-        match neither {
-            Ok(r) => {
-                assert!(!r.success, "缺参数应返回失败结果");
-                let msg = r.error.unwrap_or_default();
-                assert!(
-                    msg.contains("tool_call_id") && msg.contains("id"),
-                    "错误应同时点明 tool_call_id 与别名 id: {}",
-                    msg
-                );
-            }
-            Err(e) => panic!("缺参数应返回可读的 Ok(失败结果)，而非 Err: {:?}", e),
+    let r = executor
+        .execute(
+            "read_tool_result",
+            &serde_json::json!({"tool_call_id": "cn-batch-done-002"}),
+        )
+        .await
+        .unwrap();
+    assert!(r.success, "完成批次应返回聚合结果: {:?}", r.error);
+    assert!(r.content.unwrap().contains("聚合结论XYZ"));
+
+    store::clear_batches();
+}
+
+/// 回归（2026-10-08 会话实证）：`read_tool_result` 必须接受 `id` 别名。
+///
+/// 子代理的单条结论以**自身 UUID** 为键落盘（`store_result(&id, ..)`），
+/// 父代理收到的取回提示写的是「按 id="<uuid>" 取回」。但本工具参数名是
+/// `tool_call_id`，schema 又强制 `additionalProperties:false` —— 模型照提示传
+/// `id` 会被参数校验直接拒掉。实测模型连发 4 次 `{"id": "<uuid>"}` 全部失败
+/// （"tool_call_id is a required property"），「子代理结论完成即落盘可随时取回」
+/// 这条等效回流链路完全走不通。
+///
+/// 本测试锁定：① `id` 能取回；② `tool_call_id` 仍能用（向后兼容）；
+/// ③ 二者都不给时给出可读错误（而非 panic 或 schema 硬拒）。
+#[tokio::test]
+async fn test_read_tool_result_accepts_id_alias() {
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
+
+    // 用 UUID 形状的键存一条结果，模拟子代理结论落盘
+    let uuid_like = "3f2a1b4c-5d6e-7f80-9a1b-2c3d4e5f6071";
+    crate::tool_result_store::store_result(uuid_like, "SUBAGENT-FULL-CONCLUSION-MARKER");
+
+    // ① 关键回归：只给 `id`（复现会话里失败 4 次的调用形态）必须成功
+    let via_id = executor
+        .execute("read_tool_result", &serde_json::json!({"id": uuid_like}))
+        .await
+        .unwrap();
+    assert!(via_id.success, "按 id 取回应成功: {:?}", via_id.error);
+    assert!(
+        via_id
+            .content
+            .unwrap_or_default()
+            .contains("SUBAGENT-FULL-CONCLUSION-MARKER"),
+        "按 id 别名应能取回完整结论"
+    );
+
+    // ② 向后兼容：`tool_call_id` 仍然可用
+    let via_tcid = executor
+        .execute(
+            "read_tool_result",
+            &serde_json::json!({"tool_call_id": uuid_like}),
+        )
+        .await
+        .unwrap();
+    assert!(via_tcid.success, "按 tool_call_id 取回仍应成功");
+
+    // ③ 两者都不给 → 可读失败（而非 schema 硬拒/panic）
+    let neither = executor
+        .execute("read_tool_result", &serde_json::json!({}))
+        .await;
+    match neither {
+        Ok(r) => {
+            assert!(!r.success, "缺参数应返回失败结果");
+            let msg = r.error.unwrap_or_default();
+            assert!(
+                msg.contains("tool_call_id") && msg.contains("id"),
+                "错误应同时点明 tool_call_id 与别名 id: {}",
+                msg
+            );
         }
+        Err(e) => panic!("缺参数应返回可读的 Ok(失败结果)，而非 Err: {:?}", e),
     }
+}
 
 /// 回归 C：offset 超出文件末尾时，不得谎报规模、也不得谎称「空文件」
 ///
@@ -1556,802 +1553,822 @@ async fn offset_beyond_eof_does_not_lie() {
     );
 }
 
-    // =========================================================================
-    // v1.0.430：result_cache 输入缓存命中专项测试
-    //
-    // 此前 `result_cache` **零测试覆盖** —— 没有接口能观测它，
-    // 缺陷「缓存命中绕过输出封顶」正是因此长期存在。
-    // =========================================================================
+// =========================================================================
+// v1.0.430：result_cache 输入缓存命中专项测试
+//
+// 此前 `result_cache` **零测试覆盖** —— 没有接口能观测它，
+// 缺陷「缓存命中绕过输出封顶」正是因此长期存在。
+// =========================================================================
 
-    /// 缓存键必须对**键序不敏感** —— 这是守门测试，防止将来回归
-    ///
-    /// # 【重要】这条测试当前**测不出差异**，它防的是未来的回归
-    ///
-    /// 我曾断言这里有缺陷：`args.to_string()` 不做键序归一化，
-    /// 语义相同的参数会算出不同哈希 → 缓存漏命中。
-    ///
-    /// **实测后确认该推断是错的**：本项目未启用 serde_json 的 `preserve_order`，
-    /// `serde_json::Map` 就是 `BTreeMap`（键自动排序），
-    /// `to_string()` 输出的键序**本来就规范**。
-    ///
-    /// 所以这条测试的作用变成：一旦有人给 serde_json 打开 `preserve_order`
-    /// （它会把 `Map` 换成 `IndexMap`、保留插入顺序），本测试立刻变红，
-    /// 提示"缓存键需要显式归一化了"。那时候它才真正开始起作用。
-    ///
-    /// 留着它的成本极低（一条 assert），而它拦住的是一种
-    /// **无任何报错、只表现为"缓存好像不太命中"**的退化。
-    #[test]
-    fn cache_key_is_order_insensitive() {
-        let a = serde_json::json!({"file_path": "x.txt", "offset": 10});
-        let b = serde_json::json!({"offset": 10, "file_path": "x.txt"});
-        assert_eq!(
-            args_hash(&a),
-            args_hash(&b),
-            "键序不同的等价参数必须得到相同哈希；\
+/// 缓存键必须对**键序不敏感** —— 这是守门测试，防止将来回归
+///
+/// # 【重要】这条测试当前**测不出差异**，它防的是未来的回归
+///
+/// 我曾断言这里有缺陷：`args.to_string()` 不做键序归一化，
+/// 语义相同的参数会算出不同哈希 → 缓存漏命中。
+///
+/// **实测后确认该推断是错的**：本项目未启用 serde_json 的 `preserve_order`，
+/// `serde_json::Map` 就是 `BTreeMap`（键自动排序），
+/// `to_string()` 输出的键序**本来就规范**。
+///
+/// 所以这条测试的作用变成：一旦有人给 serde_json 打开 `preserve_order`
+/// （它会把 `Map` 换成 `IndexMap`、保留插入顺序），本测试立刻变红，
+/// 提示"缓存键需要显式归一化了"。那时候它才真正开始起作用。
+///
+/// 留着它的成本极低（一条 assert），而它拦住的是一种
+/// **无任何报错、只表现为"缓存好像不太命中"**的退化。
+#[test]
+fn cache_key_is_order_insensitive() {
+    let a = serde_json::json!({"file_path": "x.txt", "offset": 10});
+    let b = serde_json::json!({"offset": 10, "file_path": "x.txt"});
+    assert_eq!(
+        args_hash(&a),
+        args_hash(&b),
+        "键序不同的等价参数必须得到相同哈希；\
              若此测试失败，说明 serde_json 被启用了 preserve_order，\
              缓存键需要显式归一化"
-        );
+    );
 
-        // 嵌套对象同理
-        let c = serde_json::json!({"opts": {"b": 2, "a": 1}, "n": 1});
-        let d = serde_json::json!({"n": 1, "opts": {"a": 1, "b": 2}});
-        assert_eq!(args_hash(&c), args_hash(&d), "嵌套对象键序也应归一化");
+    // 嵌套对象同理
+    let c = serde_json::json!({"opts": {"b": 2, "a": 1}, "n": 1});
+    let d = serde_json::json!({"n": 1, "opts": {"a": 1, "b": 2}});
+    assert_eq!(args_hash(&c), args_hash(&d), "嵌套对象键序也应归一化");
 
-        // 但**值不同**必须不同（不能把不同请求算成同一个）
-        let e = serde_json::json!({"file_path": "y.txt", "offset": 10});
-        assert_ne!(args_hash(&a), args_hash(&e), "值不同必须算出不同哈希");
-    }
+    // 但**值不同**必须不同（不能把不同请求算成同一个）
+    let e = serde_json::json!({"file_path": "y.txt", "offset": 10});
+    assert_ne!(args_hash(&a), args_hash(&e), "值不同必须算出不同哈希");
+}
 
-    /// 数组顺序**有语义**，不能排序
-    ///
-    /// 若把数组也排序，`["a","b"]` 与 `["b","a"]` 会算成同一个键 ——
-    /// 对 `pattern`/`glob` 这类参数就是彻底的错误命中。
-    #[test]
-    fn cache_key_preserves_array_order() {
-        let a = serde_json::json!({"pattern": ["a", "b"]});
-        let b = serde_json::json!({"pattern": ["b", "a"]});
-        assert_ne!(
-            args_hash(&a),
-            args_hash(&b),
-            "数组顺序有语义，归一化不得排序数组"
-        );
-    }
+/// 数组顺序**有语义**，不能排序
+///
+/// 若把数组也排序，`["a","b"]` 与 `["b","a"]` 会算成同一个键 ——
+/// 对 `pattern`/`glob` 这类参数就是彻底的错误命中。
+#[test]
+fn cache_key_preserves_array_order() {
+    let a = serde_json::json!({"pattern": ["a", "b"]});
+    let b = serde_json::json!({"pattern": ["b", "a"]});
+    assert_ne!(
+        args_hash(&a),
+        args_hash(&b),
+        "数组顺序有语义，归一化不得排序数组"
+    );
+}
 
-    /// 只读工具重复调用应命中缓存
-    #[tokio::test]
-    async fn cache_hits_on_repeated_read_only_call() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), "content-a\n").unwrap();
-        let ex = ToolExecutor::new(
-            std::sync::Arc::new(ToolRegistry::default()),
-            test_context(dir.path()),
-        );
-        let args = serde_json::json!({"file_path": "a.txt"});
+/// 只读工具重复调用应命中缓存
+#[tokio::test]
+async fn cache_hits_on_repeated_read_only_call() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "content-a\n").unwrap();
+    let ex = ToolExecutor::new(
+        std::sync::Arc::new(ToolRegistry::default()),
+        test_context(dir.path()),
+    );
+    let args = serde_json::json!({"file_path": "a.txt"});
 
-        assert_eq!(ex.result_cache_len(), 0, "初始应为空");
-        let r1 = ex.execute("read_file", &args).await.unwrap();
-        assert!(r1.success);
-        assert_eq!(ex.result_cache_len(), 1, "成功后应写入缓存");
-        assert!(
-            ex.result_cache_contains("read_file", &args),
-            "写入后应能查到"
-        );
+    assert_eq!(ex.result_cache_len(), 0, "初始应为空");
+    let r1 = ex.execute("read_file", &args).await.unwrap();
+    assert!(r1.success);
+    assert_eq!(ex.result_cache_len(), 1, "成功后应写入缓存");
+    assert!(
+        ex.result_cache_contains("read_file", &args),
+        "写入后应能查到"
+    );
 
-        // 第二次：命中 → duration 为 0，且不重新读文件
-        let r2 = ex.execute("read_file", &args).await.unwrap();
-        assert!(r2.success);
-        assert_eq!(
-            r2.duration_ms, 0,
-            "缓存命中时 duration 应为 0（未执行真实读取）"
-        );
-        assert_eq!(
-            r1.content.as_deref(),
-            r2.content.as_deref(),
-            "命中结果必须与首次一致"
-        );
-    }
+    // 第二次：命中 → duration 为 0，且不重新读文件
+    let r2 = ex.execute("read_file", &args).await.unwrap();
+    assert!(r2.success);
+    assert_eq!(
+        r2.duration_ms, 0,
+        "缓存命中时 duration 应为 0（未执行真实读取）"
+    );
+    assert_eq!(
+        r1.content.as_deref(),
+        r2.content.as_deref(),
+        "命中结果必须与首次一致"
+    );
+}
 
-    /// 语义相同的调用（仅键序不同）应命中缓存
-    ///
-    /// 注意：只有**完全等价**的参数才该命中。多加一个
-    /// `with_hashes: false` 就是另一个请求，命中与否都不算缺陷。
-    #[tokio::test]
-    async fn cache_hits_despite_different_key_order() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), "x\n").unwrap();
-        let ex = ToolExecutor::new(
-            std::sync::Arc::new(ToolRegistry::default()),
-            test_context(dir.path()),
-        );
+/// 语义相同的调用（仅键序不同）应命中缓存
+///
+/// 注意：只有**完全等价**的参数才该命中。多加一个
+/// `with_hashes: false` 就是另一个请求，命中与否都不算缺陷。
+#[tokio::test]
+async fn cache_hits_despite_different_key_order() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "x\n").unwrap();
+    let ex = ToolExecutor::new(
+        std::sync::Arc::new(ToolRegistry::default()),
+        test_context(dir.path()),
+    );
 
-        let _ = ex
-            .execute(
-                "read_file",
-                &serde_json::json!({"file_path": "a.txt", "offset": 0}),
-            )
-            .await
-            .unwrap();
-
-        // 键序颠倒，值完全相同 → 必须命中
-        let r = ex
-            .execute(
-                "read_file",
-                &serde_json::json!({"offset": 0, "file_path": "a.txt"}),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            r.duration_ms, 0,
-            "仅键序不同的等价调用必须命中缓存（duration=0 表示未执行真实读取）"
-        );
-    }
-
-    /// 文件被外部修改后必须失效（mtime 进键）
-    #[tokio::test]
-    async fn cache_invalidates_when_file_modified() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("a.txt");
-        std::fs::write(&p, "v1\n").unwrap();
-        let ex = ToolExecutor::new(
-            std::sync::Arc::new(ToolRegistry::default()),
-            test_context(dir.path()),
-        );
-        let args = serde_json::json!({"file_path": "a.txt"});
-
-        let r1 = ex.execute("read_file", &args).await.unwrap();
-        assert!(r1.content.as_deref().unwrap().contains("v1"));
-
-        // 改内容 + 确保 mtime 变化（写操作会清缓存，这里直接改文件验证 mtime 键）
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(&p, "v2-CHANGED\n").unwrap();
-
-        let r2 = ex.execute("read_file", &args).await.unwrap();
-        assert!(
-            r2.content.as_deref().unwrap().contains("v2-CHANGED"),
-            "文件改动后必须读到新内容（mtime 应使缓存失效），实际: {}",
-            r2.content.as_deref().unwrap_or("")
-        );
-    }
-
-    /// 写工具**不得**进缓存
-    #[tokio::test]
-    async fn write_tools_are_never_cached() {
-        let dir = tempfile::tempdir().unwrap();
-        let ex = ToolExecutor::new(
-            std::sync::Arc::new(ToolRegistry::default()),
-            test_context(dir.path()),
-        );
-        assert!(
-            !ToolExecutor::is_cacheable_read_only("write_file"),
-            "write_file 绝不可缓存"
-        );
-        assert!(
-            !ToolExecutor::is_cacheable_read_only("edit_file"),
-            "edit_file 绝不可缓存"
-        );
-        assert!(
-            !ToolExecutor::is_cacheable_read_only("run_command"),
-            "run_command 有副作用，绝不可缓存"
-        );
-        assert!(
-            !ToolExecutor::is_cacheable_read_only("script"),
-            "script 可产生副作用，绝不可缓存"
-        );
-        assert_eq!(ex.result_cache_len(), 0, "初始应为空");
-    }
-
-    /// 缓存命中与未命中路径的输出必须**完全一致**（封顶口径统一）
-    ///
-    /// # 这条在防什么
-    ///
-    /// 原顺序是「先写缓存、后 `cap_tool_output`」，而命中时直接 `return`
-    /// **跳过封顶** —— 于是同一份超 512KB 的输出：第一次被封顶，
-    /// 第二次（命中）却原样返回。**大输出可以靠缓存绕过封顶**。
-    ///
-    /// 改为「先封顶、再写缓存」后，两条路径口径一致。
-    #[tokio::test]
-    async fn cache_hit_and_miss_yield_identical_capped_output() {
-        let dir = tempfile::tempdir().unwrap();
-        // 【关键】造一个「单行就超过 512KB」的文件：
-        // 512KB 的封顶（`cap_tool_output`）必须在**一行**内触发，
-        // 否则 read_file 自己的分页（2000 行 / 256KB）会先截断，
-        // 根本走不到封顶逻辑，测的就不是同一件事了。
-        let big = "X".repeat(600 * 1024);
-        std::fs::write(dir.path().join("big.txt"), &big).unwrap();
-        let ex = ToolExecutor::new(
-            std::sync::Arc::new(ToolRegistry::default()),
-            test_context(dir.path()),
-        );
-        let args = serde_json::json!({"file_path": "big.txt"});
-
-        let r1 = ex.execute("read_file", &args).await.unwrap();
-        assert!(r1.success);
-        let c1 = r1.content.unwrap_or_default();
-        // 至少要确认「两次结果完全一致」这一核心性质；
-        // 封顶提示文案是否存在取决于 read_file 的分页与封顶谁先触发
-        let r2 = ex.execute("read_file", &args).await.unwrap();
-        assert_eq!(r2.duration_ms, 0, "第二次应命中缓存");
-        let c2 = r2.content.unwrap_or_default();
-        assert_eq!(
-            c1, c2,
-            "命中与未命中的输出必须逐字节一致（否则说明命中绕过了封顶/分页）"
-        );
-    }
-
-    /// LRU 淘汰：超出容量时淘汰最久未访问者
-    #[tokio::test]
-    async fn cache_evicts_least_recently_used() {
-        let dir = tempfile::tempdir().unwrap();
-        let ex = ToolExecutor::new(
-            std::sync::Arc::new(ToolRegistry::default()),
-            test_context(dir.path()),
-        );
-        // 写满容量（默认 64）
-        for i in 0..64 {
-            std::fs::write(dir.path().join(format!("f{}.txt", i)), format!("v{}\n", i)).unwrap();
-            let _ = ex
-                .execute("read_file", &serde_json::json!({"file_path": format!("f{}.txt", i)}))
-                .await
-                .unwrap();
-        }
-        assert_eq!(ex.result_cache_len(), 64, "应恰好填满容量");
-
-        // 触碰第 0 个，让它成为「最近使用」
-        let _ = ex
-            .execute("read_file", &serde_json::json!({"file_path": "f0.txt"}))
-            .await
-            .unwrap();
-
-        // 再加一个 → 应淘汰「最久未访问的」而不是 f0
-        std::fs::write(dir.path().join("new.txt"), "new\n").unwrap();
-        let _ = ex
-            .execute("read_file", &serde_json::json!({"file_path": "new.txt"}))
-            .await
-            .unwrap();
-
-        assert_eq!(ex.result_cache_len(), 64, "淘汰后容量应保持不变");
-        assert!(
-            ex.result_cache_contains("read_file", &serde_json::json!({"file_path": "f0.txt"})),
-            "最近使用过的 f0 不应被淘汰"
-        );
-        assert!(
-            !ex.result_cache_contains("read_file", &serde_json::json!({"file_path": "f1.txt"})),
-            "最久未访问的 f1 应被淘汰"
-        );
-    }
-
-    /// 写操作会清空整个缓存
-    #[tokio::test]
-    async fn write_operation_clears_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let ex = ToolExecutor::new(
-            std::sync::Arc::new(ToolRegistry::default()),
-            test_context(dir.path()),
-        );
-        std::fs::write(dir.path().join("a.txt"), "x\n").unwrap();
-        let _ = ex
-            .execute("read_file", &serde_json::json!({"file_path": "a.txt"}))
-            .await
-            .unwrap();
-        assert!(ex.result_cache_len() > 0, "应有缓存");
-
-        // 任意写工具都应清空
-        let _ = ex
-            .execute(
-                "write_file",
-                &serde_json::json!({"file_path": "b.txt", "content": "y"}),
-            )
-            .await;
-        assert_eq!(
-            ex.result_cache_len(),
-            0,
-            "写操作后缓存应被清空（否则会读到陈旧内容）"
-        );
-    }
-
-    /// 额度模式隔离：脚本侧与模型侧不得互相命中
-    ///
-    /// 这是 v1.0.428 加 `@s` 后缀的初衷 —— 两侧额度不同，
-    /// 共用缓存会让脚本拿到模型那份小结果，双额度静默失效。
-    #[tokio::test]
-    async fn cache_is_scoped_by_quota_mode() {
-        let dir = tempfile::tempdir().unwrap();
-        let filler = "y".repeat(96);
-        let mut body = String::new();
-        for i in 0..100_000u64 {
-            body.push_str(&format!("l{} {}\n", i, filler));
-        }
-        std::fs::write(dir.path().join("big.txt"), &body).unwrap();
-
-        let ex = ToolExecutor::new(
-            std::sync::Arc::new(ToolRegistry::default()),
-            test_context(dir.path()),
-        );
-        let args = serde_json::json!({"file_path": "big.txt"});
-
-        // 先模型侧
-        let m = ex.execute("read_file", &args).await.unwrap();
-        let mlen = m.content.as_deref().unwrap_or_default().len();
-        assert!(ex.result_cache_contains("read_file", &args), "模型侧应已缓存");
-
-        // 脚本侧：必须**不命中**模型那份，且内容更长
-        let s = ex.execute_for_script("read_file", &args).await.unwrap();
-        let slen = s.content.as_deref().unwrap_or_default().len();
-        assert!(
-            slen > mlen,
-            "脚本侧不得命中模型侧缓存（额度不同），model={} script={}",
-            mlen,
-            slen
-        );
-    }
-
-    /// 失败结果不得进缓存（否则一次偶发失败会被长期重放）
-    #[tokio::test]
-    async fn failed_results_are_not_cached() {
-        let dir = tempfile::tempdir().unwrap();
-        let ex = ToolExecutor::new(
-            std::sync::Arc::new(ToolRegistry::default()),
-            test_context(dir.path()),
-        );
-        // 文件不存在 → 失败
-        let r = ex
-            .execute("read_file", &serde_json::json!({"file_path": "nonexistent.txt"}))
-            .await;
-        assert!(r.is_err() || !r.unwrap().success, "应失败");
-        assert_eq!(
-            ex.result_cache_len(),
-            0,
-            "失败结果不得写入缓存（否则偶发失败会被反复重放）"
-        );
-    }
-
-    /// 并发读不同文件不得产生数据竞争或缓存错乱
-    ///
-    /// 【注意】必须用**不同文件**：相同参数并发 3 次会撞上 Doom Loop 检测
-    /// （同参重复 3 次即拦截），那是设计内行为，不是本测试要测的东西。
-    #[tokio::test(flavor = "multi_thread")]
-    async fn concurrent_reads_are_safe() {
-        let dir = tempfile::tempdir().unwrap();
-        for i in 0..8 {
-            std::fs::write(dir.path().join(format!("f{}.txt", i)), format!("v{}\n", i)).unwrap();
-        }
-        let ex = std::sync::Arc::new(ToolExecutor::new(
-            std::sync::Arc::new(ToolRegistry::default()),
-            test_context(dir.path()),
-        ));
-
-        let mut handles = Vec::new();
-        for i in 0..8 {
-            let e = ex.clone();
-            handles.push(tokio::spawn(async move {
-                let args = serde_json::json!({"file_path": format!("f{}.txt", i)});
-                (i, e.execute("read_file", &args).await)
-            }));
-        }
-        for h in handles {
-            let (i, r) = h.await.unwrap();
-            let r = r.unwrap();
-            assert!(r.success, "并发下所有调用都应成功");
-            let c = r.content.unwrap_or_default();
-            assert!(
-                c.contains(&format!("v{}", i)),
-                "并发下每个任务必须拿到**自己**那份内容（不得串），任务 {} 实际: {}",
-                i,
-                &c[..c.len().min(120)]
-            );
-        }
-        assert!(ex.result_cache_len() >= 1, "并发后应有缓存");
-    }
-
-    /// 只读 MCP 工具**不得**清空既有缓存
-    ///
-    /// # 这条在防什么
-    ///
-    /// 原判定是 `if is_mcp_tool || is_write_operation(...) { clear_result_cache() }`
-    /// —— **任何** MCP 工具执行前都清空整个缓存，包括只读的
-    /// `builtin_memory` / `builtin_sqlite` / `builtin_github`。
-    ///
-    /// 后果：模型每次调一次只读 memory 工具，之前所有 `read_file` /
-    /// `search_files` 的缓存条目全部作废。这些工具**没有文件副作用**，
-    /// 清缓存纯属自伤 —— 缓存命中率被无谓拉低。
-    ///
-    /// 【测试手法】不依赖真实 MCP server（那需要网络与配置），
-    /// 而是验证**判定所依赖的分类函数**：只读服务器集合必须与
-    /// 「无副作用」判定一致，且这三个名字都在集合内。
-    #[test]
-    fn readonly_mcp_servers_are_classified_as_side_effect_free() {
-        // executor 里的只读服务器名单（与 is_mcp_readonly_cacheable 一致）
-        const READONLY_MCP_SERVERS: [&str; 3] =
-            ["builtin_memory", "builtin_sqlite", "builtin_github"];
-
-        for server in READONLY_MCP_SERVERS {
-            let is_readonly = matches!(
-                server,
-                "builtin_memory" | "builtin_sqlite" | "builtin_github"
-            );
-            assert!(
-                is_readonly,
-                "{} 应被归类为只读 MCP 服务器（有外部副作用的才该清缓存）",
-                server
-            );
-        }
-
-        // 自定义服务器不在名单内 → 仍须清缓存
-        for custom in ["playwright", "my_postgres", "filesystem"] {
-            let is_readonly = matches!(
-                custom,
-                "builtin_memory" | "builtin_sqlite" | "builtin_github"
-            );
-            assert!(
-                !is_readonly,
-                "{} 是自定义服务器，可能有外部副作用，必须继续清缓存",
-                custom
-            );
-        }
-    }
-
-    /// 白名单只含已注册工具（防止白名单与实际注册漂移）
-    #[test]
-    fn cacheable_whitelist_matches_registered_tools() {
-        // `ToolRegistry::default()` 可能已注册了内置工具，故用 contains 探测，
-        // 不重复调用 register_builtin_tools（那会 NameConflict）
-        let registry = ToolRegistry::default();
-        let already = registry.contains("read_file");
-        if !already {
-            registry.register_builtin_tools().unwrap();
-        }
-        for name in ["read_file", "list_directory", "search_files", "read_tool_result"] {
-            assert!(
-                ToolExecutor::is_cacheable_read_only(name),
-                "{} 应在可缓存白名单中",
-                name
-            );
-            assert!(
-                registry.get(name).is_some(),
-                "{} 在白名单里但未注册 —— 白名单与实际注册漂移了",
-                name
-            );
-        }
-        // 写工具绝不可出现在白名单
-        for name in ["write_file", "edit_file", "run_command", "script"] {
-            assert!(
-                !ToolExecutor::is_cacheable_read_only(name),
-                "{} 是写/副作用工具，绝不可缓存",
-                name
-            );
-        }
-    }
-
-    // =========================================================================
-    // v1.0.430：零覆盖工具的可靠性测试（todo_write / kill_background_command 等）
-    // =========================================================================
-
-    /// `todo_write` 参数校验：**分层**——schema 管类型，executor 管语义
-    ///
-    /// # 这条在防什么
-    ///
-    /// 我曾以为 `execute_todo_write` 需要自己区分「参数缺失」与「类型错」，
-    /// 于是加了一段校验。**实测发现那是死代码** —— 更上游的 JSON Schema
-    /// 校验（`executor.rs` 步骤 3 的 `schema_validator`）已经先行拦下类型错
-    /// 并报出标准信息。
-    ///
-    /// 这条测试因此锁定**分层契约**：
-    /// - 类型错 → schema 层拦，报 `/todos: "abc" is not of type "array"`；
-    /// - 参数缺失 → schema 放过（`required` 未含 todos 时），由 executor 兜底；
-    ///
-    /// 若将来有人在 executor 里再加一层类型校验，这条会提醒他那是死代码。
-    #[tokio::test]
-    async fn todo_write_validates_args_at_the_right_layer() {
-        let ex = ToolExecutor::new(
-            std::sync::Arc::new(ToolRegistry::default()),
-            test_context(std::path::Path::new(".")),
-        );
-
-        // ① 类型错 → 由 schema 层拦下，信息带 JSON Pointer 与期望类型
-        let r = ex
-            .execute("todo_write", &serde_json::json!({"todos": "abc"}))
-            .await
-            .unwrap();
-        assert!(!r.success, "类型错必须失败");
-        let err = r.error.unwrap_or_default();
-        assert!(
-            err.contains("/todos") && err.contains("array"),
-            "类型错应由 schema 层报出「/todos 不是 array」，实际: {}",
-            err
-        );
-
-        // ② 参数缺失 → 至少必须失败（由 executor 的兜底校验拦下）
-        let r2 = ex.execute("todo_write", &serde_json::json!({})).await;
-        match r2 {
-            Ok(res) => assert!(!res.success, "缺 todos 也必须失败"),
-            Err(e) => assert!(
-                e.to_string().contains("todos"),
-                "缺参数应点明是 todos，实际: {}",
-                e
-            ),
-        }
-    }
-
-    /// `todo_write` 正常路径：兼容 content/description 两种字段名
-    #[tokio::test]
-    async fn todo_write_accepts_both_content_and_description() {
-        let ex = ToolExecutor::new(
-            std::sync::Arc::new(ToolRegistry::default()),
-            test_context(std::path::Path::new(".")),
-        );
-
-        // content 字段
-        let r = ex
-            .execute(
-                "todo_write",
-                &serde_json::json!({"todos": [{"content": "任务A"}]}),
-            )
-            .await
-            .unwrap();
-        assert!(r.success);
-        let c = r.content.unwrap_or_default();
-        assert!(c.contains("任务A"), "content 字段应被接受，实际: {}", c);
-
-        // description 字段（模型常混用）
-        let r2 = ex
-            .execute(
-                "todo_write",
-                &serde_json::json!({"todos": [{"description": "任务B"}]}),
-            )
-            .await
-            .unwrap();
-        assert!(r2.success);
-        let c2 = r2.content.unwrap_or_default();
-        assert!(
-            c2.contains("任务B"),
-            "description 字段应被接受（模型常混用两种名），实际: {}",
-            c2
-        );
-
-        // 两者都缺 → 不应崩溃，应给「未命名任务」
-        let r3 = ex
-            .execute("todo_write", &serde_json::json!({"todos": [{}]}))
-            .await
-            .unwrap();
-        assert!(r3.success, "字段缺失时也不应失败");
-    }
-
-    /// `todo_write` 边界：空数组不得报错
-    #[tokio::test]
-    async fn todo_write_accepts_empty_array() {
-        let ex = ToolExecutor::new(
-            std::sync::Arc::new(ToolRegistry::default()),
-            test_context(std::path::Path::new(".")),
-        );
-        let r = ex
-            .execute("todo_write", &serde_json::json!({"todos": []}))
-            .await
-            .unwrap();
-        assert!(r.success, "空数组是合法的「清空列表」，不应报错");
-    }
-
-    // =========================================================================
-    // v1.0.457：todo_write「拍平参数」形态归一
-    // =========================================================================
-    //
-    // # 背景（真实会话，非臆想）
-    //
-    // 模型习惯把 `{"content": "读 README", "status": "pending"}` 直接写在顶层，
-    // 而 schema 要求 `{todos: [{...}]}`。历史会话 690 次调用里 16 次拍平，
-    // 全部失败于 `"todos" is a required property`；模型看到裸 schema 文案后
-    // 常原样重试同一错误形态。这组测试锁定「无论模型写扁还是写嵌套，都不该失败」。
-
-    pub(super) fn todo_write_executor() -> ToolExecutor {
-        ToolExecutor::new(
-            std::sync::Arc::new(ToolRegistry::default()),
-            test_context(std::path::Path::new(".")),
+    let _ = ex
+        .execute(
+            "read_file",
+            &serde_json::json!({"file_path": "a.txt", "offset": 0}),
         )
-    }
+        .await
+        .unwrap();
 
-    /// 拍平的**单条**任务必须被接受（这是最常见的一种，占比最高）
-    #[tokio::test]
-    async fn todo_write_accepts_flattened_single_item() {
-        let ex = todo_write_executor();
-        let r = ex
+    // 键序颠倒，值完全相同 → 必须命中
+    let r = ex
+        .execute(
+            "read_file",
+            &serde_json::json!({"offset": 0, "file_path": "a.txt"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r.duration_ms, 0,
+        "仅键序不同的等价调用必须命中缓存（duration=0 表示未执行真实读取）"
+    );
+}
+
+/// 文件被外部修改后必须失效（mtime 进键）
+#[tokio::test]
+async fn cache_invalidates_when_file_modified() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("a.txt");
+    std::fs::write(&p, "v1\n").unwrap();
+    let ex = ToolExecutor::new(
+        std::sync::Arc::new(ToolRegistry::default()),
+        test_context(dir.path()),
+    );
+    let args = serde_json::json!({"file_path": "a.txt"});
+
+    let r1 = ex.execute("read_file", &args).await.unwrap();
+    assert!(r1.content.as_deref().unwrap().contains("v1"));
+
+    // 改内容 + 确保 mtime 变化（写操作会清缓存，这里直接改文件验证 mtime 键）
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&p, "v2-CHANGED\n").unwrap();
+
+    let r2 = ex.execute("read_file", &args).await.unwrap();
+    assert!(
+        r2.content.as_deref().unwrap().contains("v2-CHANGED"),
+        "文件改动后必须读到新内容（mtime 应使缓存失效），实际: {}",
+        r2.content.as_deref().unwrap_or("")
+    );
+}
+
+/// 写工具**不得**进缓存
+#[tokio::test]
+async fn write_tools_are_never_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let ex = ToolExecutor::new(
+        std::sync::Arc::new(ToolRegistry::default()),
+        test_context(dir.path()),
+    );
+    assert!(
+        !ToolExecutor::is_cacheable_read_only("write_file"),
+        "write_file 绝不可缓存"
+    );
+    assert!(
+        !ToolExecutor::is_cacheable_read_only("edit_file"),
+        "edit_file 绝不可缓存"
+    );
+    assert!(
+        !ToolExecutor::is_cacheable_read_only("run_command"),
+        "run_command 有副作用，绝不可缓存"
+    );
+    assert!(
+        !ToolExecutor::is_cacheable_read_only("script"),
+        "script 可产生副作用，绝不可缓存"
+    );
+    assert_eq!(ex.result_cache_len(), 0, "初始应为空");
+}
+
+/// 缓存命中与未命中路径的输出必须**完全一致**（封顶口径统一）
+///
+/// # 这条在防什么
+///
+/// 原顺序是「先写缓存、后 `cap_tool_output`」，而命中时直接 `return`
+/// **跳过封顶** —— 于是同一份超 512KB 的输出：第一次被封顶，
+/// 第二次（命中）却原样返回。**大输出可以靠缓存绕过封顶**。
+///
+/// 改为「先封顶、再写缓存」后，两条路径口径一致。
+#[tokio::test]
+async fn cache_hit_and_miss_yield_identical_capped_output() {
+    let dir = tempfile::tempdir().unwrap();
+    // 【关键】造一个「单行就超过 512KB」的文件：
+    // 512KB 的封顶（`cap_tool_output`）必须在**一行**内触发，
+    // 否则 read_file 自己的分页（2000 行 / 256KB）会先截断，
+    // 根本走不到封顶逻辑，测的就不是同一件事了。
+    let big = "X".repeat(600 * 1024);
+    std::fs::write(dir.path().join("big.txt"), &big).unwrap();
+    let ex = ToolExecutor::new(
+        std::sync::Arc::new(ToolRegistry::default()),
+        test_context(dir.path()),
+    );
+    let args = serde_json::json!({"file_path": "big.txt"});
+
+    let r1 = ex.execute("read_file", &args).await.unwrap();
+    assert!(r1.success);
+    let c1 = r1.content.unwrap_or_default();
+    // 至少要确认「两次结果完全一致」这一核心性质；
+    // 封顶提示文案是否存在取决于 read_file 的分页与封顶谁先触发
+    let r2 = ex.execute("read_file", &args).await.unwrap();
+    assert_eq!(r2.duration_ms, 0, "第二次应命中缓存");
+    let c2 = r2.content.unwrap_or_default();
+    assert_eq!(
+        c1, c2,
+        "命中与未命中的输出必须逐字节一致（否则说明命中绕过了封顶/分页）"
+    );
+}
+
+/// LRU 淘汰：超出容量时淘汰最久未访问者
+#[tokio::test]
+async fn cache_evicts_least_recently_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let ex = ToolExecutor::new(
+        std::sync::Arc::new(ToolRegistry::default()),
+        test_context(dir.path()),
+    );
+    // 写满容量（默认 64）
+    for i in 0..64 {
+        std::fs::write(dir.path().join(format!("f{}.txt", i)), format!("v{}\n", i)).unwrap();
+        let _ = ex
             .execute(
-                "todo_write",
-                &serde_json::json!({
-                    "content": "阅读 README 与主入口",
-                    "priority": "high",
-                    "status": "pending"
-                }),
+                "read_file",
+                &serde_json::json!({"file_path": format!("f{}.txt", i)}),
             )
             .await
             .unwrap();
-        assert!(r.success, "拍平条目必须被归一接受，实际错误: {:?}", r.error);
+    }
+    assert_eq!(ex.result_cache_len(), 64, "应恰好填满容量");
+
+    // 触碰第 0 个，让它成为「最近使用」
+    let _ = ex
+        .execute("read_file", &serde_json::json!({"file_path": "f0.txt"}))
+        .await
+        .unwrap();
+
+    // 再加一个 → 应淘汰「最久未访问的」而不是 f0
+    std::fs::write(dir.path().join("new.txt"), "new\n").unwrap();
+    let _ = ex
+        .execute("read_file", &serde_json::json!({"file_path": "new.txt"}))
+        .await
+        .unwrap();
+
+    assert_eq!(ex.result_cache_len(), 64, "淘汰后容量应保持不变");
+    assert!(
+        ex.result_cache_contains("read_file", &serde_json::json!({"file_path": "f0.txt"})),
+        "最近使用过的 f0 不应被淘汰"
+    );
+    assert!(
+        !ex.result_cache_contains("read_file", &serde_json::json!({"file_path": "f1.txt"})),
+        "最久未访问的 f1 应被淘汰"
+    );
+}
+
+/// 写操作会清空整个缓存
+#[tokio::test]
+async fn write_operation_clears_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let ex = ToolExecutor::new(
+        std::sync::Arc::new(ToolRegistry::default()),
+        test_context(dir.path()),
+    );
+    std::fs::write(dir.path().join("a.txt"), "x\n").unwrap();
+    let _ = ex
+        .execute("read_file", &serde_json::json!({"file_path": "a.txt"}))
+        .await
+        .unwrap();
+    assert!(ex.result_cache_len() > 0, "应有缓存");
+
+    // 任意写工具都应清空
+    let _ = ex
+        .execute(
+            "write_file",
+            &serde_json::json!({"file_path": "b.txt", "content": "y"}),
+        )
+        .await;
+    assert_eq!(
+        ex.result_cache_len(),
+        0,
+        "写操作后缓存应被清空（否则会读到陈旧内容）"
+    );
+}
+
+/// 额度模式隔离：脚本侧与模型侧不得互相命中
+///
+/// 这是 v1.0.428 加 `@s` 后缀的初衷 —— 两侧额度不同，
+/// 共用缓存会让脚本拿到模型那份小结果，双额度静默失效。
+#[tokio::test]
+async fn cache_is_scoped_by_quota_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let filler = "y".repeat(96);
+    let mut body = String::new();
+    for i in 0..100_000u64 {
+        body.push_str(&format!("l{} {}\n", i, filler));
+    }
+    std::fs::write(dir.path().join("big.txt"), &body).unwrap();
+
+    let ex = ToolExecutor::new(
+        std::sync::Arc::new(ToolRegistry::default()),
+        test_context(dir.path()),
+    );
+    let args = serde_json::json!({"file_path": "big.txt"});
+
+    // 先模型侧
+    let m = ex.execute("read_file", &args).await.unwrap();
+    let mlen = m.content.as_deref().unwrap_or_default().len();
+    assert!(
+        ex.result_cache_contains("read_file", &args),
+        "模型侧应已缓存"
+    );
+
+    // 脚本侧：必须**不命中**模型那份，且内容更长
+    let s = ex.execute_for_script("read_file", &args).await.unwrap();
+    let slen = s.content.as_deref().unwrap_or_default().len();
+    assert!(
+        slen > mlen,
+        "脚本侧不得命中模型侧缓存（额度不同），model={} script={}",
+        mlen,
+        slen
+    );
+}
+
+/// 失败结果不得进缓存（否则一次偶发失败会被长期重放）
+#[tokio::test]
+async fn failed_results_are_not_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let ex = ToolExecutor::new(
+        std::sync::Arc::new(ToolRegistry::default()),
+        test_context(dir.path()),
+    );
+    // 文件不存在 → 失败
+    let r = ex
+        .execute(
+            "read_file",
+            &serde_json::json!({"file_path": "nonexistent.txt"}),
+        )
+        .await;
+    assert!(r.is_err() || !r.unwrap().success, "应失败");
+    assert_eq!(
+        ex.result_cache_len(),
+        0,
+        "失败结果不得写入缓存（否则偶发失败会被反复重放）"
+    );
+}
+
+/// 并发读不同文件不得产生数据竞争或缓存错乱
+///
+/// 【注意】必须用**不同文件**：相同参数并发 3 次会撞上 Doom Loop 检测
+/// （同参重复 3 次即拦截），那是设计内行为，不是本测试要测的东西。
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_reads_are_safe() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..8 {
+        std::fs::write(dir.path().join(format!("f{}.txt", i)), format!("v{}\n", i)).unwrap();
+    }
+    let ex = std::sync::Arc::new(ToolExecutor::new(
+        std::sync::Arc::new(ToolRegistry::default()),
+        test_context(dir.path()),
+    ));
+
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let e = ex.clone();
+        handles.push(tokio::spawn(async move {
+            let args = serde_json::json!({"file_path": format!("f{}.txt", i)});
+            (i, e.execute("read_file", &args).await)
+        }));
+    }
+    for h in handles {
+        let (i, r) = h.await.unwrap();
+        let r = r.unwrap();
+        assert!(r.success, "并发下所有调用都应成功");
         let c = r.content.unwrap_or_default();
-        assert!(c.contains("阅读 README 与主入口"), "条目内容须回显，实际: {}", c);
-        // status=pending → "[ ]"，priority=high → "!"
-        assert!(c.contains("[ ]"), "status 必须参与渲染，实际: {}", c);
-        assert!(c.contains("!"), "priority 必须参与渲染，实际: {}", c);
-    }
-
-    /// 模型把别的工具参数串进来的情况（实测 `integrations` / `edits`）：
-    /// 无关键必须被丢弃，条目字段必须被保留
-    #[tokio::test]
-    async fn todo_write_flattened_with_stray_keys_keeps_only_item_fields() {
-        let ex = todo_write_executor();
-        let r = ex
-            .execute(
-                "todo_write",
-                &serde_json::json!({
-                    "integrations": "[],",
-                    "priority": "high",
-                    "status": "pending",
-                    "content": "P0: 移除内联样式"
-                }),
-            )
-            .await
-            .unwrap();
-        assert!(r.success, "含无关顶层键也应成功，实际错误: {:?}", r.error);
-        let c = r.content.unwrap_or_default();
-        assert!(c.contains("P0: 移除内联样式"), "实际: {}", c);
-        // 恰好一条：无关键被丢弃，不会污染成多分之一的多条任务
-        assert_eq!(c.matches("[ ]").count(), 1, "应只有一条任务，实际: {}", c);
-    }
-
-    /// 顶层直接给数组（模型把 todos 数组本身当参数体）也要接受
-    #[tokio::test]
-    async fn todo_write_accepts_bare_array_at_top_level() {
-        let ex = todo_write_executor();
-        let r = ex
-            .execute("todo_write", &serde_json::json!([{"content": "任务A"}, "任务B"]))
-            .await
-            .unwrap();
-        assert!(r.success, "裸数组应被归一，实际错误: {:?}", r.error);
-        let c = r.content.unwrap_or_default();
-        assert!(c.contains("任务A") && c.contains("任务B"), "实际: {}", c);
-    }
-
-    /// merge 语义必须被保留（顶层 merge 不能随归一丢失）
-    #[test]
-    fn normalize_todo_write_preserves_merge_flag() {
-        let v = super::normalize_todo_write_args(&serde_json::json!({
-            "content": "某任务",
-            "merge": true
-        }))
-        .expect("含条目字段应可归一");
-        assert_eq!(v.get("merge").and_then(|x| x.as_bool()), Some(true));
-        assert!(v.get("todos").is_some());
-    }
-
-    /// 幂等性：已含 todos 的参数不得被二次改写（否则 merge 语义会被破坏）
-    #[test]
-    fn normalize_todo_write_is_idempotent() {
-        let canonical = serde_json::json!({"todos": [{"content": "任务A"}], "merge": true});
         assert!(
-            super::normalize_todo_write_args(&canonical).is_none(),
-            "规范形态必须返回 None（避免重复改写）"
+            c.contains(&format!("v{}", i)),
+            "并发下每个任务必须拿到**自己**那份内容（不得串），任务 {} 实际: {}",
+            i,
+            &c[..c.len().min(120)]
         );
     }
+    assert!(ex.result_cache_len() >= 1, "并发后应有缓存");
+}
 
-    /// 无法识别的形态必须保持原样（交给上层报错 + 形态示例），不得凭空捏造任务
-    #[test]
-    fn normalize_todo_write_leaves_unrecognized_args_alone() {
-        for unrecognized in [
-            serde_json::json!({}),
-            serde_json::json!({"intent": "查看并更新任务进度"}),
-            serde_json::json!({"foo": 1}),
-        ] {
-            assert!(
-                super::normalize_todo_write_args(&unrecognized).is_none(),
-                "无法识别的形态必须返回 None: {:?}",
-                unrecognized
-            );
-        }
-    }
+/// 只读 MCP 工具**不得**清空既有缓存
+///
+/// # 这条在防什么
+///
+/// 原判定是 `if is_mcp_tool || is_write_operation(...) { clear_result_cache() }`
+/// —— **任何** MCP 工具执行前都清空整个缓存，包括只读的
+/// `builtin_memory` / `builtin_sqlite` / `builtin_github`。
+///
+/// 后果：模型每次调一次只读 memory 工具，之前所有 `read_file` /
+/// `search_files` 的缓存条目全部作废。这些工具**没有文件副作用**，
+/// 清缓存纯属自伤 —— 缓存命中率被无谓拉低。
+///
+/// 【测试手法】不依赖真实 MCP server（那需要网络与配置），
+/// 而是验证**判定所依赖的分类函数**：只读服务器集合必须与
+/// 「无副作用」判定一致，且这三个名字都在集合内。
+#[test]
+fn readonly_mcp_servers_are_classified_as_side_effect_free() {
+    // executor 里的只读服务器名单（与 is_mcp_readonly_cacheable 一致）
+    const READONLY_MCP_SERVERS: [&str; 3] = ["builtin_memory", "builtin_sqlite", "builtin_github"];
 
-    /// 无从归一时的失败信息必须带「正确形态」示例
-    ///
-    /// # 这条在防什么
-    /// 裸 JSON Schema 文案 `"todos" is a required property` 只说缺什么、不说长什么样，
-    /// 实测模型会原样重试同一错误形态。去掉示例 = 退回无限重试。
-    #[tokio::test]
-    async fn todo_write_failure_message_includes_shape_example() {
-        let ex = todo_write_executor();
-        let r = ex
-            .execute("todo_write", &serde_json::json!({"intent": "查看进度"}))
-            .await
-            .unwrap();
-        assert!(!r.success, "无法识别的形态仍必须失败");
-        let err = r.error.unwrap_or_default();
+    for server in READONLY_MCP_SERVERS {
+        let is_readonly = matches!(
+            server,
+            "builtin_memory" | "builtin_sqlite" | "builtin_github"
+        );
         assert!(
-            err.contains("todos") && err.contains("正确形态"),
-            "失败信息必须给出正确形态示例，否则模型无法一次改对。实际: {}",
-            err
+            is_readonly,
+            "{} 应被归类为只读 MCP 服务器（有外部副作用的才该清缓存）",
+            server
         );
     }
 
-    /// v1.0.457：未命中且**从未存在**时，必须点破「批次 UUID 不是可读键」这个高频误区
-    ///
-    /// # 这条在防什么
-    /// 会话实证（2026-10-12 01:32）：模型照着 `run_subagents_parallel` 回执里印出的
-    /// 「批次 <uuid>」去 `read_tool_result`，连错两次。旧文案回的是三条无关猜测
-    /// （压缩清理 / FIFO 淘汰 / 超 512KB 截断），模型越修越偏。
-    #[tokio::test]
-    async fn read_tool_result_miss_explains_batch_uuid_is_not_a_key() {
-        let ex = ToolExecutor::new(
-            std::sync::Arc::new(ToolRegistry::default()),
-            test_context(std::path::Path::new(".")),
+    // 自定义服务器不在名单内 → 仍须清缓存
+    for custom in ["playwright", "my_postgres", "filesystem"] {
+        let is_readonly = matches!(
+            custom,
+            "builtin_memory" | "builtin_sqlite" | "builtin_github"
         );
-        let fabricated = serde_json::json!({"tool_call_id": "9acf757c-0000-4000-8000-definitelyunused"});
-        let r = ex.execute("read_tool_result", &fabricated).await.unwrap();
-        assert!(!r.success);
-        let err = r.error.unwrap_or_default();
         assert!(
-            err.contains("批次") && err.contains("从未"),
-            "未命中且从未存在时，必须说明 id 取错了（尤其是批次 UUID 不是可读键）。实际: {}",
-            err
-        );
-        // 旧文案那三条猜测必须消失
-        assert!(
-            !err.contains("常见原因"),
-            "不得再输出无事实依据的「常见原因」三连：{}",
-            err
+            !is_readonly,
+            "{} 是自定义服务器，可能有外部副作用，必须继续清缓存",
+            custom
         );
     }
+}
 
-    /// v1.0.457：「曾存在但已失效」须给出另一套建议（不可恢复 → 重新调用工具）。
-    /// 走纯函数分支，避免触碰全局 store（理由同上）。
-    #[test]
-    fn read_tool_result_missing_message_covers_both_branches() {
-        use crate::tool_result_store::MissReason;
-        let cleared = read_tool_result_missing_message("x", MissReason::ClearedAfterStore);
-        assert!(cleared.contains("曾经"), "实际: {}", cleared);
-        assert!(cleared.contains("重新调用原始工具"), "实际: {}", cleared);
-        let never = read_tool_result_missing_message("x", MissReason::NeverStored);
-        assert!(never.contains("从未"), "实际: {}", never);
+/// 白名单只含已注册工具（防止白名单与实际注册漂移）
+#[test]
+fn cacheable_whitelist_matches_registered_tools() {
+    // `ToolRegistry::default()` 可能已注册了内置工具，故用 contains 探测，
+    // 不重复调用 register_builtin_tools（那会 NameConflict）
+    let registry = ToolRegistry::default();
+    let already = registry.contains("read_file");
+    if !already {
+        registry.register_builtin_tools().unwrap();
     }
-
-    /// 后台进程管理**内部接口**必须优雅拒绝非法 ID 而不是崩溃（v1.0.439）
-    ///
-    /// 三个后台命令工具已移除，但 `check/kill_background_process` 与
-    /// `list_background_processes` 仍作为内部 API 存在 —— sinocode-core 的
-    /// 后台看门狗（`agent.rs`）以及本文件内的回收逻辑都在用。
-    /// 「非法 ID 不得 panic、原因必须可判定」这条不变，故测试保留，
-    /// 只是改从内部接口进入。
-    #[tokio::test]
-    async fn background_process_apis_reject_bad_input() {
-        let ex = ToolExecutor::new(
-            std::sync::Arc::new(ToolRegistry::default()),
-            test_context(std::path::Path::new(".")),
-        );
-
-        // ① 完全不存在的 ID → 优雅失败，原因应可判定
-        let r = ex.kill_background_process(999_999).await;
-        let msg = match &r {
-            Ok(s) => panic!("不存在的 ID 必须失败，实际返回 Ok: {}", s),
-            Err(e) => e.to_string(),
-        };
+    for name in [
+        "read_file",
+        "list_directory",
+        "search_files",
+        "read_tool_result",
+    ] {
         assert!(
-            msg.contains("999999") || msg.contains("不存在") || msg.contains("未找到"),
-            "应明确告知该 ID 不存在，实际: {}",
-            msg
+            ToolExecutor::is_cacheable_read_only(name),
+            "{} 应在可缓存白名单中",
+            name
         );
-
-        // ② 查询不存在的 ID：同样必须给出可判定的原因
-        let r2 = ex.check_background_process(999_999).await;
-        let msg2 = match &r2 {
-            Ok(info) => panic!("查询不存在的 ID 必须失败，实际返回: {:?}", info.id),
-            Err(e) => e.to_string(),
-        };
         assert!(
-            msg2.contains("999999") || msg2.contains("不存在") || msg2.contains("未找到"),
-            "应给出明确原因，实际: {}",
-            msg2
+            registry.get(name).is_some(),
+            "{} 在白名单里但未注册 —— 白名单与实际注册漂移了",
+            name
         );
-
-        // ③ 空列表：不得 panic，返回空即可
-        let list = ex.list_background_processes().await;
-        assert!(list.is_empty(), "新执行器不应有后台进程，实际: {:?}", list);
-
-        // ④ 极端 ID（u64 上界）不得 panic
-        let _ = ex.kill_background_process(u64::MAX).await;
-        let _ = ex.check_background_process(u64::MAX).await;
     }
+    // 写工具绝不可出现在白名单
+    for name in ["write_file", "edit_file", "run_command", "script"] {
+        assert!(
+            !ToolExecutor::is_cacheable_read_only(name),
+            "{} 是写/副作用工具，绝不可缓存",
+            name
+        );
+    }
+}
 
+// =========================================================================
+// v1.0.430：零覆盖工具的可靠性测试（todo_write / kill_background_command 等）
+// =========================================================================
+
+/// `todo_write` 参数校验：**分层**——schema 管类型，executor 管语义
+///
+/// # 这条在防什么
+///
+/// 我曾以为 `execute_todo_write` 需要自己区分「参数缺失」与「类型错」，
+/// 于是加了一段校验。**实测发现那是死代码** —— 更上游的 JSON Schema
+/// 校验（`executor/` 步骤 3 的 `schema_validator`）已经先行拦下类型错
+/// 并报出标准信息。
+///
+/// 这条测试因此锁定**分层契约**：
+/// - 类型错 → schema 层拦，报 `/todos: "abc" is not of type "array"`；
+/// - 参数缺失 → schema 放过（`required` 未含 todos 时），由 executor 兜底；
+///
+/// 若将来有人在 executor 里再加一层类型校验，这条会提醒他那是死代码。
+#[tokio::test]
+async fn todo_write_validates_args_at_the_right_layer() {
+    let ex = ToolExecutor::new(
+        std::sync::Arc::new(ToolRegistry::default()),
+        test_context(std::path::Path::new(".")),
+    );
+
+    // ① 类型错 → 由 schema 层拦下，信息带 JSON Pointer 与期望类型
+    let r = ex
+        .execute("todo_write", &serde_json::json!({"todos": "abc"}))
+        .await
+        .unwrap();
+    assert!(!r.success, "类型错必须失败");
+    let err = r.error.unwrap_or_default();
+    assert!(
+        err.contains("/todos") && err.contains("array"),
+        "类型错应由 schema 层报出「/todos 不是 array」，实际: {}",
+        err
+    );
+
+    // ② 参数缺失 → 至少必须失败（由 executor 的兜底校验拦下）
+    let r2 = ex.execute("todo_write", &serde_json::json!({})).await;
+    match r2 {
+        Ok(res) => assert!(!res.success, "缺 todos 也必须失败"),
+        Err(e) => assert!(
+            e.to_string().contains("todos"),
+            "缺参数应点明是 todos，实际: {}",
+            e
+        ),
+    }
+}
+
+/// `todo_write` 正常路径：兼容 content/description 两种字段名
+#[tokio::test]
+async fn todo_write_accepts_both_content_and_description() {
+    let ex = ToolExecutor::new(
+        std::sync::Arc::new(ToolRegistry::default()),
+        test_context(std::path::Path::new(".")),
+    );
+
+    // content 字段
+    let r = ex
+        .execute(
+            "todo_write",
+            &serde_json::json!({"todos": [{"content": "任务A"}]}),
+        )
+        .await
+        .unwrap();
+    assert!(r.success);
+    let c = r.content.unwrap_or_default();
+    assert!(c.contains("任务A"), "content 字段应被接受，实际: {}", c);
+
+    // description 字段（模型常混用）
+    let r2 = ex
+        .execute(
+            "todo_write",
+            &serde_json::json!({"todos": [{"description": "任务B"}]}),
+        )
+        .await
+        .unwrap();
+    assert!(r2.success);
+    let c2 = r2.content.unwrap_or_default();
+    assert!(
+        c2.contains("任务B"),
+        "description 字段应被接受（模型常混用两种名），实际: {}",
+        c2
+    );
+
+    // 两者都缺 → 不应崩溃，应给「未命名任务」
+    let r3 = ex
+        .execute("todo_write", &serde_json::json!({"todos": [{}]}))
+        .await
+        .unwrap();
+    assert!(r3.success, "字段缺失时也不应失败");
+}
+
+/// `todo_write` 边界：空数组不得报错
+#[tokio::test]
+async fn todo_write_accepts_empty_array() {
+    let ex = ToolExecutor::new(
+        std::sync::Arc::new(ToolRegistry::default()),
+        test_context(std::path::Path::new(".")),
+    );
+    let r = ex
+        .execute("todo_write", &serde_json::json!({"todos": []}))
+        .await
+        .unwrap();
+    assert!(r.success, "空数组是合法的「清空列表」，不应报错");
+}
+
+// =========================================================================
+// v1.0.457：todo_write「拍平参数」形态归一
+// =========================================================================
+//
+// # 背景（真实会话，非臆想）
+//
+// 模型习惯把 `{"content": "读 README", "status": "pending"}` 直接写在顶层，
+// 而 schema 要求 `{todos: [{...}]}`。历史会话 690 次调用里 16 次拍平，
+// 全部失败于 `"todos" is a required property`；模型看到裸 schema 文案后
+// 常原样重试同一错误形态。这组测试锁定「无论模型写扁还是写嵌套，都不该失败」。
+
+pub(super) fn todo_write_executor() -> ToolExecutor {
+    ToolExecutor::new(
+        std::sync::Arc::new(ToolRegistry::default()),
+        test_context(std::path::Path::new(".")),
+    )
+}
+
+/// 拍平的**单条**任务必须被接受（这是最常见的一种，占比最高）
+#[tokio::test]
+async fn todo_write_accepts_flattened_single_item() {
+    let ex = todo_write_executor();
+    let r = ex
+        .execute(
+            "todo_write",
+            &serde_json::json!({
+                "content": "阅读 README 与主入口",
+                "priority": "high",
+                "status": "pending"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(r.success, "拍平条目必须被归一接受，实际错误: {:?}", r.error);
+    let c = r.content.unwrap_or_default();
+    assert!(
+        c.contains("阅读 README 与主入口"),
+        "条目内容须回显，实际: {}",
+        c
+    );
+    // status=pending → "[ ]"，priority=high → "!"
+    assert!(c.contains("[ ]"), "status 必须参与渲染，实际: {}", c);
+    assert!(c.contains("!"), "priority 必须参与渲染，实际: {}", c);
+}
+
+/// 模型把别的工具参数串进来的情况（实测 `integrations` / `edits`）：
+/// 无关键必须被丢弃，条目字段必须被保留
+#[tokio::test]
+async fn todo_write_flattened_with_stray_keys_keeps_only_item_fields() {
+    let ex = todo_write_executor();
+    let r = ex
+        .execute(
+            "todo_write",
+            &serde_json::json!({
+                "integrations": "[],",
+                "priority": "high",
+                "status": "pending",
+                "content": "P0: 移除内联样式"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(r.success, "含无关顶层键也应成功，实际错误: {:?}", r.error);
+    let c = r.content.unwrap_or_default();
+    assert!(c.contains("P0: 移除内联样式"), "实际: {}", c);
+    // 恰好一条：无关键被丢弃，不会污染成多分之一的多条任务
+    assert_eq!(c.matches("[ ]").count(), 1, "应只有一条任务，实际: {}", c);
+}
+
+/// 顶层直接给数组（模型把 todos 数组本身当参数体）也要接受
+#[tokio::test]
+async fn todo_write_accepts_bare_array_at_top_level() {
+    let ex = todo_write_executor();
+    let r = ex
+        .execute(
+            "todo_write",
+            &serde_json::json!([{"content": "任务A"}, "任务B"]),
+        )
+        .await
+        .unwrap();
+    assert!(r.success, "裸数组应被归一，实际错误: {:?}", r.error);
+    let c = r.content.unwrap_or_default();
+    assert!(c.contains("任务A") && c.contains("任务B"), "实际: {}", c);
+}
+
+/// merge 语义必须被保留（顶层 merge 不能随归一丢失）
+#[test]
+fn normalize_todo_write_preserves_merge_flag() {
+    let v = super::normalize_todo_write_args(&serde_json::json!({
+        "content": "某任务",
+        "merge": true
+    }))
+    .expect("含条目字段应可归一");
+    assert_eq!(v.get("merge").and_then(|x| x.as_bool()), Some(true));
+    assert!(v.get("todos").is_some());
+}
+
+/// 幂等性：已含 todos 的参数不得被二次改写（否则 merge 语义会被破坏）
+#[test]
+fn normalize_todo_write_is_idempotent() {
+    let canonical = serde_json::json!({"todos": [{"content": "任务A"}], "merge": true});
+    assert!(
+        super::normalize_todo_write_args(&canonical).is_none(),
+        "规范形态必须返回 None（避免重复改写）"
+    );
+}
+
+/// 无法识别的形态必须保持原样（交给上层报错 + 形态示例），不得凭空捏造任务
+#[test]
+fn normalize_todo_write_leaves_unrecognized_args_alone() {
+    for unrecognized in [
+        serde_json::json!({}),
+        serde_json::json!({"intent": "查看并更新任务进度"}),
+        serde_json::json!({"foo": 1}),
+    ] {
+        assert!(
+            super::normalize_todo_write_args(&unrecognized).is_none(),
+            "无法识别的形态必须返回 None: {:?}",
+            unrecognized
+        );
+    }
+}
+
+/// 无从归一时的失败信息必须带「正确形态」示例
+///
+/// # 这条在防什么
+/// 裸 JSON Schema 文案 `"todos" is a required property` 只说缺什么、不说长什么样，
+/// 实测模型会原样重试同一错误形态。去掉示例 = 退回无限重试。
+#[tokio::test]
+async fn todo_write_failure_message_includes_shape_example() {
+    let ex = todo_write_executor();
+    let r = ex
+        .execute("todo_write", &serde_json::json!({"intent": "查看进度"}))
+        .await
+        .unwrap();
+    assert!(!r.success, "无法识别的形态仍必须失败");
+    let err = r.error.unwrap_or_default();
+    assert!(
+        err.contains("todos") && err.contains("正确形态"),
+        "失败信息必须给出正确形态示例，否则模型无法一次改对。实际: {}",
+        err
+    );
+}
+
+/// v1.0.457：未命中且**从未存在**时，必须点破「批次 UUID 不是可读键」这个高频误区
+///
+/// # 这条在防什么
+/// 会话实证（2026-10-12 01:32）：模型照着 `run_subagents_parallel` 回执里印出的
+/// 「批次 <uuid>」去 `read_tool_result`，连错两次。旧文案回的是三条无关猜测
+/// （压缩清理 / FIFO 淘汰 / 超 512KB 截断），模型越修越偏。
+#[tokio::test]
+async fn read_tool_result_miss_explains_batch_uuid_is_not_a_key() {
+    let ex = ToolExecutor::new(
+        std::sync::Arc::new(ToolRegistry::default()),
+        test_context(std::path::Path::new(".")),
+    );
+    let fabricated =
+        serde_json::json!({"tool_call_id": "9acf757c-0000-4000-8000-definitelyunused"});
+    let r = ex.execute("read_tool_result", &fabricated).await.unwrap();
+    assert!(!r.success);
+    let err = r.error.unwrap_or_default();
+    assert!(
+        err.contains("批次") && err.contains("从未"),
+        "未命中且从未存在时，必须说明 id 取错了（尤其是批次 UUID 不是可读键）。实际: {}",
+        err
+    );
+    // 旧文案那三条猜测必须消失
+    assert!(
+        !err.contains("常见原因"),
+        "不得再输出无事实依据的「常见原因」三连：{}",
+        err
+    );
+}
+
+/// v1.0.457：「曾存在但已失效」须给出另一套建议（不可恢复 → 重新调用工具）。
+/// 走纯函数分支，避免触碰全局 store（理由同上）。
+#[test]
+fn read_tool_result_missing_message_covers_both_branches() {
+    use crate::tool_result_store::MissReason;
+    let cleared = read_tool_result_missing_message("x", MissReason::ClearedAfterStore);
+    assert!(cleared.contains("曾经"), "实际: {}", cleared);
+    assert!(cleared.contains("重新调用原始工具"), "实际: {}", cleared);
+    let never = read_tool_result_missing_message("x", MissReason::NeverStored);
+    assert!(never.contains("从未"), "实际: {}", never);
+}
+
+/// 后台进程管理**内部接口**必须优雅拒绝非法 ID 而不是崩溃（v1.0.439）
+///
+/// 三个后台命令工具已移除，但 `check/kill_background_process` 与
+/// `list_background_processes` 仍作为内部 API 存在 —— sinocode-core 的
+/// 后台看门狗（`agent/`）以及本文件内的回收逻辑都在用。
+/// 「非法 ID 不得 panic、原因必须可判定」这条不变，故测试保留，
+/// 只是改从内部接口进入。
+#[tokio::test]
+async fn background_process_apis_reject_bad_input() {
+    let ex = ToolExecutor::new(
+        std::sync::Arc::new(ToolRegistry::default()),
+        test_context(std::path::Path::new(".")),
+    );
+
+    // ① 完全不存在的 ID → 优雅失败，原因应可判定
+    let r = ex.kill_background_process(999_999).await;
+    let msg = match &r {
+        Ok(s) => panic!("不存在的 ID 必须失败，实际返回 Ok: {}", s),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        msg.contains("999999") || msg.contains("不存在") || msg.contains("未找到"),
+        "应明确告知该 ID 不存在，实际: {}",
+        msg
+    );
+
+    // ② 查询不存在的 ID：同样必须给出可判定的原因
+    let r2 = ex.check_background_process(999_999).await;
+    let msg2 = match &r2 {
+        Ok(info) => panic!("查询不存在的 ID 必须失败，实际返回: {:?}", info.id),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        msg2.contains("999999") || msg2.contains("不存在") || msg2.contains("未找到"),
+        "应给出明确原因，实际: {}",
+        msg2
+    );
+
+    // ③ 空列表：不得 panic，返回空即可
+    let list = ex.list_background_processes().await;
+    assert!(list.is_empty(), "新执行器不应有后台进程，实际: {:?}", list);
+
+    // ④ 极端 ID（u64 上界）不得 panic
+    let _ = ex.kill_background_process(u64::MAX).await;
+    let _ = ex.check_background_process(u64::MAX).await;
+}

@@ -8,7 +8,7 @@ use crate::error::ApiError;
 use crate::protocol::NegotiatedJson;
 use crate::session_router::RoutedEvent;
 use crate::state::AppState;
-use crate::types::{CreateSessionRequest, SseEvent, SessionDetail, SessionInfo};
+use crate::types::{CreateSessionRequest, SessionDetail, SessionInfo, SseEvent};
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -164,8 +164,9 @@ pub async fn get_session(
             for tc in calls {
                 token_count +=
                     sinocode_core::token_counter::TokenCounter::count_tokens(&tc.function.name);
-                token_count +=
-                    sinocode_core::token_counter::TokenCounter::count_tokens(&tc.function.arguments);
+                token_count += sinocode_core::token_counter::TokenCounter::count_tokens(
+                    &tc.function.arguments,
+                );
             }
         }
     }
@@ -232,8 +233,7 @@ struct AttachmentGuard {
 
 impl Drop for AttachmentGuard {
     fn drop(&mut self) {
-        self.router
-            .detach(&self.session_id, &self.attachment_id);
+        self.router.detach(&self.session_id, &self.attachment_id);
     }
 }
 
@@ -251,9 +251,9 @@ fn sse_event_type_name(event: &SseEvent) -> &'static str {
 
 /// 构造附件事件信封 JSON：原事件扁平字段保留在顶层，仅新增 seq / attachment_id
 fn routed_event_envelope(attachment_id: &str, routed: &RoutedEvent) -> serde_json::Value {
-    let mut value = serde_json::to_value(&routed.event).unwrap_or_else(|_| {
-        serde_json::json!({"type":"error","message":"internal_serialization_failed"})
-    });
+    let mut value = serde_json::to_value(&routed.event).unwrap_or_else(
+        |_| serde_json::json!({"type":"error","message":"internal_serialization_failed"}),
+    );
     if let Some(object) = value.as_object_mut() {
         object.insert("seq".to_string(), serde_json::json!(routed.seq));
         object.insert(
@@ -324,9 +324,10 @@ pub async fn session_events(
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
 
-    let (attachment_id, rx, replay_unavailable) = state
-        .event_router
-        .attach(&session_id, query.attachment_id, last_event_id);
+    let (attachment_id, rx, replay_unavailable) =
+        state
+            .event_router
+            .attach(&session_id, query.attachment_id, last_event_id);
 
     let guard = AttachmentGuard {
         router: state.event_router.clone(),
@@ -366,9 +367,7 @@ pub async fn detach_attachment(
     State(state): State<AppState>,
     Path((session_id, attachment_id)): Path<(String, String)>,
 ) -> Json<serde_json::Value> {
-    let existed = state
-        .event_router
-        .detach(&session_id, &attachment_id);
+    let existed = state.event_router.detach(&session_id, &attachment_id);
     Json(serde_json::json!({
         "success": true,
         "session_id": session_id,

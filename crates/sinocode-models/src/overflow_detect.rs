@@ -189,7 +189,7 @@ pub fn is_length_stop(reason: &str) -> bool {
 /// 工具调用 JSON 中途断开，best-effort salvage 后 JSON 虽能解析却可能静默
 /// 缺参，同批调用一个都不应执行。
 // v1.0.457：新增 `stream_idle_timeout` —— `collect_stream` 在「连续空闲超时终止本轮流式
-// 收集」时设置该哨兵（见 sinocode-core/agent.rs）。它与 `length` 同样是**输出被外力截断**，
+// 收集」时设置该哨兵（见 sinocode-core/agent/）。它与 `length` 同样是**输出被外力截断**，
 // 但此前从未登记进本集合，导致：
 //   ① 半截 assistant 文本被当成完整回复入库（会话实证：句子停在「现在改 handle_event：」）；
 //   ② 流中途被打断的空/残缺工具调用没被过滤，照常执行并报错。
@@ -322,10 +322,7 @@ mod tests {
             "400 status code (no body)",
         ];
         for msg in cases {
-            assert!(
-                is_context_overflow_message(msg),
-                "应判定为溢出: {msg}"
-            );
+            assert!(is_context_overflow_message(msg), "应判定为溢出: {msg}");
         }
     }
 
@@ -348,18 +345,19 @@ mod tests {
             "   ",
         ];
         for msg in cases {
-            assert!(
-                !is_context_overflow_message(msg),
-                "不应判定为溢出: {msg}"
-            );
+            assert!(!is_context_overflow_message(msg), "不应判定为溢出: {msg}");
         }
     }
 
     #[test]
     fn too_long_still_detected_with_context_word() {
-        // 旧用例（agent.rs 历史回归）必须保持命中
-        assert!(is_context_overflow_message("prompt is too long: context_window exceeded"));
-        assert!(is_context_overflow_message("Context_Window too long for this request"));
+        // 旧用例（agent/ 历史回归）必须保持命中
+        assert!(is_context_overflow_message(
+            "prompt is too long: context_window exceeded"
+        ));
+        assert!(is_context_overflow_message(
+            "Context_Window too long for this request"
+        ));
     }
 
     #[test]
@@ -426,11 +424,13 @@ mod tests {
     #[test]
     fn output_truncated_stop_rules() {
         // 长度/中断截断 → 同批工具调用不得执行
-        for r in ["length", "max_tokens", "max_output_tokens", "stream_interrupted"] {
-            assert!(
-                is_output_truncated_stop(Some(r)),
-                "{r} 应判为输出截断"
-            );
+        for r in [
+            "length",
+            "max_tokens",
+            "max_output_tokens",
+            "stream_interrupted",
+        ] {
+            assert!(is_output_truncated_stop(Some(r)), "{r} 应判为输出截断");
         }
         // 大小写不敏感
         assert!(is_output_truncated_stop(Some("LENGTH")));

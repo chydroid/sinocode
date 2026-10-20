@@ -294,7 +294,7 @@ interface HookEntry {
   status_message: string | null;
   timeout: number | null;
   async_run: boolean;
-  // 借鉴 jcode HookMode：Observer/Gate 显式分层
+  // HookMode：Observer/Gate 显式分层
   // - "gate" 阻塞审批，可拒绝操作；"observer" 非阻塞 fire-and-forget
   // - 为 null 时由 async_run 推导（true→observer, false→gate）
   mode: "gate" | "observer" | null;

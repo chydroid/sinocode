@@ -13,7 +13,6 @@ use crate::AppState;
 
 // 以下命令暴露 sinocode-core 的 CheckpointManager 功能给前端，
 // 使 GUI 的 DiffViewer 组件可以列出检查点、查看 diff、触发回滚。
-// 借鉴 VS Code 的 Source Control 视图和 Cursor 的 Checkpoint 面板。
 
 /// 检查点元信息（前端格式）
 #[derive(Debug, Clone, Serialize)]
@@ -344,7 +343,6 @@ pub(crate) async fn rewind_to_round(
 // =============================================================================
 // 这些命令服务"任务完成总结"卡片：列出本次会话中被修改的文件，
 // 支持逐一查看 diff、一键确认所有修改、一键撤销所有修改或单独撤销某个文件。
-// 借鉴 Cursor/Claude Code 的 "Accept/Reject all changes" 交互。
 
 /// 会话内文件变更项（前端格式）
 #[derive(Debug, Clone, Serialize)]

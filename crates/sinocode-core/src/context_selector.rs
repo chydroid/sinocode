@@ -1,6 +1,6 @@
 //! 上下文智能选择模块
 //! 基于相关性评分自动选取最有价值的上下文
-//! 参考 Cursor 的 codebase indexing 和 Claude Code 的上下文压缩策略
+//! 参考 Cursor 的 codebase indexing 和 上下文压缩策略
 //!
 //! ⚠️ 状态：孤岛模块（R10-DEEP-016 标记）
 //!
@@ -11,7 +11,7 @@
 //!
 //! 早期文档曾规划 ContextSelector 与 CodeGraph 的集成；v1.0.388 起 CodeGraph
 //! 已整体下线，该规划作废。当前模块仅作为设计储备保留。
-//! 如需启用，最自然的接入点是在 agent.rs step_build_prompt 中调用
+//! 如需启用，最自然的接入点是在 agent/ step_build_prompt 中调用
 //! ContextSelector::select_context 自动选取相关文件作为上下文。
 
 use crate::token_counter::TokenCounter;

@@ -492,10 +492,7 @@ fn pick_latest_release(releases: &[serde_json::Value]) -> Option<&serde_json::Va
         // 这里要判断「新 tag 比当前 best 更新」，所以 (tag, best_tag)。
         let is_better = match best {
             None => true,
-            Some(b) => compare_versions_simple(
-                tag,
-                b["tag_name"].as_str().unwrap_or(""),
-            ),
+            Some(b) => compare_versions_simple(tag, b["tag_name"].as_str().unwrap_or("")),
         };
         if is_better {
             best = Some(r);
@@ -1339,7 +1336,9 @@ mod tests {
             serde_json::json!({"tag_name": "v1.0.430"}),
         ];
         assert_eq!(
-            pick_latest_release(&mixed).unwrap()["tag_name"].as_str().unwrap(),
+            pick_latest_release(&mixed).unwrap()["tag_name"]
+                .as_str()
+                .unwrap(),
             "v1.0.431"
         );
 
@@ -1355,8 +1354,7 @@ mod tests {
             serde_json::json!({"tag_name": "v1.0.432"}),
         ];
         assert_eq!(
-            pick_latest_release(&with_placeholder)
-                .unwrap()["tag_name"]
+            pick_latest_release(&with_placeholder).unwrap()["tag_name"]
                 .as_str()
                 .unwrap(),
             "v1.0.432"

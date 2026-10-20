@@ -101,7 +101,7 @@ impl ReplSession {
 
     /// D4: 测试驱动修复循环
     ///
-    /// 对标 Claude Code 的 /test 命令。运行项目测试，若失败则将失败信息
+    /// 对标 /test 命令。运行项目测试，若失败则将失败信息
     /// 注入 agent 上下文触发自动修复，循环直到测试通过或达到最大迭代次数。
     ///
     /// # 参数
@@ -536,7 +536,11 @@ impl ReplSession {
     }
 
     /// 从模型输出文本中解析简化结果
-    pub(crate) fn parse_simplify_output_from_text(&self, file_path: &str, output: &str) -> SimplifyResult {
+    pub(crate) fn parse_simplify_output_from_text(
+        &self,
+        file_path: &str,
+        output: &str,
+    ) -> SimplifyResult {
         let mut complexities = Vec::new();
         let mut suggestions = Vec::new();
         let mut lines_savable: u32 = 0;
@@ -714,5 +718,4 @@ impl ReplSession {
         );
         println!("{}", "═".repeat(60));
     }
-
 }

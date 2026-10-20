@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Models - Provider Doctor（Provider 诊断工具）
 // =============================================================================
-// 借鉴 jcode-provider-doctor 的设计，实现 Provider 诊断和监控工具。
+// 设计，实现 Provider 诊断和监控工具。
 //
 // 核心能力：
 // 1. 连接诊断：测试各 Provider 的连接可用性
@@ -231,18 +231,21 @@ impl ProviderDoctor {
             model.trim().to_string()
         };
 
-        match provider.chat(ChatRequest {
-            messages,
-            model,
-            temperature: Some(0.0),
-            max_tokens: Some(10),
-            stream: None,
-            tools: None,
-            tool_choice: None,
-            stop: None,
-            extended_thinking: None,
-            cancel_token: None,
-        }).await {
+        match provider
+            .chat(ChatRequest {
+                messages,
+                model,
+                temperature: Some(0.0),
+                max_tokens: Some(10),
+                stream: None,
+                tools: None,
+                tool_choice: None,
+                stop: None,
+                extended_thinking: None,
+                cancel_token: None,
+            })
+            .await
+        {
             Ok(response) => {
                 let latency = start.elapsed().as_millis() as u64;
                 let preview = response
@@ -250,7 +253,9 @@ impl ProviderDoctor {
                     .first()
                     .and_then(|c| c.message.content.as_text().chars().next())
                     .map(|_| {
-                        response.choices.first()
+                        response
+                            .choices
+                            .first()
                             .map(|c| c.message.content.as_text())
                             .unwrap_or_default()
                             .chars()
@@ -374,8 +379,14 @@ impl ProviderDoctor {
                     suggestion: Some("建议检查网络连接和 API 密钥配置".to_string()),
                     metrics: Some({
                         let mut m = HashMap::new();
-                        m.insert("consecutive_failures".to_string(), health_record.consecutive_failures as f64);
-                        m.insert("consecutive_successes".to_string(), health_record.consecutive_successes as f64);
+                        m.insert(
+                            "consecutive_failures".to_string(),
+                            health_record.consecutive_failures as f64,
+                        );
+                        m.insert(
+                            "consecutive_successes".to_string(),
+                            health_record.consecutive_successes as f64,
+                        );
                         m
                     }),
                 }
@@ -387,16 +398,25 @@ impl ProviderDoctor {
                     level: DiagnosticLevel::Error,
                     message: format!(
                         "Provider 不可用，处于冷却期直到 {} (Unix {}s)",
-                        chrono::DateTime::from_timestamp(health_record.cooldown_until_unix as i64, 0)
-                            .map(|dt| dt.to_rfc3339())
-                            .unwrap_or_else(|| "未知".to_string()),
+                        chrono::DateTime::from_timestamp(
+                            health_record.cooldown_until_unix as i64,
+                            0
+                        )
+                        .map(|dt| dt.to_rfc3339())
+                        .unwrap_or_else(|| "未知".to_string()),
                         health_record.cooldown_until_unix
                     ),
                     suggestion: Some("请等待冷却期结束或检查 Provider 配置".to_string()),
                     metrics: Some({
                         let mut m = HashMap::new();
-                        m.insert("cooldown_until".to_string(), health_record.cooldown_until_unix as f64);
-                        m.insert("total_failures".to_string(), health_record.total_failures as f64);
+                        m.insert(
+                            "cooldown_until".to_string(),
+                            health_record.cooldown_until_unix as f64,
+                        );
+                        m.insert(
+                            "total_failures".to_string(),
+                            health_record.total_failures as f64,
+                        );
                         m
                     }),
                 }
@@ -425,7 +445,10 @@ impl ProviderDoctor {
                 items.push(DiagnosticItem {
                     name: "连接测试".to_string(),
                     level: DiagnosticLevel::Error,
-                    message: format!("连接失败: {}", result.error.as_deref().unwrap_or("未知错误")),
+                    message: format!(
+                        "连接失败: {}",
+                        result.error.as_deref().unwrap_or("未知错误")
+                    ),
                     suggestion: Some("检查 API 密钥和网络连接".to_string()),
                     metrics: None,
                 });
@@ -490,7 +513,10 @@ impl ProviderDoctor {
                 items.push(DiagnosticItem {
                     name: "错误统计".to_string(),
                     level: DiagnosticLevel::Ok,
-                    message: format!("错误率 {:.1}%，共 {} 次错误", stats.error_rate, stats.total_errors),
+                    message: format!(
+                        "错误率 {:.1}%，共 {} 次错误",
+                        stats.error_rate, stats.total_errors
+                    ),
                     suggestion: None,
                     metrics: Some({
                         let mut m = HashMap::new();
@@ -574,10 +600,7 @@ impl ProviderDoctor {
                 ));
             } else if report.overall_health == ProviderHealthState::Degraded {
                 has_warning = true;
-                recommendations.push(format!(
-                    "{} 处于降级状态，建议监控",
-                    report.provider_name
-                ));
+                recommendations.push(format!("{} 处于降级状态，建议监控", report.provider_name));
             }
 
             for item in &report.items {

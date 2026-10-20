@@ -2,7 +2,7 @@
 // SinoCode Plugins - Skills 系统
 // =============================================================================
 // Skills 是按需加载的工作流知识。
-// 借鉴 Claude Code 的 Progressive Disclosure 设计：
+// Progressive Disclosure 设计：
 //   - SKILL.md: 描述符常驻上下文（精简为"何时使用我"）
 //   - supporting files: 完整内容按需加载
 //   - scripts: 确定性脚本，不依赖模型判断

@@ -2,9 +2,9 @@
 // sinocode-evals - harness 自身契约测试（全部离线、确定性）
 // =============================================================================
 
+use serde_json::json;
 use sinocode_evals::tasks::{create_then_read_case, offline_suite};
 use sinocode_evals::{run_case, run_suite, EvalCase, Expectations, ScriptedToolCall, ScriptedTurn};
-use serde_json::json;
 use std::io::Cursor;
 
 /// 1) 离线任务集全部跑通，且报告含全部 5 项指标

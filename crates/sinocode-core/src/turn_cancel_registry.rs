@@ -1,12 +1,12 @@
 // =============================================================================
 // SinoCode Core - 回合级取消信号注册表 (Turn Cancel Registry)
 // =============================================================================
-// 借鉴 jcode `turn_cancel_registry.rs`：
+
 // - 进程级全局注册表，维护 session_id -> Vec<CancellationToken> 映射
 // - 每个 turn 启动时注册自己的取消令牌，结束时 RAII 自动清理
 // - 外部（如 stop_inference 命令）可查询并取消指定 session 的所有活跃 turn
 //
-// 解决的问题（jcode issue #428）：
+// 解决的问题：
 //   当 agent mutex 被占用（如正在执行工具）时，用户的取消信号无法及时
 //   传达给飞行中的 provider 流。通过全局注册表，stop_inference 无需获取
 //   agent 锁即可触发取消，实现即时取消。
@@ -54,7 +54,7 @@ fn next_seq() -> u64 {
     seq_counter().fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// 注册一个活跃 turn 的取消令牌（借鉴 jcode `register_active_turn`）
+/// 注册一个活跃 turn 的取消令牌
 ///
 /// 在 agent 主循环每次迭代（turn）开始时调用。返回 RAII guard，
 /// guard drop 时自动从注册表移除该 turn。
@@ -89,7 +89,7 @@ pub fn register_active_turn(session_id: &str, token: CancellationToken) -> Activ
     }
 }
 
-/// 取消指定 session 的所有活跃 turn（借鉴 jcode `cancel_session_turns`）
+/// 取消指定 session 的所有活跃 turn
 ///
 /// 触发该 session 下所有已注册 turn 的 CancellationToken.cancel()。
 /// 用于 `stop_inference` 命令：无需获取 agent 锁即可即时取消飞行中的请求。
@@ -126,7 +126,7 @@ pub fn active_turn_count(session_id: &str) -> usize {
     reg.get(session_id).map(|v| v.len()).unwrap_or(0)
 }
 
-/// 获取指定 session 的所有活跃 turn 的 CancellationToken（借鉴 jcode `active_turn_signals`）
+/// 获取指定 session 的所有活跃 turn 的 CancellationToken
 ///
 /// 返回 token 的 clone，调用方可在 select! 中监听这些 token。
 pub fn active_turn_tokens(session_id: &str) -> Vec<CancellationToken> {
@@ -155,7 +155,7 @@ pub fn forget_session(session_id: &str) {
 
 /// 清理所有已取消的 turn（定期调用，防止注册表膨胀）
 ///
-/// 借鉴 jcode 的 guard drop 清理机制：虽然 `ActiveTurnGuard` drop 时
+/// guard drop 清理机制：虽然 `ActiveTurnGuard` drop 时
 /// 会自动移除单个 turn，但若 guard 因 panic 未正常 drop，可能残留已取消的 turn。
 /// 此函数作为兜底清理。
 pub fn prune_cancelled_turns() -> usize {
@@ -187,7 +187,7 @@ pub fn prune_cancelled_turns() -> usize {
     pruned
 }
 
-/// RAII guard：turn 结束时自动从注册表移除（借鉴 jcode `ActiveTurnGuard`）
+/// RAII guard：turn 结束时自动从注册表移除
 ///
 /// 在 agent 主循环每次迭代开始时通过 `register_active_turn` 创建，
 /// 迭代结束时（正常返回或错误）drop 自动清理。

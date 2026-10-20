@@ -45,7 +45,7 @@ pub mod file_activity;
 pub mod file_manifest;
 pub mod gateway;
 pub mod hooks;
-// 借鉴 Pi（tool/file-mutation-queue + harness/prompt-templates）新增模块
+// （tool/file-mutation-queue + harness/prompt-templates）新增模块
 pub mod goal_evaluator;
 pub mod harden_permissions;
 pub mod import_core;
@@ -65,13 +65,13 @@ pub mod oversized_compaction;
 pub mod parallelism_budget;
 pub mod perf;
 pub mod persistent_memory;
-pub mod provider_config;
 pub mod pipeline;
 pub mod post_edit;
 pub mod power_inhibit;
 pub mod process_title;
 pub mod prompt_cache;
 pub mod protocol;
+pub mod provider_config;
 pub mod rate_limiter;
 pub mod render_core;
 pub mod restart_snapshot;
@@ -156,8 +156,8 @@ pub use code_validation::{
 };
 pub use compose_mode::{ComposePhase, ComposeTask, ComposeWorkflow, PhaseArtifact, Spec};
 pub use config::{
-    SinoCodeConfig, ConfigError, GeneralConfig, OutputStyle, ProviderEntry, SandboxConfig,
-    ServerConfig,
+    ConfigError, GeneralConfig, OutputStyle, ProviderEntry, SandboxConfig, ServerConfig,
+    SinoCodeConfig,
 };
 pub use config_watcher::ConfigWatcher;
 pub use context::{

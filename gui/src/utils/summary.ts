@@ -247,10 +247,9 @@ export function stripEmptyLinkRefs(content: string): string {
 }
 
 // =============================================================================
-// 压缩摘要结构化解析（借鉴 pi-app @earendil-works/pi-coding-agent 的
-// `parseCompactionSummary`：用 <read-files> / <modified-files> XML 标签块
+// 压缩摘要结构化解析：用 <read-files> / <modified-files> XML 标签块
 // 让运行层把「已读文件」「已修改文件」从摘要正文中结构化分离，
-// 前端由此避免重复读取/修改，并能在压缩卡片里分层展示。）
+// 前端由此避免重复读取/修改，并能在压缩卡片里分层展示。
 // =============================================================================
 
 export interface ParsedCompactionSummary {

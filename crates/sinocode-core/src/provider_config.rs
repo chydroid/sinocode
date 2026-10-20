@@ -86,10 +86,7 @@ pub fn validate_provider_name(name: &str) -> Result<(), String> {
         return Err("提供商名称不能为空".to_string());
     }
     if t.contains('/') || t.contains('\\') {
-        return Err(format!(
-            "提供商名称不能包含路径分隔符（/ 或 \\）：{}",
-            t
-        ));
+        return Err(format!("提供商名称不能包含路径分隔符（/ 或 \\）：{}", t));
     }
     if t.contains("..") {
         return Err(format!("提供商名称不能包含 ..：{}", t));
@@ -376,7 +373,10 @@ pub fn reorder_providers(
 ///
 /// v1.0.375 起键名统一小写，但历史数据可能仍是原始大小写（甚至含中文，
 /// 中文不受 to_lowercase 影响）。查找时两种都试，找不到返回 None。
-pub fn lookup_api_key<'a>(api_keys: &'a HashMap<String, String>, provider_name: &str) -> Option<&'a str> {
+pub fn lookup_api_key<'a>(
+    api_keys: &'a HashMap<String, String>,
+    provider_name: &str,
+) -> Option<&'a str> {
     api_keys
         .get(&provider_name.to_lowercase())
         .or_else(|| api_keys.get(provider_name))
@@ -482,7 +482,10 @@ mod tests {
         let models = vec!["a".to_string()];
         let (dm, ms) = resolve_default_model("z", &models).unwrap();
         assert_eq!(dm, "z");
-        assert!(ms.contains(&"z".to_string()), "默认模型必须出现在可用列表里");
+        assert!(
+            ms.contains(&"z".to_string()),
+            "默认模型必须出现在可用列表里"
+        );
     }
 
     #[test]
@@ -783,15 +786,13 @@ mod tests {
         let mut ps = providers_fixture();
         let mut dp = String::new();
         let mut fb = Vec::new();
-        assert!(
-            reorder_providers(
-                &mut ps,
-                &mut dp,
-                &mut fb,
-                &["beta".to_string(), "ghost".to_string()]
-            )
-            .is_err()
-        );
+        assert!(reorder_providers(
+            &mut ps,
+            &mut dp,
+            &mut fb,
+            &["beta".to_string(), "ghost".to_string()]
+        )
+        .is_err());
     }
 
     // ── key 查找 ──────────────────────────────────────────────────────────

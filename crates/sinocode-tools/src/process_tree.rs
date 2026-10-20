@@ -8,7 +8,7 @@
 // 平台实现：
 //   - Windows: Job Object + JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
 //   - Unix:    setsid() 创建新会话 + kill(-pid, SIGKILL) 杀整个进程组
-//              （借鉴 jcode `crates/jcode-base/src/platform.rs` 的
+//              （
 //               `setsid()` + `signal_detached_process_group`）
 //              仅靠 kill_on_drop 只能杀直接子进程，对 `bash -c "sleep 1000"`
 //              的 sleep 孙子进程无法回收。
@@ -80,7 +80,7 @@ impl ProcessTreeChild {
         #[cfg(unix)]
         {
             if let Some(pid) = self.child.id() {
-                // 借鉴 jcode `signal_detached_process_group`：
+                
                 // setsid() 让子进程成为新会话 leader，其 PID == PGID，
                 // kill(-pid, SIGKILL) 会杀死整个进程组（含孙子进程）
                 //
@@ -121,7 +121,7 @@ pub fn spawn_with_process_tree(cmd: &mut Command) -> std::io::Result<ProcessTree
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     // Unix 平台：在 fork 后、exec 前调用 setsid() 创建新会话
-    // 借鉴 jcode `crates/jcode-base/src/platform.rs:401-413` 的 pre_exec(setsid)
+    // pre_exec(setsid)
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -208,7 +208,7 @@ async fn run_command_unix(
         Ok(result) => result,
         Err(_) => {
             // 超时：杀整个进程组（含孙子进程）
-            // 借鉴 jcode `signal_detached_process_group`：setsid 让子进程成为
+            // setsid 让子进程成为
             // 新会话 leader，kill(-pid, SIGKILL) 杀死整个进程组
             //
             // R5-BUG-002 修复：同 terminate_tree，校验 pid <= i32::MAX 后再转换。
@@ -431,7 +431,7 @@ mod windows_impl {
         .map_err(|e| std::io::Error::other(format!("spawn_blocking 失败: {}", e)))?
     }
 
-    /// Windows 平台检查 PID 是否存活（借鉴 jcode `pid_alive`）
+    /// Windows 平台检查 PID 是否存活
     ///
     /// 使用 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` 检查进程是否存在。
     /// 若调用失败（返回 None 或错误），认为进程不存在。
@@ -459,7 +459,7 @@ mod windows_impl {
 use windows_impl::{run_command_windows, JobObject};
 
 // =============================================================================
-// PID 存活检测（借鉴 jcode `pid_alive`）
+// PID 存活检测
 // =============================================================================
 // 用于 RestartSnapshot 的崩溃恢复判断：
 // - 保存上次进程的 PID 到快照
@@ -473,7 +473,7 @@ use windows_impl::{run_command_windows, JobObject};
 
 /// 检查指定 PID 的进程是否仍然存活。
 ///
-/// 借鉴 jcode `pid_alive`：用于崩溃恢复判断。
+/// 用于崩溃恢复判断。
 /// 注意：PID 可能被复用，因此即使返回 true 也不一定是同一个进程。
 /// 在 RestartSnapshot 场景下，由于快照通常在短时间内恢复，PID 复用风险较低。
 pub fn is_pid_alive(pid: u32) -> bool {

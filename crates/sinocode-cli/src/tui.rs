@@ -10,11 +10,6 @@
 // - 快捷键支持
 // =============================================================================
 
-use sinocode_core::config::SinoCodeConfig;
-use sinocode_core::convert::tool_to_definition;
-use sinocode_models::provider::ModelProvider;
-use sinocode_models::types::{ChatMessage, ChatRequest, ToolCall, ToolDefinition};
-use sinocode_tools::executor::ToolExecutor;
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
     execute,
@@ -29,6 +24,11 @@ use ratatui::{
     widgets::{Block, Borders, Gauge, Paragraph, Wrap},
     Frame, Terminal,
 };
+use sinocode_core::config::SinoCodeConfig;
+use sinocode_core::convert::tool_to_definition;
+use sinocode_models::provider::ModelProvider;
+use sinocode_models::types::{ChatMessage, ChatRequest, ToolCall, ToolDefinition};
+use sinocode_tools::executor::ToolExecutor;
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;

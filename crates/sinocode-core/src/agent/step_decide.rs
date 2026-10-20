@@ -5,7 +5,6 @@
 use super::*;
 
 impl AgentLoop {
-
     /// 判断上次推理使用的模型是否是 GPT reasoning model
     ///
     /// GPT reasoning models（gpt-5*、o1*、o3*、o4*）可能合法地以 reasoning 结束 step
@@ -80,7 +79,9 @@ impl AgentLoop {
     /// 输入取账单口径（`billable_input_tokens`：Anthropic 含缓存读+创建，
     /// 其余 provider 的 prompt_tokens 已含缓存命中），加 completion_tokens，
     /// 再扣除建立时刻头部注入段（此时 messages 为装配后形态）。
-    pub(super) fn last_usage_token_anchor(&self) -> Option<crate::token_counter::ContextTokenAnchor> {
+    pub(super) fn last_usage_token_anchor(
+        &self,
+    ) -> Option<crate::token_counter::ContextTokenAnchor> {
         let usage = self.last_inference_usage.as_ref()?;
         let msg = self.messages.last()?;
         if msg.role != "assistant" {
@@ -92,10 +93,7 @@ impl AgentLoop {
         }
         let overhead = Self::injected_prefix_tokens(&self.messages);
         Some(crate::token_counter::ContextTokenAnchor::new(
-            msg,
-            usage,
-            input,
-            overhead,
+            msg, usage, input, overhead,
         ))
     }
 
@@ -123,7 +121,7 @@ impl AgentLoop {
     /// 模型有时会返回大小写或分隔符不同的工具名（如 `WriteFile` vs `write_file`，
     /// `list-files` vs `list_files`）。此方法尝试匹配已注册的工具名。
     ///
-    /// JC-IDEA-005 借鉴 jcode `resolve_tool_name`：先做别名映射（处理 `functions.`
+    /// JC-IDEA-005 先做别名映射（处理 `functions.`
     /// 前缀、Claude Code 别名、Anthropic OAuth PascalCase 名），再做三级模糊匹配。
     ///
     /// 四级匹配：别名映射 → 精确 → 大小写不敏感 → canonical（忽略分隔符和大小写）
@@ -395,12 +393,12 @@ impl AgentLoop {
             return Ok(());
         }
 
-        // ── 过滤截断响应中的无效工具调用（借鉴 jcode filter_truncated_tool_calls）──
+        // ── 过滤截断响应中的无效工具调用──
         // finish_reason=max_tokens 时，模型可能产生 null/空参数的损坏工具调用。
         // 丢弃这些无效调用，避免执行失败。
         Self::filter_truncated_tool_calls(&mut tool_calls, &finish_reason);
 
-        // ── 恢复文本包裹的工具调用（借鉴 jcode recover_text_wrapped_tool_call）──
+        // ── 恢复文本包裹的工具调用──
         // 某些 provider（OpenRouter/Kimi/Mistral）把工具调用包在纯文本里输出，
         // 当 tool_calls 为空时尝试从 content 中解析出工具调用。
         Self::recover_text_wrapped_tool_call(&mut content, &mut tool_calls);
@@ -410,7 +408,7 @@ impl AgentLoop {
         // 响应被误判为最终回复导致任务过早终止。
         let classification = self.classify_assistant_step(&tool_calls, &content, &finish_reason);
 
-        // 借鉴 jcode `decision_journal`：持久化步骤分类决策，支持事后回溯
+        // 持久化步骤分类决策，支持事后回溯
         if let Some(sid) = &self.session_id {
             let (dtype, trigger, description) = match &classification {
                 StepClassification::Final => (
@@ -687,9 +685,7 @@ impl AgentLoop {
             ));
             let _ = self
                 .event_tx
-                .send(AgentStreamEvent::Warning(
-                    "压缩后继续任务".to_string(),
-                ))
+                .send(AgentStreamEvent::Warning("压缩后继续任务".to_string()))
                 .await;
             self.messages.push(ChatMessage::user(&reminder));
             self.transition_to(AgentState::BuildingPrompt, None);
@@ -827,7 +823,7 @@ impl AgentLoop {
                     warn!("工具 '{}' 不存在，生成 InvalidTool 反馈", tc.function.name);
 
                     // v1.0.415：复用执行器同源的纠错建议生成器（Levenshtein 编辑距离
-                    // + 显式别名映射，executor.rs::format_tool_suggestion）。
+                    // + 显式别名映射，executor/ 的 format_tool_suggestion）。
                     //
                     // 此前本路径只回「全量工具清单」，模型拿不到任何定向线索，只能
                     // 反复重试臆造的工具名（代码注释记录过 create_file 被连续调用的
@@ -908,15 +904,13 @@ impl AgentLoop {
                 );
 
                 // 发送 Error 事件通知 UI
-                    let _ = self
-                        .event_tx
-                        .send(AgentStreamEvent::Error(format!(
-                            "所有工具调用均无效（第 {} 次）：模型返回的工具名均未在注册表中找到。{}{}",
-                            self.state.all_invalid_tool_runs,
-                            names_list,
-                            aggregated_suggestion
-                        )))
-                        .await;
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Error(format!(
+                        "所有工具调用均无效（第 {} 次）：模型返回的工具名均未在注册表中找到。{}{}",
+                        self.state.all_invalid_tool_runs, names_list, aggregated_suggestion
+                    )))
+                    .await;
 
                 if self.state.all_invalid_tool_runs >= 3 {
                     // 连续 3 次全无效 → 发 Warning 让 UI 显示，然后直接 return
@@ -1168,7 +1162,7 @@ impl AgentLoop {
                 if let Some(reason) = self.executor.check_permission(&tc.function.name, &args) {
                     permission_denied_tools.push((tc.clone(), reason));
                 } else {
-                    // 工具入参层密钥检测（借鉴 jcode `scan_tool_input`）
+                    // 工具入参层密钥检测
                     // 在权限检查通过后、实际执行前，扫描参数中的密钥
                     let findings =
                         crate::secrets_scan::scan_tool_arguments(&tc.function.name, &args);
@@ -1382,7 +1376,7 @@ impl AgentLoop {
 
             // ── Text Loop / N-gram 主动恢复（对标 MiMo-Code text-loop-recovery + text-ngram-detection）──
             // 当模型输出包含异常重复时，注入 MILD/STRONG 或 REMIND/REPLAN 提示，
-            // 超过 MAX_RECOVERY 后终止任务。借鉴 MiMo-Code 的两级恢复策略。
+            // 超过 MAX_RECOVERY 后终止任务。两级恢复策略。
             // 同时检测"空链接引用刷屏"退化（`[](...)` 伪语法逐条复读，每行内容不同，
             // N-gram 无法捕获，见 detect_empty_link_spam）。
             let is_ngram_loop = Self::detect_ngram_repetition(&content);
@@ -1529,7 +1523,7 @@ impl AgentLoop {
             // ── Task Gate 检查（对标 MiMo-Code taskGate）──
             // 在 Goal Gate 之前执行：检查 task_tree 是否有未完成任务。
             // 先清理任务板，避免未完成任务污染 Goal Gate 的判定。
-            // 借鉴 MiMo-Code 的 taskGate() 机制（packages/opencode/src/task/gate.ts），
+            // taskGate 机制（packages/opencode/src/task/gate.ts）
             // 基于 task_tree 状态（无判官模型），保守上限 3 次。
             if self.task_gate_check().await {
                 self.transition_to(AgentState::BuildingPrompt, None);
@@ -1539,7 +1533,7 @@ impl AgentLoop {
             // ── Goal Gate 检查（对标 MiMo-Code goalGate）──
             // 在模型声称完成（StepClassification::Final）时，用启发式规则
             // 检查任务是否真正完成。未完成时注入合成 user message 继续循环。
-            // 借鉴 MiMo-Code 的 goalGate() 机制（packages/opencode/src/session/goal.ts），
+            // goalGate 机制（packages/opencode/src/session/goal.ts）
             // 但使用轻量级启发式规则而非独立 judge 模型评审。
             let goal_verdict = self.goal_gate_check(&content).await;
             match goal_verdict {

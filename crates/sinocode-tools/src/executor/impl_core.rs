@@ -110,11 +110,11 @@ impl ToolExecutor {
     /// R20-BUG-001 修复：取消推理后无法再次推理。
     ///
     /// 根因：`CancellationToken` 一旦 cancel 无法恢复。`AgentLoop::new` 从 executor
-    /// context 克隆 token（executor.rs types.rs:1042），而 `state.executor` 是
+    /// context 克隆 token（executor/ types.rs:1042），而 `state.executor` 是
     /// `Arc<ToolExecutor>` 跨推理复用。用户点"取消"后 token 永久 cancelled，
     /// 后续每次 `AgentLoop::new` 都克隆到已取消的 token，导致推理循环立即退出
-    /// （agent.rs:3473 `is_cancelled()` 为 true）且所有工具调用返回"被取消"
-    /// （executor.rs:536 入口检查）。
+    /// （agent/ `is_cancelled()` 为 true）且所有工具调用返回"被取消"
+    /// （executor/ 入口检查）。
     ///
     /// 修复：每次推理前调用此方法，创建共享所有 Arc 状态（undo_stack、
     /// background_processes、permission_rules、result_cache 等）但含全新
@@ -155,7 +155,11 @@ impl ToolExecutor {
     /// 若中间穿插了其它工具/不同参数（例如"构建→编辑→再构建"的迭代开发），
     /// 说明任务在推进，不应判定为死循环，避免把合法的迭代重试误拦截。
     /// 真正的 Doom Loop 是同一调用连续空转、无任何进展，按连续串判定已足够兜底。
-    pub(super) async fn check_doom_loop(&self, tool_name: &str, args: &serde_json::Value) -> Option<usize> {
+    pub(super) async fn check_doom_loop(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Option<usize> {
         let hash = normalized_target_hash(tool_name, args, &self.context.working_dir);
         let mut calls = self.recent_calls.lock().await;
         // 统计最近【连续】相同 (tool_name, args_hash) 的次数（从队尾向前数）
@@ -206,9 +210,7 @@ impl ToolExecutor {
     ///
     /// GUI 设置页修改白名单后通过该句柄写入，命令鉴权即时生效，无需重启；
     /// 写入 `None` 可回退到启动时静态白名单。
-    pub fn allowed_commands_override_handle(
-        &self,
-    ) -> Arc<std::sync::RwLock<Option<Vec<String>>>> {
+    pub fn allowed_commands_override_handle(&self) -> Arc<std::sync::RwLock<Option<Vec<String>>>> {
         self.context.allowed_commands_override.clone()
     }
 
@@ -266,9 +268,7 @@ impl ToolExecutor {
     ///
     /// 取不到 home 目录时内部降级为内存模式并打 `warn!`，不 panic。
     pub fn enable_script_store_persistence(&mut self) {
-        self.script_store = Arc::new(
-            crate::script::store::ScriptStore::with_default_persistence(),
-        );
+        self.script_store = Arc::new(crate::script::store::ScriptStore::with_default_persistence());
     }
 
     /// 设置 MCP 客户端列表
@@ -507,7 +507,9 @@ impl ToolExecutor {
             is_full_permission_mode,
             &self.context.protected_files,
             &relative_to_root,
-        ) && !self.context.is_path_allowlisted(&full_path.to_string_lossy())
+        ) && !self
+            .context
+            .is_path_allowlisted(&full_path.to_string_lossy())
         {
             return Some(format!("访问受保护文件被拒绝: {}", file_path));
         }
@@ -557,8 +559,9 @@ impl ToolExecutor {
         &'a self,
         tool_name: &'a str,
         args: &'a serde_json::Value,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult<ToolExecutionResult>> + Send + 'a>>
-    {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = ToolResult<ToolExecutionResult>> + Send + 'a>,
+    > {
         Box::pin(self.execute_inner(tool_name, args))
     }
 
@@ -602,8 +605,9 @@ impl ToolExecutor {
         &'a self,
         tool_name: &'a str,
         args: &'a serde_json::Value,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult<ToolExecutionResult>> + Send + 'a>>
-    {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = ToolResult<ToolExecutionResult>> + Send + 'a>,
+    > {
         Box::pin(async move {
             // 标记「本调用服务于脚本」。该标记会沿途作用于共享的截断原语
             // （`truncate_output_smart*`），把它们的上限提升到
@@ -624,222 +628,222 @@ impl ToolExecutor {
         tool_name: &str,
         args: &serde_json::Value,
     ) -> ToolResult<ToolExecutionResult> {
-            let start = Instant::now();
+        let start = Instant::now();
 
-            // v1.0.410：旧"文件内搜索"工具名（search_in_file/grep 等）在 v1.0.405
-            // 工具精简时被 resolve_tool_name 统一改写到 search_files，但它们的
-            // `pattern`/`query` 语义是"内容正则"而非文件名 glob；改名后会被
-            // search_files 的文件名分支误当 glob（R22 回归：test_search_in_file_
-            // pattern_query_alias）。这里在改名之前把关键词平移到 content，
-            // file_path/path 仍由内容分支解析为搜索目标（文件或目录）。
-            let legacy_search_args: Option<serde_json::Value> = if matches!(
-                tool_name,
-                "search_in_file"
-                    | "search_in_files"
-                    | "grep_search"
-                    | "file_grep"
-                    | "grep"
-                    | "Grep"
-                    | "search_content"
-            ) && args.is_object()
-                && args.get("content").is_none()
-                && args.get("grep").is_none()
-                && args.get("search_content").is_none()
-            {
-                let keyword = args
-                    .get("pattern")
-                    .or_else(|| args.get("query"))
-                    .or_else(|| args.get("search"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty());
-                keyword.map(|kw| {
-                    let mut rewritten = args.clone();
-                    if let Some(obj) = rewritten.as_object_mut() {
-                        obj.insert(
-                            "content".to_string(),
-                            serde_json::Value::String(kw.to_string()),
-                        );
-                    }
-                    rewritten
-                })
-            } else {
-                None
-            };
-            let args: &serde_json::Value = match &legacy_search_args {
-                Some(rewritten) => rewritten,
-                None => args,
-            };
-
-            // v1.0.368: LLM 输出污染清洗——去掉工具名里混进的 HTML 标签残片、引号、控制字符等垃圾。
-            // 实测会话：tool_call.name = "git add -A\n</parameter" → registry 找不到 → 返回 ToolNotFound → 模型循环重试。
-            // 现在 execute() 入口统一清洗，所有工具自动获得鲁棒的名字归一化能力。
-            let sanitized = sanitize_tool_name(tool_name);
-            let tool_name: &str = sanitized.as_str();
-
-            // v1.0.457：todo_write 拍平参数归一。
-            //
-            // 必须在步骤 3.6 的 schema 校验【之前】生效——否则
-            // `{"content": ...}` 会先被 `required: ["todos"]` 拦下，
-            // 本归一永远捞不到执行机会（详见 `normalize_todo_write_args` 注释里的
-            // 「为什么它不是死代码」）。位置与改写写法沿用上方的 `legacy_search_args`。
-            let normalized_todo_args: Option<serde_json::Value> = if tool_name == "todo_write" {
-                normalize_todo_write_args(args)
-            } else {
-                None
-            };
-            let args: &serde_json::Value = match &normalized_todo_args {
-                Some(v) => v,
-                None => args,
-            };
-
-            // 在调用任何工具前检查 cancellation_token
-            // 避免每个工具重复实现入口检查。取消语义：返回 Ok(failure) 而非 Err，
-            // 让 Agent 层能继续处理（与现有 run_command/run_python 等入口检查保持一致）
-            if self.context.cancellation_token.is_cancelled() {
-                return Ok(ToolExecutionResult::failure(
-                    tool_name,
-                    "工具被用户取消（未执行）",
-                ));
-            }
-
-            // 设置当前正在执行的工具名（供 resolve_path 等内部函数检查授权）
-            {
-                let mut ct = self
-                    .context
-                    .current_tool_name
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                *ct = Some(tool_name.to_string());
-            }
-
-    // 0.5. 运行时用户授权检查：用户在权限对话框中选择"允许"或"加入白名单"后，
-    // 该工具名被加入 runtime_overrides 集合，跳过 Plan Mode、权限规则等检查
-    let is_user_approved = self
-        .context
-        .runtime_overrides
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(tool_name);
-
-    // 0. Doom Loop 检测（借鉴 MiMo-Code/OpenCode）
-    // 当相同工具以相同参数重复调用达到阈值时，拒绝执行，防止死循环
-    // 注意：此检查在 runtime_overrides 之后，用户已批准的工具跳过 doom_loop 检查
-    // （避免 Agent 层 doom_loop 批准后 Executor 层再次拒绝导致无限权限对话框循环）
-    //
-    // R13-DEP-007：script 工具的批量调用**豁免**本检查。
-    // 见 [`in_script_batch`] 的完整论证。一句话：Doom Loop 防的是
-    // 「Agent 无进展空转」，而脚本内的重复调用是**模型显式编排的**，
-    // 二者语义相反。
-    if !is_user_approved && !in_script_batch() {
-        if let Some(count) = self.check_doom_loop(tool_name, args).await {
-                    warn!(
-                        "Doom Loop 检测触发：工具 '{}' 以相同参数重复调用 {} 次，拒绝执行",
-                        tool_name, count
+        // v1.0.410：旧"文件内搜索"工具名（search_in_file/grep 等）在 v1.0.405
+        // 工具精简时被 resolve_tool_name 统一改写到 search_files，但它们的
+        // `pattern`/`query` 语义是"内容正则"而非文件名 glob；改名后会被
+        // search_files 的文件名分支误当 glob（R22 回归：test_search_in_file_
+        // pattern_query_alias）。这里在改名之前把关键词平移到 content，
+        // file_path/path 仍由内容分支解析为搜索目标（文件或目录）。
+        let legacy_search_args: Option<serde_json::Value> = if matches!(
+            tool_name,
+            "search_in_file"
+                | "search_in_files"
+                | "grep_search"
+                | "file_grep"
+                | "grep"
+                | "Grep"
+                | "search_content"
+        ) && args.is_object()
+            && args.get("content").is_none()
+            && args.get("grep").is_none()
+            && args.get("search_content").is_none()
+        {
+            let keyword = args
+                .get("pattern")
+                .or_else(|| args.get("query"))
+                .or_else(|| args.get("search"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            keyword.map(|kw| {
+                let mut rewritten = args.clone();
+                if let Some(obj) = rewritten.as_object_mut() {
+                    obj.insert(
+                        "content".to_string(),
+                        serde_json::Value::String(kw.to_string()),
                     );
-                    return Err(ToolError::PermissionDenied(format!(
-                        "检测到 Doom Loop：工具 '{}' 以相同参数重复调用 {} 次。\
+                }
+                rewritten
+            })
+        } else {
+            None
+        };
+        let args: &serde_json::Value = match &legacy_search_args {
+            Some(rewritten) => rewritten,
+            None => args,
+        };
+
+        // v1.0.368: LLM 输出污染清洗——去掉工具名里混进的 HTML 标签残片、引号、控制字符等垃圾。
+        // 实测会话：tool_call.name = "git add -A\n</parameter" → registry 找不到 → 返回 ToolNotFound → 模型循环重试。
+        // 现在 execute() 入口统一清洗，所有工具自动获得鲁棒的名字归一化能力。
+        let sanitized = sanitize_tool_name(tool_name);
+        let tool_name: &str = sanitized.as_str();
+
+        // v1.0.457：todo_write 拍平参数归一。
+        //
+        // 必须在步骤 3.6 的 schema 校验【之前】生效——否则
+        // `{"content": ...}` 会先被 `required: ["todos"]` 拦下，
+        // 本归一永远捞不到执行机会（详见 `normalize_todo_write_args` 注释里的
+        // 「为什么它不是死代码」）。位置与改写写法沿用上方的 `legacy_search_args`。
+        let normalized_todo_args: Option<serde_json::Value> = if tool_name == "todo_write" {
+            normalize_todo_write_args(args)
+        } else {
+            None
+        };
+        let args: &serde_json::Value = match &normalized_todo_args {
+            Some(v) => v,
+            None => args,
+        };
+
+        // 在调用任何工具前检查 cancellation_token
+        // 避免每个工具重复实现入口检查。取消语义：返回 Ok(failure) 而非 Err，
+        // 让 Agent 层能继续处理（与现有 run_command/run_python 等入口检查保持一致）
+        if self.context.cancellation_token.is_cancelled() {
+            return Ok(ToolExecutionResult::failure(
+                tool_name,
+                "工具被用户取消（未执行）",
+            ));
+        }
+
+        // 设置当前正在执行的工具名（供 resolve_path 等内部函数检查授权）
+        {
+            let mut ct = self
+                .context
+                .current_tool_name
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *ct = Some(tool_name.to_string());
+        }
+
+        // 0.5. 运行时用户授权检查：用户在权限对话框中选择"允许"或"加入白名单"后，
+        // 该工具名被加入 runtime_overrides 集合，跳过 Plan Mode、权限规则等检查
+        let is_user_approved = self
+            .context
+            .runtime_overrides
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(tool_name);
+
+        // 0. Doom Loop 检测
+        // 当相同工具以相同参数重复调用达到阈值时，拒绝执行，防止死循环
+        // 注意：此检查在 runtime_overrides 之后，用户已批准的工具跳过 doom_loop 检查
+        // （避免 Agent 层 doom_loop 批准后 Executor 层再次拒绝导致无限权限对话框循环）
+        //
+        // R13-DEP-007：script 工具的批量调用**豁免**本检查。
+        // 见 [`in_script_batch`] 的完整论证。一句话：Doom Loop 防的是
+        // 「Agent 无进展空转」，而脚本内的重复调用是**模型显式编排的**，
+        // 二者语义相反。
+        if !is_user_approved && !in_script_batch() {
+            if let Some(count) = self.check_doom_loop(tool_name, args).await {
+                warn!(
+                    "Doom Loop 检测触发：工具 '{}' 以相同参数重复调用 {} 次，拒绝执行",
+                    tool_name, count
+                );
+                return Err(ToolError::PermissionDenied(format!(
+                    "检测到 Doom Loop：工具 '{}' 以相同参数重复调用 {} 次。\
                          请尝试不同的方法或检查上次工具返回的结果，避免重复相同操作。",
-                        tool_name, count
+                    tool_name, count
+                )));
+            }
+        }
+
+        // 1. 查找工具（MCP 工具不在 registry 中，但 mcp__ 前缀的工具名需要特殊处理）
+        let is_mcp_tool = tool_name.starts_with("mcp__");
+
+        // 1.5. v1.0.388：MCP 参数容错——剥离模型臆造的、schema 未声明的顶层字段
+        // （实测模型给 browser_navigate 加 intent 字段，被 Playwright 的
+        // additionalProperties:false 拒绝）。清洗后的 args 同时用于下方本地
+        // schema 预检和发往 MCP 服务器的实际调用，两处都不会再见到额外字段。
+        let mcp_clean_args: Option<serde_json::Value> = if is_mcp_tool {
+            self.registry
+                .get(tool_name)
+                .and_then(|tool| strip_mcp_undeclared_args(args, &tool.parameters))
+        } else {
+            None
+        };
+        let args: &serde_json::Value = match &mcp_clean_args {
+            Some(clean) => clean,
+            None => args,
+        };
+
+        // 2. Plan Mode 检查：对所有工具生效（包括 MCP 工具）
+        // 用户已运行时授权的工具跳过此检查
+        if !is_user_approved
+            && *self
+                .context
+                .plan_mode
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+        {
+            // MCP 工具默认视为高风险（可能产生副作用）
+            if is_mcp_tool {
+                return Err(ToolError::PermissionDenied(format!(
+                    "Plan Mode 下不允许执行 MCP 工具 '{}'（MCP 工具默认视为高风险）",
+                    tool_name
+                )));
+            }
+            // 非 MCP 工具：检查风险等级
+            let tool = self.registry.get(tool_name);
+            if let Some(tool) = tool {
+                if tool.risk_level > RiskLevel::Low {
+                    return Err(ToolError::PermissionDenied(format!(
+                        "Plan Mode 下不允许执行 '{}'（风险等级: {:?}）",
+                        tool_name, tool.risk_level
                     )));
                 }
             }
+        }
 
-            // 1. 查找工具（MCP 工具不在 registry 中，但 mcp__ 前缀的工具名需要特殊处理）
-            let is_mcp_tool = tool_name.starts_with("mcp__");
+        // 2.5. 工具发现工具：list_available_tools / list_mcp_servers / search_tools
+        // 这些工具需要访问 ToolRegistry / mcp_clients，且作为"元工具"应始终可用，
+        // 即使未在注册表中注册也能工作（便于在空注册表场景下发现可用工具）。
+        // 因此在风险等级检查之前特殊处理，跳过后续的注册表查找和审批流程。
+        if tool_name == "list_available_tools" {
+            let result = self.execute_list_available_tools(args).await?;
+            let duration = start.elapsed().as_millis() as u64;
+            self.registry.record_usage(tool_name);
+            return Ok(result.with_duration(duration));
+        }
+        if tool_name == "list_mcp_servers" {
+            let result = self.execute_list_mcp_servers().await?;
+            let duration = start.elapsed().as_millis() as u64;
+            self.registry.record_usage(tool_name);
+            return Ok(result.with_duration(duration));
+        }
+        // v1.0.477 方案 A：MCP 工具按需加载的检索/展开元工具。
+        // MCP 工具默认停在服务器目录（schema 不占每轮 token），模型需要
+        // 外部能力时先调本工具检索并展开对应服务器，之后直接按名调用。
+        if tool_name == "search_tools" {
+            let result = self.execute_search_tools(args)?;
+            let duration = start.elapsed().as_millis() as u64;
+            self.registry.record_usage(tool_name);
+            return Ok(result.with_duration(duration));
+        }
 
-            // 1.5. v1.0.388：MCP 参数容错——剥离模型臆造的、schema 未声明的顶层字段
-            // （实测模型给 browser_navigate 加 intent 字段，被 Playwright 的
-            // additionalProperties:false 拒绝）。清洗后的 args 同时用于下方本地
-            // schema 预检和发往 MCP 服务器的实际调用，两处都不会再见到额外字段。
-            let mcp_clean_args: Option<serde_json::Value> = if is_mcp_tool {
-                self.registry
-                    .get(tool_name)
-                    .and_then(|tool| strip_mcp_undeclared_args(args, &tool.parameters))
+        // v1.0.440：首次装载的延迟工具，其使用指南随本次结果一并交给模型
+        // （声明在块外，供末尾 Ok(result) 处使用）
+        let mut deferred_hint = String::new();
+
+        // 3. 风险等级检查（对所有工具生效）
+        if !is_mcp_tool {
+            // v1.0.440：延迟工具自动装载。
+            //
+            // 延迟工具停在 registry 的延迟池里，不进模型可见清单（schema 不占
+            // 每轮输入 token），只有在系统提示词的 `<deferred_tools>` 索引里
+            // 露一个名字 + 一句话用途。模型按名字直接调用时，这里把它从延迟池
+            // 装载进活跃表，**当场继续执行** —— 不额外多花一轮往返。
+            //
+            // 装载会推进 registry 的 deferred_generation，agent 侧下一轮据此
+            // 同步工具清单并解锁快照（接受一次有意识的 prompt-cache miss，
+            // 与 MCP 工具晚注册同一套处理）。之后该工具照常带完整 schema。
+            let loaded_deferred = if self.registry.is_deferred(tool_name) {
+                self.registry.take_deferred(tool_name)
             } else {
                 None
             };
-            let args: &serde_json::Value = match &mcp_clean_args {
-                Some(clean) => clean,
-                None => args,
-            };
 
-            // 2. Plan Mode 检查：对所有工具生效（包括 MCP 工具）
-            // 用户已运行时授权的工具跳过此检查
-            if !is_user_approved
-                && *self
-                    .context
-                    .plan_mode
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-            {
-                // MCP 工具默认视为高风险（可能产生副作用）
-                if is_mcp_tool {
-                    return Err(ToolError::PermissionDenied(format!(
-                        "Plan Mode 下不允许执行 MCP 工具 '{}'（MCP 工具默认视为高风险）",
-                        tool_name
-                    )));
-                }
-                // 非 MCP 工具：检查风险等级
-                let tool = self.registry.get(tool_name);
-                if let Some(tool) = tool {
-                    if tool.risk_level > RiskLevel::Low {
-                        return Err(ToolError::PermissionDenied(format!(
-                            "Plan Mode 下不允许执行 '{}'（风险等级: {:?}）",
-                            tool_name, tool.risk_level
-                        )));
-                    }
-                }
-            }
-
-            // 2.5. 工具发现工具：list_available_tools / list_mcp_servers / search_tools
-            // 这些工具需要访问 ToolRegistry / mcp_clients，且作为"元工具"应始终可用，
-            // 即使未在注册表中注册也能工作（便于在空注册表场景下发现可用工具）。
-            // 因此在风险等级检查之前特殊处理，跳过后续的注册表查找和审批流程。
-            if tool_name == "list_available_tools" {
-                let result = self.execute_list_available_tools(args).await?;
-                let duration = start.elapsed().as_millis() as u64;
-                self.registry.record_usage(tool_name);
-                return Ok(result.with_duration(duration));
-            }
-            if tool_name == "list_mcp_servers" {
-                let result = self.execute_list_mcp_servers().await?;
-                let duration = start.elapsed().as_millis() as u64;
-                self.registry.record_usage(tool_name);
-                return Ok(result.with_duration(duration));
-            }
-            // v1.0.477 方案 A：MCP 工具按需加载的检索/展开元工具。
-            // MCP 工具默认停在服务器目录（schema 不占每轮 token），模型需要
-            // 外部能力时先调本工具检索并展开对应服务器，之后直接按名调用。
-            if tool_name == "search_tools" {
-                let result = self.execute_search_tools(args)?;
-                let duration = start.elapsed().as_millis() as u64;
-                self.registry.record_usage(tool_name);
-                return Ok(result.with_duration(duration));
-            }
-
-            // v1.0.440：首次装载的延迟工具，其使用指南随本次结果一并交给模型
-            // （声明在块外，供末尾 Ok(result) 处使用）
-            let mut deferred_hint = String::new();
-
-            // 3. 风险等级检查（对所有工具生效）
-            if !is_mcp_tool {
-                // v1.0.440：延迟工具自动装载。
-                //
-                // 延迟工具停在 registry 的延迟池里，不进模型可见清单（schema 不占
-                // 每轮输入 token），只有在系统提示词的 `<deferred_tools>` 索引里
-                // 露一个名字 + 一句话用途。模型按名字直接调用时，这里把它从延迟池
-                // 装载进活跃表，**当场继续执行** —— 不额外多花一轮往返。
-                //
-                // 装载会推进 registry 的 deferred_generation，agent 侧下一轮据此
-                // 同步工具清单并解锁快照（接受一次有意识的 prompt-cache miss，
-                // 与 MCP 工具晚注册同一套处理）。之后该工具照常带完整 schema。
-                let loaded_deferred = if self.registry.is_deferred(tool_name) {
-                    self.registry.take_deferred(tool_name)
-                } else {
-                    None
-                };
-
-                let tool = self
+            let tool = self
                     .registry
                     .get(tool_name)
                     .ok_or_else(|| {
@@ -861,87 +865,87 @@ impl ToolExecutor {
                         ))
                     })?;
 
-                // 首次装载的延迟工具：把它的使用指南随本次结果一并交给模型。
-                // 指南原本在 Tier1（每轮都在），延迟后不在了；装载这一刻补上，
-                // 模型下一次调用就有完整说明，不会因为没见过规则而反复写错
-                // （典型：script 必须 sink.text(...) 输出）。
-                deferred_hint = loaded_deferred
-                    .as_ref()
-                    .map(Self::format_deferred_load_notice)
-                    .unwrap_or_default();
+            // 首次装载的延迟工具：把它的使用指南随本次结果一并交给模型。
+            // 指南原本在 Tier1（每轮都在），延迟后不在了；装载这一刻补上，
+            // 模型下一次调用就有完整说明，不会因为没见过规则而反复写错
+            // （典型：script 必须 sink.text(...) 输出）。
+            deferred_hint = loaded_deferred
+                .as_ref()
+                .map(Self::format_deferred_load_notice)
+                .unwrap_or_default();
 
-                // 3.1 权限规则检查（对标 Claude Code 的 allow/deny/ask 系统）
-                // 用户已运行时授权的工具跳过此检查；全权模式下将 Ask 视为 Allow，
-                // 与 AgentLoop 层权限预检查保持一致，避免用户已选择全权后仍被要求审批。
-                let is_full_permission_mode = self
-                    .context
-                    .permission_mode
+            // 3.1 权限规则检查（对标 allow/deny/ask 系统）
+            // 用户已运行时授权的工具跳过此检查；全权模式下将 Ask 视为 Allow，
+            // 与 AgentLoop 层权限预检查保持一致，避免用户已选择全权后仍被要求审批。
+            let is_full_permission_mode = self
+                .context
+                .permission_mode
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_str()
+                == "full";
+            let decision = if is_user_approved || is_full_permission_mode {
+                crate::types::PermissionDecision::Allow
+            } else {
+                self.permission_rules
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
-                    .as_str()
-                    == "full";
-                let decision = if is_user_approved || is_full_permission_mode {
-                    crate::types::PermissionDecision::Allow
-                } else {
-                    self.permission_rules
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .check(tool_name, args)
-                };
-                match decision {
-                    crate::types::PermissionDecision::Deny => {
-                        return Err(ToolError::PermissionDenied(format!(
-                            "工具 '{}' 被权限规则拒绝",
-                            tool_name
-                        )));
-                    }
-                    crate::types::PermissionDecision::Ask => {
+                    .check(tool_name, args)
+            };
+            match decision {
+                crate::types::PermissionDecision::Deny => {
+                    return Err(ToolError::PermissionDenied(format!(
+                        "工具 '{}' 被权限规则拒绝",
+                        tool_name
+                    )));
+                }
+                crate::types::PermissionDecision::Ask => {
+                    return Err(ToolError::RequiresApproval(format!(
+                        "工具 '{}' 需要审批（权限规则要求确认）",
+                        tool_name
+                    )));
+                }
+                crate::types::PermissionDecision::Allow => {
+                    // 权限规则允许，跳过后续审批检查
+                }
+                crate::types::PermissionDecision::Default => {
+                    // 使用默认行为：基于风险等级和工具配置
+                    if tool.requires_approval && !self.context.skip_approval {
                         return Err(ToolError::RequiresApproval(format!(
-                            "工具 '{}' 需要审批（权限规则要求确认）",
+                            "工具 '{}' 需要审批才能执行",
                             tool_name
                         )));
-                    }
-                    crate::types::PermissionDecision::Allow => {
-                        // 权限规则允许，跳过后续审批检查
-                    }
-                    crate::types::PermissionDecision::Default => {
-                        // 使用默认行为：基于风险等级和工具配置
-                        if tool.requires_approval && !self.context.skip_approval {
-                            return Err(ToolError::RequiresApproval(format!(
-                                "工具 '{}' 需要审批才能执行",
-                                tool_name
-                            )));
-                        }
                     }
                 }
             }
+        }
 
-            // 3.6. JSON Schema 参数验证
-            // v1.0.343：MCP 工具也做本地 schema 预检——registry 中 MCP 工具（register_mcp_tool
-            // 用 with_parameters(input_schema) 注册）携带 JSON Schema，把缺参/类型错误（如
-            // hash_edit 缺 hash、apply_patch 缺 type、write_file 缺 content）提前在本地拦截，
-            // 省一次无效 MCP 往返并让模型拿到精确的错误位置信息。
-            let tool_def = self.registry.get(tool_name);
+        // 3.6. JSON Schema 参数验证
+        // v1.0.343：MCP 工具也做本地 schema 预检——registry 中 MCP 工具（register_mcp_tool
+        // 用 with_parameters(input_schema) 注册）携带 JSON Schema，把缺参/类型错误（如
+        // hash_edit 缺 hash、apply_patch 缺 type、write_file 缺 content）提前在本地拦截，
+        // 省一次无效 MCP 往返并让模型拿到精确的错误位置信息。
+        let tool_def = self.registry.get(tool_name);
 
-            // 3.6. JSON Schema 参数验证
-            // P0-2：改用 SchemaValidator 缓存校验器（JSONSchema 编译结果按工具缓存，
-            // 不再每次调用重新编译；默认 Lenient 策略行为与原逻辑一致）。
-            if let Some(tool) = &tool_def {
-                let validation_result =
-                    self.schema_validator
-                        .validate_params(tool_name, &tool.parameters, args);
-                if let Some(base_msgs) =
-                    crate::validation::SchemaValidator::format_errors(tool_name, &validation_result)
-                {
-                    // v1.0.457：裸 schema 文案不足以让模型改对，补一段该工具的
-                    // canonical 形态示例（未提供示例的工具维持原行为）。
-                    let error_msgs = match arg_shape_hint(tool_name) {
-                        Some(hint) => format!("{}\n{}", base_msgs, hint),
-                        None => base_msgs,
-                    };
-                    if is_mcp_tool {
-                        // MCP 工具：可恢复参数错误，让模型修正后重试（不带 checkpoint/undo 副作用）
-                        return Err(ToolError::InvalidArguments {
+        // 3.6. JSON Schema 参数验证
+        // P0-2：改用 SchemaValidator 缓存校验器（JSONSchema 编译结果按工具缓存，
+        // 不再每次调用重新编译；默认 Lenient 策略行为与原逻辑一致）。
+        if let Some(tool) = &tool_def {
+            let validation_result =
+                self.schema_validator
+                    .validate_params(tool_name, &tool.parameters, args);
+            if let Some(base_msgs) =
+                crate::validation::SchemaValidator::format_errors(tool_name, &validation_result)
+            {
+                // v1.0.457：裸 schema 文案不足以让模型改对，补一段该工具的
+                // canonical 形态示例（未提供示例的工具维持原行为）。
+                let error_msgs = match arg_shape_hint(tool_name) {
+                    Some(hint) => format!("{}\n{}", base_msgs, hint),
+                    None => base_msgs,
+                };
+                if is_mcp_tool {
+                    // MCP 工具：可恢复参数错误，让模型修正后重试（不带 checkpoint/undo 副作用）
+                    return Err(ToolError::InvalidArguments {
                             tool: tool_name.to_string(),
                             message: format!(
                                 "MCP 工具 '{}' 参数校验失败:\n{}\n请按工具的 JSON Schema 修正参数后重试。",
@@ -949,160 +953,159 @@ impl ToolExecutor {
                                 error_msgs
                             ),
                         });
-                    }
-                    return Ok(ToolExecutionResult::failure(
-                        tool_name,
-                        format!("参数验证失败:\n{}", error_msgs),
-                    ));
                 }
+                return Ok(ToolExecutionResult::failure(
+                    tool_name,
+                    format!("参数验证失败:\n{}", error_msgs),
+                ));
             }
+        }
 
-            // 3.7. 计算工具超时（优先使用 ToolContext 的覆盖，其次工具默认超时，最后 120 秒）
-            // run_command 前台执行已由内部"空闲超时→自动转后台"机制管理（默认连续 180 秒
-            // 无输出才判定卡死并转后台），外层这里仅保留一个巨大的纯安全网（24h），避免
-            // 120s 的绝对死线把仍在正常产出的长耗时命令（打包/编译/装环境）硬杀。用户仍可通过
-            // tool_timeouts["run_command"] 显式覆盖。
-            let timeout_secs = if tool_name == "run_command" {
-                self.context
-                    .tool_timeouts
-                    .get(tool_name)
-                    .copied()
-                    .unwrap_or(86400)
-            } else {
-                self.context
-                    .tool_timeouts
-                    .get(tool_name)
-                    .copied()
-                    .or_else(|| tool_def.as_ref().map(|t| t.default_timeout_secs))
-                    .unwrap_or(120)
-            };
-            let tool_timeout = Duration::from_secs(timeout_secs);
+        // 3.7. 计算工具超时（优先使用 ToolContext 的覆盖，其次工具默认超时，最后 120 秒）
+        // run_command 前台执行已由内部"空闲超时→自动转后台"机制管理（默认连续 180 秒
+        // 无输出才判定卡死并转后台），外层这里仅保留一个巨大的纯安全网（24h），避免
+        // 120s 的绝对死线把仍在正常产出的长耗时命令（打包/编译/装环境）硬杀。用户仍可通过
+        // tool_timeouts["run_command"] 显式覆盖。
+        let timeout_secs = if tool_name == "run_command" {
+            self.context
+                .tool_timeouts
+                .get(tool_name)
+                .copied()
+                .unwrap_or(86400)
+        } else {
+            self.context
+                .tool_timeouts
+                .get(tool_name)
+                .copied()
+                .or_else(|| tool_def.as_ref().map(|t| t.default_timeout_secs))
+                .unwrap_or(120)
+        };
+        let tool_timeout = Duration::from_secs(timeout_secs);
 
-            // 3.8. 只读工具结果缓存检查（借鉴 MiMo-Code 工具结果缓存）
-            // 对可缓存的只读幂等工具，按参数哈希查找缓存命中。
-            // 仅缓存 builtin 只读服务器（builtin_memory/builtin_sqlite/builtin_github）的工具：
-            // 自定义 stdio/HTTP MCP 服务器（Playwright、数据库等）有外部副作用，绝不缓存。
-            let mcp_server = if is_mcp_tool {
-                // mcp__{server}__{tool} → 取 server 段（tool 段本身可能含下划线，故从第 3 段起取）
-                tool_name.strip_prefix("mcp__").and_then(|rest| {
-                    let parts: Vec<&str> = rest.splitn(2, "__").collect();
-                    parts.first().copied()
-                })
-            } else {
-                None
-            };
-            let is_mcp_readonly_cacheable = mcp_server
-                .is_some_and(|s| matches!(s, "builtin_memory" | "builtin_sqlite" | "builtin_github"));
-            if (!is_mcp_tool && Self::is_cacheable_read_only(tool_name)) || is_mcp_readonly_cacheable {
-                // 键算不出来（路径解析/mtime 失败）时 `None` → 跳过缓存，
-                // 宁可少命中也不返回陈旧内容
-                if let Some(cache_key) = Self::compute_cache_key(tool_name, args, &self.context) {
-                    if let Ok(mut cache) = self.result_cache.lock() {
-                        if let Some(cached) = cache.get_mut(&cache_key) {
-                            if cached.result.success {
-                                // M3 修复：更新访问时间戳，实现真正的 LRU
-                                cached.last_accessed = current_time_millis();
-                                tracing::debug!("工具 '{}' 缓存命中", tool_name);
-                                self.registry.record_usage(tool_name);
-                                return Ok(cached.result.clone().with_duration(0));
-                            }
+        // 3.8. 只读工具结果缓存检查（工具结果缓存）
+        // 对可缓存的只读幂等工具，按参数哈希查找缓存命中。
+        // 仅缓存 builtin 只读服务器（builtin_memory/builtin_sqlite/builtin_github）的工具：
+        // 自定义 stdio/HTTP MCP 服务器（Playwright、数据库等）有外部副作用，绝不缓存。
+        let mcp_server = if is_mcp_tool {
+            // mcp__{server}__{tool} → 取 server 段（tool 段本身可能含下划线，故从第 3 段起取）
+            tool_name.strip_prefix("mcp__").and_then(|rest| {
+                let parts: Vec<&str> = rest.splitn(2, "__").collect();
+                parts.first().copied()
+            })
+        } else {
+            None
+        };
+        let is_mcp_readonly_cacheable = mcp_server
+            .is_some_and(|s| matches!(s, "builtin_memory" | "builtin_sqlite" | "builtin_github"));
+        if (!is_mcp_tool && Self::is_cacheable_read_only(tool_name)) || is_mcp_readonly_cacheable {
+            // 键算不出来（路径解析/mtime 失败）时 `None` → 跳过缓存，
+            // 宁可少命中也不返回陈旧内容
+            if let Some(cache_key) = Self::compute_cache_key(tool_name, args, &self.context) {
+                if let Ok(mut cache) = self.result_cache.lock() {
+                    if let Some(cached) = cache.get_mut(&cache_key) {
+                        if cached.result.success {
+                            // M3 修复：更新访问时间戳，实现真正的 LRU
+                            cached.last_accessed = current_time_millis();
+                            tracing::debug!("工具 '{}' 缓存命中", tool_name);
+                            self.registry.record_usage(tool_name);
+                            return Ok(cached.result.clone().with_duration(0));
                         }
                     }
                 }
             }
+        }
 
-            // 4. 写操作前自动创建检查点（对所有写操作生效）
-            //
-            // 【v1.0.430 修正】原先是 `if is_mcp_tool || is_write_operation(...)`，
-            // 于是**任何** MCP 工具（含只读的 builtin_memory / builtin_sqlite /
-            // builtin_github）执行前都会 `clear_result_cache()` —— 清掉整个缓存。
-            //
-            // 后果：模型每次调一次只读 memory 工具，之前所有 `read_file` /
-            // `search_files` 的缓存条目全部作废。缓存命中率被显著拉低，
-            // 而这些 MCP 工具**根本没有文件副作用**。
-            //
-            // 改为：只对**确实有副作用**的 MCP 工具清缓存。
-            // builtin_* 三个是只读服务器（其结果在下面也走可缓存路径），
-            // 不清；其余自定义 stdio/HTTP MCP 可能有外部副作用，保持清。
-            let mcp_has_side_effects =
-                is_mcp_tool && !is_mcp_readonly_cacheable;
-            if mcp_has_side_effects || Self::is_write_operation(tool_name) {
-                // 写操作前清空结果缓存，确保后续读取获取最新文件内容
-                self.clear_result_cache();
-                // clone Arc 后立即释放 RwLockReadGuard，避免 guard 跨 await 持有（非 Send）
-                let callback = {
-                    let guard = self
-                        .context
-                        .checkpoint_callback
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner());
-                    guard.clone()
+        // 4. 写操作前自动创建检查点（对所有写操作生效）
+        //
+        // 【v1.0.430 修正】原先是 `if is_mcp_tool || is_write_operation(...)`，
+        // 于是**任何** MCP 工具（含只读的 builtin_memory / builtin_sqlite /
+        // builtin_github）执行前都会 `clear_result_cache()` —— 清掉整个缓存。
+        //
+        // 后果：模型每次调一次只读 memory 工具，之前所有 `read_file` /
+        // `search_files` 的缓存条目全部作废。缓存命中率被显著拉低，
+        // 而这些 MCP 工具**根本没有文件副作用**。
+        //
+        // 改为：只对**确实有副作用**的 MCP 工具清缓存。
+        // builtin_* 三个是只读服务器（其结果在下面也走可缓存路径），
+        // 不清；其余自定义 stdio/HTTP MCP 可能有外部副作用，保持清。
+        let mcp_has_side_effects = is_mcp_tool && !is_mcp_readonly_cacheable;
+        if mcp_has_side_effects || Self::is_write_operation(tool_name) {
+            // 写操作前清空结果缓存，确保后续读取获取最新文件内容
+            self.clear_result_cache();
+            // clone Arc 后立即释放 RwLockReadGuard，避免 guard 跨 await 持有（非 Send）
+            let callback = {
+                let guard = self
+                    .context
+                    .checkpoint_callback
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.clone()
+            };
+            if let Some(ref callback) = callback {
+                let affected_files = if is_mcp_tool {
+                    // MCP 工具可能影响任何文件，无法确定具体文件
+                    Vec::new()
+                } else {
+                    Self::extract_affected_files(tool_name, args)
                 };
-                if let Some(ref callback) = callback {
-                    let affected_files = if is_mcp_tool {
-                        // MCP 工具可能影响任何文件，无法确定具体文件
-                        Vec::new()
-                    } else {
-                        Self::extract_affected_files(tool_name, args)
-                    };
-                    let description = format!("自动检查点: {} 执行前", tool_name);
-                    callback
-                        .create_checkpoint_before_write(&description, affected_files)
-                        .await;
-                }
-
-                // 4.5. 捕获撤销操作（仅对非 MCP 的写操作生效）
-                if !is_mcp_tool {
-                    self.capture_undo_action(tool_name, args).await;
-                }
+                let description = format!("自动检查点: {} 执行前", tool_name);
+                callback
+                    .create_checkpoint_before_write(&description, affected_files)
+                    .await;
             }
 
-            // 5. MCP 工具走 MCP 执行路径
-            if is_mcp_tool {
-                let result = self.execute_mcp_tool(tool_name, args).await?;
-                let duration = start.elapsed().as_millis() as u64;
-                self.registry.record_usage(tool_name);
-                return Ok(result.with_duration(duration));
+            // 4.5. 捕获撤销操作（仅对非 MCP 的写操作生效）
+            if !is_mcp_tool {
+                self.capture_undo_action(tool_name, args).await;
             }
+        }
 
-            // 6. 非 MCP 工具：查找工具定义并执行
-            let tool = self.registry.get(tool_name).ok_or_else(|| {
-                let mut candidates = self.registry.names();
-                candidates.extend(self.registry.mcp_catalog_tool_names());
-                let suggestion = format_tool_suggestion(tool_name, &candidates);
-                ToolError::ToolNotFound(format!("{}{}", tool_name, suggestion))
-            })?;
+        // 5. MCP 工具走 MCP 执行路径
+        if is_mcp_tool {
+            let result = self.execute_mcp_tool(tool_name, args).await?;
+            let duration = start.elapsed().as_millis() as u64;
+            self.registry.record_usage(tool_name);
+            return Ok(result.with_duration(duration));
+        }
 
-            // R13-F7: 不在 debug 日志记录完整参数（可能含敏感信息如文件内容/token）
-            tracing::debug!("执行工具: {}", tool_name);
+        // 6. 非 MCP 工具：查找工具定义并执行
+        let tool = self.registry.get(tool_name).ok_or_else(|| {
+            let mut candidates = self.registry.names();
+            candidates.extend(self.registry.mcp_catalog_tool_names());
+            let suggestion = format_tool_suggestion(tool_name, &candidates);
+            ToolError::ToolNotFound(format!("{}{}", tool_name, suggestion))
+        })?;
 
-            // 6.5. 自定义工具走自定义命令执行路径
-            //
-            // v1.0.434：判据补上 `custom_command.is_some()`。
-            // 仅凭 `Custom(_)` 分类就分流是**危险**的 —— `script` 曾注册成
-            // `ToolCategory::Custom("script")`，于是每次调用都落进本分支、
-            // 取不到 command、0ms 秒失败「未配置 command」（22:58:50 现场），
-            // 自引入起从未真正执行过。
-            //
-            // 为什么加上这个条件不会误伤真正的自定义工具：配置里的自定义工具
-            // 一律经 `register_custom_tools` 注册并 `with_custom_command(..)`，
-            // `custom_command` 恒为 `Some`（空串由 execute_custom_tool 单独报错）。
-            // 因此「Custom 分类 + 没有 command」**只可能是**内置工具被误标，
-            // 必须放行给下面的内置分发，而不是死在这里。
-            if matches!(tool.category, ToolCategory::Custom(_)) && tool.custom_command.is_some() {
-                let tool_name_owned = tool_name.to_string();
-                let args_owned = args.clone();
-                let tool_def = tool.clone();
-                let context = self.context.clone();
-                let timeout_result = tokio::time::timeout(tool_timeout, async move {
-                    Self::execute_custom_tool(&tool_name_owned, &args_owned, &tool_def, &context).await
-                })
-                .await;
+        // R13-F7: 不在 debug 日志记录完整参数（可能含敏感信息如文件内容/token）
+        tracing::debug!("执行工具: {}", tool_name);
 
-                let result = match timeout_result {
-                    Ok(exec_result) => exec_result?,
-                    Err(_) => {
-                        return Ok(ToolExecutionResult::failure(
+        // 6.5. 自定义工具走自定义命令执行路径
+        //
+        // v1.0.434：判据补上 `custom_command.is_some()`。
+        // 仅凭 `Custom(_)` 分类就分流是**危险**的 —— `script` 曾注册成
+        // `ToolCategory::Custom("script")`，于是每次调用都落进本分支、
+        // 取不到 command、0ms 秒失败「未配置 command」（22:58:50 现场），
+        // 自引入起从未真正执行过。
+        //
+        // 为什么加上这个条件不会误伤真正的自定义工具：配置里的自定义工具
+        // 一律经 `register_custom_tools` 注册并 `with_custom_command(..)`，
+        // `custom_command` 恒为 `Some`（空串由 execute_custom_tool 单独报错）。
+        // 因此「Custom 分类 + 没有 command」**只可能是**内置工具被误标，
+        // 必须放行给下面的内置分发，而不是死在这里。
+        if matches!(tool.category, ToolCategory::Custom(_)) && tool.custom_command.is_some() {
+            let tool_name_owned = tool_name.to_string();
+            let args_owned = args.clone();
+            let tool_def = tool.clone();
+            let context = self.context.clone();
+            let timeout_result = tokio::time::timeout(tool_timeout, async move {
+                Self::execute_custom_tool(&tool_name_owned, &args_owned, &tool_def, &context).await
+            })
+            .await;
+
+            let result = match timeout_result {
+                Ok(exec_result) => exec_result?,
+                Err(_) => {
+                    return Ok(ToolExecutionResult::failure(
                             tool_name,
                             format!(
                                 "工具 '{}' 执行超时（{}秒），进程已终止。\
@@ -1115,104 +1118,104 @@ impl ToolExecutor {
                             ),
                         )
                         .with_duration(timeout_secs * 1000));
+                }
+            };
+
+            let duration = start.elapsed().as_millis() as u64;
+            let result = result.with_duration(duration);
+            self.registry.record_usage(tool_name);
+            tracing::debug!("自定义工具执行完成: {} (耗时: {}ms)", tool_name, duration);
+            return Ok(result);
+        }
+
+        // 6.5-bis v1.0.434：「Custom 分类但没有 command」= 内置工具被误标分类。
+        // 这里**不能**报错（否则就是 22:58:50 那次 `script` 永久失效的复现），
+        // 只能留下诊断线索后继续走下面的内置分发。
+        if matches!(tool.category, ToolCategory::Custom(_)) && tool.custom_command.is_none() {
+            tracing::warn!(
+                "工具 '{}' 注册为 Custom 分类但没有 custom_command，疑似内置工具的分类被填错；\
+                     已放行给内置分发，请修正注册处的 ToolCategory",
+                tool_name
+            );
+        }
+
+        // 6.5. 后台命令执行拦截：run_command 的 run_in_background 参数
+        if tool_name == "run_command" {
+            if let Some(true) = args.get("run_in_background").and_then(|v| v.as_bool()) {
+                // 后台执行模式
+                let command = match get_string_arg(args, "command") {
+                    Ok(cmd) => cmd,
+                    Err(_) => {
+                        return Ok(ToolExecutionResult::failure(
+                            "run_command",
+                            "缺少必需参数 command",
+                        ));
                     }
                 };
 
-                let duration = start.elapsed().as_millis() as u64;
-                let result = result.with_duration(duration);
-                self.registry.record_usage(tool_name);
-                tracing::debug!("自定义工具执行完成: {} (耗时: {}ms)", tool_name, duration);
-                return Ok(result);
-            }
+                // 检查危险命令（破坏性命令硬拦截，绝不弹窗）
+                if is_dangerous_command(command) {
+                    return Ok(ToolExecutionResult::failure(
+                        "run_command",
+                        format!("危险命令被阻止: {}", command),
+                    ));
+                }
 
-            // 6.5-bis v1.0.434：「Custom 分类但没有 command」= 内置工具被误标分类。
-            // 这里**不能**报错（否则就是 22:58:50 那次 `script` 永久失效的复现），
-            // 只能留下诊断线索后继续走下面的内置分发。
-            if matches!(tool.category, ToolCategory::Custom(_)) && tool.custom_command.is_none() {
-                tracing::warn!(
-                    "工具 '{}' 注册为 Custom 分类但没有 custom_command，疑似内置工具的分类被填错；\
-                     已放行给内置分发，请修正注册处的 ToolCategory",
-                    tool_name
-                );
-            }
+                // 白名单门（与前台路径一致）：未放行则走用户审批，绝不硬失败
+                if let Err(reason) = is_command_allowed(&self.context, command) {
+                    return Err(ToolError::RequiresApproval(reason));
+                }
 
-            // 6.5. 后台命令执行拦截：run_command 的 run_in_background 参数
-            if tool_name == "run_command" {
-                if let Some(true) = args.get("run_in_background").and_then(|v| v.as_bool()) {
-                    // 后台执行模式
-                    let command = match get_string_arg(args, "command") {
-                        Ok(cmd) => cmd,
-                        Err(_) => {
-                            return Ok(ToolExecutionResult::failure(
-                                "run_command",
-                                "缺少必需参数 command",
-                            ));
-                        }
-                    };
+                let cwd = match get_optional_string_arg(args, "cwd") {
+                    Some(p) => match resolve_path(p, &self.context) {
+                        Ok(path) => path,
+                        Err(e) => return Err(e),
+                    },
+                    None => PathBuf::from(&self.context.working_dir),
+                };
 
-                    // 检查危险命令（破坏性命令硬拦截，绝不弹窗）
-                    if is_dangerous_command(command) {
+                match self.spawn_background_process(command, &cwd).await {
+                    Ok(launch) => {
+                        let duration = start.elapsed().as_millis() as u64;
+                        self.registry.record_usage(tool_name);
+                        let msg = format_background_launch(&launch, command, &cwd);
+                        return Ok(ToolExecutionResult::success("run_command", msg)
+                            .with_duration(duration));
+                    }
+                    Err(e) => {
                         return Ok(ToolExecutionResult::failure(
                             "run_command",
-                            format!("危险命令被阻止: {}", command),
+                            format!("启动后台命令失败: {}", e),
                         ));
                     }
-
-                    // 白名单门（与前台路径一致）：未放行则走用户审批，绝不硬失败
-                    if let Err(reason) = is_command_allowed(&self.context, command) {
-                        return Err(ToolError::RequiresApproval(reason));
-                    }
-
-                    let cwd = match get_optional_string_arg(args, "cwd") {
-                        Some(p) => match resolve_path(p, &self.context) {
-                            Ok(path) => path,
-                            Err(e) => return Err(e),
-                        },
-                        None => PathBuf::from(&self.context.working_dir),
-                    };
-
-                    match self.spawn_background_process(command, &cwd).await {
-                        Ok(launch) => {
-                            let duration = start.elapsed().as_millis() as u64;
-                            self.registry.record_usage(tool_name);
-                            let msg = format_background_launch(&launch, command, &cwd);
-                            return Ok(ToolExecutionResult::success("run_command", msg)
-                                .with_duration(duration));
-                        }
-                        Err(e) => {
-                            return Ok(ToolExecutionResult::failure(
-                                "run_command",
-                                format!("启动后台命令失败: {}", e),
-                            ));
-                        }
-                    }
                 }
             }
+        }
 
-            // 6.5b. 超时转后台执行：run_command 的 timeout_to_background 参数
-            // 当命令超时后不终止进程，而是将其保留为后台进程，返回后台进程 ID。
-            // 用户可通过 check_command 工具查询后续输出。
-            if tool_name == "run_command" {
-                if let Some(true) = args.get("timeout_to_background").and_then(|v| v.as_bool()) {
-                    self.registry.record_usage(tool_name);
-                    return self.execute_run_command_timeout_to_background(args).await;
-                }
+        // 6.5b. 超时转后台执行：run_command 的 timeout_to_background 参数
+        // 当命令超时后不终止进程，而是将其保留为后台进程，返回后台进程 ID。
+        // 用户可通过 check_command 工具查询后续输出。
+        if tool_name == "run_command" {
+            if let Some(true) = args.get("timeout_to_background").and_then(|v| v.as_bool()) {
+                self.registry.record_usage(tool_name);
+                return self.execute_run_command_timeout_to_background(args).await;
             }
+        }
 
-            // 6.6. 后台命令管理工具
-            // 7. 分发执行工具（使用工具级超时包装执行）
-            let tool_name_owned = tool_name.to_string();
-            let args_owned = args.clone();
-            let context = self.context.clone();
-            let timeout_result = tokio::time::timeout(tool_timeout, async move {
-                match_tool_and_execute(&tool_name_owned, &args_owned, &context, self).await
-            })
-            .await;
+        // 6.6. 后台命令管理工具
+        // 7. 分发执行工具（使用工具级超时包装执行）
+        let tool_name_owned = tool_name.to_string();
+        let args_owned = args.clone();
+        let context = self.context.clone();
+        let timeout_result = tokio::time::timeout(tool_timeout, async move {
+            match_tool_and_execute(&tool_name_owned, &args_owned, &context, self).await
+        })
+        .await;
 
-            let result = match timeout_result {
-                Ok(exec_result) => exec_result?,
-                Err(_) => {
-                    return Ok(ToolExecutionResult::failure(
+        let result = match timeout_result {
+            Ok(exec_result) => exec_result?,
+            Err(_) => {
+                return Ok(ToolExecutionResult::failure(
                         tool_name,
                         format!(
                             "工具 '{}' 执行超时（{}秒），进程已终止。\
@@ -1225,59 +1228,59 @@ impl ToolExecutor {
                         ),
                     )
                     .with_duration(timeout_secs * 1000));
-                }
-            };
+            }
+        };
 
-            let duration = start.elapsed().as_millis() as u64;
-            let result = result.with_duration(duration).pre_compress();
+        let duration = start.elapsed().as_millis() as u64;
+        let result = result.with_duration(duration).pre_compress();
 
-            tracing::debug!("工具执行完成: {} (耗时: {}ms)", tool_name, duration);
+        tracing::debug!("工具执行完成: {} (耗时: {}ms)", tool_name, duration);
 
-            // R9-IMPROVE-002: 借鉴 jcode `cap_tool_output_for_history`，
-            // 限制工具输出大小（512KB），保护会话历史和 prompt cache。
-            // 超过限制时截断并添加可见提示，引导 Agent 使用文件重定向。
-            //
-            // 【v1.0.430 修正顺序】**先封顶、再写缓存**。
-            // 原顺序是「先写缓存、后封顶」，而缓存命中时直接 `return` 跳过封顶 ——
-            // 于是同一份超 512KB 的输出：第一次被封顶，第二次（命中）却原样返回，
-            // **大输出可以靠缓存绕过封顶**，且缓存越大越容易命中。
-            // 封顶后写入则命中与未命中路径**输出一致**，封顶是真正的最后一道。
-            let result = Self::cap_tool_output(tool_name, result);
+        // R9-IMPROVE-002:
+        // 限制工具输出大小（512KB），保护会话历史和 prompt cache。
+        // 超过限制时截断并添加可见提示，引导 Agent 使用文件重定向。
+        //
+        // 【v1.0.430 修正顺序】**先封顶、再写缓存**。
+        // 原顺序是「先写缓存、后封顶」，而缓存命中时直接 `return` 跳过封顶 ——
+        // 于是同一份超 512KB 的输出：第一次被封顶，第二次（命中）却原样返回，
+        // **大输出可以靠缓存绕过封顶**，且缓存越大越容易命中。
+        // 封顶后写入则命中与未命中路径**输出一致**，封顶是真正的最后一道。
+        let result = Self::cap_tool_output(tool_name, result);
 
-            // 缓存只存**已封顶**的结果（与命中返回的内容口径一致）
-            if result.success && Self::is_cacheable_read_only(tool_name) {
-                if let Some(cache_key) = Self::compute_cache_key(tool_name, args, &self.context) {
-                    if let Ok(mut cache) = self.result_cache.lock() {
-                        if cache.len() >= self.result_cache_capacity {
-                            if let Some(oldest_key) = cache
-                                .iter()
-                                .min_by_key(|(_, v)| v.last_accessed)
-                                .map(|(k, _)| k.clone())
-                            {
-                                cache.remove(&oldest_key);
-                            }
+        // 缓存只存**已封顶**的结果（与命中返回的内容口径一致）
+        if result.success && Self::is_cacheable_read_only(tool_name) {
+            if let Some(cache_key) = Self::compute_cache_key(tool_name, args, &self.context) {
+                if let Ok(mut cache) = self.result_cache.lock() {
+                    if cache.len() >= self.result_cache_capacity {
+                        if let Some(oldest_key) = cache
+                            .iter()
+                            .min_by_key(|(_, v)| v.last_accessed)
+                            .map(|(k, _)| k.clone())
+                        {
+                            cache.remove(&oldest_key);
                         }
-                        cache.insert(
-                            cache_key,
-                            CachedToolResult {
-                                result: result.clone(),
-                                last_accessed: current_time_millis(),
-                            },
-                        );
                     }
+                    cache.insert(
+                        cache_key,
+                        CachedToolResult {
+                            result: result.clone(),
+                            last_accessed: current_time_millis(),
+                        },
+                    );
                 }
             }
+        }
 
-            // v1.0.440：首次装载的延迟工具 —— 把它的使用指南附在本次结果末尾。
-            // 指南原本每轮都在 Tier1 里，延迟后不在了；装载这一刻补一次，
-            // 后续轮次该工具已在清单里，模型能直接看到 schema，无需再补。
-            let result = if deferred_hint.is_empty() {
-                result
-            } else {
-                Self::attach_deferred_notice(result, &deferred_hint)
-            };
+        // v1.0.440：首次装载的延迟工具 —— 把它的使用指南附在本次结果末尾。
+        // 指南原本每轮都在 Tier1 里，延迟后不在了；装载这一刻补一次，
+        // 后续轮次该工具已在清单里，模型能直接看到 schema，无需再补。
+        let result = if deferred_hint.is_empty() {
+            result
+        } else {
+            Self::attach_deferred_notice(result, &deferred_hint)
+        };
 
-            Ok(result)
+        Ok(result)
     }
 
     /// 生成「延迟工具已装载」的一次性说明（随本次工具结果交给模型）
@@ -1355,7 +1358,7 @@ impl ToolExecutor {
 
     /// 并发执行多个工具调用
     ///
-    /// 对标 Claude Code 的 StreamingToolExecutor 并发执行。
+    /// 对标 StreamingToolExecutor 并发执行。
     /// 使用 tokio::spawn 并行执行所有工具调用，等待全部完成后返回结果。
     /// 适用于已通过分区器确认可并发执行的工具（只读、无副作用）。
     ///
@@ -1424,5 +1427,4 @@ impl ToolExecutor {
             })
             .collect()
     }
-
 }

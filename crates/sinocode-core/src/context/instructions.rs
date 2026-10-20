@@ -31,7 +31,7 @@ pub(super) fn find_instruction_file(dir: &Path) -> Option<PathBuf> {
 ///
 /// 发现顺序（优先级从高到低）：
 /// 1. `~/.sinocode/SINOCODE.md`（sinocode 原生）
-/// 2. `~/.config/sinocode/SINOCODE.md`（XDG 标准，借鉴 jcode 的多路径查找）
+/// 2. `~/.config/sinocode/SINOCODE.md`（XDG 标准，多路径查找）
 /// 3. `~/.claude/CLAUDE.md`（Claude Code 兼容）
 pub(super) fn find_global_instructions() -> Option<PathBuf> {
     let file_names = ["SINOCODE.md", "AGENTS.md", "CLAUDE.md"];
@@ -151,7 +151,7 @@ pub(super) fn process_imports(content: &str, base_dir: &Path, depth: u32) -> Str
 
 /// 读取项目指令文件（层级发现）
 ///
-/// 对标 Claude Code 的 5 级 CLAUDE.md 层级和 Codex 的 AGENTS.md 层级发现。
+/// 对标 5 级 CLAUDE.md 层级和 AGENTS.md 层级发现。
 ///
 /// # 发现顺序（从低到高优先级）
 /// 1. **全局**：`~/.sinocode/SINOCODE.md`（用户级，所有项目通用）

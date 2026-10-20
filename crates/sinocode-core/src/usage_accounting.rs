@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 用量核算 (Usage Accounting)
 // =============================================================================
-// 借鉴 Reasonix `internal/usagecatalog/catalog.go`：
+
 // - 权威数据源：按日追加的用量 JSONL 日志（~/.sinocode/usage/YYYY-MM-DD.jsonl）
 // - 聚合投影：SQLite 数据库（rusqlite bundled）作为可丢弃的聚合投影，
 //   查询时从权威 JSONL 重建，保证投影永远与 JSONL 一致，无双重计数

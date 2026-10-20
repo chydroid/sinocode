@@ -642,9 +642,12 @@ mod tests {
         assert!(text.contains("已完成 1/3"), "进度文案: {}", text);
         assert!(text.contains("explore-2"), "进度文案: {}", text);
         assert!(text.contains("a.rs:42"), "首行结论必须在: {}", text);
-        assert!(text.contains("重复派发"), "必须提醒模型不要重复派发: {}", text);
+        assert!(
+            text.contains("重复派发"),
+            "必须提醒模型不要重复派发: {}",
+            text
+        );
     }
-
 
     /// v1.0.447：过期任务必须在**常规迭代**里就被回收。
     ///
@@ -761,5 +764,4 @@ mod tests {
         assert!(done[0].outcome.model_text().contains("dev server 已启动"));
         assert!(reg.is_empty());
     }
-
 }

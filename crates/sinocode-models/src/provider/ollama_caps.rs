@@ -33,7 +33,7 @@ pub struct OllamaCapabilities {
 /// 探测 Ollama 本地服务能力
 ///
 /// 调用 `http://host:11434/api/tags` 列出已安装的本地模型，并判断是否含视觉模型。
-/// 借鉴 OpenCode/Continue 的本地模型发现机制。
+/// 本地模型发现机制。
 ///
 /// # 参数
 /// - `base_url`: Ollama 根地址（如 `http://localhost:11434`，**不含 `/v1`**）

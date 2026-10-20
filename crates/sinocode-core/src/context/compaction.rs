@@ -4,7 +4,7 @@
 
 use super::*;
 
-/// 紧急截断工具输出（借鉴 jcode `emergency_truncated_tool_result`）
+/// 紧急截断工具输出
 ///
 /// 与 `truncate_str` 只保留头部不同，此函数保留 head + tail，
 /// 中间用省略号替代。工具输出的开头通常包含状态信息，
@@ -28,7 +28,7 @@ pub fn emergency_truncate_tool_result(content: &str, max_chars: usize) -> String
     )
 }
 
-/// 工具输出历史保留截断（借鉴 jcode `cap_tool_output_for_history`）
+/// 工具输出历史保留截断
 ///
 /// 工具返回的输出在写入对话历史前，如果超过 `MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY`
 /// (512KB) 则截断并附说明。这是保护 prompt cache、远程协议和会话历史的硬性上限。
@@ -129,7 +129,7 @@ pub fn hard_cap_tool_output(output: &str) -> String {
     )
 }
 
-/// 上下文溢出保护：执行期对单条工具输出做预算控制（借鉴 jcode `guard_context_overflow`）
+/// 上下文溢出保护：执行期对单条工具输出做预算控制
 ///
 /// 在工具执行返回后立即检查：当前已用 token + 输出预估 token 是否会超过
 /// `token_budget * 0.90`，或单条输出本身是否超过 `token_budget * 0.30`。
@@ -190,7 +190,7 @@ pub fn guard_context_overflow(
     )
 }
 
-/// 紧急批量截断工具输出（借鉴 jcode `emergency_truncate_tool_results`）
+/// 紧急批量截断工具输出
 ///
 /// 遍历消息列表，对 tool 角色的消息内容进行 head+tail 截断。
 /// 返回被截断的消息数量。
@@ -211,13 +211,13 @@ pub fn emergency_truncate_tool_results(messages: &mut [ChatMessage], max_chars: 
 
 /// 紧急批量截断工具输出（使用默认 4000 字符上限）
 ///
-/// 借鉴 jcode `EMERGENCY_TOOL_RESULT_MAX_CHARS`：在 force_compact 场景下，
+/// 在 force_compact 场景下
 /// 使用 4000 字符作为紧急截断上限，最大限度释放上下文空间。
 pub fn emergency_truncate_tool_results_default(messages: &mut [ChatMessage]) -> usize {
     emergency_truncate_tool_results(messages, EMERGENCY_TOOL_RESULT_MAX_CHARS)
 }
 
-/// 检测错误是否为请求 payload 过大错误（借鉴 jcode `is_request_payload_too_large_error`）
+/// 检测错误是否为请求 payload 过大错误
 ///
 /// 不同 provider 对 payload 过大的表述不同，覆盖常见模式：
 /// - HTTP 413 Payload Too Large
@@ -227,7 +227,7 @@ pub fn emergency_truncate_tool_results_default(messages: &mut [ChatMessage]) -> 
 /// # 413 状态码独立匹配（修复 bug）
 ///
 /// 原实现 `lower.contains("413")` 会把 "version 4130" / "id=4134" 等误判为 413 错误。
-/// 借鉴 jcode `contains_independent_status_code`：只在 413 作为独立 token 出现时
+/// 只在 413 作为独立 token 出现时
 /// 才匹配（前后是非数字字符或字符串边界）。
 pub fn is_request_payload_too_large_error(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
@@ -241,7 +241,7 @@ pub fn is_request_payload_too_large_error(error: &str) -> bool {
         || contains_independent_status_code(&lower, "413")
 }
 
-/// 检测字符串中是否包含独立的状态码 token（借鉴 jcode `contains_independent_status_code`）
+/// 检测字符串中是否包含独立的状态码 token
 ///
 /// "独立" 指状态码前后均为非数字字符或字符串边界，避免 "4130" / "1413" 等被误匹配。
 /// 例如：
@@ -273,7 +273,7 @@ pub(super) fn contains_independent_status_code(haystack: &str, code: &str) -> bo
     false
 }
 
-/// HTTP 413 错误时按字节预算剥离最老的图片（借鉴 jcode `emergency_strip_large_images`）
+/// HTTP 413 错误时按字节预算剥离最老的图片
 ///
 /// 当 provider 返回 413 Payload Too Large 时，往往是因为消息中累积了过多的 inline base64
 /// 图片。此函数从最老的图片开始剥离，直到总字节低于 `byte_budget` 或没有图片可剥离。
@@ -281,7 +281,7 @@ pub(super) fn contains_independent_status_code(haystack: &str, code: &str) -> bo
 /// 剥离的图片会被替换为文本标记 `[Image omitted during emergency context recovery...]`，
 /// 保留消息结构完整性。
 ///
-/// # 图片分类型策略（借鉴 jcode `image 分类型截断`）
+/// # 图片分类型策略
 ///
 /// - `Base64` 图片：计入 payload 字节预算，超限时优先剥离
 /// - `Url` 图片：不计入 payload（provider 服务端拉取），**永不剥离**
@@ -351,7 +351,7 @@ pub fn emergency_strip_large_images(messages: &mut [ChatMessage], byte_budget: u
     stripped
 }
 
-/// 图片类型计数（借鉴 jcode `count_images_by_type`）
+/// 图片类型计数
 ///
 /// 用于诊断和日志：统计消息列表中各类图片的数量与字节占用。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -364,7 +364,7 @@ pub struct ImageTypeCounts {
     pub url_count: usize,
 }
 
-/// 统计消息列表中各类型图片的数量与字节占用（借鉴 jcode `count_images_by_type`）
+/// 统计消息列表中各类型图片的数量与字节占用
 ///
 /// 用于 emergency_strip_large_images 前后的诊断对比，观察剥离效果。
 pub fn count_images_by_type(messages: &[ChatMessage]) -> ImageTypeCounts {
@@ -391,7 +391,7 @@ pub fn count_images_by_type(messages: &[ChatMessage]) -> ImageTypeCounts {
     counts
 }
 
-/// 带选项的紧急图片剥离（借鉴 jcode `emergency_strip_large_images_with_options`）
+/// 带选项的紧急图片剥离
 ///
 /// 与 [`emergency_strip_large_images`] 的区别：
 /// - `preserve_latest`: 为 true 时，保留最后一条 Base64 图片（即便超预算），
@@ -503,10 +503,10 @@ pub fn emergency_strip_large_images_with_options(
     stripped
 }
 
-/// 紧急压缩：二分递减寻找能装进预算的 cutoff（借鉴 jcode `hard_compact`）
+/// 紧急压缩：二分递减寻找能装进预算的 cutoff
 ///
 /// 当上下文超过 `CRITICAL_THRESHOLD_RATIO` (95%) 时，需要紧急压缩。
-/// 借鉴 jcode 的二分递减算法：
+/// 二分递减算法：
 ///
 /// 1. 从 `RECENT_TURNS_TO_KEEP` (10) 开始尝试
 /// 2. 用 `safe_compaction_cutoff` 确保 tool_use/tool_result 配对安全
@@ -589,7 +589,7 @@ pub fn hard_compact_with_binary_decrease(messages: &[ChatMessage], token_budget:
     }
 }
 
-/// 安全压缩截止点（借鉴 jcode `safe_compaction_cutoff`）
+/// 安全压缩截止点
 ///
 /// 压缩时将消息分为两段：`[..cutoff]` 为待压缩（丢弃）的前缀，
 /// `[cutoff..]` 为保留的近期后缀。若保留段中存在 `tool` 消息，
@@ -658,7 +658,7 @@ pub fn safe_compaction_cutoff(messages: &[ChatMessage], initial_cutoff: usize) -
     0
 }
 
-/// 按字节截断到最近的 UTF-8 字符边界（借鉴 jcode `truncate_str_boundary`）
+/// 按字节截断到最近的 UTF-8 字符边界
 ///
 /// 如果 `max_bytes` 落在多字节字符中间，向前回退到最近的字符边界，
 /// 避免切坏 UTF-8 多字节字符（如中文、emoji）。
@@ -678,7 +678,7 @@ pub fn content_char_boundary(s: &str, max_bytes: usize) -> usize {
 
 /// 安全截断字符串到指定字节上限（不切坏 UTF-8 多字节字符）
 ///
-/// 借鉴 jcode `truncate_str_boundary`：返回截断后的字符串切片。
+/// 返回截断后的字符串切片。
 /// 若 `max_bytes` 落在多字节字符中间，向前回退到最近的字符边界。
 pub fn truncate_str_boundary(s: &str, max_bytes: usize) -> &str {
     let boundary = content_char_boundary(s, max_bytes);
@@ -687,7 +687,7 @@ pub fn truncate_str_boundary(s: &str, max_bytes: usize) -> &str {
 
 /// 安全从尾部截取字符串（不切坏 UTF-8 多字节字符）
 ///
-/// 借鉴 jcode `tail_str_boundary`：向后寻找字符边界。
+/// 向后寻找字符边界。
 /// 若 `len - max_bytes` 落在多字节字符中间，向后推进到下一个边界。
 pub fn tail_str_boundary(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
@@ -700,7 +700,7 @@ pub fn tail_str_boundary(s: &str, max_bytes: usize) -> &str {
     &s[start..]
 }
 
-/// 头尾保留风格截断（借鉴 MiMo-Code checkpoint.ts truncateVerbatimUserMsg）
+/// 头尾保留风格截断
 ///
 /// 当内容超过 `head_ratio + tail_ratio` 预算时，保留头部 `head_ratio` 比例 +
 /// 尾部 `tail_ratio` 比例，中间插入省略标记。适合截断用户输入、
@@ -737,7 +737,7 @@ pub fn truncate_with_head_tail(
 
 /// 软裁剪工具输出：保留头 + 尾，中间截断
 ///
-/// 借鉴 MiMo-Code prune.ts SOFT_TRIM 策略：
+/// 策略：
 /// 当输出 > SOFT_TRIM_THRESHOLD (4096) 时，保留头 SOFT_TRIM_KEEP_HEAD (1536)
 /// + 尾 SOFT_TRIM_KEEP_TAIL (1536)，中间用截断标记替代。
 pub(super) fn soft_trim_tool_output(content: &str) -> String {
@@ -755,7 +755,7 @@ pub(super) fn soft_trim_tool_output(content: &str) -> String {
 
 /// 硬截断工具输出：保留头一半 + 尾四分之一
 ///
-/// 借鉴 jcode `emergency_truncated_tool_result`：
+
 /// 当输出极端膨胀（>12KB）时，保留 max/2 头部 + max/4 尾部，
 /// 确保 LLM 既能看到关键开头（如错误栈起始、JSON 结构头），
 /// 也能看到结尾（如最后一个错误、返回码、汇总行）。
@@ -775,7 +775,7 @@ pub(super) fn hard_truncate_tool_output(content: &str, max_chars: usize) -> Stri
 
 /// 微压缩工具输出（三级分级策略）
 ///
-/// Phase 1 精细化（替代旧版简单截断），借鉴 jcode + MiMo-Code：
+/// Phase 1 精细化（替代旧版简单截断）
 ///
 /// 1. **结构化工具输出永不压缩**（read_file/log/diff/search 等）——
 ///    TOOL_OUTPUT_SKIP_MARKERS 保护，含 optimize 后重写的 "[META:"。
@@ -784,11 +784,11 @@ pub(super) fn hard_truncate_tool_output(content: &str, max_chars: usize) -> Stri
 ///
 /// 2. **短输出（< 2KB）**：完全跳过，零开销。
 ///
-/// 3. **中等输出（2KB - 12KB）**：软裁剪（借鉴 MiMo SOFT_TRIM），
+/// 3. **中等输出（2KB - 12KB）**：软裁剪
 ///    保留头 1536 + 尾 1536 字符。错误栈的函数签名在头几行、
 ///    根因错误在尾几行，这两段对 LLM 诊断最关键。
 ///
-/// 4. **长输出（> 12KB）**：硬截断（借鉴 jcode emergency_truncated），
+/// 4. **长输出（> 12KB）**：硬截断
 ///    保留 max/2 头 + max/4 尾。确保 JSON/表格头部结构可见、
 ///    汇总行/退出码可见，中间重复数据丢弃。
 ///

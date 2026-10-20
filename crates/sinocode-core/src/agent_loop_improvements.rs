@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - Agent 循环改进 (Agent Loop Improvements)
 // =============================================================================
-// 借鉴主流 Agent 框架（LangChain、AutoGPT、Cline）的改进：
+// 本模块提供的主流改进：
 // 1. 反思（Reflection）：工具执行后评估结果，决定下一步
 // 2. 规划（Planning）：任务分解和计划生成
 // 3. 自我修正（Self-Correction）：工具失败时自动调整
@@ -9,9 +9,9 @@
 // 5. 进度追踪（Progress Tracking）：任务进度可视化
 //
 // ⚠️ 模块状态：孤岛模块（island）
-//    - 改进策略已完整实现，但尚未接入 agent.rs 的 Agent Loop 主循环
+//    - 改进策略已完整实现，但尚未接入 agent/ 的 Agent Loop 主循环
 //    - 接入前不应在 UI 或文档中宣称支持
-//    - 接入计划：将 Reflection/Planning/Self-Correction 策略接入 agent.rs 的
+//    - 接入计划：将 Reflection/Planning/Self-Correction 策略接入 agent/ 的
 //      handle_event 和 process_tool_result 流程
 //
 // 解决的问题：
@@ -662,9 +662,9 @@ impl ErrorRecoveryEngine {
         // 指数退避：delay = 2^(attempt-1) * 1000ms。attempt 是公开入参、可传 0，
         // 用 saturating 运算同时防下溢与乘积溢出（attempt=0 时取 2^0=1s 基准），
         // 避免 debug panic / release 回绕导致延迟失真。
-        let retry_delay_ms =
-            (1000u64.saturating_mul(2u64.saturating_pow((attempt.saturating_sub(1)) as u32)))
-                .min(30000);
+        let retry_delay_ms = (1000u64
+            .saturating_mul(2u64.saturating_pow((attempt.saturating_sub(1)) as u32)))
+        .min(30000);
         match category {
             ErrorCategory::Retryable => ErrorRecovery {
                 category,
@@ -859,7 +859,7 @@ impl ProgressTracker {
 // =============================================================================
 // 嵌套代理系统 (Nested Agents / Sub-Agent Scheduling)
 // =============================================================================
-// 借鉴 jcode 的 Nested Agent 和 Sub-Agent 调度设计：
+// Nested Agent 和 Sub-Agent 调度设计：
 // - 主 Agent 可以派生子 Agent 处理特定子任务
 // - 子 Agent 拥有独立的上下文窗口
 // - 支持并行派发和结果合并

@@ -1,8 +1,7 @@
 use super::*;
 
 impl AgentLoop {
-
-        /// 登记一个异步工具任务（后台任务已在调用方构造为 Future）。
+    /// 登记一个异步工具任务（后台任务已在调用方构造为 Future）。
     pub(crate) fn register_async_tool<F>(&mut self, meta: crate::async_tool::AsyncTaskMeta, fut: F)
     where
         F: std::future::Future<Output = crate::async_tool::AsyncToolOutcome> + Send + 'static,
@@ -54,11 +53,8 @@ impl AgentLoop {
             // 子代理批次的 SubagentStop 生命周期 hook：派发时只发了 Start，
             // 批完成（在后台任务里）才有机会发 Stop —— 那里拿不到 &self，故在此补发。
             if is_subagent_batch {
-                self.notify_lifecycle_hook(
-                    HookEvent::SubagentStop,
-                    Some("run_subagents_parallel"),
-                )
-                .await;
+                self.notify_lifecycle_hook(HookEvent::SubagentStop, Some("run_subagents_parallel"))
+                    .await;
             }
         }
         info!("异步工具: {} 个后台任务已完成并回填 tool_result", count);
@@ -73,7 +69,10 @@ impl AgentLoop {
     /// 返回值语义（v1.0.447 收紧）：**只有回收到阻塞型任务才返回 true**。
     /// 全部结果照样会被回填进历史，但为一个「dev server 已启动」这种非阻塞
     /// 结果再跑一整轮推理不划算 —— 调用方据此决定是否重入主循环。
-    pub(crate) async fn wait_async_tools_at_settlement(&mut self, hard_cap: std::time::Duration) -> bool {
+    pub(crate) async fn wait_async_tools_at_settlement(
+        &mut self,
+        hard_cap: std::time::Duration,
+    ) -> bool {
         if self.async_tools.is_empty() {
             return false;
         }
@@ -115,7 +114,10 @@ impl AgentLoop {
     /// 通道，队列满时 `try_send` 会静默丢弃 `ToolCallFinished` —— 而占位阶段
     /// 刻意没发过它，丢掉就意味着前端那张工具卡片**永久转圈**。宁可在此让出
     /// 一个 await 点，也不能让收尾事件消失。
-    pub(crate) async fn apply_async_completion(&mut self, c: &crate::async_tool::AsyncToolCompletion) {
+    pub(crate) async fn apply_async_completion(
+        &mut self,
+        c: &crate::async_tool::AsyncToolCompletion,
+    ) {
         use crate::async_tool::AsyncToolOutcome;
 
         let text = c.outcome.model_text();
@@ -148,11 +150,7 @@ impl AgentLoop {
         // 用批次 UUID 查到的是聚合结果而非 k/N 进度。abandon 路径同样经此函数，
         // 失败/放弃的批次会以失败态收口（模型能据查询结果判断要不要重派）。
         if c.tool_name == "run_subagents_parallel" {
-            sinocode_tools::tool_result_store::complete_batch(
-                &c.call_id,
-                c.outcome.success,
-                &text,
-            );
+            sinocode_tools::tool_result_store::complete_batch(&c.call_id, c.outcome.success, &text);
         }
 
         // 3) token 回流（并行子代理批次把自己的消耗计入父会话统计）
@@ -268,11 +266,6 @@ impl AgentLoop {
         for c in &done {
             self.apply_async_completion(c).await;
         }
-        warn!(
-            "已放弃 {} 个在飞异步工具任务：{}",
-            done.len(),
-            reason
-        );
+        warn!("已放弃 {} 个在飞异步工具任务：{}", done.len(), reason);
     }
-
 }

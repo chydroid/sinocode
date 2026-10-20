@@ -4,9 +4,9 @@
 // 定义 REST API 的请求体和响应体 JSON 结构。
 // =============================================================================
 
+use serde::{Deserialize, Serialize};
 use sinocode_core::SessionStatus;
 use sinocode_models::types::ChatMessage;
-use serde::{Deserialize, Serialize};
 
 // =============================================================================
 // 会话相关类型

@@ -225,9 +225,8 @@ async fn execute_script_inner(
     // 与 read_file 完全相同的路径校验（NUL / 路径遍历 / 受保护文件 / 项目根）。
     // 用 `executor.context` 而非本函数的 `_context` 参数：
     // 脚本内调用的工具走的是 executor 那一份，必须与它们口径一致。
-    let tools = ScriptTools::new().with_context(std::sync::Arc::new(
-        executor.tool_context().clone(),
-    ));
+    let tools =
+        ScriptTools::new().with_context(std::sync::Arc::new(executor.tool_context().clone()));
 
     // store 视图：读已提交的会话数据，写入只落在暂存区。
     // 两轮共用同一个 view —— 脚本在第二轮应能看到自己第一轮写的内容。
@@ -366,13 +365,14 @@ async fn execute_script_inner(
         // 必须显式告知 —— 模型若以为已经读到文件末尾，会基于残缺数据下结论。
         result.metadata.insert(
             "round_capped".to_string(),
-            format!("达到 {} 趟上限，脚本可能未跑完（结果可能不完整）", MAX_PASSES),
+            format!(
+                "达到 {} 趟上限，脚本可能未跑完（结果可能不完整）",
+                MAX_PASSES
+            ),
         );
     }
     if let Some(e) = store_failed {
-        result
-            .metadata
-            .insert("store_commit_failed".to_string(), e);
+        result.metadata.insert("store_commit_failed".to_string(), e);
     }
     Ok(result)
 }
@@ -405,7 +405,7 @@ const OUTPUT_FINALIZE_GRACE: Duration = Duration::from_millis(500);
 /// ## 曾有一段错误的注释（已修正，勿回退）
 ///
 /// 原注释写「tokio blocking 线程栈只有 2MiB，而 `executor.execute` 的状态机
-/// 本身就很深（executor.rs 14000+ 行），实测经 script 调工具时
+/// 本身就很深（executor/），实测经 script 调工具时
 /// STATUS_STACK_OVERFLOW」，并把自建线程当作**爆栈修复**。
 ///
 /// **该归因是错的**：在 64MiB 线程上跑同一路径**仍然溢出**，
@@ -511,7 +511,7 @@ async fn run_pass(
 /// ## 为什么并发是安全的（逐条核实，不是假设）
 ///
 /// 1. **同文件写仍串行**：`lock_affected_files` 在**每个 `execute` 内部**
-///    取锁（`executor.rs` `match_tool_and_execute_inner`），且多把锁按
+///    取锁（`executor/` `match_tool_and_execute_inner`），且多把锁按
 ///    **规范化路径字典序**获取 → 经典 AB-BA 死锁不可能发生。
 ///    这套机制本就是为「并行子代理共享同一 executor」设计的，
 ///    script 并发只是它的又一个调用方。
@@ -571,10 +571,7 @@ async fn run_pending_calls(
         if !is_tool_allowed(executor, &call.name) {
             slots[idx] = Some((
                 false,
-                format!(
-                    "工具 '{}' 不可用（不存在，或未对模型公开）",
-                    call.name
-                ),
+                format!("工具 '{}' 不可用（不存在，或未对模型公开）", call.name),
             ));
             continue;
         }
@@ -644,28 +641,26 @@ async fn run_pending_calls(
                                 // 让脚本拿到**未截断**的完整结果（Pi 式双额度）。
                                 // 走的仍是同一个 execute_inner —— 权限/审批链完全不变，
                                 // 只是结果里额外带回一份完整版本供脚本过滤。
-                                let fut = Box::pin(executor.execute_for_script(&call.name, &call.args));
+                                let fut =
+                                    Box::pin(executor.execute_for_script(&call.name, &call.args));
                                 let name = call.name.clone();
                                 async move {
-                                    let outcome =
-                                        match tokio::time::timeout(call_budget, fut).await {
-                                            Ok(Ok(res)) => {
-                                                let o = to_outcome_for_script(&res);
-                                                CallResult::Done(res.success, o)
-                                            }
-                                            Ok(Err(e)) => {
-                                                // 工具级错误（如参数非法/权限拒绝）不应中断
-                                                // 整个脚本 —— 交给脚本自行判断。
-                                                CallResult::Done(
-                                                    false,
-                                                    format!("工具执行失败: {}", e),
-                                                )
-                                            }
-                                            // R13-DEP-005：被总预算中止。**必须用独立变体**，
-                                            // 不能拿「空文本 + 失败」当哨兵 —— 工具本身失败时
-                                            // 文本也可能为空，两者会混淆。
-                                            Err(_) => CallResult::BudgetCut,
-                                        };
+                                    let outcome = match tokio::time::timeout(call_budget, fut).await
+                                    {
+                                        Ok(Ok(res)) => {
+                                            let o = to_outcome_for_script(&res);
+                                            CallResult::Done(res.success, o)
+                                        }
+                                        Ok(Err(e)) => {
+                                            // 工具级错误（如参数非法/权限拒绝）不应中断
+                                            // 整个脚本 —— 交给脚本自行判断。
+                                            CallResult::Done(false, format!("工具执行失败: {}", e))
+                                        }
+                                        // R13-DEP-005：被总预算中止。**必须用独立变体**，
+                                        // 不能拿「空文本 + 失败」当哨兵 —— 工具本身失败时
+                                        // 文本也可能为空，两者会混淆。
+                                        Err(_) => CallResult::BudgetCut,
+                                    };
                                     (*idx, name, outcome)
                                 }
                             })
@@ -678,10 +673,7 @@ async fn run_pending_calls(
                                     exhausted = true;
                                     slots[idx] = Some((
                                         false,
-                                        format!(
-                                            "工具 '{}' 未执行：脚本总时间预算已耗尽",
-                                            name
-                                        ),
+                                        format!("工具 '{}' 未执行：脚本总时间预算已耗尽", name),
                                     ));
                                 }
                             }
@@ -726,10 +718,7 @@ async fn run_pending_calls(
             Some(v) => out.push(v),
             None => {
                 exhausted = true;
-                out.push((
-                    false,
-                    "该调用未执行：脚本总时间预算已耗尽".to_string(),
-                ));
+                out.push((false, "该调用未执行：脚本总时间预算已耗尽".to_string()));
             }
         }
     }
@@ -742,7 +731,10 @@ async fn run_pending_calls(
         );
     }
 
-    PendingBatch { results: out, exhausted }
+    PendingBatch {
+        results: out,
+        exhausted,
+    }
 }
 
 /// 执行段：连续的同类调用合成一段
@@ -852,7 +844,7 @@ pub fn build_tool() -> crate::types::Tool {
         ),
         // v1.0.434 致命 bug 修复：这里**绝不能**用 `ToolCategory::Custom(..)`。
         //
-        // `Custom(_)` 是执行器里「自定义工具」分支的判据（executor.rs 的工具分发：
+        // `Custom(_)` 是执行器里「自定义工具」分支的判据（executor/ 的工具分发：
         // `matches!(tool.category, ToolCategory::Custom(_))` → execute_custom_tool），
         // 而 execute_custom_tool 的第一件事就是取 `custom_command` —— 内置工具没有它，
         // 于是**每次调用都 0ms 秒失败**「自定义工具 'script' 未配置 command」。

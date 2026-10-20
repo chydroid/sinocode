@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 文件活动追踪 (File Activity Tracker)
 // =============================================================================
-// 借鉴 jcode `server/file_activity.rs` + `file_touch_service.rs`：
+// + `file_touch_service.rs`：
 // 追踪 Agent 工具对文件的读写活动，提供：
 // 1. 会话级文件访问历史（哪些文件被读/写/创建/删除）
 // 2. 文件热度统计（最常访问的文件）
@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use tracing::debug;
 
-/// 文件操作类型（借鉴 jcode `FileOp`）
+/// 文件操作类型
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum FileActivityKind {

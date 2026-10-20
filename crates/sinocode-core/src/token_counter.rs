@@ -32,7 +32,7 @@ static TOKEN_CACHE: std::sync::OnceLock<std::sync::Mutex<TokenCache>> = std::syn
 const TOKEN_CACHE_CAPACITY: usize = 256;
 
 // =============================================================================
-// P1-2：tokPerChar 校准（借鉴 Reasonix tokPerChar 从真实 usage 自适应）
+// P1-2：tokPerChar 校准（从真实 usage 自适应）
 //
 // 启发式估算与真实 tokenizer 存在系统性偏差（不同模型/语言差异可达 ±50%）。
 // 每次推理后用 API 返回的真实 prompt_tokens 观测值校准全局缩放因子（EMA 平滑，
@@ -330,7 +330,7 @@ impl TokenCounter {
 // 精度等价于 API 口径，成本从 O(全量) 降到 O(尾部)。
 //
 // 在 SinoCode 中的一致性保证：
-// - 4 层管线对 `self.messages` 就地裁剪后才发请求（agent.rs BuildingPrompt），
+// - 4 层管线对 `self.messages` 就地裁剪后才发请求（agent/ BuildingPrompt），
 //   usage 描述的发送集与后续 self.messages 的前缀一致，assistant/工具结果
 //   仅追加在尾部；
 // - 锚点用「assistant 消息指纹 + rposition 定位」校验，不依赖消息下标：
@@ -451,7 +451,11 @@ pub fn estimate_context_tokens(
             return a.history_total_tokens + trailing + current_injected_tokens;
         }
     }
-    messages.iter().map(count_chat_message_tokens).sum::<usize>() + 3
+    messages
+        .iter()
+        .map(count_chat_message_tokens)
+        .sum::<usize>()
+        + 3
 }
 
 // =============================================================================
@@ -717,7 +721,10 @@ mod tests {
         assert_eq!(anchor.history_total_tokens, 1200);
 
         // assistant 刚入列、尚无工具结果：估算应等于真实 API total
-        let messages = vec![ChatMessage::user("帮我读一下 README"), assistant_msg.clone()];
+        let messages = vec![
+            ChatMessage::user("帮我读一下 README"),
+            assistant_msg.clone(),
+        ];
         assert_eq!(estimate_context_tokens(&messages, Some(&anchor), 0), 1200);
 
         // 尾部追加工具结果：仅增量走词法估算
@@ -747,7 +754,8 @@ mod tests {
             .iter()
             .map(|m| count_chat_message_tokens(m))
             .sum();
-        let anchor = ContextTokenAnchor::new(&assistant_msg, &usage(2000, 100), 2000, overhead_build);
+        let anchor =
+            ContextTokenAnchor::new(&assistant_msg, &usage(2000, 100), 2000, overhead_build);
 
         // 压缩检查时刻：few-shot 已被剥离，system/envelope 尚未 drain
         let at_check = vec![
@@ -760,8 +768,7 @@ mod tests {
         let estimated = estimate_context_tokens(&at_check, Some(&anchor), overhead_check);
 
         // 恒等式：真实 total(2100) − 已剥离 few-shot；不依赖词法器具体数值
-        let fewshot_tokens =
-            count_chat_message_tokens(&fs1) + count_chat_message_tokens(&fs2);
+        let fewshot_tokens = count_chat_message_tokens(&fs1) + count_chat_message_tokens(&fs2);
         assert_eq!(estimated, 2100 - fewshot_tokens);
         // 且不会把 few-shot 恒定高估进检查口径
         assert!(estimated < 2100);
@@ -771,8 +778,7 @@ mod tests {
     fn test_anchor_invalid_after_prefix_rebuild_falls_back() {
         // 旧锚点指纹属于压缩前的 assistant
         let old_assistant = ChatMessage::assistant("压缩前的旧回复，指纹已经消失");
-        let anchor =
-            ContextTokenAnchor::new(&old_assistant, &usage(9000, 500), 9000, 0);
+        let anchor = ContextTokenAnchor::new(&old_assistant, &usage(9000, 500), 9000, 0);
 
         // 压缩后消息整体重建，指纹失配 → 回退全量词法
         let rebuilt = vec![
@@ -794,7 +800,11 @@ mod tests {
             ChatMessage::user("hello"),
             ChatMessage::assistant("hi"),
         ];
-        let lexical = messages.iter().map(count_chat_message_tokens).sum::<usize>() + 3;
+        let lexical = messages
+            .iter()
+            .map(count_chat_message_tokens)
+            .sum::<usize>()
+            + 3;
         // 首轮无 usage → 无锚点；注入开销参数不参与全量路径
         assert_eq!(estimate_context_tokens(&messages, None, 999), lexical);
     }
@@ -804,12 +814,8 @@ mod tests {
         // 存在两个指纹相同（同文本）的 assistant 时，锚定最后一个，
         // 其前同文本 assistant 属于被锚定前缀的一部分，不重复计数
         let shared = "完全相同的回复文本";
-        let anchor = ContextTokenAnchor::new(
-            &ChatMessage::assistant(shared),
-            &usage(3000, 80),
-            3000,
-            0,
-        );
+        let anchor =
+            ContextTokenAnchor::new(&ChatMessage::assistant(shared), &usage(3000, 80), 3000, 0);
         let messages = vec![
             ChatMessage::user("u1"),
             ChatMessage::assistant(shared),

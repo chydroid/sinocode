@@ -10,8 +10,13 @@
 // 结果：历史上多次闪退（含 2026-10-18 09:58 那次）事后拿不到任何证据。
 //
 // 本模块提供一条与 tracing 完全解耦的同步落盘通道，记录：
-//   START / HEARTBEAT / PANIC / EXIT_REQUESTED / EXIT / WINDOW_* / PREVIOUS_CRASH。
+//   START / HEARTBEAT / PANIC / NATIVE_CRASH / EXIT_REQUESTED / EXIT /
+//   WINDOW_* / PREVIOUS_CRASH / UPDATE。
 // 「有没有 EXIT 行」正是区分「程序自己退出」与「进程被打死」的判据。
+//
+// NATIVE_CRASH 由 SetUnhandledExceptionFilter 写入（Windows）：panic hook 收不到
+// 访问违例、std::process::abort() 等原生异常，这里在进程死前把异常码/地址写进
+// crash.log，并落一张 minidump（logs/minidumps/，保留最近 5 份）供事后分析。
 //
 // 安全性约束（hook 里再 panic 会把事情搞得更糟）：
 // - init() 之后不再做路径解析，只 write + flush
@@ -85,8 +90,10 @@ fn rotate_if_oversized(dir: &Path, file: &Path) {
     if std::fs::rename(file, &old).is_err() {
         return;
     }
-    if let (Some(m), Ok(new_file)) = (FILE.get(), OpenOptions::new().create(true).append(true).open(file))
-    {
+    if let (Some(m), Ok(new_file)) = (
+        FILE.get(),
+        OpenOptions::new().create(true).append(true).open(file),
+    ) {
         let mut guard = m.lock().unwrap_or_else(PoisonError::into_inner);
         *guard = new_file;
     }
@@ -166,6 +173,236 @@ pub fn spawn_watchdog(interval: Duration) {
         });
 }
 
+// =============================================================================
+// 原生崩溃捕获（Windows）：顶层异常过滤器 + minidump
+// =============================================================================
+// 为什么必须单独做：
+// - panic hook 只覆盖 Rust panic；SEH 访问违例、abort()、栈溢出等原生异常
+//   直接跳过它，进程在无任何记录的情况下消失（2026-10-18 / 2026-10-20 闪退）；
+// - SetErrorMode(SEM_NOGPFAULTERRORBOX)（见 lib.rs）又抑制了崩溃对话框，
+//   WER 也不一定留 Application Error 记录，事后无从取证。
+//
+// 实现用裸 FFI 而非 windows crate：与 lib.rs 的 SetErrorMode 同理，避免
+// windows crate 版本间 API 位置差异。dbghelp.dll 由静态导入表在进程启动时
+// 加载，过滤器中调用 MiniDumpWriteDump 不会触发运行时加载（避免 loader lock 死锁）。
+//
+// 过滤器只做两件事：同步写 NATIVE_CRASH 行 + 落 minidump，然后返回
+// EXCEPTION_CONTINUE_SEARCH 交还系统默认处理（进程仍按原语义终止）。
+// 若异常是 RaiseFailFastException（部分 abort 路径），系统会绕过本过滤器——
+// 此时 crash.log 无 NATIVE_CRASH 也无 EXIT，仍可按「静默消失」判读。
+#[cfg(target_os = "windows")]
+mod native_crash {
+    use super::log_dir;
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+
+    /// minidump 保留数量：只留最近几份，避免反复闪退占满磁盘
+    const KEEP_DUMPS: usize = 5;
+    /// MiniDumpWithThreadInfo：附带各线程信息，体积仍可控
+    const MINIDUMP_WITH_THREAD_INFO: u32 = 0x0000_1000;
+    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+
+    /// 异常记录的前 32 字节布局（winnt.h 的 EXCEPTION_RECORD 前缀）。
+    /// 只读取过滤判断需要的字段，ExceptionInformation 固定 15 项。
+    #[repr(C)]
+    struct ExceptionRecord {
+        exception_code: u32,
+        exception_flags: u32,
+        exception_record: *mut ExceptionRecord,
+        exception_address: *mut c_void,
+        number_parameters: u32,
+        exception_information: [usize; 15],
+    }
+
+    #[repr(C)]
+    struct ExceptionPointers {
+        exception_record: *mut ExceptionRecord,
+        context_record: *mut c_void,
+    }
+
+    /// dbghelp.h 在 pshpack4 下定义该结构：x64 上 sizeof=16、指针 offset=4。
+    /// 用 repr(C) 会得到 24 字节（指针 offset=8），dbghelp 按错误偏移读指针后
+    /// 直接返回 ERROR_NOACCESS（0x800703E6），dump 为空——必须 packed(4)。
+    #[repr(C, packed(4))]
+    struct MinidumpExceptionInformation {
+        thread_id: u32,
+        exception_pointers: *mut ExceptionPointers,
+        client_pointers: i32,
+    }
+
+    #[allow(non_snake_case)]
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetUnhandledExceptionFilter(
+            filter: Option<unsafe extern "system" fn(*mut ExceptionPointers) -> i32>,
+        ) -> Option<unsafe extern "system" fn(*mut ExceptionPointers) -> i32>;
+        fn GetCurrentThreadId() -> u32;
+        fn GetCurrentProcess() -> *mut c_void;
+    }
+
+    #[allow(non_snake_case)]
+    #[link(name = "dbghelp")]
+    extern "system" {
+        fn MiniDumpWriteDump(
+            process: *mut c_void,
+            process_id: u32,
+            file: *mut c_void,
+            dump_type: u32,
+            exception_param: *const MinidumpExceptionInformation,
+            user_stream_param: *mut c_void,
+            callback_param: *mut c_void,
+        ) -> i32;
+    }
+
+    static DUMP_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+    pub(super) fn install() {
+        let dir = log_dir().join("minidumps");
+        match std::fs::create_dir_all(&dir) {
+            Ok(()) => {
+                prune_old_dumps(&dir, KEEP_DUMPS);
+                let _ = DUMP_DIR.set(dir.clone());
+                unsafe {
+                    let previous = SetUnhandledExceptionFilter(Some(unhandled_filter));
+                    super::write_line(
+                        "NATIVE_HANDLER",
+                        format_args!(
+                            "installed prev={} dump_dir={}",
+                            previous.is_some(),
+                            dir.display()
+                        ),
+                    );
+                }
+            }
+            Err(e) => super::write_line(
+                "NATIVE_HANDLER",
+                format_args!("install failed: 无法创建 minidump 目录: {}", e),
+            ),
+        }
+    }
+
+    /// 未处理异常过滤：记录异常码/地址并落 minidump，然后交还系统默认处理。
+    unsafe extern "system" fn unhandled_filter(info: *mut ExceptionPointers) -> i32 {
+        let mut code = 0u32;
+        let mut flags = 0u32;
+        let mut address = 0usize;
+        let mut params = 0u32;
+        let mut p0 = 0usize;
+        let mut p1 = 0usize;
+        if !info.is_null() {
+            let record = (*info).exception_record;
+            if !record.is_null() {
+                code = (*record).exception_code;
+                flags = (*record).exception_flags;
+                address = (*record).exception_address as usize;
+                params = (*record).number_parameters;
+                if params >= 1 {
+                    p0 = (*record).exception_information[0];
+                }
+                if params >= 2 {
+                    p1 = (*record).exception_information[1];
+                }
+            }
+        }
+
+        let dump = write_minidump(info);
+        super::write_line(
+            "NATIVE_CRASH",
+            format_args!(
+                "code=0x{:08X} flags=0x{:08X} addr=0x{:016X} params={} p0=0x{:X} p1=0x{:X} thread={} dump={}",
+                code,
+                flags,
+                address,
+                params,
+                p0,
+                p1,
+                GetCurrentThreadId(),
+                dump
+            ),
+        );
+
+        EXCEPTION_CONTINUE_SEARCH
+    }
+
+    /// 在崩溃现场落 dump。失败时返回简短的失败标记而非路径，不 panic、不重试。
+    fn write_minidump(info: *mut ExceptionPointers) -> String {
+        let Some(dir) = DUMP_DIR.get() else {
+            return "(no-dump-dir)".to_string();
+        };
+        let path = dir.join(format!(
+            "crash-{}-{}.dmp",
+            chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ"),
+            std::process::id()
+        ));
+        let file = match std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(_) => return "(dump-open-failed)".to_string(),
+        };
+
+        let exception_info = MinidumpExceptionInformation {
+            thread_id: unsafe { GetCurrentThreadId() },
+            exception_pointers: info,
+            client_pointers: 0,
+        };
+        let exception_param = if info.is_null() {
+            std::ptr::null()
+        } else {
+            &exception_info
+        };
+        let ok = unsafe {
+            MiniDumpWriteDump(
+                GetCurrentProcess(),
+                std::process::id(),
+                file.as_raw_handle() as *mut c_void,
+                MINIDUMP_WITH_THREAD_INFO,
+                exception_param,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        drop(file);
+        if ok == 0 {
+            let _ = std::fs::remove_file(&path);
+            return "(dump-write-failed)".to_string();
+        }
+        path.display().to_string()
+    }
+
+    /// 启动时清理旧 dump，只保留最近 `keep` 份（按修改时间倒序）。
+    fn prune_old_dumps(dir: &Path, keep: usize) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut dumps: Vec<(std::time::SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "dmp"))
+            .filter_map(|e| {
+                let modified = e.metadata().ok()?.modified().ok()?;
+                Some((modified, e.path()))
+            })
+            .collect();
+        if dumps.len() <= keep {
+            return;
+        }
+        dumps.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, path) in dumps.into_iter().skip(keep) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// 安装 Windows 原生崩溃捕获（其他平台为空实现）。
+pub fn install_native_crash_handler() {
+    #[cfg(target_os = "windows")]
+    native_crash::install();
+}
+
 fn heartbeat(uptime: Duration) {
     #[cfg(target_os = "windows")]
     {
@@ -217,6 +454,17 @@ mod tests {
             "每行应带 pid，实际内容: {content}"
         );
         assert_eq!(content.lines().count(), 2, "两条记录都应已 flush 落盘");
+
+        // 原生崩溃捕获安装路径：Windows 上应成功装过滤器并留下 NATIVE_HANDLER 标记
+        #[cfg(target_os = "windows")]
+        {
+            install_native_crash_handler();
+            let content = std::fs::read_to_string(path()).expect("crash.log 应存在");
+            assert!(
+                content.contains("NATIVE_HANDLER installed prev="),
+                "实际内容: {content}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
         std::env::remove_var(ENV_DIR);

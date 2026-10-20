@@ -1,10 +1,9 @@
 use super::*;
 
 impl AgentLoop {
-
-        /// 步骤：执行工具调用
+    /// 步骤：执行工具调用
     ///
-    /// 对标 Claude Code 的 StreamingToolExecutor，将工具调用按并发安全性分区执行：
+    /// 对标 StreamingToolExecutor，将工具调用按并发安全性分区执行：
     /// - 并发安全组（只读工具）：使用 execute_concurrent 并行执行
     /// - 串行组（写入/交互工具）：逐个执行，保留检查点逻辑
     ///
@@ -55,7 +54,7 @@ impl AgentLoop {
 
         // 防御性过滤：移除空工具名/空 ID 的 tool_call 并补占位 tool_result
         //
-        // 借鉴 MiMo-Code 的 InvalidTool 机制：当工具调用无效时，将错误信息
+        // InvalidTool 机制：当工具调用无效时，将错误信息
         // 作为 tool_result 反馈给模型，让模型在下一轮自我纠正。
         let valid_tool_calls: Vec<ToolCall> = tool_calls
             .iter()
@@ -273,7 +272,7 @@ impl AgentLoop {
             //    write_file / edit_file / delete_file / move_file / apply_patch /
             //    multi_edit / syntax_aware_edit 等，而注册表中真实存在的写工具
             //    （write_file、edit_file）标记均为 `parallelizable(false)`
-            //    （registry.rs「写入，需串行」）；delete_file / move_file /
+            //    （registry/「写入，需串行」）；delete_file / move_file /
             //    create_file / apply_patch 等自 v1.0.405 起已从注册表移除
             //    （统一别名到 run_command / write_file / edit_file）。
             //    结论：并发组按构造成员上不可能含写工具，checkpoint 无触发可能。
@@ -530,7 +529,7 @@ impl AgentLoop {
                         continue;
                     }
 
-                    // G7: 发布工具开始事件到 Event Bus（借鉴 jcode bus）
+                    // G7: 发布工具开始事件到 Event Bus
                     // v1.0.417 补齐：此前本调用只存在于串行路径（见 serial_calls 分支），
                     // 并发轮次下 EventBus 收不到任何 ToolStarted，订阅方（GUI 日志面板 /
                     // 消费统计看板）会漏掉整批并发工具。
@@ -692,7 +691,7 @@ impl AgentLoop {
                     continue;
                 }
 
-                // 沙箱守卫检查（借鉴 jcode `Registry::execute` 单一拦截入口）
+                // 沙箱守卫检查（单一拦截入口）
                 // 在 pre_tool hook + config_protection 通过后，调用 guard_operation
                 // 统一执行危险命令检测、路径越界检测、审批流程、审计日志
                 if let Err(denial) = self.check_sandbox_guard(&tool_name, &args).await {
@@ -717,7 +716,7 @@ impl AgentLoop {
                     continue;
                 }
 
-                // D3: 高风险写操作前自动检查点（对标 Cline 的 shadow git checkpoint）
+                // D3: 高风险写操作前自动检查点（对标 shadow git checkpoint）
                 // 在文件写操作执行前，后台创建检查点，便于 /rewind 回滚
                 // 仅对文件写操作触发，限制频率避免检查点爆炸
                 if Self::is_file_write_tool(&tool_name) {
@@ -750,7 +749,7 @@ impl AgentLoop {
                     }
                 }
 
-                // G7: 发布工具开始事件到 Event Bus（借鉴 jcode bus）
+                // G7: 发布工具开始事件到 Event Bus
                 // R9-BUG-003: 仅在 session_id 存在时发布
                 if let Some(sid) = self.session_id.as_deref() {
                     crate::event_bus::publish_tool_started(sid, &call_id, &tool_name);
@@ -793,8 +792,7 @@ impl AgentLoop {
                 let result = if tool_name == "task" {
                     self.execute_task_tool(&args).await
                 } else if tool_name == "run_subagents_parallel" {
-                    let parallel_result =
-                        self.execute_subagents_parallel_tool(&tc.id, &args).await;
+                    let parallel_result = self.execute_subagents_parallel_tool(&tc.id, &args).await;
                     if parallel_result.is_ok() {
                         // v1.0.331：已成功派发并行子代理，停止宽泛任务的并行提醒
                         self.parallel_dispatched = true;
@@ -957,7 +955,7 @@ impl AgentLoop {
         // 工具执行完成，清理拒绝记录并回到 BuildingPrompt 继续循环
         self.pending_rejected_ids.clear();
 
-        // 借鉴 jcode `unlock_tools_if_needed`：如果本轮执行了 mcp 管理工具
+        // 如果本轮执行了 mcp 管理工具
         // （connect/disconnect/reload），工具列表可能已变化，解锁快照让下次
         // 推理重建。这里检测本轮所有工具调用是否包含 "mcp"。
         // 注意：sinocode 目前没有 "mcp" 管理工具，但保留此检测点为未来扩展做准备。
@@ -1119,7 +1117,7 @@ impl AgentLoop {
             // 只注入 progress_summary 作为新 system 消息，导致模型丢失关键系统指令
             // （如安全规则、工具使用约束、语言偏好等）。
             //
-            // J5-001 借鉴 jcode safe_compaction_cutoff：硬截断可能切断
+            // J5-001 硬截断可能切断
             // ToolUse ↔ ToolResult 配对关系，导致保留段开头出现悬空 ToolResult
             // （引用的 tool_use_id 已被截断）。此处先用 safe_compaction_cutoff
             // 调整 cutoff，尽量保留配对完整性；剩余无法修复的悬空 ToolResult
@@ -1206,7 +1204,7 @@ impl AgentLoop {
             }
         }
 
-        // 借鉴 jcode `note_compaction_applied`：压缩后记录缓存失效
+        // 压缩后记录缓存失效
         // 压缩改变了消息历史，provider 的 prompt cache 会失效
         crate::prompt_cache::record_cache_invalidation(
             "compaction",
@@ -1343,36 +1341,37 @@ impl AgentLoop {
         } else {
             let total_tasks = self.task_tree.total_count();
             if total_tasks > 0 {
-            let completed_tasks = self.task_tree.completed_count();
-            let rate = self.task_tree.completion_rate() * 100.0;
-            summary.push_str("## 任务树状态（仅为进度参考）\n");
-            summary.push_str(&format!(
-                "- 总任务数: {}\n- 已完成: {}\n- 完成率: {:.1}%\n\n",
-                total_tasks, completed_tasks, rate
-            ));
-            // 列出未完成任务（最多 10 个）
-            let mut incomplete: Vec<&TaskNode> = Vec::new();
-            for root in &self.task_tree.roots {
-                Self::collect_incomplete_tasks(root, &mut incomplete);
-            }
-            if !incomplete.is_empty() {
-                summary.push_str("### ⚠️ 未完成任务（必须继续执行）\n");
-                for t in incomplete.iter().take(10) {
-                    summary.push_str(&format!(
-                        "- **{}** {} [{}]\n",
-                        t.id,
-                        t.title,
-                        t.status.as_str()
-                    ));
+                let completed_tasks = self.task_tree.completed_count();
+                let rate = self.task_tree.completion_rate() * 100.0;
+                summary.push_str("## 任务树状态（仅为进度参考）\n");
+                summary.push_str(&format!(
+                    "- 总任务数: {}\n- 已完成: {}\n- 完成率: {:.1}%\n\n",
+                    total_tasks, completed_tasks, rate
+                ));
+                // 列出未完成任务（最多 10 个）
+                let mut incomplete: Vec<&TaskNode> = Vec::new();
+                for root in &self.task_tree.roots {
+                    Self::collect_incomplete_tasks(root, &mut incomplete);
                 }
-                summary.push_str("\n以上任务尚未完成，你必须继续执行，不能结束任务。\n\n");
+                if !incomplete.is_empty() {
+                    summary.push_str("### ⚠️ 未完成任务（必须继续执行）\n");
+                    for t in incomplete.iter().take(10) {
+                        summary.push_str(&format!(
+                            "- **{}** {} [{}]\n",
+                            t.id,
+                            t.title,
+                            t.status.as_str()
+                        ));
+                    }
+                    summary.push_str("\n以上任务尚未完成，你必须继续执行，不能结束任务。\n\n");
+                }
+                if incomplete.is_empty() && rate < 100.0 {
+                    // 所有子任务标记完成，但完成率未满（可能是任务树本身的统计问题）
+                    summary.push_str("### ⚠️ 注意\n");
+                    summary
+                        .push_str("所有子任务显示已完成，但请自行确认是否真正完成了所有工作。\n\n");
+                }
             }
-            if incomplete.is_empty() && rate < 100.0 {
-                // 所有子任务标记完成，但完成率未满（可能是任务树本身的统计问题）
-                summary.push_str("### ⚠️ 注意\n");
-                summary.push_str("所有子任务显示已完成，但请自行确认是否真正完成了所有工作。\n\n");
-            }
-        }
         }
 
         // 3. 关键文件：从 tool_calls 中提取文件路径

@@ -5,7 +5,6 @@
 use super::*;
 
 impl AgentLoop {
-
     /// P0-1：请求发送前触发 PrepareRequest 钩子
     ///
     /// Gate 模式钩子可：
@@ -179,7 +178,9 @@ impl AgentLoop {
     /// P0-1：从钩子执行结果中提取拒绝原因（纯函数，不依赖 self）
     ///
     /// 对齐 `check_pre_tool_use` 的拒绝判定逻辑，供 `prepare_request_decision` 复用。
-    pub(super) fn hook_denial_reason(results: &[sinocode_plugins::hooks::HookResult]) -> Option<String> {
+    pub(super) fn hook_denial_reason(
+        results: &[sinocode_plugins::hooks::HookResult],
+    ) -> Option<String> {
         results
             .iter()
             .find(|r| !r.proceed)
@@ -187,7 +188,11 @@ impl AgentLoop {
     }
 
     /// 执行 PreToolUse hooks，返回是否允许继续执行该工具
-    pub(super) async fn check_pre_tool_use(&self, tool_name: &str, args: &serde_json::Value) -> bool {
+    pub(super) async fn check_pre_tool_use(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> bool {
         if let Some(ref hook_manager) = self.state.hook_manager {
             let context = HookContext {
                 event: HookEvent::PreToolUse,
@@ -224,7 +229,7 @@ impl AgentLoop {
         true
     }
 
-    /// 注入沙箱守卫（借鉴 jcode `Registry::execute` 单一拦截入口设计）
+    /// 注入沙箱守卫（单一拦截入口设计）
     ///
     /// 注入后，agent loop 的工具执行路径会在 `check_pre_tool_use` +
     /// `check_config_protection` 通过后，调用 `guard_operation` 进行：
@@ -286,7 +291,7 @@ impl AgentLoop {
         injected
     }
 
-    /// 沙箱守卫检查（借鉴 jcode `Registry::execute` 的 pre_tool gate）
+    /// 沙箱守卫检查（pre_tool gate）
     ///
     /// 在工具执行前调用 `SandboxGuard::guard_operation`，统一执行：
     /// 1. 危险命令 / 黑名单 / 路径越界 / 网络白名单的硬性检查
@@ -352,7 +357,7 @@ impl AgentLoop {
 
     /// 根据工具名和参数构造 OperationRequest
     ///
-    /// 借鉴 jcode `Registry::execute` 的统一入口设计：
+    /// 统一入口设计：
     /// - 文件写工具（write_file / edit_file / multi_edit / delete_file）→ FileWrite
     /// - 文件读工具（read_file / grep / glob / ls）→ FileRead
     /// - 命令执行工具（run_command / bash）→ CommandExecute
@@ -432,7 +437,11 @@ impl AgentLoop {
     /// 拦截 write/edit/multi_edit/bash 工具对受保护配置文件的修改。
     ///
     /// 返回 `Some(reason)` 表示操作被拦截，`None` 表示允许。
-    pub(super) fn check_config_protection(&self, tool_name: &str, args: &serde_json::Value) -> Option<String> {
+    pub(super) fn check_config_protection(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Option<String> {
         // v1.0.437：完全访问（full）模式下放开受保护配置检查。
         //
         // 用户诉求原文：「在完全访问的情况下，不要限制对 .env 文件的访问，

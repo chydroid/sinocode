@@ -84,32 +84,33 @@ pub(super) fn match_tool_and_execute<'a>(
     args: &'a serde_json::Value,
     context: &'a ToolContext,
     executor: &'a ToolExecutor,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult<ToolExecutionResult>> + Send + 'a>> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult<ToolExecutionResult>> + Send + 'a>>
+{
     Box::pin(async move {
         let result = match_tool_and_execute_inner(tool_name, args, context, executor).await;
 
-    // then_run：edit_file / write_file 成功后自动执行 args.then_run 中的跟进命令，
-    // 合并到同一 observation，省一个 round-trip（编辑后常需跑测试/构建）。
-    match result {
-        Ok(mut res) if res.success => {
-            if matches!(tool_name, "edit_file" | "write_file" | "apply_patch")
-                && args.get("then_run").is_some()
-            {
-                if let Some(then_result) = run_then_run(args, context, executor).await {
-                    let existing = res.content.clone().unwrap_or_default();
-                    let separator = if existing.ends_with('\n') { "" } else { "\n" };
-                    let then_output = then_result.content.unwrap_or_default();
-                    res.content = Some(format!("{}{}{}", existing, separator, then_output));
-                    if !then_result.success {
-                        res.success = false;
-                        res.error = then_result.error.or(res.error);
+        // then_run：edit_file / write_file 成功后自动执行 args.then_run 中的跟进命令，
+        // 合并到同一 observation，省一个 round-trip（编辑后常需跑测试/构建）。
+        match result {
+            Ok(mut res) if res.success => {
+                if matches!(tool_name, "edit_file" | "write_file" | "apply_patch")
+                    && args.get("then_run").is_some()
+                {
+                    if let Some(then_result) = run_then_run(args, context, executor).await {
+                        let existing = res.content.clone().unwrap_or_default();
+                        let separator = if existing.ends_with('\n') { "" } else { "\n" };
+                        let then_output = then_result.content.unwrap_or_default();
+                        res.content = Some(format!("{}{}{}", existing, separator, then_output));
+                        if !then_result.success {
+                            res.success = false;
+                            res.error = then_result.error.or(res.error);
+                        }
                     }
                 }
+                Ok(res)
             }
-            Ok(res)
+            other => other,
         }
-        other => other,
-    }
     })
 }
 
@@ -208,7 +209,9 @@ pub(super) fn render_tool_result_page(
 /// - 直接给批次 UUID → 查该批次；
 /// - 给字面量 "run_subagents_parallel" → 查最近登记的批次
 ///   （会话实证：模型在等待期会用工具名当 id 轮询，把它引导到最近批次即可）。
-pub(super) fn lookup_batch_for_read(tool_call_id: &str) -> Option<crate::tool_result_store::BatchSnapshot> {
+pub(super) fn lookup_batch_for_read(
+    tool_call_id: &str,
+) -> Option<crate::tool_result_store::BatchSnapshot> {
     if tool_call_id.eq_ignore_ascii_case("run_subagents_parallel") {
         crate::tool_result_store::latest_batch_id()
             .and_then(|id| crate::tool_result_store::get_batch(&id))
@@ -229,7 +232,7 @@ pub(super) async fn execute_read_tool_result(
     // v1.0.445 修复：兼容 `id` 别名。
     //
     // 背景：子代理的单条结论以**自身 UUID** 为键写入 tool_result_store
-    // （subagent.rs: store_result(&id, &result.output)），而父代理收到的子代理结论
+    // （subagent/ store_result(&id, &result.output)），而父代理收到的子代理结论
     // 取回提示写的是「用 read_tool_result 工具按 id=\"<uuid>\" 取回」。但本工具的参数名
     // 是 `tool_call_id`，schema 又（Strict 模式强制）`additionalProperties:false` ——
     // 模型照提示传 `id` 会被参数校验直接拒掉。2026-10-08 会话实证：模型连发 4 次
@@ -238,19 +241,18 @@ pub(super) async fn execute_read_tool_result(
     //
     // store 本身只按字符串键索引（tool_call_id 只是历史命名），故直接接受 `id` 别名即可，
     // 与 tool_call_id 完全等价，且向后兼容既有调用。
-    let tool_call_id = match get_string_arg(args, "tool_call_id")
-        .or_else(|_| get_string_arg(args, "id"))
-    {
-        Ok(v) => v,
-        Err(_) => {
-            return Ok(ToolExecutionResult::failure(
-                "read_tool_result",
-                "缺少参数：请提供 tool_call_id（或等价别名 id）—— 即截断/压缩提示中给出的\
+    let tool_call_id =
+        match get_string_arg(args, "tool_call_id").or_else(|_| get_string_arg(args, "id")) {
+            Ok(v) => v,
+            Err(_) => {
+                return Ok(ToolExecutionResult::failure(
+                    "read_tool_result",
+                    "缺少参数：请提供 tool_call_id（或等价别名 id）—— 即截断/压缩提示中给出的\
                  标识符（工具调用 ID，或子代理结论的 UUID）。"
-                    .to_string(),
-            ));
-        }
-    };
+                        .to_string(),
+                ));
+            }
+        };
     let page = get_optional_u64_arg(args, "page").unwrap_or(0) as usize;
     let page_size = get_optional_u64_arg(args, "page_size").unwrap_or(4000) as usize;
     let page_size = page_size.clamp(200, 20_000);
@@ -763,4 +765,3 @@ pub(crate) fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult
 
     Ok(full_path)
 }
-

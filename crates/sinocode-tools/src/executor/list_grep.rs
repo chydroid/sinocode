@@ -222,8 +222,7 @@ pub(super) fn list_directory_recursive<'a>(
                             rel
                         )));
                     } else {
-                        list_directory_recursive(&entry.path(), &rel, depth + 1, true, items)
-                            .await;
+                        list_directory_recursive(&entry.path(), &rel, depth + 1, true, items).await;
                     }
                 }
             } else {
@@ -699,10 +698,7 @@ pub fn normalize_todo_write_args(args: &serde_json::Value) -> Option<serde_json:
             // 元素是裸字符串：当作任务描述（content）
             serde_json::Value::String(s) => {
                 let mut item = serde_json::Map::new();
-                item.insert(
-                    "content".to_string(),
-                    serde_json::Value::String(s.clone()),
-                );
+                item.insert("content".to_string(), serde_json::Value::String(s.clone()));
                 serde_json::Value::Object(item)
             }
             _ => continue,
@@ -721,4 +717,3 @@ pub fn normalize_todo_write_args(args: &serde_json::Value) -> Option<serde_json:
     }
     Some(serde_json::Value::Object(normalized))
 }
-

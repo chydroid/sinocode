@@ -85,7 +85,11 @@ impl ReplSession {
         // 注册表层为 executor 共享，后续重建的 AgentLoop 与批量任务同样可见。
         let subagent_manager = match agent_loop.as_mut() {
             Some(agent) => {
-                let mgr = Self::create_subagent_manager(&router, &executor, Some(agent.agent_effort_level().clone()));
+                let mgr = Self::create_subagent_manager(
+                    &router,
+                    &executor,
+                    Some(agent.agent_effort_level().clone()),
+                );
                 if let Some(ref m) = mgr {
                     agent.set_subagent_manager(m.clone());
                 }
@@ -343,7 +347,10 @@ impl ReplSession {
     }
 
     /// 根据配置创建单个 MCP 客户端
-    pub(crate) async fn create_mcp_client(name: &str, config: &serde_json::Value) -> Option<McpClient> {
+    pub(crate) async fn create_mcp_client(
+        name: &str,
+        config: &serde_json::Value,
+    ) -> Option<McpClient> {
         // 优先使用 transport 配置（支持 stdio 和 http）
         let client = if let Some(transport) = config.get("transport") {
             let transport_config: McpTransportConfig = serde_json::from_value(transport.clone())
@@ -389,7 +396,7 @@ impl ReplSession {
             McpClient::new(server_config)
         };
 
-        // 启动并初始化客户端（借鉴 jcode `CONNECT_ON_CALL_TIMEOUT`：30 秒超时边界）
+        // 启动并初始化客户端（30 秒超时边界）
         let mut client = client;
         // 设置服务器名称（用于 MCP 工具名前缀）
         client.set_server_name(name.to_string());
@@ -447,7 +454,11 @@ impl ReplSession {
         let mut configs: Vec<sinocode_tools::McpServerConfig> = Vec::new();
         if let Some(arr) = servers.as_array() {
             for item in arr {
-                let raw_name = item.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+                let raw_name = item
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 if raw_name.is_empty() {
                     continue;
                 }
@@ -456,7 +467,11 @@ impl ReplSession {
                     .and_then(|b| b.as_bool())
                     .unwrap_or(false);
                 // command/args/env 三件套
-                let command = item.get("command").and_then(|c| c.as_str()).unwrap_or("").to_string();
+                let command = item
+                    .get("command")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 let args: Vec<String> = item
                     .get("args")
                     .and_then(|a| a.as_array())
@@ -512,15 +527,14 @@ impl ReplSession {
             self.executor.registry().clone();
 
         // 建中枢（空闲 10 分钟后自动回收子进程）
-        let hub = sinocode_tools::lazy_user_mcp::LazyUserMcpHub::new(std::time::Duration::from_secs(
-            600,
-        ));
+        let hub =
+            sinocode_tools::lazy_user_mcp::LazyUserMcpHub::new(std::time::Duration::from_secs(600));
         hub.set_configs(configs.clone(), &registry, &shared).await;
         self.lazy_user_mcp = Some(hub.clone());
 
         // 关键接线：把 hub 注入 executor，execute_mcp_tool 命中 mcp__{name}__ 前缀
         // 时经 executor.lazy_user_mcp_hub() → ensure_active 冷启动（差距 4 生效点）。
-        // AgentLoop 经 executor 读同一份 hub（agent.rs:5702 self.executor.lazy_user_mcp_hub()），
+        // AgentLoop 经 executor 读同一份 hub（agent/ self.executor.lazy_user_mcp_hub()），
         // 无需额外注入 AgentLoop。
         self.executor.set_lazy_user_mcp_hub(hub);
 
@@ -606,5 +620,4 @@ impl ReplSession {
         // 重新挂载共享列表，刷新 AgentLoop 的工具定义（含新连接的插件 MCP）
         al.set_mcp_clients_shared(shared).await;
     }
-
 }

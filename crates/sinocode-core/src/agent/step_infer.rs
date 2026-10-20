@@ -5,10 +5,9 @@
 use super::*;
 
 impl AgentLoop {
-
     /// 修复消息历史中不配对的 tool_calls
     ///
-    /// 借鉴 MiMo-Code 的 toModelMessagesEffect（errored assistant 跳过）机制，
+    /// toModelMessagesEffect（errored assistant 跳过）机制
     /// 在每次推理前对消息历史进行彻底清洗：
     ///
     /// 1. 清理 assistant 消息中空 id/空 name 的 tool_calls
@@ -293,7 +292,7 @@ impl AgentLoop {
             let mut request = ChatRequest::new(model, self.messages.clone());
 
             // 如果有可用工具且默认 provider 支持工具调用，则附加工具定义
-            // 借鉴 jcode `tool_definitions`：使用锁定的工具快照以保持 prompt cache 命中率
+            // 使用锁定的工具快照以保持 prompt cache 命中率
             let tools_snapshot = self.tool_definitions().await;
             if !tools_snapshot.is_empty() && self.provider.supports_tools() {
                 request = request.with_tools(tools_snapshot);
@@ -460,14 +459,14 @@ impl AgentLoop {
                         return Ok(());
                     }
 
-                    // 借鉴 jcode：截断自动续写 + Provider 守门检测
+                    // 截断自动续写 + Provider 守门检测
                     let content = if Self::is_truncated_finish_reason(&finish_reason)
                         && tool_calls.is_empty()
                         && self.state.consecutive_timeouts < 3
                     {
                         self.auto_continue_output(content).await?
                     } else {
-                        // 借鉴 jcode `provider_guardrail_notice`：检测守门停止并提示用户
+                        // 检测守门停止并提示用户
                         if let Some(notice) = Self::provider_guardrail_notice(
                             &finish_reason,
                             content.is_empty(),
@@ -563,11 +562,17 @@ impl AgentLoop {
                         // A2：真实缓存命中率观测。分母必须用协议感知口径：
                         // Anthropic 下 prompt_tokens 不含缓存命中部分，直接传会
                         // 让命中率被系统性算低（见 Usage::billable_input_tokens 注释）。
+                        let is_anthropic = self.provider.provider_type()
+                            == sinocode_models::provider::ProviderType::Anthropic;
+                        let cache_ttl =
+                            crate::cache_tracker::cache_ttl_for_provider(self.provider.as_ref());
                         crate::cache_tracker::observe_cache_usage(
                             self.session_id.as_deref().unwrap_or("main"),
                             u.cache_read_input_tokens as u64,
                             u.billable_input_tokens(self.provider.provider_type()),
                             u.cache_creation_input_tokens as u64,
+                            is_anthropic,
+                            cache_ttl,
                         );
                     }
                     self.last_inference_usage = usage;
@@ -605,7 +610,7 @@ impl AgentLoop {
         let mut request = ChatRequest::new(model, self.messages.clone());
 
         // 如果有可用工具且模型支持工具调用，则附加工具定义
-        // 借鉴 jcode `tool_definitions`：使用锁定的工具快照以保持 prompt cache 命中率
+        // 使用锁定的工具快照以保持 prompt cache 命中率
         let tools_snapshot = self.tool_definitions().await;
         // C2：先捕获工具 schema 切片供缓存指纹对比（with_tools 会消费所有权）
         let tools_for_tracker: Option<&[ToolDefinition]> = if tools_snapshot.is_empty() {
@@ -620,7 +625,7 @@ impl AgentLoop {
             request = request.with_tool_choice(sinocode_models::types::ToolChoice::Auto);
         }
 
-        // 借鉴 jcode `CacheTracker::record_request`：记录前缀哈希以检测 cache 违背。
+        // 记录前缀哈希以检测 cache 违背。
         // C2：同时记录工具 schema 指纹（消息前缀哈希不含工具，两者互补，
         // 对齐 Reasonix `CaptureShape` 对 system/tools/messages 的分部哈希诊断）。
         if let Some(violation) = self
@@ -934,17 +939,17 @@ impl AgentLoop {
 
                 // 推理成功，重置连续超时计数
                 self.state.consecutive_timeouts = 0;
-                // 推理成功，重置上下文超限重试计数（借鉴 jcode turn_loops.rs）
+                // 推理成功，重置上下文超限重试计数
                 self.state.context_limit_retries = 0;
 
-                // 借鉴 jcode：截断自动续写 + Provider 守门检测
+                // 截断自动续写 + Provider 守门检测
                 let content = if Self::is_truncated_finish_reason(&finish_reason)
                     && tool_calls.is_empty()
                     && self.state.consecutive_timeouts < 3
                 {
                     self.auto_continue_output(content).await?
                 } else {
-                    // 借鉴 jcode `provider_guardrail_notice`：检测守门停止并提示用户
+                    // 检测守门停止并提示用户
                     if let Some(notice) = Self::provider_guardrail_notice(
                         &finish_reason,
                         content.is_empty(),
@@ -970,9 +975,8 @@ impl AgentLoop {
                 // 清洗模型退化输出的空链接引用伪语法与 U+FFFC（见 strip_empty_link_refs 注释），
                 // 仅清洗写入会话历史的消息正文，保留原始 content 供 Goal Gate 判定。
                 // v1.0.478：一并剥掉「工具调用的文本化渲染」残留。
-                let history_content = Self::strip_degenerate_tool_call_text(
-                    &Self::strip_empty_link_refs(&content),
-                );
+                let history_content =
+                    Self::strip_degenerate_tool_call_text(&Self::strip_empty_link_refs(&content));
 
                 // 将助手响应添加到对话历史
                 let assistant_msg = if tool_calls.is_empty() {
@@ -1017,11 +1021,17 @@ impl AgentLoop {
                         u.prompt_tokens as usize,
                     );
                     // A2：真实缓存命中率观测（同上方路由分支：分母用协议感知口径）
+                    let is_anthropic = self.provider.provider_type()
+                        == sinocode_models::provider::ProviderType::Anthropic;
+                    let cache_ttl =
+                        crate::cache_tracker::cache_ttl_for_provider(self.provider.as_ref());
                     crate::cache_tracker::observe_cache_usage(
                         self.session_id.as_deref().unwrap_or("main"),
                         u.cache_read_input_tokens as u64,
                         u.billable_input_tokens(self.provider.provider_type()),
                         u.cache_creation_input_tokens as u64,
+                        is_anthropic,
+                        cache_ttl,
                     );
                 }
                 self.last_inference_usage = usage;
@@ -1036,14 +1046,14 @@ impl AgentLoop {
                 Ok(())
             }
             Err(e) => {
-                // 借鉴 jcode turn_loops.rs：检测上下文超限错误，自动压缩后重试
+                // 检测上下文超限错误，自动压缩后重试
                 let err_str = e.to_string();
                 if Self::is_context_limit_error(&err_str)
                     && self.state.context_limit_retries < MAX_CONTEXT_LIMIT_RETRIES
                 {
                     self.state.context_limit_retries += 1;
 
-                    // 借鉴 jcode oversized_compaction：解析错误消息获取精确 token 数
+                    // 解析错误消息获取精确 token 数
                     // 从 OpenAI "maximum context length is N tokens... resulted in M tokens"
                     // 格式中提取实际 token 数和限制数，发送诊断事件给前端
                     if let Some(info) = crate::oversized_compaction::parse_oversized_error(&err_str)
@@ -1079,7 +1089,7 @@ impl AgentLoop {
         }
     }
 
-    /// 过滤截断响应中的无效工具调用（借鉴 jcode `filter_truncated_tool_calls`）
+    /// 过滤截断响应中的无效工具调用
     ///
     /// 当 `finish_reason = max_tokens`（或 `length`）时，模型响应被截断，
     /// 可能产生输入为 null/空字符串的损坏工具调用。执行这些调用会失败。
@@ -1093,9 +1103,8 @@ impl AgentLoop {
         // v1.0.457：改用 models 层的**共享**截断原因集合（此前这里是一份独立的
         // matches! 列表，漏了 `stream_idle_timeout` 等哨兵，导致「真空闲超时被打断的
         // 残缺工具调用」不被清洗，照常执行并报错）。单一事实来源 = 不再各自漂移。
-        let is_truncated = sinocode_models::overflow_detect::is_output_truncated_stop(
-            finish_reason.as_deref(),
-        );
+        let is_truncated =
+            sinocode_models::overflow_detect::is_output_truncated_stop(finish_reason.as_deref());
         if !is_truncated || tool_calls.is_empty() {
             return 0;
         }

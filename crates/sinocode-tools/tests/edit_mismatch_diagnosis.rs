@@ -32,10 +32,7 @@ fn faulty_old() -> String {
 }
 
 async fn edit_err(tmp: &tempfile::TempDir, old_str: &str) -> String {
-    let executor = ToolExecutor::new(
-        Arc::new(ToolRegistry::default()),
-        ctx_in(tmp.path()),
-    );
+    let executor = ToolExecutor::new(Arc::new(ToolRegistry::default()), ctx_in(tmp.path()));
     match executor
         .execute(
             "edit_file",
@@ -57,11 +54,7 @@ async fn edit_err(tmp: &tempfile::TempDir, old_str: &str) -> String {
 #[tokio::test]
 async fn edit_mismatch_reports_nearest_and_diff() {
     let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(
-        tmp.path().join("register_screen.dart"),
-        DART_CRLF,
-    )
-    .unwrap();
+    std::fs::write(tmp.path().join("register_screen.dart"), DART_CRLF).unwrap();
 
     let msg = edit_err(&tmp, &faulty_old()).await;
 
@@ -98,20 +91,32 @@ async fn edit_mismatch_reports_nearest_and_diff() {
 #[tokio::test]
 async fn edit_mismatch_single_line_diff() {
     let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("register_screen.dart"), "fn a() {\n    let x = 1;\n}\n").unwrap();
+    std::fs::write(
+        tmp.path().join("register_screen.dart"),
+        "fn a() {\n    let x = 1;\n}\n",
+    )
+    .unwrap();
 
     let msg = edit_err(&tmp, "fn a() {\n    let x = 2;\n}\n").await;
 
     assert!(msg.contains("最接近位置"), "实测: {}", msg);
     assert!(msg.contains("不一致行"), "实测: {}", msg);
-    assert!(msg.contains("let x = 1;"), "应展示文件真实行，实测: {}", msg);
+    assert!(
+        msg.contains("let x = 1;"),
+        "应展示文件真实行，实测: {}",
+        msg
+    );
 }
 
 /// TC-15.3: 完全无关的内容（trim 后也无一行相等）不崩，且仍如实失败
 #[tokio::test]
 async fn edit_mismatch_completely_unrelated() {
     let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("register_screen.dart"), "fn a() {\n    let x = 1;\n}\n").unwrap();
+    std::fs::write(
+        tmp.path().join("register_screen.dart"),
+        "fn a() {\n    let x = 1;\n}\n",
+    )
+    .unwrap();
 
     let msg = edit_err(&tmp, "@@@ 完全无关的一段话 @@@\n第二行\n").await;
 
@@ -146,10 +151,7 @@ async fn edit_mismatch_edge_inputs() {
     std::fs::write(tmp.path().join("register_screen.dart"), "hello\nworld\n").unwrap();
 
     // 空 old_str 走 InvalidArguments 分支（插入内容的既有契约），必须仍为失败
-    let executor = ToolExecutor::new(
-        Arc::new(ToolRegistry::default()),
-        ctx_in(tmp.path()),
-    );
+    let executor = ToolExecutor::new(Arc::new(ToolRegistry::default()), ctx_in(tmp.path()));
     let empty = executor
         .execute(
             "edit_file",
@@ -160,7 +162,10 @@ async fn edit_mismatch_edge_inputs() {
             }),
         )
         .await;
-    assert!(empty.is_err() || !empty.unwrap().success, "空 old_str 必须失败");
+    assert!(
+        empty.is_err() || !empty.unwrap().success,
+        "空 old_str 必须失败"
+    );
 
     let huge = "zz\n".repeat(2000);
     let msg = edit_err(&tmp, &huge).await;

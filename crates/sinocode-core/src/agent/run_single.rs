@@ -5,7 +5,6 @@
 use super::*;
 
 impl AgentLoop {
-
     // =========================================================================
     // 非交互式单次执行（Headless / run_single）
     // =========================================================================
@@ -28,8 +27,10 @@ impl AgentLoop {
         let output = u.completion_tokens as u64;
         self.state.total_input_tokens += input;
         self.state.total_output_tokens += output;
-        self.state.cache_read_input_tokens =
-            self.state.cache_read_input_tokens.saturating_add(u.cache_read_input_tokens as u64);
+        self.state.cache_read_input_tokens = self
+            .state
+            .cache_read_input_tokens
+            .saturating_add(u.cache_read_input_tokens as u64);
 
         // 账单口径成本估算（此处 move provider_type，账本记录直接再从 self.provider 取）
         let est_cost = estimate_cost_with_cache(
@@ -92,7 +93,12 @@ impl AgentLoop {
     /// 只补任务统计（state，即任务总结行），**不写权威用量 JSONL 账本**，
     /// 避免字符估算值污染仪表盘的真实账单数据。输入按当前对话上下文估算、
     /// 输出按本轮产出字符数 /4 估算（中英文混合的经验近似）。
-    pub(super) fn account_estimated_usage(&mut self, input_est: usize, output_est: usize, scope: &str) {
+    pub(super) fn account_estimated_usage(
+        &mut self,
+        input_est: usize,
+        output_est: usize,
+        scope: &str,
+    ) {
         warn!(
             "未收到模型 usage（{}），任务 token 统计使用字符估算兜底：输入≈{} / 输出≈{}（\
              权威用量账本不记录估算值；若频繁出现请为该 provider 开启 stream_options）",
@@ -104,7 +110,7 @@ impl AgentLoop {
 
     /// 非交互式单次执行
     ///
-    /// 对标 Claude Code 的 `claude -p "prompt"` 和 OpenCode 的 `opencode run`。
+    /// 对标 `claude -p "prompt"` 和 `opencode run`。
     /// 执行单个提示词后返回结果，不进入交互模式。
     pub async fn run_single(&mut self, prompt: String) -> CoreResult<RunSingleResult> {
         let start = std::time::Instant::now();
@@ -200,7 +206,7 @@ impl AgentLoop {
         // Agent 循环：推理 → 工具调用 → 推理 → ...
         for i in 0..self.config.max_iterations {
             // E4: 取消令牌检查 — 允许外部优雅取消推理循环
-            // 对标 Claude Code 的 Queued Prompts：用户发送新消息时取消当前推理，
+            // 对标 Queued Prompts：用户发送新消息时取消当前推理
             // 然后处理队列中的下一条消息。修复 REPL "中断只停止事件显示、不停止推理" 的 bug。
             if self.cancellation_token.is_cancelled() {
                 info!("收到取消信号，终止推理循环（第 {} 轮）", i);
@@ -215,7 +221,7 @@ impl AgentLoop {
             }
 
             // ── 资源配额检查（费用/Token 上限）──
-            // 借鉴 MiMo-Code 的任务级资源配额：超限后注入终止提示并停止循环
+            // 任务级资源配额：超限后注入终止提示并停止循环
             if let Some(cap) = self.config.cost_cap {
                 if self.state.total_cost_usd >= cap {
                     warn!(
@@ -302,7 +308,7 @@ impl AgentLoop {
             let model = self.model_name().to_string();
             let mut request = ChatRequest::new(&model, self.messages.clone());
 
-            // 借鉴 jcode `tool_definitions`：使用锁定的工具快照以保持 prompt cache 命中率
+            // 使用锁定的工具快照以保持 prompt cache 命中率
             let tools_snapshot = self.tool_definitions().await;
             if !tools_snapshot.is_empty() && self.provider.supports_tools() {
                 // v1.0.392：clone 一份给请求，保留原快照供无 usage 时的输入 token 估算兜底
@@ -333,7 +339,7 @@ impl AgentLoop {
             // 注入取消令牌：使模型层重试退避可被"停止任务"立即打断
             request = request.with_cancel_token(self.cancellation_token.clone());
 
-            // 借鉴 jcode `rate_limiter`：推理前令牌桶限流，防止突发请求触发 429
+            // 推理前令牌桶限流，防止突发请求触发 429
             // 按 model_name 维度限流（不同 provider 的 model name 通常不同）
             let provider_key = self.model_name().to_string();
             let rate_decision = crate::rate_limiter::acquire(&provider_key, None);
@@ -764,7 +770,7 @@ impl AgentLoop {
 
     /// 流式推理，收集完整内容
     ///
-    /// 借鉴 jcode `track_attempt_output` + mid-stream retry：
+    /// + mid-stream retry：
     /// 流式响应中途出错时，已流式输出的 token 不丢弃，通过 retry 续传。
     /// 最多重试 `MID_STREAM_MAX_RETRIES` 次（默认 2），避免无限循环。
     /// 重试时追加"继续"指令让模型从断点补全，而非重发整段 prompt。
@@ -783,7 +789,7 @@ impl AgentLoop {
             let attempt_request = if attempts == 0 {
                 request.clone()
             } else {
-                // 借鉴 jcode `track_attempt_output`：保留已累积的输出，
+                // 保留已累积的输出
                 // 追加 assistant 消息（已累积内容）+ user 续写请求
                 // 续写前清洗空链接伪语法，避免模型继续模仿复读轨迹
                 let mut msgs = request.messages.clone();
@@ -933,16 +939,22 @@ impl AgentLoop {
                 // 用 billable_input_tokens 才能拿到「本次实际发送的总输入」。
                 // scope 传 session_id，多 Agent / 子代理并行时各自对比各自的上一轮，
                 // 避免 A 的骤降被拿 B 的上一轮来算（交叉污染）。
+                let is_anthropic = self.provider.provider_type()
+                    == sinocode_models::provider::ProviderType::Anthropic;
+                let cache_ttl =
+                    crate::cache_tracker::cache_ttl_for_provider(self.provider.as_ref());
                 crate::cache_tracker::observe_cache_usage(
                     self.session_id.as_deref().unwrap_or("main"),
                     u.cache_read_input_tokens as u64,
                     u.billable_input_tokens(self.provider.provider_type()),
                     u.cache_creation_input_tokens as u64,
+                    is_anthropic,
+                    cache_ttl,
                 );
             }
             self.last_inference_usage = last_usage;
 
-            // 借鉴 jcode `OpenAIStreamFailure`：根据错误类型决定是否重试
+            // 根据错误类型决定是否重试
             if let Some(err) = stream_error {
                 // 无任何内容 → 直接失败
                 if chunk_content.is_empty()
@@ -956,7 +968,7 @@ impl AgentLoop {
                 }
 
                 // 有部分内容但流中断
-                // 借鉴 jcode `track_attempt_output`：累积本次尝试的输出
+                // 累积本次尝试的输出
                 accumulated_content.push_str(&chunk_content);
                 for (idx, tc) in chunk_tool_calls {
                     // 合并 tool_calls（同 index 的追加 arguments）
@@ -1054,7 +1066,7 @@ impl AgentLoop {
         }
     }
 
-    /// 判断流式错误是否可重试（借鉴 jcode `is_retryable_error`）
+    /// 判断流式错误是否可重试
     ///
     /// 可重试：网络瞬时错误、连接重置、超时
     /// 不可重试：认证失败、上下文超限、内容过滤

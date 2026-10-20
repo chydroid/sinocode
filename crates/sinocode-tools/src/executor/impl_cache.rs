@@ -79,7 +79,7 @@ impl ToolExecutor {
 
     /// 判断工具是否为可缓存的只读幂等工具
     ///
-    /// 借鉴 MiMo-Code 的工具结果缓存：仅对不产生副作用且结果确定的工具启用缓存。
+    /// 工具结果缓存：仅对不产生副作用且结果确定的工具启用缓存。
     /// web_fetch/web_search 不缓存（外部状态随时变化），run_command 不缓存（副作用）。
     /// v1.0.405：名单收窄为注册表真实存在的规范名（grep/glob/list_files/file_info
     /// 等旧名经 resolve_tool_name 改写到 search_files/list_directory 后才到达成这里，
@@ -92,14 +92,17 @@ impl ToolExecutor {
         )
     }
 
-    /// R9-IMPROVE-002: 借鉴 jcode `cap_tool_output_for_history`，
+    /// R9-IMPROVE-002:
     /// 限制工具输出大小，保护会话历史、prompt cache 和远程协议。
     ///
     /// 当工具输出超过 `MAX_TOOL_OUTPUT_CHARS`（512KB 字符数）时，
     /// 截断并添加可见提示，引导 Agent 使用文件重定向处理大输出。
     const MAX_TOOL_OUTPUT_CHARS: usize = 512 * 1024; // 512KB
 
-    pub(super) fn cap_tool_output(tool_name: &str, mut result: ToolExecutionResult) -> ToolExecutionResult {
+    pub(super) fn cap_tool_output(
+        tool_name: &str,
+        mut result: ToolExecutionResult,
+    ) -> ToolExecutionResult {
         let content = match &result.content {
             Some(s) => s,
             None => return result,

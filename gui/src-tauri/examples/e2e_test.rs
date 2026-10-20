@@ -82,8 +82,8 @@ async fn main() {
             base_url: Some("https://zhenze-huhehaote.cmecloud.cn/api/coding/v1".to_string()),
             secret_key_env: None,
             send_stream_options: false,
-        cache_ttl: None,
-        cache_routing_key: None,
+            cache_ttl: None,
+            cache_routing_key: None,
         });
         config.api_keys.insert(
             "ecloud".to_string(),

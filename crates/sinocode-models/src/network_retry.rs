@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Models - 网络韧性层
 // =============================================================================
-// 借鉴 jcode 的 network_retry 设计，提供网络错误分类与重连等待。
+// 提供网络错误分类与重连等待。
 //
 // 核心能力：
 // 1. classify_message / classify_network_interruption：识别瞬时网络错误
@@ -17,13 +17,13 @@
 use std::time::Duration;
 use tokio::time::sleep;
 
-/// J5-005 借鉴 jcode `retry_after.rs`：HTTP `Retry-After` 头解析的硬上限。
+/// J5-005 HTTP `Retry-After` 头解析的硬上限。
 ///
 /// 防止恶意/错误配置的服务端通过返回超长 Retry-After（如 "86400" 秒 = 1 天）
 /// 冻结客户端。超过此上限的等待会被截断到此值。
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
-/// J5-005 借鉴 jcode `retry_after`：解析 HTTP `Retry-After` 头。
+/// J5-005 解析 HTTP `Retry-After` 头。
 ///
 /// 支持两种格式（RFC 7231 §7.1.3）：
 /// 1. delta-seconds：`"7"` → 等待 7 秒
@@ -116,7 +116,7 @@ pub fn should_retry_header(headers: &reqwest::header::HeaderMap) -> Option<bool>
     }
 }
 
-/// J5-005 借鉴 jcode `retry_delay`：根据重试次数和服务端提示计算重试延迟。
+/// J5-005 根据重试次数和服务端提示计算重试延迟。
 ///
 /// 优先使用服务端 `Retry-After` 提示（受 `MAX_RETRY_AFTER` 上限约束），
 /// 无提示时回退到指数退避 + 抖动。
@@ -187,7 +187,7 @@ pub fn classify_message(message: &str) -> Option<String> {
 
 /// 核心分类逻辑：基于错误文本中的标记词判定。
 ///
-/// 借鉴 jcode `classify_text` + `is_transient_transport_error`：覆盖以下网络错误标记：
+/// + `is_transient_transport_error`：覆盖以下网络错误标记：
 /// - TCP 层：connection reset/aborted/refused、broken pipe、host down、no route
 /// - TLS 层：close_notify、peer closed connection、tls handshake eof
 /// - reqwest/hyper：client error (Connect)、client error (SendRequest)、connection error
@@ -247,7 +247,7 @@ fn classify_text(text: &str) -> Option<String> {
     None
 }
 
-/// 判定错误是否为瞬时传输层错误（借鉴 jcode `is_transient_transport_error`）
+/// 判定错误是否为瞬时传输层错误
 ///
 /// 与 `classify_message` 的区别：此函数专用于 provider 调用的传输层错误识别，
 /// 覆盖 reqwest/hyper/h2/rustls 的具体错误指纹。
@@ -263,7 +263,7 @@ fn classify_text(text: &str) -> Option<String> {
 /// assert!(!is_transient_transport_error("401 unauthorized"));
 /// ```
 ///
-/// （断言已由 `tests::is_transient_transport_error_matches_jcode_fingerprints`
+/// （断言已由 `tests::is_transient_transport_error_matches_known_fingerprints`
 /// 单测覆盖，doctest 转 text 围栏理由同上。）
 pub fn is_transient_transport_error(message: &str) -> bool {
     classify_message(message).is_some()
@@ -283,10 +283,10 @@ pub fn wait_plan() -> NetworkWaitPlan {
 
 /// 阻塞等待直到网络恢复可达，或达到最大等待时间。
 ///
-/// 借鉴 jcode `wait_until_probably_online`：指数退避（1s 起，上限 30s），
+/// 指数退避（1s 起，上限 30s）
 /// 每轮先探测连通性，成功即返回，否则 sleep 后重试。
 ///
-/// 改进：加入 0.8-1.2 随机抖动（借鉴 jcode `retry_backoff_delay`），
+/// 改进：加入 0.8-1.2 随机抖动
 /// 避免多客户端在网络恢复时同时重连造成"惊群"效应。
 ///
 /// R7-FIX-001: 添加最大等待时间（默认 5 分钟），防止网络永久不可达时
@@ -346,10 +346,10 @@ pub(crate) async fn cancellable_sleep(
     }
 }
 
-/// 为退避时间添加 0.8-1.2 倍随机抖动（借鉴 jcode `retry_backoff_delay`）。
+/// 为退避时间添加 0.8-1.2 倍随机抖动。
 ///
 /// 使用纳秒时间戳作为简单随机源，避免引入 rand 依赖。
-/// 抖动范围 0.8-1.2 与 jcode 一致，防止多个客户端同时重试。
+/// 抖动范围 0.8-1.2，防止多个客户端同时重试。
 fn jitter_duration(base: Duration) -> Duration {
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -362,7 +362,7 @@ fn jitter_duration(base: Duration) -> Duration {
 
 /// 探测当前是否可达外网。
 ///
-/// 借鉴 jcode `probe_connectivity`，但适配中国网络环境：
+/// 但适配中国网络环境：
 /// 依次尝试多个探测端点（百度、阿里、Cloudflare），任一成功即视为在线。
 /// 5 秒超时，避免长时间阻塞。
 pub async fn is_probably_online() -> bool {
@@ -378,7 +378,7 @@ pub async fn is_probably_online() -> bool {
 ///
 /// 任一端点返回 HTTP 成功状态（2xx）即视为在线。
 ///
-/// 使用共享 HTTP 客户端（借鉴 jcode 共享 client 思路），避免在
+/// 使用共享 HTTP 客户端（共享 client 思路），避免在
 /// `wait_until_probably_online` 的重试循环中每次都构造新的 `reqwest::Client`
 /// （含连接池、TLS 会话），减少开销并复用连接。
 async fn probe_connectivity() -> bool {
@@ -455,7 +455,7 @@ mod tests {
             "client error (Connect): tls handshake eof",
             // 响应体中断
             "error decoding response body: request or response body error: operation timed out",
-            // HTTP/2 stream error（借鉴 jcode h2 指纹）
+            // HTTP/2 stream error（指纹）
             "client error (SendRequest): stream error received: server sent GOAWAY",
             // h2 protocol error
             "h2 error: protocol error",
@@ -471,8 +471,8 @@ mod tests {
     }
 
     #[test]
-    fn is_transient_transport_error_matches_jcode_fingerprints() {
-        // 借鉴 jcode `is_transient_transport_error` 单测：覆盖各传输层错误指纹
+    fn is_transient_transport_error_matches_known_fingerprints() {
+        // 单测：覆盖各传输层错误指纹
         assert!(is_transient_transport_error("connection reset by peer"));
         assert!(is_transient_transport_error("connection closed"));
         assert!(is_transient_transport_error("connection refused"));

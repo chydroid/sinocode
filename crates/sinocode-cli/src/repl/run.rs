@@ -58,7 +58,11 @@ impl ReplSession {
     /// 1. 将 Agent 的 system_prompt 注入为 system 角色消息（而非 user 消息前缀）
     /// 2. 如果 Agent 指定了 model，临时切换模型，执行后恢复
     /// 3. 如果 Agent 指定了 allowed_tools，临时过滤工具集，执行后恢复
-    pub(crate) async fn process_with_agent(&mut self, agent: &CustomAgent, args: &str) -> anyhow::Result<()> {
+    pub(crate) async fn process_with_agent(
+        &mut self,
+        agent: &CustomAgent,
+        args: &str,
+    ) -> anyhow::Result<()> {
         // 1. 渲染 system_prompt
         let system_prompt = agent.render_prompt(args);
 
@@ -198,7 +202,10 @@ impl ReplSession {
         (out, images, errors)
     }
 
-    pub(crate) async fn process_user_message_inner(&mut self, user_message: &str) -> anyhow::Result<()> {
+    pub(crate) async fn process_user_message_inner(
+        &mut self,
+        user_message: &str,
+    ) -> anyhow::Result<()> {
         // 检查 AgentLoop 是否可用
         let use_agent_loop = self.agent_loop.is_some();
 
@@ -919,7 +926,10 @@ impl ReplSession {
     /// 2. 使用路由器自动选择模型，调用 route_and_chat() 或 route_and_chat_stream()
     /// 3. 如果响应包含工具调用，执行工具，添加工具结果到对话历史，回到步骤 2
     /// 4. 如果响应是纯文本，打印并添加到对话历史
-    pub(crate) async fn process_via_simple_loop(&mut self, user_message: &str) -> anyhow::Result<()> {
+    pub(crate) async fn process_via_simple_loop(
+        &mut self,
+        user_message: &str,
+    ) -> anyhow::Result<()> {
         // 记录入轮时的历史长度：推理失败回滚时只移除本轮追加的消息，
         // 避免多轮 Plan Mode 下误删前几轮已累积的 tool_result（此前 pop 只删
         // 最后一条，可能删错对象导致历史错位、多轮 Plan 审批后执行丢上下文）
@@ -1276,5 +1286,4 @@ impl ReplSession {
 
         Ok((content, tool_calls))
     }
-
 }

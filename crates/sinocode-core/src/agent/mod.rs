@@ -4,7 +4,7 @@
 // Agent Loop 是 SinoCode 的核心执行引擎，采用有限状态机（FSM）设计。
 //
 // 设计理念：
-//   借鉴 Claude Code 的六层架构和 Codex CLI 的 Harness 工程，SinoCode 的
+//   六层架构和 Harness 工程，SinoCode 的
 //   Agent Loop 将 Agent 的执行过程建模为明确的状态转换，而非简单的
 //   "推理-回答"循环。每个状态有明确的职责、前置条件和后续状态。
 //
@@ -48,6 +48,8 @@ use crate::session_log::{LogEntry, SessionLog, ToolCallSnapshot};
 use crate::subagent::SubagentManager;
 use crate::task_tree::TaskNode;
 use crate::token_counter::TokenCounter;
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
 use sinocode_models::effort::EffortLevel as AgentEffortLevel;
 use sinocode_models::provider::ModelProvider;
 use sinocode_models::router::ModelRouter;
@@ -59,14 +61,14 @@ use sinocode_plugins::hooks::{HookContext, HookEvent, HookManager};
 use sinocode_plugins::{load_extensions_from_dir, render_dynamic_resources, DynamicResource};
 use sinocode_sandbox::error::SandboxError;
 use sinocode_sandbox::guard::SandboxGuard;
-use sinocode_sandbox::permission::{OperationRequest, OperationType, RiskLevel as SandboxRiskLevel};
+use sinocode_sandbox::permission::{
+    OperationRequest, OperationType, RiskLevel as SandboxRiskLevel,
+};
 use sinocode_tools::error::ToolError;
 use sinocode_tools::executor::ToolExecutor;
 use sinocode_tools::mcp::McpClient;
 use sinocode_tools::partition::infer_dependencies;
 use sinocode_tools::types::{PermissionPolicy, RiskLevel, ToolExecutionResult};
-use futures::StreamExt;
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
@@ -248,7 +250,7 @@ enum StepClassification {
     Failed(String),
 }
 
-/// 文本包裹工具调用恢复结果（借鉴 jcode `recover_text_wrapped_tool_call`）
+/// 文本包裹工具调用恢复结果
 struct ToolCallRecovery {
     /// 恢复的工具调用
     calls: Vec<ToolCall>,
@@ -258,7 +260,7 @@ struct ToolCallRecovery {
 
 /// G16: 防休眠守卫的 RAII 包装
 ///
-/// 借鉴 jcode power_inhibit：在自主循环任务期间防止系统休眠。
+/// 在自主循环任务期间防止系统休眠。
 /// 仅在 `should_start=true` 且 `power_inhibit::start` 成功时持有守卫，
 /// Drop 时自动调用 `power_inhibit::stop` 释放 inhibit 锁。
 struct PowerInhibitGuard {
@@ -291,7 +293,7 @@ impl Drop for PowerInhibitGuard {
 
 /// Goal Gate 判定结果（对标 MiMo-Code 的 goalGate verdict）
 ///
-/// 借鉴 MiMo-Code 的 Goal Gate 机制（packages/opencode/src/session/goal.ts），
+/// Goal Gate 机制（packages/opencode/src/session/goal.ts）
 /// 但使用轻量级启发式规则而非独立 judge 模型评审。
 ///
 /// 在 StepClassification::Final 时触发，检查模型声称的"任务完成"
@@ -397,10 +399,10 @@ const TASK_SUMMARY_INSTRUCTION: &str = "\
 /// 避免模型反复尝试同一失败操作浪费 token。设为 5 次给予模型合理的试错空间。
 const MAX_CONSECUTIVE_TOOL_FAILURES: u32 = 5;
 
-/// 上下文超限自动压缩重试次数上限（借鉴 jcode turn_loops.rs 的 MAX_CONTEXT_LIMIT_RETRIES）
+/// 上下文超限自动压缩重试次数上限（MAX_CONTEXT_LIMIT_RETRIES）
 ///
 /// 当 provider 返回上下文超限错误时，自动触发压缩并重试推理。
-/// 超过此上限后放弃重试，转为 Error 状态。jcode 设为 5，sinocode 保持一致。
+/// 超过此上限后放弃重试，转为 Error 状态。
 const MAX_CONTEXT_LIMIT_RETRIES: u32 = 5;
 
 impl fmt::Display for AgentState {
@@ -1206,7 +1208,7 @@ pub enum AgentStreamEvent {
         action: String,
     },
 
-    /// 流式心跳事件（借鉴 jcode `StreamKeepalive`）
+    /// 流式心跳事件
     ///
     /// 在流式推理期间定期发送，让客户端知道连接仍然活跃（即使模型尚未输出新 token）。
     /// 防止 SSE 代理/负载均衡器因空闲超时断开连接。
@@ -1280,7 +1282,7 @@ pub struct SessionStats {
 
 /// E3: 按工具名聚合的 Token 成本统计
 ///
-/// 对标 Claude Code 的 `/tools-audit`：跟踪每个工具的调用次数、
+/// 对标 `/tools-audit`：跟踪每个工具的调用次数
 /// 输入 token（工具参数序列化后的 token 估算）、输出 token（工具返回内容的 token 估算）
 /// 和截断次数，用于识别高成本工具并优化使用策略。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1376,7 +1378,7 @@ fn lookup_price(model_lower: &str) -> Option<(f64, f64)> {
 /// 根据模型名称和 Token 数估算费用（美元），支持 cache token
 ///
 /// R10-DEEP-014: 改进点
-/// 1. 支持 cache_read_input_tokens（按 input 价格 10% 计费，借鉴 Anthropic prompt cache）
+/// 1. 支持 cache_read_input_tokens（按 input 价格 10% 计费）
 /// 2. 支持 cache_creation_input_tokens（按 input 价格 125% 计费）
 /// 3. 未知模型时 warn 日志记录，避免静默丢弃导致 cost_cap 配额检查失效
 ///
@@ -1513,7 +1515,7 @@ pub struct PlannedStep {
 
 /// 非交互式单次执行的结果
 ///
-/// 对标 Claude Code 的 headless 模式和 OpenCode 的 `opencode run`。
+/// 对标 headless 模式和 `opencode run`。
 /// 包含执行的完整统计信息。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunSingleResult {
@@ -1611,8 +1613,7 @@ pub struct AgentLoopConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub circuit_breaker_config: Option<CircuitBreakerConfig>,
 
-
-    /// 是否在文件编辑后自动运行 linter（借鉴 Aider 的自动 lint 修复）
+    /// 是否在文件编辑后自动运行 linter（自动 lint 修复）
     ///
     /// 编辑文件后自动检测项目类型并运行对应的 linter（只检查，不自动改代码）：
     /// - Rust: cargo clippy -- -D warnings
@@ -1625,7 +1626,7 @@ pub struct AgentLoopConfig {
     #[serde(default)]
     pub auto_lint_after_edit: bool,
 
-    /// 是否在文件编辑后自动运行测试（借鉴 Aider 的自动测试修复）
+    /// 是否在文件编辑后自动运行测试（自动测试修复）
     ///
     /// 编辑文件后自动检测项目类型并运行对应的测试命令：
     /// - Rust: cargo test
@@ -1637,7 +1638,7 @@ pub struct AgentLoopConfig {
     #[serde(default)]
     pub auto_test_after_edit: bool,
 
-    /// 是否在任务完成后自动提交 Git 变更（借鉴 Aider 的自动提交）
+    /// 是否在任务完成后自动提交 Git 变更（自动提交）
     ///
     /// 当 Agent 完成一轮对话（进入 Responding 状态）时，自动执行：
     /// 1. `git add -A` 暂存所有变更
@@ -1649,7 +1650,7 @@ pub struct AgentLoopConfig {
 
     /// 是否在文件编辑后自动运行 format→lint→re-lint 修复循环
     ///
-    /// 借鉴 Aider 的自动修复机制：
+    /// 自动修复机制：
     /// 1. 编辑后先运行 formatter（rustfmt / ruff format / prettier / gofmt），
     ///    仅作用于本次编辑的文件，不会重写整个项目
     /// 2. 再运行 linter 检查剩余问题
@@ -1669,13 +1670,13 @@ pub struct AgentLoopConfig {
     ///
     /// 配置后，当 `goal_gate_check` 的启发式规则无法明确判定（返回 NeedsMoreWork）
     /// 时，会调用此模型做独立 judge 评估。None 时仅使用启发式规则。
-    /// 借鉴 MiMo-Code 的 goalGate() 独立 judge 模型评审机制。
+    /// goalGate 独立 judge 模型评审机制。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_judge_model: Option<String>,
 
     /// 费用上限（美元），超过后自动停止推理循环
     ///
-    /// 借鉴 MiMo-Code 的任务级资源配额：用户可设"花费超 $X 即停"，
+    /// 任务级资源配额：用户可设"花费超 $X 即停"
     /// 防止 Agent 失控导致高额 API 费用。None 表示不限制。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_cap: Option<f64>,
@@ -1689,7 +1690,7 @@ pub struct AgentLoopConfig {
 
     /// 无人值守自主模式：任务完成后自动退出循环，不等待用户输入
     ///
-    /// 借鉴 Claude Code headless 模式和 MiMo-Code 的 unattended 模式。
+    /// 模式和 MiMo-Code 的 unattended 模式。
     /// 启用后，当 Goal Gate 判定任务完成（Completed/Impossible）时，
     /// Agent 不再进入 Idle 等待，而是直接退出 run() 循环。
     /// 适用于 CI/CD、定时任务、批处理等无人值守场景。
@@ -1697,7 +1698,7 @@ pub struct AgentLoopConfig {
     #[serde(default)]
     pub autonomous_mode: bool,
 
-    /// 流式推理的 idle 超时（秒，借鉴 jcode `stream_idle_timeout`）
+    /// 流式推理的 idle 超时（秒）
     ///
     /// 控制流式响应中两个 chunk 之间的最大间隔时间。
     /// 如果在此时间内没有收到新 chunk，认为连接已断，触发重试或报错。
@@ -1781,7 +1782,7 @@ pub struct AgentLoopConfig {
     #[serde(default = "default_command_idle_timeout_secs")]
     pub command_idle_timeout_secs: u64,
 
-    /// 任务完成前自动触发代码审查（子 Agent 编排，借鉴 pi 的 ModeAgent/PlanCheck）。
+    /// 任务完成前自动触发代码审查（子 Agent 编排，ModeAgent/PlanCheck）。
     /// 开启后，任务产生最终答复前会自动运行 repo_map + review 子代理校验并把小结回写。
     /// 默认关闭（避免额外模型成本）；开启需配置 SubagentManager。
     #[serde(default)]
@@ -2015,11 +2016,10 @@ async fn collect_subagent_batch(
                 .with_elapsed_ms(started.elapsed().as_millis() as u64)
                 .with_tokens(input, output)
         }
-        Err(e) => crate::async_tool::AsyncToolOutcome::failure(format!(
-            "并行子代理执行错误: {}",
-            e
-        ))
-        .with_elapsed_ms(started.elapsed().as_millis() as u64),
+        Err(e) => {
+            crate::async_tool::AsyncToolOutcome::failure(format!("并行子代理执行错误: {}", e))
+                .with_elapsed_ms(started.elapsed().as_millis() as u64)
+        }
     }
 }
 
@@ -2430,7 +2430,7 @@ pub struct AgentLoopState {
 
     /// E2: 连续工具调用失败次数（Mistake Limits）
     ///
-    /// 对标 Cline v3.76 的 mistake limits：工具执行失败时递增，
+    /// 对标 Cline v3.76 的 mistake limits：工具执行失败时递增
     /// 成功时归零。超过 MAX_CONSECUTIVE_TOOL_FAILURES 时自动停止 agent 循环，
     /// 避免模型反复尝试同一失败操作浪费 token。
     #[serde(default)]
@@ -2461,12 +2461,12 @@ pub struct AgentLoopState {
     pub consecutive_timeouts: usize,
 
     /// 是否已注入过 max_iterations 收尾提示
-    /// 借鉴 MiMo-Code 的 maxSteps 机制：达到上限时给模型一次收尾机会
+    /// maxSteps 机制：达到上限时给模型一次收尾机会
     #[serde(default)]
     pub max_iterations_nudge_injected: bool,
 
     /// 任务意图续写次数计数器（限制 autoContinueInvalidOutput 的重试次数）
-    /// 借鉴 MiMo-Code 的 INVALID_OUTPUT_CONTINUATION_LIMIT
+    /// INVALID_OUTPUT_CONTINUATION_LIMIT
     #[serde(default)]
     pub invalid_output_continuation_count: usize,
 
@@ -2517,14 +2517,14 @@ pub struct AgentLoopState {
 
     /// E3: 按工具名聚合的 Token 成本统计（用于 /tools-audit 审计）
     ///
-    /// 对标 Claude Code 的 `/tools-audit`：每次工具执行后，
+    /// 对标 `/tools-audit`：每次工具执行后
     /// 按工具名为 key 累加 input_tokens（args 序列化 token 估算）、
     /// output_tokens（结果 content token 估算）、call_count 和 truncated_count。
     #[serde(default)]
     pub per_tool_token_stats: HashMap<String, ToolTokenStat>,
 
     /// Think-only 重试次数（模型只返回思考内容，无文本/工具）
-    /// 借鉴 MiMo-Code 的 autoContinueInvalidOutput
+    /// autoContinueInvalidOutput
     #[serde(default)]
     pub think_only_retries: u32,
 
@@ -2546,14 +2546,14 @@ pub struct AgentLoopState {
     pub all_invalid_tool_runs: u32,
 
     /// Goal Gate 反应次数（模型声称完成但启发式判定未完成时注入续写提示）
-    /// 借鉴 MiMo-Code 的 MAX_GOAL_REACT=12，超过后允许停止。
+    /// MAX_GOAL_REACT=12，超过后允许停止。
     /// 与 think_only_retries 等步骤级重试不同，Goal Gate 是任务级的，
     /// 在 StepClassification::Final 时触发，检查任务是否真正完成。
     #[serde(default)]
     pub goal_gate_react_count: u32,
 
     /// 任务级重试次数（整个任务失败后的重试计数）
-    /// 借鉴 MiMo-Code 的三层 Retry 机制中的 Layer 3（processor visible retry）。
+    /// 三层 Retry 机制中的 Layer 3（processor visible retry）。
     /// 步骤级重试（think_only_retries 等）是 Layer 1，任务级重试是 Layer 2。
     /// 当步骤级重试耗尽或推理失败时，触发任务级重试：
     /// - 重置所有步骤级计数器
@@ -2602,7 +2602,7 @@ pub struct AgentLoopState {
     #[serde(default)]
     pub agent_mode: AgentMode,
 
-    /// 上下文超限自动压缩重试计数器（借鉴 jcode turn_loops.rs 的 context_limit_retries）
+    /// 上下文超限自动压缩重试计数器（context_limit_retries）
     ///
     /// 当 provider 返回上下文超限错误时，自动触发压缩并重试推理。
     /// 成功推理后归零。超过 MAX_CONTEXT_LIMIT_RETRIES 后放弃重试。
@@ -2693,13 +2693,13 @@ fn generate_strategy_hint(failed_approaches: &[String]) -> String {
 }
 
 // =============================================================================
-// System-reminder 注入（借鉴 MiMo-Code：防止自主循环中的"乐观停止"）
+// System-reminder 注入（防止自主循环中的"乐观停止"）
 // =============================================================================
 
 /// 构建自主循环提醒
 ///
 /// 在自主循环模式（多轮迭代）中每轮注入，告诉 Agent"你还在循环中，继续干活别停"。
-/// 借鉴 MiMo-Code 的 autonomousLoopReminder()。
+/// autonomousLoopReminder。
 fn build_autonomous_loop_reminder(iteration: usize, max_iterations: usize) -> String {
     format!(
         "<system-reminder>\n\
@@ -2713,7 +2713,7 @@ fn build_autonomous_loop_reminder(iteration: usize, max_iterations: usize) -> St
 /// 构建停止前提醒
 ///
 /// 当 Agent 尝试停止但任务可能未完成时注入，强制它检查任务进度。
-/// 借鉴 MiMo-Code 的 stopReminder()。
+/// stopReminder。
 fn build_stop_reminder(focus_task_id: Option<&str>) -> String {
     let task_hint = if let Some(id) = focus_task_id {
         format!("请查阅任务 {} 的进度记录（progress.md）。", id)
@@ -3003,7 +3003,7 @@ pub struct AgentLoop {
     model_recovery_original_model: Option<String>,
 
     /// 上一次推理的 finish_reason（供决策步骤分类使用）
-    /// 借鉴 MiMo-Code 的 classifyAssistantStep：根据 finish_reason 和内容
+    /// classifyAssistantStep：根据 finish_reason 和内容
     /// 判断是继续循环还是终止，避免 think-only/empty 响应被误判为最终回复
     last_finish_reason: Option<String>,
 
@@ -3199,7 +3199,7 @@ pub struct AgentLoop {
 
     /// 当前会话 ID（可选，用于 TurnCancelRegistry 注册）
     ///
-    /// 借鉴 jcode `turn_cancel_registry`：设置后，`run` 方法会在主循环开始时
+    /// 设置后，`run` 方法会在主循环开始时
     /// 注册 turn 的取消令牌到进程级注册表，使外部 `stop_inference` 命令
     /// 无需获取 agent 锁即可通过 `cancel_session(session_id)` 触发即时取消。
     /// 未设置时（None），跳过注册，保持向后兼容。
@@ -3242,16 +3242,14 @@ pub struct AgentLoop {
     /// 子代理进度回调在后台任务里运行，拿不到 `&self`，故通过此通道把
     /// 「某个子代理完成了 + 结论首行」送回主循环，由 `poll_async_tools`
     /// 就地刷新对应 tool_result —— 模型不必等整批结束就能看到先完成的部分。
-    async_progress_tx: Option<
-        tokio::sync::mpsc::UnboundedSender<crate::async_tool::AsyncProgressMsg>,
-    >,
-    async_progress_rx: Option<
-        tokio::sync::mpsc::UnboundedReceiver<crate::async_tool::AsyncProgressMsg>,
-    >,
+    async_progress_tx:
+        Option<tokio::sync::mpsc::UnboundedSender<crate::async_tool::AsyncProgressMsg>>,
+    async_progress_rx:
+        Option<tokio::sync::mpsc::UnboundedReceiver<crate::async_tool::AsyncProgressMsg>>,
 
-    /// 沙箱守卫（可选，借鉴 jcode `Registry::execute` 单一拦截入口设计）
+    /// 沙箱守卫（可选，单一拦截入口设计）
     ///
-    /// 借鉴 jcode 的 `pre_tool` gate 模式：在 agent loop 的工具执行路径中
+    /// `pre_tool` gate 模式：在 agent loop 的工具执行路径中
     /// 插入 `guard_operation` 调用，让 SandboxGuard 的危险命令检测、路径越界
     /// 检测、持久化审批规则、审计日志（含 action_tier / permission_request_id）
     /// 对 agent 自动调用的工具真正生效。
@@ -3266,7 +3264,7 @@ pub struct AgentLoop {
     /// check_config_protection 的内置检查）。
     sandbox_guard: Option<Arc<tokio::sync::RwLock<SandboxGuard>>>,
 
-    /// 锁定的工具快照（借鉴 jcode `locked_tools`）
+    /// 锁定的工具快照
     ///
     /// 首次推理后将工具列表冻结为快照，后续 turn 一律返回此快照，
     /// 避免 MCP 工具异步注册或 watchdog 重连导致工具列表变化，
@@ -3276,7 +3274,7 @@ pub struct AgentLoop {
     /// 以及一次性 MCP 后台注册补齐。
     locked_tools: Option<Vec<ToolDefinition>>,
 
-    /// MCP 后台注册 race 的一次性 guard（借鉴 jcode `mcp_late_register_resolved`）
+    /// MCP 后台注册 race 的一次性 guard
     ///
     /// MCP 服务器在后台异步连接，首轮快照可能不含 `mcp__*` 工具。
     /// 此 guard 允许恰好一次重建以拾取后到的 MCP 工具（接受一次
@@ -3286,13 +3284,13 @@ pub struct AgentLoop {
     /// 重置为 false 的时机：显式 unlock_tools()（如 mcp reload）。
     mcp_late_register_resolved: bool,
 
-    /// 缓存追踪器（借鉴 jcode `CacheTracker`）
+    /// 缓存追踪器
     ///
     /// 追踪每次请求的消息前缀哈希，检测 provider prompt cache 是否被
     /// 意外破坏。当工具列表变化、rewind、会话切换时调用 reset()。
     cache_tracker: crate::cache_tracker::CacheTracker,
 
-    /// 本轮工具结果指纹（B2，借鉴 Reasonix `dedupeProviderVisibleResult`）
+    /// 本轮工具结果指纹（B2）
     ///
     /// fingerprint(sha256 前 12 字节) → 首次出现的 tool_call_id。
     /// 同一推理轮内模型重复调用同一工具且结果字节一致时，后续结果
@@ -3477,9 +3475,27 @@ fn command_is_read_only(cmd_lower: &str) -> bool {
     // 这些解释器/宿主能在语句内部执行任意代码而不出现任何写关键字，
     // 是绕过 has_shell_write_operator 关键字扫描的主要途径。
     const INDIRECT_EXEC: &[&str] = &[
-        "python", "perl", "ruby", "php ", "node ", "deno ", "lua ", "osascript", "curl ",
-        "wget ", "bash ", "sh ", "zsh ", "pwsh", "powershell", "cmd ", "cmd.exe", "eval ",
-        "iex ", "wscript", "cscript",
+        "python",
+        "perl",
+        "ruby",
+        "php ",
+        "node ",
+        "deno ",
+        "lua ",
+        "osascript",
+        "curl ",
+        "wget ",
+        "bash ",
+        "sh ",
+        "zsh ",
+        "pwsh",
+        "powershell",
+        "cmd ",
+        "cmd.exe",
+        "eval ",
+        "iex ",
+        "wscript",
+        "cscript",
     ];
     if INDIRECT_EXEC.iter().any(|p| cmd_lower.contains(p)) {
         return false;
@@ -3510,8 +3526,8 @@ fn command_is_read_only(cmd_lower: &str) -> bool {
 
     // PowerShell / bash 控制流：本身不改文件，块内写操作由防线一与写关键字扫描兜底
     const CONTROL_KEYWORDS: &[&str] = &[
-        "if ", "if(", "else", "elseif", "for ", "for(", "foreach ", "foreach(", "while ",
-        "while(", "do ", "switch ", "switch(", "try ", "try{", "catch", "finally",
+        "if ", "if(", "else", "elseif", "for ", "for(", "foreach ", "foreach(", "while ", "while(",
+        "do ", "switch ", "switch(", "try ", "try{", "catch", "finally",
     ];
 
     for stmt in cmd_lower.split([';', '\n', '\r']) {
@@ -3532,86 +3548,80 @@ fn command_is_read_only(cmd_lower: &str) -> bool {
 }
 
 fn strip_powershell_assignment(cmd: &str) -> &str {
-let s = cmd.trim_start();
+    let s = cmd.trim_start();
 
-// 形式一：`@(...) = ` —— 命令式赋值，命令在括号内
-// 用手写扫描找与 `@(` 配对的 `)`，避免误切嵌套括号。
-if s.starts_with("@(") {
-    let bytes = s.as_bytes();
-    let mut depth = 0i32;
-    let mut close = None;
-    // 跳过字符串字面量，避免 `')'` 之类内容干扰括号配对
-    let mut in_str: Option<u8> = None;
-    for (i, &b) in bytes.iter().enumerate() {
-        match in_str {
-            Some(q) => {
-                if b == q {
-                    in_str = None;
-                }
-            }
-            None => match b {
-                b'\'' | b'"' => in_str = Some(b),
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        close = Some(i);
-                        break;
+    // 形式一：`@(...) = ` —— 命令式赋值，命令在括号内
+    // 用手写扫描找与 `@(` 配对的 `)`，避免误切嵌套括号。
+    if s.starts_with("@(") {
+        let bytes = s.as_bytes();
+        let mut depth = 0i32;
+        let mut close = None;
+        // 跳过字符串字面量，避免 `')'` 之类内容干扰括号配对
+        let mut in_str: Option<u8> = None;
+        for (i, &b) in bytes.iter().enumerate() {
+            match in_str {
+                Some(q) => {
+                    if b == q {
+                        in_str = None;
                     }
                 }
-                _ => {}
-            },
-        }
-    }
-    if let Some(ci) = close {
-        // 仅当`) `之后紧跟赋值号时才认定为命令式赋值
-        let after = s[ci + 1..].trim_start();
-        if after.starts_with('=')
-            && !after.starts_with("==")
-            && !after.starts_with("=>")
-        {
-            let inner = s[2..ci].trim();
-            if !inner.is_empty() {
-                return strip_powershell_assignment(inner);
+                None => match b {
+                    b'\'' | b'"' => in_str = Some(b),
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                },
             }
         }
+        if let Some(ci) = close {
+            // 仅当`) `之后紧跟赋值号时才认定为命令式赋值
+            let after = s[ci + 1..].trim_start();
+            if after.starts_with('=') && !after.starts_with("==") && !after.starts_with("=>") {
+                let inner = s[2..ci].trim();
+                if !inner.is_empty() {
+                    return strip_powershell_assignment(inner);
+                }
+            }
+        }
+        return s;
     }
-    return s;
-}
 
-// 形式二：`$name = `（可连续：`$a = $b = cmd`）
-// 必须校验 `$` 后紧跟合法变量名，且跳过空格后才见 `=`，
-// 以免把 `$env:PATH` 之类的引用或比较表达式误当成赋值。
-let mut rest = s;
-loop {
-    let t = rest.trim_start();
-    let Some(after_dollar) = t.strip_prefix('$') else {
-        return rest;
-    };
-    let name_len = after_dollar
-        .char_indices()
-        .take_while(|(_, c)| c.is_alphanumeric() || *c == '_')
-        .map(|(i, c)| i + c.len_utf8())
-        .last()
-        .unwrap_or(0);
-    if name_len == 0 {
-        return rest;
+    // 形式二：`$name = `（可连续：`$a = $b = cmd`）
+    // 必须校验 `$` 后紧跟合法变量名，且跳过空格后才见 `=`，
+    // 以免把 `$env:PATH` 之类的引用或比较表达式误当成赋值。
+    let mut rest = s;
+    loop {
+        let t = rest.trim_start();
+        let Some(after_dollar) = t.strip_prefix('$') else {
+            return rest;
+        };
+        let name_len = after_dollar
+            .char_indices()
+            .take_while(|(_, c)| c.is_alphanumeric() || *c == '_')
+            .map(|(i, c)| i + c.len_utf8())
+            .last()
+            .unwrap_or(0);
+        if name_len == 0 {
+            return rest;
+        }
+        let after_name = &after_dollar[name_len..];
+        let after_eq = after_name.trim_start();
+        // 单个 `=` 才是赋值；`==` 是比较，`=>` 不是 PowerShell 语法
+        if !after_eq.starts_with('=') || after_eq.starts_with("==") || after_eq.starts_with("=>") {
+            return rest;
+        }
+        let cmd_part = after_eq[1..].trim_start();
+        if cmd_part.is_empty() {
+            return rest;
+        }
+        rest = cmd_part;
     }
-    let after_name = &after_dollar[name_len..];
-    let after_eq = after_name.trim_start();
-    // 单个 `=` 才是赋值；`==` 是比较，`=>` 不是 PowerShell 语法
-    if !after_eq.starts_with('=')
-        || after_eq.starts_with("==")
-        || after_eq.starts_with("=>")
-    {
-        return rest;
-    }
-    let cmd_part = after_eq[1..].trim_start();
-    if cmd_part.is_empty() {
-        return rest;
-    }
-    rest = cmd_part;
-}
 }
 
 impl Drop for AgentLoop {
@@ -4054,25 +4064,24 @@ fn parse_simplify_output(file_path: &str, output: &str) -> SimplifyResult {
 // 单元测试
 // =============================================================================
 
-
+mod async_tools;
 mod construct;
+mod failure_guard;
+mod goal_gate;
 mod hooks_sandbox;
 mod mcp_tools;
-mod persistence_effort;
-mod run_single;
 mod memory_accessors;
+mod persistence_effort;
 mod review;
 mod run_loop;
-mod step_prompt;
-mod step_infer;
-mod tool_recovery;
-mod step_decide;
-mod task_completion;
-mod goal_gate;
-mod async_tools;
-mod stream_inference;
-mod tool_execution;
-mod failure_guard;
+mod run_single;
 mod state_machine;
+mod step_decide;
+mod step_infer;
+mod step_prompt;
+mod stream_inference;
+mod task_completion;
 #[cfg(test)]
 mod tests;
+mod tool_execution;
+mod tool_recovery;

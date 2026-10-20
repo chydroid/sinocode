@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 崩溃检测与会话恢复 (Crash Recovery)
 // =============================================================================
-// 借鉴 jcode `session/crash.rs`：
+
 // - 通过 PID 文件追踪活跃会话，进程退出后下次启动可识别为崩溃
 // - 跨平台 PID 存活检测（Windows: OpenProcess；Unix: kill(pid,0)）
 // - 时间窗口分组（60 秒内的崩溃归为同一组），便于批量恢复
@@ -142,7 +142,7 @@ pub struct CrashedSession {
     pub detected_at: DateTime<Utc>,
 }
 
-/// 崩溃会话分组信息（借鉴 jcode `CrashedSessionsInfo`）
+/// 崩溃会话分组信息
 #[derive(Debug, Clone)]
 pub struct CrashedSessionsInfo {
     /// 同一分组内的会话 ID 列表（按崩溃时间倒序）
@@ -338,7 +338,7 @@ pub fn find_crashed_sessions() -> Vec<CrashedSession> {
     crashed
 }
 
-/// 检测崩溃会话并按时间窗口分组（借鉴 jcode `detect_crashed_sessions`）
+/// 检测崩溃会话并按时间窗口分组
 ///
 /// 返回最近一次崩溃分组的信息。60 秒内的崩溃视为同一分组。
 /// 已恢复过的会话（session_id 在 `recovered_parents` 中）会被排除。

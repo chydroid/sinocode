@@ -81,7 +81,12 @@ function handle(line) {
     path
 }
 
-fn make_config(name: &str, command: String, args: Vec<String>, auto_connect: bool) -> McpServerConfig {
+fn make_config(
+    name: &str,
+    command: String,
+    args: Vec<String>,
+    auto_connect: bool,
+) -> McpServerConfig {
     McpServerConfig {
         name: name.to_string(),
         command,
@@ -95,26 +100,33 @@ fn make_config(name: &str, command: String, args: Vec<String>, auto_connect: boo
 #[test]
 fn example_commands_parse_into_valid_mcp_config() {
     // Playwright: 命令 npx，参数 -y @playwright/mcp
-    let playwright_args: Vec<String> = "-y @playwright/mcp".split_whitespace().map(String::from).collect();
+    let playwright_args: Vec<String> = "-y @playwright/mcp"
+        .split_whitespace()
+        .map(String::from)
+        .collect();
     assert_eq!(playwright_args, vec!["-y", "@playwright/mcp"]);
-    let _ = make_config(
-        "Playwright",
-        "npx".to_string(),
-        playwright_args,
-        true,
-    );
+    let _ = make_config("Playwright", "npx".to_string(), playwright_args, true);
 
     // Tavily: npx -y tavily-mcp（官方包名无 @tavily/ 前缀；后端会自动注入国内镜像）
-    let tavily_args: Vec<String> = "-y tavily-mcp".split_whitespace().map(String::from).collect();
+    let tavily_args: Vec<String> = "-y tavily-mcp"
+        .split_whitespace()
+        .map(String::from)
+        .collect();
     assert_eq!(tavily_args, vec!["-y", "tavily-mcp"]);
     let _ = make_config("Tavily Search", "npx".to_string(), tavily_args, true);
 
     // Fetch: uvx mcp-server-fetch
-    let fetch_args: Vec<String> = "mcp-server-fetch".split_whitespace().map(String::from).collect();
+    let fetch_args: Vec<String> = "mcp-server-fetch"
+        .split_whitespace()
+        .map(String::from)
+        .collect();
     assert_eq!(fetch_args, vec!["mcp-server-fetch"]);
 
     // npm 搜索: npx -y mcp-server-npms
-    let npm_args: Vec<String> = "-y mcp-server-npms".split_whitespace().map(String::from).collect();
+    let npm_args: Vec<String> = "-y mcp-server-npms"
+        .split_whitespace()
+        .map(String::from)
+        .collect();
     assert_eq!(npm_args, vec!["-y", "mcp-server-npms"]);
 }
 
@@ -126,7 +138,12 @@ async fn mcp_lifecycle_enable_disable_token_control_and_determinism() {
 
     // ── 1. 启用（auto_connect=true）：进入受管表、不拉进程 ──
     hub.set_configs(
-        vec![make_config("EchoTest", "node".into(), vec!["x.js".into()], true)],
+        vec![make_config(
+            "EchoTest",
+            "node".into(),
+            vec!["x.js".into()],
+            true,
+        )],
         &registry,
         &clients,
     )
@@ -166,7 +183,8 @@ async fn mcp_lifecycle_enable_disable_token_control_and_determinism() {
 
     // 确定性：两次快照序列化字节必须一致（排序稳定，保护前缀缓存）
     let json1 = serde_json::to_string(&snap1).expect("快照应可序列化");
-    let json2 = serde_json::to_string(&hub.cached_tools_snapshot(&cache).await).expect("快照应可序列化");
+    let json2 =
+        serde_json::to_string(&hub.cached_tools_snapshot(&cache).await).expect("快照应可序列化");
     assert_eq!(
         json1, json2,
         "cached_tools_snapshot 必须确定性（排序稳定），否则破坏前缀缓存"
@@ -174,7 +192,12 @@ async fn mcp_lifecycle_enable_disable_token_control_and_determinism() {
 
     // ── 2. 停用（auto_connect=false）：工具移除、清单清零 ──
     hub.set_configs(
-        vec![make_config("EchoTest", "node".into(), vec!["x.js".into()], false)],
+        vec![make_config(
+            "EchoTest",
+            "node".into(),
+            vec!["x.js".into()],
+            false,
+        )],
         &registry,
         &clients,
     )
@@ -221,7 +244,12 @@ async fn mcp_real_node_cold_start_and_call_best_effort() {
     // 真实冷启动（会 spawn node 子进程）。沙箱管道上限（os error 231）时优雅跳过。
     match hub.ensure_active("EchoTest", &registry, &clients).await {
         Ok(()) => {
-            let client_arc = clients.lock().await.first().cloned().expect("应存在活跃客户端");
+            let client_arc = clients
+                .lock()
+                .await
+                .first()
+                .cloned()
+                .expect("应存在活跃客户端");
             let mut guard = client_arc.lock().await;
             let res = guard
                 .call_tool("echo_tool", serde_json::json!({"message": "hello-mcp"}))

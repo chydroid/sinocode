@@ -17,8 +17,8 @@ use crate::extensions::{
 use crate::hooks::{HookContext, HookEvent, HookManager, HookResult};
 use crate::skills::{Skill, SkillContent, SkillMetadata};
 use crate::subagents::SubagentConfig;
-use sinocode_tools::types::{CustomToolConfig, SkillLoadedContent, SkillLoader, SkillMetadataInfo};
 use serde::{Deserialize, Serialize};
+use sinocode_tools::types::{CustomToolConfig, SkillLoadedContent, SkillLoader, SkillMetadataInfo};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -359,7 +359,7 @@ impl PluginRuntime {
     /// 模型通过此列表了解可用 Skill，并通过 read_file 的 `skill://<name>`
     /// URI 按需加载完整内容（见 sinocode-tools 的 uri_resolver）。
     pub fn list_skill_metadata(&self) -> Vec<&SkillMetadata> {
-        // 借鉴 jcode：强制按名称排序，避免 HashMap 迭代顺序随机导致
+        // 强制按名称排序，避免 HashMap 迭代顺序随机导致
         // 系统提示字节变化，破坏 provider 端的 KV prompt cache
         let mut items: Vec<&SkillMetadata> =
             self.plugin.skills.iter().map(|s| &s.metadata).collect();
@@ -1353,7 +1353,10 @@ mod tests {
         // 构造一个磁盘上存在但未进入索引的 Skill，验证磁盘兜底扫描
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let skill_dir = root.join(".sinocode").join("skills").join("newly-installed");
+        let skill_dir = root
+            .join(".sinocode")
+            .join("skills")
+            .join("newly-installed");
         fs::create_dir_all(&skill_dir).unwrap();
         fs::write(
             skill_dir.join("SKILL.md"),

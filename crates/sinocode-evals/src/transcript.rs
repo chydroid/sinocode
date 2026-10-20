@@ -6,8 +6,8 @@
 // =============================================================================
 
 use crate::metrics::compute_metrics;
-use sinocode_core::agent::{AgentOutput, AgentStreamEvent};
 use serde::{Deserialize, Serialize};
+use sinocode_core::agent::{AgentOutput, AgentStreamEvent};
 use std::io::{BufRead, BufReader, Write};
 use std::time::Instant;
 

@@ -506,7 +506,7 @@ pub struct ToolUsageStat {
 // 工具执行结果
 // =============================================================================
 
-/// 工具返回的图片（借鉴 jcode `ToolImage`）
+/// 工具返回的图片
 ///
 /// 支持截图、图表、渲染结果等图片输出，作为工具返回值的一等公民。
 /// data 为 base64 编码的图片数据，media_type 为 MIME 类型。
@@ -570,11 +570,11 @@ pub struct ToolExecutionResult {
     /// 额外元数据
     pub metadata: HashMap<String, String>,
 
-    /// 结果标题（可选，供 UI 展示，借鉴 jcode `ToolOutput.title`）
+    /// 结果标题（可选，供 UI 展示）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
 
-    /// 图片列表（可选，借鉴 jcode `ToolOutput.images`）
+    /// 图片列表（可选）
     /// 支持工具返回截图、图表等图片输出
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ToolImage>,
@@ -727,13 +727,13 @@ impl ToolExecutionResult {
         self
     }
 
-    /// 设置结果标题（借鉴 jcode `ToolOutput.title`）
+    /// 设置结果标题
     pub fn with_title(mut self, title: impl Into<String>) -> Self {
         self.title = Some(title.into());
         self
     }
 
-    /// 添加图片（借鉴 jcode `ToolOutput.images`）
+    /// 添加图片
     pub fn with_image(mut self, image: ToolImage) -> Self {
         self.images.push(image);
         self
@@ -821,7 +821,7 @@ pub enum PermissionDecision {
 
 /// 权限规则集合
 ///
-/// 对标 Claude Code 的 `allow` / `deny` / `ask` 权限系统。
+/// 对标 `allow` / `deny` / `ask` 权限系统。
 /// 规则格式：`Tool` 或 `Tool(specifier)`
 ///
 /// # 示例
@@ -937,7 +937,7 @@ fn matches_tool_name(rule: &str, tool_name: &str) -> bool {
         .any(|a| *a == rule || a.eq_ignore_ascii_case(rule))
 }
 
-/// 工具名规范化（借鉴 jcode `resolve_tool_name`，JC-IDEA-005）
+/// 工具名规范化（JC-IDEA-005）
 ///
 /// 将模型返回的工具名（可能含命名空间前缀、Claude Code 别名、Anthropic OAuth
 /// PascalCase 名）解析为 sinocode 注册表使用的规范内部名。
@@ -1113,7 +1113,7 @@ fn glob_match_impl(pattern: &[u8], text: &[u8]) -> bool {
 // 工具调用上下文
 // =============================================================================
 
-/// 交互式工具的 stdin 输入请求（借鉴 jcode StdinInputRequest）
+/// 交互式工具的 stdin 输入请求
 ///
 /// 当工具（如 bash）检测到子进程需要 stdin 输入时，通过此结构体
 /// 向前端发起请求。前端收到后展示输入框，用户输入完成后通过
@@ -1283,7 +1283,7 @@ pub struct ToolContext {
     #[serde(skip)]
     pub cancellation_token: tokio_util::sync::CancellationToken,
 
-    /// 交互式 stdin 请求通道（借鉴 jcode ToolContext.stdin_request_tx）
+    /// 交互式 stdin 请求通道
     ///
     /// 当工具（如 bash）检测到子进程需要 stdin 输入时，通过此 channel
     /// 向前端发起请求。`Option` 表示 headless/无前端场景下为 `None`，
@@ -1380,9 +1380,7 @@ impl Default for ToolContext {
 impl ToolContext {
     /// v1.0.437：把路径规约为可比形式（统一分隔符、去尾部分隔符、转小写）。
     fn normalize_allow_path(p: &str) -> String {
-        p.replace('\\', "/")
-            .trim_end_matches('/')
-            .to_lowercase()
+        p.replace('\\', "/").trim_end_matches('/').to_lowercase()
     }
 
     /// v1.0.437：判断路径白名单模式是否命中给定路径。
@@ -1730,7 +1728,7 @@ mod tests {
     }
 
     // =========================================================================
-    // StdinInputRequest 测试（借鉴 jcode StdinInputRequest）
+    // StdinInputRequest 测试
     // =========================================================================
 
     /// 测试 ToolContext 默认无 stdin 通道
@@ -1984,13 +1982,12 @@ mod tests {
         let back: AsyncPending = serde_json::from_str(&json).unwrap();
         assert_eq!(back, pending);
 
-        let r = ToolExecutionResult::success("run_subagents_parallel", "占位说明").with_async_pending(
-            AsyncPending {
+        let r = ToolExecutionResult::success("run_subagents_parallel", "占位说明")
+            .with_async_pending(AsyncPending {
                 task_id: "batch-1".to_string(),
                 label: "4 个子代理并行执行".to_string(),
                 max_wait_secs: 120,
-            },
-        );
+            });
         assert!(r.is_async_pending());
         assert!(r.success);
         assert_eq!(r.content.as_deref(), Some("占位说明"));
@@ -2007,5 +2004,4 @@ mod tests {
         assert!(!parsed.is_async_pending());
         assert!(parsed.async_pending.is_none());
     }
-
 }

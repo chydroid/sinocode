@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 跨平台防休眠守卫 (Power Inhibitor)
 // =============================================================================
-// 借鉴 jcode `power_inhibit`：
+
 // - 在 Agent 执行长任务期间，防止系统进入休眠/屏幕保护
 // - 跨平台支持：Linux (systemd-inhibit) / macOS (caffeinate) / Windows (SetThreadExecutionState)
 // - Drop 时自动释放 inhibit 锁
@@ -122,7 +122,7 @@ fn set_execution_state(es_flags: u32) -> bool {
     }
 }
 
-/// 启动防休眠守卫（借鉴 jcode `PowerInhibitor::start`）
+/// 启动防休眠守卫
 ///
 /// 如果已有守卫在运行，会先停止旧的再启动新的。
 ///
@@ -221,7 +221,7 @@ pub fn start(reason: impl Into<String>) -> bool {
     true
 }
 
-/// 停止防休眠守卫（借鉴 jcode `PowerInhibitor::stop`）
+/// 停止防休眠守卫
 ///
 /// 释放 inhibit 锁，允许系统正常休眠。
 pub fn stop() {
@@ -260,7 +260,7 @@ fn stop_inner(inner: PowerInhibitorInner) {
     }
 }
 
-/// 检查守卫是否需要刷新并执行刷新（借鉴 jcode `should_refresh`）
+/// 检查守卫是否需要刷新并执行刷新
 ///
 /// systemd/caffeinate 的 inhibit 锁可能过期，需定期 refresh。
 /// Windows 的 SetThreadExecutionState(ES_CONTINUOUS) 不需要 refresh。

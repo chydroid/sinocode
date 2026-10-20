@@ -1,5 +1,5 @@
 // =============================================================================
-// SinoCode Core - 前缀哈希违背检测（借鉴 jcode `cache_tracker`）
+// SinoCode Core - 前缀哈希违背检测
 // =============================================================================
 // 当 provider 不报告 cache token 但实际有自动缓存时（如 Fireworks via
 // OpenRouter、DeepSeek、Qwen、Zhipu 等），此模块通过追踪消息前缀哈希
@@ -15,6 +15,7 @@
 // =============================================================================
 
 use chrono::{DateTime, Utc};
+use sinocode_models::provider::ModelProvider;
 use sinocode_models::types::{ChatMessage, ToolDefinition};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
@@ -65,7 +66,7 @@ pub fn tools_fingerprint(tools: Option<&[ToolDefinition]>) -> Option<u64> {
 
 /// 单条消息的稳定哈希（u64，使用 FxHasher 风格的快速哈希）
 ///
-/// 借鉴 jcode `stable_message_hash`：对 role + content + name + tool_call_id
+/// 对 role + content + name + tool_call_id
 /// 计算确定性哈希，确保相同消息始终产生相同哈希值。
 fn stable_message_hash(msg: &ChatMessage) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -93,7 +94,7 @@ fn stable_message_hash(msg: &ChatMessage) -> u64 {
 
 /// 计算消息列表的前缀哈希序列
 ///
-/// 借鉴 jcode `prefix_hashes_for_messages`：返回一个 Vec<u64>，
+/// 返回一个 Vec<u64>
 /// 其中第 i 个元素是前 i+1 条消息的累积哈希。
 /// 这样可以精确定位前缀在哪一条消息处发生 divergence。
 pub fn prefix_hashes_for_messages(messages: &[ChatMessage]) -> Vec<u64> {
@@ -123,7 +124,7 @@ pub struct CacheViolation {
     pub reason: String,
 }
 
-/// 缓存追踪器（借鉴 jcode `CacheTracker`）
+/// 缓存追踪器
 ///
 /// 追踪每次请求的消息前缀哈希，检测 provider prompt cache 是否被意外破坏。
 /// 进程内全局单例，无需持久化（仅用于实时诊断）。
@@ -149,7 +150,7 @@ impl CacheTracker {
         }
     }
 
-    /// 重置追踪器（借鉴 jcode `CacheTracker::reset`）
+    /// 重置追踪器
     ///
     /// 当工具列表变化、rewind、会话切换等导致 prompt cache 必然失效时调用。
     pub fn reset(&mut self) {
@@ -166,7 +167,7 @@ impl CacheTracker {
 
     /// 记录一次请求并检测前缀哈希违背（含工具 schema 指纹对比，C2）
     ///
-    /// 借鉴 jcode `record_request` + `record_prefix_hashes`：
+    /// + `record_prefix_hashes`：
     /// 1. 计算当前消息列表的前缀哈希序列
     /// 2. 与上次请求的前缀哈希对比
     /// 3. 若前缀在某个位置发生 divergence，返回 CacheViolation
@@ -274,14 +275,14 @@ impl Default for CacheTracker {
 }
 
 // =============================================================================
-// 进程级全局 CacheTracker（用于 agent.rs 等无法直接持有状态的场景）
+// 进程级全局 CacheTracker（用于 agent/ 等无法直接持有状态的场景）
 // =============================================================================
 
 static GLOBAL_TRACKER: Mutex<Option<CacheTracker>> = Mutex::new(None);
 
 /// 上一次请求时间（用于归因时确定时间窗口起点）
 ///
-/// 借鉴 jcode：检测到违背时，只查询自上次请求以来的失效记录，
+/// 检测到违背时，只查询自上次请求以来的失效记录
 /// 避免使用过期的归因信息（如 1 小时前的 LRU 淘汰不应解释当前的 cache miss）。
 static LAST_REQUEST_TIME: Mutex<Option<DateTime<Utc>>> = Mutex::new(None);
 
@@ -328,7 +329,7 @@ pub fn reset_global_tracker() {
 
 /// 记录一次请求并检测前缀哈希违背（使用全局 CacheTracker）
 ///
-/// 借鉴 jcode `record_request` + 归因联动：
+/// + 归因联动：
 /// 1. 调用 `CacheTracker::record_request` 检测前缀哈希违背
 /// 2. 若检测到违背，自动查询自上次请求以来的 `CacheInvalidationRecord`
 /// 3. 调用 `attribute_violation_with_time_window` 进行归因
@@ -400,7 +401,7 @@ pub fn record_global_request(messages: &[ChatMessage]) -> Option<String> {
 }
 
 // =============================================================================
-// 真实 usage 缓存命中率观测（借鉴 Reasonix `CompareShape` 的 CacheHit/Miss 诊断）
+// 真实 usage 缓存命中率观测（CacheHit/Miss 诊断）
 // =============================================================================
 // CacheTracker 只对比消息前缀哈希（"我们改了什么"），这里补充 provider 返回的
 // 真实缓存命中率信号（"provider 实际命中了多少"）。二者配合：
@@ -427,9 +428,20 @@ static CACHE_USAGE_OBSERVATION: LazyLock<Mutex<HashMap<String, CacheUsageObserva
 const HIT_RATIO_DROP_FROM: f64 = 0.50;
 /// 命中率骤降判定：本次命中率低于该值时触发告警
 const HIT_RATIO_DROP_TO: f64 = 0.10;
-/// 两次观测间隔超过该时长时，视 Anthropic ephemeral 缓存 TTL（5 分钟）
-/// 大概率已过期——骤降归因为 TTL 而非 harness bust，避免用户误判为 bug。
-const CACHE_TTL_GAP: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// 未提供明确 TTL 时使用的保守自然过期诊断窗口。
+const DEFAULT_CACHE_TTL_GAP: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// 解析 provider 当前生效的缓存 TTL，仅用于自然过期诊断。
+///
+/// Anthropic 的 1h TTL 在能力被 API 拒绝后会由 provider 自行降级；此处读取 provider
+/// 的运行时有效值，因此诊断窗口会与后续请求实际采用的 TTL 一致。
+pub fn cache_ttl_for_provider(provider: &dyn ModelProvider) -> std::time::Duration {
+    std::time::Duration::from_secs(
+        provider
+            .cache_ttl_secs()
+            .max(DEFAULT_CACHE_TTL_GAP.as_secs()),
+    )
+}
 
 /// 记录一次真实缓存命中率并做骤降诊断
 ///
@@ -437,28 +449,26 @@ const CACHE_TTL_GAP: std::time::Duration = std::time::Duration::from_secs(5 * 60
 /// 各自对比各自的上一轮，避免交叉污染；无 session 时传 "main"。
 /// `hit_tokens`：缓存命中的输入 token（`cache_read_input_tokens` /
 /// `prompt_cache_hit_tokens` / `cached_tokens` 归并后的值）
-/// `total_tokens`：总输入 token，必须用协议感知口径（Anthropic 下含
-/// cache_read + cache_creation；OpenAI 下 prompt_tokens 已含 cached，见
-/// `Usage::billable_input_tokens`）。直接传 `prompt_tokens` 会让 Anthropic
-    /// 命中率被系统性算低。
-        /// `cache_creation_tokens`：本轮缓存写入 token。当 cache_read=0 且
-    /// cache_creation 占 total 半数以上时判定为冷启动（首次建缓存 / 压缩
-    /// 后重建），跳过骤降告警，避免把「首次写缓存」误报为 harness bust。
-    ///
-    /// 前缀哈希稳定（record_request 无违背）但命中率从 >50% 骤降到 <10% 时，
-    /// 输出 harness-bust 诊断；若时间窗口内有已知失效记录则归因为预期行为。
-    pub fn observe_cache_usage(
+/// `Usage::billable_input_tokens`）。
+/// `cache_creation_tokens`：本轮缓存写入 token；Anthropic 命中为 0 且写入占总量
+/// 半数以上时判为可确认的冷启动。
+/// `is_anthropic`：是否为 Anthropic 协议（有显式 cache_creation 字段）。
+/// `cache_ttl`：provider 配置的缓存 TTL，用于区分自然过期与异常骤降。
+pub fn observe_cache_usage(
     scope: &str,
     hit_tokens: u64,
     total_tokens: u64,
     cache_creation_tokens: u64,
-    ) {
+    is_anthropic: bool,
+    cache_ttl: std::time::Duration,
+) {
     if total_tokens == 0 {
-    return;
+        return;
     }
-    // 冷启动抑制：本轮首次写缓存（cache_read=0、cache_creation 占绝对
-    // 主导）时，命中率骤降到 0 是「正在建缓存」而非「前缀断裂」，跳过告警。
-    let cold_start = hit_tokens == 0 && cache_creation_tokens * 2 >= total_tokens;
+    // Anthropic 提供显式 cache_creation 信号，可识别首次建缓存；OpenAI 系没有
+    // 对应字段，hit=0 既可能是重建也可能是真实失效，不能直接吞掉骤降诊断。
+    let cold_start = is_anthropic && hit_tokens == 0 && cache_creation_tokens * 2 >= total_tokens;
+    let ambiguous_full_miss = !is_anthropic && hit_tokens == 0;
     let ratio = hit_tokens as f64 / total_tokens as f64;
     let now = Utc::now();
     let mut guard = CACHE_USAGE_OBSERVATION.lock().unwrap_or_else(|e| {
@@ -487,7 +497,8 @@ const CACHE_TTL_GAP: std::time::Duration = std::time::Duration::from_secs(5 * 60
                     );
                 } else {
                     let gap = now - prev.timestamp;
-                    let invalidations = crate::prompt_cache::cache_invalidation_since(prev.timestamp);
+                    let invalidations =
+                        crate::prompt_cache::cache_invalidation_since(prev.timestamp);
                     if !invalidations.is_empty() {
                         tracing::info!(
                             "缓存命中率骤降已归因（{:.0}% → {:.0}%），失效来源: {:?}",
@@ -498,16 +509,29 @@ const CACHE_TTL_GAP: std::time::Duration = std::time::Duration::from_secs(5 * 60
                                 .map(|r| r.source.as_str())
                                 .collect::<Vec<_>>()
                         );
-                    } else if gap > chrono::TimeDelta::seconds(CACHE_TTL_GAP.as_secs() as i64) {
-                        // 两次观测间隔超过 5 分钟：ephemeral 缓存 TTL 已自然过期，
-                        // 本轮全量重建缓存是预期行为，无需按 harness bust 告警。
+                    } else if gap > chrono::TimeDelta::seconds(cache_ttl.as_secs() as i64) {
+                        // 两次观测间隔超过当前 provider 的缓存 TTL：本轮全量重建
+                        // 是预期行为，无需按 harness bust 告警。
                         tracing::info!(
                             "缓存命中率回落（{:.0}% → {:.0}%），两次请求间隔 {:.0}min 超过 \
-                             ephemeral 缓存 TTL（~5min）—— 属自然过期，下轮已重建缓存，\
+                             当前缓存 TTL（{}min）—— 属自然过期，下轮已重建缓存，\
                              无需处理",
                             prev_ratio * 100.0,
                             ratio * 100.0,
-                            gap.num_seconds() as f64 / 60.0
+                            gap.num_seconds() as f64 / 60.0,
+                            cache_ttl.as_secs() / 60
+                        );
+                    } else if ambiguous_full_miss {
+                        // OpenAI/DeepSeek 没有 cache_creation 字段，无法区分首次重建
+                        // 与真实失效；保留诊断但降为 info，避免把低置信度结果当告警。
+                        tracing::info!(
+                            "缓存命中率全 miss（{:.0}% → {:.0}%；total {} → {}），\
+                             OpenAI/DeepSeek 无 cache_creation 信号，可能正在重建缓存，\
+                             也可能是 provider 侧缓存被清空",
+                            prev_ratio * 100.0,
+                            ratio * 100.0,
+                            prev.total_tokens,
+                            total_tokens
                         );
                     } else {
                         tracing::warn!(
@@ -546,7 +570,7 @@ pub fn reset_cache_usage_observation() {
 
 /// 检查最近是否有已知的 cache 失效记录可以解释当前违背
 ///
-/// 借鉴 jcode 的"归因"机制：若有 CacheInvalidationRecord 能解释这次违背，
+/// "归因"机制：若有 CacheInvalidationRecord 能解释这次违背
 /// 则归因为已知变更（非 bug）；否则报警"harness bust"。
 pub fn attribute_violation(
     violation_reason: &str,
@@ -572,7 +596,7 @@ pub fn attribute_violation(
     )
 }
 
-/// 带时间窗口的归因（借鉴 jcode `attribute_with_window`）
+/// 带时间窗口的归因
 ///
 /// 从 `since` 到当前时刻的失效记录会被考虑，避免使用过期归因。
 /// 适用于 `record_global_request` 自动归因场景：使用上次请求时间作为窗口起点。

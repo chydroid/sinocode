@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 日志脱敏工具
 // =============================================================================
-// 借鉴 jcode 的日志脱敏设计，提供集中的敏感信息脱敏函数。
+// 日志脱敏设计，提供集中的敏感信息脱敏函数。
 // 用于在写入 tracing 日志、错误链、调试输出前对敏感字段进行净化，避免
 // access_token / api_key / client_secret 等密钥泄露到日志文件。
 //
@@ -14,7 +14,7 @@
 
 /// 基于字段名关键词脱敏。
 ///
-/// 借鉴 jcode `redact_auth_field`：若字段名（不区分大小写）包含以下关键词之一，
+/// 若字段名（不区分大小写）包含以下关键词之一
 /// 则将值替换为 `<redacted>`：
 /// - `token`、`secret`、`key`、`credential`、`callback`
 /// - `authorization`、`auth_code`、`oauth_code`
@@ -60,7 +60,7 @@ pub fn redact_auth_field(key: &str, value: &str) -> String {
 
 /// 净化日志值：替换控制字符 + 脱敏 URL query + 截断。
 ///
-/// 借鉴 jcode `sanitize_log_value`：
+
 /// 1. 将 `\n`、`\r`、`\t` 替换为空格，防止日志注入（换行伪造新日志条目）
 /// 2. 调用 [`redact_url_queries`] 脱敏 URL 查询参数
 /// 3. 截断到 160 字符（字符边界安全），避免单条日志过长
@@ -185,7 +185,7 @@ mod tests {
         assert_eq!(redact_auth_field("input_len", "42"), "42");
         assert_eq!(redact_auth_field("provider", "openai"), "openai");
         // 注意：包含 "key" 子串的字段名也会被脱敏（如 keyboat），这是
-        // jcode 的启发式行为，接受这种保守倾向以避免漏脱敏。
+        // 启发式行为，接受这种保守倾向以避免漏脱敏。
     }
 
     #[test]
@@ -230,7 +230,7 @@ mod tests {
 
     #[test]
     fn diagnostic_field_names_not_redacted() {
-        // 借鉴 jcode：守护诊断字段名不被误脱敏
+        // 守护诊断字段名不被误脱敏
         for name in [
             "env_var",
             "input_len",
@@ -241,11 +241,11 @@ mod tests {
             "requested_model",
             "route_provider",
         ] {
-        assert_eq!(
-            redact_auth_field(name, "value"),
-            "value",
-            "diagnostic field `{name}` should not be redacted",
-        );
+            assert_eq!(
+                redact_auth_field(name, "value"),
+                "value",
+                "diagnostic field `{name}` should not be redacted",
+            );
         }
     }
 
@@ -306,7 +306,11 @@ mod tests {
         let out = redact_url_queries("a https://a.io/x?k=1 b https://b.io/y?k=2 c");
         assert!(!out.contains("k=1"), "第一个 URL 应脱敏: {}", out);
         assert!(!out.contains("k=2"), "第二个 URL 应脱敏: {}", out);
-        assert!(out.contains("a https://a.io/x?<redacted> b "), "实际: {}", out);
+        assert!(
+            out.contains("a https://a.io/x?<redacted> b "),
+            "实际: {}",
+            out
+        );
         assert!(out.ends_with(" c"), "尾部正文应保留: {}", out);
     }
 

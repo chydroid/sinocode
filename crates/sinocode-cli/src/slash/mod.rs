@@ -4,19 +4,13 @@
 
 // =============================================================================
 
-
-
 use super::*;
-
-
 
 mod handlers;
 
 mod plugin;
 
 mod session;
-
-
 
 // 重导出各子模块 handler，供 handle_slash_command 及外部 bare-name 调用
 
@@ -25,8 +19,6 @@ use handlers::*;
 use plugin::*;
 
 use session::*;
-
-
 
 pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
     let parts: Vec<&str> = cmd.splitn(2, ' ').collect();
@@ -146,9 +138,7 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 println!("  /agents           列出自定义 Agent");
                 println!("  /agent <name> [args]   调用自定义 Agent");
                 println!("  /plugin [list|install|uninstall|search|marketplace|enable|disable|update|info]  插件/技能管理");
-                println!(
-                    "  /permissions [list|mode|add|remove|clear]  权限规则与权限模式管理"
-                );
+                println!("  /permissions [list|mode|add|remove|clear]  权限规则与权限模式管理");
                 println!("  /memory [show|open|path]  记忆文件管理");
                 println!("  /hooks [list|event <EventName>]  Hooks 配置查看");
                 println!("  /mcp [list|add|remove]  MCP 服务器管理");
@@ -567,14 +557,13 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
             // （ContextManager::compact_conversation_direct）；provider 不可用或压缩失败时
             // 降级为本地裁剪。此前 CLI 的 /compact 只做「保留 system + 最近 4 条」的
             // 粗暴裁剪，早期上下文信息全部丢失（GUI 用的是 LLM 摘要）。
-            let running = session.agent_running.load(std::sync::atomic::Ordering::Relaxed);
+            let running = session
+                .agent_running
+                .load(std::sync::atomic::Ordering::Relaxed);
             if running {
                 println!("Agent 正在运行，请等待任务完成或按 Ctrl+C 中断后再压缩");
             } else if session.messages.len() <= 6 {
-                println!(
-                    "对话历史较短 ({} 条消息)，无需压缩",
-                    session.messages.len()
-                );
+                println!("对话历史较短 ({} 条消息)，无需压缩", session.messages.len());
             } else {
                 let provider = session
                     .router
@@ -748,7 +737,9 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                         let session_id = if target == "last" {
                             let last_file = dirs::config_dir()
                                 .map(|d| d.join("sinocode").join("last_session"))
-                                .unwrap_or_else(|| std::path::PathBuf::from(".sinocode/last_session"));
+                                .unwrap_or_else(|| {
+                                    std::path::PathBuf::from(".sinocode/last_session")
+                                });
                             match std::fs::read_to_string(&last_file) {
                                 Ok(id) if !id.trim().is_empty() => id.trim().to_string(),
                                 _ => {
@@ -764,7 +755,9 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                                 Ok(data) => {
                                     session.messages = data.messages;
                                     session.session_id = Some(session_id.clone());
-                                    sinocode_core::process_title::set_client_session_title(&session_id);
+                                    sinocode_core::process_title::set_client_session_title(
+                                        &session_id,
+                                    );
                                     // 重建引擎并回灌历史（复用 rebuild 的子代理重注入/审批通道重连）
                                     session.rebuild_agent_loop();
                                     if let Some(ref mut al) = session.agent_loop {

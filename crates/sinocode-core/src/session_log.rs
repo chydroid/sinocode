@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - Append-only 会话日志
 // =============================================================================
-// 对标 Claude Code 的 append-only session storage
+// 对标 append-only session storage
 //
 // 每条消息追加写入文件，不需要重写整个文件。
 // 恢复时重放日志重建完整会话状态。
@@ -10,8 +10,8 @@
 // =============================================================================
 
 use chrono::Utc;
-use sinocode_models::types::{ChatMessage, FunctionCall, ToolCall};
 use serde::{Deserialize, Serialize};
+use sinocode_models::types::{ChatMessage, FunctionCall, ToolCall};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

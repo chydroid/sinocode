@@ -47,11 +47,11 @@ pub struct TokenBudget {
 
     // ---- 4 层压缩管线配置 ----
     /// 第 1 层：每条工具结果的最大字符数（超过则截断）
-    /// 对标 Claude Code 的 applyToolResultBudget
+    /// 对标 applyToolResultBudget
     pub max_tool_result_chars: usize,
 
     /// 第 2 层：消息数量上限（超过则裁剪中间历史）
-    /// 对标 Claude Code 的 snipCompactIfNeeded
+    /// 对标 snipCompactIfNeeded
     pub max_messages: usize,
 
     /// 第 2 层：始终保留的最近消息条数
@@ -185,14 +185,14 @@ impl TokenBudget {
         self.used > threshold
     }
 
-    /// 是否达到常规压缩阈值（80%，借鉴 jcode `COMPACTION_THRESHOLD`）
+    /// 是否达到常规压缩阈值（80%）
     ///
     /// `used > total_capacity * 0.80`
     pub fn is_compaction_threshold_reached(&self) -> bool {
         self.used > compaction_threshold_tokens(self.total_capacity)
     }
 
-    /// 是否达到紧急压缩阈值（95%，借鉴 jcode `CRITICAL_THRESHOLD`）
+    /// 是否达到紧急压缩阈值（95%）
     ///
     /// `used > total_capacity * 0.95`
     pub fn is_critical_threshold_reached(&self) -> bool {

@@ -5,10 +5,10 @@
 // 所有测试不依赖外部服务，可在无网络环境下运行。
 // =============================================================================
 
+use serde::{Deserialize, Serialize};
 use sinocode_tools::executor::ToolExecutor;
 use sinocode_tools::registry::ToolRegistry;
 use sinocode_tools::types::ToolContext;
-use serde::{Deserialize, Serialize};
 use std::sync::{Arc, RwLock};
 
 // =============================================================================
@@ -492,7 +492,7 @@ async fn test_low_risk_tool_allowed_in_plan_mode() {
 /// 这意味着即使 MCP 客户端已配置，Plan Mode 检查仍应先于 MCP 调用执行。
 #[test]
 fn test_plan_mode_check_precedes_mcp_execution() {
-    // 验证代码逻辑：在 executor.rs 中，Plan Mode 检查（第 110 行）
+    // 验证代码逻辑：在 executor/ 中，Plan Mode 检查（第 110 行）
     // 在 MCP 工具执行（第 160 行）之前
     // 通过验证 MCP 工具名识别和 Plan Mode 检查的顺序来间接验证
 

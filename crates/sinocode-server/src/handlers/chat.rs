@@ -329,7 +329,7 @@ pub async fn chat(
                     // 沙箱权限检查：对 shell 类工具检查实际命令（非工具名），
                     // 其他工具的路径安全由 executor 内部的 check_permission 覆盖。
                     // 先取出 check 结果并 drop 读锁，避免 guard 跨 tx.send().await 持有
-                    // R11-F4: 扩展匹配 bash/shell 工具名，与 executor.rs check_permission 保持一致
+                    // R11-F4: 扩展匹配 bash/shell 工具名，与 executor/ check_permission 保持一致
                     let sandbox_check = {
                         let guard = sandbox_guard.read().await;
                         let is_shell_tool = matches!(
@@ -586,7 +586,7 @@ pub async fn get_messages(
 fn repair_orphan_tool_calls(messages: &mut Vec<sinocode_models::types::ChatMessage>) {
     use std::collections::HashSet;
 
-    // 使用"活跃集合"模式（与 agent.rs repair_unpaired_tool_calls 一致）：
+    // 使用"活跃集合"模式（与 agent/ repair_unpaired_tool_calls 一致）：
     // 只有紧跟在 assistant(tool_calls) 之后、且中间未被其他消息隔断的 tool_result
     // 才被视为有效配对。遇到非 tool 消息时清空活跃集合，防止 tool_call_id
     // 复用时累积 HashSet 错误地认为已配对。

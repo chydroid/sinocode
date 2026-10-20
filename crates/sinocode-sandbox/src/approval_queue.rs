@@ -1,5 +1,5 @@
 // =============================================================================
-// SinoCode Sandbox - 审批队列（借鉴 jcode `safety::ApprovalQueue`）
+// SinoCode Sandbox - 审批队列
 // =============================================================================
 // 管理未决的权限审批请求，支持：
 // 1. 入队：将 PermissionRequest 加入队列，返回 Queued 状态
@@ -39,7 +39,7 @@ pub struct QueueEntry {
     pub expires_at: DateTime<Utc>,
 }
 
-/// 审批队列（借鉴 jcode `safety::ApprovalQueue`）
+/// 审批队列
 ///
 /// 管理未决审批请求的生命周期，支持 TTL 过期清理和磁盘持久化。
 /// 通过全局单例访问，确保进程内所有审批请求统一管理。
@@ -81,7 +81,7 @@ impl ApprovalQueue {
         Self::new(DEFAULT_TTL_SECS, store_dir)
     }
 
-    /// 将审批请求入队（借鉴 jcode `enqueue`）
+    /// 将审批请求入队
     ///
     /// 返回 `PermissionResult::Queued { request_id }`，调用方可通过
     /// `request_id` 后续查询审批结果。
@@ -115,7 +115,7 @@ impl ApprovalQueue {
         }
     }
 
-    /// 查询审批结果（借鉴 jcode `check_approval`）
+    /// 查询审批结果
     ///
     /// 返回值：
     /// - `Some(PermissionResult)`: 已决结果（Approved/Denied/Timeout）
@@ -139,7 +139,7 @@ impl ApprovalQueue {
         None
     }
 
-    /// 清理过期请求（借鉴 jcode `cleanup_expired`）
+    /// 清理过期请求
     ///
     /// 将超过 expires_at 的未决请求移到 resolved 并标记为 Timeout。
     /// 返回清理的请求数量。
@@ -197,7 +197,7 @@ impl ApprovalQueue {
         self.pending.keys().cloned().collect()
     }
 
-    /// 持久化队列到磁盘（借鉴 jcode `persist`）
+    /// 持久化队列到磁盘
     ///
     /// 将未决请求保存到 `approval-queue.json`，进程崩溃后可恢复。
     /// 仅持久化 pending 请求，不持久化 resolved（已决结果无需恢复）。
@@ -224,7 +224,7 @@ impl ApprovalQueue {
         Ok(())
     }
 
-    /// 从磁盘加载队列（借鉴 jcode `restore`）
+    /// 从磁盘加载队列
     ///
     /// 读取 `approval-queue.json` 并恢复未决请求。
     /// 加载后自动执行一次过期清理，移除已过期的请求。

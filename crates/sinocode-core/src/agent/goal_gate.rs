@@ -5,13 +5,12 @@
 use super::*;
 
 impl AgentLoop {
-
     /// Task Gate 检查（对标 MiMo-Code 的 task/gate.ts）
     ///
     /// 在 Goal Gate 之前执行，检查 task_tree 中是否有未完成任务。
     /// 如果有未完成任务且未达反应上限，注入 nudge 提示让模型继续收尾。
     ///
-    /// 设计理念（借鉴 MiMo-Code）：
+    /// 设计理念：
     /// - Task Gate 基于 task_tree 状态（无判官模型），"便宜"且快速
     /// - 先清理任务板，避免未完成任务污染 Goal Gate 的判定
     /// - 保守上限（3 次），因为无法区分"模型仍在工作"和"模型在拖延"
@@ -624,7 +623,11 @@ impl AgentLoop {
     ///
     /// LLM 调用或响应解析失败时降级为启发式结果（NeedsMoreWork + 原始 hint），
     /// 保证不会因 judge 故障而阻塞 Agent Loop。
-    pub(super) async fn goal_gate_judge(&mut self, content: &str, heuristic_hint: &str) -> GoalGateVerdict {
+    pub(super) async fn goal_gate_judge(
+        &mut self,
+        content: &str,
+        heuristic_hint: &str,
+    ) -> GoalGateVerdict {
         let user_request = self.find_original_user_request().unwrap_or_default();
         let evidence = self.build_goal_evidence(content);
 
@@ -773,7 +776,7 @@ impl AgentLoop {
 
     /// 若工具执行结果携带后台 ID，把「等它跑完」登记为**异步工具任务**。
     ///
-    /// 被"前台超时/空闲超时自动转后台"（见 executor.rs）的 `run_command` 返回
+    /// 被"前台超时/空闲超时自动转后台"（见 executor/）的 `run_command` 返回
     /// `background_id=Some(id)`。这里把后台看护登记成异步工具任务：
     /// 每 60s 轮询后台进程输出，有进展重置计数继续等；连续 10 次（10×60s）无
     /// 任何进展则 kill 进程树并向 GUI 发布可见错误。进程结束时，把「退出码 +
@@ -837,7 +840,6 @@ impl AgentLoop {
         });
     }
 
-
     /// 后台进程看护轮询任务（每 60 秒）。
     ///
     /// - 进程自然完成（`running=false`）→ 发事件告知 GUI 结束与退出码，不再看护。
@@ -862,7 +864,8 @@ impl AgentLoop {
         const MAX_SILENT_CHECKS: u32 = 10;
 
         let watch_started = std::time::Instant::now();
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(POLL_INTERVAL_SECS));
+        let mut interval =
+            tokio::time::interval(std::time::Duration::from_secs(POLL_INTERVAL_SECS));
         // 首次 tick 立即触发一次初始检查
         interval.tick().await;
         let mut last_output_len = initial_output_len;
@@ -893,11 +896,7 @@ impl AgentLoop {
                     if s.chars().count() > 2000 {
                         let skipped = s.chars().count() - 2000;
                         format!("...[前 {} 字符省略]\n{}", skipped, {
-                            let idx = s
-                                .char_indices()
-                                .nth(skipped)
-                                .map(|(i, _)| i)
-                                .unwrap_or(0);
+                            let idx = s.char_indices().nth(skipped).map(|(i, _)| i).unwrap_or(0);
                             &s[idx..]
                         })
                     } else {
@@ -931,7 +930,11 @@ impl AgentLoop {
                         crate::event_bus::publish_error(sid, "background_watchdog", &msg);
                     }
                 }
-                tracing::info!("后台看护：进程 {} 已结束（exit={:?}）", bg_id, info.exit_code);
+                tracing::info!(
+                    "后台看护：进程 {} 已结束（exit={:?}）",
+                    bg_id,
+                    info.exit_code
+                );
                 // v1.0.446：结果回填给模型（此前只进 GUI，模型无从得知成败）
                 let outcome = match info.exit_code {
                     Some(0) => crate::async_tool::AsyncToolOutcome::success(msg),
@@ -966,7 +969,12 @@ impl AgentLoop {
                     crate::event_bus::publish_error(sid, "background_watchdog", &msg);
                 }
                 let _ = executor.kill_background_process(bg_id).await;
-                tracing::warn!("后台看护：进程 {} 连续 {} 次无进展，已 kill\n{}", bg_id, MAX_SILENT_CHECKS, msg);
+                tracing::warn!(
+                    "后台看护：进程 {} 连续 {} 次无进展，已 kill\n{}",
+                    bg_id,
+                    MAX_SILENT_CHECKS,
+                    msg
+                );
                 return crate::async_tool::AsyncToolOutcome::failure(msg)
                     .with_elapsed_ms(watch_started.elapsed().as_millis() as u64);
             }

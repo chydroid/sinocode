@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 配置重载监听器回调模式 (Config Reload Listeners)
 // =============================================================================
-// 借鉴 jcode `config.rs` 的 `on_config_reloaded` / `notify_config_reloaded`：
+// `on_config_reloaded` / `notify_config_reloaded`：
 // - 发布-订阅模式，各子系统在初始化时注册配置重载回调
 // - 配置变更时自动通知所有订阅者，触发缓存失效、状态重建等副作用
 //
@@ -28,7 +28,7 @@ fn listeners() -> &'static Mutex<Vec<ConfigReloadCallback>> {
     LISTENERS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// 注册配置重载监听器（借鉴 jcode `on_config_reloaded`）
+/// 注册配置重载监听器
 ///
 /// 子系统在初始化时调用此函数注册回调。配置重载时，所有注册的回调
 /// 会被依次调用，触发缓存失效、状态重建等副作用。
@@ -58,7 +58,7 @@ where
     );
 }
 
-/// 通知所有监听器配置已重载（借鉴 jcode `notify_config_reloaded`）
+/// 通知所有监听器配置已重载
 ///
 /// ConfigWatcher 在配置重载并广播新配置后调用此函数。
 /// 所有注册的回调会被依次调用。

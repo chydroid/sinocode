@@ -124,7 +124,8 @@ fn test_detect_empty_link_spam() {
     );
 
     // 正常 Markdown 链接/图片不应误判
-    let links = "参考[文档](https://example.com)和![图](https://example.com/img.png)，以及 `[](` 代码片段";
+    let links =
+        "参考[文档](https://example.com)和![图](https://example.com/img.png)，以及 `[](` 代码片段";
     assert!(
         !AgentLoop::detect_empty_link_spam(links),
         "正常链接不应误判"
@@ -147,8 +148,7 @@ fn test_detect_empty_link_spam() {
 /// `<system-reminder>你的自主循环即将耗尽…</system-reminder>`（23 token）即终止。
 #[test]
 fn test_detect_output_anomaly_fake_reminder_real_incident() {
-    let incident =
-        "<system-reminder>你的自主循环即将耗尽, 任务完成后请说明结果</system-reminder>";
+    let incident = "<system-reminder>你的自主循环即将耗尽, 任务完成后请说明结果</system-reminder>";
     assert_eq!(
         AgentLoop::detect_output_anomaly(incident),
         Some("fake_reminder")
@@ -452,17 +452,25 @@ fn test_looks_like_task_intent_dispatch_promises() {
     assert!(AgentLoop::looks_like_task_intent("我现在开始读取日志"));
 
     // 中文：「现在/随后/马上/即将」过渡句
-    assert!(AgentLoop::looks_like_task_intent("现在让我查看 run() 的终止逻辑"));
+    assert!(AgentLoop::looks_like_task_intent(
+        "现在让我查看 run() 的终止逻辑"
+    ));
     assert!(AgentLoop::looks_like_task_intent("随后检查折叠摘要生成处"));
     assert!(AgentLoop::looks_like_task_intent("马上运行编译验证"));
 
     // 英文：dispatch / about-to 类承诺
-    assert!(AgentLoop::looks_like_task_intent("Dispatching 3 subagents in parallel"));
+    assert!(AgentLoop::looks_like_task_intent(
+        "Dispatching 3 subagents in parallel"
+    ));
     assert!(AgentLoop::looks_like_task_intent(
         "I'm about to call run_subagents_parallel with 4 tasks"
     ));
-    assert!(AgentLoop::looks_like_task_intent("Now, let me read the key code"));
-    assert!(AgentLoop::looks_like_task_intent("Next, I will verify the fix"));
+    assert!(AgentLoop::looks_like_task_intent(
+        "Now, let me read the key code"
+    ));
+    assert!(AgentLoop::looks_like_task_intent(
+        "Next, I will verify the fix"
+    ));
 
     // 正常最终回复仍不应误判（保持原有行为）
     assert!(!AgentLoop::looks_like_task_intent(
@@ -487,9 +495,8 @@ fn test_looks_like_task_intent_dispatch_promises() {
 fn test_dedup_result_with_task_intent_not_releasable() {
     let mut repetitive = String::new();
     for _ in 0..8 {
-        repetitive.push_str(
-            "让我检查高级试题清理功能\n[](file_path:csip-php/src/Controllers/Admin\n",
-        );
+        repetitive
+            .push_str("让我检查高级试题清理功能\n[](file_path:csip-php/src/Controllers/Admin\n");
     }
     let deduped = AgentLoop::dedup_repeated_block(&repetitive).expect("重复内容应能去重");
     assert!(
@@ -836,8 +843,7 @@ fn test_strip_js_leak_refs_preserves_inline_code() {
     // 正常文字保留
     assert!(cleaned.contains("未参数化"), "正文应保留");
     assert!(
-        cleaned.contains("JWT_SECRET 缺失时为 的描述保留文字。")
-            || cleaned.contains("JWT_SECRET"),
+        cleaned.contains("JWT_SECRET 缺失时为 的描述保留文字。") || cleaned.contains("JWT_SECRET"),
         "剥离 undefined 后其余正文应保留，实际: {cleaned}"
     );
 }
@@ -859,8 +865,7 @@ fn test_detect_js_leak_spam() {
 
     // 行内反引号代码（含反斜杠转义反引号嵌套模板字符串）不判定。
     // 这是 v1.0.384 实测误杀会话的精确形态。
-    let inline_code =
-        "根因是 SQL 拼接写法 `Sequelize.literal(\\`coins + ${amount}\\`)` 未参数化，\
+    let inline_code = "根因是 SQL 拼接写法 `Sequelize.literal(\\`coins + ${amount}\\`)` 未参数化，\
              建议改为占位符；另外解构 `pets`、`pet_types` 为 undefined 时游戏模块全挂，\
              还要防负数/NaN 入账。";
     assert!(
@@ -999,7 +1004,8 @@ fn test_classify_finish_reason_none_with_trailing_colon_is_not_final() {
     );
 
     // 消息 26 原文（以「好，」开头，looks_like_task_intent 前缀表覆盖不到）
-    let truncated2 = "好，现在派发 4 个并行审查子代理，按模块互不重叠切分，重点包括上次 6 项修复的回归验证：";
+    let truncated2 =
+        "好，现在派发 4 个并行审查子代理，按模块互不重叠切分，重点包括上次 6 项修复的回归验证：";
     assert_eq!(
         agent.classify_assistant_step(&[], truncated2, &None),
         StepClassification::ThinkOnly
@@ -1070,8 +1076,7 @@ async fn test_collect_stream_marks_interrupted_on_clean_end_without_finish_reaso
         }
     }
 
-    type TestStream =
-        Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>;
+    type TestStream = Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>;
 
     let provider = MockProvider::new_with_text_response("test");
     let mut agent = create_test_agent(provider);
@@ -1521,27 +1526,11 @@ fn test_c3_truncate_signature_safe_mixed() {
 }
 
 // =========================================================================
-// 工具 Profile 系统测试（借鉴 jcode ToolConfig）
+// 工具 Profile 系统测试
 // =========================================================================
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 // =========================================================================
-// 上下文超限重试预算测试（借鉴 jcode turn_loops.rs）
+// 上下文超限重试预算测试
 // =========================================================================
 
 /// 测试 is_context_limit_error 正确识别各种 provider 的超限错误
@@ -2184,9 +2173,7 @@ async fn test_todo_write_empty_list_with_merge_false_clears_state() {
     assert_eq!(agent.extract_todo_write_status(), (0, 1, 0, 1));
 
     agent
-        .sync_task_steps_from_todo_write(
-            &serde_json::json!({"todos": [], "merge": false}),
-        )
+        .sync_task_steps_from_todo_write(&serde_json::json!({"todos": [], "merge": false}))
         .await;
 
     assert!(
@@ -2542,9 +2529,7 @@ async fn test_run_ask_user_pause_and_resume() {
     let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while let Some(event) = event_rx.recv().await {
             match event {
-                AgentStreamEvent::ToolCallStarted { tool_name, .. }
-                    if tool_name == "ask_user" =>
-                {
+                AgentStreamEvent::ToolCallStarted { tool_name, .. } if tool_name == "ask_user" => {
                     saw_ask_started = true;
                     // 收到 ask_user 卡片后提交用户回答，Agent 应恢复执行
                     user_tx.send("方案A".to_string()).await.unwrap();
@@ -2660,9 +2645,7 @@ async fn test_run_tool_call_invalid_json_pairs_finished() {
     let drain = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while let Some(event) = event_rx.recv().await {
             match event {
-                AgentStreamEvent::ToolCallStarted { call_id, .. }
-                    if call_id == "call_tool_1" =>
-                {
+                AgentStreamEvent::ToolCallStarted { call_id, .. } if call_id == "call_tool_1" => {
                     started = true;
                 }
                 AgentStreamEvent::ToolCallFinished {
@@ -2834,9 +2817,7 @@ async fn test_process_tool_calls_pairs_finished_for_exec() {
     let drain = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while let Some(event) = event_rx.recv().await {
             match event {
-                AgentStreamEvent::ToolCallStarted { call_id, .. }
-                    if call_id == "call_pair_1" =>
-                {
+                AgentStreamEvent::ToolCallStarted { call_id, .. } if call_id == "call_pair_1" => {
                     started = true;
                 }
                 AgentStreamEvent::ToolCallFinished {
@@ -2948,11 +2929,17 @@ fn test_normalize_final_summary_dedupes_true_duplicate() {
     // 引入 rhai 后其依赖的 smartstring 会参与 `Add` 的候选解析，
     // 使 `String + &String` 不再匹配（曾报 E0277）。
     let lead = "## 任务完成\n\n### 已完成的功能\n".to_string()
-        + "本轮修复了 A 和 B 两个模块，并对 C 模块做了加固。".repeat(8).as_str()
+        + "本轮修复了 A 和 B 两个模块，并对 C 模块做了加固。"
+            .repeat(8)
+            .as_str()
         + "\n\n### 修改的文件\n"
-        + "修改了 file1.rs、file2.rs、file3.rs 三个核心文件。".repeat(8).as_str()
+        + "修改了 file1.rs、file2.rs、file3.rs 三个核心文件。"
+            .repeat(8)
+            .as_str()
         + "\n\n### 测试验证\n"
-        + "通过了 20 个单元测试，回归验证全部通过。".repeat(8).as_str();
+        + "通过了 20 个单元测试，回归验证全部通过。"
+            .repeat(8)
+            .as_str();
     let body = "## 任务完成\n\n### 已完成的功能\n- 修复了 A 和 B\n\n### 修改的文件\n- 修改了 file1 和 file2\n\n### 测试验证\n- 通过了单元测试";
     let input = format!(
         "{}\n\n<summary-start>\n{}\n</summary-end>\n还要继续吗？",
@@ -2985,7 +2972,8 @@ fn test_normalize_final_summary_keeps_evidence_lead() {
 /// v1.0.336：短引导语（<300 字符）→ 原样返回
 #[test]
 fn test_normalize_final_summary_keeps_short_lead() {
-    let input = "前三个阶段已完成，下面是总结：\n<summary-start>\n## 任务完成\n全部完成\n</summary-end>";
+    let input =
+        "前三个阶段已完成，下面是总结：\n<summary-start>\n## 任务完成\n全部完成\n</summary-end>";
     let out = AgentLoop::normalize_final_summary(input);
     assert_eq!(out, input);
 }
@@ -3017,7 +3005,9 @@ fn test_normalize_final_summary_unclosed_no_dup_pad() {
 fn test_normalize_final_summary_unclosed_with_dup() {
     // R13-DEP-001：同上，`&String` 改 `&str`
     let lead = "## 任务完成\n\n### 已修复\n".to_string()
-        + "本轮修复了 A 和 B 两个严重的 bug，并对 C 模块做了加固。".repeat(8).as_str()
+        + "本轮修复了 A 和 B 两个严重的 bug，并对 C 模块做了加固。"
+            .repeat(8)
+            .as_str()
         + "\n\n### 遗留\n"
         + "还有 C、D 两个次要问题留待后续处理。".repeat(8).as_str();
     let body = "## 任务完成\n\n### 已修复\n- A\n- B\n\n### 遗留\n- C";
@@ -3272,7 +3262,11 @@ fn parallel_precheck_allows_auto_split_but_not_indefinitely() {
     // 超过自动分批上限 → 拒绝，且必须给出可执行的分批建议
     let err = AgentLoop::plan_subagent_batches(20, 4, 4).unwrap_err();
     assert!(err.contains("自动分批上限"), "实际: {}", err);
-    assert!(err.contains("每次最多派 4 个"), "错误里要给出分批建议: {}", err);
+    assert!(
+        err.contains("每次最多派 4 个"),
+        "错误里要给出分批建议: {}",
+        err
+    );
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -3305,14 +3299,18 @@ fn repro_malformed_function_calls_is_now_recovered() {
     assert_eq!(tool_calls[0].function.name, "run_subagents_parallel");
 
     // 参数结构：intent 是字符串，tasks 是 JSON 数组
-    let args: serde_json::Value = serde_json::from_str(&tool_calls[0].function.arguments)
-        .expect("arguments 必须是合法 JSON");
+    let args: serde_json::Value =
+        serde_json::from_str(&tool_calls[0].function.arguments).expect("arguments 必须是合法 JSON");
     assert!(
         args["intent"].is_string(),
         "intent 应解析为字符串，实际: {}",
         args["intent"]
     );
-    assert!(args["tasks"].is_array(), "tasks 应解析为数组，实际: {}", args["tasks"]);
+    assert!(
+        args["tasks"].is_array(),
+        "tasks 应解析为数组，实际: {}",
+        args["tasks"]
+    );
     assert_eq!(
         args["tasks"].as_array().unwrap().len(),
         4,
@@ -3325,8 +3323,16 @@ fn repro_malformed_function_calls_is_now_recovered() {
         "清理后不应残留 <function_calls>: {}",
         content
     );
-    assert!(!content.contains("<invoke"), "清理后不应残留 <invoke>: {}", content);
-    assert!(!content.contains("</function>"), "清理后不应残留 </function>: {}", content);
+    assert!(
+        !content.contains("<invoke"),
+        "清理后不应残留 <invoke>: {}",
+        content
+    );
+    assert!(
+        !content.contains("</function>"),
+        "清理后不应残留 </function>: {}",
+        content
+    );
     assert!(
         !content.contains("<parameter"),
         "清理后不应残留 <parameter: {}",
@@ -3350,7 +3356,9 @@ fn repro_classification_no_longer_silently_final() {
     assert!(!AgentLoop::looks_like_tool_call_anchor(
         "这里介绍一种 XML 格式：<invoke name=\"tool\"> 用来表示调用。"
     ));
-    assert!(!AgentLoop::looks_like_tool_call_anchor("总结一下本次工作。"));
+    assert!(!AgentLoop::looks_like_tool_call_anchor(
+        "总结一下本次工作。"
+    ));
     // 更隐蔽的误判场景：模型在讲解/引用 XML 格式而非真的调用工具。
     // 判据要求「带参数或闭标签」，因此仅有开标签的散文不判为调用。
     assert!(
@@ -3394,35 +3402,55 @@ fn repro_tool_use_degenerate_block_is_recovered() {
     assert_eq!(tool_calls[0].function.name, "run_command");
 
     // 参数必须是合法 JSON 且保留事故原文中的关键字段
-    let args: serde_json::Value = serde_json::from_str(&tool_calls[0].function.arguments)
-        .expect("arguments 必须是合法 JSON");
+    let args: serde_json::Value =
+        serde_json::from_str(&tool_calls[0].function.arguments).expect("arguments 必须是合法 JSON");
     assert_eq!(args["cwd"], "D:/develop/sinocode");
     assert_eq!(args["timeout_ms"], 600000);
     assert!(args["command"].as_str().unwrap().contains("cargo.exe"));
     assert_eq!(args["intent"], "GNU 目标编译 sinocode-core");
 
     // 正文里的 <tool_use> 块与三反引号 fence 必须被剥离干净
-    assert!(!content.contains("<tool_use>"), "残留 <tool_use>: {}", content);
-    assert!(!content.contains("</tool_use>"), "残留 </tool_use>: {}", content);
-    assert!(content.trim().is_empty(), "整个 tool_use 块应被完全消费，实际残留: {:?}", content);
+    assert!(
+        !content.contains("<tool_use>"),
+        "残留 <tool_use>: {}",
+        content
+    );
+    assert!(
+        !content.contains("</tool_use>"),
+        "残留 </tool_use>: {}",
+        content
+    );
+    assert!(
+        content.trim().is_empty(),
+        "整个 tool_use 块应被完全消费，实际残留: {:?}",
+        content
+    );
 }
 
 #[test]
 fn repro_tool_use_block_triggers_anchor_retry() {
     // 双保险之二：即使将来解析再度失手，分类器也必须识别 <tool_use>+JSON
     // 载荷为工具调用锚点并重试，而不是把整段 XML 当最终回复收尾。
-    assert!(AgentLoop::looks_like_tool_call_anchor(REPRO_TOOL_USE_DEGENERATE));
+    assert!(AgentLoop::looks_like_tool_call_anchor(
+        REPRO_TOOL_USE_DEGENERATE
+    ));
 
     // 反例：仅提及格式名（无 JSON 载荷）的散文不得误判
     assert!(!AgentLoop::looks_like_tool_call_anchor(
         "Anthropic 的消息格式里有一个叫 <tool_use> 的块，用来表示工具调用。"
     ));
     // 无退化标记的正常收尾文本不得误判
-    assert!(!AgentLoop::looks_like_tool_call_anchor("任务已完成，构建产物在 target 目录。"));
+    assert!(!AgentLoop::looks_like_tool_call_anchor(
+        "任务已完成，构建产物在 target 目录。"
+    ));
     // 标记表诊断口径：退化输出必须能被 has_unparsed_tool_call_markers 捕获
     // （供 recover 落空时打警告日志定位协议漂移）
-    assert!(AgentLoop::has_unparsed_tool_call_markers(REPRO_TOOL_USE_DEGENERATE));
-    assert!(!AgentLoop::has_unparsed_tool_call_markers("普通的任务完成总结文本。"));
+    assert!(AgentLoop::has_unparsed_tool_call_markers(
+        REPRO_TOOL_USE_DEGENERATE
+    ));
+    assert!(!AgentLoop::has_unparsed_tool_call_markers(
+        "普通的任务完成总结文本。"
+    ));
 }
 
 #[test]
@@ -3463,7 +3491,10 @@ fn repro_prose_without_tool_markers_untouched() {
     let recovered = AgentLoop::recover_text_wrapped_tool_call(&mut content, &mut tool_calls);
     assert_eq!(recovered, 0);
     assert!(tool_calls.is_empty());
-    assert_eq!(content, "任务已完成。我修复了3 个编译错误，并补充了单元测试。");
+    assert_eq!(
+        content,
+        "任务已完成。我修复了3 个编译错误，并补充了单元测试。"
+    );
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -3494,17 +3525,41 @@ fn repro_function_tag_tool_call_is_recovered() {
         "intent 应解析为字符串，实际: {}",
         args["intent"]
     );
-    assert!(args["tasks"].is_array(), "tasks 应解析为数组，实际: {}", args["tasks"]);
+    assert!(
+        args["tasks"].is_array(),
+        "tasks 应解析为数组，实际: {}",
+        args["tasks"]
+    );
 
     // 正文必须被彻底剥离（含外层 <tool_call> 包裹）
-    assert!(!content.contains("<tool_call"), "残留 <tool_call: {}", content);
-    assert!(!content.contains("<function"), "残留 <function: {}", content);
-    assert!(!content.contains("<parameter"), "残留 <parameter: {}", content);
-    assert!(content.trim().is_empty(), "整块应被完全消费，实际残留: {:?}", content);
+    assert!(
+        !content.contains("<tool_call"),
+        "残留 <tool_call: {}",
+        content
+    );
+    assert!(
+        !content.contains("<function"),
+        "残留 <function: {}",
+        content
+    );
+    assert!(
+        !content.contains("<parameter"),
+        "残留 <parameter: {}",
+        content
+    );
+    assert!(
+        content.trim().is_empty(),
+        "整块应被完全消费，实际残留: {:?}",
+        content
+    );
 
     // 双保险：即使解析器再度失手，分类器锚点也必须命中（避免静默收尾/白烧轮次）
-    assert!(AgentLoop::looks_like_tool_call_anchor(REPRO_FUNCTION_TAG_CALL));
-    assert!(AgentLoop::has_unparsed_tool_call_markers(REPRO_FUNCTION_TAG_CALL));
+    assert!(AgentLoop::looks_like_tool_call_anchor(
+        REPRO_FUNCTION_TAG_CALL
+    ));
+    assert!(AgentLoop::has_unparsed_tool_call_markers(
+        REPRO_FUNCTION_TAG_CALL
+    ));
 }
 
 #[test]
@@ -3531,9 +3586,21 @@ fn strip_degenerate_tool_call_text_removes_bracket_rendering() {
     // 正文 + 残留渲染混合时只剥渲染，正常正文必须保留
     let mixed = format!("正在并行调查。\n{leaked}\n后续继续。");
     let cleaned = AgentLoop::strip_degenerate_tool_call_text(&mixed);
-    assert!(cleaned.contains("正在并行调查。"), "正常正文必须保留: {:?}", cleaned);
-    assert!(cleaned.contains("后续继续。"), "正常正文必须保留: {:?}", cleaned);
-    assert!(!cleaned.contains("<call_name>"), "不应残留渲染标签: {:?}", cleaned);
+    assert!(
+        cleaned.contains("正在并行调查。"),
+        "正常正文必须保留: {:?}",
+        cleaned
+    );
+    assert!(
+        cleaned.contains("后续继续。"),
+        "正常正文必须保留: {:?}",
+        cleaned
+    );
+    assert!(
+        !cleaned.contains("<call_name>"),
+        "不应残留渲染标签: {:?}",
+        cleaned
+    );
 
     // 正常正文不得被改写（防止过度清洗引入新 bug）
     let plain = "任务已完成，构建产物在 target 目录。";
@@ -3579,8 +3646,16 @@ fn repro_dsml_block_without_wrapper_is_recovered() {
     assert_eq!(args["command"], r#"tasklist /FI "PID eq 11792""#);
     assert_eq!(args["intent"], "检查后台命令是否已结束");
     // 规范化出来的人工标签绝不能泄漏进正文/历史
-    assert!(!content.contains("invoke"), "正文残留 invoke 标签: {:?}", content);
-    assert!(!content.contains("DSML"), "正文残留 DSML 记号: {:?}", content);
+    assert!(
+        !content.contains("invoke"),
+        "正文残留 invoke 标签: {:?}",
+        content
+    );
+    assert!(
+        !content.contains("DSML"),
+        "正文残留 DSML 记号: {:?}",
+        content
+    );
 }
 
 #[test]
@@ -3601,19 +3676,33 @@ fn repro_dsml_localized_tags_are_recovered() {
     let tasks = args["tasks"].as_array().expect("tasks 应为 JSON 数组");
     assert_eq!(tasks.len(), 2);
     assert_eq!(tasks[0]["description"], "审查 sinocode-tools 与 sandbox");
-    assert!(content.trim().is_empty(), "整块应被消费，实际残留: {:?}", content);
+    assert!(
+        content.trim().is_empty(),
+        "整块应被消费，实际残留: {:?}",
+        content
+    );
 }
 
 #[test]
 fn repro_dsml_drift_triggers_anchor_retry() {
     // 双保险：解析再度失手时，分类器也必须把 DSML 调用块判成待重试而非 Final
-    assert!(AgentLoop::looks_like_tool_call_anchor(REPRO_DSML_NO_WRAPPER));
-    assert!(AgentLoop::looks_like_tool_call_anchor(REPRO_DSML_LOCALIZED_TAGS));
-    assert!(AgentLoop::has_unparsed_tool_call_markers(REPRO_DSML_LOCALIZED_TAGS));
-    assert!(AgentLoop::has_unparsed_tool_call_markers(REPRO_DSML_NO_WRAPPER));
+    assert!(AgentLoop::looks_like_tool_call_anchor(
+        REPRO_DSML_NO_WRAPPER
+    ));
+    assert!(AgentLoop::looks_like_tool_call_anchor(
+        REPRO_DSML_LOCALIZED_TAGS
+    ));
+    assert!(AgentLoop::has_unparsed_tool_call_markers(
+        REPRO_DSML_LOCALIZED_TAGS
+    ));
+    assert!(AgentLoop::has_unparsed_tool_call_markers(
+        REPRO_DSML_NO_WRAPPER
+    ));
 
     // 反例：单个残留标签不构成调用意图，否则每个碎片都会白白烧掉一轮重试
-    assert!(!AgentLoop::looks_like_tool_call_anchor(REPRO_DSML_STRAY_ARTIFACT));
+    assert!(!AgentLoop::looks_like_tool_call_anchor(
+        REPRO_DSML_STRAY_ARTIFACT
+    ));
     assert!(!AgentLoop::looks_like_tool_call_anchor(
         "这条回复里没有工具调用，只是提到 DSML 这个协议名。"
     ));
@@ -3711,11 +3800,14 @@ fn missing_new_str_receipt_teaches_empty_string_deletion() {
         "intent": "移除未使用的 locked 字段",
         "old_str": "    /// 模型是否锁定，不允许再次调用\n    locked: bool,"
     });
-    let msg = AgentLoop::missing_params_message("edit_file", &args)
-        .expect("省略 new_str 必须被拦下");
+    let msg =
+        AgentLoop::missing_params_message("edit_file", &args).expect("省略 new_str 必须被拦下");
     assert!(msg.contains("new_str / new_string"), "应报出别名组: {msg}");
     assert!(msg.contains("空串"), "应教删除写法: {msg}");
-    assert!(msg.contains("\"new_str\": \"\""), "应给出可照抄的正确形态: {msg}");
+    assert!(
+        msg.contains("\"new_str\": \"\""),
+        "应给出可照抄的正确形态: {msg}"
+    );
 
     // 显式传空串 = 删除，合法调用不得被守卫抢先拒掉
     let delete = serde_json::json!({
@@ -3745,8 +3837,7 @@ fn repro_canonical_dsml_block_still_parses() {
     let recovered = AgentLoop::recover_text_wrapped_tool_call(&mut content, &mut tool_calls);
     assert_eq!(recovered, 1);
     assert_eq!(tool_calls[0].function.name, "read_file");
-    let args: serde_json::Value =
-        serde_json::from_str(&tool_calls[0].function.arguments).unwrap();
+    let args: serde_json::Value = serde_json::from_str(&tool_calls[0].function.arguments).unwrap();
     assert_eq!(args["file_path"], "src/main.rs");
     assert!(!content.contains("DSML"), "正文残留 DSML: {:?}", content);
 }
@@ -3767,7 +3858,11 @@ fn repro_native_tool_calls_with_textual_rendering_gets_cleaned() {
     let recovered = AgentLoop::recover_text_wrapped_tool_call(&mut content, &mut tool_calls);
     assert_eq!(recovered, 0, "已有原生调用时不得重复解析");
     assert_eq!(tool_calls.len(), 1, "不得新增调用");
-    assert!(content.is_empty(), "文本化渲染必须被清洗，实际: {:?}", content);
+    assert!(
+        content.is_empty(),
+        "文本化渲染必须被清洗，实际: {:?}",
+        content
+    );
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -3941,10 +4036,7 @@ async fn test_async_tool_result_is_backfilled_in_place() {
                 .with_tokens(11, 22)
         },
     );
-    assert!(
-        agent.has_pending_async_tools(),
-        "登记后应有在飞的异步任务"
-    );
+    assert!(agent.has_pending_async_tools(), "登记后应有在飞的异步任务");
 
     // 后台任务异步完成，轮询直到回填（上限 2 秒，正常远小于此）
     let mut backfilled = false;
@@ -3978,13 +4070,14 @@ async fn test_async_tool_result_is_backfilled_in_place() {
     // 提醒必须攒好，供下一轮 step_build_prompt 注入
     let nudges = agent.take_async_nudges();
     assert_eq!(nudges.len(), 1, "完成时应攒一条提醒");
-    assert!(nudges[0].contains("后台任务完成"), "提醒文案: {}", nudges[0]);
+    assert!(
+        nudges[0].contains("后台任务完成"),
+        "提醒文案: {}",
+        nudges[0]
+    );
     assert!(nudges[0].contains("不要"), "提醒必须防止模型重复派发");
 
-    assert!(
-        !agent.has_pending_async_tools(),
-        "完成后应从登记表移除"
-    );
+    assert!(!agent.has_pending_async_tools(), "完成后应从登记表移除");
 }
 
 /// 收尾放弃：不能再让模型看到「后台执行中」这种无结论的占位。
@@ -4063,16 +4156,25 @@ fn test_build_subagent_batch_text_reports_each_task() {
         files_written: Vec::new(),
         write_failures: 0,
     };
-    let (text, input, output) =
-        AgentLoop::build_subagent_batch_text(&[ok, bad], &["任务A".to_string(), "任务B".to_string()]);
+    let (text, input, output) = AgentLoop::build_subagent_batch_text(
+        &[ok, bad],
+        &["任务A".to_string(), "任务B".to_string()],
+    );
 
     assert!(text.contains("✅ 1 成功"), "标题须如实反映成败: {}", text);
     assert!(text.contains("❌ 1 失败"));
     assert!(text.contains("任务A"), "应回传任务描述");
     assert!(text.contains("限流：429"), "失败必须带原因");
     // v1.0.464：每条结论必须附「实际落盘」账本，父代理据此分辨自述与磁盘真相
-    assert_eq!(text.matches("落盘:").count(), 2, "每个子代理都要有落盘账本行");
-    assert!(text.contains("未通过工具修改任何文件"), "只读/未落盘须显式说明");
+    assert_eq!(
+        text.matches("落盘:").count(),
+        2,
+        "每个子代理都要有落盘账本行"
+    );
+    assert!(
+        text.contains("未通过工具修改任何文件"),
+        "只读/未落盘须显式说明"
+    );
     assert_eq!(input, 4);
     assert_eq!(output, 10);
 }
@@ -4110,7 +4212,11 @@ fn test_build_subagent_batch_text_reports_write_ledger() {
         &[],
     );
 
-    assert!(text.contains("✅ 已实际写入 1 个文件（bullet.py）"), "成功落盘须列文件名: {}", text);
+    assert!(
+        text.contains("✅ 已实际写入 1 个文件（bullet.py）"),
+        "成功落盘须列文件名: {}",
+        text
+    );
     assert!(
         text.contains("⚠️ 未实际修改任何文件，但有 2 次文件写操作失败"),
         "全失败须显式告警: {}",
@@ -4124,7 +4230,6 @@ fn test_build_subagent_batch_text_reports_write_ledger() {
     );
 }
 
-
 /// 「谁先完成谁先反馈」端到端：批内某个子代理完成 → 主循环就地刷新
 /// tool_result 为「已完成 k/N + 结论首行」。
 ///
@@ -4135,9 +4240,10 @@ async fn test_async_progress_updates_tool_result_before_batch_done() {
     let provider = MockProvider::new_with_text_response("你好");
     let mut agent = create_test_agent(provider);
 
-    agent
-        .messages
-        .push(ChatMessage::tool_result("call_prog_1", "占位：已派出 2 个子代理"));
+    agent.messages.push(ChatMessage::tool_result(
+        "call_prog_1",
+        "占位：已派出 2 个子代理",
+    ));
     agent.register_async_tool(
         crate::async_tool::AsyncTaskMeta {
             call_id: "call_prog_1".to_string(),
@@ -4187,7 +4293,6 @@ async fn test_async_progress_updates_tool_result_before_batch_done() {
     );
 }
 
-
 /// 后台命令（`background_id` 非空）必须登记为异步工具，
 /// 且**不阻塞**本轮收尾（长期服务不该把整轮任务卡死）。
 #[tokio::test]
@@ -4224,9 +4329,12 @@ async fn test_background_command_registers_non_blocking_async_tool() {
     // 同一 id 重复挂载不应重复登记
     let before = agent.async_tools.len();
     agent.maybe_spawn_background_watch(&tc, &mut result);
-    assert_eq!(agent.async_tools.len(), before, "同一后台 id 只应 watch 一次");
+    assert_eq!(
+        agent.async_tools.len(),
+        before,
+        "同一后台 id 只应 watch 一次"
+    );
 }
-
 
 /// v1.0.447：收尾必须连 **non-blocking** 任务一起收口。
 ///
@@ -4362,4 +4470,3 @@ async fn test_memory_tools_without_store_are_graceful() {
     assert!(save.success);
     assert!(save.content.unwrap_or_default().contains("未启用"));
 }
-

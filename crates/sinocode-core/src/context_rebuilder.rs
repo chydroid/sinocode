@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - Intelligent Context Management（智能上下文管理）
 // =============================================================================
-// 借鉴 MiMo-Code 的 Intelligent Context Management 设计：
+// Intelligent Context Management 设计：
 // 1. 上下文重建：从检查点 + 持久化记忆重建压缩后的上下文
 // 2. 预算注入：将相关记忆按 Token 预算注入到上下文
 // 3. 自动检查点决策：根据上下文窗口使用率决定何时保存检查点
@@ -19,7 +19,7 @@
 // 模块内部形成闭合调用链（rebuild 调用 allocated 等），但顶层入口
 // ContextRebuilder::new 从未在生产路径被构造。
 //
-// 当前仅作为设计储备保留。如需启用，最自然的接入点是在 agent.rs
+// 当前仅作为设计储备保留。如需启用，最自然的接入点是在 agent/
 // force_compact_context / step_compact 完成后调用 ContextRebuilder::rebuild
 // 从 persistent_memory 重建上下文，并在 step_build_prompt 之前调用
 // decide_checkpoint 决定是否保存检查点。
@@ -98,7 +98,7 @@ pub struct CheckpointDecision {
     pub context_usage: f64,
     /// 建议的检查点标题
     pub suggested_title: String,
-    /// 是否为增量更新（借鉴 MiMo-Code：非首次触发即为增量）
+    /// 是否为增量更新（非首次触发即为增量）
     ///
     /// 在 20%/45%/70% 三档中，首次触发为全量保存，后续为增量更新。
     /// 增量模式下只更新易变区段（当前工作/错误修复/运行时状态），
@@ -246,7 +246,7 @@ impl<'a> ContextRebuilder<'a> {
             0.0
         };
 
-        // ── 多档位增量检查点触发（借鉴 MiMo-Code）──
+        // ── 多档位增量检查点触发──
         // MiMo-Code 的核心洞察："延迟提取是错误的"——在上下文 95% 满时才压缩，
         // 模型能力已经退化（lost-in-the-middle）。改用早提取策略：
         // 在 20%/45%/70% 三个固定位置触发，每次是增量更新前一个检查点。

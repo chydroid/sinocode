@@ -100,7 +100,9 @@ pub(super) async fn execute_run_command(
     // 模型明确要求短超时时属其本意，应予尊重。
     const NON_STREAMING_MIN_TIMEOUT_SECS: u64 = 180;
     let effective_timeout = if explicit_timeout_ms.is_none() {
-        effective_timeout.max(std::time::Duration::from_secs(NON_STREAMING_MIN_TIMEOUT_SECS))
+        effective_timeout.max(std::time::Duration::from_secs(
+            NON_STREAMING_MIN_TIMEOUT_SECS,
+        ))
     } else {
         effective_timeout
     };
@@ -216,7 +218,7 @@ pub(super) async fn execute_run_command(
     };
     let output = cmd_result.map_err(|e| {
         if e.kind() == std::io::ErrorKind::TimedOut {
-            // 借鉴 jcode bash 的 timeout_message：明确毫秒单位，
+            // timeout_message：明确毫秒单位
             // 避免模型把 timeout_ms 误当秒（如传 1000 以为 1000 秒）
             let secs = effective_timeout.as_secs_f64();
             let mut msg = format!(
@@ -695,7 +697,7 @@ pub(super) async fn execute_run_subagents_parallel(
     args: &serde_json::Value,
     _context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    // v1.0.362：带容错的 tasks 解析（与 agent.rs execute_subagents_parallel_tool 保持一致）
+    // v1.0.362：带容错的 tasks 解析（与 agent/ execute_subagents_parallel_tool 保持一致）
     // 这个函数仅作为 SubagentManager 未初始化时的 fallback 返回失败提示，
     // 但仍需先正确解析参数（带容错）才能给出有意义的错误消息
     let _tasks_arr: Vec<serde_json::Value> = {
@@ -746,7 +748,9 @@ pub(super) async fn execute_run_subagents_parallel(
 /// v1.0.394：run_subagents_parallel 扁平参数容错（与
 /// `sinocode_core::subagent::normalize_flat_subagent_args` 逻辑同步，
 /// sinocode-tools 不能依赖 sinocode-core，故在本 crate 保留同构实现）。
-pub(super) fn normalize_flat_subagent_args(args: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+pub(super) fn normalize_flat_subagent_args(
+    args: &serde_json::Value,
+) -> Option<Vec<serde_json::Value>> {
     let obj = args.as_object()?;
     const TASKS_KEYS: [&str; 5] = [
         "tasks",
@@ -781,4 +785,3 @@ pub(super) fn normalize_flat_subagent_args(args: &serde_json::Value) -> Option<V
     }
     Some(vec![serde_json::Value::Object(task)])
 }
-

@@ -1,4 +1,4 @@
-//! 统一存储抽象（借鉴 jcode `crates/jcode-base/src/storage.rs`）
+//! 统一存储抽象
 //!
 //! sinocode 多个模块（checkpoint/crash_recovery/agent_checkpoint/session_store 等）
 //! 各自调用 `dirs::home_dir().join(".sinocode")` 构造路径并重复 `fs::read`+`serde_json`

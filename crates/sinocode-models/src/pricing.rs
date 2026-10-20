@@ -1,4 +1,4 @@
-//! 实时模型定价目录（借鉴 jcode `crates/jcode-base/src/model_pricing.rs`）
+//! 实时模型定价目录
 //!
 //! 数据源：<https://models.dev/api.json>，免费无鉴权 JSON 目录，覆盖 140+ 提供商的
 //! 每模型 `input`/`output`/`cache_read`/`cache_write` USD 每百万 token 价格。
@@ -489,7 +489,7 @@ mod tests {
     #[test]
     fn lookup_uses_cache_and_strips_provider_prefix() {
         // 此测试会写入磁盘缓存（测试环境 home 目录），
-        // 与 jcode 不同 sinocode 未提供 test home 隔离，
+        // sinocode 未提供 test home 隔离
         // 通过 TEST_CACHE_MUTEX 串行化避免并行测试相互覆盖磁盘缓存。
         let _guard = lock_test_cache();
         clear_memory_cache_for_tests();

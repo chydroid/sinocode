@@ -1,14 +1,14 @@
 // =============================================================================
 // SinoCode Core - 跨会话 RAG 检索 (Session Search)
 // =============================================================================
-// 借鉴 jcode `session_search.rs` + `session_search_index.rs`：
+// + `session_search_index.rs`：
 // 跨所有历史会话进行语义检索，让 agent 能回忆过往工作。
 //
 // 核心功能：
 // 1. 索引历史会话消息（用户消息 + assistant 回复 + 工具调用摘要）
 // 2. 基于向量相似度检索最相关的 N 条历史消息
 // 3. 按会话分组去重，避免同一会话多次出现
-// 4. 异步预热索引（借鉴 jcode `spawn_recent_index_warmup`）
+// 4. 异步预热索引
 //
 // 与 sinocode 现有 session_store 的区别：
 // - session_store：按会话 ID 查询完整历史，无跨会话检索
@@ -17,7 +17,7 @@
 // =============================================================================
 // ⚠️ 状态：部分接入（仅清理钩子，核心检索功能未启用）
 // =============================================================================
-// R9-IMPROVE-029: 本模块已在 lib.rs 注册为 pub mod，但仅 session_store.rs 的
+// R9-IMPROVE-029: 本模块已在 lib.rs 注册为 pub mod，但仅 session_store/ 的
 // delete_session 路径调用了 session_search::clear_session_index（会话删除时清理索引）。
 // 核心跨会话 RAG 检索功能（index_session/search_sessions）未启用。
 //
@@ -27,8 +27,8 @@
 
 #[cfg(test)]
 use chrono::Utc;
-use sinocode_models::embedding::{embed, EmbeddingEntry, EmbeddingIndex};
 use serde::{Deserialize, Serialize};
+use sinocode_models::embedding::{embed, EmbeddingEntry, EmbeddingIndex};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use tracing::debug;

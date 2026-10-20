@@ -54,7 +54,7 @@ impl AnthropicProvider {
             reqwest::header::HeaderValue::from_static("application/json"),
         );
 
-        // 借鉴 jcode：使用共享 HTTP 客户端配置（HTTP/2 keepalive + 连接池）
+        // 使用共享 HTTP 客户端配置（HTTP/2 keepalive + 连接池）
         let client = build_shared_client_builder()
             .default_headers(headers)
             // 不设 client 级全局 timeout：全局 timeout 覆盖整个请求生命周期（含流式响应体读取），
@@ -162,12 +162,22 @@ impl AnthropicProvider {
         }
     }
 
-    /// 判断错误是否为 400 类客户端错误
-    fn is_bad_request(err: &ModelError) -> bool {
-        match err {
-            ModelError::ApiError(msg) => msg.contains("400") || msg.contains("Bad Request"),
-            _ => false,
-        }
+    /// 判断错误是否明确表示 1h TTL / extended-cache 权限被拒。
+    ///
+    /// 不能只按状态码判断：普通 403（鉴权、模型权限、Cloudflare）不应触发
+    /// 1h TTL 熔断；也不能用 `contains("400")`，因为响应正文或重试文案可能
+    /// 含有其他数字。要求 HTTP 状态码与 TTL/cache 关键词同时出现。
+    pub(crate) fn is_ttl_rejection(err: &ModelError) -> bool {
+        let ModelError::ApiError(msg) = err else {
+            return false;
+        };
+        let lower = msg.to_ascii_lowercase();
+        let status_matches = lower.contains("http 400") || lower.contains("http 403");
+        let ttl_matches = lower.contains("ttl")
+            || lower.contains("extended-cache")
+            || lower.contains("cache_control")
+            || lower.contains("cache control");
+        status_matches && ttl_matches
     }
 
     /// 发送请求；1h TTL 被拒时降级为默认 5 分钟后重试
@@ -196,7 +206,7 @@ impl AnthropicProvider {
             Err(e) => e,
         };
 
-        if cache_ttl != Some("1h") || !Self::is_bad_request(&err) {
+        if cache_ttl != Some("1h") || !Self::is_ttl_rejection(&err) {
             return Err(err);
         }
 
@@ -218,10 +228,7 @@ impl AnthropicProvider {
     /// 将 OpenAI 格式的工具定义转换为 Anthropic 格式
     ///
     /// 为最后一个工具添加 cache_control，支持 Prompt Caching 降低延迟和成本。
-    fn convert_tools(
-        tools: &[ToolDefinition],
-        cache_ttl: Option<&str>,
-    ) -> Vec<serde_json::Value> {
+    fn convert_tools(tools: &[ToolDefinition], cache_ttl: Option<&str>) -> Vec<serde_json::Value> {
         tools
             .iter()
             .enumerate()
@@ -602,12 +609,7 @@ impl ModelProvider for AnthropicProvider {
         );
 
         let response = self
-            .send_with_ttl_fallback(
-                &url,
-                &mut body,
-                cache_ttl,
-                request.cancel_token.as_ref(),
-            )
+            .send_with_ttl_fallback(&url, &mut body, cache_ttl, request.cancel_token.as_ref())
             .await?;
 
         // 解析 Anthropic 响应并转换为统一格式
@@ -696,7 +698,7 @@ impl ModelProvider for AnthropicProvider {
                 index: 0,
                 message: assistant_message,
                 // R1.3d: 将 Anthropic 的 stop_reason 映射到 OpenAI 统一格式
-                // 下游 agent.rs 检查 "length"/"content_filter"/"tool_calls" 触发续写或工具调用
+                // 下游 agent/ 检查 "length"/"content_filter"/"tool_calls" 触发续写或工具调用
                 finish_reason: map_anthropic_finish_reason(
                     anthropic_response["stop_reason"].as_str(),
                 ),
@@ -721,6 +723,14 @@ impl ModelProvider for AnthropicProvider {
 
     fn config(&self) -> &ProviderConfig {
         &self.config
+    }
+
+    fn cache_ttl_secs(&self) -> u64 {
+        if self.cache_ttl_option() == Some("1h") {
+            60 * 60
+        } else {
+            5 * 60
+        }
     }
 
     async fn chat_stream(
@@ -803,12 +813,7 @@ impl ModelProvider for AnthropicProvider {
 
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
-            self.send_with_ttl_fallback(
-                &url,
-                &mut body,
-                cache_ttl,
-                request.cancel_token.as_ref(),
-            ),
+            self.send_with_ttl_fallback(&url, &mut body, cache_ttl, request.cancel_token.as_ref()),
         )
         .await
         .map_err(|_| {

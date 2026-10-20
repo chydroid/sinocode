@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 自适应性能分层 (Adaptive Performance Tier)
 // =============================================================================
-// 借鉴 jcode `perf.rs`：运行时根据系统负载动态调整性能档位，
+// 运行时根据系统负载动态调整性能档位
 // 在高负载时自动降级（减少刷新率、降低并行度），低负载时恢复满档。
 //
 // 与 sinocode 现有 startup_profile 的区别：
@@ -18,7 +18,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::debug;
 
-/// 性能档位（借鉴 jcode `PerformanceTier`）
+/// 性能档位
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PerformanceTier {
     /// 满档：系统空闲，全部功能开启
@@ -69,7 +69,7 @@ impl PerformanceTier {
     }
 }
 
-/// 系统快照（借鉴 jcode `SystemProfile`）
+/// 系统快照
 #[derive(Debug, Clone)]
 pub struct SystemProfile {
     /// CPU 核心数
@@ -114,7 +114,7 @@ impl SystemProfile {
     }
 }
 
-/// 性能策略（借鉴 jcode `TuiPerfPolicy`）
+/// 性能策略
 #[derive(Debug, Clone)]
 pub struct PerfPolicy {
     /// 当前档位
@@ -139,7 +139,7 @@ impl Default for PerfPolicy {
 }
 
 impl PerfPolicy {
-    /// 根据系统快照决定推荐的档位（借鉴 jcode `tui_policy_for`）
+    /// 根据系统快照决定推荐的档位
     pub fn recommend_tier(profile: &SystemProfile) -> PerformanceTier {
         let load_ratio = profile.load_ratio();
         let mem_ratio = profile.available_memory_ratio();

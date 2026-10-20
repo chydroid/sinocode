@@ -5,7 +5,7 @@
 // 不依赖真实 API 调用，只测试本地配置逻辑。
 // =============================================================================
 
-use sinocode_core::config::{SinoCodeConfig, ConfigError};
+use sinocode_core::config::{ConfigError, SinoCodeConfig};
 use std::path::Path;
 use std::sync::Mutex;
 

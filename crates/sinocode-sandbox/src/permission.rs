@@ -17,7 +17,7 @@ pub enum RiskLevel {
     Dangerous,
 }
 
-/// 工具动作分级（借鉴 jcode `safety::ActionTier`）
+/// 工具动作分级
 ///
 /// 将工具动作分为两档：
 /// - `AutoAllowed`：白名单内自动放行，无需用户审批
@@ -50,7 +50,7 @@ impl ActionTier {
     }
 }
 
-/// 权限审批请求（借鉴 jcode `safety::PermissionRequest`）
+/// 权限审批请求
 ///
 /// 当 ActionTier 为 RequiresPermission 时，构造此请求发送给 Notifier。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,7 +83,7 @@ impl PermissionRequest {
     }
 }
 
-/// 权限审批结果（借鉴 jcode `safety::PermissionResult`）
+/// 权限审批结果
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PermissionResult {
     /// 已批准，附带可选消息（如 "用户批准执行"）
@@ -92,7 +92,7 @@ pub enum PermissionResult {
     Denied { reason: String },
     /// 请求超时（用户未响应）
     Timeout,
-    /// 已入队等待审批（借鉴 jcode `PermissionResult::Queued`）
+    /// 已入队等待审批
     ///
     /// 用于异步非阻塞审批场景：
     /// - notifier 立即返回 Queued，不阻塞等待用户决定
@@ -399,7 +399,7 @@ pub struct PersistentApprovalRule {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// 权限审批通知器类型（借鉴 jcode `safety::register_permission_notifier`）
+/// 权限审批通知器类型
 ///
 /// Notifier 是一个 async 函数，接收 PermissionRequest，返回 PermissionResult。
 /// 具体实现由 GUI/CLI 层注入（如 GUI 弹窗审批、CLI 命令行确认），
@@ -419,7 +419,7 @@ pub struct PermissionManager {
     permissions: Vec<Permission>,
     /// 持久化审批规则（跨会话生效）
     persistent_rules: Vec<PersistentApprovalRule>,
-    /// 权限审批通知器（借鉴 jcode `register_permission_notifier`，OnceLock 注入）
+    /// 权限审批通知器（OnceLock 注入）
     ///
     /// None 表示未注入通知器，RequiresPermission 操作将直接被拒绝。
     notifier: Option<std::sync::Arc<PermissionNotifier>>,
@@ -435,7 +435,7 @@ impl PermissionManager {
         }
     }
 
-    /// 注入权限审批通知器（借鉴 jcode `register_permission_notifier`）
+    /// 注入权限审批通知器
     ///
     /// 注入后，`request_permission` 会通过通知器向用户请求审批。
     /// 未注入时，RequiresPermission 操作直接被拒绝。
@@ -452,7 +452,7 @@ impl PermissionManager {
         self.notifier.is_some()
     }
 
-    /// 请求用户审批（异步，借鉴 jcode `request_permission`）
+    /// 请求用户审批（异步）
     ///
     /// 若未注入通知器，返回 Denied。
     pub async fn request_permission(&self, request: PermissionRequest) -> PermissionResult {
@@ -464,7 +464,7 @@ impl PermissionManager {
         }
     }
 
-    /// 根据操作请求推导 ActionTier（借鉴 jcode `safety::classify`）
+    /// 根据操作请求推导 ActionTier
     ///
     /// 结合 RiskLevel 和持久化审批规则：
     /// - 持久化规则已批准的操作 → AutoAllowed

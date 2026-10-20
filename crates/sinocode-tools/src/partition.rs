@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Tools - 工具调用分区器
 // =============================================================================
-// 对标 Claude Code 的 partitionToolCalls
+// 对标 partitionToolCalls
 // 将工具调用分为并发安全组和串行组：
 // - 并发安全组：只读工具（read_file, search_files 等），可并行执行
 // - 串行组：写入工具（write_file, edit_file 等），需独占执行
@@ -25,7 +25,7 @@ pub struct ToolPartition {
 
 /// 将工具名称分为并发组和串行组
 ///
-/// 对标 Claude Code 的 partitionToolCalls 逻辑。
+/// 对标 partitionToolCalls 逻辑。
 /// 根据工具注册表中的 `parallelizable` 标记，将工具名称分为：
 /// - 并发安全组：可与其他工具并行执行（如只读操作）
 /// - 串行组：需要独占执行（如写入操作、命令执行）

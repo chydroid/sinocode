@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 检查点/回滚系统
 // =============================================================================
-// 参考 Claude Code 的 Checkpoint 架构，实现文件修改前的自动检查点创建
+// 参考 Checkpoint 架构，实现文件修改前的自动检查点创建
 // 和通过 /rewind 命令回滚到任意检查点的功能。
 //
 // 设计要点：
@@ -13,9 +13,9 @@
 
 use crate::error::{CoreError, CoreResult};
 use chrono::{DateTime, Utc};
-use sinocode_tools::types::CheckpointCallback;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sinocode_tools::types::CheckpointCallback;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -132,7 +132,7 @@ pub struct Checkpoint {
     pub conversation_snapshot: Vec<serde_json::Value>,
     /// Git 树对象哈希（git 仓库时使用 `git stash create` 生成）
     ///
-    /// 借鉴 MiMo-Code 的 Git Snapshot：在 git 仓库中，使用 git 对象库
+    /// Git Snapshot：在 git 仓库中，使用 git 对象库
     /// 做轻量、增量、可 diff 的快照，无需复制文件内容。
     /// `rewind` 时通过 `git checkout <hash> -- <paths>` 恢复文件。
     /// None 表示非 git 仓库或快照创建失败，回退到 file_snapshots。
@@ -352,7 +352,7 @@ impl CheckpointManager {
         let created_at = Utc::now();
 
         // 优先尝试 git 快照（轻量、增量、可 diff）
-        // 借鉴 MiMo-Code 的 Git Snapshot：git 仓库中使用 git 对象库
+        // Git Snapshot：git 仓库中使用 git 对象库
         let git_tree_hash = if Self::is_git_repo(&self.project_root).await {
             match Self::create_git_snapshot(&self.project_root).await {
                 Ok(Some(hash)) => {
@@ -466,7 +466,7 @@ impl CheckpointManager {
         let mut restored_files = Vec::new();
         let mut deleted_files = Vec::new();
 
-        // 优先使用 git 快照恢复（借鉴 MiMo-Code Git Snapshot）
+        // 优先使用 git 快照恢复
         if let Some(ref tree_hash) = checkpoint.git_tree_hash {
             info!("使用 git 快照恢复: {}", tree_hash);
             let paths: Vec<String> = checkpoint.meta.affected_files.clone();
@@ -672,7 +672,7 @@ impl CheckpointManager {
 
     /// 比较两个检查点之间的文件差异
     ///
-    /// 借鉴 Roo Code 的检查点 diff 功能：
+    /// 检查点 diff 功能：
     /// 加载两个检查点的文件快照，逐文件比较内容，
     /// 生成 unified diff 格式的补丁文本。
     pub async fn diff_checkpoints(&self, from_id: &str, to_id: &str) -> CoreResult<CheckpointDiff> {
@@ -774,7 +774,7 @@ impl CheckpointManager {
 
     /// 比较指定检查点与当前磁盘文件状态的差异
     ///
-    /// 借鉴 Roo Code 的 "compare current state with any previous checkpoint" 功能。
+    /// "compare current state with any previous checkpoint" 功能。
     pub async fn diff_with_current(&self, checkpoint_id: &str) -> CoreResult<CheckpointDiff> {
         let checkpoint = self.load_checkpoint(checkpoint_id).await?;
 
@@ -1091,7 +1091,7 @@ impl CheckpointManager {
 
     /// 后台异步创建检查点（Checkpoint Writer 子代理模式）
     ///
-    /// 借鉴 MiMo-Code 的 Checkpoint Writer 子代理：主代理推理循环不被文件快照 IO 阻塞。
+    /// Checkpoint Writer 子代理：主代理推理循环不被文件快照 IO 阻塞。
     /// 生成 checkpoint_id 和元数据后立即返回，文件快照在 `tokio::spawn` 后台任务中完成。
     /// 适用于写操作前的高频自动检查点场景。
     ///
@@ -2209,7 +2209,7 @@ impl CheckpointCallbackWrapper {
 impl CheckpointCallback for CheckpointCallbackWrapper {
     /// 在写操作前自动创建检查点（后台子代理模式）
     ///
-    /// 借鉴 MiMo-Code 的 Checkpoint Writer 子代理：使用 `create_checkpoint_background`
+    /// Checkpoint Writer 子代理：使用 `create_checkpoint_background`
     /// 在后台 tokio 任务中完成文件快照，不阻塞主代理工具执行。
     /// 检查点创建失败时仅记录警告，不阻断工具执行。
     async fn create_checkpoint_before_write(&self, description: &str, affected_files: Vec<String>) {
@@ -2643,8 +2643,8 @@ mod tests {
         std::fs::write(root.join("a.txt"), "line1\nline2\nline3\nline4\n").unwrap();
 
         // 模拟 App 重启：同一存储目录重建 wrapper
-        let manager2 = CheckpointManager::new(root.clone(), storage_dir.path().to_path_buf(), 50)
-            .unwrap();
+        let manager2 =
+            CheckpointManager::new(root.clone(), storage_dir.path().to_path_buf(), 50).unwrap();
         let w2 = CheckpointCallbackWrapper::new(manager2);
 
         let base = w2
@@ -3213,18 +3213,20 @@ mod tests {
         // 同一份 5 行内容：基线写成 CRLF、当前写成 LF，仅第 2 行内容被真实修改。
         // 归一化后两边只剩那 1 行差异，行尾差异不应被计入。
         let base: Vec<String> = (0..5)
-            .map(|i| if i == 2 { "line2_edited".to_string() } else { format!("line{}", i) })
+            .map(|i| {
+                if i == 2 {
+                    "line2_edited".to_string()
+                } else {
+                    format!("line{}", i)
+                }
+            })
             .collect();
         let old_crlf = base.join("\r\n"); // 基线：CRLF
         let new_lf = base.join("\n"); // 当前：LF（与基线内容完全相同，仅行尾不同）
 
         let (added, removed) = count_diff_lines(&old_crlf, &new_lf);
         // 内容相同、仅行尾不同 → 归一化后无任何真实变更
-        assert_eq!(
-            added, 0,
-            "CRLF/LF 差异不应产生新增行，实际 added={}",
-            added
-        );
+        assert_eq!(added, 0, "CRLF/LF 差异不应产生新增行，实际 added={}", added);
         assert_eq!(
             removed, 0,
             "CRLF/LF 差异不应产生删除行，实际 removed={}",
@@ -3232,7 +3234,11 @@ mod tests {
         );
 
         let patch = generate_unified_diff("test.rs", &old_crlf, &new_lf);
-        assert!(!patch.contains("line0\r"), "patch 中不应残留 CRLF 行尾:\n{}", patch);
+        assert!(
+            !patch.contains("line0\r"),
+            "patch 中不应残留 CRLF 行尾:\n{}",
+            patch
+        );
     }
 
     #[test]
@@ -3241,7 +3247,11 @@ mod tests {
         let old = "a\r\nb\r\nc\r\n";
         let new = "a\nb\nc\n";
         let patch = generate_unified_diff("test.rs", old, new);
-        assert_eq!(patch, "--- a/test.rs\n+++ b/test.rs\n", "行尾差异不应产生 hunk:\n{}", patch);
+        assert_eq!(
+            patch, "--- a/test.rs\n+++ b/test.rs\n",
+            "行尾差异不应产生 hunk:\n{}",
+            patch
+        );
         let (added, removed) = count_diff_lines(old, new);
         assert_eq!(added, 0);
         assert_eq!(removed, 0);

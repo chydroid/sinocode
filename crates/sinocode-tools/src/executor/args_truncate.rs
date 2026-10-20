@@ -168,7 +168,10 @@ pub(super) fn get_pattern_arg<'a>(args: &'a serde_json::Value, tool: &str) -> To
 /// 拿到的是 rg 原样抛出的 `IO error ... 系统找不到指定的文件 (os error 2)` ——
 /// 既无法自检「path 该填目录」，也没有相似路径建议，一轮调用白白浪费。
 /// 这里在派发 rg 之前拦截，给出与 read_file/edit_file 同档次的中文引导。
-pub(super) fn ensure_search_path_exists(search_dir: &Path, context: &ToolContext) -> ToolResult<()> {
+pub(super) fn ensure_search_path_exists(
+    search_dir: &Path,
+    context: &ToolContext,
+) -> ToolResult<()> {
     if search_dir.exists() {
         return Ok(());
     }
@@ -211,7 +214,10 @@ pub(super) fn ensure_search_path_exists(search_dir: &Path, context: &ToolContext
 }
 
 /// 从 JSON 参数中获取可选字符串值
-pub(super) fn get_optional_string_arg<'a>(args: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+pub(super) fn get_optional_string_arg<'a>(
+    args: &'a serde_json::Value,
+    key: &str,
+) -> Option<&'a str> {
     args.get(key).and_then(|v| v.as_str())
 }
 
@@ -800,12 +806,7 @@ pub(super) const IGNORED_DIR_NAMES: &[&str] = &[
 pub(super) fn rg_ignore_globs() -> &'static [String] {
     use std::sync::OnceLock;
     static GLOBS: OnceLock<Vec<String>> = OnceLock::new();
-    GLOBS.get_or_init(|| {
-        vec![format!(
-            "!**/{{{}}}/**",
-            IGNORED_DIR_NAMES.join(",")
-        )]
-    })
+    GLOBS.get_or_init(|| vec![format!("!**/{{{}}}/**", IGNORED_DIR_NAMES.join(","))])
 }
 
 /// 路径组件名是否命中统一忽略名单（供非 rg 的递归遍历剪枝）。
@@ -830,9 +831,7 @@ pub(super) async fn ripgrep_list_files(
         .map(|p| p.into_os_string())
         .unwrap_or_else(|| std::ffi::OsString::from("rg"));
     let mut cmd = command_no_window(&rg_program);
-    cmd.arg("--files")
-        .arg("--color=never")
-        .arg("--hidden");
+    cmd.arg("--files").arg("--color=never").arg("--hidden");
     for g in rg_ignore_globs() {
         cmd.arg("--glob").arg(g);
     }
@@ -951,7 +950,7 @@ pub(super) fn has_ripgrep() -> bool {
     })
 }
 
-/// Levenshtein 编辑距离（借鉴 jcode `levenshtein`）
+/// Levenshtein 编辑距离
 ///
 /// 用于工具名 "did you mean" 纠错建议。仅在此场景使用，O(n*m) 双行实现足够。
 pub(super) fn levenshtein(a: &str, b: &str) -> usize {
@@ -976,7 +975,7 @@ pub(super) fn levenshtein(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-/// 为未找到的工具名生成 "did you mean" 纠错建议（借鉴 jcode 的 suggest 逻辑）
+/// 为未找到的工具名生成 "did you mean" 纠错建议（suggest 逻辑）
 ///
 /// 从候选工具名中找出与 `requested` 编辑距离最近的若干个，阈值按名称长度缩放。
 /// 返回最多 3 个建议（按距离升序）。
@@ -1088,7 +1087,7 @@ pub fn format_tool_suggestion(requested: &str, candidates: &[String]) -> String 
 // 内置工具执行函数
 // =============================================================================
 
-/// Section-aware 预算读取（借鉴 MiMo-Code 的 budgeted-read.ts）
+/// Section-aware 预算读取（budgeted-read.ts）
 ///
 /// 对于 Markdown 文件，按章节（## header）逐步填充 token 预算：
 /// 1. 先提取所有 section header 形成结构骨架
@@ -1154,4 +1153,3 @@ pub(super) fn read_budgeted_section_aware(content: &str, budget_bytes: usize) ->
 
     result
 }
-

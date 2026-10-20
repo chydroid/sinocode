@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 会话备份自动清理 (Session Backup Pruning)
 // =============================================================================
-// 借鉴 jcode `session/maintenance.rs`：
+
 // - 定期清理过期的会话备份文件（.bak）
 // - 通过速率限制避免清理任务频繁执行
 // - 仅清理 .bak 文件，不影响原始会话文件
@@ -26,7 +26,7 @@ static LAST_PRUNE: std::sync::Mutex<Option<SystemTime>> = std::sync::Mutex::new(
 
 /// 检查是否可以进行清理（速率限制）
 ///
-/// 借鉴 jcode `claim_prune_slot`：通过时间间隔限制清理频率，
+/// 通过时间间隔限制清理频率
 /// 避免每次保存会话都触发清理。
 ///
 /// # 返回
@@ -48,7 +48,7 @@ fn claim_prune_slot() -> bool {
     true
 }
 
-/// 清理指定目录中的过期备份文件（借鉴 jcode `prune_old_session_backups_in`）
+/// 清理指定目录中的过期备份文件
 ///
 /// # 参数
 /// - `sessions_dir`: 会话存储目录
@@ -117,7 +117,7 @@ pub fn prune_old_session_backups_in(sessions_dir: &Path) -> usize {
 
 /// 清理过期会话备份（带速率限制）
 ///
-/// 借鉴 jcode `prune_old_session_backups`：
+
 /// 1. 检查速率限制（每小时最多执行一次）
 /// 2. 清理指定目录中超过保留期的 .bak 文件
 ///

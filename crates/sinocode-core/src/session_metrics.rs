@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 无锁会话级运行时指标 (Lock-free Session Metrics)
 // =============================================================================
-// 借鉴 jcode `session_metrics.rs`：
+
 // - 会话指标存储在进程级全局注册表，而非 Session 对象上
 // - 使用闭包访问避免长期持锁，支持无锁读取
 // - 滑动窗口（20 个样本）计算近期 token 使用率
@@ -22,7 +22,7 @@ use tracing::debug;
 /// 滑动窗口最大样本数
 const TOKEN_HISTORY_WINDOW: usize = 20;
 
-/// 单个会话的运行时指标（借鉴 jcode `SessionMetrics`）
+/// 单个会话的运行时指标
 #[derive(Debug, Clone, Default)]
 struct SessionMetrics {
     /// 近期 token 使用量（滑动窗口）
@@ -37,7 +37,7 @@ struct SessionMetrics {
     last_activity: Option<Instant>,
 }
 
-/// 指标快照（借鉴 jcode `SessionMetricsSnapshot`）
+/// 指标快照
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionMetricsSnapshot {
     /// 近期 token 使用量（滑动窗口内）
@@ -70,7 +70,7 @@ fn ensure_init() {
     }
 }
 
-/// 清理过期样本（借鉴 jcode `prune`）
+/// 清理过期样本
 fn prune_samples(metrics: &mut SessionMetrics, now: Instant) {
     // 保留最近 TOKEN_HISTORY_WINDOW 个样本
     if metrics.token_samples.len() > TOKEN_HISTORY_WINDOW {
@@ -87,7 +87,7 @@ fn prune_samples(metrics: &mut SessionMetrics, now: Instant) {
     }
 }
 
-/// 记录 token 使用量（借鉴 jcode `record_token_usage`）
+/// 记录 token 使用量
 pub fn record_token_usage(session_id: &str, total_tokens: u64, output_tokens: u64) {
     ensure_init();
     let now = Instant::now();
@@ -107,7 +107,7 @@ pub fn record_token_usage(session_id: &str, total_tokens: u64, output_tokens: u6
     prune_samples(metrics, now);
 }
 
-/// 记录一次 turn（借鉴 jcode `record_turn`）
+/// 记录一次 turn
 pub fn record_turn(session_id: &str) {
     ensure_init();
     let now = Instant::now();
@@ -134,7 +134,7 @@ pub fn record_activity(session_id: &str) {
     metrics.last_activity = Some(now);
 }
 
-/// 获取指标快照（借鉴 jcode `snapshot`）
+/// 获取指标快照
 pub fn snapshot(session_id: &str) -> Option<SessionMetricsSnapshot> {
     ensure_init();
     let now = Instant::now();
@@ -176,7 +176,7 @@ pub fn has_activity(session_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// 清理会话指标（借鉴 jcode `forget`）
+/// 清理会话指标
 ///
 /// 会话结束时调用，防止内存泄漏。
 pub fn forget(session_id: &str) {

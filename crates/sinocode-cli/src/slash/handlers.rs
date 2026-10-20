@@ -32,18 +32,24 @@ pub(crate) async fn handle_permissions_slash(args: &str, session: &mut ReplSessi
                 println!("  recommended 高风险才确认（默认）");
                 println!("  relaxed     仅 Dangerous 级确认");
                 println!("  full        全自动放行（谨慎）");
-            } else if matches!(target.as_str(), "strict" | "recommended" | "relaxed" | "full") {
+            } else if matches!(
+                target.as_str(),
+                "strict" | "recommended" | "relaxed" | "full"
+            ) {
                 *session
                     .executor
                     .permission_mode_handle()
                     .write()
                     .unwrap_or_else(|e| e.into_inner()) = target.clone();
                 session.agent_cfg.permission_mode = target.clone();
-                // 同步 core 校验器认知的合法模式集合（agent.rs 2295-2298）
+                // 同步 core 校验器认知的合法模式集合（agent/）
                 session.rebuild_agent_loop();
                 println!("权限模式已切换为: {}", target);
             } else {
-                println!("[错误] 无效权限模式: {}（可选 strict/recommended/relaxed/full）", target);
+                println!(
+                    "[错误] 无效权限模式: {}（可选 strict/recommended/relaxed/full）",
+                    target
+                );
             }
         }
         "list" | "" => {

@@ -7,11 +7,11 @@
 //    本模块仅做 catalog DTO 与文件状态读取。
 // =============================================================================
 
+use serde::Serialize;
 use sinocode_plugins::catalog::{self, CatalogEntryMeta, CatalogParamMeta};
 use sinocode_plugins::compat;
 use sinocode_plugins::marketplace::{get_plugin_install_dir, is_plugin_package};
 use sinocode_tools::mcp::{McpClient, McpTransportConfig};
-use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;

@@ -24,11 +24,11 @@ use crate::compaction_event::{
 use crate::error::{CoreError, CoreResult};
 use crate::token_counter::TokenCounter;
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 use sinocode_models::provider::ModelProvider;
 use sinocode_models::types::{
     ChatMessage, ChatRequest, FunctionCall, MessageContent, ToolCall, ToolDefinition, Usage,
 };
-use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
@@ -37,10 +37,10 @@ use std::sync::{Arc, Mutex};
 use tracing::{debug, info, warn};
 
 // =============================================================================
-// 压缩常量体系（借鉴 jcode `compaction-core::constants`）
+// 压缩常量体系
 // =============================================================================
 // 统一管理上下文压缩相关的阈值和系数，便于全局调整和测试。
-// 对标 jcode 的 DEFAULT_TOKEN_BUDGET / COMPACTION_THRESHOLD /
+// 对标 DEFAULT_TOKEN_BUDGET / COMPACTION_THRESHOLD /
 // CRITICAL_THRESHOLD / EMERGENCY_TOOL_RESULT_MAX_CHARS / CHARS_PER_TOKEN。
 
 /// 默认 Token 预算（与 TokenBudget::default 的 total_capacity 对齐）
@@ -49,61 +49,61 @@ pub const DEFAULT_TOKEN_BUDGET: usize = 300_000;
 
 /// 常规压缩阈值比例（0.80 = 80% 触发常规压缩）
 ///
-/// 借鉴 jcode `COMPACTION_THRESHOLD = 0.80`：当 token 使用量达到
+/// 当 token 使用量达到
 /// `total_capacity * 0.80` 时，触发常规压缩（工具结果截断 + 历史裁剪）。
 pub const COMPACTION_THRESHOLD_RATIO: f64 = 0.80;
 
 /// 紧急压缩阈值比例（0.95 = 95% 触发紧急截断）
 ///
-/// 借鉴 jcode `CRITICAL_THRESHOLD = 0.95`：当 token 使用量达到
+/// 当 token 使用量达到
 /// `total_capacity * 0.95` 时，触发紧急截断（无视配对关系，强制丢弃最旧消息）。
 pub const CRITICAL_THRESHOLD_RATIO: f64 = 0.95;
 
 /// 紧急压缩时单条工具结果的最大字符数
 ///
-/// 借鉴 jcode `EMERGENCY_TOOL_RESULT_MAX_CHARS = 4000`：
+
 /// 紧急压缩时将每条工具结果截断到 4000 字符，最大限度释放空间。
 pub const EMERGENCY_TOOL_RESULT_MAX_CHARS: usize = 4_000;
 
 /// 字符到 Token 的估算系数（1 token ≈ 4 字符）
 ///
-/// 借鉴 jcode `CHARS_PER_TOKEN = 4`：用于在没有 tokenizer 时快速估算 token 数。
+/// 用于在没有 tokenizer 时快速估算 token 数。
 /// 此系数对英文较准，中文略偏低（中文约 1.5-2 字符/token），
 /// 但作为紧急估算的兜底系数已足够稳定。
 pub const CHARS_PER_TOKEN: usize = 4;
 
 /// 上下文溢出保护：总占比阈值（90%）
 ///
-/// 借鉴 jcode `CONTEXT_GUARD_THRESHOLD = 0.90`：当工具输出 projected token
+/// 当工具输出 projected token
 /// 超过 `token_budget * 0.90` 时，对单条输出做截断保护。
 pub const CONTEXT_GUARD_THRESHOLD: f64 = 0.90;
 
 /// 上下文溢出保护：单输出占比上限（50%）
 ///
-/// 借鉴 jcode `SINGLE_OUTPUT_MAX_FRACTION = 0.30`，但增大到 0.50 以允许
+/// 但增大到 0.50 以允许
 /// 更大的单条工具输出（如读取大文件），避免模型频繁因截断而重复读取。
 /// 单条工具输出不得超过 `token_budget * 0.50`，否则截断并附说明。
 pub const SINGLE_OUTPUT_MAX_FRACTION: f64 = 0.50;
 
-/// 图片固定 token 成本（借鉴 jcode `IMAGE_TOKEN_COST = 1600`）
+/// 图片固定 token 成本
 ///
 /// 多模态场景下，单张图片对上下文的占用按固定 1600 token 估算，
 /// 而非用 base64 长度 / 4（后者会高估约 100 倍，导致 triple compaction bug）。
 pub const IMAGE_TOKEN_COST: usize = 1600;
 
-/// hard_compact 起始保留轮数（借鉴 jcode `RECENT_TURNS_TO_KEEP = 10`）
+/// hard_compact 起始保留轮数
 ///
 /// 紧急压缩时，初始尝试保留最近 10 条消息（约 5 轮对话），
 /// 如果仍超预算则二分递减到 `MIN_TURNS_TO_KEEP`。
 pub const RECENT_TURNS_TO_KEEP: usize = 10;
 
-/// hard_compact 最小保留轮数（借鉴 jcode `MIN_TURNS_TO_KEEP = 2`）
+/// hard_compact 最小保留轮数
 ///
 /// 二分递减时的下限：无论预算多紧，至少保留最近 2 条消息，
 /// 确保模型能看到最近的 user/assistant 交互。
 pub const MIN_TURNS_TO_KEEP: usize = 2;
 
-/// 工具输出历史保留最大字符数（借鉴 jcode `MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY = 512KB`）
+/// 工具输出历史保留最大字符数
 ///
 /// 工具返回的输出在写入对话历史前，如果超过此阈值则截断并附说明，
 /// 保护 prompt cache、远程协议和会话历史。
@@ -111,11 +111,11 @@ pub const MIN_TURNS_TO_KEEP: usize = 2;
 pub const MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY: usize = 512 * 1024;
 
 // =============================================================================
-// 缓存对齐压缩 + 预生成轮次摘要常量（借鉴 Reasonix compact.go）
+// 缓存对齐压缩 + 预生成轮次摘要常量
 // =============================================================================
 /// 压缩经济性下限：折叠区估算 token 低于该值不值得发起摘要调用
 ///
-/// 借鉴 Reasonix `foldEconomics` 的 `minFoldTokens = 400`：太小的折叠区
+/// `minFoldTokens = 400`：太小的折叠区
 /// 节省的 token 抵不上摘要调用的往返成本与延迟。
 pub const MIN_FOLD_TOKENS: usize = 400;
 
@@ -130,12 +130,12 @@ pub const TURN_DIGEST_MIN_TOKENS: usize = 3_000;
 /// 压缩时把多个预生成摘要拼装为一份合并简报，超出上限从最旧开始截断。
 pub const PREPARED_DIGESTS_MAX_CHARS: usize = 16_000;
 
-/// 摘要输出 token 预算上限（借鉴 Reasonix summaryOutputMaxTokens = 8192）
+/// 摘要输出 token 预算上限（= 8192）
 pub const SUMMARY_OUTPUT_MAX_TOKENS: u32 = 8_192;
 
 /// 压缩时原样保留的最近对话 token 预算占窗口比例
 ///
-/// 借鉴 Reasonix `recentTailBudgetRatio = 0.16`：最近的对话原样保留，
+/// 最近的对话原样保留
 /// 更早的折叠进摘要；预算按窗口容量 16% 计算（下限 8K、上限 30K 护栏）。
 pub const RECENT_TAIL_BUDGET_RATIO: f64 = 0.16;
 
@@ -186,15 +186,15 @@ pub const COMPACTION_SERIALIZE_MSG_CAP_CHARS: usize = 4_000;
 pub const CRITICAL_STATE_MSG_CHARS: usize = 12_000;
 
 // =============================================================================
-// Phase 1: 微压缩分级策略常量（借鉴 jcode + MiMo-Code）
+// Phase 1: 微压缩分级策略常量
 // =============================================================================
 /// 短输出（<2KB）：完全跳过微压缩，保留原样
 const MICROCOMPACT_SKIP_THRESHOLD: usize = 2_000;
 /// 软裁剪阈值（2KB-12KB）：保留头尾各 1536 字符，中间截断
-/// 借鉴 MiMo-Code SOFT_TRIM_KEEP_HEAD / SOFT_TRIM_KEEP_TAIL
+
 const MICROCOMPACT_SOFT_HEAD: usize = 1_536;
 const MICROCOMPACT_SOFT_TAIL: usize = 1_536;
-/// 硬截断上限（>12KB）：保留 `max/2` 头 + `max/4` 尾，借鉴 jcode emergency_truncated_tool_result
+/// 硬截断上限（>12KB）：保留 `max/2` 头 + `max/4` 尾
 const MICROCOMPACT_HARD_MAX: usize = 12_000;
 
 /// 第 1 层工具结果预算截断标记（v1.0.402：同时作为「已截断、字节冻结」的不动点标识）。
@@ -204,7 +204,7 @@ const BUDGET_TRUNCATED_MARKER: &str = "[工具输出已截断: ";
 
 /// 并行子代理批次聚合结果的结构化标记（v1.0.425）。
 ///
-/// 既是 `agent.rs` 生成聚合输出的固定前缀，也是 `context.rs` 保护名单的识别依据，
+/// 既是 `agent/` 生成聚合输出的固定前缀，也是 `context/` 保护名单的识别依据，
 /// 两处共用同一常量以避免"生成端改了名字、保护端还认旧标记"的静默失效
 /// （与 v1.0.412 记下的「HISTORY_GIT_MARKER 双份定义漂移」同类教训一致）。
 pub const SUBAGENT_BATCH_MARKER: &str = "[SUBAGENT_BATCH]";
@@ -247,9 +247,7 @@ const COLLAPSED_SUMMARY_MARKER: &str = "[历史消息摘要: ";
 fn budget_truncation_marker_room(original_len: usize, max_result_bytes: usize) -> usize {
     format!(
         "\n\n{}原始 {} 字节, 显示 {} 字节]",
-        BUDGET_TRUNCATED_MARKER,
-        original_len,
-        max_result_bytes
+        BUDGET_TRUNCATED_MARKER, original_len, max_result_bytes
     )
     .len()
 }
@@ -259,7 +257,7 @@ fn budget_truncation_marker_room(original_len: usize, max_result_bytes: usize) -
 // =============================================================================
 /// PRUNE_PROTECTED_TOOLS：工具结果永不被 prune 的工具名
 ///
-/// 借鉴 MiMo-Code prune.ts PRUNE_PROTECTED_TOOLS：
+
 /// 某些工具结果对后续交互至关重要，即使在压力最高时也不能裁剪。
 /// v1.0.388：列表只保留当前注册表中真实存在的工具（此前塞满了已删除的
 /// codegraph_* / file_index / dir_list / search_in_file 等死名，导致保护
@@ -293,7 +291,7 @@ pub fn critical_threshold_tokens(total_capacity: usize) -> usize {
 
 /// 从字符数快速估算 token 数（兜底估算，非精确）
 ///
-/// 借鉴 jcode `approx_tokens_from_chars`：`chars / CHARS_PER_TOKEN`。
+/// `chars / CHARS_PER_TOKEN`。
 pub fn approx_tokens_from_chars(chars: usize) -> usize {
     chars / CHARS_PER_TOKEN
 }
@@ -354,7 +352,7 @@ pub struct ContextManager {
     /// 自动压缩阈值（0.0-1.0，默认 0.92）
     auto_compact_threshold: f64,
 
-    /// 分层摘要树：turn 层摘要列表（借鉴 MiMo-Code 多层级上下文压缩）
+    /// 分层摘要树：turn 层摘要列表（多层级上下文压缩）
     ///
     /// 每次压缩生成一个 turn-level summary，存入此列表。
     /// 当列表达到 `session_summary_threshold` 时，合并为 session-level summary。
@@ -382,7 +380,7 @@ pub struct ContextManager {
     /// 输出与任务无关的总结（用户报告的"压缩后立即结束任务"）。
     task_goal: Option<String>,
 
-    /// 预生成轮次摘要存储（借鉴 Reasonix 惰性增量折叠 + 积极预生成混合方案）
+    /// 预生成轮次摘要存储（惰性增量折叠 + 积极预生成混合方案）
     ///
     /// 任务轮完成后在后台生成缓存对齐的轮次摘要存入此处备用（不注入消息流）；
     /// 压缩触发时优先拼装「预生成摘要 + verbatim tail」，常见情况下无需
@@ -407,7 +405,7 @@ pub struct CompactionResult {
 
 /// 4 层压缩管线的执行结果
 ///
-/// 对标 Claude Code 的 compaction pipeline，记录每层压缩的效果。
+/// 对标 compaction pipeline，记录每层压缩的效果。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PipelineCompactionResult {
     /// 第 1 层：工具结果截断节省的字符数
@@ -432,7 +430,7 @@ pub struct CeilingEnforceReport {
 }
 
 // =============================================================================
-// 预生成轮次摘要（借鉴 Reasonix 惰性增量折叠 + 积极预生成的混合方案）
+// 预生成轮次摘要（惰性增量折叠 + 积极预生成的混合方案）
 // =============================================================================
 
 /// 预生成的轮次摘要
@@ -809,7 +807,10 @@ impl ContextManager {
     ///
     /// 注意：此方法为粗略估算，仅计入消息文本内容，
     /// 不含 system prompt / tools 定义等固定开销（这些会在下次构建 prompt 时重新累加）。
-    pub fn rebuild_usage_from_messages(&mut self, messages: &[sinocode_models::types::ChatMessage]) {
+    pub fn rebuild_usage_from_messages(
+        &mut self,
+        messages: &[sinocode_models::types::ChatMessage],
+    ) {
         // 先重置 used，再累加每条消息的估算值
         self.builder.budget.used = 0;
         for msg in messages {
@@ -940,9 +941,9 @@ impl ContextManager {
             }
             let text = m.content.as_text();
             if text.chars().count() > 1_500 {
-                m.content = sinocode_models::types::MessageContent::text(Self::cap_serialized_text(
-                    &text, 1_500,
-                ));
+                m.content = sinocode_models::types::MessageContent::text(
+                    Self::cap_serialized_text(&text, 1_500),
+                );
                 report.truncated_messages += 1;
             }
         }
@@ -1069,7 +1070,7 @@ impl ContextManager {
     /// 2. 压缩层：中间的对话历史压缩为结构化摘要
     /// 3. 丢弃层：工具调用细节（保留结果摘要）
     ///
-    /// 摘要格式（XML 结构化标签，借鉴 pi-app 的确定性结构化格式）：
+    /// 摘要格式（XML 结构化标签，确定性结构化格式）：
     /// ```text
     /// <compaction count="{n}">
     ///   <actions>
@@ -1155,7 +1156,7 @@ impl ContextManager {
         self.compacted_summary = Some(summary.clone());
 
         // 多层级压缩：将 turn 摘要加入分层树
-        // 借鉴 MiMo-Code hierarchical summarization：每 N 次压缩后合并为 session 摘要
+        // 每 N 次压缩后合并为 session 摘要
         self.summary_hierarchy.push(summary.clone());
         if self.summary_hierarchy.len() >= self.session_summary_threshold {
             self.promote_to_session_summary();
@@ -1189,7 +1190,7 @@ impl ContextManager {
         // 追加最近的消息
         result.extend(recent.iter().cloned());
 
-        // 记录结构化压缩事件（借鉴 jcode CompactionEvent）
+        // 记录结构化压缩事件
         let event = CompactionEvent {
             trigger: CompactionTrigger::Auto,
             pre_tokens: None,
@@ -1225,7 +1226,7 @@ impl ContextManager {
 
     /// 将 turn 层摘要合并为 session 层摘要（多层级压缩核心方法）
     ///
-    /// 借鉴 MiMo-Code hierarchical summarization：
+    
     /// 当 turn 层摘要累积到阈值时，合并为更高层的 session 摘要，
     /// 保留高层语义骨架，防止多次压缩后关键信息丢失。
     fn promote_to_session_summary(&mut self) {
@@ -1290,7 +1291,7 @@ impl ContextManager {
         let mut narratives: Vec<String> = Vec::new(); // 未命中动词但重要的中文叙述碎片
         let mut tool_summaries: Vec<String> = Vec::new(); // 工具调用摘要
         let mut user_intents: Vec<String> = Vec::new(); // 用户意图
-        let mut read_files: Vec<String> = Vec::new(); // 读取的文件（借鉴 pi-app 的 file tracking）
+        let mut read_files: Vec<String> = Vec::new(); // 读取的文件（file tracking）
         let mut modified_files: Vec<String> = Vec::new(); // 修改的文件
 
         for msg in messages {
@@ -1302,7 +1303,7 @@ impl ContextManager {
                     decisions.extend(extracted.decisions);
                     narratives.extend(extracted.narratives);
 
-                    // 跟踪文件操作（借鉴 pi-app compaction file tracking）
+                    // 跟踪文件操作
                     if let Some(ref tool_calls) = msg.tool_calls {
                         for tc in tool_calls {
                             let name = &tc.function.name;
@@ -1412,7 +1413,7 @@ impl ContextManager {
             }
         }
 
-        // 构建结构化摘要文本（XML 格式 — 借鉴 pi-app 的确定性结构化格式，提升 prefix cache 命中率）
+        // 构建结构化摘要文本（XML 格式 — 确定性结构化格式，提升 prefix cache 命中率）
         let mut parts = Vec::new();
         parts.push(format!("<compaction count=\"{}\">", self.compaction_count));
 
@@ -1457,7 +1458,7 @@ impl ContextManager {
             parts.push("  </context>".to_string());
         }
 
-        // 结构化文件引用（借鉴 pi-app 的 <read-files>/<modified-files> 格式）
+        // 结构化文件引用（<read-files>/<modified-files> 格式）
         if !read_files.is_empty() {
             parts.push("  <read-files>".to_string());
             for f in &read_files {
@@ -1640,7 +1641,7 @@ impl ContextManager {
 
     /// 4 层上下文压缩管线
     ///
-    /// 对标 Claude Code 的 compaction pipeline，按顺序执行 4 层压缩：
+    /// 对标 compaction pipeline，按顺序执行 4 层压缩：
     /// 1. apply_tool_result_budget - 限制每条工具结果的大小
     /// 2. snip_compact_if_needed  - 移除过时的中间历史消息
     /// 3. microcompact_messages   - 压缩冗长的工具输出
@@ -1777,7 +1778,7 @@ impl ContextManager {
             let content_tokens = TokenCounter::count_tokens(&msg.content.as_text());
             total += content_tokens;
 
-            // 1b. Image blocks 固定 token 成本（借鉴 jcode IMAGE_TOKEN_COST + MiMo media 检测）
+            // 1b. Image blocks 固定 token 成本（检测）
             // MessageContent::Blocks 里的 Image 不进 as_text()，需要单独计入
             // 如果忽略这里，多模态场景下图片 token 会被 100% 低估 → 压缩触发过晚
             if let MessageContent::Blocks(blocks) = &msg.content {
@@ -1829,7 +1830,7 @@ impl ContextManager {
 
     /// 第 1 层压缩：限制每条工具结果的大小
     ///
-    /// 对标 Claude Code 的 applyToolResultBudget (query.ts:379)
+    /// 对标 applyToolResultBudget (query.ts:379)
     ///
     /// 当工具返回大量输出时（如搜索结果、文件内容），直接发送给模型会浪费 Token。
     /// 此方法将每条工具结果截断到预算内，并标注截断信息。
@@ -1877,7 +1878,7 @@ impl ContextManager {
         // 尾部【汇总】也是 4 成功，主体却只剩 explore-1，形成自相矛盾的输出。
         // 根因是本名单覆盖了全部"结构化单次输出"工具，唯独漏了"结构化聚合输出"，
         // 使子代理的高成本产出被当作普通命令输出按字节裁剪，投入产出严重倒挂。
-        // 聚合结果本身已由 agent.rs 的 SUBAGENT_OUTPUT_MAX_CHARS 做分任务截断，
+        // 聚合结果本身已由 agent/ 的 SUBAGENT_OUTPUT_MAX_CHARS 做分任务截断，
         // 上层只需按真实预算（max_tool_result_chars = 30K~80K）兜底，无需在此压缩。
         SUBAGENT_BATCH_MARKER,
     ];
@@ -2081,7 +2082,7 @@ impl ContextManager {
 
     /// 第 2 层压缩：移除过时的中间历史消息
     ///
-    /// 对标 Claude Code 的 snipCompactIfNeeded (query.ts:403)
+    /// 对标 snipCompactIfNeeded (query.ts:403)
     ///
     /// 策略：
     /// - 始终保留系统消息
@@ -2089,7 +2090,7 @@ impl ContextManager {
     /// - 中间消息：保留用户消息的摘要，移除冗长的工具结果
     /// - 根据上下文压力等级返回对应的截断预算
     ///
-    /// 借鉴 MiMo-Code overflow.ts 的 4 级 pressureLevel 策略：
+    /// 4 级 pressureLevel 策略：
     /// - pressure 0（<50%）：空闲，完全不裁剪历史消息
     /// - pressure 1（50-70%）：轻度，只裁剪明显冗余的历史消息
     /// - pressure 2（70-85%）：中度，积极裁剪 user/assistant/tool 历史
@@ -2107,7 +2108,7 @@ impl ContextManager {
 
     /// 根据当前上下文使用率计算压力等级
     ///
-    /// 借鉴 MiMo-Code overflow.ts contextPressureLevel：
+    
     /// - ratio < 0.50 → 0（空闲，不触发任何裁剪）
     /// - ratio < 0.70 → 1（轻度）
     /// - ratio < 0.85 → 2（中度）
@@ -2194,7 +2195,7 @@ impl ContextManager {
             return false;
         }
 
-        // pressure ≥ 2（≥ 70% 使用率）：strip reasoning_content（借鉴 MiMo stripNonEssential）
+        // pressure ≥ 2（≥ 70% 使用率）：strip reasoning_content
         // reasoning/thinking blocks 是模型的内部思考过程，对后续任务几乎无信息价值，
         // 但可能占用数万 token。在中等以上压力下主动清理，能显著释放上下文空间。
         // 这里直接对 messages 原地处理（还没 drain 分离），确保后面的 as_text() 不会带上它们。
@@ -2212,7 +2213,7 @@ impl ContextManager {
             }
         }
 
-        // 根据压力等级获取截断预算（借鉴 MiMo-Code prune.ts 压力分级裁剪）
+        // 根据压力等级获取截断预算（压力分级裁剪）
         // 用户消息永不截断，这里只返回 assistant / tool 的截断上限
         let (_user_limit, assistant_limit, tool_limit) = Self::pressure_trim_budget(pressure);
 
@@ -2278,7 +2279,7 @@ impl ContextManager {
             }
         }
 
-        // 构建 tool_call_id → tool_name 映射表（借鉴 MiMo PRUNE_PROTECTED_TOOLS）
+        // 构建 tool_call_id → tool_name 映射表
         // 让 tool 消息的 prune 能识别其来源工具，保护关键工具结果
         // R13-001 修复：原实现在下方 messages.drain(..) 之后从空的 messages 构建映射表，
         // 导致映射表恒为空，PRUNE_PROTECTED_TOOLS 保护在此处永不生效（关键工具结果被无差别截断）。
@@ -2301,7 +2302,7 @@ impl ContextManager {
         }
 
         // PRUNE_MINIMUM_SAVED_CHARS：剪枝收益阈值检查
-        // 借鉴 MiMo PRUNE_MINIMUM 思想：如果 middle 区域本身为空，
+        // 思想：如果 middle 区域本身为空
         // 没有可裁剪的中间内容，直接返回 false 跳过本轮压缩。
         // 实际字符收益判断较难提前准确估算（压缩规则复杂），
         // 保守起见只做空检查，让后面的压缩逻辑自行决定裁剪强度。
@@ -2428,8 +2429,7 @@ impl ContextManager {
                     }
                 }
                 "tool" => {
-
-                    // PRUNE_PROTECTED_TOOLS：关键工具结果永不裁剪（借鉴 MiMo prune.ts）
+                    // PRUNE_PROTECTED_TOOLS：关键工具结果永不裁剪
                     if let Some(tc_id) = &msg.tool_call_id {
                         if let Some(tool_name) = tool_call_name_map.get(tc_id) {
                             if PRUNE_PROTECTED_TOOLS.contains(&tool_name.as_str()) {
@@ -2745,7 +2745,7 @@ impl ContextManager {
 
     /// 第 3 层压缩：微压缩冗长的工具输出
     ///
-    /// 对标 Claude Code 的 microcompactMessages (query.ts:414)
+    /// 对标 microcompactMessages (query.ts:414)
     ///
     /// 与第 1 层的区别：
     /// - 第 1 层是硬截断，简单粗暴
@@ -3119,7 +3119,7 @@ impl ContextManager {
 
     /// 使用 LLM 生成压缩摘要
     ///
-    /// 参考 Claude Code 的上下文压缩：使用 LLM 摘要替代关键词匹配，
+    /// 参考 上下文压缩：使用 LLM 摘要替代关键词匹配
     /// 保留更多语义信息。如果模型不可用则降级到关键词压缩。
     ///
     /// # 返回
@@ -3181,8 +3181,9 @@ impl ContextManager {
         // v1.0.414 S4：文件清单（对标 Pi compaction file-operations）。
         // 从待压缩消息程序化提取本轮 read_file / write_file / edit_file 路径，
         // 与旧摘要内嵌清单合并，实现跨压缩累积；清单不交给模型生成。
-        let mut file_manifest =
-            crate::file_manifest::FileManifest::parse_embedded(previous_summary.as_deref().unwrap_or(""));
+        let mut file_manifest = crate::file_manifest::FileManifest::parse_embedded(
+            previous_summary.as_deref().unwrap_or(""),
+        );
         file_manifest.merge(crate::file_manifest::extract_from_messages(&to_summarize));
 
         debug!(
@@ -3282,8 +3283,8 @@ impl ContextManager {
         // 段（权威清单由程序追加），再为清单预留字符预算后做硬上限截断。
         let raw_summary = assistant_msg.content.as_text().trim().to_string();
         let manifest_suffix = file_manifest.render();
-        let body_budget = COMPACTION_SUMMARY_MAX_CHARS
-            .saturating_sub(manifest_suffix.chars().count() + 2);
+        let body_budget =
+            COMPACTION_SUMMARY_MAX_CHARS.saturating_sub(manifest_suffix.chars().count() + 2);
         let mut summary_text = Self::cap_summary_text(
             crate::file_manifest::FileManifest::strip_embedded(&raw_summary),
             body_budget,
@@ -3733,7 +3734,7 @@ OUTPUT BUDGET (hard requirement):
             .collect();
 
         // =================================================================
-        // 尾部保留按 token 预算（P1-1：窗口 16%，借鉴 Reasonix
+        // 尾部保留按 token 预算（P1-1：窗口 16%
         // recentTailBudgetRatio / pi keepRecentTokens / MiMo TAIL_BUDGET）
         //
         // 旧实现按固定条数（keep_recent_count=20）：重工具轮次会话中 20 条
@@ -3795,7 +3796,7 @@ OUTPUT BUDGET (hard requirement):
 
         // 保留段旧工具结果收缩：更早的大型工具结果替换为省略占位
         // v1.0.394：8000→3000 字符；文案不再鼓励模型立即重新调用工具
-        // （今晚会话 registry.rs 被反复重读 6 次，正是旧文案诱导的重读空转）。
+        // （今晚会话 registry/ 被反复重读 6 次，正是旧文案诱导的重读空转）。
         const TAIL_TOOL_RESULT_SHRINK_CHARS: usize = 3_000;
         for (idx, msg) in recent.iter_mut().enumerate() {
             if msg.role != "tool" {
@@ -3952,4 +3953,3 @@ OUTPUT BUDGET (hard requirement):
         );
     }
 }
-

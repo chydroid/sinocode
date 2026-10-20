@@ -4,7 +4,7 @@
 //! 1. `path="./"` 的集合类条目（anthropic-skills 全部条目、anthropic-official 部分条目）
 //!    会把整仓复制进 `~/.sinocode/skills/<条目名>/`，根目录无 SKILL.md → 加载器不认 →
 //!    「绿色安装成功提示 + 已安装列表永远看不到」的幽灵安装（用户 2026-10-12 19:4x 实测）。
-//! 2. Claude Code 插件包格式的 `agents/*.md` 从不被加载（只扫 `subagents/*.json|yaml`），
+//! 2. Claude Code 插件包格式的 `agents/*.md` 从不被加载（只扫 `subagents/*.json|yaml`）
 //!    导致 agent 类插件包（如 code-simplifier）装了也看不见。
 //!
 //! 注意：测试写入真实用户目录（~/.sinocode/skills、~/.sinocode/plugins），
@@ -94,7 +94,9 @@ async fn market_install_valid_skill_is_visible() {
     assert!(installed.path.join("SKILL.md").exists());
 
     assert!(
-        loaded_skill_names().await.contains(&"reg-valid-skill".to_string()),
+        loaded_skill_names()
+            .await
+            .contains(&"reg-valid-skill".to_string()),
         "新装技能应出现在已安装列表数据源中"
     );
     std::fs::remove_dir_all(&installed.path).ok();
@@ -149,7 +151,9 @@ async fn market_install_collection_single_skill_auto() {
         .await
         .expect("唯一技能的集合仓库应自动安装");
     assert!(installed.path.join("SKILL.md").exists());
-    assert!(loaded_skill_names().await.contains(&"reg-only-one".to_string()));
+    assert!(loaded_skill_names()
+        .await
+        .contains(&"reg-only-one".to_string()));
     std::fs::remove_dir_all(&installed.path).ok();
 }
 
@@ -172,11 +176,18 @@ async fn market_install_multi_skill_mismatch_errors_without_phantom() {
         .await
         .expect_err("多技能且条目名不匹配必须报错");
     let msg = err.to_string();
-    assert!(msg.contains("reg-one") && msg.contains("reg-two"), "报错应列出候选: {msg}");
+    assert!(
+        msg.contains("reg-one") && msg.contains("reg-two"),
+        "报错应列出候选: {msg}"
+    );
     // 不留下幽灵安装目录
     let home = dirs::home_dir().unwrap();
     assert!(
-        !home.join(".sinocode").join("skills").join("reg-nonexistent").exists(),
+        !home
+            .join(".sinocode")
+            .join("skills")
+            .join("reg-nonexistent")
+            .exists(),
         "不得制造幽灵安装目录"
     );
 }
@@ -193,7 +204,15 @@ async fn market_install_git_type_collection_entry() {
     for args in [
         vec!["init"],
         vec!["add", "-A"],
-        vec!["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "init"],
+        vec![
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-m",
+            "init",
+        ],
     ] {
         let out = Command::new("git")
             .args(&args)
@@ -225,7 +244,9 @@ async fn market_install_git_type_collection_entry() {
         .expect("git 市场集合条目应安装对应子目录");
     assert!(installed.path.join("SKILL.md").exists());
     assert!(!installed.path.join("README.md").exists());
-    assert!(loaded_skill_names().await.contains(&"reg-git-beta".to_string()));
+    assert!(loaded_skill_names()
+        .await
+        .contains(&"reg-git-beta".to_string()));
     std::fs::remove_dir_all(&installed.path).ok();
 }
 
@@ -257,7 +278,10 @@ async fn plugin_package_markdown_agents_are_visible() {
         )
         .await
         .expect("插件包安装应成功");
-    assert_eq!(installed.kind, sinocode_plugins::marketplace::InstalledKind::Plugin);
+    assert_eq!(
+        installed.kind,
+        sinocode_plugins::marketplace::InstalledKind::Plugin
+    );
 
     let names = loaded_subagent_names().await;
     assert!(

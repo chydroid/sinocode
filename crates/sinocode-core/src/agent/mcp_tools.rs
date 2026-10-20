@@ -5,7 +5,6 @@
 use super::*;
 
 impl AgentLoop {
-
     /// 设置 MCP 客户端列表
     ///
     /// 设置后，Agent Loop 可以调用 MCP 服务器提供的工具。
@@ -90,7 +89,7 @@ impl AgentLoop {
         }
     }
 
-    /// 获取当前可用的工具定义列表（借鉴 jcode `tool_definitions`）
+    /// 获取当前可用的工具定义列表
     ///
     /// **核心机制**：首次推理后将工具列表冻结为 `locked_tools` 快照，
     /// 后续 turn 一律返回此快照，避免 MCP 工具异步注册或 watchdog 重连
@@ -150,7 +149,7 @@ impl AgentLoop {
                 // 注意：不调用 unlock_tools()，因为它会重新 arm guard
                 self.mcp_late_register_resolved = true;
                 self.locked_tools = None;
-                // 借鉴 jcode：工具列表变化导致 prompt cache 必然失效，重置追踪器
+                // 工具列表变化导致 prompt cache 必然失效，重置追踪器
                 self.cache_tracker.reset();
                 // fallthrough 到下方的重建逻辑
             } else {
@@ -239,7 +238,7 @@ impl AgentLoop {
 
     /// 检测 registry 中是否有 locked 快照里没有的 mcp__ 工具
     ///
-    /// 借鉴 jcode `registry_has_new_mcp_tools`：仅检测 MCP 工具
+    /// 仅检测 MCP 工具
     /// （其他工具的异步变化不触发重建）。
     pub(super) async fn registry_has_new_mcp_tools(&self, locked: &[ToolDefinition]) -> bool {
         let registry_names: HashSet<String> = self
@@ -257,13 +256,13 @@ impl AgentLoop {
 
     /// 解锁工具快照，下次推理时重建
     ///
-    /// 借鉴 jcode `unlock_tools`：清空 locked_tools 并重新 arm
+    /// 清空 locked_tools 并重新 arm
     /// mcp_late_register_resolved guard，以便显式 reload 后能再次检查。
     pub fn unlock_tools(&mut self) {
         if self.locked_tools.is_some() {
             info!("工具列表已解锁 — 下次请求将拾取当前工具");
             self.locked_tools = None;
-            // 借鉴 jcode：工具列表变化导致 prompt cache 必然失效，重置追踪器
+            // 工具列表变化导致 prompt cache 必然失效，重置追踪器
             self.cache_tracker.reset();
         }
         // 重新 arm 一次性 guard，允许下次快照检查 MCP 后台注册
@@ -272,7 +271,7 @@ impl AgentLoop {
 
     /// 当工具执行可能改变了 registry 时解锁（如 mcp connect/disconnect/reload）
     ///
-    /// 借鉴 jcode `unlock_tools_if_needed`：仅当 LLM 调用名为 `mcp`
+    /// 仅当 LLM 调用名为 `mcp`
     /// 的管理工具时才触发解锁。
     pub fn unlock_tools_if_needed(&mut self, tool_name: &str) {
         if tool_name == "mcp" {
@@ -287,7 +286,9 @@ impl AgentLoop {
     /// （延迟池与 MCP 目录在构造期可能还没被 register_memory_tools /
     /// refresh_mcp_tools 填充）。三段字节均与「展开/装载状态」无关，
     /// 不破坏前缀缓存。
-    pub(super) fn compose_tools_prompt_section(executor: &sinocode_tools::executor::ToolExecutor) -> String {
+    pub(super) fn compose_tools_prompt_section(
+        executor: &sinocode_tools::executor::ToolExecutor,
+    ) -> String {
         let mut tools_section = executor.registry().system_prompt_section();
         let deferred_section = executor.registry().deferred_tools_section();
         if !deferred_section.is_empty() {
@@ -354,11 +355,7 @@ impl AgentLoop {
         let registry_tools = self.executor.registry().visible_to_llm();
         let mut added: Vec<String> = Vec::new();
         for tool in registry_tools {
-            if !self
-                .tools
-                .iter()
-                .any(|t| t.function.name == tool.name)
-            {
+            if !self.tools.iter().any(|t| t.function.name == tool.name) {
                 self.tools.push(crate::convert::tool_to_definition(&tool));
                 added.push(tool.name);
             }
@@ -441,7 +438,7 @@ impl AgentLoop {
 
         // 从 MCP 客户端获取工具，同时注册到 ToolRegistry
         if let Some(ref mcp_clients) = self.mcp_clients {
-            // 借鉴 jcode `mcp_schema_cache`：加载磁盘缓存，用于服务器不可用时的回退
+            // 加载磁盘缓存，用于服务器不可用时的回退
             let mut schema_cache = sinocode_tools::McpSchemaCache::load();
             let mut cache_dirty = false;
 
@@ -624,7 +621,7 @@ impl AgentLoop {
             );
         }
 
-        // 借鉴 jcode `locked_tools`：MCP 工具列表变化后解锁快照，
+        // MCP 工具列表变化后解锁快照
         // 让下次推理重建工具列表（这通常发生在初始化阶段或显式 reload）
         if self.locked_tools.is_some() {
             debug!("refresh_mcp_tools 后解锁工具快照（工具列表已变化）");

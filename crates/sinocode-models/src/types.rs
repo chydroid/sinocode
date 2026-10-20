@@ -214,7 +214,7 @@ impl<'de> Deserialize<'de> for MessageContent {
 
 /// 扩展思考配置
 ///
-/// 参考 Claude Code 的 Extended Thinking 设计，允许模型在复杂问题上
+/// 参考 Extended Thinking 设计，允许模型在复杂问题上
 /// 有更多"思考时间"，思考过程对用户可见。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtendedThinkingConfig {
@@ -227,7 +227,7 @@ pub struct ExtendedThinkingConfig {
     pub effort_level: EffortLevel,
 }
 
-/// 思考级别（参考 Claude Code 的 effort level）
+/// 思考级别（参考 effort level）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum EffortLevel {
@@ -973,7 +973,7 @@ impl<'de> Deserialize<'de> for ToolCallDelta {
 
 /// 工具定义（符合 OpenAI Function Calling 格式）
 ///
-/// 兼容 Claude Code 的 Tool 格式和 MCP 协议的 Tool 定义。
+/// 兼容 Tool 格式和 MCP 协议的 Tool 定义。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolDefinition {
     /// 工具类型（通常为 "function"）
@@ -1353,7 +1353,7 @@ mod tests {
             r#"{"choices":[{"delta":{"content":null,"reasoning_content":null,"tool_calls":[{"index":0,"id":"","type":"function","function":{"name":"","arguments":"\"path\": \".\"}"}}]},"finish_reason":null,"index":0,"logprobs":null}],"object":"chat.completion.chunk","usage":null,"model":"DeepSeek-V4-Flash","id":"chatcmpl-ce9b9920"}"#,
         ];
 
-        // 复刻 agent.rs 的非空保护累积逻辑（entry 按 index 复用同一 ToolCall）
+        // 复刻 agent/ 的非空保护累积逻辑（entry 按 index 复用同一 ToolCall）
         let mut tc = ToolCall {
             id: String::new(),
             call_type: "function".to_string(),

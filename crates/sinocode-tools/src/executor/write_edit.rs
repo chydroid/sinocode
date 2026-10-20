@@ -296,7 +296,7 @@ pub(super) async fn execute_edit_file(
     Ok(ToolExecutionResult::success("edit_file", summary))
 }
 
-/// 生成编辑前后内容的紧凑 diff（带行号，借鉴 jcode edit 的 generate_diff）。
+/// 生成编辑前后内容的紧凑 diff（带行号，generate_diff）。
 ///
 /// 用 `similar::text::TextDiff` 做按内容对齐的行级 diff（而非按行号错位对比）：
 /// 旧逻辑用 `old_lines[i] vs new_lines[i]` 逐行号比较，一旦编辑导致行数变化
@@ -307,7 +307,11 @@ pub(super) async fn execute_edit_file(
 /// 输出格式：每段用 `@@ <旧行起>-<旧行止> <新行起>-<新行止> @@` 标位置，
 /// 段内 `- ` 删除行（带旧行号）/ `+ ` 新增行（带新行号），最多显示 max_changes
 /// 个变化行，超出截断。
-pub(super) fn generate_edit_diff(old_content: &str, new_content: &str, max_changes: usize) -> String {
+pub(super) fn generate_edit_diff(
+    old_content: &str,
+    new_content: &str,
+    max_changes: usize,
+) -> String {
     let diff = similar::TextDiff::from_lines(old_content, new_content);
 
     let mut output = String::new();
@@ -371,7 +375,7 @@ pub(super) fn generate_edit_diff(old_content: &str, new_content: &str, max_chang
     }
 }
 
-/// 将字节位置转换为 1-based 行号（借鉴 jcode edit 的 find_line_number）
+/// 将字节位置转换为 1-based 行号（find_line_number）
 pub(super) fn byte_pos_to_line(content: &str, pos: usize) -> usize {
     let pos = pos.min(content.len());
     if pos >= content.len() {
@@ -408,7 +412,7 @@ pub(super) fn first_diff_pos(old: &str, new: &str) -> Option<usize> {
     }
 }
 
-/// 提取编辑位置附近的上下文行（借鉴 jcode edit 的 extract_context），
+/// 提取编辑位置附近的上下文行（extract_context）
 /// 帮助模型确认编辑结果并基于最新内容进行连续编辑。
 /// edit_start/edit_end 为 1-based 行号，padding 为前后额外行数。
 pub(super) fn extract_edit_context(
@@ -640,7 +644,6 @@ pub use crate::types::FingerprintKind;
 /// 一个已登记的文件指纹（随 `ToolContext` 一起，定义在 [`crate::types`]）
 pub use crate::types::FileFingerprint;
 
-
 /// 读取文件当前的元信息，格式与 [`FileFingerprint`] 的字段对应
 ///
 /// 【v1.0.429】mtime 早于 UNIX_EPOCH 时**不返回 None**。
@@ -753,7 +756,11 @@ pub(super) fn record_streaming_fingerprint(
 ///
 /// 故口径不同时**只信元信息**：`mtime + len` 变化即视为过期。
 /// 这对 >8MB 的文件是够的 —— 那类文件模型一次只改极小一部分。
-pub(super) fn is_file_content_stale(context: &ToolContext, path: &Path, current_content: &str) -> bool {
+pub(super) fn is_file_content_stale(
+    context: &ToolContext,
+    path: &Path,
+    current_content: &str,
+) -> bool {
     let key = fingerprint_key(path);
     let Ok(guard) = context.file_fingerprints.lock() else {
         return false;
@@ -881,7 +888,11 @@ pub(super) fn find_whole_line_spans(content: &str, old_str: &str) -> Vec<EditSpa
 
 /// 整行空白容忍命中后的替换文本：逐行套用命中块各行的原缩进（替换行多于
 /// 命中行时，多余行沿用最后一行缩进）；new_str 为空表示整块删除。
-pub(super) fn build_line_tolerant_replacement(content: &str, sp: &EditSpan, new_str: &str) -> String {
+pub(super) fn build_line_tolerant_replacement(
+    content: &str,
+    sp: &EditSpan,
+    new_str: &str,
+) -> String {
     if new_str.is_empty() {
         return String::new();
     }
@@ -1043,7 +1054,11 @@ pub(super) fn nearest_mismatch_hint(content: &str, old_str: &str) -> String {
     // 真实内容预览（最多 20 行，避免刷屏）
     let preview_len = n.min(20);
     for j in 0..preview_len {
-        out.push_str(&format!("  {}: {}\n", best_i + j + 1, file_lines[best_i + j]));
+        out.push_str(&format!(
+            "  {}: {}\n",
+            best_i + j + 1,
+            file_lines[best_i + j]
+        ));
     }
     if n > preview_len {
         out.push_str(&format!("  ...（还有 {} 行未展示）\n", n - preview_len));
@@ -1122,4 +1137,3 @@ pub(super) fn clamp_to_char_boundary(s: &str, pos: usize, prefer_start: bool) ->
     }
     p
 }
-

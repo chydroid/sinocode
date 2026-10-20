@@ -24,7 +24,6 @@ fn find_tag_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
 }
 
 impl AgentLoop {
-
     /// 检测模型输出是否包含任务完成信号
     ///
     /// 对标 MiMo-Code 的 stop conditions：当模型输出明确表示任务已完成时返回 true。
@@ -577,7 +576,7 @@ impl AgentLoop {
 
     /// 检测模型输出是否看起来像要执行任务但没有实际工具调用
     ///
-    /// 借鉴 MiMo-Code 的 autoContinueInvalidOutput 机制：
+    /// autoContinueInvalidOutput 机制：
     /// 当模型输出包含任务意图词（"让我"、"我需要"、"我将"等）
     /// 但没有实际工具调用时，返回 true，触发自动续写。
     ///
@@ -811,10 +810,11 @@ impl AgentLoop {
                 .expect("RE_BRACKET 模式为编译期常量，必须合法")
         });
         // 流中断截断留下的未闭合方括号块 `[tool_call: …`（无 `]`，吃到行尾）
-        static RE_BRACKET_OPEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"\[tool_call:[^\n]*")
-                .expect("RE_BRACKET_OPEN 模式为编译期常量，必须合法")
-        });
+        static RE_BRACKET_OPEN: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"\[tool_call:[^\n]*")
+                    .expect("RE_BRACKET_OPEN 模式为编译期常量，必须合法")
+            });
         // `<tool_call> … </tool_call>` 文本块
         static RE_BLOCK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"(?s)<tool_call>.*?</tool_call>")
@@ -847,7 +847,12 @@ impl AgentLoop {
         }
         out = RE_TAG_OPEN.replace_all(&out, "").to_string();
         // 残余的单独闭标签/不成对标签
-        for tag in ["</tool_call>", "</call_name>", "</arg_name>", "</arg_value>"] {
+        for tag in [
+            "</tool_call>",
+            "</call_name>",
+            "</arg_name>",
+            "</arg_value>",
+        ] {
             out = out.replace(tag, "");
         }
         // v1.0.480：残留的 DSML 特殊记号标签。实测原生 tool_calls 正常的轮次里也会漂出

@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 令牌桶限流器 (Token Bucket Rate Limiter)
 // =============================================================================
-// 借鉴 jcode `rate_limiter`：
+
 // - 进程级令牌桶限流，按 provider 维度限制请求速率
 // - 防止突发请求打爆 provider API（触发 429 或封禁）
 // - 支持突发容量（burst）和持续速率（rate）
@@ -145,7 +145,7 @@ pub fn configure(provider_key: &str, capacity: Option<u32>, refill_rate_per_sec:
     }
 }
 
-/// 尝试获取请求许可（借鉴 jcode `acquire`）
+/// 尝试获取请求许可
 ///
 /// # 参数
 /// - `provider_key`: provider 标识（如 "openai"、"anthropic"）

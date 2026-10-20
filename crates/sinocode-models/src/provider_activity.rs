@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Models - 跨 Provider 消费账本 (Provider Activity Ledger)
 // =============================================================================
-// 借鉴 jcode `provider_activity.rs`：
+
 // - 维护跨 provider、跨进程共享的消费账本
 // - 按日/月/全部三档统计 USD 消费
 // - 持久化到 ~/.sinocode/provider_activity.json，跨进程共享
@@ -114,7 +114,7 @@ fn acquire_ledger_lock() -> Option<FileLock> {
     FileLock::acquire(lock_path)
 }
 
-/// 单个 Provider 的消费统计（借鉴 jcode `ProviderSpend`）
+/// 单个 Provider 的消费统计
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ProviderSpend {
     /// 当日日期（"2026-07-24"）
@@ -129,7 +129,7 @@ pub struct ProviderSpend {
     pub all_time_usd: f64,
 }
 
-/// 单个 Provider 的活动记录（借鉴 jcode `ProviderActivityEntry`）
+/// 单个 Provider 的活动记录
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ProviderActivityEntry {
     /// 最后使用时间（Unix 秒）
@@ -138,7 +138,7 @@ pub struct ProviderActivityEntry {
     pub spend: Option<ProviderSpend>,
 }
 
-/// 消费账本快照（借鉴 jcode `ProviderActivityStore`）
+/// 消费账本快照
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ProviderActivityStore {
     /// provider_key -> 活动记录
@@ -176,7 +176,7 @@ fn month_string() -> String {
     chrono::Local::now().format("%Y-%m").to_string()
 }
 
-/// 确保账本已加载到内存（借鉴 jcode `with_fresh_store`）
+/// 确保账本已加载到内存
 fn ensure_loaded() {
     // CONC-BUG-005 修复：Mutex 中毒恢复
     let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
@@ -242,7 +242,7 @@ fn persist_to_disk(store: &ProviderActivityStore) {
     }
 }
 
-/// 日期变更时滚动消费桶（借鉴 jcode `roll_spend`）
+/// 日期变更时滚动消费桶
 ///
 /// 如果日期或月份已变更，重置对应的消费桶。
 fn roll_spend(spend: &mut ProviderSpend) {
@@ -259,7 +259,7 @@ fn roll_spend(spend: &mut ProviderSpend) {
     }
 }
 
-/// 记录一次 provider 使用（借鉴 jcode `record_use`）
+/// 记录一次 provider 使用
 ///
 /// 仅更新最后使用时间，不涉及消费。
 pub fn record_use(source_key: &str) {
@@ -281,7 +281,7 @@ pub fn record_use(source_key: &str) {
     persist_to_disk(&store_clone);
 }
 
-/// 记录一次消费（借鉴 jcode `record_spend`）
+/// 记录一次消费
 ///
 /// # 参数
 /// - `source_key`: provider 标识（如 "openai:gpt-4"、"anthropic:claude-3"）
@@ -346,7 +346,7 @@ pub fn record_spend(source_key: &str, usd: f64) {
     *store_guard = Some(store);
 }
 
-/// 获取单个 provider 的消费快照（借鉴 jcode `spend_snapshot`）
+/// 获取单个 provider 的消费快照
 pub fn spend_snapshot(source_key: &str) -> Option<ProviderSpend> {
     ensure_loaded();
     let store_guard = STORE.lock().unwrap_or_else(|e| e.into_inner());
@@ -362,7 +362,7 @@ pub fn spend_snapshot(source_key: &str) -> Option<ProviderSpend> {
         })
 }
 
-/// 获取所有 provider 的活动记录（借鉴 jcode `all_entries`）
+/// 获取所有 provider 的活动记录
 pub fn all_entries() -> HashMap<String, ProviderActivityEntry> {
     ensure_loaded();
     let store_guard = STORE.lock().unwrap_or_else(|e| e.into_inner());

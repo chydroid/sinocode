@@ -174,4 +174,3 @@ pub(crate) fn sanitize_inline(s: &str) -> String {
     out = out.replace("__", "");
     out
 }
-

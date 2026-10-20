@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Plugins - 市场系统（Marketplace）
 // =============================================================================
-// 借鉴 Claude Code 的插件市场机制：
+// 插件市场机制：
 // 1. 市场清单：兼容 .claude-plugin/marketplace.json 格式
 // 2. 市场源管理：添加/移除/更新 GitHub 仓库作为市场源
 // 3. 技能安装：从市场源 git clone 并安装到本地目录
@@ -88,7 +88,7 @@ async fn git_clone_with_timeout(
 
 /// 市场清单中的单个技能/插件条目
 ///
-/// 兼容 Claude Code 的 .claude-plugin/marketplace.json 中的条目格式。
+/// 兼容 .claude-plugin/marketplace.json 中的条目格式。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MarketplaceSkillEntry {
     /// 技能/插件名称（唯一标识）
@@ -128,7 +128,7 @@ fn default_entry_type() -> String {
 ///
 /// R17-DEEP-032: 支持两种清单格式：
 /// - 旧格式：顶层直接是 `skills: [ {name, description, path, ...} ]`
-/// - 新格式（Claude Code 现行）：顶层是 `plugins: [ {name, description, author,
+/// - 新格式（Claude Code 现行）：顶层是 `plugins: [ {name, description, author
 ///   category, source:{path,...}} ]`，每个成员通过 `source.path` 指向仓库内目录。
 ///
 /// 通过自定义 Deserialize 将两种格式统一归一化为 `skills` 列表。
@@ -218,7 +218,7 @@ impl<'de> Deserialize<'de> for MarketplaceManifest {
 
 /// 插件包清单（对应 .claude-plugin/plugin.json）
 ///
-/// 兼容 Claude Code 的插件包元数据格式。一个完整插件包至少包含
+/// 兼容 插件包元数据格式。一个完整插件包至少包含
 /// `.claude-plugin/plugin.json`，并可携带 commands/agents/skills/hooks/.mcp.json
 /// 等多种组件目录。
 #[derive(Debug, Clone, Serialize, Deserialize)]

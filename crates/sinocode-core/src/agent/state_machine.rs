@@ -5,7 +5,6 @@
 use super::*;
 
 impl AgentLoop {
-
     // =========================================================================
     // 状态转换核心方法
     // =========================================================================
@@ -26,7 +25,7 @@ impl AgentLoop {
 
         // 检查迭代次数限制
         //
-        // 借鉴 MiMo-Code 的 maxSteps 机制：达到最大迭代次数时不直接报错，
+        // maxSteps 机制：达到最大迭代次数时不直接报错
         // 而是给模型最后一次收尾机会（仅第一次触发时）。
         if self.state.iteration >= self.config.max_iterations && !self.state.state.is_terminal() {
             if !self.state.max_iterations_nudge_injected {

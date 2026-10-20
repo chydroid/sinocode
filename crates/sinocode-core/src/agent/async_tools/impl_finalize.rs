@@ -1,8 +1,7 @@
 use super::*;
 
 impl AgentLoop {
-
-        /// 工具调用完成后的统一后处理（串行与并发共用）——`step_execute` 的 Phase 3。
+    /// 工具调用完成后的统一后处理（串行与并发共用）——`step_execute` 的 Phase 3。
     ///
     /// v1.0.422：此前串行分支与并发分支各手工同步一份「工具执行完成后要做的事」，
     /// 同一类问题（E2 连续失败计数）历史上被并行侧漏修 **3 次**、E2 limit 检查 2 次、
@@ -151,7 +150,7 @@ impl AgentLoop {
                     })
                     .await;
 
-                // G7: 发布工具完成事件到 Event Bus（借鉴 jcode bus）
+                // G7: 发布工具完成事件到 Event Bus
                 // R9-BUG-003: 仅在 session_id 存在时发布。只在 Ok 分支发布——
                 // 工具抛异常 ≠ 工具完成，故 Err 分支不发布 completed。
                 if let Some(sid) = self.session_id.as_deref() {
@@ -351,7 +350,7 @@ impl AgentLoop {
                 }
 
                 // 编辑后钩子：自动 lint / 自动 test
-                // 借鉴 Aider：文件修改后自动检查代码质量，形成"编辑→检查→修复"闭环。
+                // 文件修改后自动检查代码质量，形成"编辑→检查→修复"闭环。
                 // 判定依据是工具名（is_file_edit_tool），与调度方式无关：文件编辑类工具
                 // 在注册表中全部 parallelizable(false)，故并发组不会命中本分支。
                 let result_content = if exec_result.success && self.is_file_edit_tool(tool_name) {
@@ -364,7 +363,7 @@ impl AgentLoop {
                 let result_content_before_cap = result_content.clone();
 
                 // guard_context_overflow：执行期对单条工具输出做预算控制
-                // （借鉴 jcode `guard_context_overflow`，防止单条 grep/cat 撑爆历史）
+                // （防止单条 grep/cat 撑爆历史）
                 let result_content = crate::context::guard_context_overflow(
                     tool_name,
                     &result_content,
@@ -372,7 +371,7 @@ impl AgentLoop {
                     self.context.budget().total_capacity,
                 );
                 // cap_tool_output_for_history：512KB 硬上限兜底
-                // （借鉴 jcode `cap_tool_output_for_history`，保护 prompt cache）
+                // （保护 prompt cache）
                 let result_content =
                     crate::context::cap_tool_output_for_history(tool_name, &result_content);
 
@@ -410,11 +409,11 @@ impl AgentLoop {
                 self.run_post_tool_use(tool_name, args, &result_content)
                     .await;
 
-                // G9: File Activity 追踪（借鉴 jcode file_touch_service）
+                // G9: File Activity 追踪
                 // 记录工具对文件的读写活动，用于会话级文件访问历史和热度统计
                 self.record_file_activity(tool_name, args, exec_result.success, &result_content);
 
-                // G14: 软中断注入（借鉴 jcode soft_interrupt）
+                // G14: 软中断注入
                 // 在工具执行后的安全点，检查是否有用户补充信息待注入。
                 // 统一走 inject_soft_interrupts：用户来源以 user 消息注入，
                 // 让模型在下一轮推理时作为新指令看到。
@@ -573,5 +572,4 @@ impl AgentLoop {
             ToolError::PermissionDenied(_) | ToolError::RequiresApproval(_)
         )
     }
-
 }

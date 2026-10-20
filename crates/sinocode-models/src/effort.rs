@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Models - Agent 努力级别（Velocity 模式）
 // =============================================================================
-// 对标 Claude Code 的 /fast、normal、/xhigh 和 Ultra Code 动态工作流模式。
+// 对标 /fast、normal、/xhigh 和 Ultra Code 动态工作流模式。
 // 努力级别控制 Agent 的深度和成本，影响模型选择、验证深度、子代理并发数等。
 // =============================================================================
 
@@ -9,25 +9,25 @@ use serde::{Deserialize, Serialize};
 
 /// Agent 努力级别 - 控制 Agent 的深度和成本
 ///
-/// 对标 Claude Code 的 effort levels：
+/// 对标 effort levels：
 /// - `/fast` (Fast): 2.5x faster, 3x cheaper，使用便宜模型，跳过详细验证
 /// - `normal` (Normal): 默认模式，标准模型和流程
 /// - `/xhigh` (High): 最强模型，全面验证
-/// - `Ultra`: Claude Code 的 Ultra Code 模式，动态工作流，最多 100 个子代理并行
+/// - `Ultra`: Ultra Code 模式，动态工作流，最多 100 个子代理并行
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum EffortLevel {
     /// 快速模式 - 使用便宜的模型、跳过详细验证
-    /// 对标 Claude Code 的 /fast (2.5x faster, 3x cheaper)
+    /// 对标 /fast (2.5x faster, 3x cheaper)
     Fast,
     /// 标准模式 - 默认
     #[default]
     Normal,
     /// 高级模式 - 使用最强模型、全面验证
-    /// 对标 Claude Code 的 /xhigh
+    /// 对标 /xhigh
     High,
     /// 超级模式 - 动态工作流、多子代理并行
-    /// 对标 Claude Code 的 Ultra Code
+    /// 对标 Ultra Code
     Ultra,
 }
 

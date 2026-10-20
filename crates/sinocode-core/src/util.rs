@@ -1,12 +1,12 @@
 // =============================================================================
 // SinoCode Core - 通用工具函数
 // =============================================================================
-// 借鉴 jcode 的 util 设计，提供跨模块复用的通用工具函数。
+// 提供跨模块复用的通用工具函数。
 // =============================================================================
 
 /// 格式化 anyhow 错误，保留完整的 cause chain。
 ///
-/// 借鉴 jcode `format_error_chain`：遍历 `anyhow::Error` 的 cause chain，
+/// 遍历 `anyhow::Error` 的 cause chain
 /// 去重并 trim 空串，最终以 `: ` 拼接。避免仅展示最外层 context 而丢失
 /// 上游可操作细节（如 HTTP status/body）。
 ///
@@ -50,7 +50,7 @@ pub fn format_error_chain(err: &anyhow::Error) -> String {
 
 /// 字符边界安全的字符串截断。
 ///
-/// 借鉴 jcode `truncate_str`：按字符（而非字节）截断，避免切到多字节字符
+/// 按字符（而非字节）截断，避免切到多字节字符
 /// 中间产生乱码。返回的字符串长度不超过 `max_chars` 个字符。
 pub fn truncate_str(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
@@ -61,7 +61,7 @@ pub fn truncate_str(s: &str, max_chars: usize) -> String {
 
 /// 为日志截断字符串，附带原始长度标记。
 ///
-/// 借鉴 jcode `truncate_for_log`：当字符串超出 `max_chars` 时，截断后追加
+/// 当字符串超出 `max_chars` 时，截断后追加
 /// `… [N chars total]` 标记原始长度，便于日志排查。字符边界安全。
 pub fn truncate_for_log(value: &str, max_chars: usize) -> String {
     if value.chars().count() <= max_chars {

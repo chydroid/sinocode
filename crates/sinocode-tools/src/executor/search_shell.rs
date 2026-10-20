@@ -146,16 +146,17 @@ pub(super) async fn execute_search_files(
                     &canonical_search_root,
                     &pattern_normalized,
                 )?;
-                engine_note = "\n[note] ripgrep unavailable, used built-in glob walker (no ignore filtering)".to_string();
+                engine_note =
+                    "\n[note] ripgrep unavailable, used built-in glob walker (no ignore filtering)"
+                        .to_string();
             }
         }
     } else {
-        matched_files = filename_glob_fallback(
-            &full_pattern,
-            &canonical_search_root,
-            &pattern_normalized,
-        )?;
-        engine_note = "\n[note] ripgrep unavailable, used built-in glob walker (no ignore filtering)".to_string();
+        matched_files =
+            filename_glob_fallback(&full_pattern, &canonical_search_root, &pattern_normalized)?;
+        engine_note =
+            "\n[note] ripgrep unavailable, used built-in glob walker (no ignore filtering)"
+                .to_string();
     }
 
     // v1.0.462：过滤器名被当作文件名 pattern 使用时，结果照给（首次调用成功），
@@ -1144,4 +1145,3 @@ pub(super) fn is_command_allowed(context: &ToolContext, command: &str) -> Result
     }
     Ok(())
 }
-

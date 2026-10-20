@@ -96,7 +96,7 @@ pub(crate) struct ReplSession {
     /// 但 run_single 循环从不读取此标志，导致中断信号被忽略。
     /// 现在在 spawn 前从 AgentLoop clone 一份令牌保存到这里，
     /// interrupt_agent 调用 token.cancel() 即可让 run_single 顶部
-    /// 的 is_cancelled() 检查生效（见 agent.rs run_single / run 循环顶部）。
+    /// 的 is_cancelled() 检查生效（见 agent/ run_single / run 循环顶部）。
     pub(crate) agent_cancel_token: Option<CancellationToken>,
 
     /// 自定义斜杠命令（从 .sinocode/commands/*.md 加载）
@@ -149,4 +149,3 @@ pub(crate) struct BatchTaskResult {
     /// 错误信息（失败时）
     pub(crate) error: String,
 }
-

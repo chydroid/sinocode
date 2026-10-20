@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 压缩安全 (Compaction Safety)
 // =============================================================================
-// 借鉴 jcode `crates/jcode-compaction-core/src/lib.rs::safe_compaction_cutoff`：
+
 // - 在截断对话历史时，确保保留段中不存在"悬空 ToolResult"
 //   （即 ToolResult 引用的 tool_use_id 对应的 ToolUse 已被截断掉）
 // - 悬空 ToolResult 会导致 OpenAI/Anthropic API 报错：

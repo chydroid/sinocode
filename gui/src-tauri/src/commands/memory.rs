@@ -77,7 +77,10 @@ pub(crate) async fn memory_add(
 
 /// 删除记忆条目
 #[tauri::command]
-pub(crate) async fn memory_delete(state: tauri::State<'_, Arc<AppState>>, id: String) -> Result<bool, String> {
+pub(crate) async fn memory_delete(
+    state: tauri::State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<bool, String> {
     let store = state.memory_store.read().await;
     store
         .delete(&id)
@@ -121,6 +124,7 @@ pub(crate) async fn mode_history(
 
 /// 列出所有可用的斜杠命令（供前端自动补全，含分类）
 #[tauri::command]
-pub(crate) async fn slash_commands_list() -> Result<Vec<sinocode_core::slash_commands::CommandInfo>, String> {
+pub(crate) async fn slash_commands_list(
+) -> Result<Vec<sinocode_core::slash_commands::CommandInfo>, String> {
     Ok(sinocode_core::slash_commands::list_commands_with_category())
 }

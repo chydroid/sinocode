@@ -14,9 +14,9 @@
 
 use crate::error::{CoreError, CoreResult};
 use chrono::{DateTime, Utc};
-use sinocode_models::types::ChatMessage;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sinocode_models::types::ChatMessage;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,7 +24,7 @@ use std::sync::Mutex;
 use tracing::{debug, info, warn};
 
 // =============================================================================
-// Cache 失效记录（借鉴 jcode `cache_invalidation`）
+// Cache 失效记录
 // =============================================================================
 // 记录 prompt cache 失效的原因和来源，用于诊断 cache miss。
 // 进程内全局 ring buffer，最近 N 条记录。
@@ -44,7 +44,7 @@ pub struct CacheInvalidationRecord {
 static INVALIDATION_LOG: Mutex<Vec<CacheInvalidationRecord>> = Mutex::new(Vec::new());
 const MAX_INVALIDATION_RECORDS: usize = 32;
 
-/// 记录一次 cache 失效（借鉴 jcode `cache_invalidation::record`）
+/// 记录一次 cache 失效
 pub fn record_cache_invalidation(source: &str, detail: &str) {
     let record = CacheInvalidationRecord {
         source: source.to_string(),
@@ -59,7 +59,7 @@ pub fn record_cache_invalidation(source: &str, detail: &str) {
     }
 }
 
-/// 查询指定时间之后的 cache 失效记录（借鉴 jcode `most_recent_since`）
+/// 查询指定时间之后的 cache 失效记录
 pub fn cache_invalidation_since(since: DateTime<Utc>) -> Vec<CacheInvalidationRecord> {
     if let Ok(log) = INVALIDATION_LOG.lock() {
         log.iter()
@@ -81,10 +81,10 @@ pub fn recent_cache_invalidations(count: usize) -> Vec<CacheInvalidationRecord> 
 }
 
 // =============================================================================
-// 全局命中率统计（借鉴 jcode `cache_metrics`）
+// 全局命中率统计
 // =============================================================================
 // 进程级原子计数器，跟踪所有 PromptCache 实例的 hit/miss 总数。
-// 借鉴 jcode 的设计：即使 PromptCache 被重建（如配置热重载），
+// 设计：即使 PromptCache 被重建（如配置热重载）
 // 全局计数器仍保留，便于诊断长期缓存效果。
 
 /// 全局命中次数
@@ -342,7 +342,7 @@ impl PromptCache {
             }
         }
 
-        // 借鉴 jcode `cache_invalidation::record`：记录 LRU 淘汰事件
+        // 记录 LRU 淘汰事件
         record_cache_invalidation(
             "lru_evict",
             &format!(
@@ -372,7 +372,7 @@ impl PromptCache {
             .await
             .map_err(|e| CoreError::ContextError(format!("写入缓存文件失败: {}", e)))?;
 
-        // 借鉴 jcode `cache_invalidation::record`：记录保存事件
+        // 记录保存事件
         record_cache_invalidation(
             "save",
             &format!("保存 {} 个缓存条目到磁盘", self.entries.len()),
@@ -405,7 +405,7 @@ impl PromptCache {
         self.entries = entries;
         info!("加载缓存: {} 个条目", self.entries.len());
 
-        // 借鉴 jcode `cache_invalidation::record`：记录加载事件
+        // 记录加载事件
         // 加载是冷启动重建缓存，相当于让之前的内存失效记录"过期"
         record_cache_invalidation(
             "load",
@@ -430,7 +430,7 @@ impl PromptCache {
         let count = self.entries.len();
         self.entries.clear();
 
-        // 借鉴 jcode `cache_invalidation::record`：记录清空事件
+        // 记录清空事件
         if count > 0 {
             record_cache_invalidation("manual_clear", &format!("手动清空 {} 个缓存条目", count));
         }

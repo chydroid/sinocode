@@ -7,7 +7,7 @@
 // 1. 内置命令补全（/help, /model, /exit 等）
 // 2. 自定义命令补全（从 .claude/commands/ 和 .sinocode/commands/ 加载）
 // 3. 补全仅在输入以 / 开头时触发
-// 4. 兼容 Claude Code 的命令格式
+// 4. 兼容 命令格式
 // =============================================================================
 
 use rustyline::completion::Completer;
@@ -28,7 +28,10 @@ const BUILTIN_COMMANDS: &[(&str, &str)] = &[
     ("/quit", "退出 SinoCode"),
     ("/model", "切换模型"),
     ("/models", "列出所有可用模型"),
-    ("/provider", "管理大模型提供商（list / show / use / test / path）"),
+    (
+        "/provider",
+        "管理大模型提供商（list / show / use / test / path）",
+    ),
     ("/plan", "切换 Plan 模式"),
     ("/approve", "批准当前计划"),
     ("/reject", "拒绝当前计划"),
@@ -66,7 +69,10 @@ const BUILTIN_COMMANDS: &[(&str, &str)] = &[
     ("/changes", "显示当前会话修改的文件"),
     ("/agents", "列出自定义 Agent"),
     ("/agent", "调用自定义 Agent"),
-    ("/skills", "列出全部已安装技能（消息中用 @skill:<名称> 显式调用）"),
+    (
+        "/skills",
+        "列出全部已安装技能（消息中用 @skill:<名称> 显式调用）",
+    ),
     ("/plugin", "插件/技能管理"),
     ("/permissions", "权限规则管理"),
     ("/memory", "记忆文件管理"),

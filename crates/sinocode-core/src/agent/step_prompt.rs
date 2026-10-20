@@ -5,7 +5,6 @@
 use super::*;
 
 impl AgentLoop {
-
     // =========================================================================
     // 各步骤实现
     // =========================================================================
@@ -198,7 +197,7 @@ impl AgentLoop {
             }
         }
 
-        // 运行 4 层压缩管线（对标 Claude Code 的 compaction pipeline）
+        // 运行 4 层压缩管线（对标 compaction pipeline）
         // 在构建最终 Prompt 前对消息列表进行渐进式压缩
         let pipeline_result = self.context.compact_pipeline(&mut self.messages);
         // v1.0.318：从全清改成智能保留——只清 tool_call_id 已从 messages 完全消失的条目。
@@ -258,7 +257,7 @@ impl AgentLoop {
 
         // 使用 PromptBuilder 构建分层 Prompt
         // 拆分为「静态前缀 + 半动态中段 + 动态后缀」三条系统消息，提升 provider 端
-        // prompt cache 命中率（借鉴成熟 Coder 的多级缓存优化）：
+        // prompt cache 命中率：
         //   - Tier1 静态前缀（核心规则/沙箱/开发者/项目指令/技术栈/Skills）：会话期间
         //     几乎不变，Anthropic 标记 cache_control，DeepSeek 等命中自动前缀缓存
         //   - Tier2 半动态中段（仓库符号地图/目录指令）：偶尔变化，放入独立缓存断点，
@@ -269,15 +268,14 @@ impl AgentLoop {
         let tier1_unchanged =
             current_hash == self.last_tier1_hash && self.last_system_build.is_some();
 
-        let (static_system, semi_dynamic, dynamic_base) =
-            builder.build_system_message_incremental(
-                self.last_system_build.as_ref(),
-                // 透传上一次的字段哈希：函数内部不再用「拼接串哈希」去比字段哈希
-                // （两者语义不同，恒不相等会导致增量分支成为死代码）。
-                // last_tier1_hash 初值为 0（哨兵），首轮 last_system_build 为
-                // None 时函数不会走增量分支，无需额外判空。
-                self.last_tier1_hash,
-            );
+        let (static_system, semi_dynamic, dynamic_base) = builder.build_system_message_incremental(
+            self.last_system_build.as_ref(),
+            // 透传上一次的字段哈希：函数内部不再用「拼接串哈希」去比字段哈希
+            // （两者语义不同，恒不相等会导致增量分支成为死代码）。
+            // last_tier1_hash 初值为 0（哨兵），首轮 last_system_build 为
+            // None 时函数不会走增量分支，无需额外判空。
+            self.last_tier1_hash,
+        );
 
         self.last_system_build = Some((
             static_system.clone(),
@@ -328,7 +326,7 @@ impl AgentLoop {
         // 的真实环境，权威地告诉 LLM 该用哪种语法，杜绝"用本环境不兼容的命令"导致的
         // （如 Windows 下跑 bash 的 ls/mv 报『不是内部或外部命令』）反复失败重试。
         let shell_display = match os_name {
-            "windows" => "PowerShell 7 / pwsh（Windows）",
+            "windows" => "PowerShell 7 (pwsh)",
             "linux" => "bash（POSIX）",
             "macos" => "zsh/bash（POSIX）",
             other => other,
@@ -364,9 +362,10 @@ impl AgentLoop {
         let project_root_escaped = root_str.replace('\\', "/");
         semi_parts.push(format!(
             "\n\n=== 环境信息（权威，禁止臆造路径）===\n\
-             操作系统: {} | Shell: {}（{}；{}）\n\
+             操作系统: {} | Shell: {}\n\
+             命令语法: {}；{}\n\
              项目根目录(沙箱根): {}\n\
-             文件路径必须以项目根目录为基础构造，臆造其他顶级路径（/Users/xxx、~/xxx 等）会被沙箱拦截；不确定先 list_directory/search_files 定位。\n\
+             文件路径必须基于项目根目录构造，臆造其他顶级路径（/Users/xxx、~/xxx 等）会被沙箱拦截。\n\
              当前日期: {}",
             os_display,
             shell_display,
@@ -394,14 +393,8 @@ impl AgentLoop {
             resolved_model
         ));
 
-        // v1.0.450：已移除原「桌面/Electron 构建·打包·验证规则」硬编码注入段。
-        //
-        // 移除原因：那段是**面向 Electron 项目写死的规则**（asar / app.isPackaged /
-        // electron-builder 等），却用「打包 / tauri / nsis / .exe」等关键词门控 ——
-        // 用户让 SinoCode **给自己**打包发布时同样命中，模型会把这段内部横幅
-        // 「=== 桌面应用构建·打包·验证规则（当前任务涉及打包）===」原文引用给用户，
-        // 观感很差（把系统提示泄漏成对话内容）。且通用构建/打包知识模型本就具备，
-        // 无需在提示词里写死；确有项目专属约定时，应放进项目记忆或按需加载的 Skill。
+        // 不在系统提示词中硬编码项目专属的构建/打包规则（否则易被模型原文引用而泄漏
+        // 系统提示）；确有约定时写入项目记忆或按需加载的 Skill。
 
         // 移除上一轮注入的系统消息（系统提示词和自主循环提醒），防止重复注入
         // 仅移除开头和结尾的系统消息，保留对话中间的运行时系统消息（如策略提示）；
@@ -452,7 +445,7 @@ impl AgentLoop {
             }
         }
 
-        // G5: Mission 系统提醒注入（借鉴 jcode mission active_system_reminder）
+        // G5: Mission 系统提醒注入
         // 如果当前会话有活跃的 Mission，注入目标提醒让模型记得整体目标，
         // 避免长任务中"忘记目标"陷入局部优化或偏离方向
         if let Some(sid) = &self.session_id {
@@ -472,7 +465,7 @@ impl AgentLoop {
             }
         }
 
-        // 4. System-reminder 注入（借鉴 MiMo-Code：防止自主循环中的"乐观停止"）
+        // 4. System-reminder 注入（防止自主循环中的"乐观停止"）
         // 在自主循环模式（max_iterations > 1）下每轮注入"继续工作"提醒。
         // v1.0.388：iteration=0 不再注入。首轮还没有任何工具结果可"继续"，
         // 系统提示词已明确要求使用工具完成任务；实测弱模型（agnes 会话）首轮
@@ -558,7 +551,7 @@ impl AgentLoop {
         // R26-FIX 关注点（压缩后模型误把 few-shot user 消息当真实任务）通过
         // 下方 dynamic_parts 中注入的指引语解决，而非移除 few-shot 本身。
         // v1.0.389：块内自带"内容为虚构演示、禁止执行/复述"的开场框架与内联标记
-        // （见 `context.rs::build_few_shot_messages`），
+        // （见 `context/ 的 build_few_shot_messages`），
         // 修复新会话（compaction_count=0，此前无任何说明）把示例问题当真实用户请求
         // 继续作答、输出与示例假 tool_result 逐字吻合的无关内容。
         let few_shot_messages = builder.build_few_shot_messages();
@@ -570,10 +563,11 @@ impl AgentLoop {
         //     user 消息，紧邻对话历史之前，作为独立缓存对齐的信封块；当记忆更新时仅
         //     此块重排，系统前缀与工具列表继续命中缓存。Skills 目录已由系统前缀承载，
         //     不在此重复注入，避免 token 三倍膨胀。
+        // 信封的 Environment 段只保留与「环境信息」权威块互补的最小信息
+        // （OS + 会话日期一行），shell/路径规则已由上方权威块承载，避免重复占 token。
         let env_display = format!(
-            "操作系统: {}\nShell 类型: {}\n会话开始日期: {}",
+            "操作系统: {} | 会话开始日期: {}",
             os_display,
-            shell_display,
             self.session_created_at.format("%Y-%m-%d")
         );
         let snapshot = crate::session_context::build(crate::session_context::Sections {

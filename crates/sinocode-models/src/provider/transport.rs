@@ -122,7 +122,7 @@ pub(crate) fn is_transient_handshake_err(error_str: &str) -> bool {
 }
 
 // =============================================================================
-// 共享 HTTP 客户端（借鉴 jcode shared_http_client / fresh_transport_client）
+// 共享 HTTP 客户端
 // =============================================================================
 //
 // 设计动机：
@@ -158,7 +158,7 @@ pub(super) const HTTP_POOL_IDLE_TIMEOUT_SECS: u64 = 90;
 /// HTTP 客户端共享配置的每 host 最大 idle 连接数
 pub(super) const HTTP_POOL_MAX_IDLE_PER_HOST: usize = 8;
 
-/// 进程级共享 HTTP 客户端（借鉴 jcode `shared_http_client`）
+/// 进程级共享 HTTP 客户端
 ///
 /// 使用 `OnceLock` 懒初始化，进程内所有 provider 共享同一个 `reqwest::Client`：
 /// - 复用连接池，避免重复建立 TCP/TLS 连接
@@ -209,7 +209,7 @@ pub(super) fn build_shared_client_builder() -> reqwest::ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
 }
 
-/// 重试时使用的全新 HTTP 客户端（借鉴 jcode `fresh_transport_client`）
+/// 重试时使用的全新 HTTP 客户端
 ///
 /// 构建一个**不复用连接池**的客户端：`pool_max_idle_per_host(0)` 强制每次请求
 /// 都开新 TCP+TLS 连接。这是 transport-fault 重试**能成功**的关键——失败连接
@@ -255,7 +255,7 @@ pub(super) async fn request_with_retry(
     for attempt in 0..=max_retries {
         // 重试时（attempt >= 1）使用 fresh_transport_client，强制开新连接
         // attempt 0 用原始 client 复用连接池
-        // 借鉴 jcode fresh_transport_client：失败连接可能已 poisoned（TLS BadRecordMac、
+        // 失败连接可能已 poisoned（TLS BadRecordMac
         // HTTP/2 stream error 等），重试必须用全新连接才能成功
         let attempt_client: reqwest::Client = if attempt == 0 {
             client.clone()
@@ -343,7 +343,11 @@ pub(super) async fn request_with_retry(
                 };
                 // 摘要后的文案才对用户可见；完整原始响应体仍走 debug 日志，
                 // 保证排障时不丢失信息。
-                tracing::debug!("API 返回 HTTP {} 原始响应体（已截断）: {}", status, body_text);
+                tracing::debug!(
+                    "API 返回 HTTP {} 原始响应体（已截断）: {}",
+                    status,
+                    body_text
+                );
                 return Err(ModelError::ApiError(detailed));
             }
             // R14-DEEP-020: execute() 返回的错误（连接失败、TLS 错误等）
@@ -414,7 +418,9 @@ pub(super) async fn request_with_retry(
 /// 2. HTTP 日期：`Retry-After: Fri, 31 Dec 2023 23:59:59 GMT`
 ///
 /// 返回 `None` 表示头部不存在或格式无效。
-pub(super) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
+pub(super) fn parse_retry_after(
+    headers: &reqwest::header::HeaderMap,
+) -> Option<std::time::Duration> {
     let value = headers.get(reqwest::header::RETRY_AFTER)?;
     let s = value.to_str().ok()?.trim();
 
@@ -565,6 +571,13 @@ pub trait ModelProvider: Send + Sync {
 
     /// 获取配置
     fn config(&self) -> &ProviderConfig;
+
+    /// 获取当前生效的输入缓存 TTL（秒）。
+    /// 默认使用 Anthropic ephemeral 的 5 分钟窗口；支持更长 TTL 的 provider
+    /// 可覆盖此方法，并在运行时能力降级后返回实际生效值。
+    fn cache_ttl_secs(&self) -> u64 {
+        5 * 60
+    }
 
     /// 是否支持工具调用
     fn supports_tools(&self) -> bool {

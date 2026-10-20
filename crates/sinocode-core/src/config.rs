@@ -9,13 +9,13 @@
 // =============================================================================
 
 use crate::agent::AgentLoopConfig;
+use serde::{Deserialize, Serialize};
 use sinocode_models::provider::{
     AnthropicProvider, DeepSeekProvider, ModelProvider, OpenAiProvider, ProviderConfig,
     QwenProvider, WenxinProvider, ZhipuProvider,
 };
 use sinocode_models::router::{ModelRouter, RouterConfig};
 use sinocode_tools::types::CustomToolConfig;
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -99,7 +99,7 @@ pub struct SinoCodeConfig {
     #[serde(default)]
     pub memory: MemoryConfig,
 
-    /// 邮件通知配置（借鉴 jcode notify_email）
+    /// 邮件通知配置
     ///
     /// 配置 SMTP 服务器后，任务完成/失败/错误时自动发送邮件通知。
     /// 留空或 `enabled=false` 时不发送任何邮件。
@@ -627,7 +627,7 @@ impl SinoCodeConfig {
     ///
     /// 自动创建不存在的配置目录。
     ///
-    /// 借鉴 jcode `config_file::invalidate_cache`：保存后记录缓存失效，
+    /// 保存后记录缓存失效
     /// 因为配置变更会改变 system prompt 前缀，导致 provider 的 prompt cache 失效。
     pub fn save_to_file(&self, path: &Path) -> Result<(), ConfigError> {
         // 确保目录存在
@@ -642,7 +642,7 @@ impl SinoCodeConfig {
         // 原子写入：先写入临时文件，再重命名，避免写入过程中崩溃导致配置损坏
         let temp_path = path.with_extension("toml.tmp");
         // R4-BUG-003 修复：用 File + sync_all 替代 fs::write，确保数据落盘后再 rename。
-        // 与 session_store.rs::atomic_write 和 checkpoint.rs::atomic_write_json 保持一致。
+        // 与 session_store/ 的 atomic_write 和 checkpoint.rs::atomic_write_json 保持一致。
         // 否则 OS 崩溃/断电时 rename 可能先于数据落盘，导致配置文件存在但内容为空。
         {
             use std::io::Write;
@@ -665,7 +665,7 @@ impl SinoCodeConfig {
 
         info!("配置已保存到: {:?}", path);
 
-        // 借鉴 jcode `config_file::invalidate_cache`：记录配置变更导致的缓存失效
+        // 记录配置变更导致的缓存失效
         // 配置变更会改变 system prompt（如 default_model、工具列表等），
         // 使 provider 的 prompt cache 命中失效
         crate::prompt_cache::record_cache_invalidation(
@@ -676,7 +676,7 @@ impl SinoCodeConfig {
         Ok(())
     }
 
-    /// 局部更新配置（load → patch → save 模式，借鉴 jcode `set_default_model`）
+    /// 局部更新配置（load → patch → save 模式）
     ///
     /// 避免 caller 直接修改 Config 再整体保存时 clobber 其他字段。
     /// 调用方传入一个闭包对 config 进行局部修改，然后自动保存。
@@ -695,7 +695,7 @@ impl SinoCodeConfig {
         self.save()
     }
 
-    /// 设置默认模型并保存（借鉴 jcode `set_default_model`）
+    /// 设置默认模型并保存
     ///
     /// 使用 patch_save 避免覆盖其他字段。
     pub fn set_default_model(&mut self, model: String) -> Result<(), ConfigError> {
@@ -1356,7 +1356,9 @@ port = 9876
         // 现改为：配置的默认提供商已注册时，无条件以其为准。
         // 两个分支体相同，合并条件以过 clippy::if_same_then_else：
         // 配置的默认提供商已注册，或路由器尚无默认提供商时，都以配置为准。
-        if router.get_provider(&self.general.default_provider).is_some()
+        if router
+            .get_provider(&self.general.default_provider)
+            .is_some()
             || router.default_provider_name().is_none()
         {
             router.set_default_provider(&self.general.default_provider);
@@ -1400,7 +1402,9 @@ fn provider_config_with_cache(
     if let Some(ref ttl) = entry.cache_ttl {
         let ttl = ttl.trim();
         if !ttl.is_empty() {
-            provider_config.extra.insert("cache_ttl".to_string(), ttl.to_string());
+            provider_config
+                .extra
+                .insert("cache_ttl".to_string(), ttl.to_string());
         }
     }
     if let Some(ref key) = entry.cache_routing_key {
@@ -1464,7 +1468,8 @@ pub fn create_provider_from_entry(
     let provider: Arc<dyn ModelProvider> = match entry.provider_type.as_str() {
         "openai" => {
             let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
-            let mut provider_config = provider_config_with_cache(ProviderConfig::openai(&key), entry);
+            let mut provider_config =
+                provider_config_with_cache(ProviderConfig::openai(&key), entry);
             provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {
@@ -1478,7 +1483,8 @@ pub fn create_provider_from_entry(
         }
         "anthropic" => {
             let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
-            let mut provider_config = provider_config_with_cache(ProviderConfig::anthropic(&key), entry);
+            let mut provider_config =
+                provider_config_with_cache(ProviderConfig::anthropic(&key), entry);
             provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {
@@ -1491,7 +1497,8 @@ pub fn create_provider_from_entry(
         }
         "deepseek" => {
             let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
-            let mut provider_config = provider_config_with_cache(ProviderConfig::deepseek(&key), entry);
+            let mut provider_config =
+                provider_config_with_cache(ProviderConfig::deepseek(&key), entry);
             provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {
@@ -1517,7 +1524,8 @@ pub fn create_provider_from_entry(
         }
         "zhipu" => {
             let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
-            let mut provider_config = provider_config_with_cache(ProviderConfig::zhipu(&key), entry);
+            let mut provider_config =
+                provider_config_with_cache(ProviderConfig::zhipu(&key), entry);
             provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {
@@ -1532,7 +1540,8 @@ pub fn create_provider_from_entry(
             let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
             let sk =
                 secret_key.ok_or_else(|| format!("提供商 {} 的 Secret Key 未配置", entry.name))?;
-            let mut provider_config = provider_config_with_cache(ProviderConfig::wenxin(&key, &sk), entry);
+            let mut provider_config =
+                provider_config_with_cache(ProviderConfig::wenxin(&key, &sk), entry);
             provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             Arc::new(
@@ -1541,7 +1550,8 @@ pub fn create_provider_from_entry(
             )
         }
         "ollama" => {
-            let mut provider_config = provider_config_with_cache(ProviderConfig::ollama(&entry.model), entry);
+            let mut provider_config =
+                provider_config_with_cache(ProviderConfig::ollama(&entry.model), entry);
             provider_config.available_models = entry.available_models.clone();
             if let Some(ref base_url) = entry.base_url {
                 provider_config.base_url = base_url.clone();
@@ -1552,7 +1562,8 @@ pub fn create_provider_from_entry(
             )
         }
         "lmstudio" => {
-            let mut provider_config = provider_config_with_cache(ProviderConfig::lmstudio(&entry.model), entry);
+            let mut provider_config =
+                provider_config_with_cache(ProviderConfig::lmstudio(&entry.model), entry);
             provider_config.available_models = entry.available_models.clone();
             if let Some(ref base_url) = entry.base_url {
                 provider_config.base_url = base_url.clone();
@@ -1597,7 +1608,8 @@ pub fn create_provider_from_entry(
         _ => {
             // 其他类型默认使用 OpenAI 兼容接口
             let key = api_key.unwrap_or_default();
-            let mut provider_config = provider_config_with_cache(ProviderConfig::openai(&key), entry);
+            let mut provider_config =
+                provider_config_with_cache(ProviderConfig::openai(&key), entry);
             provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {

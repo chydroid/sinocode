@@ -3,7 +3,7 @@
 //! 对 Agent 生成的代码进行编译验证、静态分析和测试运行，
 //! 确保生成的代码质量，减少人工审查负担。
 //!
-//! 借鉴 jcode 的代码验证理念，提供：
+//! 代码验证理念，提供：
 //! - 多语言编译验证（Rust, Python, JS/TS, Go, Java）
 //! - 语法检查与静态分析
 //! - 测试运行验证
@@ -1390,7 +1390,10 @@ fn run_syntax_probe(language: &str, file_path: &Path) -> Result<(), String> {
     );
 
     // rustfmt 的格式差异以 `Diff in <path>` 开头，不算语法错误，直接放行。
-    if combined.lines().any(|l| l.trim_start().starts_with("Diff in")) {
+    if combined
+        .lines()
+        .any(|l| l.trim_start().starts_with("Diff in"))
+    {
         return Ok(());
     }
 
@@ -1398,9 +1401,7 @@ fn run_syntax_probe(language: &str, file_path: &Path) -> Result<(), String> {
     let detail = combined
         .lines()
         .map(str::trim)
-        .find(|l| {
-            l.starts_with("error:") || l.contains("SyntaxError") || l.contains("Error:")
-        })
+        .find(|l| l.starts_with("error:") || l.contains("SyntaxError") || l.contains("Error:"))
         .unwrap_or("语法错误")
         .to_string();
     Err(detail)
@@ -1435,9 +1436,10 @@ mod tests {
         let r = syntax_validate(&bad).expect("语法检查不应返回 Err");
         assert!(!r.passed, "未闭合的大括号应被判为语法错误");
         assert_eq!(r.compile_errors.len(), 1);
-        assert!(r.compile_errors[0]
-            .message
-            .contains("unclosed delimiter") || r.compile_errors[0].message.contains("error:"));
+        assert!(
+            r.compile_errors[0].message.contains("unclosed delimiter")
+                || r.compile_errors[0].message.contains("error:")
+        );
     }
 
     #[test]

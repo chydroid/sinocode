@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Plugins - 配置导入
 // =============================================================================
-// 借鉴 jcode `jcode-import-core`：
+
 // - 从其他工具导入配置
 // - 支持 Claude Code / Cursor / Copilot 等工具的配置迁移
 // - 自动检测和转换配置格式
@@ -140,7 +140,7 @@ pub struct ConfigImporter;
 /// 递归复制目录最大深度
 ///
 /// R8-FIX-004: 防止恶意目录结构（深层嵌套、符号链接循环）导致栈溢出。
-/// 借鉴 jcode 的目录遍历深度限制，超过深度时返回错误。
+/// 目录遍历深度限制，超过深度时返回错误。
 const MAX_COPY_DEPTH: u32 = 50;
 
 impl ConfigImporter {
@@ -279,7 +279,7 @@ impl ConfigImporter {
             return true;
         }
 
-        // 特殊处理：Aider 的配置文件 .aider.conf.yml
+        // 特殊处理：配置文件 .aider.conf.yml
         if source == ImportSource::Aider
             && (current.join(".aider.conf.yml").exists() || home.join(".aider.conf.yml").exists())
         {

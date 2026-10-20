@@ -40,7 +40,7 @@ pub struct CommandArg {
 
 /// 自定义斜杠命令（从 Markdown 文件加载）
 ///
-/// 对标 Claude Code 的 `.claude/commands/*.md` 和 OpenCode 的 commands 配置。
+/// 对标 `.claude/commands/*.md` 和 commands 配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomCommand {
     /// 命令名称（不含 / 前缀）

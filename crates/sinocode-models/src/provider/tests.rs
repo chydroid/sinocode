@@ -13,8 +13,7 @@ use super::*;
 #[test]
 fn test_is_transient_handshake_err_scnet_error_sending_request() {
     // 用户日志中真实出现的错误：SCNet 网关对 SCNet URL 的瞬时握手失败
-    let s =
-        "error sending request for url (`https://api.scnet.cn/api/llm/v1/chat/completions)`";
+    let s = "error sending request for url (`https://api.scnet.cn/api/llm/v1/chat/completions)`";
     assert!(
         is_transient_handshake_err(s),
         "SCNet 的 'error sending request' 必须识别为瞬时握手错误（仅 debug），不应用 WARN 惊扰用户"
@@ -319,7 +318,10 @@ async fn test_sse_stream_emits_multiple_chunks_in_one_event() {
             }
         }
     }
-    assert_eq!(content, "AB", "同一事件内的多条完整 JSON 必须全部产出且保序");
+    assert_eq!(
+        content, "AB",
+        "同一事件内的多条完整 JSON 必须全部产出且保序"
+    );
 }
 
 #[tokio::test]
@@ -355,12 +357,10 @@ async fn test_sse_stream_done_does_not_drop_queued_data() {
 
 #[test]
 fn test_openai_messages_converts_image_user_message() {
-    let provider = OpenAiProvider::new(ProviderConfig::openai("test-key"))
-        .expect("OpenAI provider 应能创建");
-    let user_with_image = ChatMessage::user_multimodal(
-        "解释一下这张图",
-        vec![("image/png".into(), "QUJD".into())],
-    );
+    let provider =
+        OpenAiProvider::new(ProviderConfig::openai("test-key")).expect("OpenAI provider 应能创建");
+    let user_with_image =
+        ChatMessage::user_multimodal("解释一下这张图", vec![("image/png".into(), "QUJD".into())]);
     let plain = ChatMessage::user("纯文本消息");
     let msgs = vec![plain, user_with_image];
 
@@ -529,8 +529,8 @@ fn test_anthropic_no_dynamic_no_spurious_breakpoint_on_short_history() {
 
 #[test]
 fn test_openai_dynamic_system_relocated_prefix_kept_stable() {
-    let provider = OpenAiProvider::new(ProviderConfig::openai("test-key"))
-        .expect("OpenAI provider 应能创建");
+    let provider =
+        OpenAiProvider::new(ProviderConfig::openai("test-key")).expect("OpenAI provider 应能创建");
 
     let values = provider.openai_messages(&[
         ChatMessage::system("STATIC"),
@@ -602,8 +602,8 @@ fn test_openai_dynamic_system_after_tool_result_gets_new_user_message() {
 
 #[test]
 fn test_gemini_dynamic_system_excluded_from_system_instruction() {
-    let provider = GeminiProvider::new(ProviderConfig::gemini("test-key"))
-        .expect("Gemini provider 应能创建");
+    let provider =
+        GeminiProvider::new(ProviderConfig::gemini("test-key")).expect("Gemini provider 应能创建");
     let (contents, system_instruction) = provider.convert_messages(&[
         ChatMessage::system("STATIC"),
         dynamic_system_msg("ITER-7"),
@@ -716,8 +716,8 @@ fn test_anthropic_mid_empty_system_dropped() {
 fn test_gemini_mid_history_system_folded_into_user_turn() {
     // R-v1.0.384：历史中部 system 不进 system_instruction（Gemini 隐式
     // 前缀缓存），折叠进相邻 user turn，且保持 user/model 交替。
-    let provider = GeminiProvider::new(ProviderConfig::gemini("test-key"))
-        .expect("Gemini provider 应能创建");
+    let provider =
+        GeminiProvider::new(ProviderConfig::gemini("test-key")).expect("Gemini provider 应能创建");
 
     // 情形 1：中部 system 后面紧跟新一轮 user → 前置进该 user parts
     let msgs = vec![
@@ -772,8 +772,8 @@ fn test_gemini_mid_history_system_folded_into_user_turn() {
 
 #[test]
 fn test_openai_messages_preserves_assistant_tool_calls() {
-    let provider = OpenAiProvider::new(ProviderConfig::openai("test-key"))
-        .expect("OpenAI provider 应能创建");
+    let provider =
+        OpenAiProvider::new(ProviderConfig::openai("test-key")).expect("OpenAI provider 应能创建");
     let tc = ToolCall {
         id: "call_1".into(),
         call_type: "function".into(),
@@ -906,17 +906,34 @@ fn test_mask_url_secrets_redacts_gemini_key_param() {
         masked
     );
     // 非敏感参数应保留，否则错误信息失去诊断价值
-    assert!(masked.contains("alt=sse"), "非敏感参数不应被抹除，实际: {}", masked);
+    assert!(
+        masked.contains("alt=sse"),
+        "非敏感参数不应被抹除，实际: {}",
+        masked
+    );
 }
 
 #[test]
 fn test_mask_url_secrets_redacts_wenxin_and_openai_params() {
     // 文心一言：access_token / client_secret
-    let wenxin = "https://example.com/api?access_token=AT-123&client_secret=CS-456&grant_type=client";
+    let wenxin =
+        "https://example.com/api?access_token=AT-123&client_secret=CS-456&grant_type=client";
     let masked = super::mask_url_secrets(wenxin);
-    assert!(!masked.contains("AT-123"), "access_token 应被脱敏: {}", masked);
-    assert!(!masked.contains("CS-456"), "client_secret 应被脱敏: {}", masked);
-    assert!(masked.contains("grant_type=client"), "非敏感参数应保留: {}", masked);
+    assert!(
+        !masked.contains("AT-123"),
+        "access_token 应被脱敏: {}",
+        masked
+    );
+    assert!(
+        !masked.contains("CS-456"),
+        "client_secret 应被脱敏: {}",
+        masked
+    );
+    assert!(
+        masked.contains("grant_type=client"),
+        "非敏感参数应保留: {}",
+        masked
+    );
 
     // OpenAI 风格：api_key
     let openai = "https://api.openai.com/v1/chat/completions?api_key=sk-LEAK";
@@ -932,4 +949,23 @@ fn test_mask_url_secrets_handles_multiple_and_trailing_params() {
     assert!(!masked.contains("T2"), "第二个 token 应被脱敏: {}", masked);
     assert!(!masked.contains("K3"), "末尾 key 应被脱敏: {}", masked);
     assert!(masked.contains("other=1"), "非敏感参数应保留: {}", masked);
+}
+
+#[test]
+fn test_anthropic_ttl_rejection_requires_status_and_cache_signal() {
+    let rejected = ModelError::ApiError(
+        "API 请求失败: HTTP 400 - cache_control ttl=1h is not available".to_string(),
+    );
+    assert!(AnthropicProvider::is_ttl_rejection(&rejected));
+
+    let ordinary_auth =
+        ModelError::ApiError("API 请求失败: HTTP 403 - invalid api key".to_string());
+    assert!(!AnthropicProvider::is_ttl_rejection(&ordinary_auth));
+
+    let ordinary_bad_request =
+        ModelError::ApiError("API 请求失败: HTTP 400 - invalid messages".to_string());
+    assert!(!AnthropicProvider::is_ttl_rejection(&ordinary_bad_request));
+
+    let unrelated_error = ModelError::TimeoutError("HTTP 400 cache ttl".to_string());
+    assert!(!AnthropicProvider::is_ttl_rejection(&unrelated_error));
 }

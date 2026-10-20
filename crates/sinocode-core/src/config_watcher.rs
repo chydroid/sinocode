@@ -227,7 +227,7 @@ impl ConfigWatcher {
                 last_config_toml = new_toml;
                 info!("配置已热重载: {:?}", reload_config_path);
 
-                // 借鉴 jcode `config_file::invalidate_cache`：配置热重载后记录缓存失效
+                // 配置热重载后记录缓存失效
                 // 热重载的配置变更（如 default_model、tools 列表）会改变 system prompt 前缀，
                 // 使 provider 的 prompt cache 命中失效。记录此事件便于诊断 cache miss。
                 crate::prompt_cache::record_cache_invalidation(
@@ -245,7 +245,7 @@ impl ConfigWatcher {
                     break;
                 }
 
-                // 借鉴 jcode `notify_config_reloaded`：通知所有注册的回调
+                // 通知所有注册的回调
                 // 触发子系统缓存失效、状态重建等副作用
                 // （与 watch::channel 互补：watch 用于获取新值，回调用于触发副作用）
                 crate::config_reload_listeners::notify_config_reloaded();

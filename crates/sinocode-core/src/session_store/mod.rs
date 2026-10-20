@@ -16,8 +16,8 @@ use crate::message_rewind::MessageRewindSnapshot;
 use crate::session::{Session, SessionConfig, SessionSnapshot, SessionStatus};
 use crate::session_store_sqlite::SqliteIndex;
 use chrono::{DateTime, Local, Utc};
-use sinocode_models::types::ChatMessage;
 use serde::{Deserialize, Serialize};
+use sinocode_models::types::ChatMessage;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -84,9 +84,7 @@ pub fn normalize_project_root(path: &str) -> String {
     let abs = if Path::new(p).is_absolute() {
         PathBuf::from(p)
     } else {
-        std::env::current_dir()
-            .unwrap_or_default()
-            .join(p)
+        std::env::current_dir().unwrap_or_default().join(p)
     };
     let mut s = abs.to_string_lossy().replace('\\', "/");
     // 去掉尾部多余分隔符（根目录 "/" 与盘符 "C:/" 除外）
@@ -473,7 +471,7 @@ impl SessionStore {
     pub async fn save_data(&self, data: &SessionData) -> CoreResult<()> {
         self.ensure_dir().await?;
 
-        // 借鉴 jcode `memorable_session_id`：当 title 为 None 时自动生成可记忆名称
+        // 当 title 为 None 时自动生成可记忆名称
         // 让用户在 /resume 选择会话时看到 "clever-otter-abc123" 而非空白
         let data = if data.title.is_none() {
             let memorable = crate::memorable_name::memorable_name_from_session_id(&data.id);
@@ -592,7 +590,7 @@ impl SessionStore {
     ///
     /// 防止进程在写入过程中崩溃导致文件损坏。rename 在同一文件系统上是原子的。
     ///
-    /// 借鉴 jcode `persistence::save_with_backup`：覆盖前将旧文件备份为 `.bak`，
+    /// 覆盖前将旧文件备份为 `.bak`
     /// 使崩溃或新数据损坏时仍可从备份恢复。
     async fn atomic_write(&self, path: &std::path::Path, content: &[u8]) -> CoreResult<()> {
         // R13-SS-001 修复：临时文件使用唯一后缀（进程 id + 自增序号），
@@ -603,7 +601,7 @@ impl SessionStore {
         let tmp_path = path.with_extension(format!("tmp.{}.{}", std::process::id(), unique));
 
         // 若目标文件已存在，先备份为 .bak（best-effort，失败不影响主流程）
-        // 借鉴 jcode `backup_previous_session_file`：保留上一版以便回滚
+        // 保留上一版以便回滚
         if path.exists() {
             let bak_path = path.with_extension("bak");
             if let Err(e) = tokio::fs::copy(path, &bak_path).await {
@@ -640,7 +638,7 @@ impl SessionStore {
 
     /// 清理过期的 .bak 备份文件
     ///
-    /// 借鉴 jcode `prune_old_backups`：扫描会话目录，删除超过 `max_age_days` 天的 .bak 文件，
+    /// 扫描会话目录，删除超过 `max_age_days` 天的 .bak 文件
     /// 防止备份文件无限增长占用磁盘。
     ///
     /// 此方法为 best-effort：任何单个文件删除失败仅记录日志，不中断整体清理。
@@ -772,7 +770,7 @@ impl SessionStore {
             }
             Err(parse_err) => {
                 // 主文件解析失败，尝试从 .bak 备份恢复
-                // 借鉴 jcode `restore_from_backup`：损坏时自动回退到上一版本
+                // 损坏时自动回退到上一版本
                 warn!(
                     "会话文件解析失败，尝试从 .bak 恢复: {:?} (错误: {})",
                     path, parse_err
@@ -828,10 +826,7 @@ impl SessionStore {
     /// - 旧会话（无项目标识）不返回 —— 无法确认归属，在任意项目下展示都是噪声。
     ///
     /// `project_root` 为空（未打开项目）时直接返回空，不查库。
-    pub async fn list_by_project(
-        &self,
-        project_root: &str,
-    ) -> CoreResult<Vec<SessionMetadata>> {
+    pub async fn list_by_project(&self, project_root: &str) -> CoreResult<Vec<SessionMetadata>> {
         let normalized = normalize_project_root(project_root);
         if normalized.is_empty() {
             return Ok(Vec::new());
@@ -1346,12 +1341,11 @@ impl SessionStore {
 // =============================================================================
 
 #[cfg(test)]
-mod tests;
+mod history_search_tests;
 #[cfg(test)]
 mod project_backfill_tests;
 #[cfg(test)]
-mod history_search_tests;
-
+mod tests;
 
 // =============================================================================
 // 会话历史检索实现 SessionStoreSearcher
@@ -1361,7 +1355,7 @@ mod history_search_tests;
 
 /// 会话历史检索器，包装 Arc<SessionStore>，实现 SessionHistorySearcher trait。
 ///
-/// 放在 sinocode-core 的 session_store.rs 里实现，
+/// 放在 sinocode-core 的 session_store/ 里实现，
 /// 避免 sinocode-tools 反向依赖 sinocode-core 造成循环依赖。
 pub struct SessionStoreSearcher {
     store: Arc<SessionStore>,

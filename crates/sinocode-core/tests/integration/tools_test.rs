@@ -285,7 +285,10 @@ fn test_session_tools_on_demand() {
     let registry = ToolRegistry::default();
 
     // 默认即注册为延迟工具
-    assert!(registry.is_deferred("list_sessions"), "list_sessions 应默认注册为延迟工具");
+    assert!(
+        registry.is_deferred("list_sessions"),
+        "list_sessions 应默认注册为延迟工具"
+    );
     assert!(
         registry.is_deferred("read_session_history"),
         "read_session_history 应默认注册为延迟工具"

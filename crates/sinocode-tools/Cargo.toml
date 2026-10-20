@@ -81,7 +81,7 @@ windows = { version = "0.58", features = [
 ] }
 
 # Unix 平台：setsid + 进程组 kill，确保可靠终止整个进程树（含孙子进程）
-# 借鉴 jcode `crates/jcode-base/src/platform.rs` 的 `setsid()` + `signal_detached_process_group`
+# 实现：setsid() 创建独立会话/进程组 + 进程组 kill。
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

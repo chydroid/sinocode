@@ -311,12 +311,7 @@ impl Snapshot {
             consecutive_tool_failures: agent.state.consecutive_tool_failures,
             consecutive_failed_key: agent.state.consecutive_failed_key.clone(),
             consecutive_failed_count: agent.state.consecutive_failed_count,
-            recent_tool_signatures: agent
-                .state
-                .recent_tool_signatures
-                .iter()
-                .cloned()
-                .collect(),
+            recent_tool_signatures: agent.state.recent_tool_signatures.iter().cloned().collect(),
             turn_executed_calls: agent.turn_executed_calls.clone(),
             turn_result_fingerprints: agent.turn_result_fingerprints.clone(),
             failed_approaches: agent.state.failed_approaches.clone(),

@@ -387,7 +387,7 @@ impl SubagentManager {
         let system_prompt = self.build_system_prompt(config);
 
         // 创建独立的对话历史
-        // 借鉴 jcode `append_fork_notice`：子代理是 fork 而非原创会话，
+        // 子代理是 fork 而非原创会话
         // 插入系统提醒告知 agent 这是子任务，避免重复父会话已完成的工作。
         let mut messages: Vec<ChatMessage> = vec![
             ChatMessage::system(&system_prompt),
@@ -484,10 +484,9 @@ impl SubagentManager {
             // （距总超时 ≤120s）时，注入一次强收尾提醒，然后让本轮推理继续——
             // 模型在最后窗口内输出结论，避免超时/触顶时只留下探索过程。
             if !finalize_nudge_sent {
-                let near_iter_limit =
-                    iterations + 3 >= config.max_iterations;
-                let near_token_limit = config.max_tokens > 0
-                    && total_tokens as f64 >= config.max_tokens as f64 * 0.85;
+                let near_iter_limit = iterations + 3 >= config.max_iterations;
+                let near_token_limit =
+                    config.max_tokens > 0 && total_tokens as f64 >= config.max_tokens as f64 * 0.85;
                 let elapsed_secs = run_start.elapsed().as_secs();
                 let near_time_limit = elapsed_secs + 120 >= total_timeout_secs;
                 if near_iter_limit || near_token_limit || near_time_limit {
@@ -984,5 +983,4 @@ impl SubagentManager {
             write_failures,
         })
     }
-
 }

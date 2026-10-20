@@ -22,18 +22,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-
 mod anthropic;
 mod bedrock;
 mod gemini;
 mod ollama_caps;
 mod openai;
+#[cfg(test)]
+mod tests;
 mod transport;
 mod types;
 mod util;
 mod wenxin;
-#[cfg(test)]
-mod tests;
 
 pub use anthropic::{AnthropicProvider, AnthropicSseStream};
 pub use bedrock::{BedrockProvider, BedrockSseStream};
@@ -43,9 +42,9 @@ pub use openai::{
     DeepSeekProvider, GroqProvider, OllamaProvider, OpenAiProvider, OpenAiSseStream,
     OpenRouterProvider, QwenProvider, ZhipuProvider,
 };
-pub use transport::{fresh_transport_client, shared_http_client, ModelProvider};
 #[allow(unused_imports)] // 供 crate 内部（含测试）使用，非 test 构建下无引用
 pub(crate) use transport::is_transient_handshake_err;
+pub use transport::{fresh_transport_client, shared_http_client, ModelProvider};
 pub use types::{ProviderConfig, ProviderType};
 pub use wenxin::{WenxinProvider, WenxinSseStream};
 

@@ -1,10 +1,10 @@
 // =============================================================================
-// SinoCode Core - 可记忆的会话名称生成（借鉴 jcode `memorable_session_id`）
+// SinoCode Core - 可记忆的会话名称生成
 // =============================================================================
 // 生成形如 "clever-otter-abc123" 的可记忆名称，由形容词+动物+短hash组成。
 // 用户可读、可记忆，无需查看 UUID。
 //
-// 与 jcode 的差异：sinocode 的 session ID 必须是 UUID 格式（路径遍历防护），
+// 与 差异：sinocode 的 session ID 必须是 UUID 格式（路径遍历防护）
 // 因此 memorable name 作为 title/display_name 使用，而非替换 session ID。
 // =============================================================================
 
@@ -53,7 +53,7 @@ const ANIMALS: &[&str] = &[
 
 /// 生成一个可记忆的会话名称
 ///
-/// 借鉴 jcode `new_memorable_session_id`：形容词 + 动物 + 短hash
+/// 形容词 + 动物 + 短hash
 /// 格式：`{adjective}-{animal}-{6位hex}`
 ///
 /// # 参数
@@ -93,7 +93,7 @@ pub fn memorable_name_from_session_id(session_id: &str) -> String {
 
 /// 生成可记忆名称，避免与已有名称冲突
 ///
-/// 借鉴 jcode `new_memorable_session_id_avoiding`：
+
 /// 如果生成的名称已存在于 `used_names` 中，递增 seed 重试。
 pub fn generate_memorable_name_avoiding(session_id: &str, used_names: &[String]) -> String {
     let base_seed = memorable_name_from_session_id(session_id);

@@ -25,7 +25,7 @@ pub(super) async fn execute_todo_write(
     args: &serde_json::Value,
     _context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    // 参数校验由**更上游的 JSON Schema 层**完成（`executor.rs` 步骤 3 里
+    // 参数校验由**更上游的 JSON Schema 层**完成（`executor/` 步骤 3 里
     // `schema_validator` 先行），类型错在那里就被拦下并报出标准信息：
     // `/todos: "abc" is not of type "array"`。
     //

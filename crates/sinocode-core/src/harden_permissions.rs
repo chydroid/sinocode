@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 配置/密钥文件权限硬化 (File Permission Hardening)
 // =============================================================================
-// 借鉴 jcode `jcode-storage`：对敏感文件（配置、密钥、凭据）设置严格权限，
+// 对敏感文件（配置、密钥、凭据）设置严格权限
 // 防止其他用户读取/修改。
 //
 // - Unix: chmod 600 (owner only read/write)
@@ -120,7 +120,7 @@ pub fn harden_directory(path: impl AsRef<Path>) -> HardenResult {
     }
 }
 
-/// 验证外部认证文件（借鉴 jcode `validate_external_auth_file`）
+/// 验证外部认证文件
 ///
 /// 检查文件是否存在于指定路径，且权限是否安全。
 /// 返回 (exists, is_secure)

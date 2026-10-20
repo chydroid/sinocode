@@ -346,7 +346,7 @@ impl ToolExecutor {
                         tokio::spawn(async move {
                             // R15-DEEP-038: 添加 10 秒超时，避免 health_check 因网络问题
                             // 挂起导致锁被永久持有，阻塞该 MCP 客户端的所有后续调用。
-                            // 对比 agent.rs:12068 的同类逻辑已使用 10s timeout。
+                            // 对比 agent/ 的同类逻辑已使用 10s timeout。
                             let health_ok =
                                 tokio::time::timeout(std::time::Duration::from_secs(10), async {
                                     let mut guard = client_arc_clone.lock().await;
@@ -1000,7 +1000,10 @@ impl ToolExecutor {
     /// 本工具按关键词检索目录、把命中的服务器**整体展开**进活跃表
     /// （append-only 尾部追加，保 prompt cache 前缀），下一轮推理模型即可见
     /// 其完整 schema 并直接调用。展开态整个会话内保持，重复展开为 no-op。
-    pub(super) fn execute_search_tools(&self, args: &serde_json::Value) -> ToolResult<ToolExecutionResult> {
+    pub(super) fn execute_search_tools(
+        &self,
+        args: &serde_json::Value,
+    ) -> ToolResult<ToolExecutionResult> {
         let query = get_optional_string_arg(args, "query");
         let server_arg = get_optional_string_arg(args, "server");
         let catalog = self.registry.mcp_catalog_snapshot();
@@ -1009,10 +1012,10 @@ impl ToolExecutor {
         if let Some(server) = server_arg.filter(|s| !s.trim().is_empty()) {
             return match self.registry.expand_mcp_server(server) {
                 Some(activated) => {
-                    let entry = catalog
-                        .iter()
-                        .find(|e| crate::types::sanitize_tool_name(&e.raw_name)
-                            == crate::types::sanitize_tool_name(server));
+                    let entry = catalog.iter().find(|e| {
+                        crate::types::sanitize_tool_name(&e.raw_name)
+                            == crate::types::sanitize_tool_name(server)
+                    });
                     let mut output = if activated.is_empty() {
                         format!(
                             "服务器 '{}' 已在本会话展开（工具 schema 已在模型工具清单中，可直接调用）。\n\n",
@@ -1147,7 +1150,11 @@ impl ToolExecutor {
                 "■ {}（{}{}）\n",
                 entry.raw_name,
                 entry.tools.len(),
-                if already { " 个工具，此前已展开" } else { " 个工具，本次已展开" }
+                if already {
+                    " 个工具，此前已展开"
+                } else {
+                    " 个工具，本次已展开"
+                }
             ));
             for t in &entry.tools {
                 output.push_str(&format!(
@@ -1167,5 +1174,4 @@ impl ToolExecutor {
         }
         Ok(ToolExecutionResult::success("search_tools", output))
     }
-
 }

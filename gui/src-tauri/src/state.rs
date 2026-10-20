@@ -93,7 +93,7 @@ pub struct AppState {
     /// 在 setup 钩子中由 run() 里解析到的 cli_project_root 写入
     pub cli_pending_project_root: Arc<RwLock<Option<String>>>,
     pub(crate) is_second_instance: bool,
-    // ── 借鉴 MiMo-Code 的新增模块 ──
+    // ── 新增模块 ──
     /// 仪表盘 session 级增量缓存（用 metadata.updated_at 校验）
     pub dashboard_session_cache: Arc<tokio::sync::Mutex<HashMap<String, DashboardSessionCache>>>,
     /// 持久化记忆存储（SQLite FTS5 + Markdown 双层存储）
@@ -417,7 +417,7 @@ impl AppState {
             String,
         >::new()));
 
-        // 借鉴 jcode `prune_old_backups`：启动时后台清理过期 .bak 备份（保留 30 天）
+        // 启动时后台清理过期 .bak 备份（保留 30 天）
         session_store.spawn_backup_prune_task(30);
 
         // v1.0.410 修复：状态栏思考级别必须从配置初始化。
@@ -456,7 +456,7 @@ impl AppState {
             project_root: Arc::new(RwLock::new(".".to_string())),
             cli_pending_project_root: Arc::new(RwLock::new(None)),
             is_second_instance,
-            // 借鉴 MiMo-Code 的新增模块
+            // 新增模块
             memory_store: Arc::new(RwLock::new(memory_store)),
             mode_state: Arc::new(RwLock::new(mode_state)),
             current_iteration_count,

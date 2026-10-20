@@ -1055,6 +1055,9 @@ pub async fn update_install(
 
     // 5) 立即退出当前进程（让已 detach 的 .cmd 引导脚本接管）
     //    Windows 上 exit 会关闭进程，此时 install_update.cmd 已独立运行，会拉起 GUI 安装向导
+    // 取证：主动退出也必须留痕，否则 crash.log 停在 HEARTBEAT，事后无法区分
+    // 「更新器退出」与「闪退」。
+    crate::crash_log::record("UPDATE", "安装引导已启动，进程主动退出等待替换");
     std::process::exit(0);
 }
 
@@ -1225,7 +1228,9 @@ mod tests {
             serde_json::json!({"tag_name": "v1.0.430"}),
         ];
         assert_eq!(
-            pick_latest_release(&mixed).unwrap()["tag_name"].as_str().unwrap(),
+            pick_latest_release(&mixed).unwrap()["tag_name"]
+                .as_str()
+                .unwrap(),
             "v1.0.431"
         );
 
@@ -1235,8 +1240,7 @@ mod tests {
             serde_json::json!({"tag_name": "v1.0.432"}),
         ];
         assert_eq!(
-            pick_latest_release(&with_placeholder)
-                .unwrap()["tag_name"]
+            pick_latest_release(&with_placeholder).unwrap()["tag_name"]
                 .as_str()
                 .unwrap(),
             "v1.0.432"
@@ -1265,7 +1269,8 @@ mod tests {
             }),
         ];
 
-        let (_latest, tag, available) = decide_update("1.0.430", &releases).expect("应有有效 release");
+        let (_latest, tag, available) =
+            decide_update("1.0.430", &releases).expect("应有有效 release");
         assert_eq!(tag, "v1.0.431");
         assert!(available, "v1.0.430 用户必须能看到 v1.0.431 的更新");
 

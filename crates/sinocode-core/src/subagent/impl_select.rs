@@ -358,5 +358,4 @@ impl SubagentManager {
             TaskComplexity::Medium
         }
     }
-
 }

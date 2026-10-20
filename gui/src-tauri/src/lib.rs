@@ -277,6 +277,9 @@ pub fn run() {
     // 早于 tracing init：日志系统本身起不来时，这条通道仍然可用。
     crash_log::init();
     crash_log::record_startup();
+    // 原生异常（访问违例 / abort / 栈溢出）不经过 panic hook：
+    // 顶层异常过滤器负责在进程死前写 NATIVE_CRASH + 落 minidump。
+    crash_log::install_native_crash_handler();
     install_panic_hook();
     // 上次运行残留的 active_pids 且 PID 已死 → 上次是异常退出（崩溃/被终止），
     // 而不是走过退出流程的正常关闭。
@@ -447,7 +450,7 @@ pub fn run() {
     }
 
     // ── 运行时前置初始化（G17 权限加固 + G18 启动打点 + G20 配置重载回调） ──
-    // 借鉴 jcode 启动流程：在日志系统就绪后、业务逻辑前执行一键加固和打点
+    // 在日志系统就绪后、业务逻辑前执行一键加固和打点
     sinocode_core::init_runtime_prerequisites("gui");
 
     // ── 启动后台会话备份清理任务（G19） ──
@@ -1246,7 +1249,7 @@ Start-Sleep -Milliseconds 300
             commands::changes::accept_all_session_changes,
             commands::changes::accept_session_file,
             commands::changes::clear_session_changes,
-            // 持久化记忆（借鉴 MiMo-Code）
+            // 持久化记忆
             commands::memory::memory_list,
             commands::memory::memory_search,
             commands::memory::memory_add,

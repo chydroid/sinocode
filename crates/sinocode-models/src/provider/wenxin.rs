@@ -27,7 +27,7 @@ const WENXIN_TOKEN_DEFAULT_TTL_SECS: i64 = 30 * 24 * 3600;
 impl WenxinProvider {
     /// 创建新的文心一言提供商实例
     pub fn new(config: ProviderConfig) -> ModelResult<Self> {
-        // 借鉴 jcode：使用共享 HTTP 客户端配置（HTTP/2 keepalive + 连接池）
+        // 使用共享 HTTP 客户端配置（HTTP/2 keepalive + 连接池）
         let client = build_shared_client_builder()
             // 不设 client 级全局 timeout：全局 timeout 覆盖整个请求生命周期（含流式响应体读取），
             // 会让超过 120s 的流式响应被 reqwest 以 "error decoding response body: operation timed out"

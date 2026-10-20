@@ -17,7 +17,8 @@ use axum::http::Method;
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::{routing::delete, routing::get, routing::post, routing::put, Router};
-use sinocode_core::{SinoCodeConfig, ConfigWatcher, SessionStore};
+use session_router::SessionEventRouter;
+use sinocode_core::{ConfigWatcher, SessionStore, SinoCodeConfig};
 use sinocode_models::router::ModelRouter;
 use sinocode_plugins::runtime::{PluginRuntime, PluginRuntimeSkillLoader};
 use sinocode_sandbox::config::SandboxConfig;
@@ -25,7 +26,6 @@ use sinocode_sandbox::guard::SandboxGuard;
 use sinocode_tools::executor::ToolExecutor;
 use sinocode_tools::registry::ToolRegistry;
 use sinocode_tools::types::ToolContext;
-use session_router::SessionEventRouter;
 use state::AppState;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -261,7 +261,7 @@ async fn main() -> anyhow::Result<()> {
     // 在 config 被 move 之前提取服务器监听地址
     let server_addr = format!("{}:{}", config.server.host, config.server.port);
 
-    // 借鉴 jcode `prune_old_backups`：启动时后台清理过期 .bak 备份（保留 30 天）
+    // 启动时后台清理过期 .bak 备份（保留 30 天）
     let session_store = Arc::new(session_store);
     session_store.spawn_backup_prune_task(30);
 

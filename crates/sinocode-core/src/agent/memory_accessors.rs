@@ -4,8 +4,35 @@
 
 use super::*;
 
-impl AgentLoop {
+/// 判断一条用户消息是否「整体就是纯寒暄/客套」——
+/// 仅用于决定要不要跳过持久记忆检索：纯寒暄与任何记忆的命中都只可能是偶然的子串巧合，
+/// 注入无关旧记忆只会污染上下文、白耗 token。
+///
+/// 判定很保守：先去掉空白与中英文标点、统一小写，再与已知寒暄词**精确**比对，
+/// 命中才算寒暄。像"继续""重试""往下""好的"这类短但语义明确的消息**不会**命中，
+/// 因此照常检索（这类续做指令最需要历史记忆）。
+fn is_greeting_only(user_message: &str) -> bool {
+    /// 已知纯寒暄/客套词（比较前已去掉空白与标点、转小写）。
+    const GREETINGS: &[&str] = &[
+        "你好", "您好", "hi", "hello", "hey", "嗨", "哈喽", "嗯", "在吗", "ok", "okay",
+        "早上好", "晚安", "谢谢", "thanks", "thankyou", "谢了",
+    ];
+    let normalized: String = user_message
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .filter(|c| {
+            !matches!(
+                c,
+                '。' | '，' | '！' | '？' | '、' | '；' | '：' | '“' | '”' | '‘' | '’'
+                    | '.' | ',' | '!' | '?' | ';' | ':' | '~' | '…'
+            )
+        })
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    GREETINGS.contains(&normalized.as_str())
+}
 
+impl AgentLoop {
     /// 设置长期记忆管理器
     pub fn set_memory(&mut self, memory: MemoryManager) {
         info!(
@@ -62,6 +89,16 @@ impl AgentLoop {
     /// 消息文本——一旦形成即字节固定，处于可滚动命中的历史缓存区。
     pub async fn retrieve_persistent_memory(&mut self, user_message: &str) -> Option<String> {
         let store = self.persistent_memory.as_ref()?;
+        // v1.0.492（token 精简 + 相关性门槛）：仅当用户消息**整体就是一句寒暄/客套**
+        // 时跳过检索。此前用「字符数 < 4」做门槛，会误杀"继续""重试""往下"这类极短
+        // 但语义明确的续做指令——它们恰恰指向上一轮未完成的任务，最需要历史/持久记忆，
+        // 绝不能当成寒暄跳过（用户已明确指出）。
+        // 改用「精确匹配问候语黑名单」：先去掉空白与中英文标点、统一小写，再与黑名单
+        // 逐一精确比对；命中才算寒暄。这样"你好""hi""ok"被跳过，而"继续"等短指令自然通过。
+        if is_greeting_only(user_message) {
+            tracing::debug!("持久记忆检索跳过：用户消息为纯寒暄");
+            return None;
+        }
         // 仅使用读锁，并在同步查询完成后立即释放，避免长时间持有写锁阻塞其他任务
         let memory_context = {
             let guard = store.read().await;
@@ -326,7 +363,7 @@ impl AgentLoop {
         }
 
         // 加载项目指令文件（AGENTS.md / SINOCODE.md / CLAUDE.md）并注入上下文
-        // 对标 Claude Code 和 Codex 的 AGENTS.md 自动注入机制
+        // 对标 AGENTS.md 自动注入机制
         if let Some(instructions) = crate::context::load_project_instructions(&root) {
             if let Err(e) = self
                 .context
@@ -597,5 +634,33 @@ impl AgentLoop {
     /// 获取待审批的计划步骤
     pub fn planned_steps(&self) -> &[PlannedStep] {
         &self.planned_steps
+    }
+}
+
+#[cfg(test)]
+mod greeting_gate_tests {
+    use super::is_greeting_only;
+
+    #[test]
+    fn skips_pure_greetings_and_acks() {
+        for s in ["你好", "您好。", "HI", " hi ", "hello!", "ok", "OK", "嗯", "在吗？", "谢谢"] {
+            assert!(is_greeting_only(s), "应判为纯寒暄: {s:?}");
+        }
+    }
+
+    #[test]
+    fn keeps_short_continuation_instructions() {
+        // 关键回归：这些极短但语义明确的续做指令**不能**被判为寒暄，
+        // 否则会跳过持久记忆检索，丢掉上一轮任务所需的上下文。
+        for s in ["继续", "重试", "往下", "接着", "好的", "继续吧", "go on", "next"] {
+            assert!(!is_greeting_only(s), "不应判为寒暄: {s:?}");
+        }
+    }
+
+    #[test]
+    fn keeps_greeting_with_real_request() {
+        for s in ["你好，帮我改下这个 bug", "hi, fix the build", "在吗，刚才那个任务"] {
+            assert!(!is_greeting_only(s), "问候+真实请求不应判为寒暄: {s:?}");
+        }
     }
 }

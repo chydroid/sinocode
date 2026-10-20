@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - 自开发能力 (Self-Development)
 // =============================================================================
-// 借鉴 jcode `jcode-selfdev-types` 的自开发设计：
+// 自开发设计：
 // 让 Agent 能够检测、修改和优化自身的代码和配置。
 //
 // ⚠️ 模块状态：孤岛模块（island）
@@ -11,7 +11,7 @@
 //
 // 核心概念：
 // - SelfDevCapability：自开发能力类型（配置调优、插件开发、Prompt 优化等）
-// - SelfDevProfile：自开发编译配置（借鉴 jcode 的 selfdev profile）
+// - SelfDevProfile：自开发编译配置（selfdev profile）
 // - SelfDevContext：自开发上下文（当前项目的结构和配置）
 // - SelfDevPlanner：自开发规划器（分析需求并生成改进计划）
 // - SelfDevExecutor：自开发执行器（执行改进计划）
@@ -31,7 +31,7 @@ use std::path::PathBuf;
 // 自开发能力类型
 // =============================================================================
 
-/// 自开发能力类型（借鉴 jcode `SelfDevCapability`）
+/// 自开发能力类型
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum SelfDevCapability {
@@ -85,7 +85,7 @@ impl SelfDevCapability {
 // 自开发编译配置
 // =============================================================================
 
-/// 自开发编译配置（借鉴 jcode 的 `[profile.selfdev]`）
+/// 自开发编译配置（`[profile.selfdev]`）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SelfDevProfile {
     /// 优化级别（0-3）
@@ -186,7 +186,7 @@ impl SelfDevProfile {
 // 自开发上下文
 // =============================================================================
 
-/// 自开发上下文（借鉴 jcode `SelfDevContext`）
+/// 自开发上下文
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SelfDevContext {
     /// 项目根目录
@@ -370,7 +370,7 @@ fn count_files_recursive(
 // 自开发计划
 // =============================================================================
 
-/// 自开发计划（借鉴 jcode `SelfDevPlan`）
+/// 自开发计划
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SelfDevPlan {
     /// 计划 ID
@@ -448,7 +448,7 @@ pub enum SelfDevAction {
 // 自开发规划器
 // =============================================================================
 
-/// 自开发规划器（借鉴 jcode `SelfDevPlanner`）
+/// 自开发规划器
 pub struct SelfDevPlanner {
     /// 项目上下文
     pub context: SelfDevContext,
@@ -604,7 +604,7 @@ pub struct SelfDevResult {
     pub duration_ms: u64,
 }
 
-/// 自开发执行器（借鉴 jcode `SelfDevExecutor`）
+/// 自开发执行器
 pub struct SelfDevExecutor {
     /// 上下文
     pub context: SelfDevContext,

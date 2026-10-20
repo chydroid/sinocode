@@ -2,12 +2,12 @@
 // 状态：publish 端已全面接入（subscribe 端暂未接入消费方）
 // =============================================================================
 // R10-DEEP-015 更新：所有 9 个事件的 publish_* 便捷函数现已被生产代码调用：
-//   - publish_tool_started / publish_tool_completed  → agent.rs 工具执行路径
-//   - publish_session_started / publish_session_ended → agent.rs 会话生命周期
-//   - publish_file_touched                           → agent.rs::record_file_activity
-//   - publish_context_compacted                      → agent.rs::step_compact / force_compact_context
+//   - publish_tool_started / publish_tool_completed  → agent/ 工具执行路径
+//   - publish_session_started / publish_session_ended → agent/ 会话生命周期
+//   - publish_file_touched                           → agent/ 的 record_file_activity
+//   - publish_context_compacted                      → agent/ 的 step_compact / force_compact_context
 //   - publish_mission_status_changed                 → mission.rs::set_status / set_blocked
-//   - publish_error                                  → agent.rs 主循环 6 个错误分支
+//   - publish_error                                  → agent/ 主循环 6 个错误分支
 //   - publish_custom                                 → 保留给业务侧自定义事件
 //
 // subscribe 端仍未被任何模块消费，事件因 subscriber_count == 0 在 publish 中被丢弃
@@ -16,7 +16,7 @@
 // =============================================================================
 // SinoCode Core - 统一事件总线 (Event Bus)
 // =============================================================================
-// 借鉴 jcode `bus`：
+
 // - 定义统一的事件类型体系，供多模块发布订阅
 // - 进程级广播通道，支持多个订阅者
 // - 解耦模块间的事件通知，替代各模块自定义回调
@@ -59,11 +59,11 @@ fn ensure_init() {
     }
 }
 
-/// 事件类型（借鉴 jcode `ToolEvent` / `TodoEvent` / `FileOp` 等）
+/// 事件类型（/ `TodoEvent` / `FileOp` 等）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BusEvent {
-    /// 工具执行事件（借鉴 jcode `ToolEvent`）
+    /// 工具执行事件
     ToolStarted {
         session_id: String,
         tool_call_id: String,
@@ -78,7 +78,7 @@ pub enum BusEvent {
         duration_ms: u64,
         timestamp: String,
     },
-    /// 文件操作事件（借鉴 jcode `FileOp` / `FileTouch`）
+    /// 文件操作事件（/ `FileTouch`）
     FileTouched {
         session_id: String,
         path: String,
@@ -125,7 +125,7 @@ pub enum BusEvent {
     },
 }
 
-/// 文件操作类型（借鉴 jcode `FileOp`）
+/// 文件操作类型
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FileOp {
@@ -176,7 +176,7 @@ impl Subscription {
     }
 }
 
-/// 发布事件（借鉴 jcode Pub/Sub 模式）
+/// 发布事件（模式）
 ///
 /// 所有订阅者都会收到事件副本。无订阅者时事件被丢弃。
 pub fn publish(event: BusEvent) {
@@ -199,7 +199,7 @@ pub fn publish(event: BusEvent) {
     }
 }
 
-/// 订阅事件总线（借鉴 jcode Pub/Sub 模式）
+/// 订阅事件总线（模式）
 ///
 /// 返回订阅句柄，可通过 `recv()` 接收事件。
 /// 可同时存在多个订阅者。

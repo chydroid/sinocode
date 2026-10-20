@@ -1,7 +1,7 @@
 // =============================================================================
 // SinoCode Core - Hooks 生命周期系统 (Agent Lifecycle Hooks)
 // =============================================================================
-// 借鉴 Cline 的 hooks 系统和 Claude Code 的 hooks 机制：
+// hooks 系统和 hooks 机制：
 // - 在 Agent 生命周期的关键节点注入自定义行为
 // - 支持多种事件类型：PreToolUse、PostToolUse、PreAgentLoop、PostAgentLoop 等
 // - 支持用户自定义 hooks 配置（JSON 文件）
@@ -9,7 +9,7 @@
 // - 支持条件触发（基于工具名、状态等）
 //
 // ⚠️ 模块状态：孤岛模块（island）
-//    - sinocode-core 的 hooks 模块已完整实现，但 agent.rs 实际使用的是
+//    - sinocode-core 的 hooks 模块已完整实现，但 agent/ 实际使用的是
 //      sinocode-plugins 的 HookManager（sinocode_plugins::hooks::HookManager）
 //    - 两个模块功能重叠，需要统一
 //    - 接入计划：将本模块的类型定义与 sinocode-plugins 的 HookManager 整合

@@ -86,9 +86,12 @@ const SHOWN_BODY_LEN: usize = 300;
 /// - JSON /plain text：折叠空白后按长度截断（超长附「…（已截断）」标记，不静默丢内容）；
 /// - 空体：明确写「（响应体为空）」，避免错误文案以冒号结尾显得残缺。
 pub fn summarize_http_body(body: &str) -> String {
-    let head_probe = body.chars().take(200).collect::<String>().to_ascii_lowercase();
-    let looks_like_html =
-        head_probe.contains("<!doctype html") || head_probe.contains("<html");
+    let head_probe = body
+        .chars()
+        .take(200)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let looks_like_html = head_probe.contains("<!doctype html") || head_probe.contains("<html");
 
     if looks_like_html {
         let title = extract_html_title(body);
@@ -117,7 +120,10 @@ fn extract_html_title(body: &str) -> Option<String> {
     let start = lower.find("<title")?;
     let gt = body[start..].find('>')? + start + 1;
     let end = lower[gt..].find("</title")? + gt;
-    let title = body[gt..end].split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = body[gt..end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     Some(title.chars().take(120).collect())
 }
 
@@ -230,15 +236,27 @@ mod tests {
             "HTML 标签必须被剥离，不得进入用户可见文案: {}",
             s
         );
-        assert!(!s.contains("some very long page body"), "正文必须被省略: {}", s);
+        assert!(
+            !s.contains("some very long page body"),
+            "正文必须被省略: {}",
+            s
+        );
     }
 
     #[test]
     fn summarize_body_truncates_plain_text_with_marker() {
         let long = "错误信息".repeat(500);
         let s = summarize_http_body(&long);
-        assert!(s.chars().count() <= SHOWN_BODY_LEN + 16, "必须截断: len={}", s.chars().count());
-        assert!(s.contains("已截断"), "截断必须显式标记，不得静默丢弃: {}", s);
+        assert!(
+            s.chars().count() <= SHOWN_BODY_LEN + 16,
+            "必须截断: len={}",
+            s.chars().count()
+        );
+        assert!(
+            s.contains("已截断"),
+            "截断必须显式标记，不得静默丢弃: {}",
+            s
+        );
     }
 
     #[test]
@@ -252,7 +270,11 @@ mod tests {
     fn http_hints_cover_actionable_statuses() {
         // 会话实证那次是 403 —— 必须给出可行动的建议，而不是一串 HTML
         let h403 = http_status_hint(403);
-        assert!(h403.contains("权限") || h403.contains("Key"), "403 提示需指明权限: {}", h403);
+        assert!(
+            h403.contains("权限") || h403.contains("Key"),
+            "403 提示需指明权限: {}",
+            h403
+        );
         assert!(!http_status_hint(401).is_empty());
         assert!(!http_status_hint(429).is_empty());
         assert!(!http_status_hint(500).is_empty());
