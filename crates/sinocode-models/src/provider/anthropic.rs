@@ -4,6 +4,13 @@
 
 use super::*;
 
+/// Anthropic 1 小时缓存 TTL 所需的 beta 标识。
+///
+/// `cache_control.ttl = "1h"` 只对开通了 extended cache TTL 的账号/模型生效；
+/// 缺少该 beta 权限时 API 返回 400。请求头形如
+/// `anthropic-beta: extended-cache-ttl-2025-04-11`。
+const EXTENDED_CACHE_TTL_BETA: &str = "extended-cache-ttl-2025-04-11";
+
 /// Anthropic API 提供商
 ///
 /// 支持 Anthropic 的 Messages API。
@@ -14,6 +21,13 @@ pub struct AnthropicProvider {
 
     /// HTTP 客户端
     client: reqwest::Client,
+
+    /// 1 小时缓存 TTL 是否仍然可用。
+    ///
+    /// `cache_control.ttl = "1h"` 需要账号具备 `extended-cache-ttl` beta 权限，
+    /// 未开通时 Anthropic 直接返回 400。一旦确认被拒即置 false，此后所有请求
+    /// 都按默认 5 分钟 TTL 构造，避免每轮都白跑一次 400 往返。
+    cache_ttl_1h_ok: AtomicBool,
 }
 
 impl AnthropicProvider {
@@ -49,13 +63,165 @@ impl AnthropicProvider {
             .build()
             .map_err(ModelError::HttpError)?;
 
-        Ok(Self { config, client })
+        Ok(Self {
+            config,
+            client,
+            cache_ttl_1h_ok: AtomicBool::new(true),
+        })
+    }
+
+    /// 读取配置的缓存断点 TTL 选项
+    ///
+    /// 来源为 `ProviderConfig.extra["cache_ttl"]`（由用户配置层的
+    /// `[[general.providers]] cache_ttl` 注入）。仅 `"1h"` 生效——Anthropic
+    /// 支持 `5m`（默认）与 `1h` 两个 TTL；`1h` 让长会话在空闲超过 5 分钟后
+    /// 仍能命中前缀缓存，避免按写入价重建整段前缀。
+    /// 未配置或取值非法时返回 `None`（保持默认 5 分钟行为）。
+    fn cache_ttl_option(&self) -> Option<&str> {
+        // 已被 API 拒绝过（缺 extended-cache-ttl beta 权限）→ 永久按默认 5 分钟走
+        if !self.cache_ttl_1h_ok.load(Ordering::Relaxed) {
+            return None;
+        }
+        match self.config.extra.get("cache_ttl").map(|s| s.trim()) {
+            Some("1h") => Some("1h"),
+            Some(other) if !other.is_empty() => {
+                tracing::warn!(
+                    "Anthropic cache_ttl 取值非法（{other}），已忽略（可选值：5m / 1h）"
+                );
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// 读取配置的缓存路由键
+    ///
+    /// 来源为 `ProviderConfig.extra["cache_routing_key"]`（由用户配置层的
+    /// `[[general.providers]] cache_routing_key` 注入）。用于 Anthropic 的
+    /// `metadata.user_id`——相同 user_id 的请求会被路由到同一缓存区域，
+    /// 提升前缀缓存命中率。未配置时不发送 `metadata` 字段。
+    fn cache_routing_key(&self) -> Option<&str> {
+        self.config
+            .extra
+            .get("cache_routing_key")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 构造 Anthropic 缓存断点标记
+    ///
+    /// `cache_ttl` 为 `Some("1h")` 时使用 1 小时 TTL，其余情况保持 Anthropic
+    /// 默认的 ephemeral（5 分钟 TTL）。
+    fn cache_control_marker(cache_ttl: Option<&str>) -> serde_json::Value {
+        match cache_ttl {
+            Some("1h") => serde_json::json!({"type": "ephemeral", "ttl": "1h"}),
+            _ => serde_json::json!({"type": "ephemeral"}),
+        }
+    }
+
+    /// 构造 Anthropic 请求构建器
+    ///
+    /// `cache_ttl` 为 `Some("1h")` 时附带 `anthropic-beta` 头——Anthropic 要求
+    /// 账号开通 extended cache TTL 且请求携带该 beta 标识，才接受
+    /// `cache_control.ttl = "1h"`，否则返回 400。
+    fn build_request(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+        cache_ttl: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let builder = self.client.post(url).json(body);
+        if cache_ttl == Some("1h") {
+            builder.header("anthropic-beta", EXTENDED_CACHE_TTL_BETA)
+        } else {
+            builder
+        }
+    }
+
+    /// 递归剥离请求体中所有 `cache_control.ttl` 字段
+    ///
+    /// 用于 1h TTL 被拒后的降级重试：保留 ephemeral 断点本身（默认 5 分钟 TTL
+    /// 仍然有效），只移除显式的 1h 声明。
+    fn strip_cache_ttl(body: &mut serde_json::Value) {
+        match body {
+            serde_json::Value::Object(map) => {
+                if let Some(serde_json::Value::Object(cache_control)) = map.get_mut("cache_control")
+                {
+                    cache_control.remove("ttl");
+                }
+                for value in map.values_mut() {
+                    Self::strip_cache_ttl(value);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items.iter_mut() {
+                    Self::strip_cache_ttl(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 判断错误是否为 400 类客户端错误
+    fn is_bad_request(err: &ModelError) -> bool {
+        match err {
+            ModelError::ApiError(msg) => msg.contains("400") || msg.contains("Bad Request"),
+            _ => false,
+        }
+    }
+
+    /// 发送请求；1h TTL 被拒时降级为默认 5 分钟后重试
+    ///
+    /// `cache_control.ttl = "1h"` 依赖账号开通 extended cache TTL 权限，否则
+    /// Anthropic 返回 400。此处一旦确认是 400 且本轮携带了 1h TTL，即永久关闭
+    /// 该 provider 的 1h TTL 能力（`cache_ttl_1h_ok`），剥离所有 ttl 字段后
+    /// 重试一次，后续请求不再白跑 400 往返。
+    async fn send_with_ttl_fallback(
+        &self,
+        url: &str,
+        body: &mut serde_json::Value,
+        cache_ttl: Option<&str>,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> ModelResult<reqwest::Response> {
+        let response = request_with_retry(
+            &self.client,
+            self.build_request(url, body, cache_ttl),
+            DEFAULT_MAX_RETRIES,
+            cancel,
+        )
+        .await;
+
+        let err = match response {
+            Ok(resp) => return Ok(resp),
+            Err(e) => e,
+        };
+
+        if cache_ttl != Some("1h") || !Self::is_bad_request(&err) {
+            return Err(err);
+        }
+
+        tracing::warn!(
+            "Anthropic 拒绝 1h 缓存 TTL（缺 extended-cache-ttl beta 权限），已降级为默认 5 分钟 TTL"
+        );
+        self.cache_ttl_1h_ok.store(false, Ordering::Relaxed);
+        Self::strip_cache_ttl(body);
+
+        request_with_retry(
+            &self.client,
+            self.build_request(url, body, None),
+            DEFAULT_MAX_RETRIES,
+            cancel,
+        )
+        .await
     }
 
     /// 将 OpenAI 格式的工具定义转换为 Anthropic 格式
     ///
     /// 为最后一个工具添加 cache_control，支持 Prompt Caching 降低延迟和成本。
-    fn convert_tools(tools: &[ToolDefinition]) -> Vec<serde_json::Value> {
+    fn convert_tools(
+        tools: &[ToolDefinition],
+        cache_ttl: Option<&str>,
+    ) -> Vec<serde_json::Value> {
         tools
             .iter()
             .enumerate()
@@ -67,7 +233,7 @@ impl AnthropicProvider {
                 });
                 // 为最后一个工具添加 cache_control
                 if i == tools.len() - 1 {
-                    tool_json["cache_control"] = serde_json::json!({"type": "ephemeral"});
+                    tool_json["cache_control"] = Self::cache_control_marker(cache_ttl);
                 }
                 tool_json
             })
@@ -81,7 +247,10 @@ impl AnthropicProvider {
     /// 内容）不进 system 字段——它位于 tools 断点之前，留在 system 中会使
     /// tools 缓存逐轮失效，改由 [`Self::relocate_dynamic_system`] 注入当轮
     /// 最后一条 user 消息。
-    pub(super) fn build_anthropic_system_blocks(messages: &[ChatMessage]) -> (Vec<serde_json::Value>, String) {
+    pub(super) fn build_anthropic_system_blocks(
+        messages: &[ChatMessage],
+        cache_ttl: Option<&str>,
+    ) -> (Vec<serde_json::Value>, String) {
         let mut stable = Vec::new();
         let mut dynamic_parts: Vec<String> = Vec::new();
         // R-v1.0.384（缓存修复）：只提取【开头连续】的 system 消息。运行过程中
@@ -101,7 +270,7 @@ impl AnthropicProvider {
                 stable.push(serde_json::json!({
                     "type": "text",
                     "text": text,
-                    "cache_control": {"type": "ephemeral"},
+                    "cache_control": Self::cache_control_marker(cache_ttl),
                 }));
             }
         }
@@ -155,7 +324,11 @@ impl AnthropicProvider {
     /// 动态文本落在每轮本来就变化的最新 user/tool_result 消息中，历史消息
     /// 一旦形成即字节固定，因此 system→tools→历史前缀全程稳定，缓存断点可
     /// 逐轮滚动命中。
-    pub(super) fn relocate_dynamic_system(messages: &mut Vec<serde_json::Value>, dynamic_text: &str) {
+    pub(super) fn relocate_dynamic_system(
+        messages: &mut Vec<serde_json::Value>,
+        dynamic_text: &str,
+        cache_ttl: Option<&str>,
+    ) {
         if !dynamic_text.is_empty() {
             match messages
                 .iter()
@@ -170,7 +343,7 @@ impl AnthropicProvider {
         }
         if messages.len() >= 2 {
             let idx = messages.len() - 2;
-            Self::mark_last_block_cached(&mut messages[idx]);
+            Self::mark_last_block_cached(&mut messages[idx], cache_ttl);
         }
     }
 
@@ -192,18 +365,18 @@ impl AnthropicProvider {
 
     /// 在消息的最后一个 content block 上标记 ephemeral 缓存断点（字符串 content
     /// 自动升级为单元素数组）。
-    fn mark_last_block_cached(message: &mut serde_json::Value) {
+    fn mark_last_block_cached(message: &mut serde_json::Value, cache_ttl: Option<&str>) {
         let content = message["content"].take();
         message["content"] = match content {
             serde_json::Value::String(s) => serde_json::json!([{
                 "type": "text",
                 "text": s,
-                "cache_control": {"type": "ephemeral"},
+                "cache_control": Self::cache_control_marker(cache_ttl),
             }]),
             serde_json::Value::Array(mut arr) => {
                 if let Some(last) = arr.last_mut() {
                     if last.get("cache_control").is_none() {
-                        last["cache_control"] = serde_json::json!({"type": "ephemeral"});
+                        last["cache_control"] = Self::cache_control_marker(cache_ttl);
                     }
                 }
                 serde_json::Value::Array(arr)
@@ -361,10 +534,12 @@ impl ModelProvider for AnthropicProvider {
         // Tier1 静态前缀、Tier2 半动态中段各是一个 ephemeral 断点；
         // Tier3 动态后缀（sinocode_dynamic 标记）不进 system 字段，重定位到
         // 当轮最后一条 user 消息——否则逐轮变化的它会让 tools 断点失效。
-        let (system_blocks, dynamic_text) = Self::build_anthropic_system_blocks(&request.messages);
+        let cache_ttl = self.cache_ttl_option();
+        let (system_blocks, dynamic_text) =
+            Self::build_anthropic_system_blocks(&request.messages, cache_ttl);
         // R-v1.0.384：仅移除头部连续 system；历史中部 system 降级为原位 user。
         Self::hoist_leading_system_messages(&mut messages);
-        Self::relocate_dynamic_system(&mut messages, &dynamic_text);
+        Self::relocate_dynamic_system(&mut messages, &dynamic_text, cache_ttl);
 
         // 构建 Anthropic 请求体
         let mut body = serde_json::json!({
@@ -378,10 +553,16 @@ impl ModelProvider for AnthropicProvider {
             body["system"] = serde_json::json!(system_blocks);
         }
 
+        // 缓存路由键（metadata.user_id）：相同 user_id 的请求会被路由到同一缓存
+        // 区域，提升前缀缓存命中率；未配置时不发送该字段。
+        if let Some(routing_key) = self.cache_routing_key() {
+            body["metadata"] = serde_json::json!({"user_id": routing_key});
+        }
+
         // R1.3f: 仅在 tools 非空时设置，避免发送 "tools": [] 导致 Anthropic 400 错误
         if let Some(ref tools) = request.tools {
             if !tools.is_empty() {
-                body["tools"] = serde_json::json!(Self::convert_tools(tools));
+                body["tools"] = serde_json::json!(Self::convert_tools(tools, cache_ttl));
             }
         }
 
@@ -420,13 +601,14 @@ impl ModelProvider for AnthropicProvider {
             request.messages.len()
         );
 
-        let response = request_with_retry(
-            &self.client,
-            self.client.post(&url).json(&body),
-            DEFAULT_MAX_RETRIES,
-            request.cancel_token.as_ref(),
-        )
-        .await?;
+        let response = self
+            .send_with_ttl_fallback(
+                &url,
+                &mut body,
+                cache_ttl,
+                request.cancel_token.as_ref(),
+            )
+            .await?;
 
         // 解析 Anthropic 响应并转换为统一格式
         // R16-DEEP-043: 为 body 读取添加超时，防止慢速滴注响应体导致挂起
@@ -555,10 +737,12 @@ impl ModelProvider for AnthropicProvider {
         // 同 chat()：Tier1/Tier2 稳定块带 ephemeral 断点；Tier3 动态后缀
         // （sinocode_dynamic 标记）重定位到最后一条 user 消息；倒数第二条
         // 消息放置覆盖对话历史的第 4 断点。
-        let (system_blocks, dynamic_text) = Self::build_anthropic_system_blocks(&request.messages);
+        let cache_ttl = self.cache_ttl_option();
+        let (system_blocks, dynamic_text) =
+            Self::build_anthropic_system_blocks(&request.messages, cache_ttl);
         // R-v1.0.384：仅移除头部连续 system；历史中部 system 降级为原位 user。
         Self::hoist_leading_system_messages(&mut messages);
-        Self::relocate_dynamic_system(&mut messages, &dynamic_text);
+        Self::relocate_dynamic_system(&mut messages, &dynamic_text, cache_ttl);
 
         // 构建请求体
         let mut body = serde_json::json!({
@@ -573,9 +757,14 @@ impl ModelProvider for AnthropicProvider {
             body["system"] = serde_json::json!(system_blocks);
         }
 
+        // 缓存路由键（metadata.user_id）：同 chat()，相同 user_id 路由到同一缓存区域。
+        if let Some(routing_key) = self.cache_routing_key() {
+            body["metadata"] = serde_json::json!({"user_id": routing_key});
+        }
+
         if let Some(ref tools) = request.tools {
             if !tools.is_empty() {
-                body["tools"] = serde_json::json!(Self::convert_tools(tools));
+                body["tools"] = serde_json::json!(Self::convert_tools(tools, cache_ttl));
             }
         }
 
@@ -614,10 +803,10 @@ impl ModelProvider for AnthropicProvider {
 
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
-            request_with_retry(
-                &self.client,
-                self.client.post(&url).json(&body),
-                DEFAULT_MAX_RETRIES,
+            self.send_with_ttl_fallback(
+                &url,
+                &mut body,
+                cache_ttl,
                 request.cancel_token.as_ref(),
             ),
         )
@@ -717,6 +906,18 @@ impl AnthropicSseStream {
                         token_u32(Some(&msg["usage"]), "cache_read_input_tokens");
                     self.cache_creation_input_tokens =
                         token_u32(Some(&msg["usage"]), "cache_creation_input_tokens");
+                    // 兜底：Anthropic 规范要求 cache_read/cache_creation 均落在
+                    // message_start。若 creation>0 而 read==0 且 usage 对象本身
+                    // 缺失，提示协议字段可能未正确落位（避免静默归零污染命中率）。
+                    if self.cache_creation_input_tokens > 0
+                        && self.cache_read_input_tokens == 0
+                        && msg["usage"].is_null()
+                    {
+                        tracing::debug!(
+                            "Anthropic SSE message_start: usage 对象缺失，\
+                             cache_read/creation 均为 0（协议字段未落位？）"
+                        );
+                    }
                 }
                 // message_start 不产生输出块
                 None
@@ -842,6 +1043,16 @@ impl AnthropicSseStream {
                 let usage = if parsed["usage"].is_object() {
                     let output_tokens = token_u32(Some(&parsed["usage"]), "output_tokens");
                     let input_tokens = self.input_tokens;
+                    if input_tokens == 0 {
+                        // 兜底诊断：正常流中 message_start 一定先于 message_delta
+                        // 到达并携带 usage.input_tokens。此处为 0 说明 message_start
+                        // 缺失或未带 usage——cache_read/creation 也会静默归零，
+                        // 缓存统计与命中率观测全部失真，留痕便于排查协议变更。
+                        tracing::debug!(
+                            "Anthropic 流式响应未收到 message_start 的 usage（input_tokens=0），\
+                             缓存统计将归零——疑似 SSE 事件缺失或协议变更"
+                        );
+                    }
                     // R9-IMPROVE-003 (MODELS-006): cache_read/creation_input_tokens
                     // 在 message_delta 事件中不存在（Anthropic SSE 规范），使用从
                     // message_start 事件中提取并存储的值。

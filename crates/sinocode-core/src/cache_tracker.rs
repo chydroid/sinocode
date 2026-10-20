@@ -16,8 +16,8 @@
 
 use chrono::{DateTime, Utc};
 use sinocode_models::types::{ChatMessage, ToolDefinition};
-use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{LazyLock, Mutex};
 use tracing::{debug, info, warn};
 
 /// 前缀哈希历史记录的最大条数
@@ -417,25 +417,48 @@ struct CacheUsageObservation {
     timestamp: DateTime<Utc>,
 }
 
-static CACHE_USAGE_OBSERVATION: Mutex<Option<CacheUsageObservation>> = Mutex::new(None);
+/// 按 scope（session_id）隔离的命中率观测状态：多 Agent / 子代理并行时
+/// 各自对比各自的上一轮，避免 A 的骤降被拿 B 的上一轮来算（交叉污染）。
+/// 每 session 仅一条记录（约 40 字节），随会话数线性增长，量级可忽略。
+static CACHE_USAGE_OBSERVATION: LazyLock<Mutex<HashMap<String, CacheUsageObservation>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// 命中率骤降判定：上一次命中率高于该值时，本次骤降才值得告警
 const HIT_RATIO_DROP_FROM: f64 = 0.50;
 /// 命中率骤降判定：本次命中率低于该值时触发告警
 const HIT_RATIO_DROP_TO: f64 = 0.10;
+/// 两次观测间隔超过该时长时，视 Anthropic ephemeral 缓存 TTL（5 分钟）
+/// 大概率已过期——骤降归因为 TTL 而非 harness bust，避免用户误判为 bug。
+const CACHE_TTL_GAP: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// 记录一次真实缓存命中率并做骤降诊断
 ///
+/// `scope`：观测隔离键（通常传 session_id）。多 Agent / 子代理并行时
+/// 各自对比各自的上一轮，避免交叉污染；无 session 时传 "main"。
 /// `hit_tokens`：缓存命中的输入 token（`cache_read_input_tokens` /
 /// `prompt_cache_hit_tokens` / `cached_tokens` 归并后的值）
-/// `total_tokens`：总输入 token（`prompt_tokens`，OpenAI 语义已含缓存命中部分）
-///
-/// 前缀哈希稳定（record_request 无违背）但命中率从 >50% 骤降到 <10% 时，
-/// 输出 harness-bust 诊断；若时间窗口内有已知失效记录则归因为预期行为。
-pub fn observe_cache_usage(hit_tokens: u64, total_tokens: u64) {
+/// `total_tokens`：总输入 token，必须用协议感知口径（Anthropic 下含
+/// cache_read + cache_creation；OpenAI 下 prompt_tokens 已含 cached，见
+/// `Usage::billable_input_tokens`）。直接传 `prompt_tokens` 会让 Anthropic
+    /// 命中率被系统性算低。
+        /// `cache_creation_tokens`：本轮缓存写入 token。当 cache_read=0 且
+    /// cache_creation 占 total 半数以上时判定为冷启动（首次建缓存 / 压缩
+    /// 后重建），跳过骤降告警，避免把「首次写缓存」误报为 harness bust。
+    ///
+    /// 前缀哈希稳定（record_request 无违背）但命中率从 >50% 骤降到 <10% 时，
+    /// 输出 harness-bust 诊断；若时间窗口内有已知失效记录则归因为预期行为。
+    pub fn observe_cache_usage(
+    scope: &str,
+    hit_tokens: u64,
+    total_tokens: u64,
+    cache_creation_tokens: u64,
+    ) {
     if total_tokens == 0 {
-        return;
+    return;
     }
+    // 冷启动抑制：本轮首次写缓存（cache_read=0、cache_creation 占绝对
+    // 主导）时，命中率骤降到 0 是「正在建缓存」而非「前缀断裂」，跳过告警。
+    let cold_start = hit_tokens == 0 && cache_creation_tokens * 2 >= total_tokens;
     let ratio = hit_tokens as f64 / total_tokens as f64;
     let now = Utc::now();
     let mut guard = CACHE_USAGE_OBSERVATION.lock().unwrap_or_else(|e| {
@@ -447,48 +470,78 @@ pub fn observe_cache_usage(hit_tokens: u64, total_tokens: u64) {
         });
         e.into_inner()
     });
-    if let Some(prev) = guard.as_ref() {
+    if let Some(prev) = guard.get(scope) {
         if prev.total_tokens > 0 {
             let prev_ratio = prev.hit_tokens as f64 / prev.total_tokens as f64;
             if prev_ratio > HIT_RATIO_DROP_FROM && ratio < HIT_RATIO_DROP_TO {
-                let invalidations = crate::prompt_cache::cache_invalidation_since(prev.timestamp);
-                if invalidations.is_empty() {
-                    tracing::warn!(
-                        "缓存命中率骤降诊断: 命中率 {:.0}% → {:.0}%（total {} → {}），\
-                         前缀哈希未见违背且无已知失效记录 —— 疑似消息序列被意外修改 \
-                         或 provider 端缓存被外部清空（TTL/其他客户端）",
+                // 冷启动抑制：本轮命中=0 且主要是首次写缓存（cache_creation 占
+                // 主导）时，命中率「骤降到 0」是正在建缓存而非前缀断裂，
+                // 不报 harness bust，避免首轮 / 压缩重建后的首次缓存写入误报。
+                if cold_start {
+                    tracing::debug!(
+                        "缓存命中率回落（{:.0}% → {:.0}%）为冷启动：本轮 cache_read=0、\
+                         cache_creation={} 占主导，首次建缓存，无需处理",
                         prev_ratio * 100.0,
                         ratio * 100.0,
-                        prev.total_tokens,
-                        total_tokens
+                        cache_creation_tokens
                     );
                 } else {
-                    tracing::info!(
-                        "缓存命中率骤降已归因（{:.0}% → {:.0}%），失效来源: {:?}",
-                        prev_ratio * 100.0,
-                        ratio * 100.0,
-                        invalidations
-                            .iter()
-                            .map(|r| r.source.as_str())
-                            .collect::<Vec<_>>()
-                    );
+                    let gap = now - prev.timestamp;
+                    let invalidations = crate::prompt_cache::cache_invalidation_since(prev.timestamp);
+                    if !invalidations.is_empty() {
+                        tracing::info!(
+                            "缓存命中率骤降已归因（{:.0}% → {:.0}%），失效来源: {:?}",
+                            prev_ratio * 100.0,
+                            ratio * 100.0,
+                            invalidations
+                                .iter()
+                                .map(|r| r.source.as_str())
+                                .collect::<Vec<_>>()
+                        );
+                    } else if gap > chrono::TimeDelta::seconds(CACHE_TTL_GAP.as_secs() as i64) {
+                        // 两次观测间隔超过 5 分钟：ephemeral 缓存 TTL 已自然过期，
+                        // 本轮全量重建缓存是预期行为，无需按 harness bust 告警。
+                        tracing::info!(
+                            "缓存命中率回落（{:.0}% → {:.0}%），两次请求间隔 {:.0}min 超过 \
+                             ephemeral 缓存 TTL（~5min）—— 属自然过期，下轮已重建缓存，\
+                             无需处理",
+                            prev_ratio * 100.0,
+                            ratio * 100.0,
+                            gap.num_seconds() as f64 / 60.0
+                        );
+                    } else {
+                        tracing::warn!(
+                            "缓存命中率骤降诊断: 命中率 {:.0}% → {:.0}%（total {} → {}），\
+                             前缀哈希未见违背、无已知失效记录、且间隔 {:.0}s 未超 TTL —— \
+                             疑似消息序列被意外修改或 provider 端缓存被外部清空",
+                            prev_ratio * 100.0,
+                            ratio * 100.0,
+                            prev.total_tokens,
+                            total_tokens,
+                            gap.num_seconds()
+                        );
+                    }
                 }
             }
         }
     }
-    *guard = Some(CacheUsageObservation {
-        hit_tokens,
-        total_tokens,
-        timestamp: now,
-    });
+    guard.insert(
+        scope.to_string(),
+        CacheUsageObservation {
+            hit_tokens,
+            total_tokens,
+            timestamp: now,
+        },
+    );
 }
 
 /// 重置缓存命中率观测（测试用）
 #[cfg(test)]
 pub fn reset_cache_usage_observation() {
-    *CACHE_USAGE_OBSERVATION
+    CACHE_USAGE_OBSERVATION
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 /// 检查最近是否有已知的 cache 失效记录可以解释当前违背

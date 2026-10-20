@@ -409,7 +409,7 @@ fn test_anthropic_system_blocks_split_dynamic_suffix() {
         dynamic_system_msg("ITER-7"),
         ChatMessage::user("hi"),
     ];
-    let (blocks, dynamic) = AnthropicProvider::build_anthropic_system_blocks(&msgs);
+    let (blocks, dynamic) = AnthropicProvider::build_anthropic_system_blocks(&msgs, None);
     assert_eq!(blocks.len(), 2, "仅 Tier1/Tier2 稳定块进入 system");
     assert_eq!(blocks[0]["text"], "STATIC");
     assert_eq!(blocks[1]["text"], "SEMI");
@@ -435,7 +435,7 @@ fn test_anthropic_relocate_dynamic_and_history_breakpoint() {
     ];
     let mut converted = provider.convert_messages(&msgs);
     converted.retain(|m| m["role"].as_str() != Some("system"));
-    AnthropicProvider::relocate_dynamic_system(&mut converted, "ITER-7");
+    AnthropicProvider::relocate_dynamic_system(&mut converted, "ITER-7", None);
 
     // 无残留 system 消息
     assert!(!converted.iter().any(|m| m["role"] == "system"));
@@ -484,7 +484,7 @@ fn test_anthropic_relocate_dynamic_appends_to_tool_result_user() {
     ];
     let mut converted = provider.convert_messages(&msgs);
     converted.retain(|m| m["role"].as_str() != Some("system"));
-    AnthropicProvider::relocate_dynamic_system(&mut converted, "ITER-9");
+    AnthropicProvider::relocate_dynamic_system(&mut converted, "ITER-9", None);
 
     let last = converted.last().unwrap();
     assert_eq!(last["role"], "user");
@@ -513,7 +513,7 @@ fn test_anthropic_no_dynamic_no_spurious_breakpoint_on_short_history() {
     let msgs = vec![ChatMessage::system("STATIC"), ChatMessage::user("hi")];
     let mut converted = provider.convert_messages(&msgs);
     converted.retain(|m| m["role"].as_str() != Some("system"));
-    AnthropicProvider::relocate_dynamic_system(&mut converted, "");
+    AnthropicProvider::relocate_dynamic_system(&mut converted, "", None);
     assert_eq!(converted.len(), 1);
     assert_eq!(converted[0]["content"].as_str(), Some("hi"));
     assert!(
@@ -648,7 +648,7 @@ fn test_anthropic_mid_history_system_not_hoisted_to_system_field() {
         ChatMessage::system("运行时策略提示"),
         ChatMessage::user("第二轮输入"),
     ];
-    let (blocks, dynamic) = AnthropicProvider::build_anthropic_system_blocks(&msgs);
+    let (blocks, dynamic) = AnthropicProvider::build_anthropic_system_blocks(&msgs, None);
     assert_eq!(blocks.len(), 2, "仅头部连续 system 进入 system 字段");
     assert_eq!(blocks[0]["text"], "STATIC");
     assert_eq!(blocks[1]["text"], "SEMI");
@@ -660,7 +660,7 @@ fn test_anthropic_mid_history_system_not_hoisted_to_system_field() {
 
     let mut converted = provider.convert_messages(&msgs);
     AnthropicProvider::hoist_leading_system_messages(&mut converted);
-    AnthropicProvider::relocate_dynamic_system(&mut converted, &dynamic);
+    AnthropicProvider::relocate_dynamic_system(&mut converted, &dynamic, None);
 
     let roles: Vec<&str> = converted
         .iter()

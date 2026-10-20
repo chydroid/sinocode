@@ -423,6 +423,7 @@ impl AgentLoop {
                             task_step_statuses: self.state.task_step_statuses.clone(),
                             total_input_tokens: self.state.total_input_tokens,
                             total_output_tokens: self.state.total_output_tokens,
+                            cache_read_input_tokens: self.state.cache_read_input_tokens,
                             total_cost_usd: self.state.total_cost_usd,
                             tool_call_count: self.state.tool_call_count,
                             per_tool_token_stats: self.state.per_tool_token_stats.clone(),
@@ -559,10 +560,14 @@ impl AgentLoop {
                             estimated,
                             u.prompt_tokens as usize,
                         );
-                        // A2：真实缓存命中率观测
+                        // A2：真实缓存命中率观测。分母必须用协议感知口径：
+                        // Anthropic 下 prompt_tokens 不含缓存命中部分，直接传会
+                        // 让命中率被系统性算低（见 Usage::billable_input_tokens 注释）。
                         crate::cache_tracker::observe_cache_usage(
+                            self.session_id.as_deref().unwrap_or("main"),
                             u.cache_read_input_tokens as u64,
-                            u.prompt_tokens as u64,
+                            u.billable_input_tokens(self.provider.provider_type()),
+                            u.cache_creation_input_tokens as u64,
                         );
                     }
                     self.last_inference_usage = usage;
@@ -742,6 +747,7 @@ impl AgentLoop {
                         task_step_statuses: self.state.task_step_statuses.clone(),
                         total_input_tokens: self.state.total_input_tokens,
                         total_output_tokens: self.state.total_output_tokens,
+                        cache_read_input_tokens: self.state.cache_read_input_tokens,
                         total_cost_usd: self.state.total_cost_usd,
                         tool_call_count: self.state.tool_call_count,
                         per_tool_token_stats: self.state.per_tool_token_stats.clone(),
@@ -821,6 +827,7 @@ impl AgentLoop {
                     task_step_statuses: self.state.task_step_statuses.clone(),
                     total_input_tokens: self.state.total_input_tokens,
                     total_output_tokens: self.state.total_output_tokens,
+                    cache_read_input_tokens: self.state.cache_read_input_tokens,
                     total_cost_usd: self.state.total_cost_usd,
                     tool_call_count: self.state.tool_call_count,
                     per_tool_token_stats: self.state.per_tool_token_stats.clone(),
@@ -892,6 +899,7 @@ impl AgentLoop {
                         task_step_statuses: self.state.task_step_statuses.clone(),
                         total_input_tokens: self.state.total_input_tokens,
                         total_output_tokens: self.state.total_output_tokens,
+                        cache_read_input_tokens: self.state.cache_read_input_tokens,
                         total_cost_usd: self.state.total_cost_usd,
                         tool_call_count: self.state.tool_call_count,
                         per_tool_token_stats: self.state.per_tool_token_stats.clone(),
@@ -1008,10 +1016,12 @@ impl AgentLoop {
                         estimated,
                         u.prompt_tokens as usize,
                     );
-                    // A2：真实缓存命中率观测
+                    // A2：真实缓存命中率观测（同上方路由分支：分母用协议感知口径）
                     crate::cache_tracker::observe_cache_usage(
+                        self.session_id.as_deref().unwrap_or("main"),
                         u.cache_read_input_tokens as u64,
-                        u.prompt_tokens as u64,
+                        u.billable_input_tokens(self.provider.provider_type()),
+                        u.cache_creation_input_tokens as u64,
                     );
                 }
                 self.last_inference_usage = usage;

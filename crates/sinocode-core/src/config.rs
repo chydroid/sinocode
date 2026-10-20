@@ -261,6 +261,22 @@ pub struct ProviderEntry {
     /// 当被网关拒绝时，仍会通过自动探测降级不再发送。
     #[serde(default)]
     pub send_stream_options: bool,
+
+    /// Anthropic 缓存断点 TTL（仅 Anthropic 协议生效）。
+    ///
+    /// 未配置时保持 Anthropic 默认行为（ephemeral 断点 TTL = 5 分钟）；
+    /// 配为 `"1h"` 时断点改用 1 小时 TTL，长会话在空闲超过 5 分钟后仍能命中
+    /// 前缀缓存，避免整段前缀按写入价（1.25x 基准输入价）重建。
+    /// 可选值：`"5m"`（显式保持默认）/ `"1h"`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_ttl: Option<String>,
+
+    /// 缓存路由键（Anthropic → `metadata.user_id`，OpenAI → `prompt_cache_key`）。
+    ///
+    /// 用于把同一工作区的请求路由到同一缓存区域，提升前缀缓存命中率；
+    /// 未配置时不发送任何额外字段（保持各网关兼容性）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_routing_key: Option<String>,
 }
 
 impl Default for GeneralConfig {
@@ -1364,6 +1380,50 @@ port = 9876
     }
 }
 
+/// 把用户配置层的缓存选项注入 [`ProviderConfig`]
+///
+/// 承载字段是 `ProviderConfig.extra`（该字段本就用于"自定义参数"，此前未被
+/// 任何 provider 消费）：
+/// - `cache_ttl` → Anthropic 缓存断点 TTL（`"5m"` / `"1h"`）
+/// - `cache_routing_key` → Anthropic `metadata.user_id`
+/// - `prompt_cache_key` → OpenAI `prompt_cache_key`（仅 openai 类型注入）
+///
+/// 路由键按 provider 类型分流：`prompt_cache_key` 只有 OpenAI 官方 API 支持，
+/// 其它 OpenAI 兼容网关（DeepSeek / Qwen / Ollama 等）收到未知字段可能直接
+/// 400，因此只对 `provider_type == "openai"` 注入。
+///
+/// 未配置的项不写入 `extra`，provider 侧因而保持原有行为。
+fn provider_config_with_cache(
+    mut provider_config: ProviderConfig,
+    entry: &ProviderEntry,
+) -> ProviderConfig {
+    if let Some(ref ttl) = entry.cache_ttl {
+        let ttl = ttl.trim();
+        if !ttl.is_empty() {
+            provider_config.extra.insert("cache_ttl".to_string(), ttl.to_string());
+        }
+    }
+    if let Some(ref key) = entry.cache_routing_key {
+        let key = key.trim();
+        if !key.is_empty() {
+            match entry.provider_type.as_str() {
+                "anthropic" => {
+                    provider_config
+                        .extra
+                        .insert("cache_routing_key".to_string(), key.to_string());
+                }
+                "openai" => {
+                    provider_config
+                        .extra
+                        .insert("prompt_cache_key".to_string(), key.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    provider_config
+}
+
 /// 根据 ProviderEntry 创建 ModelProvider
 ///
 /// v1.0.442：公开化，供 CLI 的 `sinocode provider test` 复用。
@@ -1404,7 +1464,7 @@ pub fn create_provider_from_entry(
     let provider: Arc<dyn ModelProvider> = match entry.provider_type.as_str() {
         "openai" => {
             let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
-            let mut provider_config = ProviderConfig::openai(&key);
+            let mut provider_config = provider_config_with_cache(ProviderConfig::openai(&key), entry);
             provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {
@@ -1418,7 +1478,7 @@ pub fn create_provider_from_entry(
         }
         "anthropic" => {
             let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
-            let mut provider_config = ProviderConfig::anthropic(&key);
+            let mut provider_config = provider_config_with_cache(ProviderConfig::anthropic(&key), entry);
             provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {
@@ -1431,7 +1491,7 @@ pub fn create_provider_from_entry(
         }
         "deepseek" => {
             let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
-            let mut provider_config = ProviderConfig::deepseek(&key);
+            let mut provider_config = provider_config_with_cache(ProviderConfig::deepseek(&key), entry);
             provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {
@@ -1444,7 +1504,7 @@ pub fn create_provider_from_entry(
         }
         "qwen" => {
             let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
-            let mut provider_config = ProviderConfig::qwen(&key);
+            let mut provider_config = provider_config_with_cache(ProviderConfig::qwen(&key), entry);
             provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {
@@ -1457,7 +1517,7 @@ pub fn create_provider_from_entry(
         }
         "zhipu" => {
             let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
-            let mut provider_config = ProviderConfig::zhipu(&key);
+            let mut provider_config = provider_config_with_cache(ProviderConfig::zhipu(&key), entry);
             provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {
@@ -1472,7 +1532,7 @@ pub fn create_provider_from_entry(
             let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
             let sk =
                 secret_key.ok_or_else(|| format!("提供商 {} 的 Secret Key 未配置", entry.name))?;
-            let mut provider_config = ProviderConfig::wenxin(&key, &sk);
+            let mut provider_config = provider_config_with_cache(ProviderConfig::wenxin(&key, &sk), entry);
             provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             Arc::new(
@@ -1481,7 +1541,7 @@ pub fn create_provider_from_entry(
             )
         }
         "ollama" => {
-            let mut provider_config = ProviderConfig::ollama(&entry.model);
+            let mut provider_config = provider_config_with_cache(ProviderConfig::ollama(&entry.model), entry);
             provider_config.available_models = entry.available_models.clone();
             if let Some(ref base_url) = entry.base_url {
                 provider_config.base_url = base_url.clone();
@@ -1492,7 +1552,7 @@ pub fn create_provider_from_entry(
             )
         }
         "lmstudio" => {
-            let mut provider_config = ProviderConfig::lmstudio(&entry.model);
+            let mut provider_config = provider_config_with_cache(ProviderConfig::lmstudio(&entry.model), entry);
             provider_config.available_models = entry.available_models.clone();
             if let Some(ref base_url) = entry.base_url {
                 provider_config.base_url = base_url.clone();
@@ -1509,15 +1569,15 @@ pub fn create_provider_from_entry(
             // 内层 match 的所有分支已被外层 match 的 or 模式覆盖，
             // 但仍返回错误以防未来新增 provider_type 时遗漏同步内层 match
             let mut provider_config = match entry.provider_type.as_str() {
-                "mistral" => ProviderConfig::mistral(&key),
-                "together" => ProviderConfig::together(&key),
-                "fireworks" => ProviderConfig::fireworks(&key),
-                "cohere" => ProviderConfig::cohere(&key),
-                "moonshot" => ProviderConfig::moonshot(&key),
-                "minimax" => ProviderConfig::minimax(&key),
-                "baichuan" => ProviderConfig::baichuan(&key),
-                "stepfun" => ProviderConfig::stepfun(&key),
-                "vllm" => ProviderConfig::vllm(&entry.model),
+                "mistral" => provider_config_with_cache(ProviderConfig::mistral(&key), entry),
+                "together" => provider_config_with_cache(ProviderConfig::together(&key), entry),
+                "fireworks" => provider_config_with_cache(ProviderConfig::fireworks(&key), entry),
+                "cohere" => provider_config_with_cache(ProviderConfig::cohere(&key), entry),
+                "moonshot" => provider_config_with_cache(ProviderConfig::moonshot(&key), entry),
+                "minimax" => provider_config_with_cache(ProviderConfig::minimax(&key), entry),
+                "baichuan" => provider_config_with_cache(ProviderConfig::baichuan(&key), entry),
+                "stepfun" => provider_config_with_cache(ProviderConfig::stepfun(&key), entry),
+                "vllm" => provider_config_with_cache(ProviderConfig::vllm(&entry.model), entry),
                 other => {
                     return Err(format!(
                         "提供商 {} 的 provider_type '{}' 在内层 match 未匹配（外层 match 与内层不同步，请报告此 bug）",
@@ -1537,7 +1597,7 @@ pub fn create_provider_from_entry(
         _ => {
             // 其他类型默认使用 OpenAI 兼容接口
             let key = api_key.unwrap_or_default();
-            let mut provider_config = ProviderConfig::openai(&key);
+            let mut provider_config = provider_config_with_cache(ProviderConfig::openai(&key), entry);
             provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {
@@ -1869,6 +1929,8 @@ mod tests {
             base_url: Some("https://example.invalid/v1".to_string()),
             secret_key_env: None,
             send_stream_options: false,
+            cache_ttl: None,
+            cache_routing_key: None,
         });
         // 无明文 key
         env::remove_var("SINOCODE_TEST_CUSTOM_KEY_324");
@@ -2051,6 +2113,8 @@ default_provider = "deepseek"
             base_url: None,
             secret_key_env: None,
             send_stream_options: false,
+            cache_ttl: None,
+            cache_routing_key: None,
         };
 
         let toml_str = toml::to_string(&entry).unwrap();
@@ -2119,6 +2183,8 @@ base_url = "https://api.custom.com/v1"
             base_url: Some("https://api.xiaomimimo.com/v1".to_string()),
             secret_key_env: None,
             send_stream_options: false,
+            cache_ttl: None,
+            cache_routing_key: None,
         });
 
         let migrated = config.sanitize_auto_select_markers();
@@ -2152,6 +2218,8 @@ base_url = "https://api.custom.com/v1"
             base_url: None,
             secret_key_env: None,
             send_stream_options: false,
+            cache_ttl: None,
+            cache_routing_key: None,
         });
 
         let migrated = config.sanitize_auto_select_markers();
@@ -2184,6 +2252,8 @@ base_url = "https://api.custom.com/v1"
             base_url: None,
             secret_key_env: None,
             send_stream_options: false,
+            cache_ttl: None,
+            cache_routing_key: None,
         });
 
         let migrated = config.sanitize_auto_select_markers();
@@ -2215,6 +2285,8 @@ base_url = "https://api.custom.com/v1"
             base_url: Some("https://api.xiaomimimo.com/v1".to_string()),
             secret_key_env: None,
             send_stream_options: false,
+            cache_ttl: None,
+            cache_routing_key: None,
         });
         config.general.providers.push(ProviderEntry {
             name: "deepseek".to_string(),
@@ -2228,6 +2300,8 @@ base_url = "https://api.custom.com/v1"
             base_url: None,
             secret_key_env: None,
             send_stream_options: false,
+            cache_ttl: None,
+            cache_routing_key: None,
         });
         config.general.providers.push(ProviderEntry {
             name: "Ecloud".to_string(),
@@ -2238,6 +2312,8 @@ base_url = "https://api.custom.com/v1"
             base_url: Some("https://zhenze-huhehaote.cmecloud.cn/api/coding/v1".to_string()),
             secret_key_env: None,
             send_stream_options: false,
+            cache_ttl: None,
+            cache_routing_key: None,
         });
 
         let migrated = config.sanitize_auto_select_markers();

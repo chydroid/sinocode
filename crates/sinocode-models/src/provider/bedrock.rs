@@ -482,8 +482,15 @@ impl ModelProvider for BedrockProvider {
                 prompt_tokens: token_u32(Some(&usage), "inputTokens"),
                 completion_tokens: token_u32(Some(&usage), "outputTokens"),
                 total_tokens: token_u32(Some(&usage), "totalTokens"),
-                cache_read_input_tokens: 0,
-                cache_creation_input_tokens: 0,
+                // Bedrock Converse API（Claude 模型）支持 prompt caching，命中/写入
+                // 字段为 `cacheReadInputTokens` / `cacheWriteInputTokens`（camelCase，
+                // 与 inputTokens 平铺）；部分直连 Anthropic 协议的端点用 snake_case
+                // 的 `cache_read_input_tokens` / `cache_creation_input_tokens`。
+                // 两种字段名任一命中即生效（saturating 兜底），取不到保持 0。
+                cache_read_input_tokens: token_u32(Some(&usage), "cacheReadInputTokens")
+                    .max(token_u32(Some(&usage), "cache_read_input_tokens")),
+                cache_creation_input_tokens: token_u32(Some(&usage), "cacheWriteInputTokens")
+                    .max(token_u32(Some(&usage), "cache_creation_input_tokens")),
             },
             thinking: None,
         })
@@ -753,6 +760,11 @@ impl BedrockSseStream {
                 self.input_tokens = token_u32(Some(&parsed["usage"]), "inputTokens");
                 self.output_tokens = token_u32(Some(&parsed["usage"]), "outputTokens");
                 let total = token_u32(Some(&parsed["usage"]), "totalTokens");
+                // 同非流式路径：兼容 camelCase（Bedrock 官方）与 snake_case（Anthropic 协议）
+                let cache_read = token_u32(Some(&parsed["usage"]), "cacheReadInputTokens")
+                    .max(token_u32(Some(&parsed["usage"]), "cache_read_input_tokens"));
+                let cache_creation = token_u32(Some(&parsed["usage"]), "cacheWriteInputTokens")
+                    .max(token_u32(Some(&parsed["usage"]), "cache_creation_input_tokens"));
                 Some(Ok(ChatStreamChunk {
                     id: self.message_id.clone(),
                     model: self.model.clone(),
@@ -770,8 +782,8 @@ impl BedrockSseStream {
                         prompt_tokens: self.input_tokens,
                         completion_tokens: self.output_tokens,
                         total_tokens: total,
-                        cache_read_input_tokens: 0,
-                        cache_creation_input_tokens: 0,
+                        cache_read_input_tokens: cache_read,
+                        cache_creation_input_tokens: cache_creation,
                     }),
                 }))
             }

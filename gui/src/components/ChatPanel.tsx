@@ -1752,6 +1752,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           {
             total_input_tokens: agent.inputTokenCount,
             total_output_tokens: agent.outputTokenCount,
+            cache_read_input_tokens: agent.cacheReadTokenCount,
             total_cost_usd: agent.cost,
             tool_call_count: agent.toolCallCount,
             iteration_count: agent.currentIteration,
@@ -1796,6 +1797,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     const fallbackStats = {
       total_input_tokens: agent.inputTokenCount,
       total_output_tokens: agent.outputTokenCount,
+      cache_read_input_tokens: agent.cacheReadTokenCount,
       total_cost_usd: agent.cost,
       tool_call_count: agent.toolCallCount,
       iteration_count: agent.currentIteration,

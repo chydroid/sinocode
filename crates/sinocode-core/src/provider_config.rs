@@ -250,6 +250,8 @@ pub fn upsert_provider(
                 base_url,
                 secret_key_env: None,
                 send_stream_options: false,
+                cache_ttl: None,
+                cache_routing_key: None,
             });
         }
     }
@@ -396,6 +398,8 @@ mod tests {
                 base_url: None,
                 secret_key_env: None,
                 send_stream_options: false,
+                cache_ttl: None,
+                cache_routing_key: None,
             },
             ProviderEntry {
                 name: "beta".into(),
@@ -406,6 +410,8 @@ mod tests {
                 base_url: None,
                 secret_key_env: None,
                 send_stream_options: false,
+                cache_ttl: None,
+                cache_routing_key: None,
             },
         ]
     }

@@ -28,6 +28,8 @@ impl AgentLoop {
         let output = u.completion_tokens as u64;
         self.state.total_input_tokens += input;
         self.state.total_output_tokens += output;
+        self.state.cache_read_input_tokens =
+            self.state.cache_read_input_tokens.saturating_add(u.cache_read_input_tokens as u64);
 
         // 账单口径成本估算（此处 move provider_type，账本记录直接再从 self.provider 取）
         let est_cost = estimate_cost_with_cache(
@@ -927,9 +929,15 @@ impl AgentLoop {
                 let estimated = self.context.estimate_tokens_for(&self.messages);
                 crate::token_counter::observe_actual_tokens(estimated, u.prompt_tokens as usize);
                 // A2：真实缓存命中率观测（前缀稳定但命中率骤降 → harness bust 诊断）
+                // 分母必须用协议感知口径：Anthropic 下 prompt_tokens 不含缓存命中部分，
+                // 用 billable_input_tokens 才能拿到「本次实际发送的总输入」。
+                // scope 传 session_id，多 Agent / 子代理并行时各自对比各自的上一轮，
+                // 避免 A 的骤降被拿 B 的上一轮来算（交叉污染）。
                 crate::cache_tracker::observe_cache_usage(
+                    self.session_id.as_deref().unwrap_or("main"),
                     u.cache_read_input_tokens as u64,
-                    u.prompt_tokens as u64,
+                    u.billable_input_tokens(self.provider.provider_type()),
+                    u.cache_creation_input_tokens as u64,
                 );
             }
             self.last_inference_usage = last_usage;

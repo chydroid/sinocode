@@ -21,6 +21,19 @@ export function formatElapsedSuffix(ms?: number): string {
   return `，耗时：${minutes}分${String(seconds).padStart(2, "0")}秒`;
 }
 
+/// 缓存命中片段：`，缓存命中 1,234 tokens（命中率 45%）`。
+///
+/// 无缓存命中（0 / 未上报）时返回空串，不在统计行里制造噪音。
+/// 命中率口径 = 缓存命中 token / 累计输入 token（与后端 RuntimeMetrics::cache_hit_rate 一致）。
+export function formatCacheSuffix(cacheRead?: number, totalInput?: number): string {
+  if (!cacheRead || cacheRead <= 0) return "";
+  const rate =
+    totalInput && totalInput > 0
+      ? `（命中率 ${Math.round((cacheRead / totalInput) * 100)}%）`
+      : "";
+  return `，缓存命中 ${cacheRead.toLocaleString()} tokens${rate}`;
+}
+
 export type ToolCallDisplayItem = {
   type: "tool_call";
   call_id: string;
@@ -883,7 +896,7 @@ export function rebuildDisplayItemsFromEvents(
             ? event.content.includes("耗时")
               ? event.content
               : `${event.content}${formatElapsedSuffix(elapsedMs)}`
-            : `📊 本轮对话：输入${(event.total_input_tokens ?? 0).toLocaleString()} / 输出${(event.total_output_tokens ?? 0).toLocaleString()} tokens，估费¥${(event.total_cost_usd ?? 0).toFixed(4)}，${event.tool_call_count ?? 0} 次工具调用、${event.iteration_count ?? 0} 轮迭代${elapsedStr}`;
+            : `📊 本轮对话：输入${(event.total_input_tokens ?? 0).toLocaleString()} / 输出${(event.total_output_tokens ?? 0).toLocaleString()} tokens${formatCacheSuffix(event.cache_read_input_tokens, event.total_input_tokens)}，估费¥${(event.total_cost_usd ?? 0).toFixed(4)}，${event.tool_call_count ?? 0} 次工具调用、${event.iteration_count ?? 0} 轮迭代${elapsedStr}`;
           items.push({ type: "system", content: statsContent });
         }
         break;
@@ -1107,6 +1120,7 @@ export function appendEvents(
   fallbackStats?: {
     total_input_tokens: number;
     total_output_tokens: number;
+    cache_read_input_tokens?: number;
     total_cost_usd: number;
     tool_call_count: number;
     iteration_count: number;
@@ -1445,7 +1459,7 @@ export function appendEvents(
             const elapsedStr = formatElapsedSuffix(fallbackStats.elapsed_duration_ms);
             newItems.push({
               type: "system",
-              content: `📊 本轮对话：输入${(fallbackStats.total_input_tokens ?? 0).toLocaleString()} / 输出${(fallbackStats.total_output_tokens ?? 0).toLocaleString()} tokens，估费¥${(fallbackStats.total_cost_usd ?? 0).toFixed(4)}，${fallbackStats.tool_call_count ?? 0} 次工具调用、${fallbackStats.iteration_count ?? 0} 轮迭代${elapsedStr}`,
+              content: `📊 本轮对话：输入${(fallbackStats.total_input_tokens ?? 0).toLocaleString()} / 输出${(fallbackStats.total_output_tokens ?? 0).toLocaleString()} tokens${formatCacheSuffix(fallbackStats.cache_read_input_tokens, fallbackStats.total_input_tokens)}，估费¥${(fallbackStats.total_cost_usd ?? 0).toFixed(4)}，${fallbackStats.tool_call_count ?? 0} 次工具调用、${fallbackStats.iteration_count ?? 0} 轮迭代${elapsedStr}`,
             });
           }
         }
@@ -1460,7 +1474,7 @@ export function appendEvents(
             ? event.content.includes("耗时")
               ? event.content
               : `${event.content}${formatElapsedSuffix(elapsedMs)}`
-            : `📊 本轮对话：输入${(event.total_input_tokens ?? 0).toLocaleString()} / 输出${(event.total_output_tokens ?? 0).toLocaleString()} tokens，估费¥${(event.total_cost_usd ?? 0).toFixed(4)}，${event.tool_call_count ?? 0} 次工具调用、${event.iteration_count ?? 0} 轮迭代${elapsedStr}`;
+            : `📊 本轮对话：输入${(event.total_input_tokens ?? 0).toLocaleString()} / 输出${(event.total_output_tokens ?? 0).toLocaleString()} tokens${formatCacheSuffix(event.cache_read_input_tokens, event.total_input_tokens)}，估费¥${(event.total_cost_usd ?? 0).toFixed(4)}，${event.tool_call_count ?? 0} 次工具调用、${event.iteration_count ?? 0} 轮迭代${elapsedStr}`;
           if (statsContent.trim().length >= 2) {
             newItems.push({ type: "system", content: statsContent });
           }
@@ -1682,6 +1696,7 @@ export function finalizeFinishedTurn(
   fallbackStats?: {
     total_input_tokens: number;
     total_output_tokens: number;
+    cache_read_input_tokens?: number;
     total_cost_usd: number;
     tool_call_count: number;
     iteration_count: number;
@@ -1779,7 +1794,7 @@ export function finalizeFinishedTurn(
         ...out,
         {
           type: "system" as const,
-          content: `📊 本轮对话：输入${(fallbackStats.total_input_tokens ?? 0).toLocaleString()} / 输出${(fallbackStats.total_output_tokens ?? 0).toLocaleString()} tokens，估费¥${(fallbackStats.total_cost_usd ?? 0).toFixed(4)}，${fallbackStats.tool_call_count ?? 0} 次工具调用、${fallbackStats.iteration_count ?? 0} 轮迭代${elapsedStr}`,
+          content: `📊 本轮对话：输入${(fallbackStats.total_input_tokens ?? 0).toLocaleString()} / 输出${(fallbackStats.total_output_tokens ?? 0).toLocaleString()} tokens${formatCacheSuffix(fallbackStats.cache_read_input_tokens, fallbackStats.total_input_tokens)}，估费¥${(fallbackStats.total_cost_usd ?? 0).toFixed(4)}，${fallbackStats.tool_call_count ?? 0} 次工具调用、${fallbackStats.iteration_count ?? 0} 轮迭代${elapsedStr}`,
         },
       ];
     }

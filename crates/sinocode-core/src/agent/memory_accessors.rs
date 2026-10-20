@@ -482,6 +482,7 @@ impl AgentLoop {
         SessionStats {
             total_input_tokens: self.state.total_input_tokens,
             total_output_tokens: self.state.total_output_tokens,
+            cache_read_input_tokens: self.state.cache_read_input_tokens,
             total_cost_usd: self.state.total_cost_usd,
             tool_call_count: self.state.tool_call_count,
             per_tool_token_stats: self.state.per_tool_token_stats.clone(),

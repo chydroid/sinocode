@@ -289,12 +289,35 @@ impl RuntimeMetrics {
         self.successful_tool_calls as f64 / self.total_tool_calls as f64
     }
 
+    /// 计算缓存命中率（缓存命中 token / 总输入 token）
+    ///
+    /// 注意口径：`cache_hit_tokens` 累加的是 provider 返回的
+    /// `cache_read_input_tokens`，`total_input_tokens` 累加的是各协议
+    /// 口径下的输入 token（Anthropic 为不含缓存命中的 base 输入，
+    /// 实际账单口径见 `Usage::billable_input_tokens`）。该比率用于
+    /// 会话级趋势观测，不是精确计费口径。
+    pub fn cache_hit_rate(&self) -> f64 {
+        if self.total_input_tokens == 0 {
+            return 0.0;
+        }
+        self.cache_hit_tokens as f64 / self.total_input_tokens as f64
+    }
+
     /// 生成摘要
     pub fn summary(&self) -> String {
         let duration_secs = self.total_duration_ms as f64 / 1000.0;
+        let cache_part = if self.cache_hit_tokens > 0 {
+            format!(
+                ", 缓存命中 {} tokens (命中率 {:.0}%)",
+                self.cache_hit_tokens,
+                self.cache_hit_rate() * 100.0
+            )
+        } else {
+            String::new()
+        };
         format!(
             "运行时指标: {} 轮, {} 工具调用 (成功率 {:.1}%), \
-             {}ms ({:.1}s), 输入 {} tokens, 输出 {} tokens, \
+             {}ms ({:.1}s), 输入 {} tokens, 输出 {} tokens{cache_part}, \
              压缩 {} 次, 恢复 {} 次",
             self.total_turns,
             self.total_tool_calls,
@@ -498,12 +521,14 @@ impl AgentRuntime {
         turn: usize,
         input_tokens: u64,
         output_tokens: u64,
+        cache_hit_tokens: u64,
         duration_ms: u64,
     ) {
         let mut metrics = self.metrics.lock().await;
         metrics.total_turns = metrics.total_turns.saturating_add(1);
         metrics.total_input_tokens = metrics.total_input_tokens.saturating_add(input_tokens);
         metrics.total_output_tokens = metrics.total_output_tokens.saturating_add(output_tokens);
+        metrics.cache_hit_tokens = metrics.cache_hit_tokens.saturating_add(cache_hit_tokens);
         drop(metrics);
         let event = RuntimeEvent::InferenceCompleted {
             turn,
@@ -844,11 +869,13 @@ mod tests {
         runtime.transition_phase(RuntimePhase::Planning).await;
         assert_eq!(runtime.current_phase().await, RuntimePhase::Planning);
 
-        runtime.record_inference(1, 100, 50, 500).await;
+        runtime.record_inference(1, 100, 50, 30, 500).await;
         let metrics = runtime.metrics_snapshot().await;
         assert_eq!(metrics.total_turns, 1);
         assert_eq!(metrics.total_input_tokens, 100);
         assert_eq!(metrics.total_output_tokens, 50);
+        assert_eq!(metrics.cache_hit_tokens, 30);
+        assert!((metrics.cache_hit_rate() - 0.3).abs() < 1e-9);
 
         runtime
             .record_tool_call("read_file", "call_1", true, 100)

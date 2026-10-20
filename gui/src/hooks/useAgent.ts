@@ -68,6 +68,9 @@ export function useAgent() {
   // 输入/输出 token 独立跟踪：用于 session_stats 事件缺失时兜底构造统计行
   const [inputTokenCount, setInputTokenCount] = useState(0);
   const [outputTokenCount, setOutputTokenCount] = useState(0);
+  // 本会话累计缓存命中读取的 token（inference_complete.cache_read_tokens 逐轮累加），
+  // 供 ChatPanel/Dashboard 展示会话级缓存命中率
+  const [cacheReadTokenCount, setCacheReadTokenCount] = useState(0);
   const [cost, setCost] = useState(0);
   const [contextUsage, setContextUsage] = useState(0);
   const [contextCapacity, setContextCapacity] = useState<number | null>(null);
@@ -319,6 +322,9 @@ export function useAgent() {
               setTokenCount(prev => prev + streamEvent.output_tokens!);
               setOutputTokenCount(prev => prev + streamEvent.output_tokens!);
             }
+            if (typeof streamEvent.cache_read_tokens === "number") {
+              setCacheReadTokenCount(prev => prev + streamEvent.cache_read_tokens!);
+            }
             if (typeof streamEvent.cost_usd === "number") {
               setCost(prev => prev + streamEvent.cost_usd!);
             }
@@ -412,6 +418,9 @@ export function useAgent() {
             }
             if (typeof streamEvent.total_cost_usd === "number") {
               setCost(streamEvent.total_cost_usd);
+            }
+            if (typeof streamEvent.cache_read_input_tokens === "number") {
+              setCacheReadTokenCount(streamEvent.cache_read_input_tokens);
             }
             if (typeof streamEvent.tool_call_count === "number") {
               setToolCallCount(streamEvent.tool_call_count);
@@ -541,6 +550,7 @@ export function useAgent() {
     setTokenCount(0);
     setInputTokenCount(0);
     setOutputTokenCount(0);
+    setCacheReadTokenCount(0);
     setCost(0);
     setContextUsage(0);
     setContextCapacity(null);
@@ -624,6 +634,7 @@ export function useAgent() {
     setTokenCount(0);
     setInputTokenCount(0);
     setOutputTokenCount(0);
+    setCacheReadTokenCount(0);
     setCost(0);
     setContextUsage(0);
     setContextCapacity(null);
@@ -707,6 +718,7 @@ export function useAgent() {
     setTokenCount,
     inputTokenCount,
     outputTokenCount,
+    cacheReadTokenCount,
     cost,
     contextUsage,
     setContextUsage,

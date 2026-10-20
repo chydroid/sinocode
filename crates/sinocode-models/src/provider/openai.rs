@@ -21,6 +21,21 @@ pub struct OpenAiProvider {
 }
 
 impl OpenAiProvider {
+    /// 读取配置的缓存路由键（OpenAI `prompt_cache_key`）
+    ///
+    /// 来源为 `ProviderConfig.extra["prompt_cache_key"]`（由用户配置层的
+    /// `[[general.providers]] cache_routing_key` 注入，且仅 `provider_type`
+    /// 为 `openai` 时注入——其它 OpenAI 兼容网关不认识该字段）。
+    /// 相同 key 的请求会被路由到同一缓存区域，提升前缀缓存命中率。
+    /// 未配置时不发送该字段，保持原有请求体不变。
+    fn prompt_cache_key(&self) -> Option<&str> {
+        self.config
+            .extra
+            .get("prompt_cache_key")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+    }
+
     /// 将多模态用户消息中的图片块转换为 OpenAI 兼容的 image_url 格式
     ///
     /// OpenAiProvider 的 chat()/chat_stream() 直接以 serde_json::json!(request.messages)
@@ -191,6 +206,12 @@ impl ModelProvider for OpenAiProvider {
             "stream": false,
         });
 
+        // 缓存路由键（prompt_cache_key）：相同 key 的请求被路由到同一缓存区域，
+        // 提升前缀缓存命中率；未配置时不发送该字段。
+        if let Some(cache_key) = self.prompt_cache_key() {
+            body["prompt_cache_key"] = serde_json::json!(cache_key);
+        }
+
         // 只有当 tools 非空时才添加 tools 和 tool_choice
         let has_tools = request
             .tools
@@ -254,6 +275,11 @@ impl ModelProvider for OpenAiProvider {
             "messages": self.openai_messages(&request.messages),
             "stream": true,
         });
+
+        // 缓存路由键（prompt_cache_key）：同 chat()，相同 key 路由到同一缓存区域。
+        if let Some(cache_key) = self.prompt_cache_key() {
+            body["prompt_cache_key"] = serde_json::json!(cache_key);
+        }
 
         // 只有当 tools 非空时才添加 tools 和 tool_choice
         let has_tools = request

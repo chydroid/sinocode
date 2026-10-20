@@ -393,6 +393,8 @@ pub(crate) async fn add_custom_provider(
         base_url: Some(base_url),
         secret_key_env: None,
         send_stream_options: false,
+        cache_ttl: None,
+        cache_routing_key: None,
     });
 
     // 保存 API Key（如果提供）
@@ -1456,6 +1458,8 @@ pub(crate) async fn set_config(
                             base_url: if value.is_empty() { None } else { Some(value) },
                             secret_key_env: None,
                             send_stream_options: false,
+                            cache_ttl: None,
+                            cache_routing_key: None,
                         });
                     }
                 }

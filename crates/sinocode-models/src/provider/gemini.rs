@@ -419,7 +419,9 @@ impl GeminiProvider {
                 } else {
                     prompt_tokens.saturating_add(completion_tokens)
                 },
-                cache_read_input_tokens: 0,
+                cache_read_input_tokens: token_u32(Some(usage_meta), "cachedContentTokenCount"),
+                // Gemini 的 implicit caching 不单独上报缓存写入量（写入不计入
+                // usage），故 cache_creation 保持 0。
                 cache_creation_input_tokens: 0,
             },
             thinking: None,
@@ -733,7 +735,8 @@ impl GeminiSseStream {
             prompt_tokens: token_u32(Some(um), "promptTokenCount"),
             completion_tokens: token_u32(Some(um), "candidatesTokenCount"),
             total_tokens: token_u32(Some(um), "totalTokenCount"),
-            cache_read_input_tokens: 0,
+            cache_read_input_tokens: token_u32(Some(um), "cachedContentTokenCount"),
+            // 同非流式路径：Gemini 不上报缓存写入量，保持 0。
             cache_creation_input_tokens: 0,
         });
 

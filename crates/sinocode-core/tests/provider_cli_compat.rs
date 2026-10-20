@@ -52,6 +52,8 @@ fn entry(name: &str, model: &str) -> ProviderEntry {
         base_url: None,
         secret_key_env: None,
         send_stream_options: false,
+        cache_ttl: None,
+        cache_routing_key: None,
     }
 }
 

@@ -1263,6 +1263,9 @@ pub struct SessionStats {
     pub total_input_tokens: u64,
     /// 累计输出 Token 数
     pub total_output_tokens: u64,
+    /// 累计缓存命中读取的输入 Token 数
+    #[serde(default)]
+    pub cache_read_input_tokens: u64,
     /// 累计估算费用（美元）
     pub total_cost_usd: f64,
     /// 工具调用总次数
@@ -2496,6 +2499,14 @@ pub struct AgentLoopState {
     #[serde(default)]
     pub total_output_tokens: u64,
 
+    /// 累计缓存命中读取的输入 Token 数（整个 run() 期间）
+    ///
+    /// 累加 provider 返回的 `usage.cache_read_input_tokens`（Anthropic 的
+    /// cache_read_input_tokens；OpenAI 系经 Usage 自定义反序列化归并的
+    /// cached_tokens/prompt_cache_hit_tokens）。
+    #[serde(default)]
+    pub cache_read_input_tokens: u64,
+
     /// 累计估算费用（美元）
     #[serde(default)]
     pub total_cost_usd: f64,
@@ -2746,6 +2757,7 @@ impl Default for AgentLoopState {
             task_step_statuses: Vec::new(),
             total_input_tokens: 0,
             total_output_tokens: 0,
+            cache_read_input_tokens: 0,
             total_cost_usd: 0.0,
             tool_call_count: 0,
             per_tool_token_stats: HashMap::new(),

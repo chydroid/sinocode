@@ -300,6 +300,10 @@ export interface AgentStreamEvent {
   context_usage_ratio?: number;
   context_capacity?: number;
   model_name?: string;
+  /** 本轮缓存命中读取的 token（provider usage.cache_read_input_tokens，账单口径） */
+  cache_read_tokens?: number;
+  /** 本轮缓存写入（创建）的 token（provider usage.cache_creation_input_tokens） */
+  cache_creation_tokens?: number;
   /** 事件发生时间（RFC3339）。user/inference_complete 事件由后端透传真实创建时间，
    *  供会话重载重建显示项时还原时间戳，避免显示为"重开时刻"。 */
   created_at?: string;
@@ -308,6 +312,8 @@ export interface AgentStreamEvent {
   // SessionStats 事件字段
   total_input_tokens?: number;
   total_output_tokens?: number;
+  /** 本会话累计缓存命中读取的输入 token（后端 SessionStats 权威值） */
+  cache_read_input_tokens?: number;
   total_cost_usd?: number;
   tool_call_count?: number;
   iteration_count?: number;

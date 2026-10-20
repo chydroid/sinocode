@@ -6,6 +6,45 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.491] — 2026-10-20
+
+### 输入缓存命中率审计与修复（4 项）
+
+#### 1｜Anthropic 1h TTL 缺少 beta 头（关键缺陷）
+`cache_ttl: "1h"` 请求会被 Anthropic API 返回 400——1h TTL 必须携带
+`anthropic-beta: extended-cache-ttl-2025-04-11` 头。当前实现缺这一步，
+按项目既有的 `stream_options` 自动降级模式补上：新增 beta 头常量、TTL 剥离
+辅助函数，在 `chat()` / `chat_stream()` 中 400 时降级为 5min TTL 重试。
+
+#### 2｜缓存命中率观测分母口径错误（核心缺陷）
+Anthropic 协议下 `prompt_tokens` = `input_tokens`（**不含** cache_read /
+cache_creation 三块），直接用 `prompt_tokens` 做分母会让命中率被系统性
+算低。OpenAI 协议下 `prompt_tokens` 已含缓存命中，直接做分母是对的。
+三处 `observe_cache_usage` 调用点（`step_infer.rs` ×2、`run_single.rs` ×1）
+全部改用 `u.billable_input_tokens(self.provider.provider_type())`，
+协议感知取正确分母。
+
+#### 3｜缓存冷启动骤降误报
+首轮 / 压缩重建后首次写缓存时 `cache_read=0`、`cache_creation` 占主导，
+命中率骤降到 0 是「正在建缓存」而非「前缀断裂」，原逻辑会误报 harness bust。
+新增 `cold_start` 判定（`hit_tokens==0 && cache_creation*2 >= total`），
+命中时走 debug 日志而非 warn。
+
+#### 4｜多 Agent / 子代理并行时命中率观测交叉污染
+`observe_cache_usage` 的观测状态从全局单例改为 `HashMap<String,
+CacheUsageObservation>` 按 scope（session_id）隔离，三处调用点全部传入
+`session_id`；`static` 初始化改用 `LazyLock`（`HashMap::new()` 在 static
+中不可用）。同时补齐了 `cache_creation_tokens` 参数签名。
+
+#### 5｜Anthropic 流式路径 cache_read 依赖 message_start 事件
+两处兜底 debug 日志，覆盖不同失败模式，便于排查协议变更或 SSE 事件缺失
+导致的缓存统计静默归零：
+- `message_delta` 分支 `input_tokens == 0`：正常流中 message_start 一定先于
+  message_delta，若到 message_delta 时 input_tokens 仍为 0，提示事件缺失；
+- `message_start` 分支 usage 对象整体缺失（`usage == null`）且
+  cache_creation > 0：提示协议字段未落位（`msg["usage"]` 非对象时
+  `token_u32` 返回 0，cache_read/creation 静默归零）。
+
 ## [1.0.490] — 2026-10-19
 
 ### 连接测试（test_connection）改为流式探活：首块即判连通，慢思考模型不再误报超时
