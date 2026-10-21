@@ -377,18 +377,16 @@ pub fn configure(
         }
     }
 
-    let already = is_configured(config);
-    if !already {
+    if !is_configured(config) {
         config.general.magpie_previous_provider = non_empty(&config.general.default_provider);
         config.general.magpie_previous_model = non_empty(&config.general.default_model);
     }
 
-    let cfg = config;
     upsert_provider(
-        &mut cfg.general.providers,
-        &mut cfg.api_keys,
-        &mut cfg.general.default_provider,
-        &mut cfg.general.default_model,
+        &mut config.general.providers,
+        &mut config.api_keys,
+        &mut config.general.default_provider,
+        &mut config.general.default_model,
         ProviderUpsertRequest {
             name: MAGPIE_PROVIDER_NAME.to_string(),
             provider_type: "openai".to_string(),

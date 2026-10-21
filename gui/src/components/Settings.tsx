@@ -2253,6 +2253,16 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                       <span className="text-xs text-warning">未检测到</span>
                     </>
                   )}
+                  <button
+                    type="button"
+                    onClick={loadMagpieStatus}
+                    disabled={magpieLoading}
+                    className="p-1 rounded text-text-tertiary hover:text-text hover:bg-surface-active transition-colors disabled:opacity-50"
+                    title="重新检测 Magpie"
+                    aria-label="重新检测 Magpie"
+                  >
+                    <FiRefreshCw className={`w-3 h-3 ${magpieLoading ? "animate-spin" : ""}`} />
+                  </button>
                 </div>
               </div>
 
@@ -2373,19 +2383,8 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                     <p className="text-xs text-text-tertiary leading-relaxed">
                       {magpieStatus?.detected
                         ? "点击后会自动拉取模型目录，写入名为 magpie 的 provider（OpenAI 兼容），并设为默认。"
-                        : "未检测到 Magpie。请先安装并启动 Magpie（桌面端或 magpie serve），再点此卡片右上角重新检测。"}
+                        : "未检测到 Magpie。请先安装并启动 Magpie（桌面端或 magpie serve），再点右上角刷新图标重新检测。"}
                     </p>
-                    {!magpieStatus?.detected && (
-                      <button
-                        type="button"
-                        onClick={loadMagpieStatus}
-                        disabled={magpieLoading}
-                        className="flex items-center gap-1 px-2 py-1 text-xs rounded bg-surface-hover text-text-secondary hover:bg-surface-active transition-colors disabled:opacity-50"
-                      >
-                        <FiRefreshCw className={`w-3 h-3 ${magpieLoading ? "animate-spin" : ""}`} />
-                        重新检测
-                      </button>
-                    )}
                   </div>
                 )}
 

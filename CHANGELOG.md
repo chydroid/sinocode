@@ -6,6 +6,20 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.496] — 2026-10-21
+
+### Magpie 本地网关作为一等公民 provider 接入
+
+- 新增 `sinocode-core::magpie`：只读 `~/.config/magpie/settings.json` 的 `port`，通过 `GET /api/hello` 校验对端身份，`GET /v1/models` 拉取模型目录；对 loopback 请求显式 `no_proxy`，代理环境下不受影响。
+- 设置页新增 Magpie 卡片：检测状态与重新检测、一键接入（新增 `magpie` provider 并设为默认）、断开并精确恢复接入前的默认 provider/model、刷新模型（保留当前选择）、切换默认模型；卡片内附完整中文使用说明与排障指引。
+- 接入为加法式：不替换、不删除任何既有 provider；若已存在同名但非本机端点的 `magpie` 条目则拒绝覆盖，避免误改用户配置。
+- CLI 新增 `sinocode provider magpie status|on|off|models`，会话内 `/provider magpie ...` 同步支持。
+- 设置页文档补充「把 dsh-our-free-model 免费网关注册为 Magpie 上游」的命令、forwardKey 路径与风险提示；SinoCode 不直接探测或内置 dsh。
+
+### 验证
+- `cargo test -p sinocode-core --lib`：2094 passed，0 failed；`cargo test -p sinocode-cli`：58 passed，0 failed；`tsc --noEmit` 与 GUI `cargo check` 通过。
+- 与本机 Magpie 0.1.1296 实测：检测成功、拉取 32 个模型、刷新保留选择、断开后默认 provider/model 精确恢复。
+
 ## [1.0.495] — 2026-10-21
 
 ### 插件面板按包折叠（R-FIX-2026-10-21）
