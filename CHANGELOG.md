@@ -30,6 +30,10 @@
 - **前端**：`usePlugins` 新增 `installedPackages` 状态与 `loadInstalledPackages()`，安装/卸载/市场/Git 各路径均刷新包清单；`PluginManager` 的「已安装」主视图改走包级条目（1 条/包），包内部组件不再平铺；包条目隐藏「卸载」按钮（卸载针对具体组件而非包名）；新增 `package` 分类配色。
 - 包内技能/Hook/命令/子代理仍由 `list_plugins` 平铺，供输入框 @技能 补全等场景使用。
 
+### Magpie 本地网关代码随版本入库
+
+本次发布同时包含了 Magpie 本地网关的初步代码（`sinocode-core::magpie`、GUI 设置页 Magpie 卡片、CLI `provider magpie` 子命令、Tauri `magpie` 命令），但功能尚未完整，完整说明与验证见 [1.0.496]。
+
 ### 验证
 - `cargo check -p sinocode-plugins` / `cargo test -p sinocode-plugins` / `tsc --noEmit` 均通过。
 
