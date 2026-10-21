@@ -120,6 +120,19 @@ interface ProviderInfo {
   needsApiKey: boolean;
 }
 
+/** Magpie 本地网关状态（后端 magpie_status 返回） */
+interface MagpieStatusInfo {
+  detected: boolean;
+  version?: string | null;
+  port: number;
+  base_url: string;
+  configured: boolean;
+  is_default: boolean;
+  default_model: string;
+  models: string[];
+  error?: string | null;
+}
+
 interface ProviderGroup {
   label: string;
   providers: ProviderInfo[];
@@ -372,6 +385,14 @@ export default function Settings({ onClose }: SettingsProps) {
   const [wizardTestResult, setWizardTestResult] = useState<{ type: "success" | "error"; message: string } | null>(null);
   // 自定义 OpenAI 提供商列表（用户可添加多个）
   const [customProviders, setCustomProviders] = useState<Array<{ name: string; baseUrl: string; models: string[] }>>([]);
+  // Magpie 本地网关：状态 / 操作中标记 / 说明折叠
+  const [magpieStatus, setMagpieStatus] = useState<MagpieStatusInfo | null>(null);
+  const [magpieLoading, setMagpieLoading] = useState(false);
+  const [magpieAction, setMagpieAction] = useState<"connect" | "disconnect" | "refresh" | "model" | null>(null);
+  const [magpieError, setMagpieError] = useState<string | null>(null);
+  const [showMagpieGuide, setShowMagpieGuide] = useState(false);
+  const [showDshGuide, setShowDshGuide] = useState(false);
+  const [magpieSettingsPath, setMagpieSettingsPath] = useState("");
   // 已配置的提供商列表（含是否验证可用状态）
   const [configuredProviders, setConfiguredProviders] = useState<Array<{
     name: string;
@@ -1153,7 +1174,8 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
       // 从已配置提供商中提取自定义提供商（非内置名称且 provider_type 为 openai）
       const builtinNames = new Set(PROVIDERS.map(p => p.value));
       const custom = providers
-        .filter(p => !builtinNames.has(p.name))
+        // Magpie 有独立卡片管理，不在「自定义 OpenAI 提供商」里重复出现
+        .filter(p => p.name !== "magpie" && !builtinNames.has(p.name))
         .map(p => ({
           name: p.name,
           baseUrl: p.base_url || "",
@@ -1256,6 +1278,117 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
       window.dispatchEvent(new CustomEvent("config-changed"));
     } catch (e) {
       toast("error", `删除失败：${String(e)}`, 4000);
+    }
+  }, [loadConfiguredProviders]);
+
+  // ── Magpie 本地网关 ──────────────────────────────────────────────────
+  // 加载状态（探测 Magpie + 读取已保存的接入信息）
+  const loadMagpieStatus = useCallback(async () => {
+    setMagpieLoading(true);
+    try {
+      const status = await invoke<MagpieStatusInfo>("magpie_status");
+      if (!mountedRef.current) return;
+      setMagpieStatus(status);
+      setMagpieError(null);
+    } catch (e) {
+      console.error("加载 Magpie 状态失败:", e);
+      if (!mountedRef.current) return;
+      setMagpieStatus(null);
+      setMagpieError(String(e));
+    } finally {
+      if (mountedRef.current) setMagpieLoading(false);
+    }
+  }, []);
+
+  // 读取 Magpie 配置文件路径（仅提示，不会写入）
+  useEffect(() => {
+    invoke<string | null>("magpie_settings_path")
+      .then(p => { if (mountedRef.current && p) setMagpieSettingsPath(p); })
+      .catch(() => {});
+  }, []);
+
+  // 接入 Magpie：自动探测 + 拉取模型目录 + 新增 provider 并设为默认
+  const handleMagpieConnect = useCallback(async () => {
+    setMagpieAction("connect");
+    setMagpieError(null);
+    try {
+      const status = await invoke<MagpieStatusInfo>("magpie_connect", { models: null });
+      if (!mountedRef.current) return;
+      setMagpieStatus(status);
+      toast("success", `已接入 Magpie（${status.models.length} 个模型）`);
+      await loadConfiguredProviders();
+      window.dispatchEvent(new CustomEvent("config-changed"));
+    } catch (e) {
+      if (mountedRef.current) {
+        setMagpieError(String(e));
+        toast("error", `接入 Magpie 失败：${String(e)}`, 5000);
+      }
+    } finally {
+      if (mountedRef.current) setMagpieAction(null);
+    }
+  }, [loadConfiguredProviders]);
+
+  // 断开 Magpie：删除该 provider 并恢复接入前的默认 provider / 模型
+  const handleMagpieDisconnect = useCallback(async () => {
+    setMagpieAction("disconnect");
+    setMagpieError(null);
+    try {
+      const status = await invoke<MagpieStatusInfo>("magpie_disconnect");
+      if (!mountedRef.current) return;
+      setMagpieStatus(status);
+      toast("success", "已断开 Magpie，并恢复原来的默认提供商");
+      await loadConfiguredProviders();
+      window.dispatchEvent(new CustomEvent("config-changed"));
+    } catch (e) {
+      if (mountedRef.current) {
+        setMagpieError(String(e));
+        toast("error", `断开 Magpie 失败：${String(e)}`, 5000);
+      }
+    } finally {
+      if (mountedRef.current) setMagpieAction(null);
+    }
+  }, [loadConfiguredProviders]);
+
+  // 刷新 Magpie 模型目录（保留当前选中模型，除非它已被移除）
+  const handleMagpieRefresh = useCallback(async () => {
+    setMagpieAction("refresh");
+    setMagpieError(null);
+    try {
+      const models = await invoke<string[]>("magpie_refresh_models");
+      if (!mountedRef.current) return;
+      setMagpieStatus(prev => prev ? { ...prev, models } : prev);
+      toast("success", `已刷新模型目录（${models.length} 个模型）`);
+      await loadConfiguredProviders();
+      window.dispatchEvent(new CustomEvent("config-changed"));
+    } catch (e) {
+      if (mountedRef.current) {
+        setMagpieError(String(e));
+        toast("error", `刷新模型失败：${String(e)}`, 5000);
+      }
+    } finally {
+      if (mountedRef.current) setMagpieAction(null);
+    }
+  }, [loadConfiguredProviders]);
+
+  // 切换 Magpie 下的默认模型（同时把 Magpie 设为默认 provider）
+  const handleMagpieSelectModel = useCallback(async (model: string) => {
+    if (!model) return;
+    setMagpieAction("model");
+    setMagpieError(null);
+    try {
+      await invoke("magpie_select_model", { model });
+      if (!mountedRef.current) return;
+      setMagpieStatus(prev => prev ? { ...prev, default_model: model, is_default: true } : prev);
+      toast("success", `默认模型已切换为 ${model}`);
+      await loadConfiguredProviders();
+      window.dispatchEvent(new CustomEvent("config-changed"));
+    } catch (e) {
+      if (mountedRef.current) {
+        setMagpieError(String(e));
+        toast("error", `切换模型失败：${String(e)}`, 5000);
+      }
+    } finally {
+      if (mountedRef.current) setMagpieAction(null);
     }
   }, [loadConfiguredProviders]);
 
@@ -1584,11 +1717,12 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
   useEffect(() => {
     if (activeTab === "model") {
       loadConfiguredProviders();
+      loadMagpieStatus();
       // 重置向导到第一步（仅在无已配置提供商时生效）
       setWizardStep(1);
       setWizardTestResult(null);
     }
-  }, [activeTab, loadConfiguredProviders]);
+  }, [activeTab, loadConfiguredProviders, loadMagpieStatus]);
 
   // 向导步骤 3：当模型列表拉取完成且当前 default_model 不在列表中时，自动选中第一个
   useEffect(() => {
@@ -2089,6 +2223,313 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                 label="显示国际模型提供商"
               />
             </SettingField>
+
+            {/* Magpie 本地网关（一等公民 provider） */}
+            <div className="border border-border rounded-lg overflow-hidden">
+              <div className="flex items-center justify-between px-4 py-2.5 bg-surface-hover border-b border-border">
+                <div className="flex items-center gap-2 min-w-0">
+                  <FiWifi className="w-4 h-4 text-accent shrink-0" />
+                  <span className="text-sm font-medium">Magpie 本地网关</span>
+                  <span className="text-xs px-1.5 py-0.5 rounded bg-accent/10 text-accent">
+                    OpenAI 兼容
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {magpieLoading ? (
+                    <>
+                      <FiLoader className="w-3 h-3 animate-spin text-text-tertiary" />
+                      <span className="text-xs text-text-tertiary">检测中…</span>
+                    </>
+                  ) : magpieStatus?.detected ? (
+                    <>
+                      <FiCheck className="w-3 h-3 text-success" />
+                      <span className="text-xs text-success">
+                        已检测到{magpieStatus.version ? ` v${magpieStatus.version}` : ""}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <FiAlertCircle className="w-3 h-3 text-warning" />
+                      <span className="text-xs text-warning">未检测到</span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <div className="p-4 space-y-3">
+                <p className="text-xs text-text-tertiary leading-relaxed">
+                  把 Magpie 作为<strong className="text-text-secondary">一个</strong> OpenAI 兼容 provider
+                  接入：Magpie 里已连接的订阅、API Key、本地模型和路由组会统一出现在模型列表中。
+                  连接只新增 provider 并设为默认，<strong className="text-text-secondary">不会替换或删除</strong>你已有的任何提供商。
+                </p>
+
+                {magpieStatus && (
+                  <div className="text-xs text-text-tertiary space-y-1">
+                    <div>
+                      探测地址：
+                      <span className="font-mono text-text-secondary ml-1">
+                        http://127.0.0.1:{magpieStatus.port}
+                      </span>
+                    </div>
+                    {magpieStatus.configured && (
+                      <div>
+                        已接入端点：
+                        <span className="font-mono text-text-secondary ml-1">{magpieStatus.base_url}</span>
+                      </div>
+                    )}
+                    {magpieSettingsPath && (
+                      <div className="truncate" title={magpieSettingsPath}>
+                        端口来源（只读）：
+                        <span className="font-mono text-text-secondary ml-1">{magpieSettingsPath}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {magpieError && (
+                  <div className="rounded border border-error/40 bg-error/10 px-3 py-2 text-xs text-error leading-relaxed break-words">
+                    {magpieError}
+                  </div>
+                )}
+
+                {magpieStatus?.configured ? (
+                  <div className="space-y-3">
+                    <div>
+                      <label className="block text-xs text-text-secondary mb-1">
+                        默认模型（{magpieStatus.models.length} 个可用模型）
+                      </label>
+                      <select
+                        value={magpieStatus.default_model}
+                        onChange={(e) => handleMagpieSelectModel(e.target.value)}
+                        disabled={magpieAction !== null}
+                        className="input w-full text-xs font-mono"
+                      >
+                        {magpieStatus.models.map(m => (
+                          <option key={m} value={m}>{m}</option>
+                        ))}
+                        {magpieStatus.default_model && !magpieStatus.models.includes(magpieStatus.default_model) && (
+                          <option value={magpieStatus.default_model}>
+                            {magpieStatus.default_model}（已不在目录中）
+                          </option>
+                        )}
+                      </select>
+                      <p className="mt-1 text-xs text-text-tertiary">
+                        选择后会同时把 Magpie 设为默认提供商。模型列表来自 Magpie 的
+                        <span className="font-mono mx-1">GET /v1/models</span>，增减模型请在 Magpie 中操作后点「刷新模型」。
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={handleMagpieRefresh}
+                        disabled={magpieAction !== null}
+                        className="flex items-center gap-1 px-3 py-1.5 text-xs rounded bg-surface-hover text-text-secondary hover:bg-surface-active transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        {magpieAction === "refresh"
+                          ? <FiLoader className="w-3 h-3 animate-spin" />
+                          : <FiRefreshCw className="w-3 h-3" />}
+                        刷新模型
+                      </button>
+                      {!magpieStatus.is_default && (
+                        <button
+                          type="button"
+                          onClick={() => handleMagpieSelectModel(magpieStatus.default_model)}
+                          disabled={magpieAction !== null || !magpieStatus.default_model}
+                          className="flex items-center gap-1 px-3 py-1.5 text-xs rounded bg-accent/20 text-accent hover:bg-accent/30 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                          <FiStar className="w-3 h-3" />
+                          设为默认
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleMagpieDisconnect}
+                        disabled={magpieAction !== null}
+                        className="flex items-center gap-1 px-3 py-1.5 text-xs rounded bg-error/10 text-error hover:bg-error/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        {magpieAction === "disconnect"
+                          ? <FiLoader className="w-3 h-3 animate-spin" />
+                          : <FiTrash2 className="w-3 h-3" />}
+                        断开并恢复
+                      </button>
+                      {magpieStatus.is_default && (
+                        <span className="text-xs text-success">当前默认提供商</span>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <button
+                      type="button"
+                      onClick={handleMagpieConnect}
+                      disabled={magpieAction !== null || magpieLoading || !magpieStatus?.detected}
+                      className="flex items-center gap-1 px-3 py-1.5 text-xs rounded bg-accent/20 text-accent hover:bg-accent/30 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      {magpieAction === "connect"
+                        ? <FiLoader className="w-3 h-3 animate-spin" />
+                        : <FiPlus className="w-3 h-3" />}
+                      连接 Magpie
+                    </button>
+                    <p className="text-xs text-text-tertiary leading-relaxed">
+                      {magpieStatus?.detected
+                        ? "点击后会自动拉取模型目录，写入名为 magpie 的 provider（OpenAI 兼容），并设为默认。"
+                        : "未检测到 Magpie。请先安装并启动 Magpie（桌面端或 magpie serve），再点此卡片右上角重新检测。"}
+                    </p>
+                    {!magpieStatus?.detected && (
+                      <button
+                        type="button"
+                        onClick={loadMagpieStatus}
+                        disabled={magpieLoading}
+                        className="flex items-center gap-1 px-2 py-1 text-xs rounded bg-surface-hover text-text-secondary hover:bg-surface-active transition-colors disabled:opacity-50"
+                      >
+                        <FiRefreshCw className={`w-3 h-3 ${magpieLoading ? "animate-spin" : ""}`} />
+                        重新检测
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {/* 使用说明（常驻可折叠） */}
+                <div className="border-t border-border pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowMagpieGuide(v => !v)}
+                    className="w-full flex items-center justify-between py-1 text-xs text-text-secondary hover:text-text transition-colors"
+                  >
+                    <span>使用说明：安装、连接、切换与排障</span>
+                    {showMagpieGuide
+                      ? <FiChevronUp className="w-3.5 h-3.5" />
+                      : <FiChevronDown className="w-3.5 h-3.5" />}
+                  </button>
+                  {showMagpieGuide && (
+                    <div className="mt-2 rounded bg-surface-active/30 p-3 text-xs text-text-secondary leading-relaxed space-y-2">
+                      <ol className="list-decimal pl-4 space-y-1.5">
+                        <li>
+                          <strong className="text-text">安装并启动 Magpie</strong>：从
+                          <span className="font-mono mx-1">github.com/yetone/magpie</span>
+                          安装桌面端或 CLI，然后启动（桌面端保持运行，或执行
+                          <code className="mx-1 px-1 py-0.5 bg-surface-active rounded font-mono">magpie serve</code>）。
+                          默认监听 <code className="px-1 py-0.5 bg-surface-active rounded font-mono">127.0.0.1:3425</code>；
+                          改过端口时 Magpie 会写入
+                          <code className="mx-1 px-1 py-0.5 bg-surface-active rounded font-mono">~/.config/magpie/settings.json</code>
+                          的 <code className="px-1 py-0.5 bg-surface-active rounded font-mono">port</code>，SinoCode 只读取该文件，绝不修改。
+                        </li>
+                        <li>
+                          <strong className="text-text">连接</strong>：点上方「连接 Magpie」。SinoCode 先请求
+                          <code className="mx-1 px-1 py-0.5 bg-surface-active rounded font-mono">GET /api/hello</code>
+                          确认对端确实是 Magpie，再从
+                          <code className="mx-1 px-1 py-0.5 bg-surface-active rounded font-mono">GET /v1/models</code>
+                          拉取你已启用的模型。写入的 provider 名为
+                          <code className="mx-1 px-1 py-0.5 bg-surface-active rounded font-mono">magpie</code>，
+                          端点 <code className="px-1 py-0.5 bg-surface-active rounded font-mono">http://127.0.0.1:&lt;port&gt;/v1</code>，
+                          客户端 key 固定为
+                          <code className="mx-1 px-1 py-0.5 bg-surface-active rounded font-mono">magpie-sinocode</code>
+                          （本机免鉴权，这个 key 只用于在 Magpie 的 Usage / 请求日志里标明调用来自 SinoCode）。
+                        </li>
+                        <li>
+                          <strong className="text-text">选择模型</strong>：下拉框里是 Magpie 已启用的模型
+                          （形如 <code className="px-1 py-0.5 bg-surface-active rounded font-mono">provider/model</code>
+                          或路由组名）。想增加/隐藏模型请到 Magpie 里操作，然后回来点「刷新模型」——
+                          刷新会保留你当前选中的模型，只有它被移除时才回退到第一个。
+                        </li>
+                        <li>
+                          <strong className="text-text">共存与切回</strong>：Magpie 只是多出来的一个 provider，
+                          你原有的 DeepSeek / OpenAI 等条目完全保留。想切回去，在「模型与提供商」里把默认提供商
+                          改成原来的那个，或直接在 Magpie 卡片点「断开并恢复」——后者会删除
+                          <code className="mx-1 px-1 py-0.5 bg-surface-active rounded font-mono">magpie</code>
+                          条目并把默认提供商/模型精确还原到接入前的状态。
+                        </li>
+                        <li>
+                          <strong className="text-text">排障</strong>：
+                          <ul className="list-disc pl-4 mt-1 space-y-0.5">
+                            <li>卡片显示「未检测到」：确认 Magpie 进程在运行；刚启动可点「重新检测」。</li>
+                            <li>端口被改过：以 settings.json 的 port 为准；文件读不到时回退到 3425。</li>
+                            <li>本机访问不走系统代理（SinoCode 对 loopback 显式禁用代理），代理开着也不影响检测。</li>
+                            <li>模型目录为空：先在 Magpie 里连接至少一个上游并启用模型。</li>
+                            <li>想临时停用 Magpie：断开即可；Magpie 没装/没启动也不影响其它 provider。</li>
+                          </ul>
+                        </li>
+                      </ol>
+                      <p className="text-text-tertiary">
+                        等价 CLI：
+                        <code className="mx-1 px-1 py-0.5 bg-surface-active rounded font-mono">sinocode provider magpie status</code>
+                        /
+                        <code className="mx-1 px-1 py-0.5 bg-surface-active rounded font-mono">on</code>
+                        /
+                        <code className="mx-1 px-1 py-0.5 bg-surface-active rounded font-mono">off</code>
+                        /
+                        <code className="mx-1 px-1 py-0.5 bg-surface-active rounded font-mono">models</code>
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                {/* 可选：把 dsh 免费网关注册为 Magpie 的上游 */}
+                <div className="border-t border-border pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowDshGuide(v => !v)}
+                    className="w-full flex items-center justify-between py-1 text-xs text-text-secondary hover:text-text transition-colors"
+                  >
+                    <span>高级：在 Magpie 中接入 dsh 免费网关（可选）</span>
+                    {showDshGuide
+                      ? <FiChevronUp className="w-3.5 h-3.5" />
+                      : <FiChevronDown className="w-3.5 h-3.5" />}
+                  </button>
+                  {showDshGuide && (
+                    <div className="mt-2 rounded bg-surface-active/30 p-3 text-xs text-text-secondary leading-relaxed space-y-2">
+                      <p>
+                        SinoCode <strong className="text-text">不直接</strong>对接 dsh（DeepSeek Harness 的
+                        免费模型插件 <span className="font-mono">dsh-our-free-model</span>）。
+                        推荐做法是：先把 dsh 网关注册成 <strong className="text-text">Magpie 的一个上游 provider</strong>，
+                        再由 SinoCode 通过 Magpie 使用它。这样模型目录、路由与用量统计都统一在 Magpie 里。
+                      </p>
+                      <ol className="list-decimal pl-4 space-y-1.5">
+                        <li>
+                          按 <span className="font-mono">github.com/Ebony-Vinyl/dsh-our-free-model</span> 的
+                          README 安装并启动网关（需要 Node 22.19+ / 24）。它默认监听
+                          <code className="mx-1 px-1 py-0.5 bg-surface-active rounded font-mono">127.0.0.1:18900</code>，
+                          提供 OpenAI 兼容端点 <code className="px-1 py-0.5 bg-surface-active rounded font-mono">/v1/chat/completions</code>
+                          与 <code className="mx-1 px-1 py-0.5 bg-surface-active rounded font-mono">/v1/models</code>。
+                          网关的 key 在
+                          <code className="mx-1 px-1 py-0.5 bg-surface-active rounded font-mono">~/.our-free-model/settings.json</code>
+                          的 <code className="px-1 py-0.5 bg-surface-active rounded font-mono">forwardKey</code> 字段。
+                        </li>
+                        <li>
+                          在 Magpie 中注册为自定义上游（CLI，注意自定义 provider
+                          <strong className="text-text">必须显式给出 models= 列表</strong>，Magpie 不会替你猜）：
+                          <pre className="mt-1 p-2 rounded bg-surface-active font-mono text-2xs whitespace-pre-wrap break-all">{`magpie provider add dsh url=http://127.0.0.1:18900/v1 key=<forwardKey> models=<模型1>,<模型2>`}</pre>
+                          模型名以 dsh 网关
+                          <code className="mx-1 px-1 py-0.5 bg-surface-active rounded font-mono">GET /v1/models</code>
+                          返回的 id 为准；之后可用
+                          <code className="mx-1 px-1 py-0.5 bg-surface-active rounded font-mono">magpie provider models dsh</code>
+                          查看/调整。
+                        </li>
+                        <li>
+                          也可以在 Magpie 桌面端 → Providers → 添加自定义 provider：类型选 OpenAI 兼容，
+                          URL 填 <code className="px-1 py-0.5 bg-surface-active rounded font-mono">http://127.0.0.1:18900/v1</code>，
+                          Key 填 forwardKey，并手动填写模型列表。
+                        </li>
+                        <li>
+                          回到本页点「刷新模型」，即可在 Magpie 的模型下拉里看到 dsh 提供的模型
+                          （通常带 <code className="px-1 py-0.5 bg-surface-active rounded font-mono">dsh/</code> 前缀）。
+                        </li>
+                        <li>
+                          不想经过 Magpie 时，也可以在本页上方的「自定义 OpenAI 提供商」里直接添加一个
+                          端点 <span className="font-mono">http://127.0.0.1:18900/v1</span> 的 provider，
+                          效果等同直连 dsh 网关。
+                        </li>
+                      </ol>
+                      <div className="rounded border border-warning/40 bg-warning/10 px-3 py-2 text-text-secondary">
+                        <strong className="text-warning">风险提示</strong>：dsh 依赖第三方免费通道，
+                        其可用性、服务条款与隐私策略由上游决定，可能随时失效或限流。不要用它处理敏感数据；
+                        SinoCode 不会内置、也不会默认启用它。
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
 
             {/* 自定义 OpenAI 提供商管理 */}
             <div className="border border-border rounded-lg overflow-hidden">

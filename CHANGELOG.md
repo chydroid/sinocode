@@ -6,6 +6,19 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.495] — 2026-10-21
+
+### 插件面板按包折叠（R-FIX-2026-10-21）
+
+已安装主视图由「平铺每个技能/Hook/命令/子代理」改为「按插件包折叠，1 条/包」：
+
+- **后端**：`sinocode-plugins` 新增 `PluginPackageBrief` 与 `list_installed_package_briefs()`，扫描 `plugins/` 下已安装且未禁用的包，读取 `.claude-plugin/plugin.json` 的 name/description/version；新增 Tauri 命令 `list_installed_packages`，返回包级 `PluginInfo`（category 固定 `package`、含 enabled 状态）。
+- **前端**：`usePlugins` 新增 `installedPackages` 状态与 `loadInstalledPackages()`，安装/卸载/市场/Git 各路径均刷新包清单；`PluginManager` 的「已安装」主视图改走包级条目（1 条/包），包内部组件不再平铺；包条目隐藏「卸载」按钮（卸载针对具体组件而非包名）；新增 `package` 分类配色。
+- 包内技能/Hook/命令/子代理仍由 `list_plugins` 平铺，供输入框 @技能 补全等场景使用。
+
+### 验证
+- `cargo check -p sinocode-plugins` / `cargo test -p sinocode-plugins` / `tsc --noEmit` 均通过。
+
 ## [1.0.494] — 2026-10-21
 
 ### 修复长任务误切模型、任务提前结束、工具/子代理参数容错

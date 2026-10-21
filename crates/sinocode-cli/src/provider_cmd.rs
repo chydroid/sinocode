@@ -85,6 +85,25 @@ pub enum ProviderAction {
 
     /// 显示当前实际生效的配置文件路径
     Path,
+
+    /// Magpie 本地网关（探测 / 接入 / 断开 / 刷新模型）
+    Magpie {
+        #[command(subcommand)]
+        action: MagpieAction,
+    },
+}
+
+/// Magpie 子命令
+#[derive(Subcommand, Debug)]
+pub enum MagpieAction {
+    /// 显示探测结果与接入状态
+    Status,
+    /// 检测并接入 Magpie（自动拉取模型目录，设为默认）
+    On,
+    /// 断开 Magpie 并恢复接入前的默认 provider / 模型
+    Off,
+    /// 刷新 Magpie 模型目录（保留当前选中模型）
+    Models,
 }
 
 /// API Key 的来源方式
@@ -279,6 +298,7 @@ pub async fn handle_provider(action: ProviderAction) -> Result<()> {
         ProviderAction::Reorder { names } => handle_reorder(&names),
         ProviderAction::Test { name } => handle_test(name.as_deref()).await,
         ProviderAction::Path => handle_path(),
+        ProviderAction::Magpie { action } => handle_magpie(action).await,
     }
 }
 
@@ -744,6 +764,14 @@ pub async fn handle_slash(args: &str) -> Result<()> {
             name: parts.get(1).map(|n| (*n).to_string()),
         },
         Some("path") => ProviderAction::Path,
+        Some("magpie") => ProviderAction::Magpie {
+            action: match parts.get(1).copied() {
+                Some("on") => MagpieAction::On,
+                Some("off") => MagpieAction::Off,
+                Some("models") | Some("refresh") => MagpieAction::Models,
+                _ => MagpieAction::Status,
+            },
+        },
         Some("help") | Some("-h") | Some("--help") => {
             print_provider_slash_help();
             return Ok(());
@@ -768,11 +796,149 @@ pub fn print_provider_slash_help() {
     println!("   /provider use <名称> [模型]    - 切换默认 provider（并落盘）");
     println!("   /provider test [名称]          - 测试连通性（省略名称则测全部）");
     println!("   /provider path                 - 显示生效的配置文件路径");
+    println!("   /provider magpie [status|on|off|models] - Magpie 本地网关");
     println!();
     println!("新增 / 删除 provider 请用子命令（破坏性操作需要确认，不适合放在会话里）:");
     println!("   sinocode provider add --name <名> --base-url <地址> --model <模型> \\");
     println!("                      --api-key-env <环境变量名> --set-default");
     println!("   sinocode provider remove <名>");
+}
+
+/// Magpie 本地网关命令
+///
+/// 逻辑全部委托 `sinocode_core::magpie`（与 GUI 是同一份实现）。
+/// 只读写 SinoCode 自己的配置；Magpie 的 settings.json 仅只读探测端口。
+async fn handle_magpie(action: MagpieAction) -> Result<()> {
+    use sinocode_core::magpie;
+
+    let (mut config, path) = load_and_target(&ScopeArg::Active)?;
+
+    match action {
+        MagpieAction::Status => {
+            let status = magpie::status(&config).await;
+            println!("🔌 Magpie 本地网关");
+            println!(
+                "   运行: {}",
+                if status.detected {
+                    format!(
+                        "已检测到{}（端口 {}）",
+                        status
+                            .version
+                            .as_deref()
+                            .map(|v| format!(" v{}", v))
+                            .unwrap_or_default(),
+                        status.port
+                    )
+                } else {
+                    format!(
+                        "未检测到（端口 {}）{}",
+                        status.port,
+                        status
+                            .error
+                            .as_deref()
+                            .map(|e| format!("：{}", e))
+                            .unwrap_or_default()
+                    )
+                }
+            );
+            println!(
+                "   接入: {}",
+                if status.configured {
+                    format!("已接入 {}", status.base_url)
+                } else {
+                    "未接入（运行 sinocode provider magpie on 接入）".to_string()
+                }
+            );
+            if status.configured {
+                println!("   默认: {}", if status.is_default { "是" } else { "否" });
+                println!("   模型: {} 个", status.models.len());
+                println!("   当前: {}", status.default_model);
+            }
+            if let Some(p) = magpie::settings_path() {
+                println!("   端口来源: {}（只读）", p.display());
+            }
+            println!("   配置文件: {}", path.display());
+            Ok(())
+        }
+        MagpieAction::On => {
+            let detection = magpie::detect().await;
+            if !detection.detected {
+                bail!(
+                    "{}",
+                    detection.error.unwrap_or_else(|| {
+                        "未检测到 Magpie。请先启动 Magpie（桌面端或 magpie serve）".to_string()
+                    })
+                );
+            }
+            let models = magpie::fetch_models(&detection.base_url)
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+            let count = models.len();
+            magpie::configure(&mut config, &detection.base_url, models)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            save_to(&config, &path)?;
+            println!("✅ 已接入 Magpie: {}", detection.base_url);
+            println!("   模型: {} 个", count);
+            println!("   默认 provider: {}", config.general.default_provider);
+            println!("   默认模型: {}", config.general.default_model);
+            println!("   配置文件: {}", path.display());
+            Ok(())
+        }
+        MagpieAction::Off => {
+            let changed = magpie::disconnect(&mut config).map_err(|e| anyhow::anyhow!(e))?;
+            if !changed {
+                println!("当前未接入 Magpie，无需断开");
+                return Ok(());
+            }
+            save_to(&config, &path)?;
+            println!("✅ 已断开 Magpie");
+            println!(
+                "   恢复默认 provider: {}",
+                if config.general.default_provider.is_empty() {
+                    "（无）"
+                } else {
+                    config.general.default_provider.as_str()
+                }
+            );
+            println!("   默认模型: {}", config.general.default_model);
+            println!("   配置文件: {}", path.display());
+            Ok(())
+        }
+        MagpieAction::Models => {
+            if !magpie::is_configured(&config) {
+                bail!("尚未接入 Magpie，先运行 sinocode provider magpie on");
+            }
+            let detection = magpie::detect().await;
+            let base_url = if detection.detected {
+                detection.base_url
+            } else {
+                magpie::entry(&config)
+                    .and_then(|e| e.base_url.clone())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "{}",
+                            detection
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| "未检测到 Magpie".to_string())
+                        )
+                    })?
+            };
+            let models = magpie::fetch_models(&base_url)
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+            let applied =
+                magpie::apply_models(&mut config, models).map_err(|e| anyhow::anyhow!(e))?;
+            save_to(&config, &path)?;
+            println!("✅ 已刷新 Magpie 模型目录（{} 个）", applied.len());
+            for m in &applied {
+                println!("   {}", m);
+            }
+            println!("   当前默认模型: {}", config.general.default_model);
+            println!("   配置文件: {}", path.display());
+            Ok(())
+        }
+    }
 }
 
 fn handle_path() -> Result<()> {

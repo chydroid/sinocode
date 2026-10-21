@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
-use sinocode_plugins::runtime::PluginRuntime;
 use sinocode_plugins::compat::PluginCompatLayer;
+use sinocode_plugins::runtime::PluginRuntime;
 
 use crate::commands::mcp::load_mcp_configs;
 use crate::commands::util::get_project_root;

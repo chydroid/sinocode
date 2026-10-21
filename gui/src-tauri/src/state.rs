@@ -690,6 +690,9 @@ impl AppState {
             }
             "lmstudio" | "custom_openai" | "custom" => "openai".to_string(),
             "custom_anthropic" => "anthropic".to_string(),
+            // Magpie 本地网关走 OpenAI 兼容协议（接入时配置里存的就是 openai，
+            // 这里兜底手改成 magpie 的配置）
+            "magpie" => "openai".to_string(),
             other => other.to_lowercase(),
         }
     }
@@ -713,7 +716,7 @@ impl AppState {
         let mut config = match provider_type.to_lowercase().as_str() {
             // v1.0.284 修复：自定义 OpenAI 兼容提供商（provider_type 为 custom/custom_openai/lmstudio）
             // 在编辑保存后仍能按 OpenAI 兼容协议路由，避免此前"编辑后提供商失效"的问题。
-            "openai" | "mimo" | "custom" | "custom_openai" | "lmstudio" => {
+            "openai" | "mimo" | "custom" | "custom_openai" | "lmstudio" | "magpie" => {
                 ProviderConfig::openai(api_key)
             }
             "anthropic" => ProviderConfig::anthropic(api_key),

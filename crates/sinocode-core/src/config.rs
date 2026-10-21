@@ -160,6 +160,17 @@ pub struct GeneralConfig {
     #[serde(default)]
     pub complex_model: String,
 
+    /// 接入 Magpie 前用户正在使用的默认 provider（断开时精确恢复）
+    ///
+    /// 仅在「连接 Magpie」时写入，断开后清空。不用它做任何路由决策，
+    /// 纯粹是「加法式接入」的还原点。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magpie_previous_provider: Option<String>,
+
+    /// 接入 Magpie 前用户正在使用的默认模型（断开时精确恢复）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magpie_previous_model: Option<String>,
+
     /// 思考过程折叠预览字符数（0 表示不折叠，最大 1000）
     #[serde(default = "default_reasoning_preview_len")]
     pub reasoning_preview_len: usize,
@@ -294,6 +305,8 @@ impl Default for GeneralConfig {
             fallback_models: Vec::new(),
             simple_model: String::new(),
             complex_model: String::new(),
+            magpie_previous_provider: None,
+            magpie_previous_model: None,
             reasoning_preview_len: default_reasoning_preview_len(),
             collapse_completed_process: default_collapse_completed_process(),
             feishu_enabled: false,

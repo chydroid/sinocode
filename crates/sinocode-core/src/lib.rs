@@ -51,6 +51,7 @@ pub mod harden_permissions;
 pub mod import_core;
 pub mod legacy_compat;
 pub mod log_redact;
+pub mod magpie;
 pub mod max_mode;
 pub mod memorable_name;
 pub mod memory;

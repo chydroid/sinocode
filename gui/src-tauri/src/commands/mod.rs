@@ -14,6 +14,7 @@ pub(crate) mod effort;
 pub(crate) mod feishu;
 pub(crate) mod fs;
 pub(crate) mod git;
+pub(crate) mod magpie;
 pub(crate) mod marketplace;
 pub(crate) mod mcp;
 pub(crate) mod memory;

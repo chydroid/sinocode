@@ -1147,6 +1147,13 @@ Start-Sleep -Milliseconds 300
             commands::config::add_custom_provider,
             commands::config::remove_custom_provider,
             commands::config::save_provider,
+            // Magpie 本地网关
+            commands::magpie::magpie_status,
+            commands::magpie::magpie_connect,
+            commands::magpie::magpie_disconnect,
+            commands::magpie::magpie_refresh_models,
+            commands::magpie::magpie_select_model,
+            commands::magpie::magpie_settings_path,
             commands::config::test_connection,
             commands::config::fetch_provider_models,
             commands::config::get_env_var,
