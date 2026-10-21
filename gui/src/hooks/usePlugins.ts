@@ -13,9 +13,15 @@ interface BackendPluginInfo {
 
 // 前端扩展的插件信息
 export interface FrontendPluginInfo extends BackendPluginInfo {
-  category: "skill" | "hook" | "command" | "subagent";
+  // R-FIX-2026-10-21：面板按包折叠后新增 package 分类（1 条/包）
+  category: "skill" | "hook" | "command" | "subagent" | "package";
   source: "local" | "registry" | "git";
   config: Record<string, unknown> | null;
+  // R-FIX-2026-10-21：包级条目携带的子组件计数与清单（仅 package 分类有效）
+  skills?: string[];
+  commands?: string[];
+  subagents?: string[];
+  hooks?: string[];
 }
 
 // 市场技能条目
@@ -43,8 +49,8 @@ export interface MarketplaceSource {
 
 // 规范化分类
 function normalizeCategory(cat: string): FrontendPluginInfo["category"] {
-  if (cat === "skill" || cat === "hook" || cat === "command" || cat === "subagent") {
-    return cat;
+  if (cat === "skill" || cat === "hook" || cat === "command" || cat === "subagent" || cat === "package") {
+    return cat as FrontendPluginInfo["category"];
   }
   // 兜底：从名称推断
   const name = cat.toLowerCase();
@@ -62,6 +68,8 @@ function normalizeSource(src: string): FrontendPluginInfo["source"] {
 
 export function usePlugins() {
   const [plugins, setPlugins] = useState<FrontendPluginInfo[]>([]);
+  // R-FIX-2026-10-21：已安装插件包清单（包级条目，供面板按包折叠）
+  const [installedPackages, setInstalledPackages] = useState<FrontendPluginInfo[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [filter, setFilter] = useState<string>("all");
   const [installingSource, setInstallingSource] = useState("");
@@ -78,7 +86,24 @@ export function usePlugins() {
     };
   }, []);
 
-  // 加载插件列表
+  // 加载已安装插件包清单（包级，1 条/包）
+  const loadInstalledPackages = useCallback(async () => {
+    try {
+      const result = await invoke<BackendPluginInfo[]>("list_installed_packages");
+      if (!isMountedRef.current) return;
+      const extended: FrontendPluginInfo[] = result.map((p) => ({
+        ...p,
+        category: normalizeCategory(p.category || p.name),
+        source: normalizeSource(p.source || "local"),
+        config: null,
+      }));
+      setInstalledPackages(extended);
+    } catch (err) {
+      console.error("加载已安装插件包清单失败:", err);
+    }
+  }, []);
+
+  // 加载插件列表（平铺组件，供输入框 @技能 补全等场景）
   const loadPlugins = useCallback(async () => {
     setIsLoading(true);
     try {
@@ -250,6 +275,7 @@ export function usePlugins() {
       try {
         await invoke("install_skill_from_marketplace", { marketName, skillName, scope });
         await loadPlugins();
+        await loadInstalledPackages();
         return true;
       } catch (err) {
         console.error("从市场安装技能失败:", err);
@@ -259,7 +285,7 @@ export function usePlugins() {
         if (isMountedRef.current) setIsInstalling(false);
       }
     },
-    [loadPlugins]
+    [loadPlugins, loadInstalledPackages]
   );
 
   // 从 Git URL 安装技能
@@ -269,6 +295,7 @@ export function usePlugins() {
       try {
         await invoke("install_skill_from_git", { gitUrl, scope });
         await loadPlugins();
+        await loadInstalledPackages();
         return true;
       } catch (err) {
         console.error("从 Git 安装技能失败:", err);
@@ -277,7 +304,7 @@ export function usePlugins() {
         if (isMountedRef.current) setIsInstalling(false);
       }
     },
-    [loadPlugins]
+    [loadPlugins, loadInstalledPackages]
   );
 
   // 按分类筛选
@@ -289,6 +316,8 @@ export function usePlugins() {
   return {
     plugins: filteredPlugins,
     allPlugins: plugins,
+    // R-FIX-2026-10-21：已安装插件包清单（包级条目，供面板按包折叠）
+    installedPackages,
     isLoading,
     isInstalling,
     filter,
@@ -296,6 +325,7 @@ export function usePlugins() {
     editingPlugin,
     editConfig,
     loadPlugins,
+    loadInstalledPackages,
     togglePlugin,
     installPlugin,
     uninstallPlugin,

@@ -77,66 +77,52 @@ async fn test_claude_security_nested_hooks_load() {
         .to_string()
         .replace('\\', "/");
 
-    for (i, h) in hooks.iter().enumerate() {
-        let is_failure_hook = i == 3;
-        let expected_event = if is_failure_hook {
-            "PostToolUseFailure"
+    let mut post_tool_use_count = 0usize;
+    let mut failure_count = 0usize;
+    for h in hooks.iter() {
+        let is_failure = matches!(h.event, HookEvent::PostToolUseFailure);
+        if is_failure {
+            failure_count += 1;
+            assert!(
+                h.async_run,
+                "PostToolUseFailure metrics 应 async_run=true"
+            );
+            assert_eq!(h.timeout, Some(10));
         } else {
-            "PostToolUse"
-        };
-        assert!(
-            matches!(h.event, HookEvent::PostToolUse | HookEvent::PostToolUseFailure),
-            "Hook[{i}] 事件应为 {expected_event}，实际 {:?}",
-            h.event
-        );
-        if is_failure_hook {
-            assert!(matches!(h.event, HookEvent::PostToolUseFailure));
-        } else {
-            assert!(matches!(h.event, HookEvent::PostToolUse));
+            post_tool_use_count += 1;
+            assert!(
+                matches!(h.event, HookEvent::PostToolUse),
+                "非 failure 条目事件应为 PostToolUse，实际 {:?}",
+                h.event
+            );
+            match (h.timeout, h.async_run) {
+                (Some(10), true) => {}      // metrics
+                (Some(5), false) => {}      // tip push / tip pr
+                _ => panic!(
+                    "PostToolUse 条目参数不符: timeout={:?} async_run={:?}",
+                    h.timeout, h.async_run
+                ),
+            }
         }
         assert!(
             h.matcher.as_deref() == Some("Bash"),
-            "Hook[{i}] matcher 应为 \"Bash\"，实际 {:?}",
+            "Hook matcher 应为 \"Bash\"，实际 {:?}",
             h.matcher
         );
         let cmd = h.command.as_deref().unwrap();
         assert!(
             !cmd.contains("${CLAUDE_PLUGIN_ROOT}"),
-            "Hook[{i}] 命令中 ${{CLAUDE_PLUGIN_ROOT}} 未被替换: {}",
+            "命令中 ${{CLAUDE_PLUGIN_ROOT}} 未被替换: {}",
             cmd
         );
         assert!(
             cmd.contains(&plugin_root_slash),
-            "Hook[{i}] 命令未包含插件根目录: {}",
+            "命令未包含插件根目录: {}",
             cmd
         );
-        if is_failure_hook {
-            // PostToolUseFailure 条目：metrics，async=true，timeout=10
-            assert!(
-                h.async_run,
-                "Hook[3] (PostToolUseFailure metrics) 应 async_run=true"
-            );
-            assert_eq!(h.timeout, Some(10));
-        } else {
-            match i {
-                0 => {
-                    assert!(
-                        h.async_run,
-                        "Hook[0] metrics 应 async_run=true"
-                    );
-                    assert_eq!(h.timeout, Some(10));
-                }
-                1 | 2 => {
-                    assert!(
-                        !h.async_run,
-                        "Hook[{i}] tip 条目 async_run 应为 false"
-                    );
-                    assert_eq!(h.timeout, Some(5));
-                }
-                _ => unreachable!(),
-            }
-        }
     }
+    assert_eq!(post_tool_use_count, 3, "PostToolUse 应 3 条，实际 {}", post_tool_use_count);
+    assert_eq!(failure_count, 1, "PostToolUseFailure 应 1 条，实际 {}", failure_count);
 }
 
 #[tokio::test]

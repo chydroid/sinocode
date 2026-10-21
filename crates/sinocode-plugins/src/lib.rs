@@ -24,8 +24,9 @@ pub use catalog::{
 };
 pub use commands::{load_all_custom_commands, load_commands_from_dir, CustomCommand, SlashCommand};
 pub use compat::{
-    skill_package_of, ClaudeCodePlugin, ClaudeCodeSettings, PluginCompatLayer,
-    PluginMcpDeclaration, RuleFile,
+    skill_package_of,
+    ClaudeCodePlugin, ClaudeCodeSettings, PluginCompatLayer, PluginMcpDeclaration,
+    PluginPackageBrief, RuleFile,
 };
 pub use error::{PluginError, PluginResult};
 pub use extensions::{

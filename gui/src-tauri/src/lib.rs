@@ -1200,6 +1200,7 @@ Start-Sleep -Milliseconds 300
             commands::effort::get_effort_level,
             // 插件
             commands::plugins::list_plugins,
+            commands::plugins::list_installed_packages,
             commands::plugins::list_installed_skills,
             commands::plugins::toggle_plugin,
             commands::plugins::install_plugin,

@@ -15,6 +15,21 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tracing::{debug, warn};
 
+/// 已安装插件包的简要元数据（R-FIX-2026-10-21：供 GUI 面板按包折叠）
+///
+/// 由 `.claude-plugin/plugin.json` 解析而来，仅承载包级信息（名称/描述/版本），
+/// 不含包内部的技能/Hook/命令/子代理组件清单——那些由包自身的加载流程负责，
+/// GUI 面板只把"包"作为一条顶层条目展示，包内子组件不再平铺。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginPackageBrief {
+    /// 包名称（来自 plugin.json 的 `name`，缺省时用目录名）
+    pub name: String,
+    /// 包描述（来自 plugin.json 的 `description`，缺省为空）
+    pub description: String,
+    /// 包版本（来自 plugin.json 的 `version`，缺省为 "1.0.0"）
+    pub version: String,
+}
+
 /// Claude Code 插件目录结构
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaudeCodePlugin {
@@ -1106,6 +1121,21 @@ impl PluginCompatLayer {
             result.subagents.retain(|a| seen.insert(a.name.clone()));
         }
 
+        // R-FIX-2026-10-21：同名 skill 去重（先加载者优先）。
+        // 同上，不同插件包可能携带同名 skill（实测 claude-security 包内
+        // skills/claude-security/SKILL.md 在两条加载路径下产生重复条目），
+        // 不去重会在「已安装」列表中出现重复的 skill 条目。
+        {
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            result.skills.retain(|s| seen.insert(s.metadata.name.clone()));
+        }
+
+        // R-FIX-2026-10-21：同名 command 去重（先加载者优先），同上。
+        {
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            result.commands.retain(|c| seen.insert(c.name.clone()));
+        }
+
         Ok(result)
     }
 
@@ -1183,6 +1213,106 @@ impl PluginCompatLayer {
             debug!("已加载 {} 个完整插件包", plugins.len());
         }
         Ok(plugins)
+    }
+
+    /// R-FIX-2026-10-21：列出已安装（且未禁用）插件包的清单。
+    ///
+    /// 扫描顺序/同名优先/禁用过滤与 [`Self::load_installed_plugins`] 完全一致，
+    /// 但只读取各包 `.claude-plugin/plugin.json` 的元数据（name/description/version），
+    /// 不加载技能/Hook 等其它内容。没有该文件、或解析失败的插件包只 warn 后跳过。
+    ///
+    /// 供 GUI 面板按包折叠：顶层条目 = 已安装包（1 条/包），隐藏包内部子组件。
+    pub async fn list_installed_package_briefs(&self) -> PluginResult<Vec<PluginPackageBrief>> {
+        let disabled = load_disabled_plugins().await;
+        let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut briefs: Vec<PluginPackageBrief> = Vec::new();
+
+        let project_bases = [
+            self.project_root.join(".sinocode").join("plugins"),
+            self.project_root.join(".claude").join("plugins"),
+        ];
+        let user_bases = if let Some(home) = self.home_dir() {
+            vec![
+                home.join(".sinocode").join("plugins"),
+                home.join(".claude").join("plugins"),
+            ]
+        } else {
+            Vec::new()
+        };
+
+        for base in project_bases.iter().chain(user_bases.iter()) {
+            if !base.exists() {
+                continue;
+            }
+            let mut entries = match tokio::fs::read_dir(base).await {
+                Ok(e) => e,
+                Err(e) => {
+                    warn!("读取插件包目录失败 {:?}: {}", base, e);
+                    continue;
+                }
+            };
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = match path.file_name().and_then(|n| n.to_str()) {
+                    Some(n) => n.to_string(),
+                    None => continue,
+                };
+                if disabled.contains(&name) {
+                    debug!("跳过已禁用的插件包: {}", name);
+                    continue;
+                }
+                if !seen_names.insert(name.clone()) {
+                    debug!("跳过同名插件包（项目级优先）: {}", name);
+                    continue;
+                }
+                if !crate::marketplace::is_plugin_package(&path) {
+                    continue;
+                }
+                // 读取 .claude-plugin/plugin.json 元数据（name/description/version）
+                let manifest_path = path.join(".claude-plugin").join("plugin.json");
+                let manifest = match tokio::fs::read_to_string(&manifest_path).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        warn!("读取插件包 {:?} 清单失败: {}", manifest_path, e);
+                        continue;
+                    }
+                };
+                #[derive(Debug, Clone, serde::Deserialize)]
+                struct ManifestMeta {
+                    #[serde(default)]
+                    name: Option<String>,
+                    #[serde(default)]
+                    description: Option<String>,
+                    #[serde(default)]
+                    version: Option<String>,
+                }
+                let meta: ManifestMeta = match serde_json::from_str(&manifest) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        warn!("解析插件包 {:?} 清单失败: {}", manifest_path, e);
+                        continue;
+                    }
+                };
+                let dir_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| name.clone());
+                briefs.push(PluginPackageBrief {
+                    name: meta.name.unwrap_or(dir_name),
+                    description: meta.description.unwrap_or_default(),
+                    version: meta.version.unwrap_or_else(|| "1.0.0".to_string()),
+                });
+            }
+        }
+
+        if !briefs.is_empty() {
+            debug!("已列 {} 个已安装插件包", briefs.len());
+        }
+        Ok(briefs)
     }
 
     /// 枚举所有已安装（且未禁用）插件包声明的 MCP 服务器。

@@ -54,6 +54,8 @@ const CATEGORY_COLORS: Record<string, string> = {
   hook: "bg-warning/15 text-warning",
   command: "bg-info/15 text-info",
   subagent: "bg-error/15 text-error",
+  // R-FIX-2026-10-21：已安装插件包（按包折叠后的顶层条目）
+  package: "bg-primary/15 text-primary",
 };
 
 // 来源标签
@@ -67,6 +69,8 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
   const {
     plugins,
     allPlugins,
+    // R-FIX-2026-10-21：已安装插件包清单（包级条目，供面板按包折叠）
+    installedPackages,
     isLoading,
     isInstalling,
     filter,
@@ -74,6 +78,7 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
     editingPlugin,
     editConfig,
     loadPlugins,
+    loadInstalledPackages,
     togglePlugin,
     installPlugin,
     uninstallPlugin,
@@ -150,22 +155,24 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
     };
   }, []);
 
-  // 初始化加载
+  // 初始化加载（包级清单 + 平铺组件清单并行加载）
   useEffect(() => {
     loadPlugins();
-  }, [loadPlugins]);
+    loadInstalledPackages();
+  }, [loadPlugins, loadInstalledPackages]);
 
   // 监听插件变更事件（如从聊天中安装 skill 后自动刷新列表）
   useEffect(() => {
     const handlePluginsChanged = () => {
       if (isMountedRef.current) {
         loadPlugins();
+        loadInstalledPackages();
         showFeedback("success", "插件列表已更新");
       }
     };
     window.addEventListener("plugins-changed", handlePluginsChanged);
     return () => window.removeEventListener("plugins-changed", handlePluginsChanged);
-  }, [loadPlugins]);
+  }, [loadPlugins, loadInstalledPackages]);
 
   // 切换到市场浏览时加载市场源
   useEffect(() => {
@@ -235,8 +242,13 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
   }, []);
 
   // 计算最终展示的插件列表：当有 Skill 搜索结果时，从全量插件中筛选匹配项（忽略分类过滤）
-  const displayedPlugins: FrontendPluginInfo[] =
-    skillResults !== null
+  // R-FIX-2026-10-21：面板按包折叠 —— "已安装"主视图只显示已安装插件包
+// （1 条/包，category=package），包内部的技能/Hook/命令/子代理组件不再平铺；
+// 那些仍由 list_plugins 平铺，供输入框 @技能 补全等场景使用。
+const displayedPlugins: FrontendPluginInfo[] =
+    mainView === "installed"
+      ? installedPackages
+      : skillResults !== null
       ? allPlugins.filter((p) =>
           skillResults.some((r) => r.name === p.name)
         )
@@ -259,23 +271,25 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
     }
   };
 
-  // 切换插件
+  // 切换插件（同时刷新包级清单，保证面板折叠视图与后端状态一致）
   const handleToggle = async (name: string, enabled: boolean) => {
     const success = await togglePlugin(name, enabled);
     if (success) {
       showFeedback("success", enabled ? `已启用 ${name}` : `已禁用 ${name}`);
+      await loadInstalledPackages();
     } else {
       showFeedback("error", "操作失败");
     }
   };
 
-  // 安装插件
+  // 安装插件（同时刷新包级清单，保证面板折叠视图与后端状态一致）
   const handleInstall = async () => {
     if (!installingSource.trim()) return;
     const success = await installPlugin(installingSource);
     if (success) {
       showFeedback("success", "插件安装成功");
       setShowInstall(false);
+      await loadInstalledPackages();
     } else {
       showFeedback("error", "插件安装失败");
     }
@@ -292,6 +306,8 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
     if (success) {
       showFeedback("success", `已卸载 ${name}`);
       if (expandedPlugin === name) setExpandedPlugin(null);
+      // R-FIX-2026-10-21：同时刷新包级清单，保证面板折叠视图与后端状态一致
+      await loadInstalledPackages();
     } else {
       showFeedback("error", "卸载失败");
     }
@@ -584,11 +600,19 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
               <div className="flex items-center justify-center py-8 text-text-tertiary text-sm">
                 <div className="text-center">
                   <FiPackage className="w-8 h-8 mx-auto mb-2 text-text-tertiary" />
-                  <p>{skillResults !== null ? "未找到匹配的 Skill" : "暂无已安装插件"}</p>
+                  <p>
+                    {skillResults !== null
+                      ? "未找到匹配的 Skill"
+                      : mainView === "installed"
+                      ? "暂无已安装插件包"
+                      : "暂无已安装插件"}
+                  </p>
                   <p className="text-xs mt-1 text-text-tertiary">
                     {skillResults !== null
                       ? "尝试更换关键词，或清除搜索查看全部"
-                      : '这是正常现象：尚未通过上方"安装"或"市场浏览"安装任何插件。切换到"市场浏览"即可挑选安装中文文档、代码工具等插件'}
+                      : mainView === "installed"
+                      ? '这是正常现象：尚未通过上方"安装"或"市场浏览"安装任何插件包。切换到"市场浏览"即可挑选安装中文文档、代码工具等插件'
+                      : '这是正常现象：尚未通过上方"安装"或"市场浏览"安装任何插件'}
                   </p>
                 </div>
               </div>
@@ -699,6 +723,9 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
                         <FiSettings className="w-3 h-3" />
                         配置
                       </button>
+                      {/* R-FIX-2026-10-21：包条目不允许整体卸载（卸载的是具体组件而非包名），
+                        故对 package 分类隐藏卸载按钮，避免向后端发送无效的包名卸载请求 */}
+                    {plugin.category !== "package" && (
                       <button
                         onClick={() => handleUninstallRequest(plugin.name)}
                         className="flex items-center gap-1 text-xs text-error hover:text-error/80 transition-colors"
@@ -706,6 +733,7 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
                         <FiTrash2 className="w-3 h-3" />
                         卸载
                       </button>
+                    )}
                     </div>
 
                     {/* 配置编辑器 */}

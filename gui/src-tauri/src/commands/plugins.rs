@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use sinocode_plugins::runtime::PluginRuntime;
+use sinocode_plugins::compat::PluginCompatLayer;
 
 use crate::commands::mcp::load_mcp_configs;
 use crate::commands::util::get_project_root;
@@ -192,6 +193,45 @@ pub(crate) async fn list_plugins(
                 version: "1.0.0".to_string(),
             }
         }))
+        .collect();
+
+    Ok(plugins_info)
+}
+
+/// R-FIX-2026-10-21：列出已安装插件包（包级条目，供 GUI 面板按包折叠）
+///
+/// 返回 1 条/已安装包的元数据（name/description/version），category 固定为
+/// `"package"`，隐藏包内部的技能/Hook/命令/子代理组件（那些仍由
+/// [`list_plugins`] 平铺，供输入框 @技能 补全等场景使用）。
+#[tauri::command]
+pub(crate) async fn list_installed_packages(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<PluginInfo>, String> {
+    let runtime = state.plugin_runtime.read().await;
+    let project_root = runtime.project_root().to_path_buf();
+
+    let compat = PluginCompatLayer::new(project_root.clone());
+    let briefs = compat
+        .list_installed_package_briefs()
+        .await
+        .map_err(|e| format!("读取已安装插件包清单失败: {e}"))?;
+
+    let disabled = sinocode_plugins::compat::load_disabled_plugins().await;
+    let disabled_set: std::collections::HashSet<String> = disabled.into_iter().collect();
+
+    let plugins_info: Vec<PluginInfo> = briefs
+        .into_iter()
+        .map(|b| {
+            let enabled = !disabled_set.contains(&b.name);
+            PluginInfo {
+                name: b.name,
+                description: b.description,
+                enabled,
+                category: "package".to_string(),
+                source: "local".to_string(),
+                version: b.version,
+            }
+        })
         .collect();
 
     Ok(plugins_info)
