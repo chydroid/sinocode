@@ -11,12 +11,16 @@
 //
 // 本模块提供一条与 tracing 完全解耦的同步落盘通道，记录：
 //   START / HEARTBEAT / PANIC / NATIVE_CRASH / EXIT_REQUESTED / EXIT /
-//   WINDOW_* / PREVIOUS_CRASH / UPDATE。
+//   WINDOW_* / PREVIOUS_CRASH / UPDATE / WATCHDOG_*。
 // 「有没有 EXIT 行」正是区分「程序自己退出」与「进程被打死」的判据。
 //
 // NATIVE_CRASH 由 SetUnhandledExceptionFilter 写入（Windows）：panic hook 收不到
 // 访问违例、std::process::abort() 等原生异常，这里在进程死前把异常码/地址写进
 // crash.log，并落一张 minidump（logs/minidumps/，保留最近 5 份）供事后分析。
+//
+// WATCHDOG_ARMED / WATCHDOG_EXIT 来自独立进程 sinocode-watchdog.exe（见
+// spawn_exit_watchdog）：fast-fail、外部 TerminateProcess、Job 整体终止这类
+// 连未处理异常过滤器都绕过的死法，进程内无处落盘，只有外部见证者能记下退出码。
 //
 // 安全性约束（hook 里再 panic 会把事情搞得更糟）：
 // - init() 之后不再做路径解析，只 write + flush
@@ -171,6 +175,100 @@ pub fn spawn_watchdog(interval: Duration) {
                 rotate_if_oversized(dir, &log_file);
             }
         });
+}
+
+/// 拉起外部退出码看门狗（sinocode-watchdog.exe）。
+///
+/// 上面的 spawn_watchdog 是进程内心跳线程，随进程一起消失；这里换成独立进程，
+/// 在 GUI 消失后往 crash.log 写 WATCHDOG_EXIT（系统给出的退出码/异常码）。
+/// 找不到可执行文件时只记一行 WATCHDOG_ARMED failed，不影响启动。
+pub fn spawn_exit_watchdog() {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+        let Some(exe) = find_exit_watchdog() else {
+            record("WATCHDOG_ARMED", "failed: 未找到 sinocode-watchdog.exe");
+            return;
+        };
+        let started_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let pid_arg = std::process::id().to_string();
+        let started_arg = started_ms.to_string();
+        let build = |breakaway: bool| {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("--watchdog")
+                .arg(&pid_arg)
+                .arg(&started_arg)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(
+                    CREATE_NO_WINDOW
+                        | if breakaway {
+                            CREATE_BREAKAWAY_FROM_JOB
+                        } else {
+                            0
+                        },
+                );
+            cmd
+        };
+
+        // 宿主若在 Job 对象里（某些终端/更新器），不 breakaway 会随 Job 一起被杀；
+        // 但 Job 不允许 breakaway 时 CreateProcess 直接失败，故回退一次。
+        let spawned = match build(true).spawn() {
+            Ok(child) => Ok((child.id(), "")),
+            Err(first) => match build(false).spawn() {
+                Ok(child) => Ok((child.id(), " (no-breakaway)")),
+                Err(second) => Err((first, second)),
+            },
+        };
+        match spawned {
+            Ok((child_pid, note)) => record(
+                "WATCHDOG_ARMED",
+                &format!("child_pid={} path={}{}", child_pid, exe.display(), note),
+            ),
+            Err((first, second)) => record(
+                "WATCHDOG_ARMED",
+                &format!("failed: {} / {} path={}", first, second, exe.display()),
+            ),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {}
+}
+
+/// 查找看门狗：环境变量覆盖 → 与 GUI 同目录 → 向上 4 层的 resources/bin。
+/// resources/bin 是 Tauri bundle.resources 的落点（与 rg.exe 同一约定）。
+#[cfg(target_os = "windows")]
+fn find_exit_watchdog() -> Option<PathBuf> {
+    const NAME: &str = "sinocode-watchdog.exe";
+    if let Ok(p) = std::env::var("SINOCODE_WATCHDOG_PATH") {
+        let candidate = PathBuf::from(p);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let mut dir = exe.parent()?;
+    let sibling = dir.join(NAME);
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    for _ in 0..4 {
+        let candidate = dir.join("resources").join("bin").join(NAME);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        dir = dir.parent()?;
+    }
+    None
 }
 
 // =============================================================================

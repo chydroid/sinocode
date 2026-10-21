@@ -1,10 +1,11 @@
 {
   "name": "sinocode-gui",
-  "version": "1.0.492",
+  "version": "1.0.493",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "build:watchdog": "node scripts/build-watchdog.mjs",
     "preview": "vite preview",
     "tauri": "tauri",
     "test": "vitest run",

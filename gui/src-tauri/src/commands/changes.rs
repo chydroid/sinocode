@@ -305,6 +305,8 @@ pub(crate) async fn rewind_to_round(
         }
     }
     state.current_events.write().await.clear();
+    // 回退后历史已被替换，旧镜像必须丢弃，否则下一次发消息会把回退掉的内容带回
+    crate::persistence::discard_messages_mirror(&state.agent_messages_mirror).await;
 
     tracing::info!(
         "已回退到第 {} 轮聊天之前：消息 {} -> {} 条，恢复 {} 个文件，删除 {} 个文件",
@@ -880,6 +882,8 @@ pub(crate) async fn rewind_last_checkpoint(
         }
     }
     state.current_events.write().await.clear();
+    // 同上：回退到检查点后旧镜像必须丢弃
+    crate::persistence::discard_messages_mirror(&state.agent_messages_mirror).await;
 
     tracing::info!(
         "已回退到上一个检查点：消息 {} -> {} 条，恢复 {} 个文件，删除 {} 个文件",

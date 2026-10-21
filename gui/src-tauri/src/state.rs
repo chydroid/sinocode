@@ -58,6 +58,13 @@ pub struct AppState {
     pub current_session_meta: Arc<RwLock<Option<sinocode_core::session::SessionMeta>>>,
     /// 当前运行的 Agent 任务句柄（用于取消）
     pub agent_handle: Arc<RwLock<Option<tauri::async_runtime::JoinHandle<()>>>>,
+    /// 当前运行中 Agent 的实时历史镜像句柄。
+    ///
+    /// `current_messages` 只在一轮正常结束时才由 Agent 回写，若用户在推理途中
+    /// 插话/点停止（abort），本轮已产生的工具调用与结果就永远丢失——用户下一句
+    /// "继续"时模型已不知道进度。send_message 安装此镜像，abort/停止时先取快照
+    /// 回填 `current_messages`；正常结束后清空，避免覆盖最终回复。
+    pub agent_messages_mirror: Arc<RwLock<Option<Arc<RwLock<Vec<ModelChatMessage>>>>>>,
     /// 审批决定发送端
     pub approval_tx: Arc<RwLock<Option<mpsc::Sender<ApprovalDecision>>>>,
     /// ask_user 用户输入发送端（前端提交用户回答用）
@@ -442,6 +449,7 @@ impl AppState {
             current_events: Arc::new(RwLock::new(Vec::new())),
             current_session_meta: Arc::new(RwLock::new(None)),
             agent_handle: Arc::new(RwLock::new(None)),
+            agent_messages_mirror: Arc::new(RwLock::new(None)),
             approval_tx: Arc::new(RwLock::new(None)),
             user_input_tx: Arc::new(RwLock::new(None)),
             cancel_token: Arc::new(RwLock::new(None)),

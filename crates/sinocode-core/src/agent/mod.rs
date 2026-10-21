@@ -2962,6 +2962,14 @@ pub struct AgentLoop {
     /// 对话历史（维护完整的消息序列，用于发送给模型）
     messages: Vec<ChatMessage>,
 
+    /// 与外部共享的实时历史镜像（可选）。
+    ///
+    /// 由 GUI/CLI 通过 `install_messages_mirror()` 安装。每轮构建 Prompt 前
+    /// 以非阻塞方式把 `messages` 同步进去，使宿主在 `abort()`（用户插话/停止）
+    /// 或进程异常退出时，仍能取到**本轮已产生的工具调用与结果**，
+    /// 而不是回退到「本轮开始前」的旧历史。未安装时为 None，零开销。
+    messages_mirror: Option<Arc<tokio::sync::RwLock<Vec<ChatMessage>>>>,
+
     /// 本轮用户消息附带的多模态图片 ((media_type, base64_data), ...)
     ///
     /// GUI 发送带图片的消息时，图片经 send_message 组装为多模态 user 消息后，

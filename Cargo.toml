@@ -17,6 +17,7 @@ members = [
     "crates/sinocode-cli",       # CLI 界面：终端交互、命令解析
     "crates/sinocode-server",    # 本地 HTTP 服务：供 GUI 调用的后端服务
     "crates/sinocode-evals",     # 离线评估 harness：脚本化任务集 + 转录 + 指标
+    "crates/sinocode-watchdog",  # GUI 外部退出码看门狗（sidecar，随安装包分发）
     "gui/src-tauri",            # Tauri GUI 桌面应用
 ]
 
@@ -29,7 +30,7 @@ resolver = "2"
 # 下次发版只改这里一行
 # =============================================================================
 [workspace.package]
-version = "1.0.492"
+version = "1.0.493"
 edition = "2021"
 authors = ["SinoCode Team"]
 license = "Apache-2.0"

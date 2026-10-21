@@ -16,6 +16,11 @@ impl AgentLoop {
     pub(super) async fn step_build_prompt(&mut self) -> CoreResult<()> {
         trace!("步骤: 构建 Prompt");
 
+        // 每轮迭代开始时同步实时历史镜像（若宿主安装了）。
+        // 此时上一轮的工具调用与结果已全部 push 进 self.messages，
+        // 宿主若在推理中途中止，就能从镜像里拿到这些成果并回填会话历史。
+        self.sync_messages_mirror();
+
         // ── 注入后台任务完成提醒 ────────────────────────────────────────
         // 异步工具的结果已就地回填到对应 tool_result，但模型可能正忙着别的
         // 事、未必注意到；这里补一行提醒，明确「结果已到达 + 不要重复派发」。

@@ -1,12 +1,12 @@
 {
   "$schema": "https://raw.githubusercontent.com/nicegui/nicegui/refs/heads/main/tauri/tauri.conf.schema.json",
   "productName": "SinoCode",
-  "version": "1.0.492",
+  "version": "1.0.493",
   "identifier": "com.cncoder.app",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run build:watchdog && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -38,7 +38,8 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "../../resources/bin/rg.exe": "resources/bin/rg.exe"
+      "../../resources/bin/rg.exe": "resources/bin/rg.exe",
+      "watchdog/sinocode-watchdog.exe": "resources/bin/sinocode-watchdog.exe"
     },
     "windows": {
       "nsis": {

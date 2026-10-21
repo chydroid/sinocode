@@ -1,0 +1,11 @@
+[package]
+name = "sinocode-watchdog"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "SinoCode GUI 外部退出码看门狗"
+
+[dependencies]
+chrono = { workspace = true }
+dirs = { workspace = true }

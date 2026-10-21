@@ -6,6 +6,33 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.493] — 2026-10-21
+
+### 合并同事代码变更并补齐版本说明
+- 纳入新增的 GUI 外部退出码看门狗（`crates/sinocode-watchdog` sidecar）与实时历史镜像相关改动。
+- 补充 1.0.492 与 1.0.493 的 CHANGELOG，避免 Gitee release 正文使用兜底值。
+
+## [1.0.492] — 2026-10-21
+
+### 新增 GUI 外部退出码看门狗（sidecar）与实时历史镜像
+
+#### 1｜新增 sinocode-watchdog crate
+新增 `crates/sinocode-watchdog`（sidecar，随安装包分发），在 GUI 启动时被拉起，持有 GUI 进程句柄并阻塞等待；GUI 消失后把系统给出的退出码追加进 crash.log，用于覆盖 RaiseFailFastException、外部 TerminateProcess、Job 整体终止等进程内无法落盘的死法。
+
+- `gui/src-tauri/tauri.conf.json`：`beforeBuildCommand` 改为先跑 `npm run build:watchdog`（新增 `gui/scripts/build-watchdog.mjs`，构建后把 exe 拷入 `gui/src-tauri/watchdog/`），`bundle.resources` 增加 `watchdog/sinocode-watchdog.exe -> resources/bin/sinocode-watchdog.exe`。
+- `.gitignore` 忽略 `gui/src-tauri/watchdog/`（cargo 产物，不进 git）。
+- `gui/src-tauri/src/crash_log.rs` 新增 `spawn_exit_watchdog()`（launch 早期调用，找不到 exe 时降级记录不影响启动）与 `find_exit_watchdog()`（环境变量覆盖 → 同级目录 → 向上 4 层 resources/bin）。
+
+#### 2｜AgentLoop 实时历史镜像（解决“继续”时不记得前面任务）
+- `construct.rs` / `mod.rs`：新增 `messages_mirror` 字段与 `install_messages_mirror()` / `sync_messages_mirror()`——宿主（GUI/CLI）每次 `run()` 前安装镜像，Agent 每轮构建 Prompt 前非阻塞同步 `messages`，用户插话/停止（abort）时宿主能取到本轮已产生的工具调用与结果并回填会话历史，而不是把整轮工作丢掉。
+- `run_loop.rs` 的 `continue_goal_directive()` 语义重写：旧实现只要历史里出现「任务完成/总结」就禁止工具调用、让模型复述总结；新实现携带真正目标任务，语义定为「上一轮没真正达到要求，请继续推进」，并保留「只补未完成部分、不从头重跑」的护栏（曾导致 800+ 次冗余工具调用的问题）。
+- GUI 侧 `state.rs` / `persistence.rs`：新增 `agent_messages_mirror` 槽位与 `restore_history_from_mirror` / `discard_messages_mirror` / `clear_messages_mirror`（正常结束清空、切会话/新建/回退/切项目/手动压缩时丢弃），附带 3 个单测覆盖回填/保留/句柄归属竞争。
+- 配套命令层改动：`commands/session.rs`、`commands/chat.rs`、`commands/changes.rs`、`commands/config.rs` 接入镜像回填与清理。
+
+### 验证
+- `cargo build -p sinocode-watchdog --release --target x86_64-pc-windows-gnu` 通过，3 个单测（含真实等待子进程退出码落盘）全部通过。
+- `gui/src-tauri` 全量构建（tauri build + NSIS）通过，产出 `SinoCode_1.0.492_x64-setup.exe`（16.2 MB，含 watchdog sidecar）。
+
 ## [1.0.491] — 2026-10-20
 
 ### 输入缓存命中率审计与修复（4 项）

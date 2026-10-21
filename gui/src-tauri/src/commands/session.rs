@@ -442,6 +442,10 @@ pub(crate) async fn resume_session(
     // R13-F14: 清理 cancel_token，避免切换会话后 stop_inference 读到陈旧 token
     *state.cancel_token.write().await = None;
 
+    // 切换会话：旧会话的实时历史镜像必须丢弃，否则下一次发消息会把
+    // 旧会话的历史回填进新会话。
+    crate::persistence::discard_messages_mirror(&state.agent_messages_mirror).await;
+
     // 从存储加载会话数据
     let data = state
         .session_store

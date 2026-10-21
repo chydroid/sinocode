@@ -180,6 +180,7 @@ impl AgentLoop {
             event_tx,
             event_rx: Some(event_rx),
             messages: Vec::new(),
+            messages_mirror: None,
             initial_images: Vec::new(),
             tools,
             last_inference_content: None,
@@ -478,6 +479,31 @@ impl AgentLoop {
         self.messages = messages;
         // v1.0.414：会话恢复整体替换历史，旧 usage 锚点不再可信
         self.invalidate_token_anchor();
+    }
+
+    /// 安装实时历史镜像，返回可与宿主共享的句柄。
+    ///
+    /// 宿主（GUI/CLI）在每次 `run()` 前安装；Agent 每轮构建 Prompt 前把
+    /// 当前 `messages` 同步进镜像。这样即使宿主在推理中途中止（用户插话/
+    /// 停止按钮），也能取到本轮已产生的工具调用与结果并回填到会话历史，
+    /// 而不是把整轮工作丢掉（否则用户下一句"继续"时模型已无从得知进度）。
+    pub fn install_messages_mirror(&mut self) -> Arc<tokio::sync::RwLock<Vec<ChatMessage>>> {
+        let handle = Arc::new(tokio::sync::RwLock::new(self.messages.clone()));
+        self.messages_mirror = Some(handle.clone());
+        handle
+    }
+
+    /// 同步一次历史镜像。
+    ///
+    /// 使用 `try_write` 而非 `write`：宿主只在中止瞬间短暂读锁，
+    /// 抢不到锁就跳过本轮（下一轮构建 Prompt 时会再同步），
+    /// 绝不让镜像拖慢或阻塞 Agent 主循环。
+    pub(super) fn sync_messages_mirror(&self) {
+        if let Some(mirror) = &self.messages_mirror {
+            if let Ok(mut guard) = mirror.try_write() {
+                *guard = self.messages.clone();
+            }
+        }
     }
 
     /// 获取上下文管理器引用

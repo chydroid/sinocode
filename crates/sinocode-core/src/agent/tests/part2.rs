@@ -4,6 +4,40 @@
 
 use super::*;
 
+/// v1.0.492 回归：用户主动发"继续"，绝大多数是认为上一轮**没有按要求完成**。
+///
+/// 旧实现的续跑护栏只要最近消息里出现 `<summary-start>` 就判定「已完成」，
+/// 并明确要求模型【不要再执行任何工具调用】、只复述总结并反问用户——
+/// 结果就是用户看到的"不记得前面的任务了"。续做指令必须鼓励继续用工具补齐缺口。
+#[tokio::test]
+async fn test_continue_directive_allows_continuing_work() {
+    let provider = MockQueueProvider::new(vec![]);
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+    // 上一轮以"任务完成总结"收尾（最常见情形），仍不能据此禁止工具调用
+    agent.messages.push(ChatMessage::assistant(
+        "<summary-start>\n已重新打包发布\n</summary-end>".to_string(),
+    ));
+
+    let hint = agent
+        .continue_goal_directive("重新打包发布，使用 scripts/publish.ps1")
+        .expect("应生成续做指令");
+
+    assert!(
+        hint.contains("重新打包发布"),
+        "续做指令必须携带回溯出的真正目标任务，否则模型无从知道要续什么"
+    );
+    assert!(
+        !hint.contains("不要再执行任何工具调用"),
+        "续做指令不得禁止模型调用工具——那会让模型只复述总结或反问用户"
+    );
+    assert!(
+        hint.contains("只补未完成的部分"),
+        "仍需保留护栏：只补缺口，不从头重跑已完成步骤"
+    );
+}
+
 // ===================================================================
 // Text Loop / N-gram 主动恢复测试（对标 MiMo-Code text-loop-recovery + text-ngram-detection）
 // ===================================================================

@@ -14,6 +14,8 @@ gui/test-results/
 .playwright-mcp/
 # Tauri
 gui/src-tauri/target/
+# 看门狗 sidecar 产物：由 .sinocode/nsis_build.ps1 从 cargo 产物拷入
+gui/src-tauri/watchdog/
 # IDE
 .vscode/
 .idea/

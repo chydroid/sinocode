@@ -62,6 +62,75 @@ pub(crate) fn clean_chat_messages(messages: Vec<ModelChatMessage>) -> Vec<ModelC
         .collect()
 }
 
+/// 会话中「运行中 Agent 的实时历史镜像」槽位类型。
+///
+/// 槽位为空 = 当前没有正在运行的轮次（或刚正常结束）；为 Some 时指向那一轮
+/// AgentLoop 内部 `messages` 的实时副本。
+pub(crate) type AgentMessagesMirrorSlot =
+    Arc<RwLock<Option<Arc<RwLock<Vec<ModelChatMessage>>>>>>;
+
+/// 把「被中止那一轮」的实时历史回填到 `current_messages`，返回是否发生了回填。
+///
+/// 背景：`current_messages` 只在一轮**正常结束**时由 `agent.run()` 的返回值覆盖
+/// （见 send_message 的完成分支）。若一轮在推理途中被打断——用户插话触发
+/// `abort()`、点停止、或 Agent 外层超时——本轮已执行的工具调用与结果会随
+/// AgentLoop 一起被丢弃，`current_messages` 仍停留在本轮开始前的状态。
+/// 用户下一句"继续"时，模型看到的上下文直接少了整轮进度（实测从 32K token
+/// 退回 5.7K），自然"不记得前面的任务"。
+///
+/// AgentLoop 每轮构建 Prompt 前会把内部历史同步进镜像，这里把它取回替换历史。
+/// 只在镜像存在时生效；正常结束的轮次会清空镜像，因此不会覆盖最终回复。
+pub(crate) async fn restore_history_from_mirror(
+    current_messages: &Arc<RwLock<Vec<ModelChatMessage>>>,
+    mirror_slot: &AgentMessagesMirrorSlot,
+) -> bool {
+    let Some(mirror) = mirror_slot.write().await.take() else {
+        return false;
+    };
+    let live = mirror.read().await.clone();
+    if live.is_empty() {
+        return false;
+    }
+    // 与最终保存同口径清洗：剔除 few-shot 教学消息与 session-context 信封；
+    // 另外剔除 system 消息（每轮由 step_build_prompt 重建，不能落进聊天历史）。
+    let cleaned: Vec<ModelChatMessage> = clean_chat_messages(live)
+        .into_iter()
+        .filter(|m| m.role != "system")
+        .collect();
+    if cleaned.is_empty() {
+        return false;
+    }
+    let count = cleaned.len();
+    let mut msgs = current_messages.write().await;
+    msgs.clear();
+    msgs.extend(cleaned);
+    tracing::info!("已回填被中止轮次的实时历史：{} 条消息", count);
+    true
+}
+
+/// 丢弃实时历史镜像。
+///
+/// 用于**整段替换** `current_messages` 的场景（切换会话、新建会话、回退轮次、
+/// 切换项目根目录、手动压缩）。这些场景下旧镜像属于被丢弃的历史，若残留，
+/// 下一次 `send_message` 会把被替换掉的内容又回填回来。
+pub(crate) async fn discard_messages_mirror(mirror_slot: &AgentMessagesMirrorSlot) {
+    *mirror_slot.write().await = None;
+}
+
+/// 本轮正常结束：清空镜像槽位。
+///
+/// 用 `Arc::ptr_eq` 确认槽里仍是「这一轮」的镜像再清，避免与下一轮
+/// 的安装竞争时误清新句柄。
+pub(crate) async fn clear_messages_mirror(
+    mirror_slot: &AgentMessagesMirrorSlot,
+    this_turn: &Arc<RwLock<Vec<ModelChatMessage>>>,
+) {
+    let mut slot = mirror_slot.write().await;
+    if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, this_turn)) {
+        *slot = None;
+    }
+}
+
 /// 后台压缩超大历史会话文件
 ///
 /// 历史版本曾将海量 `StateChanged` 事件无上限持久化，导致某些会话 JSON 膨胀到数百 MB，
@@ -69,6 +138,73 @@ pub(crate) fn clean_chat_messages(messages: Vec<ModelChatMessage>) -> Vec<ModelC
 /// 该函数在启动后台异步执行，复用 core 的 `compact_oversized` 对超过阈值大小的文件
 /// 剔除 `StateChanged` 后重写，从而把存量超大文件压缩回合理体积。运行在 tokio 线程而非
 /// UI 线程，不阻塞窗口交互。
+#[cfg(test)]
+mod mirror_tests {
+    use super::*;
+
+    /// 中止（插话/停止/超时）后必须把实时镜像回填进会话历史，
+    /// 并剔除 system 消息；镜像为空时不得清空既有历史。
+    #[tokio::test]
+    async fn restore_history_from_mirror_replaces_stale_history() {
+        let current = Arc::new(RwLock::new(vec![ModelChatMessage::user(
+            "旧历史".to_string(),
+        )]));
+        let live = Arc::new(RwLock::new(vec![
+            ModelChatMessage::user("重新打包发布".to_string()),
+            ModelChatMessage::assistant("开始执行".to_string()),
+            ModelChatMessage::user("工具结果：Cargo.toml 已改".to_string()),
+            ModelChatMessage::system("每轮重建的系统消息".to_string()),
+        ]));
+        let slot: AgentMessagesMirrorSlot = Arc::new(RwLock::new(Some(live)));
+
+        let restored = restore_history_from_mirror(&current, &slot).await;
+        assert!(restored, "镜像存在时应发生回填");
+
+        let got = current.read().await.clone();
+        assert_eq!(got.len(), 3, "应保留 3 条真实对话消息并剔除 system");
+        assert_eq!(got[0].content.as_text(), "重新打包发布");
+        assert_eq!(
+            got[2].content.as_text(),
+            "工具结果：Cargo.toml 已改",
+            "本轮已产生的工具结果必须保留，否则模型'不记得前面的任务'"
+        );
+        assert!(
+            slot.read().await.is_none(),
+            "回填后镜像槽位应清空，避免重复回填"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_history_keeps_existing_when_mirror_missing() {
+        let current = Arc::new(RwLock::new(vec![ModelChatMessage::user(
+            "已有历史".to_string(),
+        )]));
+        let slot: AgentMessagesMirrorSlot = Arc::new(RwLock::new(None));
+
+        let restored = restore_history_from_mirror(&current, &slot).await;
+        assert!(!restored, "无镜像（轮次正常结束）时不应回填");
+        assert_eq!(current.read().await.len(), 1, "既有历史必须原样保留");
+    }
+
+    /// 正常结束清空镜像必须校验句柄归属，不能误清下一轮的新镜像。
+    #[tokio::test]
+    async fn clear_messages_mirror_only_clears_own_handle() {
+        let this_turn = Arc::new(RwLock::new(Vec::<ModelChatMessage>::new()));
+        let next_turn = Arc::new(RwLock::new(Vec::<ModelChatMessage>::new()));
+        let slot: AgentMessagesMirrorSlot = Arc::new(RwLock::new(Some(next_turn.clone())));
+
+        clear_messages_mirror(&slot, &this_turn).await;
+        assert!(
+            slot.read().await.is_some(),
+            "槽里已是下一轮的句柄时不得清空"
+        );
+
+        let slot2: AgentMessagesMirrorSlot = Arc::new(RwLock::new(Some(this_turn.clone())));
+        clear_messages_mirror(&slot2, &this_turn).await;
+        assert!(slot2.read().await.is_none(), "归属本轮时应清空");
+    }
+}
+
 const COMPACT_SESSION_SIZE_THRESHOLD: u64 = 5 * 1024 * 1024; // 5MB 以上的会话文件疑似事件账本膨胀，需要压缩
 pub(crate) async fn compact_large_session_files(
     store: Arc<SessionStore>,

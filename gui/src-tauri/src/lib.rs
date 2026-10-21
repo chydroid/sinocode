@@ -280,6 +280,9 @@ pub fn run() {
     // 原生异常（访问违例 / abort / 栈溢出）不经过 panic hook：
     // 顶层异常过滤器负责在进程死前写 NATIVE_CRASH + 落 minidump。
     crash_log::install_native_crash_handler();
+    // 外部见证者：UEF 绕过的死法（fast-fail / 外部 TerminateProcess / Job 终止）
+    // 由它记录退出码。尽早拉起，覆盖后续全部启动阶段。
+    crash_log::spawn_exit_watchdog();
     install_panic_hook();
     // 上次运行残留的 active_pids 且 PID 已死 → 上次是异常退出（崩溃/被终止），
     // 而不是走过退出流程的正常关闭。

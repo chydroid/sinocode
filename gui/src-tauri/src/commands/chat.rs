@@ -68,6 +68,14 @@ pub(crate) async fn send_message(
             tracing::info!("取消之前运行的 Agent");
         }
     }
+    // 关键：被取消的那一轮已产生的工具调用与结果必须回填到会话历史。
+    // 否则新消息会从"本轮开始前"的旧历史起步——用户发"继续"时模型完全
+    // 不知道上一轮做到了哪一步（实测 32K token 进度退回 5.7K）。
+    crate::persistence::restore_history_from_mirror(
+        &state.current_messages,
+        &state.agent_messages_mirror,
+    )
+    .await;
 
     // 添加用户消息到历史（支持多模态：有图像时使用 user_multimodal）
     {
@@ -321,6 +329,12 @@ pub(crate) async fn send_message(
     fresh_executor.context_mut().working_dir = project_root_str.clone();
     let fresh_executor = Arc::new(fresh_executor);
     let mut agent = AgentLoop::new(agent_config, provider, fresh_executor);
+
+    // 安装实时历史镜像（v1.0.492）：Agent 每轮构建 Prompt 前同步内部历史。
+    // 若这一轮被 abort（用户插话/停止）或外层超时，下一轮开头可据此回填
+    // 已产生的工具结果，不再"失忆"。
+    let agent_mirror = agent.install_messages_mirror();
+    *state.agent_messages_mirror.write().await = Some(agent_mirror.clone());
 
     // R-插话-001（根因1）：把真实 session_id 交给 AgentLoop。
     // 此前生产路径从未调用 set_session_id，导致 agent.session_id 恒为 None，
@@ -651,6 +665,9 @@ pub(crate) async fn send_message(
             match cmd {
                 SlashCommand::Clear => {
                     state.current_messages.write().await.clear();
+                    // 清空上下文后旧镜像也必须丢弃，否则下一次发消息会把已清空的
+                    // 历史又回填回来（用户明确要求"后续回复不再引用之前内容"）。
+                    crate::persistence::discard_messages_mirror(&state.agent_messages_mirror).await;
                     *state.context_snapshot.write().await = None;
                     state.current_events.write().await.clear();
                     persist_messages_now(state.clone(), &session_id).await;
@@ -823,6 +840,9 @@ pub(crate) async fn send_message(
     // R21-FIX-004/001: 克隆运行时状态 Arc，供 async move 内部访问（避免 move state）
     let spawn_iteration_count = state.current_iteration_count.clone();
     let spawn_tool_call_decisions = state.current_tool_call_decisions.clone();
+    // v1.0.492：实时历史镜像槽位与本轮镜像句柄，供 spawn 内正常结束清空 / 失败回填
+    let spawn_mirror_slot = state.agent_messages_mirror.clone();
+    let spawn_mirror = agent_mirror.clone();
     // 审计日志：agent.run() 按值消费 AgentLoop，无法在运行结束后再调用其方法，
     // 因此单独持有共享 guard 的 Arc，用于本轮结束时把待写审计条目落盘。
     let audit_guard_for_run = state.sandbox_guard.clone();
@@ -1158,6 +1178,9 @@ pub(crate) async fn send_message(
                     }
                 }
 
+                // 本轮正常结束：清空实时历史镜像（用 ptr_eq 防止误清下一轮的新句柄）
+                crate::persistence::clear_messages_mirror(&spawn_mirror_slot, &spawn_mirror).await;
+
                 // 最终保存（Completed）：与周期快照共用守卫锁，内部会再次过滤
                 // system 消息与 session-context 信封
                 let iter = *spawn_iteration_count.read().await;
@@ -1189,6 +1212,13 @@ pub(crate) async fn send_message(
 
                 // v1.0.326：失败路径同样先置位 finished，防止周期快照覆盖错误态保存
                 save_guard.mark_finished();
+                // 超时/异常终止时 AgentLoop 已被 drop，正常返回值拿不到；
+                // 用实时历史镜像回填本轮已产生的工具结果，避免整轮进度丢失。
+                crate::persistence::restore_history_from_mirror(
+                    &current_messages,
+                    &spawn_mirror_slot,
+                )
+                .await;
                 let iter = *spawn_iteration_count.read().await;
                 let decisions = spawn_tool_call_decisions.read().await.clone();
                 persist_session_snapshot(
@@ -1382,6 +1412,15 @@ pub(crate) async fn stop_inference(
                 model_name: None,
                 created_at: None,
             });
+
+        // 先回填「被中止这一轮」已产生的工具调用与结果，再保存快照。
+        // 此前直接保存 state.current_messages（本轮开始前的旧历史），
+        // 用户点停止后再发"继续"时模型看不到刚做过什么。
+        crate::persistence::restore_history_from_mirror(
+            &state.current_messages,
+            &state.agent_messages_mirror,
+        )
+        .await;
 
         // 保存已产生的会话快照：abort 后最终保存逻辑不会执行，
         // 这里主动保存一次，避免用户中断时已产生的消息/工具事件丢失
