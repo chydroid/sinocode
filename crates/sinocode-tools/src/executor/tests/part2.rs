@@ -231,6 +231,14 @@ async fn test_run_command_timeout_to_background_exceeds() {
         elapsed
     );
 
+    // 回归：该路径会轮询到 timeout_ms 到期，必须回填真实耗时；
+    // 此前未 with_duration，duration_ms 恒为 0（实测命令跑了 9 分钟仍显示 0s）。
+    assert!(
+        result.duration_ms >= 500,
+        "转后台路径应回填真实耗时（>=500ms），实际: {}",
+        result.duration_ms
+    );
+
     assert!(result.success, "期望成功（转后台），实际: {:?}", result);
     let content = result.content.unwrap();
     assert!(

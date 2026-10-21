@@ -607,6 +607,45 @@ impl AgentLoop {
             || m.contains("insufficient balance")
     }
 
+    /// 判断错误是否为「模型/提供商连通性故障」（连接被拒/重置、DNS 失败、
+    /// 网关 502/503/504、请求超时等）。
+    ///
+    /// 这类故障说明模型侧确实不可用：重试同一提供商通常无效，应当切换备用
+    /// 模型兜底（与认证失败、HTTP 429 同级处理）。注意本函数只用于推理阶段
+    /// 的错误（不是用户工具执行失败），避免把工具报错误判成模型故障。
+    pub(super) fn is_model_connectivity_error(msg: &str) -> bool {
+        let m = msg.to_lowercase();
+        [
+            "error sending request",
+            "failed to connect",
+            "connect error",
+            "connection refused",
+            "connection reset",
+            "connection closed",
+            "connection aborted",
+            "connection error",
+            "broken pipe",
+            "unexpected eof",
+            "dns",
+            "failed to lookup address",
+            "502",
+            "503",
+            "504",
+            "bad gateway",
+            "service unavailable",
+            "gateway timeout",
+            "upstream connect",
+            "timed out",
+            "timeout",
+            "网络错误",
+            "连接失败",
+            "连接超时",
+            "请求超时",
+        ]
+        .iter()
+        .any(|p| m.contains(p))
+    }
+
     /// 尝试因模型病态（超时/循环/认证失败等原因）进行模型恢复
     ///
     /// 当模型长时间无正文输出时（仅思考/工具调用），或单次推理直接抛错

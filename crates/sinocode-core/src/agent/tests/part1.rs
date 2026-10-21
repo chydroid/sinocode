@@ -2974,6 +2974,136 @@ async fn test_goal_gate_detects_strong_completion() {
     assert_eq!(verdict, GoalGateVerdict::Completed);
 }
 
+/// 测试 Goal Gate 拦截「中间进度报告」
+///
+/// 2026-10-21 会话回归：模型输出 `# 任务状态总结`，其中含
+/// `## 已完成的工作` 段落，但结尾 `## 待办清单` 仍有 `- [ ]` 未完成项。
+/// 旧逻辑因正文出现「已完成」而放行，任务被静默终止。
+#[tokio::test]
+async fn test_goal_gate_blocks_intermediate_progress_report() {
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 50;
+    agent.state.iteration = 5;
+    agent.state.tool_call_count = 3;
+
+    let content = "<summary>\n# 任务状态总结\n\n\
+        ## 已完成的工作（早期，结论已给出）\n\
+        - 插件加载顺序已修复\n\n\
+        ## 待办清单\n\
+        - [ ] 修复 compat.rs 编译错误（进行中）\n\
+        - [ ] 补充 Hook 回归测试\n\n\
+        ## 下一步行动\n\
+        继续完成剩余待办\n\
+        </summary>";
+
+    let verdict = agent.goal_gate_check(content).await;
+    match verdict {
+        GoalGateVerdict::NeedsMoreWork(_) => {
+            assert_eq!(agent.state.goal_gate_react_count, 1);
+        }
+        other => panic!("期望 NeedsMoreWork，得到 {:?}", other),
+    }
+}
+
+/// 测试 Goal Gate 拦截「收尾不完整」：结尾悬空冒号（明显没写完）
+///
+/// 2026-10-21 16:49 会话回归：模型输出「…写冒烟测试验证真实
+/// claude-security 包：」后直接停止，被当作最终回复展示给用户。
+#[tokio::test]
+async fn test_goal_gate_blocks_incomplete_ending_colon() {
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 50;
+    agent.state.iteration = 3;
+    agent.state.tool_call_count = 5;
+
+    let verdict = agent
+        .goal_gate_check(
+            "`compat`/`hooks` 模块均 pub 导出，`PluginCompatLayer` 可直接使用。\
+             写冒烟测试验证真实 claude-security 包：",
+        )
+        .await;
+    match verdict {
+        GoalGateVerdict::NeedsMoreWork(hint) => {
+            assert!(hint.contains("没写完"), "hint 应说明收尾不完整: {}", hint);
+        }
+        other => panic!("期望 NeedsMoreWork，得到 {:?}", other),
+    }
+}
+
+/// 测试 Goal Gate 在「续写轮次的首迭代」仍会检查前向计划
+///
+/// 2026-10-21 16:56 会话回归：用户发「继续」后 iteration 从 0 重新计数，
+/// 模型输出「继续收尾：写冒烟测试…。」即停止。旧规则因 iteration==0 直接放行。
+#[tokio::test]
+async fn test_goal_gate_checks_continuation_turn_first_iteration() {
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 50;
+    agent.state.iteration = 0;
+    // 历史里已有工具产出（上一轮的工作），说明这是续写而不是全新会话
+    agent
+        .messages
+        .push(ChatMessage::tool_result("call_1", "工具执行成功"));
+
+    let verdict = agent
+        .goal_gate_check("继续收尾：写冒烟测试验证真实 claude-security 包能被新解析逻辑完整加载。")
+        .await;
+    match verdict {
+        GoalGateVerdict::NeedsMoreWork(_) => {}
+        other => panic!("期望 NeedsMoreWork，得到 {:?}", other),
+    }
+}
+
+/// 测试 Goal Gate 拦截「todo 未清零但以散文收尾」的提前停止
+///
+/// 旧逻辑只在强总结标签分支检查 todo，普通散文（≥50 字、无完成词）
+/// 会走 has_summary_body 直接放行。
+#[tokio::test]
+async fn test_goal_gate_blocks_pending_todos_on_plain_text() {
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 50;
+    agent.state.iteration = 3;
+    agent.state.tool_call_count = 4;
+    agent.state.task_step_statuses = vec!["completed".to_string(), "pending".to_string()];
+
+    let verdict = agent
+        .goal_gate_check("compat 与 hooks 模块的解析逻辑已经调整完毕，接下来还需要补充回归测试验证真实插件包。")
+        .await;
+    match verdict {
+        GoalGateVerdict::NeedsMoreWork(hint) => {
+            assert!(hint.contains("todo"), "hint 应指出 todo 未清零: {}", hint);
+        }
+        other => panic!("期望 NeedsMoreWork，得到 {:?}", other),
+    }
+}
+
+/// 收尾不完整判定的单元测试（悬空符号 / 前向计划）
+#[test]
+fn test_looks_like_incomplete_ending() {
+    // 悬空冒号：明显被截断
+    assert!(AgentLoop::looks_like_incomplete_ending(
+        "写冒烟测试验证真实 claude-security 包：",
+        true
+    )
+    .is_some());
+    assert!(AgentLoop::looks_like_incomplete_ending("现在开始执行，", true).is_some());
+    assert!(AgentLoop::looks_like_incomplete_ending("", true).is_some());
+
+    // 前向计划：仅在允许前向意图时拦截
+    let plan = "继续收尾：写冒烟测试验证真实 claude-security 包能被新解析逻辑完整加载。";
+    assert!(AgentLoop::looks_like_incomplete_ending(plan, true).is_some());
+    assert!(AgentLoop::looks_like_incomplete_ending(plan, false).is_none());
+
+    // 正常完整收尾不拦截
+    assert!(
+        AgentLoop::looks_like_incomplete_ending("本次修复已完成并通过全部测试。", true)
+            .is_none()
+    );
+}
+
 /// 测试 Goal Gate 对有完成信号的内容直接放行
 ///
 /// 为避免误判，当内容包含强完成信号时直接视为任务完成，
@@ -3609,4 +3739,46 @@ fn test_agent_loop_state_task_retry_count_serialization() {
 
     assert_eq!(restored.task_retry_count, 2);
     assert_eq!(restored.iteration, 5);
+}
+
+/// 长编译/长批次期间模型反复轮询等待类工具，属于正常推进，
+/// 不能计入"病态工具循环/只读空转"判定（否则会误切模型）。
+#[test]
+fn test_is_wait_polling_tool() {
+    assert!(is_wait_polling_tool("read_tool_result"));
+    assert!(is_wait_polling_tool("session_tool_result"));
+    assert!(is_wait_polling_tool("check_command"));
+    assert!(is_wait_polling_tool("kill_background_command"));
+    assert!(!is_wait_polling_tool("read_file"));
+    assert!(!is_wait_polling_tool("run_command"));
+    assert!(!is_wait_polling_tool("edit_file"));
+}
+
+/// 模型侧连通性故障（无法连接/DNS/网关 5xx/超时）应触发备用模型兜底；
+/// 普通业务错误不触发，避免误切模型。
+#[test]
+fn test_is_model_connectivity_error() {
+    assert!(AgentLoop::is_model_connectivity_error(
+        "error sending request for url (https://api.example.com)"
+    ));
+    assert!(AgentLoop::is_model_connectivity_error(
+        "connection refused (os error 111)"
+    ));
+    assert!(AgentLoop::is_model_connectivity_error(
+        "failed to lookup address information"
+    ));
+    assert!(AgentLoop::is_model_connectivity_error(
+        "HTTP 503 Service Unavailable"
+    ));
+    assert!(AgentLoop::is_model_connectivity_error("502 Bad Gateway"));
+    assert!(AgentLoop::is_model_connectivity_error("request timed out"));
+    assert!(AgentLoop::is_model_connectivity_error("连接超时，请稍后重试"));
+
+    assert!(!AgentLoop::is_model_connectivity_error(
+        "缺少必需参数 tasks（数组）"
+    ));
+    assert!(!AgentLoop::is_model_connectivity_error("文件不存在"));
+    assert!(!AgentLoop::is_model_connectivity_error(
+        "模型返回了无法解析的 JSON"
+    ));
 }

@@ -185,10 +185,16 @@ impl AgentLoop {
             return GoalGateVerdict::Completed;
         }
 
-        // 2. 单轮对话或首轮迭代 → 不检查
-        // 单轮对话（max_iterations == 1）是问答模式，不做 Goal Gate
-        // 首轮迭代（iteration == 0）还没做什么工作，检查无意义
-        if self.config.max_iterations <= 1 || self.state.iteration == 0 {
+        // 2. 单轮对话或"会话尚未做过任何工具工作"的首轮迭代 → 不检查
+        // 单轮对话（max_iterations == 1）是问答模式，不做 Goal Gate。
+        // 注意：不能只看 iteration == 0 —— 用户发「继续」后的续写轮次 iteration
+        // 同样从 0 开始，但历史里已有大量工具产出。2026-10-21 会话实测：
+        // 模型在该轮首迭代输出「继续收尾：写冒烟测试…」后停止，因本规则直接放行，
+        // 任务未完成即结束，用户被迫再次发「继续」。
+        let has_prior_tool_work = self.messages.iter().any(|m| m.role == "tool");
+        if self.config.max_iterations <= 1
+            || (self.state.iteration == 0 && !has_prior_tool_work)
+        {
             return GoalGateVerdict::Completed;
         }
 
@@ -213,6 +219,33 @@ impl AgentLoop {
         ];
         if impossible_signals.iter().any(|s| content_lower.contains(s)) {
             return GoalGateVerdict::Impossible("模型表示无法完成任务".to_string());
+        }
+
+        // 3.5 中间进度报告 → 未完成
+        // 2026-10-21 会话实证：模型输出包含「## 已完成的工作」和「## 待办清单 - [ ] …」
+        // 的状态汇报后停止，被下方「自然完成信号/结构化总结」规则误放行，用户被迫
+        // 再发「继续」。结尾仍列有未勾选待办时，说明这不是最终总结。
+        // 与强总结门控一致：同一用户轮次最多拦截一次，避免模型反复复读同一份报告。
+        if let Some(reason) = Self::looks_like_intermediate_progress(content_trimmed) {
+            if self.strong_summary_gate_blocks >= 1 {
+                warn!(
+                    "Goal Gate：中间进度报告（{}）已拦截过 1 次，强制放行以避免重复总结",
+                    reason
+                );
+                return GoalGateVerdict::Completed;
+            }
+            self.strong_summary_gate_blocks += 1;
+            self.state.goal_gate_react_count += 1;
+            warn!(
+                "Goal Gate：检测到中间进度报告（{}，第 {}/{} 次反应），注入续写提示",
+                reason, self.state.goal_gate_react_count, MAX_GOAL_REACT
+            );
+            return GoalGateVerdict::NeedsMoreWork(format!(
+                "你输出的更像是中间进度报告，而不是最终总结（{}）。\
+                 请继续执行剩余待办：每完成一项就用 todo_write 同步状态，\
+                 全部完成后再输出最终总结；若被阻塞，请明确说明阻塞原因与下一步。",
+                reason
+            ));
         }
 
         // 4. 完成信号处理
@@ -485,6 +518,64 @@ impl AgentLoop {
                 self.state.goal_gate_react_count, MAX_GOAL_REACT
             );
             return GoalGateVerdict::Completed;
+        }
+
+        // 7.8 todo 清单仍未清零 → 不允许停止
+        // 修订前该检查只在「强总结标签」分支内生效，普通散文式收尾（无标签、无
+        // 完成词、但长度 ≥50 字符）会经 7.6 的 has_summary_body 直接放行。
+        // 2026-10-21 会话实证：模型把「写冒烟测试…：」这类未完成计划当最终回复，
+        // done 时 todo 清单里仍有 pending/in_progress 项。
+        // 与强总结门控一致：同一用户轮次最多拦截一次，避免反复复读。
+        let worked_in_session = self.state.tool_call_count > 0 || has_prior_tool_work;
+        if worked_in_session {
+            let (pending, in_progress, completed, total) = self.extract_todo_write_status();
+            if total > 0 && (pending > 0 || in_progress > 0) {
+                let reason = format!(
+                    "todo 清单仍有 {} 项待完成 + {} 项进行中（共完成 {}/{}）",
+                    pending, in_progress, completed, total
+                );
+                if self.strong_summary_gate_blocks >= 1 {
+                    warn!("Goal Gate：todo 未清零（{}）已拦截过 1 次，强制放行", reason);
+                    return GoalGateVerdict::Completed;
+                }
+                self.strong_summary_gate_blocks += 1;
+                self.state.goal_gate_react_count += 1;
+                warn!(
+                    "Goal Gate：todo 未清零（{}，第 {}/{} 次反应），注入续写提示",
+                    reason, self.state.goal_gate_react_count, MAX_GOAL_REACT
+                );
+                return GoalGateVerdict::NeedsMoreWork(format!(
+                    "你的回复不是最终总结：{reason}。\
+                     请先调用 todo_write 把已完成项同步成 completed，\
+                     然后继续执行剩余的待办；若某项确定无需/无法完成，\
+                     请在最终总结中明确说明原因，再输出唯一一份总结。"
+                ));
+            }
+        }
+
+        // 7.9 收尾不完整（悬空连接符 / 前向计划）→ 不允许停止
+        // 2026-10-21 16:49 会话实证：模型输出「…写冒烟测试验证真实
+        // claude-security 包：」后直接停止（结尾悬空冒号，明显是被截断或尚未写完）；
+        // 16:56 又输出「继续收尾：写冒烟测试…。」（前向计划，非结论）。
+        // 两种情况都被当作最终回复交给用户，任务因此提前结束。
+        if let Some(reason) =
+            Self::looks_like_incomplete_ending(content_trimmed, worked_in_session)
+        {
+            if self.strong_summary_gate_blocks >= 1 {
+                warn!("Goal Gate：收尾不完整（{}）已拦截过 1 次，强制放行", reason);
+                return GoalGateVerdict::Completed;
+            }
+            self.strong_summary_gate_blocks += 1;
+            self.state.goal_gate_react_count += 1;
+            warn!(
+                "Goal Gate：收尾不完整（{}，第 {}/{} 次反应），注入续写提示",
+                reason, self.state.goal_gate_react_count, MAX_GOAL_REACT
+            );
+            return GoalGateVerdict::NeedsMoreWork(format!(
+                "你的回复看起来还没写完（{reason}）。\
+                 请直接继续执行剩余工作并调用必要的工具；\
+                 全部完成后输出唯一一份完整的最终总结。"
+            ));
         }
 
         // 7.6 已执行真实任务但最终回复既无标准总结、也无自然完成信号 → 判未完成

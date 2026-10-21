@@ -1136,10 +1136,8 @@ pub(crate) async fn set_config(
                         // 清空当前事件缓存
                         state.current_events.write().await.clear();
                         // 项目根目录已切换，旧会话的实时历史镜像必须丢弃
-                        crate::persistence::discard_messages_mirror(
-                            &state.agent_messages_mirror,
-                        )
-                        .await;
+                        crate::persistence::discard_messages_mirror(&state.agent_messages_mirror)
+                            .await;
 
                         // 生成新的会话 ID
                         let new_session_id = sinocode_core::generate_session_id(None);

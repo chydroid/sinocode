@@ -2263,6 +2263,43 @@ fn normalize_todo_write_leaves_unrecognized_args_alone() {
     }
 }
 
+/// 2026-10-21 会话回归：`write_file` 缺 `content` 时兼容 edit_file 风格的别名
+///
+/// 实测模型刚用过 `edit_file`（`new_str`），切到 `write_file` 时沿用该字段，
+/// 被 `"content" is a required property` 拦下导致收尾轮次中断。
+#[test]
+fn normalize_write_file_accepts_edit_style_aliases() {
+    let v = super::normalize_write_file_args(&serde_json::json!({
+        "file_path": "a.txt",
+        "new_str": "hello"
+    }))
+    .expect("new_str 应被识别为 content");
+    assert_eq!(v.get("content").and_then(|x| x.as_str()), Some("hello"));
+    assert_eq!(v.get("file_path").and_then(|x| x.as_str()), Some("a.txt"));
+
+    let v = super::normalize_write_file_args(&serde_json::json!({
+        "file_path": "a.txt",
+        "text": "world"
+    }))
+    .expect("text 应被识别为 content");
+    assert_eq!(v.get("content").and_then(|x| x.as_str()), Some("world"));
+}
+
+/// 已含 content（或别名值为空）时不得改写
+#[test]
+fn normalize_write_file_is_idempotent_and_safe() {
+    let canonical = serde_json::json!({"file_path": "a.txt", "content": "x"});
+    assert!(super::normalize_write_file_args(&canonical).is_none());
+    assert!(
+        super::normalize_write_file_args(&serde_json::json!({
+            "file_path": "a.txt",
+            "new_str": ""
+        }))
+        .is_none(),
+        "空字符串不能被当成正文"
+    );
+}
+
 /// 无从归一时的失败信息必须带「正确形态」示例
 ///
 /// # 这条在防什么

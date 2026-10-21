@@ -696,6 +696,19 @@ impl ToolExecutor {
             None => args,
         };
 
+        // 2026-10-21：write_file 参数别名归一（缺 content 时兼容 new_str/text 等），
+        // 同样必须在 schema 校验之前生效。真实会话：模型沿用 edit_file 的
+        // `new_str` 调 write_file，被 required 校验拦下导致收尾中断。
+        let normalized_write_args: Option<serde_json::Value> = if tool_name == "write_file" {
+            normalize_write_file_args(args)
+        } else {
+            None
+        };
+        let args: &serde_json::Value = match &normalized_write_args {
+            Some(v) => v,
+            None => args,
+        };
+
         // 在调用任何工具前检查 cancellation_token
         // 避免每个工具重复实现入口检查。取消语义：返回 Ok(failure) 而非 Err，
         // 让 Agent 层能继续处理（与现有 run_command/run_python 等入口检查保持一致）
@@ -1198,7 +1211,12 @@ impl ToolExecutor {
         if tool_name == "run_command" {
             if let Some(true) = args.get("timeout_to_background").and_then(|v| v.as_bool()) {
                 self.registry.record_usage(tool_name);
-                return self.execute_run_command_timeout_to_background(args).await;
+                // 该路径会一直轮询到命令结束或 timeout_ms 到期，必须回填真实耗时；
+                // 否则 ToolCallFinished.duration_ms 恒为 0，前端「已用 0s」与实际
+                // 执行时长（实测可达 9 分钟）严重不符，也无法据此判断是否超时。
+                let result = self.execute_run_command_timeout_to_background(args).await?;
+                let duration = start.elapsed().as_millis() as u64;
+                return Ok(result.with_duration(duration));
             }
         }
 

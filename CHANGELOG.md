@@ -6,6 +6,38 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.494] — 2026-10-21
+
+### 修复长任务误切模型、任务提前结束、工具/子代理参数容错
+
+#### 1｜长编译期间正常工具调用不再触发模型切换
+- `no_content_wall_clock_timeout_secs` 语义改为「既无正文、也无有效工具产出」：正文输出、工具成功执行、后台任务进度都会刷新基准；前台长工具阻塞时长继续从墙钟中扣除。
+- 等待类工具（`read_tool_result` 等）的重复轮询不再计入「病态循环 / 只读空转」计数；有后台任务在飞时暂停行为性停滞判定，长编译/长批次等待不再被误切模型。
+- 保留真实兜底：模型只思考不动作、连接卡死、工具连续失败且无任何进展时，仍会切换备用模型或止损。
+- 新增模型侧连通性故障识别（连接被拒/重置、DNS 失败、502/503/504、请求超时）：与 401/429 同级直接切换备用模型，不再空转重试。
+- 涉及文件：`agent/run_loop.rs`、`agent/mod.rs`、`agent/construct.rs`、`agent/task_completion.rs`、`config.rs`、`gui/src/components/Settings.tsx`。
+
+#### 2｜修复「任务未完成就结束」的三条逃逸路径
+- **续写轮次首迭代不再无条件放行**：用户发「继续」后 `iteration` 从 0 重新计数，旧规则直接跳过 Goal Gate；现改为只有「会话尚未产生任何工具结果」时才跳过（2026-10-21 16:56 会话实证）。
+- **todo 未清零的散文式收尾也会被拦截**：原先 todo 检查只在强总结标签分支生效，长度 ≥50 字符的普通文字可经 `has_summary_body` 放行；现对所有已执行任务的收尾统一检查 pending/in_progress。
+- **新增收尾不完整检测**：结尾停在冒号/逗号等悬空符号（输出疑似被截断），或以「继续/接下来/下一步…」开头的前向计划，均注入续写提示（2026-10-21 16:49/16:56 会话实证）。
+- 三条新规则与既有的「中间进度报告」检测共享同一预算：每个用户轮次最多拦截一次，避免模型反复复读。
+
+#### 3｜工具与子代理参数容错（14:51 会话实测）
+- `run_subagents_parallel` 支持 `agents` 参数键、字符串化 JSON 数组，以及 `instruction`/`brief`/`name`/`subagent_type` 字段别名，修复弱模型连续两次调用失败。
+- `write_file` 缺 `content` 时兼容 `new_str`/`new_string`/`text`/`body`/`value`（模型沿用 `edit_file` 字段导致 `"content" is a required property`），归一发生在 schema 校验之前。
+- `search_tools` 无命中提示补充「内置工具无需检索，直接调用即可」。
+
+#### 4｜Claude Code 插件 Hooks 兼容（claude-security）
+- 支持嵌套 hooks 格式（`{"Event":[{"matcher","hooks":[...]}]}`）与条目级 `if`/`async`/`asyncRewake`；拆分 `async` 与 `asyncRewake` 字段，规避 serde duplicate field 导致整条 hook 被丢弃。
+- matcher 支持 Claude 工具名别名（Bash→run_command、Read→read_file、Edit→edit_file、Task→run_subagents_parallel 等）；`if` 条件按 `ToolName(glob)` 求值。
+
+### 验证
+- `cargo test -p sinocode-core --lib`：2075 passed，0 failed。
+- `cargo test -p sinocode-tools --lib`：572 passed，0 failed，1 ignored。
+- `cargo test -p sinocode-plugins --lib`：182 passed，0 failed。
+- 新增回归测试：等待类工具判定、模型连通性错误分类、Goal Gate 三类提前终止、`write_file` 别名归一、真实 claude-security 嵌套 hooks 解析。
+
 ## [1.0.493] — 2026-10-21
 
 ### 合并同事代码变更并补齐版本说明

@@ -179,8 +179,9 @@ pub fn compute_subagent_token_budget(context_window: usize) -> usize {
 /// `tasks` 数组；无法识别时返回 None，由调用方报缺参错误。
 pub fn normalize_flat_subagent_args(args: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
     let obj = args.as_object()?;
-    const TASKS_KEYS: [&str; 5] = [
+    const TASKS_KEYS: [&str; 6] = [
         "tasks",
+        "agents",
         "task_list",
         "subtasks",
         "parameter_tasks",
@@ -189,28 +190,96 @@ pub fn normalize_flat_subagent_args(args: &serde_json::Value) -> Option<Vec<serd
     if TASKS_KEYS.iter().any(|k| obj.contains_key(*k)) {
         return None;
     }
-    let prompt = obj.get("prompt")?.as_str()?;
-    if prompt.trim().is_empty() {
-        return None;
-    }
+    let prompt = first_string_field(obj, &SUBAGENT_PROMPT_KEYS)?;
     let mut task = serde_json::Map::new();
-    task.insert(
-        "prompt".to_string(),
-        serde_json::Value::String(prompt.to_string()),
-    );
-    if let Some(description) = obj.get("description").and_then(|v| v.as_str()) {
+    task.insert("prompt".to_string(), serde_json::Value::String(prompt));
+    if let Some(description) = first_string_field(obj, &SUBAGENT_DESCRIPTION_KEYS) {
         task.insert(
             "description".to_string(),
-            serde_json::Value::String(description.to_string()),
+            serde_json::Value::String(description),
         );
     }
-    if let Some(agent_type) = obj.get("agent_type").and_then(|v| v.as_str()) {
+    if let Some(agent_type) = first_string_field(obj, &SUBAGENT_AGENT_TYPE_KEYS) {
         task.insert(
             "agent_type".to_string(),
-            serde_json::Value::String(agent_type.to_string()),
+            serde_json::Value::String(agent_type),
         );
     }
     Some(vec![serde_json::Value::Object(task)])
+}
+
+/// 子任务对象允许的字段别名（Claude Code / 其他框架风格 → 规范字段）。
+const SUBAGENT_PROMPT_KEYS: [&str; 5] = ["prompt", "instruction", "task", "query", "input"];
+const SUBAGENT_DESCRIPTION_KEYS: [&str; 3] = ["description", "brief", "title"];
+const SUBAGENT_AGENT_TYPE_KEYS: [&str; 3] = ["agent_type", "subagent_type", "type"];
+
+fn first_string_field(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<String> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+}
+
+/// 把单个子任务规整为宿主使用的规范对象。
+///
+/// 除了字符串元素，还接受其它框架常见的字段名（实测弱模型会给出
+/// `{"brief": "...", "instruction": "...", "name": "general"}`）：
+/// - `instruction` / `task` / `query` / `input` → `prompt`
+/// - `brief` / `title` → `description`
+/// - `subagent_type` / `type`；`name` 为已知代理类型时 → `agent_type`
+fn normalize_parallel_task(v: serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(s) => serde_json::json!({ "prompt": s }),
+        serde_json::Value::Object(mut obj) => {
+            if !obj.contains_key("prompt") {
+                if let Some(prompt) = first_string_field(&obj, &SUBAGENT_PROMPT_KEYS) {
+                    obj.insert("prompt".to_string(), serde_json::Value::String(prompt));
+                }
+            }
+            if !obj.contains_key("description") {
+                if let Some(description) = first_string_field(&obj, &SUBAGENT_DESCRIPTION_KEYS) {
+                    obj.insert(
+                        "description".to_string(),
+                        serde_json::Value::String(description),
+                    );
+                }
+            }
+            if !obj.contains_key("agent_type") {
+                let agent_type =
+                    first_string_field(&obj, &SUBAGENT_AGENT_TYPE_KEYS).or_else(|| {
+                        obj.get("name")
+                            .and_then(|v| v.as_str())
+                            .filter(|n| {
+                                matches!(
+                                    n.to_ascii_lowercase().as_str(),
+                                    "general" | "explore" | "plan"
+                                )
+                            })
+                            .map(str::to_string)
+                    });
+                if let Some(agent_type) = agent_type {
+                    obj.insert(
+                        "agent_type".to_string(),
+                        serde_json::Value::String(agent_type),
+                    );
+                }
+            }
+            // 名称不是代理类型时，作为描述兜底
+            if !obj.contains_key("description") {
+                if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
+                    obj.insert(
+                        "description".to_string(),
+                        serde_json::Value::String(name.to_string()),
+                    );
+                }
+            }
+            serde_json::Value::Object(obj)
+        }
+        other => other,
+    }
 }
 
 /// 解析 `run_subagents_parallel` 的 tasks 参数，容忍弱模型的多种写法。
@@ -222,17 +291,21 @@ pub fn normalize_flat_subagent_args(args: &serde_json::Value) -> Option<Vec<serd
 /// （会话实测连续 3 次失败、第 4 次才成功）。
 ///
 /// 本函数统一收口所有容错，供 agent 路径与测试复用：
-/// 1. 识别 `tasks` / `task_list` / `subtasks` / `parameter_tasks` / `parameter=tasks`；
+/// 1. 识别 `tasks` / `agents` / `task_list` / `subtasks` / `parameter_tasks` /
+///    `parameter=tasks`（2026-10-21 会话实测模型用 `agents` 且值为字符串化数组）；
 /// 2. 值为 JSON 字符串时尝试二次 parse；
-/// 3. 无 tasks 类键但顶层含 `prompt` 时，自动包成单元素数组
+/// 3. 无 tasks 类键但顶层含 `prompt`/`instruction` 时，自动包成单元素数组
 ///    （见 [`normalize_flat_subagent_args`]）；
-/// 4. 数组元素为字符串时，规整为 `{"prompt": s}`（模型有时直接给任务名列表）。
+/// 4. 数组元素为字符串时，规整为 `{"prompt": s}`（模型有时直接给任务名列表）；
+/// 5. 数组元素对象使用 `instruction`/`brief`/`name` 等别名时，映射到
+///    `prompt`/`description`/`agent_type`（见 [`normalize_parallel_task`]）。
 ///
 /// 成功返回规整后的元素数组；失败返回面向模型的中文原因（调用方包成
 /// `ToolError::InvalidArguments`）。
 pub fn parse_parallel_tasks(args: &serde_json::Value) -> Result<Vec<serde_json::Value>, String> {
-    const TASKS_KEYS: [&str; 5] = [
+    const TASKS_KEYS: [&str; 6] = [
         "tasks",
+        "agents",
         "task_list",
         "subtasks",
         "parameter_tasks",
@@ -271,14 +344,8 @@ pub fn parse_parallel_tasks(args: &serde_json::Value) -> Result<Vec<serde_json::
         },
     };
 
-    // 数组元素为字符串 → 视为该子任务的 prompt
-    let normalized = arr
-        .into_iter()
-        .map(|v| match v {
-            serde_json::Value::String(s) => serde_json::json!({ "prompt": s }),
-            other => other,
-        })
-        .collect();
+    // 元素级容错：字符串 → prompt；对象字段别名 → 规范字段
+    let normalized = arr.into_iter().map(normalize_parallel_task).collect();
 
     Ok(normalized)
 }

@@ -3066,6 +3066,7 @@ use tokio::sync::RwLock;
 
 fn p01_prepare_request_hook(hook_type: HookType, mode: HookMode) -> Hook {
     Hook {
+        if_condition: None,
         name: "p01-prepare-request".to_string(),
         event: HookEvent::PrepareRequest,
         hook_type,
@@ -3121,6 +3122,7 @@ async fn test_p01_prepare_request_denying_gate() {
     let mut agent = create_test_agent(MockProvider::new());
     let mut hm = HookManager::new();
     hm.register(Hook {
+        if_condition: None,
         name: "p01-deny-request".to_string(),
         event: HookEvent::PrepareRequest,
         hook_type: HookType::Command,
@@ -3158,6 +3160,7 @@ async fn test_p01_finish_turn_observer_receives_stats() {
     let mut agent = create_test_agent(MockProvider::new());
     let mut hm = HookManager::new();
     hm.register(Hook {
+        if_condition: None,
         name: "p01-finish-turn-observer".to_string(),
         event: HookEvent::FinishTurn,
         hook_type: HookType::Command,

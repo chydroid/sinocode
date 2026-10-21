@@ -1124,6 +1124,8 @@ impl ToolExecutor {
                 "search_tools",
                 format!(
                     "检索 '{}' 没有命中任何 MCP 工具。当前目录服务器：{}。\
+                     注意：search_tools 只检索 MCP 工具，内置工具（如 run_command、read_file、\
+                     edit_file、todo_write、run_subagents_parallel）无需检索，直接调用即可。\
                      可换关键词重试，或用 {{\"server\": \"服务器名\"}} 直接展开。",
                     query,
                     catalog

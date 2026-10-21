@@ -703,6 +703,7 @@ pub(super) async fn execute_run_subagents_parallel(
     let _tasks_arr: Vec<serde_json::Value> = {
         let raw = args
             .get("tasks")
+            .or_else(|| args.get("agents"))
             .or_else(|| args.get("task_list"))
             .or_else(|| args.get("subtasks"))
             .or_else(|| args.get("parameter_tasks"))
@@ -752,8 +753,9 @@ pub(super) fn normalize_flat_subagent_args(
     args: &serde_json::Value,
 ) -> Option<Vec<serde_json::Value>> {
     let obj = args.as_object()?;
-    const TASKS_KEYS: [&str; 5] = [
+    const TASKS_KEYS: [&str; 6] = [
         "tasks",
+        "agents",
         "task_list",
         "subtasks",
         "parameter_tasks",
@@ -762,22 +764,32 @@ pub(super) fn normalize_flat_subagent_args(
     if TASKS_KEYS.iter().any(|k| obj.contains_key(*k)) {
         return None;
     }
-    let prompt = obj.get("prompt")?.as_str()?;
-    if prompt.trim().is_empty() {
+    let prompt = obj
+        .get("prompt")
+        .or_else(|| obj.get("instruction"))
+        .and_then(|v| v.as_str())?
+        .trim()
+        .to_string();
+    if prompt.is_empty() {
         return None;
     }
     let mut task = serde_json::Map::new();
-    task.insert(
-        "prompt".to_string(),
-        serde_json::Value::String(prompt.to_string()),
-    );
-    if let Some(description) = obj.get("description").and_then(|v| v.as_str()) {
+    task.insert("prompt".to_string(), serde_json::Value::String(prompt));
+    if let Some(description) = obj
+        .get("description")
+        .or_else(|| obj.get("brief"))
+        .and_then(|v| v.as_str())
+    {
         task.insert(
             "description".to_string(),
             serde_json::Value::String(description.to_string()),
         );
     }
-    if let Some(agent_type) = obj.get("agent_type").and_then(|v| v.as_str()) {
+    if let Some(agent_type) = obj
+        .get("agent_type")
+        .or_else(|| obj.get("subagent_type"))
+        .and_then(|v| v.as_str())
+    {
         task.insert(
             "agent_type".to_string(),
             serde_json::Value::String(agent_type.to_string()),

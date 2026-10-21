@@ -946,6 +946,9 @@ pub(crate) async fn send_message(
         // 周期增量保存：克隆所需引用供事件消费任务内使用
         let save_session_store = session_store.clone();
         let save_current_messages = current_messages.clone();
+        // v1.0.492：周期快照优先使用本轮实时历史镜像，避免运行期间会话文件里
+        // 只有本轮开始前的旧消息（实测一轮 33 次迭代后 messages 仍停在 51 条）。
+        let save_mirror_slot = spawn_mirror_slot.clone();
         let save_events = collected_events.clone();
         let save_context_snapshot = context_snapshot_arc.clone();
         // 每 2 秒保存一次会话快照，防止 Agent 长时间运行期间断电/进程被杀丢失历史
@@ -990,10 +993,14 @@ pub(crate) async fn send_message(
                         _ = save_interval.tick() => {
                             let iter = *ec_iteration_count.read().await;
                             let decisions = ec_tool_call_decisions.read().await.clone();
+                            let snapshot_messages = match crate::persistence::messages_snapshot_from_mirror(&save_mirror_slot).await {
+                                Some(live) => std::sync::Arc::new(tokio::sync::RwLock::new(live)),
+                                None => save_current_messages.clone(),
+                            };
                             persist_session_snapshot(
                                 save_session_store.clone(),
                                 &session_id,
-                                save_current_messages.clone(),
+                                snapshot_messages,
                                 save_events.clone(),
                                 sinocode_core::session::SessionStatus::Running,
                                 None,

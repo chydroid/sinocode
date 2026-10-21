@@ -2802,8 +2802,8 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
             </SettingField>
 
             <SettingField
-              label="全程无正文超时（秒）"
-              description="自上次真正输出正文起超过该时长仍仅思考/工具调用，自动切换模型并止损（0=禁用），默认 600 秒"
+              label="全程无有效产出超时（秒）"
+              description="既无正文、也无有效工具产出（工具成功执行/后台任务推进）持续超过该时长，才判定模型卡死并切换模型（0=禁用）。长编译、打包等正常工具调用不会触发，默认 600 秒"
               saving={savingKey === "no_content_wall_clock_timeout_secs"}
               saved={savedKey === "no_content_wall_clock_timeout_secs"}
             >

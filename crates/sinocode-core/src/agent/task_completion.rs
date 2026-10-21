@@ -178,7 +178,93 @@ impl AgentLoop {
         false
     }
 
+    /// 检测「中间进度报告」：结尾仍列有未勾选待办项（`- [ ]` / `- [~]`）。
+    ///
+    /// 2026-10-21 会话实证：模型在任务未完成时输出
+    /// `# 任务状态总结 … ## 已完成的工作 … ## 待办清单 - [ ] …`，
+    /// 因正文含「## 已完成」「已完成」等字样被 Goal Gate 当成最终总结放行，
+    /// 任务被静默终止，用户只能再发一条「继续」。这里把「尾部仍有未勾选
+    /// 待办」视为明确的未完成信号，优先于自然完成词判定。
+    pub(super) fn looks_like_intermediate_progress(content: &str) -> Option<String> {
+        // 只看尾部 1200 字符：中间章节里描述历史工作不算未完成信号
+        let tail = if content.len() > 1200 {
+            let mut start = content.len() - 1200;
+            while start < content.len() && !content.is_char_boundary(start) {
+                start += 1;
+            }
+            &content[start..]
+        } else {
+            content
+        };
+
+        let mut unchecked = 0usize;
+        for line in tail.lines() {
+            let line = line.trim_start();
+            if line.starts_with("- [ ]")
+                || line.starts_with("* [ ]")
+                || line.starts_with("- [~]")
+                || line.starts_with("* [~]")
+            {
+                unchecked += 1;
+            }
+        }
+
+        if unchecked > 0 {
+            Some(format!("结尾仍有 {} 项未勾选待办", unchecked))
+        } else {
+            None
+        }
+    }
+
     // ── v1.0.316 新增：B1 阶段 Helper 函数 ──
+
+    /// 检测「收尾不完整」：回复在中途截断，或只是下一步计划而非结论。
+    ///
+    /// 2026-10-21 16:49/16:56 会话实证：
+    /// - `…写冒烟测试验证真实 claude-security 包：` —— 结尾是悬空冒号，明显没写完；
+    /// - `继续收尾：写冒烟测试验证…能被新解析逻辑完整加载。` —— 前向计划，非最终总结。
+    /// 两者都被当作最终回复直接结束，用户只能反复发「继续」。
+    ///
+    /// `allow_forward_intent` 为 true（会话中确实做过工具工作）时才检查前向计划，
+    /// 避免把纯问答回复里「接下来我们看…」这类正常叙述误判。
+    pub(super) fn looks_like_incomplete_ending(
+        content: &str,
+        allow_forward_intent: bool,
+    ) -> Option<String> {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Some("回复为空".to_string());
+        }
+
+        // 1) 悬空连接符：输出被截断在"引出下文"的位置
+        const DANGLING: [&str; 7] = ["：", ":", "，", ",", "、", "（", "("];
+        if DANGLING.iter().any(|s| trimmed.ends_with(s)) {
+            return Some("结尾停在冒号/逗号等悬空符号上，输出疑似被截断".to_string());
+        }
+
+        // 2) 前向计划：短回复以「继续/接下来/下一步…」开头 → 计划而非结论
+        //    只在对短内容生效；长总结末尾的"后续建议"不会命中（开头的判定）。
+        if allow_forward_intent && trimmed.chars().count() <= 300 {
+            const FORWARD: [&str; 10] = [
+                "继续",
+                "接下来",
+                "下一步",
+                "现在",
+                "然后",
+                "接着",
+                "即将",
+                "我将",
+                "让我",
+                "准备",
+            ];
+            let head: String = trimmed.chars().take(20).collect();
+            if let Some(p) = FORWARD.iter().find(|p| head.starts_with(**p)) {
+                return Some(format!("以「{}」开头的下一步计划，不是最终结论", p));
+            }
+        }
+
+        None
+    }
 
     /// 从对话历史中提取最近一次 todo_write 的任务状态
     ///

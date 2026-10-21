@@ -180,7 +180,17 @@ impl ToolExecutor {
                                 ));
                             }
                         } else {
+                            // 未拿到退出码：常见于进程被任务对象/系统强制结束。
+                            // 此前只回填 stdout 且标记 success，模型会把「只有一行 banner」
+                            // 误当成完整结果继续推进（实测让 qsort_test.py 从未生成）。
                             content.push_str(&info.stdout);
+                            if !info.stderr.is_empty() {
+                                content.push_str(&format!("\n[stderr] {}", info.stderr));
+                            }
+                            content.push_str(
+                                "\n[警告] 未获取到进程退出码：进程可能已被强制结束，\
+                                 以上仅为被终止前捕获的输出，不能视为命令完整执行成功。",
+                            );
                         }
                         // 清理已完成后台进程记录
                         // R13-DEEP-008: 不再静默丢弃清理失败，避免注册表残留导致

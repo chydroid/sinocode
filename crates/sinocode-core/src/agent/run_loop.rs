@@ -442,18 +442,17 @@ impl AgentLoop {
         // 自动「继续」续跑次数：达到 agent_timeout 的静默窗口后仍无正文/工具活动，
         // 最多自动注入一次「继续」给模型机会续跑，避免真死时无限空转。
         let mut auto_continue_nudges: u32 = 0;
-        // run 级"面向用户正文"墙钟：只在下一次真正产出正文 Token 时重置，
-        // 迭代边界与工具调用签名变化都【不会】重置。用于兜底"思考+换参数工具
-        // 调用"跨流循环——该场景下每个流很短、签名在变，单流 thinking_only
-        // 超时与迭代内 no_content 计时器均被重置而失效，只有此全程墙钟能拦住
-        // 卡死黑洞（否则拖到 agent_timeout_secs=1800s 总超时，期间 UI 冻结、
-        // 停止按钮失效，用户只能强杀进程）。
+        // run 级"有效产出"墙钟：只在「向用户产出正文」或「工具确实成功推进」时重置。
+        // 语义是"既没有正文、也没有任何有效工具产出"的连续静默才算模型异常——
+        // 长编译/打包/安装期间模型反复轮询（check_command / read_tool_result /
+        // Start-Sleep）属于正常推进，绝不能因此切模型（2026-10-21 会话实测：
+        // 正常的 read_file 探索流水也让旧墙钟在 600s 触发两次误切换）。
+        // 真正该兜底的场景（模型只思考不动作、连接卡死、反复报错无任何成功工具）
+        // 仍然没有有效产出，墙钟照常触发。
         let mut last_wall_content_instant = std::time::Instant::now();
-        // 工具同步阻塞执行累计时长：用于从 run 级无正文墙钟中【扣除】真正阻塞在
-        // 长耗时工具上的时间（如 electron-packager / cargo build / pip install 这类
-        // 合法长任务，一次可阻塞数百秒）。墙钟本意是检测"思考+换参工具"死循环，
-        // 但把工具阻塞时间也算进去，会让一个在持续推进的长任务因累积无正文而误被杀停。
-        // 扣除后，纯思考/空转/病态循环的时间仍被如实统计，能继续兜底卡死黑洞。
+        // 工具同步阻塞执行累计时长：用于从 run 级墙钟中【扣除】真正阻塞在长耗时
+        // 工具上的时间（如 electron-packager / cargo build / pip install，一次可
+        // 阻塞数百秒）。扣除后，纯思考/空转/病态循环的时间仍被如实统计。
         let mut wall_tool_blocked = std::time::Duration::ZERO;
         // 会话级无正文输出超时：每次迭代开始时重置，仅度量单次迭代内的时间。
         // 超时检查移至推理完成后执行（Inferring 状态处理部分），仅当表现出
@@ -509,6 +508,24 @@ impl AgentLoop {
             // 必须刷新产出感知基准，否则长时间后台任务会被误判为模型卡死。
             if self.poll_async_tools().await {
                 last_activity_instant = std::time::Instant::now();
+                // 后台任务有真实进度（子代理完成、后台命令输出回填）→ 属于有效产出，
+                // 同步刷新 run 级墙钟，避免长批次/长编译被误判为模型卡死而切模型。
+                last_wall_content_instant = std::time::Instant::now();
+                wall_tool_blocked = std::time::Duration::ZERO;
+            }
+            // 是否有在飞的后台任务：等待期间模型反复轮询（同样的 check_command /
+            // read_tool_result 调用）属于正常行为，不应计入"病态循环/空转"的
+            // 模型异常判定，否则长编译会被误切模型。
+            let awaiting_background_work = self.has_pending_async_tools();
+            if awaiting_background_work {
+                // 后台任务在飞：等待/轮询属于正常推进，清空行为性停滞计数，
+                // 避免长编译/长批次期间被"连续无正文迭代 / 只读空转"守卫误切模型。
+                // 真正的卡死仍由后台任务自身的 deadline 与总超时兜底。
+                consecutive_no_content_iterations = 0;
+                last_no_content_tool_signature = None;
+                adaptive_nudge_done = false;
+                low_output_iterations = 0;
+                low_output_nudge_done = false;
             }
 
             // QueuedMessages: 迭代边界消费用户补充消息（steering），
@@ -571,14 +588,15 @@ impl AgentLoop {
                 ));
             }
 
-            // ── 跨迭代"面向用户正文"墙钟超时检查（run 级兜底）──
-            // 与 agent_timeout_secs 相比大幅提前拦截：只要自上次真正产出正文
-            // Token 起超过阈值（默认 600s/10 分钟）仍无正文，即触发模型恢复
-            // （先切换备用模型再尝试继续）；无备用模型可切换时直接止损。
-            // 工具调用签名变化/迭代边界均不会重置本墙钟，故能堵住
-            // "思考+换参数工具调用"死循环直到 1800s 总超时的黑洞。
+            // ── 跨迭代"有效产出"墙钟超时检查（run 级兜底）──
+            // 触发条件收紧为：连续阈值时长【既没有正文，也没有任何有效工具产出】。
+            // 正文产出、工具成功执行、后台任务进度都会刷新该基准，因此正常的
+            // 长编译/打包（前台阻塞已扣除、后台任务持续执行）与探索性工具流水
+            // 都不会再触发模型切换；只有模型真的只思考不动手、连接卡死、或
+            // 工具连续失败且无任何进展时才会兜底切模型/止损。
             let wall_no_content_secs = self.config.no_content_wall_clock_timeout_secs;
             if wall_no_content_secs > 0
+                && !awaiting_background_work
                 && last_wall_content_instant
                     .elapsed()
                     .saturating_sub(wall_tool_blocked)
@@ -586,7 +604,7 @@ impl AgentLoop {
                     >= wall_no_content_secs
             {
                 let wall_reason = format!(
-                    "连续 {}s 未向用户输出任何实际内容（仅思考/工具调用）",
+                    "连续 {}s 既无正文输出也无有效工具产出（模型疑似卡死或无法连接）",
                     wall_no_content_secs
                 );
                 if self.try_model_recovery(&wall_reason).await {
@@ -598,20 +616,20 @@ impl AgentLoop {
                     continue;
                 }
                 warn!(
-                    "Agent 全程 {}s 未产出正文 Token（仅思考/工具调用），判定为卡死黑洞，终止推理循环",
+                    "Agent 全程 {}s 既无正文也无有效工具产出，判定为卡死黑洞，终止推理循环",
                     wall_no_content_secs
                 );
                 let _ = self
                     .event_tx
                     .send(AgentStreamEvent::Warning(format!(
-                        "模型连续 {}s 未输出实际内容（仅思考/工具调用），已自动停止任务。请简化任务或更换模型后重试。",
+                        "模型连续 {}s 既无正文输出也无有效工具产出（疑似卡死或无法连接），已自动停止任务。请检查网络/模型配置，或更换模型后重试。",
                         wall_no_content_secs
                     )))
                     .await;
                 let _ = self
                     .event_tx
                     .send(AgentStreamEvent::Error(format!(
-                        "任务已自动停止：模型连续 {}s 未输出实际内容（仅思考/工具调用）",
+                        "任务已自动停止：模型连续 {}s 既无正文输出也无有效工具产出",
                         wall_no_content_secs
                     )))
                     .await;
@@ -620,7 +638,7 @@ impl AgentLoop {
                     .await;
                 return Ok((
                     AgentOutput::Error(format!(
-                        "模型连续 {}s 未输出实际内容（仅思考/工具调用），已自动停止。",
+                        "模型连续 {}s 既无正文输出也无有效工具产出（疑似卡死或无法连接），已自动停止。",
                         wall_no_content_secs
                     )),
                     std::mem::take(&mut self.messages),
@@ -638,6 +656,7 @@ impl AgentLoop {
             // 智能恢复：首次检测到工具调用循环时先尝试切换到备选模型，
             // 若备选模型可用则继续执行；切换后仍失败或备选不可用则停止任务。
             if max_no_content_iterations_enabled
+                && !awaiting_background_work
                 && consecutive_no_content_iterations >= max_no_content_iterations
             {
                 let iter_reason = format!(
@@ -784,11 +803,16 @@ impl AgentLoop {
                             ToolErrorClass::from_error_message(&msg),
                             ToolErrorClass::RateLimited
                         );
-                        if (self.is_auth_error(&msg) || is_rate_limited)
+                        // 模型侧连通性故障（无法连接/连接被重置/DNS/网关 5xx/请求超时）：
+                        // 模型确实不可用，重试同一提供商通常无效 → 直接切备用模型兜底。
+                        let is_connectivity_error = Self::is_model_connectivity_error(&msg);
+                        if (self.is_auth_error(&msg) || is_rate_limited || is_connectivity_error)
                             && !self.model_recovery_attempted
                         {
                             let cause = if is_rate_limited {
                                 "提供商限流(HTTP 429)，自动切到备用模型"
+                            } else if is_connectivity_error {
+                                "模型无法连接（网络/网关/请求超时），自动切到备用模型"
                             } else {
                                 "API Key 无效或过期（认证失败）"
                             };
@@ -797,7 +821,7 @@ impl AgentLoop {
                                 self.transition_to(AgentState::BuildingPrompt, None);
                                 continue;
                             }
-                            // 认证/限流失败且无可切换备用模型 → 走 attempt_task_retry，
+                            // 认证/限流/连通性失败且无可切换备用模型 → 走 attempt_task_retry，
                             // 会被判定为"不可重试"并进入 Error 状态，给出明确失败提示。
                         }
 
@@ -842,28 +866,48 @@ impl AgentLoop {
                             .last_inference_tool_calls
                             .as_ref()
                             .map(|tcs| tool_calls_signature(tcs));
+                        // 等待类工具轮询（check_command / read_tool_result 等）：
+                        // 长编译、长批次运行期间模型反复轮询是正常行为，重复相同的
+                        // 轮询调用不是病态循环，不能据此切模型。
+                        let polling_only = self
+                            .last_inference_tool_calls
+                            .as_ref()
+                            .map(|tcs| {
+                                !tcs.is_empty()
+                                    && tcs
+                                        .iter()
+                                        .all(|tc| is_wait_polling_tool(&tc.function.name))
+                            })
+                            .unwrap_or(false);
                         let is_pathological;
                         match current_signature {
                             Some(sig) => {
-                                if last_no_content_tool_signature.as_deref() != Some(sig.as_str()) {
+                                if polling_only {
+                                    // 正常等待：不计入停滞，保留墙钟/总超时兜底
+                                    consecutive_no_content_iterations = 0;
+                                    adaptive_nudge_done = false;
+                                    last_no_content_tool_signature = None;
+                                    is_pathological = false;
+                                } else if last_no_content_tool_signature.as_deref()
+                                    != Some(sig.as_str())
+                                {
                                     // 工具调用发生变化 → 正常进展，重置计数
                                     consecutive_no_content_iterations = 0;
                                     adaptive_nudge_done = false;
                                     // 同步重置会话级无正文超时计时器：工具调用变化说明模型
                                     // 在积极推进任务（而非陷入循环），不应被时间超时误杀。
                                     last_content_instant = std::time::Instant::now();
-                                    // 注意：不要重置 last_wall_content_instant（run 级墙钟）
-                                    // 因为工具调用变化不等于产出正文，病态循环可能通过改变
-                                    // 工具调用参数绕过检测。墙钟应仅在真正产出正文 token
-                                    // 时才重置（见上方 6766 行），这样 no_content_wall_clock_timeout
-                                    // 才能正确检测"全程无正文输出"的卡死黑洞。
+                                    // 注意：不要在这里重置 last_wall_content_instant。
+                                    // 墙钟按「工具是否真的成功执行」刷新（见 Executing 分支），
+                                    // 而不是按"签名变了"刷新——否则失败的空转也能绕过检测。
                                     is_pathological = false;
+                                    last_no_content_tool_signature = Some(sig);
                                 } else {
                                     // 重复相同工具调用 → 病态循环信号，递增
                                     consecutive_no_content_iterations += 1;
                                     is_pathological = true;
+                                    last_no_content_tool_signature = Some(sig);
                                 }
-                                last_no_content_tool_signature = Some(sig);
                             }
                             None => {
                                 // 无工具调用（纯思考）→ 递增
@@ -973,7 +1017,16 @@ impl AgentLoop {
                             .as_deref()
                             .map(|c| c.trim().chars().count())
                             .unwrap_or(0);
-                        if is_low_output_iteration(&iter_tools, content_chars) {
+                        // 轮询等待类工具（长编译/长批次期间的 check_command 等）不算
+                        // "只读空转"：模型是在等真实任务完成，不是在反复推导。
+                        let iter_polling_only = !iter_tools.is_empty()
+                            && iter_tools
+                                .iter()
+                                .all(|(name, _)| is_wait_polling_tool(name));
+                        if iter_polling_only {
+                            low_output_iterations = 0;
+                            low_output_nudge_done = false;
+                        } else if is_low_output_iteration(&iter_tools, content_chars) {
                             low_output_iterations += 1;
                         } else {
                             low_output_iterations = 0;
@@ -1084,6 +1137,9 @@ impl AgentLoop {
                     // run 级无正文墙钟中扣除，避免合法长任务（打包/编译/安装）被误杀停；
                     // 同时保留对"纯思考/空转/病态工具循环"的兜底检测（见墙钟检查处）。
                     let exec_start = std::time::Instant::now();
+                    // 本轮工具调用计数基线：用于判断执行阶段是否确有工具成功跑完
+                    // （见下方 run 级「有效产出」墙钟的刷新条件）。
+                    let tool_calls_before = self.state.tool_call_count;
 
                     // ── 工具执行阶段兜底（修复"run_command 卡死后一直转圈、停止无响应"）──
                     // 此前 step_execute() 是无外层超时、也不与取消令牌竞态的裸 `.await`：
@@ -1170,6 +1226,16 @@ impl AgentLoop {
                     // 产出感知总超时的滚动基准同步重置：有工具执行即视为有产出，
                     // 持续推进的长任务（打包/编译/安装等长工具）不会因固定墙钟被误杀停。
                     last_activity_instant = std::time::Instant::now();
+                    // run 级「有效产出」墙钟：本轮确有工具成功执行完 → 属于真实推进，
+                    // 刷新基准并清空阻塞累计。长编译/打包/轮询等待都由此排除在
+                    // 「模型卡死 → 切换模型」的判定之外；只有连续失败/纯思考不动作
+                    // 才会让墙钟继续累积。
+                    if self.state.tool_call_count > tool_calls_before
+                        && self.state.consecutive_tool_failures == 0
+                    {
+                        last_wall_content_instant = std::time::Instant::now();
+                        wall_tool_blocked = std::time::Duration::ZERO;
+                    }
                     info!("Executing 步骤完成，当前状态={:?}", self.state.state);
                 }
 

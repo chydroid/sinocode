@@ -1226,7 +1226,7 @@ impl ContextManager {
 
     /// 将 turn 层摘要合并为 session 层摘要（多层级压缩核心方法）
     ///
-    
+
     /// 当 turn 层摘要累积到阈值时，合并为更高层的 session 摘要，
     /// 保留高层语义骨架，防止多次压缩后关键信息丢失。
     fn promote_to_session_summary(&mut self) {
@@ -2108,7 +2108,7 @@ impl ContextManager {
 
     /// 根据当前上下文使用率计算压力等级
     ///
-    
+
     /// - ratio < 0.50 → 0（空闲，不触发任何裁剪）
     /// - ratio < 0.70 → 1（轻度）
     /// - ratio < 0.85 → 2（中度）

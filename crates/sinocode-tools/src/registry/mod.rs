@@ -1637,7 +1637,10 @@ fn first_sentence(text: &str) -> String {
 /// 前 18 字。仅用于 Tier1 索引段的显示，不影响任何执行逻辑。
 fn short_hint(hint: &str) -> String {
     const MAX: usize = 18;
-    let head = hint.split(['（', '，', '；', '、', ':', '：']).next().unwrap_or("");
+    let head = hint
+        .split(['（', '，', '；', '、', ':', '：'])
+        .next()
+        .unwrap_or("");
     let head = head.trim();
     let chosen = if head.is_empty() { hint.trim() } else { head };
     let out: String = chosen.chars().take(MAX).collect();

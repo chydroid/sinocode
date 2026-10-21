@@ -66,8 +66,7 @@ pub(crate) fn clean_chat_messages(messages: Vec<ModelChatMessage>) -> Vec<ModelC
 ///
 /// 槽位为空 = 当前没有正在运行的轮次（或刚正常结束）；为 Some 时指向那一轮
 /// AgentLoop 内部 `messages` 的实时副本。
-pub(crate) type AgentMessagesMirrorSlot =
-    Arc<RwLock<Option<Arc<RwLock<Vec<ModelChatMessage>>>>>>;
+pub(crate) type AgentMessagesMirrorSlot = Arc<RwLock<Option<Arc<RwLock<Vec<ModelChatMessage>>>>>>;
 
 /// 把「被中止那一轮」的实时历史回填到 `current_messages`，返回是否发生了回填。
 ///
@@ -106,6 +105,33 @@ pub(crate) async fn restore_history_from_mirror(
     msgs.extend(cleaned);
     tracing::info!("已回填被中止轮次的实时历史：{} 条消息", count);
     true
+}
+
+/// 读取实时历史镜像的**只读**副本（不清空槽位），供周期快照使用。
+///
+/// 背景：`current_messages` 只在一轮正常结束时由 `agent.run()` 返回值覆盖，
+/// 因此运行中的周期快照长期停留在本轮开始前的历史 —— 实测一轮 33 次迭代、
+/// 100+ 工具调用跑完之前，会话文件里的 `messages` 仍是 51 条旧消息，重开
+/// 应用/切换会话后本轮进度全部缺失（事件还在，但对话历史断档）。
+///
+/// 返回 `None` 表示当前没有运行中的镜像，调用方沿用自己的消息视图。
+pub(crate) async fn messages_snapshot_from_mirror(
+    mirror_slot: &AgentMessagesMirrorSlot,
+) -> Option<Vec<ModelChatMessage>> {
+    let mirror = mirror_slot.read().await.clone()?;
+    let live = mirror.read().await.clone();
+    if live.is_empty() {
+        return None;
+    }
+    let cleaned: Vec<ModelChatMessage> = clean_chat_messages(live)
+        .into_iter()
+        .filter(|m| m.role != "system")
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
 }
 
 /// 丢弃实时历史镜像。
@@ -202,6 +228,33 @@ mod mirror_tests {
         let slot2: AgentMessagesMirrorSlot = Arc::new(RwLock::new(Some(this_turn.clone())));
         clear_messages_mirror(&slot2, &this_turn).await;
         assert!(slot2.read().await.is_none(), "归属本轮时应清空");
+    }
+
+    /// 周期快照：只读取镜像、不清空槽位，且剔除 system 消息。
+    #[tokio::test]
+    async fn messages_snapshot_from_mirror_is_readonly_and_filtered() {
+        let live = Arc::new(RwLock::new(vec![
+            ModelChatMessage::user("任务：打包发布".to_string()),
+            ModelChatMessage::assistant("执行中".to_string()),
+            ModelChatMessage::system("每轮重建的系统消息".to_string()),
+        ]));
+        let slot: AgentMessagesMirrorSlot = Arc::new(RwLock::new(Some(live)));
+
+        let snapshot = messages_snapshot_from_mirror(&slot).await.unwrap();
+        assert_eq!(snapshot.len(), 2, "应剔除 system 消息");
+        assert_eq!(snapshot[0].content.as_text(), "任务：打包发布");
+        assert!(slot.read().await.is_some(), "只读快照不得清空镜像槽位");
+        assert_eq!(
+            messages_snapshot_from_mirror(&slot).await.unwrap().len(),
+            2,
+            "可重复读取，供每 2 秒周期快照使用"
+        );
+
+        let empty_slot: AgentMessagesMirrorSlot = Arc::new(RwLock::new(None));
+        assert!(
+            messages_snapshot_from_mirror(&empty_slot).await.is_none(),
+            "无镜像时应返回 None，调用方沿用 current_messages"
+        );
     }
 }
 

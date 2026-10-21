@@ -679,7 +679,6 @@ fn test_token_budget_threshold_methods() {
 
 #[test]
 fn test_safe_compaction_cutoff_keeps_tool_use_with_tool_result() {
-    
     // 保留段含 tool_result 时，其配对的 tool_use 必须也保留
     let tool_use = ChatMessage::assistant_with_tools(
         "",

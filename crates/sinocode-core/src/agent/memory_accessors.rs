@@ -14,8 +14,23 @@ use super::*;
 fn is_greeting_only(user_message: &str) -> bool {
     /// 已知纯寒暄/客套词（比较前已去掉空白与标点、转小写）。
     const GREETINGS: &[&str] = &[
-        "你好", "您好", "hi", "hello", "hey", "嗨", "哈喽", "嗯", "在吗", "ok", "okay",
-        "早上好", "晚安", "谢谢", "thanks", "thankyou", "谢了",
+        "你好",
+        "您好",
+        "hi",
+        "hello",
+        "hey",
+        "嗨",
+        "哈喽",
+        "嗯",
+        "在吗",
+        "ok",
+        "okay",
+        "早上好",
+        "晚安",
+        "谢谢",
+        "thanks",
+        "thankyou",
+        "谢了",
     ];
     let normalized: String = user_message
         .chars()
@@ -23,8 +38,24 @@ fn is_greeting_only(user_message: &str) -> bool {
         .filter(|c| {
             !matches!(
                 c,
-                '。' | '，' | '！' | '？' | '、' | '；' | '：' | '“' | '”' | '‘' | '’'
-                    | '.' | ',' | '!' | '?' | ';' | ':' | '~' | '…'
+                '。' | '，'
+                    | '！'
+                    | '？'
+                    | '、'
+                    | '；'
+                    | '：'
+                    | '“'
+                    | '”'
+                    | '‘'
+                    | '’'
+                    | '.'
+                    | ','
+                    | '!'
+                    | '?'
+                    | ';'
+                    | ':'
+                    | '~'
+                    | '…'
             )
         })
         .flat_map(|c| c.to_lowercase())
@@ -643,7 +674,18 @@ mod greeting_gate_tests {
 
     #[test]
     fn skips_pure_greetings_and_acks() {
-        for s in ["你好", "您好。", "HI", " hi ", "hello!", "ok", "OK", "嗯", "在吗？", "谢谢"] {
+        for s in [
+            "你好",
+            "您好。",
+            "HI",
+            " hi ",
+            "hello!",
+            "ok",
+            "OK",
+            "嗯",
+            "在吗？",
+            "谢谢",
+        ] {
             assert!(is_greeting_only(s), "应判为纯寒暄: {s:?}");
         }
     }
@@ -652,14 +694,27 @@ mod greeting_gate_tests {
     fn keeps_short_continuation_instructions() {
         // 关键回归：这些极短但语义明确的续做指令**不能**被判为寒暄，
         // 否则会跳过持久记忆检索，丢掉上一轮任务所需的上下文。
-        for s in ["继续", "重试", "往下", "接着", "好的", "继续吧", "go on", "next"] {
+        for s in [
+            "继续",
+            "重试",
+            "往下",
+            "接着",
+            "好的",
+            "继续吧",
+            "go on",
+            "next",
+        ] {
             assert!(!is_greeting_only(s), "不应判为寒暄: {s:?}");
         }
     }
 
     #[test]
     fn keeps_greeting_with_real_request() {
-        for s in ["你好，帮我改下这个 bug", "hi, fix the build", "在吗，刚才那个任务"] {
+        for s in [
+            "你好，帮我改下这个 bug",
+            "hi, fix the build",
+            "在吗，刚才那个任务",
+        ] {
             assert!(!is_greeting_only(s), "问候+真实请求不应判为寒暄: {s:?}");
         }
     }

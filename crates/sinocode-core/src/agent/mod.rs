@@ -1761,19 +1761,18 @@ pub struct AgentLoopConfig {
     #[serde(default = "default_max_low_output_iterations")]
     pub max_low_output_iterations: u64,
 
-    /// 跨迭代"面向用户正文"墙钟超时（秒）：自上次真正产出正文 Token 起，
-    /// 若整个 run 循环超过该时长仍无任何正文输出（仅思考/工具调用），
+    /// 跨迭代"有效产出"墙钟超时（秒）：自上次「产出正文」或「工具确实成功推进」
+    /// 起，若整个 run 循环超过该时长既无正文输出、也无任何有效工具产出，
     /// 即判定为"卡死黑洞"，强制触发模型恢复（切换备用模型），无可切换模型
     /// 时直接止损终止循环。
     ///
-    /// 与 `no_content_timeout_secs`（迭代内、会因计时器重置而失效）及
-    /// `max_consecutive_no_content_iterations`（依赖"相同工具/无工具"签名）
-    /// 互补：模型陷入"思考→换参数工具调用→再思考"的跨流循环时，每个流都
-    /// 很短、工具签名每次都在变，上述两类检测均不触发，只有本字段以"只在下
-    /// 一次正文出现时重置"的全程墙钟能从根上拦住——否则会一直拖到
-    /// `agent_timeout_secs`（1800s）总超时，期间前端被事件洪泛冻结、停止
-    /// 按钮失效（用户只能强杀进程）。默认 600 秒（10 分钟），0 表示禁用
-    /// （仅依赖迭代计数与总超时）。
+    /// 正常的长编译/打包/安装（前台阻塞时长会被扣除，后台任务进度会刷新基准）
+    /// 以及持续推进的探索性工具调用（read_file/search_files 等）都属于有效产出，
+    /// 不会触发切换；只有模型真的只思考不动手、连接卡死、或工具连续失败且
+    /// 无任何进展时才会兜底。与 `max_consecutive_no_content_iterations`
+    /// （依赖"相同工具/无工具"签名）互补，防止"思考→换参数工具→再思考"的
+    /// 跨流循环拖到 `agent_timeout_secs` 总超时。默认 600 秒（10 分钟），
+    /// 0 表示禁用（仅依赖迭代计数与总超时）。
     #[serde(default = "default_no_content_wall_clock_timeout_secs")]
     pub no_content_wall_clock_timeout_secs: u64,
 
@@ -1883,6 +1882,18 @@ fn default_agent_timeout_secs() -> u64 {
 
 /// 产出感知总超时触发后，自动「继续」续跑的最大次数（防真死时无限空转）。
 const MAX_AUTO_CONTINUE_NUDGES: u32 = 1;
+
+/// 是否为「等待/轮询类」工具。
+///
+/// 长编译、长批次子代理、后台命令运行期间，模型会反复调用这类工具等待结果。
+/// 它们的重复调用属于正常推进，不是"病态工具调用循环"或"只读空转"，
+/// 因此不应计入停滞判定（否则会把正常等待误判为模型异常并切换模型）。
+fn is_wait_polling_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_tool_result" | "session_tool_result" | "check_command" | "kill_background_command"
+    )
+}
 
 /// 生成工具调用的唯一签名（基于工具名和参数的哈希）
 ///

@@ -91,6 +91,25 @@ fn test_parse_parallel_tasks_normalizes_variants() {
     let arr = parse_parallel_tasks(&serde_json::json!({ "task_list": [{"prompt": "Y"}] }))
         .expect("task_list 应被识别");
     assert_eq!(arr[0]["prompt"], "Y");
+
+    // 6) 2026-10-21 会话实测：模型用 `agents`（字符串化数组）+ 字段别名
+    let arr = parse_parallel_tasks(&serde_json::json!({
+        "agents": "[{\"brief\":\"最终总结\",\"instruction\":\"请总结本轮修改\",\"name\":\"general\"}]"
+    }))
+    .expect("agents 字符串化数组应被识别");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["prompt"], "请总结本轮修改");
+    assert_eq!(arr[0]["description"], "最终总结");
+    assert_eq!(arr[0]["agent_type"], "general");
+
+    // 7) `agents` 直接给对象数组 + `instruction` / `subagent_type`
+    let arr = parse_parallel_tasks(&serde_json::json!({
+        "agents": [{"instruction": "调研 A", "brief": "A", "subagent_type": "explore"}]
+    }))
+    .expect("agents 对象数组应被识别");
+    assert_eq!(arr[0]["prompt"], "调研 A");
+    assert_eq!(arr[0]["description"], "A");
+    assert_eq!(arr[0]["agent_type"], "explore");
 }
 
 /// v1.0.449：真正无法解析时给出可读错误（引导模型改用正确格式）。

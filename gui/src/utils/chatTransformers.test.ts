@@ -1637,6 +1637,52 @@ describe("appendEvents", () => {
     expect(result[0].status).toBe("interrupted");
   });
 
+  // ── 回归：run_command 声明了 timeout_ms 时，150s 兜底不得提前标「已中断」 ──
+  //
+  // 真实事故（2026-10-21 会话）：run_command 传 timeout_ms=600000 +
+  // timeout_to_background=true 跑嵌套 CLI 任务，后端合法地执行了约 9 分钟；
+  // 前端 150s 兜底先把卡片标成「已中断」，但实际命令仍在跑（且最终
+  // ToolCallFinished success=true）。判定阈值必须取自该次调用的 timeout_ms。
+  it("markStaleRunningTools：run_command 按自身 timeout_ms 放宽，150s 仍运行时保持 running", () => {
+    const longRun: ChatDisplayItem = {
+      type: "tool_call",
+      call_id: "rc-1",
+      tool_name: "run_command",
+      tool_args: JSON.stringify({ command: "cargo build", timeout_ms: 600_000 }),
+      status: "running",
+      startedAt: Date.now() - 400_000, // 400s < 600s + 余量
+    };
+    const result = markStaleRunningTools([longRun], 150_000);
+    expect(result[0].status).toBe("running");
+    expect(result[0]).toBe(longRun); // 引用不变
+  });
+
+  it("markStaleRunningTools：run_command 超过 timeout_ms + 余量后仍兜底标中断", () => {
+    const overtime: ChatDisplayItem = {
+      type: "tool_call",
+      call_id: "rc-2",
+      tool_name: "run_command",
+      tool_args: JSON.stringify({ command: "cargo build", timeout_ms: 600_000 }),
+      status: "running",
+      startedAt: Date.now() - 700_000, // > 600s + 60s 余量
+    };
+    const result = markStaleRunningTools([overtime], 150_000);
+    expect(result[0].status).toBe("interrupted");
+  });
+
+  it("markStaleRunningTools：run_command 未声明 timeout_ms 时沿用默认阈值", () => {
+    const noTimeout: ChatDisplayItem = {
+      type: "tool_call",
+      call_id: "rc-3",
+      tool_name: "run_command",
+      tool_args: JSON.stringify({ command: "echo hi" }),
+      status: "running",
+      startedAt: Date.now() - 200_000,
+    };
+    const result = markStaleRunningTools([noTimeout], 150_000);
+    expect(result[0].status).toBe("interrupted");
+  });
+
   // ── v1.0.436：工具完成时回填 durationMs，供「已用 Ns」冻结 ──
   it("tool_call_finished 回填 durationMs（供耗时秒数冻结）", () => {
     const events: AgentStreamEvent[] = [

@@ -133,7 +133,7 @@ pub fn classify_failover_error_message(error_message: &str) -> FailoverDecision 
     let lower = error_message.to_ascii_lowercase();
 
     // 1. 配额耗尽 / 付款失败 / 速率限制 → 标记不可用并切换
-    
+
     let quota_markers = [
         "insufficient_quota",
         "insufficient quota",
@@ -156,7 +156,7 @@ pub fn classify_failover_error_message(error_message: &str) -> FailoverDecision 
     }
 
     // 2. 上下文超限 / payload 过大 → 换 provider（可能上下文窗口更大）
-    
+
     let context_markers = [
         "context length exceeded",
         "context_length_exceeded",

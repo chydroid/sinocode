@@ -170,6 +170,11 @@ pub struct Hook {
     pub agent_config: Option<AgentHookConfig>,
     /// 工具名匹配器（可选，只匹配特定工具）
     pub matcher: Option<String>,
+    /// 工具参数条件（Claude Code `if` 字段，如 `Bash(git push *)`）
+    ///
+    /// 仅对携带工具参数的 PostToolUse 生效；无参数时视为满足条件。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_condition: Option<String>,
     /// 是否启用
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -180,7 +185,9 @@ pub struct Hook {
     #[serde(default)]
     pub timeout: Option<u64>,
     /// 是否异步执行（fire-and-forget，不阻塞主流程，不参与 proceed 判定）
-    #[serde(default)]
+    ///
+    /// `alias = "async"`：兼容 Claude Code hooks.json 的字段名。
+    #[serde(default, alias = "async")]
     pub async_run: bool,
     /// 显式 Hook 模式（Observer/Gate 分层）
     ///
@@ -595,6 +602,7 @@ impl HookManager {
         });
 
         Ok(Hook {
+            if_condition: None,
             name,
             event,
             hook_type,
@@ -664,6 +672,17 @@ impl HookManager {
                     }
                 } else {
                     // 有 matcher 但上下文没有工具名，跳过
+                    continue;
+                }
+            }
+
+            // Claude Code `if` 条件：按工具名 + 命令文本 glob 过滤
+            if let Some(ref condition) = hook.if_condition {
+                if !hook_passes_if_condition(condition, context) {
+                    debug!(
+                        "Hook '{}' 的 if 条件 '{}' 不满足（工具 {:?}），跳过",
+                        hook.name, condition, context.tool_name
+                    );
                     continue;
                 }
             }
@@ -1428,16 +1447,17 @@ impl HookManager {
     /// 工具名称匹配
     ///
     /// 支持通配符 `*`、逗号/管道符分隔、精确匹配
-    /// 兼容 ECC 的 `"Edit|Write|MultiEdit"` 和 sinocode 的 `"Edit,Write"` 格式
+    /// 兼容 ECC 的 `"Edit|Write|MultiEdit"` 和 sinocode 的 `"Edit,Write"` 格式，
+    /// 以及 Claude Code 工具名（`Bash`/`Read`/`Write`/`Edit`… → SinoCode 同名工具）。
     fn match_tool_name(&self, matcher: &str, tool_name: &str) -> bool {
-        if matcher == "*" || matcher == tool_name {
+        if matcher == "*" || matcher == tool_name || tool_names_equivalent(matcher, tool_name) {
             return true;
         }
 
         // 支持逗号和管道符分隔的多个匹配器
         for pattern in matcher.split([',', '|']) {
             let pattern = pattern.trim();
-            if pattern == "*" || pattern == tool_name {
+            if pattern == "*" || pattern == tool_name || tool_names_equivalent(pattern, tool_name) {
                 return true;
             }
             // 简单的前缀/后缀通配符
@@ -1461,6 +1481,110 @@ impl Default for HookManager {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Claude Code 工具名 → SinoCode 规范工具名
+///
+/// 插件 matcher 与 `if` 条件里使用的是 Claude Code 的工具名
+/// （`Bash`/`Read`/`Write`/`Edit`…），宿主实际工具名是
+/// `run_command`/`read_file`/`write_file`/`edit_file`…
+fn canonical_tool_name(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "bash" | "shell" | "run_command" | "run_shell_command" | "execute_command" => {
+            Some("run_command")
+        }
+        "read" | "read_file" | "readfile" => Some("read_file"),
+        "write" | "write_file" | "writefile" => Some("write_file"),
+        "edit" | "multi_edit" | "multiedit" | "replace_in_file" | "edit_file" => Some("edit_file"),
+        "grep" | "glob" | "search_files" | "search_content" => Some("search_files"),
+        "task" | "agent" | "run_subagent" | "run_subagents_parallel" => {
+            Some("run_subagents_parallel")
+        }
+        "todowrite" | "todo_write" => Some("todo_write"),
+        "webfetch" | "web_fetch" | "fetch_url" | "fetch" => Some("web_fetch"),
+        "websearch" | "web_search" => Some("web_search"),
+        _ => None,
+    }
+}
+
+/// 判断两个工具名是否指向同一个工具（大小写不敏感 + Claude Code 别名）
+fn tool_names_equivalent(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    match (canonical_tool_name(a), canonical_tool_name(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// 简单 glob 匹配：`*` 匹配任意长度文本，其它字符按字面匹配。
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == text;
+    }
+
+    let mut rest = text;
+    for (index, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if index == 0 {
+            match rest.strip_prefix(part) {
+                Some(stripped) => rest = stripped,
+                None => return false,
+            }
+        } else if index == parts.len() - 1 {
+            return rest.ends_with(part);
+        } else {
+            match rest.find(part) {
+                Some(offset) => rest = &rest[offset + part.len()..],
+                None => return false,
+            }
+        }
+    }
+    true
+}
+
+/// 求值 Claude Code 的 `if` 条件（如 `Bash(git push *)`）
+///
+/// - 条件中没有括号或缺少工具名时视为满足（保持向后兼容）；
+/// - 上下文没有工具参数时视为满足，避免误杀非工具事件；
+/// - 命令文本做 `\` → `/` 归一化，兼容 Windows 路径。
+fn hook_passes_if_condition(condition: &str, context: &HookContext) -> bool {
+    let condition = condition.trim();
+    if condition.is_empty() {
+        return true;
+    }
+    let Some(open) = condition.find('(') else {
+        return true;
+    };
+    let Some(close) = condition.rfind(')') else {
+        return true;
+    };
+    let condition_tool = condition[..open].trim();
+    let pattern = condition[open + 1..close].trim();
+
+    let Some(tool_name) = context.tool_name.as_deref() else {
+        return true;
+    };
+    if !tool_names_equivalent(condition_tool, tool_name) {
+        return false;
+    }
+    if pattern.is_empty() || pattern == "*" {
+        return true;
+    }
+
+    let Some(ref args) = context.tool_args else {
+        return true;
+    };
+    let text = args
+        .get("command")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| args.to_string());
+    glob_match(pattern, &text.replace('\\', "/"))
 }
 
 // =============================================================================

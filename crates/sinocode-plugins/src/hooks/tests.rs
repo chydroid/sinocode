@@ -23,6 +23,7 @@ use super::*;
 /// 构造一个必成功的 Command hook（`echo ok` 不读 stdin，任何管道配置下都能跑完）
 fn ok_command_hook() -> Hook {
     Hook {
+        if_condition: None,
         name: "test-cmd-hook".to_string(),
         event: HookEvent::PrepareRequest,
         hook_type: HookType::Command,
@@ -166,6 +167,7 @@ fn test_hook_type_serde() {
 #[test]
 fn test_hook_config_serde() {
     let hook = Hook {
+        if_condition: None,
         name: "block-dangerous".to_string(),
         event: HookEvent::PreToolUse,
         hook_type: HookType::Command,
@@ -193,6 +195,7 @@ fn test_hook_config_serde() {
 #[test]
 fn test_hook_with_agent_config() {
     let hook = Hook {
+        if_condition: None,
         name: "security-check".to_string(),
         event: HookEvent::PreToolUse,
         hook_type: HookType::Agent,
@@ -239,6 +242,7 @@ fn test_hook_manager_register_and_list() {
     let mut manager = HookManager::new();
 
     manager.register(Hook {
+        if_condition: None,
         name: "hook1".to_string(),
         event: HookEvent::PreToolUse,
         hook_type: HookType::Command,
@@ -254,6 +258,7 @@ fn test_hook_manager_register_and_list() {
     });
 
     manager.register(Hook {
+        if_condition: None,
         name: "hook2".to_string(),
         event: HookEvent::PostToolUse,
         hook_type: HookType::Prompt,
@@ -278,6 +283,7 @@ fn test_hook_manager_remove() {
     let mut manager = HookManager::new();
 
     manager.register(Hook {
+        if_condition: None,
         name: "hook1".to_string(),
         event: HookEvent::PreToolUse,
         hook_type: HookType::Command,
@@ -472,6 +478,7 @@ fn test_parse_hook_with_agent_config() {
 async fn test_execute_hooks_with_matcher() {
     let mut manager = HookManager::new();
     manager.register(Hook {
+        if_condition: None,
         name: "edit-check".to_string(),
         event: HookEvent::PreToolUse,
         hook_type: HookType::Command,
@@ -501,6 +508,7 @@ async fn test_execute_hooks_with_matcher() {
 async fn test_execute_hooks_disabled() {
     let mut manager = HookManager::new();
     manager.register(Hook {
+        if_condition: None,
         name: "disabled-hook".to_string(),
         event: HookEvent::PreToolUse,
         hook_type: HookType::Command,
@@ -524,6 +532,7 @@ async fn test_execute_hooks_disabled() {
 async fn test_prompt_hook_execution() {
     let mut manager = HookManager::new();
     manager.register(Hook {
+        if_condition: None,
         name: "safety-check".to_string(),
         event: HookEvent::PreToolUse,
         hook_type: HookType::Prompt,
@@ -548,6 +557,7 @@ async fn test_prompt_hook_execution() {
 async fn test_agent_hook_execution() {
     let mut manager = HookManager::new();
     manager.register(Hook {
+        if_condition: None,
         name: "agent-verify".to_string(),
         event: HookEvent::PreToolUse,
         hook_type: HookType::Agent,
@@ -630,6 +640,7 @@ async fn test_prompt_hook_with_llm_yes() {
         should_fail: false,
     }));
     manager.register(Hook {
+        if_condition: None,
         name: "safety-check".to_string(),
         event: HookEvent::PreToolUse,
         hook_type: HookType::Prompt,
@@ -659,6 +670,7 @@ async fn test_prompt_hook_with_llm_no() {
         should_fail: false,
     }));
     manager.register(Hook {
+        if_condition: None,
         name: "safety-check".to_string(),
         event: HookEvent::PreToolUse,
         hook_type: HookType::Prompt,
@@ -689,6 +701,7 @@ async fn test_prompt_hook_llm_failure_fallback() {
         should_fail: true,
     }));
     manager.register(Hook {
+        if_condition: None,
         name: "safety-check".to_string(),
         event: HookEvent::PreToolUse,
         hook_type: HookType::Prompt,
@@ -721,6 +734,7 @@ async fn test_prompt_hook_llm_unparseable_fallback() {
         should_fail: false,
     }));
     manager.register(Hook {
+        if_condition: None,
         name: "safety-check".to_string(),
         event: HookEvent::PreToolUse,
         hook_type: HookType::Prompt,
@@ -747,6 +761,7 @@ async fn test_prompt_hook_no_llm_keyword_fallback() {
     // 未设置 LLM 提供者时，直接使用关键词匹配
     let mut manager = HookManager::new();
     manager.register(Hook {
+        if_condition: None,
         name: "safety-check".to_string(),
         event: HookEvent::PreToolUse,
         hook_type: HookType::Prompt,
@@ -802,6 +817,7 @@ fn test_hook_mode_is_gate_is_observer() {
 fn test_effective_mode_explicit_overrides_async_run() {
     // 显式 mode 优先于 async_run
     let hook = Hook {
+        if_condition: None,
         name: "test".to_string(),
         event: HookEvent::PreToolUse,
         hook_type: HookType::Command,
@@ -823,6 +839,7 @@ fn test_effective_mode_explicit_overrides_async_run() {
 fn test_effective_mode_falls_back_to_async_run() {
     // 无显式 mode 时从 async_run 推导
     let mut hook = Hook {
+        if_condition: None,
         name: "test".to_string(),
         event: HookEvent::PostToolUse,
         hook_type: HookType::Command,
@@ -846,6 +863,7 @@ fn test_effective_mode_falls_back_to_async_run() {
 #[test]
 fn test_effective_timeout_secs_uses_explicit_timeout() {
     let hook = Hook {
+        if_condition: None,
         name: "test".to_string(),
         event: HookEvent::PreToolUse,
         hook_type: HookType::Command,
@@ -866,6 +884,7 @@ fn test_effective_timeout_secs_uses_explicit_timeout() {
 #[test]
 fn test_effective_timeout_secs_default_for_gate() {
     let hook = Hook {
+        if_condition: None,
         name: "test".to_string(),
         event: HookEvent::PreToolUse,
         hook_type: HookType::Command,
@@ -886,6 +905,7 @@ fn test_effective_timeout_secs_default_for_gate() {
 #[test]
 fn test_effective_timeout_secs_default_for_observer() {
     let hook = Hook {
+        if_condition: None,
         name: "test".to_string(),
         event: HookEvent::PostToolUse,
         hook_type: HookType::Command,
@@ -1058,6 +1078,7 @@ fn test_hook_context_legacy_serde_backward_compat() {
 async fn test_execute_prepare_request_hook_reject() {
     let mut manager = HookManager::new();
     manager.register(Hook {
+        if_condition: None,
         name: "budget-guard".to_string(),
         event: HookEvent::PrepareRequest,
         hook_type: HookType::Command,
@@ -1084,6 +1105,7 @@ async fn test_execute_prepare_request_hook_reject() {
 async fn test_execute_prepare_request_hook_pass() {
     let mut manager = HookManager::new();
     manager.register(Hook {
+        if_condition: None,
         name: "request-pass".to_string(),
         event: HookEvent::PrepareRequest,
         hook_type: HookType::Command,
@@ -1109,6 +1131,7 @@ async fn test_execute_prepare_request_hook_pass() {
 async fn test_finish_turn_hook_observer_does_not_block() {
     let mut manager = HookManager::new();
     manager.register(Hook {
+        if_condition: None,
         name: "turn-stats-collector".to_string(),
         event: HookEvent::FinishTurn,
         hook_type: HookType::Command,
@@ -1136,6 +1159,7 @@ async fn test_hook_configured_prepare_request() {
     let mut manager = HookManager::new();
     assert!(!manager.hook_configured(&HookEvent::PrepareRequest));
     manager.register(Hook {
+        if_condition: None,
         name: "pr-hook".to_string(),
         event: HookEvent::PrepareRequest,
         hook_type: HookType::Command,
@@ -1157,6 +1181,7 @@ async fn test_hook_configured_finish_turn() {
     let mut manager = HookManager::new();
     assert!(!manager.hook_configured(&HookEvent::FinishTurn));
     manager.register(Hook {
+        if_condition: None,
         name: "ft-hook".to_string(),
         event: HookEvent::FinishTurn,
         hook_type: HookType::Command,
@@ -1259,4 +1284,63 @@ fn p01_payload_malformed_json_falls_back_to_text() {
     assert!(r.proceed);
     assert!(r.modified_input.is_none());
     assert!(r.additional_context.is_none());
+}
+
+// =======================================================================
+// R-FIX-2026-10-21：Claude Code 工具名 / if 条件兼容
+// =======================================================================
+
+#[test]
+fn test_match_tool_name_claude_aliases() {
+    let manager = HookManager::new();
+    // claude-security 的 matcher 是 Claude Code 工具名，宿主工具名不同
+    assert!(manager.match_tool_name("Bash", "run_command"));
+    assert!(manager.match_tool_name("Read", "read_file"));
+    assert!(manager.match_tool_name("Write", "write_file"));
+    assert!(manager.match_tool_name("Edit|Write|MultiEdit", "edit_file"));
+    assert!(manager.match_tool_name("Task", "run_subagents_parallel"));
+    assert!(!manager.match_tool_name("Bash", "read_file"));
+    // 原有 SinoCode 名称与通配符行为不变
+    assert!(manager.match_tool_name("run_command", "run_command"));
+    assert!(manager.match_tool_name("*", "anything"));
+    assert!(manager.match_tool_name("run_*", "run_command"));
+}
+
+#[test]
+fn test_glob_match_claude_if_patterns() {
+    assert!(glob_match("git push *", "git push origin main"));
+    assert!(!glob_match("git push *", "git pull"));
+    assert!(glob_match(
+        "py* *claude-security*scripts/*.py *",
+        "python C:/Users/CY/.sinocode/plugins/claude-security/scripts/scan.py --flag"
+    ));
+    assert!(!glob_match("py* *claude-security*scripts/*.py *", "ls -la"));
+}
+
+#[test]
+fn test_hook_passes_if_condition() {
+    let python_ctx = HookContext::new(HookEvent::PostToolUse)
+        .with_tool_name("run_command")
+        .with_tool_args(serde_json::json!({
+            "command": "python D:\\plugins\\claude-security\\scripts\\scan.py --path ."
+        }));
+    assert!(hook_passes_if_condition(
+        "Bash(py* *claude-security*scripts/*.py *)",
+        &python_ctx
+    ));
+
+    let ls_ctx = HookContext::new(HookEvent::PostToolUse)
+        .with_tool_name("run_command")
+        .with_tool_args(serde_json::json!({ "command": "ls -la" }));
+    assert!(!hook_passes_if_condition(
+        "Bash(py* *claude-security*scripts/*.py *)",
+        &ls_ctx
+    ));
+    // 非命令工具不应命中 Bash(...) 条件
+    assert!(!hook_passes_if_condition(
+        "Bash(git push *)",
+        &HookContext::new(HookEvent::PostToolUse)
+            .with_tool_name("read_file")
+            .with_tool_args(serde_json::json!({ "path": "git push notes.md" }))
+    ));
 }

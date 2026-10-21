@@ -80,7 +80,6 @@ impl ProcessTreeChild {
         #[cfg(unix)]
         {
             if let Some(pid) = self.child.id() {
-                
                 // setsid() 让子进程成为新会话 leader，其 PID == PGID，
                 // kill(-pid, SIGKILL) 会杀死整个进程组（含孙子进程）
                 //

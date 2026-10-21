@@ -19,7 +19,7 @@ impl AgentLoop {
         initial_content: String,
     ) -> CoreResult<String> {
         let mut content = initial_content;
-        let max_continues = 3; 
+        let max_continues = 3;
 
         // R7-BUG-011 修复：记录循环开始前的 messages 长度作为回滚点。
         // 每次循环 push 两条临时消息（assistant + user continue），推理后立即 pop。

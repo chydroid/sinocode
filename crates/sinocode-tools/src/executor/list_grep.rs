@@ -717,3 +717,38 @@ pub fn normalize_todo_write_args(args: &serde_json::Value) -> Option<serde_json:
     }
     Some(serde_json::Value::Object(normalized))
 }
+
+/// 2026-10-21：`write_file` 缺 `content` 时按同义字段补齐。
+///
+/// # 真实会话证据
+///
+/// 同一任务里模型刚用过 `edit_file`（`old_str` / `new_str`），切到 `write_file`
+/// 时沿用了 `new_str`，被 `"content" is a required property` 直接拦下，
+/// 整个收尾轮次因此中断，用户只能再发一次「继续」。
+///
+/// # 为什么放在 schema 校验之前
+///
+/// 与 [`normalize_todo_write_args`] 同理：必须在 `execute_inner` 顶部的
+/// 归一位置调用，否则 schema 校验会先失败，本函数永远捞不到执行机会。
+///
+/// # 边界
+/// - 已含 `content` → 返回 `None`（不改写，保持幂等）；
+/// - 只接受字符串型同义字段，且要求非空，避免把结构化数据误当正文；
+/// - `file_path` 等其他参数原样保留。
+pub fn normalize_write_file_args(args: &serde_json::Value) -> Option<serde_json::Value> {
+    let obj = args.as_object()?;
+    if obj.contains_key("content") {
+        return None;
+    }
+    const CONTENT_ALIASES: [&str; 5] = ["new_str", "new_string", "text", "body", "value"];
+    let content = CONTENT_ALIASES
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+        .filter(|s| !s.is_empty())?;
+    let mut normalized = obj.clone();
+    normalized.insert(
+        "content".to_string(),
+        serde_json::Value::String(content.to_string()),
+    );
+    Some(serde_json::Value::Object(normalized))
+}

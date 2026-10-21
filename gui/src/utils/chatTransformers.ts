@@ -641,6 +641,46 @@ function isLongRunningTool(toolName: string): boolean {
 /** 长耗时工具的超时阈值：后端批级墙钟 1200s，留 300s 收尾余量。 */
 const LONG_RUNNING_TOOL_MAX_AGE_MS = 1_500_000;
 
+/** run_command 收尾余量：工具自身 timeout_ms 之外再给 60s，避免临界点误判。 */
+const RUN_COMMAND_TIMEOUT_MARGIN_MS = 60_000;
+
+/** 读取工具调用参数（tool_args 可能是 JSON 字符串或已解析对象）。 */
+function toolArgsObject(item: ToolCallDisplayItem): Record<string, unknown> | null {
+  if (typeof item.tool_args === "string") {
+    try {
+      const parsed = JSON.parse(item.tool_args);
+      return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  }
+  return item.tool_args && typeof item.tool_args === "object"
+    ? (item.tool_args as Record<string, unknown>)
+    : null;
+}
+
+/**
+ * 单次工具调用允许的最长 running 时长。
+ *
+ * - 子代理类：批级墙钟 1200s + 余量（见上）；
+ * - `run_command`：工具自己声明了 `timeout_ms` 时，后端**合法地**会一直跑到该时限
+ *   （到期后按 `timeout_to_background` 转后台，进程不终止）。此前统一按 150s 判定，
+ *   实测 `timeout_ms=600000` 的命令跑到 ~9 分钟仍在正常执行，卡片却被提前标成
+ *   「已中断」——用户看到的"中断"其实是前端误判。此处按声明时限 + 余量放宽；
+ * - 其它工具：沿用调用方给的默认阈值（MCP 默认 120s → 150s）。
+ */
+function staleMaxAgeMsOf(item: ToolCallDisplayItem, defaultMaxAgeMs: number): number {
+  if (isLongRunningTool(item.tool_name)) return LONG_RUNNING_TOOL_MAX_AGE_MS;
+  if (item.tool_name === "run_command") {
+    const args = toolArgsObject(item);
+    const declared = Number(args?.timeout_ms);
+    if (Number.isFinite(declared) && declared > 0) {
+      return Math.max(defaultMaxAgeMs, declared + RUN_COMMAND_TIMEOUT_MARGIN_MS);
+    }
+  }
+  return defaultMaxAgeMs;
+}
+
 export function markStaleRunningTools(
   items: ChatDisplayItem[],
   maxAgeMs: number
@@ -652,12 +692,8 @@ export function markStaleRunningTools(
       it.type === "tool_call" &&
       it.status === "running" &&
       it.startedAt !== undefined &&
-      now - it.startedAt > maxAgeMs
+      now - it.startedAt > staleMaxAgeMsOf(it, maxAgeMs)
     ) {
-      // v1.0.436：子代理类工具用独立阈值；未超时则保持 running，绝不误判。
-      if (isLongRunningTool(it.tool_name) && now - it.startedAt <= LONG_RUNNING_TOOL_MAX_AGE_MS) {
-        return it;
-      }
       changed = true;
       return { ...it, status: "interrupted" as const };
     }

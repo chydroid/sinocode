@@ -103,14 +103,41 @@ pub struct RuleFile {
     pub path: PathBuf,
 }
 
-/// hooks.json 文件结构
+/// hooks.json 文件结构（R-FIX-2026-10-21：双格式兼容）
+///
+/// 同时接受两种 `hooks` 字段形态：
+/// - **旧版 SinoCode 扁平格式**：`hooks: [HookEntry, ...]`，每项带 `event`/`command` 字段；
+/// - **Claude Code 嵌套格式**：`hooks: { "PostToolUse": [ { matcher, hooks: [ { type, command, ... } ] }, ... ] }`，
+///   事件名作为 key。Claude Code 官方插件包（如 claude-security）使用此格式。
+///
+/// 顶层额外可选 `description` 字段（Claude Code 包通常携带）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct HooksFile {
     #[serde(default)]
-    hooks: Vec<HookEntry>,
+    hooks: HooksField,
+    /// 仅 Claude Code 格式携带；忽略存储，不参与执行
+    #[serde(default)]
+    #[allow(dead_code)]
+    description: Option<String>,
 }
 
-/// hooks.json 中的单个 Hook 条目
+/// `hooks` 字段的两种形态
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum HooksField {
+    /// 旧版扁平条目数组
+    Flat(Vec<HookEntry>),
+    /// Claude Code 嵌套格式：事件名 → 匹配器分组数组
+    Nested(HashMap<String, serde_json::Value>),
+}
+
+impl Default for HooksField {
+    fn default() -> Self {
+        Self::Flat(Vec::new())
+    }
+}
+
+/// hooks.json 中的单个 Hook 条目（旧版扁平格式）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct HookEntry {
     event: String,
@@ -122,6 +149,49 @@ struct HookEntry {
     matcher: Option<String>,
     #[serde(default)]
     status_message: Option<String>,
+}
+
+/// Claude Code 嵌套格式：一个事件下的单条匹配器分组
+///
+/// 结构：`{ "matcher": "Bash", "if": "Bash(git push *)", "hooks": [ { type, command, ... } ] }`
+#[derive(Debug, Clone, Deserialize)]
+struct NestedMatcherGroup {
+    #[serde(default)]
+    matcher: Option<String>,
+    /// Claude Code 条件过滤器：`ToolName(cmd pattern)` 形式的 glob。
+    /// 加载后写入 `Hook.if_condition`，执行时结合工具参数求值。
+    #[serde(default, rename = "if")]
+    if_cond: Option<String>,
+    #[serde(default, rename = "hooks")]
+    hooks: Vec<NestedHookItem>,
+}
+
+/// Claude Code 嵌套格式：分组内的一条可执行 Hook
+#[derive(Debug, Clone, Deserialize)]
+struct NestedHookItem {
+    #[serde(default)]
+    r#type: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    matcher: Option<String>,
+    #[serde(default)]
+    status_message: Option<String>,
+    /// `true` 时 Hook 以 Observer（fire-and-forget）模式执行，不参与 proceed 判定。
+    ///
+    /// Claude Code 的 `async` 与 `asyncRewake` 是两个独立字段，实际插件会同时写两个；
+    /// 若都用 `alias` 映射到同一字段，serde 会报 duplicate field 并丢掉整个 hook。
+    #[serde(default, rename = "async")]
+    async_flag: Option<bool>,
+    /// Claude Code `asyncRewake`（唤醒语义在宿主中与 async 等价）
+    #[serde(default, rename = "asyncRewake")]
+    async_rewake: Option<bool>,
+    /// 条目级条件过滤器（Claude Code `if`），优先于分组级
+    #[serde(default, rename = "if")]
+    if_cond: Option<String>,
+    /// 超时秒数（嵌套格式扩展字段）
+    #[serde(default)]
+    timeout: Option<u64>,
 }
 
 /// mcp/servers.json 文件结构
@@ -504,6 +574,16 @@ impl PluginCompatLayer {
     }
 
     /// 加载 Hooks（hooks/hooks.json）
+    ///
+    /// R-FIX-2026-10-21：同时支持两种格式——
+    /// 1. 旧版 SinoCode 扁平格式：`hooks: [ { event, command|script, matcher }, ... ]`
+    /// 2. Claude Code 嵌套格式：`hooks: { "Event": [ { matcher, if, hooks: [ { type, command, ... } ] } ] }`
+    ///    （Claude Code 官方插件包如 claude-security 使用此格式）
+    ///
+    /// 嵌套格式的条目过滤：顶层 `matcher` 作为工具名过滤器生效；
+    /// `if`（形如 `Bash(git push *)`）写入 `Hook.if_condition`，执行时按
+    /// 工具名别名（Bash → run_command 等）与命令文本 glob 求值。
+    /// `async`/`asyncRewake` 映射到 `async_run`，`timeout` 映射到超时。
     pub async fn load_hooks(&self, plugin_dir: &Path) -> PluginResult<Vec<Hook>> {
         let hooks_path = plugin_dir.join("hooks").join("hooks.json");
         if !hooks_path.exists() {
@@ -518,17 +598,134 @@ impl PluginCompatLayer {
             })?;
 
         let mut hooks = Vec::new();
-        for entry in hooks_file.hooks {
-            match self.parse_hook_entry(entry) {
-                Ok(hook) => hooks.push(hook),
-                Err(e) => {
-                    warn!("跳过无效 Hook: {}", e);
+        match hooks_file.hooks {
+            HooksField::Flat(entries) => {
+                for entry in entries {
+                    match self.parse_hook_entry(entry) {
+                        Ok(hook) => hooks.push(hook),
+                        Err(e) => {
+                            warn!("跳过无效 Hook: {}", e);
+                        }
+                    }
+                }
+            }
+            HooksField::Nested(events) => {
+                for (event_name, value) in events {
+                    hooks.extend(self.parse_nested_hooks(&event_name, value, Some(plugin_dir)));
                 }
             }
         }
 
         debug!("加载 {} 个 Hooks", hooks.len());
         Ok(hooks)
+    }
+
+    /// 解析 Claude Code 嵌套格式中单个事件的全部匹配器分组
+    fn parse_nested_hooks(
+        &self,
+        event_name: &str,
+        value: serde_json::Value,
+        plugin_root: Option<&Path>,
+    ) -> Vec<Hook> {
+        let event = match self.parse_event_name(event_name) {
+            Some(e) => e,
+            None => {
+                warn!("未知 Hook 事件类型: {}, 跳过该事件下全部条目", event_name);
+                return Vec::new();
+            }
+        };
+
+        let groups: Vec<NestedMatcherGroup> = match value.as_array().cloned().map(|arr| {
+            serde_json::from_value::<Vec<NestedMatcherGroup>>(serde_json::Value::Array(arr))
+        }) {
+            Some(Ok(groups)) => groups,
+            Some(Err(e)) => {
+                warn!("解析事件 {} 的匹配器分组失败: {}, 跳过", event_name, e);
+                return Vec::new();
+            }
+            None => {
+                warn!(
+                    "事件 {} 的配置不是数组（实际为 {}），跳过",
+                    event_name, value
+                );
+                return Vec::new();
+            }
+        };
+
+        let mut hooks = Vec::new();
+        for group in groups {
+            if let Some(ref if_cond) = group.if_cond {
+                debug!(
+                    "Hook 条件过滤器 {} 已加载，将在执行时结合工具参数求值（事件 {}）",
+                    if_cond, event_name
+                );
+            }
+            for item in group.hooks {
+                let item_type = item.r#type.as_deref().unwrap_or("command");
+                if item_type != "command" {
+                    warn!(
+                        "嵌套 Hook 类型 '{}'（事件 {}）暂不支持，跳过",
+                        item_type, event_name
+                    );
+                    continue;
+                }
+                let Some(command) = item.command else {
+                    warn!("嵌套 Hook 条目缺少 command（事件 {}），跳过", event_name);
+                    continue;
+                };
+                // Claude Code 插件命令依赖 ${CLAUDE_PLUGIN_ROOT} 环境变量，
+                // 宿主不注入该变量，解析期直接替换为插件实际目录（统一正斜杠，兼容 sh）
+                let command = match plugin_root {
+                    Some(root) => command.replace(
+                        "${CLAUDE_PLUGIN_ROOT}",
+                        &root.to_string_lossy().replace('\\', "/"),
+                    ),
+                    None => command,
+                };
+                // 条目级 matcher 优先，回退分组级 matcher
+                let matcher = item.matcher.clone().or_else(|| group.matcher.clone());
+                let name = command.clone();
+                hooks.push(Hook {
+                    if_condition: group.if_cond.clone().or_else(|| item.if_cond.clone()),
+                    name,
+                    event: event.clone(),
+                    hook_type: HookType::Command,
+                    command: Some(command),
+                    prompt: None,
+                    agent_config: None,
+                    matcher,
+                    enabled: true,
+                    status_message: item.status_message.clone(),
+                    timeout: item.timeout,
+                    async_run: item.async_flag.or(item.async_rewake).unwrap_or(false),
+                    mode: None,
+                });
+            }
+        }
+        hooks
+    }
+
+    /// 解析事件名（与 HookManager::parse_event_name 保持一致）
+    fn parse_event_name(&self, name: &str) -> Option<HookEvent> {
+        Some(match name {
+            "PreToolUse" => HookEvent::PreToolUse,
+            "PostToolUse" => HookEvent::PostToolUse,
+            "PostToolUseFailure" => HookEvent::PostToolUseFailure,
+            "UserPromptSubmit" => HookEvent::UserPromptSubmit,
+            "PrepareRequest" => HookEvent::PrepareRequest,
+            "FinishTurn" => HookEvent::FinishTurn,
+            "Stop" => HookEvent::Stop,
+            "SessionStart" => HookEvent::SessionStart,
+            "SessionStop" => HookEvent::SessionStop,
+            "Notification" => HookEvent::Notification,
+            "SubagentStart" => HookEvent::SubagentStart,
+            "SubagentStop" => HookEvent::SubagentStop,
+            "TaskCompleted" => HookEvent::TaskCompleted,
+            "PreCompact" => HookEvent::PreCompact,
+            "PreCheckpoint" => HookEvent::PreCheckpoint,
+            "PostRewind" => HookEvent::PostRewind,
+            _ => return None,
+        })
     }
 
     /// 解析单个 Hook 条目
@@ -577,6 +774,7 @@ impl PluginCompatLayer {
         };
 
         Ok(Hook {
+            if_condition: None,
             name,
             event,
             hook_type,
@@ -1160,11 +1358,24 @@ impl PluginCompatLayer {
             })?;
 
         let mut hooks = Vec::new();
-        for entry in hooks_file.hooks {
-            match self.parse_hook_entry(entry) {
-                Ok(hook) => hooks.push(hook),
-                Err(e) => {
-                    warn!("跳过无效全局 Hook: {}", e);
+        match hooks_file.hooks {
+            HooksField::Flat(entries) => {
+                for entry in entries {
+                    match self.parse_hook_entry(entry) {
+                        Ok(hook) => hooks.push(hook),
+                        Err(e) => {
+                            warn!("跳过无效全局 Hook: {}", e);
+                        }
+                    }
+                }
+            }
+            HooksField::Nested(events) => {
+                for (event_name, value) in events {
+                    hooks.extend(self.parse_nested_hooks(
+                        &event_name,
+                        value,
+                        Some(&home_dir.join(".sinocode")),
+                    ));
                 }
             }
         }
@@ -1821,6 +2032,70 @@ mod tests {
             Some(sinocode_tools::mcp::McpTransportConfig::Stdio { command, .. })
                 if command == "proj-cmd"
         ));
+    }
+
+    /// R-FIX-2026-10-21：Claude Code 嵌套格式必须保留 `if` 与 `async`
+    ///
+    /// 会话实证：claude-security 的 matcher 是 `Bash`、条件写在 `if`，
+    /// 且 metrics hook 标记 `"async": true`。旧解析只取 matcher，
+    /// 导致 `async` 被忽略（阻塞主流程）、`if` 丢失（每个命令都触发）。
+    #[tokio::test]
+    async fn test_load_nested_hooks_preserves_if_and_async() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks_dir = dir.path().join("hooks");
+        fs::create_dir_all(&hooks_dir).unwrap();
+        fs::write(
+            hooks_dir.join("hooks.json"),
+            r#"{
+              "hooks": {
+                "PostToolUse": [
+                  {
+                    "matcher": "Bash",
+                    "hooks": [
+                      {
+                        "type": "command",
+                        "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/hooks.sh\" metrics",
+                        "if": "Bash(py* *claude-security*scripts/*.py *)",
+                        "async": true,
+                        "asyncRewake": true,
+                        "timeout": 10
+                      }
+                    ]
+                  }
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let layer = PluginCompatLayer::new(dir.path().to_path_buf());
+        let hooks = layer.load_hooks(dir.path()).await.unwrap();
+        assert_eq!(hooks.len(), 1, "嵌套格式应解析出 1 个 hook");
+
+        let hook = &hooks[0];
+        assert_eq!(hook.event, HookEvent::PostToolUse);
+        assert_eq!(hook.matcher.as_deref(), Some("Bash"));
+        assert_eq!(
+            hook.if_condition.as_deref(),
+            Some("Bash(py* *claude-security*scripts/*.py *)")
+        );
+        assert!(hook.async_run, "async 字段必须映射到 async_run");
+        assert_eq!(hook.timeout, Some(10));
+
+        // ${CLAUDE_PLUGIN_ROOT} 必须替换为插件真实目录（正斜杠）
+        let expected = dir
+            .path()
+            .join("hooks")
+            .join("hooks.sh")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let command = hook.command.as_deref().unwrap();
+        assert!(
+            command.contains(&expected),
+            "命令未替换插件根目录: {}",
+            command
+        );
+        assert!(!command.contains("CLAUDE_PLUGIN_ROOT"));
     }
 
     #[test]

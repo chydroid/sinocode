@@ -1190,6 +1190,7 @@ mod tests {
             ],
             hooks: vec![
                 Hook {
+                    if_condition: None,
                     name: "edit-check".to_string(),
                     event: HookEvent::PreToolUse,
                     hook_type: HookType::Command,
@@ -1204,6 +1205,7 @@ mod tests {
                     mode: None,
                 },
                 Hook {
+                    if_condition: None,
                     name: "bash-check".to_string(),
                     event: HookEvent::PreToolUse,
                     hook_type: HookType::Command,
@@ -1218,6 +1220,7 @@ mod tests {
                     mode: None,
                 },
                 Hook {
+                    if_condition: None,
                     name: "session-start".to_string(),
                     event: HookEvent::SessionStart,
                     hook_type: HookType::Command,
