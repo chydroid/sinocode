@@ -176,34 +176,36 @@ async fn test_search_files_invalid_regex() {
 ///   仅入口注入 SubagentManager 时加载——GUI 与 CLI 已接线，server/headless
 ///   手写循环无拦截层未接线，tools crate 内是"未初始化即失败"存根，注册即必败）。
 ///
-/// v1.0.440：内置工具分两层 —— 7 个核心（每轮携带 schema）+ 延迟池（按需加载）。
+/// v1.0.440：内置工具分两层 —— 核心（每轮携带 schema）+ 延迟池（按需加载）。
 ///
 /// 历史：v1.0.431 默认集 14 个（含 script）；v1.0.439 移除 check_command /
 /// list_background_commands / kill_background_command 三个后台命令管理工具 → 11 个；
 /// v1.0.440 再把 7 个低频工具移入延迟池（不占每轮输入 token），活跃核心集降为 7；
-/// v1.0.448 新增 memory_search / memory_save 延迟工具 → 延迟池 9 个。
+/// v1.0.448 新增 memory_search / memory_save 延迟工具 → 延迟池 9 个；
+/// v1.0.492 把 write_file / list_directory 也移入延迟池 → 活跃核心集 5 个、延迟池 11 个。
 ///
 /// 判定点：
-/// - 活跃核心集 = 7（count 不含延迟池）
-/// - 延迟池 = 9
+/// - 活跃核心集 = 5（count 不含延迟池）
+/// - 延迟池 = 11
 /// - 关键工具（无论活跃还是延迟）都已注册，可用 registry.get 取到
 /// - 真正删除过的工具名（grep_search / delete_file / check_command …）任何池都不在
 #[test]
 fn test_all_builtin_tools_registered() {
     let registry = ToolRegistry::default();
 
-    // 活跃核心集 7 个
+    // 活跃核心集 5 个
     assert_eq!(
         registry.count(),
-        7,
-        "活跃核心工具应为 7 个，实际 {}",
+        5,
+        "活跃核心工具应为 5 个，实际 {}",
         registry.count()
     );
-    // 延迟池 9 个（v1.0.448 加入 memory_search / memory_save 后）
+    // 延迟池 11 个（v1.0.448 加入 memory_search / memory_save，
+    // v1.0.492 加入 write_file / list_directory）
     assert_eq!(
         registry.deferred_catalog().len(),
-        9,
-        "延迟工具应为 9 个，实际 {}",
+        11,
+        "延迟工具应为 11 个，实际 {}",
         registry.deferred_catalog().len()
     );
 
@@ -310,13 +312,13 @@ fn test_session_tools_on_demand() {
         "延迟工具不应进模型可见清单"
     );
 
-    // 活跃表仍是 7 个核心工具（count 不含延迟池）
-    assert_eq!(registry.count(), 7, "活跃表应为 7 个核心工具");
+    // 活跃表仍是 5 个核心工具（count 不含延迟池）
+    assert_eq!(registry.count(), 5, "活跃表应为 5 个核心工具");
 
     // 幂等：重复调用不报错、不重复计数
     registry.register_session_tools().unwrap();
     registry.register_subagent_tools().unwrap();
-    assert_eq!(registry.count(), 7);
+    assert_eq!(registry.count(), 5);
     assert!(registry.is_deferred("list_sessions"));
 
     // 装载：延迟工具可被 take_deferred 移入活跃表
@@ -549,9 +551,17 @@ fn test_parallelizable_flags() {
     // 只读工具应标记为可并发
     assert!(registry.is_parallelizable("read_file"));
     assert!(registry.is_parallelizable("search_files"));
+    // v1.0.492 起 list_directory 移入延迟池，装载后才进活跃表
+    registry
+        .take_deferred("list_directory")
+        .expect("list_directory 应在延迟池");
     assert!(registry.is_parallelizable("list_directory"));
 
     // 写入工具应标记为不可并发
+    // v1.0.492 起 write_file 也移入延迟池，同样装载后再校验
+    registry
+        .take_deferred("write_file")
+        .expect("write_file 应在延迟池");
     assert!(!registry.is_parallelizable("write_file"));
     assert!(!registry.is_parallelizable("edit_file"));
     assert!(!registry.is_parallelizable("delete_file"));

@@ -592,8 +592,8 @@ keep2",
             "edit_file",
             &serde_json::json!({
                 "file_path": "d.rs",
-                "old_str": "remove me
-            ",
+                // 用转义写死换行，避免 rustfmt 重排把行尾缩进带进字符串
+                "old_str": "remove me\n",
                 "new_str": ""
             }),
         )
