@@ -61,7 +61,6 @@ pub const CRITICAL_THRESHOLD_RATIO: f64 = 0.95;
 
 /// 紧急压缩时单条工具结果的最大字符数
 ///
-
 /// 紧急压缩时将每条工具结果截断到 4000 字符，最大限度释放空间。
 pub const EMERGENCY_TOOL_RESULT_MAX_CHARS: usize = 4_000;
 
@@ -191,7 +190,6 @@ pub const CRITICAL_STATE_MSG_CHARS: usize = 12_000;
 /// 短输出（<2KB）：完全跳过微压缩，保留原样
 const MICROCOMPACT_SKIP_THRESHOLD: usize = 2_000;
 /// 软裁剪阈值（2KB-12KB）：保留头尾各 1536 字符，中间截断
-
 const MICROCOMPACT_SOFT_HEAD: usize = 1_536;
 const MICROCOMPACT_SOFT_TAIL: usize = 1_536;
 /// 硬截断上限（>12KB）：保留 `max/2` 头 + `max/4` 尾
@@ -257,7 +255,6 @@ fn budget_truncation_marker_room(original_len: usize, max_result_bytes: usize) -
 // =============================================================================
 /// PRUNE_PROTECTED_TOOLS：工具结果永不被 prune 的工具名
 ///
-
 /// 某些工具结果对后续交互至关重要，即使在压力最高时也不能裁剪。
 /// v1.0.388：列表只保留当前注册表中真实存在的工具（此前塞满了已删除的
 /// codegraph_* / file_index / dir_list / search_in_file 等死名，导致保护
@@ -1226,7 +1223,6 @@ impl ContextManager {
 
     /// 将 turn 层摘要合并为 session 层摘要（多层级压缩核心方法）
     ///
-
     /// 当 turn 层摘要累积到阈值时，合并为更高层的 session 摘要，
     /// 保留高层语义骨架，防止多次压缩后关键信息丢失。
     fn promote_to_session_summary(&mut self) {
@@ -2108,7 +2104,6 @@ impl ContextManager {
 
     /// 根据当前上下文使用率计算压力等级
     ///
-
     /// - ratio < 0.50 → 0（空闲，不触发任何裁剪）
     /// - ratio < 0.70 → 1（轻度）
     /// - ratio < 0.85 → 2（中度）

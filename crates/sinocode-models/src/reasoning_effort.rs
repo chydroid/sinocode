@@ -123,7 +123,6 @@ impl ReasoningEffort {
     }
 
     /// 根据提供商和模型推断可用的 effort 阶梯
-
     ///
     /// 不同 provider 支持不同的 effort 阶梯：
     /// - OpenAI/OpenRouter: 完整阶梯

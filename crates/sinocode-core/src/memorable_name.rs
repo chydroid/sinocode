@@ -93,7 +93,6 @@ pub fn memorable_name_from_session_id(session_id: &str) -> String {
 
 /// 生成可记忆名称，避免与已有名称冲突
 ///
-
 /// 如果生成的名称已存在于 `used_names` 中，递增 seed 重试。
 pub fn generate_memorable_name_avoiding(session_id: &str, used_names: &[String]) -> String {
     let base_seed = memorable_name_from_session_id(session_id);

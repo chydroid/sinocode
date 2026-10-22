@@ -60,7 +60,6 @@ pub fn redact_auth_field(key: &str, value: &str) -> String {
 
 /// 净化日志值：替换控制字符 + 脱敏 URL query + 截断。
 ///
-
 /// 1. 将 `\n`、`\r`、`\t` 替换为空格，防止日志注入（换行伪造新日志条目）
 /// 2. 调用 [`redact_url_queries`] 脱敏 URL 查询参数
 /// 3. 截断到 160 字符（字符边界安全），避免单条日志过长

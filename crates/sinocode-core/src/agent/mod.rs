@@ -3677,7 +3677,7 @@ impl std::fmt::Display for SandboxDenial {
 /// v1.0.422：把原先散落在串行 / 并行两个分支里的 `break` / `continue` 决策显式化，
 /// 使后处理方法内部不需要知道自身被哪条路径调用（它因此不含「串行 / 并行」分支）。
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-enum FinalizeOutcome {
+pub(crate) enum FinalizeOutcome {
     /// 正常完成，继续处理本层下一个工具调用。
     Continue,
     /// 执行期被权限/审批通道接管：已汇入 `pending_permission_denied`，

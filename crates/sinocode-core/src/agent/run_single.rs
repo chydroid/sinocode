@@ -771,9 +771,9 @@ impl AgentLoop {
     /// 流式推理，收集完整内容
     ///
     /// + mid-stream retry：
-    /// 流式响应中途出错时，已流式输出的 token 不丢弃，通过 retry 续传。
-    /// 最多重试 `MID_STREAM_MAX_RETRIES` 次（默认 2），避免无限循环。
-    /// 重试时追加"继续"指令让模型从断点补全，而非重发整段 prompt。
+    ///   流式响应中途出错时，已流式输出的 token 不丢弃，通过 retry 续传。
+    ///   最多重试 `MID_STREAM_MAX_RETRIES` 次（默认 2），避免无限循环。
+    ///   重试时追加"继续"指令让模型从断点补全，而非重发整段 prompt。
     pub(super) async fn infer_stream(&mut self, request: ChatRequest) -> CoreResult<InferResult> {
         const MID_STREAM_MAX_RETRIES: u32 = 2;
         let mut accumulated_content = String::new();

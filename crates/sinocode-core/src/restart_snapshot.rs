@@ -28,7 +28,6 @@ use tracing::{debug, info, warn};
 
 /// 自动恢复的最大快照年龄（小时）
 ///
-
 /// 超过 24 小时的快照视为过期，不自动恢复。
 const AUTO_RESTORE_CRASH_MAX_AGE_HOURS: i64 = 24;
 

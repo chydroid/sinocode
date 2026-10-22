@@ -117,7 +117,6 @@ pub fn prune_old_session_backups_in(sessions_dir: &Path) -> usize {
 
 /// 清理过期会话备份（带速率限制）
 ///
-
 /// 1. 检查速率限制（每小时最多执行一次）
 /// 2. 清理指定目录中超过保留期的 .bak 文件
 ///

@@ -755,7 +755,6 @@ pub(super) fn soft_trim_tool_output(content: &str) -> String {
 
 /// 硬截断工具输出：保留头一半 + 尾四分之一
 ///
-
 /// 当输出极端膨胀（>12KB）时，保留 max/2 头部 + max/4 尾部，
 /// 确保 LLM 既能看到关键开头（如错误栈起始、JSON 结构头），
 /// 也能看到结尾（如最后一个错误、返回码、汇总行）。

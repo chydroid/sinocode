@@ -457,7 +457,7 @@ mod native_crash {
             MiniDumpWriteDump(
                 GetCurrentProcess(),
                 std::process::id(),
-                file.as_raw_handle() as *mut c_void,
+                file.as_raw_handle(),
                 MINIDUMP_WITH_THREAD_INFO,
                 exception_param,
                 std::ptr::null_mut(),
@@ -488,7 +488,7 @@ mod native_crash {
         if dumps.len() <= keep {
             return;
         }
-        dumps.sort_by(|a, b| b.0.cmp(&a.0));
+        dumps.sort_by_key(|a| std::cmp::Reverse(a.0));
         for (_, path) in dumps.into_iter().skip(keep) {
             let _ = std::fs::remove_file(path);
         }

@@ -28,6 +28,9 @@ use sinocode_tools::types::ToolContext;
 use crate::dto::{QueuedMessage, SkillSearchCache};
 use crate::{feishu, plugin_catalog};
 
+/// 运行中 Agent 的实时历史镜像句柄（双重 Arc/RwLock：外层可整体替换，内层供 Agent 写回）
+pub type AgentMessagesMirror = Arc<RwLock<Option<Arc<RwLock<Vec<ModelChatMessage>>>>>>;
+
 /// 应用全局状态
 ///
 /// 持有所有核心引擎组件的引用，通过 Tauri 的 State 管理共享给 Commands。
@@ -64,7 +67,7 @@ pub struct AppState {
     /// 插话/点停止（abort），本轮已产生的工具调用与结果就永远丢失——用户下一句
     /// "继续"时模型已不知道进度。send_message 安装此镜像，abort/停止时先取快照
     /// 回填 `current_messages`；正常结束后清空，避免覆盖最终回复。
-    pub agent_messages_mirror: Arc<RwLock<Option<Arc<RwLock<Vec<ModelChatMessage>>>>>>,
+    pub agent_messages_mirror: AgentMessagesMirror,
     /// 审批决定发送端
     pub approval_tx: Arc<RwLock<Option<mpsc::Sender<ApprovalDecision>>>>,
     /// ask_user 用户输入发送端（前端提交用户回答用）
