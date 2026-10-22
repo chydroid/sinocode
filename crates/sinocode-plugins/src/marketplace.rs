@@ -1127,6 +1127,12 @@ impl MarketplaceClient {
     /// git clone → 检测根目录是否为完整插件包 →
     /// - 是：复制根目录到 `plugins/<name>/`
     /// - 否：查找 SKILL.md 所在目录复制到 `skills/<name>/`
+    ///
+    /// 支持 GitHub 页面 URL（含 `/tree/`、`/blob/` 子路径形态）：
+    /// 自动解析出可 clone 的仓库地址与子路径，子路径映射为集合仓库里要安装的技能目录。
+    /// 例如 `https://github.com/mattpocock/skills/tree/main/agents-md/agent` 会先 clone
+    /// `mattpocock/skills`，再定位 `agents-md/agent` 目录安装，等效于「用户丢一个
+    /// GitHub 链接即可安装其中某个 skill」的体验。
     pub async fn install_from_git(
         &self,
         git_url: &str,
@@ -1134,11 +1140,18 @@ impl MarketplaceClient {
         project_root: Option<&Path>,
     ) -> PluginResult<InstalledEntry> {
         info!("从 Git URL 安装: {}", git_url);
-        validate_git_url(git_url)?;
+
+        // GitHub 页面 URL 解析：分离出可 clone 的仓库地址 + 可选子路径
+        let parsed = parse_github_url(git_url);
+        let entry_name = parsed.subpath.clone().unwrap_or_default();
+        validate_git_url(&parsed.repo_url)?;
 
         let tmp = tempfile::tempdir()?;
-        let output =
-            git_clone_with_timeout(&["clone", "--depth", "1", git_url], tmp.path()).await?;
+        let output = git_clone_with_timeout(
+            &["clone", "--depth", "1", &parsed.repo_url],
+            tmp.path(),
+        )
+        .await?;
         if !output.status.success() {
             return Err(PluginError::Other(format!(
                 "git clone 失败: {}",
@@ -1146,6 +1159,55 @@ impl MarketplaceClient {
             )));
         }
 
+        // 指定了子路径：先定位到该子目录，再按「子目录本身是插件包/技能/集合仓库」递归解析
+        if !entry_name.is_empty() {
+            let sub = tmp.path().join(&entry_name);
+            if !sub.exists() {
+                return Err(PluginError::Other(format!(
+                    "仓库中不存在指定子路径: {}（可能是分支名或路径拼写有误）",
+                    entry_name
+                )));
+            }
+            // 子目录若是完整插件包 → 直接按插件包安装；否则按技能目录安装
+            let resolved = resolve_installable_dir(&sub, "")?;
+            let name = resolved
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+            if is_plugin_package(&resolved) {
+                let dest = get_plugin_install_dir(scope, &name, project_root)?;
+                if dest.exists() {
+                    return Err(PluginError::Other(format!(
+                        "目标目录已存在: {}（请先卸载）",
+                        dest.display()
+                    )));
+                }
+                copy_dir_recursive(&resolved, &dest).await?;
+                info!("Git 子路径插件包安装成功: {} → {}", name, dest.display());
+                return Ok(InstalledEntry {
+                    name,
+                    kind: InstalledKind::Plugin,
+                    path: dest,
+                });
+            }
+            let dest = get_install_dir(scope, &name, project_root)?;
+            if dest.exists() {
+                return Err(PluginError::Other(format!(
+                    "目标目录已存在: {}（请先卸载）",
+                    dest.display()
+                )));
+            }
+            copy_dir_recursive(&resolved, &dest).await?;
+            info!("Git 子路径技能安装成功: {} → {}", name, dest.display());
+            return Ok(InstalledEntry {
+                name,
+                kind: InstalledKind::Skill,
+                path: dest,
+            });
+        }
+
+        // 未指定子路径：原有逻辑——根目录是否为完整插件包
         // 优先检测：根目录是否为完整插件包
         if is_plugin_package(tmp.path()) {
             // R10-DEEP-024: load_from_dir 现在返回 PluginResult<Option<_>>
@@ -1162,7 +1224,7 @@ impl MarketplaceClient {
                 .as_ref()
                 .map(|m| m.name.clone())
                 .or_else(|| {
-                    git_url
+                    parsed.repo_url
                         .trim_end_matches('/')
                         .trim_end_matches(".git")
                         .rsplit('/')
@@ -1204,6 +1266,127 @@ impl MarketplaceClient {
         }
         copy_dir_recursive(&skill_dir, &dest).await?;
         info!("Git 技能安装成功: {} → {}", skill_name, dest.display());
+        Ok(InstalledEntry {
+            name: skill_name,
+            kind: InstalledKind::Skill,
+            path: dest,
+        })
+    }
+
+    /// 从 Git URL 安装「全部」技能（集合仓库场景）
+    ///
+    /// 对 GitHub 上的纯 skill 集合仓库（如 `mattpocock/skills`，根目录既不是
+    /// 插件包也不是单个 SKILL.md，而是 N 个子目录各含一个 SKILL.md），
+    /// 用户往往想一次性全部安装。本方法 clone 后用 `collect_skill_dirs`
+    /// 收集全部技能目录，逐个安装到 `skills/<name>/`，已存在的目录自动跳过。
+    ///
+    /// 返回实际安装成功的条目列表（已跳过的不计入）。
+    pub async fn install_all_skills_from_git(
+        &self,
+        git_url: &str,
+        scope: &str,
+        project_root: Option<&Path>,
+    ) -> PluginResult<Vec<InstalledEntry>> {
+        let parsed = parse_github_url(git_url);
+        validate_git_url(&parsed.repo_url)?;
+        info!("从 Git URL 安装全部技能: {}", git_url);
+
+        let tmp = tempfile::tempdir()?;
+        let output = git_clone_with_timeout(
+            &["clone", "--depth", "1", &parsed.repo_url],
+            tmp.path(),
+        )
+        .await?;
+        if !output.status.success() {
+            return Err(PluginError::Other(format!(
+                "git clone 失败: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+
+        // 子路径限定：只在指定子目录范围内收集技能
+        let search_root = if let Some(subpath) = &parsed.subpath {
+            let sub = tmp.path().join(subpath);
+            if !sub.exists() {
+                return Err(PluginError::Other(format!(
+                    "仓库中不存在指定子路径: {}",
+                    subpath
+                )));
+            }
+            sub
+        } else {
+            tmp.path().to_path_buf()
+        };
+
+        let all_dirs = collect_skill_dirs(&search_root, 0);
+        if all_dirs.is_empty() {
+            // 根目录本身含 SKILL.md 时 collect_skill_dirs 不会收录根目录（它只看子目录）
+            if search_root.join("SKILL.md").exists() {
+                let entries = self
+                    .install_from_git_impl_single(&search_root, git_url, scope, project_root)
+                    .await?;
+                return Ok(vec![entries]);
+            }
+            return Err(PluginError::Other(format!(
+                "仓库 {} 中未找到任何可安装的技能（无 SKILL.md）",
+                git_url
+            )));
+        }
+
+        let mut installed: Vec<InstalledEntry> = Vec::new();
+        for dir in all_dirs {
+            let name = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let dest = get_install_dir(scope, &name, project_root)?;
+            if dest.exists() {
+                tracing::info!("技能 {} 已存在，跳过", name);
+                continue;
+            }
+            copy_dir_recursive(&dir, &dest).await?;
+            installed.push(InstalledEntry {
+                name,
+                kind: InstalledKind::Skill,
+                path: dest,
+            });
+        }
+        info!("Git 集合仓库安装完成: 共 {} 个技能", installed.len());
+        Ok(installed)
+    }
+
+    /// 内部辅助：把单个技能目录安装为目标条目（供 install_all_skills_from_git
+    /// 处理"根目录本身就是一个技能"的退化场景）
+    async fn install_from_git_impl_single(
+        &self,
+        src_dir: &Path,
+        git_url: &str,
+        scope: &str,
+        project_root: Option<&Path>,
+    ) -> PluginResult<InstalledEntry> {
+        let skill_name = src_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                parse_github_url(git_url)
+                    .repo_url
+                    .trim_end_matches('/')
+                    .trim_end_matches(".git")
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("unknown")
+                    .to_string()
+            });
+        let dest = get_install_dir(scope, &skill_name, project_root)?;
+        if dest.exists() {
+            return Err(PluginError::Other(format!(
+                "目标目录已存在: {}（请先卸载）",
+                dest.display()
+            )));
+        }
+        copy_dir_recursive(src_dir, &dest).await?;
         Ok(InstalledEntry {
             name: skill_name,
             kind: InstalledKind::Skill,
@@ -1320,6 +1503,131 @@ impl MarketplaceClient {
 // =============================================================================
 // 辅助函数
 // =============================================================================
+
+/// GitHub 页面 URL 解析结果
+///
+/// 用户直接丢给 CLI/GUI 的通常是 GitHub 页面地址（如
+/// `https://github.com/mattpocock/skills` 或
+/// `https://github.com/mattpocock/skills/tree/main/agents-md/agent`），
+/// 而非裸 git URL。`git clone` 虽能接受 `https://github.com/{owner}/{repo}`
+/// 这种页面 URL，但带 `/tree/`、`/blob/` 子路径的页面 URL 无法直接 clone，
+/// 需要先解析出「仓库地址 + 子路径」，子路径再映射为集合仓库里的技能目录名。
+///
+/// 返回：
+/// - `repo_url`：`https://github.com/{owner}/{repo}`（可 clone 的仓库地址）
+/// - `subpath`：页面 URL 里指向的具体子目录/文件路径（如 `skills/my-skill`），
+///   无子路径时为 `None`。`/blob/` 指向的是文件，取其父目录作为技能目录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedGithubUrl {
+    /// 可克隆的仓库地址
+    pub repo_url: String,
+    /// 仓库内子路径（`/tree/...` 的目录部分，或 `/blob/...` 的父目录部分）
+    pub subpath: Option<String>,
+}
+
+/// 解析 GitHub 页面 URL，分离出可 clone 的仓库地址与子路径。
+///
+/// 支持形态：
+/// - `https://github.com/{owner}/{repo}` → 全仓，subpath=None
+/// - `https://github.com/{owner}/{repo}.git` → 全仓，subpath=None
+/// - `https://github.com/{owner}/{repo}/tree/{branch}/{path...}` → subpath=`{path...}`
+/// - `https://github.com/{owner}/{repo}/blob/{branch}/{path...}` → subpath=父目录
+/// - `https://github.com/{owner}/{repo}/tree/{branch}`（只到分支）→ subpath=None
+///
+/// 非 GitHub URL（如 git@ 协议、gitee）原样返回，subpath=None，由调用方按裸 git URL 处理。
+pub fn parse_github_url(url: &str) -> ParsedGithubUrl {
+    let trimmed = url.trim();
+
+    // git@github.com:owner/repo[.git][/tree/...] → 归一化为 https://github.com/owner/...
+    if let Some(rest) = trimmed
+        .strip_prefix("git@github.com:")
+        .map(|s| s.to_string())
+    {
+        return parse_github_url_normalized(&format!("https://github.com/{}", rest));
+    }
+    parse_github_url_normalized(trimmed)
+}
+
+fn parse_github_url_normalized(trimmed: &str) -> ParsedGithubUrl {
+    // 快速判定：必须形如 https://github.com/{owner}/{repo}
+    let rest = trimmed
+        .strip_prefix("https://github.com/")
+        .or_else(|| trimmed.strip_prefix("http://github.com/"));
+
+    // 非 github.com 域（gitee/gitlab/scp 语法等）：原样返回，不解析子路径
+    let rest = match rest {
+        Some(r) => r,
+        None => {
+            return ParsedGithubUrl {
+                repo_url: trimmed.to_string(),
+                subpath: None,
+            };
+        }
+    };
+
+    let segments: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+    // 不足 2 段（owner/repo）时按裸 git URL 处理
+    if segments.len() < 2 {
+        return ParsedGithubUrl {
+            repo_url: trimmed.to_string(),
+            subpath: None,
+        };
+    }
+
+    let owner = segments[0];
+    let repo = segments[1];
+    // 归一化：统一为 https 页面 URL（去 .git 后缀）
+    let repo_url = format!(
+        "https://github.com/{}/{}",
+        owner,
+        repo.trim_end_matches(".git")
+    );
+
+    // 仅 owner/repo（或 owner/repo.git）→ 全仓
+    if segments.len() == 2 {
+        return ParsedGithubUrl {
+            repo_url,
+            subpath: None,
+        };
+    }
+
+    // 第 3 段必须是 tree/blob，否则不是 GitHub 页面 URL 子路径形态，按裸 URL 处理
+    let marker = segments[2].to_ascii_lowercase();
+    if marker != "tree" && marker != "blob" {
+        return ParsedGithubUrl {
+            repo_url,
+            subpath: None,
+        };
+    }
+
+    // segments[3] 是分支名，segments[4..] 是子路径
+    let path_parts: Vec<&str> = segments.iter().skip(4).copied().collect();
+    if path_parts.is_empty() {
+        // 只到分支：`.../tree/main` → 全仓
+        return ParsedGithubUrl {
+            repo_url,
+            subpath: None,
+        };
+    }
+    let mut sub_path = path_parts.join("/");
+    if marker == "blob" {
+        // /blob/ 指向文件（SKILL.md 等），技能目录是其父目录
+        sub_path = path_parts
+            .iter()
+            .take(path_parts.len() - 1)
+            .copied()
+            .collect::<Vec<&str>>()
+            .join("/");
+    }
+    ParsedGithubUrl {
+        repo_url,
+        subpath: if sub_path.is_empty() {
+            None
+        } else {
+            Some(sub_path)
+        },
+    }
+}
 
 /// 把市场条目的源目录解析为「真正可安装的内容目录」。
 ///
@@ -1996,5 +2304,92 @@ mod tests {
         assert!(validate_plugin_name("COM10").is_ok());
         assert!(validate_plugin_name("LPT0").is_ok());
         assert!(validate_plugin_name("COMA").is_ok());
+    }
+
+    // =================================================================
+    // parse_github_url
+    // =================================================================
+
+    #[test]
+    fn test_parse_github_url_plain_repo() {
+        let p = parse_github_url("https://github.com/mattpocock/skills");
+        assert_eq!(p.repo_url, "https://github.com/mattpocock/skills");
+        assert_eq!(p.subpath, None);
+    }
+
+    #[test]
+    fn test_parse_github_url_repo_git_suffix() {
+        let p = parse_github_url("https://github.com/mattpocock/skills.git");
+        assert_eq!(p.repo_url, "https://github.com/mattpocock/skills");
+        assert_eq!(p.subpath, None);
+    }
+
+    #[test]
+    fn test_parse_github_url_tree_with_subpath() {
+        let p = parse_github_url(
+            "https://github.com/mattpocock/skills/tree/main/agents-md/agent",
+        );
+        assert_eq!(p.repo_url, "https://github.com/mattpocock/skills");
+        assert_eq!(p.subpath.as_deref(), Some("agents-md/agent"));
+    }
+
+    #[test]
+    fn test_parse_github_url_tree_branch_only() {
+        let p = parse_github_url("https://github.com/mattpocock/skills/tree/main");
+        assert_eq!(p.repo_url, "https://github.com/mattpocock/skills");
+        assert_eq!(p.subpath, None);
+    }
+
+    #[test]
+    fn test_parse_github_url_blob_takes_parent_dir() {
+        let p = parse_github_url(
+            "https://github.com/mattpocock/skills/blob/main/agents-md/agent/SKILL.md",
+        );
+        assert_eq!(p.repo_url, "https://github.com/mattpocock/skills");
+        assert_eq!(p.subpath.as_deref(), Some("agents-md/agent"));
+    }
+
+    #[test]
+    fn test_parse_github_url_top_level_skill_dir() {
+        let p =
+            parse_github_url("https://github.com/mattpocock/skills/tree/main/my-skill");
+        assert_eq!(p.repo_url, "https://github.com/mattpocock/skills");
+        assert_eq!(p.subpath.as_deref(), Some("my-skill"));
+    }
+
+    #[test]
+    fn test_parse_github_url_non_github_passthrough() {
+        // 非 github.com 域：原样返回，不解析子路径
+        let p = parse_github_url("https://gitee.com/foo/bar");
+        assert_eq!(p.repo_url, "https://gitee.com/foo/bar");
+        assert_eq!(p.subpath, None);
+    }
+
+    #[test]
+    fn test_parse_github_url_scp_syntax_normalized() {
+        // git@github.com:owner/repo.git → 归一化为 https 页面 URL
+        let p = parse_github_url("git@github.com:foo/bar.git");
+        assert_eq!(p.repo_url, "https://github.com/foo/bar");
+        assert_eq!(p.subpath, None);
+
+        // 带 tree 子路径的 scp 语法（少见但合法）
+        let p = parse_github_url("git@github.com:foo/bar.git/tree/main/x");
+        assert_eq!(p.repo_url, "https://github.com/foo/bar");
+        assert_eq!(p.subpath.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn test_parse_github_url_http_scheme() {
+        let p = parse_github_url("http://github.com/foo/bar/tree/main/x");
+        assert_eq!(p.repo_url, "https://github.com/foo/bar");
+        assert_eq!(p.subpath.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn test_parse_github_url_non_tree_marker() {
+        // 第 3 段不是 tree/blob（如 /issues、/settings）→ 按全仓处理
+        let p = parse_github_url("https://github.com/foo/bar/issues/42");
+        assert_eq!(p.repo_url, "https://github.com/foo/bar");
+        assert_eq!(p.subpath, None);
     }
 }

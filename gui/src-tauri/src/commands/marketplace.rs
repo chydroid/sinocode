@@ -290,12 +290,13 @@ pub(crate) async fn install_skill_from_marketplace(
     Ok(())
 }
 
-/// 从 Git URL 安装技能
+/// 从 Git URL 安装技能（含 GitHub 页面 URL 子路径、集合仓库全量安装支持）
 #[tauri::command]
 pub(crate) async fn install_skill_from_git(
     state: tauri::State<'_, Arc<AppState>>,
     git_url: String,
     scope: String,
+    all: Option<bool>,
 ) -> Result<String, String> {
     let project_root = get_project_root(&state).await;
     let project_path = std::path::Path::new(&project_root);
@@ -303,18 +304,37 @@ pub(crate) async fn install_skill_from_git(
     if !sinocode_plugins::MarketplaceClient::check_git_available() {
         return Err("系统未安装 git".to_string());
     }
-    let installed = client
-        .install_from_git(&git_url, &scope, Some(project_path))
-        .await
-        .map_err(|e| format!("{}", e))?;
-    reload_plugin_runtime(&state, &project_root).await?;
-    tracing::info!(
-        "{} {} 从 Git 安装完成",
-        match installed.kind {
-            sinocode_plugins::InstalledKind::Plugin => "插件包",
-            _ => "技能",
-        },
+    let installed = if all.unwrap_or(false) {
+        let entries = client
+            .install_all_skills_from_git(&git_url, &scope, Some(project_path))
+            .await
+            .map_err(|e| format!("{}", e))?;
+        if entries.is_empty() {
+            return Err("Git 仓库中未找到可安装的技能".to_string());
+        }
+        let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+        reload_plugin_runtime(&state, &project_root).await?;
+        tracing::info!(
+            "Git 集合仓库安装完成: 共 {} 个技能 ({})",
+            names.len(),
+            names.join(", ")
+        );
+        format!("共安装 {} 个技能: {}", names.len(), names.join(", "))
+    } else {
+        let installed = client
+            .install_from_git(&git_url, &scope, Some(project_path))
+            .await
+            .map_err(|e| format!("{}", e))?;
+        reload_plugin_runtime(&state, &project_root).await?;
+        tracing::info!(
+            "{} {} 从 Git 安装完成",
+            match installed.kind {
+                sinocode_plugins::InstalledKind::Plugin => "插件包",
+                _ => "技能",
+            },
+            installed.name
+        );
         installed.name
-    );
-    Ok(installed.name)
+    };
+    Ok(installed)
 }

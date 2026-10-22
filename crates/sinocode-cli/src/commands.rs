@@ -180,9 +180,10 @@ pub(crate) async fn handle_plugin(action: PluginAction, project_dir: &str) -> an
             name,
             git,
             path,
+            all,
             scope,
         } => {
-            handle_plugin_install(&client, &name, git, path, &scope, &project_root).await?;
+            handle_plugin_install(&client, &name, git, path, all, &scope, &project_root).await?;
         }
         PluginAction::Uninstall { name, scope } => {
             handle_plugin_uninstall(&name, &scope, &project_root)?;
@@ -246,6 +247,7 @@ pub(crate) async fn handle_plugin_install(
     name: &str,
     git: bool,
     path: bool,
+    all: bool,
     scope: &str,
     project_root: &std::path::Path,
 ) -> anyhow::Result<sinocode_plugins::InstalledEntry> {
@@ -254,6 +256,28 @@ pub(crate) async fn handle_plugin_install(
     let entry = if git {
         if !MarketplaceClient::check_git_available() {
             anyhow::bail!("系统未安装 git，无法从 Git URL 安装");
+        }
+        if all {
+            println!("  → 从 Git 克隆并安装全部技能: {}", name);
+            let installed = client
+                .install_all_skills_from_git(name, scope, Some(project_root))
+                .await
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
+            if installed.is_empty() {
+                anyhow::bail!("Git 仓库中未找到可安装的技能");
+            }
+            for e in &installed {
+                println!(
+                    "✓ 技能已安装: {} → {}",
+                    e.name,
+                    e.path.display()
+                );
+            }
+            let first = installed[0].clone();
+            if installed.len() > 1 {
+                println!("  （共 {} 个，本次完整安装，上方为主要条目）", installed.len());
+            }
+            return Ok(first);
         }
         println!("  → 从 Git 克隆: {}", name);
         client

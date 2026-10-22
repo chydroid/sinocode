@@ -41,7 +41,7 @@ pub use import_config::{ConfigImporter, ImportDetail, ImportResult, ImportSource
 pub use marketplace::{
     get_install_dir, get_plugin_install_dir, is_plugin_package, InstalledEntry, InstalledKind,
     MarketplaceClient, MarketplaceConfig, MarketplaceManifest, MarketplaceSkillEntry,
-    MarketplaceSource, PluginManifest,
+    MarketplaceSource, ParsedGithubUrl, PluginManifest, parse_github_url,
 };
 pub use runtime::{
     ConversationMessage, HookExecutionResult, PluginRuntime, PluginRuntimeSkillLoader,

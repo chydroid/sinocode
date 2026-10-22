@@ -57,14 +57,17 @@ pub(crate) async fn handle_plugin_slash(args: &str, session: &mut ReplSession) {
         }
         "install" | "add" => {
             if rest.is_empty() {
-                println!("用法: /plugin install <name> [--git|--path] [--scope user|project]");
+                println!("用法: /plugin install <name> [--git|--path] [--all] [--scope user|project]");
                 println!("示例: /plugin install my-skill@anthropic-official");
                 println!("      /plugin install https://github.com/owner/repo --git");
+                println!("      /plugin install https://github.com/owner/skill-repo --git --all  (集合仓库安装全部技能)");
+                println!("      /plugin install https://github.com/owner/repo/tree/main/some-skill --git  (指定子路径)");
                 println!("      /plugin install ./local/skill --path");
                 return;
             }
             let mut git = false;
             let mut path = false;
+            let mut all = false;
             let mut scope = "user".to_string();
             let mut name_parts: Vec<&str> = Vec::new();
             let mut iter = rest.into_iter();
@@ -72,6 +75,7 @@ pub(crate) async fn handle_plugin_slash(args: &str, session: &mut ReplSession) {
                 match t {
                     "--git" => git = true,
                     "--path" => path = true,
+                    "--all" => all = true,
                     "--scope" => {
                         if let Some(s) = iter.next() {
                             scope = s.to_string();
@@ -84,8 +88,13 @@ pub(crate) async fn handle_plugin_slash(args: &str, session: &mut ReplSession) {
                 println!("[错误] 缺少插件名称");
                 return;
             }
+            if all && !git {
+                println!("[错误] --all 仅对 --git 有效");
+                return;
+            }
             let name = name_parts.join(" ");
-            match handle_plugin_install(&client, &name, git, path, &scope, &project_root).await {
+            match handle_plugin_install(&client, &name, git, path, all, &scope, &project_root).await
+            {
                 Ok(entry) => {
                     println!("✓ 已安装: {} → {}", entry.name, entry.path.display());
                     // 热加载

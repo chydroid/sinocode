@@ -205,6 +205,9 @@ pub enum ConfigAction {
 #[derive(Subcommand, Debug)]
 pub enum PluginAction {
     /// 安装插件/技能（支持本地路径、git URL、市场名）
+    ///
+    /// GitHub 集合仓库（如 mattpocock/skills，含多个 SKILL.md 子目录）可加 `--all` 一次性安装全部技能；
+    /// 带子路径的页面 URL（如 `.../tree/main/xxx`）会自动定位到该子目录安装单个技能。
     Install {
         /// 要安装的名称（可以是本地路径、git URL，或 <skill>@<marketplace>）
         name: String,
@@ -214,6 +217,9 @@ pub enum PluginAction {
         /// 从本地路径安装
         #[arg(long)]
         path: bool,
+        /// 集合仓库：安装其中全部技能（仅对 git URL 有效）
+        #[arg(long)]
+        all: bool,
         /// 安装作用域：user 或 project
         #[arg(long, default_value = "user")]
         scope: String,
