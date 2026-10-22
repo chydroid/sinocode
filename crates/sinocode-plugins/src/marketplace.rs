@@ -218,6 +218,52 @@ impl<'de> Deserialize<'de> for MarketplaceManifest {
 
 /// 插件包清单（对应 .claude-plugin/plugin.json）
 ///
+/// 插件作者信息
+///
+/// Claude Code 的 `plugin.json` 中 `author` 有两种写法：
+/// - 字符串：`"author": "Matt Pocock"`
+/// - 对象：`"author": { "name": "Matt Pocock", "url": "https://www.aihero.dev" }`
+///
+/// 官方插件包（mattpocock/skills 等）用的是对象写法。若把该字段硬声明为
+/// `Option<String>`，serde 解析会整体失败 → 插件包被误判为"非插件包"，
+/// 连带安装目录名降级成仓库名（如 `plugins/skills` 而非 `plugins/mattpocock-skills`）。
+/// 这里用 untagged 枚举同时兼容两种写法。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PluginAuthor {
+    /// 纯字符串写法
+    Name(String),
+    /// 对象写法（Claude Code 官方格式）
+    Object {
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        email: Option<String>,
+    },
+}
+
+impl PluginAuthor {
+    /// 取出可展示的作者名：对象写法优先 name，其次 url / email
+    pub fn display_name(&self) -> String {
+        match self {
+            PluginAuthor::Name(s) => s.clone(),
+            PluginAuthor::Object { name, url, email } => name
+                .clone()
+                .or_else(|| url.clone())
+                .or_else(|| email.clone())
+                .unwrap_or_else(|| "unknown".to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for PluginAuthor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.display_name())
+    }
+}
+
 /// 兼容 插件包元数据格式。一个完整插件包至少包含
 /// `.claude-plugin/plugin.json`，并可携带 commands/agents/skills/hooks/.mcp.json
 /// 等多种组件目录。
@@ -225,14 +271,15 @@ impl<'de> Deserialize<'de> for MarketplaceManifest {
 pub struct PluginManifest {
     /// 插件唯一标识（小写、允许连字符）
     pub name: String,
-    /// 简短描述
+    /// 简短描述（缺省为空，避免缺少该字段时整个清单解析失败）
+    #[serde(default)]
     pub description: String,
     /// 语义化版本号
     #[serde(default = "default_version")]
     pub version: String,
-    /// 作者或组织
+    /// 作者或组织（字符串 / 对象两种写法）
     #[serde(default)]
-    pub author: Option<String>,
+    pub author: Option<PluginAuthor>,
     /// 源码仓库 URL
     #[serde(default)]
     pub repository: Option<String>,
@@ -248,6 +295,11 @@ pub struct PluginManifest {
     /// 插件依赖（插件名 → 版本约束）
     #[serde(default)]
     pub dependencies: std::collections::HashMap<String, String>,
+    /// 插件包显式声明的技能路径（相对插件根目录，如 `./skills/engineering/tdd`）
+    ///
+    /// 声明存在时以清单为准（作者可借此排除实验性技能）；缺失时按目录结构自动发现。
+    #[serde(default)]
+    pub skills: Vec<String>,
 }
 
 impl PluginManifest {
@@ -2177,7 +2229,10 @@ mod tests {
         let manifest: PluginManifest = serde_json::from_str(json).unwrap();
         assert_eq!(manifest.name, "my-plugin");
         assert_eq!(manifest.version, "2.1.0");
-        assert_eq!(manifest.author.as_deref(), Some("tester"));
+        assert_eq!(
+            manifest.author.as_ref().map(|a| a.display_name()),
+            Some("tester".to_string())
+        );
         assert_eq!(manifest.keywords.len(), 2);
         assert_eq!(manifest.dependencies.len(), 1);
     }

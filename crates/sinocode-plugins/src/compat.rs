@@ -264,6 +264,61 @@ pub fn skill_package_of(skill_path: &Path) -> Option<String> {
     Some(pkg.to_string())
 }
 
+/// 把插件清单中声明的技能相对路径解析为插件目录内的绝对路径
+///
+/// 清单里的路径形如 `./skills/engineering/tdd`。为防止恶意插件包借 `../`
+/// 越界读取插件目录外的文件，解析后校验结果仍位于插件目录内，越界一律拒绝。
+fn resolve_declared_skill_path(plugin_dir: &Path, rel: &str) -> Option<PathBuf> {
+    let rel = rel.trim();
+    // 仅剥掉一层 "./" 前缀；"../" 必须原样保留，才能被下面的越界校验拦下
+    let rel = rel.strip_prefix("./").unwrap_or(rel);
+    if rel.is_empty() {
+        return None;
+    }
+    let base = plugin_dir.canonicalize().ok()?;
+    let candidate = plugin_dir.join(rel).canonicalize().ok()?;
+    if !candidate.starts_with(&base) {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// 递归收集含 `SKILL.md` 的技能目录（最多 3 层）
+///
+/// 兼容 `skills/<技能>/SKILL.md` 与 `skills/<分类>/<技能>/SKILL.md` 两种布局。
+/// 跳过符号链接、`.git`、`node_modules`，避免越界与无意义遍历。
+async fn collect_skill_dirs_recursive(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 3 {
+        return;
+    }
+    let mut entries = match tokio::fs::read_dir(root).await {
+        Ok(e) => e,
+        Err(e) => {
+            warn!("读取 Skills 目录失败 {:?}: {}", root, e);
+            return;
+        }
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let meta = match tokio::fs::symlink_metadata(&path).await {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        if name == ".git" || name == "node_modules" {
+            continue;
+        }
+        if path.join("SKILL.md").exists() {
+            out.push(path);
+        } else {
+            Box::pin(collect_skill_dirs_recursive(&path, depth + 1, out)).await;
+        }
+    }
+}
+
 /// 插件兼容层
 pub struct PluginCompatLayer {
     /// 项目根目录
@@ -440,6 +495,16 @@ impl PluginCompatLayer {
     }
 
     /// 加载 Skills（skills/ 目录下的每个子目录是一个 Skill，包含 SKILL.md）
+    ///
+    /// 支持两种布局：
+    /// 1. **清单声明**：插件包 `.claude-plugin/plugin.json` 的 `skills` 数组显式列出
+    ///    技能路径（如 `./skills/engineering/tdd`）→ 以清单为准（作者可借此排除
+    ///    实验性技能，与 Claude Code 的行为一致）。
+    /// 2. **目录发现**：清单未声明时，递归查找 `skills/` 下含 `SKILL.md` 的目录
+    ///    （最多 3 层），兼容 `skills/<skill>/` 与 `skills/<分类>/<skill>/` 两种深度。
+    ///
+    /// 旧实现只扫描一层，`skills/<分类>/<技能>/SKILL.md` 这种官方插件包常见的
+    /// 两级嵌套会被整个漏掉（插件"安装成功"但加载到 0 个技能）。
     pub async fn load_skills(&self, plugin_dir: &Path) -> Vec<Skill> {
         let skills_dir = plugin_dir.join("skills");
         if !skills_dir.exists() {
@@ -447,26 +512,68 @@ impl PluginCompatLayer {
             return Vec::new();
         }
 
-        let mut skills = Vec::new();
-        let mut entries = match tokio::fs::read_dir(&skills_dir).await {
-            Ok(entries) => entries,
-            Err(e) => {
-                warn!("读取 Skills 目录失败: {}", e);
-                return Vec::new();
-            }
-        };
-
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let path = entry.path();
-            // 只处理子目录
-            if path.is_dir() {
+        // 优先按插件包清单声明的技能列表加载
+        let declared = self.read_declared_skill_paths(plugin_dir).await;
+        if !declared.is_empty() {
+            debug!(
+                "插件清单声明了 {} 个技能，按清单加载: {:?}",
+                declared.len(),
+                plugin_dir
+            );
+            let mut skills = Vec::new();
+            for rel in declared {
+                let Some(path) = resolve_declared_skill_path(plugin_dir, &rel) else {
+                    warn!("插件清单声明的技能路径无效或越界，已跳过: {}", rel);
+                    continue;
+                };
                 if let Some(skill) = self.load_single_skill(&path).await {
                     skills.push(skill);
                 }
             }
+            return skills;
+        }
+
+        // 回退：递归扫描 skills/ 目录
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        collect_skill_dirs_recursive(&skills_dir, 0, &mut dirs).await;
+        let mut skills = Vec::new();
+        for dir in dirs {
+            if let Some(skill) = self.load_single_skill(&dir).await {
+                skills.push(skill);
+            }
         }
 
         skills
+    }
+
+    /// 读取插件包清单 `.claude-plugin/plugin.json` 中声明的技能路径列表
+    ///
+    /// 只取 `skills` 字段，用独立的宽松结构体解析——避免因清单里其它字段格式
+    /// 不认识而导致整体解析失败、静默退化为目录扫描。
+    async fn read_declared_skill_paths(&self, plugin_dir: &Path) -> Vec<String> {
+        let manifest_path = plugin_dir.join(".claude-plugin").join("plugin.json");
+        if !manifest_path.exists() {
+            return Vec::new();
+        }
+        let content = match tokio::fs::read_to_string(&manifest_path).await {
+            Ok(c) => c,
+            Err(e) => {
+                warn!("读取插件包清单失败 {:?}: {}", manifest_path, e);
+                return Vec::new();
+            }
+        };
+        #[derive(Debug, Clone, serde::Deserialize)]
+        struct SkillsOnlyManifest {
+            #[serde(default)]
+            skills: Vec<String>,
+        }
+        match serde_json::from_str::<SkillsOnlyManifest>(&content) {
+            Ok(m) => m.skills,
+            Err(e) => {
+                warn!("解析插件包清单技能列表失败 {:?}: {}", manifest_path, e);
+                Vec::new()
+            }
+        }
     }
 
     /// 从单个 Skill 目录加载 Skill
@@ -2244,5 +2351,82 @@ mod tests {
         // plugins 下非 skills 结构
         let p4 = PathBuf::from("/x/plugins/pkg/hooks/hooks.json");
         assert!(skill_package_of(&p4).is_none());
+    }
+
+    /// 在插件包的 `skills/` 下创建一个技能目录（含 SKILL.md）
+    fn write_skill(base: &Path, rel: &str, name: &str) {
+        let skill_dir = base.join(rel);
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            format!("---\nname: {}\ndescription: 测试技能 {}\n---\n\n正文\n", name, name),
+        )
+        .unwrap();
+    }
+
+    /// 官方插件包常见布局：`skills/<分类>/<技能>/SKILL.md` 两级嵌套
+    ///
+    /// 旧实现只扫一层，这类布局会加载到 0 个技能（装得上却用不了）。
+    #[tokio::test]
+    async fn test_load_skills_two_level_nesting() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("mattpocock-skills");
+        fs::create_dir_all(pkg.join(".claude-plugin")).unwrap();
+        fs::write(
+            pkg.join(".claude-plugin").join("plugin.json"),
+            r#"{"name":"mattpocock-skills","description":"d","version":"1.3.1"}"#,
+        )
+        .unwrap();
+        write_skill(&pkg.join("skills"), "engineering/tdd", "tdd");
+        write_skill(&pkg.join("skills"), "productivity/grill-me", "grill-me");
+
+        let layer = PluginCompatLayer::new(dir.path().to_path_buf());
+        let skills = layer.load_skills(&pkg).await;
+        let mut names: Vec<String> = skills.iter().map(|s| s.metadata.name.clone()).collect();
+        names.sort();
+        assert_eq!(names, vec!["grill-me".to_string(), "tdd".to_string()]);
+    }
+
+    /// 清单显式声明 skills 时以清单为准（可排除实验性技能）
+    #[tokio::test]
+    async fn test_load_skills_manifest_declared_takes_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("pkg");
+        fs::create_dir_all(pkg.join(".claude-plugin")).unwrap();
+        fs::write(
+            pkg.join(".claude-plugin").join("plugin.json"),
+            r#"{"name":"pkg","description":"d","skills":["./skills/engineering/tdd"]}"#,
+        )
+        .unwrap();
+        write_skill(&pkg.join("skills"), "engineering/tdd", "tdd");
+        // 未在清单中声明的实验性技能不应被加载
+        write_skill(&pkg.join("skills"), "in-progress/wip", "wip");
+
+        let layer = PluginCompatLayer::new(dir.path().to_path_buf());
+        let skills = layer.load_skills(&pkg).await;
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].metadata.name, "tdd");
+    }
+
+    /// 清单声明的路径越界（`../`）必须被拒绝，防止读到插件目录之外
+    #[tokio::test]
+    async fn test_load_skills_manifest_path_traversal_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("pkg");
+        fs::create_dir_all(pkg.join(".claude-plugin")).unwrap();
+        fs::write(
+            pkg.join(".claude-plugin").join("plugin.json"),
+            r#"{"name":"pkg","description":"d","skills":["../outside/evil","/abs/evil"]}"#,
+        )
+        .unwrap();
+        write_skill(dir.path(), "outside/evil", "evil");
+
+        let layer = PluginCompatLayer::new(dir.path().to_path_buf());
+        let skills = layer.load_skills(&pkg).await;
+        assert!(
+            skills.is_empty(),
+            "越界路径必须被拒绝，实际加载了 {:?}",
+            skills.iter().map(|s| &s.metadata.name).collect::<Vec<_>>()
+        );
     }
 }

@@ -6,24 +6,18 @@ use super::*;
 
 /// 退出前暂停等待用户按键，防止双击 exe 时控制台窗口闪退
 pub(crate) fn pause_before_exit(msg: &str) {
-    use std::io::{stdin, Read};
-    // 只在标准输入是终端时暂停（管道模式下不暂停）
-    #[cfg(windows)]
-    {
-        // Windows 下始终暂停，因为双击时 stdin 是终端但用户看不到
-        println!();
-        println!("{}", msg);
-        let _ = stdin().read(&mut [0u8; 1]);
+    use std::io::{stdin, IsTerminal, Read};
+    // 仅在标准输入确实是终端时才暂停。
+    // - 双击 exe 运行时 stdin 即终端，照常暂停以免控制台闪退；
+    // - 管道/重定向/CI 场景 stdin 不是终端（或虽是管道但永不关闭），
+    //   若在此阻塞读取会让进程永久挂起，故直接返回。
+    //   （修复前 Windows 分支无条件 read，脚本化调用必挂死。）
+    if !stdin().is_terminal() {
+        return;
     }
-    #[cfg(not(windows))]
-    {
-        use std::io::IsTerminal;
-        if std::io::stdin().is_terminal() {
-            println!();
-            println!("{}", msg);
-            let _ = stdin().read(&mut [0u8; 1]);
-        }
-    }
+    println!();
+    println!("{}", msg);
+    let _ = stdin().read(&mut [0u8; 1]);
 }
 
 // 终端彩色输出（不得在管道/重定向时混入转义序列）

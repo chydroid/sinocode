@@ -1399,7 +1399,7 @@ pub(crate) async fn stop_inference(
         // chatTransformers 靠它把本轮判定为「中断」而非「正常完成」——
         // 否则 done 事件会补一个 `<summary-start>` 标记，把中断轮误判为已完成，
         // 并且已流式输出的正文会被覆盖。进度信息由 interrupt_reason + 前端横幅承担。
-        let summary = "<interrupt-start>\n⚠ 任务已被您主动中断\n</interrupt-end>".to_string();
+        let summary = "<interrupt-start>\n用户已主动终止\n</interrupt-end>".to_string();
 
         // 追加到事件流，确保会话持久化后重载仍能看到中断总结
         state

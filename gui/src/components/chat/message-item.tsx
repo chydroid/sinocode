@@ -194,12 +194,9 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
               <MarkdownContent content={stripSummaryMarkers(stripTaskStepMarkers(summaryParts.leadIn))} />
             )}
             <SummaryDivider />
-            {/* 根据是否为中断总结显示不同的标题 */}
-            {isInterrupt ? (
-              <div className="text-lg font-semibold text-warning mb-2">
-                ⚠️ {t("chat.summary.interrupt")}
-              </div>
-            ) : (
+            {/* 正常完成总结显示「任务完成」标题；中断总结不显示标题，
+                只渲染 body 一行「用户已主动终止」，避免多余输出 */}
+            {!isInterrupt && (
               <div className="text-lg font-semibold text-accent mb-2">
                 ✅ {t("chat.summary.done")}
               </div>
