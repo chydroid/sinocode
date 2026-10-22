@@ -91,6 +91,13 @@ impl ProviderType {
 // 模型提供商配置
 // =============================================================================
 
+/// [ProviderConfig::retry_on_rate_limit] 的 serde 默认值。
+///
+/// 缺字段时沿用历史行为（命中 429 先用同一把凭据退避重试）。
+fn default_retry_on_rate_limit() -> bool {
+    true
+}
+
 /// 模型提供商配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
@@ -140,6 +147,15 @@ pub struct ProviderConfig {
     /// 关闭时本字段不参与流式请求体构建。
     #[serde(default)]
     pub send_stream_options: bool,
+
+    /// 命中 429（配额耗尽 / 速率限制）时，是否先用**同一把凭据**退避重试。
+    ///
+    /// 默认 true —— 单凭据场景下瞬时限速确实可能自愈，退避重试是对的。
+    /// 但一个提供商配了多把 API Key 时（见 [crate::provider::MultiKeyProvider]），
+    /// 额度耗尽型 429 用同一把 key 重试必然再失败，还要吃掉最长 3×60s 的
+    /// Retry-After 等待；此时置 false 让它立即上抛，才能把时间让给换下一把 key。
+    #[serde(default = "default_retry_on_rate_limit")]
+    pub retry_on_rate_limit: bool,
 }
 
 impl ProviderConfig {
@@ -161,6 +177,7 @@ impl ProviderConfig {
             supports_extended_thinking: false,
             extra: HashMap::new(),
             send_stream_options: false,
+            retry_on_rate_limit: true,
         }
     }
 
@@ -182,6 +199,7 @@ impl ProviderConfig {
             supports_extended_thinking: true,
             extra: HashMap::new(),
             send_stream_options: false,
+            retry_on_rate_limit: true,
         }
     }
 
@@ -210,6 +228,7 @@ impl ProviderConfig {
             supports_extended_thinking: true,
             extra: HashMap::new(),
             send_stream_options: false,
+            retry_on_rate_limit: true,
         }
     }
 
@@ -236,6 +255,7 @@ impl ProviderConfig {
             supports_extended_thinking: false,
             extra: HashMap::new(),
             send_stream_options: false,
+            retry_on_rate_limit: true,
         }
     }
 
@@ -259,6 +279,7 @@ impl ProviderConfig {
             supports_extended_thinking: false,
             extra: HashMap::new(),
             send_stream_options: false,
+            retry_on_rate_limit: true,
         }
     }
 
@@ -282,6 +303,7 @@ impl ProviderConfig {
             supports_extended_thinking: false,
             extra: HashMap::new(),
             send_stream_options: false,
+            retry_on_rate_limit: true,
         }
     }
 
@@ -305,6 +327,7 @@ impl ProviderConfig {
             supports_extended_thinking: false,
             extra: HashMap::new(),
             send_stream_options: false,
+            retry_on_rate_limit: true,
         }
     }
 
@@ -333,6 +356,7 @@ impl ProviderConfig {
             supports_extended_thinking: false,
             extra: HashMap::new(),
             send_stream_options: false,
+            retry_on_rate_limit: true,
         }
     }
 
@@ -356,6 +380,7 @@ impl ProviderConfig {
             supports_extended_thinking: false,
             extra: HashMap::new(),
             send_stream_options: false,
+            retry_on_rate_limit: true,
         }
     }
 
@@ -379,6 +404,7 @@ impl ProviderConfig {
             supports_extended_thinking: false,
             extra: HashMap::new(),
             send_stream_options: false,
+            retry_on_rate_limit: true,
         }
     }
 
@@ -400,6 +426,7 @@ impl ProviderConfig {
             supports_extended_thinking: false,
             extra: HashMap::new(),
             send_stream_options: false,
+            retry_on_rate_limit: true,
         }
     }
 
@@ -421,6 +448,7 @@ impl ProviderConfig {
             supports_extended_thinking: false,
             extra: HashMap::new(),
             send_stream_options: false,
+            retry_on_rate_limit: true,
         }
     }
 
@@ -442,6 +470,7 @@ impl ProviderConfig {
             supports_extended_thinking: false,
             extra: HashMap::new(),
             send_stream_options: false,
+            retry_on_rate_limit: true,
         }
     }
 
@@ -463,6 +492,7 @@ impl ProviderConfig {
             supports_extended_thinking: false,
             extra: HashMap::new(),
             send_stream_options: false,
+            retry_on_rate_limit: true,
         }
     }
 
@@ -484,6 +514,7 @@ impl ProviderConfig {
             supports_extended_thinking: false,
             extra: HashMap::new(),
             send_stream_options: false,
+            retry_on_rate_limit: true,
         }
     }
 
@@ -505,6 +536,7 @@ impl ProviderConfig {
             supports_extended_thinking: false,
             extra: HashMap::new(),
             send_stream_options: false,
+            retry_on_rate_limit: true,
         }
     }
 
@@ -526,6 +558,7 @@ impl ProviderConfig {
             supports_extended_thinking: false,
             extra: HashMap::new(),
             send_stream_options: false,
+            retry_on_rate_limit: true,
         }
     }
 
@@ -547,6 +580,7 @@ impl ProviderConfig {
             supports_extended_thinking: false,
             extra: HashMap::new(),
             send_stream_options: false,
+            retry_on_rate_limit: true,
         }
     }
 
@@ -567,6 +601,7 @@ impl ProviderConfig {
             supports_extended_thinking: false,
             extra: HashMap::new(),
             send_stream_options: false,
+            retry_on_rate_limit: true,
         }
     }
 
@@ -591,6 +626,7 @@ impl ProviderConfig {
             supports_extended_thinking: true,
             extra: HashMap::new(),
             send_stream_options: false,
+            retry_on_rate_limit: true,
         }
     }
 
@@ -616,6 +652,7 @@ impl ProviderConfig {
             supports_extended_thinking: false,
             extra: HashMap::new(),
             send_stream_options: false,
+            retry_on_rate_limit: true,
         }
     }
 }

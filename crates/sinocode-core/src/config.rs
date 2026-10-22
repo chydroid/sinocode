@@ -11,8 +11,8 @@
 use crate::agent::AgentLoopConfig;
 use serde::{Deserialize, Serialize};
 use sinocode_models::provider::{
-    AnthropicProvider, DeepSeekProvider, ModelProvider, OpenAiProvider, ProviderConfig,
-    QwenProvider, WenxinProvider, ZhipuProvider,
+    AnthropicProvider, DeepSeekProvider, ModelProvider, MultiKeyProvider, OpenAiProvider,
+    ProviderConfig, QwenProvider, WenxinProvider, ZhipuProvider,
 };
 use sinocode_models::router::{ModelRouter, RouterConfig};
 use sinocode_tools::types::CustomToolConfig;
@@ -65,6 +65,78 @@ const PROVIDER_ENV_KEYS: &[(&str, &str)] = &[
 // 配置结构定义
 // =============================================================================
 
+/// `[api_keys]` 中一个提供商对应的凭据：**一把**（历史形态）或**按优先级排序的多把**。
+///
+/// # 为什么要做成 untagged 枚举
+///
+/// 一个提供商可以配多把 API Key（运行期由
+/// [sinocode_models::MultiKeyProvider] 在 429/配额出错时无缝轮换），但落盘格式
+/// 必须做到**读旧写旧**：
+/// - 旧配置 `openai = "sk-..."` 原样解析成 [ApiKeyValues::Single]，不需要迁移脚本；
+/// - 只有一把时仍序列化成字符串，不会因为升级就把所有人的 config.toml 改写成数组；
+/// - 要配多把时写成数组 `openai = ["sk-a", "sk-b"]`，数组顺序就是优先级。
+///
+/// 密文仍然只集中在 `[api_keys]` 这一张表里 —— `[[general.providers]]` 条目只存
+/// 环境变量名，避免「两份 key 且可能不一致」的老问题换个地方复现。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum ApiKeyValues {
+    /// 一把 key（历史形态，也是单 key 时的落盘形态）
+    Single(String),
+    /// 多把 key，顺序即优先级（第一把先被使用）
+    Many(Vec<String>),
+}
+
+impl Default for ApiKeyValues {
+    fn default() -> Self {
+        ApiKeyValues::Many(Vec::new())
+    }
+}
+
+impl ApiKeyValues {
+    /// 全部非空 key（保序、去首尾空白、去重）
+    pub fn keys(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let iter: Box<dyn Iterator<Item = &String>> = match self {
+            ApiKeyValues::Single(s) => Box::new(std::iter::once(s)),
+            ApiKeyValues::Many(v) => Box::new(v.iter()),
+        };
+        for raw in iter {
+            let key = raw.trim();
+            if key.is_empty() || out.iter().any(|k| k == key) {
+                continue;
+            }
+            out.push(key.to_string());
+        }
+        out
+    }
+
+    /// 第一把非空 key —— 兼容「一个提供商一把 key」的历史读法
+    pub fn first(&self) -> Option<&str> {
+        match self {
+            ApiKeyValues::Single(s) => {
+                if s.trim().is_empty() {
+                    None
+                } else {
+                    Some(s.trim())
+                }
+            }
+            ApiKeyValues::Many(v) => v.iter().map(|s| s.trim()).find(|s| !s.is_empty()),
+        }
+    }
+
+    /// 由 key 列表构造落盘值：空列表 → `None`（调用方据此删除该键），
+    /// 一把 → [ApiKeyValues::Single]（保持旧格式），多把 → [ApiKeyValues::Many]
+    pub fn from_keys(keys: &[String]) -> Option<ApiKeyValues> {
+        let cleaned = ApiKeyValues::Many(keys.to_vec()).keys();
+        match cleaned.len() {
+            0 => None,
+            1 => Some(ApiKeyValues::Single(cleaned.into_iter().next().unwrap())),
+            _ => Some(ApiKeyValues::Many(cleaned)),
+        }
+    }
+}
+
 /// SinoCode 全局配置
 ///
 /// 支持从 TOML 文件加载和序列化，同时支持环境变量覆盖。
@@ -75,9 +147,9 @@ pub struct SinoCodeConfig {
     #[serde(default)]
     pub general: GeneralConfig,
 
-    /// API Keys（提供商名称 → Key）
+    /// API Keys（提供商名称 → 一把或多把 Key）
     #[serde(default)]
-    pub api_keys: HashMap<String, String>,
+    pub api_keys: HashMap<String, ApiKeyValues>,
 
     /// Agent Loop 配置
     #[serde(default)]
@@ -258,6 +330,17 @@ pub struct ProviderEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
 
+    /// 额外的 API Key 环境变量名，按优先级排列（如 `["KEY_B", "KEY_C"]`）。
+    ///
+    /// 与 [ProviderEntry::api_key_env] 合起来构成这个提供商的**环境变量 key 池**：
+    /// `api_key_env` 永远是第一把，本字段是追加的后续把。某一把返回 429/配额错误时，
+    /// 运行期由 [sinocode_models::MultiKeyProvider] 无缝切到下一把。
+    ///
+    /// 明文多 key 走 `[api_keys]`（见 [ApiKeyValues::Many]），不写在这里 ——
+    /// 条目里只放环境变量名，密文集中在一张表，与历史设计一致。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_key_envs: Vec<String>,
+
     /// 自定义 API 基础 URL
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
@@ -288,6 +371,96 @@ pub struct ProviderEntry {
     /// 未配置时不发送任何额外字段（保持各网关兼容性）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_routing_key: Option<String>,
+}
+
+impl ProviderEntry {
+    /// 这个条目声明的环境变量名，按优先级排列且去重。
+    ///
+    /// [ProviderEntry::api_key_env] 永远排第一位 —— 它是历史唯一的那把，
+    /// [ProviderEntry::api_key_envs] 是追加的后续把。同一进程里 Windows 环境变量
+    /// 名大小写不敏感，故按大写形式去重，避免同一个变量被算成两把 key。
+    pub fn env_var_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        if let Some(name) = self
+            .api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            names.push(name.to_string());
+        }
+        for name in &self.api_key_envs {
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            if !names
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
+            {
+                names.push(name.to_string());
+            }
+        }
+        names
+    }
+}
+
+/// 该 provider 类型是否支持「一个提供商多把 API Key」的轮换池。
+///
+/// 一期只覆盖**凭据是单个字符串**的形态：OpenAI 兼容全家桶与 Anthropic。
+///
+/// 文心一言和 Bedrock 的凭据是 **key+secret 成对**，把同一个 secret 配给不同的 key
+/// 是错的（文心还会用 key+secret 换 OAuth token，而 token 缓存一个提供商只有一个
+/// 槽位），因此这两类明确不进池，仍按单 key 构造。Gemini 的 key 走 URL query，
+/// 一期也未纳入。
+///
+/// ollama / lmstudio 是本地服务，压根没有凭据：给它们建池不但没有意义，还会让
+/// 包装器按 `create_provider` 的映射重建出 `OllamaProvider`（而本函数对 ollama
+/// 手工构造的是 `OpenAiProvider`），造成行为漂移。
+pub fn provider_type_supports_key_pool(provider_type: &str) -> bool {
+    !matches!(
+        provider_type,
+        "wenxin" | "bedrock" | "gemini" | "ollama" | "lmstudio"
+    )
+}
+
+/// 解析出的凭据 ≥2 把时，把刚构造好的单 key provider 升级为轮换池；否则原样返回。
+///
+/// 为什么要公开给 GUI：GUI 的 `rebuild_router` 没有走 [create_provider_from_entry]
+/// （它自己收集条目、自己建 ProviderConfig），只在一条路径上包装等于 GUI 里
+/// 配的多把 key 根本不生效 —— 这类「同一份配置两条构造路径行为不同」正是
+/// v1.0.442 那轮修复反复踩过的坑。
+///
+/// 池构造失败时退回单 key provider：「只有第一把 key 能用」远好过
+/// 「这个提供商整个没了」。
+pub fn with_key_pool(
+    name: &str,
+    provider_type: &str,
+    single: Arc<dyn ModelProvider>,
+    keys: &[String],
+) -> Arc<dyn ModelProvider> {
+    if keys.len() < 2 || !provider_type_supports_key_pool(provider_type) {
+        return single;
+    }
+    match MultiKeyProvider::new(name, single.config().clone(), keys) {
+        Ok(pooled) => {
+            info!(
+                "提供商 {} 启用了 {} 把 API Key 的轮换池（429/配额错误时自动切换）",
+                name,
+                pooled.key_count()
+            );
+            Arc::new(pooled)
+        }
+        Err(e) => {
+            warn!(
+                "提供商 {} 的多 API Key 轮换池构造失败（{} 把 key）: {} —— 退回只用第一把",
+                name,
+                keys.len(),
+                e
+            );
+            single
+        }
+    }
 }
 
 impl Default for GeneralConfig {
@@ -860,43 +1033,75 @@ impl SinoCodeConfig {
         None
     }
 
-    /// 获取指定提供商的 API Key（安全解析）
+    /// 获取指定提供商的 API Key（安全解析，取池里第一把）
     ///
-    /// 查找优先级：
-    /// 1. 环境变量（如 OPENAI_API_KEY, ANTHROPIC_API_KEY 等）——最安全
-    /// 2. 配置文件中的 api_keys 字段——不推荐，有泄露风险
+    /// 优先级见 [Self::get_api_keys]。需要整个 key 池（多把 key 轮换）时用它，
+    /// 只要一把的调用方保持这个签名不变。
     pub fn get_api_key(&self, provider: &str) -> Option<String> {
-        let provider_lower = provider.to_lowercase();
+        self.get_api_keys(provider).into_iter().next()
+    }
 
-        // 0. 用户在提供商配置中显式指定的环境变量名（ProviderEntry.api_key_env）——意图最明确，
-        //    优先级最高。v1.0.324 修复：此前该字段保存后运行时完全未被读取，导致
-        //    「用环境变量配置的提供商」重建路由器时拿不到 key（测试连接同样失败）。
-        if let Some(entry) = self
+    /// 获取指定提供商**全部**可用的 API Key（按优先级排序）
+    ///
+    /// 查找优先级（与历史单 key 行为逐条一致，只是最后一步从「一把」变成「一池」）：
+    /// 1. 提供商条目里显式声明的环境变量名（`api_key_env` 打头 + `api_key_envs` 追加）
+    ///    ——意图最明确，优先级最高。v1.0.324 修复：此前该字段保存后运行时完全未被
+    ///    读取，导致「用环境变量配置的提供商」重建路由器时拿不到 key。
+    /// 2. 提供商类型对应的隐式环境变量（`OPENAI_API_KEY` / `{PROVIDER}_API_KEY`）
+    /// 3. 配置文件 `[api_keys]` 里的明文池——不推荐，有泄露风险
+    ///
+    /// 只要有任何一把来自环境变量，就只用环境变量这一路：把 env 与明文混在一个池里
+    /// 会重现「两份 key 且可能不一致」的老问题，`upsert_provider` 也是按这个前提
+    /// 在设置 env 名时清除同名的明文。
+    ///
+    /// 返回空 = 该提供商没配到任何可用凭据。
+    pub fn get_api_keys(&self, provider: &str) -> Vec<String> {
+        let provider_lower = provider.to_lowercase();
+        let entry = self
             .general
             .providers
             .iter()
-            .find(|p| p.name.eq_ignore_ascii_case(&provider_lower))
-        {
-            if let Some(env_name) = entry
-                .api_key_env
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                // v1.0.325：env_var_current 含注册表兜底，刚配置的变量无需重启即可读到
-                if let Some(key) = Self::env_var_current(env_name) {
-                    debug!("从配置的环境变量 {} 获取 {} 的 API Key", env_name, provider);
-                    return Some(key.trim().to_string());
-                }
+            .find(|p| p.name.eq_ignore_ascii_case(&provider_lower));
+        self.api_keys_for(provider, entry)
+    }
+
+    /// 与 [Self::get_api_keys] 同一套优先级，但环境变量名取自**给出的条目**
+    ///
+    /// 为什么要单独开这个口子：`create_provider_from_entry` 也会被喂一个还没落盘的
+    /// 草稿条目（GUI 的「测试连接」在保存之前就构造 provider）。只按名字查表的版本
+    /// 读不到草稿自己声明的 `api_key_env`，表现为「界面上明明配了密钥来源，却说未配置
+    /// 密钥」——这是 v1.0.442 那轮「GUI 与 CLI 两条路径不一致」修复的同类问题。
+    ///
+    /// 条目还没登记时，隐式环境变量与明文仍按 `provider` 名字查，与历史行为一致。
+    pub fn api_keys_for(&self, provider: &str, entry: Option<&ProviderEntry>) -> Vec<String> {
+        let provider_lower = provider.to_lowercase();
+
+        // 1. 条目里显式声明的环境变量名
+        //    v1.0.325：env_var_current 含注册表兜底，刚 setx 的变量无需重启即可读到
+        if let Some(entry) = entry {
+            let keys: Vec<String> = entry
+                .env_var_names()
+                .iter()
+                .filter_map(|env_name| Self::env_var_current(env_name))
+                .map(|key| key.trim().to_string())
+                .filter(|key| !key.is_empty())
+                .collect();
+            if !keys.is_empty() {
+                debug!(
+                    "从配置的环境变量为 {} 取到 {} 把 API Key",
+                    provider,
+                    keys.len()
+                );
+                return keys;
             }
         }
 
-        // 1. 从环境变量查找（优先，最安全）
+        // 2. 从环境变量查找（优先，最安全）
         for (name, env_key) in PROVIDER_ENV_KEYS {
             if *name == provider_lower {
                 if let Some(key) = Self::env_var_current(env_key) {
                     debug!("从环境变量 {} 获取 {} 的 API Key", env_key, provider);
-                    return Some(key);
+                    return vec![key];
                 }
             }
         }
@@ -905,21 +1110,30 @@ impl SinoCodeConfig {
         let env_key = format!("{}_API_KEY", provider_lower.to_uppercase());
         if let Some(key) = Self::env_var_current(&env_key) {
             debug!("从环境变量 {} 获取 {} 的 API Key", env_key, provider);
-            return Some(key);
+            return vec![key];
         }
 
-        // 2. 从配置文件查找（不推荐，有泄露风险）——仅为启动时打 debug，避免每启动刷屏
-        if let Some(key) = self.api_keys.get(&provider_lower) {
-            if !key.is_empty() {
-                debug!(
-                    "从配置文件获取 {} 的 API Key（建议改用环境变量，更安全）",
-                    provider
-                );
-                return Some(key.clone());
-            }
+        // 3. 从配置文件查找（不推荐，有泄露风险）——仅为启动时打 debug，避免每启动刷屏
+        let keys = self.plaintext_api_keys(provider);
+        if !keys.is_empty() {
+            debug!(
+                "从配置文件获取 {} 的 {} 把 API Key（建议改用环境变量，更安全）",
+                provider,
+                keys.len()
+            );
         }
+        keys
+    }
 
-        None
+    /// 读 `[api_keys]` 里这个提供商的明文 key 池（先查小写键，再查原始大小写）
+    ///
+    /// v1.0.375 起键名统一小写，但历史数据可能仍是原始大小写，两种都试。
+    pub fn plaintext_api_keys(&self, provider: &str) -> Vec<String> {
+        let slot = self
+            .api_keys
+            .get(&provider.to_lowercase())
+            .or_else(|| self.api_keys.get(provider));
+        slot.map(|v| v.keys()).unwrap_or_default()
     }
 
     /// 应用环境变量覆盖
@@ -1098,6 +1312,9 @@ provider_type = "openai"
 model = "custom-model-name"
 # API Key 环境变量名（推荐使用环境变量而非明文存储）
 api_key_env = "OPENAI_API_KEY"
+# 追加的 API Key 环境变量名（可多把，顺序 = 优先级；第一把永远是上面的 api_key_env）
+# 某一把返回 429/配额耗尽时自动切到下一把，全部来回两轮都失败才降级到其它提供商
+# api_key_envs = ["OPENAI_API_KEY_B", "OPENAI_API_KEY_C"]
 
 # [[general.providers]]
 # name = "anthropic"
@@ -1178,6 +1395,11 @@ port = 9876
 # openai = "sk-..."
 # anthropic = "sk-ant-..."
 # deepseek = "sk-..."
+#
+# 同一个提供商可以配多把 Key（数组顺序 = 使用优先级）：
+# 平时只用第一把，它返回 429/配额耗尽时自动无缝切到下一把，
+# 全部 key 来回两轮都失败才降级到其它提供商。
+# openai = ["sk-第一把", "sk-第二把"]
 "#;
 
         // 确保目录存在
@@ -1287,7 +1509,12 @@ port = 9876
                         .ok_or_else(|| "文心 API Key 未配置。请设置 WENXIN_API_KEY 环境变量或在配置文件中添加。".to_string())?;
                     let secret_key = std::env::var("WENXIN_SECRET_KEY")
                         .ok()
-                        .or_else(|| self.api_keys.get("wenxin_secret").cloned())
+                        .or_else(|| {
+                            self.api_keys
+                                .get("wenxin_secret")
+                                .and_then(|values| values.first())
+                                .map(|key| key.to_string())
+                        })
                         .ok_or_else(|| {
                             "文心 Secret Key 未配置。请设置 WENXIN_SECRET_KEY 环境变量。"
                                 .to_string()
@@ -1421,19 +1648,14 @@ pub fn create_provider_from_entry(
     config: &SinoCodeConfig,
     entry: &ProviderEntry,
 ) -> Result<Arc<dyn ModelProvider>, String> {
-    // 获取 API Key：优先从 api_key_env 环境变量获取，然后从配置的 api_keys 获取
+    // 凭据解析：一次拿到整个 key 池，而不是只取第一把。
     //
-    // v1.0.442：原先这里用 `std::env::var`，而下面 get_api_key 内部用的是
+    // v1.0.325：原先这里用 `std::env::var`，而下面 get_api_key 内部用的是
     // `env_var_current`（带 Windows 注册表兜底）。两处不一致的后果是：
     // 用户在 Windows 上刚 `setx OPENAI_API_KEY sk-xxx`，新开的终端能读到，
     // 但**当前已运行的进程**读不到 → provider 建不起来或用空 key 发请求。
-    // 统一走 env_var_current，让两条路径行为一致。
-    let api_key = entry
-        .api_key_env
-        .as_ref()
-        .and_then(|env_var| SinoCodeConfig::env_var_current(env_var))
-        .filter(|k| !k.is_empty())
-        .or_else(|| config.get_api_key(&entry.name));
+    // 现在整个解析只走 get_api_keys 一条路，两处不可能再漂移。
+    let keys = config.api_keys_for(&entry.name, Some(entry));
 
     // 获取 Secret Key（文心一言需要）
     let secret_key = entry
@@ -1444,12 +1666,16 @@ pub fn create_provider_from_entry(
             config
                 .api_keys
                 .get(&format!("{}_secret", entry.name))
-                .cloned()
+                .and_then(|values| values.first())
+                .map(|key| key.to_string())
         });
 
     let provider: Arc<dyn ModelProvider> = match entry.provider_type.as_str() {
         "openai" => {
-            let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
+            let key = keys
+                .first()
+                .cloned()
+                .ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
             let mut provider_config =
                 provider_config_with_cache(ProviderConfig::openai(&key), entry);
             provider_config.available_models = entry.available_models.clone();
@@ -1464,7 +1690,10 @@ pub fn create_provider_from_entry(
             )
         }
         "anthropic" => {
-            let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
+            let key = keys
+                .first()
+                .cloned()
+                .ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
             let mut provider_config =
                 provider_config_with_cache(ProviderConfig::anthropic(&key), entry);
             provider_config.available_models = entry.available_models.clone();
@@ -1478,7 +1707,10 @@ pub fn create_provider_from_entry(
             )
         }
         "deepseek" => {
-            let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
+            let key = keys
+                .first()
+                .cloned()
+                .ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
             let mut provider_config =
                 provider_config_with_cache(ProviderConfig::deepseek(&key), entry);
             provider_config.available_models = entry.available_models.clone();
@@ -1492,7 +1724,10 @@ pub fn create_provider_from_entry(
             )
         }
         "qwen" => {
-            let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
+            let key = keys
+                .first()
+                .cloned()
+                .ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
             let mut provider_config = provider_config_with_cache(ProviderConfig::qwen(&key), entry);
             provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
@@ -1505,7 +1740,10 @@ pub fn create_provider_from_entry(
             )
         }
         "zhipu" => {
-            let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
+            let key = keys
+                .first()
+                .cloned()
+                .ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
             let mut provider_config =
                 provider_config_with_cache(ProviderConfig::zhipu(&key), entry);
             provider_config.available_models = entry.available_models.clone();
@@ -1519,7 +1757,10 @@ pub fn create_provider_from_entry(
             )
         }
         "wenxin" => {
-            let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
+            let key = keys
+                .first()
+                .cloned()
+                .ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
             let sk =
                 secret_key.ok_or_else(|| format!("提供商 {} 的 Secret Key 未配置", entry.name))?;
             let mut provider_config =
@@ -1558,7 +1799,7 @@ pub fn create_provider_from_entry(
         "mistral" | "together" | "fireworks" | "cohere" | "moonshot" | "minimax" | "baichuan"
         | "stepfun" | "vllm" => {
             // 新增提供商：使用对应构造函数 + OpenAI 兼容接口
-            let key = api_key.unwrap_or_default();
+            let key = keys.first().cloned().unwrap_or_default();
             // 内层 match 的所有分支已被外层 match 的 or 模式覆盖，
             // 但仍返回错误以防未来新增 provider_type 时遗漏同步内层 match
             let mut provider_config = match entry.provider_type.as_str() {
@@ -1589,7 +1830,7 @@ pub fn create_provider_from_entry(
         }
         _ => {
             // 其他类型默认使用 OpenAI 兼容接口
-            let key = api_key.unwrap_or_default();
+            let key = keys.first().cloned().unwrap_or_default();
             let mut provider_config =
                 provider_config_with_cache(ProviderConfig::openai(&key), entry);
             provider_config.available_models = entry.available_models.clone();
@@ -1605,7 +1846,14 @@ pub fn create_provider_from_entry(
         }
     };
 
-    Ok(provider)
+    // 多把 key → 包一层轮换池（判定与构造都在 with_key_pool 里，GUI 的
+    // rebuild_router 走同一个函数，两条构造路径不会漂移）。
+    Ok(with_key_pool(
+        &entry.name,
+        &entry.provider_type,
+        provider,
+        &keys,
+    ))
 }
 
 // =============================================================================
@@ -1773,9 +2021,10 @@ mod tests {
         let mut config = SinoCodeConfig::default();
         config.general.default_provider = "anthropic".to_string();
         config.general.default_model = "claude-4-sonnet".to_string();
-        config
-            .api_keys
-            .insert("openai".to_string(), "sk-test-key".to_string());
+        config.api_keys.insert(
+            "openai".to_string(),
+            ApiKeyValues::Single("sk-test-key".to_string()),
+        );
         config.agent.max_iterations = 200;
         config.sandbox.strict_mode = true;
 
@@ -1787,7 +2036,10 @@ mod tests {
 
         assert_eq!(deserialized.general.default_provider, "anthropic");
         assert_eq!(deserialized.general.default_model, "claude-4-sonnet");
-        assert_eq!(deserialized.api_keys.get("openai").unwrap(), "sk-test-key");
+        assert_eq!(
+            deserialized.api_keys.get("openai").unwrap().first(),
+            Some("sk-test-key")
+        );
         assert_eq!(deserialized.agent.max_iterations, 200);
         assert!(deserialized.sandbox.strict_mode);
     }
@@ -1801,9 +2053,10 @@ mod tests {
         let mut config = SinoCodeConfig::default();
         config.general.default_provider = "deepseek".to_string();
         config.general.default_model = "deepseek-v4-flash".to_string();
-        config
-            .api_keys
-            .insert("deepseek".to_string(), "sk-ds-test".to_string());
+        config.api_keys.insert(
+            "deepseek".to_string(),
+            ApiKeyValues::Single("sk-ds-test".to_string()),
+        );
 
         // 保存
         config.save_to_file(&config_path).unwrap();
@@ -1813,7 +2066,10 @@ mod tests {
         let loaded = SinoCodeConfig::load_from_file(&config_path).unwrap();
         assert_eq!(loaded.general.default_provider, "deepseek");
         assert_eq!(loaded.general.default_model, "deepseek-v4-flash");
-        assert_eq!(loaded.api_keys.get("deepseek").unwrap(), "sk-ds-test");
+        assert_eq!(
+            loaded.api_keys.get("deepseek").unwrap().first(),
+            Some("sk-ds-test")
+        );
     }
 
     /// 测试配置目录自动创建
@@ -1850,9 +2106,10 @@ mod tests {
     #[test]
     fn test_get_api_key_from_config() {
         let mut config = SinoCodeConfig::default();
-        config
-            .api_keys
-            .insert("openai".to_string(), "sk-from-config".to_string());
+        config.api_keys.insert(
+            "openai".to_string(),
+            ApiKeyValues::Single("sk-from-config".to_string()),
+        );
 
         // 清除环境变量，确保从配置文件获取
         env::remove_var("OPENAI_API_KEY");
@@ -1865,9 +2122,10 @@ mod tests {
     #[test]
     fn test_get_api_key_case_insensitive() {
         let mut config = SinoCodeConfig::default();
-        config
-            .api_keys
-            .insert("OpenAI".to_string(), "sk-test".to_string());
+        config.api_keys.insert(
+            "OpenAI".to_string(),
+            ApiKeyValues::Single("sk-test".to_string()),
+        );
 
         env::remove_var("OPENAI_API_KEY");
 
@@ -1878,9 +2136,10 @@ mod tests {
         assert_eq!(key, None);
 
         // 使用小写 key
-        config
-            .api_keys
-            .insert("openai".to_string(), "sk-test-lower".to_string());
+        config.api_keys.insert(
+            "openai".to_string(),
+            ApiKeyValues::Single("sk-test-lower".to_string()),
+        );
         let key = config.get_api_key("OpenAI");
         assert_eq!(key, Some("sk-test-lower".to_string()));
     }
@@ -1889,7 +2148,9 @@ mod tests {
     #[test]
     fn test_get_api_key_empty_string() {
         let mut config = SinoCodeConfig::default();
-        config.api_keys.insert("openai".to_string(), "".to_string());
+        config
+            .api_keys
+            .insert("openai".to_string(), ApiKeyValues::Single("".to_string()));
 
         env::remove_var("OPENAI_API_KEY");
 
@@ -1920,6 +2181,7 @@ mod tests {
             model: "cm-code-latest".to_string(),
             available_models: vec!["cm-code-latest".to_string()],
             api_key_env: Some("SINOCODE_TEST_CUSTOM_KEY_324".to_string()),
+            api_key_envs: Vec::new(),
             base_url: Some("https://example.invalid/v1".to_string()),
             secret_key_env: None,
             send_stream_options: false,
@@ -1963,6 +2225,188 @@ mod tests {
             None
         );
     }
+    /// 多把 key 的落盘格式：字符串与数组都要能读，单把仍写回字符串
+    ///
+    /// 「读旧写旧」是这条链路的兼容性前提 —— 升级不该把别人手写的 config.toml
+    /// 整片改写成数组，也不该因为别人配了数组就读不出来。
+    #[test]
+    fn test_api_keys_toml_accepts_string_and_array() {
+        let toml_str = r#"
+[api_keys]
+singleprov = "sk-only"
+poolprov = ["sk-first", "sk-second", "sk-first"]
+"#;
+        let config: SinoCodeConfig = toml::from_str(toml_str).unwrap();
+
+        assert_eq!(
+            config.get_api_keys("singleprov"),
+            vec!["sk-only".to_string()],
+            "历史单 key 字符串格式必须照常读出来"
+        );
+        assert_eq!(
+            config.get_api_keys("poolprov"),
+            vec!["sk-first".to_string(), "sk-second".to_string()],
+            "数组顺序即优先级，且重复的 key 不该占一个轮换位"
+        );
+
+        let written = toml::to_string_pretty(&config).unwrap();
+        assert!(
+            written.contains(r#"singleprov = "sk-only""#),
+            "一把 key 必须仍写成字符串，实有: {}",
+            written
+        );
+        assert!(
+            !written.contains(r#"["sk-only"]"#),
+            "单 key 被改写成数组会让旧版本二进制读不了配置"
+        );
+    }
+
+    /// 环境变量池优先：只要 env 路有命中，就不把明文混进同一个池
+    #[test]
+    fn test_api_keys_env_pool_wins_over_plaintext() {
+        let mut config = SinoCodeConfig::default();
+        config.general.providers.push(ProviderEntry {
+            name: "poolenv".to_string(),
+            provider_type: "openai".to_string(),
+            model: "m".to_string(),
+            available_models: vec!["m".to_string()],
+            api_key_env: Some("SINOCODE_TEST_POOL_ENV_A".to_string()),
+            api_key_envs: vec!["SINOCODE_TEST_POOL_ENV_B".to_string()],
+            base_url: None,
+            secret_key_env: None,
+            send_stream_options: false,
+            cache_ttl: None,
+            cache_routing_key: None,
+        });
+        config.api_keys.insert(
+            "poolenv".to_string(),
+            ApiKeyValues::Single("sk-plaintext".to_string()),
+        );
+
+        env::set_var("SINOCODE_TEST_POOL_ENV_A", "sk-from-a");
+        env::set_var("SINOCODE_TEST_POOL_ENV_B", "sk-from-b");
+        assert_eq!(
+            config.get_api_keys("poolenv"),
+            vec!["sk-from-a".to_string(), "sk-from-b".to_string()],
+            "api_key_env 打头、api_key_envs 追加，且不与明文混池"
+        );
+
+        // 只有一把 env 有值时，仍然只用 env —— 另一把空变量不该把明文拽进来
+        env::remove_var("SINOCODE_TEST_POOL_ENV_B");
+        assert_eq!(
+            config.get_api_keys("poolenv"),
+            vec!["sk-from-a".to_string()]
+        );
+
+        // env 全部缺失才退回明文
+        env::remove_var("SINOCODE_TEST_POOL_ENV_A");
+        assert_eq!(
+            config.get_api_keys("poolenv"),
+            vec!["sk-plaintext".to_string()]
+        );
+    }
+
+    /// ≥2 把凭据时 create_provider_from_entry 必须装配成轮换池
+    ///
+    /// 用 `retry_on_rate_limit` 作为观察点：池内成员一律关掉它（429 立刻上抛、
+    /// 换下一把 key），单把 key 的普通 provider 保持默认的「同 key 退避重试」。
+    /// 这个开关正是「无缝切换」的前提，所以它同时也是行为断言。
+    #[test]
+    fn test_create_provider_from_entry_pools_multiple_keys() {
+        let mut config = SinoCodeConfig::default();
+        env::remove_var("POOLPROV_API_KEY");
+
+        let single = ProviderEntry {
+            name: "poolprov".to_string(),
+            provider_type: "openai".to_string(),
+            model: "gpt-test".to_string(),
+            available_models: vec!["gpt-test".to_string()],
+            api_key_env: None,
+            api_key_envs: Vec::new(),
+            base_url: Some("https://api.example.com/v1".to_string()),
+            secret_key_env: None,
+            send_stream_options: false,
+            cache_ttl: None,
+            cache_routing_key: None,
+        };
+
+        config.api_keys.insert(
+            "poolprov".to_string(),
+            ApiKeyValues::Single("sk-one".to_string()),
+        );
+        let provider = create_provider_from_entry(&config, &single).expect("单 key 应构造成功");
+        assert!(
+            provider.config().retry_on_rate_limit,
+            "单把 key 沿用历史的同 key 退避重试"
+        );
+
+        config.api_keys.insert(
+            "poolprov".to_string(),
+            ApiKeyValues::Many(vec!["sk-one".to_string(), "sk-two".to_string()]),
+        );
+        let pooled = create_provider_from_entry(&config, &single).expect("两把 key 应构造成功");
+        assert!(
+            !pooled.config().retry_on_rate_limit,
+            "多把 key 必须关掉同 key 429 重试，否则换 key 前要先等满退避"
+        );
+        // 轮换池对外仍报告用户配置的名字与类型，不出现任何 key 级幽灵条目
+        assert_eq!(pooled.config().base_url, "https://api.example.com/v1");
+    }
+
+    /// 本地服务与成对凭据的类型不进池（ollama 无凭据；文心/Bedrock 的 secret 共用会错）
+    #[test]
+    fn test_key_pool_supported_types_exclude_pair_and_local() {
+        assert!(provider_type_supports_key_pool("openai"));
+        assert!(provider_type_supports_key_pool("anthropic"));
+        assert!(provider_type_supports_key_pool("custom"));
+        assert!(!provider_type_supports_key_pool("wenxin"));
+        assert!(!provider_type_supports_key_pool("bedrock"));
+        assert!(!provider_type_supports_key_pool("ollama"));
+        assert!(!provider_type_supports_key_pool("lmstudio"));
+    }
+
+    #[test]
+    fn test_env_var_names_orders_and_dedups() {
+        let mut entry = ProviderEntry {
+            name: "x".to_string(),
+            provider_type: "openai".to_string(),
+            model: "m".to_string(),
+            available_models: vec![],
+            api_key_env: Some("KEY_A".to_string()),
+            api_key_envs: vec![
+                "KEY_A".to_string(),
+                " key_b ".to_string(),
+                "".to_string(),
+                "KEY_C".to_string(),
+            ],
+            base_url: None,
+            secret_key_env: None,
+            send_stream_options: false,
+            cache_ttl: None,
+            cache_routing_key: None,
+        };
+        assert_eq!(
+            entry.env_var_names(),
+            vec![
+                "KEY_A".to_string(),
+                "key_b".to_string(),
+                "KEY_C".to_string()
+            ],
+            "主名打头、追加在后、去空白与大小写重复"
+        );
+
+        entry.api_key_env = None;
+        assert_eq!(
+            entry.env_var_names(),
+            vec![
+                "KEY_A".to_string(),
+                "key_b".to_string(),
+                "KEY_C".to_string()
+            ],
+            "没有主环境变量名时，追加列表自己成立"
+        );
+    }
+
     #[test]
     fn test_full_toml_parse() {
         let toml_str = r#"
@@ -2026,8 +2470,14 @@ strict_mode = true
             "claude-sonnet-4-20250514"
         );
 
-        assert_eq!(config.api_keys.get("openai").unwrap(), "sk-openai-key");
-        assert_eq!(config.api_keys.get("anthropic").unwrap(), "sk-ant-key");
+        assert_eq!(
+            config.api_keys.get("openai").unwrap().first(),
+            Some("sk-openai-key")
+        );
+        assert_eq!(
+            config.api_keys.get("anthropic").unwrap().first(),
+            Some("sk-ant-key")
+        );
 
         assert_eq!(config.agent.max_iterations, 200);
         assert_eq!(config.agent.inference_timeout_secs, 60);
@@ -2104,6 +2554,7 @@ default_provider = "deepseek"
             model: "gpt-5".to_string(),
             available_models: Vec::new(),
             api_key_env: Some("OPENAI_API_KEY".to_string()),
+            api_key_envs: Vec::new(),
             base_url: None,
             secret_key_env: None,
             send_stream_options: false,
@@ -2174,6 +2625,7 @@ base_url = "https://api.custom.com/v1"
                 "mimo-v2.5-pro".to_string(),
             ],
             api_key_env: None,
+            api_key_envs: Vec::new(),
             base_url: Some("https://api.xiaomimimo.com/v1".to_string()),
             secret_key_env: None,
             send_stream_options: false,
@@ -2209,6 +2661,7 @@ base_url = "https://api.custom.com/v1"
             model: AUTO_MODEL_SELECT.to_string(),
             available_models: vec![],
             api_key_env: None,
+            api_key_envs: Vec::new(),
             base_url: None,
             secret_key_env: None,
             send_stream_options: false,
@@ -2243,6 +2696,7 @@ base_url = "https://api.custom.com/v1"
                 "deepseek-v4-flash".to_string(),
             ],
             api_key_env: None,
+            api_key_envs: Vec::new(),
             base_url: None,
             secret_key_env: None,
             send_stream_options: false,
@@ -2273,6 +2727,7 @@ base_url = "https://api.custom.com/v1"
                 "deepseek-v4.1-flash".to_string(),
             ],
             api_key_env: None,
+            api_key_envs: Vec::new(),
             base_url: Some("https://api.juheai.shop/v1".to_string()),
             secret_key_env: None,
             send_stream_options: false,
@@ -2285,6 +2740,7 @@ base_url = "https://api.custom.com/v1"
             model: "deepseek-v4.1-flash".to_string(),
             available_models: vec!["deepseek-v4.1-flash".to_string()],
             api_key_env: None,
+            api_key_envs: Vec::new(),
             base_url: Some("https://api.juheai.shop/v1".to_string()),
             secret_key_env: None,
             send_stream_options: false,

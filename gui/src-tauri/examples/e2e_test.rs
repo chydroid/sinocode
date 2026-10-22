@@ -13,7 +13,7 @@
 //! 6. 报告成功/失败及耗时
 
 use sinocode_core::agent::{AgentLoop, AgentStreamEvent};
-use sinocode_core::config::SinoCodeConfig;
+use sinocode_core::config::{ApiKeyValues, SinoCodeConfig};
 use sinocode_models::provider::{create_provider, ProviderConfig};
 use sinocode_models::router::ModelRouter;
 use sinocode_tools::executor::ToolExecutor;
@@ -79,6 +79,7 @@ async fn main() {
             model: "cm-code-latest".to_string(),
             available_models: vec!["cm-code-latest".to_string()],
             api_key_env: None,
+            api_key_envs: Vec::new(),
             base_url: Some("https://zhenze-huhehaote.cmecloud.cn/api/coding/v1".to_string()),
             secret_key_env: None,
             send_stream_options: false,
@@ -87,7 +88,7 @@ async fn main() {
         });
         config.api_keys.insert(
             "ecloud".to_string(),
-            "sac_0vJZM2EcR7V8qEsBGqnxd2Vc6ppiVnbdznklXHk".to_string(),
+            ApiKeyValues::Single("sac_0vJZM2EcR7V8qEsBGqnxd2Vc6ppiVnbdznklXHk".to_string()),
         );
         config.general.default_provider = "ECloud".to_string();
         config.general.default_model = "cm-code-latest".to_string();
@@ -178,7 +179,11 @@ async fn main() {
             available_models,
         } = entry;
         let api_key = config.get_api_key(name);
-        let secret_key = config.api_keys.get(&format!("{}_secret", name)).cloned();
+        let secret_key = config
+            .api_keys
+            .get(&format!("{}_secret", name))
+            .and_then(|values| values.first())
+            .map(|key| key.to_string());
 
         let ptype_lower = provider_type.to_lowercase();
         let api_key_str = api_key.clone().unwrap_or_default();

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use tauri::Manager;
 
-use sinocode_core::config::ProviderEntry;
+use sinocode_core::config::{ApiKeyValues, ProviderEntry};
 use sinocode_models::provider::create_provider;
 use sinocode_models::router::AUTO_MODEL_SELECT;
 use sinocode_models::types::{ChatMessage as ModelChatMessage, ChatRequest, ChatStreamChunk};
@@ -44,10 +44,11 @@ pub(crate) async fn get_config(
     // 之前用 mask_secret(v) 全 mask 成 "***" 导致密钥管理无法工作——
     // 用户看不到自己配过什么密钥、也无法编辑已有密钥。
     // 前端本身就能通过 save_config 提交明文密钥，read 回明文不是新安全漏洞。
-    let api_keys: HashMap<String, String> = config
+    // 摊平成数组：一个提供商可配多把 key，前端只处理一种形态。
+    let api_keys: HashMap<String, Vec<String>> = config
         .api_keys
         .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
+        .map(|(k, v)| (k.clone(), v.keys()))
         .collect();
     Ok(AppConfig {
         model: config.general.default_model.clone(),
@@ -216,6 +217,10 @@ pub(crate) struct ConfiguredProviderInfo {
     /// 环境变量名（使用 env 模式时存储，明文模式为 None）
     #[serde(skip_serializing_if = "Option::is_none")]
     api_key_env: Option<String>,
+    /// 追加的 API Key 环境变量名（key 池的第 2..N 把；顺序即优先级）
+    ///
+    /// 明文那几把不在这里回显 —— 前端从 `get_config` 的 `api_keys[名称]` 数组读。
+    api_key_envs: Vec<String>,
 }
 
 /// 列出所有已配置的提供商及其模型
@@ -266,6 +271,7 @@ pub(crate) async fn list_configured_providers(
             is_active,
             base_url: entry.base_url.clone(),
             api_key_env: entry.api_key_env.clone(),
+            api_key_envs: entry.api_key_envs.clone(),
         });
     }
 
@@ -290,6 +296,13 @@ pub(crate) async fn list_configured_providers(
                 .iter()
                 .find(|p| p.name == default_provider)
                 .and_then(|p| p.api_key_env.clone()),
+            api_key_envs: config
+                .general
+                .providers
+                .iter()
+                .find(|p| p.name == default_provider)
+                .map(|p| p.api_key_envs.clone())
+                .unwrap_or_default(),
         });
     }
 
@@ -395,6 +408,7 @@ pub(crate) async fn add_custom_provider(
         model: default_model,
         available_models: models,
         api_key_env: None,
+        api_key_envs: Vec::new(),
         base_url: Some(base_url),
         secret_key_env: None,
         send_stream_options: false,
@@ -405,7 +419,9 @@ pub(crate) async fn add_custom_provider(
     // 保存 API Key（如果提供）
     if let Some(key) = api_key {
         if !key.is_empty() {
-            config.api_keys.insert(name.clone(), key);
+            config
+                .api_keys
+                .insert(name.clone(), ApiKeyValues::Single(key));
         }
     }
 
@@ -423,6 +439,11 @@ pub(crate) async fn add_custom_provider(
 /// `model` 为默认模型，`available_models` 为该提供商的全部可用模型列表。
 /// 这解决了"一个提供商只能配置一种模型"的问题：添加提供商时可以勾选多个模型，
 /// 并指定其中一个为默认模型。
+///
+/// 凭据的四个参数是**三态**的（`None` = 不动已有值、`Some(空)` = 清空、
+/// `Some(非空)` = 整体替换），判定逻辑在 `sinocode_core::provider_config::upsert_provider`。
+/// `api_key` / `api_key_env` 是单把的历史入口，`api_keys` / `api_key_envs` 是多把池
+/// （顺序 = 优先级，429 时按序轮换）；同一请求里给了池就优先用池。
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // 参数与前端 invoke 载荷字段一一对应，合并结构体会破坏 IPC 契约
 pub(crate) async fn save_provider(
@@ -435,6 +456,8 @@ pub(crate) async fn save_provider(
     available_models: Vec<String>,
     api_key: Option<String>,
     api_key_env: Option<String>,
+    api_keys: Option<Vec<String>>,
+    api_key_envs: Option<Vec<String>>,
 ) -> Result<(), String> {
     let mut config = state.config.write().await;
 
@@ -457,13 +480,15 @@ pub(crate) async fn save_provider(
     // 先拿到内层 `&mut SinoCodeConfig`，之后的字段拆分就合法了。
     let cfg = &mut *config;
     let providers = &mut cfg.general.providers;
-    let api_keys = &mut cfg.api_keys;
+    // 叫 key_store 而非 api_keys：后者已是本命令的入参名（多把 key 池），
+    // 同名会让下面的结构体字面量把 &mut HashMap 填进 Option<Vec<String>> 字段。
+    let key_store = &mut cfg.api_keys;
     let default_provider = &mut cfg.general.default_provider;
     let default_model = &mut cfg.general.default_model;
 
     sinocode_core::provider_config::upsert_provider(
         providers,
-        api_keys,
+        key_store,
         default_provider,
         default_model,
         sinocode_core::provider_config::ProviderUpsertRequest {
@@ -474,9 +499,10 @@ pub(crate) async fn save_provider(
             available_models,
             base_url,
             api_key,
-            // GUI 侧前端不传该字段时表示「用户没改这一项」，故 None 保持原值；
-            // 传 Some("") 表示显式清空 —— 与原行为一致。
             api_key_env,
+            // 多把 key 池：前端在编辑对话框里维护整组，None 表示这次没碰凭据
+            api_keys,
+            api_key_envs,
             // GUI 保存提供商时恒设为默认（与原实现一致）
             set_as_default: true,
         },
@@ -545,6 +571,7 @@ pub(crate) async fn get_env_var(key: String) -> Option<String> {
 /// 从当前运行时 config.general.providers 里按 provider_type 匹配读取已保存的
 /// api_key_env / api_keys，避免因前端漏传字段导致连接测试无认证 → 401。
 /// env_var_current 自带注册表兜底，刚保存的系统环境变量不重启也能读到。
+#[allow(clippy::too_many_arguments)] // 参数与前端 invoke 载荷字段一一对应，合并结构体会破坏 IPC 契约
 #[tauri::command]
 pub(crate) async fn test_connection(
     state: tauri::State<'_, Arc<AppState>>,
@@ -554,82 +581,92 @@ pub(crate) async fn test_connection(
     model: String,
     secret_key: Option<String>,
     api_key_env: Option<String>,
+    api_keys: Option<Vec<String>>,
+    api_key_envs: Option<Vec<String>>,
 ) -> Result<String, String> {
     // v1.0.324 / v1.0.375：支持「环境变量」方式 + 运行时 config 兜底。
+    // 凭据解析产出的是**一池** key 而不是单把 —— 「测试连接」必须和运行期走同一条
+    // 路径（含 429 时轮换下一把），否则第一把已经超额的提供商会在界面上报
+    // 「连接失败」，实际却能正常推理。
+    //
     // 解析优先级：
-    //   1. 前端显式传了明文 api_key
-    //   2. 前端显式传了 api_key_env → env_var_current (进程+注册表)
-    //   3. 前端漏传（向导 saveModelConfig 等路径）→ 从 config.providers 按 provider_type 匹配
-    //      读取已保存的 api_key_env 或 api_keys[provider.name.to_lowercase()]
+    //   1. 前端显式传的明文池（api_keys；历史单把 api_key 并入其末尾）
+    //   2. 前端显式传的 env 名（api_key_env 打头 + api_key_envs 追加）→ env_var_current
+    //   3. 前端漏传（向导 saveModelConfig 等路径）→ 运行时 config 里该提供商的整个池
     //   4. 标准格式 {PROVIDER}_API_KEY → env_var_current
     //   5. 无 key
-    let resolved_api_key: Option<String> = if !api_key.trim().is_empty() {
-        Some(api_key.trim().to_string())
-    } else if let Some(env_name) = api_key_env
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        // 与 get_env_var 相同的安全校验：只允许字母/数字/下划线
-        if !env_name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return Err(format!(
-                "环境变量名非法（仅允许字母、数字、下划线）: {}",
-                env_name
-            ));
-        }
-        // env_var_current 含注册表兜底：刚配置的系统环境变量不重启也能读到
-        match sinocode_core::config::SinoCodeConfig::env_var_current(env_name) {
-            Some(v) if !v.trim().is_empty() => Some(v.trim().to_string()),
-            _ => {
-                return Err(format!(
-                    "未检测到环境变量 {}（已检查进程环境与系统注册表）。请确认已在系统环境变量中配置并保存；若仍失败，重启一次 SinoCode 即可",
-                    env_name
-                ));
-            }
-        }
+    let explicit_plaintext = ApiKeyValues::Many(
+        api_keys
+            .unwrap_or_default()
+            .into_iter()
+            .chain(std::iter::once(api_key))
+            .collect(),
+    )
+    .keys();
+    let declared_env_names = sinocode_core::provider_config::sanitize_env_names(
+        &api_key_env
+            .into_iter()
+            .chain(api_key_envs.unwrap_or_default())
+            .collect::<Vec<String>>(),
+    );
+
+    let key_pool: Vec<String> = if !explicit_plaintext.is_empty() {
+        explicit_plaintext
+    } else if !declared_env_names.is_empty() {
+        // 声明了 env 名就必须解析出来：静默跳过等于「用户以为配了密钥来源、
+        // 测试却说没认证」，报出变量名才可操作（与历史单 env 名行为一致）
+        declared_env_names
+            .iter()
+            .map(|env_name| {
+                // 与 get_env_var 相同的安全校验：只允许字母/数字/下划线
+                if !env_name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    return Err(format!(
+                        "环境变量名非法（仅允许字母、数字、下划线）: {}",
+                        env_name
+                    ));
+                }
+                // env_var_current 含注册表兜底：刚配置的系统环境变量不重启也能读到
+                match sinocode_core::config::SinoCodeConfig::env_var_current(env_name) {
+                    Some(v) if !v.trim().is_empty() => Ok(v.trim().to_string()),
+                    _ => Err(format!(
+                        "未检测到环境变量 {}（已检查进程环境与系统注册表）。请确认已在系统环境变量中配置并保存；若仍失败，重启一次 SinoCode 即可",
+                        env_name
+                    )),
+                }
+            })
+            .collect::<Result<Vec<String>, String>>()?
     } else {
-        // v1.0.375 兜底：从运行时 config 读取已保存的凭据
+        // v1.0.375 兜底：从运行时 config 读取该提供商已保存的凭据（整个池）
         let config = state.config.read().await;
         let type_lower = provider_type.to_lowercase();
-
-        // 3) 从 config.providers 匹配 api_key_env（用户可能用了环境变量配置）
-        if let Some(entry) = config.general.providers.iter().find(|p| {
-            p.provider_type.eq_ignore_ascii_case(&type_lower)
-                || p.name.eq_ignore_ascii_case(&type_lower)
-        }) {
-            if let Some(env_name) = entry
-                .api_key_env
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if let Some(key) = sinocode_core::config::SinoCodeConfig::env_var_current(env_name)
-                {
+        let from_entry = config
+            .general
+            .providers
+            .iter()
+            .find(|p| {
+                p.provider_type.eq_ignore_ascii_case(&type_lower)
+                    || p.name.eq_ignore_ascii_case(&type_lower)
+            })
+            .map(|entry| {
+                let keys = config.get_api_keys(&entry.name);
+                if keys.len() > 1 {
                     tracing::debug!(
-                        "test_connection：从 config.providers[{}.api_key_env] 兜底读到 key",
-                        entry.name
+                        "test_connection：从 config.providers[{}] 兜底读到 {} 把可轮换 key",
+                        entry.name,
+                        keys.len()
                     );
-                    Some(key.trim().to_string())
-                } else {
-                    // env 没读到 → 尝试明文 api_keys（后端统一用小写存）
-                    config
-                        .api_keys
-                        .get(&entry.name.to_lowercase())
-                        .cloned()
-                        .or_else(|| config.api_keys.get(&entry.name).cloned())
                 }
-            } else {
-                // 没指定 api_key_env → 读明文 api_keys
-                config
-                    .api_keys
-                    .get(&entry.name.to_lowercase())
-                    .cloned()
-                    .or_else(|| config.api_keys.get(&entry.name).cloned())
-            }
+                keys
+            })
+            .unwrap_or_default();
+        if !from_entry.is_empty() {
+            from_entry
         } else {
-            // 4) 通用格式 {PROVIDER}_API_KEY
+            // 通用格式 {PROVIDER}_API_KEY
             let env_key = format!("{}_API_KEY", type_lower.to_uppercase());
             sinocode_core::config::SinoCodeConfig::env_var_current(&env_key)
+                .into_iter()
+                .collect()
         }
     };
 
@@ -638,7 +675,7 @@ pub(crate) async fn test_connection(
     let mut config = AppState::build_provider_config(
         &provider_type_str,
         &model,
-        resolved_api_key,
+        key_pool.first().cloned(),
         secret_key,
         &[],
     )
@@ -656,6 +693,14 @@ pub(crate) async fn test_connection(
 
     // 创建临时 provider
     let provider = create_provider(config).map_err(|e| format!("创建提供商失败: {}", e))?;
+    // 池里有第二把就包上轮换池 —— 与运行期（create_provider_from_entry、
+    // rebuild_router）共用同一个包装函数，测的才是「429 时能否换到下一把」
+    let provider = sinocode_core::config::with_key_pool(
+        &provider_type,
+        &provider_type_str,
+        provider,
+        &key_pool,
+    );
 
     // 构建最小化测试请求（流式：首个数据块即可确认端点可达且鉴权通过）
     let request = ChatRequest {
@@ -755,7 +800,9 @@ pub(crate) async fn fetch_provider_models(
 ) -> Result<Vec<String>, String> {
     let provider_type_lower = provider_type.to_lowercase();
 
-    // v1.0.324 / v1.0.375：key 解析与 test_connection 同构——明文 > 显式 env 名 > config 兜底
+    // v1.0.324 / v1.0.375：key 解析与 test_connection 同构——明文 > 显式 env 名 > config 兜底。
+    // 这里只取池里第一把：拉模型列表失败会回退到内置列表（见下方各分支），
+    // 不像推理那样致命，因此不做多 key 轮换。
     let resolved_api_key: Option<String> = if !api_key.trim().is_empty() {
         Some(api_key.trim().to_string())
     } else if let Some(env_name) = api_key_env
@@ -769,28 +816,21 @@ pub(crate) async fn fetch_provider_models(
             None
         }
     } else {
-        // v1.0.375 兜底：从运行时 config 读取已保存的凭据
+        // v1.0.375 兜底：从运行时 config 读取该提供商已保存的整个 key 池
+        // （env 名 → 隐式 {PROVIDER}_API_KEY → 明文，与运行期同一套优先级）
         let config = state.config.read().await;
-        if let Some(entry) = config.general.providers.iter().find(|p| {
-            p.provider_type.eq_ignore_ascii_case(&provider_type_lower)
-                || p.name.eq_ignore_ascii_case(&provider_type_lower)
-        }) {
-            if let Some(env_name) = entry
-                .api_key_env
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                sinocode_core::config::SinoCodeConfig::env_var_current(env_name)
-                    .or_else(|| config.api_keys.get(&entry.name.to_lowercase()).cloned())
-                    .or_else(|| config.api_keys.get(&entry.name).cloned())
-            } else {
-                config
-                    .api_keys
-                    .get(&entry.name.to_lowercase())
-                    .cloned()
-                    .or_else(|| config.api_keys.get(&entry.name).cloned())
-            }
+        let pool = config
+            .general
+            .providers
+            .iter()
+            .find(|p| {
+                p.provider_type.eq_ignore_ascii_case(&provider_type_lower)
+                    || p.name.eq_ignore_ascii_case(&provider_type_lower)
+            })
+            .map(|entry| config.get_api_keys(&entry.name))
+            .unwrap_or_default();
+        if !pool.is_empty() {
+            pool.first().cloned()
         } else {
             // 通用格式 {PROVIDER}_API_KEY
             let env_key = format!("{}_API_KEY", provider_type_lower.to_uppercase());
@@ -1463,6 +1503,7 @@ pub(crate) async fn set_config(
                             model,
                             available_models: Vec::new(),
                             api_key_env: None,
+                            api_key_envs: Vec::new(),
                             base_url: if value.is_empty() { None } else { Some(value) },
                             secret_key_env: None,
                             send_stream_options: false,
@@ -1473,10 +1514,27 @@ pub(crate) async fn set_config(
                 }
                 _ if key.starts_with("api_key.") => {
                     let provider_name = key.strip_prefix("api_key.").unwrap();
+                    let slot = provider_name.to_lowercase();
                     if value.is_empty() {
-                        config.api_keys.remove(&provider_name.to_lowercase());
+                        config.api_keys.remove(&slot);
                     } else {
-                        config.api_keys.insert(provider_name.to_lowercase(), value);
+                        // 替换**首把**并保留 2..N：这个入口一次只写一把（GUI 的
+                        // 「API 密钥管理」每行就是一个提供商的首把密钥）。直接写成
+                        // Single 会把已配好的多把池压成一把 —— 用户只是改了密钥，
+                        // 却悄悄丢掉了 429 轮换能力。整池编辑走 save_provider。
+                        let mut pool: Vec<String> = vec![value];
+                        pool.extend(
+                            config
+                                .api_keys
+                                .get(&slot)
+                                .map(|values| values.keys())
+                                .unwrap_or_default()
+                                .into_iter()
+                                .skip(1),
+                        );
+                        if let Some(values) = ApiKeyValues::from_keys(&pool) {
+                            config.api_keys.insert(slot, values);
+                        }
                     }
                 }
                 "simple_model" => {

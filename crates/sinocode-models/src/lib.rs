@@ -38,15 +38,17 @@ pub mod types;
 pub use auth::{AuthTokenStore, OAuthToken};
 pub use error::ModelError;
 pub use failover::{
-    classify_failover_error_message, estimate_tokens_from_chars, should_mark_provider_unavailable,
-    FailoverDecision, ProviderFailoverPrompt,
+    classify_failover_error_message, error_looks_like_credential_failure,
+    error_looks_like_quota_exhaustion, estimate_tokens_from_chars,
+    should_mark_provider_unavailable, FailoverDecision, ProviderFailoverPrompt,
 };
 pub use pricing::{estimate_cost, lookup as lookup_pricing, models_dev_provider_id, ModelCost};
 pub use provider::{
     create_provider, detect_ollama_capabilities, fresh_transport_client, shared_http_client,
     AnthropicProvider, BedrockProvider, DeepSeekProvider, GeminiProvider, GroqProvider,
-    ModelProvider, OllamaCapabilities, OllamaModelInfo, OllamaProvider, OpenAiProvider,
-    OpenRouterProvider, ProviderConfig, ProviderType, QwenProvider, WenxinProvider, ZhipuProvider,
+    ModelProvider, MultiKeyProvider, OllamaCapabilities, OllamaModelInfo, OllamaProvider,
+    OpenAiProvider, OpenRouterProvider, ProviderConfig, ProviderType, QwenProvider, WenxinProvider,
+    ZhipuProvider,
 };
 pub use router::{ModelRouter, RouteInfo, AUTO_MODEL_SELECT};
 pub use types::*;

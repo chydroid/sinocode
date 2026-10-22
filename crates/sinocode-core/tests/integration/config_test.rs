@@ -5,7 +5,7 @@
 // 不依赖真实 API 调用，只测试本地配置逻辑。
 // =============================================================================
 
-use sinocode_core::config::{ConfigError, SinoCodeConfig};
+use sinocode_core::config::{ApiKeyValues, ConfigError, SinoCodeConfig};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -22,9 +22,10 @@ fn test_config_save_and_load_roundtrip() {
     let mut config = SinoCodeConfig::default();
     config.general.default_provider = "anthropic".to_string();
     config.general.default_model = "claude-sonnet-4-20250514".to_string();
-    config
-        .api_keys
-        .insert("deepseek".to_string(), "sk-ds-test".to_string());
+    config.api_keys.insert(
+        "deepseek".to_string(),
+        ApiKeyValues::Single("sk-ds-test".to_string()),
+    );
     config.save_to_file(&config_path).unwrap();
 
     // 验证配置文件已创建
@@ -34,7 +35,10 @@ fn test_config_save_and_load_roundtrip() {
     let loaded = SinoCodeConfig::load_from_file(&config_path).unwrap();
     assert_eq!(loaded.general.default_provider, "anthropic");
     assert_eq!(loaded.general.default_model, "claude-sonnet-4-20250514");
-    assert_eq!(loaded.api_keys.get("deepseek").unwrap(), "sk-ds-test");
+    assert_eq!(
+        loaded.api_keys.get("deepseek").unwrap().first(),
+        Some("sk-ds-test")
+    );
 }
 
 /// 测试加载无效 TOML 文件应返回解析错误
@@ -72,9 +76,10 @@ fn test_config_api_key_env_priority() {
     std::env::set_var("OPENAI_API_KEY", "test-key-from-env");
 
     let mut config = SinoCodeConfig::default();
-    config
-        .api_keys
-        .insert("openai".to_string(), "key-from-config".to_string());
+    config.api_keys.insert(
+        "openai".to_string(),
+        ApiKeyValues::Single("key-from-config".to_string()),
+    );
 
     // 环境变量应优先于配置文件
     let key = config.get_api_key("openai");
@@ -92,9 +97,10 @@ fn test_config_api_key_from_config_fallback() {
     std::env::remove_var("OPENAI_API_KEY");
 
     let mut config = SinoCodeConfig::default();
-    config
-        .api_keys
-        .insert("openai".to_string(), "sk-from-config".to_string());
+    config.api_keys.insert(
+        "openai".to_string(),
+        ApiKeyValues::Single("sk-from-config".to_string()),
+    );
 
     let key = config.get_api_key("openai");
     assert_eq!(key, Some("sk-from-config".to_string()));
@@ -185,9 +191,10 @@ fn test_config_serialize_deserialize_consistency() {
     let mut config = SinoCodeConfig::default();
     config.general.default_provider = "deepseek".to_string();
     config.general.default_model = "deepseek-v4-flash".to_string();
-    config
-        .api_keys
-        .insert("deepseek".to_string(), "sk-ds-test".to_string());
+    config.api_keys.insert(
+        "deepseek".to_string(),
+        ApiKeyValues::Single("sk-ds-test".to_string()),
+    );
     config.agent.max_iterations = 100;
     config.sandbox.strict_mode = true;
 
@@ -199,7 +206,10 @@ fn test_config_serialize_deserialize_consistency() {
 
     assert_eq!(deserialized.general.default_provider, "deepseek");
     assert_eq!(deserialized.general.default_model, "deepseek-v4-flash");
-    assert_eq!(deserialized.api_keys.get("deepseek").unwrap(), "sk-ds-test");
+    assert_eq!(
+        deserialized.api_keys.get("deepseek").unwrap().first(),
+        Some("sk-ds-test")
+    );
     assert_eq!(deserialized.agent.max_iterations, 100);
     assert!(deserialized.sandbox.strict_mode);
 }

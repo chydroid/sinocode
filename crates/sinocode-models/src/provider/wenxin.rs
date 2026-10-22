@@ -247,6 +247,7 @@ impl ModelProvider for WenxinProvider {
             &self.client,
             self.client.post(&url).json(&body),
             DEFAULT_MAX_RETRIES,
+            self.config.retry_on_rate_limit,
             request.cancel_token.as_ref(),
         )
         .await?;
@@ -347,6 +348,7 @@ impl ModelProvider for WenxinProvider {
                 &self.client,
                 self.client.post(&url).json(&body),
                 DEFAULT_MAX_RETRIES,
+                self.config.retry_on_rate_limit,
                 request.cancel_token.as_ref(),
             ),
         )

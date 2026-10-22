@@ -197,6 +197,7 @@ impl AnthropicProvider {
             &self.client,
             self.build_request(url, body, cache_ttl),
             DEFAULT_MAX_RETRIES,
+            self.config.retry_on_rate_limit,
             cancel,
         )
         .await;
@@ -220,6 +221,7 @@ impl AnthropicProvider {
             &self.client,
             self.build_request(url, body, None),
             DEFAULT_MAX_RETRIES,
+            self.config.retry_on_rate_limit,
             cancel,
         )
         .await

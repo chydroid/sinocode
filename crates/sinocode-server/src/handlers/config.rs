@@ -26,13 +26,24 @@ pub async fn get_config(
     drop(config);
 
     // 掩码 api_keys 中的值
+    //
+    // 一个提供商的值可能是字符串（一把 key）或数组（多把 key 池），两种都要盖住 ——
+    // 只处理 as_str 会让数组形态的 key 明文出现在 GET /api/config 的响应里。
     if let Some(api_keys) = config_value
         .get_mut("api_keys")
         .and_then(|v| v.as_object_mut())
     {
         for (_key, value) in api_keys.iter_mut() {
-            if let Some(secret) = value.as_str() {
-                *value = serde_json::Value::String(mask_secret(secret));
+            match value {
+                serde_json::Value::String(secret) => *secret = mask_secret(secret),
+                serde_json::Value::Array(list) => {
+                    for item in list.iter_mut() {
+                        if let serde_json::Value::String(secret) = item {
+                            *secret = mask_secret(secret);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }

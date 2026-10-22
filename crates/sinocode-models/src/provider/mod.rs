@@ -25,6 +25,7 @@ use std::task::{Context, Poll};
 mod anthropic;
 mod bedrock;
 mod gemini;
+mod multi_key;
 mod ollama_caps;
 mod openai;
 #[cfg(test)]
@@ -37,6 +38,7 @@ mod wenxin;
 pub use anthropic::{AnthropicProvider, AnthropicSseStream};
 pub use bedrock::{BedrockProvider, BedrockSseStream};
 pub use gemini::{GeminiProvider, GeminiSseStream};
+pub use multi_key::MultiKeyProvider;
 pub use ollama_caps::{detect_ollama_capabilities, OllamaCapabilities, OllamaModelInfo};
 pub use openai::{
     DeepSeekProvider, GroqProvider, OllamaProvider, OpenAiProvider, OpenAiSseStream,

@@ -39,7 +39,11 @@ export interface AppConfig {
   default_provider: string;
   simple_model?: string;
   complex_model?: string;
-  api_keys: Record<string, string>;
+  /**
+   * 每个提供商的明文 API Key 池，顺序即优先级（第一把先用，429 时按序轮换）。
+   * 配置文件里单把仍写作字符串，后端 get_config 已统一摊平成数组。
+   */
+  api_keys: Record<string, string[]>;
   theme: string;
   language: string;
   tool_permissions: Record<string, string>;

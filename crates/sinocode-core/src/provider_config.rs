@@ -23,7 +23,7 @@
 //!
 //! 调用方负责读写 `SinoCodeConfig` 并落盘（本模块不碰文件 I/O）。
 
-use crate::config::{ProviderEntry, AUTO_MODEL_SELECT};
+use crate::config::{ApiKeyValues, ProviderEntry, AUTO_MODEL_SELECT};
 use std::collections::HashMap;
 
 // =============================================================================
@@ -51,10 +51,22 @@ pub struct ProviderUpsertRequest {
     /// - `Some("")`     → 显式清空该字段，保留明文 key
     /// - `None`         → 不动已有值（GUI 编辑时用 None 表示"用户没改这一项"）
     pub api_key_env: Option<String>,
+    /// 追加的环境变量名（key 池的第 2..N 把从这里取）
+    ///
+    /// 与 [Self::api_key_env] 同样的三态语义：`None` = 不动已有值，
+    /// `Some(_)` = 整体替换（`Some(vec![])` 清空）。顺序即优先级，
+    /// [ProviderEntry::api_key_env] 永远排在最前。
+    pub api_key_envs: Option<Vec<String>>,
     /// 明文 API Key；仅非空时写入 `[api_keys]`
     ///
     /// 调用方负责决定是否收集明文（CLI 默认走 `api_key_env`，不落盘明文）。
+    /// 单把 key 的历史调用方继续用它；多把 key 用 [Self::api_keys]。
     pub api_key: Option<String>,
+    /// 明文 API Key 池（按优先级排序）；非空时整体覆盖该 provider 的明文 key
+    ///
+    /// 给了非空值时优先于 [Self::api_key]。两者都为空/None 时**不改动已有明文 key**
+    /// —— GUI 展示的是掩码，保存时不能因为「用户没重新填」就把真 key 清掉。
+    pub api_keys: Option<Vec<String>>,
     /// 是否把该 provider 设为默认（GUI 保存时恒 true）
     pub set_as_default: bool,
 }
@@ -136,6 +148,28 @@ pub fn resolve_default_model(
     Ok((default_model, models))
 }
 
+/// 清洗环境变量名列表：去首尾空白、去空、保序去重
+///
+/// 大小写不敏感去重 —— 环境变量名在 Windows 上本就不区分大小写，写成
+/// `["OPENAI_API_KEY", "openai_api_key"]` 只是同一把 key 的重复声明。
+/// 保留首次出现的那个写法，因为它是用户自己写的、要在 UI 里回显的。
+pub fn sanitize_env_names(names: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in names {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
 // =============================================================================
 // 编排：新增 / 更新
 // =============================================================================
@@ -150,9 +184,13 @@ pub fn resolve_default_model(
 ///
 /// 直接对 `providers` / `api_keys` / `default_provider` / `default_model` 就地修改，
 /// 不返回值 —— 调用方随后自行 save。
+///
+/// 凭据字段的语义是**三态**的（`None` = 不动、`Some(空)` = 清空、`Some(非空)` = 覆盖），
+/// 这是为了能安全落盘：GUI 编辑对话框回显的是掩码，保存时必须能区分
+/// 「用户重新填了」与「用户没碰这一项」，否则一次普通的保存就会把真 key 写成掩码。
 pub fn upsert_provider(
     providers: &mut Vec<ProviderEntry>,
-    api_keys: &mut HashMap<String, String>,
+    api_keys: &mut HashMap<String, ApiKeyValues>,
     default_provider: &mut String,
     default_model: &mut String,
     req: ProviderUpsertRequest,
@@ -220,6 +258,8 @@ pub fn upsert_provider(
             entry.available_models = models;
             entry.base_url = base_url;
             // None = 用户没改这一项，保持原值；Some("") = 显式清空
+            // 环境变量名池同理：Some(vec) 整体替换，None 不动
+            let mut env_declared = false;
             if let Some(env_val) = req.api_key_env.as_ref() {
                 let trimmed = env_val.trim();
                 entry.api_key_env = if trimmed.is_empty() {
@@ -227,23 +267,40 @@ pub fn upsert_provider(
                 } else {
                     Some(trimmed.to_string())
                 };
-                // 走环境变量了就清掉同名明文，避免"两份 key 且可能不一致"的困惑
-                if !trimmed.is_empty() {
-                    plaintext_key_cleared = api_keys.remove(&name.to_lowercase()).is_some();
-                }
+                env_declared = !trimmed.is_empty();
+            }
+            if let Some(envs) = req.api_key_envs.as_ref() {
+                let cleaned = sanitize_env_names(envs);
+                env_declared = env_declared || !cleaned.is_empty();
+                entry.api_key_envs = cleaned;
+            }
+            // 走环境变量了就清掉同名明文，避免"两份 key 且可能不一致"的困惑
+            if env_declared {
+                plaintext_key_cleared = api_keys.remove(&name.to_lowercase()).is_some();
             }
         }
         None => {
+            let api_key_envs = req
+                .api_key_envs
+                .as_deref()
+                .map(sanitize_env_names)
+                .unwrap_or_default();
+            let api_key_env = req
+                .api_key_env
+                .as_deref()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            // 新建时同样遵守「env 与明文互斥」：env 名占了位就不留明文槽位的余地
+            if api_key_env.is_some() || !api_key_envs.is_empty() {
+                plaintext_key_cleared = api_keys.remove(&name.to_lowercase()).is_some();
+            }
             providers.push(ProviderEntry {
                 name: name.clone(),
                 provider_type: req.provider_type,
                 model: resolved_model.clone(),
                 available_models: models,
-                api_key_env: req
-                    .api_key_env
-                    .as_deref()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty()),
+                api_key_env,
+                api_key_envs,
                 base_url,
                 secret_key_env: None,
                 send_stream_options: false,
@@ -253,12 +310,18 @@ pub fn upsert_provider(
         }
     }
 
-    // 明文 key（仅非空时写；键名统一小写，与 v1.0.375 起的行为一致）
-    if let Some(key) = req.api_key.as_ref() {
-        let key = key.trim();
-        if !key.is_empty() {
-            api_keys.insert(name.to_lowercase(), key.to_string());
-        }
+    // 明文 key 池（键名统一小写，与 v1.0.375 起的行为一致）
+    //
+    // `api_keys`（多把）优先于 `api_key`（单把）—— 后者是历史调用方与 GUI 单 key
+    // 输入框仍在用的入口，两者语义相同，只是把数不同。空/None 一律**不改动已有值**：
+    // GUI 里展示的是掩码，用户没重新填 key 时不能把真 key 清掉。
+    let pool = match (req.api_keys.as_ref(), req.api_key.as_ref()) {
+        (Some(pool), _) if pool.iter().any(|k| !k.trim().is_empty()) => Some(pool.clone()),
+        (_, Some(single)) if !single.trim().is_empty() => Some(vec![single.clone()]),
+        _ => None,
+    };
+    if let Some(values) = pool.as_deref().and_then(ApiKeyValues::from_keys) {
+        api_keys.insert(name.to_lowercase(), values);
     }
 
     if req.set_as_default {
@@ -285,7 +348,7 @@ pub fn upsert_provider(
 /// 否则下次启动会因找不到 provider 而失败。
 pub fn remove_provider(
     providers: &mut Vec<ProviderEntry>,
-    api_keys: &mut HashMap<String, String>,
+    api_keys: &mut HashMap<String, ApiKeyValues>,
     default_provider: &mut String,
     name: &str,
 ) -> Result<(), String> {
@@ -369,18 +432,42 @@ pub fn reorder_providers(
     Ok(())
 }
 
+/// 查找 api_key 对应的配置值（整个 key 池，考虑大小写兼容）
+///
+/// 需要「这个提供商到底配了哪几把」时用这个；只要一把的调用方用
+/// [lookup_api_key]。
+pub fn lookup_api_key_values<'a>(
+    api_keys: &'a HashMap<String, ApiKeyValues>,
+    provider_name: &str,
+) -> Option<&'a ApiKeyValues> {
+    api_keys
+        .get(&provider_name.to_lowercase())
+        .or_else(|| api_keys.get(provider_name))
+}
+
 /// 查找 api_key 对应的配置键名（考虑大小写兼容）
 ///
 /// v1.0.375 起键名统一小写，但历史数据可能仍是原始大小写（甚至含中文，
 /// 中文不受 to_lowercase 影响）。查找时两种都试，找不到返回 None。
+///
+/// 一个提供商配了多把 key 时返回**第一把**（优先级最高的那把）。
 pub fn lookup_api_key<'a>(
-    api_keys: &'a HashMap<String, String>,
+    api_keys: &'a HashMap<String, ApiKeyValues>,
     provider_name: &str,
 ) -> Option<&'a str> {
-    api_keys
-        .get(&provider_name.to_lowercase())
-        .or_else(|| api_keys.get(provider_name))
-        .map(|s| s.as_str())
+    lookup_api_key_values(api_keys, provider_name).and_then(|values| values.first())
+}
+
+/// 查找某个提供商在 `[api_keys]` 里的**全部**明文 key（考虑大小写兼容）
+///
+/// 已清洗（去空白 / 去重），顺序即优先级。回显时记得脱敏 —— 这个函数给的是明文。
+pub fn lookup_api_keys(
+    api_keys: &HashMap<String, ApiKeyValues>,
+    provider_name: &str,
+) -> Vec<String> {
+    lookup_api_key_values(api_keys, provider_name)
+        .map(|values| values.keys())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -395,6 +482,7 @@ mod tests {
                 model: "a-model".into(),
                 available_models: vec!["a-model".into()],
                 api_key_env: None,
+                api_key_envs: Vec::new(),
                 base_url: None,
                 secret_key_env: None,
                 send_stream_options: false,
@@ -407,6 +495,7 @@ mod tests {
                 model: "b-model".into(),
                 available_models: vec!["b-model".into()],
                 api_key_env: None,
+                api_key_envs: Vec::new(),
                 base_url: None,
                 secret_key_env: None,
                 send_stream_options: false,
@@ -529,7 +618,10 @@ mod tests {
     fn rename_migrates_api_key_and_default() {
         let mut ps = providers_fixture();
         let mut keys = HashMap::new();
-        keys.insert("beta".to_string(), "secret-key".to_string());
+        keys.insert(
+            "beta".to_string(),
+            ApiKeyValues::Single("secret-key".to_string()),
+        );
         let mut dp = String::from("beta");
         let mut dm = String::from("b-model");
 
@@ -539,7 +631,7 @@ mod tests {
 
         assert_eq!(out.renamed_from.as_deref(), Some("beta"));
         assert_eq!(
-            keys.get("beta-renamed").map(|s| s.as_str()),
+            keys.get("beta-renamed").and_then(|v| v.first()),
             Some("secret-key"),
             "重命名后明文 key 必须跟着迁移，否则等于丢 key"
         );
@@ -557,7 +649,10 @@ mod tests {
         let mut ps = providers_fixture();
         ps[1].name = "Beta".to_string();
         let mut keys = HashMap::new();
-        keys.insert("Beta".to_string(), "legacy-key".to_string());
+        keys.insert(
+            "Beta".to_string(),
+            ApiKeyValues::Single("legacy-key".to_string()),
+        );
         let mut dp = String::from("Beta");
         let mut dm = String::new();
 
@@ -566,7 +661,7 @@ mod tests {
         upsert_provider(&mut ps, &mut keys, &mut dp, &mut dm, r).unwrap();
 
         assert_eq!(
-            keys.get("beta2").map(|s| s.as_str()),
+            keys.get("beta2").and_then(|v| v.first()),
             Some("legacy-key"),
             "应能从历史原始大小写键迁移到统一小写的新键，否则等于丢 key"
         );
@@ -590,7 +685,10 @@ mod tests {
     fn setting_api_key_env_clears_plaintext_key() {
         let mut ps = providers_fixture();
         let mut keys = HashMap::new();
-        keys.insert("alpha".to_string(), "plain".to_string());
+        keys.insert(
+            "alpha".to_string(),
+            ApiKeyValues::Single("plain".to_string()),
+        );
         let mut dp = String::new();
         let mut dm = String::new();
 
@@ -647,7 +745,123 @@ mod tests {
         upsert_provider(&mut ps, &mut keys, &mut dp, &mut dm, r).unwrap();
 
         // 键名统一小写（v1.0.375 约定），值去掉首尾空白
-        assert_eq!(keys.get("newprov").map(|s| s.as_str()), Some("sk-abc"));
+        assert_eq!(keys.get("newprov").and_then(|v| v.first()), Some("sk-abc"));
+    }
+
+    // ── 多把 key（轮换池） ──────────────────────────────────────────────────
+
+    #[test]
+    fn plaintext_key_pool_is_written_in_priority_order() {
+        let mut ps = providers_fixture();
+        let mut keys = HashMap::new();
+        let mut dp = String::new();
+        let mut dm = String::new();
+
+        let mut r = req("Pool");
+        r.api_keys = Some(vec![
+            "  sk-first ".to_string(),
+            "".to_string(),
+            "sk-second".to_string(),
+            "sk-first".to_string(),
+        ]);
+        upsert_provider(&mut ps, &mut keys, &mut dp, &mut dm, r).unwrap();
+
+        let values = keys.get("pool").expect("应写入小写键");
+        assert_eq!(
+            values.keys(),
+            vec!["sk-first".to_string(), "sk-second".to_string()],
+            "顺序即优先级；空白与重复的要被洗掉"
+        );
+        assert!(
+            matches!(values, ApiKeyValues::Many(_)),
+            "两把以上才写成数组"
+        );
+    }
+
+    #[test]
+    fn single_key_in_pool_keeps_legacy_string_shape() {
+        // 只给一把 → Single，落盘仍是字符串：旧版本二进制也能读这份配置
+        let mut ps = providers_fixture();
+        let mut keys = HashMap::new();
+        let mut dp = String::new();
+        let mut dm = String::new();
+
+        let mut r = req("alpha");
+        r.api_keys = Some(vec!["sk-alone".to_string()]);
+        upsert_provider(&mut ps, &mut keys, &mut dp, &mut dm, r).unwrap();
+
+        assert_eq!(
+            keys.get("alpha"),
+            Some(&ApiKeyValues::Single("sk-alone".to_string()))
+        );
+    }
+
+    #[test]
+    fn empty_pool_request_keeps_existing_keys() {
+        // GUI 回显的是掩码；用户没重新填 key 时保存，不能把真 key 清掉
+        let mut ps = providers_fixture();
+        let mut keys = HashMap::new();
+        keys.insert(
+            "alpha".to_string(),
+            ApiKeyValues::Many(vec!["sk-a".into(), "sk-b".into()]),
+        );
+        let mut dp = String::new();
+        let mut dm = String::new();
+
+        let mut r = req("alpha");
+        r.api_keys = Some(vec![]);
+        upsert_provider(&mut ps, &mut keys, &mut dp, &mut dm, r).unwrap();
+
+        assert_eq!(
+            lookup_api_keys(&keys, "alpha"),
+            vec!["sk-a".to_string(), "sk-b".to_string()],
+            "空请求 = 不改动，而不是清空"
+        );
+    }
+
+    #[test]
+    fn env_pool_is_replaced_and_joined_with_primary_name() {
+        let mut ps = providers_fixture();
+        ps[0].api_key_env = Some("OLD_A".into());
+        ps[0].api_key_envs = vec!["OLD_B".into()];
+        let mut keys = HashMap::new();
+        let mut dp = String::new();
+        let mut dm = String::new();
+
+        let mut r = req("alpha");
+        r.api_key_envs = Some(vec!["NEW_B".into(), "NEW_B".into(), " ".into()]);
+        upsert_provider(&mut ps, &mut keys, &mut dp, &mut dm, r).unwrap();
+
+        assert_eq!(
+            ps[0].api_key_env.as_deref(),
+            Some("OLD_A"),
+            "None = 不动主名"
+        );
+        assert_eq!(
+            ps[0].env_var_names(),
+            vec!["OLD_A".to_string(), "NEW_B".to_string()],
+            "追加池整体替换，并与主名合成有序去重的池"
+        );
+    }
+
+    #[test]
+    fn env_pool_clears_plaintext_too() {
+        // 与历史 api_key_env 行为一致：只要有任何一把来自 env，就不留明文
+        let mut ps = providers_fixture();
+        let mut keys = HashMap::new();
+        keys.insert(
+            "alpha".to_string(),
+            ApiKeyValues::Many(vec!["sk-a".into(), "sk-b".into()]),
+        );
+        let mut dp = String::new();
+        let mut dm = String::new();
+
+        let mut r = req("alpha");
+        r.api_key_envs = Some(vec!["ALPHA_B".into()]);
+        let out = upsert_provider(&mut ps, &mut keys, &mut dp, &mut dm, r).unwrap();
+
+        assert!(out.plaintext_key_cleared);
+        assert!(!keys.contains_key("alpha"));
     }
 
     #[test]
@@ -685,7 +899,7 @@ mod tests {
     fn remove_deletes_entry_and_its_key() {
         let mut ps = providers_fixture();
         let mut keys = HashMap::new();
-        keys.insert("beta".to_string(), "k".into());
+        keys.insert("beta".to_string(), ApiKeyValues::Single("k".into()));
         let mut dp = String::from("beta");
         let _dm = String::from("b-model");
 
@@ -711,7 +925,10 @@ mod tests {
         let mut ps = providers_fixture();
         ps[1].name = "Beta".into();
         let mut keys = HashMap::new();
-        keys.insert("BETA".to_string(), "leftover-secret".into());
+        keys.insert(
+            "BETA".to_string(),
+            ApiKeyValues::Single("leftover-secret".into()),
+        );
         let mut dp = String::new();
 
         remove_provider(&mut ps, &mut keys, &mut dp, "Beta").unwrap();
@@ -727,8 +944,11 @@ mod tests {
         // 大小写不敏感清理不能误伤别的 provider
         let mut ps = providers_fixture();
         let mut keys = HashMap::new();
-        keys.insert("alpha".to_string(), "keep-me".into());
-        keys.insert("gamma".to_string(), "keep-me-too".into());
+        keys.insert("alpha".to_string(), ApiKeyValues::Single("keep-me".into()));
+        keys.insert(
+            "gamma".to_string(),
+            ApiKeyValues::Single("keep-me-too".into()),
+        );
         let mut dp = String::new();
 
         remove_provider(&mut ps, &mut keys, &mut dp, "beta").unwrap();
@@ -800,11 +1020,17 @@ mod tests {
     #[test]
     fn lookup_api_key_tries_lowercase_then_exact() {
         let mut keys = HashMap::new();
-        keys.insert("openrouter".to_string(), "lower".into());
+        keys.insert(
+            "openrouter".to_string(),
+            ApiKeyValues::Single("lower".into()),
+        );
         assert_eq!(lookup_api_key(&keys, "OpenRouter"), Some("lower"));
 
         let mut legacy = HashMap::new();
-        legacy.insert("MixedCase".to_string(), "legacy".into());
+        legacy.insert(
+            "MixedCase".to_string(),
+            ApiKeyValues::Single("legacy".into()),
+        );
         assert_eq!(lookup_api_key(&legacy, "MixedCase"), Some("legacy"));
     }
 }

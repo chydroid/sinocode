@@ -306,6 +306,7 @@ impl BedrockProvider {
                 .header("x-amz-date", &sig.amz_date)
                 .header("x-amz-content-sha256", &sig.content_sha256),
             DEFAULT_MAX_RETRIES,
+            self.config.retry_on_rate_limit,
             None,
         )
         .await?;
@@ -411,6 +412,7 @@ impl ModelProvider for BedrockProvider {
                 .header("x-amz-content-sha256", &sig.content_sha256)
                 .body(body_bytes),
             DEFAULT_MAX_RETRIES,
+            self.config.retry_on_rate_limit,
             request.cancel_token.as_ref(),
         )
         .await?;
@@ -572,6 +574,7 @@ impl ModelProvider for BedrockProvider {
                     .header("x-amz-content-sha256", &sig.content_sha256)
                     .body(body_bytes),
                 DEFAULT_MAX_RETRIES,
+                self.config.retry_on_rate_limit,
                 request.cancel_token.as_ref(),
             ),
         )

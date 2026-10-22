@@ -555,6 +555,7 @@ mod tests {
             model: model.to_string(),
             available_models: vec![model.to_string()],
             api_key_env: None,
+            api_key_envs: Vec::new(),
             base_url: None,
             secret_key_env: None,
             send_stream_options: false,

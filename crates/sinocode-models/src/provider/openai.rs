@@ -245,6 +245,7 @@ impl ModelProvider for OpenAiProvider {
             &self.client,
             self.client.post(&url).json(&body),
             DEFAULT_MAX_RETRIES,
+            self.config.retry_on_rate_limit,
             request.cancel_token.as_ref(),
         )
         .await?;
@@ -347,6 +348,7 @@ impl ModelProvider for OpenAiProvider {
                 &self.client,
                 self.client.post(&url).json(&body),
                 DEFAULT_MAX_RETRIES,
+                self.config.retry_on_rate_limit,
                 request.cancel_token.as_ref(),
             ),
         )
@@ -375,6 +377,7 @@ impl ModelProvider for OpenAiProvider {
                             &self.client,
                             self.client.post(&url).json(&body),
                             DEFAULT_MAX_RETRIES,
+                            self.config.retry_on_rate_limit,
                             request.cancel_token.as_ref(),
                         ),
                     )
@@ -456,7 +459,14 @@ impl ModelProvider for OpenAiProvider {
         if let Some(api_key) = &self.config.api_key {
             req = req.bearer_auth(api_key.clone());
         }
-        let response = request_with_retry(&self.client, req, DEFAULT_MAX_RETRIES, None).await?;
+        let response = request_with_retry(
+            &self.client,
+            req,
+            DEFAULT_MAX_RETRIES,
+            self.config.retry_on_rate_limit,
+            None,
+        )
+        .await?;
 
         if !response.status().is_success() {
             let status = response.status();

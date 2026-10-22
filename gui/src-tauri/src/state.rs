@@ -841,12 +841,16 @@ impl AppState {
                 base_url,
                 available_models,
             } = entry;
-            let api_key = config.get_api_key(&name);
-            let secret_key = config.api_keys.get(&format!("{}_secret", name)).cloned();
+            let keys = config.get_api_keys(&name);
+            let secret_key = config
+                .api_keys
+                .get(&format!("{}_secret", name))
+                .and_then(|values| values.first())
+                .map(|key| key.to_string());
             let Some(mut provider_config) = Self::build_provider_config(
                 &provider_type,
                 &model,
-                api_key,
+                keys.first().cloned(),
                 secret_key,
                 &available_models,
             ) else {
@@ -858,6 +862,17 @@ impl AppState {
 
             match create_provider(provider_config) {
                 Ok(provider) => {
+                    // 同一个提供商配了多把 key 时升级为轮换池。
+                    //
+                    // 这条 rebuild_router 路径是 GUI 自己的构造链路，没走 core 的
+                    // create_provider_from_entry —— 判定与包装必须共用同一个函数，
+                    // 否则「GUI 里配了多把 key、实际只有第一把生效」。
+                    let provider = sinocode_core::config::with_key_pool(
+                        &name,
+                        &provider_type,
+                        provider,
+                        &keys,
+                    );
                     let route_config = match provider_type.as_str() {
                         "anthropic" => Some(RouterConfig::anthropic()),
                         _ => None,

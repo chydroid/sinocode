@@ -41,6 +41,7 @@ import { useTheme } from "../hooks/useTheme";
 import { parseOutputStyle } from "../utils/settingsParsers";
 import { useI18n, type Language, type TranslationKey } from "../i18n";
 import FeishuSettingsSection from "./FeishuSettingsSection";
+import { ProviderKeyPool, AddKeyButton, keyPoolOf, withFirstKey } from "./ProviderKeyPool";
 
 interface SettingsProps {
   onClose: () => void;
@@ -440,6 +441,7 @@ export default function Settings({ onClose }: SettingsProps) {
     is_active: boolean;
     base_url?: string;
     api_key_env?: string;
+    api_key_envs?: string[];
   } | null>(null);
   const [providerDialogForm, setProviderDialogForm] = useState({
     provider_type: "mimo",
@@ -450,6 +452,10 @@ export default function Settings({ onClose }: SettingsProps) {
     use_env: true,
     api_key_env: "",
     available_models: [] as string[],
+    // 多把凭据的「第 2..N 把」（第 1 把就是上面的 api_key / api_key_env）。
+    // 顺序即优先级：运行期第一把返回 429/配额错误时，按此顺序无缝换下一把。
+    extra_keys: [] as string[],
+    extra_envs: [] as string[],
   });
   const [providerDialogTesting, setProviderDialogTesting] = useState(false);
   const [providerDialogTestResult, setProviderDialogTestResult] = useState<{ type: "success" | "error"; message: string } | null>(null);
@@ -611,7 +617,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
           const providerInfo = findProvider(providerKey);
           setModelDraft({
             default_provider: providerKey,
-            api_key: result.api_keys?.[providerKey] ?? "",
+            api_key: keyPoolOf(result.api_keys, providerKey)[0] ?? "",
             base_url: result.base_url ?? providerInfo?.baseUrl ?? "",
             default_model: result.default_model ?? providerInfo?.models?.[0] ?? "",
             context_window: result.context_window ?? 200000,
@@ -631,7 +637,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
           setIsLoading(false);
           (async () => {
             try {
-              const plainKey = result.api_keys?.[providerKey] ?? "";
+              const plainKey = keyPoolOf(result.api_keys, providerKey)[0] ?? "";
               const models = await invoke<string[]>("fetch_provider_models", {
                 providerType: providerKey,
                 apiKey: plainKey,
@@ -746,8 +752,9 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
   const customInstructionsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingApiKeysRef = useRef<Record<string, string>>({});
   const saveApiKey = useCallback(async (provider: string, value: string) => {
-    // 立即更新本地状态
-    setConfig(prev => prev ? { ...prev, api_keys: { ...prev.api_keys, [provider]: value } } : prev);
+    // 立即更新本地状态：只替换第 1 把，保留 2..N（与后端 api_key.<provider> 同语义，
+    // 否则在密钥管理里改一次密钥就把整个轮换池压成了一把）
+    setConfig(prev => prev ? { ...prev, api_keys: { ...prev.api_keys, [provider]: withFirstKey(prev.api_keys?.[provider], value) } } : prev);
     // 防抖保存到后端
     if (apiKeyTimerRef.current[provider]) {
       clearTimeout(apiKeyTimerRef.current[provider]!);
@@ -822,7 +829,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
       setConfig(prev => prev ? {
         ...prev,
         default_provider: modelDraft.default_provider,
-        api_keys: { ...prev.api_keys, [providerKey]: modelDraft.api_key },
+        api_keys: { ...prev.api_keys, [providerKey]: withFirstKey(prev.api_keys?.[providerKey], modelDraft.api_key) },
         base_url: modelDraft.base_url,
         default_model: modelDraft.default_model,
         context_window: modelDraft.context_window,
@@ -947,7 +954,8 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
       ...prev,
       default_provider: provider,
       // v1.0.375: api_keys 键后端统一用小写，前端也需 toLowerCase 匹配
-      api_key: config?.api_keys?.[provider] ?? config?.api_keys?.[provider.toLowerCase()] ?? "",
+      // 多把池只回填第 1 把：这张快捷卡片改的是首把，2..N 由后端按原样保留
+      api_key: keyPoolOf(config?.api_keys, provider)[0] ?? "",
       base_url: baseUrl,
       default_model: defaultModel,
     }));
@@ -963,7 +971,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
       if (!mountedRef.current) return;
       setFetchingModels(true);
       try {
-        const plainKey = config?.api_keys?.[provider] ?? config?.api_keys?.[provider.toLowerCase()] ?? "";
+        const plainKey = keyPoolOf(config?.api_keys, provider)[0] ?? "";
         const models = await invoke<string[]>("fetch_provider_models", {
           providerType: provider,
           apiKey: plainKey,
@@ -1168,6 +1176,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
         is_active: boolean;
         base_url?: string;
         api_key_env?: string;
+        api_key_envs?: string[];
       }>>("list_configured_providers");
       if (!mountedRef.current) return;
       setConfiguredProviders(providers);
@@ -1405,6 +1414,8 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
       use_env: true,
       api_key_env: "",
       available_models: defaultProvider?.models ?? [],
+      extra_keys: [],
+      extra_envs: [],
     });
     setProviderDialogTestResult(null);
     setProviderDialogFetchError(null);
@@ -1421,6 +1432,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     is_active: boolean;
     base_url?: string;
     api_key_env?: string;
+    api_key_envs?: string[];
   }) => {
     setEditingProvider(provider);
     // 清洗可能被污染的模型数据：默认模型不能是内部标记 __sinocode_auto__，
@@ -1440,24 +1452,25 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     const providerType = dropdownValues.has(rawType) ? rawType : "custom";
     const envFromProvider = provider.api_key_env || "";
     // v1.0.375: api_keys 键后端统一用小写，前端也需 toLowerCase 匹配
-    const providerNameLower = provider.name.toLowerCase();
-    // 取值时用「非空（trim 后）」判断：历史数据里可能存在键存在但值为空串的情况，
-    // 直接 !!(...) 会把空串当成「没有 key」，导致默认错误切到环境变量模式、
+    // 取值时按「非空」判断：历史数据里可能存在键存在但值为空串的情况，
+    // 直接判真会把空串当成「没有 key」，导致默认错误切到环境变量模式、
     // 且切回明文模式时 API Key 框为空（v1.0.463 修复）。
-    const rawKey = (config?.api_keys?.[provider.name] ?? config?.api_keys?.[providerNameLower]) ?? "";
-    const existingKey = rawKey.trim();
-    const hasPlainKey = existingKey.length > 0;
+    const plainPool = keyPoolOf(config?.api_keys, provider.name).map(k => k.trim()).filter(Boolean);
+    const extraEnvPool = (provider.api_key_envs ?? []).map(n => n.trim()).filter(Boolean);
     setProviderDialogForm({
       provider_type: providerType,
       name: provider.name,
       base_url: provider.base_url || "",
       model: cleanModel,
-      // 有明文 key 时回填，避免用户切到明文模式后框为空、被迫重输一遍
-      api_key: existingKey,
+      // 有明文 key 时回填第一把，避免用户切到明文模式后框为空、被迫重输一遍
+      api_key: plainPool[0] ?? "",
       // 有明文 key 且未配置 env → 默认明文模式；否则默认环境变量模式
-      use_env: !!envFromProvider || !hasPlainKey,
+      use_env: !!envFromProvider || plainPool.length === 0,
       api_key_env: envFromProvider,
       available_models: cleanModels,
+      // 第 2..N 把：明文池剩余部分、追加的环境变量名（顺序即优先级）
+      extra_keys: plainPool.slice(1),
+      extra_envs: extraEnvPool,
     });
     setProviderDialogTestResult(null);
     setProviderDialogFetchError(null);
@@ -1500,6 +1513,35 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
       setProviderDialogEnvCheckedName(name);
     }
   }, []);
+
+  // 供 ProviderKeyPool 逐行使用的存在性检查：只看这一行，不写父组件的单行状态
+  const envVarExists = useCallback(async (name: string) => {
+    try {
+      const value = await invoke<string | null>("get_env_var", { key: name.trim() });
+      return !!value && value.trim().length > 0;
+    } catch {
+      // 读不到不等于不存在（可能是权限问题），不谎报「未设置」
+      return true;
+    }
+  }, []);
+
+  // 把「第 1 把 + 追加行」合成后端要的完整凭据池（顺序即优先级，空白行剔除）
+  //
+  // env 模式不下发明文池：对话框打开时明文框里回填的是**已保存的真 key**，
+  // 若一并提交就等于把它重新落盘一遍。
+  // 明文池为空时传 null —— 后端据此「不改动已有值」，避免一次普通保存
+  // 把用户没重新输入的密钥清掉。
+  // env 名池则**始终下发**（含空数组）：它是配置条目里的字段，对话框打开时
+  // 已回填整组，空数组就代表用户真的把追加行都删了；传 null 会让「删掉最后一把
+  // 环境变量」静默失效。
+  const dialogCredentialPool = useCallback(() => {
+    const { use_env, api_key, extra_keys, extra_envs } = providerDialogForm;
+    if (use_env) {
+      return { apiKeys: null, apiKeyEnvs: extra_envs.map((n) => n.trim()).filter(Boolean) };
+    }
+    const pool = [api_key, ...extra_keys].map((k) => k.trim()).filter(Boolean);
+    return { apiKeys: pool.length > 0 ? pool : null, apiKeyEnvs: null };
+  }, [providerDialogForm]);
 
   // 变量名或模式变化时自动检查（防抖 300ms，避免逐字输入时反复 invoke）
   useEffect(() => {
@@ -1616,6 +1658,9 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
         secretKey: null,
         // v1.0.324：env 模式传环境变量名（留空回退到 {TYPE}_API_KEY），后端从进程环境读取
         apiKeyEnv: use_env ? (api_key_env.trim() || `${provider_type.toUpperCase()}_API_KEY`) : null,
+        // 多把凭据：整池下发，后端据此组轮换池并逐把探活 —— 第一把已超额时
+        // 仍应测通（运行期本来就会换到下一把），否则界面会误报「连接失败」。
+        ...dialogCredentialPool(),
       });
       setProviderDialogTestResult({ type: "success", message: result });
     } catch (err) {
@@ -1623,7 +1668,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     } finally {
       setProviderDialogTesting(false);
     }
-  }, [providerDialogForm]);
+  }, [providerDialogForm, dialogCredentialPool]);
 
   // 保存对话框中的提供商配置（一次可保存多个模型，其中一个是默认模型）
   const saveProviderDialog = useCallback(async () => {
@@ -1665,6 +1710,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
           secretKey: null,
           // v1.0.324：env 模式传环境变量名（留空回退到 {TYPE}_API_KEY）
           apiKeyEnv: use_env ? (api_key_env.trim() || `${provider_type.toUpperCase()}_API_KEY`) : null,
+          ...dialogCredentialPool(),
         });
         setProviderDialogTestResult({ type: "success", message: testResult });
       } catch (err) {
@@ -1690,6 +1736,8 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
       availableModels: effectiveModels,
       apiKey: use_env ? null : (api_key.trim() || null),
       apiKeyEnv: use_env ? api_key_env.trim() : null,
+      // 多把凭据池（第 2..N 把）；null 表示「这次没碰这一项」，后端保持原值
+      ...dialogCredentialPool(),
     });
 
     toast("success", editingProvider ? `提供商「${name.trim()}」已更新` : `提供商「${name.trim()}」已添加`);
@@ -1698,7 +1746,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     await loadConfiguredProviders();
     window.dispatchEvent(new CustomEvent("config-changed"));
     closeProviderDialog();
-  }, [providerDialogForm, editingProvider, loadConfiguredProviders, closeProviderDialog]);
+  }, [providerDialogForm, dialogCredentialPool, editingProvider, loadConfiguredProviders, closeProviderDialog]);
 
   // 设置提供商为默认
   const setProviderAsDefault = useCallback(async (name: string) => {
@@ -3066,18 +3114,28 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
               </div>
               <p className="text-xs text-text-tertiary mb-3">
                 管理各提供商的 API 密钥。密钥将安全存储在配置文件中，也可通过环境变量设置。
+                每行编辑的是该提供商的第 1 把密钥；要给同一个提供商配多把（额度耗尽时自动轮换），
+                请在上方提供商卡片的「编辑」里添加。
               </p>
 
               <div className="space-y-2">
-                {Object.entries(config.api_keys || {}).map(([key, value]) => (
+                {Object.entries(config.api_keys || {}).map(([key, pool]) => (
                   <div key={key} className="flex items-center gap-2">
-                    <label className="text-xs text-text-tertiary w-32 flex-shrink-0 truncate" title={key}>
+                    {/* 每行是一个提供商：编辑的是池里的第 1 把，后面的把原样保留
+                        （增删整池在「编辑提供商」对话框里做） */}
+                    <label
+                      className="text-xs text-text-tertiary w-32 flex-shrink-0 truncate"
+                      title={pool.length > 1 ? `${key}（共 ${pool.length} 把，顺序即优先级；在提供商编辑页管理整池）` : key}
+                    >
                       {key}
+                      {pool.length > 1 && (
+                        <span className="ml-1 text-2xs text-accent">×{pool.length}</span>
+                      )}
                     </label>
                     <div className="relative flex-1">
                       <input
                         type={showApiKey[key] ? "text" : "password"}
-                        value={value || ''}
+                        value={pool[0] ?? ''}
                         onChange={e => saveApiKey(key, e.target.value)}
                         className="input w-full pr-8"
                         placeholder={`输入 ${key} 密钥...`}
@@ -4611,24 +4669,53 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                         </>
                       )}
                     </p>
+                    <ProviderKeyPool
+                      kind="env"
+                      values={providerDialogForm.extra_envs}
+                      onChange={(next) => setProviderDialogForm(prev => ({ ...prev, extra_envs: next }))}
+                      placeholder="追加的环境变量名，例如 DEEPSEEK_API_KEY_2"
+                      check={envVarExists}
+                    />
+                    <AddKeyButton
+                      onClick={() => setProviderDialogForm(prev => ({ ...prev, extra_envs: [...prev.extra_envs, ""] }))}
+                      label="再加一把环境变量"
+                    />
                   </div>
                 ) : (
-                  <div className="relative">
-                    <input
-                      type={showApiKey[providerDialogForm.name] ? "text" : "password"}
-                      value={providerDialogForm.api_key}
-                      onChange={(e) => setProviderDialogForm(prev => ({ ...prev, api_key: e.target.value }))}
-                      placeholder="输入 API Key...（不推荐，有泄露风险）"
-                      className="input w-full pr-8"
+                  <div className="space-y-1.5">
+                    <div className="relative">
+                      <input
+                        type={showApiKey[providerDialogForm.name] ? "text" : "password"}
+                        value={providerDialogForm.api_key}
+                        onChange={(e) => setProviderDialogForm(prev => ({ ...prev, api_key: e.target.value }))}
+                        placeholder="输入 API Key...（不推荐，有泄露风险）"
+                        className="input w-full pr-8"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowApiKey(prev => ({ ...prev, [providerDialogForm.name]: !prev[providerDialogForm.name] }))}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-text-tertiary hover:text-text transition-colors"
+                      >
+                        <FiEye className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <ProviderKeyPool
+                      kind="secret"
+                      values={providerDialogForm.extra_keys}
+                      onChange={(next) => setProviderDialogForm(prev => ({ ...prev, extra_keys: next }))}
+                      placeholder="追加一把 API Key（第 2..N 把）"
                     />
-                    <button
-                      type="button"
-                      onClick={() => setShowApiKey(prev => ({ ...prev, [providerDialogForm.name]: !prev[providerDialogForm.name] }))}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 text-text-tertiary hover:text-text transition-colors"
-                    >
-                      <FiEye className="w-3.5 h-3.5" />
-                    </button>
+                    <AddKeyButton
+                      onClick={() => setProviderDialogForm(prev => ({ ...prev, extra_keys: [...prev.extra_keys, ""] }))}
+                      label="再加一把 API Key"
+                    />
                   </div>
+                )}
+                {(providerDialogForm.extra_keys.length > 0 || providerDialogForm.extra_envs.length > 0) && (
+                  <p className="mt-1 text-2xs text-text-tertiary">
+                    多把凭据按顺序使用：只有当前这把返回 429 / 额度耗尽才无缝换下一把，
+                    来回两轮全部失败才会切到其它提供商。
+                  </p>
                 )}
                 {editingProvider && !providerDialogForm.use_env && (
                   <p className="mt-1 text-xs text-text-tertiary">留空则保留原有 API Key</p>

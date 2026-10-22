@@ -25,7 +25,7 @@
 //! `crates/sinocode-core/src/config.rs` 里的单元测试（它有 `test_config_paths`
 //! 之类的纯函数用例），**不要**在集成测试里碰真实环境。
 
-use sinocode_core::config::{ProviderEntry, SinoCodeConfig};
+use sinocode_core::config::{ApiKeyValues, ProviderEntry, SinoCodeConfig};
 use sinocode_core::provider_config::{
     lookup_api_key, remove_provider, reorder_providers, sanitize_model_list, upsert_provider,
     validate_provider_name, ProviderUpsertRequest,
@@ -49,6 +49,7 @@ fn entry(name: &str, model: &str) -> ProviderEntry {
         model: model.to_string(),
         available_models: vec![model.to_string()],
         api_key_env: None,
+        api_key_envs: Vec::new(),
         base_url: None,
         secret_key_env: None,
         send_stream_options: false,
@@ -88,6 +89,8 @@ fn user_can_configure_provider_from_scratch_without_gui() {
             // 推荐路径：只记环境变量名，明文不落盘
             api_key_env: Some("MY_PROXY_KEY".into()),
             api_key: None,
+            api_key_envs: None,
+            api_keys: None,
             set_as_default: true,
             original_name: None,
         },
@@ -147,6 +150,8 @@ fn multiple_providers_coexist_independently() {
                 available_models: vec![model.into()],
                 api_key_env: Some(env.into()),
                 api_key: None,
+                api_key_envs: None,
+                api_keys: None,
                 set_as_default: false,
                 original_name: None,
             },
@@ -180,7 +185,10 @@ fn multiple_providers_coexist_independently() {
 #[test]
 fn lookup_api_key_handles_chinese_provider_name() {
     let mut keys = HashMap::new();
-    keys.insert("小红书dots".to_string(), "secret".to_string());
+    keys.insert(
+        "小红书dots".to_string(),
+        ApiKeyValues::Single("secret".into()),
+    );
     assert_eq!(lookup_api_key(&keys, "小红书dots"), Some("secret"));
 }
 
@@ -258,7 +266,7 @@ fn plaintext_key_only_persists_when_explicitly_given() {
             .unwrap()
             .api_keys
             .get("explicit")
-            .map(|s| s.as_str()),
+            .and_then(|v| v.first()),
         Some("sk-plain"),
         "用户显式要求明文时应保存"
     );
@@ -336,7 +344,8 @@ fn removing_default_provider_resets_to_first_remaining() {
     }
     cfg.general.default_provider = "a".into();
     // 键必须放在 cfg.api_keys 里 —— 下面传给 remove_provider 的就是它
-    cfg.api_keys.insert("a".to_string(), "sk-a".to_string());
+    cfg.api_keys
+        .insert("a".to_string(), ApiKeyValues::Single("sk-a".to_string()));
 
     let providers = &mut cfg.general.providers;
     let api_keys = &mut cfg.api_keys;

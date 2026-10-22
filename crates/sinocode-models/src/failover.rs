@@ -23,8 +23,12 @@ use serde::{Deserialize, Serialize};
 /// J5-004
 /// 检测错误文本是否表示凭据失败（OAuth token 过期、API key 无效等）。
 ///
-/// 凭据失败的关键特性：**同一 provider 的所有路由都会失败**（因为它们共享凭据）。
+/// 凭据失败的关键特性：**同一 provider 的、共用这一份凭据的所有路由都会失败**。
 /// 因此故障转移时应跳过同 provider 的全部路由，而非仅跳过失败的路由。
+///
+/// 注意：一个 provider 配了多把 API Key 时（[crate::provider::MultiKeyProvider]），
+/// 各 key **不再共享凭据**，所以这个「整组跳过」的前提只在**池内全部 key 都试过**
+/// 之后才成立 —— MultiKeyProvider 会先在池内轮换，坏 key 只冷却它自己。
 ///
 /// 识别的关键词模式覆盖：
 /// - OAuth 类：token refresh failed / refresh_token_invalidated / re-authenticate /
@@ -121,20 +125,16 @@ impl FailoverDecision {
     }
 }
 
-/// 按错误消息分类故障转移决策
+/// 判断错误文本是否属于「配额耗尽 / 速率限制」类。
 ///
-/// 根据错误文本中的标记词决定故障转移策略：
-/// - 瞬时传输错误 → `None`（同 provider 重试，网络问题会自行恢复）
-/// - 上下文超限 / 413 → `RetryNextProvider`（换更大上下文窗口的 provider）
-/// - 配额耗尽 / 402 / 429 → `RetryAndMarkUnavailable`（标记不可用并切换）
-/// - 认证/凭据失败 / 401 / 403 → `RetryAndMarkUnavailable`（J5-004：标记不可用并切换）
-/// - 其他未知错误 → `None`（保守策略，不切换）
-pub fn classify_failover_error_message(error_message: &str) -> FailoverDecision {
+/// 这类失败是**凭据作用域**的：同一提供商换一把 API Key 就可能立刻恢复，
+/// 因此 [crate::provider::MultiKeyProvider] 据此决定「换 key 重试」而不是
+/// 直接放弃整个提供商。抽成独立函数也是为了和
+/// [error_looks_like_credential_failure]（凭据本身失效）区分开 —— 两者都
+/// 该换 key，但坏凭据要多冷却一会儿，别反复去撞。
+pub fn error_looks_like_quota_exhaustion(error_message: &str) -> bool {
     let lower = error_message.to_ascii_lowercase();
-
-    // 1. 配额耗尽 / 付款失败 / 速率限制 → 标记不可用并切换
-
-    let quota_markers = [
+    const QUOTA_MARKERS: &[&str] = &[
         "insufficient_quota",
         "insufficient quota",
         "quota exceeded",
@@ -147,11 +147,24 @@ pub fn classify_failover_error_message(error_message: &str) -> FailoverDecision 
         "credit balance is too low",
         "exceeded your current quota",
     ];
-    // 确保 429/402 作为独立 token 匹配
-    if quota_markers.iter().any(|m| lower.contains(m))
+    QUOTA_MARKERS.iter().any(|m| lower.contains(m))
         || contains_independent_status_code(&lower, "429")
         || contains_independent_status_code(&lower, "402")
-    {
+}
+
+/// 按错误消息分类故障转移决策
+///
+/// 根据错误文本中的标记词决定故障转移策略：
+/// - 瞬时传输错误 → `None`（同 provider 重试，网络问题会自行恢复）
+/// - 上下文超限 / 413 → `RetryNextProvider`（换更大上下文窗口的 provider）
+/// - 配额耗尽 / 402 / 429 → `RetryAndMarkUnavailable`（标记不可用并切换）
+/// - 认证/凭据失败 / 401 / 403 → `RetryAndMarkUnavailable`（J5-004：标记不可用并切换）
+/// - 其他未知错误 → `None`（保守策略，不切换）
+pub fn classify_failover_error_message(error_message: &str) -> FailoverDecision {
+    let lower = error_message.to_ascii_lowercase();
+
+    // 1. 配额耗尽 / 付款失败 / 速率限制 → 标记不可用并切换
+    if error_looks_like_quota_exhaustion(error_message) {
         return FailoverDecision::RetryAndMarkUnavailable;
     }
 

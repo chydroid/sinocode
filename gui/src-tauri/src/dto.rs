@@ -77,8 +77,12 @@ pub(crate) struct AppConfig {
     #[serde(default)]
     pub(crate) default_model: String,
     pub(crate) default_provider: String,
+    /// 每个提供商的明文 API Key 池（按优先级排序）。
+    ///
+    /// 配置里单把 key 仍以字符串落盘（`ApiKeyValues::Single`），这里统一摊平为数组，
+    /// 前端不用区分两种形态。
     #[serde(default)]
-    pub(crate) api_keys: HashMap<String, String>,
+    pub(crate) api_keys: HashMap<String, Vec<String>>,
     pub(crate) theme: String,
     pub(crate) language: String,
     #[serde(default)]

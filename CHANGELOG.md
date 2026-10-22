@@ -6,6 +6,56 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.498] — 2026-10-22
+
+### 新增：同一提供商可配多把 API Key，429/额度耗尽时无缝轮换
+
+提供商额度是按 key 计的：单把 key 打满就会把整个会话降级到别的提供商。现在一个提供商可以配多把凭据，语义是**顺序优先 + 出错才轮换**——平时只用第一把；它返回 429/配额类错误时**立即**换下一把（不在同一把上退避重试）；一轮走完全部仍失败，等 2 秒再探第二轮（限速常按分钟重置）；**来回两轮都失败**才放弃该提供商，交给既有的提供商级 failover。
+
+**配置形态（读旧写旧）**
+
+- `[api_keys]` 的值改为 untagged 枚举 `ApiKeyValues::{Single, Many}`：单把仍序列化成字符串（升级不会把任何人的 config.toml 改写成数组，也不需要迁移脚本），多把写成 `openai = ["sk-a", "sk-b"]`，数组顺序即优先级。
+- 环境变量同样成池：条目上的 `api_key_env`（永远排第一把）+ 新增 `api_key_envs`（第 2..N 把）。env 与明文仍互斥，声明了 env 就清掉同名明文。
+- 保存的三态语义不变：`None` = 不动已有值、`Some(非空)` = 覆盖、`Some(空)` = 清空。历史单值入口（`config set api_key.<provider>`、密钥管理那一行）改成**只替换第 1 把、保留 2..N**，否则改一次密钥就把整个轮换池压成了一把。
+- ⚠️ 降级风险：`[api_keys]` 出现数组形态后，**旧版本二进制读不了**（它按 `String` 解析会失败）。回滚前需先把数组改回单字符串。
+
+**运行期**
+
+- 每把 key 一个独立 provider 实例（凭据烤在 `reqwest::Client` 的 default_headers 里，共享实例改头会有竞态）；`MultiKeyProvider` 对外仍是一个 `ModelProvider`，ModelRouter / AgentLoop / 子代理无感。
+- 池成员把新增的 `ProviderConfig::retry_on_rate_limit` 置 false：额度耗尽型 429 用同一把 key 重试必然再失败，还要吃掉最长 3×60s 的 Retry-After，立即上抛才能把时间让给下一把。默认仍是 true，单 key 行为一字不变。
+- 坏 key 只冷却自己（配额类 30s 起按 2 的幂翻倍、凭据类 600s，上限 600s），状态放实例内的 `Arc<Mutex<..>>`（克隆出的子路由器共享同一份），**不塞进 `provider_health` 全局注册表** —— 否则按提供商列举的诊断与 UI 会出现 `名字#key2` 这类幽灵条目。
+- 全池耗尽时的错误文案保留 `429` token，于是现有 `classify_failover_error_message` 照旧把该提供商标记不可用 —— 提供商级 failover 零改动。
+- 一期范围：OpenAI 兼容全家桶 + Anthropic。文心/Bedrock 的凭据是 key+secret 成对（同一 secret 配不同 key 是错的，文心的 OAuth token 缓存一个提供商也只有一个槽位）、Gemini 的 key 走 URL query、ollama/lmstudio 无凭据，均明确不进池（`provider_type_supports_key_pool` 把关）。
+- 三条 provider 构造路径（core `create_provider_from_entry`、GUI `rebuild_router`、GUI `test_connection`）统一调 `with_key_pool`，避免「GUI 里配了多把、实际只有第一把生效」这类同配置不同行为。
+
+**GUI**：提供商编辑对话框在原「API Key / 环境变量」行下方追加第 2..N 把（逐行显示/隐藏、移除、再加一把；env 行逐个检查变量是否存在，未设置时提示「换到它时仍会失败」）。旧的「API 密钥管理」每行仍是一个提供商，编辑的是首把并显示 `×N` 计数与说明，整池增删去提供商卡片的「编辑」。新组件拆到 `ProviderKeyPool.tsx`（Settings.tsx 已 5200+ 行，受源码体积棘轮约束）。「测试连接」也走池 —— 第一把已超额的提供商仍应测通，否则界面会误报连接失败。
+
+**CLI**：`provider add --key-source plaintext --api-key-stdin` 每行一把 key；`--api-key-envs A,B`（可重复/逗号分隔）；`config set api_keys.<provider> k1,k2`；`provider show` 报出「共 N 把可轮换」（只显掩码）；`provider test` 复用 `create_provider_from_entry`，测的就是轮换后的池。
+
+**安全**：修复 `sinocode-server` 的 `GET /api/config` —— 它此前只掩码字符串值，`[api_keys]` 支持数组后会把明文 key 池整份外泄，现在逐元素掩码。日志与错误文案只出现 `API Key #N` 这类标签，不含 key 内容。
+
+### 顺带随本版发布（此前未提交的在途改动）
+
+- 插件技能声明路径：按清单里的相对路径（`./skills/engineering/tdd`）解析为插件目录内绝对路径，并校验结果仍在插件目录内 —— `../` 越界与绝对路径一律拒绝；同时递归收集含 `SKILL.md` 的目录（最多 3 层，跳过符号链接/`.git`/`node_modules`），兼容 `skills/<技能>` 与 `skills/<分类>/<技能>` 两种布局。
+- `plugin.json` 的 `author` 兼容两种写法：官方包（mattpocock/skills 等）用的是对象形态 `{name,url}`，此前硬声明成 `Option<String>` 会让整个包解析失败、被误判为「非插件包」，安装目录名连带降级成仓库名。改为 untagged 枚举 `PluginAuthor::{Name,Object}`。
+- CLI 退出前暂停（双击 exe 防闪退）改为**仅在 stdin 确是终端时**暂停：Windows 分支原来无条件 `read`，脚本化/管道调用会永久挂死。
+- GUI 中断总结文案与呈现：中断轮不再显示「⚠️ 中断」标题，只留一行「用户已主动终止」，减少多余输出。
+- 上述在途改动顺带清掉一处 `sinocode-plugins` 测试里的 `clippy::needless_borrow`，使 `cargo clippy --workspace --all-targets -- -D warnings` 重新归零。
+
+### 验证
+
+- `cargo test --workspace`：3531 passed / 0 failed / 19 ignored（较上版 +21，含本功能新增用例）。
+- `cargo clippy --workspace --all-targets --no-deps -- -D warnings`：通过，无需豁免（本次把在途改动里 `sinocode-plugins/src/compat.rs` 的一处 `needless_borrow` 一并清掉了）。
+- `crates/sinocode-models/tests/multi_key_rotation.rs`：**真 HTTP 打靶**（进程内 `TcpListener` 假装 OpenAI 端点，第一把恒 429、第二把返回正常补全）两条硬性诉求各一条：
+  - 第一把 429 后**恰好两次请求**（`Bearer key-1` → `Bearer key-2`），证明没有在同一把 key 上退避重试；
+  - 全池 4 次尝试（2 把 × 2 轮）后放弃，且错误判定为 `should_mark_unavailable()` —— 换提供商的时机正是「来回 2 轮全错」。
+- CLI 端到端（本地 mock + 真实 `sinocode.exe`）：`provider add` 一次喂两把 → 配置里落盘成数组 → `provider show` 报「共 2 把可轮换」 → `provider test` 6 ms 内由第二把跑通，mock 侧收到的 Authorization 顺序为 `demo-key-1` → `demo-key-2`。
+- GUI：`npm test`（vitest）370 passed / 1 skipped，`npx tsc --noEmit` 与 `npm run build` 通过；新增 `ProviderKeyPool.test.tsx` 覆盖编号、单行编辑隔离、删行保序、掩码切换、env 未设置告警，以及对话框凭据池的三态语义（env 名池始终下发含空数组，明文池空时传 null 不动已有 key）。
+- `scripts/check-file-sizes.ps1`：448 个文件通过（8 个预警均低于 6000 行上限，Settings.tsx 5256 行）。
+- 未能做：浏览器级 UI 实测。`gui/e2e/smoke.spec.ts`（Playwright）在本机四个用例全部挂在既有的 mock-tauri 缺陷上（页面快照为「应用发生错误」/ `Cannot read properties of undefined (reading 'currentWindow')`），与本功能无关，但意味着界面上只做到了类型检查与单测。
+
+
+
 ## [1.0.497] — 2026-10-22
 
 ### 修复：显式配置的同名共享模型被启动清洗误删

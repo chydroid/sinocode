@@ -30,9 +30,9 @@
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
-use sinocode_core::config::SinoCodeConfig;
+use sinocode_core::config::{ProviderEntry, SinoCodeConfig};
 use sinocode_core::provider_config::{
-    lookup_api_key, remove_provider, reorder_providers, upsert_provider, ProviderUpsertRequest,
+    lookup_api_keys, remove_provider, reorder_providers, upsert_provider, ProviderUpsertRequest,
 };
 
 /// provider 子命令
@@ -155,6 +155,13 @@ pub struct ProviderAddArgs {
     #[arg(long)]
     pub api_key_env: Option<String>,
 
+    /// 追加的 API Key 环境变量名（可重复，也可逗号分隔）
+    ///
+    /// 与 `--api-key-env` 一起构成这个提供商的 key 池：`--api-key-env` 永远是第一把，
+    /// 追加的按给出顺序排在后面。第一把返回 429/配额错误时运行期自动切到下一把。
+    #[arg(long = "api-key-envs", value_delimiter = ',')]
+    pub api_key_envs: Vec<String>,
+
     /// API Key 的来源方式
     #[arg(long, value_enum, default_value = "env")]
     pub key_source: KeySource,
@@ -219,38 +226,49 @@ fn save_to(config: &SinoCodeConfig, path: &std::path::Path) -> Result<()> {
         .with_context(|| format!("保存配置到 {} 失败", path.display()))
 }
 
-/// 收集明文 API Key（按 key_source 决定来源）
+/// 收集明文 API Key 池（按 key_source 决定来源）
 ///
-/// 返回 `Ok(None)` 表示不需要写入明文 key。
-fn collect_plaintext_key(args: &ProviderAddArgs) -> Result<Option<String>> {
-    match args.key_source {
-        KeySource::Env => Ok(None),
+/// 返回空 Vec 表示不需要写入明文 key。
+///
+/// stdin 模式支持一次给多把：**每行一把**（或空白分隔），便于 CI 里
+/// `printf '%s\n' $K1 $K2 | sinocode provider add --key-source plaintext --api-key-stdin`。
+fn collect_plaintext_key(args: &ProviderAddArgs) -> Result<Vec<String>> {
+    let keys = match args.key_source {
+        KeySource::Env => Vec::new(),
         KeySource::Plaintext => {
             if !args.api_key_stdin {
                 bail!(
                     "为避免 API Key 进入 shell history 与进程列表，明文模式必须配 --api-key-stdin。\n\
                      例：echo \"$MY_KEY\" | sinocode provider add --name x --key-source plaintext --api-key-stdin ...\n\
+                     多把 key：每行一把。\n\
                      更推荐：--api-key-env MY_KEY_VAR（只记变量名，明文不落盘）"
                 );
             }
             use std::io::Read;
             let mut buf = String::new();
             std::io::stdin().read_to_string(&mut buf)?;
-            let key = buf.trim().to_string();
-            if key.is_empty() {
+            // 按行/空白切分：一行一把 key，顺序即优先级
+            let mut out: Vec<String> = Vec::new();
+            for raw in buf.split_whitespace() {
+                if !out.iter().any(|k| k == raw) {
+                    out.push(raw.to_string());
+                }
+            }
+            if out.is_empty() {
                 bail!("从 stdin 读到的 API Key 为空");
             }
-            Ok(Some(key))
+            out
         }
         KeySource::Prompt => {
             // 隐藏输入：优先 rpassword（不回显），不可用时退回读取但不打印
             match rpassword::prompt_password("请输入 API Key（输入不回显）: ") {
-                Ok(k) if !k.trim().is_empty() => Ok(Some(k.trim().to_string())),
+                Ok(k) if !k.trim().is_empty() => vec![k.trim().to_string()],
                 Ok(_) => bail!("API Key 为空"),
                 Err(e) => bail!("读取 API Key 失败: {}", e),
             }
         }
-    }
+    };
+    Ok(keys)
 }
 
 /// 明文落盘前的风险确认
@@ -342,7 +360,7 @@ fn handle_list() -> Result<()> {
         if let Some(b) = p.base_url.as_deref() {
             println!("      地址: {}", b);
         }
-        match describe_key_source(&config, &p.name, p.api_key_env.as_deref()) {
+        match describe_key_source(&config, p) {
             Some(s) => println!("      密钥: {}", s),
             None => println!("      密钥: ⚠️  未配置（该 provider 将无法调用）"),
         }
@@ -356,20 +374,50 @@ fn handle_list() -> Result<()> {
 }
 
 /// 描述密钥来源（**绝不输出明文**）
-fn describe_key_source(config: &SinoCodeConfig, name: &str, env: Option<&str>) -> Option<String> {
-    if let Some(var) = env {
+///
+/// 多把 key 时只报把数与变量名/掩码，值一律不外泄 —— 用户需要知道「池里有几把、
+/// 哪一路没就位」，但不需要（也不能）在终端里看到 key 本身。
+fn describe_key_source(config: &SinoCodeConfig, entry: &ProviderEntry) -> Option<String> {
+    let names = entry.env_var_names();
+    if !names.is_empty() {
         // 只说「环境变量已配置/未配置」，不读值 —— 少一处泄露面
-        let present = !SinoCodeConfig::env_var_current(var)
-            .unwrap_or_default()
-            .is_empty();
-        return Some(if present {
-            format!("环境变量 {} ✓", var)
+        let missing = names
+            .iter()
+            .filter(|var| {
+                SinoCodeConfig::env_var_current(var)
+                    .unwrap_or_default()
+                    .is_empty()
+            })
+            .count();
+        let pool = if names.len() > 1 {
+            format!("，共 {} 把可轮换", names.len())
         } else {
-            format!("环境变量 {} ⚠️ 变量未设置", var)
-        });
+            String::new()
+        };
+        let mark = if missing == 0 {
+            "✓".to_string()
+        } else if missing == names.len() {
+            "⚠️ 变量未设置".to_string()
+        } else {
+            format!("✓（另有 {} 个变量未设置）", missing)
+        };
+        return Some(format!("环境变量 {} {}{}", names.join(", "), mark, pool));
     }
-    lookup_api_key(&config.api_keys, name)
-        .map(|k| format!("明文 {}（已存于配置文件）", mask_secret(k)))
+    let keys = lookup_api_keys(&config.api_keys, &entry.name);
+    if keys.is_empty() {
+        return None;
+    }
+    let masked = keys
+        .iter()
+        .map(|k| mask_secret(k))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let pool = if keys.len() > 1 {
+        format!("，共 {} 把可轮换", keys.len())
+    } else {
+        String::new()
+    };
+    Some(format!("明文 {}（已存于配置文件{}）", masked, pool))
 }
 
 fn handle_show(name: &str) -> Result<()> {
@@ -396,7 +444,7 @@ fn handle_show(name: &str) -> Result<()> {
     println!("   默认模型: {}", p.model);
     println!("   可用模型: {}", p.available_models.join(", "));
     println!("   地址: {}", p.base_url.as_deref().unwrap_or("（默认）"));
-    match describe_key_source(&config, &p.name, p.api_key_env.as_deref()) {
+    match describe_key_source(&config, p) {
         Some(s) => println!("   密钥来源: {}", s),
         None => println!("   密钥来源: ⚠️  未配置"),
     }
@@ -415,7 +463,7 @@ fn handle_add(args: ProviderAddArgs) -> Result<()> {
     let (mut config, path) = load_and_target(&args.scope)?;
 
     let plaintext = collect_plaintext_key(&args)?;
-    if plaintext.is_some() {
+    if !plaintext.is_empty() {
         confirm_plaintext(&args, &path)?;
     }
 
@@ -429,13 +477,17 @@ fn handle_add(args: ProviderAddArgs) -> Result<()> {
         }
     }
 
-    // key-source=env 且给了 --api-key-env：视为「显式设置环境变量名」
-    // key-source=prompt/plaintext：不动 env 字段，避免与明文 key 打架
-    let api_key_env = match args.key_source {
-        KeySource::Env => args.api_key_env.clone(),
-        _ => None,
+    // key-source=env 且给了 --api-key-env / --api-key-envs：视为「显式设置环境变量名」
+    // key-source=prompt/plaintext：不动 env 字段（None = 保持原值），避免与明文 key 打架
+    let (api_key_env, api_key_envs) = match args.key_source {
+        KeySource::Env => (args.api_key_env.clone(), Some(args.api_key_envs.clone())),
+        _ => (None, None),
     };
-    if args.key_source == KeySource::Env && api_key_env.is_none() && plaintext.is_some() {
+    if args.key_source == KeySource::Env
+        && api_key_env.is_none()
+        && api_key_envs.as_deref().is_none_or(|v| v.is_empty())
+        && !plaintext.is_empty()
+    {
         bail!("内部不一致：env 模式不应带明文 key");
     }
 
@@ -461,7 +513,9 @@ fn handle_add(args: ProviderAddArgs) -> Result<()> {
             available_models,
             base_url: args.base_url.clone().unwrap_or_default(),
             api_key_env,
-            api_key: plaintext,
+            api_key_envs,
+            api_key: None,
+            api_keys: (!plaintext.is_empty()).then_some(plaintext),
             set_as_default: args.set_default,
         },
     )
@@ -480,17 +534,13 @@ fn handle_add(args: ProviderAddArgs) -> Result<()> {
     println!("   配置文件: {}", path.display());
 
     // 明确提示下一步 —— 密钥没就位是最常见的「配了却用不了」
-    match describe_key_source(
-        &config,
-        &outcome.name,
-        config
-            .general
-            .providers
-            .iter()
-            .find(|p| p.name == outcome.name)
-            .and_then(|p| p.api_key_env.clone())
-            .as_deref(),
-    ) {
+    let saved_entry = config
+        .general
+        .providers
+        .iter()
+        .find(|p| p.name == outcome.name);
+    let key_source = saved_entry.and_then(|e| describe_key_source(&config, e));
+    match key_source {
         Some(s) if !s.contains("未设置") => println!("   密钥: {}", s),
         _ => {
             println!("   ⚠️  密钥尚未就位，调用会失败。接下来：");
@@ -662,7 +712,7 @@ async fn handle_test(name: Option<&str>) -> Result<()> {
     for entry in &targets {
         print!("  {} ... ", entry.name);
         // 先看密钥是否就位 —— 缺密钥是最常见的问题，先说清楚比直接报 401 好
-        let key_state = describe_key_source(&config, &entry.name, entry.api_key_env.as_deref());
+        let key_state = describe_key_source(&config, entry);
         let provider = match create_provider_from_entry(&config, entry) {
             Ok(p) => p,
             Err(e) => {
@@ -965,6 +1015,7 @@ fn handle_path() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sinocode_core::config::ApiKeyValues;
 
     #[test]
     fn mask_hides_middle_but_keeps_edges() {
@@ -974,27 +1025,51 @@ mod tests {
         assert_eq!(mask_secret(""), "");
     }
 
+    fn entry(name: &str, api_key_env: Option<&str>) -> ProviderEntry {
+        ProviderEntry {
+            name: name.to_string(),
+            provider_type: "openai".to_string(),
+            model: "m".to_string(),
+            available_models: vec!["m".to_string()],
+            api_key_env: api_key_env.map(|s| s.to_string()),
+            api_key_envs: Vec::new(),
+            base_url: None,
+            secret_key_env: None,
+            send_stream_options: false,
+            cache_ttl: None,
+            cache_routing_key: None,
+        }
+    }
+
     #[test]
     fn describe_key_source_never_exposes_plaintext() {
         let mut config = SinoCodeConfig::default();
-        config
-            .api_keys
-            .insert("myprov".to_string(), "sk-supersecret".to_string());
-        let s = describe_key_source(&config, "myprov", None).expect("应有密钥来源");
+        config.api_keys.insert(
+            "myprov".to_string(),
+            ApiKeyValues::Many(vec![
+                "sk-supersecret".to_string(),
+                "sk-alsosupersecret".to_string(),
+            ]),
+        );
+        let s = describe_key_source(&config, &entry("myprov", None)).expect("应有密钥来源");
         assert!(
             !s.contains("supersecret"),
             "回显绝不能包含明文密钥，实际: {}",
             s
         );
         assert!(s.contains("****"));
+        assert!(s.contains("2 把可轮换"), "多把 key 要报出把数，实际: {}", s);
     }
 
     #[test]
     fn describe_key_source_reports_env_without_reading_value() {
         let config = SinoCodeConfig::default();
         // 环境变量不存在时应明确提示，而不是静默通过
-        let s = describe_key_source(&config, "x", Some("SINOCODE_DEFINITELY_UNSET_VAR_XYZ"))
-            .expect("应返回来源描述");
+        let s = describe_key_source(
+            &config,
+            &entry("x", Some("SINOCODE_DEFINITELY_UNSET_VAR_XYZ")),
+        )
+        .expect("应返回来源描述");
         assert!(s.contains("未设置"), "应提示变量未设置，实际: {}", s);
     }
 

@@ -249,6 +249,7 @@ pub(super) async fn request_with_retry(
     client: &reqwest::Client,
     request_builder: reqwest::RequestBuilder,
     max_retries: u32,
+    retry_on_rate_limit: bool,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> ModelResult<reqwest::Response> {
     let mut last_error = None;
@@ -292,7 +293,12 @@ pub(super) async fn request_with_retry(
                 }
                 // P0-3 精细重试：先检查 x-should-retry 头，再按状态码分类
                 let should_retry = crate::network_retry::should_retry_header(response.headers());
-                let is_transient = status.as_u16() == 429 || status.is_server_error();
+                // 多把 API Key 的池成员会把 retry_on_rate_limit 关成 false：额度耗尽型
+                // 429 用同一把 key 重试必然再失败，还要等最长 3×60s 的 Retry-After，
+                // 因此让它落到下面的「不重试」分支，读出响应体立即上抛，
+                // 把换 key 的时机交给 [crate::provider::MultiKeyProvider]。
+                let is_rate_limited = status.as_u16() == 429 && retry_on_rate_limit;
+                let is_transient = is_rate_limited || status.is_server_error();
                 let retryable = match should_retry {
                     Some(true) => true,   // 服务端显式要求重试（即使是 4xx）
                     Some(false) => false, // 服务端显式禁止重试（即使是 5xx）

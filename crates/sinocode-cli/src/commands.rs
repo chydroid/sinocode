@@ -3,6 +3,7 @@
 // =============================================================================
 
 use super::*;
+use sinocode_core::config::ApiKeyValues;
 
 /// 处理配置子命令
 pub(crate) fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> {
@@ -65,8 +66,15 @@ pub(crate) fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> 
             if config.api_keys.is_empty() {
                 println!("     (未在配置文件中设置，使用环境变量)");
             } else {
-                for key in config.api_keys.keys() {
-                    println!("     {}: 已配置", key);
+                for (name, values) in &config.api_keys {
+                    // 多把 key 只报把数，值绝不外泄
+                    let count = values.keys().len();
+                    let pool = if count > 1 {
+                        format!("（共 {} 把可轮换）", count)
+                    } else {
+                        String::new()
+                    };
+                    println!("     {}: 已配置{}", name, pool);
                 }
             }
         }
@@ -111,9 +119,16 @@ pub(crate) fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> 
                         .strip_prefix("api_keys.")
                         .expect("starts_with 保证前缀存在");
                     // 统一小写存储，与 config 加载时的规范化逻辑和 GUI 的存储方式保持一致
-                    config
-                        .api_keys
-                        .insert(provider_name.to_lowercase(), value.clone());
+                    //
+                    // 逗号分隔 = 一个提供商多把 key（顺序即优先级，429 时按序轮换）；
+                    // 只有一把时仍存成字符串，不会把别人的配置改写成数组。
+                    let keys: Vec<String> = value.split(',').map(|s| s.to_string()).collect();
+                    let Some(values) = ApiKeyValues::from_keys(&keys) else {
+                        return Err(anyhow::anyhow!(
+                            "API Key 不能为空（逗号分隔可配多把轮换 key）"
+                        ));
+                    };
+                    config.api_keys.insert(provider_name.to_lowercase(), values);
                 }
                 _ => {
                     println!("⚠️  未知配置项: {}", key);
@@ -264,7 +279,9 @@ pub(crate) async fn handle_plugin_install(
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
             if installed.is_empty() {
-                anyhow::bail!("Git 仓库中未找到可安装的技能");
+                anyhow::bail!(
+                    "没有可安装的技能：仓库中未发现技能，或全部技能均已存在（已跳过重复安装）"
+                );
             }
             for e in &installed {
                 println!(
