@@ -6,6 +6,31 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.497] — 2026-10-22
+
+### 修复：显式配置的同名共享模型被启动清洗误删
+
+现象：在「自建分组」中同时添加 `z-ai/glm-5.3-flash` 与 `deepseek-v4.1-flash` 后，聊天框模型下拉框只剩前者；重启后 `~/.sinocode/config.toml` 中 `自建分组.available_models` 也只剩 `z-ai/glm-5.3-flash`。
+
+根因：`SinoCodeConfig::load()` 的迁移清洗 `sanitize_auto_select_markers()` 包含「跨提供商模型污染」清理，会删除每个提供商 `available_models` 中「等于其他提供商默认模型」的条目。`deepseek-v4.1-flash` 同时是 `DeepSeekFlash专0.21` 等提供商的默认模型，因此被误删；`z-ai/glm-5.3-flash` 是「自建分组」自身默认模型，恰好保留。v1.0.486 起同名模型跨提供商已是合法配置（下拉框按「模型名 + 提供商」联合标识），该清理与新能力冲突。
+
+修复：移除跨提供商删除逻辑——`available_models` 是用户显式配置，加载时只过滤内部标记与空值，不再按默认模型归属裁剪。新增按真实配置构造的回归测试。注意：已被删除的条目无法自动恢复，升级后需在「自建分组」中重新添加一次。
+
+### 新增：GitHub 集合仓库批量安装技能
+
+- CLI：`sinocode plugin install <git-url> --git --all` 一次性安装仓库内全部含 `SKILL.md` 的技能；交互命令 `/plugin install ... --all` 同步支持。
+- GitHub 页面 URL 直接安装：`.../tree/<branch>/<path>` 自动定位子目录安装单个技能，`.../blob/...` 取其父目录；`git@github.com:` 形态归一化为 HTTPS。非 GitHub 地址保持原行为。
+- GUI 后端 `install_skill_from_git` 增加可选 `all` 参数，返回实际安装的技能数量与名称列表；已存在的技能目录自动跳过。
+- 新增 9 个 GitHub URL 解析单测（裸仓库、`.git`、tree/blob 子路径、仅分支、scp 语法、非 GitHub 地址等）。
+
+### 验证
+
+- `cargo test --workspace`：3510 passed / 0 failed / 19 ignored。
+- `cargo clippy --workspace --all-targets --no-deps -- -D warnings`：通过，无豁免。
+- GUI：`npm test` 359 passed / 1 skipped；`npx tsc --noEmit` 与 `npm run build` 通过。
+- `scripts/check-file-sizes.ps1`：448 个文件通过（8 个预警均低于 6000 行上限）。
+- 顺带清理 v1.0.492 遗留的两处测试断言（延迟池迁移后的工具计数、被 rustfmt 改坏语义的 `edit_file` 空串删除用例）与一批存量 clippy 告警（doc comment 空行/缩进、冗余 cast、复杂类型别名），均不改变运行时行为。
+
 ## [1.0.496] — 2026-10-21
 
 ### Magpie 本地网关作为一等公民 provider 接入
