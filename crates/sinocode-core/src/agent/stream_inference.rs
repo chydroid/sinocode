@@ -248,6 +248,32 @@ impl AgentLoop {
             *last_flush = std::time::Instant::now();
         };
 
+        // ── 正文增量限流缓冲（对标 Pi Progress 节流）──
+        // 此前每个 chunk 的 content 增量都逐条 try_send Token 事件，
+        // 前端 IPC 渲染慢时 1024 容量通道被填满后正文被静默丢弃
+        // （有真实事故记录：GUI 卡顿反压推理，输出残缺）。
+        // 现在 100ms 内合并多个小块为一条 Token 事件；缓冲超 512 字符立即冲刷。
+        // 语义不变：最终所有正文内容都会送达，只是事件条数大幅减少。
+        let mut token_buffer = String::new();
+        let mut last_token_flush = std::time::Instant::now();
+        let token_flush_interval = std::time::Duration::from_millis(100);
+        const TOKEN_BUFFER_MAX: usize = 512;
+        let token_tx = self.event_tx.clone();
+        let flush_token = |buffer: &mut String, last_flush: &mut std::time::Instant| {
+            if buffer.is_empty() {
+                return;
+            }
+            if token_tx
+                .try_send(AgentStreamEvent::Token(std::mem::take(buffer)))
+                .is_err()
+            {
+                // R5-BUG-004: Token 是 UI 输出的核心数据，通道满时
+                // 记录 debug 日志（不阻塞推理），便于诊断输出残缺。
+                tracing::trace!("Token 事件因通道满被丢弃（节流缓冲 {} 字符）", buffer.len());
+            }
+            *last_flush = std::time::Instant::now();
+        };
+
         // ── 无正文输出超时检测 ──
         // 模型持续输出 thinking/工具调用但从不产出正文 Token 时，idle 超时与
         // 总超时都无法及时兜底（thinking 数据持续流动使连接保持活跃），
@@ -467,16 +493,12 @@ impl AgentLoop {
                             last_content_instant = std::time::Instant::now();
                             has_any_output = true;
                             content.push_str(&token);
-                            // 发送流式 Token 事件
-                            // R4.3i: try_send 避免通道满时阻塞推理循环
-                            // R5-BUG-004: Token 是 UI 输出的核心数据，通道满时
-                            // 记录 debug 日志（不阻塞推理），便于诊断输出残缺。
-                            if self
-                                .event_tx
-                                .try_send(AgentStreamEvent::Token(token))
-                                .is_err()
+                            // 发送流式 Token 事件（节流缓冲：合并小增量，降低前端 IPC 压力）
+                            token_buffer.push_str(&token);
+                            if last_token_flush.elapsed() >= token_flush_interval
+                                || token_buffer.len() >= TOKEN_BUFFER_MAX
                             {
-                                tracing::trace!("Token 事件因通道满被丢弃");
+                                flush_token(&mut token_buffer, &mut last_token_flush);
                             }
 
                             // TTSR: 检查流式规则
@@ -667,6 +689,8 @@ impl AgentLoop {
 
         // 流结束/中断，冲刷残留的思考缓冲（保证最后一段思考内容不丢失）
         flush_thinking(&mut thinking_buffer, &mut last_thinking_flush);
+        // 同步冲刷残留的正文缓冲（节流缓冲里可能还有未发送的尾部增量）
+        flush_token(&mut token_buffer, &mut last_token_flush);
 
         // 将工具调用按索引排序
         let mut tool_calls: Vec<(u32, ToolCall)> = tool_calls_map.into_iter().collect();

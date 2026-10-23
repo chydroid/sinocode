@@ -846,6 +846,27 @@ impl AgentLoop {
             let mut chunk_tool_calls: std::collections::HashMap<u32, ToolCall> =
                 std::collections::HashMap::new();
 
+            // ── 正文增量限流缓冲（§9-1，对标 Pi Progress 节流 / stream_inference 同款）──
+            // infer_stream（子代理路径）此前每个 chunk 逐条 try_send Token 事件，
+            // 高频小块洪泛前端 IPC。100ms 内合并为一条；缓冲超 512 字符立即冲刷。
+            let mut token_buffer = String::new();
+            let mut last_token_flush = std::time::Instant::now();
+            let token_flush_interval = std::time::Duration::from_millis(100);
+            const TOKEN_BUFFER_MAX: usize = 512;
+            let flush_token = |buffer: &mut String, last_flush: &mut std::time::Instant| {
+                if buffer.is_empty() {
+                    return;
+                }
+                if self
+                    .event_tx
+                    .try_send(AgentStreamEvent::Token(std::mem::take(buffer)))
+                    .is_err()
+                {
+                    tracing::trace!("Token 事件因通道满被丢弃（节流缓冲 {} 字符）", buffer.len());
+                }
+                *last_flush = std::time::Instant::now();
+            };
+
             futures::pin_mut!(stream);
             // M6 加固：infer_stream（run_single/子代理路径）流消费支持取消。
             // 此前 `while let Some(chunk_result) = stream.next().await` 阻塞在 stream 上，
@@ -876,13 +897,13 @@ impl AgentLoop {
                             if let Some(token) = choice.delta.content {
                                 chunk_content.push_str(&token);
                                 total_tokens += (token.chars().count() as u64).div_ceil(4);
-                                // 流式输出：实时把内容 Token 转发到事件通道，
-                                // 使 CLI 交互模式 / 子代理能边推理边显示，而非等结束后一次性打印
-                                // （与 run() 的 collect_stream 行为一致）。
-                                if let Err(to) =
-                                    self.event_tx.try_send(AgentStreamEvent::Token(token))
+                                // §9-1：先入节流缓冲，100ms 或 512 字符触发冲刷，
+                                // 避免逐 chunk 洪泛前端 IPC（与 stream_inference 同款）
+                                token_buffer.push_str(&token);
+                                if token_buffer.len() >= TOKEN_BUFFER_MAX
+                                    || last_token_flush.elapsed() >= token_flush_interval
                                 {
-                                    tracing::trace!("Token 事件因通道满被丢弃: {}", to);
+                                    flush_token(&mut token_buffer, &mut last_token_flush);
                                 }
                             }
                             if let Some(deltas) = choice.delta.tool_calls {
@@ -922,6 +943,8 @@ impl AgentLoop {
                     }
                 }
             }
+            // §9-1：循环退出（正常结束/取消/错误）后冲刷剩余缓冲，确保正文不丢
+            flush_token(&mut token_buffer, &mut last_token_flush);
 
             // 记下本次推理的真实 token 用量供 run 循环统计（累计 input/output 与 /cost）
             // 优先 API usage 总数，接口未返回时回退到字符估算

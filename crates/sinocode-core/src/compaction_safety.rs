@@ -19,26 +19,39 @@ use sinocode_models::types::ChatMessage;
 use std::collections::HashSet;
 use tracing::debug;
 
+/// 当保留段中存在无法通过回退修复的悬空 ToolResult（历史本身不完整）时，
+/// 不同调用点的失败语义不同：
+/// - [`Unresolvable::KeepOriginal`]：保持原 cutoff 继续压缩（悬空 ToolResult 交
+///   `strip_dangling_tool_results` 兜底移除）。硬截断路径（`impl_step.rs`）使用。
+/// - [`Unresolvable::Abort`]：返回 0，放弃本次压缩、整体保留。规则压缩路径
+///   （`context/mod.rs` `compact`）使用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unresolvable {
+    /// 保持原 cutoff，继续压缩（悬空 ToolResult 由后续 `strip_dangling_tool_results` 兜底）
+    KeepOriginal,
+    /// 返回 0，放弃本次压缩
+    Abort,
+}
+
 /// 计算安全的压缩截断点，避免悬空 ToolResult。
 ///
 /// # 参数
 /// - `messages`: 完整的对话历史
 /// - `initial_cutoff`: 初始截断点（保留 `messages[cutoff..]`，丢弃 `messages[..cutoff]`）
+/// - `on_unresolvable`: 历史本身不完整（回退到起点仍找不到全部配对 ToolUse）时的失败策略
 ///
 /// # 返回
 /// 调整后的安全截断点。如果保留段中存在引用了已丢弃 ToolUse 的 ToolResult，
-/// 会向前回退 cutoff 直到所有 ToolResult 都有匹配的 ToolUse。
+/// 会向前回退 cutoff 直到所有 ToolResult 都有匹配的 ToolUse；无法修复时按
+/// `on_unresolvable` 策略返回 `initial_cutoff`（KeepOriginal）或 `0`（Abort）。
 ///
-/// # 算法
-/// 1. 扫描保留段（`messages[cutoff..]`），收集所有 ToolUse 的 id（`available_tool_ids`）
-/// 2. 扫描保留段中所有 ToolResult 的 `tool_call_id`，若其不在 `available_tool_ids` 中，
-///    说明对应的 ToolUse 已被截断掉 → 标记为 missing
-/// 3. 若存在 missing，向前回退 cutoff，重新扫描直到无 missing 或到达消息起点
-///
-/// # 复杂度
-/// 最坏情况下 O(n²)（每次回退重新扫描），但实际场景中回退次数通常很少
-/// （只有跨越 ToolUse ↔ ToolResult 边界的截断才会触发）。
-pub fn safe_compaction_cutoff(messages: &[ChatMessage], initial_cutoff: usize) -> usize {
+/// 这是两处原同名函数（`compaction_safety::safe_compaction_cutoff` 与
+/// `context::compaction::safe_compaction_cutoff`）的统一实现，失败语义由参数区分。
+pub fn safe_compaction_cutoff_with_policy(
+    messages: &[ChatMessage],
+    initial_cutoff: usize,
+    on_unresolvable: Unresolvable,
+) -> usize {
     let mut cutoff = initial_cutoff.min(messages.len());
 
     loop {
@@ -59,8 +72,6 @@ pub fn safe_compaction_cutoff(messages: &[ChatMessage], initial_cutoff: usize) -
                 if has_missing_tool_use {
                     new_cutoff = i;
                     // 检查是否所有 missing 都已找到
-                    // R5 类型修复：id 类型为 &&String，需用 **id 转为 &String 后
-                    // 调用 contains（HashSet<String> 通过 Borrow<str> 接受 &str）
                     let newly_found: HashSet<String> = tool_calls
                         .iter()
                         .map(|tc| tc.id.clone())
@@ -80,20 +91,33 @@ pub fn safe_compaction_cutoff(messages: &[ChatMessage], initial_cutoff: usize) -
         }
 
         if !found_all {
-            // 即使向前扫描到起点也找不到所有 ToolUse（可能是恢复的会话历史不完整）
-            // 此时无法通过回退修复，保持原 cutoff 并记录警告
-            debug!(
-                "safe_compaction_cutoff: 无法为 {} 个悬空 ToolResult 找到对应的 ToolUse，\
-                 保持原 cutoff={}",
-                missing_ids.len(),
-                cutoff
-            );
-            return cutoff;
+            match on_unresolvable {
+                Unresolvable::KeepOriginal => {
+                    debug!(
+                        "safe_compaction_cutoff: 无法为 {} 个悬空 ToolResult 找到对应的 ToolUse，\
+                         保持原 cutoff={}",
+                        missing_ids.len(),
+                        cutoff
+                    );
+                    return cutoff;
+                }
+                Unresolvable::Abort => {
+                    debug!(
+                        "safe_compaction_cutoff: 无法为 {} 个悬空 ToolResult 找到对应的 ToolUse，\
+                         放弃本次压缩（cutoff=0）",
+                        missing_ids.len()
+                    );
+                    return 0;
+                }
+            }
         }
 
         if new_cutoff >= cutoff {
             // 没有回退空间，避免无限循环
-            return cutoff;
+            match on_unresolvable {
+                Unresolvable::KeepOriginal => return cutoff,
+                Unresolvable::Abort => return 0,
+            }
         }
 
         debug!(
@@ -104,6 +128,15 @@ pub fn safe_compaction_cutoff(messages: &[ChatMessage], initial_cutoff: usize) -
         );
         cutoff = new_cutoff;
     }
+}
+
+/// 计算安全的压缩截断点（保持原 cutoff 语义）。
+///
+/// 硬截断路径（Checkpoint Rebuild）使用：回退无法修复时保持原 cutoff 继续压缩，
+/// 剩余悬空 ToolResult 由 `strip_dangling_tool_results` 兜底移除。
+/// 这是 [`safe_compaction_cutoff_with_policy`] 的 KeepOriginal 特化，原调用点语义不变。
+pub fn safe_compaction_cutoff(messages: &[ChatMessage], initial_cutoff: usize) -> usize {
+    safe_compaction_cutoff_with_policy(messages, initial_cutoff, Unresolvable::KeepOriginal)
 }
 
 /// 扫描保留段（messages[cutoff..]）中是否存在悬空 ToolResult。

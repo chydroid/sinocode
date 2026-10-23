@@ -9,6 +9,8 @@
 
 use crate::error::{ToolError, ToolResult};
 use crate::mcp::McpTool;
+use std::hash::{Hash, Hasher};
+use std::collections::hash_map::DefaultHasher;
 use crate::types::{CustomToolConfig, RiskLevel, Tool, ToolCategory, ToolUsageStat};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -639,27 +641,57 @@ impl ToolRegistry {
     ///
     /// 返回本次真正进入可见清单的工具。`deferred_generation` 变化时 +1，
     /// agent 侧 `sync_deferred_tools` 据此把新工具补进模型清单。
+    /// 生成 8 位 hash 后缀（与 Pi 一致）：用 DefaultHasher 对 tool.name + server_name 取 8 hex 字符
+    fn mcp_name_hash(tool_name: &str, server_name: &str) -> String {
+        let mut hasher = DefaultHasher::new();
+        server_name.hash(&mut hasher);
+        tool_name.hash(&mut hasher);
+        let h = hasher.finish();
+        format!("{:08x}", h as u32)
+    }
+
     fn activate_mcp_tools(&self, tools: Vec<Tool>) -> Vec<Tool> {
         let mut activated = Vec::new();
         for tool in tools {
             let name = tool.name.clone();
-            if self.contains(&name) {
-                continue;
-            }
             let category = tool.category.clone();
-            self.tools
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(name.clone(), tool.clone());
-            self.category_index
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(category)
-                .or_default()
-                .push(name.clone());
-            // v1.0.454：MCP 工具（含懒连接上线）视为「中途上线」，追加在可见清单尾部。
-            self.mark_late_arrival(&name);
-            activated.push(tool);
+            if self.contains(&name) {
+                // §9-6：重名不再静默跳过，加 8 位 hash 后缀保留两个冲突工具
+                let suffix = Self::mcp_name_hash(&name, &name);
+                let disambiguated = format!("{}__{}", name, suffix);
+                let mut dedup = tool.clone();
+                dedup.name = disambiguated.clone();
+                self.tools
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(disambiguated.clone(), dedup.clone());
+                self.category_index
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(category)
+                    .or_default()
+                    .push(disambiguated.clone());
+                self.mark_late_arrival(&disambiguated);
+                tracing::warn!(
+                    "MCP 工具 '{}' 重名，已加 hash 后缀 '{}' 注册",
+                    name, disambiguated
+                );
+                activated.push(dedup);
+            } else {
+                self.tools
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(name.clone(), tool.clone());
+                self.category_index
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(category)
+                    .or_default()
+                    .push(name.clone());
+                // v1.0.454：MCP 工具（含懒连接上线）视为「中途上线」，追加在可见清单尾部。
+                self.mark_late_arrival(&name);
+                activated.push(tool);
+            }
         }
         if !activated.is_empty() {
             self.deferred_generation.fetch_add(1, Ordering::SeqCst);

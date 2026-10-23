@@ -603,59 +603,17 @@ pub fn hard_compact_with_binary_decrease(messages: &[ChatMessage], token_budget:
 ///
 /// 与 `compact` 中原有的边界调整相比，此函数处理一般情形：
 /// 保留段中可能有多个交错 tool_call/tool_result 对，均需成对保留。
+///
+/// §8-3：本函数与 `crate::compaction_safety::safe_compaction_cutoff` 算法相同，
+/// 仅失败语义不同（本处 Abort：返回 0 放弃压缩；硬截断路径 KeepOriginal：保持原
+/// cutoff 继续压缩）。已合并为单一核心实现，此处委托 [`safe_compaction_cutoff_with_policy`]
+/// （Abort 策略），原有签名与调用点语义不变。
 pub fn safe_compaction_cutoff(messages: &[ChatMessage], initial_cutoff: usize) -> usize {
-    let mut cutoff = initial_cutoff.min(messages.len());
-
-    // 跟踪保留段中已见的 tool_use id 和缺失配对的 tool_result id
-    let mut available_tool_ids: HashSet<String> = HashSet::new();
-    let mut missing_tool_ids: HashSet<String> = HashSet::new();
-
-    // 扫描保留段 [cutoff..]，收集 tool_use id 并标记缺少配对的 tool_result
-    for msg in &messages[cutoff..] {
-        if msg.role == "assistant" {
-            if let Some(ref tcs) = msg.tool_calls {
-                for tc in tcs {
-                    available_tool_ids.insert(tc.id.clone());
-                    missing_tool_ids.remove(&tc.id);
-                }
-            }
-        } else if msg.role == "tool" {
-            if let Some(ref tool_call_id) = msg.tool_call_id {
-                if !available_tool_ids.contains(tool_call_id) {
-                    missing_tool_ids.insert(tool_call_id.clone());
-                }
-            }
-        }
-    }
-
-    if missing_tool_ids.is_empty() {
-        return cutoff;
-    }
-
-    // 从 cutoff 向前回溯，逐步扩大保留段，直到所有 tool_result 都有配对
-    for (idx, msg) in messages[..cutoff].iter().enumerate().rev() {
-        if msg.role == "assistant" {
-            if let Some(ref tcs) = msg.tool_calls {
-                for tc in tcs {
-                    available_tool_ids.insert(tc.id.clone());
-                    missing_tool_ids.remove(&tc.id);
-                }
-            }
-        } else if msg.role == "tool" {
-            if let Some(ref tool_call_id) = msg.tool_call_id {
-                if !available_tool_ids.contains(tool_call_id) {
-                    missing_tool_ids.insert(tool_call_id.clone());
-                }
-            }
-        }
-        if missing_tool_ids.is_empty() {
-            cutoff = idx;
-            return cutoff;
-        }
-    }
-
-    // 无法为所有 tool_result 找到配对的 tool_use，放弃压缩
-    0
+    crate::compaction_safety::safe_compaction_cutoff_with_policy(
+        messages,
+        initial_cutoff,
+        crate::compaction_safety::Unresolvable::Abort,
+    )
 }
 
 /// 按字节截断到最近的 UTF-8 字符边界

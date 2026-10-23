@@ -4,6 +4,7 @@
 
 use super::*;
 use sinocode_core::config::ApiKeyValues;
+use sinocode_core::session_store::SessionMetadata;
 
 /// 处理配置子命令
 pub(crate) fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> {
@@ -827,6 +828,10 @@ pub(crate) async fn handle_session(action: SessionAction) -> anyhow::Result<()> 
                             let md = SessionStore::export_markdown(&data);
                             println!("{}", md);
                         }
+                        "jsonl" => match SessionStore::export_jsonl(&data) {
+                            Ok(text) => println!("{}", text),
+                            Err(e) => println!("[错误] 导出失败: {}", e),
+                        },
                         _ => match SessionStore::export_json(&data) {
                             Ok(json) => println!("{}", json),
                             Err(e) => println!("[错误] 导出失败: {}", e),
@@ -837,8 +842,156 @@ pub(crate) async fn handle_session(action: SessionAction) -> anyhow::Result<()> 
                 Err(e) => println!("[错误] 无法初始化会话存储: {}", e),
             }
         }
+        SessionAction::Import { file, id: target_id } => {
+            let path = std::path::PathBuf::from(&file);
+            let content = match std::fs::read_to_string(&path) {
+                Ok(c) => c,
+                Err(e) => {
+                    println!("[错误] 读取 JSONL 文件失败 {:?}: {}", path, e);
+                    return Ok(());
+                }
+            };
+            let mut data = match SessionStore::import_jsonl(&content) {
+                Ok(d) => d,
+                Err(e) => {
+                    println!("[错误] JSONL 解析失败: {}", e);
+                    return Ok(());
+                }
+            };
+            if let Some(tid) = target_id {
+                data.id = tid;
+            }
+            match SessionStore::default_path() {
+                Ok(store) => match store.save_data(&data).await {
+                    Ok(()) => {
+                        println!(
+                            "✅ 已导入会话: {}（{} 条消息）",
+                            data.id,
+                            data.messages.len()
+                        );
+                        println!("使用 sinocode --resume {} 恢复该会话", data.id);
+                    }
+                    Err(e) => println!("[错误] 保存导入会话失败: {}", e),
+                },
+                Err(e) => println!("[错误] 无法初始化会话存储: {}", e),
+            }
+        }
+        SessionAction::Tree { from, depth } => {
+            let store = match SessionStore::default_path() {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("[错误] 无法初始化会话存储: {}", e);
+                    return Ok(());
+                }
+            };
+
+            // 指定起点：渲染该会话及其子孙
+            if let Some(start_id) = from {
+                if store.load(&start_id).await.is_err() {
+                    println!("[错误] 起点会话不存在: {}", start_id);
+                    return Ok(());
+                }
+                let mut visited = std::collections::HashSet::new();
+                // 打印起点自身（需临时构造 SessionMetadata）
+                if let Ok(data) = store.load(&start_id).await {
+                    let meta = SessionMetadata {
+                        id: data.id.clone(),
+                        title: data.title.clone(),
+                        created_at: data.created_at,
+                        updated_at: data.updated_at,
+                        status: data.status.clone(),
+                        message_count: data.messages.len(),
+                        model: data.model.clone().unwrap_or_else(|| "unknown".into()),
+                        parent_session_id: data.parent_session_id.clone(),
+                        project_root: data.project_root.clone(),
+                    };
+                    println!("{}", tree_node_label(&meta));
+                }
+                render_tree_subtree(&store, &start_id, 1, depth, &mut visited).await;
+                return Ok(());
+            }
+
+            // 缺省：列出全部根会话并递归渲染各自子树
+            let all = match store.list().await {
+                Ok(v) => v,
+                Err(e) => {
+                    println!("[错误] 列出会话失败: {}", e);
+                    return Ok(());
+                }
+            };
+            let roots: Vec<&SessionMetadata> = all
+                .iter()
+                .filter(|m| m.parent_session_id.is_none())
+                .collect();
+            if roots.is_empty() {
+                println!("📋 会话树: (暂无会话)");
+                return Ok(());
+            }
+            println!("📋 会话树（根会话 {} 个，深度 ≤ {}）:", roots.len(), depth);
+            for root in roots.iter() {
+                println!("{}", tree_node_label(root));
+                let mut visited = std::collections::HashSet::new();
+                render_tree_subtree(&store, &root.id, 1, depth, &mut visited).await;
+            }
+        }
     }
     Ok(())
+}
+
+/// B 档（会话树）：单个节点摘要行
+fn tree_node_label(meta: &SessionMetadata) -> String {
+    let title = meta.title.as_deref().unwrap_or("未命名");
+    format!(
+        "{} [{}] {} 条消息 | {}",
+        meta.id, meta.model, meta.message_count, title
+    )
+}
+
+/// B 档（会话树）：递归渲染某节点的子分支（每层缩进 4 空格 + 连接符）
+///
+/// 环保护：visited 集合记录已渲染节点，parent_session_id 异常成环时截断。
+/// 深度保护：depth >= max_depth 时不再递归。
+/// 递归 async fn：用 Box::pin 打破固定大小的 Future 自引用循环。
+async fn render_tree_subtree(
+    store: &SessionStore,
+    parent_id: &str,
+    depth: u32,
+    max_depth: u32,
+    visited: &mut std::collections::HashSet<String>,
+) {
+    if depth > max_depth {
+        return;
+    }
+    let indent = " ".repeat((depth * 4) as usize);
+    let children = match store.children_of(parent_id).await {
+        Ok(c) => c,
+        Err(e) => {
+            println!("{}└─ [子分支查询失败: {}]", indent, e);
+            return;
+        }
+    };
+    for (i, child) in children.iter().enumerate() {
+        if !visited.insert(child.id.clone()) {
+            println!(
+                "{}└─ {} [环保护截断]",
+                indent,
+                child.id
+            );
+            continue;
+        }
+        let connector = if i == children.len() - 1 { "└─" } else { "├─" };
+        println!(
+            "{}{} {}",
+            indent,
+            connector,
+            tree_node_label(child)
+        );
+        // 递归渲染该节点的子分支
+        Box::pin(async {
+            render_tree_subtree(store, &child.id, depth + 1, max_depth, visited).await;
+        })
+        .await;
+    }
 }
 
 /// 显示版本信息

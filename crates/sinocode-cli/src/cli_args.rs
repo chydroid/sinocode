@@ -268,6 +268,36 @@ pub enum SessionAction {
     List,
     /// 删除会话
     Delete { id: String },
-    /// 导出会话
+    /// 导出会话（格式：json（默认）/ markdown / jsonl 开放交换格式）
     Export { id: String, format: Option<String> },
+    /// 从开放 JSONL 文件导入会话（sinocode-session-jsonl v1）
+    ///
+    /// 文件格式见 `SessionStore::export_jsonl`（头行 + 逐条消息 + meta 尾行）。
+    /// 导入后会话写入本地会话存储，可用 `sinocode --resume <ID>` 恢复。
+    ///
+    /// 示例：
+    ///   sinocode session import ./backup/my-session.jsonl
+    Import {
+        /// 开放 JSONL 文件路径
+        file: String,
+        /// 指定导入后的会话 ID（缺省时使用文件头中的 id）
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// 渲染会话分支树（基于 parent_session_id 父子关系）
+    ///
+    /// 不带参数：列出所有根会话（无父会话），每行显示其直接子会话数；
+    /// 带参数：从指定会话递归渲染整棵子树。
+    ///
+    /// 示例：
+    ///   sinocode session tree
+    ///   sinocode session tree <会话ID>
+    Tree {
+        /// 起点会话 ID（缺省：全部根会话）
+        #[arg(long)]
+        from: Option<String>,
+        /// 最大递归深度（缺省 5，防止过深树刷屏）
+        #[arg(long, default_value = "5")]
+        depth: u32,
+    },
 }

@@ -161,6 +161,15 @@ impl AgentLoop {
             const WINDOW_RESERVE_TOKENS: usize = 16_384; // 与 Pi DEFAULT_COMPACTION_ECONOMICS.windowReserveTokens 对齐
             let window_protection = estimated >= threshold.saturating_sub(WINDOW_RESERVE_TOKENS);
 
+            // C 档 §8-1（Pi 后台压缩档对齐）：
+            // 旧逻辑：estimated > threshold 且 pending_boundary/window_protection 才压缩——
+            // 不调 todo_write 的会话完全没有 Plan-Boundary 触发点，只能等 16K 窗口保护兜底。
+            // 新逻辑：新增「后台压缩档」，estimated 达到 threshold*90% 且 pending_boundary 存在时
+            // 立即触发压缩（不等到超阈值），提前消化压力；仍不抢控制权（压缩走既有
+            // handle_event(CompactionNeeded) 路径，在迭代边界执行）。
+            // 语义：比「超阈值」提前一档，对应 Pi `blocking - 32768` 就启动后台压缩的设计。
+            let background_trigger = estimated >= threshold.saturating_mul(90) / 100;
+
             if estimated > threshold {
                 let boundary_ok = self.state.pending_boundary.is_some();
                 let should_compact = boundary_ok || window_protection;
@@ -195,9 +204,27 @@ impl AgentLoop {
                     self.handle_event(AgentEvent::CompactionNeeded).await?;
                     return Ok(());
                 }
+            } else if background_trigger && self.state.pending_boundary.is_some() {
+                // 后台压缩档：未超阈值但已达 90%，且有 step 刚完成 → 提前触发，
+                // 避免等到超阈值才被动应对（长会话下能显著降低「压缩后溢出窗口」风险）。
+                if self.state.compaction_no_reduction {
+                    debug!(
+                        "后台压缩档：estimated {estimated}/{threshold} 已达 90%，但零删减压缩标志置位，跳过"
+                    );
+                } else {
+                    info!(
+                        "后台压缩档：上下文估算 {} tokens 达到阈值 90%（{}）且 pending_boundary 存在，提前触发压缩（未等超阈值）",
+                        estimated,
+                        threshold
+                    );
+                    self.state.plan_boundary_compaction_count += 1;
+                    self.state.pending_boundary = None;
+                    self.handle_event(AgentEvent::CompactionNeeded).await?;
+                    return Ok(());
+                }
             } else if self.state.pending_boundary.is_some() && estimated >= threshold * 60 / 100 {
                 debug!(
-                    "Plan-Boundary Compaction: pending_boundary 存在但 context {estimated}/{threshold} 未达阈值，让 4 层管线先裁剪"
+                    "Plan-Boundary Compaction: pending_boundary 存在但 context {estimated}/{threshold} 未达后台档 90%，让 4 层管线先裁剪"
                 );
             }
         }
@@ -307,12 +334,11 @@ impl AgentLoop {
         }
 
         // 注入输出风格指令（会话内稳定，放入半动态中段，紧邻静态前缀）
-        let style_instruction = match &self.config.output_style {
-            OutputStyle::Default => String::new(),
-            OutputStyle::Explanatory => "\n\n请详细解释你的每一步推理过程，包括为什么选择这种方法、有哪些替代方案、以及权衡考虑。".to_string(),
-            OutputStyle::Learning => "\n\n请以教学的方式回答，解释概念、指出常见陷阱、提供最佳实践建议，帮助用户理解背后的原理。".to_string(),
-            OutputStyle::Custom { instructions } => format!("\n\n{}", instructions),
-        };
+        let style_instruction = self
+            .config
+            .output_style
+            .to_instruction()
+            .to_string();
         if !style_instruction.is_empty() {
             semi_parts.push(style_instruction);
         }

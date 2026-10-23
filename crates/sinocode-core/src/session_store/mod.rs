@@ -212,6 +212,7 @@ pub struct SessionData {
     /// 会话配置
     pub config: SessionConfig,
     /// 对话消息列表
+    #[serde(default)]
     pub messages: Vec<ChatMessage>,
     /// 快照历史（用于 undo/redo）
     #[serde(default)]
@@ -1022,6 +1023,24 @@ impl SessionStore {
             .collect())
     }
 
+    /// B 档（会话树）：列出某会话的直接子会话（分支），按更新时间降序
+    ///
+    /// 用于 `session tree` 渲染分支树。SQLite 索引不可用时回退到全量
+    /// [`list`](Self::list) 内存过滤，保证功能一致。
+    pub async fn children_of(&self, parent_id: &str) -> CoreResult<Vec<SessionMetadata>> {
+        if let Some(ref idx) = self.sqlite_index {
+            if let Ok(children) = idx.children_of(parent_id) {
+                return Ok(children);
+            }
+            // 索引查询失败（文件锁/损坏）→ 回退到全量过滤
+        }
+        let all = self.list().await?;
+        Ok(all
+            .into_iter()
+            .filter(|m| m.parent_session_id.as_deref() == Some(parent_id))
+            .collect())
+    }
+
     /// 扫描 JSON 文件列出会话元数据（内部方法，作为 SQLite 索引的回退）
     async fn list_from_json(&self) -> CoreResult<Vec<SessionMetadata>> {
         let mut metadata_list = Vec::new();
@@ -1334,6 +1353,249 @@ impl SessionStore {
     pub fn export_json(data: &SessionData) -> CoreResult<String> {
         serde_json::to_string_pretty(data).map_err(CoreError::SerializationError)
     }
+
+    /// 开放 JSONL 会话格式（sinocode-session-jsonl v1）导出
+    ///
+    // 设计参考 earendil-works/pi 的会话树格式（id/parentId JSONL），
+    // 目标是让 SinoCode 会话可被外部工具/脚本消费，并可导入回本工具链。
+    // 内部存储仍是 JSON/SQLite（权威源），JSONL 是开放交换格式。
+    // 线格式类型与常量定义见本模块（impl 块外）：
+    // SessionJsonlHeader / SessionJsonlMessage / SessionJsonlMeta / SESSION_JSONL_VERSION
+
+    /// 导出会话为开放 JSONL 文本
+    ///
+    /// 布局：
+    /// 1. 第 1 行 `{"typ":"session", ...}` 头
+    /// 2. 每条消息一行 `{"typ":"message","id":..,"parent_id":..,"message":{ChatMessage}}`
+    /// 3. 末行 `{"typ":"meta","data":{... 除 messages 外的 SessionData 全量 ...}}`
+    ///
+    /// 导出→导入→再导出是幂等的（消息 ID 按顺序确定性生成 `m{index}`）。
+    pub fn export_jsonl(data: &SessionData) -> CoreResult<String> {
+        let iso = |t: &DateTime<Utc>| t.to_rfc3339();
+        let header = SessionJsonlHeader {
+            typ: "session".into(),
+            version: SESSION_JSONL_VERSION,
+            id: data.id.clone(),
+            timestamp: iso(&data.created_at),
+            title: data.title.clone(),
+            cwd: data.config.working_dir.clone(),
+            parent_session_id: data.parent_session_id.clone(),
+        };
+        let mut out = String::new();
+        out.push_str(&serde_json::to_string(&header).map_err(CoreError::SerializationError)?);
+        out.push('\n');
+
+        let mut prev_id: Option<String> = None;
+        for (i, msg) in data.messages.iter().enumerate() {
+            let msg_id = format!("m{}", i);
+            let entry = SessionJsonlMessage {
+                typ: "message".into(),
+                id: msg_id.clone(),
+                parent_id: prev_id,
+                timestamp: String::new(),
+                message: serde_json::to_value(msg).map_err(CoreError::SerializationError)?,
+            };
+            // timestamp 字段在结构体里必须存在（serde 无 skip），
+            // 占位空串表示"消息本身未携带时间戳"，导入时忽略。
+            out.push_str(&serde_json::to_string(&entry).map_err(CoreError::SerializationError)?);
+            out.push('\n');
+            prev_id = Some(msg_id);
+        }
+
+        // meta 行：SessionData 去掉 messages（避免与逐行重复），其余全量保留
+        let mut data_value =
+            serde_json::to_value(data).map_err(CoreError::SerializationError)?;
+        if let Some(obj) = data_value.as_object_mut() {
+            obj.remove("messages");
+        }
+        let meta = SessionJsonlMeta {
+            typ: "meta".into(),
+            data: data_value,
+        };
+        out.push_str(&serde_json::to_string(&meta).map_err(CoreError::SerializationError)?);
+        out.push('\n');
+        Ok(out)
+    }
+
+    /// 导入开放 JSONL 文本为 SessionData
+    ///
+    /// 兼容规则：
+    /// - 第 1 行必须是 `typ:"session"` 头，版本需为 1
+    /// - `typ:"message"` 行逐条反序列化为 ChatMessage 追加到 messages
+    /// - 末行 `typ:"meta"` 提供除 messages 外的全量字段（以 meta.data 为准，
+    ///   头/消息行中的 id/title 等字段在冲突时以 meta.data 优先）
+    /// - 无 meta 行时：从头 + 消息行重建最小 SessionData（config 默认）
+    pub fn import_jsonl(text: &str) -> CoreResult<SessionData> {
+        let mut header: Option<SessionJsonlHeader> = None;
+        let mut messages: Vec<ChatMessage> = Vec::new();
+        let mut meta_data: Option<serde_json::Value> = None;
+
+        // 流式解析：逐 JSON 值迭代，天然支持跨行（pretty-printed）JSON 对象
+        let values: Result<Vec<serde_json::Value>, _> =
+            serde_json::Deserializer::from_str(text).into_iter::<serde_json::Value>().collect();
+        let values = match values {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(CoreError::SessionError(format!("JSONL 解析失败: {}", e)))
+            }
+        };
+        if values.is_empty() {
+            return Err(CoreError::SessionError("JSONL 缺少会话头（第 1 行 typ:\"session\"）".into()));
+        }
+
+        for (i, value) in values.iter().enumerate() {
+            let typ = value.get("typ").and_then(|v| v.as_str()).unwrap_or("");
+            match typ {
+                "session" => {
+                    let h: SessionJsonlHeader = serde_json::from_value(value.clone())
+                        .map_err(|e| CoreError::SessionError(format!("会话头解析失败: {}", e)))?;
+                    if h.version != SESSION_JSONL_VERSION {
+                        return Err(CoreError::SessionError(format!(
+                            "不支持的 JSONL 会话版本: {}（当前支持 {}）",
+                            h.version,
+                            SESSION_JSONL_VERSION
+                        )));
+                    }
+                    if header.is_some() {
+                        return Err(CoreError::SessionError("JSONL 中出现多个会话头".into()));
+                    }
+                    header = Some(h);
+                }
+                "message" => {
+                    let m: SessionJsonlMessage = serde_json::from_value(value.clone())
+                        .map_err(|e| CoreError::SessionError(format!("消息行解析失败: {}", e)))?;
+                    let msg: ChatMessage =
+                        match serde_json::from_value(m.message.clone()) {
+                            Ok(msg) => msg,
+                            Err(_) => {
+                                // 兜底：外部工具（如 pi）写出的消息 JSON 可能缺 role 等必填字段，
+                                // 按 content/tool_calls 推断后重建
+                                let mut val = m.message.clone();
+                                if !val.get("role").is_some() {
+                                    let role = if val.get("tool_calls").is_some() {
+                                        "assistant"
+                                    } else if val.get("tool_call_id").is_some() {
+                                        "tool"
+                                    } else {
+                                        "user"
+                                    };
+                                    if let Some(obj) = val.as_object_mut() {
+                                        obj.insert(
+                                            "role".to_string(),
+                                            serde_json::Value::String(role.to_string()),
+                                        );
+                                    }
+                                }
+                                serde_json::from_value(val)
+                                    .map_err(|e| {
+                                        CoreError::SessionError(format!(
+                                            "消息内容解析失败: {}",
+                                            e
+                                        ))
+                                    })?
+                            }
+                        };
+                    messages.push(msg);
+                }
+                "meta" => {
+                    let m: SessionJsonlMeta = serde_json::from_value(value.clone())
+                        .map_err(|e| CoreError::SessionError(format!("meta 行解析失败: {}", e)))?;
+                    meta_data = Some(m.data);
+                }
+                other => {
+                    return Err(CoreError::SessionError(format!(
+                        "JSONL 第 {} 个条目未知类型: {}",
+                        i + 1,
+                        other
+                    )));
+                }
+            }
+        }
+
+        let header = header.ok_or_else(|| {
+            CoreError::SessionError("JSONL 缺少会话头（首条目 typ:\"session\"）".into())
+        })?;
+
+        // 以 meta.data 为基底恢复除 messages 外的字段；无 meta 时用头 + 默认值重建
+        let mut data: SessionData = if let Some(meta_data) = meta_data {
+            serde_json::from_value(meta_data)
+                .map_err(|e| CoreError::SessionError(format!("meta.data 反序列化失败: {}", e)))?
+        } else {
+            // 最小重建：默认配置 + 头信息；时间戳取当前时刻
+            let now = Utc::now();
+            SessionData {
+                id: header.id.clone(),
+                title: header.title.clone(),
+                created_at: now,
+                updated_at: now,
+                status: SessionStatus::New,
+                config: SessionConfig::default(),
+                messages: Vec::new(),
+                snapshots: Vec::new(),
+                snapshot_index: 0,
+                events: None,
+                parent_session_id: header.parent_session_id.clone(),
+                project_root: None,
+                agent_loop_state: None,
+                model: None,
+                interrupt_reason: None,
+                context_snapshot: None,
+                iteration_count: 0,
+                tool_call_decisions: std::collections::HashMap::new(),
+                rewind_undo_snapshot: None,
+            }
+        };
+        // 头字段覆盖（id/title/parent_session 以头为准，保证一致性）
+        data.id = header.id.clone();
+        data.title = header.title.clone();
+        data.parent_session_id = header.parent_session_id.clone();
+        data.messages = messages;
+        Ok(data)
+    }
+}
+
+// =============================================================================
+// 开放 JSONL 会话格式（sinocode-session-jsonl v1）线类型
+// =============================================================================
+// 设计参考 earendil-works/pi 的会话树格式（id/parentId JSONL），
+// 目标是让 SinoCode 会话可被外部工具/脚本消费，并可导入回本工具链。
+// 内部存储仍是 JSON/SQLite（权威源），JSONL 是开放交换格式。
+
+/// 开放 JSONL 格式的版本号
+pub const SESSION_JSONL_VERSION: u32 = 1;
+
+/// JSONL 首行：会话头
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionJsonlHeader {
+    pub typ: String, // 固定 "session"
+    pub version: u32,
+    pub id: String,
+    pub timestamp: String, // ISO8601
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+}
+
+/// JSONL 消息条目（一条对话消息 = 一行）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionJsonlMessage {
+    pub typ: String, // 固定 "message"
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub timestamp: String, // ChatMessage 无时间戳字段，固定为空串，导入时忽略
+    /// 完整 ChatMessage JSON（嵌套在 "message" 键下，避免字段名与条目元字段冲突）
+    pub message: serde_json::Value,
+}
+
+/// JSONL 末行：会话元数据（配置/快照/运行时状态）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionJsonlMeta {
+    pub typ: String, // 固定 "meta"
+    /// 除 messages 外的 SessionData 全量（messages 已逐行展开，避免重复）
+    pub data: serde_json::Value,
 }
 
 // =============================================================================

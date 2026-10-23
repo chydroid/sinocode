@@ -1097,42 +1097,6 @@ fn test_compact_emits_context_block_for_chinese_narrative() {
 // =========================================================================
 
 #[test]
-fn test_should_auto_compact() {
-    let budget = TokenBudget::default();
-    let mut ctx = ContextManager::with_auto_compact_threshold(budget, 150_000, 0.5);
-
-    // 初始状态不应触发
-    assert!(!ctx.should_auto_compact());
-
-    // 添加大量内容触发（700K 字符 ≈ 175K tokens，超过 50% 的 300K）
-    let large_text = "a".repeat(700_000);
-    ctx.builder_mut().add_user_message(large_text).unwrap();
-    assert!(ctx.should_auto_compact());
-}
-
-#[test]
-fn test_auto_compact_threshold_default() {
-    let budget = TokenBudget::default();
-    let ctx = ContextManager::new(budget, 150_000);
-    assert!((ctx.auto_compact_threshold() - 0.92).abs() < f64::EPSILON);
-}
-
-#[test]
-fn test_set_auto_compact_threshold() {
-    let budget = TokenBudget::default();
-    let mut ctx = ContextManager::new(budget, 150_000);
-    ctx.set_auto_compact_threshold(0.85);
-    assert!((ctx.auto_compact_threshold() - 0.85).abs() < f64::EPSILON);
-
-    // 阈值应在 0.5-0.99 范围内
-    ctx.set_auto_compact_threshold(0.1);
-    assert!((ctx.auto_compact_threshold() - 0.5).abs() < f64::EPSILON);
-
-    ctx.set_auto_compact_threshold(1.5);
-    assert!((ctx.auto_compact_threshold() - 0.99).abs() < f64::EPSILON);
-}
-
-#[test]
 fn test_auto_compact_result() {
     // 使用较小 keep_recent_count，使下方 9 条消息能真正触发压缩
     let budget = TokenBudget {

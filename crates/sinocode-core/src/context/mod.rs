@@ -603,26 +603,6 @@ impl ContextManager {
         }
     }
 
-    /// 创建带自定义自动压缩阈值的上下文管理器
-    pub fn with_auto_compact_threshold(
-        budget: TokenBudget,
-        compaction_threshold: usize,
-        auto_compact_threshold: f64,
-    ) -> Self {
-        Self {
-            builder: PromptBuilder::new(budget, compaction_threshold),
-            compacted_summary: None,
-            compaction_count: 0,
-            auto_compact_threshold: auto_compact_threshold.clamp(0.5, 0.99),
-            summary_hierarchy: Vec::new(),
-            session_summary: None,
-            session_summary_threshold: 5,
-            session_id: None,
-            task_goal: None,
-            prepared_digests: Arc::new(Mutex::new(PreparedDigestStore::default())),
-        }
-    }
-
     /// 设置会话 ID（用于压缩事件追踪）
     pub fn set_session_id(&mut self, session_id: impl Into<String>) {
         self.session_id = Some(session_id.into());
@@ -1608,27 +1588,6 @@ impl ContextManager {
                 summary.push_str(&format!("\n- ... 还有 {} 个未列出", missing.len() - 20));
             }
         }
-    }
-
-    /// 检查是否需要自动压缩
-    ///
-    /// 当上下文使用达到阈值（默认 92%）时返回 true。
-    /// v1.0.355：额外加上 Pi 式绝对 reserve_tokens 检查（默认 2000），
-    /// 小窗口（如 8K）下比例阈值可能不触发，但剩余 token 不够时兜底触发。
-    pub fn should_auto_compact(&self) -> bool {
-        let budget = self.builder.budget();
-        // 防止 total_capacity 为 0 时产生 NaN/Infinity 导致逻辑失效
-        if budget.total_capacity == 0 {
-            return false;
-        }
-        // 1. 比例阈值（保持原有）
-        let usage_ratio = budget.used as f64 / budget.total_capacity as f64;
-        if usage_ratio >= self.auto_compact_threshold {
-            return true;
-        }
-        // 2. Pi 式绝对 reserve 检查：不管比例如何，剩余 token 不够 2000 时也触发 compact
-        let reserve_tokens: usize = 2_000;
-        budget.used >= budget.total_capacity.saturating_sub(reserve_tokens)
     }
 
     // =========================================================================
@@ -2850,16 +2809,6 @@ impl ContextManager {
             }
         }
         total
-    }
-
-    /// 获取自动压缩阈值
-    pub fn auto_compact_threshold(&self) -> f64 {
-        self.auto_compact_threshold
-    }
-
-    /// 设置自动压缩阈值
-    pub fn set_auto_compact_threshold(&mut self, threshold: f64) {
-        self.auto_compact_threshold = threshold.clamp(0.5, 0.99);
     }
 
     /// 获取当前 Token 数（估算）

@@ -408,6 +408,82 @@ impl SqliteIndex {
             .map_err(|e| CoreError::SessionError(format!("统计会话索引失败: {}", e)))?;
         Ok(count as usize)
     }
+
+    /// B 档（会话树）：列出直接子会话（parent_session_id == ?1）
+    ///
+    /// 用于 `session tree` 命令渲染分支树。按更新时间倒序返回。
+    pub fn children_of(&self, parent_id: &str) -> CoreResult<Vec<SessionMetadata>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| {
+            tracing::warn!("SQLite Mutex 中毒，强制恢复: {}", e);
+            e.into_inner()
+        });
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT id, title, created_at, updated_at, status, model, message_count,
+                       parent_session_id, project_root
+                FROM sessions
+                WHERE parent_session_id = ?1
+                ORDER BY updated_at DESC
+                "#,
+            )
+            .map_err(|e| CoreError::SessionError(format!("准备子会话查询失败: {}", e)))?;
+
+        let rows = stmt
+            .query_map(params![parent_id], |row| {
+                let id: String = row.get(0)?;
+                let title: Option<String> = row.get(1)?;
+                let created_at_str: String = row.get(2)?;
+                let updated_at_str: String = row.get(3)?;
+                let status_str: String = row.get(4)?;
+                let model: String = row.get(5)?;
+                let message_count: i64 = row.get(6)?;
+                let parent_session_id: Option<String> = row.get(7)?;
+                let project_root: Option<String> = row.get(8)?;
+
+                let created_at: DateTime<Utc> = DateTime::parse_from_rfc3339(&created_at_str)
+                    .map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            2,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?
+                    .with_timezone(&Utc);
+                let updated_at: DateTime<Utc> = DateTime::parse_from_rfc3339(&updated_at_str)
+                    .map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            3,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?
+                    .with_timezone(&Utc);
+                let status = parse_status(&status_str);
+
+                Ok(SessionMetadata {
+                    id,
+                    title,
+                    created_at,
+                    updated_at,
+                    status,
+                    model,
+                    message_count: message_count.max(0) as usize,
+                    parent_session_id,
+                    project_root,
+                })
+            })
+            .map_err(|e| CoreError::SessionError(format!("查询子会话索引失败: {}", e)))?;
+
+        let mut result = Vec::new();
+        for row in rows {
+            match row {
+                Ok(meta) => result.push(meta),
+                Err(e) => warn!("解析子会话索引行失败: {}", e),
+            }
+        }
+        Ok(result)
+    }
 }
 
 /// 解析 SessionStatus 字符串（容错处理历史数据）

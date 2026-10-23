@@ -824,3 +824,167 @@ async fn test_prune_old_backups_nonexistent_dir() {
     let pruned = store.prune_old_backups(30).await.unwrap();
     assert_eq!(pruned, 0, "不存在的目录应清理 0 个文件");
 }
+
+// =============================================================================
+// A 档：开放 JSONL 会话格式（sinocode-session-jsonl v1）
+// =============================================================================
+
+/// 构造一个带消息的 SessionData（不走 Session 运行时依赖）
+fn build_jsonl_test_data() -> SessionData {
+    let now = chrono::Utc::now();
+    let mut data = SessionData {
+        id: "test-session-jsonl".to_string(),
+        title: Some("JSONL 测试会话".to_string()),
+        created_at: now,
+        updated_at: now,
+        status: crate::session::SessionStatus::Completed,
+        config: SessionConfig::default(),
+        messages: Vec::new(),
+        snapshots: Vec::new(),
+        snapshot_index: 0,
+        events: None,
+        parent_session_id: Some("parent-session".to_string()),
+        project_root: None,
+        agent_loop_state: None,
+        model: Some("test-model".to_string()),
+        interrupt_reason: None,
+        context_snapshot: None,
+        iteration_count: 2,
+        tool_call_decisions: std::collections::HashMap::new(),
+        rewind_undo_snapshot: None,
+    };
+    data.config.working_dir = Some("./test-cwd".to_string());
+    data.messages = create_test_messages();
+    data
+}
+
+/// 导出 JSONL：结构正确（头/消息逐行/meta 末行）
+#[test]
+fn test_export_jsonl_structure() {
+    let data = build_jsonl_test_data();
+    let jsonl = SessionStore::export_jsonl(&data).unwrap();
+
+    let lines: Vec<&str> = jsonl.lines().collect();
+    // 1 头 + N 消息 + 1 meta
+    assert_eq!(lines.len(), 1 + data.messages.len() + 1);
+
+    let head: SessionJsonlHeader = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(head.typ, "session");
+    assert_eq!(head.version, SESSION_JSONL_VERSION);
+    assert_eq!(head.id, "test-session-jsonl");
+    assert_eq!(head.title.as_deref(), Some("JSONL 测试会话"));
+    assert_eq!(head.parent_session_id.as_deref(), Some("parent-session"));
+    assert_eq!(head.cwd.as_deref(), Some("./test-cwd"));
+
+    let mid: SessionJsonlMessage = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(mid.typ, "message");
+    assert_eq!(mid.id, "m0");
+    assert!(mid.parent_id.is_none());
+
+    let mid2: SessionJsonlMessage = serde_json::from_str(lines[2]).unwrap();
+    assert_eq!(mid2.parent_id.as_deref(), Some("m0"));
+
+    let tail: SessionJsonlMeta = serde_json::from_str(lines.last().unwrap()).unwrap();
+    assert_eq!(tail.typ, "meta");
+    // meta.data 不应包含 messages（逐行展开，避免重复）
+    assert!(
+        tail.data.get("messages").is_none(),
+        "meta.data 不应携带 messages"
+    );
+    assert_eq!(
+        tail.data.get("model").and_then(|v| v.as_str()),
+        Some("test-model")
+    );
+}
+
+/// 导出 → 导入 → 再导出：幂等
+#[test]
+fn test_export_import_export_idempotent() {
+    let data = build_jsonl_test_data();
+    let jsonl1 = SessionStore::export_jsonl(&data).unwrap();
+
+    let imported = SessionStore::import_jsonl(&jsonl1).unwrap();
+    let jsonl2 = SessionStore::export_jsonl(&imported).unwrap();
+    assert_eq!(jsonl1, jsonl2, "导出→导入→再导出必须幂等");
+}
+
+/// 导入恢复关键字段
+#[test]
+fn test_import_jsonl_restores_fields() {
+    let data = build_jsonl_test_data();
+    let jsonl = SessionStore::export_jsonl(&data).unwrap();
+    let imported = SessionStore::import_jsonl(&jsonl).unwrap();
+
+    assert_eq!(imported.id, data.id);
+    assert_eq!(imported.title, data.title);
+    assert_eq!(imported.parent_session_id, data.parent_session_id);
+    assert_eq!(imported.model, data.model);
+    assert_eq!(imported.iteration_count, data.iteration_count);
+    assert_eq!(imported.messages.len(), data.messages.len());
+    // 逐条消息往返一致
+    let reimported_msgs = serde_json::to_string(&imported.messages).unwrap();
+    let original_msgs = serde_json::to_string(&data.messages).unwrap();
+    assert_eq!(reimported_msgs, original_msgs);
+}
+
+/// 无 meta 行：从头 + 消息行重建最小会话
+#[test]
+fn test_import_jsonl_without_meta_line() {
+    let data = build_jsonl_test_data();
+    let full = SessionStore::export_jsonl(&data).unwrap();
+    let no_meta = full.lines().filter(|l| {
+        !l.trim_start().starts_with(r#"{"typ":"meta""#)
+    });
+    let text: String = no_meta.collect::<Vec<_>>().join("\n");
+
+    let imported = SessionStore::import_jsonl(&text).unwrap();
+    assert_eq!(imported.id, data.id);
+    assert_eq!(imported.title, data.title);
+    assert_eq!(imported.parent_session_id, data.parent_session_id);
+    assert_eq!(imported.messages.len(), data.messages.len());
+    // 无 meta：配置走默认
+    assert_eq!(imported.iteration_count, 0);
+    assert!(imported.model.is_none());
+}
+
+/// 拒绝：缺头 / 未知类型 / 版本不匹配
+#[test]
+fn test_import_jsonl_rejects_invalid() {
+    // 缺会话头
+    assert!(SessionStore::import_jsonl("{}").is_err());
+    // 未知条目类型
+    assert!(SessionStore::import_jsonl(
+        r#"{"typ":"session","version":1,"id":"x","timestamp":"t"}
+{"typ":"bogus"}"#
+    )
+    .is_err());
+    // 版本不匹配
+    assert!(SessionStore::import_jsonl(
+        r#"{"typ":"session","version":99,"id":"x","timestamp":"t"}"#
+    )
+    .is_err());
+    // 非 JSON 行
+    assert!(SessionStore::import_jsonl(
+        r#"{"typ":"session","version":1,"id":"x","timestamp":"t"}
+not-json"#
+    )
+    .is_err());
+}
+
+/// 导入外部手写 JSONL（模拟 pi 风格：只有头 + 消息行，消息含 role/content）
+#[test]
+fn test_import_jsonl_foreign_handwritten() {
+    let text = r#"{
+  "typ":"session","version":1,"id":"foreign-1","timestamp":"2026-01-01T00:00:00Z","title":"外部导入"
+}
+{"typ":"message","id":"m0","parent_id":null,"timestamp":"","message":{"role":"user","content":"hi"}}
+{"typ":"message","id":"m1","parent_id":"m0","timestamp":"","message":{"role":"assistant","content":"hello"}}
+"#;
+    let imported = SessionStore::import_jsonl(text).unwrap();
+    assert_eq!(imported.id, "foreign-1");
+    assert_eq!(imported.title.as_deref(), Some("外部导入"));
+    assert_eq!(imported.messages.len(), 2);
+    // 再导出幂等
+    let roundtrip = SessionStore::import_jsonl(&SessionStore::export_jsonl(&imported).unwrap()).unwrap();
+    assert_eq!(roundtrip.messages.len(), 2);
+}
