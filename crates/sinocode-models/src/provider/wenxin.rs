@@ -439,6 +439,8 @@ pub struct WenxinSseStream {
     stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     /// 行缓冲区
     buffer: String,
+    /// 跨读边界被切断的不完整 UTF-8 序列（见 `push_sse_bytes`）
+    pending_bytes: Vec<u8>,
     /// 是否完成
     done: bool,
     /// 模型名称（用于构造 ChatStreamChunk）
@@ -456,6 +458,7 @@ impl WenxinSseStream {
         Self {
             stream,
             buffer: String::new(),
+            pending_bytes: Vec::new(),
             done: false,
             model,
             chunk_index: 0,
@@ -559,8 +562,7 @@ impl Stream for WenxinSseStream {
                             SSE_MAX_BUFFER_SIZE
                         )))));
                     }
-                    let text = String::from_utf8_lossy(&bytes).to_string();
-                    this.buffer.push_str(&text.replace("\r\n", "\n"));
+                    push_sse_bytes(&mut this.pending_bytes, &mut this.buffer, &bytes);
                     continue;
                 }
                 Poll::Ready(Some(Err(e))) => {

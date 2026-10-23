@@ -866,10 +866,12 @@ pub struct ChatStreamChunk {
 /// 流式响应选项
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamChoice {
-    /// 选项索引
+    /// 选项索引（缺省容忍，避免整条 chunk 被丢弃）
+    #[serde(default)]
     pub index: u32,
 
-    /// 增量消息
+    /// 增量消息（缺省容忍：部分网关的最终 chunk 只带 `finish_reason` / `usage`）
+    #[serde(default)]
     pub delta: DeltaMessage,
 
     /// 终止原因
@@ -878,7 +880,7 @@ pub struct StreamChoice {
 }
 
 /// 增量消息
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeltaMessage {
     /// 增量内容
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -905,6 +907,12 @@ pub struct DeltaMessage {
 ///
 /// 自定义反序列化会将 `function.name`/`function.arguments` 提升到顶层字段，
 /// 确保 `name`/`arguments` 在两种格式下都能正确解析。
+///
+/// 另外对聚合网关的两种常见偏差做容忍（此前会让整条 chunk 反序列化失败、
+/// 被上层静默丢弃，表现为「工具调用只剩名字、参数全空」）：
+/// - 续传增量缺 `index`：缺省为 0（单工具调用场景正确；多工具调用同轮缺 index
+///   时无法区分归属，至少保住已到达的参数）
+/// - `arguments` 是 JSON 对象/数组而非字符串：直接取其紧凑 JSON 作为完整参数
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolCallDelta {
     /// 工具调用索引
@@ -923,6 +931,14 @@ pub struct ToolCallDelta {
     pub arguments: Option<String>,
 }
 
+/// 把 `arguments` 归一为字符串：字符串原样，对象/数组等序列化为紧凑 JSON。
+fn normalize_arguments_value(value: Option<serde_json::Value>) -> Option<String> {
+    match value? {
+        serde_json::Value::String(s) => Some(s),
+        other => Some(other.to_string()),
+    }
+}
+
 impl<'de> Deserialize<'de> for ToolCallDelta {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -930,13 +946,14 @@ impl<'de> Deserialize<'de> for ToolCallDelta {
     {
         #[derive(Deserialize)]
         struct Helper {
+            #[serde(default)]
             index: u32,
             #[serde(default)]
             id: Option<String>,
             #[serde(default)]
             name: Option<String>,
             #[serde(default)]
-            arguments: Option<String>,
+            arguments: Option<serde_json::Value>,
             #[serde(default)]
             function: Option<FunctionHelper>,
         }
@@ -946,7 +963,7 @@ impl<'de> Deserialize<'de> for ToolCallDelta {
             #[serde(default)]
             name: Option<String>,
             #[serde(default)]
-            arguments: Option<String>,
+            arguments: Option<serde_json::Value>,
         }
 
         let h = Helper::deserialize(deserializer)?;
@@ -954,9 +971,9 @@ impl<'de> Deserialize<'de> for ToolCallDelta {
         let name = h
             .name
             .or_else(|| h.function.as_ref().and_then(|f| f.name.clone()));
-        let arguments = h
-            .arguments
-            .or_else(|| h.function.as_ref().and_then(|f| f.arguments.clone()));
+        let arguments = normalize_arguments_value(h.arguments).or_else(|| {
+            normalize_arguments_value(h.function.as_ref().and_then(|f| f.arguments.clone()))
+        });
 
         Ok(ToolCallDelta {
             index: h.index,
@@ -1301,6 +1318,78 @@ mod tests {
         // 无法修复（结构性语法错误）→ {}
         assert_eq!(repair_json_arguments(r#"{"path" "no-colon"#), "{}");
         assert_eq!(repair_json_arguments("not json at all"), "{}");
+    }
+
+    fn parse_delta(json: &str) -> ToolCallDelta {
+        serde_json::from_str::<ToolCallDelta>(json)
+            .unwrap_or_else(|e| panic!("增量应可解析: {json} ({e})"))
+    }
+
+    #[test]
+    fn test_tool_call_delta_accepts_nested_and_flat_formats() {
+        let nested = parse_delta(
+            r#"{"index":0,"id":"call_1","function":{"name":"read_file","arguments":"{\"file_path\":"}}"#,
+        );
+        assert_eq!(nested.name.as_deref(), Some("read_file"));
+        assert_eq!(nested.arguments.as_deref(), Some(r#"{"file_path":"#));
+
+        let flat = parse_delta(
+            r#"{"index":1,"id":"call_2","name":"search_files","arguments":"{\"content\":"}"#,
+        );
+        assert_eq!(flat.index, 1);
+        assert_eq!(flat.name.as_deref(), Some("search_files"));
+        assert_eq!(flat.arguments.as_deref(), Some(r#"{"content":"#));
+    }
+
+    /// 续传增量缺 `index`、参数为对象而非字符串——此前两种形态都会让整条 chunk
+    /// 反序列化失败并被上游静默丢弃，会话里表现为「工具调用只剩名字，参数是 {}」。
+    #[test]
+    fn test_tool_call_delta_tolerates_missing_index_and_object_arguments() {
+        let no_index = parse_delta(r#"{"function":{"arguments":"\"limit\": 40}"}}"#);
+        assert_eq!(no_index.index, 0);
+        assert_eq!(no_index.arguments.as_deref(), Some(r#""limit": 40}"#));
+
+        let object_args = parse_delta(
+            r#"{"index":0,"id":"call_3","function":{"name":"todo_write","arguments":{"merge":true}}}"#,
+        );
+        assert_eq!(object_args.name.as_deref(), Some("todo_write"));
+        assert_eq!(
+            object_args.arguments.as_deref(),
+            Some(r#"{"merge":true}"#),
+            "对象形态的参数应归一为紧凑 JSON 字符串"
+        );
+        assert_eq!(
+            repair_json_arguments(object_args.arguments.as_deref().unwrap()),
+            r#"{"merge":true}"#
+        );
+    }
+
+    #[test]
+    fn test_stream_chunk_keeps_tool_call_argument_deltas() {
+        // 一条典型的续传 chunk（无 index、无 id/name）必须整体可解析，
+        // 否则参数增量会随 chunk 一起消失。
+        let chunk: ChatStreamChunk = serde_json::from_str(
+            r#"{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"tool_calls":[{"function":{"arguments":"\"path\":\"D:/x\""}}]}}]}"#,
+        )
+        .expect("续传 chunk 不应整体失败");
+        let delta = &chunk.choices[0].delta.tool_calls.as_ref().unwrap()[0];
+        assert_eq!(delta.arguments.as_deref(), Some(r#""path":"D:/x""#));
+    }
+
+    #[test]
+    fn test_stream_choice_tolerates_missing_index_and_delta() {
+        // 只带 finish_reason / usage 的收尾 chunk：此前缺 index 与 delta 会整条丢弃，
+        // 导致 usage 与 finish_reason 一起丢失。
+        let chunk: ChatStreamChunk = serde_json::from_str(
+            r#"{"choices":[{"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#,
+        )
+        .expect("收尾 chunk 应可解析");
+        assert_eq!(
+            chunk.choices[0].finish_reason.as_deref(),
+            Some("tool_calls")
+        );
+        assert!(chunk.choices[0].delta.content.is_none());
+        assert_eq!(chunk.usage.as_ref().unwrap().total_tokens, 15);
     }
 
     #[test]

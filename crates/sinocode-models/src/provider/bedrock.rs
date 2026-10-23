@@ -608,6 +608,8 @@ pub struct BedrockSseStream {
     stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     /// 行缓冲区
     buffer: String,
+    /// 跨读边界被切断的不完整 UTF-8 序列（见 `push_sse_bytes`）
+    pending_bytes: Vec<u8>,
     /// 消息 ID
     message_id: String,
     /// 模型名称
@@ -628,6 +630,7 @@ impl BedrockSseStream {
         Self {
             stream,
             buffer: String::new(),
+            pending_bytes: Vec::new(),
             message_id: String::new(),
             model: String::new(),
             done: false,
@@ -857,8 +860,7 @@ impl Stream for BedrockSseStream {
                             SSE_MAX_BUFFER_SIZE
                         )))));
                     }
-                    let text = String::from_utf8_lossy(&bytes).to_string();
-                    this.buffer.push_str(&text.replace("\r\n", "\n"));
+                    push_sse_bytes(&mut this.pending_bytes, &mut this.buffer, &bytes);
                     continue;
                 }
                 Poll::Ready(Some(Err(e))) => {

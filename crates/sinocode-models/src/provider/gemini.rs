@@ -610,6 +610,8 @@ pub struct GeminiSseStream {
     stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     /// 行缓冲区
     buffer: String,
+    /// 跨读边界被切断的不完整 UTF-8 序列（见 `push_sse_bytes`）
+    pending_bytes: Vec<u8>,
     /// 模型名称
     model: String,
     /// 是否完成
@@ -631,6 +633,7 @@ impl GeminiSseStream {
         Self {
             stream,
             buffer: String::new(),
+            pending_bytes: Vec::new(),
             model,
             done: false,
             accumulated_text: String::new(),
@@ -856,8 +859,7 @@ impl Stream for GeminiSseStream {
                             SSE_MAX_BUFFER_SIZE
                         )))));
                     }
-                    let text = String::from_utf8_lossy(&bytes).to_string();
-                    this.buffer.push_str(&text.replace("\r\n", "\n"));
+                    push_sse_bytes(&mut this.pending_bytes, &mut this.buffer, &bytes);
                     continue;
                 }
                 Poll::Ready(Some(Err(e))) => {

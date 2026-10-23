@@ -969,3 +969,119 @@ fn test_anthropic_ttl_rejection_requires_status_and_cache_signal() {
     let unrelated_error = ModelError::TimeoutError("HTTP 400 cache ttl".to_string());
     assert!(!AnthropicProvider::is_ttl_rejection(&unrelated_error));
 }
+// ----- 工具调用参数丢失回归测试 -----
+// 会话记录（session_202610222138388990000）里成批出现「工具调用只剩名字、arguments
+// 为 {}」的失败，链路中有两处会静默吃掉参数增量：
+//   1) 逐次网络读取直接 from_utf8_lossy，把跨读边界的多字节字符变成 U+FFFD
+//   2) 续传 delta 缺 index（或 arguments 是对象）时整条 chunk 反序列化失败被丢弃
+// 下面两条端到端验证 OpenAiSseStream 都不再丢数据。
+
+#[tokio::test]
+async fn test_sse_stream_survives_multibyte_split_across_reads() {
+    use futures::StreamExt as _;
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"读取配置文件的路径\"},\"index\":0}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    // 在第一个汉字的中间（其第 2 个字节之后）切断：旧实现把被切断的两半各替换成
+    // U+FFFD，正文随即出现乱码；修复后应原样拼回。
+    let raw = Bytes::from(sse.to_string());
+    let cut = sse.find('读').expect("样本里应有汉字") + 2;
+    let parts: Vec<Result<Bytes, reqwest::Error>> = vec![
+        Ok::<_, reqwest::Error>(raw.slice(..cut)),
+        Ok(raw.slice(cut..)),
+    ];
+
+    let stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
+        futures::stream::iter(parts).boxed();
+    let mut sse_stream = OpenAiSseStream::new(stream);
+
+    let mut content = String::new();
+    while let Some(res) = sse_stream.next().await {
+        if let Ok(chunk) = res {
+            for choice in chunk.choices {
+                if let Some(c) = choice.delta.content {
+                    content.push_str(&c);
+                }
+            }
+        }
+    }
+    assert_eq!(content, "读取配置文件的路径");
+    assert!(
+        !content.contains('\u{fffd}'),
+        "跨读边界的多字节字符必须留到下次解码，不能变成乱码：{}",
+        content
+    );
+}
+
+/// 载荷彻底解析失败时必须计入丢弃计数（上层据此判断参数丢在哪一层），
+/// 同时不能影响同流后续事件的产出。
+#[tokio::test]
+async fn test_sse_stream_counts_unparseable_payloads() {
+    use futures::StreamExt as _;
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"坏载荷在下一行\"},\"index\":0}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":oops}}],\"index\":0}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"仍然送达\"},\"index\":0}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let before = sse_parse_drop_count();
+    let stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
+        futures::stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from(sse))]).boxed();
+    let mut sse_stream = OpenAiSseStream::new(stream);
+
+    let mut content = String::new();
+    while let Some(res) = sse_stream.next().await {
+        if let Ok(chunk) = res {
+            for choice in chunk.choices {
+                if let Some(c) = choice.delta.content {
+                    content.push_str(&c);
+                }
+            }
+        }
+    }
+    assert_eq!(content, "坏载荷在下一行仍然送达", "坏载荷不应中断后续事件");
+    assert!(
+        sse_parse_drop_count() - before >= 1,
+        "解析失败的载荷必须计入丢弃计数"
+    );
+}
+
+#[tokio::test]
+async fn test_sse_stream_keeps_tool_call_deltas_without_index() {
+    use futures::StreamExt as _;
+    // 首块带 id/name/空 arguments，后两块只带参数增量且没有 index
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]},\"index\":0}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"file_path\\\":\\\"\"}}]},\"index\":0}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"D:/a.rs\\\"}\"}}]},\"index\":0}],\"finish_reason\":\"tool_calls\"}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
+        futures::stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from(sse))]).boxed();
+    let mut sse_stream = OpenAiSseStream::new(stream);
+
+    let mut name = String::new();
+    let mut args = String::new();
+    while let Some(res) = sse_stream.next().await {
+        if let Ok(chunk) = res {
+            for choice in chunk.choices {
+                for delta in choice.delta.tool_calls.unwrap_or_default() {
+                    // 缺 index 的续传增量归到 0 号调用
+                    assert_eq!(delta.index, 0);
+                    if let Some(n) = delta.name {
+                        name.push_str(&n);
+                    }
+                    if let Some(a) = delta.arguments {
+                        args.push_str(&a);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(name, "read_file");
+    assert_eq!(
+        args, r#"{"file_path":"D:/a.rs"}"#,
+        "续传 arguments 不能因缺 index 而整条丢失"
+    );
+}

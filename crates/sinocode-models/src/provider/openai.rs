@@ -526,6 +526,35 @@ impl ModelProvider for OpenAiProvider {
 
 /// OpenAI SSE 流解析器，带行缓冲
 ///
+/// 进程内累计「因无法解析而被丢弃的 SSE data 载荷」条数。
+///
+/// 供上层（`AgentLoop::collect_stream`）在每轮推理前后取差值，用来区分
+/// 「参数在传输层被吃掉」与「模型本来就没给参数」——GUI/CLI 默认日志级别是
+/// error，`warn!` 不落盘，没有这个计数就只能靠猜。
+static SSE_PARSE_DROP_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 读取 [`SSE_PARSE_DROP_COUNT`] 快照（单调递增，不重置）。
+pub fn sse_parse_drop_count() -> u64 {
+    SSE_PARSE_DROP_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 累计丢弃计数，并给前 3 条留一条带载荷片段的 warn 日志（避免异常流刷满日志）。
+fn note_sse_parse_drops(failed: &[String]) {
+    let first =
+        SSE_PARSE_DROP_COUNT.fetch_add(failed.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    for (i, preview) in failed.iter().enumerate() {
+        let seq = first + i as u64;
+        if seq >= 3 {
+            break;
+        }
+        tracing::warn!(
+            "SSE data 载荷无法解析，整条丢弃（本进程第 {} 次）: {}",
+            seq + 1,
+            preview
+        );
+    }
+}
+
 /// 解决 TCP 分包导致 SSE 事件被截断的问题。
 /// 通过缓冲区累积数据，只在收到完整 SSE 事件时才解析。
 pub struct OpenAiSseStream {
@@ -533,6 +562,8 @@ pub struct OpenAiSseStream {
     stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     /// 行缓冲区
     buffer: String,
+    /// 跨读边界被切断的不完整 UTF-8 序列（见 `push_sse_bytes`）
+    pending_bytes: Vec<u8>,
     /// 是否完成
     done: bool,
     /// R-PROVIDER-001: 一个 SSE 事件可能解析出多条 chunk（多行 data），
@@ -546,6 +577,7 @@ impl OpenAiSseStream {
         Self {
             stream,
             buffer: String::new(),
+            pending_bytes: Vec::new(),
             done: false,
             pending_chunks: std::collections::VecDeque::new(),
         }
@@ -599,6 +631,34 @@ impl OpenAiSseStream {
         }
         Some(chunk)
     }
+
+    /// 解析一个 SSE 事件里的全部 `data:` 载荷。
+    ///
+    /// 返回（成功解析的 chunk，彻底解析失败的载荷预览）。同一事件的多个 data 行
+    /// 按 SSE 规范应拼成一条 JSON，但部分聚合网关会把多条完整 JSON 分放在同一
+    /// 事件的各行里，所以拼接失败后还要逐行兜底——只有两种尝试都失败的载荷才算
+    /// 真丢弃（此前所有失败都静默返回 None，工具调用参数就是这么消失的）。
+    fn parse_event_payloads(payloads: &[&str]) -> (Vec<ChatStreamChunk>, Vec<String>) {
+        if payloads.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        if let Some(chunk) = Self::parse_chunk(&payloads.join("\n")) {
+            return (vec![chunk], Vec::new());
+        }
+        let mut chunks = Vec::new();
+        let mut failed = Vec::new();
+        if payloads.len() > 1 {
+            for payload in payloads {
+                match Self::parse_chunk(payload) {
+                    Some(chunk) => chunks.push(chunk),
+                    None => failed.push(payload.chars().take(300).collect()),
+                }
+            }
+        } else {
+            failed.push(payloads[0].chars().take(300).collect());
+        }
+        (chunks, failed)
+    }
 }
 
 impl Stream for OpenAiSseStream {
@@ -645,16 +705,12 @@ impl Stream for OpenAiSseStream {
                     // R-PROVIDER-001: 按 SSE 规范，同一事件的多条 data 行须用 \n
                     // 拼接成一个载荷后再解析；部分聚合网关则在单个事件里直接塞多条
                     // 完整 JSON，此时拼接解析会失败，逐条兜底。
-                    if !payloads.is_empty() {
-                        if let Some(chunk) = Self::parse_chunk(&payloads.join("\n")) {
-                            this.pending_chunks.push_back(chunk);
-                        } else if payloads.len() > 1 {
-                            for payload in payloads {
-                                if let Some(chunk) = Self::parse_chunk(payload) {
-                                    this.pending_chunks.push_back(chunk);
-                                }
-                            }
-                        }
+                    let (chunks, failed) = Self::parse_event_payloads(&payloads);
+                    for chunk in chunks {
+                        this.pending_chunks.push_back(chunk);
+                    }
+                    if !failed.is_empty() {
+                        note_sse_parse_drops(&failed);
                     }
                     // [DONE] 只标记流结束，不清空队列：同事件中先于 [DONE]
                     // 的载荷仍须产出（循环顶部会先取完 pending_chunks）。
@@ -677,9 +733,7 @@ impl Stream for OpenAiSseStream {
                                     )
                                 ))));
                             }
-                            let text = String::from_utf8_lossy(&bytes).to_string();
-                            // 统一换行符，简化后续解析
-                            this.buffer.push_str(&text.replace("\r\n", "\n"));
+                            push_sse_bytes(&mut this.pending_bytes, &mut this.buffer, &bytes);
                             continue;
                         }
                         Poll::Ready(Some(Err(e))) => {

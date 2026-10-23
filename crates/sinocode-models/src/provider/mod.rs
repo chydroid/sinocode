@@ -41,8 +41,8 @@ pub use gemini::{GeminiProvider, GeminiSseStream};
 pub use multi_key::MultiKeyProvider;
 pub use ollama_caps::{detect_ollama_capabilities, OllamaCapabilities, OllamaModelInfo};
 pub use openai::{
-    DeepSeekProvider, GroqProvider, OllamaProvider, OpenAiProvider, OpenAiSseStream,
-    OpenRouterProvider, QwenProvider, ZhipuProvider,
+    sse_parse_drop_count, DeepSeekProvider, GroqProvider, OllamaProvider, OpenAiProvider,
+    OpenAiSseStream, OpenRouterProvider, QwenProvider, ZhipuProvider,
 };
 #[allow(unused_imports)] // 供 crate 内部（含测试）使用，非 test 构建下无引用
 pub(crate) use transport::is_transient_handshake_err;

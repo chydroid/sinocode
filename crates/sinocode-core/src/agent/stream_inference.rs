@@ -211,6 +211,9 @@ impl AgentLoop {
         let mut content = String::new();
         let mut tool_calls_map: std::collections::HashMap<u32, ToolCall> =
             std::collections::HashMap::new();
+        // 传输层取证：记下本轮开始前的 SSE 载荷丢弃计数，结束时取差值，
+        // 用于判断「参数为空」是否发生在解析层（见下方工具参数诊断）。
+        let sse_drops_before = sinocode_models::provider::sse_parse_drop_count();
         let mut last_usage: Option<sinocode_models::types::Usage> = None;
         let mut rule_trigger: Option<crate::stream_rules::RuleTriggerResult> = None;
         let mut finish_reason: Option<String> = None;
@@ -741,6 +744,54 @@ impl AgentLoop {
             warnings_collected.push(msg);
         }
 
+        // ── 工具参数丢失诊断 ──
+        // 会话记录里成批出现过「工具调用只带 id 与工具名、arguments 为空」的失败
+        // （同一网关的 GLM 模型，search_files / read_file / run_command 共 13 次），
+        // 执行器只能回「缺少必需参数」，模型下一轮重发才对。但丢失发生在哪一层
+        // （模型没给参数 / 参数增量在 SSE 解析时被丢弃 / 模型给的 JSON 非法被回退成
+        // `{}`）当时无法判定——GUI 与 CLI 默认日志级别是 error，链路上的 `warn!`
+        // 根本不落盘。这里把三种形态合成一条 Warning 事件（随会话事件持久化），
+        // 下次复发即可据此直接定位。
+        let mut arg_diags: Vec<String> = Vec::new();
+        for tc in &tool_calls {
+            let raw = tc.function.arguments.trim();
+            if raw.is_empty() {
+                if self.tool_accepts_parameters(&tc.function.name) {
+                    arg_diags.push(format!("{} 未收到任何参数增量", tc.function.name));
+                }
+            } else if serde_json::from_str::<serde_json::Value>(raw).is_err() {
+                let preview: String = raw.chars().take(120).collect();
+                arg_diags.push(format!(
+                    "{} 参数不是合法 JSON，将被回退为空对象；原始片段：{}",
+                    tc.function.name, preview
+                ));
+            }
+        }
+        let sse_drops =
+            sinocode_models::provider::sse_parse_drop_count().saturating_sub(sse_drops_before);
+        if sse_drops > 0 {
+            // 计数是进程级的，并行子代理的丢包也会计进来，因此只作为「发生在解析层」
+            // 的强提示，不宣称一定属于本轮。
+            arg_diags.push(format!(
+                "同期有 {} 条 SSE data 载荷解析失败被丢弃",
+                sse_drops
+            ));
+        }
+        if !arg_diags.is_empty() {
+            let summary = arg_diags.join("；");
+            warn!("[工具参数诊断] {}", summary);
+            if self
+                .event_tx
+                .try_send(AgentStreamEvent::Warning(format!(
+                    "[工具参数诊断] {}",
+                    summary
+                )))
+                .is_err()
+            {
+                warn!("[工具参数诊断] 事件通道已满，仅记入日志: {}", summary);
+            }
+        }
+
         // 将关键警告发送到前端（精简显示）
         if !warnings_collected.is_empty() {
             let summary = warnings_collected.join("; ");
@@ -765,5 +816,21 @@ impl AgentLoop {
         };
 
         Ok((content, tool_calls, last_usage, rule_trigger, finish_reason))
+    }
+
+    /// 工具的 JSON Schema 是否声明了参数（`properties` 非空）。
+    ///
+    /// 用于区分「本来就是零参数工具」与「参数在链路上丢了」，避免对前者误报。
+    /// 注意不能用 `required` 判断：本仓库多个文件类工具刻意把 `required` 留空，
+    /// 改由执行器给出带正确形态示例的错误（见 `sinocode-tools` registry）。
+    /// 未在本轮工具清单里的名字返回 false——那种情况由 InvalidTool 前置拦截负责。
+    pub(super) fn tool_accepts_parameters(&self, name: &str) -> bool {
+        self.tools
+            .iter()
+            .find(|t| t.function.name == name)
+            .and_then(|t| t.function.parameters.get("properties"))
+            .and_then(|properties| properties.as_object())
+            .map(|properties| !properties.is_empty())
+            .unwrap_or(false)
     }
 }
