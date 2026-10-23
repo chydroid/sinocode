@@ -122,7 +122,7 @@ const en: TranslationDict = {
   "chat.send.tooltip": "Send message (Ctrl+Enter)",
   "chat.stop_generation": "Stop generation",
   "chat.enter_message": "Please enter a message",
-  "chat.input.placeholder": "Type a message... (Ctrl+Enter to send, paste images to attach, @ for references)",
+  "chat.input.placeholder": "Type a message... (Enter to send, Shift+Enter for newline, paste images to attach, / for commands, @ for references)",
   "chat.images_attached": "images attached",
   "chat.remove_image": "Remove image",
   "chat.paste_image": "Paste image",

@@ -384,6 +384,7 @@ impl AgentLoop {
         // 去重表按 tool_call_id 记录，跨轮次已无意义（旧批次早已结束），
         // 一并清空可避免长会话下的无界增长。
         self.strong_summary_gate_blocks = 0;
+        self.strong_summary_gate_tool_count = 0;
         self.poll_repeat_state.clear();
         let memory_context = self.retrieve_persistent_memory(&user_message).await;
         let retrieved: Vec<String> = memory_context.into_iter().collect();

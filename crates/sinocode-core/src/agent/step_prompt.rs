@@ -547,6 +547,33 @@ impl AgentLoop {
             );
         }
 
+        // 3. session-context 信封（对齐 Reasonix `sessioncontext.Build`）
+        // 放入 Tier3 动态后缀，而非历史中的独立 user 消息：provider 发送层
+        // （Anthropic / OpenAI / Gemini）会把动态后缀重定位到当轮最后一条
+        // user/tool 消息，历史消息字节保持不变。
+        // 此前信封作为独立 user 消息插在**全部历史之前**，背景记忆一变就改写
+        // 整段历史前缀，导致缓存整体失效；即便不变，每轮剥离再插回也在改动
+        // 历史结构。移入动态后缀后，记忆变化只影响当轮尾部消息。
+        // Environment 段只保留与上方「环境信息」权威块互补的最小信息。
+        let env_display = format!(
+            "操作系统: {} | 会话开始日期: {}",
+            os_display,
+            self.session_created_at.format("%Y-%m-%d")
+        );
+        let snapshot = crate::session_context::build(crate::session_context::Sections {
+            environment: env_display,
+            workspace: project_root_escaped,
+            background_memory,
+            skills_catalog: String::new(),
+        });
+        if !snapshot.content.is_empty() {
+            debug!(
+                "注入 session-context 信封 (digest={})",
+                &snapshot.digest[..8]
+            );
+            dynamic_parts.push(snapshot.content);
+        }
+
         let mut final_messages = Vec::new();
 
         // 1a. 静态系统提示词（稳定前缀，参与缓存）
@@ -589,32 +616,8 @@ impl AgentLoop {
         final_messages.extend(few_shot_messages);
 
         // 3. 对话历史
-        // 3a. 先注入 session-context 信封（对齐 Reasonix `sessioncontext.Build`）：
-        //     host 生成的运行态快照（环境 + 工作区 + 背景记忆）封装成一条带 digest 的
-        //     user 消息，紧邻对话历史之前，作为独立缓存对齐的信封块；当记忆更新时仅
-        //     此块重排，系统前缀与工具列表继续命中缓存。Skills 目录已由系统前缀承载，
-        //     不在此重复注入，避免 token 三倍膨胀。
-        // 信封的 Environment 段只保留与「环境信息」权威块互补的最小信息
-        // （OS + 会话日期一行），shell/路径规则已由上方权威块承载，避免重复占 token。
-        let env_display = format!(
-            "操作系统: {} | 会话开始日期: {}",
-            os_display,
-            self.session_created_at.format("%Y-%m-%d")
-        );
-        let snapshot = crate::session_context::build(crate::session_context::Sections {
-            environment: env_display,
-            workspace: project_root_escaped,
-            background_memory,
-            skills_catalog: String::new(),
-        });
-        if !snapshot.content.is_empty() {
-            debug!(
-                "注入 session-context 信封 (digest={})",
-                &snapshot.digest[..8]
-            );
-            final_messages.push(ChatMessage::user(&snapshot.content));
-        }
-
+        // session-context 信封已并入 Tier3 动态后缀（见上），不再作为历史中的
+        // 独立消息插入 —— 无论记忆是否变化，历史前缀都保持字节稳定。
         final_messages.extend(self.messages.clone());
 
         // 用构建好的消息列表替换 self.messages，供后续推理使用

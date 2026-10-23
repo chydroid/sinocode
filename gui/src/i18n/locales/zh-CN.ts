@@ -120,7 +120,7 @@ const zhCN = {
   "chat.send.tooltip": "发送消息 (Ctrl+Enter)",
   "chat.stop_generation": "停止生成",
   "chat.enter_message": "请输入消息内容",
-  "chat.input.placeholder": "输入消息... (Ctrl+Enter 发送，粘贴图像以附加，@ 触发引用补全)",
+  "chat.input.placeholder": "输入消息...（Enter发送，Shift+Enter换行，粘贴图像以附加，/输入命令，@触发引用补全）",
   "chat.images_attached": "张图像已附加",
   "chat.remove_image": "移除图像",
   "chat.paste_image": "粘贴图像",

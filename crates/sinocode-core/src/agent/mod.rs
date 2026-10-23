@@ -3202,6 +3202,14 @@ pub struct AgentLoop {
     /// 编号），第二次起直接放行，杜绝重复产出。每轮用户消息开始时复位。
     strong_summary_gate_blocks: u32,
 
+    /// 上一次 Goal Gate 拦截时的 `tool_call_count`。
+    ///
+    /// 用于区分「模型反复复读同一份总结」与「模型做了新工作后再次收尾」：
+    /// 只有拦截后仍无新工具调用时，才抑制再次拦截（v1.0.478 防复读）。
+    /// 2026-10-23 实证：长用户轮次中一次性闩锁早已耗尽，模型在 todo 仍
+    /// pending/in_progress 时输出总结被直接放行，发布任务未完成就结束。
+    strong_summary_gate_tool_count: u64,
+
     /// 上下文记忆 Checkpoint 管理器（可选，用于上下文压缩时保存/恢复关键信息）
     ///
     /// 与 `checkpoint_callback`（文件系统检查点，用于 rewind）不同，

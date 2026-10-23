@@ -3080,6 +3080,50 @@ async fn test_goal_gate_blocks_pending_todos_on_plain_text() {
     }
 }
 
+/// 2026-10-23 回归：长用户轮次中门控闩锁早已耗尽时，模型在 todo 仍
+/// pending/in_progress 的情况下输出总结必须再次被拦截；只有拦截后没有
+/// 新工具工作（复读同一份总结）才放行。
+#[tokio::test]
+async fn test_goal_gate_reblocks_pending_todos_after_new_tool_work() {
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 500;
+    agent.state.iteration = 95;
+    agent.state.tool_call_count = 100;
+    agent.state.task_step_statuses = vec!["completed".to_string(), "in_progress".to_string()];
+
+    // 模拟本用户轮次早些时候已经拦截过一次（一次性闩锁已耗尽）
+    agent.strong_summary_gate_blocks = 1;
+    agent.strong_summary_gate_tool_count = 60;
+
+    let summary = "<summary-start>\n## 任务完成\n- 完成 C 档改动\n- NSIS 安装包构建失败（环境问题）\n</summary-start>";
+    let verdict = agent.goal_gate_check(summary).await;
+    match verdict {
+        GoalGateVerdict::NeedsMoreWork(hint) => {
+            assert!(hint.contains("todo"), "hint 应指出 todo 未清零: {}", hint);
+        }
+        other => panic!(
+            "有新的工具工作且 todo 未清零时应再次拦截，得到 {:?}",
+            other
+        ),
+    }
+    assert_eq!(agent.strong_summary_gate_blocks, 2);
+    assert_eq!(agent.strong_summary_gate_tool_count, 100);
+
+    // 拦截后模型只复读总结、没有调用任何工具 → 放行，避免重复总结
+    let verdict = agent.goal_gate_check(summary).await;
+    assert_eq!(verdict, GoalGateVerdict::Completed);
+
+    // 模型又做了新工作（tool_call_count 增长）→ 仍应拦截
+    agent.state.tool_call_count = 101;
+    let verdict = agent.goal_gate_check(summary).await;
+    assert!(
+        matches!(verdict, GoalGateVerdict::NeedsMoreWork(_)),
+        "有新工具工作时应继续拦截，得到 {:?}",
+        verdict
+    );
+}
+
 /// 收尾不完整判定的单元测试（悬空符号 / 前向计划）
 #[test]
 fn test_looks_like_incomplete_ending() {

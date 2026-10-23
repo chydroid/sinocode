@@ -229,6 +229,7 @@ impl AgentLoop {
             memory_recall_budget: 1500,
             turn_had_tool_call: false,
             strong_summary_gate_blocks: 0,
+            strong_summary_gate_tool_count: 0,
             memory_checkpoint: None,
             cancellation_token,
             session_id: None,

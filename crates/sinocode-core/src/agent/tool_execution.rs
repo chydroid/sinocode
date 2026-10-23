@@ -876,9 +876,22 @@ impl AgentLoop {
                 .unwrap_or("general");
 
             if prompt.is_empty() {
+                let received: Vec<&str> = task
+                    .as_object()
+                    .map(|o| o.keys().map(String::as_str).collect())
+                    .unwrap_or_default();
                 return Err(sinocode_tools::error::ToolError::InvalidArguments {
                     tool: "run_subagents_parallel".to_string(),
-                    message: format!("tasks[{}] 缺少必需参数 prompt", idx),
+                    message: format!(
+                        "tasks[{}] 缺少必需参数 prompt（当前字段: {}）。\
+                         请为每个子任务提供 prompt 字段，内容为给子代理的完整指令。",
+                        idx,
+                        if received.is_empty() {
+                            "无".to_string()
+                        } else {
+                            received.join(", ")
+                        }
+                    ),
                 });
             }
 

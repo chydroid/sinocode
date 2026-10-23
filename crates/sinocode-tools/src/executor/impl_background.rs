@@ -269,12 +269,29 @@ impl ToolExecutor {
             .fetch_add(1, Ordering::Relaxed);
         let log_path = self.background_log_path(id);
         let log_file: Option<Arc<Mutex<std::fs::File>>> = log_path.as_ref().and_then(|p| {
+            // 2026-10-23 实证：此前用 append 打开同名 bg-<id>.log（计数器每个进程
+            // 都从 0 开始，跨运行复用同一文件），新会话读到的是**上一次**运行残留
+            // 的失败输出（protoc 缺失），据此误判本次构建环境有问题。现在每次启动
+            // 都清空并写入本次命令头，日志只反映本次运行。
             std::fs::OpenOptions::new()
                 .create(true)
-                .append(true)
+                .write(true)
+                .truncate(true)
                 .open(p)
                 .ok()
-                .map(|f| Arc::new(Mutex::new(f)))
+                .map(|mut f| {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        f,
+                        "# bg-{} started_at={} cwd={}",
+                        id,
+                        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+                        cwd.display()
+                    );
+                    let _ = writeln!(f, "# command: {}", command);
+                    let _ = f.flush();
+                    Arc::new(Mutex::new(f))
+                })
         });
 
         // 取出管道句柄，启动后台读取任务
@@ -524,8 +541,8 @@ impl ToolExecutor {
         let handle = BackgroundProcessHandle {
             child,
             pid,
-            command,
-            cwd,
+            command: command.clone(),
+            cwd: cwd.clone(),
             started_at: Instant::now(),
             stdout: stdout_buf,
             stderr: stderr_buf,
@@ -534,15 +551,29 @@ impl ToolExecutor {
         };
         self.background_processes.lock().await.insert(id, handle);
         let log_path = self.background_log_path(id);
-        // 已捕获的部分输出先补写进日志，避免模型读到不完整的开头
+        // 已捕获的部分输出先补写进日志，避免模型读到不完整的开头。
+        // 与 spawn_background_process 一致：truncate 而非 append，防止同名
+        // 日志跨运行复用时旧内容被误读为本次输出（2026-10-23 实证）。
         if let Some(lp) = &log_path {
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
-                .append(true)
+                .write(true)
+                .truncate(true)
                 .open(lp)
             {
+                let _ = writeln!(
+                    f,
+                    "# bg-{} started_at={} cwd={}",
+                    id,
+                    chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+                    cwd
+                );
+                let _ = writeln!(f, "# command: {}", command);
                 let _ = f.write_all(stdout_seed.as_bytes());
+                if !stdout_seed.is_empty() && !stdout_seed.ends_with('\n') {
+                    let _ = f.write_all(b"\n");
+                }
                 let _ = f.write_all(stderr_seed.as_bytes());
                 let _ = f.flush();
             }

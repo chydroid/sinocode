@@ -6,6 +6,41 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.500] — 2026-10-23
+
+### 修复：长任务未完成却提前结束（Goal Gate 一次性闩锁耗尽）
+
+- 1.0.478 为治「模型复读同一份总结」把强总结门控改成了**每个用户轮次最多拦截一次**。但该闩锁在整个轮次内有效，长任务（会话轮次上限 500）里很早就会被用掉；2026-10-23 12:42 的会话实证：`todo_write` 仍留有 in_progress / pending（发布任务尚未执行），模型输出总结却被直接放行，任务提前结束。
+- 改为按「拦截后是否还有新工具工作」判断：记录上次拦截时的 `tool_call_count`，之后模型若又调用了工具，说明它在继续推进而非复读，todo 未清零前允许再次拦截；只有**没有新工具调用**（纯复读）时才强制放行。四条门控（中间进度报告、强总结信号、todo 未清零、收尾不完整）统一走这套判断，1.0.478 的防复读效果保留。
+
+### 修复：`run_subagents_parallel` 拒绝合法字段名
+
+- 2026-10-23 12:39 的调用传入 `{"agents":"[{\"content\":…,\"intent\":…,\"subagent_type\":\"explore\"}]}"`，因别名表缺少 `content` / `intent` 被判「缺少必需参数 prompt」而整批失败。
+- `content` 加入 prompt 别名，`intent` 加入 description 别名（与 `instruction/task/query/input`、`brief/title` 并列），并补回归测试。
+- 缺参错误信息现在会列出实际收到的字段名，模型可据此一次改对，而不是盲猜。
+
+### 修复：后台命令日志跨进程复用时带出陈旧输出
+
+- 后台进程计数器在每个进程内从 1 重新开始，`.sinocode/background/bg-<id>.log` 以追加方式打开，新命令的日志会接在**上一次进程运行**的同号文件后面。模型读日志尾部时把旧报错当成当前构建结果（12:42 会话中据此误判构建环境）。
+- 每次启动/转为后台时改为截断写入，并在文件头写入 `# bg-<id> started_at=<时间> cwd=<目录>` 与命令原文，保证日志只属于当前这次执行。
+
+### 改进：session-context 信封移入动态后缀，保护输入缓存命中
+
+- 运行态快照（环境 + 工作区 + 背景记忆）此前作为独立 user 消息插在**全部对话历史之前**：背景记忆一变就改写整段历史前缀，整轮缓存失效；即使不变，每轮剥离再插回也改变了历史结构。
+- 现并入 Tier3 动态系统后缀，由各 provider 发送层（Anthropic / OpenAI / Gemini）重定位到当轮最后一条 user/tool 消息——历史消息字节保持稳定，记忆更新只影响当轮尾部。系统前缀、工具列表、历史前缀三层缓存均不再被它破坏。
+
+### 其他
+
+- GUI 输入框占位提示改为：`输入消息...（Enter发送，Shift+Enter换行，粘贴图像以附加，/输入命令，@触发引用补全）`（英文同步）。
+- GUI 侧 larksuite SDK 的 `.proto` 编译工具改用仓库自带二进制，cargo 以 `relative=true, force=true` 解析，编译任意子 crate 都能命中，不再读取用户环境变量。
+- 输入框换行键行为：Enter 发送、Shift+Enter 换行（按用户要求写入提示文案）。
+
+### 验证
+
+- `cargo test -p sinocode-core --lib`：2110 passed / 0 failed。
+- `cargo test -p sinocode-tools --lib`：572 passed / 0 failed / 1 ignored。
+- 新增用例：`test_parse_parallel_tasks_accepts_content_and_intent`（复现 12:39 原始载荷）、`test_goal_gate_reblocks_pending_todos_after_new_tool_work`（“已拦截→继续调用工具→再次拦截→无新工具才放行”的完整序列）。
+
 ## [1.0.498] — 2026-10-22
 
 ### 新增：同一提供商可配多把 API Key，429/额度耗尽时无缝轮换

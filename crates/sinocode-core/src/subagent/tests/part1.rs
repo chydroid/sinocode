@@ -112,6 +112,35 @@ fn test_parse_parallel_tasks_normalizes_variants() {
     assert_eq!(arr[0]["agent_type"], "explore");
 }
 
+/// 2026-10-23 12:39 会话实证：模型用 `agents`（字符串化数组）+ `content` / `intent` /
+/// `subagent_type`，此前因别名表缺 `content` 被判「缺少必需参数 prompt」。
+#[test]
+fn test_parse_parallel_tasks_accepts_content_and_intent() {
+    let arr = parse_parallel_tasks(&serde_json::json!({
+        "agents": "[{\"content\": \"检查 D:/develop/sinocode 项目与 D:/develop/pi 项目的差距。\", \"intent\": \"对比两个项目的架构差距\", \"subagent_type\": \"explore\"}, {\"content\": \"检查当前项目状态。\", \"intent\": \"了解当前状态\", \"subagent_type\": \"explore\"}]"
+    }))
+    .expect("content/intent 别名应被识别");
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["prompt"], "检查 D:/develop/sinocode 项目与 D:/develop/pi 项目的差距。");
+    assert_eq!(arr[0]["description"], "对比两个项目的架构差距");
+    assert_eq!(arr[0]["agent_type"], "explore");
+    assert_eq!(arr[1]["prompt"], "检查当前项目状态。");
+
+    let arr = parse_parallel_tasks(&serde_json::json!({
+        "tasks": [{"content": "单任务内容", "intent": "单任务意图"}]
+    }))
+    .expect("标准 tasks 数组内的 content 也应被识别");
+    assert_eq!(arr[0]["prompt"], "单任务内容");
+    assert_eq!(arr[0]["description"], "单任务意图");
+
+    let arr = parse_parallel_tasks(&serde_json::json!({
+        "content": "顶层扁平 content", "intent": "顶层意图"
+    }))
+    .expect("顶层扁平 content 应被包装");
+    assert_eq!(arr[0]["prompt"], "顶层扁平 content");
+    assert_eq!(arr[0]["description"], "顶层意图");
+}
+
 /// v1.0.449：真正无法解析时给出可读错误（引导模型改用正确格式）。
 #[test]
 fn test_parse_parallel_tasks_reports_errors() {

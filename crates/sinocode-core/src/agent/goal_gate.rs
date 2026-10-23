@@ -74,6 +74,26 @@ impl AgentLoop {
         true
     }
 
+    /// 上次 Goal Gate 拦截后模型是否没有产生任何新工具调用。
+    ///
+    /// v1.0.478 的「同一轮最多拦截一次」是为了防止模型反复复读同一份总结；
+    /// 但一次性闩锁在整个用户轮次内有效，长任务（500 轮上限）中早被耗尽后，
+    /// 后续即使 todo 仍 pending/in_progress，总结也会被直接放行。2026-10-23
+    /// 12:42 实证：发布任务未完成（todo 仍 in_progress/pending）却放行最终总结。
+    ///
+    /// 现改为按「是否推进」判断：拦截后模型又调用了工具（tool_call_count 增长），
+    /// 说明它在继续工作而非复读，允许再次拦截；无新工具调用才抑制拦截，避免复读。
+    fn gate_block_repeat_without_progress(&self) -> bool {
+        self.strong_summary_gate_blocks > 0
+            && self.state.tool_call_count <= self.strong_summary_gate_tool_count
+    }
+
+    fn record_summary_gate_block(&mut self) {
+        self.strong_summary_gate_blocks += 1;
+        self.strong_summary_gate_tool_count = self.state.tool_call_count;
+        self.state.goal_gate_react_count += 1;
+    }
+
     /// Goal Gate 检查（启发式 + LLM Judge 二级评估）
     ///
     /// 对标 MiMo-Code 的 goalGate() 机制（packages/opencode/src/session/goal.ts）。
@@ -227,15 +247,14 @@ impl AgentLoop {
         // 再发「继续」。结尾仍列有未勾选待办时，说明这不是最终总结。
         // 与强总结门控一致：同一用户轮次最多拦截一次，避免模型反复复读同一份报告。
         if let Some(reason) = Self::looks_like_intermediate_progress(content_trimmed) {
-            if self.strong_summary_gate_blocks >= 1 {
+            if self.gate_block_repeat_without_progress() {
                 warn!(
-                    "Goal Gate：中间进度报告（{}）已拦截过 1 次，强制放行以避免重复总结",
+                    "Goal Gate：中间进度报告（{}）拦截后无新工具工作，强制放行以避免重复总结",
                     reason
                 );
                 return GoalGateVerdict::Completed;
             }
-            self.strong_summary_gate_blocks += 1;
-            self.state.goal_gate_react_count += 1;
+            self.record_summary_gate_block();
             warn!(
                 "Goal Gate：检测到中间进度报告（{}，第 {}/{} 次反应），注入续写提示",
                 reason, self.state.goal_gate_react_count, MAX_GOAL_REACT
@@ -308,25 +327,24 @@ impl AgentLoop {
                     }
                 }
 
-                // ── v1.0.478：同一用户轮次内，强总结信号最多拦截一次 ──
-                // 实测（2026-10-16 20:26 会话，session_202610162023136260001）：todo
-                // 清单长期不同步时，拦截后模型重发的总结因同一原因再次被拦，反复
-                // 拦截直到 MAX_GOAL_REACT(=12)，一次会话输出了 10 份近乎相同的总结
-                // （用户反馈"总结很啰嗦、重复好几遍"）。
-                // 修复：给模型**一次**机会（同步 todo / 补齐编号）后即放行；重复拦截
-                // 只会让模型复读同一份总结，无法带来新信息。
-                if should_block && self.strong_summary_gate_blocks >= 1 {
+                // ── v1.0.478 / 2026-10-23：防复读但仍保护未完成长任务 ──
+                // v1.0.478 曾改为「同一用户轮次最多拦截一次」，实测（2026-10-16
+                // 20:26）能避免模型输出 10 份重复总结。但一次性闩锁在长用户轮次
+                // 中很早就被耗尽：2026-10-23 12:42 模型在 todo 仍 in_progress /
+                // pending（发布任务未执行）时输出总结，被直接放行，任务提前结束。
+                // 现改为按「拦截后是否还有新工具工作」判断：有新工作则在 todo
+                // 未清零前继续拦截；无新工作（复读）才放行，兼顾两者。
+                if should_block && self.gate_block_repeat_without_progress() {
                     warn!(
-                        "Goal Gate 强信号门控本次用户轮次已拦截 {} 次，强制放行以避免重复总结；\
+                        "Goal Gate 强信号门控拦截后无新工具工作，强制放行以避免重复总结；\
                          未消除的原因: {}",
-                        self.strong_summary_gate_blocks, block_reason
+                        block_reason
                     );
                     return GoalGateVerdict::Completed;
                 }
 
                 if should_block {
-                    self.strong_summary_gate_blocks += 1;
-                    self.state.goal_gate_react_count += 1;
+                    self.record_summary_gate_block();
                     warn!(
                         "Goal Gate 强信号门控触发（第 {}/{} 次反应）: {}",
                         self.state.goal_gate_react_count, MAX_GOAL_REACT, block_reason
@@ -534,12 +552,11 @@ impl AgentLoop {
                     "todo 清单仍有 {} 项待完成 + {} 项进行中（共完成 {}/{}）",
                     pending, in_progress, completed, total
                 );
-                if self.strong_summary_gate_blocks >= 1 {
-                    warn!("Goal Gate：todo 未清零（{}）已拦截过 1 次，强制放行", reason);
+                if self.gate_block_repeat_without_progress() {
+                    warn!("Goal Gate：todo 未清零（{}）拦截后无新工具工作，强制放行", reason);
                     return GoalGateVerdict::Completed;
                 }
-                self.strong_summary_gate_blocks += 1;
-                self.state.goal_gate_react_count += 1;
+                self.record_summary_gate_block();
                 warn!(
                     "Goal Gate：todo 未清零（{}，第 {}/{} 次反应），注入续写提示",
                     reason, self.state.goal_gate_react_count, MAX_GOAL_REACT
@@ -561,12 +578,11 @@ impl AgentLoop {
         if let Some(reason) =
             Self::looks_like_incomplete_ending(content_trimmed, worked_in_session)
         {
-            if self.strong_summary_gate_blocks >= 1 {
-                warn!("Goal Gate：收尾不完整（{}）已拦截过 1 次，强制放行", reason);
+            if self.gate_block_repeat_without_progress() {
+                warn!("Goal Gate：收尾不完整（{}）拦截后无新工具工作，强制放行", reason);
                 return GoalGateVerdict::Completed;
             }
-            self.strong_summary_gate_blocks += 1;
-            self.state.goal_gate_react_count += 1;
+            self.record_summary_gate_block();
             warn!(
                 "Goal Gate：收尾不完整（{}，第 {}/{} 次反应），注入续写提示",
                 reason, self.state.goal_gate_react_count, MAX_GOAL_REACT

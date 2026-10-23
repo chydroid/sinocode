@@ -209,8 +209,9 @@ pub fn normalize_flat_subagent_args(args: &serde_json::Value) -> Option<Vec<serd
 }
 
 /// 子任务对象允许的字段别名（Claude Code / 其他框架风格 → 规范字段）。
-const SUBAGENT_PROMPT_KEYS: [&str; 5] = ["prompt", "instruction", "task", "query", "input"];
-const SUBAGENT_DESCRIPTION_KEYS: [&str; 3] = ["description", "brief", "title"];
+const SUBAGENT_PROMPT_KEYS: [&str; 6] =
+    ["prompt", "instruction", "task", "query", "input", "content"];
+const SUBAGENT_DESCRIPTION_KEYS: [&str; 4] = ["description", "brief", "title", "intent"];
 const SUBAGENT_AGENT_TYPE_KEYS: [&str; 3] = ["agent_type", "subagent_type", "type"];
 
 fn first_string_field(
@@ -227,8 +228,8 @@ fn first_string_field(
 ///
 /// 除了字符串元素，还接受其它框架常见的字段名（实测弱模型会给出
 /// `{"brief": "...", "instruction": "...", "name": "general"}`）：
-/// - `instruction` / `task` / `query` / `input` → `prompt`
-/// - `brief` / `title` → `description`
+/// - `instruction` / `task` / `query` / `input` / `content` → `prompt`
+/// - `brief` / `title` / `intent` → `description`
 /// - `subagent_type` / `type`；`name` 为已知代理类型时 → `agent_type`
 fn normalize_parallel_task(v: serde_json::Value) -> serde_json::Value {
     match v {

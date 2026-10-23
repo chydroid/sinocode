@@ -33,6 +33,8 @@ AR = { value = "ar", force = false }
 RUSTFLAGS = { value = "-C target-feature=+crt-static", force = false }
 # 独立 target 目录（相对项目根，避免与 MSVC 主 target 缓存互相污染）
 CARGO_TARGET_DIR = { value = "target-gnu-cli", force = false }
-# GUI 侧 larksuite-oapi-sdk-rs 的 build script 需 protoc 编译 .proto；
-# 项目自带 .sinocode/protoc/bin/protoc.exe（相对项目根），免装系统 protobuf。
-PROTOC = { value = ".sinocode/protoc/bin/protoc.exe", force = false }
+# GUI 侧 larksuite-oapi-sdk-rs 的 build script 经 prost-build 需要 protoc。
+# 使用项目自带二进制，relative=true 由 cargo 按 .cargo/ 所在目录解析，
+# 无论编译哪个子 crate 都能命中；force=true 保证不依赖（可能过期的）用户环境变量。
+# 该二进制随仓库分发，开发者/用户无需安装 protobuf，也不应把缺 protoc 当作环境问题。
+PROTOC = { value = ".sinocode/protoc/bin/protoc.exe", relative = true, force = true }
