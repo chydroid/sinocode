@@ -94,6 +94,36 @@ impl AgentLoop {
     ///
     /// # 返回
     /// `Ok(true)` 表示本次执行了压缩；`Ok(false)` 表示队列中没有待压缩请求。
+    /// §9-4：主循环收尾分支中取出尚未消费的“用户 follow-up”消息。
+    ///
+    /// 现有 `drain_steering_queue` 在每个迭代开始处理 steering；本节补的是
+    /// “agent 本来要结束，但最后一条用户补充消息是在收尾期间到达”的场景。
+    /// 这里只取 `UserMessage` 来源，避免把系统通知/工具建议混入 follow-up 语义。
+    pub(super) async fn drain_follow_up_soft_interrupts(&self) -> Vec<crate::soft_interrupt::SoftInterrupt> {
+        let Some(sid) = self.session_id.as_deref() else {
+            return Vec::new();
+        };
+        let interrupts = crate::soft_interrupt::take_post_tool_soft_interrupt(sid);
+        let user_follow_ups: Vec<crate::soft_interrupt::SoftInterrupt> = interrupts
+            .iter()
+            .filter(|i| i.source == crate::soft_interrupt::SoftInterruptSource::UserMessage)
+            .cloned()
+            .collect();
+        if user_follow_ups.len() != interrupts.len() {
+            for it in interrupts.into_iter().filter(|i| {
+                i.source != crate::soft_interrupt::SoftInterruptSource::UserMessage
+            }) {
+                crate::soft_interrupt::queue_soft_interrupt(
+                    sid,
+                    it.content,
+                    it.urgent,
+                    it.source.clone(),
+                );
+            }
+        }
+        user_follow_ups
+    }
+
     pub(super) async fn handle_manual_compact(&mut self) -> CoreResult<bool> {
         let Some(sid) = self.session_id.as_deref() else {
             return Ok(false);
@@ -1363,6 +1393,21 @@ impl AgentLoop {
                         }
                         self.state.error_message = Some(msg);
                         self.state.state = AgentState::Error;
+                        continue;
+                    }
+                    // §9-4：Agent 即将 stop 时，若仍有用户补充消息在 soft_interrupt 队列，
+                    // 对标 Pi `agent-loop.ts` 外层循环在 stop 前消费 `getFollowUpMessages`。
+                    // 若命中则注入本轮上下文并继续主循环，而不是把新消息留到下一次 run。
+                    let follow_ups = self
+                        .drain_follow_up_soft_interrupts()
+                        .await;
+                    if !follow_ups.is_empty() {
+                        info!(
+                            "FollowUp: agent 停止前到达 {} 条用户补充消息，继续处理而非结束本轮",
+                            follow_ups.len()
+                        );
+                        self.inject_soft_interrupts(follow_ups);
+                        self.state.state = AgentState::BuildingPrompt;
                         continue;
                     }
                     // 最终回复已在 step_decide 中提取
