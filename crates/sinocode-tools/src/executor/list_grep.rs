@@ -134,7 +134,12 @@ pub(super) async fn execute_list_directory(
 
     Ok(ToolExecutionResult::success(
         "list_directory",
-        truncate_output_smart(&format!("{prefix}{result}"), 8000),
+        truncate_output_smart_v2(
+            &format!("{prefix}{result}"),
+            TRUNCATE_DEFAULT_MAX_LINES,
+            8000,
+        )
+        .content,
     ))
 }
 
@@ -449,7 +454,7 @@ pub(super) async fn execute_grep_with_ripgrep(
 
     Ok(ToolExecutionResult::success(
         "search_files",
-        truncate_output_smart(&result, 50000),
+        truncate_output_smart_v2(&result, TRUNCATE_DEFAULT_MAX_LINES, TRUNCATE_BODY_BYTES).content,
     ))
 }
 
@@ -612,7 +617,7 @@ pub(super) async fn execute_grep_fallback(
 
     Ok(ToolExecutionResult::success(
         "search_files",
-        truncate_output_smart(&result, 50000),
+        truncate_output_smart_v2(&result, TRUNCATE_DEFAULT_MAX_LINES, TRUNCATE_BODY_BYTES).content,
     ))
 }
 
@@ -668,7 +673,7 @@ pub(super) async fn execute_read_session_history(
 
     Ok(ToolExecutionResult::success(
         "read_session_history",
-        truncate_output_smart(&results, TRUNCATE_BODY_BYTES),
+        truncate_output_smart_v2(&results, TRUNCATE_DEFAULT_MAX_LINES, TRUNCATE_BODY_BYTES).content,
     ))
 }
 
@@ -693,7 +698,7 @@ pub(super) async fn execute_list_sessions(
 
     Ok(ToolExecutionResult::success(
         "list_sessions",
-        truncate_output_smart(&results, TRUNCATE_BODY_BYTES),
+        truncate_output_smart_v2(&results, TRUNCATE_DEFAULT_MAX_LINES, TRUNCATE_BODY_BYTES).content,
     ))
 }
 

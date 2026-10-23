@@ -6,6 +6,16 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [Unreleased]
+
+## [1.0.504] — 2026-10-23
+
+### 改进：按 Pi 双限语义迁移 `search_files` 输出截断（§7）
+
+- `search_files` 的 ripgrep、fallback 与文件名搜索路径，以及 `list_directory`、`read_session_history`、`list_sessions` 的模型正文改用 `truncate_output_smart_v2`，同时遵守各自字节上限与统一 2000 行上限，并返回完整行。
+- 保留 web 错误页短预览、命令诊断与后台输出等有独立语义的旧截断路径，后续按场景分批迁移。
+- 验证：相关 `search_files`/截断测试及 sinocode-tools 全量测试通过。
+
 ## [1.0.503] — 2026-10-23
 
 ### 修复：上下文压缩反复改写历史头部摘要，击穿输入前缀缓存

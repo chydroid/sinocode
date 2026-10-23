@@ -202,7 +202,7 @@ pub(super) async fn execute_search_files(
 
     Ok(ToolExecutionResult::success(
         "search_files",
-        truncate_output_smart(&result, 50000),
+        truncate_output_smart_v2(&result, TRUNCATE_DEFAULT_MAX_LINES, TRUNCATE_BODY_BYTES).content,
     ))
 }
 
