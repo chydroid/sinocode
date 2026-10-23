@@ -846,6 +846,26 @@ impl AgentLoop {
     ///
     /// 绝不影响有文本的正常链接 `[文本](url)` 或图片 `![alt](url)`。
     /// 同时移除 U+FFFC 并折叠连续空行。
+    /// 归一化任务总结标签方言：下划线变体 → 规范连字符变体。
+    ///
+    /// 实证（2026-10-22 21:39 会话 session_202610222138388990000，claude-opus-4-8）：
+    /// 提示词约定 `<summary-start>`/`</summary-end>`，模型却输出
+    /// `<summary_start>`/`</summary_end>`，因清洗链路只匹配连字符标签而原样落盘、
+    /// 前端裸显。这里在统一清洗入口折成规范标签，去重/闭合兜底/前端总结卡片
+    /// 识别即可复用既有逻辑。
+    pub(super) fn normalize_summary_tag_dialect(content: &str) -> String {
+        if !content.contains("summary_") {
+            return content.to_string();
+        }
+        content
+            .replace("<summary_start>", "<summary-start>")
+            .replace("</summary_start>", "</summary-start>")
+            .replace("</summary_end>", "</summary-end>")
+            .replace("<summary_start", "<summary-start")
+            .replace("</summary_start", "</summary-start")
+            .replace("</summary_end", "</summary-end")
+    }
+
     /// ——以下为标签去重辅助（v1.0.197）：仅保留 `tag` 首次出现，移除其余重复出现。
     /// 用于任务总结标签去重：`<summary-start>` 是前端识别总结的确定性标志，
     /// 首个必须保留（历史持久化 + 会话重载渲染依赖），重复出现的多余标签移除。
@@ -995,6 +1015,7 @@ impl AgentLoop {
         // auto_capture 记忆沉淀三处，切断「推理原文进历史→下一轮继续模仿→沉淀进
         // MEMORY.md 反哺提示词」的反馈循环。
         let s = Self::strip_self_authored_reasoning_blocks(content);
+        let s = Self::normalize_summary_tag_dialect(&s);
         let s = s.replace('\u{FFFC}', "");
         let s = re1.replace_all(&s, "").to_string();
         let s = re1b.replace_all(&s, "").to_string();

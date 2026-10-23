@@ -756,7 +756,10 @@ impl AgentLoop {
                     // v1.0.487：事件正文剥离模型自造的私有思考频道块——本事件同时被
                     // TUI/REPL 直接打印、GUI 渲染与 session_store 落盘，原文透传即等于
                     // 把推理文本泄露给用户（历史会话 2026-10-18 20:45 实证）。
-                    content: Self::strip_self_authored_reasoning_blocks(&content),
+                    // 同时归一化 summary 标签方言，防止下划线变体在事件流里裸显。
+                    content: Self::normalize_summary_tag_dialect(
+                        &Self::strip_self_authored_reasoning_blocks(&content),
+                    ),
                     has_tool_calls: true,
                     prompt_tokens,
                     completion_tokens,
@@ -1284,7 +1287,10 @@ impl AgentLoop {
                     // v1.0.487：同上——事件正文给界面与事件流，须剥离自造推理块；
                     // `content` 本身保留原文，供下方 detect_output_anomaly / Goal Gate
                     // 在完整输出上判定（fake_reasoning 命中靠原文才判得准）。
-                    content: Self::strip_self_authored_reasoning_blocks(&content),
+                    // 同时归一化 summary 标签方言，防止下划线变体在事件流里裸显。
+                    content: Self::normalize_summary_tag_dialect(
+                        &Self::strip_self_authored_reasoning_blocks(&content),
+                    ),
                     has_tool_calls: false,
                     prompt_tokens,
                     completion_tokens,

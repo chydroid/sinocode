@@ -674,6 +674,36 @@ fn test_strip_empty_link_refs_keeps_summary_tags() {
     );
 }
 
+/// 下划线方言的 summary 标签必须折成规范连字符标签（2026-10-22 会话实录）
+///
+/// 模型输出 `<summary_start>`/`</summary_end>` 时，旧清洗链路只认连字符标签，
+/// 下划线标签原样写入历史并在前端裸显。
+#[test]
+fn test_strip_empty_link_refs_canonicalizes_underscore_summary_tags() {
+    let input = "<summary_start>\n\n已读取两项目顶层结构。\n\n</summary_end>\n\n";
+    let cleaned = AgentLoop::strip_empty_link_refs(input);
+    assert!(
+        cleaned.contains("<summary-start>"),
+        "下划线 start 应折成规范标签"
+    );
+    assert!(
+        cleaned.contains("</summary-end>"),
+        "下划线 end 应折成规范标签"
+    );
+    assert!(!cleaned.contains("summary_start"), "不应残留下划线 start");
+    assert!(!cleaned.contains("summary_end>"), "不应残留下划线 end");
+    assert!(cleaned.contains("已读取两项目顶层结构"), "应保留总结正文");
+
+    // 残缺的下划线闭合标签（缺 >）同现有连字符残缺分支一样剥离
+    let truncated = "<summary_start>\n正文\n</summary_end";
+    let cleaned2 = AgentLoop::strip_empty_link_refs(truncated);
+    assert!(
+        cleaned2.contains("<summary-start>"),
+        "残缺场景仍保留规范 start"
+    );
+    assert!(!cleaned2.contains("summary_end"), "残缺下划线 end 应剥离");
+}
+
 /// 测试剥离模型自造的私有思考频道块（v1.0.487 修复根因）
 ///
 /// 对应真实会话事故（session_202610180812318700000，2026-10-18 20:45 / 20:55）：

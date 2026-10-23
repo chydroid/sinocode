@@ -22,6 +22,10 @@ describe("isTaskSummaryContent", () => {
     expect(isTaskSummaryContent("## 任务完成\n已完成")).toBe(false);
     expect(isTaskSummaryContent("这是普通正文")).toBe(false);
   });
+
+  it("兼容下划线方言 <summary_start>（2026-10-22 会话实证）", () => {
+    expect(isTaskSummaryContent("<summary_start>\n任务完成\n</summary_end>")).toBe(true);
+  });
 });
 
 describe("splitSummaryContent", () => {
@@ -42,6 +46,13 @@ describe("splitSummaryContent", () => {
     const { leadIn, body } = splitSummaryContent("普通正文");
     expect(leadIn).toBe("");
     expect(body).toBe("普通正文");
+  });
+
+  it("兼容下划线方言，leadIn 与 body 按 <summary_start> 切分", () => {
+    const content = "引导语\n\n<summary_start>\n\n已读取两项目顶层结构。\n\n</summary_end>\n\n";
+    const { leadIn, body } = splitSummaryContent(content);
+    expect(leadIn).toBe("引导语");
+    expect(body.startsWith("<summary_start>")).toBe(true);
   });
 });
 
@@ -69,6 +80,22 @@ describe("stripSummaryMarkers", () => {
     const result = stripSummaryMarkers("<summary-start>\n## 任务完成\n结论 已完成\n</summary-end");
     expect(result).toBe("## 任务完成\n结论 已完成\n");
     expect(result).not.toContain("</summary-end");
+  });
+
+  it("剥离下划线方言 <summary_start>/</summary_end>（2026-10-22 会话实证）", () => {
+    const result = stripSummaryMarkers(
+      "<summary_start>\n\n已读取两项目顶层结构。\n\n</summary_end>\n\n"
+    );
+    expect(result.trim()).toBe("已读取两项目顶层结构。");
+    expect(result).not.toContain("summary_start");
+    expect(result).not.toContain("summary_end");
+  });
+
+  it("剥离残缺的下划线闭合标签（缺 >）", () => {
+    const result = stripSummaryMarkers("<summary_start>\n正文\n</summary_end");
+    expect(result).not.toContain("summary_start");
+    expect(result).not.toContain("summary_end");
+    expect(result).toContain("正文");
   });
 });
 
