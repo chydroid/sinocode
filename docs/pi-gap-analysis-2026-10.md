@@ -456,7 +456,7 @@ cap_tool_output_for_history（512KB）
 | 2 | **`log_entry` 同步 I/O** | 全异步且在线内串行 | 同步阻塞文件 I/O 跑在 async 上 | `agent.rs:6941` + `session_log.rs:181-190` |
 | 3 | **子代理 abort 级联** | 所有权树，abort 自底向上，子任务先完成清理 | `cancel_session` 扁平取消**所有**活跃 turn | Pi `scheduler.ts:1253-1263`；Cn `turn_cancel_registry.rs:92` |
 | 4 | **followUp 队列** | 外层循环专门处理"agent 停止时到达的消息" | 仅 steering（迭代边界）；agent 即将正常收尾时残留的 `UserMessage` 插话不会在本轮继续处理 | Pi `agent-loop.ts:310-317`；Cn `run_loop.rs:1398-1412`（本轮已实施收尾消费，方法 `drain_follow_up_soft_interrupts` 在 `run_loop.rs:97-124`） |
-| 5 | **轮次间扩展钩子** | `prepareNextTurn` 独立钩子（压缩挂载于此），返回 context/model/thinkingLevel | 已有 `PrepareRequest`/`FinishTurn`，但缺少轮次间统一改写下一轮 context/model/thinkingLevel 的独立钩子 | Pi `agent-loop.ts:186-200`；Cn `hooks_sandbox.rs:19-176`（本轮仅评估，未实施） |
+| 5 | **轮次间扩展钩子** | `prepareNextTurn` 独立钩子（压缩挂载于此），返回 context/model/thinkingLevel | 已有 `PrepareRequest`/`FinishTurn`，但缺少轮次间统一改写下一轮 context/model/thinkingLevel 的独立钩子 | Pi `agent-loop.ts:186-200`；Cn `hooks_sandbox.rs:19-176`（v1.0.502 已新增 `PrepareNextTurn` Gate 钩子 + `apply_next_turn_patch`，见下方实施说明） |
 | 6 | **MCP 工具名注册期去歧义** | 清洗后重名者**加 8 位 hash 后缀**（Codex 同款），并在注册时拒绝仅 `-`/`_` 之差的服务器名 | 调用期四级匹配（更细），但注册期不去歧义 | Pi `mcp/tools.ts:80-92`；Cn `agent.rs:12326-12370`、`types.rs:1270` |
 | 7 | **定期调度** | task graph 视图、per-conversation agent、extensions | 无对应物 | `durable/harness/task-graph.ts` |
 
@@ -464,11 +464,13 @@ cap_tool_output_for_history（512KB）
 
 **第 4 条（v1.0.501 实施说明）**：Pi 外层循环在 `agent_response` 即将 `end_turn` 时调 `getFollowUpMessages()`（`agent-loop.ts:310-317`），若队列中有 `UserMessage` 插话则将其注入、循环继续而不是结束；非用户消息则保留。SinoCode 对应接线点在 `run_loop.rs` 正常收尾分支（`AgentOutput::Text` + `Finished` 出口，`run_loop.rs:1368-1412`）：退出前消费 `queue_user_steer`，其中 `UserMessage` 变体拼入本轮继续处理（与 steering 相同的注入方式），非 `UserMessage`（steering 指令等）保留到下次进入。不引入新队列结构，复用现有 `queue_user_steer` 通道，改动限于收尾分支 1 处 + 日志，`agent.rs` 零改动，故无需全量回归 §12-2 的巨型文件风险。
 
-**第 5 条（设计说明，未实施）**：Pi `prepareNextTurn`（`agent-loop.ts:186-200`，`types.ts:191` `PrepareNextTurnContext extends AgentTurnContext`）在每轮 assistant 回复 + 工具结果落地后、下一次 provider 请求前调用，可独立改写 `context / messages / model / thinkingLevel`（`AgentLoopTurnUpdate`），压缩即挂载于此。SinoCode 现状：
+**第 5 条（v1.0.502 实施说明）**：Pi `prepareNextTurn`（`agent-loop.ts:186-200`，`types.ts:191` `PrepareNextTurnContext extends AgentTurnContext`）在每轮 assistant 回复 + 工具结果落地后、下一次 provider 请求前调用，可独立改写 `context / messages / model / thinkingLevel`（`AgentLoopTurnUpdate`），压缩即挂载于此。SinoCode 本轮实施对应能力：
 
-- **已覆盖**：`PrepareRequest` Gate 钩子（`hooks_sandbox.rs:19-124`）已支持改写 `model/temperature/max_tokens/system` 与注入动态上下文，语义上覆盖了 Pi `prepareNextTurn` 的 model/context 改写面；`FinishTurn` Observer（`hooks_sandbox.rs:152-176`）在收尾点提供统计。
-- **真缺口**：① 无"下一轮之前"的独立触发点——`PrepareRequest` 是请求级（每次 provider 调用前），Pi 是轮次级（assistant+工具结果之后）；② `thinkingLevel` 无对应概念（SinoCode 模型层未暴露分档思考）；③ 压缩内联在 `step_decide`，未挂载到钩子可干预的独立点。
-- **结论**：缺口 ② 依赖模型层分档思考能力，属另一立项；缺口 ①③ 若要实施，须在 `HookEvent` 加 `PrepareNextTurn` 变体并在 `run_loop.rs` 轮次边界（工具结果全部落地后、下一轮 `step_decide` 前）插入触发点，改动面涉及 `hooks_sandbox.rs` + `run_loop.rs` + 插件侧 `HookEvent` 枚举（`sinocode-plugins`），且需定义与 `PrepareRequest` 的改写优先级。当前无生产需求（压缩策略已稳定、无分档思考），故**暂不实施**，待出现第一个真实插件需求再立项。
+- **新钩子**：`HookEvent::PrepareNextTurn`（Gate，`hooks_sandbox.rs:180-205`），输入为含 `turn / iteration / last_message_type` 的完整 AgentState 快照；插件可返回 `modified` 改写 `model / thinking_level`（映射到 `extended_thinking`：`off`→禁用，`low/high/xhigh`→对应 `EffortLevel` + 预算）、追加动态 `context`，或返回 `deny` 拦截。
+- **触发点**：`run_loop.rs` 正常收尾分支（`AgentOutput::Text` + `Finished` 出口，`run_loop.rs:1321-1360`）在 follow-up 消费循环之后、收尾之前，若**经历过 ExecutingTools 且未 abort**则触发一次（`pnt_turn_pending` 标志在迭代顶部清零、工具成功落地时置位，保证轮次边界语义与 Pi 一致——首轮无工具结果时不触发）。deny 拦截则走 `AgentOutput::Error` 收尾。
+- **与 `PrepareRequest` 的优先级**：`PrepareNextTurn` 先于 `PrepareRequest` 执行（轮次边界在前、请求级在后），后者仍可覆盖单次请求参数，二者互不冲突。
+- **未挂载压缩**：② `thinkingLevel` 已实现（`extended_thinking` 本身即分档思考）；③ 压缩仍内联在 `step_decide`，本轮**不**把压缩挂载到 `PrepareNextTurn`（压缩策略已稳定，挂载会引入竞争机制，与 §8.1 降级 §9-1 的理由一致），仅保留钩子触发点供插件改写下一轮参数。
+- **测试**：`part2.rs` 新增 8 条 `test_pnt_*`（无 hook_manager 放行、文本钩子透传、gate deny 拦截、model/thinking_level 改写、非法 thinking_level 忽略、历史类键忽略、非对象 patch 忽略、无钩子 manager 调用安全），全部通过；`cargo build -p sinocode-core` 零告警。
 
 ---
 
@@ -505,7 +507,7 @@ cap_tool_output_for_history（512KB）
 | **P3** | 清理压缩阈值死代码 `should_auto_compact`（§8-4） | 维护陷阱 | ✅ **已完成**（方法、`with_` 构造器、`set_`/getter 全部删除；保留 `ContextSnapshot.auto_compact_threshold` 快照持久化字段——有意的序列化语义，非死代码） |
 | ~~P1~~ → **P3** | ~~接通 `suggested_keep_recent`~~ | ⬇️ **实施阶段核查后降级**：`enforce_context_ceiling`（4 级确定性加力、每次压缩后强制达标）已兜底同一场景，接线会引入竞争机制。详见 §8.1 | ⬇️ 已降级 · 不建议做 |
 | **P3** | followUp 队列（§9-4） | 对齐 Pi 外层循环收尾语义；影响面仅 `run_loop.rs` 收尾分支，不改 `agent.rs` | ✅ **v1.0.501 已实施**（`run_loop.rs` 正常收尾分支退出前消费 `queue_user_steer` 中的 `UserMessage` 插话，非 `UserMessage` 保留待下次进入；仅 1 处接线 + 日志，无行为回归） |
-| **P4** | 轮次间扩展钩子 `PrepareNextTurn`（§9-5） | Pi 独立钩子点；但 SinoCode 现有 `PrepareRequest`（Gate，改写请求）+ `FinishTurn`（Observer）已覆盖大部分轮次间需求，`thinkingLevel` 无对应概念 | ⏳ 设计说明已给出（下方），暂不实施 |
+| **P4** | 轮次间扩展钩子 `PrepareNextTurn`（§9-5） | Pi 独立钩子点；SinoCode 现有 `PrepareRequest`（Gate，改写请求）+ `FinishTurn`（Observer）已覆盖大部分轮次间需求 | ✅ **v1.0.502 已实施**（新增 `HookEvent::PrepareNextTurn` Gate 钩子 + 轮次边界触发 + `apply_next_turn_patch` 改写 model/thinking_level；见下方实施说明） |
 | **P4** | 定期调度 task graph（§9-7） | 独立新机制（task graph 视图 + per-conversation agent + extensions），非既有差距修补；本轮范围外 | ⏳ 立项挂起（设计说明：Pi `durable/harness/task-graph.ts` 的调度与 SinoCode 的会话生命周期解耦，若实施须先定会话-任务映射模型，再切 hook 入口） |
 | **P4** | MCP OAuth（§6） | 高风险能力缺口（OAuth 2.1 + PKCE + 动态注册 + 回调/刷新），需先确认有真实 MCP OAuth 用户需求再立项 | ⏳ 挂起 · 不在本轮 |
 

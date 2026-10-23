@@ -1355,13 +1355,11 @@ impl SessionStore {
     }
 
     /// 开放 JSONL 会话格式（sinocode-session-jsonl v1）导出
-    ///
     // 设计参考 earendil-works/pi 的会话树格式（id/parentId JSONL），
     // 目标是让 SinoCode 会话可被外部工具/脚本消费，并可导入回本工具链。
     // 内部存储仍是 JSON/SQLite（权威源），JSONL 是开放交换格式。
     // 线格式类型与常量定义见本模块（impl 块外）：
     // SessionJsonlHeader / SessionJsonlMessage / SessionJsonlMeta / SESSION_JSONL_VERSION
-
     /// 导出会话为开放 JSONL 文本
     ///
     /// 布局：

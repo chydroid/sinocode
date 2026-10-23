@@ -1793,6 +1793,47 @@ async fn test_drain_steering_queue_consumes_after_set_session_id() {
     crate::soft_interrupt::clear_session("test_drain_sid");
 }
 
+#[tokio::test]
+async fn test_follow_up_consumes_only_user_messages_once() {
+    use crate::soft_interrupt::{queue_soft_interrupt, SoftInterruptSource};
+
+    let provider = MockProvider::new_with_text_response("你好");
+    let mut agent = create_test_agent(provider);
+    let sid = "test_follow_up_selective_drain";
+    agent.set_session_id(sid);
+    queue_soft_interrupt(
+        sid,
+        "保留系统通知".to_string(),
+        false,
+        SoftInterruptSource::SystemNotification,
+    );
+    queue_soft_interrupt(
+        sid,
+        "收尾期间的补充请求".to_string(),
+        false,
+        SoftInterruptSource::UserMessage,
+    );
+
+    let follow_ups = agent.drain_follow_up_soft_interrupts().await;
+    assert_eq!(follow_ups.len(), 1);
+    assert_eq!(follow_ups[0].content, "收尾期间的补充请求");
+    assert_eq!(follow_ups[0].source, SoftInterruptSource::UserMessage);
+    assert_eq!(crate::soft_interrupt::pending_count(sid), 1);
+    assert!(agent.drain_follow_up_soft_interrupts().await.is_empty());
+    let remaining = crate::soft_interrupt::take_post_tool_soft_interrupt(sid);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].content, "保留系统通知");
+    assert_eq!(remaining[0].source, SoftInterruptSource::SystemNotification);
+    crate::soft_interrupt::clear_session(sid);
+}
+
+#[tokio::test]
+async fn test_follow_up_without_session_is_empty() {
+    let provider = MockProvider::new_with_text_response("你好");
+    let agent = create_test_agent(provider);
+    assert!(agent.drain_follow_up_soft_interrupts().await.is_empty());
+}
+
 /// R-插话-004 回归：注入插话时必须 emit User 流事件（原始正文），
 /// 使插话气泡进入会话事件流（会话重载/回放不丢失）
 #[test]

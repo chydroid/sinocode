@@ -1253,27 +1253,7 @@ pub(crate) async fn send_message(
         *cancel_token_state.write().await = None;
 
         // E4: Queued Prompts — 推理完成后检查队列，自动处理下一条排队消息
-        {
-            let mut queue = pending_messages_clone.lock().await;
-            if let Some(next_msg) = queue.pop_front() {
-                let remaining = queue.len();
-                drop(queue); // 释放队列锁
-                tracing::info!(
-                    "推理完成，自动处理队列中的下一条消息（剩余 {} 条）：{}",
-                    remaining,
-                    next_msg.message
-                );
-                let _ = app_handle_for_queue.emit(
-                    "process-queued-message",
-                    serde_json::json!({
-                        "message": next_msg.message,
-                        "images": next_msg.images,
-                        "model": next_msg.model,
-                        "queue_remaining": remaining
-                    }),
-                );
-            }
-        }
+        emit_next_queued_message(&app_handle_for_queue, &pending_messages_clone).await;
     });
 
     // 保存 Agent 句柄
@@ -1336,6 +1316,76 @@ pub(crate) async fn get_messages(
             }),
         })
         .collect())
+}
+
+/// 取出 E4 队列中的下一条消息并通知前端发起新一轮。
+///
+/// 返回是否派发了一条消息。调用点：Agent 正常收尾、以及用户中断后
+/// （中断会跳过 spawn 任务尾部的队列处理，若不主动派发，队列会永久滞留）。
+async fn emit_next_queued_message(
+    app_handle: &tauri::AppHandle,
+    queue: &Arc<tokio::sync::Mutex<std::collections::VecDeque<QueuedMessage>>>,
+) -> bool {
+    let mut q = queue.lock().await;
+    let Some(next_msg) = q.pop_front() else {
+        return false;
+    };
+    let remaining = q.len();
+    drop(q);
+
+    tracing::info!(
+        "处理排队消息（剩余 {} 条）：{}",
+        remaining,
+        next_msg.message
+    );
+    let _ = app_handle.emit(
+        "process-queued-message",
+        serde_json::json!({
+            "message": next_msg.message,
+            "images": next_msg.images,
+            "model": next_msg.model,
+            "queue_remaining": remaining
+        }),
+    );
+    true
+}
+
+/// 把中断前 Agent 尚未消费的用户插话按入队顺序补进会话历史。
+///
+/// 只取 `UserMessage` 来源：系统通知/工具建议/手动压缩各有独立语义，
+/// 留给后续运行处理，不能伪装成用户发言。
+///
+/// 同时补齐事件流（与正常消费路径 `inject_soft_interrupts` 一致）：
+/// 插话气泡靠事件流在会话重载时重建，只写 messages 会导致重开会话后
+/// 气泡消失、模型却已看到这些指令。
+async fn preserve_unconsumed_steers(
+    session_id: &str,
+    current_messages: &Arc<RwLock<Vec<ModelChatMessage>>>,
+    current_events: &Arc<RwLock<Vec<AgentStreamEvent>>>,
+) -> usize {
+    if session_id.is_empty() {
+        return 0;
+    }
+    let pending = sinocode_core::soft_interrupt::take_source_soft_interrupt(
+        session_id,
+        sinocode_core::soft_interrupt::SoftInterruptSource::UserMessage,
+    );
+    if pending.is_empty() {
+        return 0;
+    }
+    let mut msgs = current_messages.write().await;
+    let mut events = current_events.write().await;
+    for steer in &pending {
+        msgs.push(ModelChatMessage::user(&steer.content));
+        // 只写入快照、不回推前端：前端插话时已乐观渲染气泡，
+        // 再 emit 会造成重复。
+        events.push(AgentStreamEvent::User {
+            content: steer.content.clone(),
+            images: Vec::new(),
+            created_at: Some(chrono::Utc::now()),
+        });
+    }
+    pending.len()
 }
 
 /// 停止当前推理
@@ -1429,6 +1479,24 @@ pub(crate) async fn stop_inference(
         )
         .await;
 
+        // 中断只结束当前正在运行的一轮：abort 前已入队、但尚未被 Agent 在
+        // 安全点消费的“插话”（soft_interrupt::UserMessage）不能随之丢失。
+        // 前端在插话时已乐观渲染用户气泡，这里按入队顺序补进会话历史并随
+        // 下面的快照落盘，保证当前界面与重开会话后看到的历史一致，下一轮
+        // 模型也能读到这些指令。
+        let preserved = preserve_unconsumed_steers(
+            &session_id,
+            &state.current_messages,
+            &state.current_events,
+        )
+        .await;
+        if preserved > 0 {
+            tracing::info!(
+                "停止推理：{} 条未消费的插话已写入会话历史",
+                preserved
+            );
+        }
+
         // 保存已产生的会话快照：abort 后最终保存逻辑不会执行，
         // 这里主动保存一次，避免用户中断时已产生的消息/工具事件丢失
         if !session_id.is_empty() {
@@ -1477,6 +1545,10 @@ pub(crate) async fn stop_inference(
         if let Err(e) = app_handle.emit("agent-event", &event_data) {
             tracing::warn!("发送取消事件到前端失败: {}", e);
         }
+
+        // 中断只结束当前正在运行的一轮：E4 队列里尚未派发的消息继续按序处理。
+        // spawn 任务被 abort 后其尾部的队列检查不会执行，这里补上，避免滞留。
+        emit_next_queued_message(&app_handle, &state.pending_messages).await;
 
         tracing::info!("用户中断 Agent 推理，已发送 done 事件到前端");
         Ok(())
@@ -1825,5 +1897,54 @@ pub(crate) async fn chat(
             model,
             tokens_used: 0,
         }),
+    }
+}
+
+#[cfg(test)]
+mod stop_preserve_tests {
+    use super::*;
+    use sinocode_core::soft_interrupt::{self, SoftInterruptSource};
+
+    /// 中断时只把未消费的用户插话补进历史；其他来源留在队列中，
+    /// 且不会重复写入已消费的消息。
+    #[tokio::test]
+    async fn stop_preserves_unconsumed_user_steers_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "sinocode-gui-stop-preserve-{}",
+            std::process::id()
+        ));
+        std::env::set_var("SINOCODE_SOFT_INTERRUPT_DIR", &dir);
+        let sid = "gui_stop_preserve_test";
+        soft_interrupt::clear_session(sid);
+
+        for (content, source) in [
+            ("补充一", SoftInterruptSource::UserMessage),
+            ("补充二", SoftInterruptSource::UserMessage),
+            ("系统通知", SoftInterruptSource::SystemNotification),
+        ] {
+            soft_interrupt::queue_soft_interrupt(sid, content.to_string(), false, source);
+        }
+
+        let messages: Arc<RwLock<Vec<ModelChatMessage>>> = Arc::new(RwLock::new(Vec::new()));
+        let events: Arc<RwLock<Vec<AgentStreamEvent>>> = Arc::new(RwLock::new(Vec::new()));
+        let preserved = preserve_unconsumed_steers(sid, &messages, &events).await;
+
+        assert_eq!(preserved, 2);
+        let msgs = messages.read().await;
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].content.as_text(), "补充一");
+        assert_eq!(msgs[1].content.as_text(), "补充二");
+        drop(msgs);
+        let evs = events.read().await;
+        assert_eq!(evs.len(), 2, "插话需同时进入事件流，重载会话才可见");
+        assert!(matches!(
+            &evs[0],
+            AgentStreamEvent::User { content, .. } if content == "补充一"
+        ));
+        drop(evs);
+        assert_eq!(soft_interrupt::pending_count(sid), 1, "非用户来源应留在队列");
+
+        soft_interrupt::clear_session(sid);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

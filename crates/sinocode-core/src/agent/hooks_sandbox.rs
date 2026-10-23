@@ -187,6 +187,63 @@ impl AgentLoop {
             .and_then(|r| r.reason.clone().or_else(|| Some("Hook 拒绝".to_string())))
     }
 
+    /// 工具结果全部落地后准备下一轮；请求级 PrepareRequest 后执行，优先级更高。
+    /// 复用 Gate JSON 协议：modified_request 支持 model/thinking_level，
+    /// additional_context 追加到历史，供后续压缩与推理共同使用。
+    pub(super) async fn prepare_next_turn(&mut self) -> CoreResult<()> {
+        let Some(manager) = self.state.hook_manager.clone() else {
+            return Ok(());
+        };
+        let context = HookContext::new(HookEvent::PrepareNextTurn)
+            .with_turn_iteration(self.state.iteration as u32)
+            .with_session_id(self.session_id.clone().unwrap_or_else(|| "unknown".into()));
+        let results = manager.read().await
+            .execute_hooks(HookEvent::PrepareNextTurn, &context).await;
+        if let Some(reason) = Self::hook_denial_reason(&results) {
+            return Err(CoreError::HookGateDenied(reason));
+        }
+        for result in results {
+            if let Some(patch) = result.modified_input {
+                self.apply_next_turn_patch(&patch);
+            }
+            if let Some(injected_context) =
+                result.additional_context.filter(|s| !s.trim().is_empty())
+            {
+                self.messages.push(ChatMessage::user(format!(
+                    "<prepare-next-turn-context>\n{injected_context}\n</prepare-next-turn-context>"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// 无效字段忽略；不接受插件替换历史，避免破坏工具调用配对与任务锚点。
+    pub(super) fn apply_next_turn_patch(&mut self, patch: &serde_json::Value) {
+        if let Some(model) = patch.get("model").and_then(|v| v.as_str()).map(str::trim) {
+            if !model.is_empty() {
+                self.set_override_model(Some(model.to_string()));
+            }
+        }
+        if let Some(level) = patch.get("thinking_level").and_then(|v| v.as_str()) {
+            use sinocode_models::types::EffortLevel;
+            let effort = match level {
+                "off" | "none" => EffortLevel::None,
+                "low" => EffortLevel::Low,
+                "medium" => EffortLevel::Medium,
+                "high" => EffortLevel::High,
+                "xhigh" => EffortLevel::XHigh,
+                _ => return,
+            };
+            self.extended_thinking.enabled = effort != EffortLevel::None;
+            self.extended_thinking.budget_tokens = if self.extended_thinking.enabled {
+                Some(sinocode_models::types::ExtendedThinkingConfig::default_budget_for_level(&effort))
+            } else {
+                None
+            };
+            self.extended_thinking.effort_level = effort;
+        }
+    }
+
     /// 执行 PreToolUse hooks，返回是否允许继续执行该工具
     pub(super) async fn check_pre_tool_use(
         &self,

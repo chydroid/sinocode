@@ -58,6 +58,8 @@ pub enum HookEvent {
     ///
     ///。默认模式 Gate（插件可拦截/改写请求构建）。
     PrepareRequest,
+    /// 已完成一轮 assistant/工具结果后，准备继续推理（可改写下一轮状态）。
+    PrepareNextTurn,
     /// 模型响应完成后
     Stop,
     /// P0-1：轮次收尾（每轮完成后触发，携带轮次统计）
@@ -280,7 +282,8 @@ impl HookEvent {
             | HookEvent::PreCompact
             | HookEvent::PreCheckpoint
             | HookEvent::SubagentStart
-            | HookEvent::PrepareRequest => HookMode::Gate,
+            | HookEvent::PrepareRequest
+            | HookEvent::PrepareNextTurn => HookMode::Gate,
 
             // 通知/后置类：默认 Observer
             HookEvent::PostToolUse

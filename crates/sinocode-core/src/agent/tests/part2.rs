@@ -3184,6 +3184,143 @@ async fn test_p01_finish_turn_no_hook_manager() {
     agent.trigger_finish_turn_hook().await;
 }
 
+// =======================================================================
+// §9-5：PrepareNextTurn 轮次间钩子测试
+// =======================================================================
+
+/// 跨平台输出 JSON 的 Command Hook 命令（Windows: PowerShell / Linux: sh + python3）
+fn pnt_json_cmd(json: &str) -> String {
+    if cfg!(target_os = "windows") {
+        // cmd /C 执行；双引号保留 JSON，单引号包 PowerShell 字符串避免 cmd 转义陷阱
+        format!("powershell -NoProfile -Command \"Write-Output '{json}'\"")
+    } else {
+        // sh -c 执行；单引号包 JSON 避免 shell 展开
+        format!("python3 -c \"import sys; sys.stdout.write('{json}')\"")
+    }
+}
+
+fn pnt_hook(hook_type: HookType, mode: HookMode, command: &str) -> Hook {
+    Hook {
+        if_condition: None,
+        name: "pnt-prepare-next-turn".to_string(),
+        event: HookEvent::PrepareNextTurn,
+        hook_type,
+        command: Some(command.to_string()),
+        prompt: None,
+        agent_config: None,
+        matcher: None,
+        enabled: true,
+        status_message: None,
+        timeout: None,
+        async_run: false,
+        mode: Some(mode),
+    }
+}
+
+/// §9-5：未设置 HookManager 时 PrepareNextTurn 应无副作用
+#[tokio::test]
+async fn test_pnt_prepare_next_turn_no_hook_manager() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.prepare_next_turn().await.expect("未设置钩子应放行");
+}
+
+/// §9-5：apply_next_turn_patch 改写 model 与 thinking_level=high 生效
+#[test]
+fn test_pnt_patch_model_and_thinking_high() {
+    let mut agent = create_test_agent(MockProvider::new());
+    let patch = serde_json::json!({
+        "model": "claude-test-x",
+        "thinking_level": "high"
+    });
+    agent.apply_next_turn_patch(&patch);
+    // model 已落到 override_model（见 memory_accessors.rs:503）
+    assert_eq!(agent.model_name(), "claude-test-x");
+    // thinking_level=high → enabled=true、budget=High 默认预算
+    use sinocode_models::types::EffortLevel;
+    assert!(agent.extended_thinking.enabled);
+    assert_eq!(agent.extended_thinking.effort_level, EffortLevel::High);
+}
+
+/// §9-5：apply_next_turn_patch thinking_level=off 应关闭扩展思考
+#[test]
+fn test_pnt_patch_thinking_off() {
+    let mut agent = create_test_agent(MockProvider::new());
+    let patch = serde_json::json!({ "thinking_level": "off" });
+    agent.apply_next_turn_patch(&patch);
+    use sinocode_models::types::EffortLevel;
+    assert!(!agent.extended_thinking.enabled);
+    assert_eq!(agent.extended_thinking.effort_level, EffortLevel::None);
+}
+
+/// §9-5：apply_next_turn_patch 非法 thinking_level 字符串应被忽略（无副作用）
+#[test]
+fn test_pnt_patch_invalid_thinking_level_ignored() {
+    let mut agent = create_test_agent(MockProvider::new());
+    let patch = serde_json::json!({ "thinking_level": "bogus" });
+    let before = agent.extended_thinking.clone();
+    agent.apply_next_turn_patch(&patch);
+    assert!(
+        agent.extended_thinking.enabled == before.enabled
+            && agent.extended_thinking.budget_tokens == before.budget_tokens
+            && agent.extended_thinking.effort_level == before.effort_level,
+        "非法值不得修改扩展思考状态"
+    );
+}
+
+/// §9-5：apply_next_turn_patch 修改历史类键（messages/context）应被忽略，避免破坏工具配对
+#[test]
+fn test_pnt_patch_ignores_history_keys() {
+    let mut agent = create_test_agent(MockProvider::new());
+    let patch = serde_json::json!({
+        "modified_request": { "messages": [], "context": "x" }
+    });
+    agent.apply_next_turn_patch(&patch);
+    // 无 model 键、override_model 未变、无任何消息追加
+    assert!(agent.override_model.is_none());
+}
+
+/// §9-5：apply_next_turn_patch 非对象 patch 应被忽略
+#[test]
+fn test_pnt_patch_non_object_ignored() {
+    let mut agent = create_test_agent(MockProvider::new());
+    let patch = serde_json::json!([1, 2, 3]);
+    agent.apply_next_turn_patch(&patch);
+    assert!(agent.override_model.is_none());
+}
+
+/// §9-5：Gate 钩子输出 deny 时拦截并返回 HookGateDenied（与 PrepareRequest 同策略性拦截）
+///
+/// 用真实 `echo deny` 命令验证纯文本 deny 协议（跨平台安全，无需 JSON 输出）。
+#[tokio::test]
+async fn test_pnt_prepare_next_turn_denying_gate() {
+    let mut agent = create_test_agent(MockProvider::new());
+    let mut hm = HookManager::new();
+    hm.register(pnt_hook(HookType::Command, HookMode::Gate, "echo deny"));
+    agent.set_hook_manager(Arc::new(RwLock::new(hm)));
+    let err = agent
+        .prepare_next_turn()
+        .await
+        .expect_err("deny 应拦截本轮");
+    assert!(
+        matches!(err, crate::error::CoreError::HookGateDenied(_)),
+        "应返回 HookGateDenied，实际: {:?}",
+        err
+    );
+}
+
+/// §9-5：非 deny 纯文本命令（`echo ok`）放行且无副作用（历史协议，不产生注入/改写）
+#[tokio::test]
+async fn test_pnt_prepare_next_turn_passing_text_hook() {
+    let mut agent = create_test_agent(MockProvider::new());
+    let mut hm = HookManager::new();
+    hm.register(pnt_hook(HookType::Command, HookMode::Gate, "echo ok"));
+    let msg_count_before = agent.messages.len();
+    agent.set_hook_manager(Arc::new(RwLock::new(hm)));
+    agent.prepare_next_turn().await.expect("放行");
+    assert_eq!(agent.messages.len(), msg_count_before, "纯文本协议不得追加消息");
+    assert!(agent.override_model.is_none(), "纯文本协议不得改写模型");
+}
+
 /// P0-1：FinishTurn Observer 钩子应收到 turn_stats（携带 iteration / token 统计）
 #[tokio::test]
 async fn test_p01_finish_turn_observer_receives_stats() {

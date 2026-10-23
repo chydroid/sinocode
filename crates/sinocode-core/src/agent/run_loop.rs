@@ -523,6 +523,11 @@ impl AgentLoop {
         let max_low_output_enabled = max_low_output_iterations > 0;
         let mut low_output_iterations: u64 = 0;
         let mut low_output_nudge_done = false;
+        // §9-5：轮次边界触发标志。true 表示当前迭代的工具结果已落地，
+        // 进入 BuildingPrompt 时须触发一次 PrepareNextTurn（对齐 Pi `lastCompletedTurn`
+        // 语义：assistant+工具结果之后、下一次 provider 请求前），触发后清零。
+        // 首轮（尚无工具结果）不触发，避免把"用户首次请求"误当轮次边界。
+        let mut pnt_turn_pending = false;
         loop {
             info!(
                 "Agent 迭代 #{} 开始，状态: {:?}",
@@ -532,6 +537,11 @@ impl AgentLoop {
             // 每次迭代开始时重置计时器：确保超时检测仅度量单次迭代内的时间，
             // 避免模型跨多次正常推理的累积时间误触发超时。
             let mut last_content_instant = std::time::Instant::now();
+            // §9-5 轮次边界标志：仅在「本迭代工具成功落地」时置位（下方 Executing
+            // 成功路径），进入 BuildingPrompt 触发钩子后清零；每迭代顶部清零，
+            // 防止上一迭代中止/continue 残留 pending 在本迭代误触。
+            let pnt_turn_trigger = pnt_turn_pending;
+            pnt_turn_pending = false;
 
             // ── 异步工具结果回收（非阻塞）──────────────────────────────────
             // 后台任务（并行子代理批次 / 后台命令）完成即在此就地回填到对应
@@ -739,6 +749,14 @@ impl AgentLoop {
             match self.state.state {
                 AgentState::BuildingPrompt => {
                     self.emit_state_change(AgentState::BuildingPrompt);
+                    if pnt_turn_trigger {
+                        if let Err(e) = self.prepare_next_turn().await {
+                            warn!("PrepareNextTurn 钩子拦截: {}", e);
+                            self.state.error_message = Some(e.to_string());
+                            self.state.state = AgentState::Error;
+                            continue;
+                        }
+                    }
                     info!(
                         "进入 BuildingPrompt 状态，消息数={}, 迭代={}",
                         self.messages.len(),
@@ -1200,7 +1218,10 @@ impl AgentLoop {
                             biased;
                             _ = tool_cancel.cancelled() => { step_aborted = true; }
                             r = &mut tool_exec => match r {
-                                Ok(()) => {}
+                                Ok(()) => {
+                                    // §9-5：工具结果已落地，下一轮 BuildingPrompt 才触发轮次钩子
+                                    pnt_turn_pending = true;
+                                }
                                 Err(e) => step_err = Some(e),
                             },
                             _ = tokio::time::sleep(std::time::Duration::from_secs(TOOL_PHASE_WALL_SECS)) => {

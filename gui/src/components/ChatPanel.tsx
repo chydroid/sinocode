@@ -477,6 +477,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   useEffect(() => {
     agentRunningRef.current = agent.isRunning;
   }, [agent.isRunning]);
+  // 手工停止正在进行中（等待后端 stop_inference 完成 abort / 落盘）。
+  // 队列续跑必须等它归零：否则 send_message 会撞上仍持有 send_lock 的旧任务，
+  // 被后端降级为 E4 排队且无人消费。
+  const stopInFlightRef = useRef(false);
   // 自动发送队列的串行锁，防止 isRunning 多次翻转触发重入
   const flushLockRef = useRef(false);
   // HTML5 拖拽排序：记录被拖动项的索引
@@ -1955,6 +1959,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // 再调用后端 stop_inference。后端随后会推送中断总结（inference_complete 事件），
   // 冲刷后其内容不会被残留缓冲挡住，能正常渲染为结构化总结。
   const handleStopInference = useCallback(() => {
+    // 连点停止：第一次调用尚未完成时直接忽略，避免第二次 invoke 提前
+    // 解除 stopInFlight 让队列抢跑。
+    if (stopInFlightRef.current) return;
     const sid = activeSessionId;
     setSessions((prev) =>
       prev.map((session) => {
@@ -1970,15 +1977,16 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         };
       })
     );
-    // 清空前端待发送队列
-    if (pendingMessagesRef.current.length > 0) {
-      pendingMessagesRef.current = [];
-      setPendingMessages([]);
-      toast("info", "已清空待发送消息队列");
-    }
-    // 会话切换时清空补充消息(steering)队列，避免串到其他会话
-    if (steerItemsRef.current.length > 0) clearSteerItems();
-    agent.stopInference();
+    // 中断只结束当前正在运行的一轮：指令排队面板里的 pending 项必须保留，
+    // 由 isRunning true→false 触发的 flushQueuedOnIdle 按序开启下一轮。
+    // 此前这里把 steerItems 一并清空，用户点停止会连带丢掉尚未执行的指令。
+    stopInFlightRef.current = true;
+    agent
+      .stopInference()
+      .catch(() => {})
+      .finally(() => {
+        stopInFlightRef.current = false;
+      });
   }, [activeSessionId, agent]);
 
   // 全局快捷键 Ctrl+Shift+S：随时一键停止当前任务（代替 Tab 右键菜单中消失的"停止生成"）
@@ -2100,9 +2108,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       return;
     }
 
-    // 空闲态发送：先清空上一轮残留的"已发送/失败"队列项（上一任务的插话记录），
-    // 避免与新任务混在一起。
-    clearSteerItems();
+    // 空闲态发送：只清理上一轮残留的"已发送/失败"项（插话记录），
+    // 保留 pending/sending —— 它们代表尚未执行、不能因手动发送新消息而丢失的指令。
+    const keptQueue = steerItemsRef.current.filter(
+      (s) => s.status === "pending" || s.status === "sending"
+    );
+    if (keptQueue.length !== steerItemsRef.current.length) updateSteerItems(keptQueue);
 
     // 捕获目标会话 ID，防止异步窗口内切换会话导致状态写入错误会话
     const targetSessionId = activeSessionId;
@@ -2282,11 +2293,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     flushLockRef.current = true;
     try {
       // 轮询直到 Agent 空闲
+      // 空闲 = Agent 已停 且 手工停止流程已结束（stop_inference 返回）。
+      // 后者保证后端 send_lock 已释放，下一条不会在旧任务收尾时被误排队。
+      const idle = () => !agentRunningRef.current && !stopInFlightRef.current;
       const waitIdle = () =>
         new Promise<void>((resolve) => {
-          if (!agentRunningRef.current) return resolve();
+          if (idle()) return resolve();
           const iv = window.setInterval(() => {
-            if (!agentRunningRef.current) {
+            if (idle()) {
               window.clearInterval(iv);
               resolve();
             }

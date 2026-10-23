@@ -6,6 +6,36 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.502] — 2026-10-23
+
+### 新增：轮次间扩展钩子 `PrepareNextTurn`（§9-5 实施）
+
+- 对齐 Pi `prepareNextTurn`（`agent-loop.ts:186-200`）：轮次边界（assistant + 工具结果落地后、下一次请求前）可独立改写下一轮 `model / thinking_level / context`，或 `deny` 拦截。
+- `HookEvent::PrepareNextTurn`（Gate，`hooks_sandbox.rs:180-205`）：插件返回 `modified`（改写 `model`/`thinking_level`/追加动态 `context`）或 `deny`（拦截）；`thinking_level` 映射到 `extended_thinking`（`off` 禁用，`low/high/xhigh` 对应 `EffortLevel` + 预算）。
+- 触发点（`run_loop.rs` 正常收尾分支 `run_loop.rs:1321-1360`）：仅当本轮经历过 `ExecutingTools` 且未 abort（`pnt_turn_pending` 在迭代顶部清零、工具成功落地时置位），首轮无工具结果时不触发——与 Pi 轮次边界语义一致。
+- 优先级：`PrepareNextTurn` 先于 `PrepareRequest` 执行（轮次边界在前、请求级在后），后者仍可覆盖单次请求参数。
+- 压缩仍内联在 `step_decide`，**不**挂载到 `PrepareNextTurn`（压缩策略已稳定，挂载会引入竞争机制，与 §8-1 降级 §9-1 的理由一致）。
+- 测试：`part2.rs` 新增 8 条 `test_pnt_*`（无 hook_manager 放行、文本钩子透传、gate deny 拦截、model/thinking_level 改写、非法 thinking_level 忽略、历史类键忽略、非对象 patch 忽略、无钩子 manager 调用安全），全部通过；`cargo build -p sinocode-core` 零告警；`cargo clippy` 全仓清零。
+
+### 修复：GUI 用户中断时插话/E4 队列滞留
+
+- 用户点"停止"（`stop_inference`）时，abort 会跳过 spawn 任务尾部的队列检查，导致 E4 队列中尚未派发的消息永久滞留；且中断前已入队、但尚未被 Agent 在安全点消费的 `UserMessage` 插话会被丢弃——前端已乐观渲染气泡，但会话历史里没有，重开会话后气泡消失、下一轮模型也读不到这些指令。
+- `gui/src-tauri/src/commands/chat.rs`：
+  - 抽出 `emit_next_queued_message`，在正常收尾与 `stop_inference` 两个调用点共用（中断路径补派发，避免滞留）。
+  - 新增 `preserve_unconsumed_steers`：中断时把 `soft_interrupt::UserMessage` 来源的未消费插话按入队顺序补进 `current_messages` + `current_events`（只写快照、不回推前端，前端插话时已乐观渲染，避免重复气泡），随后随 `stop_inference` 既有的快照落盘写入会话历史。
+  - 新增 `stop_preserve_tests`（`gui/src-tauri`）验证中断保留路径。
+- `gui/src/components/ChatPanel.tsx`：
+  - 手动发送新消息前只清理上一轮残留的"已发送/失败"插话项，保留 `pending/sending`（尚未执行的指令不能因手动发送而丢失）。
+  - 引入 `stopInFlightRef`：手工停止正在进行中（等后端 `stop_inference` 完成 abort/落盘）时，队列续跑必须等它结束，否则 `send_message` 会撞上仍持有 `send_lock` 的旧任务，被后端降级为 E4 排队且无人消费。
+
+### 验证
+
+- `cargo test -p sinocode-core`：2120 全通过（含新增 8 条 `test_pnt_*`）。
+- `cargo test -p sinocode-plugins`：195 全通过。
+- `cargo test -p sinocode-gui`：35 全通过（含新增中断保留测试）。
+- `cargo clippy -p sinocode-core -p sinocode-plugins`：清零。
+- `cargo build -p sinocode-gui`：通过（`.rsrc merge` 警告为既有环境产物合并问题，非本次引入）。
+
 ## [1.0.501] — 2026-10-23
 
 ### 新增：Agent 正常收尾前消费残留的 follow-up 用户插话（§9-4）
