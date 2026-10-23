@@ -6,6 +6,30 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.501] — 2026-10-23
+
+### 新增：Agent 正常收尾前消费残留的 follow-up 用户插话（§9-4）
+
+- 对齐 Pi 外层循环语义：`agent_response` 即将 `end_turn` 时调 `getFollowUpMessages()`，若队列中有用户补充消息则注入并继续本轮，而非留到下一次 run（Pi `agent-loop.ts:310-317`）。
+- SinoCode 接线点在 `run_loop.rs:1398-1412`（正常收尾分支退出前）：消费 `drain_follow_up_soft_interrupts`（`run_loop.rs:97-124`，仅取 `UserMessage` 来源，避免把系统通知/工具建议混入 follow-up 语义）；命中则 `inject_soft_interrupts` + 重回主循环（`AgentState::BuildingPrompt`），非用户消息保留到下次进入。
+- 复用现有 `queue_user_steer` 通道，不引入新队列结构；`agent.rs` 零改动，改动限于收尾分支 1 处 + 方法 1 处 + 日志。
+
+### 评估：轮次间扩展钩子（§9-5，暂不实施）
+
+- Pi `prepareNextTurn`（`agent-loop.ts:186-200`）在轮次边界独立改写 context/messages/model/thinkingLevel，压缩挂载于此。SinoCode 现状：`PrepareRequest` Gate（`hooks_sandbox.rs:19-124`）已覆盖 model/context 改写面，`FinishTurn` Observer（`hooks_sandbox.rs:152-176`）提供收尾统计。
+- 真缺口：① 无轮次级（assistant+工具结果后）独立触发点；② 模型层无分档思考（`thinkingLevel` 无对应概念）；③ 压缩内联在 `step_decide` 未挂钩子。
+- 结论：缺口 ② 依赖模型层另立项；缺口 ①③ 需改 `HookEvent` 枚举 + `run_loop.rs` 轮次边界 + 插件侧，且须定义与 `PrepareRequest` 的改写优先级。当前无生产需求，暂不实施，设计说明已入 `docs/pi-gap-analysis-2026-10.md` §9。
+
+### 评估：定期调度 task graph（§9-7）与 MCP OAuth（§6）——立项挂起
+
+- §9-7：独立新机制（task graph 视图 + per-conversation agent + extensions），与会话生命周期解耦，若实施须先定会话-任务映射模型。本轮范围外，挂起。
+- §6 MCP OAuth：高风险能力缺口（OAuth 2.1 + PKCE + 动态注册 + 回调/刷新），需先确认有真实 MCP OAuth 用户需求再立项。挂起。
+
+### 验证
+
+- `cargo test -p sinocode-core`：全量通过（含 `test_inject_soft_interrupts_emits_user_stream_event` 等既有插话用例，无回归）。
+- §9-4 接线仅触及 `run_loop.rs`，未改动 `agent.rs`，无 §12-2 巨型文件风险。
+
 ## [1.0.500] — 2026-10-23
 
 ### 修复：长任务未完成却提前结束（Goal Gate 一次性闩锁耗尽）
