@@ -3929,6 +3929,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               code 工具）。边框用 1px（不再是 .input 的 border-2 粗边）；文字区透明、无
               自身边框，多行文字在区内滚动，不会压到最下方的工具栏行 */}
           <div className="flex flex-col flex-1 min-h-0 rounded-lg border border-border bg-surface transition-colors focus-within:ring-1 focus-within:ring-accent/50">
+            {/* 右侧 pr = 12px 常规内边距 + 15px，避开右上角约 26px 宽的展开按钮 */}
             <textarea
               ref={textareaRef}
               value={input}
@@ -3937,7 +3938,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               onPaste={handlePaste}
               placeholder={t("chat.input.placeholder")}
               rows={1}
-              className="w-full flex-1 min-h-0 resize-none overflow-y-auto bg-transparent px-3 pt-2.5 pb-1 leading-relaxed text-sm text-text outline-none placeholder:text-text-tertiary"
+              className="w-full flex-1 min-h-0 resize-none overflow-y-auto bg-transparent pl-3 pr-[27px] pt-2.5 pb-1 leading-relaxed text-sm text-text outline-none placeholder:text-text-tertiary"
             />
             {/* 底部工具栏：引用 / @ / 图片 / 模型选择 / 发送 */}
             <div className="flex items-center justify-between shrink-0 px-2 pt-1 pb-1.5">
