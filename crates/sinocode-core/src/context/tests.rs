@@ -1463,6 +1463,120 @@ fn test_layer2_collapse_summary_header_has_no_incrementing_counts() {
     }
 }
 
+/// 前缀缓存增长稳定性回归（v1.0.503）：
+/// 会话继续增长后再次折叠，历史头部已有的折叠摘要必须逐字节保留，
+/// 新摘要追加在其后，且不得把旧摘要原文递归嵌进新摘要。
+#[test]
+fn test_layer2_collapse_pins_existing_head_summary_across_growth() {
+    fn build_tail(start: usize, rounds: usize) -> Vec<ChatMessage> {
+        let mut msgs = Vec::new();
+        for i in start..start + rounds {
+            msgs.push(ChatMessage::assistant(format!(
+                "第{}轮结论：{}",
+                i,
+                "分析".repeat(42)
+            )));
+            msgs.push(ChatMessage::tool_result(
+                format!("call_{}", i),
+                format!("输出{}：{}", i, "数据".repeat(30)),
+            ));
+        }
+        msgs
+    }
+
+    let mut msgs: Vec<ChatMessage> = vec![ChatMessage::system("系统指令")];
+    msgs.extend(build_tail(0, 12));
+    assert!(
+        ContextManager::snip_compact_if_needed(&mut msgs, 20, 4, 1),
+        "长会话应触发第 2 层裁剪"
+    );
+    let first_pos = msgs
+        .iter()
+        .position(|m| m.content.as_text().starts_with(COLLAPSED_SUMMARY_MARKER))
+        .expect("首轮应产生折叠摘要");
+    let first_summary = msgs[first_pos].content.as_text();
+
+    // 会话继续增长，再次跨过 max_messages 触发折叠
+    msgs.extend(build_tail(100, 12));
+    assert!(
+        ContextManager::snip_compact_if_needed(&mut msgs, 20, 4, 1),
+        "增长后应再次触发第 2 层裁剪"
+    );
+
+    assert_eq!(
+        msgs[first_pos].content.as_text(),
+        first_summary,
+        "再度折叠改写了历史头部摘要，会击穿其后全部前缀缓存"
+    );
+    let summaries: Vec<String> = msgs
+        .iter()
+        .map(|m| m.content.as_text().to_string())
+        .filter(|t| t.starts_with(COLLAPSED_SUMMARY_MARKER))
+        .collect();
+    assert_eq!(
+        summaries.len(),
+        2,
+        "新折叠应追加一条摘要而不是重写旧摘要，实际={}",
+        summaries.len()
+    );
+    assert_eq!(
+        summaries[1].matches(COLLAPSED_SUMMARY_MARKER).count(),
+        1,
+        "新摘要递归嵌入了旧摘要（应只含自身头部），会污染摘要并扩大前缀抖动"
+    );
+}
+
+/// 文件读取记录汇总同样必须钉住：旧实现每轮裁剪都会在头部插入一条新的
+/// `[文件读取记录汇总]`，且把旧的汇总消息当普通中段消息重复处理。
+#[test]
+fn test_layer2_meta_summary_is_pinned_not_regenerated() {
+    fn file_read(i: usize) -> ChatMessage {
+        ChatMessage::tool_result(
+            format!("call_f{}", i),
+            format!(
+                "[FILE_READ_META: path=/src/f{}.rs, total_lines=10, shown=10, mode=full]\n正文……",
+                i
+            ),
+        )
+    }
+
+    let mut msgs: Vec<ChatMessage> = vec![ChatMessage::system("系统指令")];
+    for i in 0..4 {
+        msgs.push(ChatMessage::assistant(format!("读取文件{}", i)));
+        msgs.push(file_read(i));
+    }
+    for i in 0..16 {
+        msgs.push(ChatMessage::assistant(format!("最近进展{}", i)));
+    }
+    // 24 条非系统消息 > 20；keep=16 → middle=8 ≤ 10，走 META 汇总出口
+    assert!(
+        ContextManager::snip_compact_if_needed(&mut msgs, 20, 16, 1),
+        "应触发第 2 层裁剪"
+    );
+    let pos = msgs
+        .iter()
+        .position(|m| m.content.as_text().starts_with(META_SUMMARY_MARKER))
+        .expect("应插入文件读取记录汇总");
+    let first_meta = msgs[pos].content.as_text();
+
+    // 少量增长，middle 仍不超过 max/2，仍走 META 汇总出口
+    for i in 0..2 {
+        msgs.push(ChatMessage::assistant(format!("继续进展{}", i)));
+    }
+    ContextManager::snip_compact_if_needed(&mut msgs, 20, 16, 1);
+
+    assert_eq!(
+        msgs[pos].content.as_text(),
+        first_meta,
+        "头部 META 汇总被重写，会击穿其后全部前缀缓存"
+    );
+    let count = msgs
+        .iter()
+        .filter(|m| m.content.as_text().starts_with(META_SUMMARY_MARKER))
+        .count();
+    assert_eq!(count, 1, "META 汇总不应重复插入，实际={}", count);
+}
+
 // 2026-10-17 会话修复回归：折叠掉 run_subagents_parallel 的
 // assistant(tool_calls) 后，摘要必须保留可用的取回 id，否则模型只能盲猜
 // read_tool_result 参数。
@@ -1522,6 +1636,23 @@ fn test_layer2_collapse_summary_keeps_subagent_retrieval_ids() {
     );
 }
 
+/// 第 2 层裁剪在 middle 为空时提前返回，必须原样还原已 drain 的历史。
+/// 钉住头部摘要的改动使该分支更易命中，若还原缺失会整段丢失对话。
+#[test]
+fn test_snip_compact_empty_middle_preserves_messages() {
+    let mut msgs: Vec<ChatMessage> = (0..12)
+        .map(|i| ChatMessage::user(format!("用户消息 {}", i)))
+        .collect();
+    let before: Vec<String> = msgs.iter().map(|m| m.content.as_text().to_string()).collect();
+
+    // 12 > max=10，但 keep_recent=20 ≥ 非系统消息数 → middle 为空
+    let changed = ContextManager::snip_compact_if_needed(&mut msgs, 10, 20, 1);
+
+    assert!(!changed);
+    let after: Vec<String> = msgs.iter().map(|m| m.content.as_text().to_string()).collect();
+    assert_eq!(after, before, "middle 为空提前返回时不得丢失任何历史消息");
+}
+
 #[test]
 fn test_snip_compact_if_needed_preserves_recent() {
     let mut messages: Vec<ChatMessage> = (0..120)
@@ -1551,8 +1682,7 @@ fn test_snip_compact_if_needed_preserves_recent() {
 }
 
 #[test]
-fn test_snip_compact_if_needed_no_op_when_under_limit() {
-    let mut messages = vec![
+fn test_snip_compact_if_needed_no_op_when_under_limit() {    let mut messages = vec![
         ChatMessage::system("系统指令"),
         ChatMessage::user("你好"),
         ChatMessage::assistant("你好！"),

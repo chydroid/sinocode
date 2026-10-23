@@ -234,11 +234,13 @@ const TOOL_COMPACTED_MARKER: &str = "[工具结果已压缩]";
 
 /// 第 2 层裁剪产生的历史折叠摘要标记。
 ///
-/// 仅供测试断言使用：折叠产物本身由 `snip_compact_if_needed` 内部就地构造，
-/// 生产路径不需要按标记回查（该路径下的稳定性由「头部不含递增计数」保证，
-/// 见 `test_layer2_collapse_summary_header_has_no_incrementing_counts`）。
-#[cfg(test)]
+/// 生产路径用它在裁剪时识别并「钉住」历史头部的合成摘要（见
+/// `snip_compact_if_needed`）：这些消息必须原字节保留，重新生成会改写
+/// 历史头部、击穿其后全部前缀缓存。
 const COLLAPSED_SUMMARY_MARKER: &str = "[历史消息摘要: ";
+
+/// 第 2 层裁剪产生的文件读取记录汇总消息标记（同样是需钉住的合成消息）。
+const META_SUMMARY_MARKER: &str = "[文件读取记录汇总]";
 
 /// 计算第 1 层截断标记所需预留的字节数（用 max_result_bytes 作为切点数字的上界，
 /// 保证拼接标记后的总长度不超过预算，从而下一轮构建不再触发截断 → 幂等不动点）。
@@ -662,7 +664,12 @@ impl ContextManager {
     ///   才发起后台调用（短对话轮直接跳过，控制成本）；
     /// - 缓存对齐：摘要请求 = 当前对话前缀原样重放 + 追加摘要指令，
     ///   该前缀同时也是下一条主请求的前缀，后台调用命中 KV 缓存，边际成本很低；
-    /// - 结果存入 prepared_digests 备用（不注入消息流），压缩触发时直接拼装。
+    /// - 结果存入 prepared_digests 备用（不注入消息流）。
+    ///
+    /// 注意（v1.0.503）：本方法当前**未接入生产路径**——唯一消费方
+    /// `assemble_prepared_digest_summary` 仍是 `#[cfg(test)]`，生产压缩只走 LLM
+    /// 管线。恢复调用前必须先让生产压缩消费预生成摘要，否则每次调用都是对完整
+    /// 前缀的无谓重放（实测占用约 20 万未命中 token/日）。
     pub fn spawn_turn_digest_if_worthwhile(
         &self,
         messages: &[ChatMessage],
@@ -2179,7 +2186,7 @@ impl ContextManager {
         let mut recent_msgs = Vec::new();
 
         // 先分离系统消息
-        let non_system: Vec<ChatMessage> = messages
+        let mut non_system: Vec<ChatMessage> = messages
             .drain(..)
             .filter(|m| {
                 if m.role == "system" {
@@ -2190,6 +2197,31 @@ impl ContextManager {
                 }
             })
             .collect();
+
+        // 【前缀缓存】钉住历史头部的合成摘要消息（上一轮的折叠摘要 / 文件记录汇总）。
+        // 旧实现把它们当普通中段消息重新处理：折叠摘要会被当作「最早用户指令」
+        // 递归嵌进新摘要（摘录上限 900 字符），文件 META 清单也只增不减——头部
+        // 字节每轮裁剪都变，其后全部前缀缓存作废。这里把连续出现在最前部的合成
+        // 消息整体摘出、原字节保留，新摘要只描述本轮新增的中段并追加在其后。
+        let mut pinned_msgs: Vec<ChatMessage> = Vec::new();
+        let mut pinned_text = String::new();
+        {
+            let mut split_at = 0usize;
+            while split_at < non_system.len() {
+                let text = non_system[split_at].content.as_text();
+                if !(text.starts_with(COLLAPSED_SUMMARY_MARKER)
+                    || text.starts_with(META_SUMMARY_MARKER))
+                {
+                    break;
+                }
+                pinned_text.push_str(&text);
+                pinned_text.push('\n');
+                split_at += 1;
+            }
+            if split_at > 0 {
+                pinned_msgs.extend(non_system.drain(..split_at));
+            }
+        }
 
         // 基于非系统消息的数量计算分界点
         let mut recent_start = non_system.len().saturating_sub(keep_recent_count);
@@ -2261,6 +2293,11 @@ impl ContextManager {
         // 实际字符收益判断较难提前准确估算（压缩规则复杂），
         // 保守起见只做空检查，让后面的压缩逻辑自行决定裁剪强度。
         if middle_msgs.is_empty() {
+            // messages 已被 drain（system 分离、其余在 locals），返回前必须原样还原，
+            // 否则调用方会丢掉整段历史。钉住头部摘要后此分支更易命中，务必保留。
+            *messages = system_msgs;
+            messages.extend(pinned_msgs);
+            messages.extend(recent_msgs);
             return false;
         }
 
@@ -2328,10 +2365,16 @@ impl ContextManager {
             match msg.role.as_str() {
                 "user" => {
                     let user_raw = msg.content.as_text().to_string();
-                    if first_user_text.is_none() {
-                        first_user_text = Some(user_raw.clone());
+                    // 合成摘要不是用户意图：跳过采集，避免「摘要的摘要」递归。
+                    // 头部合成消息已在前面钉住，这里防御的是不在最前部的残留。
+                    let is_synthetic = user_raw.starts_with(COLLAPSED_SUMMARY_MARKER)
+                        || user_raw.starts_with(META_SUMMARY_MARKER);
+                    if !is_synthetic {
+                        if first_user_text.is_none() {
+                            first_user_text = Some(user_raw.clone());
+                        }
+                        last_user_text = Some(user_raw);
                     }
-                    last_user_text = Some(user_raw);
                     // 用户指令完整保留（永不截断）。用户消息是任务意图的唯一来源，
                     // 一旦截断丢失，模型就忘了"P0/P1/P2 共 32 个问题"这种关键清单，
                     // 后续指令都会跑偏。assistant/tool 消息可按压力裁剪，但用户消息不可。
@@ -2398,7 +2441,12 @@ impl ContextManager {
                     // 在压缩前收集原始的 FILE_READ_META 信息
                     if text.starts_with("[FILE_READ_META:") {
                         if let Some(meta_end) = text.find("]\n") {
-                            file_read_metas.push(text[..=meta_end].to_string());
+                            let meta = &text[..=meta_end];
+                            // 已钉住的头部汇总里出现过的 META 不再重复收录，
+                            // 否则每轮都会追加一条内容高度重复的汇总消息。
+                            if !pinned_text.contains(meta) {
+                                file_read_metas.push(meta.to_string());
+                            }
                         }
                     }
 
@@ -2504,8 +2552,8 @@ impl ContextManager {
             // 该计数每轮随新增消息递增，而折叠摘要位于历史前部，一旦数字变化，
             // 其后所有消息的前缀缓存全部作废（openai 协议对前缀字节零容忍）。
             // 改用定性的「已折叠」表述：信息量不减，字节跨轮稳定。
-            let mut summary =
-                String::from("[历史消息摘要: 中段消息已折叠, 保留关键结论与最近进展]");
+            let mut summary = String::from(COLLAPSED_SUMMARY_MARKER);
+            summary.push_str("中段消息已折叠, 保留关键结论与最近进展]");
             // v1.0.495：子代理派发状态声明——折叠摘要里若混杂了「子代理超时/轮询/回填」
             // 之类的历史叙述，模型容易泛化成「子代理结果已拿到、别再派」，从而在后续
             // 需要派发时只口头复述旧结论而不实际调用 run_subagents_parallel（会话
@@ -2558,9 +2606,17 @@ impl ContextManager {
             if let Some(ref a) = first_assistant_text {
                 pushed_cap("[规划/方案（助手最早陈述）]", a);
             }
-            // 根任务指令
+            // 根任务指令。已钉住历史摘要时，本段最早用户消息只是续段指令，
+            // 真正的根任务在上游摘要里，不能张冠李戴。
             if let Some(ref u) = first_user_text {
-                pushed_cap("[根任务（最早用户指令）]", u);
+                pushed_cap(
+                    if pinned_msgs.is_empty() {
+                        "[根任务（最早用户指令）]"
+                    } else {
+                        "[本段最早用户指令]"
+                    },
+                    u,
+                );
             }
             // 最近的进展/总结 + 最近用户指令（避免与上面重复输出）
             if let Some(ref a) = last_assistant_text {
@@ -2613,7 +2669,8 @@ impl ContextManager {
         } else if !file_read_metas.is_empty() {
             // 即使中间消息不太多，也将 META 信息汇总添加为一条元信息消息
             // 这样 LLM 有一个集中的文件读取记录
-            let mut meta_summary = String::from("[文件读取记录汇总]:\n");
+            let mut meta_summary = String::from(META_SUMMARY_MARKER);
+            meta_summary.push_str(":\n");
             for meta in &file_read_metas {
                 meta_summary.push_str(meta);
                 meta_summary.push('\n');
@@ -2627,8 +2684,9 @@ impl ContextManager {
             compressed_middle.insert(0, ChatMessage::user(&meta_summary));
         }
 
-        // 重新组装
+        // 重新组装：钉住的头部合成摘要保持原字节、原位置
         *messages = system_msgs;
+        messages.extend(pinned_msgs);
         messages.extend(compressed_middle);
         messages.extend(recent_msgs);
 

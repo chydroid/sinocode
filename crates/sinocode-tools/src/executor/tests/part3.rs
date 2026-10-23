@@ -60,6 +60,76 @@ async fn test_doom_loop_allows_paginated_reads_and_distinct_edits() {
     );
 }
 
+// 回归：重复调用但每次输出都变化（如轮询构建日志）属于真实推进，不得拦截。
+#[tokio::test]
+async fn test_doom_loop_allows_repeated_calls_with_changing_output() {
+    let temp = TempDir::new().unwrap();
+    let registry = Arc::new(ToolRegistry::default());
+    let mut executor = ToolExecutor::new(registry, test_context(temp.path()));
+    executor.set_doom_loop_threshold(3);
+
+    let args = serde_json::json!({"command": "Get-Content .cache-pub.log -Tail 60"});
+    for (i, out) in ["line 1", "line 1\nline 2", "line 1\nline 2\nline 3"]
+        .iter()
+        .enumerate()
+    {
+        assert!(
+            executor.check_doom_loop("run_command", &args).await.is_none(),
+            "第 {} 次轮询（输出有变化）不应触发 Doom Loop",
+            i + 1
+        );
+        let result = ToolExecutionResult::success("run_command", *out);
+        executor
+            .record_doom_loop_result("run_command", &args, &result)
+            .await;
+    }
+    // 第 4 次仍应放行（输出又变化了）
+    assert!(executor.check_doom_loop("run_command", &args).await.is_none());
+    let result = ToolExecutionResult::success("run_command", "line 1\nline 2\nline 3\nline 4");
+    executor
+        .record_doom_loop_result("run_command", &args, &result)
+        .await;
+}
+
+// 回归：同一调用以长间隔（≥10s）反复执行属于主动轮询（等构建/上传完成），
+// 即使输出暂时不变也应放行；长轮询后若突然快速重复，仍按阈值重新计数。
+#[tokio::test]
+async fn test_doom_loop_allows_deliberate_polling_interval() {
+    let temp = TempDir::new().unwrap();
+    let registry = Arc::new(ToolRegistry::default());
+    let mut executor = ToolExecutor::new(registry, test_context(temp.path()));
+    executor.set_doom_loop_threshold(3);
+
+    let args = serde_json::json!({"command": "tasklist /FI \"PID eq 39120\""});
+    assert!(executor.check_doom_loop("run_command", &args).await.is_none());
+    assert!(executor.check_doom_loop("run_command", &args).await.is_none());
+
+    // 把已记录的两条调用都改成 20 秒前，且输出指纹相同（模拟构建无新日志）
+    {
+        let mut calls = executor.recent_calls.lock().await;
+        for call in calls.iter_mut() {
+            call.at = std::time::Instant::now() - std::time::Duration::from_secs(20);
+            call.result_fingerprint = Some(42);
+        }
+    }
+    assert!(
+        executor.check_doom_loop("run_command", &args).await.is_none(),
+        "间隔 20 秒的主动轮询即使输出未变也不应触发 Doom Loop"
+    );
+
+    // 轮询计数已被重置：紧跟其后的快速重复仍需再累积到阈值
+    assert!(
+        executor.check_doom_loop("run_command", &args).await.is_none(),
+        "重置后的第 1 次快速重复不应立即拦截"
+    );
+    assert_eq!(
+        executor.check_doom_loop("run_command", &args).await,
+        Some(3),
+        "重置后连续第 3 次快速相同调用应触发 Doom Loop"
+    );
+}
+
+
 // =====================================================================
 // M6: 取消信号回归测试
 // =====================================================================

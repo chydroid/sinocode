@@ -250,6 +250,26 @@ pub(super) fn truncate_grep_line(line: &str) -> String {
     }
 }
 
+/// 判断内容正则是否需要 ripgrep 的 `--multiline`（-U）。
+///
+/// rg 默认拒绝匹配换行：模型写 `a\nb`（JSON 中为 `a\\nb`）时直接以 exit 2
+/// 报 "the literal \"\\n\" is not allowed in a regex"，一次调用白费。
+/// 检测到换行转义/真实换行后自动开启多行模式，而不是把调用打回让模型改写法。
+pub(super) fn pattern_needs_multiline(pattern: &str) -> bool {
+    pattern.contains('\n') || pattern.contains("\\n") || pattern.contains("\\r")
+}
+
+/// 为 rg 的 exit 2 错误补充可执行提示（正则语法类问题）
+fn rg_error_with_hint(stderr: &str) -> String {
+    let mut msg = stderr.to_string();
+    if stderr.contains("not allowed in a regex") || stderr.contains("regex parse error") {
+        msg.push_str(
+            "\n[提示] pattern 需为合法正则；跨行匹配可直接写 \\n（工具会自动启用 --multiline）。",
+        );
+    }
+    msg
+}
+
 /// 使用 ripgrep 执行正则搜索
 pub(super) async fn execute_grep_with_ripgrep(
     pattern: &str,
@@ -287,6 +307,12 @@ pub(super) async fn execute_grep_with_ripgrep(
         .arg("--json")
         .arg("--max-count=50")
         .arg("--max-filesize=10M");
+    // 跨行正则（pattern 含 `\n`/`\r` 转义或真实换行）必须显式开启多行模式，
+    // 否则 rg 以 exit 2 拒绝。见 pattern_needs_multiline 的说明。
+    let multiline = pattern_needs_multiline(pattern);
+    if multiline {
+        cmd.arg("--multiline");
+    }
     if use_fixed_strings {
         cmd.arg("--fixed-strings");
     }
@@ -327,7 +353,7 @@ pub(super) async fn execute_grep_with_ripgrep(
     if exit_code == 2 {
         return Err(ToolError::ExecutionFailed {
             tool: "search_files".to_string(),
-            message: format!("ripgrep error: {}", stderr.trim()),
+            message: format!("ripgrep error: {}", rg_error_with_hint(stderr.trim())),
         });
     }
 
@@ -356,11 +382,19 @@ pub(super) async fn execute_grep_with_ripgrep(
                     .and_then(|t| t.as_str())
                     .unwrap_or("")
                     .trim_end_matches(['\n', '\r']);
-                // 路径相对搜索目录展示（正斜杠归一），失败则用原始路径
-                let rel = Path::new(path_text)
-                    .strip_prefix(search_dir)
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|_| path_text.replace('\\', "/"));
+                // 路径相对搜索目录展示（正斜杠归一），失败则用原始路径。
+                // path 直接指向单个文件时无法 strip_prefix，退回文件名。
+                let rel = if search_dir.is_file() {
+                    Path::new(path_text)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path_text.replace('\\', "/"))
+                } else {
+                    Path::new(path_text)
+                        .strip_prefix(search_dir)
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|_| path_text.replace('\\', "/"))
+                };
                 let rel = rel.trim_start_matches('/');
                 let line = match line_no {
                     Some(n) => format!("{}:{}:{}", rel, n, hit_text),
@@ -449,6 +483,8 @@ pub(super) async fn execute_grep_fallback(
             tool: "search_files".to_string(),
             message: format!("invalid regex '{}': {}", pattern, e),
         })?;
+    // 与 rg 路径保持一致：含换行的 pattern 按整段内容匹配（rg 侧对应 -U）
+    let multiline = pattern_needs_multiline(pattern);
 
     let file_glob = get_optional_string_arg(args, "file_pattern")
         .or_else(|| get_optional_string_arg(args, "include"))
@@ -469,62 +505,92 @@ pub(super) async fn execute_grep_fallback(
     // R4.3j: 结果数上限，防止高频关键词匹配大文件时 results 膨胀导致 OOM
     const MAX_RESULTS: usize = 5000;
 
-    match glob::glob(&full_glob) {
-        Ok(paths) => {
-            for entry in paths {
-                // 达到上限时停止搜索
+    // path 直接指向单个文件时（内容搜索的合法用法），不再走 glob 枚举；
+    // 否则按 file_pattern 展开候选文件。
+    let candidates: Vec<std::path::PathBuf> = if search_dir.is_file() {
+        vec![search_dir.to_path_buf()]
+    } else {
+        match glob::glob(&full_glob) {
+            Ok(paths) => paths
+                .filter_map(|entry| match entry {
+                    Ok(e) => Some(e),
+                    Err(e) => {
+                        tracing::warn!("glob 匹配路径出错: {}", e);
+                        None
+                    }
+                })
+                .collect(),
+            Err(e) => {
+                return Err(ToolError::ExecutionFailed {
+                    tool: "search_files".to_string(),
+                    message: format!("invalid glob pattern '{}': {}", file_glob, e),
+                });
+            }
+        }
+    };
+
+    for entry in candidates {
+        // 达到上限时停止搜索
+        if results.len() >= MAX_RESULTS {
+            break;
+        }
+
+        // 只搜索文件
+        if !entry.is_file() {
+            continue;
+        }
+
+        // 跳过忽略目录中的文件
+        if should_skip_path(&entry) || gitignore.is_ignored(&entry, false) {
+            continue;
+        }
+
+        // 使用 decode_output 支持多编码（UTF-8/GBK/Shift_JIS/Big5）
+        let raw_bytes = match tokio::fs::read(&entry).await {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        // 二进制文件检测：检查前 8KB 是否包含 null 字节
+        let check_len = raw_bytes.len().min(8192);
+        if raw_bytes[..check_len].contains(&0x00) {
+            continue;
+        }
+        let file_content = crate::decode_output(&raw_bytes);
+
+        if multiline {
+            // 跨行正则：在整段内容上匹配，并反算命中位置的行号
+            let file_path_str = entry.to_string_lossy().to_string();
+            for m in re.find_iter(&file_content) {
+                let line_no = file_content[..m.start()]
+                    .bytes()
+                    .filter(|b| *b == b'\n')
+                    .count()
+                    + 1;
+                // 跨行命中在单行展示中把换行折成 \n，避免破坏 "路径:行号:内容" 格式
+                let matched = m.as_str().replace(['\r', '\n'], "\\n");
+                results.push(format!(
+                    "{}:{}: {}",
+                    file_path_str,
+                    line_no,
+                    truncate_grep_line(&matched)
+                ));
                 if results.len() >= MAX_RESULTS {
                     break;
                 }
-                let entry = match entry {
-                    Ok(e) => e,
-                    Err(e) => {
-                        tracing::warn!("glob 匹配路径出错: {}", e);
-                        continue;
-                    }
-                };
-
-                // 只搜索文件
-                if !entry.is_file() {
-                    continue;
-                }
-
-                // 跳过忽略目录中的文件
-                if should_skip_path(&entry) || gitignore.is_ignored(&entry, false) {
-                    continue;
-                }
-
-                // 使用 decode_output 支持多编码（UTF-8/GBK/Shift_JIS/Big5）
-                let raw_bytes = match tokio::fs::read(&entry).await {
-                    Ok(b) => b,
-                    Err(_) => continue,
-                };
-                // 二进制文件检测：检查前 8KB 是否包含 null 字节
-                let check_len = raw_bytes.len().min(8192);
-                if raw_bytes[..check_len].contains(&0x00) {
-                    continue;
-                }
-                let file_content = crate::decode_output(&raw_bytes);
-
-                // 逐行正则匹配
-                for line in file_content.lines() {
-                    if re.is_match(line) {
-                        let file_path_str = entry.to_string_lossy().to_string();
-                        // #11 行级截断（minified JS 等长行）
-                        let truncated_line = truncate_grep_line(line);
-                        results.push(format!("{}: {}", file_path_str, truncated_line));
-                        if results.len() >= MAX_RESULTS {
-                            break;
-                        }
+            }
+        } else {
+            // 逐行正则匹配
+            for line in file_content.lines() {
+                if re.is_match(line) {
+                    let file_path_str = entry.to_string_lossy().to_string();
+                    // #11 行级截断（minified JS 等长行）
+                    let truncated_line = truncate_grep_line(line);
+                    results.push(format!("{}: {}", file_path_str, truncated_line));
+                    if results.len() >= MAX_RESULTS {
+                        break;
                     }
                 }
             }
-        }
-        Err(e) => {
-            return Err(ToolError::ExecutionFailed {
-                tool: "search_files".to_string(),
-                message: format!("invalid glob pattern '{}': {}", file_glob, e),
-            });
         }
     }
 

@@ -63,11 +63,18 @@ pub(super) async fn execute_search_files(
         }
     };
 
-    let search_dir = get_optional_path_arg(args)
+    let mut search_dir = get_optional_path_arg(args)
         .map(|p| resolve_path(p, context))
         .transpose()?
         .unwrap_or_else(|| PathBuf::from(&context.working_dir));
     ensure_search_path_exists(&search_dir, context)?;
+    // 文件名 glob 需要一个目录作为枚举根；模型把 path 指向单个文件时，
+    // 按它所在的目录检索（内容搜索分支允许 path 指向文件，不受影响）。
+    if search_dir.is_file() {
+        if let Some(parent) = search_dir.parent() {
+            search_dir = parent.to_path_buf();
+        }
+    }
 
     // 路径遍历防护：拒绝含 .. 的 pattern 和绝对路径 pattern
     // 绝对路径 pattern 可越界读取任意目录（如 /etc/passwd）

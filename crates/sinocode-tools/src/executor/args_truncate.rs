@@ -182,15 +182,14 @@ pub(super) fn ensure_search_path_exists(
         .unwrap_or_else(|| context.working_dir.clone());
 
     let mut msg = format!(
-        "搜索路径 '{}' 不存在：search_files 的 path 必须是**已存在的目录**，\
-         不能是文件路径或凭推测拼出的路径。",
+        "搜索路径 '{}' 不存在：search_files 的 path 必须是**已存在的目录**\
+         （内容搜索也允许直接指向已存在的文件），不能凭推测拼出路径。",
         search_dir.display()
     );
     if search_dir.extension().is_some() {
         msg.push_str(
-            " 你传入的路径看起来像一个**文件**：要在单个文件内找内容，\
-             请把 path 设为它所在的目录，再用 file_pattern 限定文件名；\
-             要读取该文件本身，请用 read_file。",
+            " 该路径看起来像一个**文件**且当前不存在：要读取它请用 read_file；\
+             要搜索内容请确认路径拼写（path 可指向已存在文件或所在目录）。",
         );
     }
     if suggestions.is_empty() {

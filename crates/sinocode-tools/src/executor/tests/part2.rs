@@ -2219,7 +2219,12 @@ async fn test_clone_isolated_separates_doom_loop_history() {
         .recent_calls
         .lock()
         .await
-        .push_back(("write_file".to_string(), 12345u64));
+        .push_back(super::super::RecentCall {
+            tool_name: "write_file".to_string(),
+            args_hash: 12345u64,
+            at: std::time::Instant::now(),
+            result_fingerprint: None,
+        });
 
     let isolated = executor.clone_isolated();
     let isolated_calls = isolated.recent_calls.lock().await;

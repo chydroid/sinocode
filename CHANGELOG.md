@@ -6,6 +6,37 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.503] — 2026-10-23
+
+### 修复：上下文压缩反复改写历史头部摘要，击穿输入前缀缓存
+
+- 第 2 层裁剪（`snip_compact_if_needed`）的折叠摘要位于历史最前部，旧实现每轮裁剪都重新生成：上一轮摘要被当成「最早用户指令」递归嵌进新摘要（截录上限 900 字符），`[文件读取记录汇总]` 也只增不减。头部字节每轮变化，其后全部前缀缓存作废，且摘要信息逐轮退化。
+- 现在把连续出现在最前部的合成消息（折叠摘要 / 文件记录汇总）整体钉住：原字节、原位置保留，不参与本轮摘要生成；新摘要只描述本轮新增中段并追加在其后，文件 META 与已钉住汇总去重，不再重复插入汇总消息。已钉住摘要时根任务标签改为「本段最早用户指令」，避免张冠李戴。
+- 顺带修复同一函数的既有缺陷：非系统消息已从 `messages` drain 后，若 middle 为空提前返回，原实现直接 `return false` 导致整段历史丢失；现在返回前原样还原。
+- 回归测试：新增 `test_layer2_collapse_pins_existing_head_summary_across_growth`（红测已验证旧实现会重写头部摘要）、`test_layer2_meta_summary_is_pinned_not_regenerated`、`test_snip_compact_empty_middle_preserves_messages`；`context::tests` 137 项全通过。
+
+### 移除：从未被消费的后台轮次摘要请求（aux:turn-digest）
+
+- `run_loop.rs` 每轮结束调用 `spawn_turn_digest_if_worthwhile` 重放完整前缀生成预生成摘要，但其唯一消费方 `assemble_prepared_digest_summary` 仍是 `#[cfg(test)]`，生产压缩只走 LLM 管线——实测当日 5 次调用消耗约 30 万 prompt token、约 20 万未命中，纯属成本与命中率损耗。现移除调用并在方法文档标注「恢复调用前必须先接通生产消费方」。
+- 账本口径复核：仪表盘命中率按 token 加权（`cache_hit / prompt`），辅助与脚本流量当日合计仅占约 1%（排除后 77.2% vs 76.8%），76% 不是统计口径失真。
+
+### 修复：工具调用失败与 Doom Loop 误杀（只读轮询）
+
+- `search_files` 内容正则含 `\n`/`\r` 时，ripgrep 默认以 exit 2 拒绝；现自动启用 `--multiline`，fallback 实现同步按整段内容匹配并反算行号。
+- `search_files` 的 `path` 允许直接指向已存在文件：内容搜索按该文件匹配，文件名 glob 按所在目录枚举；错误提示同步改写，不再把「文件路径」一律判为非法。
+- Doom Loop 不再按连续次数硬拒合法轮询：新增输出指纹（结果内容变化）与主动间隔（≥10s）两个「有进展」信号，命中任一即清零重计，避免等构建/上传的定时轮询第 3 次被误杀。
+
+### 输入缓存命中率审计（2026-10-23 实测 76.80%）
+
+- 逐请求回放账本：GLM 会话 1,567 万 token（76.0%）、deepseek-官方 1,520 万（80.5%）合计占当日 97%；未命中主要集中在多段整段 0% 与「仅命中 4,096」的区间（14:39–14:52、18:57–19:27 等），同前缀请求在数分钟内命中率在 0% 与 97% 间跳变，且无模型/工具切换——属网关侧缓存未就绪或按 4K 页粒度失效，非提示词前缀抖动。
+- 代码侧可归因项已修复：折叠摘要重写（上节）、死摘要调用（上节）；另有约 40 万 token 来自会话中途在 `deepseek-v4.1-flash` / `-官方` 之间切换，不同 provider 条目的缓存命名空间独立，命中率仅 5%，建议同一会话内保持同一 provider 条目。
+
+### 验证
+
+- `cargo test -p sinocode-core --lib context::tests`：137 通过。
+- `cargo test -p sinocode-core --lib agent::`：426 通过。
+- `cargo test -p sinocode-tools --lib`：Doom Loop / search_files 相关全通过（新增用例见测试文件）。
+
 ## [1.0.502] — 2026-10-23
 
 ### 新增：轮次间扩展钩子 `PrepareNextTurn`（§9-5 实施）

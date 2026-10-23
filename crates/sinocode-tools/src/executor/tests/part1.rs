@@ -1793,6 +1793,85 @@ async fn test_search_files_missing_path_gives_actionable_error() {
     }
 }
 
+// 多行正则检测（rg 需要 -U）+ path 直接指向单个文件的内容搜索。
+#[tokio::test]
+async fn test_search_files_multiline_pattern_and_single_file_path() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file = temp_dir.path().join("multi.rs");
+    tokio::fs::write(&file, "let a = 1;\nif a {\n    do_thing();\n}\n")
+        .await
+        .unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+    // pattern 含 `\n` 转义 → rg 必须开启 --multiline；path 指向文件本身
+    let result = executor
+        .execute(
+            "search_files",
+            &serde_json::json!({
+                "content": "a \\{\\s*\\n\\s*do_thing",
+                "path": file.to_string_lossy(),
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        result.success,
+        "多行正则 + 文件路径不应失败: {:?}",
+        result.error
+    );
+    let content = result.content.unwrap();
+    assert!(content.contains("1 matches"), "{}", content);
+    assert!(
+        content.contains("multi.rs:2"),
+        "应展示文件名与命中行号（match 起始行）: {}",
+        content
+    );
+}
+
+// 文件名 glob 搜索时 path 误传为单个文件：按所在目录检索，而不是报错或空结果。
+#[tokio::test]
+async fn test_search_files_glob_with_file_path_uses_parent_dir() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file = temp_dir.path().join("routes.php");
+    tokio::fs::write(&file, "<?php").await.unwrap();
+    tokio::fs::write(temp_dir.path().join("other.php"), "")
+        .await
+        .unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+    let result = executor
+        .execute(
+            "search_files",
+            &serde_json::json!({
+                "pattern": "*.php",
+                "path": file.to_string_lossy(),
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert!(result.success, "{:?}", result.error);
+    let content = result.content.unwrap();
+    assert!(content.contains("routes.php"), "{}", content);
+    assert!(content.contains("other.php"), "{}", content);
+}
+
+#[test]
+fn test_pattern_needs_multiline_detection() {
+    use crate::executor::list_grep::pattern_needs_multiline;
+    assert!(pattern_needs_multiline("a\\nb"));
+    assert!(pattern_needs_multiline("a\nb"));
+    assert!(pattern_needs_multiline("a\\rb"));
+    assert!(!pattern_needs_multiline("foo.*bar"));
+    assert!(!pattern_needs_multiline("pnt_turn_pending = false;\\s*"));
+}
+
+
 // ── analyze_project_structure 测试 ──
 
 // ── run_command cwd 回退测试 ──

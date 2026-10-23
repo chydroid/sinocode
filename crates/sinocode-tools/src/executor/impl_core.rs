@@ -4,6 +4,25 @@
 
 use super::*;
 
+/// 相邻两次相同调用的间隔达到该值即视为「主动轮询」而非死循环。
+///
+/// 取 10 秒：模型卡死后重试通常在 1~3 秒内连续发生；而等待构建/上传/下载
+/// 完成的轮询间隔普遍在 15 秒以上（实测发布任务为 16~20 秒）。
+const DOOM_LOOP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// 计算工具结果的指纹，用于判断同一调用的重复执行是否产出了新信息。
+///
+/// 只覆盖模型实际看到的内容（成功标记 + content/error），不包含耗时等
+/// 每次都会变化的元数据 —— 否则任何重复调用都会被误判为「有进展」。
+fn tool_result_fingerprint(result: &ToolExecutionResult) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    result.success.hash(&mut hasher);
+    result.content.as_deref().unwrap_or("").hash(&mut hasher);
+    result.error.as_deref().unwrap_or("").hash(&mut hasher);
+    hasher.finish()
+}
+
 impl ToolExecutor {
     /// 创建新的工具执行器（参数校验默认 Lenient 策略，行为与历史一致）
     pub fn new(registry: Arc<ToolRegistry>, context: ToolContext) -> Self {
@@ -154,7 +173,17 @@ impl ToolExecutor {
     /// 只统计【连续】的相同 (tool_name, args_hash)，而非窗口内任意相同调用：
     /// 若中间穿插了其它工具/不同参数（例如"构建→编辑→再构建"的迭代开发），
     /// 说明任务在推进，不应判定为死循环，避免把合法的迭代重试误拦截。
-    /// 真正的 Doom Loop 是同一调用连续空转、无任何进展，按连续串判定已足够兜底。
+    ///
+    /// 真正的 Doom Loop 是同一调用连续空转、无任何进展。单纯按次数判定会把
+    /// 合法轮询（等构建/上传完成时反复读日志）误杀 —— 实测一次发布任务中
+    /// `tasklist + Get-Content -Tail` 每 20 秒轮询一次，第 3 次被硬拒。
+    /// 因此达到阈值时再检查两个「有进展」信号，命中任一即视为正常推进：
+    /// 1. **输出变化**：最近两次相同调用的结果指纹不同（由
+    ///    [`Self::record_doom_loop_result`] 在执行完成后回填）；
+    /// 2. **主动间隔**：本次与上一次相同调用间隔 ≥ [`DOOM_LOOP_POLL_INTERVAL`]，
+    ///    说明模型是在有节奏地等待外部任务，而不是紧张重试。
+    ///
+    /// 命中任一信号时清空连续串重新计数，避免长轮询后紧跟一次快速重试就被误判。
     pub(super) async fn check_doom_loop(
         &self,
         tool_name: &str,
@@ -164,23 +193,83 @@ impl ToolExecutor {
         let mut calls = self.recent_calls.lock().await;
         // 统计最近【连续】相同 (tool_name, args_hash) 的次数（从队尾向前数）
         let mut streak = 0usize;
-        for (name, h) in calls.iter().rev() {
-            if *name == tool_name && *h == hash {
+        let mut newest_fp = None;
+        let mut prev_fp = None;
+        let mut last_at = None;
+        for call in calls.iter().rev() {
+            if call.same_call(tool_name, hash) {
+                match streak {
+                    0 => {
+                        newest_fp = call.result_fingerprint;
+                        last_at = Some(call.at);
+                    }
+                    1 => prev_fp = call.result_fingerprint,
+                    _ => {}
+                }
                 streak += 1;
             } else {
                 break;
             }
         }
+
+        // 信号 1：输出变化 = 工具确实产出了新信息（如日志又追加了几行）
+        let output_progressed = matches!((newest_fp, prev_fp), (Some(a), Some(b)) if a != b);
+        // 信号 2：间隔够长 = 主动轮询（如每 20 秒检查一次构建进程）
+        let deliberate_poll = last_at
+            .map(|t| t.elapsed() >= DOOM_LOOP_POLL_INTERVAL)
+            .unwrap_or(false);
+        let progressed = output_progressed || deliberate_poll;
+
+        // 有进展时把连续串清掉重新计数：长轮询后模型若突然快速重复同一调用，
+        // 仍需累积到阈值才判定，而不是沿用此前轮询的计数立即拦截。
+        if progressed {
+            while calls
+                .back()
+                .map(|c| c.same_call(tool_name, hash))
+                .unwrap_or(false)
+            {
+                calls.pop_back();
+            }
+            streak = 0;
+        }
+
         // 记录本次调用（保留最近 12 条）
-        calls.push_back((tool_name.to_string(), hash));
+        calls.push_back(RecentCall {
+            tool_name: tool_name.to_string(),
+            args_hash: hash,
+            at: std::time::Instant::now(),
+            result_fingerprint: None,
+        });
         if calls.len() > 12 {
             calls.pop_front();
         }
         // 本次也算一个：连续相同共有 streak+1 次
-        if streak + 1 >= self.doom_loop_threshold {
+        if !progressed && streak + 1 >= self.doom_loop_threshold {
             Some(streak + 1)
         } else {
             None
+        }
+    }
+
+    /// 执行完成后回填本次调用的结果指纹（供 Doom Loop 的「输出变化」判定）
+    ///
+    /// 只回填最近一条尚未记录结果的同参数调用；找不到对应记录（脚本批量、
+    /// 用户已批准跳过检查、参数在入口被归一化改写等）时静默忽略。
+    pub(super) async fn record_doom_loop_result(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        result: &ToolExecutionResult,
+    ) {
+        let tool_name = sanitize_tool_name(tool_name);
+        let hash = normalized_target_hash(&tool_name, args, &self.context.working_dir);
+        let mut calls = self.recent_calls.lock().await;
+        if let Some(call) = calls
+            .iter_mut()
+            .rev()
+            .find(|c| c.same_call(&tool_name, hash) && c.result_fingerprint.is_none())
+        {
+            call.result_fingerprint = Some(tool_result_fingerprint(result));
         }
     }
 
@@ -562,7 +651,18 @@ impl ToolExecutor {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = ToolResult<ToolExecutionResult>> + Send + 'a>,
     > {
-        Box::pin(self.execute_inner(tool_name, args))
+        Box::pin(async move {
+            let outcome = self.execute_inner(tool_name, args).await;
+            // 回填结果指纹供 Doom Loop 的「输出是否有变化」判定（同参数重复调用才会命中）。
+            // 脚本批量调用不参与 Doom Loop（见 in_script_batch 豁免），也不回填，
+            // 避免把脚本内的输出算到此前同名同参的模型调用头上。
+            if let Ok(result) = &outcome {
+                if !in_script_batch() {
+                    self.record_doom_loop_result(tool_name, args, result).await;
+                }
+            }
+            outcome
+        })
     }
 
     /// 执行工具并**保留完整结果**供脚本读取（Pi 式双额度模型的宿主侧实现）

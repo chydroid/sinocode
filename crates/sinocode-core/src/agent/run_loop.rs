@@ -1514,21 +1514,10 @@ impl AgentLoop {
                         );
                     }
                     info!("Agent Loop 正常结束，共迭代 {} 次", self.state.iteration);
-                    // 发送任务完成通知
-                    // P0-2：任务轮完成后，后台预生成缓存对齐的轮次摘要备用
-                    // （不阻塞返回；压缩触发时直接拼装「预生成摘要 + verbatim tail」）
-                    // C3：携带与主请求一致的工具 schema，后台摘要请求同样命中输入缓存。
-                    let digest_tools = self.tool_definitions().await;
-                    self.context.spawn_turn_digest_if_worthwhile(
-                        &self.messages,
-                        self.provider.clone(),
-                        self.model_name().to_string(),
-                        if digest_tools.is_empty() {
-                            None
-                        } else {
-                            Some(digest_tools)
-                        },
-                    );
+                    // v1.0.503：移除死路的后台轮次摘要请求。预生成摘要唯一的消费方
+                    // assemble_prepared_digest_summary 仍是 #[cfg(test)]，生产压缩只走
+                    // LLM 管线；该调用每轮重放整个前缀却从不被使用（实测当日 5 次
+                    // 调用、30 万 prompt token、约 20 万未命中），纯属成本与命中率损耗。
                     // v1.0.447：兜底收口（正常路径已在 Responding 收过，此处防的是
                     // UserInterrupt 等其它转入 Idle 的路径）：占位不留「后台执行中」。
                     self.settle_all_async_tools("任务已结束，不再等待后台任务")

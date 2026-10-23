@@ -420,6 +420,27 @@ struct CachedToolResult {
     last_accessed: u64,
 }
 
+/// Doom Loop 检测的单条调用记录。
+///
+/// 除工具名与参数哈希外，还携带两个「是否有进展」的信号，供
+/// [`ToolExecutor::check_doom_loop`] 判定重复调用究竟是空转还是正常推进：
+/// - `result_at`：调用发起时刻，用于识别**间隔较长的主动轮询**（如等构建完成）；
+/// - `result_fingerprint`：执行完成后回填的输出指纹，输出发生变化即说明有进展。
+pub(super) struct RecentCall {
+    pub tool_name: String,
+    pub args_hash: u64,
+    /// 本次调用发起时刻（用于计算相邻重复调用的间隔）
+    pub at: std::time::Instant,
+    /// 执行结果指纹（None = 尚未执行完成 / 被拦截 / 仍在后台）
+    pub result_fingerprint: Option<u64>,
+}
+
+impl RecentCall {
+    fn same_call(&self, tool_name: &str, args_hash: u64) -> bool {
+        self.tool_name == tool_name && self.args_hash == args_hash
+    }
+}
+
 /// 工具执行器
 ///
 /// 接收工具调用请求，在安全沙箱中执行工具，返回执行结果。
@@ -454,12 +475,12 @@ pub struct ToolExecutor {
     /// 后台进程 ID 计数器（共享，跨 Clone 实例）
     background_process_counter: Arc<AtomicU64>,
 
-    /// Doom Loop 检测：最近工具调用记录（tool_name, args_hash）
+    /// Doom Loop 检测：最近工具调用记录
     ///
     /// 当相同工具以相同参数重复调用达到阈值时
     /// 判定为 Doom Loop 并拒绝执行，防止 Agent 陷入死循环浪费 token。
     /// 默认保留最近 12 次调用，阈值为 3 次。
-    recent_calls: Arc<Mutex<VecDeque<(String, u64)>>>,
+    recent_calls: Arc<Mutex<VecDeque<RecentCall>>>,
 
     /// Doom Loop 检测阈值（相同调用达到此次数时触发）
     doom_loop_threshold: usize,
