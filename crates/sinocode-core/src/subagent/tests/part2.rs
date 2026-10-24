@@ -492,10 +492,33 @@ fn test_emit_progress_is_noop_without_callback() {
 
 // ── v1.0.425 P5：逐轮进度上报 ──
 
+/// 独占进程全局的性能档位，测试结束（含 panic）后恢复 Full
+///
+/// 档位是 `perf` 里的一个全局策略，`refresh_concurrency_from_perf_tier()` 每批
+/// 都会读它。若某个测试把档位设成 Critical 后在断言中途 panic，Critical 就留给
+/// 同进程的其他测试——别人的 2 任务批次会被 v1.0.434 的自动分批拆成 1+1，进度
+/// 口径整个变样（实测过一次 flaky 失败，正是这个来源）。
+struct TierGuard;
+
+impl TierGuard {
+    fn set(tier: crate::perf::PerformanceTier) -> Self {
+        crate::perf::set_tier(tier);
+        TierGuard
+    }
+}
+
+impl Drop for TierGuard {
+    fn drop(&mut self) {
+        crate::perf::set_tier(crate::perf::PerformanceTier::Full);
+    }
+}
+
 // v1.0.425 P3 回归：性能降级必须在**每批次**生效
 #[test]
 fn test_perf_tier_shrinks_concurrency_at_batch_start() {
     use crate::perf::PerformanceTier;
+
+    let _tier = TierGuard::set(PerformanceTier::Full);
 
     // Full 档不收缩
     crate::perf::set_tier(PerformanceTier::Full);
@@ -525,8 +548,6 @@ fn test_perf_tier_shrinks_concurrency_at_batch_start() {
     crate::perf::set_tier(PerformanceTier::Full);
     assert!(!m.refresh_concurrency_from_perf_tier(), "Full 档不应上调");
     assert_eq!(m.max_concurrent(), 1, "不应擅自上调，交回 effort 解析");
-
-    crate::perf::set_tier(PerformanceTier::Full);
 }
 
 #[test]
@@ -1036,7 +1057,10 @@ async fn test_parallel_batch_does_not_double_report_progress() {
     // v1.0.436 P2 回归：worker 内部调 `execute`（会发 1/1 完成事件），
     // 若 worker 仍带 progress_callback，每个子代理会发两次 ——
     // 一次「1/1」+ 一次「k/N」，UI 上进度会显示成 4/3 之类的错乱值。
-    // 这里跑一个真实的 2 任务批次，断言完成事件恰好 2 条且 total 一致。
+    // 这里跑一个真实的 2 任务批次，断言「每个子代理恰好一条完成事件」。
+    // 先把档位要回 Full：Critical 档会把这批自动拆成 1+1（v1.0.434），
+    // 那是设计行为，但会让 total 口径从 2 变成 1，断言不能靠它。
+    let _tier = TierGuard::set(crate::perf::PerformanceTier::Full);
     let (shared, _other) = create_shared_manager();
     let events: Arc<std::sync::Mutex<Vec<SubagentProgressEvent>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1065,17 +1089,33 @@ async fn test_parallel_batch_does_not_double_report_progress() {
              多于 2 条说明 worker 与收集循环重复上报（v1.0.436 P2 回归）",
         got.len()
     );
-    // 每条都必须是全批口径（total=2），不得混入 worker 的 1/1
-    for e in &got {
+    // 重复上报的硬信号：同一个子代理只能有一条完成事件。
+    // 这比钉 `total == 2` 稳：档位是进程全局的，同进程另一个测试把它设成
+    // Critical 时，本批会被合法地自动拆成 1+1，那时 total 就是批内口径 1。
+    for name in ["a", "b"] {
+        let hits = got.iter().filter(|e| e.name == name).count();
         assert_eq!(
-            e.total, 2,
-            "完成事件的 total 应为全批任务数 2，实际 {} ——\
-                 出现 1 说明 worker 自行上报了单任务口径",
+            hits, 1,
+            "子代理 '{}' 应只收到 1 条完成事件，实际 {} 条",
+            name, hits
+        );
+    }
+    for e in &got {
+        assert!(
+            e.total >= 1 && e.completed >= 1 && e.completed <= e.total,
+            "进度口径应自洽（completed 落在 1..=total 内），实际 {}/{}",
+            e.completed,
             e.total
         );
     }
-    // completed 口径应单调覆盖 1..2 且不越界
-    let mut completeds: Vec<usize> = got.iter().map(|e| e.completed).collect();
-    completeds.sort_unstable();
-    assert_eq!(completeds, vec![1, 2], "completed 应恰为 1 和 2 各一次");
+    // 没被拆开时（单批口径）completed 应恰好覆盖 1 和 2 各一次
+    if got.iter().all(|e| e.total == 2) {
+        let mut completeds: Vec<usize> = got.iter().map(|e| e.completed).collect();
+        completeds.sort_unstable();
+        assert_eq!(
+            completeds,
+            vec![1, 2],
+            "单批口径下 completed 应恰为 1 和 2 各一次"
+        );
+    }
 }
