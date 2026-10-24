@@ -972,27 +972,14 @@ impl AgentLoop {
         self.sync_deferred_tools();
 
         // R16-DEEP-041: 清理临时批准的工具，防止一次性批准变成永久批准。
-        // 从 runtime_overrides 中移除 temp_approved_tools 中的工具，
-        // 但保留同时属于 trusted_tools 的工具（ApprovedAll 持久化白名单）。
-        if !self.temp_approved_tools.is_empty() {
-            let overrides = self.executor.context().runtime_overrides.clone();
-            let mut removed: Vec<String> = Vec::new();
-            {
-                let mut overrides_write = overrides.write().unwrap_or_else(|e| e.into_inner());
-                for name in self.temp_approved_tools.drain() {
-                    // 仅当工具不在 trusted_tools 中时才移除
-                    if !self.config.trusted_tools.contains(&name) && overrides_write.remove(&name) {
-                        removed.push(name);
-                    }
-                }
-            }
-            if !removed.is_empty() {
-                debug!(
-                    "已清理 {} 个临时批准的工具（保留 trusted_tools 中的工具）: {:?}",
-                    removed.len(),
-                    removed
-                );
-            }
+        // 授权本体是执行器的 `approve_once` 守卫（存于 approval_grants，见 §9.10）：
+        // 这里只需 drop 守卫——工具名与命令级临时放行一并撤销；守卫的 added
+        // 语义保证不撤销既有授权（trusted_tools / 启动同步进 runtime_overrides
+        // 的名字不受影响），ApprovedAll 路径不走守卫，天然保留。
+        if !self.approval_grants.is_empty() {
+            let revoked = self.approval_grants.len();
+            self.approval_grants.clear();
+            debug!("已清理 {} 个「本次允许」的授权守卫", revoked);
         }
 
         // v1.0.474 配对安全网：本轮已执行的 tool_calls 若在消息历史中缺失配对

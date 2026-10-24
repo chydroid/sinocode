@@ -1625,17 +1625,21 @@ impl AgentLoop {
                                 // （避免 Executor 的 check_doom_loop 再次拒绝已批准的工具）
                                 self.executor.clear_doom_loop_history().await;
 
-                                // 将工具添加到 runtime_overrides，使 Executor 跳过 doom_loop 检查
-                                // （Executor 的 check_doom_loop 在 runtime_overrides 检查之后）
-                                // R16-DEEP-041: 同时记录到 temp_approved_tools，step_execute 结束后清理
-                                let overrides = self.executor.context().runtime_overrides.clone();
-                                {
-                                    let mut overrides_write =
-                                        overrides.write().unwrap_or_else(|e| e.into_inner());
-                                    for tc in &self.pending_tool_calls {
-                                        let name = tc.function.name.clone();
-                                        overrides_write.insert(name.clone());
-                                        self.temp_approved_tools.insert(name);
+                                // 工具级放行改由执行器的授权 API 承载（与 TUI §9.10 同一份机制）：
+                                // - 普通「允许 / 允许该路径」：approve_once 守卫存入 approval_grants，
+                                //   step_execute 结束时 drop 撤销（R16-DEEP-041 的生命周期由守卫承载）；
+                                // - ApprovedAll：approve_for_session（不撤销），工具另进 trusted_tools。
+                                // Executor 的 check_doom_loop 在 runtime_overrides 检查之后，
+                                // 放行后不再拦截。
+                                let is_approved_all =
+                                    matches!(decision, Some(ApprovalDecision::ApprovedAll));
+                                for tc in &self.pending_tool_calls {
+                                    let name = tc.function.name.clone();
+                                    if is_approved_all {
+                                        self.executor.approve_for_session(&name, None);
+                                    } else {
+                                        self.approval_grants
+                                            .push(self.executor.approve_once(&name, None));
                                     }
                                 }
 
@@ -1828,30 +1832,17 @@ impl AgentLoop {
                             match decision {
                                 Some(ApprovalDecision::Approved) => {
                                     info!("用户批准操作，进入执行状态");
-                                    // 将待审批的工具添加到 runtime_overrides，
-                                    // 使执行器跳过权限规则、路径校验等检查
-                                    // R16-DEEP-041: 记录到 temp_approved_tools，step_execute 结束后清理
-                                    // （Approved 仅授权本次调用，不应永久跳过权限检查）
-                                    let overrides =
-                                        self.executor.context().runtime_overrides.clone();
-                                    {
-                                        let mut overrides_write =
-                                            overrides.write().unwrap_or_else(|e| e.into_inner());
-                                        for tc in &self.pending_tool_calls {
-                                            let name = tc.function.name.clone();
-                                            overrides_write.insert(name.clone());
-                                            self.temp_approved_tools.insert(name);
-                                            // 本次允许：命令级会话放行（run_command/bash），
-                                            // 使执行器白名单门 is_command_allowed 在本会话内放行
-                                            if let Some(cmd) = extract_pending_command(tc) {
-                                                self.executor
-                                                    .context()
-                                                    .session_allowed_commands
-                                                    .write()
-                                                    .unwrap_or_else(|e| e.into_inner())
-                                                    .insert(cmd);
-                                            }
-                                        }
+                                    // 待审批工具的放行交给执行器（与 TUI §9.10 同一份机制）：
+                                    // approve_once 守卫承载工具名 + 命令级的临时放行，
+                                    // step_execute 结束时 drop 撤销（Approved 仅授权本次，
+                                    // 不应永久跳过权限检查）。守卫的 added 语义保证不撤销
+                                    // 既有授权（trusted_tools 同步进来的名字不受影响）。
+                                    for tc in &self.pending_tool_calls {
+                                        let name = tc.function.name.clone();
+                                        let cmd = extract_pending_command(tc);
+                                        self.approval_grants.push(
+                                            self.executor.approve_once(&name, cmd.as_deref()),
+                                        );
                                     }
                                     self.pending_permission_denied.clear();
                                     self.handle_event(AgentEvent::UserApproved).await?;
@@ -1867,18 +1858,13 @@ impl AgentLoop {
                                     let pattern = path_pattern.trim();
                                     if pattern.is_empty() {
                                         warn!("路径白名单模式为空，回退为本次允许");
-                                        // 空模式等价于 Approved：仅本次放行
-                                        let overrides =
-                                            self.executor.context().runtime_overrides.clone();
-                                        {
-                                            let mut w = overrides
-                                                .write()
-                                                .unwrap_or_else(|e| e.into_inner());
-                                            for tc in &self.pending_tool_calls {
-                                                let name = tc.function.name.clone();
-                                                w.insert(name.clone());
-                                                self.temp_approved_tools.insert(name);
-                                            }
+                                        // 空模式等价于 Approved：仅本次放行（守卫随后撤销）
+                                        for tc in &self.pending_tool_calls {
+                                            let name = tc.function.name.clone();
+                                            let cmd = extract_pending_command(tc);
+                                            self.approval_grants.push(
+                                                self.executor.approve_once(&name, cmd.as_deref()),
+                                            );
                                         }
                                     } else {
                                         self.executor.context().allow_path(pattern);
@@ -1887,26 +1873,13 @@ impl AgentLoop {
                                             warn!("保存路径白名单失败: {}", e);
                                         }
                                     }
-                                    // 命令类工具额外按既有机制放行命令本身
-                                    {
-                                        let mut cmds: Vec<String> = Vec::new();
-                                        for tc in &self.pending_tool_calls {
-                                            if let Some(cmd) = extract_pending_command(tc) {
-                                                cmds.push(cmd);
-                                            }
-                                        }
-                                        if !cmds.is_empty() {
-                                            let sac = self
-                                                .executor
-                                                .context()
-                                                .session_allowed_commands
-                                                .clone();
-                                            let mut w =
-                                                sac.write().unwrap_or_else(|e| e.into_inner());
-                                            for c in cmds {
-                                                w.insert(c);
-                                            }
-                                        }
+                                    // 命令类工具额外按既有机制放行命令本身。
+                                    // 只放命令、不插工具名（上面的守卫只在空模式回退时才产生）：
+                                    // 与「不把工具名加入 trusted_tools / runtime_overrides」的
+                                    // 范围承诺一致。
+                                    for tc in &self.pending_tool_calls {
+                                        let cmd = extract_pending_command(tc);
+                                        self.executor.approve_command_for_session(cmd.as_deref());
                                     }
                                     self.pending_permission_denied.clear();
                                     self.handle_event(AgentEvent::UserApproved).await?;
@@ -1915,34 +1888,24 @@ impl AgentLoop {
                                     info!("用户批准本次及后续同类操作（加入白名单）");
                                     // 启用自动审批低风险操作，后续不再弹出审批提示
                                     self.config.auto_approve_low_risk = true;
-                                    // 将当前待审批的工具添加到信任列表（持久化白名单）
-                                    let overrides =
-                                        self.executor.context().runtime_overrides.clone();
-                                    // 收集需持久化的命令，释放写锁后再 await，
+                                    // 内存放行交给执行器：approve_for_session 插工具名（不撤销，
+                                    // 与 trusted 持久化同效）并放行命令；trusted_tools / 命令规则的
+                                    // 跨会话持久化仍是本分支自己的事。
+                                    // 收集需持久化的命令，await 前不持写锁，
                                     // 避免持 std::sync::RwLockWriteGuard 跨 await 导致 future !Send
                                     let mut persist_commands: Vec<String> = Vec::new();
-                                    {
-                                        let mut overrides_write =
-                                            overrides.write().unwrap_or_else(|e| e.into_inner());
-                                        for tc in &self.pending_tool_calls {
-                                            let tool_name = tc.function.name.clone();
-                                            self.config.trusted_tools.insert(tool_name.clone());
-                                            overrides_write.insert(tool_name);
-                                            // 始终允许：命令级处理（run_command/bash）
-                                            if let Some(cmd) = extract_pending_command(tc) {
-                                                // 1) 会话放行：使执行器白名单门 is_command_allowed 放行（当前会话）
-                                                self.executor
-                                                    .context()
-                                                    .session_allowed_commands
-                                                    .write()
-                                                    .unwrap_or_else(|e| e.into_inner())
-                                                    .insert(cmd.clone());
-                                                persist_commands.push(cmd);
-                                            }
+                                    for tc in &self.pending_tool_calls {
+                                        let tool_name = tc.function.name.clone();
+                                        self.config.trusted_tools.insert(tool_name.clone());
+                                        let cmd = extract_pending_command(tc);
+                                        self.executor
+                                            .approve_for_session(&tool_name, cmd.as_deref());
+                                        if let Some(cmd) = cmd {
+                                            persist_commands.push(cmd);
                                         }
-                                    } // 释放 overrides 写锁（sync 作用域，无 await 跨越）
-                                      // 2) 持久化审批规则：跨会话生效，
-                                      //    沙箱 check_command 命中即自动放行
+                                    }
+                                    // 持久化审批规则：跨会话生效，
+                                    // 沙箱 check_command 命中即自动放行
                                     for cmd in &persist_commands {
                                         self.add_persistent_command_rule(cmd).await;
                                     }

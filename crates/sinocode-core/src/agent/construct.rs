@@ -204,7 +204,7 @@ impl AgentLoop {
             pending_rejected_ids: HashSet::new(),
             pending_permission_denied: Vec::new(),
             pending_doom_loop: false,
-            temp_approved_tools: HashSet::new(),
+            approval_grants: Vec::new(),
             approval_tx: Some(approval_tx),
             approval_rx: Some(approval_rx),
             user_input_tx: Some(user_input_tx),

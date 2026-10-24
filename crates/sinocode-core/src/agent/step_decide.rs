@@ -281,16 +281,13 @@ impl AgentLoop {
                             self.state.failed_approaches.clear();
                             self.executor.clear_doom_loop_history().await;
 
-                            // R16-DEEP-041: 记录到 temp_approved_tools，step_execute 结束后清理
-                            let overrides = self.executor.context().runtime_overrides.clone();
-                            {
-                                let mut overrides_write =
-                                    overrides.write().unwrap_or_else(|e| e.into_inner());
-                                for tc in &loop_tool_calls {
-                                    let name = tc.function.name.clone();
-                                    overrides_write.insert(name.clone());
-                                    self.temp_approved_tools.insert(name);
-                                }
+                            // 全权模式下本轮自动放行：approve_once 守卫与人工批准的
+                            // 「本次允许」走同一份机制，step_execute 结束时 drop 撤销
+                            // （R16-DEEP-041 的生命周期由守卫承载）。
+                            for tc in &loop_tool_calls {
+                                let name = tc.function.name.clone();
+                                self.approval_grants
+                                    .push(self.executor.approve_once(&name, None));
                             }
 
                             self.pending_tool_calls = loop_tool_calls;

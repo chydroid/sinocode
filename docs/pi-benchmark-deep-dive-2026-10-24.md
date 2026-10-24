@@ -638,7 +638,7 @@ Pi 有一套独立的终端 UI 框架（`packages/tui` 约 1.96 万行、44 个�
 **原缺口比体验问题更严重**：`--tui` 的 `run_agent_loop` 直接 `executor.execute()`，绕开了 core AgentLoop 的审批链路；执行器返回的 `ToolError::RequiresApproval` 只被当普通错误文本塞回对话，模型看不到「有人在等你点确认」，于是反复重试同一个工具——需审批的工具在 TUI 里是**静默失败**。
 
 - **判定归属下沉**（与 §7.7 同一原则：不在前端抄第二份）：新增 `crates/sinocode-tools/src/executor/approval.rs` 承载「要不要问」与「批准后怎么放行」——`permission_decision()`（:68，行号按 §9.10 后校准，下同）是 `execute` 自己 3.1 门禁调的同一条规则（MCP 旁路、`runtime_overrides` 命中、全权模式、`PermissionRules` 四态、`Default` 按 `requires_approval && !skip_approval` 折算）；`needs_user_approval()`（:117）给前端预检；`approve_once()`（:202）/ `approve_for_session()`（:256）负责放行落地。
-- **「本次允许」必须可撤销**：`ApprovalGrant`（:27）在 drop 时把工具名移出 `runtime_overrides`，且只移除自己插入的那个（会话级/信任级授权不受影响）。core 靠 `temp_approved_tools` + 一轮结束清理做同一件事，TUI 没有那套生命周期，所以用 RAII 守卫；`execute` 之后立刻显式 `drop`，下一次同名调用必须重新问。否则「批准一次＝永久放行」。→ **§9.10 起守卫还承载命令级临时放行**：批准 `run_command` 时把确认过的命令原文写进 `session_allowed_commands`，drop 一并撤销。
+- **「本次允许」必须可撤销**：`ApprovalGrant`（:27）在 drop 时把工具名移出 `runtime_overrides`，且只移除自己插入的那个（会话级/信任级授权不受影响）。core 靠 `temp_approved_tools` + 一轮结束清理做同一件事，TUI 没有那套生命周期，所以用 RAII 守卫；`execute` 之后立刻显式 `drop`，下一次同名调用必须重新问。否则「批准一次＝永久放行」。→ **§9.10 起守卫还承载命令级临时放行**：批准 `run_command` 时把确认过的命令原文写进 `session_allowed_commands`，drop 一并撤销。→ **§9.11 起 core 也换用守卫**，`temp_approved_tools` 字段删除，两套生命周期归一。
 - **会话级放行要连命令白名单**：`approve_for_session` 除工具名外，还把用户实际确认过的那条命令写进 `session_allowed_commands`（TUI 侧由 `session_command()` 只对 `run_command`/`bash` 取 `command`），否则执行器的 `is_command_allowed` 下次照样拦——工具级放行 ≠ 命令级放行（对齐 core 的 `ApprovedAll`）。
 - **TUI 接线**：`AppEvent::ApprovalRequired`（含 oneshot 回执通道，`tui.rs:89`）、`TuiApproval{Once,Session,Reject}`（:129）、`PendingApproval`（:144）+ `App::pending_approval`（:201）、`AppStatus::AwaitingApproval`（:280，标题「等待审批...」在 `tui/render.rs:84`）；`handle_key_event` 顶部先拦截（:475→`handle_approval_key` :500，`y`/`a`/`n`/Esc，其余按键吞掉不外泄到输入框）；审批条 `render_approval_bar`（`tui/render.rs:373`）显示工具/参数/原因，左列约束按 `show_approval` 插拔；挂起点在 `executor.execute` **之前**（`tui.rs:1154-1274`），接收端被 drop（退出/abort）一律按拒绝，绝不默认放行。（行号按 §9.9 拆分与 §9.10 四键门控后校准。）
 
@@ -648,7 +648,7 @@ Pi 有一套独立的终端 UI 框架（`packages/tui` 约 1.96 万行、44 个�
 1. **工具卡片化仍未做**——参数/部分结果/diff 仍不按 toolCallId 聚合；审批是一条独立的 6 行栏（`Constraint::Length(6)` 插拔），不是 Pi 那种内联在对话流里、可展开的卡片。§9.2 #2 的 follow-up 队列已落地（§9.5），#1 编辑器升级未开工。
 2. `check_permission` 对危险命令返回 `Some(reason)`，TUI 于是**先问**、用户批准后执行器仍按 `is_dangerous_command` 硬拒（`impl_core.rs:1294`，注释写着「绝不弹窗」）。core 走同一组合，所以 TUI 现在与 core 一致，但两条规则本身在「危险命令要不要出现在审批里」上互相矛盾，值得单独立项收口。→ §9.10 之后这条**表现变了**：危险命令场景 `can_grant=false`，审批条只剩 `[n]` 拒绝——不再「先问后拒」，但 `check_permission` 对危险命令返回 `Some` 仍是矛盾源头（§9.10 边界 2 的 deny 语义同源）。
 3. GUI 独有的 `ApprovedWithPath`（按路径粒度放行）在 TUI 折叠成了工具级 `Session`，粒度粗于 GUI；`trusted_tools` / 命令规则的**跨会话落盘**仍只在 core 侧（`pub(super)`），TUI 的会话级授权不持久。→ 前半条**已由 §9.7 补齐**（TUI 新增 `[p]` 路径粒度授权，且路径白名单的读写抽成 `sinocode-core/src/path_allowlist.rs` 供三个前端共用）；后半条**已由 §9.8 补齐**（TUI 新增 `[s]`「始终允许」，落 `~/.sinocode/permissions.json` 的 allow 列表；落点与 core 不同是刻意的，见 §9.8 第一条）。
-4. core AgentLoop 自己的三处审批落地（`run_loop.rs:1631/1833`、`impl_step.rs:976`）未改用到 `approve_once/approve_for_session`——它靠 `temp_approved_tools` 的一轮生命周期，语义等价但仍是第二份实现。
+4. core AgentLoop 自己的审批落地（`run_loop.rs` 的 doom_loop 批准/`Approved`/`ApprovedWithPath` 回退、`step_decide.rs` 全权自动批准、`async_tools/impl_step.rs` 轮末清理）未改用到 `approve_once/approve_for_session`——它靠 `temp_approved_tools` 的一轮生命周期，语义等价但仍是第二份实现。→ **已由 §9.11 并入**（守卫换形，`approve_command_for_session` 补上「只放命令」的空档）。
 
 ### 9.5 实施状态：TUI 生成期间输入可用（已完成，待 v1.0.505 发布）
 
@@ -682,7 +682,7 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 
 §9.4 落地时留下一句「刻意只做三档：GUI 的『按路径加白名单』需要输入框与规则持久化，不属于终端里的最小可用集」。本轮把这句话作废——**不是因为终端需要输入框**，而是因为可放行路径本就不该由用户输入：执行器已经知道是哪个文件被拦，界面只要照它给的写。
 
-顺带挖出一个更值钱的问题：这份持久化一直是**有人写、没人读**。`save_path_allowlist` 在 core 审批分支里被调（`agent/run_loop.rs:1886`），而 `load_path_allowlist` 在全仓库**零调用**——用户在 GUI 上点过的「允许该路径」，下次启动一条都不生效。
+顺带挖出一个更值钱的问题：这份持久化一直是**有人写、没人读**。`save_path_allowlist` 在 core 审批分支里被调（`agent/run_loop.rs:1872`，行号按 §9.11 后校准），而 `load_path_allowlist` 在全仓库**零调用**——用户在 GUI 上点过的「允许该路径」，下次启动一条都不生效。
 
 - **判定权归执行器，界面不猜参数**：
   - `executor/impl_core.rs` 把内联的路径参数名数组提成 `ToolExecutor::PATH_ARG_KEYS`（`impl_core.rs:402`，`file_path/path/file/source/destination`），`check_permission` 与新的 `path_grant_target` 共用同一份——两套列表一旦漂移，就会出现「审批框上给了路径按键，但那个参数其实不是本次拒绝的原因」。
@@ -692,7 +692,7 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 - **落盘/读回单一规则**：新增 `crates/sinocode-core/src/path_allowlist.rs`（138 行）——`file_for`/`load`/`save`，不存在或内容损坏一律 warn + 空表（坏白名单只等于「授权读不回来」，不该阻断启动）。`file_for` 先 `canonicalize` 项目根再拼路径：core 的 `project_root` 是 canonical 过的，TUI 只有 `ToolContext::working_dir`（`--project` 传什么就是什么，可能是 `.`），不归一就会写出两份文件。`AgentLoop` 那两个方法改成薄封装。
 - **三处读回接线**：CLI `main.rs:759-760`、GUI `commands/chat.rs:396-398`（都紧跟 `load_trusted_tools()`）、TUI `run_tui()` 开头（`tui.rs:1499-1511`，行号按 §9.9 拆分与 §9.10 后校准）。TUI 必须自己加载——`main.rs` 的那套装配属于 AgentLoop，而 TUI 分支在它之前就 `return` 了，两者用的是不同生命周期。
 - **TUI 侧**：`TuiApproval::Path` + `[p]` 键（`handle_approval_key`，现为 `tui.rs:518`），**仅当** `path_target.is_some()` 时才算回答（否则按键被吞掉，不给兑现不了的承诺）；审批条多一行「可放行路径」，用户看得见放开的到底是哪个文件（`render_approval_bar`；条高随这一行的有无在 6/7 之间切换——原来固定 6 行 = 2 边框 + 4 内容，直接加一行会把最底下的按键提示裁掉，等于加了个没人看得见的新键）；授权动作 = `allow_path(执行器给的那一条)` + `path_allowlist::save()` + `approve_once`（守卫仍在本次执行后 drop）。落盘失败只 warn，不回滚本次放行（内存已生效，下次启动重新确认即可）。
-- **范围刻意收窄**：登记的是那**一个精确文件路径**，不是 `目录/**`——同项目里的另一个受保护文件必须照常拒（测试 `agent_loop_path_grant_unblocks_only_the_named_file` 与 `path_grant_target_names_the_blocked_protected_file` 各钉一半）。工具名只做**本次**放行（守卫在执行后 drop），也不写进 `trusted_tools.json`——路径授权不会顺带把该工具长期放开，这点与 core 的 `ApprovedWithPath` 分支同语义（`run_loop.rs:1859-1865` 明确注释「不把工具名加入 trusted_tools / runtime_overrides」）。
+- **范围刻意收窄**：登记的是那**一个精确文件路径**，不是 `目录/**`——同项目里的另一个受保护文件必须照常拒（测试 `agent_loop_path_grant_unblocks_only_the_named_file` 与 `path_grant_target_names_the_blocked_protected_file` 各钉一半）。工具名只做**本次**放行（守卫在执行后 drop），也不写进 `trusted_tools.json`——路径授权不会顺带把该工具长期放开，这点与 core 的 `ApprovedWithPath` 分支同语义（`run_loop.rs:1852-1857` 明确注释「不把工具名加入 trusted_tools / runtime_overrides」，行号按 §9.11 后校准）。
 
 **验证**：tools 新增 2 项（可放行路径由执行器点名 / 沙箱越界·遍历·普通文件·无路径参数都不给）；core 新增 6 项（`path_allowlist` 往返、空表落盘、缺文件·坏 JSON·错形状都降级为空、相对根与绝对根指向同一文件）；cli 新增 2 项（`[p]` 只在有 target 时算回答、端到端授权后读成功且只落一条精确模式且另一受保护文件仍拒）。全量门：`cargo test --workspace --lib --bins` **3,556** 通过 / 0 失败（§9.6 以来 +17，其中本轮 +10），`cargo test -p sinocode-core --tests` 2,245 通过，`cargo clippy --workspace --all-targets` **零告警**，棘轮 462 文件 / 10 预警无新增（`path_allowlist.rs` 本轮暂未计入——棘轮走 `git ls-files`，只算已跟踪文件）。**体积信号**：`tui.rs` 到 2,969 行，离 3,000 预警线只剩 31 行；下一轮再往 TUI 加功能前应先把 `render_*` 系列拆出去（与 §9.2 #5 的渲染内核统一是同一件事）。
 
@@ -763,6 +763,27 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 2. **deny 优先级**见上：运行时授权压过 deny 是执行器既有语义，本轮只在测试里把它钉成**显式**契约（`once_grant_reaches_where_the_short_circuit_reaches` 的第二条断言），未改行为。
 3. **`command_arg_of` 与 `permission_rejection` 的命令工具清单是两处字面量**（run_command/bash/shell），靠注释互相锚定；再引入第四个命令工具时必须同步。
 4. **没有真机审批回归**：四键的可用性由单元测试钉住，终端里的实际按键投递仍未测（同 §9.6–§9.8）。
+
+### 9.11 实施状态：core AgentLoop 的第二套审批落地并入执行器（已完成，待 v1.0.505 发布）
+
+§9.4 边界 4 登记的那条：core AgentLoop 批准后靠自维护的 `temp_approved_tools: HashSet` + `step_execute` 末尾手工清理，语义等价于执行器的 `approve_once` 守卫但**是第二份实现**。本轮核实下来比报告原先记的还多一处写入点——共**四处**（doom_loop 批准、常规 `Approved`、`ApprovedWithPath` 的空模式回退、`step_decide` 全权模式自动批准 doom_loop），外加 `ApprovedAll` 也写入（靠「remove 除非 trusted」的检查在轮末幸存）。全部并入执行器的授权 API：
+
+- **字段换形**：`temp_approved_tools: HashSet<String>` → `approval_grants: Vec<ApprovalGrant>`（`agent/mod.rs:3068`）。轮末清理（`async_tools/impl_step.rs:975`）从「drain 集合 + 逐个 remove + trusted 检查」收敛为一句 `self.approval_grants.clear()`——drop 守卫即撤销，工具名与命令级临时放行一并干净。
+- **`Approved` / doom_loop 批准 / 全权自动批准** → `executor.approve_once(name, cmd)`，守卫存入 `approval_grants`（`run_loop.rs:1641,1843,1865`、`step_decide.rs:289`）。命令级临时放行由同一个守卫承载（§9.10 的机制）。
+- **`ApprovedAll`** → `executor.approve_for_session(name, cmd)`（`run_loop.rs:1887` 起）：工具名进放行集**不撤销**，与 trusted 持久化同效，不再绕道 `temp_approved_tools` 靠检查幸存；`trusted_tools` 落盘、`add_persistent_command_rule` 沙箱命令规则这两件 core 特有的持久化保持原样。
+- **`ApprovedWithPath`**：正常路径**刻意不插工具名**（范围承诺，v1.0.437 注释），但命令类工具仍要放行被确认的那条命令——执行器为此新增 `approve_command_for_session(command)`（`approval.rs:274`）：只写 `session_allowed_commands`、不动工具名，`approve_for_session` 的命令段收敛为对它的调用。空模式回退（等价 `Approved`）走 `approve_once` 守卫。
+
+**两条等价性论证**（改写时逐条核过）：
+1. **`Approved` 的命令级从「会话永驻」收紧为「守卫撤销」在可达路径上等价**：跨轮之后工具名已被轮末清理，下一次同命令先撞上工具级审批门（`permission_decision` 的 Ask）返回审批，根本到不了执行期的命令白名单门——旧语义里「会话级命令放行」在跨轮后是不可达状态。而 trusted 工具（`ApprovedAll` 过）走的是 `approve_for_session`，命令级仍是会话级。唯一的变化是「本次允许」名实相符：批准一次，命令放行一次。
+2. **守卫的 `added` 语义比「remove 除非 trusted」更精确**：启动时 `persistence_effort` 会把 trusted_tools 同步进 `runtime_overrides`——原代码轮末 remove 靠 trusted 检查兜住这些名字；守卫对已存在的名字 `added=false`，drop 时根本不碰。两个机制守同一条边界，新机制少一个前提（不依赖 trusted 集合的内容正确）。
+
+**验证**：tools `+1`（`approve_command_for_session_leaves_the_tool_name_alone`：只放命令不动工具名、空白命令无操作）；core 全部测试通过（2,245 量级，无行为回归）；全量门：`cargo test --workspace --lib --bins` **3,568 通过 / 0 失败**（§9.10 以来 +1）；`cargo clippy --workspace --all-targets` **零告警**；fmt 通过；棘轮 464 文件 / 10 预警**无新增**。
+
+**已知边界**：
+1. **core 的命令工具清单仍是 `extract_pending_command`（`agent/mod.rs:3695`，run_command/bash）**，与执行器 `command_arg_of` 的三件套（多 shell）不同源——core 的 ToolCall 参数解析路径决定了它只认这两个名字，现状如此，未强行统一。
+2. **doom_loop 分支对 `ApprovedWithPath` 也插工具名守卫**（与改写前一致）：doom_loop 的审批语义是「允许继续」而非「放行路径」（路径白名单在 WaitingApproval 分支已写入），工具级放行是既有行为，未收窄。
+3. **`approval_grants` 只在 `step_execute` 末尾清理**：若一轮在清理点之前 panic/abort，守卫随 Agent drop 一并撤销——RAII 的兜底语义，与旧方案（HashSet 残留）相比只会更安全。
+
 
 
 
@@ -890,6 +911,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 - TUI 路径粒度授权 + 路径白名单持久化闭环（**已完成，待 v1.0.505 发布**，见 §9.7 实施状态；撤销白名单的 UI 入口尚未做）
 - TUI「始终允许」落 `permissions.json`（**已完成，待 v1.0.505 发布**，见 §9.8 实施状态；specifier 级细授权尚未做）
 - TUI 审批条四键可用性全部由执行器回答（**已完成，待 v1.0.505 发布**，见 §9.10 实施状态；顺带发现「运行时授权压过规则 deny」的既有语义，是否收紧待立项）
+- core AgentLoop 第二套审批落地并入执行器（**已完成，待 v1.0.505 发布**，见 §9.11 实施状态：四处写入点 + 轮末清理全部改走 `approve_once`/`approve_for_session`/`approve_command_for_session` 守卫，`temp_approved_tools` 字段删除）
 - TUI 渲染层拆出 `tui/render.rs`（**已完成，待 v1.0.505 发布**，见 §9.9 实施状态；§9.2 #5 的 Component/ChatDocument 抽象与 #6 的宽度/折行快照测试仍未做，`[a]` 闸门与渲染内核统一都以此为落脚点）
 - 性能档位自动降档链路未接线（**未开工**，见 §10.7 顺带发现：`perf::update_profile`/`sample_system` 零生产调用点，按本机负载降档在真实进程里不可达；接采样定时器或删掉该分支需先确认取舍）
 - TUI 流式期间输入可用 + follow-up 队列（**已完成，待 v1.0.505 发布**，见 §9.5 实施状态；steer 注入运行中循环、默认 REPL 非阻塞输入尚未做）
@@ -1022,6 +1044,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 | TUI 每帧重建全部历史 | `crates/sinocode-cli/src/tui/render.rs:130-372`（仍未做；渲染层已拆出，见 §9.9） |
 | TUI 无审批分支 | 原核实 `grep -i approval tui.rs` 零命中；**已修复**（§9.4）：`tui.rs:89,1154-1274` + `tui/render.rs:373` + `crates/sinocode-tools/src/executor/approval.rs` |
 | TUI 审批条 `[y]`/`[a]` 是假承诺 | **已修复**（§9.10）：`grant_can_unblock`（`approval.rs:172`）+ `permission_rejection` 参数化（`impl_core.rs:435`）+ `approve_once` 临时命令放行（`approval.rs:202`）+ 按键门控（`tui.rs:513`）+ 审批条键控（`tui/render.rs:433`）；顺带钉住「运行时授权压过 deny」既有语义 |
+| core AgentLoop 第二套审批落地 | **已并入**（§9.11）：`temp_approved_tools: HashSet` → `approval_grants: Vec<ApprovalGrant>`（`agent/mod.rs:3068`），四处写入点改走执行器授权 API（`run_loop.rs:1641,1843,1865,1887`、`step_decide.rs:289`），轮末清理收敛为 `grants.clear()`（`async_tools/impl_step.rs:975`）；新增 `approve_command_for_session`（`approval.rs:274`） |
 | TUI 生成期间 Enter 被吞 | **已修复**（§9.5）：`tui.rs:206,366,437,448,583,1550` + `tui/render.rs:466` |
 | TUI 输入框只有插字/退格/左右移 | **已修复第一批**（§9.6）：`crates/sinocode-cli/src/tui_edit.rs` + `tui.rs:581-775` |
 | `tui.rs` 越过 3,000 行体积预警 | **已拆**（§9.9）：渲染层移到 `crates/sinocode-cli/src/tui/render.rs`（683 行），`tui.rs` 3,069 → 2,400 |

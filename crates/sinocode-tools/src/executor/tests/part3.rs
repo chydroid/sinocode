@@ -2651,6 +2651,41 @@ fn approve_for_session_keeps_tool_and_command_allowed() {
     );
 }
 
+/// 只放命令、不动工具名——`ApprovedWithPath`（core 与 GUI 的按路径放行）依赖
+/// 这个边界：把工具名加进放行集合等于该工具触及的所有路径一并放行，远超
+/// 用户确认的范围（run_loop.rs 的明确注释），但命令类工具仍需放行被确认的
+/// 那条命令本身。
+#[test]
+fn approve_command_for_session_leaves_the_tool_name_alone() {
+    let temp = TempDir::new().unwrap();
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), test_context(temp.path()));
+    *ex.permission_rules_handle().write().unwrap() = ask_rules(&["run_command"], &[]);
+
+    ex.approve_command_for_session(Some("cargo test"));
+
+    assert!(
+        ex.context()
+            .session_allowed_commands
+            .read()
+            .unwrap()
+            .contains("cargo test"),
+        "命令应进会话放行集"
+    );
+    assert!(
+        ex.context().runtime_overrides.read().unwrap().is_empty(),
+        "工具名不得被顺带放行——那是「本会话都允许」的语义"
+    );
+
+    // 空白命令与 None 都是无操作
+    ex.approve_command_for_session(Some("   "));
+    ex.approve_command_for_session(None);
+    assert_eq!(
+        ex.context().session_allowed_commands.read().unwrap().len(),
+        1,
+        "空白命令不应被写入"
+    );
+}
+
 // ══════════════════════════════════════════════════════════════════
 // 路径粒度授权：可放行路径必须由执行器点名
 //

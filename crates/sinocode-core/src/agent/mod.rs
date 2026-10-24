@@ -3048,18 +3048,24 @@ pub struct AgentLoop {
     /// - 拒绝：注入策略调整提示，回到 BuildingPrompt 重新决策
     pending_doom_loop: bool,
 
-    /// 临时批准的工具名称集合（仅对当前批次工具调用有效）
+    /// 「本次允许」的授权守卫（对当前批次工具调用有效）
     ///
-    /// R16-DEEP-041: 修复 runtime_overrides 永不清理的安全问题。
-    /// 当用户选择"允许"（Approved，非 ApprovedAll）或 doom_loop 批准时，
+    /// R16-DEEP-041 的延续：修复 runtime_overrides 永不清理的安全问题。
+    /// 当用户选择「允许」（Approved，非 ApprovedAll）或 doom_loop 批准时，
     /// 工具被加入 runtime_overrides 使 Executor 跳过权限检查。但此前
     /// 这些工具从未被移除，导致一次性批准变成会话级永久批准 ——
     /// 后续相同工具的调用将自动通过，不再弹出权限对话框，存在安全风险。
     ///
-    /// 修复方案：将临时批准的工具记录到此集合，在 step_execute 结束时
-    /// 从 runtime_overrides 中移除（但保留属于 trusted_tools 的工具）。
-    /// ApprovedAll 路径不记录到此集合（工具已加入 trusted_tools 持久化）。
-    temp_approved_tools: HashSet<String>,
+    /// 原方案是自维护 `temp_approved_tools: HashSet` 并在 step_execute 结束时
+    /// 手工从 runtime_overrides 移除（还要靠 trusted_tools 检查避免误删）；
+    /// 现在改用执行器的 RAII 守卫（与 TUI §9.10 同一份机制）：批准即
+    /// `approve_once`，守卫存到这里，step_execute 结束 `clear()` 时 drop
+    /// 撤销。守卫的 `added` 语义自带「不撤销既有授权」——比原先的
+    /// 「remove 除非 trusted」更精确（启动时由 trusted_tools 同步进
+    /// `runtime_overrides` 的名字不会被守卫误删）。命令级临时放行也由
+    /// 同一个守卫承载（§9.10）。ApprovedAll 路径不走守卫（工具已进
+    /// trusted_tools 持久化，用 `approve_for_session` 不撤销）。
+    approval_grants: Vec<sinocode_tools::executor::ApprovalGrant>,
 
     /// 审批请求发送端（外部可通过此 channel 发送审批结果）
     approval_tx: Option<mpsc::Sender<ApprovalDecision>>,

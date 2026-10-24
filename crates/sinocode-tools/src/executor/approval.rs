@@ -262,6 +262,16 @@ impl ToolExecutor {
                 .unwrap_or_else(|e| e.into_inner());
             guard.insert(tool_name.to_string());
         }
+        self.approve_command_for_session(command);
+    }
+
+    /// 只把命令写进会话放行集，**不动**工具名
+    ///
+    /// 为「按路径放行」这类**刻意不插工具名**的授权准备（core `ApprovedWithPath`
+    /// 的明确注释：把工具名加进放行集合等于该工具触及的所有路径一并放行，远超
+    /// 用户确认的范围——但命令类工具仍需按既有机制放行被确认的那条命令本身）。
+    /// `approve_for_session` 的命令段与这里是同一份代码。
+    pub fn approve_command_for_session(&self, command: Option<&str>) {
         if let Some(command) = command.filter(|c| !c.trim().is_empty()) {
             let mut guard = self
                 .context
