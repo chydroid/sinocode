@@ -220,6 +220,9 @@ pub enum PluginAction {
         /// 集合仓库：安装其中全部技能（仅对 git URL 有效）
         #[arg(long)]
         all: bool,
+        /// 按提交号安装（仅对 git URL 有效）：复现某一版内容，已装目录会被覆盖
+        #[arg(long)]
+        commit: Option<String>,
         /// 安装作用域：user 或 project
         #[arg(long, default_value = "user")]
         scope: String,
@@ -242,6 +245,13 @@ pub enum PluginAction {
     },
     /// 更新已安装的插件/技能
     Update { name: Option<String> },
+    /// 回滚到安装记录里的上一版提交（`plugin update` 换掉的那一版）
+    Rollback {
+        name: String,
+        /// 回滚作用域：user 或 project
+        #[arg(long, default_value = "user")]
+        scope: String,
+    },
     /// 启用插件/技能
     Enable { name: String },
     /// 禁用插件/技能
@@ -299,5 +309,17 @@ pub enum SessionAction {
         /// 最大递归深度（缺省 5，防止过深树刷屏）
         #[arg(long, default_value = "5")]
         depth: u32,
+    },
+    /// 校验会话的 JSONL 镜像（条目级审计 + 崩溃截断检测 + 重建比对）
+    ///
+    /// 不带参数：汇总所有会话的镜像状态，只列出异常项；
+    /// 带参数：详细校验指定会话，并与 JSON 权威文件逐条比对消息。
+    ///
+    /// 示例：
+    ///   sinocode session verify
+    ///   sinocode session verify <会话ID>
+    Verify {
+        /// 会话 ID（缺省：汇总全部会话）
+        id: Option<String>,
     },
 }

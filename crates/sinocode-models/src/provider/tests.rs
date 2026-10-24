@@ -433,7 +433,7 @@ fn test_anthropic_relocate_dynamic_and_history_breakpoint() {
         ChatMessage::assistant("第一轮回复"),
         ChatMessage::user("第二轮输入"),
     ];
-    let mut converted = provider.convert_messages(&msgs);
+    let mut converted = provider.convert_messages(&msgs, false);
     converted.retain(|m| m["role"].as_str() != Some("system"));
     AnthropicProvider::relocate_dynamic_system(&mut converted, "ITER-7", None);
 
@@ -482,7 +482,7 @@ fn test_anthropic_relocate_dynamic_appends_to_tool_result_user() {
         ChatMessage::assistant_with_tools("", vec![tc]),
         ChatMessage::tool_result("call_1", "done"),
     ];
-    let mut converted = provider.convert_messages(&msgs);
+    let mut converted = provider.convert_messages(&msgs, false);
     converted.retain(|m| m["role"].as_str() != Some("system"));
     AnthropicProvider::relocate_dynamic_system(&mut converted, "ITER-9", None);
 
@@ -511,7 +511,7 @@ fn test_anthropic_no_dynamic_no_spurious_breakpoint_on_short_history() {
     // 无动态后缀时不注入额外内容；只有 1 条消息时不放置历史断点
     let provider = AnthropicProvider::new(ProviderConfig::anthropic("test-key")).unwrap();
     let msgs = vec![ChatMessage::system("STATIC"), ChatMessage::user("hi")];
-    let mut converted = provider.convert_messages(&msgs);
+    let mut converted = provider.convert_messages(&msgs, false);
     converted.retain(|m| m["role"].as_str() != Some("system"));
     AnthropicProvider::relocate_dynamic_system(&mut converted, "", None);
     assert_eq!(converted.len(), 1);
@@ -658,7 +658,7 @@ fn test_anthropic_mid_history_system_not_hoisted_to_system_field() {
         "历史中部 system 不得混入稳定 system 块"
     );
 
-    let mut converted = provider.convert_messages(&msgs);
+    let mut converted = provider.convert_messages(&msgs, false);
     AnthropicProvider::hoist_leading_system_messages(&mut converted);
     AnthropicProvider::relocate_dynamic_system(&mut converted, &dynamic, None);
 
@@ -706,7 +706,7 @@ fn test_anthropic_mid_empty_system_dropped() {
         ChatMessage::system("   "),
         ChatMessage::user("b"),
     ];
-    let mut converted = provider.convert_messages(&msgs);
+    let mut converted = provider.convert_messages(&msgs, false);
     AnthropicProvider::hoist_leading_system_messages(&mut converted);
     assert_eq!(converted.len(), 2, "空白中部 system 应被丢弃");
     assert!(converted.iter().all(|m| m["role"] != "system"));
@@ -1083,5 +1083,60 @@ async fn test_sse_stream_keeps_tool_call_deltas_without_index() {
     assert_eq!(
         args, r#"{"file_path":"D:/a.rs"}"#,
         "续传 arguments 不能因缺 index 而整条丢失"
+    );
+}
+
+#[test]
+fn test_anthropic_replays_thinking_signature_with_tool_use() {
+    let provider = AnthropicProvider::new(ProviderConfig::anthropic("test-key"))
+        .expect("Anthropic provider 应能创建");
+    let mut assistant = ChatMessage::assistant_with_tools(
+        "我先读取文件",
+        vec![ToolCall {
+            id: "toolu_1".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "read_file".to_string(),
+                arguments: r#"{"file_path":"a.rs"}"#.to_string(),
+            },
+        }],
+    );
+    assistant.reasoning_content = Some("需要先确认文件内容".to_string());
+    assistant.thinking_signature = Some("sig-xyz".to_string());
+    let msgs = vec![ChatMessage::user("读一下 a.rs"), assistant];
+
+    let converted = provider.convert_messages(&msgs, true);
+    let blocks = converted[1]["content"]
+        .as_array()
+        .expect("带思考的 assistant 应为 blocks 数组");
+    assert_eq!(blocks[0]["type"], "thinking", "thinking 必须是第一块");
+    assert_eq!(blocks[0]["thinking"], "需要先确认文件内容");
+    assert_eq!(blocks[0]["signature"], "sig-xyz");
+    assert_eq!(blocks[1]["type"], "text");
+    assert_eq!(blocks[2]["type"], "tool_use");
+
+    // 关闭扩展思考时不得回放 thinking 块（API 会拒绝无 thinking 配置的块）
+    let converted = provider.convert_messages(&msgs, false);
+    let blocks = converted[1]["content"].as_array().unwrap();
+    assert!(
+        blocks.iter().all(|b| b["type"] != "thinking"),
+        "未启用思考时不应回放 thinking 块"
+    );
+}
+
+#[test]
+fn test_anthropic_does_not_replay_thinking_without_signature() {
+    // 没有签名的思考（旧会话 / 非 Anthropic 来源）无法通过 API 校验，直接跳过。
+    let provider = AnthropicProvider::new(ProviderConfig::anthropic("test-key"))
+        .expect("Anthropic provider 应能创建");
+    let mut assistant = ChatMessage::assistant("回答");
+    assistant.reasoning_content = Some("思考但无签名".to_string());
+    let msgs = vec![ChatMessage::user("问"), assistant];
+
+    let converted = provider.convert_messages(&msgs, true);
+    assert_eq!(
+        converted[1]["content"].as_str(),
+        Some("回答"),
+        "无签名时保持原有纯文本格式"
     );
 }

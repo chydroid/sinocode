@@ -157,8 +157,8 @@ pub use code_validation::{
 };
 pub use compose_mode::{ComposePhase, ComposeTask, ComposeWorkflow, PhaseArtifact, Spec};
 pub use config::{
-    ConfigError, GeneralConfig, OutputStyle, ProviderEntry, SandboxConfig, ServerConfig,
-    SinoCodeConfig,
+    ConfigError, ConfigScope, ConfigSourceEntry, ConfigSourceReport, GeneralConfig, OutputStyle,
+    ProviderEntry, SandboxConfig, ServerConfig, SinoCodeConfig,
 };
 pub use config_watcher::ConfigWatcher;
 pub use context::{
@@ -279,7 +279,7 @@ pub use selfdev::{
 pub use session::{Session, SessionConfig, SessionId, SessionSnapshot, SessionStatus, SnapshotId};
 pub use session_log::{LogEntry, SessionConfigSnapshot, SessionLog, ToolCallSnapshot};
 pub use session_store::{
-    generate_session_id, CostAggregate, SessionData, SessionMetadata, SessionStore,
+    generate_session_id, CostAggregate, MirrorAudit, SessionData, SessionMetadata, SessionStore,
 };
 pub use skills::{
     activate_skill, active_skills_prompt, create_builtin_skills, deactivate_skill,
@@ -311,7 +311,9 @@ pub use tool_core::{
 // GUI 侧另有 `gui/src-tauri/src/update.rs`，二者均不依赖本模块。
 
 pub use workspace_trust::{
-    global_trust_manager, init_workspace_trust_manager, TrustCheckResult, TrustPolicy, TrustRecord,
+    default_trust_storage_dir, global_trust_manager, init_default_workspace_trust_manager,
+    init_workspace_trust_manager, is_workspace_trusted, resolve_workspace_root, trust_workspace,
+    untrust_workspace, workspace_trust_status, TrustCheckResult, TrustPolicy, TrustRecord,
     TrustStatus, WorkspaceTrustManager,
 };
 

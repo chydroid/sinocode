@@ -5,7 +5,8 @@ use super::*;
 /// 在 REPL 内安装/卸载/启用/禁用插件后调用，使变更立即生效而无需重启。
 pub(crate) async fn reload_plugin_runtime(session: &mut ReplSession) -> anyhow::Result<()> {
     let project_root = session.project_dir.clone();
-    let new_runtime = PluginRuntime::new(project_root)
+    let trusted = sinocode_core::is_workspace_trusted(&project_root);
+    let new_runtime = PluginRuntime::new(project_root, trusted)
         .await
         .map_err(|e| anyhow::anyhow!("重新加载插件运行时失败: {}", e))?;
     {
@@ -29,12 +30,13 @@ pub(crate) async fn reload_plugin_runtime(session: &mut ReplSession) -> anyhow::
 ///
 /// 支持的子命令（对标 Claude Code REPL `/plugin` 语法）：
 /// - `/plugin` 或 `/plugin list` — 列出已安装插件/技能
-/// - `/plugin install <name> [--git|--path] [--scope user|project]`
+/// - `/plugin install <name> [--git|--path] [--all] [--commit <sha>] [--scope user|project]`
 /// - `/plugin uninstall <name>`
 /// - `/plugin search <query>`
 /// - `/plugin marketplace add <name> <source>` / `list` / `remove <name>` / `update [name]`
 /// - `/plugin enable <name>` / `/plugin disable <name>`
 /// - `/plugin update [name]`
+/// - `/plugin rollback <name>` — 回滚到安装记录里的上一版提交
 pub(crate) async fn handle_plugin_slash(args: &str, session: &mut ReplSession) {
     let client = MarketplaceClient::new();
     let project_root = session.project_dir.clone();
@@ -43,7 +45,7 @@ pub(crate) async fn handle_plugin_slash(args: &str, session: &mut ReplSession) {
     let tokens: Vec<&str> = args.split_whitespace().collect();
     if tokens.is_empty() {
         // 无参数：列出已安装
-        let _ = handle_plugin_list(&project_root);
+        let _ = handle_plugin_list(&project_root).await;
         println!("\n提示: 使用 /plugin install <name> 安装，/plugin search <q> 搜索市场");
         return;
     }
@@ -53,21 +55,25 @@ pub(crate) async fn handle_plugin_slash(args: &str, session: &mut ReplSession) {
 
     match sub {
         "list" | "ls" => {
-            let _ = handle_plugin_list(&project_root);
+            let _ = handle_plugin_list(&project_root).await;
         }
         "install" | "add" => {
             if rest.is_empty() {
-                println!("用法: /plugin install <name> [--git|--path] [--all] [--scope user|project]");
+                println!(
+                    "用法: /plugin install <name> [--git|--path] [--all] [--commit <sha>] [--scope user|project]"
+                );
                 println!("示例: /plugin install my-skill@anthropic-official");
                 println!("      /plugin install https://github.com/owner/repo --git");
                 println!("      /plugin install https://github.com/owner/skill-repo --git --all  (集合仓库安装全部技能)");
                 println!("      /plugin install https://github.com/owner/repo/tree/main/some-skill --git  (指定子路径)");
+                println!("      /plugin install https://github.com/owner/repo --git --commit 1a2b3c4  (复现某一版提交)");
                 println!("      /plugin install ./local/skill --path");
                 return;
             }
             let mut git = false;
             let mut path = false;
             let mut all = false;
+            let mut commit: Option<String> = None;
             let mut scope = "user".to_string();
             let mut name_parts: Vec<&str> = Vec::new();
             let mut iter = rest.into_iter();
@@ -76,6 +82,11 @@ pub(crate) async fn handle_plugin_slash(args: &str, session: &mut ReplSession) {
                     "--git" => git = true,
                     "--path" => path = true,
                     "--all" => all = true,
+                    "--commit" => {
+                        if let Some(s) = iter.next() {
+                            commit = Some(s.to_string());
+                        }
+                    }
                     "--scope" => {
                         if let Some(s) = iter.next() {
                             scope = s.to_string();
@@ -92,8 +103,22 @@ pub(crate) async fn handle_plugin_slash(args: &str, session: &mut ReplSession) {
                 println!("[错误] --all 仅对 --git 有效");
                 return;
             }
+            if commit.is_some() && (!git || all) {
+                println!("[错误] --commit 只能与 --git 单条目安装一起使用");
+                return;
+            }
             let name = name_parts.join(" ");
-            match handle_plugin_install(&client, &name, git, path, all, &scope, &project_root).await
+            match handle_plugin_install(
+                &client,
+                &name,
+                git,
+                path,
+                all,
+                commit.as_deref(),
+                &scope,
+                &project_root,
+            )
+            .await
             {
                 Ok(entry) => {
                     println!("✓ 已安装: {} → {}", entry.name, entry.path.display());
@@ -114,8 +139,10 @@ pub(crate) async fn handle_plugin_slash(args: &str, session: &mut ReplSession) {
             }
             let name = rest[0];
             // 默认 user 作用域，失败再尝试 project
-            if let Err(e) = handle_plugin_uninstall(name, "user", &project_root) {
-                if let Err(e2) = handle_plugin_uninstall(name, "project", &project_root) {
+            if let Err(e) = handle_plugin_uninstall(&client, name, "user", &project_root).await {
+                if let Err(e2) =
+                    handle_plugin_uninstall(&client, name, "project", &project_root).await
+                {
                     println!("[错误] 卸载失败: user 作用域 {}；project 作用域 {}", e, e2);
                     return;
                 }
@@ -124,6 +151,33 @@ pub(crate) async fn handle_plugin_slash(args: &str, session: &mut ReplSession) {
                 println!("⚠ 热加载失败（需重启生效）: {}", e);
             } else {
                 println!("✓ 已热加载");
+            }
+        }
+        "rollback" => {
+            if rest.is_empty() {
+                println!("用法: /plugin rollback <name>");
+                return;
+            }
+            let name = rest[0];
+            // 与 uninstall 一致：先试 user，再试 project
+            let result = match handle_plugin_rollback(&client, name, "user", &project_root).await {
+                Ok(()) => Ok(()),
+                Err(user_err) => {
+                    match handle_plugin_rollback(&client, name, "project", &project_root).await {
+                        Ok(()) => Ok(()),
+                        Err(_) => Err(user_err),
+                    }
+                }
+            };
+            match result {
+                Ok(()) => {
+                    if let Err(e) = reload_plugin_runtime(session).await {
+                        println!("⚠ 热加载失败（需重启生效）: {}", e);
+                    } else {
+                        println!("✓ 已热加载");
+                    }
+                }
+                Err(e) => println!("[错误] 回滚失败: {}", e),
             }
         }
         "search" => {
@@ -252,13 +306,14 @@ pub(crate) async fn handle_plugin_slash(args: &str, session: &mut ReplSession) {
         "help" => {
             println!("/plugin 子命令:");
             println!("  list                    列出已安装插件/技能");
-            println!("  install <name> [--git|--path] [--scope X]  安装");
+            println!("  install <name> [--git|--path] [--all] [--commit <sha>] [--scope X]  安装");
             println!("  uninstall <name>        卸载");
             println!("  search <query>          搜索市场");
             println!("  marketplace add/list/remove/update  市场管理");
             println!("  enable <name>           启用插件");
             println!("  disable <name>          禁用插件");
             println!("  update [name]           更新插件");
+            println!("  rollback <name>         回滚到上一版提交");
             println!("  info <name>             显示插件信息");
         }
         _ => {

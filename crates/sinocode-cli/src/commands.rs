@@ -78,6 +78,38 @@ pub(crate) fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> 
                     println!("     {}: 已配置{}", name, pool);
                 }
             }
+
+            // 配置来源诊断：回答「这个值到底来自哪个文件」
+            let report = SinoCodeConfig::source_report();
+            println!("   配置来源（后者覆盖前者）:");
+            if report.entries.is_empty() {
+                println!("     (无配置文件，全部使用内置默认值)");
+            }
+            for entry in &report.entries {
+                let scope = match entry.scope {
+                    sinocode_core::ConfigScope::User => "用户级",
+                    sinocode_core::ConfigScope::Project => "项目级",
+                };
+                match &entry.ignored_reason {
+                    Some(reason) => println!(
+                        "     - [{}] {}（未生效：{}）",
+                        scope,
+                        entry.path.display(),
+                        reason
+                    ),
+                    None => {
+                        println!("     - [{}] {}", scope, entry.path.display());
+                        if entry.keys.is_empty() {
+                            println!("        (未显式设置任何键)");
+                        } else {
+                            println!("        {}", entry.keys.join(", "));
+                        }
+                    }
+                }
+            }
+            for warning in &report.warnings {
+                println!("   ⚠️  {}", warning);
+            }
         }
         Some(ConfigAction::Set { key, value }) => {
             let mut config = SinoCodeConfig::load();
@@ -197,15 +229,26 @@ pub(crate) async fn handle_plugin(action: PluginAction, project_dir: &str) -> an
             git,
             path,
             all,
+            commit,
             scope,
         } => {
-            handle_plugin_install(&client, &name, git, path, all, &scope, &project_root).await?;
+            handle_plugin_install(
+                &client,
+                &name,
+                git,
+                path,
+                all,
+                commit.as_deref(),
+                &scope,
+                &project_root,
+            )
+            .await?;
         }
         PluginAction::Uninstall { name, scope } => {
-            handle_plugin_uninstall(&name, &scope, &project_root)?;
+            handle_plugin_uninstall(&client, &name, &scope, &project_root).await?;
         }
         PluginAction::List => {
-            handle_plugin_list(&project_root)?;
+            handle_plugin_list(&project_root).await?;
         }
         PluginAction::Search { query } => {
             handle_plugin_search(&client, &query).await?;
@@ -215,6 +258,9 @@ pub(crate) async fn handle_plugin(action: PluginAction, project_dir: &str) -> an
         }
         PluginAction::Update { name } => {
             handle_plugin_update(&client, name, &project_root).await?;
+        }
+        PluginAction::Rollback { name, scope } => {
+            handle_plugin_rollback(&client, &name, &scope, &project_root).await?;
         }
         PluginAction::Enable { name } => {
             let msg = handle_plugin_toggle(&name, true).await?;
@@ -258,15 +304,22 @@ pub(crate) async fn handle_plugin_toggle(name: &str, enable: bool) -> anyhow::Re
 }
 
 /// 安装插件/技能
+// 参数与 `plugin install` 的命令行开关一一对应，且彼此独立（git/path/all/commit/scope），
+// 为两个调用点拆结构体只会让调用方更啰嗦。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_plugin_install(
     client: &MarketplaceClient,
     name: &str,
     git: bool,
     path: bool,
     all: bool,
+    commit: Option<&str>,
     scope: &str,
     project_root: &std::path::Path,
 ) -> anyhow::Result<sinocode_plugins::InstalledEntry> {
+    if commit.is_some() && (!git || all) {
+        anyhow::bail!("--commit 只能与 --git 单条目安装一起使用");
+    }
     println!("📦 安装: {} (作用域: {})", name, scope);
 
     let entry = if git {
@@ -285,23 +338,32 @@ pub(crate) async fn handle_plugin_install(
                 );
             }
             for e in &installed {
-                println!(
-                    "✓ 技能已安装: {} → {}",
-                    e.name,
-                    e.path.display()
-                );
+                println!("✓ 技能已安装: {} → {}", e.name, e.path.display());
             }
             let first = installed[0].clone();
             if installed.len() > 1 {
-                println!("  （共 {} 个，本次完整安装，上方为主要条目）", installed.len());
+                println!(
+                    "  （共 {} 个，本次完整安装，上方为主要条目）",
+                    installed.len()
+                );
             }
             return Ok(first);
         }
-        println!("  → 从 Git 克隆: {}", name);
-        client
-            .install_from_git(name, scope, Some(project_root))
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?
+        match commit {
+            Some(sha) => {
+                println!("  → 按提交抓取: {} @ {}", name, sha);
+                client
+                    .install_git_at_commit(name, sha, scope, Some(project_root))
+                    .await
+            }
+            None => {
+                println!("  → 从 Git 克隆: {}", name);
+                client
+                    .install_from_git(name, scope, Some(project_root))
+                    .await
+            }
+        }
+        .map_err(|e| anyhow::anyhow!("{}", e))?
     } else if path {
         let src = std::path::Path::new(name);
         println!("  → 从本地路径复制: {}", name);
@@ -348,45 +410,72 @@ pub(crate) async fn handle_plugin_install(
             println!("✓ 技能已安装: {} → {}", entry.name, entry.path.display());
         }
     }
+    // 提交号是「装的到底是哪一版」的答案，也是 rollback 的目标
+    if let Some(commit) = &entry.commit {
+        println!("  内容提交: {}", short_sha(commit));
+    }
 
     Ok(entry)
 }
 
 /// 卸载插件/技能
-pub(crate) fn handle_plugin_uninstall(
+pub(crate) async fn handle_plugin_uninstall(
+    client: &sinocode_plugins::MarketplaceClient,
     name: &str,
     scope: &str,
     project_root: &std::path::Path,
 ) -> anyhow::Result<()> {
     println!("🗑️  卸载: {} (作用域: {})", name, scope);
 
-    // 优先检查 plugins/ 目录（完整插件包），再检查 skills/ 目录（独立技能）
-    let plugin_dir =
-        sinocode_plugins::marketplace::get_plugin_install_dir(scope, name, Some(project_root))
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-    let skill_dir = sinocode_plugins::marketplace::get_install_dir(scope, name, Some(project_root))
+    let (install_dir, kind) = client
+        .uninstall(name, scope, Some(project_root))
+        .await
         .map_err(|e| anyhow::anyhow!("{}", e))?;
-
-    let (install_dir, kind_label) = if plugin_dir.exists() {
-        (plugin_dir, "插件包")
-    } else if skill_dir.exists() {
-        (skill_dir, "技能")
-    } else {
-        anyhow::bail!(
-            "未找到 {} 在 {} 作用域的安装目录（已检查 plugins/ 和 skills/）",
-            name,
-            scope
-        );
+    let kind_label = match kind {
+        sinocode_plugins::InstalledKind::Plugin => "插件包",
+        sinocode_plugins::InstalledKind::Skill => "技能",
     };
-
-    std::fs::remove_dir_all(&install_dir).map_err(|e| anyhow::anyhow!("删除目录失败: {}", e))?;
     println!("✓ {}卸载成功: {}", kind_label, install_dir.display());
     Ok(())
 }
 
+/// 回滚到安装记录里的上一版提交
+pub(crate) async fn handle_plugin_rollback(
+    client: &sinocode_plugins::MarketplaceClient,
+    name: &str,
+    scope: &str,
+    project_root: &std::path::Path,
+) -> anyhow::Result<()> {
+    println!("⏪ 回滚: {} (作用域: {})", name, scope);
+    let entry = client
+        .rollback_install(name, scope, Some(project_root))
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    let kind_label = match entry.kind {
+        sinocode_plugins::InstalledKind::Plugin => "插件包",
+        sinocode_plugins::InstalledKind::Skill => "技能",
+    };
+    println!(
+        "✓ {}已回滚到 {} → {}",
+        kind_label,
+        entry.commit.as_deref().map(short_sha).unwrap_or("未知提交"),
+        entry.path.display()
+    );
+    Ok(())
+}
+
 /// 列出已安装插件/技能
-pub(crate) fn handle_plugin_list(project_root: &std::path::Path) -> anyhow::Result<()> {
+pub(crate) async fn handle_plugin_list(project_root: &std::path::Path) -> anyhow::Result<()> {
     println!("📋 已安装插件/技能:\n");
+
+    // 安装记录：回答「这一份是从哪来的、哪一版」。没有记录（更早版本装的、
+    // 手工放进目录的）就不打印来源行，而不是编造一个。
+    let user_lock = sinocode_plugins::InstallLock::load("user", Some(project_root))
+        .await
+        .unwrap_or_default();
+    let project_lock = sinocode_plugins::InstallLock::load("project", Some(project_root))
+        .await
+        .unwrap_or_default();
 
     let mut found = false;
 
@@ -415,6 +504,7 @@ pub(crate) fn handle_plugin_list(project_root: &std::path::Path) -> anyhow::Resu
                             }
                         };
                         println!("  • [插件包] {}{}", name, version);
+                        print_origin(&user_lock, sinocode_plugins::RecordKind::Plugin, name);
                     }
                 }
             }
@@ -448,6 +538,7 @@ pub(crate) fn handle_plugin_list(project_root: &std::path::Path) -> anyhow::Resu
                         }
                     };
                     println!("  • [插件包] {}{}", name, version);
+                    print_origin(&project_lock, sinocode_plugins::RecordKind::Plugin, name);
                 }
             }
         }
@@ -466,10 +557,9 @@ pub(crate) fn handle_plugin_list(project_root: &std::path::Path) -> anyhow::Resu
                     let path = entry.path();
                     if path.is_dir() && path.join("SKILL.md").exists() {
                         found = true;
-                        println!(
-                            "  • [技能] {}",
-                            path.file_name().and_then(|n| n.to_str()).unwrap_or("?")
-                        );
+                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+                        println!("  • [技能] {}", name);
+                        print_origin(&user_lock, sinocode_plugins::RecordKind::Skill, name);
                     }
                 }
             }
@@ -486,10 +576,9 @@ pub(crate) fn handle_plugin_list(project_root: &std::path::Path) -> anyhow::Resu
                 let path = entry.path();
                 if path.is_dir() && path.join("SKILL.md").exists() {
                     found = true;
-                    println!(
-                        "  • [技能] {}",
-                        path.file_name().and_then(|n| n.to_str()).unwrap_or("?")
-                    );
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+                    println!("  • [技能] {}", name);
+                    print_origin(&project_lock, sinocode_plugins::RecordKind::Skill, name);
                 }
             }
         }
@@ -501,6 +590,24 @@ pub(crate) fn handle_plugin_list(project_root: &std::path::Path) -> anyhow::Resu
     }
 
     Ok(())
+}
+
+/// 提交号短形式（git 惯例 7 位）
+fn short_sha(sha: &str) -> &str {
+    &sha[..sha.len().min(7)]
+}
+
+/// 打印安装记录的来源行
+///
+/// 没有记录 = 更早版本安装的或手工放进目录的，此时不编造来源。
+fn print_origin(
+    lock: &sinocode_plugins::InstallLock,
+    kind: sinocode_plugins::RecordKind,
+    name: &str,
+) {
+    if let Some(record) = lock.find(kind, name) {
+        println!("      来源: {}", record.describe());
+    }
 }
 
 /// 搜索市场中的技能
@@ -642,20 +749,29 @@ pub(crate) async fn handle_plugin_marketplace(
     Ok(())
 }
 
+/// 已安装内容所在的作用域（先 user 再 project，与卸载的查找顺序一致）
+fn installed_scope(name: &str, project_root: &std::path::Path) -> Option<&'static str> {
+    ["user", "project"].into_iter().find(|scope| {
+        [
+            sinocode_plugins::get_plugin_install_dir(scope, name, Some(project_root)),
+            sinocode_plugins::get_install_dir(scope, name, Some(project_root)),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|dir| dir.is_dir())
+    })
+}
+
 /// 更新已安装的插件/技能
 ///
-/// 在所有已配置的市场源中搜索同名条目，找到后卸载旧版本并重新安装最新版本。
-/// 若无法在任何市场找到，提示用户手动指定来源。
+/// 判据来自安装记录：上游提交与记录一致时不动磁盘；不一致时原子替换，
+/// 不再有「卸载 + 重装」的空窗，也不再依赖市场里恰好有同名条目。
+/// 更早版本装的（没有记录）退回「按名字在市场源里找条目并覆盖安装」。
 pub(crate) async fn handle_plugin_update(
     client: &MarketplaceClient,
     name: Option<String>,
     project_root: &std::path::Path,
 ) -> anyhow::Result<()> {
-    let config = MarketplaceConfig::load().await;
-    if config.marketplaces.is_empty() {
-        anyhow::bail!("未配置任何市场源，无法更新");
-    }
-
     let names_to_update: Vec<String> = match &name {
         Some(n) => vec![n.clone()],
         None => {
@@ -693,64 +809,58 @@ pub(crate) async fn handle_plugin_update(
     };
 
     for target_name in &names_to_update {
-        println!("🔄 更新: {}", target_name);
-
-        // 在所有市场源中搜索同名条目
-        let mut found_entry: Option<(
-            sinocode_plugins::MarketplaceSource,
-            sinocode_plugins::MarketplaceSkillEntry,
-        )> = None;
-        for source in &config.marketplaces {
-            match client.fetch_manifest(source).await {
-                Ok(manifest) => {
-                    if let Some(entry) = manifest.skills.iter().find(|s| s.name == *target_name) {
-                        found_entry = Some((source.clone(), entry.clone()));
-                        break;
-                    }
-                }
-                Err(e) => {
-                    println!("  ⚠ 无法从市场 {} 拉取清单: {}", source.name, e);
-                }
-            }
-        }
-
-        let (source, entry) = match found_entry {
-            Some(found) => found,
+        let scope = match installed_scope(target_name, project_root) {
+            Some(scope) => scope,
             None => {
-                println!("  ⚠ 未在任何市场源中找到 {}，无法自动更新", target_name);
-                println!("    请手动卸载后用 /plugin install <name>@<marketplace> 重新安装");
+                println!("🔄 更新: {}", target_name);
+                println!("  ⚠ 未安装，跳过（更新不会替你新装一份）");
                 continue;
             }
         };
+        println!("🔄 更新: {} (作用域: {})", target_name, scope);
 
-        // 卸载旧版本（尝试 user 和 project 作用域）
-        let uninstalled = handle_plugin_uninstall(target_name, "user", project_root).is_ok()
-            || handle_plugin_uninstall(target_name, "project", project_root).is_ok();
-
-        if !uninstalled {
-            println!("  ⚠ 旧版本卸载失败，跳过更新");
-            continue;
-        }
-
-        // 重新安装最新版本
         match client
-            .install_skill(&source, &entry, "user", Some(project_root))
+            .update_install(target_name, scope, Some(project_root))
             .await
         {
-            Ok(installed) => {
-                let kind_label = match installed.kind {
+            Ok(UpdateOutcome::UpToDate { commit }) => {
+                println!("  ✓ 已是最新（提交 {}）", short_sha(&commit));
+            }
+            Ok(UpdateOutcome::Updated {
+                entry,
+                previous_commit,
+                warnings,
+            }) => {
+                for w in warnings {
+                    println!("  ⚠ {}", w);
+                }
+                let kind_label = match entry.kind {
                     sinocode_plugins::InstalledKind::Plugin => "插件包",
                     sinocode_plugins::InstalledKind::Skill => "技能",
                 };
+                let version_note = match (&previous_commit, &entry.commit) {
+                    (Some(old), Some(new)) => {
+                        format!("（{} → {}，可回滚）", short_sha(old), short_sha(new))
+                    }
+                    (None, Some(new)) => format!("（→ {}）", short_sha(new)),
+                    _ => String::new(),
+                };
                 println!(
-                    "  ✓ {}已更新: {} → {}",
+                    "  ✓ {}已更新: {}{} → {}",
                     kind_label,
-                    installed.name,
-                    installed.path.display()
+                    entry.name,
+                    version_note,
+                    entry.path.display()
                 );
             }
+            Ok(UpdateOutcome::Skipped { reason, warnings }) => {
+                for w in warnings {
+                    println!("  ⚠ {}", w);
+                }
+                println!("  ⚠ {}", reason);
+            }
             Err(e) => {
-                println!("  ⚠ 重新安装失败: {}", e);
+                println!("  ⚠ 更新失败: {}", e);
             }
         }
     }
@@ -842,7 +952,10 @@ pub(crate) async fn handle_session(action: SessionAction) -> anyhow::Result<()> 
                 Err(e) => println!("[错误] 无法初始化会话存储: {}", e),
             }
         }
-        SessionAction::Import { file, id: target_id } => {
+        SessionAction::Import {
+            file,
+            id: target_id,
+        } => {
             let path = std::path::PathBuf::from(&file);
             let content = match std::fs::read_to_string(&path) {
                 Ok(c) => c,
@@ -934,8 +1047,144 @@ pub(crate) async fn handle_session(action: SessionAction) -> anyhow::Result<()> 
                 render_tree_subtree(&store, &root.id, 1, depth, &mut visited).await;
             }
         }
+        SessionAction::Verify { id } => {
+            let store = match SessionStore::default_path() {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("[错误] 无法初始化会话存储: {}", e);
+                    return Ok(());
+                }
+            };
+            match id {
+                Some(session_id) => verify_one_mirror(&store, &session_id).await,
+                None => verify_all_mirrors(&store).await,
+            }
+        }
     }
     Ok(())
+}
+
+/// JSONL 镜像审计中的「异常」判定（缺失 / 截断 / 不留 meta）
+fn mirror_issue(audit: &sinocode_core::session_store::MirrorAudit) -> Option<String> {
+    if audit.truncated_tail_bytes > 0 {
+        return Some(format!(
+            "尾部 {} 字节被截断（崩溃恢复时可忽略）",
+            audit.truncated_tail_bytes
+        ));
+    }
+    if !audit.complete {
+        return Some("缺少会话头或 meta 记录".to_string());
+    }
+    None
+}
+
+/// 汇总校验：只列出缺失/异常的镜像，避免上百条正常会话刷屏
+async fn verify_all_mirrors(store: &SessionStore) {
+    let sessions = match store.list().await {
+        Ok(s) => s,
+        Err(e) => {
+            println!("[错误] 列出会话失败: {}", e);
+            return;
+        }
+    };
+    if sessions.is_empty() {
+        println!("📋 会话镜像校验: (暂无会话)");
+        return;
+    }
+
+    let mut ok = 0usize;
+    let mut missing = 0usize;
+    let mut issues = 0usize;
+    for meta in &sessions {
+        match store.mirror_audit(&meta.id).await {
+            Ok(audit) => match mirror_issue(&audit) {
+                Some(reason) => {
+                    issues += 1;
+                    println!("⚠️  {}: {}", meta.id, reason);
+                }
+                None => ok += 1,
+            },
+            Err(_) => {
+                missing += 1;
+            }
+        }
+    }
+
+    println!(
+        "📋 会话镜像校验: 共 {} 个会话 —— 正常 {}，缺失 {}（旧版本保存或未启用镜像），异常 {}",
+        sessions.len(),
+        ok,
+        missing,
+        issues
+    );
+}
+
+/// 单会话详细校验：审计 + 从镜像重建并与 JSON 权威文件逐条比对
+async fn verify_one_mirror(store: &SessionStore, session_id: &str) {
+    let audit = match store.mirror_audit(session_id).await {
+        Ok(a) => a,
+        Err(e) => {
+            println!("[错误] 读取会话镜像失败: {}", e);
+            println!("提示：镜像随保存生成；旧版本保存的会话没有镜像。");
+            return;
+        }
+    };
+    println!("🔍 会话镜像校验: {}", session_id);
+    println!(
+        "   记录: {} 条（messages {} / replace {} / reset {} / meta {}）",
+        audit.records,
+        audit.message_records,
+        audit.replace_records,
+        audit.reset_records,
+        audit.meta_records
+    );
+    println!("   消息: {} 条", audit.messages);
+    match mirror_issue(&audit) {
+        Some(reason) => println!("   状态: ⚠️ {}", reason),
+        None => println!("   状态: ✅ 完整"),
+    }
+
+    let authoritative = match store.load(session_id).await {
+        Ok(d) => d,
+        Err(e) => {
+            println!("[错误] 加载 JSON 权威会话失败: {}", e);
+            return;
+        }
+    };
+    let rebuilt = match store.load_from_mirror(session_id).await {
+        Ok(d) => d,
+        Err(e) => {
+            println!("[错误] 从镜像重建失败: {}", e);
+            return;
+        }
+    };
+
+    let json_msgs = serde_json::to_string(&authoritative.messages).unwrap_or_default();
+    let mirror_msgs = serde_json::to_string(&rebuilt.messages).unwrap_or_default();
+    if json_msgs == mirror_msgs {
+        println!(
+            "   重建比对: ✅ 与 JSON 一致（{} 条消息）",
+            authoritative.messages.len()
+        );
+    } else {
+        println!(
+            "   重建比对: ⚠️ 不一致（JSON {} 条，镜像 {} 条）",
+            authoritative.messages.len(),
+            rebuilt.messages.len()
+        );
+        if authoritative.title != rebuilt.title {
+            println!(
+                "   标题: JSON={:?} 镜像={:?}",
+                authoritative.title, rebuilt.title
+            );
+        }
+        if authoritative.model != rebuilt.model {
+            println!(
+                "   模型: JSON={:?} 镜像={:?}",
+                authoritative.model, rebuilt.model
+            );
+        }
+    }
 }
 
 /// B 档（会话树）：单个节点摘要行
@@ -972,20 +1221,15 @@ async fn render_tree_subtree(
     };
     for (i, child) in children.iter().enumerate() {
         if !visited.insert(child.id.clone()) {
-            println!(
-                "{}└─ {} [环保护截断]",
-                indent,
-                child.id
-            );
+            println!("{}└─ {} [环保护截断]", indent, child.id);
             continue;
         }
-        let connector = if i == children.len() - 1 { "└─" } else { "├─" };
-        println!(
-            "{}{} {}",
-            indent,
-            connector,
-            tree_node_label(child)
-        );
+        let connector = if i == children.len() - 1 {
+            "└─"
+        } else {
+            "├─"
+        };
+        println!("{}{} {}", indent, connector, tree_node_label(child));
         // 递归渲染该节点的子分支
         Box::pin(async {
             render_tree_subtree(store, &child.id, depth + 1, max_depth, visited).await;

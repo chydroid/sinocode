@@ -600,6 +600,15 @@ pub trait ModelProvider: Send + Sync {
         self.config().supports_extended_thinking
     }
 
+    /// 请求构造器是否会写出 `reasoning_effort`（OpenAI Chat Completions 协议参数）。
+    ///
+    /// 默认 false：Anthropic 用 `thinking.budget_tokens`，Gemini/Bedrock/Wenxin
+    /// 各有自己的协议。只有 OpenAI 系请求体构造器返回 true；上层据此决定是否
+    /// 读取会话推理强度，避免把参数发给不认识它的端点导致 400。
+    fn supports_reasoning_effort(&self) -> bool {
+        false
+    }
+
     /// 获取上下文窗口大小
     fn context_window(&self) -> usize {
         self.config().max_context_window

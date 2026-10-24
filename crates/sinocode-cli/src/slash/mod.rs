@@ -48,6 +48,46 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
     }
 
     match command {
+        "/trust" => {
+            let root = session.project_dir.clone();
+            match args.trim().to_lowercase().as_str() {
+                "" | "status" => {
+                    let status = sinocode_core::workspace_trust_status(&root);
+                    println!("🔐 工作区: {}", root.display());
+                    println!("   信任状态: {}", status);
+                    match status {
+                        sinocode_core::TrustStatus::Trusted => {
+                            println!("   项目内 hooks / 扩展 / MCP / config.toml 已加载")
+                        }
+                        _ => {
+                            println!("   未信任：仅加载全局资源；运行 /trust 信任，/trust off 撤销")
+                        }
+                    }
+                }
+                "off" | "untrust" => {
+                    if sinocode_core::untrust_workspace(&root) {
+                        match reload_plugin_runtime(session).await {
+                            Ok(()) => println!("✓ 已撤销信任，并卸载项目内资源"),
+                            Err(e) => println!("✓ 已撤销信任；插件运行时重载失败: {}", e),
+                        }
+                    } else {
+                        println!("✗ 信任记录写入失败");
+                    }
+                }
+                _ => {
+                    if sinocode_core::trust_workspace(&root, Some("CLI /trust 命令")) {
+                        match reload_plugin_runtime(session).await {
+                            Ok(()) => println!(
+                                "✓ 已信任工作区并重新加载项目资源；项目 config.toml 将在下次启动生效"
+                            ),
+                            Err(e) => println!("✓ 已信任工作区；插件运行时重载失败: {}", e),
+                        }
+                    } else {
+                        println!("✗ 信任记录写入失败");
+                    }
+                }
+            }
+        }
         "/plugin" => {
             handle_plugin_slash(args, session).await;
         }
@@ -142,6 +182,7 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 println!("  /memory [show|open|path]  记忆文件管理");
                 println!("  /hooks [list|event <EventName>]  Hooks 配置查看");
                 println!("  /mcp [list|add|remove]  MCP 服务器管理");
+                println!("  /trust [status|off]    工作区信任状态 / 信任 / 撤销信任");
                 println!();
                 println!("  内置斜杠命令（来自 slash_commands.rs，与 GUI 自动补全一致）:");
                 for (cmd, desc) in sinocode_core::slash_commands::list_commands() {
@@ -1109,18 +1150,12 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 let completion_tokens = session.total_completion_tokens;
                 let total_tokens = prompt_tokens + completion_tokens;
 
-                // 简单的成本估算（基于常见模型定价）
-                let (input_rate, output_rate) = match session.current_model.to_lowercase().as_str()
-                {
-                    m if m.contains("gpt-4o") => (2.5, 10.0), // $/M tokens
-                    m if m.contains("gpt-4") => (30.0, 60.0),
-                    m if m.contains("claude-sonnet") => (3.0, 15.0),
-                    m if m.contains("claude-opus") => (15.0, 75.0),
-                    m if m.contains("claude-haiku") => (0.25, 1.25),
-                    m if m.contains("deepseek") => (0.14, 0.28),
-                    m if m.contains("qwen") => (0.5, 1.5),
-                    _ => (3.0, 15.0), // 默认按 Sonnet 价格
-                };
+                // 成本估算走统一模型目录（未登记模型回退 Sonnet 价格）
+                let (input_rate, output_rate) =
+                    sinocode_models::model_catalog::lookup(&session.current_model)
+                        .and_then(|meta| meta.pricing)
+                        .map(|cost| (cost.input_usd_per_mtok, cost.output_usd_per_mtok))
+                        .unwrap_or((3.0, 15.0));
 
                 let input_cost = (prompt_tokens as f64 / 1_000_000.0) * input_rate;
                 let output_cost = (completion_tokens as f64 / 1_000_000.0) * output_rate;

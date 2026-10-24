@@ -3,6 +3,7 @@ import Layout from "./components/Layout";
 import { ToastContainer, toast } from "./components/Toast";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { NotificationToast } from "./components/NotificationToast";
+import { WorkspaceTrustGate } from "./components/WorkspaceTrustGate";
 import { useConfigReload } from "./hooks/useConfigReload";
 import { useRepoMapInvalidation } from "./hooks/useRepoMapInvalidation";
 import { ensureNotificationPermission } from "./services/notification";
@@ -74,6 +75,7 @@ export default function App() {
   return (
     <ErrorBoundary>
       <Layout />
+      <WorkspaceTrustGate />
       <ToastContainer />
       <NotificationToast />
     </ErrorBoundary>

@@ -829,6 +829,7 @@ mod tests {
                     tool_call_id: None,
                     name: None,
                     reasoning_content: None,
+                    thinking_signature: None,
                         timestamp_secs: None,
                 },
                 ChatMessage {
@@ -841,6 +842,7 @@ mod tests {
                     tool_call_id: None,
                     name: None,
                     reasoning_content: None,
+                    thinking_signature: None,
                         timestamp_secs: None,
                 },
             ],

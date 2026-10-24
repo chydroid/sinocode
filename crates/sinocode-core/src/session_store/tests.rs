@@ -932,9 +932,9 @@ fn test_import_jsonl_restores_fields() {
 fn test_import_jsonl_without_meta_line() {
     let data = build_jsonl_test_data();
     let full = SessionStore::export_jsonl(&data).unwrap();
-    let no_meta = full.lines().filter(|l| {
-        !l.trim_start().starts_with(r#"{"typ":"meta""#)
-    });
+    let no_meta = full
+        .lines()
+        .filter(|l| !l.trim_start().starts_with(r#"{"typ":"meta""#));
     let text: String = no_meta.collect::<Vec<_>>().join("\n");
 
     let imported = SessionStore::import_jsonl(&text).unwrap();
@@ -985,6 +985,7 @@ fn test_import_jsonl_foreign_handwritten() {
     assert_eq!(imported.title.as_deref(), Some("外部导入"));
     assert_eq!(imported.messages.len(), 2);
     // 再导出幂等
-    let roundtrip = SessionStore::import_jsonl(&SessionStore::export_jsonl(&imported).unwrap()).unwrap();
+    let roundtrip =
+        SessionStore::import_jsonl(&SessionStore::export_jsonl(&imported).unwrap()).unwrap();
     assert_eq!(roundtrip.messages.len(), 2);
 }

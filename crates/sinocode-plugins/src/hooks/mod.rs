@@ -510,26 +510,35 @@ impl HookManager {
     }
 
     /// 解析事件名称
+    ///
+    /// 表驱动而非逐变体 match：事件名集中在一张表里，新增 `HookEvent` 时只需要加一行，
+    /// 不会再出现「枚举里有、解析里没有」的静默失配（`PrepareNextTurn` 曾就是这样）。
+    /// 别名用于生态脚本迁移：Claude Code 的 `SessionEnd` 对应本项目的 `SessionStop`。
     fn parse_event_name(name: &str) -> Option<HookEvent> {
-        match name {
-            "PreToolUse" => Some(HookEvent::PreToolUse),
-            "PostToolUse" => Some(HookEvent::PostToolUse),
-            "PostToolUseFailure" => Some(HookEvent::PostToolUseFailure),
-            "UserPromptSubmit" => Some(HookEvent::UserPromptSubmit),
-            "PrepareRequest" => Some(HookEvent::PrepareRequest),
-            "FinishTurn" => Some(HookEvent::FinishTurn),
-            "Stop" => Some(HookEvent::Stop),
-            "SessionStart" => Some(HookEvent::SessionStart),
-            "SessionStop" => Some(HookEvent::SessionStop),
-            "Notification" => Some(HookEvent::Notification),
-            "SubagentStart" => Some(HookEvent::SubagentStart),
-            "SubagentStop" => Some(HookEvent::SubagentStop),
-            "TaskCompleted" => Some(HookEvent::TaskCompleted),
-            "PreCompact" => Some(HookEvent::PreCompact),
-            "PreCheckpoint" => Some(HookEvent::PreCheckpoint),
-            "PostRewind" => Some(HookEvent::PostRewind),
-            _ => None,
-        }
+        const NAMES: &[(&str, HookEvent)] = &[
+            ("PreToolUse", HookEvent::PreToolUse),
+            ("PostToolUse", HookEvent::PostToolUse),
+            ("PostToolUseFailure", HookEvent::PostToolUseFailure),
+            ("UserPromptSubmit", HookEvent::UserPromptSubmit),
+            ("PrepareRequest", HookEvent::PrepareRequest),
+            ("PrepareNextTurn", HookEvent::PrepareNextTurn),
+            ("FinishTurn", HookEvent::FinishTurn),
+            ("Stop", HookEvent::Stop),
+            ("SessionStart", HookEvent::SessionStart),
+            ("SessionStop", HookEvent::SessionStop),
+            ("SessionEnd", HookEvent::SessionStop),
+            ("Notification", HookEvent::Notification),
+            ("SubagentStart", HookEvent::SubagentStart),
+            ("SubagentStop", HookEvent::SubagentStop),
+            ("TaskCompleted", HookEvent::TaskCompleted),
+            ("PreCompact", HookEvent::PreCompact),
+            ("PreCheckpoint", HookEvent::PreCheckpoint),
+            ("PostRewind", HookEvent::PostRewind),
+        ];
+        NAMES
+            .iter()
+            .find(|(event_name, _)| *event_name == name)
+            .map(|(_, event)| event.clone())
     }
 
     /// 解析单个 Hook 配置
@@ -753,15 +762,12 @@ impl HookManager {
 
     /// 检查是否应该继续（所有 Hook 都允许）
     pub fn should_proceed(&self, results: &[HookResult]) -> bool {
-        results.iter().all(|r| r.proceed)
+        results_should_proceed(results)
     }
 
     /// 获取拒绝原因
     pub fn denial_reason<'a>(&self, results: &'a [HookResult]) -> Option<&'a str> {
-        results
-            .iter()
-            .find(|r| !r.proceed)
-            .and_then(|r| r.reason.as_deref())
+        results_denial_reason(results)
     }
 
     /// 列出所有 Hook
@@ -1594,19 +1600,52 @@ fn hook_passes_if_condition(condition: &str, context: &HookContext) -> bool {
 // Command Hook stdout 载荷解析（P0-1 扩展协议）
 // =============================================================================
 
+/// 一批 Hook 结果是否放行
+///
+/// 拒绝只在 `parse_command_hook_payload` 里解释一次（stdout 文本形态与 JSON 载荷
+/// 都折算成 `proceed`），因此这里只需看 `proceed`。曾有五处各自再判一遍
+/// （本模块 / `PluginRuntime::should_proceed` / server 的 chat handler /
+/// core 的 `step_prompt` 与 `hooks_sandbox::check_pre_tool_use`），
+/// 同一份输出可能一处判放行、另一处判拒绝。
+pub fn results_should_proceed(results: &[HookResult]) -> bool {
+    results.iter().all(|r| r.proceed)
+}
+
+/// 第一个拒绝的 Hook 给出的原因
+pub fn results_denial_reason(results: &[HookResult]) -> Option<&str> {
+    results
+        .iter()
+        .find(|r| !r.proceed)
+        .and_then(|r| r.reason.as_deref())
+}
+
+/// 纯文本 stdout 的拒绝形态（历史协议）
+///
+/// 整行 `deny`，或任一变体以 `deny` 开头（`deny: 预算不足`、`DENY`）。
+/// 判定只在这里做一次：`parse_command_hook_payload` 据此折算 `proceed`，
+/// 兼容层与调用方复用同一谓词，避免出现第二套「文本看起来像拒绝」的规则。
+pub fn stdout_text_denies(text: &str) -> bool {
+    let lowered = text.trim().to_lowercase();
+    lowered == "deny" || lowered.split_whitespace().any(|w| w.starts_with("deny"))
+}
+
 /// 解析 Command Hook 的 stdout，生成 [`HookResult`]
 ///
-/// 兼容两种载荷形态：
+/// 兼容三种载荷形态：
 ///
-/// 1. **纯文本（历史协议，默认行为不变）**：trim 后精确等于 `deny`（忽略大小写）
-///    即拒绝；其余文本仅记录到 `output`，不产生任何注入/改写。
-/// 2. **JSON 对象（P0-1 PrepareRequest 扩展协议）**：
+/// 1. **纯文本（历史协议，默认行为不变）**：[`stdout_text_denies`] 命中即拒绝；
+///    其余文本仅记录到 `output`，不产生任何注入/改写。
+/// 2. **生态 JSON 协议（Claude Code / Pi）**：
+///    `{"decision":"allow|approve|modify|deny","reason":"...","updatedInput":{...}}`
+///    —— `deny` 拒绝并带 `reason`；`modify` 及其他取值放行，`updatedInput` 作为
+///    本轮请求改写交由调用方按白名单应用。
+/// 3. **自有 JSON 协议（P0-1 PrepareRequest 扩展）**：
 ///    - `{"deny": "原因"}` / `{"deny": true}` / `{"proceed": false, "reason": "..."}`
 ///      → 拒绝本轮请求；
 ///    - `{"additional_context": "..."}`（别名 `context`）→ 本轮附加动态上下文，
 ///      仅注入本轮请求，不写入会话历史；
-///    - `{"modified_request": {...}}`（别名 `modified_input` / `updated_request`）
-///      → 本轮请求参数改写（由调用方按白名单应用）。
+///    - `{"modified_request": {...}}`（别名 `modified_input` / `updated_request` /
+///      `updatedInput`）→ 本轮请求参数改写（由调用方按白名单应用）。
 ///
 /// JSON 解析失败（例如 `{` 开头的普通文本）时回退到纯文本协议，绝不因钩子
 /// 输出格式问题阻断主流程。
@@ -1622,23 +1661,31 @@ pub(crate) fn parse_command_hook_payload(
             serde_json::from_str::<serde_json::Value>(trimmed)
         {
             // ── 拒绝判定 ──
+            // decision 优先：生态脚本只写 decision，不会同时给 deny。
             // deny: true / "<原因>" → 拒绝；deny: false → 显式放行；
-            // 无 deny 键时看 proceed: false。
+            // 无 decision 也无 deny 键时看 proceed: false。
             let mut denied = false;
             let mut reason: Option<String> = None;
-            match map.get("deny") {
-                Some(serde_json::Value::Bool(true)) => denied = true,
-                Some(serde_json::Value::Bool(false)) => {}
-                Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
-                    denied = true;
-                    reason = Some(s.trim().to_string());
-                }
-                Some(_) => denied = true,
-                None => {
-                    if matches!(map.get("proceed"), Some(serde_json::Value::Bool(false))) {
+            match map
+                .get("decision")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_lowercase())
+            {
+                Some(decision) => denied = matches!(decision.as_str(), "deny" | "block" | "reject"),
+                None => match map.get("deny") {
+                    Some(serde_json::Value::Bool(true)) => denied = true,
+                    Some(serde_json::Value::Bool(false)) => {}
+                    Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
                         denied = true;
+                        reason = Some(s.trim().to_string());
                     }
-                }
+                    Some(_) => denied = true,
+                    None => {
+                        if matches!(map.get("proceed"), Some(serde_json::Value::Bool(false))) {
+                            denied = true;
+                        }
+                    }
+                },
             }
             if denied {
                 let reason = reason
@@ -1668,12 +1715,18 @@ pub(crate) fn parse_command_hook_payload(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
 
-            // ── 本轮请求改写（modified_request / modified_input / updated_request）──
-            let modified_input = ["modified_request", "modified_input", "updated_request"]
-                .iter()
-                .find_map(|k| map.get(*k))
-                .filter(|v| v.is_object())
-                .cloned();
+            // ── 本轮请求改写（含生态形态的 updatedInput）──
+            let modified_input = [
+                "modified_request",
+                "modified_input",
+                "updated_request",
+                "updatedInput",
+                "updated_input",
+            ]
+            .iter()
+            .find_map(|k| map.get(*k))
+            .filter(|v| v.is_object())
+            .cloned();
 
             return HookResult {
                 hook_name,
@@ -1693,7 +1746,7 @@ pub(crate) fn parse_command_hook_payload(
     }
 
     // ── 纯文本历史协议 ──
-    let proceed = !trimmed.eq_ignore_ascii_case("deny");
+    let proceed = !stdout_text_denies(trimmed);
     let reason = if proceed {
         None
     } else {

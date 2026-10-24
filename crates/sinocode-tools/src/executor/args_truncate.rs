@@ -530,6 +530,36 @@ pub fn truncate_output_smart(content: &str, max_bytes: usize) -> String {
     )
 }
 
+/// 关键行关键词（大小写不敏感匹配）
+///
+/// 单一判定来源：`truncate_with_error_priority`（截断时优先保留）与
+/// `OutputSpool`（输出滚出内存窗口时把命中行留下）共用它。此前关键词只活在
+/// 截断函数内部，落盘窗口无法复用，长输出滚掉的中间行就再也享受不到「错误行优先」。
+pub(super) const ERROR_KEYWORDS: &[&str] = &[
+    "error",
+    "failed",
+    "failure",
+    "panic",
+    "exception",
+    "traceback",
+    "warning",
+    "fatal",
+    "undefined",
+    "cannot find",
+    "not found",
+    "denied",
+    "refused",
+    "timeout",
+    "overflow",
+    "segfault",
+];
+
+/// 单行是否为「关键行」（含错误/警告/堆栈跟踪线索）
+pub(super) fn line_is_error_bearing(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    ERROR_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
 /// 错误行优先截断
 ///
 /// 识别关键行（错误/警告/堆栈跟踪），保留关键行 + 上下文窗口。
@@ -540,34 +570,11 @@ pub(super) fn truncate_with_error_priority(content: &str, max_chars: usize) -> O
         return None;
     }
 
-    // 关键行关键词（大小写不敏感匹配）
-    const ERROR_KEYWORDS: &[&str] = &[
-        "error",
-        "failed",
-        "failure",
-        "panic",
-        "exception",
-        "traceback",
-        "warning",
-        "fatal",
-        "undefined",
-        "cannot find",
-        "not found",
-        "denied",
-        "refused",
-        "timeout",
-        "overflow",
-        "segfault",
-    ];
-
     // 找到所有关键行的索引
     let key_line_indices: Vec<usize> = lines
         .iter()
         .enumerate()
-        .filter(|(_, line)| {
-            let lower = line.to_lowercase();
-            ERROR_KEYWORDS.iter().any(|kw| lower.contains(kw))
-        })
+        .filter(|(_, line)| line_is_error_bearing(line))
         .map(|(i, _)| i)
         .collect();
 

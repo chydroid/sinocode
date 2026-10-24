@@ -6,9 +6,9 @@
 // =============================================================================
 
 use crate::case::{EvalCase, Expectations, FileExpectation};
-use crate::metrics::{CaseOutcome, CheckResult, EvalReport};
+use crate::metrics::{CaseOutcome, CheckResult, EvalMetrics, EvalReport};
 use crate::scripted_provider::ScriptedProvider;
-use crate::transcript::TranscriptRecorder;
+use crate::transcript::{Transcript, TranscriptRecorder};
 use sinocode_core::agent::{AgentLoop, AgentLoopConfig};
 use sinocode_models::provider::ModelProvider;
 use sinocode_tools::executor::ToolExecutor;
@@ -130,12 +130,54 @@ pub async fn run_case(case: &EvalCase) -> anyhow::Result<CaseOutcome> {
 }
 
 /// 运行整个任务集并汇总报告
-pub async fn run_suite(cases: &[EvalCase]) -> anyhow::Result<EvalReport> {
+///
+/// 单个用例的错误或 panic 不会中止整轮评估：每个用例在独立任务中运行，
+/// 失败被收敛为该用例的一条 `harness_error` 断言，其余用例照常执行。
+pub async fn run_suite(cases: &[EvalCase]) -> EvalReport {
     let mut outcomes = Vec::with_capacity(cases.len());
     for case in cases {
-        outcomes.push(run_case(case).await?);
+        outcomes.push(run_case_isolated(case).await);
     }
-    Ok(EvalReport::from_outcomes(outcomes))
+    EvalReport::from_outcomes(outcomes)
+}
+
+/// 隔离运行单个用例：把运行器错误与 panic 转成失败结果而非向上传播
+pub async fn run_case_isolated(case: &EvalCase) -> CaseOutcome {
+    let owned = case.clone();
+    match tokio::spawn(async move { run_case(&owned).await }).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => isolation_failure(case, format!("运行器错误: {error:#}")),
+        Err(join_error) => {
+            let detail = if join_error.is_panic() {
+                format!("用例 panic: {}", panic_payload(join_error.into_panic()))
+            } else {
+                format!("用例任务异常结束: {join_error}")
+            };
+            isolation_failure(case, detail)
+        }
+    }
+}
+
+fn panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "未知 panic 信息".to_string()
+    }
+}
+
+fn isolation_failure(case: &EvalCase, message: String) -> CaseOutcome {
+    CaseOutcome {
+        case_id: case.id.clone(),
+        description: case.description.clone(),
+        success: false,
+        metrics: EvalMetrics::default(),
+        checks: vec![CheckResult::failed("harness_error", message.clone())],
+        error: Some(message),
+        transcript: Transcript { events: Vec::new() },
+    }
 }
 
 fn evaluate_expectations(

@@ -177,14 +177,19 @@ impl AgentLoop {
 
     /// P0-1：从钩子执行结果中提取拒绝原因（纯函数，不依赖 self）
     ///
-    /// 对齐 `check_pre_tool_use` 的拒绝判定逻辑，供 `prepare_request_decision` 复用。
+    /// 判定走 `sinocode_plugins::hooks` 的单一谓词，本函数只补默认文案：
+    /// 曾与 `check_pre_tool_use`、`step_prompt` 各自内联同一批处理扫描。
     pub(super) fn hook_denial_reason(
         results: &[sinocode_plugins::hooks::HookResult],
     ) -> Option<String> {
-        results
-            .iter()
-            .find(|r| !r.proceed)
-            .and_then(|r| r.reason.clone().or_else(|| Some("Hook 拒绝".to_string())))
+        if sinocode_plugins::hooks::results_should_proceed(results) {
+            return None;
+        }
+        Some(
+            sinocode_plugins::hooks::results_denial_reason(results)
+                .unwrap_or("Hook 拒绝")
+                .to_string(),
+        )
     }
 
     /// 工具结果全部落地后准备下一轮；请求级 PrepareRequest 后执行，优先级更高。
@@ -197,8 +202,11 @@ impl AgentLoop {
         let context = HookContext::new(HookEvent::PrepareNextTurn)
             .with_turn_iteration(self.state.iteration as u32)
             .with_session_id(self.session_id.clone().unwrap_or_else(|| "unknown".into()));
-        let results = manager.read().await
-            .execute_hooks(HookEvent::PrepareNextTurn, &context).await;
+        let results = manager
+            .read()
+            .await
+            .execute_hooks(HookEvent::PrepareNextTurn, &context)
+            .await;
         if let Some(reason) = Self::hook_denial_reason(&results) {
             return Err(CoreError::HookGateDenied(reason));
         }
@@ -236,7 +244,11 @@ impl AgentLoop {
             };
             self.extended_thinking.enabled = effort != EffortLevel::None;
             self.extended_thinking.budget_tokens = if self.extended_thinking.enabled {
-                Some(sinocode_models::types::ExtendedThinkingConfig::default_budget_for_level(&effort))
+                Some(
+                    sinocode_models::types::ExtendedThinkingConfig::default_budget_for_level(
+                        &effort,
+                    ),
+                )
             } else {
                 None
             };
@@ -245,10 +257,14 @@ impl AgentLoop {
     }
 
     /// 执行 PreToolUse hooks，返回是否允许继续执行该工具
+    ///
+    /// 放行时若钩子带了 `updatedInput`（生态键）/ `modified_input`，就地改写
+    /// `args`——改写发生在配置保护与沙箱守卫**之前**，后续门禁读到的就是改写后
+    /// 的参数，钩子不能借改写绕过安全检查。
     pub(super) async fn check_pre_tool_use(
         &self,
         tool_name: &str,
-        args: &serde_json::Value,
+        args: &mut serde_json::Value,
     ) -> bool {
         if let Some(ref hook_manager) = self.state.hook_manager {
             let context = HookContext {
@@ -273,16 +289,36 @@ impl AgentLoop {
                 hm.execute_hooks(HookEvent::PreToolUse, &context).await
             };
             // 读锁已释放
-            if !results.iter().all(|r| r.proceed) {
-                let reason = results
-                    .iter()
-                    .find(|r| !r.proceed)
-                    .and_then(|r| r.reason.as_deref())
-                    .unwrap_or("Hook 拒绝");
+            if !sinocode_plugins::hooks::results_should_proceed(&results) {
+                let reason =
+                    sinocode_plugins::hooks::results_denial_reason(&results).unwrap_or("Hook 拒绝");
                 warn!("PreToolUse Hook 拒绝工具 '{}': {}", tool_name, reason);
                 return false;
             }
+            if Self::apply_pre_tool_use_rewrite(args, &results) {
+                info!("PreToolUse Hook 改写工具 '{}' 的入参后继续执行", tool_name);
+            }
         }
+        true
+    }
+
+    /// 把钩子给出的 `updatedInput` 应用到工具入参（整体替换），返回是否发生改写
+    ///
+    /// 只接受 JSON 对象：钩子给出字符串、数组或 `null` 一律忽略——工具入参必须是
+    /// 对象，塞进别的东西只会在执行器里报类型错，等于把钩子的格式问题变成任务失败。
+    /// 多个钩子都给了改写时取**第一个**，与 `prepare_request` 的 `modified_request`
+    /// 同一条规则，免得两处路径对「谁赢」各有理解。
+    pub(super) fn apply_pre_tool_use_rewrite(
+        args: &mut serde_json::Value,
+        results: &[sinocode_plugins::hooks::HookResult],
+    ) -> bool {
+        let Some(patch) = results
+            .iter()
+            .find_map(|r| r.modified_input.clone().filter(|v| v.is_object()))
+        else {
+            return false;
+        };
+        *args = patch;
         true
     }
 

@@ -9,10 +9,10 @@
 
 use crate::error::{ToolError, ToolResult};
 use crate::mcp::McpTool;
-use std::hash::{Hash, Hasher};
-use std::collections::hash_map::DefaultHasher;
 use crate::types::{CustomToolConfig, RiskLevel, Tool, ToolCategory, ToolUsageStat};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -674,7 +674,8 @@ impl ToolRegistry {
                 self.mark_late_arrival(&disambiguated);
                 tracing::warn!(
                     "MCP 工具 '{}' 重名，已加 hash 后缀 '{}' 注册",
-                    name, disambiguated
+                    name,
+                    disambiguated
                 );
                 activated.push(dedup);
             } else {
@@ -1203,8 +1204,22 @@ impl ToolRegistry {
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string", "description": "文件绝对路径（必填）"},
-                    "old_str": {"type": "string", "description": "旧内容（必填，逐字精确匹配含缩进空白换行，须在文件内唯一）"},
-                    "new_str": {"type": "string", "description": "新内容（必填）。省略即调用失败；删除这段请显式传空字符串 \"\""},
+                    "edits": {
+                        "type": "array",
+                        "description": "批量编辑（与 old_str/new_str 二选一）：每条都基于原文件匹配，须唯一且互不重叠，全部校验通过后一次性原子写入。同一文件多处不相邻改动优先用本参数",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_str": {"type": "string", "description": "旧内容（逐字精确，含缩进空白换行，须在文件内唯一）"},
+                                "new_str": {"type": "string", "description": "新内容；删除该片段请显式传空字符串 \"\""},
+                                "start_line": {"type": "integer", "description": "1-based 行号，多匹配时缩小范围"},
+                                "replace_all": {"type": "boolean", "description": "替换所有匹配（默认 false）"}
+                            },
+                            "required": ["old_str", "new_str"]
+                        }
+                    },
+                    "old_str": {"type": "string", "description": "单编辑的旧内容（与 edits 二选一，必填，逐字精确匹配含缩进空白换行，须在文件内唯一）"},
+                    "new_str": {"type": "string", "description": "单编辑的新内容（与 edits 二选一，必填）。省略即调用失败；删除这段请显式传空字符串 \"\""},
                     "start_line": {"type": "integer", "description": "1-based 行号，多匹配时缩小范围"},
                     "replace_all": {"type": "boolean", "description": "替换所有匹配（默认 false）"},
                     "then_run": {"type": "object", "description": "替换后立即执行的命令（可选）", "properties": {"command": {"type": "string", "description": "命令"}, "timeout_ms": {"type": "integer", "description": "超时毫秒"}}}
@@ -1220,10 +1235,13 @@ impl ToolRegistry {
             }))
             // v1.0.414 S5：对标 Pi edit 指南（精确/最小唯一/对原文件匹配）
             .with_usage_guidelines([
+                "同一文件有多处不相邻改动时，用一次 edit_file 传 edits[] 批量完成，不要发多次调用（每次调用都会产生一次读写与中间态）",
+                "edits[] 中每条 old_str 都对**原文件**匹配（不是在上一条改完的基础上），必须唯一且彼此不重叠；相邻或重叠的改动请合并成一条",
                 "old_str 必须与文件内容逐字一致（缩进、空白、换行都算），匹配失败先重新 read_file 核对，不要猜空白",
                 "old_str 在保证文件内唯一的前提下尽量短，只含要改的最小片段加少量上下文，禁止把大段未改区域包进来",
-                "一次只替换一处；同一片段有多处匹配时必须用 start_line 限定或 replace_all，不要依赖命中第一个；多个不相邻改动分多次调用，每次 old_str 都要独立唯一",
-                "file_path / old_str / new_str 三个参数一次给齐，缺任一个本次调用即失败；删除内容请显式传 new_str 为空串，不要用「省略 new_str」表达删除"
+                "单编辑用 old_str + new_str；批量编辑只填 edits[]，两种形态不要混用",
+                "实际匹配会依次尝试逐字精确、LF/CRLF 容忍、NFKC 模糊（全角/智能标点/行尾空白）、整行空白容忍；命中后用本结果里的 diff 与上下文确认",
+                "删除内容请显式传 new_str 为空串，不要用「省略 new_str」表达删除"
             ]),
         )?;
 

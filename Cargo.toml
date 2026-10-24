@@ -47,6 +47,7 @@ tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
+serde_ignored = "0.1"
 toml = "0.8"
 
 # v1.0.423：为 indexmap 1.x 显式打开 `std` feature。
@@ -117,6 +118,9 @@ dirs = "5"
 
 # ── Diff 计算 ──
 similar = { version = "2", features = ["text"] }
+
+# ── Unicode 归一化（edit_file 的 NFKC 模糊匹配层）──
+unicode-normalization = "0.1"
 
 # ── 哈希计算（Hashline 内容哈希编辑）──
 sha2 = "0.10"

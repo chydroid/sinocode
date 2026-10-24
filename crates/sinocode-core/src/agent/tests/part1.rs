@@ -1106,6 +1106,96 @@ async fn test_both_paths_cap_oversized_tool_output() {
     );
 }
 
+/// v1.0.505 回归：CLI 主循环（`process_tool_calls`）与 GUI 主循环
+/// （`finalize_tool_call`）的工具后处理必须产出同一份可观测状态。
+///
+/// 合并前两条路径各写一份「工具完成后要做的事」：CLI 缺断路器 / 失败方案 /
+/// 编辑后钩子 / 文件活动 / 软中断，GUI 缺冷却与写熔断挂接；同类问题只修
+/// 一侧的情况反复出现（见 `impl_finalize.rs` 模块注释）。本用例用**必然失败**
+/// 的工具调用驱动两条路径，逐项比对状态。
+///
+/// 不比对 `recent_tool_signatures`：循环检测签名由 GUI 分支在 finalize 内记录，
+/// CLI 侧的签名记录不在 `process_tool_calls` 内，属调度层差异而非后处理差异。
+#[tokio::test]
+async fn test_cli_and_gui_paths_share_tool_post_processing() {
+    let temp = tempfile::tempdir().unwrap();
+    let tc = read_file_call("call_equiv_0", "__sinocode_missing_for_equiv__.txt");
+    let args: serde_json::Value = serde_json::from_str(&tc.function.arguments).unwrap();
+
+    let make_agent = |session: String| {
+        let registry = Arc::new(ToolRegistry::default());
+        let ctx = ToolContext {
+            working_dir: temp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let executor = Arc::new(ToolExecutor::new(registry, ctx));
+        let provider = Arc::new(MockQueueProvider::new(vec![]));
+        let mut agent = AgentLoop::new(AgentLoopConfig::default(), provider, executor);
+        agent.set_session_id(session.clone());
+        crate::file_activity::clear_session(&session);
+        agent
+    };
+
+    // ── GUI 路径：执行一次拿到真实结果，再交给 finalize 做后处理 ──
+    let mut gui_agent = make_agent(format!("equiv_gui_{}", std::process::id()));
+    let result = gui_agent.executor.execute("read_file", &args).await;
+    gui_agent.finalize_tool_call(&tc, &args, result).await;
+    let gui_snap = Snapshot::capture(&gui_agent);
+
+    // ── CLI 路径：同一次调用交给 process_tool_calls（内含执行与后处理）──
+    let mut cli_agent = make_agent(format!("equiv_cli_{}", std::process::id()));
+    cli_agent
+        .process_tool_calls(std::slice::from_ref(&tc))
+        .await
+        .unwrap();
+    let cli_snap = Snapshot::capture(&cli_agent);
+
+    // 前提：确实走了失败后处理（否则「两侧相等」会退化为空集恒真）
+    assert_eq!(gui_snap.tool_results.len(), 1, "应恰好产出一条 tool_result");
+    assert!(
+        gui_snap.tool_results[0].contains("失败"),
+        "前提：读取不存在的文件应产出失败反馈，实际: {}",
+        gui_snap.tool_results[0]
+    );
+
+    assert_eq!(
+        gui_snap.tool_results, cli_snap.tool_results,
+        "CLI 与 GUI 写入的 tool_result 内容应完全一致"
+    );
+    assert_eq!(
+        gui_snap.consecutive_tool_failures, cli_snap.consecutive_tool_failures,
+        "E2 连续失败计数应一致"
+    );
+    assert_eq!(
+        gui_snap.consecutive_failed_key, cli_snap.consecutive_failed_key,
+        "防幻觉失速的失败目标键应一致"
+    );
+    assert_eq!(
+        gui_snap.consecutive_failed_count, cli_snap.consecutive_failed_count,
+        "防幻觉失速计数应一致"
+    );
+    assert_eq!(
+        gui_snap.failed_approaches, cli_snap.failed_approaches,
+        "失败方案记录应一致"
+    );
+    assert_eq!(
+        gui_snap.tool_token_stats, cli_snap.tool_token_stats,
+        "E3 工具 token 审计应一致"
+    );
+    assert_eq!(
+        gui_snap.circuit_breaker_state, cli_snap.circuit_breaker_state,
+        "断路器状态应一致"
+    );
+    assert_eq!(
+        gui_snap.touched_files, cli_snap.touched_files,
+        "G9 file_activity 记录应一致"
+    );
+    assert_eq!(
+        gui_snap.turn_result_fingerprints, cli_snap.turn_result_fingerprints,
+        "B2 结果指纹去重表应一致"
+    );
+}
+
 /// v1.0.463 回归：跨迭代「轮询去重」。
 ///
 /// 2026-10-15 会话实证：父代理在多个连续迭代里用相同参数轮询同一批次的
@@ -3111,7 +3201,9 @@ async fn test_goal_gate_blocks_pending_todos_on_plain_text() {
     agent.state.task_step_statuses = vec!["completed".to_string(), "pending".to_string()];
 
     let verdict = agent
-        .goal_gate_check("compat 与 hooks 模块的解析逻辑已经调整完毕，接下来还需要补充回归测试验证真实插件包。")
+        .goal_gate_check(
+            "compat 与 hooks 模块的解析逻辑已经调整完毕，接下来还需要补充回归测试验证真实插件包。",
+        )
         .await;
     match verdict {
         GoalGateVerdict::NeedsMoreWork(hint) => {
@@ -3143,10 +3235,7 @@ async fn test_goal_gate_reblocks_pending_todos_after_new_tool_work() {
         GoalGateVerdict::NeedsMoreWork(hint) => {
             assert!(hint.contains("todo"), "hint 应指出 todo 未清零: {}", hint);
         }
-        other => panic!(
-            "有新的工具工作且 todo 未清零时应再次拦截，得到 {:?}",
-            other
-        ),
+        other => panic!("有新的工具工作且 todo 未清零时应再次拦截，得到 {:?}", other),
     }
     assert_eq!(agent.strong_summary_gate_blocks, 2);
     assert_eq!(agent.strong_summary_gate_tool_count, 100);
@@ -3184,8 +3273,7 @@ fn test_looks_like_incomplete_ending() {
 
     // 正常完整收尾不拦截
     assert!(
-        AgentLoop::looks_like_incomplete_ending("本次修复已完成并通过全部测试。", true)
-            .is_none()
+        AgentLoop::looks_like_incomplete_ending("本次修复已完成并通过全部测试。", true).is_none()
     );
 }
 
@@ -3388,6 +3476,29 @@ fn test_request_needs_tools() {
     assert!(!AgentLoop::request_needs_tools("你好"));
     assert!(!AgentLoop::request_needs_tools("什么是 Rust？"));
     assert!(!AgentLoop::request_needs_tools("hello world"));
+}
+
+/// 原始请求应取权威 task_goal，而不是历史里注入的 few-shot 示例
+///
+/// few-shot 示例含「创建/运行测试」等动作词，若被当作原始请求，
+/// 纯问答任务会被 Goal Gate 误判为「需要工具」并反复续写。
+#[test]
+fn test_find_original_user_request_ignores_injected_fewshot() {
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    let goal = "用一句话解释一下幂等性是什么意思。";
+    agent.task_goal = goal.to_string();
+    agent.messages.push(ChatMessage::user(
+        "【以下为工具调用格式示例（few-shot）】示例：请创建文件并运行测试",
+    ));
+    agent.messages.push(ChatMessage::user(goal));
+
+    let request = agent.find_original_user_request().expect("应取到原始请求");
+    assert_eq!(request, goal);
+    assert!(
+        !AgentLoop::request_needs_tools(&request),
+        "纯问答请求不应被判为需要工具"
+    );
 }
 
 /// 测试 Goal Gate 反应计数器在新对话轮次重置
@@ -3857,7 +3968,9 @@ fn test_is_model_connectivity_error() {
     ));
     assert!(AgentLoop::is_model_connectivity_error("502 Bad Gateway"));
     assert!(AgentLoop::is_model_connectivity_error("request timed out"));
-    assert!(AgentLoop::is_model_connectivity_error("连接超时，请稍后重试"));
+    assert!(AgentLoop::is_model_connectivity_error(
+        "连接超时，请稍后重试"
+    ));
 
     assert!(!AgentLoop::is_model_connectivity_error(
         "缺少必需参数 tasks（数组）"

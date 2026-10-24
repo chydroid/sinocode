@@ -132,6 +132,9 @@ pub const PREPARED_DIGESTS_MAX_CHARS: usize = 16_000;
 /// 摘要输出 token 预算上限（= 8192）
 pub const SUMMARY_OUTPUT_MAX_TOKENS: u32 = 8_192;
 
+/// 压缩记录保留条数上限（只用于审计与恢复，超出从最旧丢弃）
+const MAX_COMPACTION_RECORDS: usize = 64;
+
 /// 压缩时原样保留的最近对话 token 预算占窗口比例
 ///
 /// 最近的对话原样保留
@@ -348,6 +351,16 @@ pub struct ContextManager {
     /// 压缩次数
     pub compaction_count: usize,
 
+    /// 压缩记录（每次压缩一条，随 `ContextSnapshot` 落盘供审计与恢复）
+    compaction_records: Vec<CompactionRecord>,
+
+    /// 最近一次压缩保留段的原始 `ChatMessage`（含 `tool_calls` / `tool_call_id`）。
+    ///
+    /// `PromptMessage` 不携带工具配对字段，若从 builder 反向重建保留段，
+    /// `assistant(tool_calls)` 与 `tool` 结果都会退化为普通文本。此处保存原始
+    /// 消息，供 [`ContextManager::compacted_messages`] 无损还原配对。
+    compacted_keep: Vec<ChatMessage>,
+
     /// 自动压缩阈值（0.0-1.0，默认 0.92）
     auto_compact_threshold: f64,
 
@@ -493,6 +506,31 @@ fn estimate_message_tokens_approx(m: &ChatMessage) -> usize {
 // 上下文快照（用于持久化）
 // =============================================================================
 
+/// 一条压缩记录（一等会话条目，随 `ContextSnapshot` 落盘）。
+///
+/// 对标 Pi 的 `CompactionEntry`（summary / firstKeptEntryId / tokensBefore），
+/// 但不引入条目树：SinoCode 的消息仍是数组，本记录用「保留段在压缩输入中的
+/// 起始下标」与摘要一起落盘，使压缩边界可审计、可追溯，而不是只留一条
+/// 无法定位压缩范围的 `system` 摘要消息。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactionRecord {
+    /// 本次压缩产出的摘要正文（不含信封与恢复指令）
+    pub summary: String,
+    /// 保留段在压缩输入（非 system 消息）中的起始下标；
+    /// 等价于 Pi 的 firstKeptEntryId 的可寻址锚点（按消息位置索引）
+    pub first_kept_index: usize,
+    /// 压缩前输入消息总数（含 system）
+    pub messages_before: usize,
+    /// 压缩后消息总数（含 system、摘要与保留段）
+    pub messages_after: usize,
+    /// 压缩前估算 token（无精确计量时用估算值）
+    pub tokens_before: Option<usize>,
+    /// 压缩方式："llm"（语义摘要）或 "rule"（确定性规则摘要）
+    pub mode: String,
+    /// 压缩完成时间戳（Unix 毫秒）
+    pub timestamp_ms: i64,
+}
+
 /// 上下文快照 - 保存 ContextManager 的关键状态，用于会话持久化和恢复
 ///
 /// 当软件关闭时，保存当前会话的上下文快照；当软件重新打开时，
@@ -506,6 +544,10 @@ pub struct ContextSnapshot {
     /// 压缩次数
     #[serde(default)]
     pub compaction_count: usize,
+
+    /// 压缩记录（一等条目：摘要 + 保留段起点 + 压缩前后水位）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compactions: Vec<CompactionRecord>,
 
     /// 分层摘要树：turn 层摘要列表
     #[serde(default)]
@@ -547,6 +589,7 @@ impl ContextSnapshot {
         Self {
             compacted_summary: manager.compacted_summary.clone(),
             compaction_count: manager.compaction_count,
+            compactions: manager.compaction_records.clone(),
             summary_hierarchy: manager.summary_hierarchy.clone(),
             session_summary: manager.session_summary.clone(),
             session_summary_threshold: manager.session_summary_threshold,
@@ -563,6 +606,7 @@ impl ContextSnapshot {
             manager.compacted_summary = Some(summary.clone());
         }
         manager.compaction_count = self.compaction_count;
+        manager.compaction_records = self.compactions.clone();
         manager.summary_hierarchy = self.summary_hierarchy.clone();
         if let Some(summary) = &self.session_summary {
             manager.session_summary = Some(summary.clone());
@@ -595,6 +639,8 @@ impl ContextManager {
             builder: PromptBuilder::new(budget, compaction_threshold),
             compacted_summary: None,
             compaction_count: 0,
+            compaction_records: Vec::new(),
+            compacted_keep: Vec::new(),
             auto_compact_threshold: 0.92,
             summary_hierarchy: Vec::new(),
             session_summary: None,
@@ -752,6 +798,19 @@ impl ContextManager {
     /// 获取压缩摘要
     pub fn compacted_summary(&self) -> Option<&str> {
         self.compacted_summary.as_deref()
+    }
+
+    /// 获取压缩记录（一等条目：摘要 + 保留段起点 + 压缩前后水位）
+    pub fn compaction_records(&self) -> &[CompactionRecord] {
+        &self.compaction_records
+    }
+
+    /// 追加一条压缩记录（保留最近 [`MAX_COMPACTION_RECORDS`] 条）
+    fn push_compaction_record(&mut self, record: CompactionRecord) {
+        self.compaction_records.push(record);
+        if self.compaction_records.len() > MAX_COMPACTION_RECORDS {
+            self.compaction_records.remove(0);
+        }
     }
 
     /// 获取 Session 层摘要
@@ -1008,6 +1067,90 @@ impl ContextManager {
         report
     }
 
+    /// 压缩保留段的工具配对规范化。
+    ///
+    /// 压缩保留段来自原始消息切片，`assistant(tool_calls)` 与其 tool 结果通常
+    /// 成对保留；但天花板裁剪可能丢掉其中一部分。这里只降级真正无法配对的部分：
+    /// - assistant 的全部 tool_call 都有对应 tool 结果 → 原样保留配对；
+    /// - 否则清空该 assistant 的 `tool_calls`，并把其后续 tool 结果降级为
+    ///   user 占位（保内容、去配对），与历史行为一致；
+    /// - 不紧跟任何 assistant(tool_calls) 的 tool 消息同样降级。
+    ///
+    /// 与 `downgrade_orphan_tool_heads` 的区别：后者只按「前一条是否 assistant
+    /// 且带 tool_calls」判断，不看 call_id 是否匹配；本方法按 id 精确配对，
+    /// 用于压缩收尾（此前该处直接降级**全部** tool 消息，白白丢失配对）。
+    fn normalize_compact_tail_pairing(recent: &mut [ChatMessage]) {
+        fn downgrade(msg: &mut ChatMessage, stub_prefix: &str) {
+            let content = msg.content.as_text();
+            let stub: String = content.chars().take(200).collect();
+            msg.role = "user".to_string();
+            msg.content = MessageContent::text(format!("{}{}", stub_prefix, stub));
+            msg.tool_call_id = None;
+            msg.tool_calls = None;
+        }
+
+        let mut idx = 0;
+        while idx < recent.len() {
+            let call_ids: Option<Vec<String>> = match recent[idx].role.as_str() {
+                "assistant"
+                    if recent[idx]
+                        .tool_calls
+                        .as_ref()
+                        .is_some_and(|c| !c.is_empty()) =>
+                {
+                    Some(
+                        recent[idx]
+                            .tool_calls
+                            .as_ref()
+                            .expect("已判定 Some")
+                            .iter()
+                            .map(|tc| tc.id.clone())
+                            .collect(),
+                    )
+                }
+                _ => None,
+            };
+
+            if let Some(call_ids) = call_ids {
+                let mut end = idx + 1;
+                while end < recent.len() && recent[end].role == "tool" {
+                    end += 1;
+                }
+                let fully_paired = end > idx + 1
+                    && call_ids.iter().all(|id| {
+                        recent[idx + 1..end]
+                            .iter()
+                            .any(|m| m.tool_call_id.as_deref() == Some(id.as_str()))
+                    });
+                if !fully_paired {
+                    recent[idx].tool_calls = None;
+                    for m in &mut recent[idx + 1..end] {
+                        downgrade(m, "[早期工具结果（配对消息已裁剪，仅保留片段）] ");
+                    }
+                } else {
+                    // 配对完整时仍可能出现「多出来的」工具结果（call_id 不属于
+                    // 本轮 assistant）：它们同样会触发 API 400，按孤立处理。
+                    for m in &mut recent[idx + 1..end] {
+                        let matched = m
+                            .tool_call_id
+                            .as_deref()
+                            .is_some_and(|id| call_ids.iter().any(|c| c == id));
+                        if !matched {
+                            downgrade(m, "[孤立工具结果] ");
+                        }
+                    }
+                }
+                idx = end;
+                continue;
+            }
+
+            if recent[idx].role == "tool" {
+                downgrade(&mut recent[idx], "[孤立工具结果] ");
+            }
+            idx += 1;
+        }
+    }
+
     /// 全序列扫描并降级所有孤立 tool 消息（前一条不是 assistant(tool_calls)
     /// 的 tool 一律降级为 user 占位）。
     ///
@@ -1189,6 +1332,19 @@ impl ContextManager {
         };
         let sid = self.session_id.clone().unwrap_or_default();
         record_compaction_event_global(&sid, event);
+
+        // 压缩条目化：保留段的原始 ChatMessage（配对完整）与一条压缩记录
+        // 一同留存，供 compacted_messages() 无损还原与快照审计。
+        self.compacted_keep = recent.to_vec();
+        self.push_compaction_record(CompactionRecord {
+            summary,
+            first_kept_index: split_point,
+            messages_before: messages.len(),
+            messages_after: result.len(),
+            tokens_before: Some(Self::estimate_messages_tokens(messages)),
+            mode: "rule".to_string(),
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+        });
 
         result
     }
@@ -2972,12 +3128,24 @@ impl ContextManager {
 
     /// 获取压缩后的消息列表（从 builder 中获取）
     ///
-    /// 注意：PromptMessage 不包含 tool_calls/tool_call_id 字段，因此转换后的
-    /// ChatMessage 会丢失工具调用配对信息。为避免产生孤立的 tool 消息
-    /// （导致 API 400 "Message has tool role, but there was no previous
-    /// assistant message with a tool call"），将 role="tool" 的消息转换为
-    /// role="user" 消息并加 "[工具结果]" 前缀，保留内容的同时避免配对错误。
+    /// 保留段优先使用压缩时留存的原始 `ChatMessage`（[`Self::compacted_keep`]）：
+    /// `PromptMessage` 不存 `tool_calls` / `tool_call_id`，从 builder 反向重建会把
+    /// `assistant(tool_calls)` 与 tool 结果降级为普通文本，模型因此失去「某个
+    /// 工具调用的结果」这层关系（Pi 用「cut 点不切工具对 + 保留原始条目」避免）。
+    /// 只有没有留存原始消息时（旧状态 / 会话恢复后）才退回 builder 重建，
+    /// 并保持历史行为：孤立 tool 消息降级为带 `[工具结果]` 前缀的 user 消息。
     pub fn compacted_messages(&self) -> Vec<ChatMessage> {
+        if !self.compacted_keep.is_empty() {
+            let mut out: Vec<ChatMessage> = self
+                .builder
+                .messages
+                .iter()
+                .filter(|pm| pm.role == "system")
+                .map(Self::prompt_message_to_chat)
+                .collect();
+            out.extend(self.compacted_keep.iter().cloned());
+            return out;
+        }
         self.builder
             .messages
             .iter()
@@ -2990,21 +3158,28 @@ impl ContextManager {
                         tool_call_id: None,
                         name: None,
                         reasoning_content: None,
+                        thinking_signature: None,
                         timestamp_secs: None,
                     }
                 } else {
-                    ChatMessage {
-                        role: pm.role.clone(),
-                        content: MessageContent::text(pm.content.clone()),
-                        tool_calls: None,
-                        tool_call_id: None,
-                        name: None,
-                        reasoning_content: None,
-                        timestamp_secs: None,
-                    }
+                    Self::prompt_message_to_chat(pm)
                 }
             })
             .collect()
+    }
+
+    /// PromptMessage → ChatMessage（文本消息，无工具字段）
+    fn prompt_message_to_chat(pm: &PromptMessage) -> ChatMessage {
+        ChatMessage {
+            role: pm.role.clone(),
+            content: MessageContent::text(pm.content.clone()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+            thinking_signature: None,
+            timestamp_secs: None,
+        }
     }
 
     /// 重置上下文管理器
@@ -3012,6 +3187,8 @@ impl ContextManager {
         self.builder.reset();
         self.compacted_summary = None;
         self.compaction_count = 0;
+        self.compaction_records.clear();
+        self.compacted_keep.clear();
         self.summary_hierarchy.clear();
         self.session_summary = None;
     }
@@ -3028,6 +3205,8 @@ impl ContextManager {
     pub fn clear_compaction_state(&mut self) {
         self.compacted_summary = None;
         self.compaction_count = 0;
+        self.compaction_records.clear();
+        self.compacted_keep.clear();
         self.summary_hierarchy.clear();
         self.session_summary = None;
     }
@@ -3235,6 +3414,7 @@ impl ContextManager {
             stream: None,
             stop: None,
             extended_thinking: None,
+            reasoning_effort: None,
             cancel_token: None,
         };
 
@@ -3818,16 +3998,11 @@ OUTPUT BUDGET (hard requirement):
             }
         }
 
-        // 将 recent 中孤立的 ToolResult 降级为 user 消息（避免 API 400）
-        for msg in recent.iter_mut() {
-            if msg.role == "tool" {
-                let content = msg.content.as_text();
-                msg.role = "user".to_string();
-                msg.content = MessageContent::text(format!("[工具结果] {}", content));
-                msg.tool_call_id = None;
-                msg.tool_calls = None;
-            }
-        }
+        // 工具配对规范化：保留 assistant(tool_calls) 与 tool 结果的配对
+        // （call_id 精确匹配）；只有无法配对的才降级为 user 占位。
+        // 旧实现在此无条件把保留段的**全部** tool 消息降级为 user，模型因此
+        // 失去"这是某次工具调用的结果"这层信息，多轮工具场景下容易重复调用。
+        Self::normalize_compact_tail_pairing(&mut recent);
 
         // 保留段有界化（R39-FIX：防连续压缩循环；v1.0.394：临界状态改为有界豁免）
         const MAX_RECENT_MSG_CHARS: usize = 2_000;
@@ -3843,7 +4018,8 @@ OUTPUT BUDGET (hard requirement):
             // 改为有界豁免：状态消息给 4 倍常规上限，既保结构又封顶。
             let limit = match (
                 is_critical_state,
-                content.starts_with("[工具结果]") && recent_full_tools.contains(&idx),
+                (msg.role == "tool" || content.starts_with("[工具结果]"))
+                    && recent_full_tools.contains(&idx),
             ) {
                 (true, _) => CRITICAL_STATE_MSG_CHARS,
                 (false, true) => MAX_RECENT_TOOL_CHARS,
@@ -3934,6 +4110,21 @@ OUTPUT BUDGET (hard requirement):
                 priority: 8,
             });
         }
+
+        // 压缩条目化：留存保留段原始消息（配对完整）与一条压缩记录。
+        // 保留段是 `compacted_messages()` 的无损来源；记录随 ContextSnapshot
+        // 落盘，使「摘要压缩了哪些消息」成为可审计的一等条目。
+        self.compacted_keep = recent.clone();
+        let messages_after = self.builder.messages.len();
+        self.push_compaction_record(CompactionRecord {
+            summary: summary.clone(),
+            first_kept_index: aligned_idx,
+            messages_before: messages.len(),
+            messages_after,
+            tokens_before: Some(Self::estimate_messages_tokens(messages)),
+            mode: "llm".to_string(),
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+        });
 
         self.compaction_count += 1;
         self.compacted_summary = Some(summary.clone());

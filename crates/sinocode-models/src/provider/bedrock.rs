@@ -686,6 +686,7 @@ impl BedrockSseStream {
                             finish_reason: None,
                         }],
                         usage: None,
+                        thinking_signature: None,
                     }))
                 } else {
                     None
@@ -711,6 +712,7 @@ impl BedrockSseStream {
                             finish_reason: None,
                         }],
                         usage: None,
+                        thinking_signature: None,
                     }))
                 }
                 // 工具调用参数增量
@@ -734,6 +736,7 @@ impl BedrockSseStream {
                             finish_reason: None,
                         }],
                         usage: None,
+                        thinking_signature: None,
                     }))
                 } else {
                     None
@@ -760,6 +763,7 @@ impl BedrockSseStream {
                         finish_reason: Some(stop_reason),
                     }],
                     usage: None,
+                    thinking_signature: None,
                 }))
             }
             "metadata" => {
@@ -794,6 +798,7 @@ impl BedrockSseStream {
                         cache_read_input_tokens: cache_read,
                         cache_creation_input_tokens: cache_creation,
                     }),
+                    thinking_signature: None,
                 }))
             }
             "error" => {

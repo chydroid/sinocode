@@ -16,7 +16,7 @@ pub mod transcript;
 
 pub use case::{EvalCase, Expectations, FileExpectation, ScriptedToolCall, ScriptedTurn};
 pub use metrics::{CaseOutcome, CheckResult, EvalMetrics, EvalReport};
-pub use runner::{run_case, run_suite};
+pub use runner::{run_case, run_case_isolated, run_suite};
 pub use scripted_provider::ScriptedProvider;
 pub use tasks::offline_suite;
 pub use transcript::{Transcript, TranscriptEvent, TranscriptEventKind, TranscriptRecorder};

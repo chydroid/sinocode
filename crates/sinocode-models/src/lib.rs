@@ -19,6 +19,7 @@ pub mod effort;
 pub mod embedding;
 pub mod error;
 pub mod failover;
+pub mod model_catalog;
 pub mod network_retry;
 pub mod overflow_detect;
 pub mod pricing;
@@ -35,14 +36,22 @@ pub mod structured_output;
 pub mod types;
 
 // 重新导出核心类型
-pub use auth::{AuthTokenStore, OAuthToken};
+pub use auth::{AuthError, AuthTokenStore, OAuthRefreshConfig, OAuthToken, OAuthTokenManager};
 pub use error::ModelError;
 pub use failover::{
     classify_failover_error_message, error_looks_like_credential_failure,
     error_looks_like_quota_exhaustion, estimate_tokens_from_chars,
     should_mark_provider_unavailable, FailoverDecision, ProviderFailoverPrompt,
 };
-pub use pricing::{estimate_cost, lookup as lookup_pricing, models_dev_provider_id, ModelCost};
+pub use model_catalog::{
+    context_window as model_context_window, lookup as lookup_model,
+    max_output_tokens as model_max_output_tokens, supports_reasoning as model_supports_reasoning,
+    ModelMeta,
+};
+pub use pricing::{
+    estimate_cost, lookup as lookup_pricing, models_dev_provider_id,
+    resolve_cost as resolve_pricing, ModelCost,
+};
 pub use provider::{
     create_provider, detect_ollama_capabilities, fresh_transport_client, shared_http_client,
     AnthropicProvider, BedrockProvider, DeepSeekProvider, GeminiProvider, GroqProvider,

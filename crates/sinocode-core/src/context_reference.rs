@@ -504,7 +504,9 @@ async fn expand_url(reference: &ContextReference) -> ExpandedReference {
 /// 才惰性构建 runtime，无额外常驻开销。
 async fn expand_skill(reference: &ContextReference, working_dir: &str) -> ExpandedReference {
     let name = reference.target.trim();
-    let runtime = match sinocode_plugins::PluginRuntime::new(PathBuf::from(working_dir)).await {
+    let skill_root = PathBuf::from(working_dir);
+    let trusted = crate::workspace_trust::is_workspace_trusted(&skill_root);
+    let runtime = match sinocode_plugins::PluginRuntime::new(skill_root, trusted).await {
         Ok(rt) => rt,
         Err(e) => {
             return ExpandedReference {

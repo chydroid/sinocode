@@ -29,10 +29,12 @@ use sinocode_core::convert::tool_to_definition;
 use sinocode_models::provider::ModelProvider;
 use sinocode_models::types::{ChatMessage, ChatRequest, ToolCall, ToolDefinition};
 use sinocode_tools::executor::ToolExecutor;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::Arc;
 use tokio::sync::mpsc;
+
+use crate::tui_edit;
 
 // =============================================================================
 // TUI 事件定义
@@ -74,6 +76,40 @@ enum AppEvent {
     },
     /// 推理错误
     InferenceError(String),
+    /// 需要用户审批才能执行某个工具调用
+    ///
+    /// 后台循环发出后即挂起，直到 `respond` 收到选择；发送端被丢弃
+    /// （退出 TUI / 推理任务被 abort）时按拒绝处理，绝不默认放行。
+    ApprovalRequired {
+        tool: String,
+        args: String,
+        reason: String,
+        respond: tokio::sync::oneshot::Sender<TuiApproval>,
+    },
+}
+
+/// 用户对一次工具调用的选择
+///
+/// 刻意只保留三档：GUI 的「按路径加白名单」（`ApprovalDecision::ApprovedWithPath`）
+/// 需要输入框与规则持久化，不属于终端里的最小可用集；核心语义由
+/// `ToolExecutor::approve_once` / `approve_for_session` 承载，此处不再新增规则。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TuiApproval {
+    /// 仅本次放行
+    Once,
+    /// 本会话内同类操作都放行
+    Session,
+    /// 拒绝
+    Reject,
+}
+
+/// 待用户回答的审批请求
+#[derive(Debug)]
+struct PendingApproval {
+    tool: String,
+    args: String,
+    reason: String,
+    respond: Option<tokio::sync::oneshot::Sender<TuiApproval>>,
 }
 
 // =============================================================================
@@ -121,6 +157,17 @@ pub struct App {
     is_generating: bool,
     /// 后台推理任务句柄（用于检测 panic 避免"幽灵 panic"）
     inference_task: Option<tokio::task::JoinHandle<()>>,
+    /// 等待用户回答的审批请求（同一时刻至多一个，后台循环会挂起等待）
+    pending_approval: Option<PendingApproval>,
+    /// 生成期间提交的后续消息（follow-up 队列）
+    ///
+    /// 推理进行中按 Enter 不再被吞掉：消息进队，本轮结束后按 FIFO 自动提交。
+    /// 队列在输入框标题上可见，未提交的那条可以用 Esc 取回输入框。
+    follow_ups: VecDeque<String>,
+    /// 剪切环：`Ctrl+K` / `Ctrl+U` / `Ctrl+W` 剪掉的片段，`Ctrl+Y` 取回最近一条
+    kill_ring: tui_edit::KillRing,
+    /// 撤销栈：每个会改动文本的操作前压一帧
+    undo_stack: tui_edit::UndoStack,
 
     // ── Token 统计 ──
     /// 累计输入 Token
@@ -189,6 +236,8 @@ pub enum AppStatus {
     Generating,
     /// 工具调用中
     ToolCalling,
+    /// 等待用户审批
+    AwaitingApproval,
     /// 错误
     Error,
 }
@@ -241,6 +290,10 @@ impl App {
             current_thinking: String::new(),
             is_generating: false,
             inference_task: None,
+            pending_approval: None,
+            follow_ups: VecDeque::new(),
+            kill_ring: tui_edit::KillRing::default(),
+            undo_stack: tui_edit::UndoStack::default(),
             total_prompt_tokens: 0,
             total_completion_tokens: 0,
             context_window,
@@ -259,8 +312,18 @@ impl App {
     }
 
     /// 发送用户消息，启动后台推理任务
+    ///
+    /// 生成期间的提交进 follow-up 队列（`drain_follow_up` 负责在本轮结束后提交），
+    /// 不直接丢弃——用户不必等推理结束才能把下一件事说出口。
     fn send_message(&mut self, tx: mpsc::UnboundedSender<AppEvent>) {
-        if self.input.trim().is_empty() || self.is_generating {
+        if self.input.trim().is_empty() {
+            return;
+        }
+        if self.is_generating {
+            let queued = self.input.trim().to_string();
+            self.input.clear();
+            self.cursor_position = 0;
+            self.follow_ups.push_back(queued);
             return;
         }
 
@@ -327,6 +390,34 @@ impl App {
         self.inference_task = Some(handle);
     }
 
+    /// 本轮推理结束后提交队列里的下一条
+    ///
+    /// 正在生成说明本轮没结束；待审批时后台循环只是**挂起**，同样不该被插队。
+    /// 每次只提交一条，剩下的继续排队，避免把队列一次性灌成并发任务。
+    fn drain_follow_up(&mut self, tx: &mpsc::UnboundedSender<AppEvent>) {
+        if self.is_generating || self.pending_approval.is_some() || self.follow_ups.is_empty() {
+            return;
+        }
+        if let Some(next) = self.follow_ups.pop_front() {
+            self.input = next;
+            self.send_message(tx.clone());
+        }
+    }
+
+    /// 把队尾那条取回输入框（尚未提交的内容重新可编辑）
+    fn recall_follow_up(&mut self) -> bool {
+        match self.follow_ups.pop_back() {
+            Some(text) => {
+                self.input = text;
+                // cursor_position 是字节偏移，不是字符数：中文消息用字符数会落在
+                // 非字符边界上，下一次 insert_char 直接 panic。
+                self.cursor_position = self.input.len();
+                true
+            }
+            None => false,
+        }
+    }
+
     /// 中止未完成的后台推理任务
     ///
     /// 在 TUI 退出时调用，避免推理任务在终端恢复后继续运行。
@@ -342,10 +433,45 @@ impl App {
 
     /// 处理键盘事件
     fn handle_key_event(&mut self, key: KeyEvent, tx: &mpsc::UnboundedSender<AppEvent>) -> bool {
+        // 审批优先于一切输入模式：此时后台循环正挂起等待，
+        // 任何按键都不应被当成编辑操作或退出指令。
+        if self.pending_approval.is_some() {
+            return self.handle_approval_key(key);
+        }
         match self.input_mode {
             InputMode::Normal => self.handle_normal_mode(key, tx),
             InputMode::Editing => self.handle_editing_mode(key, tx),
         }
+    }
+
+    /// 处理审批等待期间的按键：`y` 本次允许 / `a` 本会话允许 / `n`·`Esc` 拒绝
+    ///
+    /// 未命中上述按键时吞掉事件（不落入编辑模式），避免用户在待审批时
+    /// 误把字符打进输入框。Esc 是拒绝而非退出。
+    fn handle_approval_key(&mut self, key: KeyEvent) -> bool {
+        let decision = match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => Some(TuiApproval::Once),
+            KeyCode::Char('a') | KeyCode::Char('A') => Some(TuiApproval::Session),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Some(TuiApproval::Reject),
+            _ => None,
+        };
+        let Some(decision) = decision else {
+            return true;
+        };
+        if let Some(pending) = self.pending_approval.as_mut() {
+            if let Some(respond) = pending.respond.take() {
+                // 接收端可能已随推理任务结束而 drop；发送失败也要清掉待审批状态
+                let _ = respond.send(decision);
+            }
+        }
+        // 提前清空：后台循环收到决定后会继续发后续事件，此处不清会让审批条卡住
+        self.pending_approval = None;
+        self.status = if self.is_generating {
+            AppStatus::ToolCalling
+        } else {
+            AppStatus::Idle
+        };
+        true
     }
 
     /// 处理普通模式按键
@@ -429,20 +555,56 @@ impl App {
                     self.insert_char('p');
                 }
             }
+            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.delete_word_backward();
+            }
+            KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.kill_to_end();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.kill_to_start();
+            }
+            KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.yank();
+            }
+            KeyCode::Char('z') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.undo_edit();
+            }
             KeyCode::Char(c) => {
-                self.insert_char(c);
+                if key.modifiers.contains(KeyModifiers::CONTROL) {
+                    // 未绑定的 Ctrl 组合必须吞掉：否则会往输入框里打进一个
+                    // 字面字符（例如 Ctrl+A 变成 'a'），这是编辑器的假输入。
+                } else {
+                    self.insert_char(c);
+                }
             }
             KeyCode::Backspace => {
                 self.delete_char();
             }
             KeyCode::Left => {
-                self.move_cursor_left();
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                {
+                    self.move_word_left();
+                } else {
+                    self.move_cursor_left();
+                }
             }
             KeyCode::Right => {
-                self.move_cursor_right();
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                {
+                    self.move_word_right();
+                } else {
+                    self.move_cursor_right();
+                }
             }
             KeyCode::Esc => {
-                if self.input.is_empty() {
+                if self.input.is_empty() && self.recall_follow_up() {
+                    // 输入框是空的，先还给用户他排队还没发出去的那条
+                } else if self.input.is_empty() {
                     self.input_mode = InputMode::Normal;
                 }
             }
@@ -474,8 +636,76 @@ impl App {
         true
     }
 
+    /// 压一帧撤销快照——所有会改动输入文本的操作都先过这里
+    fn record_undo(&mut self) {
+        self.undo_stack.record(&self.input, self.cursor_position);
+    }
+
+    /// Ctrl+←：退回上一个词的起点
+    fn move_word_left(&mut self) {
+        self.cursor_position = tui_edit::word_start(&self.input, self.cursor_position);
+    }
+
+    /// Ctrl+→：前进到下一个词的终点
+    fn move_word_right(&mut self) {
+        self.cursor_position = tui_edit::word_end(&self.input, self.cursor_position);
+    }
+
+    /// Ctrl+W：删掉光标前一个词，剪下的内容进 kill ring
+    fn delete_word_backward(&mut self) {
+        let from = tui_edit::word_start(&self.input, self.cursor_position);
+        let to = self.cursor_position;
+        if from == to {
+            return;
+        }
+        self.record_undo();
+        let cut = tui_edit::cut(&mut self.input, &mut self.cursor_position, from, to);
+        self.kill_ring.push(cut);
+    }
+
+    /// Ctrl+K：剪掉光标到行尾（输入框当前是单行，即文本末尾）
+    fn kill_to_end(&mut self) {
+        let from = self.cursor_position;
+        if from >= self.input.len() {
+            return;
+        }
+        self.record_undo();
+        let to = self.input.len();
+        let cut = tui_edit::cut(&mut self.input, &mut self.cursor_position, from, to);
+        self.kill_ring.push(cut);
+    }
+
+    /// Ctrl+U：剪掉光标到行首
+    fn kill_to_start(&mut self) {
+        if self.cursor_position == 0 {
+            return;
+        }
+        self.record_undo();
+        let to = self.cursor_position;
+        let cut = tui_edit::cut(&mut self.input, &mut self.cursor_position, 0, to);
+        self.kill_ring.push(cut);
+    }
+
+    /// Ctrl+Y：把最近剪掉的那段贴回光标处
+    fn yank(&mut self) {
+        let Some(chunk) = self.kill_ring.peek().map(str::to_string) else {
+            return;
+        };
+        self.record_undo();
+        tui_edit::insert(&mut self.input, &mut self.cursor_position, &chunk);
+    }
+
+    /// Ctrl+Z：撤销上一次改动输入文本的操作
+    fn undo_edit(&mut self) {
+        if let Some((text, cursor)) = self.undo_stack.undo() {
+            self.input = text;
+            self.cursor_position = cursor;
+        }
+    }
+
     /// 在光标位置插入字符
     fn insert_char(&mut self, c: char) {
+        self.record_undo();
         self.input.insert(self.cursor_position, c);
         self.cursor_position += c.len_utf8();
     }
@@ -483,6 +713,7 @@ impl App {
     /// 删除光标前一个字符
     fn delete_char(&mut self) {
         if self.cursor_position > 0 {
+            self.record_undo();
             // 找到前一个字符的起始位置
             let prev = self.input[..self.cursor_position]
                 .char_indices()
@@ -698,6 +929,20 @@ impl App {
                 self.is_generating = false;
                 self.status = AppStatus::Idle;
             }
+            AppEvent::ApprovalRequired {
+                tool,
+                args,
+                reason,
+                respond,
+            } => {
+                self.pending_approval = Some(PendingApproval {
+                    tool,
+                    args,
+                    reason,
+                    respond: Some(respond),
+                });
+                self.status = AppStatus::AwaitingApproval;
+            }
             AppEvent::InferenceError(err) => {
                 self.current_thinking.clear();
                 self.status = AppStatus::Error;
@@ -836,8 +1081,70 @@ async fn run_agent_loop(
             let args: serde_json::Value =
                 serde_json::from_str(&tc.function.arguments).unwrap_or(serde_json::json!({}));
 
+            // ── 审批门 ──
+            // 执行器要么按权限规则要求确认（Ask），要么已准备以安全理由拒绝（Deny）。
+            // 两种都先问一次用户，而不是像此前那样把错误文本塞回对话让模型反复重试。
+            // 门槛用的就是执行器自己那一份规则（`check_permission` +
+            // `permission_decision`），TUI 不另立一套判定。
+            let gate_reason = match executor.check_permission(tool_name, &args) {
+                Some(reason) => Some(reason),
+                None if executor.needs_user_approval(tool_name, &args) => {
+                    Some(format!("工具 '{}' 按权限规则需要你确认后执行", tool_name))
+                }
+                None => None,
+            };
+
+            // 「本次允许」的临时授权：守卫在**本轮迭代结束**时 drop，
+            // 不会把工具名长期留在执行器的放行集合里。
+            let mut approval_grant: Option<sinocode_tools::executor::ApprovalGrant> = None;
+            if let Some(reason) = gate_reason {
+                let (respond_tx, respond_rx) = tokio::sync::oneshot::channel();
+                if tx
+                    .send(AppEvent::ApprovalRequired {
+                        tool: tool_name.clone(),
+                        args: tc.function.arguments.clone(),
+                        reason,
+                        respond: respond_tx,
+                    })
+                    .is_err()
+                {
+                    // 界面已退出，拿不到审批：按拒绝处理，绝不默认放行
+                    messages.push(ChatMessage::tool_result(
+                        call_id,
+                        format!("工具 '{}' 未执行：界面已退出，无法获得审批", tool_name),
+                    ));
+                    continue;
+                }
+                // 挂起等待用户按键；接收端被 drop（退出 / abort）同样视为拒绝
+                let decision = respond_rx.await.unwrap_or(TuiApproval::Reject);
+                match decision {
+                    TuiApproval::Once => {
+                        approval_grant = Some(executor.approve_once(tool_name));
+                    }
+                    TuiApproval::Session => {
+                        executor.approve_for_session(tool_name, session_command(tool_name, &args));
+                    }
+                    TuiApproval::Reject => {
+                        let feedback = format!(
+                            "用户拒绝执行工具 '{}'。请改用其他方式完成任务，不要重复同一调用。",
+                            tool_name
+                        );
+                        let _ = tx.send(AppEvent::ToolCallResult {
+                            name: tool_name.clone(),
+                            success: false,
+                            content: feedback.clone(),
+                            duration_ms: 0,
+                        });
+                        messages.push(ChatMessage::tool_result(call_id, &feedback));
+                        continue;
+                    }
+                }
+            }
+
             // 执行工具
             let result = executor.execute(tool_name, &args).await;
+            // 立即撤销「本次允许」：下一次同名调用必须重新问用户
+            drop(approval_grant);
 
             match result {
                 Ok(exec_result) => {
@@ -875,6 +1182,18 @@ async fn run_agent_loop(
 
         // 继续循环让模型处理工具结果
     }
+}
+
+/// 「本会话都允许」时随工具一并放行的具体命令
+///
+/// 工具级放行不等于命令级放行：执行器的白名单门 `is_command_allowed` 仍会拦下
+/// 下一条命令，所以命令类工具要把用户刚确认过的那条命令一起写进会话放行集合
+/// （对齐 core AgentLoop 的 `ApprovedAll` 分支，仅覆盖命令这一维度）。
+fn session_command<'a>(tool_name: &str, args: &'a serde_json::Value) -> Option<&'a str> {
+    if tool_name != "run_command" && tool_name != "bash" {
+        return None;
+    }
+    args.get("command").and_then(|v| v.as_str())
 }
 
 /// 尝试流式推理
@@ -1020,12 +1339,19 @@ fn ui(f: &mut Frame, app: &App) {
     let left_area = main_layout[0];
     let right_area = main_layout[1];
 
-    // 左侧布局：标题栏 + 对话区 + 输入框
+    // 左侧布局：标题栏 + 对话区 + 审批条 + 输入框
+    // 审批条只在有待批请求时占位，否则收成 0 行，不动其余渲染函数。
+    let show_approval = app.pending_approval.is_some();
     let left_layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1), // 标题栏
             Constraint::Min(5),    // 对话区
+            if show_approval {
+                Constraint::Length(6)
+            } else {
+                Constraint::Length(0)
+            },
             Constraint::Length(3), // 输入框
             Constraint::Length(1), // 快捷键提示
         ])
@@ -1033,8 +1359,11 @@ fn ui(f: &mut Frame, app: &App) {
 
     render_title_bar(f, left_layout[0], app);
     render_chat_area(f, left_layout[1], app);
-    render_input_box(f, left_layout[2], app);
-    render_shortcut_bar(f, left_layout[3], app);
+    if show_approval {
+        render_approval_bar(f, left_layout[2], app);
+    }
+    render_input_box(f, left_layout[3], app);
+    render_shortcut_bar(f, left_layout[4], app);
 
     // 右侧面板
     if app.side_panel != SidePanel::Hidden {
@@ -1053,6 +1382,7 @@ fn render_title_bar(f: &mut Frame, area: Rect, app: &App) {
         AppStatus::Idle => "就绪",
         AppStatus::Generating => "推理中...",
         AppStatus::ToolCalling => "工具调用中...",
+        AppStatus::AwaitingApproval => "等待审批...",
         AppStatus::Error => "错误",
     };
 
@@ -1086,6 +1416,7 @@ fn render_title_bar(f: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(match app.status {
                 AppStatus::Idle => Color::Green,
                 AppStatus::Generating | AppStatus::ToolCalling => Color::Yellow,
+                AppStatus::AwaitingApproval => Color::LightRed,
                 AppStatus::Error => Color::Red,
             }),
         ),
@@ -1336,6 +1667,65 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(paragraph, area);
 }
 
+/// 渲染审批条
+///
+/// 显示待批工具、参数摘要与被拦原因（原因来自执行器本身，不另立一套判定），
+/// 并列出三个按键。参数与原因各自截断，避免长命令撑爆固定 6 行区块。
+fn render_approval_bar(f: &mut Frame, area: Rect, app: &App) {
+    let Some(pending) = app.pending_approval.as_ref() else {
+        return;
+    };
+    let clip = |text: &str, max: usize| -> String {
+        if text.chars().count() <= max {
+            text.to_string()
+        } else {
+            format!(
+                "{}…",
+                text.chars().take(max.saturating_sub(1)).collect::<String>()
+            )
+        }
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" 需要你的确认 ")
+        .style(Style::default().fg(Color::LightRed));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("工具: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                clip(&pending.tool, 60),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("参数: ", Style::default().fg(Color::DarkGray)),
+            Span::raw(clip(&pending.args, inner.width.saturating_mul(2) as usize)),
+        ]),
+        Line::from(vec![
+            Span::styled("原因: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                clip(&pending.reason, 120),
+                Style::default().fg(Color::Yellow),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("[y] ", Style::default().fg(Color::Green)),
+            Span::raw("本次允许  "),
+            Span::styled("[a] ", Style::default().fg(Color::Green)),
+            Span::raw("本会话都允许  "),
+            Span::styled("[n]/Esc ", Style::default().fg(Color::Red)),
+            Span::raw("拒绝"),
+        ]),
+    ];
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
 /// 渲染输入框
 fn render_input_box(f: &mut Frame, area: Rect, app: &App) {
     let input_style = match app.input_mode {
@@ -1343,10 +1733,16 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) {
         InputMode::Editing => Style::default().fg(Color::White),
     };
 
-    let title = match app.input_mode {
-        InputMode::Normal => " 按 i 进入编辑模式 ",
-        InputMode::Editing => " 输入消息 (Enter 发送, Esc 退出编辑) ",
+    let mut title = match app.input_mode {
+        InputMode::Normal => String::from(" 按 i 进入编辑模式 "),
+        InputMode::Editing => String::from(" 输入消息 (Enter 发送，生成中则排队; Esc 退出编辑) "),
     };
+    if !app.follow_ups.is_empty() {
+        title.push_str(&format!(
+            "· 排队 {} 条，空输入时 Esc 取回 ",
+            app.follow_ups.len()
+        ));
+    }
 
     let input_block = Block::default()
         .borders(Borders::ALL)
@@ -1384,7 +1780,9 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) {
 fn render_shortcut_bar(f: &mut Frame, area: Rect, app: &App) {
     let shortcuts = match app.input_mode {
         InputMode::Normal => " ↑↓:滚动  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  i:编辑  q:退出",
-        InputMode::Editing => " Enter/Ctrl+S:发送  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  Ctrl+C:退出",
+        InputMode::Editing => {
+            " Enter/Ctrl+S:发送  Ctrl+←→:按词  Ctrl+W/K/U/Y/Z:编辑  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  Ctrl+C:退出"
+        }
     };
 
     let paragraph =
@@ -1647,6 +2045,9 @@ pub async fn run_tui(
         while let Ok(app_event) = rx.try_recv() {
             app.handle_app_event(app_event);
         }
+
+        // 本轮结束后提交排队的 follow-up 消息
+        app.drain_follow_up(&tx);
     }
 
     // 退出时中止未完成的后台推理任务，避免任务在 TUI 结束后继续运行
@@ -1710,6 +2111,7 @@ mod tests {
                     finish_reason: None,
                 }],
                 usage: None,
+                thinking_signature: None,
             };
             let content_chunk = ChatStreamChunk {
                 id: "x".into(),
@@ -1725,6 +2127,7 @@ mod tests {
                     finish_reason: None,
                 }],
                 usage: None,
+                thinking_signature: None,
             };
             let stream: Box<
                 dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send,
@@ -1767,5 +2170,578 @@ mod tests {
 
         assert!(saw_thinking, "try_stream_inference 必须把 delta.thinking 转发成 AppEvent::StreamThinking，否则 TUI 思考阶段无输出、光标不动");
         assert!(saw_token, "正文必须以 StreamToken 转发");
+    }
+
+    // ── v1.0.505：TUI 内联审批 ──
+    //
+    // TUI 此前零审批分支：需确认的工具在执行器内部被拒后只把错误文本塞回对话，
+    // 模型反复重试，用户无从放行。下面锁死界面侧的契约（放行语义本身由
+    // sinocode-tools 的 approval 测试覆盖）。
+
+    fn test_app() -> App {
+        let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
+        let executor = Arc::new(ToolExecutor::new(registry, Default::default()));
+        App::new(
+            Arc::new(FakeThinkingProvider),
+            executor,
+            "fake-model".to_string(),
+            false,
+            200_000,
+        )
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// 推入一条审批请求，返回接收决策的一端
+    fn push_approval(app: &mut App) -> tokio::sync::oneshot::Receiver<TuiApproval> {
+        let (respond, answered) = tokio::sync::oneshot::channel();
+        app.handle_app_event(AppEvent::ApprovalRequired {
+            tool: "run_command".to_string(),
+            args: r#"{"command":"rm -rf target"}"#.to_string(),
+            reason: "命令包含危险操作".to_string(),
+            respond,
+        });
+        answered
+    }
+
+    #[test]
+    fn approval_request_pends_and_switches_status() {
+        let mut app = test_app();
+        assert_eq!(app.status, AppStatus::Idle);
+
+        push_approval(&mut app);
+
+        assert!(app.pending_approval.is_some(), "应记住待批请求");
+        assert_eq!(
+            app.status,
+            AppStatus::AwaitingApproval,
+            "标题栏应切到等待审批，否则用户看不出循环已挂起"
+        );
+    }
+
+    #[test]
+    fn approval_keys_map_to_their_decisions() {
+        let cases = [
+            (key(KeyCode::Char('y')), TuiApproval::Once),
+            (key(KeyCode::Char('Y')), TuiApproval::Once),
+            (key(KeyCode::Char('a')), TuiApproval::Session),
+            (key(KeyCode::Char('A')), TuiApproval::Session),
+            (key(KeyCode::Char('n')), TuiApproval::Reject),
+            // Esc 是拒绝，不是退出界面
+            (key(KeyCode::Esc), TuiApproval::Reject),
+        ];
+
+        for (pressed, expected) in cases {
+            let mut app = test_app();
+            app.is_generating = true;
+            let mut answered = push_approval(&mut app);
+            let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+            let keep_running = app.handle_key_event(pressed, &tx);
+
+            assert!(keep_running, "审批按键不应退出 TUI");
+            assert!(
+                app.pending_approval.is_none(),
+                "回答后应清掉待批状态，否则审批条会卡在屏上"
+            );
+            assert_eq!(
+                answered.try_recv().ok(),
+                Some(expected),
+                "{:?} 应映射到 {:?}",
+                pressed.code,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn answered_status_returns_to_tool_calling_while_generating() {
+        let mut app = test_app();
+        app.is_generating = true;
+        let _answered = push_approval(&mut app);
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+        app.handle_key_event(key(KeyCode::Char('y')), &tx);
+
+        assert_eq!(
+            app.status,
+            AppStatus::ToolCalling,
+            "批准后循环继续执行工具，不应显示成空闲"
+        );
+    }
+
+    #[test]
+    fn unrelated_keys_do_not_leak_into_input_while_awaiting_approval() {
+        let mut app = test_app();
+        let mut answered = push_approval(&mut app);
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+        // 'x' 是普通字符，'i' 在正常模式下会切编辑态——审批期间都不该生效
+        app.handle_key_event(key(KeyCode::Char('x')), &tx);
+        app.handle_key_event(key(KeyCode::Char('i')), &tx);
+
+        assert!(app.input.is_empty(), "审批期间的按键不应打进输入框");
+        assert!(
+            app.pending_approval.is_some(),
+            "未命中 y/a/n/Esc 不应算作回答"
+        );
+        assert!(answered.try_recv().is_err(), "不应把决策提前发给后台循环");
+    }
+
+    // ── 编辑内核：词移动 / kill ring / undo ──
+
+    fn ctrl(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::CONTROL)
+    }
+
+    /// 直接铺好输入框内容与光标（字节偏移）
+    fn set_input(app: &mut App, text: &str, cursor_byte: usize) {
+        app.input = text.to_string();
+        app.cursor_position = cursor_byte;
+    }
+
+    #[test]
+    fn ctrl_w_cuts_the_word_and_ctrl_y_puts_it_back() {
+        let mut app = test_app();
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        set_input(&mut app, "fix the login", 13);
+
+        app.handle_editing_mode(ctrl(KeyCode::Char('w')), &tx);
+        assert_eq!(app.input, "fix the ", "Ctrl+W 应删掉整个词而不是一个字符");
+        assert_eq!(app.cursor_position, "fix the ".len());
+
+        app.handle_editing_mode(ctrl(KeyCode::Char('y')), &tx);
+        assert_eq!(app.input, "fix the login", "yank 应贴回刚剪掉的词");
+        assert_eq!(app.cursor_position, app.input.len());
+    }
+
+    #[test]
+    fn ctrl_k_and_ctrl_u_fill_the_kill_ring_newest_first() {
+        let mut app = test_app();
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        set_input(&mut app, "中文abc尾巴", "中文abc".len());
+
+        // Ctrl+K 剪掉光标之后，Ctrl+U 剪掉光标之前（此时已只剩前半段）
+        app.handle_editing_mode(ctrl(KeyCode::Char('k')), &tx);
+        assert_eq!(app.input, "中文abc");
+        app.handle_editing_mode(ctrl(KeyCode::Char('u')), &tx);
+        assert_eq!(app.input, "", "Ctrl+U 剪到行首");
+        assert_eq!(app.cursor_position, 0);
+
+        // 最近剪掉的是「中文abc」，yank 先贴它
+        app.handle_editing_mode(ctrl(KeyCode::Char('y')), &tx);
+        assert_eq!(app.input, "中文abc");
+    }
+
+    #[test]
+    fn ctrl_arrows_move_by_word() {
+        let mut app = test_app();
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        set_input(&mut app, "one two three", 0);
+
+        app.handle_editing_mode(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL), &tx);
+        assert_eq!(app.cursor_position, "one".len(), "Ctrl+→ 应停在词尾");
+
+        app.handle_editing_mode(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL), &tx);
+        assert_eq!(app.cursor_position, 0, "Ctrl+← 应退回词首");
+
+        // 不带修饰键仍是逐字符移动
+        app.handle_editing_mode(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &tx);
+        assert_eq!(app.cursor_position, 1, "裸 → 逐字符");
+    }
+
+    #[test]
+    fn ctrl_z_undoes_the_last_text_change() {
+        let mut app = test_app();
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        set_input(&mut app, "keep", 4);
+
+        app.handle_editing_mode(key(KeyCode::Char('!')), &tx);
+        assert_eq!(app.input, "keep!");
+        app.handle_editing_mode(key(KeyCode::Backspace), &tx);
+        assert_eq!(app.input, "keep");
+
+        app.handle_editing_mode(ctrl(KeyCode::Char('z')), &tx);
+        assert_eq!(app.input, "keep!", "撤销应回到删除之前");
+        assert_eq!(app.cursor_position, 5);
+
+        app.handle_editing_mode(ctrl(KeyCode::Char('z')), &tx);
+        assert_eq!(app.input, "keep", "再撤一步回到敲字之前");
+        assert_eq!(app.cursor_position, 4);
+    }
+
+    /// 未绑定的 Ctrl 组合必须被吞掉——否则会往输入框打进一个字母
+    #[test]
+    fn unbound_ctrl_combos_do_not_leak_into_input() {
+        let mut app = test_app();
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        set_input(&mut app, "", 0);
+
+        for ch in ['a', 'b', 'd', 'f', 'g', 'h', 'm', 'n', 'r', 't', 'v', 'x'] {
+            app.handle_editing_mode(ctrl(KeyCode::Char(ch)), &tx);
+        }
+        assert_eq!(app.input, "", "控制字符不该被当成可打印字符插入");
+        assert!(app.undo_stack.is_empty(), "被吞掉的按键也不该留下撤销帧");
+    }
+
+    #[test]
+    fn session_command_only_covers_command_tools() {
+        let cmd_args = serde_json::json!({"command": "ls -la"});
+        assert_eq!(session_command("run_command", &cmd_args), Some("ls -la"));
+        assert_eq!(session_command("bash", &cmd_args), Some("ls -la"));
+        assert_eq!(session_command("write_file", &cmd_args), None);
+        assert_eq!(
+            session_command("run_command", &serde_json::json!({"path": "a.txt"})),
+            None,
+            "没有 command 字段时不应伪造一条放行命令"
+        );
+    }
+
+    /// 脚本化 provider：`chat_stream` 一律失败，逼 `run_agent_loop` 走非流式分支，
+    /// 再按预置顺序返回响应（先工具调用，后纯文本收尾）。
+    struct ScriptedProvider {
+        replies: std::sync::Mutex<std::collections::VecDeque<ChatResponse>>,
+    }
+
+    impl ScriptedProvider {
+        fn new(replies: Vec<ChatResponse>) -> Self {
+            Self {
+                replies: std::sync::Mutex::new(replies.into()),
+            }
+        }
+
+        fn response(message: ChatMessage) -> ChatResponse {
+            ChatResponse {
+                id: "scripted".to_string(),
+                model: "fake-model".to_string(),
+                choices: vec![sinocode_models::types::Choice {
+                    index: 0,
+                    message,
+                    finish_reason: "stop".to_string(),
+                }],
+                usage: Default::default(),
+                thinking: None,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for ScriptedProvider {
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+        fn config(&self) -> &ProviderConfig {
+            fake_cfg()
+        }
+        async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| ModelError::UnsupportedFeature("脚本响应已用完".to_string()))
+        }
+        async fn chat_stream(
+            &self,
+            _request: ChatRequest,
+        ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+        {
+            // 故意失败：本用例只验证工具执行前的审批门，不走流式分支
+            Err(ModelError::UnsupportedFeature("强制走非流式".to_string()))
+        }
+    }
+
+    fn tool_call(name: &str, args: &str) -> ToolCall {
+        ToolCall {
+            id: format!("call_{}", name),
+            call_type: "function".to_string(),
+            function: sinocode_models::types::FunctionCall {
+                name: name.to_string(),
+                arguments: args.to_string(),
+            },
+        }
+    }
+
+    /// 端到端：需审批的工具必须先问用户，批准后真的执行，且「本次允许」不残留
+    #[tokio::test]
+    async fn agent_loop_asks_before_running_an_ask_rule_tool() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "审批后可以读到").unwrap();
+
+        let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
+        let context = sinocode_tools::types::ToolContext {
+            working_dir: dir.path().to_string_lossy().to_string(),
+            permission_rules: sinocode_tools::types::PermissionRules {
+                ask: vec!["read_file".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let executor = Arc::new(ToolExecutor::new(registry, context));
+
+        let first = ScriptedProvider::response(ChatMessage::assistant_with_tools(
+            "",
+            vec![tool_call("read_file", r#"{"path":"notes.txt"}"#)],
+        ));
+        let second = ScriptedProvider::response(ChatMessage::assistant("收尾"));
+        let provider = Arc::new(ScriptedProvider::new(vec![first, second]));
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+        let loop_executor = executor.clone();
+        let handle = tokio::spawn(run_agent_loop(
+            provider,
+            loop_executor,
+            Vec::new(),
+            vec![ChatMessage::user("读一下笔记")],
+            "fake-model".to_string(),
+            1024,
+            5,
+            tx,
+        ));
+
+        // 1) 工具调用被挂起等待审批——此时绝不能已经执行出结果
+        let mut saw_start = false;
+        let respond = loop {
+            match rx.recv().await {
+                Some(AppEvent::ToolCallStart { .. }) => saw_start = true,
+                Some(AppEvent::ApprovalRequired { respond, .. }) => break respond,
+                Some(AppEvent::ToolCallResult { content, .. }) => {
+                    panic!("未获审批就执行了工具，结果: {}", content)
+                }
+                Some(other) => {
+                    let _ = other;
+                }
+                None => panic!("后台循环提前结束，未发出审批请求"),
+            }
+        };
+        assert!(saw_start, "应先看到 ToolCallStart，让用户知道卡在哪个工具");
+
+        // 2) 批准本次 → 工具应真的执行成功
+        respond.send(TuiApproval::Once).unwrap();
+        let result = loop {
+            match rx.recv().await {
+                Some(AppEvent::ToolCallResult {
+                    name,
+                    success,
+                    content,
+                    ..
+                }) => break (name, success, content),
+                Some(AppEvent::InferenceComplete { .. }) => continue,
+                Some(other) => {
+                    let _ = other;
+                }
+                None => panic!("批准后循环提前结束"),
+            }
+        };
+        assert_eq!(result.0, "read_file");
+        assert!(result.1, "批准后应执行成功，实际内容: {}", result.2);
+        assert!(
+            !result.2.contains("需要审批"),
+            "结果不应再是审批错误文本，实际: {}",
+            result.2
+        );
+
+        handle.await.unwrap();
+
+        // 3) 「本次允许」必须已撤销：否则批准一次等于永久放行
+        let args = serde_json::json!({"path": "notes.txt"});
+        assert!(
+            executor.needs_user_approval("read_file", &args),
+            "审批守卫 drop 后 read_file 应重新要求确认"
+        );
+    }
+
+    /// 端到端：用户拒绝时工具不执行，且模型收到可自我纠正的拒绝反馈
+    #[tokio::test]
+    async fn agent_loop_feeds_rejection_back_to_the_model() {
+        let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
+        let context = sinocode_tools::types::ToolContext {
+            permission_rules: sinocode_tools::types::PermissionRules {
+                ask: vec!["read_file".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let executor = Arc::new(ToolExecutor::new(registry, context));
+
+        let first = ScriptedProvider::response(ChatMessage::assistant_with_tools(
+            "",
+            vec![tool_call("read_file", r#"{"path":"nope.txt"}"#)],
+        ));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            first,
+            ScriptedProvider::response(ChatMessage::assistant("好的，不读了")),
+        ]));
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+        let loop_executor = executor.clone();
+        let handle = tokio::spawn(run_agent_loop(
+            provider,
+            loop_executor,
+            Vec::new(),
+            vec![ChatMessage::user("读一下")],
+            "fake-model".to_string(),
+            1024,
+            5,
+            tx,
+        ));
+
+        let respond = loop {
+            match rx.recv().await {
+                Some(AppEvent::ApprovalRequired { respond, .. }) => break respond,
+                Some(AppEvent::ToolCallResult { content, .. }) => {
+                    panic!("未回答就执行了工具: {}", content)
+                }
+                Some(other) => {
+                    let _ = other;
+                }
+                None => panic!("未发出审批请求"),
+            }
+        };
+        respond.send(TuiApproval::Reject).unwrap();
+
+        let mut rejection = None;
+        while let Some(ev) = rx.recv().await {
+            if let AppEvent::ToolCallResult {
+                success, content, ..
+            } = ev
+            {
+                assert!(!success, "拒绝后不应报成功");
+                rejection = Some(content);
+                break;
+            }
+        }
+        let text = rejection.expect("拒绝应作为工具结果反馈给模型");
+        assert!(
+            text.contains("拒绝"),
+            "反馈应说明是用户拒绝，实际: {}",
+            text
+        );
+
+        handle.await.unwrap();
+
+        assert!(
+            executor
+                .context()
+                .runtime_overrides
+                .read()
+                .unwrap()
+                .is_empty(),
+            "拒绝不应留下任何放行"
+        );
+    }
+
+    // ── follow-up 队列：生成期间输入可用 ──
+
+    /// Enter 在生成中不再被吞掉，而是入队并清空输入框
+    #[tokio::test]
+    async fn submit_while_generating_queues_the_message() {
+        let mut app = test_app();
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        app.is_generating = true;
+        app.input = "顺便看下测试".to_string();
+        app.cursor_position = app.input.len();
+
+        app.send_message(tx.clone());
+
+        assert_eq!(
+            app.follow_ups.back().map(String::as_str),
+            Some("顺便看下测试"),
+            "生成中的提交必须排队而不是丢掉"
+        );
+        assert!(app.input.is_empty(), "入队后输入框应立刻可用");
+        assert!(app.is_generating, "入队不应打断正在进行的推理");
+        assert!(
+            app.messages
+                .iter()
+                .all(|m| m.content.as_text() != "顺便看下测试"),
+            "排队中的消息不该已经进入对话历史"
+        );
+    }
+
+    /// 本轮结束后按 FIFO 提交，且一次只提交一条
+    #[tokio::test]
+    async fn follow_ups_drain_fifo_one_per_turn() {
+        let mut app = test_app();
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        app.follow_ups.push_back("第一条".to_string());
+        app.follow_ups.push_back("第二条".to_string());
+        app.is_generating = false;
+
+        app.drain_follow_up(&tx);
+
+        assert_eq!(
+            app.messages.last().map(|m| m.content.as_text()),
+            Some("第一条".to_string()),
+            "应先提交队首"
+        );
+        assert_eq!(app.follow_ups.len(), 1, "一次只提交一条，其余继续排队");
+        assert!(app.is_generating, "提交后应重新进入生成状态");
+
+        app.is_generating = false;
+        app.drain_follow_up(&tx);
+        assert_eq!(
+            app.messages.last().map(|m| m.content.as_text()),
+            Some("第二条".to_string())
+        );
+        assert!(app.follow_ups.is_empty());
+    }
+
+    /// 生成中与待审批时都不插队
+    #[tokio::test]
+    async fn follow_ups_do_not_jump_the_running_turn() {
+        let mut app = test_app();
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        app.follow_ups.push_back("别插队".to_string());
+
+        app.is_generating = true;
+        app.drain_follow_up(&tx);
+        assert_eq!(app.follow_ups.len(), 1, "推理未结束不得提交队列");
+        assert!(app.messages.is_empty(), "推理未结束不得提交队列");
+
+        app.is_generating = false;
+        let _answered = push_approval(&mut app);
+        app.drain_follow_up(&tx);
+        assert_eq!(
+            app.follow_ups.len(),
+            1,
+            "后台循环只是挂起等待审批，队列不该抢在审批前发出去"
+        );
+    }
+
+    /// 空输入时 Esc 先把排队的那条取回来，而不是直接退出编辑
+    #[test]
+    fn esc_recalls_a_queued_message_before_leaving_editing() {
+        let mut app = test_app();
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        app.follow_ups.push_back("取回我".to_string());
+        app.input.clear();
+
+        app.handle_editing_mode(key(KeyCode::Esc), &tx);
+
+        assert_eq!(app.input, "取回我", "Esc 应把队尾取回输入框");
+        assert!(app.follow_ups.is_empty());
+        assert_eq!(app.input_mode, InputMode::Editing, "取回后仍在编辑模式");
+        assert_eq!(
+            app.cursor_position,
+            app.input.len(),
+            "光标应落到末尾的字节偏移"
+        );
+        // 取回的若是中文，光标偏移必须落在字符边界上——这里真的敲一个字，
+        // 字节/字符搞混会当场 panic
+        app.insert_char('，');
+        assert_eq!(app.input, "取回我，");
+
+        // 输入框非空：Esc 保持原语义，不该顺手把用户刚拿回来的内容丢掉
+        app.handle_editing_mode(key(KeyCode::Esc), &tx);
+        assert_eq!(app.input_mode, InputMode::Editing);
+        assert_eq!(app.input, "取回我，");
+
+        // 输入框重新清空、队列也空了以后，Esc 恢复退出编辑的语义
+        app.input.clear();
+        app.cursor_position = 0;
+        app.handle_editing_mode(key(KeyCode::Esc), &tx);
+        assert_eq!(app.input_mode, InputMode::Normal);
     }
 }

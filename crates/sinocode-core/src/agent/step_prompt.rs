@@ -66,11 +66,8 @@ impl AgentLoop {
                     .await
             };
             // 读锁已释放
-            if !results.iter().all(|r| r.proceed) {
-                rejection_reason = results
-                    .iter()
-                    .find(|r| !r.proceed)
-                    .and_then(|r| r.reason.as_deref())
+            if !sinocode_plugins::hooks::results_should_proceed(&results) {
+                rejection_reason = sinocode_plugins::hooks::results_denial_reason(&results)
                     .unwrap_or("Hook 拒绝")
                     .to_string();
                 hook_rejected = true;
@@ -334,11 +331,7 @@ impl AgentLoop {
         }
 
         // 注入输出风格指令（会话内稳定，放入半动态中段，紧邻静态前缀）
-        let style_instruction = self
-            .config
-            .output_style
-            .to_instruction()
-            .to_string();
+        let style_instruction = self.config.output_style.to_instruction().to_string();
         if !style_instruction.is_empty() {
             semi_parts.push(style_instruction);
         }

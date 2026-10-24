@@ -164,6 +164,9 @@ impl AgentLoop {
             .await
             .map_err(|e| CoreError::ModelError(format!("{}", e)))?;
 
+        let thinking = response.thinking;
+        let usage = Some(response.usage);
+
         let choice = response
             .choices
             .into_iter()
@@ -171,8 +174,23 @@ impl AgentLoop {
             .ok_or_else(|| CoreError::ModelError("模型返回空响应".to_string()))?;
 
         let content = choice.message.content.as_text();
+        // 非流式路径同样要把思考（及 Anthropic 签名）随助手消息持久化：
+        // 此前 response.thinking 没有任何消费方，非流式回退轮次的思考被整体丢弃。
+        self.last_inference_reasoning = None;
+        self.last_inference_reasoning_signature = None;
+        if let Some(block) = thinking {
+            if !block.thinking.trim().is_empty() {
+                self.last_inference_had_thinking = true;
+                self.last_inference_reasoning = Some(block.thinking);
+                self.last_inference_reasoning_signature = block.signature;
+            }
+        } else if let Some(reasoning) = choice.message.reasoning_content.as_deref() {
+            if !reasoning.trim().is_empty() {
+                self.last_inference_had_thinking = true;
+                self.last_inference_reasoning = Some(reasoning.to_string());
+            }
+        }
         let tool_calls = choice.message.tool_calls.unwrap_or_default();
-        let usage = Some(response.usage);
         let finish_reason = Some(choice.finish_reason);
 
         // 非流式也要检查规则
@@ -221,8 +239,11 @@ impl AgentLoop {
         self.last_inference_had_thinking = false;
         // 重置累计思考内容（v1.0.444：随助手消息持久化用）
         self.last_inference_reasoning = None;
+        self.last_inference_reasoning_signature = None;
         // 本轮累计的思考文本（delta 思考 + 末尾 message 兜底思考）
         let mut reasoning_accumulated = String::new();
+        // Anthropic thinking 块签名（signature_delta），随助手消息持久化
+        let mut reasoning_signature: Option<String> = None;
 
         // ── 思考增量限流缓冲 ──
         // 高频率 thinking 增量若逐条发送，会洪泛前端 IPC 与渲染主线程
@@ -439,6 +460,13 @@ impl AgentLoop {
                             }
                         }
                         last_usage = Some(usage);
+                    }
+
+                    // thinking 块签名（Anthropic signature_delta，choices 为空）
+                    if let Some(signature) = chunk.thinking_signature {
+                        if !signature.is_empty() {
+                            reasoning_signature = Some(signature);
+                        }
                     }
 
                     for choice in chunk.choices {
@@ -837,6 +865,12 @@ impl AgentLoop {
             None
         } else {
             Some(reasoning_accumulated)
+        };
+        // 签名只在有思考文本时才有回放价值
+        self.last_inference_reasoning_signature = if self.last_inference_reasoning.is_some() {
+            reasoning_signature
+        } else {
+            None
         };
 
         Ok((content, tool_calls, last_usage, rule_trigger, finish_reason))

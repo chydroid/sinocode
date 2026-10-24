@@ -284,29 +284,29 @@ pub(super) async fn execute_run_command(
 /// 看护任务每 60s 轮询，兼顾"不误杀"与"不阻塞"。
 pub(super) const MAX_FOREGROUND_WALL: u64 = 180;
 
-/// 流式捕获输出上限：防止高频/持续输出导致内存无界增长（按字节计）。
-/// 超过上限后停止向结果累积（回调仍实时转发），仅保留截止到上限的最近内容。
-pub(super) const MAX_CAPTURED_STDOUT: usize = 10 * 1024 * 1024;
-pub(super) const MAX_CAPTURED_STDERR: usize = 5 * 1024 * 1024;
+/// 流式捕获的内存预算（v1.0.505，替代原 10MB/5MB 全量驻留）。
+///
+/// 此前 stdout/stderr 各按 10MB/5MB **整段留在内存**，而模型最终只看到
+/// `truncate_output_smart` 后的 50KB/10KB —— 15MB 内存换来的仍是那 60KB，
+/// 并发子代理各自叠加，且越过上限的输出**永久丢失、无从取回**。
+///
+/// 现改为「头部 + 滚动尾部」的有界累加器（`output_spool::OutputSpool`）：
+/// 头部保留开头是因为构建/测试日志的第一处失败常在最前；尾部滚动是因为
+/// 命令最新状态在末尾。越过 SPILL_AT 即逐字节全量落盘，模型可用 read_file
+/// 分页取回完整输出。故 SPILL_AT 必须等于头尾预算之和，否则滚出的内容
+/// 既不在内存也不在文件里（构造函数里有 debug_assert 兜住这条不变量）。
+pub(super) const STDOUT_HEAD_BUDGET: usize = 128 * 1024;
+pub(super) const STDOUT_TAIL_BUDGET: usize = 384 * 1024;
+pub(super) const STDOUT_SPILL_AT: usize = STDOUT_HEAD_BUDGET + STDOUT_TAIL_BUDGET;
+pub(super) const STDERR_HEAD_BUDGET: usize = 64 * 1024;
+pub(super) const STDERR_TAIL_BUDGET: usize = 192 * 1024;
+pub(super) const STDERR_SPILL_AT: usize = STDERR_HEAD_BUDGET + STDERR_TAIL_BUDGET;
 
-/// 将 text 追加到 out，但以字节上限 cap 截断整体累积内容（UTF-8 安全），
-/// 防止命令高频/持续输出导致内存无界增长。超限后不再累积。
-pub(super) fn append_capped(out: &mut String, text: &str, cap: usize) {
-    if out.len() >= cap {
-        return;
-    }
-    if out.len() + text.len() < cap {
-        out.push_str(text);
-        out.push('\n');
-        return;
-    }
-    // 剩余空间不足一行：按字符边界安全截断
-    let room = cap - out.len() - 1;
-    if room > 0 {
-        let cut = text.floor_char_boundary(room.min(text.len()));
-        out.push_str(&text[..cut]);
-        out.push('\n');
-    }
+/// 命令输出落盘目录（工作区内，与 v1.0.439 的后台日志同一策略）
+fn spill_dir_for(context: &ToolContext) -> std::path::PathBuf {
+    PathBuf::from(&context.working_dir)
+        .join(".sinocode")
+        .join("cmd-output")
 }
 
 pub(super) async fn execute_run_command_streaming(
@@ -364,13 +364,24 @@ pub(super) async fn execute_run_command_streaming(
     let mut stdout_reader = tokio::io::BufReader::new(stdout);
     let mut stderr_reader = tokio::io::BufReader::new(stderr);
 
+    let spill_dir = spill_dir_for(context);
     // 进程、读取器与已捕获内容都在下方 async 块内持有（owned），以便"空闲超时→自动转后台"
     // 时能整体移交（含 BufReader 已缓冲的未消费字节，不丢字节）；不再依赖绝对死线。
     let read_outcome: ReadOutcome = async move {
         let mut stdout_buf: Vec<u8> = Vec::new();
         let mut stderr_buf: Vec<u8> = Vec::new();
-        let mut stdout_content = String::new();
-        let mut stderr_content = String::new();
+        let mut stdout_spool = super::output_spool::OutputSpool::new(
+            STDOUT_HEAD_BUDGET,
+            STDOUT_TAIL_BUDGET,
+            STDOUT_SPILL_AT,
+            Some(spill_dir.clone()),
+        );
+        let mut stderr_spool = super::output_spool::OutputSpool::new(
+            STDERR_HEAD_BUDGET,
+            STDERR_TAIL_BUDGET,
+            STDERR_SPILL_AT,
+            Some(spill_dir),
+        );
         let callback = context.output_callback.read().unwrap_or_else(|e| e.into_inner()).clone();
 
         // GUI/后台应用启动侦察：直连子进程（如 `cmd /C`）退出后，若 stdout/stderr 管道
@@ -420,8 +431,8 @@ pub(super) async fn execute_run_command_streaming(
                                 &stdout_buf[..]
                             };
                             let text = crate::decode_output(line_bytes);
-                            // 累计捕获设上限，避免高频/持续输出导致内存无界增长
-                            append_capped(&mut stdout_content, &text, MAX_CAPTURED_STDOUT);
+                            // 有界内存累积；超过阈值即逐行全量落盘（见 output_spool）
+                            stdout_spool.push_line(&text);
                             // 通过回调发送流式输出
                             if let Some(ref cb) = callback {
                                 cb("stdout", &text);
@@ -446,8 +457,8 @@ pub(super) async fn execute_run_command_streaming(
                                 &stderr_buf[..]
                             };
                             let text = crate::decode_output(line_bytes);
-                            // 累计捕获设上限，避免高频/持续输出导致内存无界增长
-                            append_capped(&mut stderr_content, &text, MAX_CAPTURED_STDERR);
+                            // 有界内存累积；超过阈值即逐行全量落盘（见 output_spool）
+                            stderr_spool.push_line(&text);
                             // 通过回调发送流式输出
                             if let Some(ref cb) = callback {
                                 cb("stderr", &text);
@@ -556,6 +567,10 @@ pub(super) async fn execute_run_command_streaming(
         // （历史上改一处漏两处的风险点）；此处用宏把同一段代码就地展开三次 ——
         // 不能用 async 闭包，因为 child / stdout_reader / stderr_reader 只能被
         // 移动一次，三条分支都需要它们。
+        // 收尾：先 flush 并释放落盘句柄，再渲染——渲染要引用文件路径与已写字节数。
+        stdout_spool.finish();
+        stderr_spool.finish();
+
         macro_rules! hand_off {
             ($reason:expr) => {{
                 let bg_id = executor
@@ -565,8 +580,8 @@ pub(super) async fn execute_run_command_streaming(
                         cwd.to_string_lossy().to_string(),
                         stdout_reader,
                         stderr_reader,
-                        stdout_content,
-                        stderr_content,
+                        stdout_spool.render_with_note(),
+                        stderr_spool.render_with_note(),
                     )
                     .await;
                 return ReadOutcome::ConvertedToBackground(bg_id, $reason);
@@ -588,8 +603,8 @@ pub(super) async fn execute_run_command_streaming(
         // 正常完成（含"已移交 GUI/后台应用"的提前返回）
         ReadOutcome::Completed {
             child: Box::new(child),
-            stdout_content,
-            stderr_content,
+            stdout_content: stdout_spool.render_with_note(),
+            stderr_content: stderr_spool.render_with_note(),
         }
     }
     .await;

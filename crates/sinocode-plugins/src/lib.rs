@@ -13,7 +13,9 @@ pub mod error;
 pub mod extensions;
 pub mod hooks;
 pub mod import_config;
+pub mod install_record;
 pub mod marketplace;
+pub mod resolution;
 pub mod runtime;
 pub mod skills;
 pub mod subagents;
@@ -24,9 +26,8 @@ pub use catalog::{
 };
 pub use commands::{load_all_custom_commands, load_commands_from_dir, CustomCommand, SlashCommand};
 pub use compat::{
-    skill_package_of,
-    ClaudeCodePlugin, ClaudeCodeSettings, PluginCompatLayer, PluginMcpDeclaration,
-    PluginPackageBrief, RuleFile,
+    skill_package_of, ClaudeCodePlugin, ClaudeCodeSettings, PluginCompatLayer,
+    PluginMcpDeclaration, PluginPackageBrief, RuleFile,
 };
 pub use error::{PluginError, PluginResult};
 pub use extensions::{
@@ -38,10 +39,14 @@ pub use hooks::{
     HookType,
 };
 pub use import_config::{ConfigImporter, ImportDetail, ImportResult, ImportSource, ImportStatus};
+pub use install_record::{InstallLock, InstallOrigin, InstallRecord, RecordKind, LOCK_FILE_NAME};
 pub use marketplace::{
-    get_install_dir, get_plugin_install_dir, is_plugin_package, InstalledEntry, InstalledKind,
-    MarketplaceClient, MarketplaceConfig, MarketplaceManifest, MarketplaceSkillEntry,
-    MarketplaceSource, ParsedGithubUrl, PluginManifest, parse_github_url,
+    get_install_dir, get_plugin_install_dir, is_plugin_package, parse_github_url, InstalledEntry,
+    InstalledKind, MarketplaceClient, MarketplaceConfig, MarketplaceManifest,
+    MarketplaceSkillEntry, MarketplaceSource, ParsedGithubUrl, PluginManifest, UpdateOutcome,
+};
+pub use resolution::{
+    resolve_sourced, Conflict, DotDir, ResolutionReport, ResourceKind, ResourceSource, Sourced,
 };
 pub use runtime::{
     ConversationMessage, HookExecutionResult, PluginRuntime, PluginRuntimeSkillLoader,

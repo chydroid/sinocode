@@ -16,6 +16,7 @@ use crate::message_rewind::MessageRewindSnapshot;
 use crate::session::{Session, SessionConfig, SessionSnapshot, SessionStatus};
 use crate::session_store_sqlite::SqliteIndex;
 use chrono::{DateTime, Local, Utc};
+use jsonl_mirror::MirrorState;
 use serde::{Deserialize, Serialize};
 use sinocode_models::types::ChatMessage;
 use std::collections::HashMap;
@@ -24,6 +25,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
+
+/// 会话 v2 阶段 A：append-only JSONL 镜像（与 JSON 权威存储双写）
+mod jsonl_mirror;
+
+pub use jsonl_mirror::MirrorAudit;
 
 /// 原子写入临时文件的进程内自增计数器。
 /// 配合进程 id 生成唯一的临时文件名，防止多进程并发保存同一会话时踩踏同一个 tmp。
@@ -303,6 +309,10 @@ pub struct SessionStore {
     /// 回填要全量扫描 JSON（百来个大文件，最大数 MB），属一次性动作。
     /// 用原子标记保证同一进程内只做一次，避免每次打开下拉都重扫。
     project_backfill_done: std::sync::atomic::AtomicBool,
+    /// 会话 v2 阶段 A：各会话 JSONL 镜像的进程内进度（惰性扫描磁盘初始化）
+    mirror_states: StdMutex<HashMap<String, MirrorState>>,
+    /// 是否启用 JSONL 镜像双写（`SINOCODE_SESSION_MIRROR=0` 可关闭）
+    mirror_enabled: bool,
 }
 
 impl SessionStore {
@@ -324,6 +334,8 @@ impl SessionStore {
             sqlite_index,
             write_locks: StdMutex::new(HashMap::new()),
             project_backfill_done: std::sync::atomic::AtomicBool::new(false),
+            mirror_states: StdMutex::new(HashMap::new()),
+            mirror_enabled: jsonl_mirror::mirror_enabled_from_env(),
         }
     }
 
@@ -443,6 +455,9 @@ impl SessionStore {
         // 同步更新 SQLite 索引（失败仅记录日志，不影响主流程）
         self.upsert_index_from_data(&data);
 
+        // 会话 v2 阶段 A：JSONL 镜像双写（best-effort，失败不影响 JSON 主存储）
+        self.mirror_sync(&data).await;
+
         // R6-BUG-001 修复：原实现 `Arc::strong_count(&lock) == 1` 是死代码——
         // 本地变量 `lock` 仍持有 Arc 引用，strong_count 至少为 2（HashMap + 本地），
         // 条件永远为 false，导致 write_locks HashMap 无限增长（内存泄漏）。
@@ -497,6 +512,9 @@ impl SessionStore {
 
         // 同步更新 SQLite 索引（失败仅记录日志，不影响主流程）
         self.upsert_index_from_data(&data);
+
+        // 会话 v2 阶段 A：JSONL 镜像双写（best-effort，失败不影响 JSON 主存储）
+        self.mirror_sync(&data).await;
 
         // R6-BUG-001 修复：同 save()，在持有 HashMap 锁时检查 strong_count == 2
         drop(_guard);
@@ -1250,6 +1268,19 @@ impl SessionStore {
         tokio::fs::remove_file(&path).await?;
         info!("会话已删除: {:?}", path);
 
+        // 同步删除 JSONL 镜像与镜像进度（best-effort）
+        if let Ok(mirror_path) = self.mirror_path_for(id) {
+            if mirror_path.exists() {
+                if let Err(e) = tokio::fs::remove_file(&mirror_path).await {
+                    warn!("删除会话镜像失败（不影响删除）: {:?} - {}", mirror_path, e);
+                }
+            }
+            self.mirror_states
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+        }
+
         // 同步删除 SQLite 索引记录（失败仅记录日志）
         if let Some(ref idx) = self.sqlite_index {
             if let Err(e) = idx.delete(id) {
@@ -1401,8 +1432,7 @@ impl SessionStore {
         }
 
         // meta 行：SessionData 去掉 messages（避免与逐行重复），其余全量保留
-        let mut data_value =
-            serde_json::to_value(data).map_err(CoreError::SerializationError)?;
+        let mut data_value = serde_json::to_value(data).map_err(CoreError::SerializationError)?;
         if let Some(obj) = data_value.as_object_mut() {
             obj.remove("messages");
         }
@@ -1429,16 +1459,17 @@ impl SessionStore {
         let mut meta_data: Option<serde_json::Value> = None;
 
         // 流式解析：逐 JSON 值迭代，天然支持跨行（pretty-printed）JSON 对象
-        let values: Result<Vec<serde_json::Value>, _> =
-            serde_json::Deserializer::from_str(text).into_iter::<serde_json::Value>().collect();
+        let values: Result<Vec<serde_json::Value>, _> = serde_json::Deserializer::from_str(text)
+            .into_iter::<serde_json::Value>()
+            .collect();
         let values = match values {
             Ok(v) => v,
-            Err(e) => {
-                return Err(CoreError::SessionError(format!("JSONL 解析失败: {}", e)))
-            }
+            Err(e) => return Err(CoreError::SessionError(format!("JSONL 解析失败: {}", e))),
         };
         if values.is_empty() {
-            return Err(CoreError::SessionError("JSONL 缺少会话头（第 1 行 typ:\"session\"）".into()));
+            return Err(CoreError::SessionError(
+                "JSONL 缺少会话头（第 1 行 typ:\"session\"）".into(),
+            ));
         }
 
         for (i, value) in values.iter().enumerate() {
@@ -1450,8 +1481,7 @@ impl SessionStore {
                     if h.version != SESSION_JSONL_VERSION {
                         return Err(CoreError::SessionError(format!(
                             "不支持的 JSONL 会话版本: {}（当前支持 {}）",
-                            h.version,
-                            SESSION_JSONL_VERSION
+                            h.version, SESSION_JSONL_VERSION
                         )));
                     }
                     if header.is_some() {
@@ -1462,37 +1492,32 @@ impl SessionStore {
                 "message" => {
                     let m: SessionJsonlMessage = serde_json::from_value(value.clone())
                         .map_err(|e| CoreError::SessionError(format!("消息行解析失败: {}", e)))?;
-                    let msg: ChatMessage =
-                        match serde_json::from_value(m.message.clone()) {
-                            Ok(msg) => msg,
-                            Err(_) => {
-                                // 兜底：外部工具（如 pi）写出的消息 JSON 可能缺 role 等必填字段，
-                                // 按 content/tool_calls 推断后重建
-                                let mut val = m.message.clone();
-                                if !val.get("role").is_some() {
-                                    let role = if val.get("tool_calls").is_some() {
-                                        "assistant"
-                                    } else if val.get("tool_call_id").is_some() {
-                                        "tool"
-                                    } else {
-                                        "user"
-                                    };
-                                    if let Some(obj) = val.as_object_mut() {
-                                        obj.insert(
-                                            "role".to_string(),
-                                            serde_json::Value::String(role.to_string()),
-                                        );
-                                    }
+                    let msg: ChatMessage = match serde_json::from_value(m.message.clone()) {
+                        Ok(msg) => msg,
+                        Err(_) => {
+                            // 兜底：外部工具（如 pi）写出的消息 JSON 可能缺 role 等必填字段，
+                            // 按 content/tool_calls 推断后重建
+                            let mut val = m.message.clone();
+                            if !val.get("role").is_some() {
+                                let role = if val.get("tool_calls").is_some() {
+                                    "assistant"
+                                } else if val.get("tool_call_id").is_some() {
+                                    "tool"
+                                } else {
+                                    "user"
+                                };
+                                if let Some(obj) = val.as_object_mut() {
+                                    obj.insert(
+                                        "role".to_string(),
+                                        serde_json::Value::String(role.to_string()),
+                                    );
                                 }
-                                serde_json::from_value(val)
-                                    .map_err(|e| {
-                                        CoreError::SessionError(format!(
-                                            "消息内容解析失败: {}",
-                                            e
-                                        ))
-                                    })?
                             }
-                        };
+                            serde_json::from_value(val).map_err(|e| {
+                                CoreError::SessionError(format!("消息内容解析失败: {}", e))
+                            })?
+                        }
+                    };
                     messages.push(msg);
                 }
                 "meta" => {
@@ -1602,6 +1627,8 @@ pub struct SessionJsonlMeta {
 
 #[cfg(test)]
 mod history_search_tests;
+#[cfg(test)]
+mod jsonl_mirror_tests;
 #[cfg(test)]
 mod project_backfill_tests;
 #[cfg(test)]

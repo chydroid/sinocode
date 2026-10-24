@@ -212,9 +212,7 @@ impl AgentLoop {
         // 模型在该轮首迭代输出「继续收尾：写冒烟测试…」后停止，因本规则直接放行，
         // 任务未完成即结束，用户被迫再次发「继续」。
         let has_prior_tool_work = self.messages.iter().any(|m| m.role == "tool");
-        if self.config.max_iterations <= 1
-            || (self.state.iteration == 0 && !has_prior_tool_work)
-        {
+        if self.config.max_iterations <= 1 || (self.state.iteration == 0 && !has_prior_tool_work) {
             return GoalGateVerdict::Completed;
         }
 
@@ -553,7 +551,10 @@ impl AgentLoop {
                     pending, in_progress, completed, total
                 );
                 if self.gate_block_repeat_without_progress() {
-                    warn!("Goal Gate：todo 未清零（{}）拦截后无新工具工作，强制放行", reason);
+                    warn!(
+                        "Goal Gate：todo 未清零（{}）拦截后无新工具工作，强制放行",
+                        reason
+                    );
                     return GoalGateVerdict::Completed;
                 }
                 self.record_summary_gate_block();
@@ -575,11 +576,13 @@ impl AgentLoop {
         // claude-security 包：」后直接停止（结尾悬空冒号，明显是被截断或尚未写完）；
         // 16:56 又输出「继续收尾：写冒烟测试…。」（前向计划，非结论）。
         // 两种情况都被当作最终回复交给用户，任务因此提前结束。
-        if let Some(reason) =
-            Self::looks_like_incomplete_ending(content_trimmed, worked_in_session)
+        if let Some(reason) = Self::looks_like_incomplete_ending(content_trimmed, worked_in_session)
         {
             if self.gate_block_repeat_without_progress() {
-                warn!("Goal Gate：收尾不完整（{}）拦截后无新工具工作，强制放行", reason);
+                warn!(
+                    "Goal Gate：收尾不完整（{}）拦截后无新工具工作，强制放行",
+                    reason
+                );
                 return GoalGateVerdict::Completed;
             }
             self.record_summary_gate_block();
@@ -826,12 +829,16 @@ impl AgentLoop {
     ///
     /// Goal Gate 用它判断用户请求是否需要工具操作。
     pub(super) fn find_original_user_request(&self) -> Option<String> {
-        for msg in &self.messages {
-            if msg.role == "user" {
-                return Some(msg.content.as_text());
-            }
+        // 优先权威目标：消息历史里的首条 user 消息可能是 few-shot 示例或注入的
+        // 项目上下文（含"创建/修改/测试"等词），会把纯问答任务误判成"需要工具"，
+        // 触发无意义的续写循环。`effective_task_goal` 已在入口捕获真实任务，
+        // 仅在其为空（旧会话恢复等）时回退扫描历史并跳过注入消息。
+        let goal = self.effective_task_goal();
+        if goal.is_empty() {
+            None
+        } else {
+            Some(goal)
         }
-        None
     }
 
     /// 检查用户请求是否需要工具操作

@@ -39,7 +39,7 @@ use sinocode_models::types::{
     ToolDefinition,
 };
 use sinocode_plugins::commands::CustomCommand;
-use sinocode_plugins::marketplace::{MarketplaceClient, MarketplaceConfig};
+use sinocode_plugins::marketplace::{MarketplaceClient, MarketplaceConfig, UpdateOutcome};
 use sinocode_plugins::runtime::{PluginRuntime, PluginRuntimeSkillLoader};
 use sinocode_plugins::subagents::CustomAgent;
 use sinocode_tools::executor::ToolExecutor;
@@ -66,6 +66,7 @@ mod provider_factory;
 mod spinner;
 mod subagent_worker;
 mod tui;
+mod tui_edit;
 mod updater;
 
 // =============================================================================
@@ -234,6 +235,10 @@ async fn main_inner() -> anyhow::Result<()> {
     // 启动流程：在日志系统就绪后、业务逻辑前执行一键加固和打点
     sinocode_core::init_runtime_prerequisites("cli");
 
+    // 工作区信任管理器必须在配置加载与插件加载之前初始化：
+    // 未信任工作区的项目级 config.toml / hooks / 扩展一律不加载。
+    sinocode_core::init_default_workspace_trust_manager();
+
     // ── 设置进程标题 ──
     // 跨平台设置进程标题（Linux/macOS 修改 argv[0]，Windows 设置控制台窗口标题）
     // Linux 上额外通过 prctl(PR_SET_NAME) 设置 killall 名为 "sinocode"，让
@@ -260,7 +265,7 @@ async fn main_inner() -> anyhow::Result<()> {
     }
 
     // ── 加载配置（支持 --config 自定义路径） ──
-    let config = if let Some(ref config_path) = cli.config {
+    let mut config = if let Some(ref config_path) = cli.config {
         SinoCodeConfig::load_from_file(Path::new(config_path))
             .unwrap_or_else(|_| SinoCodeConfig::load())
     } else {
@@ -504,6 +509,16 @@ async fn main_inner() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // ── 交互式启动确认（可信沙箱 + 工作区信任） ──
+    // 放在路由器/插件运行时创建之前：用户确认信任后，项目配置与项目资源才可加载。
+    if std::io::stdin().is_terminal()
+        && cli.message.is_none()
+        && interactive_startup_confirm(&mut project_dir, &config)?
+    {
+        // 信任刚建立：重新加载配置，让项目级 config.toml 立即生效
+        config = SinoCodeConfig::load();
+    }
+
     // ── 创建模型路由器 ──
     let mut router = match config.create_router(&cli.model, cli.oss) {
         Ok(r) => r,
@@ -527,11 +542,14 @@ async fn main_inner() -> anyhow::Result<()> {
     };
 
     // ── 创建插件运行时（需在 ToolContext 之前创建，以便注入 skill_loader） ──
-    let plugin_runtime = PluginRuntime::new(std::path::PathBuf::from(&project_dir))
+    // 未信任工作区只加载全局 Skills/Hooks/插件，项目内可执行资源全部跳过。
+    let plugin_root = std::path::PathBuf::from(&project_dir);
+    let workspace_trusted = sinocode_core::is_workspace_trusted(&plugin_root);
+    let plugin_runtime = PluginRuntime::new(plugin_root.clone(), workspace_trusted)
         .await
         .unwrap_or_else(|e| {
             tracing::warn!("插件运行时初始化失败，使用空实例: {}", e);
-            PluginRuntime::empty(std::path::PathBuf::from(&project_dir))
+            PluginRuntime::empty(plugin_root)
         });
     let plugin_runtime: Arc<RwLock<PluginRuntime>> = Arc::new(RwLock::new(plugin_runtime));
 
@@ -576,13 +594,6 @@ async fn main_inner() -> anyhow::Result<()> {
     }
 
     // ── 创建 REPL 会话 ──
-    // R29-FIX(可信沙箱启动确认)：在交互式标准终端（非管道/非单次 -m 任务）下，
-    // 必然触发一次可信沙箱目录确认，让用户确认 OS + 绝对工作目录 + 沙箱内完全访问。
-    // 此前仅在"未显式指定项目根目录"时才询问，显式 --project 会跳过，导致没有可靠的
-    // 权威环境信号注入，模型可能臆造不存在的默认路径。现改为无论显式与否都先确认。
-    if std::io::stdin().is_terminal() && cli.message.is_none() {
-        interactive_startup_confirm(&mut project_dir, &config)?;
-    }
     let mut session = ReplSession::new(
         router,
         executor,

@@ -130,15 +130,6 @@ pub fn safe_compaction_cutoff_with_policy(
     }
 }
 
-/// 计算安全的压缩截断点（保持原 cutoff 语义）。
-///
-/// 硬截断路径（Checkpoint Rebuild）使用：回退无法修复时保持原 cutoff 继续压缩，
-/// 剩余悬空 ToolResult 由 `strip_dangling_tool_results` 兜底移除。
-/// 这是 [`safe_compaction_cutoff_with_policy`] 的 KeepOriginal 特化，原调用点语义不变。
-pub fn safe_compaction_cutoff(messages: &[ChatMessage], initial_cutoff: usize) -> usize {
-    safe_compaction_cutoff_with_policy(messages, initial_cutoff, Unresolvable::KeepOriginal)
-}
-
 /// 扫描保留段（messages[cutoff..]）中是否存在悬空 ToolResult。
 ///
 /// 返回 (has_missing, missing_tool_use_ids)：
@@ -224,6 +215,13 @@ mod tests {
     use super::*;
     use sinocode_models::types::{ChatMessage, FunctionCall, ToolCall};
 
+    /// 本模块的默认策略（KeepOriginal）在测试里的简称。
+    /// 生产调用点一律显式写 `safe_compaction_cutoff_with_policy(..., 策略)`，
+    /// 因为「无法配对时怎么办」是两个调用路径唯一的区别，不该藏在函数名里。
+    fn cutoff(messages: &[ChatMessage], initial: usize) -> usize {
+        safe_compaction_cutoff_with_policy(messages, initial, Unresolvable::KeepOriginal)
+    }
+
     fn assistant_with_tool(id: &str, name: &str) -> ChatMessage {
         ChatMessage::assistant_with_tools(
             "",
@@ -249,7 +247,7 @@ mod tests {
     #[test]
     fn test_no_tool_calls_no_adjustment() {
         let messages = vec![user("hi"), user("hello"), user("world")];
-        let cutoff = safe_compaction_cutoff(&messages, 1);
+        let cutoff = cutoff(&messages, 1);
         assert_eq!(cutoff, 1);
     }
 
@@ -264,7 +262,7 @@ mod tests {
             tool_result("A", "result"),
             user("after"),
         ];
-        let cutoff = safe_compaction_cutoff(&messages, 1);
+        let cutoff = cutoff(&messages, 1);
         assert_eq!(cutoff, 1);
     }
 
@@ -280,7 +278,7 @@ mod tests {
             assistant_with_tool("B", "search"),
             tool_result("B", "result B"),
         ];
-        let cutoff = safe_compaction_cutoff(&messages, 4);
+        let cutoff = cutoff(&messages, 4);
         assert_eq!(cutoff, 3);
     }
 
@@ -301,20 +299,20 @@ mod tests {
             tool_result("C", "r"),
             user("end"),
         ];
-        assert_eq!(safe_compaction_cutoff(&messages, 6), 6);
+        assert_eq!(cutoff(&messages, 6), 6);
         // 修正：cutoff=5 时 tool(C) 的 ToolUse 在 index=4 已被截断，应回退到 4
-        assert_eq!(safe_compaction_cutoff(&messages, 5), 4);
-        assert_eq!(safe_compaction_cutoff(&messages, 4), 4);
-        assert_eq!(safe_compaction_cutoff(&messages, 2), 2);
+        assert_eq!(cutoff(&messages, 5), 4);
+        assert_eq!(cutoff(&messages, 4), 4);
+        assert_eq!(cutoff(&messages, 2), 2);
 
         // cutoff=3: tool(B) 的 ToolUse 在 cutoff=3 之前（index=2）→ 悬空，回退到 2
-        assert_eq!(safe_compaction_cutoff(&messages, 3), 2);
+        assert_eq!(cutoff(&messages, 3), 2);
     }
 
     #[test]
     fn test_cutoff_beyond_length_clamped() {
         let messages = vec![user("hi")];
-        let cutoff = safe_compaction_cutoff(&messages, 100);
+        let cutoff = cutoff(&messages, 100);
         assert_eq!(cutoff, 1); // clamped to messages.len()
     }
 
@@ -322,7 +320,7 @@ mod tests {
     fn test_zero_cutoff_no_rollback() {
         // cutoff=0: 保留所有消息，无悬空
         let messages = vec![assistant_with_tool("A", "f"), tool_result("A", "r")];
-        let cutoff = safe_compaction_cutoff(&messages, 0);
+        let cutoff = cutoff(&messages, 0);
         assert_eq!(cutoff, 0);
     }
 

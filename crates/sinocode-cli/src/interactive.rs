@@ -10,7 +10,7 @@ use super::*;
 pub(crate) fn interactive_startup_confirm(
     project_dir: &mut String,
     config: &SinoCodeConfig,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     use std::io::Write;
 
     // R29-FIX(可信沙箱确认)：向用户确认当前目录为可信沙箱根目录，并展示操作系统 +
@@ -78,8 +78,41 @@ pub(crate) fn interactive_startup_confirm(
     };
     println!("    安全沙箱: 网络访问 {}，严格模式 {}", net, strict);
     println!("  （如需调整: 交互中运行 /config，或修改 config.toml 的 [sandbox]）");
+
+    // 工作区信任确认（安全门禁）：未确认时默认不信任，
+    // 项目内 hooks / 扩展 / MCP / config.toml 均不会加载。
+    let mut trust_granted = false;
+    let workspace = std::path::PathBuf::from(project_dir.as_str());
+    match sinocode_core::workspace_trust_status(&workspace) {
+        sinocode_core::TrustStatus::Trusted => {
+            println!("  ✓ 工作区已信任：项目 hooks/扩展/配置将加载");
+        }
+        sinocode_core::TrustStatus::Untrusted => {
+            println!("  ⚠ 工作区已被标记为不受信任：仅加载全局资源（可用 /trust 重新信任）");
+        }
+        sinocode_core::TrustStatus::Unconfirmed => {
+            println!();
+            println!("{}", cli_color("🛡  项目资源信任确认", "\x1b[1;33m"));
+            println!("  未信任时不会加载项目内 hooks / 扩展 / MCP / config.toml，");
+            println!("  避免克隆来的仓库直接执行命令或改写 base_url。");
+            print!("  是否信任此工作区？[y/N]: ");
+            std::io::stdout().flush().ok();
+            let mut ans = String::new();
+            std::io::stdin().read_line(&mut ans)?;
+            if ans.trim().to_lowercase().starts_with('y') {
+                if sinocode_core::trust_workspace(&workspace, Some("CLI 启动确认")) {
+                    trust_granted = true;
+                    println!("  ✓ 已信任工作区，项目资源将在本次启动加载");
+                } else {
+                    println!("  ⚠ 信任记录写入失败，本次仍按未信任处理");
+                }
+            } else {
+                println!("  ⚠ 保持未信任：项目内 hooks/扩展/配置不会生效（可稍后运行 /trust）");
+            }
+        }
+    }
     println!();
-    Ok(())
+    Ok(trust_granted)
 }
 
 /// 处理交互模式

@@ -121,7 +121,10 @@ fn test_parse_parallel_tasks_accepts_content_and_intent() {
     }))
     .expect("content/intent 别名应被识别");
     assert_eq!(arr.len(), 2);
-    assert_eq!(arr[0]["prompt"], "检查 D:/develop/sinocode 项目与 D:/develop/pi 项目的差距。");
+    assert_eq!(
+        arr[0]["prompt"],
+        "检查 D:/develop/sinocode 项目与 D:/develop/pi 项目的差距。"
+    );
     assert_eq!(arr[0]["description"], "对比两个项目的架构差距");
     assert_eq!(arr[0]["agent_type"], "explore");
     assert_eq!(arr[1]["prompt"], "检查当前项目状态。");

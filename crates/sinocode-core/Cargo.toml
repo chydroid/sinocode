@@ -73,6 +73,7 @@ sinocode-plugins = { workspace = true }
 # 进程标题设置（跨平台，proctitle::set_title）
 # Linux/macOS 修改 argv[0]；Windows 设置控制台窗口标题
 proctitle = "0.1"
+serde_ignored = { workspace = true }
 
 # 平台特定依赖（perf.rs 跨平台负载采样）
 # Unix 使用 libc::getloadavg；Windows 使用 GlobalMemoryStatusEx（kernel32.dll，无需额外依赖）

@@ -97,6 +97,10 @@ impl ModelProvider for MockProvider {
         ProviderType::OpenAI
     }
 
+    fn supports_reasoning_effort(&self) -> bool {
+        true
+    }
+
     fn config(&self) -> &ProviderConfig {
         &self.config
     }

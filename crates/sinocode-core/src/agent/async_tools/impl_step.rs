@@ -352,7 +352,7 @@ impl AgentLoop {
                     for tc in &allowed_concurrent {
                         // v1.0.384：Started 已在本批开头统一发送，以下任何跳过分支都必须
                         // 配对 ToolCallFinished，否则前端工具卡片永久转圈。
-                        let args: serde_json::Value = match serde_json::from_str(
+                        let mut args: serde_json::Value = match serde_json::from_str(
                             &tc.function.arguments,
                         ) {
                             Ok(v) => v,
@@ -419,7 +419,7 @@ impl AgentLoop {
                                 }
                             }
                         };
-                        if self.check_pre_tool_use(&tc.function.name, &args).await {
+                        if self.check_pre_tool_use(&tc.function.name, &mut args).await {
                             // 内置配置文件保护检查
                             if let Some(reason) =
                                 self.check_config_protection(&tc.function.name, &args)
@@ -615,7 +615,8 @@ impl AgentLoop {
                     .await;
 
                 // 解析工具参数
-                let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
+                let mut args: serde_json::Value = match serde_json::from_str(&tc.function.arguments)
+                {
                     Ok(v) => v,
                     Err(e) => {
                         // 尝试修复截断的 JSON
@@ -669,8 +670,8 @@ impl AgentLoop {
                     }
                 };
 
-                // PreToolUse hook 检查
-                if !self.check_pre_tool_use(&tool_name, &args).await {
+                // PreToolUse hook 检查（放行时钩子可能就地改写 args）
+                if !self.check_pre_tool_use(&tool_name, &mut args).await {
                     let hook_reject = "工具调用被 PreToolUse Hook 拒绝".to_string();
                     self.messages
                         .push(ChatMessage::tool_result(&call_id, &hook_reject));
@@ -1119,12 +1120,16 @@ impl AgentLoop {
             //
             // J5-001 硬截断可能切断
             // ToolUse ↔ ToolResult 配对关系，导致保留段开头出现悬空 ToolResult
-            // （引用的 tool_use_id 已被截断）。此处先用 safe_compaction_cutoff
+            // （引用的 tool_use_id 已被截断）。此处先用 safe_compaction_cutoff_with_policy
             // 调整 cutoff，尽量保留配对完整性；剩余无法修复的悬空 ToolResult
-            // 由下方 repair_unpaired_tool_calls 兜底移除。
+            // 由下方 repair_unpaired_tool_calls 兜底移除 —— 因此这里选 KeepOriginal
+            // （保持原 cutoff 继续截断），而不是规则压缩路径的 Abort（放弃压缩）。
             let initial_cutoff = self.messages.len().saturating_sub(20);
-            let cutoff =
-                crate::compaction_safety::safe_compaction_cutoff(&self.messages, initial_cutoff);
+            let cutoff = crate::compaction_safety::safe_compaction_cutoff_with_policy(
+                &self.messages,
+                initial_cutoff,
+                crate::compaction_safety::Unresolvable::KeepOriginal,
+            );
             if cutoff != initial_cutoff {
                 warn!(
                     "safe_compaction_cutoff: cutoff 从 {} 回退到 {} 以保留 ToolUse↔ToolResult 配对",

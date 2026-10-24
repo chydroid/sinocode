@@ -1484,17 +1484,11 @@ pub(crate) async fn stop_inference(
         // 前端在插话时已乐观渲染用户气泡，这里按入队顺序补进会话历史并随
         // 下面的快照落盘，保证当前界面与重开会话后看到的历史一致，下一轮
         // 模型也能读到这些指令。
-        let preserved = preserve_unconsumed_steers(
-            &session_id,
-            &state.current_messages,
-            &state.current_events,
-        )
-        .await;
+        let preserved =
+            preserve_unconsumed_steers(&session_id, &state.current_messages, &state.current_events)
+                .await;
         if preserved > 0 {
-            tracing::info!(
-                "停止推理：{} 条未消费的插话已写入会话历史",
-                preserved
-            );
+            tracing::info!("停止推理：{} 条未消费的插话已写入会话历史", preserved);
         }
 
         // 保存已产生的会话快照：abort 后最终保存逻辑不会执行，
@@ -1909,10 +1903,8 @@ mod stop_preserve_tests {
     /// 且不会重复写入已消费的消息。
     #[tokio::test]
     async fn stop_preserves_unconsumed_user_steers_only() {
-        let dir = std::env::temp_dir().join(format!(
-            "sinocode-gui-stop-preserve-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("sinocode-gui-stop-preserve-{}", std::process::id()));
         std::env::set_var("SINOCODE_SOFT_INTERRUPT_DIR", &dir);
         let sid = "gui_stop_preserve_test";
         soft_interrupt::clear_session(sid);
@@ -1942,7 +1934,11 @@ mod stop_preserve_tests {
             AgentStreamEvent::User { content, .. } if content == "补充一"
         ));
         drop(evs);
-        assert_eq!(soft_interrupt::pending_count(sid), 1, "非用户来源应留在队列");
+        assert_eq!(
+            soft_interrupt::pending_count(sid),
+            1,
+            "非用户来源应留在队列"
+        );
 
         soft_interrupt::clear_session(sid);
         let _ = std::fs::remove_dir_all(&dir);

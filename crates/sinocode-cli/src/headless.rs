@@ -196,12 +196,15 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
     };
 
     // 创建插件运行时（注入 skill_loader 使 read_file 的 skill:// URI 可用）
+    // 未信任工作区只加载全局资源；headless/CI 可用 SINOCODE_TRUST_WORKSPACE=1 显式放行。
+    let plugin_root = std::path::PathBuf::from(&working_dir);
+    let workspace_trusted = sinocode_core::is_workspace_trusted(&plugin_root);
     let plugin_runtime =
-        sinocode_plugins::PluginRuntime::new(std::path::PathBuf::from(&working_dir))
+        sinocode_plugins::PluginRuntime::new(plugin_root.clone(), workspace_trusted)
             .await
             .unwrap_or_else(|e| {
                 warn!("插件运行时初始化失败，使用空实例: {}", e);
-                sinocode_plugins::PluginRuntime::empty(std::path::PathBuf::from(&working_dir))
+                sinocode_plugins::PluginRuntime::empty(plugin_root)
             });
     let plugin_runtime: Arc<tokio::sync::RwLock<sinocode_plugins::PluginRuntime>> =
         Arc::new(tokio::sync::RwLock::new(plugin_runtime));

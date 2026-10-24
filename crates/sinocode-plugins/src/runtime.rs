@@ -39,6 +39,8 @@ pub struct PluginRuntime {
     hook_results: Arc<RwLock<HashMap<String, HookResult>>>,
     /// 运行时宿主扩展（差距 F：registerTool + 动态上下文资源）
     extensions: Vec<HostExtension>,
+    /// 工作区是否已信任；未信任时只加载全局资源
+    trusted: bool,
 }
 
 /// Hook 执行结果（兼容旧接口）
@@ -54,6 +56,12 @@ pub struct HookExecutionResult {
     pub output: Option<String>,
     /// 错误信息
     pub error: Option<String>,
+    /// 本轮请求改写（`{"decision":"modify","updatedInput":{..}}` 等形态解析而来）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_input: Option<serde_json::Value>,
+    /// 本轮附加动态上下文
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additional_context: Option<String>,
     /// 执行耗时（毫秒）
     pub duration_ms: u64,
 }
@@ -66,6 +74,8 @@ impl From<HookResult> for HookExecutionResult {
             success: result.proceed,
             output: result.output,
             error: result.reason,
+            modified_input: result.modified_input,
+            additional_context: result.additional_context,
             duration_ms: result.duration_ms,
         }
     }
@@ -109,9 +119,14 @@ pub struct SkillExecutionResult {
 impl PluginRuntime {
     /// 创建新的插件运行时
     ///
-    /// 从项目根目录加载所有插件（.sinocode/ 和 .claude/）
-    pub async fn new(project_root: PathBuf) -> PluginResult<Self> {
-        let compat = PluginCompatLayer::new(project_root.clone());
+    /// `trusted` 为工作区信任状态：未信任时只加载全局 Skills/Hooks/插件，
+    /// 项目内 `.sinocode` / `.claude` 的 hooks、扩展、指令与 MCP 配置全部跳过。
+    pub async fn new(project_root: PathBuf, trusted: bool) -> PluginResult<Self> {
+        let compat = if trusted {
+            PluginCompatLayer::new(project_root.clone())
+        } else {
+            PluginCompatLayer::new_untrusted(project_root.clone())
+        };
         let plugin = compat.load_all().await?;
 
         // 创建 Hook 管理器并从插件加载 Hook
@@ -121,17 +136,28 @@ impl PluginRuntime {
             hook_manager.register(hook.clone());
         }
 
-        // 尝试从 settings.json 加载 Hook 配置
-        for dir_name in &[".sinocode", ".claude"] {
-            let settings_path = project_root.join(dir_name).join("settings.json");
-            if settings_path.exists() {
-                if let Err(e) = hook_manager.load_from_settings(&settings_path).await {
-                    warn!("从 {} 加载 Hook 配置失败: {}", settings_path.display(), e);
+        // 尝试从 settings.json 加载 Hook 配置（仅信任工作区）
+        if trusted {
+            for dir_name in &[".sinocode", ".claude"] {
+                let settings_path = project_root.join(dir_name).join("settings.json");
+                if settings_path.exists() {
+                    if let Err(e) = hook_manager.load_from_settings(&settings_path).await {
+                        warn!("从 {} 加载 Hook 配置失败: {}", settings_path.display(), e);
+                    }
                 }
             }
+        } else {
+            warn!(
+                "工作区 {:?} 未确认信任：仅加载全局 Skills/Hooks/插件，项目内 hooks/扩展/指令/MCP 已跳过",
+                project_root
+            );
         }
 
-        let extensions = load_extensions_from_dir(&project_root);
+        let extensions = if trusted {
+            load_extensions_from_dir(&project_root)
+        } else {
+            Vec::new()
+        };
 
         info!(
             "插件运行时初始化完成: {} 个 Skills, {} 个 Hooks, {} 个命令, {} 个 Subagents, {} 个扩展({} 工具/{} 资源)",
@@ -147,6 +173,7 @@ impl PluginRuntime {
         Ok(Self {
             plugin,
             project_root,
+            trusted,
             hook_manager: Arc::new(RwLock::new(hook_manager)),
             hook_results: Arc::new(RwLock::new(HashMap::new())),
             extensions,
@@ -158,6 +185,7 @@ impl PluginRuntime {
         Self {
             plugin: ClaudeCodePlugin::empty(),
             project_root,
+            trusted: false,
             hook_manager: Arc::new(RwLock::new(HookManager::new())),
             hook_results: Arc::new(RwLock::new(HashMap::new())),
             extensions: Vec::new(),
@@ -166,7 +194,11 @@ impl PluginRuntime {
 
     /// 重新加载插件
     pub async fn reload(&mut self) -> PluginResult<()> {
-        let compat = PluginCompatLayer::new(self.project_root.clone());
+        let compat = if self.trusted {
+            PluginCompatLayer::new(self.project_root.clone())
+        } else {
+            PluginCompatLayer::new_untrusted(self.project_root.clone())
+        };
         self.plugin = compat.load_all().await?;
         self.hook_results.write().await.clear();
 
@@ -178,15 +210,17 @@ impl PluginRuntime {
         }
 
         // R13-F17: 重新加载 settings.json 中的 Hook 配置（与 new() 保持一致）
-        for dir_name in &[".sinocode", ".claude"] {
-            let settings_path = self.project_root.join(dir_name).join("settings.json");
-            if settings_path.exists() {
-                if let Err(e) = hook_manager.load_from_settings(&settings_path).await {
-                    warn!(
-                        "reload: 从 {} 加载 Hook 配置失败: {}",
-                        settings_path.display(),
-                        e
-                    );
+        if self.trusted {
+            for dir_name in &[".sinocode", ".claude"] {
+                let settings_path = self.project_root.join(dir_name).join("settings.json");
+                if settings_path.exists() {
+                    if let Err(e) = hook_manager.load_from_settings(&settings_path).await {
+                        warn!(
+                            "reload: 从 {} 加载 Hook 配置失败: {}",
+                            settings_path.display(),
+                            e
+                        );
+                    }
                 }
             }
         }
@@ -194,7 +228,11 @@ impl PluginRuntime {
         *self.hook_manager.write().await = hook_manager;
 
         // 重新扫描宿主扩展（工具/资源的增删随热重载生效）
-        self.extensions = load_extensions_from_dir(&self.project_root);
+        self.extensions = if self.trusted {
+            load_extensions_from_dir(&self.project_root)
+        } else {
+            Vec::new()
+        };
 
         info!("插件运行时重新加载完成");
         Ok(())
@@ -208,6 +246,11 @@ impl PluginRuntime {
     /// 获取项目根目录路径
     pub fn project_root(&self) -> &std::path::Path {
         &self.project_root
+    }
+
+    /// 工作区是否已信任（未信任时项目资源未被加载）
+    pub fn is_trusted(&self) -> bool {
+        self.trusted
     }
 
     /// 获取所有规则
@@ -240,34 +283,25 @@ impl PluginRuntime {
         };
         // 读锁已释放
 
-        // 转换为兼容的 HookExecutionResult
+        // 转换为兼容的 HookExecutionResult（注入/改写载荷一并带上）
         let compat_results: Vec<HookExecutionResult> = results
-            .into_iter()
+            .iter()
             .map(|r| HookExecutionResult {
                 hook_name: r.hook_name.clone(),
                 event: event.clone(),
                 success: r.proceed,
                 output: r.output.clone(),
                 error: r.reason.clone(),
+                modified_input: r.modified_input.clone(),
+                additional_context: r.additional_context.clone(),
                 duration_ms: r.duration_ms,
             })
             .collect();
 
         // 缓存结果（读锁已释放，安全获取写锁）
         let mut cache = self.hook_results.write().await;
-        for result in &compat_results {
-            cache.insert(
-                result.hook_name.clone(),
-                HookResult {
-                    hook_name: result.hook_name.clone(),
-                    proceed: result.success,
-                    reason: result.error.clone(),
-                    modified_input: None,
-                    output: result.output.clone(),
-                    additional_context: None,
-                    duration_ms: result.duration_ms,
-                },
-            );
+        for result in results {
+            cache.insert(result.hook_name.clone(), result);
         }
 
         compat_results
@@ -275,7 +309,9 @@ impl PluginRuntime {
 
     /// 检查 Hook 是否允许操作继续
     ///
-    /// 如果任何 Hook 返回 "deny" 或执行失败，则操作被阻止
+    /// 拒绝判定以 `proceed` 为准（stdout 的 deny 文本与 JSON 载荷在解析阶段已折算），
+    /// 执行失败同样阻止。保留对 `output` 的一次兜底扫描：本结构的调用方也可能手工
+    /// 组装结果，此时用与解析阶段相同的谓词，不另立规则。
     pub fn should_proceed(&self, results: &[HookExecutionResult]) -> bool {
         for result in results {
             // 执行失败的 Hook 阻止操作
@@ -284,14 +320,8 @@ impl PluginRuntime {
                 return false;
             }
 
-            // 输出包含 "deny" 关键词（作为单词前缀）的 Hook 阻止操作
             if let Some(ref output) = result.output {
-                let trimmed = output.trim().to_lowercase();
-                if trimmed == "deny"
-                    || trimmed
-                        .split_whitespace()
-                        .any(|word| word.starts_with("deny"))
-                {
+                if crate::hooks::stdout_text_denies(output) {
                     warn!("Hook '{}' 返回 deny，操作被阻止", result.hook_name);
                     return false;
                 }
@@ -1274,6 +1304,7 @@ mod tests {
                 },
             ],
             mcp_servers: HashMap::new(),
+            source: crate::resolution::ResourceSource::Unknown,
         };
 
         // 创建 Hook 管理器
@@ -1288,6 +1319,7 @@ mod tests {
             hook_manager: Arc::new(RwLock::new(hook_manager)),
             hook_results: Arc::new(RwLock::new(HashMap::new())),
             extensions: Vec::new(),
+            trusted: true,
         }
     }
 
@@ -1397,25 +1429,24 @@ mod tests {
 
     // ---- Hook 结果判断测试 ----
 
+    fn compat_result(name: &str, success: bool, output: Option<&str>) -> HookExecutionResult {
+        HookExecutionResult {
+            hook_name: name.to_string(),
+            event: HookEvent::PreToolUse,
+            success,
+            output: output.map(|s| s.to_string()),
+            error: None,
+            modified_input: None,
+            additional_context: None,
+            duration_ms: 10,
+        }
+    }
+
     #[test]
     fn test_should_proceed_all_success() {
         let results = vec![
-            HookExecutionResult {
-                hook_name: "hook1".to_string(),
-                event: HookEvent::PreToolUse,
-                success: true,
-                output: Some("allowed".to_string()),
-                error: None,
-                duration_ms: 10,
-            },
-            HookExecutionResult {
-                hook_name: "hook2".to_string(),
-                event: HookEvent::PreToolUse,
-                success: true,
-                output: Some("ok".to_string()),
-                error: None,
-                duration_ms: 5,
-            },
+            compat_result("hook1", true, Some("allowed")),
+            compat_result("hook2", true, Some("ok")),
         ];
 
         let runtime = create_test_runtime();
@@ -1424,14 +1455,7 @@ mod tests {
 
     #[test]
     fn test_should_proceed_deny_output() {
-        let results = vec![HookExecutionResult {
-            hook_name: "hook1".to_string(),
-            event: HookEvent::PreToolUse,
-            success: true,
-            output: Some("deny".to_string()),
-            error: None,
-            duration_ms: 10,
-        }];
+        let results = vec![compat_result("hook1", true, Some("deny"))];
 
         let runtime = create_test_runtime();
         assert!(!runtime.should_proceed(&results));
@@ -1439,14 +1463,11 @@ mod tests {
 
     #[test]
     fn test_should_proceed_deny_in_output() {
-        let results = vec![HookExecutionResult {
-            hook_name: "hook1".to_string(),
-            event: HookEvent::PreToolUse,
-            success: true,
-            output: Some("Operation deny: not allowed".to_string()),
-            error: None,
-            duration_ms: 10,
-        }];
+        let results = vec![compat_result(
+            "hook1",
+            true,
+            Some("Operation deny: not allowed"),
+        )];
 
         let runtime = create_test_runtime();
         assert!(!runtime.should_proceed(&results));
@@ -1455,12 +1476,8 @@ mod tests {
     #[test]
     fn test_should_proceed_failed_hook() {
         let results = vec![HookExecutionResult {
-            hook_name: "hook1".to_string(),
-            event: HookEvent::PreToolUse,
-            success: false,
-            output: None,
             error: Some("command not found".to_string()),
-            duration_ms: 10,
+            ..compat_result("hook1", false, None)
         }];
 
         let runtime = create_test_runtime();
@@ -1471,6 +1488,31 @@ mod tests {
     fn test_should_proceed_empty_results() {
         let runtime = create_test_runtime();
         assert!(runtime.should_proceed(&[]));
+    }
+
+    /// 兼容层不得丢弃结构化载荷：注入与请求改写要跟着结果一起交给调用方
+    #[test]
+    fn hook_execution_result_carries_structured_payload() {
+        let payload = HookResult {
+            hook_name: "h".to_string(),
+            proceed: true,
+            reason: None,
+            modified_input: Some(serde_json::json!({"model": "gpt-x"})),
+            output: Some(r#"{"decision":"modify","updatedInput":{"model":"gpt-x"}}"#.to_string()),
+            additional_context: Some("注意：生产环境".to_string()),
+            duration_ms: 3,
+        };
+        let compat = HookExecutionResult::from(payload);
+        assert!(compat.success);
+        assert_eq!(compat.additional_context.as_deref(), Some("注意：生产环境"));
+        assert_eq!(
+            compat.modified_input.as_ref().map(|v| v["model"].as_str()),
+            Some(Some("gpt-x"))
+        );
+        assert_eq!(
+            compat.modified_input.as_ref().map(|v| v["model"].as_str()),
+            Some(Some("gpt-x"))
+        );
     }
 
     // ---- 命令列表测试 ----
@@ -1696,7 +1738,7 @@ mod tests {
         )
         .unwrap();
 
-        let runtime = PluginRuntime::new(root.to_path_buf()).await.unwrap();
+        let runtime = PluginRuntime::new(root.to_path_buf(), true).await.unwrap();
 
         // 验证项目指令
         assert_eq!(

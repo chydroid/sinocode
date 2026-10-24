@@ -80,6 +80,158 @@ async fn test_run_command_returns_early_on_detached_child() {
     );
 }
 
+/// v1.0.505：长输出命令必须「有界内存 + 全量落盘 + 可分页取回」。
+///
+/// 此前 stdout 在内存里限到 10MB 且超限即永久丢弃，而模型只看到 smart 截断后的
+/// 50KB —— 花 15MB 内存换 60KB 信息，还丢掉可取回性。现在头 128KB + 滚动尾 384KB
+/// 驻留内存，越过 512KB 的部分逐字节写入 `.sinocode/cmd-output/`，模型可用
+/// `read_file` 找回内存窗口之外的行。
+#[tokio::test]
+async fn test_run_command_spills_large_output_to_readable_file() {
+    let temp_dir = tempfile::tempdir().unwrap();
+
+    // ~1.2MB 输出源，首/中/末各埋一个锚点：头部锚点验证「第一处失败不丢」，
+    // 中部锚点只能从落盘文件找回，尾部锚点验证最新输出仍在。
+    let mut lines: Vec<String> = (0..20_000)
+        .map(|i| format!("line {:0>6} {}", i, "p".repeat(40)))
+        .collect();
+    lines[0] = "FIRST_LINE_anchor".to_string();
+    lines[10_000] = "MIDDLE_LINE_anchor".to_string();
+    lines[19_999] = "LAST_LINE_anchor".to_string();
+    std::fs::write(temp_dir.path().join("big.txt"), lines.join("\n")).unwrap();
+
+    let command = if cfg!(target_os = "windows") {
+        "type big.txt"
+    } else {
+        "cat big.txt"
+    };
+    let registry = Arc::new(ToolRegistry::default());
+    // 落盘累加器挂在**流式读取路径**上（CLI/GUI 的 agent 循环都带 output_callback）
+    let mut context = test_context(temp_dir.path());
+    context.output_callback = Arc::new(std::sync::RwLock::new(Some(Arc::new(
+        |_stream: &str, _text: &str| {},
+    ))));
+    let executor = ToolExecutor::new(registry, context);
+    let result = executor
+        .execute("run_command", &serde_json::json!({"command": command}))
+        .await
+        .expect("cat/type 应成功");
+    let content = result.content.unwrap_or_default();
+
+    assert!(
+        content.contains("FIRST_LINE_anchor"),
+        "头部预算必须保住开头：{}",
+        &content[..content.len().min(300)]
+    );
+    assert!(content.contains("LAST_LINE_anchor"), "尾部必须保住最新输出");
+    assert!(
+        content.contains("已全量写入"),
+        "结果里必须给出落盘路径与取回方式：{}",
+        &content[content.len().saturating_sub(600)..]
+    );
+
+    // 内存窗口之外的中间行，只能从落盘文件找回
+    let out_dir = temp_dir.path().join(".sinocode").join("cmd-output");
+    let spilled: Vec<std::path::PathBuf> = std::fs::read_dir(&out_dir)
+        .expect("应已创建落盘目录")
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(spilled.len(), 1, "一次命令只应产生一个落盘文件");
+    let full = std::fs::read_to_string(&spilled[0]).unwrap();
+    assert!(
+        full.contains("MIDDLE_LINE_anchor"),
+        "落盘文件必须含完整输出（含被滚出内存窗口的部分）"
+    );
+    assert!(
+        full.len() > 1_000_000,
+        "落盘的应是全量而非截断后的内容，实际 {} 字节",
+        full.len()
+    );
+}
+
+/// v1.0.505：小输出不得落盘，也不得出现任何落盘标注（避免噪音与无谓 IO）。
+#[tokio::test]
+async fn test_run_command_small_output_does_not_spill() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(ToolRegistry::default());
+    let mut context = test_context(temp_dir.path());
+    context.output_callback = Arc::new(std::sync::RwLock::new(Some(Arc::new(
+        |_stream: &str, _text: &str| {},
+    ))));
+    let executor = ToolExecutor::new(registry, context);
+
+    let result = executor
+        .execute(
+            "run_command",
+            &serde_json::json!({"command": "echo spool_probe"}),
+        )
+        .await
+        .expect("echo 应成功");
+    let content = result.content.unwrap_or_default();
+    assert!(content.contains("spool_probe"), "实际: {content}");
+    assert!(
+        !content.contains("已全量写入"),
+        "未越阈值不应给出落盘说明：{content}"
+    );
+    assert!(
+        !temp_dir.path().join(".sinocode").exists(),
+        "未越阈值不应创建落盘目录"
+    );
+}
+
+/// v1.0.505 回归：非流式路径（无 output_callback，即 headless CLI 与 sinocode-server）
+/// 在 Windows 上曾**先等进程退出、后排管道**。匿名管道缓冲约 64KB，子进程写满即阻塞在
+/// WriteFile，等待方又在等它退出 → 双向死锁，命令到超时被 Job 终止，**已产出的输出全丢**，
+/// 表现为「命令执行超时」而非截断。headless 下任何输出 >64KB 的命令（`cargo build` 很常见）
+/// 都会中招。现在管道由读线程并发排空，并带 32MB 驻留上限。
+#[tokio::test]
+async fn test_run_command_non_streaming_large_output_does_not_deadlock() {
+    let temp_dir = tempfile::tempdir().unwrap();
+
+    let mut lines: Vec<String> = (0..20_000)
+        .map(|i| format!("line {:0>6} {}", i, "q".repeat(40)))
+        .collect();
+    lines[0] = "NONSTREAM_FIRST_anchor".to_string();
+    lines[19_999] = "NONSTREAM_LAST_anchor".to_string();
+    std::fs::write(temp_dir.path().join("big.txt"), lines.join("\n")).unwrap();
+
+    let command = if cfg!(target_os = "windows") {
+        "type big.txt"
+    } else {
+        "cat big.txt"
+    };
+    let registry = Arc::new(ToolRegistry::default());
+    // 故意**不装** output_callback → 走 run_command_with_process_tree 非流式路径
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+    let start = std::time::Instant::now();
+    let result = executor
+        .execute(
+            "run_command",
+            &serde_json::json!({"command": command, "timeout_ms": 60000u64}),
+        )
+        .await
+        .expect("约 1MB 输出必须正常返回，不得因管道死锁而超时");
+    let elapsed = start.elapsed();
+    let content = result.content.unwrap_or_default();
+
+    assert!(
+        elapsed < std::time::Duration::from_secs(30),
+        "死锁会在超时点返回，实测耗时 {elapsed:?}"
+    );
+    assert!(
+        content.contains("NONSTREAM_FIRST_anchor"),
+        "首行必须可见：{}",
+        &content[..content.len().min(300)]
+    );
+    assert!(
+        content.contains("NONSTREAM_LAST_anchor"),
+        "末行必须可见（截断保尾部）：{}",
+        &content[content.len().saturating_sub(300)..]
+    );
+}
+
 #[tokio::test]
 async fn test_run_command_background() {
     let temp_dir = tempfile::tempdir().unwrap();

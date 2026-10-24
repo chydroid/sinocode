@@ -60,29 +60,36 @@ const DEBOUNCE_MS: u64 = 500;
 /// - 持有 `ConfigWatcher` 实例期间，监听持续生效
 /// - drop `ConfigWatcher` 后，监听停止，所有 `Receiver` 收到关闭信号
 pub struct ConfigWatcher {
-    /// notify watcher（drop 即停止监听）
-    /// None 表示监听启动失败（如目录不存在），但 watch channel 仍可用
-    _watcher: Option<RecommendedWatcher>,
+    /// notify watchers（drop 即停止监听）
+    /// 空表示监听启动失败（如目录不存在），但 watch channel 仍可用。
+    /// 用户级与项目级配置可能位于不同目录，因此按目录各持一个 watcher。
+    _watchers: Vec<RecommendedWatcher>,
 }
 
 impl ConfigWatcher {
-    /// 创建并启动配置监听器
+    /// 创建并启动配置监听器（单个文件）
     ///
     /// # 参数
     /// - `config_path`: 要监听的 config.toml 路径
     /// - `initial_config`: 初始配置（作为 watch channel 的初始值和对比基准）
+    pub fn start(
+        config_path: PathBuf,
+        initial_config: SinoCodeConfig,
+    ) -> (Self, watch::Receiver<SinoCodeConfig>) {
+        Self::start_paths(vec![config_path], initial_config)
+    }
+
+    /// 创建并启动配置监听器（多个文件，按优先级从低到高深合并）
     ///
-    /// # 返回
-    /// - `ConfigWatcher`: 监听器实例（drop 即停止）
-    /// - `watch::Receiver<SinoCodeConfig>`: 配置变更订阅接收端
+    /// 配置生效顺序与 `SinoCodeConfig::load()` 一致：靠后的文件覆盖靠前的文件。
+    /// 任一文件所在目录监听失败只告警，不影响其余文件。
     ///
     /// # 注意
     ///
-    /// 如果监听启动失败（如目录不存在、权限不足），会记录警告并返回 `_watcher=None`
-    /// 的 ConfigWatcher。watch channel 仍然有效，只是不会触发任何更新。调用方可以
-    /// 继续使用 receiver 获取初始配置。
-    pub fn start(
-        config_path: PathBuf,
+    /// 监听启动失败（目录不存在、权限不足）时记录警告并返回空 watchers 的
+    /// 实例。watch channel 仍然有效，只是不会触发任何更新。
+    pub fn start_paths(
+        paths: Vec<PathBuf>,
         initial_config: SinoCodeConfig,
     ) -> (Self, watch::Receiver<SinoCodeConfig>) {
         let (tx, rx) = watch::channel(initial_config.clone());
@@ -91,73 +98,90 @@ impl ConfigWatcher {
         // UnboundedSender::send() 可在同步上下文调用，不会阻塞
         let (event_tx, event_rx) = mpsc::unbounded_channel::<()>();
 
-        // 监听 config.toml 所在目录（而非文件本身）
-        // 原因：Windows 上编辑器常通过"写临时文件 + rename"保存，直接监听文件
-        // 会在 rename 后丢失事件。监听目录则能捕获 rename 事件。
-        let watch_dir: PathBuf = config_path
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
+        let mut watchers = Vec::new();
+        for config_path in &paths {
+            // 监听 config.toml 所在目录（而非文件本身）
+            // 原因：Windows 上编辑器常通过"写临时文件 + rename"保存，直接监听文件
+            // 会在 rename 后丢失事件。监听目录则能捕获 rename 事件。
+            let watch_dir: PathBuf = config_path
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
 
-        let config_file_name = config_path
-            .file_name()
-            .map(|n| n.to_os_string())
-            .unwrap_or_default();
+            let config_file_name = config_path
+                .file_name()
+                .map(|n| n.to_os_string())
+                .unwrap_or_default();
 
-        // 创建 notify watcher
-        let watcher_result = RecommendedWatcher::new(
-            move |res: notify::Result<Event>| {
-                if let Ok(event) = res {
-                    // 只关心涉及 config 文件的事件
-                    let involves_config = event.paths.iter().any(|p| {
-                        p.file_name()
-                            .map(|n| n == config_file_name.as_os_str())
-                            .unwrap_or(false)
-                    });
-                    if involves_config {
-                        // 通知异步任务去重载
-                        // R11-DEEP-005: 不再静默丢弃 send 错误。send 失败唯一原因是
-                        // event_rx 已 drop（reload 任务退出，通常发生在 ConfigWatcher 被
-                        // drop 时）。这种情况下记录 debug 日志便于排障，不报错。
-                        if let Err(e) = event_tx.send(()) {
-                            tracing::debug!("配置监听事件转发失败（reload 任务已退出？）: {}", e);
+            let event_tx = event_tx.clone();
+            let watcher_result = RecommendedWatcher::new(
+                move |res: notify::Result<Event>| {
+                    if let Ok(event) = res {
+                        // 只关心涉及 config 文件的事件
+                        let involves_config = event.paths.iter().any(|p| {
+                            p.file_name()
+                                .map(|n| n == config_file_name.as_os_str())
+                                .unwrap_or(false)
+                        });
+                        if involves_config {
+                            // R11-DEEP-005: 不再静默丢弃 send 错误。send 失败唯一原因是
+                            // event_rx 已 drop（reload 任务退出，通常发生在 ConfigWatcher 被
+                            // drop 时）。这种情况下记录 debug 日志便于排障，不报错。
+                            if let Err(e) = event_tx.send(()) {
+                                tracing::debug!(
+                                    "配置监听事件转发失败（reload 任务已退出？）: {}",
+                                    e
+                                );
+                            }
                         }
                     }
-                }
-            },
-            NotifyConfig::default(),
-        );
-
-        let mut watcher = match watcher_result {
-            Ok(w) => w,
-            Err(e) => {
-                warn!("创建配置文件监听器失败: {}, 配置热重载未启用", e);
-                // 仍然返回 watch channel（含初始配置），但不监听文件
-                return (Self { _watcher: None }, rx);
-            }
-        };
-
-        // 启动监听
-        if let Err(e) = watcher.watch(&watch_dir, RecursiveMode::NonRecursive) {
-            warn!(
-                "启动配置文件监听失败 (dir={:?}): {}, 配置热重载未启用",
-                watch_dir, e
+                },
+                NotifyConfig::default(),
             );
-            return (Self { _watcher: None }, rx);
+
+            let mut watcher = match watcher_result {
+                Ok(w) => w,
+                Err(e) => {
+                    warn!(
+                        "创建配置文件监听器失败 ({:?}): {}, 该来源热重载未启用",
+                        config_path, e
+                    );
+                    continue;
+                }
+            };
+
+            if let Err(e) = watcher.watch(&watch_dir, RecursiveMode::NonRecursive) {
+                warn!(
+                    "启动配置文件监听失败 (dir={:?}): {}, 该来源热重载未启用",
+                    watch_dir, e
+                );
+                continue;
+            }
+
+            info!(
+                "配置热重载监听: {:?} (debounce={}ms)",
+                config_path, DEBOUNCE_MS
+            );
+            watchers.push(watcher);
         }
 
-        info!(
-            "配置热重载已启用，监听: {:?} (debounce={}ms)",
-            config_path, DEBOUNCE_MS
-        );
+        if watchers.is_empty() {
+            debug!("未启用任何配置热重载监听（配置目录不存在或无权限）");
+            return (
+                Self {
+                    _watchers: Vec::new(),
+                },
+                rx,
+            );
+        }
 
         // 启动 debounce + reload 任务
-        // 任务持有 tx，watcher 持有 event_tx（通过闭包）
+        // 任务持有 tx，watchers 持有 event_tx（通过闭包）
         // 当 ConfigWatcher 被 drop 时：
-        //   1. watcher 被 drop → 闭包被 drop → event_tx 被 drop
+        //   1. watchers 被 drop → 闭包被 drop → event_tx 被 drop
         //   2. event_rx.recv() 返回 None → 任务退出
         //   3. tx 被 drop → watch channel 关闭
-        let reload_config_path = config_path.clone();
+        let reload_paths = paths;
         tokio::spawn(async move {
             let mut event_rx = event_rx;
             let mut last_config_toml = serialize_config(&initial_config);
@@ -197,25 +221,19 @@ impl ConfigWatcher {
                     }
                 }
 
-                // 重载配置
-                debug!("检测到配置文件变更，重载中: {:?}", reload_config_path);
-                let mut new_config = match SinoCodeConfig::load_from_file(&reload_config_path) {
-                    Ok(c) => c,
+                // 重载配置：按启动时确定的来源列表深合并
+                // （try_load_merged_from_paths 内部已应用环境变量覆盖与 api_keys
+                //   规范化，与 SinoCodeConfig::load() 保持一致）
+                debug!("检测到配置文件变更，重载中: {:?}", reload_paths);
+                let new_config = match SinoCodeConfig::try_load_merged_from_paths(&reload_paths) {
+                    Ok(config) => config,
                     Err(e) => {
-                        warn!("配置重载失败 {:?}: {}", reload_config_path, e);
+                        // 例如编辑器写入过程中的瞬时半截文件：跳过本次重载，
+                        // 不要用默认配置覆盖正在运行的配置
+                        warn!("配置重载失败 {:?}: {}，跳过本次更新", reload_paths, e);
                         continue;
                     }
                 };
-
-                // M14 加固：应用环境变量覆盖与 api_keys 规范化
-                // 与 SinoCodeConfig::load() 保持一致，避免热重载后丢失 env 覆盖
-                // （例如 SINOCODE_DEFAULT_MODEL 设置后，reload 不能用文件值覆盖 env 值）
-                new_config.apply_env_overrides();
-                new_config.api_keys = new_config
-                    .api_keys
-                    .drain()
-                    .map(|(k, v)| (k.to_lowercase(), v))
-                    .collect();
 
                 // 防循环：通过 TOML 序列化对比新旧配置
                 let new_toml = serialize_config(&new_config);
@@ -225,7 +243,7 @@ impl ConfigWatcher {
                 }
 
                 last_config_toml = new_toml;
-                info!("配置已热重载: {:?}", reload_config_path);
+                info!("配置已热重载: {:?}", reload_paths);
 
                 // 配置热重载后记录缓存失效
                 // 热重载的配置变更（如 default_model、tools 列表）会改变 system prompt 前缀，
@@ -234,7 +252,7 @@ impl ConfigWatcher {
                     "config_reload",
                     &format!(
                         "配置热重载: {:?}（system prompt 前缀可能已变更）",
-                        reload_config_path
+                        reload_paths
                     ),
                 );
 
@@ -254,7 +272,7 @@ impl ConfigWatcher {
 
         (
             Self {
-                _watcher: Some(watcher),
+                _watchers: watchers,
             },
             rx,
         )

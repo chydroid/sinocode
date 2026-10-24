@@ -54,8 +54,11 @@ impl AgentLoop {
                 request = request.with_tools(tools_snapshot);
                 request = request.with_tool_choice(sinocode_models::types::ToolChoice::Auto);
             }
-            request = request.with_max_tokens(self.provider.max_output_tokens());
+            request = request.with_max_tokens(self.effective_max_output_tokens());
             request = request.with_temperature(0.2);
+            if let Some(effort) = self.effective_reasoning_effort() {
+                request = request.with_reasoning_effort(effort);
+            }
 
             // 推理（带超时）
             let inference_timeout =
@@ -1484,7 +1487,6 @@ impl AgentLoop {
             Exec {
                 tool_name: String,
                 args: serde_json::Value,
-                dup_key: String,
             },
         }
 
@@ -1513,7 +1515,7 @@ impl AgentLoop {
                 ));
                 continue;
             }
-            let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
+            let mut args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
                 Ok(v) => v,
                 Err(e) => {
                     tracing::warn!("工具参数 JSON 解析失败: {} (工具: {})", e, tool_name);
@@ -1565,8 +1567,8 @@ impl AgentLoop {
                 pending.push(Pending::Skip(reason));
                 continue;
             }
-            // PreToolUse hook 检查
-            if !self.check_pre_tool_use(tool_name, &args).await {
+            // PreToolUse hook 检查（放行时钩子可能就地改写 args）
+            if !self.check_pre_tool_use(tool_name, &mut args).await {
                 pending.push(Pending::Skip("工具调用被 PreToolUse Hook 拒绝".to_string()));
                 continue;
             }
@@ -1662,7 +1664,6 @@ impl AgentLoop {
             pending.push(Pending::Exec {
                 tool_name: tool_name.clone(),
                 args: args.clone(),
-                dup_key,
             });
             exec_batch.push((idx, tool_name.clone(), args));
         }
@@ -1741,11 +1742,7 @@ impl AgentLoop {
                     self.messages
                         .push(ChatMessage::tool_result(&tool_calls[idx].id, text));
                 }
-                Pending::Exec {
-                    tool_name,
-                    args,
-                    dup_key,
-                } => {
+                Pending::Exec { tool_name, args } => {
                     let tc = &tool_calls[idx];
                     let (result, tool_elapsed_ms) =
                         results_by_idx.remove(&idx).unwrap_or_else(|| {
@@ -1787,116 +1784,39 @@ impl AgentLoop {
                     }
                     match result {
                         Ok(mut exec_result) => {
-                            if exec_result.success {
-                                self.clear_write_failures_after_mutation(&tool_name, &args);
-                            }
-                            if exec_result.success {
-                                self.record_write_success(&tool_name, &args);
-                            }
-                            if exec_result.success && self.is_readonly_tool(&tool_name) {
-                                self.turn_executed_calls.insert(dup_key, tc.id.clone());
-                            }
+                            // 异步工具占位：与 GUI `finalize_tool_call` 共用同一实现
+                            // （消息 + 日志 + ToolExecuted 事件，不发 ToolCallFinished）
                             self.maybe_spawn_background_watch(tc, &mut exec_result);
-
-                            // 异步工具占位阶段：与 `finalize_tool_call` 同一约定
-                            // （不发 ToolCallFinished，完成时再回填真实结果）。
-                            if let Some(pending) = exec_result.async_pending.clone() {
-                                let text = exec_result.content.clone().unwrap_or_default();
-                                let text = if text.is_empty() {
-                                    format!(
-                                        "已转入后台执行（{}），结果会在完成后自动回填到本条结果中。",
-                                        pending.label
-                                    )
-                                } else {
-                                    text
-                                };
-                                let _ = self
-                                    .event_tx
-                                    .send(AgentStreamEvent::ToolExecuted {
-                                        tool_name: tool_name.clone(),
-                                        result: text.clone(),
-                                        is_error: false,
-                                        async_pending: true,
-                                    })
-                                    .await;
-                                self.messages.push(ChatMessage::tool_result(&tc.id, &text));
+                            if self
+                                .try_tool_async_placeholder(tc, &tool_name, &mut exec_result)
+                                .await
+                            {
                                 continue;
                             }
 
-                            if tool_name == "todo_write" && exec_result.success {
-                                self.sync_task_steps_from_todo_write(&args).await;
-                            }
-                            let raw_content = if exec_result.success {
-                                self.state.consecutive_tool_failures = 0;
-                                crate::tool_cooldown::record_success(&tool_name);
-                                exec_result.content.unwrap_or_default()
-                            } else {
-                                let err_msg = exec_result.error.as_deref().unwrap_or("未知错误");
-                                if self.is_readonly_tool(&tool_name) {
-                                    debug!(
-                                        "只读工具 '{}' 失败（不触发冷却/失败上限）: {}",
-                                        tool_name, err_msg
-                                    );
-                                } else {
-                                    if !ToolErrorClass::from_error_message(err_msg).is_recoverable()
-                                    {
-                                        self.state.consecutive_tool_failures += 1;
-                                    }
-                                    self.record_write_failure(&tool_name, &args, err_msg);
-                                    let cooldown_snap = crate::tool_cooldown::record_failure(
-                                        &tool_name, None, None,
-                                    );
-                                    if cooldown_snap.is_cooling_down {
-                                        warn!(
-                                            "工具 '{}' 进入冷却（第 {} 次，剩余 {} 秒）",
-                                            tool_name,
-                                            cooldown_snap.cooldown_count,
-                                            cooldown_snap.cooldown_remaining_secs
-                                        );
-                                    }
-                                }
-                                format!("工具执行失败: {}", err_msg)
-                            };
-
-                            let mut raw_content = raw_content;
-                            if exec_result.success && !raw_content.is_empty() {
-                                let fingerprint = Self::tool_result_fingerprint(&raw_content);
-                                if let Some(existing_id) =
-                                    self.turn_result_fingerprints.get(&fingerprint).cloned()
-                                {
-                                    raw_content = format!(
-                                        "[重复工具结果已省略: 与本轮 tool_call_id={} 的输出完全一致。\
-                                         如需完整内容，可用 read_tool_result 工具按该 ID 分页读取]",
-                                        existing_id
-                                    );
-                                } else {
-                                    self.turn_result_fingerprints
-                                        .insert(fingerprint, tc.id.clone());
-                                    self.store_tool_result(&tc.id, &raw_content);
-                                }
-                            }
-
-                            let result_content = crate::context::guard_context_overflow(
+                            let success = exec_result.success;
+                            let error_msg = exec_result.error.clone();
+                            // 记账与 GUI 共用：断路器 / 连续失败 / 冷却 / 写熔断 / 复用表
+                            self.record_tool_outcome(
+                                &tc.id,
                                 &tool_name,
-                                &raw_content,
-                                self.context.token_usage(),
-                                self.context.budget().total_capacity,
-                            );
-                            let result_content = crate::context::cap_tool_output_for_history(
-                                &tool_name,
-                                &result_content,
-                            );
-                            let result_content = if result_content != raw_content
-                                && !result_content.starts_with("[重复工具结果已省略")
-                            {
-                                format!(
-                                    "{}\n\n[完整结果已暂存于本地，可用 read_tool_result 工具读取 \
-                                     tool_call_id={} 的完整内容（分页）]",
-                                    result_content, tc.id
+                                &args,
+                                success,
+                                error_msg.as_deref(),
+                            )
+                            .await;
+
+                            // 内容整形与 GUI 共用：轮询/同轮去重、编辑后钩子、封顶、截断提示
+                            let result_content = self
+                                .shape_tool_result_content(
+                                    tc,
+                                    &tool_name,
+                                    &args,
+                                    success,
+                                    error_msg.as_deref(),
+                                    exec_result.content.clone().unwrap_or_default(),
                                 )
-                            } else {
-                                result_content
-                            };
+                                .await;
                             self.messages
                                 .push(ChatMessage::tool_result(&tc.id, &result_content));
 
@@ -1936,25 +1856,20 @@ impl AgentLoop {
                                 })
                                 .await;
 
-                            self.log_entry(LogEntry::ToolResult {
-                                tool_call_id: tc.id.clone(),
-                                tool_name: tc.function.name.clone(),
-                                content: result_content.clone(),
-                                success: exec_result.success,
-                                timestamp: chrono::Utc::now().to_rfc3339(),
-                            });
-                            self.record_tool_token_usage(
+                            // 副作用与 GUI 共用：token 审计 / hooks / 文件活动 / 事件总线 /
+                            // 日志 / 软中断
+                            self.record_tool_result_effects(
+                                tc,
                                 &tool_name,
-                                &tc.function.arguments,
+                                &args,
+                                success,
+                                false,
                                 &result_content,
-                            );
+                                tool_elapsed_ms,
+                            )
+                            .await;
 
-                            if self.state.consecutive_tool_failures >= MAX_CONSECUTIVE_TOOL_FAILURES
-                            {
-                                warn!(
-                                    "连续工具失败达到上限 {}，终止推理循环",
-                                    MAX_CONSECUTIVE_TOOL_FAILURES
-                                );
+                            if self.tool_failure_limit_reached() {
                                 let abort_msg =
                                     "[工具调用未执行：因前序工具连续失败，推理循环已终止]";
                                 for (remaining_idx, remaining) in
@@ -1977,17 +1892,25 @@ impl AgentLoop {
                                             .await;
                                     }
                                 }
-                                self.messages.push(ChatMessage::system(format!(
-                                    "⚠️ 连续 {} 次工具调用失败，已自动停止。\
-                                    请检查工具参数、权限设置或环境配置后重试。",
-                                    self.state.consecutive_tool_failures
-                                )));
+                                self.push_tool_failure_limit_notice();
                                 break;
                             }
                         }
                         Err(e) => {
                             let err_reason = format!("{}", e);
-                            let err_content = format!("工具执行错误: {}", e);
+                            // 记账与 GUI 共用：断路器 / 连续失败 / 冷却 / 写熔断 / 失败方案
+                            self.record_tool_outcome(
+                                &tc.id,
+                                &tool_name,
+                                &args,
+                                false,
+                                Some(&err_reason),
+                            )
+                            .await;
+
+                            let err_content = self
+                                .build_tool_failure_content(&tool_name, &args, &err_reason)
+                                .await;
                             self.messages
                                 .push(ChatMessage::tool_result(&tc.id, err_content.clone()));
 
@@ -2015,49 +1938,20 @@ impl AgentLoop {
                                 })
                                 .await;
 
-                            if self.is_readonly_tool(&tool_name) {
-                                debug!(
-                                    "只读工具 '{}' 执行错误（不触发冷却/失败上限）: {}",
-                                    tool_name, e
-                                );
-                            } else {
-                                let err_msg = format!("{}", e);
-                                if !ToolErrorClass::from_error_message(&err_msg).is_recoverable() {
-                                    self.state.consecutive_tool_failures += 1;
-                                }
-                                let cooldown_snap =
-                                    crate::tool_cooldown::record_failure(&tool_name, None, None);
-                                if cooldown_snap.is_cooling_down {
-                                    warn!(
-                                        "工具 '{}' 进入冷却（第 {} 次，剩余 {} 秒）",
-                                        tool_name,
-                                        cooldown_snap.cooldown_count,
-                                        cooldown_snap.cooldown_remaining_secs
-                                    );
-                                }
-                            }
-
-                            self.run_post_tool_use_failure(&tool_name, &args, &err_content)
-                                .await;
-                            self.record_tool_token_usage(
+                            // 副作用与 GUI 共用：PostToolUseFailure / 文件活动 / 事件总线 /
+                            // 日志 / 软中断
+                            self.record_tool_result_effects(
+                                tc,
                                 &tool_name,
-                                &tc.function.arguments,
+                                &args,
+                                false,
+                                true,
                                 &err_content,
-                            );
-                            self.log_entry(LogEntry::ToolResult {
-                                tool_call_id: tc.id.clone(),
-                                tool_name: tc.function.name.clone(),
-                                content: err_content,
-                                success: false,
-                                timestamp: chrono::Utc::now().to_rfc3339(),
-                            });
+                                tool_elapsed_ms,
+                            )
+                            .await;
 
-                            if self.state.consecutive_tool_failures >= MAX_CONSECUTIVE_TOOL_FAILURES
-                            {
-                                warn!(
-                                    "连续工具失败达到上限 {}，终止推理循环",
-                                    MAX_CONSECUTIVE_TOOL_FAILURES
-                                );
+                            if self.tool_failure_limit_reached() {
                                 let abort_msg =
                                     "[工具调用未执行：因前序工具连续失败，推理循环已终止]";
                                 for (remaining_idx, remaining) in
@@ -2080,11 +1974,7 @@ impl AgentLoop {
                                             .await;
                                     }
                                 }
-                                self.messages.push(ChatMessage::system(format!(
-                                    "⚠️ 连续 {} 次工具调用失败，已自动停止。\
-                                    请检查工具参数、权限设置或环境配置后重试。",
-                                    self.state.consecutive_tool_failures
-                                )));
+                                self.push_tool_failure_limit_notice();
                                 break;
                             }
                         }

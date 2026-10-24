@@ -200,6 +200,8 @@ impl AppState {
     /// 加载配置、创建各核心组件。如果部分组件初始化失败，
     /// 使用降级方案（空实例）确保应用可以启动。
     pub async fn new(is_second_instance: bool) -> Result<Self, String> {
+        // 工作区信任管理器先于配置加载初始化：未信任工作区的项目配置不参与加载
+        sinocode_core::init_default_workspace_trust_manager();
         // 加载配置
         let mut config = SinoCodeConfig::load();
         // 第二个窗口实例：不恢复上一个窗口正在使用的项目，显示空项目状态
@@ -228,10 +230,13 @@ impl AppState {
         let project_root = std::path::PathBuf::from(&working_dir);
         // 项目内旧版 .cncoder/ 目录（含 CNCODER.md）一次性改名
         sinocode_core::legacy_compat::migrate_legacy_project_dir(&project_root);
-        let plugin_runtime = PluginRuntime::new(project_root).await.unwrap_or_else(|e| {
-            tracing::warn!("插件运行时初始化失败，使用空实例: {}", e);
-            PluginRuntime::empty(std::path::PathBuf::from(&working_dir))
-        });
+        let workspace_trusted = sinocode_core::is_workspace_trusted(&project_root);
+        let plugin_runtime = PluginRuntime::new(project_root.clone(), workspace_trusted)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!("插件运行时初始化失败，使用空实例: {}", e);
+                PluginRuntime::empty(std::path::PathBuf::from(&working_dir))
+            });
         let plugin_runtime: Arc<RwLock<PluginRuntime>> = Arc::new(RwLock::new(plugin_runtime));
 
         // 创建工具执行器（注入 skill_loader，使 read_file 的 skill:// URI 与
@@ -500,20 +505,18 @@ impl AppState {
     /// 监听 config.toml 变更，自动重载并调用 `rebuild_router()` 重建派生组件。
     /// 如果找不到配置文件，跳过监听（不影响应用启动）。
     fn start_config_watcher(&self) {
-        let config_path = match SinoCodeConfig::find_config_file() {
-            Some(path) => path,
-            None => {
-                tracing::info!("未找到配置文件，GUI 配置热重载未启用");
-                return;
-            }
-        };
+        let config_paths = SinoCodeConfig::config_watch_paths();
+        if config_paths.is_empty() {
+            tracing::info!("未找到配置文件，GUI 配置热重载未启用");
+            return;
+        }
 
         let initial_config = self
             .config
             .try_read()
             .map(|c| c.clone())
             .unwrap_or_default();
-        let (watcher, mut rx) = ConfigWatcher::start(config_path.clone(), initial_config);
+        let (watcher, mut rx) = ConfigWatcher::start_paths(config_paths.clone(), initial_config);
 
         // 将 watcher 存入 AppState 字段，确保存活到应用退出
         {
@@ -529,7 +532,7 @@ impl AppState {
         let app_state = self.clone();
         // R16-DEEP-035: 统一使用 tauri::async_runtime::spawn
         tauri::async_runtime::spawn(async move {
-            tracing::debug!("GUI 配置热重载任务已启动，监听: {:?}", config_path);
+            tracing::debug!("GUI 配置热重载任务已启动，监听: {:?}", config_paths);
             while rx.changed().await.is_ok() {
                 let new_config = rx.borrow().clone();
                 tracing::info!("GUI 收到配置热重载通知");

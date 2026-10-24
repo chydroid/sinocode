@@ -715,6 +715,7 @@ pub(crate) async fn test_connection(
         stream: Some(true),
         stop: None,
         extended_thinking: None,
+        reasoning_effort: None,
         cancel_token: None,
     };
 

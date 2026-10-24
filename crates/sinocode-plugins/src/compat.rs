@@ -8,12 +8,18 @@
 use crate::commands::SlashCommand;
 use crate::error::{PluginError, PluginResult};
 use crate::hooks::{Hook, HookEvent, HookType};
+use crate::resolution::{
+    resolve_sourced, DotDir, ResolutionReport, ResourceKind, ResourceSource, Sourced,
+};
 use crate::skills::{Skill, SkillMetadata};
 use crate::subagents::{SubagentConfig, SubagentType};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tracing::{debug, warn};
+
+/// 一次加载最多逐条报出多少处同名冲突，其余折叠成一条计数（避免刷屏）
+const CONFLICT_WARN_LIMIT: usize = 20;
 
 /// 已安装插件包的简要元数据（R-FIX-2026-10-21：供 GUI 面板按包折叠）
 ///
@@ -49,6 +55,13 @@ pub struct ClaudeCodePlugin {
     pub subagents: Vec<SubagentConfig>,
     /// MCP 服务器配置
     pub mcp_servers: HashMap<String, serde_json::Value>,
+    /// 本次加载的来源目录，由 [`PluginCompatLayer::load_plugins_from_dir`] 盖戳。
+    ///
+    /// 只用于同名冲突的优先级判定与诊断输出；`#[serde(skip)]` 是因为它是路径的
+    /// 派生值，写进任何序列化产物都会在下次反序列化时失真。内存里构造的插件
+    /// （测试、调用方自建）保持 [`ResourceSource::Unknown`]，按加载顺序定胜负。
+    #[serde(skip, default)]
+    pub source: ResourceSource,
 }
 
 impl ClaudeCodePlugin {
@@ -63,10 +76,14 @@ impl ClaudeCodePlugin {
             commands: Vec::new(),
             subagents: Vec::new(),
             mcp_servers: HashMap::new(),
+            source: ResourceSource::Unknown,
         }
     }
 
-    /// 合并另一个插件到当前插件（当前插件优先）
+    /// 合并另一个插件到当前插件（当前插件优先，列表字段追加）
+    ///
+    /// 供调用方自行拼装插件使用。[`Self::load_all`] 不走这里：它需要保留每个组件
+    /// 各自的来源才能判定同名优先级并给出冲突诊断，见 [`crate::resolution`]。
     pub fn merge(&mut self, other: ClaudeCodePlugin) {
         // 项目指令：当前优先
         if self.project_instructions.is_none() {
@@ -97,6 +114,39 @@ impl ClaudeCodePlugin {
             + self.subagents.len()
             + self.mcp_servers.len()
     }
+}
+
+/// 只合并标量与映射字段（项目指令 / settings / MCP），五类列表字段忽略。
+///
+/// 列表字段走 [`crate::resolution::resolve_sourced`]；它们不能在这里合并，
+/// 因为合并之后来源就丢了，谁盖掉谁只能靠 push 顺序猜。
+fn merge_scalars_from(acc: &mut ClaudeCodePlugin, other: &ClaudeCodePlugin) {
+    if acc.project_instructions.is_none() {
+        acc.project_instructions = other.project_instructions.clone();
+    }
+    if acc.settings.is_none() {
+        acc.settings = other.settings.clone();
+    }
+    for (key, value) in &other.mcp_servers {
+        acc.mcp_servers
+            .entry(key.clone())
+            .or_insert_with(|| value.clone());
+    }
+}
+
+/// Hook 的身份键：事件 + 工具匹配器 + 名称。
+///
+/// 不能只用 name——嵌套格式里 `name` 直接取命令字符串，于是两种合法配置都会被
+/// 误判成重复：同一脚本挂在两个事件上（旧的「项目 vs 全局」去重正是这么吃的），
+/// 以及同一事件下同一脚本配两个不同 matcher。加上 event/matcher 后，只有
+/// 「同事件同匹配器同命令」才算重复，而那本来就是该合并的东西。
+fn hook_dedup_key(hook: &Hook) -> String {
+    format!(
+        "{:?}|{}|{}",
+        hook.event,
+        hook.matcher.as_deref().unwrap_or("*"),
+        hook.name
+    )
 }
 
 /// Claude Code 设置文件
@@ -325,6 +375,8 @@ pub struct PluginCompatLayer {
     project_root: PathBuf,
     /// 用户主目录覆盖（测试隔离用）；None 时使用系统真实主目录
     home_dir: Option<PathBuf>,
+    /// 工作区是否已信任：未信任时只加载全局资源，跳过项目内全部组件
+    trusted: bool,
 }
 
 impl PluginCompatLayer {
@@ -333,6 +385,16 @@ impl PluginCompatLayer {
         Self {
             project_root,
             home_dir: None,
+            trusted: true,
+        }
+    }
+
+    /// 创建只加载全局资源的兼容层（未信任工作区）
+    pub fn new_untrusted(project_root: PathBuf) -> Self {
+        Self {
+            project_root,
+            home_dir: None,
+            trusted: false,
         }
     }
 
@@ -342,7 +404,13 @@ impl PluginCompatLayer {
         Self {
             project_root,
             home_dir: Some(home_dir),
+            trusted: true,
         }
+    }
+
+    /// 工作区是否已信任
+    pub fn is_trusted(&self) -> bool {
+        self.trusted
     }
 
     /// 返回用户主目录：优先使用覆盖值，否则回退到系统真实主目录
@@ -352,6 +420,10 @@ impl PluginCompatLayer {
 
     /// 加载 .claude/ 目录中的所有插件
     pub async fn load_claude_plugins(&self) -> PluginResult<ClaudeCodePlugin> {
+        if !self.trusted {
+            debug!("工作区未信任，跳过 .claude/ 项目插件");
+            return Ok(ClaudeCodePlugin::empty());
+        }
         let claude_dir = self.project_root.join(".claude");
         if !claude_dir.exists() {
             debug!(".claude/ 目录不存在: {:?}", claude_dir);
@@ -362,6 +434,10 @@ impl PluginCompatLayer {
 
     /// 加载 .sinocode/ 目录中的所有插件（SinoCode 自有格式）
     pub async fn load_sinocode_plugins(&self) -> PluginResult<ClaudeCodePlugin> {
+        if !self.trusted {
+            debug!("工作区未信任，跳过 .sinocode/ 项目插件");
+            return Ok(ClaudeCodePlugin::empty());
+        }
         let sinocode_dir = self.project_root.join(".sinocode");
         if !sinocode_dir.exists() {
             debug!(".sinocode/ 目录不存在: {:?}", sinocode_dir);
@@ -393,7 +469,17 @@ impl PluginCompatLayer {
             commands,
             subagents,
             mcp_servers,
+            source: self.classify_source(plugin_dir),
         })
+    }
+
+    /// 判定一个加载目录的来源，供同名冲突的优先级与诊断使用
+    ///
+    /// 同一个方法服务项目目录（`.sinocode`/`.claude`）与每个插件包目录，
+    /// 两者产出的 rank 不同：散放资源优先于包内资源。
+    fn classify_source(&self, plugin_dir: &Path) -> ResourceSource {
+        let home = self.home_dir();
+        ResourceSource::classify(plugin_dir, &self.project_root, home.as_deref())
     }
 
     /// 加载项目指令文件（优先 SINOCODE.md，回退 CLAUDE.md）
@@ -1145,19 +1231,30 @@ impl PluginCompatLayer {
     }
 
     /// 加载所有插件（优先 .sinocode/，回退 .claude/）
+    ///
+    /// 同名资源（规则/技能/Hook/命令/子代理）的胜出者由 [`ResourceSource::rank`] 判定，
+    /// 顺序与旧的「先加载者优先」一致；被盖掉的项在这里逐条 `warn!` 报出来源，
+    /// 不再静默消失。
     pub async fn load_all(&self) -> PluginResult<ClaudeCodePlugin> {
-        // 先加载 .claude/ 作为基础
-        let claude_plugin = self.load_claude_plugins().await?;
-        // 再加载 .sinocode/ 覆盖/补充
-        let sinocode_plugin = self.load_sinocode_plugins().await?;
+        let (plugin, report) = self.load_all_resolved().await?;
+        for line in report.lines(CONFLICT_WARN_LIMIT) {
+            warn!("扩展资源同名冲突: {}", line);
+        }
+        Ok(plugin)
+    }
 
-        let mut result = sinocode_plugin;
-        // 将 .claude/ 的内容合并到 .sinocode/ 中（.sinocode/ 优先）
-        result.merge(claude_plugin);
+    async fn load_all_resolved(&self) -> PluginResult<(ClaudeCodePlugin, ResolutionReport)> {
+        let sinocode_plugin = self.load_sinocode_plugins().await?;
+        let claude_plugin = self.load_claude_plugins().await?;
+
+        // 标量字段（项目指令 / settings / MCP）仍按「先加载者优先」合并
+        let mut result = ClaudeCodePlugin::empty();
+        merge_scalars_from(&mut result, &sinocode_plugin);
+        merge_scalars_from(&mut result, &claude_plugin);
 
         // 如果 MCP 服务器配置仍为空，尝试从 .mcp.json（Claude Code 标准位置）加载
         // 这处理 .claude/ 和 .sinocode/ 目录都不存在但 .mcp.json 存在的情况
-        if result.mcp_servers.is_empty() {
+        if self.trusted && result.mcp_servers.is_empty() {
             let claude_mcp_path = self.project_root.join(".mcp.json");
             if claude_mcp_path.exists() {
                 match self
@@ -1181,69 +1278,83 @@ impl PluginCompatLayer {
             }
         }
 
-        // 加载全局 hooks（~/.sinocode/hooks/hooks.json），项目级 hooks 覆盖同名全局 hooks
-        let global_hooks = self.load_global_hooks().await?;
-        if !global_hooks.is_empty() {
-            let project_hook_names: std::collections::HashSet<&str> =
-                result.hooks.iter().map(|h| h.name.as_str()).collect();
-            let mut merged = global_hooks;
-            merged.retain(|h| !project_hook_names.contains(h.name.as_str()));
-            if !merged.is_empty() {
-                debug!("合并 {} 个全局 Hooks（项目级覆盖同名）", merged.len());
-                result.hooks.extend(merged);
-            }
-        }
-
-        // 加载全局 Skills（~/.sinocode/skills/ 和 ~/.claude/skills/），项目级同名 Skill 覆盖全局
-        let global_skills = self.load_global_skills().await?;
-        if !global_skills.is_empty() {
-            let project_skill_names: std::collections::HashSet<&str> = result
-                .skills
-                .iter()
-                .map(|s| s.metadata.name.as_str())
-                .collect();
-            let mut merged = global_skills;
-            merged.retain(|s| !project_skill_names.contains(s.metadata.name.as_str()));
-            if !merged.is_empty() {
-                debug!("合并 {} 个全局 Skills（项目级覆盖同名）", merged.len());
-                result.skills.extend(merged);
-            }
-        }
-
-        // 加载已安装的完整插件包（~/.sinocode/plugins/、~/.claude/plugins/、
-        // <project>/.sinocode/plugins/、<project>/.claude/plugins/）
-        // 每个插件包子目录视为独立插件，其中的 commands/agents/skills/hooks 被加载。
+        // 加载单元序列。收集顺序**照搬**重构前的 push 顺序：rank 相同的两个单元
+        // （不同插件包）靠这个顺序定胜负，改动它等于改动生效者。
+        // 全局资源与插件包在 MCP 兜底之后加入，保持「兜底拿到的 MCP 配置不被后续
+        // 插件包覆盖」这条旧行为。
+        let mut units: Vec<ClaudeCodePlugin> = vec![sinocode_plugin, claude_plugin];
+        units.extend(self.load_global_hooks().await?);
+        units.extend(self.load_global_skills().await?);
         let installed_plugins = self.load_installed_plugins().await?;
-        for plugin in installed_plugins {
-            debug!("合并已安装插件包: {} 个组件", plugin.component_count());
-            result.merge(plugin);
+        for plugin in &installed_plugins {
+            debug!(
+                "合并已安装插件包 {:?}: {} 个组件",
+                plugin.source.label(),
+                plugin.component_count()
+            );
+            merge_scalars_from(&mut result, plugin);
         }
+        units.extend(installed_plugins);
 
-        // R-FIX-2026-10-12：同名 subagent 去重（先加载者优先）。
-        // agents/*.md 加载后，不同插件包可能携带同名 agent（实测 code-simplifier 包
-        // 与 pr-review-toolkit 包都有 code-simplifier.md），不去重会在「已安装」列表
-        // 中出现重复条目。与 Skills/Hooks 的「先到者保留」语义一致。
-        {
-            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            result.subagents.retain(|a| seen.insert(a.name.clone()));
-        }
+        // 五类列表字段统一交给解析层：按来源优先级去重，并产出冲突清单
+        let mut report = ResolutionReport::default();
+        let (rules, conflicts) =
+            Self::resolve_units(&units, ResourceKind::Rule, |u| &u.rules, |r| r.name.clone());
+        result.rules = rules;
+        report.extend(conflicts);
 
-        // R-FIX-2026-10-21：同名 skill 去重（先加载者优先）。
-        // 同上，不同插件包可能携带同名 skill（实测 claude-security 包内
-        // skills/claude-security/SKILL.md 在两条加载路径下产生重复条目），
-        // 不去重会在「已安装」列表中出现重复的 skill 条目。
-        {
-            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            result.skills.retain(|s| seen.insert(s.metadata.name.clone()));
-        }
+        let (skills, conflicts) = Self::resolve_units(
+            &units,
+            ResourceKind::Skill,
+            |u| &u.skills,
+            |s| s.metadata.name.clone(),
+        );
+        result.skills = skills;
+        report.extend(conflicts);
 
-        // R-FIX-2026-10-21：同名 command 去重（先加载者优先），同上。
-        {
-            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            result.commands.retain(|c| seen.insert(c.name.clone()));
-        }
+        let (hooks, conflicts) =
+            Self::resolve_units(&units, ResourceKind::Hook, |u| &u.hooks, hook_dedup_key);
+        result.hooks = hooks;
+        report.extend(conflicts);
 
-        Ok(result)
+        let (commands, conflicts) = Self::resolve_units(
+            &units,
+            ResourceKind::Command,
+            |u| &u.commands,
+            |c| c.name.clone(),
+        );
+        result.commands = commands;
+        report.extend(conflicts);
+
+        let (subagents, conflicts) = Self::resolve_units(
+            &units,
+            ResourceKind::Subagent,
+            |u| &u.subagents,
+            |a| a.name.clone(),
+        );
+        result.subagents = subagents;
+        report.extend(conflicts);
+
+        Ok((result, report))
+    }
+
+    /// 取出某类资源的全部出现，去重并报告冲突
+    fn resolve_units<T: Clone>(
+        units: &[ClaudeCodePlugin],
+        kind: ResourceKind,
+        take: impl Fn(&ClaudeCodePlugin) -> &[T],
+        key_of: impl Fn(&T) -> String,
+    ) -> (Vec<T>, Vec<crate::resolution::Conflict>) {
+        let sourced: Vec<Sourced<T>> = units
+            .iter()
+            .flat_map(|unit| {
+                take(unit).iter().cloned().map(|item| Sourced {
+                    source: unit.source.clone(),
+                    item,
+                })
+            })
+            .collect();
+        resolve_sourced(kind, sourced, key_of)
     }
 
     /// 加载已安装的完整插件包
@@ -1261,10 +1372,14 @@ impl PluginCompatLayer {
         let mut plugins = Vec::new();
 
         // 项目级优先加载（后续同名覆盖）
-        let project_bases = [
-            self.project_root.join(".sinocode").join("plugins"),
-            self.project_root.join(".claude").join("plugins"),
-        ];
+        let project_bases: Vec<PathBuf> = if self.trusted {
+            vec![
+                self.project_root.join(".sinocode").join("plugins"),
+                self.project_root.join(".claude").join("plugins"),
+            ]
+        } else {
+            Vec::new()
+        };
         let user_bases = if let Some(home) = self.home_dir() {
             vec![
                 home.join(".sinocode").join("plugins"),
@@ -1334,10 +1449,14 @@ impl PluginCompatLayer {
         let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut briefs: Vec<PluginPackageBrief> = Vec::new();
 
-        let project_bases = [
-            self.project_root.join(".sinocode").join("plugins"),
-            self.project_root.join(".claude").join("plugins"),
-        ];
+        let project_bases: Vec<PathBuf> = if self.trusted {
+            vec![
+                self.project_root.join(".sinocode").join("plugins"),
+                self.project_root.join(".claude").join("plugins"),
+            ]
+        } else {
+            Vec::new()
+        };
         let user_bases = if let Some(home) = self.home_dir() {
             vec![
                 home.join(".sinocode").join("plugins"),
@@ -1432,10 +1551,14 @@ impl PluginCompatLayer {
         let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut declarations = Vec::new();
 
-        let project_bases = [
-            self.project_root.join(".sinocode").join("plugins"),
-            self.project_root.join(".claude").join("plugins"),
-        ];
+        let project_bases: Vec<PathBuf> = if self.trusted {
+            vec![
+                self.project_root.join(".sinocode").join("plugins"),
+                self.project_root.join(".claude").join("plugins"),
+            ]
+        } else {
+            Vec::new()
+        };
         let user_bases = if let Some(home) = self.home_dir() {
             vec![
                 home.join(".sinocode").join("plugins"),
@@ -1523,7 +1646,11 @@ impl PluginCompatLayer {
     /// 加载全局 Skills（~/.sinocode/skills/ 和 ~/.claude/skills/）
     ///
     /// 全局 Skills 对所有项目生效，项目级同名 Skills 会覆盖全局 Skills。
-    async fn load_global_skills(&self) -> PluginResult<Vec<Skill>> {
+    ///
+    /// 返回「每个点目录一个加载单元」而不是扁平的 `Vec<Skill>`：同名判定已收口到
+    /// 解析层，而解析需要知道每个 Skill 来自 `.sinocode` 还是 `.claude`（前者优先）。
+    /// 这里不再自己做 `seen_names` 去重——那份去重会把「谁盖掉了谁」直接吞掉。
+    async fn load_global_skills(&self) -> PluginResult<Vec<ClaudeCodePlugin>> {
         let home_dir = match self.home_dir() {
             Some(dir) => dir,
             None => {
@@ -1532,12 +1659,11 @@ impl PluginCompatLayer {
             }
         };
 
-        let mut all_skills = Vec::new();
-        let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut units = Vec::new();
 
         // 先加载 ~/.sinocode/skills/，再加载 ~/.claude/skills/（前者优先）
-        for dir_name in &[".sinocode", ".claude"] {
-            let global_skills_dir = home_dir.join(dir_name).join("skills");
+        for dot in [DotDir::Sinocode, DotDir::Claude] {
+            let global_skills_dir = home_dir.join(dot.as_str()).join("skills");
             if !global_skills_dir.exists() {
                 continue;
             }
@@ -1550,29 +1676,34 @@ impl PluginCompatLayer {
                 }
             };
 
+            let mut skills = Vec::new();
             while let Ok(Some(entry)) = entries.next_entry().await {
                 let path = entry.path();
                 if path.is_dir() {
                     if let Some(skill) = self.load_single_skill(&path).await {
-                        if seen_names.insert(skill.metadata.name.clone()) {
-                            all_skills.push(skill);
-                        }
+                        skills.push(skill);
                     }
                 }
             }
+
+            if !skills.is_empty() {
+                debug!("已加载 {} 个全局 Skills（{}）", skills.len(), dot.as_str());
+                units.push(ClaudeCodePlugin {
+                    skills,
+                    source: ResourceSource::User(dot),
+                    ..ClaudeCodePlugin::empty()
+                });
+            }
         }
 
-        if !all_skills.is_empty() {
-            debug!("已加载 {} 个全局 Skills", all_skills.len());
-        }
-
-        Ok(all_skills)
+        Ok(units)
     }
 
     /// 加载全局 Hooks（~/.sinocode/hooks/hooks.json）
     ///
     /// 全局 Hooks 对所有项目生效，项目级同名 Hooks 会覆盖全局 Hooks。
-    async fn load_global_hooks(&self) -> PluginResult<Vec<Hook>> {
+    /// 同 [`Self::load_global_skills`]，返回带来源的加载单元，去重交给解析层。
+    async fn load_global_hooks(&self) -> PluginResult<Vec<ClaudeCodePlugin>> {
         let home_dir = match self.home_dir() {
             Some(dir) => dir,
             None => {
@@ -1618,7 +1749,14 @@ impl PluginCompatLayer {
         }
 
         debug!("加载 {} 个全局 Hooks", hooks.len());
-        Ok(hooks)
+        if hooks.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(vec![ClaudeCodePlugin {
+            hooks,
+            source: ResourceSource::User(DotDir::Sinocode),
+            ..ClaudeCodePlugin::empty()
+        }])
     }
 }
 
@@ -2067,6 +2205,7 @@ mod tests {
                 m.insert("database".to_string(), serde_json::json!({"type": "stdio"}));
                 m
             },
+            source: ResourceSource::Unknown,
         };
 
         let other = ClaudeCodePlugin {
@@ -2090,6 +2229,7 @@ mod tests {
                 m.insert("github".to_string(), serde_json::json!({"type": "stdio"}));
                 m
             },
+            source: ResourceSource::Unknown,
         };
 
         base.merge(other);
@@ -2359,7 +2499,10 @@ mod tests {
         fs::create_dir_all(&skill_dir).unwrap();
         fs::write(
             skill_dir.join("SKILL.md"),
-            format!("---\nname: {}\ndescription: 测试技能 {}\n---\n\n正文\n", name, name),
+            format!(
+                "---\nname: {}\ndescription: 测试技能 {}\n---\n\n正文\n",
+                name, name
+            ),
         )
         .unwrap();
     }
@@ -2428,5 +2571,244 @@ mod tests {
             "越界路径必须被拒绝，实际加载了 {:?}",
             skills.iter().map(|s| &s.metadata.name).collect::<Vec<_>>()
         );
+    }
+
+    // =========================================================================
+    // 同名资源解析（来源优先级 + 冲突诊断），见 crate::resolution
+    // =========================================================================
+
+    #[tokio::test]
+    async fn test_load_plugins_from_dir_stamps_source() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let layer =
+            PluginCompatLayer::with_home(project.path().to_path_buf(), home.path().to_path_buf());
+
+        assert_eq!(
+            layer
+                .load_plugins_from_dir(&project.path().join(".sinocode"))
+                .await
+                .unwrap()
+                .source,
+            ResourceSource::Project(DotDir::Sinocode)
+        );
+        assert_eq!(
+            layer
+                .load_plugins_from_dir(&project.path().join(".claude"))
+                .await
+                .unwrap()
+                .source,
+            ResourceSource::Project(DotDir::Claude)
+        );
+        assert_eq!(
+            layer
+                .load_plugins_from_dir(
+                    &project
+                        .path()
+                        .join(".sinocode")
+                        .join("plugins")
+                        .join("pkg-a")
+                )
+                .await
+                .unwrap()
+                .source,
+            ResourceSource::ProjectPackage {
+                dot: DotDir::Sinocode,
+                package: "pkg-a".into()
+            }
+        );
+        assert_eq!(
+            layer
+                .load_plugins_from_dir(&home.path().join(".claude").join("skills"))
+                .await
+                .unwrap()
+                .source,
+            ResourceSource::User(DotDir::Claude)
+        );
+    }
+
+    /// 项目与全局带同名技能时，项目胜出**并且报出被盖掉的那一份**
+    ///
+    /// 旧实现在 `load_global_skills` 里就 `seen_names` 掉了、又在 `load_all` 里
+    /// `retain` 掉，两处都是静默的：用户改了 `~/.sinocode/skills` 却不生效，
+    /// 从任何地方都看不出来。
+    #[tokio::test]
+    async fn test_project_skill_beats_user_skill_and_is_reported() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        write_skill(&project.path().join(".sinocode"), "skills/demo", "demo");
+        write_skill(&home.path().join(".sinocode"), "skills/demo", "demo");
+
+        let layer =
+            PluginCompatLayer::with_home(project.path().to_path_buf(), home.path().to_path_buf());
+        let (plugin, report) = layer.load_all_resolved().await.unwrap();
+
+        assert_eq!(plugin.skills.len(), 1, "同名技能只应保留一个");
+        // 技能正文是按需加载的，这里只能用 SKILL.md 路径判定胜出者
+        assert!(
+            plugin.skills[0]
+                .metadata
+                .file_path
+                .starts_with(project.path()),
+            "胜出的应是项目版技能，实际 {:?}",
+            plugin.skills[0].metadata.file_path
+        );
+        let conflict = report
+            .conflicts
+            .iter()
+            .find(|c| c.name == "demo")
+            .expect("应报出 demo 的冲突");
+        assert_eq!(conflict.kind, ResourceKind::Skill);
+        assert_eq!(conflict.winner, ResourceSource::Project(DotDir::Sinocode));
+        assert_eq!(
+            conflict.losers,
+            vec![ResourceSource::User(DotDir::Sinocode)]
+        );
+        assert!(conflict.line().contains("被忽略"));
+    }
+
+    /// 规则此前完全不去重：同名规则文件会被重复注入上下文
+    #[tokio::test]
+    async fn test_rule_with_same_stem_across_dot_dirs_is_deduped() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir_all(project.path().join(".sinocode").join("rules")).unwrap();
+        fs::create_dir_all(project.path().join(".claude").join("rules")).unwrap();
+        fs::write(
+            project
+                .path()
+                .join(".sinocode")
+                .join("rules")
+                .join("security.md"),
+            "SinoCode 版安全规则",
+        )
+        .unwrap();
+        fs::write(
+            project
+                .path()
+                .join(".claude")
+                .join("rules")
+                .join("security.md"),
+            "Claude 版安全规则",
+        )
+        .unwrap();
+
+        let layer =
+            PluginCompatLayer::with_home(project.path().to_path_buf(), home.path().to_path_buf());
+        let (plugin, report) = layer.load_all_resolved().await.unwrap();
+
+        assert_eq!(
+            plugin.rules.len(),
+            1,
+            "同名规则只应保留一份，实际 {:?}",
+            plugin.rules.iter().map(|r| &r.name).collect::<Vec<_>>()
+        );
+        assert_eq!(plugin.rules[0].content, "SinoCode 版安全规则");
+        let conflict = report
+            .conflicts
+            .iter()
+            .find(|c| c.name == "security")
+            .expect("应报出 security 规则的冲突");
+        assert_eq!(conflict.kind, ResourceKind::Rule);
+        assert_eq!(
+            conflict.losers,
+            vec![ResourceSource::Project(DotDir::Claude)]
+        );
+    }
+
+    /// 同一脚本挂在两个事件上必须都存活
+    ///
+    /// 旧的全局/项目去重只比 `name`，而 `name` 就是命令字符串——于是项目里挂在
+    /// PreToolUse 的 `echo lint` 会把全局挂在 PostToolUse 上的同一个脚本吃掉。
+    #[tokio::test]
+    async fn test_same_command_on_different_events_both_survive() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir_all(project.path().join(".sinocode").join("hooks")).unwrap();
+        fs::create_dir_all(home.path().join(".sinocode").join("hooks")).unwrap();
+        fs::write(
+            project
+                .path()
+                .join(".sinocode")
+                .join("hooks")
+                .join("hooks.json"),
+            r#"{"hooks":[{"event":"PreToolUse","command":"echo lint"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.path().join(".sinocode").join("hooks").join("hooks.json"),
+            r#"{"hooks":[{"event":"PreToolUse","command":"echo lint"},{"event":"PostToolUse","command":"echo lint"}]}"#,
+        )
+        .unwrap();
+
+        let layer =
+            PluginCompatLayer::with_home(project.path().to_path_buf(), home.path().to_path_buf());
+        let (plugin, report) = layer.load_all_resolved().await.unwrap();
+
+        let events: Vec<String> = plugin
+            .hooks
+            .iter()
+            .map(|h| format!("{:?}", h.event))
+            .collect();
+        assert_eq!(
+            events,
+            vec!["PreToolUse".to_string(), "PostToolUse".to_string()],
+            "同命令不同事件应各自保留"
+        );
+        // 只有 PreToolUse 那一份是真的被项目盖掉
+        assert_eq!(report.conflicts.len(), 1);
+        assert_eq!(report.conflicts[0].kind, ResourceKind::Hook);
+    }
+
+    /// 两个插件包携带同名技能：保留一个，并把两个包都写进诊断
+    #[tokio::test]
+    async fn test_two_packages_same_skill_name_reports_both_packages() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let user_plugins = home.path().join(".sinocode").join("plugins");
+        fs::create_dir_all(&user_plugins).unwrap();
+        for pkg in ["p1", "p2"] {
+            write_plugin_package(&user_plugins, pkg, None);
+            write_skill(&user_plugins.join(pkg), "skills/dup", "dup");
+        }
+
+        let layer =
+            PluginCompatLayer::with_home(project.path().to_path_buf(), home.path().to_path_buf());
+        let (plugin, report) = layer.load_all_resolved().await.unwrap();
+
+        let dups: Vec<&Skill> = plugin
+            .skills
+            .iter()
+            .filter(|s| s.metadata.name == "dup")
+            .collect();
+        assert_eq!(dups.len(), 1, "两个包的同名技能只应保留一个");
+        let conflict = report
+            .conflicts
+            .iter()
+            .find(|c| c.name == "dup")
+            .expect("应报出 dup 的冲突");
+        let sides = std::iter::once(&conflict.winner)
+            .chain(conflict.losers.iter())
+            .map(|s| s.label())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(
+            sides.contains("p1") && sides.contains("p2"),
+            "冲突两侧应分属两个插件包，实际 {sides}"
+        );
+    }
+
+    /// 互不重名时不应凭空产生冲突（防止过度去重）
+    #[tokio::test]
+    async fn test_distinct_resources_produce_no_conflicts() {
+        let dir = create_test_dir("both").await;
+        let home = tempfile::tempdir().unwrap();
+        let layer =
+            PluginCompatLayer::with_home(dir.path().to_path_buf(), home.path().to_path_buf());
+        let (plugin, report) = layer.load_all_resolved().await.unwrap();
+
+        assert_eq!(plugin.rules.len(), 2);
+        assert_eq!(plugin.hooks.len(), 2);
+        assert!(report.is_empty(), "不应有冲突，实际 {:?}", report.lines(10));
     }
 }

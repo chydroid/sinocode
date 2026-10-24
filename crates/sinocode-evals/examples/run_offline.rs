@@ -9,13 +9,7 @@ use sinocode_evals::{offline_suite, run_suite};
 
 #[tokio::main]
 async fn main() {
-    let report = match run_suite(&offline_suite()).await {
-        Ok(report) => report,
-        Err(e) => {
-            eprintln!("评估套件运行失败: {e}");
-            std::process::exit(2);
-        }
-    };
+    let report = run_suite(&offline_suite()).await;
 
     println!("{}", report.to_markdown());
 

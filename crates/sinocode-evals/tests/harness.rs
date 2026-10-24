@@ -10,11 +10,9 @@ use std::io::Cursor;
 /// 1) 离线任务集全部跑通，且报告含全部 5 项指标
 #[tokio::test]
 async fn offline_suite_passes_with_full_metrics() {
-    let report = run_suite(&offline_suite())
-        .await
-        .expect("任务集运行不应失败");
+    let report = run_suite(&offline_suite()).await;
 
-    assert_eq!(report.total, 2, "内置任务集应有 2 个任务");
+    assert_eq!(report.total, 12, "内置任务集应有 12 个任务");
     assert!(report.all_passed(), "离线任务集应全部通过: {report:#?}");
     assert_eq!(report.success_rate, 1.0);
 
@@ -23,7 +21,11 @@ async fn offline_suite_passes_with_full_metrics() {
         // 五项指标都有效：步数/token/工具错误率/耗时（成功率体现在 report 层）
         assert!(m.steps >= 1, "{} 应有推理步数", outcome.case_id);
         assert!(m.total_tokens > 0, "{} 应有 token 统计", outcome.case_id);
-        assert!(m.tool_calls >= 1, "{} 应有工具调用", outcome.case_id);
+        if outcome.case_id == "fs-no-tool-answer" {
+            assert_eq!(m.tool_calls, 0, "纯文本用例不应有工具调用");
+        } else {
+            assert!(m.tool_calls >= 1, "{} 应有工具调用", outcome.case_id);
+        }
         assert!(m.elapsed_ms > 0, "{} 应有耗时", outcome.case_id);
         assert!(
             (0.0..=1.0).contains(&m.tool_error_rate),
@@ -130,4 +132,43 @@ async fn script_turns_exhausted_gives_clear_error() {
         .expect("应有 expect_error_contains 断言项");
     assert!(error_check.passed);
     assert_eq!(outcome.metrics.tool_calls, 1);
+}
+
+/// 5) 失败隔离：一个用例的运行器错误不会中止整个任务集
+#[tokio::test]
+async fn runner_error_is_isolated_to_single_case() {
+    let mut broken = create_then_read_case();
+    broken.id = "negative-broken-fixture".to_string();
+    // 含 NUL 的 fixture 路径必然写盘失败，使 run_case 返回 Err
+    broken.fixture_files = vec![("bad\u{0}name.txt".to_string(), "x".to_string())];
+
+    let cases = vec![
+        create_then_read_case(),
+        broken,
+        sinocode_evals::tasks::no_tool_answer_case(),
+    ];
+    let report = run_suite(&cases).await;
+
+    assert_eq!(report.total, 3, "全部用例都应出现在报告中");
+    assert_eq!(report.failed, 1, "只有一个用例失败: {report:#?}");
+    assert_eq!(report.passed, 2, "其余用例应照常运行并通过");
+
+    let broken_outcome = report
+        .cases
+        .iter()
+        .find(|c| c.case_id == "negative-broken-fixture")
+        .expect("失败用例应在报告中");
+    assert!(!broken_outcome.success);
+    assert!(
+        broken_outcome
+            .checks
+            .iter()
+            .any(|c| c.name == "harness_error"),
+        "失败应登记为 harness_error: {:#?}",
+        broken_outcome.checks
+    );
+    assert!(
+        broken_outcome.error.is_some(),
+        "失败原因应记录在 error 字段"
+    );
 }

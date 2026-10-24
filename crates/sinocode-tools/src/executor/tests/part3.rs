@@ -74,7 +74,10 @@ async fn test_doom_loop_allows_repeated_calls_with_changing_output() {
         .enumerate()
     {
         assert!(
-            executor.check_doom_loop("run_command", &args).await.is_none(),
+            executor
+                .check_doom_loop("run_command", &args)
+                .await
+                .is_none(),
             "第 {} 次轮询（输出有变化）不应触发 Doom Loop",
             i + 1
         );
@@ -84,7 +87,10 @@ async fn test_doom_loop_allows_repeated_calls_with_changing_output() {
             .await;
     }
     // 第 4 次仍应放行（输出又变化了）
-    assert!(executor.check_doom_loop("run_command", &args).await.is_none());
+    assert!(executor
+        .check_doom_loop("run_command", &args)
+        .await
+        .is_none());
     let result = ToolExecutionResult::success("run_command", "line 1\nline 2\nline 3\nline 4");
     executor
         .record_doom_loop_result("run_command", &args, &result)
@@ -101,8 +107,14 @@ async fn test_doom_loop_allows_deliberate_polling_interval() {
     executor.set_doom_loop_threshold(3);
 
     let args = serde_json::json!({"command": "tasklist /FI \"PID eq 39120\""});
-    assert!(executor.check_doom_loop("run_command", &args).await.is_none());
-    assert!(executor.check_doom_loop("run_command", &args).await.is_none());
+    assert!(executor
+        .check_doom_loop("run_command", &args)
+        .await
+        .is_none());
+    assert!(executor
+        .check_doom_loop("run_command", &args)
+        .await
+        .is_none());
 
     // 把已记录的两条调用都改成 20 秒前，且输出指纹相同（模拟构建无新日志）
     {
@@ -113,13 +125,19 @@ async fn test_doom_loop_allows_deliberate_polling_interval() {
         }
     }
     assert!(
-        executor.check_doom_loop("run_command", &args).await.is_none(),
+        executor
+            .check_doom_loop("run_command", &args)
+            .await
+            .is_none(),
         "间隔 20 秒的主动轮询即使输出未变也不应触发 Doom Loop"
     );
 
     // 轮询计数已被重置：紧跟其后的快速重复仍需再累积到阈值
     assert!(
-        executor.check_doom_loop("run_command", &args).await.is_none(),
+        executor
+            .check_doom_loop("run_command", &args)
+            .await
+            .is_none(),
         "重置后的第 1 次快速重复不应立即拦截"
     );
     assert_eq!(
@@ -128,7 +146,6 @@ async fn test_doom_loop_allows_deliberate_polling_interval() {
         "重置后连续第 3 次快速相同调用应触发 Doom Loop"
     );
 }
-
 
 // =====================================================================
 // M6: 取消信号回归测试
@@ -2478,4 +2495,158 @@ async fn background_process_apis_reject_bad_input() {
     // ④ 极端 ID（u64 上界）不得 panic
     let _ = ex.kill_background_process(u64::MAX).await;
     let _ = ex.check_background_process(u64::MAX).await;
+}
+
+// ══════════════════════════════════════════════════════════════════
+// v1.0.505：审批门与授权落地
+//
+// TUI 此前没有任何审批分支，需确认的工具在执行器内部被拒后只把错误文本
+// 塞回对话，模型于是反复重试。修复的前提是「要不要问」和「批准后怎么放行」
+// 都由执行器给出唯一答案——这组用例锁死这两条契约。
+// ══════════════════════════════════════════════════════════════════
+
+fn ask_rules(ask: &[&str], deny: &[&str]) -> crate::types::PermissionRules {
+    crate::types::PermissionRules {
+        allow: Vec::new(),
+        ask: ask.iter().map(|s| s.to_string()).collect(),
+        deny: deny.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+#[test]
+fn permission_decision_asks_for_rule_ask_and_denies_for_rule_deny() {
+    let temp = TempDir::new().unwrap();
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), test_context(temp.path()));
+    *ex.permission_rules_handle().write().unwrap() = ask_rules(&["run_command"], &["delete_file"]);
+    let args = serde_json::json!({"command": "ls"});
+
+    assert_eq!(
+        ex.permission_decision("run_command", &args),
+        crate::types::PermissionDecision::Ask,
+        "ask 规则应折算成 Ask（界面据此弹审批）"
+    );
+    assert_eq!(
+        ex.permission_decision("delete_file", &args),
+        crate::types::PermissionDecision::Deny,
+        "deny 规则必须是 Deny，不能被当成「等用户批准」"
+    );
+    assert_eq!(
+        ex.permission_decision("read_file", &args),
+        crate::types::PermissionDecision::Allow,
+        "未命中规则且注册表工具不要求审批时应放行"
+    );
+    assert!(
+        ex.needs_user_approval("run_command", &args),
+        "needs_user_approval 应与 Ask 一致"
+    );
+    assert!(
+        !ex.needs_user_approval("delete_file", &args),
+        "硬拒绝不是「需要审批」"
+    );
+}
+
+#[test]
+fn mcp_tools_bypass_the_approval_gate() {
+    let temp = TempDir::new().unwrap();
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), test_context(temp.path()));
+    *ex.permission_rules_handle().write().unwrap() = ask_rules(&["*"], &[]);
+
+    assert_eq!(
+        ex.permission_decision("mcp__browser__click", &serde_json::json!({})),
+        crate::types::PermissionDecision::Allow,
+        "MCP 工具不走这套门禁（与 execute 的 `if !is_mcp_tool` 一致）"
+    );
+}
+
+#[test]
+fn full_permission_mode_suppresses_the_ask() {
+    let temp = TempDir::new().unwrap();
+    let mut ctx = test_context(temp.path());
+    ctx.permission_mode = Arc::new(RwLock::new("full".to_string()));
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), ctx);
+    *ex.permission_rules_handle().write().unwrap() = ask_rules(&["run_command"], &[]);
+
+    assert_eq!(
+        ex.permission_decision("run_command", &serde_json::json!({"command": "ls"})),
+        crate::types::PermissionDecision::Allow,
+        "用户已明确授予全权时不应再要求审批"
+    );
+}
+
+#[test]
+fn approve_once_grant_is_revoked_when_dropped() {
+    let temp = TempDir::new().unwrap();
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), test_context(temp.path()));
+    *ex.permission_rules_handle().write().unwrap() = ask_rules(&["run_command"], &[]);
+    let args = serde_json::json!({"command": "ls"});
+
+    {
+        let _grant = ex.approve_once("run_command");
+        assert_eq!(
+            ex.permission_decision("run_command", &args),
+            crate::types::PermissionDecision::Allow,
+            "批准后本次应放行"
+        );
+    }
+
+    assert_eq!(
+        ex.permission_decision("run_command", &args),
+        crate::types::PermissionDecision::Ask,
+        "守卫 drop 后必须回到 Ask——否则「批准一次」等于永久放行"
+    );
+}
+
+#[test]
+fn approve_once_does_not_revoke_a_pre_existing_grant() {
+    let temp = TempDir::new().unwrap();
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), test_context(temp.path()));
+    ex.context()
+        .runtime_overrides
+        .write()
+        .unwrap()
+        .insert("run_command".to_string());
+
+    // 立即 drop：守卫本次没有新增授权（added=false），不应把已有授权一起撤掉
+    let _ = ex.approve_once("run_command");
+
+    assert!(
+        ex.context()
+            .runtime_overrides
+            .read()
+            .unwrap()
+            .contains("run_command"),
+        "会话级/信任级授权不能被一次「本次允许」的 drop 撤销"
+    );
+}
+
+#[test]
+fn approve_for_session_keeps_tool_and_command_allowed() {
+    let temp = TempDir::new().unwrap();
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), test_context(temp.path()));
+    *ex.permission_rules_handle().write().unwrap() = ask_rules(&["run_command"], &[]);
+
+    ex.approve_for_session("run_command", Some("cargo test"));
+
+    let args = serde_json::json!({"command": "cargo test"});
+    assert_eq!(
+        ex.permission_decision("run_command", &args),
+        crate::types::PermissionDecision::Allow,
+        "会话级放行后不应再问"
+    );
+    assert!(
+        ex.context()
+            .session_allowed_commands
+            .read()
+            .unwrap()
+            .contains("cargo test"),
+        "命令类工具必须连带放行用户确认过的那条命令"
+    );
+
+    // 非命令工具不该写进命令白名单
+    ex.approve_for_session("delete_file", None);
+    assert_eq!(
+        ex.context().session_allowed_commands.read().unwrap().len(),
+        1,
+        "只有命令类工具会写命令白名单"
+    );
 }

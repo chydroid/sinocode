@@ -401,7 +401,16 @@ impl AnthropicProvider {
     /// - assistant 消息包含 tool_calls 时，需要使用 content blocks 数组格式
     /// - tool 角色消息需要转换为 user 角色的 tool_result 格式
     /// - 连续的 tool 消息需要合并到同一个 user 消息中
-    pub(super) fn convert_messages(&self, messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+    ///
+    /// `replay_thinking` 为 true（本次请求启用了扩展思考）时，带签名的历史
+    /// assistant 消息会先回放 thinking 块：Anthropic 在多轮工具调用中要求
+    /// 上一轮 thinking 块连同 signature 原样返回，否则 400。关闭思考时不能
+    /// 回放（API 拒绝无 thinking 配置的 thinking 块）。
+    pub(super) fn convert_messages(
+        &self,
+        messages: &[ChatMessage],
+        replay_thinking: bool,
+    ) -> Vec<serde_json::Value> {
         let mut result = Vec::new();
         for m in messages {
             match m.role.as_str() {
@@ -459,9 +468,28 @@ impl AnthropicProvider {
                     }));
                 }
                 "assistant" => {
+                    let thinking_block = if replay_thinking {
+                        match (&m.reasoning_content, &m.thinking_signature) {
+                            (Some(text), Some(signature)) if !text.is_empty() => {
+                                Some(serde_json::json!({
+                                    "type": "thinking",
+                                    "thinking": text,
+                                    "signature": signature,
+                                }))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+
                     if let Some(tool_calls) = &m.tool_calls {
                         // 有工具调用时，使用 content blocks 数组格式
                         let mut content_blocks = Vec::new();
+                        // thinking 块必须是 assistant 内容的第一块
+                        if let Some(thinking_block) = thinking_block {
+                            content_blocks.push(thinking_block);
+                        }
                         // 保留文本内容
                         if !m.content.is_empty() {
                             content_blocks.push(serde_json::json!({
@@ -479,6 +507,18 @@ impl AnthropicProvider {
                                 "id": tc.id,
                                 "name": tc.function.name,
                                 "input": input,
+                            }));
+                        }
+                        result.push(serde_json::json!({
+                            "role": "assistant",
+                            "content": content_blocks,
+                        }));
+                    } else if let Some(thinking_block) = thinking_block {
+                        let mut content_blocks = vec![thinking_block];
+                        if !m.content.is_empty() {
+                            content_blocks.push(serde_json::json!({
+                                "type": "text",
+                                "text": m.content.as_text(),
                             }));
                         }
                         result.push(serde_json::json!({
@@ -536,8 +576,15 @@ impl ModelProvider for AnthropicProvider {
     async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
         let url = format!("{}/messages", self.config.base_url);
 
+        // R1.3g: Anthropic 扩展思考启用时 temperature 必须为 1.0，否则 API 返回 400
+        let thinking_enabled = request
+            .extended_thinking
+            .as_ref()
+            .map(|c| c.enabled)
+            .unwrap_or(false);
+
         // 使用 convert_messages 转换消息格式
-        let mut messages = self.convert_messages(&request.messages);
+        let mut messages = self.convert_messages(&request.messages, thinking_enabled);
 
         // 提取 system 消息，输出为 blocks 数组（支持 prompt caching）。
         // Tier1 静态前缀、Tier2 半动态中段各是一个 ephemeral 断点；
@@ -576,12 +623,6 @@ impl ModelProvider for AnthropicProvider {
         }
 
         // R1.3g: Anthropic 扩展思考启用时 temperature 必须为 1.0，否则 API 返回 400
-        let thinking_enabled = request
-            .extended_thinking
-            .as_ref()
-            .map(|c| c.enabled)
-            .unwrap_or(false);
-
         if thinking_enabled {
             // thinking 启用时强制 temperature=1.0（Anthropic API 要求）
             body["temperature"] = serde_json::json!(1.0);
@@ -633,6 +674,10 @@ impl ModelProvider for AnthropicProvider {
                     Some(crate::types::ThinkingBlock {
                         thinking: block["thinking"].as_str().unwrap_or("").to_string(),
                         token_count: None,
+                        signature: block["signature"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string()),
                     })
                 } else {
                     None
@@ -742,8 +787,16 @@ impl ModelProvider for AnthropicProvider {
     {
         let url = format!("{}/messages", self.config.base_url);
 
-        // 转换消息格式
-        let mut messages = self.convert_messages(&request.messages);
+        // R3.3a: Anthropic 扩展思考启用时 temperature 必须为 1.0，否则 API 返回 400
+        // （与 chat() 方法保持一致，修复 R1.3g 回归）
+        let thinking_enabled = request
+            .extended_thinking
+            .as_ref()
+            .map(|c| c.enabled)
+            .unwrap_or(false);
+
+        // 转换消息格式（启用思考时回放历史 thinking 块及签名）
+        let mut messages = self.convert_messages(&request.messages, thinking_enabled);
 
         // 提取 system 消息，输出为 blocks 数组（支持 prompt caching）。
         // 同 chat()：Tier1/Tier2 稳定块带 ephemeral 断点；Tier3 动态后缀
@@ -782,12 +835,6 @@ impl ModelProvider for AnthropicProvider {
 
         // R3.3a: Anthropic 扩展思考启用时 temperature 必须为 1.0，否则 API 返回 400
         // （与 chat() 方法保持一致，修复 R1.3g 回归）
-        let thinking_enabled = request
-            .extended_thinking
-            .as_ref()
-            .map(|c| c.enabled)
-            .unwrap_or(false);
-
         if thinking_enabled {
             body["temperature"] = serde_json::json!(1.0);
         } else if let Some(temperature) = request.temperature {
@@ -965,6 +1012,7 @@ impl AnthropicSseStream {
                                 finish_reason: None,
                             }],
                             usage: None,
+                            thinking_signature: None,
                         }))
                     }
                     // thinking 和 text 块的开始不需要输出
@@ -992,6 +1040,7 @@ impl AnthropicSseStream {
                                 finish_reason: None,
                             }],
                             usage: None,
+                            thinking_signature: None,
                         }))
                     }
                     "input_json_delta" => {
@@ -1018,6 +1067,7 @@ impl AnthropicSseStream {
                                 finish_reason: None,
                             }],
                             usage: None,
+                            thinking_signature: None,
                         }))
                     }
                     "thinking_delta" => {
@@ -1039,7 +1089,27 @@ impl AnthropicSseStream {
                                 finish_reason: None,
                             }],
                             usage: None,
+                            thinking_signature: None,
                         }))
+                    }
+                    "signature_delta" => {
+                        // thinking 块结束前 Anthropic 会下发签名；必须原样持久化，
+                        // 下一轮请求随 thinking 块回放，否则多轮工具调用 400。
+                        let signature = parsed["delta"]["signature"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        if signature.is_empty() {
+                            None
+                        } else {
+                            Some(Ok(ChatStreamChunk {
+                                id: self.message_id.clone(),
+                                model: self.model.clone(),
+                                choices: Vec::new(),
+                                usage: None,
+                                thinking_signature: Some(signature),
+                            }))
+                        }
                     }
                     _ => None,
                 }
@@ -1091,6 +1161,7 @@ impl AnthropicSseStream {
                         finish_reason: Some(stop_reason),
                     }],
                     usage,
+                    thinking_signature: None,
                 }))
             }
             "content_block_stop" | "message_stop" => {
@@ -1185,5 +1256,38 @@ impl Stream for AnthropicSseStream {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::*;
+
+    #[test]
+    fn signature_delta_is_emitted_as_chunk_field() {
+        let stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
+            Box::pin(futures::stream::empty());
+        let mut sse = AnthropicSseStream::new(stream);
+        let result = sse.parse_event(
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-123"}}"#,
+        );
+        let chunk = result
+            .expect("signature_delta 应产出 chunk")
+            .expect("不应报错");
+        assert!(chunk.choices.is_empty(), "签名块不携带正文/工具增量");
+        assert_eq!(chunk.thinking_signature.as_deref(), Some("sig-123"));
+    }
+
+    #[test]
+    fn empty_signature_delta_is_ignored() {
+        let stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
+            Box::pin(futures::stream::empty());
+        let mut sse = AnthropicSseStream::new(stream);
+        let result = sse.parse_event(
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":""}}"#,
+        );
+        assert!(result.is_none(), "空签名不应产生 chunk");
     }
 }

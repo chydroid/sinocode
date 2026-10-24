@@ -28,6 +28,7 @@ fn test_serialize_conversation_basic_roles() {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
+            thinking_signature: None,
             timestamp_secs: None,
         },
         ChatMessage {
@@ -37,6 +38,7 @@ fn test_serialize_conversation_basic_roles() {
             tool_call_id: Some("tc_1".to_string()),
             name: Some("read_file".to_string()),
             reasoning_content: None,
+            thinking_signature: None,
             timestamp_secs: None,
         },
     ];
@@ -77,6 +79,7 @@ fn test_serialize_conversation_truncation_budgets() {
             tool_call_id: None,
             name: Some("run_command".to_string()),
             reasoning_content: None,
+            thinking_signature: None,
             timestamp_secs: None,
         },
     ];
@@ -117,6 +120,7 @@ fn test_serialize_conversation_skips_fewshot() {
             tool_call_id: None,
             name: Some("fewshot".to_string()),
             reasoning_content: None,
+            thinking_signature: None,
             timestamp_secs: None,
         },
         ChatMessage::user("真实用户消息"),
@@ -941,6 +945,7 @@ fn test_generate_summary_fallback_when_sections_empty() {
         tool_call_id: None,
         name: None,
         reasoning_content: None,
+        thinking_signature: None,
         timestamp_secs: None,
     }];
 
@@ -1643,13 +1648,19 @@ fn test_snip_compact_empty_middle_preserves_messages() {
     let mut msgs: Vec<ChatMessage> = (0..12)
         .map(|i| ChatMessage::user(format!("用户消息 {}", i)))
         .collect();
-    let before: Vec<String> = msgs.iter().map(|m| m.content.as_text().to_string()).collect();
+    let before: Vec<String> = msgs
+        .iter()
+        .map(|m| m.content.as_text().to_string())
+        .collect();
 
     // 12 > max=10，但 keep_recent=20 ≥ 非系统消息数 → middle 为空
     let changed = ContextManager::snip_compact_if_needed(&mut msgs, 10, 20, 1);
 
     assert!(!changed);
-    let after: Vec<String> = msgs.iter().map(|m| m.content.as_text().to_string()).collect();
+    let after: Vec<String> = msgs
+        .iter()
+        .map(|m| m.content.as_text().to_string())
+        .collect();
     assert_eq!(after, before, "middle 为空提前返回时不得丢失任何历史消息");
 }
 
@@ -1682,7 +1693,8 @@ fn test_snip_compact_if_needed_preserves_recent() {
 }
 
 #[test]
-fn test_snip_compact_if_needed_no_op_when_under_limit() {    let mut messages = vec![
+fn test_snip_compact_if_needed_no_op_when_under_limit() {
+    let mut messages = vec![
         ChatMessage::system("系统指令"),
         ChatMessage::user("你好"),
         ChatMessage::assistant("你好！"),
@@ -3130,4 +3142,263 @@ fn pipeline_layers_reach_stable_fixed_point_across_builds() {
         assert_eq!((b, m), (0, 0), "第 {round} 轮仍发生压缩改写");
         assert_eq!(msgs[0].content.as_text(), frozen);
     }
+}
+
+// =========================================================================
+// v1.0.505：压缩条目化 + 保留工具配对（对标 Pi CompactionEntry）
+// =========================================================================
+
+/// 固定返回结构化摘要的桩 provider
+struct SummaryStubProvider;
+
+#[async_trait::async_trait]
+impl sinocode_models::provider::ModelProvider for SummaryStubProvider {
+    async fn chat(
+        &self,
+        _request: sinocode_models::types::ChatRequest,
+    ) -> sinocode_models::error::ModelResult<sinocode_models::types::ChatResponse> {
+        Ok(sinocode_models::types::ChatResponse {
+            id: "mock".to_string(),
+            model: "mock".to_string(),
+            choices: vec![sinocode_models::types::Choice {
+                index: 0,
+                message: ChatMessage::assistant(
+                    "## Goal\n保留工具配对\n\n## Progress\n已读取并修改 src/main.rs",
+                ),
+                finish_reason: "stop".to_string(),
+            }],
+            usage: sinocode_models::types::Usage::default(),
+            thinking: None,
+        })
+    }
+
+    fn provider_type(&self) -> sinocode_models::provider::ProviderType {
+        sinocode_models::provider::ProviderType::OpenAI
+    }
+
+    fn config(&self) -> &sinocode_models::provider::ProviderConfig {
+        static CONFIG: std::sync::OnceLock<sinocode_models::provider::ProviderConfig> =
+            std::sync::OnceLock::new();
+        CONFIG.get_or_init(|| sinocode_models::provider::ProviderConfig::openai("k"))
+    }
+}
+
+fn paired_call(id: &str, name: &str) -> ToolCall {
+    ToolCall {
+        id: id.to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: name.to_string(),
+            arguments: r#"{"file_path":"src/main.rs"}"#.to_string(),
+        },
+    }
+}
+
+/// 两轮完整工具调用（c1 读、c2 改）的对话输入
+fn pairing_messages() -> Vec<ChatMessage> {
+    vec![
+        ChatMessage::system("系统指令"),
+        ChatMessage::user("任务：读取并修改 src/main.rs"),
+        ChatMessage::assistant_with_tools("", vec![paired_call("c1", "read_file")]),
+        ChatMessage::tool_result("c1", "文件内容"),
+        ChatMessage::assistant("已读取 src/main.rs"),
+        ChatMessage::user("继续修改"),
+        ChatMessage::assistant_with_tools("", vec![paired_call("c2", "edit_file")]),
+        ChatMessage::tool_result("c2", "已修改"),
+    ]
+}
+
+fn find_tool_call_msg(messages: &[ChatMessage], call_id: &str) -> usize {
+    messages
+        .iter()
+        .position(|m| {
+            m.tool_calls
+                .as_ref()
+                .is_some_and(|calls| calls.iter().any(|tc| tc.id == call_id))
+        })
+        .unwrap_or_else(|| panic!("找不到 tool_call {call_id} 的 assistant 消息"))
+}
+
+/// LLM 压缩后，保留段必须仍保持 assistant(tool_calls) ↔ tool 的配对，
+/// 而不是把所有 tool 结果降级为「[工具结果]」user 消息。
+#[tokio::test]
+async fn test_llm_compaction_preserves_tool_pairing() {
+    let provider = std::sync::Arc::new(SummaryStubProvider);
+    let messages = pairing_messages();
+    let mut ctx = ContextManager::new(TokenBudget::default(), 150_000);
+    ctx.set_task_goal("保留工具配对");
+
+    let (ok, _usage) = ctx
+        .compact_with_llm(&messages, provider.as_ref(), "test-model", "", None)
+        .await
+        .unwrap();
+    assert!(ok, "LLM 摘要压缩应成功");
+
+    let compacted = ctx.compacted_messages();
+    assert_eq!(compacted[0].role, "system", "首条应为系统指令");
+    assert!(
+        compacted
+            .iter()
+            .any(|m| m.role == "system" && m.content.as_text().contains("[已压缩历史摘要]")),
+        "应包含摘要信封"
+    );
+
+    for call_id in ["c1", "c2"] {
+        let idx = find_tool_call_msg(&compacted, call_id);
+        let next = compacted.get(idx + 1).expect("tool_call 后应紧跟工具结果");
+        assert_eq!(next.role, "tool", "{call_id} 的结果必须保持 tool 角色");
+        assert_eq!(next.tool_call_id.as_deref(), Some(call_id));
+    }
+
+    assert!(
+        !compacted.iter().any(|m| {
+            m.role == "user"
+                && (m.content.as_text().starts_with("[工具结果]")
+                    || m.content.as_text().starts_with("[孤立工具结果]")
+                    || m.content.as_text().starts_with("[早期工具结果"))
+        }),
+        "配对完整的工具结果不得被降级为 user 占位"
+    );
+}
+
+/// 压缩记录是一等持久化条目：摘要 + 保留段起点 + 压缩前后水位可随
+/// ContextSnapshot 序列化，并能恢复到新的 ContextManager。
+#[tokio::test]
+async fn test_compaction_record_is_first_class() {
+    let provider = std::sync::Arc::new(SummaryStubProvider);
+    let messages = pairing_messages();
+    let mut ctx = ContextManager::new(TokenBudget::default(), 150_000);
+    ctx.set_task_goal("压缩记录落盘");
+
+    let (ok, _usage) = ctx
+        .compact_with_llm(&messages, provider.as_ref(), "test-model", "", None)
+        .await
+        .unwrap();
+    assert!(ok);
+
+    let records = ctx.compaction_records().to_vec();
+    assert_eq!(records.len(), 1, "一次压缩应产出一条记录");
+    let record = &records[0];
+    assert_eq!(record.mode, "llm");
+    assert!(record.summary.contains("## Goal"), "记录应携带摘要正文");
+    assert_eq!(record.messages_before, messages.len());
+    assert_eq!(
+        record.messages_after,
+        ctx.compacted_messages().len(),
+        "记录的后水位应与 compacted_messages 一致"
+    );
+    assert!(record.tokens_before.unwrap_or(0) > 0);
+    assert!(record.first_kept_index <= record.messages_before);
+    assert!(record.timestamp_ms > 0);
+
+    let snapshot = ContextSnapshot::from_manager(&ctx);
+    let json = serde_json::to_string(&snapshot).unwrap();
+    assert!(
+        json.contains("\"compactions\""),
+        "压缩记录必须进入快照 JSON"
+    );
+
+    let mut restored = ContextManager::new(TokenBudget::default(), 150_000);
+    snapshot.apply_to(&mut restored);
+    assert_eq!(restored.compaction_records().len(), 1);
+    assert_eq!(restored.compaction_records()[0].summary, record.summary);
+}
+
+/// 保留段内没有对应 assistant(tool_calls) 的工具结果必须降级为 user 占位，
+/// 不能作为非法 tool 消息进入下一次请求；合法配对不受影响。
+#[tokio::test]
+async fn test_orphan_tool_in_tail_downgraded_to_user() {
+    let provider = std::sync::Arc::new(SummaryStubProvider);
+    let mut messages = pairing_messages();
+    messages.push(ChatMessage::tool_result("c9", "无主工具结果"));
+    let mut ctx = ContextManager::new(TokenBudget::default(), 150_000);
+    ctx.set_task_goal("孤立工具结果降级");
+
+    let (ok, _usage) = ctx
+        .compact_with_llm(&messages, provider.as_ref(), "test-model", "", None)
+        .await
+        .unwrap();
+    assert!(ok);
+
+    let compacted = ctx.compacted_messages();
+    assert!(
+        !compacted
+            .iter()
+            .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("c9")),
+        "孤立工具结果不得以 tool 角色保留"
+    );
+    assert!(
+        compacted
+            .iter()
+            .any(|m| m.role == "user" && m.content.as_text().starts_with("[孤立工具结果] ")),
+        "孤立工具结果应降级为带标记的 user 消息"
+    );
+
+    // 合法配对仍完好
+    let idx = find_tool_call_msg(&compacted, "c2");
+    assert_eq!(compacted[idx + 1].role, "tool");
+    assert_eq!(compacted[idx + 1].tool_call_id.as_deref(), Some("c2"));
+}
+
+#[test]
+fn test_normalize_compact_tail_pairing_keeps_complete_pairs() {
+    let mut msgs = vec![
+        ChatMessage::assistant_with_tools(
+            "",
+            vec![
+                paired_call("c1", "read_file"),
+                paired_call("c2", "edit_file"),
+            ],
+        ),
+        ChatMessage::tool_result("c1", "a"),
+        ChatMessage::tool_result("c2", "b"),
+    ];
+    ContextManager::normalize_compact_tail_pairing(&mut msgs);
+    assert!(
+        msgs[0].tool_calls.as_ref().is_some_and(|c| c.len() == 2),
+        "并行工具调用配对完整时应原样保留"
+    );
+    assert_eq!(msgs[1].role, "tool");
+    assert_eq!(msgs[1].tool_call_id.as_deref(), Some("c1"));
+    assert_eq!(msgs[2].role, "tool");
+    assert_eq!(msgs[2].tool_call_id.as_deref(), Some("c2"));
+}
+
+#[test]
+fn test_normalize_compact_tail_pairing_downgrades_partial_calls() {
+    let mut msgs = vec![
+        ChatMessage::assistant_with_tools(
+            "",
+            vec![
+                paired_call("c1", "read_file"),
+                paired_call("c2", "edit_file"),
+            ],
+        ),
+        // c2 的结果在裁剪中丢失
+        ChatMessage::tool_result("c1", "a"),
+    ];
+    ContextManager::normalize_compact_tail_pairing(&mut msgs);
+    assert!(msgs[0].tool_calls.is_none(), "配对不完整应清空 tool_calls");
+    assert_eq!(msgs[1].role, "user");
+    assert!(msgs[1]
+        .content
+        .as_text()
+        .starts_with("[早期工具结果（配对消息已裁剪，仅保留片段）] "));
+    assert!(msgs[1].tool_call_id.is_none());
+}
+
+#[test]
+fn test_normalize_compact_tail_pairing_downgrades_unclaimed_tool_result() {
+    let mut msgs = vec![
+        ChatMessage::assistant_with_tools("", vec![paired_call("c1", "read_file")]),
+        ChatMessage::tool_result("c1", "a"),
+        // c9 不属于上面任何一次 tool_call
+        ChatMessage::tool_result("c9", "unclaimed"),
+    ];
+    ContextManager::normalize_compact_tail_pairing(&mut msgs);
+    assert!(msgs[0].tool_calls.is_some(), "合法配对应保留");
+    assert_eq!(msgs[1].role, "tool");
+    assert_eq!(msgs[2].role, "user");
+    assert!(msgs[2].content.as_text().starts_with("[孤立工具结果] "));
+    assert!(msgs[2].tool_call_id.is_none());
 }

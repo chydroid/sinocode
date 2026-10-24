@@ -195,6 +195,7 @@ impl AgentLoop {
             last_inference_had_thinking: false,
             consecutive_tool_calls: std::collections::HashMap::new(),
             last_inference_reasoning: None,
+            last_inference_reasoning_signature: None,
             last_user_input: None,
             task_goal: String::new(),
             extended_thinking,

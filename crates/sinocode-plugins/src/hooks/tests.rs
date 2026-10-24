@@ -426,6 +426,61 @@ fn test_parse_event_name() {
         Some(HookEvent::PostRewind)
     );
     assert_eq!(HookManager::parse_event_name("Unknown"), None);
+    // PrepareNextTurn 曾只在枚举里存在、解析分支漏掉，配置里写它只得到一条 warn
+    assert_eq!(
+        HookManager::parse_event_name("PrepareNextTurn"),
+        Some(HookEvent::PrepareNextTurn)
+    );
+    assert_eq!(
+        HookManager::parse_event_name("PrepareRequest"),
+        Some(HookEvent::PrepareRequest)
+    );
+    assert_eq!(
+        HookManager::parse_event_name("FinishTurn"),
+        Some(HookEvent::FinishTurn)
+    );
+    // 生态别名：Claude Code 的 SessionEnd 落到本项目的 SessionStop
+    assert_eq!(
+        HookManager::parse_event_name("SessionEnd"),
+        Some(HookEvent::SessionStop)
+    );
+}
+
+/// 表驱动后的守卫：每个事件都能按自己的 serde 名解析回来
+#[test]
+fn every_hook_event_round_trips_through_parse_event_name() {
+    let all = [
+        HookEvent::PreToolUse,
+        HookEvent::PostToolUse,
+        HookEvent::PostToolUseFailure,
+        HookEvent::UserPromptSubmit,
+        HookEvent::PrepareRequest,
+        HookEvent::PrepareNextTurn,
+        HookEvent::Stop,
+        HookEvent::SessionStart,
+        HookEvent::SessionStop,
+        HookEvent::Notification,
+        HookEvent::SubagentStart,
+        HookEvent::SubagentStop,
+        HookEvent::TaskCompleted,
+        HookEvent::PreCompact,
+        HookEvent::PreCheckpoint,
+        HookEvent::PostRewind,
+        HookEvent::FinishTurn,
+    ];
+    for event in all {
+        let name = serde_json::to_value(&event)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            HookManager::parse_event_name(&name),
+            Some(event.clone()),
+            "{} 应能解析回自身",
+            name
+        );
+    }
 }
 
 #[test]
@@ -1284,6 +1339,74 @@ fn p01_payload_malformed_json_falls_back_to_text() {
     assert!(r.proceed);
     assert!(r.modified_input.is_none());
     assert!(r.additional_context.is_none());
+}
+
+// =======================================================================
+// §7.7：生态协议（decision / reason / updatedInput）
+// =======================================================================
+
+#[test]
+fn decision_deny_carries_reason() {
+    let r = parse_command_hook_payload(
+        "h".into(),
+        r#"{"decision":"deny","reason":"预算不足"}"#.into(),
+        1,
+    );
+    assert!(!r.proceed);
+    assert_eq!(r.reason.as_deref(), Some("预算不足"));
+}
+
+#[test]
+fn decision_allow_and_modify_proceed() {
+    let r = parse_command_hook_payload("h".into(), r#"{"decision":"allow"}"#.into(), 1);
+    assert!(r.proceed, "显式 allow 应放行");
+
+    // modify 的 updatedInput 就是本项目的请求改写载荷
+    let r = parse_command_hook_payload(
+        "h".into(),
+        r#"{"decision":"modify","updatedInput":{"model":"gpt-x"}}"#.into(),
+        1,
+    );
+    assert!(r.proceed);
+    assert_eq!(
+        r.modified_input
+            .map(|v| v["model"].as_str().unwrap().to_string()),
+        Some("gpt-x".to_string())
+    );
+}
+
+#[test]
+fn decision_wins_over_legacy_deny_key() {
+    // 同时给了 decision 与 deny 时以 decision 为准，不再两处各判一次
+    let r = parse_command_hook_payload("h".into(), r#"{"decision":"allow","deny":true}"#.into(), 1);
+    assert!(r.proceed);
+}
+
+#[test]
+fn plain_text_deny_prefix_folds_into_proceed() {
+    // 历史上这类文本要靠调用方各自再扫一遍关键词才拦得住；现在解析阶段就折算成拒绝
+    for text in ["deny: 预算不足", "DENY", "deny"] {
+        let r = parse_command_hook_payload("h".into(), text.into(), 1);
+        assert!(!r.proceed, "{text} 应判为拒绝");
+        assert!(r.reason.is_some());
+    }
+    // 未命中拒绝形态的文本行为不变：放行且不产生注入
+    for text in [
+        "all good",
+        "already denied by upstream",
+        "{\"deny\": false}",
+    ] {
+        let r = parse_command_hook_payload("h".into(), text.into(), 1);
+        assert!(r.proceed, "{text} 不应误判为拒绝");
+    }
+}
+
+#[test]
+fn stdout_text_denies_predicate_is_the_single_rule() {
+    assert!(stdout_text_denies("deny"));
+    assert!(stdout_text_denies("  DENY: no  "));
+    assert!(!stdout_text_denies("denied"));
+    assert!(!stdout_text_denies("allow"));
 }
 
 // =======================================================================

@@ -528,6 +528,58 @@ impl AgentLoop {
             .unwrap_or_else(|| self.provider.default_model())
     }
 
+    /// 当前模型的最大输出 token
+    ///
+    /// 优先查询 per-model 元数据目录（同一 provider 下不同模型输出上限差异很大，
+    /// 例如 o1 的 100K 与 gpt-4-turbo 的 4K）；未登记模型回退 provider 级配置，
+    /// 保持历史行为。
+    pub(crate) fn effective_max_output_tokens(&self) -> u32 {
+        sinocode_models::model_catalog::max_output_tokens(self.model_name())
+            .unwrap_or_else(|| self.provider.max_output_tokens())
+    }
+
+    /// 本轮请求应携带的推理强度（`reasoning_effort`），不支持时返回 `None`。
+    ///
+    /// 三重门槛，缺一不可：
+    /// 1. provider 的请求构造器确实会写该字段（Anthropic/Gemini/Bedrock 走各自协议）；
+    /// 2. per-model 目录确认模型支持推理（否则 gpt-4o 之类收到该字段会 400）；
+    /// 3. 期望值夹到该 provider/model 的合法阶梯（如 DeepSeek 无 minimal/xhigh）。
+    ///
+    /// 期望值优先取会话注册表的用户覆盖；未登记时从 Agent 宏观努力级别映射
+    /// （Fast→Low / Normal→Medium / High→High / Ultra→Xhigh）。
+    pub(crate) fn effective_reasoning_effort(
+        &self,
+    ) -> Option<sinocode_models::reasoning_effort::ReasoningEffort> {
+        use sinocode_models::reasoning_effort::ReasoningEffort;
+
+        if !self.provider.supports_reasoning_effort() {
+            return None;
+        }
+        let model = self.model_name();
+        if !sinocode_models::model_catalog::supports_reasoning(model) {
+            return None;
+        }
+
+        let provider_name = self.provider.provider_type().as_str().to_string();
+        let ladder = ReasoningEffort::ladder_for(Some(&provider_name), Some(model));
+        if ladder.is_empty() {
+            return None;
+        }
+
+        let desired = self
+            .session_id
+            .as_deref()
+            .and_then(crate::session_effort::get_entry)
+            .map(|e| e.reasoning)
+            .unwrap_or_else(|| ReasoningEffort::from_effort_level(&self.config.agent_effort_level));
+
+        ladder
+            .iter()
+            .copied()
+            .filter(|e| e.level() <= desired.level())
+            .max_by_key(|e| e.level())
+    }
+
     /// 注入 Skills 元数据到系统提示
     ///
     /// 由外部调用方（GUI/CLI/Server）在创建 AgentLoop 后调用，

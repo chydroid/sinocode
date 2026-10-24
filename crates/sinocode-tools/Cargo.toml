@@ -55,6 +55,9 @@ chrono = { workspace = true }
 # 文本 diff（edit_file/write_file 的变更 diff 按内容对齐，而非按行号错位对比）
 similar = { workspace = true }
 
+# Unicode 归一化（edit_file 的 NFKC 模糊匹配层：全角字符/智能标点/特殊空格）
+unicode-normalization = { workspace = true }
+
 # 目录路径（MCP schema 缓存路径解析）
 dirs = { workspace = true }
 

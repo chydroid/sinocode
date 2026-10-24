@@ -537,6 +537,7 @@ impl Stream for WenxinSseStream {
                                     },
                                 }],
                                 usage,
+                                thinking_signature: None,
                             };
 
                             if is_end {

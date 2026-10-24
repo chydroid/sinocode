@@ -956,8 +956,9 @@ impl ToolExecutor {
                 None
             };
 
-            let tool = self
-                    .registry
+            // 存在性检查：未注册的名字在这里就报错并给出候选名（值本身已由
+            // `permission_decision` 自行取用，此处不再绑定）
+            self.registry
                     .get(tool_name)
                     .ok_or_else(|| {
                         // v1.0.440：模型若调了一个**确实存在过**但当前不在任何池里
@@ -988,24 +989,9 @@ impl ToolExecutor {
                 .unwrap_or_default();
 
             // 3.1 权限规则检查（对标 allow/deny/ask 系统）
-            // 用户已运行时授权的工具跳过此检查；全权模式下将 Ask 视为 Allow，
-            // 与 AgentLoop 层权限预检查保持一致，避免用户已选择全权后仍被要求审批。
-            let is_full_permission_mode = self
-                .context
-                .permission_mode
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_str()
-                == "full";
-            let decision = if is_user_approved || is_full_permission_mode {
-                crate::types::PermissionDecision::Allow
-            } else {
-                self.permission_rules
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .check(tool_name, args)
-            };
-            match decision {
+            // 判定本体在 `approval.rs::permission_decision`——各前端预检时调同一个
+            // 函数，避免「界面以为不用问、执行器却要审批」这类两套规则分叉。
+            match self.permission_decision(tool_name, args) {
                 crate::types::PermissionDecision::Deny => {
                     return Err(ToolError::PermissionDenied(format!(
                         "工具 '{}' 被权限规则拒绝",
@@ -1014,22 +1000,12 @@ impl ToolExecutor {
                 }
                 crate::types::PermissionDecision::Ask => {
                     return Err(ToolError::RequiresApproval(format!(
-                        "工具 '{}' 需要审批（权限规则要求确认）",
+                        "工具 '{}' 需要审批才能执行",
                         tool_name
                     )));
                 }
-                crate::types::PermissionDecision::Allow => {
-                    // 权限规则允许，跳过后续审批检查
-                }
-                crate::types::PermissionDecision::Default => {
-                    // 使用默认行为：基于风险等级和工具配置
-                    if tool.requires_approval && !self.context.skip_approval {
-                        return Err(ToolError::RequiresApproval(format!(
-                            "工具 '{}' 需要审批才能执行",
-                            tool_name
-                        )));
-                    }
-                }
+                // Allow：可继续执行（Default 已在 permission_decision 内折算掉）
+                _ => {}
             }
         }
 

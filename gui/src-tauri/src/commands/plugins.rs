@@ -42,7 +42,8 @@ pub(crate) async fn reload_plugin_runtime(
     project_root: &str,
 ) -> Result<(), String> {
     let project_root = std::path::PathBuf::from(project_root);
-    let new_runtime = PluginRuntime::new(project_root.clone())
+    let trusted = sinocode_core::is_workspace_trusted(&project_root);
+    let new_runtime = PluginRuntime::new(project_root.clone(), trusted)
         .await
         .unwrap_or_else(|e| {
             tracing::warn!("插件运行时重新加载失败，使用空实例: {}", e);
@@ -140,6 +141,49 @@ pub(crate) async fn find_plugin_dir(project_root: &str, name: &str) -> Option<st
     }
 
     None
+}
+
+// =============================================================================
+// 工作区信任
+// =============================================================================
+
+/// 查询当前工作区信任状态：`trusted` / `untrusted` / `unconfirmed`
+#[tauri::command]
+pub(crate) async fn get_workspace_trust(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    let root = get_project_root(&state).await;
+    Ok(
+        sinocode_core::workspace_trust_status(std::path::Path::new(&root))
+            .as_str()
+            .to_string(),
+    )
+}
+
+/// 信任当前工作区，并热重载插件运行时使项目资源立即生效。
+///
+/// 项目级 `config.toml` 属于启动期配置，需下次启动才应用。
+#[tauri::command]
+pub(crate) async fn trust_current_workspace(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let root = get_project_root(&state).await;
+    if !sinocode_core::trust_workspace(std::path::Path::new(&root), Some("GUI 用户确认")) {
+        return Err("信任记录写入失败".to_string());
+    }
+    reload_plugin_runtime(&state, &root).await
+}
+
+/// 撤销当前工作区信任，并重载插件运行时立即卸载项目资源
+#[tauri::command]
+pub(crate) async fn untrust_current_workspace(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let root = get_project_root(&state).await;
+    if !sinocode_core::untrust_workspace(std::path::Path::new(&root)) {
+        return Err("信任记录写入失败".to_string());
+    }
+    reload_plugin_runtime(&state, &root).await
 }
 
 // =============================================================================
@@ -510,8 +554,32 @@ pub(crate) async fn uninstall_plugin(
     tokio::fs::remove_dir_all(&plugin_dir)
         .await
         .map_err(|e| format!("删除插件目录失败: {e}"))?;
+    purge_install_records(&name, &project_root).await;
     reload_plugin_runtime(&state, &project_root).await?;
 
     tracing::info!("插件 {} 已卸载", name);
     Ok(())
+}
+
+/// 清掉指向已删除目录的安装记录
+///
+/// 只删落盘目录已不存在的同名条目：`.claude/` 与 `.sinocode/` 可能各有一份，
+/// 删掉一份时另一份的记录仍然有效，不能连坐。
+async fn purge_install_records(name: &str, project_root: &str) {
+    let project_path = std::path::Path::new(project_root);
+    for (scope, root) in [("user", None), ("project", Some(project_path))] {
+        let mut lock = match sinocode_plugins::InstallLock::load(scope, root).await {
+            Ok(lock) => lock,
+            Err(e) => {
+                tracing::warn!("读取 {scope} 安装记录失败: {e}");
+                continue;
+            }
+        };
+        if lock.remove_dangling(name) == 0 {
+            continue;
+        }
+        if let Err(e) = lock.save(scope, root).await {
+            tracing::warn!("清理 {scope} 安装记录失败: {e}");
+        }
+    }
 }

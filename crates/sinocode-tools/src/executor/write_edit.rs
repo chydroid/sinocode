@@ -70,15 +70,21 @@ pub(super) async fn execute_write_file(
     ))
 }
 
-/// edit_file：查找替换。
-/// 匹配优先级：① 逐字精确 ② 行尾容忍（LF/CRLF） ③ 整行空白容忍（区分大小写，
-/// 保留命中行原缩进）。多处命中：start_line ±5 行消歧，或 replace_all=true 全换。
+/// edit_file：查找替换，支持单编辑（old_str/new_str）与批量编辑（edits[]）。
+///
+/// 匹配优先级：① 逐字精确 ② 行尾容忍（LF/CRLF） ③ NFKC 模糊（全角字符/智能标点/
+/// 行尾空白） ④ 整行空白容忍（区分大小写，保留命中行原缩进）。
+///
+/// 批量语义对齐 Pi：所有编辑都对**原始内容**匹配（不是增量），每条必须唯一
+/// （或显式 replace_all）、彼此不重叠；全部校验通过后才一次性原子写盘，
+/// 避免「改了一半失败」的中间态。
+/// 多处命中：start_line ±5 行消歧，或 replace_all=true 全换。
 pub(super) async fn execute_edit_file(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
     let file_path = get_path_arg(args, "edit_file")?;
-    let old_str = match get_old_str_arg(args, "edit_file") {
+    let requests = match parse_edit_requests(args) {
         Ok(v) => v,
         Err(e) => {
             let err = match (e, resolve_path(file_path, context)) {
@@ -96,25 +102,7 @@ pub(super) async fn execute_edit_file(
             return Err(err);
         }
     };
-    if old_str.is_empty() {
-        return Err(ToolError::InvalidArguments {
-            tool: "edit_file".to_string(),
-            message: "old_str 不能为空；插入内容请用 write_file，或在 old_str 中包含锚点文本。"
-                .to_string(),
-        });
-    }
-    let new_str = get_new_str_arg(args, "edit_file")?;
-    if old_str == new_str {
-        return Err(ToolError::InvalidArguments {
-            tool: "edit_file".to_string(),
-            message: "old_str 与 new_str 相同，无需编辑。".to_string(),
-        });
-    }
-    let start_line = get_optional_u64_arg(args, "start_line").map(|n| n as usize);
-    let replace_all = args
-        .get("replace_all")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let multi = requests.len() > 1;
 
     let full_path = resolve_path(file_path, context)?;
     let (content, file_encoding, has_bom) = match read_file_for_edit(&full_path).await {
@@ -162,101 +150,97 @@ pub(super) async fn execute_edit_file(
     let crlf_count = content.matches("\r\n").count();
     let use_crlf = crlf_count > 0 && crlf_count >= lf_total - crlf_count;
 
-    let exact = find_substring_spans(&content, old_str);
-    let eol_needle = adapt_eol(old_str, use_crlf);
-    let eol_spans = if exact.is_empty() && eol_needle != old_str {
-        find_substring_spans(&content, &eol_needle)
-    } else {
-        Vec::new()
-    };
-    let loose_spans = if exact.is_empty() && eol_spans.is_empty() {
-        find_whole_line_spans(&content, old_str)
-    } else {
-        Vec::new()
-    };
-    // mode: 0=逐字精确, 1=行尾容忍, 2=整行空白容忍
-    let (spans, mode): (Vec<EditSpan>, u8) = if !exact.is_empty() {
-        (exact, 0)
-    } else if !eol_spans.is_empty() {
-        (eol_spans, 1)
-    } else {
-        (loose_spans, 2)
-    };
-
-    if spans.is_empty() {
-        let mut msg = format!(
-            "未找到 old_str（0 处匹配）。请先 read_file \"{}\" 获取最新内容，复制逐字一致的文本（含缩进、换行）后重试；多行片段换行符需与文件一致；也可用更长上下文或 start_line 定位。",
-            full_path.display()
-        );
-        if file_was_stale {
-            msg.push_str("\n[过期提示] 文件自上次读取后已被外部修改，旧内容已失效，请先 read_file 获取最新内容。");
+    let mut selected: Vec<SelectedEdit> = Vec::new();
+    for (idx, req) in requests.iter().enumerate() {
+        let prefix = if multi {
+            format!("edits[{}] ", idx)
+        } else {
+            String::new()
+        };
+        let (spans, mode) = find_edit_matches(&content, &req.old_str, use_crlf);
+        if spans.is_empty() {
+            let mut msg = format!(
+                "{}未找到 old_str（0 处匹配）。请先 read_file \"{}\" 获取最新内容，复制逐字一致的文本（含缩进、换行）后重试；多行片段换行符需与文件一致；也可用更长上下文或 start_line 定位。",
+                prefix,
+                full_path.display()
+            );
+            msg = append_not_found_hints(
+                msg,
+                &content,
+                &req.old_str,
+                &full_path,
+                context,
+                file_was_stale,
+                req.start_line,
+            );
+            return Err(ToolError::ExecutionFailed {
+                tool: "edit_file".to_string(),
+                message: msg,
+            });
         }
-        if !has_file_been_read(context, &full_path) {
-            msg.push_str(&read_first_hint(context, &full_path));
-        }
-        if let Some(sl) = start_line {
-            let win = line_window_preview(&content, sl, 5);
-            if !win.is_empty() {
-                msg.push_str(&format!("\nstart_line={} 附近内容:\n{}", sl, win));
+        match select_spans_for_request(&spans, req.start_line, req.replace_all) {
+            Ok(chosen) => {
+                for span in chosen {
+                    selected.push(SelectedEdit {
+                        request_index: idx,
+                        span,
+                        mode,
+                        new_str: req.new_str.clone(),
+                    });
+                }
+            }
+            Err(detail) => {
+                return Err(ToolError::InvalidArguments {
+                    tool: "edit_file".to_string(),
+                    message: format!("{prefix}{detail}"),
+                });
             }
         }
-        // v1.0.433：补「最接近位置 + 差异行」诊断。旧版只说 0 匹配，模型无从自查，
-        // 会反复用错 old_str 重试直到被 Doom Loop 拦截（2026-10-05 真实事故）。
-        let hint = nearest_mismatch_hint(&content, old_str);
-        if !hint.is_empty() {
-            msg.push_str(&hint);
-        }
-        return Err(ToolError::ExecutionFailed {
-            tool: "edit_file".to_string(),
-            message: msg,
-        });
     }
 
-    let chosen: Vec<&EditSpan> = if spans.len() == 1 {
-        vec![&spans[0]]
-    } else if replace_all {
-        spans.iter().collect()
-    } else {
-        let lines = format_span_lines(&spans, 10);
-        let Some(sl) = start_line else {
+    // 批量编辑：按原文位置排序后校验互不重叠（同一处被两条编辑命中即视为重叠）。
+    selected.sort_by(|a, b| {
+        a.span
+            .start
+            .cmp(&b.span.start)
+            .then(a.span.end.cmp(&b.span.end))
+    });
+    for pair in selected.windows(2) {
+        if pair[0].span.end > pair[1].span.start {
             return Err(ToolError::InvalidArguments {
                 tool: "edit_file".to_string(),
                 message: format!(
-                    "old_str 匹配 {} 处（行: {}）不唯一。请用更长的上下文、传 start_line=<行号> 消歧，或 replace_all=true 全部替换。",
-                    spans.len(),
-                    lines
-                ),
-            });
-        };
-        let win: Vec<&EditSpan> = spans.iter().filter(|s| s.line.abs_diff(sl) <= 5).collect();
-        if win.len() != 1 {
-            return Err(ToolError::InvalidArguments {
-                tool: "edit_file".to_string(),
-                message: format!(
-                    "old_str 全文件匹配 {} 处，start_line={} 附近（±5 行）找到 {} 处。匹配所在行: {}",
-                    spans.len(),
-                    sl,
-                    win.len(),
-                    lines
+                    "edits[{}] 与 edits[{}] 的匹配区间重叠（第 {} 行 / 第 {} 行）。每条编辑必须作用于互不重叠的片段；相邻改动请合并为一条编辑。",
+                    pair[0].request_index,
+                    pair[1].request_index,
+                    pair[0].span.line,
+                    pair[1].span.line
                 ),
             });
         }
-        win
-    };
+    }
 
-    let mut new_content = String::with_capacity(content.len() + new_str.len());
+    let mut new_content = String::with_capacity(content.len() + 64);
     let mut cursor = 0usize;
-    for sp in &chosen {
-        new_content.push_str(&content[cursor..sp.start]);
-        let repl = if mode == 2 {
-            build_line_tolerant_replacement(&content, sp, new_str)
-        } else {
-            new_str.to_string()
+    for edit in &selected {
+        new_content.push_str(&content[cursor..edit.span.start]);
+        let repl = match edit.mode {
+            MatchMode::LineTolerant => {
+                build_line_tolerant_replacement(&content, &edit.span, &edit.new_str)
+            }
+            _ => edit.new_str.clone(),
         };
         new_content.push_str(&adapt_eol(&repl, use_crlf));
-        cursor = sp.end;
+        cursor = edit.span.end;
     }
     new_content.push_str(&content[cursor..]);
+
+    if new_content == content {
+        return Err(ToolError::ExecutionFailed {
+            tool: "edit_file".to_string(),
+            message: "编辑未产生任何变化：替换后的内容与原文完全相同。请核对 old_str/new_str 是否真的不同（可能只是空白或全角差异被归一化掉了）。".to_string(),
+        });
+    }
 
     write_edit_file_with_encoding(
         "edit_file",
@@ -268,20 +252,38 @@ pub(super) async fn execute_edit_file(
     )?;
 
     let diff = generate_edit_diff(&content, &new_content, 30);
-    let mut summary = format!(
-        "文件: {}\n替换: {} 处\n\n--- 变更 diff ---\n{}",
-        full_path.display(),
-        chosen.len(),
-        diff
-    );
-    if mode == 1 {
-        summary.push_str("\n[容错匹配] 已自动兼容换行符差异（LF/CRLF）。");
-    } else if mode == 2 {
-        summary.push_str("\n[容错匹配] 已忽略整行首尾空白并保留原缩进完成替换，请以本结果为准。");
+    let changed_lines = selected
+        .iter()
+        .map(|e| e.span.line.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut summary = format!("文件: {}\n替换: {} 处", full_path.display(), selected.len());
+    if multi {
+        summary.push_str(&format!("（{} 条编辑）", requests.len()));
     }
-    if let Some(pos) = first_diff_pos(&content, &new_content) {
-        let start_ln = byte_pos_to_line(&content, pos);
-        let end_ln = start_ln + new_str.lines().count().saturating_sub(1);
+    summary.push_str(&format!(
+        "\n编辑行: {}\n\n--- 变更 diff ---\n{}",
+        changed_lines, diff
+    ));
+
+    let mut modes: Vec<MatchMode> = selected.iter().map(|e| e.mode).collect();
+    modes.sort();
+    modes.dedup();
+    for mode in modes {
+        match mode {
+            MatchMode::Exact => {}
+            MatchMode::Eol => summary.push_str("\n[容错匹配] 已自动兼容换行符差异（LF/CRLF）。"),
+            MatchMode::Fuzzy => summary.push_str(
+                "\n[容错匹配] 已按 NFKC 归一化（全角字符/智能标点/行尾空白）完成替换，匹配区间外的字节保持原样。",
+            ),
+            MatchMode::LineTolerant => summary.push_str(
+                "\n[容错匹配] 已忽略整行首尾空白并保留原缩进完成替换，请以本结果为准。",
+            ),
+        }
+    }
+    if let Some(first) = selected.first() {
+        let start_ln = first.span.line;
+        let end_ln = start_ln + replacement_line_count(first, &content).saturating_sub(1);
         let context_block = extract_edit_context(&new_content, start_ln, end_ln, 3);
         if !context_block.is_empty() {
             summary.push_str(&format!(
@@ -293,7 +295,292 @@ pub(super) async fn execute_edit_file(
     if file_was_stale {
         summary.push_str("\n[过期提示] 文件此前已被外部修改，本次基于磁盘最新内容编辑。");
     }
-    Ok(ToolExecutionResult::success("edit_file", summary))
+
+    let mut result = ToolExecutionResult::success("edit_file", summary);
+    // 结构化 patch 供 UI/审计/回滚使用（不进模型可见内容，避免重复占 token）
+    result.metadata.insert(
+        "patch".to_string(),
+        generate_unified_patch(&full_path, &content, &new_content),
+    );
+    result.metadata.insert(
+        "changed_lines".to_string(),
+        selected
+            .iter()
+            .map(|e| e.span.line.to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    if let Some(pos) = first_diff_pos(&content, &new_content) {
+        result.metadata.insert(
+            "first_changed_line".to_string(),
+            byte_pos_to_line(&content, pos).to_string(),
+        );
+    }
+    Ok(result)
+}
+
+/// 单条编辑请求（单编辑参数或 `edits[]` 的一项）
+struct EditRequest {
+    old_str: String,
+    new_str: String,
+    start_line: Option<usize>,
+    replace_all: bool,
+}
+
+/// 已选定、待应用的编辑（span 为原文坐标）
+struct SelectedEdit {
+    /// 来源请求下标（单编辑恒为 0，用于重叠报错定位）
+    request_index: usize,
+    span: EditSpan,
+    mode: MatchMode,
+    new_str: String,
+}
+
+/// 匹配方式（决定替换文本是否重排缩进，以及结果里的容错提示）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MatchMode {
+    Exact,
+    Eol,
+    Fuzzy,
+    LineTolerant,
+}
+
+/// 单次批量编辑的条数上限：防止模型一次塞入几百条把单次调用拖成批量重写。
+const MAX_BATCH_EDITS: usize = 50;
+
+/// 解析编辑请求：优先 `edits[]`，否则按单编辑参数读取。
+fn parse_edit_requests(args: &serde_json::Value) -> ToolResult<Vec<EditRequest>> {
+    let Some(edits_val) = args.get("edits") else {
+        let request = EditRequest {
+            old_str: get_old_str_arg(args, "edit_file")?.to_string(),
+            new_str: get_new_str_arg(args, "edit_file")?.to_string(),
+            start_line: get_optional_u64_arg(args, "start_line").map(|n| n as usize),
+            replace_all: args
+                .get("replace_all")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        };
+        validate_edit_request(&request, None)?;
+        return Ok(vec![request]);
+    };
+
+    // 两种形态混用语义不明（是追加一条还是忽略顶层？），明确报错而不是静默取其一。
+    if ["old_str", "old_string", "new_str", "new_string"]
+        .iter()
+        .any(|k| args.get(*k).is_some())
+    {
+        return Err(ToolError::InvalidArguments {
+            tool: "edit_file".to_string(),
+            message: "不要同时传 edits[] 和 old_str/new_str：多编辑只填 edits[]，单编辑只填 old_str + new_str。".to_string(),
+        });
+    }
+
+    let arr = edits_val
+        .as_array()
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: "edit_file".to_string(),
+            message: "edits 必须是数组。正确形态: {\"file_path\": \"...\", \"edits\": [{\"old_str\": \"旧片段\", \"new_str\": \"新片段\"}]}".to_string(),
+        })?;
+    if arr.is_empty() {
+        return Err(ToolError::InvalidArguments {
+            tool: "edit_file".to_string(),
+            message: "edits 不能为空数组：一次至少给一条编辑。".to_string(),
+        });
+    }
+    if arr.len() > MAX_BATCH_EDITS {
+        return Err(ToolError::InvalidArguments {
+            tool: "edit_file".to_string(),
+            message: format!(
+                "edits 一次最多 {} 条（本次 {} 条）。请拆成多次调用，或确认是否应该直接用 write_file 整体重写。",
+                MAX_BATCH_EDITS,
+                arr.len()
+            ),
+        });
+    }
+
+    let mut requests = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let old_str = item
+            .get("old_str")
+            .or_else(|| item.get("old_string"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ToolError::InvalidArguments {
+                tool: "edit_file".to_string(),
+                message: format!(
+                    "edits[{}] 缺少 old_str（或 old_string）：每条编辑都需要旧片段来定位。正确形态: {{\"edits\": [{{\"old_str\": \"旧片段\", \"new_str\": \"新片段\"}}]}}",
+                    idx
+                ),
+            })?;
+        let new_str = item
+            .get("new_str")
+            .or_else(|| item.get("new_string"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ToolError::InvalidArguments {
+                tool: "edit_file".to_string(),
+                message: format!(
+                    "edits[{}] 缺少 new_str（或 new_string）：删除该片段请显式传空串 \"\"，省略不构成删除。",
+                    idx
+                ),
+            })?;
+        let request = EditRequest {
+            old_str: old_str.to_string(),
+            new_str: new_str.to_string(),
+            start_line: get_optional_u64_arg(item, "start_line").map(|n| n as usize),
+            replace_all: item
+                .get("replace_all")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        };
+        validate_edit_request(&request, Some(idx))?;
+        requests.push(request);
+    }
+    Ok(requests)
+}
+
+/// 请求级校验：old_str 非空、old_str != new_str。
+fn validate_edit_request(req: &EditRequest, index: Option<usize>) -> ToolResult<()> {
+    let prefix = index.map(|i| format!("edits[{}] ", i)).unwrap_or_default();
+    if req.old_str.is_empty() {
+        return Err(ToolError::InvalidArguments {
+            tool: "edit_file".to_string(),
+            message: format!(
+                "{}old_str 不能为空；插入内容请用 write_file，或在 old_str 中包含锚点文本。",
+                prefix
+            ),
+        });
+    }
+    if req.old_str == req.new_str {
+        return Err(ToolError::InvalidArguments {
+            tool: "edit_file".to_string(),
+            message: format!("{}old_str 与 new_str 相同，无需编辑。", prefix),
+        });
+    }
+    Ok(())
+}
+
+/// 按优先级查找匹配：逐字精确 → 行尾容忍 → NFKC 模糊 → 整行空白容忍。
+fn find_edit_matches(content: &str, old_str: &str, use_crlf: bool) -> (Vec<EditSpan>, MatchMode) {
+    let exact = find_substring_spans(content, old_str);
+    if !exact.is_empty() {
+        return (exact, MatchMode::Exact);
+    }
+    let eol_needle = adapt_eol(old_str, use_crlf);
+    if eol_needle != old_str {
+        let spans = find_substring_spans(content, &eol_needle);
+        if !spans.is_empty() {
+            return (spans, MatchMode::Eol);
+        }
+    }
+    let fuzzy = find_fuzzy_spans(content, old_str);
+    if !fuzzy.is_empty() {
+        return (fuzzy, MatchMode::Fuzzy);
+    }
+    (
+        find_whole_line_spans(content, old_str),
+        MatchMode::LineTolerant,
+    )
+}
+
+/// 从全部命中中选定本次要替换的区间：唯一命中直接取；replace_all 全取；
+/// 否则要求 start_line ±5 行窗口内恰好一处。
+fn select_spans_for_request(
+    spans: &[EditSpan],
+    start_line: Option<usize>,
+    replace_all: bool,
+) -> Result<Vec<EditSpan>, String> {
+    if spans.len() == 1 {
+        return Ok(vec![spans[0]]);
+    }
+    if replace_all {
+        return Ok(spans.to_vec());
+    }
+    let lines = format_span_lines(spans, 10);
+    let Some(sl) = start_line else {
+        return Err(format!(
+            "old_str 匹配 {} 处（行: {}）不唯一。请用更长的上下文、传 start_line=<行号> 消歧，或 replace_all=true 全部替换。",
+            spans.len(),
+            lines
+        ));
+    };
+    let win: Vec<EditSpan> = spans
+        .iter()
+        .filter(|s| s.line.abs_diff(sl) <= 5)
+        .copied()
+        .collect();
+    if win.len() != 1 {
+        return Err(format!(
+            "old_str 全文件匹配 {} 处，start_line={} 附近（±5 行）找到 {} 处。匹配所在行: {}",
+            spans.len(),
+            sl,
+            win.len(),
+            lines
+        ));
+    }
+    Ok(win)
+}
+
+/// 0 匹配时追加诊断：过期提示、读后改指引、start_line 预览、最接近位置对照。
+fn append_not_found_hints(
+    mut msg: String,
+    content: &str,
+    old_str: &str,
+    full_path: &Path,
+    context: &ToolContext,
+    file_was_stale: bool,
+    start_line: Option<usize>,
+) -> String {
+    if file_was_stale {
+        msg.push_str(
+            "\n[过期提示] 文件自上次读取后已被外部修改，旧内容已失效，请先 read_file 获取最新内容。",
+        );
+    }
+    if !has_file_been_read(context, full_path) {
+        msg.push_str(&read_first_hint(context, full_path));
+    }
+    if let Some(sl) = start_line {
+        let win = line_window_preview(content, sl, 5);
+        if !win.is_empty() {
+            msg.push_str(&format!("\nstart_line={} 附近内容:\n{}", sl, win));
+        }
+    }
+    // v1.0.433：补「最接近位置 + 差异行」诊断。旧版只说 0 匹配，模型无从自查，
+    // 会反复用错 old_str 重试直到被 Doom Loop 拦截（2026-10-05 真实事故）。
+    msg.push_str(&nearest_mismatch_hint(content, old_str));
+    msg
+}
+
+/// 生成标准 unified patch（供 UI 展示、审计与回滚；仅放 metadata，不进模型内容）。
+fn generate_unified_patch(full_path: &Path, old_content: &str, new_content: &str) -> String {
+    let label = full_path.display().to_string();
+    let patch = similar::TextDiff::from_lines(old_content, new_content)
+        .unified_diff()
+        .context_radius(4)
+        .header(&format!("a/{}", label), &format!("b/{}", label))
+        .to_string();
+    const MAX_PATCH_BYTES: usize = 64 * 1024;
+    if patch.len() <= MAX_PATCH_BYTES {
+        return patch;
+    }
+    let mut cut = MAX_PATCH_BYTES;
+    while cut > 0 && !patch.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!(
+        "{}\n... patch 已截断（共 {} 字节）\n",
+        &patch[..cut],
+        patch.len()
+    )
+}
+
+/// 替换文本在新文件中占用的行数（整行容错模式会重排缩进，需按实际结果计算）
+fn replacement_line_count(edit: &SelectedEdit, content: &str) -> usize {
+    let repl = match edit.mode {
+        MatchMode::LineTolerant => {
+            build_line_tolerant_replacement(content, &edit.span, &edit.new_str)
+        }
+        _ => edit.new_str.clone(),
+    };
+    repl.lines().count().max(1)
 }
 
 /// 生成编辑前后内容的紧凑 diff（带行号，generate_diff）。
@@ -884,6 +1171,115 @@ pub(super) fn find_whole_line_spans(content: &str, old_str: &str) -> Vec<EditSpa
         }
     }
     spans
+}
+
+/// NFKC 归一化后的文本及「归一化字符 → 原文字符」映射
+struct FuzzyText {
+    text: String,
+    /// `text` 中第 i 个字符来自原文第 `origin[i]` 个字符；末位是原文总字符数哨兵
+    origin: Vec<usize>,
+}
+
+/// NFKC 模糊匹配（P2）：全角字符、智能引号/破折号、特殊空格归一化，
+/// 统一换行为 LF 并剥离行尾空白。
+///
+/// 归一化只用于**定位**；命中区间映射回原文坐标后直接拼接替换，
+/// 区间之外的字节（缩进、CRLF、BOM 等）完全不动——这是模糊匹配不误伤文件的底线。
+fn find_fuzzy_spans(content: &str, old_str: &str) -> Vec<EditSpan> {
+    let needle = fuzzy_normalize(old_str).text;
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let haystack = fuzzy_normalize(content);
+    let orig_byte = char_byte_offsets(content);
+    let text = &haystack.text;
+
+    let mut spans = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = text[from..].find(&needle) {
+        let start_byte = from + rel;
+        let end_byte = start_byte + needle.len();
+        let start_char = text[..start_byte].chars().count();
+        let end_char = text[..end_byte].chars().count();
+        let orig_start = haystack.origin[start_char];
+        let orig_end = haystack.origin[end_char - 1] + 1;
+        let start = orig_byte[orig_start];
+        let end = orig_byte[orig_end];
+        if end > start {
+            spans.push(EditSpan {
+                start,
+                end,
+                line: content[..start].matches('\n').count() + 1,
+            });
+        }
+        from = end_byte;
+    }
+    spans
+}
+
+/// 逐字符 NFKC + 智能标点/特殊空格映射，并统一换行、剥离行尾空白。
+fn fuzzy_normalize(s: &str) -> FuzzyText {
+    use unicode_normalization::UnicodeNormalization;
+
+    let mut expanded: Vec<(char, usize)> = Vec::with_capacity(s.len());
+    for (orig_idx, c) in s.chars().enumerate() {
+        // 与 Pi 一致：先归一到 LF。\r 直接丢弃（替换时由 EOL 适配重新写回）。
+        if c == '\r' {
+            continue;
+        }
+        // 逐字符 NFKC：兼容字符（全角、连字、带圈数字）可能展开成多个字符，
+        // 每个输出字符都回指同一个原字符。
+        for n in c.to_string().nfkc() {
+            expanded.push((map_fuzzy_char(n), orig_idx));
+        }
+    }
+
+    // 行尾空白容忍：逐行剥掉行尾空格/制表符，换行本身保留。
+    let mut text = String::with_capacity(expanded.len());
+    let mut origin = Vec::with_capacity(expanded.len() + 1);
+    let mut pending: Vec<(char, usize)> = Vec::new();
+    for (c, orig_idx) in expanded {
+        match c {
+            ' ' | '\t' => pending.push((c, orig_idx)),
+            '\n' => {
+                pending.clear();
+                text.push('\n');
+                origin.push(orig_idx);
+            }
+            _ => {
+                for (pc, pidx) in pending.drain(..) {
+                    text.push(pc);
+                    origin.push(pidx);
+                }
+                text.push(c);
+                origin.push(orig_idx);
+            }
+        }
+    }
+    origin.push(s.chars().count());
+    FuzzyText { text, origin }
+}
+
+/// 智能标点/特殊空格 → ASCII 等价物（NFKC 不覆盖这些码位）
+fn map_fuzzy_char(c: char) -> char {
+    match c {
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+        '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
+        | '\u{2212}' => '-',
+        '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+        other => other,
+    }
+}
+
+/// 原文的「字符下标 → 字节偏移」表；末位是文本长度哨兵
+fn char_byte_offsets(s: &str) -> Vec<usize> {
+    let mut offsets = Vec::with_capacity(s.len().min(4096) + 1);
+    for (byte, _) in s.char_indices() {
+        offsets.push(byte);
+    }
+    offsets.push(s.len());
+    offsets
 }
 
 /// 整行空白容忍命中后的替换文本：逐行套用命中块各行的原缩进（替换行多于

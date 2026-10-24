@@ -604,10 +604,11 @@ pub fn hard_compact_with_binary_decrease(messages: &[ChatMessage], token_budget:
 /// 与 `compact` 中原有的边界调整相比，此函数处理一般情形：
 /// 保留段中可能有多个交错 tool_call/tool_result 对，均需成对保留。
 ///
-/// §8-3：本函数与 `crate::compaction_safety::safe_compaction_cutoff` 算法相同，
-/// 仅失败语义不同（本处 Abort：返回 0 放弃压缩；硬截断路径 KeepOriginal：保持原
-/// cutoff 继续压缩）。已合并为单一核心实现，此处委托 [`safe_compaction_cutoff_with_policy`]
-/// （Abort 策略），原有签名与调用点语义不变。
+/// §8-3：算法本体只有一个 —— [`crate::compaction_safety::safe_compaction_cutoff_with_policy`]。
+/// 两条压缩路径的唯一区别是「无法配对时怎么办」，这一点现在**只在策略参数上体现**，
+/// 不再有两个同名函数：本入口固定 `Abort`（返回 0，放弃本次压缩），硬截断路径
+/// （`agent/async_tools/impl_step.rs`）显式传 `KeepOriginal`（保持原 cutoff 继续截断，
+/// 悬空 ToolResult 由其下游的 `repair_unpaired_tool_calls` 兜底移除）。
 pub fn safe_compaction_cutoff(messages: &[ChatMessage], initial_cutoff: usize) -> usize {
     crate::compaction_safety::safe_compaction_cutoff_with_policy(
         messages,

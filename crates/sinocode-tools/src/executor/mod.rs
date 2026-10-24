@@ -833,6 +833,7 @@ fn current_time_millis() -> u64 {
 //   - 其余：自由函数按工具/职责分组
 // 自由函数原同属 `executor` 命名空间；这里统一 glob 引入以保持相互可见。
 
+pub mod approval;
 mod args_truncate;
 mod format_helpers;
 mod impl_background;
@@ -841,6 +842,7 @@ mod impl_core;
 mod impl_mcp_undo;
 mod list_grep;
 mod misc_tools;
+mod output_spool;
 mod read_file;
 mod run_command;
 mod search_shell;
@@ -860,6 +862,7 @@ use web::*;
 use write_edit::*;
 
 // 以下重导出保持原 `crate::executor::*` 公开路径不变。
+pub use approval::ApprovalGrant;
 pub use args_truncate::{
     extract_diagnostic_lines, format_tool_suggestion, suggest_tool_names, truncate_output_smart,
     truncate_output_smart_v2, TruncationResult, TRUNCATE_BODY_BYTES, TRUNCATE_DEFAULT_MAX_BYTES,

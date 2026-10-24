@@ -18,6 +18,9 @@
 // =============================================================================
 
 use crate::error::{PluginError, PluginResult};
+use crate::install_record::{
+    now_iso8601, scope_base, InstallLock, InstallOrigin, InstallRecord, RecordKind,
+};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -82,10 +85,149 @@ async fn git_clone_with_timeout(
     }
 }
 
+/// git 短操作（rev-parse / fetch / checkout / ls-remote）超时秒数
+///
+/// 与 clone 分开：这些命令在本地仓库上应当是毫秒级，卡住通常意味着网络抓取，
+/// 30 秒以上没有意义。
+const GIT_OPS_TIMEOUT_SECS: u64 = 60;
+
+/// 执行一条 git 命令，`cwd` 为 None 时在进程当前目录执行
+async fn git_run(args: &[&str], cwd: Option<&Path>) -> PluginResult<std::process::Output> {
+    let mut cmd = tokio_command_no_window("git");
+    cmd.args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| PluginError::Other(format!("git {} 启动失败: {}", args.join(" "), e)))?;
+    let timeout = std::time::Duration::from_secs(GIT_OPS_TIMEOUT_SECS);
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(result) => result
+            .map_err(|e| PluginError::Other(format!("git {} 执行失败: {}", args.join(" "), e))),
+        Err(_) => Err(PluginError::Other(format!(
+            "git {} 超时（{}秒）",
+            args.join(" "),
+            GIT_OPS_TIMEOUT_SECS
+        ))),
+    }
+}
+
+/// 提交号合法性：只接受 7–40 位十六进制。
+///
+/// 记录里的 commit 会被拼进 `git fetch`/`git checkout` 参数，必须先确认它不是
+/// `-` 开头的选项、也不是任意 ref 名。
+fn is_commit_sha(s: &str) -> bool {
+    (7..=40).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// 读取仓库 HEAD 的提交号；不是 git 仓库、git 不可用或超时都返回 None
+///
+/// 提交号只用于诊断与回滚，取不到不该让安装失败。
+async fn git_head_commit(repo: &Path) -> Option<String> {
+    let out = git_run(&["rev-parse", "HEAD"], Some(repo)).await.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if is_commit_sha(&sha) {
+        Some(sha)
+    } else {
+        None
+    }
+}
+
+/// 查询远端当前提交号（不下载内容），用于 `plugin update` 判断内容有没有变
+async fn git_remote_commit(url: &str, branch: Option<&str>) -> PluginResult<String> {
+    validate_git_url(url)?;
+    let target = match branch {
+        Some(b) => {
+            validate_branch(b)?;
+            format!("refs/heads/{}", b)
+        }
+        None => "HEAD".to_string(),
+    };
+    let out = git_run(&["ls-remote", url, &target], None).await?;
+    if !out.status.success() {
+        return Err(PluginError::Other(format!(
+            "git ls-remote 失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let sha = stdout
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().next())
+        .unwrap_or_default()
+        .to_string();
+    if !is_commit_sha(&sha) {
+        return Err(PluginError::Other(format!(
+            "远端未给出可识别的提交号（{} {}）",
+            url, target
+        )));
+    }
+    Ok(sha)
+}
+
+/// 按提交号抓取仓库内容到 `dest`
+///
+/// 先浅克隆再精确 fetch 目标提交（快），失败退回完整克隆后 checkout（慢但通用：
+/// 多数自建 Git 服务没开 `uploadpack.allowAnySHA1InWant`，本地路径仓库也常拒绝
+/// 按 SHA 抓取）。
+async fn git_clone_at_commit(url: &str, commit: &str, dest: &Path) -> PluginResult<()> {
+    validate_git_url(url)?;
+    if !is_commit_sha(commit) {
+        return Err(PluginError::Other(format!(
+            "无效的目标提交号: {}（应为 7–40 位十六进制）",
+            commit
+        )));
+    }
+
+    let shallow = git_clone_with_timeout(&["clone", "--quiet", "--depth", "1", url], dest).await;
+    if let Ok(out) = &shallow {
+        if out.status.success() {
+            let fetched = git_run(&["fetch", "--depth", "1", "origin", commit], Some(dest)).await;
+            if matches!(&fetched, Ok(o) if o.status.success()) {
+                let checked_out = git_run(
+                    &["checkout", "--force", "--quiet", "FETCH_HEAD"],
+                    Some(dest),
+                )
+                .await;
+                if matches!(&checked_out, Ok(o) if o.status.success()) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    // 快路径没成功：目录里是浅克隆的默认分支内容，必须清掉重来
+    let _ = tokio::fs::remove_dir_all(dest).await;
+
+    let full = git_clone_with_timeout(&["clone", "--quiet", url], dest).await?;
+    if !full.status.success() {
+        return Err(PluginError::Other(format!(
+            "git clone 失败: {}",
+            String::from_utf8_lossy(&full.stderr).trim()
+        )));
+    }
+    let checked_out = git_run(&["checkout", "--force", "--quiet", commit], Some(dest)).await?;
+    if !checked_out.status.success() {
+        return Err(PluginError::Other(format!(
+            "提交 {} 在仓库 {} 中不存在或不可检出: {}",
+            commit,
+            url,
+            String::from_utf8_lossy(&checked_out.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
 // =============================================================================
 // 数据结构
 // =============================================================================
-
 /// 市场清单中的单个技能/插件条目
 ///
 /// 兼容 .claude-plugin/marketplace.json 中的条目格式。
@@ -682,7 +824,7 @@ impl MarketplaceConfig {
 /// 已安装条目类型
 ///
 /// 区分完整插件包与独立技能，便于调用方给出准确提示和后续加载。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstalledKind {
     /// 完整 Claude Code 插件包（含 .claude-plugin/plugin.json）
     Plugin,
@@ -699,6 +841,64 @@ pub struct InstalledEntry {
     pub kind: InstalledKind,
     /// 实际安装目录
     pub path: PathBuf,
+    /// 落盘内容的提交号；本地源或抓取失败时为 None
+    pub commit: Option<String>,
+}
+
+/// 一次安装落盘所需的全部上下文
+///
+/// 之前每个安装分支各自内联「dest 已存在就报错 + 复制 + 校验」，四份副本让原子性
+/// 与安装记录很难对齐；收成一个结构后，落盘只有 [`MarketplaceClient::place`] 一条路径。
+#[derive(Debug, Clone)]
+struct InstallPlan<'a> {
+    /// user / project
+    scope: &'a str,
+    project_root: Option<&'a Path>,
+    /// 写进安装记录的来源（仓库/市场/本地路径 + 仓库内子路径）
+    origin: InstallOrigin,
+    /// true = 原子替换已存在目录（update / rollback）；false = 报错「请先卸载」
+    overwrite: bool,
+    /// 落盘内容的实际提交号
+    commit: Option<String>,
+    /// 版本声明（市场条目；插件包以内容自带的 plugin.json 为准）
+    version: Option<String>,
+}
+
+/// `plugin update` 的结果
+#[derive(Debug, Clone)]
+pub enum UpdateOutcome {
+    /// 上游提交与已安装记录一致，未动磁盘
+    UpToDate { commit: String },
+    /// 已原子替换；`previous_commit` 是被替换掉的版本（回滚目标）
+    Updated {
+        entry: InstalledEntry,
+        previous_commit: Option<String>,
+        /// 拉取市场清单失败的源
+        warnings: Vec<String>,
+    },
+    /// 无法更新（无记录且市场里也找不到 / 本地源已消失）
+    Skipped {
+        reason: String,
+        warnings: Vec<String>,
+    },
+}
+
+impl From<InstalledKind> for RecordKind {
+    fn from(k: InstalledKind) -> Self {
+        match k {
+            InstalledKind::Plugin => RecordKind::Plugin,
+            InstalledKind::Skill => RecordKind::Skill,
+        }
+    }
+}
+
+impl From<RecordKind> for InstalledKind {
+    fn from(k: RecordKind) -> Self {
+        match k {
+            RecordKind::Plugin => InstalledKind::Plugin,
+            RecordKind::Skill => InstalledKind::Skill,
+        }
+    }
 }
 
 // =============================================================================
@@ -1073,6 +1273,7 @@ impl MarketplaceClient {
     /// - 独立技能 → 复制到 `skills/<name>/`
     ///
     /// 作用域由 `scope` 决定（user / project），项目级时需提供 project_root。
+    /// 目标目录已存在时报错；要原子替换用 [`Self::update_skill_from_market`]。
     pub async fn install_skill(
         &self,
         source: &MarketplaceSource,
@@ -1080,29 +1281,50 @@ impl MarketplaceClient {
         scope: &str,
         project_root: Option<&Path>,
     ) -> PluginResult<InstalledEntry> {
-        info!("安装: {} (来自市场 {})", entry.name, source.name);
+        self.market_install_impl(source, entry, scope, project_root, false)
+            .await
+    }
+
+    /// 从市场**原子替换**已安装的插件/技能（`plugin update` 用）
+    ///
+    /// 与 `install_skill` 的差别只在允许覆盖已存在目录，且旧内容不是先删后装：
+    /// 新内容先在暂存区通过校验才换入，换入失败旧目录原样放回，
+    /// 消灭「卸载成功 + 重装失败」的空窗。
+    pub async fn update_skill_from_market(
+        &self,
+        source: &MarketplaceSource,
+        entry: &MarketplaceSkillEntry,
+        scope: &str,
+        project_root: Option<&Path>,
+    ) -> PluginResult<InstalledEntry> {
+        self.market_install_impl(source, entry, scope, project_root, true)
+            .await
+    }
+
+    async fn market_install_impl(
+        &self,
+        source: &MarketplaceSource,
+        entry: &MarketplaceSkillEntry,
+        scope: &str,
+        project_root: Option<&Path>,
+        overwrite: bool,
+    ) -> PluginResult<InstalledEntry> {
+        info!(
+            "{}: {} (来自市场 {})",
+            if overwrite { "更新" } else { "安装" },
+            entry.name,
+            source.name
+        );
 
         match source.source_type.as_str() {
             "local" => {
+                let base = Path::new(&source.source);
+                // R14-DEEP-002: 路径遍历校验，与 Git 源类型一致。
+                // 防止恶意市场清单通过 entry.path="../../../.ssh" 逃逸源目录。
                 let src_dir = if entry.path.is_empty() {
-                    Path::new(&source.source).to_path_buf()
+                    base.to_path_buf()
                 } else {
-                    // R14-DEEP-002: 路径遍历校验，与 Git 源类型一致。
-                    // 防止恶意市场清单通过 entry.path="../../../.ssh" 逃逸源目录。
-                    let candidate = Path::new(&source.source).join(&entry.path);
-                    let base_canonical = Path::new(&source.source)
-                        .canonicalize()
-                        .unwrap_or_else(|_| Path::new(&source.source).to_path_buf());
-                    let candidate_canonical = candidate
-                        .canonicalize()
-                        .unwrap_or_else(|_| candidate.clone());
-                    if !candidate_canonical.starts_with(&base_canonical) {
-                        return Err(PluginError::Other(format!(
-                            "安全的路径遍历检测: entry.path '{}' 逃逸了源目录",
-                            entry.path
-                        )));
-                    }
-                    candidate
+                    join_within(base, &entry.path)?
                 };
                 if !src_dir.exists() {
                     return Err(PluginError::Other(format!(
@@ -1110,11 +1332,21 @@ impl MarketplaceClient {
                         src_dir.display()
                     )));
                 }
-                // R-FIX-2026-10-12: 先把 src_dir 解析为「真正可安装的内容」再落盘。
-                // 详见 resolve_installable_dir 的文档。
                 let resolved = resolve_installable_dir(&src_dir, &entry.name)?;
-                self.install_local_dir(&resolved, &entry.name, scope, project_root)
-                    .await
+                let plan = InstallPlan {
+                    scope,
+                    project_root,
+                    origin: InstallOrigin::Local {
+                        path: src_dir.clone(),
+                        marketplace: Some(source.name.clone()),
+                        entry_path: entry.path.clone(),
+                    },
+                    overwrite,
+                    // 本地市场目录常常本身就是 git 仓库：记下 HEAD 才答得出「装的是哪一版」
+                    commit: git_head_commit(base).await,
+                    version: Some(entry.version.clone()),
+                };
+                self.install_local_dir(&resolved, &entry.name, &plan).await
             }
             _ => {
                 let tmp = tempfile::tempdir()?;
@@ -1145,21 +1377,7 @@ impl MarketplaceClient {
                         tmp.path().to_path_buf()
                     }
                 } else {
-                    let candidate = tmp.path().join(&entry.path);
-                    let tmp_canonical = tmp
-                        .path()
-                        .canonicalize()
-                        .unwrap_or_else(|_| tmp.path().to_path_buf());
-                    let candidate_canonical = candidate
-                        .canonicalize()
-                        .unwrap_or_else(|_| candidate.clone());
-                    if !candidate_canonical.starts_with(&tmp_canonical) {
-                        return Err(PluginError::Other(format!(
-                            "安全的路径遍历检测: entry.path '{}' 逃逸了临时目录",
-                            entry.path
-                        )));
-                    }
-                    candidate
+                    join_within(tmp.path(), &entry.path)?
                 };
                 if !src_dir.exists() {
                     return Err(PluginError::Other(format!(
@@ -1168,8 +1386,20 @@ impl MarketplaceClient {
                     )));
                 }
                 let resolved = resolve_installable_dir(&src_dir, &entry.name)?;
-                self.install_local_dir(&resolved, &entry.name, scope, project_root)
-                    .await
+                let plan = InstallPlan {
+                    scope,
+                    project_root,
+                    origin: InstallOrigin::Marketplace {
+                        source: source.name.clone(),
+                        url: source.url.clone(),
+                        branch: Some(source.branch.clone()),
+                        entry_path: entry.path.clone(),
+                    },
+                    overwrite,
+                    commit: git_head_commit(tmp.path()).await,
+                    version: Some(entry.version.clone()),
+                };
+                self.install_local_dir(&resolved, &entry.name, &plan).await
             }
         }
     }
@@ -1192,28 +1422,87 @@ impl MarketplaceClient {
         project_root: Option<&Path>,
     ) -> PluginResult<InstalledEntry> {
         info!("从 Git URL 安装: {}", git_url);
+        self.git_install_impl(git_url, scope, project_root, false, None)
+            .await
+    }
 
+    /// 按提交号从 Git 安装（`plugin rollback` 用）
+    ///
+    /// `commit` 走的是「浅抓取该提交，失败退回完整克隆后 checkout」，
+    /// 并在检出后核对 HEAD，避免把「拿不到的提交」当成成功安装。
+    pub async fn install_git_at_commit(
+        &self,
+        git_url: &str,
+        commit: &str,
+        scope: &str,
+        project_root: Option<&Path>,
+    ) -> PluginResult<InstalledEntry> {
+        info!("从 Git 按提交安装: {} @ {}", git_url, commit);
+        self.git_install_impl(git_url, scope, project_root, true, Some(commit))
+            .await
+    }
+
+    /// `git_url` 安装的统一实现
+    ///
+    /// `commit = Some(..)` 时按提交抓取并覆盖已存在目录；`overwrite` 控制
+    /// 不带提交号的普通安装是否允许替换现有内容。
+    async fn git_install_impl(
+        &self,
+        git_url: &str,
+        scope: &str,
+        project_root: Option<&Path>,
+        overwrite: bool,
+        commit: Option<&str>,
+    ) -> PluginResult<InstalledEntry> {
         // GitHub 页面 URL 解析：分离出可 clone 的仓库地址 + 可选子路径
         let parsed = parse_github_url(git_url);
         let entry_name = parsed.subpath.clone().unwrap_or_default();
         validate_git_url(&parsed.repo_url)?;
 
         let tmp = tempfile::tempdir()?;
-        let output = git_clone_with_timeout(
-            &["clone", "--depth", "1", &parsed.repo_url],
-            tmp.path(),
-        )
-        .await?;
-        if !output.status.success() {
-            return Err(PluginError::Other(format!(
-                "git clone 失败: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )));
+        match commit {
+            Some(sha) => git_clone_at_commit(&parsed.repo_url, sha, tmp.path()).await?,
+            None => {
+                let output = git_clone_with_timeout(
+                    &["clone", "--depth", "1", &parsed.repo_url],
+                    tmp.path(),
+                )
+                .await?;
+                if !output.status.success() {
+                    return Err(PluginError::Other(format!(
+                        "git clone 失败: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    )));
+                }
+            }
         }
+        let actual_commit = git_head_commit(tmp.path()).await;
+        if let Some(sha) = commit {
+            if actual_commit.as_deref() != Some(sha) {
+                return Err(PluginError::Other(format!(
+                    "按提交抓取的内容与目标不一致（期望 {}，实得 {:?}）",
+                    sha, actual_commit
+                )));
+            }
+        }
+
+        let plan = InstallPlan {
+            scope,
+            project_root,
+            origin: InstallOrigin::Git {
+                url: parsed.repo_url.clone(),
+                branch: None,
+                entry_path: entry_name.clone(),
+            },
+            overwrite,
+            commit: actual_commit,
+            // Git URL 安装没有市场条目，版本以内容自带的 plugin.json 为准
+            version: None,
+        };
 
         // 指定了子路径：先定位到该子目录，再按「子目录本身是插件包/技能/集合仓库」递归解析
         if !entry_name.is_empty() {
-            let sub = tmp.path().join(&entry_name);
+            let sub = join_within(tmp.path(), &entry_name)?;
             if !sub.exists() {
                 return Err(PluginError::Other(format!(
                     "仓库中不存在指定子路径: {}（可能是分支名或路径拼写有误）",
@@ -1222,45 +1511,16 @@ impl MarketplaceClient {
             }
             // 子目录若是完整插件包 → 直接按插件包安装；否则按技能目录安装
             let resolved = resolve_installable_dir(&sub, "")?;
-            let name = resolved
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("unknown")
-                .to_string();
-            if is_plugin_package(&resolved) {
-                let dest = get_plugin_install_dir(scope, &name, project_root)?;
-                if dest.exists() {
-                    return Err(PluginError::Other(format!(
-                        "目标目录已存在: {}（请先卸载）",
-                        dest.display()
-                    )));
-                }
-                copy_dir_recursive(&resolved, &dest).await?;
-                info!("Git 子路径插件包安装成功: {} → {}", name, dest.display());
-                return Ok(InstalledEntry {
-                    name,
-                    kind: InstalledKind::Plugin,
-                    path: dest,
-                });
-            }
-            let dest = get_install_dir(scope, &name, project_root)?;
-            if dest.exists() {
-                return Err(PluginError::Other(format!(
-                    "目标目录已存在: {}（请先卸载）",
-                    dest.display()
-                )));
-            }
-            copy_dir_recursive(&resolved, &dest).await?;
-            info!("Git 子路径技能安装成功: {} → {}", name, dest.display());
-            return Ok(InstalledEntry {
-                name,
-                kind: InstalledKind::Skill,
-                path: dest,
-            });
+            let name = dir_name(&resolved);
+            let kind = if is_plugin_package(&resolved) {
+                InstalledKind::Plugin
+            } else {
+                InstalledKind::Skill
+            };
+            return self.place(&resolved, kind, &name, &plan).await;
         }
 
-        // 未指定子路径：原有逻辑——根目录是否为完整插件包
-        // 优先检测：根目录是否为完整插件包
+        // 未指定子路径：优先检测根目录是否为完整插件包
         if is_plugin_package(tmp.path()) {
             // R10-DEEP-024: load_from_dir 现在返回 PluginResult<Option<_>>
             // 解析失败时返回 Err，避免损坏的 plugin.json 被静默跳过
@@ -1268,61 +1528,26 @@ impl MarketplaceClient {
                 Ok(Some(m)) => Some(m),
                 Ok(None) => None,
                 Err(e) => {
-                    warn!("加载插件清单失败，将使用目录名作为名称: {}", e);
+                    warn!("加载插件清单失败，将使用仓库名作为名称: {}", e);
                     None
                 }
             };
             let name = manifest
-                .as_ref()
-                .map(|m| m.name.clone())
-                .or_else(|| {
-                    parsed.repo_url
-                        .trim_end_matches('/')
-                        .trim_end_matches(".git")
-                        .rsplit('/')
-                        .next()
-                        .map(|s| s.to_string())
-                })
+                .map(|m| m.name)
+                .or_else(|| repo_name_from_url(&parsed.repo_url))
                 .unwrap_or_else(|| "unknown".to_string());
-            let dest = get_plugin_install_dir(scope, &name, project_root)?;
-            if dest.exists() {
-                return Err(PluginError::Other(format!(
-                    "目标目录已存在: {}（请先卸载）",
-                    dest.display()
-                )));
-            }
-            copy_dir_recursive(tmp.path(), &dest).await?;
-            info!("Git 插件包安装成功: {} → {}", name, dest.display());
-            return Ok(InstalledEntry {
-                name,
-                kind: InstalledKind::Plugin,
-                path: dest,
-            });
+            return self
+                .place(tmp.path(), InstalledKind::Plugin, &name, &plan)
+                .await;
         }
 
         // 回退：解析可安装的技能目录。集合仓库（多个技能、无插件包）会明确报错
         // 并列出候选，不再用 find_skill_dir 静默装第一个（可能装错）。
         // entry_name 传空：Git URL 安装没有市场条目名，跳过条目名匹配。
         let skill_dir = resolve_installable_dir(tmp.path(), "")?;
-        let skill_name = skill_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("unknown")
-            .to_string();
-        let dest = get_install_dir(scope, &skill_name, project_root)?;
-        if dest.exists() {
-            return Err(PluginError::Other(format!(
-                "目标目录已存在: {}（请先卸载）",
-                dest.display()
-            )));
-        }
-        copy_dir_recursive(&skill_dir, &dest).await?;
-        info!("Git 技能安装成功: {} → {}", skill_name, dest.display());
-        Ok(InstalledEntry {
-            name: skill_name,
-            kind: InstalledKind::Skill,
-            path: dest,
-        })
+        let skill_name = dir_name(&skill_dir);
+        self.place(&skill_dir, InstalledKind::Skill, &skill_name, &plan)
+            .await
     }
 
     /// 从 Git URL 安装「全部」技能（集合仓库场景）
@@ -1344,11 +1569,9 @@ impl MarketplaceClient {
         info!("从 Git URL 安装全部技能: {}", git_url);
 
         let tmp = tempfile::tempdir()?;
-        let output = git_clone_with_timeout(
-            &["clone", "--depth", "1", &parsed.repo_url],
-            tmp.path(),
-        )
-        .await?;
+        let output =
+            git_clone_with_timeout(&["clone", "--depth", "1", &parsed.repo_url], tmp.path())
+                .await?;
         if !output.status.success() {
             return Err(PluginError::Other(format!(
                 "git clone 失败: {}",
@@ -1356,9 +1579,11 @@ impl MarketplaceClient {
             )));
         }
 
+        let commit = git_head_commit(tmp.path()).await;
+
         // 子路径限定：只在指定子目录范围内收集技能
         let search_root = if let Some(subpath) = &parsed.subpath {
-            let sub = tmp.path().join(subpath);
+            let sub = join_within(tmp.path(), subpath)?;
             if !sub.exists() {
                 return Err(PluginError::Other(format!(
                     "仓库中不存在指定子路径: {}",
@@ -1369,15 +1594,23 @@ impl MarketplaceClient {
         } else {
             tmp.path().to_path_buf()
         };
+        let search_rel = relative_within(tmp.path(), &search_root);
 
         let all_dirs = collect_skill_dirs(&search_root, 0);
         if all_dirs.is_empty() {
             // 根目录本身含 SKILL.md 时 collect_skill_dirs 不会收录根目录（它只看子目录）
             if search_root.join("SKILL.md").exists() {
-                let entries = self
-                    .install_from_git_impl_single(&search_root, git_url, scope, project_root)
+                let entry = self
+                    .install_single_skill_dir(
+                        &search_root,
+                        &parsed.repo_url,
+                        &search_rel,
+                        scope,
+                        project_root,
+                        commit.clone(),
+                    )
                     .await?;
-                return Ok(vec![entries]);
+                return Ok(vec![entry]);
             }
             return Err(PluginError::Other(format!(
                 "仓库 {} 中未找到任何可安装的技能（无 SKILL.md）",
@@ -1387,63 +1620,59 @@ impl MarketplaceClient {
 
         let mut installed: Vec<InstalledEntry> = Vec::new();
         for dir in all_dirs {
-            let name = dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("unknown")
-                .to_string();
+            let name = dir_name(&dir);
             let dest = get_install_dir(scope, &name, project_root)?;
             if dest.exists() {
                 tracing::info!("技能 {} 已存在，跳过", name);
                 continue;
             }
-            copy_dir_recursive(&dir, &dest).await?;
-            installed.push(InstalledEntry {
-                name,
-                kind: InstalledKind::Skill,
-                path: dest,
-            });
+            let plan = InstallPlan {
+                scope,
+                project_root,
+                origin: InstallOrigin::Git {
+                    url: parsed.repo_url.clone(),
+                    branch: None,
+                    entry_path: relative_within(tmp.path(), &dir),
+                },
+                overwrite: false,
+                commit: commit.clone(),
+                version: None,
+            };
+            installed.push(self.place(&dir, InstalledKind::Skill, &name, &plan).await?);
         }
         info!("Git 集合仓库安装完成: 共 {} 个技能", installed.len());
         Ok(installed)
     }
 
-    /// 内部辅助：把单个技能目录安装为目标条目（供 install_all_skills_from_git
+    /// 内部辅助：把一个技能目录直接落盘（供 install_all_skills_from_git
     /// 处理"根目录本身就是一个技能"的退化场景）
-    async fn install_from_git_impl_single(
+    async fn install_single_skill_dir(
         &self,
         src_dir: &Path,
-        git_url: &str,
+        repo_url: &str,
+        entry_path: &str,
         scope: &str,
         project_root: Option<&Path>,
+        commit: Option<String>,
     ) -> PluginResult<InstalledEntry> {
-        let skill_name = src_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| {
-                parse_github_url(git_url)
-                    .repo_url
-                    .trim_end_matches('/')
-                    .trim_end_matches(".git")
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or("unknown")
-                    .to_string()
-            });
-        let dest = get_install_dir(scope, &skill_name, project_root)?;
-        if dest.exists() {
-            return Err(PluginError::Other(format!(
-                "目标目录已存在: {}（请先卸载）",
-                dest.display()
-            )));
-        }
-        copy_dir_recursive(src_dir, &dest).await?;
-        Ok(InstalledEntry {
-            name: skill_name,
-            kind: InstalledKind::Skill,
-            path: dest,
-        })
+        let skill_name = match src_dir.file_name().and_then(|n| n.to_str()) {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => repo_name_from_url(repo_url).unwrap_or_else(|| "unknown".to_string()),
+        };
+        let plan = InstallPlan {
+            scope,
+            project_root,
+            origin: InstallOrigin::Git {
+                url: repo_url.to_string(),
+                branch: None,
+                entry_path: entry_path.to_string(),
+            },
+            overwrite: false,
+            commit,
+            version: None,
+        };
+        self.place(src_dir, InstalledKind::Skill, &skill_name, &plan)
+            .await
     }
 
     /// 从本地路径安装技能/插件
@@ -1462,26 +1691,32 @@ impl MarketplaceClient {
                 src_path.display()
             )));
         }
-        let fallback_name = src_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("unknown")
-            .to_string();
-        self.install_local_dir(src_path, &fallback_name, scope, project_root)
+        let fallback_name = dir_name(src_path);
+        let plan = InstallPlan {
+            scope,
+            project_root,
+            origin: InstallOrigin::Local {
+                path: src_path.to_path_buf(),
+                marketplace: None,
+                entry_path: String::new(),
+            },
+            overwrite: false,
+            // 本地开发目录常常就是 git 仓库：记下 HEAD 才能回答「装的是哪一版」
+            commit: git_head_commit(src_path).await,
+            version: None,
+        };
+        self.install_local_dir(src_path, &fallback_name, &plan)
             .await
     }
 
-    /// 统一的本地目录安装逻辑
-    ///
-    /// 检测 src_dir 是否为完整插件包，决定目标目录并复制。
+    /// 按内容决定安装类型（完整插件包 / 独立技能），再交给 [`Self::place`] 落盘
     async fn install_local_dir(
         &self,
         src_dir: &Path,
         fallback_name: &str,
-        scope: &str,
-        project_root: Option<&Path>,
+        plan: &InstallPlan<'_>,
     ) -> PluginResult<InstalledEntry> {
-        let (dest, kind, name) = if is_plugin_package(src_dir) {
+        let (kind, name, content_version) = if is_plugin_package(src_dir) {
             // R10-DEEP-024: load_from_dir 返回 PluginResult<Option<_>>
             let manifest = match PluginManifest::load_from_dir(src_dir) {
                 Ok(Some(m)) => Some(m),
@@ -1495,51 +1730,371 @@ impl MarketplaceClient {
                 .as_ref()
                 .map(|m| m.name.clone())
                 .unwrap_or_else(|| fallback_name.to_string());
-            let dest = get_plugin_install_dir(scope, &name, project_root)?;
-            (dest, InstalledKind::Plugin, name)
+            let content_version = manifest.map(|m| m.version);
+            (InstalledKind::Plugin, name, content_version)
         } else {
-            let dest = get_install_dir(scope, fallback_name, project_root)?;
-            (dest, InstalledKind::Skill, fallback_name.to_string())
+            (InstalledKind::Skill, fallback_name.to_string(), None)
         };
 
-        if dest.exists() {
+        // 插件包自带的 plugin.json 版本是内容自身的声明，优先于市场清单的条目版本
+        let mut effective = plan.clone();
+        if content_version.is_some() {
+            effective.version = content_version;
+        }
+
+        self.place(src_dir, kind, &name, &effective).await
+    }
+
+    /// 唯一的安装落盘路径：暂存 → 校验 → 交换 → 记录
+    ///
+    /// 三条不变量：
+    /// 1. 新内容先在暂存目录里通过「可加载性」校验才换入，校验不过目标目录一个字节
+    ///    都不动——继续杜绝 R-FIX-2026-10-12 的幽灵安装，且不再先删后装；
+    /// 2. 换入失败尽力把旧内容放回；连放回也失败时，错误里给出旧内容的确切路径；
+    /// 3. 记录写失败只 warn：记录服务诊断与回滚，不该反过来决定安装成败。
+    async fn place(
+        &self,
+        src_dir: &Path,
+        kind: InstalledKind,
+        name: &str,
+        plan: &InstallPlan<'_>,
+    ) -> PluginResult<InstalledEntry> {
+        let dest = match kind {
+            InstalledKind::Plugin => get_plugin_install_dir(plan.scope, name, plan.project_root)?,
+            InstalledKind::Skill => get_install_dir(plan.scope, name, plan.project_root)?,
+        };
+        if dest.exists() && !plan.overwrite {
             return Err(PluginError::Other(format!(
                 "目标目录已存在: {}（请先卸载）",
                 dest.display()
             )));
         }
-        copy_dir_recursive(src_dir, &dest).await?;
-        // R-FIX-2026-10-12: 落盘后验证「可加载性」，从机制上杜绝
-        // 「安装成功提示 + 已安装列表永远看不到」的幽灵安装。
-        // 校验失败则清理已复制内容并报错，让前端弹出红色失败而非绿色成功。
-        let marker_ok = match kind {
-            InstalledKind::Plugin => dest.join(".claude-plugin").join("plugin.json").exists(),
-            InstalledKind::Skill => dest.join("SKILL.md").exists(),
+        // rename 不会替你建父目录：首次装进某个作用域时 skills/、plugins/ 还不存在
+        if let Some(parent) = dest.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                PluginError::Other(format!("创建安装目录失败 {}: {}", parent.display(), e))
+            })?;
+        }
+
+        let staging_root = staging_dir(plan.scope, plan.project_root, name).await?;
+        let staging = staging_root.join("content");
+        let rollback = staging_root.join("rollback");
+        tokio::fs::create_dir_all(&staging)
+            .await
+            .map_err(|e| PluginError::Other(format!("创建暂存目录失败: {}", e)))?;
+        if let Err(e) = copy_dir_recursive(src_dir, &staging).await {
+            let _ = tokio::fs::remove_dir_all(&staging_root).await;
+            return Err(e);
+        }
+
+        let marker_missing = match kind {
+            InstalledKind::Plugin => !staging.join(".claude-plugin").join("plugin.json").exists(),
+            InstalledKind::Skill => !staging.join("SKILL.md").exists(),
         };
-        if !marker_ok {
-            let _ = tokio::fs::remove_dir_all(&dest).await;
+        if marker_missing {
+            let _ = tokio::fs::remove_dir_all(&staging_root).await;
             return Err(PluginError::Other(format!(
-                "安装内容校验失败：{:?} 缺少 {}（已清理）。该市场条目的 path 可能指向了错误目录。",
-                dest,
+                "安装内容校验失败：{} 缺少 {}（已丢弃暂存内容，目标目录未改动）。该市场条目的 path 可能指向了错误目录。",
+                src_dir.display(),
                 match kind {
                     InstalledKind::Plugin => ".claude-plugin/plugin.json",
                     InstalledKind::Skill => "SKILL.md",
                 }
             )));
         }
+
+        if dest.exists() {
+            // 旧内容先让位，新内容再换入：两步之间目标目录不存在的时间窗口
+            // 只有一次 rename，且失败时能原样放回
+            tokio::fs::rename(&dest, &rollback).await.map_err(|e| {
+                PluginError::Other(format!("旧目录让位失败 {}: {}", dest.display(), e))
+            })?;
+            if let Err(e) = tokio::fs::rename(&staging, &dest).await {
+                return Err(match tokio::fs::rename(&rollback, &dest).await {
+                    Ok(()) => PluginError::Other(format!(
+                        "新内容换入 {} 失败，旧目录已原样保留: {}",
+                        dest.display(),
+                        e
+                    )),
+                    Err(revert_err) => PluginError::Other(format!(
+                        "新内容换入 {} 失败，且旧目录未能放回：旧内容仍在 {}，请手工移回（换入错误 {} / 回滚错误 {}）",
+                        dest.display(),
+                        rollback.display(),
+                        e,
+                        revert_err
+                    )),
+                });
+            }
+        } else if let Err(e) = tokio::fs::rename(&staging, &dest).await {
+            let _ = tokio::fs::remove_dir_all(&staging_root).await;
+            return Err(PluginError::Other(format!(
+                "新内容换入 {} 失败: {}",
+                dest.display(),
+                e
+            )));
+        }
+        let _ = tokio::fs::remove_dir_all(&staging_root).await;
+
+        let record = InstallRecord {
+            name: name.to_string(),
+            kind: kind.into(),
+            path: dest.clone(),
+            origin: plan.origin.clone(),
+            version: plan.version.clone(),
+            commit: plan.commit.clone(),
+            previous_commit: None,
+            installed_at: now_iso8601(),
+        };
+        if let Err(e) = write_install_record(plan.scope, plan.project_root, record).await {
+            warn!("安装已生效但写入安装记录失败（更新/回滚信息不可用）: {}", e);
+        }
+
         match kind {
-            InstalledKind::Plugin => {
-                info!("插件包安装成功: {} → {}", name, dest.display());
-            }
-            InstalledKind::Skill => {
-                info!("技能安装成功: {} → {}", name, dest.display());
-            }
+            InstalledKind::Plugin => info!("插件包安装成功: {} → {}", name, dest.display()),
+            InstalledKind::Skill => info!("技能安装成功: {} → {}", name, dest.display()),
         }
         Ok(InstalledEntry {
-            name,
+            name: name.to_string(),
             kind,
             path: dest,
+            commit: plan.commit.clone(),
         })
+    }
+
+    /// 在所有已配置市场源中按名字搜索条目
+    ///
+    /// 同时返回拉取失败的源说明——「市场里没有」和「市场连不上」对用户是两件事。
+    pub async fn find_market_entry(
+        &self,
+        name: &str,
+    ) -> (
+        Option<(MarketplaceSource, MarketplaceSkillEntry)>,
+        Vec<String>,
+    ) {
+        let config = MarketplaceConfig::load().await;
+        let mut warnings = Vec::new();
+        for source in &config.marketplaces {
+            match self.fetch_manifest(source).await {
+                Ok(manifest) => {
+                    if let Some(entry) = manifest.skills.iter().find(|s| s.name == name) {
+                        return (Some((source.clone(), entry.clone())), warnings);
+                    }
+                }
+                Err(e) => warnings.push(format!("无法从市场 {} 拉取清单: {}", source.name, e)),
+            }
+        }
+        (None, warnings)
+    }
+
+    /// 更新一个已安装的插件/技能（原子替换）
+    ///
+    /// 判据来自安装记录：上游提交号与记录一致时 `UpToDate`，不动磁盘、不删目录。
+    /// 没有记录（更早版本装的）时退回「在市场源里按名字找条目并覆盖安装」。
+    /// 本地来源的安装从原路径再复制一次。
+    pub async fn update_install(
+        &self,
+        name: &str,
+        scope: &str,
+        project_root: Option<&Path>,
+    ) -> PluginResult<UpdateOutcome> {
+        // 更新的前提是「这里已经装了东西」，否则没有记录时会把更新变成新装一份
+        let already_installed = get_plugin_install_dir(scope, name, project_root)?.is_dir()
+            || get_install_dir(scope, name, project_root)?.is_dir();
+        if !already_installed {
+            return Err(PluginError::Other(format!(
+                "{} 在 {} 作用域没有已安装内容（更新不会替你新装一份）",
+                name, scope
+            )));
+        }
+
+        let lock = InstallLock::load(scope, project_root).await?;
+        let Some(record) = lock.find_by_name(name).cloned() else {
+            let (hit, warnings) = self.find_market_entry(name).await;
+            return match hit {
+                Some((source, entry)) => {
+                    let entry = self
+                        .update_skill_from_market(&source, &entry, scope, project_root)
+                        .await?;
+                    Ok(UpdateOutcome::Updated {
+                        entry,
+                        previous_commit: None,
+                        warnings,
+                    })
+                }
+                None => Ok(UpdateOutcome::Skipped {
+                    reason: format!(
+                        "没有 {} 在 {} 作用域的安装记录，且已配置市场源中也没有该条目",
+                        name, scope
+                    ),
+                    warnings,
+                }),
+            };
+        };
+
+        let origin = record.origin.clone();
+        let kind = record.kind.into();
+        let url = match origin.url() {
+            Some(url) => url.to_string(),
+            None => {
+                // 本地来源：没有「上游」可言，从记录的路径再复制一次
+                let path = origin.local_path().map(|p| p.to_path_buf());
+                let Some(path) = path.filter(|p| p.exists()) else {
+                    return Ok(UpdateOutcome::Skipped {
+                        reason: format!(
+                            "{} 来自本地路径 {}，该目录已不存在，无法更新",
+                            name,
+                            origin
+                                .local_path()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default()
+                        ),
+                        warnings: Vec::new(),
+                    });
+                };
+                let resolved = resolve_installable_dir(&path, name)?;
+                let plan = InstallPlan {
+                    scope,
+                    project_root,
+                    origin,
+                    overwrite: true,
+                    commit: git_head_commit(&path).await,
+                    version: version_for_update(&resolved, &record),
+                };
+                let entry = self.place(&resolved, kind, name, &plan).await?;
+                return Ok(UpdateOutcome::Updated {
+                    entry,
+                    previous_commit: record.commit.clone(),
+                    warnings: Vec::new(),
+                });
+            }
+        };
+
+        let latest = git_remote_commit(&url, origin.branch()).await?;
+        if record.commit.as_deref() == Some(latest.as_str()) {
+            return Ok(UpdateOutcome::UpToDate { commit: latest });
+        }
+
+        let tmp = tempfile::tempdir()?;
+        let output = match origin.branch() {
+            Some(branch) => {
+                validate_branch(branch)?;
+                git_clone_with_timeout(
+                    &["clone", "--quiet", "--depth", "1", "--branch", branch, &url],
+                    tmp.path(),
+                )
+                .await?
+            }
+            None => {
+                git_clone_with_timeout(&["clone", "--quiet", "--depth", "1", &url], tmp.path())
+                    .await?
+            }
+        };
+        if !output.status.success() {
+            return Err(PluginError::Other(format!(
+                "git clone 失败: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        let resolved = locate_for_origin(&origin, tmp.path(), name)?;
+        let plan = InstallPlan {
+            scope,
+            project_root,
+            origin,
+            overwrite: true,
+            commit: Some(latest.clone()),
+            version: version_for_update(&resolved, &record),
+        };
+        let entry = self.place(&resolved, kind, name, &plan).await?;
+        Ok(UpdateOutcome::Updated {
+            entry,
+            previous_commit: record.commit.clone(),
+            warnings: Vec::new(),
+        })
+    }
+
+    /// 回滚到安装记录里的上一版提交
+    ///
+    /// 回滚是「按目标提交重新抓取并原子替换」，不是在本地留副本：不留双份磁盘，
+    /// 代价是目标提交必须还能从原仓库抓到（历史被 force-push 抹掉时会明确失败）。
+    pub async fn rollback_install(
+        &self,
+        name: &str,
+        scope: &str,
+        project_root: Option<&Path>,
+    ) -> PluginResult<InstalledEntry> {
+        let lock = InstallLock::load(scope, project_root).await?;
+        let record = lock.find_by_name(name).cloned().ok_or_else(|| {
+            PluginError::Other(format!(
+                "未找到 {} 在 {} 作用域的安装记录，无法回滚",
+                name, scope
+            ))
+        })?;
+        let target = record.previous_commit.clone().ok_or_else(|| {
+            PluginError::Other(format!(
+                "{} 没有可回滚的上一版提交（当前提交 {:?}）",
+                name, record.commit
+            ))
+        })?;
+        let origin = record.origin.clone();
+        let url = origin.url().ok_or_else(|| {
+            PluginError::Other(format!(
+                "{} 来自本地路径，没有提交历史，无法回滚；请重新从路径安装",
+                name
+            ))
+        })?;
+        validate_git_url(url)?;
+
+        let tmp = tempfile::tempdir()?;
+        git_clone_at_commit(url, &target, tmp.path()).await?;
+        let resolved = locate_for_origin(&origin, tmp.path(), name)?;
+        let plan = InstallPlan {
+            scope,
+            project_root,
+            origin,
+            overwrite: true,
+            // place() 会把当前记录的提交结转成 previous_commit，因此可以再次 rollback 回来
+            commit: Some(target),
+            version: version_for_update(&resolved, &record),
+        };
+        self.place(&resolved, record.kind.into(), name, &plan).await
+    }
+
+    /// 卸载：删除安装目录并清掉安装记录
+    ///
+    /// 优先 plugins/（完整插件包）再 skills/，与 `plugin list` 的展示顺序一致。
+    /// 返回被删除的目录与其类型（目录已不存在，类型只能在删除前判定）。
+    pub async fn uninstall(
+        &self,
+        name: &str,
+        scope: &str,
+        project_root: Option<&Path>,
+    ) -> PluginResult<(PathBuf, InstalledKind)> {
+        let plugin_dir = get_plugin_install_dir(scope, name, project_root)?;
+        let skill_dir = get_install_dir(scope, name, project_root)?;
+        let (install_dir, kind) = if plugin_dir.exists() {
+            (plugin_dir, InstalledKind::Plugin)
+        } else if skill_dir.exists() {
+            (skill_dir, InstalledKind::Skill)
+        } else {
+            return Err(PluginError::Other(format!(
+                "未找到 {} 在 {} 作用域的安装目录（已检查 plugins/ 和 skills/）",
+                name, scope
+            )));
+        };
+        tokio::fs::remove_dir_all(&install_dir)
+            .await
+            .map_err(|e| PluginError::Other(format!("删除目录失败: {}", e)))?;
+
+        // 记录残留只会在 `plugin list` 里指向已删除的目录，删不掉也只 warn
+        let mut lock = InstallLock::load(scope, project_root)
+            .await
+            .unwrap_or_default();
+        if lock.remove_by_name(name) > 0 {
+            if let Err(e) = lock.save(scope, project_root).await {
+                warn!("卸载 {} 后清理安装记录失败: {}", name, e);
+            }
+        }
+        Ok((install_dir, kind))
     }
 
     /// 检查系统是否安装了 git
@@ -1827,6 +2382,153 @@ fn is_real_dir(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// 把仓库内相对路径拼到抓取根目录，并拒绝逃逸
+///
+/// 市场清单的 `entry.path`（以及 GitHub 页面 URL 的子路径）是外部输入，
+/// `../../../.ssh` 这类值必须先挡住，否则会把仓库外的目录装进插件目录。
+fn join_within(base: &Path, rel: &str) -> PluginResult<PathBuf> {
+    let candidate = base.join(rel);
+    let base_canonical = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
+    let candidate_canonical = candidate
+        .canonicalize()
+        .unwrap_or_else(|_| candidate.clone());
+    if !candidate_canonical.starts_with(&base_canonical) {
+        return Err(PluginError::Other(format!(
+            "安全的路径遍历检测: '{}' 逃逸了源目录 {}",
+            rel,
+            base.display()
+        )));
+    }
+    Ok(candidate)
+}
+
+/// 目录相对抓取根的路径（安装记录里的 `entry_path`，统一用 `/` 分隔）
+fn relative_within(base: &Path, path: &Path) -> String {
+    path.strip_prefix(base)
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default()
+}
+
+/// 目录名，作为安装名的回退
+fn dir_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+/// 从仓库 URL 推出仓库名（`owner/repo.git` → `repo`）
+fn repo_name_from_url(url: &str) -> Option<String> {
+    let name = url
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .rsplit(['/', ':'])
+        .next()?;
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// 暂存目录名：与 `plugins/`、`skills/` 平级
+///
+/// 刻意放在那两个目录之外——compat 层把 `plugins/` 的每个子目录都当插件包加载，
+/// 暂存内容落在里面会被当成已安装资源。同时与目标目录同卷，`rename` 才是原子的。
+const STAGING_DIR_NAME: &str = ".install-tmp";
+
+/// 暂存目录视为崩溃残留的时间阈值
+const STAGING_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// 建出本次安装的暂存根目录（内含 `content/` 与 `rollback/`）
+async fn staging_dir(
+    scope: &str,
+    project_root: Option<&Path>,
+    name: &str,
+) -> PluginResult<PathBuf> {
+    let parent = scope_base(scope, project_root)?.join(STAGING_DIR_NAME);
+    tokio::fs::create_dir_all(&parent)
+        .await
+        .map_err(|e| PluginError::Other(format!("创建暂存根目录失败 {:?}: {}", parent, e)))?;
+    prune_stale_staging(&parent).await;
+    let dir = parent.join(format!("{}-{}", name, unique_suffix()));
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| PluginError::Other(format!("创建暂存目录失败 {:?}: {}", dir, e)))?;
+    Ok(dir)
+}
+
+/// 唯一后缀：同一进程内并发安装也不会撞名
+fn unique_suffix() -> String {
+    let nanos = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    format!("{}-{:x}", nanos, std::process::id())
+}
+
+/// 清理崩溃/断电留下的暂存目录（尽力而为，读不到时间就不删）
+async fn prune_stale_staging(parent: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(parent).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let age = std::fs::metadata(entry.path())
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .unwrap_or(std::time::Duration::ZERO);
+        if age > STAGING_MAX_AGE {
+            let _ = tokio::fs::remove_dir_all(entry.path()).await;
+        }
+    }
+}
+
+/// 更新与回滚的版本号以新内容声明为准，内容里没有 plugin.json 时沿用记录
+fn version_for_update(resolved: &Path, record: &InstallRecord) -> Option<String> {
+    PluginManifest::load_from_dir(resolved)
+        .ok()
+        .flatten()
+        .map(|m| m.version)
+        .or_else(|| record.version.clone())
+}
+
+/// 安装记录的唯一写入路径：读旧表 → 结转 previous_commit → 原子写回
+async fn write_install_record(
+    scope: &str,
+    project_root: Option<&Path>,
+    record: InstallRecord,
+) -> PluginResult<()> {
+    let mut lock = InstallLock::load(scope, project_root).await?;
+    lock.record_install(record);
+    lock.save(scope, project_root).await
+}
+
+/// 按安装记录定位「当初实际装的那部分内容」在重新抓取目录里的位置
+///
+/// 只用于 Git / 市场来源：本地来源记录的 `path` 已经是定位后的目录，不能再拼一次。
+fn locate_for_origin(
+    origin: &InstallOrigin,
+    clone_root: &Path,
+    name: &str,
+) -> PluginResult<PathBuf> {
+    let base = if origin.entry_path().is_empty() {
+        // 集合类条目常见 `path=""` 或 `"./"`：优先 skills/<name>，否则整仓根目录
+        let fallback = clone_root.join("skills").join(name);
+        if fallback.exists() {
+            fallback
+        } else {
+            clone_root.to_path_buf()
+        }
+    } else {
+        join_within(clone_root, origin.entry_path())?
+    };
+    if !base.exists() {
+        return Err(PluginError::Other(format!(
+            "重新抓取后找不到原安装来源目录: {}（该提交里可能没有这个路径）",
+            base.display()
+        )));
+    }
+    resolve_installable_dir(&base, name)
+}
+
 /// 校验插件/技能名是否为单一路径组件，防止路径遍历攻击。
 ///
 /// 拒绝包含路径分隔符、`..`、空字符或绝对路径前缀的名称，
@@ -1880,22 +2582,9 @@ pub fn get_install_dir(
     project_root: Option<&Path>,
 ) -> PluginResult<PathBuf> {
     validate_plugin_name(skill_name)?;
-    match scope {
-        "user" => {
-            let home = dirs::home_dir()
-                .ok_or_else(|| PluginError::Other("无法获取用户主目录".to_string()))?;
-            Ok(home.join(".sinocode").join("skills").join(skill_name))
-        }
-        "project" => {
-            let root =
-                project_root.ok_or_else(|| PluginError::Other("项目根目录未指定".to_string()))?;
-            Ok(root.join(".sinocode").join("skills").join(skill_name))
-        }
-        other => Err(PluginError::Other(format!(
-            "无效的作用域: {}（支持 user / project）",
-            other
-        ))),
-    }
+    Ok(scope_base(scope, project_root)?
+        .join("skills")
+        .join(skill_name))
 }
 
 /// 根据作用域获取插件包安装目录
@@ -1911,22 +2600,9 @@ pub fn get_plugin_install_dir(
     project_root: Option<&Path>,
 ) -> PluginResult<PathBuf> {
     validate_plugin_name(plugin_name)?;
-    match scope {
-        "user" => {
-            let home = dirs::home_dir()
-                .ok_or_else(|| PluginError::Other("无法获取用户主目录".to_string()))?;
-            Ok(home.join(".sinocode").join("plugins").join(plugin_name))
-        }
-        "project" => {
-            let root =
-                project_root.ok_or_else(|| PluginError::Other("项目根目录未指定".to_string()))?;
-            Ok(root.join(".sinocode").join("plugins").join(plugin_name))
-        }
-        other => Err(PluginError::Other(format!(
-            "无效的作用域: {}（支持 user / project）",
-            other
-        ))),
-    }
+    Ok(scope_base(scope, project_root)?
+        .join("plugins")
+        .join(plugin_name))
 }
 
 /// 判断目录是否为完整 Claude Code 插件包
@@ -2381,9 +3057,7 @@ mod tests {
 
     #[test]
     fn test_parse_github_url_tree_with_subpath() {
-        let p = parse_github_url(
-            "https://github.com/mattpocock/skills/tree/main/agents-md/agent",
-        );
+        let p = parse_github_url("https://github.com/mattpocock/skills/tree/main/agents-md/agent");
         assert_eq!(p.repo_url, "https://github.com/mattpocock/skills");
         assert_eq!(p.subpath.as_deref(), Some("agents-md/agent"));
     }
@@ -2406,8 +3080,7 @@ mod tests {
 
     #[test]
     fn test_parse_github_url_top_level_skill_dir() {
-        let p =
-            parse_github_url("https://github.com/mattpocock/skills/tree/main/my-skill");
+        let p = parse_github_url("https://github.com/mattpocock/skills/tree/main/my-skill");
         assert_eq!(p.repo_url, "https://github.com/mattpocock/skills");
         assert_eq!(p.subpath.as_deref(), Some("my-skill"));
     }

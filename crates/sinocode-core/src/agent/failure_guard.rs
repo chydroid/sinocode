@@ -4,6 +4,16 @@
 
 use super::*;
 
+/// 从单条 edit 项取 old_string 锚点（别名 old_str / old；缺失返回空串）
+fn edit_old_string(edit: &serde_json::Value) -> String {
+    edit.get("old_string")
+        .or_else(|| edit.get("old_str"))
+        .or_else(|| edit.get("old"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_default()
+}
+
 impl AgentLoop {
     // =========================================================================
     // D2：语义级写工具重复失败熔断（对齐 Reasonix `repeat_failure_guard.go`）
@@ -60,20 +70,18 @@ impl AgentLoop {
                     .or_else(|| args.get("old"))
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
-                old_strings.push(old.unwrap_or_default());
+                // v1.0.505：edit_file 新增 edits[] 批量形态（对标 Pi）。此时顶层没有
+                // old_str，若仍只取顶层，锚点集合全空会被判成「无锚点」而 return None，
+                // 批量调用整类绕过熔断——正是本熔断最该拦的「反复拿过期锚点重试」形态。
+                if let Some(old) = old {
+                    old_strings.push(old);
+                } else if let Some(edits) = edits_arr {
+                    old_strings.extend(edits.iter().map(edit_old_string));
+                }
             }
             "multi_edit" | "multi_file_edit" => {
                 if let Some(edits) = edits_arr {
-                    for edit in edits {
-                        let old = edit
-                            .get("old_string")
-                            .or_else(|| edit.get("old_str"))
-                            .or_else(|| edit.get("old"))
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                            .unwrap_or_default();
-                        old_strings.push(old);
-                    }
+                    old_strings.extend(edits.iter().map(edit_old_string));
                 }
             }
             _ => return None,

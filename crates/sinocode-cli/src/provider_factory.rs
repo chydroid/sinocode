@@ -48,11 +48,13 @@ pub async fn build_provider_and_executor(
         .ok_or_else(|| anyhow::anyhow!("默认提供商 '{}' 不可用", default_provider_name))?
         .clone();
 
-    let plugin_runtime = PluginRuntime::new(std::path::PathBuf::from(project_dir))
+    let plugin_root = std::path::PathBuf::from(project_dir);
+    let workspace_trusted = sinocode_core::is_workspace_trusted(&plugin_root);
+    let plugin_runtime = PluginRuntime::new(plugin_root.clone(), workspace_trusted)
         .await
         .unwrap_or_else(|e| {
             tracing::warn!("插件运行时初始化失败，使用空实例: {}", e);
-            PluginRuntime::empty(std::path::PathBuf::from(project_dir))
+            PluginRuntime::empty(plugin_root)
         });
     let plugin_runtime: Arc<RwLock<PluginRuntime>> = Arc::new(RwLock::new(plugin_runtime));
 

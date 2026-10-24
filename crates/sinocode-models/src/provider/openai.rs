@@ -232,6 +232,11 @@ impl ModelProvider for OpenAiProvider {
         if let Some(temperature) = request.temperature {
             body["temperature"] = serde_json::json!(round_temperature(temperature));
         }
+        // 推理强度（reasoning_effort）：调用方已在模型能力目录确认支持后才会设置；
+        // 未设置的请求字节保持与旧版完全一致，不影响前缀缓存。
+        if let Some(effort) = request.reasoning_effort {
+            body["reasoning_effort"] = serde_json::json!(effort.as_str());
+        }
 
         tracing::debug!(
             "OpenAI API 请求: {} ({} 条消息) URL={} base={}",
@@ -301,6 +306,10 @@ impl ModelProvider for OpenAiProvider {
         }
         if let Some(temperature) = request.temperature {
             body["temperature"] = serde_json::json!(round_temperature(temperature));
+        }
+        // 推理强度：同 chat()，仅在调用方确认模型支持后发送。
+        if let Some(effort) = request.reasoning_effort {
+            body["reasoning_effort"] = serde_json::json!(effort.as_str());
         }
 
         // v1.0.392：默认不发送 stream_options（国内聚合网关普遍不识别此参数，会返回
@@ -441,6 +450,10 @@ impl ModelProvider for OpenAiProvider {
 
     fn provider_type(&self) -> ProviderType {
         self.config.provider_type.clone()
+    }
+
+    fn supports_reasoning_effort(&self) -> bool {
+        true
     }
 
     fn config(&self) -> &ProviderConfig {
@@ -792,6 +805,7 @@ impl ModelProvider for DeepSeekProvider {
                         response.thinking = Some(ThinkingBlock {
                             thinking: reasoning,
                             token_count: None,
+                            signature: None,
                         });
                     }
                 }
@@ -961,6 +975,11 @@ impl ModelProvider for OpenRouterProvider {
 
     fn provider_type(&self) -> ProviderType {
         ProviderType::OpenRouter
+    }
+
+    /// OpenRouter 统一接受 `reasoning_effort`（按模型能力透传）。
+    fn supports_reasoning_effort(&self) -> bool {
+        true
     }
 
     /// P1-1：OpenAI 兼容端点动态模型目录刷新（委托内部 OpenAiProvider）

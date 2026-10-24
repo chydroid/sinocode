@@ -1680,6 +1680,234 @@ fn beta() {
     assert!(err.contains("附近（±5 行）找到 0 处"), "{}", err);
 }
 
+// ── edit_file 批量编辑（edits[]）与 NFKC 模糊层 ──
+
+#[tokio::test]
+async fn test_edit_file_batch_edits_applies_all_and_reports_patch() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("batch.txt");
+    tokio::fs::write(&file_path, "alpha\nbeta\ngamma\n")
+        .await
+        .unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "batch.txt",
+                "edits": [
+                    {"old_str": "alpha", "new_str": "ALPHA"},
+                    {"old_str": "gamma", "new_str": "GAMMA"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert!(result.success, "{:?}", result.error);
+    let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+    assert_eq!(content, "ALPHA\nbeta\nGAMMA\n");
+
+    let summary = result.content.unwrap_or_default();
+    assert!(summary.contains("替换: 2 处"), "{}", summary);
+    assert!(summary.contains("2 条编辑"), "{}", summary);
+    assert!(summary.contains("编辑行: 1, 3"), "{}", summary);
+
+    // 结构化 patch 走 metadata（不进模型可见内容）
+    let patch = result.metadata.get("patch").expect("应产出 unified patch");
+    assert!(patch.contains("--- a/"), "{}", patch);
+    assert!(patch.contains("@@"), "{}", patch);
+    assert_eq!(
+        result.metadata.get("changed_lines").map(String::as_str),
+        Some("1,3")
+    );
+    assert_eq!(
+        result
+            .metadata
+            .get("first_changed_line")
+            .map(String::as_str),
+        Some("1")
+    );
+}
+
+#[tokio::test]
+async fn test_edit_file_batch_rejects_overlapping_edits_without_writing() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("overlap.txt");
+    tokio::fs::write(&file_path, "hello world\n").await.unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+    let err = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "overlap.txt",
+                "edits": [
+                    {"old_str": "hello world", "new_str": "hi world"},
+                    {"old_str": "world", "new_str": "there"}
+                ]
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(err.contains("重叠"), "{}", err);
+    assert!(
+        err.contains("edits[0]") && err.contains("edits[1]"),
+        "{}",
+        err
+    );
+    let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+    assert_eq!(content, "hello world\n", "校验失败不得写盘");
+}
+
+#[tokio::test]
+async fn test_edit_file_batch_missing_edit_writes_nothing() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("atomic.txt");
+    tokio::fs::write(&file_path, "one\ntwo\n").await.unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+    let err = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "atomic.txt",
+                "edits": [
+                    {"old_str": "one", "new_str": "ONE"},
+                    {"old_str": "not_found", "new_str": "X"}
+                ]
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(err.contains("edits[1]"), "应点名失败的是第 2 条: {}", err);
+    assert!(err.contains("0 处匹配"), "{}", err);
+    let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+    assert_eq!(content, "one\ntwo\n", "任一条失败都不得产生部分写入");
+}
+
+#[tokio::test]
+async fn test_edit_file_batch_replace_all_inside_item() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("all.txt");
+    tokio::fs::write(&file_path, "x + x\n").await.unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "all.txt",
+                "edits": [{"old_str": "x", "new_str": "y", "replace_all": true}]
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert!(result.success, "{:?}", result.error);
+    let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+    assert_eq!(content, "y + y\n");
+}
+
+#[tokio::test]
+async fn test_edit_file_rejects_mixed_edits_and_old_str() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    tokio::fs::write(temp_dir.path().join("mix.txt"), "abc")
+        .await
+        .unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+    let err = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "mix.txt",
+                "edits": [{"old_str": "a", "new_str": "A"}],
+                "old_str": "b",
+                "new_str": "B"
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(err.contains("不要同时传"), "{}", err);
+}
+
+#[tokio::test]
+async fn test_edit_file_nfkc_fuzzy_matches_fullwidth_and_smart_quotes() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("cn.txt");
+    // 文件用智能引号 + 全角括号；模型给出的 old_str 是 ASCII 形态
+    let original = "let s = \u{201C}hello\u{201D}\u{FF08}全角\u{FF09};\nlet t = 1;\n";
+    tokio::fs::write(&file_path, original).await.unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "cn.txt",
+                "old_str": "let s = \"hello\"(全角);",
+                "new_str": "let s = \"hi\"(ascii);"
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert!(result.success, "{:?}", result.error);
+    let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+    assert_eq!(content, "let s = \"hi\"(ascii);\nlet t = 1;\n");
+    let summary = result.content.unwrap_or_default();
+    assert!(summary.contains("NFKC"), "应提示走了模糊匹配: {}", summary);
+}
+
+#[tokio::test]
+async fn test_edit_file_nfkc_fuzzy_preserves_crlf_and_untouched_bytes() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("win_cn.txt");
+    // CRLF + 全角冒号；old_str 用 LF + ASCII 冒号
+    let original = "name\u{FF1A}demo\r\nkeep\u{3000}  spaced\r\ntail\r\n";
+    tokio::fs::write(&file_path, original).await.unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "win_cn.txt",
+                "old_str": "name:demo",
+                "new_str": "name:prod"
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert!(result.success, "{:?}", result.error);
+    let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+    // 替换只落在命中行，其余行（含行内空格）保持原字节；换行仍为 CRLF
+    assert_eq!(content, "name:prod\r\nkeep\u{3000}  spaced\r\ntail\r\n");
+}
+
 // ── delete_file 测试 ──
 
 // ── search_files 测试 ──
@@ -1870,7 +2098,6 @@ fn test_pattern_needs_multiline_detection() {
     assert!(!pattern_needs_multiline("foo.*bar"));
     assert!(!pattern_needs_multiline("pnt_turn_pending = false;\\s*"));
 }
-
 
 // ── analyze_project_structure 测试 ──
 

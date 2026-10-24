@@ -1114,6 +1114,7 @@ async fn test_collect_stream_marks_interrupted_on_clean_end_without_finish_reaso
                 finish_reason: finish_reason.map(str::to_string),
             }],
             usage: None,
+            thinking_signature: None,
         }
     }
 
@@ -1137,6 +1138,7 @@ async fn test_collect_stream_marks_interrupted_on_clean_end_without_finish_reaso
                 finish_reason: None,
             }],
             usage: None,
+            thinking_signature: None,
         }
     }
 
@@ -3188,17 +3190,6 @@ async fn test_p01_finish_turn_no_hook_manager() {
 // §9-5：PrepareNextTurn 轮次间钩子测试
 // =======================================================================
 
-/// 跨平台输出 JSON 的 Command Hook 命令（Windows: PowerShell / Linux: sh + python3）
-fn pnt_json_cmd(json: &str) -> String {
-    if cfg!(target_os = "windows") {
-        // cmd /C 执行；双引号保留 JSON，单引号包 PowerShell 字符串避免 cmd 转义陷阱
-        format!("powershell -NoProfile -Command \"Write-Output '{json}'\"")
-    } else {
-        // sh -c 执行；单引号包 JSON 避免 shell 展开
-        format!("python3 -c \"import sys; sys.stdout.write('{json}')\"")
-    }
-}
-
 fn pnt_hook(hook_type: HookType, mode: HookMode, command: &str) -> Hook {
     Hook {
         if_condition: None,
@@ -3317,7 +3308,11 @@ async fn test_pnt_prepare_next_turn_passing_text_hook() {
     let msg_count_before = agent.messages.len();
     agent.set_hook_manager(Arc::new(RwLock::new(hm)));
     agent.prepare_next_turn().await.expect("放行");
-    assert_eq!(agent.messages.len(), msg_count_before, "纯文本协议不得追加消息");
+    assert_eq!(
+        agent.messages.len(),
+        msg_count_before,
+        "纯文本协议不得追加消息"
+    );
     assert!(agent.override_model.is_none(), "纯文本协议不得改写模型");
 }
 
@@ -4673,4 +4668,300 @@ async fn test_memory_tools_without_store_are_graceful() {
         .expect("未接入存储不应 Err");
     assert!(save.success);
     assert!(save.content.unwrap_or_default().contains("未启用"));
+}
+
+// v1.0.505：推理强度接线——只有「provider 会写字段 + 模型目录声明支持 + 阶梯夹取」
+/// 三者同时满足才产生请求参数，避免把 reasoning_effort 发给不认识的端点。
+#[test]
+fn test_effective_reasoning_effort_gates_on_provider_and_model() {
+    use sinocode_models::effort::EffortLevel;
+    use sinocode_models::reasoning_effort::ReasoningEffort;
+
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.set_override_model(Some("o3".to_string()));
+
+    // 默认 Agent 努力级别 Normal → Medium
+    assert_eq!(
+        agent.effective_reasoning_effort(),
+        Some(ReasoningEffort::Medium)
+    );
+
+    agent.set_agent_effort_level(EffortLevel::Fast);
+    assert_eq!(
+        agent.effective_reasoning_effort(),
+        Some(ReasoningEffort::Low)
+    );
+
+    agent.set_agent_effort_level(EffortLevel::Ultra);
+    // OpenAI 阶梯含 xhigh
+    assert_eq!(
+        agent.effective_reasoning_effort(),
+        Some(ReasoningEffort::Xhigh)
+    );
+
+    // 非推理模型：即使 provider 会写字段也不得发送（gpt-4o 会 400）
+    agent.set_override_model(Some("gpt-4o".to_string()));
+    assert_eq!(agent.effective_reasoning_effort(), None);
+}
+
+#[test]
+fn test_effective_reasoning_effort_respects_session_override() {
+    use sinocode_models::effort::EffortLevel;
+    use sinocode_models::reasoning_effort::ReasoningEffort;
+
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.set_override_model(Some("o3".to_string()));
+    agent.set_session_id("reasoning-override-test");
+    crate::session_effort::set_reasoning_effort("reasoning-override-test", ReasoningEffort::Low);
+    // 用户覆盖优先于 Agent 宏观级别（Ultra → Xhigh）
+    agent.set_agent_effort_level(EffortLevel::Ultra);
+    assert_eq!(
+        agent.effective_reasoning_effort(),
+        Some(ReasoningEffort::Low)
+    );
+    crate::session_effort::remove_session("reasoning-override-test");
+}
+
+#[test]
+fn test_effective_reasoning_effort_none_for_non_openai_protocol() {
+    // Anthropic 走 thinking.budget_tokens，不发送 reasoning_effort
+    let provider = sinocode_models::provider::AnthropicProvider::new(
+        sinocode_models::provider::ProviderConfig::anthropic("test-key"),
+    )
+    .expect("Anthropic provider 应能创建");
+    let mut agent = create_test_agent(provider);
+    agent.set_override_model(Some("claude-opus-4".to_string()));
+    assert_eq!(agent.effective_reasoning_effort(), None);
+}
+
+/// v1.0.505：edit_file 的批量 edits[] 形态必须参与写失败熔断。
+///
+/// 回归点：签名提取原先只看顶层 old_str，批量调用取不到锚点即 return None，
+/// 整类绕过熔断——而「反复拿过期锚点重试」正是本熔断要拦的形态。
+#[test]
+fn test_anchor_edit_signature_covers_batched_edit_file() {
+    let provider = MockQueueProvider::new(vec![]);
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+    let agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+
+    let batch = serde_json::json!({
+        "file_path": "config.toml",
+        "edits": [
+            { "old_str": "port = 8080", "new_str": "port = 9090" },
+            { "old_str": "name = \"demo\"", "new_str": "name = \"prod\"" }
+        ]
+    });
+    let (sig, _, old_strings) = agent
+        .anchor_edit_signature("edit_file", &batch)
+        .expect("批量 edits[] 应能取到锚点签名");
+    assert_eq!(old_strings, vec!["port = 8080", "name = \"demo\""]);
+
+    // 单条形态与批量形态锚点集合不同 → 签名不同，不会互相误判成同一次失败
+    let single = serde_json::json!({
+        "file_path": "config.toml",
+        "old_str": "port = 8080",
+        "new_str": "port = 9090"
+    });
+    let (single_sig, _, _) = agent
+        .anchor_edit_signature("edit_file", &single)
+        .expect("顶层 old_str 仍应取到签名");
+    assert_ne!(sig, single_sig);
+
+    // 既无顶层锚点也无 edits：不参与熔断
+    assert!(agent
+        .anchor_edit_signature("edit_file", &serde_json::json!({ "file_path": "a.rs" }))
+        .is_none());
+}
+
+// =======================================================================
+// §7.7：PreToolUse 钩子改写工具入参（updatedInput 端到端接线）
+// =======================================================================
+
+use sinocode_plugins::hooks::HookResult;
+
+fn ptu_hook(name: &str, command: &str) -> Hook {
+    Hook {
+        if_condition: None,
+        name: name.to_string(),
+        event: HookEvent::PreToolUse,
+        hook_type: HookType::Command,
+        command: Some(command.to_string()),
+        prompt: None,
+        agent_config: None,
+        matcher: None,
+        enabled: true,
+        status_message: None,
+        timeout: None,
+        async_run: false,
+        mode: Some(HookMode::Gate),
+    }
+}
+
+/// 手工构造一条放行的 PreToolUse 结果（改写载荷即 `modified_input`）
+fn ptu_result(hook_name: &str, modified_input: Option<serde_json::Value>) -> HookResult {
+    HookResult {
+        hook_name: hook_name.to_string(),
+        proceed: true,
+        reason: None,
+        modified_input,
+        output: None,
+        additional_context: None,
+        duration_ms: 0,
+    }
+}
+
+static PTU_PAYLOAD_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 让 Command 钩子把 JSON 载荷原样打到 stdout：写临时文件，命令只负责 `type`/`cat` 读回
+///
+/// 内联写 `powershell -NoProfile -Command "Write-Output '<json>'"` 在本机实测不可行：
+/// 执行器用 `cmd /C <整条命令>` 起进程，参数转义会把载荷里的 `"` 变成 `\"`，钩子
+/// stdout 不再是合法 JSON，解析按纯文本协议回退（proceed=true 但无改写），
+/// 端到端链路走不到改写这一环。走文件就没有引号层次问题。
+fn ptu_payload_command(json: &str) -> (String, std::path::PathBuf) {
+    let path = std::env::temp_dir().join(format!(
+        "sinocode-ptu-hook-{}-{}.json",
+        std::process::id(),
+        PTU_PAYLOAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::write(&path, json).expect("写入 PreToolUse 钩子载荷临时文件");
+    let command = if cfg!(windows) {
+        format!("type {}", path.display())
+    } else {
+        format!("cat {}", path.display())
+    };
+    (command, path)
+}
+
+/// 改写是**整体替换**而非合并：钩子只给 `{"command":"ls -la"}` 时，
+/// 原入参里的 `cwd` 必须消失。钉住这条语义，免得后来者把它改成深合并——
+/// 深合并会让钩子「只改一个键」的写法意外保留模型给出的其他键。
+#[test]
+fn test_ptu_rewrite_object_patch_replaces_args_wholesale() {
+    let mut args = serde_json::json!({ "command": "ls", "cwd": "/tmp" });
+    let results = [ptu_result(
+        "ptu",
+        Some(serde_json::json!({ "command": "ls -la" })),
+    )];
+
+    assert!(
+        AgentLoop::apply_pre_tool_use_rewrite(&mut args, &results),
+        "对象补丁应触发改写"
+    );
+    assert_eq!(args, serde_json::json!({ "command": "ls -la" }));
+    assert!(args.get("cwd").is_none(), "整体替换后不得保留原入参的键");
+}
+
+/// 非对象补丁一律忽略：工具入参必须是对象，塞进字符串/数组/null 只会在执行器里
+/// 报类型错，等于把钩子的格式问题变成整轮任务失败。
+#[test]
+fn test_ptu_rewrite_ignores_non_object_patch() {
+    for bad in [
+        serde_json::json!("ls -la"),
+        serde_json::json!([1, 2, 3]),
+        serde_json::json!(null),
+        serde_json::json!(true),
+    ] {
+        let mut args = serde_json::json!({ "command": "ls" });
+        let results = [ptu_result("ptu", Some(bad.clone()))];
+        assert!(
+            !AgentLoop::apply_pre_tool_use_rewrite(&mut args, &results),
+            "非对象补丁 {bad} 应被忽略"
+        );
+        assert_eq!(
+            args,
+            serde_json::json!({ "command": "ls" }),
+            "入参不得被改动"
+        );
+    }
+}
+
+/// 多钩子都给了改写时取**第一个**，与 `prepare_request` 的 `modified_request`
+/// 同一条规则——两条路径对「谁赢」必须只有一个答案。
+#[test]
+fn test_ptu_rewrite_first_patch_wins() {
+    let mut args = serde_json::json!({ "command": "ls" });
+    let results = [
+        ptu_result("ptu-first", Some(serde_json::json!({ "command": "first" }))),
+        ptu_result(
+            "ptu-second",
+            Some(serde_json::json!({ "command": "second" })),
+        ),
+    ];
+
+    assert!(AgentLoop::apply_pre_tool_use_rewrite(&mut args, &results));
+    assert_eq!(args, serde_json::json!({ "command": "first" }));
+}
+
+/// 空结果、以及没有任何改写载荷的结果都不动入参（返回 false 便于调用方决定是否记日志）
+#[test]
+fn test_ptu_rewrite_without_patch_is_noop() {
+    let mut args = serde_json::json!({ "command": "ls" });
+    assert!(!AgentLoop::apply_pre_tool_use_rewrite(&mut args, &[]));
+
+    let results = [ptu_result("ptu-a", None), ptu_result("ptu-b", None)];
+    assert!(!AgentLoop::apply_pre_tool_use_rewrite(&mut args, &results));
+    assert_eq!(args, serde_json::json!({ "command": "ls" }));
+}
+
+/// 端到端：Gate 钩子 `echo deny` 拦截工具，且不改写入参
+#[tokio::test]
+async fn test_ptu_check_pre_tool_use_denying_gate() {
+    let mut agent = create_test_agent(MockProvider::new());
+    let mut hm = HookManager::new();
+    hm.register(ptu_hook("ptu-deny", "echo deny"));
+    agent.set_hook_manager(Arc::new(RwLock::new(hm)));
+
+    let mut args = serde_json::json!({ "command": "ls" });
+    assert!(
+        !agent.check_pre_tool_use("run_command", &mut args).await,
+        "deny 钩子应拒绝本次工具执行"
+    );
+    assert_eq!(args, serde_json::json!({ "command": "ls" }));
+}
+
+/// 端到端：纯文本放行钩子不改动入参（历史协议不得顺手改写工具参数）
+#[tokio::test]
+async fn test_ptu_check_pre_tool_use_passing_text_hook_keeps_args() {
+    let mut agent = create_test_agent(MockProvider::new());
+    let mut hm = HookManager::new();
+    hm.register(ptu_hook("ptu-ok", "echo ok"));
+    agent.set_hook_manager(Arc::new(RwLock::new(hm)));
+
+    let mut args = serde_json::json!({ "command": "ls" });
+    assert!(
+        agent.check_pre_tool_use("run_command", &mut args).await,
+        "echo ok 应放行"
+    );
+    assert_eq!(
+        args,
+        serde_json::json!({ "command": "ls" }),
+        "纯文本协议不得改写工具入参"
+    );
+}
+
+/// 端到端：生态协议 `{"decision":"modify","updatedInput":{...}}` 真正改写入参
+///
+/// 解析侧（`updatedInput` → `modified_input`）由 sinocode-plugins 的
+/// `decision_allow_and_modify_proceed` 覆盖，这里验证它确实落到 `args`。
+#[tokio::test]
+async fn test_ptu_check_pre_tool_use_applies_updated_input() {
+    let mut agent = create_test_agent(MockProvider::new());
+    let (command, payload_path) =
+        ptu_payload_command(r#"{"decision":"modify","updatedInput":{"command":"ls -la"}}"#);
+    let mut hm = HookManager::new();
+    hm.register(ptu_hook("ptu-modify", &command));
+    agent.set_hook_manager(Arc::new(RwLock::new(hm)));
+
+    let mut args = serde_json::json!({ "command": "ls", "cwd": "/tmp" });
+    let allowed = agent.check_pre_tool_use("run_command", &mut args).await;
+    let _ = std::fs::remove_file(&payload_path);
+
+    assert!(allowed, "modify 决策应放行");
+    assert_eq!(
+        args,
+        serde_json::json!({ "command": "ls -la" }),
+        "updatedInput 应整体替换工具入参，实际: {args}"
+    );
 }

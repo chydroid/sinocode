@@ -1221,6 +1221,10 @@ Start-Sleep -Milliseconds 300
             commands::catalog::plugin_catalog_set_enabled,
             commands::catalog::plugin_catalog_test_connection,
             commands::catalog::memory_stats,
+            // 工作区信任
+            commands::plugins::get_workspace_trust,
+            commands::plugins::trust_current_workspace,
+            commands::plugins::untrust_current_workspace,
             // Skill 搜索
             commands::plugins::search_skills,
             // 市场系统

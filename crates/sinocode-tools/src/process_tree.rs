@@ -314,6 +314,49 @@ mod windows_impl {
         }
     }
 
+    /// 单个流在非流式路径里的驻留上限。
+    ///
+    /// 超限后**继续读取但不再缓存**（必须继续读，否则子进程写满管道又会阻塞，
+    /// 正是本函数要修的死锁），并在末尾追加一行说明，让模型知道输出不完整。
+    const MAX_SYNC_CAPTURE_BYTES: usize = 32 * 1024 * 1024;
+
+    /// 把子进程的一条管道读空并返回字节（带驻留上限）。
+    fn drain_capped<R: Read>(mut src: R) -> Vec<u8> {
+        let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+        let mut chunk = [0u8; 64 * 1024];
+        let mut dropped: u64 = 0;
+        loop {
+            match src.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len() + n <= MAX_SYNC_CAPTURE_BYTES {
+                        buf.extend_from_slice(&chunk[..n]);
+                    } else {
+                        let room = MAX_SYNC_CAPTURE_BYTES - buf.len();
+                        buf.extend_from_slice(&chunk[..room]);
+                        dropped += (n - room) as u64;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                // R17-DEEP-007: 读取错误不静默丢弃（意味着输出不完整）
+                Err(e) => {
+                    tracing::warn!("[run_cmd_win] 管道读取失败: {}", e);
+                    break;
+                }
+            }
+        }
+        if dropped > 0 {
+            buf.extend_from_slice(
+                format!(
+                    "\n...[输出超过 {} 字节上限，另有 {} 字节未捕获]...\n",
+                    MAX_SYNC_CAPTURE_BYTES, dropped
+                )
+                .as_bytes(),
+            );
+        }
+        buf
+    }
+
     pub async fn run_command_windows(
         program: impl AsRef<std::ffi::OsStr>,
         args: &[impl AsRef<std::ffi::OsStr>],
@@ -356,6 +399,25 @@ mod windows_impl {
                 debug!("子进程 {} 已加入 Job Object", pid);
             }
 
+            // 【顺序即修复本身】必须**先起读线程，再等待进程退出**。
+            //
+            // 此前实现等 `WaitForSingleObject` 返回之后才 `read_to_end`。Windows
+            // 匿名管道缓冲只有约 64KB，子进程写满即永久阻塞在 WriteFile，而等待方
+            // 正在等它退出 —— 双向死锁：命令到超时被 Job 终止，**已产出的输出全部丢失**。
+            // 实测无 output_callback 的路径（headless CLI / sinocode-server）只要命令
+            // 输出 >64KB 就必然触发，且表现为「命令执行超时」而非截断，极难归因。
+            //
+            // 读线程持有了管道句柄（take 走的是所有权，不是借用），因此超时分支
+            // 直接返回 Err 也不会与后续 drop 竞争；Job 终止后写端关闭，线程随即 EOF。
+            let stdout_reader = child
+                .stdout
+                .take()
+                .map(|out| std::thread::spawn(move || drain_capped(out)));
+            let stderr_reader = child
+                .stderr
+                .take()
+                .map(|err| std::thread::spawn(move || drain_capped(err)));
+
             // 获取用于等待的同步句柄
             let sync_handle = unsafe {
                 OpenProcess(
@@ -386,6 +448,7 @@ mod windows_impl {
                 let _ = unsafe { WaitForSingleObject(sync_handle, 3000) };
                 let _ = unsafe { CloseHandle(sync_handle) };
                 debug!("[run_cmd_win] timeout return elapsed={:?}", t0.elapsed());
+                // 读线程随管道关闭自然结束（JoinHandle 被丢弃即分离）
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "命令执行超时",
@@ -402,21 +465,16 @@ mod windows_impl {
 
             let _ = unsafe { CloseHandle(sync_handle) };
 
-            // 读取 stdout/stderr
-            // R17-DEEP-007: 不再静默丢弃读取错误，记录日志便于诊断
-            // （管道 I/O 错误会导致输出不完整，调用方需感知）
-            let mut stdout = Vec::new();
-            let mut stderr = Vec::new();
-            if let Some(mut out) = child.stdout.take() {
-                if let Err(e) = out.read_to_end(&mut stdout) {
-                    tracing::warn!("[run_cmd_win] 读取 stdout 失败: {}", e);
-                }
-            }
-            if let Some(mut err) = child.stderr.take() {
-                if let Err(e) = err.read_to_end(&mut stderr) {
-                    tracing::warn!("[run_cmd_win] 读取 stderr 失败: {}", e);
-                }
-            }
+            // 进程已退出 → 管道写端全部关闭，此处 join 即「读到底」，与原先在主线程
+            // 上 read_to_end 的阻塞语义一致（不会更差）。
+            let stdout = match stdout_reader {
+                Some(h) => h.join().unwrap_or_else(|_| Vec::new()),
+                None => Vec::new(),
+            };
+            let stderr = match stderr_reader {
+                Some(h) => h.join().unwrap_or_else(|_| Vec::new()),
+                None => Vec::new(),
+            };
 
             let status = child.wait()?;
             debug!("[run_cmd_win] success elapsed={:?}", t0.elapsed());

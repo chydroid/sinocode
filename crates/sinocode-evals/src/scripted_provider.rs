@@ -178,6 +178,7 @@ impl ModelProvider for ScriptedProvider {
                     finish_reason: None,
                 }],
                 usage: None,
+                thinking_signature: None,
             }));
         }
 
@@ -202,6 +203,7 @@ impl ModelProvider for ScriptedProvider {
                     finish_reason: None,
                 }],
                 usage: None,
+                thinking_signature: None,
             }));
         }
 
@@ -230,6 +232,7 @@ impl ModelProvider for ScriptedProvider {
                 total_tokens: turn.prompt_tokens + turn.completion_tokens,
                 ..Default::default()
             }),
+            thinking_signature: None,
         }));
 
         Ok(Box::new(stream::iter(chunks)))

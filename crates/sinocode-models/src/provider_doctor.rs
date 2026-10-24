@@ -242,6 +242,7 @@ impl ProviderDoctor {
                 tool_choice: None,
                 stop: None,
                 extended_thinking: None,
+                reasoning_effort: None,
                 cancel_token: None,
             })
             .await

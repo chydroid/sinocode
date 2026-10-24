@@ -813,6 +813,7 @@ impl GeminiSseStream {
                 finish_reason: finish_reason_option,
             }],
             usage,
+            thinking_signature: None,
         }))
     }
 }

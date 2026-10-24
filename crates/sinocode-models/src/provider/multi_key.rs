@@ -308,6 +308,10 @@ impl ModelProvider for MultiKeyProvider {
         self.members[0].provider_type()
     }
 
+    fn supports_reasoning_effort(&self) -> bool {
+        self.members[0].supports_reasoning_effort()
+    }
+
     fn config(&self) -> &ProviderConfig {
         &self.display_config
     }

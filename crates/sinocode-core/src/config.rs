@@ -651,8 +651,283 @@ fn find_config_file() -> Option<PathBuf> {
 }
 
 // =============================================================================
-// 配置加载与保存
+// 配置来源诊断
 // =============================================================================
+
+/// 配置来源作用域
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConfigScope {
+    /// 用户级 `~/.sinocode/config.toml`
+    User,
+    /// 项目级 `<workspace>/.sinocode/config.toml`
+    Project,
+}
+
+/// 单个配置文件的来源诊断信息
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigSourceEntry {
+    /// 文件路径
+    pub path: PathBuf,
+    /// 作用域
+    pub scope: ConfigScope,
+    /// 该文件显式设置的键路径（如 `general.default_model`、`api_keys.openai`）
+    pub keys: Vec<String>,
+    /// 文件存在但未生效的原因（未信任工作区 / 解析失败）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignored_reason: Option<String>,
+}
+
+/// 配置来源诊断报告
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConfigSourceReport {
+    /// 按优先级从低到高排列的来源（后者覆盖前者）
+    pub entries: Vec<ConfigSourceEntry>,
+    /// 加载过程中的告警（未信任、未知键、解析失败）
+    pub warnings: Vec<String>,
+}
+
+/// 启动时实际参与合并的配置文件集合
+struct ConfigPaths {
+    /// 用户级配置（存在时才参与）
+    user: Option<PathBuf>,
+    /// 项目级配置（存在时才参与）
+    project: Option<PathBuf>,
+    /// 项目级配置是否可用（工作区已信任）
+    project_trusted: bool,
+}
+
+/// 解析启动时应加载的配置路径，并应用工作区信任门禁
+fn config_paths_with_trust_gate() -> ConfigPaths {
+    let user = user_config_path().filter(|p| p.exists());
+    let project = project_config_path().filter(|p| p.exists());
+    let project_trusted = project.is_some()
+        && crate::workspace_trust::is_workspace_trusted(&env::current_dir().unwrap_or_default());
+    ConfigPaths {
+        user,
+        project,
+        project_trusted,
+    }
+}
+
+// =============================================================================
+// 配置深合并辅助函数
+// =============================================================================
+
+/// 读取并解析单个配置文件为 TOML 值
+///
+/// 解析失败时把原始内容备份为 `*.toml.corrupt-<ts>`，便于用户恢复。
+fn read_toml_value(path: &Path) -> Result<toml::Value, ConfigError> {
+    check_config_permissions(path);
+
+    let content = fs::read_to_string(path).map_err(|e| ConfigError::IoError(e.to_string()))?;
+    toml::from_str::<toml::Value>(&content).map_err(|e| {
+        let backup =
+            path.with_extension(format!("toml.corrupt-{}", chrono::Utc::now().timestamp()));
+        if let Err(backup_err) = fs::write(&backup, &content) {
+            warn!("备份损坏的配置文件失败: {}", backup_err);
+        } else {
+            warn!("配置文件解析失败，已备份至: {:?}", backup);
+        }
+        ConfigError::ParseError(format!("{}（已备份至 {:?}）", e, backup))
+    })
+}
+
+/// 深合并两个 TOML 值：表递归合并，数组与标量由 `overlay` 整体覆盖。
+///
+/// 数组整体覆盖而非拼接，是因为项目级配置写 `providers` / `fallback_models`
+/// 时表达的是完整意图；逐项合并会让「删除某一项」无法表达。
+fn deep_merge_toml(base: &mut toml::Value, overlay: &toml::Value) {
+    match (base, overlay) {
+        (toml::Value::Table(base_table), toml::Value::Table(overlay_table)) => {
+            for (key, overlay_value) in overlay_table {
+                match base_table.get_mut(key) {
+                    Some(base_value) => deep_merge_toml(base_value, overlay_value),
+                    None => {
+                        base_table.insert(key.clone(), overlay_value.clone());
+                    }
+                }
+            }
+        }
+        (base_value, overlay_value) => *base_value = overlay_value.clone(),
+    }
+}
+
+/// 收集 TOML 中不在配置结构 schema 内的键路径
+///
+/// 用 `serde_ignored` 跟踪反序列化时被忽略的字段，而不是拿默认配置的
+/// TOML 序列化结果做比对——后者会漏掉所有 `skip_serializing_if` 的
+/// Option 字段（如 `general.project_root`），把合法键误报为未知键。
+/// 开放式映射（`api_keys`、`agent.tool_permissions` 等 HashMap）中的子键
+/// 由 map 整体接收，不会误报。
+fn collect_unknown_keys(value: &toml::Value) -> Vec<String> {
+    // 部分配置文件只写少数字段，先与默认值合并补齐必填字段再反序列化
+    let mut merged = default_config_value();
+    deep_merge_toml(&mut merged, value);
+
+    let mut unknown = Vec::new();
+    let parsed: Result<SinoCodeConfig, _> = serde_ignored::deserialize(merged, |path| {
+        unknown.push(path.to_string());
+    });
+    if parsed.is_err() {
+        // 类型错误等由解析阶段告警，这里不重复制造噪音
+        return Vec::new();
+    }
+    unknown.sort();
+    unknown.dedup();
+    unknown
+}
+
+/// 返回配置文件中未知键的告警文本（这些键会被 serde 静默忽略）
+fn unknown_key_warnings(path: &Path, value: &toml::Value) -> Vec<String> {
+    collect_unknown_keys(value)
+        .into_iter()
+        .map(|key| {
+            format!(
+                "配置文件 {:?} 含未知配置键 `{}`，已被忽略（请检查拼写）",
+                path, key
+            )
+        })
+        .collect()
+}
+
+/// 对单个配置文件发出未知键告警
+fn warn_unknown_config_keys(path: &Path, value: &toml::Value) {
+    for warning in unknown_key_warnings(path, value) {
+        warn!("{}", warning);
+    }
+}
+
+/// 收集配置文件中显式设置的键路径（展开一层，便于阅读）
+fn collect_key_paths(value: &toml::Value) -> Vec<String> {
+    fn walk(value: &toml::Value, prefix: &str, depth: usize, out: &mut Vec<String>) {
+        let toml::Value::Table(table) = value else {
+            return;
+        };
+        for (key, child) in table {
+            let path = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            if child.is_table() && depth < 1 {
+                walk(child, &path, depth + 1, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    walk(value, "", 0, &mut out);
+    out.sort();
+    out
+}
+
+/// 对单个配置源做历史污染清洗（`__sinocode_auto__` 标记）
+///
+/// 清洗发生变更时只回写受影响的 `general.providers` / `simple_model` /
+/// `complex_model` 字段，避免把默认值整体物化进用户的配置文件。
+fn sanitize_source_in_place(path: &Path, value: &mut toml::Value) {
+    // 部分配置文件只写少数字段，先与默认值合并补齐必填字段再反序列化
+    let mut parsed_value = default_config_value();
+    deep_merge_toml(&mut parsed_value, value);
+    let Ok(mut parsed) = parsed_value.try_into::<SinoCodeConfig>() else {
+        return;
+    };
+    if !parsed.sanitize_auto_select_markers() {
+        return;
+    }
+
+    let Some(root) = value.as_table_mut() else {
+        return;
+    };
+    let Some(general) = root.get_mut("general").and_then(|g| g.as_table_mut()) else {
+        return;
+    };
+    if general.contains_key("providers") {
+        if let Ok(providers) = toml::Value::try_from(&parsed.general.providers) {
+            general.insert("providers".to_string(), providers);
+        }
+    }
+    for (key, new_value) in [
+        ("simple_model", &parsed.general.simple_model),
+        ("complex_model", &parsed.general.complex_model),
+    ] {
+        if general.contains_key(key) {
+            general.insert(key.to_string(), toml::Value::String(new_value.clone()));
+        }
+    }
+
+    match toml::to_string_pretty(value)
+        .map_err(|e| ConfigError::SerializeError(e.to_string()))
+        .and_then(|content| write_text_atomic(path, &content))
+    {
+        Ok(()) => info!(
+            "配置迁移完成：已清除 {:?} 中提供商配置的 __sinocode_auto__ 内部标记",
+            path
+        ),
+        Err(e) => warn!("配置迁移清洗后写回失败 {:?}: {}", path, e),
+    }
+}
+
+/// 配置结构默认值的 TOML 表示
+///
+/// 深合并以它为基底：部分配置文件只写少数字段（如项目级只覆盖
+/// `general.default_model`），没有基底会因缺少必填字段而反序列化失败。
+fn default_config_value() -> toml::Value {
+    toml::Value::try_from(SinoCodeConfig::default())
+        .unwrap_or_else(|_| toml::Value::Table(Default::default()))
+}
+
+/// 读取并预处理单个配置来源（未知键告警 + 污染清洗）
+fn read_config_source(path: &Path) -> Result<toml::Value, ConfigError> {
+    let mut value = read_toml_value(path)?;
+    warn_unknown_config_keys(path, &value);
+    sanitize_source_in_place(path, &mut value);
+    Ok(value)
+}
+
+/// 读取单个配置文件并深合并进 `merged`
+///
+/// 读取/解析失败只告警不阻断：用户级配置损坏时仍应能启动，项目级配置损坏
+/// 也不应拖垮用户级配置的加载。
+fn merge_file_into(merged: &mut toml::Value, path: &Path) {
+    match read_config_source(path) {
+        Ok(value) => {
+            deep_merge_toml(merged, &value);
+            debug!("已合并配置文件: {:?}", path);
+        }
+        Err(e) => warn!("加载配置文件失败 {:?}: {}（已跳过该来源）", path, e),
+    }
+}
+
+/// 原子写入文本文件（写临时文件 + fsync + rename）
+fn write_text_atomic(path: &Path, content: &str) -> Result<(), ConfigError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| ConfigError::IoError(format!("创建配置目录失败: {}", e)))?;
+    }
+
+    // R4-BUG-003 修复：用 File + sync_all 替代 fs::write，确保数据落盘后再 rename。
+    // 与 session_store/ 的 atomic_write 和 checkpoint.rs::atomic_write_json 保持一致。
+    let temp_path = path.with_extension("toml.tmp");
+    {
+        use std::io::Write;
+        let mut file = fs::File::create(&temp_path)
+            .map_err(|e| ConfigError::IoError(format!("创建临时文件失败: {}", e)))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| ConfigError::IoError(format!("写入临时文件失败: {}", e)))?;
+        file.sync_all()
+            .map_err(|e| ConfigError::IoError(format!("sync_all 失败: {}", e)))?;
+    }
+
+    fs::rename(&temp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&temp_path);
+        ConfigError::IoError(format!("重命名配置文件失败: {}", e))
+    })?;
+    Ok(())
+}
 
 impl SinoCodeConfig {
     /// 查找配置文件路径（公开接口）
@@ -673,16 +948,156 @@ impl SinoCodeConfig {
 
     /// 从文件加载配置
     ///
-    /// 按优先级查找配置文件，合并默认值，并应用环境变量覆盖。
-    /// 如果没有找到配置文件，返回默认配置。
+    /// 用户级配置作为基底，已信任的项目级配置按 TOML 键深合并覆盖，
+    /// 随后应用环境变量覆盖、迁移清洗与参数校验。
+    /// 没有找到任何配置文件时返回默认配置。
     pub fn load() -> Self {
-        let mut config = match find_config_file() {
-            Some(path) => Self::load_from_file(&path).unwrap_or_else(|e| {
-                warn!("加载配置文件失败 {:?}: {}，使用默认配置", path, e);
-                Self::default()
-            }),
-            None => {
-                info!("未找到配置文件，使用默认配置");
+        let paths = config_paths_with_trust_gate();
+        if let (Some(project), false) = (paths.project.as_ref(), paths.project_trusted) {
+            warn!(
+                "工作区 {:?} 尚未信任，已忽略项目配置 {:?}；仅加载用户级配置。\
+                 首次使用请运行 `sinocode trust` 或在交互启动确认时选择信任。",
+                env::current_dir().unwrap_or_default(),
+                project
+            );
+        }
+
+        let mut merged = default_config_value();
+        if let Some(user) = paths.user.as_deref() {
+            merge_file_into(&mut merged, user);
+        }
+        if paths.project_trusted {
+            if let Some(project) = paths.project.as_deref() {
+                merge_file_into(&mut merged, project);
+            }
+        }
+        if paths.user.is_none() && paths.project.is_none() {
+            info!("未找到配置文件，使用默认配置");
+        }
+
+        Self::from_merged_value(merged)
+    }
+
+    /// 当前生效的配置文件列表（按优先级从低到高：用户级 → 项目级）
+    ///
+    /// 仅返回存在的文件；未信任工作区的项目配置不会出现在列表中。
+    /// 供配置热重载确定需要监听的文件。
+    pub fn config_watch_paths() -> Vec<PathBuf> {
+        let paths = config_paths_with_trust_gate();
+        let mut out = Vec::new();
+        if let Some(user) = paths.user {
+            out.push(user);
+        }
+        if paths.project_trusted {
+            if let Some(project) = paths.project {
+                out.push(project);
+            }
+        }
+        out
+    }
+
+    /// 从给定文件列表加载并深合并配置（靠后的文件覆盖靠前的文件）
+    ///
+    /// 供配置热重载使用：调用方传入启动时确定的有效来源列表，避免重载时
+    /// 重新解析工作区信任状态引入不一致。所有来源都读取失败时返回错误，
+    /// 让调用方跳过本次重载（而不是把运行中的配置重置为默认值）。
+    pub fn try_load_merged_from_paths(paths: &[PathBuf]) -> Result<Self, ConfigError> {
+        let mut merged = default_config_value();
+        let mut loaded_any = false;
+        let mut last_error = None;
+
+        for path in paths {
+            match read_config_source(path) {
+                Ok(value) => {
+                    loaded_any = true;
+                    deep_merge_toml(&mut merged, &value);
+                    debug!("已合并配置文件: {:?}", path);
+                }
+                Err(e) => {
+                    warn!("配置重载: 来源 {:?} 读取失败: {}", path, e);
+                    last_error = Some(e);
+                }
+            }
+        }
+
+        match (loaded_any, last_error) {
+            (false, Some(e)) if !paths.is_empty() => Err(e),
+            _ => Ok(Self::from_merged_value(merged)),
+        }
+    }
+
+    /// 从给定文件列表加载并深合并配置，失败时回退到默认配置
+    pub fn load_merged_from_paths(paths: &[PathBuf]) -> Self {
+        Self::try_load_merged_from_paths(paths).unwrap_or_else(|e| {
+            warn!("配置合并加载失败: {}，使用默认配置", e);
+            Self::default()
+        })
+    }
+
+    /// 诊断当前生效的配置来源
+    ///
+    /// 返回每个配置文件的路径、作用域、显式设置的键，以及被忽略的原因
+    /// （未信任工作区 / 解析失败 / 未知键）。不应用环境变量覆盖，
+    /// 便于回答「这个值到底来自哪个文件」。
+    pub fn source_report() -> ConfigSourceReport {
+        let paths = config_paths_with_trust_gate();
+        let mut report = ConfigSourceReport::default();
+
+        if let Some(user) = paths.user.as_ref() {
+            match read_toml_value(user) {
+                Ok(value) => {
+                    report.warnings.extend(unknown_key_warnings(user, &value));
+                    report.entries.push(ConfigSourceEntry {
+                        path: user.clone(),
+                        scope: ConfigScope::User,
+                        keys: collect_key_paths(&value),
+                        ignored_reason: None,
+                    });
+                }
+                Err(e) => report
+                    .warnings
+                    .push(format!("用户配置 {:?} 读取失败: {}", user, e)),
+            }
+        }
+
+        if let Some(project) = paths.project.as_ref() {
+            if paths.project_trusted {
+                match read_toml_value(project) {
+                    Ok(value) => {
+                        report
+                            .warnings
+                            .extend(unknown_key_warnings(project, &value));
+                        report.entries.push(ConfigSourceEntry {
+                            path: project.clone(),
+                            scope: ConfigScope::Project,
+                            keys: collect_key_paths(&value),
+                            ignored_reason: None,
+                        });
+                    }
+                    Err(e) => report
+                        .warnings
+                        .push(format!("项目配置 {:?} 读取失败: {}", project, e)),
+                }
+            } else {
+                report.entries.push(ConfigSourceEntry {
+                    path: project.clone(),
+                    scope: ConfigScope::Project,
+                    keys: Vec::new(),
+                    ignored_reason: Some("工作区未信任，项目配置被忽略".to_string()),
+                });
+            }
+        }
+
+        report
+    }
+
+    /// 合并后的统一后处理：反序列化、环境变量覆盖、api_keys 规范化、
+    /// 迁移清洗与参数校验。
+    fn from_merged_value(value: toml::Value) -> Self {
+        let mut config: SinoCodeConfig = match value.clone().try_into() {
+            Ok(config) => config,
+            Err(e) => {
+                warn!("配置解析失败: {}，使用默认配置（损坏文件已按来源备份）", e);
                 Self::default()
             }
         };
@@ -697,23 +1112,10 @@ impl SinoCodeConfig {
             .map(|(k, v)| (k.to_lowercase(), v))
             .collect();
 
-        // 迁移清洗：修复历史版本把 __sinocode_auto__ 内部路由标记误写入提供商 model/available_models 的问题。
-        // 该标记是"让AI自行选择"的哨兵值，绝不是真实模型名；一旦进入提供商条目，
-        // 会被当成真实模型传给 API（导致 model_not_found）或显示在设置界面。
-        // 此处仅在加载时对污染数据做一次性修复，不改变未污染配置。
-        let migrated = config.sanitize_auto_select_markers();
-
-        // 迁移发生后写回磁盘，彻底修复被污染的配置文件（避免每次启动都依赖内存清洗）
-        if migrated {
-            if let Some(path) = find_config_file() {
-                if let Err(e) = config.save_to_file(&path) {
-                    warn!("配置迁移清洗后写回失败: {}", e);
-                } else {
-                    info!(
-                        "配置迁移完成：已清除提供商配置中的 __sinocode_auto__ 内部标记并回退有效模型"
-                    );
-                }
-            }
+        // 迁移清洗兜底：各文件来源已在合并前清洗并写回，这里只处理
+        // 环境变量等非文件来源注入的污染值，仅改内存不再写盘。
+        if config.sanitize_auto_select_markers() {
+            warn!("内存中的配置含 __sinocode_auto__ 标记，已在内存中清洗（磁盘文件未变更）");
         }
 
         // P7.3b: 配置加载后验证关键参数范围，防止非法值（如 max_iterations=0）
@@ -767,11 +1169,16 @@ impl SinoCodeConfig {
     }
 
     /// 从指定文件路径加载配置
+    ///
+    /// 该路径通常是 `--config` 显式指定的文件，不与用户级配置合并。
     pub fn load_from_file(path: &Path) -> Result<Self, ConfigError> {
         // 检查配置文件权限（仅 Unix，保护 API Key 等敏感信息）
         check_config_permissions(path);
 
         let content = fs::read_to_string(path).map_err(|e| ConfigError::IoError(e.to_string()))?;
+        if let Ok(raw) = toml::from_str::<toml::Value>(&content) {
+            warn_unknown_config_keys(path, &raw);
+        }
         let config: SinoCodeConfig = toml::from_str(&content).map_err(|e| {
             // R9-F14: 配置解析失败时备份损坏文件，便于用户恢复
             let backup =
@@ -816,38 +1223,11 @@ impl SinoCodeConfig {
     /// 保存后记录缓存失效
     /// 因为配置变更会改变 system prompt 前缀，导致 provider 的 prompt cache 失效。
     pub fn save_to_file(&self, path: &Path) -> Result<(), ConfigError> {
-        // 确保目录存在
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| ConfigError::IoError(format!("创建配置目录失败: {}", e)))?;
-        }
-
         let content =
             toml::to_string_pretty(self).map_err(|e| ConfigError::SerializeError(e.to_string()))?;
 
-        // 原子写入：先写入临时文件，再重命名，避免写入过程中崩溃导致配置损坏
-        let temp_path = path.with_extension("toml.tmp");
-        // R4-BUG-003 修复：用 File + sync_all 替代 fs::write，确保数据落盘后再 rename。
-        // 与 session_store/ 的 atomic_write 和 checkpoint.rs::atomic_write_json 保持一致。
-        // 否则 OS 崩溃/断电时 rename 可能先于数据落盘，导致配置文件存在但内容为空。
-        {
-            use std::io::Write;
-            let mut file = fs::File::create(&temp_path)
-                .map_err(|e| ConfigError::IoError(format!("创建临时文件失败: {}", e)))?;
-            file.write_all(content.as_bytes())
-                .map_err(|e| ConfigError::IoError(format!("写入临时文件失败: {}", e)))?;
-            file.sync_all()
-                .map_err(|e| ConfigError::IoError(format!("sync_all 失败: {}", e)))?;
-        }
-
-        // std::fs::rename 在 Unix 上是原子操作且覆盖目标；
-        // 在 Windows 上使用 MoveFileExW + MOVEFILE_REPLACE_EXISTING，也会覆盖目标。
-        // 如果 rename 失败，保留临时文件以便恢复，不要删除原文件。
-        fs::rename(&temp_path, path).map_err(|e| {
-            // rename 失败时清理临时文件，但不影响原文件
-            let _ = fs::remove_file(&temp_path);
-            ConfigError::IoError(format!("重命名配置文件失败: {}", e))
-        })?;
+        // 原子写入：先写入临时文件 fsync，再重命名，避免写入过程中崩溃导致配置损坏
+        write_text_atomic(path, &content)?;
 
         info!("配置已保存到: {:?}", path);
 
@@ -2764,6 +3144,208 @@ base_url = "https://api.custom.com/v1"
                 "deepseek-v4.1-flash".to_string()
             ],
             "deepseek-v4.1-flash 虽为其他提供商的默认模型，但也是本提供商显式配置的模型，不得删除"
+        );
+    }
+
+    // ---- 配置深合并与来源诊断 ----
+
+    /// 写入临时配置文件的辅助函数
+    fn write_temp_config(dir: &std::path::Path, name: &str, content: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, content).unwrap();
+        path
+    }
+
+    #[test]
+    fn test_deep_merge_project_overrides_only_specified_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = write_temp_config(
+            dir.path(),
+            "user.toml",
+            r#"
+[general]
+default_model = "user-model"
+context_window = 32000
+
+[agent]
+max_iterations = 42
+
+[api_keys]
+openai = "sk-user"
+"#,
+        );
+
+        let project = write_temp_config(
+            dir.path(),
+            "project.toml",
+            r#"
+[general]
+default_model = "project-model"
+"#,
+        );
+
+        let config = SinoCodeConfig::load_merged_from_paths(&[user, project]);
+
+        assert_eq!(
+            config.general.default_model, "project-model",
+            "项目级配置应覆盖同名键"
+        );
+        assert_eq!(
+            config.general.context_window, 32000,
+            "项目级未设置的键应保留用户级值"
+        );
+        assert_eq!(config.agent.max_iterations, 42, "深层表应逐键合并");
+        assert_eq!(
+            config.api_keys.get("openai").and_then(|v| v.first()),
+            Some("sk-user"),
+            "项目级配置不得清掉用户级的 API Key"
+        );
+    }
+
+    #[test]
+    fn test_deep_merge_arrays_are_replaced_not_concatenated() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = write_temp_config(
+            dir.path(),
+            "user.toml",
+            r#"
+[general]
+fallback_models = ["a", "b"]
+"#,
+        );
+        let project = write_temp_config(
+            dir.path(),
+            "project.toml",
+            r#"
+[general]
+fallback_models = ["c"]
+"#,
+        );
+
+        let config = SinoCodeConfig::load_merged_from_paths(&[user, project]);
+        assert_eq!(
+            config.general.fallback_models,
+            vec!["c".to_string()],
+            "数组应整体覆盖，否则项目级无法表达删除"
+        );
+    }
+
+    #[test]
+    fn test_unknown_keys_are_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_temp_config(
+            dir.path(),
+            "config.toml",
+            r#"
+[general]
+default_modal = "typo-model"
+
+[api_keys]
+anything-goes = "sk-x"
+"#,
+        );
+        let value = read_toml_value(&path).unwrap();
+        let unknown = collect_unknown_keys(&value);
+
+        assert!(
+            unknown.contains(&"general.default_modal".to_string()),
+            "拼写错误的键应被识别，实际: {:?}",
+            unknown
+        );
+        assert!(
+            !unknown.iter().any(|k| k.starts_with("api_keys")),
+            "api_keys 是开放映射，不应误报: {:?}",
+            unknown
+        );
+    }
+
+    #[test]
+    fn test_optional_fields_are_not_reported_as_unknown() {
+        // general.project_root / magpie_previous_* 是 skip_serializing_if 的 Option 字段，
+        // 不能因为默认配置序列化时不出现就误报为未知键
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_temp_config(
+            dir.path(),
+            "config.toml",
+            r#"
+[general]
+project_root = "D:\\work"
+magpie_previous_provider = "openai"
+
+[agent.tool_permissions]
+edit_file = "allow"
+mcp__some_server__tool = "deny"
+"#,
+        );
+        let value = read_toml_value(&path).unwrap();
+        let unknown = collect_unknown_keys(&value);
+        assert!(
+            unknown.is_empty(),
+            "合法字段/开放映射不得误报，实际: {:?}",
+            unknown
+        );
+    }
+
+    #[test]
+    fn test_source_report_lists_keys_and_ignores_nothing_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_temp_config(
+            dir.path(),
+            "config.toml",
+            r#"
+[general]
+default_model = "m1"
+
+[agent]
+plan_mode = true
+"#,
+        );
+
+        let value = read_toml_value(&path).unwrap();
+        let keys = collect_key_paths(&value);
+        assert!(keys.contains(&"general.default_model".to_string()));
+        assert!(keys.contains(&"agent.plan_mode".to_string()));
+    }
+
+    #[test]
+    fn test_sanitize_source_rewrites_only_affected_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_temp_config(
+            dir.path(),
+            "config.toml",
+            r#"
+[general]
+default_provider = "openai"
+default_model = "gpt-4o"
+custom_note = "keep-me"
+
+[[general.providers]]
+name = "openai"
+provider_type = "openai"
+model = "__sinocode_auto__"
+available_models = ["gpt-4o", "__sinocode_auto__"]
+"#,
+        );
+
+        let config = SinoCodeConfig::load_merged_from_paths(std::slice::from_ref(&path));
+        let provider = config
+            .general
+            .providers
+            .iter()
+            .find(|p| p.name == "openai")
+            .unwrap();
+        assert_eq!(provider.model, "gpt-4o", "污染标记应回退到首个可用模型");
+
+        let rewritten = fs::read_to_string(&path).unwrap();
+        assert!(
+            !rewritten.contains("__sinocode_auto__"),
+            "清洗后应写回磁盘，实际: {}",
+            rewritten
+        );
+        assert!(
+            rewritten.contains("custom_note") || rewritten.contains("default_model"),
+            "写回应保留文件的其余内容"
         );
     }
 }

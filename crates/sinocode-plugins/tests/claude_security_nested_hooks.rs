@@ -72,10 +72,7 @@ async fn test_claude_security_nested_hooks_load() {
         hooks.len()
     );
 
-    let plugin_root_slash = plugin_dir
-        .to_string_lossy()
-        .to_string()
-        .replace('\\', "/");
+    let plugin_root_slash = plugin_dir.to_string_lossy().to_string().replace('\\', "/");
 
     let mut post_tool_use_count = 0usize;
     let mut failure_count = 0usize;
@@ -83,10 +80,7 @@ async fn test_claude_security_nested_hooks_load() {
         let is_failure = matches!(h.event, HookEvent::PostToolUseFailure);
         if is_failure {
             failure_count += 1;
-            assert!(
-                h.async_run,
-                "PostToolUseFailure metrics 应 async_run=true"
-            );
+            assert!(h.async_run, "PostToolUseFailure metrics 应 async_run=true");
             assert_eq!(h.timeout, Some(10));
         } else {
             post_tool_use_count += 1;
@@ -96,8 +90,8 @@ async fn test_claude_security_nested_hooks_load() {
                 h.event
             );
             match (h.timeout, h.async_run) {
-                (Some(10), true) => {}      // metrics
-                (Some(5), false) => {}      // tip push / tip pr
+                (Some(10), true) => {} // metrics
+                (Some(5), false) => {} // tip push / tip pr
                 _ => panic!(
                     "PostToolUse 条目参数不符: timeout={:?} async_run={:?}",
                     h.timeout, h.async_run
@@ -121,8 +115,16 @@ async fn test_claude_security_nested_hooks_load() {
             cmd
         );
     }
-    assert_eq!(post_tool_use_count, 3, "PostToolUse 应 3 条，实际 {}", post_tool_use_count);
-    assert_eq!(failure_count, 1, "PostToolUseFailure 应 1 条，实际 {}", failure_count);
+    assert_eq!(
+        post_tool_use_count, 3,
+        "PostToolUse 应 3 条，实际 {}",
+        post_tool_use_count
+    );
+    assert_eq!(
+        failure_count, 1,
+        "PostToolUseFailure 应 1 条，实际 {}",
+        failure_count
+    );
 }
 
 #[tokio::test]

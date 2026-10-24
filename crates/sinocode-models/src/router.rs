@@ -1386,30 +1386,10 @@ impl ModelRouter {
 
     /// 获取模型的上下文窗口大小
     ///
-    /// 根据已知模型的规格返回上下文窗口大小（Token 数）。
-    /// 未知模型默认返回 200_000。
+    /// 查询 [`crate::model_catalog`] 的 per-model 元数据；未登记模型返回 200_000
+    /// 兜底值（保持历史行为）。
     pub fn get_context_window(&self, model: &str) -> usize {
-        match model {
-            // OpenAI
-            "gpt-4o" | "gpt-4o-mini" => 128_000,
-            "gpt-5" => 256_000,
-            "gpt-5.4" => 1_000_000,
-            "o1" | "o1-pro" => 200_000,
-            "o3" | "o3-mini" => 200_000,
-            // Anthropic
-            "claude-sonnet-4-20250514" => 200_000,
-            "claude-opus-4-20250514" => 200_000,
-            "claude-haiku-3-20250514" => 200_000,
-            "claude-opus-4-6-20250605" => 1_000_000,
-            // DeepSeek
-            "deepseek-v4-pro" | "deepseek-v4-flash" => 1_000_000,
-            // Qwen
-            "qwen-max" => 128_000,
-            "qwen-plus" => 128_000,
-            "qwen-turbo" => 128_000,
-            // 默认
-            _ => 200_000,
-        }
+        crate::model_catalog::context_window(model).unwrap_or(200_000)
     }
 }
 

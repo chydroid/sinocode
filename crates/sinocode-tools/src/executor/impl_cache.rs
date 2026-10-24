@@ -195,16 +195,37 @@ impl ToolExecutor {
         tool_name: &str,
         args: &serde_json::Value,
     ) -> Vec<crate::file_mutation_queue::FileLockGuard> {
-        let mut paths = Self::extract_affected_files(tool_name, args);
-        if paths.is_empty() {
+        let raw = Self::extract_affected_files(tool_name, args);
+        if raw.is_empty() {
             return Vec::new();
         }
+        // v1.0.505：去重挪到锁键之后，且键用 realpath 而非词法。
+        //
+        // 原实现按**原始字符串**排序去重，同一个文件的两种拼写（`a.txt` 与
+        // `a/./a.txt`、大小写不同的 Windows 路径、symlink 两条路径）会各自取锁；
+        // 而 tokio Mutex **不可重入**——同一任务对同一把锁取第二次会当场自死锁。
+        // 当前可达的写工具每次只影响 1 个文件所以没暴露，但这是接多文件编辑前的
+        // 必修项。基目录用 `context.working_dir`，与写工具 resolve_path 同一基准，
+        // 否则相对拼写与绝对拼写会落到两把锁上，互斥直接失效。
+        let working_dir = std::path::PathBuf::from(&self.context.working_dir);
+        let mut keys: Vec<std::path::PathBuf> = raw
+            .iter()
+            .map(|p| {
+                let path = std::path::Path::new(p);
+                let absolute = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    working_dir.join(path)
+                };
+                crate::file_mutation_queue::lock_key(&absolute)
+            })
+            .collect();
         // 规范化后去重 + 字典序，保证无重复锁与一致获取顺序
-        paths.sort();
-        paths.dedup();
-        let mut guards = Vec::with_capacity(paths.len());
-        for p in paths {
-            guards.push(self.file_queue.lock_path(std::path::Path::new(&p)).await);
+        keys.sort();
+        keys.dedup();
+        let mut guards = Vec::with_capacity(keys.len());
+        for key in keys {
+            guards.push(self.file_queue.lock(&key).await);
         }
         guards
     }

@@ -322,11 +322,14 @@ impl AgentLoop {
                 }
             }
 
-            let max_tokens = self.provider.max_output_tokens();
+            let max_tokens = self.effective_max_output_tokens();
             request = request.with_max_tokens(max_tokens);
 
             // 编码任务使用低 temperature，确保确定性输出
             request = request.with_temperature(0.2);
+            if let Some(effort) = self.effective_reasoning_effort() {
+                request = request.with_reasoning_effort(effort);
+            }
 
             // 如果启用了扩展思考，附加思考配置
             if self.extended_thinking.enabled {
@@ -810,6 +813,7 @@ impl AgentLoop {
                     stream: request.stream,
                     stop: request.stop.clone(),
                     extended_thinking: request.extended_thinking.clone(),
+                    reasoning_effort: request.reasoning_effort,
                     cancel_token: Some(self.cancellation_token.clone()),
                 }
             };

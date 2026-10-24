@@ -99,7 +99,9 @@ impl AgentLoop {
     /// 现有 `drain_steering_queue` 在每个迭代开始处理 steering；本节补的是
     /// “agent 本来要结束，但最后一条用户补充消息是在收尾期间到达”的场景。
     /// 这里只取 `UserMessage` 来源，避免把系统通知/工具建议混入 follow-up 语义。
-    pub(super) async fn drain_follow_up_soft_interrupts(&self) -> Vec<crate::soft_interrupt::SoftInterrupt> {
+    pub(super) async fn drain_follow_up_soft_interrupts(
+        &self,
+    ) -> Vec<crate::soft_interrupt::SoftInterrupt> {
         let Some(sid) = self.session_id.as_deref() else {
             return Vec::new();
         };
@@ -110,9 +112,10 @@ impl AgentLoop {
             .cloned()
             .collect();
         if user_follow_ups.len() != interrupts.len() {
-            for it in interrupts.into_iter().filter(|i| {
-                i.source != crate::soft_interrupt::SoftInterruptSource::UserMessage
-            }) {
+            for it in interrupts
+                .into_iter()
+                .filter(|i| i.source != crate::soft_interrupt::SoftInterruptSource::UserMessage)
+            {
                 crate::soft_interrupt::queue_soft_interrupt(
                     sid,
                     it.content,
@@ -923,9 +926,7 @@ impl AgentLoop {
                             .as_ref()
                             .map(|tcs| {
                                 !tcs.is_empty()
-                                    && tcs
-                                        .iter()
-                                        .all(|tc| is_wait_polling_tool(&tc.function.name))
+                                    && tcs.iter().all(|tc| is_wait_polling_tool(&tc.function.name))
                             })
                             .unwrap_or(false);
                         let is_pathological;
@@ -1419,9 +1420,7 @@ impl AgentLoop {
                     // §9-4：Agent 即将 stop 时，若仍有用户补充消息在 soft_interrupt 队列，
                     // 对标 Pi `agent-loop.ts` 外层循环在 stop 前消费 `getFollowUpMessages`。
                     // 若命中则注入本轮上下文并继续主循环，而不是把新消息留到下一次 run。
-                    let follow_ups = self
-                        .drain_follow_up_soft_interrupts()
-                        .await;
+                    let follow_ups = self.drain_follow_up_soft_interrupts().await;
                     if !follow_ups.is_empty() {
                         info!(
                             "FollowUp: agent 停止前到达 {} 条用户补充消息，继续处理而非结束本轮",

@@ -305,10 +305,13 @@ impl AgentLoop {
             }
 
             // 设置最大输出 Token
-            request = request.with_max_tokens(self.provider.max_output_tokens());
+            request = request.with_max_tokens(self.effective_max_output_tokens());
 
             // 编码任务使用低 temperature，确保确定性输出
             request = request.with_temperature(0.2);
+            if let Some(effort) = self.effective_reasoning_effort() {
+                request = request.with_reasoning_effort(effort);
+            }
 
             // 尝试路由流式推理（带取消 + 超时包装）
             //
@@ -515,9 +518,13 @@ impl AgentLoop {
                     };
                     // v1.0.444：把推理模型的思考随助手消息一起持久化，
                     // 修复「space-bunny 等推理模型在仅工具调用轮次思考被整体丢失」的问题。
-                    if let Some(reasoning) = self.last_inference_reasoning.take() {
+                    // v1.0.505：Anthropic thinking 块签名同时落盘，下一轮原样回放。
+                    let reasoning = self.last_inference_reasoning.take();
+                    let reasoning_signature = self.last_inference_reasoning_signature.take();
+                    if let Some(reasoning) = reasoning {
                         if !reasoning.trim().is_empty() {
                             assistant_msg.reasoning_content = Some(reasoning);
+                            assistant_msg.thinking_signature = reasoning_signature;
                         }
                     }
                     self.messages.push(assistant_msg);
@@ -642,10 +649,13 @@ impl AgentLoop {
         }
 
         // 设置最大输出 Token
-        request = request.with_max_tokens(self.provider.max_output_tokens());
+        request = request.with_max_tokens(self.effective_max_output_tokens());
 
         // 编码任务使用低 temperature，确保确定性输出
         request = request.with_temperature(0.2);
+        if let Some(effort) = self.effective_reasoning_effort() {
+            request = request.with_reasoning_effort(effort);
+        }
 
         // 如果启用了扩展思考且提供商支持，附加思考配置
         if self.extended_thinking.enabled && self.provider.supports_extended_thinking() {

@@ -79,16 +79,20 @@ pub struct TrustRecord {
 }
 
 /// 工作区信任策略
+///
+/// 默认策略是「不自动信任任何工作区」：首次打开一律为 `Unconfirmed`，
+/// 必须由用户显式确认。`trust_*` 三个开关只是给自动化环境（CI、受控容器）
+/// 提供的显式放行口，默认值为 `false`。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrustPolicy {
     /// 是否默认信任用户主目录下的工作区
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub trust_home_workspaces: bool,
     /// 是否默认信任 Git 仓库
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub trust_git_repos: bool,
     /// 是否自动信任已有配置文件的工作区
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub trust_configured_workspaces: bool,
     /// 不受信任时禁止的操作列表
     #[serde(default)]
@@ -111,9 +115,11 @@ fn default_true() -> bool {
 impl Default for TrustPolicy {
     fn default() -> Self {
         Self {
-            trust_home_workspaces: true,
-            trust_git_repos: true,
-            trust_configured_workspaces: true,
+            // 安全默认值：git 仓库/家目录/带配置目录都不是信任凭据，
+            // 恶意仓库同样可以是 git 仓库。必须由用户显式信任。
+            trust_home_workspaces: false,
+            trust_git_repos: false,
+            trust_configured_workspaces: false,
             untrusted_denied_actions: vec![
                 "execute_command".to_string(),
                 "run_script".to_string(),
@@ -505,6 +511,91 @@ pub fn global_trust_manager() -> Option<&'static WorkspaceTrustManager> {
     GLOBAL_TRUST_MANAGER.get()
 }
 
+/// 默认信任记录目录：`~/.sinocode`
+pub fn default_trust_storage_dir() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".sinocode"))
+}
+
+/// 幂等初始化全局信任管理器（默认位置）
+///
+/// 各入口（CLI/GUI/server）应在加载配置与项目资源之前调用。
+pub fn init_default_workspace_trust_manager() {
+    if let Some(dir) = default_trust_storage_dir() {
+        init_workspace_trust_manager(&dir);
+    }
+}
+
+/// 解析工作区根目录
+///
+/// 从给定路径向上查找 `.git` / `.sinocode` / `.claude` / `SINOCODE.md` /
+/// `CLAUDE.md` 中最先出现的标记目录；找不到时返回规范化后的原路径。
+/// 这样在子目录中启动 CLI 也能命中用户对整个仓库的信任决策。
+pub fn resolve_workspace_root(path: &Path) -> PathBuf {
+    let start = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    for ancestor in start.ancestors() {
+        if ancestor.join(".git").exists()
+            || ancestor.join(".sinocode").exists()
+            || ancestor.join(".claude").exists()
+            || ancestor.join("SINOCODE.md").exists()
+            || ancestor.join("CLAUDE.md").exists()
+        {
+            return ancestor.to_path_buf();
+        }
+    }
+    start
+}
+
+/// 环境变量显式放行：`SINOCODE_TRUST_WORKSPACE=1`（仅供 CI/受控自动化）
+fn env_trust_override() -> bool {
+    matches!(
+        std::env::var("SINOCODE_TRUST_WORKSPACE").as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes")
+    )
+}
+
+/// 工作区是否已信任
+///
+/// 未初始化信任管理器时返回 `false`——宁可少加载项目资源，也不默认信任。
+pub fn is_workspace_trusted(path: &Path) -> bool {
+    if env_trust_override() {
+        return true;
+    }
+    let root = resolve_workspace_root(path);
+    global_trust_manager()
+        .map(|m| m.get_trust_status(&root).is_trusted())
+        .unwrap_or(false)
+}
+
+/// 查询工作区信任状态（未初始化时视为 `Unconfirmed`）
+pub fn workspace_trust_status(path: &Path) -> TrustStatus {
+    let root = resolve_workspace_root(path);
+    global_trust_manager()
+        .map(|m| m.get_trust_status(&root))
+        .unwrap_or(TrustStatus::Unconfirmed)
+}
+
+/// 信任工作区；返回是否成功持久化
+pub fn trust_workspace(path: &Path, reason: Option<&str>) -> bool {
+    let root = resolve_workspace_root(path);
+    global_trust_manager()
+        .map(|m| {
+            m.trust_workspace(&root, reason);
+            true
+        })
+        .unwrap_or(false)
+}
+
+/// 撤销工作区信任；返回是否成功持久化
+pub fn untrust_workspace(path: &Path) -> bool {
+    let root = resolve_workspace_root(path);
+    global_trust_manager()
+        .map(|m| {
+            m.untrust_workspace(&root);
+            true
+        })
+        .unwrap_or(false)
+}
+
 // =============================================================================
 // 测试
 // =============================================================================
@@ -525,6 +616,45 @@ mod tests {
         let (_dir, manager) = create_manager();
         let status = manager.get_trust_status(Path::new("/tmp/test-workspace"));
         assert_eq!(status, TrustStatus::Unconfirmed);
+    }
+
+    #[test]
+    fn test_git_repo_not_auto_trusted() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+
+        let manager = WorkspaceTrustManager::new(dir.path());
+        assert_eq!(
+            manager.get_trust_status(dir.path()),
+            TrustStatus::Unconfirmed,
+            "git 仓库不是信任凭据，必须由用户显式确认"
+        );
+    }
+
+    #[test]
+    fn test_configured_workspace_not_auto_trusted() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".sinocode")).unwrap();
+
+        let manager = WorkspaceTrustManager::new(dir.path());
+        assert_eq!(
+            manager.get_trust_status(dir.path()),
+            TrustStatus::Unconfirmed,
+            "自带 .sinocode 目录不能自动获得信任"
+        );
+    }
+
+    #[test]
+    fn test_explicit_policy_can_opt_in_auto_trust() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+
+        let manager = WorkspaceTrustManager::new(dir.path());
+        manager.update_policy(TrustPolicy {
+            trust_git_repos: true,
+            ..Default::default()
+        });
+        assert_eq!(manager.get_trust_status(dir.path()), TrustStatus::Trusted);
     }
 
     #[test]

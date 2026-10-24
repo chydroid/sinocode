@@ -812,6 +812,7 @@ mod session_field_tests {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
+            thinking_signature: None,
             timestamp_secs: None,
         }
     }

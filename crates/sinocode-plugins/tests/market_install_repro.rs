@@ -8,10 +8,13 @@
 //!    导致 agent 类插件包（如 code-simplifier）装了也看不见。
 //!
 //! 注意：测试写入真实用户目录（~/.sinocode/skills、~/.sinocode/plugins），
-//! 每个用例用唯一名称并在结束时清理。
+//! 每个用例用唯一名称并在结束时走 `MarketplaceClient::uninstall` 清理
+//! （目录 + `plugins.lock.json` 记录一起删掉，不给真实锁文件留幽灵记录）。
 
 use sinocode_plugins::compat::PluginCompatLayer;
-use sinocode_plugins::marketplace::{MarketplaceClient, MarketplaceSkillEntry, MarketplaceSource};
+use sinocode_plugins::marketplace::{
+    InstalledEntry, MarketplaceClient, MarketplaceSkillEntry, MarketplaceSource,
+};
 use std::path::Path;
 use std::process::Command;
 
@@ -47,6 +50,14 @@ fn write_skill(dir: &Path, name: &str) {
         format!("---\nname: {name}\ndescription: skill {name}\n---\n\n# {name}\n"),
     )
     .unwrap();
+}
+
+/// 卸载测试装出来的条目：删目录的同时清掉安装记录
+async fn cleanup(client: &MarketplaceClient, entry: &InstalledEntry) {
+    client
+        .uninstall(&entry.name, "user", None)
+        .await
+        .expect("清理测试安装");
 }
 
 /// 用 compat 层加载（list_plugins 的数据源），返回已加载技能名集合
@@ -99,7 +110,7 @@ async fn market_install_valid_skill_is_visible() {
             .contains(&"reg-valid-skill".to_string()),
         "新装技能应出现在已安装列表数据源中"
     );
-    std::fs::remove_dir_all(&installed.path).ok();
+    cleanup(&client, &installed).await;
 }
 
 /// 路径 2（bug 现场）：集合仓库（多技能子目录）+ 条目名匹配 → 只安装对应子目录 → 可见
@@ -129,7 +140,7 @@ async fn market_install_collection_entry_resolves_named_subdir() {
         installed.path
     );
     assert!(loaded_skill_names().await.contains(&"reg-beta".to_string()));
-    std::fs::remove_dir_all(&installed.path).ok();
+    cleanup(&client, &installed).await;
 }
 
 /// 路径 3：集合仓库 + 条目名不匹配 + 全仓唯一技能 → 自动安装该技能 → 可见
@@ -154,7 +165,7 @@ async fn market_install_collection_single_skill_auto() {
     assert!(loaded_skill_names()
         .await
         .contains(&"reg-only-one".to_string()));
-    std::fs::remove_dir_all(&installed.path).ok();
+    cleanup(&client, &installed).await;
 }
 
 /// 路径 4（守卫）：多技能集合 + 条目名不匹配 → 明确报错，且不留下任何安装痕迹
@@ -247,7 +258,7 @@ async fn market_install_git_type_collection_entry() {
     assert!(loaded_skill_names()
         .await
         .contains(&"reg-git-beta".to_string()));
-    std::fs::remove_dir_all(&installed.path).ok();
+    cleanup(&client, &installed).await;
 }
 
 /// bug 2：插件包内 agents/*.md 必须进入已安装列表（code-simplifier 实测复现）
@@ -289,5 +300,5 @@ async fn plugin_package_markdown_agents_are_visible() {
         "agents/*.md 应进入 subagent 列表，当前: {:?}",
         names
     );
-    std::fs::remove_dir_all(&installed.path).ok();
+    cleanup(&client, &installed).await;
 }

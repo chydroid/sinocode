@@ -7,20 +7,22 @@
 #   pwsh scripts/publish.ps1 -SkipBuild          # 默认即跳过构建（复用 target-gnu-* 产物）
 #   pwsh scripts/publish.ps1 -Build              # 强制重新构建 CLI + GUI + NSIS（GNU 工具链）
 #   pwsh scripts/publish.ps1 -WhatIf             # 只读演练：打印计划，不改任何文件/不发布
-#   pwsh scripts/publish.ps1 -NoPrune            # 发布但不删除 Gitee 历史 release
+#   pwsh scripts/publish.ps1 -PruneHistory       # 发布并删除 Gitee 历史 release（默认保留全部历史）
+#   pwsh scripts/publish.ps1 -SkipChecks         # 跳过质量门（fmt/clippy/test），仅紧急发布使用
 #   pwsh scripts/publish.ps1 -LimitRateKB 400    # 附件限速上传（KB/s），治大文件被链路掐断
 #
 # 流程（对应用户要求的发布前动作）：
 #   1. 预检：仓库 / 分支 / 工作树 / 产物 / token / 版本
+#   1.5 质量门：改动文件 rustfmt 检查 + clippy + 测试，任一失败即中止（-SkipChecks 可跳过）
 #   2. 版本同步：Cargo.toml → tauri.conf.json / package.json / README（sync-version.ps1）
 #   3. CHANGELOG / README 已在编辑阶段写好，这里只校验版本一致性
 #   4. 清理临时分析文件（.sinocode 下的 dump/analysis 脚本，gitignore，不入库）
 #   5. 构建（可选）：GNU 工具链增量构建 CLI + GUI + NSIS；复用模式直接取现成产物
 #   5.5 仓库体积闸门：构建后测整仓体积，超过 -MaxRepoSizeGB（默认 50 GB）就调
 #      clean-build-cache.ps1 -Guard 逐级清构建缓存（只删缓存，不碰 release 产物）
-#   6. git add 全部改动源文件 → commit → tag → push（免交互 PAT）
+#   6. 精确暂存本次改动 → commit → tag → push（禁止 git add -A）
 #   7. Gitee Release：创建/更新 + 上传附件（幂等覆盖同名）
-#   8. **只保留最新一个 release**：删除其余全部历史 release（除非 -NoPrune）
+#   8. 历史 release：默认全部保留；仅 -PruneHistory 时删除其他 release
 #
 # 关键环境适配（本机无 MSVC / 无管理员权限）：
 #   - 所有构建走 stable-x86_64-pc-windows-gnu + WinLibs UCRT MinGW
@@ -31,7 +33,9 @@ param(
   [string]$Version = "",       # 留空 = 自动取 Cargo.toml 当前版本（唯一事实源），避免默认值写死导致版本回退
   [string]$Note = "",
   [switch]$Build,          # 默认不构建；加 -Build 才重新编译
-  [switch]$NoPrune,        # 不删除历史 release
+  [switch]$PruneHistory,   # 删除 Gitee 历史 release（默认保留全部历史）
+  [switch]$NoPrune,        # 兼容旧参数：等价于默认行为（保留历史）
+  [switch]$SkipChecks,     # 跳过质量门（fmt/clippy/test），仅紧急发布使用
   [int]$LimitRateKB = 0,   # 附件上传限速（KB/s），0 = 不限速（原全速路径）
   [double]$MaxRepoSizeGB = 50,  # 仓库体积上限（GB）；构建后超过即触发清理
   [switch]$WhatIf,
@@ -99,6 +103,19 @@ function Inv-Git {
   return ($out -join "`n")
 }
 
+# 返回工作树中所有改动/新增文件的路径（重命名取新路径）。
+# core.quotepath=false：否则中文路径会被 git 转义成 "\344\270\255" 形式，无法再传给 git add。
+function Get-ChangedPaths {
+  $lines = @(& git -c core.quotepath=false status --porcelain)
+  @($lines | ForEach-Object {
+      $line = $_.TrimEnd()
+      if ($line.Length -lt 4) { return }
+      $p = $line.Substring(3).Trim('"')
+      if ($p -match ' -> ') { $p = ($p -split ' -> ')[-1].Trim('"') }
+      $p
+    } | Sort-Object -Unique)
+}
+
 # ── 1. 预检 ──────────────────────────────────────────────────────────────
 Step "预检：仓库 / 分支 / 工作树 / 产物 / 版本"
 if (-not (Test-Path "Cargo.toml")) { Die "非仓库根目录：$repoRoot" }
@@ -109,6 +126,81 @@ if ($curBranch -ne $Branch) { Die "当前分支 $curBranch，应为 $Branch" }
 
 $behind = [int](Inv-Git rev-list --count "HEAD..origin/$Branch")
 if ($behind -gt 0) { Die "落后远端 $behind 个提交，先 git pull" }
+
+# ── 1.5 质量门：fmt（改动文件）/ clippy / 测试 ───────────────────────────────
+# 目的：把「本机全绿」作为发布前置条件，而不是发完再发现编译/测试红灯。
+# 注意：仓库存在历史格式噪音（cargo fmt --all --check 当前约 65 处），
+# 因此 fmt 只卡「本次改动行」是否合规（rustfmt 报告行号 ∩ git diff 新增行），
+# clippy 只要求无 error，存量 warning 不阻断（避免门槛永远红、被迫长期 -SkipChecks）。
+Step "质量门：fmt / clippy / test"
+if ($SkipChecks) {
+  Warn "已指定 -SkipChecks：跳过质量门（不建议用于正式发布）"
+} elseif ($WhatIf) {
+  Warn "WhatIf：将检查本次改动 .rs 文件的 rustfmt 格式"
+  Warn "WhatIf：将执行 cargo clippy --workspace --all-targets（出现 error 即中止）"
+  Warn "WhatIf：将执行 cargo test --workspace --lib --bins"
+} else {
+  # 1) rustfmt：只卡本次改动/新增的行
+  #    仓库存量格式噪音（cargo fmt --all --check 当前约 65 处，分布在未改动文件里）
+  #    不应阻断发布；这里把 rustfmt 报告的 diff 行号与 git diff 的新增行范围求交，
+  #    只有「本次新写的代码不符合 rustfmt」才失败。
+  function Get-ChangedLineRanges([string]$Path) {
+    $ranges = @()
+    $diff = & git -c core.quotepath=false diff HEAD -U0 --no-color -- $Path 2>$null
+    foreach ($line in $diff) {
+      if ($line -match '^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@') {
+        $start = [int]$Matches[1]
+        $count = if ($Matches[2]) { [int]$Matches[2] } else { 1 }
+        if ($count -gt 0) { $ranges += , @($start, ($start + $count - 1)) }
+      }
+    }
+    return , $ranges
+  }
+
+  $changedRs = @(Get-ChangedPaths | Where-Object { $_ -like '*.rs' })
+  if ($changedRs.Count -eq 0) {
+    Ok "无改动的 .rs 文件，跳过 rustfmt 检查"
+  } else {
+    $fmtIssues = @()
+    foreach ($f in $changedRs) {
+      $out = & rustfmt --edition 2021 --check $f 2>&1
+      if ($LASTEXITCODE -eq 0) { continue }
+
+      # 未跟踪的新文件：整份都必须合规
+      $tracked = $true
+      & git ls-files --error-unmatch -- $f *> $null
+      if ($LASTEXITCODE -ne 0) { $tracked = $false }
+      if (-not $tracked) { $fmtIssues += $f; continue }
+
+      $ranges = Get-ChangedLineRanges $f
+      $hit = $false
+      foreach ($line in $out) {
+        if ($line -match '^Diff in .*?:(\d+):') {
+          $ln = [int]$Matches[1]
+          foreach ($r in $ranges) {
+            if ($ln -ge $r[0] -and $ln -le $r[1]) { $hit = $true; break }
+          }
+        }
+        if ($hit) { break }
+      }
+      if ($hit) { $fmtIssues += $f }
+    }
+    if ($fmtIssues.Count -gt 0) {
+      Die "本次改动的代码未通过 rustfmt：$($fmtIssues -join ', ')`n运行 rustfmt --edition 2021 <文件> 修复后重试（不要提交未格式化的新代码）"
+    }
+    Ok "rustfmt 通过（$($changedRs.Count) 个改动文件；存量噪音不阻断）"
+  }
+
+  # 2) clippy：error 必须为零（warning 仅记录）
+  & cargo clippy --workspace --all-targets
+  if ($LASTEXITCODE -ne 0) { Die "clippy 失败（存在 error），禁止发布" }
+  Ok "clippy 通过（存量 warning 不阻断）"
+
+  # 3) 测试：单元 + 二进制目标
+  & cargo test --workspace --lib --bins
+  if ($LASTEXITCODE -ne 0) { Die "测试失败，禁止发布" }
+  Ok "测试通过"
+}
 
 # ── 2/3. 版本同步（坑 A：Cargo.toml 唯一事实源，自动 bump + sync + package-lock） ──
 # Cargo.toml [workspace.package].version 是唯一事实源：
@@ -164,7 +256,7 @@ if ($WhatIf) {
 }
 
 # 改动文件清单（这些就是本次要提交的源文件；版本 bump 之后的清单才是准的）
-$changed = @(git status --porcelain | ForEach-Object { ($_ -replace '^...', '').Trim('"') })
+$changed = @(Get-ChangedPaths)
 if (-not $changed) { Warn "工作树干净，无新改动（可能已提交过）" }
 else { Write-Host "待提交改动：$($changed -join ', ')" }
 
@@ -269,13 +361,24 @@ if ($tagExists) {
   Warn "本地 tag $tag 已存在且指向 HEAD，跳过重复创建（幂等续跑）"
 }
 if ($WhatIf) {
-  Warn "WhatIf：将执行 git add -A"
+  Warn "WhatIf：将精确暂存本次改动（禁止 git add -A）"
   $msg = "release v$Version"; if ($Note) { $msg += " — $Note" }
   Warn "WhatIf：将执行 git commit -m `"$msg`"（当前待提交 $($changed.Count) 项）"
   if (-not $tagExists) { Warn "WhatIf：将执行 git tag $tag" }
   Warn "WhatIf：将执行 git push origin $Branch 与 git push origin $tag"
 } else {
-  Inv-Git add -A
+  # 精确暂存：只提交发布涉及的文件，避免把其他人的未提交改动/临时文件带进 release。
+  $stagePaths = @(Get-ChangedPaths)
+
+  # 敏感文件闸门：宁可中止，也不要把密钥类文件提交进仓库
+  $sensitive = @($stagePaths | Where-Object {
+      ($_ -split '/')[-1] -match '^(\.env.*|id_rsa|id_ed25519|.*\.(pem|key|pfx|p12))$'
+    })
+  if ($sensitive.Count -gt 0) {
+    Die "待提交文件中疑似含密钥/凭据，已中止：$($sensitive -join ', ')`n请移出仓库或加入 .gitignore 后重试"
+  }
+
+  if ($stagePaths.Count -gt 0) { Inv-Git add -- @stagePaths }
   $staged = @(& git diff --cached --name-only)
   if ($staged.Count -gt 0) {
     $msg = "release v$Version"; if ($Note) { $msg += " — $Note" }
@@ -524,9 +627,13 @@ public sealed class ThrottledStream : Stream {
   $releaseUrl = $verify.html_url
 }
 
-# ── 8. 删除历史 release（只保留最新一个，除非 -NoPrune） ────────────────────
-if ($NoPrune) {
-  Warn "已指定 -NoPrune：跳过历史 release 清理"
+# ── 8. 历史 release 清理（默认保留；仅 -PruneHistory 才删除） ────────────────
+if ($PruneHistory -and $NoPrune) {
+  Die "参数冲突：-PruneHistory（删除历史）与 -NoPrune（保留历史）不能同时使用"
+}
+if (-not $PruneHistory) {
+  Ok "默认保留 Gitee 历史 release（如需只保留最新，显式指定 -PruneHistory）"
+  if ($NoPrune) { Warn "-NoPrune 已等价于默认行为，可省略" }
 } else {
   Step "清理历史 release（保留 $tag）"
   if (-not $WhatIf -and -not $token) { Warn "无 token，无法列出远端 release，跳过清理" }
@@ -587,14 +694,15 @@ if ($WhatIf) {
 #        - Cargo.toml bump + sync-version + package-lock 同步
 #        - 版本变更时 GNU 增量重编 CLI + 重跑 NSIS bundle（嵌入新版本）
 #        - 生成 CLI zip（sinocode.exe + bin\rg.exe）
-#        - git add/commit/tag/push
+#        - 精确暂存本次改动（禁止 git add -A；疑似密钥文件直接中止）
 #        - Gitee Release 双附件幂等上传
-#        - 清理全部历史 release（只留最新））
+#        - 默认保留全部历史 release；-PruneHistory 才只留最新）
 #
 #   常用参数：
-#     -Version 1.0.465    指定目标版本（默认 1.0.464）
+#     -Version 1.0.465    指定目标版本（默认取 Cargo.toml 当前版本）
 #     -Build             强制全量重编 CLI + GUI + NSIS（即使版本未变）
-#     -NoPrune           发布但保留 Gitee 历史 release
+#     -PruneHistory      发布后删除 Gitee 历史 release（默认保留）
+#     -SkipChecks        跳过 fmt/clippy/test 质量门（仅紧急发布）
 #     -MaxRepoSizeGB 50  仓库体积上限；构建后超过则自动逐级清理 target*/ 缓存
 #     -Note "说明"       附到 commit 与 release 正文末尾
 #     -WhatIf            干跑演练

@@ -285,6 +285,13 @@ pub struct ThinkingBlock {
     /// Token 数
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_count: Option<u32>,
+    /// Anthropic thinking 块签名。
+    ///
+    /// 扩展思考 + 工具调用时，后续请求必须把上一轮 thinking 块**原样**
+    /// （含 signature）回放给 API，否则 Anthropic 返回 400。OpenAI 系
+    /// 协议没有该概念，保持 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 // =============================================================================
@@ -330,6 +337,14 @@ pub struct ChatMessage {
     #[serde(default, alias = "reasoning")]
     pub reasoning_content: Option<String>,
 
+    /// Anthropic thinking 块签名（仅 assistant 角色，随 `reasoning_content` 一起持久化）。
+    ///
+    /// **不进入 OpenAI 兼容请求**：OpenAI 路径经 `openai_one_message` 手工构造，
+    /// 不输出此字段。Anthropic 路径在 `convert_messages` 中与 reasoning_content
+    /// 合成 thinking 块回放，保证多轮工具调用通过签名校验。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_signature: Option<String>,
+
     /// 消息创建时间戳（Unix 秒）。
     ///
     /// **不参与 API 请求序列化**：OpenAI 兼容请求统一经
@@ -367,8 +382,9 @@ impl Serialize for ChatMessage {
         let should_null_content =
             self.role == "assistant" && has_tool_calls && self.content.is_empty();
 
-        // R30：字段数从 6 增至 7（加 timestamp_secs）；保持为 None 时不输出
-        let mut state = serializer.serialize_struct("ChatMessage", 7)?;
+        // R30：字段数从 6 增至 7（加 timestamp_secs）；v1.0.505 增至 8（thinking_signature）；
+        // 保持为 None 时都不输出
+        let mut state = serializer.serialize_struct("ChatMessage", 8)?;
         state.serialize_field("role", &self.role)?;
 
         if should_null_content {
@@ -389,6 +405,9 @@ impl Serialize for ChatMessage {
         if self.reasoning_content.is_some() {
             state.serialize_field("reasoning_content", &self.reasoning_content)?;
         }
+        if self.thinking_signature.is_some() {
+            state.serialize_field("thinking_signature", &self.thinking_signature)?;
+        }
         if self.timestamp_secs.is_some() {
             state.serialize_field("timestamp_secs", &self.timestamp_secs)?;
         }
@@ -406,6 +425,7 @@ impl Default for ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
+            thinking_signature: None,
             // Default 是空模板而非真实消息，不写创建时间；真实消息请用各构造器
             // （它们会写入 now_timestamp_secs）。该字段从不进入 API 请求 JSON。
             timestamp_secs: None,
@@ -423,6 +443,7 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
+            thinking_signature: None,
             timestamp_secs: now_timestamp_secs(),
         }
     }
@@ -436,6 +457,7 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
+            thinking_signature: None,
             timestamp_secs: now_timestamp_secs(),
         }
     }
@@ -449,6 +471,7 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
+            thinking_signature: None,
             timestamp_secs: now_timestamp_secs(),
         }
     }
@@ -462,6 +485,7 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
+            thinking_signature: None,
             timestamp_secs: now_timestamp_secs(),
         }
     }
@@ -475,6 +499,7 @@ impl ChatMessage {
             tool_call_id: Some(tool_call_id.into()),
             name: None,
             reasoning_content: None,
+            thinking_signature: None,
             timestamp_secs: now_timestamp_secs(),
         }
     }
@@ -506,6 +531,7 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
+            thinking_signature: None,
             timestamp_secs: now_timestamp_secs(),
         }
     }
@@ -567,6 +593,14 @@ pub struct ChatRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extended_thinking: Option<ExtendedThinkingConfig>,
 
+    /// 推理强度（OpenAI Responses / Chat Completions 的 `reasoning_effort`）。
+    ///
+    /// 仅在「模型经 `model_catalog::supports_reasoning` 确认支持」且调用方
+    /// 显式设置时才有值；provider 把它原样写进请求体。Anthropic 不使用该
+    /// 字段（走 `extended_thinking` 的 budget_tokens）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<crate::reasoning_effort::ReasoningEffort>,
+
     /// 取消令牌（用于打断重试退避/等待网络恢复）。仅在内存传递，不参与序列化。
     #[serde(skip)]
     pub cancel_token: Option<tokio_util::sync::CancellationToken>,
@@ -617,6 +651,7 @@ impl ChatRequest {
             stream: None,
             stop: None,
             extended_thinking: None,
+            reasoning_effort: None,
             cancel_token: None,
         }
     }
@@ -654,6 +689,15 @@ impl ChatRequest {
     /// 设置扩展思考配置
     pub fn with_extended_thinking(mut self, config: ExtendedThinkingConfig) -> Self {
         self.extended_thinking = Some(config);
+        self
+    }
+
+    /// 设置推理强度（调用方需先确认模型支持，见 `model_catalog::supports_reasoning`）
+    pub fn with_reasoning_effort(
+        mut self,
+        effort: crate::reasoning_effort::ReasoningEffort,
+    ) -> Self {
+        self.reasoning_effort = Some(effort);
         self
     }
 
@@ -861,6 +905,13 @@ pub struct ChatStreamChunk {
     /// 使用量（流式响应的最后一个 chunk 可能包含）
     #[serde(default)]
     pub usage: Option<Usage>,
+
+    /// Anthropic thinking 块的签名增量（`signature_delta` 事件）。
+    ///
+    /// 与 `choices[].delta.thinking` 分开承载：签名在思考文本结束后才到达，
+    /// 且必须随助手消息持久化、在下一轮原样回放（见 `ChatMessage.thinking_signature`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_signature: Option<String>,
 }
 
 /// 流式响应选项
@@ -1238,10 +1289,12 @@ mod tests {
         let block = ThinkingBlock {
             thinking: "让我思考一下这个问题...".to_string(),
             token_count: Some(50),
+            signature: Some("sig-abc".to_string()),
         };
         let json = serde_json::to_string(&block).unwrap();
         assert!(json.contains("thinking"));
         assert!(json.contains("token_count"));
+        assert!(json.contains("sig-abc"));
     }
 
     #[test]
@@ -1520,5 +1573,36 @@ mod tests {
         };
         assert_eq!(no_cache.billable_input_tokens(ProviderType::Anthropic), 500);
         assert_eq!(no_cache.billable_input_tokens(ProviderType::OpenAI), 500);
+    }
+
+    #[test]
+    fn test_chat_request_with_reasoning_effort() {
+        use crate::reasoning_effort::ReasoningEffort;
+
+        let request = ChatRequest::new("o3", vec![]).with_reasoning_effort(ReasoningEffort::High);
+        assert_eq!(request.reasoning_effort, Some(ReasoningEffort::High));
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["reasoning_effort"], "high");
+
+        // 未设置时不输出该字段（保持旧请求字节，不影响前缀缓存）
+        let plain = ChatRequest::new("o3", vec![]);
+        assert!(serde_json::to_value(&plain)
+            .unwrap()
+            .get("reasoning_effort")
+            .is_none());
+    }
+
+    #[test]
+    fn test_chat_message_thinking_signature_roundtrip() {
+        let mut msg = ChatMessage::assistant("回答");
+        msg.reasoning_content = Some("思考".to_string());
+        msg.thinking_signature = Some("sig-123".to_string());
+
+        let json = serde_json::to_value(&msg).unwrap();
+        assert_eq!(json["thinking_signature"], "sig-123");
+
+        let back: ChatMessage = serde_json::from_value(json).unwrap();
+        assert_eq!(back.thinking_signature.as_deref(), Some("sig-123"));
+        assert_eq!(back.reasoning_content.as_deref(), Some("思考"));
     }
 }

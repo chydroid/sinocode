@@ -1317,9 +1317,8 @@ impl ToolTokenStat {
 
 /// 根据模型名称和 Token 数估算费用（美元）
 ///
-/// 价格基于常见模型的公开定价，仅为粗略估算。
 /// v1.0.392：生产路径统一走 [`estimate_cost_with_cache`]（按 provider 协议计价），
-/// 本无缓存包装仅保留给定价表单元测试。
+/// 本无缓存包装仅保留给模型目录的单元测试。
 #[cfg(test)]
 pub(crate) fn estimate_cost(model: &str, input_tokens: u32, output_tokens: u32) -> Option<f64> {
     estimate_cost_with_cache(
@@ -1332,54 +1331,13 @@ pub(crate) fn estimate_cost(model: &str, input_tokens: u32, output_tokens: u32) 
     )
 }
 
-/// 模型价格表条目（input_price / output_price 单位：美元/1K tokens）
+/// 模型价格表已收敛到 `sinocode_models::model_catalog`（静态目录）与
+/// `sinocode_models::pricing`（models.dev 动态缓存），本文件不再维护副本。
 ///
-/// R10-DEEP-014: 将价格表提取为常量数组，按"具体度"降序排列，
-/// 避免原 match 臂中 `gpt-4o` 必须在 `gpt-4` 之前的顺序敏感问题。
-///
-/// 注：价格基于厂商公开定价（2024-2025），仅为粗略估算。
-const PRICING_TABLE: &[(&str, f64, f64)] = &[
-    ("claude-4-opus", 0.015, 0.075),
-    ("claude-4-sonnet", 0.003, 0.015),
-    ("claude-3-7-sonnet", 0.003, 0.015),
-    ("claude-3-5-sonnet", 0.003, 0.015),
-    ("claude-3-5-haiku", 0.0008, 0.004),
-    ("claude-3-opus", 0.015, 0.075),
-    ("claude-3-haiku", 0.00025, 0.00125),
-    ("gpt-4o-mini", 0.00015, 0.0006),
-    ("gpt-4o", 0.0025, 0.01),
-    ("gpt-4-turbo", 0.01, 0.03),
-    ("gpt-4", 0.03, 0.06),
-    ("gpt-3.5", 0.0005, 0.0015),
-    ("o1-mini", 0.003, 0.012),
-    ("o1", 0.015, 0.06),
-    ("gemini-2", 0.00125, 0.005),
-    ("gemini-1.5-pro", 0.00125, 0.005),
-    ("gemini-1.5-flash", 0.000075, 0.0003),
-    ("deepseek-v4-flash", 0.000139, 0.000278),
-    ("deepseek-v4-pro", 0.000417, 0.000833),
-    ("qwen-max", 0.0024, 0.0096),
-    ("qwen-plus", 0.0004, 0.0012),
-    ("qwen-turbo", 0.00005, 0.0002),
-    ("glm-4", 0.0007, 0.0007),
-    ("glm-3", 0.0003, 0.0003),
-];
-
-/// 在价格表中查找模型价格（first-match，数组顺序即优先级）
-fn lookup_price(model_lower: &str) -> Option<(f64, f64)> {
-    for (pattern, in_p, out_p) in PRICING_TABLE {
-        if model_lower.contains(pattern) {
-            return Some((*in_p, *out_p));
-        }
-    }
-    None
-}
-
 /// 根据模型名称和 Token 数估算费用（美元），支持 cache token
 ///
-/// R10-DEEP-014: 改进点
-/// 1. 支持 cache_read_input_tokens（按 input 价格 10% 计费）
-/// 2. 支持 cache_creation_input_tokens（按 input 价格 125% 计费）
+/// 1. 支持 cache_read_input_tokens（Anthropic 协议按 input 价格 10% 计费）
+/// 2. 支持 cache_creation_input_tokens（Anthropic 协议按 input 价格 125% 计费）
 /// 3. 未知模型时 warn 日志记录，避免静默丢弃导致 cost_cap 配额检查失效
 ///
 /// v1.0.392：按 provider 协议区分缓存口径，修复 OpenAI/DeepSeek 协议下缓存命中
@@ -1398,33 +1356,35 @@ pub(crate) fn estimate_cost_with_cache(
 ) -> Option<f64> {
     use sinocode_models::provider::ProviderType;
     let model_lower = model.to_lowercase();
-    let (input_price, output_price) = match lookup_price(&model_lower) {
-        Some(p) => p,
-        None => {
-            static WARNED: std::sync::OnceLock<
-                std::sync::Mutex<std::collections::HashSet<String>>,
-            > = std::sync::OnceLock::new();
-            let warned =
-                WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-            if let Ok(mut set) = warned.lock() {
-                if !set.contains(&model_lower) {
-                    warn!(
-                        "未登记模型 {} 的价格表条目，费用估算返回 None（cost_cap 配额检查将对该模型失效）。",
-                        model
-                    );
-                    set.insert(model_lower.clone());
-                }
+    let Some(cost) = sinocode_models::pricing::resolve_cost(&provider_type, &model_lower) else {
+        static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+            std::sync::OnceLock::new();
+        let warned = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        if let Ok(mut set) = warned.lock() {
+            if !set.contains(&model_lower) {
+                warn!(
+                    "模型 {} 在静态目录与 models.dev 缓存中均无价格，费用估算返回 None（cost_cap 配额检查将对该模型失效）。",
+                    model
+                );
+                set.insert(model_lower.clone());
             }
-            return None;
         }
+        return None;
     };
 
-    let input_cost = (input_tokens as f64 / 1000.0) * input_price;
-    let output_cost = (output_tokens as f64 / 1000.0) * output_price;
+    let input_cost = input_tokens as f64 / 1_000_000.0 * cost.input_usd_per_mtok;
+    let output_cost = output_tokens as f64 / 1_000_000.0 * cost.output_usd_per_mtok;
     let cache_cost = if provider_type == ProviderType::Anthropic {
-        // Anthropic：三块并列，缓存部分按折扣/加价单独计价
-        (cache_read_tokens as f64 / 1000.0) * input_price * 0.1
-            + (cache_creation_tokens as f64 / 1000.0) * input_price * 1.25
+        // Anthropic：三块并列，缓存部分按折扣/加价单独计价。
+        // 动态目录提供了显式缓存价时优先使用，否则按协议倍率推导。
+        let cache_read_price = cost
+            .cache_read_usd_per_mtok
+            .unwrap_or(cost.input_usd_per_mtok * 0.1);
+        let cache_write_price = cost
+            .cache_write_usd_per_mtok
+            .unwrap_or(cost.input_usd_per_mtok * 1.25);
+        cache_read_tokens as f64 / 1_000_000.0 * cache_read_price
+            + cache_creation_tokens as f64 / 1_000_000.0 * cache_write_price
     } else {
         // OpenAI/DeepSeek：缓存命中已含在 input_tokens 全价中，不重复加价
         0.0
@@ -3043,6 +3003,12 @@ pub struct AgentLoop {
     /// 在仅返回工具调用的轮次里，思考被整体丢失（只有工具调用、没有思考输出）」的问题。
     /// 当 delta 阶段与末尾 message 都没收到任何思考时为 None。
     last_inference_reasoning: Option<String>,
+
+    /// 本轮推理的 thinking 块签名（Anthropic）。
+    ///
+    /// 与 `last_inference_reasoning` 一同写入助手消息；下一轮请求启用扩展思考时
+    /// 随 thinking 块回放，否则 Anthropic 在多轮工具调用中会返回 400。
+    last_inference_reasoning_signature: Option<String>,
 
     /// 上一次用户输入（供路由器使用）
     last_user_input: Option<String>,

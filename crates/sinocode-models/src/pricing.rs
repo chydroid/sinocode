@@ -181,6 +181,17 @@ pub fn lookup(provider_type: &ProviderType, model: &str) -> Option<ModelCost> {
     None
 }
 
+/// 解析模型定价：静态目录优先，其次 models.dev 缓存。
+///
+/// 静态目录（[`crate::model_catalog`]）保证离线/首次启动也有价格，
+/// models.dev 缓存覆盖目录之外的长尾模型。所有成本计算都应走这里，
+/// 避免同一个模型在不同调用点使用不同价格。
+pub fn resolve_cost(provider_type: &ProviderType, model: &str) -> Option<ModelCost> {
+    crate::model_catalog::lookup(model)
+        .and_then(|meta| meta.pricing)
+        .or_else(|| lookup(provider_type, model))
+}
+
 /// 返回尽可能新鲜的缓存；缓存缺失/过期时调度后台刷新。
 fn ensure_cache_fresh() -> Option<Arc<PricingCache>> {
     let cache = load_cache();
@@ -339,7 +350,7 @@ pub fn estimate_cost(
     output_tokens: usize,
     cache_read_tokens: Option<usize>,
 ) -> Option<f64> {
-    let cost = lookup(provider_type, model)?;
+    let cost = resolve_cost(provider_type, model)?;
     let mut total = 0.0;
     total += input_tokens as f64 * cost.input_usd_per_mtok / 1_000_000.0;
     total += output_tokens as f64 * cost.output_usd_per_mtok / 1_000_000.0;
@@ -539,9 +550,10 @@ mod tests {
         let _guard = lock_test_cache();
         clear_memory_cache_for_tests();
 
+        // 用静态目录之外的模型，确保走 models.dev 缓存路径
         save_test_cache(&[(
             "anthropic",
-            "claude-sonnet-4",
+            "claude-sonnet-9-experimental",
             ModelCost {
                 input_usd_per_mtok: 3.0,
                 output_usd_per_mtok: 15.0,
@@ -554,7 +566,7 @@ mod tests {
         // = 3.0 + 7.5 + 0.6 = 11.1 USD
         let cost = estimate_cost(
             &ProviderType::Anthropic,
-            "claude-sonnet-4",
+            "claude-sonnet-9-experimental",
             1_000_000,
             500_000,
             Some(2_000_000),
@@ -565,7 +577,7 @@ mod tests {
         // 无 cache_read_tokens
         let cost_no_cache = estimate_cost(
             &ProviderType::Anthropic,
-            "claude-sonnet-4",
+            "claude-sonnet-9-experimental",
             1_000_000,
             500_000,
             None,
@@ -579,6 +591,39 @@ mod tests {
 
         // 未知 provider/model 返回 None
         assert!(estimate_cost(&ProviderType::Ollama, "llama3", 1000, 500, None).is_none());
+
+        clear_memory_cache_for_tests();
+    }
+
+    /// 静态目录优先于 models.dev 缓存：人工审核过的价格不应被缓存覆盖。
+    #[test]
+    fn estimate_cost_prefers_static_catalog() {
+        let _guard = lock_test_cache();
+        clear_memory_cache_for_tests();
+
+        save_test_cache(&[(
+            "anthropic",
+            "claude-sonnet-4",
+            ModelCost {
+                input_usd_per_mtok: 999.0,
+                output_usd_per_mtok: 999.0,
+                cache_read_usd_per_mtok: Some(999.0),
+                cache_write_usd_per_mtok: None,
+            },
+        )]);
+
+        let cost = estimate_cost(
+            &ProviderType::Anthropic,
+            "claude-sonnet-4",
+            1_000_000,
+            500_000,
+            None,
+        )
+        .expect("静态目录应提供定价");
+        assert!(
+            (cost - 10.5).abs() < 1e-6,
+            "应使用静态目录 3/15，实际 {cost}"
+        );
 
         clear_memory_cache_for_tests();
     }

@@ -9,10 +9,10 @@ name: CI
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main, master, develop]
     tags: ["v*"]
   pull_request:
-    branches: [main]
+    branches: [main, master]
   # 手动触发：用于跑 evals-live（真实模型冒烟，需仓库 secrets）
   workflow_dispatch:
 

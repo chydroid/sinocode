@@ -15,6 +15,9 @@
 // - 不同文件 → 互不阻塞，完整保留并发度。
 //
 // v1.0.419 由死代码接为活防线（调用点：`ToolExecutor::lock_affected_files`）。
+// v1.0.505 锁键由纯词法归一升级为 realpath 归一（`lock_key`）：符号链接的两条
+// 路径、Windows 大小写不同的拼写原先各拿一把锁，互斥被绕过；新建文件尚不存在
+// 时回退词法结果，与 Pi 的 `getMutationQueueKey` 同语义。
 // =============================================================================
 
 use std::collections::HashMap;
@@ -47,9 +50,9 @@ impl FileMutationQueue {
         }
     }
 
-    /// 规范化文件路径（lexical，避免 `./a` 与 `a` 被视为不同文件）
+    /// 规范化文件路径（realpath 优先，词法回退）——见 [`lock_key`]
     fn canonical_key(path: &Path) -> PathBuf {
-        normalize_path(path)
+        lock_key(path)
     }
 
     /// 取某文件的互斥守卫。返回守卫后即可安全读改写该文件。
@@ -118,6 +121,56 @@ pub fn normalize_path(path: &Path) -> PathBuf {
         }
     }
     out.into_iter().collect()
+}
+
+/// v1.0.505：锁键归一——realpath 优先，词法绝对路径兜底（对齐 Pi 的
+/// `getMutationQueueKey`，`file-mutation-queue.ts:16-26`）。
+///
+/// 【为什么词法键不够】它把「两种拼写的同一个文件」当成两个文件：
+/// - `docs/notes.md` 与 `links/notes.md`（symlink 指向同一目标）各拿一把锁，
+///   并发写交错 → 静默丢更新，正是本队列要防的那类事故；
+/// - Windows 路径大小写不敏感，`Readme.md` 与 `readme.md` 是同一文件，词法键
+///   却是两个。
+///
+/// 已存在的路径问文件系统（`canonicalize` 同时解析 symlink 并返回真实大小写）；
+/// 新建文件尚不存在，`canonicalize` 失败即回退词法结果——与 Pi 的 ENOENT 回退同义。
+///
+/// 键只用于互斥分桶，不参与任何实际文件操作，所以大小写折叠不会写坏文件。
+pub fn lock_key(path: &Path) -> PathBuf {
+    let lexical = normalize_path(path);
+    let resolved = match std::fs::canonicalize(&lexical) {
+        Ok(real) => real,
+        Err(_) => lexical,
+    };
+    fold_platform_key(&strip_verbatim_prefix(&resolved))
+}
+
+/// 剥离 Windows 扩展路径前缀：`\\?\C:\…` → `C:\…`；`\\?\UNC\srv\…` → `\\srv\…`。
+/// `canonicalize` 在 Windows 上总是返回 `\\?\` 形态，不剥掉就无法与词法键对齐。
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.as_os_str().to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{}", rest));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest.to_owned());
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Windows 大小写不敏感 → 折叠为小写；POSIX 区分大小写 → 原样。
+fn fold_platform_key(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(path.as_os_str().to_string_lossy().to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
 }
 
 // =============================================================================
@@ -331,5 +384,98 @@ mod tests {
             second.is_err(),
             "归一化后应是同一把锁，第二次获取理应超时（说明归一化失效）"
         );
+    }
+
+    // =================================================================
+    // v1.0.505：realpath 归一后的锁键
+    // =================================================================
+
+    #[test]
+    fn lock_key_is_idempotent_for_existing_and_missing_paths() {
+        let dir = std::env::temp_dir().join(format!("cn_fmq_idem_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("idem.txt");
+        std::fs::write(&file, "x").unwrap();
+
+        for p in [file.as_path(), dir.join("does_not_exist.txt").as_path()] {
+            let once = lock_key(p);
+            assert_eq!(once, lock_key(&once), "锁键必须幂等，否则去重形同虚设");
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn lock_key_falls_back_to_lexical_for_missing_file() {
+        // 新建文件尚不存在，canonicalize 失败时必须回退到词法路径而不是 panic，
+        // 且回退结果仍可作稳定键（幂等）。
+        let dir = std::env::temp_dir().join(format!("cn_fmq_missing_{}", std::process::id()));
+        let target = dir.join("a").join("./b.txt");
+        let key = lock_key(&target);
+        assert!(key.is_absolute(), "temp_dir 是绝对路径，回退键应保持绝对");
+        assert!(
+            key.ends_with(Path::new("a").join("b.txt")),
+            "词法回退应吃掉 `.` 段，实际 {key:?}"
+        );
+        assert_eq!(key, lock_key(&key), "锁键必须幂等");
+    }
+
+    /// 符号链接两种路径必须落到同一把锁——这是词法归一挡不住的真实丢更新场景。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lock_key_resolves_symlink_to_same_lock() {
+        let dir = std::env::temp_dir().join(format!("cn_fmq_symlink_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.txt");
+        let link = dir.join("link.txt");
+        std::fs::write(&real, "0").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert_eq!(
+            lock_key(&real),
+            lock_key(&link),
+            "symlink 与目标必须同键，否则两个并发写会绕过互斥"
+        );
+
+        // 持 link 的锁时，取 real 必须阻塞（同一把锁）
+        let q = FileMutationQueue::new();
+        let _g = q.lock(&link).await;
+        let second =
+            tokio::time::timeout(std::time::Duration::from_millis(150), q.lock(&real)).await;
+        assert!(second.is_err(), "symlink 与目标应是同一把锁");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Windows 大小写不敏感：`Readme.md` 与 `readme.md` 是同一文件，必须同键。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn lock_key_folds_case_on_windows() {
+        let dir = std::env::temp_dir().join(format!("cn_fmq_case_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Mixed_Case.txt");
+        std::fs::write(&file, "0").unwrap();
+
+        let lower = dir.join("mixed_case.txt");
+        assert_eq!(
+            lock_key(&file).as_os_str().to_string_lossy(),
+            lock_key(&lower).as_os_str().to_string_lossy(),
+            "Windows 上大小写不同的拼写必须同键"
+        );
+        assert!(
+            !lock_key(&file)
+                .as_os_str()
+                .to_string_lossy()
+                .starts_with(r"\\?\"),
+            "canonicalize 的扩展路径前缀必须剥掉，否则与词法键永不相等"
+        );
+
+        let q = FileMutationQueue::new();
+        let _g = q.lock(&file).await;
+        let second =
+            tokio::time::timeout(std::time::Duration::from_millis(150), q.lock(&lower)).await;
+        assert!(second.is_err(), "大小写不同的同一文件应是同一把锁");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -156,30 +156,17 @@ pub async fn chat(
                 .await
             };
             // 读锁已释放
-            // 内联 should_proceed 逻辑（与 PluginRuntime::should_proceed 保持一致）：
-            // 1. 任一 Hook 执行失败（proceed=false）则阻止
-            // 2. 任一 Hook 输出包含 "deny" 关键词则阻止
-            let should_proceed = hook_results.iter().all(|r| {
-                if !r.proceed {
-                    return false;
-                }
-                if let Some(ref output) = r.output {
-                    let trimmed = output.trim().to_lowercase();
-                    if trimmed == "deny"
-                        || trimmed
-                            .split_whitespace()
-                            .any(|word| word.starts_with("deny"))
-                    {
-                        return false;
-                    }
-                }
-                true
-            });
+            // 判定走 hooks 模块的同一入口：stdout 的 deny 文本与 JSON 载荷在解析阶段
+            // 已折算成 proceed，这里不再另立一套关键词规则。
+            let should_proceed = sinocode_plugins::hooks::results_should_proceed(&hook_results);
             if !should_proceed {
+                let reason = sinocode_plugins::hooks::results_denial_reason(&hook_results)
+                    .unwrap_or("插件 Hook 拒绝了此次对话");
+                tracing::info!("UserPromptSubmit Hook 拒绝本次对话: {}", reason);
                 // R11-DEEP-004: 不再吞噬 send 错误。
                 if let Err(e) = tx
                     .send(SseEvent::Error {
-                        message: "插件 Hook 拒绝了此次对话".to_string(),
+                        message: format!("插件 Hook 拒绝了此次对话: {}", reason),
                     })
                     .await
                 {
