@@ -15,6 +15,7 @@ use crate::extensions::{
     load_extensions_from_dir, render_dynamic_resources, DynamicResource, HostExtension,
 };
 use crate::hooks::{HookContext, HookEvent, HookManager, HookResult};
+use crate::resolution::ResolutionReport;
 use crate::skills::{Skill, SkillContent, SkillMetadata};
 use crate::subagents::SubagentConfig;
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,12 @@ pub struct PluginRuntime {
     extensions: Vec<HostExtension>,
     /// 工作区是否已信任；未信任时只加载全局资源
     trusted: bool,
+    /// 本次加载的资源同名冲突汇总（含宿主扩展）。
+    ///
+    /// 初始化/reload 时逐条 `warn!` 过一遍，同时留在这里给 `plugin list`
+    /// 等诊断入口展示——冲突只进日志的话，不翻日志的用户永远看不见
+    /// 「自己的配置为什么没生效」。
+    resolution_report: ResolutionReport,
 }
 
 /// Hook 执行结果（兼容旧接口）
@@ -127,7 +134,7 @@ impl PluginRuntime {
         } else {
             PluginCompatLayer::new_untrusted(project_root.clone())
         };
-        let plugin = compat.load_all().await?;
+        let (plugin, mut report) = compat.load_all_with_report().await?;
 
         // 创建 Hook 管理器并从插件加载 Hook
         let mut hook_manager = HookManager::new();
@@ -136,7 +143,11 @@ impl PluginRuntime {
             hook_manager.register(hook.clone());
         }
 
-        // 尝试从 settings.json 加载 Hook 配置（仅信任工作区）
+        // 尝试从 settings.json 加载 Hook 配置（仅信任工作区）。
+        // 加载顺序 = 优先级：hooks.json（解析层已按来源去重）先注册，
+        // .sinocode/settings.json 次之，.claude/settings.json 最后——与
+        // ResourceSource::rank 的项目内顺序一致；重复的 hook 由统一注册入口
+        // （HookManager::register 按身份键查重）拦下，不再双执行。
         if trusted {
             for dir_name in &[".sinocode", ".claude"] {
                 let settings_path = project_root.join(dir_name).join("settings.json");
@@ -154,10 +165,15 @@ impl PluginRuntime {
         }
 
         let extensions = if trusted {
-            load_extensions_from_dir(&project_root)
+            let (exts, conflicts) = load_extensions_from_dir(&project_root);
+            report.extend(conflicts);
+            exts
         } else {
             Vec::new()
         };
+        for line in report.lines(20) {
+            warn!("扩展资源同名冲突: {}", line);
+        }
 
         info!(
             "插件运行时初始化完成: {} 个 Skills, {} 个 Hooks, {} 个命令, {} 个 Subagents, {} 个扩展({} 工具/{} 资源)",
@@ -177,6 +193,7 @@ impl PluginRuntime {
             hook_manager: Arc::new(RwLock::new(hook_manager)),
             hook_results: Arc::new(RwLock::new(HashMap::new())),
             extensions,
+            resolution_report: report,
         })
     }
 
@@ -189,6 +206,7 @@ impl PluginRuntime {
             hook_manager: Arc::new(RwLock::new(HookManager::new())),
             hook_results: Arc::new(RwLock::new(HashMap::new())),
             extensions: Vec::new(),
+            resolution_report: ResolutionReport::default(),
         }
     }
 
@@ -199,7 +217,8 @@ impl PluginRuntime {
         } else {
             PluginCompatLayer::new_untrusted(self.project_root.clone())
         };
-        self.plugin = compat.load_all().await?;
+        let (plugin, mut report) = compat.load_all_with_report().await?;
+        self.plugin = plugin;
         self.hook_results.write().await.clear();
 
         // 重新加载 Hook 管理器
@@ -227,15 +246,28 @@ impl PluginRuntime {
 
         *self.hook_manager.write().await = hook_manager;
 
-        // 重新扫描宿主扩展（工具/资源的增删随热重载生效）
+        // 重新扫描宿主扩展（工具/资源的增删随热重载生效）；冲突并进同一份报告
         self.extensions = if self.trusted {
-            load_extensions_from_dir(&self.project_root)
+            let (exts, conflicts) = load_extensions_from_dir(&self.project_root);
+            report.extend(conflicts);
+            exts
         } else {
             Vec::new()
         };
+        self.resolution_report = report;
+        for line in self.resolution_report.lines(20) {
+            warn!("扩展资源同名冲突: {}", line);
+        }
 
         info!("插件运行时重新加载完成");
         Ok(())
+    }
+
+    /// 本次加载的资源同名冲突汇总（含宿主扩展）
+    ///
+    /// 供诊断入口（`plugin list` 等）展示；初始化/reload 时已逐条 warn 过。
+    pub fn resolution_report(&self) -> &ResolutionReport {
+        &self.resolution_report
     }
 
     /// 获取项目指令（SINOCODE.md / CLAUDE.md）
@@ -1320,6 +1352,7 @@ mod tests {
             hook_results: Arc::new(RwLock::new(HashMap::new())),
             extensions: Vec::new(),
             trusted: true,
+            resolution_report: ResolutionReport::default(),
         }
     }
 

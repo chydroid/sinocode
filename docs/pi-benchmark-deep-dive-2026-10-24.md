@@ -457,7 +457,13 @@ SinoCode 的 `merge` 对 rules/skills/hooks/commands 一律 `extend`、不去重
 5. **冲突不再静默**：被盖掉的项汇总成 `ResolutionReport`，`load_all` 逐条 `warn!`（默认上限 20 行，其余折叠成一条计数），形如「技能「demo」由 项目 .sinocode 生效，用户 .sinocode 的同名项被忽略」。
 6. 验证：`sinocode-plugins` 209 例全绿，含 6 个新的跨来源集成测试（盖戳正确性、项目盖全局并报出冲突、规则去重、同命令不同事件两者都存活、两包同名技能两侧都进诊断、互不重名时零冲突）；workspace lib+bins 全绿，fmt/clippy 无新增告警，体积棘轮通过。
 
-**尚未接线**：宿主扩展（`extensions.rs`）与 `settings.json` 里的 hooks（`runtime.rs`）不经过 `ClaudeCodePlugin`，仍各自为政——接它们需要先统一注册入口。`ResolutionReport` 目前只进日志，`plugin list`/GUI 面板还没展示它。配置深合并与来源标注（`ConfigSourceReport`）已在 §10.2/#13 单独落地。
+**尾注收口（v1.0.505 第二批，已完成）**：上面那句「尚未接线」的三件事都已接上——
+
+1. **`settings.json` hooks 接入统一注册入口**：`Hook::identity_key()`（`hooks/mod.rs:229`，`event|matcher|name`）成为判定「同一个 hook」的单一尺子，资源解析层（`compat.rs:143` 的 `hook_dedup_key` 改为委托它）与 `HookManager::register`（`hooks/mod.rs:659`）共用。register 由纯 push 改为按身份键查重、返回是否新注册；`load_from_settings` 的解析结果走同一个入口。修掉的双执行路径：hooks.json 与 settings.json 之间的同名 hook、`.sinocode` 与 `.claude` 两份 settings.json 之间的同名 hook——此前同一条命令会注册两次、**执行两遍**（副作用也是两遍）。加载顺序即优先级（hooks.json → `.sinocode/settings.json` → `.claude/settings.json`），与 `ResourceSource::rank` 的项目内顺序一致。
+2. **宿主扩展接入 `resolve_sourced`**：`load_extensions_from_dir`（`extensions.rs:348`）返回 `(Vec<HostExtension>, Vec<Conflict>)`——同名（同 id）扩展按解析层 rank 去重（项目 `.sinocode` > `.claude`），被盖掉的来源进报告。此前两份同名扩展都进列表，消费侧 `find` 永远只命中先扫到的 `.sinocode` 那份，`.claude` 的是静默死数据。`ResourceKind` 补 `Extension` 变体。
+3. **`ResolutionReport` 不再只进日志**：`PluginCompatLayer` 新增 `load_all_with_report`（`compat.rs:1246`），`PluginRuntime` 持有 `resolution_report`（含扩展冲突，reload 更新，`runtime.rs:269` 供读取）；`plugin list` 末尾输出「⚠ 同名资源冲突」段（`commands.rs:601`）——不翻日志的用户第一次能看见「自己的配置为什么没生效」。该路径只读文件解析、不注册不执行，不构成对信任门禁的绕过。
+
+验证：`sinocode-plugins` 230 例全绿（+3：register 身份键去重含事件/matcher 变体与 remove 后重注册、settings.json 重复条目不翻倍、同名扩展只留高优先级来源且进报告）。配置深合并与来源标注（`ConfigSourceReport`）已在 §10.2/#13 单独落地。
 
 ### 7.4 包管理：先补可复现性
 
@@ -923,7 +929,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 - 文件锁 realpath 归一（**已完成，待 v1.0.505 发布**，见 §5.3 实施状态）
 - 命令输出落盘 + 分页取回（**已完成，待 v1.0.505 发布**，见 §5.4 实施状态；附带修复 §5.4.1 的 Windows 非流式管道死锁）
 - `safe_compaction_cutoff` 双实现合并（**已完成，待 v1.0.505 发布**，见 §4.6 实施状态）
-- 扩展资源解析层（优先级 + 冲突诊断）（**已完成，待 v1.0.505 发布**，见 §7.3 实施状态；extensions 与 settings.json hooks 尚未接线）
+- 扩展资源解析层（优先级 + 冲突诊断）（**已完成，待 v1.0.505 发布**，见 §7.3 实施状态及尾注收口：extensions 与 settings.json hooks 已接线——统一注册入口去重 + 扩展按 id 过解析层 + `plugin list` 展示冲突）
 - Marketplace 可复现安装（ref/SHA/回滚）（**已完成，待 v1.0.505 发布**，见 §7.4 实施状态；依赖解析与 GUI 来源展示尚未接线）
 - Hook 结构化协议（**已完成，含 `PreToolUse` 的 `updatedInput` 端到端接线，待 v1.0.505 发布**，见 §7.7 实施状态；事件名与 Pi 的全量对齐、第二套 core 死引擎的废弃尚未做）
 - TUI 审批补全（**已完成，待 v1.0.505 发布**，见 §9.4 实施状态；工具卡片化已由 §9.12 完成，diff 卡片化与内联 diff 预览联动未做）
@@ -1043,6 +1049,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 | Sino Hook 文本判定 | `crates/sinocode-plugins/src/runtime.rs:279-302` |
 | Marketplace 安装 | `crates/sinocode-plugins/src/marketplace.rs:1076-1176` |
 | Skills 按需加载 | `crates/sinocode-plugins/src/runtime.rs:740-769` |
+| settings.json hooks 双执行 | **已修复**（§7.3 尾注收口）：`Hook::identity_key`（`hooks/mod.rs:229`）+ `register` 查重（`:659`）；同名扩展死数据**已修复**：`extensions.rs:348` 过 `resolve_sourced`；冲突报告**已可见**：`runtime.rs:269` + `plugin list`（`commands.rs:601`） |
 
 ### 13.6 模型
 

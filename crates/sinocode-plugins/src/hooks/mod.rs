@@ -219,6 +219,22 @@ pub struct AgentHookConfig {
 }
 
 impl Hook {
+    /// 身份键：`event|matcher|name`。
+    ///
+    /// 注册入口（`HookManager::register`）与资源解析层（`compat.rs`）判定
+    /// 「同一个 hook」的同一把尺子——hooks.json、settings.json、插件包
+    /// 三条来源共用，键不一致就会出现「解析层认为重复、注册层照单全收」
+    /// 的双执行。不能只用 name：嵌套格式里 name 直接取命令字符串，
+    /// 同一脚本挂两个事件、或同事件配两个 matcher，都是合法的不同 hook。
+    pub fn identity_key(&self) -> String {
+        format!(
+            "{:?}|{}|{}",
+            self.event,
+            self.matcher.as_deref().unwrap_or("*"),
+            self.name
+        )
+    }
+
     /// 解析当前 Hook 的有效模式
     ///
     /// 优先级：
@@ -499,7 +515,11 @@ impl HookManager {
                 if let Some(hooks) = hook_list.as_array() {
                     for hook_value in hooks {
                         match self.parse_single_hook(event.clone(), hook_value) {
-                            Ok(hook) => self.hooks.push(hook),
+                            Ok(hook) => {
+                                // 走统一注册入口：settings.json 与 hooks.json、
+                                // 两份 settings.json 之间的重复在这里被拦下
+                                self.register(hook);
+                            }
                             Err(e) => warn!("跳过无效 Hook: {}", e),
                         }
                     }
@@ -630,13 +650,27 @@ impl HookManager {
         })
     }
 
-    /// 注册 Hook
-    pub fn register(&mut self, hook: Hook) {
+    /// 注册 Hook——统一注册入口，按身份键（`Hook::identity_key`）查重。
+    ///
+    /// 返回 `true` 表示新注册；`false` 表示同键已存在、本次被忽略。
+    /// 在此之前本函数是纯 push：hooks.json（解析层已去重）与 settings.json
+    /// 之间、以及 `.sinocode`/`.claude` 两份 settings.json 之间，同一 hook
+    /// 会被注册两次并**双执行**——同一条命令跑两遍，副作用也是两遍。
+    pub fn register(&mut self, hook: Hook) -> bool {
+        let key = hook.identity_key();
+        if self.hooks.iter().any(|h| h.identity_key() == key) {
+            debug!(
+                "跳过重复 Hook 注册: {} (事件: {:?})——同身份键的 Hook 已注册",
+                hook.name, hook.event
+            );
+            return false;
+        }
         info!(
             "注册 Hook: {} (事件: {:?}, 类型: {:?})",
             hook.name, hook.event, hook.hook_type
         );
         self.hooks.push(hook);
+        true
     }
 
     /// 移除 Hook

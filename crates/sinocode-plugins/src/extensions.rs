@@ -21,6 +21,7 @@
 // 工具列表并可用 `execute_custom_tool` 执行（命令式），复用既有链路。
 // =============================================================================
 
+use crate::resolution::{resolve_sourced, Conflict, ResourceKind, ResourceSource, Sourced};
 use serde::{Deserialize, Serialize};
 use sinocode_tools::types::CustomToolConfig;
 use std::path::{Path, PathBuf};
@@ -339,8 +340,13 @@ fn segment_wildcard_match(rel: &str, glob: &str) -> bool {
 ///
 /// 扫描规则：`<dir_name>/extensions/<ext_id>/extension.json`。
 /// 加载后把 File/Glob 资源的相对 source 绝对化到对应扩展目录。
-pub fn load_extensions_from_dir(project_root: &Path) -> Vec<HostExtension> {
-    let mut out = Vec::new();
+///
+/// 同名（同 id）扩展通过资源解析层（`resolve_sourced`）去重：项目
+/// `.sinocode` 的 rank 高于 `.claude`，与规则/技能/Hook 的优先级同一张表；
+/// 被盖掉的来源汇总进返回的 `Vec<Conflict>`（此前是两份都进列表静默共存，
+/// 消费侧 `find` 永远只命中先扫到的那个，另一份是死数据）。
+pub fn load_extensions_from_dir(project_root: &Path) -> (Vec<HostExtension>, Vec<Conflict>) {
+    let mut sourced: Vec<Sourced<HostExtension>> = Vec::new();
     for dir_name in [".sinocode", ".claude"] {
         let base = project_root.join(dir_name).join("extensions");
         let Ok(entries) = std::fs::read_dir(&base) else {
@@ -372,7 +378,11 @@ pub fn load_extensions_from_dir(project_root: &Path) -> Vec<HostExtension> {
                         ext.tools.len(),
                         ext.resources.len()
                     );
-                    out.push(ext.into_extension());
+                    let source = ResourceSource::classify(&dir, project_root, None);
+                    sourced.push(Sourced {
+                        source,
+                        item: ext.into_extension(),
+                    });
                 }
                 Err(e) => {
                     tracing::warn!("跳过无效扩展 {}: {}", manifest_path.display(), e);
@@ -380,7 +390,7 @@ pub fn load_extensions_from_dir(project_root: &Path) -> Vec<HostExtension> {
             }
         }
     }
-    out
+    resolve_sourced(ResourceKind::Extension, sourced, |e| e.id.clone())
 }
 
 fn format_err(msg: &str, e: &dyn std::fmt::Display) -> String {
@@ -497,8 +507,9 @@ mod tests {
         .unwrap();
         std::fs::write(ext_dir.join("note.txt"), "note-body").unwrap();
 
-        let exts = load_extensions_from_dir(root.path());
+        let (exts, conflicts) = load_extensions_from_dir(root.path());
         assert_eq!(exts.len(), 1);
+        assert!(conflicts.is_empty(), "无同名扩展时不应有冲突");
         assert_eq!(exts[0].id, "e1");
         assert_eq!(exts[0].tools.len(), 1);
         assert_eq!(exts[0].tools[0].name, "e1_hello");
@@ -508,5 +519,49 @@ mod tests {
         // 渲染能读到 note.txt 内容
         let rendered = render_dynamic_resources(&exts[0].resources);
         assert!(rendered.contains("note-body"));
+    }
+
+    /// 同名（同 id）扩展只留高优先级来源，被盖掉的进冲突报告：
+    /// 此前两份都进列表，消费侧 `find` 永远只命中先扫到的 `.sinocode` 那份，
+    /// `.claude` 的同名扩展是静默死数据。
+    #[test]
+    fn same_id_extension_keeps_sinocode_and_reports_conflict() {
+        let root = tempfile::TempDir::new().unwrap();
+        let manifest = serde_json::json!({
+            "id": "dup",
+            "tools": [],
+            "resources": []
+        });
+        for dir_name in [".sinocode", ".claude"] {
+            let ext_dir = root.path().join(dir_name).join("extensions").join("dup");
+            std::fs::create_dir_all(&ext_dir).unwrap();
+            std::fs::write(
+                ext_dir.join("extension.json"),
+                serde_json::to_string_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let (exts, conflicts) = load_extensions_from_dir(root.path());
+        assert_eq!(exts.len(), 1, "同 id 只留一份");
+        assert_eq!(exts[0].id, "dup");
+        assert_eq!(conflicts.len(), 1, "被盖掉的来源要进报告");
+        assert!(
+            conflicts[0].line().contains("扩展"),
+            "实际: {}",
+            conflicts[0].line()
+        );
+
+        // 不同 id 各自保留；dup 的冲突不受影响
+        let other = root.path().join(".claude").join("extensions").join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            other.join("extension.json"),
+            serde_json::json!({ "id": "other", "tools": [], "resources": [] }).to_string(),
+        )
+        .unwrap();
+        let (exts, conflicts) = load_extensions_from_dir(root.path());
+        assert_eq!(exts.len(), 2, "不同 id 的扩展各自保留");
+        assert_eq!(conflicts.len(), 1, "dup 的冲突不变，other 不产生新冲突");
     }
 }

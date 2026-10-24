@@ -141,12 +141,9 @@ fn merge_scalars_from(acc: &mut ClaudeCodePlugin, other: &ClaudeCodePlugin) {
 /// 以及同一事件下同一脚本配两个不同 matcher。加上 event/matcher 后，只有
 /// 「同事件同匹配器同命令」才算重复，而那本来就是该合并的东西。
 fn hook_dedup_key(hook: &Hook) -> String {
-    format!(
-        "{:?}|{}|{}",
-        hook.event,
-        hook.matcher.as_deref().unwrap_or("*"),
-        hook.name
-    )
+    // 单一尺子：与 HookManager::register 的查重是同一个键（`Hook::identity_key`）。
+    // 两处各写一份就会出现「解析层认为重复、注册层照单全收」的双执行。
+    hook.identity_key()
 }
 
 /// Claude Code 设置文件
@@ -1236,11 +1233,18 @@ impl PluginCompatLayer {
     /// 顺序与旧的「先加载者优先」一致；被盖掉的项在这里逐条 `warn!` 报出来源，
     /// 不再静默消失。
     pub async fn load_all(&self) -> PluginResult<ClaudeCodePlugin> {
-        let (plugin, report) = self.load_all_resolved().await?;
-        for line in report.lines(CONFLICT_WARN_LIMIT) {
-            warn!("扩展资源同名冲突: {}", line);
-        }
-        Ok(plugin)
+        self.load_all_with_report().await.map(|(plugin, report)| {
+            for line in report.lines(CONFLICT_WARN_LIMIT) {
+                warn!("扩展资源同名冲突: {}", line);
+            }
+            plugin
+        })
+    }
+
+    /// [`load_all`] 的带报告版本：冲突汇总不再只进日志，
+    /// 供 `PluginRuntime` 持有、`plugin list` 展示。
+    pub async fn load_all_with_report(&self) -> PluginResult<(ClaudeCodePlugin, ResolutionReport)> {
+        self.load_all_resolved().await
     }
 
     async fn load_all_resolved(&self) -> PluginResult<(ClaudeCodePlugin, ResolutionReport)> {

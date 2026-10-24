@@ -589,6 +589,26 @@ pub(crate) async fn handle_plugin_list(project_root: &std::path::Path) -> anyhow
         println!("  （暂无已安装插件/技能）");
     }
 
+    // 同名冲突诊断：谁在生效、谁被盖掉（与初始化时的 warn 同一份
+    // ResolutionReport）。只读文件解析、不注册不执行，plugin list 本来
+    // 就在扫这些目录；宿主扩展的冲突一并列出。
+    let compat = sinocode_plugins::PluginCompatLayer::new(project_root.to_path_buf());
+    match compat.load_all_with_report().await {
+        Ok((_, mut report)) => {
+            let (_, ext_conflicts) = sinocode_plugins::load_extensions_from_dir(project_root);
+            report.extend(ext_conflicts);
+            if !report.is_empty() {
+                println!("⚠ 同名资源冲突（低优先级来源被忽略，改配置前先看这里）:");
+                for line in report.lines(20) {
+                    println!("  · {}", line);
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("  警告: 加载资源解析报告失败: {}", e);
+        }
+    }
+
     Ok(())
 }
 

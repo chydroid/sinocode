@@ -1467,3 +1467,71 @@ fn test_hook_passes_if_condition() {
             .with_tool_args(serde_json::json!({ "path": "git push notes.md" }))
     ));
 }
+
+// ── 统一注册入口：同身份键的 Hook 只注册一次 ──
+
+/// hooks.json（经解析层去重后）与 settings.json、两份 settings.json 之间，
+/// 同一 hook 由 `register` 拦下——此前是纯 push，同一条命令会双执行。
+#[test]
+fn register_dedups_by_identity_key() {
+    let mut manager = HookManager::new();
+
+    assert!(manager.register(ok_command_hook()), "首次注册应成功");
+    assert!(
+        !manager.register(ok_command_hook()),
+        "同 event+matcher+name 的重复注册必须被忽略——否则同一命令执行两遍"
+    );
+    assert_eq!(manager.list_hooks().len(), 1);
+
+    // 同一脚本挂另一个事件 = 另一个 hook，两份都留
+    let mut other_event = ok_command_hook();
+    other_event.event = HookEvent::Stop;
+    assert!(manager.register(other_event));
+    // 同事件同脚本换 matcher = 也是另一个 hook
+    let mut other_matcher = ok_command_hook();
+    other_matcher.matcher = Some("Bash".to_string());
+    assert!(manager.register(other_matcher));
+    assert_eq!(manager.list_hooks().len(), 3);
+
+    // remove 后同键可以重新注册（线性查重与 remove 天然同步）
+    manager.remove("test-cmd-hook");
+    assert!(
+        manager.register(ok_command_hook()),
+        "移除后同键应可重新注册"
+    );
+}
+
+/// settings.json 里的重复条目在加载阶段就被 register 拦下
+#[tokio::test]
+async fn load_from_settings_dedups_repeated_entries() {
+    let dir = std::env::temp_dir().join(format!("sino-hook-dedup-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = dir.join("settings.json");
+    std::fs::write(
+        &settings,
+        serde_json::json!({
+            "hooks": {
+                "PreToolUse": [
+                    { "type": "command", "command": "echo lint" },
+                    { "type": "command", "command": "echo lint" }
+                ]
+                // 同一条命令出现两次（复制粘贴配置的常见形态）
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut manager = HookManager::new();
+    manager.load_from_settings(&settings).await.unwrap();
+    let pre = manager.list_hooks().len();
+
+    // 再加载一遍同名文件（两份 settings.json 的等价场景）：不新增
+    manager.load_from_settings(&settings).await.unwrap();
+    let post = manager.list_hooks().len();
+
+    assert_eq!(pre, 1, "文件内重复条目应只注册一个，实际 {}", pre);
+    assert_eq!(post, 1, "重复加载同一配置不得翻倍，实际 {}", post);
+
+    std::fs::remove_dir_all(&dir).ok();
+}

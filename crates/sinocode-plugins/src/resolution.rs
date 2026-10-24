@@ -176,6 +176,7 @@ pub enum ResourceKind {
     Hook,
     Command,
     Subagent,
+    Extension,
 }
 
 impl ResourceKind {
@@ -186,6 +187,7 @@ impl ResourceKind {
             Self::Hook => "Hook",
             Self::Command => "命令",
             Self::Subagent => "子代理",
+            Self::Extension => "扩展",
         }
     }
 }

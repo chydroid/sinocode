@@ -437,7 +437,8 @@ impl AgentLoop {
     /// 渲染成 `[扩展动态资源] ... [/扩展动态资源]` 文本。无任何扩展或全部为空则
     /// 返回 None（调用方跳过注入）。
     pub(super) fn render_extension_dynamic_resources(root: &std::path::Path) -> Option<String> {
-        let extensions = load_extensions_from_dir(root);
+        // 返回值带冲突报告（同名 id 的扩展已被解析层去重）；这里只要扩展列表
+        let (extensions, _conflicts) = load_extensions_from_dir(root);
         if extensions.is_empty() {
             return None;
         }
