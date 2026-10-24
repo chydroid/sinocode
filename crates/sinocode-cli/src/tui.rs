@@ -102,6 +102,13 @@ enum AppEvent {
         /// （危险命令、沙箱外、受保护文件、deny 规则）allow 规则一律解不开——
         /// `check_permission` 在规则判定**之前**就跑这些检查，给了 `[s]` 就是假承诺。
         can_persist_allow: bool,
+        /// 「本次允许 / 本会话都允许」这次能不能真的解开拒绝
+        ///
+        /// 由 `ToolExecutor::grant_can_unblock` 回答（两档写的是同一类放行，
+        /// 判定共用一条）：拦下它的是授权短路**之前**的安全门时——危险命令、
+        /// 沙箱外、路径遍历、受保护文件——临时放行同样解不开（执行器仍会按
+        /// 原拒绝失败），`[y]`/`[a]` 就不该亮。
+        can_grant: bool,
         respond: tokio::sync::oneshot::Sender<TuiApproval>,
     },
 }
@@ -140,6 +147,8 @@ struct PendingApproval {
     reason: String,
     path_target: Option<String>,
     can_persist_allow: bool,
+    /// `[y]`/`[a]` 这次是否真能解开拒绝（执行器 `grant_can_unblock` 的结论）
+    can_grant: bool,
     respond: Option<tokio::sync::oneshot::Sender<TuiApproval>>,
 }
 
@@ -480,21 +489,29 @@ impl App {
     /// 未命中上述按键时吞掉事件（不落入编辑模式），避免用户在待审批时
     /// 误把字符打进输入框。Esc 是拒绝而非退出。
     ///
-    /// `p` 只在执行器给出了可放行路径时可按（`path_grant_target`）：路径白名单
-    /// 只豁免「受保护文件」这一类拒绝，按下它却仍被拒等于界面给了个假承诺。
-    ///
-    /// `s` 同理，只是门是 `check_permission` 而不是白名单——它跑在 allow 规则判定
-    /// **之前**，危险命令、沙箱外、受保护文件、deny 规则都解不开，此时只按一次
-    /// 的路由（`y`）才是诚实选项。
+    /// 四个放行档位的可用性**全部由执行器回答**，按键按不了就吞掉，不给
+    /// 「按了不生效」的假承诺：
+    /// - `p` 只在执行器给出了可放行路径时可按（`path_grant_target`）：路径白名单
+    ///   只豁免「受保护文件」这一类拒绝，按下它却仍被拒等于界面给了个假承诺。
+    /// - `s` 的门是 `allow_rule_can_unblock`：allow 规则跑在安全门**之后**，
+    ///   危险命令、沙箱外、受保护文件、deny 规则解不开；命令白名单门它也解不开。
+    /// - `y`/`a` 的门是 `grant_can_unblock`（两档共用，差别只在生命周期）：
+    ///   临时放行解不开授权短路**之前**的安全门。
     fn handle_approval_key(&mut self, key: KeyEvent) -> bool {
-        let (can_grant_path, can_persist_allow) = self
+        let (can_grant, can_grant_path, can_persist_allow) = self
             .pending_approval
             .as_ref()
-            .map(|pending| (pending.path_target.is_some(), pending.can_persist_allow))
-            .unwrap_or((false, false));
+            .map(|pending| {
+                (
+                    pending.can_grant,
+                    pending.path_target.is_some(),
+                    pending.can_persist_allow,
+                )
+            })
+            .unwrap_or((false, false, false));
         let decision = match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => Some(TuiApproval::Once),
-            KeyCode::Char('a') | KeyCode::Char('A') => Some(TuiApproval::Session),
+            KeyCode::Char('y') | KeyCode::Char('Y') if can_grant => Some(TuiApproval::Once),
+            KeyCode::Char('a') | KeyCode::Char('A') if can_grant => Some(TuiApproval::Session),
             KeyCode::Char('s') | KeyCode::Char('S') if can_persist_allow => {
                 Some(TuiApproval::Always)
             }
@@ -982,6 +999,7 @@ impl App {
                 reason,
                 path_target,
                 can_persist_allow,
+                can_grant,
                 respond,
             } => {
                 self.pending_approval = Some(PendingApproval {
@@ -990,6 +1008,7 @@ impl App {
                     reason,
                     path_target,
                     can_persist_allow,
+                    can_grant,
                     respond: Some(respond),
                 });
                 self.status = AppStatus::AwaitingApproval;
@@ -1146,9 +1165,13 @@ async fn run_agent_loop(
             };
             // 「始终允许」是不是真的能一劳永逸，同样交给执行器判定：拦下这次的若是
             // 安全门（危险命令、受保护文件、沙箱外、deny 规则），allow 规则解不开，
-            // 亮出 `[s]` 就是假承诺。
+            // 亮出 `[s]` 就是假承诺。命令白名单门（allowed_commands）allow 规则也
+            // 解不开，一并算在判定里。
             let can_persist_allow =
                 gate_reason.is_some() && executor.allow_rule_can_unblock(tool_name, &args);
+            // 「本次/本会话允许」能不能解开，由执行器的授权短路语义回答：
+            // 临时放行解不开短路之前的安全门时，`[y]`/`[a]` 同样不该亮。
+            let can_grant = gate_reason.is_some() && executor.grant_can_unblock(tool_name, &args);
 
             // 「本次允许」的临时授权：守卫在**本轮迭代结束**时 drop，
             // 不会把工具名长期留在执行器的放行集合里。
@@ -1165,6 +1188,7 @@ async fn run_agent_loop(
                         reason,
                         path_target: path_target.clone(),
                         can_persist_allow,
+                        can_grant,
                         respond: respond_tx,
                     })
                     .is_err()
@@ -1180,7 +1204,12 @@ async fn run_agent_loop(
                 let decision = respond_rx.await.unwrap_or(TuiApproval::Reject);
                 match decision {
                     TuiApproval::Once => {
-                        approval_grant = Some(executor.approve_once(tool_name));
+                        // 命令类工具连带临时放行确认过的那条命令：否则执行期的
+                        // 命令白名单门（allowed_commands 启用时）照样拦下本次调用，
+                        // 「本次允许」名不副实。守卫在本轮迭代结束时一并撤销。
+                        approval_grant = Some(
+                            executor.approve_once(tool_name, session_command(tool_name, &args)),
+                        );
                     }
                     TuiApproval::Session => {
                         executor.approve_for_session(tool_name, session_command(tool_name, &args));
@@ -1221,7 +1250,7 @@ async fn run_agent_loop(
                             }
                             // 工具级只放行本次调用（守卫随后 drop）：路径授权不等于
                             // 把该工具触及的所有路径一并放开，也不让工具名长期留在放行集合里。
-                            approval_grant = Some(executor.approve_once(tool_name));
+                            approval_grant = Some(executor.approve_once(tool_name, None));
                         }
                         // 没有可授权的路径时不做任何放行，执行器会按原拒绝返回错误。
                         // 正常走不到这里：界面只在有路径时才给出 `[p]`。
@@ -1666,8 +1695,10 @@ mod tests {
     }
 
     /// 推入一条审批请求，返回接收决策的一端
+    ///
+    /// 默认场景是「按权限规则需要确认」（`can_grant=true`）：y/a/n/Esc 都该有响应。
     fn push_approval(app: &mut App) -> tokio::sync::oneshot::Receiver<TuiApproval> {
-        push_approval_with(app, None, false)
+        push_approval_with(app, None, false, true)
     }
 
     /// 同上，但带上执行器认定的「可放行路径」
@@ -1677,24 +1708,27 @@ mod tests {
         app: &mut App,
         path_target: Option<String>,
     ) -> tokio::sync::oneshot::Receiver<TuiApproval> {
-        push_approval_with(app, path_target, false)
+        push_approval_with(app, path_target, false, false)
     }
 
-    /// 再同上，加上「始终允许能不能解开这次拒绝」
+    /// 再同上，加上两档「按了是否真的管用」的闸门
     ///
-    /// 两个闸门都由执行器给出，测试里手工设定正是为了把它们各自关掉一次。
+    /// 三个闸门（路径 / 始终 / 本次+会话）都由执行器给出，测试里手工设定
+    /// 正是为了把它们各自关掉一次。
     fn push_approval_with(
         app: &mut App,
         path_target: Option<String>,
         can_persist_allow: bool,
+        can_grant: bool,
     ) -> tokio::sync::oneshot::Receiver<TuiApproval> {
         let (respond, answered) = tokio::sync::oneshot::channel();
         app.handle_app_event(AppEvent::ApprovalRequired {
             tool: "run_command".to_string(),
-            args: r#"{"command":"rm -rf target"}"#.to_string(),
-            reason: "命令包含危险操作".to_string(),
+            args: r#"{"command":"npm test"}"#.to_string(),
+            reason: "工具 'run_command' 需要审批".to_string(),
             path_target,
             can_persist_allow,
+            can_grant,
             respond,
         });
         answered
@@ -1814,8 +1848,8 @@ mod tests {
 
     /// `[s]` 只在 allow 规则真能解开这次拒绝时才算回答
     ///
-    /// 和 `[p]` 是同一类诚实性约束，只是闸门不同：`check_permission` 先跑安全门
-    /// （危险命令、受保护文件、沙箱外、deny 规则）再跑 allow 规则，
+    /// 和 `[p]` 是同一类诚实性约束，只是闸门不同：allow 规则跑在安全门
+    /// （危险命令、受保护文件、沙箱外、deny 规则）与命令白名单门之后，
     /// 那些拒绝写进 permissions.json 也照样被拦，给了 `[s]` 就是假承诺。
     #[test]
     fn always_key_answers_only_when_the_rule_can_unblock() {
@@ -1834,13 +1868,50 @@ mod tests {
         );
 
         let mut app = test_app();
-        let mut answered = push_approval_with(&mut app, None, true);
+        let mut answered = push_approval_with(&mut app, None, true, true);
         app.handle_key_event(key(KeyCode::Char('S')), &tx);
         assert!(
             app.pending_approval.is_none(),
             "规则放行能解开时 s 应完成回答"
         );
         assert_eq!(answered.try_recv().ok(), Some(TuiApproval::Always));
+    }
+
+    /// `[y]`/`[a]` 只在临时放行真能解开这次拒绝时才算回答
+    ///
+    /// 与 `[p]`/`[s]` 同一条诚实性原则补上最后两键：授权短路跑在安全门
+    /// **之后**、规则判定**之前**，所以拦在短路之前的拒绝（危险命令、沙箱外、
+    /// 路径遍历、受保护文件）批准了也照样失败——按键必须被吞掉。
+    /// 拒绝键 `n`/`Esc` 永远可用，用户不能被锁死在审批条上。
+    #[test]
+    fn grant_keys_answer_only_when_the_grant_can_unblock() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+        // can_grant=false 的场景：安全门拦下的调用（如危险命令）
+        let mut app = test_app();
+        let mut unanswered = push_approval_with(&mut app, None, false, false);
+        for pressed in ['y', 'a'] {
+            app.handle_key_event(key(KeyCode::Char(pressed)), &tx);
+            assert!(
+                app.pending_approval.is_some(),
+                "临时放行解不开这次拒绝，{pressed} 不应被当成回答"
+            );
+            assert!(
+                unanswered.try_recv().is_err(),
+                "不应把 {pressed} 的决策发给后台循环"
+            );
+        }
+        // 拒绝键不受门控影响
+        app.handle_key_event(key(KeyCode::Esc), &tx);
+        assert!(app.pending_approval.is_none(), "Esc 拒绝必须始终可用");
+        assert_eq!(unanswered.try_recv().ok(), Some(TuiApproval::Reject));
+
+        // can_grant=true 的场景：规则 ask（push_approval 的默认场景）
+        let mut app = test_app();
+        let mut answered = push_approval(&mut app);
+        app.handle_key_event(key(KeyCode::Char('y')), &tx);
+        assert!(app.pending_approval.is_none(), "能解开时 y 应完成回答");
+        assert_eq!(answered.try_recv().ok(), Some(TuiApproval::Once));
     }
 
     // ── 编辑内核：词移动 / kill ring / undo ──

@@ -16,20 +16,41 @@ use std::collections::HashSet;
 /// 这是「授权一次＝永久放行」的安全越界。core AgentLoop 用
 /// `temp_approved_tools` 在一轮结束时做同一件清理，各前端没有那套生命周期，
 /// 故由守卫承载。若名字在本次之前就已存在（会话级或信任级授权），不会被移除。
+///
+/// `run_command` 类工具还带一条**命令级**临时放行：批准时把用户确认过的那条
+/// 命令写进 `session_allowed_commands`，drop 时一并撤销。没有这一条，
+/// 「本次允许」解不开执行期的命令白名单门 `is_command_allowed`——工具级放行
+/// 与命令级放行是两道独立的门（对齐 `approve_for_session` 的语义，只是加了
+/// 生命周期）。同样只撤销自己加进去的：命令在本次之前就已在会话放行集里时，
+/// drop 不动它。
 #[derive(Debug)]
 pub struct ApprovalGrant {
     overrides: Arc<RwLock<HashSet<String>>>,
     tool_name: String,
     added: bool,
+    /// 本次临时放行的命令（仅 `run_command` 类工具且参数带 `command` 时才有）
+    command: Option<String>,
+    /// 该命令在守卫建立前是否已在会话放行集里（已在则 drop 不移除）
+    command_preexisting: bool,
+    /// `session_allowed_commands` 的句柄，drop 撤销时用
+    session_allowed_commands: Arc<RwLock<HashSet<String>>>,
 }
 
 impl Drop for ApprovalGrant {
     fn drop(&mut self) {
-        if !self.added {
-            return;
+        if self.added {
+            let mut guard = self.overrides.write().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.tool_name);
         }
-        let mut guard = self.overrides.write().unwrap_or_else(|e| e.into_inner());
-        guard.remove(&self.tool_name);
+        if let Some(command) = &self.command {
+            if !self.command_preexisting {
+                let mut guard = self
+                    .session_allowed_commands
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.remove(command);
+            }
+        }
     }
 }
 
@@ -108,6 +129,11 @@ impl ToolExecutor {
     ///
     /// 这里不另立判定：拿当前规则表克隆一份、追加该按键真的会写进去的那条
     /// （工具名进 allow），再走同一条 `permission_rejection` 顺序，能过才算可持久化。
+    ///
+    /// 还有一道 allow 规则同样解不开的门：`run_command` 的命令白名单
+    /// `is_command_allowed`（config.general.allowed_commands 启用时）不读权限规则，
+    /// 只认白名单与 `session_allowed_commands`。「始终允许」写的是工具级 allow，
+    /// 对「命令不在白名单」这类拒绝无能为力，此时按键同样不该亮。
     pub fn allow_rule_can_unblock(&self, tool_name: &str, args: &serde_json::Value) -> bool {
         let mut rules = self
             .permission_rules
@@ -117,20 +143,92 @@ impl ToolExecutor {
         if !rules.allow.iter().any(|r| r == tool_name) {
             rules.allow.push(tool_name.to_string());
         }
-        self.permission_rejection(tool_name, args, &rules).is_none()
+        if self
+            .permission_rejection(tool_name, args, &rules, false)
+            .is_some()
+        {
+            return false;
+        }
+        Self::command_arg_of(tool_name, args)
+            .map(|command| is_command_allowed(&self.context, command).is_ok())
+            .unwrap_or(true)
+    }
+
+    /// 「本次允许 / 本会话都允许」这次能不能真的解开拒绝
+    ///
+    /// 两档共用同一个判定，因为它们写入的是**同一类**放行——工具名进
+    /// `runtime_overrides`、命令进 `session_allowed_commands`——差别只在
+    /// 生命周期（once 由 `ApprovalGrant` 守卫撤销，session 保留到进程退出）。
+    /// 判定依然是真实门禁的试跑：`permission_rejection` 带
+    /// `user_approved = true`，即「工具名已在放行集里」这一档会怎么判。
+    ///
+    /// 与 allow 档（`allow_rule_can_unblock`）的差别：
+    /// - Plan Mode 与规则 ask 排在授权短路**之后**，这两档解得开，allow 也解得开；
+    /// - 危险命令、路径安全（受保护文件/沙箱越界/路径遍历）排在授权短路**之前**，
+    ///   两档都解不开；
+    /// - 命令白名单门对这两档**不构成**独立拒绝源：批准时整条命令进
+    ///   `session_allowed_commands`，`is_command_allowed` 对会话放行的整条命令
+    ///   直接放行——真正被这道门卡住的是 allow 档，由上面那个函数单独把关。
+    pub fn grant_can_unblock(&self, tool_name: &str, args: &serde_json::Value) -> bool {
+        let rules = self
+            .permission_rules
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.permission_rejection(tool_name, args, &rules, true)
+            .is_none()
+    }
+
+    /// `run_command` 类工具参数里的命令原文，其他工具返回 `None`
+    ///
+    /// 与 `permission_rejection` 开头的命令门用同一份工具名清单
+    /// （run_command/bash/shell）：清单漂移会让可用性判定漏掉命令白名单门。
+    fn command_arg_of<'a>(tool_name: &str, args: &'a serde_json::Value) -> Option<&'a str> {
+        let is_command_tool =
+            tool_name == "run_command" || tool_name == "bash" || tool_name == "shell";
+        if !is_command_tool {
+            return None;
+        }
+        args.get("command").and_then(|v| v.as_str())
     }
 
     /// 用户批准**本次**调用：临时放行，返回的守卫 drop 后自动撤销
-    pub fn approve_once(&self, tool_name: &str) -> ApprovalGrant {
+    ///
+    /// `command` 是 `run_command` 类工具本次要执行的那条命令原文（取自参数，
+    /// 与执行期 `is_command_allowed` 看到的是同一个字符串，不做 trim/归一）：
+    /// 批准的同时把它临时写进 `session_allowed_commands`，否则工具级放行过不了
+    /// 执行期的命令白名单门——「本次允许」就名不副实。drop 时一并撤销，
+    /// 且只撤销自己加进去的（命令本来就已在会话放行集里时不动）。
+    pub fn approve_once(&self, tool_name: &str, command: Option<&str>) -> ApprovalGrant {
         let overrides = self.context.runtime_overrides.clone();
         let added = {
             let mut guard = overrides.write().unwrap_or_else(|e| e.into_inner());
             guard.insert(tool_name.to_string())
         };
+        let session_allowed_commands = self.context.session_allowed_commands.clone();
+        let (command, command_preexisting) = match command.filter(|c| !c.trim().is_empty()) {
+            Some(command) => {
+                let preexisting = session_allowed_commands
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(command);
+                if !preexisting {
+                    session_allowed_commands
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(command.to_string());
+                }
+                (Some(command.to_string()), preexisting)
+            }
+            None => (None, false),
+        };
         ApprovalGrant {
             overrides,
             tool_name: tool_name.to_string(),
             added,
+            command,
+            command_preexisting,
+            session_allowed_commands,
         }
     }
 

@@ -2581,7 +2581,7 @@ fn approve_once_grant_is_revoked_when_dropped() {
     let args = serde_json::json!({"command": "ls"});
 
     {
-        let _grant = ex.approve_once("run_command");
+        let _grant = ex.approve_once("run_command", Some("ls"));
         assert_eq!(
             ex.permission_decision("run_command", &args),
             crate::types::PermissionDecision::Allow,
@@ -2607,7 +2607,7 @@ fn approve_once_does_not_revoke_a_pre_existing_grant() {
         .insert("run_command".to_string());
 
     // 立即 drop：守卫本次没有新增授权（added=false），不应把已有授权一起撤掉
-    let _ = ex.approve_once("run_command");
+    let _ = ex.approve_once("run_command", None);
 
     assert!(
         ex.context()
@@ -2804,5 +2804,142 @@ fn always_grant_stops_offering_itself_once_the_rule_is_already_there() {
     assert!(
         ex.allow_rule_can_unblock("run_command", &args),
         "重复添加不改变结论：仍应报告「这条规则管用」"
+    );
+}
+
+// ══════════════════════════════════════════════════════════════════
+// 「本次/本会话允许」的可用性：临时放行到底解不解得开这次拒绝
+//
+// 两档写的是同一类放行（工具名进 runtime_overrides + 命令进
+// session_allowed_commands），差别只在生命周期，可用性判定共用
+// `grant_can_unblock`。与 allow 档的关键差别在命令白名单门：整条命令进
+// 会话放行集后 `is_command_allowed` 直接放行，所以那道门不卡这两档；
+// allow 档不写会话放行集，才会被它卡住。
+// ══════════════════════════════════════════════════════════════════
+
+#[test]
+fn once_grant_reaches_where_the_short_circuit_reaches() {
+    let temp = TempDir::new().unwrap();
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), test_context(temp.path()));
+    let args = serde_json::json!({"command": "git status"});
+
+    // ask 规则排在授权短路之后：批准一次就能解开
+    *ex.permission_rules_handle().write().unwrap() = ask_rules(&["run_command"], &[]);
+    assert!(
+        ex.grant_can_unblock("run_command", &args),
+        "「本次允许」必须真的能解开规则 ask，否则 [y] 是假承诺"
+    );
+
+    // deny 排在授权短路之后：这是执行器的既有语义——运行时授权（含 core 的
+    // ApprovedAll）在执行期 `permission_decision` 里同样压过规则 deny。谓词
+    // 如实回答「按下去会执行」；把 deny 抬到短路之前是另一个语义变更，
+    // 不在本项范围（登记为报告 §9.10 边界）。
+    *ex.permission_rules_handle().write().unwrap() = ask_rules(&[], &["run_command"]);
+    assert!(
+        ex.grant_can_unblock("run_command", &args),
+        "运行时授权压过 deny 是执行器既有语义，谓词必须与执行期行为一致"
+    );
+
+    // 安全门跑在授权短路之前：危险命令、沙箱外、受保护文件都解不开
+    *ex.permission_rules_handle().write().unwrap() = ask_rules(&[], &[]);
+    let danger = serde_json::json!({"command": "rm -rf /"});
+    assert!(
+        !ex.grant_can_unblock("run_command", &danger),
+        "危险命令绝不因授权放行"
+    );
+
+    let outside = TempDir::new().unwrap();
+    let far = outside.path().join("data.txt");
+    assert!(
+        !ex.grant_can_unblock(
+            "read_file",
+            &serde_json::json!({"path": far.to_string_lossy()})
+        ),
+        "沙箱越界不因授权放行"
+    );
+
+    let guarded = protected_ex(&temp);
+    assert!(
+        !guarded.grant_can_unblock("read_file", &serde_json::json!({"path": ".env"})),
+        "受保护文件要的是 `[p]`（路径白名单），[y] 按了执行期仍会被拒"
+    );
+}
+
+#[test]
+fn command_allowlist_blocks_always_but_not_once() {
+    let temp = TempDir::new().unwrap();
+    let mut ctx = test_context(temp.path());
+    ctx.allowed_commands = Some(vec!["git".to_string()]);
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), ctx);
+    *ex.permission_rules_handle().write().unwrap() = ask_rules(&["run_command"], &[]);
+
+    let off_list = serde_json::json!({"command": "npm test"});
+    let on_list = serde_json::json!({"command": "git status"});
+
+    // allow 档：工具级 allow 解不开命令白名单门，[s] 不该亮
+    assert!(
+        !ex.allow_rule_can_unblock("run_command", &off_list),
+        "npm 不在 config 白名单里，「始终允许」写了工具名也拦不住执行期的白名单门"
+    );
+    assert!(
+        ex.allow_rule_can_unblock("run_command", &on_list),
+        "白名单内的命令没有额外的门，[s] 照常可用"
+    );
+
+    // 对照：once/session 档批准时把整条命令写进会话放行集，门被临时放行解开
+    assert!(
+        ex.grant_can_unblock("run_command", &off_list),
+        "[y]/[a] 附带命令级放行，命令白名单门对这两档不构成拒绝"
+    );
+}
+
+#[test]
+fn approve_once_temporarily_allows_the_command_through_the_allowlist_gate() {
+    let temp = TempDir::new().unwrap();
+    let mut ctx = test_context(temp.path());
+    ctx.allowed_commands = Some(vec!["git".to_string()]);
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), ctx);
+    *ex.permission_rules_handle().write().unwrap() = ask_rules(&["run_command"], &[]);
+
+    {
+        let _grant = ex.approve_once("run_command", Some("npm test"));
+        assert!(
+            ex.context()
+                .session_allowed_commands
+                .read()
+                .unwrap()
+                .contains("npm test"),
+            "「本次允许」必须连带把确认过的命令写进会话放行集，否则执行期白名单门照样拦"
+        );
+    }
+    assert!(
+        !ex.context()
+            .session_allowed_commands
+            .read()
+            .unwrap()
+            .contains("npm test"),
+        "守卫 drop 后命令级临时放行必须一并撤销——否则本次等于本会话"
+    );
+    assert!(
+        ex.context().runtime_overrides.read().unwrap().is_empty(),
+        "工具名放行同样要撤干净"
+    );
+}
+
+#[test]
+fn approve_once_does_not_revoke_a_pre_existing_command_grant() {
+    let temp = TempDir::new().unwrap();
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), test_context(temp.path()));
+    ex.approve_for_session("run_command", Some("npm test"));
+
+    // 同一条命令已在会话放行集里：once 的 drop 不动它
+    let _ = ex.approve_once("run_command", Some("npm test"));
+    assert!(
+        ex.context()
+            .session_allowed_commands
+            .read()
+            .unwrap()
+            .contains("npm test"),
+        "「本次允许」的撤销不能波及更早已生效的会话级放行"
     );
 }

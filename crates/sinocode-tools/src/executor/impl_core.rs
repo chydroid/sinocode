@@ -417,30 +417,31 @@ impl ToolExecutor {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        self.permission_rejection(tool_name, args, &rules)
-    }
-
-    /// `check_permission` 的实现体，权限规则表由调用方给定
-    ///
-    /// 拆出来只为一件事：让 `allow_rule_can_unblock` 能在**同一条判定顺序**上试跑
-    /// 「allow 里多了这条工具名」的结果。另抄一份顺序就会与真实门禁漂移，
-    /// 「始终允许」的按键又会变成猜。
-    pub(super) fn permission_rejection(
-        &self,
-        tool_name: &str,
-        args: &serde_json::Value,
-        rules: &crate::types::PermissionRules,
-    ) -> Option<String> {
-        // 用户已运行时授权的工具跳过审批对话框，但仍需通过安全检查
-        // （is_dangerous_command、check_path_permission、check_config_protection）
-        // 这是防止"授权一次后任意命令都通过"的关键安全边界
-        let is_user_approved = self
+        let user_approved = self
             .context
             .runtime_overrides
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .contains(tool_name);
+        self.permission_rejection(tool_name, args, &rules, user_approved)
+    }
 
+    /// `check_permission` 的实现体，权限规则表与用户授权态由调用方给定
+    ///
+    /// 拆出来只为一件事：让 `allow_rule_can_unblock` 与 `once_grant_can_unblock` 等
+    /// 可用性谓词能在**同一条判定顺序**上试跑「授权之后」的结果——前者试
+    /// 「allow 里多了这条工具名」，后者试「工具名已进运行时放行集」。另抄一份
+    /// 顺序就会与真实门禁漂移，审批按键又会变成猜。
+    pub(super) fn permission_rejection(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        rules: &crate::types::PermissionRules,
+        user_approved: bool,
+    ) -> Option<String> {
+        // 用户已运行时授权的工具跳过审批对话框，但仍需通过安全检查
+        // （is_dangerous_command、check_path_permission、check_config_protection）
+        // 这是防止"授权一次后任意命令都通过"的关键安全边界
         let is_mcp_tool = tool_name.starts_with("mcp__");
 
         // 对 run_command 类工具，即使用户已授权也必须通过 is_dangerous_command 检查
@@ -466,7 +467,7 @@ impl ToolExecutor {
         }
 
         // 用户已授权的工具跳过剩余的审批/Plan Mode/权限规则检查
-        if is_user_approved {
+        if user_approved {
             return None;
         }
 

@@ -424,15 +424,18 @@ fn render_approval_bar(f: &mut Frame, area: Rect, app: &App) {
             ),
         ]));
     }
-    let mut keys = vec![
-        Span::styled("[y] ", Style::default().fg(Color::Green)),
-        Span::raw("本次允许  "),
-        Span::styled("[a] ", Style::default().fg(Color::Green)),
-        Span::raw("本会话都允许  "),
-    ];
-    // `[s]` 与 `[p]` 都是「按了就得管用」的档位，闸门由执行器给出（见
-    // `AppEvent::ApprovalRequired` 的 `can_persist_allow` / `path_target`）。
-    // 键位提示保持短标签：条高按「一行提示占一行」留白，提示折行就会被裁掉。
+    // 四个放行档位只显示**真的能解开这次拒绝**的键，可用性全部来自执行器
+    // （见 `AppEvent::ApprovalRequired` 的 `can_grant` / `can_persist_allow` /
+    // `path_target`）。被安全门拦下的调用只留「拒绝」，用户不会按到一个
+    // 按了不生效的键。键位提示保持短标签：条高按「一行提示占一行」留白，
+    // 提示折行就会被裁掉。
+    let mut keys = Vec::new();
+    if pending.can_grant {
+        keys.push(Span::styled("[y] ", Style::default().fg(Color::Green)));
+        keys.push(Span::raw("本次允许  "));
+        keys.push(Span::styled("[a] ", Style::default().fg(Color::Green)));
+        keys.push(Span::raw("本会话都允许  "));
+    }
     if pending.can_persist_allow {
         keys.push(Span::styled("[s] ", Style::default().fg(Color::Green)));
         keys.push(Span::raw("始终允许  "));
