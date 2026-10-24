@@ -287,12 +287,20 @@ pub(crate) struct PluginInfo {
     pub(crate) name: String,
     pub(crate) description: String,
     pub(crate) enabled: bool,
-    /// 分类：command / subagent / skill / hook
+    /// 分类：command / subagent / skill / hook / package
     pub(crate) category: String,
     /// 来源：local / registry / git
     pub(crate) source: String,
     /// 版本
     pub(crate) version: String,
+    /// 人类可读的安装来源行（`git <url> @ abc1234` / `market <名> @ abc1234` /
+    /// `local`）；仅 `list_installed_packages` 会填，无安装记录的历史安装为 None
+    /// ——不编造来源。序列化用 camelCase（sourceDetail）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) source_detail: Option<String>,
+    /// 安装记录里有 `previous_commit` 时为 true——GUI 据此亮出「回滚到上一版」
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) can_rollback: bool,
 }
 
 /// 已安装技能简报（供输入框 @技能 引用补全，R-FIX-2026-10-12）

@@ -314,6 +314,21 @@ const displayedPlugins: FrontendPluginInfo[] =
     setUninstallConfirm({ open: false, pluginName: "" });
   };
 
+  // 回滚包到上一版提交（安装记录的 previous_commit；作用域由后端按记录探测）
+  const [rollingBack, setRollingBack] = useState<string | null>(null);
+  const handleRollback = async (name: string) => {
+    setRollingBack(name);
+    try {
+      const msg = await invoke<string>("rollback_plugin", { name });
+      showFeedback("success", msg);
+      await loadInstalledPackages();
+    } catch (err) {
+      showFeedback("error", String(err));
+    } finally {
+      if (isMountedRef.current) setRollingBack(null);
+    }
+  };
+
   // 打开配置编辑
   const handleEditConfig = async (name: string) => {
     await loadPluginConfig(name);
@@ -698,8 +713,10 @@ const displayedPlugins: FrontendPluginInfo[] =
                       </div>
                       <div className="flex items-center gap-2">
                         <span className="text-text-tertiary w-12">来源:</span>
-                        <span className="text-text">
-                          {SOURCE_LABELS[plugin.source] || plugin.source}
+                        <span className="text-text font-mono text-2xs break-all">
+                          {plugin.sourceDetail ||
+                            SOURCE_LABELS[plugin.source] ||
+                            plugin.source}
                         </span>
                       </div>
                       <div className="flex items-center gap-2">
@@ -732,6 +749,16 @@ const displayedPlugins: FrontendPluginInfo[] =
                       >
                         <FiTrash2 className="w-3 h-3" />
                         卸载
+                      </button>
+                    )}
+                    {plugin.category === "package" && plugin.canRollback && (
+                      <button
+                        onClick={() => handleRollback(plugin.name)}
+                        disabled={rollingBack === plugin.name}
+                        className="flex items-center gap-1 text-xs text-text-secondary hover:text-text transition-colors disabled:opacity-50"
+                      >
+                        <FiRotateCcw className="w-3 h-3" />
+                        {rollingBack === plugin.name ? "回滚中…" : "回滚上一版"}
                       </button>
                     )}
                     </div>

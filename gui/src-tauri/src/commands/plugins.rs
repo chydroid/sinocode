@@ -212,6 +212,8 @@ pub(crate) async fn list_plugins(
                 category: "command".to_string(),
                 source: "local".to_string(),
                 version: "1.0.0".to_string(),
+                source_detail: None,
+                can_rollback: false,
             }
         })
         .chain(runtime.list_subagents().iter().map(|(name, desc)| {
@@ -223,6 +225,8 @@ pub(crate) async fn list_plugins(
                 category: "subagent".to_string(),
                 source: "local".to_string(),
                 version: "1.0.0".to_string(),
+                source_detail: None,
+                can_rollback: false,
             }
         }))
         .chain(runtime.list_skill_metadata().into_iter().map(|skill| {
@@ -235,6 +239,8 @@ pub(crate) async fn list_plugins(
                 category: "skill".to_string(),
                 source: "local".to_string(),
                 version: "1.0.0".to_string(),
+                source_detail: None,
+                can_rollback: false,
             }
         }))
         .collect();
@@ -247,6 +253,11 @@ pub(crate) async fn list_plugins(
 /// 返回 1 条/已安装包的元数据（name/description/version），category 固定为
 /// `"package"`，隐藏包内部的技能/Hook/命令/子代理组件（那些仍由
 /// [`list_plugins`] 平铺，供输入框 @技能 补全等场景使用）。
+///
+/// 来源与回滚能力来自安装记录（`plugins.lock.json`，user + project 两份合并，
+/// 与 CLI `plugin list` 同一份数据）：`source_detail` 是人类可读的来源行
+/// （git/market + 提交短号），`can_rollback` 表示记录里有上一版提交。
+/// 无记录的历史安装两项分别为 None/false——不编造来源。
 #[tauri::command]
 pub(crate) async fn list_installed_packages(
     state: tauri::State<'_, Arc<AppState>>,
@@ -263,10 +274,24 @@ pub(crate) async fn list_installed_packages(
     let disabled = sinocode_plugins::compat::load_disabled_plugins().await;
     let disabled_set: std::collections::HashSet<String> = disabled.into_iter().collect();
 
+    let user_lock = sinocode_plugins::InstallLock::load("user", None)
+        .await
+        .unwrap_or_default();
+    let project_lock = sinocode_plugins::InstallLock::load("project", Some(&project_root))
+        .await
+        .unwrap_or_default();
+
     let plugins_info: Vec<PluginInfo> = briefs
         .into_iter()
         .map(|b| {
             let enabled = !disabled_set.contains(&b.name);
+            let record = project_lock
+                .find_by_name(&b.name)
+                .or_else(|| user_lock.find_by_name(&b.name));
+            let (source_detail, can_rollback) = match record {
+                Some(rec) => (origin_line(rec), rec.previous_commit.is_some()),
+                None => (None, false),
+            };
             PluginInfo {
                 name: b.name,
                 description: b.description,
@@ -274,11 +299,79 @@ pub(crate) async fn list_installed_packages(
                 category: "package".to_string(),
                 source: "local".to_string(),
                 version: b.version,
+                source_detail,
+                can_rollback,
             }
         })
         .collect();
 
     Ok(plugins_info)
+}
+
+/// 安装记录 → 人类可读的一行来源（与 CLI `plugin list` 的 print_origin 同语义）
+fn origin_line(rec: &sinocode_plugins::InstallRecord) -> Option<String> {
+    let sha = rec
+        .commit
+        .as_deref()
+        .map(|c| c[..c.len().min(7)].to_string());
+    use sinocode_plugins::InstallOrigin as O;
+    Some(match &rec.origin {
+        O::Git {
+            url, entry_path, ..
+        } => {
+            let path = if entry_path.is_empty() {
+                String::new()
+            } else {
+                format!(":{entry_path}")
+            };
+            match sha {
+                Some(s) => format!("git {url}{path} @ {s}"),
+                None => format!("git {url}{path}"),
+            }
+        }
+        O::Marketplace { source, .. } => match sha {
+            Some(s) => format!("market {source} @ {s}"),
+            None => format!("market {source}"),
+        },
+        O::Local { path, .. } => format!("local {}", path.display()),
+    })
+}
+
+/// 回滚插件包到上一版提交（安装记录的 `previous_commit`）
+///
+/// 作用域自动探测：先查 project 锁再查 user 锁，按**找到记录**的那个回滚——
+/// 前端只有包名，不该替用户猜作用域。无记录或无上一版时返回错误文案
+/// （按钮只在 `can_rollback` 时亮，这里是兜底）。
+#[tauri::command]
+pub(crate) async fn rollback_plugin(
+    state: tauri::State<'_, Arc<AppState>>,
+    name: String,
+) -> Result<String, String> {
+    let root = get_project_root(&state).await;
+    let project_root = std::path::PathBuf::from(&root);
+
+    let mut scope = None;
+    for s in ["project", "user"] {
+        if let Ok(lock) = sinocode_plugins::InstallLock::load(s, Some(&project_root)).await {
+            if lock.find_by_name(&name).is_some() {
+                scope = Some(s.to_string());
+                break;
+            }
+        }
+    }
+    let scope = scope.ok_or_else(|| format!("未找到 {name} 的安装记录，无法回滚"))?;
+
+    let client = sinocode_plugins::marketplace::MarketplaceClient::new();
+    let entry = client
+        .rollback_install(&name, &scope, Some(&project_root))
+        .await
+        .map_err(|e| format!("{}", e))?;
+    reload_plugin_runtime(&state, &root).await?;
+    Ok(format!(
+        "已回滚 {}（{scope}）→ 提交 {}",
+        entry.name,
+        entry.commit.as_deref().unwrap_or("?")
+    ))
 }
 
 /// 列出已安装技能（R-FIX-2026-10-12：供输入框 @技能 引用补全）
@@ -492,8 +585,9 @@ pub(crate) async fn install_plugin(
             .find(|s| s.name == skill_name)
             .ok_or_else(|| format!("市场中未找到技能: {}", skill_name))?
             .clone();
+        // 带依赖解析：plugin.json 声明的子依赖从同一市场递归补装（缺失/失败告警不阻断）
         client
-            .install_skill(&source, &skill_entry, &scope, Some(project_path))
+            .install_skill_with_dependencies(&source, &skill_entry, &scope, Some(project_path))
             .await
             .map_err(|e| format!("{}", e))?
     } else {

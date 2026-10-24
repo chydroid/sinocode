@@ -396,8 +396,10 @@ pub(crate) async fn handle_plugin_install(
             .clone();
 
         println!("  → 安装: {} v{}", entry.name, entry.version);
+        // 带依赖解析：plugin.json 声明的子依赖从同一市场递归补装
+        // （已装且满足跳过；缺失/失败告警不阻断主体）
         client
-            .install_skill(&source, &entry, scope, Some(project_root))
+            .install_skill_with_dependencies(&source, &entry, scope, Some(project_root))
             .await
             .map_err(|e| anyhow::anyhow!("{}", e))?
     };

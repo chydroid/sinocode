@@ -9,6 +9,9 @@ interface BackendPluginInfo {
   category: string;
   source: string;
   version: string;
+  // 安装记录带来的来源行与回滚能力（仅包级条目填充，历史安装无记录时缺省）
+  sourceDetail?: string;
+  canRollback?: boolean;
 }
 
 // 前端扩展的插件信息
@@ -17,6 +20,9 @@ export interface FrontendPluginInfo extends BackendPluginInfo {
   category: "skill" | "hook" | "command" | "subagent" | "package";
   source: "local" | "registry" | "git";
   config: Record<string, unknown> | null;
+  // 安装记录带来的来源行（git/market + 提交短号）与回滚能力（仅 package 分类）
+  sourceDetail?: string;
+  canRollback?: boolean;
   // R-FIX-2026-10-21：包级条目携带的子组件计数与清单（仅 package 分类有效）
   skills?: string[];
   commands?: string[];

@@ -481,7 +481,11 @@ SinoCode 的市场安装是 `git clone --depth 1 --branch` 后整目录复制（
 - **顺带修掉的安全缺口**：`install_from_git` 的 GitHub `/tree/<branch>/<path>` 子路径此前直接 `join`，未做遍历检查；现与暂存、定位统一走 `join_within`（canonicalize 包含校验）。
 - **验证时发现的两个自引入问题**（已修）：`place()` 漏建父目录，导致首次装进一个还没有 `skills/` 的作用域时 `rename` 报 os error 3；回归测试里的裸 `remove_dir_all` 会在新锁文件里留幽灵记录，改走 `MarketplaceClient::uninstall`。
 - **测试**：`crates/sinocode-plugins/tests/install_reproducibility.rs`（5 例，真 git 夹具 + project 作用域 tempdir，不写真实 `~/.sinocode`）覆盖记录取数、空转更新、换版结转、回滚复现旧内容、按提交复现、失败不动已有内容与记录。本机端到端另跑通 install/update/list/rollback/uninstall 全链路与 `--commit` 的两个守卫。
-- **未做**：依赖解析（插件包声明的子依赖、npm 源）、GUI 面板展示来源与回滚入口、`plugin list` 展示 §7.3 的 `ResolutionReport`。
+- **尾注收口（v1.0.505 第二批，已完成）**：原「未做」三条中的两条落地，第三条（`plugin list` 展示 `ResolutionReport`）已由 §7.3 尾注收口顺手完成。
+
+  1. **依赖解析**：新文件 `crates/sinocode-plugins/src/dependency.rs`——plugin.json 的 `dependencies`（名 → 版本约束）此前**有字段、零消费**，装一个声明了依赖的插件包，依赖不会被装，第一次使用才以「找不到技能/命令」暴露。现在 `MarketplaceClient::install_skill_with_dependencies`（`dependency.rs:177`）先按原语义装主条目，成功后读落盘 plugin.json 的依赖声明、从**同一市场**递归补装。语义边界都是刻意收窄的：版本约束只支持 `*`/`^`/`~`/`>=`/精确 五种（npm 的 `^0.x` 锁 minor 特例同随），解析不了的写法回退任意并告警——市场条目的 version 常不可靠，为它硬失败会把「装个插件」变成「先学会写 semver」；已装且满足 → 跳过（`installed_at` 不变，测试锚定），已装不满足 → 告警但**不自动升级**（升级是 `plugin update` 的职责，静默改别人的版本比缺依赖更难排查）；循环依赖（a→b→a）由递归链集合截断，菱形底部（a→{b,c}→d）只装一次；市场不提供或安装失败 → 告警后继续，**不回滚主体**——主体是用户点名的，缺依赖降级为主包自己报错，比整次安装失败更可诊断。只在市场安装路径做（`install_from_git` 没有可查依赖的市场清单）。npm 源仍后置。
+  2. **GUI 来源展示与回滚入口**：`PluginInfo` 补 `source_detail`（人类可读来源行：`git <url>[:子路径] @ sha7` / `market <名> @ sha7` / `local <path>`，数据来自 user+project 两份安装记录合并，与 CLI `plugin list` 的 `print_origin` 同语义；无记录的历史安装为 `None`，不编造来源）与 `can_rollback`（记录里有 `previous_commit`）；GUI 插件面板包条目详情显示来源行、`can_rollback` 时亮「回滚上一版」按钮 → 新 Tauri 命令 `rollback_plugin`（`gui/src-tauri/src/commands/plugins.rs:346`；来源行 `origin_line:312`）——作用域由后端自动探测（先 project 后 user，按找到记录的那个回滚，前端不该替用户猜作用域），成功后重载插件运行时。CLI `plugin install`（市场分支）与 GUI 两处安装入口全部改走 `install_skill_with_dependencies`。
+  3. 验证：`dependency.rs` 单测 2 项（约束表驱动 24 组判例 + 非 semver 宽松回退与自由文本版本视为满足）；`tests/dependency_resolution.rs` 集成 5 例（local 市场夹具、project 作用域 tempdir、不需要 git：递归+传递依赖、已装满足跳过（记录 `installed_at` 原样）、缺依赖不阻断主体、循环截断、菱形只装一次）；GUI `tsc --noEmit` 零错误。
 
 ### 7.5 Skills：SinoCode 的按需加载更好
 
@@ -930,7 +934,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 - 命令输出落盘 + 分页取回（**已完成，待 v1.0.505 发布**，见 §5.4 实施状态；附带修复 §5.4.1 的 Windows 非流式管道死锁）
 - `safe_compaction_cutoff` 双实现合并（**已完成，待 v1.0.505 发布**，见 §4.6 实施状态）
 - 扩展资源解析层（优先级 + 冲突诊断）（**已完成，待 v1.0.505 发布**，见 §7.3 实施状态及尾注收口：extensions 与 settings.json hooks 已接线——统一注册入口去重 + 扩展按 id 过解析层 + `plugin list` 展示冲突）
-- Marketplace 可复现安装（ref/SHA/回滚）（**已完成，待 v1.0.505 发布**，见 §7.4 实施状态；依赖解析与 GUI 来源展示尚未接线）
+- Marketplace 可复现安装（ref/SHA/回滚）（**已完成，待 v1.0.505 发布**，见 §7.4 实施状态及尾注收口：依赖解析递归补装 + GUI 来源展示与回滚入口已接线；npm 源仍后置）
 - Hook 结构化协议（**已完成，含 `PreToolUse` 的 `updatedInput` 端到端接线，待 v1.0.505 发布**，见 §7.7 实施状态；事件名与 Pi 的全量对齐、第二套 core 死引擎的废弃尚未做）
 - TUI 审批补全（**已完成，待 v1.0.505 发布**，见 §9.4 实施状态；工具卡片化已由 §9.12 完成，diff 卡片化与内联 diff 预览联动未做）
 - TUI 路径粒度授权 + 路径白名单持久化闭环（**已完成，待 v1.0.505 发布**，见 §9.7 实施状态；撤销白名单的 UI 入口尚未做）
@@ -1049,6 +1053,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 | Sino Hook 文本判定 | `crates/sinocode-plugins/src/runtime.rs:279-302` |
 | Marketplace 安装 | `crates/sinocode-plugins/src/marketplace.rs:1076-1176` |
 | Skills 按需加载 | `crates/sinocode-plugins/src/runtime.rs:740-769` |
+| plugin.json dependencies 零消费 | **已接线**（§7.4 尾注收口）：`dependency.rs`（约束五形态 + 递归补装 + 循环截断 + 缺依赖不阻断），入口 `install_skill_with_dependencies`（`dependency.rs:177`）；GUI 来源/回滚：`PluginInfo.source_detail` + `rollback_plugin`（`gui plugins.rs:346`） |
 | settings.json hooks 双执行 | **已修复**（§7.3 尾注收口）：`Hook::identity_key`（`hooks/mod.rs:229`）+ `register` 查重（`:659`）；同名扩展死数据**已修复**：`extensions.rs:348` 过 `resolve_sourced`；冲突报告**已可见**：`runtime.rs:269` + `plugin list`（`commands.rs:601`） |
 
 ### 13.6 模型

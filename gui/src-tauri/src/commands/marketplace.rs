@@ -272,8 +272,9 @@ pub(crate) async fn install_skill_from_marketplace(
         (source, entry)
     };
 
+    // 带依赖解析：plugin.json 声明的子依赖从同一市场递归补装（缺失/失败告警不阻断）
     let installed = client
-        .install_skill(&source, &entry, &scope, Some(project_path))
+        .install_skill_with_dependencies(&source, &entry, &scope, Some(project_path))
         .await
         .map_err(|e| format!("{}", e))?;
     let reload_root = get_project_root(&state).await;

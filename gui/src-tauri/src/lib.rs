@@ -1212,6 +1212,7 @@ Start-Sleep -Milliseconds 300
             commands::plugins::toggle_plugin,
             commands::plugins::install_plugin,
             commands::plugins::uninstall_plugin,
+            commands::plugins::rollback_plugin,
             commands::catalog::get_plugin_config,
             commands::catalog::update_plugin_config,
             // 内置插件目录（catalog）
