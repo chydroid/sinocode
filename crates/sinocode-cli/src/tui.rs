@@ -84,21 +84,44 @@ enum AppEvent {
         tool: String,
         args: String,
         reason: String,
+        /// 本次拒绝若能被「允许该路径」解开，这里就是执行器认下的那个路径
+        ///
+        /// 由 `ToolExecutor::path_grant_target` 给出，不是从参数文本里猜的：
+        /// `None` 表示路径放行解不开这次的拒绝（沙箱越界、路径遍历都不查白名单），
+        /// 界面此时不该提供 `[p]` 按键。
+        path_target: Option<String>,
+        /// 「始终允许」这次能不能真的解开拒绝
+        ///
+        /// 只有「按权限规则需要确认」这一类能持久化。拦下它的是安全门时
+        /// （危险命令、沙箱外、受保护文件、deny 规则）allow 规则一律解不开——
+        /// `check_permission` 在规则判定**之前**就跑这些检查，给了 `[s]` 就是假承诺。
+        can_persist_allow: bool,
         respond: tokio::sync::oneshot::Sender<TuiApproval>,
     },
 }
 
 /// 用户对一次工具调用的选择
 ///
-/// 刻意只保留三档：GUI 的「按路径加白名单」（`ApprovalDecision::ApprovedWithPath`）
-/// 需要输入框与规则持久化，不属于终端里的最小可用集；核心语义由
-/// `ToolExecutor::approve_once` / `approve_for_session` 承载，此处不再新增规则。
+/// 语义与 core 的 `ApprovalDecision` 对齐：`Once`＝「本次允许」、`Session`＝
+/// 「本会话都允许」、`Always`＝「始终允许」（`ApprovedAll`）、`Path`＝「允许该路径」
+/// （`ApprovedWithPath`）。规则本身由 `ToolExecutor::approve_once` /
+/// `approve_for_session` / `allow_path` 与 `runtime::add_persistent_allow_rule` 承载，
+/// TUI 只做选择与展示，不另立判定。
+///
+/// `Always` 与 core 的落点**不同**，是有意为之：core 写 `trusted_tools.json` +
+/// 沙箱命令规则，而 TUI 既没有 `AgentLoop`（`load_trusted_tools` 够不着它）也没注入
+/// `sandbox_guard`——写那两处对 TUI 就是「写了没人读」。`permissions.json` 才是
+/// `create_executor` 每次启动都读的那一份，授权下次真的有效。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuiApproval {
     /// 仅本次放行
     Once,
     /// 本会话内同类操作都放行
     Session,
+    /// 始终允许：工具名写进 `permissions.json` 的 allow 列表，重启后仍有效
+    Always,
+    /// 放行本次调用，并把执行器给出的那个路径加入白名单（含落盘）
+    Path,
     /// 拒绝
     Reject,
 }
@@ -109,6 +132,8 @@ struct PendingApproval {
     tool: String,
     args: String,
     reason: String,
+    path_target: Option<String>,
+    can_persist_allow: bool,
     respond: Option<tokio::sync::oneshot::Sender<TuiApproval>>,
 }
 
@@ -444,14 +469,30 @@ impl App {
         }
     }
 
-    /// 处理审批等待期间的按键：`y` 本次允许 / `a` 本会话允许 / `n`·`Esc` 拒绝
+    /// 处理审批等待期间的按键：`y` 本次 / `a` 本会话 / `s` 始终 / `p` 该路径 / `n`·`Esc` 拒绝
     ///
     /// 未命中上述按键时吞掉事件（不落入编辑模式），避免用户在待审批时
     /// 误把字符打进输入框。Esc 是拒绝而非退出。
+    ///
+    /// `p` 只在执行器给出了可放行路径时可按（`path_grant_target`）：路径白名单
+    /// 只豁免「受保护文件」这一类拒绝，按下它却仍被拒等于界面给了个假承诺。
+    ///
+    /// `s` 同理，只是门是 `check_permission` 而不是白名单——它跑在 allow 规则判定
+    /// **之前**，危险命令、沙箱外、受保护文件、deny 规则都解不开，此时只按一次
+    /// 的路由（`y`）才是诚实选项。
     fn handle_approval_key(&mut self, key: KeyEvent) -> bool {
+        let (can_grant_path, can_persist_allow) = self
+            .pending_approval
+            .as_ref()
+            .map(|pending| (pending.path_target.is_some(), pending.can_persist_allow))
+            .unwrap_or((false, false));
         let decision = match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => Some(TuiApproval::Once),
             KeyCode::Char('a') | KeyCode::Char('A') => Some(TuiApproval::Session),
+            KeyCode::Char('s') | KeyCode::Char('S') if can_persist_allow => {
+                Some(TuiApproval::Always)
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') if can_grant_path => Some(TuiApproval::Path),
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Some(TuiApproval::Reject),
             _ => None,
         };
@@ -933,12 +974,16 @@ impl App {
                 tool,
                 args,
                 reason,
+                path_target,
+                can_persist_allow,
                 respond,
             } => {
                 self.pending_approval = Some(PendingApproval {
                     tool,
                     args,
                     reason,
+                    path_target,
+                    can_persist_allow,
                     respond: Some(respond),
                 });
                 self.status = AppStatus::AwaitingApproval;
@@ -1093,17 +1138,27 @@ async fn run_agent_loop(
                 }
                 None => None,
             };
+            // 「始终允许」是不是真的能一劳永逸，同样交给执行器判定：拦下这次的若是
+            // 安全门（危险命令、受保护文件、沙箱外、deny 规则），allow 规则解不开，
+            // 亮出 `[s]` 就是假承诺。
+            let can_persist_allow =
+                gate_reason.is_some() && executor.allow_rule_can_unblock(tool_name, &args);
 
             // 「本次允许」的临时授权：守卫在**本轮迭代结束**时 drop，
             // 不会把工具名长期留在执行器的放行集合里。
             let mut approval_grant: Option<sinocode_tools::executor::ApprovalGrant> = None;
             if let Some(reason) = gate_reason {
+                // 「允许该路径」这一档只在**路径放行真能解开这次拒绝**时才给出：
+                // 判定权交给执行器（`path_grant_target`），TUI 不从参数文本里猜路径。
+                let path_target = executor.path_grant_target(&args);
                 let (respond_tx, respond_rx) = tokio::sync::oneshot::channel();
                 if tx
                     .send(AppEvent::ApprovalRequired {
                         tool: tool_name.clone(),
                         args: tc.function.arguments.clone(),
                         reason,
+                        path_target: path_target.clone(),
+                        can_persist_allow,
                         respond: respond_tx,
                     })
                     .is_err()
@@ -1123,6 +1178,47 @@ async fn run_agent_loop(
                     }
                     TuiApproval::Session => {
                         executor.approve_for_session(tool_name, session_command(tool_name, &args));
+                    }
+                    TuiApproval::Always => {
+                        // 「始终」落在 permissions.json 的 allow 列表（工具名级），
+                        // 那是 create_executor 每次启动都会读的一份，所以真的跨会话有效。
+                        // 命令级规则不在这里：TUI 的 executor 没注入 sandbox_guard，
+                        // core 那条 `add_persistent_command_rule` 的路走不通，
+                        // 命令白名单仍由 /permissions add 或 config.general.allowed_commands 管。
+                        let rules = executor.permission_rules_handle();
+                        if let Some(path) = crate::runtime::permissions_file_path() {
+                            if let Err(e) =
+                                crate::runtime::add_persistent_allow_rule(&path, &rules, tool_name)
+                            {
+                                // 落盘失败不回滚本次会话的放行：内存规则已经改过，
+                                // 这次调用照用户的意思执行，只是下次启动还要再问一遍。
+                                tracing::warn!("保存权限规则失败: {}", e);
+                            }
+                        }
+                        // 本次仍按会话级放行：allow 规则要在下一次 `permission_decision`
+                        // 里才起作用，而执行前还得过一次 `check_permission`。
+                        executor.approve_for_session(tool_name, session_command(tool_name, &args));
+                    }
+                    TuiApproval::Path => {
+                        // 用的是执行器随请求给出的那一份，界面无法改写它：
+                        // 显示的授权范围与实际生效的范围必然是同一个。
+                        if let Some(pattern) = path_target {
+                            let ctx = executor.context();
+                            ctx.allow_path(&pattern);
+                            // 落盘失败不回滚本次放行：内存里已经生效，只是下次启动要重新确认
+                            let root = std::path::PathBuf::from(&ctx.working_dir);
+                            if let Err(e) = sinocode_core::path_allowlist::save(
+                                &root,
+                                &ctx.path_allowlist_snapshot(),
+                            ) {
+                                tracing::warn!("保存路径白名单失败: {}", e);
+                            }
+                            // 工具级只放行本次调用（守卫随后 drop）：路径授权不等于
+                            // 把该工具触及的所有路径一并放开，也不让工具名长期留在放行集合里。
+                            approval_grant = Some(executor.approve_once(tool_name));
+                        }
+                        // 没有可授权的路径时不做任何放行，执行器会按原拒绝返回错误。
+                        // 正常走不到这里：界面只在有路径时才给出 `[p]`。
                     }
                     TuiApproval::Reject => {
                         let feedback = format!(
@@ -1342,13 +1438,20 @@ fn ui(f: &mut Frame, app: &App) {
     // 左侧布局：标题栏 + 对话区 + 审批条 + 输入框
     // 审批条只在有待批请求时占位，否则收成 0 行，不动其余渲染函数。
     let show_approval = app.pending_approval.is_some();
+    // 审批条高度是定值，多一行内容就多留一行：有「可放行路径」时若仍给 6 行，
+    // 最底下的按键提示会被裁掉，用户看不到 `[p]` 也就永远不会去按它。
+    let has_path_target = app
+        .pending_approval
+        .as_ref()
+        .map(|pending| pending.path_target.is_some())
+        .unwrap_or(false);
     let left_layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1), // 标题栏
             Constraint::Min(5),    // 对话区
             if show_approval {
-                Constraint::Length(6)
+                Constraint::Length(if has_path_target { 7 } else { 6 })
             } else {
                 Constraint::Length(0)
             },
@@ -1693,7 +1796,7 @@ fn render_approval_bar(f: &mut Frame, area: Rect, app: &App) {
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let lines = vec![
+    let mut lines = vec![
         Line::from(vec![
             Span::styled("工具: ", Style::default().fg(Color::DarkGray)),
             Span::styled(
@@ -1714,15 +1817,37 @@ fn render_approval_bar(f: &mut Frame, area: Rect, app: &App) {
                 Style::default().fg(Color::Yellow),
             ),
         ]),
-        Line::from(vec![
-            Span::styled("[y] ", Style::default().fg(Color::Green)),
-            Span::raw("本次允许  "),
-            Span::styled("[a] ", Style::default().fg(Color::Green)),
-            Span::raw("本会话都允许  "),
-            Span::styled("[n]/Esc ", Style::default().fg(Color::Red)),
-            Span::raw("拒绝"),
-        ]),
     ];
+    // 有可放行路径时才多一行：用户要看得见「这次授权到底放开哪个文件」
+    if let Some(target) = pending.path_target.as_ref() {
+        lines.push(Line::from(vec![
+            Span::styled("可放行路径: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                clip(target, inner.width.saturating_mul(2) as usize),
+                Style::default().fg(Color::Cyan),
+            ),
+        ]));
+    }
+    let mut keys = vec![
+        Span::styled("[y] ", Style::default().fg(Color::Green)),
+        Span::raw("本次允许  "),
+        Span::styled("[a] ", Style::default().fg(Color::Green)),
+        Span::raw("本会话都允许  "),
+    ];
+    // `[s]` 与 `[p]` 都是「按了就得管用」的档位，闸门由执行器给出（见
+    // `AppEvent::ApprovalRequired` 的 `can_persist_allow` / `path_target`）。
+    // 键位提示保持短标签：条高按「一行提示占一行」留白，提示折行就会被裁掉。
+    if pending.can_persist_allow {
+        keys.push(Span::styled("[s] ", Style::default().fg(Color::Green)));
+        keys.push(Span::raw("始终允许  "));
+    }
+    if pending.path_target.is_some() {
+        keys.push(Span::styled("[p] ", Style::default().fg(Color::Green)));
+        keys.push(Span::raw("允许该路径  "));
+    }
+    keys.push(Span::styled("[n]/Esc ", Style::default().fg(Color::Red)));
+    keys.push(Span::raw("拒绝"));
+    lines.push(Line::from(keys));
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
@@ -2008,6 +2133,21 @@ pub async fn run_tui(
     model_name: String,
     plan_mode: bool,
 ) -> anyhow::Result<()> {
+    // 读回用户此前逐条确认过的路径白名单。
+    // TUI 有自己的 executor，且 main.rs 里 AgentLoop 的那套装配在本函数之前就已
+    // return（够不着这个 executor），所以加载必须发生在这里。
+    {
+        let root = std::path::PathBuf::from(&executor.context().working_dir);
+        let patterns = sinocode_core::path_allowlist::load(&root);
+        if !patterns.is_empty() {
+            let ctx = executor.context();
+            for p in &patterns {
+                ctx.allow_path(p);
+            }
+            tracing::info!("已加载路径白名单 {} 条", patterns.len());
+        }
+    }
+
     // 初始化终端
     let _guard = TerminalGuard::init()?;
 
@@ -2196,11 +2336,34 @@ mod tests {
 
     /// 推入一条审批请求，返回接收决策的一端
     fn push_approval(app: &mut App) -> tokio::sync::oneshot::Receiver<TuiApproval> {
+        push_approval_with(app, None, false)
+    }
+
+    /// 同上，但带上执行器认定的「可放行路径」
+    ///
+    /// `None` 是常态（沙箱越界、危险命令这类拒绝放不开路径），此时 `[p]` 不该可用。
+    fn push_approval_with_target(
+        app: &mut App,
+        path_target: Option<String>,
+    ) -> tokio::sync::oneshot::Receiver<TuiApproval> {
+        push_approval_with(app, path_target, false)
+    }
+
+    /// 再同上，加上「始终允许能不能解开这次拒绝」
+    ///
+    /// 两个闸门都由执行器给出，测试里手工设定正是为了把它们各自关掉一次。
+    fn push_approval_with(
+        app: &mut App,
+        path_target: Option<String>,
+        can_persist_allow: bool,
+    ) -> tokio::sync::oneshot::Receiver<TuiApproval> {
         let (respond, answered) = tokio::sync::oneshot::channel();
         app.handle_app_event(AppEvent::ApprovalRequired {
             tool: "run_command".to_string(),
             args: r#"{"command":"rm -rf target"}"#.to_string(),
             reason: "命令包含危险操作".to_string(),
+            path_target,
+            can_persist_allow,
             respond,
         });
         answered
@@ -2288,6 +2451,65 @@ mod tests {
             "未命中 y/a/n/Esc 不应算作回答"
         );
         assert!(answered.try_recv().is_err(), "不应把决策提前发给后台循环");
+    }
+
+    /// `[p]` 只在执行器给出过可放行路径时才算回答
+    ///
+    /// 反向用例是关键：危险命令、沙箱越界这类拒绝路径放行解不开，
+    /// 此时按键必须被吞掉，否则用户按下「允许该路径」却仍被拒 ——
+    /// 界面等于给了一个兑现不了的承诺。
+    #[test]
+    fn path_key_answers_only_when_a_grant_target_exists() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+        let mut app = test_app();
+        let mut unanswered = push_approval(&mut app);
+        app.handle_key_event(key(KeyCode::Char('p')), &tx);
+        assert!(
+            app.pending_approval.is_some(),
+            "没有可放行路径时 p 不应被当成回答"
+        );
+        assert!(
+            unanswered.try_recv().is_err(),
+            "不应把 Path 决策发给后台循环"
+        );
+
+        let mut app = test_app();
+        let mut answered = push_approval_with_target(&mut app, Some("/proj/.env".to_string()));
+        app.handle_key_event(key(KeyCode::Char('p')), &tx);
+        assert!(app.pending_approval.is_none(), "有路径时 p 应完成回答");
+        assert_eq!(answered.try_recv().ok(), Some(TuiApproval::Path));
+    }
+
+    /// `[s]` 只在 allow 规则真能解开这次拒绝时才算回答
+    ///
+    /// 和 `[p]` 是同一类诚实性约束，只是闸门不同：`check_permission` 先跑安全门
+    /// （危险命令、受保护文件、沙箱外、deny 规则）再跑 allow 规则，
+    /// 那些拒绝写进 permissions.json 也照样被拦，给了 `[s]` 就是假承诺。
+    #[test]
+    fn always_key_answers_only_when_the_rule_can_unblock() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+        let mut app = test_app();
+        let mut unanswered = push_approval(&mut app);
+        app.handle_key_event(key(KeyCode::Char('s')), &tx);
+        assert!(
+            app.pending_approval.is_some(),
+            "安全门拦下的拒绝靠 allow 规则解不开，此时 s 不应被当成回答"
+        );
+        assert!(
+            unanswered.try_recv().is_err(),
+            "不应把 Always 决策发给后台循环"
+        );
+
+        let mut app = test_app();
+        let mut answered = push_approval_with(&mut app, None, true);
+        app.handle_key_event(key(KeyCode::Char('S')), &tx);
+        assert!(
+            app.pending_approval.is_none(),
+            "规则放行能解开时 s 应完成回答"
+        );
+        assert_eq!(answered.try_recv().ok(), Some(TuiApproval::Always));
     }
 
     // ── 编辑内核：词移动 / kill ring / undo ──
@@ -2629,6 +2851,106 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "拒绝不应留下任何放行"
+        );
+    }
+
+    /// 端到端：`[p]` 放开的是执行器点名的那一个受保护文件，并且真的落盘
+    ///
+    /// 覆盖三件此前只在 core 审批分支里成立的事：可放行路径由执行器判定
+    /// （`path_grant_target`，不是界面猜参数）、只放开这一个精确路径
+    /// （同项目的另一个受保护文件仍被拒）、授权写进 `<project>/.sinocode/path_allowlist.json`
+    /// （否则「这次允许」下次就忘）。
+    #[tokio::test]
+    async fn agent_loop_path_grant_unblocks_only_the_named_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join(".env"), "TOKEN=abc").unwrap();
+        std::fs::create_dir_all(dir.path().join("config")).unwrap();
+        std::fs::write(dir.path().join("config/secret.txt"), "其它密钥").unwrap();
+
+        let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
+        let context = sinocode_tools::types::ToolContext {
+            working_dir: dir.path().to_string_lossy().to_string(),
+            protected_files: vec![".env".to_string(), "config/secret.txt".to_string()],
+            ..Default::default()
+        };
+        let executor = Arc::new(ToolExecutor::new(registry, context));
+
+        let first = ScriptedProvider::response(ChatMessage::assistant_with_tools(
+            "",
+            vec![tool_call("read_file", r#"{"path":".env"}"#)],
+        ));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            first,
+            ScriptedProvider::response(ChatMessage::assistant("收尾")),
+        ]));
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+        let loop_executor = executor.clone();
+        let handle = tokio::spawn(run_agent_loop(
+            provider,
+            loop_executor,
+            Vec::new(),
+            vec![ChatMessage::user("读 .env")],
+            "fake-model".to_string(),
+            1024,
+            5,
+            tx,
+        ));
+
+        let (respond, target) = loop {
+            match rx.recv().await {
+                Some(AppEvent::ApprovalRequired {
+                    respond,
+                    path_target,
+                    ..
+                }) => break (respond, path_target),
+                Some(AppEvent::ToolCallResult { content, .. }) => {
+                    panic!("未获授权就执行了工具: {}", content)
+                }
+                Some(_) => {}
+                None => panic!("未发出审批请求"),
+            }
+        };
+        let target = target.expect("受保护文件的拒绝应给出可放行路径");
+        assert!(
+            target.replace('\\', "/").to_lowercase().ends_with(".env"),
+            "路径应是执行器归一化后的那个受保护文件，实际: {}",
+            target
+        );
+
+        respond.send(TuiApproval::Path).unwrap();
+        let result = loop {
+            match rx.recv().await {
+                Some(AppEvent::ToolCallResult {
+                    success, content, ..
+                }) => break (success, content),
+                Some(_) => continue,
+                None => panic!("授权后循环提前结束"),
+            }
+        };
+        assert!(result.0, "授权该路径后应执行成功，实际: {}", result.1);
+
+        handle.await.unwrap();
+
+        // 落盘：只有一条，且就是那个精确文件（不是 `目录/**`）
+        let saved = sinocode_core::path_allowlist::load(dir.path());
+        assert_eq!(
+            saved.len(),
+            1,
+            "应只登记用户点名的那一条，实际: {:?}",
+            saved
+        );
+        assert!(saved[0].replace('\\', "/").to_lowercase().ends_with(".env"));
+
+        // 范围：同项目的另一个受保护文件不受影响
+        assert!(
+            executor
+                .check_permission(
+                    "read_file",
+                    &serde_json::json!({"path": "config/secret.txt"})
+                )
+                .is_some(),
+            "路径授权不应顺带放开项目里的其它受保护文件"
         );
     }
 

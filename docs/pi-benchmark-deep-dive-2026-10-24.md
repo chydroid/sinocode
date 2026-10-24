@@ -514,7 +514,7 @@ SinoCode 的服务端不弱：HTTP 24 路由、SSE 六类事件、`Last-Event-ID
 - **三处调用点改为可变 args**：`agent/tool_execution.rs:1518,1571`、`agent/async_tools/impl_step.rs:355,422`、`agent/async_tools/impl_step.rs:618,674`。改写发生在 `check_config_protection` 与 `check_sandbox_guard` **之前**（`tool_execution.rs:1576,1582`、`impl_step.rs:425,438`、`impl_step.rs:685,698`），后续门禁读的就是改写后的参数——钩子不能借改写绕过配置保护或沙箱守卫。
 - **已知边界**：`missing_params_message`（`tool_execution.rs:1565`）在 PreToolUse **之前**判定，钩子补不上模型漏掉的必填参数（那条调用已在更早的分支被跳过）；`impl_step.rs` 的参数 JSON 解析失败分支同理——改写只在参数已是合法 JSON 时生效。
 
-验证：core 新增 7 项（`agent/tests/part2.rs:4852-4978`）——4 项纯函数钉住规则（整体替换、非对象忽略、首个胜出、无补丁即 no-op），3 项经真 `HookManager` 的端到端（`echo deny` 拦截且不动入参、`echo ok` 放行且不动入参、`{"decision":"modify","updatedInput":{...}}` 真正替换入参）。端到端那条用临时文件 + `type`/`cat`（`part2.rs:4833`）让钩子把 JSON 原样打到 stdout：`powershell -NoProfile -Command "Write-Output '<json>'"` 在本机实测不可行——执行器用 `cmd /C <整条命令>` 起进程，参数转义会把载荷里的 `"` 变成 `\"`，钩子 stdout 不再是合法 JSON，解析按纯文本协议回退（放行但无改写），链路走不到改写这一环。合并计数：`cargo test --workspace --lib --bins` 3,546 项通过，`cargo test -p sinocode-core --tests` 2,239 项通过，clippy 全工作区只剩 1 条存量告警（见下），体积棘轮 452 文件 / 10 预警通过。
+验证：core 新增 7 项（`agent/tests/part2.rs:4841-4967`）——4 项纯函数钉住规则（整体替换、非对象忽略、首个胜出、无补丁即 no-op），3 项经真 `HookManager` 的端到端（`echo deny` 拦截且不动入参、`echo ok` 放行且不动入参、`{"decision":"modify","updatedInput":{...}}` 真正替换入参）。端到端那条用临时文件 + `type`/`cat`（`part2.rs:4822`）让钩子把 JSON 原样打到 stdout：`powershell -NoProfile -Command "Write-Output '<json>'"` 在本机实测不可行——执行器用 `cmd /C <整条命令>` 起进程，参数转义会把载荷里的 `"` 变成 `\"`，钩子 stdout 不再是合法 JSON，解析按纯文本协议回退（放行但无改写），链路走不到改写这一环。合并计数：`cargo test --workspace --lib --bins` 3,546 项通过，`cargo test -p sinocode-core --tests` 2,239 项通过，clippy 全工作区只剩 1 条存量告警（就是下面那条，已按确认删除），体积棘轮 452 文件 / 10 预警通过。
 
 **顺带发现的存量缺陷（本轮已按确认删除）**：`agent/tests/part2.rs` 的 `pnt_json_cmd`（HEAD 即存在、全仓库零调用，也就是上面那条 clippy 存量告警）Windows 分支正是那种不可行的写法——`cmd /C` 的引号转义决定它**从未可能**吐出合法 JSON。将来谁拿它写 PrepareNextTurn 的 JSON 钩子测试，会得到「放行但没有改写」的假通过。已删除，需要时改用上面的临时文件方案；删后 `cargo clippy --workspace --all-targets` **零告警**（此前一直是这一条存量噪音）。
 
@@ -623,7 +623,7 @@ Pi 有一套独立的终端 UI 框架（`packages/tui` 约 1.96 万行、44 个�
 
 1. **编辑器升级**（最高 ROI）：多行、粘贴标记、undo/redo、kill-ring、词移动、`@` 文件与 slash 参数模糊补全、Ctrl+G 外部编辑器。可以换 reedline 或自研组件。→ **第一批已完成**（词移动 + kill-ring + undo + 撤销栈，§9.6）；多行缓冲、粘贴折叠、模糊补全、外部编辑器未做。
 2. **流式期间保持输入可用**：提交入 steer/follow-up 队列，队列可见可取回，Esc 与中断解耦。这是从「命令行」变成「会话式 agent」的关键。→ **TUI follow-up 队列已完成**（§9.5）；steer（注入运行中的循环）与默认行式 REPL 的非阻塞输入未做。
-3. **工具卡片化 + 内联审批**：按 toolCallId 聚合参数/部分结果/diff，默认折叠，可展开；补齐 TUI 缺失的审批分支（当前是功能缺口，不只是体验问题）。→ **审批分支已完成**（§9.4），卡片化未做。
+3. **工具卡片化 + 内联审批**：按 toolCallId 聚合参数/部分结果/diff，默认折叠，可展开；补齐 TUI 缺失的审批分支（当前是功能缺口，不只是体验问题）。→ **审批分支已完成**（§9.4），**路径粒度授权与白名单持久化闭环已完成**（§9.7），**「始终允许」跨会话持久化已完成**（§9.8）；`[p]`/`[s]` 两档按键的可用性由执行器回答（`[a]` 的同款闸门见 §9.8 边界 1），卡片化未做。
 4. **键位配置化**：Action 枚举 + 默认表 + JSON 覆盖 + 冲突检测 + `/hotkeys`。
 5. **渲染内核统一**：抽 Component/ChatDocument/EditorHost/StatusBar 四层；默认主屏增量渲染，`--tui` 作为全屏变体。
 6. **宽度与测试工程化**：`unicode-width`、resize 全量重绘、CJK/ANSI/超宽行/长输出快照测试。
@@ -647,7 +647,7 @@ Pi 有一套独立的终端 UI 框架（`packages/tui` 约 1.96 万行、44 个�
 **已知边界（未处理，非本轮引入）**：
 1. **工具卡片化仍未做**——参数/部分结果/diff 仍不按 toolCallId 聚合；审批是一条独立的 6 行栏（`Constraint::Length(6)` 插拔），不是 Pi 那种内联在对话流里、可展开的卡片。§9.2 #2 的 follow-up 队列已落地（§9.5），#1 编辑器升级未开工。
 2. `check_permission` 对危险命令返回 `Some(reason)`，TUI 于是**先问**、用户批准后执行器仍按 `is_dangerous_command` 硬拒（`impl_core.rs:1246`，注释写着「绝不弹窗」）。core 走同一组合，所以 TUI 现在与 core 一致，但两条规则本身在「危险命令要不要出现在审批里」上互相矛盾，值得单独立项收口。
-3. GUI 独有的 `ApprovedWithPath`（按路径粒度放行）在 TUI 折叠成了工具级 `Session`，粒度粗于 GUI；`trusted_tools` / 命令规则的**跨会话落盘**仍只在 core 侧（`pub(super)`），TUI 的会话级授权不持久。
+3. GUI 独有的 `ApprovedWithPath`（按路径粒度放行）在 TUI 折叠成了工具级 `Session`，粒度粗于 GUI；`trusted_tools` / 命令规则的**跨会话落盘**仍只在 core 侧（`pub(super)`），TUI 的会话级授权不持久。→ 前半条**已由 §9.7 补齐**（TUI 新增 `[p]` 路径粒度授权，且路径白名单的读写抽成 `sinocode-core/src/path_allowlist.rs` 供三个前端共用）；后半条**已由 §9.8 补齐**（TUI 新增 `[s]`「始终允许」，落 `~/.sinocode/permissions.json` 的 allow 列表；落点与 core 不同是刻意的，见 §9.8 第一条）。
 4. core AgentLoop 自己的三处审批落地（`run_loop.rs:1631/1833`、`impl_step.rs:976`）未改用到 `approve_once/approve_for_session`——它靠 `temp_approved_tools` 的一轮生命周期，语义等价但仍是第二份实现。
 
 ### 9.5 实施状态：TUI 生成期间输入可用（已完成，待 v1.0.505 发布）
@@ -677,6 +677,50 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 **验证**：`tui_edit::tests` 6 项（词边界含 CJK 与空白、`word_end`/`word_start` 往返、字节边界与越界请求、ring 封顶与最新优先、撤销栈顺序与封顶）；`tui::tests` 新增 5 项（`Ctrl+W`→`Ctrl+Y` 贴回、`Ctrl+K`/`Ctrl+U` 分段进环、`Ctrl+←→` 与裸方向键的区别、`Ctrl+Z` 连续撤销敲字与删除、未绑定 Ctrl 组合不泄漏字母）。全量门：`cargo test --workspace --lib --bins` 3,539 通过 / 0 失败；clippy 仍只剩历史 `pnt_json_cmd`；棘轮 452 文件 / 10 预警（`tui_edit.rs` 尚未纳入统计，因为棘轮走 `git ls-files`，只算已暂存文件）。**没有真机按键回归**：crossterm 的 Ctrl/Alt 修饰键在不同终端（Windows Terminal / conhost / VS Code 终端）投递行为不一致，本轮只覆盖到纯函数与按键分发层。
 
 **下一批（未做）**：多行缓冲（现在 Enter 永远发送，换行只能靠 ``` 围栏；`render_input_box` 的行列换行也只按单行宽度取整，插了 `\n` 光标行号就会错）、粘贴折叠、`@` 文件与 slash 参数模糊补全、`Ctrl+G` 外部编辑器、键位配置化（§9.2 #4）。
+
+### 9.7 实施状态：TUI 路径粒度授权 + 路径白名单持久化闭环（已完成，待 v1.0.505 发布）
+
+§9.4 落地时留下一句「刻意只做三档：GUI 的『按路径加白名单』需要输入框与规则持久化，不属于终端里的最小可用集」。本轮把这句话作废——**不是因为终端需要输入框**，而是因为可放行路径本就不该由用户输入：执行器已经知道是哪个文件被拦，界面只要照它给的写。
+
+顺带挖出一个更值钱的问题：这份持久化一直是**有人写、没人读**。`save_path_allowlist` 在 core 审批分支里被调（`agent/run_loop.rs:1886`），而 `load_path_allowlist` 在全仓库**零调用**——用户在 GUI 上点过的「允许该路径」，下次启动一条都不生效。
+
+- **判定权归执行器，界面不猜参数**：
+  - `executor/impl_core.rs` 把内联的路径参数名数组提成 `ToolExecutor::PATH_ARG_KEYS`（`impl_core.rs:402`，`file_path/path/file/source/destination`），`check_permission` 与新的 `path_grant_target` 共用同一份——两套列表一旦漂移，就会出现「审批框上给了路径按键，但那个参数其实不是本次拒绝的原因」。
+  - `check_path_permission` 尾部的受保护文件判定抽成 `protected_path_hit()`（`impl_core.rs:625`），返回归一化后的绝对路径。**只有这一类拒绝能被白名单解开**：`is_path_allowlisted` 只在这一处被查，沙箱越界（`impl_core.rs:585`）与路径遍历（`:598`）都不查白名单。
+  - `pub fn path_grant_target(&self, args)`（`executor/approval.rs:145`）遍历 `PATH_ARG_KEYS`，返回第一个「命中受保护文件且尚未放行」的路径；解不开就返回 `None`。
+  - `ToolContext::path_allowlist_snapshot()`（`types.rs:1451`）：`RwLock` 快照 + 锁毒化处理收敛到字段所属处，core 与 TUI 两处落盘不再各抄一遍。
+- **落盘/读回单一规则**：新增 `crates/sinocode-core/src/path_allowlist.rs`（138 行）——`file_for`/`load`/`save`，不存在或内容损坏一律 warn + 空表（坏白名单只等于「授权读不回来」，不该阻断启动）。`file_for` 先 `canonicalize` 项目根再拼路径：core 的 `project_root` 是 canonical 过的，TUI 只有 `ToolContext::working_dir`（`--project` 传什么就是什么，可能是 `.`），不归一就会写出两份文件。`AgentLoop` 那两个方法改成薄封装。
+- **三处读回接线**：CLI `main.rs:759-760`、GUI `commands/chat.rs:396-398`（都紧跟 `load_trusted_tools()`）、TUI `run_tui()` 开头（`tui.rs:2141-2147`）。TUI 必须自己加载——`main.rs` 的那套装配属于 AgentLoop，而 TUI 分支在它之前就 `return` 了，两者用的是不同生命周期。
+- **TUI 侧**：`TuiApproval::Path` + `[p]` 键（`handle_approval_key`，`tui.rs:483` 起），**仅当** `path_target.is_some()` 时才算回答（否则按键被吞掉，不给兑现不了的承诺）；审批条多一行「可放行路径」，用户看得见放开的到底是哪个文件（`render_approval_bar`；条高随这一行的有无在 6/7 之间切换——原来固定 6 行 = 2 边框 + 4 内容，直接加一行会把最底下的按键提示裁掉，等于加了个没人看得见的新键）；授权动作 = `allow_path(执行器给的那一条)` + `path_allowlist::save()` + `approve_once`（守卫仍在本次执行后 drop）。落盘失败只 warn，不回滚本次放行（内存已生效，下次启动重新确认即可）。
+- **范围刻意收窄**：登记的是那**一个精确文件路径**，不是 `目录/**`——同项目里的另一个受保护文件必须照常拒（测试 `agent_loop_path_grant_unblocks_only_the_named_file` 与 `path_grant_target_names_the_blocked_protected_file` 各钉一半）。工具名只做**本次**放行（守卫在执行后 drop），也不写进 `trusted_tools.json`——路径授权不会顺带把该工具长期放开，这点与 core 的 `ApprovedWithPath` 分支同语义（`run_loop.rs:1859-1865` 明确注释「不把工具名加入 trusted_tools / runtime_overrides」）。
+
+**验证**：tools 新增 2 项（可放行路径由执行器点名 / 沙箱越界·遍历·普通文件·无路径参数都不给）；core 新增 6 项（`path_allowlist` 往返、空表落盘、缺文件·坏 JSON·错形状都降级为空、相对根与绝对根指向同一文件）；cli 新增 2 项（`[p]` 只在有 target 时算回答、端到端授权后读成功且只落一条精确模式且另一受保护文件仍拒）。全量门：`cargo test --workspace --lib --bins` **3,556** 通过 / 0 失败（§9.6 以来 +17，其中本轮 +10），`cargo test -p sinocode-core --tests` 2,245 通过，`cargo clippy --workspace --all-targets` **零告警**，棘轮 462 文件 / 10 预警无新增（`path_allowlist.rs` 本轮暂未计入——棘轮走 `git ls-files`，只算已跟踪文件）。**体积信号**：`tui.rs` 到 2,969 行，离 3,000 预警线只剩 31 行；下一轮再往 TUI 加功能前应先把 `render_*` 系列拆出去（与 §9.2 #5 的渲染内核统一是同一件事）。
+
+**已知边界**：撤销白名单仍没有 UI 入口（`/permissions` slash 只管工具规则，不管 `path_allowlist.json`），用户要撤销只能手改文件——与本轮之前相同，只是现在改文件真的有效了。GUI 的输入框仍可写 `目录/**` 这类宽模式，TUI 只给精确文件；两者是同一份集合的两种粒度，不是两套规则。**没有真机审批回归**：`[p]` 的可用性由单元测试钉住，终端里的实际按键投递仍未测（同 §9.6 的说明）。
+
+**下一个自然步（未做，登记为 §9.8 候选）**：TUI 的「本会话都允许」目前只活在内存里，退出即忘；接 `~/.sinocode/permissions.json` 持久化（`cli/src/runtime.rs` 已有 `load/save_permission_rules`，路径算在函数内部，测试需要先注入路径变体以免写真实 HOME）才是「始终允许」。
+
+### 9.8 实施状态：TUI「始终允许」落 permissions.json（已完成，待 v1.0.505 发布）
+
+§9.7 末尾登记的那条候选本轮落地。原缺口：TUI 的审批只有「本次」和「本会话」两档，全部活在进程内存里，退出即忘——终端用户没有任何「以后别再问了」的出口；而 GUI/core 那一档（`ApprovedAll`）写的是 `trusted_tools.json` + 沙箱命令规则，TUI 两条都够不着（没有 `AgentLoop`，`create_executor` 也没注入 `sandbox_guard`）。
+
+- **落点由「谁读它」决定，不由「哪里现成」决定**：`~/.sinocode/permissions.json` 是 `create_executor` 装配执行器时读进 `PermissionRules` 的那一份（`cli/src/runtime.rs:109`），也是 `/permissions add` 一直在写的那一份。写 `trusted_tools.json` 对 TUI 就是第二个「有人写、没人读」（§9.7 刚清掉的那个坑）。
+- **写入动作收敛成一个**：`save_permission_rules` 的落盘拆出 `save_permission_rules_to(path, rules)`，新增 `add_persistent_allow_rule(path, rules, tool_name)`（`runtime.rs:246`）——就地改内存 allow、去重、落盘，返回是否新增。**路径是参数**不是内部算的：测试绝不能写真实 `~/.sinocode/`（那是用户数据），`/permissions add` 与 `[s]` 则共用同一个函数和同一个 JSON 形状。
+- **`[s]` 的可用性同样交给执行器**（本轮最值钱的一条）：新增 `ToolExecutor::allow_rule_can_unblock(tool_name, args)`（`executor/approval.rs:111`）——把当前规则表克隆一份、追加 `[s]` 真正会写进去的那条（工具名进 allow），再走**同一条**门禁顺序，能过才算「这个键值得亮」。为此把 `check_permission` 的实现体提成 `permission_rejection(tool, args, rules)`（`impl_core.rs:414` 与 `:428`）。**为什么不另写一份判定**：抄一份顺序就会与真实门禁漂移，于是「始终允许」又变成猜——这正是 §9.4 以来反复出现的那类 bug。
+- **为什么必须门控**：allow 规则在门禁里排在 `is_dangerous_command`、`check_path_permission`（受保护文件 / 沙箱越界 / 路径遍历）、Plan Mode **之后**，也排在 deny 之后。这些拒绝写进 permissions.json 也照样被拒；不门控就是给用户一个按了不生效的按钮，与 §9.7 里 `[p]` 的假承诺是同一个错误的两个方向。
+- **落盘失败不回滚**：内存里的 allow 已经改了，本次照用户的意思执行；只是下次启动还要再问一遍。悄悄收回已经给出去的授权更糟。
+- **界面**：`TuiApproval::Always` + `[s]`（`handle_approval_key`，随 `can_persist_allow` 增删），键位标签压短为「始终允许 / 允许该路径」——两个条件键同时出现时整行约 54 字符，再长就会在窄面板里折行、被固定条高裁掉（同 §9.7 的 6/7 行教训）。
+
+**验证**：tools +2（`allow_rule_can_unblock`：ask 规则→可持久化，deny / 危险命令 / 受保护文件→不可；已有 allow 时结论不变且不重复问）；cli `runtime::tests` +3（三张列表往返且自动建父目录、`[s]` 内存与磁盘是同一条且不清空别的列表、写盘失败仍保留已生效的放行）；cli `tui::tests` +1（`[s]` 只在规则真能解开时才算回答，否则按键被吞掉）。全量门：`cargo test --workspace --lib --bins` **3,562** 通过 / 0 失败（§9.7 以来 +6），`cargo test -p sinocode-core --tests` 2,245，`cargo clippy --workspace --all-targets` **零告警**，棘轮 462 文件 / **11 预警**（新增的一条正是 `crates/sinocode-cli/src/tui.rs` 3,069 行，越过 3,000 预警线）。
+
+**已知边界**：
+1. **`[a]`（本会话都允许）没有同款闸门**：受保护文件、危险命令这类拒绝里按 `a` 只是把工具名放进 `runtime_overrides`，下一次 `check_permission` 仍先跑安全门 → 还会再问。补法是同一个技巧——把 `permission_rejection` 的 `is_user_approved` 也参数化，再加一个 `session_grant_can_unblock`。登记为 §9.9 候选。
+2. **工具名级 allow 是宽授权**：`run_command` 进 allow 等于之后所有非危险命令都不再问。这与 core 的 `ApprovedAll` 同粒度（不是「这一条命令」），界面写的是「始终允许」而没有假装只放开一条。更细的 specifier 形态（`Bash(git status)`，`matches_specifier` 已支持命令 glob）留给带命令展示的宽授权对话框。
+3. **命令级持久化不在本轮**：`/permissions add allow Bash(git status)` 与 `config.general.allowed_commands` 仍是命令白名单的入口。
+4. **白名单/规则的撤销入口仍在 slash**：审批条上不提供「查看现有规则」；`path_allowlist.json` 依旧没有 UI 撤销（§9.7 同条）。
+5. **没有真机审批回归**：`[s]`/`[p]` 的可用性由单元测试钉住，终端按键投递仍未测（同 §9.6）。
+6. **`tui.rs` 已过 3,000 行预警**：下一轮再往 TUI 加东西前，必须先把 `render_*` / 审批条拆出去（与 §9.2 #5 渲染内核统一是同一件事）。
+
 
 
 ---
@@ -784,7 +828,9 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 - 扩展资源解析层（优先级 + 冲突诊断）（**已完成，待 v1.0.505 发布**，见 §7.3 实施状态；extensions 与 settings.json hooks 尚未接线）
 - Marketplace 可复现安装（ref/SHA/回滚）（**已完成，待 v1.0.505 发布**，见 §7.4 实施状态；依赖解析与 GUI 来源展示尚未接线）
 - Hook 结构化协议（**已完成，含 `PreToolUse` 的 `updatedInput` 端到端接线，待 v1.0.505 发布**，见 §7.7 实施状态；事件名与 Pi 的全量对齐、第二套 core 死引擎的废弃尚未做）
-- TUI 审批补全（**已完成，待 v1.0.505 发布**，见 §9.4 实施状态；工具卡片化、`ApprovedWithPath` 路径粒度、TUI 侧授权持久化尚未做）
+- TUI 审批补全（**已完成，待 v1.0.505 发布**，见 §9.4 实施状态；工具卡片化尚未做）
+- TUI 路径粒度授权 + 路径白名单持久化闭环（**已完成，待 v1.0.505 发布**，见 §9.7 实施状态；撤销白名单的 UI 入口尚未做）
+- TUI「始终允许」落 `permissions.json`（**已完成，待 v1.0.505 发布**，见 §9.8 实施状态；`[a]` 的同款可用性闸门、specifier 级细授权、`tui.rs` 拆分尚未做）
 - TUI 流式期间输入可用 + follow-up 队列（**已完成，待 v1.0.505 发布**，见 §9.5 实施状态；steer 注入运行中循环、默认 REPL 非阻塞输入尚未做）
 - TUI 编辑器第一批（词移动 + kill-ring + undo）（**已完成，待 v1.0.505 发布**，见 §9.6 实施状态；多行缓冲、粘贴折叠、`@`/slash 模糊补全、Ctrl+G 外部编辑器尚未做）
 

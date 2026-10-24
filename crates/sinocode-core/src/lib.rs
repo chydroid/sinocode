@@ -64,6 +64,7 @@ pub mod outcomes;
 pub mod overnight;
 pub mod oversized_compaction;
 pub mod parallelism_budget;
+pub mod path_allowlist;
 pub mod perf;
 pub mod persistent_memory;
 pub mod pipeline;

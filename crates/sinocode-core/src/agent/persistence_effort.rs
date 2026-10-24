@@ -9,59 +9,30 @@ impl AgentLoop {
     // 信任工具持久化
     // =========================================================================
 
-    /// 保存信任工具列表到磁盘
+    /// 保存路径白名单到 `<project>/.sinocode/path_allowlist.json`
     ///
-    /// v1.0.437：把路径白名单持久化到 `.sinocode/path_allowlist.json`。
+    /// v1.0.437：把用户确认过的路径模式持久化，与 `trusted_tools.json` 分开存储：
+    /// 前者是**用户逐条确认的路径模式**（可能含敏感路径，不宜混进工具信任列表），
+    /// 后者是工具名。分开的好处是用户能分别查看与撤销。
     ///
-    /// 与 `trusted_tools.json` 分开存储：前者是**用户逐条确认的路径模式**
-    /// （可能含敏感路径，不宜混进工具信任列表），后者是工具名。
-    /// 分开的好处是用户能分别查看与撤销。
+    /// 落盘逻辑本身在 `crate::path_allowlist`（自由函数）——TUI/GUI 的审批也要写
+    /// 同一份文件，却没有当时那个 `AgentLoop` 实例，规则只能有一份。
     pub(super) async fn save_path_allowlist(&self) -> CoreResult<()> {
-        let trusted_dir = self.project_root.join(".sinocode");
-        if let Err(e) = tokio::fs::create_dir_all(&trusted_dir).await {
-            warn!("创建 .sinocode 目录失败: {}", e);
-            return Err(CoreError::IoError(e));
-        }
-        let patterns = {
-            let ctx = self.executor.context();
-            match ctx.path_allowlist.read() {
-                Ok(g) => g.clone(),
-                Err(p) => p.into_inner().clone(),
-            }
-        };
-        let path = trusted_dir.join("path_allowlist.json");
-        let data =
-            serde_json::to_string_pretty(&patterns).map_err(CoreError::SerializationError)?;
-        tokio::fs::write(&path, data)
-            .await
-            .map_err(CoreError::IoError)?;
-        debug!("路径白名单已保存到 {:?}（{} 条）", path, patterns.len());
-        Ok(())
+        crate::path_allowlist::save(
+            &self.project_root,
+            &self.executor.context().path_allowlist_snapshot(),
+        )
     }
 
     /// v1.0.437：启动时加载路径白名单。
+    ///
+    /// 必须由每个前端在装配阶段显式调用：`save` 只写文件，若不读回来，
+    /// 用户确认过的路径下次启动就失效（这份持久化长期处于「有人写、没人读」状态）。
     pub async fn load_path_allowlist(&mut self) {
-        let path = self
-            .project_root
-            .join(".sinocode")
-            .join("path_allowlist.json");
-        if !path.exists() {
+        let patterns = crate::path_allowlist::load(&self.project_root);
+        if patterns.is_empty() {
             return;
         }
-        let data = match tokio::fs::read_to_string(&path).await {
-            Ok(d) => d,
-            Err(e) => {
-                warn!("读取路径白名单失败: {}", e);
-                return;
-            }
-        };
-        let patterns: Vec<String> = match serde_json::from_str(&data) {
-            Ok(p) => p,
-            Err(e) => {
-                warn!("解析路径白名单失败（已忽略）: {}", e);
-                return;
-            }
-        };
         let ctx = self.executor.context();
         for p in &patterns {
             ctx.allow_path(p);

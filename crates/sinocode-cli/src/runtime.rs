@@ -211,6 +211,15 @@ pub(crate) fn load_permission_rules_with_settings(project_dir: &Path) -> Permiss
 /// 保存权限规则到 ~/.sinocode/permissions.json
 pub(crate) fn save_permission_rules(rules: &PermissionRules) -> anyhow::Result<()> {
     let path = permissions_file_path().ok_or_else(|| anyhow::anyhow!("无法获取用户主目录"))?;
+    save_permission_rules_to(&path, rules)
+}
+
+/// 把规则集写到**指定路径**
+///
+/// 路径单列出来是因为「写到真实 `~/.sinocode`」这件事没法在测试里做：
+/// `/permissions add`、TUI 的「始终允许」和它们的测试都需要同一个落盘动作，
+/// 但只有前者可以碰真用户目录。
+pub(crate) fn save_permission_rules_to(path: &Path, rules: &PermissionRules) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -220,6 +229,115 @@ pub(crate) fn save_permission_rules(rules: &PermissionRules) -> anyhow::Result<(
         "ask": rules.ask,
     });
     let content = serde_json::to_string_pretty(&json)?;
-    std::fs::write(&path, content)?;
+    std::fs::write(path, content)?;
     Ok(())
+}
+
+/// 「始终允许」某个工具：加进 allow 列表（就地生效）并落盘，返回是否新增
+///
+/// 与 TUI 的「本会话都允许」是两档：那一档只动 `runtime_overrides`（进程内），
+/// 这一档动的是 `permissions.json`，重启后仍有效，所以必须说清楚放开的范围——
+/// 它放开的是**工具名**，不是这个工具能做的所有事：`check_permission` 里的
+/// `is_dangerous_command`、`check_path_permission`、配置保护都在规则判定之前跑
+/// （`impl_core.rs:407-440` 的注释就是这条边界），命令白名单也照旧生效。
+///
+/// 落盘失败**不回滚**内存里的规则：本次会话已经按用户的意思放开，只是下次启动
+/// 要重新确认；把已经给出去的授权悄悄收回来更糟。
+pub(crate) fn add_persistent_allow_rule(
+    path: &Path,
+    rules: &Arc<std::sync::RwLock<PermissionRules>>,
+    tool_name: &str,
+) -> anyhow::Result<bool> {
+    let (added, snapshot) = {
+        let mut guard = rules.write().unwrap_or_else(|e| e.into_inner());
+        let added = !guard.allow.iter().any(|r| r == tool_name);
+        if added {
+            guard.allow.push(tool_name.to_string());
+        }
+        (added, guard.clone())
+    };
+    save_permission_rules_to(path, &snapshot)?;
+    Ok(added)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{add_persistent_allow_rule, save_permission_rules_to};
+    use sinocode_tools::types::PermissionRules;
+    use std::sync::{Arc, RwLock};
+
+    /// 从磁盘读回规则集（`load_permission_rules` 钉死在真实 `~/.sinocode`，测试不能用）
+    fn read_back(path: &std::path::Path) -> PermissionRules {
+        let content = std::fs::read_to_string(path).expect("规则文件应已写出");
+        let value: serde_json::Value = serde_json::from_str(&content).expect("应是合法 JSON");
+        PermissionRules::from_json(&value)
+    }
+
+    #[test]
+    fn three_lists_survive_a_save_load_round_trip() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // 父目录不存在：写规则时要顺手建出来，否则 /permissions add 首次使用就会失败
+        let path = dir.path().join(".sinocode").join("permissions.json");
+
+        let rules = PermissionRules {
+            allow: vec!["read_file".to_string()],
+            deny: vec!["write_file".to_string()],
+            ask: vec!["run_command".to_string()],
+        };
+        save_permission_rules_to(&path, &rules).unwrap();
+
+        let loaded = read_back(&path);
+        assert_eq!(loaded.allow, rules.allow);
+        assert_eq!(loaded.deny, rules.deny);
+        assert_eq!(loaded.ask, rules.ask);
+    }
+
+    /// 「始终允许」的落点：磁盘上那条规则必须与内存里生效的是同一条
+    ///
+    /// 分两半验证：只测落盘会漏掉「内存没改 → 本次仍被问」，只测内存会漏掉
+    /// 「重启后规则消失」。这两件事对用户是同一次授权。
+    #[test]
+    fn persistent_allow_rule_lands_in_memory_and_on_disk() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("permissions.json");
+        let rules = Arc::new(RwLock::new(PermissionRules {
+            allow: vec![],
+            deny: vec!["web_search".to_string()],
+            ask: vec![],
+        }));
+
+        assert!(
+            add_persistent_allow_rule(&path, &rules, "run_command").unwrap(),
+            "首次添加应报告新增"
+        );
+        assert!(
+            !add_persistent_allow_rule(&path, &rules, "run_command").unwrap(),
+            "重复的「始终允许」不应堆出第二条相同规则"
+        );
+
+        assert_eq!(rules.read().unwrap().allow, vec!["run_command".to_string()]);
+        let loaded = read_back(&path);
+        assert_eq!(loaded.allow, vec!["run_command".to_string()]);
+        // 追加 allow 不能把别的列表冲掉
+        assert_eq!(loaded.deny, vec!["web_search".to_string()]);
+    }
+
+    /// 落盘失败时内存里的授权保持不动
+    ///
+    /// 回滚会更糟：用户已经点头放开，悄悄收回去只会让下一次调用莫名其妙又被拦。
+    #[test]
+    fn a_failed_write_keeps_the_grant_that_already_took_effect() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // 父路径指向一个普通文件，create_dir_all 必然失败
+        std::fs::write(dir.path().join("blocker"), b"x").unwrap();
+        let path = dir.path().join("blocker").join("permissions.json");
+        let rules = Arc::new(RwLock::new(PermissionRules::default()));
+
+        assert!(add_persistent_allow_rule(&path, &rules, "edit_file").is_err());
+        assert_eq!(
+            rules.read().unwrap().allow,
+            vec!["edit_file".to_string()],
+            "写盘失败不该撤销本次会话已给出去的放行"
+        );
+    }
 }

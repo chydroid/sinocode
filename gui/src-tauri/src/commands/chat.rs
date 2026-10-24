@@ -393,6 +393,10 @@ pub(crate) async fn send_message(
     // 使执行器 check_permission 跳过已信任工具，避免每次会话都弹出权限对话框
     agent.load_trusted_tools().await;
 
+    // 加载用户逐条确认过的路径白名单（从 .sinocode/path_allowlist.json）
+    // core 审批分支的「允许该路径」会写这份文件；不读回来就等于授权只在当次会话有效
+    agent.load_path_allowlist().await;
+
     // 设置路由器
     {
         let router = state.router.read().await;

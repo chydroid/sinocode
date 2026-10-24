@@ -394,6 +394,14 @@ impl ToolExecutor {
             .clone()
     }
 
+    /// 工具参数里表示「目标文件路径」的键名
+    ///
+    /// `check_permission`（做拒绝判定）与 `path_grant_target`（给 UI 找可放行路径）
+    /// 必须用同一份列表：两套列表一旦漂移，就会出现「审批框上给了路径授权按键，
+    /// 但那个参数其实不是本次拒绝的原因」——用户按了却仍被拒。
+    pub(super) const PATH_ARG_KEYS: &'static [&'static str] =
+        &["file_path", "path", "file", "source", "destination"];
+
     /// 预检查工具是否会因权限被拒绝（不实际执行工具）
     ///
     /// 在 `step_decide` 阶段调用，用于在实际执行前检测权限问题，
@@ -404,6 +412,25 @@ impl ToolExecutor {
     /// - `None`: 工具可以执行（权限检查通过）
     /// - `Some(reason)`: 工具会被拒绝，`reason` 是拒绝原因
     pub fn check_permission(&self, tool_name: &str, args: &serde_json::Value) -> Option<String> {
+        let rules = self
+            .permission_rules
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.permission_rejection(tool_name, args, &rules)
+    }
+
+    /// `check_permission` 的实现体，权限规则表由调用方给定
+    ///
+    /// 拆出来只为一件事：让 `allow_rule_can_unblock` 能在**同一条判定顺序**上试跑
+    /// 「allow 里多了这条工具名」的结果。另抄一份顺序就会与真实门禁漂移，
+    /// 「始终允许」的按键又会变成猜。
+    pub(super) fn permission_rejection(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        rules: &crate::types::PermissionRules,
+    ) -> Option<String> {
         // 用户已运行时授权的工具跳过审批对话框，但仍需通过安全检查
         // （is_dangerous_command、check_path_permission、check_config_protection）
         // 这是防止"授权一次后任意命令都通过"的关键安全边界
@@ -430,7 +457,7 @@ impl ToolExecutor {
 
         // 路径安全检查（对带路径参数的文件操作工具）——即使用户已授权也必须通过
         // 覆盖所有常见路径参数名：file_path/path/file、source/destination（move_file 等）
-        for key in &["file_path", "path", "file", "source", "destination"] {
+        for key in Self::PATH_ARG_KEYS {
             if let Some(file_path) = args.get(*key).and_then(|v| v.as_str()) {
                 if let Some(reason) = self.check_path_permission(file_path) {
                     return Some(reason);
@@ -477,11 +504,7 @@ impl ToolExecutor {
             .as_str()
             == "full";
         if !is_mcp_tool {
-            let decision = self
-                .permission_rules
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .check(tool_name, args);
+            let decision = rules.check(tool_name, args);
             match decision {
                 crate::types::PermissionDecision::Deny => {
                     return Some(format!("工具 '{}' 被权限规则拒绝", tool_name));
@@ -585,6 +608,31 @@ impl ToolExecutor {
 
         // 受保护文件检查
         // v1.0.437：全权模式放行（见 is_protected_file_hit 注释）
+        if self.protected_path_hit(file_path).is_some() {
+            return Some(format!("访问受保护文件被拒绝: {}", file_path));
+        }
+
+        None
+    }
+
+    /// 「命中受保护文件」时返回该路径归一化后的绝对形式，否则返回 `None`
+    ///
+    /// 抽出来的原因是：**只有这一类拒绝能被路径白名单解开**。
+    /// `is_path_allowlisted` 只在受保护文件判定里被查（沙箱边界与路径遍历两处
+    /// 都不查白名单，见 `check_path_permission` 前两段），所以「按路径放行有没有用」
+    /// 只能由这个函数回答。各前端（core AgentLoop、TUI、GUI）据此决定要不要给出
+    /// 路径授权按键，不在 UI 侧另写一套字符串猜测。
+    pub(super) fn protected_path_hit(&self, file_path: &str) -> Option<String> {
+        let path = Path::new(file_path);
+        let working_dir = PathBuf::from(&self.context.working_dir);
+        let is_full_permission_mode = self
+            .context
+            .permission_mode
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_str()
+            == "full";
+
         let full_path = normalize_path(&working_dir.join(path));
         let root_normalized = normalize_path(&working_dir);
         let relative_to_root = full_path
@@ -600,9 +648,8 @@ impl ToolExecutor {
             .context
             .is_path_allowlisted(&full_path.to_string_lossy())
         {
-            return Some(format!("访问受保护文件被拒绝: {}", file_path));
+            return Some(full_path.to_string_lossy().into_owned());
         }
-
         None
     }
 

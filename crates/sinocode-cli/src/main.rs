@@ -756,6 +756,8 @@ async fn main_inner() -> anyhow::Result<()> {
         al.set_memory_checkpoint(memory_cp);
         // 加载信任工具列表
         al.load_trusted_tools().await;
+        // 加载用户确认过的路径白名单（<project>/.sinocode/path_allowlist.json）
+        al.load_path_allowlist().await;
     }
 
     // ── 设置 Agent 努力级别 ──

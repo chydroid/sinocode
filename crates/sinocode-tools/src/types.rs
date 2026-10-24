@@ -1443,6 +1443,18 @@ impl ToolContext {
         }
     }
 
+    /// v1.0.437：读取当前白名单集合的副本（供持久化）
+    ///
+    /// 落盘的调用方不止 core AgentLoop —— TUI/GUI 的审批也要写同一份
+    /// `<project>/.sinocode/path_allowlist.json`。集合藏在 `RwLock` 后面，
+    /// 锁毒化的处理只能在字段所属处做一次，别让每个前端各抄一遍。
+    pub fn path_allowlist_snapshot(&self) -> Vec<String> {
+        match self.path_allowlist.read() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        }
+    }
+
     /// 读取命令空闲超时（秒），越界值就地钳制到合法区间 60..=900。
     /// 锁毒化时回退默认 180。
     pub fn command_idle_timeout(&self) -> u64 {

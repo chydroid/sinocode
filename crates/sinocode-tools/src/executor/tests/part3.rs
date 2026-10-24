@@ -2650,3 +2650,159 @@ fn approve_for_session_keeps_tool_and_command_allowed() {
         "只有命令类工具会写命令白名单"
     );
 }
+
+// ══════════════════════════════════════════════════════════════════
+// 路径粒度授权：可放行路径必须由执行器点名
+//
+// 各前端（core 审批分支、TUI 的 `[p]`）都要回答同一个问题：「这次拒绝，
+// 允许一个路径能不能解开」。答案只有受保护文件那一类 —— 沙箱越界与路径遍历
+// 根本不查白名单。判定放在这里，前端就不会各写一套参数名猜测，
+// 也不会给出「按了仍被拒」的假承诺。
+// ══════════════════════════════════════════════════════════════════
+
+fn protected_ex(temp: &TempDir) -> ToolExecutor {
+    let mut ctx = test_context(temp.path());
+    ctx.protected_files = vec![".env".to_string(), "config/secret.txt".to_string()];
+    ToolExecutor::new(Arc::new(ToolRegistry::default()), ctx)
+}
+
+#[test]
+fn path_grant_target_names_the_blocked_protected_file() {
+    let temp = TempDir::new().unwrap();
+    let ex = protected_ex(&temp);
+
+    let target = ex
+        .path_grant_target(&serde_json::json!({"path": ".env"}))
+        .expect("受保护文件的拒绝应给出一个可放行路径");
+    assert!(
+        target.replace('\\', "/").to_lowercase().ends_with(".env"),
+        "给出的是归一化后的绝对路径，实际: {}",
+        target
+    );
+    // 关键在于「按它授权真的能解开」：登记后同一路径不再被拒
+    ex.context().allow_path(&target);
+    assert!(
+        ex.check_permission("read_file", &serde_json::json!({"path": ".env"}))
+            .is_none(),
+        "路径登记后必须真的放行，否则这个 target 没有意义"
+    );
+    // 只放开点名的那一个：名单里的另一个文件仍被拒
+    assert!(
+        ex.path_grant_target(&serde_json::json!({"path": "config/secret.txt"}))
+            .is_some(),
+        "同项目的其它受保护文件不应被顺带放开"
+    );
+}
+
+#[test]
+fn path_grant_target_stays_silent_when_a_path_cannot_unlock_it() {
+    let temp = TempDir::new().unwrap();
+    let ex = protected_ex(&temp);
+
+    // 遍历：check_permission 会拒，但白名单帮不上忙
+    assert!(ex
+        .check_permission("read_file", &serde_json::json!({"path": "../x.txt"}))
+        .is_some());
+    assert!(
+        ex.path_grant_target(&serde_json::json!({"path": "../x.txt"}))
+            .is_none(),
+        "路径遍历不是白名单能解开的拒绝"
+    );
+
+    // 沙箱外的绝对路径：同样拒，但白名单不参战
+    let outside = TempDir::new().unwrap();
+    let far = outside.path().join("data.txt");
+    assert!(ex
+        .check_permission(
+            "read_file",
+            &serde_json::json!({"path": far.to_string_lossy()})
+        )
+        .is_some());
+    assert!(
+        ex.path_grant_target(&serde_json::json!({"path": far.to_string_lossy()}))
+            .is_none(),
+        "沙箱越界不是白名单能解开的拒绝"
+    );
+
+    // 普通文件与没有路径参数的调用：无路径可授权
+    assert!(ex
+        .path_grant_target(&serde_json::json!({"path": "src/main.rs"}))
+        .is_none());
+    assert!(ex
+        .path_grant_target(&serde_json::json!({"command": "ls"}))
+        .is_none());
+}
+
+// ══════════════════════════════════════════════════════════════════
+// 「始终允许」的可用性：一条 allow 规则到底解不解得开这次拒绝
+//
+// 与 `[p]` 同一套道理：前端亮按键之前必须先问执行器。allow 规则在门禁里排在
+// 危险命令、路径安全、Plan Mode 之后，也排在 deny 之后——那些拒绝写进
+// permissions.json 也照样被拦，按键亮出来就是假承诺。
+// ══════════════════════════════════════════════════════════════════
+
+#[test]
+fn always_grant_offers_itself_only_where_an_allow_rule_reaches() {
+    let temp = TempDir::new().unwrap();
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), test_context(temp.path()));
+    let args = serde_json::json!({"command": "git status"});
+
+    // 「按规则要问用户」正是 allow 规则接得住的那一档
+    *ex.permission_rules_handle().write().unwrap() = ask_rules(&["run_command"], &[]);
+    assert!(
+        ex.check_permission("run_command", &args).is_some(),
+        "ask 规则应先要求确认"
+    );
+    assert!(
+        ex.allow_rule_can_unblock("run_command", &args),
+        "加一条 allow 就能放开，界面该给出「始终允许」"
+    );
+
+    // deny 排在同名的 allow 之前：写规则解不开，也不该解得开
+    *ex.permission_rules_handle().write().unwrap() = ask_rules(&[], &["run_command"]);
+    assert!(
+        !ex.allow_rule_can_unblock("run_command", &args),
+        "deny 规则的拒绝不该被一条 allow 掩盖"
+    );
+
+    // 安全门跑在规则判定之前：危险命令与受保护文件都不吃 allow 规则
+    *ex.permission_rules_handle().write().unwrap() = ask_rules(&[], &[]);
+    let danger = serde_json::json!({"command": "rm -rf /"});
+    assert!(ex.check_permission("run_command", &danger).is_some());
+    assert!(
+        !ex.allow_rule_can_unblock("run_command", &danger),
+        "危险命令不是规则能放开的"
+    );
+
+    let guarded = protected_ex(&temp);
+    let env = serde_json::json!({"path": ".env"});
+    assert!(guarded.check_permission("read_file", &env).is_some());
+    assert!(
+        !guarded.allow_rule_can_unblock("read_file", &env),
+        "受保护文件要的是 `[p]`，不是 `[s]`"
+    );
+}
+
+/// 结论必须与实际写入一致：`[s]` 落进 allow 的那条规则，就是这里试跑的这条
+#[test]
+fn always_grant_stops_offering_itself_once_the_rule_is_already_there() {
+    let temp = TempDir::new().unwrap();
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), test_context(temp.path()));
+    let args = serde_json::json!({"command": "git status"});
+    *ex.permission_rules_handle().write().unwrap() = ask_rules(&["run_command"], &[]);
+
+    // 已有 allow 规则（来自 permissions.json）时 ask 让位，本次根本不会被问
+    ex.permission_rules_handle()
+        .write()
+        .unwrap()
+        .allow
+        .push("run_command".to_string());
+    assert!(
+        ex.check_permission("run_command", &args).is_none(),
+        "allow 与 ask 同时命中时 allow 优先，不该再问"
+    );
+    assert!(
+        ex.allow_rule_can_unblock("run_command", &args),
+        "重复添加不改变结论：仍应报告「这条规则管用」"
+    );
+}

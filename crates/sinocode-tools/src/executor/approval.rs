@@ -100,6 +100,26 @@ impl ToolExecutor {
         )
     }
 
+    /// 「始终允许该工具」这次能不能真的解开拒绝
+    ///
+    /// allow 规则在门禁里排在安全门**之后**：危险命令、受保护文件、沙箱越界、
+    /// 路径遍历、Plan Mode、deny 规则都不是「往 allow 加一条」能解开的。
+    /// 界面把「始终允许」的按键亮在这些拒绝上，就是让用户点了个不会生效的按钮。
+    ///
+    /// 这里不另立判定：拿当前规则表克隆一份、追加该按键真的会写进去的那条
+    /// （工具名进 allow），再走同一条 `permission_rejection` 顺序，能过才算可持久化。
+    pub fn allow_rule_can_unblock(&self, tool_name: &str, args: &serde_json::Value) -> bool {
+        let mut rules = self
+            .permission_rules
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !rules.allow.iter().any(|r| r == tool_name) {
+            rules.allow.push(tool_name.to_string());
+        }
+        self.permission_rejection(tool_name, args, &rules).is_none()
+    }
+
     /// 用户批准**本次**调用：临时放行，返回的守卫 drop 后自动撤销
     pub fn approve_once(&self, tool_name: &str) -> ApprovalGrant {
         let overrides = self.context.runtime_overrides.clone();
@@ -112,6 +132,21 @@ impl ToolExecutor {
             tool_name: tool_name.to_string(),
             added,
         }
+    }
+
+    /// 本次调用里「按路径放行确实能解开拒绝」的目标路径
+    ///
+    /// 只对**受保护文件**这类拒绝返回 `Some`：路径白名单只在那一处被查，
+    /// 沙箱越界与路径遍历即使用户「允许该路径」也仍会被拒（见 `protected_path_hit`
+    /// 注释）。返回 `None` 时前端不该显示路径授权按键，否则就是给了一个兑现不了的承诺。
+    ///
+    /// 返回值是归一化后的绝对路径，调用方直接把它作为白名单模式登记
+    /// （精确文件，不是 `目录/**`）——最小权限，与 core `ApprovedWithPath` 分支一致。
+    pub fn path_grant_target(&self, args: &serde_json::Value) -> Option<String> {
+        Self::PATH_ARG_KEYS
+            .iter()
+            .filter_map(|key| args.get(*key).and_then(|v| v.as_str()))
+            .find_map(|file_path| self.protected_path_hit(file_path))
     }
 
     /// 用户批准**本会话后续同类**操作
