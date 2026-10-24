@@ -131,7 +131,8 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
     let mut lines: Vec<Line> = Vec::new();
 
     // 渲染历史消息
-    for msg in &app.messages {
+    // 渲染历史消息（下标即工具卡片的挂靠键 `msg_index`）
+    for (msg_index, msg) in app.messages.iter().enumerate() {
         match msg.role.as_str() {
             "user" => {
                 // 用户消息：绿色背景标识
@@ -198,65 +199,47 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
                     }
                 }
                 lines.push(Line::from("")); // 空行分隔
-            }
-            "tool" => {
-                // 工具结果：灰色文本
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        " 结果 ",
-                        Style::default().fg(Color::Black).bg(Color::DarkGray),
-                    ),
-                    Span::raw(" "),
-                ]));
-                for text_line in msg.content.as_text().lines() {
-                    lines.push(Line::from(Span::styled(
-                        text_line.to_owned(),
-                        Style::default().fg(Color::DarkGray),
-                    )));
+
+                // 工具卡片内联在这条 assistant 消息之下：卡片记录带着发起它的
+                // 消息下标（`msg_index`），按它分组取出，顺序即调用顺序。
+                // 不查消息里的 `tool_calls[].id` 对齐——App 侧组装消息与
+                // run_agent_loop 重写调用 id 是两个时刻，id 不同源。
+                let msg_idx = msg_index;
+                let cards = app
+                    .tool_calls
+                    .iter()
+                    .filter(|c| c.msg_index == msg_idx)
+                    .collect::<Vec<_>>();
+                if cards.is_empty() {
+                    // 该消息声称有工具调用但卡片还没到（ToolCallStart 在
+                    // StreamDone 之后才到的渲染间隙）：占位一行。
+                    if msg
+                        .tool_calls
+                        .as_ref()
+                        .is_some_and(|calls| !calls.is_empty())
+                    {
+                        lines.push(Line::from(Span::styled(
+                            "  ○ 工具调用准备中…",
+                            Style::default().fg(Color::DarkGray),
+                        )));
+                    }
+                } else {
+                    for card in cards {
+                        let expanded = app.expanded_cards.contains(&card.call_id);
+                        let focused = app.focused_card.as_deref() == Some(card.call_id.as_str());
+                        lines.extend(render_card::card_lines(card, expanded, focused));
+                    }
                 }
-                lines.push(Line::from(""));
             }
             _ => {}
         }
     }
 
-    // 渲染工具调用状态
-    for tc in &app.tool_calls {
-        if tc.completed {
-            let status_icon = if tc.success { "✓" } else { "✗" };
-            let status_color = if tc.success { Color::Green } else { Color::Red };
-            lines.push(Line::from(vec![
-                Span::styled(
-                    " [工具] ",
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!("{} ", tc.name), Style::default().fg(Color::Yellow)),
-                Span::styled(
-                    format!("{} ", status_icon),
-                    Style::default().fg(status_color),
-                ),
-                Span::styled(
-                    format!("({}ms)", tc.duration_ms),
-                    Style::default().fg(Color::DarkGray),
-                ),
-            ]));
-        } else {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    " [工具] ",
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{}({})...", tc.name, tc.args_summary),
-                    Style::default().fg(Color::Yellow),
-                ),
-            ]));
+    // 流式增量阶段的工具调用预览：参数还在拼装，正式卡片要等 StreamDone
+    // 之后由 ToolCallStart 创建，这里先给出「正在生成工具调用」的形态。
+    for tc in &app.stream_tool_preview {
+        if !tc.name.is_empty() {
+            lines.extend(render_card::card_lines(tc, false, false));
         }
     }
 
@@ -502,10 +485,16 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) {
 
 /// 渲染快捷键提示栏
 fn render_shortcut_bar(f: &mut Frame, area: Rect, app: &App) {
-    let shortcuts = match app.input_mode {
-        InputMode::Normal => " ↑↓:滚动  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  i:编辑  q:退出",
-        InputMode::Editing => {
-            " Enter/Ctrl+S:发送  Ctrl+←→:按词  Ctrl+W/K/U/Y/Z:编辑  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  Ctrl+C:退出"
+    // 聚焦卡片时 Esc 的语义变了（取消聚焦而非退出），提示条必须跟着换，
+    // 否则用户会以为按 Esc 会退出而不敢按。
+    let shortcuts = if app.input_mode == InputMode::Normal && app.focused_card.is_some() {
+        " ❯卡片  Enter/Space:展开/收起  o/O:切卡片  Esc:取消聚焦  ↑↓:滚动"
+    } else {
+        match app.input_mode {
+            InputMode::Normal => " ↑↓:滚动  o/O:工具卡片  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  i:编辑  q:退出",
+            InputMode::Editing => {
+                " Enter/Ctrl+S:发送  Ctrl+←→:按词  Ctrl+W/K/U/Y/Z:编辑  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  Ctrl+C:退出"
+            }
         }
     };
 

@@ -32,7 +32,7 @@ use sinocode_core::convert::tool_to_definition;
 use sinocode_models::provider::ModelProvider;
 use sinocode_models::types::{ChatMessage, ChatRequest, ToolCall, ToolDefinition};
 use sinocode_tools::executor::ToolExecutor;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -41,6 +41,7 @@ use crate::tui_edit;
 
 /// 渲染层（见文件头：只画不改）
 mod render;
+mod render_card;
 
 // =============================================================================
 // TUI 事件定义
@@ -67,10 +68,20 @@ enum AppEvent {
     /// 流式输出错误
     StreamError(String),
     /// 工具调用开始
-    ToolCallStart { name: String, args: String },
-    /// 工具调用结果
-    ToolCallResult {
+    ///
+    /// `call_id` 是模型给这次调用的标识（`ToolCall.id`）：卡片按它聚合，
+    /// 同名工具的并发/连续调用不会互相串结果（旧版按「名字 + 未完成」倒查，
+    /// 连续两次同名调用会把结果记到第一条上）。
+    ToolCallStart {
+        call_id: String,
         name: String,
+        args: String,
+    },
+    /// 工具调用结果
+    ///
+    /// 只带 `call_id`：卡片按它精确匹配，工具名等元数据都在卡片记录上。
+    ToolCallResult {
+        call_id: String,
         success: bool,
         content: String,
         duration_ms: u64,
@@ -218,8 +229,20 @@ pub struct App {
     context_window: usize,
 
     // ── 工具调用状态 ──
-    /// 当前工具调用列表
+    /// 工具调用卡片（本会话全部，按发生顺序；渲染时挂到各自的 assistant 消息下）
+    ///
+    /// 不随轮次清理：`send_message` 曾在开头 clear，历史工具调用在对话流里
+    /// 就没有任何痕迹（当轮状态条也被清掉）。卡片化后卡片挂在 assistant
+    /// 消息下按 `msg_index` 查表，必须保留全会话。只有 `clear_screen` 才清。
     tool_calls: Vec<ToolCallStatus>,
+    /// 聚焦的卡片（`call_id`）：`o`/`O` 循环切换，聚焦时 Enter/Space 切展开
+    focused_card: Option<String>,
+    /// 展开中的卡片（`call_id` 集合）：折叠是一行摘要，展开显示完整结果
+    expanded_cards: HashSet<String>,
+    /// 流式增量阶段正在拼装的工具调用预览（`StreamToolCallDelta` 到
+    /// `StreamDone` 之间的临时区）：对话区末尾显示「正在生成工具调用」，
+    /// StreamDone 时转正合成进 assistant 消息并清空。
+    stream_tool_preview: Vec<ToolCallStatus>,
 
     // ── Diff 预览 ──
     /// Diff 内容
@@ -250,9 +273,22 @@ pub struct App {
     max_tool_iterations: usize,
 }
 
-/// 工具调用状态
+/// 工具调用状态（对话流里的工具卡片）
+///
+/// 渲染时挂在**发起它的 assistant 消息**之下（按 `call_id` 与
+/// `ChatMessage.tool_calls[].id` 对齐），不进入 `App.messages`——那个列表
+/// 会整个克隆发给模型，显示用的记录混进去就是重复的 tool 消息。
 #[derive(Debug, Clone)]
 pub struct ToolCallStatus {
+    /// 模型给这次调用的标识（`ToolCall.id`，run_agent_loop 重写为
+    /// `t{iteration}:{idx}` 会话唯一键，跨轮不撞）
+    pub call_id: String,
+    /// 发起本次调用的 assistant 消息在 `App.messages` 中的下标——渲染挂靠键。
+    ///
+    /// 不用消息里的 `tool_calls[].id` 对齐：App 侧 StreamDone 组装消息与
+    /// run_agent_loop 重写 id 是两个时刻，靠 id 会吃两侧不同源的问题；
+    /// 卡片创建时最后一条消息就是刚入列的 assistant 消息，直接记下标。
+    pub msg_index: usize,
     /// 工具名称
     pub name: String,
     /// 工具参数（截断显示）
@@ -261,8 +297,10 @@ pub struct ToolCallStatus {
     pub completed: bool,
     /// 是否成功
     pub success: bool,
-    /// 结果摘要
+    /// 结果摘要（折叠态不用它，保留给 diff 面板等旧消费方）
     pub result_summary: String,
+    /// 结果全文（展开态显示，渲染层再做行数/字符上限）
+    pub result_full: String,
     /// 耗时（毫秒）
     pub duration_ms: u64,
 }
@@ -338,6 +376,9 @@ impl App {
             total_completion_tokens: 0,
             context_window,
             tool_calls: Vec::new(),
+            focused_card: None,
+            expanded_cards: HashSet::new(),
+            stream_tool_preview: Vec::new(),
             diff_content: Vec::new(),
             status: AppStatus::Idle,
             model_name,
@@ -400,7 +441,11 @@ impl App {
         self.status = AppStatus::Generating;
         self.current_output.clear();
         self.current_thinking.clear();
-        self.tool_calls.clear();
+        // 流式预览区是临时态：正常已被 StreamDone 转正/清空，这里防御残留
+        self.stream_tool_preview.clear();
+        // tool_calls 不清：卡片挂在各自的 assistant 消息下按 msg_index 查表，
+        // 清掉历史轮的记录，对话流里的工具调用就只剩当轮有痕迹。
+        // 聚焦/展开态同理保留——用户翻历史时展开的卡片不该自己合上。
 
         // 克隆推理所需的状态
         let provider = self.provider.clone();
@@ -539,7 +584,61 @@ impl App {
     }
 
     /// 处理普通模式按键
+    /// 聚焦下一张（`o`）或上一张（`O`）工具卡片，循环
+    ///
+    /// 卡片顺序即 `tool_calls` 的发生顺序；没有卡片时聚焦自然清空。
+    fn focus_card(&mut self, forward: bool) {
+        if self.tool_calls.is_empty() {
+            self.focused_card = None;
+            return;
+        }
+        let ids: Vec<&String> = self.tool_calls.iter().map(|c| &c.call_id).collect();
+        let next = match &self.focused_card {
+            None => {
+                if forward {
+                    0
+                } else {
+                    ids.len() - 1
+                }
+            }
+            Some(current) => {
+                let idx = ids.iter().position(|id| *id == current).unwrap_or(0);
+                if forward {
+                    (idx + 1) % ids.len()
+                } else {
+                    (idx + ids.len() - 1) % ids.len()
+                }
+            }
+        };
+        self.focused_card = Some(ids[next].clone());
+    }
+
+    /// 切换聚焦卡片的展开/折叠（聚焦态按 Enter 或 Space）
+    fn toggle_focused_card(&mut self) {
+        if let Some(id) = &self.focused_card {
+            let id = id.clone();
+            if !self.expanded_cards.remove(&id) {
+                self.expanded_cards.insert(id);
+            }
+        }
+    }
+
     fn handle_normal_mode(&mut self, key: KeyEvent, _tx: &mpsc::UnboundedSender<AppEvent>) -> bool {
+        // 聚焦中的卡片先接管按键：Esc 是取消聚焦而不是退出（未聚焦时 Esc 仍退出），
+        // Enter/Space 切展开而不是进编辑模式。
+        if self.focused_card.is_some() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.focused_card = None;
+                    return true;
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    self.toggle_focused_card();
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Char('i') | KeyCode::Enter => {
                 self.input_mode = InputMode::Editing;
@@ -559,6 +658,9 @@ impl App {
             KeyCode::PageDown => {
                 self.scroll_offset = self.scroll_offset.saturating_add(10);
             }
+            // 工具卡片：o 下一张 / O 上一张（对齐 Pi 的对话流内联卡片）
+            KeyCode::Char('o') => self.focus_card(true),
+            KeyCode::Char('O') => self.focus_card(false),
             KeyCode::Tab => {
                 self.side_panel = match self.side_panel {
                     SidePanel::Token => SidePanel::Diff,
@@ -830,6 +932,9 @@ impl App {
         self.messages.clear();
         self.current_output.clear();
         self.tool_calls.clear();
+        self.focused_card = None;
+        self.expanded_cards.clear();
+        self.stream_tool_preview.clear();
         self.diff_content.clear();
         self.total_prompt_tokens = 0;
         self.total_completion_tokens = 0;
@@ -859,21 +964,27 @@ impl App {
                 name,
                 arguments,
             } => {
-                // 确保工具调用列表有足够空间
-                while self.tool_calls.len() <= index as usize {
-                    self.tool_calls.push(ToolCallStatus {
+                // 流式增量进**预览区**，不直接进卡片表：卡片的正式记录由
+                // ToolCallStart 创建（那时才有 run_agent_loop 重写过的会话唯一
+                // call_id 与挂靠的 assistant 消息下标）。delta 的 index 是本轮
+                // 响应内的序号，预览区按它对位。
+                let id = id.filter(|s| !s.is_empty());
+                while self.stream_tool_preview.len() <= index as usize {
+                    self.stream_tool_preview.push(ToolCallStatus {
+                        call_id: String::new(),
+                        msg_index: 0,
                         name: String::new(),
                         args_summary: String::new(),
                         completed: false,
                         success: false,
                         result_summary: String::new(),
+                        result_full: String::new(),
                         duration_ms: 0,
                     });
                 }
-                let tc = &mut self.tool_calls[index as usize];
+                let tc = &mut self.stream_tool_preview[index as usize];
                 if let Some(id) = id {
-                    // 不存储 id，仅用于内部
-                    let _ = id;
+                    tc.call_id = id;
                 }
                 if let Some(name) = name {
                     tc.name = name;
@@ -892,16 +1003,21 @@ impl App {
             AppEvent::StreamDone => {
                 self.current_thinking.clear();
                 // 流式输出完成，将当前输出添加到消息历史
-                if !self.current_output.is_empty() || !self.tool_calls.is_empty() {
-                    // 收集工具调用
-                    let completed_tool_calls: Vec<ToolCall> = self
-                        .tool_calls
+                if !self.current_output.is_empty()
+                    || self
+                        .stream_tool_preview
                         .iter()
-                        .enumerate()
-                        .filter(|(_, tc)| !tc.name.is_empty())
-                        .map(|(idx, tc)| ToolCall {
-                            // R14-F2: 使用索引+名称生成唯一 ID，避免同工具多次调用时 ID 冲突
-                            id: format!("call_{}_{}", idx, tc.name),
+                        .any(|tc| !tc.name.is_empty())
+                {
+                    // 从预览区收集本轮工具调用。id 用占位合成值即可：消息里的
+                    // tool_calls 只表达「这条回复发起了哪些调用」，渲染挂靠走
+                    // 卡片的 msg_index，真正的会话唯一键由 ToolCallStart 带来。
+                    let completed_tool_calls: Vec<ToolCall> = self
+                        .stream_tool_preview
+                        .iter()
+                        .filter(|tc| !tc.name.is_empty())
+                        .map(|tc| ToolCall {
+                            id: String::new(),
                             call_type: "function".to_string(),
                             function: sinocode_models::types::FunctionCall {
                                 name: tc.name.clone(),
@@ -924,17 +1040,33 @@ impl App {
                     // 但由于流式完成时工具调用参数可能不完整，
                     // 实际的 Agent 循环在后台任务中处理
                 }
+                self.stream_tool_preview.clear();
                 self.current_output.clear();
             }
             AppEvent::StreamError(err) => {
                 self.current_thinking.clear();
                 self.status = AppStatus::Error;
                 self.is_generating = false;
+                self.stream_tool_preview.clear();
                 self.current_output = format!("[流式输出错误] {}", err);
             }
-            AppEvent::ToolCallStart { name, args } => {
+            AppEvent::ToolCallStart {
+                call_id,
+                name,
+                args,
+            } => {
                 self.status = AppStatus::ToolCalling;
+                // 挂靠键：此刻最后一条消息就是刚入列的 assistant 消息
+                //（StreamDone/InferenceComplete 先 push、ToolCallStart 后到）。
+                // 兜底：消息列表尾部不是 assistant 时指向下一条的位置（非流式
+                // 回退补 push 前的间隙），保证卡片分组键的稳定性。
+                let msg_index = match self.messages.last() {
+                    Some(m) if m.role == "assistant" => self.messages.len() - 1,
+                    _ => self.messages.len(),
+                };
                 self.tool_calls.push(ToolCallStatus {
+                    call_id,
+                    msg_index,
                     name,
                     args_summary: if args.chars().count() > 100 {
                         format!("{}...", args.chars().take(97).collect::<String>())
@@ -944,11 +1076,12 @@ impl App {
                     completed: false,
                     success: false,
                     result_summary: String::new(),
+                    result_full: String::new(),
                     duration_ms: 0,
                 });
             }
             AppEvent::ToolCallResult {
-                name,
+                call_id,
                 success,
                 content,
                 duration_ms,
@@ -956,20 +1089,21 @@ impl App {
                 // 尝试解析 Diff 内容（在移动 content 之前）
                 self.try_parse_diff(&content);
 
-                // 更新对应的工具调用状态
+                // 按 call_id 精确匹配（同名工具的多次调用各归各的卡片）
                 if let Some(tc) = self
                     .tool_calls
                     .iter_mut()
                     .rev()
-                    .find(|tc| tc.name == name && !tc.completed)
+                    .find(|tc| tc.call_id == call_id)
                 {
                     tc.completed = true;
                     tc.success = success;
                     tc.result_summary = if content.chars().count() > 200 {
                         format!("{}...", content.chars().take(197).collect::<String>())
                     } else {
-                        content
+                        content.clone()
                     };
+                    tc.result_full = content;
                     tc.duration_ms = duration_ms;
                 }
             }
@@ -1075,6 +1209,10 @@ async fn run_agent_loop(
     tx: mpsc::UnboundedSender<AppEvent>,
 ) {
     let mut iteration = 0;
+    // 非流式回退标记：回退路径的正文没经过 StreamToken/current_output，
+    // 结束时要靠 InferenceComplete 载荷把正文带回 App.messages（流式路径
+    // StreamDone 已组装，空载防重复）。
+    let mut non_stream_fallback = false;
 
     loop {
         iteration += 1;
@@ -1098,6 +1236,7 @@ async fn run_agent_loop(
             Ok(result) => result,
             Err(_) => {
                 // 流式失败，尝试非流式
+                non_stream_fallback = true;
                 match try_non_stream_inference(
                     &provider,
                     &model_name,
@@ -1116,6 +1255,18 @@ async fn run_agent_loop(
             }
         };
 
+        // 统一重写调用 id 为会话唯一键 `t{iteration}:{idx}`——卡片事件、局部
+        // 消息的 tool_call_id 配对、渲染挂靠全部同源。provider 的 delta id
+        // 可能为空串，按响应内 index 合成的键两轮就撞（跨轮 t0:0 == t1:0）。
+        let tool_calls: Vec<ToolCall> = tool_calls
+            .into_iter()
+            .enumerate()
+            .map(|(idx, mut tc)| {
+                tc.id = format!("t{iteration}:{idx}");
+                tc
+            })
+            .collect();
+
         // 将助手响应添加到消息历史
         let assistant_msg = if tool_calls.is_empty() {
             ChatMessage::assistant(&content)
@@ -1129,8 +1280,13 @@ async fn run_agent_loop(
 
         // 如果没有工具调用，结束循环
         if tool_calls.is_empty() {
+            let content = if non_stream_fallback {
+                content
+            } else {
+                String::new()
+            };
             let _ = tx.send(AppEvent::InferenceComplete {
-                content: String::new(),
+                content,
                 tool_calls: Vec::new(),
             });
             return;
@@ -1143,6 +1299,7 @@ async fn run_agent_loop(
 
             // 通知工具调用开始
             let _ = tx.send(AppEvent::ToolCallStart {
+                call_id: call_id.clone(),
                 name: tool_name.clone(),
                 args: tc.function.arguments.clone(),
             });
@@ -1261,7 +1418,7 @@ async fn run_agent_loop(
                             tool_name
                         );
                         let _ = tx.send(AppEvent::ToolCallResult {
-                            name: tool_name.clone(),
+                            call_id: call_id.clone(),
                             success: false,
                             content: feedback.clone(),
                             duration_ms: 0,
@@ -1280,7 +1437,7 @@ async fn run_agent_loop(
             match result {
                 Ok(exec_result) => {
                     let _ = tx.send(AppEvent::ToolCallResult {
-                        name: tool_name.clone(),
+                        call_id: call_id.clone(),
                         success: exec_result.success,
                         content: exec_result.content.clone().unwrap_or_default(),
                         duration_ms: exec_result.duration_ms,
@@ -1298,7 +1455,7 @@ async fn run_agent_loop(
                 }
                 Err(e) => {
                     let _ = tx.send(AppEvent::ToolCallResult {
-                        name: tool_name.clone(),
+                        call_id: call_id.clone(),
                         success: false,
                         content: e.to_string(),
                         duration_ms: 0,
@@ -1920,6 +2077,147 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::CONTROL)
     }
 
+    // ── 工具卡片：聚合、挂靠与聚焦 ──
+
+    fn card_event_start(call_id: &str, name: &str, args: &str) -> AppEvent {
+        AppEvent::ToolCallStart {
+            call_id: call_id.to_string(),
+            name: name.to_string(),
+            args: args.to_string(),
+        }
+    }
+
+    fn card_event_result(call_id: &str, success: bool, content: &str) -> AppEvent {
+        AppEvent::ToolCallResult {
+            call_id: call_id.to_string(),
+            success,
+            content: content.to_string(),
+            duration_ms: 42,
+        }
+    }
+
+    /// 卡片按 `call_id` 各归各卡：同名工具连续两次调用不会把结果记到第一条上
+    /// （旧版按「名字 + 未完成」倒查就会串）。
+    #[test]
+    fn tool_results_match_by_call_id_not_by_name() {
+        let mut app = test_app();
+
+        app.handle_app_event(card_event_start("t1:0", "read_file", r#"{"path":"a.txt"}"#));
+        app.handle_app_event(card_event_start("t2:0", "read_file", r#"{"path":"b.txt"}"#));
+        app.handle_app_event(card_event_result("t2:0", true, "第二个的结果"));
+        app.handle_app_event(card_event_result("t1:0", false, "第一个的结果"));
+
+        assert_eq!(app.tool_calls.len(), 2, "两次调用两张卡");
+        let first = &app.tool_calls[0];
+        let second = &app.tool_calls[1];
+        assert_eq!(first.call_id, "t1:0");
+        assert!(!first.success, "t1:0 的结果必须落在 t1:0 的卡上");
+        assert_eq!(first.result_full, "第一个的结果");
+        assert!(second.success, "t2:0 的结果必须落在 t2:0 的卡上");
+        assert_eq!(second.result_full, "第二个的结果");
+    }
+
+    /// 卡片挂靠：`msg_index` 记的是发起调用的 assistant 消息下标
+    #[test]
+    fn cards_attach_to_the_assistant_message_that_started_them() {
+        let mut app = test_app();
+
+        app.messages.push(ChatMessage::user("跑一下"));
+        app.messages.push(ChatMessage::assistant_with_tools(
+            "",
+            vec![sinocode_models::types::ToolCall {
+                id: "t1:0".to_string(),
+                call_type: "function".to_string(),
+                function: sinocode_models::types::FunctionCall {
+                    name: "run_command".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }],
+        ));
+        app.handle_app_event(card_event_start("t1:0", "run_command", "{}"));
+
+        assert_eq!(
+            app.tool_calls[0].msg_index,
+            app.messages.len() - 1,
+            "卡片应挂到刚入列的 assistant 消息上"
+        );
+
+        // 跨轮：下一条 assistant 消息（下标 2）发起的调用挂到 2
+        app.messages.push(ChatMessage::assistant_with_tools(
+            "",
+            vec![sinocode_models::types::ToolCall {
+                id: "t2:0".to_string(),
+                call_type: "function".to_string(),
+                function: sinocode_models::types::FunctionCall {
+                    name: "run_command".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }],
+        ));
+        app.handle_app_event(card_event_start("t2:0", "run_command", "{}"));
+        assert_eq!(app.tool_calls[1].msg_index, app.messages.len() - 1);
+    }
+
+    /// `o`/`O` 循环聚焦，聚焦态 Esc 取消聚焦而不是退出
+    #[test]
+    fn card_focus_cycles_and_esc_cancels_without_quitting() {
+        let mut app = test_app();
+        app.input_mode = InputMode::Normal;
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        app.handle_app_event(card_event_start("c1", "read_file", "{}"));
+        app.handle_app_event(card_event_start("c2", "list_directory", "{}"));
+        app.handle_app_event(card_event_start("c3", "run_command", "{}"));
+
+        assert!(app.focused_card.is_none(), "初始不聚焦");
+
+        // o 依次前进并回绕
+        app.handle_key_event(key(KeyCode::Char('o')), &tx);
+        assert_eq!(app.focused_card.as_deref(), Some("c1"));
+        app.handle_key_event(key(KeyCode::Char('o')), &tx);
+        assert_eq!(app.focused_card.as_deref(), Some("c2"));
+        app.handle_key_event(key(KeyCode::Char('O')), &tx);
+        assert_eq!(app.focused_card.as_deref(), Some("c1"));
+        app.handle_key_event(key(KeyCode::Char('O')), &tx);
+        assert_eq!(
+            app.focused_card.as_deref(),
+            Some("c3"),
+            "O 在表头应回绕到最后一张"
+        );
+
+        // 聚焦态 Enter 切展开、Esc 取消聚焦且不退出
+        app.handle_key_event(key(KeyCode::Enter), &tx);
+        assert!(app.expanded_cards.contains("c3"), "聚焦时 Enter 应展开卡片");
+        app.handle_key_event(key(KeyCode::Char(' ')), &tx);
+        assert!(!app.expanded_cards.contains("c3"), "Space 再按应收起");
+        app.handle_key_event(key(KeyCode::Enter), &tx);
+        let keep_running = app.handle_key_event(key(KeyCode::Esc), &tx);
+        assert!(keep_running, "聚焦态的 Esc 是取消聚焦，不是退出");
+        assert!(app.focused_card.is_none());
+
+        // 无卡片时 o 不 panic 也不产生聚焦
+        let mut empty = test_app();
+        empty.handle_key_event(key(KeyCode::Char('o')), &tx);
+        assert!(empty.focused_card.is_none());
+    }
+
+    /// 未聚焦时 Esc 仍是退出、Enter 仍是进编辑模式——聚焦逻辑不得改变原键位
+    #[test]
+    fn card_keys_do_not_hijack_the_unfocused_normal_mode() {
+        let mut app = test_app();
+        app.input_mode = InputMode::Normal;
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+        let keep_running = app.handle_key_event(key(KeyCode::Esc), &tx);
+        assert!(!keep_running, "未聚焦时 Esc 仍应退出 TUI");
+
+        app.handle_key_event(key(KeyCode::Enter), &tx);
+        assert_eq!(
+            app.input_mode,
+            InputMode::Editing,
+            "未聚焦时 Enter 仍进编辑"
+        );
+    }
+
     /// 直接铺好输入框内容与光标（字节偏移）
     fn set_input(app: &mut App, text: &str, cursor_byte: usize) {
         app.input = text.to_string();
@@ -2126,9 +2424,13 @@ mod tests {
 
         // 1) 工具调用被挂起等待审批——此时绝不能已经执行出结果
         let mut saw_start = false;
+        let mut started_name = String::new();
         let respond = loop {
             match rx.recv().await {
-                Some(AppEvent::ToolCallStart { .. }) => saw_start = true,
+                Some(AppEvent::ToolCallStart { name, .. }) => {
+                    saw_start = true;
+                    started_name = name;
+                }
                 Some(AppEvent::ApprovalRequired { respond, .. }) => break respond,
                 Some(AppEvent::ToolCallResult { content, .. }) => {
                     panic!("未获审批就执行了工具，结果: {}", content)
@@ -2145,12 +2447,10 @@ mod tests {
         respond.send(TuiApproval::Once).unwrap();
         let result = loop {
             match rx.recv().await {
+                Some(AppEvent::ToolCallStart { name, .. }) => started_name = name,
                 Some(AppEvent::ToolCallResult {
-                    name,
-                    success,
-                    content,
-                    ..
-                }) => break (name, success, content),
+                    success, content, ..
+                }) => break (started_name, success, content),
                 Some(AppEvent::InferenceComplete { .. }) => continue,
                 Some(other) => {
                     let _ = other;

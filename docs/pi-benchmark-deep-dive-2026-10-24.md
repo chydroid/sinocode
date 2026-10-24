@@ -23,7 +23,7 @@
 | 6 | **模型在系统里仍是一个字符串**：无 per-model 元数据（上下文窗口靠硬编码、价格双轨、未知模型 cost cap 失效）；`ReasoningEffort` 未接线、`structured_output` 无调用；OAuth 无刷新无锁。**v1.0.505 已补 per-model 目录、统一成本源、thinking 签名回放、reasoning_effort 接线与 OAuth 刷新/文件锁（见 §8.2/§8.3/§8.4 实施状态）；仅剩 `structured_output` 未接线**。 | ⚠️ 部分修复 | P1 |
 | 7 | **工具层 SinoCode 的诊断更强，但有五个具体可借点**：批量多编辑、NFKC 模糊匹配、realpath 文件锁、命令行输出落盘、结构化 patch。 | 五个**全部落地（待 v1.0.505）**；过程中另修掉 Windows 非流式路径一个 >64KB 输出必挂的管道死锁（§5.4.1） | P2 |
 | 8 | **扩展面是「声明式组件」对「进程内 typed API」**：短期不必追 JS runtime，先接信任门禁、配置分层、可复现安装、结构化 Hook 协议。 | ⚠️ 部分落地：信任门禁（§6）、配置分层（§10.2）、资源解析层与冲突诊断（§7.3）、可复现安装（§7.4）、结构化 Hook 协议（§7.7）已完成，待 v1.0.505；依赖解析与 GUI 来源展示待接线 | P1/P2 |
-| 9 | **TUI 是代际差，但 SinoCode 的主界面是 Tauri GUI**：CLI/TUI 用户优先做编辑器、流式输入、工具卡片与审批补全；GUI 不在此报告深度内。 | ⚠️ 部分落地：审批分支闭合到执行器（§9.4）、生成期间输入可用 + follow-up 队列（§9.5）、编辑器第一批 词移动/kill-ring/undo（§9.6）——三个「静默吞指令」的缺口已修；审批条四键可用性全部由执行器回答（§9.10）；多行缓冲、steer 注入、工具卡片化、键位配置化仍未做 | P2 |
+| 9 | **TUI 是代际差，但 SinoCode 的主界面是 Tauri GUI**：CLI/TUI 用户优先做编辑器、流式输入、工具卡片与审批补全；GUI 不在此报告深度内。 | ⚠️ 部分落地：审批分支闭合到执行器（§9.4）+ 四键可用性由执行器回答（§9.10）、生成期间输入可用 + follow-up 队列（§9.5）、编辑器第一批 词移动/kill-ring/undo（§9.6）、工具卡片化按卡选中展开（§9.12）——「静默吞指令」与「工具结果不留痕」的缺口已修；多行缓冲、steer 注入、键位配置化仍未做 | P2 |
 | 10 | **上一版报告的两条重结论已过时**：`agent.rs` 28k 行/`step_execute` 双路径已通过 `cf165599` 拆分与 v1.0.422 `finalize_tool_call` 统一解决；`file_mutation_queue` 也已在 v1.0.419 接线。 | ✅ 已修复 | — |
 
 ### 0.2 一句话总结
@@ -612,18 +612,18 @@ Pi 有一套独立的终端 UI 框架（`packages/tui` 约 1.96 万行、44 个�
 
 | 维度 | Pi | SinoCode |
 |---|---|---|
-| 渲染 | 组件 `render(width): string[]`；16ms 合并重绘；只重写变化行；同步输出 `ESC[?2026h/l`；组件/宽度缓存 | 默认路径事件回调直接 `print!`；`--tui` 每 50ms 无条件 `terminal.draw`（`tui.rs:1532`，行号按 §9.10 后校准）；每帧重建全部历史 `Vec<Line>`（`tui/render.rs:130-372`，渲染层已于 §9.9 拆出，仍是全量重建） |
-| 编辑器 | 2473 行自研：多行、字素光标、粘贴折叠、kill-ring、undo、词移动、鼠标、Ctrl+G 外部编辑器、防抖补全 | rustyline 单行；多行靠 ``` 围栏；TUI 中 Enter/Ctrl+S 都直接发送（`tui.rs:583,592`）；**第一批已落地**：词移动 + kill-ring + undo（§9.6）；多行缓冲、粘贴折叠、模糊补全、外部编辑器仍未做 |
-| 键位 | action schema + 默认表 + 平台覆盖 + JSON 校验 + 冲突检测 + `/hotkeys` | `match key.code` 硬编码（`tui.rs:475-775`），提示条写死 |
-| 会话内交互 | 工具卡片按 toolCallId 聚合流式参数/部分结果/diff；运行中可输入，提交入 steer/follow-up；审批内联；选择器可搜索预览 | 默认 REPL 处理消息期间阻塞（`interactive.rs:228-250`）；工具结果只打印首行+字符数；审批同步读 stdin；**TUI 审批分支已补**（§9.4）、**TUI 生成中可提交入队**（§9.5）、**审批条四键可用性由执行器回答**（§9.10）；仍缺按 toolCallId 的卡片聚合与 steer |
+| 渲染 | 组件 `render(width): string[]`；16ms 合并重绘；只重写变化行；同步输出 `ESC[?2026h/l`；组件/宽度缓存 | 默认路径事件回调直接 `print!`；`--tui` 每 50ms 无条件 `terminal.draw`（`tui.rs:1689`，行号按 §9.10 后校准）；每帧重建全部历史 `Vec<Line>`（`tui/render.rs:130-355`，渲染层已于 §9.9 拆出，仍是全量重建） |
+| 编辑器 | 2473 行自研：多行、字素光标、粘贴折叠、kill-ring、undo、词移动、鼠标、Ctrl+G 外部编辑器、防抖补全 | rustyline 单行；多行靠 ``` 围栏；TUI 中 Enter/Ctrl+S 都直接发送（`tui.rs:685,694`）；**第一批已落地**：词移动 + kill-ring + undo（§9.6）；多行缓冲、粘贴折叠、模糊补全、外部编辑器仍未做 |
+| 键位 | action schema + 默认表 + 平台覆盖 + JSON 校验 + 冲突检测 + `/hotkeys` | `match key.code` 硬编码（`tui.rs:520-877`），提示条写死 |
+| 会话内交互 | 工具卡片按 toolCallId 聚合流式参数/部分结果/diff；运行中可输入，提交入 steer/follow-up；审批内联；选择器可搜索预览 | 默认 REPL 处理消息期间阻塞（`interactive.rs:228-250`）；**TUI 审批分支已补**（§9.4）、**TUI 生成中可提交入队**（§9.5）、**审批条四键可用性由执行器回答**（§9.10）、**工具卡片化已完成**（§9.12，折叠/聚焦/展开）；仍缺 steer 注入 |
 | 富内容 | GFM 表格、语法高亮、OSC 8 链接、LaTeX、Kitty/iTerm2 图片、主题 | 仅围栏/标题/分隔线/引用/列表，且剥掉行内标记（`formatter.rs:73-176`）；无表格/高亮/链接/图片 |
-| 性能/测试 | 缓存 + 脏标记 + 44 测试文件 | 无缓存；`tui.rs` 21 个测试 + `tui_edit.rs` 6 个 + `tui/render.rs` 0 个（原 `tui.rs` 只有 1 个：thinking 事件转发；§9.4–§9.10 累计 +20，见 §9.9 边界 2） |
+| 性能/测试 | 缓存 + 脏标记 + 44 测试文件 | 无缓存；`tui.rs` 29 个测试 + `tui_edit.rs` 6 个 + `tui/render_card.rs` 4 个（渲染层首批单测，§9.12）+ `tui/render.rs` 0 个；宽度/CJK 折行快照仍缺（§9.2 #6） |
 
 ### 9.2 建议（按 ROI）
 
 1. **编辑器升级**（最高 ROI）：多行、粘贴标记、undo/redo、kill-ring、词移动、`@` 文件与 slash 参数模糊补全、Ctrl+G 外部编辑器。可以换 reedline 或自研组件。→ **第一批已完成**（词移动 + kill-ring + undo + 撤销栈，§9.6）；多行缓冲、粘贴折叠、模糊补全、外部编辑器未做。
 2. **流式期间保持输入可用**：提交入 steer/follow-up 队列，队列可见可取回，Esc 与中断解耦。这是从「命令行」变成「会话式 agent」的关键。→ **TUI follow-up 队列已完成**（§9.5）；steer（注入运行中的循环）与默认行式 REPL 的非阻塞输入未做。
-3. **工具卡片化 + 内联审批**：按 toolCallId 聚合参数/部分结果/diff，默认折叠，可展开；补齐 TUI 缺失的审批分支（当前是功能缺口，不只是体验问题）。→ **审批分支已完成**（§9.4），**路径粒度授权与白名单持久化闭环已完成**（§9.7），**「始终允许」跨会话持久化已完成**（§9.8），**四键（y/a/s/p）可用性全部由执行器回答已完成**（§9.10），卡片化未做。
+3. **工具卡片化 + 内联审批**：按 toolCallId 聚合参数/部分结果/diff，默认折叠，可展开；补齐 TUI 缺失的审批分支（当前是功能缺口，不只是体验问题）。→ **审批分支已完成**（§9.4），**路径粒度授权与白名单持久化闭环已完成**（§9.7），**「始终允许」跨会话持久化已完成**（§9.8），**四键（y/a/s/p）可用性全部由执行器回答已完成**（§9.10），**工具卡片化已完成**（§9.12，按卡选中展开）；diff 卡片化与内联 diff 预览联动未做。
 4. **键位配置化**：Action 枚举 + 默认表 + JSON 覆盖 + 冲突检测 + `/hotkeys`。
 5. **渲染内核统一**：抽 Component/ChatDocument/EditorHost/StatusBar 四层；默认主屏增量渲染，`--tui` 作为全屏变体。→ **前置的渲染层文件拆分已完成**（§9.9），四层抽象与增量渲染未做。
 6. **宽度与测试工程化**：`unicode-width`、resize 全量重绘、CJK/ANSI/超宽行/长输出快照测试。
@@ -640,7 +640,7 @@ Pi 有一套独立的终端 UI 框架（`packages/tui` 约 1.96 万行、44 个�
 - **判定归属下沉**（与 §7.7 同一原则：不在前端抄第二份）：新增 `crates/sinocode-tools/src/executor/approval.rs` 承载「要不要问」与「批准后怎么放行」——`permission_decision()`（:68，行号按 §9.10 后校准，下同）是 `execute` 自己 3.1 门禁调的同一条规则（MCP 旁路、`runtime_overrides` 命中、全权模式、`PermissionRules` 四态、`Default` 按 `requires_approval && !skip_approval` 折算）；`needs_user_approval()`（:117）给前端预检；`approve_once()`（:202）/ `approve_for_session()`（:256）负责放行落地。
 - **「本次允许」必须可撤销**：`ApprovalGrant`（:27）在 drop 时把工具名移出 `runtime_overrides`，且只移除自己插入的那个（会话级/信任级授权不受影响）。core 靠 `temp_approved_tools` + 一轮结束清理做同一件事，TUI 没有那套生命周期，所以用 RAII 守卫；`execute` 之后立刻显式 `drop`，下一次同名调用必须重新问。否则「批准一次＝永久放行」。→ **§9.10 起守卫还承载命令级临时放行**：批准 `run_command` 时把确认过的命令原文写进 `session_allowed_commands`，drop 一并撤销。→ **§9.11 起 core 也换用守卫**，`temp_approved_tools` 字段删除，两套生命周期归一。
 - **会话级放行要连命令白名单**：`approve_for_session` 除工具名外，还把用户实际确认过的那条命令写进 `session_allowed_commands`（TUI 侧由 `session_command()` 只对 `run_command`/`bash` 取 `command`），否则执行器的 `is_command_allowed` 下次照样拦——工具级放行 ≠ 命令级放行（对齐 core 的 `ApprovedAll`）。
-- **TUI 接线**：`AppEvent::ApprovalRequired`（含 oneshot 回执通道，`tui.rs:89`）、`TuiApproval{Once,Session,Reject}`（:129）、`PendingApproval`（:144）+ `App::pending_approval`（:201）、`AppStatus::AwaitingApproval`（:280，标题「等待审批...」在 `tui/render.rs:84`）；`handle_key_event` 顶部先拦截（:475→`handle_approval_key` :500，`y`/`a`/`n`/Esc，其余按键吞掉不外泄到输入框）；审批条 `render_approval_bar`（`tui/render.rs:373`）显示工具/参数/原因，左列约束按 `show_approval` 插拔；挂起点在 `executor.execute` **之前**（`tui.rs:1154-1274`），接收端被 drop（退出/abort）一律按拒绝，绝不默认放行。（行号按 §9.9 拆分与 §9.10 四键门控后校准。）
+- **TUI 接线**：`AppEvent::ApprovalRequired`（含 oneshot 回执通道，`tui.rs:100`）、`TuiApproval{Once,Session,Reject}`（:140）、`PendingApproval`（:155）+ `App::pending_approval`（:212）、`AppStatus::AwaitingApproval`（:318，标题「等待审批...」在 `tui/render.rs:84`）；`handle_key_event` 顶部先拦截（:520→`handle_approval_key` :545，`y`/`a`/`n`/Esc，其余按键吞掉不外泄到输入框）；审批条 `render_approval_bar`（`tui/render.rs:356`）显示工具/参数/原因，左列约束按 `show_approval` 插拔；挂起点在 `executor.execute` **之前**（`tui.rs:1311-1430`），接收端被 drop（退出/abort）一律按拒绝，绝不默认放行。（行号按 §9.9 拆分与 §9.12 卡片化后校准。）
 
 **验证**（截至本轮，后续 §9.5 §9.6 各自再抬一次总数）：`cargo test -p sinocode-cli --bins tui::` 8 项通过（原 1 项 + 本轮 7 项：审批事件挂起/状态、按键映射、按键不外泄、回答后回到 ToolCalling、`session_command` 范围，以及 2 个端到端——用 `ScriptedProvider` 驱动真 `run_agent_loop` + 真 `ToolExecutor` + `permission_rules.ask=["read_file"]`，断言 ToolCallStart 先于 ApprovalRequired、**回答前若已出现 ToolCallResult 即 panic**、批准后读到文件内容、循环结束后 `needs_user_approval` 仍为 true 证明「本次允许」没残留、拒绝时 `runtime_overrides` 为空）；`executor/tests/part3.rs` 新增 6 项（Ask/Deny、MCP 旁路、全权模式、守卫撤销、不撤销既有授权、会话级连命令）。全量门：`cargo test --workspace --lib --bins` 3,524 通过 / 0 失败；`-p sinocode-tools -p sinocode-cli --tests` 无失败；clippy 仅剩历史 `pnt_json_cmd` 一条；棘轮 452 文件 / 10 预警无新增（`tui.rs` 2,370 行）。
 
@@ -654,10 +654,10 @@ Pi 有一套独立的终端 UI 框架（`packages/tui` 约 1.96 万行、44 个�
 
 **原行为**：`send_message` 开头 `if self.is_generating { return; }`——输入框能打字，但 Enter/Ctrl+S 在推理期间**静默吞掉**按键，用户以为已经发了，实际什么都没发生。这不是慢，是丢指令。
 
-- **follow-up 队列**：`App::follow_ups: VecDeque<String>`（`tui.rs:206`）。生成中提交改为 `push_back` 并清空输入框（:366），入队的那条不进 `messages`，因此不会伪装成已发送。
-- **本轮结束后 FIFO 提交，一次一条**：`drain_follow_up()`（:437）在主循环排空 `AppEvent` 之后调用（:1550）。三个条件把它挡住——`is_generating`（本轮没结束）、`pending_approval`（后台循环只是挂起等审批，队列不能抢在审批前面发出去）、队列空。一次只 `pop_front` 一条，剩下的继续排；若写成一次性 flush，队列里的 N 条会同时起 N 个推理任务。
-- **可见**：输入框标题追加「· 排队 N 条，空输入时 Esc 取回」（`tui/render.rs:466`）。
-- **可取回**：编辑模式 Esc 改为先试 `recall_follow_up()`（:448，`pop_back` 回输入框并把光标放到末尾），取回后仍留在编辑模式；输入框非空时 Esc 保持原语义（不顺手丢掉用户正在写的东西）；队列空且输入空才退回 Normal（`handle_editing_mode` 的 Esc 分支）。
+- **follow-up 队列**：`App::follow_ups: VecDeque<String>`（`tui.rs:217`）。生成中提交改为 `push_back` 并清空输入框（:407），入队的那条不进 `messages`，因此不会伪装成已发送。
+- **本轮结束后 FIFO 提交，一次一条**：`drain_follow_up()`（:482）在主循环排空 `AppEvent` 之后调用（:1707）。三个条件把它挡住——`is_generating`（本轮没结束）、`pending_approval`（后台循环只是挂起等审批，队列不能抢在审批前面发出去）、队列空。一次只 `pop_front` 一条，剩下的继续排；若写成一次性 flush，队列里的 N 条会同时起 N 个推理任务。
+- **可见**：输入框标题追加「· 排队 N 条，空输入时 Esc 取回」（`tui/render.rs:449`）。
+- **可取回**：编辑模式 Esc 改为先试 `recall_follow_up()`（:493，`pop_back` 回输入框并把光标放到末尾），取回后仍留在编辑模式；输入框非空时 Esc 保持原语义（不顺手丢掉用户正在写的东西）；队列空且输入空才退回 Normal（`handle_editing_mode` 的 Esc 分支）。
 - **刻意没做 steer**：把排队消息注入正在运行的循环（Pi 的 steer）需要 `run_agent_loop` 在迭代之间读一条入站通道，并决定「插到本轮工具结果之后」还是「截断本轮」。这属于循环语义变更，跟 GUI/core AgentLoop 的对应机制要一起做，单独立项。本轮只做 follow-up（排队到本轮结束），风险面限于 UI。
 
 **验证**（截至本轮，后续 §9.6 在此基础上再加 5 项）：`cargo test -p sinocode-cli --bins tui::` 12 项通过（新增 4 项：生成中提交入队且不进历史、FIFO 一次一条、生成中/待审批都不插队、Esc 取回优先于退出编辑）。全量门：`cargo test --workspace --lib --bins` 3,528 通过 / 0 失败；`cargo clippy --workspace --all-targets` 仅剩历史 `pnt_json_cmd`；棘轮 452 文件 / 10 预警无新增（`tui.rs` 2,533 行）。
@@ -671,7 +671,7 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 - **内核独立成模块**：新增 `crates/sinocode-cli/src/tui_edit.rs`（252 行）——`word_start()`（:77，bash `backward-word`：先吃空白再吃词字符，停在词首和停在词中都回到当前词开头）、`word_end()`（:100）、`insert()`（:119）、`cut()`（:128，返回被切片段并收光标）、`KillRing`（:15，最近一条在前、封顶 32）、`UndoStack`（:45，封顶 128 帧 `(文本, 光标)`）。
   **为什么不塞进 `tui.rs`**：那个文件已经 2,747 行、离 3,000 预警线不远，且这套边界计算需要独立于 UI 的单测（CJK、空白、越界）。
 - **字节偏移是硬约束**：`cursor_position` 全程是**字节**下标（`String::insert` / 切片都用它）。`char_indices` 系列helper 保证只在边界上取值；`cut()` 对 `from >= to` 与 `to > len` 直接返回空串，避免切出半个汉字。§9.5 落地时就踩过一次：取回队列消息时用 `chars().count()` 当光标，中文会把光标放到非边界上，下一次敲字当场 panic——已改为 `len()` 并在测试里真的敲一个字把它钉住（`tui.rs` 的 `esc_recalls_a_queued_message_before_leaving_editing`）。
-- **键位**（`handle_editing_mode`，`tui.rs:581`；辅助方法到 :775）：`Ctrl+←`/`Ctrl+→`（也接受 Alt）按词移动，`Ctrl+W` 删词、`Ctrl+K` 剪到行尾、`Ctrl+U` 剪到行首、`Ctrl+Y` yank、`Ctrl+Z` 撤销；每个改动文本的操作前都 `record_undo()`，剪下来的片段进 kill ring（最新的先贴回）。
+- **键位**（`handle_editing_mode`，`tui.rs:683`；辅助方法到 :775）：`Ctrl+←`/`Ctrl+→`（也接受 Alt）按词移动，`Ctrl+W` 删词、`Ctrl+K` 剪到行尾、`Ctrl+U` 剪到行首、`Ctrl+Y` yank、`Ctrl+Z` 撤销；每个改动文本的操作前都 `record_undo()`，剪下来的片段进 kill ring（最新的先贴回）。
 - **顺带修掉一个假输入 bug**：未绑定的 `Ctrl+字母` 原本会落到通用 `KeyCode::Char(c)` 分支，把字母本身打进输入框（`Ctrl+A` → 输入里多个 `a`）。现在显式吞掉未绑定的 Ctrl 组合，并且不留撤销帧。
 
 **验证**：`tui_edit::tests` 6 项（词边界含 CJK 与空白、`word_end`/`word_start` 往返、字节边界与越界请求、ring 封顶与最新优先、撤销栈顺序与封顶）；`tui::tests` 新增 5 项（`Ctrl+W`→`Ctrl+Y` 贴回、`Ctrl+K`/`Ctrl+U` 分段进环、`Ctrl+←→` 与裸方向键的区别、`Ctrl+Z` 连续撤销敲字与删除、未绑定 Ctrl 组合不泄漏字母）。全量门：`cargo test --workspace --lib --bins` 3,539 通过 / 0 失败；clippy 仍只剩历史 `pnt_json_cmd`；棘轮 452 文件 / 10 预警（`tui_edit.rs` 尚未纳入统计，因为棘轮走 `git ls-files`，只算已暂存文件）。**没有真机按键回归**：crossterm 的 Ctrl/Alt 修饰键在不同终端（Windows Terminal / conhost / VS Code 终端）投递行为不一致，本轮只覆盖到纯函数与按键分发层。
@@ -690,8 +690,8 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
   - `pub fn path_grant_target(&self, args)`（`executor/approval.rs:243`，行号按 §9.10 后校准）遍历 `PATH_ARG_KEYS`，返回第一个「命中受保护文件且尚未放行」的路径；解不开就返回 `None`。
   - `ToolContext::path_allowlist_snapshot()`（`types.rs:1451`）：`RwLock` 快照 + 锁毒化处理收敛到字段所属处，core 与 TUI 两处落盘不再各抄一遍。
 - **落盘/读回单一规则**：新增 `crates/sinocode-core/src/path_allowlist.rs`（138 行）——`file_for`/`load`/`save`，不存在或内容损坏一律 warn + 空表（坏白名单只等于「授权读不回来」，不该阻断启动）。`file_for` 先 `canonicalize` 项目根再拼路径：core 的 `project_root` 是 canonical 过的，TUI 只有 `ToolContext::working_dir`（`--project` 传什么就是什么，可能是 `.`），不归一就会写出两份文件。`AgentLoop` 那两个方法改成薄封装。
-- **三处读回接线**：CLI `main.rs:759-760`、GUI `commands/chat.rs:396-398`（都紧跟 `load_trusted_tools()`）、TUI `run_tui()` 开头（`tui.rs:1499-1511`，行号按 §9.9 拆分与 §9.10 后校准）。TUI 必须自己加载——`main.rs` 的那套装配属于 AgentLoop，而 TUI 分支在它之前就 `return` 了，两者用的是不同生命周期。
-- **TUI 侧**：`TuiApproval::Path` + `[p]` 键（`handle_approval_key`，现为 `tui.rs:518`），**仅当** `path_target.is_some()` 时才算回答（否则按键被吞掉，不给兑现不了的承诺）；审批条多一行「可放行路径」，用户看得见放开的到底是哪个文件（`render_approval_bar`；条高随这一行的有无在 6/7 之间切换——原来固定 6 行 = 2 边框 + 4 内容，直接加一行会把最底下的按键提示裁掉，等于加了个没人看得见的新键）；授权动作 = `allow_path(执行器给的那一条)` + `path_allowlist::save()` + `approve_once`（守卫仍在本次执行后 drop）。落盘失败只 warn，不回滚本次放行（内存已生效，下次启动重新确认即可）。
+- **三处读回接线**：CLI `main.rs:759-760`、GUI `commands/chat.rs:396-398`（都紧跟 `load_trusted_tools()`）、TUI `run_tui()` 开头（`tui.rs:1655-1666`，行号按 §9.9 拆分与 §9.10 后校准）。TUI 必须自己加载——`main.rs` 的那套装配属于 AgentLoop，而 TUI 分支在它之前就 `return` 了，两者用的是不同生命周期。
+- **TUI 侧**：`TuiApproval::Path` + `[p]` 键（`handle_approval_key`，现为 `tui.rs:563`），**仅当** `path_target.is_some()` 时才算回答（否则按键被吞掉，不给兑现不了的承诺）；审批条多一行「可放行路径」，用户看得见放开的到底是哪个文件（`render_approval_bar`；条高随这一行的有无在 6/7 之间切换——原来固定 6 行 = 2 边框 + 4 内容，直接加一行会把最底下的按键提示裁掉，等于加了个没人看得见的新键）；授权动作 = `allow_path(执行器给的那一条)` + `path_allowlist::save()` + `approve_once`（守卫仍在本次执行后 drop）。落盘失败只 warn，不回滚本次放行（内存已生效，下次启动重新确认即可）。
 - **范围刻意收窄**：登记的是那**一个精确文件路径**，不是 `目录/**`——同项目里的另一个受保护文件必须照常拒（测试 `agent_loop_path_grant_unblocks_only_the_named_file` 与 `path_grant_target_names_the_blocked_protected_file` 各钉一半）。工具名只做**本次**放行（守卫在执行后 drop），也不写进 `trusted_tools.json`——路径授权不会顺带把该工具长期放开，这点与 core 的 `ApprovedWithPath` 分支同语义（`run_loop.rs:1852-1857` 明确注释「不把工具名加入 trusted_tools / runtime_overrides」，行号按 §9.11 后校准）。
 
 **验证**：tools 新增 2 项（可放行路径由执行器点名 / 沙箱越界·遍历·普通文件·无路径参数都不给）；core 新增 6 项（`path_allowlist` 往返、空表落盘、缺文件·坏 JSON·错形状都降级为空、相对根与绝对根指向同一文件）；cli 新增 2 项（`[p]` 只在有 target 时算回答、端到端授权后读成功且只落一条精确模式且另一受保护文件仍拒）。全量门：`cargo test --workspace --lib --bins` **3,556** 通过 / 0 失败（§9.6 以来 +17，其中本轮 +10），`cargo test -p sinocode-core --tests` 2,245 通过，`cargo clippy --workspace --all-targets` **零告警**，棘轮 462 文件 / 10 预警无新增（`path_allowlist.rs` 本轮暂未计入——棘轮走 `git ls-files`，只算已跟踪文件）。**体积信号**：`tui.rs` 到 2,969 行，离 3,000 预警线只剩 31 行；下一轮再往 TUI 加功能前应先把 `render_*` 系列拆出去（与 §9.2 #5 的渲染内核统一是同一件事）。
@@ -733,8 +733,8 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 **验证**：`cargo build -p sinocode-cli` 通过（拆分最容易翻车的就是可见性）；`cargo test --workspace --lib --bins` **3,562 通过 / 0 失败**（与 §9.8 持平——本轮没有行为变更，测试数不该动）；`cargo clippy --workspace --all-targets` **零告警**；棘轮 464 文件 / **10 预警**（`tui.rs` 3,069 → 2,400，预警由 11 回到 10；新文件 `tui/render.rs` 683 行）。本轮真正的意外收获是压测时抓出一个 flaky 测试，根因与产品无关但与进程全局状态有关，单独立为 §10.7。
 
 **已知边界**：
-1. **拆的是文件，不是内核**（§9.2 #5 未完成）：每帧仍然无条件重建全部 `Vec<Line>`（`tui/render.rs:130-372`）、没有组件缓存与脏标记；主循环每轮先 `terminal.draw`（`tui.rs:1532`）再 `event::poll` 50ms（:1536，行号按 §9.10 后校准），也就是说**没有变化也照样整帧重画**，最坏 20 fps 全量重建。Pi 的 `Component::render(width): string[]` + 只重写变化行那一套仍未对标。
-2. **渲染层零单测**：窄终端、CJK 宽度、超长行折行、审批条 6/7 行高度切换这些 §9.2 #6 的场景，现在仍只靠「人工看」——§9.7/§9.8 两次踩到的「按键提示被固定条高裁掉」正是这类没有测试兜着的 bug。
+1. **拆的是文件，不是内核**（§9.2 #5 未完成）：每帧仍然无条件重建全部 `Vec<Line>`（`tui/render.rs:130-355`）、没有组件缓存与脏标记；主循环每轮先 `terminal.draw`（`tui.rs:1689`）再 `event::poll` 50ms（:1693，行号按 §9.12 后校准），也就是说**没有变化也照样整帧重画**，最坏 20 fps 全量重建。Pi 的 `Component::render(width): string[]` + 只重写变化行那一套仍未对标。
+2. **渲染层几乎零单测**：窄终端、CJK 宽度、超长行折行、审批条 6/7 行高度切换这些 §9.2 #6 的场景，现在仍只靠「人工看」——§9.7/§9.8 两次踩到的「按键提示被固定条高裁掉」正是这类没有测试兜着的 bug。→ **§9.12 起有了第一批**：`tui/render_card.rs` 的 4 个纯函数单测（折叠/展开/截断/聚焦），其余渲染函数仍零覆盖。
 3. **`use super::*;` 换来了零改动，代价是依赖不显式**：`render.rs` 能用父模块的全部导入，编译干净，但「这个函数到底靠什么」要回读 `tui.rs` 的 `use` 段。刻意接受这笔交换（搬迁零风险 > 依赖清晰），若下一轮重写渲染内核，应当改成显式导入。
 
 **下一个自然步**：`tui/render.rs` 就位后，§9.2 #5 的 Component/ChatDocument 抽象与 #6 的宽度快照测试才有落脚处；工具卡片化（§9.2 #3 未做的那半条）也应当是新增 `tui/render_card.rs` 而不是再往 `tui.rs` 里长。
@@ -751,8 +751,8 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 - `permission_rejection` 把 `user_approved` 参数化（`impl_core.rs:435`）：`check_permission` 传当前真实状态，行为不变；可用性谓词传 `true` 试跑「批准之后」的判定顺序，同一份代码回答两件事。
 - 新增 `ToolExecutor::grant_can_unblock`（`executor/approval.rs:172`）：**`[y]` 与 `[a]` 共用一个判定**，因为两档写入的是同一类放行（工具名进 `runtime_overrides` + 命令进 `session_allowed_commands`），差别只在生命周期（once 由守卫撤销）。命令白名单门对这两档**不构成**独立拒绝源：批准时整条命令进会话放行集，`is_command_allowed` 对 `session_allowed.contains(command)` 的整条命中直接放行——所以谓词不必模拟它，真正被这道门卡住的是 allow 档，见下一条。
 - `allow_rule_can_unblock` 补上命令白名单门（`approval.rs:137` + `command_arg_of:186`，命令工具清单与 `permission_rejection` 开头的门同款：run_command/bash/shell）：命令在 config 白名单外时 `[s]` 也不该亮。
-- `approve_once` 增加 `command` 参数、`ApprovalGrant` 扩展命令级临时放行（`approval.rs:27,202`）：批准时把用户确认过的那条命令**原文**（与执行期 `is_command_allowed` 看到的是同一字符串，不 trim）写进 `session_allowed_commands`，drop 时一并撤销；沿用 `added` 语义，命令本就已在会话放行集里时不动它。TUI 的 `TuiApproval::Once` 分支带上 `session_command(tool_name, &args)`（`tui.rs:1206`）。
-- TUI 侧：`AppEvent::ApprovalRequired`/`PendingApproval` 增 `can_grant`（`tui.rs:111,151`），`handle_approval_key` 门控 `y`/`a`（`tui.rs:513-514`），审批条只渲染可用的键（`tui/render.rs:433`）——被安全门拦下的调用只剩 `[n]`/`Esc` 拒绝，不再出现按了不生效的按钮。
+- `approve_once` 增加 `command` 参数、`ApprovalGrant` 扩展命令级临时放行（`approval.rs:27,202`）：批准时把用户确认过的那条命令**原文**（与执行期 `is_command_allowed` 看到的是同一字符串，不 trim）写进 `session_allowed_commands`，drop 时一并撤销；沿用 `added` 语义，命令本就已在会话放行集里时不动它。TUI 的 `TuiApproval::Once` 分支带上 `session_command(tool_name, &args)`（`tui.rs:1363`）。
+- TUI 侧：`AppEvent::ApprovalRequired`/`PendingApproval` 增 `can_grant`（`tui.rs:122,162`），`handle_approval_key` 门控 `y`/`a`（`tui.rs:558-559`），审批条只渲染可用的键（`tui/render.rs:416`）——被安全门拦下的调用只剩 `[n]`/`Esc` 拒绝，不再出现按了不生效的按钮。
 
 **判定顺序的既有语义（本轮发现，值得单独立项）**：运行时授权**压过规则 deny**。`permission_rejection` 的 deny 检查在授权短路之后，执行期 `permission_decision` 同样是「`runtime_overrides` 命中 → Allow」先于规则判定——deny 配置的工具一旦被批准过一次（core 的 `ApprovedAll` 同理），后续调用不再被 deny 拦。这是**既有**语义，不是本轮引入；`grant_can_unblock` 如实跟随（deny 场景返回 true，因为按下去真的会执行）。若认为 deny 应当是绝对禁止，需要把 deny 检查抬到授权短路之前——那是语义变更，影响 core 与所有前端，不混在本项里做。
 
@@ -787,6 +787,25 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 
 
 
+
+### 9.12 实施状态：TUI 工具卡片化——按卡聚合 + 选中展开（已完成，待 v1.0.505 发布）
+
+§9.2 #3 未做的那半条本轮落地。原状是「两截」：历史工具结果是 role="tool" 消息全文灰字倾倒（且 `App.messages` 里根本没有 tool 消息——那是发给模型的局部列表），当轮调用则只在对话区末尾一条状态条（完成后连参数都不显示），而且 `send_message` 开头 `tool_calls.clear()`——**上一轮的工具调用在界面上不留任何痕迹**。Pi 的形态是对话流内联卡片：折叠一行摘要、可展开看全部。
+
+- **挂靠模型（本批最关键的一个决策）**：卡片**不进** `App.messages`——那个列表会在 `send_message` 里整个克隆发给模型，显示用的记录混进去就是重复的 tool 消息（API 400 级事故）。卡片记录（`ToolCallStatus`）由 `ToolCallStart` 事件创建时记下 **`msg_index`**（发起它的 assistant 消息在 `App.messages` 里的下标——时序上 `StreamDone`/`InferenceComplete` 先 push 消息、`ToolCallStart` 后到，天然成立），渲染时在 assistant 消息文本之后按 `msg_index` 分组取出。**不用消息里的 `tool_calls[].id` 对齐**：App 侧组装消息与 run_agent_loop 重写调用 id 是两个时刻，id 不同源。
+- **会话唯一键**：`run_agent_loop` 在 push 消息前把本轮全部 `ToolCall.id` 统一重写为 `t{iteration}:{idx}`（`tui.rs:1258`）——provider 的 delta id 可能为空串，流式按响应内 index 合成的旧键（`call_{idx}_{name}`）两轮就撞；局部消息的 `tool_call_id` 配对、`ToolCallStart/Result` 事件、卡片表全部同源。`ToolCallResult` 按 `call_id` 精确匹配（旧版按「名字 + 未完成」倒查，连续两次同名调用会把结果串到第一条卡上）。
+- **流式增量进预览区**：`StreamToolCallDelta` 原来直接操作 `tool_calls[index]`——它按响应内 index 对位，与全会话卡片表复用必然错位。现在走独立的 `stream_tool_preview` 临时区（对话区末尾渲染「正在生成工具调用」形态），`StreamDone` 时转正合成进 assistant 消息并清空，`StreamError` 丢弃。
+- **渲染**：新文件 `tui/render_card.rs`（218 行，§9.9 预留的落脚点）——`card_lines(card, expanded, focused)` 纯函数：进行中单行 `● name(args…) 执行中`；折叠单行 `✓/✗ name (123ms) · 参数摘要`；展开 = 头行 + 参数行 + 结果全文（`RESULT_CLIP` 2,000 字符截尾——主循环每帧全量重建 lines，15MB 级命令输出不能整段进渲染缓冲）。对话区里卡片挂在各自 assistant 消息之下；原 role="tool" 死分支（`App.messages` 从无此 role）与末尾状态条删除。
+- **交互（按用户拍板的「按卡选中展开」）**：Normal 模式 `o` 聚焦下一张 / `O` 上一张（循环），聚焦态 `Enter`/`Space` 切换展开、`Esc` 取消聚焦（**不是退出**——聚焦分支拦在退出判断之前）；未聚焦时所有原键位不变（Esc 退出、Enter 进编辑，测试钉住）。Tab 已被右侧面板切换占用，所以用 o/O。聚焦态的快捷键提示条单独换文案——Esc 语义变了不提示，用户会不敢按。
+- **顺带修一个预存 bug**：非流式回退路径（流式失败降级）的正文从未进过 `App.messages`——`try_non_stream_inference` 的结果只进 run_agent_loop 的局部列表，`InferenceComplete` 事件空载，界面上正文与工具调用全丢失。现在空轮时按 `non_stream_fallback` 标记带上正文，`InferenceComplete` 补 push（流式路径仍发空载防重复）。
+
+**验证**：`tui::tests` +4（按 call_id 各归各卡、`msg_index` 挂靠含跨轮、`o`/`O` 循环 + Esc 取消聚焦不退出 + Enter/Space 切展开、未聚焦键位不被劫持）；`tui::render_card::tests` +4（**渲染层第一批单测**，§9.9 边界 2 的缺口开始补：进行中单行、折叠不泄漏结果、展开含全文且超长截断、失败徽标与聚焦标）。全量门：`cargo test --workspace --lib --bins` **3,576 通过 / 0 失败**（§9.11 以来 +8）；`cargo clippy --workspace --all-targets` **零告警**；fmt 通过；棘轮见下（`tui.rs` 2,471 → 2,771，新文件 `render_card.rs` 218 行）。
+
+**已知边界**：
+1. **聚焦不联动滚动**：聚焦切换不会把卡片滚进可视区（渲染层每帧重建 lines，行号映射无法从 `&App` 写回）；聚焦卡有 `❯` 标记，靠 ↑↓ 手动找。联动要等渲染内核统一（§9.2 #5）给出组件级定位。
+2. **非流式回退时工具卡片缺位**：正文修复了（InferenceComplete 补 push），但该路径的 `ToolCallStart` 时 assistant 消息可能尚未入列（事件时序与流式不同），卡片 `msg_index` 兜底指向下一条位置——正文补 push 之后实际能挂上；极端交错下可能丢卡片（预存显示缺陷的同源问题，见上条顺带修复的说明）。
+3. **流式预览不显示参数截断前的原文**：预览区仍复用 100 字符 `args_summary` 截断；展开态才看全文（那是 `ToolCallStart` 的完整参数）。
+4. **没有真机渲染回归**：卡片折叠/展开/聚焦的终端实际绘制仍未测（同 §9.6–§9.11）；渲染层单测只覆盖纯函数的文本形态，宽度/CJK 折行场景仍缺（§9.2 #6）。
 
 ---
 
@@ -907,11 +926,12 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 - 扩展资源解析层（优先级 + 冲突诊断）（**已完成，待 v1.0.505 发布**，见 §7.3 实施状态；extensions 与 settings.json hooks 尚未接线）
 - Marketplace 可复现安装（ref/SHA/回滚）（**已完成，待 v1.0.505 发布**，见 §7.4 实施状态；依赖解析与 GUI 来源展示尚未接线）
 - Hook 结构化协议（**已完成，含 `PreToolUse` 的 `updatedInput` 端到端接线，待 v1.0.505 发布**，见 §7.7 实施状态；事件名与 Pi 的全量对齐、第二套 core 死引擎的废弃尚未做）
-- TUI 审批补全（**已完成，待 v1.0.505 发布**，见 §9.4 实施状态；工具卡片化尚未做）
+- TUI 审批补全（**已完成，待 v1.0.505 发布**，见 §9.4 实施状态；工具卡片化已由 §9.12 完成，diff 卡片化与内联 diff 预览联动未做）
 - TUI 路径粒度授权 + 路径白名单持久化闭环（**已完成，待 v1.0.505 发布**，见 §9.7 实施状态；撤销白名单的 UI 入口尚未做）
 - TUI「始终允许」落 `permissions.json`（**已完成，待 v1.0.505 发布**，见 §9.8 实施状态；specifier 级细授权尚未做）
 - TUI 审批条四键可用性全部由执行器回答（**已完成，待 v1.0.505 发布**，见 §9.10 实施状态；顺带发现「运行时授权压过规则 deny」的既有语义，是否收紧待立项）
 - core AgentLoop 第二套审批落地并入执行器（**已完成，待 v1.0.505 发布**，见 §9.11 实施状态：四处写入点 + 轮末清理全部改走 `approve_once`/`approve_for_session`/`approve_command_for_session` 守卫，`temp_approved_tools` 字段删除）
+- TUI 工具卡片化（**已完成，待 v1.0.505 发布**，见 §9.12 实施状态：按卡聚合 + 折叠/聚焦/展开，渲染层首批单测落在 `tui/render_card.rs`；diff 卡片化、聚焦滚动联动、宽度快照测试未做）
 - TUI 渲染层拆出 `tui/render.rs`（**已完成，待 v1.0.505 发布**，见 §9.9 实施状态；§9.2 #5 的 Component/ChatDocument 抽象与 #6 的宽度/折行快照测试仍未做，`[a]` 闸门与渲染内核统一都以此为落脚点）
 - 性能档位自动降档链路未接线（**未开工**，见 §10.7 顺带发现：`perf::update_profile`/`sample_system` 零生产调用点，按本机负载降档在真实进程里不可达；接采样定时器或删掉该分支需先确认取舍）
 - TUI 流式期间输入可用 + follow-up 队列（**已完成，待 v1.0.505 发布**，见 §9.5 实施状态；steer 注入运行中循环、默认 REPL 非阻塞输入尚未做）
@@ -1041,12 +1061,13 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 
 | 结论 | 证据 |
 |---|---|
-| TUI 每帧重建全部历史 | `crates/sinocode-cli/src/tui/render.rs:130-372`（仍未做；渲染层已拆出，见 §9.9） |
-| TUI 无审批分支 | 原核实 `grep -i approval tui.rs` 零命中；**已修复**（§9.4）：`tui.rs:89,1154-1274` + `tui/render.rs:373` + `crates/sinocode-tools/src/executor/approval.rs` |
-| TUI 审批条 `[y]`/`[a]` 是假承诺 | **已修复**（§9.10）：`grant_can_unblock`（`approval.rs:172`）+ `permission_rejection` 参数化（`impl_core.rs:435`）+ `approve_once` 临时命令放行（`approval.rs:202`）+ 按键门控（`tui.rs:513`）+ 审批条键控（`tui/render.rs:433`）；顺带钉住「运行时授权压过 deny」既有语义 |
+| TUI 每帧重建全部历史 | `crates/sinocode-cli/src/tui/render.rs:130-355`（仍未做；渲染层已拆出，见 §9.9） |
+| TUI 无审批分支 | 原核实 `grep -i approval tui.rs` 零命中；**已修复**（§9.4）：`tui.rs:100,1311-1430` + `tui/render.rs:356` + `crates/sinocode-tools/src/executor/approval.rs` |
+| TUI 审批条 `[y]`/`[a]` 是假承诺 | **已修复**（§9.10）：`grant_can_unblock`（`approval.rs:172`）+ `permission_rejection` 参数化（`impl_core.rs:435`）+ `approve_once` 临时命令放行（`approval.rs:202`）+ 按键门控（`tui.rs:558`）+ 审批条键控（`tui/render.rs:416`）；顺带钉住「运行时授权压过 deny」既有语义 |
+| TUI 工具结果不留痕、无卡片 | **已修复**（§9.12）：卡片挂靠 `msg_index`（`tui.rs:1063`）+ 会话唯一键重写（`tui.rs:1258`）+ `tui/render_card.rs` 纯函数渲染 + `o`/`O` 聚焦展开（`tui.rs:590`）；流式增量走 `stream_tool_preview` 预览区；顺带修复非流式回退正文丢失 |
 | core AgentLoop 第二套审批落地 | **已并入**（§9.11）：`temp_approved_tools: HashSet` → `approval_grants: Vec<ApprovalGrant>`（`agent/mod.rs:3068`），四处写入点改走执行器授权 API（`run_loop.rs:1641,1843,1865,1887`、`step_decide.rs:289`），轮末清理收敛为 `grants.clear()`（`async_tools/impl_step.rs:975`）；新增 `approve_command_for_session`（`approval.rs:274`） |
-| TUI 生成期间 Enter 被吞 | **已修复**（§9.5）：`tui.rs:206,366,437,448,583,1550` + `tui/render.rs:466` |
-| TUI 输入框只有插字/退格/左右移 | **已修复第一批**（§9.6）：`crates/sinocode-cli/src/tui_edit.rs` + `tui.rs:581-775` |
+| TUI 生成期间 Enter 被吞 | **已修复**（§9.5）：`tui.rs:217,407,482,493,685,1707` + `tui/render.rs:449` |
+| TUI 输入框只有插字/退格/左右移 | **已修复第一批**（§9.6）：`crates/sinocode-cli/src/tui_edit.rs` + `tui.rs:683-877` |
 | `tui.rs` 越过 3,000 行体积预警 | **已拆**（§9.9）：渲染层移到 `crates/sinocode-cli/src/tui/render.rs`（683 行），`tui.rs` 3,069 → 2,400 |
 | 子代理进度测试偶发失败 | **已修**（§10.7）：`subagent/tests/part2.rs:501-514` 的 `TierGuard` + 不依赖分批的断言（:1092-1119）；根因是 `perf::GLOBAL_POLICY`（`perf.rs:208`）进程全局被兄弟测试改写 |
 | 性能档位自动降档 | **未接线**（§10.7 顺带发现）：`perf::update_profile`（`perf.rs:229`）与 `sample_system`（:243）零生产调用点，`impl_execute.rs:322`「由定时器驱动」的注释与实现不符 |
