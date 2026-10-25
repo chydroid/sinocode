@@ -1,8 +1,8 @@
 # Task Graph 会话—任务映射：专项规划
 
-> 状态：**部分实施（M0–M2 完成、M3 完成、M4/M5 核心逻辑完成但未接线；对外不宣称可用）**
+> 状态：**已实施（M0–M5 完成；M5 主循环接线 + 宿主落盘已做，对外订阅接口未暴露；对外不宣称可用）**
 > 立项日期：2026-10-25
-> 最近更新：2026-10-25（M3 图投影/watch、M4 调度与阻塞原因、M5 重启恢复计划）
+> 最近更新：2026-10-25（M3 图投影/watch、M4 调度与阻塞原因、M5 重启恢复 + 主循环接线/宿主落盘）
 > 对应差距项：`docs/pi-gap-analysis-2026-10.md` §9-7（P4，此前标记「立项挂起」）
 > Pi 参考实现：`D:\develop\pi\packages\durable\src\harness\task-graph.ts`、`scheduler.ts`、`../types.ts`
 
@@ -343,10 +343,18 @@ pub struct TaskEventLine {
 > 已中止任务不重复写 `AbortRequested`、`restarts > limit` 只阻塞不擅自中止。
 > 第一条验收由 `test_restart_recovery_matches_disk`（session_store 层，落盘→丢弃内存→
 > 重新加载→推导→再落盘→再回放）覆盖。
-> 第 3 条**主循环接线未做**：接入点已定位（`agent/run_loop.rs:755` 的 `BuildingPrompt` 分支，
-> 即 `prepare_next_turn()` 所在的既有轮次边界），但该函数依赖 `SessionStore` 追加写入与
-> 图视图持有者，属跨 crate 的接线改造；按「不得宣称可用」的约束，本轮**不做**半成品接线。
-> 因此第 2、3 条验收（全量 clippy 清零、对外暴露）**未达成**，本能力仍不可对外宣称可用。
+> 第 3 条**主循环接线已完成（A1+A2，提交 efe56056 及之前）**：
+> - 触发点：`agent/run_loop.rs` 三处事件边界 —— run 入口发 `Created`、
+>   正常收尾发 `Completed`、错误分支发 `Failed`（`task/sink.rs` 的
+>   `emit_task_event`，seq 由宿主原子分配，失败时告警不阻塞主流程）；
+> - 宿主落盘：`task/sink.rs` 的 `TaskEventHost`（引用计数 watch +
+>   `SessionStore::append_task_event`）；CLI 侧 `repl/run.rs` 的
+>   `attach_task_event_sink` 装配（`--no-save` 跳过；引擎重建仅重挂 sink；
+>   新会话先落空会话文件；失败仅告警）。
+> 因此第 3 条接线与落盘目标已达成。仍**未做**：对外订阅/查询接口
+> （`TaskGraphWatch` 的消费侧，等价 Pi `subscribeBlocked`/面板展示）
+> 与文档/CHANGELOG 全量同步（第 4 条后半）。本能力仍**不可对外宣称可用**：
+> 事件已在主循环触发并随会话落盘，但尚无任何消费入口。
 
 **总工期估算**：约 9.5 人日（不含评审与返工）。
 
