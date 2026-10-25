@@ -1401,6 +1401,10 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
         "/task-graph" => {
             // 消费入口（规划「M5 对外暴露」→ 消费侧）：只读、无状态派生视图，
             // 阻塞原因由 Scheduler 现算（不写 task_event）。
+            if !args.is_empty() {
+                println!("用法: /task-graph（无参数）");
+                return true;
+            }
             match &session.task_event_host {
                 Some(host) => {
                     let view = host.consumption();
