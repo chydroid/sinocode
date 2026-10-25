@@ -85,6 +85,457 @@ impl OutputFormat {
     }
 }
 
+// =============================================================================
+// AgentCore / TurnState / run_turn（§7.6 rpc 模式的复用地基）
+// =============================================================================
+// `run_headless` 此前是「装配 + 一次 prompt 的完整 agent 循环」单体：rpc
+// 模式需要**持久会话**（装配一次、多条 prompt 逐轮流跑、事件流式转发），
+// 所以拆出 `AgentCore`（装配产物，会话期复用）+ `TurnState`（跨轮状态）
+// + `run_turn`（单轮循环：事件经 `sink`、工具日志经 `tool_log`）。
+// `run_headless` 变薄壳——行为与事件序列不变，既有消费方（JsonStream 管道）
+// 无感；rpc 模式与 headless 共享**同一份**循环实现，不养第二份 agent 循环。
+
+/// Agent 装配产物（路由器 / 执行器 / 工具表 / effort 派生参数）
+pub struct AgentCore {
+    pub router: ModelRouter,
+    pub executor: Arc<ToolExecutor>,
+    pub tools: Vec<ToolDefinition>,
+    /// 实际使用的模型名（用户指定或 provider 默认）
+    pub model_name: String,
+    /// effort 折算后的推理上限
+    pub effort_max_tokens: usize,
+    /// effort 折算后的最大迭代数
+    pub max_iterations: usize,
+    /// effort 折算后的工具输出截断阈值（字节）
+    pub truncate_output: usize,
+    /// effort 是否跳过审查提示
+    pub skip_review: bool,
+    pub permission_mode: PermissionMode,
+    pub effort: AgentEffortLevel,
+    /// 取消令牌：rpc 的 abort 经它打断工具执行与迭代（推理 await 不可断，
+    /// 取消在迭代/工具边界生效——M1 语义，见 §7.9）
+    pub cancellation: tokio_util::sync::CancellationToken,
+}
+
+impl AgentCore {
+    /// 装配（原 run_headless 的 1–6 步：配置 / 路由器 / 执行器 / 工具表）
+    pub async fn assemble(
+        config: &HeadlessConfig,
+        app_config: &SinoCodeConfig,
+    ) -> anyhow::Result<Self> {
+        let working_dir = config
+            .working_dir
+            .clone()
+            .or(app_config.general.project_root.clone())
+            .unwrap_or_else(|| ".".to_string());
+
+        let model_name = config
+            .model
+            .clone()
+            .unwrap_or_else(|| app_config.general.default_model.clone());
+        let mut router = create_headless_router(app_config, &model_name)?;
+
+        if config.model.is_some() {
+            router.set_user_override(Some(model_name.clone()));
+        }
+
+        let plan_mode = config.permission_mode == PermissionMode::Suggest;
+        let skip_approval = config.permission_mode == PermissionMode::FullAuto;
+
+        // 创建检查点管理器，使 headless 模式也支持文件回滚
+        let checkpoint_callback: Option<Arc<dyn sinocode_tools::types::CheckpointCallback>> = {
+            let project_root = std::path::PathBuf::from(&working_dir);
+            match sinocode_core::checkpoint::CheckpointManager::default_path(project_root) {
+                Ok(manager) => {
+                    let wrapper =
+                        sinocode_core::checkpoint::CheckpointCallbackWrapper::new(manager);
+                    Some(Arc::new(wrapper))
+                }
+                Err(e) => {
+                    warn!("检查点管理器初始化失败，headless 模式将不支持回滚: {}", e);
+                    None
+                }
+            }
+        };
+
+        // 创建插件运行时（注入 skill_loader 使 read_file 的 skill:// URI 可用）
+        // 未信任工作区只加载全局资源；headless/CI 可用 SINOCODE_TRUST_WORKSPACE=1 显式放行。
+        let plugin_root = std::path::PathBuf::from(&working_dir);
+        let workspace_trusted = sinocode_core::is_workspace_trusted(&plugin_root);
+        let plugin_runtime =
+            sinocode_plugins::PluginRuntime::new(plugin_root.clone(), workspace_trusted)
+                .await
+                .unwrap_or_else(|e| {
+                    warn!("插件运行时初始化失败，使用空实例: {}", e);
+                    sinocode_plugins::PluginRuntime::empty(plugin_root)
+                });
+        let plugin_runtime: Arc<tokio::sync::RwLock<sinocode_plugins::PluginRuntime>> =
+            Arc::new(tokio::sync::RwLock::new(plugin_runtime));
+
+        let executor = create_headless_executor(
+            plan_mode,
+            skip_approval,
+            &working_dir,
+            checkpoint_callback,
+            plugin_runtime,
+            app_config.agent.strict_tool_param_validation,
+        );
+
+        // headless 直接经 ToolExecutor 跑自实现循环（无 AgentLoop），按需懒连接
+        // 不参与；仅连接插件包声明的非按需 MCP 服务器并注册其 mcp__* 工具。
+        {
+            let shared: sinocode_tools::mcp::SharedMcpClients =
+                Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            executor.set_mcp_clients(shared.clone());
+            // headless 不加载用户 .mcp.json，因此用户同名集合为空（与既有行为一致）
+            let user_names = std::collections::HashSet::new();
+            let _on_demand_table = sinocode_core::on_demand_mcp::reconcile_plugin_transports(
+                std::path::Path::new(&working_dir),
+                &user_names,
+                executor.registry(),
+                &shared,
+            )
+            .await;
+        }
+
+        // 获取当前模型名（优先使用用户指定的模型）
+        let current_model = if config.model.is_some() {
+            model_name.clone()
+        } else {
+            router
+                .get_provider(router.default_provider_name().unwrap_or(""))
+                .map(|p| p.default_model().to_string())
+                .unwrap_or(model_name.clone())
+        };
+
+        // 获取工具定义
+        let tools: Vec<ToolDefinition> = executor
+            .registry()
+            .all()
+            .iter()
+            .map(tool_to_definition)
+            .collect();
+
+        // 获取模型最大输出 Token 数
+        let max_output_tokens: usize = router
+            .get_provider(router.default_provider_name().unwrap_or(""))
+            .map(|p| p.max_output_tokens() as usize)
+            .unwrap_or(4096);
+
+        // 根据努力级别调整推理参数和行为
+        let (effort_max_tokens, max_iterations, truncate_output) = match config.effort {
+            AgentEffortLevel::Fast => (max_output_tokens / 2, 10.min(config.max_iterations), 5000),
+            AgentEffortLevel::Normal => (max_output_tokens, config.max_iterations, 50000),
+            AgentEffortLevel::High => (max_output_tokens, config.max_iterations, 50000),
+            AgentEffortLevel::Ultra => (max_output_tokens, 100.max(config.max_iterations), 50000),
+        };
+        let skip_review = config.effort.skip_review();
+
+        Ok(Self {
+            router,
+            executor,
+            tools,
+            model_name: current_model,
+            effort_max_tokens,
+            max_iterations,
+            truncate_output,
+            skip_review,
+            permission_mode: config.permission_mode.clone(),
+            effort: config.effort.clone(),
+            cancellation: tokio_util::sync::CancellationToken::new(),
+        })
+    }
+}
+
+/// 跨轮会话状态（rpc 模式持久；headless 单轮即弃）
+#[derive(Default)]
+pub struct TurnState {
+    pub messages: Vec<ChatMessage>,
+    pub total_prompt_tokens: usize,
+    pub total_completion_tokens: usize,
+    pub iterations: usize,
+}
+
+/// 单轮执行结局
+pub struct TurnOutcome {
+    /// 最终输出（空串 = 未产出）
+    pub output: String,
+    pub success: bool,
+    /// 被 cancellation 打断（rpc 的 abort）
+    pub aborted: bool,
+}
+
+/// 跑一轮 prompt 的完整 agent 循环（事件经 `sink`、工具日志经 `tool_log`）
+///
+/// 与原 run_headless 循环体一一对应（行为/事件序列不变）：
+/// - `sink` 承接全部 [`HeadlessEvent`]（headless 侧转发 JsonStream；rpc 侧
+///   包上 `{"type":"event",...}` 转发 stdout）；
+/// - `tool_log` 承接人类可读的进度行（headless 侧 eprintln 按 OutputFormat
+///   分流；rpc 侧走 tracing，不污染 stdout 协议流）；
+/// - `core.cancellation` 在迭代边界检查，触发即提前返回 `aborted=true`。
+pub async fn run_turn(
+    core: &AgentCore,
+    state: &mut TurnState,
+    prompt: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+    sink: &(dyn Fn(&HeadlessEvent) + Send + Sync),
+    tool_log: &(dyn Fn(&str) + Send + Sync),
+) -> TurnOutcome {
+    let start = std::time::Instant::now();
+    let mut final_output = String::new();
+    let mut success = true;
+    let mut aborted = false;
+
+    state.messages.push(ChatMessage::user(prompt));
+
+    for i in 0..core.max_iterations {
+        if cancel.is_cancelled() {
+            aborted = true;
+            success = false;
+            break;
+        }
+        let iterations = i + 1;
+        state.iterations = iterations;
+
+        sink(&HeadlessEvent::InferenceStart {
+            iteration: iterations,
+        });
+
+        // 构建推理请求
+        let mut request = ChatRequest::new(&core.model_name, state.messages.clone());
+        if !core.tools.is_empty() {
+            request = request.with_tools(core.tools.clone());
+        }
+        request = request.with_max_tokens(core.effort_max_tokens as u32);
+
+        // 推理
+        let (content, tool_calls, usage) =
+            match try_stream_inference(&core.router, prompt, request).await {
+                Ok(result) => result,
+                Err(e) => {
+                    final_output = format!("推理失败: {}", e);
+                    success = false;
+                    break;
+                }
+            };
+
+        // 添加助手消息
+        let assistant_msg = if tool_calls.is_empty() {
+            ChatMessage::assistant(&content)
+        } else {
+            ChatMessage::assistant_with_tools(&content, tool_calls.clone())
+        };
+        state.messages.push(assistant_msg);
+
+        // 累加本轮真实 token 用量（优先取 API usage；若接口未返回则回退到字符估算）
+        let prompt_tokens = usage.prompt_tokens as usize;
+        let completion_tokens = usage.completion_tokens as usize;
+        if prompt_tokens > 0 || completion_tokens > 0 {
+            state.total_prompt_tokens += prompt_tokens;
+            state.total_completion_tokens += completion_tokens;
+        } else {
+            state.total_prompt_tokens += content.chars().count() / 4;
+        }
+
+        sink(&HeadlessEvent::InferenceComplete {
+            iteration: iterations,
+            content: content.clone(),
+            tool_call_count: tool_calls.len(),
+        });
+
+        // 如果没有工具调用，检查是否需要继续执行
+        // 关键修复：简单的完成检测，防止模型过早结束任务
+        if tool_calls.is_empty() {
+            // 检查内容是否为空
+            if content.trim().is_empty() {
+                // 空响应，注入续写提示
+                state.messages.push(ChatMessage::user(
+                    "你没有输出任何内容。请继续执行任务，使用工具完成工作。如果任务已完成，请输出总结。",
+                ));
+                continue;
+            }
+
+            // 检查内容是否包含"继续工作"的信号（如太短、只是计划描述等）
+            let content_lower = content.to_lowercase();
+            let is_too_short = content.chars().count() < 20;
+
+            // 检查是否为意图描述而非最终回复
+            let intent_signals = [
+                "让我",
+                "我需要",
+                "我将",
+                "我来",
+                "我先",
+                "let me",
+                "i need to",
+                "i will",
+            ];
+            let has_intent = intent_signals.iter().any(|s| content_lower.starts_with(s));
+
+            // 如果内容太短或以意图短语开头，注入续写提示
+            if is_too_short || (has_intent && iterations > 1) {
+                state.messages.push(ChatMessage::user(
+                    "你的回复太短或只是在描述计划。请使用工具继续执行任务，完成后再输出总结。",
+                ));
+                continue;
+            }
+
+            // 正常完成
+            final_output = content;
+            break;
+        }
+
+        // 执行工具调用
+        for tc in &tool_calls {
+            let tool_name = &tc.function.name;
+
+            sink(&HeadlessEvent::ToolCallStart {
+                iteration: iterations,
+                tool: tool_name.clone(),
+                arguments: tc.function.arguments.clone(),
+            });
+            let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
+                Ok(v) => v,
+                Err(e) => {
+                    // 参数 JSON 解析失败：回传错误让模型修正，而非带空对象盲执行
+                    let err_msg = format!("工具参数 JSON 解析失败 ({}): {}", tool_name, e);
+                    sink(&HeadlessEvent::ToolCallComplete {
+                        iteration: iterations,
+                        tool: tool_name.clone(),
+                        success: false,
+                        duration_ms: 0,
+                        output: err_msg.clone(),
+                    });
+                    state
+                        .messages
+                        .push(ChatMessage::tool_result(&tc.id, &err_msg));
+                    continue;
+                }
+            };
+
+            // 权限检查
+            if core.permission_mode == PermissionMode::Suggest {
+                // 建议模式：不执行，只记录
+                tool_log(&format!(
+                    "[建议] 执行工具: {}({})",
+                    tool_name,
+                    truncate_str(&tc.function.arguments, 100)
+                ));
+                state.messages.push(ChatMessage::tool_result(
+                    &tc.id,
+                    format!("建议模式：跳过执行 {}", tool_name),
+                ));
+                continue;
+            }
+
+            // 执行工具
+            let result = core.executor.execute(tool_name, &args).await;
+            match result {
+                Ok(exec_result) => {
+                    let result_content = if exec_result.success {
+                        exec_result.content.unwrap_or_default()
+                    } else {
+                        format!(
+                            "工具执行失败: {}",
+                            exec_result.error.as_deref().unwrap_or("未知错误")
+                        )
+                    };
+
+                    // 根据 effort 级别截断输出（按字节边界安全截断，避免在多字节 UTF-8 字符中间切片 panic）
+                    let result_content = if result_content.len() > core.truncate_output {
+                        let end = result_content
+                            .char_indices()
+                            .take_while(|(i, _)| *i <= core.truncate_output)
+                            .last()
+                            .map(|(i, c)| i + c.len_utf8())
+                            .unwrap_or(0);
+                        format!(
+                            "{}...[输出已截断，共 {} 字符]",
+                            &result_content[..end],
+                            result_content.chars().count()
+                        ) // R13-F15: 显示字符数而非字节数
+                    } else {
+                        result_content.clone()
+                    };
+
+                    tool_log(&format!(
+                        "[工具] {} - {} ({}ms){}",
+                        tool_name,
+                        if exec_result.success {
+                            "成功"
+                        } else {
+                            "失败"
+                        },
+                        exec_result.duration_ms,
+                        if core.skip_review {
+                            " [快速模式: 跳过审查]"
+                        } else {
+                            ""
+                        }
+                    ));
+
+                    sink(&HeadlessEvent::ToolCallComplete {
+                        iteration: iterations,
+                        tool: tool_name.clone(),
+                        success: exec_result.success,
+                        duration_ms: exec_result.duration_ms,
+                        output: result_content.clone(),
+                    });
+
+                    state
+                        .messages
+                        .push(ChatMessage::tool_result(&tc.id, &result_content));
+                }
+                Err(e) => {
+                    let err_msg = format!("工具执行错误: {}", e);
+                    tool_log(&format!("[工具] {} - 错误: {}", tool_name, e));
+                    sink(&HeadlessEvent::ToolCallComplete {
+                        iteration: iterations,
+                        tool: tool_name.clone(),
+                        success: false,
+                        duration_ms: 0,
+                        output: err_msg.clone(),
+                    });
+                    state
+                        .messages
+                        .push(ChatMessage::tool_result(&tc.id, &err_msg));
+                }
+            }
+        }
+
+        // Ultra 模式下，工具执行后添加审查提示
+        if core.effort == AgentEffortLevel::Ultra && !tool_calls.is_empty() {
+            state.messages.push(ChatMessage::user(
+                "请审查上一步工具调用的结果，确认是否正确，如有问题请修正。",
+            ));
+        }
+    }
+
+    // 如果达到最大迭代次数
+    if state.iterations >= core.max_iterations && final_output.is_empty() && !aborted {
+        final_output = "达到最大迭代次数限制".to_string();
+        success = false;
+    }
+    if aborted {
+        final_output = "已被中止".to_string();
+    }
+
+    let duration_ms = start.elapsed().as_millis() as u64;
+    sink(&HeadlessEvent::Done {
+        output: final_output.clone(),
+        tokens_used: state.total_prompt_tokens + state.total_completion_tokens,
+        iterations: state.iterations,
+        success,
+        duration_ms,
+    });
+
+    TurnOutcome {
+        output: final_output,
+        success,
+        aborted,
+    }
+}
+
 /// Headless 流式事件（用于 JsonStream 输出格式）
 ///
 /// JSON mode：在执行过程中逐事件输出 JSONL
@@ -150,384 +601,42 @@ pub struct HeadlessResult {
     pub duration_ms: u64,
 }
 
-/// 运行 Headless 模式
+/// 运行 Headless 模式（薄壳：装配 → 单轮 → 输出格式化，循环体在 [`run_turn`]）
 pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResult> {
     let start = std::time::Instant::now();
-
-    // 1. 加载配置
     let app_config = SinoCodeConfig::load();
+    let core = AgentCore::assemble(&config, &app_config).await?;
+    let mut state = TurnState::default();
 
-    // 2. 确定工作目录
-    let working_dir = config
-        .working_dir
-        .clone()
-        .or(app_config.general.project_root.clone())
-        .unwrap_or_else(|| ".".to_string());
-
-    // 3. 创建模型路由器
-    let model_name = config
-        .model
-        .clone()
-        .unwrap_or_else(|| app_config.general.default_model.clone());
-    let mut router = create_headless_router(&app_config, &model_name)?;
-
-    // 如果用户指定了模型（非默认），设置路由器的 user_override
-    if config.model.is_some() {
-        router.set_user_override(Some(model_name.clone()));
-    }
-
-    // 4. 创建工具执行器（含检查点回调）
-    let plan_mode = config.permission_mode == PermissionMode::Suggest;
-    let skip_approval = config.permission_mode == PermissionMode::FullAuto;
-
-    // 创建检查点管理器，使 headless 模式也支持文件回滚
-    let checkpoint_callback: Option<Arc<dyn sinocode_tools::types::CheckpointCallback>> = {
-        let project_root = std::path::PathBuf::from(&working_dir);
-        match sinocode_core::checkpoint::CheckpointManager::default_path(project_root) {
-            Ok(manager) => {
-                let wrapper = sinocode_core::checkpoint::CheckpointCallbackWrapper::new(manager);
-                Some(Arc::new(wrapper))
-            }
-            Err(e) => {
-                warn!("检查点管理器初始化失败，headless 模式将不支持回滚: {}", e);
-                None
-            }
+    // 事件与工具日志按输出格式分流（与原实现行为一致）：
+    // - JsonStream：事件逐条 stdout JSONL（含 run_turn 尾部的 Done）
+    // - 非 Quiet：工具日志 eprintln
+    let output_format = config.output_format.clone();
+    let sink = |event: &HeadlessEvent| emit_event(event, &output_format);
+    let tool_log = |line: &str| {
+        if output_format != OutputFormat::Quiet {
+            eprintln!("{}", line);
         }
     };
 
-    // 创建插件运行时（注入 skill_loader 使 read_file 的 skill:// URI 可用）
-    // 未信任工作区只加载全局资源；headless/CI 可用 SINOCODE_TRUST_WORKSPACE=1 显式放行。
-    let plugin_root = std::path::PathBuf::from(&working_dir);
-    let workspace_trusted = sinocode_core::is_workspace_trusted(&plugin_root);
-    let plugin_runtime =
-        sinocode_plugins::PluginRuntime::new(plugin_root.clone(), workspace_trusted)
-            .await
-            .unwrap_or_else(|e| {
-                warn!("插件运行时初始化失败，使用空实例: {}", e);
-                sinocode_plugins::PluginRuntime::empty(plugin_root)
-            });
-    let plugin_runtime: Arc<tokio::sync::RwLock<sinocode_plugins::PluginRuntime>> =
-        Arc::new(tokio::sync::RwLock::new(plugin_runtime));
-
-    let executor = create_headless_executor(
-        plan_mode,
-        skip_approval,
-        &working_dir,
-        checkpoint_callback,
-        plugin_runtime,
-        app_config.agent.strict_tool_param_validation,
-    );
-
-    // headless 直接经 ToolExecutor 跑自实现循环（无 AgentLoop），按需懒连接
-    // 不参与；仅连接插件包声明的非按需 MCP 服务器并注册其 mcp__* 工具。
-    {
-        let shared: sinocode_tools::mcp::SharedMcpClients =
-            Arc::new(tokio::sync::Mutex::new(Vec::new()));
-        executor.set_mcp_clients(shared.clone());
-        // headless 不加载用户 .mcp.json，因此用户同名集合为空（与既有行为一致）
-        let user_names = std::collections::HashSet::new();
-        let _on_demand_table = sinocode_core::on_demand_mcp::reconcile_plugin_transports(
-            std::path::Path::new(&working_dir),
-            &user_names,
-            executor.registry(),
-            &shared,
-        )
-        .await;
-    }
-
-    // 5. 获取当前模型名（优先使用用户指定的模型）
-    let current_model = if config.model.is_some() {
-        model_name.clone()
-    } else {
-        router
-            .get_provider(router.default_provider_name().unwrap_or(""))
-            .map(|p| p.default_model().to_string())
-            .unwrap_or(model_name)
-    };
-
-    // 6. 获取工具定义
-    let tools: Vec<ToolDefinition> = executor
-        .registry()
-        .all()
-        .iter()
-        .map(tool_to_definition)
-        .collect();
-
-    // 7. 执行 Agent 循环
-    let mut messages = vec![ChatMessage::user(&config.prompt)];
-    let mut total_prompt_tokens = 0usize;
-    let mut total_completion_tokens = 0usize;
-    let mut iterations = 0usize;
-    let mut final_output = String::new();
-    let mut success = true;
-
-    // 获取模型最大输出 Token 数
-    let max_output_tokens = router
-        .get_provider(router.default_provider_name().unwrap_or(""))
-        .map(|p| p.max_output_tokens())
-        .unwrap_or(4096);
-
-    // 根据努力级别调整推理参数和行为
-    let (effort_max_tokens, effort_max_iterations, effort_truncate_output) = match config.effort {
-        AgentEffortLevel::Fast => (max_output_tokens / 2, 10.min(config.max_iterations), 5000),
-        AgentEffortLevel::Normal => (max_output_tokens, config.max_iterations, 50000),
-        AgentEffortLevel::High => (max_output_tokens, config.max_iterations, 50000),
-        AgentEffortLevel::Ultra => (max_output_tokens, 100.max(config.max_iterations), 50000),
-    };
-    let skip_review = config.effort.skip_review();
-
-    for i in 0..effort_max_iterations {
-        iterations = i + 1;
-
-        emit_event(
-            &HeadlessEvent::InferenceStart {
-                iteration: iterations,
-            },
-            &config.output_format,
-        );
-
-        // 构建推理请求
-        let mut request = ChatRequest::new(&current_model, messages.clone());
-        if !tools.is_empty() {
-            request = request.with_tools(tools.clone());
-        }
-        request = request.with_max_tokens(effort_max_tokens);
-
-        // 推理
-        let (content, tool_calls, usage) =
-            match try_stream_inference(&router, &config.prompt, request).await {
-                Ok(result) => result,
-                Err(e) => {
-                    final_output = format!("推理失败: {}", e);
-                    success = false;
-                    break;
-                }
-            };
-
-        // 添加助手消息
-        let assistant_msg = if tool_calls.is_empty() {
-            ChatMessage::assistant(&content)
-        } else {
-            ChatMessage::assistant_with_tools(&content, tool_calls.clone())
-        };
-        messages.push(assistant_msg);
-
-        // 累加本轮真实 token 用量（优先取 API usage；若接口未返回则回退到字符估算）
-        let prompt_tokens = usage.prompt_tokens as usize;
-        let completion_tokens = usage.completion_tokens as usize;
-        if prompt_tokens > 0 || completion_tokens > 0 {
-            total_prompt_tokens += prompt_tokens;
-            total_completion_tokens += completion_tokens;
-        } else {
-            total_prompt_tokens += content.chars().count() / 4;
-        }
-
-        emit_event(
-            &HeadlessEvent::InferenceComplete {
-                iteration: iterations,
-                content: content.clone(),
-                tool_call_count: tool_calls.len(),
-            },
-            &config.output_format,
-        );
-
-        // 如果没有工具调用，检查是否需要继续执行
-        // 关键修复：简单的完成检测，防止模型过早结束任务
-        if tool_calls.is_empty() {
-            // 检查内容是否为空
-            if content.trim().is_empty() {
-                // 空响应，注入续写提示
-                messages.push(ChatMessage::user(
-                    "你没有输出任何内容。请继续执行任务，使用工具完成工作。如果任务已完成，请输出总结。"
-                ));
-                continue;
-            }
-
-            // 检查内容是否包含"继续工作"的信号（如太短、只是计划描述等）
-            let content_lower = content.to_lowercase();
-            let is_too_short = content.chars().count() < 20;
-
-            // 检查是否为意图描述而非最终回复
-            let intent_signals = [
-                "让我",
-                "我需要",
-                "我将",
-                "我来",
-                "我先",
-                "let me",
-                "i need to",
-                "i will",
-            ];
-            let has_intent = intent_signals.iter().any(|s| content_lower.starts_with(s));
-
-            // 如果内容太短或以意图短语开头，注入续写提示
-            if is_too_short || (has_intent && iterations > 1) {
-                messages.push(ChatMessage::user(
-                    "你的回复太短或只是在描述计划。请使用工具继续执行任务，完成后再输出总结。",
-                ));
-                continue;
-            }
-
-            // 正常完成
-            final_output = content;
-            break;
-        }
-
-        // 执行工具调用
-        for tc in &tool_calls {
-            let tool_name = &tc.function.name;
-
-            emit_event(
-                &HeadlessEvent::ToolCallStart {
-                    iteration: iterations,
-                    tool: tool_name.clone(),
-                    arguments: tc.function.arguments.clone(),
-                },
-                &config.output_format,
-            );
-            let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
-                Ok(v) => v,
-                Err(e) => {
-                    // 参数 JSON 解析失败：回传错误让模型修正，而非带空对象盲执行
-                    let err_msg = format!("工具参数 JSON 解析失败 ({}): {}", tool_name, e);
-                    emit_event(
-                        &HeadlessEvent::ToolCallComplete {
-                            iteration: iterations,
-                            tool: tool_name.clone(),
-                            success: false,
-                            duration_ms: 0,
-                            output: err_msg.clone(),
-                        },
-                        &config.output_format,
-                    );
-                    messages.push(ChatMessage::tool_result(&tc.id, &err_msg));
-                    continue;
-                }
-            };
-
-            // 权限检查
-            if config.permission_mode == PermissionMode::Suggest {
-                // 建议模式：不执行，只记录
-                let msg = format!(
-                    "[建议] 执行工具: {}({})",
-                    tool_name,
-                    truncate_str(&tc.function.arguments, 100)
-                );
-                if config.output_format != OutputFormat::Quiet {
-                    eprintln!("{}", msg);
-                }
-                messages.push(ChatMessage::tool_result(
-                    &tc.id,
-                    format!("建议模式：跳过执行 {}", tool_name),
-                ));
-                continue;
-            }
-
-            // 执行工具
-            let result = executor.execute(tool_name, &args).await;
-            match result {
-                Ok(exec_result) => {
-                    let result_content = if exec_result.success {
-                        exec_result.content.unwrap_or_default()
-                    } else {
-                        format!(
-                            "工具执行失败: {}",
-                            exec_result.error.as_deref().unwrap_or("未知错误")
-                        )
-                    };
-
-                    // 根据 effort 级别截断输出（按字节边界安全截断，避免在多字节 UTF-8 字符中间切片 panic）
-                    let result_content = if result_content.len() > effort_truncate_output {
-                        let end = result_content
-                            .char_indices()
-                            .take_while(|(i, _)| *i <= effort_truncate_output)
-                            .last()
-                            .map(|(i, c)| i + c.len_utf8())
-                            .unwrap_or(0);
-                        format!(
-                            "{}...[输出已截断，共 {} 字符]",
-                            &result_content[..end],
-                            result_content.chars().count()
-                        ) // R13-F15: 显示字符数而非字节数
-                    } else {
-                        result_content.clone()
-                    };
-
-                    if config.output_format != OutputFormat::Quiet {
-                        eprintln!(
-                            "[工具] {} - {} ({}ms){}",
-                            tool_name,
-                            if exec_result.success {
-                                "成功"
-                            } else {
-                                "失败"
-                            },
-                            exec_result.duration_ms,
-                            if skip_review {
-                                " [快速模式: 跳过审查]"
-                            } else {
-                                ""
-                            }
-                        );
-                    }
-
-                    emit_event(
-                        &HeadlessEvent::ToolCallComplete {
-                            iteration: iterations,
-                            tool: tool_name.clone(),
-                            success: exec_result.success,
-                            duration_ms: exec_result.duration_ms,
-                            output: result_content.clone(),
-                        },
-                        &config.output_format,
-                    );
-
-                    messages.push(ChatMessage::tool_result(&tc.id, &result_content));
-                }
-                Err(e) => {
-                    let err_msg = format!("工具执行错误: {}", e);
-                    if config.output_format != OutputFormat::Quiet {
-                        eprintln!("[工具] {} - 错误: {}", tool_name, e);
-                    }
-                    emit_event(
-                        &HeadlessEvent::ToolCallComplete {
-                            iteration: iterations,
-                            tool: tool_name.clone(),
-                            success: false,
-                            duration_ms: 0,
-                            output: err_msg.clone(),
-                        },
-                        &config.output_format,
-                    );
-                    messages.push(ChatMessage::tool_result(&tc.id, &err_msg));
-                }
-            }
-        }
-
-        // Ultra 模式下，工具执行后添加审查提示
-        if config.effort == AgentEffortLevel::Ultra && !tool_calls.is_empty() {
-            messages.push(ChatMessage::user(
-                "请审查上一步工具调用的结果，确认是否正确，如有问题请修正。",
-            ));
-        }
-    }
-
-    // 如果达到最大迭代次数
-    if iterations >= effort_max_iterations && final_output.is_empty() {
-        final_output = "达到最大迭代次数限制".to_string();
-        success = false;
-    }
-
+    let outcome = run_turn(
+        &core,
+        &mut state,
+        &config.prompt,
+        &core.cancellation,
+        &sink,
+        &tool_log,
+    )
+    .await;
     let duration_ms = start.elapsed().as_millis() as u64;
 
-    // 输出结果
     let result = HeadlessResult {
-        output: final_output.clone(),
-        tokens_used: total_prompt_tokens + total_completion_tokens,
-        prompt_tokens: total_prompt_tokens,
-        completion_tokens: total_completion_tokens,
-        iterations,
-        success,
+        output: outcome.output.clone(),
+        tokens_used: state.total_prompt_tokens + state.total_completion_tokens,
+        prompt_tokens: state.total_prompt_tokens,
+        completion_tokens: state.total_completion_tokens,
+        iterations: state.iterations,
+        success: outcome.success,
         duration_ms,
     };
 
@@ -538,18 +647,7 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
         OutputFormat::Json => {
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
-        OutputFormat::JsonStream => {
-            emit_event(
-                &HeadlessEvent::Done {
-                    output: final_output,
-                    tokens_used: total_prompt_tokens + total_completion_tokens,
-                    iterations,
-                    success,
-                    duration_ms,
-                },
-                &config.output_format,
-            );
-        }
+        OutputFormat::JsonStream => {}
         OutputFormat::Quiet => {}
     }
 

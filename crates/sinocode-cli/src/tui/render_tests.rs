@@ -476,7 +476,7 @@ fn focus_scrolls_exactly_to_the_card_physical_row() {
     a.sync_chat_cache(render::chat_area_width(40, a.side_panel));
 
     let row = a.chat_cache.doc.card_row("t1:0").expect("卡片行映射应存在");
-    let logical_guess = a.chat_cache.doc.lines.len();
+    let logical_guess = a.chat_cache.doc.rows.len();
     assert!(
         row < logical_guess,
         "前置长消息折行后，卡片物理行号应明显小于总行数（联动有区分度）"

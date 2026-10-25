@@ -30,6 +30,10 @@ pub struct Cli {
     #[arg(short = 'p', long = "prompt")]
     pub prompt: Option<String>,
 
+    /// 运行模式（当前仅支持 "rpc"：stdin/stdout JSONL 控制面，§7.9）
+    #[arg(long = "mode")]
+    pub mode: Option<String>,
+
     /// 从标准输入读取提示词（用于管道，对标 Claude Code --stdin）
     #[arg(long = "stdin")]
     pub stdin: bool,

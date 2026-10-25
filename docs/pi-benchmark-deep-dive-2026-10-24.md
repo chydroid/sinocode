@@ -433,7 +433,7 @@ SinoCode 的 `file_mutation_queue` 已接线（v1.0.419），且所有子代理�
 | 信任 | 两阶段 + project_trust 事件 | 有管理器但未接线 | ⚠️ P0（见 §6） |
 | 包管理 | npm/git/local，版本钉死、过滤器、锁 | GitHub 清单 + `git clone` 复制，无 ref/SHA/锁 | ⚠️ 可借 |
 | Skills | 规范校验 + XML 注入 + 完整参数替换 | SKILL.md + 按需加载（更强），但无校验、参数只支持 `$ARGUMENTS` | ⚠️ 局部 |
-| 自动化 | JSONL RPC（id 关联，~40 命令）+ SDK | HTTP 24 路由 + SSE（有断点续传），headless 5 类事件，无控制面 | ⚠️ 可借 |
+| 自动化 | JSONL RPC（id 关联，~40 命令）+ SDK | `--mode rpc` JSONL 控制面已落地（§7.9 M1：持久会话 + id 关联 + 事件流，四命令）；steer/队列/切模型等 M2+ | ✅ 第一块已落 |
 | 配置 | schema + 深合并 + 迁移 + 诊断 | 单 TOML + 整体替代 + 极少校验 | ⚠️ P0/P1 |
 
 ### 7.2 扩展 API：差的是「执行模型」，不是「事件数量」
@@ -501,6 +501,18 @@ SinoCode 用 `SKILL.md` + frontmatter，元数据常驻、正文经 `skill://` �
 SinoCode 的服务端不弱：HTTP 24 路由、SSE 六类事件、`Last-Event-ID` 补齐（`session_router.rs:62-130`）。**缺的是控制面**：无 id 关联的请求/响应、无运行中 steer/排队/切模型（仅 cancel）、无审批与扩展 UI 通道、无 fork/tree、无进程内 SDK。
 
 **借法（P2）**：新增 `--mode rpc` JSONL（id 关联 + 全量事件），复用现有事件流；这是 CI/IDE 集成的最低成本入口。
+
+**实施状态（M1 已完成，待发布，见 §7.9）**：`--mode rpc` JSONL 控制面落地——持久会话 + id 关联 + 全量事件流；协议形态对标 Pi `modes/rpc`（请求 `{id?, type, ...params}` / 响应 `{id?, type:"response", command, success, data?}` / 事件 `{type:"event", ...}`，LF-only 严格 framing），命令集 M1 收窄到四命令（prompt/abort/get_state/get_messages）。见 §7.9 实施状态。
+
+### 7.9 实施状态：--mode rpc JSONL 控制面 M1（已完成，待发布）
+
+Pi 对标（§7.1 自动化行）的直接落点：JSONL RPC（id 关联）+ 事件流。协议形态细读 Pi `modes/rpc/{types,jsonl}.ts` 后对齐——**`id` 是请求的顶层字段**（`{"id": "...", "type": "prompt", ...}`），实现用 `#[serde(flatten)]` + internally tagged 组合承载（直接放 enum 变体会被静默丢弃，第一版就栽在这）；framing 用 **LF-only 严格 JSONL**（Pi jsonl.ts 的教训：readline 按 U+2028/U+2029 分裂合法 JSON——serde 转义保证载荷内无裸 `\n`，测试钉住）。
+
+- **headless 重构（复用地基，不养第二份循环）**：`run_headless` 此前是「装配 + 一次 prompt 的完整 agent 循环」单体（~900 行）。拆出 `AgentCore`（装配产物：路由器/执行器/工具表/effort 派生参数 + 取消令牌）、`TurnState`（跨轮状态：messages/tokens/iterations）、`run_turn`（单轮循环：事件经 `sink: &(dyn Fn + Send + Sync)`、工具日志经 `tool_log`、`cancel` 令牌在迭代边界检查）——**rpc 与 headless 共享同一份循环实现**（§7.7 五处收口以来「不养第二份语义」的延续）；`run_headless` 变薄壳（assemble → run_turn → 输出格式化），事件序列与行为不变，既有测试护航。行为差异经回调收口：headless 的 `emit_event`（JsonStream 直写 stdout）与工具日志 eprintln（按 OutputFormat 分流）变成两个闭包——rpc 侧事件包 `{"type":"event",...}` 转发、工具日志走 tracing（**不污染 stdout 协议流**）。
+- **rpc 模式**（`rpc_mode.rs`）：`RpcSession`（core + 共享 `TurnState` + busy 门 + abort 句柄）——`prompt`（busy CAS 门：正在跑的 turn 期间拒绝新 prompt，M1 不做队列/steer）、`abort`（**双通道**：取消令牌打断工具执行/迭代检查 + tokio task abort 打断推理 await）、`get_state`/`get_messages`（短锁快照）。管线：stdin 逐行 → 分发（spawn turn）→ 全部出站经单一 mpsc → 单写 task 顺序写 stdout（事件与响应不交错撕裂）；EOF 退出且等 busy turn 落定。
+- **取消语义（M1，如实登记）**：tokio abort 在推理 await 点直接打断（最后一条 user 消息已入列、assistant 可能未入列——下次 prompt 模型看到孤立 user 消息，可接受）；工具执行内的取消经 `CancellationToken`（executor 同款机制）在工具边界生效。
+- **测试（+7，fake streaming provider 零新依赖）**：坏 JSON parse 错误；**prompt 跑一轮且上下文跨轮累积**（messages 4 条=rpc 的核心价值：持久会话）+ id 关联回响应 + 输出回传；busy 时第二条 prompt 被拒；**abort 停止运行中的 turn**（busy 复位 + `was_running` 回报）；get_state/get_messages 快照；出站行 LF-framing 不含裸换行。测试教训：fake 的脚本轮次耗尽后返回 pending 流——**短回复触发 run_turn 的续写检测循环会耗尽脚本并挂死在 pending 流上**（还持有 state 锁，get_state 跟着挂），测试数据必须用长回复绕过续写阈值。
+- **已知边界（M2+ 候选）**：①steer/排队/切模型/压缩命令未做（Pi ~40 命令的其余部分，按需求牵引）；②busy 期间无队列——CI 场景顺序发即可，IDE 场景需要排队时升 M2；③审批/扩展 UI 通道未做；④abort 的推理中断可能留下孤立 user 消息（上文）；⑤`--mode` 只接受 `rpc`（其他值报错）。
 
 ### 7.7 Hook 协议结构化
 
@@ -1203,6 +1215,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 | 运行时授权压过 deny | **已收紧**（§9.10）：deny 抬到授权短路之前（预检 + 执行期 + full 模式三处同步），`grant_can_unblock` 随之翻转 |
 | settings.json hooks 双执行 | **已修复**（§7.3 尾注收口）：`Hook::identity_key`（`hooks/mod.rs:229`）+ `register` 查重（`:659`）；同名扩展死数据**已修复**：`extensions.rs:348` 过 `resolve_sourced`；冲突报告**已可见**：`runtime.rs:269` + `plugin list`（`commands.rs:601`） |
 | 进程内扩展执行模型缺失 | **已落地**（§7.8 M1–M3）：Rust trait（一等）+ WASM Component/feature（第三方沙箱，epoch 限时 + trap fail-closed + WasiCtx 空配置），typed hook 20 事件对齐、`ToolRegistry` handler 槽；plugin.json extension 段 + 信任门/feature 门装配（`wasm_manifest.rs` + `runtime.rs:164`）；Pi 细节对照修正两点（tool 路径 fail-closed、executeTool 走管线列 M2+） |
+| 自动化控制面缺失 | **已落地 M1**（§7.9）：`--mode rpc` JSONL（持久会话 + id 关联 + 事件流，prompt/abort/get_state/get_messages）；headless 重构出 `AgentCore`/`run_turn` 共享同一份循环（不养第二份）；steer/队列/切模型 M2+ |
 
 ### 13.6 模型
 

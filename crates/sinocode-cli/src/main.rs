@@ -63,6 +63,7 @@ mod diff_preview;
 mod headless;
 mod provider_cmd;
 mod provider_factory;
+mod rpc_mode;
 mod spinner;
 mod subagent_worker;
 mod tui;
@@ -434,6 +435,41 @@ async fn main_inner() -> anyhow::Result<()> {
             .await
             .map_err(|e| anyhow::anyhow!("MCP Server 错误: {}", e))?;
         return Ok(());
+    }
+
+    // ── RPC 控制面模式（§7.9：--mode rpc）──
+    // stdin/stdout JSONL 双向：持久会话 + id 关联响应 + 全量事件流。
+    // 放在 headless 之前：--mode rpc 是独立入口，不与 --headless/-p 叠加。
+    if cli.mode.as_deref() == Some("rpc") {
+        let permission_mode = headless::PermissionMode::from_str(&cli.permission_mode)
+            .unwrap_or(headless::PermissionMode::AutoEdit);
+        let config = headless::HeadlessConfig {
+            prompt: String::new(),
+            max_iterations,
+            permission_mode,
+            output_format: headless::OutputFormat::Quiet,
+            working_dir: cli.project.clone(),
+            model: if !cli.model.is_empty() {
+                Some(cli.model.clone())
+            } else {
+                None
+            },
+            effort: cli
+                .effort
+                .as_ref()
+                .map(|e| match e.to_lowercase().as_str() {
+                    "fast" => AgentEffortLevel::Fast,
+                    "high" | "xhigh" | "x-high" => AgentEffortLevel::High,
+                    "ultra" => AgentEffortLevel::Ultra,
+                    _ => AgentEffortLevel::Normal,
+                })
+                .unwrap_or_default(),
+        };
+        rpc_mode::run_rpc(config).await?;
+        return Ok(());
+    }
+    if let Some(other) = &cli.mode {
+        anyhow::bail!("不支持的 --mode 值: {other:?}（当前仅支持 rpc）");
     }
 
     // ── Headless 模式 ──
