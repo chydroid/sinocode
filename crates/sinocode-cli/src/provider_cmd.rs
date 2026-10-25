@@ -1039,6 +1039,7 @@ mod tests {
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            compat: Default::default(),
         }
     }
 

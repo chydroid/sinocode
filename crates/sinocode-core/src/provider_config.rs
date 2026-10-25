@@ -309,6 +309,7 @@ pub fn upsert_provider(
                 send_stream_options: false,
                 cache_ttl: None,
                 cache_routing_key: None,
+                compat: Default::default(),
             });
         }
     }
@@ -492,6 +493,7 @@ mod tests {
                 send_stream_options: false,
                 cache_ttl: None,
                 cache_routing_key: None,
+                compat: Default::default(),
             },
             ProviderEntry {
                 name: "beta".into(),
@@ -506,6 +508,7 @@ mod tests {
                 send_stream_options: false,
                 cache_ttl: None,
                 cache_routing_key: None,
+                compat: Default::default(),
             },
         ]
     }

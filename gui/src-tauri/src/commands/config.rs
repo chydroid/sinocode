@@ -416,6 +416,7 @@ pub(crate) async fn add_custom_provider(
         send_stream_options: false,
         cache_ttl: None,
         cache_routing_key: None,
+        compat: Default::default(),
     });
 
     // 保存 API Key（如果提供）
@@ -1513,6 +1514,7 @@ pub(crate) async fn set_config(
                             send_stream_options: false,
                             cache_ttl: None,
                             cache_routing_key: None,
+                            compat: Default::default(),
                         });
                     }
                 }

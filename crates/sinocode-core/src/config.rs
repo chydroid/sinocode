@@ -16,7 +16,7 @@ use sinocode_models::provider::{
 };
 use sinocode_models::router::{ModelRouter, RouterConfig};
 use sinocode_tools::types::CustomToolConfig;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -378,6 +378,21 @@ pub struct ProviderEntry {
     /// 可选值：`"5m"`（显式保持默认）/ `"1h"`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_ttl: Option<String>,
+
+    /// 协议兼容性开关（§8.7 第二段：请求级 compat 覆盖）。
+    ///
+    /// 聚合网关对标准字段的兼容性参差——不支持的字段（如 `reasoning_effort`）
+    /// 会返回误导性 400。这里按白名单逐提供商关闭：
+    /// - `reasoning_effort = false`：不向该提供商发送推理强度字段
+    ///   （`supports_reasoning_effort` 随之为 false，core 不再选阶梯值）；
+    /// - `stream_options = true|false`：显式控制 `stream_options:{include_usage}`——
+    ///   `true` 压过 host 白名单强制发送，`false` 压过 `send_stream_options`
+    ///   强制不发送（探测降级仍生效，网关拒绝后不会再发）。
+    ///
+    /// 白名单外的键在构造 provider 时 `warn!`（拼错的开关名不该静默失效）。
+    /// 未配置的键走各字段的既有默认。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub compat: BTreeMap<String, bool>,
 
     /// 缓存路由键（Anthropic → `metadata.user_id`，OpenAI → `prompt_cache_key`）。
     ///
@@ -1727,6 +1742,10 @@ api_key_env = "OPENAI_API_KEY"
 # model = "claude-proxy-1"
 # base_url = "https://gw.internal/anthropic"
 # api_key_env = "MY_GATEWAY_KEY"
+# 协议兼容性开关（白名单键，未知键告警忽略）：
+# [general.providers.compat]
+# reasoning_effort = false         # 网关不认 reasoning_effort 字段时关闭
+# stream_options = true            # 显式控制 stream_options:{include_usage}
 
 # [[general.providers]]
 # name = "deepseek"
@@ -2041,6 +2060,42 @@ fn provider_config_with_cache(
                         .insert("prompt_cache_key".to_string(), key.to_string());
                 }
                 _ => {}
+            }
+        }
+    }
+    apply_compat_switches(provider_config, entry)
+}
+
+/// 把 `ProviderEntry.compat` 的白名单开关映射进 `ProviderConfig.extra`，
+/// 供协议层消费（§8.7 第二段）。白名单外的键 `warn!`——拼错的开关名
+/// 不该静默失效，也不该为它中断启动。
+fn apply_compat_switches(
+    mut provider_config: ProviderConfig,
+    entry: &ProviderEntry,
+) -> ProviderConfig {
+    for (key, on) in &entry.compat {
+        match key.as_str() {
+            "reasoning_effort" => {
+                if !*on {
+                    provider_config
+                        .extra
+                        .insert("compat_reasoning_effort".to_string(), "off".to_string());
+                } else {
+                    // 显式 true 清掉可能残留的 off（同键幂等）
+                    provider_config.extra.remove("compat_reasoning_effort");
+                }
+            }
+            "stream_options" => {
+                provider_config.extra.insert(
+                    "compat_stream_options".to_string(),
+                    if *on { "on" } else { "off" }.to_string(),
+                );
+            }
+            other => {
+                warn!(
+                    "提供商 {} 的 compat 开关 '{}' 不在白名单（reasoning_effort / stream_options），已忽略",
+                    entry.name, other
+                );
             }
         }
     }
@@ -2648,6 +2703,7 @@ mod tests {
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            compat: Default::default(),
         });
         // 无明文 key
         env::remove_var("SINOCODE_TEST_CUSTOM_KEY_324");
@@ -2739,6 +2795,7 @@ poolprov = ["sk-first", "sk-second", "sk-first"]
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            compat: Default::default(),
         });
         config.api_keys.insert(
             "poolenv".to_string(),
@@ -2791,6 +2848,7 @@ poolprov = ["sk-first", "sk-second", "sk-first"]
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            compat: Default::default(),
         };
 
         config.api_keys.insert(
@@ -2848,6 +2906,7 @@ poolprov = ["sk-first", "sk-second", "sk-first"]
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            compat: Default::default(),
         };
         assert_eq!(
             entry.env_var_names(),
@@ -3025,6 +3084,7 @@ default_provider = "deepseek"
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            compat: Default::default(),
         };
 
         let toml_str = toml::to_string(&entry).unwrap();
@@ -3084,6 +3144,7 @@ base_url = "https://api.custom.com/v1"
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            compat: Default::default(),
         };
         // key 池路径需要配置里有明文 key；单 key 也走 api_keys 表
         config.api_keys.insert(
@@ -3169,6 +3230,83 @@ base_url = "https://gw.internal/anthropic"
         assert!(back.contains("api = \"anthropic\""), "实际:\n{back}");
     }
 
+    // ── compat 请求级开关（§8.7 第二段）──
+
+    /// compat 白名单开关映射进 ProviderConfig.extra，供协议层消费；
+    /// TOML round-trip 保真。
+    #[test]
+    fn compat_switches_map_into_extra_and_round_trip() {
+        let toml_str = r#"
+[general]
+default_provider = "gw"
+
+[[general.providers]]
+name = "gw"
+provider_type = "my-vendor"
+api = "openai"
+model = "m1"
+
+[general.providers.compat]
+reasoning_effort = false
+stream_options = true
+"#;
+        let config: SinoCodeConfig = toml::from_str(toml_str).unwrap();
+        let entry = &config.general.providers[0];
+        assert_eq!(entry.compat.get("reasoning_effort"), Some(&false));
+        assert_eq!(entry.compat.get("stream_options"), Some(&true));
+
+        let pc = provider_config_with_cache(ProviderConfig::openai("sk-test"), entry);
+        assert_eq!(
+            pc.extra.get("compat_reasoning_effort").map(String::as_str),
+            Some("off"),
+            "reasoning_effort=false 应折算为 off"
+        );
+        assert_eq!(
+            pc.extra.get("compat_stream_options").map(String::as_str),
+            Some("on"),
+            "stream_options=true 应折算为 on（压过 host 白名单）"
+        );
+
+        // round-trip
+        let back = toml::to_string(&config).unwrap();
+        assert!(back.contains("[general.providers.compat]"), "实际:\n{back}");
+        assert!(back.contains("reasoning_effort = false"));
+    }
+
+    /// compat 键映射三态：显式 true 清掉 off、未知键不进 extra（只 warn）
+    #[test]
+    fn compat_switches_idempotent_and_whitelisted() {
+        let mut entry = ProviderEntry {
+            name: "gw".to_string(),
+            provider_type: "openai".to_string(),
+            api: None,
+            model: "m".to_string(),
+            available_models: Vec::new(),
+            api_key_env: None,
+            api_key_envs: Vec::new(),
+            base_url: None,
+            secret_key_env: None,
+            send_stream_options: false,
+            cache_ttl: None,
+            cache_routing_key: None,
+            compat: Default::default(),
+        };
+        entry.compat.insert("stream_options".to_string(), false);
+        entry.compat.insert("reasoning_effort".to_string(), true);
+        entry.compat.insert("typo_key".to_string(), false);
+
+        let pc = provider_config_with_cache(ProviderConfig::openai("sk-test"), &entry);
+        // stream_options=false → off（压过 send_stream_options 与白名单）
+        assert_eq!(
+            pc.extra.get("compat_stream_options").map(String::as_str),
+            Some("off")
+        );
+        // reasoning_effort=true → 不插 off 键（内建行为原样）
+        assert!(!pc.extra.contains_key("compat_reasoning_effort"));
+        // 未知键不进 extra
+        assert!(!pc.extra.contains_key("typo_key"));
+    }
+
     /// 测试清洗历史版本污染的 __sinocode_auto__ 内部标记
     ///
     /// 模拟用户实际场景：default_model 为哨兵值，mimo 提供商的 model 被污染为
@@ -3199,6 +3337,7 @@ base_url = "https://gw.internal/anthropic"
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            compat: Default::default(),
         });
 
         let migrated = config.sanitize_auto_select_markers();
@@ -3236,6 +3375,7 @@ base_url = "https://gw.internal/anthropic"
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            compat: Default::default(),
         });
 
         let migrated = config.sanitize_auto_select_markers();
@@ -3272,6 +3412,7 @@ base_url = "https://gw.internal/anthropic"
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            compat: Default::default(),
         });
 
         let migrated = config.sanitize_auto_select_markers();
@@ -3304,6 +3445,7 @@ base_url = "https://gw.internal/anthropic"
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            compat: Default::default(),
         });
         config.general.providers.push(ProviderEntry {
             name: "DeepSeekFlash专0.21".to_string(),
@@ -3318,6 +3460,7 @@ base_url = "https://gw.internal/anthropic"
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            compat: Default::default(),
         });
 
         let migrated = config.sanitize_auto_select_markers();

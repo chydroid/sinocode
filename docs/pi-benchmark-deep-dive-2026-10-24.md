@@ -615,6 +615,13 @@ Pi 把 80% 工程量投入「模型数据与协议表达力」；SinoCode 把工
 
 **首段收口（v1.0.505 第二批，已完成）**：`ProviderEntry` 新增 `api: Option<String>`（`config.rs:331`）——「协议实现」与「厂商标识」正式解耦。`create_provider_from_entry` 开头加协议快速路径：`api = "openai"|"anthropic"` 时跳过厂商 match 直接选实现（key 池包装收口为 `wrap_key_pool:2306` 供两条路径共用），`provider_type` 从此只是厂商标识——自定义厂商名接 Anthropic 兼容端点（自建代理/私有部署）**零代码**；内建厂商名也可被 `api` 覆盖重定向。拼写错误在创建时报错（不静默回落，`api_declaration_typo_fails_loudly` 钉住）；缺省 `None` 走历史映射，行为完全向后兼容。`create_router` 的路由参数判断同步（`config.rs:1838`：显式 `api="anthropic"` 与内建 anthropic 同一套 RouterConfig）。config.toml 示例段已补。**刻意留在后面的**：`compat` 键的请求级覆盖（改请求体字段）、`ProviderType::Custom` 枚举透传（让 pricing/models.dev 识别自定义厂商）——那是同一方向的第二段，本段只解「新增厂商必须改代码」这一半。验证：config 新增 4 测（未知厂商走 anthropic 协议、None 回落不变、拼写早失败、TOML round-trip）；CLI/GUI/core 全部 `ProviderEntry` 构造点补 `api: None`（13 处），全量 lib+bins 3,592 通过。
 
+**第二段收口（v1.0.505 第二批，已完成）**：`ProviderEntry` 新增 `compat: BTreeMap<String,bool>`（白名单请求级开关）——聚合网关对标准字段的兼容性参差，不支持的字段（如 `reasoning_effort`）返回误导性 400，此前唯一的办法是换网关。两个有真实消费点的开关落地：
+
+1. `reasoning_effort = false` → `extra["compat_reasoning_effort"]="off"` → `OpenAiProvider::supports_reasoning_effort` 返回 false（OpenRouter wrapper 委托主实现，覆盖同样生效）→ core 的 `effective_reasoning_effort` 不再选阶梯值，请求里不出现该字段。显式 `true` 幂等清键（内建行为原样）。
+2. `stream_options = true|false` 三态覆盖：`on` 压过 host 白名单强制发送、`off` 压过 `send_stream_options` 强制关闭，未配置走既有逻辑——自动探测降级（`stream_options_ok`）在所有分支仍生效，网关拒绝后不会再发。
+
+映射收口在 `apply_compat_switches`（config 层，与 cache_ttl/cache_routing_key 同一个填充函数链）；白名单外的键 `warn!` 忽略（拼错的开关名不该静默失效，也不该中断启动）。config 示例段补用法。验证：config 新增 2 测（映射进 extra + round-trip、三态幂等与白名单），全量 lib+bins **3,596** 通过。
+
 ---
 
 ## 9. TUI / GUI 交互

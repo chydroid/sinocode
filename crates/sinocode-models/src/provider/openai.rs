@@ -338,9 +338,20 @@ impl ModelProvider for OpenAiProvider {
         let host_allows_stream_usage = STREAM_USAGE_HOST_ALLOWLIST
             .iter()
             .any(|h| self.config.base_url.to_lowercase().contains(h));
-        if self.stream_options_ok.load(Ordering::Relaxed)
-            && (self.config.send_stream_options || host_allows_stream_usage)
-        {
+        // §8.7 compat.stream_options 三态：on 强制发送（压过 host 白名单）、
+        // off 强制关闭（压过 send_stream_options 与白名单）、未配置走既有逻辑
+        // （探测降级 stream_options_ok 仍生效——网关拒绝后三个分支都不再发）。
+        let compat_stream = self
+            .config
+            .extra
+            .get("compat_stream_options")
+            .map(String::as_str);
+        let send_stream_options = match compat_stream {
+            Some("on") => true,
+            Some("off") => false,
+            _ => self.config.send_stream_options || host_allows_stream_usage,
+        };
+        if self.stream_options_ok.load(Ordering::Relaxed) && send_stream_options {
             body["stream_options"] = serde_json::json!({"include_usage": true});
         }
 
@@ -453,7 +464,16 @@ impl ModelProvider for OpenAiProvider {
     }
 
     fn supports_reasoning_effort(&self) -> bool {
-        true
+        // §8.7 compat 覆盖：聚合网关不认 reasoning_effort 字段（返回误导性
+        // 400）时，配置 compat.reasoning_effort=false 强制关闭——core 据此
+        // 不再选阶梯值，请求里也不出现该字段。内建厂商不受影响（无该键）。
+        !matches!(
+            self.config
+                .extra
+                .get("compat_reasoning_effort")
+                .map(String::as_str),
+            Some("off")
+        )
     }
 
     fn config(&self) -> &ProviderConfig {
@@ -977,9 +997,10 @@ impl ModelProvider for OpenRouterProvider {
         ProviderType::OpenRouter
     }
 
-    /// OpenRouter 统一接受 `reasoning_effort`（按模型能力透传）。
+    /// OpenRouter 统一接受 `reasoning_effort`（按模型能力透传）；
+    /// §8.7 compat.reasoning_effort=false 时委托主实现强制关闭。
     fn supports_reasoning_effort(&self) -> bool {
-        true
+        self.inner.supports_reasoning_effort()
     }
 
     /// P1-1：OpenAI 兼容端点动态模型目录刷新（委托内部 OpenAiProvider）

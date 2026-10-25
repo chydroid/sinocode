@@ -56,6 +56,7 @@ fn entry(name: &str, model: &str) -> ProviderEntry {
         send_stream_options: false,
         cache_ttl: None,
         cache_routing_key: None,
+        compat: Default::default(),
     }
 }
 
