@@ -920,7 +920,7 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 
 - **ChatDocument 内容模型**（`tui/chat_doc.rs`，269 行）：对话区的行构建（历史消息 + 代码块状态机 + 工具卡片挂靠 + 流式预览 + 思考区 + 流式输出 + 错误行）从 `render_chat_area` 整块平移到 `build(app)` 纯函数，另带 `card_rows`——每张卡片的 `call_id` 到其首行下标的映射，这是滚动联动的地基。**显式导入**（use 段列全依赖），不再 `use super::*;` 搭便车。逻辑零改动，快照测试原样通过即是证明。
 - **签名增量缓存**：`App.chat_cache: ChatCache { key: ChatCacheKey, doc }`；`sync_chat_cache()`（`tui.rs:675`）在每帧 `draw` **之前**由主循环调一次（`tui.rs:1818`），签名未变时零成本复用，变了才调 `chat_doc::build` 重建。`ChatCacheKey`（`tui.rs:206`）枚举 `build` 读到的**每一个**状态源：消息（条数 + 总字节 + 末条长度）、卡片与流式预览（摘要 fold——`ToolCallResult` 按 `call_id` 精确匹配会更新**中间**卡片，末条口径不够）、展开集、聚焦卡、思考/输出长度、生成中标志、状态机。缓存归属状态侧，渲染层只读——「只画不改」的分层约定不破。**护栏**：`render_chat_area` 里 `debug_assert_eq!(app.chat_cache.key, app.chat_cache_key())`，将来谁忘了 sync 就画陈旧内容，debug 构建当场炸。
-- **增量的真实收益结构（如实记账）**：缓存省掉的是**构建逻辑**（消息遍历、代码块状态机、format! 拼接、卡片过滤）与中间分配；命中路径仍要 `lines.clone()`——ratatui 的 `Paragraph` 不接受 `&[Line]`，`Span::Cow` 的借用边界决定了零拷贝渲染需要自管行类型（`Rc<str>` content 对接 `Cow::Borrowed`），那是后续「自管渲染缓冲」的范围。memcpy 主导的 clone 仍显著便宜于重建（无格式化、无遍历），但「增量」二字到零拷贝才算做完。
+- **增量的真实收益结构（如实记账）**：缓存省掉的是**构建逻辑**（消息遍历、代码块状态机、format! 拼接、卡片过滤）与中间分配；命中路径仍要 `lines.clone()`——ratatui 的 `Paragraph` 不接受 `&[Line]`，`Span::Cow` 的借用边界决定了零拷贝渲染需要自管行类型（`Rc<str>` content 对接 `Cow::Borrowed`），那是后续「自管渲染缓冲」的范围。memcpy 主导的 clone 仍显著便宜于重建（无格式化、无遍历）。→ **零拷贝已由 §9.16 落地**（自管行类型 `Rc<str>` + 借用构造），「增量」二字至此做完。
 - **聚焦滚动联动**：`focus_card`（`tui.rs:709`）在设置聚焦后查 `card_rows`，把 `scroll_offset` 对准卡片首行（贴顶语义）；`o`/`O` 键与直调同路径。**口径是逻辑行**：`Paragraph` 的滚动按 wrap 后物理行走，卡片上方内容折行时会滚过头——与 §9.13 边界 1 的滚动计数同源，精确口径等「折行归属」定案（复刻 ratatui 的 word-wrap 或自管折行）。
 - **顺带钉住的测试教训**：新测试抓出两个设计问题——①卡片 `msg_index` 越界时**静默不渲染**（折叠态断言 `!contains` 恒真，骗过了第一版测试），改成先断言卡片头行可见再断言结果不泄漏；②`App` 启动即 `InputMode::Editing`，`o` 键在编辑模式下是打字不是聚焦，接线测试必须显式切 Normal。
 
@@ -948,6 +948,16 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
   4. **没有真机渲染回归**（同 §9.6–§9.14）：双宽字体在真实终端的折行位置与 TestBackend 可能有 1 列级差异。
 
 **验证**：`cargo test --bins tui::` **52 项通过**（wrap 单测 10 + 快照 13 含 2 项新验证 + 其余）；全量门 `cargo test --workspace --lib --bins` **3,663 通过 / 0 失败**；clippy 零告警；fmt 零 diff；棘轮 484 文件 / 10 预警无新增（`wrap.rs` 281 行、`chat_doc.rs` 279 行）。
+
+### 9.16 实施状态：自管行类型——渲染零字符串拷贝（已完成，待发布）
+
+§9.2 #5 渲染内核的第三块，§9.14 边界 3 点名的「自管渲染缓冲」地基。折行归属定案（§9.15）后这条路径已无语义障碍：缓存的行从 `Line<'static>`（Span content = Owned String）换成**自管行类型**，渲染期字符串零拷贝。
+
+- **行类型**（`tui/rows.rs`，155 行）：`CachedRow { spans: Vec<CachedSpan> }`、`CachedSpan { style, text: Rc<str> }`——构建期一次性分配（`Rc::from`），缓存命中的每一帧都不再复制文本。`borrow_rows`（`:80`）以 **`Cow::Borrowed`** 借用缓存里的 `Rc<str>` 内容构造 `Vec<Line<'a>>`（'a = `&App` 借用，覆盖 `Paragraph` 渲染期）——生命周期成立的根据：缓存活在 `App` 里、渲染函数拿 `&App`。每帧分配从「Text 1 + 每行 Vec 1 + 每 span String 1」降到「每行 Vec 1」（骨架），千行会话约 4× 改善；`clone_row`（缓存进出、折行 fits 路径）只拷 Rc 计数。选 `Rc` 不选 `Arc`：行构建/渲染都在 TUI 主线程，不为用不到的原子计数付代价。**缓存命中路径的 `.clone()` 从此消失**（`render.rs:179` 的 `borrow_rows(&doc.rows)`）。
+- **改造面**：`chat_doc.rs`（291 行）与 `render_card.rs`（226 行，`card_lines` → `card_rows`）的全部行构建点改为 `CachedRow::styled/of/empty`；`wrap.rs` 的输入输出换成 `CachedRow`——**fits 路径直接共享原行（Rc 计数 +1，零拷贝，测试用 `Rc::ptr_eq` 钉住）**，折行产物在 `rebuild_row` 一次性分配（缓存后同样共享）。单测一处 API 设计教训如实登记：`of` 签名定死 `Vec<(Style, String)>` 而不是 `impl Into<String>`——泛型会让整个 vec 元素被迫推断成同一类型，混用 `&str`/`String` 时以第一个元素定锚点而报错。
+- **测试**：rows 单测 5 项（构造往返、多 span 借用、**`Cow::Borrowed` 断言**——零拷贝的直接证据、空行、`Rc::ptr_eq` 共享）；wrap 测试增「fits 共享原行」断言；**全部快照与既有测试零改动通过**——借用渲染与 owned 渲染在 buffer 内容上完全等价。`tui::` **57 项**。
+- **验证**：全量门 `cargo test --workspace --lib --bins` **3,668 通过 / 0 失败**；clippy 零告警（清理了无生产消费方的构造器 `raw`/`push`——YAGNI，需要时再加）；棘轮 485 文件 / 10 预警无新增。
+- **已知边界**：①每帧仍有每行一个 `Vec<Span>` 骨架分配（彻底消除需跳过 `Paragraph` 直接写 buffer——那跨进组件级抽象）；②`Rc<str>` 意味着行文本不可变（缓存命中语义本来如此，无影响）；③没有真机渲染回归（同 §9.6–§9.15）。
 
 ---
 
@@ -1211,7 +1221,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 
 | 结论 | 证据 |
 |---|---|
-| TUI 每帧重建全部历史 | **已收口**（§9.14）：内容构建抽到 `tui/chat_doc.rs:49`（`build` 纯函数 + `ChatDocument`），`App::sync_chat_cache`（`tui.rs:675`）按签名增量重建，渲染函数只画现成文档；「无变化也 draw」仍在（ratatui draw 自带 cell 级 diff，终端 IO 已增量） |
+| TUI 每帧重建全部历史 | **已收口**（§9.14）：内容构建抽到 `tui/chat_doc.rs:49`（`build` 纯函数 + `ChatDocument`），`App::sync_chat_cache`（`tui.rs:675`）按签名增量重建，渲染函数只画现成文档；「无变化也 draw」仍在（ratatui draw 自带 cell 级 diff，终端 IO 已增量）；渲染零字符串拷贝见 §9.16 |
 | 渲染层依赖不显式（`use super::*;`） | **新文件已改**（§9.14）：`tui/chat_doc.rs` 显式导入；`render.rs` 本体待内核重写时一并换 |
 | TUI 无审批分支 | 原核实 `grep -i approval tui.rs` 零命中；**已修复**（§9.4）：`tui.rs:102,1445-1562` + `tui/render.rs:189` + `crates/sinocode-tools/src/executor/approval.rs` |
 | TUI 审批条 `[y]`/`[a]` 是假承诺 | **已修复**（§9.10）：`grant_can_unblock`（`approval.rs:172`）+ `permission_rejection` 参数化（`impl_core.rs:435`）+ `approve_once` 临时命令放行（`approval.rs:202`）+ 按键门控（`tui.rs:642`）+ 审批条键控（`tui/render.rs:249`）；顺带钉住「运行时授权压过 deny」既有语义 |

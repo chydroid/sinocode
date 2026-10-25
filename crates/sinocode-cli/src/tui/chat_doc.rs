@@ -6,19 +6,23 @@
 //
 // 与渲染层的关系：`build` 是纯函数（读 `App`、产出 `ChatDocument`，不改任何
 // 状态），由 `App::sync_chat_cache` 在每帧 `draw` **之前**按需调用（签名未变
-// 时复用上次结果）；`render.rs` 只把现成的 `lines` 画上去。这样「每帧全量
+// 时复用上次结果）；`render.rs` 只把现成的行画上去。这样「每帧全量
 // 重建」收敛为「内容变化才重建」（§9.9 边界 1 的根因），渲染函数恢复成
 // 纯粹的「把状态画出来」。
+//
+// 行类型是自管的 [`CachedRow`]（`Rc<str>` span，rows.rs）：构建期一次性
+// 分配，渲染期以 `Cow::Borrowed` 借用——字符串零拷贝（§9.14 边界 3 的
+// 自管行类型）。
 //
 // 导入是显式的（§9.9 边界 3 的债）：这个模块到底依赖什么，读 use 段就知道，
 // 不再借 `use super::*;` 搭父模块的便车。
 
 use crate::tui::{App, AppStatus};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
 use sinocode_models::types::ChatMessage;
 
 use super::render_card;
+use super::rows::CachedRow;
 use super::wrap;
 
 /// 对话区的内容模型：物理行 + 工具卡片首行映射
@@ -28,7 +32,7 @@ use super::wrap;
 /// §9.13 边界 1 收口）、聚焦联动的 `card_rows` 精确（§9.12 边界 1 收口）。
 pub(super) struct ChatDocument {
     /// 物理行（每行显示宽度 ≤ 构建宽度；Paragraph 不再需要 Wrap）
-    pub lines: Vec<Line<'static>>,
+    pub rows: Vec<CachedRow>,
     /// 卡片 call_id → 首个物理行下标（聚焦滚动联动用）
     pub card_rows: Vec<(String, usize)>,
 }
@@ -48,7 +52,7 @@ impl ChatDocument {
 /// 构建逻辑行（与原 `render_chat_area` 的构建段一致，快照测试护航），
 /// 再按 `width`（对话区内宽）折成物理行；卡片行号随映射换算到物理行。
 pub(super) fn build(app: &App, width: usize) -> ChatDocument {
-    let mut lines: Vec<Line> = Vec::new();
+    let mut lines: Vec<CachedRow> = Vec::new();
     let mut card_rows: Vec<(String, usize)> = Vec::new();
 
     // 渲染历史消息（下标即工具卡片的挂靠键 `msg_index`）
@@ -56,35 +60,35 @@ pub(super) fn build(app: &App, width: usize) -> ChatDocument {
         match msg.role.as_str() {
             "user" => {
                 // 用户消息：绿色背景标识
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        " 你 ",
+                lines.push(CachedRow::of(vec![
+                    (
                         Style::default()
                             .fg(Color::Black)
                             .bg(Color::Green)
                             .add_modifier(Modifier::BOLD),
+                        " 你 ".to_string(),
                     ),
-                    Span::raw(" "),
+                    (Style::default(), " ".to_string()),
                 ]));
                 for text_line in msg.content.as_text().lines() {
-                    lines.push(Line::from(Span::styled(
-                        text_line.to_owned(),
+                    lines.push(CachedRow::styled(
                         Style::default().fg(Color::Green),
-                    )));
+                        text_line,
+                    ));
                 }
-                lines.push(Line::from("")); // 空行分隔
+                lines.push(CachedRow::empty()); // 空行分隔
             }
             "assistant" => {
                 // AI 回复：白色文本
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        " AI ",
+                lines.push(CachedRow::of(vec![
+                    (
                         Style::default()
                             .fg(Color::Black)
                             .bg(Color::Cyan)
                             .add_modifier(Modifier::BOLD),
+                        " AI ".to_string(),
                     ),
-                    Span::raw(" "),
+                    (Style::default(), " ".to_string()),
                 ]));
                 // 简单 Markdown 渲染：代码块高亮
                 let mut in_code_block = false;
@@ -94,31 +98,31 @@ pub(super) fn build(app: &App, width: usize) -> ChatDocument {
                         if in_code_block {
                             // 代码块开始行
                             let lang = text_line.trim_start_matches('`').trim();
-                            lines.push(Line::from(Span::styled(
+                            lines.push(CachedRow::styled(
+                                Style::default().fg(Color::DarkGray),
                                 format!("┌ {} ", lang),
-                                Style::default().fg(Color::DarkGray),
-                            )));
+                            ));
                         } else {
-                            lines.push(Line::from(Span::styled(
-                                "└──",
+                            lines.push(CachedRow::styled(
                                 Style::default().fg(Color::DarkGray),
-                            )));
+                                "└──",
+                            ));
                         }
                         continue;
                     }
                     if in_code_block {
-                        lines.push(Line::from(Span::styled(
-                            format!("│ {}", text_line),
+                        lines.push(CachedRow::styled(
                             Style::default().fg(Color::Yellow),
-                        )));
+                            format!("│ {}", text_line),
+                        ));
                     } else {
-                        lines.push(Line::from(Span::styled(
-                            text_line.to_owned(),
+                        lines.push(CachedRow::styled(
                             Style::default().fg(Color::White),
-                        )));
+                            text_line,
+                        ));
                     }
                 }
-                lines.push(Line::from("")); // 空行分隔
+                lines.push(CachedRow::empty()); // 空行分隔
 
                 // 工具卡片内联在这条 assistant 消息之下：卡片记录带着发起它的
                 // 消息下标（`msg_index`），按它分组取出，顺序即调用顺序。
@@ -138,10 +142,10 @@ pub(super) fn build(app: &App, width: usize) -> ChatDocument {
                         .as_ref()
                         .is_some_and(|calls| !calls.is_empty())
                     {
-                        lines.push(Line::from(Span::styled(
-                            "  ○ 工具调用准备中…",
+                        lines.push(CachedRow::styled(
                             Style::default().fg(Color::DarkGray),
-                        )));
+                            "  ○ 工具调用准备中…",
+                        ));
                     }
                 } else {
                     for card in cards {
@@ -149,7 +153,7 @@ pub(super) fn build(app: &App, width: usize) -> ChatDocument {
                         let focused = app.focused_card.as_deref() == Some(card.call_id.as_str());
                         // 记录卡片首行：聚焦滚动联动按它把卡片滚进视口
                         card_rows.push((card.call_id.clone(), lines.len()));
-                        lines.extend(render_card::card_lines(card, expanded, focused));
+                        lines.extend(render_card::card_rows(card, expanded, focused));
                     }
                 }
             }
@@ -161,25 +165,29 @@ pub(super) fn build(app: &App, width: usize) -> ChatDocument {
     // 之后由 ToolCallStart 创建，这里先给出「正在生成工具调用」的形态。
     for tc in &app.stream_tool_preview {
         if !tc.name.is_empty() {
-            lines.extend(render_card::card_lines(tc, false, false));
+            lines.extend(render_card::card_rows(tc, false, false));
         }
     }
 
     // 渲染当前思考（推理）内容——用灰色/斜体区分于 AI 正文，实时展示模型在工作
     if !app.current_thinking.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled(
-                " 🧠 思考中 ",
+        lines.push(CachedRow::of(vec![
+            (
                 Style::default()
                     .fg(Color::Black)
                     .bg(Color::DarkGray)
                     .add_modifier(Modifier::BOLD),
+                " 🧠 思考中 ".to_string(),
             ),
-            Span::styled(
-                if app.is_generating { " ●" } else { "" },
+            (
                 Style::default().fg(Color::Yellow),
+                if app.is_generating {
+                    " ●".to_string()
+                } else {
+                    String::new()
+                },
             ),
-            Span::raw(" "),
+            (Style::default(), " ".to_string()),
         ]));
         for line in app.current_thinking.lines() {
             if line.trim().is_empty() {
@@ -187,30 +195,34 @@ pub(super) fn build(app: &App, width: usize) -> ChatDocument {
             }
             // 思考内容单行截断到 ~600 字符，防止超长思考占据整屏
             let trimmed: String = line.chars().take(600).collect();
-            lines.push(Line::from(Span::styled(
-                trimmed,
+            lines.push(CachedRow::styled(
                 Style::default()
                     .fg(Color::DarkGray)
                     .add_modifier(Modifier::ITALIC),
-            )));
+                trimmed,
+            ));
         }
     }
 
     // 渲染当前流式输出
     if !app.current_output.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled(
-                " AI ",
+        lines.push(CachedRow::of(vec![
+            (
                 Style::default()
                     .fg(Color::Black)
                     .bg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
+                " AI ".to_string(),
             ),
-            Span::styled(
-                if app.is_generating { " ●" } else { "" },
+            (
                 Style::default().fg(Color::Yellow),
+                if app.is_generating {
+                    " ●".to_string()
+                } else {
+                    String::new()
+                },
             ),
-            Span::raw(" "),
+            (Style::default(), " ".to_string()),
         ]));
 
         let mut in_code_block = false;
@@ -219,42 +231,42 @@ pub(super) fn build(app: &App, width: usize) -> ChatDocument {
                 in_code_block = !in_code_block;
                 if in_code_block {
                     let lang = text_line.trim_start_matches('`').trim();
-                    lines.push(Line::from(Span::styled(
+                    lines.push(CachedRow::styled(
+                        Style::default().fg(Color::DarkGray),
                         format!("┌ {} ", lang),
-                        Style::default().fg(Color::DarkGray),
-                    )));
+                    ));
                 } else {
-                    lines.push(Line::from(Span::styled(
-                        "└──",
+                    lines.push(CachedRow::styled(
                         Style::default().fg(Color::DarkGray),
-                    )));
+                        "└──",
+                    ));
                 }
                 continue;
             }
             if in_code_block {
-                lines.push(Line::from(Span::styled(
-                    format!("│ {}", text_line),
+                lines.push(CachedRow::styled(
                     Style::default().fg(Color::Yellow),
-                )));
+                    format!("│ {}", text_line),
+                ));
             } else {
-                lines.push(Line::from(Span::styled(
-                    text_line.to_owned(),
+                lines.push(CachedRow::styled(
                     Style::default().fg(Color::White),
-                )));
+                    text_line,
+                ));
             }
         }
     }
 
     // 错误状态
     if app.status == AppStatus::Error && app.current_output.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "发生错误，请检查配置或重试",
+        lines.push(CachedRow::styled(
             Style::default().fg(Color::Red),
-        )));
+            "发生错误，请检查配置或重试",
+        ));
     }
 
     // 自管折行（§9.2 #5）：逻辑行 → 物理行；卡片行号随映射换算
-    let (lines, mapping) = wrap::wrap_lines(&lines, width);
+    let (rows, mapping) = wrap::wrap_rows(&lines, width);
     let card_rows = card_rows
         .into_iter()
         .map(|(id, logical)| {
@@ -262,7 +274,7 @@ pub(super) fn build(app: &App, width: usize) -> ChatDocument {
             (id, physical)
         })
         .collect();
-    ChatDocument { lines, card_rows }
+    ChatDocument { rows, card_rows }
 }
 
 /// 消息内容的签名口径：历史消息入列后不可变，只有末条会随流式增长，

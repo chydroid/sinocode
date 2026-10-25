@@ -14,46 +14,48 @@
 // - **样式保持**：Span 切片跨断点时两侧各带原样式（折行不改任何着色）；
 // - 宽度 0 视为不可折（原样返回——终端尺寸未知的防御，不 panic）。
 //
-// 宽度口径与 ratatui 同源：`unicode-width 0.2`（workspace 直接依赖与
-// ratatui 0.29 内部同版本），控制字符/零宽字符宽度 0、不构成断点。
+// 行类型是自管的 [`CachedRow`]（`Rc<str>` span，rows.rs）：整行放得下时
+// **直接共享原行的 span（Rc 计数 +1，零字符串拷贝）**；折行产物在重建时
+// 一次性分配（`Rc::from` 切片串），缓存后同样共享。
 //
-// 性能口径：折行只在内容签名或宽度变化时跑（`ChatCacheKey` 把 width
+// 性能口径：折行只在内容签名**或宽度**变化时跑（`ChatCacheKey` 把 width
 // 计入签名，resize 触发一次重折）；断行后从断点重扫当前行，每次断行
 // O(width)，总代价 O(字符数 + 断行数 × width)。
 
+use std::rc::Rc;
+
 use ratatui::style::Style;
-use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
+
+use super::rows::{CachedRow, CachedSpan};
 
 /// 把逻辑行序列折成物理行序列
 ///
 /// 返回 (物理行, 每逻辑行的物理起始行号)。物理行数 ≥ 逻辑行数；空序列进
 /// 空序列出。行号映射供卡片挂靠（`card_rows`）从逻辑行换算到物理行。
-pub(super) fn wrap_lines(
-    lines: &[Line<'static>],
-    width: usize,
-) -> (Vec<Line<'static>>, Vec<usize>) {
-    let mut physical: Vec<Line<'static>> = Vec::with_capacity(lines.len());
-    let mut mapping: Vec<usize> = Vec::with_capacity(lines.len());
-    for line in lines {
+pub(super) fn wrap_rows(rows: &[CachedRow], width: usize) -> (Vec<CachedRow>, Vec<usize>) {
+    let mut physical: Vec<CachedRow> = Vec::with_capacity(rows.len());
+    let mut mapping: Vec<usize> = Vec::with_capacity(rows.len());
+    for row in rows {
         mapping.push(physical.len());
-        physical.extend(wrap_line(line, width));
+        physical.extend(wrap_row(row, width));
     }
     (physical, mapping)
 }
 
-/// 单行折行（整行放得下时返回自身）
-pub(super) fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
-    if width == 0 || line_width(line) <= width {
-        return vec![line.clone()];
+/// 单行折行（整行放得下时**共享原行**——Rc 计数 +1，零拷贝）
+pub(super) fn wrap_row(row: &CachedRow, width: usize) -> Vec<CachedRow> {
+    if width == 0 || row_width(row) <= width {
+        return vec![row.clone()];
     }
 
     // 展平为 (style, char)：断点回退需要扁平下标，跨 span 的状态机没有
-    // 干净写法。组合字符/控制符按 char 宽度 0 处理（不构成断点也不占宽）。
-    let flat: Vec<(Style, char)> = line
+    // 干净写法。文本从 Rc<str> 借用读取；组合字符/控制符按 char 宽度 0
+    // 处理（不构成断点也不占宽）。
+    let flat: Vec<(Style, char)> = row
         .spans
         .iter()
-        .flat_map(|s| s.content.chars().map(move |c| (s.style, c)))
+        .flat_map(|s| s.text.chars().map(move |c| (s.style, c)))
         .collect();
 
     let mut out: Vec<Vec<(Style, char)>> = Vec::new();
@@ -86,8 +88,6 @@ pub(super) fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>
                 }
             }
             break_at = None;
-            // 硬折情形下当前字符还没入 cur（下面的 push 处理）；
-            // word 断情形下 cur 里的尾部字符已随 rest 转移，宽度已重算
         }
         cur.push((style, c));
         cur_w += cw;
@@ -99,13 +99,13 @@ pub(super) fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>
         out.push(cur);
     }
 
-    // 重建 Span：相邻同样式合并（折行不改着色，只切位置）
-    out.into_iter().map(rebuild_line).collect()
+    // 重建 CachedRow：相邻同样式合并（折行不改着色，只切位置）
+    out.into_iter().map(rebuild_row).collect()
 }
 
-/// 相邻同样式合并重建为 Line
-fn rebuild_line(chars: Vec<(Style, char)>) -> Line<'static> {
-    // 累积用 (style, String)；Span.content 是 Cow，收尾一次性构造
+/// 相邻同样式合并重建为 CachedRow
+fn rebuild_row(chars: Vec<(Style, char)>) -> CachedRow {
+    // 累积用 (style, String)；收尾一次性 Rc::from（折行产物的一次性分配）
     let mut parts: Vec<(Style, String)> = Vec::new();
     for (style, c) in chars {
         match parts.last_mut() {
@@ -113,18 +113,21 @@ fn rebuild_line(chars: Vec<(Style, char)>) -> Line<'static> {
             _ => parts.push((style, c.to_string())),
         }
     }
-    Line::from(
-        parts
+    CachedRow {
+        spans: parts
             .into_iter()
-            .map(|(style, text)| Span::styled(text, style))
-            .collect::<Vec<_>>(),
-    )
+            .map(|(style, text)| CachedSpan {
+                style,
+                text: Rc::from(text.as_str()),
+            })
+            .collect(),
+    }
 }
 
-fn line_width(line: &Line<'static>) -> usize {
-    line.spans
+fn row_width(row: &CachedRow) -> usize {
+    row.spans
         .iter()
-        .flat_map(|s| s.content.chars())
+        .flat_map(|s| s.text.chars())
         .map(|c| c.width().unwrap_or(0))
         .sum()
 }
@@ -134,44 +137,40 @@ mod tests {
     use super::*;
     use ratatui::style::{Color, Modifier};
 
-    fn text_line(s: &str) -> Line<'static> {
-        Line::from(s.to_string())
+    fn text_row(s: &str) -> CachedRow {
+        CachedRow::styled(Style::default(), s)
     }
 
-    fn joined(lines: &[Line<'static>]) -> String {
-        lines
-            .iter()
-            .map(|l| {
-                l.spans
-                    .iter()
-                    .map(|s| s.content.as_ref())
-                    .collect::<String>()
-            })
+    fn joined(rows: &[CachedRow]) -> String {
+        rows.iter()
+            .map(|r| r.spans.iter().map(|s| s.text.as_ref()).collect::<String>())
             .collect()
     }
 
-    fn width_of(lines: &[Line<'static>]) -> Vec<usize> {
-        lines.iter().map(line_width).collect()
+    fn width_of(rows: &[CachedRow]) -> Vec<usize> {
+        rows.iter().map(row_width).collect()
     }
 
     #[test]
-    fn short_line_returns_self() {
-        let line = text_line("短行");
-        let out = wrap_line(&line, 40);
+    fn short_row_returns_shared_self() {
+        let row = text_row("短行");
+        let out = wrap_row(&row, 40);
         assert_eq!(out.len(), 1);
         assert_eq!(joined(&out), "短行");
+        // fits 路径共享原 span：Rc 指针相等（零拷贝）
+        assert!(Rc::ptr_eq(&out[0].spans[0].text, &row.spans[0].text));
     }
 
     #[test]
     fn zero_width_is_noop() {
-        let line = text_line("任何内容");
-        assert_eq!(wrap_line(&line, 0).len(), 1);
+        let row = text_row("任何内容");
+        assert_eq!(wrap_row(&row, 0).len(), 1);
     }
 
     #[test]
     fn cjk_hard_wraps_without_losing_chars() {
-        let line = text_line(&"汉".repeat(25)); // 50 列
-        let out = wrap_line(&line, 20);
+        let row = text_row(&"汉".repeat(25)); // 50 列
+        let out = wrap_row(&row, 20);
         assert_eq!(width_of(&out), vec![20, 20, 10], "硬折不丢字且不越宽");
         assert_eq!(joined(&out), "汉".repeat(25));
     }
@@ -180,8 +179,8 @@ mod tests {
     fn wide_char_never_crosses_break() {
         // 11 个宽字符 = 22 列，宽 19：第 10 个放不下（18+2>19）硬折，
         // 上一行 18 列、下一行 4 列——宽字符永远整字挪行
-        let line = text_line(&"九".repeat(11));
-        let out = wrap_line(&line, 19);
+        let row = text_row(&"九".repeat(11));
+        let out = wrap_row(&row, 19);
         assert_eq!(
             width_of(&out),
             vec![18, 4],
@@ -193,8 +192,8 @@ mod tests {
 
     #[test]
     fn word_wrap_breaks_at_whitespace_and_eats_one() {
-        let line = text_line("alpha beta gamma");
-        let out = wrap_line(&line, 11);
+        let row = text_row("alpha beta gamma");
+        let out = wrap_row(&row, 11);
         // 断在 "alpha beta " 的空白：alpha beta（10 列）；断点空白被吃
         assert_eq!(joined(&out[0..1]), "alpha beta");
         assert_eq!(joined(&out[1..2]), "gamma");
@@ -202,9 +201,9 @@ mod tests {
     }
 
     #[test]
-    fn consecutive_spaces_stay_on_line_tail() {
-        let line = text_line("aa   bb");
-        let out = wrap_line(&line, 5);
+    fn consecutive_spaces_stay_on_row_tail() {
+        let row = text_row("aa   bb");
+        let out = wrap_row(&row, 5);
         // 断在最后一个空白：aa  （2+2 空白留在行尾）、bb
         assert_eq!(joined(&out[0..1]), "aa  ");
         assert_eq!(joined(&out[1..2]), "bb");
@@ -212,30 +211,30 @@ mod tests {
 
     #[test]
     fn styles_are_preserved_across_breaks() {
-        let line = Line::from(vec![
-            Span::styled("红".repeat(10), Style::default().fg(Color::Red)),
-            Span::styled("蓝".repeat(10), Style::default().fg(Color::Blue)),
+        let row = CachedRow::of(vec![
+            (Style::default().fg(Color::Red), "红".repeat(10)),
+            (Style::default().fg(Color::Blue), "蓝".repeat(10)),
         ]);
-        let out = wrap_line(&line, 15);
+        let out = wrap_row(&row, 15);
         // 宽 15、无空白断点 → 硬折按序：[红7=14列] [红3+蓝4=14列] [蓝6=12列]
         assert_eq!(width_of(&out), vec![14, 14, 12], "{:?}", joined(&out));
         // 每一段 span 的样式与内容一致（折行不改着色，只切位置）
-        for l in &out {
-            for s in &l.spans {
+        for r in &out {
+            for s in &r.spans {
                 let is_red = s.style.fg == Some(Color::Red);
                 assert!(
-                    s.content
+                    s.text
                         .chars()
                         .all(|c| if is_red { c == '红' } else { c == '蓝' }),
                     "样式与内容必须一致: {:?}",
-                    s.content
+                    s.text
                 );
             }
         }
         // 中间行恰是红蓝两段（跨断点的样式保持）
         assert_eq!(out[1].spans.len(), 2);
-        assert_eq!(out[1].spans[0].content, "红红红");
-        assert_eq!(out[1].spans[1].content, "蓝蓝蓝蓝");
+        assert_eq!(out[1].spans[0].text.as_ref(), "红红红");
+        assert_eq!(out[1].spans[1].text.as_ref(), "蓝蓝蓝蓝");
         // 不丢字
         assert_eq!(
             joined(&out),
@@ -244,38 +243,40 @@ mod tests {
     }
 
     #[test]
-    fn empty_line_stays_empty() {
-        let out = wrap_line(&Line::from(""), 10);
+    fn empty_row_stays_empty() {
+        let out = wrap_row(&CachedRow::empty(), 10);
         assert_eq!(out.len(), 1);
-        assert_eq!(joined(&out), "");
+        assert!(out[0].is_blank());
     }
 
     #[test]
     fn mapping_points_at_physical_starts() {
-        let lines = vec![
-            text_line(&"长".repeat(10)), // 折成 2 行（宽 10）
-            text_line("短"),             // 1 行
+        let rows = vec![
+            text_row(&"长".repeat(10)), // 折成 2 行（宽 10）
+            text_row("短"),             // 1 行
         ];
-        let (physical, mapping) = wrap_lines(&lines, 10);
+        let (physical, mapping) = wrap_rows(&rows, 10);
         assert_eq!(mapping, vec![0, 2]);
         assert_eq!(physical.len(), 3);
     }
 
     #[test]
     fn style_merging_in_rebuild() {
-        use ratatui::style::Color;
-        let line = Line::from(vec![
-            Span::styled("ab", Style::default().fg(Color::Red)),
-            Span::styled("cd", Style::default().fg(Color::Red)),
-            Span::styled("ef", Style::default().add_modifier(Modifier::BOLD)),
+        let row = CachedRow::of(vec![
+            (Style::default().fg(Color::Red), "ab".to_string()),
+            (Style::default().fg(Color::Red), "cd".to_string()),
+            (
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                "ef".to_string(),
+            ),
         ]);
-        // 不折行路径走 clone；折行路径走 rebuild——重建时段合并
-        let out = wrap_line(&line, 3);
+        // 不折行路径走共享；折行路径走 rebuild——重建时段合并
+        let out = wrap_row(&row, 3);
         assert!(out.len() >= 2);
         let first = &out[0];
         // ab cd 同样式合并为一段
         assert_eq!(first.spans.len(), 1);
-        assert_eq!(first.spans[0].content, "abc");
+        assert_eq!(first.spans[0].text.as_ref(), "abc");
         assert_eq!(joined(&out), "abcdef");
     }
 }

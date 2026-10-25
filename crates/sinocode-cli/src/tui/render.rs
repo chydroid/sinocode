@@ -148,9 +148,9 @@ fn render_title_bar(f: &mut Frame, area: Rect, app: &App) {
 /// `Paragraph` 绘制。debug 构建下核对缓存签名与当前状态一致，防止将来
 /// 出现「忘了 sync 就渲染」的调用方画出陈旧内容。
 ///
-/// 缓存命中的代价只剩 `lines.clone()`（memcpy 主导，无格式化与消息遍历）：
-/// `Paragraph` 不接受 `&[Line]`，零拷贝渲染需要自管行类型（`Rc<str>` content）
-/// 对接 `Span::Cow` 的借用边界——那是 §9.2 #5 后续「自管渲染缓冲」的范围。
+/// 缓存命中路径的渲染零字符串拷贝（自管行类型 `rows.rs`，`Cow::Borrowed`
+/// 借用缓存里的 `Rc<str>`）——每帧只剩每行一个 `Vec<Span>` 骨架分配
+///（§9.14 边界 3 的自管行类型已落地）。
 fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
     debug_assert_eq!(
         {
@@ -162,7 +162,7 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
         "渲染前必须先 sync_chat_cache（run_tui 主循环与测试 helper 负责）"
     );
     let doc = &app.chat_cache.doc;
-    let total_lines = doc.lines.len();
+    let total_lines = doc.rows.len();
 
     // 计算滚动
     let visible_height = area.height.saturating_sub(2) as usize; // 减去边框
@@ -173,9 +173,10 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
         .borders(Borders::TOP)
         .border_style(Style::default().fg(Color::DarkGray));
 
-    // 行内容已预折（chat_doc → wrap，§9.2 #5）：不再需要 Paragraph 的 Wrap，
-    // scroll 的行号口径即物理行
-    let paragraph = Paragraph::new(doc.lines.clone())
+    // 行内容已预折（chat_doc → wrap，§9.2 #5）且为自管行类型（rows.rs，
+    // §9.14 边界 3）：`borrow_rows` 以 Cow::Borrowed 借用缓存里的 Rc<str>——
+    // 字符串零拷贝，每帧只剩每行一个 Vec<Span> 骨架分配
+    let paragraph = Paragraph::new(super::rows::borrow_rows(&doc.rows))
         .block(chat_block)
         .scroll((effective_scroll as u16, 0));
 

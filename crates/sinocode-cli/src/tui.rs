@@ -43,6 +43,7 @@ use crate::tui_edit;
 mod chat_doc;
 mod render;
 mod render_card;
+mod rows;
 mod wrap;
 
 // =============================================================================
@@ -465,7 +466,7 @@ impl App {
                     width: 0,
                 },
                 doc: chat_doc::ChatDocument {
-                    lines: Vec::new(),
+                    rows: Vec::new(),
                     card_rows: Vec::new(),
                 },
             },

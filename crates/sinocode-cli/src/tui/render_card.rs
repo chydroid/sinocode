@@ -6,15 +6,20 @@
 // 不改状态、不做判定。纯函数不持状态，超长截断全部在此收敛，测试直接
 // 喂构造数据。
 //
+// 行类型是自管的 [`CachedRow`]（`Rc<str>` span，rows.rs）——构建期一次性
+// 分配，渲染期借用，字符串零拷贝（§9.14 边界 3）。
+//
 // 卡片不进 `App.messages`（那个列表会整个克隆发给模型），渲染时挂在
 // 发起它的 assistant 消息之下、按 `call_id` 与 `tool_calls` 表对齐。
 
-use super::*;
+use ratatui::style::{Color, Modifier, Style};
+
+use super::rows::CachedRow;
 
 /// 展开态结果正文的字符上限（超长截尾加提示）。
 ///
-/// 主循环每帧无条件全量重建 lines（§9.9 边界 1），15MB 级的命令输出
-/// 不能整段进渲染缓冲；折叠态只显示摘要，展开态也只放开到这里。
+/// 主循环按内容签名增量重建（§9.14），15MB 级的命令输出不能整段进
+/// 渲染缓冲；折叠态只显示摘要，展开态也只放开到这里。
 const RESULT_CLIP: usize = 2000;
 
 /// 参数摘要在卡片头行的字符上限
@@ -38,27 +43,30 @@ fn clip(text: &str, max: usize) -> String {
 /// - 展开：头行 + 参数行 + 结果全文（超长截尾）
 ///
 /// 聚焦态行首加 `❯` 并加亮，用户翻历史时看得见选中落在哪张卡上。
-pub(super) fn card_lines(
-    card: &ToolCallStatus,
+pub(super) fn card_rows(
+    card: &super::ToolCallStatus,
     expanded: bool,
     focused: bool,
-) -> Vec<Line<'static>> {
+) -> Vec<CachedRow> {
     let focus_mark = if focused { "❯ " } else { "  " };
 
     // 进行中：无结果可展开，固定单行
     if !card.completed {
-        return vec![Line::from(vec![
-            Span::styled(focus_mark.to_string(), Style::default().fg(Color::Cyan)),
-            Span::styled(" ● ", Style::default().fg(Color::Black).bg(Color::Yellow)),
-            Span::styled(
-                format!(" {} ", card.name),
+        return vec![CachedRow::of(vec![
+            (Style::default().fg(Color::Cyan), focus_mark.to_string()),
+            (
+                Style::default().fg(Color::Black).bg(Color::Yellow),
+                " ● ".to_string(),
+            ),
+            (
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
+                format!(" {} ", card.name),
             ),
-            Span::styled(
-                format!("({})… 执行中", clip(&card.args_summary, ARGS_CLIP)),
+            (
                 Style::default().fg(Color::DarkGray),
+                format!("({})… 执行中", clip(&card.args_summary, ARGS_CLIP)),
             ),
         ])];
     }
@@ -68,7 +76,7 @@ pub(super) fn card_lines(
     } else {
         (" ✗ ", Color::Red)
     };
-    let mut lines = Vec::new();
+    let mut rows = Vec::new();
 
     // 头行：聚焦标 + 状态徽标 + 工具名 + 耗时 + 参数摘要
     let name_style = if focused {
@@ -78,29 +86,32 @@ pub(super) fn card_lines(
     } else {
         Style::default().fg(Color::Yellow)
     };
-    lines.push(Line::from(vec![
-        Span::styled(focus_mark, Style::default().fg(Color::Cyan)),
-        Span::styled(badge, Style::default().fg(Color::Black).bg(badge_color)),
-        Span::styled(format!(" {} ", card.name), name_style),
-        Span::styled(
-            format!("({}ms)", card.duration_ms),
-            Style::default().fg(Color::DarkGray),
+    rows.push(CachedRow::of(vec![
+        (Style::default().fg(Color::Cyan), focus_mark.to_string()),
+        (
+            Style::default().fg(Color::Black).bg(badge_color),
+            badge.to_string(),
         ),
-        Span::styled(
-            format!(" · {}", clip(&card.args_summary, ARGS_CLIP)),
+        (name_style, format!(" {} ", card.name)),
+        (
             Style::default().fg(Color::DarkGray),
+            format!("({}ms)", card.duration_ms),
+        ),
+        (
+            Style::default().fg(Color::DarkGray),
+            format!(" · {}", clip(&card.args_summary, ARGS_CLIP)),
         ),
     ]));
 
     if !expanded {
-        return lines;
+        return rows;
     }
 
     // 展开体：参数行 + 结果全文（缩进与头行的聚焦标等宽对齐）
-    lines.push(Line::from(Span::styled(
-        format!("    参数: {}", card.args_summary),
+    rows.push(CachedRow::styled(
         Style::default().fg(Color::DarkGray),
-    )));
+        format!("    参数: {}", card.args_summary),
+    ));
     let text = if card.result_full.is_empty() {
         "(空结果)".to_string()
     } else if card.result_full.chars().count() > RESULT_CLIP {
@@ -120,21 +131,18 @@ pub(super) fn card_lines(
         Style::default().fg(Color::Red)
     };
     for text_line in text.lines() {
-        lines.push(Line::from(Span::styled(
-            format!("    {}", text_line),
-            body_style,
-        )));
+        rows.push(CachedRow::styled(body_style, format!("    {}", text_line)));
     }
-    lines.push(Line::from("")); // 空行分隔，与消息间距一致
-    lines
+    rows.push(CachedRow::empty()); // 空行分隔，与消息间距一致
+    rows
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn card(name: &str, args: &str) -> ToolCallStatus {
-        ToolCallStatus {
+    fn card(name: &str, args: &str) -> super::super::ToolCallStatus {
+        super::super::ToolCallStatus {
             call_id: "t1:0".to_string(),
             msg_index: 0,
             name: name.to_string(),
@@ -147,15 +155,15 @@ mod tests {
         }
     }
 
-    fn text_of(line: &Line) -> String {
-        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    fn text_of(row: &CachedRow) -> String {
+        row.spans.iter().map(|s| s.text.as_ref()).collect()
     }
 
     #[test]
     fn in_flight_card_is_a_single_line() {
-        let lines = card_lines(&card("run_command", "{}"), false, false);
-        assert_eq!(lines.len(), 1, "进行中只有一行");
-        let text = text_of(&lines[0]);
+        let rows = card_rows(&card("run_command", "{}"), false, false);
+        assert_eq!(rows.len(), 1, "进行中只有一行");
+        let text = text_of(&rows[0]);
         assert!(text.contains("run_command"), "实际: {text}");
         assert!(text.contains("执行中"), "实际: {text}");
     }
@@ -168,13 +176,13 @@ mod tests {
         c.duration_ms = 123;
         c.result_full = "机密内容".to_string();
 
-        let lines = card_lines(&c, false, false);
-        let text = text_of(&lines[0]);
+        let rows = card_rows(&c, false, false);
+        let text = text_of(&rows[0]);
         assert!(text.contains("✓"), "实际: {text}");
         assert!(text.contains("123ms"), "实际: {text}");
         assert!(text.contains("a.txt"), "参数摘要应在头行: {text}");
         assert!(!text.contains("机密内容"), "折叠态不得泄漏结果: {text}");
-        assert_eq!(lines.len(), 1);
+        assert_eq!(rows.len(), 1);
     }
 
     #[test]
@@ -184,8 +192,8 @@ mod tests {
         c.success = true;
         c.result_full = "第一行\n第二行".to_string();
 
-        let lines = card_lines(&c, true, false);
-        let joined: String = lines.iter().map(text_of).collect::<Vec<_>>().join("\n");
+        let rows = card_rows(&c, true, false);
+        let joined: String = rows.iter().map(text_of).collect::<Vec<_>>().join("\n");
         assert!(
             joined.contains("第一行") && joined.contains("第二行"),
             "实际: {joined}"
@@ -195,8 +203,8 @@ mod tests {
         let mut huge = card("run_command", "{}");
         huge.completed = true;
         huge.result_full = "x".repeat(RESULT_CLIP + 500);
-        let lines = card_lines(&huge, true, false);
-        let total: usize = lines.iter().map(|l| text_of(l).chars().count()).sum();
+        let rows = card_rows(&huge, true, false);
+        let total: usize = rows.iter().map(|r| text_of(r).chars().count()).sum();
         assert!(
             total < RESULT_CLIP + 200,
             "展开体必须被截断，实际 {total} 字符"
@@ -209,8 +217,8 @@ mod tests {
         c.completed = true;
         c.success = false;
 
-        let plain = text_of(&card_lines(&c, false, false)[0]);
-        let focused = text_of(&card_lines(&c, false, true)[0]);
+        let plain = text_of(&card_rows(&c, false, false)[0]);
+        let focused = text_of(&card_rows(&c, false, true)[0]);
         assert!(plain.contains("✗"), "实际: {plain}");
         assert!(focused.starts_with("❯"), "聚焦标应在行首: {focused}");
         assert!(!plain.starts_with("❯"), "未聚焦不应有聚焦标: {plain}");
