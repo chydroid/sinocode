@@ -17,6 +17,7 @@
 //           └── Conversation（会话内的命名对话，`root` 为保留值）
 // =============================================================================
 
+pub mod consume;
 pub mod graph;
 pub mod ids;
 pub mod restart;
@@ -31,6 +32,7 @@ mod tests;
 #[cfg(test)]
 mod tests_projection;
 
+pub use consume::{TaskConsumeView, TaskGraphSummary, TaskLine};
 pub use graph::{GraphError, ReplayOutcome, TaskGraph};
 pub use ids::{ConversationId, TaskId, ROOT_CONVERSATION_ID};
 pub use sink::{TaskEventHost, TaskEventSink};

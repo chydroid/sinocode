@@ -59,6 +59,7 @@ const BUILTIN_COMMANDS: &[(&str, &str)] = &[
     ("/schedule", "添加定时任务"),
     ("/loop", "添加循环任务"),
     ("/tasks", "列出所有定时任务"),
+    ("/task-graph", "显示本会话任务图（任务 / 状态 / 阻塞原因）"),
     ("/style", "设置输出风格"),
     ("/batch", "并行执行多个任务"),
     ("/export", "导出当前会话为 Markdown/JSON"),

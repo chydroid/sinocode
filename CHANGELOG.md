@@ -8,7 +8,7 @@
 
 ## [Unreleased]
 
-### 改进：task graph 会话—任务映射 M2–M5 实施（事件回放底座 + 主循环接线；对外消费入口未开放）
+### 改进：task graph 会话—任务映射 M2–M5 实施（事件回放底座 + 主循环接线 + 消费入口 /task-graph）
 
 专项规划 `docs/plan-task-graph-conversation-mapping.md`（M0–M1 已随 v1.0.505 落地）。
 
@@ -18,8 +18,9 @@
 - **M5 重启恢复（`task/restart.rs`）**：`plan_restart` 纯函数只读图、产出待落盘事件（图 = 事件流投影在重启路径同样成立）；`abandon_on_restart` 级联到全部后代，`restart_limit` 触顶转阻塞；端到端测试 `test_restart_recovery_matches_disk`（落盘 → 丢弃内存 → 重载 → 推导 → 再落盘 → 回放）。
 - **M5 主循环接线 + 宿主落盘（A1+A2）**：`run_loop.rs` 三处事件边界（run 入口 `Created`、正常收尾 `Completed`、错误分支 `Failed`）经 `TaskEventSink` 触发；宿主 `TaskEventHost` 原子分配 seq 并追加落盘（`SessionData.task_events`，老会话零迁移），CLI 侧 `attach_task_event_sink` 装配（`--no-save` 跳过、引擎重建仅重挂、失败仅告警不阻塞主流程）。
 - 持久化闭环（M1 后续）：`SessionData.task_events` 事件流落盘 + 15 处结构体初始化补齐 + 2 个集成测试（回放等价、老会话无字段不报错）。
-- 验证：core 库 2208 / CLI 129 测试全绿；CLI 产物 `--help` 冒烟通过。
-- 口径说明：任务事件已随会话落盘、重启可回放，但**对外订阅/查询入口尚未开放**（消费端为后续里程碑）；该能力暂不对外宣称可用。
+- **消费侧入口（本轮）**：`task/consume.rs` 新增 `TaskConsumeView`（`summary` 状态分布 / `lines` 每任务派生阻塞原因 / `render` 文本渲染），只读、无状态派生，阻塞原因由 M4 `Scheduler` 现算、不写任何 `task_event`；`TaskEventHost::consumption()` 暴露入口；CLI 新增 `/task-graph` 斜杠命令（含 `/help` 列表与详情、Tab 补全），未装配（`--no-save`）时降级提示；5 个单测（空图、状态分布、`MissingTask` 派生、`RestartLimit` 派生、渲染确定性）。
+- 验证：core 库 2213 / CLI 129 测试全绿；fmt 检查通过；CLI 产物启动冒烟通过（`--version` EXIT=0）。
+- 口径说明：任务事件已随会话落盘、重启可回放，且可经 `/task-graph` 只读查询；**订阅式推送（增量流 / 阻塞变化回调，等价 Pi `subscribeBlocked`）未实现**，且任务图粒度为主任务级（无 per-conversation 子任务），故不宣称「完整任务图调度可用」。
 
 ### 改进：收敛 §7 工具输出截断语义，避免把“保留入口”误读为废弃代码
 

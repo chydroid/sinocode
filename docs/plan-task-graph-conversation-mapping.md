@@ -351,10 +351,18 @@ pub struct TaskEventLine {
 >   `SessionStore::append_task_event`）；CLI 侧 `repl/run.rs` 的
 >   `attach_task_event_sink` 装配（`--no-save` 跳过；引擎重建仅重挂 sink；
 >   新会话先落空会话文件；失败仅告警）。
-> 因此第 3 条接线与落盘目标已达成。仍**未做**：对外订阅/查询接口
-> （`TaskGraphWatch` 的消费侧，等价 Pi `subscribeBlocked`/面板展示）
-> 与文档/CHANGELOG 全量同步（第 4 条后半）。本能力仍**不可对外宣称可用**：
-> 事件已在主循环触发并随会话落盘，但尚无任何消费入口。
+> 因此第 3 条接线与落盘目标已达成。**消费侧施工（已完成）**：
+> - `task/consume.rs`：`TaskConsumeView`（`summary` 状态分布 / `lines` 每任务派生阻塞原因 /
+>   `render` 文本渲染），只读、无状态派生，阻塞原因由 M4 `Scheduler` 现算、
+>   不写任何 `task_event`；`TaskEventHost::consumption()` 暴露入口
+>   （等价 Pi `watchTaskGraph` 的消费端）；5 个单测（空图、状态分布、
+>   `MissingTask` 派生、`RestartLimit` 派生、渲染确定性）；
+> - CLI 消费入口 `/task-graph`（slash 分支 + `/help` 列表与详情 + Tab 补全），
+>   REPL 会话内直接可用；未装配（`--no-save`）时提示降级文案。
+> 仍**未做**：订阅式推送（增量流 / 阻塞变化回调，等价 Pi `subscribeBlocked`）。
+> 口径更新：事件已在主循环触发并随会话落盘，且可经 `/task-graph` 查询；
+> 任务图粒度为主任务级（每次 `AgentLoop::run` 一个 `agent-run` 主任务，无
+> per-conversation 子任务），故仍不宣称「完整任务图调度可用」。
 
 **总工期估算**：约 9.5 人日（不含评审与返工）。
 

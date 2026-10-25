@@ -97,6 +97,12 @@ impl TaskEventHost {
         &self.watch
     }
 
+    /// 消费端 façade（规划「M5 对外暴露」→ 消费入口）：
+    /// 只读、无状态派生；阻塞原因由 `Scheduler` 现算，不写任何 `task_event`。
+    pub fn consumption(&self) -> super::consume::TaskConsumeView {
+        super::consume::TaskConsumeView::from_watch(self.watch.clone())
+    }
+
     /// 会话关闭：宿主显式调用或随 `TaskEventHost` 析构，
     /// 观察者计数归零 → 视图卸载（等价 Pi `subscribeClose` 统一 `end`）。
     pub fn close(self) {}

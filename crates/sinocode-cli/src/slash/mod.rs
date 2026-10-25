@@ -170,6 +170,7 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 println!("  /schedule <cron> <cmd>   添加定时任务（cron 表达式）");
                 println!("  /loop <interval> <cmd>   添加循环任务");
                 println!("  /tasks            列出所有定时任务");
+                println!("  /task-graph       显示本会话任务图（任务 / 状态 / 阻塞原因）");
                 println!("  /style <style>    设置输出风格 (default/explanatory/learning/自定义)");
                 println!("  /batch t1 | t2    并行执行多个任务（在独立 worktree 中）");
                 println!("  /context          显示上下文使用情况");
@@ -390,6 +391,11 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                         println!("📖 /tasks - 列出所有定时任务");
                         println!("  用法: /tasks");
                         println!("  说明: 显示所有已配置的定时任务和循环任务。");
+                    }
+                    "task-graph" => {
+                        println!("📖 /task-graph - 显示本会话任务图");
+                        println!("  用法: /task-graph");
+                        println!("  说明: 显示本会话任务、状态分布与派生阻塞原因（阻塞原因是派生视图，不持久化）。");
                     }
                     "style" => {
                         println!("📖 /style - 设置输出风格");
@@ -1390,6 +1396,19 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                     println!("  下次执行: {}", task.next_run.as_deref().unwrap_or("N/A"));
                 }
                 println!("{}", "─".repeat(80));
+            }
+        }
+        "/task-graph" => {
+            // 消费入口（规划「M5 对外暴露」→ 消费侧）：只读、无状态派生视图，
+            // 阻塞原因由 Scheduler 现算（不写 task_event）。
+            match &session.task_event_host {
+                Some(host) => {
+                    let view = host.consumption();
+                    print!("{}", view.render(session.session_id.as_deref()));
+                }
+                None => {
+                    println!("本会话未启用任务图（保存关闭或任务事件装配未完成）");
+                }
             }
         }
         "/style" => {
