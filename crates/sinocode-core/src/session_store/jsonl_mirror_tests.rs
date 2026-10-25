@@ -29,6 +29,7 @@ fn test_data(id: &str, messages: Vec<ChatMessage>) -> SessionData {
         iteration_count: 3,
         tool_call_decisions: HashMap::new(),
         rewind_undo_snapshot: None,
+        task_events: Vec::new(),
     }
 }
 

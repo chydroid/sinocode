@@ -100,6 +100,7 @@ pub mod stream_rules;
 pub mod structured_edit;
 pub mod subagent;
 pub mod swarm;
+pub mod task;
 pub mod task_tree;
 pub mod token_counter;
 pub mod tool_cooldown;

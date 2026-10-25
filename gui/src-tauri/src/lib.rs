@@ -1030,6 +1030,11 @@ Start-Sleep -Milliseconds 300
                                                 rewind_undo_snapshot: existing
                                                     .as_ref()
                                                     .and_then(|d| d.rewind_undo_snapshot.clone()),
+                                                // 保留已有任务事件流，避免关窗保存时丢失
+                                                task_events: existing
+                                                    .as_ref()
+                                                    .map(|d| d.task_events.clone())
+                                                    .unwrap_or_default(),
                                                 // v1.0.438：已有会话沿用原项目；
                                                 // 新会话记录当前项目（窗口关闭时保存）。
                                                 // 注意 `or_else` 闭包里不能 await，

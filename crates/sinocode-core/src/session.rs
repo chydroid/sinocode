@@ -891,6 +891,9 @@ impl Session {
             iteration_count: self.agent_loop.loop_state().iteration,
             tool_call_decisions: std::collections::HashMap::new(),
             rewind_undo_snapshot: self.rewind_undo_snapshot.clone(),
+            // M1：Session 内存态当前不持有任务事件流（图只在回放侧由事件流构建），
+            // 故 from_data/to_data 往返时置空流；事件流的权威写入走 session_store。
+            task_events: Vec::new(),
         }
     }
 }

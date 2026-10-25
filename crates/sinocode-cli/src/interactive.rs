@@ -345,6 +345,8 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
 
                     tool_call_decisions: std::collections::HashMap::new(),
                     rewind_undo_snapshot: None,
+                    // 自动保存的新会话：尚无任务事件流
+                    task_events: Vec::new(),
                     project_root: None,
                 };
                 match store.save_data(&session_data).await {

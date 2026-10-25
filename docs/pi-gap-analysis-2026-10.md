@@ -373,7 +373,7 @@ Pi 的设计原则是**"错误消息即恢复指令"**：错误不描述"发生�
 
 ## 7. 架构债务：执行器层截断散落约 20 处
 
-SinoCode **有**统一双限（`context.rs:5814-5818`），但架构是三层串联，**第一层已把结构破坏**：
+SinoCode **有**统一双限（`context.rs:5814-5818`），但工具级截断、上下文溢出兜底与会话历史上限是三层不同责任；各层的保留方向、单位和标记契约仍需明确，不能把它们概括成“第一层必然破坏结构”：
 
 ```
 executor.rs 逐工具截断（~20 处，阈值 30 ~ 120,000）
@@ -387,7 +387,7 @@ cap_tool_output_for_history（512KB）
 
 | 类别 | 位置 | 语义 | 与 Pi 对比 |
 |---|---|---|---|
-| A | `truncate_output_smart`（`:4227`，**当前 11 个生产调用点**） | 60% 头 + 40% 尾，**按字节切，必切半行** | Pi 明确"绝不返回半行"；剩余调用集中在命令诊断、stderr、web 短预览与后台输出等独立语义路径 |
+| A | `truncate_output_smart`（当前 **10 个生产调用点**） | 错误行优先；回退为 60% 头 + 40% 尾；按字节预算、吸附完整行 | 仍用于模型结果：命令 stdout/stderr、后台结果、MCP 撤销诊断和 web 错误页预览；尾部诊断语义使其不能机械换成 head-only。不是废弃代码，也不是“非模型正文” |
 | B | `truncate_at` + `drain`（3 处流式缓冲） | **丢头留尾**——但这是**正确设计**，不是缺陷（见下方修正） | Pi 无对应场景（其 `OutputBuffer` 是单次 head/tail 保留） |
 
 > ⚠️ **2026-10-02 修正：B 类的「方向相反」不是缺陷。**
@@ -401,7 +401,8 @@ cap_tool_output_for_history（512KB）
 > 未对齐**行边界**，于是缓冲区首行可能是从中间切断的半行。该缓冲内容会经
 > `read_tool_result` 回读给模型，缺头的代码会诱导模型产出语法错误——
 > 与 v1.0.420 修的静态截断是同一类缺陷，只是发生在流式路径。
-| C | `truncate_output_smart_v2`（`:4075`，**7 个生产调用点**） | 唯一实现 Pi 式双限 | `search_files`、`list_directory`、会话历史/列表及 MCP 诊断路径已迁移；命令诊断、web 短预览、后台输出等旧入口仍按独立语义保留 |
+| C | `truncate_output_smart_v2`（`args_truncate.rs:344`，**7 个生产调用点**） | Pi 式双限：行数+字节双限、从头保留完整行 | `search_files` 三路径、`list_directory`、会话历史/列表及 MCP 撤销诊断已迁移；**web_fetch 正文已改用专用字符上限截断器 `truncate_web_text`（`web.rs:8`），严格满足用户 `max_length` 参数契约，不属于 v2 双限入口**。命令诊断、后台输出、MCP 撤销 stderr 与 web 错误页短预览仍由 A 类旧函数处理（见下行） |
+| D | `truncate_web_text`（`web.rs:8`，**1 个生产调用点**） | web_fetch 专用：按**字符**（非字节）预算截断，marker 计入预算；`max_chars ≤ marker` 时退化为 head-only **并保留 `…` 截断标记**（预算为 0 时返回空串，绝不超预算）；UTF-8 边界安全 | Pi 无对应（其 web 抓取是字节双限）；SinoCode 因 `web_fetch` 的 `max_length` 参数是**用户可配置字符数**，不能用固定字节双限替代，这是独立契约而非缺陷 |
 
 > **注意**：v1.0.414 补的"2000 行 / 50KB 行级硬上限"属于**后置兜底层**（`guard_context_overflow`），
 > 与本节讨论的**前置执行器层**不冲突——兜底只能约束长度，**无法恢复被前置截断破坏的行结构**。
@@ -507,7 +508,7 @@ cap_tool_output_for_history（512KB）
 | ~~P1~~ → **P3** | ~~接通 `suggested_keep_recent`~~ | ⬇️ **实施阶段核查后降级**：`enforce_context_ceiling`（4 级确定性加力、每次压缩后强制达标）已兜底同一场景，接线会引入竞争机制。详见 §8.1 | ⬇️ 已降级 · 不建议做 |
 | **P3** | followUp 队列（§9-4） | 对齐 Pi 外层循环收尾语义；影响面仅 `run_loop.rs` 收尾分支，不改 `agent.rs` | ✅ **v1.0.501 已实施**（`run_loop.rs` 正常收尾分支退出前消费 `queue_user_steer` 中的 `UserMessage` 插话，非 `UserMessage` 保留待下次进入；仅 1 处接线 + 日志，无行为回归） |
 | **P4** | 轮次间扩展钩子 `PrepareNextTurn`（§9-5） | Pi 独立钩子点；SinoCode 现有 `PrepareRequest`（Gate，改写请求）+ `FinishTurn`（Observer）已覆盖大部分轮次间需求 | ✅ **v1.0.502 已实施**（新增 `HookEvent::PrepareNextTurn` Gate 钩子 + 轮次边界触发 + `apply_next_turn_patch` 改写 model/thinking_level；见下方实施说明） |
-| **P4** | 定期调度 task graph（§9-7） | 独立新机制（task graph 视图 + per-conversation agent + extensions），非既有差距修补；本轮范围外 | ⏳ 立项挂起（设计说明：Pi `durable/harness/task-graph.ts` 的调度与 SinoCode 的会话生命周期解耦，若实施须先定会话-任务映射模型，再切 hook 入口） |
+| **P4** | 定期调度 task graph（§9-7） | 独立新机制（task graph 视图 + per-conversation agent + extensions），非既有差距修补；本轮范围外 | 🔄 部分实施（专项规划：`docs/plan-task-graph-conversation-mapping.md`。已完成 M0 契约收敛、M1 类型/状态机/回放 + **持久化闭环**（`SessionData.task_events` 事件流落盘 + `SessionData::task_graph()` 回放，集成测试 2 例）、M2 归属不变式；**M3–M5 调度与主循环接线未开始**，故对外不宣称可用） |
 | **P4** | MCP OAuth（§6） | 高风险能力缺口（OAuth 2.1 + PKCE + 动态注册 + 回调/刷新），需先确认有真实 MCP OAuth 用户需求再立项 | ⏳ 挂起 · 不在本轮 |
 
 ---

@@ -495,7 +495,19 @@ pub fn extract_diagnostic_lines(output: &str, max_chars: usize) -> String {
 /// 这样命令输出中的错误信息和堆栈跟踪不会被截断丢失，
 /// 而搜索结果（无关键行）仍走原头尾截断逻辑。
 ///
-/// UTF-8 边界安全。
+/// UTF-8 边界安全；头尾截断点均吸附行边界（v1.0.420，对标 Pi truncate.ts
+/// "Never returns partial lines"），首行超预算时返回空串而非半行
+/// （`test_truncate_output_smart_never_returns_partial_lines` 守护）。
+///
+/// 与 `truncate_output_smart_v2` 的分工：
+/// - 本函数：**错误行优先 + 头尾保留**。命令 stdout/stderr、后台结果和 MCP
+///   撤销结果都要交给模型；尾部常含退出摘要或最终错误，不能机械改成 head-only。
+///   当前仍有 10 个生产调用点：run_command×4、后台命令×4、MCP 撤销×1、
+///   web_fetch 错误页预览×1。它们是活跃模型输出路径，不是废弃或非模型内容。
+/// - v2：**行数+字节双限、从头保留完整行**。列表/搜索/会话上下文适用。
+///   web_fetch 正文使用专用字符上限截断器，严格满足其 `max_length` 参数契约。
+///
+/// 两者都保证不返回半行；新旧 API 的差异是保留策略，不代表旧入口无用。
 pub fn truncate_output_smart(content: &str, max_bytes: usize) -> String {
     // 双额度：脚本模式下把额度提升到 SCRIPT_VISIBLE_MAX_BYTES。
     // 放在这里而非 28 个调用点，是因为本函数是「工具输出裁剪」的唯一收口；

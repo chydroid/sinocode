@@ -8,6 +8,13 @@
 
 ## [Unreleased]
 
+### 改进：收敛 §7 工具输出截断语义，避免把“保留入口”误读为废弃代码
+
+- `web_fetch` 正文不再套用字节预算的 `truncate_output_smart`，改为 `truncate_web_text` 专用字符预算截断；截断标记计入用户 `max_length`，并在 UTF-8 字符边界保留头尾，避免中文内容按字节截断时产生不一致的字符数。
+- 修正 `truncate_output_smart` 的文档口径：当前仍有 10 个活跃生产调用点，分布在 `run_command` stdout/stderr、后台命令结果、MCP 撤销诊断与 web 错误页短预览；这些调用仍会作为模型结果返回，不是无用代码，也不是“非模型正文”。
+- 更新 Pi 差距报告 §7：旧函数保留尾部诊断语义，v2 已迁移搜索/列表/会话正文路径，web 正文改为专用字符截断；避免把三层不同责任的截断笼统描述为“第一层必然破坏结构”。
+- 验证：`truncate` 相关 17 个用例通过，`sinocode-tools` clippy 通过；`sinocode-cli` 用 `cargo check` 验证，未运行不存在的 `--lib` target。
+
 ## [1.0.504] — 2026-10-23
 
 ### 改进：按 Pi 双限语义迁移 `search_files` 输出截断（§7）

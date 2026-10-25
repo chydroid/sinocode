@@ -389,6 +389,11 @@ pub(crate) async fn persist_session_snapshot(
         rewind_undo_snapshot: existing
             .as_ref()
             .and_then(|d| d.rewind_undo_snapshot.clone()),
+        // 保留已有任务事件流，避免保存时丢失
+        task_events: existing
+            .as_ref()
+            .map(|d| d.task_events.clone())
+            .unwrap_or_default(),
         // v1.0.438：已有会话沿用其原项目（会话不应因切换项目而「搬家」）；
         // 新会话写入当前项目。
         project_root: existing
@@ -460,6 +465,11 @@ pub(crate) async fn persist_messages_now(state: tauri::State<'_, Arc<AppState>>,
         rewind_undo_snapshot: existing_data
             .as_ref()
             .and_then(|d| d.rewind_undo_snapshot.clone()),
+        // 保留已有任务事件流，避免保存时丢失
+        task_events: existing_data
+            .as_ref()
+            .map(|d| d.task_events.clone())
+            .unwrap_or_default(),
         project_root: existing_data.as_ref().and_then(|d| d.project_root.clone()),
     };
     if let Err(e) = state.session_store.save_data(&session_data).await {

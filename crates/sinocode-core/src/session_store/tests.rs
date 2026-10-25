@@ -219,6 +219,7 @@ fn test_export_markdown() {
         iteration_count: 0,
         tool_call_decisions: HashMap::new(),
         rewind_undo_snapshot: None,
+        task_events: Vec::new(),
         project_root: None,
     };
 
@@ -254,6 +255,7 @@ fn test_export_markdown_no_title() {
         iteration_count: 0,
         tool_call_decisions: HashMap::new(),
         rewind_undo_snapshot: None,
+        task_events: Vec::new(),
         project_root: None,
     };
 
@@ -293,6 +295,7 @@ fn test_export_markdown_with_tool_calls() {
         iteration_count: 0,
         tool_call_decisions: HashMap::new(),
         rewind_undo_snapshot: None,
+        task_events: Vec::new(),
         project_root: None,
     };
 
@@ -323,6 +326,7 @@ fn test_export_json() {
         iteration_count: 0,
         tool_call_decisions: HashMap::new(),
         rewind_undo_snapshot: None,
+        task_events: Vec::new(),
         project_root: None,
     };
 
@@ -360,6 +364,7 @@ fn test_session_data_roundtrip() {
         iteration_count: 0,
         tool_call_decisions: HashMap::new(),
         rewind_undo_snapshot: None,
+        task_events: Vec::new(),
         project_root: None,
     };
 
@@ -398,6 +403,7 @@ fn test_extract_metadata() {
         iteration_count: 0,
         tool_call_decisions: HashMap::new(),
         rewind_undo_snapshot: None,
+        task_events: Vec::new(),
         project_root: None,
     };
 
@@ -613,6 +619,7 @@ async fn test_concurrent_save_same_session() {
             iteration_count: 0,
             tool_call_decisions: HashMap::new(),
             rewind_undo_snapshot: None,
+            task_events: Vec::new(),
             project_root: None,
         };
         handles.push(tokio::spawn(async move {
@@ -699,6 +706,7 @@ async fn test_concurrent_save_different_sessions() {
             iteration_count: 0,
             tool_call_decisions: HashMap::new(),
             rewind_undo_snapshot: None,
+            task_events: Vec::new(),
             project_root: None,
         };
         handles.push(tokio::spawn(async move {
@@ -746,6 +754,7 @@ async fn test_bak_backup_created_on_save() {
         iteration_count: 0,
         tool_call_decisions: HashMap::new(),
         rewind_undo_snapshot: None,
+        task_events: Vec::new(),
         project_root: None,
     };
 
@@ -852,6 +861,7 @@ fn build_jsonl_test_data() -> SessionData {
         iteration_count: 2,
         tool_call_decisions: std::collections::HashMap::new(),
         rewind_undo_snapshot: None,
+        task_events: Vec::new(),
     };
     data.config.working_dir = Some("./test-cwd".to_string());
     data.messages = create_test_messages();
@@ -988,4 +998,167 @@ fn test_import_jsonl_foreign_handwritten() {
     let roundtrip =
         SessionStore::import_jsonl(&SessionStore::export_jsonl(&imported).unwrap()).unwrap();
     assert_eq!(roundtrip.messages.len(), 2);
+}
+
+// =============================================================================
+// M1 持久化闭环：事件流 → 磁盘 → 回放 → 图
+// =============================================================================
+// 规划 §M1 验收：任务事件流必须随会话落盘并可原样回放，
+// 且「由磁盘回放得到的图」与「直接回放内存事件流得到的图」必须完全一致
+// ——这是 §4.1 核心不变式（图是事件流的纯函数投影）的端到端证明。
+
+/// 构造一条最小任务事件流：创建 + 两次状态推进 + 一条 checkpoint
+fn sample_task_events() -> Vec<crate::task::TaskEventLine> {
+    use crate::task::{
+        ConversationId, TaskEvent, TaskEventLine, TaskId, TaskOwnership, TaskRecord, TaskState,
+    };
+
+    let task_id = TaskId::new("t-1").expect("测试用任务 ID 非空");
+    let conv = ConversationId::new("main").expect("测试用对话 ID 非空");
+    let record = TaskRecord {
+        id: task_id.clone(),
+        kind: "implement".to_string(),
+        ownership: TaskOwnership::Conversation {
+            conversation: conv.clone(),
+        },
+        conversation_id: conv.clone(),
+        conversations: vec![conv],
+        background: false,
+        abandon_on_restart: false,
+        abort_requested: false,
+        abort_reason: None,
+        restarts: 0,
+        checkpoint: serde_json::Value::Null,
+        state: TaskState::Pending {
+            phase: "init".to_string(),
+        },
+    };
+
+    vec![
+        TaskEventLine::new(
+            0,
+            1_700_000_000_000,
+            task_id.clone(),
+            TaskEvent::Created {
+                record: Box::new(record),
+            },
+        ),
+        TaskEventLine::new(
+            1,
+            1_700_000_000_001,
+            task_id.clone(),
+            TaskEvent::StateChanged {
+                state: TaskState::Running {
+                    phase: "coding".to_string(),
+                },
+                phase: Some("coding".to_string()),
+            },
+        ),
+        TaskEventLine::new(
+            2,
+            1_700_000_000_002,
+            task_id,
+            TaskEvent::Checkpoint {
+                checkpoint: serde_json::json!({"step": 3}),
+            },
+        ),
+    ]
+}
+
+/// 构造一个带任务事件流的会话数据
+fn session_data_with_task_events(events: Vec<crate::task::TaskEventLine>) -> SessionData {
+    SessionData {
+        id: "m1-task-events".to_string(),
+        title: Some("M1 事件流落盘".to_string()),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+        status: crate::session::SessionStatus::WaitingForUser,
+        config: SessionConfig::default(),
+        messages: vec![ChatMessage::user("起一个任务")],
+        snapshots: Vec::new(),
+        snapshot_index: 0,
+        events: None,
+        parent_session_id: None,
+        agent_loop_state: None,
+        model: None,
+        interrupt_reason: None,
+        context_snapshot: None,
+        iteration_count: 0,
+        tool_call_decisions: std::collections::HashMap::new(),
+        rewind_undo_snapshot: None,
+        task_events: events,
+        project_root: None,
+    }
+}
+
+/// 事件流随会话落盘后逐条保真，且回放得到的图与内存回放完全一致。
+#[tokio::test]
+async fn test_task_events_roundtrip_and_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+
+    let events = sample_task_events();
+    let data = session_data_with_task_events(events.clone());
+    store.save_data(&data).await.unwrap();
+
+    // 1) 磁盘往返：事件流逐条保真（不丢字段、不改顺序）
+    let loaded = store.load("m1-task-events").await.unwrap();
+    assert_eq!(
+        loaded.task_events, events,
+        "任务事件流必须随会话 JSON 原样落盘并恢复"
+    );
+
+    // 2) 回放一致：由磁盘恢复的事件流回放，与直接回放内存事件流等价
+    let from_disk = loaded.task_graph();
+    let from_memory = crate::task::TaskGraph::replay(events.iter());
+    assert_eq!(
+        from_disk, from_memory,
+        "图必须是事件流的纯函数投影：磁盘回放 == 内存回放"
+    );
+    assert_eq!(from_disk.skipped, 0, "合法事件流不应有跳过行");
+    assert_eq!(from_disk.last_seq, Some(2));
+
+    // 3) 图内容正确：任务存在且已推进到 Running/coding
+    let graph = from_disk.graph;
+    assert_eq!(graph.tasks().count(), 1);
+    let task_id = crate::task::TaskId::new("t-1").unwrap();
+    let rec = graph.get(&task_id).expect("回放后任务应存在");
+    assert_eq!(
+        rec.state,
+        crate::task::TaskState::Running {
+            phase: "coding".to_string()
+        }
+    );
+    assert_eq!(rec.checkpoint, serde_json::json!({"step": 3}));
+}
+
+/// 老会话（JSON 里没有 `task_events` 字段）加载后得到空图，且不报错。
+#[tokio::test]
+async fn test_legacy_session_without_task_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+
+    // 用真实结构生成老格式：空事件流因 skip_serializing_if 不会出现在 JSON 里，
+    // 正好等价于「加字段之前写出的老会话文件」。
+    // 手工拼最小 JSON 会因 config 的必填子结构变化而脆弱，故这里走序列化路径。
+    let legacy = session_data_with_task_events(Vec::new());
+    let mut value = serde_json::to_value(&legacy).unwrap();
+    let obj = value.as_object_mut().unwrap();
+    assert!(
+        !obj.contains_key("task_events"),
+        "空事件流不应被序列化，等同老文件形态"
+    );
+    obj.insert("id".to_string(), serde_json::json!("legacy-no-tasks"));
+    let path = dir.path().join("legacy-no-tasks.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+    let loaded = store.load("legacy-no-tasks").await.unwrap();
+    assert!(
+        loaded.task_events.is_empty(),
+        "老会话无 task_events 字段时应默认空流（零迁移）"
+    );
+    let outcome = loaded.task_graph();
+    assert_eq!(outcome.skipped, 0);
+    assert_eq!(outcome.last_seq, None);
+    assert_eq!(outcome.graph.tasks().count(), 0, "老会话任务图应为空");
 }

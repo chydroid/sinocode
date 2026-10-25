@@ -714,6 +714,8 @@ pub(crate) fn branch_session_data(
         iteration_count: source.iteration_count,
         tool_call_decisions: source.tool_call_decisions.clone(),
         rewind_undo_snapshot: source.rewind_undo_snapshot.clone(),
+        // 分支继承源会话的任务事件流（任务归属随会话派生）
+        task_events: source.task_events.clone(),
         // v1.0.438：分支会话继承源会话的项目归属（分支必在同一项目下产生）
         project_root: source.project_root.clone(),
     }
@@ -801,6 +803,8 @@ mod session_field_tests {
             iteration_count: 0,
             tool_call_decisions: std::collections::HashMap::new(),
             rewind_undo_snapshot: None,
+            // 测试用最小会话：无任务事件流
+            task_events: Vec::new(),
         }
     }
 

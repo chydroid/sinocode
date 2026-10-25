@@ -37,6 +37,7 @@ async fn test_p1_2_rewind_snapshot_persists_through_save_load() {
         iteration_count: 0,
         tool_call_decisions: HashMap::new(),
         rewind_undo_snapshot: Some(snapshot),
+        task_events: Vec::new(),
         project_root: None,
     };
 

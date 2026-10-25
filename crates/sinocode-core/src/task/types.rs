@@ -1,0 +1,188 @@
+// =============================================================================
+// Task Graph - 记录与事件类型（规划 §5）
+// =============================================================================
+
+use serde::{Deserialize, Serialize};
+
+use super::ids::{ConversationId, TaskId};
+use super::state::{JoinPolicy, TaskState};
+
+/// 会话 JSONL 中任务事件行的类型标记。
+pub const TASK_EVENT_TYP: &str = "task_event";
+
+/// 任务终态的结果状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OutcomeStatus {
+    /// 正常完成
+    #[default]
+    Completed,
+    /// 失败
+    Failed,
+    /// 被中止
+    Aborted,
+}
+
+/// 任务终态结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskOutcome {
+    pub status: OutcomeStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl TaskOutcome {
+    pub fn completed() -> Self {
+        Self {
+            status: OutcomeStatus::Completed,
+            message: None,
+        }
+    }
+
+    pub fn failed(message: impl Into<String>) -> Self {
+        Self {
+            status: OutcomeStatus::Failed,
+            message: Some(message.into()),
+        }
+    }
+
+    pub fn aborted(message: impl Into<String>) -> Self {
+        Self {
+            status: OutcomeStatus::Aborted,
+            message: Some(message.into()),
+        }
+    }
+}
+
+/// 任务归属：二选一，创建时强制（规划 §4.2 不变式 1）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TaskOwnership {
+    /// 由父任务创建
+    Task { parent: TaskId },
+    /// 由对话创建（conversation-owned）
+    Conversation { conversation: ConversationId },
+}
+
+impl TaskOwnership {
+    /// 归属者的人类可读描述，用于错误信息。
+    pub fn describe(&self) -> String {
+        match self {
+            TaskOwnership::Task { parent } => format!("task:{parent}"),
+            TaskOwnership::Conversation { conversation } => format!("conversation:{conversation}"),
+        }
+    }
+
+    /// 若归属者是任务，返回其 ID。
+    pub fn parent_task(&self) -> Option<&TaskId> {
+        match self {
+            TaskOwnership::Task { parent } => Some(parent),
+            TaskOwnership::Conversation { .. } => None,
+        }
+    }
+}
+
+/// 任务的阻塞原因（与 Pi `BlockedReason` 同名同义）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockedReason {
+    /// 依赖的任务定义缺失
+    MissingTask,
+    /// 任务版本过旧
+    TaskTooOld,
+    /// 迁移失败（本项不实现迁移逻辑，仅保留原因码）
+    MigrationFailed,
+    /// 重启次数超限
+    RestartLimit,
+}
+
+/// 持久化任务记录（由事件流回放得到，非独立落盘单元）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskRecord {
+    pub id: TaskId,
+    pub kind: String,
+    pub ownership: TaskOwnership,
+    /// 主对话
+    pub conversation_id: ConversationId,
+    /// 该任务拥有的全部对话（含主对话），按 ID 排序
+    #[serde(default)]
+    pub conversations: Vec<ConversationId>,
+    #[serde(default)]
+    pub background: bool,
+    #[serde(default)]
+    pub abandon_on_restart: bool,
+    #[serde(default)]
+    pub abort_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abort_reason: Option<String>,
+    #[serde(default)]
+    pub restarts: u32,
+    #[serde(default)]
+    pub checkpoint: serde_json::Value,
+    pub state: TaskState,
+}
+
+/// 任务事件：持久化写入的唯一载体。
+///
+/// 每个变体对应一次原子追加；回放按 `seq` 单调应用。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum TaskEvent {
+    /// 创建任务（携带完整初始记录）
+    Created { record: Box<TaskRecord> },
+    /// 状态变更
+    StateChanged {
+        state: TaskState,
+        /// 阶段名冗余字段，便于审计时无需解析 state
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase: Option<String>,
+    },
+    /// checkpoint 变更
+    Checkpoint { checkpoint: serde_json::Value },
+    /// 产出终态 outcome（进入 `Completing` 或 `Terminal`）
+    Outcome { outcome: TaskOutcome },
+    /// 请求中止
+    AbortRequested {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// 重启计数 +1
+    Restarted,
+}
+
+/// JSONL 中新增的行类型：与既有 message 行同流、单调 seq。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskEventLine {
+    pub typ: String,
+    pub seq: u64,
+    pub ts: i64,
+    pub task_id: TaskId,
+    pub event: TaskEvent,
+}
+
+impl TaskEventLine {
+    /// 构造一条任务事件行（`typ` 固定为 `task_event`）。
+    pub fn new(seq: u64, ts: i64, task_id: TaskId, event: TaskEvent) -> Self {
+        Self {
+            typ: TASK_EVENT_TYP.to_string(),
+            seq,
+            ts,
+            task_id,
+            event,
+        }
+    }
+
+    /// `typ` 是否为任务事件行。
+    pub fn is_task_event(&self) -> bool {
+        self.typ == TASK_EVENT_TYP
+    }
+}
+
+/// 便捷构造：等待状态。
+pub fn waiting_state(phase: impl Into<String>, on: Vec<TaskId>, policy: JoinPolicy) -> TaskState {
+    TaskState::Waiting {
+        phase: phase.into(),
+        on,
+        policy,
+    }
+}

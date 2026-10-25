@@ -4,6 +4,35 @@
 
 use super::*;
 
+/// Truncate web text to the user-facing character limit, including the marker.
+fn truncate_web_text(content: &str, max_chars: usize) -> String {
+    const MARKER: &str = "\n...[truncated]...\n";
+
+    let total_chars = content.chars().count();
+    if total_chars <= max_chars {
+        return content.to_string();
+    }
+
+    let marker_chars = MARKER.chars().count();
+    if max_chars <= marker_chars {
+        // 预算连标记都放不下：仍必须让模型知道内容被截断，否则会把残缺正文当完整内容。
+        // 用最短标记 `…` 占 1 字符，剩余预算给正文；预算为 0 时无字符可放，返回空串。
+        if max_chars == 0 {
+            return String::new();
+        }
+        let head_chars = max_chars - 1;
+        let head: String = content.chars().take(head_chars).collect();
+        return format!("{head}…");
+    }
+
+    let content_chars = max_chars - marker_chars;
+    let head_chars = content_chars.div_ceil(2);
+    let tail_chars = content_chars - head_chars;
+    let head: String = content.chars().take(head_chars).collect();
+    let tail: String = content.chars().skip(total_chars - tail_chars).collect();
+    format!("{head}{MARKER}{tail}")
+}
+
 /// v1.0.224：按字节上限流式读取响应体，避免超大响应（下载链接/日志端点）一次性
 /// 读入内存后再截断的浪费与 OOM 风险。返回 (解码文本, 是否因超限截断)。
 pub(super) async fn read_response_body_capped(
@@ -619,7 +648,7 @@ pub(super) async fn execute_web_fetch(
 
     Ok(ToolExecutionResult::success(
         "web_fetch",
-        truncate_output_smart(&processed, max_length),
+        truncate_web_text(&processed, max_length),
     ))
 }
 
@@ -894,4 +923,35 @@ pub(crate) async fn resolve_and_check_ssrf(
     }
 
     safe_ip.ok_or_else(|| format!("DNS 未返回有效 IP: {}", host))
+}
+
+#[cfg(test)]
+mod truncate_tests {
+    use super::truncate_web_text;
+
+    #[test]
+    fn truncation_respects_unicode_character_limit_including_marker() {
+        let content = "前缀内容中间内容后缀".repeat(4);
+        let result = truncate_web_text(&content, 25);
+        assert_eq!(result.chars().count(), 25);
+        assert_eq!(
+            result,
+            "\u{524d}\u{7f00}\u{5185}\n...[truncated]...\n\u{5bb9}\u{540e}\u{7f00}"
+        );
+        assert!(result.contains("...[truncated]..."));
+    }
+
+    #[test]
+    fn truncation_handles_limits_smaller_than_marker() {
+        // 预算放不下完整标记时，仍必须留下截断信号，不能静默返回残缺正文。
+        let result = truncate_web_text("较长的内容", 4);
+        assert_eq!(result, "较长的…");
+        assert_eq!(result.chars().count(), 4);
+        assert!(result.ends_with('…'));
+    }
+
+    #[test]
+    fn truncation_with_zero_budget_returns_empty() {
+        assert_eq!(truncate_web_text("较长的内容", 0), "");
+    }
 }

@@ -33,6 +33,8 @@ pub(crate) async fn handle_save_session(session: &ReplSession) {
 
                 tool_call_decisions: std::collections::HashMap::new(),
                 rewind_undo_snapshot: None,
+                // 新导出/保存的会话：尚无任务事件流
+                task_events: Vec::new(),
                 project_root: None,
             };
             match serde_json::to_string_pretty(&data) {
@@ -111,6 +113,8 @@ pub(crate) async fn handle_export_session(session: &ReplSession, args: &str) {
 
         tool_call_decisions: std::collections::HashMap::new(),
         rewind_undo_snapshot: None,
+        // 新导出/保存的会话：尚无任务事件流
+        task_events: Vec::new(),
         project_root: None,
     };
 

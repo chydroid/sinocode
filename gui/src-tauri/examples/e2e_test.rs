@@ -76,6 +76,7 @@ async fn main() {
         config.general.providers.push(ProviderEntry {
             name: "ECloud".to_string(),
             provider_type: "openai".to_string(),
+            api: None,
             model: "cm-code-latest".to_string(),
             available_models: vec!["cm-code-latest".to_string()],
             api_key_env: None,
@@ -85,6 +86,7 @@ async fn main() {
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            compat: Default::default(),
         });
         config.api_keys.insert(
             "ecloud".to_string(),

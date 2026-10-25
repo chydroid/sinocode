@@ -267,6 +267,25 @@ pub struct SessionData {
     /// `MessageRewindSnapshot::is_consistent()` 校验，异常快照被丢弃。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewind_undo_snapshot: Option<MessageRewindSnapshot>,
+    /// Task Graph 任务事件流（唯一真相源，见 `docs/plan-task-graph-conversation-mapping.md`）。
+    ///
+    /// 老会话无此字段 → 默认空流，任务图为空，零迁移成本。
+    /// 内存中的图只能由 `crate::task::TaskGraph::replay` 回放得到，不得独立维护。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_events: Vec<crate::task::TaskEventLine>,
+}
+
+impl SessionData {
+    /// 由 `task_events` 回放出任务图投影（纯函数，不修改 self）。
+    ///
+    /// 这是「事件流 → 磁盘 → 回放 → 图」链路的读取端：
+    /// 图**只能**由事件流回放得到，任何独立维护的内存图都是违规的
+    /// （规划 §4.1 核心不变式）。
+    ///
+    /// 老会话（无 `task_events` 字段）得到空流 → 空图，且不报错。
+    pub fn task_graph(&self) -> crate::task::ReplayOutcome {
+        crate::task::TaskGraph::replay(self.task_events.iter())
+    }
 }
 
 // =============================================================================
@@ -1566,6 +1585,7 @@ impl SessionStore {
                 iteration_count: 0,
                 tool_call_decisions: std::collections::HashMap::new(),
                 rewind_undo_snapshot: None,
+                task_events: Vec::new(),
             }
         };
         // 头字段覆盖（id/title/parent_session 以头为准，保证一致性）

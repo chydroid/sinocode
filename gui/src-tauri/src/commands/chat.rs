@@ -181,6 +181,11 @@ pub(crate) async fn send_message(
             rewind_undo_snapshot: existing_data
                 .as_ref()
                 .and_then(|d| d.rewind_undo_snapshot.clone()),
+            // 保留已有任务事件流，避免保存时把历史任务事件清空
+            task_events: existing_data
+                .as_ref()
+                .map(|d| d.task_events.clone())
+                .unwrap_or_default(),
             // v1.0.438：已有会话沿用原项目，新会话记录当前项目。
             // 注意：`or_else` 闭包里不能 `await`，故先在闭包外算好。
             project_root: existing_data
