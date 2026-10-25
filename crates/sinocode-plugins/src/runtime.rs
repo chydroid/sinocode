@@ -48,6 +48,32 @@ pub struct PluginRuntime {
     /// 等诊断入口展示——冲突只进日志的话，不翻日志的用户永远看不见
     /// 「自己的配置为什么没生效」。
     resolution_report: ResolutionReport,
+    /// WASM 扩展的装配状态（§7.8 M3：发现 → feature/信任门 → 注册）
+    wasm_extensions: Vec<WasmExtensionStatus>,
+}
+
+/// WASM 扩展在装配序列里的结局（诊断与 `plugin list` 展示用）
+#[derive(Debug, Clone, PartialEq)]
+pub struct WasmExtensionStatus {
+    /// 包名
+    pub package: String,
+    /// 发现作用域
+    pub scope: crate::wasm_manifest::WasmExtensionScope,
+    /// 装配结局
+    pub state: WasmExtensionState,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum WasmExtensionState {
+    /// 已注册进 HookManager（第三 hook 源）
+    Loaded,
+    /// 宿主未开 `extension-wasm` feature（默认构建）——清单合法，只是这个
+    /// 二进制不带 WASM 运行时
+    SkippedNoFeature,
+    /// 项目级扩展在未信任工作区被信任门拦下（与 hooks/扩展同语义）
+    SkippedUntrusted,
+    /// component 加载/编译失败（版本不匹配或非法字节，错误可读）
+    Failed(String),
 }
 
 /// Hook 执行结果（兼容旧接口）
@@ -124,6 +150,91 @@ pub struct SkillExecutionResult {
 }
 
 impl PluginRuntime {
+    /// 发现并装配 WASM 扩展（§7.8 M3）
+    ///
+    /// 发现层（`wasm_manifest`）纯文件解析；这里做两道门的裁决并注册：
+    /// 1. **信任门**：未信任工作区的项目级扩展跳过（与 hooks/扩展同一道门，
+    ///    §6 接线）——发现层故意返回全部（含项目级），裁决在这里做，未信任
+    ///    用户才能在诊断里看见「有个项目级扩展被拦了」；
+    /// 2. **feature 门**：宿主二进制未开 `extension-wasm`（默认）时清单合法
+    ///    但不加载——没开 feature 不该阻断启动，也不该静默吞掉。
+    ///
+    /// 版本协商在加载层：component 与宿主 WIT 契约不匹配时 `from_path` 给
+    /// 可读错误（M2），状态记 `Failed`。
+    fn assemble_wasm_extensions(
+        project_root: &std::path::Path,
+        trusted: bool,
+        hook_manager: &HookManager,
+    ) -> Vec<WasmExtensionStatus> {
+        use crate::wasm_manifest::{discover_wasm_extensions, WasmExtensionScope};
+
+        let user_plugins = dirs::home_dir().map(|h| h.join(".sinocode").join("plugins"));
+        let project_plugins = Some(project_root.join(".sinocode").join("plugins"));
+        let discovered = discover_wasm_extensions(
+            user_plugins.as_deref(),
+            project_plugins.as_deref(),
+            true, // 发现全部，信任门在此裁决（见方法注释）
+        );
+
+        let mut statuses = Vec::new();
+        for d in discovered {
+            let state = if d.scope == WasmExtensionScope::Project && !trusted {
+                warn!(
+                    "工作区未信任：项目级 WASM 扩展 '{}' 不加载（信任后可用）",
+                    d.package
+                );
+                WasmExtensionState::SkippedUntrusted
+            } else {
+                Self::load_one_wasm_extension(&d, hook_manager)
+            };
+            statuses.push(WasmExtensionStatus {
+                package: d.package,
+                scope: d.scope,
+                state,
+            });
+        }
+        statuses
+    }
+
+    /// 加载并注册单个 WASM 扩展（feature 门在此收口）
+    fn load_one_wasm_extension(
+        d: &crate::wasm_manifest::DiscoveredWasmExtension,
+        hook_manager: &HookManager,
+    ) -> WasmExtensionState {
+        #[cfg(feature = "extension-wasm")]
+        {
+            let Some(path) = d.wasm_path() else {
+                return WasmExtensionState::Failed("wasm 路径越界或非法".to_string());
+            };
+            match crate::sdk_wasm::WasmExtension::from_path(&d.package, &path) {
+                Ok(ext) => {
+                    hook_manager.register_extension(std::sync::Arc::new(ext));
+                    info!("WASM 扩展 '{}' 已注册（{}）", d.package, d.scope.label());
+                    WasmExtensionState::Loaded
+                }
+                Err(e) => {
+                    // 版本不匹配/非法字节在加载期给可读错误（宁可拒绝不可静默错解）
+                    warn!("WASM 扩展 '{}' 加载失败: {}", d.package, e);
+                    WasmExtensionState::Failed(format!("{e}"))
+                }
+            }
+        }
+        #[cfg(not(feature = "extension-wasm"))]
+        {
+            info!(
+                "插件包 '{}' 声明了 WASM 扩展，但当前二进制未启用 extension-wasm feature，未加载",
+                d.package
+            );
+            let _ = hook_manager;
+            WasmExtensionState::SkippedNoFeature
+        }
+    }
+
+    /// WASM 扩展的装配状态（诊断/`plugin list` 展示用）
+    pub fn wasm_extensions(&self) -> &[WasmExtensionStatus] {
+        &self.wasm_extensions
+    }
+
     /// 创建新的插件运行时
     ///
     /// `trusted` 为工作区信任状态：未信任时只加载全局 Skills/Hooks/插件，
@@ -171,6 +282,10 @@ impl PluginRuntime {
         } else {
             Vec::new()
         };
+
+        // WASM 扩展装配（§7.8 M3：发现 → 信任门/feature 门 → 注册第三 hook 源）
+        let wasm_extensions = Self::assemble_wasm_extensions(&project_root, trusted, &hook_manager);
+
         for line in report.lines(20) {
             warn!("扩展资源同名冲突: {}", line);
         }
@@ -194,6 +309,7 @@ impl PluginRuntime {
             hook_results: Arc::new(RwLock::new(HashMap::new())),
             extensions,
             resolution_report: report,
+            wasm_extensions,
         })
     }
 
@@ -207,6 +323,7 @@ impl PluginRuntime {
             hook_results: Arc::new(RwLock::new(HashMap::new())),
             extensions: Vec::new(),
             resolution_report: ResolutionReport::default(),
+            wasm_extensions: Vec::new(),
         }
     }
 
@@ -254,6 +371,14 @@ impl PluginRuntime {
         } else {
             Vec::new()
         };
+
+        // WASM 扩展随热重载重新装配（写入的是刚换上的新 hook_manager——
+        // 扩展注册进新管理器，旧管理器连同旧扩展一起被替换）
+        let new_manager = self.hook_manager.read().await;
+        self.wasm_extensions =
+            Self::assemble_wasm_extensions(&self.project_root, self.trusted, &new_manager);
+        drop(new_manager);
+
         self.resolution_report = report;
         for line in self.resolution_report.lines(20) {
             warn!("扩展资源同名冲突: {}", line);
@@ -1353,6 +1478,7 @@ mod tests {
             extensions: Vec::new(),
             trusted: true,
             resolution_report: ResolutionReport::default(),
+            wasm_extensions: Vec::new(),
         }
     }
 

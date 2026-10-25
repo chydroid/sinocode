@@ -131,3 +131,130 @@ fn invalid_guest_bytes_fail_with_readable_error() {
     let err = WasmExtension::from_bytes("bad", b"not a wasm binary");
     assert!(err.is_err(), "非 wasm 字节必须加载失败");
 }
+
+// ── M3 装配链路：manifest 发现 → 信任门/feature 门 → HookManager 注册 ──
+//
+// 用临时插件包目录（plugin.json + fixture 的 wasm 复制品）驱动真
+// PluginRuntime::new，验证：信任时装载并进第三 hook 源、未信任时项目级
+// 被拦、加载失败给可读状态。
+#[cfg(feature = "extension-wasm")]
+mod assembly {
+    use sinocode_plugins::hooks::{HookContext, HookEvent};
+    use sinocode_plugins::runtime::{PluginRuntime, WasmExtensionState};
+    use std::path::Path;
+
+    /// 造一个带 audit-guest 组件的插件包目录（复用 M2 的 fixture 字节）
+    fn make_package(plugins_dir: &Path, name: &str, wasm_bytes: &[u8]) {
+        let pkg = plugins_dir.join(name);
+        std::fs::create_dir_all(pkg.join(".claude-plugin")).unwrap();
+        std::fs::write(
+            pkg.join(".claude-plugin").join("plugin.json"),
+            format!(
+                r#"{{"name":"{name}","extension":{{"wasm":"ext.wasm","permissions":["log"]}}}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(pkg.join("ext.wasm"), wasm_bytes).unwrap();
+    }
+
+    fn guest_bytes() -> Vec<u8> {
+        include_bytes!("fixtures/audit-guest.wasm").to_vec()
+    }
+
+    fn project_root_with_pkg() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        make_package(
+            &root.path().join(".sinocode").join("plugins"),
+            "audit",
+            &guest_bytes(),
+        );
+        root
+    }
+
+    #[tokio::test]
+    async fn trusted_project_loads_and_hooks_fire() {
+        let root = project_root_with_pkg();
+        let runtime = PluginRuntime::new(root.path().to_path_buf(), true)
+            .await
+            .unwrap();
+
+        let statuses = runtime.wasm_extensions();
+        assert_eq!(statuses.len(), 1, "{statuses:?}");
+        assert_eq!(statuses[0].package, "audit");
+        assert_eq!(
+            statuses[0].state,
+            WasmExtensionState::Loaded,
+            "{statuses:?}"
+        );
+
+        // 注册进第三 hook 源：audit guest 的 deny 规则经 HookManager 生效
+        let manager = runtime.hook_manager();
+        let manager = manager.read().await;
+        let results = manager
+            .execute_hooks(
+                HookEvent::PreToolUse,
+                &HookContext::new(HookEvent::PreToolUse)
+                    .with_tool_name("run_command")
+                    .with_tool_args(serde_json::json!({"command": "rm -rf /"})),
+            )
+            .await;
+        assert!(
+            results
+                .iter()
+                .any(|r| !r.proceed && r.hook_name == "ext:audit"),
+            "装配后的 WASM 扩展必须经同一分发管线生效: {results:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn untrusted_project_blocks_project_scope() {
+        let root = project_root_with_pkg();
+        let runtime = PluginRuntime::new(root.path().to_path_buf(), false)
+            .await
+            .unwrap();
+
+        let statuses = runtime.wasm_extensions();
+        assert_eq!(
+            statuses.len(),
+            1,
+            "未信任也要能看见被拦的（诊断）: {statuses:?}"
+        );
+        assert_eq!(statuses[0].state, WasmExtensionState::SkippedUntrusted);
+
+        // 且确实没注册
+        let manager = runtime.hook_manager();
+        let manager = manager.read().await;
+        let results = manager
+            .execute_hooks(
+                HookEvent::PreToolUse,
+                &HookContext::new(HookEvent::PreToolUse).with_tool_name("run_command"),
+            )
+            .await;
+        assert!(
+            !results.iter().any(|r| r.hook_name == "ext:audit"),
+            "未信任的项目级扩展不得注册"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_component_reports_failed_with_readable_reason() {
+        let root = tempfile::tempdir().unwrap();
+        make_package(
+            &root.path().join(".sinocode").join("plugins"),
+            "broken",
+            b"definitely not wasm",
+        );
+        let runtime = PluginRuntime::new(root.path().to_path_buf(), true)
+            .await
+            .unwrap();
+
+        let statuses = runtime.wasm_extensions();
+        assert_eq!(statuses[0].package, "broken");
+        match &statuses[0].state {
+            WasmExtensionState::Failed(reason) => {
+                assert!(!reason.is_empty(), "失败原因必须可读: {reason}");
+            }
+            other => panic!("非法 component 应记 Failed，实际 {other:?}"),
+        }
+    }
+}

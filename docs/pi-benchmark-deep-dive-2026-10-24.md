@@ -428,7 +428,7 @@ SinoCode 的 `file_mutation_queue` 已接线（v1.0.419），且所有子代理�
 
 | 维度 | Pi | SinoCode | 结论 |
 |---|---|---|---|
-| 扩展 API | 进程内 typed API，40+ 生命周期事件，可注册工具/命令/快捷键/provider/MCP/UI | 声明式组件（skills/hooks/commands/subagents）+ 命令型 HostExtension，20 个 Hook 事件；进程内 SDK 设计稿见 §7.8（未实施） | ⚠️ 架构差距（前置四件已就位，待拍板 M1–M3） |
+| 扩展 API | 进程内 typed API，40+ 生命周期事件，可注册工具/命令/快捷键/provider/MCP/UI | 进程内 SDK 已落地（§7.8 M1–M3：Rust trait 一等扩展 + WASM 沙箱 feature + manifest 分发/信任门/装配，hook/tool 两注册面，20 事件 typed 对齐）；provider/UI 注册面未做（等对应功能落地再开） | ✅ 核心差距已收口（工具注册装配面等首个真实 guest） |
 | 加载优先级 | 显式 rank 0–5 + 冲突诊断 | ~~`.claude` 基础 + `.sinocode` 覆盖；merge 多为 `extend`，无去重/诊断~~ → **v1.0.505 已补 rank + 冲突诊断**（见 §7.3 实施状态） | ✅ 已借 |
 | 信任 | 两阶段 + project_trust 事件 | 有管理器但未接线 | ⚠️ P0（见 §6） |
 | 包管理 | npm/git/local，版本钉死、过滤器、锁 | GitHub 清单 + `git clone` 复制，无 ref/SHA/锁 | ⚠️ 可借 |
@@ -566,7 +566,7 @@ SinoCode 的服务端不弱：HTTP 24 路由、SSE 六类事件、`Last-Event-ID
 
 - **M1：Rust trait 内核（约 3–5 天，零新依赖）**——`Extension`/`ToolHandler` trait + `ExtensionRegistry` + `ToolRegistry` handler 槽 + `HookManager` 第三 hook 源 + 一个内置示例扩展（如会话内 recall 工具）+ 测试。验收：executor 注册 handler 后 `execute` 走 trait 路径；trait hook 的 deny 与子进程 hook 走同一条批处理判定；deny > 授权的优先级不变（§9.10 语义）。→ **已完成（本批，见下方实施状态）**
 - **M2：WASM runtime（约 1–2 周，feature flag）**——wasmtime 依赖 + WIT 0.1 定义（`sinocode:extension` package，版本化起步）+ guest SDK crate + fuel/epoch 限时 + host function 注入 + Rust 写的示例 guest（pre-tool-use 审计）。验收：guest trap 不带崩宿主；fuel 超限可控；未声明能力 trap；开/关 feature 两个构建都过全量门禁。→ **已完成（本批，见下方实施状态）**
-- **M3：分发与版本（约 1 周）**——plugin.json 扩展段 + 安装链路（复用 §7.4）+ `plugin list` 展示扩展能力与权限 + WIT 版本协商（宿主拒绝不兼容 package 版本并给可读错误）。
+- **M3：分发与版本（约 1 周）**——plugin.json 扩展段 + 安装链路（复用 §7.4）+ `plugin list` 展示扩展能力与权限 + WIT 版本协商（宿主拒绝不兼容 package 版本并给可读错误）。→ **已完成（本批，见下方实施状态）**
 
 **已知风险**：wasmtime 的体积与编译时间（feature flag + CI 组合构建缓解）；`ToolRegistry` handler 槽与既有 `RwLock` 注册路径的并发语义（同锁同风格，无新机制）；WIT 演进纪律（package 版本化 + 宿主兼容检查，宁可拒绝加载不可静默错解）；WASM 生态冷启动（没有 guest 生态时 feature 无人开——所以 M1 先行，Rust trait 承载第一波真实需求，M2 由需求牵引）。
 
@@ -589,6 +589,17 @@ SinoCode 的服务端不弱：HTTP 24 路由、SSE 六类事件、`Last-Event-ID
 - **测试（+7，`tests/wasm_extension.rs`，feature 下才编译）**：审计 deny / 良性放行 / **trap fail-closed 不带崩宿主** / **死循环被 epoch deadline 掐断（实测 5.26s ≈ 5s 限时）** / 非工具事件 Silent / **WASM 扩展结果经 `HookManager` 走同形折叠（`ext:` 前缀 + 同一批处理判定）** / 非法字节加载失败给可读错误。
 - **验证**：开 feature `cargo clippy -p sinocode-plugins --features extension-wasm --all-targets --no-deps -- -D warnings` 零告警；**关 feature 全量 `cargo test --workspace --lib --bins` 3,646 通过 / 0 失败**（wasmtime 不参与编译，核心二进制零增量）；棘轮 480 文件 / 10 预警无新增。
 - **已知边界**：①**每次 dispatch 重实例化**（毫秒级），高频 hook 场景的实例化开销未做池化（wasmtime 的 pooling allocator 可后续开）；②版本协商只有「实例化/链接期可读错误」，显式 metadata 读取列 M3；③`wasmtime`/`wasmtime-wasi` 依赖只在 feature 下编译，**CI 尚未覆盖 extension-wasm 组合**（设计稿的「CI 加 feature 组合构建」待 CI 门禁完善时补）；④WASM 工具注册面（guest 导出 execute）未做——hook 面已验证全部沙箱机制，工具面是机械复用，随 M3 装配一起做。
+
+**M3 实施状态（已完成，本批）**：
+
+- **分发清单**（`wasm_manifest.rs`，347 行，feature 无关的纯文件层）：plugin.json 的 `extension` 段（`{"wasm": 路径, "permissions": []}`）——`parse_extension_section`（`:120`，坏 JSON/缺段/类型不对一律 None + warn，不阻断插件加载）；`resolve_within`（`:102`）词法拒绝绝对路径与 `..` 越界（与 §7.4 `join_within` 同一安全语义，manifest 声明的文件可能不存在所以不做 canonicalize）；`HOST_CAPABILITIES`（`:52`，当前 `["log"]`）核对声明与宿主能力面——声明未知能力 warn 但不拒绝（宿主没提供的能力调用不到，多声明只是噪声；宿主能力面扩张时这里先亮出来）。`discover_wasm_extensions`（`:164`）扫用户级 + 项目级插件包目录。
+- **装配入口**（`runtime.rs`）：`assemble_wasm_extensions`（`:164`）+ `load_one_wasm_extension`（`:200`）——两道门的裁决：**信任门**（未信任工作区的项目级 WASM 扩展跳过，与 hooks/扩展同一道闸；发现层故意返回全部，裁决在装配层——未信任用户才能在诊断里看见「有个项目级扩展被拦了」）+ **feature 门**（默认构建不带 WASM 运行时：清单合法但 `SkippedNoFeature` + info，不阻断启动也不静默吞掉）。加载失败（版本不匹配/非法字节）记 `Failed` 携可读原因。`WasmExtensionStatus`（`:57`）四态全量暴露（`wasm_extensions()` `:234`），new/reload 一致接线（R13-F17 教训；reload 装配进刚换上的新 hook_manager，旧扩展随旧管理器一起替换）。feature 开时 `WasmExtension::from_path` 注册进 `HookManager` 第三源——**包目录名即扩展 id**。
+- **安装链路零新增**：`place()`（§7.4）整包复制天然带上 .wasm；§7.4 的记录/锁/回滚对含扩展的包照常生效——M3 没有为扩展另开安装路径。
+- **`plugin list` 展示**：两处 `• [插件包]` 行下补扩展能力行（`cli/commands.rs:513,552`，`扩展: audit.wasm · 能力: log（需启用 extension-wasm feature）`）——纯文件解析（与 §7.3 冲突展示同一先例），不依赖运行时与 feature。
+- **版本协商（与 M2 边界 ② 的收口）**：WIT interface 名内嵌版本（`sinocode:extension/hooks@0.1.0`），component 与宿主 bindgen 不匹配在实例化/链接期失败给可读错误、装配状态记 `Failed`——显式 metadata 读取经评估**不做**：interface 名即版本载体，再读一遍元数据没有额外信息量。
+- **测试（+8）**：manifest 层 5 项（段解析、坏段宽容 None、`..`/绝对路径拒绝与包内相对路径通过、信任门过滤与 name 键优先、展示行）；装配层 3 项（feature 下：信任时装载且**审计 deny 经 PluginRuntime 的 hook_manager 真实生效**、未信任时项目级 SkippedUntrusted 且未注册、非法 component 记 Failed 可读原因）。
+- **验证**：关 feature 全量 `cargo test --workspace --lib --bins` **3,651 通过 / 0 失败**；开 feature `tests/wasm_extension.rs` **10 项全绿**（M2 的 7 + M3 装配 3）；双态 clippy 零告警；棘轮 483 文件 / 10 预警无新增。guest crate 补 `.gitignore`（独立 target 目录不被根忽略——M2 收尾自查发现）。
+- **已知边界**：①宿主能力面只有 `log`（第一版刻意最小；fs/net 等能力待真实 guest 需求牵引，每加一个能力都是一次显式的安全评审）；②CI 的 feature 组合构建仍未覆盖（沿 M2 登记）；③WASM 工具注册面仍未做（沿 M2 登记——hook 面已验证全部沙箱机制，工具面等价机械复用，由第一个真实 guest 需求牵引）；④`Extension::tools()` 的 Rust trait 侧装配（`ext_<id>_` 前缀强制）仍无生产消费方——与 ③ 同属「装配面等需求」。
 
 ---
 
@@ -1058,7 +1069,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 
 - 会话 v2 阶段 B/C（树 + leaf + 迁移）
 - TUI 渲染内核统一 + 富内容 + 主题
-- 进程内扩展 SDK（Rust/WASM typed hook + tool）→ **设计稿已出**（§7.8，未实施）：两执行模型一 trait 面（Rust 一等 + WASM feature 沙箱）、只做 hook/tool 两个注册面、与现有三形态并列不替换、拒绝语义共用 §7.7 单一谓词；分 M1（trait 内核，零依赖）/ M2（wasmtime feature）/ M3（分发与版本）三段，**待拍板**（M2 的 wasmtime 体积代价是主要决策点）
+- 进程内扩展 SDK（Rust/WASM typed hook + tool）→ **已落地**（§7.8 M1–M3 全做）：M1 Rust trait 内核（Extension 20 事件 typed + ToolHandler 槽 + HookManager 第三源，拒绝语义共用 §7.7 单一谓词）；M2 WASM 沙箱（wasmtime 50 Component/WIT feature `extension-wasm` 默认关，epoch 限时 + trap fail-closed + WasiCtx 空配置）；M3 分发（plugin.json extension 段 + 信任门/feature 门装配 + `plugin list` 展示）。待需求牵引：WASM 工具注册面、Rust trait 工具装配（`ext_<id>_` 前缀）、宿主能力面扩张（当前仅 log）、CI feature 组合构建
 - 模型协议 compat 配置化
 - MCP OAuth（若确认有真实用户需求）
 
@@ -1165,7 +1176,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 | perf 自动降档不可达 | **已收口**（§10.7 尾注收口）：采样链删除（`update_profile`/`sample_system`/`PerfPolicy`/FFI），档位机制保留，误导注释修正 |
 | 运行时授权压过 deny | **已收紧**（§9.10）：deny 抬到授权短路之前（预检 + 执行期 + full 模式三处同步），`grant_can_unblock` 随之翻转 |
 | settings.json hooks 双执行 | **已修复**（§7.3 尾注收口）：`Hook::identity_key`（`hooks/mod.rs:229`）+ `register` 查重（`:659`）；同名扩展死数据**已修复**：`extensions.rs:348` 过 `resolve_sourced`；冲突报告**已可见**：`runtime.rs:269` + `plugin list`（`commands.rs:601`） |
-| 进程内扩展执行模型缺失 | **设计稿已出**（§7.8，未实施）：Rust trait（一等）+ WASM Component/feature（第三方沙箱），只做 typed hook/tool 两注册面，`ToolRegistry` 补 handler 槽为 executor 最小侵入点；三阶段 M1–M3 待拍板 |
+| 进程内扩展执行模型缺失 | **已落地**（§7.8 M1–M3）：Rust trait（一等）+ WASM Component/feature（第三方沙箱，epoch 限时 + trap fail-closed + WasiCtx 空配置），typed hook 20 事件对齐、`ToolRegistry` handler 槽；plugin.json extension 段 + 信任门/feature 门装配（`wasm_manifest.rs` + `runtime.rs:164`）；Pi 细节对照修正两点（tool 路径 fail-closed、executeTool 走管线列 M2+） |
 
 ### 13.6 模型
 

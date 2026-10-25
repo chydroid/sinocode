@@ -506,6 +506,12 @@ pub(crate) async fn handle_plugin_list(project_root: &std::path::Path) -> anyhow
                             }
                         };
                         println!("  • [插件包] {}{}", name, version);
+                        // WASM 扩展能力行（§7.8 M3）：纯文件解析，不加载不执行
+                        if let Some(d) =
+                            sinocode_plugins::wasm_manifest::parse_extension_section(&path)
+                        {
+                            println!("    {}（需启用 extension-wasm feature）", d.summary_line());
+                        }
                         print_origin(&user_lock, sinocode_plugins::RecordKind::Plugin, name);
                     }
                 }
@@ -540,6 +546,11 @@ pub(crate) async fn handle_plugin_list(project_root: &std::path::Path) -> anyhow
                         }
                     };
                     println!("  • [插件包] {}{}", name, version);
+                    // WASM 扩展能力行（§7.8 M3）：纯文件解析，不加载不执行
+                    if let Some(d) = sinocode_plugins::wasm_manifest::parse_extension_section(&path)
+                    {
+                        println!("    {}（需启用 extension-wasm feature）", d.summary_line());
+                    }
                     print_origin(&project_lock, sinocode_plugins::RecordKind::Plugin, name);
                 }
             }

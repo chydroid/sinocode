@@ -23,6 +23,7 @@ pub mod sdk;
 pub mod sdk_wasm;
 pub mod skills;
 pub mod subagents;
+pub mod wasm_manifest;
 
 pub use catalog::{
     install_builtin as install_builtin_plugin, list_meta as list_catalog_meta, normalize_mcp_base,
