@@ -161,6 +161,7 @@ impl ReplSession {
             custom_agents,
             plugin_runtime,
             session_id: None,
+            task_event_host: None,
             permission_rules,
             auto_approve: false,
             no_save: false,

@@ -111,6 +111,12 @@ pub(crate) struct ReplSession {
     /// 当前会话 ID（用于自动保存和恢复）
     pub(crate) session_id: Option<String>,
 
+    /// 任务图宿主装配器（A2 接线，规划 M5「对外暴露」）。
+    /// 持有 `SessionStore` + 本会话 `TaskGraphWatch`；装配后注入
+    /// `AgentLoop`（`install_task_event_sink`）。未装配 / `--no-save`
+    /// 时为 None：触发点静默跳过，行为与未启用任务图一致（零开销）。
+    pub(crate) task_event_host: Option<std::sync::Arc<sinocode_core::task::TaskEventHost>>,
+
     /// 权限规则共享句柄（与 ToolExecutor 共享，支持运行时热更新）
     pub(crate) permission_rules: Arc<StdRwLock<PermissionRules>>,
 

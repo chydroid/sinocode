@@ -202,6 +202,91 @@ impl ReplSession {
         (out, images, errors)
     }
 
+    /// A2 任务图接线（规划 M5「对外暴露」）：每轮 run 前把任务事件 sink
+    /// 安装到 `AgentLoop`。宿主侧装配（对应 Pi 在持有 Storage 的 Harness
+    /// 组装 `TaskGraphView`）：
+    /// - `--no-save` 模式：会话不落盘，直接跳过（零开销）；
+    /// - 引擎重建（/model、/style 等）：宿主保留，仅重新安装 sink，
+    ///   seq / 任务 ID 在同一会话内继续；
+    /// - 新会话（文件尚未创建）：先落空会话文件，任务事件才有落盘目标；
+    /// - 任一失败仅告警跳过，不影响 agent 主流程。
+    pub(crate) async fn attach_task_event_sink(&mut self, agent_loop: &mut AgentLoop) {
+        if self.no_save {
+            return;
+        }
+        if self.task_event_host.is_some() {
+            if let Some(host) = &self.task_event_host {
+                // 显式尺寸强制转换：Arc<TaskEventHost> → Arc<dyn TaskEventSink>
+                // （必须用方法调用 + 绑定，泛型 Arc::clone(host) 的推断方向不支持）
+                let sink: std::sync::Arc<dyn sinocode_core::task::TaskEventSink> = host.clone();
+                agent_loop.install_task_event_sink(sink);
+            }
+            return;
+        }
+        let Ok(store) = sinocode_core::session_store::SessionStore::default_path() else {
+            tracing::warn!("无法初始化会话存储，跳过任务图接线");
+            return;
+        };
+        let session_id = self
+            .session_id
+            .clone()
+            .unwrap_or_else(|| sinocode_core::generate_session_id(None));
+        self.session_id = Some(session_id.clone());
+
+        // 新会话：索引中不存在 → 创建空会话文件（与退出自动保存同一构造模式）
+        match store.list().await {
+            Ok(list) if !list.iter().any(|m| m.id == session_id) => {
+                let now = chrono::Utc::now();
+                let data = sinocode_core::session_store::SessionData {
+                    id: session_id.clone(),
+                    title: None,
+                    created_at: now,
+                    updated_at: now,
+                    status: sinocode_core::session::SessionStatus::Completed,
+                    config: sinocode_core::session::SessionConfig::default(),
+                    messages: Vec::new(),
+                    snapshots: Vec::new(),
+                    snapshot_index: 0,
+                    events: None,
+                    parent_session_id: None,
+                    agent_loop_state: None,
+                    model: None,
+                    interrupt_reason: None,
+                    context_snapshot: None,
+                    iteration_count: 0,
+                    tool_call_decisions: std::collections::HashMap::new(),
+                    rewind_undo_snapshot: None,
+                    task_events: Vec::new(),
+                    project_root: None,
+                };
+                if let Err(e) = store.save_data(&data).await {
+                    tracing::warn!("创建空会话文件失败，跳过任务图接线: {e}");
+                    return;
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("读取会话索引失败，跳过任务图接线: {e}");
+                return;
+            }
+        }
+
+        match sinocode_core::task::TaskEventHost::open(std::sync::Arc::new(store), &session_id)
+            .await
+        {
+            Ok(host) => {
+                // 宿主保留引用计数实例；sink 注入前显式强制转换为 dyn 对象
+                let host = std::sync::Arc::new(host);
+                let sink: std::sync::Arc<dyn sinocode_core::task::TaskEventSink> = host.clone();
+                agent_loop.install_task_event_sink(sink);
+                self.task_event_host = Some(host);
+            }
+            Err(e) => {
+                tracing::warn!("任务图装配失败（会话 {session_id}）: {e}");
+            }
+        }
+    }
+
     pub(crate) async fn process_user_message_inner(
         &mut self,
         user_message: &str,
@@ -218,6 +303,10 @@ impl ReplSession {
                     anyhow::bail!("AgentLoop 状态异常：is_some() 为 true 但 take() 返回 None");
                 }
             };
+
+            // A2 任务图接线：run 前安装任务事件 sink（--no-save 或装配
+            // 失败时静默 no-op，不影响主流程；引擎重建时重新安装）
+            self.attach_task_event_sink(&mut agent_loop).await;
 
             // 在取出 AgentLoop 前获取审批 channel（用于事件处理）
             let approval_tx = agent_loop.approval_sender();
