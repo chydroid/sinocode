@@ -44,6 +44,9 @@ rpassword = "7"
 # TUI 界面
 ratatui = "0.29"
 crossterm = "0.28"
+# 终端显示宽度（CJK 占 2 列）——与 ratatui 0.29 内部同版本，输入框光标列
+# 按显示宽度对齐而非字符数（§9.2 #6 宽度工程化）
+unicode-width = "0.2"
 
 # HTTP 客户端（用于自动更新检查）
 reqwest = { workspace = true }

@@ -6,6 +6,7 @@
 // 私有字段，子模块天然看得见，不必为此把字段改成 pub(crate) 而对全 crate 开放。
 
 use super::*;
+use unicode_width::UnicodeWidthStr;
 
 // =============================================================================
 // 渲染
@@ -473,11 +474,14 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) {
             vertical: 0,
             horizontal: 1,
         });
-        let char_index = app.input[..app.cursor_position].chars().count();
+        // 光标列按**显示宽度**算，不按字符数：CJK 占 2 列，按字符数会把
+        // 中文输入的光标画进已写下的字中间。多行输入（含 \n）的行号仍是
+        // 旧账（§9.6 已知边界），这里只把宽度口径修对。
+        let cursor_width = UnicodeWidthStr::width(&app.input[..app.cursor_position]);
         // 兜底防止终端宽度为 0 时除零 panic，并统一 row/col 使用同一除数
         let width = (input_area.width as usize).max(1);
-        let row = char_index / width;
-        let col = char_index % width;
+        let row = cursor_width / width;
+        let col = cursor_width % width;
 
         f.set_cursor_position((input_area.x + col as u16, input_area.y + row as u16));
     }

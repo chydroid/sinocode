@@ -1,0 +1,347 @@
+// =============================================================================
+// SinoCode TUI - 渲染快照测试（宽度 / CJK 折行）
+// =============================================================================
+// §9.2 #6 的第一块：用 ratatui 的 TestBackend 渲染**真实的 `ui()` 管线**
+// （不是对折行逻辑的复刻），从 buffer 取回每行实际画出的文本做断言。
+// §9.7/§9.8 两次踩到的「按键提示被固定条高裁掉」正是没有这类测试兜着
+// 的 bug——它们在可见宽度上出错，只有真正渲染到 buffer 才看得见。
+//
+// 断言两类不变量：
+// 1. 宽度：每行显示宽度（unicode-width 口径，CJK 占 2 列）不超过面板宽度
+//    ——溢出的字符根本不会进 buffer，越界只可能来自布局错误；
+// 2. 完整性：折行只许断开、不许丢字——buffer 全部行折叠去空白后，
+//    原文必须仍是其子串。
+
+use super::*;
+use ratatui::backend::TestBackend;
+use sinocode_models::error::{ModelError, ModelResult};
+use sinocode_models::provider::{ProviderConfig, ProviderType};
+use sinocode_models::types::{ChatResponse, ChatStreamChunk};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// 渲染快照测试专用的空 provider：不发起任何模型调用，只为满足 `App`
+/// 的构造签名（渲染不碰 provider）。
+struct NullProvider;
+
+static NULL_CFG: std::sync::OnceLock<ProviderConfig> = std::sync::OnceLock::new();
+
+#[async_trait::async_trait]
+impl ModelProvider for NullProvider {
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::OpenAI
+    }
+    fn config(&self) -> &ProviderConfig {
+        NULL_CFG.get_or_init(|| ProviderConfig::openai("render-test"))
+    }
+    async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
+        Err(ModelError::UnsupportedFeature(
+            "渲染快照测试不调模型".to_string(),
+        ))
+    }
+    async fn chat_stream(
+        &self,
+        _request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        Err(ModelError::UnsupportedFeature(
+            "渲染快照测试不调模型".to_string(),
+        ))
+    }
+}
+
+fn app() -> App {
+    let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(registry, Default::default()));
+    App::new(
+        Arc::new(NullProvider),
+        executor,
+        "fake-model".to_string(),
+        false,
+        200_000,
+    )
+}
+
+fn card(call_id: &str, msg_index: usize) -> ToolCallStatus {
+    ToolCallStatus {
+        call_id: call_id.to_string(),
+        msg_index,
+        name: "read_file".to_string(),
+        args_summary: r#"{"path":"a.txt"}"#.to_string(),
+        completed: false,
+        success: false,
+        result_summary: String::new(),
+        result_full: String::new(),
+        duration_ms: 0,
+    }
+}
+
+/// 四个放行档位全开的待批请求（`respond: None`——渲染不消费回执通道）
+fn pending_with_all_options() -> PendingApproval {
+    PendingApproval {
+        tool: "run_command".to_string(),
+        args: r#"{"command":"cargo test --workspace"}"#.to_string(),
+        reason: "命令需要确认".to_string(),
+        path_target: Some("D:\\proj\\受保护文件.txt".to_string()),
+        can_persist_allow: true,
+        can_grant: true,
+        respond: None,
+    }
+}
+
+/// 渲染到离屏 buffer，返回每行实际文本（去行尾填充空白）与终端光标位置
+fn render(app: &App, width: u16, height: u16) -> (Vec<String>, Option<(u16, u16)>) {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|f| render::ui(f, app)).unwrap();
+
+    let lines: Vec<String> = {
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                let row: String = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
+                row.trim_end().to_owned()
+            })
+            .collect()
+    };
+    let cursor = terminal.get_cursor_position().ok().map(|p| (p.x, p.y));
+    (lines, cursor)
+}
+
+/// 去掉行内全部空白。
+///
+/// TestBackend 的 buffer 里宽字符（CJK）占两个 cell：第一个是字符本身，
+/// 第二个是**续格空格**（物理上被宽字符盖住）。逐 cell 拼出的行文本因此
+/// 每个汉字后面都跟一个空格——凡是「内容匹配」类断言都先挤掉空白再做。
+fn squeezed(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// buffer 行的物理列数。
+///
+/// 拼接串的显示宽度会把每个宽字符多算 1 列（续格空格被当真空格），
+/// 减去宽字符个数才是它真正占用的终端列数。行尾续格若已被 trim 掉
+/// 会少算 1 列（偏松），但「不越界」这一方向的守护不受影响。
+fn physical_width(line: &str) -> usize {
+    let wide = line
+        .chars()
+        .filter(|c| UnicodeWidthChar::width(*c).unwrap_or(0) >= 2)
+        .count();
+    UnicodeWidthStr::width(line).saturating_sub(wide)
+}
+
+fn assert_fits(lines: &[String], max_width: usize, ctx: &str) {
+    for (i, line) in lines.iter().enumerate() {
+        let w = physical_width(line);
+        assert!(
+            w <= max_width,
+            "[{ctx}] 第 {i} 行占 {w} 物理列，超过 {max_width}: {line:?}"
+        );
+    }
+}
+
+// ── CJK 折行 ──
+
+#[test]
+fn cjk_message_wraps_without_losing_characters() {
+    let mut a = app();
+    let text = "汉".repeat(60); // 120 显示列，40 宽面板必须折成至少 3 行
+    a.messages.push(ChatMessage::user(text.clone()));
+
+    let (lines, _) = render(&a, 40, 20);
+    assert_fits(&lines, 40, "CJK 折行");
+    let flat = squeezed(&lines.join(""));
+    assert!(flat.contains(&text), "折行不得丢字: {flat}");
+
+    let cjk_rows = lines.iter().filter(|l| l.contains('汉')).count();
+    assert!(
+        cjk_rows >= 3,
+        "120 列内容在 40 宽面板应至少占 3 行，实际 {cjk_rows}（Wrap 未生效？）"
+    );
+}
+
+#[test]
+fn cjk_glyphs_occupy_two_columns() {
+    // 对照法：同样 10 个字符，CJK 版的物理占宽必须是 ASCII 版的约两倍。
+    // 允许 1 列行尾续格误差（行尾宽字符的续格 cell 被空白 trim 掉）。
+    let measure = |text: &str| {
+        let mut a = app();
+        a.messages.push(ChatMessage::user(text.to_string()));
+        let (lines, _) = render(&a, 40, 20);
+        let needle = squeezed(text);
+        let row = lines
+            .iter()
+            .find(|l| squeezed(l).contains(&needle))
+            .expect("消息行应可见");
+        physical_width(row)
+    };
+    let ascii = measure("0123456789");
+    let cjk = measure("一二三四五六七八九十");
+    assert!(
+        cjk >= ascii * 2 - 1,
+        "10 个汉字应占约 2×{ascii} 列，实际 {cjk}——宽度口径错成字符数了"
+    );
+    assert!(cjk <= ascii * 2, "上限仍应成立: {cjk}");
+}
+
+#[test]
+fn long_unbroken_line_wraps_without_losing_characters() {
+    let mut a = app();
+    let text = format!("https://example.com/{}", "a".repeat(160));
+    a.messages.push(ChatMessage::user(text.clone()));
+
+    let (lines, _) = render(&a, 40, 20);
+    assert_fits(&lines, 40, "超长无空格行");
+    assert!(
+        squeezed(&lines.join("")).contains(&text),
+        "长 URL 折行不得丢字符（无处断词只能按宽度硬折）"
+    );
+}
+
+// ── 审批条：固定条高下的可见性（§9.7/§9.8 两次踩坑的回归钉）──
+//
+// 键提示行全开（y/a/s/p/n）的物理宽度是 77 列（汉字按 2 列计；§9.8 登记
+// 的「约 54 字符」是字符数口径，终端宽度是物理列口径），加边框 2 列 =
+// 79 列。80 列是终端的事实标准下限，本组测试承诺 80 列完整可见；更窄时
+// 键行折行、第二行被固定条高裁掉是登记在案的已知边界（Esc 仍恒可用）。
+
+#[test]
+fn approval_bar_keeps_every_key_hint_visible_with_path_target() {
+    let mut a = app();
+    a.pending_approval = Some(pending_with_all_options());
+
+    let (lines, _) = render(&a, 80, 24);
+    let key_line = lines
+        .iter()
+        .find(|l| l.contains("[y] "))
+        .expect("按键提示行应可见");
+    let flat = squeezed(key_line);
+    assert!(
+        flat.contains("[a]") && flat.contains("[s]") && flat.contains("[p]"),
+        "四键必须同一行完整可见——被固定条高裁掉等于按键不存在: {key_line:?}"
+    );
+    assert!(
+        flat.contains("拒绝"),
+        "最后的拒绝键不得被折行挤出: {key_line:?}"
+    );
+    assert!(
+        lines.iter().any(|l| squeezed(l).contains("受保护文件")),
+        "可放行路径那一行必须可见（7 行高度多出的就是它）"
+    );
+}
+
+#[test]
+fn approval_bar_deny_only_still_fits_at_80_columns() {
+    let mut a = app();
+    let mut pending = pending_with_all_options();
+    // 安全门拦下的调用只剩拒绝档：can_grant/can_persist_allow/path 全关
+    pending.can_grant = false;
+    pending.can_persist_allow = false;
+    pending.path_target = None;
+    a.pending_approval = Some(pending);
+
+    // 原因行是所有行里最长的候选（clip 120 字符），80 列下也应完整
+    let (lines, _) = render(&a, 80, 24);
+    assert!(
+        lines.iter().any(|l| squeezed(l).contains("拒绝")),
+        "只剩拒绝档时提示必须完整可见: {lines:?}"
+    );
+}
+
+// ── 工具卡片 ──
+
+#[test]
+fn expanded_card_long_result_wraps_without_losing_characters() {
+    let mut a = app();
+    a.messages.push(ChatMessage::user("跑一下"));
+    a.messages.push(ChatMessage::assistant("执行完毕"));
+    let mut c = card("t1:0", 1);
+    c.completed = true;
+    c.success = true;
+    c.result_full = "结".repeat(50); // 100 显示列，超出 40 宽面板
+    a.tool_calls.push(c);
+    a.expanded_cards.insert("t1:0".to_string());
+
+    let (lines, _) = render(&a, 40, 20);
+    assert_fits(&lines, 40, "卡片展开长结果");
+    assert!(
+        squeezed(&lines.join("")).contains(&"结".repeat(50)),
+        "展开态的长结果折行不得丢字（RESULT_CLIP 是 2000 字符，50 字不该触发截断）"
+    );
+}
+
+#[test]
+fn ansi_escapes_in_tool_results_keep_text_visible() {
+    let mut a = app();
+    a.messages.push(ChatMessage::user("跑测试"));
+    a.messages.push(ChatMessage::assistant("结果如下"));
+    let mut c = card("t1:0", 1);
+    c.completed = true;
+    c.success = true;
+    // 命令输出常夹 ANSI 颜色码；当前渲染不解析也不剥离转义序列
+    //（富内容范围），但绝不能因此丢掉或炸掉正文——转义序列会原样进
+    // buffer（占物理列），正文必须仍可见
+    c.result_full = "\x1b[31m失败：2 个用例\x1b[0m".to_string();
+    a.tool_calls.push(c);
+    a.expanded_cards.insert("t1:0".to_string());
+
+    let (lines, _) = render(&a, 60, 20);
+    assert!(
+        lines.iter().any(|l| squeezed(l).contains("失败：2个用例")),
+        "转义序列夹着的正文必须可见: {lines:?}"
+    );
+}
+
+// ── 输入框光标：列号按显示宽度，不按字符数 ──
+
+#[test]
+fn input_cursor_column_counts_cjk_as_two_columns() {
+    let mut a = app();
+    a.input_mode = InputMode::Editing;
+
+    // 40x12 无审批条的布局里输入框内容行的 y 由 Layout 求解决定，这里只
+    // 钉 x：文本起点 x=1（边框内缩 1 列），光标列 = 起点 + 已输入文本的
+    // 显示宽度（不是字符数）。
+    a.input = "你好世界".to_string();
+    a.cursor_position = a.input.len();
+    let (_, cursor) = render(&a, 40, 12);
+    assert_eq!(
+        cursor.map(|(x, _)| x),
+        Some(9),
+        "4 个汉字占 8 列，光标应在 x=9（按字符数算是 5——中文输入光标会向左飘）"
+    );
+
+    a.input = "abcd".to_string();
+    a.cursor_position = 4;
+    let (_, cursor) = render(&a, 40, 12);
+    assert_eq!(
+        cursor.map(|(x, _)| x),
+        Some(5),
+        "ASCII 每字符 1 列，行为不变"
+    );
+
+    a.input = "ab你好".to_string();
+    a.cursor_position = a.input.len();
+    let (_, cursor) = render(&a, 40, 12);
+    assert_eq!(
+        cursor.map(|(x, _)| x),
+        Some(7),
+        "混合文本按显示宽度 2+4=6 列"
+    );
+}
+
+// ── 窄终端冒烟 ──
+
+#[test]
+fn narrow_terminal_renders_every_state_without_panicking() {
+    let mut a = app();
+    a.messages.push(ChatMessage::user("短消息"));
+    a.messages.push(ChatMessage::assistant("回复也很短"));
+    a.current_output = "正在生成的长输出，宽度超过面板。".repeat(3);
+    a.current_thinking = "思考内容".to_string();
+    a.pending_approval = Some(pending_with_all_options());
+    a.side_panel = SidePanel::Token; // 右侧面板固定 35 列 > 终端宽 20
+
+    // 主要断言是 draw 不 panic（布局求解在极端尺寸下最容易炸）；
+    // 宽度不变量顺手复核
+    let (lines, _) = render(&a, 20, 14);
+    assert_fits(&lines, 20, "窄终端");
+}

@@ -2769,3 +2769,8 @@ mod tests {
         assert_eq!(app.input_mode, InputMode::Normal);
     }
 }
+
+// 渲染快照测试（§9.2 #6 宽度/CJK 折行）：TestBackend 渲染真实 ui() 管线。
+// 声明放在文件末尾，避免平移报告已引用的行号锚点。
+#[cfg(test)]
+mod render_tests;
