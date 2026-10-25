@@ -15,6 +15,42 @@
 - 更新 Pi 差距报告 §7：旧函数保留尾部诊断语义，v2 已迁移搜索/列表/会话正文路径，web 正文改为专用字符截断；避免把三层不同责任的截断笼统描述为“第一层必然破坏结构”。
 - 验证：`truncate` 相关 17 个用例通过，`sinocode-tools` clippy 通过；`sinocode-cli` 用 `cargo check` 验证，未运行不存在的 `--lib` target。
 
+## [1.0.505] — 2026-10-25
+
+本版按 Pi 对标报告（docs/pi-benchmark-deep-dive-2026-10-24.md）完成 **P2 全部收口与 P3 首项（模型协议 compat 配置化）**，外加一处权限语义收紧（deny 成为绝对禁止）。全量门禁：`cargo test --workspace --lib --bins` 3,596 通过 / 0 失败、集成 30 套全过、clippy `-D warnings` 零告警、GUI vitest 374 通过 / tsc 零错误。
+
+### TUI（§9）
+
+- **审批条四键可用性全部由执行器回答（§9.10）**：`[y]`（本次）/`[a]`（本会话）此前无条件可按，但安全门（危险命令/沙箱外/受保护文件）拦下的调用按了照样失败；`allowed_commands` 启用时按 `[y]` 还会拿到第二个审批错误、按 `[s]` 写的 allow 规则也解不开命令白名单门。现在 `grant_can_unblock`（y/a 共用）与 `allow_rule_can_unblock`（补命令白名单门）先问执行器，按键按不了就吞掉，审批条只显示真管用的键；`approve_once` 批准时把确认过的命令原文临时写进会话放行集，守卫 drop 一并撤销。
+- **工具卡片化（§9.12）**：对话流内联卡片——折叠一行摘要（工具名 + 状态 + 耗时 + 参数首行），`o`/`O` 循环聚焦、`Enter`/`Space` 展开收起、`Esc` 取消聚焦；结果全文展开显示（2,000 字符截尾）。历史工具调用首次在对话流留痕（此前每轮清状态条，上轮调用无迹可寻）；同名工具并发调用按会话唯一键各归各卡。渲染层首批单测落在 `tui/render_card.rs`。
+- **渲染层拆分（§9.9）**：`tui.rs` 3,069 → 2,771 行，渲染层拆到 `tui/render.rs` + `tui/render_card.rs`，行为零变化。
+
+### 权限（§6/§9.10）
+
+- **deny 成为绝对禁止（语义收紧）**：此前运行时授权压过规则 deny——deny 配置的工具被批准一次（含「始终允许」/全权模式）就永久失效，且执行期 full 模式连 deny 都跳过。现在 deny 检查抬到授权短路之前，预检/执行期/全权模式三处同步：显式配置的禁止高于任何授权与信任声明。TUI 的 `[y]`/`[a]` 在 deny 场景不再亮。
+
+### 插件与扩展（§7）
+
+- **settings.json hooks 统一注册入口（§7.3）**：`Hook::identity_key`（event|matcher|name）成为判定「同一个 hook」的单一尺子，修复同名 hook 在 hooks.json 与 settings.json 之间、两份 settings.json 之间被注册两次并**双执行**（副作用也是两遍）。
+- **宿主扩展同名去重**：同名 id 的扩展按解析层 rank 去重（项目 `.sinocode` > `.claude`），被盖掉的来源进冲突报告；此前 `.claude` 的同名扩展是静默死数据。
+- **冲突报告可见**：`plugin list` 末尾输出「⚠ 同名资源冲突」段——不翻日志也能看见「配置为什么没生效」。
+- **Marketplace 依赖解析（§7.4）**：plugin.json 的 `dependencies` 从「有字段、零消费」到装主包时从同一市场递归补装（版本约束 `*`/`^`/`~`/`>=`/精确，循环截断、菱形只装一次、缺依赖不阻断主体）；CLI 与 GUI 市场安装全部接线。
+- **GUI 来源展示与回滚**：插件面板包条目显示安装来源行（git/market + 提交短号），有上一版提交时亮「回滚上一版」按钮（作用域自动探测）。
+- **Hook 事件对齐 + 死引擎删除（§7.7）**：补齐有真实触发点的生态事件 `PostCompact`/`PermissionRequest`/`PermissionDenied`（穷举测试扩到 20 变体）；删除第二套 core 死引擎 `hooks.rs`（934 行，零调用方），Hook 引擎与拒绝判定各只剩一处语义。
+
+### 模型层（§8.7）
+
+- **协议声明与厂商标识解耦**：`providers` 条目新增 `api = "openai"|"anthropic"`——自定义厂商名接 Anthropic/OpenAI 兼容端点（自建代理/私有部署）零代码，拼写错误早失败；缺省走历史映射，完全向后兼容。
+- **compat 请求级开关**：条目新增 `[providers.compat]`——`reasoning_effort = false` 不向不认该字段的聚合网关发送（避免误导性 400），`stream_options = true|false` 三态显式控制（压过 host 白名单/配置默认），自动探测降级仍生效。
+
+### 工程（§10.7/其他）
+
+- **性能档位采样链删除**：`update_profile`/`sample_system`/`PerfPolicy`/系统采样 FFI 全部移除（真实进程零调用点、无入口驱动，自动降档不可达）；`set_tier`/`current_tier` 档位机制保留，误导注释修正。将来需要时接一个采样定时器即可。
+- **task 图谱模块**：会话↔任务图谱（graph/ids/state/types，27 项单测），swarm/protocol 接线，为会话 v2 的任务视图铺路。
+- **web 截断语义收敛（§7）**：`web_fetch` 正文改专用字符预算截断（UTF-8 边界安全、截断标记计入 max_length）；`truncate_output_smart` 文档口径修正。
+- **子代理进度测试 flaky 修复（§10.7）**：根因是进程全局档位被兄弟测试改写导致批次被合法拆批；TierGuard + 不依赖分批的断言。
+- CI 修正：push/PR 监听 `master`（此前监听不存在的 `main`）；发布预检：无测试通过不得发布、不再默认删历史 release。
+
 ## [1.0.504] — 2026-10-23
 
 ### 改进：按 Pi 双限语义迁移 `search_files` 输出截断（§7）
