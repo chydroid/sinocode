@@ -1162,3 +1162,172 @@ async fn test_legacy_session_without_task_events() {
     assert_eq!(outcome.last_seq, None);
     assert_eq!(outcome.graph.tasks().count(), 0, "老会话任务图应为空");
 }
+
+/// M5 端到端：创建任务 → 中途「kill」→ 重启恢复 → 图与磁盘一致。
+///
+/// 模拟方式：把「运行中未收尾」的事件流落盘后丢弃所有内存态（等价于进程被杀），
+/// 再走 `SessionStore::load` + `task_graph()` 回放 + `plan_restart` 推导，
+/// 然后把恢复事件追加落盘并重新加载，验证两次回放结果一致。
+#[tokio::test]
+async fn test_restart_recovery_matches_disk() {
+    use crate::task::restart::{plan_restart, RestartPolicy};
+    use crate::task::{
+        ConversationId, OutcomeStatus, TaskEvent, TaskEventLine, TaskId, TaskOwnership, TaskRecord,
+        TaskState,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+
+    // 1) 「创建」：父任务标记 abandon_on_restart，带一个存活子任务
+    let parent_id = TaskId::new("p-1").unwrap();
+    let child_id = TaskId::new("c-1").unwrap();
+    let parent_conv = ConversationId::new("parent").unwrap();
+    let child_conv = ConversationId::new("child").unwrap();
+
+    let parent_record = TaskRecord {
+        id: parent_id.clone(),
+        kind: "implement".to_string(),
+        ownership: TaskOwnership::Conversation {
+            conversation: parent_conv.clone(),
+        },
+        conversation_id: parent_conv.clone(),
+        conversations: vec![parent_conv],
+        background: false,
+        abandon_on_restart: true,
+        abort_requested: false,
+        abort_reason: None,
+        restarts: 0,
+        checkpoint: serde_json::json!({"step": 2}),
+        state: TaskState::Pending {
+            phase: "init".to_string(),
+        },
+    };
+    let child_record = TaskRecord {
+        id: child_id.clone(),
+        kind: "implement".to_string(),
+        ownership: TaskOwnership::Task {
+            parent: parent_id.clone(),
+        },
+        conversation_id: child_conv.clone(),
+        conversations: vec![child_conv],
+        background: false,
+        abandon_on_restart: false,
+        abort_requested: false,
+        abort_reason: None,
+        restarts: 0,
+        checkpoint: serde_json::Value::Null,
+        state: TaskState::Pending {
+            phase: "init".to_string(),
+        },
+    };
+
+    let events = vec![
+        TaskEventLine::new(
+            0,
+            1_700_000_000_000,
+            parent_id.clone(),
+            TaskEvent::Created {
+                record: Box::new(parent_record),
+            },
+        ),
+        TaskEventLine::new(
+            1,
+            1_700_000_000_001,
+            parent_id.clone(),
+            TaskEvent::StateChanged {
+                state: TaskState::Running {
+                    phase: "coding".to_string(),
+                },
+                phase: Some("coding".to_string()),
+            },
+        ),
+        TaskEventLine::new(
+            2,
+            1_700_000_000_002,
+            child_id.clone(),
+            TaskEvent::Created {
+                record: Box::new(child_record),
+            },
+        ),
+        TaskEventLine::new(
+            3,
+            1_700_000_000_003,
+            child_id.clone(),
+            TaskEvent::StateChanged {
+                state: TaskState::Running {
+                    phase: "coding".to_string(),
+                },
+                phase: Some("coding".to_string()),
+            },
+        ),
+    ];
+
+    let mut data = session_data_with_task_events(events.clone());
+    data.id = "m5-restart".to_string();
+    store.save_data(&data).await.unwrap();
+    // 此处丢弃 data，等价于进程被 kill：内存图与视图全丢，只剩磁盘事件流
+    drop(data);
+
+    // 2) 「重启」：从磁盘回放重建图
+    let loaded = store.load("m5-restart").await.unwrap();
+    let replayed = loaded.task_graph();
+    assert_eq!(replayed.skipped, 0, "崩溃前的事件流必须可完整回放");
+    assert_eq!(replayed.graph.tasks().count(), 2);
+    assert_eq!(replayed.last_seq, Some(3));
+
+    // 3) 按策略推导恢复计划：父任务离开 abandon_on_restart → 级联中止
+    let next_seq = replayed.last_seq.map(|s| s + 1).unwrap_or(0);
+    let plan = plan_restart(
+        &replayed.graph,
+        next_seq,
+        1_700_000_000_100,
+        &RestartPolicy::default(),
+    );
+    assert_eq!(
+        plan.abandoned,
+        vec![parent_id.clone(), child_id.clone()],
+        "abandon_on_restart 必须级联到子任务"
+    );
+    assert!(plan.resumed.is_empty());
+    assert!(!plan.events.is_empty());
+
+    // seq 必须紧接磁盘最大 seq，否则重启后的事件会被回放判为乱序而丢弃
+    assert_eq!(plan.events[0].seq, 4);
+
+    // 4) 恢复事件原子落盘（模拟逐条追加后保存），再次加载
+    let mut after_events = events.clone();
+    after_events.extend(plan.events.iter().cloned());
+    let mut data = loaded;
+    data.task_events = after_events.clone();
+    store.save_data(&data).await.unwrap();
+
+    let reloaded = store.load("m5-restart").await.unwrap();
+    let after = reloaded.task_graph();
+    assert_eq!(after.skipped, 0, "恢复事件必须全部可回放");
+    assert_eq!(
+        after.graph,
+        crate::task::TaskGraph::replay(after_events.iter()).graph,
+        "重启后图必须严格等于磁盘事件流回放（图与磁盘一致）"
+    );
+
+    // 5) 语义校验：父任务仍有存活子任务 → Completing(aborted)；子任务 Terminal(aborted)
+    let parent = after.graph.get(&parent_id).unwrap();
+    assert!(
+        matches!(
+            parent.state,
+            TaskState::Completing {
+                outcome_status: OutcomeStatus::Aborted
+            }
+        ),
+        "父任务应处于 Completing(aborted)，实际 {:?}",
+        parent.state
+    );
+    let child = after.graph.get(&child_id).unwrap();
+    assert!(matches!(child.state, TaskState::Terminal(_)));
+    assert_eq!(
+        child.state.outcome().map(|o| o.status),
+        Some(OutcomeStatus::Aborted)
+    );
+    assert!(child.abort_requested, "级联中止必须留下中止标记");
+}

@@ -1,7 +1,8 @@
 # Task Graph 会话—任务映射：专项规划
 
-> 状态：**规划中（未实施）**
+> 状态：**部分实施（M0–M2 完成、M3 完成、M4/M5 核心逻辑完成但未接线；对外不宣称可用）**
 > 立项日期：2026-10-25
+> 最近更新：2026-10-25（M3 图投影/watch、M4 调度与阻塞原因、M5 重启恢复计划）
 > 对应差距项：`docs/pi-gap-analysis-2026-10.md` §9-7（P4，此前标记「立项挂起」）
 > Pi 参考实现：`D:\develop\pi\packages\durable\src\harness\task-graph.ts`、`scheduler.ts`、`../types.ts`
 
@@ -295,6 +296,13 @@ pub struct TaskEventLine {
 - 投影等价性测试：随机生成事件序列，增量投影结果 == 全量回放结果（属性测试，≥1000 次）；
 - 观察者全部离开后视图卸载，无内存泄漏（用引用计数断言）。
 
+> **实施状态（2026-10-25）**：第 1、2 条与两条验收标准**已完成** ——
+> `task/view.rs`（`TaskGraphWatch`：回放构建 + `advance` 增量推进，与 `replay` 同 seq 判据；
+> `get` / `tasks_in_conversation` / `children_of` 只读查询；`Arc` 引用计数卸载），
+> `task/tests_projection.rs` 含 ≥1000 次随机等价性测试与卸载断言。
+> 第 3 条「订阅接口（增量流）」**未实现**：当前无 TUI/GUI/CLI 消费方，按 §4.1 不提前造抽象，
+> 待 M5 接线时随消费方一起落地。
+
 ### M4 — 调度与阻塞原因（2 天）
 
 **做什么**
@@ -305,6 +313,16 @@ pub struct TaskEventLine {
 **验收**
 - 睡眠任务被中止标记唤醒时**不等待**，立即响应；
 - 阻塞原因变化不写 `task_event`（仅触发订阅回调），验证不产生无谓持久化。
+
+> **实施状态（2026-10-25）**：三条「做什么」与第一条验收**已完成** ——
+> `task/sched.rs`（`Scheduler<C: Clock>`：`is_runnable` 判定委托 `TaskState`；
+> `MissingTask` / `RestartLimit` 推导；`Clock` trait + `SystemClock` / `ManualClock`，
+> 本模块内零 `SystemTime::now()` 调用；`should_wake` / `sleep_remaining_ms` 对被中止标记的
+> 睡眠任务立即返回，不等待）。
+> 第二条验收以 `blocked_reason_changes_do_not_write_task_events` 覆盖：调度器无写入通道。
+> **`TaskTooOld` / `MigrationFailed` 仅有原因码、无触发路径**（本项不做迁移逻辑），
+> 与规划原文一致，不算缺口。
+> 订阅回调联动（阻塞原因变化触发订阅）**未实现**，随 M3 订阅接口一起，尚无消费方。
 
 ### M5 — 重启恢复与对外暴露（2 天）
 
@@ -318,6 +336,17 @@ pub struct TaskEventLine {
 - 端到端：创建任务 → 中途 kill → 重启 → 图状态与磁盘一致，未完成任务按策略恢复或中止；
 - `cargo test` 全绿 + clippy `-D warnings` 清零；
 - 报告与 CHANGELOG 无事实滞后。
+
+> **实施状态（2026-10-25）**：第 1、2 条**已完成**（库层）——
+> `task/restart.rs`：`plan_restart()` 是纯函数，只读图、只**产出**待追加事件（不直接改图、不落盘），
+> 保障「图 = 事件流投影」在重启路径上同样成立；`abandon_on_restart` 级联到全部后代、
+> 已中止任务不重复写 `AbortRequested`、`restarts > limit` 只阻塞不擅自中止。
+> 第一条验收由 `test_restart_recovery_matches_disk`（session_store 层，落盘→丢弃内存→
+> 重新加载→推导→再落盘→再回放）覆盖。
+> 第 3 条**主循环接线未做**：接入点已定位（`agent/run_loop.rs:755` 的 `BuildingPrompt` 分支，
+> 即 `prepare_next_turn()` 所在的既有轮次边界），但该函数依赖 `SessionStore` 追加写入与
+> 图视图持有者，属跨 crate 的接线改造；按「不得宣称可用」的约束，本轮**不做**半成品接线。
+> 因此第 2、3 条验收（全量 clippy 清零、对外暴露）**未达成**，本能力仍不可对外宣称可用。
 
 **总工期估算**：约 9.5 人日（不含评审与返工）。
 

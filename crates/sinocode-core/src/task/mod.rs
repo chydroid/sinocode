@@ -19,11 +19,16 @@
 
 pub mod graph;
 pub mod ids;
+pub mod restart;
+pub mod sched;
 pub mod state;
 pub mod types;
+pub mod view;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_projection;
 
 pub use graph::{GraphError, ReplayOutcome, TaskGraph};
 pub use ids::{ConversationId, TaskId, ROOT_CONVERSATION_ID};
@@ -32,3 +37,4 @@ pub use types::{
     BlockedReason, OutcomeStatus, TaskEvent, TaskEventLine, TaskOutcome, TaskOwnership, TaskRecord,
     TASK_EVENT_TYP,
 };
+pub use view::{TaskGraphSnapshot, TaskGraphWatch};

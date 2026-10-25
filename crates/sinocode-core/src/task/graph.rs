@@ -67,6 +67,8 @@ pub struct ReplayOutcome {
     pub skipped: usize,
     /// 已被接受的最后一条 seq
     pub last_seq: Option<u64>,
+    /// 下一条可接受的最小 seq（与内部判序逻辑同义，供增量推进续接）
+    pub expected_seq: u64,
 }
 
 /// 任务图投影。
@@ -350,6 +352,7 @@ impl TaskGraph {
                 Err(_) => outcome.skipped += 1,
             }
         }
+        outcome.expected_seq = expected_seq;
         outcome
     }
 }
