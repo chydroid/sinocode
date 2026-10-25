@@ -428,7 +428,7 @@ SinoCode 的 `file_mutation_queue` 已接线（v1.0.419），且所有子代理�
 
 | 维度 | Pi | SinoCode | 结论 |
 |---|---|---|---|
-| 扩展 API | 进程内 typed API，40+ 生命周期事件，可注册工具/命令/快捷键/provider/MCP/UI | 声明式组件（skills/hooks/commands/subagents）+ 命令型 HostExtension，17 个 Hook 事件 | ⚠️ 架构差距 |
+| 扩展 API | 进程内 typed API，40+ 生命周期事件，可注册工具/命令/快捷键/provider/MCP/UI | 声明式组件（skills/hooks/commands/subagents）+ 命令型 HostExtension，20 个 Hook 事件；进程内 SDK 设计稿见 §7.8（未实施） | ⚠️ 架构差距（前置四件已就位，待拍板 M1–M3） |
 | 加载优先级 | 显式 rank 0–5 + 冲突诊断 | ~~`.claude` 基础 + `.sinocode` 覆盖；merge 多为 `extend`，无去重/诊断~~ → **v1.0.505 已补 rank + 冲突诊断**（见 §7.3 实施状态） | ✅ 已借 |
 | 信任 | 两阶段 + project_trust 事件 | 有管理器但未接线 | ⚠️ P0（见 §6） |
 | 包管理 | npm/git/local，版本钉死、过滤器、锁 | GitHub 清单 + `git clone` 复制，无 ref/SHA/锁 | ⚠️ 可借 |
@@ -534,6 +534,29 @@ SinoCode 的服务端不弱：HTTP 24 路由、SSE 六类事件、`Last-Event-ID
 2. **第二套 core 死引擎已删除**（用户确认）：`crates/sinocode-core/src/hooks.rs`（934 行，下一段有完整核实记录）与 `lib.rs` 的 `pub mod hooks` / `pub use hooks::{...}` 一并移除——全仓库零外部调用方，删除后 `cargo check` 即证明无可达引用。活代码里的 Hook 引擎只剩 `sinocode_plugins::hooks` 一套，「拒绝」只剩解析层一处语义。
 
 **收口时新发现（已按用户确认删除，见上条尾注收口 2）**：`crates/sinocode-core/src/hooks.rs` 曾是第二套完整的 Hook 引擎（934 行，自带 `HookEvent`/`HookManager`/`HookDefinition`/`HookContext`，拒绝语义是另一套规则——`blocked = exit_code != 0`，`hooks.rs:160`，与解析层的 stdout/JSON 判定互不相干），在 `lib.rs:204-207` 全量再导出，但**全仓库没有任何外部调用方**：`create_builtin_hooks`、`global_hook_manager` 只被该文件自己的 `mod tests`（`:834`）与 `lib.rs` 的再导出提及，agent / cli / server / gui 实际用的都是 `sinocode_plugins::hooks`（`agent/mod.rs:60`、`agent/hooks_sandbox.rs:182`、`server/handlers/chat.rs:161`、`cli/src/slash/handlers.rs:374`、`gui/src-tauri/src/commands/changes.rs:186`）。它自 v1.0.492（`f6764787`）起就是死机制，与 §6.2 的 `workspace_trust.rs` 同性质；登记一轮后经用户确认，v1.0.505 第二批已整文件删除。上面五处收口完成后，**活代码里的拒绝判定只剩解析层一处**；若将来有人接回这套 core 引擎，「拒绝」会重新变成两套语义，因此**在把它接回任何工具入参路径之前，应先废弃它**（本轮的 `updatedInput` 接线只落在活代码 `sinocode_plugins::hooks` 上，没有触碰这套死引擎）。
+
+### 7.8 设计稿：进程内扩展 SDK（Rust trait + WASM typed hook/tool，未实施）
+
+> 本节是**设计**，不是实施记录。落地前需用户拍板分阶段范围（尤其 M2 的 wasmtime 体积代价）。写设计的时机由 §12.5 的前置条件决定：「先把事件契约、信任、优先级、包可复现性做好」——这四件在 v1.0.505 已全部就位（§7.7 事件 20 变体 + 结构化 decision、§6 信任接线、§7.3 rank/冲突、§7.4 记录/锁/回滚），执行模型本身成了剩下的那件事。
+
+**要解的差距（§7.2 的判定）**：SinoCode 扩展只有两个执行形态——声明式 `HostExtension`（`extensions.rs:87`，命令式 Custom 工具 = `{{param}}` 模板替换后 spawn 子进程，`impl_mcp_undo.rs:422`）与子进程 Hook（stdio JSON）。扩展无法在进程内注册可编程行为；`ToolRegistry`（`registry/mod.rs:39`）是**纯数据注册表**（`Tool` 结构体，没有执行体槽位）——所有 builtin 工具的执行都硬编码在 executor 的 match 分支里，没有 Rust trait 面。Pi 的差距不在事件数量（20 个已对齐生态）而在「扩展是进程内对象」。
+
+**设计的核心决策与理由**：
+
+1. **两个执行模型、一个 trait 面，刻意不对齐 Pi 的 API 宽度**。Pi 的 40+ 事件 + `registerProvider/registerMcpServer/registerVirtualModel/ExtensionUIContext`（30 个 UI 方法）整体照抄 ROI 低：provider 注册涉及模型层安全面，UI 注册在 TUI/GUI 双前端下没有共同抽象。第一版 SDK 只做 **typed hook（映射现有 20 个 `HookEvent`）+ typed tool（注册进 `ToolRegistry`）**——这两件事在现有架构上各有唯一正确的挂靠点，其余注册面等对应功能落地时再开。
+2. **Rust trait 层 = 一等扩展（编译期）**：`trait Extension { id(); register(&ExtensionRegistry) }`，hook 用**分事件方法 + default no-op impl**（typed 的意义就在类型安全；default impl 让 trait 加方法不 breaking）。tool 侧 `#[async_trait] trait ToolHandler`，复用现有 `Tool` 结构（`custom_command: None`），`ToolRegistry` 增加 handler 槽（`RwLock<HashMap<String, Arc<dyn ToolHandler>>>`），`execute_inner` 在 Custom 分支**之前**查槽——executor 的最小侵入点，builtin 路径零改动。故障模型如实写明：进程内 Rust 与 builtin 同信任级（本来就是同进程代码），hook 调用点包一层 `catch_unwind` 转 `HookOutcome::Error`（hook 挂在每轮请求路径上，不该 panic 传染），工具路径不包（panic=bug 应当炸出来）。
+3. **WASM 层 = 第三方扩展（运行时沙箱）**：wasmtime **Component model + WIT**，不手写 ABI——typed 是本设计的核心词，WIT 生成 guest 宿主两端的类型绑定，也是 Rust 官方生态方向（wasi 0.2）。**wasmtime 进 cargo feature（`extension-wasm`）默认关**：wasmtime 编译产物约 20MB 级增量，核心二进制不该为没人用的能力买单；CI 加一个 feature 组合构建防 feature 腐烂。沙箱语义：默认零能力（不开 WASI fs/net），宿主能力经显式 host function 注入（第一版仅 `log`），WASM manifest 声明 `permissions`，未声明的能力调用直接 trap；**fuel/epoch 限时**对齐现有子进程 hook 的超时语义，防死循环；guest trap 一律转 `ToolExecutionResult::failure` / `HookOutcome::Error`，不传染宿主。
+4. **与现有三形态的关系是「并列新增」，不是替换**：settings.json 子进程 hook（生态兼容层，Claude/Pi 脚本直接跑）保留；声明式 `HostExtension`（零代码入口）保留；SDK 是代码形态的第三入口。三者在 `HookManager` 里并列（hook 来源三型），判定优先级复用解析层 rank（§7.3），拒绝语义共用同一对函数（§7.7 收口的 `results_should_proceed`/`results_denial_reason`）——**SDK 不能创造第二种「拒绝」语义**，这是 §7.7 五处收口的直接推论。工具命名空间强制前缀（`ext_<id>_<tool>`），与 MCP 的 `mcp__server__tool` 惯例同构，权限面板可按前缀归组展示。
+5. **信任接线复用已有两道门**：Rust trait 无运行时信任问题（构建期选定）；WASM 走 plugin install（§7.4 的记录/锁/回滚已就位）→ plugin.json 增加 `extension: { wasm, permissions }` 段 → 加载过 workspace trust 门禁（项目级 WASM 在未信任工作区不加载，与 hooks/扩展同一闸）。
+6. **工具上下文的最小化**：`ToolHandler` 拿到的 `&ToolContext` 不暴露 executor 全量能力（否则扩展工具可以递归调任意 builtin，绕过审批链）；第一版给**只读上下文**（working_dir、配置快照）+ 显式声明的 `spawn` 能力（走宿主同一审批/沙箱门禁），把「扩展工具调用别的工具」设计成显式申请而不是默认拥有。
+
+**分阶段落地（拍板点）**：
+
+- **M1：Rust trait 内核（约 3–5 天，零新依赖）**——`Extension`/`ToolHandler` trait + `ExtensionRegistry` + `ToolRegistry` handler 槽 + `HookManager` 第三 hook 源 + 一个内置示例扩展（如会话内 recall 工具）+ 测试。验收：executor 注册 handler 后 `execute` 走 trait 路径；trait hook 的 deny 与子进程 hook 走同一条批处理判定；deny > 授权的优先级不变（§9.10 语义）。
+- **M2：WASM runtime（约 1–2 周，feature flag）**——wasmtime 依赖 + WIT 0.1 定义（`sinocode:extension` package，版本化起步）+ guest SDK crate + fuel/epoch 限时 + host function 注入 + Rust 写的示例 guest（pre-tool-use 审计）。验收：guest trap 不带崩宿主；fuel 超限可控；未声明能力 trap；开/关 feature 两个构建都过全量门禁。
+- **M3：分发与版本（约 1 周）**——plugin.json 扩展段 + 安装链路（复用 §7.4）+ `plugin list` 展示扩展能力与权限 + WIT 版本协商（宿主拒绝不兼容 package 版本并给可读错误）。
+
+**已知风险**：wasmtime 的体积与编译时间（feature flag + CI 组合构建缓解）；`ToolRegistry` handler 槽与既有 `RwLock` 注册路径的并发语义（同锁同风格，无新机制）；WIT 演进纪律（package 版本化 + 宿主兼容检查，宁可拒绝加载不可静默错解）；WASM 生态冷启动（没有 guest 生态时 feature 无人开——所以 M1 先行，Rust trait 承载第一波真实需求，M2 由需求牵引）。
 
 ---
 
@@ -1003,7 +1026,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 
 - 会话 v2 阶段 B/C（树 + leaf + 迁移）
 - TUI 渲染内核统一 + 富内容 + 主题
-- 进程内扩展 SDK（Rust/WASM typed hook + tool）
+- 进程内扩展 SDK（Rust/WASM typed hook + tool）→ **设计稿已出**（§7.8，未实施）：两执行模型一 trait 面（Rust 一等 + WASM feature 沙箱）、只做 hook/tool 两个注册面、与现有三形态并列不替换、拒绝语义共用 §7.7 单一谓词；分 M1（trait 内核，零依赖）/ M2（wasmtime feature）/ M3（分发与版本）三段，**待拍板**（M2 的 wasmtime 体积代价是主要决策点）
 - 模型协议 compat 配置化
 - MCP OAuth（若确认有真实用户需求）
 
@@ -1110,6 +1133,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 | perf 自动降档不可达 | **已收口**（§10.7 尾注收口）：采样链删除（`update_profile`/`sample_system`/`PerfPolicy`/FFI），档位机制保留，误导注释修正 |
 | 运行时授权压过 deny | **已收紧**（§9.10）：deny 抬到授权短路之前（预检 + 执行期 + full 模式三处同步），`grant_can_unblock` 随之翻转 |
 | settings.json hooks 双执行 | **已修复**（§7.3 尾注收口）：`Hook::identity_key`（`hooks/mod.rs:229`）+ `register` 查重（`:659`）；同名扩展死数据**已修复**：`extensions.rs:348` 过 `resolve_sourced`；冲突报告**已可见**：`runtime.rs:269` + `plugin list`（`commands.rs:601`） |
+| 进程内扩展执行模型缺失 | **设计稿已出**（§7.8，未实施）：Rust trait（一等）+ WASM Component/feature（第三方沙箱），只做 typed hook/tool 两注册面，`ToolRegistry` 补 handler 槽为 executor 最小侵入点；三阶段 M1–M3 待拍板 |
 
 ### 13.6 模型
 
