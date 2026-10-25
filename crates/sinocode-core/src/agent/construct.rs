@@ -181,6 +181,8 @@ impl AgentLoop {
             event_rx: Some(event_rx),
             messages: Vec::new(),
             messages_mirror: None,
+            task_event_sink: None,
+            current_task_id: None,
             initial_images: Vec::new(),
             tools,
             last_inference_content: None,
@@ -493,6 +495,24 @@ impl AgentLoop {
         let handle = Arc::new(tokio::sync::RwLock::new(self.messages.clone()));
         self.messages_mirror = Some(handle.clone());
         handle
+    }
+
+    /// 安装任务事件 sink（规划 M5「对外暴露」，对照 Pi `TaskGraphView` 组装）。
+    ///
+    /// 宿主（CLI/GUI）经 `task::TaskEventHost::open(store, session_id)` 构建
+    /// 后注入；Agent 在任务创建/正常收尾/失败收尾三处事件边界触发
+    /// （`run_loop.rs`）。未注入时触发点静默跳过，行为与未启用任务图一致。
+    ///
+    /// 重复安装会整体替换（新 run 对应新会话任务；宿主侧的旧 watch 随
+    /// `TaskEventHost` 析构卸载，等价 Pi `subscribeClose` 统一 `end`）。
+    pub fn install_task_event_sink(&mut self, sink: Arc<dyn crate::task::TaskEventSink>) {
+        self.task_event_sink = Some(sink);
+    }
+
+    /// 当前注入的任务事件 sink（宿主读取用于装配/诊断；典型宿主实现
+    /// 保留自己持有的 `TaskEventHost` 实例，经其 `watch()` 消费只读快照）。
+    pub fn task_event_sink(&self) -> Option<&Arc<dyn crate::task::TaskEventSink>> {
+        self.task_event_sink.as_ref()
     }
 
     /// 同步一次历史镜像。

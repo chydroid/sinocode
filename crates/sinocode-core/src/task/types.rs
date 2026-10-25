@@ -186,3 +186,35 @@ pub fn waiting_state(phase: impl Into<String>, on: Vec<TaskId>, policy: JoinPoli
         policy,
     }
 }
+
+/// 便捷构造：「会话主任务」的 `Created` 记录（A1 接线用，规划 M5）。
+///
+/// 一次 `AgentLoop::run()` 对应一个主任务（kind=`agent-run`）：
+/// - 归属 root 对话。root 是保留值、永不被拥有（规划 §4.2 不变式 2），
+///   故 `conversations` 列表**必须为空**（否则会触发「同一对话最多被
+///   一个任务拥有」的归属校验失败）；
+/// - 初始状态 `Running`（创建即在执行中，无 `Pending` 阶段——该任务
+///   在事件边界被观察到时已开始）；
+/// - 重启恢复语义由宿主决定（A1 默认 `abandon_on_restart=false`：
+///   重启后主任务保留现状，不做级联放弃）。
+pub fn new_agent_run_record(task_id: &str) -> Option<TaskRecord> {
+    use super::ids::ConversationId;
+    Some(TaskRecord {
+        id: super::ids::TaskId::new(task_id)?,
+        kind: "agent-run".to_string(),
+        ownership: TaskOwnership::Conversation {
+            conversation: ConversationId::root(),
+        },
+        conversation_id: ConversationId::root(),
+        conversations: Vec::new(),
+        background: false,
+        abandon_on_restart: false,
+        abort_requested: false,
+        abort_reason: None,
+        restarts: 0,
+        checkpoint: serde_json::Value::Null,
+        state: super::state::TaskState::Running {
+            phase: "in-progress".to_string(),
+        },
+    })
+}

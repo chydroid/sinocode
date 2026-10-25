@@ -2941,6 +2941,18 @@ pub struct AgentLoop {
     /// 而不是回退到「本轮开始前」的旧历史。未安装时为 None，零开销。
     messages_mirror: Option<Arc<tokio::sync::RwLock<Vec<ChatMessage>>>>,
 
+    /// 任务事件 sink（可选，规划 M5「对外暴露」）。
+    ///
+    /// 宿主经 `install_task_event_sink()` 注入 `Arc<dyn TaskEventSink>`
+    /// （典型实现 `task::TaskEventHost`：落盘 `SessionStore` + 推进本地
+    /// `TaskGraphWatch`）。未注入时为 None：触发点静默跳过，行为与
+    /// 未启用任务图完全一致（零开销）。
+    task_event_sink: Option<Arc<dyn crate::task::TaskEventSink>>,
+
+    /// 当前 run 的主任务 ID（由 sink 同步分配；收尾/失败事件指向它）。
+    /// 每次 run 开始时重新分配，未注入 sink 时为 None。
+    current_task_id: Option<String>,
+
     /// 本轮用户消息附带的多模态图片 ((media_type, base64_data), ...)
     ///
     /// GUI 发送带图片的消息时，图片经 send_message 组装为多模态 user 消息后，

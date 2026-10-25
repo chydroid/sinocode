@@ -21,6 +21,7 @@ pub mod graph;
 pub mod ids;
 pub mod restart;
 pub mod sched;
+pub mod sink;
 pub mod state;
 pub mod types;
 pub mod view;
@@ -32,6 +33,7 @@ mod tests_projection;
 
 pub use graph::{GraphError, ReplayOutcome, TaskGraph};
 pub use ids::{ConversationId, TaskId, ROOT_CONVERSATION_ID};
+pub use sink::{TaskEventHost, TaskEventSink};
 pub use state::{JoinPolicy, TaskState};
 pub use types::{
     BlockedReason, OutcomeStatus, TaskEvent, TaskEventLine, TaskOutcome, TaskOwnership, TaskRecord,

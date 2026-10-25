@@ -391,6 +391,23 @@ impl AgentLoop {
         // 确保压缩后的摘要始终围绕真实任务展开（而非 few-shot/SINOCODE.md 等注入内容）。
         self.context.set_task_goal(self.task_goal.clone());
 
+        // A1 任务图接线（规划 M5「对外暴露」，对照 Pi TaskGraphView）：
+        // 任务创建事件边界。宿主注入 sink 后，每次 run 分配一个主任务并
+        // 发 Created（初始 Running，归属 root 对话）；未注入时静默跳过。
+        if let Some(sink) = &self.task_event_sink {
+            if let Some(task_id) = sink.allocate_task_id() {
+                self.current_task_id = Some(task_id.clone());
+                if let Some(record) = crate::task::types::new_agent_run_record(&task_id) {
+                    let _ = sink.emit_event(
+                        &task_id,
+                        &crate::task::TaskEvent::Created {
+                            record: Box::new(record),
+                        },
+                    );
+                }
+            }
+        }
+
         // ── 步骤 1：接收用户消息，进入 BuildingPrompt ──
         self.handle_event(AgentEvent::UserMessage(user_message.clone()))
             .await?;
@@ -1466,6 +1483,19 @@ impl AgentLoop {
                     self.auto_capture_if_enabled(&final_text, self.turn_had_tool_call)
                         .await;
 
+                    // A1 任务图接线：正常收尾事件边界。主任务 outcome →
+                    // Terminal(completed)；未注入 sink / 本 run 未分配任务时跳过。
+                    if let (Some(sink), Some(task_id)) =
+                        (&self.task_event_sink, self.current_task_id.clone())
+                    {
+                        let _ = sink.emit_event(
+                            &task_id,
+                            &crate::task::TaskEvent::Outcome {
+                                outcome: crate::task::TaskOutcome::completed(),
+                            },
+                        );
+                    }
+
                     let output = AgentOutput::Text(final_text);
 
                     // 发送会话统计（在 Done 之前）
@@ -1563,6 +1593,20 @@ impl AgentLoop {
                     }
                     // 发送任务失败通知
                     Self::notify_task_failed(&self, &err_msg, elapsed_ms).await;
+
+                    // A1 任务图接线：失败收尾事件边界。主任务 outcome →
+                    // Terminal(failed)；未注入 sink / 本 run 未分配任务时跳过。
+                    if let (Some(sink), Some(task_id)) =
+                        (&self.task_event_sink, self.current_task_id.clone())
+                    {
+                        let _ = sink.emit_event(
+                            &task_id,
+                            &crate::task::TaskEvent::Outcome {
+                                outcome: crate::task::TaskOutcome::failed(err_msg.clone()),
+                            },
+                        );
+                    }
+
                     // v1.0.447：错误退出同样要收口，否则占位永远停在「后台执行中」
                     self.settle_all_async_tools("任务出错退出，不再等待后台任务")
                         .await;
