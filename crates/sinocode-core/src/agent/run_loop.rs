@@ -1585,6 +1585,17 @@ impl AgentLoop {
                     // 等待审批状态：阻塞等待外部审批信号
                     // 同时处理风险等级审批、执行器权限拒绝、doom_loop 三种场景
 
+                    // PermissionRequest hook：进入审批等待即触发（生态对齐
+                    // Claude Code 的 PermissionRequest；Observer，不阻断审批本身）。
+                    // 工具名取本批第一个待审调用，审计/通知类脚本最常用它。
+                    self.notify_lifecycle_hook(
+                        HookEvent::PermissionRequest,
+                        self.pending_tool_calls
+                            .first()
+                            .map(|tc| tc.function.name.as_str()),
+                    )
+                    .await;
+
                     // ── doom_loop 专用处理分支 ──
                     // 对标 MiMo-Code permission.ask({permission: "doom_loop"})
                     if self.pending_doom_loop {
@@ -1658,6 +1669,12 @@ impl AgentLoop {
                             }
                             Some(ApprovalDecision::Rejected { reason }) => {
                                 info!("用户拒绝 doom_loop: {}，注入策略调整提示", reason);
+                                // PermissionDenied hook（生态对齐；Observer）
+                                self.notify_lifecycle_hook(
+                                    HookEvent::PermissionDenied,
+                                    self.pending_tool_calls.first().map(|tc| tc.function.name.as_str()),
+                                )
+                                .await;
                                 // 为 pending_tool_calls 添加 tool_result 反馈
                                 // （避免孤儿 tool_calls 导致 API 400 错误）
                                 for tc in &self.pending_tool_calls {
@@ -1918,6 +1935,15 @@ impl AgentLoop {
                                 }
                                 Some(ApprovalDecision::Rejected { reason }) => {
                                     info!("用户拒绝操作: {}", reason);
+                                    // PermissionDenied hook（生态对齐；Observer）。
+                                    // 先于 pending_tool_calls 清空触发，取得到工具名。
+                                    self.notify_lifecycle_hook(
+                                        HookEvent::PermissionDenied,
+                                        self.pending_tool_calls
+                                            .first()
+                                            .map(|tc| tc.function.name.as_str()),
+                                    )
+                                    .await;
                                     // 将被拒绝的工具调用标记为拒绝，但继续循环
                                     // 让模型收到拒绝反馈后调整策略，而非直接终止
                                     self.pending_rejected_ids = self

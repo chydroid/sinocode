@@ -74,6 +74,19 @@ impl ToolExecutor {
             return PermissionDecision::Allow;
         }
 
+        // deny 高于一切授权（含全权模式）：与 `permission_rejection` 的判定顺序
+        // 同一条收紧——显式配置的禁止不允许被批准绕过（此前 runtime_overrides
+        // 命中或 full 模式直接 Allow，deny 工具被批准一次后永久失效）。
+        if self
+            .permission_rules
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .check(tool_name, args)
+            == PermissionDecision::Deny
+        {
+            return PermissionDecision::Deny;
+        }
+
         let is_user_approved = self
             .context
             .runtime_overrides

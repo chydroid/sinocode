@@ -89,12 +89,20 @@ pub enum HookEvent {
     // === 上下文生命周期 ===
     /// 上下文压缩前
     PreCompact,
+    /// 上下文压缩成功后（生态对齐：Claude Code 的 PostCompact）
+    PostCompact,
 
     // === 检查点生命周期 ===
     /// 检查点创建前
     PreCheckpoint,
     /// 检查点回滚后
     PostRewind,
+
+    // === 审批生命周期 ===
+    /// 弹出权限审批等待用户回答时（生态对齐：Claude Code 的 PermissionRequest）
+    PermissionRequest,
+    /// 用户拒绝审批时（生态对齐：Claude Code 的 PermissionDenied）
+    PermissionDenied,
 }
 
 /// Hook 类型
@@ -311,6 +319,9 @@ impl HookEvent {
             | HookEvent::SubagentStop
             | HookEvent::TaskCompleted
             | HookEvent::PostRewind
+            | HookEvent::PostCompact
+            | HookEvent::PermissionRequest
+            | HookEvent::PermissionDenied
             | HookEvent::FinishTurn => HookMode::Observer,
         }
     }
@@ -552,8 +563,11 @@ impl HookManager {
             ("SubagentStop", HookEvent::SubagentStop),
             ("TaskCompleted", HookEvent::TaskCompleted),
             ("PreCompact", HookEvent::PreCompact),
+            ("PostCompact", HookEvent::PostCompact),
             ("PreCheckpoint", HookEvent::PreCheckpoint),
             ("PostRewind", HookEvent::PostRewind),
+            ("PermissionRequest", HookEvent::PermissionRequest),
+            ("PermissionDenied", HookEvent::PermissionDenied),
         ];
         NAMES
             .iter()

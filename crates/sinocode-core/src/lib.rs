@@ -44,7 +44,6 @@ pub mod event_bus;
 pub mod file_activity;
 pub mod file_manifest;
 pub mod gateway;
-pub mod hooks;
 // （tool/file-mutation-queue + harness/prompt-templates）新增模块
 pub mod goal_evaluator;
 pub mod harden_permissions;
@@ -201,10 +200,6 @@ pub use goal_evaluator::{
     CompilationStatus, CriterionEvaluation, EvaluationEvidence, GoalCondition,
     GoalEvaluationResult, GoalEvaluator, GoalType, JudgeCriterionEval, JudgeResponse,
     TestResultSummary,
-};
-pub use hooks::{
-    create_builtin_hooks, global_hook_manager, HookCondition, HookContext, HookDefinition,
-    HookEvent, HookManager, HookResult, HookStats,
 };
 pub use import_core::{
     ExportConfig, ExportFormat, ImportConfig, ImportResult, ImportSource, Importer,

@@ -528,9 +528,12 @@ SinoCode 的服务端不弱：HTTP 24 路由、SSE 六类事件、`Last-Event-ID
 
 **顺带发现的存量缺陷（本轮已按确认删除）**：`agent/tests/part2.rs` 的 `pnt_json_cmd`（HEAD 即存在、全仓库零调用，也就是上面那条 clippy 存量告警）Windows 分支正是那种不可行的写法——`cmd /C` 的引号转义决定它**从未可能**吐出合法 JSON。将来谁拿它写 PrepareNextTurn 的 JSON 钩子测试，会得到「放行但没有改写」的假通过。已删除，需要时改用上面的临时文件方案；删后 `cargo clippy --workspace --all-targets` **零告警**（此前一直是这一条存量噪音）。
 
-**尚未做**：事件名与 Pi 的全量对齐（只补了解析缺失与一个别名，17 个事件语义仍按本项目命名）。
+**尾注收口（v1.0.505 第二批，已完成）**：上面两条「尚未做」全部落地——
 
-**收口时新发现（未处理，按 §6.2 同一类问题登记）**：`crates/sinocode-core/src/hooks.rs` 是第二套完整的 Hook 引擎（934 行，自带 `HookEvent`/`HookManager`/`HookDefinition`/`HookContext`，拒绝语义是另一套规则——`blocked = exit_code != 0`，`hooks.rs:160`，与解析层的 stdout/JSON 判定互不相干），在 `lib.rs:204-207` 全量再导出，但**全仓库没有任何外部调用方**：`create_builtin_hooks`、`global_hook_manager` 只被该文件自己的 `mod tests`（`:834`）与 `lib.rs` 的再导出提及，agent / cli / server / gui 实际用的都是 `sinocode_plugins::hooks`（`agent/mod.rs:60`、`agent/hooks_sandbox.rs:182`、`server/handlers/chat.rs:161`、`cli/src/slash/handlers.rs:374`、`gui/src-tauri/src/commands/changes.rs:186`）。它自 v1.0.492（`f6764787`）起就是死机制，与 §6.2 的 `workspace_trust.rs` 同性质；本轮只登记不删除——公开 API 的移除需要单独确认。上面五处收口完成后，**活代码里的拒绝判定只剩解析层一处**；若将来有人接回这套 core 引擎，「拒绝」会重新变成两套语义，因此**在把它接回任何工具入参路径之前，应先废弃它**（本轮的 `updatedInput` 接线只落在活代码 `sinocode_plugins::hooks` 上，没有触碰这套死引擎）。
+1. **事件名对齐（补齐有真实触发点的生态事件）**：对照 Claude Code 官方 hooks 事件全集（Pi 兼容该生态；来源 [code.claude.com/docs/en/hooks](https://code.claude.com/docs/en/hooks)），SinoCode 此前已覆盖 13 个官方名（含 `SessionEnd` 别名）。本轮补 3 个**在 SinoCode 有真实触发点**的事件并接线：`PostCompact`（`step_compact_with` 成功路径触发，与开头的 `PreCompact` 对称）、`PermissionRequest`（`run_loop.rs` 进入 WaitingApproval 即触发，携带首个待审工具名）、`PermissionDenied`（用户显式拒绝的两处分支：doom_loop 与常规审批；channel 关闭的自动拒绝不算「用户拒绝」不触发）。枚举与 `parse_event_name` 表同步，穷举测试 `every_hook_event_round_trips_through_parse_event_name` 自动扩到 20 个变体。**刻意不凑数**：官方 30+ 事件里其余的（`TaskCreated`、`PostModelSwitch`、`Elicitation` 等）在 SinoCode 没有统一生命周期触发点——把名字塞进解析表只会制造「配了没反应」的假象，留给对应功能落地时一起接。
+2. **第二套 core 死引擎已删除**（用户确认）：`crates/sinocode-core/src/hooks.rs`（934 行，下一段有完整核实记录）与 `lib.rs` 的 `pub mod hooks` / `pub use hooks::{...}` 一并移除——全仓库零外部调用方，删除后 `cargo check` 即证明无可达引用。活代码里的 Hook 引擎只剩 `sinocode_plugins::hooks` 一套，「拒绝」只剩解析层一处语义。
+
+**收口时新发现（已按用户确认删除，见上条尾注收口 2）**：`crates/sinocode-core/src/hooks.rs` 曾是第二套完整的 Hook 引擎（934 行，自带 `HookEvent`/`HookManager`/`HookDefinition`/`HookContext`，拒绝语义是另一套规则——`blocked = exit_code != 0`，`hooks.rs:160`，与解析层的 stdout/JSON 判定互不相干），在 `lib.rs:204-207` 全量再导出，但**全仓库没有任何外部调用方**：`create_builtin_hooks`、`global_hook_manager` 只被该文件自己的 `mod tests`（`:834`）与 `lib.rs` 的再导出提及，agent / cli / server / gui 实际用的都是 `sinocode_plugins::hooks`（`agent/mod.rs:60`、`agent/hooks_sandbox.rs:182`、`server/handlers/chat.rs:161`、`cli/src/slash/handlers.rs:374`、`gui/src-tauri/src/commands/changes.rs:186`）。它自 v1.0.492（`f6764787`）起就是死机制，与 §6.2 的 `workspace_trust.rs` 同性质；登记一轮后经用户确认，v1.0.505 第二批已整文件删除。上面五处收口完成后，**活代码里的拒绝判定只剩解析层一处**；若将来有人接回这套 core 引擎，「拒绝」会重新变成两套语义，因此**在把它接回任何工具入参路径之前，应先废弃它**（本轮的 `updatedInput` 接线只落在活代码 `sinocode_plugins::hooks` 上，没有触碰这套死引擎）。
 
 ---
 
@@ -764,13 +767,13 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 - `approve_once` 增加 `command` 参数、`ApprovalGrant` 扩展命令级临时放行（`approval.rs:27,202`）：批准时把用户确认过的那条命令**原文**（与执行期 `is_command_allowed` 看到的是同一字符串，不 trim）写进 `session_allowed_commands`，drop 时一并撤销；沿用 `added` 语义，命令本就已在会话放行集里时不动它。TUI 的 `TuiApproval::Once` 分支带上 `session_command(tool_name, &args)`（`tui.rs:1363`）。
 - TUI 侧：`AppEvent::ApprovalRequired`/`PendingApproval` 增 `can_grant`（`tui.rs:122,162`），`handle_approval_key` 门控 `y`/`a`（`tui.rs:558-559`），审批条只渲染可用的键（`tui/render.rs:416`）——被安全门拦下的调用只剩 `[n]`/`Esc` 拒绝，不再出现按了不生效的按钮。
 
-**判定顺序的既有语义（本轮发现，值得单独立项）**：运行时授权**压过规则 deny**。`permission_rejection` 的 deny 检查在授权短路之后，执行期 `permission_decision` 同样是「`runtime_overrides` 命中 → Allow」先于规则判定——deny 配置的工具一旦被批准过一次（core 的 `ApprovedAll` 同理），后续调用不再被 deny 拦。这是**既有**语义，不是本轮引入；`grant_can_unblock` 如实跟随（deny 场景返回 true，因为按下去真的会执行）。若认为 deny 应当是绝对禁止，需要把 deny 检查抬到授权短路之前——那是语义变更，影响 core 与所有前端，不混在本项里做。
+**判定顺序的既有语义（本轮发现；已于 v1.0.505 第二批收紧）**：运行时授权原本**压过规则 deny**——`permission_rejection` 的 deny 检查在授权短路之后，执行期 `permission_decision` 更是「`runtime_overrides` 命中或 full 模式 → Allow」先于一切规则判定，deny 配置的工具被批准过一次（core 的 `ApprovedAll` 同理）就永久失效。经用户拍板，deny 检查已抬到授权短路**之前**（预检与执行期两处同步，full 模式同样不例外——显式配置的禁止高于信任声明）；`grant_can_unblock` 在 deny 场景随之返回 false（[y]/[a] 不亮），`once_grant_reaches_where_the_short_circuit_reaches` 的断言翻转并新增「批准后/全权模式下仍 Deny」两条契约。
 
 **验证**：tools `+4`（`executor/tests/part3.rs:2821` 谓词四场景：ask 可解/deny 跟随执行期语义/危险命令与沙箱外与受保护文件不可解；`:2869` 白名单外命令 `[s]` 不可用而 `[y]` 可用；`:2897` once 守卫连带写入并撤销命令级放行；`:2930` preexisting 命令授权不被 drop 波及）；cli `tui::tests` `+1`（`:1887` `can_grant=false` 时 `y`/`a` 被吞、`Esc` 拒绝恒可用）。全量门：`cargo test --workspace --lib --bins` **3,567 通过 / 0 失败**（§9.9 以来 +5）；`cargo clippy --workspace --all-targets` **零告警**；`cargo fmt --all --check` 通过；棘轮 464 文件 / 10 预警**无新增**（`tui.rs` 2,400 → 2,471）。
 
 **已知边界**：
 1. **「本次允许」的承诺范围是「这个工具 + 这条命令」**：`approve_once` 附带的是那一条命令的临时放行；模型接下来改跑别的命令仍会再问（`[a]` 同样一条命令一条）。与 core 的命令级语义一致，不算假承诺，但审批条文案没有把命令级范围说出来——留给带命令展示的宽授权对话框（§9.8 边界 2 同款）。
-2. **deny 优先级**见上：运行时授权压过 deny 是执行器既有语义，本轮只在测试里把它钉成**显式**契约（`once_grant_reaches_where_the_short_circuit_reaches` 的第二条断言），未改行为。
+2. **deny 优先级**见上：登记一轮后已收紧（deny 高于一切授权，含 full 模式），预检/执行期/可用性谓词三处同步翻转。
 3. **`command_arg_of` 与 `permission_rejection` 的命令工具清单是两处字面量**（run_command/bash/shell），靠注释互相锚定；再引入第四个命令工具时必须同步。
 4. **没有真机审批回归**：四键的可用性由单元测试钉住，终端里的实际按键投递仍未测（同 §9.6–§9.8）。
 
@@ -888,6 +891,8 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 
 ### 10.7 实施状态：进程全局性能档位导致的测试 flaky（已完成，待 v1.0.505 发布）
 
+**尾注收口（v1.0.505 第二批，已完成）**：本节顺带发现的「自动降档不可达」已按建议口径处理——**删除采样链而不是接定时器**。`perf.rs` 从 671 行收敛到 150 行：`update_profile`/`sample_system`/`PerfPolicy`（含 `recommend_tier`/防抖动）/`SystemProfile`/负载与内存采样（含 Windows FFI `GlobalMemoryStatusEx`）全部移除——它们在真实进程里零调用点，没有任何入口驱动；`set_tier`/`current_tier`/`PerformanceTier`（消费方：GUI 刷新率、子代理并发、日志量）原样保留，全局档位简化为 `OnceLock<Mutex<PerformanceTier>>`。`impl_execute.rs`「档位由定时器（perf::update_profile）驱动变化」的误导注释改为如实描述（档位是显式设置的进程全局；每批重算保留是因为成本极低且免缓存失效问题）。理由（写在 `perf.rs` 文件头）：SinoCode 的并发瓶颈场景已有显式档位入口，自动降档会引入「用户/测试设置的档位被进程悄悄改掉」的不可预期性；将来若需要，档位机制仍在，接一个采样定时器即可。perf 模块测试同步收敛（tier 四方法 + 全局往返），删掉采样/策略的 9 个测试。
+
 拆完 TUI 渲染层后跑全量门禁，`crates/sinocode-core/src/subagent/tests/part2.rs` 的 `test_parallel_batch_does_not_double_report_progress` 偶发失败：断言收到 `total == 1`（期望 2）。**单跑 3 次全过**，`subagent::` 组 10 次压测复现 1 次——典型的状态串味，不是竞态。
 
 - **根因**：性能档位是进程全局的——`perf::GLOBAL_POLICY`（`crates/sinocode-core/src/perf.rs:208`，`OnceLock<Mutex<PerfPolicy>>`），`current_tier()`（:215）与 `set_tier()`（:235）读写的是同一份。`cargo test` 默认多线程共享同一测试进程，而兄弟测试 `test_perf_tier_shrinks_concurrency_at_batch_start`（`subagent/tests/part2.rs:518`）会把档位依次设成 Reduced、**Critical**，只在函数**末尾**恢复 Full。只要它在恢复前返回 `Err`/panic（或断言中途失败），Critical 就留给同进程的其他测试。此时 `refresh_concurrency_from_perf_tier()`（`subagent/impl_core.rs:206`，**每批开头都读**，见 `impl_execute.rs:326`）把并发压到 1，`execute_parallel_inner` 于是走 v1.0.434 的自动分批，把这个 2 任务批次合法地拆成 1+1 两批——进度事件的 `total` 变成**批内口径 1**。产品行为是对的，错的是断言把「一个批次」当成了不变量。
@@ -935,15 +940,15 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 - `safe_compaction_cutoff` 双实现合并（**已完成，待 v1.0.505 发布**，见 §4.6 实施状态）
 - 扩展资源解析层（优先级 + 冲突诊断）（**已完成，待 v1.0.505 发布**，见 §7.3 实施状态及尾注收口：extensions 与 settings.json hooks 已接线——统一注册入口去重 + 扩展按 id 过解析层 + `plugin list` 展示冲突）
 - Marketplace 可复现安装（ref/SHA/回滚）（**已完成，待 v1.0.505 发布**，见 §7.4 实施状态及尾注收口：依赖解析递归补装 + GUI 来源展示与回滚入口已接线；npm 源仍后置）
-- Hook 结构化协议（**已完成，含 `PreToolUse` 的 `updatedInput` 端到端接线，待 v1.0.505 发布**，见 §7.7 实施状态；事件名与 Pi 的全量对齐、第二套 core 死引擎的废弃尚未做）
+- Hook 结构化协议（**已完成，含 `PreToolUse` 的 `updatedInput` 端到端接线，待 v1.0.505 发布**，见 §7.7 实施状态及尾注收口：补齐 PostCompact/PermissionRequest/PermissionDenied 三个有触发点的生态事件，第二套 core 死引擎已删除）
 - TUI 审批补全（**已完成，待 v1.0.505 发布**，见 §9.4 实施状态；工具卡片化已由 §9.12 完成，diff 卡片化与内联 diff 预览联动未做）
 - TUI 路径粒度授权 + 路径白名单持久化闭环（**已完成，待 v1.0.505 发布**，见 §9.7 实施状态；撤销白名单的 UI 入口尚未做）
 - TUI「始终允许」落 `permissions.json`（**已完成，待 v1.0.505 发布**，见 §9.8 实施状态；specifier 级细授权尚未做）
-- TUI 审批条四键可用性全部由执行器回答（**已完成，待 v1.0.505 发布**，见 §9.10 实施状态；顺带发现「运行时授权压过规则 deny」的既有语义，是否收紧待立项）
+- TUI 审批条四键可用性全部由执行器回答（**已完成，待 v1.0.505 发布**，见 §9.10 实施状态；「运行时授权压过规则 deny」的既有语义已于第二批收紧：deny 高于一切授权，含 full 模式）
 - core AgentLoop 第二套审批落地并入执行器（**已完成，待 v1.0.505 发布**，见 §9.11 实施状态：四处写入点 + 轮末清理全部改走 `approve_once`/`approve_for_session`/`approve_command_for_session` 守卫，`temp_approved_tools` 字段删除）
 - TUI 工具卡片化（**已完成，待 v1.0.505 发布**，见 §9.12 实施状态：按卡聚合 + 折叠/聚焦/展开，渲染层首批单测落在 `tui/render_card.rs`；diff 卡片化、聚焦滚动联动、宽度快照测试未做）
 - TUI 渲染层拆出 `tui/render.rs`（**已完成，待 v1.0.505 发布**，见 §9.9 实施状态；§9.2 #5 的 Component/ChatDocument 抽象与 #6 的宽度/折行快照测试仍未做，`[a]` 闸门与渲染内核统一都以此为落脚点）
-- 性能档位自动降档链路未接线（**未开工**，见 §10.7 顺带发现：`perf::update_profile`/`sample_system` 零生产调用点，按本机负载降档在真实进程里不可达；接采样定时器或删掉该分支需先确认取舍）
+- 性能档位自动降档链路（**已按「删除不可达采样链」收口**，见 §10.7 尾注收口：`update_profile`/`sample_system`/`PerfPolicy`/采样 FFI 全部移除，档位机制 `set_tier`/`current_tier` 保留；将来需要时再接定时器）
 - TUI 流式期间输入可用 + follow-up 队列（**已完成，待 v1.0.505 发布**，见 §9.5 实施状态；steer 注入运行中循环、默认 REPL 非阻塞输入尚未做）
 - TUI 编辑器第一批（词移动 + kill-ring + undo）（**已完成，待 v1.0.505 发布**，见 §9.6 实施状态；多行缓冲、粘贴折叠、`@`/slash 模糊补全、Ctrl+G 外部编辑器尚未做）
 
@@ -1054,6 +1059,9 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 | Marketplace 安装 | `crates/sinocode-plugins/src/marketplace.rs:1076-1176` |
 | Skills 按需加载 | `crates/sinocode-plugins/src/runtime.rs:740-769` |
 | plugin.json dependencies 零消费 | **已接线**（§7.4 尾注收口）：`dependency.rs`（约束五形态 + 递归补装 + 循环截断 + 缺依赖不阻断），入口 `install_skill_with_dependencies`（`dependency.rs:177`）；GUI 来源/回滚：`PluginInfo.source_detail` + `rollback_plugin`（`gui plugins.rs:346`） |
+| core 第二套 Hook 引擎（hooks.rs） | **已删除**（§7.7 尾注收口，用户确认）：934 行死引擎 + lib.rs 再导出移除，零外部调用方 |
+| perf 自动降档不可达 | **已收口**（§10.7 尾注收口）：采样链删除（`update_profile`/`sample_system`/`PerfPolicy`/FFI），档位机制保留，误导注释修正 |
+| 运行时授权压过 deny | **已收紧**（§9.10）：deny 抬到授权短路之前（预检 + 执行期 + full 模式三处同步），`grant_can_unblock` 随之翻转 |
 | settings.json hooks 双执行 | **已修复**（§7.3 尾注收口）：`Hook::identity_key`（`hooks/mod.rs:229`）+ `register` 查重（`:659`）；同名扩展死数据**已修复**：`extensions.rs:348` 过 `resolve_sourced`；冲突报告**已可见**：`runtime.rs:269` + `plugin list`（`commands.rs:601`） |
 
 ### 13.6 模型

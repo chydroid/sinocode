@@ -466,6 +466,18 @@ impl ToolExecutor {
             }
         }
 
+        // deny 规则是绝对禁止：排在运行时授权短路**之前**（也排在全权模式之前）。
+        // 此前 deny 在短路之后——deny 配置的工具被批准过一次（含 core 的
+        // ApprovedAll）就不再被拦，"deny"名不副实；v1.0.505 收紧为显式配置的
+        // 禁止高于一切授权（§9.10 登记的既有语义已按此翻转，测试同步钉住）。
+        // MCP 工具不走规则门禁（与下方 ask 判定同一约定）。
+        if !is_mcp_tool && rules.check(tool_name, args) == crate::types::PermissionDecision::Deny {
+            return Some(format!(
+                "工具 '{}' 被权限规则拒绝（deny 高于任何授权）",
+                tool_name
+            ));
+        }
+
         // 用户已授权的工具跳过剩余的审批/Plan Mode/权限规则检查
         if user_approved {
             return None;
@@ -494,9 +506,9 @@ impl ToolExecutor {
             }
         }
 
-        // 2. 权限规则检查（非 MCP 工具）
-        // 全权模式下将 Ask 视为 Allow，仅保留 Deny 作为绝对禁止；
-        // 这样与 AgentLoop 层的权限预检查保持一致，避免跳过对话框后执行器再次拒绝。
+        // 2. 权限规则检查（非 MCP 工具）——ask 档
+        // deny 已在函数开头（授权短路之前）判过，这里只剩 ask：
+        // 全权模式下将 Ask 视为 Allow（用户已明确表达「我信任这个项目环境」）。
         let is_full_permission_mode = self
             .context
             .permission_mode
@@ -504,17 +516,11 @@ impl ToolExecutor {
             .unwrap_or_else(|e| e.into_inner())
             .as_str()
             == "full";
-        if !is_mcp_tool {
-            let decision = rules.check(tool_name, args);
-            match decision {
-                crate::types::PermissionDecision::Deny => {
-                    return Some(format!("工具 '{}' 被权限规则拒绝", tool_name));
-                }
-                crate::types::PermissionDecision::Ask if !is_full_permission_mode => {
-                    return Some(format!("工具 '{}' 需要审批（权限规则要求确认）", tool_name));
-                }
-                _ => {}
-            }
+        if !is_mcp_tool
+            && rules.check(tool_name, args) == crate::types::PermissionDecision::Ask
+            && !is_full_permission_mode
+        {
+            return Some(format!("工具 '{}' 需要审批（权限规则要求确认）", tool_name));
         }
 
         // 路径安全检查已在用户授权检查前统一完成（见函数开头），此处不再重复

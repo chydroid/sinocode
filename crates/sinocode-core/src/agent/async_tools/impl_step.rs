@@ -2198,6 +2198,24 @@ impl AgentLoop {
         // 重置停止提醒标志，让 should_continue 逻辑可以再次生效
         self.stop_reminder_injected = false;
 
+        // PostCompact hook：压缩成功完成后触发（生态对齐 Claude Code 的
+        // PostCompact；PreCompact 在本函数开头已触发）
+        if let Some(ref hook_manager) = self.state.hook_manager {
+            let context = HookContext {
+                event: HookEvent::PostCompact,
+                tool_name: None,
+                tool_args: None,
+                tool_result: None,
+                user_input: None,
+                session_id: None,
+                file_path: None,
+                turn_iteration: None,
+                turn_stats: None,
+            };
+            let hm = hook_manager.read().await;
+            hm.execute_hooks(HookEvent::PostCompact, &context).await;
+        }
+
         // 压缩完成，回到 BuildingPrompt
         self.handle_event(AgentEvent::CompactionComplete).await?;
         Ok(())

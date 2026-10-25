@@ -2865,15 +2865,30 @@ fn once_grant_reaches_where_the_short_circuit_reaches() {
         "「本次允许」必须真的能解开规则 ask，否则 [y] 是假承诺"
     );
 
-    // deny 排在授权短路之后：这是执行器的既有语义——运行时授权（含 core 的
-    // ApprovedAll）在执行期 `permission_decision` 里同样压过规则 deny。谓词
-    // 如实回答「按下去会执行」；把 deny 抬到短路之前是另一个语义变更，
-    // 不在本项范围（登记为报告 §9.10 边界）。
+    // deny 高于一切授权（v1.0.505 收紧）：deny 检查排在授权短路之前，
+    // 批准（含 ApprovedAll）与全权模式都解不开——谓词必须如实返回 false，
+    // 否则 [y]/[a] 是「按下去还是被拒」的假承诺。翻转前的旧语义
+    // （运行时授权压过 deny）见 §9.10 的登记。
     *ex.permission_rules_handle().write().unwrap() = ask_rules(&[], &["run_command"]);
     assert!(
-        ex.grant_can_unblock("run_command", &args),
-        "运行时授权压过 deny 是执行器既有语义，谓词必须与执行期行为一致"
+        !ex.grant_can_unblock("run_command", &args),
+        "deny 是绝对禁止，[y]/[a] 不得声称能解开"
     );
+    // 执行期同样拦：批准后（runtime_overrides 命中）与全权模式下都仍 Deny
+    let _grant = ex.approve_once("run_command", None);
+    assert_eq!(
+        ex.permission_decision("run_command", &args),
+        crate::types::PermissionDecision::Deny,
+        "运行时授权不得绕过 deny"
+    );
+    *ex.context().permission_mode.write().unwrap() = "full".to_string();
+    assert_eq!(
+        ex.permission_decision("run_command", &args),
+        crate::types::PermissionDecision::Deny,
+        "全权模式也不得绕过 deny（显式配置的禁止高于信任声明）"
+    );
+    // 恢复默认档位，别污染同测试后续的沙箱断言（full 会放开绝对路径越界）
+    *ex.context().permission_mode.write().unwrap() = "recommended".to_string();
 
     // 安全门跑在授权短路之前：危险命令、沙箱外、受保护文件都解不开
     *ex.permission_rules_handle().write().unwrap() = ask_rules(&[], &[]);
