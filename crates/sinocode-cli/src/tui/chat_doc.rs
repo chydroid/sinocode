@@ -19,16 +19,17 @@ use ratatui::text::{Line, Span};
 use sinocode_models::types::ChatMessage;
 
 use super::render_card;
+use super::wrap;
 
-/// 对话区的内容模型：逻辑行 + 工具卡片首行映射
+/// 对话区的内容模型：物理行 + 工具卡片首行映射
 ///
-/// `card_rows` 把每张工具卡片的 `call_id` 映射到它在 `lines` 中的首行下标，
-/// 供聚焦滚动联动使用（`focus_card` 据此调整 `scroll_offset`）。**口径是
-/// 逻辑行**：`Paragraph` 的滚动按 wrap 折行后的物理行走，长消息上方的卡片
-/// 实际物理位置 ≥ 此值——联动是「卡片滚进视口」的近似，精确口径要等
-/// 折行归属定案（复刻 wrap 或自管折行），见报告 §9.13 边界 1。
+/// `lines` 已按对话区宽度**预折**（`wrap` 模块，§9.2 #5 wrap 归属定案）：
+/// 行数、行号、视口全部物理行口径——`max_scroll` 精确（滚到底即到底，
+/// §9.13 边界 1 收口）、聚焦联动的 `card_rows` 精确（§9.12 边界 1 收口）。
 pub(super) struct ChatDocument {
+    /// 物理行（每行显示宽度 ≤ 构建宽度；Paragraph 不再需要 Wrap）
     pub lines: Vec<Line<'static>>,
+    /// 卡片 call_id → 首个物理行下标（聚焦滚动联动用）
     pub card_rows: Vec<(String, usize)>,
 }
 
@@ -44,9 +45,9 @@ impl ChatDocument {
 
 /// 从应用状态构建对话区内容（纯函数：不改状态）
 ///
-/// 逻辑与原 `render_chat_area` 的构建段一致（快照测试护航零行为变化）；
-/// 顺带记录卡片首行映射。
-pub(super) fn build(app: &App) -> ChatDocument {
+/// 构建逻辑行（与原 `render_chat_area` 的构建段一致，快照测试护航），
+/// 再按 `width`（对话区内宽）折成物理行；卡片行号随映射换算到物理行。
+pub(super) fn build(app: &App, width: usize) -> ChatDocument {
     let mut lines: Vec<Line> = Vec::new();
     let mut card_rows: Vec<(String, usize)> = Vec::new();
 
@@ -252,6 +253,15 @@ pub(super) fn build(app: &App) -> ChatDocument {
         )));
     }
 
+    // 自管折行（§9.2 #5）：逻辑行 → 物理行；卡片行号随映射换算
+    let (lines, mapping) = wrap::wrap_lines(&lines, width);
+    let card_rows = card_rows
+        .into_iter()
+        .map(|(id, logical)| {
+            let physical = mapping.get(logical).copied().unwrap_or(logical);
+            (id, physical)
+        })
+        .collect();
     ChatDocument { lines, card_rows }
 }
 

@@ -43,6 +43,7 @@ use crate::tui_edit;
 mod chat_doc;
 mod render;
 mod render_card;
+mod wrap;
 
 // =============================================================================
 // TUI 事件定义
@@ -214,6 +215,9 @@ struct ChatCacheKey {
     output_len: usize,
     is_generating: bool,
     status: AppStatus,
+    /// 对话区内宽（折行宽度）：resize 触发一次重折，其余时候内容签名
+    /// 未变即复用（§9.2 #6「resize 全量重绘」的正确形态）
+    width: u16,
 }
 
 /// 对话区内容缓存：签名 + 上次构建的文档
@@ -458,6 +462,7 @@ impl App {
                     output_len: 0,
                     is_generating: false,
                     status: AppStatus::Idle,
+                    width: 0,
                 },
                 doc: chat_doc::ChatDocument {
                     lines: Vec::new(),
@@ -667,16 +672,19 @@ impl App {
     /// 签名未变时零成本复用：长会话下「每帧全量重建 `Vec<Line>`」的根因
     /// （§9.9 边界 1）收敛为「内容变化才重建」。渲染层只读 `chat_cache`，
     /// 不改状态——缓存归属状态侧，分层约定不破。
-    fn sync_chat_cache(&mut self) {
-        let key = self.chat_cache_key();
+    fn sync_chat_cache(&mut self, width: u16) {
+        let key = self.chat_cache_key(width);
         if self.chat_cache.key != key {
-            let doc = chat_doc::build(self);
+            let doc = chat_doc::build(self, width as usize);
             self.chat_cache = ChatCache { key, doc };
         }
     }
 
     /// 当前状态的内容签名（对照 `ChatCacheKey` 字段注释核对覆盖面）
-    fn chat_cache_key(&self) -> ChatCacheKey {
+    ///
+    /// `width` 由调用方传（对话区内宽——布局的派生值，`App` 不持有终端尺寸）；
+    /// 折行宽度变化本身就是重建信号（§9.2 #6 的 resize 语义）。
+    fn chat_cache_key(&self, width: u16) -> ChatCacheKey {
         ChatCacheKey {
             messages: chat_doc::messages_signature(&self.messages),
             cards: card_signature(&self.tool_calls),
@@ -690,6 +698,7 @@ impl App {
             output_len: self.current_output.len(),
             is_generating: self.is_generating,
             status: self.status,
+            width,
         }
     }
 
@@ -1803,8 +1812,10 @@ pub async fn run_tui(
 
     // 事件循环
     loop {
-        // 内容变化才重建对话区文档（签名未变时复用缓存，§9.2 #5 增量渲染）
-        app.sync_chat_cache();
+        // 内容变化才重建对话区文档（签名未变时复用缓存，§9.2 #5 增量渲染）；
+        // 折行宽度与渲染布局共用同一来源（render::chat_area_width）
+        let term_width = terminal.size()?.width;
+        app.sync_chat_cache(render::chat_area_width(term_width, app.side_panel));
         // 渲染
         terminal.draw(|f| render::ui(f, &app))?;
 

@@ -8,6 +8,20 @@
 use super::*;
 use unicode_width::UnicodeWidthStr;
 
+/// 右侧面板（Token/Diff）的固定宽度（布局与折行宽度共用，单一来源）
+pub(super) const SIDE_PANEL_WIDTH: u16 = 35;
+
+/// 对话区内宽（折行宽度）：`ui()` 布局与 `sync_chat_cache` 共用同一口径。
+/// 窄终端下 Layout 求解（Percentage(100)+Length(35)）可能把左区挤到比
+/// 简单减法更小——那是 cassowary 的挤压，本函数按名义宽度计算，偏差
+/// 只影响极端窄屏的折行位置，不丢字（登记 §9.15 边界）。
+pub(super) fn chat_area_width(total_width: u16, side_panel: SidePanel) -> u16 {
+    match side_panel {
+        SidePanel::Hidden => total_width,
+        SidePanel::Token | SidePanel::Diff => total_width.saturating_sub(SIDE_PANEL_WIDTH),
+    }
+}
+
 // =============================================================================
 // 渲染
 // =============================================================================
@@ -17,7 +31,7 @@ pub(super) fn ui(f: &mut Frame, app: &App) {
     // 根据右侧面板状态决定布局
     let right_constraint = match app.side_panel {
         SidePanel::Hidden => Constraint::Min(0),
-        SidePanel::Token | SidePanel::Diff => Constraint::Length(35),
+        SidePanel::Token | SidePanel::Diff => Constraint::Length(SIDE_PANEL_WIDTH),
     };
 
     // 主布局：左侧主区域 + 右侧面板
@@ -139,8 +153,12 @@ fn render_title_bar(f: &mut Frame, area: Rect, app: &App) {
 /// 对接 `Span::Cow` 的借用边界——那是 §9.2 #5 后续「自管渲染缓冲」的范围。
 fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
     debug_assert_eq!(
+        {
+            let mut key = app.chat_cache_key(chat_area_width(f.area().width, app.side_panel));
+            key.width = app.chat_cache.key.width;
+            key
+        },
         app.chat_cache.key,
-        app.chat_cache_key(),
         "渲染前必须先 sync_chat_cache（run_tui 主循环与测试 helper 负责）"
     );
     let doc = &app.chat_cache.doc;
@@ -155,9 +173,10 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
         .borders(Borders::TOP)
         .border_style(Style::default().fg(Color::DarkGray));
 
+    // 行内容已预折（chat_doc → wrap，§9.2 #5）：不再需要 Paragraph 的 Wrap，
+    // scroll 的行号口径即物理行
     let paragraph = Paragraph::new(doc.lines.clone())
         .block(chat_block)
-        .wrap(Wrap { trim: false })
         .scroll((effective_scroll as u16, 0));
 
     f.render_widget(paragraph, area);

@@ -93,7 +93,7 @@ fn pending_with_all_options() -> PendingApproval {
 /// 与真实主循环同路径：`draw` 前先 `sync_chat_cache`（内容变化才重建，
 /// §9.2 #5 增量渲染），渲染函数只读缓存。
 fn render(app: &mut App, width: u16, height: u16) -> (Vec<String>, Option<(u16, u16)>) {
-    app.sync_chat_cache();
+    app.sync_chat_cache(render::chat_area_width(width, app.side_panel));
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|f| render::ui(f, app)).unwrap();
 
@@ -359,7 +359,7 @@ fn key(code: KeyCode) -> KeyEvent {
 #[test]
 fn cache_rebuilds_when_content_changes() {
     let mut a = app();
-    a.sync_chat_cache(); // 先建立缓存
+    a.sync_chat_cache(render::chat_area_width(40, a.side_panel)); // 先建立缓存
 
     // 新消息、流式增长、卡片完成、展开态变化，任何一类都必须在下一次
     // 渲染中可见——漏了签名字段就是「界面冻结」级别的 bug
@@ -413,7 +413,7 @@ fn focus_card_scrolls_card_into_view() {
     c.completed = true;
     c.success = true;
     a.tool_calls.push(c);
-    a.sync_chat_cache();
+    a.sync_chat_cache(render::chat_area_width(40, a.side_panel));
 
     let expected_row = a.chat_cache.doc.card_row("t1:0").expect("卡片行映射应存在");
     assert!(expected_row > 20, "卡片应远离文档顶部，联动才有意义");
@@ -434,5 +434,61 @@ fn focus_card_scrolls_card_into_view() {
     assert_eq!(
         a.scroll_offset, expected_row,
         "o 键路径的联动与 focus_card 直调一致"
+    );
+}
+
+// ── 自管折行后的物理行口径（§9.2 #5 wrap 归属定案）──
+//
+// 修复前（§9.13 边界 1）：max_scroll 按逻辑行计，Wrap 折出的物理行不可见，
+// 长中文消息下「滚到底没到底」。修复后：预折的物理行就是 lines，滚动到底
+// 必须能看到最后一条内容。
+
+#[test]
+fn scrolling_to_bottom_reveals_the_last_line() {
+    let mut a = app();
+    // 60 个汉字 = 120 显示列，40 宽面板折成 3+ 物理行；再放一条尾部标记
+    a.messages.push(ChatMessage::user("汉".repeat(60)));
+    a.messages.push(ChatMessage::user("底部标记"));
+
+    // 用户狂按 PageDown 也只是把 offset 推得很大；渲染层按 max_scroll 夹住
+    a.input_mode = InputMode::Normal;
+    a.scroll_offset = 999_999;
+
+    let (lines, _) = render(&mut a, 40, 12);
+    assert!(
+        squeezed(&lines.join("")).contains("底部标记"),
+        "滚到底必须能看到最后一条消息（物理行口径的 max_scroll）: {lines:?}"
+    );
+}
+
+#[test]
+fn focus_scrolls_exactly_to_the_card_physical_row() {
+    let mut a = app();
+    // 卡片上方放会折行的长消息：物理行号 > 逻辑行号，联动若仍按逻辑行计
+    // 就会滚过头（卡片在视口下方看不见）
+    a.messages.push(ChatMessage::user("汉".repeat(60))); // 折 3 行
+    a.messages.push(ChatMessage::user("前置"));
+    a.messages.push(ChatMessage::assistant("带工具"));
+    let mut c = card("t1:0", 2);
+    c.completed = true;
+    c.success = true;
+    a.tool_calls.push(c);
+    a.sync_chat_cache(render::chat_area_width(40, a.side_panel));
+
+    let row = a.chat_cache.doc.card_row("t1:0").expect("卡片行映射应存在");
+    let logical_guess = a.chat_cache.doc.lines.len();
+    assert!(
+        row < logical_guess,
+        "前置长消息折行后，卡片物理行号应明显小于总行数（联动有区分度）"
+    );
+
+    a.focus_card(true);
+    assert_eq!(a.scroll_offset, row);
+
+    // 聚焦后渲染：卡片头行（工具名）必须落在可视区里
+    let (lines, _) = render(&mut a, 40, 12);
+    assert!(
+        lines.iter().any(|l| squeezed(l).contains("read_file")),
+        "聚焦联动后卡片必须滚进视口: {lines:?}"
     );
 }
