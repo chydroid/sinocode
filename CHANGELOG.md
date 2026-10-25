@@ -8,6 +8,19 @@
 
 ## [Unreleased]
 
+### 改进：task graph 会话—任务映射 M2–M5 实施（事件回放底座 + 主循环接线；对外消费入口未开放）
+
+专项规划 `docs/plan-task-graph-conversation-mapping.md`（M0–M1 已随 v1.0.505 落地）。
+
+- **M2 归属不变式**：任务只能归属于创建它的会话，图校验拒绝越权归属。
+- **M3 图投影与 watch（`task/view.rs`）**：图只能由 `TaskGraph::replay` 回放事件流得到；`TaskGraphWatch` 增量 `advance` 与全量回放共用同一 seq 判据（`ReplayOutcome.expected_seq` 续接），前缀回放 + 增量推进与全量回放结果一致（≥1000 次随机序列等价性测试）；watch 按引用计数自动卸载。
+- **M4 调度与阻塞原因（`task/sched.rs`）**：runnable 判定、`BlockedReason` 推导、`Clock` 注入；被中止的睡眠任务立即唤醒，不等待剩余时间。
+- **M5 重启恢复（`task/restart.rs`）**：`plan_restart` 纯函数只读图、产出待落盘事件（图 = 事件流投影在重启路径同样成立）；`abandon_on_restart` 级联到全部后代，`restart_limit` 触顶转阻塞；端到端测试 `test_restart_recovery_matches_disk`（落盘 → 丢弃内存 → 重载 → 推导 → 再落盘 → 回放）。
+- **M5 主循环接线 + 宿主落盘（A1+A2）**：`run_loop.rs` 三处事件边界（run 入口 `Created`、正常收尾 `Completed`、错误分支 `Failed`）经 `TaskEventSink` 触发；宿主 `TaskEventHost` 原子分配 seq 并追加落盘（`SessionData.task_events`，老会话零迁移），CLI 侧 `attach_task_event_sink` 装配（`--no-save` 跳过、引擎重建仅重挂、失败仅告警不阻塞主流程）。
+- 持久化闭环（M1 后续）：`SessionData.task_events` 事件流落盘 + 15 处结构体初始化补齐 + 2 个集成测试（回放等价、老会话无字段不报错）。
+- 验证：core 库 2208 / CLI 129 测试全绿；CLI 产物 `--help` 冒烟通过。
+- 口径说明：任务事件已随会话落盘、重启可回放，但**对外订阅/查询入口尚未开放**（消费端为后续里程碑）；该能力暂不对外宣称可用。
+
 ### 改进：收敛 §7 工具输出截断语义，避免把“保留入口”误读为废弃代码
 
 - `web_fetch` 正文不再套用字节预算的 `truncate_output_smart`，改为 `truncate_web_text` 专用字符预算截断；截断标记计入用户 `max_length`，并在 UTF-8 字符边界保留头尾，避免中文内容按字节截断时产生不一致的字符数。
