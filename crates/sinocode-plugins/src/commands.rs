@@ -86,27 +86,31 @@ impl CustomCommand {
             source: path.to_path_buf(),
         };
 
-        // 解析 frontmatter
+        // 解析 frontmatter：真正的 YAML 解析（§7.5 补齐项——此前逐行前缀
+        // 匹配，列表值 / 多行字符串 / 带引号值全都解析不了）
         if let Some(fm) = frontmatter {
-            for line in fm.lines() {
-                let line = line.trim();
-                if let Some(val) = line.strip_prefix("description:") {
-                    cmd.description = val.trim().trim_matches('"').to_string();
-                } else if let Some(val) = line.strip_prefix("allowed-tools:") {
-                    let tools: Vec<String> = val
-                        .trim()
-                        .trim_matches('"')
-                        .split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    if !tools.is_empty() {
-                        cmd.allowed_tools = Some(tools);
+            match serde_yaml::from_str::<CommandFrontmatter>(fm) {
+                Ok(parsed) => {
+                    if let Some(d) = parsed.description {
+                        cmd.description = d;
                     }
-                } else if let Some(val) = line.strip_prefix("model:") {
-                    cmd.model = Some(val.trim().trim_matches('"').to_string());
-                } else if let Some(val) = line.strip_prefix("argument-hint:") {
-                    cmd.argument_hint = Some(val.trim().trim_matches('"').to_string());
+                    if let Some(tools) = parsed.allowed_tools {
+                        let tools = tools_into_list(&tools);
+                        if !tools.is_empty() {
+                            cmd.allowed_tools = Some(tools);
+                        }
+                    }
+                    cmd.model = parsed.model;
+                    cmd.argument_hint = parsed.argument_hint.map(|v| value_into_hint(&v));
+                }
+                Err(e) => {
+                    // 坏 YAML 降级：忽略整个 frontmatter（行为同「无 frontmatter」），
+                    // 描述回退到正文第一行——不因格式错误丢掉整个命令
+                    warn!(
+                        "命令 {:?} 的 frontmatter 不是合法 YAML，已忽略: {}",
+                        path.display(),
+                        e
+                    );
                 }
             }
         }
@@ -126,9 +130,150 @@ impl CustomCommand {
         Ok(cmd)
     }
 
-    /// 渲染 prompt，替换 $ARGUMENTS 占位符
+    /// 渲染 prompt，展开参数占位符
+    ///
+    /// 支持的形态（§7.5 补齐项；此前只有 `$ARGUMENTS`）：
+    /// - `$ARGUMENTS` / `$@`：整个参数串原样展开（生态兼容，保留）
+    /// - `$1`..`$9`：第 N 个参数（按空白分词），缺位展开为空串
+    /// - `${N}`：同 `$N`
+    /// - `${N:-默认}`：第 N 个参数缺位时用默认值
+    ///
+    /// 其余 `$` 开头的内容原样保留（不吞用户的字面美元符）。
     pub fn render_prompt(&self, args: &str) -> String {
-        self.prompt.replace("$ARGUMENTS", args)
+        expand_parameters(&self.prompt, args)
+    }
+}
+
+/// 命令 frontmatter 的 YAML schema（§7.5：真 YAML 解析）
+#[derive(Debug, Default, serde::Deserialize)]
+struct CommandFrontmatter {
+    #[serde(default)]
+    description: Option<String>,
+    /// 生态里字符串（逗号分隔）与列表两种写法都常见——先收 Value 再统一转换
+    #[serde(rename = "allowed-tools", default)]
+    allowed_tools: Option<serde_yaml::Value>,
+    #[serde(default)]
+    model: Option<String>,
+    /// 收 Value：生态惯写 `argument-hint: [file]` 在 YAML 里是 flow
+    /// sequence，收 String 会让整个 frontmatter 解析失败（§7.10 实测教训）
+    #[serde(rename = "argument-hint", default)]
+    argument_hint: Option<serde_yaml::Value>,
+}
+
+/// argument-hint 的 YAML Value → 提示字符串
+///
+/// sequence 手拼紧凑形式（`[file]` → "[file]"，与旧逐行解析的产出一致；
+/// serde_yaml::to_string 产块形式 `- file`，不是想要的）；标量取字符串形式。
+fn value_into_hint(value: &serde_yaml::Value) -> String {
+    match value {
+        serde_yaml::Value::String(s) => s.clone(),
+        serde_yaml::Value::Sequence(seq) => {
+            let items: Vec<String> = seq.iter().map(scalar_to_string).collect();
+            format!("[{}]", items.join(", "))
+        }
+        other => scalar_to_string(other),
+    }
+}
+
+/// 非字符串标量的字符串形式（数字/布尔；复杂结构返回占位——argument-hint
+/// 的合法形态就是字符串或标量序列，复杂结构本身就该在警告里露脸）
+fn scalar_to_string(v: &serde_yaml::Value) -> String {
+    match v {
+        serde_yaml::Value::String(s) => s.clone(),
+        serde_yaml::Value::Number(n) => n.to_string(),
+        serde_yaml::Value::Bool(b) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// allowed-tools 的字符串/列表统一转换
+fn tools_into_list(value: &serde_yaml::Value) -> Vec<String> {
+    match value {
+        serde_yaml::Value::String(s) => s
+            .split(',')
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect(),
+        serde_yaml::Value::Sequence(seq) => seq
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// 展开参数占位符（`render_prompt` 的实现体）
+///
+/// 手写单遍扫描（不用 regex）：模式集合小且互不歧义，扫描器比正则更可
+/// 审计。`$` 后不匹配任何已知模式时原样保留。
+fn expand_parameters(template: &str, args: &str) -> String {
+    let words: Vec<&str> = args.split_whitespace().collect();
+    let nth = |n: usize| words.get(n.wrapping_sub(1)).copied().unwrap_or("");
+
+    let mut out = String::with_capacity(template.len() + args.len());
+    let bytes = template.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'$' {
+            // 按字符边界复制（模板含中文时字节中段不会是 '$'，安全）
+            let ch_len = utf8_char_len(bytes[i]);
+            out.push_str(&template[i..i + ch_len]);
+            i += ch_len;
+            continue;
+        }
+        // $ 之后：依次试 ARGUMENTS / @ / {N...} / N
+        if template[i..].starts_with("$ARGUMENTS") {
+            out.push_str(args);
+            i += "$ARGUMENTS".len();
+        } else if template[i..].starts_with("$@") {
+            out.push_str(args);
+            i += 2;
+        } else if let Some(rel_end) = template[i..].find('}') {
+            let inner = &template[i + 2..i + rel_end]; // 跳过 "${"
+            if let Some((num_part, default)) = inner.split_once(":-") {
+                if let Ok(n) = num_part.parse::<usize>() {
+                    let word = nth(n);
+                    if word.is_empty() {
+                        out.push_str(default);
+                    } else {
+                        out.push_str(word);
+                    }
+                    i += rel_end + 1;
+                    continue;
+                }
+            } else if let Ok(n) = inner.parse::<usize>() {
+                out.push_str(nth(n));
+                i += rel_end + 1;
+                continue;
+            }
+            // ${...} 不是参数形态：原样保留 '$'，下一轮从 '{' 继续
+            out.push('$');
+            i += 1;
+        } else if i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+            && bytes[i + 1] != b'0'
+            // $10 是「不认识的形态」原样保留，不是 $1 后跟 0
+            && !bytes.get(i + 2).is_some_and(u8::is_ascii_digit)
+        {
+            let n = (bytes[i + 1] - b'0') as usize;
+            out.push_str(nth(n));
+            i += 2;
+        } else {
+            out.push('$');
+            i += 1;
+        }
+    }
+    out
+}
+
+/// UTF-8 首字节 → 字符字节长度（扫描器用）
+fn utf8_char_len(first: u8) -> usize {
+    match first {
+        0x00..=0x7F => 1,
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        _ => 4,
     }
 }
 
@@ -320,5 +465,110 @@ mod tests {
         assert_eq!(commands.len(), 2);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+    // ── §7.5 补齐项：参数展开 ──
+
+    fn expand(template: &str, args: &str) -> String {
+        expand_parameters(template, args)
+    }
+
+    #[test]
+    fn positional_and_default_expansion() {
+        assert_eq!(expand("跑 $1 和 $2", "测试 分析"), "跑 测试 和 分析");
+        assert_eq!(expand("缺位 $3 展开为空", "只有一词"), "缺位  展开为空");
+        // ${N:-默认}：缺位取默认、有位取参数
+        assert_eq!(expand("用 ${2:-后备} 执行", "只有一词"), "用 后备 执行");
+        assert_eq!(expand("用 ${2:-后备} 执行", "甲 乙"), "用 乙 执行");
+        // ${N} 裸形态
+        assert_eq!(expand("${1}!", "你好"), "你好!");
+    }
+
+    #[test]
+    fn whole_args_forms_stay_compatible() {
+        assert_eq!(expand("全量 $ARGUMENTS 结束", "a b  c"), "全量 a b  c 结束");
+        assert_eq!(expand("全量 $@ 结束", "a b  c"), "全量 a b  c 结束");
+        // 原样空格保留（$ARGUMENTS 是原样展开，不是分词重组）
+    }
+
+    #[test]
+    fn unknown_dollar_forms_are_preserved() {
+        assert_eq!(expand("价格 $100 与 $HOME", ""), "价格 $100 与 $HOME");
+        // $10 不是 $1 后跟 0：按两位数字原样保留（避免误拆）
+        assert_eq!(expand("编号 $10", "a"), "编号 $10");
+        // ${...} 非数字形态原样保留
+        assert_eq!(expand("env ${PATH}", ""), "env ${PATH}");
+        // 中文与 $ 混排不丢字符
+        assert_eq!(expand("$1 与 $2 中文", "甲 乙"), "甲 与 乙 中文");
+    }
+
+    // ── §7.5 补齐项：frontmatter 真 YAML ──
+
+    #[test]
+    fn frontmatter_yaml_supports_lists_quotes_and_multiline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("yaml-cmd.md");
+        std::fs::write(
+            &path,
+            "---
+description: 列表形态的命令
+allowed-tools:
+  - Bash
+  - Read
+model: \"deepseek-chat\"
+argument-hint: '[文件] [模式]'
+---
+正文 $1",
+        )
+        .unwrap();
+        let cmd = CustomCommand::from_file(&path).unwrap();
+        assert_eq!(cmd.description, "列表形态的命令");
+        assert_eq!(
+            cmd.allowed_tools,
+            Some(vec!["Bash".to_string(), "Read".to_string()])
+        );
+        assert_eq!(cmd.model.as_deref(), Some("deepseek-chat"));
+        assert_eq!(cmd.argument_hint.as_deref(), Some("[文件] [模式]"));
+    }
+
+    #[test]
+    fn frontmatter_string_tools_and_legacy_behavior() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("str-cmd.md");
+        // 逗号分隔字符串（旧形态）在新解析下照常工作
+        std::fs::write(
+            &path,
+            "---
+description: 字符串形态
+allowed-tools: Bash, Read
+---
+做 $1",
+        )
+        .unwrap();
+        let cmd = CustomCommand::from_file(&path).unwrap();
+        assert_eq!(
+            cmd.allowed_tools,
+            Some(vec!["Bash".to_string(), "Read".to_string()])
+        );
+        assert_eq!(cmd.render_prompt("某事"), "做 某事");
+    }
+
+    #[test]
+    fn broken_yaml_degrades_to_prompt_first_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("bad-cmd.md");
+        std::fs::write(
+            &path,
+            "---
+description: [未闭合
+  bad: :
+---
+正文第一行作为回退描述
+正文内容",
+        )
+        .unwrap();
+        let cmd = CustomCommand::from_file(&path).unwrap();
+        // 坏 YAML：frontmatter 整体忽略，描述回退正文首行，命令仍可用
+        assert_eq!(cmd.description, "正文第一行作为回退描述");
+        assert!(cmd.prompt.contains("正文内容"));
     }
 }

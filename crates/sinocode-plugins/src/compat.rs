@@ -681,6 +681,20 @@ impl PluginCompatLayer {
         // 解析元数据，记录 SKILL.md 文件路径用于按需加载
         let metadata = self.parse_skill_metadata(&skill_name, &content, skill_md.clone());
 
+        // 名称/描述校验（§7.5）：坏 name 拒绝加载，质量告警保留（见
+        // `validate_metadata` 的两档语义）
+        match crate::skills::validate_metadata(&metadata) {
+            Err(reason) => {
+                warn!("Skill {:?} 校验失败，已跳过: {}", skill_name, reason);
+                return None;
+            }
+            Ok(warnings) => {
+                for w in warnings {
+                    warn!("Skill {:?}: {}", skill_name, w);
+                }
+            }
+        }
+
         // 收集支持文件和脚本
         let mut supporting_files = Vec::new();
         let mut scripts = Vec::new();

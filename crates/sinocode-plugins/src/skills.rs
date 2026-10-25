@@ -50,6 +50,46 @@ fn default_version() -> String {
     "1.0.0".to_string()
 }
 
+/// Skill 名称长度上限（超出保留但告警——影响列表展示与模型判断，不影响寻址）
+const NAME_MAX_CHARS: usize = 64;
+/// 描述长度上限（同上，告警不截断——截断会静默改写用户内容）
+const DESCRIPTION_MAX_CHARS: usize = 1024;
+
+/// 校验 Skill 元数据（§7.5 补齐项：名称/描述校验）
+///
+/// 两档处理：
+/// - `Err(原因)`：**拒绝加载**（warn + 跳过）——name 为空、含路径分隔符或
+///   空白（无法寻址，或可被拼进 `skill://` 路径做注入）；
+/// - `Ok(warnings)`：**保留加载**但逐条告警——描述为空（模型按需加载靠
+///   description 判断「何时使用我」，空描述的 skill 只能被显式点名）、
+///   名字/描述超长（影响常驻上下文的质量）。
+///
+/// 刻意**不做**字符集/大小写强校验：Pi 校验 kebab-case（`skills.ts`），
+/// 但 SinoCode 的 skill 名允许中文——生态差异，照抄会误伤中文 skill。
+pub fn validate_metadata(meta: &SkillMetadata) -> Result<Vec<&'static str>, String> {
+    let name = meta.name.trim();
+    if name.is_empty() {
+        return Err("name 为空（无法寻址）".to_string());
+    }
+    if meta.name.contains('/') || meta.name.contains('\\') {
+        return Err(format!("name 含路径分隔符: {:?}", meta.name));
+    }
+    if meta.name.chars().any(char::is_whitespace) {
+        return Err(format!("name 含空白字符: {:?}", meta.name));
+    }
+
+    let mut warnings = Vec::new();
+    if meta.name.chars().count() > NAME_MAX_CHARS {
+        warnings.push("name 超过 64 字符（影响列表展示与模型判断）");
+    }
+    if meta.description.trim().is_empty() {
+        warnings.push("description 为空（模型按需加载无法判断何时使用，只能被显式点名）");
+    } else if meta.description.chars().count() > DESCRIPTION_MAX_CHARS {
+        warnings.push("description 超过 1024 字符（常驻上下文过大）");
+    }
+    Ok(warnings)
+}
+
 impl Default for SkillMetadata {
     fn default() -> Self {
         Self {

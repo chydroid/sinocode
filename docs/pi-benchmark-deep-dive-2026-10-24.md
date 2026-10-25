@@ -432,7 +432,7 @@ SinoCode 的 `file_mutation_queue` 已接线（v1.0.419），且所有子代理�
 | 加载优先级 | 显式 rank 0–5 + 冲突诊断 | ~~`.claude` 基础 + `.sinocode` 覆盖；merge 多为 `extend`，无去重/诊断~~ → **v1.0.505 已补 rank + 冲突诊断**（见 §7.3 实施状态） | ✅ 已借 |
 | 信任 | 两阶段 + project_trust 事件 | 有管理器但未接线 | ⚠️ P0（见 §6） |
 | 包管理 | npm/git/local，版本钉死、过滤器、锁 | GitHub 清单 + `git clone` 复制，无 ref/SHA/锁 | ⚠️ 可借 |
-| Skills | 规范校验 + XML 注入 + 完整参数替换 | SKILL.md + 按需加载（更强），但无校验、参数只支持 `$ARGUMENTS` | ⚠️ 局部 |
+| Skills | 规范校验 + XML 注入 + 完整参数替换 | SKILL.md + 按需加载（更强）；名称/描述校验、命令 YAML frontmatter、`$1/$@/${N:-默认}` 参数替换已补（§7.5 实施状态），XML 注入不做（无跨生态需求） | ✅ 局部差距已收 |
 | 自动化 | JSONL RPC（id 关联，~40 命令）+ SDK | `--mode rpc` JSONL 控制面已落地（§7.9 M1：持久会话 + id 关联 + 事件流，四命令）；steer/队列/切模型等 M2+ | ✅ 第一块已落 |
 | 配置 | schema + 深合并 + 迁移 + 诊断 | 单 TOML + 整体替代 + 极少校验 | ⚠️ P0/P1 |
 
@@ -495,6 +495,13 @@ SinoCode 用 `SKILL.md` + frontmatter，元数据常驻、正文经 `skill://` �
 - `<available_skills>` XML 注入（若要与 Pi 生态兼容）
 - 命令/子代理 frontmatter 用真正的 YAML 解析，而不是逐行前缀（`commands.rs:90-112`）
 - 参数支持 `$1/$@/${N:-默认}`，目前只替换 `$ARGUMENTS`（`commands.rs:130-132`）
+
+**实施状态（已完成四项之三，待发布）**：
+
+1. **名称/描述校验**（`skills.rs` 的 `validate_metadata`，两档语义）：**拒绝加载**——name 为空、含路径分隔符或空白（无法寻址，或可被拼进 `skill://` 路径做注入），在 `load_single_skill` 挂载（warn + 跳过）；**保留但告警**——描述为空（模型按需加载靠 description 判断「何时使用我」，空描述只能被显式点名）、名字 >64 字符、描述 >1024 字符（常驻上下文过大）。**刻意不做** kebab-case/大小写强校验：Pi 校验字符集，但 SinoCode 的 skill 名允许中文——生态差异，照抄会误伤中文 skill。
+2. **命令 frontmatter 真 YAML 解析**（`commands.rs`）：逐行前缀匹配换成 `serde_yaml::from_str::<CommandFrontmatter>`——列表值（`allowed-tools:` 多行数组）、带引号值、多行字符串从此可解析；`allowed-tools` 收 `serde_yaml::Value` 统一转换（字符串逗号分隔与列表两种写法都认）。**实测教训**：`argument-hint: [file]` 这种生态惯写法在 YAML 里是 flow sequence——直接收 `Option<String>` 会让**整个 frontmatter 解析失败**降级到「描述取正文首行」（既有测试当场抓到）；改收 Value、sequence 手拼紧凑形式还原 `[file]` 字面（`serde_yaml::to_string` 产块形式 `- file`，不是想要的）。坏 YAML 降级：忽略 frontmatter、描述回退正文首行，命令仍可用（不因格式错误丢功能）。
+3. **参数替换**（`expand_parameters`，手写单遍扫描不用 regex）：`$ARGUMENTS`/`$@`（整串原样，生态兼容保留）、`$1..$9`（空白分词，缺位空串）、`${N}`、`${N:-默认}`（缺位取默认）。边界钉在测试里：**`$10` 原样保留**（`$N` 后不再跟数字才匹配，否则 `$100` 会被 `$1` 吞成 `00`——首版实测翻车）；字面 `$HOME`/`${PATH}` 原样保留；中文混排不丢字符（按 UTF-8 边界扫描）。
+4. **`<available_skills>` XML 注入未做**：这是「与 Pi 生态共享 prompt 模板」的兼容项，SinoCode 的技能发现走自己的系统提示形态——等有跨生态复用需求再做（Pi 生态的 XML 块注入对本项目的收益不成立）。
 
 ### 7.6 自动化控制面
 
