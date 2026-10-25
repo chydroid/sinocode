@@ -1222,6 +1222,41 @@ impl ToolExecutor {
         // R13-F7: 不在 debug 日志记录完整参数（可能含敏感信息如文件内容/token）
         tracing::debug!("执行工具: {}", tool_name);
 
+        // 6.4. 进程内扩展工具（§7.8 M1）：handler 槽命中即进程内调用，
+        // 不进子进程模板路径。权限门禁与超时语义与子进程路径一致——
+        // 门禁在上面已经跑过（读 Tool 定义），这里只补超时包裹。
+        if let Some(handler) = self.registry.handler_for(tool_name) {
+            let tool_name_owned = tool_name.to_string();
+            let args_owned = args.clone();
+            let context = self.context.clone();
+            let timeout_result = tokio::time::timeout(tool_timeout, async move {
+                handler
+                    .execute(&tool_name_owned, &args_owned, &context)
+                    .await
+            })
+            .await;
+
+            let result = match timeout_result {
+                Ok(exec_result) => exec_result?,
+                Err(_) => {
+                    return Ok(ToolExecutionResult::failure(
+                        tool_name,
+                        format!(
+                            "扩展工具 '{}' 执行超时（{}秒）。请检查扩展实现是否阻塞，\
+                             或调大该工具的 default_timeout_secs。",
+                            tool_name, timeout_secs
+                        ),
+                    ));
+                }
+            };
+
+            let duration = start.elapsed().as_millis() as u64;
+            let result = result.with_duration(duration);
+            self.registry.record_usage(tool_name);
+            tracing::debug!("扩展工具执行完成: {} (耗时: {}ms)", tool_name, duration);
+            return Ok(result);
+        }
+
         // 6.5. 自定义工具走自定义命令执行路径
         //
         // v1.0.434：判据补上 `custom_command.is_some()`。

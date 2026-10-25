@@ -537,26 +537,48 @@ SinoCode 的服务端不弱：HTTP 24 路由、SSE 六类事件、`Last-Event-ID
 
 ### 7.8 设计稿：进程内扩展 SDK（Rust trait + WASM typed hook/tool，未实施）
 
-> 本节是**设计**，不是实施记录。落地前需用户拍板分阶段范围（尤其 M2 的 wasmtime 体积代价）。写设计的时机由 §12.5 的前置条件决定：「先把事件契约、信任、优先级、包可复现性做好」——这四件在 v1.0.505 已全部就位（§7.7 事件 20 变体 + 结构化 decision、§6 信任接线、§7.3 rank/冲突、§7.4 记录/锁/回滚），执行模型本身成了剩下的那件事。
+> 本节是**设计**与实施记录。范围已经用户拍板：M1–M3 全做。落地前对 Pi 实现做了一轮细读（`core/extensions/{types,loader,runner}.ts` 共 4,752 行 + `agent-session.ts` 的挂点），Pi 细节逐条映射见下方「Pi 实现细节对照」；两个设计点据此修正（fail-closed、executeTool 走管线）。写设计的时机由 §12.5 的前置条件决定：「先把事件契约、信任、优先级、包可复现性做好」——这四件在 v1.0.505 已全部就位（§7.7 事件 20 变体 + 结构化 decision、§6 信任接线、§7.3 rank/冲突、§7.4 记录/锁/回滚），执行模型本身成了剩下的那件事。
 
 **要解的差距（§7.2 的判定）**：SinoCode 扩展只有两个执行形态——声明式 `HostExtension`（`extensions.rs:87`，命令式 Custom 工具 = `{{param}}` 模板替换后 spawn 子进程，`impl_mcp_undo.rs:422`）与子进程 Hook（stdio JSON）。扩展无法在进程内注册可编程行为；`ToolRegistry`（`registry/mod.rs:39`）是**纯数据注册表**（`Tool` 结构体，没有执行体槽位）——所有 builtin 工具的执行都硬编码在 executor 的 match 分支里，没有 Rust trait 面。Pi 的差距不在事件数量（20 个已对齐生态）而在「扩展是进程内对象」。
+
+**Pi 实现细节对照（细读结论，M1 语义的直接来源）**：
+
+- **API 形态**：Pi 是工厂函数 `factory(api)` + `api.on(event, handler)` 订阅制（`types.ts:1596` `ExtensionAPI`），handler 是闭包、注册进扩展自己的 handler 表；Rust 侧对应物是 trait 分事件方法（订阅制要 trait object per handler，Rust 里 trait 方法更 typed 且免去 downcast）。
+- **生命周期状态机**（`loader.ts:256`）：`loading → active | failed`，每个 API 方法入口 `assertActive()`；注册即校验（`registerTool` 校验 schema 必须是对象，`loader.ts:294`），校验错抛在注册点，扩展进 failed，**不中断其他扩展加载**（`loader.ts:704` errors 收集继续）。
+- **事件分发**（`runner.ts`）：顺序遍历（扩展加载序 × handler 注册序），**不并发**；每个 handler 独立 try/catch，错误进 `emitError` 给错误监听器，**不中断后续 handler、不中断轮次**——**唯一例外是 `tool_call`**：`agent-session.ts:675-679` 把 handler 异常 rethrow 并标注「Extension failed, blocking execution」，即**工具路径上的扩展异常是 fail-closed（拒绝执行）**。
+- **结果合并按事件各异**：`tool_call` = block 即短路返回、否则最后一个非 block 结果生效（`runner.ts:1249-1266`）；`project_trust` = 第一个 yes/no 胜出、undecided 继续（`runner.ts:310`）；`cache_warming` = last override wins；`session_before_*` = cancel 即短路。**映射到 SinoCode**：扩展 hook 结果并入 `HookResult` 列表后，批处理判定（`results_should_proceed`/`results_denial_reason`，§7.7 收口）自动获得「任一 deny 即拒」语义——与 Pi 的 block 短路等效，且**不需要为 SDK 写第二套合并规则**。
+- **零开销检查**：`hasHandlers("tool_call")` 为假直接跳过整个分发（`agent-session.ts:663`）——无扩展时 hook/工具路径的代价是一次判空。
+- **pre-bind 排队**（`loader.ts:217-236`）：runtime 未初始化时 `registerProvider` 等进 pending 队列，`bindCore()` 统一 flush——「扩展加载早于依赖装配」的解法。SinoCode M1 的对应物：扩展工具在装配序列里注册，`ToolRegistry` 本就支持运行时注册（RwLock），无需排队机制。
+- **ctx 失效**（`loader.ts:196-203`）：session 替换/reload 后旧 ctx 调用即抛 stale——防扩展长期持有 ctx。Rust 的借用检查天然挡住这一点（`&ToolContext` 不能逃出调用），无需运行时机制。
+- **工具调工具走完整管线**（`types.ts:383-395` `ExtensionToolContext.executeTool`）：Pi **允许**扩展工具调别的工具，但调用走「与模型发起的调用相同的 validation、hooks、permission 检查」，调用 id 变 `<parent>/<n>`、不进 transcript、失败转 `isError: true`。**这修正了本设计稿第 6 条**：堵（不给）不如疏（走门禁）——SinoCode 的对应能力列入 M2+（`<parent>/<n>` 记账与 transcript 隔离是独立工程），M1 的 `ToolContext` 保持只读。
+- **exec 能力**：`api.exec` 直接跑子进程（`types.ts:1767`）——Pi 对一等扩展不设限。SinoCode 的扩展工具要 spawn 时走宿主同一沙箱/审批门禁（设计稿第 6 条保留）。
 
 **设计的核心决策与理由**：
 
 1. **两个执行模型、一个 trait 面，刻意不对齐 Pi 的 API 宽度**。Pi 的 40+ 事件 + `registerProvider/registerMcpServer/registerVirtualModel/ExtensionUIContext`（30 个 UI 方法）整体照抄 ROI 低：provider 注册涉及模型层安全面，UI 注册在 TUI/GUI 双前端下没有共同抽象。第一版 SDK 只做 **typed hook（映射现有 20 个 `HookEvent`）+ typed tool（注册进 `ToolRegistry`）**——这两件事在现有架构上各有唯一正确的挂靠点，其余注册面等对应功能落地时再开。
-2. **Rust trait 层 = 一等扩展（编译期）**：`trait Extension { id(); register(&ExtensionRegistry) }`，hook 用**分事件方法 + default no-op impl**（typed 的意义就在类型安全；default impl 让 trait 加方法不 breaking）。tool 侧 `#[async_trait] trait ToolHandler`，复用现有 `Tool` 结构（`custom_command: None`），`ToolRegistry` 增加 handler 槽（`RwLock<HashMap<String, Arc<dyn ToolHandler>>>`），`execute_inner` 在 Custom 分支**之前**查槽——executor 的最小侵入点，builtin 路径零改动。故障模型如实写明：进程内 Rust 与 builtin 同信任级（本来就是同进程代码），hook 调用点包一层 `catch_unwind` 转 `HookOutcome::Error`（hook 挂在每轮请求路径上，不该 panic 传染），工具路径不包（panic=bug 应当炸出来）。
+2. **Rust trait 层 = 一等扩展（编译期）**：`trait Extension { id(); 分事件 hook 方法 }`，hook 用**分事件方法 + default no-op impl**（typed 的意义就在类型安全；default impl 让 trait 加方法不 breaking）。tool 侧 `#[async_trait] trait ToolHandler`，复用现有 `Tool` 结构（`custom_command: None`），`ToolRegistry` 增加 handler 槽（`RwLock<HashMap<String, Arc<dyn ToolHandler>>>`），`execute_inner` 在 Custom 分支**之前**查槽——executor 的最小侵入点，builtin 路径零改动。**故障模型照抄 Pi 的两分法**（Pi 细读修正，原文的「统一 catch_unwind」作废）：**工具路径上的 hook/扩展异常 fail-closed**——pre_tool_use 分发 panic 转为拒绝（reason 注明扩展名），与 Pi `agent-session.ts:675` 的「blocking execution」同语义；非工具事件分发 panic 吞掉 + error 日志，与 Pi `runner.ts` emit 的通用模式同语义。工具执行体自身 panic 不包（一等扩展 panic=bug，应当炸出来）——M2 的 WASM guest trap 才转 failure。
 3. **WASM 层 = 第三方扩展（运行时沙箱）**：wasmtime **Component model + WIT**，不手写 ABI——typed 是本设计的核心词，WIT 生成 guest 宿主两端的类型绑定，也是 Rust 官方生态方向（wasi 0.2）。**wasmtime 进 cargo feature（`extension-wasm`）默认关**：wasmtime 编译产物约 20MB 级增量，核心二进制不该为没人用的能力买单；CI 加一个 feature 组合构建防 feature 腐烂。沙箱语义：默认零能力（不开 WASI fs/net），宿主能力经显式 host function 注入（第一版仅 `log`），WASM manifest 声明 `permissions`，未声明的能力调用直接 trap；**fuel/epoch 限时**对齐现有子进程 hook 的超时语义，防死循环；guest trap 一律转 `ToolExecutionResult::failure` / `HookOutcome::Error`，不传染宿主。
 4. **与现有三形态的关系是「并列新增」，不是替换**：settings.json 子进程 hook（生态兼容层，Claude/Pi 脚本直接跑）保留；声明式 `HostExtension`（零代码入口）保留；SDK 是代码形态的第三入口。三者在 `HookManager` 里并列（hook 来源三型），判定优先级复用解析层 rank（§7.3），拒绝语义共用同一对函数（§7.7 收口的 `results_should_proceed`/`results_denial_reason`）——**SDK 不能创造第二种「拒绝」语义**，这是 §7.7 五处收口的直接推论。工具命名空间强制前缀（`ext_<id>_<tool>`），与 MCP 的 `mcp__server__tool` 惯例同构，权限面板可按前缀归组展示。
 5. **信任接线复用已有两道门**：Rust trait 无运行时信任问题（构建期选定）；WASM 走 plugin install（§7.4 的记录/锁/回滚已就位）→ plugin.json 增加 `extension: { wasm, permissions }` 段 → 加载过 workspace trust 门禁（项目级 WASM 在未信任工作区不加载，与 hooks/扩展同一闸）。
-6. **工具上下文的最小化**：`ToolHandler` 拿到的 `&ToolContext` 不暴露 executor 全量能力（否则扩展工具可以递归调任意 builtin，绕过审批链）；第一版给**只读上下文**（working_dir、配置快照）+ 显式声明的 `spawn` 能力（走宿主同一审批/沙箱门禁），把「扩展工具调用别的工具」设计成显式申请而不是默认拥有。
+6. **工具上下文的最小化（M1）与 executeTool 走管线（M2+，Pi 细读修正）**：M1 的 `ToolHandler` 拿到的 `&ToolContext` 保持只读事实（working_dir、配置快照），不暴露 executor 全量能力。**工具调工具**：Pi 的答案是允许但强制走「与模型发起的调用相同的 validation、hooks、permission 检查」（`types.ts:383`），调用 id 记 `<parent>/<n>`、不进 transcript——堵不如疏，SinoCode 的 `executeTool` 能力按此设计，但 M1 不做（父子记账与 transcript 隔离是独立工程，登记为 M2+ 能力项），M1 阶段扩展工具需要 spawn 时走宿主同一审批/沙箱门禁。
 
 **分阶段落地（拍板点）**：
 
-- **M1：Rust trait 内核（约 3–5 天，零新依赖）**——`Extension`/`ToolHandler` trait + `ExtensionRegistry` + `ToolRegistry` handler 槽 + `HookManager` 第三 hook 源 + 一个内置示例扩展（如会话内 recall 工具）+ 测试。验收：executor 注册 handler 后 `execute` 走 trait 路径；trait hook 的 deny 与子进程 hook 走同一条批处理判定；deny > 授权的优先级不变（§9.10 语义）。
+- **M1：Rust trait 内核（约 3–5 天，零新依赖）**——`Extension`/`ToolHandler` trait + `ExtensionRegistry` + `ToolRegistry` handler 槽 + `HookManager` 第三 hook 源 + 一个内置示例扩展（如会话内 recall 工具）+ 测试。验收：executor 注册 handler 后 `execute` 走 trait 路径；trait hook 的 deny 与子进程 hook 走同一条批处理判定；deny > 授权的优先级不变（§9.10 语义）。→ **已完成（本批，见下方实施状态）**
 - **M2：WASM runtime（约 1–2 周，feature flag）**——wasmtime 依赖 + WIT 0.1 定义（`sinocode:extension` package，版本化起步）+ guest SDK crate + fuel/epoch 限时 + host function 注入 + Rust 写的示例 guest（pre-tool-use 审计）。验收：guest trap 不带崩宿主；fuel 超限可控；未声明能力 trap；开/关 feature 两个构建都过全量门禁。
 - **M3：分发与版本（约 1 周）**——plugin.json 扩展段 + 安装链路（复用 §7.4）+ `plugin list` 展示扩展能力与权限 + WIT 版本协商（宿主拒绝不兼容 package 版本并给可读错误）。
 
 **已知风险**：wasmtime 的体积与编译时间（feature flag + CI 组合构建缓解）；`ToolRegistry` handler 槽与既有 `RwLock` 注册路径的并发语义（同锁同风格，无新机制）；WIT 演进纪律（package 版本化 + 宿主兼容检查，宁可拒绝加载不可静默错解）；WASM 生态冷启动（没有 guest 生态时 feature 无人开——所以 M1 先行，Rust trait 承载第一波真实需求，M2 由需求牵引）。
+
+**M1 实施状态（已完成，本批）**：
+
+- **工具面（`sinocode-tools`）**：`ToolHandler` trait（`registry/handler.rs:32`，`async fn execute(name, args, &ToolContext)`，context 只读、不含 executor——executeTool 走管线按设计稿列 M2+）+ `ToolHandlerRegistration`（定义与执行体成对，分开注册会漂移）+ `ToolRegistry` 的 handler 槽（`registry/mod.rs:103`，`RwLock<HashMap<String, Arc<dyn ToolHandler>>>`）。注册入口 `register_handler_tool`（`registry/mod.rs:342`）**成对收口**：定义注册失败（撞 builtin 名报 `NameConflict`，不覆盖——扩展工具顶掉 builtin 是装配错误）时执行体不入槽；注销 `unregister_handler_tool`（`handler.rs:69`）两者一并移除。executor 分流在 Custom 子进程分支**之前**（`impl_core.rs:1225` 起 6.4 分支）：命中即进程内调用，超时包裹与子进程路径同语义（future 被丢弃 + 超时 failure），权限门禁照常（前置检查读 Tool 定义）。
+- **Hook 面（`sinocode-plugins/src/sdk.rs`，667 行）**：`Extension` trait（`:82`）——`id()` + **20 个分事件方法全量 + default no-op**（参数按事件拆成明确类型，不是 `HookContext` 大杂烩；trait 增方法不 breaking）+ `tools()`（返回裸名注册项，前缀由宿主加）。返回统一 `ExtensionHookOutcome`（`:28`：Silent/Deny/AdditionalContext/ModifiedInput），分发层折叠成与子进程 Hook **同形**的 `HookResult`。`ExtensionRegistry`（`:238`）id 去重（幂等）+ `dispatch`（`:270`）panic 两分法（`is_tool_event` `:327`：工具路径 panic → 拒绝并注明扩展名，非工具路径 panic → 跳过 + error 日志；`futures::FutureExt::catch_unwind(AssertUnwindSafe)`）。
+- **接线（零消费点改动）**：`HookManager` 增 `extensions` 字段（`hooks/mod.rs:459`）+ `register_extension`（`:491`，&self + 内部锁，装配重跑安全）；`execute_hooks` 开头先分发扩展、结果插最前（`:734`）——**§7.7 收口的五处批处理判定零改动**，扩展的 deny/改写/附加上下文自动走与子进程钩子完全相同的消费路径，「SDK 不创造第二种拒绝语义」由结构保证而非纪律约束。空表零开销（一次判空）。顺序是刻意选择：一等扩展可信级最高且先产出 deny reason 可省后续 spawn；子进程 Hook 仍全部执行（不引入短路变更，测试钉住）。
+- **示例扩展 = 测试夹具**（设计稿的「内置示例扩展」修正为夹具形态：生产二进制不带演示功能）：`DenyRunCommand`/`RewriteArgsExt`/`PanicExt`/`EchoHandler`/`HangingHandler`。
+- **测试（+11）**：tools 4 项（进程内执行结果确来自 trait 而非模板路径、撞名时执行体不入槽的成对语义、注销成对移除、超时终止同子进程路径）；plugins 7 项（deny 折叠含 `ext:` 前缀与 reason、`ModifiedInput` 原样到达 HookResult、工具路径 panic fail-closed、非工具 panic 吞掉、id 去重、HookManager 合并顺序 + 与子进程钩子并存且经**同一** `results_should_proceed` 判定、空表 no-op）。
+- **验证**：`cargo test --workspace --lib --bins` **3,646 通过 / 0 失败**（3,635 + 11）；`cargo clippy -p sinocode-tools -p sinocode-plugins --all-targets --no-deps -- -D warnings` 零告警（`double_must_use` 两处豁免：async_trait 给返回 Result/带 must_use 语义返回值的 async 方法叠 `#[must_use]`，trait 级 allow 注明原因）；棘轮 478 文件 / 10 预警无新增（`sdk.rs` 667 行、`handler.rs` 83 行）。
+- **已知边界**：①`ExtensionRegistry` 已在 `HookManager` 就位但**生产装配零注册**（无生产扩展，行为零变化——既有 hook 测试全绿是证据）；②`Extension::tools()` 尚无消费方（装配方接线随 M2/M3 的 manifest 驱动装配一起做，`ext_<id>_` 前缀规则那时强制）；③panic 隔离用 `AssertUnwindSafe`——跨 await 的内部可变性由实现方自行保证（与 Pi 对 handler 无隔离约束一致，文档写在 trait 处）；④executeTool 走管线（父子调用记账）未做，M2+。
 
 ---
 

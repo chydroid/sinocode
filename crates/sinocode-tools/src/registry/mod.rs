@@ -14,8 +14,12 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+mod handler;
+
+pub use handler::{ToolHandler, ToolHandlerRegistration};
 
 /// MCP 服务器按需工具目录条目（v1.0.477 方案 A）
 ///
@@ -91,6 +95,12 @@ pub struct ToolRegistry {
     /// 展开后整个会话内保持（工具留在活跃表）。重复展开为 no-op，
     /// 既省重复开销，也保证 append-only 不扰动既有工具相对顺序。
     mcp_expanded: RwLock<Vec<String>>,
+
+    /// 进程内扩展工具的执行体槽（§7.8 M1，handler.rs）
+    ///
+    /// 键与活跃工具表同名：定义在 `tools`（进模型清单、走权限门禁），
+    /// 执行体在此。executor 在 Custom 子进程分支之前查槽，命中即进程内调用。
+    handlers: RwLock<HashMap<String, Arc<dyn ToolHandler>>>,
 }
 
 impl ToolRegistry {
@@ -105,6 +115,7 @@ impl ToolRegistry {
             category_index: RwLock::new(HashMap::new()),
             mcp_catalog: RwLock::new(BTreeMap::new()),
             mcp_expanded: RwLock::new(Vec::new()),
+            handlers: RwLock::new(HashMap::new()),
         }
     }
 
@@ -320,6 +331,21 @@ impl ToolRegistry {
             .push(name.clone());
 
         tracing::debug!("注册工具: {}", name);
+        Ok(())
+    }
+
+    /// 注册扩展工具（定义 + 执行体成对，§7.8 M1，handler.rs）
+    ///
+    /// 名字冲突语义与 [`Self::register`] 一致（同名报 `NameConflict`，不覆盖——
+    /// 扩展工具撞 builtin 名是装配错误，静默覆盖会把 builtin 顶掉）。
+    /// 定义注册失败时 handler 不入槽：两者要么都进、要么都不进。
+    pub fn register_handler_tool(&self, registration: ToolHandlerRegistration) -> ToolResult<()> {
+        let name = registration.tool.name.clone();
+        self.register(registration.tool)?;
+        self.handlers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name, registration.handler);
         Ok(())
     }
 

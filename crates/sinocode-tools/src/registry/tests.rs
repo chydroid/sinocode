@@ -681,3 +681,128 @@ fn test_list_mcp_servers_registered() {
     let registry = ToolRegistry::default();
     assert!(!registry.contains("list_mcp_servers"));
 }
+
+// ── 进程内扩展工具 handler 槽（§7.8 M1）──
+
+/// 固定回显的测试执行体：把工具名拼进结果，验证调用真的走到了 trait
+struct EchoHandler;
+
+#[async_trait::async_trait]
+impl ToolHandler for EchoHandler {
+    async fn execute(
+        &self,
+        tool_name: &str,
+        _args: &serde_json::Value,
+        _context: &crate::types::ToolContext,
+    ) -> crate::error::ToolResult<crate::types::ToolExecutionResult> {
+        Ok(crate::types::ToolExecutionResult::success(
+            tool_name,
+            format!("echo:{tool_name}"),
+        ))
+    }
+}
+
+fn handler_tool(name: &str) -> ToolHandlerRegistration {
+    ToolHandlerRegistration {
+        tool: simple_tool(name, false),
+        handler: std::sync::Arc::new(EchoHandler),
+    }
+}
+
+#[tokio::test]
+async fn handler_tool_executes_in_process_via_trait() {
+    let registry = ToolRegistry::new();
+    registry
+        .register_handler_tool(handler_tool("ext_demo_echo"))
+        .unwrap();
+    assert_eq!(registry.handler_tool_count(), 1);
+    assert!(registry.handler_for("ext_demo_echo").is_some());
+
+    let executor =
+        crate::executor::ToolExecutor::new(std::sync::Arc::new(registry), Default::default());
+    let result = executor
+        .execute("ext_demo_echo", &serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(result.success, "执行应成功: {:?}", result.error);
+    assert_eq!(
+        result.content.as_deref(),
+        Some("echo:ext_demo_echo"),
+        "结果必须来自进程内 trait 而不是子进程模板路径"
+    );
+}
+
+#[tokio::test]
+async fn handler_tool_conflict_keeps_both_slots_consistent() {
+    let registry = ToolRegistry::new();
+    registry
+        .register(simple_tool("ext_demo_echo", false))
+        .unwrap();
+    // 名字已存在 → register 报 NameConflict，handler 不得入槽（成对语义）
+    let err = registry.register_handler_tool(handler_tool("ext_demo_echo"));
+    assert!(err.is_err(), "撞名必须报错而不是静默覆盖 builtin/既有工具");
+    assert!(
+        registry.handler_for("ext_demo_echo").is_none(),
+        "定义注册失败时执行体不得入槽"
+    );
+    assert_eq!(registry.handler_tool_count(), 0);
+}
+
+#[test]
+fn handler_tool_unregister_removes_both_definition_and_slot() {
+    let registry = ToolRegistry::new();
+    registry
+        .register_handler_tool(handler_tool("ext_demo_echo"))
+        .unwrap();
+
+    assert!(registry.unregister_handler_tool("ext_demo_echo"));
+    assert!(registry.handler_for("ext_demo_echo").is_none());
+    assert!(
+        registry.unregister("ext_demo_echo").is_err(),
+        "定义应已被一并移除"
+    );
+    assert!(
+        !registry.unregister_handler_tool("ext_demo_echo"),
+        "重复注销返回 false"
+    );
+}
+
+#[tokio::test]
+async fn handler_tool_timeout_terminates_like_subprocess_path() {
+    struct HangingHandler;
+
+    #[async_trait::async_trait]
+    impl ToolHandler for HangingHandler {
+        async fn execute(
+            &self,
+            tool_name: &str,
+            _args: &serde_json::Value,
+            _context: &crate::types::ToolContext,
+        ) -> crate::error::ToolResult<crate::types::ToolExecutionResult> {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            Ok(crate::types::ToolExecutionResult::success(
+                tool_name,
+                "不会到达",
+            ))
+        }
+    }
+
+    let mut tool = simple_tool("ext_slow", false);
+    tool.default_timeout_secs = 1; // 测试用 1 秒超时
+    let registry = ToolRegistry::new();
+    registry
+        .register_handler_tool(ToolHandlerRegistration {
+            tool,
+            handler: std::sync::Arc::new(HangingHandler),
+        })
+        .unwrap();
+
+    let executor =
+        crate::executor::ToolExecutor::new(std::sync::Arc::new(registry), Default::default());
+    let result = executor
+        .execute("ext_slow", &serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(!result.success, "超时应转为失败");
+    assert!(result.error.as_deref().unwrap_or("").contains("超时"));
+}

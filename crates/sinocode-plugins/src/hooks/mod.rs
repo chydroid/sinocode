@@ -6,6 +6,7 @@
 // =============================================================================
 
 use crate::error::PluginResult;
+use crate::sdk;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::PathBuf;
@@ -451,12 +452,18 @@ pub struct HookManager {
     ///
     /// 为 None 时，Prompt Hook 回退到关键词匹配。
     llm_provider: Option<Arc<dyn HookLlmProvider>>,
+    /// 进程内一等扩展（§7.8 M1，`sdk` 模块）
+    ///
+    /// 第三 hook 源：`execute_hooks` 先分发扩展（结果排在子进程 Hook
+    /// 之前），拒绝/批处理判定共用同一套规则，SDK 不创造第二种「拒绝」语义。
+    extensions: Arc<sdk::ExtensionRegistry>,
 }
 
 impl fmt::Debug for HookManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HookManager")
             .field("hooks_count", &self.hooks.len())
+            .field("extensions_count", &self.extensions.len())
             .field("settings_path", &self.settings_path)
             .field("project_root", &self.project_root)
             .field("has_llm_provider", &self.llm_provider.is_some())
@@ -472,7 +479,22 @@ impl HookManager {
             settings_path: None,
             project_root: None,
             llm_provider: None,
+            extensions: Arc::new(sdk::ExtensionRegistry::default()),
         }
+    }
+
+    /// 注册进程内一等扩展（§7.8 M1）
+    ///
+    /// 同 id 重复注册返回 false（幂等，装配重跑安全）；注册后扩展的 hook
+    /// 在**所有** `execute_hooks` 调用中生效，工具经 `Extension::tools()`
+    /// 由装配方写入 `ToolRegistry`（不在此处，HookManager 不持有 registry）。
+    pub fn register_extension(&self, extension: Arc<dyn sdk::Extension>) -> bool {
+        self.extensions.register(extension)
+    }
+
+    /// 扩展注册表（装配方用它批量注册 / 读取状态）
+    pub fn extensions(&self) -> &sdk::ExtensionRegistry {
+        &self.extensions
     }
 
     /// 设置项目根目录
@@ -709,6 +731,15 @@ impl HookManager {
 
         let mut results = Vec::new();
 
+        // 进程内一等扩展先分发（§7.8 M1）：结果排在子进程 Hook 之前——
+        // 一等扩展可信级最高，且「全跑再判」的批处理语义下先产出扩展的
+        // deny reason；子进程 Hook 仍然全部执行（不引入短路变更）。
+        // 空表零开销：无扩展时一次判空即返回。
+        if !self.extensions.is_empty() {
+            let ext_results = self.extensions.dispatch(event.clone(), context).await;
+            results.extend(ext_results);
+        }
+
         for hook in &self.hooks {
             // 只处理匹配事件类型的 Hook
             if hook.event != event {
@@ -776,6 +807,7 @@ impl HookManager {
                             settings_path: None,
                             project_root,
                             llm_provider: None,
+                            extensions: Arc::new(sdk::ExtensionRegistry::default()),
                         };
                         match temp_manager
                             .run_hook_command(&command_str, &context_str, timeout_secs)
@@ -918,6 +950,7 @@ impl HookManager {
                         settings_path: None,
                         project_root: project_root.clone(),
                         llm_provider: None,
+                        extensions: Arc::new(sdk::ExtensionRegistry::default()),
                     };
 
                     match temp_manager

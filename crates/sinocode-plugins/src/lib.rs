@@ -18,6 +18,7 @@ pub mod install_record;
 pub mod marketplace;
 pub mod resolution;
 pub mod runtime;
+pub mod sdk;
 pub mod skills;
 pub mod subagents;
 
