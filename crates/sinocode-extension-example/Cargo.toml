@@ -1,0 +1,29 @@
+[package]
+name = "sinocode-extension-example"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "进程内 WASM 扩展的示例 guest（§7.8 M2）：审计 + trap + 死循环三种行为按工具名分支"
+
+# 独立 workspace：不继承父 workspace（wasm32-only 的 cdylib，host 构建不碰它）
+[workspace]
+
+# 刻意不加入 workspace members（wasm32-only 的 cdylib，host 构建不碰它）。
+# 构建（产出 fixtures 用 wasm）：
+#   cargo build --manifest-path crates/sinocode-extension-example/Cargo.toml \
+#     --target wasm32-unknown-unknown --release
+# 产物复制到 crates/sinocode-plugins/tests/fixtures/audit-guest.wasm
+#   （rustup target add wasm32-unknown-unknown 一次性安装）
+#
+# 为什么是 wasm32-unknown-unknown 而不是 wasm32-wasip2：
+# wasip2 target 的 std 会向 component 注入 wasi:io/poll import（任务调度支撑），
+# 与「零能力沙箱」（§7.8：未声明的能力在链接期就不存在）冲突；unknown-unknown
+# + no_std 产出**零 WASI import** 的 component——guest 的能力面 = 宿主
+# linker 显式提供的 host function（当前仅 log）。
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# 关 async/std：no_std guest 不需要 futures/tokio 支撑（那是 host 侧的事）
+wit-bindgen = { version = "0.46", default-features = false, features = ["macros", "realloc", "std"] }

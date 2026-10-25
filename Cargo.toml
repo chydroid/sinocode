@@ -87,6 +87,15 @@ subtle = "2"
 futures = "0.3"
 async-trait = "0.1"
 
+# ── WASM 运行时（§7.8 M2：sinocode-plugins 的 extension-wasm feature，默认关）──
+# 只开 component-model(+async)+runtime+cranelift+async：不开缓存/池化
+#（wasmtime 50 起 feature 名为 component-model*）
+wasmtime = { version = "50", default-features = false, features = ["runtime", "component-model", "component-model-async", "cranelift", "async"] }
+# WASI 宿主实现（wasm32-wasip2 guest 的 std 注入 io/poll 与 clocks）——
+# 沙箱能力面 = WasiCtx 空配置（无预开目录/socket/env/args，实体能力零资源），
+# 见 §7.8 M2 的语义说明
+wasmtime-wasi = { version = "50", default-features = false, features = ["p2"] }
+
 # ── 数据存储 ──
 rusqlite = { version = "0.32", features = ["bundled"] }
 

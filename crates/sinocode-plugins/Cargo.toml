@@ -41,6 +41,15 @@ tempfile = { workspace = true }
 sinocode-tools = { workspace = true }
 # sinocode-sandbox 已移除：未直接使用
 
+# 进程内 WASM 扩展运行时（§7.8 M2，extension-wasm feature 默认关——
+# wasmtime 约 20MB 编译增量不进核心二进制，见报告 §7.8 设计稿）
+wasmtime = { workspace = true, optional = true }
+# WASI 宿主实现（空 WasiCtx 配置 = 零实体能力，见 §7.8 M2）
+wasmtime-wasi = { workspace = true, optional = true }
+
+[features]
+extension-wasm = ["dep:wasmtime", "dep:wasmtime-wasi"]
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 pretty_assertions = { workspace = true }

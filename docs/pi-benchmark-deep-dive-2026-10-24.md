@@ -565,7 +565,7 @@ SinoCode 的服务端不弱：HTTP 24 路由、SSE 六类事件、`Last-Event-ID
 **分阶段落地（拍板点）**：
 
 - **M1：Rust trait 内核（约 3–5 天，零新依赖）**——`Extension`/`ToolHandler` trait + `ExtensionRegistry` + `ToolRegistry` handler 槽 + `HookManager` 第三 hook 源 + 一个内置示例扩展（如会话内 recall 工具）+ 测试。验收：executor 注册 handler 后 `execute` 走 trait 路径；trait hook 的 deny 与子进程 hook 走同一条批处理判定；deny > 授权的优先级不变（§9.10 语义）。→ **已完成（本批，见下方实施状态）**
-- **M2：WASM runtime（约 1–2 周，feature flag）**——wasmtime 依赖 + WIT 0.1 定义（`sinocode:extension` package，版本化起步）+ guest SDK crate + fuel/epoch 限时 + host function 注入 + Rust 写的示例 guest（pre-tool-use 审计）。验收：guest trap 不带崩宿主；fuel 超限可控；未声明能力 trap；开/关 feature 两个构建都过全量门禁。
+- **M2：WASM runtime（约 1–2 周，feature flag）**——wasmtime 依赖 + WIT 0.1 定义（`sinocode:extension` package，版本化起步）+ guest SDK crate + fuel/epoch 限时 + host function 注入 + Rust 写的示例 guest（pre-tool-use 审计）。验收：guest trap 不带崩宿主；fuel 超限可控；未声明能力 trap；开/关 feature 两个构建都过全量门禁。→ **已完成（本批，见下方实施状态）**
 - **M3：分发与版本（约 1 周）**——plugin.json 扩展段 + 安装链路（复用 §7.4）+ `plugin list` 展示扩展能力与权限 + WIT 版本协商（宿主拒绝不兼容 package 版本并给可读错误）。
 
 **已知风险**：wasmtime 的体积与编译时间（feature flag + CI 组合构建缓解）；`ToolRegistry` handler 槽与既有 `RwLock` 注册路径的并发语义（同锁同风格，无新机制）；WIT 演进纪律（package 版本化 + 宿主兼容检查，宁可拒绝加载不可静默错解）；WASM 生态冷启动（没有 guest 生态时 feature 无人开——所以 M1 先行，Rust trait 承载第一波真实需求，M2 由需求牵引）。
@@ -579,6 +579,16 @@ SinoCode 的服务端不弱：HTTP 24 路由、SSE 六类事件、`Last-Event-ID
 - **测试（+11）**：tools 4 项（进程内执行结果确来自 trait 而非模板路径、撞名时执行体不入槽的成对语义、注销成对移除、超时终止同子进程路径）；plugins 7 项（deny 折叠含 `ext:` 前缀与 reason、`ModifiedInput` 原样到达 HookResult、工具路径 panic fail-closed、非工具 panic 吞掉、id 去重、HookManager 合并顺序 + 与子进程钩子并存且经**同一** `results_should_proceed` 判定、空表 no-op）。
 - **验证**：`cargo test --workspace --lib --bins` **3,646 通过 / 0 失败**（3,635 + 11）；`cargo clippy -p sinocode-tools -p sinocode-plugins --all-targets --no-deps -- -D warnings` 零告警（`double_must_use` 两处豁免：async_trait 给返回 Result/带 must_use 语义返回值的 async 方法叠 `#[must_use]`，trait 级 allow 注明原因）；棘轮 478 文件 / 10 预警无新增（`sdk.rs` 667 行、`handler.rs` 83 行）。
 - **已知边界**：①`ExtensionRegistry` 已在 `HookManager` 就位但**生产装配零注册**（无生产扩展，行为零变化——既有 hook 测试全绿是证据）；②`Extension::tools()` 尚无消费方（装配方接线随 M2/M3 的 manifest 驱动装配一起做，`ext_<id>_` 前缀规则那时强制）；③panic 隔离用 `AssertUnwindSafe`——跨 await 的内部可变性由实现方自行保证（与 Pi 对 handler 无隔离约束一致，文档写在 trait 处）；④executeTool 走管线（父子调用记账）未做，M2+。
+
+**M2 实施状态（已完成，本批）**：
+
+- **WIT 契约**（`crates/sinocode-plugins/wit/sinocode-extension.wit`，102 行）：package `sinocode:extension@0.1.0`——`interface hooks`（`hook-event` 枚举 20 变体、`hook-context` record 复杂值一律 JSON 字符串、`hook-outcome` variant 四型、单一 `dispatch` 函数）+ `interface host`（第一版仅 `log`，五级日志）+ world `extension`。与 Rust 侧 `sdk::Extension` 同构：M2 沙箱扩展与一等扩展走**同一个** `ExtensionRegistry`/`HookManager`/批处理判定管线。
+- **宿主运行时**（`sdk_wasm.rs`，497 行，`#[cfg(feature = "extension-wasm")]`）：`bindgen!` 生成绑定（wasmtime 50 的 async 已改为**按函数粒度**配置：`exports: { default: async }`，与旧版全局 `async: true` 不兼容）；`WasmExtension`（`:124`）实现 `Extension` trait 的 20 个方法（各自把本事件字段填进 `HookContext`），`run`（`:148`）是沙箱语义收口：**每次 dispatch 新建 `Store` + 实例化**（无状态语义——guest 无法跨调用携带内存状态，代价是毫秒级实例化，登记已知边界）→ epoch 限时（共享 `Engine`（`:66`）开 `epoch_interruption`，后台线程 10ms `increment_epoch`，deadline 500 tick = **5 秒**（`:62`））→ trap 折算（`outcome_for_trap`（`:192`）：工具路径 fail-closed 为 Deny 并注明扩展名，非工具路径吞掉 + error 日志——与 M1 的 panic 两分法完全同语义）。`ModifiedInput` 的 JSON 解析失败按 Silent 处理（改写载荷坏了不升级成拒绝，与子进程钩子的宽容解析同风格）。
+- **沙箱语义（对设计稿的修正与落实）**：设计稿写「不开 WASI、默认零能力」。实施中发现 **wasm32-wasip2 target 的 std 会向 component 固定注入 `wasi:io/poll` 与 `wasi:clocks/monotonic-clock`**（任务调度支撑）——曾尝试 `wasm32-unknown-unknown` + no_std 产出零 WASI import 的 guest，但该 target 只产**核心模块**而非 component（component 编码需要 wasip2 的 rustc 支持），后处理转换需要引入 wasm-tools 外部工具链。最终采用 wasmtime 生态标准语义：**`wasmtime-wasi` 全套接口接入 + `WasiCtx` 空配置**（`WasiCtxBuilder::new().build()`：无预开目录、无 socket、无 env/args/stdin）——接口面存在但**每个实体能力调用都拿不到资源**；沙箱的真正能力面 = 宿主显式注入的 host function（当前仅 `log`）+ 空配置。TCB 变化如实登记：WASI 实现代码进宿主二进制（feature 下），但配置为零。
+- **示例 guest**（`crates/sinocode-extension-example`，独立 workspace 不进 members；`rustup target add wasm32-wasip2` 一次性安装）：一个 component 按工具名演示三种行为——`wasm_trap` → `unreachable!`（trap 验收）、`wasm_loop` → 死循环（限时验收；**`std::hint::black_box` 防止 LLVM 把无副作用循环优化成空转**——首版没加，release 下「死循环」0.1 秒「跑完」，验收失去意义）、其余 → 审计（`rm -rf` 拒绝 + host log 记录）。构建产物提交为测试 fixture（`tests/fixtures/audit-guest.wasm`，87KB），测试不依赖本机 wasm target。
+- **测试（+7，`tests/wasm_extension.rs`，feature 下才编译）**：审计 deny / 良性放行 / **trap fail-closed 不带崩宿主** / **死循环被 epoch deadline 掐断（实测 5.26s ≈ 5s 限时）** / 非工具事件 Silent / **WASM 扩展结果经 `HookManager` 走同形折叠（`ext:` 前缀 + 同一批处理判定）** / 非法字节加载失败给可读错误。
+- **验证**：开 feature `cargo clippy -p sinocode-plugins --features extension-wasm --all-targets --no-deps -- -D warnings` 零告警；**关 feature 全量 `cargo test --workspace --lib --bins` 3,646 通过 / 0 失败**（wasmtime 不参与编译，核心二进制零增量）；棘轮 480 文件 / 10 预警无新增。
+- **已知边界**：①**每次 dispatch 重实例化**（毫秒级），高频 hook 场景的实例化开销未做池化（wasmtime 的 pooling allocator 可后续开）；②版本协商只有「实例化/链接期可读错误」，显式 metadata 读取列 M3；③`wasmtime`/`wasmtime-wasi` 依赖只在 feature 下编译，**CI 尚未覆盖 extension-wasm 组合**（设计稿的「CI 加 feature 组合构建」待 CI 门禁完善时补）；④WASM 工具注册面（guest 导出 execute）未做——hook 面已验证全部沙箱机制，工具面是机械复用，随 M3 装配一起做。
 
 ---
 

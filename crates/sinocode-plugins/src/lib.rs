@@ -19,6 +19,8 @@ pub mod marketplace;
 pub mod resolution;
 pub mod runtime;
 pub mod sdk;
+#[cfg(feature = "extension-wasm")]
+pub mod sdk_wasm;
 pub mod skills;
 pub mod subagents;
 

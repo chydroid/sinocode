@@ -405,6 +405,40 @@ impl HookContext {
         self
     }
 
+    /// 设置用户输入
+    pub fn with_user_input(mut self, input: impl Into<String>) -> Self {
+        self.user_input = Some(input.into());
+        self
+    }
+
+    /// 设置工具结果（PostToolUse / PostToolUseFailure）
+    pub fn with_tool_result(mut self, result: serde_json::Value) -> Self {
+        self.tool_result = Some(result);
+        self
+    }
+
+    /// 可选会话 ID（None 保持不变）
+    pub fn with_session_id_opt(mut self, id: Option<&str>) -> Self {
+        if let Some(id) = id {
+            self.session_id = Some(id.to_string());
+        }
+        self
+    }
+
+    /// 可选用户输入（None 保持不变）
+    pub fn with_user_input_opt(mut self, input: Option<&str>) -> Self {
+        if let Some(input) = input {
+            self.user_input = Some(input.to_string());
+        }
+        self
+    }
+
+    /// 可选轮次号（None 保持不变）
+    pub fn with_turn_iteration_opt(mut self, iteration: Option<u32>) -> Self {
+        self.turn_iteration = iteration.or(self.turn_iteration);
+        self
+    }
+
     /// 序列化为 JSON（传给 Hook 命令的 stdin）
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::to_value(self).unwrap_or_else(|_| serde_json::json!({}))

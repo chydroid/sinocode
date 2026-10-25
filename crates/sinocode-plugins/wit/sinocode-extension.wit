@@ -1,0 +1,102 @@
+// =============================================================================
+// SinoCode 进程内扩展 WIT 契约（§7.8 M2）
+// =============================================================================
+// world `extension`：WASM guest 扩展的导出/导入面。与 Rust 一等扩展
+// （`sdk::Extension` trait）同构——hook 分事件、outcome 统一折叠。
+//
+// 沙箱语义（默认零能力）：
+// - guest 只能 import 本文件的 `host` interface（第一版仅 `log`）；
+// - 不开 WASI：guest 想读写文件/网络，链接期就失败（未声明的能力不存在）；
+// - 宿主按 epoch 限时每次 dispatch，超限 trap 由宿主折算为拒绝（fail-closed）。
+//
+// 版本纪律：package 版本化起步（0.1.0），component 的 import/export 面与
+// 宿主 bindgen 类型不匹配时在实例化期报可读错误（宁可拒绝不可静默错解）；
+// 显式 metadata 版本协商列 M3。
+
+package sinocode:extension@0.1.0;
+
+/// 宿主提供的能力（guest 显式 import 才能调用）
+interface host {
+    /// 日志级别（对齐 tracing 的常用五级，取子集）
+    enum log-level {
+        error,
+        warn,
+        info,
+        debug,
+        trace,
+    }
+
+    /// 写日志。宿主侧转发到 tracing，并附扩展 id 前缀。
+    log: func(level: log-level, message: string);
+}
+
+/// guest 导出的 hook 处理面
+///
+/// 单一 `dispatch` 函数而非分事件函数：guest 侧自行 match（与宿主
+/// `dispatch_one` 同构），WIT 面最小且事件增减只动枚举不动签名。
+///
+/// 事件/载荷/结果的类型约定（与 `sinocode-plugins::hooks` 的 Rust 侧一一对应）：
+/// - `hook-event`：20 个事件，kebab-case；
+/// - `hook-context`：`HookContext` 的字段直映，复杂值一律 JSON 字符串
+///   （component 类型系统里不引入 JSON 值类型，guest 用自带 JSON 库解析）；
+/// - `hook-outcome`：`ExtensionHookOutcome` 的对应物。
+interface hooks {
+    /// Hook 生命周期事件
+    enum hook-event {
+        pre-tool-use,
+        post-tool-use,
+        post-tool-use-failure,
+        user-prompt-submit,
+        prepare-request,
+        prepare-next-turn,
+        stop,
+        finish-turn,
+        session-start,
+        session-stop,
+        notification,
+        subagent-start,
+        subagent-stop,
+        task-completed,
+        pre-compact,
+        post-compact,
+        pre-checkpoint,
+        post-rewind,
+        permission-request,
+        permission-denied,
+    }
+
+    /// 事件载荷（按事件只填相关字段，guest 自行按 event 取）
+    record hook-context {
+        tool-name: option<string>,
+        /// 工具入参（PreToolUse / PostToolUse）；JSON 对象字符串
+        tool-args: option<string>,
+        /// 工具结果（PostToolUse）或错误（PostToolUseFailure）；JSON 字符串
+        tool-result: option<string>,
+        user-input: option<string>,
+        session-id: option<string>,
+        file-path: option<string>,
+        turn-iteration: option<u32>,
+        /// 轮次统计（FinishTurn）；JSON 字符串
+        turn-stats: option<string>,
+    }
+
+    /// Hook 介入结果
+    variant hook-outcome {
+        /// 不介入
+        silent,
+        /// 拒绝（携带原因）
+        deny(string),
+        /// 放行并附加上下文
+        additional-context(string),
+        /// 放行并改写输入（PreToolUse 整体替换 / PrepareRequest 请求参数；JSON 字符串）
+        modified-input(string),
+    }
+
+    dispatch: func(event: hook-event, context: hook-context) -> hook-outcome;
+}
+
+/// 扩展 world：guest 必须导出 `hooks`，按需 import `host`
+world extension {
+    import host;
+    export hooks;
+}
