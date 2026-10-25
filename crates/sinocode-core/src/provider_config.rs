@@ -297,6 +297,9 @@ pub fn upsert_provider(
             providers.push(ProviderEntry {
                 name: name.clone(),
                 provider_type: req.provider_type,
+                // GUI 的自定义提供商仍走默认映射（OpenAI 兼容）；显式协议
+                // 声明目前只在 config.toml 手写
+                api: None,
                 model: resolved_model.clone(),
                 available_models: models,
                 api_key_env,
@@ -479,6 +482,7 @@ mod tests {
             ProviderEntry {
                 name: "alpha".into(),
                 provider_type: "custom".into(),
+                api: None,
                 model: "a-model".into(),
                 available_models: vec!["a-model".into()],
                 api_key_env: None,
@@ -492,6 +496,7 @@ mod tests {
             ProviderEntry {
                 name: "beta".into(),
                 provider_type: "openai".into(),
+                api: None,
                 model: "b-model".into(),
                 available_models: vec!["b-model".into()],
                 api_key_env: None,

@@ -613,6 +613,8 @@ Pi 把 80% 工程量投入「模型数据与协议表达力」；SinoCode 把工
 
 新增 provider 要改五处：枚举、`as_str`、工厂、构造函数、models.dev 映射（`provider/types.rs:9-54`、`provider/mod.rs:67-95`、`pricing.rs:124-149`）。**借法**：把「协议实现」与「厂商标识」解耦，配置声明 `api` 类型 + `compat` 覆盖，新增厂商尽量零代码。8–12 人日，长期收益最大。
 
+**首段收口（v1.0.505 第二批，已完成）**：`ProviderEntry` 新增 `api: Option<String>`（`config.rs:331`）——「协议实现」与「厂商标识」正式解耦。`create_provider_from_entry` 开头加协议快速路径：`api = "openai"|"anthropic"` 时跳过厂商 match 直接选实现（key 池包装收口为 `wrap_key_pool:2306` 供两条路径共用），`provider_type` 从此只是厂商标识——自定义厂商名接 Anthropic 兼容端点（自建代理/私有部署）**零代码**；内建厂商名也可被 `api` 覆盖重定向。拼写错误在创建时报错（不静默回落，`api_declaration_typo_fails_loudly` 钉住）；缺省 `None` 走历史映射，行为完全向后兼容。`create_router` 的路由参数判断同步（`config.rs:1838`：显式 `api="anthropic"` 与内建 anthropic 同一套 RouterConfig）。config.toml 示例段已补。**刻意留在后面的**：`compat` 键的请求级覆盖（改请求体字段）、`ProviderType::Custom` 枚举透传（让 pricing/models.dev 识别自定义厂商）——那是同一方向的第二段，本段只解「新增厂商必须改代码」这一半。验证：config 新增 4 测（未知厂商走 anthropic 协议、None 回落不变、拼写早失败、TOML round-trip）；CLI/GUI/core 全部 `ProviderEntry` 构造点补 `api: None`（13 处），全量 lib+bins 3,592 通过。
+
 ---
 
 ## 9. TUI / GUI 交互

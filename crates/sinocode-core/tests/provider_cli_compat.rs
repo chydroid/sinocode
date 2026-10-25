@@ -46,6 +46,7 @@ fn entry(name: &str, model: &str) -> ProviderEntry {
     ProviderEntry {
         name: name.to_string(),
         provider_type: "openai".to_string(),
+        api: None,
         model: model.to_string(),
         available_models: vec![model.to_string()],
         api_key_env: None,

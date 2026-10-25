@@ -1029,6 +1029,7 @@ mod tests {
         ProviderEntry {
             name: name.to_string(),
             provider_type: "openai".to_string(),
+            api: None,
             model: "m".to_string(),
             available_models: vec!["m".to_string()],
             api_key_env: api_key_env.map(|s| s.to_string()),

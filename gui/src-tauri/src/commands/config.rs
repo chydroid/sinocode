@@ -405,6 +405,8 @@ pub(crate) async fn add_custom_provider(
     config.general.providers.push(ProviderEntry {
         name: name.clone(),
         provider_type: "openai".to_string(),
+        // GUI 向导建的都是 OpenAI 兼容端点；显式协议声明目前只在 config.toml 手写
+        api: None,
         model: default_model,
         available_models: models,
         api_key_env: None,
@@ -1501,6 +1503,7 @@ pub(crate) async fn set_config(
                         config.general.providers.push(ProviderEntry {
                             name: provider_name,
                             provider_type,
+                            api: None,
                             model,
                             available_models: Vec::new(),
                             api_key_env: None,

@@ -316,6 +316,20 @@ pub struct ProviderEntry {
     /// 提供商类型（"openai", "anthropic", "ollama", "deepseek", "qwen", "zhipu", "wenxin" 等）
     pub provider_type: String,
 
+    /// 协议声明（"openai" / "anthropic"）：该条目走哪个协议**实现**，与
+    /// `provider_type` 的厂商标识解耦（§8.7 compat 配置化第一步）。
+    ///
+    /// - 缺省（None）：按现有 `provider_type` 映射选实现——未知类型回落
+    ///   OpenAI 兼容（历史行为，完全向后兼容）。
+    /// - `Some("anthropic")`：无论 `provider_type` 是什么（自定义网关名、
+    ///   内建厂商名都行）都走 Anthropic 协议实现——自建 Anthropic 兼容
+    ///   端点（代理/私有部署）从此**零代码**接入，此前唯一的出口是改
+    ///   代码加枚举。base_url/model/keys 照常从本条目取。
+    /// - `Some("openai")`：同理强制 OpenAI 协议。
+    /// - 其他值：配置解析后创建时报错（拼写错误早失败，不静默回落）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
+
     /// 默认模型名称
     pub model: String,
 
@@ -1702,6 +1716,18 @@ api_key_env = "OPENAI_API_KEY"
 # model = "claude-sonnet-4-20250514"
 # api_key_env = "ANTHROPIC_API_KEY"
 
+# 协议声明（api）：自定义厂商接 Anthropic/OpenAI 兼容端点，零代码。
+# api 缺省时按 provider_type 的内建映射选实现；显式声明后 provider_type
+# 只作厂商标识（展示/记录），协议实现以 api 为准。合法值 "openai"/"anthropic"，
+# 其他值在创建提供商时报错（拼错早失败，不静默回落）。
+# [[general.providers]]
+# name = "my-gateway"
+# provider_type = "my-vendor"      # 自定义厂商标识（仅展示用）
+# api = "anthropic"                # 走 Anthropic 协议实现（自建兼容端点）
+# model = "claude-proxy-1"
+# base_url = "https://gw.internal/anthropic"
+# api_key_env = "MY_GATEWAY_KEY"
+
 # [[general.providers]]
 # name = "deepseek"
 # provider_type = "deepseek"
@@ -1807,10 +1833,14 @@ port = 9876
             for entry in &self.general.providers {
                 match create_provider_from_entry(self, entry) {
                     Ok(provider) => {
-                        // 根据提供商类型选择路由配置
-                        let route_config = match entry.provider_type.as_str() {
-                            "anthropic" => Some(RouterConfig::anthropic()),
-                            _ => None,
+                        // 根据协议选择路由配置：显式声明 api 走 anthropic 的条目
+                        // 与内建 anthropic 同一套路由参数（§8.7 快速路径同步）
+                        let is_anthropic = entry.api.as_deref() == Some("anthropic")
+                            || (entry.api.is_none() && entry.provider_type == "anthropic");
+                        let route_config = if is_anthropic {
+                            Some(RouterConfig::anthropic())
+                        } else {
+                            None
                         };
                         router.add_provider(&entry.name, provider, route_config);
                         info!(
@@ -2050,6 +2080,41 @@ pub fn create_provider_from_entry(
                 .map(|key| key.to_string())
         });
 
+    // 协议声明快速路径（§8.7 compat 配置化）：`api = "openai"|"anthropic"`
+    // 显式指定协议实现时跳过下面的厂商 match——厂商标识（provider_type）
+    // 从此只用于展示与默认映射，自建兼容端点零代码接入。拼写错误在这里
+    // 早失败，不静默回落。
+    if let Some(api) = entry.api.as_deref().map(str::trim) {
+        let key = keys.first().cloned().unwrap_or_default();
+        let mut provider_config = match api {
+            "openai" => provider_config_with_cache(ProviderConfig::openai(&key), entry),
+            "anthropic" => provider_config_with_cache(ProviderConfig::anthropic(&key), entry),
+            other => {
+                return Err(format!(
+                    "提供商 {} 的 api 声明 '{}' 无法识别（只支持 \"openai\" / \"anthropic\"）",
+                    entry.name, other
+                ));
+            }
+        };
+        provider_config.available_models = entry.available_models.clone();
+        provider_config.default_model = entry.model.clone();
+        if let Some(ref base_url) = entry.base_url {
+            provider_config.base_url = base_url.clone();
+        }
+        provider_config.send_stream_options = entry.send_stream_options;
+        let provider = match api {
+            "anthropic" => Arc::new(
+                AnthropicProvider::new(provider_config)
+                    .map_err(|e| format!("创建提供商 {} 失败: {}", entry.name, e))?,
+            ) as Arc<dyn ModelProvider>,
+            _ => Arc::new(
+                OpenAiProvider::new(provider_config)
+                    .map_err(|e| format!("创建提供商 {} 失败: {}", entry.name, e))?,
+            ) as Arc<dyn ModelProvider>,
+        };
+        return wrap_key_pool(provider, keys, entry);
+    }
+
     let provider: Arc<dyn ModelProvider> = match entry.provider_type.as_str() {
         "openai" => {
             let key = keys
@@ -2228,6 +2293,21 @@ pub fn create_provider_from_entry(
 
     // 多把 key → 包一层轮换池（判定与构造都在 with_key_pool 里，GUI 的
     // rebuild_router 走同一个函数，两条构造路径不会漂移）。
+    Ok(with_key_pool(
+        &entry.name,
+        &entry.provider_type,
+        provider,
+        &keys,
+    ))
+}
+
+/// [`create_provider_from_entry`] 的 key 池包装收口：协议快速路径与厂商
+/// match 路径共用同一段（判定与构造都在 `with_key_pool` 里）。
+fn wrap_key_pool(
+    provider: Arc<dyn ModelProvider>,
+    keys: Vec<String>,
+    entry: &ProviderEntry,
+) -> Result<Arc<dyn ModelProvider>, String> {
     Ok(with_key_pool(
         &entry.name,
         &entry.provider_type,
@@ -2558,6 +2638,7 @@ mod tests {
         config.general.providers.push(ProviderEntry {
             name: "ECloud".to_string(),
             provider_type: "openai".to_string(),
+            api: None,
             model: "cm-code-latest".to_string(),
             available_models: vec!["cm-code-latest".to_string()],
             api_key_env: Some("SINOCODE_TEST_CUSTOM_KEY_324".to_string()),
@@ -2648,6 +2729,7 @@ poolprov = ["sk-first", "sk-second", "sk-first"]
         config.general.providers.push(ProviderEntry {
             name: "poolenv".to_string(),
             provider_type: "openai".to_string(),
+            api: None,
             model: "m".to_string(),
             available_models: vec!["m".to_string()],
             api_key_env: Some("SINOCODE_TEST_POOL_ENV_A".to_string()),
@@ -2699,6 +2781,7 @@ poolprov = ["sk-first", "sk-second", "sk-first"]
         let single = ProviderEntry {
             name: "poolprov".to_string(),
             provider_type: "openai".to_string(),
+            api: None,
             model: "gpt-test".to_string(),
             available_models: vec!["gpt-test".to_string()],
             api_key_env: None,
@@ -2750,6 +2833,7 @@ poolprov = ["sk-first", "sk-second", "sk-first"]
         let mut entry = ProviderEntry {
             name: "x".to_string(),
             provider_type: "openai".to_string(),
+            api: None,
             model: "m".to_string(),
             available_models: vec![],
             api_key_env: Some("KEY_A".to_string()),
@@ -2931,6 +3015,7 @@ default_provider = "deepseek"
         let entry = ProviderEntry {
             name: "openai".to_string(),
             provider_type: "openai".to_string(),
+            api: None,
             model: "gpt-5".to_string(),
             available_models: Vec::new(),
             api_key_env: Some("OPENAI_API_KEY".to_string()),
@@ -2982,6 +3067,108 @@ base_url = "https://api.custom.com/v1"
         assert_eq!(config.general.providers[0].api_key_env, None);
     }
 
+    // ── 协议声明（§8.7 compat 配置化）──
+
+    fn api_entry(api: Option<&str>, provider_type: &str) -> (SinoCodeConfig, ProviderEntry) {
+        let mut config = SinoCodeConfig::default();
+        let entry = ProviderEntry {
+            name: "my-gateway".to_string(),
+            provider_type: provider_type.to_string(),
+            api: api.map(str::to_string),
+            model: "claude-proxy-1".to_string(),
+            available_models: vec!["claude-proxy-1".to_string()],
+            api_key_env: None,
+            api_key_envs: Vec::new(),
+            base_url: Some("https://gw.internal/anthropic".to_string()),
+            secret_key_env: None,
+            send_stream_options: false,
+            cache_ttl: None,
+            cache_routing_key: None,
+        };
+        // key 池路径需要配置里有明文 key；单 key 也走 api_keys 表
+        config.api_keys.insert(
+            "my-gateway".to_string(),
+            ApiKeyValues::Single("sk-test".to_string()),
+        );
+        (config, entry)
+    }
+
+    /// `api = "anthropic"` + 未知厂商名 → 零代码接入 Anthropic 兼容端点
+    #[test]
+    fn api_declaration_routes_unknown_vendor_to_anthropic_protocol() {
+        let (config, entry) = api_entry(Some("anthropic"), "my-vendor");
+        let provider = create_provider_from_entry(&config, &entry)
+            .expect("协议声明应绕过厂商 match，未知厂商名可直接接入");
+        // 创建出的 provider 就是 Anthropic 实现（trait 的 provider_type 是判据）
+        assert!(matches!(
+            provider.provider_type(),
+            sinocode_models::ProviderType::Anthropic
+        ));
+
+        // 内建厂商名也可被 api 覆盖重定向（openai 条目强制走 anthropic 协议）
+        let (_, entry) = api_entry(Some("anthropic"), "openai");
+        let provider = create_provider_from_entry(&config, &entry).unwrap();
+        assert!(matches!(
+            provider.provider_type(),
+            sinocode_models::ProviderType::Anthropic
+        ));
+    }
+
+    /// `api = "openai"` 显式声明确实走 OpenAI 实现；`None` 保持历史映射
+    #[test]
+    fn api_declaration_defaults_and_openai() {
+        let (config, entry) = api_entry(Some("openai"), "my-vendor");
+        let provider = create_provider_from_entry(&config, &entry).unwrap();
+        assert!(matches!(
+            provider.provider_type(),
+            sinocode_models::ProviderType::OpenAI
+        ));
+
+        // None + 未知厂商 → 历史 `_` 分支（OpenAI 兼容回落），行为不变
+        let (config, entry) = api_entry(None, "my-vendor");
+        let provider = create_provider_from_entry(&config, &entry).unwrap();
+        assert!(matches!(
+            provider.provider_type(),
+            sinocode_models::ProviderType::OpenAI
+        ));
+    }
+
+    /// api 拼写错误必须早失败——静默回落会把「配错了」伪装成「配通了」
+    #[test]
+    fn api_declaration_typo_fails_loudly() {
+        let (config, entry) = api_entry(Some("anthropic-api"), "my-vendor");
+        let err = match create_provider_from_entry(&config, &entry) {
+            Err(msg) => msg,
+            Ok(_) => panic!("非法 api 值应报错而不是静默回落"),
+        };
+        assert!(err.contains("anthropic-api"), "错误信息应含实际值: {err}");
+        assert!(err.contains("openai"), "错误信息应列出合法取值: {err}");
+    }
+
+    /// TOML round-trip：api 字段解析与序列化保真
+    #[test]
+    fn api_field_toml_round_trip() {
+        let toml_str = r#"
+[general]
+default_provider = "my-gateway"
+
+[[general.providers]]
+name = "my-gateway"
+provider_type = "my-vendor"
+api = "anthropic"
+model = "claude-proxy-1"
+base_url = "https://gw.internal/anthropic"
+"#;
+        let config: SinoCodeConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(
+            config.general.providers[0].api.as_deref(),
+            Some("anthropic")
+        );
+        // 序列化回来仍保真（skip_serializing_if 只跳过 None）
+        let back = toml::to_string(&config).unwrap();
+        assert!(back.contains("api = \"anthropic\""), "实际:\n{back}");
+    }
+
     /// 测试清洗历史版本污染的 __sinocode_auto__ 内部标记
     ///
     /// 模拟用户实际场景：default_model 为哨兵值，mimo 提供商的 model 被污染为
@@ -2998,6 +3185,7 @@ base_url = "https://api.custom.com/v1"
         config.general.providers.push(ProviderEntry {
             name: "mimo".to_string(),
             provider_type: "mimo".to_string(),
+            api: None,
             model: AUTO_MODEL_SELECT.to_string(),
             available_models: vec![
                 AUTO_MODEL_SELECT.to_string(),
@@ -3038,6 +3226,7 @@ base_url = "https://api.custom.com/v1"
         config.general.providers.push(ProviderEntry {
             name: "mimo".to_string(),
             provider_type: "mimo".to_string(),
+            api: None,
             model: AUTO_MODEL_SELECT.to_string(),
             available_models: vec![],
             api_key_env: None,
@@ -3070,6 +3259,7 @@ base_url = "https://api.custom.com/v1"
         config.general.providers.push(ProviderEntry {
             name: "deepseek".to_string(),
             provider_type: "deepseek".to_string(),
+            api: None,
             model: "deepseek-v4-pro".to_string(),
             available_models: vec![
                 "deepseek-v4-pro".to_string(),
@@ -3101,6 +3291,7 @@ base_url = "https://api.custom.com/v1"
         config.general.providers.push(ProviderEntry {
             name: "自建分组".to_string(),
             provider_type: "custom".to_string(),
+            api: None,
             model: "z-ai/glm-5.3-flash".to_string(),
             available_models: vec![
                 "z-ai/glm-5.3-flash".to_string(),
@@ -3117,6 +3308,7 @@ base_url = "https://api.custom.com/v1"
         config.general.providers.push(ProviderEntry {
             name: "DeepSeekFlash专0.21".to_string(),
             provider_type: "openai".to_string(),
+            api: None,
             model: "deepseek-v4.1-flash".to_string(),
             available_models: vec!["deepseek-v4.1-flash".to_string()],
             api_key_env: None,
