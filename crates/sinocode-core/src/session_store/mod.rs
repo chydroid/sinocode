@@ -547,6 +547,50 @@ impl SessionStore {
         Ok(())
     }
 
+    /// 追加一条任务事件并原子落盘（规划 §4.1 / M1 缺口补齐 / M3 前置）。
+    ///
+    /// 这是任务状态变更的**唯一**写入入口：
+    /// 1. 读取当前会话数据；
+    /// 2. 若 `seq` 小于等于已接受的最大 seq，拒绝（防止重复追加）；
+    /// 3. 先在内存副本上回放校验（归属/迁移非法则整体拒绝，不落盘）；
+    /// 4. 通过 `atomic_write`（临时文件 + fsync + rename）写回。
+    ///
+    /// 返回写入后的回放结果，调用方可直接用于视图推进。
+    pub async fn append_task_event(
+        &self,
+        session_id: &str,
+        line: crate::task::TaskEventLine,
+    ) -> CoreResult<crate::task::ReplayOutcome> {
+        let lock = self.get_write_lock(session_id);
+        let _guard = lock.lock().await;
+
+        let mut data = self.load(session_id).await?;
+
+        let last_seq = data.task_graph().last_seq;
+        if let Some(prev) = last_seq {
+            if line.seq <= prev {
+                return Err(CoreError::SessionError(format!(
+                    "任务事件 seq 非单调：已接受 {}，收到 {}",
+                    prev, line.seq
+                )));
+            }
+        }
+
+        // 先校验再落盘：非法事件不得留下痕迹
+        let mut probe = data.task_graph().graph;
+        probe.apply_line(&line).map_err(|e| {
+            CoreError::SessionError(format!(
+                "任务事件被回放拒绝，未写入会话 {}: {}",
+                session_id, e
+            ))
+        })?;
+
+        data.task_events.push(line);
+        let outcome = data.task_graph();
+        self.save_data(&data).await?;
+        Ok(outcome)
+    }
+
     /// 压缩超大历史会话文件：剔除对 UI 重建无价值的账本事件并重写。
     ///
     /// 历史版本会无上限持久化 `StateChanged`/`Token` 等高频事件（一个长会话可累积数十万到
