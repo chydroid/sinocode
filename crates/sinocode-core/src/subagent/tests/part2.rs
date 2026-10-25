@@ -498,12 +498,26 @@ fn test_emit_progress_is_noop_without_callback() {
 /// 都会读它。若某个测试把档位设成 Critical 后在断言中途 panic，Critical 就留给
 /// 同进程的其他测试——别人的 2 任务批次会被 v1.0.434 的自动分批拆成 1+1，进度
 /// 口径整个变样（实测过一次 flaky 失败，正是这个来源）。
-struct TierGuard;
+///
+/// 第二次踩到（v1.0.505 发布预检）：`test_perf_tier_shrinks_concurrency_at_batch_start`
+/// 用**裸** `set_tier` 不走守卫，并行测试进程里兄弟测试在它的断言窗口内
+/// `set_tier(Full)` 恢复，Critical 断言随机失败。修法：TierGuard 持进程级
+/// 互斥锁——碰全局档位的用例（设档/读档做分档断言的）一律通过它排队，
+/// `set_tier` 不再有裸调用。
+struct TierGuard {
+    // 'static 泄漏是有意的：测试进程生命周期 == 锁生命周期
+    _serial: std::sync::MutexGuard<'static, ()>,
+}
+
+static PERF_TIER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl TierGuard {
     fn set(tier: crate::perf::PerformanceTier) -> Self {
+        let serial = PERF_TIER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         crate::perf::set_tier(tier);
-        TierGuard
+        TierGuard { _serial: serial }
     }
 }
 
@@ -518,7 +532,9 @@ impl Drop for TierGuard {
 fn test_perf_tier_shrinks_concurrency_at_batch_start() {
     use crate::perf::PerformanceTier;
 
+    // 持进程级锁串行化：本测试的断言窗口内兄弟测试不得改全局档位
     let _tier = TierGuard::set(PerformanceTier::Full);
+    let _same_guard = &_tier;
 
     // Full 档不收缩
     crate::perf::set_tier(PerformanceTier::Full);
@@ -761,6 +777,9 @@ fn test_subagent_info_contains_nesting_fields() {
 /// 零限流证据时不该动并发（避免正常任务被无谓降档）
 #[test]
 fn test_concurrency_untouched_without_rate_limit_evidence() {
+    // refresh 读档位与后面的分档断言之间不允许兄弟测试改档位（否则两次
+    // 读到的不是同一档，断言口径失真）——持 TierGuard 互斥
+    let _tier = TierGuard::set(crate::perf::current_tier());
     let manager = create_test_manager();
     manager
         .max_concurrent
