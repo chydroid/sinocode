@@ -128,213 +128,26 @@ fn render_title_bar(f: &mut Frame, area: Rect, app: &App) {
 }
 
 /// 渲染对话区域
+///
+/// 行内容来自 `App.chat_cache`（`App::sync_chat_cache` 在 draw 前按签名
+/// 刷新，内容变化才重建，§9.2 #5 增量渲染）；本函数只负责滚动计算与
+/// `Paragraph` 绘制。debug 构建下核对缓存签名与当前状态一致，防止将来
+/// 出现「忘了 sync 就渲染」的调用方画出陈旧内容。
+///
+/// 缓存命中的代价只剩 `lines.clone()`（memcpy 主导，无格式化与消息遍历）：
+/// `Paragraph` 不接受 `&[Line]`，零拷贝渲染需要自管行类型（`Rc<str>` content）
+/// 对接 `Span::Cow` 的借用边界——那是 §9.2 #5 后续「自管渲染缓冲」的范围。
 fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
-    let mut lines: Vec<Line> = Vec::new();
-
-    // 渲染历史消息
-    // 渲染历史消息（下标即工具卡片的挂靠键 `msg_index`）
-    for (msg_index, msg) in app.messages.iter().enumerate() {
-        match msg.role.as_str() {
-            "user" => {
-                // 用户消息：绿色背景标识
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        " 你 ",
-                        Style::default()
-                            .fg(Color::Black)
-                            .bg(Color::Green)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw(" "),
-                ]));
-                for text_line in msg.content.as_text().lines() {
-                    lines.push(Line::from(Span::styled(
-                        text_line.to_owned(),
-                        Style::default().fg(Color::Green),
-                    )));
-                }
-                lines.push(Line::from("")); // 空行分隔
-            }
-            "assistant" => {
-                // AI 回复：白色文本
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        " AI ",
-                        Style::default()
-                            .fg(Color::Black)
-                            .bg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw(" "),
-                ]));
-                // 简单 Markdown 渲染：代码块高亮
-                let mut in_code_block = false;
-                for text_line in msg.content.as_text().lines() {
-                    if text_line.starts_with("```") {
-                        in_code_block = !in_code_block;
-                        if in_code_block {
-                            // 代码块开始行
-                            let lang = text_line.trim_start_matches('`').trim();
-                            lines.push(Line::from(Span::styled(
-                                format!("┌ {} ", lang),
-                                Style::default().fg(Color::DarkGray),
-                            )));
-                        } else {
-                            lines.push(Line::from(Span::styled(
-                                "└──",
-                                Style::default().fg(Color::DarkGray),
-                            )));
-                        }
-                        continue;
-                    }
-                    if in_code_block {
-                        lines.push(Line::from(Span::styled(
-                            format!("│ {}", text_line),
-                            Style::default().fg(Color::Yellow),
-                        )));
-                    } else {
-                        lines.push(Line::from(Span::styled(
-                            text_line.to_owned(),
-                            Style::default().fg(Color::White),
-                        )));
-                    }
-                }
-                lines.push(Line::from("")); // 空行分隔
-
-                // 工具卡片内联在这条 assistant 消息之下：卡片记录带着发起它的
-                // 消息下标（`msg_index`），按它分组取出，顺序即调用顺序。
-                // 不查消息里的 `tool_calls[].id` 对齐——App 侧组装消息与
-                // run_agent_loop 重写调用 id 是两个时刻，id 不同源。
-                let msg_idx = msg_index;
-                let cards = app
-                    .tool_calls
-                    .iter()
-                    .filter(|c| c.msg_index == msg_idx)
-                    .collect::<Vec<_>>();
-                if cards.is_empty() {
-                    // 该消息声称有工具调用但卡片还没到（ToolCallStart 在
-                    // StreamDone 之后才到的渲染间隙）：占位一行。
-                    if msg
-                        .tool_calls
-                        .as_ref()
-                        .is_some_and(|calls| !calls.is_empty())
-                    {
-                        lines.push(Line::from(Span::styled(
-                            "  ○ 工具调用准备中…",
-                            Style::default().fg(Color::DarkGray),
-                        )));
-                    }
-                } else {
-                    for card in cards {
-                        let expanded = app.expanded_cards.contains(&card.call_id);
-                        let focused = app.focused_card.as_deref() == Some(card.call_id.as_str());
-                        lines.extend(render_card::card_lines(card, expanded, focused));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // 流式增量阶段的工具调用预览：参数还在拼装，正式卡片要等 StreamDone
-    // 之后由 ToolCallStart 创建，这里先给出「正在生成工具调用」的形态。
-    for tc in &app.stream_tool_preview {
-        if !tc.name.is_empty() {
-            lines.extend(render_card::card_lines(tc, false, false));
-        }
-    }
-
-    // 渲染当前思考（推理）内容——用灰色/斜体区分于 AI 正文，实时展示模型在工作
-    if !app.current_thinking.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled(
-                " 🧠 思考中 ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::DarkGray)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                if app.is_generating { " ●" } else { "" },
-                Style::default().fg(Color::Yellow),
-            ),
-            Span::raw(" "),
-        ]));
-        for line in app.current_thinking.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            // 思考内容单行截断到 ~600 字符，防止超长思考占据整屏
-            let trimmed: String = line.chars().take(600).collect();
-            lines.push(Line::from(Span::styled(
-                trimmed,
-                Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::ITALIC),
-            )));
-        }
-    }
-
-    // 渲染当前流式输出
-    if !app.current_output.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled(
-                " AI ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                if app.is_generating { " ●" } else { "" },
-                Style::default().fg(Color::Yellow),
-            ),
-            Span::raw(" "),
-        ]));
-
-        let mut in_code_block = false;
-        for text_line in app.current_output.lines() {
-            if text_line.starts_with("```") {
-                in_code_block = !in_code_block;
-                if in_code_block {
-                    let lang = text_line.trim_start_matches('`').trim();
-                    lines.push(Line::from(Span::styled(
-                        format!("┌ {} ", lang),
-                        Style::default().fg(Color::DarkGray),
-                    )));
-                } else {
-                    lines.push(Line::from(Span::styled(
-                        "└──",
-                        Style::default().fg(Color::DarkGray),
-                    )));
-                }
-                continue;
-            }
-            if in_code_block {
-                lines.push(Line::from(Span::styled(
-                    format!("│ {}", text_line),
-                    Style::default().fg(Color::Yellow),
-                )));
-            } else {
-                lines.push(Line::from(Span::styled(
-                    text_line,
-                    Style::default().fg(Color::White),
-                )));
-            }
-        }
-    }
-
-    // 错误状态
-    if app.status == AppStatus::Error && app.current_output.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "发生错误，请检查配置或重试",
-            Style::default().fg(Color::Red),
-        )));
-    }
+    debug_assert_eq!(
+        app.chat_cache.key,
+        app.chat_cache_key(),
+        "渲染前必须先 sync_chat_cache（run_tui 主循环与测试 helper 负责）"
+    );
+    let doc = &app.chat_cache.doc;
+    let total_lines = doc.lines.len();
 
     // 计算滚动
     let visible_height = area.height.saturating_sub(2) as usize; // 减去边框
-    let total_lines = lines.len();
     let max_scroll = total_lines.saturating_sub(visible_height);
     let effective_scroll = app.scroll_offset.min(max_scroll);
 
@@ -342,7 +155,7 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
         .borders(Borders::TOP)
         .border_style(Style::default().fg(Color::DarkGray));
 
-    let paragraph = Paragraph::new(lines)
+    let paragraph = Paragraph::new(doc.lines.clone())
         .block(chat_block)
         .wrap(Wrap { trim: false })
         .scroll((effective_scroll as u16, 0));

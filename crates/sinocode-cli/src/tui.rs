@@ -40,6 +40,7 @@ use tokio::sync::mpsc;
 use crate::tui_edit;
 
 /// 渲染层（见文件头：只画不改）
+mod chat_doc;
 mod render;
 mod render_card;
 
@@ -187,6 +188,62 @@ pub enum SidePanel {
     Hidden,
 }
 
+// =============================================================================
+// 对话区内容缓存（§9.2 #5 渲染内核统一：增量渲染）
+// =============================================================================
+
+/// 对话区内容的缓存签名
+///
+/// 枚举 `chat_doc::build` 读到的**每一个** `App` 状态源：签名相等当且仅当
+/// 重建产物相等。漏列一个字段就是「界面冻结」级别的 bug——新增渲染状态源
+/// 时必须同步这里（`debug_assert` 会在开发构建里兜住漏网场景）。
+///
+/// 口径说明：历史消息与已完成卡片入列后不可变，只有末条随流式增长，所以
+/// 消息用「条数 + 总字节 + 末条长度」、卡片用「摘要 fold」——任何中间条目
+/// 被更新（`ToolCallResult` 按 `call_id` 精确匹配）都会改变摘要。
+#[derive(Debug, Clone, PartialEq)]
+struct ChatCacheKey {
+    messages: (usize, usize, Option<(String, usize)>),
+    /// 卡片摘要：(条数, 完成数, 成功数, 参数总长, 结果总长, 耗时之和)
+    cards: (usize, usize, usize, usize, usize, u64),
+    /// 流式预览摘要：(条数, 名字总长, 参数总长)
+    preview: (usize, usize, usize),
+    expanded: (usize, usize),
+    focused: Option<String>,
+    thinking_len: usize,
+    output_len: usize,
+    is_generating: bool,
+    status: AppStatus,
+}
+
+/// 对话区内容缓存：签名 + 上次构建的文档
+struct ChatCache {
+    key: ChatCacheKey,
+    doc: chat_doc::ChatDocument,
+}
+
+/// 工具卡片的摘要 fold（`ChatCacheKey.cards` / `.preview` 的口径）
+fn card_signature(cards: &[ToolCallStatus]) -> (usize, usize, usize, usize, usize, u64) {
+    let mut sig = (cards.len(), 0usize, 0usize, 0usize, 0usize, 0u64);
+    for c in cards {
+        sig.1 += c.completed as usize;
+        sig.2 += c.success as usize;
+        sig.3 += c.args_summary.len();
+        sig.4 += c.result_full.len();
+        sig.5 += c.duration_ms;
+    }
+    sig
+}
+
+fn preview_signature(cards: &[ToolCallStatus]) -> (usize, usize, usize) {
+    let mut sig = (cards.len(), 0usize, 0usize);
+    for c in cards {
+        sig.1 += c.name.len();
+        sig.2 += c.args_summary.len();
+    }
+    sig
+}
+
 /// 应用状态
 pub struct App {
     // ── 输入状态 ──
@@ -261,6 +318,11 @@ pub struct App {
     // ── 滚动 ──
     /// 对话区滚动偏移
     scroll_offset: usize,
+
+    // ── 对话区内容缓存（§9.2 #5 增量渲染）──
+    /// 签名未变时复用上次构建的 `ChatDocument`，`draw` 之前由
+    /// `sync_chat_cache` 刷新；渲染层只读它（「只画不改」的约定不破）。
+    chat_cache: ChatCache,
 
     // ── 模型交互 ──
     /// 模型提供商
@@ -385,6 +447,23 @@ impl App {
             plan_mode,
             side_panel: SidePanel::Hidden,
             scroll_offset: 0,
+            chat_cache: ChatCache {
+                key: ChatCacheKey {
+                    messages: (0, 0, None),
+                    cards: (0, 0, 0, 0, 0, 0),
+                    preview: (0, 0, 0),
+                    expanded: (0, 0),
+                    focused: None,
+                    thinking_len: 0,
+                    output_len: 0,
+                    is_generating: false,
+                    status: AppStatus::Idle,
+                },
+                doc: chat_doc::ChatDocument {
+                    lines: Vec::new(),
+                    card_rows: Vec::new(),
+                },
+            },
             provider,
             executor,
             tools,
@@ -583,6 +662,37 @@ impl App {
         true
     }
 
+    /// 刷新对话区内容缓存（每帧 `draw` 之前由主循环调用一次）
+    ///
+    /// 签名未变时零成本复用：长会话下「每帧全量重建 `Vec<Line>`」的根因
+    /// （§9.9 边界 1）收敛为「内容变化才重建」。渲染层只读 `chat_cache`，
+    /// 不改状态——缓存归属状态侧，分层约定不破。
+    fn sync_chat_cache(&mut self) {
+        let key = self.chat_cache_key();
+        if self.chat_cache.key != key {
+            let doc = chat_doc::build(self);
+            self.chat_cache = ChatCache { key, doc };
+        }
+    }
+
+    /// 当前状态的内容签名（对照 `ChatCacheKey` 字段注释核对覆盖面）
+    fn chat_cache_key(&self) -> ChatCacheKey {
+        ChatCacheKey {
+            messages: chat_doc::messages_signature(&self.messages),
+            cards: card_signature(&self.tool_calls),
+            preview: preview_signature(&self.stream_tool_preview),
+            expanded: (
+                self.expanded_cards.len(),
+                self.expanded_cards.iter().map(|s| s.len()).sum(),
+            ),
+            focused: self.focused_card.clone(),
+            thinking_len: self.current_thinking.len(),
+            output_len: self.current_output.len(),
+            is_generating: self.is_generating,
+            status: self.status,
+        }
+    }
+
     /// 处理普通模式按键
     /// 聚焦下一张（`o`）或上一张（`O`）工具卡片，循环
     ///
@@ -611,6 +721,14 @@ impl App {
             }
         };
         self.focused_card = Some(ids[next].clone());
+        // 聚焦滚动联动（§9.12 边界 1）：把卡片首行滚到视口顶部。
+        // 口径是逻辑行——Paragraph 的滚动按 wrap 后物理行走，卡片上方内容
+        // 折行时实际会滚过头（卡片更靠下），精确口径等折行归属定案
+        // （复刻 wrap 或自管折行，§9.13 边界 1 同源）。行号来自上次构建的
+        // 文档，流式变化期最多滞后一帧。
+        if let Some(row) = self.chat_cache.doc.card_row(ids[next]) {
+            self.scroll_offset = row;
+        }
     }
 
     /// 切换聚焦卡片的展开/折叠（聚焦态按 Enter 或 Space）
@@ -1685,6 +1803,8 @@ pub async fn run_tui(
 
     // 事件循环
     loop {
+        // 内容变化才重建对话区文档（签名未变时复用缓存，§9.2 #5 增量渲染）
+        app.sync_chat_cache();
         // 渲染
         terminal.draw(|f| render::ui(f, &app))?;
 

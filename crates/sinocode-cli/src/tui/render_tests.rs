@@ -89,7 +89,11 @@ fn pending_with_all_options() -> PendingApproval {
 }
 
 /// 渲染到离屏 buffer，返回每行实际文本（去行尾填充空白）与终端光标位置
-fn render(app: &App, width: u16, height: u16) -> (Vec<String>, Option<(u16, u16)>) {
+///
+/// 与真实主循环同路径：`draw` 前先 `sync_chat_cache`（内容变化才重建，
+/// §9.2 #5 增量渲染），渲染函数只读缓存。
+fn render(app: &mut App, width: u16, height: u16) -> (Vec<String>, Option<(u16, u16)>) {
+    app.sync_chat_cache();
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|f| render::ui(f, app)).unwrap();
 
@@ -146,7 +150,7 @@ fn cjk_message_wraps_without_losing_characters() {
     let text = "汉".repeat(60); // 120 显示列，40 宽面板必须折成至少 3 行
     a.messages.push(ChatMessage::user(text.clone()));
 
-    let (lines, _) = render(&a, 40, 20);
+    let (lines, _) = render(&mut a, 40, 20);
     assert_fits(&lines, 40, "CJK 折行");
     let flat = squeezed(&lines.join(""));
     assert!(flat.contains(&text), "折行不得丢字: {flat}");
@@ -165,7 +169,7 @@ fn cjk_glyphs_occupy_two_columns() {
     let measure = |text: &str| {
         let mut a = app();
         a.messages.push(ChatMessage::user(text.to_string()));
-        let (lines, _) = render(&a, 40, 20);
+        let (lines, _) = render(&mut a, 40, 20);
         let needle = squeezed(text);
         let row = lines
             .iter()
@@ -188,7 +192,7 @@ fn long_unbroken_line_wraps_without_losing_characters() {
     let text = format!("https://example.com/{}", "a".repeat(160));
     a.messages.push(ChatMessage::user(text.clone()));
 
-    let (lines, _) = render(&a, 40, 20);
+    let (lines, _) = render(&mut a, 40, 20);
     assert_fits(&lines, 40, "超长无空格行");
     assert!(
         squeezed(&lines.join("")).contains(&text),
@@ -208,7 +212,7 @@ fn approval_bar_keeps_every_key_hint_visible_with_path_target() {
     let mut a = app();
     a.pending_approval = Some(pending_with_all_options());
 
-    let (lines, _) = render(&a, 80, 24);
+    let (lines, _) = render(&mut a, 80, 24);
     let key_line = lines
         .iter()
         .find(|l| l.contains("[y] "))
@@ -239,7 +243,7 @@ fn approval_bar_deny_only_still_fits_at_80_columns() {
     a.pending_approval = Some(pending);
 
     // 原因行是所有行里最长的候选（clip 120 字符），80 列下也应完整
-    let (lines, _) = render(&a, 80, 24);
+    let (lines, _) = render(&mut a, 80, 24);
     assert!(
         lines.iter().any(|l| squeezed(l).contains("拒绝")),
         "只剩拒绝档时提示必须完整可见: {lines:?}"
@@ -260,7 +264,7 @@ fn expanded_card_long_result_wraps_without_losing_characters() {
     a.tool_calls.push(c);
     a.expanded_cards.insert("t1:0".to_string());
 
-    let (lines, _) = render(&a, 40, 20);
+    let (lines, _) = render(&mut a, 40, 20);
     assert_fits(&lines, 40, "卡片展开长结果");
     assert!(
         squeezed(&lines.join("")).contains(&"结".repeat(50)),
@@ -283,7 +287,7 @@ fn ansi_escapes_in_tool_results_keep_text_visible() {
     a.tool_calls.push(c);
     a.expanded_cards.insert("t1:0".to_string());
 
-    let (lines, _) = render(&a, 60, 20);
+    let (lines, _) = render(&mut a, 60, 20);
     assert!(
         lines.iter().any(|l| squeezed(l).contains("失败：2个用例")),
         "转义序列夹着的正文必须可见: {lines:?}"
@@ -302,7 +306,7 @@ fn input_cursor_column_counts_cjk_as_two_columns() {
     // 显示宽度（不是字符数）。
     a.input = "你好世界".to_string();
     a.cursor_position = a.input.len();
-    let (_, cursor) = render(&a, 40, 12);
+    let (_, cursor) = render(&mut a, 40, 12);
     assert_eq!(
         cursor.map(|(x, _)| x),
         Some(9),
@@ -311,7 +315,7 @@ fn input_cursor_column_counts_cjk_as_two_columns() {
 
     a.input = "abcd".to_string();
     a.cursor_position = 4;
-    let (_, cursor) = render(&a, 40, 12);
+    let (_, cursor) = render(&mut a, 40, 12);
     assert_eq!(
         cursor.map(|(x, _)| x),
         Some(5),
@@ -320,7 +324,7 @@ fn input_cursor_column_counts_cjk_as_two_columns() {
 
     a.input = "ab你好".to_string();
     a.cursor_position = a.input.len();
-    let (_, cursor) = render(&a, 40, 12);
+    let (_, cursor) = render(&mut a, 40, 12);
     assert_eq!(
         cursor.map(|(x, _)| x),
         Some(7),
@@ -342,6 +346,93 @@ fn narrow_terminal_renders_every_state_without_panicking() {
 
     // 主要断言是 draw 不 panic（布局求解在极端尺寸下最容易炸）；
     // 宽度不变量顺手复核
-    let (lines, _) = render(&a, 20, 14);
+    let (lines, _) = render(&mut a, 20, 14);
     assert_fits(&lines, 20, "窄终端");
+}
+
+// ── 增量缓存与聚焦滚动联动（§9.2 #5 第一块）──
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+#[test]
+fn cache_rebuilds_when_content_changes() {
+    let mut a = app();
+    a.sync_chat_cache(); // 先建立缓存
+
+    // 新消息、流式增长、卡片完成、展开态变化，任何一类都必须在下一次
+    // 渲染中可见——漏了签名字段就是「界面冻结」级别的 bug
+    a.messages.push(ChatMessage::user("第一轮消息"));
+    let (lines, _) = render(&mut a, 40, 20);
+    assert!(
+        lines.iter().any(|l| squeezed(l).contains("第一轮消息")),
+        "新消息必须在重建后可见: {lines:?}"
+    );
+
+    a.current_output.push_str("流式增量");
+    let (lines, _) = render(&mut a, 40, 20);
+    assert!(
+        lines.iter().any(|l| squeezed(l).contains("流式增量")),
+        "流式增长必须在重建后可见"
+    );
+
+    a.messages.push(ChatMessage::assistant("带工具"));
+    let mut c = card("t9:0", 1); // 挂在这条 assistant 消息（下标 1）之下
+    c.completed = true;
+    c.success = true;
+    c.result_full = "工具结果".to_string();
+    a.tool_calls.push(c);
+    let (lines, _) = render(&mut a, 40, 20);
+    assert!(
+        lines.iter().any(|l| squeezed(l).contains("read_file")),
+        "折叠态卡片头行可见（确认卡片进入了缓存产物）"
+    );
+    assert!(
+        !lines.iter().any(|l| squeezed(l).contains("工具结果")),
+        "折叠态不泄漏结果"
+    );
+
+    a.expanded_cards.insert("t9:0".to_string());
+    let (lines, _) = render(&mut a, 40, 20);
+    assert!(
+        lines.iter().any(|l| squeezed(l).contains("工具结果")),
+        "展开态变化必须在重建后可见: {lines:?}"
+    );
+}
+
+#[test]
+fn focus_card_scrolls_card_into_view() {
+    let mut a = app();
+    // 30 条消息把卡片推到文档深处
+    for i in 0..30 {
+        a.messages.push(ChatMessage::user(format!("填充消息{i}")));
+    }
+    a.messages.push(ChatMessage::assistant("有工具调用"));
+    let mut c = card("t1:0", 30);
+    c.completed = true;
+    c.success = true;
+    a.tool_calls.push(c);
+    a.sync_chat_cache();
+
+    let expected_row = a.chat_cache.doc.card_row("t1:0").expect("卡片行映射应存在");
+    assert!(expected_row > 20, "卡片应远离文档顶部，联动才有意义");
+
+    a.focus_card(true);
+    assert_eq!(
+        a.scroll_offset, expected_row,
+        "聚焦后 scroll_offset 应对准卡片首行（逻辑行口径的贴顶联动）"
+    );
+
+    // 取消聚焦后从 o 键接线再聚焦：App 启动即编辑模式，o 键只有在
+    // Normal 模式下才是「聚焦下一张」
+    a.focused_card = None;
+    a.input_mode = InputMode::Normal;
+    a.scroll_offset = 0;
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    a.handle_key_event(key(KeyCode::Char('o')), &tx);
+    assert_eq!(
+        a.scroll_offset, expected_row,
+        "o 键路径的联动与 focus_card 直调一致"
+    );
 }
