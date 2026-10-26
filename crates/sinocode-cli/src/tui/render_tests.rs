@@ -642,3 +642,110 @@ fn multiline_overflow_scrolls_and_keeps_cursor_visible() {
     );
     assert!(cursor.is_some(), "多行溢出时光标必须可见");
 }
+
+// ═══ diff 面板联动（§9.21）═══
+
+/// 聚焦卡片的 diff 优先，标题带目标文件
+#[test]
+fn diff_panel_shows_focused_card_diff() {
+    let mut a = app();
+    a.side_panel = SidePanel::Diff;
+    a.diff_content = vec![DiffLine {
+        content: "- 全局面板的旧内容".to_string(),
+        line_type: DiffLineType::Removed,
+    }];
+    let mut c = card("t1:0", 0);
+    c.name = "edit_file".to_string();
+    c.result_full = "文件: /tmp/a.rs".to_string();
+    c.file_path = Some("/tmp/a.rs".to_string());
+    c.diff = vec![
+        DiffLine {
+            content: "- old line".to_string(),
+            line_type: DiffLineType::Removed,
+        },
+        DiffLine {
+            content: "+ new line".to_string(),
+            line_type: DiffLineType::Added,
+        },
+    ];
+    a.tool_calls.push(c);
+    a.focused_card = Some("t1:0".to_string());
+
+    let (lines, _) = render(&mut a, 60, 20);
+    let joined = squeezed_lines(&lines);
+    assert!(
+        joined.contains("/tmp/a.rs"),
+        "面板标题带目标文件: {lines:?}"
+    );
+    assert!(
+        joined.contains("-oldline") && joined.contains("+newline"),
+        "面板显示聚焦卡 diff: {lines:?}"
+    );
+    assert!(
+        !joined.contains("全局面板的旧内容"),
+        "聚焦时不回显全局面板内容"
+    );
+}
+
+/// 无聚焦卡片：回落全局面板（§9.12 旧行为不变）
+#[test]
+fn diff_panel_without_focus_falls_back_to_global() {
+    let mut a = app();
+    a.side_panel = SidePanel::Diff;
+    a.diff_content = vec![DiffLine {
+        content: "- 全局面板内容".to_string(),
+        line_type: DiffLineType::Removed,
+    }];
+    let mut c = card("t1:0", 0);
+    c.completed = true;
+    c.success = true;
+    c.diff = vec![DiffLine {
+        content: "- 卡片的 diff".to_string(),
+        line_type: DiffLineType::Removed,
+    }];
+    a.tool_calls.push(c);
+
+    let (lines, _) = render(&mut a, 60, 20);
+    let joined = squeezed_lines(&lines);
+    assert!(
+        joined.contains("-全局面板内容"),
+        "无聚焦时显示全局面板: {lines:?}"
+    );
+    assert!(!joined.contains("-卡片的diff"), "无聚焦时不显示卡片 diff");
+}
+
+/// 聚焦卡片无 diff 段：明确告知，不撒谎回显别人的 diff
+#[test]
+fn diff_panel_focused_card_without_diff_shows_notice() {
+    let mut a = app();
+    a.side_panel = SidePanel::Diff;
+    a.diff_content = vec![DiffLine {
+        content: "- 别人的 diff".to_string(),
+        line_type: DiffLineType::Removed,
+    }];
+    let mut c = card("t1:0", 0);
+    c.completed = true;
+    c.success = true;
+    a.tool_calls.push(c);
+    a.focused_card = Some("t1:0".to_string());
+
+    let (lines, _) = render(&mut a, 60, 20);
+    let joined = squeezed_lines(&lines);
+    assert!(
+        joined.contains("聚焦卡片无变更diff"),
+        "聚焦无 diff 时明确告知: {lines:?}"
+    );
+    assert!(
+        !joined.contains("-别人的diff"),
+        "聚焦无 diff 时不回显全局面板"
+    );
+}
+
+/// 测试 helper：全部 buffer 行挤掉空白后拼接
+fn squeezed_lines(lines: &[String]) -> String {
+    lines
+        .iter()
+        .map(|s| squeezed(s))
+        .collect::<Vec<_>>()
+        .join("\n")
+}

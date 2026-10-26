@@ -819,23 +819,54 @@ fn render_token_panel(f: &mut Frame, area: Rect, app: &App) {
 
 /// 渲染 Diff 预览面板
 fn render_diff_panel(f: &mut Frame, area: Rect, app: &App) {
+    // §9.21 联动（§9.20 边界①收口）：聚焦卡片的 diff 优先，面板标题带目标
+    // 文件；无聚焦卡片回落全局面板（最近一次工具的输出，§9.12 旧行为）；
+    // 聚焦卡片有但无 diff 段时明确告知，不回显别人的 diff（否则界面撒谎）。
+    let (title, lines): (String, &[super::DiffLine]) = match app
+        .focused_card
+        .as_deref()
+        .and_then(|id| app.tool_calls.iter().find(|c| c.call_id == id))
+    {
+        Some(card) if !card.diff.is_empty() => {
+            let target = card
+                .file_path
+                .as_deref()
+                .map(|p| format!(" {}", p))
+                .unwrap_or_default();
+            (format!(" Diff ·{target} "), card.diff.as_slice())
+        }
+        Some(_) => {
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(" Diff 预览 ");
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+            let placeholder = Paragraph::new(
+                "聚焦卡片无变更 diff\n\n该次调用未产生 diff 段（非写文件类工具或 write_file 覆盖）",
+            )
+            .style(Style::default().fg(Color::DarkGray));
+            f.render_widget(placeholder, inner);
+            return;
+        }
+        None => (" Diff 预览 ".to_string(), app.diff_content.as_slice()),
+    };
+
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan))
-        .title(" Diff 预览 ");
-
+        .title(title);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    if app.diff_content.is_empty() {
+    if lines.is_empty() {
         let placeholder = Paragraph::new("暂无 Diff 内容\n\n工具修改文件后将在此显示")
             .style(Style::default().fg(Color::DarkGray));
         f.render_widget(placeholder, inner);
         return;
     }
 
-    let lines: Vec<Line> = app
-        .diff_content
+    let lines: Vec<Line> = lines
         .iter()
         .map(|dl| {
             let style = match dl.line_type {
