@@ -1,0 +1,611 @@
+// =============================================================================
+// SinoCode TUI - 键位表（§9.2 #4：键位配置化）
+// =============================================================================
+// 此前 TUI 键位全部硬编码在 `match key.code` 里（提示条也写死），改键位
+// 只能改代码。本模块把「键 → 动作」的判定收成**声明式键位表**：
+// 默认表（代码内，与既有硬编码一一对应）+ JSON 覆盖（用户级
+// `~/.sinocode/keybindings.json` + 项目级 `.sinocode/keybindings.json`，
+// 项目覆盖用户，**Action 粒度整表替换**该动作的全部键）+ 冲突检测
+// （同模式下同一绑定出现在两个动作 → 后者移除并告警）。
+//
+// **刻意不纳入配置的动作**（登记 §9.17 边界）：
+// - 审批条 `y/a/s/p/n`：语义键与界面文案互锁（「[y] 本次允许」按什么
+//   键写什么字），改键必须连同文案与执行器门控一起改，单改键位表会
+//   造出「按了不生效」的假承诺；
+// - `Esc`：退出/取回/取消聚焦的**语义锚**（§9.5 的三段语义设计），
+//   可配置的收益撑不起语义漂移的风险；
+// - 字符输入 / Backspace / 基础光标移动：编辑器的物理层，不是命令。
+//
+// 匹配语义：`Char` 大小写敏感（`o` 与 `O` 是不同绑定，与既有行为一致）；
+// `ctrl`/`alt` 修饰精确匹配（无 SHIFT 维度——字符大小写已承载）。
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use crossterm::event::{KeyCode, KeyModifiers};
+
+/// 可配置的 TUI 动作
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum TuiAction {
+    // ── 两模式共有 ──
+    ScrollUp,
+    ScrollDown,
+    PageUp,
+    PageDown,
+    CyclePanel,
+    TogglePlan,
+    ClearScreen,
+    // ── Normal（含聚焦态）──
+    Quit,
+    EnterEdit,
+    FocusNextCard,
+    FocusPrevCard,
+    ToggleCardExpand,
+    // ── Editing ──
+    Send,
+    WordLeft,
+    WordRight,
+    DeleteWord,
+    KillToEnd,
+    KillToStart,
+    Yank,
+    Undo,
+}
+
+impl TuiAction {
+    /// 动作的配置名（JSON 键，snake_case）
+    pub fn config_name(&self) -> &'static str {
+        use TuiAction::*;
+        match self {
+            ScrollUp => "scroll_up",
+            ScrollDown => "scroll_down",
+            PageUp => "page_up",
+            PageDown => "page_down",
+            CyclePanel => "cycle_panel",
+            TogglePlan => "toggle_plan",
+            ClearScreen => "clear_screen",
+            Quit => "quit",
+            EnterEdit => "enter_edit",
+            FocusNextCard => "focus_next_card",
+            FocusPrevCard => "focus_prev_card",
+            ToggleCardExpand => "toggle_card_expand",
+            Send => "send",
+            WordLeft => "word_left",
+            WordRight => "word_right",
+            DeleteWord => "delete_word",
+            KillToEnd => "kill_to_end",
+            KillToStart => "kill_to_start",
+            Yank => "yank",
+            Undo => "undo",
+        }
+    }
+
+    /// 是否聚焦态专属动作（Normal 模式内，聚焦时由 handle_normal_mode
+    /// 的聚焦分支拦截；与未聚焦动作共享同一键是**状态相关**的合法绑定，
+    /// 不构成冲突——例如 enter 在聚焦态切展开、未聚焦时进编辑）
+    pub fn focus_scoped(&self) -> bool {
+        matches!(self, TuiAction::ToggleCardExpand)
+    }
+
+    /// 动作生效的模式（冲突检测按「模式 × 绑定」查重——两模式各有滚动键
+    /// 不是冲突，模式本身隔离）
+    pub fn modes(&self) -> ModeSet {
+        use TuiAction::*;
+        match self {
+            ScrollUp | ScrollDown | PageUp | PageDown | CyclePanel | TogglePlan | ClearScreen => {
+                ModeSet::Both
+            }
+            Quit | EnterEdit | FocusNextCard | FocusPrevCard | ToggleCardExpand => ModeSet::Normal,
+            Send | WordLeft | WordRight | DeleteWord | KillToEnd | KillToStart | Yank | Undo => {
+                ModeSet::Editing
+            }
+        }
+    }
+
+    /// 全部动作（配置解析用）
+    pub fn all() -> &'static [TuiAction] {
+        use TuiAction::*;
+        &[
+            ScrollUp, ScrollDown, PageUp, PageDown, CyclePanel, TogglePlan, ClearScreen, Quit,
+            EnterEdit, FocusNextCard, FocusPrevCard, ToggleCardExpand, Send, WordLeft, WordRight,
+            DeleteWord, KillToEnd, KillToStart, Yank, Undo,
+        ]
+    }
+
+    /// 人类可读说明（hotkeys 展示用）
+    pub fn description(&self) -> &'static str {
+        use TuiAction::*;
+        match self {
+            ScrollUp => "上滚一行",
+            ScrollDown => "下滚一行",
+            PageUp => "上翻一页",
+            PageDown => "下翻一页",
+            CyclePanel => "切换右侧面板",
+            TogglePlan => "切换 Plan 模式",
+            ClearScreen => "清屏",
+            Quit => "退出",
+            EnterEdit => "进入编辑模式",
+            FocusNextCard => "聚焦下一张工具卡片",
+            FocusPrevCard => "聚焦上一张工具卡片",
+            ToggleCardExpand => "展开/收起聚焦的卡片",
+            Send => "发送消息（生成中排队）",
+            WordLeft => "光标左移一个词",
+            WordRight => "光标右移一个词",
+            DeleteWord => "删除一个词",
+            KillToEnd => "剪切至行尾",
+            KillToStart => "剪切至行首",
+            Yank => "粘贴最近剪切",
+            Undo => "撤销",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum ModeSet {
+    Normal,
+    Editing,
+    Both,
+}
+
+/// 冲突分组：模式 × 焦点态。Focus 组（聚焦态专属动作）与 Plain 组
+/// （未聚焦动作）共享键合法（状态相关）；Both 与任何组都可能撞。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ConflictGroup {
+    Both,
+    NormalPlain,
+    NormalFocused,
+    Editing,
+}
+
+impl TuiAction {
+    fn conflict_group(&self) -> ConflictGroup {
+        use TuiAction::*;
+        match self.modes() {
+            ModeSet::Both => ConflictGroup::Both,
+            ModeSet::Editing => ConflictGroup::Editing,
+            ModeSet::Normal => {
+                if matches!(self, ToggleCardExpand) {
+                    ConflictGroup::NormalFocused
+                } else {
+                    ConflictGroup::NormalPlain
+                }
+            }
+        }
+    }
+}
+
+fn groups_overlap(a: ConflictGroup, b: ConflictGroup) -> bool {
+    matches!(
+        (a, b),
+        (ConflictGroup::Both, _) | (_, ConflictGroup::Both) | (ConflictGroup::Editing, ConflictGroup::Editing)
+            | (ConflictGroup::NormalPlain, ConflictGroup::NormalPlain)
+            | (ConflictGroup::NormalFocused, ConflictGroup::NormalFocused)
+    )
+}
+
+/// 键位表的可配置键集
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum BindingCode {
+    Char(char),
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+    Enter,
+    Tab,
+    Space,
+}
+
+impl BindingCode {
+    /// 绑定名（hotkeys 展示 / JSON 解析共用同一套名字）
+    pub fn label(&self) -> String {
+        match self {
+            BindingCode::Char(c) => c.to_string(),
+            BindingCode::Up => "up".into(),
+            BindingCode::Down => "down".into(),
+            BindingCode::Left => "left".into(),
+            BindingCode::Right => "right".into(),
+            BindingCode::PageUp => "pageup".into(),
+            BindingCode::PageDown => "pagedown".into(),
+            BindingCode::Enter => "enter".into(),
+            BindingCode::Tab => "tab".into(),
+            BindingCode::Space => "space".into(),
+        }
+    }
+}
+
+/// 一个键绑定（物理键 + ctrl/alt 修饰）
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct KeyBinding {
+    pub code: BindingCode,
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
+impl KeyBinding {
+    /// `ctrl+o` / `alt+left` / `O` 形式的展示名
+    pub fn label(&self) -> String {
+        let mut s = String::new();
+        if self.ctrl {
+            s.push_str("ctrl+");
+        }
+        if self.alt {
+            s.push_str("alt+");
+        }
+        s.push_str(&self.code.label());
+        s
+    }
+
+    /// 事件是否命中本绑定（Char 大小写敏感；修饰精确匹配）
+    pub fn matches(&self, key: &crossterm::event::KeyEvent) -> bool {
+        let code_ok = match (&self.code, key.code) {
+            (BindingCode::Char(c), KeyCode::Char(k)) => *c == k,
+            (BindingCode::Up, KeyCode::Up) => true,
+            (BindingCode::Down, KeyCode::Down) => true,
+            (BindingCode::Left, KeyCode::Left) => true,
+            (BindingCode::Right, KeyCode::Right) => true,
+            (BindingCode::PageUp, KeyCode::PageUp) => true,
+            (BindingCode::PageDown, KeyCode::PageDown) => true,
+            (BindingCode::Enter, KeyCode::Enter) => true,
+            (BindingCode::Tab, KeyCode::Tab) => true,
+            (BindingCode::Space, KeyCode::Char(' ')) => true,
+            _ => false,
+        };
+        code_ok
+            && self.ctrl == key.modifiers.contains(KeyModifiers::CONTROL)
+            && self.alt == key.modifiers.contains(KeyModifiers::ALT)
+    }
+
+    /// 解析 `"[ctrl+][alt+]name"` 形式的绑定名
+    pub fn parse(spec: &str) -> Option<Self> {
+        let mut ctrl = false;
+        let mut alt = false;
+        let mut rest = spec.trim();
+        loop {
+            if let Some(r) = rest.strip_prefix("ctrl+") {
+                ctrl = true;
+                rest = r;
+            } else if let Some(r) = rest.strip_prefix("alt+") {
+                alt = true;
+                rest = r;
+            } else {
+                break;
+            }
+        }
+        let code = match rest {
+            "up" => BindingCode::Up,
+            "down" => BindingCode::Down,
+            "left" => BindingCode::Left,
+            "right" => BindingCode::Right,
+            "pageup" => BindingCode::PageUp,
+            "pagedown" => BindingCode::PageDown,
+            "enter" => BindingCode::Enter,
+            "tab" => BindingCode::Tab,
+            "space" => BindingCode::Space,
+            single if single.chars().count() == 1 => {
+                BindingCode::Char(single.chars().next()?)
+            }
+            _ => return None,
+        };
+        Some(Self { code, ctrl, alt })
+    }
+}
+
+/// 键位表：动作 → 绑定列表（默认表 + JSON 覆盖合并后的生效表）
+#[derive(Debug, Clone, Default)]
+pub(super) struct Keymap {
+    bindings: HashMap<TuiAction, Vec<KeyBinding>>,
+    /// 被 JSON 覆盖过的动作：冲突检测时**优先登记**（用户显式意图 >
+    /// 默认表——否则覆盖结果会随枚举顺序被默认绑定挤掉，行为不可预期）
+    overridden: std::collections::HashSet<TuiAction>,
+    /// 加载期诊断（坏名/未知动作/冲突）——启动时逐条 warn，hotkeys 可再看
+    pub diagnostics: Vec<String>,
+}
+
+impl Keymap {
+    /// 默认键位表（与既有硬编码一一对应——改造后既有键位测试零改动
+    /// 通过即是「默认零行为变化」的证明）
+    pub fn default_map() -> Self {
+        use BindingCode::{Char as C, Enter, Up, Down, PageUp as PgUp, PageDown as PgDn, Tab};
+        let mut bindings = HashMap::new();
+        let plain = |c: char| KeyBinding { code: C(c), ctrl: false, alt: false };
+        let ctrl = |c: char| KeyBinding { code: C(c), ctrl: true, alt: false };
+        let solo = |code: BindingCode| KeyBinding { code, ctrl: false, alt: false };
+
+        let mut set = |action: TuiAction, keys: Vec<KeyBinding>| {
+            bindings.insert(action, keys);
+        };
+
+        set(TuiAction::Quit, vec![plain('q')]);
+        set(TuiAction::EnterEdit, vec![plain('i'), solo(Enter)]);
+        set(TuiAction::ScrollUp, vec![solo(Up)]);
+        set(TuiAction::ScrollDown, vec![solo(Down)]);
+        set(TuiAction::PageUp, vec![solo(PgUp)]);
+        set(TuiAction::PageDown, vec![solo(PgDn)]);
+        set(TuiAction::CyclePanel, vec![solo(Tab)]);
+        set(TuiAction::TogglePlan, vec![ctrl('p')]);
+        set(TuiAction::ClearScreen, vec![ctrl('l')]);
+        set(TuiAction::FocusNextCard, vec![plain('o')]);
+        set(TuiAction::FocusPrevCard, vec![plain('O')]);
+        set(
+            TuiAction::ToggleCardExpand,
+            vec![solo(Enter), solo(BindingCode::Space)],
+        );
+        set(
+            TuiAction::Send,
+            vec![solo(Enter), KeyBinding { code: Enter, ctrl: true, alt: false }, ctrl('s')],
+        );
+        let word = |code: BindingCode, use_ctrl: bool| KeyBinding {
+            code,
+            ctrl: use_ctrl,
+            alt: !use_ctrl,
+        };
+        set(
+            TuiAction::WordLeft,
+            vec![
+                word(BindingCode::Left, true),
+                word(BindingCode::Left, false),
+            ],
+        );
+        set(
+            TuiAction::WordRight,
+            vec![
+                word(BindingCode::Right, true),
+                word(BindingCode::Right, false),
+            ],
+        );
+        set(TuiAction::DeleteWord, vec![ctrl('w')]);
+        set(TuiAction::KillToEnd, vec![ctrl('k')]);
+        set(TuiAction::KillToStart, vec![ctrl('u')]);
+        set(TuiAction::Yank, vec![ctrl('y')]);
+        set(TuiAction::Undo, vec![ctrl('z')]);
+
+        Self {
+            bindings,
+            overridden: std::collections::HashSet::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    /// 键事件在该动作的绑定集中吗（查询点：`if keymap.is(key, Action::X)`）
+    pub fn is(&self, key: &crossterm::event::KeyEvent, action: TuiAction) -> bool {
+        self.bindings
+            .get(&action)
+            .is_some_and(|keys| keys.iter().any(|b| b.matches(key)))
+    }
+
+    /// 某动作的生效绑定（hotkeys 展示）
+    pub fn bindings_of(&self, action: TuiAction) -> &[KeyBinding] {
+        self.bindings.get(&action).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    /// 应用 JSON 覆盖（Action 粒度整表替换；调用方先用户级后项目级）
+    ///
+    /// JSON 形态：`{"scroll_up": ["up", "k"], "focus_next_card": ["o", "ctrl+n"]}`。
+    /// 未知动作名 / 坏绑定名 → 该条跳过并记诊断（不阻断其余覆盖）。
+    pub fn apply_overrides(&mut self, json: &str, source: &str) {
+        let parsed: HashMap<String, Vec<String>> = match serde_json::from_str(json) {
+            Ok(p) => p,
+            Err(e) => {
+                self.diagnostics
+                    .push(format!("[{source}] 键位覆盖文件不是合法 JSON: {e}"));
+                return;
+            }
+        };
+        for (action_name, specs) in parsed {
+            let Some(action) = TuiAction::all()
+                .iter()
+                .copied()
+                .find(|a| a.config_name() == action_name)
+            else {
+                self.diagnostics
+                    .push(format!("[{source}] 未知动作 {action_name:?}，已跳过"));
+                continue;
+            };
+            let mut keys = Vec::new();
+            for spec in &specs {
+                match KeyBinding::parse(spec) {
+                    Some(k) => keys.push(k),
+                    None => self.diagnostics.push(format!(
+                        "[{source}] 动作 {action_name:?} 的绑定 {spec:?} 无法解析，已跳过"
+                    )),
+                }
+            }
+            if keys.is_empty() {
+                self.diagnostics.push(format!(
+                    "[{source}] 动作 {action_name:?} 的绑定列表为空（或全部无法解析），保留原键位"
+                ));
+                continue;
+            }
+            self.bindings.insert(action, keys);
+            self.overridden.insert(action);
+        }
+    }
+
+    /// 冲突检测：同模式下同一绑定出现在两个动作 → 后者移除并记诊断
+    ///
+    /// 「同模式」按 [`TuiAction::modes`] 判定——Normal 的 enter_edit 与
+    /// Editing 的 send 共用 enter 不是冲突；`Both` 的动作与任一模式的
+    /// 具体动作撞键才算。在全部覆盖应用完之后调用一次。
+    pub fn detect_conflicts(&mut self) {
+        // 分组查重：模式 × 焦点态（见 ConflictGroup）。**覆盖过的动作优先**：
+        // 先登记被 JSON 覆盖的动作（用户显式意图 > 默认表），后登记默认
+        // 动作——后到者的该绑定被移除。语义：用户把 quit 重绑到 o 时，
+        // quit 拿走 o，FocusNextCard 的默认 o 被移除并告警。
+        // ConflictGroup 把「聚焦态专属」与「未聚焦」分开，因此默认表里
+        // EnterEdit（NormalPlain）与 ToggleCardExpand（NormalFocused）
+        // 共用 Enter 不会误报冲突。顺序遍历保证结果确定。
+        let mut owner: HashMap<(ConflictGroup, KeyBinding), TuiAction> = HashMap::new();
+        let mut conflicts: Vec<(TuiAction, KeyBinding, TuiAction)> = Vec::new();
+        let mut ordered: Vec<TuiAction> = TuiAction::all()
+            .iter()
+            .copied()
+            .filter(|a| self.overridden.contains(a))
+            .collect();
+        ordered.extend(
+            TuiAction::all()
+                .iter()
+                .copied()
+                .filter(|a| !self.overridden.contains(a)),
+        );
+        for action in ordered {
+            let Some(keys) = self.bindings.get(&action) else { continue };
+            for key in keys.iter() {
+                let group = action.conflict_group();
+                match owner.entry((group, key.clone())) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(action);
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => {
+                        conflicts.push((owner[&(group, key.clone())], key.clone(), action));
+                    }
+                }
+            }
+        }
+        for (first, key, dup) in conflicts {
+            self.diagnostics.push(format!(
+                "键位冲突：{} 与 {} 都绑定了 {}（保留 {}，移除 {} 的该绑定）",
+                first.config_name(),
+                dup.config_name(),
+                key.label(),
+                first.config_name(),
+                dup.config_name(),
+            ));
+            if let Some(keys) = self.bindings.get_mut(&dup) {
+                keys.retain(|k| *k != key);
+            }
+        }
+    }
+
+    /// 从用户级 + 项目级路径加载（项目覆盖用户），缺文件/坏文件宽容降级
+    pub fn load(user_dir: Option<&Path>, project_root: &Path) -> Self {
+        let mut map = Self::default_map();
+        let apply_file = |map: &mut Self, path: &Path, source: &str| {
+            if !path.exists() {
+                return;
+            }
+            match std::fs::read_to_string(path) {
+                Ok(content) => map.apply_overrides(&content, source),
+                Err(e) => map
+                    .diagnostics
+                    .push(format!("[{source}] 读取 {} 失败: {}", path.display(), e)),
+            }
+        };
+        if let Some(home) = user_dir {
+            apply_file(&mut map, &home.join("keybindings.json"), "用户级");
+        }
+        apply_file(
+            &mut map,
+            &project_root.join(".sinocode").join("keybindings.json"),
+            "项目级",
+        );
+        map.detect_conflicts();
+        map
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(code: KeyCode, ctrl: bool, alt: bool) -> crossterm::event::KeyEvent {
+        let mut modifiers = KeyModifiers::empty();
+        if ctrl {
+            modifiers |= KeyModifiers::CONTROL;
+        }
+        if alt {
+            modifiers |= KeyModifiers::ALT;
+        }
+        crossterm::event::KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn default_map_matches_existing_hardcoded_keys() {
+        let map = Keymap::default_map();
+        // Normal 键位抽查（覆盖既有行为的关键路径）
+        assert!(map.is(&key(KeyCode::Char('q'), false, false), TuiAction::Quit));
+        assert!(map.is(&key(KeyCode::Char('i'), false, false), TuiAction::EnterEdit));
+        assert!(map.is(&key(KeyCode::Enter, false, false), TuiAction::EnterEdit));
+        assert!(map.is(&key(KeyCode::Char('o'), false, false), TuiAction::FocusNextCard));
+        assert!(map.is(&key(KeyCode::Char('O'), false, false), TuiAction::FocusPrevCard));
+        assert!(map.is(&key(KeyCode::Char('p'), true, false), TuiAction::TogglePlan));
+        // 大小写敏感：小写 o 不命中 FocusPrevCard
+        assert!(!map.is(&key(KeyCode::Char('o'), false, false), TuiAction::FocusPrevCard));
+        // Editing 键位抽查
+        assert!(map.is(&key(KeyCode::Enter, false, false), TuiAction::Send));
+        assert!(map.is(&key(KeyCode::Enter, true, false), TuiAction::Send));
+        assert!(map.is(&key(KeyCode::Char('s'), true, false), TuiAction::Send));
+        assert!(map.is(&key(KeyCode::Char('w'), true, false), TuiAction::DeleteWord));
+        // 词移动的 ctrl/alt 双形态
+        assert!(map.is(&key(KeyCode::Left, true, false), TuiAction::WordLeft));
+        assert!(map.is(&key(KeyCode::Left, false, true), TuiAction::WordLeft));
+        assert!(!map.is(&key(KeyCode::Left, false, false), TuiAction::WordLeft));
+        // 修饰精确：ctrl+o 不命中 FocusNextCard
+        assert!(!map.is(&key(KeyCode::Char('o'), true, false), TuiAction::FocusNextCard));
+    }
+
+    #[test]
+    fn parse_roundtrips_labels() {
+        for spec in ["ctrl+o", "alt+left", "pageup", "O", "ctrl+alt+enter"] {
+            let b = KeyBinding::parse(spec).unwrap_or_else(|| panic!("{spec} 应可解析"));
+            assert_eq!(b.label(), spec);
+        }
+        assert!(KeyBinding::parse("not a key").is_none());
+        assert!(KeyBinding::parse("").is_none());
+        assert!(KeyBinding::parse("ctrl+").is_none());
+    }
+
+    #[test]
+    fn overrides_replace_action_keys_granularly() {
+        let mut map = Keymap::default_map();
+        map.apply_overrides(r#"{"scroll_up": ["up", "k"], "quit": ["ctrl+q"]}"#, "测试");
+        assert!(map.is(&key(KeyCode::Up, false, false), TuiAction::ScrollUp));
+        assert!(map.is(&key(KeyCode::Char('k'), false, false), TuiAction::ScrollUp));
+        // quit 整表替换：q 不再退出，ctrl+q 才退
+        assert!(!map.is(&key(KeyCode::Char('q'), false, false), TuiAction::Quit));
+        assert!(map.is(&key(KeyCode::Char('q'), true, false), TuiAction::Quit));
+        // 未覆盖的动作保持默认
+        assert!(map.is(&key(KeyCode::Char('o'), false, false), TuiAction::FocusNextCard));
+    }
+
+    #[test]
+    fn bad_overrides_degrade_gracefully() {
+        let mut map = Keymap::default_map();
+        map.apply_overrides("{ 坏 json", "测试");
+        assert!(!map.diagnostics.is_empty());
+        let before = map.bindings_of(TuiAction::Quit).to_vec();
+        map.apply_overrides(r#"{"quit": []}"#, "测试");
+        // 空绑定列表：保留原键位
+        assert_eq!(map.bindings_of(TuiAction::Quit), before.as_slice());
+        map.apply_overrides(r#"{"no_such_action": ["x"], "quit": ["not a key"]}"#, "测试");
+        assert_eq!(map.bindings_of(TuiAction::Quit), before.as_slice());
+        assert!(map.diagnostics.iter().any(|d| d.contains("未知动作")));
+    }
+
+    #[test]
+    fn conflicts_are_detected_and_resolved() {
+        let mut map = Keymap::default_map();
+        // 把 quit 重绑到 o——与 FocusNextCard（同 Normal 未聚焦组）冲突
+        map.apply_overrides(r#"{"quit": ["o"]}"#, "测试");
+        map.detect_conflicts();
+        // 覆盖过的动作优先（用户显式意图 > 默认表）：quit 拿 o，
+        // FocusNextCard 的默认 o 被移除并告警
+        assert!(map.is(&key(KeyCode::Char('o'), false, false), TuiAction::Quit));
+        assert!(!map.is(&key(KeyCode::Char('o'), false, false), TuiAction::FocusNextCard));
+        assert!(map.diagnostics.iter().any(|d| d.contains("冲突")));
+    }
+
+    #[test]
+    fn mode_isolation_means_no_false_conflict() {
+        // Normal 的 enter_edit 与 Editing 的 send 都用 enter——模式隔离，不是冲突
+        let mut map = Keymap::default_map();
+        map.detect_conflicts();
+        assert!(
+            !map.diagnostics.iter().any(|d| d.contains("冲突")),
+            "默认表不应有冲突: {:?}",
+            map.diagnostics
+        );
+    }
+}
