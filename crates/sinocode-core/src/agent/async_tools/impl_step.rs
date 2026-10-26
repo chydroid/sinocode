@@ -175,47 +175,22 @@ impl AgentLoop {
         // ── DAG 分区：基于工具间数据依赖关系构建 DAG 并分层 ──
         // 改进自 partitionToolCalls，基于数据依赖关系而非 parallelizable 标记。
         // 同一层内的工具无数据依赖，可并发执行；层间按拓扑顺序顺序执行。
+        // 依赖推断用的参数快照：解析失败时回退空对象即可。本 Value 仅喂给
+        // infer_dependencies（按工具名/参数形状排执行层级），不参与执行——
+        // 真正的执行在下方并发/串行分支重新解析原始串，失败会显式 fail-fast
+        // 并把「参数 JSON 解析失败且无法修复」回给模型。
+        // 历史教训：曾在这里生成 `{"__parse_error__": true, ...}` 标记对象、
+        // 指望执行层消费后把真实原因回给模型，但全仓没有任何消费点，标记
+        // 随依赖推断即被丢弃——模型侧只看到工具自己的「缺少必需的路径参数」
+        // 症状报错（v1.0.506 会话实测，双冒号笔误即此症状）。
         let tool_calls_vec: Vec<(String, serde_json::Value)> = tool_calls
             .iter()
             .map(|tc| {
                 let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
                     Ok(v) => v,
-                    Err(e) => {
-                        // 尝试修复截断的 JSON
-                        if let Some(fixed_json) = try_fix_truncated_json(&tc.function.arguments) {
-                            match serde_json::from_str(&fixed_json) {
-                                Ok(v) => {
-                                    tracing::info!(
-                                        "工具参数 JSON 修复成功: {} (工具: {})",
-                                        tc.function.arguments.chars().take(50).collect::<String>(),
-                                        tc.function.name
-                                    );
-                                    v
-                                }
-                                Err(_) => {
-                                    tracing::warn!(
-                                        "工具参数 JSON 修复失败: {} (工具: {})",
-                                        e,
-                                        tc.function.name
-                                    );
-                                    serde_json::json!({
-                                        "__parse_error__": true,
-                                        "__error_msg__": format!("参数 JSON 解析失败且无法修复: {}", e),
-                                    })
-                                }
-                            }
-                        } else {
-                            tracing::warn!(
-                                "工具参数 JSON 解析失败且无法修复: {} (工具: {})",
-                                e,
-                                tc.function.name
-                            );
-                            serde_json::json!({
-                                "__parse_error__": true,
-                                "__error_msg__": format!("参数 JSON 解析失败且无法修复: {}", e),
-                            })
-                        }
-                    }
+                    Err(_) => try_fix_truncated_json(&tc.function.arguments)
+                        .and_then(|fixed| serde_json::from_str(&fixed).ok())
+                        .unwrap_or(serde_json::json!({})),
                 };
                 (tc.function.name.clone(), args)
             })

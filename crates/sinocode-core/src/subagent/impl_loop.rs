@@ -769,9 +769,31 @@ impl SubagentManager {
                 let tool_name = tc.function.name.clone();
                 let call_id = tc.id.clone();
 
-                // 解析工具参数
-                let args: serde_json::Value =
-                    serde_json::from_str(&tc.function.arguments).unwrap_or(serde_json::json!({}));
+                // 解析工具参数：失败必须显式回错给模型，不允许静默回退空对象——
+                // 空参数会让 read_file 等工具报「缺少必需的路径参数」这类症状错误，
+                // 模型无从得知真正原因是参数 JSON 非法（v1.0.506 会话实测：
+                // 双冒号笔误被静默成 {}，多耗两轮才自愈）。与主循环同口径：
+                // 先尝试修复，修不好才把解析错误作为工具结果回给模型。
+                let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        match crate::agent::try_fix_truncated_json(&tc.function.arguments)
+                            .and_then(|fixed| {
+                                serde_json::from_str::<serde_json::Value>(&fixed).ok()
+                            }) {
+                            Some(v) => v,
+                            None => {
+                                let parse_err = format!(
+                                    "工具参数 JSON 解析失败且无法修复: {}。请检查参数格式后重新调用。",
+                                    e
+                                );
+                                warn!("子代理 [{}] 工具 '{}' 参数解析失败: {}", id, tool_name, e);
+                                messages.push(ChatMessage::tool_result(&call_id, &parse_err));
+                                continue;
+                            }
+                        }
+                    }
+                };
 
                 // 处理黑板工具：绕过正常工具执行路径
                 // 黑板工具是子代理专有的，不经过权限检查和工具执行器
