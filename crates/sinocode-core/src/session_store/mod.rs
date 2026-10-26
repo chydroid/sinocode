@@ -504,6 +504,31 @@ impl SessionStore {
     /// # 参数
     /// - `data`: 会话数据
     pub async fn save_data(&self, data: &SessionData) -> CoreResult<()> {
+        let session_id = data.id.clone();
+
+        // M9: 按 session_id 加锁，串行化同一会话的并发写入
+        let lock = self.get_write_lock(&session_id);
+        let _guard = lock.lock().await;
+
+        let result = self.save_data_locked(data).await;
+
+        // R6-BUG-001 修复：同 save()，在持有 HashMap 锁时检查 strong_count == 2
+        drop(_guard);
+        {
+            let mut locks = self.write_locks.lock().unwrap_or_else(|e| e.into_inner());
+            if Arc::strong_count(&lock) == 2 {
+                locks.remove(&session_id);
+            }
+        }
+
+        result
+    }
+
+    /// `save_data` 的实际落盘实现：**假定调用方已持有该会话的写锁**。
+    ///
+    /// 之所以拆分：`append_task_event` 需要「读-改-写」原子性，已经在锁内，
+    /// 若再调 `save_data` 会二次获取同一把 tokio Mutex（不可重入）而死锁。
+    async fn save_data_locked(&self, data: &SessionData) -> CoreResult<()> {
         self.ensure_dir().await?;
 
         // 当 title 为 None 时自动生成可记忆名称
@@ -519,12 +544,7 @@ impl SessionStore {
 
         let json = serde_json::to_string(&data)
             .map_err(|e| CoreError::Internal(format!("序列化会话 {} 失败: {}", data.id, e)))?;
-        let session_id = data.id.clone();
-        let path = self.session_file_path(&session_id)?;
-
-        // M9: 按 session_id 加锁，串行化同一会话的并发写入
-        let lock = self.get_write_lock(&session_id);
-        let _guard = lock.lock().await;
+        let path = self.session_file_path(&data.id)?;
 
         self.atomic_write(&path, json.as_bytes()).await?;
         debug!("会话数据已保存: {:?}", path);
@@ -534,15 +554,6 @@ impl SessionStore {
 
         // 会话 v2 阶段 A：JSONL 镜像双写（best-effort，失败不影响 JSON 主存储）
         self.mirror_sync(&data).await;
-
-        // R6-BUG-001 修复：同 save()，在持有 HashMap 锁时检查 strong_count == 2
-        drop(_guard);
-        {
-            let mut locks = self.write_locks.lock().unwrap_or_else(|e| e.into_inner());
-            if Arc::strong_count(&lock) == 2 {
-                locks.remove(&session_id);
-            }
-        }
 
         Ok(())
     }
@@ -587,7 +598,8 @@ impl SessionStore {
 
         data.task_events.push(line);
         let outcome = data.task_graph();
-        self.save_data(&data).await?;
+        // 已在写锁内：走无锁内部实现，避免二次加锁自死锁（历史 bug）
+        self.save_data_locked(&data).await?;
         Ok(outcome)
     }
 

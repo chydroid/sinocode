@@ -157,3 +157,151 @@ impl TaskEventSink for TaskEventHost {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::SessionStatus;
+    use crate::session_store::{SessionData, SessionStore};
+
+    fn empty_session(id: &str) -> SessionData {
+        SessionData {
+            id: id.to_string(),
+            title: Some("任务图宿主端到端".to_string()),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            status: SessionStatus::WaitingForUser,
+            config: crate::session::SessionConfig::default(),
+            messages: Vec::new(),
+            snapshots: Vec::new(),
+            snapshot_index: 0,
+            events: None,
+            parent_session_id: None,
+            agent_loop_state: None,
+            model: None,
+            interrupt_reason: None,
+            context_snapshot: None,
+            iteration_count: 0,
+            tool_call_decisions: std::collections::HashMap::new(),
+            rewind_undo_snapshot: None,
+            task_events: Vec::new(),
+            project_root: None,
+        }
+    }
+
+    /// 等待异步落盘任务把事件推进到视图（最长约 2s）。
+    async fn wait_lines(
+        consume: &crate::task::consume::TaskConsumeView,
+        pred: impl Fn(&[crate::task::TaskLine]) -> bool,
+    ) -> Vec<crate::task::TaskLine> {
+        for _ in 0..400 {
+            let lines = consume.lines();
+            if pred(&lines) {
+                return lines;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        consume.lines()
+    }
+
+    /// 生产→消费全链路：宿主 `emit_event` 落盘后，TUI/GUI 面板读到的
+    /// `TaskConsumeView` 必须能看到该任务并随之更新。
+    /// 这是「TUI/GUI 都能正常使用任务图」所依赖的唯一路径。
+    #[tokio::test]
+    async fn host_emit_reaches_consumption_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        store.save_data(&empty_session("tui-e2e")).await.unwrap();
+
+        let host = TaskEventHost::open(Arc::new(store), "tui-e2e").await.unwrap();
+        let consume = host.consumption();
+
+        // 1) 初始为空图
+        assert_eq!(consume.summary().total, 0);
+        assert!(consume.render(Some("tui-e2e")).contains("（本会话暂无任务）"));
+
+        // 2) 分配 ID + 发 Created（等价 run_agent_loop 循环入口）
+        let task_id = host.allocate_task_id().expect("宿主必须能分配任务 ID");
+        assert_eq!(task_id, "task-1", "首任务编号从 task-1 开始");
+        let record = crate::task::types::new_agent_run_record(&task_id).unwrap();
+        assert!(host.emit_event(
+            &task_id,
+            &TaskEvent::Created {
+                record: Box::new(record)
+            }
+        ));
+
+        // 3) 消费视图出现该任务，且处于 Running
+        let lines = wait_lines(&consume, |l| !l.is_empty()).await;
+        assert_eq!(lines.len(), 1, "Created 必须投影到消费视图");
+        assert_eq!(lines[0].record.id.as_str(), "task-1");
+        assert!(
+            matches!(lines[0].record.state, crate::task::TaskState::Running { .. }),
+            "Created 初始状态应为 Running，实际 {:?}",
+            lines[0].record.state
+        );
+
+        // 4) 发 completed Outcome（等价正常收尾边界）→ 视图转 Terminal
+        assert!(host.emit_event(
+            &task_id,
+            &TaskEvent::Outcome {
+                outcome: crate::task::TaskOutcome::completed(),
+            }
+        ));
+        let lines = wait_lines(&consume, |l| {
+            l.first()
+                .map(|x| matches!(x.record.state, crate::task::TaskState::Terminal(_)))
+                .unwrap_or(false)
+        })
+        .await;
+        assert!(
+            matches!(lines[0].record.state, crate::task::TaskState::Terminal(_)),
+            "Outcome(completed) 必须让任务转 Terminal，实际 {:?}",
+            lines[0].record.state
+        );
+        assert_eq!(consume.summary().terminal, 1);
+    }
+
+    /// 事件必须真正落盘：重新 `open` 一个新宿主（模拟重启/另一个前端）时，
+    /// 之前的任务从会话数据回放可见，且任务编号继续单调。
+    #[tokio::test]
+    async fn task_events_survive_reopen_and_ids_keep_increasing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
+        store.save_data(&empty_session("tui-restart")).await.unwrap();
+
+        {
+            let host = TaskEventHost::open(store.clone(), "tui-restart")
+                .await
+                .unwrap();
+            let first = host.allocate_task_id().unwrap();
+            let record = crate::task::types::new_agent_run_record(&first).unwrap();
+            assert!(host.emit_event(
+                &first,
+                &TaskEvent::Created {
+                    record: Box::new(record)
+                }
+            ));
+            // 等落盘完成（视图推进即代表 append 成功）
+            let consume = host.consumption();
+            wait_lines(&consume, |l| !l.is_empty()).await;
+            host.close();
+        }
+
+        // 重新打开：回放得到既有任务，ID 起点续接
+        let reopened = TaskEventHost::open(store, "tui-restart")
+            .await
+            .unwrap();
+        let consume = reopened.consumption();
+        assert_eq!(
+            consume.summary().total,
+            1,
+            "重启后必须从会话数据回放出已存在的任务"
+        );
+        assert_eq!(
+            reopened.allocate_task_id().unwrap(),
+            "task-2",
+            "重启后任务编号必须续接，不冲突"
+        );
+    }
+}
+
