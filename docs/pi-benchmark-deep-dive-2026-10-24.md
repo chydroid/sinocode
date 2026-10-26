@@ -734,7 +734,7 @@ Pi 有一套独立的终端 UI 框架（`packages/tui` 约 1.96 万行、44 个�
 2. **流式期间保持输入可用**：提交入 steer/follow-up 队列，队列可见可取回，Esc 与中断解耦。这是从「命令行」变成「会话式 agent」的关键。→ **TUI follow-up 队列已完成**（§9.5）；steer（注入运行中的循环）与默认行式 REPL 的非阻塞输入未做。
 3. **工具卡片化 + 内联审批**：按 toolCallId 聚合参数/部分结果/diff，默认折叠，可展开；补齐 TUI 缺失的审批分支（当前是功能缺口，不只是体验问题）。→ **审批分支已完成**（§9.4），**路径粒度授权与白名单持久化闭环已完成**（§9.7），**「始终允许」跨会话持久化已完成**（§9.8），**四键（y/a/s/p）可用性全部由执行器回答已完成**（§9.10），**工具卡片化已完成**（§9.12，按卡选中展开）；**diff 卡片化已完成**（§9.20，写文件类工具结果内联着色 diff）；**diff 面板联动已完成**（§9.21，面板跟随聚焦卡片）。
 4. **键位配置化**：Action 枚举 + 默认表 + JSON 覆盖 + 冲突检测 + `/hotkeys`。→ **已完成**（§9.17）：21 个动作、普通/编辑两模式共用一张表、用户级/项目级 JSON 覆盖、模式×焦点态冲突检测、`sinocode hotkeys` 展示生效值与诊断；提示条联动已收口（§9.17 尾注）；TUI 内 `/hotkeys`、平台默认表未做。
-5. **渲染内核统一**：抽 Component/ChatDocument/EditorHost/StatusBar 四层；默认主屏增量渲染，`--tui` 作为全屏变体。→ **前置的渲染层文件拆分已完成**（§9.9）。→ **第一块已完成**（§9.14）：ChatDocument 内容模型（`tui/chat_doc.rs`，构建纯函数 + 卡片首行映射）+ 签名增量缓存（`App::sync_chat_cache`，内容变化才重建）+ 卡片聚焦滚动联动（逻辑行口径）；EditorHost/StatusBar 层与组件级抽象、自管行类型（零拷贝渲染）未做。
+5. **渲染内核统一**：抽 Component/ChatDocument/EditorHost/StatusBar 四层；默认主屏增量渲染，`--tui` 作为全屏变体。→ **前置的渲染层文件拆分已完成**（§9.9）。→ **第一块已完成**（§9.14）：ChatDocument 内容模型（`tui/chat_doc.rs`，构建纯函数 + 卡片首行映射）+ 签名增量缓存（`App::sync_chat_cache`，内容变化才重建）+ 卡片聚焦滚动联动（逻辑行口径）；EditorHost/StatusBar 层与组件级抽象未做；**自管行类型（零拷贝渲染）已由 §9.16 落地**（`tui/rows.rs` 的 `CachedRow`/`borrow_rows` 以 `Cow::Borrowed` 借用缓存里的 `Rc<str>`，渲染只剩每行一个 `Vec<Span>` 骨架）。
 6. **宽度与测试工程化**：`unicode-width`、resize 全量重绘、CJK/ANSI/超宽行/长输出快照测试。→ **第一块已完成**（§9.13）：TestBackend 快照 9 项（CJK 折行不丢字、宽字符双列、超长无空格行、审批条 80 列键控、卡片长结果、ANSI 正文可见、输入框光标按显示宽度、窄终端冒烟），顺带修掉输入框光标按字符数当列数的 CJK 错位；折行本身仍全交 ratatui `Paragraph::Wrap`，滚动按逻辑行数算的脱节留给 §9.2 #5。
 
 ### 9.3 不要照搬
@@ -1206,6 +1206,14 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 - TUI 键位配置化（**已完成，待发布**，见 §9.17：普通/编辑两模式共用声明式键位表 + 用户级/项目级 JSON 覆盖 + 冲突检测 + `sinocode hotkeys`；提示条联动已由 §9.17 尾注收口；TUI 内 `/hotkeys`、平台默认表未做）
 - TUI 编辑态 ↑↓ 移行（**已完成，待发布**，见 §9.22：`tui_edit::move_line` 按逻辑行移动、显示宽度对齐列，首/末行回退滚动保住旧能力，`move_line_up`/`move_line_down` 进键位表、编辑态滚动归 PgUp/PgDn，提示条新增 `↑↓:移行` 段；按折行物理行移行与「记忆列」粘性留待 EditorHost 组件层 §9.2 #5）
 
+### P2 补漏（2026-10-26 复查新增，本批未开工）
+
+- OAuth 刷新接进请求路径：`ensure_valid`（`sinocode-models/src/auth.rs:473`，含 `StoreLock` 双检 + 刷新 + 轮转落盘）目前**只有测试调用**，文心 provider（`provider/wenxin.rs:19,69`）走裸 `load`/`save`
+- `context_snapshot` 的 CLI/TUI 读写：现仅 GUI 恢复（`gui/src-tauri/src/commands/chat.rs:643`），CLI/REPL/TUI 一律 `None` 且从不写
+- GUI 审批对齐执行器：读 `permissions.json`（`state.rs:310` 现为 `Default::default()`）、按 `grant_can_unblock`/`path_grant_target` 门控按钮（`chat/permission.tsx:100-158`）、放行路径改用 `PATH_ARG_KEYS` 而非前端猜 key
+- 任务图生产侧补齐：`StateChanged`/`Checkpoint`/`AbortRequested`/`Restarted` 无发射点，`plan_restart`（`task/restart.rs:65`）仅测试调用
+- 危险命令的单一口径：`check_permission` 仍对危险命令返回 `Some(reason)`（`impl_core.rs:452`）而执行器硬拒（`:1335`），§9.4 边界②当年写「值得单独立项」却从未进 §11
+
 ### P3：季度级
 
 - 会话 v2 阶段 B/C（树 + leaf + 迁移）
@@ -1213,6 +1221,22 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 - 进程内扩展 SDK（Rust/WASM typed hook + tool）→ **已落地**（§7.8 M1–M3 全做）：M1 Rust trait 内核（Extension 20 事件 typed + ToolHandler 槽 + HookManager 第三源，拒绝语义共用 §7.7 单一谓词）；M2 WASM 沙箱（wasmtime 50 Component/WIT feature `extension-wasm` 默认关，epoch 限时 + trap fail-closed + WasiCtx 空配置）；M3 分发（plugin.json extension 段 + 信任门/feature 门装配 + `plugin list` 展示）；CI feature 组合构建已由 `features` job 收口（§7.8 尾注收口）。待需求牵引：WASM 工具注册面、Rust trait 工具装配（`ext_<id>_` 前缀）、宿主能力面扩张（当前仅 log）
 - 模型协议 compat 配置化
 - MCP OAuth（若确认有真实用户需求）
+
+### 复查结论（2026-10-26，v1.0.506 发布前）
+
+**方法**：三路并行核查（P0+P1、P2 非 TUI、TUI/GUI + 任务图），判定只认一条尺子——**生产路径有没有调用点**，不是「函数存在且单测绿」。本仓库反复出现「写的人有、读的人没接」，所以每个「已完成」都反查一次读回侧。
+
+**属实的部分**：
+- **P0 五条全部接线**——信任门禁在 `PluginRuntime::new/reload`（`runtime.rs:242-287`、`:331-379`）、compat 层（`compat.rs:390,420,1393,1470,1572`）、配置加载（`config.rs:730-740`）三处都过，五个真入口（`main.rs:584`、`headless.rs:164`、`provider_factory.rs:52`、`sinocode-server/src/main.rs:161,381`）都传判定；默认策略 `trust_git_repos=false`（`workspace_trust.rs:116-122`）、无记录落 `Unconfirmed`（`:217`）；CI 监听 `master`；发布预检「测试失败禁止发布」+ 删历史需显式 `-PruneHistory`。
+- **P1 六项成立**——会话 JSONL 双写（`session_store/mod.rs:478,556`）且 `session verify`/`load_from_mirror` 读回（`commands.rs:1101-1187`）；CLI/GUI 工具后处理共用四步（`impl_finalize.rs:26` ← `impl_step.rs:584,828`，CLI `tool_execution.rs:1791-1943`）；per-model 目录被 router/pricing/core 三处消费；成本单一来源（`agent/mod.rs:1349-1393` 全权交给 `pricing::resolve_cost`）；thinking signature 捕获→存储→回放（`step_infer.rs:527` → `provider/anthropic.rs:472-477`）与 ReasoningEffort 全线接线；evals 12 例 + 单例失败隔离。
+- **P2 非 TUI 九项逐条有生产调用点**（§5.2 批量 `edit_file` + NFKC、§5.3 `lock_key` realpath 归一、§5.4 输出落盘分页 + Windows 死锁修复、§4.6 `safe_compaction_cutoff` 只剩一份、§7.3 解析层含 `plugin list` 冲突段、§7.4 可复现安装 + GUI 回滚、§7.7 `updatedInput` 端到端 + 死引擎已删、§10.7 采样链删除无悬挂调用、§7.5 缺的那四分之一是 `<available_skills>` 注入且正文已写明刻意未做）。唯一要补的口径：`generate_unified_patch` 的结果只进 `ToolExecutionResult.metadata`，全仓库无人读回——正文用词是「供 UI/审计/回滚消费」，现状是**只写不读**。
+- **TUI §9 全线在真事件循环里**：审批三问门控（`tui.rs:1687-1700`）+ 挂起点在 `execute` 之前、follow-up 队列（`:601`/`:697`/`:708`）、编辑器四批（分发 `:954-1035`、`tui_edit.rs`、bracketed paste `:1981`+`:2134`、发送展开 `:593`）、卡片与 diff（`:1363`/`:1386`/`:1406`）、键位配置化（`keymap.rs` 24 动作 + `sinocode hotkeys`）、增量渲染（唯一 draw 点 `:2123` 前面必有 `sync_chat_cache`，`debug_assert` 护栏在 `render.rs:184-191`）；`tui::` 95 + `tui_edit::` 13 全绿。
+
+**四处口径超出**：见上方「P2 补漏」五条——OAuth 刷新零生产调用、`context_snapshot` 只接 GUI、GUI 审批未读 `permissions.json` 也未做按键门控、任务图只发首尾两拍且 `plan_restart` 未接线、危险命令双口径。逐条证据都在补漏清单里。
+
+**另两处正文滞后（方向相反：代码已做、正文没跟）**：§9.2 #5 曾写「自管行类型（零拷贝渲染）未做」，实际 §9.16 已落地（本轮已就地改掉）；§11 P3 仍列「模型协议 compat 配置化」，实际已随 v1.0.505 的 §8.7 落地。
+
+**判定**：「对标规划已全部落地」**不成立**。成立的是 P0 全部、P1 六项、P2 非 TUI 与 TUI §9 全部；不成立的是上述「写了没接线 / 只接一半」，外加一批报告自己声明刻意后置的项（`@`/slash 模糊补全、Ctrl+G 外部编辑器、TUI 内 `/hotkeys` 与平台默认表、steer 注入运行中循环、REPL 非阻塞输入、EditorHost/StatusBar 组件层、会话 v2 阶段 B/C、白名单撤销 UI、specifier 级细授权、真机按键/绘制投递回归）。这四处**不是本版引入的回归**，故 v1.0.506 按现状发布，修复排下一批。
 
 ---
 
