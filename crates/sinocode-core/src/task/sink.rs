@@ -20,7 +20,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use super::ids::{ConversationId, TaskId};
+use super::ids::TaskId;
 use super::types::{TaskEvent, TaskEventLine};
 use super::view::TaskGraphWatch;
 
@@ -157,28 +157,3 @@ impl TaskEventSink for TaskEventHost {
     }
 }
 
-/// 供 AgentLoop 触发点构造事件用的便捷构造（规划 §4.2 归属不变式）。
-impl TaskEventHost {
-    /// 构造「会话主任务」的 `Created` 记录：root 对话任务（root 永不被拥有，
-    /// 故 `conversations` 为空列表）。
-    pub fn created_record(task_id: &str) -> Option<super::types::TaskRecord> {
-        Some(super::types::TaskRecord {
-            id: TaskId::new(task_id)?,
-            kind: "agent-run".to_string(),
-            ownership: super::types::TaskOwnership::Conversation {
-                conversation: ConversationId::root(),
-            },
-            conversation_id: ConversationId::root(),
-            conversations: Vec::new(),
-            background: false,
-            abandon_on_restart: false,
-            abort_requested: false,
-            abort_reason: None,
-            restarts: 0,
-            checkpoint: serde_json::Value::Null,
-            state: super::state::TaskState::Running {
-                phase: "in-progress".to_string(),
-            },
-        })
-    }
-}
