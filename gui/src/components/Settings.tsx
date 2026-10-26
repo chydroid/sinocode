@@ -39,6 +39,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { AppConfig, ToolInfo } from "../types";
 import { useTheme } from "../hooks/useTheme";
 import { parseOutputStyle } from "../utils/settingsParsers";
+import { buildSelectModelGroups } from "../utils/modelGroups";
 import { useI18n, type Language, type TranslationKey } from "../i18n";
 import FeishuSettingsSection from "./FeishuSettingsSection";
 import { ProviderKeyPool, AddKeyButton, keyPoolOf, withFirstKey } from "./ProviderKeyPool";
@@ -392,7 +393,6 @@ export default function Settings({ onClose }: SettingsProps) {
   const [magpieAction, setMagpieAction] = useState<"connect" | "disconnect" | "refresh" | "model" | null>(null);
   const [magpieError, setMagpieError] = useState<string | null>(null);
   const [showMagpieGuide, setShowMagpieGuide] = useState(false);
-  const [showDshGuide, setShowDshGuide] = useState(false);
   const [magpieSettingsPath, setMagpieSettingsPath] = useState("");
   // 已配置的提供商列表（含是否验证可用状态）
   const [configuredProviders, setConfiguredProviders] = useState<Array<{
@@ -405,22 +405,12 @@ export default function Settings({ onClose }: SettingsProps) {
     api_key_env?: string;
   }>>([]);
 
-  const allAvailableModels = useMemo(() => {
-    const models = new Set<string>();
-    configuredProviders.forEach(p => {
-      if (p.available_models && p.available_models.length > 0) {
-        p.available_models.forEach(m => models.add(m));
-      } else if (p.model) {
-        models.add(p.model);
-      }
-    });
-    customProviders.forEach(p => {
-      if (p.models && p.models.length > 0) {
-        p.models.forEach(m => models.add(m));
-      }
-    });
-    return Array.from(models).sort();
-  }, [configuredProviders, customProviders]);
+  // 简单/复杂任务模型下拉：按提供商分组（customProviders 是 configuredProviders 的子集，不重复计入）；
+  // Magpie 的二级分组展开为「magpie › anthropic」等单层 optgroup
+  const providerModelGroups = useMemo(
+    () => buildSelectModelGroups(configuredProviders),
+    [configuredProviders],
+  );
 
   const [reordering, setReordering] = useState(false);
   // 新建自定义提供商表单
@@ -2510,71 +2500,6 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                     </div>
                   )}
                 </div>
-
-                {/* 可选：把 dsh 免费网关注册为 Magpie 的上游 */}
-                <div className="border-t border-border pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowDshGuide(v => !v)}
-                    className="w-full flex items-center justify-between py-1 text-xs text-text-secondary hover:text-text transition-colors"
-                  >
-                    <span>高级：在 Magpie 中接入 dsh 免费网关（可选）</span>
-                    {showDshGuide
-                      ? <FiChevronUp className="w-3.5 h-3.5" />
-                      : <FiChevronDown className="w-3.5 h-3.5" />}
-                  </button>
-                  {showDshGuide && (
-                    <div className="mt-2 rounded bg-surface-active/30 p-3 text-xs text-text-secondary leading-relaxed space-y-2">
-                      <p>
-                        SinoCode <strong className="text-text">不直接</strong>对接 dsh（DeepSeek Harness 的
-                        免费模型插件 <span className="font-mono">dsh-our-free-model</span>）。
-                        推荐做法是：先把 dsh 网关注册成 <strong className="text-text">Magpie 的一个上游 provider</strong>，
-                        再由 SinoCode 通过 Magpie 使用它。这样模型目录、路由与用量统计都统一在 Magpie 里。
-                      </p>
-                      <ol className="list-decimal pl-4 space-y-1.5">
-                        <li>
-                          按 <span className="font-mono">github.com/Ebony-Vinyl/dsh-our-free-model</span> 的
-                          README 安装并启动网关（需要 Node 22.19+ / 24）。它默认监听
-                          <code className="mx-1 px-1 py-0.5 bg-surface-active rounded font-mono">127.0.0.1:18900</code>，
-                          提供 OpenAI 兼容端点 <code className="px-1 py-0.5 bg-surface-active rounded font-mono">/v1/chat/completions</code>
-                          与 <code className="mx-1 px-1 py-0.5 bg-surface-active rounded font-mono">/v1/models</code>。
-                          网关的 key 在
-                          <code className="mx-1 px-1 py-0.5 bg-surface-active rounded font-mono">~/.our-free-model/settings.json</code>
-                          的 <code className="px-1 py-0.5 bg-surface-active rounded font-mono">forwardKey</code> 字段。
-                        </li>
-                        <li>
-                          在 Magpie 中注册为自定义上游（CLI，注意自定义 provider
-                          <strong className="text-text">必须显式给出 models= 列表</strong>，Magpie 不会替你猜）：
-                          <pre className="mt-1 p-2 rounded bg-surface-active font-mono text-2xs whitespace-pre-wrap break-all">{`magpie provider add dsh url=http://127.0.0.1:18900/v1 key=<forwardKey> models=<模型1>,<模型2>`}</pre>
-                          模型名以 dsh 网关
-                          <code className="mx-1 px-1 py-0.5 bg-surface-active rounded font-mono">GET /v1/models</code>
-                          返回的 id 为准；之后可用
-                          <code className="mx-1 px-1 py-0.5 bg-surface-active rounded font-mono">magpie provider models dsh</code>
-                          查看/调整。
-                        </li>
-                        <li>
-                          也可以在 Magpie 桌面端 → Providers → 添加自定义 provider：类型选 OpenAI 兼容，
-                          URL 填 <code className="px-1 py-0.5 bg-surface-active rounded font-mono">http://127.0.0.1:18900/v1</code>，
-                          Key 填 forwardKey，并手动填写模型列表。
-                        </li>
-                        <li>
-                          回到本页点「刷新模型」，即可在 Magpie 的模型下拉里看到 dsh 提供的模型
-                          （通常带 <code className="px-1 py-0.5 bg-surface-active rounded font-mono">dsh/</code> 前缀）。
-                        </li>
-                        <li>
-                          不想经过 Magpie 时，也可以在本页上方的「自定义 OpenAI 提供商」里直接添加一个
-                          端点 <span className="font-mono">http://127.0.0.1:18900/v1</span> 的 provider，
-                          效果等同直连 dsh 网关。
-                        </li>
-                      </ol>
-                      <div className="rounded border border-warning/40 bg-warning/10 px-3 py-2 text-text-secondary">
-                        <strong className="text-warning">风险提示</strong>：dsh 依赖第三方免费通道，
-                        其可用性、服务条款与隐私策略由上游决定，可能随时失效或限流。不要用它处理敏感数据；
-                        SinoCode 不会内置、也不会默认启用它。
-                      </div>
-                    </div>
-                  )}
-                </div>
               </div>
             </div>
 
@@ -3060,11 +2985,15 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                     className="input w-full"
                   >
                     <option value="">未设置（使用默认）</option>
-                    {allAvailableModels.map((m) => (
-                      <option key={m} value={m}>{m}</option>
+                    {providerModelGroups.map((group) => (
+                      <optgroup key={group.key} label={group.label}>
+                        {group.models.map((m) => (
+                          <option key={`${group.key}:${m}`} value={m}>{m}</option>
+                        ))}
+                      </optgroup>
                     ))}
                   </select>
-                  {allAvailableModels.length === 0 && (
+                  {providerModelGroups.length === 0 && (
                     <p className="mt-1 text-xs text-text-tertiary">
                       暂无可用模型，请先在上方添加模型提供商
                     </p>
@@ -3080,11 +3009,15 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                     className="input w-full"
                   >
                     <option value="">未设置（使用默认）</option>
-                    {allAvailableModels.map((m) => (
-                      <option key={m} value={m}>{m}</option>
+                    {providerModelGroups.map((group) => (
+                      <optgroup key={group.key} label={group.label}>
+                        {group.models.map((m) => (
+                          <option key={`${group.key}:${m}`} value={m}>{m}</option>
+                        ))}
+                      </optgroup>
                     ))}
                   </select>
-                  {allAvailableModels.length === 0 && (
+                  {providerModelGroups.length === 0 && (
                     <p className="mt-1 text-xs text-text-tertiary">
                       暂无可用模型，请先在上方添加模型提供商
                     </p>

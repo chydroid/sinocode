@@ -52,6 +52,11 @@ import {
 } from "../utils/mockStreamingReasoning";
 import { detectAtReference, getTypeCandidates } from "../utils/refAutocomplete";
 import {
+  MAGPIE_PROVIDER_NAME,
+  magpieModelDisplayName,
+  splitMagpieSubgroups,
+} from "../utils/modelGroups";
+import {
   sessionToMarkdown,
   sessionToHtml,
   downloadSession,
@@ -1174,15 +1179,25 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   }, [renderItems.length, attemptAnchorJump]);
 
   // 按提供商分组的模型列表（用于下拉框分组显示）
-  // 返回 [{ provider: string, models: string[] }] 数组
+  // Magpie 目录是「上游提供商/模型」，额外按上游提供商做二级分组
   const groupedModels = useMemo(() => {
-    const groups: { provider: string; models: string[] }[] = [];
+    const groups: {
+      provider: string;
+      models: string[];
+      subgroups?: { label: string; models: string[] }[];
+    }[] = [];
     for (const [provider, models] of providerModelsMap) {
       // 过滤掉已不存在的模型（availableModels 是全集的真子集理论上不会出现此情况，但容错处理）
       const validModels = models.filter(m => availableModels.includes(m));
-      if (validModels.length > 0) {
-        groups.push({ provider, models: validModels });
-      }
+      if (validModels.length === 0) continue;
+      const subgroups = provider === MAGPIE_PROVIDER_NAME
+        ? splitMagpieSubgroups(validModels)
+        : [];
+      groups.push({
+        provider,
+        models: validModels,
+        subgroups: subgroups.length > 0 ? subgroups : undefined,
+      });
     }
     // 如果没有分组信息（providerModelsMap 为空），回退为单一"全部模型"组
     if (groups.length === 0 && availableModels.length > 0) {
@@ -3146,6 +3161,46 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     };
   }, []);
 
+  // 模型下拉的单行选项：Magpie 二级分组下只显示模型名，title 保留完整 ID
+  const renderModelOption = (
+    model: string,
+    provider: string,
+    displayName?: string,
+  ) => {
+    const active = model === selectedModel && provider === selectedModelProvider;
+    return (
+      <button
+        key={model}
+        type="button"
+        title={displayName && displayName !== model ? model : undefined}
+        onClick={() => {
+          setSelectedModel(model);
+          setSelectedModelProvider(provider);
+          setModelDropdownOpen(false);
+          onModelChange?.(model);
+          // 选中的模型持久化为默认大模型，并把所属提供商一并写入
+          // default_provider——同名模型跨提供商时可精确定位归属，
+          // 下次启动恢复默认模型不再退化为"第一个包含该模型的提供商"
+          invoke("set_config", { key: "default_model", value: model }).catch((e) => {
+            console.error("持久化默认模型失败:", e);
+            toast("error", `设置默认模型失败：${String(e)}`, 4000);
+          });
+          invoke("set_config", { key: "default_provider", value: provider }).catch((e) => {
+            console.error("持久化默认提供商失败:", e);
+          });
+        }}
+        className={`flex items-center gap-2 w-full px-3 py-1.5 text-left text-xs hover:bg-surface-hover transition-colors ${
+          active
+            ? "text-accent font-medium bg-accent/5"
+            : "text-text-secondary"
+        }`}
+      >
+        {active && <FiCheck className="w-3 h-3 flex-shrink-0" />}
+        <span className="truncate">{displayName ?? model}</span>
+      </button>
+    );
+  };
+
   return (
     <div className="flex flex-col h-full">
       {/* 回放进度条：仅当回放激活且作用于当前会话时显示 */}
@@ -4123,37 +4178,27 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                               {group.provider}
                             </span>
                           </div>
-                          {/* 分组内的模型选项 */}
-                          {group.models.map((model) => (
-                            <button
-                              key={model}
-                              type="button"
-                              onClick={() => {
-                                setSelectedModel(model);
-                                setSelectedModelProvider(group.provider);
-                                setModelDropdownOpen(false);
-                                onModelChange?.(model);
-                                // 选中的模型持久化为默认大模型，并把所属提供商一并写入
-                                // default_provider——同名模型跨提供商时可精确定位归属，
-                                // 下次启动恢复默认模型不再退化为"第一个包含该模型的提供商"
-                                invoke("set_config", { key: "default_model", value: model }).catch((e) => {
-                                  console.error("持久化默认模型失败:", e);
-                                  toast("error", `设置默认模型失败：${String(e)}`, 4000);
-                                });
-                                invoke("set_config", { key: "default_provider", value: group.provider }).catch((e) => {
-                                  console.error("持久化默认提供商失败:", e);
-                                });
-                              }}
-                              className={`flex items-center gap-2 w-full px-3 py-1.5 text-left text-xs hover:bg-surface-hover transition-colors ${
-                                model === selectedModel && group.provider === selectedModelProvider
-                                  ? "text-accent font-medium bg-accent/5"
-                                  : "text-text-secondary"
-                              }`}
-                            >
-                              {model === selectedModel && group.provider === selectedModelProvider && <FiCheck className="w-3 h-3 flex-shrink-0" />}
-                              <span className="truncate">{model}</span>
-                            </button>
-                          ))}
+                          {/* 分组内的模型选项；Magpie 再按上游提供商做二级分组 */}
+                          {group.subgroups
+                            ? group.subgroups.map((subgroup) => (
+                                <div key={subgroup.label}>
+                                  <div className="ml-3 pl-2 border-l border-border/60 py-0.5">
+                                    <span className="text-2xs text-text-tertiary">
+                                      {subgroup.label}
+                                    </span>
+                                  </div>
+                                  {subgroup.models.map((model) =>
+                                    renderModelOption(
+                                      model,
+                                      group.provider,
+                                      magpieModelDisplayName(model),
+                                    ),
+                                  )}
+                                </div>
+                              ))
+                            : group.models.map((model) =>
+                                renderModelOption(model, group.provider),
+                              )}
                         </div>
                       ))}
                     </div>
