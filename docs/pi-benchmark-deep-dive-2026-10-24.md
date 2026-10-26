@@ -620,6 +620,8 @@ Pi 对标（§7.1 自动化行）的直接落点：JSONL RPC（id 关联）+ 事
 - **验证**：关 feature 全量 `cargo test --workspace --lib --bins` **3,651 通过 / 0 失败**；开 feature `tests/wasm_extension.rs` **10 项全绿**（M2 的 7 + M3 装配 3）；双态 clippy 零告警；棘轮 483 文件 / 10 预警无新增。guest crate 补 `.gitignore`（独立 target 目录不被根忽略——M2 收尾自查发现）。
 - **已知边界**：①宿主能力面只有 `log`（第一版刻意最小；fs/net 等能力待真实 guest 需求牵引，每加一个能力都是一次显式的安全评审）；②CI 的 feature 组合构建仍未覆盖（沿 M2 登记）；③WASM 工具注册面仍未做（沿 M2 登记——hook 面已验证全部沙箱机制，工具面等价机械复用，由第一个真实 guest 需求牵引）；④`Extension::tools()` 的 Rust trait 侧装配（`ext_<id>_` 前缀强制）仍无生产消费方——与 ③ 同属「装配面等需求」。
 
+**尾注收口（CI feature 组合构建，M2 边界 ③ / M3 边界 ②，已完成）**：`.github/workflows/ci.yml` 新增 `features` job（ubuntu，独立缓存键 `features-ext-wasm`）——默认的 clippy/test job 永远不编译 `extension-wasm` 门控代码，feature 坏了 CI 不会红，本 job 把「开」的一面补进门禁：`cargo clippy -p sinocode-plugins --features extension-wasm --all-targets -- -D warnings`（门控代码全量 lint）→ `cargo test -p sinocode-plugins --features extension-wasm`（WASM 沙箱验收 10 项）→ `cargo check --workspace --features sinocode-plugins/extension-wasm`（下游 crate 带 feature 编译，集成面不被污染）；「关」的一面由既有 workspace clippy/test 覆盖，不重复。本地预验证：开 feature 编译 ✓、`sinocode-plugins` 测试 10 项全绿（含 guest 审计 deny、trap fail-closed、epoch 限时三个沙箱语义验收）、双态 clippy 零告警、workspace 带 feature 编译 2m37s 通过（决定 CI 放独立 job 而不是塞进 test 矩阵的原因——wasmtime 编译代价大，不该让每个 OS 矩阵项都付一遍）。M2 边界 ③ 与 M3 边界 ② 随之关闭；「待需求牵引」清单只剩 WASM 工具注册面、Rust trait 工具装配、宿主能力面扩张三项（全部等真实 guest 需求）。
+
 ---
 
 ## 8. 模型层与 Provider
@@ -1128,7 +1130,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 
 - 会话 v2 阶段 B/C（树 + leaf + 迁移）
 - TUI 渲染内核统一 + 富内容 + 主题
-- 进程内扩展 SDK（Rust/WASM typed hook + tool）→ **已落地**（§7.8 M1–M3 全做）：M1 Rust trait 内核（Extension 20 事件 typed + ToolHandler 槽 + HookManager 第三源，拒绝语义共用 §7.7 单一谓词）；M2 WASM 沙箱（wasmtime 50 Component/WIT feature `extension-wasm` 默认关，epoch 限时 + trap fail-closed + WasiCtx 空配置）；M3 分发（plugin.json extension 段 + 信任门/feature 门装配 + `plugin list` 展示）。待需求牵引：WASM 工具注册面、Rust trait 工具装配（`ext_<id>_` 前缀）、宿主能力面扩张（当前仅 log）、CI feature 组合构建
+- 进程内扩展 SDK（Rust/WASM typed hook + tool）→ **已落地**（§7.8 M1–M3 全做）：M1 Rust trait 内核（Extension 20 事件 typed + ToolHandler 槽 + HookManager 第三源，拒绝语义共用 §7.7 单一谓词）；M2 WASM 沙箱（wasmtime 50 Component/WIT feature `extension-wasm` 默认关，epoch 限时 + trap fail-closed + WasiCtx 空配置）；M3 分发（plugin.json extension 段 + 信任门/feature 门装配 + `plugin list` 展示）；CI feature 组合构建已由 `features` job 收口（§7.8 尾注收口）。待需求牵引：WASM 工具注册面、Rust trait 工具装配（`ext_<id>_` 前缀）、宿主能力面扩张（当前仅 log）
 - 模型协议 compat 配置化
 - MCP OAuth（若确认有真实用户需求）
 

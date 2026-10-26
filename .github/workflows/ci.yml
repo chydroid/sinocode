@@ -95,6 +95,29 @@ jobs:
       - name: 运行测试
         run: cargo test --workspace --no-fail-fast
 
+  # ── Feature 组合构建（§7.8：extension-wasm 默认关，门控代码不在默认测试面里）──
+  # 默认的 clippy/test job 永远不编译 extension-wasm 门控代码——feature 坏了
+  # CI 也不会红。此 job 把「开」的一面补进门禁：feature 全量 lint + WASM 沙箱
+  # 验收测试 + 全 workspace 带feature 编译（下游 crate 不受污染也要能编）。
+  # 「关」的一面由 clippy/test job 既有命令覆盖，无需重复。
+  features:
+    name: Feature Combos (extension-wasm)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: features-ext-wasm
+      - name: Clippy（含 extension-wasm 门控代码）
+        run: cargo clippy -p sinocode-plugins --features extension-wasm --all-targets -- -D warnings
+      - name: 测试（含 WASM 沙箱验收）
+        run: cargo test -p sinocode-plugins --features extension-wasm
+      - name: 全 workspace 带 feature 编译（下游集成面）
+        run: cargo check --workspace --features sinocode-plugins/extension-wasm
+
   # ── 离线评估门禁 ──
   evals:
     name: Offline Evals
