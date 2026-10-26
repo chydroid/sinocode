@@ -26,11 +26,8 @@ impl ToolExecutor {
         };
 
         // 检查危险命令（破坏性命令硬拦截，绝不弹窗）
-        if is_dangerous_command(command) {
-            return Ok(ToolExecutionResult::failure(
-                "run_command",
-                format!("危险命令被阻止: {}", command),
-            ));
+        if let Some(reason) = dangerous_command_reason(command) {
+            return Ok(ToolExecutionResult::failure("run_command", reason));
         }
 
         // 白名单门（与前台路径一致）：未放行则走用户审批，绝不硬失败

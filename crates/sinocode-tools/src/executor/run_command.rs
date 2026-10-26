@@ -18,11 +18,8 @@ pub(super) async fn execute_run_command(
 
     // 危险命令黑名单：破坏性命令（rm -rf /、format、黑名单等）硬拦截、绝不弹窗。
     // 必须先于白名单门校验，防止破坏性命令退化为用户审批弹窗。
-    if is_dangerous_command(command) {
-        return Ok(ToolExecutionResult::failure(
-            "run_command",
-            format!("危险命令被阻止: {}", command),
-        ));
+    if let Some(reason) = dangerous_command_reason(command) {
+        return Ok(ToolExecutionResult::failure("run_command", reason));
     }
 
     // 检查命令白名单：对复合命令（含 &&、||、;、|）拆分后逐个校验，

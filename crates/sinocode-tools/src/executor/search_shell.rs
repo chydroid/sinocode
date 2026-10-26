@@ -496,6 +496,19 @@ pub fn is_dangerous_command(command: &str) -> bool {
     is_dangerous_impl(command, 0, false)
 }
 
+/// 危险命令的**唯一**判定口径：命中即硬拒（不弹审批、不因用户授权放行）。
+///
+/// 预检（`check_permission`）与执行层（run_command 前台/后台、MCP 撤销）必须用
+/// 这同一句话——此前预检说「危险命令被拒绝（即使用户已授权该工具）」、执行层说
+/// 「危险命令被阻止」，同一件事两处理由不同，审批按键与实际拦截对不上。
+pub fn dangerous_command_reason(command: &str) -> Option<String> {
+    if is_dangerous_command(command) {
+        Some(format!("危险命令被阻止: {}", command))
+    } else {
+        None
+    }
+}
+
 /// 实际判定实现。
 ///
 /// - `depth`：命令替换段递归深度（防御 `$($(...))` 深嵌套）；

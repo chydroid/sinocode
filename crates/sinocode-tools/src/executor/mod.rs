@@ -871,7 +871,7 @@ pub use args_truncate::{
 pub use list_grep::normalize_todo_write_args;
 pub use misc_tools::fetch_url_for_context;
 pub use read_file::SCRIPT_SCAN_MAX_LINES;
-pub use search_shell::{is_dangerous_command, windows_shell_program};
+pub use search_shell::{dangerous_command_reason, is_dangerous_command, windows_shell_program};
 pub use write_edit::{detect_binary_head_blocking, scan_lines_blocking, ScanStats};
 
 pub(crate) use format_helpers::resolve_path;

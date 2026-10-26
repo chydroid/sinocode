@@ -2682,6 +2682,29 @@ async fn test_run_command_destructive_blocked_not_approval() {
     );
 }
 
+#[tokio::test]
+async fn test_dangerous_command_single_standard_precheck_and_executor() {
+    let temp_dir = tempfile::tempdir().unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let context = test_context(temp_dir.path());
+    let executor = ToolExecutor::new(registry, context);
+
+    let args = serde_json::json!({"command": "rm -rf /"});
+    let precheck = executor
+        .check_permission("run_command", &args)
+        .expect("危险命令应在预检阶段即被拒");
+
+    let result = executor.execute("run_command", &args).await.unwrap();
+    assert!(!result.success, "破坏性命令应被硬拦截");
+    let executed = result.error.expect("应给出拦截原因");
+
+    assert_eq!(
+        precheck, executed,
+        "危险命令的预检与执行层必须给出同一句理由（单一口径）"
+    );
+}
+
 #[test]
 fn test_is_command_allowed_whitelist_and_session() {
     let temp_dir = tempfile::tempdir().unwrap();

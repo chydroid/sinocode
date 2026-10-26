@@ -444,14 +444,13 @@ impl ToolExecutor {
         // 这是防止"授权一次后任意命令都通过"的关键安全边界
         let is_mcp_tool = tool_name.starts_with("mcp__");
 
-        // 对 run_command 类工具，即使用户已授权也必须通过 is_dangerous_command 检查
-        // 防止用户授权"运行命令"后被用于执行 rm -rf / 等危险命令
+        // 对 run_command 类工具，即使用户已授权也必须通过危险命令检查
+        // 防止用户授权"运行命令"后被用于执行 rm -rf / 等危险命令。
+        // 理由文案与执行层同源（dangerous_command_reason），预检与执行不各说各话。
         if tool_name == "run_command" || tool_name == "bash" || tool_name == "shell" {
             if let Some(command) = args.get("command").and_then(|v| v.as_str()) {
-                if is_dangerous_command(command) {
-                    return Some(
-                        "危险命令被拒绝（即使用户已授权该工具）: 命令匹配危险模式".to_string(),
-                    );
+                if let Some(reason) = dangerous_command_reason(command) {
+                    return Some(reason);
                 }
             }
         }
@@ -1332,11 +1331,8 @@ impl ToolExecutor {
                 };
 
                 // 检查危险命令（破坏性命令硬拦截，绝不弹窗）
-                if is_dangerous_command(command) {
-                    return Ok(ToolExecutionResult::failure(
-                        "run_command",
-                        format!("危险命令被阻止: {}", command),
-                    ));
+                if let Some(reason) = dangerous_command_reason(command) {
+                    return Ok(ToolExecutionResult::failure("run_command", reason));
                 }
 
                 // 白名单门（与前台路径一致）：未放行则走用户审批，绝不硬失败

@@ -471,11 +471,8 @@ impl ToolExecutor {
         } else {
             format!("{} {}", command, final_args.join(" "))
         };
-        if is_dangerous_command(&full_command) {
-            return Ok(ToolExecutionResult::failure(
-                tool_name,
-                format!("危险命令被阻止: {}", full_command),
-            ));
+        if let Some(reason) = dangerous_command_reason(&full_command) {
+            return Ok(ToolExecutionResult::failure(tool_name, reason));
         }
 
         let cwd = PathBuf::from(&context.working_dir);
