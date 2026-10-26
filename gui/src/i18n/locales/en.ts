@@ -143,8 +143,11 @@ const en: TranslationDict = {
   "chat.approval.reject": "Reject",
   "chat.approval.not_running": "Agent not running, cannot approve",
   "chat.approval.not_running_reject": "Agent not running, cannot reject",
+  "chat.approval.cannot_unblock": "This denial cannot be lifted by approval (safety gates come first)",
+  "chat.approval.submitted": "Approval submitted",
   "chat.permission.title": "Permission Request:",
   "chat.permission.reason": "Denial Reason",
+  "chat.permission.cannot_unblock": "Approval cannot lift this denial (change the tool or the safety config)",
 
   // Session management
   "chat.session.close_running": "Agent is running, cannot close this session",

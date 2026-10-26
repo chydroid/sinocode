@@ -163,13 +163,21 @@ pub(crate) fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::V
                 "args": args,
             })).collect::<Vec<_>>(),
         }),
-        AgentStreamEvent::PermissionRequired { tools } => serde_json::json!({
+        AgentStreamEvent::PermissionRequired { tools, grants } => serde_json::json!({
             "type": "permission_required",
-            "tools": tools.iter().map(|(name, reason, args)| serde_json::json!({
-                "tool_name": name,
-                "reason": reason,
-                "args": args,
-            })).collect::<Vec<_>>(),
+            // 放行能力与工具列表合并成一条一条：判定权在执行器（`grant_can_unblock`
+            // / `path_grant_target`），前端只负责按它门控按钮，不自己猜路径与可放行性。
+            // 老事件没有 grants（长度对不上）时按旧行为处理：按钮可点、不猜路径。
+            "tools": tools.iter().enumerate().map(|(i, (name, reason, args))| {
+                let grant = grants.get(i);
+                serde_json::json!({
+                    "tool_name": name,
+                    "reason": reason,
+                    "args": args,
+                    "can_grant": grant.map(|g| g.can_grant).unwrap_or(true),
+                    "path_target": grant.and_then(|g| g.path_target.clone()),
+                })
+            }).collect::<Vec<_>>(),
         }),
         AgentStreamEvent::CompactionPerformed {
             messages_before,

@@ -198,6 +198,29 @@ impl AgentLoop {
         }
     }
 
+    /// 计算一批工具的放行能力（判定权在执行器，界面只负责呈现）
+    ///
+    /// 两个按键各问执行器一句：「允许」能不能解开这次拒绝
+    /// （`grant_can_unblock`）、「按路径放行」有没有目标路径
+    /// （`path_grant_target`）。
+    /// 危险命令、受保护文件、沙箱越界、路径遍历、deny 规则排在授权短路**之前**，
+    /// 这类拒绝即使用户点了「允许」也仍会被拒。界面自己猜就是亮假按钮。
+    ///
+    /// 与 `tools` 同序返回，长度一致。
+    pub(super) fn permission_grants(&self, tools: &[(String, String)]) -> Vec<PermissionGrant> {
+        tools
+            .iter()
+            .map(|(name, args_json)| {
+                let args: serde_json::Value =
+                    serde_json::from_str(args_json).unwrap_or_else(|_| serde_json::json!({}));
+                PermissionGrant {
+                    can_grant: self.executor.grant_can_unblock(name, &args),
+                    path_target: self.executor.path_grant_target(&args),
+                }
+            })
+            .collect()
+    }
+
     /// 解析模型输出，判断是工具调用还是最终回复。
     /// 如果工具需要审批，根据风险等级和配置决定是否进入 WaitingApproval 状态。
     ///
@@ -314,10 +337,18 @@ impl AgentLoop {
                             })
                             .collect();
 
+                        // 放行能力由执行器判定（界面据此门控按钮）
+                        let grant_targets: Vec<(String, String)> = loop_tool_calls
+                            .iter()
+                            .map(|tc| (tc.function.name.clone(), tc.function.arguments.clone()))
+                            .collect();
+                        let grants = self.permission_grants(&grant_targets);
+
                         let _ = self
                             .event_tx
                             .send(AgentStreamEvent::PermissionRequired {
                                 tools: permission_infos,
+                                grants,
                             })
                             .await;
 
@@ -1214,6 +1245,13 @@ impl AgentLoop {
                         })
                         .collect();
 
+                    // 放行能力由执行器判定（界面据此门控按钮）
+                    let grant_targets: Vec<(String, String)> = permission_denied_tools
+                        .iter()
+                        .map(|(tc, _)| (tc.function.name.clone(), tc.function.arguments.clone()))
+                        .collect();
+                    let grants = self.permission_grants(&grant_targets);
+
                     // 保存需要权限审批的工具调用（WaitingApproval 处理时使用）
                     self.pending_tool_calls = permission_denied_tools
                         .iter()
@@ -1225,6 +1263,7 @@ impl AgentLoop {
                         .event_tx
                         .send(AgentStreamEvent::PermissionRequired {
                             tools: permission_infos,
+                            grants,
                         })
                         .await;
 

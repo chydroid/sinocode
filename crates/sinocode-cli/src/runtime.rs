@@ -144,25 +144,6 @@ pub(crate) fn permissions_file_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".sinocode").join("permissions.json"))
 }
 
-/// 加载权限规则
-///
-/// 文件格式：`{"allow": [...], "deny": [...], "ask": [...]}`
-/// 文件不存在时返回空规则集（全部使用默认行为）。
-pub(crate) fn load_permission_rules() -> PermissionRules {
-    let path = match permissions_file_path() {
-        Some(p) => p,
-        None => return PermissionRules::default(),
-    };
-    match std::fs::read_to_string(&path) {
-        Ok(content) => {
-            let value: serde_json::Value =
-                serde_json::from_str(&content).unwrap_or(serde_json::Value::Null);
-            PermissionRules::from_json(&value)
-        }
-        Err(_) => PermissionRules::default(),
-    }
-}
-
 /// 加载权限规则并合并 .claude/settings.json / .sinocode/settings.json 的 permissions 字段
 ///
 /// 优先级：~/.sinocode/permissions.json（用户级，/permissions 命令管理）
@@ -171,41 +152,14 @@ pub(crate) fn load_permission_rules() -> PermissionRules {
 ///
 /// settings.json 的 permissions 格式：
 /// `{"permissions": {"allow": [...], "deny": [...], "ask": [...]}}`
+///
+/// 实现走 `sinocode_tools::permission_io`——CLI 与 GUI 共用同一份加载逻辑，
+/// 避免两侧对同一份 permissions.json 得出不同规则表。
 pub(crate) fn load_permission_rules_with_settings(project_dir: &Path) -> PermissionRules {
-    let mut rules = load_permission_rules();
-
-    // 合并 .claude/settings.json 和 .sinocode/settings.json 的 permissions 字段
-    let settings_candidates = [
-        project_dir.join(".claude").join("settings.json"),
-        project_dir.join(".sinocode").join("settings.json"),
-    ];
-    for path in &settings_candidates {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) {
-                if let Some(permissions) = value.get("permissions") {
-                    let settings_rules = PermissionRules::from_json(permissions);
-                    // 合并：settings.json 的规则追加到现有列表（去重）
-                    for r in &settings_rules.allow {
-                        if !rules.allow.contains(r) {
-                            rules.allow.push(r.clone());
-                        }
-                    }
-                    for r in &settings_rules.deny {
-                        if !rules.deny.contains(r) {
-                            rules.deny.push(r.clone());
-                        }
-                    }
-                    for r in &settings_rules.ask {
-                        if !rules.ask.contains(r) {
-                            rules.ask.push(r.clone());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    rules
+    sinocode_tools::permission_io::load_permission_rules(
+        permissions_file_path().as_deref(),
+        Some(project_dir),
+    )
 }
 
 /// 保存权限规则到 ~/.sinocode/permissions.json

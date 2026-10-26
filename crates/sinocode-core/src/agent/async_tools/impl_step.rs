@@ -942,10 +942,19 @@ impl AgentLoop {
                 .map(|(tc, _)| tc.clone())
                 .collect();
 
+            // 放行能力由执行器判定（界面据此门控按钮）
+            let grant_targets: Vec<(String, String)> = self
+                .pending_permission_denied
+                .iter()
+                .map(|(tc, _)| (tc.function.name.clone(), tc.function.arguments.clone()))
+                .collect();
+            let grants = self.permission_grants(&grant_targets);
+
             let _ = self
                 .event_tx
                 .send(AgentStreamEvent::PermissionRequired {
                     tools: permission_infos,
+                    grants,
                 })
                 .await;
 

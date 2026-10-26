@@ -723,9 +723,9 @@ impl ReplSession {
                         // R-FIX-2026-10-12：斜杠系统命令（/clear /save /export 等）的执行回执
                         println!("\n[系统] {}", msg);
                     }
-                    AgentStreamEvent::PermissionRequired { tools } => {
+                    AgentStreamEvent::PermissionRequired { tools, grants } => {
                         println!("\n━━━ 权限请求 ━━━");
-                        for (name, reason, args) in &tools {
+                        for (i, (name, reason, args)) in tools.iter().enumerate() {
                             println!("工具: {}", name);
                             println!("原因: {}", reason);
                             let args_value: serde_json::Value = serde_json::from_str(args).unwrap_or(serde_json::Value::Null);
@@ -734,12 +734,25 @@ impl ReplSession {
                                     &diff_preview::render_command_preview(cmd)
                                 );
                             }
+                            // 放行能力由执行器判定：这次拒绝能不能被授权解开
+                            if let Some(g) = grants.get(i) {
+                                if !g.can_grant {
+                                    println!("提示: 该拒绝无法通过授权解除（安全门优先于授权）");
+                                }
+                            }
                         }
                         println!("━━━━━━━━━━━━━━━");
 
                         // 交互式审批：本次允许 / 本项目始终允许 / 不允许 三选一。
                         // 之前此分支只打印不发送审批决定，导致 Agent 在 WaitingApproval 处
                         // 收不到决定而直接失败/挂起。
+                        //
+                        // 「允许」类选项只有在执行器确认能解开这次拒绝时才给出
+                        // （can_grant）：危险命令 / 受保护文件 / 沙箱越界 / deny 规则
+                        // 排在授权短路之前，点了也白点——亮出来就是假承诺。
+                        // 批次里只要有一项能解开就保留选项（逐项能不能解开已在上面
+                        // 逐条提示）；一项都解不开时整批批准没有意义。
+                        let can_grant = grants.is_empty() || grants.iter().any(|g| g.can_grant);
                         if let Some(tx) = approval_tx {
                             if self.auto_approve {
                                 // --yes 模式：自动批准本次
@@ -747,14 +760,28 @@ impl ReplSession {
                                     tracing::warn!("发送权限审批决定失败（agent 可能已退出）: {}", e);
                                 }
                             } else {
-                                print!("[1] 本次允许  [a] 本项目始终允许  [n/其他] 不允许: ");
+                                let mut options = String::from("[n] 不允许");
+                                if can_grant {
+                                    options.push_str("  [1] 本次允许  [a] 本项目始终允许");
+                                }
+                                print!("{}: ", options);
                                 let _ = std::io::stdout().flush();
                                 let mut input = String::new();
                                 let _ = std::io::stdin().read_line(&mut input);
                                 let answer = input.trim().to_lowercase();
                                 let decision = match answer.as_str() {
-                                    "1" | "y" | "yes" | "allow" => ApprovalDecision::Approved,
-                                    "a" | "all" | "always" => ApprovalDecision::ApprovedAll,
+                                    "1" | "y" | "yes" | "allow" if can_grant => {
+                                        ApprovalDecision::Approved
+                                    }
+                                    "a" | "all" | "always" if can_grant => {
+                                        ApprovalDecision::ApprovedAll
+                                    }
+                                    "1" | "y" | "yes" | "allow" | "a" | "all" | "always" => {
+                                        println!("该拒绝无法通过授权解除，已按不允许处理");
+                                        ApprovalDecision::Rejected {
+                                            reason: "授权无法解除该拒绝".to_string(),
+                                        }
+                                    }
                                     _ => ApprovalDecision::Rejected { reason: "用户不允许".to_string() },
                                 };
                                 if let Err(e) = tx.send(decision).await {

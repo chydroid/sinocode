@@ -228,6 +228,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const toolCallIndexRef = useRef<Map<string, number>>(new Map());
   // 已回答的 ask_user 提问（按 call_id 索引），用于禁用选项按钮避免重复回答
   const [answeredAskUserIds, setAnsweredAskUserIds] = useState<Set<string>>(new Set());
+  // 已提交审批决定的权限卡片（按卡片 id 索引），用于禁用按钮避免重复提交
+  const [resolvedPermissionIds, setResolvedPermissionIds] = useState<Set<string>>(new Set());
   // DEV-only: mock 流式推理注入定时器（用于本地测试思考过程折叠/展开流畅性）
   const mockInjectionTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const slashCommandsRef = useRef<{ name: string; desc: string; category: string }[] | null>(null);
@@ -2830,8 +2832,19 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const handleApproval = useCallback(async (
     approved: boolean,
     approveAll?: boolean,
-    pathPattern?: string
+    pathPattern?: string,
+    permissionId?: string
   ) => {
+    // 先把卡片标记为「已处理」：同一张卡重复提交的决定会被 Agent
+    // 当成下一次审批的答复（批准了不相干的请求）。
+    if (permissionId) {
+      setResolvedPermissionIds((prev) => {
+        if (prev.has(permissionId)) return prev;
+        const next = new Set(prev);
+        next.add(permissionId);
+        return next;
+      });
+    }
     try {
       // v1.0.437：传入 pathPattern 时后端按路径粒度授权（第三参数）
       await agent.submitApproval(approved, undefined, approveAll, pathPattern);
@@ -3591,6 +3604,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                     askUserAnswered={
                       typedItem.type === "ask_user"
                         ? answeredAskUserIds.has(typedItem.call_id)
+                        : false
+                    }
+                    permissionResolved={
+                      typedItem.type === "permission" && typedItem.id
+                        ? resolvedPermissionIds.has(typedItem.id)
                         : false
                     }
                     reasoningPreviewLen={effectiveReasoningPreviewLen}

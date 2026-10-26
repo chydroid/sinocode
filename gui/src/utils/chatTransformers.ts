@@ -34,6 +34,28 @@ export function formatCacheSuffix(cacheRead?: number, totalInput?: number): stri
   return `，缓存命中 ${cacheRead.toLocaleString()} tokens${rate}`;
 }
 
+/// 权限卡片里的单条工具信息（后端 `AgentStreamEvent::PermissionRequired` 序列化结果）
+///
+/// `can_grant` / `path_target` 由执行器判定（core 的 `PermissionGrant`）：
+/// 前端据此门控按钮，不自己猜「点了允许能不能生效」「该放行哪个路径」。
+export type PermissionToolInfo = {
+  tool_name: string;
+  reason: string;
+  args: string;
+  can_grant?: boolean;
+  path_target?: string | null;
+};
+
+/// 权限卡片唯一 id 计数器
+///
+/// 卡片 id 用于记录「已处理」（用户已提交审批决定），
+/// 避免同一张卡被重复提交——第二次提交的决定会被 Agent 当成下一次审批的答复。
+let permissionItemCounter = 0;
+function nextPermissionId(): string {
+  permissionItemCounter += 1;
+  return `perm-${permissionItemCounter}`;
+}
+
 export type ToolCallDisplayItem = {
   type: "tool_call";
   call_id: string;
@@ -106,7 +128,17 @@ export type ChatDisplayItem = (
     }
   | {
       type: "permission";
-      tools: Array<{ tool_name: string; reason: string; args: string }>;
+      tools: Array<{
+        tool_name: string;
+        reason: string;
+        args: string;
+        /** 执行器判定：这次拒绝能否被「授权」解开（false → 「允许」按钮无效） */
+        can_grant?: boolean;
+        /** 执行器判定：可按路径放行的目标路径（缺省 → 不提供路径授权） */
+        path_target?: string | null;
+      }>;
+      /** 卡片唯一 id：用于记录「已处理」，避免同一张卡重复提交审批 */
+      id?: string;
     }
   | { type: "system"; content: string }
   | { type: "error"; content: string }
@@ -900,7 +932,8 @@ export function rebuildDisplayItemsFromEvents(
         flushAssistant();
         items.push({
           type: "permission",
-          tools: (event.tools as unknown as Array<{ tool_name: string; reason: string; args: string }>) || [],
+          tools: (event.tools as unknown as PermissionToolInfo[]) || [],
+          id: nextPermissionId(),
         });
         break;
       case "error":
@@ -1383,8 +1416,8 @@ export function appendEvents(
         break;
       case "permission_required": {
         flushStreaming();
-        const permTools = (event.tools as unknown as Array<{ tool_name: string; reason: string; args: string }>) || [];
-        newItems.push({ type: "permission", tools: permTools });
+        const permTools = (event.tools as unknown as PermissionToolInfo[]) || [];
+        newItems.push({ type: "permission", tools: permTools, id: nextPermissionId() });
         break;
       }
       case "error":

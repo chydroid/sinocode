@@ -18,60 +18,78 @@ import { useI18n } from "../../i18n";
  * - 填具体路径（如 `E:/proj/.env`）→ 只放行该文件
  * - 填目录通配（如 `E:/proj/**`）→ 放行该目录全部内容
  *
- * 默认预填从工具参数里解析出的目标路径，减少用户输入成本。
+ * v1.0.507：按钮门控改由**执行器判定**（后端随事件下发的 `can_grant` /
+ * `path_target`），不再只看 `isRunning`，也不再从工具参数里猜路径：
+ *
+ * - 「允许」在执行器说这次拒绝解不开时（危险命令 / 受保护文件 / 沙箱越界 /
+ *   deny 规则）不再亮出——点了也是白点，亮出来就是假承诺；
+ * - 「按路径放行」只在执行器给出真实目标路径时提供，目标路径由后端给，
+ *   前端不再猜 `file_path` / `path` / `filePath` / `cwd`；
+ * - 提交后本卡片标记为「已处理」，避免同一张卡重复提交（第二次提交的决定
+ *   会被 Agent 当成下一次审批的答复）。
  */
 export const PermissionApprovalCard = ({
   item,
   isRunning,
+  resolved,
   onApproval,
 }: {
   item: Extract<ChatDisplayItem, { type: "permission" }>;
   isRunning: boolean;
-  onApproval: (approved: boolean, approveAll?: boolean, pathPattern?: string) => void;
+  /** 用户是否已就这张卡提交过审批决定（父组件维护，跨虚拟化卸载保留） */
+  resolved?: boolean;
+  onApproval: (approved: boolean, approveAll?: boolean, pathPattern?: string, permissionId?: string) => void;
 }) => {
   const { t } = useI18n();
   const [showWhitelistInput, setShowWhitelistInput] = useState(false);
   const [pathPattern, setPathPattern] = useState("");
+  const [submitted, setSubmitted] = useState(false);
 
-  // 从首个工具参数里猜出目标路径，作为输入框的默认值
-  // v1.0.442：把建议的单个文件路径**提升为其所在目录的通配**。
-  //
-  // 【为什么要改】此前 suggestedPath 直接取工具参数里的 `file_path`，即单个文件。
-  // 用户点「加入白名单」后只放行了那一个文件，Agent 读下一个文件必然再弹一次 ——
-  // 表现为「点了白名单还在反复申请」，实际是授权粒度太细，不是白名单失效。
-  //
-  // 提升到目录后，一次授权即可覆盖该目录下后续所有读写，符合用户点「白名单」
-  // 的真实意图（免去反复确认）。用户仍可手动改回具体文件或 `*.ext` 后缀匹配。
+  // ── 放行能力：判定权在执行器 ──
+  // 老事件没有 can_grant / path_target 字段 → 按旧行为处理（按钮可点、不猜路径）
+  const canGrant = item.tools.some((tool) => tool.can_grant !== false);
+  const pathTarget = useMemo(
+    () => item.tools.find((tool) => tool.path_target)?.path_target ?? null,
+    [item.tools],
+  );
+
+  // 建议路径：执行器给出的权威目标路径（受保护文件的绝对路径），
+  // 提升为其所在目录的通配（v1.0.442 语义：一次授权覆盖该目录下后续读写，
+  // 避免「点了白名单还在反复申请」）。用户仍可手动改回具体文件或 `*.ext`。
   const suggestedPath = useMemo(() => {
-    for (const tool of item.tools) {
-      if (!tool.args) continue;
-      try {
-        const parsed = JSON.parse(tool.args);
-        for (const key of ["file_path", "path", "filePath", "cwd"]) {
-          const v = parsed?.[key];
-          if (typeof v === "string" && v.trim()) {
-            const raw = v.trim();
-            // 已是通配（** 或 *）则原样保留，不做提升
-            if (raw.includes("*")) return raw;
-            const normalized = raw.replace(/\\/g, "/");
-            const lastSlash = normalized.lastIndexOf("/");
-            if (lastSlash <= 0) {
-              // 没有目录部分（如 "foo.txt"）：退回原值，交给用户自己填
-              return raw;
-            }
-            const dir = normalized.slice(0, lastSlash);
-            return `${dir}/**`;
-          }
-        }
-      } catch {
-        // 参数不是合法 JSON（模型偶尔会输出残缺 JSON），忽略即可
-      }
+    if (!pathTarget) return "";
+    const raw = pathTarget.trim();
+    if (!raw) return "";
+    // 已是通配（** 或 *）则原样保留，不做提升
+    if (raw.includes("*")) return raw;
+    const normalized = raw.replace(/\\/g, "/");
+    const lastSlash = normalized.lastIndexOf("/");
+    if (lastSlash <= 0) {
+      // 没有目录部分（如 "foo.txt"）：退回原值，交给用户自己填
+      return raw;
     }
-    return "";
-  }, [item.tools]);
+    const dir = normalized.slice(0, lastSlash);
+    return `${dir}/**`;
+  }, [pathTarget]);
 
   // 展开时若用户没改过，预填建议路径
   const effectivePattern = pathPattern.trim() || suggestedPath;
+
+  const done = resolved === true || submitted;
+  const blocked = !isRunning || done;
+  // 「允许」（本次/本会话放行）能不能解开这次拒绝：执行器说不行就是不行
+  const approveDisabled = blocked || !canGrant;
+  // 「加入白名单」有两条路：给了目标路径 → 按路径放行（路径授权独立于 can_grant，
+  // 受保护文件这类拒绝正是靠它解开）；没给目标路径 → 退化为工具名白名单，
+  // 那条路与「允许」同源，需要 can_grant。
+  const whitelistDisabled = blocked || (pathTarget ? false : !canGrant);
+  const approveTitle = !isRunning
+    ? t("chat.approval.not_running")
+    : done
+      ? t("chat.approval.submitted")
+      : !canGrant
+        ? t("chat.approval.cannot_unblock")
+        : undefined;
 
   return (
     <div className="flex flex-col items-start">
@@ -83,6 +101,11 @@ export const PermissionApprovalCard = ({
             <div className="text-text-tertiary ml-2 mt-0.5">
               {t("chat.permission.reason")}: {tool.reason}
             </div>
+            {tool.can_grant === false && (
+              <div className="text-text-tertiary ml-2 mt-0.5">
+                {t("chat.permission.cannot_unblock")}
+              </div>
+            )}
             <pre className="mt-0.5 whitespace-pre-wrap text-text-secondary">{tool.args}</pre>
           </div>
         ))}
@@ -97,7 +120,7 @@ export const PermissionApprovalCard = ({
               value={pathPattern}
               onChange={(e) => setPathPattern(e.target.value)}
               placeholder={suggestedPath || "E:/proj/.env"}
-              disabled={!isRunning}
+              disabled={blocked}
               className="w-full px-2 py-1 text-xs font-mono bg-surface border border-border rounded
                          text-text-primary focus:outline-none focus:border-accent
                          disabled:opacity-50"
@@ -120,13 +143,14 @@ export const PermissionApprovalCard = ({
                   setShowWhitelistInput(false);
                   // 有路径 → 按路径授权（第三参数）；无路径 → 退回旧的工具名白名单
                   if (effectivePattern) {
-                    onApproval(true, false, effectivePattern);
+                    onApproval(true, false, effectivePattern, item.id);
                   } else {
-                    onApproval(true, true);
+                    onApproval(true, true, undefined, item.id);
                   }
                   setPathPattern("");
+                  setSubmitted(true);
                 }}
-                disabled={!isRunning}
+                disabled={blocked}
                 className="px-2 py-1 text-xs bg-primary/20 text-primary rounded hover:bg-primary/30 disabled:opacity-50"
               >
                 {t("chat.approval.confirm_whitelist")}
@@ -135,33 +159,52 @@ export const PermissionApprovalCard = ({
           </div>
         )}
 
-        {!showWhitelistInput && (
-          <div className="flex gap-2 mt-2">
-            <button
-              onClick={() => onApproval(false)}
-              disabled={!isRunning}
-              title={!isRunning ? t("chat.approval.not_running_reject") : undefined}
-              className="px-2 py-1 text-xs bg-error/20 text-error rounded hover:bg-error/30 disabled:opacity-50"
-            >
-              {t("chat.approval.reject")}
-            </button>
-            <button
-              onClick={() => onApproval(true)}
-              disabled={!isRunning}
-              title={!isRunning ? t("chat.approval.not_running") : undefined}
-              className="px-2 py-1 text-xs bg-success/20 text-success rounded hover:bg-success/30 disabled:opacity-50"
-            >
-              {t("chat.approval.approve")}
-            </button>
-            <button
-              onClick={() => setShowWhitelistInput(true)}
-              disabled={!isRunning}
-              title={!isRunning ? t("chat.approval.not_running") : undefined}
-              className="px-2 py-1 text-xs bg-primary/20 text-primary rounded hover:bg-primary/30 disabled:opacity-50"
-            >
-              {t("chat.approval.whitelist")}
-            </button>
-          </div>
+        {done ? (
+          <div className="mt-2 text-2xs text-text-tertiary">{t("chat.approval.submitted")}</div>
+        ) : (
+          !showWhitelistInput && (
+            <div className="flex gap-2 mt-2">
+              <button
+                onClick={() => {
+                  onApproval(false, undefined, undefined, item.id);
+                  setSubmitted(true);
+                }}
+                disabled={blocked}
+                title={!isRunning ? t("chat.approval.not_running_reject") : undefined}
+                className="px-2 py-1 text-xs bg-error/20 text-error rounded hover:bg-error/30 disabled:opacity-50"
+              >
+                {t("chat.approval.reject")}
+              </button>
+              <button
+                onClick={() => {
+                  onApproval(true, undefined, undefined, item.id);
+                  setSubmitted(true);
+                }}
+                disabled={approveDisabled}
+                title={approveTitle}
+                className="px-2 py-1 text-xs bg-success/20 text-success rounded hover:bg-success/30 disabled:opacity-50"
+              >
+                {t("chat.approval.approve")}
+              </button>
+              <button
+                onClick={() => {
+                  // 执行器给了真实目标路径 → 让用户确认授权范围（路径粒度）；
+                  // 没有目标路径 → 路径授权解不开这次拒绝，直接走工具名白名单。
+                  if (pathTarget) {
+                    setShowWhitelistInput(true);
+                    return;
+                  }
+                  onApproval(true, true, undefined, item.id);
+                  setSubmitted(true);
+                }}
+                disabled={whitelistDisabled}
+                title={whitelistDisabled && !canGrant ? t("chat.approval.cannot_unblock") : approveTitle}
+                className="px-2 py-1 text-xs bg-primary/20 text-primary rounded hover:bg-primary/30 disabled:opacity-50"
+              >
+                {t("chat.approval.whitelist")}
+              </button>
+            </div>
+          )
         )}
       </div>
     </div>

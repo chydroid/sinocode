@@ -55,7 +55,7 @@ interface MessageItemProps {
   isFinalAssistantMessage?: boolean;
   isExpanded: boolean;
   onToggleExpand: (id: string) => void;
-  onApproval: (approved: boolean, approveAll?: boolean, pathPattern?: string) => void;
+  onApproval: (approved: boolean, approveAll?: boolean, pathPattern?: string, permissionId?: string) => void;
   isRunning: boolean;
   onRetry?: () => void;
   onAccept?: () => void;
@@ -69,6 +69,8 @@ interface MessageItemProps {
   onAskUserAnswer?: (callId: string, answer: string | Record<string, unknown>) => void;
   /// ask_user 交互卡片：该提问是否已被回答（用于禁用选项按钮）
   askUserAnswered?: boolean;
+  /// 权限审批卡片：用户是否已就这张卡提交过审批决定（用于禁用按钮，避免重复提交）
+  permissionResolved?: boolean;
   /// 思考过程折叠预览字符数
   reasoningPreviewLen?: number;
   /// 消息锚点 ID（user/assistant 才有）：用于 `#msg-<id>` 定位跳转，渲染为 DOM id 与链接
@@ -322,7 +324,7 @@ function useElapsedSeconds(
 }
 
 export const MessageItem = memo(
-  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, reasoningPreviewLen, msgAnchorId, msgFocused = false, conflictFiles = [], selfCorrected = false, isFirstAfterUser = false, summarySlot, processExpanded = false, onToggleProcessExpand }: MessageItemProps) => {
+  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, permissionResolved = false, reasoningPreviewLen, msgAnchorId, msgFocused = false, conflictFiles = [], selfCorrected = false, isFirstAfterUser = false, summarySlot, processExpanded = false, onToggleProcessExpand }: MessageItemProps) => {
     const { t } = useI18n();
     // v1.0.436：工具卡片的「已用 Ns」。**必须在组件顶层调用**——
     // 工具卡片的 JSX 位于 `if (item.type === "tool_call")` 分支内，
@@ -728,6 +730,7 @@ export const MessageItem = memo(
           <PermissionApprovalCard
             item={item}
             isRunning={isRunning}
+            resolved={permissionResolved}
             onApproval={onApproval}
           />
         );
@@ -898,6 +901,8 @@ export const MessageItem = memo(
     prevProps.isRunning === nextProps.isRunning &&
     prevProps.acceptRejectState === nextProps.acceptRejectState &&
     prevProps.askUserAnswered === nextProps.askUserAnswered &&
+    // 权限卡片提交后必须重渲染，否则「已处理」状态传不到卡片（按钮仍是可点的）
+    prevProps.permissionResolved === nextProps.permissionResolved &&
     // R-v1.0.384：必须比较 reasoningPreviewLen，否则用户修改「思考折叠预览
     // 字符数」后，已渲染消息项被 memo 拦截跳过重渲染，新值传不到 ReasoningBlocks，
     // 表现为"设置了没有效果"。

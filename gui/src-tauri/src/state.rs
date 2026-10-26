@@ -307,7 +307,16 @@ impl AppState {
                 std::collections::HashSet::new(),
             )),
             tool_timeouts: Default::default(),
-            permission_rules: Default::default(),
+            // R-FIX-2026-10-26（GUI 补齐 CLI 同款接线）：执行器读同一份权限规则
+            // （用户级 ~/.sinocode/permissions.json + 项目级 settings.json）。
+            // 此前恒为 Default::default()，用户在 CLI /permissions 里配的规则在 GUI
+            // 里从不生效——同一个工具两个入口判定相反。
+            permission_rules: sinocode_tools::permission_io::load_permission_rules(
+                dirs::home_dir()
+                    .map(|h| h.join(".sinocode").join("permissions.json"))
+                    .as_deref(),
+                Some(project_root.as_path()),
+            ),
             protected_files: Default::default(),
             runtime_overrides: Default::default(),
             // v1.0.437：路径白名单（用户逐条确认，默认空）

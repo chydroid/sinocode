@@ -15,6 +15,7 @@ pub mod lazy_user_mcp;
 pub mod mcp;
 pub mod mcp_server;
 pub mod partition;
+pub mod permission_io;
 pub mod process_tree;
 pub mod registry;
 pub mod script;

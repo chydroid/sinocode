@@ -141,8 +141,11 @@ const zhCN = {
   "chat.approval.reject": "拒绝",
   "chat.approval.not_running": "Agent 未运行，无法审批",
   "chat.approval.not_running_reject": "Agent 未运行，无法拒绝",
+  "chat.approval.cannot_unblock": "该拒绝无法通过授权解除（安全门优先于授权）",
+  "chat.approval.submitted": "已提交审批决定",
   "chat.permission.title": "权限请求：",
   "chat.permission.reason": "拒绝原因",
+  "chat.permission.cannot_unblock": "授权无法解除该拒绝（需调整工具本身或安全配置）",
 
   // 会话管理
   "chat.session.close_running": "Agent 运行中，无法关闭此会话",

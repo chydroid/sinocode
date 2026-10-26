@@ -877,6 +877,27 @@ impl Default for PrepareRequestDecision {
     }
 }
 
+/// 单个工具的放行能力（执行器判定，界面只负责呈现）
+///
+/// 审批框上的每个按钮都对应一次真实的授权写入，能写入 ≠ 能解开这次拒绝：
+/// 危险命令、受保护文件、沙箱越界、路径遍历、deny 规则排在授权短路**之前**，
+/// 这类拒绝即使用户点了「允许」也仍会被拒。界面若不先问执行器，就只能亮出
+/// 一个兑现不了的按钮（TUI §9.10 已把同一判定接进按键门控）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PermissionGrant {
+    /// 「本次 / 本会话允许」能否真的解开这次拒绝
+    ///
+    /// 由执行器的 `grant_can_unblock` 判定（授权短路语义试跑）。
+    /// 「本项目始终允许」走的是同一条授权短路（工具名进运行时放行集），
+    /// 因此同样以这一项为准。
+    pub can_grant: bool,
+    /// 「按路径放行」的目标路径（仅受保护文件这类拒绝才有）
+    ///
+    /// 由执行器的 `path_grant_target` 给出；`None` 时「按路径放行」解不开
+    /// 这次拒绝，界面不应提供该选项。
+    pub path_target: Option<String>,
+}
+
 /// Agent 流式事件
 ///
 /// 在 Agent 执行过程中，通过 mpsc channel 发送给外部消费者的事件。
@@ -1069,6 +1090,11 @@ pub enum AgentStreamEvent {
     PermissionRequired {
         /// 需要权限审批的工具列表（工具名, 拒绝原因, 参数）
         tools: Vec<(String, String, String)>,
+        /// 与 `tools` 同序的放行能力（由执行器判定，见 [`PermissionGrant`]）
+        ///
+        /// 判定权在执行器：界面只负责呈现，不自己猜「这次批准能不能生效」。
+        /// 长度与 `tools` 一致；老事件（无此字段）按 `tools` 逐项补默认值。
+        grants: Vec<PermissionGrant>,
     },
 
     /// 计划已生成（Plan Mode）
