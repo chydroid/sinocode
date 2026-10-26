@@ -492,3 +492,76 @@ fn focus_scrolls_exactly_to_the_card_physical_row() {
         "聚焦联动后卡片必须滚进视口: {lines:?}"
     );
 }
+
+// ═══ 提示条联动（§9.17 边界①收口）═══
+
+#[test]
+fn shortcut_bar_keeps_legacy_text_under_default_keymap() {
+    let mut a = app();
+    // App 启动即 Editing（§9.14 的老坑）：三态逐个显式设置
+    a.input_mode = InputMode::Normal;
+
+    // 普通态：逐字节等于历史硬编码文案（钉死——默认键位零视觉变化）
+    assert_eq!(
+        render::shortcut_bar_text(&a),
+        " ↑↓:滚动  o/O:工具卡片  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  i:编辑  q:退出"
+    );
+
+    // 编辑态
+    a.input_mode = InputMode::Editing;
+    assert_eq!(
+        render::shortcut_bar_text(&a),
+        " Enter/Ctrl+S:发送  Ctrl+←→:按词  Ctrl+W/K/U/Y/Z:编辑  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  Ctrl+C:退出"
+    );
+
+    // 聚焦态
+    a.input_mode = InputMode::Normal;
+    a.focused_card = Some("c1".to_string());
+    assert_eq!(
+        render::shortcut_bar_text(&a),
+        " ❯卡片  Enter/Space:展开/收起  o/O:切卡片  Esc:取消聚焦  ↑↓:滚动"
+    );
+}
+
+#[test]
+fn shortcut_bar_rerenders_rebound_actions() {
+    let mut a = app();
+    a.input_mode = InputMode::Normal;
+    a.keymap
+        .apply_overrides(r#"{"quit": ["ctrl+q"], "scroll_up": ["k"]}"#, "测试");
+    a.keymap.detect_conflicts();
+
+    let bar = render::shortcut_bar_text(&a);
+    // 重绑后的退出键必须如实展示，旧的 q 提示必须消失
+    assert!(bar.contains("Ctrl+Q:退出"), "{bar}");
+    assert!(!bar.contains("q:退出"), "{bar}");
+    // scroll_up 被重绑成 k：滚动段跟着变（k 与 ↓ 都单字形，密排）
+    assert!(bar.contains("k↓:滚动"), "{bar}");
+}
+
+#[test]
+fn shortcut_bar_reflects_conflict_removal() {
+    let mut a = app();
+    a.input_mode = InputMode::Normal;
+    // 冲突裁决：quit 拿走 o，focus_next_card 的 o 被摘除（非覆盖动作也变了）
+    a.keymap.apply_overrides(r#"{"quit": ["o"]}"#, "测试");
+    a.keymap.detect_conflicts();
+
+    let bar = render::shortcut_bar_text(&a);
+    assert!(bar.contains("o:退出"), "{bar}");
+    assert!(bar.contains("O:工具卡片"), "{bar}");
+    assert!(!bar.contains("o/O"), "{bar}");
+}
+
+#[test]
+fn shortcut_bar_editing_lists_all_send_bindings() {
+    let mut a = app();
+    a.input_mode = InputMode::Editing;
+    // send 被整表替换成单键：编辑态提示不得再写 Enter（Enter 已不发送）
+    a.keymap.apply_overrides(r#"{"send": ["ctrl+s"]}"#, "测试");
+    a.keymap.detect_conflicts();
+
+    let bar = render::shortcut_bar_text(&a);
+    assert!(bar.contains("Ctrl+S:发送"), "{bar}");
+    assert!(!bar.contains("Enter/Ctrl+S:发送"), "{bar}");
+}

@@ -418,6 +418,18 @@ impl Keymap {
             .unwrap_or(&[])
     }
 
+    /// 给定动作里是否有任一动作的生效绑定与默认表不同
+    ///
+    /// 提示条联动用。JSON 覆盖与冲突摘除**都算**——冲突裁决会从
+    /// 非覆盖动作上摘绑定（quit 重绑到 o 时 focus_next_card 失去 o），
+    /// 只看 `overridden` 集合会漏掉这种情况。
+    pub fn any_binding_differs(&self, actions: &[TuiAction]) -> bool {
+        let default = Self::default_map();
+        actions
+            .iter()
+            .any(|a| self.bindings_of(*a) != default.bindings_of(*a))
+    }
+
     /// 应用 JSON 覆盖（Action 粒度整表替换；调用方先用户级后项目级）
     ///
     /// JSON 形态：`{"scroll_up": ["up", "k"], "focus_next_card": ["o", "ctrl+n"]}`。

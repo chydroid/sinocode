@@ -349,20 +349,277 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) {
     }
 }
 
-/// 渲染快捷键提示栏
-fn render_shortcut_bar(f: &mut Frame, area: Rect, app: &App) {
-    // 聚焦卡片时 Esc 的语义变了（取消聚焦而非退出），提示条必须跟着换，
-    // 否则用户会以为按 Esc 会退出而不敢按。
-    let shortcuts = if app.input_mode == InputMode::Normal && app.focused_card.is_some() {
-        " ❯卡片  Enter/Space:展开/收起  o/O:切卡片  Esc:取消聚焦  ↑↓:滚动"
+// ═══ 快捷键提示条（§9.17 边界①收口：条上写的必须就是按了生效的）═══
+// 默认键位下三段文案逐字节等于历史硬编码（零视觉变化）；提示条涉及的
+// 任一动作被 JSON 覆盖重绑、或因冲突检测被摘除绑定时，才改由键位表
+// 重排——否则用户把 q 改绑成 Ctrl+Q 后，底部还写着「q:退出」就是假提示。
+
+const BAR_FOCUSED_DEFAULT: &str =
+    " ❯卡片  Enter/Space:展开/收起  o/O:切卡片  Esc:取消聚焦  ↑↓:滚动";
+const BAR_NORMAL_DEFAULT: &str =
+    " ↑↓:滚动  o/O:工具卡片  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  i:编辑  q:退出";
+const BAR_EDITING_DEFAULT: &str =
+    " Enter/Ctrl+S:发送  Ctrl+←→:按词  Ctrl+W/K/U/Y/Z:编辑  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  Ctrl+C:退出";
+
+/// 绑定的展示名（提示条口径）：方向键用箭头字形，命名键首写大写；
+/// 带修饰键的字符按「Ctrl+S」惯例大写——裸字符保持原样（o 与 O 是
+/// 不同绑定，大小写敏感不能替用户归一）
+fn display_label(b: &keymap::KeyBinding) -> String {
+    let modified = b.ctrl || b.alt;
+    let code = match &b.code {
+        keymap::BindingCode::Char(c) if modified => c.to_uppercase().to_string(),
+        keymap::BindingCode::Char(c) => c.to_string(),
+        keymap::BindingCode::Up => "↑".to_string(),
+        keymap::BindingCode::Down => "↓".to_string(),
+        keymap::BindingCode::Left => "←".to_string(),
+        keymap::BindingCode::Right => "→".to_string(),
+        keymap::BindingCode::PageUp => "PgUp".to_string(),
+        keymap::BindingCode::PageDown => "PgDn".to_string(),
+        keymap::BindingCode::Enter => "Enter".to_string(),
+        keymap::BindingCode::Tab => "Tab".to_string(),
+        keymap::BindingCode::Space => "Space".to_string(),
+    };
+    let mut s = String::new();
+    if b.ctrl {
+        s.push_str("Ctrl+");
+    }
+    if b.alt {
+        s.push_str("Alt+");
+    }
+    s.push_str(&code);
+    s
+}
+
+/// 动作的首选展示名（提示条只展示第一个绑定）；无绑定返回 None
+fn primary_label(app: &App, action: keymap::TuiAction) -> Option<String> {
+    app.keymap.bindings_of(action).first().map(display_label)
+}
+
+/// 动作全部绑定的展示名（多键动作如 Enter/Space、Enter/Ctrl+Enter/Ctrl+S）
+fn all_labels(app: &App, action: keymap::TuiAction) -> Vec<String> {
+    app.keymap
+        .bindings_of(action)
+        .iter()
+        .map(display_label)
+        .collect()
+}
+
+fn joined_labels(app: &App, action: keymap::TuiAction, sep: &str) -> Option<String> {
+    let labels = all_labels(app, action);
+    if labels.is_empty() {
+        None
     } else {
-        match app.input_mode {
-            InputMode::Normal => " ↑↓:滚动  o/O:工具卡片  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  i:编辑  q:退出",
-            InputMode::Editing => {
-                " Enter/Ctrl+S:发送  Ctrl+←→:按词  Ctrl+W/K/U/Y/Z:编辑  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  Ctrl+C:退出"
+        Some(labels.join(sep))
+    }
+}
+
+/// 成对动作（o/O、词移动）：存在绑定的才拼进段，全缺则整段省略
+fn pair_seg(
+    app: &App,
+    a: keymap::TuiAction,
+    b: keymap::TuiAction,
+    tail: &str,
+    segs: &mut Vec<String>,
+) {
+    let mut labels: Vec<String> = Vec::new();
+    if let Some(k) = primary_label(app, a) {
+        labels.push(k);
+    }
+    if let Some(k) = primary_label(app, b) {
+        labels.push(k);
+    }
+    if !labels.is_empty() {
+        segs.push(format!("{}{tail}", labels.join("/")));
+    }
+}
+
+/// 滚动段：双键都是单字形时按老文案密排（↑↓），否则用 / 分隔
+fn scroll_seg(app: &App, segs: &mut Vec<String>) {
+    let mut labels: Vec<String> = Vec::new();
+    if let Some(k) = primary_label(app, keymap::TuiAction::ScrollUp) {
+        labels.push(k);
+    }
+    if let Some(k) = primary_label(app, keymap::TuiAction::ScrollDown) {
+        labels.push(k);
+    }
+    if labels.is_empty() {
+        return;
+    }
+    let joined = if labels.len() == 2 && labels.iter().all(|l| l.chars().count() == 1) {
+        labels.concat()
+    } else {
+        labels.join("/")
+    };
+    segs.push(format!("{joined}:滚动"));
+}
+
+/// 编辑组五键（Ctrl+W/K/U/Y/Z）：共用同一修饰前缀时前缀只写一次
+fn edit_group_seg(app: &App, segs: &mut Vec<String>) {
+    use keymap::TuiAction;
+    let actions = [
+        TuiAction::DeleteWord,
+        TuiAction::KillToEnd,
+        TuiAction::KillToStart,
+        TuiAction::Yank,
+        TuiAction::Undo,
+    ];
+    let labels: Vec<String> = actions
+        .iter()
+        .filter_map(|a| primary_label(app, *a))
+        .collect();
+    if labels.is_empty() {
+        return;
+    }
+    // 公共修饰前缀：只认「到 + 为止且每个 label 都有」的前缀（Ctrl+）；
+    // 重绑成混合修饰时退化为全量展示
+    let mut prefix = String::new();
+    for (i, ch) in labels[0].char_indices() {
+        if ch == '+' {
+            let cand = &labels[0][..=i];
+            if labels.iter().all(|l| l.starts_with(cand)) {
+                prefix = cand.to_string();
             }
         }
+    }
+    let body: Vec<String> = labels
+        .iter()
+        .map(|l| l[prefix.len()..].to_string())
+        .collect();
+    segs.push(format!("{}{}:编辑", prefix, body.join("/")));
+}
+
+/// 提示条文案：默认键位走历史常量（逐字节不变），键位被自定义后按生效表重排
+pub(super) fn shortcut_bar_text(app: &App) -> String {
+    use keymap::TuiAction;
+
+    let focused = app.input_mode == InputMode::Normal && app.focused_card.is_some();
+    let involved: &[TuiAction] = if focused {
+        &[
+            TuiAction::ToggleCardExpand,
+            TuiAction::FocusNextCard,
+            TuiAction::FocusPrevCard,
+            TuiAction::ScrollUp,
+            TuiAction::ScrollDown,
+        ]
+    } else {
+        match app.input_mode {
+            InputMode::Normal => &[
+                TuiAction::ScrollUp,
+                TuiAction::ScrollDown,
+                TuiAction::FocusNextCard,
+                TuiAction::FocusPrevCard,
+                TuiAction::CyclePanel,
+                TuiAction::TogglePlan,
+                TuiAction::ClearScreen,
+                TuiAction::EnterEdit,
+                TuiAction::Quit,
+            ],
+            InputMode::Editing => &[
+                TuiAction::Send,
+                TuiAction::WordLeft,
+                TuiAction::WordRight,
+                TuiAction::DeleteWord,
+                TuiAction::KillToEnd,
+                TuiAction::KillToStart,
+                TuiAction::Yank,
+                TuiAction::Undo,
+                TuiAction::CyclePanel,
+                TuiAction::TogglePlan,
+                TuiAction::ClearScreen,
+                TuiAction::QuitEditing,
+            ],
+        }
     };
+    if !app.keymap.any_binding_differs(involved) {
+        return if focused {
+            BAR_FOCUSED_DEFAULT
+        } else {
+            match app.input_mode {
+                InputMode::Normal => BAR_NORMAL_DEFAULT,
+                InputMode::Editing => BAR_EDITING_DEFAULT,
+            }
+        }
+        .to_string();
+    }
+
+    // 重排：无绑定的动作整段省略；普通态退出键空缺时报语义锚 Esc
+    // （编辑态的 Esc 是取回/退普通，不是退出，不能拿它冒充退出键）
+    let mut segs: Vec<String> = Vec::new();
+    if focused {
+        segs.push("❯卡片".to_string());
+        if let Some(k) = joined_labels(app, TuiAction::ToggleCardExpand, "/") {
+            segs.push(format!("{k}:展开/收起"));
+        }
+        pair_seg(
+            app,
+            TuiAction::FocusNextCard,
+            TuiAction::FocusPrevCard,
+            ":切卡片",
+            &mut segs,
+        );
+        segs.push("Esc:取消聚焦".to_string());
+        scroll_seg(app, &mut segs);
+    } else {
+        match app.input_mode {
+            InputMode::Normal => {
+                scroll_seg(app, &mut segs);
+                pair_seg(
+                    app,
+                    TuiAction::FocusNextCard,
+                    TuiAction::FocusPrevCard,
+                    ":工具卡片",
+                    &mut segs,
+                );
+                if let Some(k) = primary_label(app, TuiAction::CyclePanel) {
+                    segs.push(format!("{k}:面板"));
+                }
+                if let Some(k) = primary_label(app, TuiAction::TogglePlan) {
+                    segs.push(format!("{k}:Plan"));
+                }
+                if let Some(k) = primary_label(app, TuiAction::ClearScreen) {
+                    segs.push(format!("{k}:清屏"));
+                }
+                if let Some(k) = primary_label(app, TuiAction::EnterEdit) {
+                    segs.push(format!("{k}:编辑"));
+                }
+                match primary_label(app, TuiAction::Quit) {
+                    Some(k) => segs.push(format!("{k}:退出")),
+                    None => segs.push("Esc:退出".to_string()),
+                }
+            }
+            InputMode::Editing => {
+                if let Some(k) = joined_labels(app, TuiAction::Send, "/") {
+                    segs.push(format!("{k}:发送"));
+                }
+                pair_seg(
+                    app,
+                    TuiAction::WordLeft,
+                    TuiAction::WordRight,
+                    ":按词",
+                    &mut segs,
+                );
+                edit_group_seg(app, &mut segs);
+                if let Some(k) = primary_label(app, TuiAction::CyclePanel) {
+                    segs.push(format!("{k}:面板"));
+                }
+                if let Some(k) = primary_label(app, TuiAction::TogglePlan) {
+                    segs.push(format!("{k}:Plan"));
+                }
+                if let Some(k) = primary_label(app, TuiAction::ClearScreen) {
+                    segs.push(format!("{k}:清屏"));
+                }
+                if let Some(k) = primary_label(app, TuiAction::QuitEditing) {
+                    segs.push(format!("{k}:退出"));
+                }
+            }
+        }
+    }
+    format!(" {}", segs.join("  "))
+}
+
+/// 渲染快捷键提示栏
+fn render_shortcut_bar(f: &mut Frame, area: Rect, app: &App) {
+    let shortcuts = shortcut_bar_text(app);
 
     let paragraph =
         Paragraph::new(shortcuts).style(Style::default().fg(Color::DarkGray).bg(Color::Black));
