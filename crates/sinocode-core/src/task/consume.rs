@@ -75,6 +75,14 @@ impl TaskConsumeView {
         &self.watch
     }
 
+    /// 订阅增量流（规划 §M3 验收第 3 条；转发 `watch.subscribe()`）。
+    ///
+    /// 初始值 = 当前快照；宿主每次成功推进推新快照；视图卸载后
+    /// `Receiver::changed()` 报 `Closed`，消费者据此退出循环。
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<super::view::TaskGraphSnapshot> {
+        self.watch.subscribe()
+    }
+
     fn scheduler(&self) -> Scheduler<SystemClock> {
         Scheduler::new(SystemClock, self.restart_limit)
     }
@@ -339,6 +347,27 @@ mod tests {
             Some(BlockedReason::RestartLimit),
             "restarts > limit must derive RestartLimit"
         );
+    }
+
+    #[tokio::test]
+    async fn consume_view_subscribe_forwards_snapshots() {
+        let lines = vec![line(0, "task-1", running("task-1"), 0)];
+        let watch = TaskGraphWatch::from_events(lines.iter());
+        let view = TaskConsumeView::from_watch(watch.clone());
+        let mut rx = view.subscribe();
+
+        // 初始值 = 订阅时刻快照（task-1 已存在）
+        let snap = rx.borrow_and_update();
+        assert_eq!(snap.graph.len(), 1);
+        assert_eq!(snap.version, 0);
+        drop(snap);
+
+        // 宿主推进（advance 成功）→ 订阅者收到新快照
+        watch.advance(&line(1, "task-2", running("task-2"), 0));
+        assert!(rx.has_changed().is_ok_and(|c| c), "成功推进应推送新快照");
+        let snap = rx.borrow_and_update();
+        assert_eq!(snap.graph.len(), 2);
+        assert_eq!(snap.version, 1);
     }
 
     #[test]

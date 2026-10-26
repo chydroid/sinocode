@@ -41,6 +41,7 @@ use crate::tui_edit;
 
 /// 渲染层（见文件头：只画不改）
 mod chat_doc;
+mod keymap;
 mod render;
 mod render_card;
 mod rows;
@@ -324,6 +325,10 @@ pub struct App {
     /// 对话区滚动偏移
     scroll_offset: usize,
 
+    // ── 键位表（§9.2 #4 键位配置化）──
+    /// 生效键位（默认表 + keybindings.json 覆盖）
+    keymap: keymap::Keymap,
+
     // ── 对话区内容缓存（§9.2 #5 增量渲染）──
     /// 签名未变时复用上次构建的 `ChatDocument`，`draw` 之前由
     /// `sync_chat_cache` 刷新；渲染层只读它（「只画不改」的约定不破）。
@@ -452,6 +457,7 @@ impl App {
             plan_mode,
             side_panel: SidePanel::Hidden,
             scroll_offset: 0,
+            keymap: keymap::Keymap::default_map(),
             chat_cache: ChatCache {
                 key: ChatCacheKey {
                     messages: (0, 0, None),
@@ -752,57 +758,49 @@ impl App {
     }
 
     fn handle_normal_mode(&mut self, key: KeyEvent, _tx: &mpsc::UnboundedSender<AppEvent>) -> bool {
+        use keymap::TuiAction;
+
         // 聚焦中的卡片先接管按键：Esc 是取消聚焦而不是退出（未聚焦时 Esc 仍退出），
-        // Enter/Space 切展开而不是进编辑模式。
+        // Enter/Space 切展开而不是进编辑模式。Esc 是语义锚不可配置；
+        // 展开键走键位表（ToggleCardExpand 与 EnterEdit 共享 enter 是
+        // 状态相关的合法绑定，冲突检测按焦点分组隔离）。
         if self.focused_card.is_some() {
-            match key.code {
-                KeyCode::Esc => {
-                    self.focused_card = None;
-                    return true;
-                }
-                KeyCode::Enter | KeyCode::Char(' ') => {
-                    self.toggle_focused_card();
-                    return true;
-                }
-                _ => {}
+            if key.code == KeyCode::Esc {
+                self.focused_card = None;
+                return true;
+            }
+            if self.keymap.is(&key, TuiAction::ToggleCardExpand) {
+                self.toggle_focused_card();
+                return true;
             }
         }
-        match key.code {
-            KeyCode::Char('i') | KeyCode::Enter => {
-                self.input_mode = InputMode::Editing;
-            }
-            KeyCode::Char('q') | KeyCode::Esc => {
-                return false; // 退出
-            }
-            KeyCode::Up => {
-                self.scroll_offset = self.scroll_offset.saturating_sub(1);
-            }
-            KeyCode::Down => {
-                self.scroll_offset = self.scroll_offset.saturating_add(1);
-            }
-            KeyCode::PageUp => {
-                self.scroll_offset = self.scroll_offset.saturating_sub(10);
-            }
-            KeyCode::PageDown => {
-                self.scroll_offset = self.scroll_offset.saturating_add(10);
-            }
-            // 工具卡片：o 下一张 / O 上一张（对齐 Pi 的对话流内联卡片）
-            KeyCode::Char('o') => self.focus_card(true),
-            KeyCode::Char('O') => self.focus_card(false),
-            KeyCode::Tab => {
-                self.side_panel = match self.side_panel {
-                    SidePanel::Token => SidePanel::Diff,
-                    SidePanel::Diff => SidePanel::Hidden,
-                    SidePanel::Hidden => SidePanel::Token,
-                };
-            }
-            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.toggle_plan_mode();
-            }
-            KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.clear_screen();
-            }
-            _ => {}
+        // 动作分发的顺序与原 match 分支一致（优先级不变量）
+        if self.keymap.is(&key, TuiAction::EnterEdit) {
+            self.input_mode = InputMode::Editing;
+        } else if self.keymap.is(&key, TuiAction::Quit) || key.code == KeyCode::Esc {
+            return false; // 退出（Esc 是语义锚，不进键位表）
+        } else if self.keymap.is(&key, TuiAction::ScrollUp) {
+            self.scroll_offset = self.scroll_offset.saturating_sub(1);
+        } else if self.keymap.is(&key, TuiAction::ScrollDown) {
+            self.scroll_offset = self.scroll_offset.saturating_add(1);
+        } else if self.keymap.is(&key, TuiAction::PageUp) {
+            self.scroll_offset = self.scroll_offset.saturating_sub(10);
+        } else if self.keymap.is(&key, TuiAction::PageDown) {
+            self.scroll_offset = self.scroll_offset.saturating_add(10);
+        } else if self.keymap.is(&key, TuiAction::FocusNextCard) {
+            self.focus_card(true);
+        } else if self.keymap.is(&key, TuiAction::FocusPrevCard) {
+            self.focus_card(false);
+        } else if self.keymap.is(&key, TuiAction::CyclePanel) {
+            self.side_panel = match self.side_panel {
+                SidePanel::Token => SidePanel::Diff,
+                SidePanel::Diff => SidePanel::Hidden,
+                SidePanel::Hidden => SidePanel::Token,
+            };
+        } else if self.keymap.is(&key, TuiAction::TogglePlan) {
+            self.toggle_plan_mode();
+        } else if self.keymap.is(&key, TuiAction::ClearScreen) {
+            self.clear_screen();
         }
         true
     }

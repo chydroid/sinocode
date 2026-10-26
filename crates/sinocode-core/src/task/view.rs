@@ -4,11 +4,14 @@
 // 设计要点（对照 Pi `task-graph.ts:79-105`）：
 // - 视图**不是轮询**出来的，而是由事件流驱动；
 // - 首次观察时在回放结果上构建，最后一个观察者离开时卸载；
-// - 之后每追加一行事件就增量推进一次（`advance`）；
+// - 之后每追加一行事件就增量推进一次（`advance`），同时推送新快照给订阅者
+//   （`subscribe()` 返回 `tokio::sync::watch::Receiver`，规划 §M3 验收第 3 条）；
 // - 视图永远等价于「把已接受的事件全量重放」——这是本模块唯一的不变式。
 //
 // 卸载语义用 `Arc` 引用计数实现：外部只持有 `TaskGraphWatch`，
 // 内部 `TaskGraphViewState` 由 `Arc` 共享；`watch_count()` 归零即视为卸载。
+// 订阅通道（`notifier`）与视图同寿命，视图卸载后 sender 被丢弃，
+// 消费者的 `Receiver::changed()` 立即返回 `Err(Closed)`。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -16,6 +19,14 @@ use std::sync::{Arc, Mutex as StdMutex};
 use super::graph::{GraphError, ReplayOutcome, TaskGraph};
 use super::ids::{ConversationId, TaskId};
 use super::types::{TaskEventLine, TaskRecord, TASK_EVENT_TYP};
+
+/// 增量流订阅接收端（规划 §M3 验收第 3 条：`watch() -> 增量流`）。
+///
+/// - 初始值 = 订阅时刻的当前快照；
+/// - 每次成功 `advance` / `try_advance` 推送一个新快照（单槽通道，旧快照被覆盖，
+///   消费者永远读到最新投影，无背压——与 pull 模型一致的设计取舍）；
+/// - 视图卸载（所有 `TaskGraphWatch` 句柄 drop）后 sender 被丢弃，
+///   `Receiver::changed()` 立即返回 `Err(Closed)`，消费者据此优雅退出循环。
 
 /// 视图状态：图 + 已接受事件流的尾部信息。
 ///
@@ -43,6 +54,8 @@ pub struct TaskGraphWatch {
     state: Arc<StdMutex<ViewState>>,
     /// 观察者计数（含本句柄自身）
     observers: Arc<AtomicUsize>,
+    /// 增量流推送（send 非阻塞；视图卸载随本 Arc 析构）
+    notifier: Arc<tokio::sync::watch::Sender<TaskGraphSnapshot>>,
 }
 
 impl Clone for TaskGraphWatch {
@@ -51,6 +64,7 @@ impl Clone for TaskGraphWatch {
         Self {
             state: Arc::clone(&self.state),
             observers: Arc::clone(&self.observers),
+            notifier: Arc::clone(&self.notifier),
         }
     }
 }
@@ -96,17 +110,26 @@ impl TaskGraphWatch {
         expected_seq: u64,
         skipped: usize,
     ) -> Self {
+        let state = Arc::new(StdMutex::new(ViewState {
+            graph: graph.clone(),
+            last_seq,
+            // 直接继承回放结果的 `expected_seq`，与 `TaskGraph::replay` 同一判据；
+            // 这样「前缀回放 + 增量推进」与「一次全量回放」的结果恒等。
+            expected_seq,
+            skipped,
+            version: 0,
+        }));
+        // 初始值 = 当前快照（订阅者拿到即最新）
+        let initial = TaskGraphSnapshot {
+            graph: graph.clone(),
+            last_seq,
+            skipped,
+            version: 0,
+        };
         Self {
-            state: Arc::new(StdMutex::new(ViewState {
-                graph,
-                last_seq,
-                // 直接继承回放结果的 `expected_seq`，与 `TaskGraph::replay` 同一判据；
-                // 这样「前缀回放 + 增量推进」与「一次全量回放」的结果恒等。
-                expected_seq,
-                skipped,
-                version: 0,
-            })),
+            state,
             observers: Arc::new(AtomicUsize::new(1)),
+            notifier: Arc::new(tokio::sync::watch::channel(initial).0),
         }
     }
 
@@ -195,6 +218,13 @@ impl TaskGraphWatch {
             Ok(()) => {
                 state.last_seq = Some(line.seq);
                 state.version = state.version.saturating_add(1);
+                let snap = TaskGraphSnapshot {
+                    graph: state.graph.clone(),
+                    last_seq: state.last_seq,
+                    skipped: state.skipped,
+                    version: state.version,
+                };
+                self.notifier.send_replace(snap);
                 true
             }
             Err(_) => {
@@ -220,6 +250,13 @@ impl TaskGraphWatch {
             Ok(()) => {
                 state.last_seq = Some(line.seq);
                 state.version = state.version.saturating_add(1);
+                let snap = TaskGraphSnapshot {
+                    graph: state.graph.clone(),
+                    last_seq: state.last_seq,
+                    skipped: state.skipped,
+                    version: state.version,
+                };
+                self.notifier.send_replace(snap);
                 Ok(true)
             }
             Err(e) => {
@@ -231,6 +268,16 @@ impl TaskGraphWatch {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ViewState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 订阅增量流（规划 §M3 验收第 3 条 `watch() -> 增量流`）。
+    ///
+    /// - 初始值 = 订阅时刻的当前快照；
+    /// - 每次成功 `advance` / `try_advance` 推送一个新快照；
+    /// - 视图卸载（最后一个句柄 drop）后 sender 被丢弃，
+    ///   `Receiver::changed()` 立即返回 `Err(Closed)`，消费者据此退出。
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<TaskGraphSnapshot> {
+        self.notifier.subscribe()
     }
 }
 
@@ -427,5 +474,61 @@ mod tests {
             .is_empty());
         let _ = JoinPolicy::FailFast;
         let _ = TaskOutcome::completed();
+    }
+    
+    // ---------------------------------------------------------------
+    // 增量流订阅（规划 §M3 验收第 3 条：`watch() -> 增量流`）
+    // ---------------------------------------------------------------
+    
+    #[tokio::test]
+    async fn subscribe_receives_snapshot_on_advance() {
+    let watch = TaskGraphWatch::from_events(std::iter::empty());
+    let mut rx = watch.subscribe();
+    
+    // 初始值 = 当前快照（空图）
+    let snap = rx.borrow_and_update();
+    assert!(snap.graph.is_empty());
+    assert_eq!(snap.version, 0);
+    drop(snap);
+    assert!(rx.has_changed().is_ok_and(|c| !c), "未推进前无变更");
+
+    watch.advance(&created(0, record("a", None, "chat-a")));
+    assert!(rx.has_changed().is_ok_and(|c| c), "成功 advance 应推送新快照");
+    let snap = rx.borrow_and_update();
+    assert_eq!(snap.graph.len(), 1);
+    assert_eq!(snap.version, 1);
+    assert_eq!(snap.last_seq, Some(0));
+    drop(snap);
+    assert!(rx.has_changed().is_ok_and(|c| !c), "读过后标记消费");
+
+    watch.advance(&running(1, "a"));
+    assert!(rx.has_changed().is_ok_and(|c| c));
+    assert_eq!(rx.borrow_and_update().graph.len(), 1);
+    }
+    
+    #[tokio::test]
+    async fn subscribe_initial_value_is_current_snapshot() {
+    let lines = vec![
+    created(0, record("a", None, "chat-a")),
+    created(1, record("b", Some("a"), "chat-b")),
+    ];
+    let watch = TaskGraphWatch::from_events(lines.iter());
+    let mut rx = watch.subscribe();
+    let snap = rx.borrow_and_update();
+    assert_eq!(snap.graph.len(), 2, "订阅时刻的快照应包含已构建的事件");
+    assert_eq!(snap.last_seq, Some(1));
+    }
+    
+    #[tokio::test]
+    async fn subscribe_stops_after_view_unloads() {
+        let mut rx = {
+            let watch = TaskGraphWatch::from_events(std::iter::empty());
+            let rx = watch.subscribe();
+            rx
+            // watch drop → 视图卸载，sender 被丢弃
+        };
+        // 所有 sender 已 drop：`changed()` 立即返回 `Err(Closed)`，消费者据此退出循环
+        assert!(rx.changed().await.is_err(), "sender 全部 drop 后 changed() 应报 Closed");
+        let _ = rx.borrow_and_update();
     }
 }
