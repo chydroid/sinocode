@@ -362,6 +362,7 @@ async fn main_inner() -> anyhow::Result<()> {
             Commands::Plugin { action } => handle_plugin(action, &project_dir).await?,
             Commands::Session { action } => handle_session(action).await?,
             Commands::Doctor => handle_doctor()?,
+            Commands::Hotkeys => handle_hotkeys(&project_dir)?,
             Commands::Models => handle_models()?,
             Commands::Tools => handle_tools()?,
             Commands::Version => handle_version()?,

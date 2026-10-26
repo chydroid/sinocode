@@ -41,7 +41,7 @@ use crate::tui_edit;
 
 /// 渲染层（见文件头：只画不改）
 mod chat_doc;
-mod keymap;
+pub(crate) mod keymap;
 mod render;
 mod render_card;
 mod rows;
@@ -806,124 +806,93 @@ impl App {
     }
 
     /// 处理编辑模式按键
+    ///
+    /// 与 Normal 模式共用一张键位表（§9.17）。动作分发顺序与原 `match`
+    /// 分支一致，保证「先命中的动作优先」这一既有优先级不变。
+    /// Esc（取回排队消息/退出编辑）是语义锚；字符输入、Backspace、
+    /// 裸左右键是编辑器物理层——都不进键位表。
     fn handle_editing_mode(&mut self, key: KeyEvent, tx: &mpsc::UnboundedSender<AppEvent>) -> bool {
-        match key.code {
-            KeyCode::Enter => {
-                if key.modifiers.contains(KeyModifiers::CONTROL) {
-                    // Ctrl+Enter: 发送消息
-                    self.send_message(tx.clone());
-                } else {
-                    // Enter: 也发送消息（单行输入模式）
-                    self.send_message(tx.clone());
-                }
+        use keymap::TuiAction;
+
+        if self.keymap.is(&key, TuiAction::Send) {
+            self.send_message(tx.clone());
+        } else if self.keymap.is(&key, TuiAction::QuitEditing) {
+            return false;
+        } else if self.keymap.is(&key, TuiAction::ClearScreen) {
+            self.clear_screen();
+        } else if self.keymap.is(&key, TuiAction::TogglePlan) {
+            self.toggle_plan_mode();
+        } else if self.keymap.is(&key, TuiAction::CyclePanel) {
+            self.side_panel = match self.side_panel {
+                SidePanel::Token => SidePanel::Diff,
+                SidePanel::Diff => SidePanel::Hidden,
+                SidePanel::Hidden => SidePanel::Token,
+            };
+        } else if self.keymap.is(&key, TuiAction::DeleteWord) {
+            self.delete_word_backward();
+        } else if self.keymap.is(&key, TuiAction::KillToEnd) {
+            self.kill_to_end();
+        } else if self.keymap.is(&key, TuiAction::KillToStart) {
+            self.kill_to_start();
+        } else if self.keymap.is(&key, TuiAction::Yank) {
+            self.yank();
+        } else if self.keymap.is(&key, TuiAction::Undo) {
+            self.undo_edit();
+        } else if self.keymap.is(&key, TuiAction::WordLeft) {
+            self.move_word_left();
+        } else if self.keymap.is(&key, TuiAction::WordRight) {
+            self.move_word_right();
+        } else if self.keymap.is(&key, TuiAction::ScrollUp) {
+            if !self.is_generating {
+                self.scroll_offset = self.scroll_offset.saturating_sub(1);
             }
-            KeyCode::Char('s') => {
-                if key.modifiers.contains(KeyModifiers::CONTROL) {
-                    // Ctrl+S: 发送消息
-                    self.send_message(tx.clone());
-                } else {
-                    self.insert_char('s');
-                }
+        } else if self.keymap.is(&key, TuiAction::ScrollDown) {
+            if !self.is_generating {
+                self.scroll_offset = self.scroll_offset.saturating_add(1);
             }
-            KeyCode::Char('c') => {
-                if key.modifiers.contains(KeyModifiers::CONTROL) {
-                    // Ctrl+C: 退出
-                    return false;
-                } else {
-                    self.insert_char('c');
-                }
-            }
-            KeyCode::Char('l') => {
-                if key.modifiers.contains(KeyModifiers::CONTROL) {
-                    self.clear_screen();
-                } else {
-                    self.insert_char('l');
-                }
-            }
-            KeyCode::Char('p') => {
-                if key.modifiers.contains(KeyModifiers::CONTROL) {
-                    self.toggle_plan_mode();
-                } else {
-                    self.insert_char('p');
-                }
-            }
-            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.delete_word_backward();
-            }
-            KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.kill_to_end();
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.kill_to_start();
-            }
-            KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.yank();
-            }
-            KeyCode::Char('z') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.undo_edit();
-            }
-            KeyCode::Char(c) => {
-                if key.modifiers.contains(KeyModifiers::CONTROL) {
+        } else if self.keymap.is(&key, TuiAction::PageUp) {
+            self.scroll_offset = self.scroll_offset.saturating_sub(10);
+        } else if self.keymap.is(&key, TuiAction::PageDown) {
+            self.scroll_offset = self.scroll_offset.saturating_add(10);
+        } else {
+            match key.code {
+                KeyCode::Char(c) => {
+                    if !key.modifiers.contains(KeyModifiers::CONTROL) {
+                        self.insert_char(c);
+                    }
                     // 未绑定的 Ctrl 组合必须吞掉：否则会往输入框里打进一个
                     // 字面字符（例如 Ctrl+A 变成 'a'），这是编辑器的假输入。
-                } else {
-                    self.insert_char(c);
                 }
-            }
-            KeyCode::Backspace => {
-                self.delete_char();
-            }
-            KeyCode::Left => {
-                if key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                {
-                    self.move_word_left();
-                } else {
-                    self.move_cursor_left();
+                KeyCode::Backspace => {
+                    self.delete_char();
                 }
-            }
-            KeyCode::Right => {
-                if key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                {
-                    self.move_word_right();
-                } else {
-                    self.move_cursor_right();
+                KeyCode::Left => {
+                    // 带 Ctrl/Alt 却没命中 WordLeft（例如被用户重绑掉）时
+                    // 不降级成逐字符移动——按住修饰键的按键不该改变语义。
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    {
+                        self.move_cursor_left();
+                    }
                 }
-            }
-            KeyCode::Esc => {
-                if self.input.is_empty() && self.recall_follow_up() {
-                    // 输入框是空的，先还给用户他排队还没发出去的那条
-                } else if self.input.is_empty() {
-                    self.input_mode = InputMode::Normal;
+                KeyCode::Right => {
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    {
+                        self.move_cursor_right();
+                    }
                 }
-            }
-            KeyCode::Up => {
-                if !self.is_generating {
-                    self.scroll_offset = self.scroll_offset.saturating_sub(1);
+                KeyCode::Esc => {
+                    if self.input.is_empty() && self.recall_follow_up() {
+                        // 输入框是空的，先还给用户他排队还没发出去的那条
+                    } else if self.input.is_empty() {
+                        self.input_mode = InputMode::Normal;
+                    }
                 }
+                _ => {}
             }
-            KeyCode::Down => {
-                if !self.is_generating {
-                    self.scroll_offset = self.scroll_offset.saturating_add(1);
-                }
-            }
-            KeyCode::PageUp => {
-                self.scroll_offset = self.scroll_offset.saturating_sub(10);
-            }
-            KeyCode::PageDown => {
-                self.scroll_offset = self.scroll_offset.saturating_add(10);
-            }
-            KeyCode::Tab => {
-                self.side_panel = match self.side_panel {
-                    SidePanel::Token => SidePanel::Diff,
-                    SidePanel::Diff => SidePanel::Hidden,
-                    SidePanel::Hidden => SidePanel::Token,
-                };
-            }
-            _ => {}
         }
         true
     }
@@ -1791,6 +1760,15 @@ pub async fn run_tui(
         }
     }
 
+    // 键位表（§9.2 #4）：用户级 ~/.sinocode/keybindings.json +
+    // 项目级 .sinocode/keybindings.json，项目覆盖用户。必须在 executor
+    // 被 App 接管之前取项目根。
+    let keymap = keymap::Keymap::load(
+        dirs::home_dir().as_deref(),
+        std::path::Path::new(&executor.context().working_dir),
+    );
+    let keymap_diagnostics = keymap.diagnostics.clone();
+
     // 初始化终端
     let _guard = TerminalGuard::init()?;
 
@@ -1805,6 +1783,10 @@ pub async fn run_tui(
         plan_mode,
         config.general.context_window,
     );
+    app.keymap = keymap;
+    for d in &keymap_diagnostics {
+        tracing::warn!("键位配置: {}", d);
+    }
 
     // 创建事件 channel
     let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();

@@ -158,6 +158,9 @@ pub enum Commands {
     /// 诊断检查（检查配置、API Key、网络、Git 等）
     Doctor,
 
+    /// 显示生效的 TUI 键位表（含覆盖来源与冲突诊断）
+    Hotkeys,
+
     /// 列出可用模型
     Models,
 

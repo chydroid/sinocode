@@ -1327,6 +1327,7 @@ pub(crate) fn handle_help() -> anyhow::Result<()> {
     println!("  sinocode plugin             插件管理");
     println!("  sinocode session            会话管理");
     println!("  sinocode doctor             诊断检查");
+    println!("  sinocode hotkeys            显示生效的 TUI 键位表");
     println!("  sinocode models             列出可用模型");
     println!("  sinocode tools              列出已注册工具");
     println!("  sinocode completions <SHELL> 生成 Shell 补全脚本");
@@ -1564,6 +1565,83 @@ pub(crate) fn handle_models() -> anyhow::Result<()> {
     println!("\n切换模型命令示例:");
     println!("  /model minimax-m2.5        (设置当前会话使用的模型)");
     println!("  /set model glm-5-base      (永久修改默认模型)");
+    Ok(())
+}
+
+/// 显示生效的 TUI 键位表（§9.17）
+///
+/// 与 TUI 启动时走同一个 `Keymap::load`，因此打印的就是实际生效值：
+/// 默认表 → 用户级 → 项目级 → 冲突消解后的结果。
+pub(crate) fn handle_hotkeys(project_dir: &str) -> anyhow::Result<()> {
+    use crate::tui::keymap::{Keymap, ModeSet, TuiAction};
+
+    let home = dirs::home_dir();
+    let project_root = std::path::Path::new(project_dir);
+    let map = Keymap::load(home.as_deref(), project_root);
+
+    println!("TUI 键位表（生效值）\n");
+    for mode in [ModeSet::Both, ModeSet::Normal, ModeSet::Editing] {
+        println!("[{}]", mode.label());
+        for action in TuiAction::all() {
+            if action.modes() != mode {
+                continue;
+            }
+            let keys = map.bindings_of(*action);
+            let binding = if keys.is_empty() {
+                "(未绑定)".to_string()
+            } else {
+                keys.iter()
+                    .map(|k| k.label())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            println!(
+                "  {:<18} {:<24} {}",
+                action.config_name(),
+                binding,
+                action.description()
+            );
+        }
+        println!();
+    }
+
+    println!("覆盖来源（后者覆盖前者，动作粒度整表替换）:");
+    match Keymap::user_file(home.as_deref()) {
+        Some(path) => println!(
+            "  - 用户级 {}（{}）",
+            path.display(),
+            if path.exists() {
+                "已加载"
+            } else {
+                "未找到"
+            }
+        ),
+        None => println!("  - 用户级（无法确定主目录）"),
+    }
+    let project_file = Keymap::project_file(project_root);
+    println!(
+        "  - 项目级 {}（{}）",
+        project_file.display(),
+        if project_file.exists() {
+            "已加载"
+        } else {
+            "未找到"
+        }
+    );
+    println!();
+
+    if map.diagnostics.is_empty() {
+        println!("诊断: 无（键位表自洽，无解析错误或冲突）");
+    } else {
+        println!("诊断:");
+        for d in &map.diagnostics {
+            println!("  - {d}");
+        }
+    }
+    println!();
+    println!("固定键（不可配置）: Esc（退出/取回排队消息/取消聚焦）");
+    println!("  审批条 y/a/s/p/n（与界面文案互锁）；字符输入、Backspace、裸 ←/→（编辑器物理层）");
+    println!("自定义示例: ~/.sinocode/keybindings.json 写入 {{\"scroll_up\": [\"up\", \"k\"]}}");
     Ok(())
 }
 
