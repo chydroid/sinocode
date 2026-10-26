@@ -86,6 +86,8 @@
 - 任务图生产侧只发 `Created`/`Outcome`；`StateChanged`/`Checkpoint`/`AbortRequested`/`Restarted` 无生产者，`plan_restart` 仅测试可达。`generate_unified_patch` 的 `"patch"` 元数据同属只写不读。
 - 危险命令仍是双口径：`check_permission` 对危险命令返回 `Some(reason)`，执行器却是硬拒——同一件事两处语义，尚未收敛为单一尺子。
 
+（**后续**：以上五项已在 **1.0.507** 全部收口——见该版「修复」段与报告 §11「P2 补漏收口实施状态」。）
+
 ## [1.0.505] — 2026-10-25
 
 本版按 Pi 对标报告（docs/pi-benchmark-deep-dive-2026-10-24.md）完成 **P2 全部收口与 P3 首项（模型协议 compat 配置化）**，外加一处权限语义收紧（deny 成为绝对禁止）。全量门禁：`cargo test --workspace --lib --bins` 3,596 通过 / 0 失败、集成 30 套全过、clippy `-D warnings` 零告警、GUI vitest 374 通过 / tsc 零错误。
