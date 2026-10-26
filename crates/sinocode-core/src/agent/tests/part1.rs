@@ -71,6 +71,23 @@ fn try_fix_truncated_json_passthrough_valid() {
 }
 
 #[test]
+fn try_fix_truncated_json_repairs_double_colon_typo() {
+    // v1.0.506 会话实测：deepseek 流式输出 read_file 参数时把 "estimate": 写成 "estimate"::
+    let broken = r#"{"file_path": "D:/x/a.rs", "estimate":: "查看字段"}"#;
+    let fixed = try_fix_truncated_json(broken).expect("双冒号笔误应当可被修复");
+    let v: serde_json::Value = serde_json::from_str(&fixed).expect("修复结果必须是合法 JSON");
+    assert_eq!(v["file_path"], "D:/x/a.rs");
+    assert_eq!(v["estimate"], "查看字段");
+}
+
+#[test]
+fn try_fix_truncated_json_keeps_double_colon_inside_values() {
+    // 字符串值内部的 ::（前面不是引号）不应被折叠；合法 JSON 原样通过
+    let ok = r#"{"cmd": "a::b"}"#;
+    assert_eq!(try_fix_truncated_json(ok).as_deref(), Some(ok));
+}
+
+#[test]
 fn try_fix_truncated_json_returns_none_on_empty() {
     assert_eq!(try_fix_truncated_json(""), None);
     assert_eq!(try_fix_truncated_json("   "), None);

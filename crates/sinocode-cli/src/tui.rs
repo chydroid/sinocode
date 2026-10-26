@@ -1665,9 +1665,35 @@ async fn run_agent_loop(
                 args: tc.function.arguments.clone(),
             });
 
-            // 解析工具参数
-            let args: serde_json::Value =
-                serde_json::from_str(&tc.function.arguments).unwrap_or(serde_json::json!({}));
+            // 解析工具参数：失败显式回错给模型并配对 ToolCallResult（Started 已发），
+            // 不允许静默回退空对象——空参数会让 read_file 等工具报
+            // 「缺少必需的路径参数」症状错误，模型无从得知真正原因是参数
+            // JSON 非法（v1.0.506 会话实测）。与主循环同口径：先尝试修复。
+            let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
+                Ok(v) => v,
+                Err(e) => {
+                    match sinocode_core::agent::try_fix_truncated_json(&tc.function.arguments)
+                        .and_then(|fixed| {
+                            serde_json::from_str::<serde_json::Value>(&fixed).ok()
+                        }) {
+                        Some(v) => v,
+                        None => {
+                            let parse_err = format!(
+                                "工具参数 JSON 解析失败且无法修复: {}。请检查参数格式后重新调用。",
+                                e
+                            );
+                            let _ = tx.send(AppEvent::ToolCallResult {
+                                call_id: call_id.clone(),
+                                success: false,
+                                content: parse_err.clone(),
+                                duration_ms: 0,
+                            });
+                            messages.push(ChatMessage::tool_result(call_id, &parse_err));
+                            continue;
+                        }
+                    }
+                }
+            };
 
             // ── 审批门 ──
             // 执行器要么按权限规则要求确认（Ask），要么已准备以安全理由拒绝（Deny）。

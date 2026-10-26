@@ -1579,7 +1579,12 @@ impl ToolRegistry {
                             "properties": {
                                 "prompt": {"type": "string", "description": "具体任务指令"},
                                 "description": {"type": "string", "description": "任务简短描述"},
-                                "agent_type": {"type": "string", "enum": ["explore", "general", "plan"], "description": "explore=只读搜索，general=可读写（默认），plan=规划", "default": "general"}
+                                "agent_type": {"type": "string", "enum": ["explore", "general", "plan"], "description": "explore=只读搜索，general=可读写（默认），plan=规划", "default": "general"},
+                                "depends_on": {
+                                    "type": "array",
+                                    "items": {"type": "integer"},
+                                    "description": "可选：本任务依赖的同批任务序号（从 1 开始，如 [1] 表示等第 1 个任务完成）。有依赖的任务先入等待，前置全部结束后才开始跑；前置失败则跳过。不填=立即并行"
+                                }
                             },
                             "required": ["prompt"]
                         }
@@ -1590,10 +1595,11 @@ impl ToolRegistry {
             // v1.0.449：延迟索引里补上必填参数形状。此前只给「何时用」，模型看不到
             // schema，首次调用常写成顶层 prompt（漏包 tasks）而失败。
             .with_system_prompt_snippet(
-                "并行派发多个独立子代理；参数 tasks=[{prompt, description, agent_type=explore/general/plan}]",
+                "并行派发多个独立子代理；参数 tasks=[{prompt, description, agent_type=explore/general/plan, depends_on=[序号]}]；depends_on 用同批 1-based 序号声明前后依赖",
             )
             .with_usage_guidelines([
-                "任务互不重叠、按区域切分，写操作各管不同文件；第一批跑完再派下一批"
+                "任务互不重叠、按区域切分，写操作各管不同文件；第一批跑完再派下一批",
+                "有先后顺序时用 depends_on 声明（如 2 依赖 1），而不是把两步塞进同一个 prompt",
             ])
             .with_deferred(),
         )?;

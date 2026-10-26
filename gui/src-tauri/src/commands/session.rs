@@ -677,6 +677,7 @@ pub(crate) async fn get_task_graph(
             outcome_status,
             outcome_message,
             blocked,
+            parent: r.ownership.parent_task().map(|p| p.to_string()),
         });
     }
 

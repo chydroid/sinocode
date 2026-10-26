@@ -26,6 +26,7 @@ interface TaskGraphLine {
   outcomeStatus?: string;
   outcomeMessage?: string;
   blocked?: string;
+  parent?: string;
 }
 
 interface TaskGraphData {
@@ -226,7 +227,9 @@ export default function TaskGraphPanel({ onClose }: TaskGraphPanelProps) {
           <div role="list" className="divide-y divide-border">
             {data.lines.map((line) => {
               const hasBlock = !!line.blocked;
+              const isChild = !!line.parent;
               const detailParts: string[] = [];
+              if (isChild && line.parent) detailParts.push(`父任务 ${line.parent}`);
               if (line.phase) detailParts.push(`阶段 ${line.phase}`);
               if (line.waitingOn.length > 0) detailParts.push(`等待 ${line.waitingOn.join(", ")}`);
               if (line.sleepingUntilMs) detailParts.push(`至 ${new Date(line.sleepingUntilMs).toLocaleTimeString()}`);
@@ -234,7 +237,12 @@ export default function TaskGraphPanel({ onClose }: TaskGraphPanelProps) {
               if (line.blocked) detailParts.push(`阻塞: ${blockedLabel(line.blocked)}`);
               const detail = detailParts.join(" · ");
               return (
-                <div key={line.id} className="px-3 py-2 hover:bg-surface-hover transition-colors">
+                <div
+                  key={line.id}
+                  role="listitem"
+                  className="px-3 py-2 hover:bg-surface-hover transition-colors"
+                  style={isChild ? { paddingLeft: 28 } : undefined}
+                >
                   <div className="flex items-center gap-2">
                     {stateIcon(line.state)}
                     <span className={`text-xs font-medium flex-1 truncate ${hasBlock ? "text-error" : "text-text"}`}>

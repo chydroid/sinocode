@@ -61,6 +61,9 @@ pub struct TaskGraphLineDto {
     /// 派生阻塞原因（missing_task/task_too_old/migration_failed/restart_limit）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked: Option<String>,
+    /// 父任务 ID（`ownership = Task { parent }` 时才有；用于前端缩进展示子任务树）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
 }
 
 /// 会话任务图整体（摘要 + 任务行）。

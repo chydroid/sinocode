@@ -178,9 +178,20 @@ impl TaskGraphSummary {
 }
 
 /// 单行渲染：`- <id> [<kind>] <state>(<phase>) [waiting/sleeping 细节] [flags]`。
+///
+/// 子任务（`ownership = Task { parent }`）以两空格缩进 + `parent=` 标注，
+/// 使文本面板能直接看出「谁是谁的子任务」，不必再去查归属索引。
 fn format_line(line: &TaskLine) -> String {
     let r = &line.record;
-    let mut s = format!("- {} [{}] {}", r.id, r.kind, r.state.label());
+    let parent = r.ownership.parent_task();
+    let mut s = String::new();
+    if parent.is_some() {
+        s.push_str("  ");
+    }
+    s.push_str(&format!("- {} [{}] {}", r.id, r.kind, r.state.label()));
+    if let Some(parent) = parent {
+        s.push_str(&format!(" parent={parent}"));
+    }
     if let Some(phase) = r.state.phase() {
         s.push_str(&format!("({phase})"));
     }

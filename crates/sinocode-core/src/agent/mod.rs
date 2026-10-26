@@ -91,10 +91,11 @@ use tracing::{debug, error, info, trace, warn};
 /// // 修复后: {"path": "/foo", "line": 1}
 /// ```
 ///
-/// 该函数为 `mod agent` 私有，无法在外部 doctest 中调用；其行为由
-/// `mod tests::try_fix_truncated_json_*` 单测覆盖。此处用 `text` 避免每个
-/// doctest 单独编译成 crate 触发 Windows `ERROR_PIPE_BUSY`（Os code 231）。
-fn try_fix_truncated_json(input: &str) -> Option<String> {
+/// 该函数原为 `mod agent` 私有；子代理循环与 TUI 循环复用同一修复口径后
+/// 提为 `pub`。其行为由 `mod tests::try_fix_truncated_json_*` 单测覆盖。
+/// 此处用 `text` 避免每个 doctest 单独编译成 crate 触发 Windows
+/// `ERROR_PIPE_BUSY`（Os code 231）。
+pub fn try_fix_truncated_json(input: &str) -> Option<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return None;
@@ -103,6 +104,18 @@ fn try_fix_truncated_json(input: &str) -> Option<String> {
     // 如果已经是有效的 JSON，直接返回
     if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
         return Some(trimmed.to_string());
+    }
+
+    // 双冒号笔误修复：模型偶发把 "key": 写成 "key"::（v1.0.506 会话实测，
+    // deepseek 流式输出 read_file 参数时出现 "estimate"::）。只折叠紧跟在
+    // 引号后的 `::`——字符串值内部的 ::（如 "a::b"）前面不是引号，不受影响；
+    // 合法 JSON 在上方已提前返回，这里折叠后必须整体重解析成功才返回，
+    // 失败则继续走下方的截断补全。纯 ASCII 替换，无字符边界问题。
+    if trimmed.contains("\"::") {
+        let collapsed = trimmed.replace("\"::", "\":");
+        if serde_json::from_str::<serde_json::Value>(&collapsed).is_ok() {
+            return Some(collapsed);
+        }
     }
 
     // 尝试逐步修复：从后向前删除字符，直到找到有效 JSON
@@ -1993,6 +2006,61 @@ fn should_inject_parallel_hint(
 /// 判定需要同时命中"范围词"与"动作词"，避免把单文件小改动也误判成宽泛任务。
 /// 并行子代理批次的**后台任务体**（v1.0.446）
 ///
+/// 一批子代理的任务图上下文（A2 接线：子任务树 + 依赖）。
+///
+/// `ids[i]` / `deps[i]` 与提交顺序对齐；`deps[i]` 是**同批内**的 0-based 下标。
+/// 由 `AgentLoop::spawn_subagent_task_nodes` 构造，交给后台批次函数分波执行。
+pub(super) struct SubagentTaskNodes {
+    sink: std::sync::Arc<dyn crate::task::TaskEventSink>,
+    ids: Vec<Option<String>>,
+    deps: Vec<Vec<usize>>,
+}
+
+impl SubagentTaskNodes {
+    /// 推进某个子任务的状态（`id` 缺失时静默跳过）。
+    fn emit_state(&self, idx: usize, state: crate::task::TaskState) {
+        let Some(Some(id)) = self.ids.get(idx) else {
+            return;
+        };
+        let _ = self.sink.emit_event(
+            id,
+            &crate::task::TaskEvent::StateChanged { state, phase: None },
+        );
+    }
+
+    /// 子任务收口（`completed` / `failed`）。
+    fn emit_outcome(&self, idx: usize, outcome: crate::task::TaskOutcome) {
+        let Some(Some(id)) = self.ids.get(idx) else {
+            return;
+        };
+        let _ = self
+            .sink
+            .emit_event(id, &crate::task::TaskEvent::Outcome { outcome });
+    }
+}
+
+/// 构造一个「未产出」的子代理结果（依赖失败/整波失败等占位用）。
+///
+/// 不复用 `SubagentManager::make_failed_subagent`：它是 `subagent` 模块私有，
+/// 跨模块不可见；这里只需字段齐全，供聚合文本与结果列表使用。
+fn failed_subagent_result(name: String, err: String) -> crate::subagent::SubagentResult {
+    crate::subagent::SubagentResult {
+        id: uuid::Uuid::new_v4().to_string(),
+        name,
+        agent_type: crate::subagent::SubagentType::General,
+        output: String::new(),
+        tokens_used: 0,
+        input_tokens_used: 0,
+        output_tokens_used: 0,
+        iterations: 0,
+        success: false,
+        error: Some(err),
+        duration_ms: 0,
+        files_written: Vec::new(),
+        write_failures: 0,
+    }
+}
+
 /// 由 `AgentLoop::execute_subagents_parallel_tool` 登记为异步工具任务，
 /// 在后台跑完整批子代理，产出聚合文本与 token 明细，交回主循环回填。
 ///
@@ -2003,21 +2071,197 @@ async fn collect_subagent_batch(
     router: Option<ModelRouter>,
     configs: Vec<(crate::subagent::SubagentConfig, String)>,
     descriptions: Vec<String>,
+    nodes: Option<SubagentTaskNodes>,
 ) -> crate::async_tool::AsyncToolOutcome {
     let started = std::time::Instant::now();
-    match manager.execute_parallel_with_router(configs, router).await {
-        Ok(results) => {
-            let (text, input, output) =
-                AgentLoop::build_subagent_batch_text(&results, &descriptions);
-            crate::async_tool::AsyncToolOutcome::success(text)
-                .with_elapsed_ms(started.elapsed().as_millis() as u64)
-                .with_tokens(input, output)
+    let Some(nodes) = nodes else {
+        // 任务图未接线：保持历史行为（整批一次并行）。
+        return match manager.execute_parallel_with_router(configs, router).await {
+            Ok(results) => {
+                let (text, input, output) =
+                    AgentLoop::build_subagent_batch_text(&results, &descriptions);
+                crate::async_tool::AsyncToolOutcome::success(text)
+                    .with_elapsed_ms(started.elapsed().as_millis() as u64)
+                    .with_tokens(input, output)
+            }
+            Err(e) => {
+                crate::async_tool::AsyncToolOutcome::failure(format!("并行子代理执行错误: {}", e))
+                    .with_elapsed_ms(started.elapsed().as_millis() as u64)
+            }
+        };
+    };
+
+    // A2：按 `depends_on` 分波执行。同一波内的子任务互不依赖，一起并行；
+    // 波的边界由「依赖是否全部完成」决定。这样任务图上的子任务不再是
+    // 「全部同时 Running」，而是真实反映「谁在等谁」。
+    let total = configs.len();
+    let mut pending: Vec<Option<(crate::subagent::SubagentConfig, String)>> =
+        configs.into_iter().map(Some).collect();
+    let mut results: Vec<Option<crate::subagent::SubagentResult>> = vec![None; total];
+    let mut finished = vec![false; total];
+    let mut failed = vec![false; total];
+    let mut last_error: Option<String> = None;
+    let mut remaining = total;
+
+    while remaining > 0 {
+        // 就绪集：自身未完成且依赖已全部结束（完成或失败）
+        let mut ready: Vec<usize> = Vec::new();
+        for idx in 0..total {
+            if finished[idx] {
+                continue;
+            }
+            if nodes.deps[idx].iter().all(|d| finished[*d]) {
+                ready.push(idx);
+            }
         }
-        Err(e) => {
-            crate::async_tool::AsyncToolOutcome::failure(format!("并行子代理执行错误: {}", e))
-                .with_elapsed_ms(started.elapsed().as_millis() as u64)
+        if ready.is_empty() {
+            // 依赖成环（或自相依赖）：剩下的任务无法被调度，显式收口为失败，
+            // 不能留僵尸节点——这与「任何退出都产出终态」的不变式一致。
+            for idx in 0..total {
+                if !finished[idx] {
+                    nodes.emit_outcome(
+                        idx,
+                        crate::task::TaskOutcome::failed("依赖成环，无法调度"),
+                    );
+                    finished[idx] = true;
+                    failed[idx] = true;
+                    // 循环随即 break，无需再维护 remaining
+                }
+            }
+            break;
+        }
+
+        // 依赖失败的子任务不再执行（AllSettled 下也只跳过下游，不连坐无关任务）
+        let (skipped, runnable): (Vec<usize>, Vec<usize>) = ready
+            .into_iter()
+            .partition(|idx| nodes.deps[*idx].iter().any(|d| failed[*d]));
+        for idx in skipped {
+            nodes.emit_outcome(
+                idx,
+                crate::task::TaskOutcome::failed("依赖任务失败，已跳过"),
+            );
+            results[idx] = Some(failed_subagent_result(
+                descriptions.get(idx).cloned().unwrap_or_default(),
+                "依赖任务失败，已跳过".to_string(),
+            ));
+            finished[idx] = true;
+            failed[idx] = true;
+            remaining -= 1;
+        }
+        if runnable.is_empty() {
+            continue;
+        }
+
+        // 本波开始执行：Waiting → Running（无依赖者初始就是 Running，同态重入合法）
+        for idx in &runnable {
+            nodes.emit_state(
+                *idx,
+                crate::task::TaskState::Running {
+                    phase: "running".to_string(),
+                },
+            );
+        }
+
+        let mut wave: Vec<(crate::subagent::SubagentConfig, String)> = Vec::new();
+        for idx in &runnable {
+            if let Some(pair) = pending[*idx].take() {
+                wave.push(pair);
+            }
+        }
+
+        match manager.execute_parallel_with_router(wave, router.clone()).await {
+            Ok(wave_results) => {
+                for (slot, idx) in runnable.iter().enumerate() {
+                    let Some(result) = wave_results.get(slot) else {
+                        continue;
+                    };
+                    if result.success {
+                        nodes.emit_outcome(*idx, crate::task::TaskOutcome::completed());
+                    } else {
+                        nodes.emit_outcome(
+                            *idx,
+                            crate::task::TaskOutcome::failed(
+                                result.error.clone().unwrap_or_else(|| "子代理失败".to_string()),
+                            ),
+                        );
+                        failed[*idx] = true;
+                    }
+                    results[*idx] = Some(result.clone());
+                    finished[*idx] = true;
+                    remaining -= 1;
+                }
+            }
+            Err(e) => {
+                // 整波执行失败：本波全部收口为失败，下游在下一轮被跳过。
+                let msg = format!("并行子代理执行错误: {}", e);
+                last_error = Some(msg.clone());
+                for idx in &runnable {
+                    nodes.emit_outcome(*idx, crate::task::TaskOutcome::failed(msg.clone()));
+                    results[*idx] = Some(failed_subagent_result(
+                        descriptions.get(*idx).cloned().unwrap_or_default(),
+                        msg.clone(),
+                    ));
+                    finished[*idx] = true;
+                    failed[*idx] = true;
+                    remaining -= 1;
+                }
+            }
         }
     }
+
+    let collected: Vec<crate::subagent::SubagentResult> = results
+        .into_iter()
+        .enumerate()
+        .map(|(idx, r)| {
+            r.unwrap_or_else(|| {
+                failed_subagent_result(
+                    descriptions.get(idx).cloned().unwrap_or_default(),
+                    "未执行".to_string(),
+                )
+            })
+        })
+        .collect();
+
+    if collected.iter().all(|r| !r.success) {
+        if let Some(err) = last_error {
+            return crate::async_tool::AsyncToolOutcome::failure(err)
+                .with_elapsed_ms(started.elapsed().as_millis() as u64);
+        }
+    }
+    let (text, input, output) = AgentLoop::build_subagent_batch_text(&collected, &descriptions);
+    crate::async_tool::AsyncToolOutcome::success(text)
+        .with_elapsed_ms(started.elapsed().as_millis() as u64)
+        .with_tokens(input, output)
+}
+
+/// 解析 `tasks[i].depends_on` 为**同批内 0-based 下标**（纯函数）。
+///
+/// 契约：`depends_on` 是数组，元素为**同批任务的 1-based 序号**（`1` = 第一个
+/// 子任务），也容忍字符串形式（`"1"`）。越界、自依赖、非数字一律忽略——
+/// 派发不该因为一个写错的依赖号而整体失败。
+fn parse_depends_on_indices(task: &serde_json::Value, idx: usize, total: usize) -> Vec<usize> {
+    let Some(items) = task.get("depends_on").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<usize> = Vec::new();
+    for item in items {
+        let raw = if let Some(n) = item.as_u64() {
+            Some(n as usize)
+        } else if let Some(s) = item.as_str() {
+            s.trim().parse::<usize>().ok()
+        } else {
+            None
+        };
+        let Some(no) = raw else { continue };
+        if no == 0 || no > total {
+            continue;
+        }
+        let dep = no - 1;
+        if dep != idx && !out.contains(&dep) {
+            out.push(dep);
+        }
+    }
+    out
 }
 
 fn is_broad_decomposable_task(user_message: &str) -> bool {

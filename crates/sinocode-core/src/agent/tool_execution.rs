@@ -1035,6 +1035,17 @@ impl AgentLoop {
         let task_descriptions: Vec<String> =
             configs.iter().map(|(c, _)| c.description.clone()).collect();
 
+        // A2 任务图接线：把整批子代理**投影成子任务树**。
+        //
+        // 此前 `run_subagents_parallel` 只往前端发 progress 事件，任务图里完全看不到
+        // 子代理——面板上永远只有一个主任务，看不出「谁在跑、谁在等谁」。
+        // 这里为每个子代理创建一个子任务节点（`ownership = Task{parent}`，即主任务的
+        // 子节点；对话粒度 per-conversation：每个子任务独占 `sub-<task_id>` 对话），
+        // 带 `depends_on` 的子任务初始为 `Waiting`，由调度器派生「等依赖 / 缺依赖」。
+        //
+        // 未安装 sink（宿主未接线）时整体跳过，零开销。
+        let subagent_tasks = self.spawn_subagent_task_nodes(&tasks_arr, &task_descriptions);
+
         // 调用 execute_parallel 真正并行执行
         // v1.0.325：传入父会话路由器——此前子代理用启动期捕获的默认 provider，
         // 丢失 cookie 等鉴权，导致全部 401 失败。
@@ -1221,6 +1232,7 @@ impl AgentLoop {
                 router_for_task,
                 configs,
                 task_descriptions,
+                subagent_tasks,
             ),
         );
 
@@ -1257,6 +1269,61 @@ impl AgentLoop {
             label,
             max_wait_secs: crate::async_tool::SUBAGENT_BATCH_MAX_WAIT_SECS,
         }))
+    }
+
+    /// A2 任务图接线：为一批子代理创建子任务节点（子任务树 + 依赖）。
+    ///
+    /// 返回 `None` 表示「任务图未接线」（未装 sink 或无父任务 ID），调用方按
+    /// 历史行为直接整批执行；返回 `Some` 时，批次执行侧会按 `depends_on` 分波，
+    /// 并随波推进子任务状态（`Running` → `Terminal`）。
+    ///
+    /// 节点归属父任务（`TaskOwnership::Task`），因此父任务在子任务排空前只会进入
+    /// `Completing`，由宿主写者（`TaskEventHost::settle_parents`）在子任务全部终态
+    /// 后收尾为 `Terminal`。
+    pub(super) fn spawn_subagent_task_nodes(
+        &self,
+        tasks_arr: &[serde_json::Value],
+        descriptions: &[String],
+    ) -> Option<SubagentTaskNodes> {
+        let sink = self.task_event_sink.clone()?;
+        let parent = self.current_task_id.clone()?;
+
+        // 先一次性分配全部 ID：依赖解析要用到同批其它任务的 ID，
+        // 因此必须「全部有 ID」后才发 Created。
+        let mut ids: Vec<Option<String>> = Vec::with_capacity(tasks_arr.len());
+        for _ in tasks_arr {
+            ids.push(sink.allocate_task_id());
+        }
+
+        let mut deps: Vec<Vec<usize>> = Vec::with_capacity(tasks_arr.len());
+        for (idx, task) in tasks_arr.iter().enumerate() {
+            deps.push(parse_depends_on_indices(task, idx, ids.len()));
+        }
+
+        for (idx, id) in ids.iter().enumerate() {
+            let Some(id) = id.as_deref() else { continue };
+            let description = descriptions
+                .get(idx)
+                .map(String::as_str)
+                .unwrap_or("并行子任务");
+            let dep_ids: Vec<String> = deps[idx]
+                .iter()
+                .filter_map(|dep| ids.get(*dep).and_then(|v| v.clone()))
+                .collect();
+            let Some(record) =
+                crate::task::types::new_subagent_task_record(id, &parent, description, &dep_ids)
+            else {
+                continue;
+            };
+            let _ = sink.emit_event(
+                id,
+                &crate::task::TaskEvent::Created {
+                    record: Box::new(record),
+                },
+            );
+        }
+
+        Some(SubagentTaskNodes { sink, ids, deps })
     }
 
     /// 并行子代理批次的**聚合文本**（文案与历史版本保持一致）
