@@ -777,10 +777,9 @@ impl SubagentManager {
                 let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
                     Ok(v) => v,
                     Err(e) => {
-                        match crate::agent::try_fix_truncated_json(&tc.function.arguments)
-                            .and_then(|fixed| {
-                                serde_json::from_str::<serde_json::Value>(&fixed).ok()
-                            }) {
+                        match crate::agent::try_fix_truncated_json(&tc.function.arguments).and_then(
+                            |fixed| serde_json::from_str::<serde_json::Value>(&fixed).ok(),
+                        ) {
                             Some(v) => v,
                             None => {
                                 let parse_err = format!(

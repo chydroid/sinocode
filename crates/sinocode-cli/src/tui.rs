@@ -1673,9 +1673,8 @@ async fn run_agent_loop(
                 Ok(v) => v,
                 Err(e) => {
                     match sinocode_core::agent::try_fix_truncated_json(&tc.function.arguments)
-                        .and_then(|fixed| {
-                            serde_json::from_str::<serde_json::Value>(&fixed).ok()
-                        }) {
+                        .and_then(|fixed| serde_json::from_str::<serde_json::Value>(&fixed).ok())
+                    {
                         Some(v) => v,
                         None => {
                             let parse_err = format!(
