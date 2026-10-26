@@ -430,3 +430,116 @@ fn write_args(path: &str) -> serde_json::Value {
 
 mod part1;
 mod part2;
+
+// =============================================================================
+// A1 任务图接线不变式：`AgentLoop::run` 的**任意**退出路径都必须产出任务终态。
+//
+// 背景：`run` 主体里有十余条提前退出（取消 / 总超时 / 无产出超时 / 卡死止损 /
+// 低产出止损 / 推理失败 / Idle 兜底 / `?` 提前返回……）。若只在「正常收尾」和
+// 「Error 状态」两处 emit，其余路径会留下永久 `Running` 的僵尸任务——而 GUI 与
+// CLI REPL 都走 `AgentLoop::run`，一处漏点会被两条生产路径同时放大。
+// 因此创建/收口被上提到最外层 `run`，本文件用记录型 sink 锁死该不变式。
+// =============================================================================
+
+/// 记录型 sink：把触发点发出的事件按顺序收进 `Vec`，供断言。
+#[derive(Default)]
+struct RecordingSink {
+    next: std::sync::Mutex<u32>,
+    events: std::sync::Mutex<Vec<(String, crate::task::TaskEvent)>>,
+}
+
+impl RecordingSink {
+    fn snapshot(&self) -> Vec<(String, crate::task::TaskEvent)> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+impl crate::task::TaskEventSink for RecordingSink {
+    fn allocate_task_id(&self) -> Option<String> {
+        let mut guard = self.next.lock().unwrap();
+        *guard += 1;
+        Some(format!("task-{}", *guard))
+    }
+
+    fn emit_event(&self, task_id: &str, event: &crate::task::TaskEvent) -> bool {
+        self.events
+            .lock()
+            .unwrap()
+            .push((task_id.to_string(), event.clone()));
+        true
+    }
+}
+
+/// 取出唯一的终态事件（`Outcome`），断言其状态与预期一致。
+fn assert_terminal_outcome(
+    events: &[(String, crate::task::TaskEvent)],
+    expected: crate::task::types::OutcomeStatus,
+) {
+    let outcomes: Vec<_> = events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            crate::task::TaskEvent::Outcome { outcome } => Some(outcome.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        outcomes.len(),
+        1,
+        "一次 run 必须且只能产出 1 个终态事件，实际 {} 个：{events:?}",
+        outcomes.len()
+    );
+    assert_eq!(outcomes[0].status, expected, "终态类型不符合预期");
+}
+
+/// 正常完成：Created（初始 Running）+ Outcome(Completed)，且只有一次终态。
+#[tokio::test]
+async fn run_emits_created_and_completed_outcome() {
+    let mut agent = create_test_agent(MockProvider::new_with_text_response("你好"));
+    let sink = Arc::new(RecordingSink::default());
+    agent.install_task_event_sink(sink.clone());
+
+    let _ = agent.run("你好".to_string()).await;
+
+    let events = sink.snapshot();
+    assert!(
+        matches!(events.first().map(|(_, e)| e), Some(crate::task::TaskEvent::Created { .. })),
+        "首个事件必须是 Created，实际：{events:?}"
+    );
+    assert_terminal_outcome(&events, crate::task::types::OutcomeStatus::Completed);
+}
+
+/// 取消退出（`run` 的早退路径之一）：仍必须产出终态，且标记为 Aborted。
+///
+/// 这条正是此前会漏收口的路径：取消分支直接 `return Ok(Error(..))`，
+/// 不经过正常收尾，若收口散在主循环里就会留下僵尸任务。
+#[tokio::test]
+async fn cancelled_run_still_emits_aborted_outcome() {
+    let mut agent = create_test_agent(MockProvider::new_with_text_response("你好"));
+    let sink = Arc::new(RecordingSink::default());
+    agent.install_task_event_sink(sink.clone());
+    // 进入 run 前就置位取消：主循环的首个取消检查点会立刻早退。
+    agent.cancellation_token().cancel();
+
+    let _ = agent.run("你好".to_string()).await;
+
+    let events = sink.snapshot();
+    assert!(
+        events
+            .iter()
+            .any(|(_, e)| matches!(e, crate::task::TaskEvent::Created { .. })),
+        "取消路径也必须先有 Created：{events:?}"
+    );
+    assert_terminal_outcome(&events, crate::task::types::OutcomeStatus::Aborted);
+}
+
+/// 未注入 sink：零事件、零 panic（默认构件路径不受影响）。
+#[tokio::test]
+async fn run_without_sink_emits_nothing() {
+    let agent = create_test_agent(MockProvider::new_with_text_response("你好"));
+    // 不注入 sink：必须在 `run` 前断言（`run` 取走 self）
+    assert!(
+        agent.task_event_sink().is_none(),
+        "未注入时 sink 必须保持 None"
+    );
+    let _ = agent.run("你好".to_string()).await;
+}

@@ -268,7 +268,62 @@ impl AgentLoop {
     ///
     /// # 返回
     /// 最终输出与完整消息历史
-    pub async fn run(
+    pub async fn run(mut self, user_message: String) -> CoreResult<(AgentOutput, Vec<ChatMessage>)> {
+        // A1 任务图接线：创建与收口**成对**放在最外层。
+        //
+        // 为何不散在主循环里：`run_inner` 有十余条提前退出路径（取消、总超时、
+        // 无产出超时、卡死止损、低产出止损、推理失败、Idle 兜底、以及 `?` 提前
+        // 返回……），逐条 emit 只要漏一处就留下永久 Running 的僵尸任务；而 GUI 与
+        // CLI REPL 都走这里，漏点会被两条生产路径同时放大。
+        // 因此：`Created` 在调用主体前发一次，`Outcome` 在结果返回后必定发一次，
+        // 与 Pi「任何退出都必须产出终态」的不变式对齐。
+        if let Some(sink) = self.task_event_sink.clone() {
+            if let Some(task_id) = sink.allocate_task_id() {
+                if let Some(record) = crate::task::types::new_agent_run_record(&task_id) {
+                    let _ = sink.emit_event(
+                        &task_id,
+                        &crate::task::TaskEvent::Created {
+                            record: Box::new(record),
+                        },
+                    );
+                }
+                self.current_task_id = Some(task_id);
+            }
+        }
+
+        let sink = self.task_event_sink.clone();
+        let task_id = self.current_task_id.clone();
+        // `CancellationToken` 内部用 Arc，clone 共享同一取消状态：拿到的是
+        // 返回时刻的实时值，而非启动时的快照。
+        let cancel = self.cancellation_token.clone();
+
+        let result = self.run_inner(user_message).await;
+
+        if let (Some(sink), Some(task_id)) = (sink, task_id) {
+            let outcome = if cancel.is_cancelled() {
+                // 取消退出可能返 `Error`（取消分支）也可能返 `Text`（带提示文案的
+                // 软退出），统一按中止收口，不按输出类型判。
+                let msg = match &result {
+                    Ok((AgentOutput::Error(m), _)) => m.clone(),
+                    Err(e) => e.to_string(),
+                    _ => "推理已被用户取消".to_string(),
+                };
+                crate::task::TaskOutcome::aborted(msg)
+            } else {
+                match &result {
+                    Ok((AgentOutput::Error(m), _)) => crate::task::TaskOutcome::failed(m.clone()),
+                    Err(e) => crate::task::TaskOutcome::failed(e.to_string()),
+                    Ok(_) => crate::task::TaskOutcome::completed(),
+                }
+            };
+            let _ = sink.emit_event(&task_id, &crate::task::TaskEvent::Outcome { outcome });
+        }
+
+        result
+    }
+
+    /// `run` 的主体（历史上就是 `run`）：创建/收口已上提到外层 `run`。
+    async fn run_inner(
         mut self,
         user_message: String,
     ) -> CoreResult<(AgentOutput, Vec<ChatMessage>)> {
@@ -391,22 +446,7 @@ impl AgentLoop {
         // 确保压缩后的摘要始终围绕真实任务展开（而非 few-shot/SINOCODE.md 等注入内容）。
         self.context.set_task_goal(self.task_goal.clone());
 
-        // A1 任务图接线（规划 M5「对外暴露」，对照 Pi TaskGraphView）：
-        // 任务创建事件边界。宿主注入 sink 后，每次 run 分配一个主任务并
-        // 发 Created（初始 Running，归属 root 对话）；未注入时静默跳过。
-        if let Some(sink) = &self.task_event_sink {
-            if let Some(task_id) = sink.allocate_task_id() {
-                self.current_task_id = Some(task_id.clone());
-                if let Some(record) = crate::task::types::new_agent_run_record(&task_id) {
-                    let _ = sink.emit_event(
-                        &task_id,
-                        &crate::task::TaskEvent::Created {
-                            record: Box::new(record),
-                        },
-                    );
-                }
-            }
-        }
+        // 任务创建事件边界已在 `run` 外层发出（见 `run` 注释）。
 
         // ── 步骤 1：接收用户消息，进入 BuildingPrompt ──
         self.handle_event(AgentEvent::UserMessage(user_message.clone()))
@@ -1483,18 +1523,7 @@ impl AgentLoop {
                     self.auto_capture_if_enabled(&final_text, self.turn_had_tool_call)
                         .await;
 
-                    // A1 任务图接线：正常收尾事件边界。主任务 outcome →
-                    // Terminal(completed)；未注入 sink / 本 run 未分配任务时跳过。
-                    if let (Some(sink), Some(task_id)) =
-                        (&self.task_event_sink, self.current_task_id.clone())
-                    {
-                        let _ = sink.emit_event(
-                            &task_id,
-                            &crate::task::TaskEvent::Outcome {
-                                outcome: crate::task::TaskOutcome::completed(),
-                            },
-                        );
-                    }
+                    // A1 任务图：终态由 `run` 外层统一收口（见 `run` 注释）。
 
                     let output = AgentOutput::Text(final_text);
 
@@ -1594,18 +1623,7 @@ impl AgentLoop {
                     // 发送任务失败通知
                     Self::notify_task_failed(&self, &err_msg, elapsed_ms).await;
 
-                    // A1 任务图接线：失败收尾事件边界。主任务 outcome →
-                    // Terminal(failed)；未注入 sink / 本 run 未分配任务时跳过。
-                    if let (Some(sink), Some(task_id)) =
-                        (&self.task_event_sink, self.current_task_id.clone())
-                    {
-                        let _ = sink.emit_event(
-                            &task_id,
-                            &crate::task::TaskEvent::Outcome {
-                                outcome: crate::task::TaskOutcome::failed(err_msg.clone()),
-                            },
-                        );
-                    }
+                    // A1 任务图：终态由 `run` 外层统一收口（见 `run` 注释）。
 
                     // v1.0.447：错误退出同样要收口，否则占位永远停在「后台执行中」
                     self.settle_all_async_tools("任务出错退出，不再等待后台任务")
