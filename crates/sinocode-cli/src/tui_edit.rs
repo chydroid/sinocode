@@ -123,7 +123,24 @@ pub(crate) fn word_end(text: &str, cursor: usize) -> usize {
 /// 对话，因此单行输入下 ↑↓ 与移行实现之前逐字节一致）。
 /// 列用显示宽度而不是字符下标：中英混排时按下标对齐会每次横向漂移，
 /// 而宽字符不能拆半，落点收在不超过目标列的最后一个字符之后。
-pub(crate) fn move_line(text: &str, cursor: usize, delta: isize) -> Option<usize> {
+///
+/// 走 [`PasteStore::project`] 的显示投影：占位符按 `[粘贴 N 行]` 的宽度
+/// 参与列计算——与渲染同源，光标不会因为标记的原始字节宽度而漂移。
+pub(crate) fn move_line(
+    text: &str,
+    cursor: usize,
+    delta: isize,
+    pasted: &PasteStore,
+) -> Option<usize> {
+    let cursor = cursor.min(text.len());
+    let proj = pasted.project(text);
+    let display_cursor = display_offset(&proj, cursor);
+    let display_pos = move_display_line(&proj.text, display_cursor, delta)?;
+    Some(proj.map[display_pos])
+}
+
+/// 显示文本上的移行（纯文本内核，列口径同 [`move_line`]）
+fn move_display_line(text: &str, cursor: usize, delta: isize) -> Option<usize> {
     let cursor = cursor.min(text.len());
     let head = &text[..cursor];
     let line_start = head.rfind('\n').map(|i| i + 1).unwrap_or(0);
@@ -172,6 +189,216 @@ fn pos_at_col(text: &str, start: usize, end: usize, col: usize) -> usize {
 
 fn display_width(s: &str) -> usize {
     s.chars().map(|c| c.width().unwrap_or(0)).sum()
+}
+
+// ─── 粘贴折叠（§9.23）────────────────────────────────────────────────────────
+// 大段粘贴折成占位符留在缓冲里，原文寄存进 [`PasteStore`]，发送时才展开。
+// 缓冲里的形态是 `\u{E000}{id}\u{E001}`（私用区哨兵 + 十进制 id）：正常
+// 输入/粘贴不会产生这两个字符，因此用户文本不会被误认成标记；渲染、光标列、
+// 折行、移行全部走同一条**显示投影**（标记 → `[粘贴 N 行]`）。
+
+/// 标记开/闭哨兵（私用区，各 3 字节）
+const MARK_OPEN: char = '\u{E000}';
+const MARK_CLOSE: char = '\u{E001}';
+const MARK_OPEN_BYTES: usize = 3;
+const MARK_CLOSE_BYTES: usize = 3;
+
+/// 折叠阈值：3 行及以上、或 800 字节及以上（两行短文本直接可见更好改）
+const FOLD_MIN_LINES: usize = 3;
+const FOLD_MIN_BYTES: usize = 800;
+
+#[derive(Debug)]
+struct PastedBlock {
+    text: String,
+    label: String,
+}
+
+/// 折叠粘贴的寄存区（只增不删）
+///
+/// 撤销栈和剪切环都可能把旧标记重新放回缓冲，删块会让这些标记变成无法
+/// 展开的死标记；代价是会话内所有粘贴原文常驻内存（与 `tool_calls` 同口径）。
+#[derive(Debug, Default)]
+pub(crate) struct PasteStore {
+    blocks: Vec<PastedBlock>,
+}
+
+impl PasteStore {
+    /// 是否值得折叠；含哨兵字符的文本一律不折叠——它们会与标记混淆
+    pub(crate) fn should_fold(text: &str) -> bool {
+        !text.contains(MARK_OPEN)
+            && !text.contains(MARK_CLOSE)
+            && (text.lines().count() >= FOLD_MIN_LINES || text.len() >= FOLD_MIN_BYTES)
+    }
+
+    /// 登记一段粘贴，返回写入缓冲的标记串
+    pub(crate) fn fold(&mut self, text: &str) -> String {
+        let id = self.blocks.len();
+        let lines = text.lines().count().max(1);
+        let label = if lines > 1 {
+            format!("[粘贴 {lines} 行]")
+        } else {
+            format!("[粘贴 {} 字符]", text.chars().count())
+        };
+        self.blocks.push(PastedBlock {
+            text: text.to_string(),
+            label,
+        });
+        format!("{MARK_OPEN}{id}{MARK_CLOSE}")
+    }
+
+    fn block(&self, id: usize) -> Option<&PastedBlock> {
+        self.blocks.get(id)
+    }
+
+    /// 发送前展开：缓冲里仍在的标记换成原文（无标记时是原文副本）
+    pub(crate) fn expand(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0;
+        while i < text.len() {
+            if let Some((_, end, id)) = marker_at(text, i) {
+                if let Some(block) = self.block(id) {
+                    out.push_str(&block.text);
+                    i = end;
+                    continue;
+                }
+            }
+            let c = char_at(text, i).expect("cursor must stay on char boundaries");
+            out.push(c);
+            i += c.len_utf8();
+        }
+        out
+    }
+
+    /// 显示投影：标记替换成占位符文案，并给出显示下标 ↔ 原文下标的映射
+    pub(crate) fn project(&self, text: &str) -> Projection {
+        let mut display = String::with_capacity(text.len());
+        let mut map: Vec<usize> = Vec::with_capacity(text.len() + 1);
+        let mut marks: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < text.len() {
+            if let Some((start, end, id)) = marker_at(text, i) {
+                if let Some(block) = self.block(id) {
+                    let from = display.len();
+                    display.push_str(&block.label);
+                    marks.push((from, display.len()));
+                    // 占位符内部的显示下标一律映射回标记起点：光标不落进去
+                    map.extend(std::iter::repeat_n(start, display.len() - from));
+                    i = end;
+                    continue;
+                }
+            }
+            let c = char_at(text, i).expect("cursor must stay on char boundaries");
+            display.push(c);
+            for _ in 0..c.len_utf8() {
+                map.push(i);
+            }
+            i += c.len_utf8();
+        }
+        map.push(text.len());
+        Projection {
+            text: display,
+            map,
+            marks,
+        }
+    }
+}
+
+/// 显示投影：渲染与光标列共用（`text` 是可直接显示的文本）
+pub(crate) struct Projection {
+    /// 标记替换成占位符文案后的文本
+    pub text: String,
+    /// `text` 的每个字节边界 → 原文下标（长度 = `text.len() + 1`）
+    pub map: Vec<usize>,
+    /// 每个占位符在 `text` 里的字节区间
+    pub marks: Vec<(usize, usize)>,
+}
+
+/// 解析原文 `pos` 处的标记：返回 (起点, 终点, id)
+fn marker_at(text: &str, pos: usize) -> Option<(usize, usize, usize)> {
+    let rest = text.get(pos..)?;
+    if !rest.starts_with(MARK_OPEN) {
+        return None;
+    }
+    let body = pos + MARK_OPEN_BYTES;
+    let close_rel = text.get(body..)?.find(MARK_CLOSE)?;
+    let digits = &text[body..body + close_rel];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((
+        pos,
+        body + close_rel + MARK_CLOSE_BYTES,
+        digits.parse().ok()?,
+    ))
+}
+
+/// 恰在 `pos` 结束的标记（退格按整段删除）
+pub(crate) fn marker_ending_at(text: &str, pos: usize) -> Option<(usize, usize)> {
+    let end = pos.min(text.len());
+    if !text.is_char_boundary(end) {
+        return None;
+    }
+    let open = text[..end].rfind(MARK_OPEN)?;
+    let (start, marker_end, _) = marker_at(text, open)?;
+    (marker_end == end).then_some((start, marker_end))
+}
+
+/// 恰在 `pos` 开始的标记（右移按整段跳过）
+pub(crate) fn marker_starting_at(text: &str, pos: usize) -> Option<(usize, usize)> {
+    let (_, end, _) = marker_at(text, pos)?;
+    Some((pos, end))
+}
+
+/// 光标左移一步：标记整体跨过
+pub(crate) fn step_left(text: &str, pos: usize) -> usize {
+    if let Some((start, _)) = marker_ending_at(text, pos) {
+        return start;
+    }
+    prev_char(text, pos).map(|(i, _)| i).unwrap_or(0)
+}
+
+/// 光标右移一步：标记整体跨过
+pub(crate) fn step_right(text: &str, pos: usize) -> usize {
+    let pos = pos.min(text.len());
+    if let Some((_, end)) = marker_starting_at(text, pos) {
+        return end;
+    }
+    text[pos..]
+        .char_indices()
+        .nth(1)
+        .map(|(i, _)| pos + i)
+        .unwrap_or(text.len())
+}
+
+/// 把落在标记内部的偏移收回标记起点（光标不进标记内部的不变量）
+///
+/// `pos` 允许不是字符边界（调用方在字符边界上取值，但这是个安全网）
+pub(crate) fn snap_out_of_marker(text: &str, pos: usize) -> usize {
+    let pos = pos.min(text.len());
+    let mut floor = pos;
+    while floor > 0 && !text.is_char_boundary(floor) {
+        floor -= 1;
+    }
+    // 搜索窗口要比 floor 多一个字符：标记可能恰好从 floor 开始
+    let limit = text[floor..]
+        .chars()
+        .next()
+        .map(|c| floor + c.len_utf8())
+        .unwrap_or(floor);
+    match text[..limit].rfind(MARK_OPEN) {
+        Some(open) => match marker_at(text, open) {
+            Some((start, end, _)) if pos < end => start,
+            _ => pos,
+        },
+        None => pos,
+    }
+}
+
+/// 原文边界 → 显示边界的反查（落在占位符内部时收敛到占位符之后）
+fn display_offset(proj: &Projection, raw: usize) -> usize {
+    (0..=proj.text.len())
+        .find(|&d| proj.text.is_char_boundary(d) && proj.map[d] >= raw)
+        .unwrap_or(proj.text.len())
 }
 
 /// 在光标处插入文本并把光标移到插入内容之后
@@ -246,12 +473,28 @@ mod tests {
     fn move_line_roundtrips_between_logical_lines() {
         // 下标：aaa(0-2) \n(3) bbbb(4-7) \n(8) cc(9-10)
         let text = "aaa\nbbbb\ncc";
-        assert_eq!(move_line(text, 7, -1), Some(3), "第二行行中→上一行行尾");
-        assert_eq!(move_line(text, 3, 1), Some(7), "回到原列，不漂移");
-        assert_eq!(move_line(text, 4, -1), Some(0), "行首上行到上一行行首");
+        assert_eq!(
+            move_line(text, 7, -1, &PasteStore::default()),
+            Some(3),
+            "第二行行中→上一行行尾"
+        );
+        assert_eq!(
+            move_line(text, 3, 1, &PasteStore::default()),
+            Some(7),
+            "回到原列，不漂移"
+        );
+        assert_eq!(
+            move_line(text, 4, -1, &PasteStore::default()),
+            Some(0),
+            "行首上行到上一行行首"
+        );
         // 光标恰停在 `\n` 上算作上一行的行尾（列 3），下行落到第二行列 3
-        assert_eq!(move_line(text, 3, 1), Some(7));
-        assert_eq!(move_line(text, 7, 1), Some(11), "下一行更短：落到该行末尾");
+        assert_eq!(move_line(text, 3, 1, &PasteStore::default()), Some(7));
+        assert_eq!(
+            move_line(text, 7, 1, &PasteStore::default()),
+            Some(11),
+            "下一行更短：落到该行末尾"
+        );
     }
 
     #[test]
@@ -259,26 +502,53 @@ mod tests {
         // 下标：ab(0-1) \n(2) 汉(3-5)(6-8)(9-11) \n(12) z(13)
         let text = "ab\n汉汉汉\nz";
         // 列 1 放不下宽字符（不能拆半），收在行首
-        assert_eq!(move_line(text, 1, 1), Some(3));
+        assert_eq!(move_line(text, 1, 1, &PasteStore::default()), Some(3));
         // 从宽字符行回到拉丁行：列 2 对齐到「ab」之后
-        assert_eq!(move_line(text, 6, -1), Some(2));
-        assert_eq!(move_line(text, 2, 1), Some(6), "列 2 回到第一个汉字的起点");
-        assert_eq!(move_line(text, 3, 1), Some(13), "列 0 到下一行仍是行首");
+        assert_eq!(move_line(text, 6, -1, &PasteStore::default()), Some(2));
+        assert_eq!(
+            move_line(text, 2, 1, &PasteStore::default()),
+            Some(6),
+            "列 2 回到第一个汉字的起点"
+        );
+        assert_eq!(
+            move_line(text, 3, 1, &PasteStore::default()),
+            Some(13),
+            "列 0 到下一行仍是行首"
+        );
     }
 
     #[test]
     fn move_line_reports_edges_where_no_line_exists() {
-        assert_eq!(move_line("单行", 3, -1), None, "单行上/下都没有邻行");
-        assert_eq!(move_line("单行", 3, 1), None);
-        assert_eq!(move_line("", 0, -1), None, "空输入不移行");
-        assert_eq!(move_line("\n", 0, 1), Some(1), "两个空行之间仍可移动");
         assert_eq!(
-            move_line("aaa\nbbb", 0, 1),
+            move_line("单行", 3, -1, &PasteStore::default()),
+            None,
+            "单行上/下都没有邻行"
+        );
+        assert_eq!(move_line("单行", 3, 1, &PasteStore::default()), None);
+        assert_eq!(
+            move_line("", 0, -1, &PasteStore::default()),
+            None,
+            "空输入不移行"
+        );
+        assert_eq!(
+            move_line("\n", 0, 1, &PasteStore::default()),
+            Some(1),
+            "两个空行之间仍可移动"
+        );
+        assert_eq!(
+            move_line("aaa\nbbb", 0, 1, &PasteStore::default()),
             Some(4),
             "第一行下行到第二行行首"
         );
-        assert_eq!(move_line("aaa\nbbb", 4, -1), Some(0));
-        assert_eq!(move_line("aaa\nbbb", 4, 0), Some(4), "delta 0 是原地不动");
+        assert_eq!(
+            move_line("aaa\nbbb", 4, -1, &PasteStore::default()),
+            Some(0)
+        );
+        assert_eq!(
+            move_line("aaa\nbbb", 4, 0, &PasteStore::default()),
+            Some(4),
+            "delta 0 是原地不动"
+        );
     }
 
     #[test]
@@ -346,5 +616,107 @@ mod tests {
             depth += 1;
         }
         assert_eq!(depth, UNDO_LIMIT, "快照数量封顶");
+    }
+
+    // ── 粘贴折叠（§9.23）──
+
+    #[test]
+    fn paste_fold_roundtrips_and_labels_by_lines_or_chars() {
+        let mut store = PasteStore::default();
+        assert!(!PasteStore::should_fold("ab"), "小段粘贴不折叠");
+        assert!(!PasteStore::should_fold("a\nb"), "两行短文本不折叠");
+        assert!(PasteStore::should_fold("a\nb\nc"), "三行起折叠");
+        assert!(
+            PasteStore::should_fold(&"x".repeat(FOLD_MIN_BYTES)),
+            "长单行按字节数折叠"
+        );
+        assert!(
+            !PasteStore::should_fold("\u{E000}0\u{E001}"),
+            "含哨兵字符的文本不折叠（会与标记混淆）"
+        );
+
+        let marker = store.fold("a\nb\nc");
+        let text = format!("前{marker}后");
+        assert_eq!(
+            store.expand(&text),
+            "前a\nb\nc后",
+            "展开后原文完整、位置不变"
+        );
+        // 无标记时展开是原文副本
+        assert_eq!(store.expand("纯文本"), "纯文本");
+
+        // 单行长粘贴按字符数标注
+        let mut store = PasteStore::default();
+        let marker = store.fold(&"长".repeat(900));
+        assert!(store.project(&marker).text.contains("字符"));
+    }
+
+    #[test]
+    fn projection_replaces_marker_and_maps_back_to_raw_offsets() {
+        let mut store = PasteStore::default();
+        let marker = store.fold("a\nb\nc");
+        let prefix = "前".len();
+        let text = format!("前{marker}后");
+        let proj = store.project(&text);
+
+        assert_eq!(proj.text, "前[粘贴 3 行]后");
+        assert_eq!(proj.marks.len(), 1);
+        let (from, to) = proj.marks[0];
+        assert_eq!(&proj.text[from..to], "[粘贴 3 行]");
+        // 占位符内部的显示下标 → 标记起点（光标不会落进占位符）
+        assert_eq!(proj.map[from + 1], prefix);
+        // 占位符之后的下标 → 原文标记终点
+        assert_eq!(proj.map[to], prefix + marker.len());
+        assert_eq!(proj.map[proj.text.len()], text.len());
+
+        // 未知 id 的伪标记按普通文本处理（不展开、不折叠）
+        let forged = "\u{E000}99\u{E001}";
+        assert_eq!(store.expand(forged), forged);
+        assert!(!store.project(forged).marks.iter().any(|(f, _)| *f == 0));
+    }
+
+    #[test]
+    fn cursor_moves_treat_placeholder_as_one_unit() {
+        let mut store = PasteStore::default();
+        let marker = store.fold("a\nb\nc");
+        let text = format!("x{marker}y");
+        let start = 1;
+        let end = 1 + marker.len();
+
+        assert_eq!(marker_ending_at(&text, end), Some((start, end)));
+        assert_eq!(marker_ending_at(&text, end - 1), None);
+        assert_eq!(marker_starting_at(&text, start), Some((start, end)));
+
+        assert_eq!(step_left(&text, end), start, "左移到标记前");
+        assert_eq!(step_left(&text, start), 0);
+        assert_eq!(step_left(&text, text.len()), end, "左移从标记后跨到标记前");
+        assert_eq!(step_right(&text, 0), start);
+        assert_eq!(step_right(&text, start), end, "右移整段跳过标记");
+        assert_eq!(step_right(&text, end), text.len());
+
+        // 落在标记内部的偏移收回到标记起点；边界偏移不受影响
+        assert_eq!(snap_out_of_marker(&text, start + 1), start);
+        assert_eq!(snap_out_of_marker(&text, start), start);
+        assert_eq!(snap_out_of_marker(&text, end), end);
+    }
+
+    #[test]
+    fn move_line_uses_placeholder_display_width() {
+        let mut store = PasteStore::default();
+        let marker = store.fold("a\nb\nc");
+        // 第一行 = 占位符（显示宽 11）+ "ab"；第二行 = "xyz"
+        let text = format!("{marker}ab\nxyz");
+
+        // 第一行行尾（列 13）下行→第二行列 3 → 行尾
+        assert_eq!(
+            move_line(&text, marker.len() + 2, 1, &store),
+            Some(text.len())
+        );
+        // 第二行列 3 上行：列 3 落在占位符内部 → 收到标记起点
+        assert_eq!(move_line(&text, text.len(), -1, &store), Some(0));
+        // 第一行列 0 下行 → 第二行列 0
+        assert_eq!(move_line(&text, 0, 1, &store), Some(marker.len() + 3));
+        // 光标紧贴占位符之后（列 11）上行：没有上一行
+        assert_eq!(move_line(&text, marker.len(), -1, &store), None);
     }
 }

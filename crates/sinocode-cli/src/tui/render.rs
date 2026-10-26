@@ -301,14 +301,36 @@ fn render_approval_bar(f: &mut Frame, area: Rect, app: &App) {
 const INPUT_MAX_HEIGHT: u16 = 8;
 
 /// 输入内容的逻辑行（按 `\n` 切分；空输入是一行空串）
+///
+/// 折叠的粘贴（§9.23）在缓冲里是私用区标记，这里走显示投影换成
+/// `[粘贴 N 行]` 并单独着色——占位符一眼可辨，且不泄漏标记字节。
 fn input_logical_rows(app: &App) -> Vec<rows::CachedRow> {
     let style = match app.input_mode {
         InputMode::Normal => Style::default().fg(Color::DarkGray),
         InputMode::Editing => Style::default().fg(Color::White),
     };
+    let label_style = Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM);
     app.input
         .split('\n')
-        .map(|l| rows::CachedRow::styled(style, l))
+        .map(|line| {
+            let proj = app.pasted.project(line);
+            if proj.marks.is_empty() {
+                return rows::CachedRow::styled(style, line);
+            }
+            let mut spans: Vec<(Style, String)> = Vec::new();
+            let mut pos = 0;
+            for &(from, to) in &proj.marks {
+                if from > pos {
+                    spans.push((style, proj.text[pos..from].to_string()));
+                }
+                spans.push((label_style, proj.text[from..to].to_string()));
+                pos = to;
+            }
+            if pos < proj.text.len() {
+                spans.push((style, proj.text[pos..].to_string()));
+            }
+            rows::CachedRow::of(spans)
+        })
         .collect()
 }
 
@@ -335,7 +357,9 @@ fn input_cursor_phys(app: &App, width: usize, mapping: &[usize]) -> (usize, usiz
     let head = &app.input[..cursor];
     let logical_row = head.matches('\n').count();
     let line_start = head.rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let prefix = rows::CachedRow::styled(Style::default(), &app.input[line_start..cursor]);
+    // 前缀同样过显示投影：光标紧贴占位符之后时，列宽按 label 算而不是标记字节
+    let proj = app.pasted.project(&app.input[line_start..cursor]);
+    let prefix = rows::CachedRow::styled(Style::default(), proj.text);
     let prefix_rows = wrap::wrap_row(&prefix, width);
     let col: usize = prefix_rows
         .last()

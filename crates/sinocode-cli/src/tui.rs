@@ -355,6 +355,10 @@ pub struct App {
     kill_ring: tui_edit::KillRing,
     /// 撤销栈：每个会改动文本的操作前压一帧
     undo_stack: tui_edit::UndoStack,
+    /// 粘贴折叠（§9.23）：大段粘贴的原文，缓冲里只留占位符标记
+    ///
+    /// 只增不删——撤销栈/剪切环可能把旧标记放回缓冲，删块会让标记失效。
+    pasted: tui_edit::PasteStore,
 
     // ── Token 统计 ──
     /// 累计输入 Token
@@ -535,6 +539,7 @@ impl App {
             follow_ups: VecDeque::new(),
             kill_ring: tui_edit::KillRing::default(),
             undo_stack: tui_edit::UndoStack::default(),
+            pasted: tui_edit::PasteStore::default(),
             total_prompt_tokens: 0,
             total_completion_tokens: 0,
             context_window,
@@ -584,11 +589,13 @@ impl App {
     /// 生成期间的提交进 follow-up 队列（`drain_follow_up` 负责在本轮结束后提交），
     /// 不直接丢弃——用户不必等推理结束才能把下一件事说出口。
     fn send_message(&mut self, tx: mpsc::UnboundedSender<AppEvent>) {
-        if self.input.trim().is_empty() {
+        // 折叠的粘贴在这里展开：对话历史与模型看到的都是原文（§9.23）
+        let expanded = self.pasted.expand(&self.input);
+        if expanded.trim().is_empty() {
             return;
         }
         if self.is_generating {
-            let queued = self.input.trim().to_string();
+            let queued = expanded.trim().to_string();
             self.input.clear();
             self.cursor_position = 0;
             self.follow_ups.push_back(queued);
@@ -620,7 +627,7 @@ impl App {
             }
         }
 
-        let user_message = self.input.clone();
+        let user_message = expanded;
         self.messages.push(ChatMessage::user(&user_message));
         self.input.clear();
         self.cursor_position = 0;
@@ -1039,7 +1046,9 @@ impl App {
     /// 滚动对话——单行输入下的行为与移行实现之前逐字节一致。
     /// 回退滚动沿用「生成中不滚」的守卫（§9.5：流式跟随会吃掉手动滚动）。
     fn move_line_or_scroll(&mut self, delta: isize) {
-        if let Some(pos) = tui_edit::move_line(&self.input, self.cursor_position, delta) {
+        if let Some(pos) =
+            tui_edit::move_line(&self.input, self.cursor_position, delta, &self.pasted)
+        {
             self.cursor_position = pos;
             return;
         }
@@ -1053,19 +1062,24 @@ impl App {
         };
     }
 
-    /// Ctrl+←：退回上一个词的起点
+    /// Ctrl+←：退回上一个词的起点（落进占位符内部时收到标记起点）
     fn move_word_left(&mut self) {
-        self.cursor_position = tui_edit::word_start(&self.input, self.cursor_position);
+        let pos = tui_edit::word_start(&self.input, self.cursor_position);
+        self.cursor_position = tui_edit::snap_out_of_marker(&self.input, pos);
     }
 
-    /// Ctrl+→：前进到下一个词的终点
+    /// Ctrl+→：前进到下一个词的终点（落进占位符内部时收到标记起点）
     fn move_word_right(&mut self) {
-        self.cursor_position = tui_edit::word_end(&self.input, self.cursor_position);
+        let pos = tui_edit::word_end(&self.input, self.cursor_position);
+        self.cursor_position = tui_edit::snap_out_of_marker(&self.input, pos);
     }
 
     /// Ctrl+W：删掉光标前一个词，剪下的内容进 kill ring
     fn delete_word_backward(&mut self) {
-        let from = tui_edit::word_start(&self.input, self.cursor_position);
+        let from = tui_edit::snap_out_of_marker(
+            &self.input,
+            tui_edit::word_start(&self.input, self.cursor_position),
+        );
         let to = self.cursor_position;
         if from == to {
             return;
@@ -1146,6 +1160,10 @@ impl App {
     /// `Event::Paste`。门控与按键一致：审批挂起与普通模式一律吞掉；
     /// 编辑态规范化（`\r\n` → `\n`、剥一个尾换行）后作为**单帧**插入——
     /// 一次粘贴一次撤销。
+    ///
+    /// 大段粘贴（§9.23）只入占位符：缓冲里留 `[粘贴 N 行]`（原文寄存在
+    /// [`tui_edit::PasteStore`]），发送时才展开——否则一次日志粘贴会把输入
+    /// 视口撑爆，编辑光标也找不到位置。
     fn handle_paste(&mut self, text: String) {
         if self.pending_approval.is_some() || self.input_mode != InputMode::Editing {
             return;
@@ -1156,13 +1174,24 @@ impl App {
             return;
         }
         self.record_undo();
-        tui_edit::insert(&mut self.input, &mut self.cursor_position, text);
+        if tui_edit::PasteStore::should_fold(text) {
+            let marker = self.pasted.fold(text);
+            tui_edit::insert(&mut self.input, &mut self.cursor_position, &marker);
+        } else {
+            tui_edit::insert(&mut self.input, &mut self.cursor_position, text);
+        }
     }
 
-    /// 删除光标前一个字符
+    /// 删除光标前一个字符（占位符按整段删除）
     fn delete_char(&mut self) {
         if self.cursor_position > 0 {
             self.record_undo();
+            if let Some((start, _)) = tui_edit::marker_ending_at(&self.input, self.cursor_position)
+            {
+                self.input.drain(start..self.cursor_position);
+                self.cursor_position = start;
+                return;
+            }
             // 找到前一个字符的起始位置
             let prev = self.input[..self.cursor_position]
                 .char_indices()
@@ -1174,28 +1203,14 @@ impl App {
         }
     }
 
-    /// 光标左移
+    /// 光标左移（占位符整体跨过）
     fn move_cursor_left(&mut self) {
-        if self.cursor_position > 0 {
-            let prev = self.input[..self.cursor_position]
-                .char_indices()
-                .next_back()
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            self.cursor_position = prev;
-        }
+        self.cursor_position = tui_edit::step_left(&self.input, self.cursor_position);
     }
 
-    /// 光标右移
+    /// 光标右移（占位符整体跨过）
     fn move_cursor_right(&mut self) {
-        if self.cursor_position < self.input.len() {
-            let next = self.input[self.cursor_position..]
-                .char_indices()
-                .nth(1)
-                .map(|(i, _)| self.cursor_position + i)
-                .unwrap_or(self.input.len());
-            self.cursor_position = next;
-        }
+        self.cursor_position = tui_edit::step_right(&self.input, self.cursor_position);
     }
 
     /// 切换 Plan 模式

@@ -627,6 +627,95 @@ fn paste_is_swallowed_while_awaiting_approval_or_not_editing() {
     assert_eq!(app.input, "", "普通模式下粘贴不进入输入框");
 }
 
+// ── 粘贴折叠（§9.23）──
+
+fn many_lines(n: usize) -> String {
+    (1..=n)
+        .map(|i| format!("第{i}行"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn large_paste_folds_into_a_placeholder() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    set_input(&mut app, "ab", 2);
+    let pasted = many_lines(40);
+
+    app.handle_paste(pasted.clone());
+
+    assert!(
+        !app.input.contains('\n') && app.input.starts_with("ab"),
+        "折叠后输入框只剩一行 + 占位符: {:?}",
+        app.input
+    );
+    assert!(app.input.len() < pasted.len(), "缓冲里不该是粘贴原文");
+    assert_eq!(app.pasted.expand(&app.input), format!("ab{pasted}"));
+    assert_eq!(app.cursor_position, app.input.len());
+
+    // 一次粘贴一次撤销：撤销回到粘贴前的两字符
+    app.handle_editing_mode(ctrl(KeyCode::Char('z')), &tx);
+    assert_eq!(app.input, "ab");
+}
+
+#[test]
+fn placeholder_is_edited_and_deleted_as_one_unit() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    set_input(&mut app, "ab", 2);
+    let pasted = "a\nb\nc\nd".to_string();
+    app.handle_paste(pasted.clone());
+    let marker_len = app.input.len() - 2;
+
+    // 左移/右移整段跨过占位符
+    app.handle_key_event(key(KeyCode::Left), &tx);
+    assert_eq!(app.cursor_position, 2, "左移跨过占位符，不落进标记内部");
+    app.handle_key_event(key(KeyCode::Left), &tx);
+    assert_eq!(app.cursor_position, 1);
+    app.handle_key_event(key(KeyCode::Right), &tx);
+    app.handle_key_event(key(KeyCode::Right), &tx);
+    assert_eq!(app.cursor_position, 2 + marker_len);
+
+    // 退格整段删除，撤销后标记复活且仍可展开
+    app.handle_key_event(key(KeyCode::Backspace), &tx);
+    assert_eq!(app.input, "ab", "退格应删掉整个占位符");
+    app.handle_editing_mode(ctrl(KeyCode::Char('z')), &tx);
+    assert_eq!(app.pasted.expand(&app.input), format!("ab{pasted}"));
+    assert_eq!(
+        app.cursor_position,
+        2 + marker_len,
+        "撤销连光标一起恢复（仍在标记之后）"
+    );
+}
+
+#[tokio::test]
+async fn sending_expands_the_placeholder_into_the_message() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    let pasted = many_lines(12);
+    app.handle_paste(pasted.clone());
+
+    app.send_message(tx.clone());
+
+    assert_eq!(
+        app.messages.last().map(|m| m.content.as_text()),
+        Some(pasted.clone()),
+        "对话历史与模型看到的是展开后的原文"
+    );
+    assert!(app.input.is_empty(), "发送后输入框清空");
+
+    // 生成中提交：排队里存的同样是展开后的原文
+    app.is_generating = true;
+    app.handle_paste(pasted.clone());
+    app.send_message(tx);
+    assert_eq!(
+        app.follow_ups.back().map(String::as_str),
+        Some(pasted.as_str()),
+        "排队的消息也要展开"
+    );
+}
+
 #[test]
 fn insert_newline_extends_the_buffer_and_alt_enter_is_configured() {
     let mut app = test_app();

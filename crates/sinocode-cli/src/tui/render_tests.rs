@@ -657,6 +657,58 @@ fn multiline_overflow_scrolls_and_keeps_cursor_visible() {
     assert!(cursor.is_some(), "多行溢出时光标必须可见");
 }
 
+// ═══ 粘贴折叠的渲染（§9.23）═══
+
+#[test]
+fn folded_paste_renders_placeholder_label_and_keeps_input_box_short() {
+    let mut a = app();
+    a.input_mode = InputMode::Editing;
+    let pasted = (1..=60)
+        .map(|i| format!("row {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    a.handle_paste(pasted);
+
+    assert_eq!(
+        render::input_height(&a, 60),
+        3,
+        "60 行粘贴折叠后输入框仍只有一行"
+    );
+    let (lines, _) = render(&mut a, 60, 20);
+    assert!(
+        lines.iter().any(|l| squeezed(l).contains("[粘贴60行]")),
+        "占位符文案应可见: {lines:?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains('\u{E000}') || l.contains('\u{E001}')),
+        "标记字节不该泄漏到屏幕: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|l| squeezed(l).contains("row7")),
+        "粘贴原文不该出现在输入框里"
+    );
+}
+
+#[test]
+fn cursor_column_after_placeholder_uses_label_width() {
+    let mut a = app();
+    a.input_mode = InputMode::Editing;
+    a.input = "ab".to_string();
+    a.cursor_position = 2;
+    // 3 行 → 占位符 "[粘贴 3 行]"（显示宽 11）
+    a.handle_paste("一\n二\n三".to_string());
+    assert_eq!(a.cursor_position, a.input.len());
+
+    let (_, cursor) = render(&mut a, 60, 20);
+    assert_eq!(
+        cursor.map(|(x, _)| x),
+        Some(1 + 2 + 11),
+        "光标列 = 缩进 + 前缀宽度 + 占位符显示宽度（不是标记字节数）"
+    );
+}
+
 // ═══ diff 面板联动（§9.21）═══
 
 /// 聚焦卡片的 diff 优先，标题带目标文件
