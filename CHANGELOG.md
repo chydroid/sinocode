@@ -6,6 +6,20 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.507] — 2026-10-26
+
+本版收口 Pi 对标报告（`docs/pi-benchmark-deep-dive-2026-10-24.md`）发布前复查挖出的**五处「写了没接线 / 同一语义两套口径」**（报告 §11「P2 补漏」）：OAuth 令牌获取、`context_snapshot` 的 CLI 会话读写、GUI 审批对齐执行器、任务图生产侧事件与重启恢复接线、危险命令判定单一口径。报告 §11「P2 补漏」与 §13 证据索引同步刷新。
+
+全量门禁：`cargo test --workspace --lib --bins` 3,752 通过 / 0 失败 / 1 忽略；`cargo clippy --workspace --all-targets` 零 error；`cargo fmt --all -- --check` 干净；GUI `tsc --noEmit` 零错误 + vitest 389 通过 / 1 跳过。
+
+### 修复
+
+- **OAuth 令牌获取接进生产请求路径**：仓内唯一在用的 OAuth 令牌（文心）走 client_credentials、拿不到 refresh_token，于是「跨进程锁 + 双检 + 轮转落盘」在生产上一行也没跑到，多进程冷启动各换一份令牌。现在 `OAuthTokenManager` 抽出锁内双检骨架 `acquire_under_lock`，`ensure_valid`（refresh_token 续期）与新增的 `ensure_valid_with`（本地无令牌也允许换取）共用它；文心 `get_access_token` 改为「内存缓存 → 管理器（读盘复用 / 过期则锁内重取并落盘）」。缺凭据仍映射 `ModelError::MissingApiKey`，不降级为普通 API 错误。新增 4 项单测：缓存命中不触发获取、缺失即获取并落盘、过期即替换、并发获取只发生一次。
+- **CLI 会话落盘/恢复上下文快照**：上下文快照此前只有 GUI 一侧接线，CLI 落盘恒写 `context_snapshot: None`，`--resume` 只恢复消息、不恢复压缩状态——压缩摘要 / 分层摘要树 / 压缩次数全丢，resume 后上下文从零开始。现在 REPL 维护共享快照槽，引擎创建/重建后都装上（`set_context_snapshot_store`），关键节点自动发布最新快照；引擎重建（`/model`、`/style`）时把旧引擎快照搬进新引擎，压缩历史不随重建丢；退出自动保存、`/save`、`/export` 三条落盘路径都写入当前快照；`--resume` 从 `SessionData.context_snapshot` 恢复进引擎并回填共享槽。TUI 无 ContextManager、无压缩，其会话文件保持 `None` 属正确（不是缺口）。新增 2 项回归测试（core 侧「安装槽 → 发布 → 恢复」契约、CLI 侧「引擎缺席时回退共享槽」）。
+- **GUI 审批对齐执行器**：GUI 执行器此前以 `permission_rules: Default::default()` 构建，`permissions.json` 在 GUI 路径从不读取；审批按钮只由 `isRunning` 把关，放行路径靠前端猜参数 key。现在权限规则经新增的共享加载器 `sinocode-tools/src/permission_io.rs` 进 GUI（CLI 侧同一加载器，`merge_settings_permissions` 同时并入 settings 里的权限），执行器对每个待审批工具给出 `can_grant` / `path_target` 判定并随事件下发；前端按判定门控按钮——安全门（危险命令 / 沙箱外 / 受保护文件）拦下且授权解不开时「允许」不可用，路径放行改走执行器的 `PATH_ARG_KEYS`，不再由前端猜 key；提交后按钮就地锁定，不接受二次提交。新增 6 项 GUI 单测。
+- **任务图生产侧补齐事件 + 重启恢复接线**：任务图此前只有 `Created`/`Outcome` 两头，面板全程停在 `running(in-progress)`；`StateChanged`/`Checkpoint`/`AbortRequested`/`Restarted` 无生产者，`plan_restart` 仅测试可达，重启上限永不触发。现在阶段推进按 phase 去重后发 `StateChanged`（`Idle`/`Error` 不发，终态仍由外层 `Outcome` 收口），run 入口把用户目标截断（600 字符）写成首个 `Checkpoint`，用户取消补 `AbortRequested`；`TaskEventHost::open`（会话打开/重开）按 `plan_restart` 推导重启恢复并落盘：命中 `abandon_on_restart` 的任务被中止并级联到后代、落终态，仍存活的任务记一次重启（`Restarted`），父任务在子任务全终态后由 `Completing` 收尾为 `Terminal`。新增 2 项端到端测试（重开记一次重启 / 命中策略的任务落 Aborted 终态）。
+- **危险命令判定收敛为单一口径**：预检说「危险命令被拒绝（即使用户已授权该工具）」、执行层说「危险命令被阻止」，同一件事两处理由。新增 `dangerous_command_reason` 作为唯一判定入口，5 处调用点（预检、前台执行、后台执行、MCP 撤销、导出）统一走它；新增回归测试钉住「预检理由 == 执行拦截理由」逐字相同。
+
 ## [1.0.506] — 2026-10-26
 
 本版按 Pi 对标报告（docs/pi-benchmark-deep-dive-2026-10-24.md）一次性收口 **§9 TUI 渲染与输入内核（§9.13–§9.23）**、**会话—任务映射 M2–M5 全链路**、**进程内扩展 SDK §7.8 M1–M3**、**`--mode rpc` 自动化控制面 §7.9 M1**、**Skills/命令校验 §7.5**，另补 GUI 模型下拉分组。
