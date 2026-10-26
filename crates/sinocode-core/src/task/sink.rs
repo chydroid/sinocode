@@ -212,12 +212,16 @@ mod tests {
         let store = SessionStore::new(dir.path().to_path_buf());
         store.save_data(&empty_session("tui-e2e")).await.unwrap();
 
-        let host = TaskEventHost::open(Arc::new(store), "tui-e2e").await.unwrap();
+        let host = TaskEventHost::open(Arc::new(store), "tui-e2e")
+            .await
+            .unwrap();
         let consume = host.consumption();
 
         // 1) 初始为空图
         assert_eq!(consume.summary().total, 0);
-        assert!(consume.render(Some("tui-e2e")).contains("（本会话暂无任务）"));
+        assert!(consume
+            .render(Some("tui-e2e"))
+            .contains("（本会话暂无任务）"));
 
         // 2) 分配 ID + 发 Created（等价 run_agent_loop 循环入口）
         let task_id = host.allocate_task_id().expect("宿主必须能分配任务 ID");
@@ -235,7 +239,10 @@ mod tests {
         assert_eq!(lines.len(), 1, "Created 必须投影到消费视图");
         assert_eq!(lines[0].record.id.as_str(), "task-1");
         assert!(
-            matches!(lines[0].record.state, crate::task::TaskState::Running { .. }),
+            matches!(
+                lines[0].record.state,
+                crate::task::TaskState::Running { .. }
+            ),
             "Created 初始状态应为 Running，实际 {:?}",
             lines[0].record.state
         );
@@ -267,7 +274,10 @@ mod tests {
     async fn task_events_survive_reopen_and_ids_keep_increasing() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
-        store.save_data(&empty_session("tui-restart")).await.unwrap();
+        store
+            .save_data(&empty_session("tui-restart"))
+            .await
+            .unwrap();
 
         {
             let host = TaskEventHost::open(store.clone(), "tui-restart")
@@ -288,9 +298,7 @@ mod tests {
         }
 
         // 重新打开：回放得到既有任务，ID 起点续接
-        let reopened = TaskEventHost::open(store, "tui-restart")
-            .await
-            .unwrap();
+        let reopened = TaskEventHost::open(store, "tui-restart").await.unwrap();
         let consume = reopened.consumption();
         assert_eq!(
             consume.summary().total,
@@ -304,4 +312,3 @@ mod tests {
         );
     }
 }
-

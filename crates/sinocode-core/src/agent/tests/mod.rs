@@ -502,7 +502,10 @@ async fn run_emits_created_and_completed_outcome() {
 
     let events = sink.snapshot();
     assert!(
-        matches!(events.first().map(|(_, e)| e), Some(crate::task::TaskEvent::Created { .. })),
+        matches!(
+            events.first().map(|(_, e)| e),
+            Some(crate::task::TaskEvent::Created { .. })
+        ),
         "首个事件必须是 Created，实际：{events:?}"
     );
     assert_terminal_outcome(&events, crate::task::types::OutcomeStatus::Completed);

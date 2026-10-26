@@ -268,7 +268,10 @@ impl AgentLoop {
     ///
     /// # 返回
     /// 最终输出与完整消息历史
-    pub async fn run(mut self, user_message: String) -> CoreResult<(AgentOutput, Vec<ChatMessage>)> {
+    pub async fn run(
+        mut self,
+        user_message: String,
+    ) -> CoreResult<(AgentOutput, Vec<ChatMessage>)> {
         // A1 任务图接线：创建与收口**成对**放在最外层。
         //
         // 为何不散在主循环里：`run_inner` 有十余条提前退出路径（取消、总超时、

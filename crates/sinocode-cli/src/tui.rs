@@ -1594,7 +1594,9 @@ async fn run_agent_loop(
                             let _ = sink.emit_event(
                                 tid,
                                 &sinocode_core::task::TaskEvent::Outcome {
-                                    outcome: sinocode_core::task::TaskOutcome::failed(e.to_string()),
+                                    outcome: sinocode_core::task::TaskOutcome::failed(
+                                        e.to_string(),
+                                    ),
                                 },
                             );
                         }
