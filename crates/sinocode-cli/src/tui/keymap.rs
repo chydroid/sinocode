@@ -43,6 +43,7 @@ pub(crate) enum TuiAction {
     ToggleCardExpand,
     // ── Editing ──
     Send,
+    InsertNewline,
     QuitEditing,
     WordLeft,
     WordRight,
@@ -71,6 +72,7 @@ impl TuiAction {
             FocusPrevCard => "focus_prev_card",
             ToggleCardExpand => "toggle_card_expand",
             Send => "send",
+            InsertNewline => "insert_newline",
             QuitEditing => "quit_editing",
             WordLeft => "word_left",
             WordRight => "word_right",
@@ -91,8 +93,8 @@ impl TuiAction {
                 ModeSet::Both
             }
             Quit | EnterEdit | FocusNextCard | FocusPrevCard | ToggleCardExpand => ModeSet::Normal,
-            Send | QuitEditing | WordLeft | WordRight | DeleteWord | KillToEnd | KillToStart
-            | Yank | Undo => ModeSet::Editing,
+            Send | InsertNewline | QuitEditing | WordLeft | WordRight | DeleteWord | KillToEnd
+            | KillToStart | Yank | Undo => ModeSet::Editing,
         }
     }
 
@@ -113,6 +115,7 @@ impl TuiAction {
             FocusPrevCard,
             ToggleCardExpand,
             Send,
+            InsertNewline,
             QuitEditing,
             WordLeft,
             WordRight,
@@ -141,6 +144,7 @@ impl TuiAction {
             FocusPrevCard => "聚焦上一张工具卡片",
             ToggleCardExpand => "展开/收起聚焦的卡片",
             Send => "发送消息（生成中排队）",
+            InsertNewline => "插入换行（多行输入）",
             QuitEditing => "退出 TUI（编辑模式）",
             WordLeft => "光标左移一个词",
             WordRight => "光标右移一个词",
@@ -368,6 +372,17 @@ impl Keymap {
                     alt: false,
                 },
                 ctrl('s'),
+            ],
+        );
+        set(
+            TuiAction::InsertNewline,
+            vec![
+                KeyBinding {
+                    code: BindingCode::Enter,
+                    ctrl: false,
+                    alt: true,
+                },
+                ctrl('j'),
             ],
         );
         set(TuiAction::QuitEditing, vec![ctrl('c')]);

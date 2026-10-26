@@ -565,3 +565,78 @@ fn shortcut_bar_editing_lists_all_send_bindings() {
     assert!(bar.contains("Ctrl+S:发送"), "{bar}");
     assert!(!bar.contains("Enter/Ctrl+S:发送"), "{bar}");
 }
+
+// ═══ 多行输入（§9.18）═══
+
+#[test]
+fn input_height_grows_with_logical_lines_and_caps() {
+    let mut a = app();
+    // 空输入 / 单行：下限 3（历史固定高度，零视觉变化）
+    assert_eq!(render::input_height(&a, 60), 3);
+    a.input = "一\n二\n三\n四\n五".to_string();
+    assert_eq!(render::input_height(&a, 60), 7);
+    // 超过上限 8：只长到 8，其余进视口滚动
+    a.input = "\n".repeat(11);
+    assert_eq!(render::input_height(&a, 60), 8);
+}
+
+#[test]
+fn multiline_input_renders_both_lines_and_places_cursor_on_the_second() {
+    let mut a = app();
+    a.input_mode = InputMode::Editing;
+    a.input = "第一行\nsecond".to_string();
+    a.cursor_position = a.input.len();
+
+    // 60x20：输入框自适应 2 内容行 + 2 边框 = 4；y = 20 - 1(提示) - 4 = 15，
+    // 内容第一行 y=16，第二行 y=17；光标在 second 末尾 → x = 1(缩进) + 6
+    let (lines, cursor) = render(&mut a, 60, 20);
+    assert!(
+        lines.iter().any(|l| squeezed(l).contains("第一行")),
+        "第一行应可见: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| squeezed(l).contains("second")),
+        "second 应可见: {lines:?}"
+    );
+    assert_eq!(cursor, Some((7, 17)), "光标应落在第二行行尾");
+}
+
+#[test]
+fn multiline_long_line_wraps_and_cursor_stays_visible_at_the_tail() {
+    let mut a = app();
+    a.input_mode = InputMode::Editing;
+    // 40 个汉字 = 80 显示列，内容区 58 列 → 折 2 物理行（29 字 + 11 字）
+    a.input = "汉".repeat(40);
+    a.cursor_position = a.input.len();
+
+    let (_, cursor) = render(&mut a, 60, 20);
+    // 视口贴底：光标落在第二物理行，行内列 = 22，加文本起点缩进 1 → 23
+    assert_eq!(cursor, Some((23, 17)), "折行后光标应落在最后物理行行尾");
+}
+
+#[test]
+fn multiline_overflow_scrolls_and_keeps_cursor_visible() {
+    let mut a = app();
+    a.input_mode = InputMode::Editing;
+    // 11 个逻辑行 → 高度钳到 8（内容区 6 行），视口只显示尾部
+    a.input = (1..=11)
+        .map(|i| format!("第{i}行"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    a.cursor_position = a.input.len();
+
+    let (lines, cursor) = render(&mut a, 60, 20);
+    // 贴底视口：最后几行可见，第一行应已滚出
+    assert!(
+        lines.iter().any(|l| squeezed(l).contains("第11行")),
+        "最后一行应可见: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|l| squeezed(l).contains("第1行\n")
+            || squeezed(l).contains("第1行")
+                && !squeezed(l).contains("第10行")
+                && !squeezed(l).contains("第11行")),
+        "最早的行应已滚出视口"
+    );
+    assert!(cursor.is_some(), "多行溢出时光标必须可见");
+}

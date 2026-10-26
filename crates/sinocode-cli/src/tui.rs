@@ -835,6 +835,9 @@ impl App {
 
         if self.keymap.is(&key, TuiAction::Send) {
             self.send_message(tx.clone());
+        } else if self.keymap.is(&key, TuiAction::InsertNewline) {
+            // 多行输入（§9.18）：换行是普通字符插入，undo 帧由 insert_char 压
+            self.insert_char('\n');
         } else if self.keymap.is(&key, TuiAction::QuitEditing) {
             return false;
         } else if self.keymap.is(&key, TuiAction::ClearScreen) {
@@ -944,26 +947,43 @@ impl App {
         self.kill_ring.push(cut);
     }
 
-    /// Ctrl+K：剪掉光标到行尾（输入框当前是单行，即文本末尾）
+    /// Ctrl+K：剪掉光标到行尾（多行输入下「行尾」= 本行 `\n` 之前；
+    /// 光标恰在行尾时剪掉 `\n` 与下一行拼接——Emacs `kill-line` 语义，
+    /// 连按两次清空当前行。单行输入下行为与旧实现完全一致）
     fn kill_to_end(&mut self) {
-        let from = self.cursor_position;
-        if from >= self.input.len() {
+        let rest = &self.input[self.cursor_position..];
+        let to = match rest.find('\n') {
+            Some(0) => self.cursor_position + 1,
+            Some(i) => self.cursor_position + i,
+            None => self.input.len(),
+        };
+        if to <= self.cursor_position {
             return;
         }
         self.record_undo();
-        let to = self.input.len();
+        let from = self.cursor_position;
         let cut = tui_edit::cut(&mut self.input, &mut self.cursor_position, from, to);
         self.kill_ring.push(cut);
     }
 
-    /// Ctrl+U：剪掉光标到行首
+    /// Ctrl+U：剪掉光标到行首（多行输入下「行首」= 上一 `\n` 之后；
+    /// 光标恰在行首时剪掉前面的 `\n`——与 kill_to_end 对称）
     fn kill_to_start(&mut self) {
         if self.cursor_position == 0 {
             return;
         }
+        let head = &self.input[..self.cursor_position];
+        let from = match head.rfind('\n') {
+            Some(i) if i == head.len() - 1 => i,
+            Some(i) => i + 1,
+            None => 0,
+        };
+        if from >= self.cursor_position {
+            return;
+        }
         self.record_undo();
         let to = self.cursor_position;
-        let cut = tui_edit::cut(&mut self.input, &mut self.cursor_position, 0, to);
+        let cut = tui_edit::cut(&mut self.input, &mut self.cursor_position, from, to);
         self.kill_ring.push(cut);
     }
 
@@ -2427,6 +2447,75 @@ mod tests {
     fn set_input(app: &mut App, text: &str, cursor_byte: usize) {
         app.input = text.to_string();
         app.cursor_position = cursor_byte;
+    }
+
+    // ── 多行输入（§9.18）──
+
+    #[test]
+    fn insert_newline_extends_the_buffer_and_alt_enter_is_configured() {
+        let mut app = test_app();
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        set_input(&mut app, "第一行", "第一行".len());
+
+        // 默认表：Alt+Enter 与 Ctrl+J 都插换行；Enter 仍是发送
+        assert!(app.keymap.is(
+            &KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            keymap::TuiAction::InsertNewline
+        ));
+        assert!(app
+            .keymap
+            .is(&ctrl(KeyCode::Char('j')), keymap::TuiAction::InsertNewline));
+        assert!(!app
+            .keymap
+            .is(&key(KeyCode::Enter), keymap::TuiAction::InsertNewline));
+
+        app.handle_editing_mode(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), &tx);
+        assert_eq!(app.input, "第一行\n");
+        assert_eq!(app.cursor_position, app.input.len());
+
+        app.handle_editing_mode(key(KeyCode::Char('二')), &tx);
+        assert_eq!(app.input, "第一行\n二");
+        // Enter（无修饰）的归属仍是 Send——分发链里 Send 先于 InsertNewline，
+        // 键位表层面钉住这个优先级（直接调用 send_message 会起 tokio 任务）
+        assert!(app.keymap.is(&key(KeyCode::Enter), keymap::TuiAction::Send));
+    }
+
+    #[test]
+    fn ctrl_k_at_line_end_joins_with_next_line_and_ctrl_u_mirrors_it() {
+        let mut app = test_app();
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        // "ab\ncd"，光标在 b 之后（本行行尾）
+        set_input(&mut app, "ab\ncd", 2);
+
+        // 行尾 Ctrl+K：剪掉 \n，两行拼接（Emacs kill-line 语义）
+        app.handle_editing_mode(ctrl(KeyCode::Char('k')), &tx);
+        assert_eq!(app.input, "abcd");
+        assert_eq!(app.cursor_position, 2);
+
+        // 对称：行首 Ctrl+U 剪掉前面的 \n
+        set_input(&mut app, "ab\ncd", 3);
+        app.handle_editing_mode(ctrl(KeyCode::Char('u')), &tx);
+        assert_eq!(app.input, "abcd");
+        assert_eq!(app.cursor_position, 2);
+    }
+
+    #[test]
+    fn ctrl_k_and_ctrl_u_clip_within_the_current_line_only() {
+        let mut app = test_app();
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        // "ab\ncd"，光标在 c 之后——Ctrl+K 只剪本行剩余，不吃 \n
+        set_input(&mut app, "ab\ncd", 4);
+        app.handle_editing_mode(ctrl(KeyCode::Char('k')), &tx);
+        assert_eq!(app.input, "ab\nc");
+
+        // Ctrl+U 只剪本行行首之前，不跨行（光标在 c 之后 = 字节 4）
+        set_input(&mut app, "ab\ncd", 4);
+        app.handle_editing_mode(ctrl(KeyCode::Char('u')), &tx);
+        assert_eq!(app.input, "ab\nd");
+
+        // 行中 Ctrl+Y 贴回最近剪掉的整段
+        app.handle_editing_mode(ctrl(KeyCode::Char('y')), &tx);
+        assert_eq!(app.input, "ab\ncd");
     }
 
     #[test]

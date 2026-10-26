@@ -70,8 +70,8 @@ pub(super) fn ui(f: &mut Frame, app: &App) {
             } else {
                 Constraint::Length(0)
             },
-            Constraint::Length(3), // 输入框
-            Constraint::Length(1), // 快捷键提示
+            Constraint::Length(input_height(app, left_area.width)), // 输入框：单行 3，多行自适应长高（上限 8）
+            Constraint::Length(1),                                  // 快捷键提示
         ])
         .split(left_area);
 
@@ -297,15 +297,62 @@ fn render_approval_bar(f: &mut Frame, area: Rect, app: &App) {
 }
 
 /// 渲染输入框
-fn render_input_box(f: &mut Frame, area: Rect, app: &App) {
-    let input_style = match app.input_mode {
+/// 输入框高度上限（含边框）：再多就走内部视口滚动
+const INPUT_MAX_HEIGHT: u16 = 8;
+
+/// 输入内容的逻辑行（按 `\n` 切分；空输入是一行空串）
+fn input_logical_rows(app: &App) -> Vec<rows::CachedRow> {
+    let style = match app.input_mode {
         InputMode::Normal => Style::default().fg(Color::DarkGray),
         InputMode::Editing => Style::default().fg(Color::White),
     };
+    app.input
+        .split('\n')
+        .map(|l| rows::CachedRow::styled(style, l))
+        .collect()
+}
 
+/// 输入框内容区宽度（与渲染共用同一口径）
+fn input_inner_width(area: Rect) -> usize {
+    (area.width.saturating_sub(2) as usize).max(1)
+}
+
+/// 输入框需要的总高度（内容物理行数 + 2 边框，下限 3，上限 [`INPUT_MAX_HEIGHT`]）
+pub(super) fn input_height(app: &App, area_width: u16) -> u16 {
+    let width = (area_width.saturating_sub(2) as usize).max(1);
+    let (physical, _) = wrap::wrap_rows(&input_logical_rows(app), width);
+    (physical.len() as u16 + 2).clamp(3, INPUT_MAX_HEIGHT)
+}
+
+/// 光标在输入内容里的物理行号与列
+///
+/// 列 = 「行首到光标」前缀折行后**最后一段**的显示宽度（CJK 占 2 列，
+/// §9.13 同源）。多行下光标物理行 = 所在逻辑行的物理起始（折行映射）+
+/// 行内前缀折行数——「行首到光标」的前缀单独走同一条折行管线：贪婪折行
+/// 的断点只取决于已扫描内容，前缀的折行与整行折行在前缀范围内一致。
+fn input_cursor_phys(app: &App, width: usize, mapping: &[usize]) -> (usize, usize) {
+    let cursor = app.cursor_position.min(app.input.len());
+    let head = &app.input[..cursor];
+    let logical_row = head.matches('\n').count();
+    let line_start = head.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let prefix = rows::CachedRow::styled(Style::default(), &app.input[line_start..cursor]);
+    let prefix_rows = wrap::wrap_row(&prefix, width);
+    let col: usize = prefix_rows
+        .last()
+        .unwrap()
+        .spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.text.as_ref()))
+        .sum();
+    (mapping[logical_row] + prefix_rows.len() - 1, col)
+}
+
+fn render_input_box(f: &mut Frame, area: Rect, app: &App) {
     let mut title = match app.input_mode {
         InputMode::Normal => String::from(" 按 i 进入编辑模式 "),
-        InputMode::Editing => String::from(" 输入消息 (Enter 发送，生成中则排队; Esc 退出编辑) "),
+        InputMode::Editing => {
+            String::from(" 输入消息 (Enter 发送，生成中则排队; Alt+Enter 换行; Esc 退出编辑) ")
+        }
     };
     if !app.follow_ups.is_empty() {
         title.push_str(&format!(
@@ -322,30 +369,40 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) {
         })
         .title(title);
 
-    let input = Paragraph::new(app.input.as_str())
-        .style(input_style)
-        .block(input_block)
-        .wrap(Wrap { trim: true });
+    let input_area = area.inner(Margin {
+        vertical: 0,
+        horizontal: 1,
+    });
+    let width = input_inner_width(area);
+    let (physical, mapping) = wrap::wrap_rows(&input_logical_rows(app), width);
+
+    // 视口：编辑态光标贴底、普通态贴底展示尾部；内容可视行数扣除上下
+    // 边框，超出的行从上方滚出——光标永远可见。
+    let visible = (input_area.height as usize).saturating_sub(2).max(1);
+    let (phys_cursor, col) = input_cursor_phys(app, width, &mapping);
+    let scroll = if app.input_mode == InputMode::Editing {
+        (phys_cursor + 1).saturating_sub(visible)
+    } else {
+        physical.len().saturating_sub(visible)
+    };
+    let viewport: Vec<rows::CachedRow> = physical
+        .iter()
+        .skip(scroll)
+        .take(visible)
+        .cloned()
+        .collect();
+
+    let input =
+        Paragraph::new(ratatui::text::Text::from(rows::borrow_rows(&viewport))).block(input_block);
 
     f.render_widget(input, area);
 
-    // 显示光标（仅编辑模式）
+    // 显示光标（仅编辑模式）。y 基准 = 上边框之内（输入框顶 + 1 + 视口内
+    // 行）——旧单行实现的基准没扣上边框（§9.13 只钉了 x，y 从未断言），
+    // 多行起修正。
     if app.input_mode == InputMode::Editing {
-        // 计算光标在输入框内的位置
-        let input_area = area.inner(Margin {
-            vertical: 0,
-            horizontal: 1,
-        });
-        // 光标列按**显示宽度**算，不按字符数：CJK 占 2 列，按字符数会把
-        // 中文输入的光标画进已写下的字中间。多行输入（含 \n）的行号仍是
-        // 旧账（§9.6 已知边界），这里只把宽度口径修对。
-        let cursor_width = UnicodeWidthStr::width(&app.input[..app.cursor_position]);
-        // 兜底防止终端宽度为 0 时除零 panic，并统一 row/col 使用同一除数
-        let width = (input_area.width as usize).max(1);
-        let row = cursor_width / width;
-        let col = cursor_width % width;
-
-        f.set_cursor_position((input_area.x + col as u16, input_area.y + row as u16));
+        let cursor_row = phys_cursor.saturating_sub(scroll) as u16;
+        f.set_cursor_position((input_area.x + col as u16, input_area.y + 1 + cursor_row));
     }
 }
 
