@@ -18,7 +18,9 @@ pub(super) const SIDE_PANEL_WIDTH: u16 = 35;
 pub(super) fn chat_area_width(total_width: u16, side_panel: SidePanel) -> u16 {
     match side_panel {
         SidePanel::Hidden => total_width,
-        SidePanel::Token | SidePanel::Diff => total_width.saturating_sub(SIDE_PANEL_WIDTH),
+        SidePanel::Token | SidePanel::Diff | SidePanel::TaskGraph => {
+            total_width.saturating_sub(SIDE_PANEL_WIDTH)
+        }
     }
 }
 
@@ -31,7 +33,9 @@ pub(super) fn ui(f: &mut Frame, app: &App) {
     // 根据右侧面板状态决定布局
     let right_constraint = match app.side_panel {
         SidePanel::Hidden => Constraint::Min(0),
-        SidePanel::Token | SidePanel::Diff => Constraint::Length(SIDE_PANEL_WIDTH),
+        SidePanel::Token | SidePanel::Diff | SidePanel::TaskGraph => {
+            Constraint::Length(SIDE_PANEL_WIDTH)
+        }
     };
 
     // 主布局：左侧主区域 + 右侧面板
@@ -84,9 +88,34 @@ pub(super) fn ui(f: &mut Frame, app: &App) {
         match app.side_panel {
             SidePanel::Token => render_token_panel(f, right_area, app),
             SidePanel::Diff => render_diff_panel(f, right_area, app),
+            SidePanel::TaskGraph => render_task_graph_panel(f, right_area, app),
             SidePanel::Hidden => {}
         }
     }
+}
+
+/// 渲染任务图面板（规划 M5「对外暴露」→ TUI 消费入口）。
+///
+/// 只读消费：`TaskConsumeView` 每次现算阻塞原因（M4 约束，不写任何
+/// `task_event`），与 Pi `blocked(record)` 无状态纯函数一致。
+fn render_task_graph_panel(f: &mut Frame, area: Rect, app: &App) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" 任务图 ");
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let Some(consume) = app.task_consume.as_ref() else {
+        let placeholder = Paragraph::new("任务图未装配\n\n（会话保存未启用或装配失败）")
+            .style(Style::default().fg(Color::DarkGray));
+        f.render_widget(placeholder, inner);
+        return;
+    };
+
+    let text = consume.render(app.session_id.as_deref());
+    let paragraph = Paragraph::new(text).wrap(Wrap { trim: true });
+    f.render_widget(paragraph, inner);
 }
 
 /// 渲染标题栏

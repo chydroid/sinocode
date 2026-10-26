@@ -29,6 +29,7 @@ use ratatui::{
 };
 use sinocode_core::config::SinoCodeConfig;
 use sinocode_core::convert::tool_to_definition;
+use sinocode_core::task::{TaskConsumeView, TaskEventHost, TaskGraphSnapshot};
 use sinocode_models::provider::ModelProvider;
 use sinocode_models::types::{ChatMessage, ChatRequest, ToolCall, ToolDefinition};
 use sinocode_tools::executor::ToolExecutor;
@@ -187,6 +188,8 @@ pub enum SidePanel {
     Token,
     /// Diff 预览
     Diff,
+    /// 任务图（规划 M5「对外暴露」→ TUI 消费入口）
+    TaskGraph,
     /// 隐藏
     Hidden,
 }
@@ -320,6 +323,17 @@ pub struct App {
     plan_mode: bool,
     /// 右侧面板
     side_panel: SidePanel,
+
+    // ── 任务图消费端（规划 M5「对外暴露」→ TUI 接入）──
+    /// 会话 ID（任务图面板标题用；None = 未启用会话保存）
+    session_id: Option<String>,
+    /// 只读消费视图（等价 Pi `watchTaskGraph`）；None = 未装配
+    task_consume: Option<TaskConsumeView>,
+    /// 增量流订阅接收端（规划 §M3 验收第 3 条：成功推进推新快照）
+    task_rx: Option<tokio::sync::watch::Receiver<TaskGraphSnapshot>>,
+    /// 宿主句柄（按引用计数挂图；必须存活整个事件循环，卸载后订阅自动失效）
+    #[allow(dead_code)]
+    task_host: Option<std::sync::Arc<sinocode_core::task::TaskEventHost>>,
 
     // ── 滚动 ──
     /// 对话区滚动偏移
@@ -456,6 +470,10 @@ impl App {
             model_name,
             plan_mode,
             side_panel: SidePanel::Hidden,
+            session_id: None,
+            task_consume: None,
+            task_rx: None,
+            task_host: None,
             scroll_offset: 0,
             keymap: keymap::Keymap::default_map(),
             chat_cache: ChatCache {
@@ -794,7 +812,8 @@ impl App {
         } else if self.keymap.is(&key, TuiAction::CyclePanel) {
             self.side_panel = match self.side_panel {
                 SidePanel::Token => SidePanel::Diff,
-                SidePanel::Diff => SidePanel::Hidden,
+                SidePanel::Diff => SidePanel::TaskGraph,
+                SidePanel::TaskGraph => SidePanel::Hidden,
                 SidePanel::Hidden => SidePanel::Token,
             };
         } else if self.keymap.is(&key, TuiAction::TogglePlan) {
@@ -825,7 +844,8 @@ impl App {
         } else if self.keymap.is(&key, TuiAction::CyclePanel) {
             self.side_panel = match self.side_panel {
                 SidePanel::Token => SidePanel::Diff,
-                SidePanel::Diff => SidePanel::Hidden,
+                SidePanel::Diff => SidePanel::TaskGraph,
+                SidePanel::TaskGraph => SidePanel::Hidden,
                 SidePanel::Hidden => SidePanel::Token,
             };
         } else if self.keymap.is(&key, TuiAction::DeleteWord) {
@@ -1788,6 +1808,61 @@ pub async fn run_tui(
         tracing::warn!("键位配置: {}", d);
     }
 
+    // 任务图消费端（规划 M5「对外暴露」→ TUI 接入）。
+    // 与 CLI 侧对齐：SessionStore + TaskEventHost + 订阅推送。
+    // TUI 的 run_agent_loop 走独立路径（不注入 TaskEventSink），
+    // 因此本侧只做消费入口与订阅接线；事件生产侧见 CLI ReplSession。
+    //
+    // `task_host` 必须存活整个事件循环（`TaskGraphWatch` 按引用计数挂图，
+    // 卸载后订阅自动失效），故存入 `app.task_host` 而非局部变量。
+    if let Ok(store) = sinocode_core::session_store::SessionStore::default_path() {
+        let session_id = sinocode_core::generate_session_id(None);
+        // 新会话：创建空会话文件，任务事件才有落盘目标
+        if let Ok(list) = store.list().await {
+            if !list.iter().any(|m| m.id == session_id) {
+                let now = chrono::Utc::now();
+                let data = sinocode_core::session_store::SessionData {
+                    id: session_id.clone(),
+                    title: None,
+                    created_at: now,
+                    updated_at: now,
+                    status: sinocode_core::session::SessionStatus::Completed,
+                    config: sinocode_core::session::SessionConfig::default(),
+                    messages: Vec::new(),
+                    snapshots: Vec::new(),
+                    snapshot_index: 0,
+                    events: None,
+                    parent_session_id: None,
+                    agent_loop_state: None,
+                    model: None,
+                    interrupt_reason: None,
+                    context_snapshot: None,
+                    iteration_count: 0,
+                    tool_call_decisions: std::collections::HashMap::new(),
+                    rewind_undo_snapshot: None,
+                    task_events: Vec::new(),
+                    project_root: None,
+                };
+                let _ = store.save_data(&data).await;
+            }
+        }
+        match TaskEventHost::open(std::sync::Arc::new(store), &session_id).await {
+            Ok(host) => {
+                let consume = host.consumption();
+                let rx = consume.subscribe();
+                app.session_id = Some(session_id);
+                app.task_consume = Some(consume);
+                app.task_rx = Some(rx);
+                app.task_host = Some(std::sync::Arc::new(host));
+            }
+            Err(e) => {
+                tracing::warn!("TUI 任务图装配失败: {e}");
+            }
+        }
+    } else {
+        tracing::warn!("TUI 无法初始化会话存储，跳过任务图");
+    }
+
     // 创建事件 channel
     let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
 
@@ -1813,6 +1888,24 @@ pub async fn run_tui(
         // 处理应用事件
         while let Ok(app_event) = rx.try_recv() {
             app.handle_app_event(app_event);
+        }
+
+        // 订阅式推送实时刷新（规划 §M3 验收第 3 条）
+        // `has_changed` 非阻塞：有变更才刷新，无变更走下一轮（50ms 轮询周期兜底）。
+        // 渲染面板每次 `render` 都现算（pull 模式），所以这里只需让下一帧知道
+        // 有新数据，`terminal.draw` 自动反映。
+        if let Some(ref mut task_rx) = app.task_rx.as_mut() {
+            match task_rx.has_changed() {
+                Ok(true) => {
+                    // 有新快照：consume 的底层图与 watch 共享，下一帧自然读到新图。
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    // 订阅已关闭（task_host 被 drop），停止轮询
+                    app.task_rx = None;
+                    continue;
+                }
+            }
         }
 
         // 本轮结束后提交排队的 follow-up 消息
