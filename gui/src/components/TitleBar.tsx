@@ -16,6 +16,7 @@ import {
   FiHelpCircle,
   FiInfo,
   FiGithub,
+  FiList,
 } from "react-icons/fi";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { subscribeUpdate, getDownloadState } from "../services/update";
@@ -34,6 +35,7 @@ interface TitleBarProps {
   onToggleMemoryPanel: () => void;
   onToggleGitPanel: () => void;
   onToggleAgentView: () => void;
+  onToggleTaskGraph: () => void;
   onToggleFocusMode: () => void;
   fileTreeCollapsed: boolean;
   chatPanelCollapsed: boolean;
@@ -44,6 +46,7 @@ interface TitleBarProps {
   memoryPanelActive: boolean;
   gitPanelActive: boolean;
   agentViewActive: boolean;
+  taskGraphActive: boolean;
   focusMode: boolean;
   projectRoot: string;
 }
@@ -59,6 +62,7 @@ export default function TitleBar({
   onToggleMemoryPanel,
   onToggleGitPanel,
   onToggleAgentView,
+  onToggleTaskGraph,
   onToggleFocusMode,
   fileTreeCollapsed,
   chatPanelCollapsed,
@@ -69,6 +73,7 @@ export default function TitleBar({
   memoryPanelActive,
   gitPanelActive,
   agentViewActive,
+  taskGraphActive,
   focusMode,
 }: TitleBarProps) {
   const [appVersion, setAppVersion] = useState("");
@@ -331,6 +336,19 @@ export default function TitleBar({
             aria-pressed={agentViewActive}
           >
             <FiCpu className="w-4 h-4" />
+          </button>
+          <button
+            onClick={onToggleTaskGraph}
+            className={`p-1.5 rounded transition-colors ${
+              taskGraphActive
+                ? "bg-surface-active text-text"
+                : "text-text-secondary hover:bg-surface-hover hover:text-text"
+            }`}
+            data-tooltip="任务图"
+            aria-label="切换任务图面板"
+            aria-pressed={taskGraphActive}
+          >
+            <FiList className="w-4 h-4" />
           </button>
           <button
             onClick={onToggleDiffViewer}

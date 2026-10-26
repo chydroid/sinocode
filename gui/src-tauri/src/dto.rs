@@ -28,6 +28,58 @@ pub struct ImageInput {
     pub data: String,
 }
 
+// =============================================================================
+// 任务图（M5 消费侧：GUI 前端 TaskGraphPanel）
+// =============================================================================
+
+/// 单任务前端行（扁平化 core 的 TaskRecord + 派生阻塞原因，避免 serde 标签漂移）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskGraphLineDto {
+    pub id: String,
+    pub kind: String,
+    /// 状态机标签：pending/running/waiting/sleeping/completing/terminal
+    pub state: String,
+    /// 阶段名（仅前四种状态有）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    /// waiting 时等待的依赖任务 ID
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_on: Vec<String>,
+    /// sleeping 的截止时间戳（毫秒）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sleeping_until_ms: Option<u64>,
+    pub background: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub abort_reason: Option<String>,
+    pub restarts: u32,
+    /// 终态结果（completed/failed/aborted）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome_message: Option<String>,
+    /// 派生阻塞原因（missing_task/task_too_old/migration_failed/restart_limit）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+}
+
+/// 会话任务图整体（摘要 + 任务行）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskGraphDto {
+    pub total: usize,
+    pub pending: usize,
+    pub running: usize,
+    pub waiting: usize,
+    pub sleeping: usize,
+    pub completing: usize,
+    pub terminal: usize,
+    pub blocked: usize,
+    pub last_seq: Option<u64>,
+    pub skipped: usize,
+    pub lines: Vec<TaskGraphLineDto>,
+}
+
 /// E4: 排队的待处理消息
 ///
 /// 当用户在 Agent 推理期间发送新消息时，消息会被入队，

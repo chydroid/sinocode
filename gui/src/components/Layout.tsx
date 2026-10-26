@@ -745,6 +745,12 @@ export default function Layout() {
         action: () => handleToggleRightPanel("agents"),
       },
       {
+        id: "task-graph",
+        label: "切换任务图面板",
+        group: t("cmd.palette.group.tool"),
+        action: () => handleOpenToolTab("__tool__taskGraph", "任务图", "TaskGraphPanel"),
+      },
+      {
         id: "open-settings",
         label: t("cmd.palette.open_settings"),
         shortcut: "Ctrl+,",
@@ -816,6 +822,7 @@ export default function Layout() {
         onToggleMemoryPanel={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("sinocode:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__memoryPanel", "记忆面板", "MemoryPanel"); }}
         onToggleGitPanel={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("sinocode:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__gitPanel", "Git", "GitPanel"); }}
         onToggleAgentView={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("sinocode:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__agentView", "子智能体", "AgentViewPanel"); }}
+        onToggleTaskGraph={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("sinocode:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__taskGraph", "任务图", "TaskGraphPanel"); }}
         onToggleDiffViewer={() => {
           if (focusMode) { setFocusMode(false); try { localStorage.setItem("sinocode:focusMode", "false"); } catch { /* ignore */ } }
           if (!dashboardVisible) setDiffViewerVisible(!diffViewerVisible);
@@ -830,6 +837,7 @@ export default function Layout() {
         memoryPanelActive={activeToolTab === "__tool__memoryPanel"}
         gitPanelActive={activeToolTab === "__tool__gitPanel"}
         agentViewActive={activeToolTab === "__tool__agentView"}
+        taskGraphActive={activeToolTab === "__tool__taskGraph"}
         diffViewerActive={diffViewerVisible}
         dashboardVisible={dashboardVisible}
         focusMode={focusMode}

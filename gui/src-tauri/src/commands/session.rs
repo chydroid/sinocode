@@ -604,6 +604,97 @@ pub(crate) async fn save_tool_call_decisions(
     Ok(())
 }
 
+/// 获取会话任务图（M5 消费侧：GUI 前端 TaskGraphPanel）。
+///
+/// 优先走长期持有的 `TaskEventHost`（增量 watch，反映运行中最新状态）；
+/// host 尚未创建（该会话本轮未发消息）时回退 `SessionStore` 全量回放
+///（历史会话 / 只读查看场景）。
+/// 阻塞原因由 `Scheduler` 现算（无状态纯函数，不写 task_event）。
+#[tauri::command]
+pub(crate) async fn get_task_graph(
+    state: tauri::State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<TaskGraphDto, String> {
+    let view: sinocode_core::task::TaskConsumeView = if let Some(host) = state
+        .task_event_hosts
+        .read()
+        .await
+        .get(&session_id)
+        .cloned()
+    {
+        host.consumption()
+    } else {
+        // 回退路径：从会话持久化数据全量回放（与 host.open 同判据）
+        let data = state
+            .session_store
+            .load(&session_id)
+            .await
+            .map_err(|e| format!("加载会话失败: {e}"))?;
+        let outcome = data.task_graph();
+        let watch = sinocode_core::task::TaskGraphWatch::observe(outcome);
+        sinocode_core::task::TaskConsumeView::from_watch(watch)
+    };
+
+    let summary = view.summary();
+    let lines = view.lines();
+    let snap = view.watch().snapshot();
+
+    let mut dto_lines = Vec::with_capacity(lines.len());
+    for line in &lines {
+        let r = &line.record;
+        let waiting_on = match &r.state {
+            sinocode_core::task::TaskState::Waiting { on, .. } => {
+                on.iter().map(|t| t.to_string()).collect()
+            }
+            _ => Vec::new(),
+        };
+        let sleeping_until_ms = match &r.state {
+            sinocode_core::task::TaskState::Sleeping { until_ms, .. } => Some(*until_ms),
+            _ => None,
+        };
+        let (outcome_status, outcome_message) = r.state.outcome().map_or((None, None), |o| {
+            (
+                Some(format!("{:?}", o.status).to_lowercase()),
+                o.message.clone(),
+            )
+        });
+        let blocked = line.blocked.map(|b| match b {
+            sinocode_core::task::BlockedReason::MissingTask => "missing_task".to_string(),
+            sinocode_core::task::BlockedReason::TaskTooOld => "task_too_old".to_string(),
+            sinocode_core::task::BlockedReason::MigrationFailed => "migration_failed".to_string(),
+            sinocode_core::task::BlockedReason::RestartLimit => "restart_limit".to_string(),
+        });
+        dto_lines.push(TaskGraphLineDto {
+            id: r.id.to_string(),
+            kind: r.kind.clone(),
+            state: r.state.label().to_string(),
+            phase: r.state.phase().map(String::from),
+            waiting_on,
+            sleeping_until_ms,
+            background: r.background,
+            abort_reason: r.abort_reason.clone(),
+            restarts: r.restarts,
+            outcome_status,
+            outcome_message,
+            blocked,
+        });
+    }
+
+    Ok(TaskGraphDto {
+        total: summary.total,
+        pending: summary.pending,
+        running: summary.running,
+        waiting: summary.waiting,
+        sleeping: summary.sleeping,
+        completing: summary.completing,
+        terminal: summary.terminal,
+        blocked: summary.blocked,
+        last_seq: snap.last_seq,
+        skipped: snap.skipped,
+        lines: dto_lines,
+    })
+}
+
 /// 创建新会话
 #[tauri::command]
 pub(crate) async fn new_session(state: tauri::State<'_, Arc<AppState>>) -> Result<String, String> {

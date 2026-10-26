@@ -143,6 +143,13 @@ pub struct AppState {
     pub on_demand_session: plugin_catalog::OnDemandSession,
     /// 最近一次调和得到的按需 MCP 表（包名 → 服务器）
     pub on_demand_table: Arc<RwLock<plugin_catalog::OnDemandTable>>,
+    /// M5: 任务事件宿主（按 session_id 索引，防止 TaskEventHost 被 drop 后 watch 卸载）
+    ///
+    /// `TaskEventHost` 是引用计数的 watch 挂载源：只要它被 drop，
+    /// `TaskGraphWatch` 的观察者计数归零 → 视图卸载 → 订阅失效。
+    /// 因此必须由 AppState 长期持有，不能在 send_message 的局部作用域内创建后即丢弃。
+    pub task_event_hosts:
+        Arc<RwLock<std::collections::HashMap<String, Arc<sinocode_core::task::TaskEventHost>>>>,
 }
 
 // =============================================================================
@@ -487,6 +494,7 @@ impl AppState {
             on_demand_session: Arc::new(RwLock::new(None)),
             on_demand_table: Arc::new(RwLock::new(HashMap::new())),
             dashboard_session_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            task_event_hosts: Arc::new(RwLock::new(HashMap::new())),
         };
 
         // 启动时重建路由器，注册所有已配置的提供商（支持全量提供商类型）

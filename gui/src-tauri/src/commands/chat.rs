@@ -347,6 +347,57 @@ pub(crate) async fn send_message(
     // 与 handle_manual_compact 全部静默 return —— 运行中插话与 /compact 从未被注入。
     agent.set_session_id(session_id.clone());
 
+    // M5: 注入任务事件宿主（TaskGraphWatch 驱动 + AgentLoop 触发点）。
+    // TaskEventHost 是引用计数的 watch 挂载源，必须长期持有于 AppState
+    // （state.task_event_hosts，按 session_id 索引），不能在局部作用域内
+    // 创建后即丢弃（drop 后 watch 卸载、订阅失效）。
+    // 本会话首次发送消息时 open 一次（回放既有任务事件流），后续消息复用
+    // 同一 host（seq/任务 ID 计数器跨多次 run 单调续接）。
+    // 取或创建本会话的 host（open 涉及 await，不能持锁跨越；先检查、再在锁外 open）。
+    // 初始化失败时静默跳过 sink 注入（触发点静默跳过，行为与未启用任务图一致）。
+    {
+        let existing = state
+            .task_event_hosts
+            .read()
+            .await
+            .get(&session_id)
+            .cloned();
+        let host = match existing {
+            Some(arc) => Some(arc),
+            None => match sinocode_core::task::TaskEventHost::open(
+                state.session_store.clone(),
+                &session_id,
+            )
+            .await
+            {
+                Ok(h) => {
+                    let arc = Arc::new(h);
+                    state
+                        .task_event_hosts
+                        .write()
+                        .await
+                        .insert(session_id.clone(), arc.clone());
+                    tracing::info!("任务事件宿主已安装（session {}）", session_id);
+                    Some(arc)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "任务事件宿主初始化失败（session {}），本轮跳过任务图推进: {}",
+                        session_id,
+                        e
+                    );
+                    None
+                }
+            },
+        };
+        if let Some(host) = host {
+            // sink trait 由 TaskEventHost 实现；Arc<TaskEventHost> → Arc<dyn TaskEventSink>
+            // 经带类型标注的 let 完成 unsized coercion，引用计数随 agent 持有。
+            let sink: Arc<dyn sinocode_core::task::TaskEventSink> = host;
+            agent.install_task_event_sink(sink);
+        }
+    }
+
     // 多模态：将本次发送的图片传入 agent，使图片进入 LLM 上下文。
     // 此前图片仅被组装进 state.current_messages，但 agent 以 effective_message(纯文本)
     // 驱动 run()，图片从未进入 agent 上下文导致模型收不到图。

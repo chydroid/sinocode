@@ -475,50 +475,53 @@ mod tests {
         let _ = JoinPolicy::FailFast;
         let _ = TaskOutcome::completed();
     }
-    
+
     // ---------------------------------------------------------------
     // 增量流订阅（规划 §M3 验收第 3 条：`watch() -> 增量流`）
     // ---------------------------------------------------------------
-    
+
     #[tokio::test]
     async fn subscribe_receives_snapshot_on_advance() {
-    let watch = TaskGraphWatch::from_events(std::iter::empty());
-    let mut rx = watch.subscribe();
-    
-    // 初始值 = 当前快照（空图）
-    let snap = rx.borrow_and_update();
-    assert!(snap.graph.is_empty());
-    assert_eq!(snap.version, 0);
-    drop(snap);
-    assert!(rx.has_changed().is_ok_and(|c| !c), "未推进前无变更");
+        let watch = TaskGraphWatch::from_events(std::iter::empty());
+        let mut rx = watch.subscribe();
 
-    watch.advance(&created(0, record("a", None, "chat-a")));
-    assert!(rx.has_changed().is_ok_and(|c| c), "成功 advance 应推送新快照");
-    let snap = rx.borrow_and_update();
-    assert_eq!(snap.graph.len(), 1);
-    assert_eq!(snap.version, 1);
-    assert_eq!(snap.last_seq, Some(0));
-    drop(snap);
-    assert!(rx.has_changed().is_ok_and(|c| !c), "读过后标记消费");
+        // 初始值 = 当前快照（空图）
+        let snap = rx.borrow_and_update();
+        assert!(snap.graph.is_empty());
+        assert_eq!(snap.version, 0);
+        drop(snap);
+        assert!(rx.has_changed().is_ok_and(|c| !c), "未推进前无变更");
 
-    watch.advance(&running(1, "a"));
-    assert!(rx.has_changed().is_ok_and(|c| c));
-    assert_eq!(rx.borrow_and_update().graph.len(), 1);
+        watch.advance(&created(0, record("a", None, "chat-a")));
+        assert!(
+            rx.has_changed().is_ok_and(|c| c),
+            "成功 advance 应推送新快照"
+        );
+        let snap = rx.borrow_and_update();
+        assert_eq!(snap.graph.len(), 1);
+        assert_eq!(snap.version, 1);
+        assert_eq!(snap.last_seq, Some(0));
+        drop(snap);
+        assert!(rx.has_changed().is_ok_and(|c| !c), "读过后标记消费");
+
+        watch.advance(&running(1, "a"));
+        assert!(rx.has_changed().is_ok_and(|c| c));
+        assert_eq!(rx.borrow_and_update().graph.len(), 1);
     }
-    
+
     #[tokio::test]
     async fn subscribe_initial_value_is_current_snapshot() {
-    let lines = vec![
-    created(0, record("a", None, "chat-a")),
-    created(1, record("b", Some("a"), "chat-b")),
-    ];
-    let watch = TaskGraphWatch::from_events(lines.iter());
-    let mut rx = watch.subscribe();
-    let snap = rx.borrow_and_update();
-    assert_eq!(snap.graph.len(), 2, "订阅时刻的快照应包含已构建的事件");
-    assert_eq!(snap.last_seq, Some(1));
+        let lines = vec![
+            created(0, record("a", None, "chat-a")),
+            created(1, record("b", Some("a"), "chat-b")),
+        ];
+        let watch = TaskGraphWatch::from_events(lines.iter());
+        let mut rx = watch.subscribe();
+        let snap = rx.borrow_and_update();
+        assert_eq!(snap.graph.len(), 2, "订阅时刻的快照应包含已构建的事件");
+        assert_eq!(snap.last_seq, Some(1));
     }
-    
+
     #[tokio::test]
     async fn subscribe_stops_after_view_unloads() {
         let mut rx = {
@@ -528,7 +531,10 @@ mod tests {
             // watch drop → 视图卸载，sender 被丢弃
         };
         // 所有 sender 已 drop：`changed()` 立即返回 `Err(Closed)`，消费者据此退出循环
-        assert!(rx.changed().await.is_err(), "sender 全部 drop 后 changed() 应报 Closed");
+        assert!(
+            rx.changed().await.is_err(),
+            "sender 全部 drop 后 changed() 应报 Closed"
+        );
         let _ = rx.borrow_and_update();
     }
 }

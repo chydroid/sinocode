@@ -19,8 +19,9 @@
 - **M5 主循环接线 + 宿主落盘（A1+A2）**：`run_loop.rs` 三处事件边界（run 入口 `Created`、正常收尾 `Completed`、错误分支 `Failed`）经 `TaskEventSink` 触发；宿主 `TaskEventHost` 原子分配 seq 并追加落盘（`SessionData.task_events`，老会话零迁移），CLI 侧 `attach_task_event_sink` 装配（`--no-save` 跳过、引擎重建仅重挂、失败仅告警不阻塞主流程）。
 - 持久化闭环（M1 后续）：`SessionData.task_events` 事件流落盘 + 15 处结构体初始化补齐 + 2 个集成测试（回放等价、老会话无字段不报错）。
 - **消费侧入口（本轮）**：`task/consume.rs` 新增 `TaskConsumeView`（`summary` 状态分布 / `lines` 每任务派生阻塞原因 / `render` 文本渲染），只读、无状态派生，阻塞原因由 M4 `Scheduler` 现算、不写任何 `task_event`；`TaskEventHost::consumption()` 暴露入口；CLI 新增 `/task-graph` 斜杠命令（含 `/help` 列表与详情、Tab 补全），未装配（`--no-save`）时降级提示；5 个单测（空图、状态分布、`MissingTask` 派生、`RestartLimit` 派生、渲染确定性）。
-- 验证：core 库 2213 / CLI 129 测试全绿；fmt 检查通过；CLI 产物启动冒烟通过（`--version` EXIT=0）。
-- 口径说明：任务事件已随会话落盘、重启可回放，且可经 `/task-graph` 只读查询；**订阅式推送（增量流 / 阻塞变化回调，等价 Pi `subscribeBlocked`）未实现**，且任务图粒度为主任务级（无 per-conversation 子任务），故不宣称「完整任务图调度可用」。
+- **订阅式增量流（本轮）**：`TaskGraphWatch` 挂 `tokio::sync::watch` 通道，`advance`/`try_advance` 成功即推新快照（初始值=当前快照，视图卸载后 receiver 报 `Closed`）；`TaskConsumeView::subscribe()` 转发同一通道；CLI/TUI/GUI 可据此做实时刷新。TUI 新增任务图面板（订阅驱动）；GUI 新增 `TaskGraphPanel`（`get_task_graph` command + 事件驱动刷新 + 10s 轮询兜底，经 TitleBar/命令面板/Editor tool-tab 三个入口挂载）。
+- 验证：core 库 2213 / CLI 129 测试全绿；GUI `tsc --noEmit` 零错误 + vitest 374 通过；fmt 检查通过；CLI 产物启动冒烟通过（`--version` EXIT=0）。
+- 口径说明：任务事件已随会话落盘、重启可回放，可经 `/task-graph`、TUI 面板、GUI `TaskGraphPanel` 只读查询；**订阅式推送（增量流）已落地**，但**阻塞变化回调（等价 Pi `subscribeBlocked`）未做**——阻塞原因仍由 `Scheduler` 无状态纯函数现算、消费者每次 pull；且任务图粒度为主任务级（无 per-conversation 子任务），故不宣称「完整任务图调度可用」。
 
 ### 改进：收敛 §7 工具输出截断语义，避免把“保留入口”误读为废弃代码
 

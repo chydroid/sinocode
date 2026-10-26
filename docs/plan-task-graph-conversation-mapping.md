@@ -1,8 +1,8 @@
 # Task Graph 会话—任务映射：专项规划
 
-> 状态：**已实施（M0–M5 完成；M5 主循环接线 + 宿主落盘已做，对外订阅接口未暴露；对外不宣称可用）**
+> 状态：**已实施（M0–M5 完成；M5 主循环接线 + 宿主落盘 + 订阅增量流 + CLI/TUI/GUI 消费入口已做；阻塞变化回调（等价 Pi `subscribeBlocked`）未做；对外不宣称「完整任务图调度可用」**）
 > 立项日期：2026-10-25
-> 最近更新：2026-10-25（M3 图投影/watch、M4 调度与阻塞原因、M5 重启恢复 + 主循环接线/宿主落盘）
+> 最近更新：2026-10-26（M3 图投影/watch、M4 调度与阻塞原因、M5 重启恢复 + 主循环接线/宿主落盘 + 订阅增量流 + CLI `/task-graph` / TUI 面板 / GUI `TaskGraphPanel` 消费入口）
 > 对应差距项：`docs/pi-gap-analysis-2026-10.md` §9-7（P4，此前标记「立项挂起」）
 > Pi 参考实现：`D:\develop\pi\packages\durable\src\harness\task-graph.ts`、`scheduler.ts`、`../types.ts`
 

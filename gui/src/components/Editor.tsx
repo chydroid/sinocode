@@ -25,6 +25,7 @@ import PluginManager from "./PluginManager";
 import MemoryPanel from "./MemoryPanel";
 import GitPanel from "./GitPanel";
 import AgentViewPanel from "./AgentViewPanel";
+import TaskGraphPanel from "./TaskGraphPanel";
 const ToolBrowser = lazy(() => import("./ToolBrowser"));
 const Settings = lazy(() => import("./Settings"));
 const SessionHistory = lazy(() => import("./SessionHistory"));
@@ -1936,6 +1937,9 @@ export default function EditorPanel() {
                 )}
                 {currentTab.toolComponent === "AgentViewPanel" && (
                   <AgentViewPanel onClose={() => requestCloseTabs([currentTab.path])} />
+                )}
+                {currentTab.toolComponent === "TaskGraphPanel" && (
+                  <TaskGraphPanel onClose={() => requestCloseTabs([currentTab.path])} />
                 )}
                 {currentTab.toolComponent === "ToolBrowser" && (
                   <ToolBrowser onClose={() => requestCloseTabs([currentTab.path])} />
