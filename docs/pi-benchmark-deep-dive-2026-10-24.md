@@ -1206,13 +1206,23 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 - TUI 键位配置化（**已完成，待发布**，见 §9.17：普通/编辑两模式共用声明式键位表 + 用户级/项目级 JSON 覆盖 + 冲突检测 + `sinocode hotkeys`；提示条联动已由 §9.17 尾注收口；TUI 内 `/hotkeys`、平台默认表未做）
 - TUI 编辑态 ↑↓ 移行（**已完成，待发布**，见 §9.22：`tui_edit::move_line` 按逻辑行移动、显示宽度对齐列，首/末行回退滚动保住旧能力，`move_line_up`/`move_line_down` 进键位表、编辑态滚动归 PgUp/PgDn，提示条新增 `↑↓:移行` 段；按折行物理行移行与「记忆列」粘性留待 EditorHost 组件层 §9.2 #5）
 
-### P2 补漏（2026-10-26 复查新增，本批未开工）
+### P2 补漏（2026-10-26 复查新增 → 本批已收口）
 
-- OAuth 刷新接进请求路径：`ensure_valid`（`sinocode-models/src/auth.rs:473`，含 `StoreLock` 双检 + 刷新 + 轮转落盘）目前**只有测试调用**，文心 provider（`provider/wenxin.rs:19,69`）走裸 `load`/`save`
-- `context_snapshot` 的 CLI/TUI 读写：现仅 GUI 恢复（`gui/src-tauri/src/commands/chat.rs:643`），CLI/REPL/TUI 一律 `None` 且从不写
-- GUI 审批对齐执行器：读 `permissions.json`（`state.rs:310` 现为 `Default::default()`）、按 `grant_can_unblock`/`path_grant_target` 门控按钮（`chat/permission.tsx:100-158`）、放行路径改用 `PATH_ARG_KEYS` 而非前端猜 key
-- 任务图生产侧补齐：`StateChanged`/`Checkpoint`/`AbortRequested`/`Restarted` 无发射点，`plan_restart`（`task/restart.rs:65`）仅测试调用
-- 危险命令的单一口径：`check_permission` 仍对危险命令返回 `Some(reason)`（`impl_core.rs:452`）而执行器硬拒（`:1335`），§9.4 边界②当年写「值得单独立项」却从未进 §11
+- OAuth 令牌获取/刷新接进请求路径：**已修**——`ensure_valid_with`（`sinocode-models/src/auth.rs:527`）与 `ensure_valid`（`:485`）共用跨进程锁内双检骨架 `acquire_under_lock`（`:550`）；文心 `get_access_token` 改走管理器（`provider/wenxin.rs:19,73`），不再裸 `load`/`save`
+- `context_snapshot` 的 CLI/TUI 读写：**已修**——共享快照槽 + 引擎重建搬运（`repl/controls.rs:88-90`）、退出与 `/save`/`/export` 落盘（`interactive.rs:344`、`slash/session.rs:31,112`）、`--resume` 恢复（`main.rs:714-716`）；TUI 无 ContextManager 无压缩，其会话文件保持 `None` 属正确（不是缺口）
+- GUI 审批对齐执行器：**已修**——`permissions.json` 经共享加载器进执行器（`sinocode-tools/src/permission_io.rs:72`、`gui/src-tauri/src/state.rs:314`）、按钮按 `grant_can_unblock`/`path_grant_target` 门控（`gui/src/components/chat/permission.tsx:50,81,85`）、路径放行改用 `PATH_ARG_KEYS` 而非前端猜 key（`sinocode-tools/src/executor/approval.rs:256`）
+- 任务图生产侧补齐：**已修**——阶段推进发 `StateChanged`（`agent/tool_execution.rs:225`）、run 入口发 `Checkpoint`（`agent/run_loop.rs:315`）、用户取消发 `AbortRequested`（`agent/run_loop.rs:335`）、会话重开发 `Restarted`（`task/sink.rs:137`）；`plan_restart`（`task/restart.rs:65`）接进 `TaskEventHost::open`（`task/sink.rs:95`），不再只测试可达
+- 危险命令的单一口径：**已修**——`dangerous_command_reason`（`sinocode-tools/src/executor/search_shell.rs:504`）为唯一判定入口，预检（`impl_core.rs:452`）与执行层（`impl_core.rs:1334`、`run_command.rs:21`、`impl_background.rs:29`、`impl_mcp_undo.rs:474`）同源同一句理由
+
+### P2 补漏收口实施状态（2026-10-26 批次）
+
+| 项 | 改动点 | 验收 | 提交 |
+|---|---|---|---|
+| OAuth 令牌获取进生产请求路径 | `sinocode-models/src/auth.rs`（`acquire_under_lock` 双检骨架）、`provider/wenxin.rs`（管理器接管） | 多进程冷启动只换一份令牌；缺凭据仍映射 `MissingApiKey` | `9e8ac160` |
+| `context_snapshot` 接进 CLI 会话读写 | `sinocode-cli/src/repl/controls.rs`、`main.rs`、`interactive.rs`、`slash/session.rs` | `--resume` 后压缩摘要 / 分层摘要树 / 压缩次数可恢复 | `a7103240` |
+| GUI 审批对齐执行器 | `sinocode-tools/src/permission_io.rs`（共享加载器）、`gui/src-tauri/src/state.rs`、`events.rs`、`gui/src/components/chat/permission.tsx` | 执行器判「授权解不开」时按钮禁用；路径放行走 `PATH_ARG_KEYS` | `df9d9428` |
+| 任务图生产侧补齐事件 + `plan_restart` 接线 | `crates/sinocode-core/src/agent/tool_execution.rs`、`run_loop.rs`、`task/sink.rs` | 任务面板显示真实阶段；重开会话记一次重启；命中 `abandon_on_restart` 的任务落终态 | `c098a7d6`、`e6cb4c50` |
+| 危险命令判定收敛为单一口径 | `sinocode-tools/src/executor/search_shell.rs`（唯一入口）+ 5 处调用点 | 预检理由与执行拦截理由逐字相同（回归测试钉住） | `2965a716` |
 
 ### P3：季度级
 
@@ -1232,11 +1242,11 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 - **P2 非 TUI 九项逐条有生产调用点**（§5.2 批量 `edit_file` + NFKC、§5.3 `lock_key` realpath 归一、§5.4 输出落盘分页 + Windows 死锁修复、§4.6 `safe_compaction_cutoff` 只剩一份、§7.3 解析层含 `plugin list` 冲突段、§7.4 可复现安装 + GUI 回滚、§7.7 `updatedInput` 端到端 + 死引擎已删、§10.7 采样链删除无悬挂调用、§7.5 缺的那四分之一是 `<available_skills>` 注入且正文已写明刻意未做）。唯一要补的口径：`generate_unified_patch` 的结果只进 `ToolExecutionResult.metadata`，全仓库无人读回——正文用词是「供 UI/审计/回滚消费」，现状是**只写不读**。
 - **TUI §9 全线在真事件循环里**：审批三问门控（`tui.rs:1687-1700`）+ 挂起点在 `execute` 之前、follow-up 队列（`:601`/`:697`/`:708`）、编辑器四批（分发 `:954-1035`、`tui_edit.rs`、bracketed paste `:1981`+`:2134`、发送展开 `:593`）、卡片与 diff（`:1363`/`:1386`/`:1406`）、键位配置化（`keymap.rs` 24 动作 + `sinocode hotkeys`）、增量渲染（唯一 draw 点 `:2123` 前面必有 `sync_chat_cache`，`debug_assert` 护栏在 `render.rs:184-191`）；`tui::` 95 + `tui_edit::` 13 全绿。
 
-**四处口径超出**：见上方「P2 补漏」五条——OAuth 刷新零生产调用、`context_snapshot` 只接 GUI、GUI 审批未读 `permissions.json` 也未做按键门控、任务图只发首尾两拍且 `plan_restart` 未接线、危险命令双口径。逐条证据都在补漏清单里。
+**五处口径超出（本批已收口）**：复查当时实测确认的五条——OAuth 刷新零生产调用、`context_snapshot` 只接 GUI、GUI 审批未读 `permissions.json` 也未做按键门控、任务图只发首尾两拍且 `plan_restart` 未接线、危险命令双口径——已在本批逐条修完（改动点、验收与提交见「P2 补漏收口实施状态」），复测仍是同一条尺子：生产路径有没有调用点。
 
 **另两处正文滞后（方向相反：代码已做、正文没跟）**：§9.2 #5 曾写「自管行类型（零拷贝渲染）未做」，实际 §9.16 已落地（本轮已就地改掉）；§11 P3 仍列「模型协议 compat 配置化」，实际已随 v1.0.505 的 §8.7 落地。
 
-**判定**：「对标规划已全部落地」**不成立**。成立的是 P0 全部、P1 六项、P2 非 TUI 与 TUI §9 全部；不成立的是上述「写了没接线 / 只接一半」，外加一批报告自己声明刻意后置的项（`@`/slash 模糊补全、Ctrl+G 外部编辑器、TUI 内 `/hotkeys` 与平台默认表、steer 注入运行中循环、REPL 非阻塞输入、EditorHost/StatusBar 组件层、会话 v2 阶段 B/C、白名单撤销 UI、specifier 级细授权、真机按键/绘制投递回归）。这四处**不是本版引入的回归**，故 v1.0.506 按现状发布，修复排下一批。
+**判定**：「对标规划已全部落地」**现在成立**。P0 全部、P1 六项、P2 非 TUI 与 TUI §9 全部，加上本批复查挖出的五处「写了没接线 / 只接一半」，均已落到生产路径。剩下未做的是报告自己声明刻意后置的项（`@`/slash 模糊补全、Ctrl+G 外部编辑器、TUI 内 `/hotkeys` 与平台默认表、steer 注入运行中循环、REPL 非阻塞输入、EditorHost/StatusBar 组件层、会话 v2 阶段 B/C、白名单撤销 UI、specifier 级细授权、真机按键/绘制投递回归）——这些是明确后置，不是缺口。
 
 ---
 
@@ -1280,6 +1290,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 | Pi leaf/branch | `session-manager.ts:1191-1196,1579-1625` |
 | Pi compaction 条目 | `session-manager.ts:91-104,1261-1285` |
 | Pi 上下文重建 | `session-manager.ts:476-560,1485` |
+| CLI `context_snapshot` 恒为 `None` | **已修**（§11 P2 补漏收口）：共享槽 + 引擎重建搬运（`crates/sinocode-cli/src/repl/controls.rs:88-90`）、退出与 `/save`/`/export` 落盘（`interactive.rs:344`、`slash/session.rs:31,112`）、`--resume` 恢复（`main.rs:714-716`）；core 侧 API `agent/construct.rs:541,549`、`agent/memory_accessors.rs:493,710`；回归测试 `agent/tests/part2.rs:4976` |
 
 ### 13.3 压缩
 
@@ -1343,6 +1354,8 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 | settings.json hooks 双执行 | **已修复**（§7.3 尾注收口）：`Hook::identity_key`（`hooks/mod.rs:229`）+ `register` 查重（`:659`）；同名扩展死数据**已修复**：`extensions.rs:348` 过 `resolve_sourced`；冲突报告**已可见**：`runtime.rs:269` + `plugin list`（`commands.rs:601`） |
 | 进程内扩展执行模型缺失 | **已落地**（§7.8 M1–M3）：Rust trait（一等）+ WASM Component/feature（第三方沙箱，epoch 限时 + trap fail-closed + WasiCtx 空配置），typed hook 20 事件对齐、`ToolRegistry` handler 槽；plugin.json extension 段 + 信任门/feature 门装配（`wasm_manifest.rs` + `runtime.rs:164`）；Pi 细节对照修正两点（tool 路径 fail-closed、executeTool 走管线列 M2+） |
 | 自动化控制面缺失 | **已落地 M1**（§7.9）：`--mode rpc` JSONL（持久会话 + id 关联 + 事件流，prompt/abort/get_state/get_messages）；headless 重构出 `AgentCore`/`run_turn` 共享同一份循环（不养第二份）；steer/队列/切模型 M2+ |
+| GUI 审批未读 `permissions.json` | **已修**（§11 P2 补漏收口）：共享加载器 `sinocode-tools/src/permission_io.rs:72` → `gui/src-tauri/src/state.rs:314`；按钮门控按执行器判定 `grant_can_unblock`/`path_grant_target`（`gui/src/components/chat/permission.tsx:50,81,85`），路径放行走 `PATH_ARG_KEYS`（`sinocode-tools/src/executor/approval.rs:256`） |
+| 危险命令预检与执行两套口径 | **已修**（§11 P2 补漏收口）：唯一入口 `dangerous_command_reason`（`sinocode-tools/src/executor/search_shell.rs:504`），预检（`impl_core.rs:452`）与执行层（`impl_core.rs:1334`、`run_command.rs:21`、`impl_background.rs:29`、`impl_mcp_undo.rs:474`）同源；回归测试 `executor/tests/part1.rs:2686` 钉住「预检理由 == 拦截理由」 |
 
 ### 13.6 模型
 
@@ -1350,7 +1363,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 |---|---|
 | ProviderConfig 无 per-model 元数据 | **已补** `crates/sinocode-models/src/model_catalog.rs`（v1.0.505） |
 | 上下文窗口硬编码 | **已改** `router.rs` 查 `model_catalog`（v1.0.505） |
-| OAuth 无刷新/锁 | **已补** `AuthTokenStore` 跨进程锁 + `OAuthTokenManager::ensure_valid` 双检刷新（v1.0.505） |
+| OAuth 无刷新/锁 | **已补** `AuthTokenStore` 跨进程锁 + `OAuthTokenManager::ensure_valid` 双检刷新（v1.0.505）；**已接线**（§11 P2 补漏收口）：`ensure_valid_with`（`auth.rs:527`）与 `ensure_valid`（`:485`）共用 `acquire_under_lock`（`:550`），文心 `get_access_token` 走管理器（`provider/wenxin.rs:19,73`） |
 | OpenAI 不发 reasoning_effort | **已接线** `openai.rs` 按门禁写入请求体（v1.0.505） |
 | 签名回放缺失 | **已补** `ChatMessage.thinking_signature` + Anthropic `convert_messages` 回放（v1.0.505） |
 | structured_output 无调用 | `structured_output` 仅 lib 导出；`reasoning_effort` 已由 `effective_reasoning_effort()` 接入请求构造 |
@@ -1385,6 +1398,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 | evals 失败即中止 | **已隔离**：单例错误/panic 转 `harness_error` 后继续（`runner.rs`，v1.0.505） |
 | 发布脚本 add -A / 删历史 | **已修正**：精确路径暂存 + 默认保留历史（v1.0.505） |
 | 体积棘轮 | `scripts/check-file-sizes.ps1:36` |
+| 任务图只发首尾两拍、`plan_restart` 未接线 | **已修**（§11 P2 补漏收口）：阶段推进发 `StateChanged`（`crates/sinocode-core/src/agent/tool_execution.rs:225`，阶段名映射 `:241`）、run 入口发 `Checkpoint`（`agent/run_loop.rs:315`）、用户取消发 `AbortRequested`（`agent/run_loop.rs:335`）、会话重开发 `Restarted`（`task/sink.rs:137`）；`plan_restart`（`task/restart.rs:65`）接进 `TaskEventHost::open`（`task/sink.rs:95`），重启恢复推导结果落盘（`task/sink.rs:110`） |
 
 ---
 
