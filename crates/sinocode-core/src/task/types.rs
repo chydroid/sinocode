@@ -219,6 +219,55 @@ pub fn new_agent_run_record(task_id: &str) -> Option<TaskRecord> {
     })
 }
 
+/// 便捷构造：子任务（`run_subagents_parallel` 派发的单个子代理）的 `Created` 记录。
+///
+/// 层级语义（规划 §4.2）：
+/// - `ownership = Task { parent }` —— 由父任务创建，回放时自动进 `children` 索引，
+///   因此「父任务收尾前先等子任务排空」的 `Completing → Terminal` 逻辑自然生效；
+/// - `conversation_id = "sub-<task_id>"` 且独占该对话（`conversations` 只有它一个）：
+///   这就是 **per-conversation 粒度** —— 每个子任务拥有自己的命名对话，父任务
+///   与兄弟任务互不重叠，`by_conversation` 索引可直接回答「这个子任务聊了什么」；
+/// - 依赖非空 → 初始 `Waiting { on: depends_on, AllSettled }`：调度器会把它判为
+///   「等依赖」，且 `evaluate` 能派生出 `MissingTask` 阻塞原因（依赖不在图里时）。
+///   依赖为空 → 初始 `Running { phase: "dispatched" }`（派出即执行）。
+///
+/// `depends_on` 传的是**同批其它子任务的 ID**（派发侧按序号解析后映射成 ID）。
+pub fn new_subagent_task_record(
+    task_id: &str,
+    parent: &str,
+    description: &str,
+    depends_on: &[String],
+) -> Option<TaskRecord> {
+    let id = super::ids::TaskId::new(task_id)?;
+    let parent = super::ids::TaskId::new(parent)?;
+    let conversation = ConversationId::new(format!("sub-{task_id}"))?;
+    let mut on = Vec::with_capacity(depends_on.len());
+    for dep in depends_on {
+        on.push(super::ids::TaskId::new(dep.clone())?);
+    }
+    let state = if on.is_empty() {
+        super::state::TaskState::Running {
+            phase: "dispatched".to_string(),
+        }
+    } else {
+        waiting_state("deps", on, JoinPolicy::AllSettled)
+    };
+    Some(TaskRecord {
+        id,
+        kind: "subagent".to_string(),
+        ownership: TaskOwnership::Task { parent },
+        conversation_id: conversation.clone(),
+        conversations: vec![conversation],
+        background: true,
+        abandon_on_restart: true,
+        abort_requested: false,
+        abort_reason: None,
+        restarts: 0,
+        checkpoint: serde_json::json!({ "goal": truncate_task_goal(description) }),
+        state,
+    })
+}
+
 /// 把本次 run 的用户目标截断为适合写入 `Checkpoint` 的短文本。
 ///
 /// 为什么需要截断：checkpoint 每次变更都是一次 JSONL 行追加 + fsync，

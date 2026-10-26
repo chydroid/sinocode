@@ -18,6 +18,8 @@
 // 落盘失败只记日志并消耗该 seq（不回填）：回放/推进判据对 gap 安全
 // （`replay` 与 `advance` 均只跳过「小于期望 seq」的行，gap 被接受）。
 
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::ids::TaskId;
@@ -46,19 +48,138 @@ pub trait TaskEventSink: Send + Sync {
 /// 任务 ID 形如 `task-<n>`，起点由 open 时已回放图中的既有任务推导，
 /// 重启后继续单调，不产生 ID 冲突。
 pub struct TaskEventHost {
+    /// 共享状态（后台写者持 `Arc`，见 `HostShared`）
+    shared: Arc<HostShared>,
+    /// 任务 ID 计数器（同步分配）
+    next_task_no: Mutex<u32>,
+}
+
+/// 宿主共享状态（`Arc` 供后台写者任务持有）。
+///
+/// # 为什么需要单写者队列
+/// `emit_event` 是同步契约，落盘必须异步。此前每个事件各自 `tokio::spawn` 一个
+/// 落盘任务：同一任务的连续事件、以及**并发子任务**的事件会竞争到达
+/// `append_task_event`，而该函数在写锁内校验「seq 必须大于已接受的最后一条」。
+/// 后到的低 seq 事件因此被拒（`skipped` 增长），图上丢失状态迁移——子任务树
+/// 并发派发后尤其明显。
+/// 现在改为：`emit_event` 只把事件按 seq 顺序压入队列，由**唯一**的后台写者
+/// 顺序落盘；队列空才退出（退出与入队之间用 `writer_active` 双向复查，无丢唤醒）。
+struct HostShared {
     store: Arc<crate::session_store::SessionStore>,
     session_id: String,
     watch: TaskGraphWatch,
     /// 期望的下一个 seq（同步分配；落盘失败也消耗，见模块头注释）
     next_seq: Mutex<u64>,
-    /// 任务 ID 计数器（同步分配）
-    next_task_no: Mutex<u32>,
+    /// 待落盘事件队列（按 seq 顺序，单写者消费）
+    pending: Mutex<VecDeque<TaskEventLine>>,
+    /// 后台写者是否在跑（保证队列只有一个消费者）
+    writer_active: AtomicBool,
+}
+
+impl HostShared {
+    /// 分配 seq 并把事件压入队列；返回入队的行（非法 ID / 锁中毒返回 `None`）。
+    fn enqueue(&self, task_id: &str, event: &TaskEvent) -> Option<TaskEventLine> {
+        let id = TaskId::new(task_id)?;
+        let seq = {
+            let mut guard = self.next_seq.lock().ok()?;
+            let seq = *guard;
+            *guard = seq.saturating_add(1);
+            seq
+        };
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let line = TaskEventLine::new(seq, ts, id, event.clone());
+        match self.pending.lock() {
+            Ok(mut queue) => queue.push_back(line.clone()),
+            Err(_) => return None,
+        }
+        Some(line)
+    }
+
+    /// 确保后台写者在跑（幂等；已激活则直接返回）。
+    fn ensure_writer(self: &Arc<Self>) {
+        if self.writer_active.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let shared = Arc::clone(self);
+        tokio::spawn(async move { shared.drain().await });
+    }
+
+    /// 单写者循环：按 seq 顺序落盘并推进视图；队列空则退出。
+    async fn drain(self: Arc<Self>) {
+        loop {
+            let next = match self.pending.lock() {
+                Ok(mut queue) => queue.pop_front(),
+                Err(_) => None,
+            };
+            let Some(line) = next else {
+                // 队列空：先退出激活态，再复查一次——`enqueue` 可能在两者之间
+                // 刚压入事件、看到 active=true 而不再唤醒写者。
+                self.writer_active.store(false, Ordering::SeqCst);
+                let has_more = self
+                    .pending
+                    .lock()
+                    .map(|queue| !queue.is_empty())
+                    .unwrap_or(false);
+                if !has_more {
+                    return;
+                }
+                if !self.writer_active.swap(true, Ordering::SeqCst) {
+                    continue;
+                }
+                return; // 已有别的写者接管
+            };
+            match self
+                .store
+                .append_task_event(&self.session_id, line.clone())
+                .await
+            {
+                Ok(_) => {
+                    // 与全量回放同一判据推进（M3 验收）
+                    let _ = self.watch.try_advance(&line).is_ok();
+                    self.settle_parents().await;
+                }
+                Err(e) => {
+                    tracing::warn!("任务事件落盘失败（本次推进跳过）: {e}");
+                }
+            }
+        }
+    }
+
+    /// 子任务全部终态后，把父任务由 `Completing` 收尾为 `Terminal`。
+    ///
+    /// 这是子任务树的**收尾闭环**：`Outcome` 事件在「名下有存活子任务」时只会
+    /// 进入 `Completing`（防止级联中止误杀），真正转 `Terminal` 还需一次显式
+    /// `StateChanged`。此前只有会话重开（`apply_restart_policy`）会做这件事，
+    /// 运行中的父任务会永远停在 `completing`——面板上看就是「已完成却一直不结束」。
+    async fn settle_parents(&self) {
+        let mut graph = self.watch.snapshot().graph;
+        let candidates: Vec<TaskId> = graph.tasks().map(|r| r.id.clone()).collect();
+        for id in candidates {
+            let Ok(Some(state)) = graph.settle_completing(&id) else {
+                continue;
+            };
+            let Some(line) = self.enqueue(
+                id.as_str(),
+                &TaskEvent::StateChanged {
+                    state,
+                    phase: None,
+                },
+            ) else {
+                continue;
+            };
+            // 本地投影同步推进：多级父任务链（父的父）也能在同一轮收尾
+            let _ = graph.apply_line(&line);
+        }
+    }
 }
 
 impl std::fmt::Debug for TaskEventHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TaskEventHost")
-            .field("session_id", &self.session_id)
+            .field("session_id", &self.shared.session_id)
             .finish_non_exhaustive()
     }
 }
@@ -85,11 +206,15 @@ impl TaskEventHost {
             }
         }
         let host = Self {
-            store,
-            session_id: session_id.to_string(),
-            next_seq: Mutex::new(replayed.expected_seq),
+            shared: Arc::new(HostShared {
+                store,
+                session_id: session_id.to_string(),
+                next_seq: Mutex::new(replayed.expected_seq),
+                pending: Mutex::new(VecDeque::new()),
+                writer_active: AtomicBool::new(false),
+                watch,
+            }),
             next_task_no: Mutex::new(max_no.saturating_add(1)),
-            watch,
         };
         // 会话重开 = 重启恢复的生产接线点（见 `apply_restart_policy`）。
         host.apply_restart_policy(&replayed).await;
@@ -157,7 +282,7 @@ impl TaskEventHost {
                 let _ = graph.apply_line(&line);
             }
         }
-        if let Ok(mut guard) = self.next_seq.lock() {
+        if let Ok(mut guard) = self.shared.next_seq.lock() {
             *guard = next_seq;
         }
     }
@@ -166,12 +291,13 @@ impl TaskEventHost {
     /// 返回是否落盘成功：失败时调用方的本地投影不得推进，否则会与磁盘分叉。
     async fn persist_restart_line(&self, line: TaskEventLine) -> bool {
         match self
+            .shared
             .store
-            .append_task_event(&self.session_id, line.clone())
+            .append_task_event(&self.shared.session_id, line.clone())
             .await
         {
             Ok(_) => {
-                let _ = self.watch.try_advance(&line).is_ok();
+                let _ = self.shared.watch.try_advance(&line).is_ok();
                 true
             }
             Err(e) => {
@@ -183,13 +309,13 @@ impl TaskEventHost {
 
     /// 当前 watch 句柄（宿主只读消费，等价 Pi `watchTaskGraph`）。
     pub fn watch(&self) -> &TaskGraphWatch {
-        &self.watch
+        &self.shared.watch
     }
 
     /// 消费端 façade（规划「M5 对外暴露」→ 消费入口）：
     /// 只读、无状态派生；阻塞原因由 `Scheduler` 现算，不写任何 `task_event`。
     pub fn consumption(&self) -> super::consume::TaskConsumeView {
-        super::consume::TaskConsumeView::from_watch(self.watch.clone())
+        super::consume::TaskConsumeView::from_watch(self.shared.watch.clone())
     }
 
     /// 会话关闭：宿主显式调用或随 `TaskEventHost` 析构，
@@ -206,42 +332,16 @@ impl TaskEventSink for TaskEventHost {
     }
 
     fn emit_event(&self, task_id: &str, event: &TaskEvent) -> bool {
-        let Some(id) = TaskId::new(task_id) else {
+        if TaskId::new(task_id).is_none() {
             tracing::warn!("任务事件被丢弃：非法任务 ID {task_id:?}");
             return false;
-        };
-        let seq = {
-            let mut guard = match self.next_seq.lock() {
-                Ok(g) => g,
-                Err(_) => return false,
-            };
-            let seq = *guard;
-            *guard = seq.saturating_add(1);
-            seq
-        };
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        let line = TaskEventLine::new(seq, ts, id, event.clone());
-
-        let store = self.store.clone();
-        let session_id = self.session_id.clone();
-        let watch = self.watch.clone();
-        // 主循环触发点是同步契约；落盘走独立任务，失败仅记日志，
+        }
+        if self.shared.enqueue(task_id, event).is_none() {
+            return false;
+        }
+        // 主循环触发点是同步契约；落盘交给唯一的后台写者顺序执行，
         // 不阻塞 agent 主流程（规划 §4.1：持久化故障不得污染内存视图）。
-        tokio::spawn(async move {
-            match store.append_task_event(&session_id, line.clone()).await {
-                Ok(_outcome) => {
-                    // 与全量回放同一判据推进（M3 验收）；重复/非法已被
-                    // `append_task_event` 预先拒绝，这里正常路径恒成功。
-                    let _ = watch.try_advance(&line).is_ok();
-                }
-                Err(e) => {
-                    tracing::warn!("任务事件落盘失败（本次推进跳过）: {e}");
-                }
-            }
-        });
+        self.shared.ensure_writer();
         true
     }
 }
