@@ -124,6 +124,11 @@ type TaskGraphNode = {
 
 `G8` 是最容易被误判为「已做」的一项：协议变体存在，但**没有任何 handler**，属于死协议面。M0 阶段应决定其去留，不允许长期悬空。
 
+> **实施状态（2026-10-26）**：G1–G7 库层与双侧界面接线均已落地（见 §6 M1–M5 状态说明）：
+> `task/{types,state,graph,view,sched,restart,ids,sink,consume}.rs` 覆盖 G1–G7；
+> 生产侧（TUI `run_agent_loop` / GUI `AppState`）与消费侧（TUI 侧面板 / GUI `TaskGraphPanel`）
+> 均已完成接线。G8（DAG 协议命令 handler）仍为死协议面，未接。
+
 ---
 
 ## 4. 核心设计：会话—任务映射模型
@@ -328,7 +333,11 @@ pub struct TaskEventLine {
 > 第二条验收以 `blocked_reason_changes_do_not_write_task_events` 覆盖：调度器无写入通道。
 > **`TaskTooOld` / `MigrationFailed` 仅有原因码、无触发路径**（本项不做迁移逻辑），
 > 与规划原文一致，不算缺口。
-> 订阅回调联动（阻塞原因变化触发订阅）**未实现**，随 M3 订阅接口一起，尚无消费方。
+> 订阅回调联动（等价 Pi `subscribeBlocked`）**决定不实现**：本项目阻塞原因是
+> `Scheduler::evaluate` 的纯函数派生值，消费侧（TUI 面板每帧 pull、GUI `get_task_graph`
+> 每次全量重算）每次都能拿到最新结果。Pi 需要回调，是因为其图节点把 `blocked`
+> **物化**进 mount，并在 registry 变化（不受 commit 驱动的注册/注销）时增量重算；
+> 本项目没有「registry 独立于事件流变化」的场景，回调属多余抽象（与 §7「不提前造抽象」一致）。
 
 ### M5 — 重启恢复与对外暴露（2 天）
 
@@ -365,13 +374,27 @@ pub struct TaskEventLine {
 >   `MissingTask` 派生、`RestartLimit` 派生、渲染确定性）；
 > - CLI 消费入口 `/task-graph`（slash 分支 + `/help` 列表与详情 + Tab 补全），
 >   REPL 会话内直接可用；未装配（`--no-save`）时提示降级文案。
-> 仍**未做**：阻塞变化回调（等价 Pi `subscribeBlocked`）——`Scheduler` 阻塞原因
-> 仍是无状态纯函数，未挂回调通道；当前消费方式为 pull（`TaskConsumeView` 每次
-> 现算），与 §4.1「不提前造抽象」一致。增量流推送（`subscribe()`）已随消费侧
+> 增量流推送（`subscribe()`）已随消费侧
 > 施工落地（见上），不重复计入。
-> 口径更新：事件已在主循环触发并随会话落盘，且可经 `/task-graph` 查询；
-> 任务图粒度为主任务级（每次 `AgentLoop::run` 一个 `agent-run` 主任务，无
-> per-conversation 子任务），故仍不宣称「完整任务图调度可用」。
+>
+> **TUI / GUI 双侧接线（2026-10-26 完成）**：
+> - **TUI 生产侧**：`run_agent_loop` 增 `task_sink` + `task_id` 两参数，四个事件边界发事件——
+>   run 入口 `Created`、正常收尾 `Outcome(completed)`、迭代上限/推理失败 `Outcome(failed)`、
+>   用户中止 `Outcome(aborted)`（后两条由 `App` 用同一 task id 兜底补发，否则面板永久
+>   残留 `Running` 僵尸任务）；`abort_inference_task` 真正 abort 后补发 `aborted`。
+> - **TUI 消费侧**：`TaskEventHost::consumption()` 装配 `TaskConsumeView` + `watch` 接收端；
+>   事件循环每轮 `task_rx.has_changed()` 拉取，`render_task_graph_panel` 每帧现算渲染；
+>   侧面板快捷键循环 `Token → Diff → TaskGraph → Hidden` 可打开面板。
+> - **GUI 消费侧**：`get_task_graph` command 已注册（`lib.rs` invoke handler），优先走长期持有
+>   的 `TaskEventHost`（增量 watch）、未创建时回退 `SessionStore` 全量回放；前端
+>   `TaskGraphPanel` 监听 `agent-event` 防抖 500ms 刷新 + 10s 轮询兜底。
+> - **落盘路径 bug 修复**：`append_task_event` 持会话写锁时又调 `save_data` 再次获取
+>   同一个 tokio `Mutex`（不可重入）→ 死锁，事件此前从未推进到视图；已拆出「假定已持锁」
+>   的内部实现修正（提交 6115a6ac）。
+>
+> 口径更新：事件已在 TUI/GUI 两条生产路径触发并随会话落盘，两侧面板均能实时反映；
+> 任务图粒度为主任务级（每次 run 一个 `agent-run` 主任务，无 per-conversation 子任务），
+> 故仍不宣称「完整任务图调度可用」。
 
 **总工期估算**：约 9.5 人日（不含评审与返工）。
 
