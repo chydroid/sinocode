@@ -21,6 +21,7 @@
 use std::sync::{Arc, Mutex};
 
 use super::ids::TaskId;
+use super::restart::{plan_restart, RestartPolicy};
 use super::types::{TaskEvent, TaskEventLine};
 use super::view::TaskGraphWatch;
 
@@ -83,13 +84,101 @@ impl TaskEventHost {
                 max_no = max_no.max(n);
             }
         }
-        Ok(Self {
+        let host = Self {
             store,
             session_id: session_id.to_string(),
             next_seq: Mutex::new(replayed.expected_seq),
             next_task_no: Mutex::new(max_no.saturating_add(1)),
             watch,
-        })
+        };
+        // 会话重开 = 重启恢复的生产接线点（见 `apply_restart_policy`）。
+        host.apply_restart_policy(&replayed).await;
+        Ok(host)
+    }
+
+    /// 会话重开时的重启恢复（规划 §M5 第 1、2 条的生产接线点）。
+    ///
+    /// 此前 `plan_restart` 只有测试可达：会话重开后，图里的存活任务既没有被
+    /// 中止（`abandon_on_restart`），也没有被计入重启次数——重启上限
+    /// （`RestartLimit` 阻塞）因此永远不触发，重启策略等于没接。
+    /// 这里把推导结果真正落盘（事件流仍是唯一事实源）：
+    /// - 策略命中的任务：`AbortRequested` + `Outcome(Aborted)`（级联到后代）；
+    /// - 仍可运行的任务：一条 `Restarted`（重启次数 +1，让上限能被真正耗尽）；
+    /// - 父任务在子任务全部终态后：由 `Completing` 收尾为 `Terminal`。
+    ///
+    /// 落盘失败只记日志：一次写失败不该把整个会话打开流程拖垮。
+    async fn apply_restart_policy(&self, replayed: &super::graph::ReplayOutcome) {
+        if replayed.graph.is_empty() {
+            return;
+        }
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let plan = plan_restart(
+            &replayed.graph,
+            replayed.expected_seq,
+            now_ts,
+            &RestartPolicy::default(),
+        );
+        // 本地投影：按落盘顺序推进，用于推导后续状态（父任务收尾）。
+        let mut graph = replayed.graph.clone();
+        let mut next_seq = replayed.expected_seq;
+
+        // 中止类事件：plan 内已按「父先于子」分配好 seq
+        for line in plan.events {
+            next_seq = line.seq.saturating_add(1);
+            if self.persist_restart_line(line.clone()).await {
+                let _ = graph.apply_line(&line);
+            }
+        }
+        // 仍可运行的任务：计一次重启（重启预算随之递减）
+        for id in &plan.resumed {
+            let line = TaskEventLine::new(next_seq, now_ts, id.clone(), TaskEvent::Restarted);
+            next_seq = next_seq.saturating_add(1);
+            if self.persist_restart_line(line.clone()).await {
+                let _ = graph.apply_line(&line);
+            }
+        }
+        // 收尾：子任务已全部终态的父任务由 `Completing` 落为 `Terminal`
+        let candidates: Vec<TaskId> = graph.tasks().map(|r| r.id.clone()).collect();
+        for id in candidates {
+            let Ok(Some(state)) = graph.settle_completing(&id) else {
+                continue;
+            };
+            let line = TaskEventLine::new(
+                next_seq,
+                now_ts,
+                id.clone(),
+                TaskEvent::StateChanged { state, phase: None },
+            );
+            next_seq = next_seq.saturating_add(1);
+            if self.persist_restart_line(line.clone()).await {
+                let _ = graph.apply_line(&line);
+            }
+        }
+        if let Ok(mut guard) = self.next_seq.lock() {
+            *guard = next_seq;
+        }
+    }
+
+    /// 落盘一条重启恢复事件并推进本地视图（落盘成功才算数）。
+    /// 返回是否落盘成功：失败时调用方的本地投影不得推进，否则会与磁盘分叉。
+    async fn persist_restart_line(&self, line: TaskEventLine) -> bool {
+        match self
+            .store
+            .append_task_event(&self.session_id, line.clone())
+            .await
+        {
+            Ok(_) => {
+                let _ = self.watch.try_advance(&line).is_ok();
+                true
+            }
+            Err(e) => {
+                tracing::warn!("重启恢复事件落盘失败（本次恢复跳过）: {e}");
+                false
+            }
+        }
     }
 
     /// 当前 watch 句柄（宿主只读消费，等价 Pi `watchTaskGraph`）。
@@ -310,5 +399,94 @@ mod tests {
             "task-2",
             "重启后任务编号必须续接，不冲突"
         );
+    }
+
+    /// 重启恢复的生产接线：会话重开时，存活任务必须被计入一次重启
+    /// （`Restarted`）。此前 `plan_restart` 只有测试可达，重启上限
+    /// （`RestartLimit` 阻塞）因此永远不触发。
+    #[tokio::test]
+    async fn reopen_of_a_live_task_records_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
+        store
+            .save_data(&empty_session("restart-budget"))
+            .await
+            .unwrap();
+
+        {
+            let host = TaskEventHost::open(store.clone(), "restart-budget")
+                .await
+                .unwrap();
+            let task_id = host.allocate_task_id().unwrap();
+            let record = crate::task::types::new_agent_run_record(&task_id).unwrap();
+            assert!(host.emit_event(
+                &task_id,
+                &TaskEvent::Created {
+                    record: Box::new(record)
+                }
+            ));
+            let consume = host.consumption();
+            wait_lines(&consume, |l| !l.is_empty()).await;
+            host.close();
+        }
+
+        // 重开：宿主按重启策略推导并落盘
+        let reopened = TaskEventHost::open(store.clone(), "restart-budget")
+            .await
+            .unwrap();
+        let lines = reopened.consumption().lines();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0].record.restarts, 1,
+            "重开必须给存活任务记一次重启，否则重启上限永不触发"
+        );
+    }
+
+    /// 重启恢复的生产接线：命中 `abandon_on_restart` 的任务在会话重开时
+    /// 必须被中止并落终态（此前该策略在生产路径上从不生效）。
+    #[tokio::test]
+    async fn reopen_of_an_abandon_on_restart_task_aborts_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
+        store
+            .save_data(&empty_session("restart-abandon"))
+            .await
+            .unwrap();
+
+        {
+            let host = TaskEventHost::open(store.clone(), "restart-abandon")
+                .await
+                .unwrap();
+            let task_id = host.allocate_task_id().unwrap();
+            let mut record = crate::task::types::new_agent_run_record(&task_id).unwrap();
+            record.abandon_on_restart = true;
+            assert!(host.emit_event(
+                &task_id,
+                &TaskEvent::Created {
+                    record: Box::new(record)
+                }
+            ));
+            let consume = host.consumption();
+            wait_lines(&consume, |l| !l.is_empty()).await;
+            host.close();
+        }
+
+        let reopened = TaskEventHost::open(store.clone(), "restart-abandon")
+            .await
+            .unwrap();
+        let lines = reopened.consumption().lines();
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].record.abort_requested,
+            "命中 abandon_on_restart 的任务必须被标记中止"
+        );
+        match &lines[0].record.state {
+            crate::task::TaskState::Terminal(outcome) => assert_eq!(
+                outcome.status,
+                crate::task::OutcomeStatus::Aborted,
+                "中止的任务必须以 Aborted 收口"
+            ),
+            other => panic!("中止后必须落终态，实际 {other:?}"),
+        }
     }
 }
