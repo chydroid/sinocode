@@ -513,7 +513,7 @@ fn shortcut_bar_keeps_legacy_text_under_default_keymap() {
     a.input_mode = InputMode::Editing;
     assert_eq!(
         render::shortcut_bar_text(&a),
-        " Enter/Ctrl+S:发送  Ctrl+←→:按词  Ctrl+W/K/U/Y/Z:编辑  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  Ctrl+C:退出"
+        " Enter/Ctrl+S:发送  Ctrl+←→:按词  ↑↓:移行  Ctrl+W/K/U/Y/Z:编辑  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  Ctrl+C:退出"
     );
 
     // 聚焦态
@@ -539,6 +539,20 @@ fn shortcut_bar_rerenders_rebound_actions() {
     assert!(!bar.contains("q:退出"), "{bar}");
     // scroll_up 被重绑成 k：滚动段跟着变（k 与 ↓ 都单字形，密排）
     assert!(bar.contains("k↓:滚动"), "{bar}");
+}
+
+#[test]
+fn shortcut_bar_shows_line_move_keys_in_editing() {
+    let mut a = app();
+    a.input_mode = InputMode::Editing;
+    // move_line_up 改绑 Ctrl+↑：不再是「两个单字形」，段内改用 / 分隔
+    a.keymap
+        .apply_overrides(r#"{"move_line_up": ["ctrl+up"]}"#, "测试");
+    a.keymap.detect_conflicts();
+
+    let bar = render::shortcut_bar_text(&a);
+    assert!(bar.contains("Ctrl+↑/↓:移行"), "{bar}");
+    assert!(!bar.contains("↑↓:移行"), "{bar}");
 }
 
 #[test]

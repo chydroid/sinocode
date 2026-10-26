@@ -28,14 +28,14 @@ use crossterm::event::{KeyCode, KeyModifiers};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum TuiAction {
     // ── 两模式共有 ──
-    ScrollUp,
-    ScrollDown,
     PageUp,
     PageDown,
     CyclePanel,
     TogglePlan,
     ClearScreen,
-    // ── Normal（含聚焦态）──
+    // ── Normal ──
+    ScrollUp,
+    ScrollDown,
     Quit,
     EnterEdit,
     FocusNextCard,
@@ -44,6 +44,8 @@ pub(crate) enum TuiAction {
     // ── Editing ──
     Send,
     InsertNewline,
+    MoveLineUp,
+    MoveLineDown,
     QuitEditing,
     WordLeft,
     WordRight,
@@ -73,6 +75,8 @@ impl TuiAction {
             ToggleCardExpand => "toggle_card_expand",
             Send => "send",
             InsertNewline => "insert_newline",
+            MoveLineUp => "move_line_up",
+            MoveLineDown => "move_line_down",
             QuitEditing => "quit_editing",
             WordLeft => "word_left",
             WordRight => "word_right",
@@ -89,12 +93,14 @@ impl TuiAction {
     pub fn modes(&self) -> ModeSet {
         use TuiAction::*;
         match self {
-            ScrollUp | ScrollDown | PageUp | PageDown | CyclePanel | TogglePlan | ClearScreen => {
-                ModeSet::Both
-            }
-            Quit | EnterEdit | FocusNextCard | FocusPrevCard | ToggleCardExpand => ModeSet::Normal,
-            Send | InsertNewline | QuitEditing | WordLeft | WordRight | DeleteWord | KillToEnd
-            | KillToStart | Yank | Undo => ModeSet::Editing,
+            PageUp | PageDown | CyclePanel | TogglePlan | ClearScreen => ModeSet::Both,
+            // ↑↓ 在编辑态归移行（`MoveLineUp/Down`），滚动只属于普通态；
+            // 移行到首/末行时的滚动回退是那两个动作自身的行为，不是
+            // `scroll_up` 的绑定，故不把 ↑↓ 记在两模式共有上。
+            ScrollUp | ScrollDown | Quit | EnterEdit | FocusNextCard | FocusPrevCard
+            | ToggleCardExpand => ModeSet::Normal,
+            Send | InsertNewline | MoveLineUp | MoveLineDown | QuitEditing | WordLeft
+            | WordRight | DeleteWord | KillToEnd | KillToStart | Yank | Undo => ModeSet::Editing,
         }
     }
 
@@ -102,13 +108,13 @@ impl TuiAction {
     pub fn all() -> &'static [TuiAction] {
         use TuiAction::*;
         &[
-            ScrollUp,
-            ScrollDown,
             PageUp,
             PageDown,
             CyclePanel,
             TogglePlan,
             ClearScreen,
+            ScrollUp,
+            ScrollDown,
             Quit,
             EnterEdit,
             FocusNextCard,
@@ -116,6 +122,8 @@ impl TuiAction {
             ToggleCardExpand,
             Send,
             InsertNewline,
+            MoveLineUp,
+            MoveLineDown,
             QuitEditing,
             WordLeft,
             WordRight,
@@ -145,6 +153,8 @@ impl TuiAction {
             ToggleCardExpand => "展开/收起聚焦的卡片",
             Send => "发送消息（生成中排队）",
             InsertNewline => "插入换行（多行输入）",
+            MoveLineUp => "光标上移一行（首行时滚动对话）",
+            MoveLineDown => "光标下移一行（末行时滚动对话）",
             QuitEditing => "退出 TUI（编辑模式）",
             WordLeft => "光标左移一个词",
             WordRight => "光标右移一个词",
@@ -386,6 +396,10 @@ impl Keymap {
             ],
         );
         set(TuiAction::QuitEditing, vec![ctrl('c')]);
+        // 编辑态 ↑↓ 优先移行（§9.18 边界①）：与普通态的 scroll_up/down 共用
+        // 物理键不是冲突——冲突检测按模式分组，两边各自生效。
+        set(TuiAction::MoveLineUp, vec![solo(Up)]);
+        set(TuiAction::MoveLineDown, vec![solo(Down)]);
         let word = |code: BindingCode, use_ctrl: bool| KeyBinding {
             code,
             ctrl: use_ctrl,
@@ -636,6 +650,9 @@ mod tests {
         assert!(map.is(&key(KeyCode::Left, true, false), TuiAction::WordLeft));
         assert!(map.is(&key(KeyCode::Left, false, true), TuiAction::WordLeft));
         assert!(!map.is(&key(KeyCode::Left, false, false), TuiAction::WordLeft));
+        // 编辑态 ↑↓ = 移行（§9.22）
+        assert!(map.is(&key(KeyCode::Up, false, false), TuiAction::MoveLineUp));
+        assert!(map.is(&key(KeyCode::Down, false, false), TuiAction::MoveLineDown));
         // 修饰精确：ctrl+o 不命中 FocusNextCard
         assert!(!map.is(
             &key(KeyCode::Char('o'), true, false),
@@ -706,8 +723,11 @@ mod tests {
     #[test]
     fn mode_isolation_means_no_false_conflict() {
         // Normal 的 enter_edit 与 Editing 的 send 都用 enter——模式隔离，不是冲突
+        // ↑↓ 同理：普通态归 scroll_up/down、编辑态归 move_line_up/down
         let mut map = Keymap::default_map();
         map.detect_conflicts();
+        assert!(map.is(&key(KeyCode::Up, false, false), TuiAction::ScrollUp));
+        assert!(map.is(&key(KeyCode::Up, false, false), TuiAction::MoveLineUp));
         assert!(
             !map.diagnostics.iter().any(|d| d.contains("冲突")),
             "默认表不应有冲突: {:?}",

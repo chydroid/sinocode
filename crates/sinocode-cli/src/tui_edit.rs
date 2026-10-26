@@ -7,6 +7,8 @@
 
 use std::collections::VecDeque;
 
+use unicode_width::UnicodeWidthChar;
+
 /// 撤销栈上限：再往上一个会话也碰不到，纯粹防止无界增长
 const UNDO_LIMIT: usize = 128;
 
@@ -115,6 +117,63 @@ pub(crate) fn word_end(text: &str, cursor: usize) -> usize {
     pos
 }
 
+/// 上下移行：在逻辑行（`\n` 分隔）之间移动光标，列按**显示宽度**对齐
+///
+/// 返回 `None` 表示已在首/末行——由调用方决定回退行为（编辑态回退成滚动
+/// 对话，因此单行输入下 ↑↓ 与移行实现之前逐字节一致）。
+/// 列用显示宽度而不是字符下标：中英混排时按下标对齐会每次横向漂移，
+/// 而宽字符不能拆半，落点收在不超过目标列的最后一个字符之后。
+pub(crate) fn move_line(text: &str, cursor: usize, delta: isize) -> Option<usize> {
+    let cursor = cursor.min(text.len());
+    let head = &text[..cursor];
+    let line_start = head.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_end = text[cursor..]
+        .find('\n')
+        .map(|i| cursor + i)
+        .unwrap_or(text.len());
+    let col = display_width(&text[line_start..cursor]);
+    if delta < 0 {
+        if line_start == 0 {
+            return None;
+        }
+        // 上一行的行尾就是本行前的那个 `\n` 的下标（不含它）
+        let prev_end = line_start - 1;
+        let prev_start = text[..prev_end].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        Some(pos_at_col(text, prev_start, prev_end, col))
+    } else if delta > 0 {
+        if line_end == text.len() {
+            return None;
+        }
+        let next_start = line_end + 1;
+        let next_end = text[next_start..]
+            .find('\n')
+            .map(|i| next_start + i)
+            .unwrap_or(text.len());
+        Some(pos_at_col(text, next_start, next_end, col))
+    } else {
+        Some(cursor)
+    }
+}
+
+/// `[start, end)` 内累计显示宽度不超过 `col` 的最远字符下标
+fn pos_at_col(text: &str, start: usize, end: usize, col: usize) -> usize {
+    let mut pos = start;
+    let mut width = 0usize;
+    for c in text[start..end].chars() {
+        let cw = c.width().unwrap_or(0);
+        if width + cw > col {
+            break;
+        }
+        width += cw;
+        pos += c.len_utf8();
+    }
+    pos
+}
+
+fn display_width(s: &str) -> usize {
+    s.chars().map(|c| c.width().unwrap_or(0)).sum()
+}
+
 /// 在光标处插入文本并把光标移到插入内容之后
 pub(crate) fn insert(text: &mut String, cursor: &mut usize, chunk: &str) {
     if chunk.is_empty() {
@@ -181,6 +240,45 @@ mod tests {
                 "退回一步必须缩短，实际 stop={stop} start={start}"
             );
         }
+    }
+
+    #[test]
+    fn move_line_roundtrips_between_logical_lines() {
+        // 下标：aaa(0-2) \n(3) bbbb(4-7) \n(8) cc(9-10)
+        let text = "aaa\nbbbb\ncc";
+        assert_eq!(move_line(text, 7, -1), Some(3), "第二行行中→上一行行尾");
+        assert_eq!(move_line(text, 3, 1), Some(7), "回到原列，不漂移");
+        assert_eq!(move_line(text, 4, -1), Some(0), "行首上行到上一行行首");
+        // 光标恰停在 `\n` 上算作上一行的行尾（列 3），下行落到第二行列 3
+        assert_eq!(move_line(text, 3, 1), Some(7));
+        assert_eq!(move_line(text, 7, 1), Some(11), "下一行更短：落到该行末尾");
+    }
+
+    #[test]
+    fn move_line_aligns_by_display_width_not_char_index() {
+        // 下标：ab(0-1) \n(2) 汉(3-5)(6-8)(9-11) \n(12) z(13)
+        let text = "ab\n汉汉汉\nz";
+        // 列 1 放不下宽字符（不能拆半），收在行首
+        assert_eq!(move_line(text, 1, 1), Some(3));
+        // 从宽字符行回到拉丁行：列 2 对齐到「ab」之后
+        assert_eq!(move_line(text, 6, -1), Some(2));
+        assert_eq!(move_line(text, 2, 1), Some(6), "列 2 回到第一个汉字的起点");
+        assert_eq!(move_line(text, 3, 1), Some(13), "列 0 到下一行仍是行首");
+    }
+
+    #[test]
+    fn move_line_reports_edges_where_no_line_exists() {
+        assert_eq!(move_line("单行", 3, -1), None, "单行上/下都没有邻行");
+        assert_eq!(move_line("单行", 3, 1), None);
+        assert_eq!(move_line("", 0, -1), None, "空输入不移行");
+        assert_eq!(move_line("\n", 0, 1), Some(1), "两个空行之间仍可移动");
+        assert_eq!(
+            move_line("aaa\nbbb", 0, 1),
+            Some(4),
+            "第一行下行到第二行行首"
+        );
+        assert_eq!(move_line("aaa\nbbb", 4, -1), Some(0));
+        assert_eq!(move_line("aaa\nbbb", 4, 0), Some(4), "delta 0 是原地不动");
     }
 
     #[test]

@@ -657,6 +657,67 @@ fn insert_newline_extends_the_buffer_and_alt_enter_is_configured() {
 }
 
 #[test]
+fn up_down_move_the_cursor_between_lines_in_multiline_input() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    // "aaa\nbbbb\ncc"：光标停在第二行「bbb」之后（字节 7，列 3）
+    set_input(&mut app, "aaa\nbbbb\ncc", 7);
+
+    app.handle_editing_mode(key(KeyCode::Up), &tx);
+    assert_eq!(app.cursor_position, 3, "↑ 到上一行：列 3 正好是该行末尾");
+    assert_eq!(app.scroll_offset, 0, "移行不该顺手滚对话");
+
+    app.handle_editing_mode(key(KeyCode::Down), &tx);
+    assert_eq!(app.cursor_position, 7, "↓ 回到同一列，不漂移");
+
+    app.handle_editing_mode(key(KeyCode::Down), &tx);
+    assert_eq!(
+        app.cursor_position,
+        app.input.len(),
+        "下一行更短：贴到该行末尾"
+    );
+}
+
+#[test]
+fn up_down_fall_back_to_scrolling_when_no_line_is_left() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    // 单行输入是 §9.18 之前 ↑↓ 的唯一形态：行为逐字节保持
+    set_input(&mut app, "hello", 5);
+    app.scroll_offset = 4;
+
+    app.handle_editing_mode(key(KeyCode::Up), &tx);
+    assert_eq!(app.scroll_offset, 3, "已在首行 → ↑ 回退成滚动对话");
+    assert_eq!(app.cursor_position, 5, "回退不该动光标");
+
+    app.handle_editing_mode(key(KeyCode::Down), &tx);
+    app.handle_editing_mode(key(KeyCode::Down), &tx);
+    assert_eq!(app.scroll_offset, 5, "已在末行 → ↓ 同样回退成滚动");
+
+    // 回退滚动沿用「生成中不滚」的守卫（§9.5：流式跟随会吃掉手动滚动）
+    app.is_generating = true;
+    app.handle_editing_mode(key(KeyCode::Up), &tx);
+    assert_eq!(app.scroll_offset, 5, "生成中不该抢走手动滚动");
+
+    // 但移行本身不受 is_generating 影响——改的是自己的草稿，不是视图
+    set_input(&mut app, "aaa\nbbb", 4);
+    app.handle_editing_mode(key(KeyCode::Up), &tx);
+    assert_eq!(app.cursor_position, 0, "生成中照样能 ↑ 回上一行行首");
+}
+
+#[test]
+fn page_up_and_down_still_scroll_while_editing() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    set_input(&mut app, "aaa\nbbb", 4);
+    app.scroll_offset = 3;
+
+    app.handle_editing_mode(key(KeyCode::PageUp), &tx);
+    assert_eq!(app.scroll_offset, 0, "翻页键仍归滚动（↑↓ 移行不占用它）");
+    assert_eq!(app.cursor_position, 4, "翻页不该动光标");
+}
+
+#[test]
 fn ctrl_k_at_line_end_joins_with_next_line_and_ctrl_u_mirrors_it() {
     let mut app = test_app();
     let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();

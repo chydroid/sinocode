@@ -416,7 +416,7 @@ const BAR_FOCUSED_DEFAULT: &str =
 const BAR_NORMAL_DEFAULT: &str =
     " ↑↓:滚动  o/O:工具卡片  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  i:编辑  q:退出";
 const BAR_EDITING_DEFAULT: &str =
-    " Enter/Ctrl+S:发送  Ctrl+←→:按词  Ctrl+W/K/U/Y/Z:编辑  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  Ctrl+C:退出";
+    " Enter/Ctrl+S:发送  Ctrl+←→:按词  ↑↓:移行  Ctrl+W/K/U/Y/Z:编辑  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  Ctrl+C:退出";
 
 /// 绑定的展示名（提示条口径）：方向键用箭头字形，命名键首写大写；
 /// 带修饰键的字符按「Ctrl+S」惯例大写——裸字符保持原样（o 与 O 是
@@ -490,13 +490,19 @@ fn pair_seg(
     }
 }
 
-/// 滚动段：双键都是单字形时按老文案密排（↑↓），否则用 / 分隔
-fn scroll_seg(app: &App, segs: &mut Vec<String>) {
+/// 成对单键段：双键都是单字形时按老文案密排（↑↓），否则用 / 分隔
+fn dense_pair_seg(
+    app: &App,
+    a: keymap::TuiAction,
+    b: keymap::TuiAction,
+    tail: &str,
+    segs: &mut Vec<String>,
+) {
     let mut labels: Vec<String> = Vec::new();
-    if let Some(k) = primary_label(app, keymap::TuiAction::ScrollUp) {
+    if let Some(k) = primary_label(app, a) {
         labels.push(k);
     }
-    if let Some(k) = primary_label(app, keymap::TuiAction::ScrollDown) {
+    if let Some(k) = primary_label(app, b) {
         labels.push(k);
     }
     if labels.is_empty() {
@@ -507,7 +513,7 @@ fn scroll_seg(app: &App, segs: &mut Vec<String>) {
     } else {
         labels.join("/")
     };
-    segs.push(format!("{joined}:滚动"));
+    segs.push(format!("{joined}{tail}"));
 }
 
 /// 编辑组五键（Ctrl+W/K/U/Y/Z）：共用同一修饰前缀时前缀只写一次
@@ -575,6 +581,8 @@ pub(super) fn shortcut_bar_text(app: &App) -> String {
                 TuiAction::Send,
                 TuiAction::WordLeft,
                 TuiAction::WordRight,
+                TuiAction::MoveLineUp,
+                TuiAction::MoveLineDown,
                 TuiAction::DeleteWord,
                 TuiAction::KillToEnd,
                 TuiAction::KillToStart,
@@ -615,11 +623,23 @@ pub(super) fn shortcut_bar_text(app: &App) -> String {
             &mut segs,
         );
         segs.push("Esc:取消聚焦".to_string());
-        scroll_seg(app, &mut segs);
+        dense_pair_seg(
+            app,
+            TuiAction::ScrollUp,
+            TuiAction::ScrollDown,
+            ":滚动",
+            &mut segs,
+        );
     } else {
         match app.input_mode {
             InputMode::Normal => {
-                scroll_seg(app, &mut segs);
+                dense_pair_seg(
+                    app,
+                    TuiAction::ScrollUp,
+                    TuiAction::ScrollDown,
+                    ":滚动",
+                    &mut segs,
+                );
                 pair_seg(
                     app,
                     TuiAction::FocusNextCard,
@@ -653,6 +673,13 @@ pub(super) fn shortcut_bar_text(app: &App) -> String {
                     TuiAction::WordLeft,
                     TuiAction::WordRight,
                     ":按词",
+                    &mut segs,
+                );
+                dense_pair_seg(
+                    app,
+                    TuiAction::MoveLineUp,
+                    TuiAction::MoveLineDown,
+                    ":移行",
                     &mut segs,
                 );
                 edit_group_seg(app, &mut segs);

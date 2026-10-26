@@ -940,14 +940,10 @@ impl App {
             self.move_word_left();
         } else if self.keymap.is(&key, TuiAction::WordRight) {
             self.move_word_right();
-        } else if self.keymap.is(&key, TuiAction::ScrollUp) {
-            if !self.is_generating {
-                self.scroll_offset = self.scroll_offset.saturating_sub(1);
-            }
-        } else if self.keymap.is(&key, TuiAction::ScrollDown) {
-            if !self.is_generating {
-                self.scroll_offset = self.scroll_offset.saturating_add(1);
-            }
+        } else if self.keymap.is(&key, TuiAction::MoveLineUp) {
+            self.move_line_or_scroll(-1);
+        } else if self.keymap.is(&key, TuiAction::MoveLineDown) {
+            self.move_line_or_scroll(1);
         } else if self.keymap.is(&key, TuiAction::PageUp) {
             self.scroll_offset = self.scroll_offset.saturating_sub(10);
         } else if self.keymap.is(&key, TuiAction::PageDown) {
@@ -998,6 +994,24 @@ impl App {
     /// 压一帧撤销快照——所有会改动输入文本的操作都先过这里
     fn record_undo(&mut self) {
         self.undo_stack.record(&self.input, self.cursor_position);
+    }
+
+    /// ↑↓：编辑态在缓冲内上/下移一行（§9.18 边界①），已在首/末行时回退成
+    /// 滚动对话——单行输入下的行为与移行实现之前逐字节一致。
+    /// 回退滚动沿用「生成中不滚」的守卫（§9.5：流式跟随会吃掉手动滚动）。
+    fn move_line_or_scroll(&mut self, delta: isize) {
+        if let Some(pos) = tui_edit::move_line(&self.input, self.cursor_position, delta) {
+            self.cursor_position = pos;
+            return;
+        }
+        if self.is_generating {
+            return;
+        }
+        self.scroll_offset = if delta < 0 {
+            self.scroll_offset.saturating_sub(1)
+        } else {
+            self.scroll_offset.saturating_add(1)
+        };
     }
 
     /// Ctrl+←：退回上一个词的起点
