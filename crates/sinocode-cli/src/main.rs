@@ -707,6 +707,20 @@ async fn main_inner() -> anyhow::Result<()> {
                                             al.set_subagent_manager(mgr.clone());
                                         }
                                         al.set_messages(session.messages.clone());
+                                        // R-FIX-2026-10-26（CLI 补齐 GUI 同款接线）：
+                                        // 恢复上下文快照，使压缩历史（压缩摘要 / 分层摘要树 /
+                                        // 压缩次数）跨进程不丢。此前 CLI 只恢复消息，
+                                        // 压缩信息全丢，resume 后上下文从零开始。
+                                        if let Some(ref snapshot) = data.context_snapshot {
+                                            al.restore_from_context_snapshot(snapshot);
+                                            let mut guard = session.context_snapshot.write().await;
+                                            *guard = Some(snapshot.clone());
+                                            println!(
+                                                "   [上下文] 已恢复压缩快照（压缩次数 {}，摘要层 {}）",
+                                                snapshot.compaction_count,
+                                                snapshot.summary_hierarchy.len()
+                                            );
+                                        }
                                         session.approval_tx = al.approval_sender();
                                         if let Some(title) = &data.title {
                                             println!(

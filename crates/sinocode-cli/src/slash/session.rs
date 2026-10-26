@@ -27,7 +27,8 @@ pub(crate) async fn handle_save_session(session: &ReplSession) {
                 agent_loop_state: None,
                 model: None,
                 interrupt_reason: None,
-                context_snapshot: None,
+                // R-FIX-2026-10-26（CLI 补齐）：落盘上下文快照，resume 时可恢复压缩历史
+                context_snapshot: session.current_context_snapshot().await,
 
                 iteration_count: 0,
 
@@ -107,7 +108,8 @@ pub(crate) async fn handle_export_session(session: &ReplSession, args: &str) {
         agent_loop_state: None,
         model: Some(session.current_model.clone()),
         interrupt_reason: None,
-        context_snapshot: None,
+        // R-FIX-2026-10-26（CLI 补齐）：导出同样带上上下文快照
+        context_snapshot: session.current_context_snapshot().await,
 
         iteration_count: 0,
 

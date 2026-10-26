@@ -4965,3 +4965,51 @@ async fn test_ptu_check_pre_tool_use_applies_updated_input() {
         "updatedInput 应整体替换工具入参，实际: {args}"
     );
 }
+
+/// 上下文快照契约（CLI / GUI 持久化链路的共同底座，R-FIX-2026-10-26）
+///
+/// 两侧都依赖同款链路：安装快照槽 → 引擎在关键节点（压缩后 / 返回前）发布
+/// 快照 → 落盘 SessionData.context_snapshot → 恢复回引擎。
+/// 这里覆盖发布与恢复两个环节，确保压缩历史（摘要 / 分层摘要树 / 压缩次数）
+/// 不会在「落盘 → 恢复」之间丢失。
+#[tokio::test]
+async fn test_context_snapshot_store_publishes_and_restores() {
+    let mut agent = create_test_agent(MockProvider::new());
+
+    // 造一份非空压缩状态
+    let snapshot = crate::context::ContextSnapshot {
+        compacted_summary: Some("早期对话摘要".to_string()),
+        compaction_count: 3,
+        summary_hierarchy: vec!["第 1 层摘要".to_string()],
+        ..Default::default()
+    };
+    agent.restore_from_context_snapshot(&snapshot);
+
+    // 安装快照槽：引擎保存快照时应写进共享槽
+    let store = Arc::new(tokio::sync::RwLock::new(None));
+    agent.set_context_snapshot_store(store.clone());
+    agent.save_context_snapshot().await;
+
+    let published = store.read().await.clone().expect("安装槽后引擎应发布快照");
+    assert_eq!(published.compaction_count, 3, "发布的快照应带压缩次数");
+    assert_eq!(
+        published.compacted_summary.as_deref(),
+        Some("早期对话摘要"),
+        "发布的快照应带压缩摘要"
+    );
+    assert_eq!(
+        published.summary_hierarchy.len(),
+        1,
+        "发布的快照应带分层摘要树"
+    );
+
+    // 恢复：把落盘快照灌回新引擎，压缩历史应原样回来
+    let mut restored = create_test_agent(MockProvider::new());
+    restored.restore_from_context_snapshot(&published);
+    let reread = restored.create_context_snapshot();
+    assert_eq!(reread.compaction_count, 3, "恢复后压缩次数应保留");
+    assert_eq!(
+        reread.summary_hierarchy, published.summary_hierarchy,
+        "恢复后分层摘要树应保留"
+    );
+}

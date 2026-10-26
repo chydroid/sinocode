@@ -58,6 +58,12 @@ impl ReplSession {
     /// 重建成功后，将现有对话历史同步到新的 AgentLoop。
     /// 如果重建失败，AgentLoop 将被设为 None，降级为简化循环。
     pub(crate) fn rebuild_agent_loop(&mut self) {
+        // 重建前先取旧引擎的上下文快照：重建会换掉整个 ContextManager，
+        // 不搬运的话压缩历史（压缩摘要 / 分层摘要树 / 压缩次数）随重建丢失。
+        let carried_snapshot = self
+            .agent_loop
+            .as_ref()
+            .map(|al| al.create_context_snapshot());
         match Self::try_create_agent_loop_with_reason(
             &self.router,
             &self.executor,
@@ -76,6 +82,12 @@ impl ReplSession {
                 // 此前仅 --resume 路径调用 set_messages，/model /style 切换重建后
                 // 模型丢失全部上文（GUI 切模型是保留历史的，行为不一致）
                 new_agent_loop.set_messages(self.messages.clone());
+                // R-FIX-2026-10-26（CLI 补齐）：把压缩历史搬进新引擎，
+                // 并重新安装快照槽（重建后引擎仍需随运行更新快照）。
+                if let Some(ref snapshot) = carried_snapshot {
+                    new_agent_loop.restore_from_context_snapshot(snapshot);
+                }
+                new_agent_loop.set_context_snapshot_store(self.context_snapshot.clone());
                 self.approval_tx = new_agent_loop.approval_sender();
                 self.agent_loop = Some(new_agent_loop);
                 println!("[AgentLoop] 核心引擎已重建");
@@ -350,6 +362,79 @@ impl ReplSession {
             "上下文已压缩: {} → {} 条消息",
             msg_count,
             self.messages.len()
+        );
+    }
+
+    /// 读取当前上下文快照（会话落盘用，R-FIX-2026-10-26）
+    ///
+    /// 优先取 AgentLoop 实时状态（最新，含压缩摘要与分层摘要树）；
+    /// 引擎不可用时（降级简化循环 / 重建失败）回退共享槽里的最后已知快照。
+    pub(crate) async fn current_context_snapshot(
+        &self,
+    ) -> Option<sinocode_core::context::ContextSnapshot> {
+        let live = self
+            .agent_loop
+            .as_ref()
+            .map(|al| al.create_context_snapshot());
+        let slot = self.context_snapshot.read().await.clone();
+        live.or(slot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 上下文快照回退契约（CLI 补齐 GUI 同款接线，R-FIX-2026-10-26）
+    ///
+    /// 引擎缺席时（未配置 provider → 降级简化循环 / 引擎重建失败），
+    /// 保存路径必须回退到共享槽里的最后已知快照；否则落盘会把压缩历史写空，
+    /// 下次 `--resume` 恢复出来的会话压缩信息全丢。
+    #[tokio::test]
+    async fn current_context_snapshot_falls_back_to_slot_without_engine() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+        let plugin_runtime = Arc::new(RwLock::new(PluginRuntime::empty(root.clone())));
+        let session = ReplSession::new(
+            ModelRouter::new(),
+            executor,
+            "test-model".to_string(),
+            false,
+            root,
+            4,
+            plugin_runtime,
+            false,
+            32_000,
+            AgentLoopConfig::default(),
+        );
+        assert!(
+            session.agent_loop.is_none(),
+            "未配置 provider 时不应有引擎，测试前提不成立"
+        );
+
+        let snapshot = sinocode_core::context::ContextSnapshot {
+            compacted_summary: Some("早期对话摘要".to_string()),
+            compaction_count: 2,
+            summary_hierarchy: vec!["第 1 层摘要".to_string()],
+            ..Default::default()
+        };
+        *session.context_snapshot.write().await = Some(snapshot.clone());
+
+        let got = session
+            .current_context_snapshot()
+            .await
+            .expect("引擎缺席时应回退到共享槽的快照");
+        assert_eq!(got.compaction_count, 2, "回退快照应带压缩次数");
+        assert_eq!(
+            got.compacted_summary.as_deref(),
+            Some("早期对话摘要"),
+            "回退快照应带压缩摘要"
+        );
+        assert_eq!(
+            got.summary_hierarchy, snapshot.summary_hierarchy,
+            "回退快照应带分层摘要树"
         );
     }
 }

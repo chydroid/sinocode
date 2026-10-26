@@ -111,6 +111,15 @@ pub(crate) struct ReplSession {
     /// 当前会话 ID（用于自动保存和恢复）
     pub(crate) session_id: Option<String>,
 
+    /// 上下文快照共享槽（CLI 补齐 GUI 同款接线，R-FIX-2026-10-26）
+    ///
+    /// AgentLoop 在压缩后 / 返回前把 `ContextSnapshot` 写进此槽
+    /// （见 `AgentLoop::set_context_snapshot_store`），会话保存时读取落盘到
+    /// `SessionData.context_snapshot`，`--resume` 时从落盘快照恢复，
+    /// 使压缩历史（压缩摘要 / 分层摘要树 / 压缩次数）跨进程不丢。
+    /// 此前 CLI 只恢复消息，压缩信息全部丢失（GUI 才有此接线）。
+    pub(crate) context_snapshot: Arc<RwLock<Option<sinocode_core::context::ContextSnapshot>>>,
+
     /// 任务图宿主装配器（A2 接线，规划 M5「对外暴露」）。
     /// 持有 `SessionStore` + 本会话 `TaskGraphWatch`；装配后注入
     /// `AgentLoop`（`install_task_event_sink`）。未装配 / `--no-save`

@@ -48,6 +48,10 @@ impl ReplSession {
             }
         }
 
+        // 上下文快照共享槽（CLI 补齐 GUI 同款接线，R-FIX-2026-10-26）
+        // 引擎在压缩后 / 返回前写入此槽；会话保存时据此落盘，--resume 时据此恢复。
+        let context_snapshot = Arc::new(RwLock::new(None));
+
         // 尝试从路由器的默认提供商创建 AgentLoop
         let mut agent_loop = match Self::try_create_agent_loop_with_reason(
             &router,
@@ -67,6 +71,12 @@ impl ReplSession {
                 None
             }
         };
+
+        // 安装快照槽：引擎在关键节点（压缩后、返回前）把上下文快照写入共享槽，
+        // 退出保存时据此落盘，--resume 时据此恢复压缩历史。
+        if let Some(ref mut agent) = agent_loop {
+            agent.set_context_snapshot_store(context_snapshot.clone());
+        }
 
         // 注入 Skills 元数据到系统提示（让模型知道有哪些可用 Skill，以及**怎么用**）
         // v1.0.450：改用规范的 skill_metadata_summary()，它带「用 read_file 读取
@@ -161,6 +171,7 @@ impl ReplSession {
             custom_agents,
             plugin_runtime,
             session_id: None,
+            context_snapshot,
             task_event_host: None,
             permission_rules,
             auto_approve: false,

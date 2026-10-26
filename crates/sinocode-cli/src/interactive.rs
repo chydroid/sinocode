@@ -339,7 +339,9 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
                     agent_loop_state: None,
                     model: None,
                     interrupt_reason: None,
-                    context_snapshot: None,
+                    // R-FIX-2026-10-26（CLI 补齐）：落盘上下文快照，
+                    // 使压缩历史（摘要 / 分层摘要树 / 压缩次数）在下次 --resume 时可恢复
+                    context_snapshot: session.current_context_snapshot().await,
 
                     iteration_count: 0,
 
