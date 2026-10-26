@@ -16,6 +16,7 @@
 // =============================================================================
 
 use serde::{Deserialize, Serialize};
+use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -90,6 +91,17 @@ pub enum AuthError {
         /// 失败详情（HTTP 状态与响应片段）
         message: String,
     },
+    /// 首次获取令牌失败（尚无本地令牌可续期，只能重新向服务端换取）
+    #[error("获取 {provider} 令牌失败：{message}")]
+    AcquisitionFailed {
+        /// provider 标识
+        provider: String,
+        /// 失败详情
+        message: String,
+    },
+    /// 缺少换取令牌所需的凭据（api key / secret 之类）
+    #[error("{0}")]
+    MissingCredential(String),
     /// 令牌文件读写失败
     #[error("令牌存储失败：{0}")]
     Io(#[from] std::io::Error),
@@ -483,25 +495,78 @@ impl OAuthTokenManager {
             return Ok(cached);
         }
 
-        let _lock = self.store.lock_async(provider_id).await?;
-        // 双检：锁内重读，可能已被其它进程/请求刷新
-        let current = self
-            .store
-            .load(provider_id)
-            .ok_or_else(|| AuthError::NotAuthenticated(provider_id.to_string()))?;
-        if current.is_valid(now_secs(), config.min_validity_secs) {
-            return Ok(current);
-        }
-        let refresh_token = current
-            .refresh_token
-            .clone()
-            .ok_or_else(|| AuthError::ReauthRequired(provider_id.to_string()))?;
+        // 需要续期：锁内双检 + 用当前令牌的 refresh_token 换新
+        self.acquire_under_lock(
+            provider_id,
+            config.min_validity_secs,
+            |current| async move {
+                let current =
+                    current.ok_or_else(|| AuthError::NotAuthenticated(provider_id.to_string()))?;
+                let refresh_token = current
+                    .refresh_token
+                    .clone()
+                    .ok_or_else(|| AuthError::ReauthRequired(provider_id.to_string()))?;
+                self.refresh_token(provider_id, config, &refresh_token, &current)
+                    .await
+            },
+        )
+        .await
+    }
 
-        let refreshed = self
-            .refresh_token(provider_id, config, &refresh_token, &current)
-            .await?;
-        self.store.save_unlocked(provider_id, &refreshed)?;
-        Ok(refreshed)
+    /// 取可用令牌：本地缓存有效直接返回；否则在跨进程锁内双检，
+    /// 必要时由 `acquire` 重新向服务端换取并落盘。
+    ///
+    /// 与 [`Self::ensure_valid`] 的差别只有两点：不要求本地已有令牌（首次登录场景），
+    /// 且不限定续期方式——`acquire` 可以是 refresh_token 续期，也可以是
+    /// client_credentials 重新换取（文心一言走后者）。
+    ///
+    /// 之所以要有这条路径：令牌管理器此前只有 `ensure_valid` 一个出口，
+    /// 而仓内唯一在用的 OAuth 令牌（文心）走的是 client_credentials，
+    /// 拿不到 refresh_token，于是整套「跨进程锁 + 双检 + 轮转落盘」机制
+    /// 在生产路径上一行也没跑到——各自裸 `load`/`save`，多进程会各换一份令牌。
+    pub async fn ensure_valid_with<F, Fut>(
+        &self,
+        provider_id: &str,
+        min_validity_secs: i64,
+        acquire: F,
+    ) -> Result<OAuthToken, AuthError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<OAuthToken, AuthError>>,
+    {
+        if let Some(cached) = self.store.load(provider_id) {
+            if cached.is_valid(now_secs(), min_validity_secs) {
+                return Ok(cached);
+            }
+        }
+        self.acquire_under_lock(provider_id, min_validity_secs, |_| acquire())
+            .await
+    }
+
+    /// 锁内双检 + 重新获取 + 落盘（两条公共路径共用的骨架）
+    ///
+    /// 锁内必须重读缓存：别的进程可能刚刚刷新过（双检锁的「检」）。
+    /// 落盘走 `save_unlocked`——此时已持锁，再走 `save` 会二次加同一把锁而死等。
+    async fn acquire_under_lock<F, Fut>(
+        &self,
+        provider_id: &str,
+        min_validity_secs: i64,
+        acquire: F,
+    ) -> Result<OAuthToken, AuthError>
+    where
+        F: FnOnce(Option<OAuthToken>) -> Fut,
+        Fut: Future<Output = Result<OAuthToken, AuthError>>,
+    {
+        let _lock = self.store.lock_async(provider_id).await?;
+        let current = self.store.load(provider_id);
+        if let Some(ref token) = current {
+            if token.is_valid(now_secs(), min_validity_secs) {
+                return Ok(token.clone());
+            }
+        }
+        let fresh = acquire(current).await?;
+        self.store.save_unlocked(provider_id, &fresh)?;
+        Ok(fresh)
     }
 
     /// 调用令牌端点换取新令牌；服务端轮换 refresh_token 时采用新值
@@ -937,5 +1002,106 @@ mod tests {
         }
         let requests = server.await.expect("测试服务器不应 panic").0;
         assert_eq!(requests, 1, "锁内双检应把并发刷新收敛为一次");
+    }
+
+    // ── ensure_valid_with：首次获取 / client_credentials 型换取 ──────────────
+
+    #[tokio::test]
+    async fn test_ensure_valid_with_reuses_cached_token() {
+        let (store, _dir) = tmp_store();
+        store
+            .save(
+                "p",
+                &OAuthToken::new("cached", None, now_secs(), Some(3600)),
+            )
+            .unwrap();
+        let manager = OAuthTokenManager::new(store);
+        let token = manager
+            .ensure_valid_with("p", 60, || async {
+                panic!("缓存有效时不应触发获取")
+            })
+            .await
+            .expect("应复用缓存");
+        assert_eq!(token.access_token, "cached");
+    }
+
+    #[tokio::test]
+    async fn test_ensure_valid_with_acquires_when_missing_and_persists() {
+        let (store, _dir) = tmp_store();
+        let manager = OAuthTokenManager::new(store.clone());
+        let token = manager
+            .ensure_valid_with("p", 60, || async {
+                Ok(OAuthToken::new("fresh", None, now_secs(), Some(3600)))
+            })
+            .await
+            .expect("应获取新令牌");
+        assert_eq!(token.access_token, "fresh");
+        assert_eq!(
+            store.load("p").expect("新令牌应落盘").access_token,
+            "fresh",
+            "获取到的令牌必须落盘，跨进程才能复用"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ensure_valid_with_replaces_expired_token() {
+        let (store, _dir) = tmp_store();
+        store
+            .save(
+                "p",
+                &OAuthToken::new("stale", None, now_secs() - 7200, Some(60)),
+            )
+            .unwrap();
+        let manager = OAuthTokenManager::new(store.clone());
+        let token = manager
+            .ensure_valid_with("p", 60, || async {
+                Ok(OAuthToken::new("renewed", None, now_secs(), Some(3600)))
+            })
+            .await
+            .expect("过期令牌应被重新获取");
+        assert_eq!(token.access_token, "renewed");
+        assert_eq!(store.load("p").expect("令牌应落盘").access_token, "renewed");
+    }
+
+    #[tokio::test]
+    async fn test_ensure_valid_with_concurrent_acquire_happens_once() {
+        let (store, _dir) = tmp_store();
+        let manager = OAuthTokenManager::new(store.clone());
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let mgr = manager.clone();
+        let counter = calls.clone();
+        let first = tokio::spawn(async move {
+            mgr.ensure_valid_with("p", 60, || async move {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                Ok(OAuthToken::new("once", None, now_secs(), Some(3600)))
+            })
+            .await
+        });
+        // 让第一个任务先拿到锁
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let mgr = manager.clone();
+        let counter = calls.clone();
+        let second = tokio::spawn(async move {
+            mgr.ensure_valid_with("p", 60, || async move {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(OAuthToken::new("twice", None, now_secs(), Some(3600)))
+            })
+            .await
+        });
+
+        let a = first.await.expect("任务不应 panic").expect("应拿到令牌");
+        let b = second.await.expect("任务不应 panic").expect("应拿到令牌");
+        assert_eq!(a.access_token, "once");
+        assert_eq!(
+            b.access_token, "once",
+            "后到的调用应复用先到者换取并落盘的令牌"
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "锁内双检应把并发获取收敛为一次"
+        );
     }
 }
