@@ -63,12 +63,13 @@
 
 ### 已知未接线（发布前复查登记，见报告 §11「P2 补漏」）
 
-复查结论：「对标规划已全部落地」**不成立**。四处「写了但没有生产接线」已实测确认，本版按现状发布，修复排下一批：
+复查结论：「对标规划已全部落地」**不成立**。四处「写了但没有生产接线」加一处「同一语义两套口径」已实测确认，本版按现状发布，修复排下一批：
 
 - OAuth `ensure_valid` 只有测试调用方；wenxin provider 走裸 `load`/`save`，刷新链路未接。
 - `context_snapshot` 只有 GUI 读写；CLI/TUI 恒传 `None`（`interactive.rs`/`repl/run.rs`/`tui.rs`/`slash/session.rs`），快照回读在主循环不可达。
 - GUI 执行器以 `permission_rules: Default::default()` 构建，`permissions.json` 在 GUI 路径从不读取；审批按钮只由 `isRunning` 把关，文件路径靠多字段猜测。
 - 任务图生产侧只发 `Created`/`Outcome`；`StateChanged`/`Checkpoint`/`AbortRequested`/`Restarted` 无生产者，`plan_restart` 仅测试可达。`generate_unified_patch` 的 `"patch"` 元数据同属只写不读。
+- 危险命令仍是双口径：`check_permission` 对危险命令返回 `Some(reason)`，执行器却是硬拒——同一件事两处语义，尚未收敛为单一尺子。
 
 ## [1.0.505] — 2026-10-25
 
