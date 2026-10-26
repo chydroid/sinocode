@@ -300,8 +300,14 @@ pub struct TaskEventLine {
 > `task/view.rs`（`TaskGraphWatch`：回放构建 + `advance` 增量推进，与 `replay` 同 seq 判据；
 > `get` / `tasks_in_conversation` / `children_of` 只读查询；`Arc` 引用计数卸载），
 > `task/tests_projection.rs` 含 ≥1000 次随机等价性测试与卸载断言。
-> 第 3 条「订阅接口（增量流）」**未实现**：当前无 TUI/GUI/CLI 消费方，按 §4.1 不提前造抽象，
-> 待 M5 接线时随消费方一起落地。
+> 第 3 条「订阅接口（增量流）」**已完成（增量流部分）** ——
+> `TaskGraphWatch::subscribe()` 返回 `tokio::sync::watch::Receiver<TaskGraphSnapshot>`，
+> `advance` / `try_advance` 成功分支 `send_replace` 推新快照；初始值 = 当前快照；
+> 视图卸载后 `Receiver::changed()` 报 `Err(Closed)`。`TaskConsumeView::subscribe()`
+> 转发同一通道，`consume_view_subscribe_forwards_snapshots` 单测覆盖。
+> **阻塞变化回调（等价 Pi `subscribeBlocked`）未做**：`Scheduler` 的阻塞原因
+> 仍是无状态纯函数（M4 约束，不写 `task_event`），未挂回调通道；当前消费方式
+> 为 pull（`TaskConsumeView` 每次现算），与 §4.1「不提前造抽象」一致。
 
 ### M4 — 调度与阻塞原因（2 天）
 
@@ -359,7 +365,10 @@ pub struct TaskEventLine {
 >   `MissingTask` 派生、`RestartLimit` 派生、渲染确定性）；
 > - CLI 消费入口 `/task-graph`（slash 分支 + `/help` 列表与详情 + Tab 补全），
 >   REPL 会话内直接可用；未装配（`--no-save`）时提示降级文案。
-> 仍**未做**：订阅式推送（增量流 / 阻塞变化回调，等价 Pi `subscribeBlocked`）。
+> 仍**未做**：阻塞变化回调（等价 Pi `subscribeBlocked`）——`Scheduler` 阻塞原因
+> 仍是无状态纯函数，未挂回调通道；当前消费方式为 pull（`TaskConsumeView` 每次
+> 现算），与 §4.1「不提前造抽象」一致。增量流推送（`subscribe()`）已随消费侧
+> 施工落地（见上），不重复计入。
 > 口径更新：事件已在主循环触发并随会话落盘，且可经 `/task-graph` 查询；
 > 任务图粒度为主任务级（每次 `AgentLoop::run` 一个 `agent-run` 主任务，无
 > per-conversation 子任务），故仍不宣称「完整任务图调度可用」。
