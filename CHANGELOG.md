@@ -6,9 +6,13 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
-## [Unreleased]
+## [1.0.506] — 2026-10-26
 
-### 改进：task graph 会话—任务映射 M2–M5 实施（事件回放底座 + 主循环接线 + 消费入口 /task-graph）
+本版按 Pi 对标报告（docs/pi-benchmark-deep-dive-2026-10-24.md）一次性收口 **§9 TUI 渲染与输入内核（§9.13–§9.23）**、**会话—任务映射 M2–M5 全链路**、**进程内扩展 SDK §7.8 M1–M3**、**`--mode rpc` 自动化控制面 §7.9 M1**、**Skills/命令校验 §7.5**，另补 GUI 模型下拉分组。
+
+全量门禁：`cargo test --workspace --lib --bins` 3,739 通过 / 0 失败 / 1 忽略；`cargo clippy --workspace --all-targets` 零错误；`cargo fmt --all` 干净；GUI `tsc --noEmit` 零错误 + vitest 383 通过 / 1 跳过；文件体积棘轮 494 文件、10 预警（无越过 6,000 行上限）。
+
+### 会话—任务映射（task graph M2–M5）
 
 专项规划 `docs/plan-task-graph-conversation-mapping.md`（M0–M1 已随 v1.0.505 落地）。
 
@@ -18,17 +22,53 @@
 - **M5 重启恢复（`task/restart.rs`）**：`plan_restart` 纯函数只读图、产出待落盘事件（图 = 事件流投影在重启路径同样成立）；`abandon_on_restart` 级联到全部后代，`restart_limit` 触顶转阻塞；端到端测试 `test_restart_recovery_matches_disk`（落盘 → 丢弃内存 → 重载 → 推导 → 再落盘 → 回放）。
 - **M5 主循环接线 + 宿主落盘（A1+A2）**：`run_loop.rs` 三处事件边界（run 入口 `Created`、正常收尾 `Completed`、错误分支 `Failed`）经 `TaskEventSink` 触发；宿主 `TaskEventHost` 原子分配 seq 并追加落盘（`SessionData.task_events`，老会话零迁移），CLI 侧 `attach_task_event_sink` 装配（`--no-save` 跳过、引擎重建仅重挂、失败仅告警不阻塞主流程）。
 - 持久化闭环（M1 后续）：`SessionData.task_events` 事件流落盘 + 15 处结构体初始化补齐 + 2 个集成测试（回放等价、老会话无字段不报错）。
-- **消费侧入口（本轮）**：`task/consume.rs` 新增 `TaskConsumeView`（`summary` 状态分布 / `lines` 每任务派生阻塞原因 / `render` 文本渲染），只读、无状态派生，阻塞原因由 M4 `Scheduler` 现算、不写任何 `task_event`；`TaskEventHost::consumption()` 暴露入口；CLI 新增 `/task-graph` 斜杠命令（含 `/help` 列表与详情、Tab 补全），未装配（`--no-save`）时降级提示；5 个单测（空图、状态分布、`MissingTask` 派生、`RestartLimit` 派生、渲染确定性）。
-- **订阅式增量流（本轮）**：`TaskGraphWatch` 挂 `tokio::sync::watch` 通道，`advance`/`try_advance` 成功即推新快照（初始值=当前快照，视图卸载后 receiver 报 `Closed`）；`TaskConsumeView::subscribe()` 转发同一通道；CLI/TUI/GUI 可据此做实时刷新。TUI 新增任务图面板（订阅驱动）；GUI 新增 `TaskGraphPanel`（`get_task_graph` command + 事件驱动刷新 + 10s 轮询兜底，经 TitleBar/命令面板/Editor tool-tab 三个入口挂载）。
-- 验证：core 库 2213 / CLI 129 测试全绿；GUI `tsc --noEmit` 零错误 + vitest 374 通过；fmt 检查通过；CLI 产物启动冒烟通过（`--version` EXIT=0）。
+- **消费侧入口**：`task/consume.rs` 新增 `TaskConsumeView`（`summary` 状态分布 / `lines` 每任务派生阻塞原因 / `render` 文本渲染），只读、无状态派生，阻塞原因由 M4 `Scheduler` 现算、不写任何 `task_event`；`TaskEventHost::consumption()` 暴露入口；CLI 新增 `/task-graph` 斜杠命令（含 `/help` 列表与详情、Tab 补全），未装配（`--no-save`）时降级提示；5 个单测（空图、状态分布、`MissingTask` 派生、`RestartLimit` 派生、渲染确定性）。
+- **订阅式增量流**：`TaskGraphWatch` 挂 `tokio::sync::watch` 通道，`advance`/`try_advance` 成功即推新快照（初始值=当前快照，视图卸载后 receiver 报 `Closed`）；`TaskConsumeView::subscribe()` 转发同一通道；TUI 侧新增任务图侧面板（`SidePanel::TaskGraph`，订阅失效检测 + draw 时 pull 现算）。
 - 口径说明：任务事件已随会话落盘、重启可回放，可经 `/task-graph`、TUI 面板、GUI `TaskGraphPanel` 只读查询；**订阅式推送（增量流）已落地**，但**阻塞变化回调（等价 Pi `subscribeBlocked`）未做**——阻塞原因仍由 `Scheduler` 无状态纯函数现算、消费者每次 pull；且任务图粒度为主任务级（无 per-conversation 子任务），故不宣称「完整任务图调度可用」。
 
-### 改进：收敛 §7 工具输出截断语义，避免把“保留入口”误读为废弃代码
+### TUI：渲染内核统一（§9.13–§9.16）
 
-- `web_fetch` 正文不再套用字节预算的 `truncate_output_smart`，改为 `truncate_web_text` 专用字符预算截断；截断标记计入用户 `max_length`，并在 UTF-8 字符边界保留头尾，避免中文内容按字节截断时产生不一致的字符数。
-- 修正 `truncate_output_smart` 的文档口径：当前仍有 10 个活跃生产调用点，分布在 `run_command` stdout/stderr、后台命令结果、MCP 撤销诊断与 web 错误页短预览；这些调用仍会作为模型结果返回，不是无用代码，也不是“非模型正文”。
-- 更新 Pi 差距报告 §7：旧函数保留尾部诊断语义，v2 已迁移搜索/列表/会话正文路径，web 正文改为专用字符截断；避免把三层不同责任的截断笼统描述为“第一层必然破坏结构”。
-- 验证：`truncate` 相关 17 个用例通过，`sinocode-tools` clippy 通过；`sinocode-cli` 用 `cargo check` 验证，未运行不存在的 `--lib` target。
+- **渲染快照测试（§9.13）**：`TestBackend` 驱动真实 `ui()` 管线，9 项快照钉住 CJK 折行不丢字、宽字符双列、超长无空格行、审批条 80 列四键完整可见、光标显示宽度、窄终端不 panic；顺带修掉输入框光标「按字符数当列数」导致的 CJK 错位。§9.8 的「审批条 54 字符」口径更正为实测 77 物理列（那是字符数不是列数）。
+- **ChatDocument 内容模型（§9.14）**：对话区行构建从 `render_chat_area` 整块平移为纯函数 `chat_doc::build`（含 `card_rows` 卡片首行映射）；App 侧 `chat_cache` + `sync_chat_cache` 按签名（含终端宽度）增量重建，渲染层从此「只画不改」，忘 sync 的调用方由 `debug_assert` 拦下。卡片聚焦滚动联动同时落地。
+- **自管折行（§9.15）**：新增 `tui/wrap.rs`（纯函数 + 10 项单测）接管 word wrap、CJK 硬折（宽字符整字挪行不拆半）、跨断点样式保持；宽度口径与 ratatui 同源（unicode-width），折行语义从此自己定义，不再随依赖版本漂移。滚动与聚焦联动回到物理行口径。
+- **零字符串拷贝（§9.16）**：新增 `tui/rows.rs` 自管行类型（span 文本 `Rc<str>`，构建期一次分配；`borrow_rows` 以 `Cow::Borrowed` 借用缓存构造 ratatui 行）——缓存命中路径每帧 `lines.clone()` 消失，每帧分配从 4N 降到 N，千行会话约 4× 改善。
+
+### TUI：键位与多行输入（§9.17–§9.23）
+
+- **键位表配置化（§9.17）**：24 个 `TuiAction` 声明式键位表 + `ModeSet` 按模式分发，支持 JSON 覆盖与同名冲突裁决（被摘除绑定的动作如实降级），`sinocode hotkeys` 导出当前生效表。底部提示条联动键位表：默认键位下三段文案逐字节保持历史硬编码（快照钉死、零视觉变化），一旦有动作被重绑或因冲突摘键，提示条改由键位表如实重排。
+- **多行输入缓冲（§9.18）**：新增 `InsertNewline`（默认 `Alt+Enter` + `Ctrl+J`，`Enter` 仍发送，默认行为零变化）；`Ctrl+K`/`Ctrl+U` 改行感知 Emacs kill（行尾剪 `\n` 与下行拼接，连按两次清空当前行）；输入框渲染接入与对话区同一条折行管线，高度 3..8 自适应。同时收口 §9.6/§9.13 登记的「含 `\n` 光标行号错位」。
+- **bracketed paste 多行粘贴（§9.19）**：TerminalGuard 开启括号粘贴模式（Drop 时关闭），终端整段粘贴合成一次 `Event::Paste` → 单帧插入（一次粘贴只记一次撤销）；CRLF 归一、剥尾换行，审批挂起与普通模式门控与按键一致。修掉此前「粘贴多行 = 逐行发送 Enter」的真缺陷。
+- **大段粘贴折叠占位符（§9.23）**：≥3 行且 ≥800 字节的粘贴不再原样铺满输入框——缓冲里只写私用区哨兵，显示投影为 `[粘贴 N 行]`/`[粘贴 N 字符]`（单独着色），光标左右移、退格、词移动/删词、移行一律按整段处理；`send_message` 前 `expand` 回原文，模型与对话记录只见原文。输入框高度回落到一行。
+- **diff 卡片化 + 面板联动（§9.20/§9.21）**：`write_file`/`edit_file` 的 ToolCallResult 解析 `--- 变更 diff ---` 段并入卡片展开体（行号右对齐格式先跳号再判符号，24 行截断，走零拷贝行管线），其他工具的 `+/-` 行不误读；Diff 面板内容跟随聚焦卡片（标题带目标文件），聚焦卡无 diff 段时明确告知，不回显别的调用的 diff；无聚焦卡时回落全局面板（旧行为不变）。
+- **↑↓ 移行（§9.22）**：`MoveLineUp/Down` 只在编辑态占用 `↑`/`↓`，按「显示列」对齐在缓冲内移动光标（CJK 宽度与渲染一致）；走到缓冲首/末行边缘回退为滚动对话——同一物理键按 mode 分发，无新增状态。
+
+### 扩展与自动化（§7.5/§7.8/§7.9）
+
+- **Skills/命令校验与参数补齐（§7.5）**：skill 名称/描述两档校验（坏 name——空、含路径分隔符或空白——拒绝加载，空描述/超长只告警保留，刻意不强推 kebab-case 以容忍中文 skill 名）；命令 frontmatter 改真 YAML 解析（`serde_yaml` 替换逐行前缀匹配，列表/引号/多行可解析；`argument-hint: [file]` 是 flow sequence，故收 `Value` 再还原字面）；新增参数替换 `expand_parameters`（`$1..$9` 分词、`${N:-默认}`、`$@`/`$ARGUMENTS` 兼容，`$N` 后不跟数字才匹配，UTF-8 边界安全）。`<available_skills>` XML 注入评估后不做（跨生态模板兼容项，无需求支撑）。
+- **进程内扩展 SDK M1–M3（§7.8）**：M1 Rust trait 内核（扩展点与宿主能力面）；M2 WASM 沙箱运行时（feature `extension-wasm` 门控，默认构建不引入依赖）；M3 manifest 分发与装配——`plugin.json` 的 `extension` 段解析（坏段宽容为 None 不阻断整包）、词法越界拒绝（绝对路径 / `..`）、`HOST_CAPABILITIES` 能力面核对、用户级 + 项目级目录发现；装配受**信任门**（未信任工作区的项目级 WASM 跳过，与 hooks 同闸；发现层返回全部、裁决在装配层，被拦的可见可诊断）与 **feature 门**（默认构建记 `SkippedNoFeature`，不阻断不静默）双重控制；加载失败记 `Failed` 并携可读原因；`plugin list` 在包行下补扩展能力行。版本协商走 interface 名内嵌版本 + 实例化期链接校验；安装链路零新增（整包复制天然带 `.wasm`）。
+- **CI 覆盖 feature 组合（§7.8 尾注）**：`ci.yml` 新增 `features` job——`sinocode-plugins --features extension-wasm` 的 clippy（`-D warnings`）+ 测试（WASM 沙箱验收 10 项）+ workspace 带 feature 的 `cargo check`；默认 job 永不编译 feature 门控代码，「开」的一面从此进门禁。
+- **`--mode rpc` JSONL 控制面 M1（§7.9）**：headless 循环重构为可复用地基（`AgentCore` + `TurnState` + `run_turn`，`run_headless` 变薄壳，事件序列与行为不变），rpc 与 headless 共享同一份循环；协议对齐 Pi（请求 `{id?, type, params}` 顶层 id、LF-only 严格 framing），四命令 `prompt`/`abort`/`get_state`/`get_messages`；busy 门（M1 不排队）、abort 双通道（取消令牌 + task abort）；stdin 逐行 → 分发 → 单一 mpsc → 单写 task，事件与响应不交错，工具日志走 tracing 不污染协议流。
+
+### GUI
+
+- **任务图消费入口**：后端 `get_task_graph` command（按会话 ID 查宿主，经 `TaskConsumeView` 派生只读快照）+ `TaskGraphDTO`；前端 `TaskGraphPanel`（summary 状态分布 + 任务行 + 阻塞原因），经 TitleBar 按钮 / 命令面板 / Editor tool-tab 三入口挂载；`agent-event` 驱动刷新 + 10s 轮询兜底。
+- **模型下拉按 provider 分组**：新增 `gui/src/utils/modelGroups.ts` 纯函数（`buildSelectModelGroups` / `splitMagpieSubgroups` / `magpieModelDisplayName`）+ 9 项单测；ChatPanel 与 Settings 共用同一套分组，Magpie 再按上游二级分组，选项 `title` 保留完整模型 ID，选择时持久化 `default_provider`。
+- **下线 dsh 免费网关引导**：移除设置页「在 Magpie 中接入 dsh 免费网关（可选）」引导块（SinoCode 不直接对接该第三方通道），CHANGELOG 同步删除对应条目。
+
+### 修复
+
+- **任务事件自死锁（此前事件从未推进到视图）**：`append_task_event` 持会话写锁时调用 `save_data`，后者再次获取同一把不可重入 `tokio Mutex` → 永久死锁；`TaskEventHost::emit_event` 的落盘任务永不完成，watch 永不推进，TUI/GUI 任务图面板恒为空图。改为 `save_data` 拆「持锁外壳 + `save_data_locked`」，锁内走无锁内部实现，保持读-改-写原子性。
+- **僵尸任务收口（TUI + core 两条生产路径）**：TUI 侧只有正常收尾与迭代上限发 `Outcome`，推理失败（Err 分支）与用户中止直接返回，任务图永久留 `Running`——现改由 App 在 spawn 前分配任务 ID 并经参数传入 `run_agent_loop`，Err 分支发 `Outcome(failed)`，`abort_inference_task` 真正 abort 后补发 `Outcome(aborted)`。core 侧 `AgentLoop::run` 的十余条提前退出路径（取消/总超时/无产出超时/卡死与低产出止损/推理失败/Idle 兜底）同样漏收口，现统一在最外层 `run` 成对创建/收口，按取消标记或结果类型发一次 `Outcome`，GUI 与 CLI REPL 主路径同时受益。
+- **死代码清理**：删除与 `types::new_agent_run_record` 重复的 task 侧实现。
+
+### 已知未接线（发布前复查登记，见报告 §11「P2 补漏」）
+
+复查结论：「对标规划已全部落地」**不成立**。四处「写了但没有生产接线」已实测确认，本版按现状发布，修复排下一批：
+
+- OAuth `ensure_valid` 只有测试调用方；wenxin provider 走裸 `load`/`save`，刷新链路未接。
+- `context_snapshot` 只有 GUI 读写；CLI/TUI 恒传 `None`（`interactive.rs`/`repl/run.rs`/`tui.rs`/`slash/session.rs`），快照回读在主循环不可达。
+- GUI 执行器以 `permission_rules: Default::default()` 构建，`permissions.json` 在 GUI 路径从不读取；审批按钮只由 `isRunning` 把关，文件路径靠多字段猜测。
+- 任务图生产侧只发 `Created`/`Outcome`；`StateChanged`/`Checkpoint`/`AbortRequested`/`Restarted` 无生产者，`plan_restart` 仅测试可达。`generate_unified_patch` 的 `"patch"` 元数据同属只写不读。
 
 ## [1.0.505] — 2026-10-25
 
