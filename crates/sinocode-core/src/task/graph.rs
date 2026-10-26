@@ -222,6 +222,7 @@ impl TaskGraph {
                 let next = if live_children > 0 {
                     TaskState::Completing {
                         outcome_status: outcome.status,
+                        message: outcome.message.clone(),
                     }
                 } else {
                     TaskState::Terminal(outcome.clone())
@@ -261,15 +262,19 @@ impl TaskGraph {
             .tasks
             .get(id)
             .ok_or_else(|| GraphError::UnknownTask(id.to_string()))?;
-        let TaskState::Completing { outcome_status } = record.state else {
-            return Ok(None);
+        let (outcome_status, message) = match &record.state {
+            TaskState::Completing {
+                outcome_status,
+                message,
+            } => (*outcome_status, message.clone()),
+            _ => return Ok(None),
         };
         if self.live_children(id) > 0 {
             return Ok(None);
         }
         Ok(Some(TaskState::Terminal(TaskOutcome {
             status: outcome_status,
-            message: record.state.outcome().and_then(|o| o.message.clone()),
+            message,
         })))
     }
 
@@ -393,7 +398,12 @@ fn check_transition(from: &TaskState, to: &TaskState) -> Result<(), GraphError> 
                 | TaskState::Completing { .. }
                 | TaskState::Terminal(_)
         ),
-        TaskState::Completing { .. } => matches!(to, TaskState::Terminal(_)),
+        // `Completing → Completing` 允许更新 outcome_status/message：
+        // 重启恢复把已产出 Completed 但仍在收尾的任务标记为 Aborted 时，
+        // 需要覆盖状态；否则该事件会被判为非法迁移而静默跳过。
+        TaskState::Completing { .. } => {
+            matches!(to, TaskState::Terminal(_) | TaskState::Completing { .. })
+        }
         TaskState::Terminal(_) => false,
     };
     if allowed {

@@ -157,7 +157,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
 
   // 持久化当前打开的会话标签页 ID 列表（排除默认空标签），用于下次启动时恢复
   const OPEN_SESSIONS_KEY = "sinocode:openSessions";
+  // 启动恢复完成前禁止持久化：挂载时 sessions 只有空白默认标签，
+  // 若此时写入会把上次保存的打开列表清空，后面的恢复 effect 读到空数组，
+  // 表现为「重启后标签页全部丢失」。
+  const openSessionsRestoredRef = useRef(false);
   useEffect(() => {
+    if (!openSessionsRestoredRef.current) return;
     const openIds = sessions
       .filter((s) => s.id !== "default")
       .map((s) => s.id);
@@ -1445,6 +1450,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       });
       setActiveSessionId(session.id);
       agent.clearEvents();
+      // 后端 resume 会 abort 正在运行的回合，但被 abort 的回合不会补发
+      // done/error 事件，isRunning 会永远停在 true（spinner 永转、输入被锁）。
+      // 载入历史即代表当前回合已被放弃，这里同步复位运行态。
+      agent.resetRunning();
       // 恢复会话的 tokenCount 和 contextUsage
       // 后端 get_session 返回 tokenCount 字段，用于恢复该会话的 Tokens 和 Ctx 使用率
       if (session.tokenCount !== undefined) {
@@ -1580,30 +1589,35 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   useEffect(() => {
     let cancelled = false;
     const doRestore = async () => {
-      let openIds: string[];
       try {
-        const raw = localStorage.getItem(OPEN_SESSIONS_KEY);
-        openIds = raw ? JSON.parse(raw) : [];
-      } catch {
-        return;
-      }
-      if (openIds.length === 0) return;
-
-      // 当前会话由 loadedSession 处理，跳过它（避免重复加载）
-      const currentId = loadedSession?.id;
-      const toRestore = currentId
-        ? openIds.filter((id) => id !== currentId)
-        : openIds;
-
-      for (const id of toRestore) {
-        if (cancelled) return;
+        let openIds: string[];
         try {
-          const detail = await invoke<SessionDetail>("get_session", { id });
-          if (cancelled) return;
-          await applyLoadedSession(detail, true);
+          const raw = localStorage.getItem(OPEN_SESSIONS_KEY);
+          openIds = raw ? JSON.parse(raw) : [];
         } catch {
-          // 会话可能已被删除，忽略
+          return;
         }
+        if (openIds.length === 0) return;
+
+        // 当前会话由 loadedSession 处理，跳过它（避免重复加载）
+        const currentId = loadedSession?.id;
+        const toRestore = currentId
+          ? openIds.filter((id) => id !== currentId)
+          : openIds;
+
+        for (const id of toRestore) {
+          if (cancelled) return;
+          try {
+            const detail = await invoke<SessionDetail>("get_session", { id });
+            if (cancelled) return;
+            await applyLoadedSession(detail, true);
+          } catch {
+            // 会话可能已被删除，忽略
+          }
+        }
+      } finally {
+        // 恢复结束（含无数据/失败）后才允许持久化，否则会把刚读到的列表清空
+        openSessionsRestoredRef.current = true;
       }
     };
     doRestore();
@@ -1630,6 +1644,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // 从历史下拉中选择会话：拉取详情并加载到当前聊天窗口
   const handleLoadFromHistory = useCallback(
     async (meta: SessionMetadata) => {
+      // 运行中不允许载入历史：后端 resume 会 abort 当前回合，但不会补发
+      // done/快照事件，前端 isRunning 永远保持 true（spinner 永久旋转、
+      // 输入被锁、本轮输出直接丢失）。先让用户停止当前运行。
+      if (agent.isRunning) {
+        toast("warning", t("chat.history.running_blocked"));
+        setHistoryOpen(false);
+        return;
+      }
       setHistoryOpen(false);
       try {
         const detail = await invoke<SessionDetail>("get_session", { id: meta.id });
@@ -1641,7 +1663,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         if (isMountedRef.current) toast("error", `${t("chat.session.resume_failed")}: ${e}`);
       }
     },
-    [applyLoadedSession, t]
+    [applyLoadedSession, t, agent.isRunning]
   );
 
   // 点击历史下拉外部时关闭下拉
@@ -2785,6 +2807,13 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     setSessions(remaining);
     if (activeSessionId === sessionId && remaining.length > 0) {
       setActiveSessionId(remaining[0].id);
+      // 同标签切换：关闭当前标签后必须让后端指针指向新的活动会话，
+      // 否则后续消息会被写进刚关闭的会话。
+      if (!agent.isRunning) {
+        void invoke("switch_session", { sessionId: remaining[0].id }).catch((e) => {
+          console.warn("切换后端会话失败:", e);
+        });
+      }
     }
   };
 
@@ -3275,6 +3304,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             {...accessibleClick(() => {
               setActiveSessionId(session.id);
               if (!agent.isRunning) {
+                // 同步后端「当前会话」指针：send_message / 历史镜像 / 审批通道
+                // 都以它为准，不同步会把切换后发的消息写进上一个会话。
+                void invoke("switch_session", { sessionId: session.id }).catch((e) => {
+                  console.warn("切换后端会话失败:", e);
+                });
                 agent.clearEvents();
                 // 恢复该会话的任务进度（clearEvents 会清空 taskSteps）：
                 // 标签切换不重新 get_session，直接从缓存事件流恢复

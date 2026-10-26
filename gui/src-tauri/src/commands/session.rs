@@ -559,6 +559,40 @@ pub(crate) async fn resume_session(
     }))
 }
 
+/// 轻量切换后端「当前会话」指针（会话标签切换用，不重载历史）
+///
+/// 前端切换标签只改本地 `activeSessionId`，消息已在内存中；但后端的
+/// `send_message`、历史镜像与审批通道都以 `current_session_id` 为准。
+/// 不同步的后果：切换标签后发出的消息会被写进**上一个**会话文件。
+/// 本命令只切指针 + 丢弃旧会话的实时镜像，不重载消息、不动 Agent
+/// （Agent 运行中直接拒绝，避免打断进行中的回合）。
+#[tauri::command]
+pub(crate) async fn switch_session(
+    state: tauri::State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<(), String> {
+    if state.agent_handle.read().await.is_some() {
+        return Err("Agent 正在运行，无法切换会话".to_string());
+    }
+    let old_sid = state.current_session_id.read().await.clone();
+    if old_sid.as_deref() == Some(session_id.as_str()) {
+        return Ok(());
+    }
+    if old_sid.is_some() {
+        spawn_lifecycle_hook(
+            &state,
+            sinocode_plugins::hooks::HookEvent::SessionStop,
+            old_sid,
+        );
+    }
+    // 与 resume_session 一致：旧会话的实时历史镜像必须丢弃，否则下一次
+    // 发消息会把旧会话的历史回填进新会话。
+    crate::persistence::discard_messages_mirror(&state.agent_messages_mirror).await;
+    *state.current_session_id.write().await = Some(session_id.clone());
+    save_last_session_id(&session_id).await;
+    Ok(())
+}
+
 /// R21-FIX-001/004: 保存工具调用决策状态（accept/reject）和迭代计数到当前会话
 /// 前端在用户点击"接受"或"拒绝"后调用，确保持久化到 session 文件
 #[tauri::command]

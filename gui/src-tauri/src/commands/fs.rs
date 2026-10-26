@@ -470,24 +470,55 @@ pub(crate) async fn open_in_explorer(
 /// 系统默认应用打开；若系统无关联应用则返回错误，前端据此提示用户，
 /// 避免将二进制内容读入编辑器显示为乱码。
 #[tauri::command]
-pub(crate) async fn open_path_external(path: String) -> Result<(), String> {
+pub(crate) async fn open_path_external(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<(), String> {
+    // 与 open_in_explorer 一致：路径必须先通过沙箱校验。
+    // 原实现把前端传入的 path 直接拼进 `cmd /c start "" <path>`，命令行走
+    // Rust 的转义规则只在含空格时加引号，因此文件名里的 `&`（Windows 合法
+    // 文件名字符）会被 cmd.exe 当作命令分隔符执行 —— 属于命令注入。
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, true).await?;
+
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let mut cmd = std::process::Command::new("cmd");
-        // start "" "path"：交给系统默认关联应用打开；引号包裹路径避免空格/特殊字符问题
-        cmd.args(["/c", "start", "", &path])
-            .creation_flags(CREATE_NO_WINDOW);
-        cmd.spawn()
-            .map_err(|e| format!("调用系统默认应用打开失败（可能没有关联的应用程序）: {}", e))?;
-        Ok(())
+        // 改用 ShellExecuteW：不经过 cmd.exe 解析，路径原样交给 Shell，
+        // 从根本上消除引号/特殊字符（& | ^ > < %）注入。
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let to_wide =
+            |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+        let file_w = to_wide(&validated.to_string_lossy());
+        let open_w = to_wide("open");
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(open_w.as_ptr()),
+                PCWSTR(file_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        // 返回值 >= 32 表示成功；否则是 SE_ERR_* 错误码
+        let code = result.0 as i32;
+        if code >= 32 {
+            Ok(())
+        } else {
+            Err(format!(
+                "调用系统默认应用打开失败（错误码 {}，可能没有关联的应用程序）",
+                code
+            ))
+        }
     }
 
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
-            .arg(&path)
+            .arg(&validated)
             .spawn()
             .map_err(|e| format!("打开失败（可能没有关联的应用程序）: {}", e))?;
         Ok(())
@@ -496,7 +527,7 @@ pub(crate) async fn open_path_external(path: String) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         std::process::Command::new("xdg-open")
-            .arg(&path)
+            .arg(&validated)
             .spawn()
             .map_err(|e| format!("打开失败（可能没有关联的应用程序）: {}", e))?;
         Ok(())

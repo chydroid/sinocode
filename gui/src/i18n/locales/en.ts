@@ -37,6 +37,7 @@ const en: TranslationDict = {
   "chat.history.empty": "No history yet",
   "chat.history.messages": "msgs",
   "chat.history.load_failed": "Failed to load history",
+  "chat.history.running_blocked": "The current conversation is still running. Stop it before switching sessions.",
   "chat.loading": "Loading...",
   "chat.nav.dots": "Conversation navigation (click to jump)",
 

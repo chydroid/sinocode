@@ -587,7 +587,7 @@ pub async fn download_and_install(release: &ReleaseInfo, current_exe: &Path) -> 
     );
 
     // 2. 下载文件
-    let temp_file = download_asset_with_progress(asset, None).await?;
+    let temp_file = download_asset_with_progress(asset, &release.version, None).await?;
 
     tracing::info!("下载完成: {}", temp_file.display());
 
@@ -596,7 +596,12 @@ pub async fn download_and_install(release: &ReleaseInfo, current_exe: &Path) -> 
     if let Some(sha_asset) = sha256_asset {
         tracing::info!("正在验证 SHA256 校验和...");
         let expected_sha256 = download_sha256_checksum(sha_asset).await?;
-        verify_sha256_file(&temp_file, &expected_sha256)?;
+        if let Err(e) = verify_sha256_file(&temp_file, &expected_sha256) {
+            // 校验失败必须清理临时文件：否则下次更新会命中“已完整下载”
+            // 早退分支，永远复用坏包并反复失败。
+            let _ = std::fs::remove_file(&temp_file);
+            return Err(e);
+        }
         tracing::info!("SHA256 校验通过");
     } else {
         tracing::warn!("未找到 SHA256 校验和文件，跳过校验");
@@ -749,6 +754,7 @@ fn verify_sha256_file(file_path: &Path, expected_checksum: &str) -> anyhow::Resu
 /// 下载附件（带进度回调）
 async fn download_asset_with_progress(
     asset: &AssetInfo,
+    version: &str,
     progress_callback: Option<&(dyn Fn(DownloadProgress) + Send + Sync)>,
 ) -> anyhow::Result<PathBuf> {
     let client = reqwest::Client::builder()
@@ -769,9 +775,11 @@ async fn download_asset_with_progress(
 
     let mut request = client.get(&asset.browser_download_url);
 
-    // 断点续传：检查是否有临时文件
+    // 断点续传：检查是否有临时文件。
+    // 文件名带版本号：附件名跨版本复用（sinocode-windows-x86_64.exe），
+    // 若只按附件名缓存，残留的旧版本完整文件会被当成“已下载完成”直接安装。
     let temp_dir = std::env::temp_dir();
-    let temp_path = temp_dir.join(format!("sinocode_update_{}", asset.name));
+    let temp_path = temp_dir.join(format!("sinocode_update_{}_{}", version, asset.name));
     let mut downloaded_bytes: u64 = 0;
 
     if temp_path.exists() {

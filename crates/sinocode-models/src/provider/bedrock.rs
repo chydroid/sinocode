@@ -829,12 +829,14 @@ impl Stream for BedrockSseStream {
                 return Poll::Ready(None);
             }
 
+            // 先守上限再提取，避免已取出的事件随 Pending 一起丢失
+            if iterations >= SSE_MAX_ITEMS_PER_POLL {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+
             if let Some(event_text) = extract_sse_event(&mut this.buffer) {
                 iterations += 1;
-                if iterations >= SSE_MAX_ITEMS_PER_POLL {
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
                 let mut event_type = "";
                 let mut data = "";
 

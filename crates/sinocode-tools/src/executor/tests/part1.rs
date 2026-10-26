@@ -2164,6 +2164,39 @@ fn test_path_lexically_within() {
     ));
 }
 
+/// `strip_prefix_compat` 必须与 `path_lexically_within` 同口径：
+/// 原生 `Path::strip_prefix` 在 Windows 上区分大小写，而包含性判断不区分，
+/// 两者不一致会让「路径在项目内」的判定在后续 strip 时失败。
+#[test]
+fn test_strip_prefix_compat_matches_within_semantics() {
+    use std::path::Path;
+
+    // Unix 语义（大小写敏感）下二者一致
+    let root = Path::new("/project");
+    assert_eq!(
+        super::strip_prefix_compat(Path::new("/project/src/main.rs"), root),
+        Some(Path::new("src/main.rs").to_path_buf())
+    );
+    assert_eq!(
+        super::strip_prefix_compat(Path::new("/other/x"), root),
+        None
+    );
+    assert_eq!(
+        super::strip_prefix_compat(root, root),
+        Some(Path::new("").to_path_buf())
+    );
+
+    // Windows 大小写不敏感：包含性为真时 strip 必须也成功
+    let root_w = Path::new("E:\\develop\\sinocode");
+    let full_w = Path::new("E:\\develop\\SinoCode\\gui\\src\\App.tsx");
+    assert!(super::path_lexically_within(full_w, root_w));
+    assert_eq!(
+        super::strip_prefix_compat(full_w, root_w),
+        Some(Path::new("gui/src/App.tsx").to_path_buf()),
+        "大小写不一致时 strip_prefix_compat 不应失去相对路径"
+    );
+}
+
 // ── R13-DEEP-004 回归：空 root 的「空真」语义 ──
 
 /// R13-DEEP-004：`path_lexically_within` 对空 root 的**空真**是**刻意行为**。
@@ -2634,6 +2667,35 @@ fn test_split_command_chain_multiple_separators() {
     assert_eq!(
         split_command_chain("a && b || c ; d"),
         vec!["a", "b", "c", "d"]
+    );
+}
+
+/// 换行是 POSIX shell / PowerShell 的命令分隔符：`split_whitespace` 会把
+/// 多行命令折叠成一个字符串，导致第二行的破坏性命令绕过危险检测。
+#[test]
+fn test_split_command_chain_newline_is_separator() {
+    assert_eq!(
+        split_command_chain("echo hi\nrm -rf /"),
+        vec!["echo hi", "rm -rf /"]
+    );
+    assert_eq!(
+        split_command_chain("echo hi\r\nrm -rf /"),
+        vec!["echo hi", "rm -rf /"]
+    );
+}
+
+/// 危险命令检测必须穿透换行：`echo ok\nrm -rf /` 的第二段是破坏性命令，
+/// 不能被当成一条无害命令放行。
+#[test]
+fn test_dangerous_command_detects_newline_bypass() {
+    let reason = dangerous_command_reason("echo ok\nrm -rf /");
+    assert!(
+        reason.is_some(),
+        "换行后的 rm -rf 必须被识别为危险命令，实际返回 None（绕过）"
+    );
+    assert!(
+        dangerous_command_reason("echo ok\r\nshutdown -h now").is_some(),
+        "CRLF 换行后的 shutdown 必须被识别"
     );
 }
 

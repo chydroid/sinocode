@@ -1301,8 +1301,15 @@ impl ModelRouter {
                 Ok(stream) => Ok(stream),
                 Err(e) => {
                     crate::provider_health::record_failure(&provider_name);
-                    if !is_model_unsupported_error(&format!("{}", e)) {
-                        return Err(e);
+                    let err_text = format!("{}", e);
+                    if !is_model_unsupported_error(&err_text) {
+                        // 与 chat_with_model / chat_stream_for_model 保持一致：
+                        // 配额、鉴权、5xx 等可切换错误也应尝试其余候选提供商，
+                        // 否则多 provider 冗余在主流式路径上形同虚设。
+                        let decision = crate::failover::classify_failover_error_message(&err_text);
+                        if !decision.should_switch_provider() {
+                            return Err(e);
+                        }
                     }
                     tracing::warn!(
                         "提供商 {} 声明支持模型 {} 但 API 拒绝（{}），流式推理尝试候选提供商",

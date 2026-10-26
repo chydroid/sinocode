@@ -6,6 +6,49 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.509] — 2026-10-27
+
+按第二轮代码审查报告（范围 `v1.0.506..0ca24738`，68 个变更文件、12 项发现）审查上一轮未覆盖的模块：任务事件流、会话持久化、模型供应商 SSE、CLI 交互、工具执行、GUI 会话切换。
+
+全量门禁：`cargo test --workspace --lib --bins` 3,775 通过 / 0 失败 / 1 忽略；`cargo clippy --workspace --all-targets` 零 error；改动文件 rustfmt 干净；GUI `tsc --noEmit` 零错误。
+
+### 修复
+
+- **任务事件 seq 分配与入队非原子（丢失待落盘事件）**：`TaskEventSink::emit` 先在 `next_seq` 锁内取号、再取 `pending` 队列锁入队，两把锁之间并发时高 seq 可能先入队、低 seq 后入队，顺序写者看到乱序即跳过，事件静默丢失。现在同一把 `pending` 锁内完成取号与入队，队列顺序与 seq 严格一致。
+- **`Completing` 迁移丢弃收尾消息**：`settle_completing` 与 `Completing` 状态此前不带 `message`，父任务收尾时模型给出的结论文案在落盘时消失；同时重启恢复路径把 `Completing` 重新判定时无法覆盖旧终态。现在 `TaskState::Completing { outcome_status, message }` 携带消息并按引用 clone 取用，允许 `Completing → Completing` 覆盖（重启时 Aborted 覆盖占位的 Completed）。
+- **会话镜像尾部半行被当作有效数据**：进程在追加写到一半时退出会留下半行，重载时 `MirrorState` 从半行解析出残缺条目，增量回放把后面的记录全部跳过。现在检测到 `truncated_tail_bytes > 0` 直接返回默认状态，触发整文件重写。
+- **会话镜像 `meta` 携带任务事件与上下文快照（文件膨胀）**：`meta_value` 之前把整份 `task_events` / `context_snapshot` 写进 meta 行，事件一多 meta 单行达数百 KB，每次追加都重写整行。现在 meta 只保留元数据，两项大字段不进镜像。
+- **`--resume` 不恢复上下文快照**：CLI 从会话文件重建 AgentLoop 后没有注入 `context_snapshot`，压缩摘要与分层摘要树全部丢失。现在 `from_data` 取快照并在引擎创建后 `restore_from_context_snapshot`。
+- **SSE 单次 poll 上限判断在事件解析之后（丢块）**：wenxin / anthropic / bedrock 三处把「单次读取已达上限」的判断放在 `extract_sse_event` 之后，缓冲区里恰好还有完整事件时被直接丢弃。现在先提取已有事件再判断上限。
+- **400 错误无条件禁用 `stream_options`**：openai 供应商任何 400 都会剥掉 `stream_options` 并停用该能力，鉴权/参数类 400 也被误判。现在仅当请求体确实带 `stream_options` 且返回 400 时才去参数重试，且只有重试成功才置 `stream_options_ok = false`；同时 `base_url` 统一 `trim_end_matches('/')` 避免双斜杠。
+- **重试循环末次多睡一轮**：`transport.rs` 在最后一次尝试失败后仍 `sleep` 再退出，最坏多等一个退避周期。改为 `attempt < max_retries` 才等待。
+- **failover 仅识别 model-unsupported 错误**：多供应商 `chat_stream` 只有「模型不支持」才切换，限流/上下文超限等本可切换的错误被直接抛给用户。现在按 `classify_failover_error_message` 判定，并把 `prompt is too long` / `prompt too long` 加入上下文超限标记。
+- **`--mode rpc` abort 取消全部轮次**：RPC 的取消令牌是单个共享 token，abort 会连带取消后续轮次。现在每轮持有子 token，abort 只取消当前轮。
+- **Ctrl+C 丢弃 AgentLoop 状态**：交互模式取消时直接丢弃 `agent_fut`，已产生的工具结果与消息不回填。现在 pin 住 future，`select!` 中取消 token 后仍继续驱动 future 至收尾。
+- **`/clear` 只清显示不清引擎**：清屏后 `agent_loop` 内消息、上下文快照、计划步骤仍在，下一轮把历史继续带回模型。现在三处一并清空。
+- **`/resume` 复用旧 AgentLoop**：切换会话时未先置空 `agent_loop` / `task_event_host`，旧引擎的落盘回调仍指向旧会话。现在先解绑再重建，并从 `data.context_snapshot` 恢复。
+- **`/save` 绕过会话存储**：手工拼 `SessionData` 落盘会丢掉 `created_at` / `config` / `snapshots` / `task_events` / `project_root`，且不更新当前会话 id，后续自动保存又写回旧文件。新增 `build_session_data` 复用同 ID 记录，`/save` 走 `store.load` + `save_data` 并回填 `session_id`。
+- **会话 ID 前缀按字节截断 panic**：`&meta.id[..8]` 在会话标题含中文时可能切在多字节字符中间。改用 `chars().take(8)`。
+- **`/help` 消息计数下溢**：`usize` 减法在消息数少于系统消息 + 近期消息时 panic，改为 `saturating_sub`。
+- **provider 确认提示卡死**：确认交互用了 `read_line` 之外的读取方式导致等待不到输入，改回 `read_line` 并清理多余 import。
+- **updater 临时文件跨版本残留 / 校验失败不回滚**：下载临时文件名不含版本，旧版本残留会与新版混淆；SHA256 失败留下的坏包下次被复用。现在文件名带版本，校验失败即删除。
+- **Dreaming 记忆未注入新建引擎**：记忆加载早于引擎创建，重建后未 `set_messages`，Dreaming 生成的初始消息丢失。现在引擎创建后回填。
+- **换行符绕过危险命令检测**：危险命令判定按 `;` `&&` `|` 分段，但 `\n` / `\r` 分隔的多条命令被当作一条整体匹配，`curl ... \n rm -rf /` 之类可绕过。现在 `split_command_chain` 增加换行分隔符，`is_dangerous_impl` 顶层先分段再逐段递归判定。
+- **后台输出 GBK 被截断**：后台进程用 `read_line` 读管道，Windows 控制台 GBK 输出含非 UTF-8 字节时整行读取失败，日志出现空行/丢内容。改为 `read_until(b'\n')` + `decode_output` 解码。
+- **后台进程保留期按启动时间计算**：清理条件用 `handle.started_at`，长跑任务刚结束就被移出表，用户拿不到结果。新增 `finished_at`，仅在结束后满 60 秒才清理。
+- **超时转后台后日志不再增长**：前台执行超时转后台时重建了日志文件，但读任务没有持有 `log_file`，后续输出全丢。现在把 handle 传入读任务同步追加，与 `spawn_background_process` 一致。
+- **进程树读线程可永久挂起**：`process_tree` 用 `join()` 等读线程，孙进程继承管道句柄时读端永不 EOF，命令卡死。改为 `mpsc` + 有界 `drain_with_timeout`（5s 宽限，超时先 `terminate` 再等 1s，仍无则丢弃），并 `drop` 句柄而非 `join`。
+- **MCP 并发请求响应被丢弃**：单 stdout 锁下按 id 匹配响应，不匹配的直接 `continue` 丢掉，另一并发 `call_tool` 只能空等 300s 超时。现在不匹配的响应按 id 暂存到 `early_responses`，对应请求到达时先取暂存。
+- **MCP stderr 截断切在多字节字符中间**：1MB 截断按字节切片可能落在字符边界内导致 panic，现在按 `is_char_boundary` 对齐。
+- **路径包含关系大小写口径不一致**：`resolve_path` / `check_path_permission` / `impl_core` 三处各用一套前缀比较，Windows 上盘符大小写不同即误判「越界」。新增 `strip_prefix_compat` 统一为「先剥离 verbatim 前缀 + 词法包含判定 + 按组件截断」。
+- **GUI `open_path_external` 命令注入**：Windows 走 `cmd /c start` 拼接用户路径，路径里的 `&` 可注入命令；且未校验路径是否在项目根内。现在先 `validate_path_within_root`，Windows 改 `ShellExecuteW` 直接打开，macOS/Linux 用 `open` / `xdg-open` 传参。
+- **GUI 全局替换破坏 CRLF**：`content.replace(old, new)` 会把 `\r\n` 归一为 `\n`，整文件换行风格被改写。改为 `split_inclusive('\n')` 逐段替换，保留原换行符。
+- **GUI 多文件替换用截断预览当原文**：`replace_in_files` 用 `m.preview`（trim 且 200 字符截断）作为 `old_text`，长行只替换到前 200 字符。现在按 `m.line` 回读磁盘真实整行。
+- **GUI 会话切换不同步后端指针**：关闭/切换标签只改前端 `activeSessionId`，后端 `current_session_id` 仍是旧会话，消息继续落到旧文件。新增 `switch_session` 命令（运行中拒绝切换、切换时触发 `SessionStop` 钩子、丢弃消息镜像、更新 `last_session_id`），前端在非运行态调用。
+- **GUI 启动时标签恢复被清空**：持久化 effect 在恢复完成前就把空标签列表写回存储，重启后标签全丢。新增 `openSessionsRestoredRef` 闸门，恢复结束（含异常）后才允许持久化。
+- **GUI 运行中载入历史卡「运行中」**：运行态下从历史载入会话只清事件不重置 `isRunning`。现在载入前拦截（提示先停止），并在 `applyLoadedSession` 内 `resetRunning()`。
+- 新增 3 项回归测试：换行符作为命令分隔符、换行绕过危险命令被拦截、`strip_prefix_compat` 的包含语义。
+
 ## [1.0.508] — 2026-10-27
 
 按代码审查报告（16 个变更文件、5 项发现）修复子代理分波调度与持久记忆的缺陷。1.0.507 的发行包构建早于本轮修复（CLI 产物时间戳先于修复落地），二进制不含这些改动；本版重新构建 CLI 与 GUI 发行包。

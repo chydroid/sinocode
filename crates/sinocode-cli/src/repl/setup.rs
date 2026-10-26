@@ -133,6 +133,16 @@ impl ReplSession {
             println!("[Dreaming] 已加载 {} 条相关记忆", memories.len());
         }
 
+        // 记忆必须注入 AgentLoop 内部历史：process_user_message 直接跑
+        // run_single() 并在结束后用 agent_loop.messages() 覆盖宿主镜像，
+        // 只放进 ReplSession.messages 的话，首轮请求根本看不到记忆，
+        // 日志却会误报“已加载”。
+        if let Some(al) = agent_loop.as_mut() {
+            if !initial_messages.is_empty() {
+                al.set_messages(initial_messages.clone());
+            }
+        }
+
         // 加载自定义斜杠命令（从 .sinocode/commands/*.md 和 .claude/commands/*.md）
         let custom_commands = sinocode_plugins::load_all_custom_commands(&project_dir);
         if !custom_commands.is_empty() {
@@ -166,7 +176,7 @@ impl ReplSession {
             project_dir,
             lazy_user_mcp: None,
             agent_running: Arc::new(AtomicBool::new(false)),
-            agent_cancel_token: None,
+            agent_cancel_token: Arc::new(std::sync::Mutex::new(None)),
             custom_commands,
             custom_agents,
             plugin_runtime,

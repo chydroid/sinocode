@@ -409,15 +409,20 @@ mod windows_impl {
             //
             // 读线程持有了管道句柄（take 走的是所有权，不是借用），因此超时分支
             // 直接返回 Err 也不会与后续 drop 竞争；Job 终止后写端关闭，线程随即 EOF。
-            let stdout_reader = child
-                .stdout
-                .take()
-                .map(|out| std::thread::spawn(move || drain_capped(out)));
-            let stderr_reader = child
-                .stderr
-                .take()
-                .map(|err| std::thread::spawn(move || drain_capped(err)));
-
+            let stdout_reader = child.stdout.take().map(|out| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let handle = std::thread::spawn(move || {
+                    let _ = tx.send(drain_capped(out));
+                });
+                (handle, rx)
+            });
+            let stderr_reader = child.stderr.take().map(|err| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let handle = std::thread::spawn(move || {
+                    let _ = tx.send(drain_capped(err));
+                });
+                (handle, rx)
+            });
             // 获取用于等待的同步句柄
             let sync_handle = unsafe {
                 OpenProcess(
@@ -465,16 +470,39 @@ mod windows_impl {
 
             let _ = unsafe { CloseHandle(sync_handle) };
 
-            // 进程已退出 → 管道写端全部关闭，此处 join 即「读到底」，与原先在主线程
-            // 上 read_to_end 的阻塞语义一致（不会更差）。
-            let stdout = match stdout_reader {
-                Some(h) => h.join().unwrap_or_else(|_| Vec::new()),
-                None => Vec::new(),
+            // 进程已退出 → 管道写端通常全部关闭，读线程随即 EOF。
+            //
+            // 但 Windows 下子进程创建的孙进程会继承管道写端句柄：子进程退出后
+            // 管道仍有写端存活，读线程的 `read` 不会返回 0，直接 `join` 会**永久
+            // 挂起**（整条 run_command 永不返回）。因此改为带超时的 channel 收集：
+            // 超时后终止整个 Job（捞出孙进程 → 写端关闭），再短暂等待一次；
+            // 仍拿不到就放弃已收集内容，读线程分离，不阻塞调用方。
+            const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+            let drain_with_timeout = |rx: std::sync::mpsc::Receiver<Vec<u8>>, label: &str| match rx
+                .recv_timeout(DRAIN_GRACE)
+            {
+                Ok(v) => v,
+                Err(_) => {
+                    warn!(
+                        "[run_cmd_win] {} 读线程 {:?} 内未结束（孙进程仍持有管道写端），终止 Job",
+                        label, DRAIN_GRACE
+                    );
+                    job.terminate(1);
+                    rx.recv_timeout(std::time::Duration::from_millis(1000))
+                        .unwrap_or_default()
+                }
             };
-            let stderr = match stderr_reader {
-                Some(h) => h.join().unwrap_or_else(|_| Vec::new()),
-                None => Vec::new(),
+            let (stdout, stdout_handle) = match stdout_reader {
+                Some((handle, rx)) => (drain_with_timeout(rx, "stdout"), Some(handle)),
+                None => (Vec::new(), None),
             };
+            let (stderr, stderr_handle) = match stderr_reader {
+                Some((handle, rx)) => (drain_with_timeout(rx, "stderr"), Some(handle)),
+                None => (Vec::new(), None),
+            };
+            // 读线程已通过 channel 交出结果，join 句柄无需等待（线程可能仍卡在
+            // 已终止进程的残留管道上，分离即可，不为此阻塞调用方）。
+            drop((stdout_handle, stderr_handle));
 
             let status = child.wait()?;
             debug!("[run_cmd_win] success elapsed={:?}", t0.elapsed());

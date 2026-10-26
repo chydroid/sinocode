@@ -1189,6 +1189,7 @@ Start-Sleep -Milliseconds 300
             commands::session::search_sessions,
             commands::session::export_session,
             commands::session::resume_session,
+            commands::session::switch_session,
             commands::session::save_tool_call_decisions,
             commands::session::get_task_graph,
             commands::session::new_session,

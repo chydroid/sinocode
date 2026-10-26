@@ -103,6 +103,9 @@ pub struct RpcSession {
     pub busy: Arc<AtomicBool>,
     /// 当前 turn 的 abort 句柄（abort 命令消费）
     pub current_turn: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
+    /// 当前 turn 的取消令牌（只 cancel 本轮的 child token；
+    /// 直接 cancel 根令牌会让之后的 child_token 一出生即被取消）
+    pub current_cancel: Arc<Mutex<Option<tokio_util::sync::CancellationToken>>>,
 }
 
 impl RpcSession {
@@ -113,6 +116,7 @@ impl RpcSession {
             state: Arc::new(Mutex::new(TurnState::default())),
             busy: Arc::new(AtomicBool::new(false)),
             current_turn: Arc::new(Mutex::new(None)),
+            current_cancel: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -216,8 +220,10 @@ impl RpcSession {
         let core = self.core.clone();
         let state = self.state.clone();
         let busy = self.busy.clone();
+        let current_cancel = self.current_cancel.clone();
         let out = out.clone();
         let id_owned = id.map(|s| s.to_string());
+        *self.current_cancel.lock().await = Some(cancel.clone());
 
         let handle = tokio::spawn(async move {
             let sink = |event: &HeadlessEvent| {
@@ -241,6 +247,7 @@ impl RpcSession {
             .await;
             drop(state_guard);
             busy.store(false, Ordering::SeqCst);
+            *current_cancel.lock().await = None;
             let _ = out.send(response(
                 id_owned.as_deref(),
                 "prompt",
@@ -258,7 +265,11 @@ impl RpcSession {
     async fn handle_abort(&self, id: Option<&str>, out: &mpsc::UnboundedSender<RpcOutbound>) {
         let running = self.busy.load(Ordering::SeqCst);
         if running {
-            self.core.cancellation.cancel();
+            // 只取消本轮 child token。cancel 根令牌会把后续 child_token
+            // 也永久置为已取消，导致 abort 之后所有 prompt 一启动就中止。
+            if let Some(token) = self.current_cancel.lock().await.take() {
+                token.cancel();
+            }
             if let Some(handle) = self.current_turn.lock().await.take() {
                 handle.abort();
             }

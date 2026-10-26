@@ -35,6 +35,7 @@ const zhCN = {
   "chat.history.empty": "暂无历史对话",
   "chat.history.messages": "条消息",
   "chat.history.load_failed": "加载对话历史失败",
+  "chat.history.running_blocked": "当前对话正在运行，请先停止后再切换到其他会话",
   "chat.loading": "加载中...",
   "chat.nav.dots": "对话导航（点击跳转到对应轮次）",
 

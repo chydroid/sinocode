@@ -197,7 +197,7 @@ impl OpenAiProvider {
 #[async_trait]
 impl ModelProvider for OpenAiProvider {
     async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
-        let url = format!("{}/chat/completions", self.config.base_url);
+        let url = format!("{}/chat/completions", self.config.base_url.trim_end_matches('/'));
 
         // 条件性构建请求体，避免包含 null 字段
         let mut body = serde_json::json!({
@@ -273,7 +273,7 @@ impl ModelProvider for OpenAiProvider {
         request: ChatRequest,
     ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
     {
-        let url = format!("{}/chat/completions", self.config.base_url);
+        let url = format!("{}/chat/completions", self.config.base_url.trim_end_matches('/'));
 
         // 条件性构建请求体，避免包含 null 字段
         let mut body = serde_json::json!({
@@ -385,10 +385,12 @@ impl ModelProvider for OpenAiProvider {
                 //
                 //   重试成功 → 确认为参数性问题，禁用 stream_options，后续不再携带；
                 //   重试仍失败 → 再判定是否为认证/凭证类失败并上抛，供上层切换备用提供商。
-                if err_msg.contains("400") || err_msg.contains("Bad Request") {
-                    // 记录该 provider 疑似不支持 stream_options，此后流式请求不再发送，
-                    // 避免每次都触发一次 400 往返。
-                    self.stream_options_ok.store(false, Ordering::Relaxed);
+                if (err_msg.contains("400") || err_msg.contains("Bad Request"))
+                    && body.get("stream_options").is_some()
+                {
+                    // 只有本次请求确实携带了 stream_options 才值得去掉重试；
+                    // 否则 400 与参数无关（模型名/上下文/tool schema 等），
+                    // 原样重发只会白白多一次注定失败的往返。
                     body.as_object_mut().map(|m| m.remove("stream_options"));
 
                     let retried = tokio::time::timeout(
@@ -405,6 +407,10 @@ impl ModelProvider for OpenAiProvider {
 
                     match retried {
                         Ok(Ok(resp)) => {
+                            // 重试成功才能确认是参数性问题：此时才永久禁用，
+                            // 避免一次无关的 400 让后续所有请求都丢掉 include_usage，
+                            // 导致流式 token/成本统计长期归零。
+                            self.stream_options_ok.store(false, Ordering::Relaxed);
                             // 自适应成功（已确认该提供商不支持 stream_options，后续不再发送）。
                             // 这是诊断信息，不是用户需要担心的警告，避免惊扰。
                             tracing::info!(

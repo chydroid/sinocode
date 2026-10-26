@@ -1,56 +1,87 @@
 use super::*;
 
+/// 构造待落盘的会话数据：若已有同 ID 会话，则保留其创建时间、配置、快照栈、
+/// 任务事件流等运行态，只覆盖消息/上下文快照/更新时间。
+///
+/// 此前 `/save` 与 REPL 退出保存都按“新会话”构造并整份覆盖，
+/// `--resume` 后退出会把旧会话的任务事件流、创建时间、撤销快照与配置全部清空。
+pub(crate) fn build_session_data(
+    existing: Option<sinocode_core::session_store::SessionData>,
+    id: String,
+    title: Option<String>,
+    messages: Vec<sinocode_models::types::ChatMessage>,
+    context_snapshot: Option<sinocode_core::context::ContextSnapshot>,
+    status: sinocode_core::session::SessionStatus,
+) -> sinocode_core::session_store::SessionData {
+    let now = chrono::Utc::now();
+    match existing {
+        Some(mut data) => {
+            data.id = id;
+            data.updated_at = now;
+            data.status = status;
+            data.messages = messages;
+            data.context_snapshot = context_snapshot;
+            if data.title.is_none() {
+                data.title = title;
+            }
+            data
+        }
+        None => sinocode_core::session_store::SessionData {
+            id,
+            title,
+            created_at: now,
+            updated_at: now,
+            status,
+            config: sinocode_core::session::SessionConfig::default(),
+            messages,
+            snapshots: Vec::new(),
+            snapshot_index: 0,
+            events: None,
+            parent_session_id: None,
+            agent_loop_state: None,
+            model: None,
+            interrupt_reason: None,
+            context_snapshot,
+            iteration_count: 0,
+            tool_call_decisions: std::collections::HashMap::new(),
+            rewind_undo_snapshot: None,
+            task_events: Vec::new(),
+            project_root: None,
+        },
+    }
+}
+
 /// 保存当前会话到 JSON 文件
-pub(crate) async fn handle_save_session(session: &ReplSession) {
+pub(crate) async fn handle_save_session(session: &mut ReplSession) {
     match SessionStore::default_path() {
-        Ok(_store) => {
+        Ok(store) => {
             // 使用当前消息的第一条用户消息作为标题
             let title = session
                 .messages
                 .iter()
                 .find(|m| m.role == "user")
                 .map(|m| truncate_str(&m.content.as_text(), 50));
-            let session_id = sinocode_core::generate_session_id(None);
-            let now = chrono::Utc::now();
-            let data = sinocode_core::session_store::SessionData {
-                id: session_id.clone(),
+            // 复用当前会话 ID：每次 /save 新生成会把同一对话复制成多份，
+            // 且退出自动保存还会再写一份。
+            let session_id = session
+                .session_id
+                .clone()
+                .unwrap_or_else(|| sinocode_core::generate_session_id(None));
+            let existing = store.load(&session_id).await.ok();
+            let data = build_session_data(
+                existing,
+                session_id.clone(),
                 title,
-                created_at: now,
-                updated_at: now,
-                status: sinocode_core::session::SessionStatus::WaitingForUser,
-                config: sinocode_core::session::SessionConfig::default(),
-                messages: session.messages.clone(),
-                snapshots: Vec::new(),
-                snapshot_index: 0,
-                events: None,
-                parent_session_id: None,
-                agent_loop_state: None,
-                model: None,
-                interrupt_reason: None,
-                // R-FIX-2026-10-26（CLI 补齐）：落盘上下文快照，resume 时可恢复压缩历史
-                context_snapshot: session.current_context_snapshot().await,
-
-                iteration_count: 0,
-
-                tool_call_decisions: std::collections::HashMap::new(),
-                rewind_undo_snapshot: None,
-                // 新导出/保存的会话：尚无任务事件流
-                task_events: Vec::new(),
-                project_root: None,
-            };
-            match serde_json::to_string_pretty(&data) {
-                Ok(json) => {
-                    // 直接写入文件
-                    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-                    let dir = home.join(".sinocode").join("sessions");
-                    let _ = std::fs::create_dir_all(&dir);
-                    let path = dir.join(format!("{}.json", session_id));
-                    match std::fs::write(&path, json) {
-                        Ok(_) => println!("✅ 会话已保存 (ID: {})", session_id),
-                        Err(e) => println!("[错误] 保存会话失败: {}", e),
-                    }
+                session.messages.clone(),
+                session.current_context_snapshot().await,
+                sinocode_core::session::SessionStatus::WaitingForUser,
+            );
+            match store.save_data(&data).await {
+                Ok(_) => {
+                    session.session_id = Some(session_id.clone());
+                    println!("✅ 会话已保存 (ID: {})", session_id);
                 }
-                Err(e) => println!("[错误] 序列化会话失败: {}", e),
+                Err(e) => println!("[错误] 保存会话失败: {}", e),
             }
         }
         Err(e) => println!("[错误] 无法初始化会话存储: {}", e),

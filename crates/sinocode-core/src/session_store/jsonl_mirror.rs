@@ -117,7 +117,17 @@ fn hash_value(value: &Value) -> u64 {
 fn meta_value(data: &SessionData) -> CoreResult<Value> {
     let mut value = serde_json::to_value(data).map_err(CoreError::SerializationError)?;
     if let Some(obj) = value.as_object_mut() {
-        for key in ["messages", "events", "snapshots", "rewind_undo_snapshot"] {
+        // `task_events` 会随每次 sync 整段复制，长会话下镜像体积按
+        // “保存次数 × 事件条数” 膨胀；它与快照栈同属镜像不承载的运行态，
+        // 一并剔除（反序列化侧均有 serde default）。
+        for key in [
+            "messages",
+            "events",
+            "snapshots",
+            "rewind_undo_snapshot",
+            "task_events",
+            "context_snapshot",
+        ] {
             obj.remove(key);
         }
     }
@@ -353,12 +363,17 @@ impl SessionStore {
         let state = if path.exists() {
             match tokio::fs::read_to_string(path).await {
                 Ok(text) => match scan_mirror(&text, false) {
-                    Ok(scan) if scan.header_present => MirrorState {
-                        header_present: true,
-                        meta_present: scan.meta_present,
-                        count: scan.count,
-                        last_hash: scan.last_hash,
-                    },
+                    // 尾部半行（崩溃截断）不能直接续写：append 会把新记录粘到
+                    // 半行之后形成坏行，后续所有 scan/verify 都失败。
+                    // 返回默认状态即触发 `write_mirror_full` 整体重写。
+                    Ok(scan) if scan.header_present && scan.truncated_tail_bytes == 0 => {
+                        MirrorState {
+                            header_present: true,
+                            meta_present: scan.meta_present,
+                            count: scan.count,
+                            last_hash: scan.last_hash,
+                        }
+                    }
                     Ok(_) => MirrorState::default(),
                     Err(e) => {
                         debug!("已有 JSONL 镜像不可用，将整体重写: {}", e);

@@ -810,6 +810,7 @@ impl Session {
         // 重建上下文 token 使用量：会话恢复时 ContextManager 为空，
         // 需要从消息历史估算已用 token，防止恢复后误判上下文余量
         let messages_for_rebuild = data.messages.clone();
+        let context_snapshot = data.context_snapshot.clone();
         let mut context = ContextManager::new(
             TokenBudget::for_model(context_window),
             context_window * 3 / 4,
@@ -826,6 +827,12 @@ impl Session {
                 let mut loop_ = AgentLoop::new(agent_config, provider, executor);
                 // 同步消息到 AgentLoop，否则恢复的 AgentLoop 消息为空
                 loop_.set_messages(data.messages.clone());
+                // 恢复压缩历史（摘要 / 分层摘要树 / 压缩次数）。
+                // 此前 from_data 忽略 context_snapshot，只有 CLI/GUI 各自手工兜底，
+                // 通过公开 API 恢复的调用方会静默丢失压缩状态。
+                if let Some(ref snapshot) = context_snapshot {
+                    loop_.restore_from_context_snapshot(snapshot);
+                }
                 // 恢复持久化的 Agent Loop 运行时状态（迭代次数、连续超时计数等）
                 if let Some(saved_state) = data.agent_loop_state {
                     loop_.restore_loop_state(saved_state);

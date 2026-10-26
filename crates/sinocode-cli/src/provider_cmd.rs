@@ -289,11 +289,13 @@ fn confirm_plaintext(args: &ProviderAddArgs, path: &std::path::Path) -> Result<(
     if !crate::tty_enabled() {
         bail!("非交互式终端无法确认明文落盘。确认无误后请加 --yes 显式授权。");
     }
-    use std::io::{Read, Write};
+    use std::io::Write;
     print!("确认继续？输入 y 继续: ");
     let _ = std::io::stdout().flush();
     let mut answer = String::new();
-    std::io::stdin().read_to_string(&mut answer)?;
+    // 必须用 read_line：read_to_string 会一直阻塞到 EOF（Ctrl+Z/Ctrl+D），
+    // 交互式确认表现为命令卡死。
+    std::io::stdin().read_line(&mut answer)?;
     let answer = answer.trim().to_lowercase();
     if answer != "y" && answer != "yes" {
         bail!("已取消");
@@ -572,14 +574,15 @@ fn handle_remove(name: &str, yes: bool) -> Result<()> {
         if !crate::tty_enabled() {
             bail!("删除 provider 是破坏性操作，非交互式环境请显式加 --yes");
         }
-        use std::io::{Read, Write};
+        use std::io::Write;
         print!(
             "确认删除 provider '{}'（含其明文密钥记录）？输入 y 继续: ",
             name
         );
         let _ = std::io::stdout().flush();
         let mut answer = String::new();
-        std::io::stdin().read_to_string(&mut answer)?;
+        // 只读一行（read_to_string 会等 EOF，交互式确认会卡住）
+        std::io::stdin().read_line(&mut answer)?;
         if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
             println!("已取消");
             return Ok(());

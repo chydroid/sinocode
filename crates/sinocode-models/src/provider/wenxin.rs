@@ -491,13 +491,15 @@ impl Stream for WenxinSseStream {
                 return Poll::Ready(None);
             }
 
+            // 先守上限再提取，避免已取出的事件随 Pending 一起丢失
+            if iterations >= SSE_MAX_ITEMS_PER_POLL {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+
             // 尝试从缓冲区提取完整的 SSE 事件
             if let Some(event_text) = extract_sse_event(&mut this.buffer) {
                 iterations += 1;
-                if iterations >= SSE_MAX_ITEMS_PER_POLL {
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
                 for line in event_text.lines() {
                     if let Some(data) = line.strip_prefix("data: ") {
                         let data = data.trim();

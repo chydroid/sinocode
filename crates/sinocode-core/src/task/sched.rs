@@ -313,7 +313,8 @@ mod tests {
     #[test]
     fn completing_and_terminal_are_not_runnable() {
         assert!(!TaskState::Completing {
-            outcome_status: crate::task::types::OutcomeStatus::Completed
+            outcome_status: crate::task::types::OutcomeStatus::Completed,
+            message: None
         }
         .is_runnable());
         assert!(!TaskState::Terminal(crate::task::types::TaskOutcome::completed()).is_runnable());

@@ -350,7 +350,11 @@ impl ReplSession {
             .rev()
             .collect();
 
-        let compacted_count = msg_count - system_msgs.len() - recent_msgs.len();
+        // 用饱和减法：系统消息与最近 4 条可能重叠/总和超过总数
+        // （如 7 条消息中有 6 条 system），直接相减会 usize 下溢 panic。
+        let compacted_count = msg_count
+            .saturating_sub(system_msgs.len())
+            .saturating_sub(recent_msgs.len());
         self.messages = system_msgs;
         self.messages.push(ChatMessage::system(format!(
             "[上下文摘要] 已压缩 {} 条早期消息",

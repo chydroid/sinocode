@@ -10,7 +10,7 @@ mod handlers;
 
 mod plugin;
 
-mod session;
+pub(crate) mod session;
 
 // 重导出各子模块 handler，供 handle_slash_command 及外部 bare-name 调用
 
@@ -29,7 +29,14 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
     if let Some((slash_cmd, slash_args)) = SlashCommand::parse(cmd) {
         match slash_cmd {
             SlashCommand::Clear => {
+                // 只清宿主镜像不够：真正送模型的是 AgentLoop 内部历史，
+                // 下一轮 run_single 仍会带着旧上下文，且结束后会把旧历史写回镜像。
                 session.messages.clear();
+                if let Some(agent_loop) = session.agent_loop.as_mut() {
+                    agent_loop.set_messages(Vec::new());
+                }
+                *session.context_snapshot.write().await = None;
+                session.planned_steps.clear();
                 session.total_prompt_tokens = 0;
                 session.total_completion_tokens = 0;
                 println!("对话历史已清空");
@@ -800,16 +807,28 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                         if !session_id.is_empty() {
                             match store.load(&session_id).await {
                                 Ok(data) => {
-                                    session.messages = data.messages;
+                                    session.messages = data.messages.clone();
                                     session.session_id = Some(session_id.clone());
                                     sinocode_core::process_title::set_client_session_title(
                                         &session_id,
                                     );
+                                    // 先丢弃当前引擎，避免 rebuild 把**旧会话**的
+                                    // 压缩快照搬运到目标会话；随后恢复目标会话自己的快照。
+                                    session.agent_loop = None;
+                                    // 任务事件宿主绑定旧 session_id，必须重建，
+                                    // 否则恢复后的事件继续写入旧会话文件。
+                                    session.task_event_host = None;
+                                    session.planned_steps.clear();
                                     // 重建引擎并回灌历史（复用 rebuild 的子代理重注入/审批通道重连）
                                     session.rebuild_agent_loop();
                                     if let Some(ref mut al) = session.agent_loop {
                                         al.set_messages(session.messages.clone());
+                                        if let Some(ref snapshot) = data.context_snapshot {
+                                            al.restore_from_context_snapshot(snapshot);
+                                        }
                                     }
+                                    *session.context_snapshot.write().await =
+                                        data.context_snapshot.clone();
                                     match &data.title {
                                         Some(t) => println!(
                                             "📂 已恢复会话: {} (ID: {}, {} 条消息)",
@@ -856,11 +875,10 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                                 for (i, meta) in sessions.iter().enumerate() {
                                     let title = meta.title.as_deref().unwrap_or("(未命名)");
                                     let time = meta.updated_at.format("%Y-%m-%d %H:%M");
-                                    let preview_id = if meta.id.len() > 8 {
-                                        &meta.id[..8]
-                                    } else {
-                                        &meta.id
-                                    };
+                                    // 按字符截断：会话 ID 理论上可能含非 ASCII
+                                    // （用户自定义/导入），按字节 &id[..8] 会 panic
+                                    let preview_id: String =
+                                        meta.id.chars().take(8).collect();
                                     println!(
                                         "  {:>3}. [{}] {} ({} 条消息, {:?}) {}",
                                         i + 1,
@@ -887,11 +905,10 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                                 for (i, meta) in sessions.iter().enumerate() {
                                     let title = meta.title.as_deref().unwrap_or("(未命名)");
                                     let time = meta.updated_at.format("%Y-%m-%d %H:%M");
-                                    let preview_id = if meta.id.len() > 8 {
-                                        &meta.id[..8]
-                                    } else {
-                                        &meta.id
-                                    };
+                                    // 按字符截断：会话 ID 理论上可能含非 ASCII
+                                    // （用户自定义/导入），按字节 &id[..8] 会 panic
+                                    let preview_id: String =
+                                        meta.id.chars().take(8).collect();
                                     println!(
                                         "  {:>3}. [{}] {} ({} 条消息, {:?}) {}",
                                         i + 1,

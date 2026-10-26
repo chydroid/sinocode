@@ -272,6 +272,12 @@ struct StdioMcpClient {
     next_id: Arc<AtomicU64>,
     /// 正在等待响应的请求的取消令牌
     pending_requests: Arc<RwLock<HashMap<u64, CancellationToken>>>,
+    /// 已被某个并发请求「代读」下来、尚未被对应请求取走的 JSON-RPC 响应。
+    ///
+    /// 并发调用共享同一个 stdout：持锁读到的是别人的响应时若直接丢弃，
+    /// 对应请求会一直等它的行（最长 300s 超时）——响应永远不再出现。
+    /// 按 id 暂存即可在对方拿锁后立即取回。
+    early_responses: Arc<Mutex<HashMap<u64, serde_json::Value>>>,
     /// 进度通知发送端（可选，用于转发 notifications/progress 到前端）
     progress_tx: Option<mpsc::UnboundedSender<ProgressNotification>>,
 }
@@ -315,6 +321,7 @@ impl StdioMcpClient {
             tools: Vec::new(),
             next_id: Arc::new(AtomicU64::new(1)),
             pending_requests: Arc::new(RwLock::new(HashMap::new())),
+            early_responses: Arc::new(Mutex::new(HashMap::new())),
             progress_tx: None,
         }
     }
@@ -423,8 +430,13 @@ impl StdioMcpClient {
                             output.push_str(&s);
                             // 限制缓冲区大小，防止内存泄漏
                             if output.len() > 1024 * 1024 {
-                                // 保留最后 1MB
-                                let drain = output.len() - 1024 * 1024;
+                                // 保留最后 1MB；drain 边界必须落在字符边界上，
+                                // 否则中文/emoji 日志被 1MB 阈值从中间切断会 panic，
+                                // stderr 读取任务随后终止、诊断输出全部丢失。
+                                let mut drain = output.len() - 1024 * 1024;
+                                while drain < output.len() && !output.is_char_boundary(drain) {
+                                    drain += 1;
+                                }
                                 output.drain(..drain);
                             }
                         }
@@ -757,8 +769,21 @@ impl StdioMcpClient {
         let pending_requests = self.pending_requests.clone();
 
         // 读取响应，跳过通知消息
-        let response = {
+        let response = 'resp: {
             let mut stdout_guard = stdout.lock().await;
+            // 先取回被并发请求「代读」并暂存的响应（见 early_responses 字段注释）。
+            // 必须在持 stdout 锁后取：暂存操作总是在持该锁期间发生。
+            if let Some(cached) = self.early_responses.lock().await.remove(&id) {
+                match serde_json::from_value::<JsonRpcResponse>(cached) {
+                    Ok(r) => break 'resp r,
+                    Err(e) => {
+                        return Err(ToolError::Internal(format!(
+                            "解析 MCP 服务器响应失败: {}",
+                            e
+                        )))
+                    }
+                }
+            }
             // R4.3c: 连续 ID 不匹配计数器，防止高频通知/异常服务器导致无限循环
             let mut mismatch_count = 0u32;
             const MAX_MISMATCH: u32 = 50;
@@ -922,7 +947,38 @@ impl StdioMcpClient {
                     continue;
                 }
 
-                // 这是正常响应，解析为 JsonRpcResponse
+                // 验证响应 ID 匹配请求 ID，防止乱序响应导致错误结果。
+                //
+                // 注意必须在解析成 JsonRpcResponse **之前**判断：并发调用共用
+                // 同一个 stdout 锁，本请求可能先读到「别人的」响应。直接丢弃会
+                // 让那个请求再也等不到自己的响应（空耗到 300s 超时）。
+                // 按 id 暂存到 early_responses，对方拿锁后即可取回。
+                let resp_id = response.get("id").and_then(|v| v.as_u64());
+                if resp_id != Some(id) {
+                    if let Some(other_id) = resp_id {
+                        self.early_responses
+                            .lock()
+                            .await
+                            .insert(other_id, response.clone());
+                    }
+                    mismatch_count += 1;
+                    if mismatch_count >= MAX_MISMATCH {
+                        return Err(ToolError::Internal(format!(
+                            "MCP 响应 ID 连续 {} 次不匹配 (期望 {}), 服务器可能异常",
+                            mismatch_count, id
+                        )));
+                    }
+                    tracing::warn!(
+                        "MCP 响应 ID 不匹配: 期望 {}, 实际 {:?}, 暂存给对应请求 ({}/{})",
+                        id,
+                        resp_id,
+                        mismatch_count,
+                        MAX_MISMATCH
+                    );
+                    continue;
+                }
+
+                // 这是本请求的正常响应，解析为 JsonRpcResponse
                 let response: JsonRpcResponse = serde_json::from_value(response).map_err(|e| {
                     ToolError::Internal(format!(
                         "解析 MCP 服务器响应失败: {} (原始内容: {:?})",
@@ -937,25 +993,6 @@ impl StdioMcpClient {
                         "MCP 服务器返回非 2.0 版本的 JSON-RPC 响应: {}",
                         response.jsonrpc
                     );
-                }
-
-                // 验证响应 ID 匹配请求 ID，防止乱序响应导致错误结果
-                if response.id != Some(id) {
-                    mismatch_count += 1;
-                    if mismatch_count >= MAX_MISMATCH {
-                        return Err(ToolError::Internal(format!(
-                            "MCP 响应 ID 连续 {} 次不匹配 (期望 {}), 服务器可能异常",
-                            mismatch_count, id
-                        )));
-                    }
-                    tracing::warn!(
-                        "MCP 响应 ID 不匹配: 期望 {}, 实际 {:?}, 跳过 ({}/{})",
-                        id,
-                        response.id,
-                        mismatch_count,
-                        MAX_MISMATCH
-                    );
-                    continue;
                 }
 
                 break response;

@@ -586,7 +586,9 @@ impl ToolExecutor {
         if path.is_absolute() && !is_full_permission_mode {
             let normalized_working = strip_verbatim_prefix(&normalize_path(&working_dir));
             let normalized_path = strip_verbatim_prefix(&normalize_path(path));
-            if !normalized_path.starts_with(&normalized_working) {
+            // 与 resolve_path 同一口径（Windows 忽略大小写），否则小写盘符/
+            // 目录名差异会让真正可访问的路径被误判为沙箱外而反复弹审批框。
+            if !super::format_helpers::path_lexically_within(&normalized_path, &normalized_working) {
                 return Some(format!(
                     "目标路径在项目根目录之外（沙箱外）: {}（项目根目录: {}）。\
                      请在权限对话框中选择「本次允许」或「加入白名单」后继续。",
@@ -641,9 +643,8 @@ impl ToolExecutor {
 
         let full_path = normalize_path(&working_dir.join(path));
         let root_normalized = normalize_path(&working_dir);
-        let relative_to_root = full_path
-            .strip_prefix(&root_normalized)
-            .unwrap_or(&full_path)
+        let relative_to_root = super::format_helpers::strip_prefix_compat(&full_path, &root_normalized)
+            .unwrap_or_else(|| full_path.clone())
             .to_string_lossy()
             .replace('\\', "/");
         if Self::is_protected_file_hit(

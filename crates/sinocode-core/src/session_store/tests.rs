@@ -1317,7 +1317,8 @@ async fn test_restart_recovery_matches_disk() {
         matches!(
             parent.state,
             TaskState::Completing {
-                outcome_status: OutcomeStatus::Aborted
+                outcome_status: OutcomeStatus::Aborted,
+                ..
             }
         ),
         "父任务应处于 Completing(aborted)，实际 {:?}",

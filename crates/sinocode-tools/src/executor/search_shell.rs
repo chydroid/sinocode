@@ -517,6 +517,21 @@ pub fn dangerous_command_reason(command: &str) -> Option<String> {
 ///   实质破坏命令，在任何语言里都不可能是良性操作，必须拦截——防止"PS 特征"
 ///   被用来绕过 POSIX 危险命令拦截（v1.0.413 安全加固，复盘 412 的 PS 特征降火）。
 pub(super) fn is_dangerous_impl(command: &str, depth: u32, ps_context: bool) -> bool {
+    // 换行在 POSIX sh / PowerShell 中都是命令分隔符，但 split_whitespace
+    // 会把 `echo ok\nrm -rf /` 折叠成 `echo ok rm -rf /`，导致精确匹配与
+    // 前缀判定全部失效（白名单只看首命令时更是直接放行）。
+    // 顶层先按链拆分逐段判定；整串判定仍保留，避免丢失 `curl ... | sh` 类模式。
+    if depth == 0 {
+        let segments = split_command_chain(command);
+        if segments.len() > 1
+            && segments
+                .iter()
+                .any(|segment| is_dangerous_impl(segment, depth, ps_context))
+        {
+            return true;
+        }
+    }
+
     let cmd_lower = command.to_lowercase();
     // 归一化空白：将连续空白压缩为单空格，堵住 `|  sh`/`|sh` 等绕过
     let cmd_normalized: String = cmd_lower.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -908,6 +923,16 @@ pub(super) fn split_command_chain(command: &str) -> Vec<String> {
         if ch == '\'' || ch == '"' {
             quote_char = Some(ch);
             current.push(ch);
+            continue;
+        }
+
+        // 换行也是命令分隔符（POSIX sh 与 PowerShell 均支持多行语句）。
+        // 不拆分会让白名单只看到首命令，危险命令随之静默执行。
+        if ch == '\n' || ch == '\r' {
+            if !current.trim().is_empty() {
+                result.push(current.trim().to_string());
+            }
+            current.clear();
             continue;
         }
 

@@ -255,28 +255,30 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
                 // 不在 readline 状态，未安装 SIGINT handler，Ctrl+C 触发默认行为
                 // 直接终止进程，导致未保存的对话丢失，与"Ctrl+C 中断推理"的提示矛盾。
                 //
-                // 修复：用 `tokio::select!` 同时等待消息处理和 ctrl_c 信号。
-                // - ctrl_c 触发时：若推理运行中则 interrupt_agent 并 continue，
-                //   否则退出 REPL
-                // - 消息处理完成时：走原逻辑
-                // tokio::signal::ctrl_c() future 可安全丢弃（cancel-safe）。
-                let msg_result = tokio::select! {
-                    biased;
-                    _ = tokio::signal::ctrl_c() => {
-                        if session.is_agent_running() {
-                            session.interrupt_agent();
-                            println!("\n[中断] 正在取消当前推理...");
-                            // 等待推理真正停止，避免状态错乱
-                            while session.is_agent_running() {
-                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                // 修复：pin 住消息处理 future，用 `tokio::select!` 同时等待 ctrl_c。
+                // ctrl_c 触发时只取消本轮令牌，**不能丢弃 future**：
+                // 丢弃会让 spawn 出的推理任务失去 JoinHandle，AgentLoop 随任务结束被
+                // drop，`self.agent_loop` 永久为 None，本轮消息也不会同步进历史。
+                let cancel_slot = session.agent_cancel_token.clone();
+                let agent_fut = session.process_user_message(trimmed);
+                tokio::pin!(agent_fut);
+                let msg_result = loop {
+                    tokio::select! {
+                        biased;
+                        _ = tokio::signal::ctrl_c() => {
+                            let token = cancel_slot
+                                .lock()
+                                .ok()
+                                .and_then(|mut guard| guard.take());
+                            if let Some(token) = token {
+                                token.cancel();
+                                println!("\n[中断] 正在取消当前推理...");
+                            } else {
+                                println!("\n[中断] 推理正在收尾，请稍候...");
                             }
-                            continue;
-                        } else {
-                            println!("\n再见！");
-                            break;
                         }
+                        r = &mut agent_fut => break r,
                     }
-                    r = session.process_user_message(trimmed) => r,
                 };
                 if let Err(e) = msg_result {
                     println!("[错误] 处理消息失败: {}", e);
@@ -314,43 +316,27 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
             .unwrap_or_else(|| sinocode_core::generate_session_id(None));
         match sinocode_core::session_store::SessionStore::default_path() {
             Ok(store) => {
-                let now = chrono::Utc::now();
-                let session_data = sinocode_core::session_store::SessionData {
-                    id: session_id.clone(),
-                    title: session
-                        .messages
-                        .first()
-                        .and_then(|m| match &m.content {
-                            sinocode_models::types::MessageContent::Text(t) => {
-                                Some(t.chars().take(50).collect())
-                            }
-                            _ => None,
-                        })
-                        .or_else(|| Some("未命名会话".to_string())),
-                    created_at: now,
-                    updated_at: now,
-                    status: sinocode_core::session::SessionStatus::Completed,
-                    config: sinocode_core::session::SessionConfig::default(),
-                    messages: session.messages.clone(),
-                    snapshots: Vec::new(),
-                    snapshot_index: 0,
-                    events: None,
-                    parent_session_id: None,
-                    agent_loop_state: None,
-                    model: None,
-                    interrupt_reason: None,
-                    // R-FIX-2026-10-26（CLI 补齐）：落盘上下文快照，
-                    // 使压缩历史（摘要 / 分层摘要树 / 压缩次数）在下次 --resume 时可恢复
-                    context_snapshot: session.current_context_snapshot().await,
-
-                    iteration_count: 0,
-
-                    tool_call_decisions: std::collections::HashMap::new(),
-                    rewind_undo_snapshot: None,
-                    // 自动保存的新会话：尚无任务事件流
-                    task_events: Vec::new(),
-                    project_root: None,
-                };
+                // 与磁盘已有数据合并：`--resume` 复用旧 ID 时，不能把
+                // created_at/config/snapshots/task_events/project_root 重置。
+                let existing = store.load(&session_id).await.ok();
+                let title = session
+                    .messages
+                    .first()
+                    .and_then(|m| match &m.content {
+                        sinocode_models::types::MessageContent::Text(t) => {
+                            Some(t.chars().take(50).collect())
+                        }
+                        _ => None,
+                    })
+                    .or_else(|| Some("未命名会话".to_string()));
+                let session_data = crate::slash::session::build_session_data(
+                    existing,
+                    session_id.clone(),
+                    title,
+                    session.messages.clone(),
+                    session.current_context_snapshot().await,
+                    sinocode_core::session::SessionStatus::Completed,
+                );
                 match store.save_data(&session_data).await {
                     Ok(_) => println!("[会话已自动保存，ID: {}]", session_id),
                     Err(e) => eprintln!("[警告] 自动保存会话失败: {}", e),

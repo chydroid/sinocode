@@ -574,7 +574,7 @@ impl AnthropicProvider {
 #[async_trait]
 impl ModelProvider for AnthropicProvider {
     async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
-        let url = format!("{}/messages", self.config.base_url);
+        let url = format!("{}/messages", self.config.base_url.trim_end_matches('/'));
 
         // R1.3g: Anthropic 扩展思考启用时 temperature 必须为 1.0，否则 API 返回 400
         let thinking_enabled = request
@@ -785,7 +785,7 @@ impl ModelProvider for AnthropicProvider {
         request: ChatRequest,
     ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
     {
-        let url = format!("{}/messages", self.config.base_url);
+        let url = format!("{}/messages", self.config.base_url.trim_end_matches('/'));
 
         // R3.3a: Anthropic 扩展思考启用时 temperature 必须为 1.0，否则 API 返回 400
         // （与 chat() 方法保持一致，修复 R1.3g 回归）
@@ -1199,13 +1199,17 @@ impl Stream for AnthropicSseStream {
                 return Poll::Ready(None);
             }
 
+            // 先守上限再提取：extract_sse_event 会把事件移出缓冲区，
+            // 若提取后再判上限，该事件会随 Pending 一起丢失
+            // （丢 text_delta 缺字、丢 input_json_delta 参数残缺）。
+            if iterations >= SSE_MAX_ITEMS_PER_POLL {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+
             // 尝试从缓冲区提取完整的 SSE 事件
             if let Some(event_text) = extract_sse_event(&mut this.buffer) {
                 iterations += 1;
-                if iterations >= SSE_MAX_ITEMS_PER_POLL {
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
                 // 解析 SSE 事件中的 event 和 data 行
                 let mut event_type = "";
                 let mut data = "";

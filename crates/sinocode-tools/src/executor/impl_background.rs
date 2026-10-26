@@ -300,21 +300,24 @@ impl ToolExecutor {
             let log = log_file.clone();
             tokio::spawn(async move {
                 let mut reader = tokio::io::BufReader::new(stdout);
-                let mut line = String::new();
+                let mut raw = Vec::new();
                 loop {
-                    line.clear();
-                    match reader.read_line(&mut line).await {
+                    raw.clear();
+                    // 不能按 UTF-8 行读取：GBK/cp936 输出会返回 InvalidData
+                    // 并被当作“流结束”，后续输出全部丢失。
+                    match reader.read_until(b'\n', &mut raw).await {
                         Ok(0) => break, // EOF
                         Ok(_) => {
+                            let text = crate::decode_output(&raw);
                             // v1.0.439：同步落盘（忽略失败，落盘只是增强手段）
                             if let Some(lf) = &log {
                                 use std::io::Write;
                                 let mut f = lf.lock().await;
-                                let _ = f.write_all(line.as_bytes());
+                                let _ = f.write_all(text.as_bytes());
                                 let _ = f.flush();
                             }
                             let mut guard = buf.lock().await;
-                            guard.push_str(&line);
+                            guard.push_str(&text);
                             // 限制缓冲区大小，防止无限增长（最多 1MB）
                             if guard.len() > 1_048_576 {
                                 // R5-BUG-010 修复：原实现截断到 1MB，截断后缓冲区
@@ -357,21 +360,22 @@ impl ToolExecutor {
             let log = log_file.clone();
             tokio::spawn(async move {
                 let mut reader = tokio::io::BufReader::new(stderr);
-                let mut line = String::new();
+                let mut raw = Vec::new();
                 loop {
-                    line.clear();
-                    match reader.read_line(&mut line).await {
+                    raw.clear();
+                    match reader.read_until(b'\n', &mut raw).await {
                         Ok(0) => break,
                         Ok(_) => {
+                            let text = crate::decode_output(&raw);
                             // v1.0.439：同步落盘
                             if let Some(lf) = &log {
                                 use std::io::Write;
                                 let mut f = lf.lock().await;
-                                let _ = f.write_all(line.as_bytes());
+                                let _ = f.write_all(text.as_bytes());
                                 let _ = f.flush();
                             }
                             let mut guard = buf.lock().await;
-                            guard.push_str(&line);
+                            guard.push_str(&text);
                             if guard.len() > 1_048_576 {
                                 // R5-BUG-010 修复：同上，截断到 900KB 预留余量
                                 const TARGET_SIZE: usize = 900_000;
@@ -409,6 +413,7 @@ impl ToolExecutor {
             stdout: stdout_buf,
             stderr: stderr_buf,
             finished: false,
+            finished_at: None,
             exit_code: None,
         };
 
@@ -476,15 +481,48 @@ impl ToolExecutor {
         // v1.0.439：与 spawn_background_process 一致，记录 OS PID 并落盘输出。
         // 超时转后台的路径同样要能用 taskkill / kill 终止、用 read_file 看输出。
         let pid = child.id();
-        // 先留一份副本供日志补写（下面两者会被 move 进 Arc 缓冲区）
-        let stdout_seed = stdout_content.clone();
-        let stderr_seed = stderr_content.clone();
+        let id = self
+            .background_process_counter
+            .fetch_add(1, Ordering::Relaxed);
+        let log_path = self.background_log_path(id);
+        // 先落盘头部 + 已捕获输出，再把同一个文件句柄交给读任务继续追加。
+        // 此前只写一次种子，移交后台后的新输出只进内存缓冲、日志不再增长，
+        // 而超时提示却让模型「read_file 读日志（实时追加）」——引导到了空文件。
+        // 与 spawn_background_process 一致：truncate 而非 append，防止同名
+        // 日志跨运行复用时旧内容被误读为本次输出（2026-10-23 实证）。
+        let log_file: Option<Arc<Mutex<std::fs::File>>> = log_path.as_ref().and_then(|lp| {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(lp)
+                .ok()?;
+            let _ = writeln!(
+                f,
+                "# bg-{} started_at={} cwd={}",
+                id,
+                chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+                cwd
+            );
+            let _ = writeln!(f, "# command: {}", command);
+            let _ = f.write_all(stdout_content.as_bytes());
+            if !stdout_content.is_empty() && !stdout_content.ends_with('\n') {
+                let _ = f.write_all(b"\n");
+            }
+            let _ = f.write_all(stderr_content.as_bytes());
+            let _ = f.flush();
+            Some(Arc::new(Mutex::new(f)))
+        });
+
         let stdout_buf: OutputBuffer = Arc::new(Mutex::new(stdout_content));
         let stderr_buf: OutputBuffer = Arc::new(Mutex::new(stderr_content));
 
-        // 继续把 stdout/stderr 的剩余输出读进已移交的缓冲区（保留 BufReader 已缓冲字节）
+        // 继续把 stdout/stderr 的剩余输出读进已移交的缓冲区（保留 BufReader 已缓冲字节），
+        // 同时追加到日志文件，保证 read_file 看到的是持续增长的真实输出。
         {
             let out = stdout_buf.clone();
+            let log = log_file.clone();
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut reader = stdout_reader;
@@ -499,6 +537,13 @@ impl ToolExecutor {
                                 &buf[..]
                             };
                             let text = crate::decode_output(line_bytes);
+                            if let Some(lf) = &log {
+                                use std::io::Write;
+                                let mut f = lf.lock().await;
+                                let _ = f.write_all(text.as_bytes());
+                                let _ = f.write_all(b"\n");
+                                let _ = f.flush();
+                            }
                             let mut guard = out.lock().await;
                             Self::append_bg_line(&mut guard, &text);
                         }
@@ -509,6 +554,7 @@ impl ToolExecutor {
         }
         {
             let out = stderr_buf.clone();
+            let log = log_file.clone();
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut reader = stderr_reader;
@@ -523,6 +569,13 @@ impl ToolExecutor {
                                 &buf[..]
                             };
                             let text = crate::decode_output(line_bytes);
+                            if let Some(lf) = &log {
+                                use std::io::Write;
+                                let mut f = lf.lock().await;
+                                let _ = f.write_all(text.as_bytes());
+                                let _ = f.write_all(b"\n");
+                                let _ = f.flush();
+                            }
                             let mut guard = out.lock().await;
                             Self::append_bg_line(&mut guard, &text);
                         }
@@ -532,49 +585,19 @@ impl ToolExecutor {
             });
         }
 
-        let id = self
-            .background_process_counter
-            .fetch_add(1, Ordering::Relaxed);
         let handle = BackgroundProcessHandle {
             child,
             pid,
-            command: command.clone(),
-            cwd: cwd.clone(),
+            command,
+            cwd,
             started_at: Instant::now(),
             stdout: stdout_buf,
             stderr: stderr_buf,
             finished: false,
+            finished_at: None,
             exit_code: None,
         };
         self.background_processes.lock().await.insert(id, handle);
-        let log_path = self.background_log_path(id);
-        // 已捕获的部分输出先补写进日志，避免模型读到不完整的开头。
-        // 与 spawn_background_process 一致：truncate 而非 append，防止同名
-        // 日志跨运行复用时旧内容被误读为本次输出（2026-10-23 实证）。
-        if let Some(lp) = &log_path {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(lp)
-            {
-                let _ = writeln!(
-                    f,
-                    "# bg-{} started_at={} cwd={}",
-                    id,
-                    chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
-                    cwd
-                );
-                let _ = writeln!(f, "# command: {}", command);
-                let _ = f.write_all(stdout_seed.as_bytes());
-                if !stdout_seed.is_empty() && !stdout_seed.ends_with('\n') {
-                    let _ = f.write_all(b"\n");
-                }
-                let _ = f.write_all(stderr_seed.as_bytes());
-                let _ = f.flush();
-            }
-        }
         BackgroundLaunch { id, pid, log_path }
     }
 
@@ -605,11 +628,13 @@ impl ToolExecutor {
                         match handle.child.try_wait() {
                             Ok(Some(status)) => {
                                 handle.finished = true;
+                                handle.finished_at = Some(Instant::now());
                                 handle.exit_code = status.code();
                             }
                             Ok(None) => {}
                             Err(e) => {
                                 handle.finished = true;
+                                handle.finished_at = Some(Instant::now());
                                 handle.exit_code = None;
                                 // 错误信息稍后在释放锁后写入 stderr，避免在此 await
                                 let stderr_buf = handle.stderr.clone();
@@ -700,11 +725,13 @@ impl ToolExecutor {
                         match handle.child.try_wait() {
                             Ok(Some(status)) => {
                                 handle.finished = true;
+                                handle.finished_at = Some(Instant::now());
                                 handle.exit_code = status.code();
                             }
                             Ok(None) => {}
                             Err(e) => {
                                 handle.finished = true;
+                                handle.finished_at = Some(Instant::now());
                                 handle.exit_code = None;
                                 let stderr_buf = handle.stderr.clone();
                                 tokio::spawn(async move {
@@ -714,7 +741,13 @@ impl ToolExecutor {
                             }
                         }
                     }
-                    if handle.finished && handle.started_at.elapsed().as_secs() > 60 {
+                    // 保留期按「完成时刻」起算：若按启动时刻，长任务一结束
+                    // 就因已运行 >60 秒被立即清理，模型再也查不到终态。
+                    let expired = handle
+                        .finished_at
+                        .map(|t| t.elapsed().as_secs() > 60)
+                        .unwrap_or(false);
+                    if handle.finished && expired {
                         to_remove.push(id);
                     } else {
                         snaps.push((

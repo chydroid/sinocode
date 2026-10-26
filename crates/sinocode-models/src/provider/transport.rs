@@ -304,7 +304,9 @@ pub(super) async fn request_with_retry(
                     Some(false) => false, // 服务端显式禁止重试（即使是 5xx）
                     None => is_transient, // 无头：按默认状态码分类
                 };
-                if retryable {
+                // 最后一次尝试不再 sleep：否则本应立即返回的错误会额外等待
+                // 8~60 秒，并丢掉响应体里区分“配额/超窗/鉴权”的关键信息。
+                if retryable && attempt < max_retries {
                     // 优先解析 Retry-After 头
                     let server_hint = parse_retry_after(response.headers());
                     // P0-3：使用 retry_delay_capped（60s 上限），对齐 Pi provider-retry

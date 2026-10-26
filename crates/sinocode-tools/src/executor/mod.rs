@@ -371,6 +371,9 @@ struct BackgroundProcessHandle {
     stderr: OutputBuffer,
     /// 是否已完成
     finished: bool,
+    /// 完成时间（用于按「完成时刻」而非「启动时刻」计算保留期，
+    /// 否则启动早于 60 秒的长任务一结束就会被立刻清理，终态再也查不到）
+    finished_at: Option<Instant>,
     /// 退出码
     exit_code: Option<i32>,
 }

@@ -33,7 +33,12 @@ impl ReplSession {
     /// 让循环顶部的 `is_cancelled()` 检查生效并优雅退出。
     pub(crate) fn interrupt_agent(&mut self) {
         // 优先触发取消令牌（让正在 run_single 中 await 的循环立即响应）
-        if let Some(token) = self.agent_cancel_token.take() {
+        if let Some(token) = self
+            .agent_cancel_token
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+        {
             token.cancel();
         }
         // 兼容标志：部分简化循环路径仍读取 agent_running
@@ -354,7 +359,9 @@ impl ReplSession {
             // Bug C1 修复：在 spawn 前 clone cancellation_token 保存到 self，
             // Ctrl+C 时 interrupt_agent 可调用 token.cancel() 让 run_single
             // 顶部的 is_cancelled() 检查生效
-            self.agent_cancel_token = Some(agent_loop.cancellation_token().clone());
+            if let Ok(mut guard) = self.agent_cancel_token.lock() {
+                *guard = Some(agent_loop.cancellation_token().clone());
+            }
 
             // 并发执行：run_single 在后台运行，process_agent_events 实时消费事件
             // Agent 完成后通知事件消费者进入“排空模式”。
@@ -389,7 +396,9 @@ impl ReplSession {
 
             // Bug C1 修复：推理结束（无论成功失败）后清理取消令牌，
             // 避免下一轮 Ctrl+C 误触发已结束任务的 token
-            self.agent_cancel_token = None;
+            if let Ok(mut guard) = self.agent_cancel_token.lock() {
+                *guard = None;
+            }
 
             let result = inner_result;
 

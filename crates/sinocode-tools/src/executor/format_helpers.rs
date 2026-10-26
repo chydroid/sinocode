@@ -476,6 +476,23 @@ pub(super) fn path_lexically_within(full: &Path, root: &Path) -> bool {
     true
 }
 
+/// 与 [`path_lexically_within`] 同口径的 `strip_prefix`：返回 `full` 相对 `root`
+/// 的剩余路径（组件逐一比较，Windows 忽略大小写）。
+///
+/// 原生 `Path::strip_prefix` 是**大小写敏感**的，与 `path_lexically_within`
+/// （Windows 忽略大小写）口径不一致：同一路径可能被判「在项目内」却 strip 失败。
+/// 后果有二：① `resolve_path` 误报「路径转换失败」拒绝合法访问；
+/// ② 受保护文件检查拿到绝对路径做相对比较 → `.env` 等敏感文件保护静默失效。
+pub(super) fn strip_prefix_compat(full: &Path, root: &Path) -> Option<PathBuf> {
+    let full = strip_verbatim_prefix(full);
+    let root = strip_verbatim_prefix(root);
+    if !path_lexically_within(&full, &root) {
+        return None;
+    }
+    let root_len = root.components().count();
+    Some(full.components().skip(root_len).collect())
+}
+
 /// 解析文件路径，将相对路径解析为基于工作目录的绝对路径，
 /// 并验证路径不会逃逸出工作目录（防止路径遍历攻击）
 ///
@@ -548,7 +565,8 @@ pub(crate) fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult
             == "full";
         let root_normalized = strip_verbatim_prefix(&normalize_path(&working_dir));
         let full_path_normalized = strip_verbatim_prefix(&full_path);
-        if let Ok(relative_to_root) = full_path_normalized.strip_prefix(&root_normalized) {
+        if let Some(relative_to_root) = strip_prefix_compat(&full_path_normalized, &root_normalized)
+        {
             let relative_str = relative_to_root.to_string_lossy().replace('\\', "/");
             if ToolExecutor::is_protected_file_hit(
                 full_permission,
@@ -586,10 +604,13 @@ pub(crate) fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult
         let normalized_working = strip_verbatim_prefix(&normalize_path(&working_dir));
         let normalized_path = strip_verbatim_prefix(&normalize_path(path));
         if path_lexically_within(&normalized_path, &normalized_working) {
-            // 绝对路径在项目根目录内，转为相对路径继续处理
-            let relative = normalized_path
-                .strip_prefix(&normalized_working)
-                .map_err(|e| ToolError::PermissionDenied(format!("路径转换失败: {}", e)))?;
+            // 绝对路径在项目根目录内，转为相对路径继续处理。
+            // 必须用 strip_prefix_compat：原生 strip_prefix 大小写敏感，
+            // 会与 path_lexically_within 的口径不一致而误报「路径转换失败」。
+            let relative =
+                strip_prefix_compat(&normalized_path, &normalized_working).ok_or_else(|| {
+                    ToolError::PermissionDenied(format!("路径转换失败: {}", file_path))
+                })?;
             // 用相对路径继续后续校验
             let relative_str = relative.to_string_lossy().to_string();
 
@@ -746,9 +767,8 @@ pub(crate) fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult
         .unwrap_or_else(|e| e.into_inner())
         .as_str()
         == "full";
-    let relative_to_root = full_path
-        .strip_prefix(&root_normalized)
-        .unwrap_or(&full_path)
+    let relative_to_root = strip_prefix_compat(&full_path, &root_normalized)
+        .unwrap_or_else(|| full_path.clone())
         .to_string_lossy()
         .replace('\\', "/");
     if ToolExecutor::is_protected_file_hit(

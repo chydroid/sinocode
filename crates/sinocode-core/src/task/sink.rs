@@ -80,6 +80,10 @@ impl HostShared {
     /// 分配 seq 并把事件压入队列；返回入队的行（非法 ID / 锁中毒返回 `None`）。
     fn enqueue(&self, task_id: &str, event: &TaskEvent) -> Option<TaskEventLine> {
         let id = TaskId::new(task_id)?;
+        // seq 分配与入队必须在同一个临界区内完成：若先分配 seq、释放锁后再入队，
+        // 并发调用方可能以相反顺序入队，导致单写者按 seq 递减落盘，
+        // 后到的高 seq 会先写、低 seq 被 `append_task_event` 拒绝并永久丢失。
+        let mut queue = self.pending.lock().ok()?;
         let seq = {
             let mut guard = self.next_seq.lock().ok()?;
             let seq = *guard;
@@ -91,10 +95,7 @@ impl HostShared {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         let line = TaskEventLine::new(seq, ts, id, event.clone());
-        match self.pending.lock() {
-            Ok(mut queue) => queue.push_back(line.clone()),
-            Err(_) => return None,
-        }
+        queue.push_back(line.clone());
         Some(line)
     }
 

@@ -179,6 +179,10 @@ pub fn classify_failover_error_message(error_message: &str) -> FailoverDecision 
         "payload too large",
         "request entity too large",
         "request too large",
+        // Anthropic 超窗文案（overflow_detect 已覆盖，此前 failover 漏判，
+        // 会把用户侧超窗累计成 provider 故障并触发冷却）。
+        "prompt is too long",
+        "prompt too long",
     ];
     if context_markers.iter().any(|m| lower.contains(m))
         || contains_independent_status_code(&lower, "413")

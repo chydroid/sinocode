@@ -457,7 +457,22 @@ pub(crate) async fn replace_in_files(
 
     let mut previews = Vec::new();
     for m in &matches {
-        let old_text = m.preview.clone();
+        // 必须取磁盘上的**真实整行**，不能用 grep 的 preview。
+        //
+        // preview 生成时做了 `line.trim().chars().take(200)`：带缩进的行
+        // （几乎所有代码）和超长行都会与真实行不一致，后续按整行比较必然
+        // 失败 → 「预览里有 N 处匹配」但应用时一处都没改；若拿截断文本回写，
+        // 还会把行尾内容截掉。这里按行号回读原文，替换后原样写回。
+        let old_text = match std::fs::read(&m.path) {
+            Ok(bytes) => {
+                let content = decode_file_content(&bytes);
+                match content.lines().nth(m.line.saturating_sub(1)) {
+                    Some(line) => line.to_string(),
+                    None => continue,
+                }
+            }
+            Err(_) => continue,
+        };
         let new_text = if let Some(ref re) = regex_pattern {
             re.replace_all(&old_text, replacement.as_str()).to_string()
         } else {
@@ -512,29 +527,37 @@ pub(crate) async fn apply_replacements(
         // R3b-11: 按行号精准替换，而非全量字符串替换
         // 此前 new_content.replace(old_text, new_text) 会替换文件中所有匹配行，
         // 即使只有一行被预览。现改为按 line 号定位，仅替换对应行。
-        let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
+        //
+        // v1.0.509：必须逐段保留原换行符。此前用 `content.lines()` + `join("\n")`
+        // 重建，会把整份 CRLF 文件改成 LF —— 一次「替换一行」就造成全文件 diff
+        // （git 显示每行都改），在 Windows 项目上是破坏性副作用。
         let mut changed = false;
-        for item in &items {
-            // line 是 1-based，转为 0-based 索引
-            let idx = item.line as usize;
-            if idx == 0 || idx > lines.len() {
-                continue; // 行号越界，跳过
-            }
-            let line_idx = idx - 1;
-            // 安全检查：仅当行内容匹配 old_text 时才替换
-            // （防止文件在预览后被修改导致替换错误行）
-            if lines[line_idx] == item.old_text {
-                lines[line_idx] = item.new_text.clone();
-                changed = true;
+        let mut new_content = String::with_capacity(content.len());
+        for (idx, segment) in content.split_inclusive('\n').enumerate() {
+            let (body, terminator) = match segment.strip_suffix('\n') {
+                Some(without_lf) => match without_lf.strip_suffix('\r') {
+                    Some(without_crlf) => (without_crlf, "\r\n"),
+                    None => (without_lf, "\n"),
+                },
+                None => (segment, ""),
+            };
+            // items 的 line 是 1-based
+            match items.iter().find(|it| it.line as usize == idx + 1) {
+                // 安全检查：仅当行内容匹配 old_text 时才替换
+                // （防止文件在预览后被修改导致替换错误行）
+                Some(item) if body == item.old_text => {
+                    new_content.push_str(&item.new_text);
+                    new_content.push_str(terminator);
+                    changed = true;
+                }
+                _ => {
+                    new_content.push_str(body);
+                    new_content.push_str(terminator);
+                }
             }
         }
 
         if changed {
-            // 重建文件内容，保留末尾换行符
-            let mut new_content = lines.join("\n");
-            if content.ends_with('\n') {
-                new_content.push('\n');
-            }
             tokio::fs::write(&validated, &new_content)
                 .await
                 .map_err(|e| format!("写入文件失败 {}: {}", file_path, e))?;

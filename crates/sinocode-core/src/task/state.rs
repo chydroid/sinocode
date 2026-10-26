@@ -41,7 +41,13 @@ pub enum TaskState {
     ///
     /// 该分离是防止级联中止误杀的关键：`completing` 的任务**自身**已结束，
     /// 不再接受 checkpoint 变更，但不参与调度。
-    Completing { outcome_status: OutcomeStatus },
+    ///
+    /// 保留 `message`：子任务排空后收尾成 `Terminal` 时需要把失败原因一并带过去，
+    /// 否则有存活子任务的失败/中止任务在最终视图里会丢失 message。
+    Completing {
+        outcome_status: OutcomeStatus,
+        message: Option<String>,
+    },
     /// 真正结束（子任务已排空）
     Terminal(TaskOutcome),
 }
