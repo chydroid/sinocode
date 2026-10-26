@@ -10,7 +10,7 @@
 
 本版收口 Pi 对标报告（`docs/pi-benchmark-deep-dive-2026-10-24.md`）发布前复查挖出的**五处「写了没接线 / 同一语义两套口径」**（报告 §11「P2 补漏」）：OAuth 令牌获取、`context_snapshot` 的 CLI 会话读写、GUI 审批对齐执行器、任务图生产侧事件与重启恢复接线、危险命令判定单一口径。报告 §11「P2 补漏」与 §13 证据索引同步刷新。
 
-全量门禁：`cargo test --workspace --lib --bins` 3,752 通过 / 0 失败 / 1 忽略；`cargo clippy --workspace --all-targets` 零 error；`cargo fmt --all -- --check` 干净；GUI `tsc --noEmit` 零错误 + vitest 389 通过 / 1 跳过。
+全量门禁：`cargo test --workspace --lib --bins` 3,769 通过 / 0 失败 / 1 忽略；`cargo clippy --workspace --all-targets` 零 error；`cargo fmt --all -- --check` 干净；GUI `tsc --noEmit` 零错误 + vitest 389 通过 / 1 跳过。
 
 ### 修复
 
@@ -20,6 +20,8 @@
 - **任务图生产侧补齐事件 + 重启恢复接线**：任务图此前只有 `Created`/`Outcome` 两头，面板全程停在 `running(in-progress)`；`StateChanged`/`Checkpoint`/`AbortRequested`/`Restarted` 无生产者，`plan_restart` 仅测试可达，重启上限永不触发。现在阶段推进按 phase 去重后发 `StateChanged`（`Idle`/`Error` 不发，终态仍由外层 `Outcome` 收口），run 入口把用户目标截断（600 字符）写成首个 `Checkpoint`，用户取消补 `AbortRequested`；`TaskEventHost::open`（会话打开/重开）按 `plan_restart` 推导重启恢复并落盘：命中 `abandon_on_restart` 的任务被中止并级联到后代、落终态，仍存活的任务记一次重启（`Restarted`），父任务在子任务全终态后由 `Completing` 收尾为 `Terminal`。新增 2 项端到端测试（重开记一次重启 / 命中策略的任务落 Aborted 终态）。
 - **任务事件落盘改单写者顺序推进**：并发子任务的事件此前各自 spawn 落盘，会竞争到达 `append_task_event`，后到的低 seq 事件被拒（skipped 增长）、图上丢失状态迁移。现在事件按 seq 顺序入队、由唯一后台写者顺序落盘；「父任务收尾」也从会话重开路径推广到每次落盘之后——运行中的父任务不再永远停在 `completing`。另补 `new_subagent_task_record`：子任务独占 `sub-<id>` 对话（per-conversation 粒度），`ownership = Task { parent }` 回放时进 `children` 索引，依赖非空则初始 `Waiting { AllSettled }`、依赖为空则 `Running { phase: "dispatched" }`。
 - **危险命令判定收敛为单一口径**：预检说「危险命令被拒绝（即使用户已授权该工具）」、执行层说「危险命令被阻止」，同一件事两处理由。新增 `dangerous_command_reason` 作为唯一判定入口，5 处调用点（预检、前台执行、后台执行、MCP 撤销、导出）统一走它；新增回归测试钉住「预检理由 == 执行拦截理由」逐字相同。
+- **工具参数 JSON 解析失败口径统一**：异步路径解析失败回退的 `{"__parse_error__": true}` 标记对象全仓无消费点（只喂依赖推断即被丢弃），模型只能看到工具自己的「缺少必需的路径参数」症状报错（1.0.506 会话实测 deepseek 流式输出 `"key"::` 双冒号笔误即此症状）；子代理与 TUI 循环更是静默回退空对象直接执行。现在与主循环同口径：`try_fix_truncated_json` 新增双冒号折叠（`"key"::` → `"key":`，仅折叠紧跟引号者、须整体重解析通过），修不好把「工具参数 JSON 解析失败且无法修复」作为工具结果回给模型；TUI 侧补配对 ToolCallResult（Start 已发，卡片不转圈）。新增双冒号修复与「最深祖先」回归测试。
+- **「路径不存在」报错锚点取最深存在祖先**：`deepest_existing_ancestor` 实现与文档相反——向上走时每次命中都覆盖 nearest，返回的是盘根 `'D:\'` 而非最深存在祖先，1.0.506 会话实测 4 次 search_files 幻觉路径失败（`crates/sinocode-gui` ×2、`task/state_machine.rs`、`cli/src/render.rs`）的「最近的存在目录」提示完全失效，每次多耗一轮试错。改为自深向浅首个命中即返回，三处调用点（search_files 路径拦截 / read_file 文件不存在 / 写前检查）锚点落到真实目录；新增单测钉住最深语义。
 
 ## [1.0.506] — 2026-10-26
 
