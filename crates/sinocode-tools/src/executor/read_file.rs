@@ -1106,16 +1106,19 @@ pub(super) fn ripgrep_list_files_blocking(search_base: &Path) -> Option<Vec<Path
 ///
 /// 用于 read_file 等工具在"文件不存在且无相似文件建议"时，告诉模型应该
 /// 用 list_directory 查看哪一个真实目录，避免模型继续臆造整条路径。
+///
+/// 会话实证：旧实现向上走时每次命中都覆盖 nearest，返回的其实是**最浅**
+/// 存在祖先（盘根 'D:\'），search_files / read_file / write_file 的报错
+/// 锚点因此完全失效。自深向浅走，首个命中即最深祖先，直接返回。
 pub(super) fn deepest_existing_ancestor(path: &Path) -> Option<PathBuf> {
     let mut anc = Some(path);
-    let mut nearest = None;
     while let Some(a) = anc {
         if a.exists() {
-            nearest = Some(a.to_path_buf());
+            return Some(a.to_path_buf());
         }
         anc = a.parent();
     }
-    nearest
+    None
 }
 
 /// 路径纠错建议：当请求的路径不存在，但其某个祖先目录存在、且**第一个缺失分量**

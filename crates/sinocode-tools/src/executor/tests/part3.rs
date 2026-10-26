@@ -595,6 +595,28 @@ fn test_suggest_path_correction_none_when_no_sibling() {
     );
 }
 
+/// deepest_existing_ancestor：必须返回**最深**存在祖先，而非盘根
+///
+/// 会话实证：`D:\develop\sinocode\crates\sinocode-gui\src` 不存在时，旧实现
+/// 把报错锚点退化成 'D:\'（「最近的存在目录」提示完全失效，模型只能盲猜）。
+#[test]
+fn test_deepest_existing_ancestor_returns_deepest() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let deep = temp_dir.path().join("a").join("b").join("c");
+    std::fs::create_dir_all(&deep).unwrap();
+
+    // 深层缺失路径 → 锚点应是 a/b/c（最深存在祖先），不是 tempdir 根
+    let missing = deep.join("nope").join("file.rs");
+    let anchor = deepest_existing_ancestor(&missing).expect("至少存在临时目录祖先");
+    assert_eq!(anchor, deep, "应返回最深存在祖先，而不是浅层目录");
+
+    // path 自身存在 → 按文档语义原样返回
+    assert_eq!(
+        deepest_existing_ancestor(temp_dir.path()).as_deref(),
+        Some(temp_dir.path())
+    );
+}
+
 /// format_read_line：超长行截断
 #[test]
 fn test_format_read_line_truncates_long_lines() {
