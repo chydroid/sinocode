@@ -1275,7 +1275,9 @@ Start-Sleep -Milliseconds 300
             commands::memory::memory_list,
             commands::memory::memory_search,
             commands::memory::memory_add,
+            commands::memory::memory_update,
             commands::memory::memory_delete,
+            commands::memory::memory_sync_from_markdown,
             // Agent 模式状态机
             commands::memory::mode_get,
             commands::memory::mode_set,

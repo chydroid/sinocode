@@ -872,20 +872,11 @@ pub(crate) async fn send_message(
             }
         }
 
-        // 持久化记忆上下文注入（基于消息内容检索相关记忆）
-        {
-            let store = state.memory_store.read().await;
-            match store.inject_context(&message, 3) {
-                Ok(memory_ctx) if !memory_ctx.is_empty() => {
-                    prompt = format!("{}\n\n---\n用户请求：{}", memory_ctx, prompt);
-                    tracing::info!("已注入 {} 字符的持久化记忆上下文", memory_ctx.len());
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!("记忆上下文注入失败: {}", e);
-                }
-            }
-        }
+        // ⚠ 持久化记忆注入**不在这里做**：AgentLoop 的 run/run_single 已统一
+        // 在 `retrieve_persistent_memory` 中按当前用户消息检索并折叠进本轮
+        // user 消息。此前这里再注入一次，导致同一轮出现两份记忆上下文
+        // （且第二份以「已注入记忆的文本」为查询词），既浪费 token 又可能
+        // 命中无关记忆。GUI 只负责组装 slash/模式提示，记忆交给 agent 层。
 
         prompt
     };

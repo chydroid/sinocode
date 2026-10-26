@@ -1218,6 +1218,18 @@ pub(crate) async fn set_config(
                             *root = canonical_str.clone();
                         }
 
+                        // 记忆库按项目隔离（<project>/.sinocode/memory）。
+                        // 项目切换后必须重新打开，否则记忆面板/检索/写入仍指向旧项目，
+                        // 既看不到新项目记忆，也会把旧项目记忆注入新项目上下文。
+                        if let Err(e) = crate::commands::memory::reopen_memory_store(
+                            state.inner(),
+                            &canonical_str,
+                        )
+                        .await
+                        {
+                            tracing::warn!("项目根目录变更后切换记忆存储失败: {}", e);
+                        }
+
                         // 关键：项目根目录变更后，立即重建 PluginRuntime。
                         // 此前遗漏此步骤，导致用户在第二窗口选择新项目后，PluginRuntime 仍指向
                         // 初始临时目录（%TEMP%\sinocode_second_instance），项目级插件/Skills/

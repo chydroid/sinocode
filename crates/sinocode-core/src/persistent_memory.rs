@@ -112,9 +112,44 @@ pub struct MemoryEntry {
 pub struct MemorySearchResult {
     /// 命中的记忆条目
     pub entry: MemoryEntry,
-    /// FTS5 rank 分数（越小越相关）
+    /// 综合相关性分数（越小越相关；由 BM25、命中词数、标题/标签命中共同计算）
     pub rank: f64,
 }
+
+/// Markdown → SQLite 同步结果
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemorySyncStats {
+    /// 实际扫描到的 Markdown 文件数
+    pub scanned_files: usize,
+    /// 新导入的条目数
+    pub imported: usize,
+    /// 内容有变化并更新的条目数
+    pub updated: usize,
+    /// 与 SQLite 完全一致、未改动的条目数
+    pub unchanged: usize,
+    /// 无法解析而跳过的章节数
+    pub skipped: usize,
+}
+
+/// 单个 Markdown 章节解析结果（内部使用）
+struct ParsedMarkdownEntry {
+    entry: MemoryEntry,
+    /// 原章节是否已带 `{{id:...}}` 标记
+    had_id: bool,
+    /// 规范化后的章节文本（缺失 id 时补上，用于回写文件）
+    section: String,
+}
+
+/// Markdown 单条同步动作
+enum MarkdownUpsert {
+    Imported,
+    Updated,
+    Unchanged,
+}
+
+/// 单次查询最多使用的检索词数（长消息按位置均匀采样）
+const MAX_SEARCH_TERMS: usize = 24;
 
 /// 持久化记忆存储
 ///
@@ -130,6 +165,14 @@ pub struct PersistentMemoryStore {
     storage_dir: PathBuf,
     /// SQLite 连接（线程安全）
     conn: Mutex<Connection>,
+    /// Markdown 文件读改写锁
+    ///
+    /// 存储本身常被 `Arc<RwLock<...>>` 以**读锁**共享（所有写方法都取 `&self`），
+    /// 因此多个 `add` / `update` / `sync_from_markdown` 可以并发进入。SQLite 由
+    /// `conn` 串行化，但 Markdown 是「读全部章节 → 改一节 → 覆盖写」的
+    /// read-modify-write，并发时会互相覆盖、丢掉刚写入的条目。此锁把文件级
+    /// 操作串行化，保证人类可读层不丢数据。
+    markdown_lock: Mutex<()>,
 }
 
 impl PersistentMemoryStore {
@@ -214,6 +257,7 @@ impl PersistentMemoryStore {
         Ok(Self {
             storage_dir: storage_dir.to_path_buf(),
             conn: Mutex::new(conn),
+            markdown_lock: Mutex::new(()),
         })
     }
 
@@ -276,6 +320,7 @@ impl PersistentMemoryStore {
         Ok(Self {
             storage_dir: PathBuf::new(),
             conn: Mutex::new(conn),
+            markdown_lock: Mutex::new(()),
         })
     }
 
@@ -286,6 +331,22 @@ impl PersistentMemoryStore {
         if entry.id.is_empty() {
             entry.id = uuid::Uuid::new_v4().to_string();
         }
+        entry.title = entry.title.trim().to_string();
+        entry.content = entry.content.trim().to_string();
+        if entry.content.is_empty() {
+            return Err(CoreError::Internal("记忆内容不能为空".to_string()));
+        }
+        if entry.title.is_empty() {
+            entry.title = entry
+                .content
+                .lines()
+                .next()
+                .unwrap_or("记忆")
+                .chars()
+                .take(60)
+                .collect();
+        }
+        entry.tags = Self::normalize_tags(entry.tags);
         let now = Utc::now();
         entry.created_at = now;
         entry.updated_at = now;
@@ -348,17 +409,10 @@ impl PersistentMemoryStore {
 
         // 先读取现有条目
         // R10-F11: 区分 QueryReturnedNoRows（合法，返回 None）与其他 SQLite 错误（应传播）
-        type ExistingRow = (
-            String,
-            String,
-            String,
-            Option<String>,
-            String,
-            String,
-            String,
-        );
+        type ExistingRow = (String, String, String, Option<String>, String, String, i64);
         let existing: Option<ExistingRow> = match conn.query_row(
-            "SELECT category, title, content, task_id, tags, created_at, updated_at FROM memories WHERE id = ?1",
+            "SELECT category, title, content, task_id, tags, created_at, reference_count \
+             FROM memories WHERE id = ?1",
             params![id],
             |row| {
                 Ok((
@@ -368,7 +422,7 @@ impl PersistentMemoryStore {
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
+                    row.get::<_, i64>(6)?,
                 ))
             },
         ) {
@@ -377,8 +431,15 @@ impl PersistentMemoryStore {
             Err(e) => return Err(CoreError::Internal(format!("查询记忆条目失败: {}", e))),
         };
 
-        let Some((category_str, old_title, old_content, task_id, old_tags, created_at, _)) =
-            existing
+        let Some((
+            category_str,
+            old_title,
+            old_content,
+            task_id,
+            old_tags,
+            created_at,
+            reference_count,
+        )) = existing
         else {
             return Ok(None);
         };
@@ -386,15 +447,17 @@ impl PersistentMemoryStore {
         let category = MemoryCategory::parse_str(&category_str)
             .ok_or_else(|| CoreError::Internal(format!("无效的记忆类别: {}", category_str)))?;
 
-        let new_title = title.map(|s| s.to_string()).unwrap_or(old_title);
-        let new_content = content.map(|s| s.to_string()).unwrap_or(old_content);
-        let new_tags = tags.map(|t| t.to_vec()).unwrap_or_else(|| {
-            old_tags
-                .split(',')
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .collect()
-        });
+        let new_title = title.map(|s| s.trim().to_string()).unwrap_or(old_title);
+        let new_content = content.map(|s| s.trim().to_string()).unwrap_or(old_content);
+        if new_title.is_empty() {
+            return Err(CoreError::Internal("记忆标题不能为空".to_string()));
+        }
+        if new_content.is_empty() {
+            return Err(CoreError::Internal("记忆内容不能为空".to_string()));
+        }
+        let new_tags = tags
+            .map(|t| Self::normalize_tags(t.to_vec()))
+            .unwrap_or_else(|| Self::normalize_tags(vec![old_tags]));
         let now = Utc::now();
 
         conn.execute(
@@ -416,7 +479,7 @@ impl PersistentMemoryStore {
                 .map(|d| d.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now()),
             updated_at: now,
-            reference_count: 0,
+            reference_count: reference_count.max(0) as u32,
         };
 
         // 重新同步 Markdown（删除旧的、写入新的）
@@ -490,6 +553,7 @@ impl PersistentMemoryStore {
         if self.storage_dir.as_os_str().is_empty() {
             return Ok(());
         }
+        let _guard = self.lock_markdown();
 
         // 构造一个临时 entry 用于计算路径
         let temp_entry = MemoryEntry {
@@ -519,40 +583,36 @@ impl PersistentMemoryStore {
             return Ok(());
         }
 
-        // 写回文件（与 sync_entry_to_markdown 一致的标题行）
-        let title_line = match category {
-            MemoryCategory::Project => {
-                "# 项目记忆（MEMORY.md）\n\n> 持久项目知识、规则、架构决策。可手动编辑。\n"
-            }
-            MemoryCategory::Checkpoint => "# 会话检查点\n\n> 自动维护的会话状态快照。\n",
-            MemoryCategory::Note => "# 临时笔记\n\n> 临时记录区。\n",
-            MemoryCategory::TaskProgress => "# 任务进度\n\n> 每个任务的进度日志。\n",
-            MemoryCategory::Decision => "# 关键决策\n\n> 自动维护的决策记录。\n",
-        };
-        let mut content = title_line.to_string();
-        for section in &existing {
-            content.push_str(section);
-            content.push_str("\n\n");
-        }
-        if let Some(parent) = md_path.parent() {
-            std::fs::create_dir_all(parent).map_err(CoreError::IoError)?;
-        }
-        std::fs::write(&md_path, &content).map_err(CoreError::IoError)?;
-        Ok(())
+        // 写回文件（与 sync_entry_to_markdown 一致的标题行；Decision 与
+        // Project 共用 MEMORY.md，文件头必须按文件决定）
+        let title_line = Self::markdown_title_line(category);
+        Self::write_markdown_sections(&md_path, title_line, &existing)
     }
 
-    /// 全文检索（FTS5 + LIKE 兜底）
+    /// 全文检索（FTS5 + 多词 LIKE 兜底）
     ///
-    /// - 英文/拉丁字符：使用 FTS5 全文索引（高效）
-    /// - 中文/CJK 字符：unicode61 不分词 CJK，追加 LIKE 模糊匹配兜底
-    /// - 结果合并去重后按相关性排序
+    /// 检索策略（精度从高到低）：
+    /// 1. FTS5 严格查询：所有词都必须命中（AND），精度最高；
+    /// 2. FTS5 宽松查询：严格查询无结果时改为任一词命中（OR），避免长句因
+    ///    「要求全部词命中」而零召回；
+    /// 3. LIKE 兜底：unicode61 不切分 CJK，且只能做词首前缀匹配，中文句子、
+    ///    代码标识符中段等场景由 `%词%` 模糊匹配补齐。
+    ///
+    /// 候选结果按「命中检索词数 + BM25 + 标题/标签命中 + 引用次数」综合排序，
+    /// 并要求至少命中 `min_matched` 个检索词，避免长句里一两个常见词把无关
+    /// 旧记忆拉进当前上下文。
     pub fn search(&self, query: &str, limit: usize) -> CoreResult<Vec<MemorySearchResult>> {
-        if query.trim().is_empty() {
+        if limit == 0 {
             return Ok(Vec::new());
         }
-
-        let fts_query = Self::build_fts_query(query);
-        let has_cjk = query.chars().any(Self::is_cjk_char);
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let terms = Self::extract_search_terms(query);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
 
         // R12-F14: Mutex poisoned 时强制恢复，避免 panic 导致永久性死锁
         let conn = self.conn.lock().unwrap_or_else(|e| {
@@ -560,134 +620,322 @@ impl PersistentMemoryStore {
             e.into_inner()
         });
 
-        // 1. FTS5 查询（英文/拉丁字符效果最佳）
-        let mut results: Vec<MemorySearchResult> = Vec::new();
-        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // 候选池放大，给综合排序与相关性门槛留出裁剪空间。
+        let candidate_limit = limit.saturating_mul(4).min(200).max(limit);
+        let mut merged: std::collections::HashMap<String, MemorySearchResult> =
+            std::collections::HashMap::new();
 
-        if !fts_query.is_empty() {
-            let mut stmt = conn
-                .prepare(
-                    r#"SELECT m.id, m.category, m.title, m.content, m.task_id, m.tags,
-                              m.created_at, m.updated_at, m.reference_count, f.rank
-                       FROM memories_fts f
-                       JOIN memories m ON m.rowid = f.rowid
-                       WHERE memories_fts MATCH ?1
-                       ORDER BY f.rank
-                       LIMIT ?2"#,
-                )
-                .map_err(|e| CoreError::Internal(format!("FTS 查询准备失败: {}", e)))?;
+        // 1) 严格 AND：短查询/精确短语的首选
+        let strict_query = Self::build_fts_query(query);
+        for r in Self::query_fts(&conn, &strict_query, candidate_limit)? {
+            merged.insert(r.entry.id.clone(), r);
+        }
 
-            let fts_results = stmt
-                .query_map(params![fts_query, limit as i64], |row| {
-                    let category_str: String = row.get(1)?;
-                    let tags_str: String = row.get(5)?;
-                    let category =
-                        MemoryCategory::parse_str(&category_str).unwrap_or(MemoryCategory::Note);
-                    let tags: Vec<String> = tags_str
-                        .split(',')
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                        .collect();
-                    let created_at_str: String = row.get(6)?;
-                    let updated_at_str: String = row.get(7)?;
-                    let entry = MemoryEntry {
-                        id: row.get(0)?,
-                        category,
-                        title: row.get(2)?,
-                        content: row.get(3)?,
-                        task_id: row.get(4)?,
-                        tags,
-                        created_at: DateTime::parse_from_rfc3339(&created_at_str)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                        updated_at: DateTime::parse_from_rfc3339(&updated_at_str)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                        reference_count: row.get(8)?,
-                    };
-                    let rank: f64 = row.get(9)?;
-                    Ok(MemorySearchResult { entry, rank })
-                })
-                .map_err(|e| CoreError::Internal(format!("FTS 查询执行失败: {}", e)))?;
-
-            for r in fts_results {
-                let r = r.map_err(|e| CoreError::Internal(format!("FTS 结果收集失败: {}", e)))?;
-                seen_ids.insert(r.entry.id.clone());
-                results.push(r);
+        // 2) 严格查询零命中时降级为 OR：长句里要求所有词都命中几乎不可能
+        if merged.is_empty() && terms.len() > 1 {
+            let or_query = Self::build_fts_or_query(&terms);
+            for r in Self::query_fts(&conn, &or_query, candidate_limit)? {
+                merged.insert(r.entry.id.clone(), r);
             }
         }
 
-        // 2. CJK 兜底：LIKE 模糊匹配（unicode61 不分词中文）
-        if has_cjk {
-            let like_pattern = format!("%{}%", query.trim());
-            let mut stmt = conn
-                .prepare(
-                    r#"SELECT id, category, title, content, task_id, tags,
-                              created_at, updated_at, reference_count
-                       FROM memories
-                       WHERE title LIKE ?1 OR content LIKE ?1 OR tags LIKE ?1
-                       ORDER BY created_at DESC
-                       LIMIT ?2"#,
-                )
-                .map_err(|e| CoreError::Internal(format!("LIKE 查询准备失败: {}", e)))?;
+        // 3) LIKE 兜底：补齐 FTS 对 CJK / 词中片段无能为力的部分
+        for r in Self::query_like(&conn, &terms, candidate_limit)? {
+            merged.entry(r.entry.id.clone()).or_insert(r);
+        }
 
-            let like_results = stmt
-                .query_map(params![like_pattern, limit as i64], |row| {
-                    let category_str: String = row.get(1)?;
-                    let tags_str: String = row.get(5)?;
-                    let category =
-                        MemoryCategory::parse_str(&category_str).unwrap_or(MemoryCategory::Note);
-                    let tags: Vec<String> = tags_str
-                        .split(',')
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                        .collect();
-                    let created_at_str: String = row.get(6)?;
-                    let updated_at_str: String = row.get(7)?;
-                    Ok(MemoryEntry {
-                        id: row.get(0)?,
-                        category,
-                        title: row.get(2)?,
-                        content: row.get(3)?,
-                        task_id: row.get(4)?,
-                        tags,
-                        created_at: DateTime::parse_from_rfc3339(&created_at_str)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                        updated_at: DateTime::parse_from_rfc3339(&updated_at_str)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                        reference_count: row.get(8)?,
-                    })
-                })
-                .map_err(|e| CoreError::Internal(format!("LIKE 查询执行失败: {}", e)))?;
-
-            for r in like_results {
-                let r = r.map_err(|e| CoreError::Internal(format!("LIKE 结果收集失败: {}", e)))?;
-                if seen_ids.insert(r.id.clone()) {
-                    // LIKE 命中给一个较差的 rank（数值更大 = 更不相关）
-                    results.push(MemorySearchResult {
-                        entry: r,
-                        rank: 100.0,
-                    });
+        let min_matched = Self::min_matched_terms(terms.len());
+        let mut results: Vec<MemorySearchResult> = merged
+            .into_values()
+            .filter_map(|mut r| {
+                let title_hits = Self::count_term_hits(&r.entry.title, &terms);
+                let tag_hits = Self::count_term_hits(&r.entry.tags.join(","), &terms);
+                let matched = Self::count_entry_hits(&r.entry, &terms);
+                if matched < min_matched
+                    && !Self::passes_distinctive_single_hit(&r.entry, &terms, matched)
+                {
+                    return None;
                 }
-            }
-        }
+                // FTS rank 为负值（越负越相关）；LIKE 候选初始 rank 为 0。
+                let bm25_score = -r.rank;
+                let score = bm25_score
+                    + matched as f64 * 10.0
+                    + title_hits as f64 * 6.0
+                    + tag_hits as f64 * 3.0
+                    + (r.entry.reference_count as f64).ln_1p();
+                r.rank = -score;
+                Some(r)
+            })
+            .collect();
 
-        // 3. 相对分数阈值过滤
-        // BM25 分数大小与语料库规模相关，使用绝对阈值会误杀小语料下的真实命中。
-        // 改用相对阈值：保留分数 >= 最高分 15% 的结果。
-        // FTS5 rank 为负值（越负越相关），取绝对值比较。
-        if !results.is_empty() {
-            let best_abs = results.iter().map(|r| r.rank.abs()).fold(0.0f64, f64::max);
-            let floor_ratio = 0.15; // 保留分数 >= 最高分 15% 的结果
-            let threshold = best_abs * floor_ratio;
-            results.retain(|r| r.rank.abs() >= threshold);
-        }
-
-        // 截断到 limit
+        results.sort_by(|a, b| {
+            a.rank
+                .partial_cmp(&b.rank)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.entry.updated_at.cmp(&a.entry.updated_at))
+        });
         results.truncate(limit);
         Ok(results)
+    }
+
+    /// 执行一次 FTS5 查询（`fts_query` 为空时返回空结果）
+    fn query_fts(
+        conn: &Connection,
+        fts_query: &str,
+        limit: usize,
+    ) -> CoreResult<Vec<MemorySearchResult>> {
+        if fts_query.trim().is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn
+            .prepare(
+                r#"SELECT m.id, m.category, m.title, m.content, m.task_id, m.tags,
+                          m.created_at, m.updated_at, m.reference_count, f.rank
+                   FROM memories_fts f
+                   JOIN memories m ON m.rowid = f.rowid
+                   WHERE memories_fts MATCH ?1
+                   ORDER BY f.rank
+                   LIMIT ?2"#,
+            )
+            .map_err(|e| CoreError::Internal(format!("FTS 查询准备失败: {}", e)))?;
+
+        let rows = stmt
+            .query_map(params![fts_query, limit as i64], |row| {
+                let entry = Self::row_to_entry(row)?;
+                let rank: f64 = row.get(9)?;
+                Ok(MemorySearchResult { entry, rank })
+            })
+            .map_err(|e| CoreError::Internal(format!("FTS 查询执行失败: {}", e)))?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| CoreError::Internal(format!("FTS 结果收集失败: {}", e)))?);
+        }
+        Ok(out)
+    }
+
+    /// LIKE 多词兜底查询：任一词命中即进入候选池，后续再按命中数过滤排序。
+    fn query_like(
+        conn: &Connection,
+        terms: &[String],
+        limit: usize,
+    ) -> CoreResult<Vec<MemorySearchResult>> {
+        if terms.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut sql = String::from(
+            "SELECT id, category, title, content, task_id, tags, created_at, updated_at, \
+             reference_count FROM memories WHERE ",
+        );
+        let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(terms.len() + 1);
+        for (i, term) in terms.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(" OR ");
+            }
+            values.push(rusqlite::types::Value::Text(format!(
+                "%{}%",
+                Self::escape_like(term)
+            )));
+            let idx = i + 1;
+            sql.push_str(&format!(
+                "(title LIKE ?{idx} ESCAPE '\\' OR content LIKE ?{idx} ESCAPE '\\' \
+                 OR tags LIKE ?{idx} ESCAPE '\\')"
+            ));
+        }
+        sql.push_str(&format!(
+            " ORDER BY updated_at DESC LIMIT ?{}",
+            terms.len() + 1
+        ));
+        values.push(rusqlite::types::Value::Integer(limit as i64));
+
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| CoreError::Internal(format!("LIKE 查询准备失败: {}", e)))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(values), |row| {
+                let entry = Self::row_to_entry(row)?;
+                // 占位分数：LIKE 无 BM25，后续按命中词数重新打分。
+                Ok(MemorySearchResult { entry, rank: 0.0 })
+            })
+            .map_err(|e| CoreError::Internal(format!("LIKE 查询执行失败: {}", e)))?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| CoreError::Internal(format!("LIKE 结果收集失败: {}", e)))?);
+        }
+        Ok(out)
+    }
+
+    /// 将 SQLite 行映射为记忆条目（列顺序须与查询一致）
+    fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryEntry> {
+        let category_str: String = row.get(1)?;
+        let tags_str: String = row.get(5)?;
+        let created_at_str: String = row.get(6)?;
+        let updated_at_str: String = row.get(7)?;
+        let tags: Vec<String> = tags_str
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        Ok(MemoryEntry {
+            id: row.get(0)?,
+            category: MemoryCategory::parse_str(&category_str).unwrap_or(MemoryCategory::Note),
+            title: row.get(2)?,
+            content: row.get(3)?,
+            task_id: row.get(4)?,
+            tags,
+            created_at: DateTime::parse_from_rfc3339(&created_at_str)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now()),
+            updated_at: DateTime::parse_from_rfc3339(&updated_at_str)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now()),
+            reference_count: row.get(8)?,
+        })
+    }
+
+    /// 检索词至少需要命中的个数：短查询放宽到 1，长句要求 2
+    fn min_matched_terms(term_count: usize) -> usize {
+        if term_count <= 6 {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// 长查询的单命中豁免：命中的是长度 ≥ 4 的实词（或完整中文片段）时，
+    /// 仍视为相关。否则「please help me deploy …」这类长英文句会因为只有
+    /// 一个实词命中而被误杀。
+    fn passes_distinctive_single_hit(
+        entry: &MemoryEntry,
+        terms: &[String],
+        matched: usize,
+    ) -> bool {
+        if matched != 1 {
+            return false;
+        }
+        let haystack = format!(
+            "{}\n{}\n{}",
+            entry.title,
+            entry.content,
+            entry.tags.join(",")
+        )
+        .to_lowercase();
+        terms
+            .iter()
+            .any(|term| term.chars().count() >= 4 && haystack.contains(term.as_str()))
+    }
+
+    /// 统计一段文本命中了多少个检索词（每个词最多计 1 次）
+    fn count_term_hits(text: &str, terms: &[String]) -> usize {
+        let haystack = text.to_lowercase();
+        terms
+            .iter()
+            .filter(|term| haystack.contains(term.as_str()))
+            .count()
+    }
+
+    /// 统计一条记忆（标题 + 正文 + 标签）命中了多少个检索词
+    fn count_entry_hits(entry: &MemoryEntry, terms: &[String]) -> usize {
+        let haystack = format!(
+            "{}\n{}\n{}",
+            entry.title,
+            entry.content,
+            entry.tags.join(",")
+        )
+        .to_lowercase();
+        terms
+            .iter()
+            .filter(|term| haystack.contains(term.as_str()))
+            .count()
+    }
+
+    /// 转义 LIKE 通配符，避免用户输入 `%`/`_` 变成全表匹配
+    fn escape_like(term: &str) -> String {
+        term.replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    }
+
+    /// 从自然语言查询中抽取检索词。
+    ///
+    /// - 拉丁文/数字：按非字母数字边界切词，保留长度 ≥ 1 的词；
+    /// - CJK：连续汉字构成一个 run。unicode61 会把整段中文当成**一个 token**，
+    ///   因此补充相邻二元组（bigram），让长中文句子也能命中记忆中的片段；
+    /// - 去重后最多保留 [`MAX_SEARCH_TERMS`] 个词，长句按位置均匀采样。
+    fn extract_search_terms(query: &str) -> Vec<String> {
+        let mut terms: Vec<String> = Vec::new();
+        let mut run = String::new();
+        let mut run_is_cjk = false;
+
+        fn flush(run: &mut String, run_is_cjk: bool, terms: &mut Vec<String>) {
+            if run.is_empty() {
+                return;
+            }
+            let chars: Vec<char> = run.chars().collect();
+            if run_is_cjk {
+                // 整段保留（LIKE 精确短语），并补充相邻二元组（片段召回）
+                terms.push(run.clone());
+                if chars.len() >= 2 {
+                    for window in chars.windows(2) {
+                        terms.push(window.iter().collect());
+                    }
+                }
+            } else {
+                terms.push(run.to_lowercase());
+            }
+            run.clear();
+        }
+
+        for ch in query.chars() {
+            let cjk = Self::is_cjk_letter(ch) || Self::is_cjk_char(ch) && ch.is_alphanumeric();
+            let word = ch.is_alphanumeric() || ch == '_';
+            if !word {
+                flush(&mut run, run_is_cjk, &mut terms);
+                run_is_cjk = false;
+                continue;
+            }
+            if !run.is_empty() && cjk != run_is_cjk {
+                flush(&mut run, run_is_cjk, &mut terms);
+            }
+            run_is_cjk = cjk;
+            run.push(ch);
+        }
+        flush(&mut run, run_is_cjk, &mut terms);
+
+        // 去重并保持顺序
+        let mut seen = std::collections::HashSet::new();
+        terms.retain(|t| !t.is_empty() && seen.insert(t.clone()));
+
+        // 丢弃「长查询里的单字符拉丁词」：`don't` 会被切成 `don` + `t`，
+        // 缩写、冠词、标点残留也会留下 `a` / `I`。这些单字符经 LIKE 几乎
+        // 命中任何记忆，是长句召回噪声的主要来源。纯单字符查询（如搜 `R`）
+        // 仍保留，避免用户明确检索单个标识符时零召回。
+        if terms.iter().any(|t| t.chars().count() > 1) {
+            terms.retain(|t| t.chars().count() > 1);
+        }
+
+        // 长消息均匀采样，避免只取句首而漏掉后半句的关键词
+        if terms.len() > MAX_SEARCH_TERMS {
+            let step = terms.len() as f64 / MAX_SEARCH_TERMS as f64;
+            terms = (0..MAX_SEARCH_TERMS)
+                .map(|i| terms[(i as f64 * step) as usize].clone())
+                .collect();
+        }
+        terms
+    }
+
+    /// 判断字符是否属于 CJK 文字（不含 CJK 标点，避免标点混进检索词）
+    fn is_cjk_letter(c: char) -> bool {
+        let code = c as u32;
+        (0x4E00..=0x9FFF).contains(&code)
+            || (0x3400..=0x4DBF).contains(&code)
+            || (0xF900..=0xFAFF).contains(&code)
+            || (0x3040..=0x309F).contains(&code)
+            || (0x30A0..=0x30FF).contains(&code)
+            || (0xAC00..=0xD7AF).contains(&code)
     }
 
     /// R13-F18: 重建 FTS5 全文索引。
@@ -725,37 +973,43 @@ impl PersistentMemoryStore {
                 r#"SELECT id, category, title, content, task_id, tags, created_at, updated_at, reference_count
                    FROM memories
                    WHERE category = ?1
-                   ORDER BY created_at DESC
+                   ORDER BY updated_at DESC, created_at DESC
                    LIMIT ?2"#,
             )
             .map_err(|e| CoreError::Internal(format!("查询准备失败: {}", e)))?;
 
         let entries = stmt
             .query_map(params![category.as_str(), limit as i64], |row| {
-                let tags_str: String = row.get(5)?;
-                let tags: Vec<String> = tags_str
-                    .split(',')
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect();
-                let created_at_str: String = row.get(6)?;
-                let updated_at_str: String = row.get(7)?;
-                Ok(MemoryEntry {
-                    id: row.get(0)?,
-                    category,
-                    title: row.get(2)?,
-                    content: row.get(3)?,
-                    task_id: row.get(4)?,
-                    tags,
-                    created_at: DateTime::parse_from_rfc3339(&created_at_str)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
-                    updated_at: DateTime::parse_from_rfc3339(&updated_at_str)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
-                    reference_count: row.get(8)?,
-                })
+                Self::row_to_entry(row)
             })
+            .map_err(|e| CoreError::Internal(format!("查询执行失败: {}", e)))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| CoreError::Internal(format!("结果收集失败: {}", e)))?;
+
+        Ok(entries)
+    }
+
+    /// 列出全部类别记忆（按更新时间倒序，单次查询）
+    ///
+    /// 旧实现按类别逐个查询再拼接，导致面板「全部」视图按类别分组而非按时间
+    /// 排序，且每类各限 500 条会放大查询次数。此处改为单条 SQL 全局排序。
+    pub fn list_all(&self, limit: usize) -> CoreResult<Vec<MemoryEntry>> {
+        // R12-F14: Mutex poisoned 时强制恢复，避免 panic 导致永久性死锁
+        let conn = self.conn.lock().unwrap_or_else(|e| {
+            tracing::warn!("SQLite Mutex 中毒，强制恢复: {}", e);
+            e.into_inner()
+        });
+        let mut stmt = conn
+            .prepare(
+                r#"SELECT id, category, title, content, task_id, tags, created_at, updated_at, reference_count
+                   FROM memories
+                   ORDER BY updated_at DESC, created_at DESC
+                   LIMIT ?1"#,
+            )
+            .map_err(|e| CoreError::Internal(format!("查询准备失败: {}", e)))?;
+
+        let entries = stmt
+            .query_map(params![limit as i64], |row| Self::row_to_entry(row))
             .map_err(|e| CoreError::Internal(format!("查询执行失败: {}", e)))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| CoreError::Internal(format!("结果收集失败: {}", e)))?;
@@ -780,34 +1034,7 @@ impl PersistentMemoryStore {
             .map_err(|e| CoreError::Internal(format!("查询准备失败: {}", e)))?;
 
         let entries = stmt
-            .query_map(params![task_id], |row| {
-                let tags_str: String = row.get(5)?;
-                let tags: Vec<String> = tags_str
-                    .split(',')
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect();
-                let created_at_str: String = row.get(6)?;
-                let updated_at_str: String = row.get(7)?;
-                let category_str: String = row.get(1)?;
-                let category = MemoryCategory::parse_str(&category_str)
-                    .unwrap_or(MemoryCategory::TaskProgress);
-                Ok(MemoryEntry {
-                    id: row.get(0)?,
-                    category,
-                    title: row.get(2)?,
-                    content: row.get(3)?,
-                    task_id: row.get(4)?,
-                    tags,
-                    created_at: DateTime::parse_from_rfc3339(&created_at_str)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
-                    updated_at: DateTime::parse_from_rfc3339(&updated_at_str)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
-                    reference_count: row.get(8)?,
-                })
-            })
+            .query_map(params![task_id], |row| Self::row_to_entry(row))
             .map_err(|e| CoreError::Internal(format!("查询执行失败: {}", e)))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| CoreError::Internal(format!("结果收集失败: {}", e)))?;
@@ -971,6 +1198,414 @@ impl PersistentMemoryStore {
         Ok(true)
     }
 
+    /// 从 Markdown 文件反向同步到 SQLite（导入 / 更新，不删除）。
+    ///
+    /// 设计文档承诺「Markdown 是人类可读可编辑的权威层」，但此前只有
+    /// SQLite → Markdown 的单向同步：手工编辑 `MEMORY.md` / `notes.md` 后
+    /// 面板与检索都看不到。此方法读取全部已知 Markdown 文件，把章节解析
+    /// 回 [`MemoryEntry`] 并 upsert 进 SQLite（FTS 触发器随之更新）。
+    ///
+    /// 约定：
+    /// - 章节以 `### ` 开头；`{{id:...}}` 标记用于幂等匹配；
+    /// - 缺少 id 的手工章节会分配新 id 并回写文件头，避免每次同步重复导入；
+    /// - 只做新增/更新，不从 SQLite 删除（防止误删/半截文件导致记忆丢失）。
+    pub fn sync_from_markdown(&self) -> CoreResult<MemorySyncStats> {
+        let mut stats = MemorySyncStats::default();
+        if self.storage_dir.as_os_str().is_empty() {
+            return Ok(stats);
+        }
+        // 整个同步过程（读文件 → upsert SQLite → 回写 id）持锁，避免与并发的
+        // add/update 的 Markdown 读改写交错，导致刚写入的章节被覆盖。
+        let _guard = self.lock_markdown();
+
+        let mut files: Vec<(PathBuf, MemoryCategory, Option<String>)> = vec![
+            (
+                self.storage_dir.join("MEMORY.md"),
+                MemoryCategory::Project,
+                None,
+            ),
+            (
+                self.storage_dir.join("checkpoint.md"),
+                MemoryCategory::Checkpoint,
+                None,
+            ),
+            (
+                self.storage_dir.join("notes.md"),
+                MemoryCategory::Note,
+                None,
+            ),
+        ];
+
+        let tasks_dir = self.storage_dir.join("tasks");
+        if let Ok(entries) = std::fs::read_dir(&tasks_dir) {
+            let mut task_dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            task_dirs.sort();
+            for dir in task_dirs {
+                let Some(task_id) = dir.file_name().map(|s| s.to_string_lossy().to_string()) else {
+                    continue;
+                };
+                if Self::validate_single_component(&task_id).is_err() {
+                    stats.skipped += 1;
+                    continue;
+                }
+                files.push((
+                    dir.join("progress.md"),
+                    MemoryCategory::TaskProgress,
+                    Some(task_id),
+                ));
+            }
+        }
+
+        for (path, default_category, task_id) in files {
+            if !path.exists() {
+                continue;
+            }
+            stats.scanned_files += 1;
+            let sections = match Self::read_markdown_sections(&path) {
+                Ok(sections) => sections,
+                Err(e) => {
+                    warn!("读取 Markdown 记忆文件失败 {}: {}", path.display(), e);
+                    stats.skipped += 1;
+                    continue;
+                }
+            };
+
+            let mut rewritten = Vec::with_capacity(sections.len());
+            let mut rewrite_needed = false;
+            for section in sections {
+                match Self::parse_markdown_section(&section, default_category, task_id.as_deref()) {
+                    Some(parsed) => {
+                        match self.upsert_markdown_entry(&parsed.entry)? {
+                            MarkdownUpsert::Imported => stats.imported += 1,
+                            MarkdownUpsert::Updated => stats.updated += 1,
+                            MarkdownUpsert::Unchanged => stats.unchanged += 1,
+                        }
+                        if !parsed.had_id {
+                            rewrite_needed = true;
+                        }
+                        rewritten.push(parsed.section);
+                    }
+                    None => {
+                        stats.skipped += 1;
+                        rewritten.push(section);
+                    }
+                }
+            }
+
+            if rewrite_needed {
+                if let Err(e) = Self::write_markdown_sections(
+                    &path,
+                    Self::markdown_title_line(default_category),
+                    &rewritten,
+                ) {
+                    warn!("回写 Markdown 记忆文件失败 {}: {}", path.display(), e);
+                }
+            }
+        }
+
+        if stats.imported > 0 || stats.updated > 0 {
+            info!(
+                "Markdown → SQLite 记忆同步完成: 新增 {}，更新 {}，未变 {}，跳过 {}",
+                stats.imported, stats.updated, stats.unchanged, stats.skipped
+            );
+        }
+        Ok(stats)
+    }
+
+    /// 解析单个 Markdown 章节
+    fn parse_markdown_section(
+        section: &str,
+        default_category: MemoryCategory,
+        task_id: Option<&str>,
+    ) -> Option<ParsedMarkdownEntry> {
+        let mut lines = section.lines();
+        let first = lines.next()?.trim_end();
+        let header = first.strip_prefix("### ")?.trim();
+        if header.is_empty() {
+            return None;
+        }
+
+        // 提取 `{{id:...}}` 标记（标记可位于标题行任意位置）
+        let mut had_id = false;
+        let header_without_id = match header.rfind("{{id:") {
+            Some(start) => {
+                let tail = &header[start + 5..];
+                match tail.find("}}") {
+                    Some(end) => {
+                        let id = tail[..end].trim();
+                        had_id = !id.is_empty();
+                        let after = tail[end + 2..].trim();
+                        if after.is_empty() {
+                            header[..start].trim_end().to_string()
+                        } else {
+                            format!("{} {}", header[..start].trim_end(), after)
+                        }
+                    }
+                    None => header.to_string(),
+                }
+            }
+            None => header.to_string(),
+        };
+        let id = if had_id {
+            let start = header.rfind("{{id:").unwrap();
+            let tail = &header[start + 5..];
+            tail.find("}}").map(|end| tail[..end].trim().to_string())
+        } else {
+            None
+        };
+
+        // 类别与标题：`[category] title`；手工章节可省略类别前缀
+        let (category, title) = match header_without_id.strip_prefix('[') {
+            Some(rest) => match rest.find(']') {
+                Some(end) => {
+                    let category =
+                        MemoryCategory::parse_str(rest[..end].trim()).unwrap_or(default_category);
+                    (category, rest[end + 1..].trim().to_string())
+                }
+                None => (default_category, header_without_id.trim().to_string()),
+            },
+            None => (default_category, header_without_id.trim().to_string()),
+        };
+
+        // 正文 + 尾部元信息行 `_创建: ... | 更新: ... | 标签: ..._`
+        let body: Vec<&str> = lines.collect();
+        let mut content_lines: Vec<&str> = body.clone();
+        let mut created_at = Utc::now();
+        let mut updated_at = created_at;
+        let mut tags: Vec<String> = Vec::new();
+        if let Some(idx) = content_lines.iter().rposition(|l| !l.trim().is_empty()) {
+            let footer = content_lines[idx].trim();
+            let looks_like_footer = footer.starts_with("_创建") && footer.ends_with('_');
+            if looks_like_footer {
+                let inner = footer.trim_matches('_').trim();
+                for part in inner.split('|') {
+                    let part = part.trim();
+                    if let Some((key, value)) =
+                        part.split_once(':').or_else(|| part.split_once('：'))
+                    {
+                        match key.trim() {
+                            "创建" => {
+                                if let Some(dt) = Self::parse_markdown_datetime(value.trim()) {
+                                    created_at = dt;
+                                }
+                            }
+                            "更新" => {
+                                if let Some(dt) = Self::parse_markdown_datetime(value.trim()) {
+                                    updated_at = dt;
+                                }
+                            }
+                            "标签" => {
+                                // 写入端在无标签时写「无」以保持可读性；解析时
+                                // 必须还原为空，否则每次同步都会给条目凭空加上
+                                // 一个 `无` 标签（且覆盖原空标签）。
+                                let raw = value.trim();
+                                if !raw.is_empty()
+                                    && raw != "无"
+                                    && !raw.eq_ignore_ascii_case("none")
+                                {
+                                    tags = Self::normalize_tags(vec![raw.to_string()]);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                content_lines.truncate(idx);
+            }
+        }
+
+        let content = content_lines.join("\n").trim().to_string();
+        if title.is_empty() && content.is_empty() {
+            return None;
+        }
+        let title = if title.is_empty() {
+            content
+                .lines()
+                .next()
+                .unwrap_or("记忆")
+                .chars()
+                .take(60)
+                .collect()
+        } else {
+            title
+        };
+        let id = id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let entry = MemoryEntry {
+            id,
+            category,
+            title,
+            content,
+            task_id: task_id.map(str::to_string),
+            tags,
+            created_at,
+            updated_at,
+            reference_count: 0,
+        };
+
+        // 回写用章节：章节标题规范化并补上 id 标记；正文/尾部元信息原样保留
+        let mut normalized = format!(
+            "### [{}] {} {{{{id:{}}}}}",
+            entry.category.as_str(),
+            entry.title,
+            entry.id
+        );
+        for line in &body {
+            normalized.push('\n');
+            normalized.push_str(line);
+        }
+
+        Some(ParsedMarkdownEntry {
+            entry,
+            had_id,
+            section: normalized.trim_end().to_string(),
+        })
+    }
+
+    /// 把 Markdown 章节 upsert 进 SQLite（保留原 reference_count/created_at）
+    fn upsert_markdown_entry(&self, entry: &MemoryEntry) -> CoreResult<MarkdownUpsert> {
+        let conn = self.conn.lock().unwrap_or_else(|e| {
+            tracing::warn!("SQLite Mutex 中毒，强制恢复: {}", e);
+            e.into_inner()
+        });
+
+        type ExistingRow = (String, String, String, Option<String>, String);
+        let existing: Option<ExistingRow> = match conn.query_row(
+            "SELECT category, title, content, task_id, tags FROM memories WHERE id = ?1",
+            params![entry.id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        ) {
+            Ok(row) => Some(row),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => {
+                return Err(CoreError::Internal(format!(
+                    "同步时查询记忆条目失败: {}",
+                    e
+                )))
+            }
+        };
+
+        let tags_str = entry.tags.join(",");
+        match existing {
+            Some((category, title, content, task_id, tags)) => {
+                let unchanged = category == entry.category.as_str()
+                    && title == entry.title
+                    && content == entry.content
+                    && task_id == entry.task_id
+                    && tags == tags_str;
+                if unchanged {
+                    return Ok(MarkdownUpsert::Unchanged);
+                }
+                conn.execute(
+                    "UPDATE memories SET category = ?1, title = ?2, content = ?3, \
+                     task_id = ?4, tags = ?5, updated_at = ?6 WHERE id = ?7",
+                    params![
+                        entry.category.as_str(),
+                        entry.title,
+                        entry.content,
+                        entry.task_id,
+                        tags_str,
+                        // 手工编辑通常不会更新尾部时间戳；用同步时刻作为
+                        // 实际修改时间，避免编辑后的条目仍按旧时间排序。
+                        Utc::now().to_rfc3339(),
+                        entry.id,
+                    ],
+                )
+                .map_err(|e| CoreError::Internal(format!("同步更新记忆失败: {}", e)))?;
+                Ok(MarkdownUpsert::Updated)
+            }
+            None => {
+                conn.execute(
+                    r#"INSERT INTO memories
+                       (id, category, title, content, task_id, tags, created_at, updated_at, reference_count)
+                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)"#,
+                    params![
+                        entry.id,
+                        entry.category.as_str(),
+                        entry.title,
+                        entry.content,
+                        entry.task_id,
+                        tags_str,
+                        entry.created_at.to_rfc3339(),
+                        entry.updated_at.to_rfc3339(),
+                    ],
+                )
+                .map_err(|e| CoreError::Internal(format!("同步导入记忆失败: {}", e)))?;
+                Ok(MarkdownUpsert::Imported)
+            }
+        }
+    }
+
+    /// 解析 Markdown 中 `_创建: 2026-01-01 12:00 ..._` 的时间（按 UTC 处理）
+    fn parse_markdown_datetime(value: &str) -> Option<DateTime<Utc>> {
+        chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M")
+            .ok()
+            .map(|dt| dt.and_utc())
+    }
+
+    /// 统一标签：支持中英文逗号/分号分隔、去空、去重
+    fn normalize_tags(tags: Vec<String>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for tag in tags {
+            for part in tag.split([',', '，', ';', '；']) {
+                let part = part.trim();
+                if !part.is_empty() && !out.iter().any(|existing| existing == part) {
+                    out.push(part.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    /// Markdown 文件头（Decision 与 Project 共用 MEMORY.md，必须返回同一种头）
+    fn markdown_title_line(category: MemoryCategory) -> &'static str {
+        match category {
+            MemoryCategory::Project | MemoryCategory::Decision => {
+                "# 项目记忆（MEMORY.md）\n\n> 持久项目知识、规则、架构决策。可手动编辑。\n"
+            }
+            MemoryCategory::Checkpoint => "# 会话检查点\n\n> 自动维护的会话状态快照。\n",
+            MemoryCategory::Note => "# 临时笔记\n\n> 临时记录区。\n",
+            MemoryCategory::TaskProgress => "# 任务进度\n\n> 每个任务的进度日志。\n",
+        }
+    }
+
+    /// 写回 Markdown 文件（统一章节间空行格式）
+    fn write_markdown_sections(
+        path: &Path,
+        title_line: &str,
+        sections: &[String],
+    ) -> CoreResult<()> {
+        let mut content = title_line.to_string();
+        for section in sections {
+            content.push_str(section.trim_end());
+            content.push_str("\n\n");
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(CoreError::IoError)?;
+        }
+        std::fs::write(path, &content).map_err(CoreError::IoError)?;
+        Ok(())
+    }
+
+    /// 获取 Markdown 读改写锁（Mutex 中毒时强制恢复，与 SQLite 连接一致）
+    fn lock_markdown(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.markdown_lock.lock().unwrap_or_else(|e| {
+            tracing::warn!("Markdown 记忆锁中毒，强制恢复: {}", e);
+            e.into_inner()
+        })
+    }
+
     /// 同步单条记忆到对应的 Markdown 文件
     fn sync_entry_to_markdown(&self, entry: &MemoryEntry) -> CoreResult<()> {
         // Bug Critical 修复：内存模式（storage_dir 为空）跳过 Markdown 持久化，
@@ -978,6 +1613,7 @@ impl PersistentMemoryStore {
         if self.storage_dir.as_os_str().is_empty() {
             return Ok(());
         }
+        let _guard = self.lock_markdown();
         let md_path = self.markdown_path_for(entry)?;
         let mut existing = match Self::read_markdown_sections(&md_path) {
             Ok(sections) => sections,
@@ -1025,26 +1661,10 @@ impl PersistentMemoryStore {
             existing.push(body.trim_end().to_string());
         }
 
-        // 写回文件
-        let title_line = match entry.category {
-            MemoryCategory::Project => {
-                "# 项目记忆（MEMORY.md）\n\n> 持久项目知识、规则、架构决策。可手动编辑。\n"
-            }
-            MemoryCategory::Checkpoint => "# 会话检查点\n\n> 自动维护的会话状态快照。\n",
-            MemoryCategory::Note => "# 临时笔记\n\n> 临时记录区。\n",
-            MemoryCategory::TaskProgress => "# 任务进度\n\n> 每个任务的进度日志。\n",
-            MemoryCategory::Decision => "# 关键决策\n\n> 自动维护的决策记录。\n",
-        };
-        let mut content = title_line.to_string();
-        for section in &existing {
-            content.push_str(section);
-            content.push_str("\n\n");
-        }
-        if let Some(parent) = md_path.parent() {
-            std::fs::create_dir_all(parent).map_err(CoreError::IoError)?;
-        }
-        std::fs::write(&md_path, &content).map_err(CoreError::IoError)?;
-        Ok(())
+        // 写回文件（文件头按**文件**而非条目类别决定，避免同一 MEMORY.md
+        // 在写入 decision 后被改成「关键决策」标题）
+        let title_line = Self::markdown_title_line(entry.category);
+        Self::write_markdown_sections(&md_path, title_line, &existing)
     }
 
     /// 计算条目对应的 Markdown 文件路径
@@ -1118,35 +1738,52 @@ impl PersistentMemoryStore {
         Ok(sections)
     }
 
-    /// 构建 FTS5 查询字符串
+    /// 构建 FTS5 严格查询（所有词都必须命中）
     ///
-    /// 简化策略：按空白分词，每个 token 加上 * 前缀匹配。
-    /// 中文字符直接作为整体查询（FTS5 unicode61 支持中文）。
+    /// 按空白/标点切词，每个 token 加 `*` 前缀匹配；CJK 连续文本仍是一个
+    /// token（unicode61 的行为），中段命中由 LIKE 兜底负责。
     fn build_fts_query(query: &str) -> String {
-        let tokens: Vec<String> = query
-            .split_whitespace()
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                // 转义特殊字符
-                let cleaned: String = s
-                    .chars()
-                    .map(|c| {
-                        if c.is_alphanumeric() || c == '_' || c == '*' {
-                            c
-                        } else {
-                            ' '
-                        }
-                    })
-                    .collect();
-                cleaned.trim().to_string()
-            })
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("{}*", s))
-            .collect();
-        if tokens.is_empty() {
-            return String::new();
+        let mut tokens: Vec<String> = Vec::new();
+        let mut run = String::new();
+        for ch in query.chars() {
+            if ch.is_alphanumeric() || ch == '_' {
+                run.push(ch);
+            } else if !run.is_empty() {
+                tokens.push(run.clone());
+                run.clear();
+            }
         }
-        tokens.join(" ")
+        if !run.is_empty() {
+            tokens.push(run);
+        }
+        tokens
+            .iter()
+            .filter(|s| !s.is_empty())
+            // 用引号包住每个 token：否则 `AND` / `OR` / `NOT` / `NEAR`
+            // 会被 FTS5 当成布尔运算符，`AND*` 直接触发语法错误。
+            // token 只含字母数字/下划线，无需转义双引号。
+            .map(|s| format!("\"{}\"*", s))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// 构建 FTS5 宽松查询（任一词命中即可）
+    fn build_fts_or_query(terms: &[String]) -> String {
+        let mut seen = std::collections::HashSet::new();
+        let mut tokens: Vec<String> = Vec::new();
+        for term in terms {
+            let cleaned: String = term
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            let cleaned = cleaned.trim_matches('_').to_string();
+            if cleaned.is_empty() || !seen.insert(cleaned.clone()) {
+                continue;
+            }
+            // 引号包裹，避免布尔运算符/保留字被 FTS5 解析（同 build_fts_query）。
+            tokens.push(format!("\"{}\"*", cleaned));
+        }
+        tokens.join(" OR ")
     }
 
     /// 截断字符串（按字符计数，避免中文字节截断问题）
@@ -1562,14 +2199,19 @@ mod tests {
     fn test_build_fts_query() {
         assert_eq!(
             PersistentMemoryStore::build_fts_query("hello world"),
-            "hello* world*"
+            "\"hello\"* \"world\"*"
         );
         assert_eq!(PersistentMemoryStore::build_fts_query(""), "");
         assert_eq!(PersistentMemoryStore::build_fts_query("   "), "");
         // 特殊字符被过滤
         let q = PersistentMemoryStore::build_fts_query("hello! @world");
-        assert!(q.contains("hello*"));
-        assert!(q.contains("world*"));
+        assert!(q.contains("\"hello\"*"));
+        assert!(q.contains("\"world\"*"));
+        // FTS5 布尔运算符必须被当作普通 token（引号包裹）
+        assert_eq!(
+            PersistentMemoryStore::build_fts_query("AND OR"),
+            "\"AND\"* \"OR\"*"
+        );
     }
 
     #[test]
@@ -1677,10 +2319,13 @@ mod tests {
             .add(MemoryEntry::project("次条项目", "预算主题内容第二段"))
             .unwrap();
 
-        // 预算只够装首条：header(10) + 首行 + 换行后，剩余不足第二条 min_room
+        // 预算只够装一条：具体是哪条由相关性/更新时间决定，但绝不能两条都注入
         let out = store.inject_context_budgeted("预算主题", 5, 70).unwrap();
-        assert!(out.contains("首条项目"), "应包含首条: {}", out);
-        assert!(!out.contains("次条项目"), "预算耗尽应停止装填: {}", out);
+        let included = ["首条项目", "次条项目"]
+            .iter()
+            .filter(|title| out.contains(**title))
+            .count();
+        assert_eq!(included, 1, "预算只够一条时应停止装填: {}", out);
     }
 
     // ── auto_capture_decision：写入 / 空摘要 / 24h 指纹去重 ──
@@ -1723,5 +2368,304 @@ mod tests {
         // 不同标题正常写入
         assert!(store.auto_capture_decision("Another Task").unwrap());
         assert_eq!(store.count().unwrap(), 2);
+    }
+
+    // ── 记忆能力增强：长句召回 / 排序 / 列表 / 双向同步 / 去重 ──
+
+    #[test]
+    fn test_search_long_chinese_sentence_recalls_fragment() {
+        let (_tmp, store) = create_test_store();
+        store
+            .add(MemoryEntry::project(
+                "登录流程约定",
+                "登录页面使用统一按钮样式，错误提示走全局 Toast 组件",
+            ))
+            .unwrap();
+        store
+            .add(MemoryEntry::note("无关笔记", "周末计划去爬山"))
+            .unwrap();
+
+        // 真实用户消息通常是一整句中文：unicode61 会把整段当一个 token，
+        // 旧实现（FTS AND + 整句 LIKE）几乎必然零召回。
+        let results = store
+            .search("帮我修复登录页面的按钮样式问题，顺便看看错误提示", 10)
+            .unwrap();
+        assert!(
+            results.iter().any(|r| r.entry.title == "登录流程约定"),
+            "长中文句子应能召回片段命中的记忆: {:?}",
+            results
+                .iter()
+                .map(|r| r.entry.title.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(!results.iter().any(|r| r.entry.title == "无关笔记"));
+    }
+
+    #[test]
+    fn test_search_long_english_sentence_falls_back_to_or() {
+        let (_tmp, store) = create_test_store();
+        store
+            .add(MemoryEntry::note(
+                "Deploy notes",
+                "production deploy requires running the migration first",
+            ))
+            .unwrap();
+
+        // 多个词里只有一个命中：严格 AND 会零命中，OR 兜底应召回
+        let results = store
+            .search("please help me deploy this service tomorrow", 10)
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].entry.title, "Deploy notes");
+    }
+
+    #[test]
+    fn test_search_title_hit_ranks_before_content_hit() {
+        let (_tmp, store) = create_test_store();
+        store
+            .add(MemoryEntry::note("Memory 缓存策略", "这里只是顺带提到一次"))
+            .unwrap();
+        store
+            .add(MemoryEntry::note(
+                "普通笔记",
+                "memory 在正文里反复出现 memory memory memory",
+            ))
+            .unwrap();
+
+        let results = store.search("memory", 10).unwrap();
+        assert!(results.len() >= 2);
+        assert_eq!(results[0].entry.title, "Memory 缓存策略", "标题命中应优先");
+    }
+
+    #[test]
+    fn test_search_ignores_punctuation_only_query() {
+        let (_tmp, store) = create_test_store();
+        store.add(MemoryEntry::note("标题", "正文")).unwrap();
+        assert!(store.search("？！。，", 10).unwrap().is_empty());
+        // 只含下划线/通配符的输入不应让 FTS5 语法错误冒泡到面板
+        assert!(store.search("___", 10).is_ok());
+        assert!(store.search("*", 10).is_ok());
+        // FTS5 保留字不应被当成运算符导致语法错误
+        assert!(store.search("AND OR NOT NEAR", 10).is_ok());
+    }
+
+    #[test]
+    fn test_search_drops_single_letter_tokens_from_longer_query() {
+        let (_tmp, store) = create_test_store();
+        store
+            .add(MemoryEntry::note("完全无关", "qqq zzz mmm"))
+            .unwrap();
+
+        // `don't` 会拆出单字符 `t`；旧实现会因 LIKE '%t%' 命中任意正文。
+        let results = store.search("don't stop", 10).unwrap();
+        assert!(
+            results.is_empty(),
+            "单字符残留不应召回无关记忆: {:?}",
+            results
+                .iter()
+                .map(|r| r.entry.title.clone())
+                .collect::<Vec<_>>()
+        );
+
+        // 用户明确检索单个标识符时仍应保留单字符词
+        store
+            .add(MemoryEntry::note("R 语言", "R 的向量化运算"))
+            .unwrap();
+        let results = store.search("R", 10).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].entry.title, "R 语言");
+    }
+
+    #[test]
+    fn test_list_all_sorted_by_updated_at_across_categories() {
+        let (tmp, store) = create_test_store();
+        let first = store.add(MemoryEntry::project("较早项目", "内容")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let second = store.add(MemoryEntry::note("较新笔记", "内容")).unwrap();
+
+        let all = store.list_all(10).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].id, second.id, "全部视图应按更新时间全局倒序");
+        assert_eq!(all[1].id, first.id);
+
+        // 更新后应排到最前
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        store
+            .update(&first.id, Some("较早项目"), Some("改过"), None)
+            .unwrap();
+        let all = store.list_all(10).unwrap();
+        assert_eq!(all[0].id, first.id);
+        drop(tmp);
+    }
+
+    #[test]
+    fn test_add_trims_and_normalizes_tags() {
+        let (_tmp, store) = create_test_store();
+        let entry = store
+            .add(MemoryEntry::note("  标题  ", "  正文  ").with_tags(vec![
+                "a,b".into(),
+                " b ".into(),
+                "c;d".into(),
+            ]))
+            .unwrap();
+        assert_eq!(entry.title, "标题");
+        assert_eq!(entry.content, "正文");
+        assert_eq!(entry.tags, vec!["a", "b", "c", "d"]);
+        assert!(store.add(MemoryEntry::note("   ", "   ")).is_err());
+    }
+
+    #[test]
+    fn test_update_preserves_reference_count() {
+        let (_tmp, store) = create_test_store();
+        let entry = store.add(MemoryEntry::note("标题", "正文")).unwrap();
+        store.increment_reference(&entry.id).unwrap();
+        store.increment_reference(&entry.id).unwrap();
+
+        let updated = store
+            .update(&entry.id, Some("新标题"), None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.reference_count, 2, "更新不应把引用次数清零");
+        let listed = store.list_by_category(MemoryCategory::Note, 10).unwrap();
+        assert_eq!(listed[0].reference_count, 2);
+    }
+
+    #[test]
+    fn test_memory_md_header_stays_project_when_writing_decision() {
+        let (tmp, store) = create_test_store();
+        store.add(MemoryEntry::project("项目知识", "内容")).unwrap();
+        store
+            .add(MemoryEntry::decision("关键决策", "选择 SQLite"))
+            .unwrap();
+
+        let content = std::fs::read_to_string(tmp.path().join("MEMORY.md")).unwrap();
+        assert!(
+            content.starts_with("# 项目记忆（MEMORY.md）"),
+            "MEMORY.md 文件头不应被 decision 改写成「关键决策」: {content}"
+        );
+        assert!(content.contains("关键决策"));
+    }
+
+    #[test]
+    fn test_sync_from_markdown_imports_manual_section_once() {
+        let (tmp, store) = create_test_store();
+        // 模拟用户手工编辑 MEMORY.md（无 id 标记）
+        let manual = "# 项目记忆（MEMORY.md）\n\n\
+                      ### [project] 手工约定\n\
+                      所有 API 错误必须返回 code + message\n";
+        std::fs::write(tmp.path().join("MEMORY.md"), manual).unwrap();
+
+        let stats = store.sync_from_markdown().unwrap();
+        assert_eq!(stats.scanned_files, 1);
+        assert_eq!(stats.imported, 1);
+        assert_eq!(store.count().unwrap(), 1);
+
+        let entries = store.list_all(10).unwrap();
+        assert_eq!(entries[0].title, "手工约定");
+        assert_eq!(entries[0].content, "所有 API 错误必须返回 code + message");
+
+        // 第一次同步已把 id 回写进文件；再次同步不应重复导入
+        let stats2 = store.sync_from_markdown().unwrap();
+        assert_eq!(stats2.imported, 0);
+        assert_eq!(stats2.unchanged, 1);
+        assert_eq!(store.count().unwrap(), 1);
+
+        let file = std::fs::read_to_string(tmp.path().join("MEMORY.md")).unwrap();
+        assert!(
+            file.contains("{{id:"),
+            "缺失 id 的手工章节应被补上标记: {file}"
+        );
+    }
+
+    #[test]
+    fn test_sync_from_markdown_updates_edited_content_and_tags() {
+        let (tmp, store) = create_test_store();
+        let entry = store
+            .add(MemoryEntry::project("约定", "旧内容").with_tags(vec!["old".into()]))
+            .unwrap();
+
+        let path = tmp.path().join("MEMORY.md");
+        let content = std::fs::read_to_string(&path).unwrap();
+        let edited = content.replace("旧内容", "新内容").replace("old", "new");
+        std::fs::write(&path, edited).unwrap();
+
+        let stats = store.sync_from_markdown().unwrap();
+        assert_eq!(stats.updated, 1);
+
+        let listed = store.list_by_category(MemoryCategory::Project, 10).unwrap();
+        let updated = listed.iter().find(|e| e.id == entry.id).unwrap();
+        assert_eq!(updated.content, "新内容");
+        assert_eq!(updated.tags, vec!["new"]);
+    }
+
+    #[test]
+    fn test_sync_from_markdown_imports_task_progress() {
+        let (tmp, store) = create_test_store();
+        let dir = tmp.path().join("tasks").join("task-x");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("progress.md"),
+            "# 任务进度\n\n### [task_progress] 步骤1\n实现了登录\n",
+        )
+        .unwrap();
+
+        let stats = store.sync_from_markdown().unwrap();
+        assert_eq!(stats.imported, 1);
+        let entries = store.list_task_progress("task-x").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].task_id.as_deref(), Some("task-x"));
+        assert_eq!(entries[0].content, "实现了登录");
+    }
+
+    #[test]
+    fn test_markdown_roundtrip_preserves_empty_tags() {
+        let (tmp, store) = create_test_store();
+        let entry = store.add(MemoryEntry::note("无标签笔记", "正文")).unwrap();
+        assert!(entry.tags.is_empty());
+
+        // 写入端在无标签时写「标签: 无」；反向同步不得把它当成真实标签。
+        let stats = store.sync_from_markdown().unwrap();
+        assert_eq!(stats.updated, 0, "无标签条目不应被同步改写");
+        assert_eq!(stats.unchanged, 1);
+
+        let listed = store.list_by_category(MemoryCategory::Note, 10).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].tags.is_empty(), "标签不应变成 ['无']");
+
+        let file = std::fs::read_to_string(tmp.path().join("notes.md")).unwrap();
+        assert!(file.contains("标签: 无"));
+    }
+
+    #[test]
+    fn test_concurrent_adds_keep_all_markdown_sections() {
+        let (tmp, store) = create_test_store();
+        let store_ref = &store;
+        let ids: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|i| {
+                    scope.spawn(move || {
+                        store_ref
+                            .add(MemoryEntry::note(format!("并发笔记{}", i), "正文"))
+                            .unwrap()
+                            .id
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("并发写入线程不应 panic"))
+                .collect()
+        });
+
+        let file = std::fs::read_to_string(tmp.path().join("notes.md")).unwrap();
+        for id in &ids {
+            assert!(
+                file.contains(&format!("{{{{id:{}}}}}", id)),
+                "并发写入后 Markdown 不应丢失条目 {}: {}",
+                id,
+                file
+            );
+        }
+        assert_eq!(store.count().unwrap(), 8);
     }
 }

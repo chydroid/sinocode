@@ -2,16 +2,19 @@
 // Tauri Commands - 持久化记忆 / 模式状态 / 斜杠命令
 // =============================================================================
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use sinocode_core::agent_mode::{AgentMode, ModeTransition};
-use sinocode_core::persistent_memory::{MemoryCategory, MemoryEntry};
+use sinocode_core::persistent_memory::{
+    MemoryCategory, MemoryEntry, MemorySyncStats, PersistentMemoryStore,
+};
 
 use crate::AppState;
 
 /// 列出持久化记忆条目
 ///
-/// `category` 为 None 时列出所有类别，否则仅列出指定类别。
+/// `category` 为 None 时列出所有类别（按更新时间倒序），否则仅列出指定类别。
 #[tauri::command]
 pub(crate) async fn memory_list(
     state: tauri::State<'_, Arc<AppState>>,
@@ -21,22 +24,15 @@ pub(crate) async fn memory_list(
     let entries = if let Some(cat_str) = category {
         let cat = MemoryCategory::parse_str(&cat_str)
             .ok_or_else(|| format!("无效的记忆类别: {}", cat_str))?;
-        store.list_by_category(cat, 500)
+        store.list_by_category(cat, 1000)
     } else {
-        // 列出所有类别（合并）
-        let mut all = Vec::new();
-        for cat in MemoryCategory::all() {
-            if let Ok(entries) = store.list_by_category(*cat, 500) {
-                all.extend(entries);
-            }
-        }
-        Ok(all)
+        store.list_all(1000)
     }
     .map_err(|e| format!("列出记忆失败: {}", e))?;
     Ok(entries)
 }
 
-/// 全文检索持久化记忆（FTS5 + CJK 兜底）
+/// 全文检索持久化记忆（FTS5 + 多词 LIKE 兜底）
 #[tauri::command]
 pub(crate) async fn memory_search(
     state: tauri::State<'_, Arc<AppState>>,
@@ -75,6 +71,22 @@ pub(crate) async fn memory_add(
     store.add(entry).map_err(|e| format!("添加记忆失败: {}", e))
 }
 
+/// 更新记忆条目（标题 / 正文 / 标签，未传的字段保持不变）
+#[tauri::command]
+pub(crate) async fn memory_update(
+    state: tauri::State<'_, Arc<AppState>>,
+    id: String,
+    title: Option<String>,
+    content: Option<String>,
+    tags: Option<Vec<String>>,
+) -> Result<MemoryEntry, String> {
+    let store = state.memory_store.read().await;
+    store
+        .update(&id, title.as_deref(), content.as_deref(), tags.as_deref())
+        .map_err(|e| format!("更新记忆失败: {}", e))?
+        .ok_or_else(|| format!("未找到记忆条目: {}", id))
+}
+
 /// 删除记忆条目
 #[tauri::command]
 pub(crate) async fn memory_delete(
@@ -85,6 +97,52 @@ pub(crate) async fn memory_delete(
     store
         .delete(&id)
         .map_err(|e| format!("删除记忆失败: {}", e))
+}
+
+/// 从 Markdown 文件（MEMORY.md / checkpoint.md / notes.md / tasks/*/progress.md）
+/// 反向同步到 SQLite，返回导入/更新/未变/跳过计数。
+#[tauri::command]
+pub(crate) async fn memory_sync_from_markdown(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<MemorySyncStats, String> {
+    let store = state.memory_store.read().await;
+    store
+        .sync_from_markdown()
+        .map_err(|e| format!("从 Markdown 同步记忆失败: {}", e))
+}
+
+/// 项目切换后，为新的项目根目录重新打开记忆存储。
+///
+/// 记忆是**按项目隔离**的（`<project>/.sinocode/memory`）。此前只在进程启动时
+/// 打开一次：用户切换项目后，面板/检索/写入仍然指向旧项目的库，既看不到新
+/// 项目的记忆，也会把旧项目记忆注入新项目上下文。此函数在项目切换时替换
+/// 全局存储实例；失败时降级到临时目录，避免污染旧项目数据。
+pub(crate) async fn reopen_memory_store(
+    state: &AppState,
+    project_root: &str,
+) -> Result<(), String> {
+    let memory_dir = PathBuf::from(project_root).join(".sinocode").join("memory");
+    let store = PersistentMemoryStore::open(&memory_dir)
+        .or_else(|e| {
+            tracing::warn!(
+                "项目切换后打开记忆存储失败，降级到临时目录: {}（目标: {}）",
+                e,
+                memory_dir.display()
+            );
+            let fallback = std::env::temp_dir()
+                .join("sinocode_memory")
+                .join(format!("project_switch_{}", std::process::id()));
+            PersistentMemoryStore::open(&fallback)
+        })
+        .map_err(|e| format!("打开记忆存储失败: {}", e))?;
+
+    let path = store.storage_dir().display().to_string();
+    {
+        let mut guard = state.memory_store.write().await;
+        *guard = store;
+    }
+    tracing::info!("持久化记忆存储已切换到项目: {}", path);
+    Ok(())
 }
 
 /// 获取当前 Agent 模式（Build/Plan/Compose/Review/Debug）
