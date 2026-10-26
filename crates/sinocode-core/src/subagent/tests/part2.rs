@@ -1138,3 +1138,36 @@ async fn test_parallel_batch_does_not_double_report_progress() {
         );
     }
 }
+
+/// v1.0.507 回归：批次作用域截止时刻已过时，必须**按槽位**返回失败结果。
+///
+/// 旧实现里 JoinError / 提前排空会少收槽位，返回数组短于任务数；分波调度
+/// 按索引取结果时缺槽位既不收口也不推进 remaining，会无限空转、节点永挂 Running。
+#[tokio::test]
+async fn test_scoped_expired_deadline_returns_one_result_per_slot() {
+    let (shared, _other) = create_shared_manager();
+    let mk = |desc: &str| {
+        (
+            SubagentConfig {
+                name: desc.to_string(),
+                agent_type: SubagentType::Explore,
+                ..Default::default()
+            },
+            format!("只读任务 {}：回答 ok", desc),
+        )
+    };
+    let scope = crate::subagent::ParallelBatchScope {
+        deadline: Some(std::time::Instant::now() - std::time::Duration::from_secs(1)),
+        progress_offset: 0,
+        progress_total: 2,
+    };
+    let results = shared
+        .execute_parallel_with_router_scoped(vec![mk("a"), mk("b")], None, scope)
+        .await
+        .expect("截止已过不应返回错误，而是按槽位收口失败");
+    assert_eq!(results.len(), 2, "返回长度必须恒等于任务数");
+    assert!(
+        results.iter().all(|r| !r.success),
+        "预算耗尽时任务应全部记为失败"
+    );
+}

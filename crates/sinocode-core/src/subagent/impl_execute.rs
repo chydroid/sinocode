@@ -23,8 +23,19 @@ impl SubagentManager {
         tasks: Vec<(SubagentConfig, String)>,
         router: Option<ModelRouter>,
     ) -> CoreResult<Vec<SubagentResult>> {
+        self.execute_parallel_with_router_scoped(tasks, router, ParallelBatchScope::default())
+            .await
+    }
+
+    /// 带作用域并行执行：分波调度用（跨波共享墙钟截止与进度口径）。
+    pub async fn execute_parallel_with_router_scoped(
+        &self,
+        tasks: Vec<(SubagentConfig, String)>,
+        router: Option<ModelRouter>,
+        scope: ParallelBatchScope,
+    ) -> CoreResult<Vec<SubagentResult>> {
         self.derive_with_router(router)
-            .execute_parallel_inner(tasks)
+            .execute_parallel_inner_scoped(tasks, scope)
             .await
     }
 
@@ -272,7 +283,21 @@ impl SubagentManager {
         &self,
         tasks: Vec<(SubagentConfig, String)>,
     ) -> CoreResult<Vec<SubagentResult>> {
-        self.execute_parallel_inner(tasks).await
+        self.execute_parallel_inner_scoped(tasks, ParallelBatchScope::default())
+            .await
+    }
+
+    /// 并行执行的内部实现（在已确定路由器的 self 上运行）
+    ///
+    /// 仅测试使用：生产路径一律走 [`Self::execute_parallel_inner_scoped`]，
+    /// 以便分波调度传入跨波截止时刻。
+    #[cfg(test)]
+    pub(super) async fn execute_parallel_inner(
+        &self,
+        tasks: Vec<(SubagentConfig, String)>,
+    ) -> CoreResult<Vec<SubagentResult>> {
+        self.execute_parallel_inner_scoped(tasks, ParallelBatchScope::default())
+            .await
     }
 
     /// 构造一个「未产出」的失败子代理结果（join 失败/执行错误等占位用）。
@@ -294,7 +319,16 @@ impl SubagentManager {
         }
     }
 
-    /// 并行执行的内部实现（在已确定路由器的 self 上运行）
+    /// 为指定配置合成「未执行」失败结果：沿用预生成的 id，保证父层按 id 对账。
+    fn make_failed_for_config(config: &SubagentConfig, err: String) -> SubagentResult {
+        let mut failed = Self::make_failed_subagent(config.name.clone(), err);
+        if let Some(id) = &config.id {
+            failed.id = id.clone();
+        }
+        failed
+    }
+
+    /// 并行执行的内部实现（在已确定路由器的 self 上运行），带批次作用域
     ///
     /// 使用 tokio::task::JoinSet 并行启动多个子代理。
     /// 每个子代理在独立的 tokio task 中运行，任何一个失败不影响其他。
@@ -303,9 +337,12 @@ impl SubagentManager {
     /// 1. 活跃子代理数量是否超过最大并行数
     /// 2. 嵌套深度是否超过最大限制
     /// 3. 任务数量是否超过可用的并发槽位
-    pub(super) async fn execute_parallel_inner(
+    ///
+    /// `scope` 用于分波调度：跨波共享墙钟截止与进度分母（见 [`ParallelBatchScope`]）。
+    pub(super) async fn execute_parallel_inner_scoped(
         &self,
         tasks: Vec<(SubagentConfig, String)>,
+        scope: ParallelBatchScope,
     ) -> CoreResult<Vec<SubagentResult>> {
         // 检查嵌套深度限制
         for (config, _) in &tasks {
@@ -367,6 +404,12 @@ impl SubagentManager {
                 )));
             }
             let mut all: Vec<SubagentResult> = Vec::with_capacity(total);
+            // 进度分母：外层给了「整批」口径就用它，否则用本次任务数
+            let progress_total = if scope.progress_total > 0 {
+                scope.progress_total
+            } else {
+                total
+            };
             let mut rest = tasks;
             let mut batch_no = 0usize;
             while !rest.is_empty() {
@@ -380,9 +423,32 @@ impl SubagentManager {
                     chunk.len(),
                     chunk.len()
                 );
+                // 总预算耗尽就不要再启动新批：否则「3 批 × 1200s」会把外层异步
+                // 等待顶穿，连已完成结果都拿不回来。剩余任务显式收口为失败。
+                if scope
+                    .deadline
+                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                {
+                    for (config, _) in rest.drain(..) {
+                        all.push(Self::make_failed_for_config(
+                            &config,
+                            "子代理整批总预算已耗尽，该任务未启动".to_string(),
+                        ));
+                    }
+                    break;
+                }
                 // Box::pin 递归是 E0733（async fn 不允许递归）的标准解法：
                 // 每批的 future 尺寸在同一处固定下来，编译器不再需要推算无限递归类型。
-                let mut batch_results = Box::pin(self.execute_parallel_inner(chunk)).await?;
+                //
+                // 子批沿用同一个截止时刻（不是重新计 1200s），并把进度起点前移，
+                // 让整批进度单调推进。
+                let child_scope = ParallelBatchScope {
+                    deadline: scope.deadline,
+                    progress_offset: scope.progress_offset + all.len(),
+                    progress_total,
+                };
+                let mut batch_results =
+                    Box::pin(self.execute_parallel_inner_scoped(chunk, child_scope)).await?;
                 all.append(&mut batch_results);
                 // 批墙钟是「单批」预算，自动分批要守住总账：
                 // 否则 3 批 × 1200s 会把父工具阶段的外层兜底（1800s）顶穿。
@@ -507,8 +573,23 @@ impl SubagentManager {
         // 外层硬闸——future 被整体丢弃，前 3 批已完成的结果因 Phase 3 未执行全部
         // 归零。批级墙钟触发时只中止**本批**未完成 worker，已完成 worker 的结果
         // 原样保留，父代理至少能拿到部分产出。
+        //
+        // v1.0.507：外层给了整批截止时刻（分波调度）时，本批只能用**剩余**预算，
+        // 且不超过单批上限——否则每波各自重建 1200s 会线性叠加、顶穿外层等待。
         let batch_start = std::time::Instant::now();
-        let batch_wall = std::time::Duration::from_secs(SUBAGENT_BATCH_WALL_SECS);
+        let batch_wall = match scope.deadline {
+            Some(deadline) => deadline
+                .saturating_duration_since(batch_start)
+                .min(std::time::Duration::from_secs(SUBAGENT_BATCH_WALL_SECS)),
+            None => std::time::Duration::from_secs(SUBAGENT_BATCH_WALL_SECS),
+        };
+        let batch_wall_secs = batch_wall.as_secs();
+        // 进度口径：分母取整批任务数，起点接续前序波次（避免 3/3 → 1/2 回退）
+        let progress_total = if scope.progress_total > 0 {
+            scope.progress_total
+        } else {
+            total
+        };
         // seq → 结果；最后按 seq 升序还原提交顺序
         let mut collected: std::collections::HashMap<usize, SubagentResult> =
             std::collections::HashMap::with_capacity(total);
@@ -537,8 +618,8 @@ impl SubagentManager {
                             progress_cb.as_ref(),
                             seq,
                             &result,
-                            total,
-                            collected.len() + 1,
+                            progress_total,
+                            scope.progress_offset + collected.len() + 1,
                         );
                         collected.insert(seq, result);
                     }
@@ -554,8 +635,8 @@ impl SubagentManager {
                             progress_cb.as_ref(),
                             seq,
                             &failed,
-                            total,
-                            collected.len() + 1,
+                            progress_total,
+                            scope.progress_offset + collected.len() + 1,
                         );
                         collected.insert(seq, failed);
                     }
@@ -578,8 +659,8 @@ impl SubagentManager {
                                 progress_cb.as_ref(),
                                 seq,
                                 &failed,
-                                total,
-                                collected.len() + 1,
+                                progress_total,
+                                scope.progress_offset + collected.len() + 1,
                             );
                             collected.insert(seq, failed);
                         }
@@ -596,7 +677,7 @@ impl SubagentManager {
         if batch_timed_out {
             warn!(
                 "并行子代理批次墙钟 {}s 到点：已完成 {}/{}，中止其余任务并保留已完成结果",
-                SUBAGENT_BATCH_WALL_SECS,
+                batch_wall_secs,
                 collected.len(),
                 total
             );
@@ -627,7 +708,7 @@ impl SubagentManager {
                             "子代理批次墙钟超时（{}s）：本批整体已达时间上限，该任务被中止；\
                              同批 {} 个已完成子代理的结果已保留并随本次返回。\
                              请缩小任务范围（只读 explore 单次聚焦一个目录/主题）后在下一轮重新派发",
-                            SUBAGENT_BATCH_WALL_SECS,
+                            batch_wall_secs,
                             collected.len()
                         )),
                         duration_ms: batch_start.elapsed().as_millis() as u64,
@@ -637,6 +718,25 @@ impl SubagentManager {
                     },
                 );
             }
+        }
+
+        // 纵深防御：join 失败、JoinSet 提前排空等异常路径都可能少收槽位。
+        // 返回值长度必须恒等于 total——否则父层按索引对账会错位，
+        // 并把「没收到结果」的槽位当成已完成而不再收口（v1.0.507）。
+        for seq in 0..total {
+            if collected.contains_key(&seq) {
+                continue;
+            }
+            let (id, name) = task_meta
+                .get(seq)
+                .cloned()
+                .unwrap_or_else(|| (uuid::Uuid::new_v4().to_string(), "unknown".to_string()));
+            let mut failed = Self::make_failed_subagent(
+                name,
+                "子代理未返回结果（批次提前结束），已按失败收口".to_string(),
+            );
+            failed.id = id;
+            collected.insert(seq, failed);
         }
 
         // 按提交顺序还原结果，保证父代理汇总文案「任务 #N」与 tasks[N] 一一对应

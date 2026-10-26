@@ -128,6 +128,26 @@ pub const SUBAGENT_CHUNK_IDLE_SECS: u64 = 180;
 /// worker 继续下一轮迭代（不杀整个子代理）。
 pub const SUBAGENT_TOOL_TIMEOUT_SECS: u64 = 300;
 
+/// 并行批次的外部作用域：跨波 / 跨自动分批共享的墙钟截止与进度口径。
+///
+/// 默认值（[`Default`]）等价于历史行为：`deadline = None`（每个批次各自享有
+/// `SUBAGENT_BATCH_WALL_SECS`）、进度按本次调用的任务数上报。
+///
+/// 分波调度（`agent::collect_subagent_batch`）会把**整批**的截止时刻与总任务数
+/// 传进来，解决两个问题：
+/// 1. 每波各自重建 1200s 批墙钟会线性叠加（N 波 × 1200s），一旦顶穿外层异步
+///    等待（`SUBAGENT_BATCH_MAX_WAIT_SECS`），聚合结果整批丢失；
+/// 2. 进度以「本波任务数」为分母，先上报 3/3 再上报 1/2，前端看到进度回退。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ParallelBatchScope {
+    /// 整批（含所有波次与自动分批）的墙钟截止时刻；`None` = 本批独立计时
+    pub deadline: Option<std::time::Instant>,
+    /// 进度上报的起始已完成数（前序波次已收口的任务数）
+    pub progress_offset: usize,
+    /// 进度上报的分母（整批任务数）；0 = 使用本次调用的任务数
+    pub progress_total: usize,
+}
+
 // 超时预算护栏（编译期断言）：批墙钟必须为外层 1800s 留出至少 600s 余量，
 // 配合「同轮只允许一次 fan-out」约束，杜绝 2026-09-26 式预算倒挂。
 const _: () = assert!(SUBAGENT_BATCH_WALL_SECS > 0);

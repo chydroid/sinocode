@@ -410,6 +410,9 @@ pub struct App {
     task_host: Option<std::sync::Arc<sinocode_core::task::TaskEventHost>>,
     /// 本轮主任务 ID（App 侧分配，供 `abort_inference_task` 补发 `Outcome(aborted)`）
     current_task_id: Option<String>,
+    /// 子代理管理器（TUI 不走 core `AgentLoop`，执行器里 `run_subagents_parallel`
+    /// 只有「管理器未初始化」的失败存根；不注入则模型调用必败）
+    subagent_manager: Option<std::sync::Arc<sinocode_core::subagent::SubagentManager>>,
 
     // ── 滚动 ──
     /// 对话区滚动偏移
@@ -557,6 +560,7 @@ impl App {
             task_rx: None,
             task_host: None,
             current_task_id: None,
+            subagent_manager: None,
             scroll_offset: 0,
             keymap: keymap::Keymap::default_map(),
             chat_cache: ChatCache {

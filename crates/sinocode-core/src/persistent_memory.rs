@@ -500,12 +500,16 @@ impl PersistentMemoryStore {
 
         // PERSIST-BUG-002 修复：先查询条目信息，用于同步删除 Markdown 章节
         // 区分 "行不存在"（合法 None）与 "查询出错"（应传播错误）
-        let entry_info: Option<(MemoryCategory, Option<String>)> = match conn.query_row(
-            "SELECT category, task_id FROM memories WHERE id = ?1",
+        // v1.0.507：一并取 title——用户手工删掉 `{{id:...}}` 标记后，章节只能靠
+        // 「同类别 + 同标题且无标记」兜底定位。
+        type EntryInfo = (MemoryCategory, Option<String>, String);
+        let entry_info: Option<EntryInfo> = match conn.query_row(
+            "SELECT category, task_id, title FROM memories WHERE id = ?1",
             params![id],
             |row| {
                 let cat_str: String = row.get(0)?;
                 let task_id: Option<String> = row.get(1)?;
+                let title: String = row.get(2)?;
                 let category = match cat_str.as_str() {
                     "project" => MemoryCategory::Project,
                     "checkpoint" => MemoryCategory::Checkpoint,
@@ -514,7 +518,7 @@ impl PersistentMemoryStore {
                     "decision" => MemoryCategory::Decision,
                     _ => MemoryCategory::Note,
                 };
-                Ok((category, task_id))
+                Ok((category, task_id, title))
             },
         ) {
             Ok(info) => Some(info),
@@ -531,8 +535,8 @@ impl PersistentMemoryStore {
 
         // PERSIST-BUG-002 修复：同步从 Markdown 文件移除对应章节
         if affected > 0 {
-            if let Some((category, task_id)) = entry_info {
-                if let Err(e) = self.remove_entry_from_markdown(id, category, task_id) {
+            if let Some((category, task_id, title)) = entry_info {
+                if let Err(e) = self.remove_entry_from_markdown(id, category, task_id, &title) {
                     tracing::warn!("从 Markdown 移除条目 {} 失败（SQLite 已删除）: {}", id, e);
                 }
             }
@@ -543,12 +547,16 @@ impl PersistentMemoryStore {
 
     /// PERSIST-BUG-002 修复：从 Markdown 文件中移除指定 id 的章节
     ///
-    /// 按 `{{id:xxx}}` marker 定位章节，移除该章节（含分隔空行）。
+    /// 按 `{{id:xxx}}` marker 定位章节；v1.0.507 起再按「同类别 + 同标题且
+    /// 无标记」兜底——用户手工删掉 marker 后章节仍代表同一条记忆，只按 marker
+    /// 删除会留下孤儿章节，下次 `sync_from_markdown` 又把它导回 SQLite
+    /// （删除的条目「复活」）。
     fn remove_entry_from_markdown(
         &self,
         id: &str,
         category: MemoryCategory,
         task_id: Option<String>,
+        title: &str,
     ) -> CoreResult<()> {
         if self.storage_dir.as_os_str().is_empty() {
             return Ok(());
@@ -576,7 +584,9 @@ impl PersistentMemoryStore {
 
         let marker = format!("{{{{id:{}}}}}", id);
         let before_len = existing.len();
-        existing.retain(|section| !section.contains(&marker));
+        existing.retain(|section| {
+            !section.contains(&marker) && !Self::section_matches_idless(section, category, title)
+        });
 
         if existing.len() == before_len {
             // 未找到章节，无需写回
@@ -913,8 +923,10 @@ impl PersistentMemoryStore {
         // 缩写、冠词、标点残留也会留下 `a` / `I`。这些单字符经 LIKE 几乎
         // 命中任何记忆，是长句召回噪声的主要来源。纯单字符查询（如搜 `R`）
         // 仍保留，避免用户明确检索单个标识符时零召回。
+        // v1.0.507：中文单字**不**丢——「查 bug」里的「查」是实词，unicode61
+        // 又不切分 CJK，丢掉它会让长中文查询少一个命中词而漏召回。
         if terms.iter().any(|t| t.chars().count() > 1) {
-            terms.retain(|t| t.chars().count() > 1);
+            terms.retain(|t| t.chars().count() > 1 || t.chars().any(Self::is_cjk_letter));
         }
 
         // 长消息均匀采样，避免只取句首而漏掉后半句的关键词
@@ -1316,6 +1328,21 @@ impl PersistentMemoryStore {
         Ok(stats)
     }
 
+    /// 判断章节是否是「同类别 + 同标题、但 `{{id:...}}` 标记已被手工删掉」的那一条。
+    ///
+    /// 用于 marker 定位失效时的兜底：手工编辑 Markdown 时最容易被删掉的就是
+    /// 行尾的 `{{id:...}}`。若只认 marker，同一条记忆会在文件里长出第二个章节
+    /// （更新时追加），删除时也留下孤儿章节被反向同步「复活」。
+    fn section_matches_idless(section: &str, category: MemoryCategory, title: &str) -> bool {
+        if title.is_empty() || section.contains("{{id:") {
+            return false;
+        }
+        match Self::parse_markdown_section(section, category, None) {
+            Some(parsed) => parsed.entry.category == category && parsed.entry.title == title,
+            None => false,
+        }
+    }
+
     /// 解析单个 Markdown 章节
     fn parse_markdown_section(
         section: &str,
@@ -1655,6 +1682,18 @@ impl PersistentMemoryStore {
                 existing[i] = body.trim_end().to_string();
                 replaced = true;
                 break;
+            }
+        }
+        // v1.0.507 兜底：marker 被手工删掉时，同类别同标题的无标记章节仍是
+        // 同一条记忆——就地替换而不是追加。否则文件里会并存两个章节，且下次
+        // `sync_from_markdown` 会把无标记那个当成新条目再 INSERT 一份。
+        if !replaced {
+            if let Some(i) = existing
+                .iter()
+                .position(|s| Self::section_matches_idless(s, entry.category, &entry.title))
+            {
+                existing[i] = body.trim_end().to_string();
+                replaced = true;
             }
         }
         if !replaced {
@@ -2667,5 +2706,61 @@ mod tests {
             );
         }
         assert_eq!(store.count().unwrap(), 8);
+    }
+
+    /// 模拟用户手工编辑 Markdown：删掉标题行尾的 `{{id:...}}` 标记
+    fn strip_id_markers(path: &std::path::Path) {
+        let raw = std::fs::read_to_string(path).unwrap();
+        let cleaned: String = raw
+            .lines()
+            .map(|line| match line.rfind(" {{id:") {
+                Some(pos) => format!("{}\n", &line[..pos]),
+                None => format!("{}\n", line),
+            })
+            .collect();
+        std::fs::write(path, cleaned).unwrap();
+    }
+
+    #[test]
+    fn test_delete_removes_section_after_id_marker_stripped() {
+        let (tmp, store) = create_test_store();
+        let entry = store
+            .add(MemoryEntry::note("手工编辑", "原始内容"))
+            .unwrap();
+        let md = tmp.path().join("notes.md");
+        strip_id_markers(&md);
+        assert!(!std::fs::read_to_string(&md).unwrap().contains("{{id:"));
+
+        assert!(store.delete(&entry.id).unwrap());
+        let after = std::fs::read_to_string(&md).unwrap();
+        assert!(
+            !after.contains("原始内容"),
+            "marker 被手工删掉后，删除仍应移除该章节（否则会被反向同步复活）: {after}"
+        );
+
+        let stats = store.sync_from_markdown().unwrap();
+        assert_eq!(stats.imported, 0, "已删除的章节不应被重新导入");
+        assert_eq!(store.count().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_update_replaces_idless_section_without_duplicating() {
+        let (tmp, store) = create_test_store();
+        let entry = store.add(MemoryEntry::note("标题不变", "旧内容")).unwrap();
+        let md = tmp.path().join("notes.md");
+        strip_id_markers(&md);
+
+        store.update(&entry.id, None, Some("新内容"), None).unwrap();
+        let after = std::fs::read_to_string(&md).unwrap();
+        assert_eq!(
+            after.matches("### [note] 标题不变").count(),
+            1,
+            "marker 被删后更新应就地替换，不得追加重复章节: {after}"
+        );
+        assert!(after.contains("新内容"));
+        assert!(!after.contains("旧内容"));
+
+        store.sync_from_markdown().unwrap();
+        assert_eq!(store.count().unwrap(), 1, "不应因重复章节多出一条记忆");
     }
 }

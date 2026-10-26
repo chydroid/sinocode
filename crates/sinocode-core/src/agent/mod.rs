@@ -2102,6 +2102,14 @@ async fn collect_subagent_batch(
     let mut failed = vec![false; total];
     let mut last_error: Option<String> = None;
     let mut remaining = total;
+    // v1.0.507：跨波总预算。每波各自享有 SUBAGENT_BATCH_WALL_SECS，波数一多就会
+    // 线性叠加（N × 1200s），顶穿异步工具等待上限（SUBAGENT_BATCH_MAX_WAIT_SECS）：
+    // 到点后批次结果不再回填、聚合整批丢失，任务图节点也永远停在 Running。
+    // 这里改为整批共享一个截止时刻，耗尽即把剩余任务显式收口。
+    let batch_deadline = std::time::Instant::now()
+        + std::time::Duration::from_secs(crate::subagent::SUBAGENT_BATCH_WALL_SECS);
+    // 进度口径：分母是整批任务数，起点接续前序波次（避免 3/3 → 1/2 回退）
+    let mut progress_offset = 0usize;
 
     while remaining > 0 {
         // 就绪集：自身未完成且依赖已全部结束（完成或失败）
@@ -2119,10 +2127,7 @@ async fn collect_subagent_batch(
             // 不能留僵尸节点——这与「任何退出都产出终态」的不变式一致。
             for idx in 0..total {
                 if !finished[idx] {
-                    nodes.emit_outcome(
-                        idx,
-                        crate::task::TaskOutcome::failed("依赖成环，无法调度"),
-                    );
+                    nodes.emit_outcome(idx, crate::task::TaskOutcome::failed("依赖成环，无法调度"));
                     finished[idx] = true;
                     failed[idx] = true;
                     // 循环随即 break，无需再维护 remaining
@@ -2152,6 +2157,29 @@ async fn collect_subagent_batch(
             continue;
         }
 
+        // v1.0.507：整批预算耗尽后不再启动新波。所有未完成任务显式收口为失败，
+        // 保证「任何退出都产出终态」，也不给下一次波次留下空跑循环。
+        if std::time::Instant::now() >= batch_deadline {
+            let msg = format!(
+                "子代理整批总预算（{}s）已耗尽，未能启动该任务；已完成子代理的结果已保留",
+                crate::subagent::SUBAGENT_BATCH_WALL_SECS
+            );
+            last_error = Some(msg.clone());
+            for idx in 0..total {
+                if finished[idx] {
+                    continue;
+                }
+                nodes.emit_outcome(idx, crate::task::TaskOutcome::failed(msg.clone()));
+                results[idx] = Some(failed_subagent_result(
+                    descriptions.get(idx).cloned().unwrap_or_default(),
+                    msg.clone(),
+                ));
+                finished[idx] = true;
+                failed[idx] = true;
+            }
+            break;
+        }
+
         // 本波开始执行：Waiting → Running（无依赖者初始就是 Running，同态重入合法）
         for idx in &runnable {
             nodes.emit_state(
@@ -2169,11 +2197,33 @@ async fn collect_subagent_batch(
             }
         }
 
-        match manager.execute_parallel_with_router(wave, router.clone()).await {
+        let scope = crate::subagent::ParallelBatchScope {
+            deadline: Some(batch_deadline),
+            progress_offset,
+            progress_total: total,
+        };
+        match manager
+            .execute_parallel_with_router_scoped(wave, router.clone(), scope)
+            .await
+        {
             Ok(wave_results) => {
+                // v1.0.507：缺失槽位必须合成失败并正常收口。旧实现 `continue`
+                // 不推进 finished/remaining —— 下一轮 ready 仍含该 idx，但 pending
+                // 已被 take 走，wave 为空 → 空任务立即返回 → 无限空转、节点永挂 Running。
+                if wave_results.len() < runnable.len() {
+                    warn!(
+                        "并行波次结果不完整：期望 {} 个，实际 {} 个；缺失槽位按失败收口",
+                        runnable.len(),
+                        wave_results.len()
+                    );
+                }
                 for (slot, idx) in runnable.iter().enumerate() {
-                    let Some(result) = wave_results.get(slot) else {
-                        continue;
+                    let result = match wave_results.get(slot) {
+                        Some(result) => result.clone(),
+                        None => failed_subagent_result(
+                            descriptions.get(*idx).cloned().unwrap_or_default(),
+                            "子代理批次未返回该任务结果（批次提前结束），已按失败收口".to_string(),
+                        ),
                     };
                     if result.success {
                         nodes.emit_outcome(*idx, crate::task::TaskOutcome::completed());
@@ -2181,15 +2231,19 @@ async fn collect_subagent_batch(
                         nodes.emit_outcome(
                             *idx,
                             crate::task::TaskOutcome::failed(
-                                result.error.clone().unwrap_or_else(|| "子代理失败".to_string()),
+                                result
+                                    .error
+                                    .clone()
+                                    .unwrap_or_else(|| "子代理失败".to_string()),
                             ),
                         );
                         failed[*idx] = true;
                     }
-                    results[*idx] = Some(result.clone());
+                    results[*idx] = Some(result);
                     finished[*idx] = true;
                     remaining -= 1;
                 }
+                progress_offset += runnable.len();
             }
             Err(e) => {
                 // 整波执行失败：本波全部收口为失败，下游在下一轮被跳过。
