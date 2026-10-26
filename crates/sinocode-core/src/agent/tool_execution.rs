@@ -190,6 +190,65 @@ impl AgentLoop {
                 to: new_state,
             });
         }
+        // A1 任务图接线（缺口 1）：把 Agent 阶段推进同步落到任务图。
+        //
+        // 此前只有 `Created`（初始 Running）与 `Outcome`（终态）两个事件，
+        // 任务图面板上主任务全程停在 `running(in-progress)`，看不到
+        // 「推理中 / 执行工具中 / 压缩上下文」这些真实阶段。
+        // 这里借状态机既有的唯一阶段入口补一条 `StateChanged`：
+        //   - 只映射可执行的四个阶段（BuildingPrompt/Inferring/Deciding/Executing
+        //     /Responding/Compacting 一律 `Running{phase}`），不改状态种类，
+        //     因此不会与依赖/阻塞推导产生歧义；
+        //   - `Idle`/`Error` 不发：它们不代表任务推进，终态由外层 `Outcome` 收口；
+        //   - 同一 phase 不重复发：主循环每轮都会经过同样的阶段序列，
+        //     不去重会让长任务产生大量仅 phase 相同的事件行（每行一次 fsync）。
+        if let (Some(sink), Some(task_id)) = (
+            self.task_event_sink.as_ref(),
+            self.current_task_id.as_deref(),
+        ) {
+            if let Some(phase) = Self::task_phase_of(new_state) {
+                let changed = self
+                    .last_emitted_task_phase
+                    .lock()
+                    .map(|mut last| {
+                        if last.as_deref() == Some(phase) {
+                            false
+                        } else {
+                            *last = Some(phase.to_string());
+                            true
+                        }
+                    })
+                    .unwrap_or(true);
+                if changed {
+                    let _ = sink.emit_event(
+                        task_id,
+                        &crate::task::TaskEvent::StateChanged {
+                            state: crate::task::state::TaskState::Running {
+                                phase: phase.to_string(),
+                            },
+                            phase: Some(phase.to_string()),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// 把 Agent 阶段映射为任务图里展示的阶段名（缺口 1）。
+    ///
+    /// 只映射「任务在推进」的阶段；`Idle`/`Error` 返回 `None`——它们不代表
+    /// 任务进度，终态由外层 `Outcome` 统一收口，这里若也发会与终态抢写。
+    fn task_phase_of(state: AgentState) -> Option<&'static str> {
+        match state {
+            AgentState::BuildingPrompt => Some("building-prompt"),
+            AgentState::Inferring => Some("inferring"),
+            AgentState::Deciding => Some("deciding"),
+            AgentState::Executing => Some("executing"),
+            AgentState::Responding => Some("responding"),
+            AgentState::WaitingApproval => Some("awaiting-approval"),
+            AgentState::Compacting => Some("compacting"),
+            AgentState::Idle | AgentState::Error => None,
+        }
     }
 
     /// 提取最终回复文本

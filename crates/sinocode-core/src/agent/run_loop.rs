@@ -300,9 +300,43 @@ impl AgentLoop {
         // 返回时刻的实时值，而非启动时的快照。
         let cancel = self.cancellation_token.clone();
 
+        // A1 任务图接线：checkpoint 事件边界。
+        //
+        // 动机（缺口 1）：`TaskEvent::Checkpoint` 此前只有回放/测试在消费，
+        // 生产侧零 emit —— 面板上的任务只有「创建→终态」两头，中途的进度
+        // 快照完全缺失，崩溃后也无法从 checkpoint 恢复。
+        // 这里把「本次 run 的目标」作为首个 checkpoint 落盘（O(1)，不读摘要、
+        // 不做 IO）。后续压缩/工具推进产生的 checkpoint 由主循环按需追加。
+        if let Some((sink, task_id)) = sink.as_ref().zip(task_id.as_ref()) {
+            let goal = crate::task::types::truncate_task_goal(&user_message);
+            if !goal.is_empty() {
+                let _ = sink.emit_event(
+                    task_id,
+                    &crate::task::TaskEvent::Checkpoint {
+                        checkpoint: serde_json::json!({ "goal": goal }),
+                    },
+                );
+            }
+        }
+
+        // A1 任务图接线：用户取消时补一条 `AbortRequested`。
+        //
+        // 为什么在这里发：取消可能发生在 `run_inner` 的任意 await 点，
+        // 逐点 emit 会漏；而「取消标记已置位」是外层唯一可靠判据。
+        // `AbortRequested` 只置标志、不改状态（终态仍由下面的 `Outcome` 收口），
+        // 因此不会与 `Terminal` 迁移冲突。
+        let abort_requested = cancel.is_cancelled();
         let result = self.run_inner(user_message).await;
 
         if let (Some(sink), Some(task_id)) = (sink, task_id) {
+            if abort_requested || cancel.is_cancelled() {
+                let _ = sink.emit_event(
+                    &task_id,
+                    &crate::task::TaskEvent::AbortRequested {
+                        reason: Some("用户取消".to_string()),
+                    },
+                );
+            }
             let outcome = if cancel.is_cancelled() {
                 // 取消退出可能返 `Error`（取消分支）也可能返 `Text`（带提示文案的
                 // 软退出），统一按中止收口，不按输出类型判。

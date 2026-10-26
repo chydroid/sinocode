@@ -218,3 +218,19 @@ pub fn new_agent_run_record(task_id: &str) -> Option<TaskRecord> {
         },
     })
 }
+
+/// 把本次 run 的用户目标截断为适合写入 `Checkpoint` 的短文本。
+///
+/// 为什么需要截断：checkpoint 每次变更都是一次 JSONL 行追加 + fsync，
+/// 直接把整条用户消息写进去会让事件行体积不可控（长粘贴、图片 base64）。
+/// 600 字符足以表达目标意图，也与 `run_loop` 内 `task_goal` 的口径一致。
+pub fn truncate_task_goal(goal: &str) -> String {
+    const MAX_CHARS: usize = 600;
+    let trimmed = goal.trim();
+    if trimmed.chars().count() <= MAX_CHARS {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(MAX_CHARS).collect();
+    out.push('…');
+    out
+}

@@ -2979,6 +2979,13 @@ pub struct AgentLoop {
     /// 每次 run 开始时重新分配，未注入 sink 时为 None。
     current_task_id: Option<String>,
 
+    /// 最近一次已落盘的任务阶段名（缺口 1：阶段去重用）。
+    ///
+    /// `emit_state_change` 每轮迭代都会被调用多次，同一 phase 会反复出现；
+    /// 每次 emit 都是一次 JSONL 追加 + fsync，不去重会让长任务的事件流膨胀。
+    /// 只有 phase 真正变化时才发 `StateChanged`。
+    last_emitted_task_phase: std::sync::Mutex<Option<String>>,
+
     /// 本轮用户消息附带的多模态图片 ((media_type, base64_data), ...)
     ///
     /// GUI 发送带图片的消息时，图片经 send_message 组装为多模态 user 消息后，
