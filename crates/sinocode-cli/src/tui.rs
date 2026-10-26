@@ -643,6 +643,17 @@ impl App {
         // 启动后台推理任务并保存 JoinHandle
         // 任务 panic 会被 tokio 运行时捕获，存放在 JoinHandle 中
         // 下次 send_message / 状态重置时通过 is_finished() 暴露
+        // TUI 任务图生产侧：把 task_host 转成 dyn sink 传给 run_agent_loop；
+        // 未装配（无会话存储）时传 None，循环内静默跳过（零开销）。
+        // 显式尺寸强制转换：Arc<TaskEventHost> → Arc<dyn TaskEventSink>
+        // （必须用方法调用 + 绑定，泛型 Arc::clone(host) 的推断方向不支持）
+        let task_sink: Option<std::sync::Arc<dyn sinocode_core::task::TaskEventSink>> =
+            self.task_host.as_ref().map(|h| {
+                // 先 clone 出 Arc<TaskEventHost> 值，再做 unsized coercion 到 dyn 对象
+                let host_val: std::sync::Arc<sinocode_core::task::TaskEventHost> = h.clone();
+                let sink: std::sync::Arc<dyn sinocode_core::task::TaskEventSink> = host_val;
+                sink
+            });
         let handle = tokio::spawn(async move {
             run_agent_loop(
                 provider,
@@ -653,6 +664,7 @@ impl App {
                 max_output_tokens,
                 max_iterations,
                 tx,
+                task_sink,
             )
             .await;
         });
@@ -1450,6 +1462,10 @@ impl App {
 ///
 /// 处理完整的推理 → 工具调用 → 推理循环，
 /// 通过 channel 将事件发送回 TUI 主循环。
+///
+/// `task_sink`：可选的任务事件推进器（`TaskEventHost` 实现了 `TaskEventSink`）。
+/// 非 `None` 时，循环入口发 `Created`，正常收尾 / 失败收尾各发 `Outcome`，
+/// 使 TUI 任务图面板有事件流入（与 CLI 侧 `AgentLoop` 的接线对齐）。
 #[allow(clippy::too_many_arguments)]
 async fn run_agent_loop(
     provider: Arc<dyn ModelProvider>,
@@ -1460,7 +1476,26 @@ async fn run_agent_loop(
     max_output_tokens: u32,
     max_iterations: usize,
     tx: mpsc::UnboundedSender<AppEvent>,
+    task_sink: Option<std::sync::Arc<dyn sinocode_core::task::TaskEventSink>>,
 ) {
+    // A1 任务图接线（TUI 侧）：任务创建事件边界。
+    // 宿主注入 sink 后，每次 run 分配一个主任务并发 Created（初始 Running）；
+    // 未注入（`None`）时静默跳过，零开销。
+    let mut current_task_id: Option<String> = None;
+    if let Some(sink) = &task_sink {
+        if let Some(task_id) = sink.allocate_task_id() {
+            current_task_id = Some(task_id.clone());
+            if let Some(record) = sinocode_core::task::types::new_agent_run_record(&task_id) {
+                let _ = sink.emit_event(
+                    &task_id,
+                    &sinocode_core::task::TaskEvent::Created {
+                        record: Box::new(record),
+                    },
+                );
+            }
+        }
+    }
+
     let mut iteration = 0;
     // 非流式回退标记：回退路径的正文没经过 StreamToken/current_output，
     // 结束时要靠 InferenceComplete 载荷把正文带回 App.messages（流式路径
@@ -1474,6 +1509,17 @@ async fn run_agent_loop(
                 "达到最大工具调用迭代次数 ({})",
                 max_iterations
             )));
+            // A1 任务图接线：失败收尾事件边界。主任务 outcome → Terminal(failed)
+            if let (Some(sink), Some(task_id)) = (&task_sink, current_task_id.clone()) {
+                let _ = sink.emit_event(
+                    &task_id,
+                    &sinocode_core::task::TaskEvent::Outcome {
+                        outcome: sinocode_core::task::TaskOutcome::failed(format!(
+                            "达到最大工具调用迭代次数 ({max_iterations})"
+                        )),
+                    },
+                );
+            }
             return;
         }
 
@@ -1542,6 +1588,15 @@ async fn run_agent_loop(
                 content,
                 tool_calls: Vec::new(),
             });
+            // A1 任务图接线：正常收尾事件边界。主任务 outcome → Terminal(completed)
+            if let (Some(sink), Some(task_id)) = (&task_sink, current_task_id.clone()) {
+                let _ = sink.emit_event(
+                    &task_id,
+                    &sinocode_core::task::TaskEvent::Outcome {
+                        outcome: sinocode_core::task::TaskOutcome::completed(),
+                    },
+                );
+            }
             return;
         }
 
@@ -1949,8 +2004,8 @@ pub async fn run_tui(
 
     // 任务图消费端（规划 M5「对外暴露」→ TUI 接入）。
     // 与 CLI 侧对齐：SessionStore + TaskEventHost + 订阅推送。
-    // TUI 的 run_agent_loop 走独立路径（不注入 TaskEventSink），
-    // 因此本侧只做消费入口与订阅接线；事件生产侧见 CLI ReplSession。
+    // 事件生产侧同样接入 `run_agent_loop`（下方 spawn 前注入 sink），
+    // 使 TUI 面板实时反映任务状态，而非永远显示空图。
     //
     // `task_host` 必须存活整个事件循环（`TaskGraphWatch` 按引用计数挂图，
     // 卸载后订阅自动失效），故存入 `app.task_host` 而非局部变量。
