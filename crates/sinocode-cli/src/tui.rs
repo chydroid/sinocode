@@ -404,6 +404,8 @@ pub struct App {
     /// 宿主句柄（按引用计数挂图；必须存活整个事件循环，卸载后订阅自动失效）
     #[allow(dead_code)]
     task_host: Option<std::sync::Arc<sinocode_core::task::TaskEventHost>>,
+    /// 本轮主任务 ID（App 侧分配，供 `abort_inference_task` 补发 `Outcome(aborted)`）
+    current_task_id: Option<String>,
 
     // ── 滚动 ──
     /// 对话区滚动偏移
@@ -549,6 +551,7 @@ impl App {
             task_consume: None,
             task_rx: None,
             task_host: None,
+            current_task_id: None,
             scroll_offset: 0,
             keymap: keymap::Keymap::default_map(),
             chat_cache: ChatCache {
@@ -654,6 +657,14 @@ impl App {
                 let sink: std::sync::Arc<dyn sinocode_core::task::TaskEventSink> = host_val;
                 sink
             });
+        // A1 任务图接线：任务 ID 在 App 侧分配（App 持有 task_host），
+        // 循环只按此 ID 发事件；**中止**收尾时 App 也用它补发 Outcome(aborted)
+        // （future 被 abort 后无从 emit，只能由 App 侧兜底，否则面板永久残留僵尸任务）。
+        let task_id: Option<String> = match self.task_host.as_deref() {
+            Some(h) => sinocode_core::task::TaskEventSink::allocate_task_id(h),
+            None => None,
+        };
+        self.current_task_id = task_id.clone();
         let handle = tokio::spawn(async move {
             run_agent_loop(
                 provider,
@@ -665,6 +676,7 @@ impl App {
                 max_iterations,
                 tx,
                 task_sink,
+                task_id,
             )
             .await;
         });
@@ -704,10 +716,25 @@ impl App {
     /// 在 TUI 退出时调用，避免推理任务在终端恢复后继续运行。
     /// abort 会让任务在下次 await 点返回 Cancelled，不会立即终止正在执行的工具命令。
     pub fn abort_inference_task(&mut self) {
+        let mut aborted = false;
         if let Some(handle) = self.inference_task.take() {
             if !handle.is_finished() {
                 handle.abort();
+                aborted = true;
                 tracing::info!("已中止未完成的后台推理任务");
+            }
+        }
+        // A1 任务图接线：future 被 abort 后循环内无从 emit，只能由 App 侧补发，
+        // 否则面板永久残留「运行中」的僵尸任务。
+        if aborted {
+            if let (Some(host), Some(tid)) = (&self.task_host, self.current_task_id.take()) {
+                let _ = sinocode_core::task::TaskEventSink::emit_event(
+                    host.as_ref(),
+                    &tid,
+                    &sinocode_core::task::TaskEvent::Outcome {
+                        outcome: sinocode_core::task::TaskOutcome::aborted("用户中止本轮推理"),
+                    },
+                );
             }
         }
     }
@@ -1477,22 +1504,21 @@ async fn run_agent_loop(
     max_iterations: usize,
     tx: mpsc::UnboundedSender<AppEvent>,
     task_sink: Option<std::sync::Arc<dyn sinocode_core::task::TaskEventSink>>,
+    task_id: Option<String>,
 ) {
     // A1 任务图接线（TUI 侧）：任务创建事件边界。
-    // 宿主注入 sink 后，每次 run 分配一个主任务并发 Created（初始 Running）；
-    // 未注入（`None`）时静默跳过，零开销。
-    let mut current_task_id: Option<String> = None;
-    if let Some(sink) = &task_sink {
-        if let Some(task_id) = sink.allocate_task_id() {
-            current_task_id = Some(task_id.clone());
-            if let Some(record) = sinocode_core::task::types::new_agent_run_record(&task_id) {
-                let _ = sink.emit_event(
-                    &task_id,
-                    &sinocode_core::task::TaskEvent::Created {
-                        record: Box::new(record),
-                    },
-                );
-            }
+    // 任务 ID 由 App 侧在 spawn 前分配（App 持有 `task_host`），循环只按此 ID 发事件；
+    // 这样中止收尾时 App 也能用同一个 ID 补发 `Outcome(aborted)`。
+    // 未装配（`None`）时静默跳过，零开销。
+    let current_task_id = task_id;
+    if let (Some(sink), Some(tid)) = (&task_sink, current_task_id.as_ref()) {
+        if let Some(record) = sinocode_core::task::types::new_agent_run_record(tid) {
+            let _ = sink.emit_event(
+                tid,
+                &sinocode_core::task::TaskEvent::Created {
+                    record: Box::new(record),
+                },
+            );
         }
     }
 
@@ -1547,6 +1573,16 @@ async fn run_agent_loop(
                 {
                     Ok(result) => result,
                     Err(e) => {
+                        // A1 任务图接线：推理失败也是终态，必须收口，
+                        // 否则面板会永久残留一个「运行中」的僵尸任务。
+                        if let (Some(sink), Some(tid)) = (&task_sink, current_task_id.as_ref()) {
+                            let _ = sink.emit_event(
+                                tid,
+                                &sinocode_core::task::TaskEvent::Outcome {
+                                    outcome: sinocode_core::task::TaskOutcome::failed(e.to_string()),
+                                },
+                            );
+                        }
                         let _ = tx.send(AppEvent::InferenceError(e.to_string()));
                         return;
                     }

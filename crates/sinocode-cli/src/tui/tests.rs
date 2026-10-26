@@ -952,6 +952,7 @@ async fn agent_loop_asks_before_running_an_ask_rule_tool() {
         5,
         tx,
         None,
+        None,
     ));
 
     // 1) 工具调用被挂起等待审批——此时绝不能已经执行出结果
@@ -1042,6 +1043,7 @@ async fn agent_loop_feeds_rejection_back_to_the_model() {
         5,
         tx,
         None,
+        None,
     ));
 
     let respond = loop {
@@ -1130,6 +1132,7 @@ async fn agent_loop_path_grant_unblocks_only_the_named_file() {
         1024,
         5,
         tx,
+        None,
         None,
     ));
 
