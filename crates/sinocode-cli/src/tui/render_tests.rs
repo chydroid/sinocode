@@ -72,6 +72,8 @@ fn card(call_id: &str, msg_index: usize) -> ToolCallStatus {
         result_summary: String::new(),
         result_full: String::new(),
         duration_ms: 0,
+        file_path: None,
+        diff: Vec::new(),
     }
 }
 

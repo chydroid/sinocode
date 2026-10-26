@@ -212,8 +212,8 @@ pub enum SidePanel {
 #[derive(Debug, Clone, PartialEq)]
 struct ChatCacheKey {
     messages: (usize, usize, Option<(String, usize)>),
-    /// 卡片摘要：(条数, 完成数, 成功数, 参数总长, 结果总长, 耗时之和)
-    cards: (usize, usize, usize, usize, usize, u64),
+    /// 卡片摘要：(条数, 完成数, 成功数, 参数总长, 结果总长, diff 总长, 耗时之和)
+    cards: (usize, usize, usize, usize, usize, usize, u64),
     /// 流式预览摘要：(条数, 名字总长, 参数总长)
     preview: (usize, usize, usize),
     expanded: (usize, usize),
@@ -234,14 +234,82 @@ struct ChatCache {
 }
 
 /// 工具卡片的摘要 fold（`ChatCacheKey.cards` / `.preview` 的口径）
-fn card_signature(cards: &[ToolCallStatus]) -> (usize, usize, usize, usize, usize, u64) {
-    let mut sig = (cards.len(), 0usize, 0usize, 0usize, 0usize, 0u64);
+/// 写文件类工具从参数提取目标文件路径（§9.20 diff 卡片头）
+fn extract_file_path(name: &str, args: &str) -> Option<String> {
+    if !matches!(name, "write_file" | "edit_file") {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_str(args).ok()?;
+    json.get("file_path")
+        .or_else(|| json.get("path"))?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// 结果文本里的 `--- 变更 diff ---` 段解析为着色行（§9.20）
+///
+/// 段内 `- 行号`（删除，红）/ `+ 行号`（新增，绿）/ `@@`（段头，青）/
+/// 其余按上下文（白）。写文件类工具（write_file/edit_file）才解析，
+/// 别的工具结果里即使有 +/- 开头的行也不碰——避免误读。
+fn extract_change_diff(name: &str, content: &str) -> Vec<DiffLine> {
+    if !matches!(name, "write_file" | "edit_file") {
+        return Vec::new();
+    }
+    let Some(start) = content.find("--- 变更 diff ---") else {
+        return Vec::new();
+    };
+    content[start + "--- 变更 diff ---".len()..]
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|line| {
+            // 行格式：右对齐 6 位行号 + 符号 + 空格（`{:>6}- ` / `{:>6}+ `），
+            // 也可能没有行号前缀（外部工具手工 diff）
+            // 判定：跳过行号前缀（数字，可带空格）后紧跟符号与空格。
+            // 注意行号是 `{:>6}` 右对齐（如 `     1- `），trim 后首字符
+            // 仍可能是数字——不能用首字符判符号，要跳过行号。
+            let trimmed = line.trim_start();
+            let (line_type, content) = if trimmed.starts_with("@@") {
+                (DiffLineType::Header, trimmed)
+            } else {
+                let after_digits = trimmed.trim_start_matches(|c: char| c.is_ascii_digit());
+                let after_gap = after_digits.strip_prefix(' ').unwrap_or(after_digits);
+                match after_gap.strip_prefix('-') {
+                    Some(rest) if rest.starts_with(' ') => {
+                        (DiffLineType::Removed, rest[1..].trim_start())
+                    }
+                    _ => match after_gap.strip_prefix('+') {
+                        Some(rest) if rest.starts_with(' ') => {
+                            (DiffLineType::Added, rest[1..].trim_start())
+                        }
+                        _ => {
+                            // 上下文行同样带行号（`     2  let z`）——跳过数字与间隙
+                            let ctx = trimmed
+                                .trim_start_matches(|c: char| c.is_ascii_digit())
+                                .strip_prefix(' ')
+                                .unwrap_or(trimmed);
+                            (DiffLineType::Context, ctx.trim_start())
+                        }
+                    },
+                }
+            };
+            let trimmed = content;
+            DiffLine {
+                content: trimmed.to_string(),
+                line_type,
+            }
+        })
+        .collect()
+}
+
+fn card_signature(cards: &[ToolCallStatus]) -> (usize, usize, usize, usize, usize, usize, u64) {
+    let mut sig = (cards.len(), 0usize, 0usize, 0usize, 0usize, 0usize, 0u64);
     for c in cards {
         sig.1 += c.completed as usize;
         sig.2 += c.success as usize;
         sig.3 += c.args_summary.len();
         sig.4 += c.result_full.len();
-        sig.5 += c.duration_ms;
+        sig.5 += c.diff.iter().map(|d| d.content.len()).sum::<usize>();
+        sig.6 += c.duration_ms;
     }
     sig
 }
@@ -391,6 +459,11 @@ pub struct ToolCallStatus {
     pub result_full: String,
     /// 耗时（毫秒）
     pub duration_ms: u64,
+    /// 目标文件路径（从参数提取，展开态 diff 卡片头用；非写文件类工具为 None）
+    pub file_path: Option<String>,
+    /// 变更 diff（§9.20：结果文本里 `--- 变更 diff ---` 段的解析产物，
+    /// 卡片内联着色渲染；无 diff 段或非写文件类工具为空）
+    pub diff: Vec<DiffLine>,
 }
 
 /// 应用状态枚举
@@ -481,7 +554,7 @@ impl App {
             chat_cache: ChatCache {
                 key: ChatCacheKey {
                     messages: (0, 0, None),
-                    cards: (0, 0, 0, 0, 0, 0),
+                    cards: (0, 0, 0, 0, 0, 0, 0),
                     preview: (0, 0, 0),
                     expanded: (0, 0),
                     focused: None,
@@ -1137,6 +1210,8 @@ impl App {
                         result_summary: String::new(),
                         result_full: String::new(),
                         duration_ms: 0,
+                        file_path: None,
+                        diff: Vec::new(),
                     });
                 }
                 let tc = &mut self.stream_tool_preview[index as usize];
@@ -1221,6 +1296,7 @@ impl App {
                     Some(m) if m.role == "assistant" => self.messages.len() - 1,
                     _ => self.messages.len(),
                 };
+                let file_path = extract_file_path(&name, &args);
                 self.tool_calls.push(ToolCallStatus {
                     call_id,
                     msg_index,
@@ -1228,13 +1304,15 @@ impl App {
                     args_summary: if args.chars().count() > 100 {
                         format!("{}...", args.chars().take(97).collect::<String>())
                     } else {
-                        args
+                        args.clone()
                     },
                     completed: false,
                     success: false,
                     result_summary: String::new(),
                     result_full: String::new(),
                     duration_ms: 0,
+                    file_path,
+                    diff: Vec::new(),
                 });
             }
             AppEvent::ToolCallResult {
@@ -1255,6 +1333,10 @@ impl App {
                 {
                     tc.completed = true;
                     tc.success = success;
+                    // §9.20：写文件类工具的结果挂变更 diff 段（先解析再 move）
+                    if matches!(tc.name.as_str(), "write_file" | "edit_file") {
+                        tc.diff = extract_change_diff(&tc.name, &content);
+                    }
                     tc.result_summary = if content.chars().count() > 200 {
                         format!("{}...", content.chars().take(197).collect::<String>())
                     } else {

@@ -399,6 +399,83 @@ fn tool_results_match_by_call_id_not_by_name() {
     assert_eq!(second.result_full, "第二个的结果");
 }
 
+// ── diff 卡片化（§9.20）──
+
+/// 写文件类工具的结果挂变更 diff 段（行类型正确、目标文件入卡片）；
+/// 非写文件类工具即使有 +/- 开头的行也不解析
+#[test]
+fn edit_file_result_carries_change_diff_into_the_card() {
+    let mut app = test_app();
+    app.handle_app_event(card_event_start(
+        "t1:0",
+        "edit_file",
+        r#"{"file_path": "/tmp/a.rs", "old_str": "x", "new_str": "y"}"#,
+    ));
+    app.handle_app_event(card_event_result(
+        "t1:0",
+        true,
+        "文件: /tmp/a.rs
+替换: 1 处
+
+--- 变更 diff ---
+     1- let x = 1;
+     1+ let y = 1;
+     2  let z = 2;",
+    ));
+
+    let card = &app.tool_calls[0];
+    assert_eq!(card.file_path.as_deref(), Some("/tmp/a.rs"));
+    assert_eq!(card.diff.len(), 3, "diff 段三行: {:#?}", card.diff);
+    assert_eq!(card.diff[0].line_type, DiffLineType::Removed);
+    assert_eq!(card.diff[0].content, "let x = 1;");
+    assert_eq!(card.diff[1].line_type, DiffLineType::Added);
+    assert_eq!(card.diff[1].content, "let y = 1;");
+    assert_eq!(card.diff[2].line_type, DiffLineType::Context);
+    assert_eq!(card.diff[2].content, "let z = 2;");
+}
+
+/// read_file 等工具的结果里若有 +/- 行也不当 diff 解析（不误读）
+#[test]
+fn non_file_tool_result_does_not_parse_diff() {
+    let mut app = test_app();
+    app.handle_app_event(card_event_start("t1:0", "read_file", r#"{"path":"a.txt"}"#));
+    app.handle_app_event(card_event_result(
+        "t1:0",
+        true,
+        "- 列表项
++ 另一条",
+    ));
+    assert!(
+        app.tool_calls[0].diff.is_empty(),
+        "非写文件类工具不解析 diff"
+    );
+    assert!(app.tool_calls[0].file_path.is_none());
+}
+
+/// 写文件类工具的结果没有 diff 段时 diff 为空（不误报）
+#[test]
+fn write_file_without_diff_section_leaves_card_diff_empty() {
+    let mut app = test_app();
+    app.handle_app_event(card_event_start(
+        "t1:0",
+        "write_file",
+        r#"{"file_path": "/tmp/b.rs", "content": "fn main() {}"}"#,
+    ));
+    app.handle_app_event(card_event_result(
+        "t1:0",
+        true,
+        "文件: /tmp/b.rs
+已写入 42 字节",
+    ));
+    let card = &app.tool_calls[0];
+    assert!(card.diff.is_empty());
+    assert_eq!(
+        card.file_path.as_deref(),
+        Some("/tmp/b.rs"),
+        "file_path 仍入卡"
+    );
+}
+
 /// 卡片挂靠：`msg_index` 记的是发起调用的 assistant 消息下标
 #[test]
 fn cards_attach_to_the_assistant_message_that_started_them() {

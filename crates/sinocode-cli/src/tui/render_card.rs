@@ -22,6 +22,9 @@ use super::rows::CachedRow;
 /// 渲染缓冲；折叠态只显示摘要，展开态也只放开到这里。
 const RESULT_CLIP: usize = 2000;
 
+/// diff 段行数上限（超出截断 + 提示，防止大 diff 撑爆对话区）
+const DIFF_CLIP: usize = 24;
+
 /// 参数摘要在卡片头行的字符上限
 const ARGS_CLIP: usize = 60;
 
@@ -107,7 +110,7 @@ pub(super) fn card_rows(
         return rows;
     }
 
-    // 展开体：参数行 + 结果全文（缩进与头行的聚焦标等宽对齐）
+    // 展开体：参数行 + 结果全文 + diff 段（§9.20；缩进与头行的聚焦标等宽对齐）
     rows.push(CachedRow::styled(
         Style::default().fg(Color::DarkGray),
         format!("    参数: {}", card.args_summary),
@@ -133,6 +136,40 @@ pub(super) fn card_rows(
     for text_line in text.lines() {
         rows.push(CachedRow::styled(body_style, format!("    {}", text_line)));
     }
+
+    // diff 段：变更前后对照（红删绿增、段头青色、上下文白），
+    // 上限 24 行 + 截断提示，防止大 diff 撑爆对话区
+    if !card.diff.is_empty() {
+        let target = card
+            .file_path
+            .as_deref()
+            .map(|p| format!(" {}", p))
+            .unwrap_or_default();
+        rows.push(CachedRow::styled(
+            Style::default().fg(Color::DarkGray),
+            format!("    diff:{target}"),
+        ));
+        for dl in card.diff.iter().take(DIFF_CLIP) {
+            let style = match dl.line_type {
+                super::DiffLineType::Added => Style::default().fg(Color::Green),
+                super::DiffLineType::Removed => Style::default().fg(Color::Red),
+                super::DiffLineType::Header => Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+                super::DiffLineType::Context => Style::default().fg(Color::White),
+            };
+            rows.push(CachedRow::styled(style, format!("      {}", dl.content)));
+        }
+        if card.diff.len() > DIFF_CLIP {
+            rows.push(CachedRow::styled(
+                Style::default().fg(Color::DarkGray),
+                format!(
+                    "      …（diff 共 {} 行，已截断显示前 {DIFF_CLIP} 行）",
+                    card.diff.len()
+                ),
+            ));
+        }
+    }
     rows.push(CachedRow::empty()); // 空行分隔，与消息间距一致
     rows
 }
@@ -152,6 +189,8 @@ mod tests {
             result_summary: String::new(),
             result_full: String::new(),
             duration_ms: 0,
+            file_path: None,
+            diff: Vec::new(),
         }
     }
 
@@ -209,6 +248,77 @@ mod tests {
             total < RESULT_CLIP + 200,
             "展开体必须被截断，实际 {total} 字符"
         );
+    }
+
+    /// §9.20：写文件类工具的展开卡渲染 diff 段——红删绿增、目标文件入头行
+    #[test]
+    fn expanded_file_card_renders_diff_section() {
+        let mut c = card("edit_file", r#"{"file_path": "/tmp/a.rs"}"#);
+        c.completed = true;
+        c.success = true;
+        c.result_full = "文件: /tmp/a.rs".to_string();
+        c.file_path = Some("/tmp/a.rs".to_string());
+        c.diff = vec![
+            super::super::DiffLine {
+                content: "let x = 1;".to_string(),
+                line_type: super::super::DiffLineType::Removed,
+            },
+            super::super::DiffLine {
+                content: "let y = 1;".to_string(),
+                line_type: super::super::DiffLineType::Added,
+            },
+        ];
+
+        let rows = card_rows(&c, true, false);
+        let joined: String = rows.iter().map(text_of).collect::<Vec<_>>().join(
+            "
+",
+        );
+        assert!(
+            joined.contains("diff: /tmp/a.rs"),
+            "diff 头行带目标文件: {joined}"
+        );
+        assert!(joined.contains("let x = 1;"), "删除行入 diff 段: {joined}");
+        assert!(joined.contains("let y = 1;"), "新增行入 diff 段: {joined}");
+
+        // 折叠态不渲染 diff 段
+        let collapsed = card_rows(&c, false, false);
+        let joined_c: String = collapsed.iter().map(text_of).collect::<Vec<_>>().join(
+            "
+",
+        );
+        assert!(!joined_c.contains("diff:"), "折叠态无 diff: {joined_c}");
+    }
+
+    /// §9.20：diff 段超 DIFF_CLIP 行截断 + 提示
+    #[test]
+    fn long_diff_section_is_truncated() {
+        let mut c = card("edit_file", "{}");
+        c.completed = true;
+        c.success = true;
+        c.result_full = "ok".to_string();
+        c.diff = (0..DIFF_CLIP + 10)
+            .map(|i| super::super::DiffLine {
+                content: format!("line {i}"),
+                line_type: super::super::DiffLineType::Added,
+            })
+            .collect();
+
+        let rows = card_rows(&c, true, false);
+        let joined: String = rows.iter().map(text_of).collect::<Vec<_>>().join(
+            "
+",
+        );
+        assert!(
+            joined.contains(&format!("diff 共 {} 行", DIFF_CLIP + 10)),
+            "超长 diff 应有截断提示: {joined}"
+        );
+        let diff_line_count = rows
+            .iter()
+            .map(text_of)
+            .filter(|l| l.trim_start().starts_with("line "))
+            .count();
+        assert_eq!(diff_line_count, DIFF_CLIP, "只渲染前 {DIFF_CLIP} 行 diff");
     }
 
     #[test]
