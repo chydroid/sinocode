@@ -35,7 +35,7 @@
 | 上一版结论 | 本版核对结果 | 证据 |
 |---|---|---|
 | `agent.rs` 28,343 行、单 `impl` 19,092 行 | **已过时**。`cf165599` 已拆为 `agent/` 模块树（36,358 行含测试），并引入 6,000 行体积门禁 | `crates/sinocode-core/src/agent/`、`scripts/check-file-sizes.ps1:36` |
-| `step_execute` 串/并行双路径遗漏 | **已修复**。v1.0.422 提取 `finalize_tool_call`，串/并行共用；有回归测试 | `agent/async_tools/impl_finalize.rs:8-43`、`agent/tests/part1.rs:938-1007` |
+| `step_execute` 串/并行双路径遗漏 | **已修复**。v1.0.422 提取 `finalize_tool_call`，串/并行共用；有回归测试 | `agent/async_tools/impl_finalize.rs:8-43`、`agent/tests/part1.rs:968-1094` |
 | `file_mutation_queue` 是死代码、接线有死锁风险 | **已接线**（v1.0.419），且子代理共享同一 `Arc<ToolExecutor>`，队列是共享的 | `crates/sinocode-tools/src/executor/mod.rs:495-516` |
 | CI 完全不运行 | **部分正确**：tag 会触发；但 `master` 日常推送与 PR 不触发，门禁仍形同虚设 | `.github/workflows/ci.yml:10-15` |
 | 死代码 7,724 行已基本清理 | **仍有两处未被上一轮扫描覆盖的死机制**：`workspace_trust.rs`（636 行，零调用）、`SessionSnapshot`（生产零写入） | §6.2、§3.2 |
@@ -105,14 +105,14 @@ SinoCode 在 v1.0.502 已补齐 `PrepareNextTurn`，并且钩子面比 Pi 更宽
 旧报告的结论是「`step_execute` 内串行/并行两份手工同步代码」，这个判断在 v1.0.422 后不再成立：
 
 - 串行/并行的后处理已合并为 `finalize_tool_call`（`agent/async_tools/impl_finalize.rs:8-43`）；
-- 回归测试明确断言两条路径结果一致（`agent/tests/part1.rs:938-1007`）；
+- 回归测试明确断言两条路径结果一致（`agent/tests/part1.rs:968-1094`）；
 - 巨型文件已被 `cf165599` 拆分，并有 6,000 行体积门禁（`scripts/check-file-sizes.ps1:36`）。
 
 **但**：现在的分叉变成了 **CLI 与 GUI**：
 
 | 入口 | 调用链 | 后处理实现 |
 |---|---|---|
-| CLI REPL | `sinocode-cli/src/repl/run.rs:279` → `agent/run_single.rs:115` → `run_single.rs:732` → `process_tool_calls` | `agent/tool_execution.rs:1480` 起（函数约 620 行），**Phase 3 内联**从 `:1737` 开始 |
+| CLI REPL | `sinocode-cli/src/repl/run.rs:279` → `agent/run_single.rs:115` → `run_single.rs:732` → `process_tool_calls` | `agent/tool_execution.rs:1609` 起（函数约 510 行），**Phase 3 内联**从 `:1864` 开始 |
 | GUI / evals | `gui/src-tauri/src/commands/chat.rs:897` → `agent/run_loop.rs:268` → `async_tools/impl_step.rs:584/827` → `finalize_tool_call` | `agent/async_tools/impl_finalize.rs:43` 起（575 行） |
 
 两份实现都在做同一组事：重复结果指纹、`store_tool_result`、上下文封顶、`ToolExecuted/Finished` 事件、`log_entry`、token 记账、连续失败熔断。**这正是历史上「补一处漏另一处」的土壤**——只是这次换成了按入口分叉。
@@ -211,9 +211,9 @@ SinoCode 在 v1.0.502 已补齐 `PrepareNextTurn`，并且钩子面比 Pi 更宽
 | 强制天花板 `enforce_context_ceiling`（零 LLM，4 级加力） | `context/mod.rs:866` |
 | 文件清单跨压缩累积 | `file_manifest.rs:47,78` |
 | 工具输出 2000 行 / 50KB 硬上限 | `context/compaction.rs:71` `hard_cap_tool_output` |
-| 压缩请求携带工具 schema，复用主请求前缀缓存 | `agent/async_tools/impl_step.rs:1982-1998` |
+| 压缩请求携带工具 schema，复用主请求前缀缓存 | `agent/async_tools/impl_step.rs:1954-1998` |
 | 摘要长度上限 6000 token / 6000 字符 | `context/mod.rs:159,163` |
-| 质量校验、零删减防空转、幂等截断标记 | `context/mod.rs` 多处、`agent/async_tools/impl_step.rs:2062-2073` |
+| 质量校验、零删减防空转、幂等截断标记 | `context/mod.rs` 多处、`agent/async_tools/impl_step.rs:2038-2062` |
 
 **结论**：✅ 上下文经济性整体强于 Pi。Pi 的压缩只有两个阈值与一个 cut 点，没有确定性天花板、没有 FileManifest、没有幂等标记。
 
@@ -272,7 +272,7 @@ SinoCode 的摘要在 `ContextManager.compacted_summary`（`context/mod.rs:346`�
 
 **实施状态（已完成，待 v1.0.505 发布）**：这一项分两步收敛，最终形态比原建议更严——
 1. **算法只剩一份**（§8-3 时已完成）：`compaction_safety::safe_compaction_cutoff_with_policy(messages, cutoff, Unresolvable)` 是唯一实现，两条路径的差异只在策略参数（`Abort` = 返回 0 放弃压缩；`KeepOriginal` = 保持原 cutoff 继续截断）。
-2. **同名歧义本轮消除**：删掉 `compaction_safety::safe_compaction_cutoff`（KeepOriginal 特化包装），硬截断路径 `agent/async_tools/impl_step.rs:1127-1131` 改为显式传 `Unresolvable::KeepOriginal`，并在注释里写清为什么这里不能是 Abort（悬空 ToolResult 由下游 `repair_unpaired_tool_calls` 兜底）。`compaction_safety` 单测里的 10 处调用改用测试内助记 `cutoff()`，注释点名「策略不该藏在函数名里」。
+2. **同名歧义本轮消除**：删掉 `compaction_safety::safe_compaction_cutoff`（KeepOriginal 特化包装），硬截断路径 `agent/async_tools/impl_step.rs:1099-1102` 改为显式传 `Unresolvable::KeepOriginal`，并在注释里写清为什么这里不能是 Abort（悬空 ToolResult 由下游 `repair_unpaired_tool_calls` 兜底）。`compaction_safety` 单测里的 10 处调用改用测试内助记 `cutoff()`，注释点名「策略不该藏在函数名里」。
 3. 现在 crate 里 `safe_compaction_cutoff` 这个名字**只有一个含义**（`context/compaction.rs` 的 Abort 入口，`lib.rs:171` 对外再导出的也是它），不会再出现「读到一个名字、两种失败语义、取决于在哪个模块」。
 4. 验证：`cargo test -p sinocode-core --lib` 2155 例全绿（含 `compaction_safety` 的 11 例与 `context/tests.rs` 的 4 例 cutoff 回归），clippy 无新增告警。
 
@@ -405,9 +405,9 @@ SinoCode 的 `file_mutation_queue` 已接线（v1.0.419），且所有子代理�
 **事实链**：
 
 1. `WorkspaceTrustManager` 已实现 636 行（`crates/sinocode-core/src/workspace_trust.rs`），但全仓只有 `lib.rs` 的导出与自身测试，**无任何生产调用**。
-2. 项目级 hooks 会被直接加载：`PluginRuntime::new` 读取 `.sinocode/settings.json` 与 `.claude/settings.json` 的 `hooks`（`plugins/runtime.rs:124-134`），`HookManager` 解析后可按事件执行 shell 命令（`hooks/mod.rs:466-483`）。
+2. 项目级 hooks 会被直接加载：`PluginRuntime::new` 读取 `.sinocode/settings.json` 与 `.claude/settings.json` 的 `hooks`（`plugins/runtime.rs:242,257-270`），`HookManager` 解析后可按事件执行 shell 命令（`hooks/mod.rs:466-483`）。
 3. 项目级扩展会被直接加载：`.sinocode/extensions/*/extension.json` 声明命令型工具，自动注册进工具表（`extensions.rs:20-25`、`runtime.rs:134`）。
-4. 项目级配置会**整体替代**用户配置：`find_config_file` 返回第一个存在的项目配置，不存在合并（`config.rs:633-658`）。克隆一个仓库即可改 `default_provider`、`base_url`、`allowed_commands`。
+4. 项目级配置会**整体替代**用户配置：`find_config_file` 返回第一个存在的项目配置，不存在合并（`config.rs:664`）。克隆一个仓库即可改 `default_provider`、`base_url`、`allowed_commands`。
 5. 已实现的信任策略默认**自动信任 git 仓库、家目录工作区、带 `.sinocode` 配置的工作区**（`workspace_trust.rs:83-105`）——即使接线，按默认策略也几乎等于没有门禁。
 
 **Pi 的对照**：项目信任是显式两阶段——未信任时只加载用户/CLI 扩展（`package-manager.ts:532-538`），项目资源全部跳过（`resource-loader.ts:1248-1274`），由 `project_trust` 事件决定是否信任（`project-trust.ts:47-97`）。
@@ -444,7 +444,7 @@ Pi 的扩展是进程内对象：`registerTool/registerCommand/registerShortcut/
 
 ### 7.3 加载与优先级
 
-SinoCode 的 `merge` 对 rules/skills/hooks/commands 一律 `extend`、不去重（`plugins/compat.rs:87-106`）；同名技能命中取决于数组顺序（查找侧一律 `iter().find()`，`runtime.rs:358-378`、`:812`、`:1006`）；项目设置与用户设置是「前者存在即整体替代」（`config.rs:633-658`）。（前两句描述的是重构前的现状，见下方实施状态；配置一句已由 §10.2 的深合并取代。）
+SinoCode 的 `merge` 对 rules/skills/hooks/commands 一律 `extend`、不去重（`plugins/compat.rs:87-106`）；同名技能命中取决于数组顺序（查找侧一律 `iter().find()`，`runtime.rs:520,571,797`）；项目设置与用户设置是「前者存在即整体替代」（`config.rs:664`）。（前两句描述的是重构前的现状，见下方实施状态；配置一句已由 §10.2 的深合并取代。）
 
 **借法**：引入单一资源解析层，输出 `{resource, source, rank}`，同名冲突汇总为诊断而不是静默取第一个；项目/用户配置深合并。
 
@@ -459,7 +459,7 @@ SinoCode 的 `merge` 对 rules/skills/hooks/commands 一律 `extend`、不去重
 
 **尾注收口（v1.0.505 第二批，已完成）**：上面那句「尚未接线」的三件事都已接上——
 
-1. **`settings.json` hooks 接入统一注册入口**：`Hook::identity_key()`（`hooks/mod.rs:229`，`event|matcher|name`）成为判定「同一个 hook」的单一尺子，资源解析层（`compat.rs:143` 的 `hook_dedup_key` 改为委托它）与 `HookManager::register`（`hooks/mod.rs:659`）共用。register 由纯 push 改为按身份键查重、返回是否新注册；`load_from_settings` 的解析结果走同一个入口。修掉的双执行路径：hooks.json 与 settings.json 之间的同名 hook、`.sinocode` 与 `.claude` 两份 settings.json 之间的同名 hook——此前同一条命令会注册两次、**执行两遍**（副作用也是两遍）。加载顺序即优先级（hooks.json → `.sinocode/settings.json` → `.claude/settings.json`），与 `ResourceSource::rank` 的项目内顺序一致。
+1. **`settings.json` hooks 接入统一注册入口**：`Hook::identity_key()`（`hooks/mod.rs:238`，`event|matcher|name`）成为判定「同一个 hook」的单一尺子，资源解析层（`compat.rs:143` 的 `hook_dedup_key` 改为委托它）与 `HookManager::register`（`hooks/mod.rs:729`）共用。register 由纯 push 改为按身份键查重、返回是否新注册；`load_from_settings` 的解析结果走同一个入口。修掉的双执行路径：hooks.json 与 settings.json 之间的同名 hook、`.sinocode` 与 `.claude` 两份 settings.json 之间的同名 hook——此前同一条命令会注册两次、**执行两遍**（副作用也是两遍）。加载顺序即优先级（hooks.json → `.sinocode/settings.json` → `.claude/settings.json`），与 `ResourceSource::rank` 的项目内顺序一致。
 2. **宿主扩展接入 `resolve_sourced`**：`load_extensions_from_dir`（`extensions.rs:348`）返回 `(Vec<HostExtension>, Vec<Conflict>)`——同名（同 id）扩展按解析层 rank 去重（项目 `.sinocode` > `.claude`），被盖掉的来源进报告。此前两份同名扩展都进列表，消费侧 `find` 永远只命中先扫到的 `.sinocode` 那份，`.claude` 的是静默死数据。`ResourceKind` 补 `Extension` 变体。
 3. **`ResolutionReport` 不再只进日志**：`PluginCompatLayer` 新增 `load_all_with_report`（`compat.rs:1246`），`PluginRuntime` 持有 `resolution_report`（含扩展冲突，reload 更新，`runtime.rs:269` 供读取）；`plugin list` 末尾输出「⚠ 同名资源冲突」段（`commands.rs:601`）——不翻日志的用户第一次能看见「自己的配置为什么没生效」。该路径只读文件解析、不注册不执行，不构成对信任门禁的绕过。
 
@@ -489,7 +489,7 @@ SinoCode 的市场安装是 `git clone --depth 1 --branch` 后整目录复制（
 
 ### 7.5 Skills：SinoCode 的按需加载更好
 
-SinoCode 用 `SKILL.md` + frontmatter，元数据常驻、正文经 `skill://` 按需加载（`runtime.rs:740-769`），这比 Pi 把技能描述注入上下文更省 token。**保留**。需要补的是：
+SinoCode 用 `SKILL.md` + frontmatter，元数据常驻、正文经 `skill://` 按需加载（`runtime.rs:548-560,926-953`），这比 Pi 把技能描述注入上下文更省 token。**保留**。需要补的是：
 
 - 名称/描述校验（Pi `skills.ts:92-127`）
 - `<available_skills>` XML 注入（若要与 Pi 生态兼容）
@@ -523,12 +523,12 @@ Pi 对标（§7.1 自动化行）的直接落点：JSONL RPC（id 关联）+ 事
 
 ### 7.7 Hook 协议结构化
 
-当前判定靠 stdout 文本：以 `deny` 开头的词即阻断（`plugins/runtime.rs:279-302`）。**借法**：兼容 stdout 的同时支持 `{"decision":"allow|deny|modify","reason","updatedInput"}`；事件名对齐 Pi，便于生态脚本迁移。
+当前判定靠 stdout 文本：以 `deny` 开头的词即阻断（`hooks/mod.rs:1742`）。**借法**：兼容 stdout 的同时支持 `{"decision":"allow|deny|modify","reason","updatedInput"}`；事件名对齐 Pi，便于生态脚本迁移。
 
 **实施状态（已完成，待 v1.0.505 发布）**：动手后发现的真实缺口比原描述更窄、也更准——JSON 载荷解析（P0-1 PrepareRequest 时已建）本就存在，坏在「不认生态写法」与「拒绝判定被复制成五套」。四处修掉：
 
-- **认生态协议**（`hooks/mod.rs:1651` `parse_command_hook_payload`）：新增顶层 `decision` 键，`deny|block|reject` 拒绝并取同层的 `reason`，`allow|approve|modify` 及其他取值放行；`decision` 存在时优先于自有 `deny` 键（有测试固定这条优先级，避免同一份输出两个键互相打架）。改写载荷的别名表从 `modified_request`/`modified_input`/`updated_request` 扩到生态的 `updatedInput`/`updated_input`；注入侧 `additional_context`/`context` 原本就支持。Claude Code / Pi 的钩子脚本因此可以直接改入参与原因，不必再包一层本项目私有键。
-- **拒绝判定收口为单一谓词 + 单一入口**：文本形态的拒绝规则抽成 `stdout_text_denies`（`hooks/mod.rs:1626`，整行 `deny` 或任一变体以 `deny` 开头），在解析阶段就折算进 `HookResult.proceed`；批处理判定抽成 `results_should_proceed` / `results_denial_reason`（`hooks/mod.rs:1609,1614`）。原先同一份结果在**五处**各判一遍：`HookManager::should_proceed`、`PluginRuntime::should_proceed`（`runtime.rs:315`，扫关键词）、server 的 chat handler（`handlers/chat.rs:161`，抄了一遍关键词扫描）、core 的 `step_prompt.rs:69`（UserPromptSubmit 门禁，内联 `all(|r| r.proceed)` + `find(!proceed)`）与 `hooks_sandbox.rs` 的 `hook_denial_reason` + `check_pre_tool_use`（`:182`、`:288`，同样两份内联）。五处现全部改为调用同一对函数，`runtime.rs` 保留一次兜底扫描但复用同一谓词，只覆盖调用方手工组装结果的场景。收口后「拒绝」在代码库里只剩解析层一处解释、一处批处理规则。
+- **认生态协议**（`hooks/mod.rs:1767` `parse_command_hook_payload`）：新增顶层 `decision` 键，`deny|block|reject` 拒绝并取同层的 `reason`，`allow|approve|modify` 及其他取值放行；`decision` 存在时优先于自有 `deny` 键（有测试固定这条优先级，避免同一份输出两个键互相打架）。改写载荷的别名表从 `modified_request`/`modified_input`/`updated_request` 扩到生态的 `updatedInput`/`updated_input`；注入侧 `additional_context`/`context` 原本就支持。Claude Code / Pi 的钩子脚本因此可以直接改入参与原因，不必再包一层本项目私有键。
+- **拒绝判定收口为单一谓词 + 单一入口**：文本形态的拒绝规则抽成 `stdout_text_denies`（`hooks/mod.rs:1742`，整行 `deny` 或任一变体以 `deny` 开头），在解析阶段就折算进 `HookResult.proceed`；批处理判定抽成 `results_should_proceed` / `results_denial_reason`（`hooks/mod.rs:1725,1730`）。原先同一份结果在**五处**各判一遍：`HookManager::should_proceed`、`PluginRuntime::should_proceed`（`runtime.rs:472`，扫关键词）、server 的 chat handler（`handlers/chat.rs:161`，抄了一遍关键词扫描）、core 的 `step_prompt.rs:69`（UserPromptSubmit 门禁，内联 `all(|r| r.proceed)` + `find(!proceed)`）与 `hooks_sandbox.rs` 的 `hook_denial_reason` + `check_pre_tool_use`（`:182`、`:288`，同样两份内联）。五处现全部改为调用同一对函数，`runtime.rs` 保留一次兜底扫描但复用同一谓词，只覆盖调用方手工组装结果的场景。收口后「拒绝」在代码库里只剩解析层一处解释、一处批处理规则。
 - **兼容层不再谎报**：`PluginRuntime::execute_hooks` 过去把 `HookExecutionResult` 的 `modified_input`/`additional_context` 硬写成 `None`（`runtime.rs:287-299`），而 `agent/hooks_sandbox.rs:45-60,209-213` 的消费端一直在读这两个字段——走兼容层时注入与改写被静默丢弃。现在两个字段随载荷一并带上，缓存也改存原始 `HookResult`。
 - **事件名解析表驱动**（`hooks/mod.rs:517` `parse_event_name`）：改为 `const NAMES: &[(&str, HookEvent)]` 并补 `PrepareNextTurn`——该变体在枚举里存在、解析表里没有，配置写这个名字只会得到一条 warn 后静默失效；另加生态别名 `SessionEnd` → `SessionStop`。配一个穷举测试 `every_hook_event_round_trips_through_parse_event_name`，17 个变体按 serde 名解析回自身，防止将来再漏。
 
@@ -540,7 +540,7 @@ Pi 对标（§7.1 自动化行）的直接落点：JSONL RPC（id 关联）+ 事
 
 - **`check_pre_tool_use` 改收可变入参**（`agent/hooks_sandbox.rs:264`）：形参由 `&serde_json::Value` 改为 `&mut`，放行分支在批处理判定之后调用新增关联函数 `apply_pre_tool_use_rewrite`（`:311`），改写生效时记一条 info；拒绝路径与返回值语义不变。
 - **改写规则**：只接受 JSON **对象**补丁，字符串/数组/`null`/布尔一律忽略——工具入参必须是对象，塞进别的东西只会在执行器里报类型错，等于把钩子的格式问题变成整轮任务失败；**整体替换**而非深合并（钩子必须给完整入参，免得「只改一个键」的写法意外保留模型给的其余键）；多钩子都给了改写时取**第一个**，与 `prepare_request` 的 `modified_request` 同一条规则，两处路径对「谁赢」只有一个答案。
-- **三处调用点改为可变 args**：`agent/tool_execution.rs:1518,1571`、`agent/async_tools/impl_step.rs:355,422`、`agent/async_tools/impl_step.rs:618,674`。改写发生在 `check_config_protection` 与 `check_sandbox_guard` **之前**（`tool_execution.rs:1576,1582`、`impl_step.rs:425,438`、`impl_step.rs:685,698`），后续门禁读的就是改写后的参数——钩子不能借改写绕过配置保护或沙箱守卫。
+- **三处调用点改为可变 args**：`agent/tool_execution.rs:1702,1708`、`agent/async_tools/impl_step.rs:400,413`、`agent/async_tools/impl_step.rs:660,673`。改写发生在 `check_config_protection` 与 `check_sandbox_guard` **之前**（`tool_execution.rs:1698`、`impl_step.rs:396`、`impl_step.rs:650`），后续门禁读的就是改写后的参数——钩子不能借改写绕过配置保护或沙箱守卫。
 - **已知边界**：`missing_params_message`（`tool_execution.rs:1565`）在 PreToolUse **之前**判定，钩子补不上模型漏掉的必填参数（那条调用已在更早的分支被跳过）；`impl_step.rs` 的参数 JSON 解析失败分支同理——改写只在参数已是合法 JSON 时生效。
 
 验证：core 新增 7 项（`agent/tests/part2.rs:4841-4967`）——4 项纯函数钉住规则（整体替换、非对象忽略、首个胜出、无补丁即 no-op），3 项经真 `HookManager` 的端到端（`echo deny` 拦截且不动入参、`echo ok` 放行且不动入参、`{"decision":"modify","updatedInput":{...}}` 真正替换入参）。端到端那条用临时文件 + `type`/`cat`（`part2.rs:4822`）让钩子把 JSON 原样打到 stdout：`powershell -NoProfile -Command "Write-Output '<json>'"` 在本机实测不可行——执行器用 `cmd /C <整条命令>` 起进程，参数转义会把载荷里的 `"` 变成 `\"`，钩子 stdout 不再是合法 JSON，解析按纯文本协议回退（放行但无改写），链路走不到改写这一环。合并计数：`cargo test --workspace --lib --bins` 3,546 项通过，`cargo test -p sinocode-core --tests` 2,239 项通过，clippy 全工作区只剩 1 条存量告警（就是下面那条，已按确认删除），体积棘轮 452 文件 / 10 预警通过。
@@ -637,7 +637,7 @@ Pi 把 80% 工程量投入「模型数据与协议表达力」；SinoCode 把工
 
 **影响**：压缩阈值只能用 provider 级窗口；自动路由只能靠关键词猜复杂度（`router.rs:88-125`）；价格与推理能力无法按模型判断。
 
-**借法**：先定义 per-model schema（`contextWindow/maxTokens/pricing/reasoning` 四字段），生成静态表并加校验脚本，替换 `router.rs:1391` 与 `agent/mod.rs:1341` 两处硬编码。3–5 人日，同时修路由、压缩、成本三处正确性。
+**借法**：先定义 per-model schema（`contextWindow/maxTokens/pricing/reasoning` 四字段），生成静态表并加校验脚本，替换 `router.rs:1391` 与 `agent/mod.rs:1341` 两处硬编码。3–5 人日，同时修路由、压缩、成本三处正确性。（**已落地**：`router.rs:1391` 现查 `model_catalog::context_window`，`agent/mod.rs` 的硬编码表已删。）
 
 **实施状态（已完成，待 v1.0.505 发布）**：
 
@@ -649,7 +649,7 @@ Pi 把 80% 工程量投入「模型数据与协议表达力」；SinoCode 把工
 ### 8.3 认证（P1）
 
 - Pi：`Credential = ApiKey | OAuth`，跨进程文件锁 + 0600（`auth-storage.ts:37,130,280`）；PKCE、device code、动态 client 注册、刷新提前 5 分钟并在锁内双检（`auth/resolve.ts:102-191`）。
-- SinoCode：`auth.rs` 只有 213 行，`OAuthToken` 有 `refresh_token` 字段但**无刷新逻辑、无文件锁、无加密**（`sinocode-models/src/auth.rs`）；实际只有文心 OAuth2 换 token（`provider/wenxin.rs:150-175`）。
+- SinoCode：`auth.rs` 只有 213 行，`OAuthToken` 有 `refresh_token` 字段但**无刷新逻辑、无文件锁、无加密**（`sinocode-models/src/auth.rs`）；实际只有文心 OAuth2 换 token（`provider/wenxin.rs:89-110`）。
 
 **借法**：先做 refresh + 文件锁（1–2 天），再做 PKCE loopback，device code 最后。多 key 轮换是 SinoCode 的强项（`multi_key.rs:199-279`），保留。
 
@@ -690,8 +690,8 @@ Pi 把 80% 工程量投入「模型数据与协议表达力」；SinoCode 把工
 
 ### 8.6 成本（P1）
 
-- SinoCode 价格双轨：`pricing.rs` 走 models.dev（24h 缓存），`agent/mod.rs:1341-1366` 另有 23 条硬编码「美元/1K tokens」表，注释自认「粗略估算」；`lookup_price` 用 `contains` 首个匹配。
-- 未登记模型直接返回 `None`，注释承认 **cost cap 对该模型失效**（`agent/mod.rs:1391-1434`）。
+- SinoCode 价格双轨（**诊断时**）：`pricing.rs` 走 models.dev（24h 缓存），`agent/mod.rs` 另有 23 条硬编码「美元/1K tokens」表，注释自认「粗略估算」；`lookup_price` 用 `contains` 首个匹配。硬编码表与 `lookup_price` 已删除（见下方实施状态；`agent/mod.rs` 注释自认「模型价格表已收敛到 `sinocode_models::model_catalog` 与 `sinocode_models::pricing`，本文件不再维护副本」）。
+- 未登记模型直接返回 `None`，注释承认 **cost cap 对该模型失效**（`agent/mod.rs:1398-1410`：`resolve_cost` 未命中即告警并返回 `None`——此项**仍未做**）。
 - **借法**：删除硬编码表，统一到 pricing；未知模型给启发式估值而不是 `None`；回填 provider 实报成本。1–3 人日。
 
 **实施状态（已完成，待 v1.0.505 发布）**：删除 `agent/mod.rs` 的 23 条硬编码价格表与 `contains` 查找，新增 `pricing::resolve_cost`（静态目录 `model_catalog` → models.dev 缓存），`estimate_cost_with_cache`、`pricing::estimate_cost`、CLI `/cost` 全部走同一解析。静态条目优先，避免人工审核价被缓存覆盖；Anthropic 缓存计价优先使用目录给出的显式缓存价，缺失时回退 10% / 125% 协议倍率。**未做**：未知模型的启发式估值（仍返回 `None`）与 provider 实报成本回填，留待后续。
@@ -721,7 +721,7 @@ Pi 有一套独立的终端 UI 框架（`packages/tui` 约 1.96 万行、44 个�
 
 | 维度 | Pi | SinoCode |
 |---|---|---|
-| 渲染 | 组件 `render(width): string[]`；16ms 合并重绘；只重写变化行；同步输出 `ESC[?2026h/l`；组件/宽度缓存 | 默认路径事件回调直接 `print!`；`--tui` 每 50ms 无条件 `terminal.draw`（`tui.rs:2123`，行号按 §9.23 后校准）；对话区内容已按签名增量重建（`App::sync_chat_cache`，`tui.rs:821`，§9.14），渲染函数只画现成文档；终端 IO 的 cell 级 diff 由 ratatui 自带 |
+| 渲染 | 组件 `render(width): string[]`；16ms 合并重绘；只重写变化行；同步输出 `ESC[?2026h/l`；组件/宽度缓存 | 默认路径事件回调直接 `print!`；`--tui` 每 50ms 无条件 `terminal.draw`（`tui.rs:2149`，行号按 §9.23 后校准）；对话区内容已按签名增量重建（`App::sync_chat_cache`，`tui.rs:821`，§9.14），渲染函数只画现成文档；终端 IO 的 cell 级 diff 由 ratatui 自带 |
 | 编辑器 | 2473 行自研：多行、字素光标、粘贴折叠、kill-ring、undo、词移动、鼠标、Ctrl+G 外部编辑器、防抖补全 | rustyline 单行；多行靠 ``` 围栏；TUI 中 Enter/Ctrl+S 都直接发送（经键位表，`tui.rs:954`，§9.17）；**已落地**：词移动 + kill-ring + undo（§9.6）、**多行缓冲 + 换行键 + 行感知 kill**（§9.18）；粘贴折叠已由 §9.23 落地；模糊补全、外部编辑器仍未做 |
 | 键位 | action schema + 默认表 + 平台覆盖 + JSON 校验 + 冲突检测 + `/hotkeys` | **已配置化**（§9.17）：声明式键位表（`tui/keymap.rs`）+ 用户级/项目级 JSON 覆盖 + 冲突检测 + `sinocode hotkeys`；提示条已联动键位表（§9.17 尾注收口）；编辑态 ↑↓ 归移行 `move_line_up`/`move_line_down`（§9.22）；TUI 内 `/hotkeys` 与平台默认表未做 |
 | 会话内交互 | 工具卡片按 toolCallId 聚合流式参数/部分结果/diff；运行中可输入，提交入 steer/follow-up；审批内联；选择器可搜索预览 | 默认 REPL 处理消息期间阻塞（`interactive.rs:228-250`）；**TUI 审批分支已补**（§9.4）、**TUI 生成中可提交入队**（§9.5）、**审批条四键可用性由执行器回答**（§9.10）、**工具卡片化已完成**（§9.12，折叠/聚焦/展开）；仍缺 steer 注入 |
@@ -755,7 +755,7 @@ Pi 有一套独立的终端 UI 框架（`packages/tui` 约 1.96 万行、44 个�
 
 **已知边界（未处理，非本轮引入）**：
 1. **工具卡片化仍未做**——参数/部分结果/diff 仍不按 toolCallId 聚合；审批是一条独立的 6 行栏（`Constraint::Length(6)` 插拔），不是 Pi 那种内联在对话流里、可展开的卡片。§9.2 #2 的 follow-up 队列已落地（§9.5），#1 编辑器升级未开工。
-2. `check_permission` 对危险命令返回 `Some(reason)`，TUI 于是**先问**、用户批准后执行器仍按 `is_dangerous_command` 硬拒（`impl_core.rs:1335`，注释写着「绝不弹窗」）。core 走同一组合，所以 TUI 现在与 core 一致，但两条规则本身在「危险命令要不要出现在审批里」上互相矛盾，值得单独立项收口。→ §9.10 之后这条**表现变了**：危险命令场景 `can_grant=false`，审批条只剩 `[n]` 拒绝——不再「先问后拒」，但 `check_permission` 对危险命令返回 `Some` 仍是矛盾源头（§9.10 边界 2 的 deny 语义同源）。
+2. `check_permission` 对危险命令返回 `Some(reason)`，TUI 于是**先问**、用户批准后执行器仍按 `is_dangerous_command` 硬拒（`impl_core.rs:1334`，注释写着「绝不弹窗」）。core 走同一组合，所以 TUI 现在与 core 一致，但两条规则本身在「危险命令要不要出现在审批里」上互相矛盾，值得单独立项收口。→ §9.10 之后这条**表现变了**：危险命令场景 `can_grant=false`，审批条只剩 `[n]` 拒绝——不再「先问后拒」，但 `check_permission` 对危险命令返回 `Some` 仍是矛盾源头（§9.10 边界 2 的 deny 语义同源）。
 3. GUI 独有的 `ApprovedWithPath`（按路径粒度放行）在 TUI 折叠成了工具级 `Session`，粒度粗于 GUI；`trusted_tools` / 命令规则的**跨会话落盘**仍只在 core 侧（`pub(super)`），TUI 的会话级授权不持久。→ 前半条**已由 §9.7 补齐**（TUI 新增 `[p]` 路径粒度授权，且路径白名单的读写抽成 `sinocode-core/src/path_allowlist.rs` 供三个前端共用）；后半条**已由 §9.8 补齐**（TUI 新增 `[s]`「始终允许」，落 `~/.sinocode/permissions.json` 的 allow 列表；落点与 core 不同是刻意的，见 §9.8 第一条）。
 4. core AgentLoop 自己的审批落地（`run_loop.rs` 的 doom_loop 批准/`Approved`/`ApprovedWithPath` 回退、`step_decide.rs` 全权自动批准、`async_tools/impl_step.rs` 轮末清理）未改用到 `approve_once/approve_for_session`——它靠 `temp_approved_tools` 的一轮生命周期，语义等价但仍是第二份实现。→ **已由 §9.11 并入**（守卫换形，`approve_command_for_session` 补上「只放命令」的空档）。
 
@@ -795,11 +795,11 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 
 - **判定权归执行器，界面不猜参数**：
   - `executor/impl_core.rs` 把内联的路径参数名数组提成 `ToolExecutor::PATH_ARG_KEYS`（`impl_core.rs:402`，`file_path/path/file/source/destination`），`check_permission` 与新的 `path_grant_target` 共用同一份——两套列表一旦漂移，就会出现「审批框上给了路径按键，但那个参数其实不是本次拒绝的原因」。
-  - `check_path_permission` 尾部的受保护文件判定抽成 `protected_path_hit()`（`impl_core.rs:632`，行号按 §9.23 后校准），返回归一化后的绝对路径。**只有这一类拒绝能被白名单解开**：`is_path_allowlisted` 只在这一处被查，沙箱越界（`impl_core.rs:592`）与路径遍历（`:605`）都不查白名单。
+  - `check_path_permission` 尾部的受保护文件判定抽成 `protected_path_hit()`（`impl_core.rs:631`，行号按 §9.23 后校准），返回归一化后的绝对路径。**只有这一类拒绝能被白名单解开**：`is_path_allowlisted` 只在这一处被查，沙箱越界（`impl_core.rs:627-655`）与路径遍历（`:605`）都不查白名单。
   - `pub fn path_grant_target(&self, args)`（`executor/approval.rs:256`，行号按 §9.23 后校准）遍历 `PATH_ARG_KEYS`，返回第一个「命中受保护文件且尚未放行」的路径；解不开就返回 `None`。
   - `ToolContext::path_allowlist_snapshot()`（`types.rs:1451`）：`RwLock` 快照 + 锁毒化处理收敛到字段所属处，core 与 TUI 两处落盘不再各抄一遍。
 - **落盘/读回单一规则**：新增 `crates/sinocode-core/src/path_allowlist.rs`（138 行）——`file_for`/`load`/`save`，不存在或内容损坏一律 warn + 空表（坏白名单只等于「授权读不回来」，不该阻断启动）。`file_for` 先 `canonicalize` 项目根再拼路径：core 的 `project_root` 是 canonical 过的，TUI 只有 `ToolContext::working_dir`（`--project` 传什么就是什么，可能是 `.`），不归一就会写出两份文件。`AgentLoop` 那两个方法改成薄封装。
-- **三处读回接线**：CLI `main.rs:795-797`、GUI `commands/chat.rs:452-454`（都紧跟 `load_trusted_tools()`）、TUI `run_tui()` 开头（`tui.rs:2015-2031`，行号按 §9.23 后校准）。TUI 必须自己加载——`main.rs` 的那套装配属于 AgentLoop，而 TUI 分支在它之前就 `return` 了，两者用的是不同生命周期。
+- **三处读回接线**：CLI `main.rs:807-809`、GUI `commands/chat.rs:452-454`（都紧跟 `load_trusted_tools()`）、TUI `run_tui()` 开头（`tui.rs:2044-2052`，行号按 §9.23 后校准）。TUI 必须自己加载——`main.rs` 的那套装配属于 AgentLoop，而 TUI 分支在它之前就 `return` 了，两者用的是不同生命周期。
 - **TUI 侧**：`TuiApproval::Path` + `[p]` 键（`handle_approval_key`，现为 `tui.rs:775`），**仅当** `path_target.is_some()` 时才算回答（否则按键被吞掉，不给兑现不了的承诺）；审批条多一行「可放行路径」，用户看得见放开的到底是哪个文件（`render_approval_bar`；条高随这一行的有无在 6/7 之间切换——原来固定 6 行 = 2 边框 + 4 内容，直接加一行会把最底下的按键提示裁掉，等于加了个没人看得见的新键）；授权动作 = `allow_path(执行器给的那一条)` + `path_allowlist::save()` + `approve_once`（守卫仍在本次执行后 drop）。落盘失败只 warn，不回滚本次放行（内存已生效，下次启动重新确认即可）。
 - **范围刻意收窄**：登记的是那**一个精确文件路径**，不是 `目录/**`——同项目里的另一个受保护文件必须照常拒（测试 `agent_loop_path_grant_unblocks_only_the_named_file` 与 `path_grant_target_names_the_blocked_protected_file` 各钉一半）。工具名只做**本次**放行（守卫在执行后 drop），也不写进 `trusted_tools.json`——路径授权不会顺带把该工具长期放开，这点与 core 的 `ApprovedWithPath` 分支同语义（`run_loop.rs:1911-1917` 明确注释「不把工具名加入 trusted_tools / runtime_overrides」，行号按 §9.11 后校准）。
 
@@ -842,7 +842,7 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 **验证**：`cargo build -p sinocode-cli` 通过（拆分最容易翻车的就是可见性）；`cargo test --workspace --lib --bins` **3,562 通过 / 0 失败**（与 §9.8 持平——本轮没有行为变更，测试数不该动）；`cargo clippy --workspace --all-targets` **零告警**；棘轮 464 文件 / **10 预警**（`tui.rs` 3,069 → 2,400，预警由 11 回到 10；新文件 `tui/render.rs` 683 行）。本轮真正的意外收获是压测时抓出一个 flaky 测试，根因与产品无关但与进程全局状态有关，单独立为 §10.7。
 
 **已知边界**：
-1. **拆的是文件，不是内核**（§9.2 #5 未完成）：每帧仍然无条件重建全部 `Vec<Line>`（构建段已于 §9.14 移入 `tui/chat_doc.rs:54`）、没有组件缓存与脏标记；主循环每轮先 `terminal.draw`（`tui.rs:2123`，行号按 §9.23 后校准）再 `event::poll` 50ms（:2074），也就是说**没有变化也照样整帧重画**，最坏 20 fps 全量重建。Pi 的 `Component::render(width): string[]` + 只重写变化行那一套仍未对标。→ **重建的根因已由 §9.14 兑现**：对话区内容按签名增量重建（内容变化才重建，渲染函数只画现成文档）；「没有变化也照样 draw」仍在（draw 本身是 cell 级 diff，终端 IO 已增量，剩的是 CPU 常量开销），组件级抽象与脏标记扩散到其余渲染区仍未做。
+1. **拆的是文件，不是内核**（§9.2 #5 未完成）：每帧仍然无条件重建全部 `Vec<Line>`（构建段已于 §9.14 移入 `tui/chat_doc.rs:54`）、没有组件缓存与脏标记；主循环每轮先 `terminal.draw`（`tui.rs:2149`，行号按 §9.23 后校准）再 `event::poll` 50ms（:2074），也就是说**没有变化也照样整帧重画**，最坏 20 fps 全量重建。Pi 的 `Component::render(width): string[]` + 只重写变化行那一套仍未对标。→ **重建的根因已由 §9.14 兑现**：对话区内容按签名增量重建（内容变化才重建，渲染函数只画现成文档）；「没有变化也照样 draw」仍在（draw 本身是 cell 级 diff，终端 IO 已增量，剩的是 CPU 常量开销），组件级抽象与脏标记扩散到其余渲染区仍未做。
 2. **渲染层几乎零单测**：窄终端、CJK 宽度、超长行折行、审批条 6/7 行高度切换这些 §9.2 #6 的场景，现在仍只靠「人工看」——§9.7/§9.8 两次踩到的「按键提示被固定条高裁掉」正是这类没有测试兜着的 bug。→ **§9.12 起有了第一批**：`tui/render_card.rs` 的 4 个纯函数单测（折叠/展开/截断/聚焦）。→ **§9.13 起有 TestBackend 快照**：`tui/render_tests.rs` 渲染真实 `ui()` 管线（CJK 折行/宽字符双列/审批条键控/光标宽度/窄终端），`render.rs` 的其余渲染函数从此有回归兜底；§9.14 再加缓存正确性与聚焦联动 2 项。
 3. **`use super::*;` 换来了零改动，代价是依赖不显式**：`render.rs` 能用父模块的全部导入，编译干净，但「这个函数到底靠什么」要回读 `tui.rs` 的 `use` 段。刻意接受这笔交换（搬迁零风险 > 依赖清晰），若下一轮重写渲染内核，应当改成显式导入。→ **§9.14 起新文件已改显式导入**：`tui/chat_doc.rs` 的 use 段列全依赖，不再搭便车；`render.rs` 本体仍是 `use super::*;`（重写内核时一并换）。
 
@@ -853,7 +853,7 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 §9.7/§9.8 给 `[p]`/`[s]` 装了可用性闸门，但 `[y]`（本次允许）与 `[a]`（本会话都允许）仍无条件可按。核实下来有**两条真实的假承诺路径**，都在 `allowed_commands` 启用或安全门拦截时触发：
 
 1. **安全门拦下的调用，按 `y`/`a` 照样失败**：授权短路（`is_user_approved → return None`）在 `permission_rejection` 里排在危险命令、路径安全（`check_path_permission`：受保护文件/沙箱越界/路径遍历）**之后**——批准改变不了这些门。最典型的是受保护文件：执行期的硬落点在 `resolve_path`（`format_helpers.rs:557` 查 `is_path_allowlisted`），`y`/`a` 只写工具名不写路径白名单，按了照样 `PermissionDenied`（这正是 `[p]` 存在的理由，§9.7）。
-2. **命令白名单门是 `[y]` 的盲区、也是 `[s]` 的盲区**：`is_command_allowed`（`search_shell.rs:1094`）不参与 `check_permission`，只在执行期 `run_command` 分支被查（前台 `run_command.rs:33`、后台 `impl_core.rs:1343`、超时转后台 `impl_background.rs:37`）。`config.general.allowed_commands` 启用且命令不在白名单时：按 `y` → 旧的 `approve_once` 只写工具名 → 执行期白名单门返回**第二个** `RequiresApproval`——TUI 已经把「用户批准」消费掉了，模型拿到的却还是审批错误，用户看是「按了没用」。`[s]` 写的 allow 规则同样解不开这道门（它不读权限规则）。
+2. **命令白名单门是 `[y]` 的盲区、也是 `[s]` 的盲区**：`is_command_allowed`（`search_shell.rs:1107`）不参与 `check_permission`，只在执行期 `run_command` 分支被查（前台 `run_command.rs:30`、后台 `impl_core.rs:1334`、超时转后台 `impl_background.rs:34`）。`config.general.allowed_commands` 启用且命令不在白名单时：按 `y` → 旧的 `approve_once` 只写工具名 → 执行期白名单门返回**第二个** `RequiresApproval`——TUI 已经把「用户批准」消费掉了，模型拿到的却还是审批错误，用户看是「按了没用」。`[s]` 写的 allow 规则同样解不开这道门（它不读权限规则）。
 
 **做法**（判定权全部归执行器，前端只消费结论）：
 
@@ -877,7 +877,7 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 
 §9.4 边界 4 登记的那条：core AgentLoop 批准后靠自维护的 `temp_approved_tools: HashSet` + `step_execute` 末尾手工清理，语义等价于执行器的 `approve_once` 守卫但**是第二份实现**。本轮核实下来比报告原先记的还多一处写入点——共**四处**（doom_loop 批准、常规 `Approved`、`ApprovedWithPath` 的空模式回退、`step_decide` 全权模式自动批准 doom_loop），外加 `ApprovedAll` 也写入（靠「remove 除非 trusted」的检查在轮末幸存）。全部并入执行器的授权 API：
 
-- **字段换形**：`temp_approved_tools: HashSet<String>` → `approval_grants: Vec<ApprovalGrant>`（`agent/mod.rs:3080`）。轮末清理（`async_tools/impl_step.rs:981`）从「drain 集合 + 逐个 remove + trusted 检查」收敛为一句 `self.approval_grants.clear()`——drop 守卫即撤销，工具名与命令级临时放行一并干净。
+- **字段换形**：`temp_approved_tools: HashSet<String>` → `approval_grants: Vec<ApprovalGrant>`（`agent/mod.rs:3357`）。轮末清理（`async_tools/impl_step.rs:965`）从「drain 集合 + 逐个 remove + trusted 检查」收敛为一句 `self.approval_grants.clear()`——drop 守卫即撤销，工具名与命令级临时放行一并干净。
 - **`Approved` / doom_loop 批准 / 全权自动批准** → `executor.approve_once(name, cmd)`，守卫存入 `approval_grants`（`run_loop.rs:1696,1904,1926`、`step_decide.rs:289`）。命令级临时放行由同一个守卫承载（§9.10 的机制）。
 - **`ApprovedAll`** → `executor.approve_for_session(name, cmd)`（`run_loop.rs:1963` 起）：工具名进放行集**不撤销**，与 trusted 持久化同效，不再绕道 `temp_approved_tools` 靠检查幸存；`trusted_tools` 落盘、`add_persistent_command_rule` 沙箱命令规则这两件 core 特有的持久化保持原样。
 - **`ApprovedWithPath`**：正常路径**刻意不插工具名**（范围承诺，v1.0.437 注释），但命令类工具仍要放行被确认的那条命令——执行器为此新增 `approve_command_for_session(command)`（`approval.rs:287`）：只写 `session_allowed_commands`、不动工具名，`approve_for_session` 的命令段收敛为对它的调用。空模式回退（等价 `Approved`）走 `approve_once` 守卫。
@@ -889,7 +889,7 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 **验证**：tools `+1`（`approve_command_for_session_leaves_the_tool_name_alone`：只放命令不动工具名、空白命令无操作）；core 全部测试通过（2,245 量级，无行为回归）；全量门：`cargo test --workspace --lib --bins` **3,568 通过 / 0 失败**（§9.10 以来 +1）；`cargo clippy --workspace --all-targets` **零告警**；fmt 通过；棘轮 464 文件 / 10 预警**无新增**。
 
 **已知边界**：
-1. **core 的命令工具清单仍是 `extract_pending_command`（`agent/mod.rs:3707`，run_command/bash）**，与执行器 `command_arg_of` 的三件套（多 shell）不同源——core 的 ToolCall 参数解析路径决定了它只认这两个名字，现状如此，未强行统一。
+1. **core 的命令工具清单仍是 `extract_pending_command`（`agent/mod.rs:3984`，run_command/bash）**，与执行器 `command_arg_of` 的三件套（多 shell）不同源——core 的 ToolCall 参数解析路径决定了它只认这两个名字，现状如此，未强行统一。
 2. **doom_loop 分支对 `ApprovedWithPath` 也插工具名守卫**（与改写前一致）：doom_loop 的审批语义是「允许继续」而非「放行路径」（路径白名单在 WaitingApproval 分支已写入），工具级放行是既有行为，未收窄。
 3. **`approval_grants` 只在 `step_execute` 末尾清理**：若一轮在清理点之前 panic/abort，守卫随 Agent drop 一并撤销——RAII 的兜底语义，与旧方案（HashSet 残留）相比只会更安全。
 
@@ -940,7 +940,7 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 §9.2 #5 的第一块。三个登记已久的缺口一次收口：**每帧全量重建**（§9.9 边界 1 的根因）、**聚焦不联动滚动**（§9.12 边界 1）、**渲染层依赖不显式**（§9.9 边界 3 的新文件部分）。
 
 - **ChatDocument 内容模型**（`tui/chat_doc.rs`，269 行）：对话区的行构建（历史消息 + 代码块状态机 + 工具卡片挂靠 + 流式预览 + 思考区 + 流式输出 + 错误行）从 `render_chat_area` 整块平移到 `build(app)` 纯函数，另带 `card_rows`——每张卡片的 `call_id` 到其首行下标的映射，这是滚动联动的地基。**显式导入**（use 段列全依赖），不再 `use super::*;` 搭便车。逻辑零改动，快照测试原样通过即是证明。
-- **签名增量缓存**：`App.chat_cache: ChatCache { key: ChatCacheKey, doc }`；`sync_chat_cache()`（`tui.rs:821`）在每帧 `draw` **之前**由主循环调一次（`tui.rs:2123`），签名未变时零成本复用，变了才调 `chat_doc::build` 重建。`ChatCacheKey`（`tui.rs:213`）枚举 `build` 读到的**每一个**状态源：消息（条数 + 总字节 + 末条长度）、卡片与流式预览（摘要 fold——`ToolCallResult` 按 `call_id` 精确匹配会更新**中间**卡片，末条口径不够）、展开集、聚焦卡、思考/输出长度、生成中标志、状态机。缓存归属状态侧，渲染层只读——「只画不改」的分层约定不破。**护栏**：`render_chat_area` 里 `debug_assert_eq!(app.chat_cache.key, app.chat_cache_key())`，将来谁忘了 sync 就画陈旧内容，debug 构建当场炸。
+- **签名增量缓存**：`App.chat_cache: ChatCache { key: ChatCacheKey, doc }`；`sync_chat_cache()`（`tui.rs:821`）在每帧 `draw` **之前**由主循环调一次（`tui.rs:2149`），签名未变时零成本复用，变了才调 `chat_doc::build` 重建。`ChatCacheKey`（`tui.rs:213`）枚举 `build` 读到的**每一个**状态源：消息（条数 + 总字节 + 末条长度）、卡片与流式预览（摘要 fold——`ToolCallResult` 按 `call_id` 精确匹配会更新**中间**卡片，末条口径不够）、展开集、聚焦卡、思考/输出长度、生成中标志、状态机。缓存归属状态侧，渲染层只读——「只画不改」的分层约定不破。**护栏**：`render_chat_area` 里 `debug_assert_eq!(app.chat_cache.key, app.chat_cache_key())`，将来谁忘了 sync 就画陈旧内容，debug 构建当场炸。
 - **增量的真实收益结构（如实记账）**：缓存省掉的是**构建逻辑**（消息遍历、代码块状态机、format! 拼接、卡片过滤）与中间分配；命中路径仍要 `lines.clone()`——ratatui 的 `Paragraph` 不接受 `&[Line]`，`Span::Cow` 的借用边界决定了零拷贝渲染需要自管行类型（`Rc<str>` content 对接 `Cow::Borrowed`），那是后续「自管渲染缓冲」的范围。memcpy 主导的 clone 仍显著便宜于重建（无格式化、无遍历）。→ **零拷贝已由 §9.16 落地**（自管行类型 `Rc<str>` + 借用构造），「增量」二字至此做完。
 - **聚焦滚动联动**：`focus_card`（`tui.rs:855`）在设置聚焦后查 `card_rows`，把 `scroll_offset` 对准卡片首行（贴顶语义）；`o`/`O` 键与直调同路径。**口径是逻辑行**：`Paragraph` 的滚动按 wrap 后物理行走，卡片上方内容折行时会滚过头——与 §9.13 边界 1 的滚动计数同源，精确口径等「折行归属」定案（复刻 ratatui 的 word-wrap 或自管折行）。
 - **顺带钉住的测试教训**：新测试抓出两个设计问题——①卡片 `msg_index` 越界时**静默不渲染**（折叠态断言 `!contains` 恒真，骗过了第一版测试），改成先断言卡片头行可见再断言结果不泄漏；②`App` 启动即 `InputMode::Editing`，`o` 键在编辑模式下是打字不是聚焦，接线测试必须显式切 Normal。
@@ -950,7 +950,7 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 **已知边界**：
 1. **签名覆盖面靠纪律维持**：`ChatCacheKey` 漏列一个状态源就是「界面冻结」级 bug。现有防线：`build` 与 key 在同一批改（注释互相锚定）+ debug_assert 只能抓「忘了 sync」抓不抓不到「sync 了但 key 漏字段」。后续若引入组件级抽象，应让每个组件自带签名，编译期对齐。
 2. **滚动与联动的逻辑行口径**（§9.13 边界 1 未变）：max_scroll 与 card_rows 都是逻辑行，wrap 折行后两者都会偏离物理视觉——精确修正需要把折行计进行数（复刻 wrap 或自管折行），与「自管渲染缓冲」是同一个决策点。→ **已由 §9.15 收口**（自管折行落地，card_rows 随映射换算到物理行，联动不再滚过头）。
-3. **「无变化也 draw」仍在**：主循环每 50ms 仍然无条件 `terminal.draw`（`tui.rs:2123`）；ratatui 的 draw 自带 cell 级 diff（buffer 对比，只 flush 变化 cell），终端 IO 已是增量，剩余是每帧的布局求解与 widget 遍历的 CPU 常量开销。Pi 的 16ms 合并重绘 + 组件脏标记要等组件级抽象。
+3. **「无变化也 draw」仍在**：主循环每 50ms 仍然无条件 `terminal.draw`（`tui.rs:2149`）；ratatui 的 draw 自带 cell 级 diff（buffer 对比，只 flush 变化 cell），终端 IO 已是增量，剩余是每帧的布局求解与 widget 遍历的 CPU 常量开销。Pi 的 16ms 合并重绘 + 组件脏标记要等组件级抽象。
 4. **EditorHost / StatusBar 两层未拆**：输入框（含光标计算）与标题栏/快捷键条/右侧面板仍直接读 `App`；它们的状态变化频率低（输入与状态切换），缓存收益小，等组件抽象一起做。
 5. **没有真机渲染回归**（同 §9.6–§9.13）。
 
@@ -959,7 +959,7 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 §9.2 #5 渲染内核的第二块，也是 §9.14 边界 2 点名的「同一个决策点」：折行归属。折行此前全交 ratatui `Paragraph::Wrap`——wrap 后的物理行数对外部不可见，`max_scroll` 与 `card_rows` 只能按逻辑行计（§9.13 边界 1 的「滚到底没到底」、§9.12 边界 1 的「联动滚过头」都源于此）。本批把折行收进自己手里，行数、行号、视口全部物理行口径，两个登记 bug 随之收口。
 
 - **折行模块**（`tui/wrap.rs`，281 行，纯函数）：`wrap_lines`（`:32`，批量 + 逻辑行→物理起始行映射）/ `wrap_line`（`:46`，单行状态机）。语义自管后的定义：**word wrap**（优先空白断行，断点空白被吃掉、连续空白留行尾、行首不以断点空白开头）+ **CJK 硬折**（无断点机会按显示宽度硬折，宽字符整字挪行不拆半）+ **样式保持**（Span 跨断点两侧各带原样式，`rebuild_line` `:107` 相邻同样式合并）。宽度口径与 ratatui 同源（`unicode-width 0.2`，workspace 直接依赖与 ratatui 0.29 内部同版本），控制/零宽字符宽 0 不构成断点。宽度 0 防御性原样返回。
-- **接线四处**：`chat_doc::build(app, width)`（`:50`）产出逻辑行后经 `wrap::wrap_lines` 预折，`card_rows` 随映射换算到物理行；`ChatCacheKey` 增 `width` 字段（`tui.rs:227`）——**resize 触发一次重折**（§9.2 #6「resize 全量重绘」的正确形态：resize 有代价、静止零开销），`sync_chat_cache(width)`（`tui.rs:821`）签名带宽度；折行宽度与布局共用单一来源 `render::chat_area_width`（`render.rs:18`，右侧面板宽提为常量 `SIDE_PANEL_WIDTH:35`，主循环 `tui.rs:2123` 与测试 helper 同口径）；`render_chat_area` 的 `Paragraph` **去掉 Wrap**（`render.rs:208`）——预折行直接渲染，scroll 行号即物理行。
+- **接线四处**：`chat_doc::build(app, width)`（`:50`）产出逻辑行后经 `wrap::wrap_lines` 预折，`card_rows` 随映射换算到物理行；`ChatCacheKey` 增 `width` 字段（`tui.rs:227`）——**resize 触发一次重折**（§9.2 #6「resize 全量重绘」的正确形态：resize 有代价、静止零开销），`sync_chat_cache(width)`（`tui.rs:821`）签名带宽度；折行宽度与布局共用单一来源 `render::chat_area_width`（`render.rs:18`，右侧面板宽提为常量 `SIDE_PANEL_WIDTH:35`，主循环 `tui.rs:2149` 与测试 helper 同口径）；`render_chat_area` 的 `Paragraph` **去掉 Wrap**（`render.rs:208`）——预折行直接渲染，scroll 行号即物理行。
 - **性能口径**：折行只在内容签名**或宽度**变化时跑（缓存命中路径零折行）；断行后从断点重扫当前行，每次断行 O(width)，总代价 O(字符数 + 断行数 × width)。缓存命中路径仍是 `lines.clone()`（§9.14 边界如旧——零拷贝需要自管行类型，折行归属落定后这条路径已无语义障碍，纯优化项）。
 - **修 bug 的直接验证**（render_tests +2）：①`scrolling_to_bottom_reveals_the_last_line`——长中文消息 + 尾部标记 + 巨大 scroll_offset，渲染后「底部标记」必须可见（修复前：逻辑行口径的 max_scroll 夹不满，底部内容被裁在视口外）；②`focus_scrolls_exactly_to_the_card_physical_row`——卡片上方放会折行的长消息制造「物理行号 < 总行数」的区分度，聚焦后断言 `scroll_offset == card_row` 且卡片头行真在渲染 buffer 里。既有 **11 项快照零改动通过**——CJK 折行不丢字、宽度受限、审批条可见性全部原样成立，自管折行与 ratatui Wrap 在这些不变量上行为等价的直接证据。
 - **已知边界**：
@@ -988,7 +988,7 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 - **两模式共用一张表**：`handle_normal_mode`（`tui.rs:899`）与 `handle_editing_mode`（`tui.rs:954`）全部改为按原分支顺序查表分发（「先命中的动作优先」这一既有优先级不变）；Esc 仍是语义锚（聚焦态取消聚焦 / 编辑态先取回排队消息），审批条 `y/a/s/p/n`、字符输入、Backspace、裸 `←/→` 仍是互锁键与编辑器物理层，刻意不进配置表。**默认表零行为变化**：改造前的 57 项 TUI 键位/渲染测试零改动通过（现 `tui::` 65 项，其中 keymap 8 项）。
 - **`Quit` 一分为二**：普通模式的 `q`（`quit`）与编辑模式的 `Ctrl+C`（`quit_editing`）不能共用一个动作——`Keymap` 的绑定集是 Action 粒度，都挂在 `Quit` 上会让编辑态敲 `q` 直接退出。拆成两个动作后两边都可配置，默认行为与原 `match` 完全一致。
 - **覆盖与冲突**：用户级 `~/.sinocode/keybindings.json` → 项目级 `<project>/.sinocode/keybindings.json`，**动作粒度整表替换**；坏 JSON/未知动作/坏绑定名逐条记诊断且不阻断其余覆盖；`detect_conflicts`（`:510`）按「模式 × 焦点态」分组查重（`ConflictGroup`），被 JSON 覆盖的动作优先登记，后到者移除并告警。默认表因此零冲突，而「把 `quit` 重绑到 `o`」会稳定地让 `quit` 拿走 `o`、移除 `focus_next_card` 的 `o`。
-- **加载接线**：`run_tui()` 在 App 构造前用 `Keymap::load(dirs::home_dir(), working_dir)`（`tui.rs:2033`）装配，加载诊断逐条 `tracing::warn!`；`App.keymap` 的默认值在构造函数（`tui.rs:553`），测试直构 `App` 不依赖文件系统。
+- **加载接线**：`run_tui()` 在 App 构造前用 `Keymap::load(dirs::home_dir(), working_dir)`（`tui.rs:2059`）装配，加载诊断逐条 `tracing::warn!`；`App.keymap` 的默认值在构造函数（`tui.rs:553`），测试直构 `App` 不依赖文件系统。
 - **`sinocode hotkeys`**（`commands.rs:1575`，子命令定义 `cli_args.rs:162`、分发 `main.rs:365`）：与 TUI 启动走同一个 `Keymap::load`，打印生效表（按通用/普通/编辑分组）、两个覆盖文件的实际路径与是否加载、解析/冲突诊断、固定键说明。输出即排障入口；Pi 的 `/hotkeys` 先落在 CLI 子命令，TUI 内斜杠命令未做。
 - **验证**：`cargo test --workspace --lib --bins` **3,697 通过 / 0 失败**（本批新增 2 项——编辑态 quit 拆分、用户级→项目级加载与路径契约；其余增量为同树并发会话）；`cargo test --bin sinocode "tui::"` 65 项全绿；`cargo clippy -p sinocode-cli --all-targets --no-deps -- -D warnings` 零告警；本批文件 `rustfmt` 零 diff；棘轮 490 文件 / 10 预警无新增（`tui.rs` 2,888 行、`tui/keymap.rs` 749 行）。手工冒烟：`sinocode hotkeys` 默认表正确；临时项目写入 `{"quit":["o"],"scroll_up":["up","k"],"no_such_action":["x"]}` 后，输出正确显示未知动作诊断、`quit`/`focus_next_card` 的 `o` 冲突及保留结果。
 - **已知边界**：①底部提示条（`render_shortcut_bar`，`tui/render.rs:729`）仍写死旧键位文案，重绑后与实际行为不一致——要收口得让它读 keymap，属渲染层联动。→ **已由下方尾注收口**；②没有 TUI 内 `/hotkeys` 斜杠命令，只有 CLI 子命令；③没有平台差异化默认表（Pi 的 platform override），Windows/macOS 终端键位差异未建模；④动作粒度整表替换意味着「给 `scroll_up` 加一个键」必须把原键一起写上（只写 `["k"]` 会失去 `up`），这是为冲突检测确定性刻意做的取舍；⑤没有真机按键投递回归（同 §9.6–§9.16）。
@@ -1027,7 +1027,7 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 
 ### 9.19 实施状态：bracketed paste 多行粘贴 + tui.rs 测试区拆分（已完成，待发布）
 
-**粘贴**（§9.9 登记的「粘贴折叠」第一批，与 §9.18 多行缓冲同管线的功能半条）：此前粘贴多行文本时每个 `\n` 都是 Enter——逐行发送是灾难（用户贴一段日志等于连发 N 条消息）。`TerminalGuard` 开启 **bracketed paste**（`tui.rs:1981`，Drop 关闭），终端把整段粘贴合成一个 `Event::Paste`，事件循环新增分支（`tui.rs:2134`）→ `App::handle_paste`（`tui.rs:1167`）：
+**粘贴**（§9.9 登记的「粘贴折叠」第一批，与 §9.18 多行缓冲同管线的功能半条）：此前粘贴多行文本时每个 `\n` 都是 Enter——逐行发送是灾难（用户贴一段日志等于连发 N 条消息）。`TerminalGuard` 开启 **bracketed paste**（`tui.rs:2007`，Drop 关闭 `:2015`），终端把整段粘贴合成一个 `Event::Paste`，事件循环新增分支（`tui.rs:2134`）→ `App::handle_paste`（`tui.rs:1167`）：
 
 - 门控与按键一致：审批挂起与普通模式一律吞掉（不经由 `handle_key_event` 的 Paste 事件也必须守同一道闸，审批键吞键的既有语义不外泄）；
 - 规范化：CRLF → LF、剥一个尾换行（剪贴板惯例；纯 `\r` 行尾留原样——罕见且剥错比保留更糟）；
@@ -1163,7 +1163,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 |---|---|---|
 | 接通信任门禁（**已完成，待 v1.0.505 发布**） | `PluginRuntime::new/reload`、配置加载、MCP 加载 | 未信任工作区只加载全局资源；项目 hooks/扩展不执行 |
 | 改默认信任策略（**已完成，待 v1.0.505 发布**） | `workspace_trust.rs:83-105` | git 仓库不再自动信任；首次打开为 `Unconfirmed` |
-| 配置深合并 + 来源标注（**已完成，待 v1.0.505 发布**） | `config.rs:633-658` | 项目配置不能静默覆盖 `base_url/default_provider`；`/config` 显示来源 |
+| 配置深合并 + 来源标注（**已完成，待 v1.0.505 发布**） | `config.rs:664` | 项目配置不能静默覆盖 `base_url/default_provider`；`/config` 显示来源 |
 | CI 触发器修正（**已完成，待 v1.0.505 发布**） | `.github/workflows/ci.yml:10-15` | `master` push/PR 跑 fmt/clippy/test |
 | 发布预检（**已完成，待 v1.0.505 发布**） | `scripts/publish.ps1` | 无测试通过不得发布；不再默认删历史 release |
 
@@ -1208,10 +1208,10 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 
 ### P2 补漏（2026-10-26 复查新增 → 本批已收口）
 
-- OAuth 令牌获取/刷新接进请求路径：**已修**——`ensure_valid_with`（`sinocode-models/src/auth.rs:527`）与 `ensure_valid`（`:485`）共用跨进程锁内双检骨架 `acquire_under_lock`（`:550`）；文心 `get_access_token` 改走管理器（`provider/wenxin.rs:19,73`），不再裸 `load`/`save`
+- OAuth 令牌获取/刷新接进请求路径：**已修**——`ensure_valid_with`（`sinocode-models/src/auth.rs:527`）与 `ensure_valid`（`:485`）共用跨进程锁内双检骨架 `acquire_under_lock`（`:550`）；文心 `get_access_token` 改走管理器（`provider/wenxin.rs:57`，管理器调用点 `:73`），不再裸 `load`/`save`
 - `context_snapshot` 的 CLI/TUI 读写：**已修**——共享快照槽 + 引擎重建搬运（`repl/controls.rs:88-90`）、退出与 `/save`/`/export` 落盘（`interactive.rs:344`、`slash/session.rs:31,112`）、`--resume` 恢复（`main.rs:714-716`）；TUI 无 ContextManager 无压缩，其会话文件保持 `None` 属正确（不是缺口）
 - GUI 审批对齐执行器：**已修**——`permissions.json` 经共享加载器进执行器（`sinocode-tools/src/permission_io.rs:72`、`gui/src-tauri/src/state.rs:314`）、按钮按 `grant_can_unblock`/`path_grant_target` 门控（`gui/src/components/chat/permission.tsx:50,81,85`）、路径放行改用 `PATH_ARG_KEYS` 而非前端猜 key（`sinocode-tools/src/executor/approval.rs:256`）
-- 任务图生产侧补齐：**已修**——阶段推进发 `StateChanged`（`agent/tool_execution.rs:225`）、run 入口发 `Checkpoint`（`agent/run_loop.rs:315`）、用户取消发 `AbortRequested`（`agent/run_loop.rs:335`）、会话重开发 `Restarted`（`task/sink.rs:137`）；`plan_restart`（`task/restart.rs:65`）接进 `TaskEventHost::open`（`task/sink.rs:95`），不再只测试可达
+- 任务图生产侧补齐：**已修**——阶段推进发 `StateChanged`（`agent/tool_execution.rs:225`）、run 入口发 `Checkpoint`（`agent/run_loop.rs:315`）、用户取消发 `AbortRequested`（`agent/run_loop.rs:335`）、会话重开发 `Restarted`（`task/sink.rs:262`）；`plan_restart`（`task/restart.rs:65`）接进 `TaskEventHost::open`（`task/sink.rs:189`，调用点 `:220`），不再只测试可达
 - 危险命令的单一口径：**已修**——`dangerous_command_reason`（`sinocode-tools/src/executor/search_shell.rs:504`）为唯一判定入口，预检（`impl_core.rs:452`）与执行层（`impl_core.rs:1334`、`run_command.rs:21`、`impl_background.rs:29`、`impl_mcp_undo.rs:474`）同源同一句理由
 
 ### P2 补漏收口实施状态（2026-10-26 批次）
@@ -1237,10 +1237,10 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 **方法**：三路并行核查（P0+P1、P2 非 TUI、TUI/GUI + 任务图），判定只认一条尺子——**生产路径有没有调用点**，不是「函数存在且单测绿」。本仓库反复出现「写的人有、读的人没接」，所以每个「已完成」都反查一次读回侧。
 
 **属实的部分**：
-- **P0 五条全部接线**——信任门禁在 `PluginRuntime::new/reload`（`runtime.rs:242-287`、`:331-379`）、compat 层（`compat.rs:390,420,1393,1470,1572`）、配置加载（`config.rs:730-740`）三处都过，五个真入口（`main.rs:584`、`headless.rs:164`、`provider_factory.rs:52`、`sinocode-server/src/main.rs:161,381`）都传判定；默认策略 `trust_git_repos=false`（`workspace_trust.rs:116-122`）、无记录落 `Unconfirmed`（`:217`）；CI 监听 `master`；发布预检「测试失败禁止发布」+ 删历史需显式 `-PruneHistory`。
-- **P1 六项成立**——会话 JSONL 双写（`session_store/mod.rs:478,556`）且 `session verify`/`load_from_mirror` 读回（`commands.rs:1101-1187`）；CLI/GUI 工具后处理共用四步（`impl_finalize.rs:26` ← `impl_step.rs:584,828`，CLI `tool_execution.rs:1791-1943`）；per-model 目录被 router/pricing/core 三处消费；成本单一来源（`agent/mod.rs:1349-1393` 全权交给 `pricing::resolve_cost`）；thinking signature 捕获→存储→回放（`step_infer.rs:527` → `provider/anthropic.rs:472-477`）与 ReasoningEffort 全线接线；evals 12 例 + 单例失败隔离。
+- **P0 五条全部接线**——信任门禁在 `PluginRuntime::new/reload`（`runtime.rs:242-287`、`:331-379`）、compat 层（`compat.rs:390,420,1393,1470,1572`）、配置加载（`config.rs:730-740`）三处都过，五个真入口（`main.rs:585`、`headless.rs:164`、`provider_factory.rs:52`、`sinocode-server/src/main.rs:161,381`）都传判定；默认策略 `trust_git_repos=false`（`workspace_trust.rs:116-122`）、无记录落 `Unconfirmed`（`:217`）；CI 监听 `master`；发布预检「测试失败禁止发布」+ 删历史需显式 `-PruneHistory`。
+- **P1 六项成立**——会话 JSONL 双写（`session_store/mod.rs:478,556`）且 `session verify`/`load_from_mirror` 读回（`commands.rs:1101-1187`）；CLI/GUI 工具后处理共用四步（`impl_finalize.rs:26` ← `impl_step.rs:559,803`，CLI `tool_execution.rs:1913-1948`）；per-model 目录被 router/pricing/core 三处消费；成本单一来源（`agent/mod.rs:1388-1398` 全权交给 `pricing::resolve_cost`）；thinking signature 捕获→存储→回放（`step_infer.rs:527` → `provider/anthropic.rs:472-477`）与 ReasoningEffort 全线接线；evals 12 例 + 单例失败隔离。
 - **P2 非 TUI 九项逐条有生产调用点**（§5.2 批量 `edit_file` + NFKC、§5.3 `lock_key` realpath 归一、§5.4 输出落盘分页 + Windows 死锁修复、§4.6 `safe_compaction_cutoff` 只剩一份、§7.3 解析层含 `plugin list` 冲突段、§7.4 可复现安装 + GUI 回滚、§7.7 `updatedInput` 端到端 + 死引擎已删、§10.7 采样链删除无悬挂调用、§7.5 缺的那四分之一是 `<available_skills>` 注入且正文已写明刻意未做）。唯一要补的口径：`generate_unified_patch` 的结果只进 `ToolExecutionResult.metadata`，全仓库无人读回——正文用词是「供 UI/审计/回滚消费」，现状是**只写不读**。
-- **TUI §9 全线在真事件循环里**：审批三问门控（`tui.rs:1687-1700`）+ 挂起点在 `execute` 之前、follow-up 队列（`:601`/`:697`/`:708`）、编辑器四批（分发 `:954-1035`、`tui_edit.rs`、bracketed paste `:1981`+`:2134`、发送展开 `:593`）、卡片与 diff（`:1363`/`:1386`/`:1406`）、键位配置化（`keymap.rs` 24 动作 + `sinocode hotkeys`）、增量渲染（唯一 draw 点 `:2123` 前面必有 `sync_chat_cache`，`debug_assert` 护栏在 `render.rs:184-191`）；`tui::` 95 + `tui_edit::` 13 全绿。
+- **TUI §9 全线在真事件循环里**：审批三问门控（`tui.rs:1687-1700`）+ 挂起点在 `execute` 之前、follow-up 队列（`:601`/`:697`/`:708`）、编辑器四批（分发 `:954-1035`、`tui_edit.rs`、bracketed paste `:1981`+`:2160`、发送展开 `:593`）、卡片与 diff（`:1363`/`:1386`/`:1406`）、键位配置化（`keymap.rs` 24 动作 + `sinocode hotkeys`）、增量渲染（唯一 draw 点 `:2123` 前面必有 `sync_chat_cache`，`debug_assert` 护栏在 `render.rs:184-191`）；`tui::` 95 + `tui_edit::` 13 全绿。
 
 **五处口径超出（本批已收口）**：复查当时实测确认的五条——OAuth 刷新零生产调用、`context_snapshot` 只接 GUI、GUI 审批未读 `permissions.json` 也未做按键门控、任务图只发首尾两拍且 `plan_restart` 未接线、危险命令双口径——已在本批逐条修完（改动点、验收与提交见「P2 补漏收口实施状态」），复测仍是同一条尺子：生产路径有没有调用点。
 
@@ -1270,11 +1270,11 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 |---|---|
 | CLI 走 `run_single` | `crates/sinocode-cli/src/repl/run.rs:279` |
 | `run_single` 调用 `process_tool_calls` | `crates/sinocode-core/src/agent/run_single.rs:732` |
-| `process_tool_calls` Phase 3 内联后处理 | `crates/sinocode-core/src/agent/tool_execution.rs:1480,1737-2097` |
+| `process_tool_calls` Phase 3 内联后处理 | `crates/sinocode-core/src/agent/tool_execution.rs:1609,1864-2119` |
 | GUI 走 `run()` | `gui/src-tauri/src/commands/chat.rs:897` |
-| `run()` 走 `finalize_tool_call` | `crates/sinocode-core/src/agent/async_tools/impl_step.rs:584,827` |
+| `run()` 走 `finalize_tool_call` | `crates/sinocode-core/src/agent/async_tools/impl_step.rs:559,803` |
 | `finalize_tool_call` 统一串/并行 | `crates/sinocode-core/src/agent/async_tools/impl_finalize.rs:8-43` |
-| 回归测试 | `crates/sinocode-core/src/agent/tests/part1.rs:938-1007` |
+| 回归测试 | `crates/sinocode-core/src/agent/tests/part1.rs:968-1094` |
 | 状态机直接赋值 | `crates/sinocode-core/src/agent/state_machine.rs:195-204`；`run_loop.rs:756/816/888` |
 
 ### 13.2 会话
@@ -1301,7 +1301,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 | 强制天花板 | `context/mod.rs:866` |
 | 摘要长度上限 | `context/mod.rs:159,163` |
 | 工具输出硬上限 | `context/compaction.rs:71` |
-| 压缩请求复用缓存前缀 | `agent/async_tools/impl_step.rs:1982-1998` |
+| 压缩请求复用缓存前缀 | `agent/async_tools/impl_step.rs:1954-1998` |
 | 保留段 tool→user 降级 | `context/mod.rs:2975-2999` |
 | 主路径使用降级结果 | `agent/async_tools/impl_step.rs:2007-2011` |
 | ~~`safe_compaction_cutoff` 双实现~~ | **已合并**（v1.0.505）唯一实现 `compaction_safety.rs:50` `safe_compaction_cutoff_with_policy`；`context/compaction.rs:612` 固定 Abort；`impl_step.rs:1127` 显式 KeepOriginal |
@@ -1336,11 +1336,11 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 
 | 结论 | 证据 |
 |---|---|
-| 信任管理器零调用 | `crates/sinocode-core/src/workspace_trust.rs`；`lib.rs:313-316` 仅导出 |
+| 信任管理器零调用 | `crates/sinocode-core/src/workspace_trust.rs`；`lib.rs:310-313` 仅导出 |
 | 默认自动信任 | `workspace_trust.rs:83-105` |
 | 项目 hooks 自动加载 | `crates/sinocode-plugins/src/runtime.rs:124-134`；`hooks/mod.rs:466-483` |
 | 项目扩展自动加载 | `crates/sinocode-plugins/src/extensions.rs:20-25`；`runtime.rs:134` |
-| 项目配置整体替代 | `crates/sinocode-core/src/config.rs:633-658` |
+| 项目配置整体替代 | `crates/sinocode-core/src/config.rs:664` |
 | Pi 两阶段信任 | `project-trust.ts:47-97`；`package-manager.ts:532-538`；`resource-loader.ts:1248-1274` |
 | Pi 扩展 API | `packages/coding-agent/src/extensions/types.ts:1596-1922` |
 | Sino Hook 事件 | `crates/sinocode-plugins/src/hooks/mod.rs:45-98` |
@@ -1351,8 +1351,8 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 | core 第二套 Hook 引擎（hooks.rs） | **已删除**（§7.7 尾注收口，用户确认）：934 行死引擎 + lib.rs 再导出移除，零外部调用方 |
 | perf 自动降档不可达 | **已收口**（§10.7 尾注收口）：采样链删除（`update_profile`/`sample_system`/`PerfPolicy`/FFI），档位机制保留，误导注释修正 |
 | 运行时授权压过 deny | **已收紧**（§9.10）：deny 抬到授权短路之前（预检 + 执行期 + full 模式三处同步），`grant_can_unblock` 随之翻转 |
-| settings.json hooks 双执行 | **已修复**（§7.3 尾注收口）：`Hook::identity_key`（`hooks/mod.rs:229`）+ `register` 查重（`:659`）；同名扩展死数据**已修复**：`extensions.rs:348` 过 `resolve_sourced`；冲突报告**已可见**：`runtime.rs:269` + `plugin list`（`commands.rs:601`） |
-| 进程内扩展执行模型缺失 | **已落地**（§7.8 M1–M3）：Rust trait（一等）+ WASM Component/feature（第三方沙箱，epoch 限时 + trap fail-closed + WasiCtx 空配置），typed hook 20 事件对齐、`ToolRegistry` handler 槽；plugin.json extension 段 + 信任门/feature 门装配（`wasm_manifest.rs` + `runtime.rs:164`）；Pi 细节对照修正两点（tool 路径 fail-closed、executeTool 走管线列 M2+） |
+| settings.json hooks 双执行 | **已修复**（§7.3 尾注收口）：`Hook::identity_key`（`hooks/mod.rs:238`）+ `register` 查重（`:659`）；同名扩展死数据**已修复**：`extensions.rs:348` 过 `resolve_sourced`；冲突报告**已可见**：`runtime.rs:269` + `plugin list`（`commands.rs:601`） |
+| 进程内扩展执行模型缺失 | **已落地**（§7.8 M1–M3）：Rust trait（一等）+ WASM Component/feature（第三方沙箱，epoch 限时 + trap fail-closed + WasiCtx 空配置），typed hook 20 事件对齐、`ToolRegistry` handler 槽；plugin.json extension 段 + 信任门/feature 门装配（`wasm_manifest.rs` + `runtime.rs:166-186,287`）；Pi 细节对照修正两点（tool 路径 fail-closed、executeTool 走管线列 M2+） |
 | 自动化控制面缺失 | **已落地 M1**（§7.9）：`--mode rpc` JSONL（持久会话 + id 关联 + 事件流，prompt/abort/get_state/get_messages）；headless 重构出 `AgentCore`/`run_turn` 共享同一份循环（不养第二份）；steer/队列/切模型 M2+ |
 | GUI 审批未读 `permissions.json` | **已修**（§11 P2 补漏收口）：共享加载器 `sinocode-tools/src/permission_io.rs:72` → `gui/src-tauri/src/state.rs:314`；按钮门控按执行器判定 `grant_can_unblock`/`path_grant_target`（`gui/src/components/chat/permission.tsx:50,81,85`），路径放行走 `PATH_ARG_KEYS`（`sinocode-tools/src/executor/approval.rs:256`） |
 | 危险命令预检与执行两套口径 | **已修**（§11 P2 补漏收口）：唯一入口 `dangerous_command_reason`（`sinocode-tools/src/executor/search_shell.rs:504`），预检（`impl_core.rs:452`）与执行层（`impl_core.rs:1334`、`run_command.rs:21`、`impl_background.rs:29`、`impl_mcp_undo.rs:474`）同源；回归测试 `executor/tests/part1.rs:2686` 钉住「预检理由 == 拦截理由」 |
@@ -1376,12 +1376,12 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 |---|---|
 | TUI 每帧重建全部历史 | **已收口**（§9.14）：内容构建抽到 `tui/chat_doc.rs:54`（`build` 纯函数 + `ChatDocument`），`App::sync_chat_cache`（`tui.rs:821`）按签名增量重建，渲染函数只画现成文档；「无变化也 draw」仍在（ratatui draw 自带 cell 级 diff，终端 IO 已增量）；渲染零字符串拷贝见 §9.16 |
 | 渲染层依赖不显式（`use super::*;`） | **新文件已改**（§9.14）：`tui/chat_doc.rs` 显式导入；`render.rs` 本体待内核重写时一并换 |
-| TUI 无审批分支 | 原核实 `grep -i approval tui.rs` 零命中；**已修复**（§9.4）：`tui.rs:107`（`AppEvent::ApprovalRequired`）+ `tui.rs:1703`（循环内等待与放行分支）+ `tui/render.rs:219`（审批条） + `crates/sinocode-tools/src/executor/approval.rs` |
-| TUI 审批条 `[y]`/`[a]` 是假承诺 | **已修复**（§9.10）：`grant_can_unblock`（`approval.rs:185`）+ `permission_rejection` 参数化（`impl_core.rs:435`）+ `approve_once` 临时命令放行（`approval.rs:215`）+ 按键门控（`tui.rs:753`）+ 审批条键控（`tui/render.rs:279`）；顺带钉住「运行时授权压过 deny」既有语义 |
+| TUI 无审批分支 | 原核实 `grep -i approval tui.rs` 零命中；**已修复**（§9.4）：`tui.rs:107`（`AppEvent::ApprovalRequired`）+ `tui.rs:1748`（循环内等待与放行分支）+ `tui/render.rs:219`（审批条） + `crates/sinocode-tools/src/executor/approval.rs` |
+| TUI 审批条 `[y]`/`[a]` 是假承诺 | **已修复**（§9.10）：`grant_can_unblock`（`approval.rs:185`）+ `permission_rejection` 参数化（`impl_core.rs:435`）+ `approve_once` 临时命令放行（`approval.rs:215`）+ 按键门控（`tui.rs:788-789`）+ 审批条键控（`tui/render.rs:279`）；顺带钉住「运行时授权压过 deny」既有语义 |
 | TUI 宽度/CJK 折行快照缺失 | **已补**（§9.13）：`tui/render_tests.rs` 9 项 TestBackend 快照渲染真实 `ui()` 管线（CJK 折行不丢字、宽字符双列、审批条 80 列键控、ANSI 正文可见、窄终端冒烟） |
 | 输入框光标按字符数当列数（中文输入光标左飘） | **已修**（§9.13）：`tui/render.rs:369` 改按 `unicode_width` 显示宽度计算（依赖与 ratatui 0.29 同版本，零新编译单元） |
 | TUI 工具结果不留痕、无卡片 | **已修复**（§9.12）：卡片挂靠 `msg_index`（`tui.rs:1363`）+ 会话唯一键重写（`tui.rs:1617`）+ `tui/render_card.rs` 纯函数渲染 + `o`/`O` 聚焦展开（`tui.rs:855`）；流式增量走 `stream_tool_preview` 预览区；顺带修复非流式回退正文丢失 |
-| core AgentLoop 第二套审批落地 | **已并入**（§9.11）：`temp_approved_tools: HashSet` → `approval_grants: Vec<ApprovalGrant>`（`agent/mod.rs:3080`），四处写入点改走执行器授权 API（`run_loop.rs:1694,1696,1904,1926`、`step_decide.rs:289`），轮末清理收敛为 `grants.clear()`（`async_tools/impl_step.rs:981`）；新增 `approve_command_for_session`（`approval.rs:287`） |
+| core AgentLoop 第二套审批落地 | **已并入**（§9.11）：`temp_approved_tools: HashSet` → `approval_grants: Vec<ApprovalGrant>`（`agent/mod.rs:3357`），四处写入点改走执行器授权 API（`run_loop.rs:1694,1696,1904,1926`、`step_decide.rs:289`），轮末清理收敛为 `grants.clear()`（`async_tools/impl_step.rs:965`）；新增 `approve_command_for_session`（`approval.rs:287`） |
 | TUI 生成期间 Enter 被吞 | **已修复**（§9.5）：`tui.rs:353,588,591,697,708,954,2118` + `tui/render.rs:378` |
 | TUI 输入框只有插字/退格/左右移 | **已修复第一批**（§9.6）：`crates/sinocode-cli/src/tui_edit.rs` + `tui.rs:954-1213` 区段 |
 | TUI 输入框不能换行（多行只能靠围栏） | **已修复**（§9.18）：`InsertNewline` 键位（`tui/keymap.rs:46`）+ 行感知 kill（`tui.rs:1095,1113`）+ 折行视口渲染与高度自适应（`tui/render.rs:301-431`）；光标 y 基准没扣上边框的旧账顺带修掉（§9.13 只钉 x，y 从未断言） |
@@ -1398,7 +1398,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 | evals 失败即中止 | **已隔离**：单例错误/panic 转 `harness_error` 后继续（`runner.rs`，v1.0.505） |
 | 发布脚本 add -A / 删历史 | **已修正**：精确路径暂存 + 默认保留历史（v1.0.505） |
 | 体积棘轮 | `scripts/check-file-sizes.ps1:36` |
-| 任务图只发首尾两拍、`plan_restart` 未接线 | **已修**（§11 P2 补漏收口）：阶段推进发 `StateChanged`（`crates/sinocode-core/src/agent/tool_execution.rs:225`，阶段名映射 `:241`）、run 入口发 `Checkpoint`（`agent/run_loop.rs:315`）、用户取消发 `AbortRequested`（`agent/run_loop.rs:335`）、会话重开发 `Restarted`（`task/sink.rs:137`）；`plan_restart`（`task/restart.rs:65`）接进 `TaskEventHost::open`（`task/sink.rs:95`），重启恢复推导结果落盘（`task/sink.rs:110`） |
+| 任务图只发首尾两拍、`plan_restart` 未接线 | **已修**（§11 P2 补漏收口）：阶段推进发 `StateChanged`（`crates/sinocode-core/src/agent/tool_execution.rs:225`，阶段名映射 `:241`）、run 入口发 `Checkpoint`（`agent/run_loop.rs:315`）、用户取消发 `AbortRequested`（`agent/run_loop.rs:335`）、会话重开发 `Restarted`（`task/sink.rs:262`）；`plan_restart`（`task/restart.rs:65`）接进 `TaskEventHost::open`（`task/sink.rs:189`，调用点 `:220`），重启恢复推导结果落盘（`task/sink.rs:292` `persist_restart_line`） |
 
 ---
 
