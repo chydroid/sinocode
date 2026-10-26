@@ -1,0 +1,1166 @@
+// =============================================================================
+// SinoCode TUI - 单元测试（自 tui.rs 平移，§9.18 批次；内容零改动）
+// =============================================================================
+// 只测状态与逻辑：键位分发、审批门控、follow-up 队列、编辑内核、
+// 多行输入、任务消费。渲染快照在 tui/render_tests.rs。
+
+use super::*;
+use sinocode_models::error::{ModelError, ModelResult};
+use sinocode_models::provider::ProviderConfig;
+use sinocode_models::provider::ProviderType;
+use sinocode_models::types::{ChatResponse, ChatStreamChunk, DeltaMessage, StreamChoice};
+
+/// 内置只读 fake provider：`chat_stream` 依次产出
+/// ① 带 thinking 的 chunk；② 带 content 的 chunk。
+/// 用于端到端验证 `try_stream_inference` 会把 `delta.thinking`
+/// 转发成 `AppEvent::StreamThinking`（否则 TUI 思考阶段无输出）。
+struct FakeThinkingProvider;
+
+static FAKE_CFG: std::sync::OnceLock<ProviderConfig> = std::sync::OnceLock::new();
+fn fake_cfg() -> &'static ProviderConfig {
+    FAKE_CFG.get_or_init(|| ProviderConfig::openai("fake-key"))
+}
+
+#[async_trait::async_trait]
+impl ModelProvider for FakeThinkingProvider {
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::OpenAI
+    }
+    fn config(&self) -> &ProviderConfig {
+        fake_cfg()
+    }
+    async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
+        Err(ModelError::UnsupportedFeature("测试用".to_string()))
+    }
+    async fn chat_stream(
+        &self,
+        _request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        let thinking_chunk = ChatStreamChunk {
+            id: "x".into(),
+            model: "fake".into(),
+            choices: vec![StreamChoice {
+                index: 0,
+                delta: DeltaMessage {
+                    content: None,
+                    tool_calls: None,
+                    thinking: Some("正在思考如何回答…".into()),
+                    reasoning_content: None,
+                },
+                finish_reason: None,
+            }],
+            usage: None,
+            thinking_signature: None,
+        };
+        let content_chunk = ChatStreamChunk {
+            id: "x".into(),
+            model: "fake".into(),
+            choices: vec![StreamChoice {
+                index: 0,
+                delta: DeltaMessage {
+                    content: Some("最终答案".into()),
+                    tool_calls: None,
+                    thinking: None,
+                    reasoning_content: None,
+                },
+                finish_reason: None,
+            }],
+            usage: None,
+            thinking_signature: None,
+        };
+        let stream: Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send> =
+            Box::new(futures::stream::iter(vec![
+                Ok::<_, ModelError>(thinking_chunk),
+                Ok::<_, ModelError>(content_chunk),
+            ]));
+        Ok(stream)
+    }
+}
+
+/// 端到端验证：`try_stream_inference` 必须把 `delta.thinking`
+/// 转发成 `AppEvent::StreamThinking`，同时正文仍转发为 `StreamToken`。
+#[tokio::test]
+async fn test_try_stream_inference_forwards_thinking_to_streamthinking() {
+    let provider: Arc<dyn ModelProvider> = Arc::new(FakeThinkingProvider);
+    let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    let req = ChatRequest::new("fake-model", vec![ChatMessage::user("hi")]);
+    let (content, tool_calls) = try_stream_inference(&provider, req, &tx).await.unwrap();
+
+    assert_eq!(content, "最终答案");
+    assert!(tool_calls.is_empty());
+
+    let mut saw_thinking = false;
+    let mut saw_token = false;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            AppEvent::StreamThinking(t) => {
+                if t == "正在思考如何回答…" {
+                    saw_thinking = true;
+                }
+            }
+            AppEvent::StreamToken(t) if t == "最终答案" => {
+                saw_token = true;
+            }
+            _ => {}
+        }
+    }
+
+    assert!(saw_thinking, "try_stream_inference 必须把 delta.thinking 转发成 AppEvent::StreamThinking，否则 TUI 思考阶段无输出、光标不动");
+    assert!(saw_token, "正文必须以 StreamToken 转发");
+}
+
+// ── v1.0.505：TUI 内联审批 ──
+//
+// TUI 此前零审批分支：需确认的工具在执行器内部被拒后只把错误文本塞回对话，
+// 模型反复重试，用户无从放行。下面锁死界面侧的契约（放行语义本身由
+// sinocode-tools 的 approval 测试覆盖）。
+
+fn test_app() -> App {
+    let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(registry, Default::default()));
+    App::new(
+        Arc::new(FakeThinkingProvider),
+        executor,
+        "fake-model".to_string(),
+        false,
+        200_000,
+    )
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+/// 推入一条审批请求，返回接收决策的一端
+///
+/// 默认场景是「按权限规则需要确认」（`can_grant=true`）：y/a/n/Esc 都该有响应。
+fn push_approval(app: &mut App) -> tokio::sync::oneshot::Receiver<TuiApproval> {
+    push_approval_with(app, None, false, true)
+}
+
+/// 同上，但带上执行器认定的「可放行路径」
+///
+/// `None` 是常态（沙箱越界、危险命令这类拒绝放不开路径），此时 `[p]` 不该可用。
+fn push_approval_with_target(
+    app: &mut App,
+    path_target: Option<String>,
+) -> tokio::sync::oneshot::Receiver<TuiApproval> {
+    push_approval_with(app, path_target, false, false)
+}
+
+/// 再同上，加上两档「按了是否真的管用」的闸门
+///
+/// 三个闸门（路径 / 始终 / 本次+会话）都由执行器给出，测试里手工设定
+/// 正是为了把它们各自关掉一次。
+fn push_approval_with(
+    app: &mut App,
+    path_target: Option<String>,
+    can_persist_allow: bool,
+    can_grant: bool,
+) -> tokio::sync::oneshot::Receiver<TuiApproval> {
+    let (respond, answered) = tokio::sync::oneshot::channel();
+    app.handle_app_event(AppEvent::ApprovalRequired {
+        tool: "run_command".to_string(),
+        args: r#"{"command":"npm test"}"#.to_string(),
+        reason: "工具 'run_command' 需要审批".to_string(),
+        path_target,
+        can_persist_allow,
+        can_grant,
+        respond,
+    });
+    answered
+}
+
+#[test]
+fn approval_request_pends_and_switches_status() {
+    let mut app = test_app();
+    assert_eq!(app.status, AppStatus::Idle);
+
+    push_approval(&mut app);
+
+    assert!(app.pending_approval.is_some(), "应记住待批请求");
+    assert_eq!(
+        app.status,
+        AppStatus::AwaitingApproval,
+        "标题栏应切到等待审批，否则用户看不出循环已挂起"
+    );
+}
+
+#[test]
+fn approval_keys_map_to_their_decisions() {
+    let cases = [
+        (key(KeyCode::Char('y')), TuiApproval::Once),
+        (key(KeyCode::Char('Y')), TuiApproval::Once),
+        (key(KeyCode::Char('a')), TuiApproval::Session),
+        (key(KeyCode::Char('A')), TuiApproval::Session),
+        (key(KeyCode::Char('n')), TuiApproval::Reject),
+        // Esc 是拒绝，不是退出界面
+        (key(KeyCode::Esc), TuiApproval::Reject),
+    ];
+
+    for (pressed, expected) in cases {
+        let mut app = test_app();
+        app.is_generating = true;
+        let mut answered = push_approval(&mut app);
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+        let keep_running = app.handle_key_event(pressed, &tx);
+
+        assert!(keep_running, "审批按键不应退出 TUI");
+        assert!(
+            app.pending_approval.is_none(),
+            "回答后应清掉待批状态，否则审批条会卡在屏上"
+        );
+        assert_eq!(
+            answered.try_recv().ok(),
+            Some(expected),
+            "{:?} 应映射到 {:?}",
+            pressed.code,
+            expected
+        );
+    }
+}
+
+#[test]
+fn answered_status_returns_to_tool_calling_while_generating() {
+    let mut app = test_app();
+    app.is_generating = true;
+    let _answered = push_approval(&mut app);
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    app.handle_key_event(key(KeyCode::Char('y')), &tx);
+
+    assert_eq!(
+        app.status,
+        AppStatus::ToolCalling,
+        "批准后循环继续执行工具，不应显示成空闲"
+    );
+}
+
+#[test]
+fn unrelated_keys_do_not_leak_into_input_while_awaiting_approval() {
+    let mut app = test_app();
+    let mut answered = push_approval(&mut app);
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    // 'x' 是普通字符，'i' 在正常模式下会切编辑态——审批期间都不该生效
+    app.handle_key_event(key(KeyCode::Char('x')), &tx);
+    app.handle_key_event(key(KeyCode::Char('i')), &tx);
+
+    assert!(app.input.is_empty(), "审批期间的按键不应打进输入框");
+    assert!(
+        app.pending_approval.is_some(),
+        "未命中 y/a/n/Esc 不应算作回答"
+    );
+    assert!(answered.try_recv().is_err(), "不应把决策提前发给后台循环");
+}
+
+/// `[p]` 只在执行器给出过可放行路径时才算回答
+///
+/// 反向用例是关键：危险命令、沙箱越界这类拒绝路径放行解不开，
+/// 此时按键必须被吞掉，否则用户按下「允许该路径」却仍被拒 ——
+/// 界面等于给了一个兑现不了的承诺。
+#[test]
+fn path_key_answers_only_when_a_grant_target_exists() {
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    let mut app = test_app();
+    let mut unanswered = push_approval(&mut app);
+    app.handle_key_event(key(KeyCode::Char('p')), &tx);
+    assert!(
+        app.pending_approval.is_some(),
+        "没有可放行路径时 p 不应被当成回答"
+    );
+    assert!(
+        unanswered.try_recv().is_err(),
+        "不应把 Path 决策发给后台循环"
+    );
+
+    let mut app = test_app();
+    let mut answered = push_approval_with_target(&mut app, Some("/proj/.env".to_string()));
+    app.handle_key_event(key(KeyCode::Char('p')), &tx);
+    assert!(app.pending_approval.is_none(), "有路径时 p 应完成回答");
+    assert_eq!(answered.try_recv().ok(), Some(TuiApproval::Path));
+}
+
+/// `[s]` 只在 allow 规则真能解开这次拒绝时才算回答
+///
+/// 和 `[p]` 是同一类诚实性约束，只是闸门不同：allow 规则跑在安全门
+/// （危险命令、受保护文件、沙箱外、deny 规则）与命令白名单门之后，
+/// 那些拒绝写进 permissions.json 也照样被拦，给了 `[s]` 就是假承诺。
+#[test]
+fn always_key_answers_only_when_the_rule_can_unblock() {
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    let mut app = test_app();
+    let mut unanswered = push_approval(&mut app);
+    app.handle_key_event(key(KeyCode::Char('s')), &tx);
+    assert!(
+        app.pending_approval.is_some(),
+        "安全门拦下的拒绝靠 allow 规则解不开，此时 s 不应被当成回答"
+    );
+    assert!(
+        unanswered.try_recv().is_err(),
+        "不应把 Always 决策发给后台循环"
+    );
+
+    let mut app = test_app();
+    let mut answered = push_approval_with(&mut app, None, true, true);
+    app.handle_key_event(key(KeyCode::Char('S')), &tx);
+    assert!(
+        app.pending_approval.is_none(),
+        "规则放行能解开时 s 应完成回答"
+    );
+    assert_eq!(answered.try_recv().ok(), Some(TuiApproval::Always));
+}
+
+/// `[y]`/`[a]` 只在临时放行真能解开这次拒绝时才算回答
+///
+/// 与 `[p]`/`[s]` 同一条诚实性原则补上最后两键：授权短路跑在安全门
+/// **之后**、规则判定**之前**，所以拦在短路之前的拒绝（危险命令、沙箱外、
+/// 路径遍历、受保护文件）批准了也照样失败——按键必须被吞掉。
+/// 拒绝键 `n`/`Esc` 永远可用，用户不能被锁死在审批条上。
+#[test]
+fn grant_keys_answer_only_when_the_grant_can_unblock() {
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    // can_grant=false 的场景：安全门拦下的调用（如危险命令）
+    let mut app = test_app();
+    let mut unanswered = push_approval_with(&mut app, None, false, false);
+    for pressed in ['y', 'a'] {
+        app.handle_key_event(key(KeyCode::Char(pressed)), &tx);
+        assert!(
+            app.pending_approval.is_some(),
+            "临时放行解不开这次拒绝，{pressed} 不应被当成回答"
+        );
+        assert!(
+            unanswered.try_recv().is_err(),
+            "不应把 {pressed} 的决策发给后台循环"
+        );
+    }
+    // 拒绝键不受门控影响
+    app.handle_key_event(key(KeyCode::Esc), &tx);
+    assert!(app.pending_approval.is_none(), "Esc 拒绝必须始终可用");
+    assert_eq!(unanswered.try_recv().ok(), Some(TuiApproval::Reject));
+
+    // can_grant=true 的场景：规则 ask（push_approval 的默认场景）
+    let mut app = test_app();
+    let mut answered = push_approval(&mut app);
+    app.handle_key_event(key(KeyCode::Char('y')), &tx);
+    assert!(app.pending_approval.is_none(), "能解开时 y 应完成回答");
+    assert_eq!(answered.try_recv().ok(), Some(TuiApproval::Once));
+}
+
+// ── 编辑内核：词移动 / kill ring / undo ──
+
+fn ctrl(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::CONTROL)
+}
+
+// ── 工具卡片：聚合、挂靠与聚焦 ──
+
+fn card_event_start(call_id: &str, name: &str, args: &str) -> AppEvent {
+    AppEvent::ToolCallStart {
+        call_id: call_id.to_string(),
+        name: name.to_string(),
+        args: args.to_string(),
+    }
+}
+
+fn card_event_result(call_id: &str, success: bool, content: &str) -> AppEvent {
+    AppEvent::ToolCallResult {
+        call_id: call_id.to_string(),
+        success,
+        content: content.to_string(),
+        duration_ms: 42,
+    }
+}
+
+/// 卡片按 `call_id` 各归各卡：同名工具连续两次调用不会把结果记到第一条上
+/// （旧版按「名字 + 未完成」倒查就会串）。
+#[test]
+fn tool_results_match_by_call_id_not_by_name() {
+    let mut app = test_app();
+
+    app.handle_app_event(card_event_start("t1:0", "read_file", r#"{"path":"a.txt"}"#));
+    app.handle_app_event(card_event_start("t2:0", "read_file", r#"{"path":"b.txt"}"#));
+    app.handle_app_event(card_event_result("t2:0", true, "第二个的结果"));
+    app.handle_app_event(card_event_result("t1:0", false, "第一个的结果"));
+
+    assert_eq!(app.tool_calls.len(), 2, "两次调用两张卡");
+    let first = &app.tool_calls[0];
+    let second = &app.tool_calls[1];
+    assert_eq!(first.call_id, "t1:0");
+    assert!(!first.success, "t1:0 的结果必须落在 t1:0 的卡上");
+    assert_eq!(first.result_full, "第一个的结果");
+    assert!(second.success, "t2:0 的结果必须落在 t2:0 的卡上");
+    assert_eq!(second.result_full, "第二个的结果");
+}
+
+/// 卡片挂靠：`msg_index` 记的是发起调用的 assistant 消息下标
+#[test]
+fn cards_attach_to_the_assistant_message_that_started_them() {
+    let mut app = test_app();
+
+    app.messages.push(ChatMessage::user("跑一下"));
+    app.messages.push(ChatMessage::assistant_with_tools(
+        "",
+        vec![sinocode_models::types::ToolCall {
+            id: "t1:0".to_string(),
+            call_type: "function".to_string(),
+            function: sinocode_models::types::FunctionCall {
+                name: "run_command".to_string(),
+                arguments: "{}".to_string(),
+            },
+        }],
+    ));
+    app.handle_app_event(card_event_start("t1:0", "run_command", "{}"));
+
+    assert_eq!(
+        app.tool_calls[0].msg_index,
+        app.messages.len() - 1,
+        "卡片应挂到刚入列的 assistant 消息上"
+    );
+
+    // 跨轮：下一条 assistant 消息（下标 2）发起的调用挂到 2
+    app.messages.push(ChatMessage::assistant_with_tools(
+        "",
+        vec![sinocode_models::types::ToolCall {
+            id: "t2:0".to_string(),
+            call_type: "function".to_string(),
+            function: sinocode_models::types::FunctionCall {
+                name: "run_command".to_string(),
+                arguments: "{}".to_string(),
+            },
+        }],
+    ));
+    app.handle_app_event(card_event_start("t2:0", "run_command", "{}"));
+    assert_eq!(app.tool_calls[1].msg_index, app.messages.len() - 1);
+}
+
+/// `o`/`O` 循环聚焦，聚焦态 Esc 取消聚焦而不是退出
+#[test]
+fn card_focus_cycles_and_esc_cancels_without_quitting() {
+    let mut app = test_app();
+    app.input_mode = InputMode::Normal;
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.handle_app_event(card_event_start("c1", "read_file", "{}"));
+    app.handle_app_event(card_event_start("c2", "list_directory", "{}"));
+    app.handle_app_event(card_event_start("c3", "run_command", "{}"));
+
+    assert!(app.focused_card.is_none(), "初始不聚焦");
+
+    // o 依次前进并回绕
+    app.handle_key_event(key(KeyCode::Char('o')), &tx);
+    assert_eq!(app.focused_card.as_deref(), Some("c1"));
+    app.handle_key_event(key(KeyCode::Char('o')), &tx);
+    assert_eq!(app.focused_card.as_deref(), Some("c2"));
+    app.handle_key_event(key(KeyCode::Char('O')), &tx);
+    assert_eq!(app.focused_card.as_deref(), Some("c1"));
+    app.handle_key_event(key(KeyCode::Char('O')), &tx);
+    assert_eq!(
+        app.focused_card.as_deref(),
+        Some("c3"),
+        "O 在表头应回绕到最后一张"
+    );
+
+    // 聚焦态 Enter 切展开、Esc 取消聚焦且不退出
+    app.handle_key_event(key(KeyCode::Enter), &tx);
+    assert!(app.expanded_cards.contains("c3"), "聚焦时 Enter 应展开卡片");
+    app.handle_key_event(key(KeyCode::Char(' ')), &tx);
+    assert!(!app.expanded_cards.contains("c3"), "Space 再按应收起");
+    app.handle_key_event(key(KeyCode::Enter), &tx);
+    let keep_running = app.handle_key_event(key(KeyCode::Esc), &tx);
+    assert!(keep_running, "聚焦态的 Esc 是取消聚焦，不是退出");
+    assert!(app.focused_card.is_none());
+
+    // 无卡片时 o 不 panic 也不产生聚焦
+    let mut empty = test_app();
+    empty.handle_key_event(key(KeyCode::Char('o')), &tx);
+    assert!(empty.focused_card.is_none());
+}
+
+/// 未聚焦时 Esc 仍是退出、Enter 仍是进编辑模式——聚焦逻辑不得改变原键位
+#[test]
+fn card_keys_do_not_hijack_the_unfocused_normal_mode() {
+    let mut app = test_app();
+    app.input_mode = InputMode::Normal;
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    let keep_running = app.handle_key_event(key(KeyCode::Esc), &tx);
+    assert!(!keep_running, "未聚焦时 Esc 仍应退出 TUI");
+
+    app.handle_key_event(key(KeyCode::Enter), &tx);
+    assert_eq!(
+        app.input_mode,
+        InputMode::Editing,
+        "未聚焦时 Enter 仍进编辑"
+    );
+}
+
+/// 直接铺好输入框内容与光标（字节偏移）
+fn set_input(app: &mut App, text: &str, cursor_byte: usize) {
+    app.input = text.to_string();
+    app.cursor_position = cursor_byte;
+}
+
+// ── 多行输入（§9.18）──
+
+// ── bracketed paste（§9.19）──
+
+#[test]
+fn paste_inserts_multiline_text_as_one_frame() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    set_input(&mut app, "ab", 2);
+
+    // CRLF 规范化 + 剥一个尾换行；整段含换行一次入缓冲
+    app.handle_paste("cd\r\nef\n".to_string());
+    assert_eq!(app.input, "abcd\nef");
+    assert_eq!(app.cursor_position, app.input.len());
+
+    // 一次粘贴一次撤销
+    app.handle_editing_mode(ctrl(KeyCode::Char('z')), &tx);
+    assert_eq!(app.input, "ab");
+    assert_eq!(app.cursor_position, 2);
+}
+
+#[test]
+fn paste_is_swallowed_while_awaiting_approval_or_not_editing() {
+    let mut app = test_app();
+    // 审批挂起：与按键门控一致，吞掉
+    app.pending_approval = Some(PendingApproval {
+        tool: "read_file".to_string(),
+        args: "{}".to_string(),
+        reason: "测试".to_string(),
+        path_target: None,
+        can_persist_allow: false,
+        can_grant: false,
+        respond: None,
+    });
+    app.handle_paste("xyz".to_string());
+    assert_eq!(app.input, "", "审批挂起时粘贴必须被吞掉");
+    app.pending_approval = None;
+
+    // 普通模式：不经由 handle_key_event 的 Paste 事件不应改输入框
+    app.input_mode = InputMode::Normal;
+    app.handle_paste("xyz".to_string());
+    assert_eq!(app.input, "", "普通模式下粘贴不进入输入框");
+}
+
+#[test]
+fn insert_newline_extends_the_buffer_and_alt_enter_is_configured() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    set_input(&mut app, "第一行", "第一行".len());
+
+    // 默认表：Alt+Enter 与 Ctrl+J 都插换行；Enter 仍是发送
+    assert!(app.keymap.is(
+        &KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+        keymap::TuiAction::InsertNewline
+    ));
+    assert!(app
+        .keymap
+        .is(&ctrl(KeyCode::Char('j')), keymap::TuiAction::InsertNewline));
+    assert!(!app
+        .keymap
+        .is(&key(KeyCode::Enter), keymap::TuiAction::InsertNewline));
+
+    app.handle_editing_mode(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), &tx);
+    assert_eq!(app.input, "第一行\n");
+    assert_eq!(app.cursor_position, app.input.len());
+
+    app.handle_editing_mode(key(KeyCode::Char('二')), &tx);
+    assert_eq!(app.input, "第一行\n二");
+    // Enter（无修饰）的归属仍是 Send——分发链里 Send 先于 InsertNewline，
+    // 键位表层面钉住这个优先级（直接调用 send_message 会起 tokio 任务）
+    assert!(app.keymap.is(&key(KeyCode::Enter), keymap::TuiAction::Send));
+}
+
+#[test]
+fn ctrl_k_at_line_end_joins_with_next_line_and_ctrl_u_mirrors_it() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    // "ab\ncd"，光标在 b 之后（本行行尾）
+    set_input(&mut app, "ab\ncd", 2);
+
+    // 行尾 Ctrl+K：剪掉 \n，两行拼接（Emacs kill-line 语义）
+    app.handle_editing_mode(ctrl(KeyCode::Char('k')), &tx);
+    assert_eq!(app.input, "abcd");
+    assert_eq!(app.cursor_position, 2);
+
+    // 对称：行首 Ctrl+U 剪掉前面的 \n
+    set_input(&mut app, "ab\ncd", 3);
+    app.handle_editing_mode(ctrl(KeyCode::Char('u')), &tx);
+    assert_eq!(app.input, "abcd");
+    assert_eq!(app.cursor_position, 2);
+}
+
+#[test]
+fn ctrl_k_and_ctrl_u_clip_within_the_current_line_only() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    // "ab\ncd"，光标在 c 之后——Ctrl+K 只剪本行剩余，不吃 \n
+    set_input(&mut app, "ab\ncd", 4);
+    app.handle_editing_mode(ctrl(KeyCode::Char('k')), &tx);
+    assert_eq!(app.input, "ab\nc");
+
+    // Ctrl+U 只剪本行行首之前，不跨行（光标在 c 之后 = 字节 4）
+    set_input(&mut app, "ab\ncd", 4);
+    app.handle_editing_mode(ctrl(KeyCode::Char('u')), &tx);
+    assert_eq!(app.input, "ab\nd");
+
+    // 行中 Ctrl+Y 贴回最近剪掉的整段
+    app.handle_editing_mode(ctrl(KeyCode::Char('y')), &tx);
+    assert_eq!(app.input, "ab\ncd");
+}
+
+#[test]
+fn ctrl_w_cuts_the_word_and_ctrl_y_puts_it_back() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    set_input(&mut app, "fix the login", 13);
+
+    app.handle_editing_mode(ctrl(KeyCode::Char('w')), &tx);
+    assert_eq!(app.input, "fix the ", "Ctrl+W 应删掉整个词而不是一个字符");
+    assert_eq!(app.cursor_position, "fix the ".len());
+
+    app.handle_editing_mode(ctrl(KeyCode::Char('y')), &tx);
+    assert_eq!(app.input, "fix the login", "yank 应贴回刚剪掉的词");
+    assert_eq!(app.cursor_position, app.input.len());
+}
+
+#[test]
+fn ctrl_k_and_ctrl_u_fill_the_kill_ring_newest_first() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    set_input(&mut app, "中文abc尾巴", "中文abc".len());
+
+    // Ctrl+K 剪掉光标之后，Ctrl+U 剪掉光标之前（此时已只剩前半段）
+    app.handle_editing_mode(ctrl(KeyCode::Char('k')), &tx);
+    assert_eq!(app.input, "中文abc");
+    app.handle_editing_mode(ctrl(KeyCode::Char('u')), &tx);
+    assert_eq!(app.input, "", "Ctrl+U 剪到行首");
+    assert_eq!(app.cursor_position, 0);
+
+    // 最近剪掉的是「中文abc」，yank 先贴它
+    app.handle_editing_mode(ctrl(KeyCode::Char('y')), &tx);
+    assert_eq!(app.input, "中文abc");
+}
+
+#[test]
+fn ctrl_arrows_move_by_word() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    set_input(&mut app, "one two three", 0);
+
+    app.handle_editing_mode(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL), &tx);
+    assert_eq!(app.cursor_position, "one".len(), "Ctrl+→ 应停在词尾");
+
+    app.handle_editing_mode(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL), &tx);
+    assert_eq!(app.cursor_position, 0, "Ctrl+← 应退回词首");
+
+    // 不带修饰键仍是逐字符移动
+    app.handle_editing_mode(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &tx);
+    assert_eq!(app.cursor_position, 1, "裸 → 逐字符");
+}
+
+#[test]
+fn ctrl_z_undoes_the_last_text_change() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    set_input(&mut app, "keep", 4);
+
+    app.handle_editing_mode(key(KeyCode::Char('!')), &tx);
+    assert_eq!(app.input, "keep!");
+    app.handle_editing_mode(key(KeyCode::Backspace), &tx);
+    assert_eq!(app.input, "keep");
+
+    app.handle_editing_mode(ctrl(KeyCode::Char('z')), &tx);
+    assert_eq!(app.input, "keep!", "撤销应回到删除之前");
+    assert_eq!(app.cursor_position, 5);
+
+    app.handle_editing_mode(ctrl(KeyCode::Char('z')), &tx);
+    assert_eq!(app.input, "keep", "再撤一步回到敲字之前");
+    assert_eq!(app.cursor_position, 4);
+}
+
+/// 未绑定的 Ctrl 组合必须被吞掉——否则会往输入框打进一个字母
+#[test]
+fn unbound_ctrl_combos_do_not_leak_into_input() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    set_input(&mut app, "", 0);
+
+    for ch in ['a', 'b', 'd', 'f', 'g', 'h', 'm', 'n', 'r', 't', 'v', 'x'] {
+        app.handle_editing_mode(ctrl(KeyCode::Char(ch)), &tx);
+    }
+    assert_eq!(app.input, "", "控制字符不该被当成可打印字符插入");
+    assert!(app.undo_stack.is_empty(), "被吞掉的按键也不该留下撤销帧");
+}
+
+#[test]
+fn session_command_only_covers_command_tools() {
+    let cmd_args = serde_json::json!({"command": "ls -la"});
+    assert_eq!(session_command("run_command", &cmd_args), Some("ls -la"));
+    assert_eq!(session_command("bash", &cmd_args), Some("ls -la"));
+    assert_eq!(session_command("write_file", &cmd_args), None);
+    assert_eq!(
+        session_command("run_command", &serde_json::json!({"path": "a.txt"})),
+        None,
+        "没有 command 字段时不应伪造一条放行命令"
+    );
+}
+
+/// 脚本化 provider：`chat_stream` 一律失败，逼 `run_agent_loop` 走非流式分支，
+/// 再按预置顺序返回响应（先工具调用，后纯文本收尾）。
+struct ScriptedProvider {
+    replies: std::sync::Mutex<std::collections::VecDeque<ChatResponse>>,
+}
+
+impl ScriptedProvider {
+    fn new(replies: Vec<ChatResponse>) -> Self {
+        Self {
+            replies: std::sync::Mutex::new(replies.into()),
+        }
+    }
+
+    fn response(message: ChatMessage) -> ChatResponse {
+        ChatResponse {
+            id: "scripted".to_string(),
+            model: "fake-model".to_string(),
+            choices: vec![sinocode_models::types::Choice {
+                index: 0,
+                message,
+                finish_reason: "stop".to_string(),
+            }],
+            usage: Default::default(),
+            thinking: None,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelProvider for ScriptedProvider {
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::OpenAI
+    }
+    fn config(&self) -> &ProviderConfig {
+        fake_cfg()
+    }
+    async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
+        self.replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| ModelError::UnsupportedFeature("脚本响应已用完".to_string()))
+    }
+    async fn chat_stream(
+        &self,
+        _request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        // 故意失败：本用例只验证工具执行前的审批门，不走流式分支
+        Err(ModelError::UnsupportedFeature("强制走非流式".to_string()))
+    }
+}
+
+fn tool_call(name: &str, args: &str) -> ToolCall {
+    ToolCall {
+        id: format!("call_{}", name),
+        call_type: "function".to_string(),
+        function: sinocode_models::types::FunctionCall {
+            name: name.to_string(),
+            arguments: args.to_string(),
+        },
+    }
+}
+
+/// 端到端：需审批的工具必须先问用户，批准后真的执行，且「本次允许」不残留
+#[tokio::test]
+async fn agent_loop_asks_before_running_an_ask_rule_tool() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "审批后可以读到").unwrap();
+
+    let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
+    let context = sinocode_tools::types::ToolContext {
+        working_dir: dir.path().to_string_lossy().to_string(),
+        permission_rules: sinocode_tools::types::PermissionRules {
+            ask: vec!["read_file".to_string()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let executor = Arc::new(ToolExecutor::new(registry, context));
+
+    let first = ScriptedProvider::response(ChatMessage::assistant_with_tools(
+        "",
+        vec![tool_call("read_file", r#"{"path":"notes.txt"}"#)],
+    ));
+    let second = ScriptedProvider::response(ChatMessage::assistant("收尾"));
+    let provider = Arc::new(ScriptedProvider::new(vec![first, second]));
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+    let loop_executor = executor.clone();
+    let handle = tokio::spawn(run_agent_loop(
+        provider,
+        loop_executor,
+        Vec::new(),
+        vec![ChatMessage::user("读一下笔记")],
+        "fake-model".to_string(),
+        1024,
+        5,
+        tx,
+        None,
+    ));
+
+    // 1) 工具调用被挂起等待审批——此时绝不能已经执行出结果
+    let mut saw_start = false;
+    let mut started_name = String::new();
+    let respond = loop {
+        match rx.recv().await {
+            Some(AppEvent::ToolCallStart { name, .. }) => {
+                saw_start = true;
+                started_name = name;
+            }
+            Some(AppEvent::ApprovalRequired { respond, .. }) => break respond,
+            Some(AppEvent::ToolCallResult { content, .. }) => {
+                panic!("未获审批就执行了工具，结果: {}", content)
+            }
+            Some(other) => {
+                let _ = other;
+            }
+            None => panic!("后台循环提前结束，未发出审批请求"),
+        }
+    };
+    assert!(saw_start, "应先看到 ToolCallStart，让用户知道卡在哪个工具");
+
+    // 2) 批准本次 → 工具应真的执行成功
+    respond.send(TuiApproval::Once).unwrap();
+    let result = loop {
+        match rx.recv().await {
+            Some(AppEvent::ToolCallStart { name, .. }) => started_name = name,
+            Some(AppEvent::ToolCallResult {
+                success, content, ..
+            }) => break (started_name, success, content),
+            Some(AppEvent::InferenceComplete { .. }) => continue,
+            Some(other) => {
+                let _ = other;
+            }
+            None => panic!("批准后循环提前结束"),
+        }
+    };
+    assert_eq!(result.0, "read_file");
+    assert!(result.1, "批准后应执行成功，实际内容: {}", result.2);
+    assert!(
+        !result.2.contains("需要审批"),
+        "结果不应再是审批错误文本，实际: {}",
+        result.2
+    );
+
+    handle.await.unwrap();
+
+    // 3) 「本次允许」必须已撤销：否则批准一次等于永久放行
+    let args = serde_json::json!({"path": "notes.txt"});
+    assert!(
+        executor.needs_user_approval("read_file", &args),
+        "审批守卫 drop 后 read_file 应重新要求确认"
+    );
+}
+
+/// 端到端：用户拒绝时工具不执行，且模型收到可自我纠正的拒绝反馈
+#[tokio::test]
+async fn agent_loop_feeds_rejection_back_to_the_model() {
+    let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
+    let context = sinocode_tools::types::ToolContext {
+        permission_rules: sinocode_tools::types::PermissionRules {
+            ask: vec!["read_file".to_string()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let executor = Arc::new(ToolExecutor::new(registry, context));
+
+    let first = ScriptedProvider::response(ChatMessage::assistant_with_tools(
+        "",
+        vec![tool_call("read_file", r#"{"path":"nope.txt"}"#)],
+    ));
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        first,
+        ScriptedProvider::response(ChatMessage::assistant("好的，不读了")),
+    ]));
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+    let loop_executor = executor.clone();
+    let handle = tokio::spawn(run_agent_loop(
+        provider,
+        loop_executor,
+        Vec::new(),
+        vec![ChatMessage::user("读一下")],
+        "fake-model".to_string(),
+        1024,
+        5,
+        tx,
+        None,
+    ));
+
+    let respond = loop {
+        match rx.recv().await {
+            Some(AppEvent::ApprovalRequired { respond, .. }) => break respond,
+            Some(AppEvent::ToolCallResult { content, .. }) => {
+                panic!("未回答就执行了工具: {}", content)
+            }
+            Some(other) => {
+                let _ = other;
+            }
+            None => panic!("未发出审批请求"),
+        }
+    };
+    respond.send(TuiApproval::Reject).unwrap();
+
+    let mut rejection = None;
+    while let Some(ev) = rx.recv().await {
+        if let AppEvent::ToolCallResult {
+            success, content, ..
+        } = ev
+        {
+            assert!(!success, "拒绝后不应报成功");
+            rejection = Some(content);
+            break;
+        }
+    }
+    let text = rejection.expect("拒绝应作为工具结果反馈给模型");
+    assert!(
+        text.contains("拒绝"),
+        "反馈应说明是用户拒绝，实际: {}",
+        text
+    );
+
+    handle.await.unwrap();
+
+    assert!(
+        executor
+            .context()
+            .runtime_overrides
+            .read()
+            .unwrap()
+            .is_empty(),
+        "拒绝不应留下任何放行"
+    );
+}
+
+/// 端到端：`[p]` 放开的是执行器点名的那一个受保护文件，并且真的落盘
+///
+/// 覆盖三件此前只在 core 审批分支里成立的事：可放行路径由执行器判定
+/// （`path_grant_target`，不是界面猜参数）、只放开这一个精确路径
+/// （同项目的另一个受保护文件仍被拒）、授权写进 `<project>/.sinocode/path_allowlist.json`
+/// （否则「这次允许」下次就忘）。
+#[tokio::test]
+async fn agent_loop_path_grant_unblocks_only_the_named_file() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join(".env"), "TOKEN=abc").unwrap();
+    std::fs::create_dir_all(dir.path().join("config")).unwrap();
+    std::fs::write(dir.path().join("config/secret.txt"), "其它密钥").unwrap();
+
+    let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
+    let context = sinocode_tools::types::ToolContext {
+        working_dir: dir.path().to_string_lossy().to_string(),
+        protected_files: vec![".env".to_string(), "config/secret.txt".to_string()],
+        ..Default::default()
+    };
+    let executor = Arc::new(ToolExecutor::new(registry, context));
+
+    let first = ScriptedProvider::response(ChatMessage::assistant_with_tools(
+        "",
+        vec![tool_call("read_file", r#"{"path":".env"}"#)],
+    ));
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        first,
+        ScriptedProvider::response(ChatMessage::assistant("收尾")),
+    ]));
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+    let loop_executor = executor.clone();
+    let handle = tokio::spawn(run_agent_loop(
+        provider,
+        loop_executor,
+        Vec::new(),
+        vec![ChatMessage::user("读 .env")],
+        "fake-model".to_string(),
+        1024,
+        5,
+        tx,
+        None,
+    ));
+
+    let (respond, target) = loop {
+        match rx.recv().await {
+            Some(AppEvent::ApprovalRequired {
+                respond,
+                path_target,
+                ..
+            }) => break (respond, path_target),
+            Some(AppEvent::ToolCallResult { content, .. }) => {
+                panic!("未获授权就执行了工具: {}", content)
+            }
+            Some(_) => {}
+            None => panic!("未发出审批请求"),
+        }
+    };
+    let target = target.expect("受保护文件的拒绝应给出可放行路径");
+    assert!(
+        target.replace('\\', "/").to_lowercase().ends_with(".env"),
+        "路径应是执行器归一化后的那个受保护文件，实际: {}",
+        target
+    );
+
+    respond.send(TuiApproval::Path).unwrap();
+    let result = loop {
+        match rx.recv().await {
+            Some(AppEvent::ToolCallResult {
+                success, content, ..
+            }) => break (success, content),
+            Some(_) => continue,
+            None => panic!("授权后循环提前结束"),
+        }
+    };
+    assert!(result.0, "授权该路径后应执行成功，实际: {}", result.1);
+
+    handle.await.unwrap();
+
+    // 落盘：只有一条，且就是那个精确文件（不是 `目录/**`）
+    let saved = sinocode_core::path_allowlist::load(dir.path());
+    assert_eq!(
+        saved.len(),
+        1,
+        "应只登记用户点名的那一条，实际: {:?}",
+        saved
+    );
+    assert!(saved[0].replace('\\', "/").to_lowercase().ends_with(".env"));
+
+    // 范围：同项目的另一个受保护文件不受影响
+    assert!(
+        executor
+            .check_permission(
+                "read_file",
+                &serde_json::json!({"path": "config/secret.txt"})
+            )
+            .is_some(),
+        "路径授权不应顺带放开项目里的其它受保护文件"
+    );
+}
+
+// ── follow-up 队列：生成期间输入可用 ──
+
+/// Enter 在生成中不再被吞掉，而是入队并清空输入框
+#[tokio::test]
+async fn submit_while_generating_queues_the_message() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.is_generating = true;
+    app.input = "顺便看下测试".to_string();
+    app.cursor_position = app.input.len();
+
+    app.send_message(tx.clone());
+
+    assert_eq!(
+        app.follow_ups.back().map(String::as_str),
+        Some("顺便看下测试"),
+        "生成中的提交必须排队而不是丢掉"
+    );
+    assert!(app.input.is_empty(), "入队后输入框应立刻可用");
+    assert!(app.is_generating, "入队不应打断正在进行的推理");
+    assert!(
+        app.messages
+            .iter()
+            .all(|m| m.content.as_text() != "顺便看下测试"),
+        "排队中的消息不该已经进入对话历史"
+    );
+}
+
+/// 本轮结束后按 FIFO 提交，且一次只提交一条
+#[tokio::test]
+async fn follow_ups_drain_fifo_one_per_turn() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.follow_ups.push_back("第一条".to_string());
+    app.follow_ups.push_back("第二条".to_string());
+    app.is_generating = false;
+
+    app.drain_follow_up(&tx);
+
+    assert_eq!(
+        app.messages.last().map(|m| m.content.as_text()),
+        Some("第一条".to_string()),
+        "应先提交队首"
+    );
+    assert_eq!(app.follow_ups.len(), 1, "一次只提交一条，其余继续排队");
+    assert!(app.is_generating, "提交后应重新进入生成状态");
+
+    app.is_generating = false;
+    app.drain_follow_up(&tx);
+    assert_eq!(
+        app.messages.last().map(|m| m.content.as_text()),
+        Some("第二条".to_string())
+    );
+    assert!(app.follow_ups.is_empty());
+}
+
+/// 生成中与待审批时都不插队
+#[tokio::test]
+async fn follow_ups_do_not_jump_the_running_turn() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.follow_ups.push_back("别插队".to_string());
+
+    app.is_generating = true;
+    app.drain_follow_up(&tx);
+    assert_eq!(app.follow_ups.len(), 1, "推理未结束不得提交队列");
+    assert!(app.messages.is_empty(), "推理未结束不得提交队列");
+
+    app.is_generating = false;
+    let _answered = push_approval(&mut app);
+    app.drain_follow_up(&tx);
+    assert_eq!(
+        app.follow_ups.len(),
+        1,
+        "后台循环只是挂起等待审批，队列不该抢在审批前发出去"
+    );
+}
+
+/// 空输入时 Esc 先把排队的那条取回来，而不是直接退出编辑
+#[test]
+fn esc_recalls_a_queued_message_before_leaving_editing() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.follow_ups.push_back("取回我".to_string());
+    app.input.clear();
+
+    app.handle_editing_mode(key(KeyCode::Esc), &tx);
+
+    assert_eq!(app.input, "取回我", "Esc 应把队尾取回输入框");
+    assert!(app.follow_ups.is_empty());
+    assert_eq!(app.input_mode, InputMode::Editing, "取回后仍在编辑模式");
+    assert_eq!(
+        app.cursor_position,
+        app.input.len(),
+        "光标应落到末尾的字节偏移"
+    );
+    // 取回的若是中文，光标偏移必须落在字符边界上——这里真的敲一个字，
+    // 字节/字符搞混会当场 panic
+    app.insert_char('，');
+    assert_eq!(app.input, "取回我，");
+
+    // 输入框非空：Esc 保持原语义，不该顺手把用户刚拿回来的内容丢掉
+    app.handle_editing_mode(key(KeyCode::Esc), &tx);
+    assert_eq!(app.input_mode, InputMode::Editing);
+    assert_eq!(app.input, "取回我，");
+
+    // 输入框重新清空、队列也空了以后，Esc 恢复退出编辑的语义
+    app.input.clear();
+    app.cursor_position = 0;
+    app.handle_editing_mode(key(KeyCode::Esc), &tx);
+    assert_eq!(app.input_mode, InputMode::Normal);
+}
