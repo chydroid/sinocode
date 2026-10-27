@@ -353,12 +353,20 @@ if (-not (Test-Path $cleanCacheScript)) {
 # ── 6. git 提交 / tag / 推送 ────────────────────────────────────────────────
 Step "git 提交 / tag $tag / push"
 $headRev = (Inv-Git rev-parse HEAD).Trim()
+$preCommitRev = $headRev
 $tagList = (& git tag --list $tag)
 $tagExists = (@($tagList) -join "").Trim() -eq $tag
 if ($tagExists) {
   $tagRev = (Inv-Git rev-parse $tag).Trim()
-  if ($tagRev -ne $headRev) { Die "本地 tag $tag 已存在（指向 $tagRev）但不指向当前 HEAD —— 疑似残留 tag，请人工确认后处理" }
-  Warn "本地 tag $tag 已存在且指向 HEAD，跳过重复创建（幂等续跑）"
+  if ($tagRev -ne $headRev) {
+    # 提交前 tag 不指向 HEAD：本次若产生新提交（发布内容有改动），tag 会在提交后
+    # 前移到新 HEAD（见下方对齐逻辑）；若最终没产生新提交则仍是残留 tag，届时中止。
+    # 旧实现的检查发生在 commit 之前，导致「已有 tag + 本次提交」时 tag 留在旧提交上，
+    # release 附件/源码归档与 tag 内容不一致。
+    Warn "本地 tag $tag 指向 $tagRev（当前 HEAD=$headRev），将在本次提交后按需前移"
+  } else {
+    Warn "本地 tag $tag 已存在且指向 HEAD，跳过重复创建（幂等续跑）"
+  }
 }
 if ($WhatIf) {
   Warn "WhatIf：将精确暂存本次改动（禁止 git add -A）"
@@ -386,10 +394,22 @@ if ($WhatIf) {
     Ok "已提交 $($staged.Count) 个文件：$($staged -join ', ')"
   } else { Warn "无待提交改动（可能已提交过），跳过 commit" }
   $headRev = (Inv-Git rev-parse HEAD).Trim()
-  if (-not $tagExists) { Inv-Git tag $tag; Ok "已创建 tag $tag" }
+  $tagForce = $false
+  if (-not $tagExists) {
+    Inv-Git tag $tag; Ok "已创建 tag $tag"
+  } elseif ($tagRev -ne $headRev) {
+    if ($tagRev -ne $preCommitRev) {
+      Die "本地 tag $tag 指向 $tagRev，既非当前 HEAD 也不含本次提交（$preCommitRev）—— 疑似残留 tag，请人工确认后处理"
+    }
+    # tag 指向本次提交前的 HEAD：本次提交把发布内容前移了，tag 必须同步前移，
+    # 否则 release 的源码归档与附件停留在旧提交上。
+    Inv-Git tag -f $tag $headRev
+    $tagForce = $true
+    Ok "已前移 tag $tag：$tagRev → $headRev"
+  }
   Inv-Git push origin $Branch
   Ok "已推送 $Branch"
-  Inv-Git push origin $tag
+  if ($tagForce) { Inv-Git push -f origin $tag } else { Inv-Git push origin $tag }
   Ok "已推送 tag $tag"
 }
 
