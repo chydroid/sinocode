@@ -627,6 +627,12 @@ async fn main_inner() -> anyhow::Result<()> {
             .get_provider(router.default_provider_name().unwrap_or(""))
             .ok_or_else(|| anyhow::anyhow!("没有可用的模型提供商"))?
             .clone();
+        // 接线 TUI 子代理派发：把 run_subagents_parallel 注册进模型工具清单（幂等），
+        // 让 TUI 与 REPL 一样能派并行子代理。此前 TUI 从未注册，模型看不到该工具，
+        // 也就派不出子代理；实际执行在 tui::run_agent_loop 内被拦下改走 SubagentManager。
+        if let Err(e) = executor.registry().register_subagent_tools() {
+            tracing::warn!("注册 TUI 子代理工具失败: {}", e);
+        }
         return tui::run_tui(provider, executor, config, current_model, cli.plan).await;
     }
 

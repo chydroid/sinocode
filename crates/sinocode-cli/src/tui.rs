@@ -48,6 +48,7 @@ pub(crate) mod keymap;
 mod render;
 mod render_card;
 mod rows;
+mod subagent;
 mod wrap;
 
 // =============================================================================
@@ -519,12 +520,21 @@ impl App {
         context_window: usize,
     ) -> Self {
         // 从工具注册表导出工具定义
-        let tools = executor
+        let mut tools: Vec<ToolDefinition> = executor
             .registry()
             .all()
             .iter()
             .map(tool_to_definition)
             .collect();
+        // TUI 无「延迟工具索引」：run_subagents_parallel 以延迟形式注册（`register_subagent_tools`
+        // 用 `.with_deferred()`），不进 `all()` 活跃表。若不显式补进模型工具清单，TUI 模型
+        // 根本看不到、派不出子代理。用 `get()`（覆盖延迟池）取出定义并入清单；已可见则去重。
+        if let Some(sub_tool) = executor.registry().get("run_subagents_parallel") {
+            let already_visible = tools.iter().any(|d| d.function.name == sub_tool.name);
+            if !already_visible {
+                tools.push(tool_to_definition(&sub_tool));
+            }
+        }
 
         Self {
             input: String::new(),
@@ -1543,6 +1553,11 @@ async fn run_agent_loop(
     // StreamDone 已组装，空载防重复）。
     let mut non_stream_fallback = false;
 
+    // TUI 子代理管理器：循环内拦截 run_subagents_parallel 时派并行子代理。
+    // 用 TUI 已有的 provider + executor 直接构造（无 router，鉴权与主会话一致），
+    // 此前 TUI 从未接入管理器，run_subagents_parallel 会命中执行器的「未初始化」存根。
+    let subagent_manager = subagent::new_manager(provider.clone(), executor.clone());
+
     loop {
         iteration += 1;
         if iteration > max_iterations {
@@ -1810,6 +1825,47 @@ async fn run_agent_loop(
                             duration_ms: 0,
                         });
                         messages.push(ChatMessage::tool_result(call_id, &feedback));
+                        continue;
+                    }
+                }
+            }
+
+            // TUI 子代理派发：拦下 run_subagents_parallel，改走 SubagentManager。
+            // 此前 TUI 从未接入管理器，该工具命中执行器的「未初始化」存根、派不出子代理。
+            // 此处阻塞等全批收齐（TUI 循环本就是后台 task），结果一次到位回给模型。
+            if tool_name == "run_subagents_parallel" {
+                drop(approval_grant);
+                let started = std::time::Instant::now();
+                match subagent::run_parallel(&subagent_manager, &model_name, &args).await {
+                    Ok(exec_result) => {
+                        let _ = tx.send(AppEvent::ToolCallResult {
+                            call_id: call_id.clone(),
+                            success: exec_result.success,
+                            content: exec_result.content.clone().unwrap_or_default(),
+                            duration_ms: started.elapsed().as_millis() as u64,
+                        });
+                        let result_content = if exec_result.success {
+                            exec_result.content.unwrap_or_default()
+                        } else {
+                            format!(
+                                "工具执行失败: {}",
+                                exec_result.error.as_deref().unwrap_or("未知错误")
+                            )
+                        };
+                        messages.push(ChatMessage::tool_result(call_id, &result_content));
+                        continue;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::ToolCallResult {
+                            call_id: call_id.clone(),
+                            success: false,
+                            content: e.clone(),
+                            duration_ms: started.elapsed().as_millis() as u64,
+                        });
+                        messages.push(ChatMessage::tool_result(
+                            call_id,
+                            format!("子代理派发失败: {e}"),
+                        ));
                         continue;
                     }
                 }
