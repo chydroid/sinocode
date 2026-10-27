@@ -6,6 +6,22 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.511] — 2026-10-27
+
+排查 2026-10-27 10:17 会话中 3 次工具调用失败（search_files 幻觉路径 ×2、write_file/todo_write 缺参各 1）。两次幻觉路径均凭报错自带的纠错建议一轮自愈（`deepest_existing_ancestor` 锚点正确且跨平台安全），真正的问题是**展示层**把教学报错截断在路径中间造成误导，以及 write_file 缺参文案缺少教学提示。同版接入 TUI 子代理并行派发（此前 TUI 命中执行器「未初始化」存根，`run_subagents_parallel` 从未真正派发）。
+
+全量门禁：`cargo test --workspace --lib --bins` 3,787 通过 / 0 失败 / 1 忽略；`cargo clippy --workspace --all-targets` 零 error；改动文件 rustfmt 干净。
+
+### 修复
+
+- **工具失败报错截断在路径中间造成误导**：`ToolCallFinished` 事件的 `error_message` 被 `chars().take(200)` 硬截断，search_files 教学报错（391 字节）的截断点恰好落在锚点路径 `'D:\develop\sinocode\crates'` 中间，前端卡片与会话落盘显示成「…查看最近的存在目录 'D:\develop\sinocode\」（引号未闭合、路径半截），被误读为「锚点路径写死了盘符/算错了」。新增 `agent::truncate_error_message`（按字符计、多字节安全、超限追加「…(已截断)」标记、不把反斜杠留在末尾），统一替换 state_machine / tool_execution / impl_finalize 三处同款硬截断。模型侧 `tool_result` 始终收到全文，不受影响。
+- **write_file 缺 content 的裸 schema 文案**：模型只传 `{"file_path", "intent"}` 时仅回 `"content" is a required property` 一行。`arg_shape_hint` 补 write_file 分支：正确形态示例 + 点破 `intent` 是模型习惯性附带、任何工具 schema 都未定义的自由字段（JSON Schema 默认放行多余字段，会被忽略）+ 局部修改引导改用 edit_file（对标 todo_write 教学文案一轮自愈的实测口径）。
+
+### 新增
+
+- **TUI 子代理并行派发**：新增 `tui/subagent.rs`（`new_manager` 对齐 REPL 口径，批次进度/step 回调落 tracing；`run_parallel` 拦截点：解析 tasks → 组装 SubagentConfig → `execute_parallel` 阻塞 → 聚合回工具结果）。`App::new` 用 `registry().get()` 把延迟注册的 `run_subagents_parallel` 补进 TUI 模型工具清单（TUI 无延迟工具索引，否则模型看不到、派不出子代理）；`run_agent_loop` 拦截 `run_subagents_parallel` 改走 `SubagentManager`；`main.rs` TUI 分支 `register_subagent_tools()`。
+- 新增 5 项回归测试：`truncate_error_message` 截断留痕/恰好上限原样通过/截断点不停在反斜杠上/多字节安全（4 项）、write_file 缺 content 教学文案（1 项）。
+
 ## [1.0.510] — 2026-10-27
 
 排查 1.0.506 在工作中的一次静默闪退：看门狗留下 `WATCHDOG_EXIT exit_code=0xC0000374 label=unknown uptime_s=12949`，但 crash.log 无 `NATIVE_CRASH`、无 `PANIC`、无 `EXIT`，WER 也没有 Application Error 记录，现场为零。
