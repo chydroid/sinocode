@@ -6,6 +6,14 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.513] — 2026-10-27
+
+> **重打包说明**：本版无功能变更，按需求以 v1.0.512 的源码重新构建并发布，用于替换上一轮产物。安装包与 CLI zip 均由当次 `npm run build` 的新鲜前端产物打包，版本号在 Cargo.toml / tauri.conf.json / package.json / README 中保持单一来源同步。
+
+功能清单与 v1.0.512 相同：右上角任务进度、帮助 → 提示记录、独立「工具」菜单（仪表盘首项、设置末项）及其快捷键；并保留 `Ctrl+Shift+E` / `Ctrl+Shift+G` 指向工具 Tab 的修复与仪表盘/Diff 查看器自动收起行为。
+
+全量门禁：`cargo clippy --workspace --all-targets` 零 error；`cargo test --workspace --lib --bins` 通过；GUI `vitest` 与 `tsc --noEmit` 通过。
+
 ## [1.0.512] — 2026-10-27
 
 > **补发说明**：v1.0.511 的 NSIS/CLI 产物在 GUI 改动落盘前就已完成前端构建（`gui/dist` 12:09:47，而 `TitleBar.tsx` 等文件 12:13–12:17 仍在修改），发布包实际不含本版功能。v1.0.512 以最终源码强制重建后重新发布，功能代码与 v1.0.511 的 tag 一致。
