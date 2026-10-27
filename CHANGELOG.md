@@ -12,15 +12,26 @@
 
 本版补齐 fail-fast 崩溃的取证链路，并修掉审计中发现的一处悬垂指针。
 
+同时按第三轮代码审查报告（范围 `v1.0.509..e814ffa9`，46 个变更文件、4 项发现）审查上轮未覆盖的模块：MCP stdio 诊断、会话持久化读失败、更新器临时文件、CLI 通知截断。
+
+全量门禁：`cargo test --workspace --lib --bins` 3,779 通过 / 0 失败 / 1 忽略；`cargo clippy --workspace --all-targets` 零 error；改动文件 rustfmt 干净；GUI `tsc --noEmit` 零错误。
+
 ### 修复
 
 - **堆损坏闪退拿不到现场**：`0xC0000374`（STATUS_HEAP_CORRUPTION）是 fail-fast，**不会**调用 `SetUnhandledExceptionFilter`，本机实测也不进 WER——原有 UEF 通道结构上永远抓不到它，这正是 1.0.506 那次闪退毫无记录的原因。现在额外注册向量化异常处理器（VEH），对 `0xC0000374` / `0xC0000409` / `0xC0000602` 先写 `NATIVE_FAILFAST hit` 行，再落**全内存** minidump（`failfast-*.dmp`，含完整内存、句柄、已卸载模块），保留最近 3 份；用 `AtomicBool` 保证堆已损坏时只有一个线程落盘。实测在 VEH 内调用 `MiniDumpWriteDump` 可成功写出完整快照。
 - **看门狗把堆损坏标成 `unknown`**：`exit_code_label` 补上 `0xC000_0374 → heap_corruption`、`0xC000_0602 → fail_fast_exception`。
 - **配置重载回调裸指针悬垂（潜在堆破坏）**：`notify_config_reloaded` 原先在锁内取 `Vec<Box<dyn Fn>>` 元素的裸指针、解锁后再解引用调用；期间若有新监听器注册导致 Vec 扩容，指针立即悬空，属于释放后使用。改为持锁克隆 `Arc` 快照、解锁后遍历快照调用，回调对象在调用期间保证存活。
+- **MCP stderr 非 UTF-8 整块丢失**：stdio 传输用 `String::from_utf8` 严格解码 stderr 行，Windows 控制台（GBK）或服务端乱码字节会让整行落进 `Err` 分支被丢弃，诊断缓冲里只剩空行。改用 `from_utf8_lossy`：非法字节替换为 U+FFFD，可读部分完整保留。
+- **`early_responses` 无上限常驻内存**：MCP 并发调用共享 stdout，被别的请求「代读」的响应按 id 暂存；已超时/被放弃的请求不会再来取回，条目随 `McpServer` 生命周期常驻（单条可能是大体积工具结果）。现在暂存数达 64 时回收已不在 `pending_requests` 中的孤儿条目。
+- **会话文件读取失败被当作「无既有会话」**：`/save` 与交互模式退出自动保存此前用 `store.load` 取既有数据，`Err` 时回退成新建 `SessionData`，随后整文件覆盖——读到损坏 JSON、权限异常时会直接抹掉原会话。新增 `SessionStore::load_existing`（文件不存在返回 `Ok(None)`，存在但读失败返回 `Err`），调用方在 `Err` 时中止保存并提示，不再覆盖。
+- **更新器临时文件名未过滤版本号**：下载临时路径拼接 `version` 原串，含 `..`、路径分隔符的版本号可让临时文件落到目标目录之外。新增 `sanitize_version_for_filename` 只保留 ASCII 字母数字与 `.` `-` `_`，空串或全点回退 `unknown`。
+- **任务通知摘要按字节切片 panic（范围外发现）**：`notify_task_completed` / `notify_task_failed` 用 `&text[..500]` 截断结果与错误信息，中文/emoji 跨过 500 字节边界即 panic（`byte index 500 is not a char boundary`）；邮件通知路径几乎必然处理中文。改为按 `is_char_boundary` 回退到最近边界的 `truncate_for_notification`。
+- **截止已过 + 自动分批时静默丢槽位（门禁暴露）**：`execute_parallel_inner_scoped` 先 `drain(..take)` 取出本批 chunk，再判断「总预算已耗尽」；此时候选只剩 `rest` 被收口为失败，chunk 被直接丢弃，返回值短于任务数（并发槽位低于任务数时必现）。父层按索引对账会把缺失槽位当成已完成、不再收口。现在把截止判断前置到取 chunk 之前，剩余任务（含本批）统一收口为失败。
 
 ### 新增
 
 - **心跳记录进程自身内存**：`HEARTBEAT` 行增加 `priv_mb`（私有提交）与 `ws_mb`（工作集），用于识别长期运行中的堆膨胀——堆损坏往往发生在持续增长的堆上，系统级水位看不出是谁在涨。
+- 新增 4 项回归测试：任务通知多字节截断（中文不 panic、截断点落在字符边界，2 项）、`sanitize_version_for_filename` 的路径分隔符/空值语义（1 项）、截止已过 + 自动分批仍按槽位返回（1 项）。
 - 原生崩溃模块注释补充两条通道的分工与实测依据，以及 `MinidumpExceptionInformation` 必须 `packed(4)` 的原因说明。
 
 ## [1.0.509] — 2026-10-27

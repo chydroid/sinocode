@@ -1171,3 +1171,40 @@ async fn test_scoped_expired_deadline_returns_one_result_per_slot() {
         "预算耗尽时任务应全部记为失败"
     );
 }
+
+/// v1.0.510 回归：截止已过 + 自动分批（可用槽位 < 任务数）时也必须按槽位返回。
+///
+/// 旧实现先 `drain(..take)` 取出本批 chunk 再判断截止，只剩 rest 被收口为失败，
+/// chunk 被直接丢弃——返回长度 1 < 任务数 2，父层按索引对账错位。
+#[tokio::test]
+async fn test_scoped_expired_deadline_with_auto_split_keeps_all_slots() {
+    let (shared, _other) = create_shared_manager();
+    // 并发度压到 1：2 个任务必然走自动分批路径
+    shared
+        .max_concurrent
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    let mk = |desc: &str| {
+        (
+            SubagentConfig {
+                name: desc.to_string(),
+                agent_type: SubagentType::Explore,
+                ..Default::default()
+            },
+            format!("只读任务 {}：回答 ok", desc),
+        )
+    };
+    let scope = crate::subagent::ParallelBatchScope {
+        deadline: Some(std::time::Instant::now() - std::time::Duration::from_secs(1)),
+        progress_offset: 0,
+        progress_total: 2,
+    };
+    let results = shared
+        .execute_parallel_with_router_scoped(vec![mk("a"), mk("b")], None, scope)
+        .await
+        .expect("截止已过不应返回错误，而是按槽位收口失败");
+    assert_eq!(results.len(), 2, "自动分批下返回长度也必须恒等于任务数");
+    assert!(
+        results.iter().all(|r| !r.success),
+        "预算耗尽时任务应全部记为失败"
+    );
+}

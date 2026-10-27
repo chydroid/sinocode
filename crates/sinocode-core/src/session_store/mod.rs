@@ -912,6 +912,20 @@ impl SessionStore {
         }
     }
 
+    /// 读取「既有会话」用于覆盖写入前的合并
+    ///
+    /// 与 `load` 的区别：**仅**在文件不存在时返回 `Ok(None)`；文件存在但读取/
+    /// 解析失败时保留 `Err`，由调用方中止写入。`load(..).ok()` 会把这两种情况
+    /// 都折成 `None`，随后整份覆盖写回 —— 一个损坏或暂时读不动的会话文件，
+    /// 其 `snapshots` / `task_events` / `created_at` / `config` 会被静默清空。
+    pub async fn load_existing(&self, id: &str) -> CoreResult<Option<SessionData>> {
+        let path = self.session_file_path(id)?;
+        if !path.exists() {
+            return Ok(None);
+        }
+        self.load(id).await.map(Some)
+    }
+
     /// v1.0.438：按项目根目录列出会话（GUI 对话历史下拉专用）。
     ///
     /// 隔离语义严格对应用户诉求：

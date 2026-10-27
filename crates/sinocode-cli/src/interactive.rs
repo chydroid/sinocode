@@ -315,10 +315,18 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
             .clone()
             .unwrap_or_else(|| sinocode_core::generate_session_id(None));
         match sinocode_core::session_store::SessionStore::default_path() {
-            Ok(store) => {
-                // 与磁盘已有数据合并：`--resume` 复用旧 ID 时，不能把
-                // created_at/config/snapshots/task_events/project_root 重置。
-                let existing = store.load(&session_id).await.ok();
+            Ok(store) => 'save: {
+                let existing = match store.load_existing(&session_id).await {
+                    Ok(existing) => existing,
+                    Err(e) => {
+                        eprintln!(
+                            "[警告] 会话 {} 存在但读取失败，已跳过自动保存以免覆盖原数据: {}",
+                            session_id, e
+                        );
+                        // 跳过本次自动保存，但继续后续收尾（Dreaming / 崩溃快照清理）
+                        break 'save;
+                    }
+                };
                 let title = session
                     .messages
                     .first()

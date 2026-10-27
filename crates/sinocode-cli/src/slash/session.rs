@@ -67,7 +67,18 @@ pub(crate) async fn handle_save_session(session: &mut ReplSession) {
                 .session_id
                 .clone()
                 .unwrap_or_else(|| sinocode_core::generate_session_id(None));
-            let existing = store.load(&session_id).await.ok();
+            // 只把「文件不存在」当作新建会话；文件存在但损坏/读不动时中止保存，
+            // 否则会整份覆盖掉快照栈、任务事件流与创建时间（.bak 也会被顶掉）。
+            let existing = match store.load_existing(&session_id).await {
+                Ok(existing) => existing,
+                Err(e) => {
+                    println!(
+                        "[错误] 会话 {} 存在但读取失败，已中止保存以免覆盖原数据: {}",
+                        session_id, e
+                    );
+                    return;
+                }
+            };
             let data = build_session_data(
                 existing,
                 session_id.clone(),

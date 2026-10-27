@@ -751,6 +751,23 @@ fn verify_sha256_file(file_path: &Path, expected_checksum: &str) -> anyhow::Resu
     Ok(())
 }
 
+/// 把远端版本号收敛成文件名安全片段
+///
+/// `version` 来自 Gitee Release 的 `tag_name`（不可信）。附件名已做路径穿越
+/// 校验，但版本号此前直接拼进临时文件名 —— 含 `/`、`\` 或 `..` 时会拼出一条
+/// 意料之外的路径。这里只保留文件名安全字符。
+fn sanitize_version_for_filename(version: &str) -> String {
+    let cleaned: String = version
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    if cleaned.is_empty() || cleaned.chars().all(|c| c == '.') {
+        "unknown".to_string()
+    } else {
+        cleaned
+    }
+}
+
 /// 下载附件（带进度回调）
 async fn download_asset_with_progress(
     asset: &AssetInfo,
@@ -779,7 +796,11 @@ async fn download_asset_with_progress(
     // 文件名带版本号：附件名跨版本复用（sinocode-windows-x86_64.exe），
     // 若只按附件名缓存，残留的旧版本完整文件会被当成“已下载完成”直接安装。
     let temp_dir = std::env::temp_dir();
-    let temp_path = temp_dir.join(format!("sinocode_update_{}_{}", version, asset.name));
+    let temp_path = temp_dir.join(format!(
+        "sinocode_update_{}_{}",
+        sanitize_version_for_filename(version),
+        asset.name
+    ));
     let mut downloaded_bytes: u64 = 0;
 
     if temp_path.exists() {
@@ -1062,6 +1083,24 @@ fn install_update_unix(_new_file: &Path, _current_exe: &Path) -> anyhow::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_sanitize_version_for_filename() {
+        assert_eq!(sanitize_version_for_filename("1.0.510"), "1.0.510");
+        assert_eq!(
+            sanitize_version_for_filename("1.0.510-beta_1"),
+            "1.0.510-beta_1"
+        );
+        // 路径分隔符与穿越片段必须被清掉
+        assert_eq!(
+            sanitize_version_for_filename("1.0/../../evil"),
+            "1.0....evil"
+        );
+        assert_eq!(sanitize_version_for_filename("1.0\\..\\x"), "1.0..x");
+        // 只剩点或空串时退化为固定值，避免生成 "." / ".." 之类的目录名
+        assert_eq!(sanitize_version_for_filename(""), "unknown");
+        assert_eq!(sanitize_version_for_filename(".."), "unknown");
+    }
 
     // ── 版本比较测试 ──
 

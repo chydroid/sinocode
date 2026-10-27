@@ -425,21 +425,25 @@ impl StdioMcpClient {
                 {
                     Ok(0) => break, // EOF
                     Ok(_) => {
-                        if let Ok(s) = String::from_utf8(buf.clone()) {
-                            let mut output = stderr_output_clone.lock().await;
-                            output.push_str(&s);
-                            // 限制缓冲区大小，防止内存泄漏
-                            if output.len() > 1024 * 1024 {
-                                // 保留最后 1MB；drain 边界必须落在字符边界上，
-                                // 否则中文/emoji 日志被 1MB 阈值从中间切断会 panic，
-                                // stderr 读取任务随后终止、诊断输出全部丢失。
-                                let mut drain = output.len() - 1024 * 1024;
-                                while drain < output.len() && !output.is_char_boundary(drain) {
-                                    drain += 1;
-                                }
-                                output.drain(..drain);
+                        // 非 UTF-8 stderr（GBK 编码的中文日志、服务器输出的乱码字节）
+                        // 此前走 `String::from_utf8(..)` 的 Err 分支，整块被丢弃、
+                        // 诊断缓冲里什么都留不下。改用 lossy 解码：非法字节变成
+                        // U+FFFD，但可读部分完整保留。
+                        let s = String::from_utf8_lossy(&buf);
+                        let mut output = stderr_output_clone.lock().await;
+                        output.push_str(&s);
+                        // 限制缓冲区大小，防止内存泄漏
+                        if output.len() > 1024 * 1024 {
+                            // 保留最后 1MB；drain 边界必须落在字符边界上，
+                            // 否则中文/emoji 日志被 1MB 阈值从中间切断会 panic，
+                            // stderr 读取任务随后终止、诊断输出全部丢失。
+                            let mut drain = output.len() - 1024 * 1024;
+                            while drain < output.len() && !output.is_char_boundary(drain) {
+                                drain += 1;
                             }
+                            output.drain(..drain);
                         }
+                        drop(output);
                         tracing::trace!(
                             "[MCP {}] stderr: {}",
                             server_name,
@@ -956,10 +960,25 @@ impl StdioMcpClient {
                 let resp_id = response.get("id").and_then(|v| v.as_u64());
                 if resp_id != Some(id) {
                     if let Some(other_id) = resp_id {
-                        self.early_responses
-                            .lock()
-                            .await
-                            .insert(other_id, response.clone());
+                        let mut stash = self.early_responses.lock().await;
+                        // 已超时/被丢弃的请求不会再来取回响应，若不加约束这些条目会
+                        // 随 McpServer 生命周期常驻内存（单条可能是大体积工具结果）。
+                        // 只回收「已不在 pending_requests 中」的旧条目，
+                        // 避免误删仍在等待中的响应。
+                        const MAX_EARLY_RESPONSES: usize = 64;
+                        if stash.len() >= MAX_EARLY_RESPONSES {
+                            let pending = self.pending_requests.read().await;
+                            let orphans: Vec<u64> = stash
+                                .keys()
+                                .copied()
+                                .filter(|k| !pending.contains_key(k))
+                                .collect();
+                            drop(pending);
+                            for k in orphans {
+                                stash.remove(&k);
+                            }
+                        }
+                        stash.insert(other_id, response.clone());
                     }
                     mismatch_count += 1;
                     if mismatch_count >= MAX_MISMATCH {

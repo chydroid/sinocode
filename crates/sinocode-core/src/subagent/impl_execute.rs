@@ -414,17 +414,13 @@ impl SubagentManager {
             let mut batch_no = 0usize;
             while !rest.is_empty() {
                 batch_no += 1;
-                let take = available_slots.min(rest.len());
-                let chunk: Vec<(SubagentConfig, String)> = rest.drain(..take).collect();
-                info!(
-                    "子代理自动分批：第 {}/{} 批，派发 {} 个（剩余 {} 个）",
-                    batch_no,
-                    batches,
-                    chunk.len(),
-                    chunk.len()
-                );
                 // 总预算耗尽就不要再启动新批：否则「3 批 × 1200s」会把外层异步
                 // 等待顶穿，连已完成结果都拿不回来。剩余任务显式收口为失败。
+                //
+                // 注意：必须在取出本批 chunk **之前**判断。此前先 `drain(..take)`
+                // 再判断，只把还在 rest 里的任务收口，被取出的 chunk 被直接丢弃——
+                // 已过截止时刻 + 自动分批（可用槽位 < 任务数）时返回数组短于任务数，
+                // 父层按索引对账会错位并把缺失槽位当成已完成（v1.0.507 同类缺陷）。
                 if scope
                     .deadline
                     .is_some_and(|deadline| std::time::Instant::now() >= deadline)
@@ -437,6 +433,15 @@ impl SubagentManager {
                     }
                     break;
                 }
+                let take = available_slots.min(rest.len());
+                let chunk: Vec<(SubagentConfig, String)> = rest.drain(..take).collect();
+                info!(
+                    "子代理自动分批：第 {}/{} 批，派发 {} 个（剩余 {} 个）",
+                    batch_no,
+                    batches,
+                    chunk.len(),
+                    chunk.len()
+                );
                 // Box::pin 递归是 E0733（async fn 不允许递归）的标准解法：
                 // 每批的 future 尺寸在同一处固定下来，编译器不再需要推算无限递归类型。
                 //

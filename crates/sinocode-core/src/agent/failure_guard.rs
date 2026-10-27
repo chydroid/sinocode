@@ -615,6 +615,22 @@ impl AgentLoop {
         }
     }
 
+    /// 按字节上限截断文本，且保证切点落在字符边界上。
+    ///
+    /// 直接 `&text[..n]` 在中文/emoji 等多字节字符跨过 n 时会 panic
+    /// （`byte index n is not a char boundary`）。通知内容来自模型输出与
+    /// 工具错误，几乎必然含中文，因此必须按 `is_char_boundary` 回退。
+    fn truncate_for_notification(text: &str, max_bytes: usize) -> String {
+        if text.len() <= max_bytes {
+            return text.to_string();
+        }
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &text[..end])
+    }
+
     /// 发送任务完成邮件通知
     ///
     /// 若已配置 EmailNotifier，则异步发送通知；失败时静默忽略。
@@ -624,11 +640,7 @@ impl AgentLoop {
         if let Some(notifier) = notifier {
             let mut locked = notifier.lock().await;
             let secs = elapsed_ms as f64 / 1000.0;
-            let summary = if result.len() > 500 {
-                format!("{}...", &result[..500])
-            } else {
-                result.to_string()
-            };
+            let summary = Self::truncate_for_notification(result, 500);
             let body = format!(
                 "任务已成功完成。\n\n耗时: {:.1} 秒，迭代: {} 次\n\n结果摘要:\n{}",
                 secs, self.state.iteration, summary
@@ -646,11 +658,7 @@ impl AgentLoop {
         if let Some(notifier) = notifier {
             let mut locked = notifier.lock().await;
             let secs = elapsed_ms as f64 / 1000.0;
-            let err_summary = if error.len() > 500 {
-                format!("{}...", &error[..500])
-            } else {
-                error.to_string()
-            };
+            let err_summary = Self::truncate_for_notification(error, 500);
             let body = format!(
                 "任务执行失败。\n\n耗时: {:.1} 秒，迭代: {} 次\n\n错误信息:\n{}",
                 secs, self.state.iteration, err_summary
@@ -1076,5 +1084,27 @@ impl AgentLoop {
             "工具 '{}' 不存在于内置工具或 MCP 服务器中",
             tool_name
         )))
+    }
+}
+
+#[cfg(test)]
+mod notification_truncate_tests {
+    use super::*;
+
+    #[test]
+    fn test_truncate_for_notification_multibyte_boundary() {
+        // 400 个汉字 = 1200 字节，500 不在字符边界上；旧实现直接切片会 panic
+        let text = "中".repeat(400);
+        let truncated = AgentLoop::truncate_for_notification(&text, 500);
+        assert!(truncated.ends_with("..."));
+        let body = truncated.trim_end_matches("...");
+        assert_eq!(body.len(), 498);
+        assert!(body.chars().all(|c| c == '中'));
+    }
+
+    #[test]
+    fn test_truncate_for_notification_short_and_ascii() {
+        assert_eq!(AgentLoop::truncate_for_notification("short", 500), "short");
+        assert_eq!(AgentLoop::truncate_for_notification("abcdef", 3), "abc...");
     }
 }
