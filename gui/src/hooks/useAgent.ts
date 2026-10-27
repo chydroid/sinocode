@@ -2,7 +2,7 @@ import { useState, useCallback, useRef, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import type { AgentStreamEvent as BaseAgentStreamEvent, AppConfig } from "../types";
-import { toast } from "../components/Toast";
+import { toast, setToastTaskProgress } from "../components/Toast";
 import {
   notifyTaskComplete,
   notifyQuestion,
@@ -93,6 +93,18 @@ export function useAgent() {
   });
   const [modelName, setModelName] = useState<string>("");
   const [toolCallCount, setToolCallCount] = useState(0);
+
+  // 把任务进度同步到右上角提示区域（模块级 store，App 中的 ToastContainer 订阅）。
+  // 放在这里而不是 Layout：ChatPanel 也会调用 setTaskSteps（会话恢复/回放），
+  // 只要状态变化就应反映到提示区，无需各调用点手动通知。
+  useEffect(() => {
+    setToastTaskProgress({
+      steps: taskSteps.steps,
+      current: taskSteps.current,
+      running: isRunning,
+    });
+  }, [taskSteps, isRunning]);
+
   // 本轮任务被中断的原因（如"用户手工中断"）；正常完成或新一轮开始时为 null
   const [interruptReason, setInterruptReason] = useState<string | null>(null);
   // 自动审查阶段状态：最终结论输出后，后端依次执行多维度（安全性/性能/可维护性）

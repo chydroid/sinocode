@@ -316,6 +316,7 @@ const en: TranslationDict = {
   "cmd.palette.toggle_session_history": "Session History",
   "cmd.palette.toggle_plugin_manager": "Plugin Manager",
   "cmd.palette.toggle_memory_panel": "Memory Panel",
+  "cmd.palette.toast_history": "Notification History",
   "cmd.palette.toggle_task_tree": "Task Tree",
   "cmd.palette.open_settings": "Open Settings",
   "cmd.palette.command_palette": "Command Palette",

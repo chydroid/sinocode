@@ -315,6 +315,7 @@ const zhCN = {
   "cmd.palette.toggle_session_history": "会话历史",
   "cmd.palette.toggle_plugin_manager": "插件管理",
   "cmd.palette.toggle_memory_panel": "记忆面板",
+  "cmd.palette.toast_history": "提示记录",
   "cmd.palette.toggle_task_tree": "任务树",
   "cmd.palette.open_settings": "打开设置",
   "cmd.palette.command_palette": "命令面板",

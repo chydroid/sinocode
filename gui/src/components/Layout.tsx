@@ -53,10 +53,6 @@ export default function Layout() {
   });
   // 右侧面板类型
   const [rightPanel, setRightPanel] = useState<RightPanel>("chat");
-  // 当前激活的工具 Tab 路径（会话历史 / 插件 / 记忆 / Git / 子智能体）。
-  // 这些面板已迁入 Editor Tab，TitleBar 按钮原先读 rightPanel 得到的恒为 false，
-  // 导致按钮永不亮起；由 Editor 广播真实激活态。
-  const [activeToolTab, setActiveToolTab] = useState<string | null>(null);
   // 仪表盘可见状态
   const [dashboardVisible, setDashboardVisible] = useState(false);
   // Diff 查看器可见状态（替换编辑器区域，类似仪表盘）
@@ -387,6 +383,10 @@ export default function Layout() {
         setFocusMode(false);
         try { localStorage.setItem("sinocode:focusMode", "false"); } catch { /* ignore */ }
       }
+      // 仪表盘 / Diff 查看器会**替换**整个中间区域，若不同时关闭，
+      // 工具 Tab 虽然已经打开但用户看不到。菜单/快捷键必须保证「点了就有反应」。
+      setDashboardVisible(false);
+      setDiffViewerVisible(false);
       window.dispatchEvent(new CustomEvent("open-tool-tab", {
         detail: { path: toolPath, name: toolName, component: toolComponent },
       }));
@@ -394,15 +394,49 @@ export default function Layout() {
     [focusMode]
   );
 
-  // 订阅 Editor 广播的工具 Tab 激活态，供 TitleBar 按钮显示激活反馈。
-  // Editor 始终挂载（focusMode 时用 CSS 隐藏），因此这里总能收到广播。
-  useEffect(() => {
-    const handler = (e: Event) => {
-      setActiveToolTab((e as CustomEvent<{ path: string | null }>).detail?.path ?? null);
-    };
-    window.addEventListener("active-tool-tab-change", handler);
-    return () => window.removeEventListener("active-tool-tab-change", handler);
-  }, []);
+  // 工具入口统一封装：工具栏（设置）、工具菜单、帮助菜单、快捷键、命令面板共用，
+  // 避免同一个面板在不同入口用不同的 Tab 名称 / 组件名。
+  const openSessionHistory = useCallback(
+    () => handleOpenToolTab("__tool__sessionHistory", "会话历史", "SessionHistory"),
+    [handleOpenToolTab]
+  );
+  const openPluginManager = useCallback(
+    () => handleOpenToolTab("__tool__pluginManager", "插件管理", "PluginManager"),
+    [handleOpenToolTab]
+  );
+  const openMemoryPanel = useCallback(
+    () => handleOpenToolTab("__tool__memoryPanel", "持久化记忆", "MemoryPanel"),
+    [handleOpenToolTab]
+  );
+  const openGitPanel = useCallback(
+    () => handleOpenToolTab("__tool__gitPanel", "Git 面板", "GitPanel"),
+    [handleOpenToolTab]
+  );
+  const openAgentView = useCallback(
+    () => handleOpenToolTab("__tool__agentView", "子智能体视图", "AgentViewPanel"),
+    [handleOpenToolTab]
+  );
+  const openTaskGraph = useCallback(
+    () => handleOpenToolTab("__tool__taskGraph", "任务图", "TaskGraphPanel"),
+    [handleOpenToolTab]
+  );
+  const openToastHistory = useCallback(
+    () => handleOpenToolTab("__tool__toastHistory", "提示记录", "ToastHistory"),
+    [handleOpenToolTab]
+  );
+  const openSettings = useCallback(
+    () => handleOpenToolTab("__tool__settings", "设置", "Settings"),
+    [handleOpenToolTab]
+  );
+  // Diff 查看器不是 Editor Tab，而是接管中间区域；打开前同样要关掉仪表盘
+  const toggleDiffViewer = useCallback(() => {
+    if (focusMode) {
+      setFocusMode(false);
+      try { localStorage.setItem("sinocode:focusMode", "false"); } catch { /* ignore */ }
+    }
+    setDashboardVisible(false);
+    setDiffViewerVisible((prev) => !prev);
+  }, [focusMode]);
 
   // 切换纯交互模式：隐藏左侧文件树和中间编辑器，右侧面板全宽显示
   const handleToggleFocusMode = useCallback(() => {
@@ -511,7 +545,7 @@ export default function Layout() {
       // Ctrl+, - 打开设置（始终触发，在 Editor Tab 中打开）
       if (e.ctrlKey && e.key === ",") {
         e.preventDefault();
-        handleOpenToolTab("__tool__settings", "设置", "Settings");
+        openSettings();
         return;
       }
       // Ctrl+Shift+M - 切换纯交互模式（始终触发，即使焦点在输入框内）
@@ -519,6 +553,30 @@ export default function Layout() {
         e.preventDefault();
         handleToggleFocusMode();
         return;
+      }
+
+      // ── 工具菜单快捷键 ──
+      // 与文件搜索类快捷键不同，这些是「打开某个面板」，在聊天输入框里也应生效
+      // （用户常常正在输入时想切到记忆/Git 面板查东西），因此放在输入框判断之前。
+      if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey) {
+        const key = e.key.toLowerCase();
+        const toolShortcuts: Record<string, (() => void) | undefined> = {
+          e: openSessionHistory,
+          x: openPluginManager,
+          y: openMemoryPanel,
+          g: openGitPanel,
+          a: openAgentView,
+          t: openTaskGraph,
+          k: toggleDiffViewer,
+          h: openToastHistory,
+          d: () => setDashboardVisible((prev) => !prev),
+        };
+        const action = toolShortcuts[key];
+        if (action) {
+          e.preventDefault();
+          action();
+          return;
+        }
       }
 
       // 以下快捷键在输入框/文本域内不触发，避免与编辑器冲突
@@ -562,28 +620,25 @@ export default function Layout() {
         e.preventDefault();
         setBottomPanel((prev) => (prev === "terminal" ? null : "terminal"));
       }
-      // Ctrl+Shift+G - 切换 Git 面板
-      if (e.ctrlKey && e.shiftKey && (e.key === "g" || e.key === "G")) {
-        e.preventDefault();
-        handleToggleRightPanel("git");
-      }
-      // Ctrl+Shift+D - 切换仪表盘
-      if (e.ctrlKey && e.shiftKey && (e.key === "d" || e.key === "D")) {
-        e.preventDefault();
-        setDashboardVisible((prev) => !prev);
-      }
-      // Ctrl+Shift+E - 切换会话历史
-      if (e.ctrlKey && e.shiftKey && (e.key === "e" || e.key === "E")) {
-        e.preventDefault();
-        handleToggleRightPanel("sessionHistory");
-      }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
     // v1.0.462 修复：补上 handleOpenToolTab 依赖。它随 focusMode 变化身份，缺失时
     // 监听器捕获首帧闭包（focusMode 恒 false）——纯交互模式下 Ctrl+, 打开设置页
     // 发生在被隐藏的编辑器区，用户看不到任何反应，快捷键形同虚设。
-  }, [handleToggleRightPanel, handleToggleFocusMode, handleOpenToolTab]);
+    // 工具快捷键同理：open* 均依赖 handleOpenToolTab，必须一并列入依赖。
+  }, [
+    handleToggleFocusMode,
+    openSettings,
+    openSessionHistory,
+    openPluginManager,
+    openMemoryPanel,
+    openGitPanel,
+    openAgentView,
+    openTaskGraph,
+    toggleDiffViewer,
+    openToastHistory,
+  ]);
 
   // 打开文件（通过事件分发到 Editor 组件）
   const handleOpenFile = useCallback((path: string) => {
@@ -626,10 +681,10 @@ export default function Layout() {
 
   // R16-DEEP-031: 监听全局"打开设置"事件，供 toast 操作按钮等触发
   useEffect(() => {
-    const handler = () => handleOpenToolTab("__tool__settings", "设置", "Settings");
+    const handler = () => openSettings();
     window.addEventListener("sinocode:open-settings", handler);
     return () => window.removeEventListener("sinocode:open-settings", handler);
-  }, [handleOpenToolTab]);
+  }, [openSettings]);
 
   // 命令面板命令列表
   const paletteCommands: PaletteCommand[] = useMemo(
@@ -702,7 +757,7 @@ export default function Layout() {
         label: t("cmd.palette.toggle_git_panel"),
         shortcut: "Ctrl+Shift+G",
         group: t("cmd.palette.group.view"),
-        action: () => handleToggleRightPanel("git"),
+        action: openGitPanel,
       },
       {
         id: "toggle-dashboard",
@@ -714,8 +769,9 @@ export default function Layout() {
       {
         id: "toggle-diff-viewer",
         label: t("cmd.palette.toggle_diff_viewer"),
+        shortcut: "Ctrl+Shift+K",
         group: t("cmd.palette.group.view"),
-        action: () => setDiffViewerVisible((prev) => !prev),
+        action: toggleDiffViewer,
       },
       // 会话
       {
@@ -723,42 +779,66 @@ export default function Layout() {
         label: t("cmd.palette.toggle_session_history"),
         shortcut: "Ctrl+Shift+E",
         group: t("cmd.palette.group.session"),
-        action: () => handleToggleRightPanel("sessionHistory"),
+        action: openSessionHistory,
       },
       // 工具
       {
         id: "plugin-manager",
         label: t("cmd.palette.toggle_plugin_manager"),
+        shortcut: "Ctrl+Shift+X",
         group: t("cmd.palette.group.tool"),
-        action: () => handleToggleRightPanel("pluginManager"),
+        action: openPluginManager,
       },
       {
         id: "memory-panel",
         label: t("cmd.palette.toggle_memory_panel"),
+        shortcut: "Ctrl+Shift+Y",
         group: t("cmd.palette.group.tool"),
-        action: () => handleToggleRightPanel("memory"),
+        action: openMemoryPanel,
       },
       {
         id: "agent-view",
-        label: "切换子智能体视图",
+        label: "打开子智能体视图",
+        shortcut: "Ctrl+Shift+A",
         group: t("cmd.palette.group.tool"),
-        action: () => handleToggleRightPanel("agents"),
+        action: openAgentView,
       },
       {
         id: "task-graph",
-        label: "切换任务图面板",
+        label: "打开任务图面板",
+        shortcut: "Ctrl+Shift+T",
         group: t("cmd.palette.group.tool"),
-        action: () => handleOpenToolTab("__tool__taskGraph", "任务图", "TaskGraphPanel"),
+        action: openTaskGraph,
+      },
+      {
+        id: "toast-history",
+        label: t("cmd.palette.toast_history"),
+        shortcut: "Ctrl+Shift+H",
+        group: t("cmd.palette.group.tool"),
+        action: openToastHistory,
       },
       {
         id: "open-settings",
         label: t("cmd.palette.open_settings"),
         shortcut: "Ctrl+,",
         group: t("cmd.palette.group.tool"),
-        action: () => handleOpenToolTab("__tool__settings", "设置", "Settings"),
+        action: openSettings,
       },
     ],
-    [t, handleToggleRightPanel, handleToggleFocusMode, handleOpenToolTab]
+    [
+      t,
+      handleToggleFocusMode,
+      handleToggleRightPanel,
+      openGitPanel,
+      toggleDiffViewer,
+      openSessionHistory,
+      openPluginManager,
+      openMemoryPanel,
+      openAgentView,
+      openTaskGraph,
+      openToastHistory,
+      openSettings,
+    ]
   );
 
   // 关闭非 chat 面板时：回退到 AI 面板（chat），保持右侧可见
@@ -813,33 +893,21 @@ export default function Layout() {
           if (focusMode) { setFocusMode(false); try { localStorage.setItem("sinocode:focusMode", "false"); } catch { /* ignore */ } }
           if (!dashboardVisible) handleToggleRightPanel("chat");
         }}
-        onToggleSessionHistory={() => {
-          if (focusMode) { setFocusMode(false); try { localStorage.setItem("sinocode:focusMode", "false"); } catch { /* ignore */ } }
-          if (!dashboardVisible) handleOpenToolTab("__tool__sessionHistory", "会话历史", "SessionHistory");
-        }}
         // 工具面板统一在 Editor Tab 中打开（排在文件 Tab 最前面）
-        onTogglePluginManager={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("sinocode:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__pluginManager", "插件管理", "PluginManager"); }}
-        onToggleMemoryPanel={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("sinocode:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__memoryPanel", "记忆面板", "MemoryPanel"); }}
-        onToggleGitPanel={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("sinocode:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__gitPanel", "Git", "GitPanel"); }}
-        onToggleAgentView={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("sinocode:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__agentView", "子智能体", "AgentViewPanel"); }}
-        onToggleTaskGraph={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("sinocode:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__taskGraph", "任务图", "TaskGraphPanel"); }}
-        onToggleDiffViewer={() => {
-          if (focusMode) { setFocusMode(false); try { localStorage.setItem("sinocode:focusMode", "false"); } catch { /* ignore */ } }
-          if (!dashboardVisible) setDiffViewerVisible(!diffViewerVisible);
-        }}
+        onOpenSessionHistory={openSessionHistory}
+        onOpenPluginManager={openPluginManager}
+        onOpenMemoryPanel={openMemoryPanel}
+        onOpenGitPanel={openGitPanel}
+        onOpenAgentView={openAgentView}
+        onOpenTaskGraph={openTaskGraph}
+        onOpenToastHistory={openToastHistory}
+        onToggleDiffViewer={toggleDiffViewer}
         onToggleDashboard={() => setDashboardVisible(!dashboardVisible)}
         onToggleFocusMode={handleToggleFocusMode}
-        onOpenSettings={() => handleOpenToolTab("__tool__settings", "设置", "Settings")}
+        onOpenSettings={openSettings}
         fileTreeCollapsed={fileTreeCollapsed || focusMode}
         chatPanelCollapsed={rightPanelCollapsed}
-        sessionHistoryActive={activeToolTab === "__tool__sessionHistory"}
-        pluginManagerActive={activeToolTab === "__tool__pluginManager"}
-        memoryPanelActive={activeToolTab === "__tool__memoryPanel"}
-        gitPanelActive={activeToolTab === "__tool__gitPanel"}
-        agentViewActive={activeToolTab === "__tool__agentView"}
-        taskGraphActive={activeToolTab === "__tool__taskGraph"}
         diffViewerActive={diffViewerVisible}
-        dashboardVisible={dashboardVisible}
         focusMode={focusMode}
         projectRoot={config?.project_root || ""}
       />

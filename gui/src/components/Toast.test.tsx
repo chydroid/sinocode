@@ -1,14 +1,27 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { render, screen, act } from "@testing-library/react";
-import { ToastContainer, toast, toastApi, TOAST_DURATION } from "./Toast";
+import { render, screen, act, fireEvent } from "@testing-library/react";
+import {
+  ToastContainer,
+  toast,
+  toastApi,
+  toastWithAction,
+  TOAST_DURATION,
+  clearToastHistory,
+  getToastHistory,
+  setToastTaskProgress,
+} from "./Toast";
 
 describe("Toast", () => {
   beforeEach(() => {
     vi.useFakeTimers();
+    clearToastHistory();
+    setToastTaskProgress(null);
   });
 
   afterEach(() => {
     vi.useRealTimers();
+    clearToastHistory();
+    setToastTaskProgress(null);
   });
 
   it("toast() 调用后渲染对应消息", () => {
@@ -152,5 +165,140 @@ describe("Toast", () => {
     });
     expect(screen.queryByText("已保存")).not.toBeInTheDocument();
     expect(screen.getByText("出错了")).toBeInTheDocument();
+  });
+
+  // ── 提示记录（帮助 → 提示记录）──
+
+  it("所有 toast 都会写入历史，最新一条在最前", () => {
+    act(() => {
+      toast("info", "第一条提示");
+      toast("error", "第二条提示");
+    });
+
+    const history = getToastHistory();
+    expect(history).toHaveLength(2);
+    expect(history[0].message).toBe("第二条提示");
+    expect(history[0].type).toBe("error");
+    expect(typeof history[0].createdAt).toBe("number");
+    expect(history[1].message).toBe("第一条提示");
+  });
+
+  it("带操作按钮的 toast 也会记录，并保留按钮文案", () => {
+    act(() => {
+      toastWithAction("warning", "需要处理", {
+        label: "去设置",
+        onClick: () => {},
+      });
+    });
+
+    const [record] = getToastHistory();
+    expect(record.message).toBe("需要处理");
+    expect(record.action?.label).toBe("去设置");
+  });
+
+  it("toast 消失后历史仍然保留", () => {
+    render(<ToastContainer />);
+    act(() => {
+      toast("success", "稍后消失", 1000);
+    });
+    act(() => {
+      vi.advanceTimersByTime(1100);
+    });
+    expect(screen.queryByText("稍后消失")).not.toBeInTheDocument();
+    expect(getToastHistory().some((r) => r.message === "稍后消失")).toBe(true);
+  });
+
+  it("清空提示记录后历史为空", () => {
+    act(() => {
+      toast("info", "待清空");
+    });
+    expect(getToastHistory()).toHaveLength(1);
+    act(() => {
+      clearToastHistory();
+    });
+    expect(getToastHistory()).toHaveLength(0);
+  });
+
+  // ── 任务进度（右上角提示区）──
+
+  it("右上角展示任务进度与当前已完成条目", () => {
+    render(<ToastContainer />);
+    act(() => {
+      setToastTaskProgress({
+        steps: ["读取文件", "修改代码", "运行测试"],
+        current: 2,
+        running: true,
+      });
+    });
+
+    const card = screen.getByTestId("toast-task-progress");
+    expect(card).toHaveTextContent("2/3 步已完成");
+    expect(card).toHaveTextContent("执行中");
+    expect(card).toHaveTextContent("读取文件");
+    expect(card).toHaveTextContent("修改代码");
+    // 未完成条目不在提示区展开
+    expect(card).not.toHaveTextContent("运行测试");
+  });
+
+  it("任务结束后显示已结束，进度更新为最新完成数", () => {
+    render(<ToastContainer />);
+    act(() => {
+      setToastTaskProgress({
+        steps: ["步骤一", "步骤二"],
+        current: 1,
+        running: true,
+      });
+    });
+    act(() => {
+      setToastTaskProgress({
+        steps: ["步骤一", "步骤二"],
+        current: 2,
+        running: false,
+      });
+    });
+
+    const card = screen.getByTestId("toast-task-progress");
+    expect(card).toHaveTextContent("2/2 步已完成");
+    expect(card).toHaveTextContent("已结束");
+    expect(card).toHaveTextContent("步骤二");
+  });
+
+  it("可手动隐藏任务进度，进度再次更新时重新出现", () => {
+    render(<ToastContainer />);
+    act(() => {
+      setToastTaskProgress({
+        steps: ["步骤一", "步骤二"],
+        current: 1,
+        running: true,
+      });
+    });
+    fireEvent.click(screen.getByLabelText("隐藏任务进度"));
+    expect(screen.queryByTestId("toast-task-progress")).not.toBeInTheDocument();
+
+    act(() => {
+      setToastTaskProgress({
+        steps: ["步骤一", "步骤二"],
+        current: 2,
+        running: true,
+      });
+    });
+    expect(screen.getByTestId("toast-task-progress")).toHaveTextContent("2/2 步已完成");
+  });
+
+  it("任务步骤清空后不再展示进度卡片", () => {
+    render(<ToastContainer />);
+    act(() => {
+      setToastTaskProgress({
+        steps: ["步骤一"],
+        current: 0,
+        running: true,
+      });
+    });
+    expect(screen.getByTestId("toast-task-progress")).toHaveTextContent("暂无已完成条目");
+
+    act(() => {
+      setToastTaskProgress({ steps: [], current: 0, running: false });
+    });
+    expect(screen.queryByTestId("toast-task-progress")).not.toBeInTheDocument();
   });
 });

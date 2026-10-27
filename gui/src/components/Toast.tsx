@@ -9,6 +9,8 @@ import {
   FiSettings,
   FiGitBranch,
   FiRefreshCw,
+  FiList,
+  FiCheck,
 } from 'react-icons/fi';
 
 export type ToastType = 'success' | 'error' | 'warning' | 'info';
@@ -69,7 +71,133 @@ const CATEGORY_ICONS: Partial<Record<ToastCategory, React.ReactNode>> = {
   checkpoint: <FiRefreshCw className="w-4 h-4 flex-shrink-0" />,
 };
 
-let addToastFn: ((toast: Omit<ToastItem, 'id'>) => void) | null = null;
+/// 历史记录条目：在 ToastItem 基础上加上触发时间
+export interface ToastRecord extends ToastItem {
+  /** 触发时间（Unix 毫秒） */
+  createdAt: number;
+}
+
+/// 任务进度快照：由 useAgent 发布，ToastContainer 订阅后在右上角常驻展示
+export interface TaskProgressSnapshot {
+  steps: string[];
+  current: number;
+  running: boolean;
+}
+
+let addToastFn: ((toast: ToastItem) => void) | null = null;
+
+// ── 提示历史（模块级 store）──
+//
+// 「帮助 → 提示记录」需要看到**已经消失**的提示，因此历史不能存在
+// ToastContainer 的局部 state 里（组件卸载/提示超时都会丢）。
+// 这里用模块级数组 + useSyncExternalStore 订阅：任何 toast 调用都会
+// 立即写入历史并通知面板刷新，与提示本身的存活时长完全解耦。
+const MAX_TOAST_HISTORY = 300;
+let toastHistory: ToastRecord[] = [];
+const toastHistoryListeners = new Set<() => void>();
+
+function emitToastHistory() {
+  toastHistoryListeners.forEach((listener) => listener());
+}
+
+/// 清空提示历史（面板上的「清空」按钮与测试使用）
+export function clearToastHistory() {
+  if (toastHistory.length === 0) return;
+  toastHistory = [];
+  emitToastHistory();
+}
+
+/// 订阅提示历史变化（供 useSyncExternalStore 使用）
+export function subscribeToastHistory(listener: () => void): () => void {
+  toastHistoryListeners.add(listener);
+  return () => {
+    toastHistoryListeners.delete(listener);
+  };
+}
+
+/// 获取当前提示历史（最新一条在最前）
+export function getToastHistory(): ToastRecord[] {
+  return toastHistory;
+}
+
+/// React hook：订阅提示历史
+export function useToastHistory(): ToastRecord[] {
+  return React.useSyncExternalStore(
+    subscribeToastHistory,
+    getToastHistory,
+    getToastHistory,
+  );
+}
+
+/// 统一的 toast 出口：写入历史 + 推送到 ToastContainer
+function emitToast(data: Omit<ToastItem, 'id'> & { id?: string }) {
+  const id =
+    data.id ?? `${Date.now().toString()}-${Math.random().toString(36).slice(2)}`;
+  const item: ToastItem = { ...data, id };
+  // 最新一条放最前，超出上限时丢弃最旧的，避免长时间运行后无限增长
+  toastHistory = [
+    { ...item, createdAt: Date.now() },
+    ...toastHistory,
+  ].slice(0, MAX_TOAST_HISTORY);
+  emitToastHistory();
+  addToastFn?.(item);
+}
+
+// ── 任务进度（模块级 store）──
+//
+// App 与 Layout 是兄弟节点，ToastContainer 挂在 App 上、taskSteps 状态在
+// Layout 的 useAgent 里。为了不把 agent 状态层层透传，这里同样用模块级
+// store：useAgent 在 taskSteps 变化时发布，ToastContainer 订阅即可。
+let taskProgress: TaskProgressSnapshot | null = null;
+const taskProgressListeners = new Set<() => void>();
+
+function sameProgress(
+  a: TaskProgressSnapshot | null,
+  b: TaskProgressSnapshot | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.current !== b.current || a.running !== b.running) return false;
+  if (a.steps.length !== b.steps.length) return false;
+  return a.steps.every((step, i) => step === b.steps[i]);
+}
+
+/// 发布当前任务进度（steps 为空时清空展示）
+export function setToastTaskProgress(
+  next: TaskProgressSnapshot | null,
+): void {
+  const normalized =
+    next && next.steps.length > 0
+      ? {
+          steps: [...next.steps],
+          current: next.current,
+          running: next.running,
+        }
+      : null;
+  if (sameProgress(taskProgress, normalized)) return;
+  taskProgress = normalized;
+  taskProgressListeners.forEach((listener) => listener());
+}
+
+/// 读取当前任务进度（测试使用）
+export function getToastTaskProgress(): TaskProgressSnapshot | null {
+  return taskProgress;
+}
+
+function subscribeTaskProgress(listener: () => void): () => void {
+  taskProgressListeners.add(listener);
+  return () => {
+    taskProgressListeners.delete(listener);
+  };
+}
+
+function useToastTaskProgress(): TaskProgressSnapshot | null {
+  return React.useSyncExternalStore(
+    subscribeTaskProgress,
+    getToastTaskProgress,
+    getToastTaskProgress,
+  );
+}
 
 // ── 停留时长（v1.0.429）──
 //
@@ -109,9 +237,7 @@ export function toast(
   duration = TOAST_DURATION.brief,
   category: ToastCategory = 'default',
 ) {
-  if (addToastFn) {
-    addToastFn({ type, message, duration, category });
-  }
+  emitToast({ type, message, duration, category });
 }
 
 /// 带操作按钮的 toast：用于引导用户前往某处修复问题
@@ -122,9 +248,7 @@ export function toastWithAction(
   duration = TOAST_DURATION.action,
   category: ToastCategory = 'default',
 ) {
-  if (addToastFn) {
-    addToastFn({ type, message, duration, action, category });
-  }
+  emitToast({ type, message, duration, action, category });
 }
 
 // ── 便捷语义化 API ──
@@ -163,18 +287,76 @@ export const toastApi = {
 // R4.3f: Toast 堆叠上限，防止错误风暴时 Toast 遮挡全屏
 const MAX_TOASTS = 5;
 
+/// 右上角常驻的任务进度卡片
+///
+/// 需求：把 todo_list（后端由 todo_write 同步为 task_steps）的完成情况
+/// 纳入提示区域。这里只展示**已完成的条目**，未完成项仍由 ChatPanel 的
+/// 任务进度条展开查看，避免右上角被整份清单撑满。
+const TaskProgressCard: React.FC<{
+  progress: TaskProgressSnapshot;
+  onDismiss: () => void;
+}> = ({ progress, onDismiss }) => {
+  const total = progress.steps.length;
+  const done = Math.max(0, Math.min(progress.current, total));
+  const completed = progress.steps.slice(0, done);
+
+  return (
+    <div
+      className="pointer-events-auto w-full max-w-md px-3 py-2 rounded-lg shadow-lg text-sm bg-[#1f2937] text-white border-l-4 border-accent animate-slide-in"
+      role="status"
+      aria-label="任务进度"
+      data-testid="toast-task-progress"
+    >
+      <div className="flex items-center gap-2">
+        <FiList className="w-4 h-4 flex-shrink-0 text-accent" />
+        <span className="font-medium">任务进度</span>
+        <span className="text-xs opacity-80 tabular-nums">
+          {done}/{total} 步已完成
+        </span>
+        <span className="ml-auto text-2xs opacity-70">
+          {progress.running ? "执行中" : "已结束"}
+        </span>
+        <button
+          onClick={onDismiss}
+          className="opacity-70 hover:opacity-100 transition-opacity flex-shrink-0"
+          aria-label="隐藏任务进度"
+        >
+          <FiX className="w-3.5 h-3.5" />
+        </button>
+      </div>
+      <div className="mt-1.5 max-h-[30vh] overflow-y-auto space-y-0.5">
+        {completed.length === 0 ? (
+          <div className="text-xs opacity-70">暂无已完成条目</div>
+        ) : (
+          completed.map((step, i) => (
+            <div
+              key={`${i}-${step}`}
+              className="flex items-start gap-1.5 text-xs leading-snug opacity-90"
+            >
+              <FiCheck className="w-3 h-3 mt-0.5 flex-shrink-0 text-green-400" strokeWidth={3} />
+              <span className="break-words">{step}</span>
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+};
+
 export const ToastContainer: React.FC = () => {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const timerIdsRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const progress = useToastTaskProgress();
+  // 用户手动隐藏后，只有任务进度本身发生变化才重新出现
+  const [dismissedProgressKey, setDismissedProgressKey] = useState<string | null>(null);
 
   const removeToast = (id: string) => {
     setToasts(prev => prev.filter(t => t.id !== id));
   };
 
   useEffect(() => {
-    addToastFn = (toastData) => {
-      const id = Date.now().toString() + Math.random().toString(36).slice(2);
-      const newToast: ToastItem = { ...toastData, id };
+    addToastFn = (newToast) => {
+      const { id } = newToast;
       // R4.3f: 限制堆叠数量，超过上限时丢弃最旧的
       setToasts(prev => {
         const next = [...prev, newToast];
@@ -187,7 +369,7 @@ export const ToastContainer: React.FC = () => {
       const timerId = setTimeout(() => {
         setToasts(prev => prev.filter(t => t.id !== id));
         timerIdsRef.current.delete(timerId);
-      }, toastData.duration || TOAST_DURATION.brief);
+      }, newToast.duration || TOAST_DURATION.brief);
       timerIdsRef.current.add(timerId);
     };
 
@@ -198,6 +380,12 @@ export const ToastContainer: React.FC = () => {
     };
   }, []);
 
+  const progressKey = progress
+    ? `${progress.current}|${progress.steps.join('\u0001')}`
+    : '';
+  const showProgress = progress !== null && dismissedProgressKey !== progressKey;
+
+  // 空容器也会渲染（aria-live 需要常驻）；无内容时不占位
   return (
     // R4.3f: 添加 aria-live 让屏幕阅读器能感知 Toast 内容变化
     <div
@@ -206,6 +394,12 @@ export const ToastContainer: React.FC = () => {
       aria-live="polite"
       aria-atomic="false"
     >
+      {showProgress && progress && (
+        <TaskProgressCard
+          progress={progress}
+          onDismiss={() => setDismissedProgressKey(progressKey)}
+        />
+      )}
       {toasts.map(t => {
         const icon =
           (t.category && CATEGORY_ICONS[t.category]) || TOAST_ICONS[t.type];

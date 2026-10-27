@@ -17,6 +17,8 @@ import {
   FiInfo,
   FiGithub,
   FiList,
+  FiTool,
+  FiBell,
 } from "react-icons/fi";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { subscribeUpdate, getDownloadState } from "../services/update";
@@ -27,26 +29,20 @@ import WindowControls from "./WindowControls";
 interface TitleBarProps {
   onToggleFileTree: () => void;
   onToggleChatPanel: () => void;
-  onToggleSessionHistory: () => void;
-  onTogglePluginManager: () => void;
+  onOpenSessionHistory: () => void;
+  onOpenPluginManager: () => void;
+  onOpenMemoryPanel: () => void;
+  onOpenGitPanel: () => void;
+  onOpenAgentView: () => void;
+  onOpenTaskGraph: () => void;
+  onOpenToastHistory: () => void;
   onToggleDiffViewer: () => void;
   onToggleDashboard: () => void;
   onOpenSettings: () => void;
-  onToggleMemoryPanel: () => void;
-  onToggleGitPanel: () => void;
-  onToggleAgentView: () => void;
-  onToggleTaskGraph: () => void;
   onToggleFocusMode: () => void;
   fileTreeCollapsed: boolean;
   chatPanelCollapsed: boolean;
-  sessionHistoryActive: boolean;
-  pluginManagerActive: boolean;
   diffViewerActive: boolean;
-  dashboardVisible: boolean;
-  memoryPanelActive: boolean;
-  gitPanelActive: boolean;
-  agentViewActive: boolean;
-  taskGraphActive: boolean;
   focusMode: boolean;
   projectRoot: string;
 }
@@ -54,32 +50,29 @@ interface TitleBarProps {
 export default function TitleBar({
   onToggleFileTree,
   onToggleChatPanel,
-  onToggleSessionHistory,
-  onTogglePluginManager,
+  onOpenSessionHistory,
+  onOpenPluginManager,
+  onOpenMemoryPanel,
+  onOpenGitPanel,
+  onOpenAgentView,
+  onOpenTaskGraph,
+  onOpenToastHistory,
   onToggleDiffViewer,
   onToggleDashboard,
   onOpenSettings,
-  onToggleMemoryPanel,
-  onToggleGitPanel,
-  onToggleAgentView,
-  onToggleTaskGraph,
   onToggleFocusMode,
   fileTreeCollapsed,
   chatPanelCollapsed,
-  sessionHistoryActive,
-  pluginManagerActive,
   diffViewerActive,
-  dashboardVisible,
-  memoryPanelActive,
-  gitPanelActive,
-  agentViewActive,
-  taskGraphActive,
   focusMode,
 }: TitleBarProps) {
   const [appVersion, setAppVersion] = useState("");
   const [showHelpMenu, setShowHelpMenu] = useState(false);
+  // 「工具」菜单与「帮助」菜单并列；两个下拉互斥打开
+  const [showToolsMenu, setShowToolsMenu] = useState(false);
   const [showAbout, setShowAbout] = useState(false);
   const helpMenuRef = useRef<HTMLDivElement>(null);
+  const toolsMenuRef = useRef<HTMLDivElement>(null);
   const aboutRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -107,6 +100,9 @@ export default function TitleBar({
       if (helpMenuRef.current && !helpMenuRef.current.contains(e.target as Node)) {
         setShowHelpMenu(false);
       }
+      if (toolsMenuRef.current && !toolsMenuRef.current.contains(e.target as Node)) {
+        setShowToolsMenu(false);
+      }
       if (aboutRef.current && !aboutRef.current.contains(e.target as Node)) {
         setShowAbout(false);
       }
@@ -118,6 +114,7 @@ export default function TitleBar({
   // 关闭菜单
   const closeMenus = useCallback(() => {
     setShowHelpMenu(false);
+    setShowToolsMenu(false);
   }, []);
 
   // ---- 帮助菜单功能 ----
@@ -153,9 +150,51 @@ export default function TitleBar({
     onToggleDashboard();
   }, [closeMenus, onToggleDashboard]);
 
-  const handleOpenSettings = () => {
+  // 工具菜单：先收起菜单再打开对应工具 Tab，避免下拉层残留在界面上
+  const handleOpenSessionHistory = useCallback(() => {
+    closeMenus();
+    onOpenSessionHistory();
+  }, [closeMenus, onOpenSessionHistory]);
+
+  const handleOpenPluginManager = useCallback(() => {
+    closeMenus();
+    onOpenPluginManager();
+  }, [closeMenus, onOpenPluginManager]);
+
+  const handleOpenMemoryPanel = useCallback(() => {
+    closeMenus();
+    onOpenMemoryPanel();
+  }, [closeMenus, onOpenMemoryPanel]);
+
+  const handleOpenGitPanel = useCallback(() => {
+    closeMenus();
+    onOpenGitPanel();
+  }, [closeMenus, onOpenGitPanel]);
+
+  const handleOpenAgentView = useCallback(() => {
+    closeMenus();
+    onOpenAgentView();
+  }, [closeMenus, onOpenAgentView]);
+
+  const handleOpenTaskGraph = useCallback(() => {
+    closeMenus();
+    onOpenTaskGraph();
+  }, [closeMenus, onOpenTaskGraph]);
+
+  const handleToggleDiffViewer = useCallback(() => {
+    closeMenus();
+    onToggleDiffViewer();
+  }, [closeMenus, onToggleDiffViewer]);
+
+  const handleOpenToastHistory = useCallback(() => {
+    closeMenus();
+    onOpenToastHistory();
+  }, [closeMenus, onOpenToastHistory]);
+
+  const handleOpenSettings = useCallback(() => {
+    closeMenus();
     onOpenSettings();
-  };
+  }, [closeMenus, onOpenSettings]);
 
   const handleDoubleClick = useCallback(() => {
     getCurrentWindow().toggleMaximize();
@@ -273,109 +312,101 @@ export default function TitleBar({
           </button>
           <div className="w-px h-4 bg-divider mx-0.5" />
           <button
-            onClick={onToggleSessionHistory}
-            className={`p-1.5 rounded transition-colors ${
-              sessionHistoryActive
-                ? "bg-surface-active text-text"
-                : "text-text-secondary hover:bg-surface-hover hover:text-text"
-            }`}
-            data-tooltip="会话历史"
-            aria-label="会话历史"
-            aria-pressed={sessionHistoryActive}
-          >
-            <FiClock className="w-4 h-4" />
-          </button>
-          <button
-            onClick={onTogglePluginManager}
-            className={`p-1.5 rounded transition-colors ${
-              pluginManagerActive
-                ? "bg-surface-active text-text"
-                : "text-text-secondary hover:bg-surface-hover hover:text-text"
-            }`}
-            data-tooltip="插件管理"
-            aria-label="插件管理"
-            aria-pressed={pluginManagerActive}
-          >
-            <FiPackage className="w-4 h-4" />
-          </button>
-          <button
-            onClick={onToggleMemoryPanel}
-            className={`p-1.5 rounded transition-colors ${
-              memoryPanelActive
-                ? "bg-surface-active text-text"
-                : "text-text-secondary hover:bg-surface-hover hover:text-text"
-            }`}
-            data-tooltip="持久化记忆"
-            aria-label="持久化记忆"
-            aria-pressed={memoryPanelActive}
-          >
-            <FiDatabase className="w-4 h-4" />
-          </button>
-          <button
-            onClick={onToggleGitPanel}
-            className={`p-1.5 rounded transition-colors ${
-              gitPanelActive
-                ? "bg-surface-active text-text"
-                : "text-text-secondary hover:bg-surface-hover hover:text-text"
-            }`}
-            data-tooltip="Git 面板"
-            aria-label="Git 面板"
-            aria-pressed={gitPanelActive}
-          >
-            <FiGitBranch className="w-4 h-4" />
-          </button>
-          <button
-            onClick={onToggleAgentView}
-            className={`p-1.5 rounded transition-colors ${
-              agentViewActive
-                ? "bg-surface-active text-text"
-                : "text-text-secondary hover:bg-surface-hover hover:text-text"
-            }`}
-            data-tooltip="子智能体视图"
-            aria-label="切换子智能体视图"
-            aria-pressed={agentViewActive}
-          >
-            <FiCpu className="w-4 h-4" />
-          </button>
-          <button
-            onClick={onToggleTaskGraph}
-            className={`p-1.5 rounded transition-colors ${
-              taskGraphActive
-                ? "bg-surface-active text-text"
-                : "text-text-secondary hover:bg-surface-hover hover:text-text"
-            }`}
-            data-tooltip="任务图"
-            aria-label="切换任务图面板"
-            aria-pressed={taskGraphActive}
-          >
-            <FiList className="w-4 h-4" />
-          </button>
-          <button
-            onClick={onToggleDiffViewer}
-            className={`p-1.5 rounded transition-colors ${
-              diffViewerActive
-                ? "bg-surface-active text-text"
-                : "text-text-secondary hover:bg-surface-hover hover:text-text"
-            }`}
-            data-tooltip="检查点 & Diff 查看器"
-            aria-label="检查点与 Diff 查看器"
-            aria-pressed={diffViewerActive}
-          >
-            <FiGitCommit className="w-4 h-4" />
-          </button>
-          <div className="w-px h-4 bg-divider mx-0.5" />
-          <button
             onClick={handleOpenSettings}
             className="p-1.5 rounded text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
-            data-tooltip="设置"
+            data-tooltip="设置 (Ctrl+,)"
             aria-label="设置"
           >
             <FiSettings className="w-4 h-4" />
           </button>
         </div>
 
-        {/* 右侧：帮助菜单 + 窗口控件 */}
+        {/* 右侧：工具菜单 + 帮助菜单 + 窗口控件 */}
         <div className="flex items-center shrink-0 ml-auto">
+          {/* 工具菜单：不常用工具统一收在这里，工具栏只保留高频开关 */}
+          <div className="relative" ref={toolsMenuRef}>
+            <button
+              className="flex items-center gap-1 px-3 h-9 text-xs text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
+              onClick={() => {
+                setShowToolsMenu((v) => !v);
+                setShowHelpMenu(false);
+              }}
+              aria-label="工具菜单"
+              aria-haspopup="menu"
+              aria-expanded={showToolsMenu}
+              data-no-drag="true"
+            >
+              <FiTool className="w-3.5 h-3.5" />
+              工具
+              <FiChevronDown className="w-3 h-3" />
+            </button>
+            {showToolsMenu && (
+              <div
+                className="absolute top-full right-0 mt-0 bg-surface-secondary border border-border rounded-lg shadow-lg py-1 z-50 min-w-[250px]"
+                role="menu"
+                aria-label="工具"
+              >
+                <MenuItem
+                  icon={<FiGrid className="w-3.5 h-3.5" />}
+                  label="仪表盘"
+                  shortcut="Ctrl+Shift+D"
+                  onClick={handleToggleDashboard}
+                />
+                <div className="h-px bg-border my-1 mx-2" />
+                <MenuItem
+                  icon={<FiClock className="w-3.5 h-3.5" />}
+                  label="会话历史"
+                  shortcut="Ctrl+Shift+E"
+                  onClick={handleOpenSessionHistory}
+                />
+                <MenuItem
+                  icon={<FiPackage className="w-3.5 h-3.5" />}
+                  label="插件管理"
+                  shortcut="Ctrl+Shift+X"
+                  onClick={handleOpenPluginManager}
+                />
+                <MenuItem
+                  icon={<FiDatabase className="w-3.5 h-3.5" />}
+                  label="持久化记忆"
+                  shortcut="Ctrl+Shift+Y"
+                  onClick={handleOpenMemoryPanel}
+                />
+                <MenuItem
+                  icon={<FiGitBranch className="w-3.5 h-3.5" />}
+                  label="Git 面板"
+                  shortcut="Ctrl+Shift+G"
+                  onClick={handleOpenGitPanel}
+                />
+                <MenuItem
+                  icon={<FiCpu className="w-3.5 h-3.5" />}
+                  label="子智能体视图"
+                  shortcut="Ctrl+Shift+A"
+                  onClick={handleOpenAgentView}
+                />
+                <MenuItem
+                  icon={<FiList className="w-3.5 h-3.5" />}
+                  label="任务图"
+                  shortcut="Ctrl+Shift+T"
+                  onClick={handleOpenTaskGraph}
+                />
+                <div className="h-px bg-border my-1 mx-2" />
+                <MenuItem
+                  icon={<FiGitCommit className="w-3.5 h-3.5" />}
+                  label={diffViewerActive ? "关闭检查点 & Diff 查看器" : "检查点 & Diff 查看器"}
+                  shortcut="Ctrl+Shift+K"
+                  onClick={handleToggleDiffViewer}
+                />
+                <div className="h-px bg-border my-1 mx-2" />
+                <MenuItem
+                  icon={<FiSettings className="w-3.5 h-3.5" />}
+                  label="设置"
+                  shortcut="Ctrl+,"
+                  onClick={handleOpenSettings}
+                />
+              </div>
+            )}
+          </div>
+
           {/* 帮助菜单 */}
           <div className="relative" ref={helpMenuRef}>
             <div
@@ -385,8 +416,13 @@ export default function TitleBar({
             >
               <button
                 className="relative flex items-center gap-1 px-3 h-9 text-xs text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
-                onClick={() => { setShowHelpMenu(!showHelpMenu); }}
+                onClick={() => {
+                  setShowHelpMenu((v) => !v);
+                  setShowToolsMenu(false);
+                }}
                 aria-label="帮助菜单"
+                aria-haspopup="menu"
+                aria-expanded={showHelpMenu}
                 data-no-drag="true"
               >
                 帮助
@@ -408,8 +444,12 @@ export default function TitleBar({
               )}
             </div>
             {showHelpMenu && (
-              <div className="absolute top-full right-0 mt-0 bg-surface-secondary border border-border rounded-lg shadow-lg py-1 z-50 min-w-[200px]">
-                <MenuItem icon={<FiGrid className="w-3.5 h-3.5" />} label={dashboardVisible ? "返回编辑器" : "打开仪表盘"} onClick={handleToggleDashboard} />
+              <div
+                className="absolute top-full right-0 mt-0 bg-surface-secondary border border-border rounded-lg shadow-lg py-1 z-50 min-w-[210px]"
+                role="menu"
+                aria-label="帮助"
+              >
+                <MenuItem icon={<FiBell className="w-3.5 h-3.5" />} label="提示记录" shortcut="Ctrl+Shift+H" onClick={handleOpenToastHistory} />
                 <div className="h-px bg-border my-1 mx-2" />
                 <MenuItem icon={<FiFileText className="w-3.5 h-3.5" />} label="显示更新日志" onClick={handleShowChangelog} />
                 <MenuItem icon={<FiPackage className="w-3.5 h-3.5" />} label="检查更新..." onClick={handleCheckUpdate} />

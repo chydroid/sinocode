@@ -26,6 +26,7 @@ import MemoryPanel from "./MemoryPanel";
 import GitPanel from "./GitPanel";
 import AgentViewPanel from "./AgentViewPanel";
 import TaskGraphPanel from "./TaskGraphPanel";
+import ToastHistory from "./ToastHistory";
 const ToolBrowser = lazy(() => import("./ToolBrowser"));
 const Settings = lazy(() => import("./Settings"));
 const SessionHistory = lazy(() => import("./SessionHistory"));
@@ -1958,6 +1959,9 @@ export default function EditorPanel() {
                       requestCloseTabs([currentTab.path]);
                     }}
                   />
+                )}
+                {currentTab.toolComponent === "ToastHistory" && (
+                  <ToastHistory onClose={() => requestCloseTabs([currentTab.path])} />
                 )}
               </div>
             </Suspense>
