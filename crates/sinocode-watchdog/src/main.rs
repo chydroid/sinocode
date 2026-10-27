@@ -145,8 +145,10 @@ fn exit_code_label(code: u32) -> &'static str {
         0xC000_0139 => "entrypoint_not_found",
         0xC000_013A => "control_c_exit",
         0xC000_0142 => "dll_init_failed",
+        0xC000_0374 => "heap_corruption",
         0xC000_0409 => "stack_buffer_overrun",
         0xC000_041D => "fatal_user_callback_exception",
+        0xC000_0602 => "fail_fast_exception",
         // PowerShell Stop-Process / 部分安装器的 TerminateProcess(-1) 签名
         0xFFFF_FFFF => "terminated",
         _ => "unknown",

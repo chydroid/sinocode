@@ -11,14 +11,14 @@
 //   - 两者互补：watch::channel 用于获取新配置值，回调用于触发副作用
 // =============================================================================
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use tracing::debug;
 
 /// 配置重载回调类型
 ///
 /// 回调在配置重载后被调用，无参数（回调内部通过 watch::Receiver
 /// 或全局配置获取新值）。
-type ConfigReloadCallback = Box<dyn Fn() + Send + Sync>;
+type ConfigReloadCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// 进程级全局回调列表
 static LISTENERS: OnceLock<Mutex<Vec<ConfigReloadCallback>>> = OnceLock::new();
@@ -51,7 +51,7 @@ where
     F: Fn() + Send + Sync + 'static,
 {
     let mut listeners = listeners().lock().unwrap_or_else(|e| e.into_inner());
-    listeners.push(Box::new(callback));
+    listeners.push(Arc::new(callback));
     debug!(
         "ConfigReloadListener 已注册（当前共 {} 个）",
         listeners.len()
@@ -69,43 +69,22 @@ where
 ///
 /// # 实现说明（BUG-001 修复）
 /// 必须在释放锁之后再调用回调，避免回调内部间接触发 `on_config_reloaded`
-/// 造成可重入死锁（std::sync::Mutex 不可重入）。这里采用"克隆索引"策略：
-/// 持锁期间仅记录当前回调数量，释放锁后按索引逐个调用。这样即使回调
-/// 内部注册新监听器或触发重入，也不会阻塞其他线程的 `on_config_reloaded`。
+/// 造成可重入死锁（std::sync::Mutex 不可重入）。
+///
+/// 这里持锁只做 Arc 快照，释放锁后遍历快照调用。早期实现保存了指向
+/// `Vec<Box<dyn Fn>>` 元素的裸指针再解锁调用：一旦其他线程在此期间注册
+/// 新回调并触发 Vec 扩容，指针立即悬空（释放后使用，可破坏堆）。
 pub fn notify_config_reloaded() {
-    // 持锁阶段：仅获取当前回调数量，立即释放锁
-    // 不克隆整个 Vec<Box<dyn Fn>>（无法 Clone），而是按索引访问
-    let count = {
+    // 持锁阶段：克隆 Arc 列表后立即释放锁
+    let snapshot: Vec<ConfigReloadCallback> = {
         let listeners = listeners().lock().unwrap_or_else(|e| e.into_inner());
-        let c = listeners.len();
-        debug!("ConfigReloadListener: 通知 {} 个监听器", c);
-        c
+        debug!("ConfigReloadListener: 通知 {} 个监听器", listeners.len());
+        listeners.clone()
     };
 
-    // 无锁阶段：逐个调用回调
-    // 注意：每次调用都重新加锁获取对应索引的回调，避免持有锁期间执行回调
-    // 这样即使回调内部触发 on_config_reloaded 也不会死锁
-    for idx in 0..count {
-        // 重新加锁获取该索引的回调引用，立即释放锁后执行
-        let callback_ptr: *const ConfigReloadCallback = {
-            let listeners = listeners().lock().unwrap_or_else(|e| e.into_inner());
-            // 索引可能已越界（回调内部 clear 或新注册导致），越界则跳过
-            match listeners.get(idx) {
-                Some(cb) => cb as *const ConfigReloadCallback,
-                None => continue,
-            }
-        };
-        // 安全性：callback_ptr 指向 Box<dyn Fn> 的堆分配，Vec 不会移动已存在元素
-        // （push 只追加到末尾，不会 relocate 已有 Box 指针）
-        // 此处释放锁后通过裸指针调用，避免持锁执行回调
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // SAFETY: callback_ptr 来自持锁期间获取的有效 &Box<dyn Fn>，
-            //         Vec<Box<dyn Fn>> 的 push 操作不会移动已有元素，
-            //         且 Box 指针本身在 Vec 生命周期内稳定。
-            unsafe {
-                (&*callback_ptr)();
-            }
-        }));
+    // 无锁阶段：快照中的 Arc 保证回调对象在调用期间始终存活
+    for (idx, callback) in snapshot.iter().enumerate() {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback()));
         if result.is_err() {
             tracing::warn!("ConfigReloadListener: 第 {} 个回调触发 panic，已隔离", idx);
         }

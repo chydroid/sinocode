@@ -6,6 +6,23 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.510] — 2026-10-27
+
+排查 1.0.506 在工作中的一次静默闪退：看门狗留下 `WATCHDOG_EXIT exit_code=0xC0000374 label=unknown uptime_s=12949`，但 crash.log 无 `NATIVE_CRASH`、无 `PANIC`、无 `EXIT`，WER 也没有 Application Error 记录，现场为零。
+
+本版补齐 fail-fast 崩溃的取证链路，并修掉审计中发现的一处悬垂指针。
+
+### 修复
+
+- **堆损坏闪退拿不到现场**：`0xC0000374`（STATUS_HEAP_CORRUPTION）是 fail-fast，**不会**调用 `SetUnhandledExceptionFilter`，本机实测也不进 WER——原有 UEF 通道结构上永远抓不到它，这正是 1.0.506 那次闪退毫无记录的原因。现在额外注册向量化异常处理器（VEH），对 `0xC0000374` / `0xC0000409` / `0xC0000602` 先写 `NATIVE_FAILFAST hit` 行，再落**全内存** minidump（`failfast-*.dmp`，含完整内存、句柄、已卸载模块），保留最近 3 份；用 `AtomicBool` 保证堆已损坏时只有一个线程落盘。实测在 VEH 内调用 `MiniDumpWriteDump` 可成功写出完整快照。
+- **看门狗把堆损坏标成 `unknown`**：`exit_code_label` 补上 `0xC000_0374 → heap_corruption`、`0xC000_0602 → fail_fast_exception`。
+- **配置重载回调裸指针悬垂（潜在堆破坏）**：`notify_config_reloaded` 原先在锁内取 `Vec<Box<dyn Fn>>` 元素的裸指针、解锁后再解引用调用；期间若有新监听器注册导致 Vec 扩容，指针立即悬空，属于释放后使用。改为持锁克隆 `Arc` 快照、解锁后遍历快照调用，回调对象在调用期间保证存活。
+
+### 新增
+
+- **心跳记录进程自身内存**：`HEARTBEAT` 行增加 `priv_mb`（私有提交）与 `ws_mb`（工作集），用于识别长期运行中的堆膨胀——堆损坏往往发生在持续增长的堆上，系统级水位看不出是谁在涨。
+- 原生崩溃模块注释补充两条通道的分工与实测依据，以及 `MinidumpExceptionInformation` 必须 `packed(4)` 的原因说明。
+
 ## [1.0.509] — 2026-10-27
 
 按第二轮代码审查报告（范围 `v1.0.506..0ca24738`，68 个变更文件、12 项发现）审查上一轮未覆盖的模块：任务事件流、会话持久化、模型供应商 SSE、CLI 交互、工具执行、GUI 会话切换。

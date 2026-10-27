@@ -272,7 +272,7 @@ fn find_exit_watchdog() -> Option<PathBuf> {
 }
 
 // =============================================================================
-// 原生崩溃捕获（Windows）：顶层异常过滤器 + minidump
+// 原生崩溃捕获（Windows）：顶层异常过滤器 + 向量化异常过滤器 + minidump
 // =============================================================================
 // 为什么必须单独做：
 // - panic hook 只覆盖 Rust panic；SEH 访问违例、abort()、栈溢出等原生异常
@@ -280,27 +280,40 @@ fn find_exit_watchdog() -> Option<PathBuf> {
 // - SetErrorMode(SEM_NOGPFAULTERRORBOX)（见 lib.rs）又抑制了崩溃对话框，
 //   WER 也不一定留 Application Error 记录，事后无从取证。
 //
+// 两条捕获通道的分工（2026-10-27 用故意破坏堆的独立进程实测确认）：
+// - SetUnhandledExceptionFilter：访问违例等普通未处理异常，异常码可被 SEH 处理；
+// - AddVectoredExceptionHandler：堆损坏 0xC0000374 / 快速失败 0xC0000409 这类
+//   fail-fast 异常**不会**调用未处理异常过滤器，也不进 WER（实测无任何
+//   Application Error 记录），只有 VEH 能在进程消失前拿到异常并落 dump。
+//   实测在 VEH 内调用 MiniDumpWriteDump 可以成功写出完整内存快照。
+//
 // 实现用裸 FFI 而非 windows crate：与 lib.rs 的 SetErrorMode 同理，避免
 // windows crate 版本间 API 位置差异。dbghelp.dll 由静态导入表在进程启动时
 // 加载，过滤器中调用 MiniDumpWriteDump 不会触发运行时加载（避免 loader lock 死锁）。
 //
-// 过滤器只做两件事：同步写 NATIVE_CRASH 行 + 落 minidump，然后返回
-// EXCEPTION_CONTINUE_SEARCH 交还系统默认处理（进程仍按原语义终止）。
-// 若异常是 RaiseFailFastException（部分 abort 路径），系统会绕过本过滤器——
-// 此时 crash.log 无 NATIVE_CRASH 也无 EXIT，仍可按「静默消失」判读。
+// 过滤器只做两件事：同步写 NATIVE_CRASH / NATIVE_FAILFAST 行 + 落 minidump，
+// 然后返回 EXCEPTION_CONTINUE_SEARCH 交还系统默认处理（进程仍按原语义终止）。
 #[cfg(target_os = "windows")]
 mod native_crash {
     use super::log_dir;
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::OnceLock;
 
-    /// minidump 保留数量：只留最近几份，避免反复闪退占满磁盘
-    const KEEP_DUMPS: usize = 5;
+    /// minidump 保留数量：fail-fast 写的是全内存快照（单份可达数百 MB），只留最近 3 份
+    const KEEP_DUMPS: usize = 3;
     /// MiniDumpWithThreadInfo：附带各线程信息，体积仍可控
     const MINIDUMP_WITH_THREAD_INFO: u32 = 0x0000_1000;
+    const MINIDUMP_WITH_FULL_MEMORY: u32 = 0x0000_0002;
+    const MINIDUMP_WITH_HANDLE_DATA: u32 = 0x0000_0004;
+    const MINIDUMP_WITH_UNLOADED_MODULES: u32 = 0x0000_0020;
     const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+
+    /// 绕过 SetUnhandledExceptionFilter 的 fail-fast 异常码。
+    /// STATUS_HEAP_CORRUPTION / STATUS_STACK_BUFFER_OVERRUN / STATUS_FAIL_FAST_EXCEPTION
+    const FAILFAST_CODES: [u32; 3] = [0xC000_0374, 0xC000_0409, 0xC000_0602];
 
     /// 异常记录的前 32 字节布局（winnt.h 的 EXCEPTION_RECORD 前缀）。
     /// 只读取过滤判断需要的字段，ExceptionInformation 固定 15 项。
@@ -336,6 +349,10 @@ mod native_crash {
         fn SetUnhandledExceptionFilter(
             filter: Option<unsafe extern "system" fn(*mut ExceptionPointers) -> i32>,
         ) -> Option<unsafe extern "system" fn(*mut ExceptionPointers) -> i32>;
+        fn AddVectoredExceptionHandler(
+            first: u32,
+            handler: Option<unsafe extern "system" fn(*mut ExceptionPointers) -> i32>,
+        ) -> *mut c_void;
         fn GetCurrentThreadId() -> u32;
         fn GetCurrentProcess() -> *mut c_void;
     }
@@ -355,6 +372,8 @@ mod native_crash {
     }
 
     static DUMP_DIR: OnceLock<PathBuf> = OnceLock::new();
+    /// 已损坏的堆上其它线程也可能触发同一异常；只允许一个线程落 dump，避免递归/踩踏
+    static FAILFAST_DUMPING: AtomicBool = AtomicBool::new(false);
 
     pub(super) fn install() {
         let dir = log_dir().join("minidumps");
@@ -364,11 +383,13 @@ mod native_crash {
                 let _ = DUMP_DIR.set(dir.clone());
                 unsafe {
                     let previous = SetUnhandledExceptionFilter(Some(unhandled_filter));
+                    let veh = AddVectoredExceptionHandler(1, Some(vectored_filter));
                     super::write_line(
                         "NATIVE_HANDLER",
                         format_args!(
-                            "installed prev={} dump_dir={}",
+                            "installed prev={} veh={} dump_dir={}",
                             previous.is_some(),
+                            !veh.is_null(),
                             dir.display()
                         ),
                     );
@@ -405,7 +426,7 @@ mod native_crash {
             }
         }
 
-        let dump = write_minidump(info);
+        let dump = write_minidump(info, "crash", MINIDUMP_WITH_THREAD_INFO);
         super::write_line(
             "NATIVE_CRASH",
             format_args!(
@@ -424,13 +445,66 @@ mod native_crash {
         EXCEPTION_CONTINUE_SEARCH
     }
 
+    /// 向量化异常过滤：捕获未处理异常过滤器看不到的 fail-fast。
+    ///
+    /// 0xC0000374（堆损坏）由系统在任意一次堆操作中检测并直接 fail-fast，
+    /// 既不通知 SetUnhandledExceptionFilter 也不一定进 WER；2026-10-26 的闪退
+    /// 正是这条路径（看门狗只记到退出码，没有 dump）。这里拿到异常后落全内存
+    /// dump——堆损坏的根因往往在几百毫秒之前，完整堆快照是唯一可回溯的现场。
+    unsafe extern "system" fn vectored_filter(info: *mut ExceptionPointers) -> i32 {
+        if info.is_null() {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let record = (*info).exception_record;
+        if record.is_null() {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let code = (*record).exception_code;
+        if !FAILFAST_CODES.contains(&code) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        // 堆已损坏时别的线程可能同时踩中；只让第一个线程落 dump，其余直接放行
+        if FAILFAST_DUMPING.swap(true, Ordering::AcqRel) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+
+        let address = (*record).exception_address as usize;
+        let thread = GetCurrentThreadId();
+        // 先写一条再落 dump：完整快照可能耗时数秒，且可能因磁盘/提交空间不足失败
+        super::write_line(
+            "NATIVE_FAILFAST",
+            format_args!(
+                "hit code=0x{:08X} addr=0x{:016X} thread={}",
+                code, address, thread
+            ),
+        );
+        let dump = write_minidump(
+            info,
+            "failfast",
+            MINIDUMP_WITH_THREAD_INFO
+                | MINIDUMP_WITH_FULL_MEMORY
+                | MINIDUMP_WITH_HANDLE_DATA
+                | MINIDUMP_WITH_UNLOADED_MODULES,
+        );
+        super::write_line(
+            "NATIVE_FAILFAST",
+            format_args!(
+                "code=0x{:08X} addr=0x{:016X} thread={} dump={}",
+                code, address, thread, dump
+            ),
+        );
+
+        EXCEPTION_CONTINUE_SEARCH
+    }
+
     /// 在崩溃现场落 dump。失败时返回简短的失败标记而非路径，不 panic、不重试。
-    fn write_minidump(info: *mut ExceptionPointers) -> String {
+    fn write_minidump(info: *mut ExceptionPointers, kind: &str, dump_type: u32) -> String {
         let Some(dir) = DUMP_DIR.get() else {
             return "(no-dump-dir)".to_string();
         };
         let path = dir.join(format!(
-            "crash-{}-{}.dmp",
+            "{}-{}-{}.dmp",
+            kind,
             chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ"),
             std::process::id()
         ));
@@ -458,7 +532,7 @@ mod native_crash {
                 GetCurrentProcess(),
                 std::process::id(),
                 file.as_raw_handle(),
-                MINIDUMP_WITH_THREAD_INFO,
+                dump_type,
                 exception_param,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
@@ -470,6 +544,26 @@ mod native_crash {
             return "(dump-write-failed)".to_string();
         }
         path.display().to_string()
+    }
+
+    /// 单测入口：合成一次 fail-fast 异常，走与真实 VEH 完全相同的处理路径。
+    #[cfg(test)]
+    pub(super) fn simulate_failfast(code: u32) {
+        let mut record = ExceptionRecord {
+            exception_code: code,
+            exception_flags: 1,
+            exception_record: std::ptr::null_mut(),
+            exception_address: 0x1000usize as *mut c_void,
+            number_parameters: 0,
+            exception_information: [0usize; 15],
+        };
+        let mut info = ExceptionPointers {
+            exception_record: &mut record,
+            context_record: std::ptr::null_mut(),
+        };
+        unsafe {
+            vectored_filter(&mut info);
+        }
     }
 
     /// 启动时清理旧 dump，只保留最近 `keep` 份（按修改时间倒序）。
@@ -501,6 +595,35 @@ pub fn install_native_crash_handler() {
     native_crash::install();
 }
 
+/// Windows 进程内存计数（psapi.h 的 PROCESS_MEMORY_COUNTERS 前缀）。
+/// 用 K32GetProcessMemoryInfo（kernel32 转发）而不是链接 psapi，避免额外导入库。
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+#[repr(C)]
+struct ProcessMemoryCounters {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentProcess() -> *mut std::ffi::c_void;
+    fn K32GetProcessMemoryInfo(
+        process: *mut std::ffi::c_void,
+        counters: *mut ProcessMemoryCounters,
+        cb: u32,
+    ) -> i32;
+}
+
 fn heartbeat(uptime: Duration) {
     #[cfg(target_os = "windows")]
     {
@@ -513,14 +636,29 @@ fn heartbeat(uptime: Duration) {
         };
         if unsafe { GlobalMemoryStatusEx(&mut status) }.is_ok() {
             const MB: u64 = 1024 * 1024;
+            // 进程自身占用：私有提交（pagefile_usage）与工作集，用于识别长期运行时的
+            // 内存增长——堆损坏往往发生在持续膨胀的堆上，系统级水位看不出是谁在涨。
+            let mut proc = ProcessMemoryCounters {
+                cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+                ..Default::default()
+            };
+            let proc_ok = unsafe {
+                K32GetProcessMemoryInfo(
+                    GetCurrentProcess(),
+                    &mut proc,
+                    std::mem::size_of::<ProcessMemoryCounters>() as u32,
+                )
+            } != 0;
             write_line(
                 "HEARTBEAT",
                 format_args!(
-                    "up={}s commit_avail_mb={} commit_total_mb={} phys_avail_mb={}",
+                    "up={}s commit_avail_mb={} commit_total_mb={} phys_avail_mb={} priv_mb={} ws_mb={}",
                     uptime.as_secs(),
                     status.ullAvailPageFile / MB,
                     status.ullTotalPageFile / MB,
-                    status.ullAvailPhys / MB
+                    status.ullAvailPhys / MB,
+                    if proc_ok { proc.pagefile_usage as u64 / MB } else { 0 },
+                    if proc_ok { proc.working_set_size as u64 / MB } else { 0 },
                 ),
             );
             return;
@@ -561,6 +699,28 @@ mod tests {
             assert!(
                 content.contains("NATIVE_HANDLER installed prev="),
                 "实际内容: {content}"
+            );
+            assert!(
+                content.contains("veh=true"),
+                "VEH 应安装成功（fail-fast 只能靠它捕获），实际内容: {content}"
+            );
+
+            // 合成 0xC0000374 走一遍真实处理器：必须留下 NATIVE_FAILFAST 且写出 dump
+            native_crash::simulate_failfast(0xC000_0374);
+            let content = std::fs::read_to_string(path()).expect("crash.log 应存在");
+            assert!(
+                content.contains("NATIVE_FAILFAST hit code=0xC0000374"),
+                "实际内容: {content}"
+            );
+            let dumps: Vec<_> = std::fs::read_dir(dir.join("minidumps"))
+                .expect("minidumps 目录应存在")
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|ext| ext == "dmp"))
+                .collect();
+            assert_eq!(dumps.len(), 1, "应恰好写出一个 fail-fast dump");
+            assert!(
+                dumps[0].metadata().expect("dump 应可读").len() > 0,
+                "dump 不应为空"
             );
         }
 
