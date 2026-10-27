@@ -1,14 +1,10 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach } from "vitest";
 import { render, screen, act, fireEvent } from "@testing-library/react";
 import ToastHistory from "./ToastHistory";
 import { clearToastHistory, toastApi, toastWithAction } from "./Toast";
 
 describe("ToastHistory", () => {
   beforeEach(() => {
-    clearToastHistory();
-  });
-
-  afterEach(() => {
     clearToastHistory();
   });
 

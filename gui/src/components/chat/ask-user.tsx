@@ -132,7 +132,7 @@ export const AskUserCard = memo(function AskUserCard({
           {item.status === "error" && <span className="text-error">{t("chat.tool.error")}</span>}
         </div>
         <div className="px-3 py-2.5">
-          <div className="text-sm text-text mb-2 leading-relaxed prose-sm"><MarkdownRenderer content={item.question || t("chat.ask_user.empty_question")} preprocess /></div>
+          <div className="text-base text-text mb-2 leading-relaxed prose-sm"><MarkdownRenderer content={item.question || t("chat.ask_user.empty_question")} preprocess /></div>
 
           {/* confirm + select：两阶段交互，phase 驱动 */}
           {useTwoPhase && phase === "choose" && (

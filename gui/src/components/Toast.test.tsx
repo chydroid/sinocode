@@ -20,8 +20,6 @@ describe("Toast", () => {
 
   afterEach(() => {
     vi.useRealTimers();
-    clearToastHistory();
-    setToastTaskProgress(null);
   });
 
   it("toast() 调用后渲染对应消息", () => {

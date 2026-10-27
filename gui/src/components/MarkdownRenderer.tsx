@@ -333,9 +333,9 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
         [&_p]:my-2.5 [&_p]:leading-[1.7]
         [&_ul]:my-2.5 [&_ol]:my-2.5
         [&_li]:my-1 [&_li]:leading-[1.6]
-        [&_h1]:mt-4 [&_h1]:mb-2 [&_h1]:font-normal [&_h1]:text-base
-        [&_h2]:mt-3.5 [&_h2]:mb-2 [&_h2]:font-normal [&_h2]:text-sm
-        [&_h3]:mt-3 [&_h3]:mb-1.5 [&_h3]:font-medium [&_h3]:text-sm
+        [&_h1]:mt-4 [&_h1]:mb-2 [&_h1]:font-normal [&_h1]:text-lg
+        [&_h2]:mt-3.5 [&_h2]:mb-2 [&_h2]:font-normal [&_h2]:text-base
+        [&_h3]:mt-3 [&_h3]:mb-1.5 [&_h3]:font-medium [&_h3]:text-base
         [&_pre]:my-3 [&_pre]:rounded-lg
         [&_code]:font-light
         [&_blockquote]:my-3 [&_blockquote]:leading-[1.7] [&_blockquote]:border-l-2 [&_blockquote]:border-accent/40 [&_blockquote]:pl-3 [&_blockquote]:text-text-secondary

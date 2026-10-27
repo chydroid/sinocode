@@ -3393,7 +3393,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                   handleStopInference();
                   setTabContextMenu(null);
                 }}
-                className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-sm text-accent hover:bg-surface-hover transition-colors"
+                className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-base text-accent hover:bg-surface-hover transition-colors"
               >
                 <FiSquare className="w-4 h-4" />
                 {t("chat.tab_menu.stop")}
@@ -3404,7 +3404,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                 e.stopPropagation();
                 handleExportTab(tabContextMenu.session, "html");
               }}
-              className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-sm text-text hover:bg-surface-hover transition-colors"
+              className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-base text-text hover:bg-surface-hover transition-colors"
             >
               <FiDownload className="w-4 h-4 text-accent" />
               {t("chat.export.html")}
@@ -3414,7 +3414,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                 e.stopPropagation();
                 handleExportTab(tabContextMenu.session, "markdown");
               }}
-              className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-sm text-text hover:bg-surface-hover transition-colors"
+              className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-base text-text hover:bg-surface-hover transition-colors"
             >
               <FiDownload className="w-4 h-4 text-accent" />
               {t("chat.export.markdown")}
@@ -3493,7 +3493,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         {activeSession.displayItems.length === 0 &&
         !activeSession.streamingAssistant?.content &&
         !activeSession.streamingAssistant?.reasoning ? (
-          <div className="flex items-center justify-center h-full text-text-tertiary text-sm">
+          <div className="flex items-center justify-center h-full text-text-tertiary text-base">
             <div className="text-center">
               <FiMessageSquare className="w-8 h-8 mx-auto mb-2 text-text-tertiary" />
               <p>{t("chat.placeholder")}</p>
@@ -3701,7 +3701,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                 if (agent.interruptReason && !agent.isRunning) {
                   return (
                     <div className="px-4 py-2">
-                      <span className="text-sm font-medium text-warning">
+                      <span className="text-base font-medium text-warning">
                         ⚠ {agent.interruptReason}
                       </span>
                     </div>
@@ -3724,7 +3724,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                   : t("chat.thinking");
                 return (
                   <div className="px-3 py-2 flex items-start" role="status" aria-live="polite" aria-label={statusText}>
-                    <div className={`rounded-lg px-3 py-2 text-sm flex items-center gap-2 ${review ? "bg-accent/10 text-accent" : "bg-surface-hover text-text-secondary"}`}>
+                    <div className={`rounded-lg px-3 py-2 text-base flex items-center gap-2 ${review ? "bg-accent/10 text-accent" : "bg-surface-hover text-text-secondary"}`}>
                       <span className={`w-4 h-4 border-2 rounded-full animate-spin ${review ? "border-accent/30 border-t-accent" : "border-text-tertiary/30 border-t-text-secondary"}`} />
                       <span>{statusText}</span>
                     </div>

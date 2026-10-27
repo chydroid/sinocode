@@ -386,7 +386,7 @@ export const MessageItem = memo(
                   <FiRotateCcw className="w-3.5 h-3.5" />
                 </button>
               )}
-              <div className="text-sm border-2 border-accent rounded px-3 py-1.5">
+              <div className="text-base border-2 border-accent rounded px-3 py-1.5">
                 {item.images && item.images.length > 0 && (
                   <div className="flex flex-wrap gap-2 mb-2">
                     {item.images.map((img, i) => (
@@ -433,7 +433,7 @@ export const MessageItem = memo(
             } ${msgFocused ? "ring-2 ring-accent/70 rounded-xl" : ""}`}
             id={msgAnchorId ? `msg-${msgAnchorId}` : undefined}
           >
-            <div className="max-w-[90%] text-sm">
+            <div className="max-w-[90%] text-base">
               {/* v1.0.320：每轮 user 之后的第一条助手消息才显示 logo + SinoCode 前缀 */}
               {isFirstAfterUser && (
                 <div className="flex items-center gap-1.5 mb-1.5 select-none">
@@ -839,7 +839,7 @@ export const MessageItem = memo(
       case "error":
         return (
           <div className="flex flex-col items-start gap-1">
-            <div className="max-w-[90%] rounded-lg px-3 py-2 text-sm bg-error/15 text-error border border-error/30">
+            <div className="max-w-[90%] rounded-lg px-3 py-2 text-base bg-error/15 text-error border border-error/30">
               <p className="whitespace-pre-wrap">{item.content}</p>
             </div>
             {onRetry && !isRunning && (
@@ -862,7 +862,7 @@ export const MessageItem = memo(
         const details = lines.slice(1).join("\n").trim();
         return (
           <div className="flex justify-start">
-            <div className="max-w-[90%] rounded-lg px-3 py-2 text-xs bg-warning/15 text-warning border border-warning/30">
+            <div className="max-w-[90%] rounded-lg px-3 py-2 text-sm bg-warning/15 text-warning border border-warning/30">
               <div className="flex items-start gap-1">
                 <span className="whitespace-pre-wrap flex-1">{summary}</span>
                 {hasDetails && (

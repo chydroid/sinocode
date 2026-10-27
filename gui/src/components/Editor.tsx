@@ -454,14 +454,6 @@ export default function EditorPanel() {
   const tabsRef = useRef<Tab[]>([]);
   const activeTabRef = useRef<string | null>(null);
 
-  // 工具 Tab 激活态上抛：工具面板已迁入 Editor Tab（handleOpenToolTab 不再设置
-  // Layout 的 rightPanel），TitleBar 按钮原先读 rightPanel 得到的永远是 false，
-  // 导致 5 个按钮永不亮起、aria-pressed 恒 false。这里把真实激活态广播出去。
-  const notifyActiveToolTab = (path: string | null) => {
-    window.dispatchEvent(
-      new CustomEvent("active-tool-tab-change", { detail: { path } })
-    );
-  };
   const isSavingRef = useRef(false);
   const { requestCompletionDirect, dismissCompletion } =
     useInlineCompletion();
@@ -522,13 +514,6 @@ export default function EditorPanel() {
     setPreviewMode(false);
     setRunOutput(null);
   }, [activeTab]);
-
-  // 工具 Tab 激活态上抛（统一在这里做，覆盖切换 / 关闭 / 恢复等全部路径）。
-  // 仅当激活的是工具 Tab 时广播路径，切回文件 Tab 则广播 null。
-  useEffect(() => {
-    const active = tabsRef.current.find((t) => t.path === activeTab);
-    notifyActiveToolTab(active && active.tabType === "tool" ? active.path : null);
-  }, [activeTab, tabs]);
 
   // 字号缩放快捷键
   const handleZoomKeyDown = useCallback((e: KeyboardEvent) => {
