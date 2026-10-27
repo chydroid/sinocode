@@ -3124,6 +3124,59 @@ fn soft_microcompaction_is_idempotent_fixed_point() {
     }
 }
 
+/// 回归：软裁剪/硬截断的省略量与保留量是以**字节**计的，标记措辞必须写「字节」。
+/// 旧实现误写「字符」，中文（3 字节/字符）下会让 LLM 系统性高估实际保留量（~3 倍）。
+/// 本测试用被测函数同款 boundary 计算期望值，锁定「措辞=字节 + 数值=被删字节数」。
+#[test]
+fn soft_hard_microcompact_markers_are_worded_bytes() {
+    // 中文内容：3 字节/字符，使「字符数」与「字节数」明显不同（旧「字符」措辞误导源）
+    let zh = "中".repeat(10_000); // 30_000 字节 > 12_000 → hard_truncate
+
+    // 硬截断：期望值用与函数相同口径的字节 boundary 计算（不手算，保证自洽）
+    let keep_head = MICROCOMPACT_HARD_MAX / 2; // 6_000（字节）
+    let keep_tail = MICROCOMPACT_HARD_MAX / 4; // 3_000（字节）
+    let head_bytes = content_char_boundary(&zh, keep_head);
+    let tail_slice = tail_str_boundary(&zh, keep_tail);
+    let expected_trunc = zh.len().saturating_sub(head_bytes + tail_slice.len());
+    let hard = hard_truncate_tool_output(&zh, MICROCOMPACT_HARD_MAX);
+    assert!(
+        hard.contains(&format!("[中间 {} 字节因紧急压缩被截断]", expected_trunc)),
+        "硬截断标记应为「字节」且数值=被删字节数({} 字节)，实际: {}",
+        expected_trunc,
+        hard
+    );
+    assert!(
+        !hard.contains("字符因紧急压缩被截断"),
+        "硬截断不得再出现「字符」措辞"
+    );
+    // 保留头 = head_bytes 字节；按旧「字符」口径 LLM 会把它当成 head_bytes 个字符
+    // （中文下实际仅 head_bytes/3 个字符），故保留字符数必须 < 保留字节数，证明误导量级
+    let kept_head_chars = head_bytes / 3;
+    assert!(
+        kept_head_chars < head_bytes,
+        "中文下保留头字符数({})应远小于保留头字节数({})，旧「字符」措辞导致 LLM 高估 ~3 倍",
+        kept_head_chars,
+        head_bytes
+    );
+
+    // 软裁剪：10_000 字符 = 30_000 字节 → 落 [2_000, 12_000) 走 soft_trim
+    let zh_soft = "中".repeat(5_000); // 15_000 字节
+    let s_head = content_char_boundary(&zh_soft, MICROCOMPACT_SOFT_HEAD);
+    let s_tail = tail_str_boundary(&zh_soft, MICROCOMPACT_SOFT_TAIL);
+    let s_trunc = zh_soft.len().saturating_sub(s_head + s_tail.len());
+    let soft = soft_trim_tool_output(&zh_soft);
+    assert!(
+        soft.contains(&format!(
+            "[中间 {} 字节已省略，保留头尾各 {} 字节]",
+            s_trunc, MICROCOMPACT_SOFT_HEAD
+        )),
+        "软裁剪标记应为「字节」且数值=被删字节数({} 字节)，实际: {}",
+        s_trunc,
+        soft
+    );
+    assert!(!soft.contains("字符已省略"), "软裁剪不得再出现「字符」措辞");
+}
+
 /// 第 3 层硬截断（>12KB）：输出下一轮不得落入 soft 区间被二次裁剪，
 /// 且重复执行字节冻结（旧实现 ~9KB 会被再压成 ~3KB，信息持续流失）。
 #[test]

@@ -192,7 +192,7 @@ pub const CRITICAL_STATE_MSG_CHARS: usize = 12_000;
 // =============================================================================
 /// 短输出（<2KB）：完全跳过微压缩，保留原样
 const MICROCOMPACT_SKIP_THRESHOLD: usize = 2_000;
-/// 软裁剪阈值（2KB-12KB）：保留头尾各 1536 字符，中间截断
+/// 软裁剪阈值（2KB-12KB）：保留头尾各 1536 字节，中间截断
 const MICROCOMPACT_SOFT_HEAD: usize = 1_536;
 const MICROCOMPACT_SOFT_TAIL: usize = 1_536;
 /// 硬截断上限（>12KB）：保留 `max/2` 头 + `max/4` 尾
@@ -211,11 +211,11 @@ const BUDGET_TRUNCATED_MARKER: &str = "[工具输出已截断: ";
 pub const SUBAGENT_BATCH_MARKER: &str = "[SUBAGENT_BATCH]";
 
 /// 软裁剪不动点标记片段：带此标记的消息已经是 soft_trim 的输出，再次构建必须原样返回。
-const SOFT_TRIMMED_MARKER: &str = "字符已省略，保留头尾各";
+const SOFT_TRIMMED_MARKER: &str = "字节已省略，保留头尾各";
 /// 硬截断不动点标记片段：带此标记的消息已经是 hard_truncate 的输出，禁止再次进入
 /// soft/hard 压缩（旧实现下一轮因长度落入 2KB-12KB 区间会被 soft 二次裁剪，
 /// 把 ~9KB 的紧急截断结果再压到 ~3KB，且标记数字每轮变化击穿前缀缓存）。
-const HARD_TRIMMED_MARKER: &str = "字符因紧急压缩被截断";
+const HARD_TRIMMED_MARKER: &str = "字节因紧急压缩被截断";
 
 /// 助手消息摘要的不动点标记片段：带此标记的消息已经是 `[摘要] …` 的产物。
 ///

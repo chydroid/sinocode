@@ -704,7 +704,7 @@ pub(super) fn soft_trim_tool_output(content: &str) -> String {
     let tail_slice = tail_str_boundary(content, MICROCOMPACT_SOFT_TAIL);
     let truncated = content.len().saturating_sub(head_bytes + tail_slice.len());
     format!(
-        "{}\n\n... [中间 {} 字符已省略，保留头尾各 {} 字符] ...\n\n{}",
+        "{}\n\n... [中间 {} 字节已省略，保留头尾各 {} 字节] ...\n\n{}",
         &content[..head_bytes],
         truncated,
         MICROCOMPACT_SOFT_HEAD,
@@ -724,7 +724,7 @@ pub(super) fn hard_truncate_tool_output(content: &str, max_chars: usize) -> Stri
     let tail_slice = tail_str_boundary(content, keep_tail);
     let truncated = content.len().saturating_sub(head_bytes + tail_slice.len());
     format!(
-        "{}\n\n... [中间 {} 字符因紧急压缩被截断] ...\n\n{}",
+        "{}\n\n... [中间 {} 字节因紧急压缩被截断] ...\n\n{}",
         &content[..head_bytes],
         truncated,
         tail_slice,

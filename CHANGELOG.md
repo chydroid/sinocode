@@ -6,6 +6,17 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.516] — 2026-10-28
+
+针对 microcompact（微压缩）截断标记的「字符/字节」措辞错置做数据正确性修复：截断产物里的省略量与保留量本是以字节计的，标记却写成「N 字符」，在中文等多字节工具输出下会让 LLM 系统性高估实际保留的上下文（约 3 倍）。
+
+全量门禁：`cargo test --workspace` 全绿（0 failed / 0 error）；`cargo test -p sinocode-core` lib 2253 / integration 59 / cli 13 / subagent_fork 5 通过；新增回归测试 `test_soft_hard_microcompact_markers_are_worded_bytes`（中文内容下省略量 = 被删字节数、保留头/尾各 < 1536 字节，且措辞为「字节」）锁定修复。
+
+### 修复
+
+- **microcompact 截断标记的「字符」误标（数据正确性）**：`soft_trim_tool_output` / `hard_truncate_tool_output`（`crates/sinocode-core/src/context/compaction.rs`）中，`truncated` 省略量与 `MICROCOMPACT_SOFT_HEAD` 保留量均为 `content.len()` / `content_char_boundary()` 产出的**字节**数（`content_char_boundary` 文档与实现均返回字节偏移），但标记文案写作「中间 N 字符已省略，保留头尾各 M 字符」「中间 N 字符因紧急压缩被截断」。对中文工具输出（3 字节/字符），LLM 会被告知"保留 1536 字符"而实际仅 ~512 字符存活，据此做出错误的重读 / 推理决策。现统一改为「字节」措辞。
+- **同步幂等标记常量**（`crates/sinocode-core/src/context/mod.rs`）：`SOFT_TRIMMED_MARKER` / `HARD_TRIMMED_MARKER` 是「已压缩产物字节冻结」的识别依据，必须与新标记串同源；常量与 `MICROCOMPACT_SOFT_HEAD` 的 doc 注释一并改为「字节」，确保既有幂等冻结测试不破、前缀缓存不被逐轮击穿。
+
 ## [1.0.515] — 2026-10-27
 
 排查最近 5 个真实会话（2,088 次工具调用 / 20 次失败，1.0%）并逐条归因：11 次 search_files 幻觉路径属模型侧（教学报错已可一轮自愈），其余 9 次中 6 类为代码缺陷已修；另对「子代理未达预期」定位到预算闸门语义错位这一主因。
