@@ -353,7 +353,6 @@ if (-not (Test-Path $cleanCacheScript)) {
 # ── 6. git 提交 / tag / 推送 ────────────────────────────────────────────────
 Step "git 提交 / tag $tag / push"
 $headRev = (Inv-Git rev-parse HEAD).Trim()
-$preCommitRev = $headRev
 $tagList = (& git tag --list $tag)
 $tagExists = (@($tagList) -join "").Trim() -eq $tag
 if ($tagExists) {
@@ -398,10 +397,13 @@ if ($WhatIf) {
   if (-not $tagExists) {
     Inv-Git tag $tag; Ok "已创建 tag $tag"
   } elseif ($tagRev -ne $headRev) {
-    if ($tagRev -ne $preCommitRev) {
-      Die "本地 tag $tag 指向 $tagRev，既非当前 HEAD 也不含本次提交（$preCommitRev）—— 疑似残留 tag，请人工确认后处理"
+    # tag 落后于 HEAD：仅当它确实是当前 HEAD 的祖先（同一发布线内的旧提交）才自动前移。
+    # 指向无关历史分叉的 tag 仍视为残留，要求人工确认。
+    & git merge-base --is-ancestor $tagRev $headRev 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+      Die "本地 tag $tag 指向 $tagRev，不是当前 HEAD（$headRev）的祖先 —— 疑似残留 tag，请人工确认后处理"
     }
-    # tag 指向本次提交前的 HEAD：本次提交把发布内容前移了，tag 必须同步前移，
+    # 本次提交把发布内容前移了，tag 必须同步前移，
     # 否则 release 的源码归档与附件停留在旧提交上。
     Inv-Git tag -f $tag $headRev
     $tagForce = $true
