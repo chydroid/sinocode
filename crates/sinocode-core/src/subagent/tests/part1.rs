@@ -144,6 +144,31 @@ fn test_parse_parallel_tasks_accepts_content_and_intent() {
     assert_eq!(arr[0]["description"], "顶层意图");
 }
 
+/// 2026-10-27 14:34 会话实证：模型给 `{brief, area, type}`（无 prompt/instruction），
+/// brief 里写满完整指令，却被「缺少必需参数 prompt」整批拒绝。
+#[test]
+fn test_parse_parallel_tasks_accepts_brief_as_prompt() {
+    let arr = parse_parallel_tasks(&serde_json::json!({
+        "tasks": [{
+            "brief": "全面检查 crates/sinocode-tools 的并发/路径/错误处理，只读探查不修改，返回疑似 bug 清单。",
+            "area": "sinocode-tools",
+            "type": "explore"
+        }]
+    }))
+    .expect("brief 兜底为 prompt 后应可解析");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(
+        arr[0]["prompt"],
+        "全面检查 crates/sinocode-tools 的并发/路径/错误处理，只读探查不修改，返回疑似 bug 清单。"
+    );
+    // description 取 brief（同字段既可当指令也可当标签）
+    assert_eq!(
+        arr[0]["description"],
+        "全面检查 crates/sinocode-tools 的并发/路径/错误处理，只读探查不修改，返回疑似 bug 清单。"
+    );
+    assert_eq!(arr[0]["agent_type"], "explore");
+}
+
 /// v1.0.449：真正无法解析时给出可读错误（引导模型改用正确格式）。
 #[test]
 fn test_parse_parallel_tasks_reports_errors() {

@@ -502,7 +502,22 @@ pub fn is_dangerous_command(command: &str) -> bool {
 /// 这同一句话——此前预检说「危险命令被拒绝（即使用户已授权该工具）」、执行层说
 /// 「危险命令被阻止」，同一件事两处理由不同，审批按键与实际拦截对不上。
 pub fn dangerous_command_reason(command: &str) -> Option<String> {
-    if is_dangerous_command(command) {
+    // 参与判定的 shell 由平台决定：Windows 上 run_command 一律经 PowerShell
+    // （`run_command_shell()`），POSIX 的 `$(...)`/反引号命令替换启发式在此
+    // 不成立——反引号是 PS 转义符（`` `n ``/`` `t ``），不是命令替换。
+    // 【会话实证 2026-10-25】`git add ...; git commit -m "…`n`n- …"` 在 Windows
+    // 被 `!is_ps && contains('`')` 硬拦，模型只好改用 --file 变通，浪费一轮往返。
+    dangerous_command_reason_for_shell(command, cfg!(target_os = "windows"))
+}
+
+/// 显式指定「目标 shell 是否为 PowerShell」的判定入口（便于测试与跨平台复用）。
+///
+/// 语义与 [`dangerous_command_reason`] 完全一致，仅把平台推断变成参数：
+/// - `powershell = true`：按 PowerShell 语义判定——反引号/`$()` 视为良性语法，
+///   但 `$()` 子表达式内部仍会被递归检查（v1.0.413 安全加固）；
+/// - `powershell = false`：按 POSIX sh 语义判定——`$()`/反引号命令替换即危险。
+pub fn dangerous_command_reason_for_shell(command: &str, powershell: bool) -> Option<String> {
+    if is_dangerous_impl(command, 0, powershell) {
         Some(format!("危险命令被阻止: {}", command))
     } else {
         None

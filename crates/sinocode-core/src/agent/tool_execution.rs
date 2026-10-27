@@ -779,7 +779,9 @@ impl AgentLoop {
     ) -> Result<usize, String> {
         if available_slots == 0 {
             return Err(format!(
-                "当前无可用并发槽位（并发上限 {}），无法发起 {} 个子代理。请等当前子代理结束后再执行。",
+                "当前无可用并发槽位（并发上限 {} 个，全部被在跑的子代理占用），无法发起 {} 个新子代理。\
+                 上一批结果不会丢：可用 read_tool_result(call_id) 取回；等它们结束后再派发，\
+                 或把新任务并入下一批一次性派发。",
                 max_concurrent, task_count
             ));
         }

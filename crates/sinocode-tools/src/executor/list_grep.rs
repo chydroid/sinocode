@@ -34,7 +34,8 @@ pub(super) async fn execute_list_directory(
             .map_err(|e| ToolError::ExecutionFailed {
                 tool: "list_directory".to_string(),
                 message: format!(
-                    "无法访问路径: {}{}",
+                    "无法访问路径 '{}': {}{}",
+                    full_path.display(),
                     io_error_reason(&e),
                     path_correction_hint(&full_path)
                 ),

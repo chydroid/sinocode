@@ -10,7 +10,6 @@ import {
   FiGitBranch,
   FiRefreshCw,
   FiList,
-  FiCheck,
 } from 'react-icons/fi';
 
 export type ToastType = 'success' | 'error' | 'warning' | 'info';
@@ -299,10 +298,11 @@ const TaskProgressCard: React.FC<{
   const total = progress.steps.length;
   const done = Math.max(0, Math.min(progress.current, total));
   const completed = progress.steps.slice(0, done);
+  const latestStep = completed.length > 0 ? completed[completed.length - 1] : null;
 
   return (
     <div
-      className="pointer-events-auto w-full max-w-md px-3 py-2 rounded-lg shadow-lg text-sm bg-[#1f2937] text-white border-l-4 border-accent animate-slide-in"
+      className="pointer-events-auto w-full max-w-md px-3 py-1.5 rounded-lg shadow-lg text-sm bg-[#1f2937] text-white border-l-4 border-accent animate-slide-in"
       role="status"
       aria-label="任务进度"
       data-testid="toast-task-progress"
@@ -313,6 +313,11 @@ const TaskProgressCard: React.FC<{
         <span className="text-xs opacity-80 tabular-nums">
           {done}/{total} 步已完成
         </span>
+        {latestStep && (
+          <span className="text-xs opacity-90 truncate max-w-[200px]">
+            {latestStep}
+          </span>
+        )}
         <span className="ml-auto text-2xs opacity-70">
           {progress.running ? "执行中" : "已结束"}
         </span>
@@ -323,21 +328,6 @@ const TaskProgressCard: React.FC<{
         >
           <FiX className="w-3.5 h-3.5" />
         </button>
-      </div>
-      <div className="mt-1.5 max-h-[30vh] overflow-y-auto space-y-0.5">
-        {completed.length === 0 ? (
-          <div className="text-xs opacity-70">暂无已完成条目</div>
-        ) : (
-          completed.map((step, i) => (
-            <div
-              key={`${i}-${step}`}
-              className="flex items-start gap-1.5 text-xs leading-snug opacity-90"
-            >
-              <FiCheck className="w-3 h-3 mt-0.5 flex-shrink-0 text-green-400" strokeWidth={3} />
-              <span className="break-words">{step}</span>
-            </div>
-          ))
-        )}
       </div>
     </div>
   );
@@ -389,7 +379,7 @@ export const ToastContainer: React.FC = () => {
   return (
     // R4.3f: 添加 aria-live 让屏幕阅读器能感知 Toast 内容变化
     <div
-      className="fixed top-4 right-4 z-50 flex flex-col gap-2 pointer-events-none"
+      className="fixed top-12 right-4 z-50 flex flex-col gap-2 pointer-events-none"
       role="alert"
       aria-live="polite"
       aria-atomic="false"

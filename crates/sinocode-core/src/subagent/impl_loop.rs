@@ -407,6 +407,15 @@ impl SubagentManager {
         let mut total_input_tokens = 0usize;
         let mut total_output_tokens = 0usize;
         let mut total_tokens = 0usize;
+        // v1.0.515：预算闸门改看「最近一次请求的上下文大小」，而不是累计账单。
+        //
+        // 【会话实证 2026-10-27 14:34】4 个 Explore 子代理预算 450k（= 500k 窗口 ×90%），
+        // 却在第 6~7 轮就报「达到 Token 预算上限」并交出半成品结论——因为每次迭代
+        // 的输入都按 60k+ 计入累计，7 轮就吃满 450k，而真实上下文峰值还不到 90k。
+        // `max_tokens` 的语义（见 `compute_subagent_token_budget` 文档）是请求上下文
+        // 不得超过窗口的 90%，不是「整个 worker 一辈子只能烧这么多 token」。累计值
+        // 保留用于报表，闸门改用 `last_context_tokens`，子代理才能跑满迭代数。
+        let mut last_context_tokens = 0usize;
         let mut iterations = 0usize;
         // v1.0.464：「实际落盘」账本（见 SubagentResult::files_written 文档）。
         // 由本循环在工具执行处如实累计，随产出一起回交父代理，
@@ -473,9 +482,12 @@ impl SubagentManager {
                 break;
             }
 
-            // 检查 Token 预算
-            if total_tokens >= config.max_tokens {
-                warn!("子代理 [{}] 达到 Token 预算限制 {}", id, config.max_tokens);
+            // 检查上下文预算：只看最近一次请求的上下文规模（见 last_context_tokens 注释）
+            if last_context_tokens >= config.max_tokens {
+                warn!(
+                    "子代理 [{}] 上下文达到 Token 预算限制（当前 {} / 上限 {}）",
+                    id, last_context_tokens, config.max_tokens
+                );
                 limit_reason = Some("Token 预算上限");
                 break;
             }
@@ -485,19 +497,20 @@ impl SubagentManager {
             // 模型在最后窗口内输出结论，避免超时/触顶时只留下探索过程。
             if !finalize_nudge_sent {
                 let near_iter_limit = iterations + 3 >= config.max_iterations;
-                let near_token_limit =
-                    config.max_tokens > 0 && total_tokens as f64 >= config.max_tokens as f64 * 0.85;
+                let near_token_limit = config.max_tokens > 0
+                    && last_context_tokens as f64 >= config.max_tokens as f64 * 0.85;
                 let elapsed_secs = run_start.elapsed().as_secs();
                 let near_time_limit = elapsed_secs + 120 >= total_timeout_secs;
                 if near_iter_limit || near_token_limit || near_time_limit {
                     finalize_nudge_sent = true;
                     warn!(
-                        "子代理 [{}] 临近资源上限（迭代 {}/{}，Token {}/{}，已运行 {}s/{}s），注入收尾提醒",
+                        "子代理 [{}] 临近资源上限（迭代 {}/{}，上下文 {}/{}，累计 {} token，已运行 {}s/{}s），注入收尾提醒",
                         id,
                         iterations,
                         config.max_iterations,
-                        total_tokens,
+                        last_context_tokens,
                         config.max_tokens,
+                        total_tokens,
                         elapsed_secs,
                         total_timeout_secs
                     );
@@ -628,6 +641,9 @@ impl SubagentManager {
             total_output_tokens =
                 total_output_tokens.saturating_add(response.usage.completion_tokens as usize);
             total_tokens = total_input_tokens.saturating_add(total_output_tokens);
+            // 本请求实际送入的上下文规模（含缓存命中部分与模型输出，下一轮会再带上）
+            last_context_tokens =
+                billed_input.saturating_add(response.usage.completion_tokens as usize);
 
             // 累计费用估算（对标 MiMo-Code 子代理资源追踪）
             if let Some(cost) = crate::agent::estimate_cost_with_cache(

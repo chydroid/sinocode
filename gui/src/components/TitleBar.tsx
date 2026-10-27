@@ -5,8 +5,8 @@ import {
   FiSettings,
   FiClock,
   FiPackage,
-  FiGrid,
   FiGitCommit,
+  FiGrid,
   FiGitBranch,
   FiDatabase,
   FiCpu,
@@ -17,7 +17,6 @@ import {
   FiInfo,
   FiGithub,
   FiList,
-  FiTool,
   FiBell,
 } from "react-icons/fi";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -336,7 +335,6 @@ export default function TitleBar({
               aria-expanded={showToolsMenu}
               data-no-drag="true"
             >
-              <FiTool className="w-3.5 h-3.5" />
               工具
               <FiChevronDown className="w-3 h-3" />
             </button>
@@ -472,7 +470,7 @@ export default function TitleBar({
 
 /** 菜单项子组件 */
 function MenuItem({ icon, label, shortcut, onClick }: {
-  icon: React.ReactNode;
+  icon?: React.ReactNode;
   label: string;
   shortcut?: string;
   onClick?: () => void;
@@ -482,7 +480,7 @@ function MenuItem({ icon, label, shortcut, onClick }: {
       className="flex items-center gap-3 w-full px-3 py-1.5 text-xs text-text-secondary hover:bg-surface-hover hover:text-text transition-colors text-left"
       onClick={onClick}
     >
-      <span className="shrink-0">{icon}</span>
+      {icon && <span className="shrink-0">{icon}</span>}
       <span className="flex-1">{label}</span>
       {shortcut && <span className="text-text-tertiary text-2xs font-mono ml-auto">{shortcut}</span>}
     </button>

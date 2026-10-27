@@ -1,0 +1,267 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { invoke } from "@tauri-apps/api/core";
+import ChatPanel from "./ChatPanel";
+import { I18nProvider } from "../i18n";
+import { mockInvoke } from "../test/setup";
+import type { AgentApi } from "../hooks/useAgent";
+import type { SessionDetail } from "../types";
+
+// jsdom 下 Virtuoso 无法测量视口高度，会渲染不出任何条目；此处用最小实现替代，
+// 只保证 ChatPanel 正常挂载（本用例的断言都在消息区之外的排队面板里）。
+vi.mock("react-virtuoso", () => ({
+  Virtuoso: ({ data, itemContent }: never) => (
+    <div data-testid="virtuoso">
+      {Array.isArray(data)
+        ? (data as unknown[]).map((item, i) => (
+            <div key={i}>
+              {(itemContent as ((i: number, item: unknown) => React.ReactNode))(i, item)}
+            </div>
+          ))
+        : null}
+    </div>
+  ),
+}));
+
+const SESSION_A = "sess-A";
+const SESSION_B = "sess-B";
+
+function makeSessionDetail(id: string, title: string): SessionDetail {
+  return {
+    id,
+    title,
+    createdAt: "2026-10-27T10:00:00Z",
+    updatedAt: "2026-10-27T10:00:00Z",
+    status: "completed",
+    messages: [],
+    events: [],
+  };
+}
+
+function makeAgent(overrides: Partial<AgentApi> = {}): AgentApi {
+  return {
+    isRunning: false,
+    events: [],
+    droppedEventCount: 0,
+    tokenCount: 0,
+    inputTokenCount: 0,
+    outputTokenCount: 0,
+    cacheReadTokenCount: 0,
+    cost: 0,
+    contextUsage: 0,
+    contextCapacity: 300000,
+    currentIteration: 0,
+    maxIterations: 200,
+    taskSteps: { steps: [], current: 0 },
+    modelName: "",
+    toolCallCount: 0,
+    interruptReason: null,
+    activeReview: null,
+    sendMessage: vi.fn(async () => undefined),
+    clearEvents: vi.fn(),
+    resetRunning: vi.fn(),
+    setTokenCount: vi.fn(),
+    setContextUsage: vi.fn(),
+    setCurrentIteration: vi.fn(),
+    setInterruptReason: vi.fn(),
+    setTaskSteps: vi.fn(),
+    compressContext: vi.fn(async () => undefined),
+    submitApproval: vi.fn(async () => undefined),
+    submitUserInput: vi.fn(async () => undefined),
+    ...overrides,
+  } as unknown as AgentApi;
+}
+
+function steerCalls(): unknown[][] {
+  return vi
+    .mocked(invoke)
+    .mock.calls.filter((c) => c[0] === "queue_user_steer") as unknown[][];
+}
+
+describe("ChatPanel 指令排队：插话投递到运行中的会话", () => {
+  /** 由各用例覆盖：queue_user_steer 是否抛错 */
+  let steerShouldFail = false;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+    steerShouldFail = false;
+    Element.prototype.scrollIntoView = vi.fn();
+    Element.prototype.scrollTo = vi.fn();
+    // 恢复两个已打开的标签页；恢复顺序的最后一个成为活动会话 → SESSION_A
+    localStorage.setItem(
+      "sinocode:openSessions",
+      JSON.stringify([SESSION_B, SESSION_A])
+    );
+    mockInvoke((cmd: string, args?: unknown) => {
+      switch (cmd) {
+        case "list_available_models":
+          return ["gpt-4o"];
+        case "list_configured_providers":
+          return [
+            {
+              name: "openai",
+              provider_type: "openai",
+              model: "gpt-4o",
+              available_models: ["gpt-4o"],
+              is_active: true,
+            },
+          ];
+        case "get_config":
+          return {
+            project_root: "D:/develop/sinocode",
+            default_model: "gpt-4o",
+            default_provider: "openai",
+            language: "zh-CN",
+            max_iterations: 200,
+          };
+        case "list_sessions":
+          return [];
+        case "get_session": {
+          const id = (args as { id: string }).id;
+          return makeSessionDetail(
+            id,
+            id === SESSION_A ? "会话A" : "会话B"
+          );
+        }
+        case "queue_user_steer":
+          if (steerShouldFail) throw new Error("后端不可用");
+          return 1;
+        case "switch_session":
+          return null;
+        default:
+          return undefined;
+      }
+    });
+  });
+
+  async function renderPanel(agent: AgentApi) {
+    const utils = render(
+      <I18nProvider>
+        <ChatPanel agent={agent} loadedSession={null} onSessionLoaded={vi.fn()} />
+      </I18nProvider>
+    );
+    // 等待标签页恢复完成（活动会话 = SESSION_A）
+    await waitFor(() => {
+      expect(screen.getByLabelText("会话A")).toBeTruthy();
+      expect(screen.getByLabelText("会话B")).toBeTruthy();
+    });
+    return utils;
+  }
+
+  function textareaOf(container: HTMLElement): HTMLTextAreaElement {
+    const el = container.querySelector("textarea");
+    if (!el) throw new Error("未找到输入框");
+    return el;
+  }
+
+  /** 发一条消息：空闲时直接发出，运行中则进入指令排队 */
+  async function sendOrQueue(container: HTMLElement, text: string) {
+    const ta = textareaOf(container);
+    fireEvent.change(ta, { target: { value: text } });
+    fireEvent.keyDown(ta, { key: "Enter" });
+  }
+
+  /** 启动一轮任务：先在 SESSION_A 发出第一条消息，再把 Agent 切到运行态 */
+  async function startRunningTask(
+    container: HTMLElement,
+    idleAgent: AgentApi,
+    rerender: (ui: React.ReactElement) => void
+  ): Promise<AgentApi> {
+    await sendOrQueue(container, "第一条指令");
+    await waitFor(() => {
+      expect(idleAgent.sendMessage).toHaveBeenCalledWith(
+        "第一条指令",
+        "gpt-4o",
+        []
+      );
+    });
+    const runningAgent = makeAgent({ isRunning: true });
+    rerender(
+      <I18nProvider>
+        <ChatPanel
+          agent={runningAgent}
+          loadedSession={null}
+          onSessionLoaded={vi.fn()}
+        />
+      </I18nProvider>
+    );
+    return runningAgent;
+  }
+
+  it("运行中切到别的标签后点插话，仍投递给正在运行的任务所在会话", async () => {
+    const idleAgent = makeAgent();
+    const { container, rerender } = await renderPanel(idleAgent);
+    await startRunningTask(container, idleAgent, rerender);
+
+    // 运行中切到 SESSION_B（后端 current_session_id 仍指向 SESSION_A）
+    fireEvent.click(screen.getByLabelText("会话B"));
+    await waitFor(() => {
+      expect(screen.getByLabelText("会话B")).toBeTruthy();
+    });
+
+    // 在 SESSION_B 里再输入一条 → 运行中进入指令排队
+    await sendOrQueue(container, "第二条指令");
+    await waitFor(() => {
+      expect(screen.getByTitle("插话：立即发送给正在执行的任务")).toBeTruthy();
+    });
+
+    // 点「插话」
+    fireEvent.click(screen.getByTitle("插话：立即发送给正在执行的任务"));
+
+    await waitFor(() => {
+      expect(steerCalls()).toHaveLength(1);
+    });
+    // 关键断言：插话必须投递给「正在运行的任务」所在的 SESSION_A，
+    // 而不是当前正在看的 SESSION_B —— 否则运行中的 Agent 永远收不到这条指令。
+    expect(steerCalls()[0][1]).toMatchObject({
+      sessionId: SESSION_A,
+      content: "第二条指令",
+    });
+  });
+
+  it("不切标签时，插话投递给当前会话", async () => {
+    const idleAgent = makeAgent();
+    const { container, rerender } = await renderPanel(idleAgent);
+    await startRunningTask(container, idleAgent, rerender);
+
+    await sendOrQueue(container, "第二条指令");
+    await waitFor(() => {
+      expect(screen.getByTitle("插话：立即发送给正在执行的任务")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTitle("插话：立即发送给正在执行的任务"));
+
+    await waitFor(() => {
+      expect(steerCalls()).toHaveLength(1);
+    });
+    expect(steerCalls()[0][1]).toMatchObject({
+      sessionId: SESSION_A,
+      content: "第二条指令",
+    });
+  });
+
+  it("插话投递失败时回滚乐观气泡，并把该条按原位置标为失败", async () => {
+    const idleAgent = makeAgent();
+    const { container, rerender } = await renderPanel(idleAgent);
+    await startRunningTask(container, idleAgent, rerender);
+
+    await sendOrQueue(container, "第二条指令");
+    await waitFor(() => {
+      expect(screen.getByTitle("插话：立即发送给正在执行的任务")).toBeTruthy();
+    });
+
+    steerShouldFail = true;
+    fireEvent.click(screen.getByTitle("插话：立即发送给正在执行的任务"));
+
+    // 该条回到队列并标为失败
+    await waitFor(() => {
+      expect(screen.getByText("发送失败")).toBeTruthy();
+    });
+    // 乐观气泡必须回滚：投递失败时界面不能显示"已送达"。
+    // 回滚后对话区恢复空态（消息列表不再渲染任何气泡）。
+    await waitFor(() => {
+      expect(screen.getByText("向 AI 助手提问")).toBeTruthy();
+      expect(screen.queryByTestId("virtuoso")).toBeNull();
+    });
+  });
+});

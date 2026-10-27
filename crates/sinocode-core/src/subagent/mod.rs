@@ -210,7 +210,8 @@ pub fn normalize_flat_subagent_args(args: &serde_json::Value) -> Option<Vec<serd
     if TASKS_KEYS.iter().any(|k| obj.contains_key(*k)) {
         return None;
     }
-    let prompt = first_string_field(obj, &SUBAGENT_PROMPT_KEYS)?;
+    let prompt = first_string_field(obj, &SUBAGENT_PROMPT_KEYS)
+        .or_else(|| first_string_field(obj, &SUBAGENT_PROMPT_FALLBACK_KEYS))?;
     let mut task = serde_json::Map::new();
     task.insert("prompt".to_string(), serde_json::Value::String(prompt));
     if let Some(description) = first_string_field(obj, &SUBAGENT_DESCRIPTION_KEYS) {
@@ -231,7 +232,12 @@ pub fn normalize_flat_subagent_args(args: &serde_json::Value) -> Option<Vec<serd
 /// 子任务对象允许的字段别名（Claude Code / 其他框架风格 → 规范字段）。
 const SUBAGENT_PROMPT_KEYS: [&str; 6] =
     ["prompt", "instruction", "task", "query", "input", "content"];
-const SUBAGENT_DESCRIPTION_KEYS: [&str; 4] = ["description", "brief", "title", "intent"];
+const SUBAGENT_DESCRIPTION_KEYS: [&str; 5] = ["description", "brief", "title", "intent", "area"];
+/// 「无 prompt 时可当指令用」的兜底字段。
+///
+/// 只收 `brief`：Claude Code 风格里 `description` 是三五字的短标签，拿来当指令
+/// 会让子代理失去方向；而 `brief` 在实测会话里本身就是完整任务描述。
+const SUBAGENT_PROMPT_FALLBACK_KEYS: [&str; 1] = ["brief"];
 const SUBAGENT_AGENT_TYPE_KEYS: [&str; 3] = ["agent_type", "subagent_type", "type"];
 
 fn first_string_field(
@@ -256,7 +262,12 @@ fn normalize_parallel_task(v: serde_json::Value) -> serde_json::Value {
         serde_json::Value::String(s) => serde_json::json!({ "prompt": s }),
         serde_json::Value::Object(mut obj) => {
             if !obj.contains_key("prompt") {
-                if let Some(prompt) = first_string_field(&obj, &SUBAGENT_PROMPT_KEYS) {
+                // 【会话实证 2026-10-27】模型给出 `{brief, area, type}`（无 prompt /
+                // instruction），brief 本身就写满了完整指令，却因「缺少必需参数 prompt」
+                // 整批失败。这里允许 brief 兜底为 prompt（description 是短标签，不收）。
+                if let Some(prompt) = first_string_field(&obj, &SUBAGENT_PROMPT_KEYS)
+                    .or_else(|| first_string_field(&obj, &SUBAGENT_PROMPT_FALLBACK_KEYS))
+                {
                     obj.insert("prompt".to_string(), serde_json::Value::String(prompt));
                 }
             }

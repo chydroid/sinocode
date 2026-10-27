@@ -2254,7 +2254,19 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const handleInterject = useCallback(
     async (item: SteerItem) => {
       if (!agent.isRunning) return;
-      const targetSessionId = activeSessionId;
+      // 「发送中」的条目正在作为新一轮对话发出（任务结束自动发送路径），
+      // 再插话会让同一条指令被投递两次（一次新轮次 + 一次软中断）。
+      if (item.status === "sending") {
+        toast("info", "该条正在发送中，无需插话");
+        return;
+      }
+      // 目标必须是「正在运行的任务」所属会话，而不是当前正在看的标签：
+      // 运行中切标签不会同步后端 current_session_id（switch_session 在 Agent
+      // 运行时被拒绝），Agent 仍在原会话里跑。若按 activeSessionId 投递，插话会
+      // 进到另一个会话的队列，运行中的 Agent 永远收不到 —— 表现为「点了插话没反应」。
+      const targetSessionId = runningSessionIdRef.current || activeSessionId;
+      // 乐观气泡带唯一 _id：投递失败时要精确回滚，重试才不会多出一条重复气泡
+      const bubbleId = `steer-bubble-${item.id}`;
       // 乐观渲染用户气泡
       setSessions((prev) =>
         prev.map((s) =>
@@ -2263,13 +2275,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                 ...s,
                 displayItems: stampStableIds([
                   ...s.displayItems,
-                  { type: "user" as const, content: item.text },
+                  { type: "user" as const, content: item.text, _id: bubbleId },
                 ]),
               }
             : s
         )
       );
-      // 从队列移除（已交付）
+      // 从队列移除（已交付）；记住原位置，失败时原位退回
+      const originIndex = steerItemsRef.current.findIndex((s) => s.id === item.id);
       updateSteerItems(steerItemsRef.current.filter((s) => s.id !== item.id));
       try {
         await invoke("queue_user_steer", {
@@ -2279,10 +2292,25 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       } catch (err) {
         console.error("插话失败:", err);
         toast("error", `插话发送失败：${String(err)}`);
-        // 失败则退回队列，标为失败
+        // 投递失败：回滚乐观气泡 —— 否则界面显示"已送达"，而 Agent 从未收到；
+        // 该条按原位置退回队列并标为失败。
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === targetSessionId
+              ? {
+                  ...s,
+                  displayItems: s.displayItems.filter((it) => it._id !== bubbleId),
+                }
+              : s
+          )
+        );
+        const rest = steerItemsRef.current;
+        const at =
+          originIndex >= 0 && originIndex <= rest.length ? originIndex : rest.length;
         updateSteerItems([
-          ...steerItemsRef.current,
+          ...rest.slice(0, at),
           { ...item, status: "failed" as const },
+          ...rest.slice(at),
         ]);
       }
     },

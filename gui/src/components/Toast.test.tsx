@@ -219,7 +219,7 @@ describe("Toast", () => {
 
   // ── 任务进度（右上角提示区）──
 
-  it("右上角展示任务进度与当前已完成条目", () => {
+  it("右上角展示任务进度与最新已完成条目", () => {
     render(<ToastContainer />);
     act(() => {
       setToastTaskProgress({
@@ -232,8 +232,9 @@ describe("Toast", () => {
     const card = screen.getByTestId("toast-task-progress");
     expect(card).toHaveTextContent("2/3 步已完成");
     expect(card).toHaveTextContent("执行中");
-    expect(card).toHaveTextContent("读取文件");
+    // 只展示最新一条已完成条目，避免整份清单把提示区撑满
     expect(card).toHaveTextContent("修改代码");
+    expect(card).not.toHaveTextContent("读取文件");
     // 未完成条目不在提示区展开
     expect(card).not.toHaveTextContent("运行测试");
   });
@@ -292,7 +293,7 @@ describe("Toast", () => {
         running: true,
       });
     });
-    expect(screen.getByTestId("toast-task-progress")).toHaveTextContent("暂无已完成条目");
+    expect(screen.getByTestId("toast-task-progress")).toHaveTextContent("0/1 步已完成");
 
     act(() => {
       setToastTaskProgress({ steps: [], current: 0, running: false });

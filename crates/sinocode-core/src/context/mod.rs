@@ -2065,7 +2065,9 @@ impl ContextManager {
                     // 真实预算（≥30K）下截断后总长必然 ≤ 预算，下一轮不再触发截断；
                     // 极小预算（仅单测/异常配置）下标记本身可能放不下，此时头部为空、
                     // 仅留标记，但含 BUDGET_TRUNCATED_MARKER 仍保证下一轮字节冻结。
-                    total_truncated += original_len - truncated.len();
+                    // R-BUG-037：极小预算下 truncated 只剩标记文本，其长度可大于
+                    // original_len，直接相减会 usize 下溢（debug panic/release wrap）。
+                    total_truncated += original_len.saturating_sub(truncated.len());
                     msg.content = MessageContent::text(truncated);
                 }
             }

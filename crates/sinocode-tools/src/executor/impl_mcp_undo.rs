@@ -1038,18 +1038,40 @@ impl ToolExecutor {
                     }
                     Ok(ToolExecutionResult::success("search_tools", output))
                 }
-                None => Ok(ToolExecutionResult::failure(
-                    "search_tools",
-                    format!(
-                        "目录中没有 MCP 服务器 '{}'。当前可用服务器：{}",
-                        server,
-                        catalog
-                            .iter()
-                            .map(|e| e.raw_name.as_str())
-                            .collect::<Vec<_>>()
-                            .join("、")
-                    ),
-                )),
+                None => {
+                    // 【会话实证 2026-10-27】模型把内置工具名当服务器名传入
+                    // （server=run_subagents_parallel），得到「目录中没有 MCP 服务器」
+                    // 的失败 + 无信息量建议，白丢一轮。内置工具本来就在工具清单里，
+                    // 这里直接告知「无需检索、直接调用」并返回成功。
+                    if self.registry.contains(server) {
+                        return Ok(ToolExecutionResult::success(
+                            "search_tools",
+                            format!(
+                                "'{}' 是内置工具（不是 MCP 服务器），已在本轮工具清单中，\
+                                 直接调用即可，无需 search_tools 检索。",
+                                server
+                            ),
+                        ));
+                    }
+                    Ok(ToolExecutionResult::failure(
+                        "search_tools",
+                        format!(
+                            "目录中没有 MCP 服务器 '{}'。当前可用服务器：{}。\
+                             若要按能力检索，请改用 search_tools({{\"query\": \"能力关键词\"}})；\
+                             内置工具（run_command/read_file/edit_file/todo_write/run_subagents_parallel 等）无需检索。",
+                            server,
+                            if catalog.is_empty() {
+                                "（无）".to_string()
+                            } else {
+                                catalog
+                                    .iter()
+                                    .map(|e| e.raw_name.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("、")
+                            }
+                        ),
+                    ))
+                }
             };
         }
 

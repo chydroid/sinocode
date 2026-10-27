@@ -6,6 +6,33 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.515] — 2026-10-27
+
+排查最近 5 个真实会话（2,088 次工具调用 / 20 次失败，1.0%）并逐条归因：11 次 search_files 幻觉路径属模型侧（教学报错已可一轮自愈），其余 9 次中 6 类为代码缺陷已修；另对「子代理未达预期」定位到预算闸门语义错位这一主因。
+
+全量门禁：`cargo test --workspace --lib --bins` 3,790 通过 / 0 失败 / 1 忽略；`cargo clippy --workspace --all-targets` 零 error；GUI `vitest` 417 通过 / 1 跳过；`tsc --noEmit` 零错误。
+
+### 修复
+
+- **Windows 下 PowerShell 合法命令被当危险命令拦截**：危险判定此前固定按 POSIX sh 语义，`git commit -m "…`n`n- …"` 中的反引号转义在 Windows 被 `!is_ps && contains('`')` 硬拦，模型被迫改用 `-F` 文件变通。新增 `dangerous_command_reason_for_shell(command, powershell)`，平台入口按 `cfg!(windows)` 走 PowerShell 语义（反引号视为转义），`$()` 子表达式仍递归检查；POSIX 严格语义与 `is_dangerous_command` 保持不变。
+- **子代理预算闸门语义错位（未达预期主因）**：闸门此前用「累计输入+输出」对比 `max_tokens`（窗口 90%）。实测 4 个 Explore 子代理在第 6~7 轮就报「达到 Token 预算上限 450k」并交半成品，而每次迭代输入约 6 万、真实上下文峰值不足 90k。现改为以最近一次请求实际送入的上下文（`billable_input + completion`）判定与触发收尾提醒，累计值仅用于用量报表；子代理可正常跑满迭代数。
+- **子代理任务缺 `prompt` 整批失败**：模型给出 `{brief, area, type}` 时 `brief` 已写满完整指令，却因别名表只把它映射为 description 而报「缺少必需参数 prompt」。现允许 `brief` 兜底为 prompt（`description` 属短标签不充作指令），`area` 归入标签字段；扁平派发形态同步支持。
+- **并发槽位为 0 时的秒拒文案无可执行信息**：改为说明「上一批仍在后台运行、结果不会丢」，并给出 `read_tool_result(call_id)` 取回 / 并入下一批两条出路。
+- **search_tools 把内置工具名当 MCP 服务器**：`server=run_subagents_parallel` 得到「目录中没有该服务器」+ 无信息量建议。现命中内置工具时直接返回成功并说明「无需检索、直接调用」；未命中时列出可用服务器并引导改用 `query`。
+- **list_directory 失败报错不含请求路径**：`无法访问路径: 文件或目录不存在` 无法自检是哪条路径错了，现回显完整解析路径。
+- **上下文工具结果预算截断的 usize 下溢（R-BUG-037）**：极小 `max_result_bytes` 下截断后仅剩标记文本、长度可大于原文，`total_truncated += original_len - truncated.len()` 会下溢（debug panic / release wrap）；改用 `saturating_sub`。
+
+### 修复（GUI）
+
+- **运行中切换标签后「插话」投递到错误会话**：`handleInterject` 用 `activeSessionId`（当前查看的标签）作为目标，但 Agent 运行时 `switch_session` 会被拒绝、仍在原会话执行，插话因此进入另一会话队列，表现为「点了插话没反应」。改为优先取 `runningSessionIdRef`（正在运行任务所属会话）。
+- **右上角任务进度卡片**：新增「最新已完成条目」展示并压缩内边距，避免整份清单撑满提示区。
+- **工具菜单**：菜单项图标改为可选，去掉「工具」按钮的 `FiTool` 图标以精简标题栏。
+
+### 新增
+
+- 回归测试 5 项：PowerShell 反引号放行 / POSIX 仍拦截 / `$()` 内破坏命令仍拦（3 项合并用例）、`brief` 兜底为 prompt（1 项）、上下文预算极小值不下溢（1 项）。
+- `gui/src/components/ChatPanel.steer.test.tsx`：覆盖「运行中切换标签后插话目标会话」的回归用例。
+
 ## [1.0.513] — 2026-10-27
 
 > **重打包说明**：本版无功能变更，按需求以 v1.0.512 的源码重新构建并发布，用于替换上一轮产物。安装包与 CLI zip 均由当次 `npm run build` 的新鲜前端产物打包，版本号在 Cargo.toml / tauri.conf.json / package.json / README 中保持单一来源同步。

@@ -1365,6 +1365,25 @@ fn test_apply_tool_result_budget_skips_short_output() {
     assert_eq!(messages[0].content.as_text(), "短内容");
 }
 
+/// R-BUG-037（P2）回归：极小 max_result_bytes 时 total_truncated 不减下溢。
+///
+/// 当 `max_result_bytes` 小于截断标记文本长度（≈60 字节）时：
+/// `head_budget = saturating_sub(max, marker_room) = 0` → `truncate_at = 0`，
+/// 截断后只剩标记文本，其长度可大于 `original_len`。
+/// 旧实现 `total_truncated += original_len - truncated.len()` 在此 usize 下溢
+/// （debug 模式 panic / release wrap），须用 saturating_sub 兜底。
+/// 生产路径预算 ≥30_000，不受影响。
+#[test]
+fn test_apply_tool_result_budget_tiny_budget_no_underflow() {
+    // 40 字节普通工具输出（无 META/行号，optimize 不改动）+ 极小预算 10。
+    let mut messages = vec![ChatMessage::tool_result("call_1", "a".repeat(40))];
+    let truncated = ContextManager::apply_tool_result_budget(&mut messages, 10);
+    // 头部被完全截掉（仅留标记），截断量为 0（不 panic）
+    assert_eq!(truncated, 0);
+    let tool_msg = messages.iter().find(|m| m.role == "tool").unwrap();
+    assert!(tool_msg.content.contains("[工具输出已截断"));
+}
+
 #[test]
 fn test_collect_findings_keeps_key_lines() {
     // 命中关键词的行被摘出（"发现"/"根因"），无关行丢弃
