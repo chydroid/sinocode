@@ -160,7 +160,10 @@ pub(crate) fn truncate_error_message(msg: &str, max_chars: usize) -> String {
     if msg.chars().count() <= max_chars {
         return msg.to_string();
     }
-    let mut out: String = msg.chars().take(max_chars.saturating_sub(SUFFIX.chars().count())).collect();
+    let mut out: String = msg
+        .chars()
+        .take(max_chars.saturating_sub(SUFFIX.chars().count()))
+        .collect();
     // 反斜杠收尾会让人误以为路径/转义序列仍在延续（本次事故的直接诱因）
     while out.ends_with('\\') {
         out.pop();

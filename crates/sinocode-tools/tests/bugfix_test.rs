@@ -604,14 +604,22 @@ async fn test_write_file_missing_content_error_teaches_correct_shape() {
         e
     );
     assert!(e.contains("正确形态"), "必须给正确形态示例: {}", e);
-    assert!(e.contains("file_path"), "正确形态示例必须含 file_path: {}", e);
+    assert!(
+        e.contains("file_path"),
+        "正确形态示例必须含 file_path: {}",
+        e
+    );
     assert!(e.contains("content"), "正确形态示例必须含 content: {}", e);
     assert!(
         e.contains("intent"),
         "必须点破 intent 不是本工具参数（防原样重试）: {}",
         e
     );
-    assert!(e.contains("edit_file"), "局部修改应引导改用 edit_file: {}", e);
+    assert!(
+        e.contains("edit_file"),
+        "局部修改应引导改用 edit_file: {}",
+        e
+    );
 }
 
 /// 回执承诺的语义必须真的成立：new_str 传空串就是删除命中的片段。
