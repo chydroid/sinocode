@@ -573,6 +573,47 @@ async fn test_edit_file_missing_new_str_error_teaches_correct_shape() {
     assert!(e.contains("file_path"), "应给出正确形态示例: {}", e);
 }
 
+/// v1.0.511 事故回归：session_202610271017554360000
+///
+/// 模型调 write_file 只传了 `{"file_path", "intent"}`（intent 是模型习惯性附带
+/// 的自由字段，任何工具 schema 都未定义它，JSON Schema 默认放行多余字段），
+/// 裸文案只有 `"content" is a required property` 一行，对比 todo_write 带教学
+/// 文案后一轮自愈的表现，write_file 也必须给足「正确形态 + 参数混淆点破」。
+#[tokio::test]
+async fn test_write_file_missing_content_error_teaches_correct_shape() {
+    let tmp = tempfile::tempdir().unwrap();
+    let executor = create_executor(tmp.path());
+
+    let r = executor
+        .execute(
+            "write_file",
+            &serde_json::json!({
+                "file_path": "subagent.rs",
+                "intent": "新建 TUI 子代理派发模块"
+            }),
+        )
+        .await;
+    // schema 校验失败走 failure 回执（非 Err）
+    let r = r.expect("schema 校验失败应返回 failure 回执而非 Err");
+    assert!(!r.success, "缺 content 必须失败: {:?}", r);
+    let e = r.error.expect("失败回执必须带错误信息");
+
+    assert!(
+        e.contains("\"content\" is a required property"),
+        "保留裸 schema 文案（精确指出缺什么）: {}",
+        e
+    );
+    assert!(e.contains("正确形态"), "必须给正确形态示例: {}", e);
+    assert!(e.contains("file_path"), "正确形态示例必须含 file_path: {}", e);
+    assert!(e.contains("content"), "正确形态示例必须含 content: {}", e);
+    assert!(
+        e.contains("intent"),
+        "必须点破 intent 不是本工具参数（防原样重试）: {}",
+        e
+    );
+    assert!(e.contains("edit_file"), "局部修改应引导改用 edit_file: {}", e);
+}
+
 /// 回执承诺的语义必须真的成立：new_str 传空串就是删除命中的片段。
 #[tokio::test]
 async fn test_edit_file_empty_new_str_deletes_matched_segment() {

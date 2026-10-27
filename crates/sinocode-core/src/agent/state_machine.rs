@@ -242,7 +242,9 @@ impl AgentLoop {
                 tool_name: tool_name.to_string(),
                 success: false,
                 duration_ms: 0,
-                error_message: Some(msg.chars().take(200).collect::<String>()),
+                // v1.0.511：截断必须留痕（截断标记），否则半截路径会被误读为
+                // 「锚点本身算错了」——见 truncate_error_message 的会话实证注释。
+                error_message: Some(truncate_error_message(&msg, 200)),
                 recoverable,
             })
             .await;

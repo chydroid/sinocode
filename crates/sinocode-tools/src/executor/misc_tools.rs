@@ -11,11 +11,25 @@ use super::*;
 /// 连续失败多次才猜对。这里把 canonical 形态写出来，让它一次就能改对。
 ///
 /// 目前只对历史上高频写错的工具提供；返回 `None` 表示维持原行为。
+///
+/// 【v1.0.511 会话实证】session_202610271017554360000：模型调 write_file 只传了
+/// `{"file_path", "intent"}`（intent 是它习惯性附带的自由字段，run_command 等
+/// 各工具 schema 均未定义该参数，JSON Schema 默认放行多余字段故从未被拦截），
+/// 拿到的裸文案只有 `"content" is a required property` 一行——对比 todo_write
+/// 带教学文案后一轮自愈的实测表现，write_file 同样值得给足「正确形态 + 参数
+/// 混淆点破」。
 pub(super) fn arg_shape_hint(tool_name: &str) -> Option<&'static str> {
     match tool_name {
         "todo_write" => Some(
             "正确形态: {\"todos\": [{\"content\": \"任务描述\", \"status\": \"pending\", \"priority\": \"high\"}], \"merge\": false}\n\
              注意: content / status / priority 必须写在 todos 数组的【元素对象】里，不能直接放在最外层。",
+        ),
+        "write_file" => Some(
+            "正确形态: {\"file_path\": \"...\", \"content\": \"完整文件内容\"}\n\
+             注意: 本工具只接受 file_path / content / then_run 三个参数，\
+             你额外传入的 intent（等字段）不是任何工具定义的参数，会被忽略——\
+             「这次调用要做什么」写在正文里即可，不需要 intent 字段。\
+             若只想修改文件的局部内容，请改用 edit_file（old_str/new_str），不要整体覆盖。",
         ),
         _ => None,
     }

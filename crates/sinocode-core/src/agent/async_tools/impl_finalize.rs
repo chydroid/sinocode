@@ -153,7 +153,8 @@ impl AgentLoop {
                         tool_name: tool_name.to_string(),
                         success: false,
                         duration_ms: 0,
-                        error_message: Some(err_msg.chars().take(200).collect::<String>()),
+                        // v1.0.511：截断留痕，防半截路径误导（见 truncate_error_message）
+                        error_message: Some(crate::agent::truncate_error_message(&err_msg, 200)),
                         recoverable,
                     })
                     .await;

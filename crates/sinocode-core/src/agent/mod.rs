@@ -142,6 +142,33 @@ pub fn try_fix_truncated_json(input: &str) -> Option<String> {
     None
 }
 
+/// 工具失败事件的 `error_message` 统一截断口径：超过 `max_chars`（按字符计，
+/// 多字节中文安全）时截断并追加「…(已截断)」标记。
+///
+/// 【会话实证】session_202610271017554360000（2026-10-27）：search_files
+/// 幻觉路径的全量教学报错共 391 字节，200 字符硬截断点恰好落在锚点路径
+/// `'D:\develop\sinocode\crates'` 中间，前端工具卡片与会话落盘显示成
+/// 「…请先用 list_directory 查看最近的存在目录 'D:\develop\sinocode\」——
+/// 引号未闭合、路径半截，被用户误读为「锚点路径本身算错了/写死了盘符」。
+/// 实际模型收到的是全文（锚点正确且自带相似路径建议）。教训：截断必须留痕，
+/// 且不能把 `\` 留在末尾制造"路径仍在延续"的假象。
+///
+/// 注意：模型侧（`ChatMessage::tool_result`）始终收到**全文**；本截断只影响
+/// `ToolCallFinished` 事件（GUI 卡片 / 会话事件落盘的展示字段）。
+pub(crate) fn truncate_error_message(msg: &str, max_chars: usize) -> String {
+    const SUFFIX: &str = "…(已截断)";
+    if msg.chars().count() <= max_chars {
+        return msg.to_string();
+    }
+    let mut out: String = msg.chars().take(max_chars.saturating_sub(SUFFIX.chars().count())).collect();
+    // 反斜杠收尾会让人误以为路径/转义序列仍在延续（本次事故的直接诱因）
+    while out.ends_with('\\') {
+        out.pop();
+    }
+    out.push_str(SUFFIX);
+    out
+}
+
 /// 根据括号配对补全 JSON 字符串
 fn complete_json_brackets(input: &str) -> String {
     let mut result = input.to_string();

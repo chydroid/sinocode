@@ -99,6 +99,46 @@ fn try_fix_truncated_json_returns_none_on_unfixable() {
     assert_eq!(try_fix_truncated_json("not json at all {{"), None);
 }
 
+// ── v1.0.511：error_message 截断必须留痕（session_202610271017554360000 回归）──
+//
+// 事故：search_files 教学报错共 391 字节，200 字符硬截断恰好落在锚点路径
+// 'D:\develop\sinocode\crates' 中间，前端显示成「…存在目录 'D:\develop\sinocode\」
+// ——引号未闭合、路径半截，被误读为「锚点路径本身算错了/写死了盘符」。
+
+#[test]
+fn truncate_error_message_appends_marker_when_truncated() {
+    let long = "x".repeat(300);
+    let out = truncate_error_message(&long, 200);
+    assert_eq!(out.chars().count(), 200, "截断后总长应等于上限");
+    assert!(out.ends_with("…(已截断)"), "截断必须留痕: {out}");
+}
+
+#[test]
+fn truncate_error_message_passthrough_short() {
+    assert_eq!(truncate_error_message("短消息", 200), "短消息");
+    // 恰好等于上限时原样通过，不加标记
+    let exact = "y".repeat(200);
+    assert_eq!(truncate_error_message(&exact, 200), exact);
+}
+
+#[test]
+fn truncate_error_message_never_ends_with_backslash() {
+    // 200 字符处正好落在反斜杠路径中间：末尾不能留下孤立 '\'（视觉上像路径仍在延续）
+    let msg = format!("查看最近的存在目录 '{}'", "D:\\a\\".repeat(50)); // 全是反斜杠结尾的长路径
+    let out = truncate_error_message(&msg, 200);
+    assert!(!out.ends_with('\\'), "截断点不能停在反斜杠上: {out}");
+    assert!(out.ends_with("…(已截断)"));
+}
+
+#[test]
+fn truncate_error_message_multibyte_safe() {
+    // 多字节中文字符计长（非字节），且不会在字符中间截断
+    let msg = "中".repeat(250);
+    let out = truncate_error_message(&msg, 200);
+    assert_eq!(out.chars().count(), 200);
+    assert!(out.ends_with("…(已截断)"));
+}
+
 // ── v1.0.426：PowerShell 赋值前缀剥离 ──
 //
 // 这些用例逐条对应 2026-10-04 夜间会话里的真实失败，

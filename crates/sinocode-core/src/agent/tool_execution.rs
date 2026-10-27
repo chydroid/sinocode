@@ -2058,7 +2058,8 @@ impl AgentLoop {
                                     tool_name: tc.function.name.clone(),
                                     success: false,
                                     duration_ms: tool_elapsed_ms,
-                                    error_message: Some(err_reason.chars().take(200).collect()),
+                                    // v1.0.511：截断留痕，防半截路径误导（见 truncate_error_message）
+                                    error_message: Some(truncate_error_message(&err_reason, 200)),
                                     recoverable: ToolErrorClass::from_error_message(&err_reason)
                                         .is_recoverable(),
                                 })
