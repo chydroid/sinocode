@@ -3619,6 +3619,47 @@ fn test_find_original_user_request_ignores_injected_fewshot() {
     );
 }
 
+/// 回归：Mission 目标必须随每个新用户任务更新，不能一直停留在首轮任务。
+///
+/// 实机症状：首轮任务完成提交后，多轮会话里模型仍反复输出
+/// 「使命提醒指向旧的 XXX 任务（早已完成），当前实际工作是 XXX」。
+#[test]
+fn test_sync_mission_for_turn_tracks_current_task() {
+    let sid = format!("mission_per_turn_{}_{}", std::process::id(), line!());
+    crate::mission::forget(&sid);
+
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent.set_session_id(sid.clone());
+
+    // 首轮任务：写入 Mission 目标
+    agent.sync_mission_for_turn("首轮任务：修复登录页");
+    assert_eq!(
+        crate::mission::get(&sid).unwrap().objective,
+        "首轮任务：修复登录页"
+    );
+
+    // 首轮任务已完成，用户给出新任务：目标必须被替换
+    agent.sync_mission_for_turn("新任务：打包发布 CLI");
+    let mission = crate::mission::get(&sid).unwrap();
+    assert_eq!(mission.objective, "新任务：打包发布 CLI");
+    let reminder = crate::mission::active_system_reminder(&sid).unwrap();
+    assert!(reminder.contains("新任务：打包发布 CLI"));
+    assert!(
+        !reminder.contains("修复登录页"),
+        "旧任务目标不得继续出现在提醒中: {reminder}"
+    );
+
+    // 纯"继续"是同一任务的续跑，目标保持不变
+    agent.sync_mission_for_turn("继续");
+    assert_eq!(
+        crate::mission::get(&sid).unwrap().objective,
+        "新任务：打包发布 CLI"
+    );
+
+    crate::mission::forget(&sid);
+}
+
 /// 测试 Goal Gate 反应计数器在新对话轮次重置
 ///
 /// 验证 run_text_response 入口会重置 goal_gate_react_count。

@@ -137,6 +137,73 @@ pub fn create(session_id: &str, objective: impl Into<String>) -> Mission {
     mission
 }
 
+/// 开始（或切换到）一个新任务。
+///
+/// 与 [`create`] 的区别：同一会话已有 Mission 时，不复用旧的目标，而是把
+/// objective 更新为本次用户请求，并清空上一个任务的检查点/长程意图/阻塞原因。
+///
+/// 为什么必须更新目标：旧实现只在会话的**首个** `run` 里创建 Mission，
+/// 之后每轮都继续注入首轮 objective。多轮会话中首轮任务早已完成，模型却被
+/// 逐轮提醒"当前任务目标是……"，于是反复输出
+/// "使命提醒指向旧的旧任务（早已完成），当前实际工作是……"，无法专注新任务。
+/// Mission 的语义应是"当前任务"，而不是"会话首个任务"。
+pub fn start_task(session_id: &str, objective: impl Into<String>) -> Mission {
+    ensure_init();
+    let objective = objective.into().trim().to_string();
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let reg = reg.as_mut().unwrap();
+
+    if let Some(mission) = reg.get_mut(session_id) {
+        if mission.objective.trim() != objective {
+            mission.objective = objective;
+            mission.long_horizon_intent.clear();
+            mission.checkpoints.clear();
+            mission.next_checkpoint_seq = 1;
+            mission.tags.clear();
+            mission.block_reason = None;
+        }
+        mission.status = MissionStatus::Active;
+        mission.updated_at = now;
+        debug!(
+            "使命目标已更新为当前任务: session={}, objective={}",
+            session_id, mission.objective
+        );
+        return mission.clone();
+    }
+
+    let mission = Mission::new(session_id, objective);
+    reg.insert(session_id.to_string(), mission.clone());
+    info!(
+        "使命已创建: session={}, objective={}",
+        session_id, mission.objective
+    );
+    mission
+}
+
+/// 续做同一任务时确保使命回到活跃状态。
+///
+/// 用户回复"继续"时目标应保持不变（由 `start_task` 之外的路径保留检查点），
+/// 但若使命此前被标记为 Completed/Paused/Blocked，需要重新激活，否则
+/// `active_system_reminder` 不会注入，长任务续跑时模型会丢失目标。
+pub fn ensure_active(session_id: &str) -> bool {
+    ensure_init();
+    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let reg = reg.as_mut().unwrap();
+    if let Some(mission) = reg.get_mut(session_id) {
+        if mission.status == MissionStatus::Active {
+            return false;
+        }
+        mission.status = MissionStatus::Active;
+        mission.block_reason = None;
+        mission.updated_at = chrono::Utc::now().to_rfc3339();
+        debug!("使命已重新激活: session={}", session_id);
+        true
+    } else {
+        false
+    }
+}
+
 /// 设置长程意图
 pub fn set_long_horizon_intent(session_id: &str, intent: impl Into<String>) -> bool {
     ensure_init();
@@ -275,8 +342,12 @@ pub fn active_system_reminder(session_id: &str) -> Option<String> {
     if mission.status != MissionStatus::Active {
         return None;
     }
+    // 措辞刻意强调"当前/本轮"，并把目标限定为随用户最新指令更新的目标：
+    // 旧文案「[使命提醒] 当前任务目标」会让模型把它理解成贯穿整个会话的长期
+    // 使命，一旦目标陈旧就会反复纠结"这是旧任务"。现目标由 `start_task` 每轮
+    // 同步为用户最新请求，不再出现首轮任务残留。
     let mut reminder = format!(
-        "\n\n[使命提醒] 当前任务目标: {}\n状态: {}",
+        "\n\n[当前任务提醒] 本轮要完成的任务目标（以用户最新指令为准）: {}\n状态: {}",
         mission.objective, mission.status
     );
     if !mission.long_horizon_intent.is_empty() {
@@ -491,6 +562,65 @@ mod tests {
         assert!(reminder.contains("实现用户管理"));
         assert!(reminder.contains("CRUD + 权限控制"));
         assert!(reminder.contains("完成 User 模型"));
+        forget(sid);
+    }
+
+    /// 回归：同一会话进入新任务时，Mission 目标必须被替换，不能继续提醒首轮任务。
+    #[test]
+    fn test_start_task_replaces_stale_objective() {
+        let sid = "test_mission_start_task";
+        forget(sid);
+
+        create(sid, "首轮任务：修复登录页");
+        set_long_horizon_intent(sid, "首轮长程意图");
+        add_checkpoint(sid, "首轮进度", 1, Some(3));
+        set_status(sid, MissionStatus::Completed);
+
+        start_task(sid, "新任务：打包发布 CLI");
+
+        let mission = get(sid).unwrap();
+        assert_eq!(mission.objective, "新任务：打包发布 CLI");
+        assert_eq!(mission.status, MissionStatus::Active);
+        assert!(mission.long_horizon_intent.is_empty());
+        assert!(mission.checkpoints.is_empty());
+        assert_eq!(mission.next_checkpoint_seq, 1);
+
+        let reminder = active_system_reminder(sid).unwrap();
+        assert!(reminder.contains("新任务：打包发布 CLI"));
+        assert!(!reminder.contains("首轮任务：修复登录页"));
+        assert!(!reminder.contains("首轮长程意图"));
+        forget(sid);
+    }
+
+    #[test]
+    fn test_start_task_same_objective_keeps_checkpoints() {
+        let sid = "test_mission_start_task_same";
+        forget(sid);
+
+        create(sid, "同一个任务");
+        add_checkpoint(sid, "已完成一半", 1, Some(2));
+
+        start_task(sid, "同一个任务");
+        let mission = get(sid).unwrap();
+        assert_eq!(mission.objective, "同一个任务");
+        assert_eq!(mission.checkpoints.len(), 1);
+        forget(sid);
+    }
+
+    #[test]
+    fn test_ensure_active_reactivates_completed_mission() {
+        let sid = "test_mission_ensure_active";
+        forget(sid);
+
+        create(sid, "长任务");
+        set_status(sid, MissionStatus::Completed);
+        assert!(active_system_reminder(sid).is_none());
+
+        assert!(ensure_active(sid));
+        assert_eq!(get(sid).unwrap().status, MissionStatus::Active);
+        assert!(active_system_reminder(sid).is_some());
+        // 已活跃时无需重复写入
+        assert!(!ensure_active(sid));
         forget(sid);
     }
 

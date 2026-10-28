@@ -6,6 +6,20 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.522] — 2026-10-28
+
+修复多轮会话中 Mission 目标停留在首轮任务、导致模型反复输出「使命提醒指向旧任务（早已完成），当前实际工作是……」的问题。
+
+验证：`cargo test -p sinocode-core --lib` 2279 通过 / 0 失败；`cargo check -p sinocode-cli --bins` 通过；修改文件 `rustfmt --check` 通过。
+
+### 修复
+
+- **Mission 目标改为跟随当前任务，而非会话首条消息**（`agent/run_loop.rs` / `mission.rs`）：旧实现仅在会话首次 `run` 时用首条用户消息创建 Mission，之后永不更新；`step_prompt` 每轮、每迭代都注入该 objective。首轮任务完成并提交后，后续每个新任务仍会看到首轮的「当前任务目标」提醒，模型被迫反复解释旧任务与当前工作无关，无法专注新任务。
+- **新增 `mission::start_task()`**：新任务到达时替换 objective，并清空上一个任务的 checkpoint / long_horizon_intent / 阻塞原因，状态重置为 Active；`mission::ensure_active()` 供纯「继续」轮次保留目标并重新激活。
+- **每个用户轮次同步 Mission**（`AgentLoop::sync_mission_for_turn`）：新任务替换目标，纯「继续」保留当前目标；目标截断口径与 `task_goal` 一致（600 字符）。
+- **提醒文案改为当前任务语义**：`[使命提醒] 当前任务目标` → `[当前任务提醒] 本轮要完成的任务目标（以用户最新指令为准）`，避免模型把 Mission 理解成贯穿整个会话、不可更改的长期使命。
+- **回归测试**：`test_start_task_replaces_stale_objective`、`test_start_task_same_objective_keeps_checkpoints`、`test_ensure_active_reactivates_completed_mission`、`test_sync_mission_for_turn_tracks_current_task`，直接断言新任务替换后提醒中不得再出现旧任务内容。
+
 ## [1.0.521] — 2026-10-28
 
 修复聊天框右上角「对话历史」下拉无法显示最近同项目对话历史的问题。

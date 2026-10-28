@@ -250,6 +250,34 @@ impl AgentLoop {
         ))
     }
 
+    /// 把会话 Mission 同步到「当前用户轮次」。
+    ///
+    /// 旧实现只在会话首个 `run` 里创建 Mission（且之后永不更新），导致首轮任务
+    /// 完成并提交后，后续每一轮仍把首轮 objective 注入系统提示。模型于是反复
+    /// 输出「使命提醒指向旧的 XXX 任务（早已完成），当前实际工作是 XXX」，
+    /// 被一个已经结束的任务持续拉回。
+    ///
+    /// 现在的语义：
+    /// - 新的实质指令（非纯"继续"）→ `start_task` 替换目标并清理上个任务的检查点；
+    /// - 纯"继续" → 保留当前目标（这是同一个任务的续跑），仅确保状态为活跃。
+    ///
+    /// 目标与 `task_goal` 使用同一截断口径，避免长粘贴/图片文本撑大系统提示。
+    pub(super) fn sync_mission_for_turn(&self, user_message: &str) {
+        let Some(sid) = &self.session_id else {
+            return;
+        };
+        let objective = crate::task::types::truncate_task_goal(user_message);
+        if objective.is_empty() {
+            return;
+        }
+        if Self::is_bare_continue_message(user_message) {
+            // 续做同一任务：保留原目标与检查点，避免把"继续"本身当成新目标。
+            crate::mission::ensure_active(sid);
+        } else {
+            crate::mission::start_task(sid, objective);
+        }
+    }
+
     /// 运行 Agent 循环
     ///
     /// 驱动完整的 Agent 执行流程：
@@ -394,17 +422,12 @@ impl AgentLoop {
             crate::event_bus::publish_session_started(sid);
         }
 
-        // R10-DEEP-009: 接入 mission 系统生产端，修复"消费端已接线但生产端未接线"死代码陷阱。
-        // 此前 active_system_reminder 在主循环中被调用，但 mission::create 从未被任何业务路径调用，
-        // 导致注册表始终为空、提醒永远返回 None。此处补全生产端：会话首次进入 run 时，
-        // 若尚无 Mission，则用首条用户消息作为目标创建之。
-        // 仅在不存在时创建，避免覆盖后续 turn 累积的检查点和状态。
-        if let Some(sid) = &self.session_id {
-            if crate::mission::get(sid).is_none() {
-                crate::mission::create(sid, user_message.as_str());
-                info!("已为会话 {} 创建 Mission 追踪", sid);
-            }
-        }
+        // R10-DEEP-009 + R31-FIX: Mission 跟随「当前任务」，而不是会话首条消息。
+        // 旧实现仅在 Mission 不存在时用首条用户消息创建，之后所有轮次都保留该
+        // objective。首轮任务完成后，模型仍被逐轮提醒它，出现
+        // 「使命提醒指向旧任务（早已完成）……当前实际工作是……」的反复干扰。
+        // 现在每个用户轮次都同步目标：新任务替换、纯"继续"保留。
+        self.sync_mission_for_turn(&user_message);
 
         // 注册当前 turn 的取消令牌
         //
