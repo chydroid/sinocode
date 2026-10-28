@@ -1454,12 +1454,21 @@ impl AgentLoop {
                             .config
                             .agent_timeout_secs
                             .saturating_sub(last_activity_instant.elapsed().as_secs());
-                        let hard_cap = std::time::Duration::from_secs(
-                            remaining_budget.min(crate::async_tool::ASYNC_TOOL_MAX_WAIT_SECS),
+                        // v1.0.517：等待上限尊重任务自身声明的 max_wait。此前写死
+                        // ≤600s/轮，与 v1.0.476 把批次 max_wait 提到 1800s 脱节：
+                        // 长批次必然在 600s 被「任务已收尾」收口放弃，且聚合结果
+                        // 随 rx 丢弃（2026-10-28 会话实证：4+2 个探查子代理两批全丢）。
+                        // 上限取阻塞任务里最长的剩余时间（仍受回合剩余预算封顶）；
+                        // 任务自身 deadline 到期时由 wait_settle 以友好文案回收。
+                        let hard_cap = std::time::Duration::from_secs(remaining_budget).min(
+                            self.async_tools
+                                .blocking_max_remaining()
+                                .unwrap_or(std::time::Duration::from_secs(
+                                    crate::async_tool::ASYNC_TOOL_MAX_WAIT_SECS,
+                                )),
                         );
-                        if hard_cap == std::time::Duration::ZERO {
-                            break;
-                        }
+                        // 即使 hard_cap 归零也走一次 wait_settle：其入场 poll 会把
+                        // 刚好过期的任务以友好文案回收，避免「明明可回收却直接放弃」。
                         info!(
                             "收尾前等待后台任务：{} 个在飞（{}），上限 {}s",
                             self.async_tools.len(),

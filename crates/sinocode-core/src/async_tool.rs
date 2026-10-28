@@ -273,6 +273,19 @@ impl AsyncToolRegistry {
         self.tasks.iter().any(|t| t.blocking)
     }
 
+    /// 阻塞型任务里**最长**的剩余等待时间（收尾等待上限的依据）。
+    ///
+    /// 取 max 而非 min：`wait_settle` 内部会在最早的完成/到期点返回，
+    /// 外层上限只需不早于它截断。返回 `None` 表示没有阻塞任务，
+    /// 调用方回退到 [`ASYNC_TOOL_MAX_WAIT_SECS`] 兜底。
+    pub fn blocking_max_remaining(&self) -> Option<Duration> {
+        self.tasks
+            .iter()
+            .filter(|t| t.blocking)
+            .map(|t| t.remaining())
+            .max()
+    }
+
     /// 是否存在指定 call_id 的在飞任务
     pub fn contains(&self, call_id: &str) -> bool {
         self.tasks.iter().any(|t| t.call_id == call_id)
@@ -444,39 +457,87 @@ impl AsyncToolRegistry {
     /// v1.0.447：放弃前先 `try_collect()` 一次。任务可能在「上一次轮询」与
     /// 「本次放弃」之间刚好跑完，此前无条件把它报成「未完成即被放弃」，
     /// 真实结论被一句放弃说明覆盖 —— 与「绝不静默丢弃结果」的目标正好相反。
+    ///
+    /// v1.0.517：仍在飞的任务改挂**僵尸收集器**。底层 future 是 detach 的，
+    /// 放弃后照旧跑到完；此前 rx 在此被丢弃，聚合结果完成时 `tx.send` 失败
+    /// 被静默吞掉 —— 子代理白跑、结论全丢（2026-10-28 会话实证：两批探查
+    /// 子代理分别因父代理 403 崩溃与收尾等待超限被放弃，聚合结果全部丢失）。
+    /// 现在收集器把最终产出写入 `tool_result_store`，
+    /// `read_tool_result(批次id)` 之后仍可取回真实结论。
     pub fn abandon_all(&mut self, reason: &str) -> Vec<AsyncToolCompletion> {
         self.tasks
             .drain(..)
-            .map(|mut t| {
-                if let Some(outcome) = t.try_collect() {
+            .map(|t| {
+                let AsyncToolTask {
+                    call_id,
+                    tool_name,
+                    label,
+                    total: _,
+                    progress: _,
+                    blocking,
+                    started_at,
+                    deadline: _,
+                    mut rx,
+                } = t;
+                let collected = match rx.try_recv() {
+                    Ok(outcome) => Some(outcome),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Closed) => Some(AsyncToolOutcome::failure(
+                        "后台任务已终止（进程退出或任务被取消）",
+                    )),
+                };
+                if let Some(outcome) = collected {
                     return AsyncToolCompletion {
-                        call_id: t.call_id,
-                        tool_name: t.tool_name,
-                        label: t.label,
+                        call_id,
+                        tool_name,
+                        label,
                         outcome,
                         timed_out: false,
-                        blocking: t.blocking,
+                        blocking,
                     };
                 }
-                let elapsed = t.elapsed_ms();
+                let elapsed = started_at.elapsed().as_millis() as u64;
+                let zombie_call_id = call_id.clone();
+                let zombie_tool_name = tool_name.clone();
+                tokio::spawn(async move {
+                    if let Ok(outcome) = rx.await {
+                        let text = outcome.model_text();
+                        sinocode_tools::tool_result_store::store_result(&zombie_call_id, &text);
+                        if zombie_tool_name == "run_subagents_parallel" {
+                            sinocode_tools::tool_result_store::complete_batch(
+                                &zombie_call_id,
+                                outcome.success,
+                                &text,
+                            );
+                        }
+                    }
+                });
                 // non-blocking（后台长期命令）本来就不承诺等到结束，
                 // 文案要说明进程可能仍在运行，别让模型以为它被杀掉了。
-                let why = if t.blocking {
+                let why = if blocking {
                     reason.to_string()
                 } else {
                     format!("{}（该后台进程可能仍在继续运行）", reason)
                 };
+                // 阻塞型批次补上「聚合结果完成后可取回」：v1.0.476 会话实证，
+                // 模型把放弃理解为结论已丢而整批重派，第二批同样超时、全部丢失。
+                let retrievable = if blocking && tool_name == "run_subagents_parallel" {
+                    "\n批次仍在后台运行：聚合结果完成后可用 read_tool_result(批次id) 取回真实结论。\
+                     不要用相同参数整批重复派发；确有缺口时只对未覆盖的子任务缩小范围重派。"
+                } else {
+                    ""
+                };
                 AsyncToolCompletion {
-                    call_id: t.call_id,
-                    tool_name: t.tool_name,
-                    label: t.label.clone(),
+                    call_id,
+                    tool_name,
+                    label: label.clone(),
                     outcome: AsyncToolOutcome::failure(format!(
-                        "后台任务「{}」未完成即被放弃：{}",
-                        t.label, why
+                        "后台任务「{}」未完成即被放弃：{}{}",
+                        label, why, retrievable
                     ))
                     .with_elapsed_ms(elapsed),
                     timed_out: true,
-                    blocking: t.blocking,
+                    blocking,
                 }
             })
             .collect()
@@ -763,5 +824,109 @@ mod tests {
         assert_eq!(done.len(), 1, "已完成的结果必须被 wait_settle 收走");
         assert!(done[0].outcome.model_text().contains("dev server 已启动"));
         assert!(reg.is_empty());
+    }
+
+    /// v1.0.517：收尾等待上限的依据是**阻塞任务的最长剩余时间**。
+    ///
+    /// 此前写死 ≤600s/轮，v1.0.476 把批次 max_wait 提到 1800s 后两者脱节，
+    /// 长批次必然在 600s 被「任务已收尾」放弃。本方法让上限跟随任务声明。
+    ///
+    /// **有效性验证**：删除 `blocking_max_remaining` 对 blocking 的过滤后，
+    /// 本测试精确失败于「非阻塞任务的 1s max_wait 不得拉低上限」。
+    #[tokio::test]
+    async fn blocking_max_remaining_takes_max_of_blocking_tasks() {
+        let mut reg = AsyncToolRegistry::new();
+        assert_eq!(reg.blocking_max_remaining(), None, "空登记表应返回 None");
+        reg.spawn(
+            AsyncTaskMeta {
+                call_id: "call_block_1".to_string(),
+                tool_name: "run_subagents_parallel".to_string(),
+                label: "2 个子代理并行执行".to_string(),
+                max_wait_secs: 1800,
+                total: 2,
+                blocking: true,
+            },
+            std::future::pending::<AsyncToolOutcome>(),
+        );
+        reg.spawn(
+            AsyncTaskMeta {
+                call_id: "call_bg".to_string(),
+                tool_name: "run_command".to_string(),
+                label: "后台命令 #1".to_string(),
+                max_wait_secs: 1,
+                total: 0,
+                blocking: false,
+            },
+            std::future::pending::<AsyncToolOutcome>(),
+        );
+        let remaining = reg
+            .blocking_max_remaining()
+            .expect("存在阻塞任务时应返回 Some");
+        assert!(
+            remaining > Duration::from_secs(1700),
+            "应取阻塞任务的最长剩余时间，实际 {:?}",
+            remaining
+        );
+    }
+
+    /// v1.0.517：放弃时仍在飞的批次，聚合结果最终仍必须落库可取回。
+    ///
+    /// 此前 rx 在 `abandon_all` 里被丢弃，底层批次 future 继续跑到完，
+    /// 聚合结果 `tx.send` 失败被静默吞掉 —— 子代理白跑、结论全丢
+    /// （2026-10-28 会话实证：两批探查子代理被放弃后聚合结果无法取回）。
+    ///
+    /// **有效性验证**：把 `abandon_all` 里的僵尸收集器 `tokio::spawn` 去掉后，
+    /// 本测试精确失败于「聚合结果应被写入批次记录」。
+    #[tokio::test]
+    async fn abandon_all_preserves_later_aggregate_via_tool_result_store() {
+        sinocode_tools::tool_result_store::register_batch(
+            "batch-zombie-test",
+            "call_zombie_test",
+            vec![sinocode_tools::tool_result_store::BatchChild {
+                id: "child-zombie-1".to_string(),
+                name: "explore-1".to_string(),
+                description: "测试子任务：验证僵尸收集器".to_string(),
+            }],
+        );
+        let mut reg = AsyncToolRegistry::new();
+        reg.spawn(
+            AsyncTaskMeta {
+                call_id: "call_zombie_test".to_string(),
+                tool_name: "run_subagents_parallel".to_string(),
+                label: "1 个子代理并行执行".to_string(),
+                max_wait_secs: 60,
+                total: 1,
+                blocking: true,
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                AsyncToolOutcome::success("聚合结论：R-BUG-042 已确证").with_tokens(10, 5)
+            },
+        );
+
+        let abandoned = reg.abandon_all("任务已收尾，不再等待后台任务");
+        assert_eq!(abandoned.len(), 1);
+        assert!(abandoned[0].timed_out, "仍在飞的任务应报放弃");
+        assert!(
+            abandoned[0]
+                .outcome
+                .model_text()
+                .contains("read_tool_result"),
+            "放弃文案应说明聚合结果完成后可取回，实际: {}",
+            abandoned[0].outcome.model_text()
+        );
+
+        // 等批次 future 完成（150ms）+ 僵尸收集器把聚合结果写入 store
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let snap = sinocode_tools::tool_result_store::get_batch("batch-zombie-test")
+            .expect("批次应已登记");
+        assert!(!snap.running, "僵尸收集器应把批次收口");
+        let result = snap.result.expect("聚合结果应被僵尸收集器写入批次记录");
+        assert!(
+            result.contains("聚合结论"),
+            "聚合结果应可取回，实际: {}",
+            result
+        );
+        sinocode_tools::tool_result_store::clear_batches();
     }
 }
