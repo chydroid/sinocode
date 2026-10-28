@@ -82,4 +82,8 @@ __pycache__/
 
 # 本地归档（nouse 压缩包，不入库）
 nouse.zip
+
+# 本地测试日志与审查临时资料，不入库
+.test_logs/
+test_logs/
 tests/session_*.json
