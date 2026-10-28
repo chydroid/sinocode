@@ -3473,7 +3473,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             <FiChevronDown className={`w-3 h-3 transition-transform ${historyOpen ? "rotate-180" : ""}`} />
           </button>
           {historyOpen && (
-            <div className="absolute right-0 top-full mt-1 z-50 w-72 max-h-80 overflow-y-auto rounded-lg border border-border bg-surface shadow-lg">
+            <div className="absolute right-0 top-full mt-1 z-[60] w-72 max-h-80 overflow-y-auto rounded-lg border border-border bg-surface shadow-lg">
               <div className="px-3 py-1.5 text-xs font-medium text-text-secondary border-b border-border">
                 {t("chat.history")}
               </div>

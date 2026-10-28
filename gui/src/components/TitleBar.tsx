@@ -340,7 +340,7 @@ export default function TitleBar({
             </button>
             {showToolsMenu && (
               <div
-                className="absolute top-full right-0 mt-0 bg-surface-secondary border border-border rounded-lg shadow-lg py-1 z-50 min-w-[250px]"
+                className="absolute top-full right-0 mt-0 bg-surface-secondary border border-border rounded-lg shadow-lg py-1 z-[60] min-w-[250px]"
                 role="menu"
                 aria-label="工具"
               >
@@ -443,7 +443,7 @@ export default function TitleBar({
             </div>
             {showHelpMenu && (
               <div
-                className="absolute top-full right-0 mt-0 bg-surface-secondary border border-border rounded-lg shadow-lg py-1 z-50 min-w-[210px]"
+                className="absolute top-full right-0 mt-0 bg-surface-secondary border border-border rounded-lg shadow-lg py-1 z-[60] min-w-[210px]"
                 role="menu"
                 aria-label="帮助"
               >
