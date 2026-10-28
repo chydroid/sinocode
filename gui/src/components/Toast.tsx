@@ -302,7 +302,7 @@ const TaskProgressCard: React.FC<{
 
   return (
     <div
-      className="pointer-events-auto mt-12 w-full max-w-md px-3 py-1.5 rounded-lg shadow-lg text-sm bg-[#1f2937] text-white border-l-4 border-accent animate-slide-in"
+      className="pointer-events-auto mt-12 w-full max-w-[508px] px-3 py-1.5 rounded-lg shadow-lg text-sm bg-[#1f2937] text-white border-l-4 border-accent animate-slide-in"
       role="status"
       aria-label="任务进度"
       data-testid="toast-task-progress"
@@ -378,7 +378,7 @@ export const ToastContainer: React.FC = () => {
   return (
     // R4.3f: 添加 aria-live 让屏幕阅读器能感知 Toast 内容变化
     <div
-      className="fixed top-12 right-4 z-50 flex flex-col gap-2 pointer-events-none"
+      className="fixed top-12 right-[8px] z-50 flex flex-col gap-2 pointer-events-none"
       role="alert"
       aria-live="polite"
       aria-atomic="false"
