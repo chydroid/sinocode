@@ -83,10 +83,15 @@ if (-not $token -and -not $WhatIf) { Die "缺少 Gitee token：设置环境变�
 if ($token) { $token = $token.Trim() }
 
 # 产物路径（GNU 工具链独立 target 目录）
-$cliExe  = "target-gnu-cli\$gnuTgt\release\sinocode.exe"
-$rgExe   = "resources\bin\rg.exe"
-$guiExe  = "target-gnu-gui\$gnuTgt\release\sinocode-gui.exe"
-$nsisDir = "target-gnu-gui\$gnuTgt\release\bundle\nsis"
+# v1.0.518 修复：这些路径会经 .NET API（File.OpenRead 等）使用，而 .NET 解析
+# 相对路径用的是**进程级当前目录**（[Environment]::CurrentDirectory），
+# 与 PowerShell 会话位置无关（Set-Location 只改会话位置）。此前从非仓库根
+# 目录启动发布会让上传按「<启动目录>\target-gnu-gui\...」解析而找不到产物
+# （2026-10-28 实测：从 gui/ 启动时安装包上传 6 次全失败）。定义时一律转绝对路径。
+$cliExe  = Join-Path $repoRoot "target-gnu-cli\$gnuTgt\release\sinocode.exe"
+$rgExe   = Join-Path $repoRoot "resources\bin\rg.exe"
+$guiExe  = Join-Path $repoRoot "target-gnu-gui\$gnuTgt\release\sinocode-gui.exe"
+$nsisDir = Join-Path $repoRoot "target-gnu-gui\$gnuTgt\release\bundle\nsis"
 $zipName = "SinoCode_CLI_${Version}_win64.zip"
 $exeName = "SinoCode_${Version}_x64-setup.exe"
 $workDir = Join-Path $env:TEMP "sinocode_pub_$Version"
