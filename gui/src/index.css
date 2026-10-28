@@ -146,10 +146,10 @@
   --text-tertiary: #b0b0b0;
   --text-inverse: #000000;
 
-  --accent: #3b9eff;
-  --accent-rgb: 59 158 255;
-  --accent-hover: #5bb0ff;
-  --accent-muted: rgba(59, 158, 255, 0.2);
+  --accent: #0d9488;
+  --accent-rgb: 13 148 136;
+  --accent-hover: #14b8a6;
+  --accent-muted: rgba(13, 148, 136, 0.2);
 
   --success: #00ff00;
   --success-rgb: 0 255 0;

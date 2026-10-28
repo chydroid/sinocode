@@ -6,6 +6,27 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.518] — 2026-10-28
+
+子代理批次结果保留修复（会话实证：两批探查子代理分别因父代理推理 403 崩溃与收尾等待 600s 上限被放弃，聚合结果随接收端销毁丢失、子代理白跑）+ GUI 菜单层叠修复与任务进度提示条微调 + Tauri 依赖对齐。
+
+全量门禁：`cargo test --workspace --lib --bins` 通过（0 failed / 0 error，core 新增 2 个回归测试）；`cargo clippy --workspace --all-targets` 零 error；GUI `vitest` 419 通过 / 1 跳过；`tsc --noEmit` 零错误。
+
+### 修复（可靠性）
+
+- **子代理批次结果不再因「收尾放弃」而丢失**（`crates/sinocode-core/src/async_tool.rs` / `agent/run_loop.rs`）：收尾等待上限此前写死 `min(剩余预算, 600s)`，与 v1.0.476 把批次 `max_wait` 提到 1800s 脱节——长批次必然在 600s 被「任务已收尾」收口放弃；改为尊重任务自身声明的 `max_wait`（新增 `blocking_max_remaining()` 取阻塞任务最长剩余时间，仍受回合预算封顶），deadline 到期仍由 `wait_settle` 以友好文案回收。
+- **放弃路径的僵尸收集器**：`abandon_all` 此前把仍在飞任务的 oneshot 接收端直接丢弃，底层批次 future 是 detach 的会继续跑到完、完成时 `tx.send` 失败被静默吞掉；现对未完成任务挂 detached 收集器，聚合结果最终到达时写入工具结果库，`read_tool_result(批次id)` 之后仍可取回真实结论。
+- **放弃文案补「结果可取回、勿整批重派」**：对齐 `drain_expired` 已有口径，避免 v1.0.476 记录过的「模型把放弃理解为结论已丢而整批重派」循环。
+
+### 修复（GUI）
+
+- **右上角菜单提到 toast 上层**：任务进度 toast 下移后遮挡「工具 / 帮助 / 会话历史」下拉的显示（同为 `z-50` 且 toast 在 DOM 更靠后）；三个下拉菜单提升至 `z-[60]`。
+- **任务进度提示条微调**：宽度 `max-w-md`(448px) → `max-w-[508px]`（+60px，可多显示约 6 个字符）；右侧边缘右移 8px（`right-4` → `right-[8px]`）。
+
+### 依赖
+
+- **升级 Tauri 至 2.12 线**（`gui/package.json` / `gui/src-tauri/Cargo.toml`）：`@tauri-apps/*` 与 tauri-plugin 系列对齐到 2.12，同步 `Cargo.lock` 与 `gen/schemas`，修复打包失败。
+
 ## [1.0.517] — 2026-10-28
 
 右上角任务进度提示条的精简与位置调整（纯 GUI 前端）。
