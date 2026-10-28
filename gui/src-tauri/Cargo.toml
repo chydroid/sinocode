@@ -18,10 +18,10 @@ name = "sinocode_gui_lib"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-tauri = { version = "2", features = [] }
-tauri-plugin-shell = "2"
-tauri-plugin-dialog = "2"
-tauri-plugin-notification = "2"
+tauri = { version = "2.12", features = [] }
+tauri-plugin-shell = "2.6"
+tauri-plugin-dialog = "2.8"
+tauri-plugin-notification = "2.8"
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
@@ -56,7 +56,7 @@ dirs-next = "2.0.0"
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_SystemInformation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2.7", features = [] }
 # v1.0.423：必须加在 [build-dependencies]，加在 [dependencies] 无效。
 #
 # 故障链：tauri-build（build-dependency）→ schemars 0.8.x（开 preserve_order）
