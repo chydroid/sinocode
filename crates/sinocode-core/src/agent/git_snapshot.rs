@@ -63,16 +63,16 @@ pub(super) async fn collect_git_snapshot(root: &Path) -> Option<String> {
             }
             match (tracked, untracked) {
                 (0, 0) => "工作区干净".to_string(),
-                (t, 0) => format!("未提交改动 {t} 个文件"),
+                (t, 0) => format!("{t} 个文件已改动未提交"),
                 (0, u) => format!("{u} 个未跟踪文件，无已跟踪改动"),
-                (t, u) => format!("未提交改动 {t} 个文件，另有 {u} 个未跟踪文件"),
+                (t, u) => format!("{t} 个文件已改动，另有 {u} 个未跟踪文件"),
             }
         }
         None => "工作区状态未知".to_string(),
     };
 
     let mut block = format!(
-        "\n\n=== Git 快照（本用户轮次开始时采集，可能已过时）===\n\
+        "\n\n=== Git 快照（本轮开始采集，可能已过时）===\n\
          分支: {} | {}\n",
         branch, status_line
     );
@@ -102,6 +102,6 @@ pub(super) async fn collect_git_snapshot(root: &Path) -> Option<String> {
         }
     }
 
-    block.push_str("提交/推送前先用 git status/diff 复核实际状态；提交信息风格参考上面最近提交。");
+    block.push_str("提交/推送前用 git status/diff 复核；提交信息风格参照最近提交。");
     Some(block)
 }

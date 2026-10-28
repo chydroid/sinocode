@@ -11,6 +11,9 @@ use crate::events::{agent_stream_event_json, spawn_lifecycle_hook};
 use crate::persistence::clean_chat_messages;
 use crate::AppState;
 use sinocode_core::agent::AgentStreamEvent;
+// v1.0.520+：项目根解析统一走 get_project_root（占位值 "."/ "./" 时回退
+// config.general.project_root），与工具/executor 的权威根保持一致。
+use crate::commands::util::get_project_root;
 
 /// 从会话元数据中提取项目文件夹名（`e:/develop/novel_reader` → `novel_reader`）
 ///
@@ -43,10 +46,16 @@ pub(crate) async fn list_sessions(
     //
     // 此前用 `list()` 返回**全部**项目下的会话 —— 在 A 项目里能看到 B 项目的
     // 对话，既违反直觉，也可能误开别的项目的会话。
-    let project_root = {
-        let guard = state.project_root.read().await;
-        sinocode_core::session_store::normalize_project_root(&guard)
-    };
+    //
+    // v1.0.520+：项目根一律走 `get_project_root`（项目切换的权威来源，占位值
+    // "."/ "./" 时回退到 config.general.project_root）。
+    // 旧实现直接读 `state.project_root` 再判 `is_empty()`，但该字段初始值是占位
+    // 值 "."（非空串），经 normalize_project_root 解析成 GUI 进程当前工作目录
+    // （安装目录），既非空也非真实项目 —— 于是"打开项目前/刚启动"时点历史
+    // 下拉，list_by_project 拿错的项目根去查，查不到任何本项目的会话，
+    // 表现为"看不到最近的同项目对话历史"。
+    let raw_root = get_project_root(&state).await;
+    let project_root = sinocode_core::session_store::normalize_project_root(&raw_root);
     let metadata_list = if project_root.is_empty() {
         // 未打开项目（或项目根未确定）→ 不返回任何会话
         Vec::new()

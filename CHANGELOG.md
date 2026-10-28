@@ -6,6 +6,17 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.521] — 2026-10-28
+
+修复聊天框右上角「对话历史」下拉无法显示最近同项目对话历史的问题。
+
+全量门禁：`cargo test --workspace --lib --bins` 通过（core 2275 / cli 629 / server 321 / plugins 253 等，0 failed）；`cargo clippy --workspace --all-targets` 零 error；GUI `tsc --noEmit` 零错误；文件体积棘轮通过（505 文件）。
+
+### 修复
+
+- **`list_sessions` 项目根解析改走权威来源**（`gui/src-tauri/src/commands/session.rs`）：此前直接读 `state.project_root` 并只判 `is_empty()`，但该字段初始化为占位值 `"."`（非空串），经 `normalize_project_root` 解析成 GUI 进程当前工作目录（安装目录）而非真实项目 —— 于是应用启动/尚未切项目时点历史下拉，`list_by_project` 拿错的项目根去查，查不到本项目任何会话，表现为"看不到最近的同项目对话历史"。现统一复用 `get_project_root`（占位值时回退到 `config.general.project_root`），与工具/executor 的权威根保持一致。
+- **对话历史下拉每次展开重新拉取**（`gui/src/components/ChatPanel.tsx`）：旧逻辑只在首次展开时加载一次，切项目/新对话后再展开仍显示旧集合（或启动时 project_root 未就绪导致的空列表），把"最近历史"永久卡死。
+
 ## [1.0.520] — 2026-10-28
 
 对标 ZCode 的系统提示词补强（P1+P2）：补齐交互契约与运行态信息，按真实工具表裁剪条件段落，把全部段落集中管理并加回归锁定。

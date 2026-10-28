@@ -291,7 +291,7 @@ pub fn active_system_reminder(session_id: &str) -> Option<String> {
     if let Some(reason) = &mission.block_reason {
         reminder.push_str(&format!("\n阻塞原因: {}", reason));
     }
-    reminder.push_str("\n请确保当前操作服务于整体目标。");
+    reminder.push_str("\n请确保操作服务于整体目标。");
     Some(reminder)
 }
 
@@ -321,7 +321,7 @@ pub fn continuation_prompt(session_id: &str) -> Option<String> {
         prompt.push_str(&format!("\n**阻塞原因**: {}\n", reason));
     }
 
-    prompt.push_str("\n请基于以上信息继续执行任务。如果之前被阻塞，请尝试其他方案。");
+    prompt.push_str("\n请基于以上信息继续执行；若之前被阻塞，请尝试其他方案。");
     Some(prompt)
 }
 

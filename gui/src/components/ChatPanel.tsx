@@ -3461,6 +3461,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           <button
             type="button"
             onClick={() => {
+              // 每次展开都重新拉取：列表须反映"当前项目"的最新会话。
+              // 旧逻辑只在首次展开时加载一次，切项目/新对话后再展开仍显示
+              // 旧集合（或启动时 project_root 未就绪导致的空列表），表现为
+              // "看不到最近同项目的对话历史"。
               if (!historyOpen) loadHistory();
               setHistoryOpen((v) => !v);
             }}

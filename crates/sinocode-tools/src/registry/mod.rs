@@ -291,8 +291,8 @@ impl ToolRegistry {
             .collect();
         format!(
             "<deferred_tools>\n\
-             以下工具默认不加载完整说明以省上下文；需要时**直接按名字调用**即可，\
-             首次调用会自动装载并立即执行，之后照常可用：\n{}\n</deferred_tools>",
+             以下工具默认不带完整说明（省上下文）；需要时直接按名字调用，\
+             首次调用会自动装载并立即执行：\n{}\n</deferred_tools>",
             lines.join("\n")
         )
     }
@@ -886,9 +886,8 @@ impl ToolRegistry {
         }
         let names: Vec<String> = catalog.values().map(|e| e.raw_name.clone()).collect();
         format!(
-            "<mcp_servers>\n已启用的 MCP 服务器：{}。\n\
-             这些服务器的工具默认不加载完整说明（节省上下文）；需要其能力时\
-             先调用 search_tools 检索或按服务器名展开，之后即可直接调用该服务器的工具。\n\
+            "<mcp_servers>\n已启用 MCP 服务器：{}。其工具默认不带完整说明；\
+             需要时先 search_tools 检索或按服务器名展开，之后可直接调用。\n\
              </mcp_servers>",
             names.join("、")
         )
@@ -901,9 +900,8 @@ impl ToolRegistry {
         }
         let tool = Tool::new(
             "search_tools",
-            "检索并展开 MCP 服务器工具。MCP 工具默认不加载 schema 以节省上下文；\
-             需要联网搜索、浏览器操作等外部能力时，先用本工具按关键词检索（或直接指定 \
-             server）展开对应服务器的工具，之后即可直接调用。",
+            "检索并展开 MCP 服务器工具。MCP 工具默认不加载 schema；需要联网搜索、\
+             浏览器等外部能力时，先按关键词检索（或指定 server）展开，之后直接调用。",
             ToolCategory::System,
             RiskLevel::Low,
         )
@@ -911,15 +909,15 @@ impl ToolRegistry {
         .with_parameters(serde_json::json!({
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "能力关键词（如 web search / browser / fetch）；留空则列出全部 MCP 服务器与工具"},
+                "query": {"type": "string", "description": "能力关键词（web search / browser / fetch）；留空列出全部服务器与工具"},
                 "server": {"type": "string", "description": "直接展开指定服务器（填服务器名，跳过检索）"}
             },
             "required": []
         }))
         .with_system_prompt_snippet("检索并按需展开 MCP 服务器工具（需要联网/浏览器等外部能力时先用它）")
         .with_usage_guidelines([
-            "展开后的工具 schema 在下一轮自动加载；本轮先看返回的工具名与用途，下一轮直接按名调用",
-            "同一服务器展开一次即可（会话内保持），无需重复展开",
+            "schema 下一轮自动加载；本轮先看返回的名字与用途，下一轮按名调用",
+            "同一服务器展开一次即可，会话内保持",
         ]);
         self.register(tool)?;
         // v1.0.454 缓存序约定：中途上线的工具追加在可见清单尾部
@@ -1152,10 +1150,9 @@ impl ToolRegistry {
             }))
             .with_system_prompt_snippet("读取文件内容；改文件前必须先读")
             .with_usage_guidelines([
-                "结果末尾若出现 [PAGING next_offset=N ...] 说明文件还没读完，用 offset=N 继续读",
-                "需要把整份大文件都读进来时，改用 script 的 tools.read_all(path, max_pages)：\
-                 脚本层自动翻页并只交摘要给模型，比逐页读省得多",
-                "大文件里查特定内容时，先用 search_files 的 content 参数定位行号，再按行范围读",
+                "见 [PAGING next_offset=N] 说明未读完，用 offset=N 续读",
+                "整份大文件改用 script 的 tools.read_all(path, max_pages)：自动翻页、只回摘要，比逐页读省",
+                "查特定内容先用 search_files 的 content 定位行号，再按范围读",
             ]),
         )?;
 
@@ -1186,7 +1183,7 @@ impl ToolRegistry {
             }))
             .with_system_prompt_snippet("工具输出被截断/子代理结论被压缩时，按 tool_call_id（或别名 id）分页取回完整结果")
             .with_usage_guidelines([
-                "仅当结果出现截断提示（[工具输出已被截断]/[完整结果已暂存...]/[重复工具结果已省略...]）时用，常规结果勿推测性调用",
+                "仅当结果出现截断/省略提示时用，常规结果勿推测性调用",
                 "页码超范围会返回提示，减小 page 或核对 tool_call_id"
             ])
             .with_deferred(),
@@ -1261,13 +1258,13 @@ impl ToolRegistry {
             }))
             // v1.0.414 S5：对标 Pi edit 指南（精确/最小唯一/对原文件匹配）
             .with_usage_guidelines([
-                "同一文件有多处不相邻改动时，用一次 edit_file 传 edits[] 批量完成，不要发多次调用（每次调用都会产生一次读写与中间态）",
-                "edits[] 中每条 old_str 都对**原文件**匹配（不是在上一条改完的基础上），必须唯一且彼此不重叠；相邻或重叠的改动请合并成一条",
-                "old_str 必须与文件内容逐字一致（缩进、空白、换行都算），匹配失败先重新 read_file 核对，不要猜空白",
-                "old_str 在保证文件内唯一的前提下尽量短，只含要改的最小片段加少量上下文，禁止把大段未改区域包进来",
-                "单编辑用 old_str + new_str；批量编辑只填 edits[]，两种形态不要混用",
-                "实际匹配会依次尝试逐字精确、LF/CRLF 容忍、NFKC 模糊（全角/智能标点/行尾空白）、整行空白容忍；命中后用本结果里的 diff 与上下文确认",
-                "删除内容请显式传 new_str 为空串，不要用「省略 new_str」表达删除"
+                "多处不相邻改动用一次 edit_file 传 edits[]，不要发多次调用（每次都有读写与中间态）",
+                "edits[] 每条都对**原文件**匹配，须唯一且互不重叠；相邻/重叠的改动合并成一条",
+                "old_str 须逐字一致（缩进/空白/换行）；匹配失败先重读文件，不要猜空白",
+                "old_str 在唯一前提下尽量短，只含最小片段加少量上下文",
+                "单编辑用 old_str + new_str；批量只填 edits[]，两种形态不混用",
+                "匹配依次尝试精确、LF/CRLF、NFKC 模糊、整行空白容忍；命中后用 diff 确认",
+                "删除内容传 new_str 空串，不要省略"
             ]),
         )?;
 
@@ -1292,9 +1289,9 @@ impl ToolRegistry {
                     "case_insensitive": {"type": "boolean", "description": "内容搜索忽略大小写（-i）", "default": false}
                 }
             }))
-            .with_system_prompt_snippet("glob 找文件 / ripgrep 搜内容（内置 ripgrep，自动忽略 .git/node_modules/target 等并尊重 .gitignore）；不知道改哪个文件时先定位")
+            .with_system_prompt_snippet("glob 找文件 / ripgrep 搜内容（自动忽略 .git/node_modules/target，尊重 .gitignore）；不确定改哪个文件时先用")
             .with_usage_guidelines([
-                "结果过多时加 path 限定目录、或用 file_pattern 限定文件类型，避免全仓库扫描",
+                "结果过多时用 path / file_pattern 缩小范围，避免全仓库扫描",
                 "内容模式正则非法时会自动按字面量重试，无需自行转义"
             ]),
         )?;
@@ -1303,7 +1300,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "run_command",
-                "执行 shell 命令（git、cargo、npm、pytest 等），支持后台与超时转后台；文件/目录删除、移动、复制也用本工具（rm/mv/cp 或 Remove/Move/Copy-Item），内容编辑用 write_file/edit_file。OS 与 shell 以「环境信息」段为准。",
+                "执行 shell 命令（git、cargo、npm、pytest 等），支持后台与超时转后台；文件/目录的删除、移动、复制也用本工具，内容编辑用 write_file/edit_file。OS 与 shell 以「环境信息」段为准。",
                 ToolCategory::Command,
                 RiskLevel::High,
             )
@@ -1321,7 +1318,7 @@ impl ToolRegistry {
             .with_parallelizable(false) // 可能有副作用，需串行
             .with_timeout(300)
             .with_usage_guidelines([
-                "删除/移动前先 search_files 确认路径无歧义；批量或递归操作（删目录）必须用 shell 语法，不要逐文件循环调用"
+                "删除/移动前先 search_files 确认路径；批量/递归操作用 shell 语法，不要逐文件循环调用"
             ]),
         )?;
 
@@ -1410,7 +1407,7 @@ impl ToolRegistry {
             // 执行器侧已能自动归一兜底，这里补示例是为了**从源头降低复发率**。
             .with_usage_guidelines([
                 "必须写成 {\"todos\": [{\"content\": \"描述\", \"status\": \"pending\", \"priority\": \"high\"}]}：content/status/priority 是数组【元素】的字段",
-                "常见错误：把 content/status 直接写在最外层（缺 todos 包裹）；如需整批替换用 merge:false，追加或改单项用 merge:true",
+                "常见错误：content/status 写在最外层（缺 todos 包裹）；整批替换用 merge:false，追加/改单项用 merge:true",
             ]),
         )?;
 
@@ -1595,11 +1592,11 @@ impl ToolRegistry {
             // v1.0.449：延迟索引里补上必填参数形状。此前只给「何时用」，模型看不到
             // schema，首次调用常写成顶层 prompt（漏包 tasks）而失败。
             .with_system_prompt_snippet(
-                "并行派发多个独立子代理；参数 tasks=[{prompt, description, agent_type=explore/general/plan, depends_on=[序号]}]；depends_on 用同批 1-based 序号声明前后依赖",
+                "并行派发独立子代理；tasks=[{prompt, description, agent_type=explore/general/plan, depends_on=[序号]}]，depends_on 用同批 1-based 序号",
             )
             .with_usage_guidelines([
-                "任务互不重叠、按区域切分，写操作各管不同文件；第一批跑完再派下一批",
-                "有先后顺序时用 depends_on 声明（如 2 依赖 1），而不是把两步塞进同一个 prompt",
+                "任务按区域切分、互不重叠，写操作各管不同文件；一批跑完再派下一批",
+                "有先后顺序用 depends_on 声明（如 2 依赖 1），不要塞进同一个 prompt",
             ])
             .with_deferred(),
         )?;
@@ -1655,7 +1652,7 @@ impl ToolRegistry {
             }))
             .with_system_prompt_snippet("检索长期记忆（回忆以前的项目约定/决策/笔记时用）")
             .with_usage_guidelines([
-                "需要回忆跨会话的项目知识、用户偏好或历史决策时调用；当前文件内容请用 read_file / search_files",
+                "回忆跨会话知识/用户偏好/历史决策时用；当前文件内容用 read_file / search_files",
                 "无命中是正常结果，不要反复换词重试"
             ])
             .with_deferred(),
@@ -1682,9 +1679,9 @@ impl ToolRegistry {
             }))
             .with_system_prompt_snippet("保存长期记忆（用户给出值得跨会话记住的约定/决策/偏好时用）")
             .with_usage_guidelines([
-                "仅在用户明确要求记住，或用户陈述了稳定的约定/偏好/重要决策时调用",
-                "一次一条、一事一条；不要保存临时状态、搜索结果或一次性任务过程",
-                "不要保存密钥、密码、令牌等敏感凭据"
+                "仅在用户要求记住，或给出稳定的约定/偏好/重要决策时调用",
+                "一次一条；不存临时状态、搜索结果或一次性任务过程",
+                "不存密钥/密码/令牌等敏感凭据"
             ])
             .with_deferred(),
         )?;

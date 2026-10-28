@@ -358,8 +358,8 @@ fn build_tests_prompt(args: &str, code: Option<&str>) -> (String, Vec<String>) {
         要求：\n\
         1. {}\n\
         2. 覆盖正常路径和边界情况\n\
-        3. 包含错误场景测试\n\
-        4. 测试名称清晰表达意图\n\
+        3. 覆盖错误场景\n\
+        4. 测试名表达意图\n\
         5. 遵循 AAA 模式（Arrange-Act-Assert）\n\n\
         {}",
         framework_hint,
@@ -378,11 +378,11 @@ fn build_docs_prompt(args: &str, code: Option<&str>) -> (String, Vec<String>) {
     let prompt = format!(
         "请为以下代码生成{}。\n\
         要求：\n\
-        1. 遵循语言的标准文档规范（如 Rust 的 rustdoc、Python 的 docstring）\n\
+        1. 遵循语言标准文档规范（如 Rust 的 rustdoc、Python 的 docstring）\n\
         2. 描述函数/类/模块的用途\n\
-        3. 记录所有参数、返回值和可能的错误\n\
+        3. 记录所有参数、返回值与错误\n\
         4. 包含使用示例\n\
-        5. 标注 deprecated 或 unsafe 等特殊属性\n\n\
+        5. 标注 deprecated、unsafe 等特殊属性\n\n\
         {}",
         doc_type,
         code.unwrap_or("（请指定要生成文档的代码）")
@@ -400,10 +400,10 @@ fn build_fix_prompt(args: &str, code: Option<&str>) -> (String, Vec<String>) {
     let prompt = format!(
         "请分析并修复以下代码中的问题。{}\n\
         要求：\n\
-        1. 找出根本原因，而非仅修复表面症状\n\
+        1. 定位根本原因，不止于表面症状\n\
         2. 提供修复后的完整代码\n\
-        3. 解释修复原因和方案\n\
-        4. 检查是否有类似的潜在问题\n\
+        3. 说明修复原因与方案\n\
+        4. 检查是否存在类似的潜在问题\n\
         5. 确保修复不引入新问题\n\n\
         {}",
         error_info,
@@ -423,10 +423,10 @@ fn build_explain_prompt(args: &str, code: Option<&str>) -> (String, Vec<String>)
         "请详细解释以下代码的逻辑和功能。{}\n\
         要求：\n\
         1. 逐段解释代码功能\n\
-        2. 说明算法或设计模式的选择原因\n\
-        3. 标注关键决策点和分支逻辑\n\
+        2. 说明算法或设计模式的选型原因\n\
+        3. 标注关键决策点与分支逻辑\n\
         4. 指出可能的注意事项或副作用\n\
-        5. 用通俗易懂的语言说明\n\n\
+        5. 用通俗语言说明\n\n\
         {}",
         focus,
         code.unwrap_or("（请指定要解释的代码）")
@@ -451,12 +451,12 @@ fn build_review_prompt(args: &str, code: Option<&str>) -> (String, Vec<String>) 
             "请对当前 Git 变更进行严格代码审查。\n\n\
             ## 步骤\n\
             1. 用 run_command 执行 `{}` 获取变更内容\n\
-            2. 如果 diff 为空，告知用户没有变更可审查\n\
-            3. 对 diff 中每个变更文件进行审查\n\n\
+            2. diff 为空时告知用户无变更可审查\n\
+            3. 逐个审查 diff 中的变更文件\n\n\
             ## 审查维度\n\
             1. **正确性** - 新增/修改逻辑是否有 bug，边界条件是否处理\n\
             2. **安全性** - 是否引入注入、XSS、敏感信息泄露等风险\n\
-            3. **性能** - 是否有性能回退或不必要的开销\n\
+            3. **性能** - 是否有性能回退或不必要开销\n\
             4. **可读性** - 命名是否清晰，结构是否合理\n\
             5. **可维护性** - 是否易于修改和扩展\n\
             6. **最佳实践** - 是否遵循语言和框架的最佳实践\n\n\
@@ -478,9 +478,9 @@ fn build_review_prompt(args: &str, code: Option<&str>) -> (String, Vec<String>) 
     let prompt = format!(
         "请对以下代码进行严格审查。审查范围：{}。\n\n\
         审查维度：\n\
-        1. **正确性** - 逻辑是否正确，是否有 bug\n\
+        1. **正确性** - 逻辑是否正确、有无 bug\n\
         2. **安全性** - 是否有注入、XSS、敏感信息泄露等风险\n\
-        3. **性能** - 是否有性能瓶颈或不必要的开销\n\
+        3. **性能** - 是否有性能瓶颈或不必要开销\n\
         4. **可读性** - 命名是否清晰，结构是否合理\n\
         5. **可维护性** - 是否易于修改和扩展\n\
         6. **最佳实践** - 是否遵循语言和框架的最佳实践\n\n\
@@ -507,7 +507,7 @@ fn build_refactor_prompt(args: &str, code: Option<&str>) -> (String, Vec<String>
         1. 保持外部行为不变（行为等价重构）\n\
         2. 提供重构后的完整代码\n\
         3. 逐项说明每处改动的原因\n\
-        4. 评估重构带来的改进（可读性、性能、可维护性）\n\
+        4. 评估改进收益（可读性、性能、可维护性）\n\
         5. 标注风险点，建议渐进式重构步骤\n\n\
         {}",
         goal,
@@ -526,8 +526,8 @@ fn build_optimize_prompt(args: &str, code: Option<&str>) -> (String, Vec<String>
     let prompt = format!(
         "请分析以下代码的性能，并提供优化建议。{}\n\n\
         分析维度：\n\
-        1. **时间复杂度** - 算法效率分析\n\
-        2. **空间复杂度** - 内存使用分析\n\
+        1. **时间复杂度** - 算法效率\n\
+        2. **空间复杂度** - 内存使用\n\
         3. **I/O 效率** - 磁盘/网络操作\n\
         4. **并发性能** - 是否可并行化\n\
         5. **缓存策略** - 是否可利用缓存\n\n\
@@ -554,11 +554,11 @@ fn build_commit_prompt(args: &str, _code: Option<&str>) -> (String, Vec<String>)
         "请根据当前 git diff 生成提交信息。{}\n\
         要求：\n\
         1. 遵循 Conventional Commits 规范（feat/fix/docs/refactor/test/chore）\n\
-        2. 标题简洁明了（50 字以内）\n\
+        2. 标题简明（50 字以内）\n\
         3. 正文说明「为什么」而非「做了什么」\n\
-        4. 如有关联 issue，标注 Fixes #N\n\
-        5. 如有破坏性变更，标注 BREAKING CHANGE\n\n\
-        请先执行 git diff --staged 查看变更内容，然后生成提交信息。",
+        4. 有关联 issue 时标注 Fixes #N\n\
+        5. 有破坏性变更时标注 BREAKING CHANGE\n\n\
+        先执行 git diff --staged 查看变更，再生成提交信息。",
         scope
     );
     (prompt, vec![])
@@ -581,7 +581,7 @@ fn build_security_prompt(args: &str, code: Option<&str>) -> (String, Vec<String>
         5. **输入验证** - 是否信任外部输入\n\
         6. **错误处理** - 是否泄露敏感信息\n\
         7. **依赖安全** - 已知漏洞依赖\n\
-        8. **OWASP Top 10** - 检查常见漏洞\n\n\
+        8. **OWASP Top 10** - 常见漏洞\n\n\
         输出：\n\
         - 按严重级别分类（严重/高/中/低/信息）\n\
         - 每个漏洞包含：位置、描述、修复建议、CWE 编号\n\n\
@@ -671,7 +671,7 @@ fn build_max_prompt(args: &str) -> (String, Vec<String>) {
     } else {
         format!(
             "使用 **Max Mode**（并行 best-of-N 推理 + Judge 评选）解决以下问题：\n\n{}\n\n\
-             生成 N=3 条独立推理路径，由 Judge 模型按以下维度评分：\n\
+             生成 N=3 条独立推理路径，由 Judge 按以下维度评分：\n\
              - 正确性（35%）\n\
              - 完整性（20%）\n\
              - 代码质量（15%）\n\
@@ -749,13 +749,12 @@ fn build_verify_prompt(args: &str) -> (String, Vec<String>) {
         按以下顺序运行验证命令，逐个报告结果：\n\
         1. **clippy**: `cargo clippy --workspace --all-targets -- -D warnings`\n\
         2. **test**: `cargo test --workspace --lib`\n\
-        3. **tsc**: 如果 gui/ 或 frontend/ 目录存在，运行 `npx tsc --noEmit`\n\
+        3. **tsc**: gui/ 或 frontend/ 存在时运行 `npx tsc --noEmit`\n\
         4. **doc**: `cargo doc --workspace --no-deps`（可选，--doc 时运行）\n\n\
         输出格式（Markdown 表格）：\n\
         | 检查项 | 状态 | 警告数 | 错误数 | 耗时 |\n\
         |--------|------|--------|--------|------|\n\n\
-        如果有错误，列出具体错误位置和修复建议。\
-        如果全部通过，明确输出「✓ 所有质量检查通过」。",
+        有错误则列出具体位置和修复建议；全部通过则明确输出「✓ 所有质量检查通过」。",
         scope
     );
     (prompt, vec![])
@@ -775,16 +774,16 @@ fn build_test_prompt(args: &str) -> (String, Vec<String>) {
         "即将进入**测试驱动修复循环**（最多 {} 轮）。\n\n\
         流程：\n\
         1. 运行项目测试命令（cargo test / npm test / pytest / go test，自动检测项目类型）\n\
-        2. 如果测试通过，输出「✓ 所有测试通过」并结束\n\
-        3. 如果测试失败，分析失败原因，定位到具体代码位置\n\
-        4. 使用 edit_file / write_file 等工具修复代码\n\
-        5. 重新运行测试验证修复效果\n\
-        6. 循环步骤 2-5 直到所有测试通过或达到最大轮数\n\n\
+        2. 测试通过则输出「✓ 所有测试通过」并结束\n\
+        3. 测试失败则分析原因，定位到具体代码位置\n\
+        4. 用 edit_file / write_file 等工具修复代码\n\
+        5. 重新运行测试验证修复\n\
+        6. 循环步骤 2-5 直到全部通过或达到最大轮数\n\n\
         要求：\n\
-        - 每轮修复只针对失败的测试，不要改动无关代码\n\
-        - 修复后必须重新运行测试确认，不要假设修复成功\n\
-        - 如果同一失败连续 2 轮无法修复，总结原因并停止\n\
-        - 最终输出修复摘要：修复了哪些文件、哪些测试从失败转为通过",
+        - 每轮只修失败测试，不改无关代码\n\
+        - 修复后必须重跑测试确认，不要假设成功\n\
+        - 同一失败连续 2 轮无法修复时，总结原因并停止\n\
+        - 最终输出修复摘要：修复了哪些文件、哪些测试由失败转为通过",
         max_iterations
     );
     (prompt, vec![])
@@ -878,20 +877,20 @@ fn build_progress_prompt(_args: &str) -> (String, Vec<String>) {
         读取 `.sinocode/task_tree.md`（如存在），显示：\n\
         - 总任务数 / 已完成数 / 完成率\n\
         - 当前进行中的任务（InProgress）\n\
-        - 下一个待处理的任务（Pending，按优先级排序）\n\n\
+        - 下一个待办任务（Pending，按优先级排序）\n\n\
         ## 2. 会话文件活动（实时数据）\n\
         {file_activity_section}\n\
         ## 3. 会话决策日志（实时数据）\n\
         {decision_section}\n\
         ## 4. 持久化记忆\n\
-        查询持久化记忆中最近 5 条 decision/note 类别条目\n\n\
+        查询最近 5 条 decision/note 类别记忆条目\n\n\
         ## 5. 最近检查点\n\
         列出最近 3 个检查点的时间、触发原因、涉及文件数\n\n\
         ## 6. Git 状态\n\
         运行 `git status --short` 和 `git log --oneline -5`\n\
-        显示未提交的修改文件数和最近提交\n\n\
+        显示未提交文件数与最近提交\n\n\
         ## 7. 下一步建议\n\
-        基于以上信息，建议接下来应做的 1-3 个任务",
+        基于以上信息给出 1-3 个后续任务建议",
         file_activity_section = file_activity_section,
         decision_section = decision_section,
     );
@@ -988,7 +987,7 @@ fn build_diagnostics_prompt(args: &str) -> (String, Vec<String>) {
         要求：\n\
         1. 自动检测项目类型（Rust/Python/JS/Go）\n\
         2. 报告所有错误和警告\n\
-        3. 如有可修复的问题，使用 check_code 的 fix=true 参数自动修复\n\
+        3. 可修复问题用 check_code 的 fix=true 自动修复\n\
         4. 总结诊断结果，列出关键问题",
         target
     );
@@ -1004,10 +1003,10 @@ fn build_compact_prompt(args: &str) -> (String, Vec<String>) {
     let prompt = format!(
         "请立即压缩当前会话上下文：\n\n\
          1. 保留最近的用户请求和关键决策\n\
-         2. 概括已完成的工作和工具调用结果\n\
-         3. 丢弃冗余的中间输出和大段代码内容\n\
+         2. 概括已完成的工作与工具调用结果\n\
+         3. 丢弃冗余中间输出和大段代码\n\
          4. 保持压缩后的上下文仍可继续当前任务{}\n\n\
-         压缩后请简要说明保留的关键信息。",
+         压缩后简要说明保留的关键信息。",
         additional
     );
     (prompt, vec![])
@@ -1016,7 +1015,7 @@ fn build_compact_prompt(args: &str) -> (String, Vec<String>) {
 fn build_init_prompt(_args: &str) -> (String, Vec<String>) {
     let prompt = "请分析当前项目并生成 AGENTS.md 项目指令文件。步骤如下：\n\n\
         ## 1. 项目结构分析\n\
-        - 读取项目根目录的构建配置文件（Cargo.toml / package.json / pyproject.toml / go.mod 等）\n\
+        - 读取根目录构建配置（Cargo.toml / package.json / pyproject.toml / go.mod 等）\n\
         - 用 list_dir 工具扫描顶层目录结构（跳过 node_modules / target / .git / dist / build）\n\
         - 识别项目类型（语言/框架/构建系统）\n\
         - 识别测试框架和测试目录位置\n\
@@ -1044,7 +1043,7 @@ fn build_init_prompt(_args: &str) -> (String, Vec<String>) {
         ## 3. 要求\n\
         - 所有命令必须可直接复制执行\n\
         - 架构说明基于实际目录结构，不要臆测\n\
-        - 如果项目是多语言/多模块，分别说明各部分\n\
+        - 多语言/多模块项目分别说明各部分\n\
         - 生成后简要总结项目特点\n"
         .to_string();
     (prompt, vec![])

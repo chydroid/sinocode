@@ -2411,8 +2411,12 @@ impl OutputStyle {
     pub fn to_instruction(&self) -> &'static str {
         match self {
             OutputStyle::Default => "",
-            OutputStyle::Explanatory => "\n\n请详细解释你的每一步推理过程，包括为什么选择这种方法、有哪些替代方案、以及权衡考虑。",
-            OutputStyle::Learning => "\n\n请以教学的方式回答，解释概念、指出常见陷阱、提供最佳实践建议，帮助用户理解背后的原理。",
+            OutputStyle::Explanatory => {
+                "\n\n详细解释每一步推理：为什么选这种方法、有哪些替代方案、如何权衡。"
+            }
+            OutputStyle::Learning => {
+                "\n\n以教学方式回答：解释概念、指出常见陷阱、给出最佳实践，帮助用户理解原理。"
+            }
             OutputStyle::Custom { .. } => "",
         }
     }

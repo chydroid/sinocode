@@ -3644,18 +3644,25 @@ impl ContextManager {
         previous_summary: Option<&str>,
         directives: &str,
     ) -> String {
+        // 两份指令共用的输出预算（原先各自内嵌一份，重复占用提示词体积）
+        const OUTPUT_BUDGET: &str = r#"OUTPUT BUDGET (hard requirement):
+- Terse bullets, at most ~4000 Chinese characters total.
+- NEVER paste file contents, code blocks, logs, HTML, or verbatim tool output; reference by path/name and state the key fact in one short line.
+- Merge repeated actions (e.g. multiple file reads) into one bullet.
+- If the previous summary already has a detail, mention it at most once briefly."#;
+
         let initial_prompt = r#"Create a structured context checkpoint summary that another LLM will use to continue the work.
 
 Use this EXACT format:
 
 ## Goal
-[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]
+[What is the user trying to accomplish? Multiple items if the session covers different tasks.]
 
 ## Constraints & Preferences
-- [Any constraints, preferences, or requirements mentioned by user]
-- [Preserve security-relevant instructions VERBATIM: sensitive files or data to avoid, operations that must not be performed, credential or secret handling rules]
+- [Constraints, preferences, or requirements mentioned by user]
+- [Preserve security-relevant instructions VERBATIM: forbidden operations, sensitive files or data, credential rules]
 - [If user requests conflict, keep the latest and note what changed]
-- [Or "(none)" if none were mentioned]
+- [Or "(none)"]
 
 ## Progress
 ### Done
@@ -3671,34 +3678,28 @@ Use this EXACT format:
 - **[Decision]**: [Brief rationale]
 
 ## Next Steps
-1. [Ordered list of what should happen next]
+1. [Ordered next actions]
 
 ## Critical Context
-- [Any data, examples, or references needed to continue]
-- [Or "(none)" if not applicable]
+- [Data, examples, or references needed to continue]
+- [Or "(none)"]
 
 Keep each section concise. Preserve exact file paths, function names, and error messages.
 Quote the most recent explicit user request VERBATIM under Critical Context, so the next LLM knows exactly where work left off.
-Never invent details: if the conversation does not state something, write "not specified".
-
-OUTPUT BUDGET (hard requirement):
-- Write terse bullets, at most ~4000 Chinese characters total.
-- NEVER paste file contents, code blocks, logs, HTML, or verbatim tool output. Reference them by path/name and state the key fact in one short line.
-- Merge repeated actions (e.g. multiple file reads) into one bullet instead of listing each.
-- If the previous summary already contains a detail, do not repeat it verbatim; keep at most one short mention."#;
+Never invent details: write "not specified" if the conversation does not state something."#;
 
         let update_prompt = r#"Update the existing structured summary with new information. RULES:
 - PRESERVE all existing information from the previous summary
 - ADD new progress, decisions, and context from the new messages
-- UPDATE the Progress section: move items from "In Progress" to "Done" when completed
+- UPDATE Progress: move completed items from "In Progress" to "Done"
 - UPDATE "Next Steps" based on what was accomplished
 - PRESERVE exact file paths, function names, and error messages
-- If something is no longer relevant, you may remove it
+- Remove items that are no longer relevant
 
 Use this EXACT format:
 
 ## Goal
-[Preserve existing goals, add new ones if the task expanded]
+[Preserve existing goals; add new ones if the task expanded]
 
 ## Constraints & Preferences
 - [Preserve existing, add new ones discovered]
@@ -3706,13 +3707,13 @@ Use this EXACT format:
 
 ## Progress
 ### Done
-- [x] [Include previously done items AND newly completed items]
+- [x] [Previously done AND newly completed items]
 
 ### In Progress
-- [ ] [Current work - update based on progress]
+- [ ] [Current work — update based on progress]
 
 ### Blocked
-- [Current blockers - remove if resolved]
+- [Current blockers — remove if resolved]
 
 ## Key Decisions
 - **[Decision]**: [Brief rationale] (preserve all previous, add new)
@@ -3723,13 +3724,7 @@ Use this EXACT format:
 ## Critical Context
 - [Preserve important context, add new if needed]
 
-Keep each section concise. Preserve exact file paths, function names, and error messages.
-
-OUTPUT BUDGET (hard requirement):
-- Write terse bullets, at most ~4000 Chinese characters total.
-- NEVER paste file contents, code blocks, logs, HTML, or verbatim tool output. Reference them by path/name and state the key fact in one short line.
-- Merge repeated actions (e.g. multiple file reads) into one bullet instead of listing each.
-- If the previous summary already contains a detail, do not repeat it verbatim; keep at most one short mention."#;
+Keep each section concise. Preserve exact file paths, function names, and error messages."#;
 
         let mut prompt = String::new();
         prompt.push_str(&format!(
@@ -3746,6 +3741,8 @@ OUTPUT BUDGET (hard requirement):
         } else {
             prompt.push_str(initial_prompt);
         }
+        prompt.push_str("\n\n");
+        prompt.push_str(OUTPUT_BUDGET);
 
         if !directives.trim().is_empty() {
             prompt.push_str(&format!("\n\nAdditional focus: {}", directives.trim()));

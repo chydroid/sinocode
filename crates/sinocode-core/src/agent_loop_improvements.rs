@@ -168,7 +168,7 @@ impl ReflectionEngine {
         }
 
         let mut text = String::from("<reflection>\n");
-        text.push_str("基于最近的执行结果，请注意以下反思：\n\n");
+        text.push_str("基于最近执行结果，注意以下反思：\n\n");
 
         let recent: Vec<&Reflection> = self.history.iter().rev().take(3).collect();
 
@@ -203,7 +203,7 @@ impl ReflectionEngine {
         }
 
         if self.should_change_strategy() {
-            text.push_str("⚠️ **注意**: 连续多次失败，请考虑使用不同的方法或工具来完成任务。\n");
+            text.push_str("⚠️ **注意**: 连续多次失败，请换用其他方法或工具完成任务。\n");
         }
 
         text.push_str("</reflection>\n");
@@ -1043,7 +1043,7 @@ impl NestedAgentScheduler {
             description: format!("子代理: {}", role_str),
             role: role_str.clone(),
             system_prompt: format!(
-                "你是一个专业的 {}，你的任务是完成被分配的子任务。请专注于你的角色，高效完成任务。",
+                "你是专业的 {}，负责完成分配给你的子任务。请专注角色、高效完成。",
                 role_str
             ),
             allowed_tools,
@@ -1293,7 +1293,9 @@ impl DelegationBuilder {
             name: "搜索代理".to_string(),
             description: "专门负责代码搜索的子代理".to_string(),
             role: "code-searcher".to_string(),
-            system_prompt: "你是一个专业的代码搜索代理。你的任务是搜索代码库中的相关文件和代码片段。请使用搜索工具高效定位目标。".to_string(),
+            system_prompt:
+                "你是专业的代码搜索代理。请用搜索工具在代码库中高效定位相关文件和代码片段。"
+                    .to_string(),
             allowed_tools: vec![
                 "search_code".to_string(),
                 "read_file".to_string(),
@@ -1333,7 +1335,9 @@ impl DelegationBuilder {
             name: "审查代理".to_string(),
             description: "专门负责代码审查的子代理".to_string(),
             role: "code-reviewer".to_string(),
-            system_prompt: "你是一个专业的代码审查代理。请仔细审查代码，检查潜在的问题、bug、安全漏洞和代码风格问题。".to_string(),
+            system_prompt:
+                "你是专业的代码审查代理。请审查代码中的潜在问题、bug、安全漏洞和风格问题。"
+                    .to_string(),
             allowed_tools: vec![
                 "read_file".to_string(),
                 "grep".to_string(),
@@ -1368,7 +1372,7 @@ impl DelegationBuilder {
             name: "测试代理".to_string(),
             description: "专门负责测试生成的子代理".to_string(),
             role: "test-generator".to_string(),
-            system_prompt: "你是一个专业的测试生成代理。请为指定的代码生成全面的单元测试和集成测试。确保测试覆盖边界情况和错误路径。".to_string(),
+            system_prompt: "你是专业的测试生成代理。请为指定代码生成全面的单元测试和集成测试，覆盖边界情况和错误路径。".to_string(),
             allowed_tools: vec![
                 "read_file".to_string(),
                 "write_file".to_string(),

@@ -1070,7 +1070,7 @@ mod impl_status;
 fn create_blackboard_read_tool() -> Tool {
     Tool::new(
         "blackboard_read",
-        "从共享黑板读取其他子代理的发现。参数: key - 要读取的键，不填则返回所有条目。",
+        "从共享黑板读取其他子代理的发现。参数: key - 要读取的键，不填返回全部条目。",
         ToolCategory::System,
         RiskLevel::Low,
     )
@@ -1079,7 +1079,7 @@ fn create_blackboard_read_tool() -> Tool {
         "properties": {
             "key": {
                 "type": "string",
-                "description": "要读取的键（可选，不填返回所有）"
+                "description": "要读取的键（可选，不填返回全部）"
             }
         }
     }))

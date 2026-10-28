@@ -411,7 +411,7 @@ impl GoalEvaluator {
         let goal = self.goal.as_ref()?;
 
         let mut prompt = format!(
-            "你是一个目标评估 Judge。请评估以下目标是否已经达成。\n\n\
+            "你是目标评估 Judge。请判断以下目标是否已达成。\n\n\
              ## 目标\n\
              {}\n\n\
              ## 成功条件\n",
@@ -468,7 +468,7 @@ impl GoalEvaluator {
 
         prompt.push_str(
             "\n## 评估要求\n\
-             请评估每个成功条件是否满足，并给出最终结论。\n\
+             请逐条评估成功条件是否满足并给出最终结论。\n\
              输出 JSON 格式：\n\
              ```json\n\
              {\n\
@@ -498,9 +498,7 @@ impl GoalEvaluator {
         evidence: &EvaluationEvidence,
     ) -> String {
         let mut prompt = String::new();
-        prompt.push_str(
-            "你是一个任务完成度评估 Judge。请评估助手的回复是否真正完成了用户的请求。\n\n",
-        );
+        prompt.push_str("你是任务完成度评估 Judge。判断助手回复是否真正完成了用户请求。\n\n");
         prompt.push_str("## 用户请求\n");
         prompt.push_str(user_request);
         prompt.push_str("\n\n## 助手最终回复\n");
@@ -521,10 +519,10 @@ impl GoalEvaluator {
 
         prompt.push_str(
             "\n## 评估要求\n\
-             请评估助手的回复是否真正完成了用户请求。考虑：\n\
+             请判断助手回复是否真正完成了用户请求。考虑：\n\
              1. 用户请求的核心目标是否已达成\n\
-             2. 助手是否只是提问或给出过短的回复而没有实际工作\n\
-             3. 如果需要工具操作，助手是否已执行相关操作\n\n\
+             2. 助手是否只提问或给出过短回复，没有实际工作\n\
+             3. 需要工具操作时，助手是否已执行相关操作\n\n\
              输出 JSON 格式：\n\
              ```json\n\
              {\n\

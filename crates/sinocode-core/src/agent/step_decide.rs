@@ -286,9 +286,9 @@ impl AgentLoop {
                     display_target, cnt
                 );
                 let hint = format!(
-                    "（系统提示）你已连续多次只读/调查同一目标「{}」却始终未产生任何实际文件改动。\
-                     请停止重复读取与重复推导，直接基于你已有的信息做出决定：\
-                     要么立即修改文件以推进任务，要么明确输出最终结论并结束。",
+                    "（系统提示）你已连续多次只读/调查同一目标「{}」，却始终没有实际文件改动。\
+                     请停止重复读取与重复推导，直接基于已有信息做出决定：\
+                     要么立即修改文件推进任务，要么明确输出最终结论并结束。",
                     display_target
                 );
                 self.messages.push(ChatMessage::system(&hint));
@@ -432,7 +432,7 @@ impl AgentLoop {
                 .await;
                 let feedback = format!(
                     "【系统提示】工具调用 \"{name}\" 未执行：上一轮响应命中输出长度上限（finish_reason=length），\
-同批共 {total} 个调用的参数都可能被截断（即使 JSON 看起来完整也可能静默缺参），因此本批全部未执行，\
+同批共 {total} 个调用的参数都可能被截断（即使 JSON 看似完整也可能静默缺参），因此本批全部未执行，\
 请勿假设任何调用已经生效。请重新发起：① 一次只发最关键的调用、减少同批数量；\
 ② 大段内容先用 write_file 落盘而不是塞进参数；③ 确保参数完整后再提交。"
                 );
@@ -524,7 +524,7 @@ impl AgentLoop {
                                 THINK_ONLY_NORMAL, self.state.think_only_retries
                             );
                             self.messages.push(ChatMessage::user(
-                                "你前几次都只进行了思考、没有实际推进任务。现在请转变解决问题的思路：\n1. 不要停留在分析上，优先调用一个具体工具开始行动；\n2. 如果刚才的思路行不通，换一种方法——把任务拆小、或改用其它工具/路径；\n3. 立即调用工具执行，而不是只描述你要做什么。",
+                                "你前几次只进行了思考、没有实际推进任务。请转变思路：\n1. 不要停留在分析上，优先调用一个具体工具开始行动；\n2. 若刚才的思路行不通，换一种方法——把任务拆小、或改用其它工具/路径；\n3. 立即调用工具执行，而不是只描述要做什么。",
                             ));
                         } else {
                             // 普通自愈续跑：仅记日志，不向用户弹黄字
@@ -533,7 +533,7 @@ impl AgentLoop {
                                 self.state.think_only_retries, THINK_ONLY_TOTAL
                             );
                             self.messages.push(ChatMessage::user(
-                                "请基于你的思考继续执行任务，使用可用的工具完成具体操作。不要只描述想法，请直接调用工具。",
+                                "请基于思考继续执行任务，用可用工具完成具体操作。不要只描述想法，请直接调用工具。",
                             ));
                         }
                         self.transition_to(AgentState::BuildingPrompt, None);
@@ -564,7 +564,7 @@ impl AgentLoop {
                                 INVALID_NORMAL, self.state.invalid_retries
                             );
                             self.messages.push(ChatMessage::user(
-                                "你前几次返回的响应都是空的、没有任何内容。现在请转变思路：\n1. 确保每一次回复都包含实质产出——要么调用工具执行具体操作，要么给出明确的进展或结论；\n2. 不要返回空白、只有标点或只有空白字符的回复；\n3. 如果任务已完成，请立即按规范输出总结。",
+                                "你前几次返回的响应都是空的、没有任何内容。请转变思路：\n1. 每次回复都要有实质产出——要么调用工具执行具体操作，要么给出明确的进展或结论；\n2. 不要返回空白、只有标点或只有空白字符的回复；\n3. 若任务已完成，请立即按规范输出总结。",
                             ));
                         } else {
                             warn!(
@@ -572,7 +572,7 @@ impl AgentLoop {
                                 self.state.invalid_retries, INVALID_TOTAL
                             );
                             self.messages.push(ChatMessage::user(
-                                "请继续执行任务。如果任务还未完成，请使用工具继续工作；如果任务已完成，请立即按以下规范输出总结。\n\n".to_string()
+                                "请继续执行任务。若任务还未完成，请用工具继续工作；若已完成，请立即按以下规范输出总结。\n\n".to_string()
                                     + TASK_SUMMARY_INSTRUCTION,
                             ));
                         }
@@ -603,7 +603,7 @@ impl AgentLoop {
                                 TEXT_TOOL_CALL_NORMAL, self.state.text_tool_call_retries
                             );
                             self.messages.push(ChatMessage::user(
-                                "你前几次都用文字描述了要执行的操作、却没有真正调用工具。现在请转变思路：\n1. 不要只描述，立即用真实的工具调用去落实——例如直接调用 list_directory 查看目录、write_file 创建文件；\n2. 写文件请用相对路径（相对于项目根目录），不要用绝对路径；\n3. 先调用一个工具开始行动，而不是把操作写在回复里。",
+                                "你前几次只用文字描述了操作、却没有真正调用工具。请转变思路：\n1. 不要只描述，立即用真实的工具调用落实——例如调用 list_directory 查看目录、write_file 创建文件；\n2. 写文件请用相对路径（相对于项目根目录），不要用绝对路径；\n3. 先调用一个工具开始行动，而不是把操作写在回复里。",
                             ));
                         } else {
                             warn!(
@@ -611,10 +611,9 @@ impl AgentLoop {
                                 self.state.text_tool_call_retries, TEXT_TOOL_CALL_TOTAL
                             );
                             let nudge = "你提到了要执行的操作，但没有实际调用工具。\
-                                         请直接使用可用的工具来完成任务，而不是只描述你要做什么。\
-                                         例如，如果要查看目录结构，请调用 list_directory 工具；\
-                                         如果要创建文件，请调用 write_file 工具。\
-                                         注意：write_file 工具请使用相对路径（相对于项目根目录），不要使用绝对路径。";
+                                         请直接用可用工具完成任务，而不是只描述你要做什么。\
+                                         例如查看目录结构请调用 list_directory，创建文件请调用 write_file。\
+                                         注意：write_file 请使用相对路径（相对于项目根目录），不要使用绝对路径。";
                             self.messages.push(ChatMessage::user(nudge));
                         }
                         self.transition_to(AgentState::BuildingPrompt, None);
@@ -657,9 +656,8 @@ impl AgentLoop {
                                 reason, self.state.failed_retries, FAILED_LIMIT
                             )))
                             .await;
-                        self.messages.push(ChatMessage::user(
-                            "上一次推理遇到了错误，请重新尝试执行任务。",
-                        ));
+                        self.messages
+                            .push(ChatMessage::user("上次推理出错，请重新尝试执行任务。"));
                         self.transition_to(AgentState::BuildingPrompt, None);
                         return Ok(());
                     }
@@ -717,7 +715,7 @@ impl AgentLoop {
             let progress_summary = self.generate_progress_summary();
             let mut reminder = r#"<system-reminder>
 你的对话上下文刚刚被自动压缩（接近 Token 上限）。这是压缩后的恢复阶段。
-不要因为"看不到之前的完整对话"就认为任务已经完成。
+不要因为"看不到之前的完整对话"就认为任务已完成。
 
 "#
             .to_string();
@@ -733,8 +731,8 @@ impl AgentLoop {
             ));
             reminder.push_str(&format!(
                 "请根据以上原始任务目标 + 进度摘要 + 最近的工具结果继续执行任务。\n\
-                 特别注意：如果其中提到「待执行」「计划」「下一步」等未完成的工作项，必须先执行。\n\
-                 你最终的任务总结必须准确反映你本次为上述任务目标实际完成的工作，\n\
+                 特别注意：若其中提到「待执行」「计划」「下一步」等未完成工作项，必须先执行。\n\
+                 你最终的任务总结必须准确反映本次为上述任务目标实际完成的工作，\n\
                  不得输出与任务无关的通用结束语。（剩余额外容忍机会 {} 次）\n\
                  </system-reminder>",
                 self.state.compaction_tolerance_remaining
@@ -925,7 +923,7 @@ impl AgentLoop {
                         .await;
 
                     let feedback = format!(
-                        "工具 '{}' 不存在。{}请只使用本轮工具清单（tools 定义）中提供的工具名，\
+                        "工具 '{}' 不存在。{}请只使用本轮工具清单（tools 定义）中的工具名，\
                          检查拼写后重试；可用工具包括: {}",
                         tc.function.name, suggestion, names_list
                     );
@@ -991,10 +989,10 @@ impl AgentLoop {
                     // 注入最终的强纠正：告知模型可用工具列表 + 强调不要返回无效工具
                     let tool_list = self.executor.registry().names().join(", ");
                     self.messages.push(ChatMessage::user(format!(
-                        "【最终纠正】你连续 3 次返回的工具名都不存在于可用工具列表中。\n\
+                        "【最终纠正】你连续 3 次返回的工具名都不在可用工具列表中。\n\
                          可用工具列表（请从中精确选择工具名）: {}\n\
-                         下次回复时，你必须使用上面列表中的实际工具名调用工具；\n\
-                         若确实不需要调用任何工具，请直接用中文文字回答用户，不要虚构工具名。\n\
+                         下次回复必须使用上面列表中的实际工具名调用工具；\n\
+                         若确实无需调用任何工具，请直接用中文回答用户，不要虚构工具名。\n\
                          再次强调：你只有上面列出的工具可用，没有其他工具。{}",
                         tool_list, aggregated_suggestion
                     )));
@@ -1007,7 +1005,7 @@ impl AgentLoop {
                     "【系统纠正】你上一轮返回的工具调用全部无效，这些工具名在可用工具列表中不存在。\n\
                      可用工具列表（请从中选择）: {}\n\
                      请务必使用上面列表中实际存在的工具名重新发起调用；\n\
-                     若不需要调用任何工具，请直接用文字回答用户。\n\
+                     若无需调用任何工具，请直接用文字回答用户。\n\
                      连续 {} 次全无效后将强制终止任务。{}",
                     names_list, self.state.all_invalid_tool_runs, aggregated_suggestion
                 )));
@@ -1048,7 +1046,7 @@ impl AgentLoop {
                 // 添加模拟工具结果，让模型知道工具调用已被记录为计划
                 for tc in &tool_calls {
                     let plan_feedback = format!(
-                        "[Plan Mode] 工具调用 '{}' 已记录为计划步骤，等待审批后执行。",
+                        "[Plan Mode] 工具调用 '{}' 已记录为计划步骤，待审批后执行。",
                         tc.function.name
                     );
                     self.messages

@@ -284,12 +284,12 @@ impl AgentLoop {
             .join(", ");
         let mut msg = format!(
             "Error: tool '{}' missing required parameter(s): {}. \
-             每个括号组内任一别名补齐即可，例如 (path / file_path / file) 只需给一个。",
+             每组括号内任一别名即可，如 (path / file_path / file) 只需给一个。",
             tool_name, list
         );
         if missing.iter().any(|m| m.contains("new_str")) {
             msg.push_str(
-                "\n若是想删除 old_str 命中的片段，请显式传 \"new_str\": \"\"（空串）；\
+                "\n若要删除 old_str 命中的片段，请显式传 \"new_str\": \"\"（空串）；\
                  省略该参数不构成删除。",
             );
         }

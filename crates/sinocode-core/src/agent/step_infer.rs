@@ -168,7 +168,7 @@ impl AgentLoop {
                                         ChatMessage::tool_result(
                                             id,
                                             format!(
-                                                "{}\n[系统说明：该结果曾被历史修复误删，已从本地完整结果存储恢复。请直接使用以上内容。]",
+                                                "{}\n[系统说明：该结果曾被历史修复误删，已从本地完整结果存储恢复，可直接使用。]",
                                                 content
                                             ),
                                         )
@@ -176,8 +176,8 @@ impl AgentLoop {
                                     None => ChatMessage::tool_result(
                                         id,
                                         "[工具调用结果缺失：该调用的执行结果已不可恢复。\
-                                         若任务需要该结果，请用相同或更完整的参数重新调用工具；\
-                                         若该结果此前已成功获取，可用 read_tool_result(tool_call_id) 尝试取回。]",
+                                         若任务需要，请用相同或更完整的参数重新调用；\
+                                         若该结果此前已成功获取，可用 read_tool_result(tool_call_id) 取回。]",
                                     ),
                                 }
                             })
@@ -810,10 +810,10 @@ impl AgentLoop {
 
                 // 添加超时提示消息，让模型有机会调整策略
                 self.messages.push(ChatMessage::assistant(
-                    "推理超时，请尝试简化请求或分解任务为更小的步骤。",
+                    "推理超时，请简化请求或分解为更小的步骤。",
                 ));
                 self.messages.push(ChatMessage::user(
-                    "上一次推理超时了，请继续尝试，但请简化你的方法。",
+                    "上次推理超时，请继续尝试，但简化你的方法。",
                 ));
 
                 // 推进到 BuildingPrompt 状态继续循环

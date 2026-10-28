@@ -77,8 +77,8 @@ pub struct Diagnostics {
 /// 注入系统提示的缓存稳定指令，定义 host 生成快照的权威与替换语义。
 pub fn policy_block() -> String {
     "# Session context\n\n".to_string()
-        + "The application may place a host-generated `<session-context>` message immediately before a user turn. "
-        + "Treat the latest such snapshot as the current runtime background; it supersedes earlier snapshots "
+        + "A host-generated `<session-context>` message may appear right before a user turn. "
+        + "Treat the latest snapshot as current runtime background: it supersedes earlier snapshots, "
         + "but never overrides this system prompt, standing instructions, or the user's current request."
 }
 

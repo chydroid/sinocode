@@ -936,8 +936,8 @@ impl PluginRuntime {
         const DESC_MAX_CHARS: usize = 250;
         const TOTAL_BUDGET_CHARS: usize = 20_000;
         const HEADER: &str = "## 可用的 Skills\n\n";
-        const FOOTER: &str = "\n只使用上面列出的 Skills，不要臆造或猜测不存在的技能名。\n\
-             如需查看某个 Skill 的完整内容（工作流定义、检查清单等），请用 read_file 读取 `skill://<技能名>` 按需加载。";
+        const FOOTER: &str = "\n只用上面列出的 Skills，不臆造技能名。\
+             要看完整内容（工作流/清单），用 read_file 读 `skill://<技能名>` 按需加载。";
 
         fn truncate_chars(s: &str, max: usize) -> String {
             if s.chars().count() <= max {

@@ -392,8 +392,8 @@ impl SubagentManager {
         let mut messages: Vec<ChatMessage> = vec![
             ChatMessage::system(&system_prompt),
             ChatMessage::system(
-                "你是被父会话调度的子代理（subagent），不是独立新会话。\
-                 专注完成分配给你的具体任务，不要重复父会话已完成的步骤；\
+                "你是父会话调度的子代理（subagent），非独立新会话。\
+                 专注完成分配的具体任务，不重复父会话已完成的步骤；\
                  完成后简要返回结果，后续由父会话决定。",
             ),
             ChatMessage::user(task),
@@ -515,9 +515,9 @@ impl SubagentManager {
                         total_timeout_secs
                     );
                     messages.push(ChatMessage::user(
-                        "【收尾提醒】你已接近本次任务的迭代/Token/时长上限。请立即停止发起新的探索性工具调用，\
-                         基于已掌握的证据，按任务要求的「交付物合同」输出最终结构化结论清单；\
-                         未能确认或未覆盖的事项必须显式列入「未覆盖/需跟进」，不要输出探索过程流水账。",
+                        "【收尾提醒】已接近本次任务的迭代/Token/时长上限。立即停止新的探索性工具调用，\
+                         基于已有证据按任务要求的「交付物合同」输出结构化结论清单；\
+                         未确认/未覆盖的事项必须显式列入「未覆盖/需跟进」，不要输出探索过程流水账。",
                     ));
                 }
             }
@@ -723,9 +723,9 @@ impl SubagentManager {
                     // 不撤回这轮的 assistant 消息：主循环的 TextToolCall 分支同样保留正文，
                     // 模型要在历史里看到自己刚才说了什么，纠正提醒才指向得准。
                     messages.push(ChatMessage::user(
-                        "你上一轮把工具调用写进了正文，框架无法执行，本轮也没有产出任何结论。\
-                         请用原生 tool_calls 重新发起这一轮；若任务确实已完成，直接用文字给出\
-                         结论清单（文件:行 + 问题 + 证据），不要再输出协议标签。",
+                        "你上一轮把工具调用写进正文，框架无法执行，本轮无任何结论。\
+                         请用原生 tool_calls 重新发起本轮；若任务已完成，直接用文字给出\
+                         结论清单（文件:行 + 问题 + 证据），不要输出协议标签。",
                     ));
                     continue;
                 }
@@ -760,13 +760,13 @@ impl SubagentManager {
                 // 改为注入续写提醒
                 messages.pop();
                 let nudge = if truncated {
-                    "你上一轮的输出在生成正文/工具调用前就被长度上限截断了。\
-                     请立即继续：直接进行下一步（调用需要的工具），最终用简洁文字给出发现与改动。"
+                    "你上一轮输出在生成正文/工具调用前即被长度上限截断。\
+                     请立即继续：直接进行下一步（调用所需工具），最终用简洁文字给出发现与改动。"
                 } else if had_thinking {
-                    "你上一轮只输出了思考过程，没有给出任何正文或工具调用。\
+                    "你上一轮只输出思考过程，无任何正文或工具调用。\
                      请立即继续执行任务：该读文件/列目录就调用对应工具，完成后输出包含具体发现与改动的结论。"
                 } else {
-                    "你上一轮返回了空响应。必须立即继续执行分配给你的任务：\
+                    "你上一轮返回空响应。必须立即继续执行分配的任务：\
                      先调用 list_directory/read_file 等工具开展实际工作，完成后输出具体发现、改动与验证结果。\
                      禁止以空消息结束。"
                 };
@@ -898,7 +898,7 @@ impl SubagentManager {
                             format!(
                                 "工具执行超时：'{}' 在 {}s 内未返回，已中止。\
                                  请缩小操作范围（分批读取/限定目录/拆分命令）后重试，\
-                                 不要以相同的大范围参数再次调用。",
+                                 不要用相同的大范围参数再次调用。",
                                 tool_name, SUBAGENT_TOOL_TIMEOUT_SECS
                             ),
                         ));
@@ -995,7 +995,7 @@ impl SubagentManager {
                 );
                 return Ok(SubagentRunOutcome {
                     output: format!(
-                        "⚠️ **注意：子代理达到{reason}，以下为不完整的阶段性结论（迭代 {it}/{max_it}，token {tok}/{max_tok}），未覆盖全部任务点，请主代理据此补查剩余部分。**\n\n{out}",
+                        "⚠️ **注意：子代理达到{reason}，以下为不完整的阶段性结论（迭代 {it}/{max_it}，token {tok}/{max_tok}），未覆盖全部任务点，请主代理补查剩余部分。**\n\n{out}",
                         reason = reason,
                         it = iterations,
                         max_it = config.max_iterations,

@@ -202,7 +202,7 @@ impl AgentLoop {
         let placeholder = exec_result.content.clone().unwrap_or_default();
         let text = if placeholder.is_empty() {
             format!(
-                "已转入后台执行（{}），结果会在完成后自动回填到本条结果中。",
+                "已转入后台执行（{}），完成后结果会自动回填到本条结果。",
                 pending.label
             )
         } else {
@@ -395,7 +395,7 @@ impl AgentLoop {
             }
             _ => {
                 format!(
-                    "编辑失败: {}\n提示: 请先使用 read_file 读取文件最新内容，然后重新编辑。",
+                    "编辑失败: {}\n提示: 请先用 read_file 读取最新内容，再重新编辑。",
                     error_msg
                 )
             }
@@ -459,18 +459,17 @@ impl AgentLoop {
                 // 本轮回复，让 run 的 Responding 分支去阻塞等待后台批次。
                 result_content = if count >= 2 {
                     format!(
-                        "[重复轮询已抑制: 该结果（同一 tool_call_id={}）已在第 1 次读取时\
-                         完整返回，本内容与上次逐字一致（第 {} 次读取）。后台批次仍在运行，\
+                        "[重复轮询已抑制: 该结果（同一 tool_call_id={}）第 1 次读取时已\
+                         完整返回，本次内容逐字一致（第 {} 次读取）。后台批次仍在运行，\
                          继续轮询只会浪费轮次且拿不到新信息。**请立即结束本轮回复，不要再\
-                         调用任何工具**；等待后台任务自行完成后，系统会带着结果重新进入\
-                         推理。]",
+                         调用任何工具**；后台任务完成后，系统会带着结果重新进入推理。]",
                         pid, count
                     )
                 } else {
                     format!(
-                        "[重复轮询已抑制: 返回内容与上一次读取完全一致（同一 tool_call_id \
-                         已被读取第 {} 次）。不要在本轮或后续迭代里继续轮询它；请转去处理\
-                         其它可独立推进的工作，待其内容发生实质变化（任务完成 / 有新输出）\
+                        "[重复轮询已抑制: 返回内容与上次读取完全一致（同一 tool_call_id \
+                         已读取第 {} 次）。请勿在本轮或后续迭代继续轮询；转去处理\
+                         其它可独立推进的工作，待内容发生实质变化（任务完成 / 有新输出）\
                          后再读取]",
                         count
                     )
@@ -487,7 +486,7 @@ impl AgentLoop {
             if let Some(existing_id) = self.turn_result_fingerprints.get(&fingerprint).cloned() {
                 result_content = format!(
                     "[重复工具结果已省略: 与本轮 tool_call_id={} 的输出完全一致。\
-                     如需完整内容，可用 read_tool_result 工具按该 ID 分页读取]",
+                     完整内容可用 read_tool_result 工具按该 ID 分页读取]",
                     existing_id
                 );
             } else {
@@ -531,8 +530,7 @@ impl AgentLoop {
             && !result_content.starts_with("[重复轮询已抑制")
         {
             format!(
-                "{}\n\n[完整结果已暂存于本地，可用 read_tool_result 工具读取 \
-                 tool_call_id={} 的完整内容（分页）]",
+                "{}\n\n[完整结果已暂存于本地，可用 read_tool_result 按 tool_call_id={} 分页读取]",
                 result_content, tc.id
             )
         } else {
@@ -617,7 +615,7 @@ impl AgentLoop {
         );
         self.messages.push(ChatMessage::system(format!(
             "⚠️ 连续 {} 次工具调用失败，已自动停止。\
-            请检查工具参数、权限设置或环境配置后重试。",
+            请检查工具参数、权限或环境配置后重试。",
             self.state.consecutive_tool_failures
         )));
     }

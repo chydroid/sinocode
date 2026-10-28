@@ -819,28 +819,24 @@ pub fn build_tool() -> crate::types::Tool {
         "rhai 脚本源码。可用 API：",
         "tools.grep_lines(path, needle) 流式扫描大文件，返回 {count, first, last, truncated}（**大文件首选**，内存与文件大小无关）；",
         "tools.read_all(path, max_pages) 分页读全文，返回 {text, pages, complete, ok, clipped}（**仅小文件**；",
-        "  clipped=true 表示 text 因超沙箱上限被截断，中间内容已丢失，须改用 grep_lines）；",
-        "tools.page_has_more(text) / tools.page_next(text) 解析 read_file 的分页信号（手写翻页循环时用）；",
-        "tools.invoke(name, args_json) 登记调用并返回序号；",
-        "tools.result(i) 读结果（需等宿主执行完该轮，循环会自动推进）；",
-        "tools.ok(i) 判断成功；",
-        "tools.count() 累计已登记数；",
-        "tools.result_count() 结果数；",
+        "  clipped=true 表示 text 超出沙箱上限被截断、中间内容已丢失，须改用 grep_lines）；",
+        "tools.page_has_more(text) / tools.page_next(text) 解析 read_file 的分页信号；",
+        "tools.invoke(name, args_json) 登记调用并返回序号；tools.result(i) 读结果（等宿主执行完该轮，循环自动推进）；",
+        "tools.ok(i) 判断成功；tools.count() 累计登记数；tools.result_count() 结果数；",
         "sink.text(v) / sink.text_line(v) 追加输出（必须写 sink. 前缀）；",
-        "store.set(k, v) 写入会话级存储；store.load(k) 读取；",
-        "store.remove(k) 删除；store.keys() 列出全部键。",
+        "store.set/k、store.load/k、store.remove/k、store.keys() 读写会话级存储。",
         "args_json 须为合法 JSON 字符串。",
-        "相同 (工具名, 参数) 的 invoke 会自动去重，只执行一次；",
-        "脚本可反复重放求值：某一轮读到结果后若登记了新调用，会继续下一轮，直到没有新调用为止。"
+        "相同 (工具名, 参数) 的 invoke 自动去重，只执行一次；",
+        "脚本可反复重放求值：某轮读到结果后又登记新调用，会继续下一轮，直到没有新调用。"
     );
 
     let tool = Tool::new(
         SCRIPT_TOOL_NAME,
         concat!(
-            "执行一段受限脚本，可多次调用其他工具并在脚本内过滤结果，只把摘要返回给模型。",
-            "适合：需要调用同一工具多次、批量处理、对大输出做筛选聚合，",
-            "或需要在沙箱内统计/检索大文件（用 tools.grep_lines 流式扫描，不把全文搬进上下文）。",
-            "简单场景直接调工具即可，不必用脚本。"
+            "执行受限脚本，可多次调用其他工具并在脚本内过滤结果，只把摘要返回给模型。",
+            "适合重复调用同一工具、批量处理、筛选聚合大输出，或",
+            "在沙箱内统计/检索大文件（用 tools.grep_lines 流式扫描，不把全文搬进上下文）。",
+            "简单场景直接调工具即可。"
         ),
         // v1.0.434 致命 bug 修复：这里**绝不能**用 `ToolCategory::Custom(..)`。
         //
@@ -883,22 +879,21 @@ pub fn build_tool() -> crate::types::Tool {
     tool.default_timeout_secs = 120;
 
     tool.system_prompt_snippet = Some(
-        "批量调用或过滤大输出时用 script：脚本内先 tools.invoke 登记多次调用，再读 tools.result 过滤聚合，最后 sink.text 输出摘要。"
+        "批量调用或过滤大输出时用 script：先 tools.invoke 登记调用，再 tools.result 过滤聚合，最后 sink.text 输出摘要。"
             .to_string(),
     );
 
     tool.usage_guidelines = vec![
-        "tools.invoke 只登记不执行；结果需等该轮工具执行完才可读 —— 脚本会自动进入下一轮，无需模型干预".to_string(),
+        "tools.invoke 只登记不执行；结果等该轮工具执行完才可读，脚本会自动进入下一轮".to_string(),
         "统计/检索大文件用 tools.grep_lines(path, needle)：流式扫描，内存与文件大小无关，\
-         适合日志排查、统计命中数、定位首末条；只有确实需要全文时才用 read_all"
+         适合日志排查、统计命中、定位首末条；确需全文才用 read_all"
             .to_string(),
-        "输出必须写 sink.text(...) —— 写裸 text(...) 会报 Function not found".to_string(),
-        "args 必须是合法 JSON 字符串，形如 {\"path\":\"a.txt\"}（需转义双引号）".to_string(),
-        "store 用于跨 script 调用传数据（如分批读同一目录）；写入仅在脚本成功时提交，\
-         脚本中途失败则丢弃"
+        "输出必须写 sink.text(...)，裸 text(...) 会报 Function not found".to_string(),
+        "args 须为合法 JSON 字符串，形如 {\"path\":\"a.txt\"}（转义双引号）".to_string(),
+        "store 用于跨 script 调用传数据（如分批读同一目录）；仅脚本成功时提交，中途失败则丢弃"
             .to_string(),
-        "整个 script 调用（含所有工具执行与所有轮次）受 timeout_ms 总预算约束；\
-         预算耗尽时脚本仍会拿到已完成调用的结果"
+        "整个 script 调用（含所有工具执行与轮次）受 timeout_ms 总预算约束；\
+         耗尽时仍能拿到已完成调用的结果"
             .to_string(),
     ];
 

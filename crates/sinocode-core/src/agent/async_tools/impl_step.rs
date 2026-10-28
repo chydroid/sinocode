@@ -67,9 +67,8 @@ impl AgentLoop {
                     // 增强反馈消息：明确告诉模型发生了什么以及如何修复
                     let feedback = if tc.function.name.is_empty() {
                         "[工具调用错误] 工具名为空，无法执行。\
-                         这可能是因为流式响应中断或工具调用格式不正确。\
-                         请检查可用的工具列表，然后重新发起正确的工具调用。\
-                         确保使用正确的工具名和参数格式。"
+                         可能是流式响应中断或调用格式不正确。\
+                         请检查可用工具列表后，用正确的工具名与参数格式重新调用。"
                     } else {
                         "[工具调用错误] 工具调用 ID 为空，无法执行。\
                          请重新发起工具调用。"
@@ -160,7 +159,7 @@ impl AgentLoop {
                     } else {
                         self.messages.push(ChatMessage::tool_result(
                             &tc.id,
-                            "[已暂停，等待用户对 ask_user 的回答后继续]",
+                            "[已暂停，待用户回答 ask_user 后继续]",
                         ));
                     }
                 }
@@ -452,7 +451,7 @@ impl AgentLoop {
                                     {
                                         let dedup_msg = format!(
                                             "[重复工具调用已跳过: 本轮已用相同参数成功执行过 tool_call_id={}，\
-                                             结果相同。如需查看完整内容，可用 read_tool_result 工具读取该 ID]",
+                                             结果相同。可用 read_tool_result 工具按该 ID 读取完整内容]",
                                             prev_id
                                         );
                                         warn!(
@@ -467,8 +466,7 @@ impl AgentLoop {
                                     if let Some(first_id) = layer_scheduled.get(&dup_key).cloned() {
                                         let dedup_msg = format!(
                                             "[重复工具调用已合并: 本批并行调用与 tool_call_id={} 参数一致，\
-                                             已合并执行，以该调用的结果为准。如需查看完整内容，\
-                                             可用 read_tool_result 工具读取该 ID]",
+                                             已合并执行，以该调用的结果为准。可用 read_tool_result 工具按该 ID 读取完整内容]",
                                             first_id
                                         );
                                         warn!(
@@ -739,7 +737,7 @@ impl AgentLoop {
                     if let Some(prev_id) = self.turn_executed_calls.get(&dup_key).cloned() {
                         let dedup_msg = format!(
                             "[重复工具调用已跳过: 本轮已用相同参数成功执行过 tool_call_id={}，\
-                             结果相同。如需查看完整内容，可用 read_tool_result 工具读取该 ID]",
+                             结果相同。可用 read_tool_result 工具按该 ID 读取完整内容]",
                             prev_id
                         );
                         warn!(
@@ -860,7 +858,7 @@ impl AgentLoop {
                         reason
                     );
                     let error_feedback = format!(
-                        "工具 '{}' 执行被拒绝: {}\n建议: 尝试使用其他方法完成任务",
+                        "工具 '{}' 执行被拒绝: {}\n建议: 换用其他方法完成任务",
                         tc.function.name, reason
                     );
                     self.messages
@@ -990,7 +988,7 @@ impl AgentLoop {
                 self.messages.push(ChatMessage::tool_result(
                     &tc.id,
                     format!(
-                        "{}\n[系统说明：该结果曾被历史修复误删，已从本地完整结果存储恢复。请直接使用以上内容。]",
+                        "{}\n[系统说明：该结果曾被历史修复误删，已从本地完整结果存储恢复，请直接使用。]",
                         content
                     ),
                 ));
@@ -1135,11 +1133,10 @@ impl AgentLoop {
                 // forced_continue_msg 统一，确保模型能看到进度摘要，同时不污染 Tier1 静态前缀。
                 if !progress_summary.is_empty() {
                     let continue_msg = format!(
-                        "<system-reminder>\n你的对话上下文刚刚被强制压缩（Token 接近硬上限）。\n\
-                         以下是压缩前生成的进度摘要，帮助你回忆任务上下文以继续执行：\n\n\
+                        "<system-reminder>\n你的对话上下文刚被强制压缩（Token 接近硬上限）。\n\
+                         以下是压缩前生成的进度摘要，用于回忆任务上下文：\n\n\
                          === 压缩前进度摘要 ===\n{}\n=== 压缩前进度摘要（结束） ===\n\n\
-                         请基于以上摘要和最近的工具结果继续执行任务；\
-                         若摘要中提到了任何挂起的工作项，请先完成它们。\n</system-reminder>",
+                         请基于摘要和最近的工具结果继续执行；摘要中若有挂起的工作项，请先完成。\n</system-reminder>",
                         progress_summary
                     );
                     self.messages.push(ChatMessage::user(continue_msg));
@@ -1255,7 +1252,7 @@ impl AgentLoop {
         let mut summary = String::new();
         summary.push_str("# 任务进度摘要（Checkpoint Rebuild）\n\n");
         summary.push_str(&format!(
-            "> 此摘要由系统在上下文压缩时自动生成，用于保留任务上下文。\n\
+            "> 系统在上下文压缩时自动生成，用于保留任务上下文。\n\
              > 迭代进度: {}/{}\n\
              > 工具调用次数: {}\n\
              > Token 使用: input={}, output={}\n\n",
@@ -1312,7 +1309,7 @@ impl AgentLoop {
                     summary.push_str(line);
                     summary.push('\n');
                 }
-                summary.push_str("\n以上任务尚未完成，你必须继续执行，不能结束任务。\n\n");
+                summary.push_str("\n以上任务未完成，必须继续执行，不能结束任务。\n\n");
             }
         } else {
             let total_tasks = self.task_tree.total_count();
@@ -1339,13 +1336,12 @@ impl AgentLoop {
                             t.status.as_str()
                         ));
                     }
-                    summary.push_str("\n以上任务尚未完成，你必须继续执行，不能结束任务。\n\n");
+                    summary.push_str("\n以上任务未完成，必须继续执行，不能结束任务。\n\n");
                 }
                 if incomplete.is_empty() && rate < 100.0 {
                     // 所有子任务标记完成，但完成率未满（可能是任务树本身的统计问题）
                     summary.push_str("### ⚠️ 注意\n");
-                    summary
-                        .push_str("所有子任务显示已完成，但请自行确认是否真正完成了所有工作。\n\n");
+                    summary.push_str("所有子任务显示已完成，请自行确认是否真正完成全部工作。\n\n");
                 }
             }
         }
@@ -1575,7 +1571,7 @@ impl AgentLoop {
         }
         if !completed_work.is_empty() {
             // 添加明确标注：此列表仅为进度参考，不是任务完成判定
-            summary.push_str("## 已完成的工作（仅为进度参考，不代表任务已完成）\n");
+            summary.push_str("## 已完成的工作（仅供参考，不代表任务已完成）\n");
             let limit = completed_work.len().min(10);
             for w in &completed_work[..limit] {
                 summary.push_str(&format!("- {}\n", w));
@@ -1623,13 +1619,13 @@ impl AgentLoop {
         summary.push_str("## 续行指令\n");
         summary.push_str(
             "【重要】上下文已被压缩，以上是任务进度摘要，**不代表任务已完成**。\n\
-             你必须基于以下几点判断任务是否完成：\n\
-             1. 用户原始请求是否已被完全实现\n\
+             判断任务是否完成：\n\
+             1. 用户原始请求是否已完全实现\n\
              2. 所有功能是否已编码并验证\n\
              3. 是否还有未解决的问题或未完成的子任务\n\n\
-             如果任务**尚未完成**，请继续使用工具（read_file、write_file、run_command 等）执行下一步工作。\n\
-             如果任务**确实已完成**，请先用工具验证（如运行测试、检查文件），确认无误后再输出总结。\n\
-             不要因为看到上方的进度摘要就判定任务完成——那只是历史信息，不是完成判定。\n",
+             若任务**尚未完成**，请继续用工具（read_file、write_file、run_command 等）执行下一步；\n\
+             若**确实已完成**，请先用工具验证（如运行测试、检查文件），确认无误后再输出总结。\n\
+             不要因上方摘要就判定任务完成——那只是历史信息，不是完成判定。\n",
         );
 
         summary
@@ -1748,11 +1744,10 @@ impl AgentLoop {
         // 注入任务重试提示到 messages
         let retry_hint = format!(
             "\n【任务重试 {}/{}】\n\
-             上一次任务执行遇到错误: {}\n\
-             已重置所有步骤级重试计数器和断路器状态。\
-             请重新评估任务状态，从上次失败的地方继续，\
-             或尝试不同的方法完成任务。\
-             如果任务确实无法完成，请明确说明原因。",
+             上次执行遇到错误: {}\n\
+             已重置步骤级重试计数器与断路器状态。\
+             请重新评估任务状态，从上次失败处继续，或换一种方法；\
+             确实无法完成时请明确说明原因。",
             self.state.task_retry_count, MAX_TASK_RETRY, error_msg
         );
         self.messages.push(ChatMessage::system(&retry_hint));
@@ -1876,8 +1871,8 @@ impl AgentLoop {
             }
             forced_continue_msg.push_str(&format!(
                 r#"<system-reminder>
-你的对话上下文因连续多次压缩后被强制截断（只保留系统提示与最近消息）。
-上面的"原始用户任务目标"是你最初收到的完整任务，作为硬性目标必须继续完成、不得偏离。
+你的对话上下文因连续多次压缩后被强制截断（仅保留系统提示与最近消息）。
+上面的"原始用户任务目标"是你最初收到的完整任务，是硬性目标，必须继续完成、不得偏离。
 以下是压缩前保留的进展摘要与系统进度摘要：
 
 === 压缩前进展摘要 ===
@@ -1888,12 +1883,12 @@ impl AgentLoop {
 {}
 
 请根据以上"原始任务目标 + 压缩摘要 + 系统进度摘要 + 最近的工具结果"继续执行任务。
-不要因为"看不到之前的完整对话"就认为任务已经完成。
-特别注意：如果摘要、进度摘要或任务目标中提到了"待执行"、"计划执行"、"下一步"
-或任何挂起的工作项，你必须先执行它们，不能跳过。
-你最终的任务总结必须准确反映你本次为上述任务目标实际完成的工作，
+不要因为"看不到之前的完整对话"就认为任务已完成。
+特别注意：摘要、进度摘要或任务目标中若提到"待执行"、"计划执行"、"下一步"
+或任何挂起工作项，必须先执行，不能跳过。
+最终的任务总结必须准确反映你本次为该任务目标实际完成的工作，
 不得输出与任务目标无关的通用结束语。
-只有当你确认所有用户需求都已满足、所有代码修改都已验证成功后，才可以停止。
+只有确认所有用户需求已满足、所有代码修改已验证成功，才可以停止。
 </system-reminder>"#,
                 compacted_summary_text, progress_summary
             ));
@@ -2150,9 +2145,9 @@ impl AgentLoop {
         }
         forced_continue_msg.push_str(&format!(
             r#"<system-reminder>
-你的对话上下文刚刚被自动压缩（因为接近 Token 上限）。
-上面的"原始用户任务目标"是你最初收到的完整任务，作为硬性目标必须继续完成、不得偏离。
-压缩保留了以下摘要（这是你自己在上文写的，代表压缩前的完整进展）：
+你的对话上下文刚被自动压缩（接近 Token 上限）。
+上面的"原始用户任务目标"是你最初收到的完整任务，是硬性目标，必须继续完成、不得偏离。
+压缩保留了以下摘要（你自己在上文所写，代表压缩前的完整进展）：
 
 === 压缩前进展摘要 ===
 {}
@@ -2162,12 +2157,12 @@ impl AgentLoop {
 {}
 
 请根据以上"原始任务目标 + 压缩摘要 + 系统进度摘要 + 最近的工具结果"继续执行任务。
-不要因为"看不到之前的完整对话"就认为任务已经完成。
-特别注意：如果摘要、进度摘要或任务目标中提到了"待执行"、"计划执行"、"下一步"
-或任何挂起的工作项，你必须先执行它们，不能跳过。
-你最终的任务总结必须准确反映你本次为上述任务目标实际完成的工作，
+不要因为"看不到之前的完整对话"就认为任务已完成。
+特别注意：摘要、进度摘要或任务目标中若提到"待执行"、"计划执行"、"下一步"
+或任何挂起工作项，必须先执行，不能跳过。
+最终的任务总结必须准确反映你本次为该任务目标实际完成的工作，
 不得输出与任务目标无关的通用结束语。
-只有当你确认所有用户需求都已满足、所有代码修改都已验证成功后，才可以停止。
+只有确认所有用户需求已满足、所有代码修改均已验证成功，才可以停止。
 </system-reminder>"#,
             compacted_summary_text, progress_summary_before
         ));

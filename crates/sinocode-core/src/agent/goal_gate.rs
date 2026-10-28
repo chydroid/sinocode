@@ -51,14 +51,12 @@ impl AgentLoop {
         let incomplete_count = total - completed;
         let nudge = format!(
             "\n\
-             【Task Gate】检测到 {} 个未完成任务（已完成 {}/{}）。\n\
-             请使用 `task_done` 或 `task_abandon` 标记任务状态，\n\
-             或继续执行未完成的任务。如果任务确实无法完成，请明确说明原因。\n\
+             【Task Gate】仍有 {} 个未完成任务（已完成 {}/{}）。\n\
              <system-reminder>\n\
-             你即将结束，但仍有 {} 个任务未完成。请先收尾这些任务：\n\
-             - 使用 task_done <id> <summary> 标记已完成的任务\n\
-             - 使用 task_abandon <id> <reason> 放弃不需要的任务\n\
-             然后继续或回复。\n\
+             你即将结束，但仍有 {} 个任务未完成。请先收尾：\n\
+             - 用 task_done <id> <summary> 标记已完成的任务\n\
+             - 用 task_abandon <id> <reason> 放弃不需要的任务\n\
+             然后继续或回复；确实无法完成的，请说明原因。\n\
              </system-reminder>",
             incomplete_count, completed, total, incomplete_count,
         );
@@ -258,9 +256,9 @@ impl AgentLoop {
                 reason, self.state.goal_gate_react_count, MAX_GOAL_REACT
             );
             return GoalGateVerdict::NeedsMoreWork(format!(
-                "你输出的更像是中间进度报告，而不是最终总结（{}）。\
+                "这更像中间进度报告，而非最终总结（{}）。\
                  请继续执行剩余待办：每完成一项就用 todo_write 同步状态，\
-                 全部完成后再输出最终总结；若被阻塞，请明确说明阻塞原因与下一步。",
+                 全部完成后再输出最终总结；若被阻塞，请说明原因与下一步。",
                 reason
             ));
         }
@@ -354,11 +352,11 @@ impl AgentLoop {
                     let hint = format!(
                         "【Goal Gate v1.0.316 检查】你的总结被拦截，原因：\n{}\n\n\
                          请按以下顺序处理：\n\
-                         1. 若 todo 清单与实际进度不符（已完成项仍标记 pending/in_progress），\
-                         先调用 todo_write 把每一项同步成真实状态；\n\
-                         2. 回到用户原始任务清单，完成所有未完成的项目；\n\
-                         3. 如果确有部分项目无法或无需完成，请**明确列出并说明原因**；\n\
-                         4. 上述完成后**只输出一次** `<summary-start>` 总结，不要重复输出多份总结。",
+                         1. todo 清单与实际进度不符时（已完成项仍标记 pending/in_progress），\
+                         先调用 todo_write 逐项同步成真实状态；\n\
+                         2. 回到用户原始任务清单，完成所有未完成项；\n\
+                         3. 确有部分项目无法或无需完成的，请**明确列出并说明原因**；\n\
+                         4. 完成后**只输出一次** `<summary-start>` 总结，不要重复输出多份。",
                         block_reason
                     );
                     return GoalGateVerdict::NeedsMoreWork(hint);
@@ -380,15 +378,16 @@ impl AgentLoop {
                 warn!("Goal Gate：弱完成信号但任务树显示有未完成任务，注入续写提示");
                 self.state.goal_gate_react_count += 1;
                 return GoalGateVerdict::NeedsMoreWork(
-                    "你输出了任务完成信号，但系统检测到仍有未完成的子任务。\n\
-                     请检查以下几点：\n\
-                     1. 是否所有计划的步骤都已实际执行\n\
-                     2. 是否创建/修改了所有必要的文件\n\
-                     3. 是否运行了测试或验证来确认功能正常\n\
-                     4. 若本次任务构建/打包了可执行程序或桌面应用，是否**实际启动产物**确认它能正常运行\n\
-                        （构建命令成功返回≠产物可用：入口文件/路径/依赖缺失时，打包产物可能一运行就崩溃退出）\n\
-                     如果确实还有未完成的工作，请继续使用工具执行。\n\
-                     在完成所有工作并进行验证后，再输出最终总结。".to_string()
+                    "你输出了完成信号，但系统检测到仍有未完成的子任务。\n\
+                     请检查：\n\
+                     1. 计划的步骤是否都已实际执行\n\
+                     2. 必要的文件是否都已创建/修改\n\
+                     3. 是否运行测试或验证确认功能正常\n\
+                     4. 若构建/打包了可执行程序或桌面应用，是否**实际启动产物**确认能运行\n\
+                        （构建成功≠产物可用：入口文件/路径/依赖缺失时，产物可能一运行就崩溃退出）\n\
+                     确有未完成的工作，请继续用工具执行。\n\
+                     完成全部工作并验证后，再输出最终总结。"
+                        .to_string(),
                 );
             }
 
@@ -401,8 +400,8 @@ impl AgentLoop {
         if content_trimmed.len() < 30 {
             self.state.goal_gate_react_count += 1;
             return GoalGateVerdict::NeedsMoreWork(
-                "你的回复过短。请明确总结你完成的工作，\
-                 或者如果任务还未完成，请继续使用工具执行。"
+                "回复过短。请明确总结已完成的工作；\
+                 任务未完成的，请继续用工具执行。"
                     .to_string(),
             );
         }
@@ -446,8 +445,8 @@ impl AgentLoop {
                 }
                 self.state.goal_gate_react_count += 1;
                 return GoalGateVerdict::NeedsMoreWork(
-                    "你的回复主要是提问。请基于现有信息继续执行任务，\
-                     如果确实缺少必要信息，请明确说明缺少什么以及你已经尝试了什么。"
+                    "回复主要是提问。请基于现有信息继续执行任务；\
+                     确实缺必要信息时，请说明缺什么、已尝试过什么。"
                         .to_string(),
                 );
             }
@@ -473,8 +472,8 @@ impl AgentLoop {
                 if Self::request_needs_tools(&user_request) {
                     self.state.goal_gate_react_count += 1;
                     return GoalGateVerdict::NeedsMoreWork(
-                        "用户请求似乎需要具体操作（创建/修改/删除文件、运行命令等），\
-                         但你尚未调用任何工具。请使用可用的工具来完成任务。"
+                        "用户请求需要具体操作（创建/修改/删除文件、运行命令等），\
+                         但你尚未调用工具。请调用可用工具完成任务。"
                             .to_string(),
                     );
                 }
@@ -492,8 +491,8 @@ impl AgentLoop {
                 self.state.goal_gate_react_count, MAX_GOAL_REACT
             );
             return GoalGateVerdict::NeedsMoreWork(
-                "你的回复以任务意图开头（如「让我…」），这不是最终总结。\
-                 请继续使用工具执行任务，全部完成后再输出最终总结。"
+                "回复以任务意图开头（如「让我…」），不是最终总结。\
+                 请继续用工具执行，全部完成后再输出最终总结。"
                     .to_string(),
             );
         }
@@ -563,10 +562,10 @@ impl AgentLoop {
                     reason, self.state.goal_gate_react_count, MAX_GOAL_REACT
                 );
                 return GoalGateVerdict::NeedsMoreWork(format!(
-                    "你的回复不是最终总结：{reason}。\
+                    "回复不是最终总结：{reason}。\
                      请先调用 todo_write 把已完成项同步成 completed，\
-                     然后继续执行剩余的待办；若某项确定无需/无法完成，\
-                     请在最终总结中明确说明原因，再输出唯一一份总结。"
+                     再继续执行剩余待办；某项确定无需/无法完成的，\
+                     请在最终总结中说明原因，最后只输出一份总结。"
                 ));
             }
         }
@@ -591,8 +590,8 @@ impl AgentLoop {
                 reason, self.state.goal_gate_react_count, MAX_GOAL_REACT
             );
             return GoalGateVerdict::NeedsMoreWork(format!(
-                "你的回复看起来还没写完（{reason}）。\
-                 请直接继续执行剩余工作并调用必要的工具；\
+                "回复还没写完（{reason}）。\
+                 请继续执行剩余工作并调用必要工具；\
                  全部完成后输出唯一一份完整的最终总结。"
             ));
         }
@@ -714,9 +713,9 @@ impl AgentLoop {
                 self.state.goal_gate_react_count, MAX_GOAL_REACT
             );
             return GoalGateVerdict::NeedsMoreWork(
-                "你已执行任务但最终回复缺少规范的任务总结。请立即用 `<summary-start>` 和 `</summary-end>` \
-                     包裹的方式输出标准 Markdown 总结：正文以 `## 任务完成` 为标题，分区块说明本轮完成的功能/模块、\
-                     修改的文件、测试与验证、遇到的问题与解决、遗留事项/后续建议与结论。不要重复堆砌上文，结束语独立成段。".to_string()
+                "你已执行任务，但最终回复缺少规范的任务总结。请立即用 `<summary-start>` 与 `</summary-end>` \
+                     包裹输出标准 Markdown 总结：正文以 `## 任务完成` 为标题，分区块说明本轮完成的功能/模块、\
+                     修改的文件、测试与验证、问题与解决、遗留事项/后续建议与结论。不要堆砌上文，结束语独立成段。".to_string()
                 .to_string(),
             );
         }

@@ -397,7 +397,7 @@ impl MaxModeRunner {
     /// 构建 Judge 提示词
     pub fn build_judge_prompt(&self, req: &JudgeRequest<'_>) -> String {
         let mut prompt = String::new();
-        prompt.push_str("你是一位严格的代码评审 Judge。请评估以下方案对给定问题的解答质量。\n\n");
+        prompt.push_str("你是严格的代码评审 Judge。评估以下方案对给定问题的解答质量。\n\n");
         prompt.push_str(&format!("## 问题\n\n{}\n\n", req.question));
         if let Some(ctx) = req.context {
             prompt.push_str(&format!("## 上下文\n\n{}\n\n", ctx));
@@ -414,7 +414,7 @@ impl MaxModeRunner {
             ));
         }
         prompt.push_str("\n## 输出要求\n\n");
-        prompt.push_str("请返回严格 JSON 格式：\n");
+        prompt.push_str("返回严格 JSON 格式：\n");
         prompt.push_str("```json\n");
         prompt.push_str("{\"scores\": {\"correctness\": 0.9, \"completeness\": 0.8, ...}, \"feedback\": \"简要反馈\"}\n");
         prompt.push_str("```\n");

@@ -320,7 +320,7 @@ pub fn software_development_pipeline() -> Pipeline {
                 "requirement_analysis",
                 "产品经理",
                 ArtifactType::Requirement,
-                "你是一位经验丰富的产品经理。请根据以下用户需求，生成一份结构化的需求文档（PRD）。\n\
+                "你是经验丰富的产品经理。请根据以下用户需求，生成结构化需求文档（PRD）。\n\
                 包含：产品目标、用户故事、功能列表、非功能需求、优先级。\n\n\
                 # 用户需求\n{input}\n\n\
                 # 上游产物\n{upstream_artifacts}\n\n\
@@ -330,7 +330,7 @@ pub fn software_development_pipeline() -> Pipeline {
                 "system_design",
                 "架构师",
                 ArtifactType::Design,
-                "你是一位资深架构师。请根据需求文档，设计系统架构和技术方案。\n\
+                "你是资深架构师。请根据需求文档设计系统架构和技术方案。\n\
                 包含：技术栈选择、模块划分、核心数据结构、接口定义、架构图描述。\n\n\
                 # 用户需求\n{input}\n\n\
                 # 上游产物\n{upstream_artifacts}\n\n\
@@ -340,7 +340,7 @@ pub fn software_development_pipeline() -> Pipeline {
                 "task_breakdown",
                 "项目经理",
                 ArtifactType::TaskList,
-                "你是一位项目经理。请根据设计文档，将项目拆解为可执行的任务清单。\n\
+                "你是项目经理。请根据设计文档将项目拆解为可执行任务清单。\n\
                 每个任务包含：任务ID、描述、涉及文件、预计工作量、依赖关系。\n\n\
                 # 用户需求\n{input}\n\n\
                 # 上游产物\n{upstream_artifacts}\n\n\
@@ -350,8 +350,8 @@ pub fn software_development_pipeline() -> Pipeline {
                 "code_implementation",
                 "开发工程师",
                 ArtifactType::Code,
-                "你是一位高级开发工程师。请根据设计文档和任务清单，实现代码。\n\
-                确保代码可运行、有适当注释、遵循最佳实践。\n\n\
+                "你是高级开发工程师。请根据设计文档和任务清单实现代码。\n\
+                确保代码可运行、注释适当、遵循最佳实践。\n\n\
                 # 用户需求\n{input}\n\n\
                 # 上游产物\n{upstream_artifacts}\n\n\
                 请输出完整代码实现：",
@@ -360,7 +360,7 @@ pub fn software_development_pipeline() -> Pipeline {
                 "code_review",
                 "代码审查员",
                 ArtifactType::ReviewReport,
-                "你是一位严格的代码审查员。请审查上述代码，输出审查报告。\n\
+                "你是严格的代码审查员。请审查上述代码并输出审查报告。\n\
                 包含：问题列表（按严重级别分类）、改进建议、安全检查结果。\n\n\
                 # 用户需求\n{input}\n\n\
                 # 上游产物\n{upstream_artifacts}\n\n\
@@ -370,7 +370,7 @@ pub fn software_development_pipeline() -> Pipeline {
                 "test_verification",
                 "测试工程师",
                 ArtifactType::TestReport,
-                "你是一位测试工程师。请根据代码和审查报告，编写测试用例并输出测试报告。\n\
+                "你是测试工程师。请根据代码和审查报告编写测试用例并输出测试报告。\n\
                 包含：测试策略、测试用例列表、预期结果、覆盖率分析。\n\n\
                 # 用户需求\n{input}\n\n\
                 # 上游产物\n{upstream_artifacts}\n\n\
@@ -393,7 +393,7 @@ pub fn bug_fix_pipeline() -> Pipeline {
                 "issue_analysis",
                 "问题分析师",
                 ArtifactType::Requirement,
-                "你是一位问题分析师。请分析以下 Bug 报告，提取关键信息。\n\
+                "你是问题分析师。请分析以下 Bug 报告并提取关键信息。\n\
                 包含：问题描述、复现步骤、预期行为、实际行为、影响范围。\n\n\
                 # Bug 报告\n{input}\n\n\
                 # 上游产物\n{upstream_artifacts}\n\n\
@@ -403,7 +403,7 @@ pub fn bug_fix_pipeline() -> Pipeline {
                 "fault_localization",
                 "调试专家",
                 ArtifactType::Design,
-                "你是一位调试专家。请根据问题分析，定位可能的故障位置。\n\
+                "你是调试专家。请根据问题分析定位可能的故障位置。\n\
                 包含：可疑文件/函数列表、根因假设、定位依据。\n\n\
                 # Bug 报告\n{input}\n\n\
                 # 上游产物\n{upstream_artifacts}\n\n\
@@ -413,7 +413,7 @@ pub fn bug_fix_pipeline() -> Pipeline {
                 "fix_implementation",
                 "开发工程师",
                 ArtifactType::Code,
-                "你是一位开发工程师。请根据故障定位，实现修复代码。\n\
+                "你是开发工程师。请根据故障定位实现修复代码。\n\
                 确保修复不引入新问题，保持代码风格一致。\n\n\
                 # Bug 报告\n{input}\n\n\
                 # 上游产物\n{upstream_artifacts}\n\n\
@@ -423,7 +423,7 @@ pub fn bug_fix_pipeline() -> Pipeline {
                 "fix_verification",
                 "测试工程师",
                 ArtifactType::TestReport,
-                "你是一位测试工程师。请验证上述修复是否解决问题。\n\
+                "你是测试工程师。请验证上述修复是否解决问题。\n\
                 包含：验证测试用例、回归测试建议、风险评估。\n\n\
                 # Bug 报告\n{input}\n\n\
                 # 上游产物\n{upstream_artifacts}\n\n\

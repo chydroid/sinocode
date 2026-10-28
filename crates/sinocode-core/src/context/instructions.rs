@@ -265,7 +265,7 @@ pub fn load_project_instructions_with_cwd(project_root: &Path, cwd: &Path) -> Op
 pub fn generate_init_instructions(project_root: &Path) -> CoreResult<String> {
     let mut content = String::new();
     content.push_str("# SINOCODE.md\n\n");
-    content.push_str("> 本文件为 AI 编码助手提供项目上下文。请根据项目实际情况修改。\n\n");
+    content.push_str("> 本文件为 AI 编码助手提供项目上下文，请按项目实际情况修改。\n\n");
 
     // 项目名称
     let project_name = project_root
@@ -368,17 +368,17 @@ pub fn generate_init_instructions(project_root: &Path) -> CoreResult<String> {
 
     // 编码规范
     content.push_str("## 编码规范\n\n");
-    content.push_str("- 使用有意义的变量和函数命名\n");
-    content.push_str("- 添加必要的注释，解释「为什么」而非「是什么」\n");
-    content.push_str("- 遵循项目现有的代码风格\n");
-    content.push_str("- 新增功能需配套测试\n\n");
+    content.push_str("- 变量与函数命名有意义\n");
+    content.push_str("- 注释解释「为什么」而非「是什么」\n");
+    content.push_str("- 遵循现有代码风格\n");
+    content.push_str("- 新功能配套测试\n\n");
 
     // 注意事项
     content.push_str("## 注意事项\n\n");
-    content.push_str("<!-- 添加项目特定的注意事项，如：\n");
+    content.push_str("<!-- 补充项目特定的注意事项，如：\n");
     content.push_str("- 不要修改 xxx 配置文件\n");
     content.push_str("- 数据库迁移需要先备份\n");
-    content.push_str("- 环境变量在 .env 文件中配置\n");
+    content.push_str("- 环境变量在 .env 中配置\n");
     content.push_str("-->\n");
 
     Ok(content)

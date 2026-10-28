@@ -35,7 +35,7 @@ pub(crate) async fn inline_completion(
     let context = lines[start_line..end_line].join("\n");
 
     let prompt = format!(
-        "你是一名 {} 编程助手。请根据以下光标位置的上下文，只给出接下来要补全的代码片段，不要解释，不要重复已有内容。\n\n文件: {}\n上下文:\n{}{}\n\n光标位于第 {} 行第 {} 列。请只输出补全代码:",
+        "你是 {} 编程助手。根据以下光标处上下文，给出接下来要补全的代码片段，不解释，不重复已有内容。\n\n文件: {}\n上下文:\n{}{}\n\n光标位于第 {} 行第 {} 列，只输出补全代码:",
         language,
         request.file_path,
         context,
@@ -152,7 +152,7 @@ pub(crate) async fn inline_edit(
                 .to_string()
         });
     let prompt = format!(
-        "你是一名 {} 编程专家。请根据以下指令修改选中的代码。只返回修改后的完整代码，不要解释，不要使用 markdown 代码块标记。\n\n指令：{}\n\n代码：\n{}",
+        "你是 {} 编程专家。按以下指令修改选中代码，只返回修改后的完整代码，不解释，不使用 markdown 代码块标记。\n\n指令：{}\n\n代码：\n{}",
         language, request.instruction, request.selected_text
     );
 

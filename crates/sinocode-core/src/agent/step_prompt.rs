@@ -99,8 +99,8 @@ impl AgentLoop {
             let (pending, in_progress, completed, total) = self.extract_todo_write_status();
             if total > 0 {
                 todo_progress_hint = Some(format!(
-                    "【当前任务进度】\n已完成: {} | 进行中: {} | 待完成: {} | 总计: {}\n\
-                     工作时记得更新 todo_write 状态，结束前确认所有待完成项都已处理。",
+                    "【当前任务进度】\n完成 {} | 进行中 {} | 待完成 {} | 总计 {}\n\
+                     记得更新 todo_write；结束前确认待完成项都已处理。",
                     completed, in_progress, pending, total
                 ));
                 debug!(
@@ -390,7 +390,7 @@ impl AgentLoop {
              操作系统: {} | Shell: {}\n\
              命令语法: {}；{}\n\
              项目根目录(沙箱根): {}\n\
-             文件路径必须基于项目根目录构造，臆造其他顶级路径（/Users/xxx、~/xxx 等）会被沙箱拦截。\n\
+             路径必须基于项目根目录；臆造其他顶级路径（/Users/xxx、~/xxx 等）会被沙箱拦截。\n\
              当前日期: {}",
             os_display,
             shell_display,
@@ -432,7 +432,7 @@ impl AgentLoop {
             None => self.model_name().to_string(),
         };
         dynamic_parts.push(format!(
-            "\n\n[[当前模型]]\n你当前运行使用的模型名称是: {}。被问\"当前用的什么模型/你是什么模型\"时如实回答该名称，不要虚构其他模型身份。",
+            "\n\n[[当前模型]]\n当前模型: {}。被问「用什么模型」时如实回答，不要虚构其他身份。",
             resolved_model
         ));
 
@@ -566,8 +566,8 @@ impl AgentLoop {
         // 格式参考而非真实任务，避免模型将压缩后残留的 few-shot 误当作已完成任务。
         if self.context.compaction_count() > 0 {
             dynamic_parts.push(
-                "\n\n⚠️ 上下文已压缩：few-shot 教学示例（name=fewshot）仅用于格式参考，\
-                 不是真实用户任务。请以压缩摘要和最近真实对话为依据执行。"
+                "\n\n⚠️ 上下文已压缩：few-shot 示例仅作格式参考，不是真实任务；\
+                 以压缩摘要和最近真实对话为准。"
                     .to_string(),
             );
         }

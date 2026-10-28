@@ -313,15 +313,15 @@ impl AgentLoop {
             return None;
         }
         let directive = if record.state_recheck {
-            "重新读取当前文件内容，基于最新内容构造新的 old_string；\
+            "重新读取文件，按最新内容构造新的 old_string；\
              用 multi_edit 处理相关改动，或更换定位锚点"
         } else {
             "更换 old_string 锚点 / 改用多文件编辑 / 直接重写整段，不要用相同参数重试"
         };
         Some(format!(
             "[loop guard] 写工具 '{}' 的这条 old_string 锚点已连续失败 {} 次（分类: {}）。\
-             锚点已过期或不再唯一，继续重试同一 anchor 不会成功。请{directive}，\
-             或把当前遇到的阻塞原因写进最终答复。",
+             锚点已过期或不再唯一，重试同一 anchor 不会成功。请{directive}，\
+             或把阻塞原因写进最终答复。",
             tool_name, record.count, record.err_class
         ))
     }
@@ -378,9 +378,9 @@ impl AgentLoop {
         }
         Some(format!(
             "[loop guard] 写工具 '{}' 已用相同参数成功 {} 次（{}）。\
-             同一参数重复执行同一写入不会带来新结果，只会空转消耗 token 或反复写文件。\
+             同参重复写入不会产生新结果，只会空转耗 token 或反复写文件。\
              请改策略：用 edit_file/multi_edit 精改、用 read/run 验证结果，\
-             若确有必要重跑请换用不同参数；或把当前阻塞原因写进最终答复。",
+             确需重跑请换用不同参数；或把阻塞原因写进最终答复。",
             tool_name, count, sig
         ))
     }
