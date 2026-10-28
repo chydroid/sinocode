@@ -230,7 +230,8 @@ describe("Toast", () => {
     });
 
     const card = screen.getByTestId("toast-task-progress");
-    expect(card).toHaveTextContent("2/3 步已完成");
+    expect(card).toHaveTextContent("2/3");
+    expect(card).not.toHaveTextContent("步已完成");
     expect(card).toHaveTextContent("执行中");
     // 只展示最新一条已完成条目，避免整份清单把提示区撑满
     expect(card).toHaveTextContent("修改代码");
@@ -257,8 +258,9 @@ describe("Toast", () => {
     });
 
     const card = screen.getByTestId("toast-task-progress");
-    expect(card).toHaveTextContent("2/2 步已完成");
-    expect(card).toHaveTextContent("已结束");
+    expect(card).toHaveTextContent("2/2");
+    expect(card).not.toHaveTextContent("步已完成");
+    expect(card).not.toHaveTextContent("已结束");
     expect(card).toHaveTextContent("步骤二");
   });
 
@@ -281,7 +283,8 @@ describe("Toast", () => {
         running: true,
       });
     });
-    expect(screen.getByTestId("toast-task-progress")).toHaveTextContent("2/2 步已完成");
+    expect(screen.getByTestId("toast-task-progress")).toHaveTextContent("2/2");
+    expect(screen.getByTestId("toast-task-progress")).toHaveTextContent("执行中");
   });
 
   it("任务步骤清空后不再展示进度卡片", () => {
@@ -293,7 +296,7 @@ describe("Toast", () => {
         running: true,
       });
     });
-    expect(screen.getByTestId("toast-task-progress")).toHaveTextContent("0/1 步已完成");
+    expect(screen.getByTestId("toast-task-progress")).toHaveTextContent("0/1");
 
     act(() => {
       setToastTaskProgress({ steps: [], current: 0, running: false });

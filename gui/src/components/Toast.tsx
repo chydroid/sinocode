@@ -302,28 +302,27 @@ const TaskProgressCard: React.FC<{
 
   return (
     <div
-      className="pointer-events-auto w-full max-w-md px-3 py-1.5 rounded-lg shadow-lg text-sm bg-[#1f2937] text-white border-l-4 border-accent animate-slide-in"
+      className="pointer-events-auto mt-12 w-full max-w-md px-3 py-1.5 rounded-lg shadow-lg text-sm bg-[#1f2937] text-white border-l-4 border-accent animate-slide-in"
       role="status"
       aria-label="任务进度"
       data-testid="toast-task-progress"
     >
       <div className="flex items-center gap-2">
         <FiList className="w-4 h-4 flex-shrink-0 text-accent" />
-        <span className="font-medium">任务进度</span>
-        <span className="text-xs opacity-80 tabular-nums">
-          {done}/{total} 步已完成
-        </span>
+        <span className="text-xs opacity-80 tabular-nums">{done}/{total}</span>
         {latestStep && (
           <span className="text-xs opacity-90 truncate max-w-[200px]">
             {latestStep}
           </span>
         )}
-        <span className="ml-auto text-2xs opacity-70">
-          {progress.running ? "执行中" : "已结束"}
-        </span>
+        {progress.running ? (
+          <span className="ml-auto text-2xs opacity-70">执行中</span>
+        ) : null}
         <button
           onClick={onDismiss}
-          className="opacity-70 hover:opacity-100 transition-opacity flex-shrink-0"
+          className={`opacity-70 hover:opacity-100 transition-opacity flex-shrink-0 ${
+            progress.running ? "" : "ml-auto"
+          }`}
           aria-label="隐藏任务进度"
         >
           <FiX className="w-3.5 h-3.5" />
