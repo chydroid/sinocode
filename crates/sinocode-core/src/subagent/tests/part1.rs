@@ -557,6 +557,32 @@ fn test_build_system_prompt_readonly_warning() {
     assert!(prompt.contains("只读权限"));
 }
 
+/// 所有子代理共享输出纪律：结论写进最终回复、禁止造报告 .md、不用 emoji。
+#[test]
+fn test_build_system_prompt_has_common_output_discipline() {
+    let manager = create_test_manager();
+    for agent_type in [
+        SubagentType::Explore,
+        SubagentType::Plan,
+        SubagentType::General,
+    ] {
+        let config = SubagentConfig {
+            agent_type,
+            ..Default::default()
+        };
+        let prompt = manager.build_system_prompt(&config);
+        assert!(
+            prompt.contains("不创建报告/总结/分析类的 .md 文件"),
+            "子代理提示应禁止创建报告文件"
+        );
+        assert!(
+            prompt.contains("调用方看不到你的中间过程"),
+            "子代理提示应要求最终回复写全信息"
+        );
+        assert!(prompt.contains("不使用 emoji"));
+    }
+}
+
 // ── 工具过滤测试 ──
 
 #[test]

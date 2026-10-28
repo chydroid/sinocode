@@ -201,6 +201,115 @@ fn test_system_prompt_requires_all_required_args_before_tool_call() {
     );
 }
 
+/// 系统提示词必须要求最终消息自成完整答复（对标 ZCode：用户看不到中间过程）。
+#[test]
+fn test_system_prompt_requires_complete_final_message() {
+    assert!(
+        DEFAULT_SYSTEM_PROMPT.contains("最终一条消息必须自成完整答复"),
+        "系统提示词应要求最终消息包含结论/改动/验证结果"
+    );
+}
+
+/// 任务明确时不得以「要不要我…」等待确认（对标 ZCode 的自主执行契约）。
+#[test]
+fn test_system_prompt_forbids_permission_seeking() {
+    assert!(
+        DEFAULT_SYSTEM_PROMPT.contains("不要用「要不要我…」"),
+        "系统提示词应禁止在任务明确时讨要确认"
+    );
+}
+
+/// 工具被拒后不得原样重试（权限/hook 拒绝 = 用户否决）。
+#[test]
+fn test_system_prompt_denied_tool_not_retried() {
+    assert!(
+        DEFAULT_SYSTEM_PROMPT.contains("不要原样重试"),
+        "系统提示词应说明被拒绝的调用不要原样重试"
+    );
+}
+
+/// 禁止编造 URL/链接/引用/路径。
+#[test]
+fn test_system_prompt_no_url_fabrication() {
+    assert!(
+        DEFAULT_SYSTEM_PROMPT.contains("不编造 URL"),
+        "系统提示词应禁止编造 URL 与引用"
+    );
+}
+
+/// 上下文压缩后应继续推进，而不是提前收尾。
+#[test]
+fn test_system_prompt_continues_after_compaction() {
+    assert!(
+        DEFAULT_SYSTEM_PROMPT.contains("自动摘要并接着往下走"),
+        "系统提示词应说明压缩后继续任务"
+    );
+}
+
+/// 项目指令必须带优先级声明，且声明保全安全/如实汇报。
+#[test]
+fn test_project_instructions_declare_priority() {
+    let budget = TokenBudget::default();
+    let mut builder = PromptBuilder::new(budget, 150_000);
+    builder
+        .add_project_instructions("项目约定：用 tabs。".to_string())
+        .unwrap();
+
+    let (static_part, _, _) = builder.build_system_message_split();
+    assert!(
+        static_part.contains("项目指令优先于本提示词的通用行为约定"),
+        "项目指令前应有优先级声明，实际: {static_part}"
+    );
+    assert!(
+        static_part.contains("安全与如实汇报要求不可被覆盖"),
+        "优先级声明必须保留安全与如实汇报要求"
+    );
+    assert!(static_part.contains("<project_instructions>"));
+}
+
+/// 会话指导按真实工具表裁剪：子代理不可用时不得教模型调用 `run_subagents_parallel`。
+#[test]
+fn test_subagent_section_gated_by_tool_table() {
+    // 未注入工具表（未知）→ 保持既有行为，照常注入
+    let builder = PromptBuilder::new(TokenBudget::default(), 150_000);
+    let (static_part, _, _) = builder.build_system_message_split();
+    assert!(
+        static_part.contains("## 子代理并行"),
+        "未注入工具表时应保留子代理段落（向后兼容）"
+    );
+
+    // 有 run_subagents_parallel（常态）→ 注入
+    let mut builder = PromptBuilder::new(TokenBudget::default(), 150_000);
+    builder.set_available_tools(
+        [
+            "read_file".to_string(),
+            "run_subagents_parallel".to_string(),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let (static_part, _, _) = builder.build_system_message_split();
+    assert!(
+        static_part.contains("## 子代理并行"),
+        "子代理工具可用时应注入并行指导"
+    );
+
+    // 工具表里没有它 → 整段不注入
+    let mut builder = PromptBuilder::new(TokenBudget::default(), 150_000);
+    builder.set_available_tools(["read_file".to_string()].into_iter().collect());
+    let (static_part, _, _) = builder.build_system_message_split();
+    assert!(
+        !static_part.contains("## 子代理并行"),
+        "子代理工具不可用时不得注入并行指导，实际: {static_part}"
+    );
+    assert!(
+        !static_part.contains("run_subagents_parallel"),
+        "不得在提示词中提未注册的工具名"
+    );
+    // 与工具无关的规则保持不变
+    assert!(static_part.contains("## 工具使用铁律"));
+}
+
 #[test]
 fn test_prompt_builder_ordering() {
     let budget = TokenBudget::default();

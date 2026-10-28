@@ -507,6 +507,8 @@ impl AgentLoop {
         // 注入（首轮会被 leading drain 删除、后续轮次击穿历史前缀缓存），统一折叠进
         // 当轮 user 消息文本前缀。
         self.turn_had_tool_call = false;
+        // 新用户轮次：复位 Git 快照，下一轮构建提示词时重新采集（同轮内复用）。
+        self.git_snapshot_loaded = false;
         // v1.0.478：新用户轮次开始，复位强总结门控计数与跨迭代轮询去重表。
         // 去重表按 tool_call_id 记录，跨轮次已无意义（旧批次早已结束），
         // 一并清空可避免长会话下的无界增长。

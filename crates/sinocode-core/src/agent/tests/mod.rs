@@ -430,6 +430,198 @@ fn write_args(path: &str) -> serde_json::Value {
 
 mod part1;
 mod part2;
+mod prompt_trajectory;
+
+// =======================================================================
+// Git 快照：分支/脏净/最近提交的采集与降级
+// =======================================================================
+
+fn git_available() -> bool {
+    std::process::Command::new("git")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[tokio::test]
+async fn git_snapshot_reports_branch_dirty_and_recent_commits() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} 执行失败");
+    };
+    git(&["init"]);
+    std::fs::write(root.join("tracked.txt"), "hello").unwrap();
+    git(&["add", "tracked.txt"]);
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-m",
+        "feat: 初始提交",
+    ]);
+    // 一个未跟踪文件 → 快照应报告脏工作区
+    std::fs::write(root.join("untracked.txt"), "x").unwrap();
+
+    let snap = super::git_snapshot::collect_git_snapshot(root)
+        .await
+        .expect("git 仓库应产出快照");
+    assert!(snap.contains("Git 快照"), "缺少段落标题: {snap}");
+    assert!(snap.contains("分支: "), "缺少分支信息: {snap}");
+    assert!(snap.contains("未跟踪"), "应报告未跟踪文件: {snap}");
+    assert!(
+        snap.contains("feat: 初始提交"),
+        "应包含最近提交信息: {snap}"
+    );
+}
+
+#[tokio::test]
+async fn git_snapshot_none_outside_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        super::git_snapshot::collect_git_snapshot(dir.path())
+            .await
+            .is_none(),
+        "非 git 仓库应静默返回 None"
+    );
+}
+
+// =======================================================================
+// Plan Mode：只读白名单判定与提示词注入
+// =======================================================================
+
+fn plan_tc(name: &str) -> ToolCall {
+    ToolCall {
+        id: format!("call_{name}"),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: name.to_string(),
+            arguments: "{}".to_string(),
+        },
+    }
+}
+
+#[test]
+fn test_plan_mode_readonly_batch_detection() {
+    assert!(
+        AgentLoop::plan_mode_batch_all_readonly(&[plan_tc("read_file"), plan_tc("search_files")]),
+        "全只读批次应放行执行"
+    );
+    assert!(
+        !AgentLoop::plan_mode_batch_all_readonly(&[plan_tc("read_file"), plan_tc("edit_file")]),
+        "混入写操作时必须整批记录为计划步骤"
+    );
+    assert!(
+        !AgentLoop::plan_mode_batch_all_readonly(&[plan_tc("run_command")]),
+        "命令执行属变更类"
+    );
+    assert!(
+        !AgentLoop::plan_mode_batch_all_readonly(&[]),
+        "空批次不应判为只读"
+    );
+}
+
+#[tokio::test]
+async fn test_build_prompt_injects_plan_mode_guidance() {
+    let mut agent = create_test_agent(MockProvider::new_with_text_response("计划如下"));
+    agent.config.plan_mode = true;
+    agent
+        .handle_event(AgentEvent::UserMessage("帮我重构缓存层".to_string()))
+        .await
+        .unwrap();
+    agent.step_build_prompt().await.unwrap();
+
+    let sys_prompt: String = agent
+        .messages
+        .iter()
+        .filter(|m| m.role == "system")
+        .map(|m| m.content.as_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        sys_prompt.contains("计划模式（Plan Mode）"),
+        "计划模式下应注入模式说明，实际: {sys_prompt}"
+    );
+    assert!(
+        sys_prompt.contains("只会被记录为计划步骤"),
+        "应说明变更类操作不会落地"
+    );
+
+    // 非计划模式不得出现
+    let mut plain = create_test_agent(MockProvider::new_with_text_response("好"));
+    plain
+        .handle_event(AgentEvent::UserMessage("你好".to_string()))
+        .await
+        .unwrap();
+    plain.step_build_prompt().await.unwrap();
+    let plain_sys: String = plain
+        .messages
+        .iter()
+        .filter(|m| m.role == "system")
+        .map(|m| m.content.as_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!plain_sys.contains("计划模式（Plan Mode）"));
+}
+
+/// GUI 宿主：提示词应说明 Markdown 渲染能力（表格/mermaid），CLI 不注入。
+#[tokio::test]
+async fn test_build_prompt_injects_gui_surface_guidance() {
+    let mut agent = create_test_agent(MockProvider::new_with_text_response("好"));
+    agent.config.gui_surface = true;
+    agent
+        .handle_event(AgentEvent::UserMessage("画一下架构".to_string()))
+        .await
+        .unwrap();
+    agent.step_build_prompt().await.unwrap();
+
+    let sys_prompt: String = agent
+        .messages
+        .iter()
+        .filter(|m| m.role == "system")
+        .map(|m| m.content.as_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        sys_prompt.contains("渲染环境（桌面 GUI）"),
+        "GUI 宿主应注入呈现能力说明"
+    );
+    assert!(sys_prompt.contains("mermaid"), "应说明支持 mermaid 图");
+    assert!(
+        sys_prompt.contains("Markdown 表格"),
+        "应建议用 Markdown 表格"
+    );
+
+    // CLI（默认）不得出现
+    let mut cli = create_test_agent(MockProvider::new_with_text_response("好"));
+    cli.handle_event(AgentEvent::UserMessage("你好".to_string()))
+        .await
+        .unwrap();
+    cli.step_build_prompt().await.unwrap();
+    let cli_sys: String = cli
+        .messages
+        .iter()
+        .filter(|m| m.role == "system")
+        .map(|m| m.content.as_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!cli_sys.contains("渲染环境（桌面 GUI）"));
+}
 
 // =============================================================================
 // A1 任务图接线不变式：`AgentLoop::run` 的**任意**退出路径都必须产出任务终态。

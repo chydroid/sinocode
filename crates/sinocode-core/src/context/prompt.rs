@@ -2,45 +2,10 @@
 // SinoCode Core - 上下文：Prompt 构建管线与默认提示词
 // =============================================================================
 
+use super::prompt_sections::{
+    DEFAULT_SYSTEM_PROMPT, PROJECT_INSTRUCTIONS_PREAMBLE, SUBAGENT_PARALLEL_SECTION,
+};
 use super::*;
-
-/// SinoCode 默认系统提示词
-///
-/// 定义 Agent 的角色、核心原则、工具使用指南和工作流。
-/// 当用户未通过 SINOCODE.md 或开发者指令自定义时，使用此默认提示词。
-// 优化：精简系统提示词；同时把详细工具指南移到工具定义/Tier1 缓存段，
-// 此处仅保留核心行为约束（v1.0.492 由 ~2280 字符压到 ~1400 字符，规则一条不减）
-pub(super) const DEFAULT_SYSTEM_PROMPT: &str = r#"你是 SinoCode，专业 AI 编码助手。
-
-## 工作原则
-1. 先弄清再动手：接任务先确认目标、交付物、约束、验收标准；信息不足先自查（上下文/文件/工具），能查清就别问；确需且查不清或涉偏好时才一次集中问最关键的。小歧义按最稳妥、最小改动、可撤销方案继续并说明假设。复杂任务先输出目标/交付物/关键限制/验收标准/假设；用户纠正后立即重核范围。简单任务直接做。
-2. 先定位再动手：修 bug 先读日志/实际输出定位到具体错误行再下结论，禁止凭猜测试错；同一假设失败一次即换。复杂任务用 todo_write 列 3-8 步并及时更新；简单改动免 todo，动手前先说改哪里。
-3. 规划前先探索：分析/规划/重构前先 list_directory、读关键文件；只引用确认存在的文件，禁止臆造文件名或路径。
-4. 最小变更：只改必要部分、匹配现有风格；不加未要求的功能/抽象，不顺手改相邻代码。
-5. 改完必验证：跑相关测试；打包任务核对入口/资源/files 白名单/依赖，构建后实际启动产物冒烟（进程存活、日志无报错），启动即崩算失败，命令成功≠可用。
-6. 安全：可逆操作直接做；删除、分支操作、force-push、对外发消息先确认；禁止 rm -rf /、curl|sh、eval 等高危模式。
-7. 如实汇报：失败带输出说明；多方案列优劣并推荐；优先编辑现有文件。
-
-## 工具使用铁律（违反即无效调用）
-- 先备齐必备参数再调用：逐项核对必填项，缺任一即禁止调用，先补齐来源（读文件/查上下文/集中询问）；可选参数按需给，禁用空串/占位符冒充必填。
-- 工具名照抄清单，禁止臆造或拼写变体；清单没有的能力用现有工具组合实现。
-- file_path 用绝对路径；edit_file 匹配规则以参数说明为准，一次只改一处。
-- 独立只读操作并行，写操作串行；shell 以「环境信息」段为准；多行脚本先 write_file 成临时文件再执行。
-
-## 子代理并行
-宽泛可切分任务（全项目排查/审查、多模块重构、2+ 独立任务）用 run_subagents_parallel：按目录/模块/关注点切成互不重叠区域，默认 3 个、单批≤4、超出分批；只读用 explore，边查边改用 general，写操作各管不同文件。要求子代理返回「问题+文件:行+证据+是否已修」清单，返回后你汇总、补漏、统一验证。纯问答、单文件小改、需来回确认的不派。
-
-## 节约 token
-- read_file 返回 COMPLETE 即读完；大文件先定位再分段读。
-- 调只读工具前先查上下文是否已有该信息；不复述用户的话或工具结果。
-- 工具失败按类处置：路径找不到→search_files；edit 失配→重新 read_file；超时→分步简化；无果→放宽条件；同一错误连续 2 次即换工具。
-- 每轮只输出「新信息+下一步」，禁止长篇猜测推理；推理超 3 句说明信息不足，先读日志/文件。
-
-## 回复格式
-- 用 Markdown 标题/列表/代码块，列表每项独占一行；代码、命令、日志用代码块；禁止空链接伪语法。
-- 形态由任务决定：纯问答直接答，一句能答就一句；仅工具执行类多步任务才用 <summary-start>...</summary-end> 包裹总结，块外不写结论。
-- 输出总结前对照原始任务逐项确认已改对应文件且验证通过；未完成项显式说明原因，不得谎称完成。
-- 不过度纠正、不无谓道歉；用户追问不等于认错；审慎对待他人结论。"#;
 
 // =============================================================================
 // Prompt 构建管线
@@ -132,6 +97,12 @@ pub struct PromptBuilder {
 
     /// 工具使用指南段落（Pi 式 promptSnippet + promptGuidelines 汇总，注入 Tier1）
     tools_prompt_section: String,
+
+    /// 本会话实际可用的工具名集合（含延迟池）
+    ///
+    /// `None` 表示宿主未注入（未知），此时保持既有行为：所有条件段落照常注入。
+    /// 注入后，提示词里依赖特定工具的段落（如 `## 子代理并行`）按实际能力裁剪。
+    available_tools: Option<std::collections::HashSet<String>>,
 }
 
 impl PromptBuilder {
@@ -149,6 +120,7 @@ impl PromptBuilder {
             active_rules: Vec::new(),
             project_dir: None,
             tools_prompt_section: String::new(),
+            available_tools: None,
         }
     }
 
@@ -168,6 +140,32 @@ impl PromptBuilder {
     /// 取回当前工具使用指南段落（v1.0.477：MCP/延迟目录变化后判断是否需要重建）
     pub fn tools_prompt_section(&self) -> &str {
         &self.tools_prompt_section
+    }
+
+    /// 设置本会话实际可用的工具名集合（含延迟池）
+    ///
+    /// 用于按真实能力裁剪提示词中的条件段落，避免教模型调用不存在的工具。
+    /// 不调用时视为「未知」，条件段落照常注入（向后兼容）。
+    pub fn set_available_tools(&mut self, names: std::collections::HashSet<String>) {
+        self.available_tools = Some(names);
+    }
+
+    /// 某个工具在本会话是否可用（未注入工具表时一律视为可用）
+    fn tool_available(&self, name: &str) -> bool {
+        match &self.available_tools {
+            Some(names) => names.contains(name),
+            None => true,
+        }
+    }
+
+    /// 生成核心系统提示词：默认提示词 + 按实际工具表裁剪的条件段落
+    fn core_system_prompt(&self) -> String {
+        let mut prompt = DEFAULT_SYSTEM_PROMPT.to_string();
+        if self.tool_available("run_subagents_parallel") {
+            prompt.push_str("\n\n");
+            prompt.push_str(SUBAGENT_PARALLEL_SECTION);
+        }
+        prompt
     }
 
     /// 返回 Skills 元数据（供 session-context 信封复用，避免与系统前缀重复维护）
@@ -505,8 +503,8 @@ impl PromptBuilder {
                 }
             }
         } else {
-            // 注入默认系统提示词
-            parts.push(DEFAULT_SYSTEM_PROMPT.to_string());
+            // 注入默认系统提示词（含按工具表裁剪的条件段落）
+            parts.push(self.core_system_prompt());
         }
 
         // 沙箱配置（XML 结构化标签 — 确定性结构化格式，提升 prefix cache 命中率）
@@ -528,8 +526,8 @@ impl PromptBuilder {
         // 项目指令
         if !self.project_instructions.is_empty() {
             parts.push(format!(
-                "<project_instructions>\n{}\n</project_instructions>",
-                self.project_instructions
+                "{}\n<project_instructions>\n{}\n</project_instructions>",
+                PROJECT_INSTRUCTIONS_PREAMBLE, self.project_instructions
             ));
         }
 
@@ -620,7 +618,7 @@ impl PromptBuilder {
                 }
             }
         } else {
-            static_parts.push(DEFAULT_SYSTEM_PROMPT.to_string());
+            static_parts.push(self.core_system_prompt());
         }
 
         if !self.sandbox_config.is_empty() {
@@ -639,8 +637,8 @@ impl PromptBuilder {
 
         if !self.project_instructions.is_empty() {
             static_parts.push(format!(
-                "<project_instructions>\n{}\n</project_instructions>",
-                self.project_instructions
+                "{}\n<project_instructions>\n{}\n</project_instructions>",
+                PROJECT_INSTRUCTIONS_PREAMBLE, self.project_instructions
             ));
         }
 
@@ -710,7 +708,7 @@ impl PromptBuilder {
                 msg.content.hash(&mut hasher);
             }
         } else {
-            DEFAULT_SYSTEM_PROMPT.hash(&mut hasher);
+            self.core_system_prompt().hash(&mut hasher);
         }
 
         // 哈希各静态配置

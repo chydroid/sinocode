@@ -1621,6 +1621,14 @@ pub struct AgentLoopConfig {
     /// 是否启用 Plan Mode（只读探索，不修改文件）
     pub plan_mode: bool,
 
+    /// 是否运行在桌面 GUI 宿主
+    ///
+    /// GUI 用 react-markdown 渲染回复（GFM 表格/任务列表、代码高亮、mermaid 图），
+    /// CLI 是纯终端输出。开启后提示词会说明这些呈现能力，避免模型为终端做
+    /// ASCII 排版、或明明能用表格/图却退回纯文本。
+    #[serde(default)]
+    pub gui_surface: bool,
+
     /// 输出风格
     #[serde(default)]
     pub output_style: OutputStyle,
@@ -2533,6 +2541,7 @@ impl Default for AgentLoopConfig {
             auto_approve_low_risk: true,
             permission_mode: "recommended".to_string(),
             plan_mode: false,
+            gui_surface: false,
             output_style: OutputStyle::Default,
             agent_effort_level: AgentEffortLevel::default(),
             trusted_tools: HashSet::new(),
@@ -3511,6 +3520,15 @@ pub struct AgentLoop {
     /// 确保系统提示词在会话期间保持不变，提高 prompt cache 命中率。
     session_created_at: chrono::DateTime<chrono::Utc>,
 
+    /// 本用户轮次的 Git 快照文本（动态后缀注入，非 git 仓库为 None）
+    ///
+    /// 每轮用户消息开始时重新采集一次；同一轮内的多次构建复用同一份文本，
+    /// 既避免每轮重复执行 git 命令，也保持轮内的提示词稳定。
+    git_snapshot: Option<String>,
+
+    /// 本用户轮次是否已尝试采集 Git 快照（区分「未采集」与「采集结果为空」）
+    git_snapshot_loaded: bool,
+
     /// 模型覆盖（可选，由前端模型选择器传入，优先于 provider.default_model）
     ///
     /// 用户在输入框选择模型后，此字段被设置为该模型名，
@@ -4439,6 +4457,7 @@ fn parse_simplify_output(file_path: &str, output: &str) -> SimplifyResult {
 mod async_tools;
 mod construct;
 mod failure_guard;
+mod git_snapshot;
 mod goal_gate;
 mod hooks_sandbox;
 mod mcp_tools;

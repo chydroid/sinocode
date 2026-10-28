@@ -303,6 +303,7 @@ mod compaction;
 mod digest;
 mod instructions;
 mod prompt;
+pub(crate) mod prompt_sections;
 mod token_budget;
 
 pub use checkpoint::CheckpointManager;
@@ -324,7 +325,7 @@ pub use token_budget::TokenBudget;
 use compaction::*;
 use digest::*;
 #[cfg(test)]
-use prompt::DEFAULT_SYSTEM_PROMPT;
+use prompt_sections::DEFAULT_SYSTEM_PROMPT;
 
 #[cfg(test)]
 mod tests;
@@ -3652,6 +3653,8 @@ Use this EXACT format:
 
 ## Constraints & Preferences
 - [Any constraints, preferences, or requirements mentioned by user]
+- [Preserve security-relevant instructions VERBATIM: sensitive files or data to avoid, operations that must not be performed, credential or secret handling rules]
+- [If user requests conflict, keep the latest and note what changed]
 - [Or "(none)" if none were mentioned]
 
 ## Progress
@@ -3675,6 +3678,8 @@ Use this EXACT format:
 - [Or "(none)" if not applicable]
 
 Keep each section concise. Preserve exact file paths, function names, and error messages.
+Quote the most recent explicit user request VERBATIM under Critical Context, so the next LLM knows exactly where work left off.
+Never invent details: if the conversation does not state something, write "not specified".
 
 OUTPUT BUDGET (hard requirement):
 - Write terse bullets, at most ~4000 Chinese characters total.
@@ -3697,6 +3702,7 @@ Use this EXACT format:
 
 ## Constraints & Preferences
 - [Preserve existing, add new ones discovered]
+- [Keep security-relevant instructions VERBATIM: forbidden operations, sensitive paths, credential rules]
 
 ## Progress
 ### Done
@@ -3744,6 +3750,12 @@ OUTPUT BUDGET (hard requirement):
         if !directives.trim().is_empty() {
             prompt.push_str(&format!("\n\nAdditional focus: {}", directives.trim()));
         }
+
+        // 提示词的最后一句必须是禁调工具约束：它放在 directives 之后，保证
+        // 追加的用户指令不会把这条硬约束挤到中间。
+        prompt.push_str(
+            "\n\nREMINDER: Respond with the structured summary only. Do NOT call any tools.",
+        );
 
         prompt
     }

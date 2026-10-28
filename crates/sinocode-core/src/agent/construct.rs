@@ -41,6 +41,22 @@ impl AgentLoop {
             }
         }
 
+        // 能力声明对齐真实工具表：`## 子代理并行` 等条件段落只在对应工具可用时注入，
+        // 避免提示词教模型调用不存在的工具。延迟池里的工具也算可用（首次调用会
+        // 自动装载），因此一并并入名单。
+        {
+            let registry = executor.registry();
+            let mut names: std::collections::HashSet<String> =
+                registry.names().into_iter().collect();
+            names.extend(
+                registry
+                    .deferred_catalog()
+                    .into_iter()
+                    .map(|(name, _)| name),
+            );
+            context.builder_mut().set_available_tools(names);
+        }
+
         // 创建事件 channel，缓冲区大小 1024
         // （thinking 限流后事件量大幅下降，1024 提供充足余量避免瞬时洪泛阻塞）
         let (event_tx, event_rx) = mpsc::channel(1024);
@@ -226,6 +242,8 @@ impl AgentLoop {
             parallel_dispatched: false,
             task_mutation_observed: false,
             session_created_at: chrono::Utc::now(),
+            git_snapshot: None,
+            git_snapshot_loaded: false,
             override_model: None,
             persistent_memory: None,
             on_demand_hub: None,

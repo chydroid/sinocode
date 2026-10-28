@@ -4,7 +4,35 @@
 
 use super::*;
 
+/// Plan Mode 下仍可真实执行的只读工具白名单
+///
+/// 计划模式若连读文件都不执行，模型只能凭猜测写计划；但所有变更类操作必须
+/// 只记录为计划步骤、不落地。白名单之外的一切工具（写文件、跑命令、子代理、
+/// MCP 等）一律按变更类处理——宁可少执行，不可误执行。
+pub(super) const PLAN_MODE_READONLY_TOOLS: &[&str] = &[
+    "read_file",
+    "read_tool_result",
+    "search_files",
+    "list_directory",
+    "web_search",
+    "web_fetch",
+    "memory_search",
+    "list_sessions",
+    "read_session_history",
+    "search_tools",
+];
+
 impl AgentLoop {
+    /// 本批工具调用是否全部为 Plan Mode 允许执行的只读工具
+    ///
+    /// 空批次返回 false（交由上层按“无可执行调用”处理），避免误判后静默跳过。
+    pub(super) fn plan_mode_batch_all_readonly(tool_calls: &[ToolCall]) -> bool {
+        !tool_calls.is_empty()
+            && tool_calls
+                .iter()
+                .all(|tc| PLAN_MODE_READONLY_TOOLS.contains(&tc.function.name.as_str()))
+    }
+
     /// 判断上次推理使用的模型是否是 GPT reasoning model
     ///
     /// GPT reasoning models（gpt-5*、o1*、o3*、o4*）可能合法地以 reasoning 结束 step
@@ -992,8 +1020,10 @@ impl AgentLoop {
 
             let tool_calls = valid_tool_calls;
 
-            // Plan Mode：不执行工具，记录为计划步骤
-            if self.config.plan_mode {
+            // Plan Mode：只读批次照常执行（先摸清现状再出计划），其余只记录为计划步骤。
+            // 批次里只要含一个变更类调用就整批记录、不执行——避免半个批次已落地、
+            // 计划与实际状态错位。
+            if self.config.plan_mode && !Self::plan_mode_batch_all_readonly(&tool_calls) {
                 for tc in &tool_calls {
                     let tool_name = tc.function.name.clone();
                     let tool_args = tc.function.arguments.clone();

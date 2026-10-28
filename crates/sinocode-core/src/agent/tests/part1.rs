@@ -1675,6 +1675,67 @@ async fn test_build_prompt_injects_current_model_name() {
     );
 }
 
+/// 测试：接入持久化记忆时，系统提示常驻「长期记忆」写入契约。
+///
+/// memory_save / memory_search 是延迟工具，加载前模型看不到它们的使用指南；
+/// 契约必须由系统提示承载，且未接入记忆存储时不应出现（工具本身不可用）。
+#[tokio::test]
+async fn test_build_prompt_injects_memory_write_contract() {
+    use crate::persistent_memory::PersistentMemoryStore;
+
+    let mut agent = create_test_agent(MockProvider::new_with_text_response("好"));
+    agent.set_persistent_memory(Arc::new(tokio::sync::RwLock::new(
+        PersistentMemoryStore::open_in_memory().expect("内存记忆库应可创建"),
+    )));
+    agent
+        .handle_event(AgentEvent::UserMessage(
+            "记住：本项目提交信息用中文".to_string(),
+        ))
+        .await
+        .unwrap();
+    agent.step_build_prompt().await.unwrap();
+
+    let sys_prompt: String = agent
+        .messages
+        .iter()
+        .filter(|m| m.role == "system")
+        .map(|m| m.content.as_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        sys_prompt.contains("长期记忆（跨会话"),
+        "接入记忆存储时应注入写入契约，实际内容:\n----\n{}\n----",
+        sys_prompt
+    );
+    assert!(
+        sys_prompt.contains("memory_search 查重"),
+        "契约应要求写入前查重"
+    );
+    assert!(
+        sys_prompt.contains("密钥与凭据"),
+        "契约应明确禁止保存敏感凭据"
+    );
+
+    // 未接入存储：不注入（避免引导模型调用不可用的工具）
+    let mut plain = create_test_agent(MockProvider::new_with_text_response("好"));
+    plain
+        .handle_event(AgentEvent::UserMessage("你好".to_string()))
+        .await
+        .unwrap();
+    plain.step_build_prompt().await.unwrap();
+    let plain_sys: String = plain
+        .messages
+        .iter()
+        .filter(|m| m.role == "system")
+        .map(|m| m.content.as_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !plain_sys.contains("长期记忆（跨会话"),
+        "未接入存储时不应注入记忆契约"
+    );
+}
+
 /// 测试带工具调用的流程：Deciding → Executing → BuildingPrompt → ...
 #[tokio::test]
 async fn test_tool_call_flow() {

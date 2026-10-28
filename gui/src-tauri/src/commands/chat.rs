@@ -298,6 +298,9 @@ pub(crate) async fn send_message(
     // 读取当前消息历史和 Agent 配置
     let config = state.config.read().await;
     let mut agent_config = config.agent.clone();
+    // GUI 宿主的回复由 Markdown 渲染（表格/任务列表/代码高亮/mermaid），
+    // 让提示词按真实呈现能力给排版建议。
+    agent_config.gui_surface = true;
     // v1.0.381：把设置中的「上下文窗口」(general.context_window) 传给 Agent，
     // v1.0.412：派发子代理时每个子代理的 token 预算 = 该值的 90%（原 80%）。
     agent_config.context_window_override = Some(config.general.context_window);

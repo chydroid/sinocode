@@ -924,35 +924,125 @@ impl PluginRuntime {
     ///
     /// 遵循 Progressive Disclosure 模式：摘要只包含元数据，
     /// 模型如需完整内容，应用 read_file 读取 `skill://<技能名>` URI 按需加载。
+    ///
+    /// 清单常驻静态前缀，必须设预算：单个描述截到 250 字符，整段限 20k 字符；
+    /// 超限时逐级降级（完整元数据 → 描述首句 → 纯名称），保证技能再多也不会
+    /// 把系统提示撑爆或挤掉真正的行为规则。
     pub fn skill_metadata_summary(&self) -> String {
         if self.plugin.skills.is_empty() {
             return "当前没有可用的 Skill。".to_string();
         }
 
-        let mut summary = String::from("## 可用的 Skills\n\n");
-        for skill in &self.plugin.skills {
-            summary.push_str(&format!(
-                "- **{}**: {}",
-                skill.metadata.name, skill.metadata.description
-            ));
-            if !skill.metadata.tags.is_empty() {
-                summary.push_str(&format!(" [标签: {}]", skill.metadata.tags.join(", ")));
+        const DESC_MAX_CHARS: usize = 250;
+        const TOTAL_BUDGET_CHARS: usize = 20_000;
+        const HEADER: &str = "## 可用的 Skills\n\n";
+        const FOOTER: &str = "\n只使用上面列出的 Skills，不要臆造或猜测不存在的技能名。\n\
+             如需查看某个 Skill 的完整内容（工作流定义、检查清单等），请用 read_file 读取 `skill://<技能名>` 按需加载。";
+
+        fn truncate_chars(s: &str, max: usize) -> String {
+            if s.chars().count() <= max {
+                s.to_string()
+            } else {
+                let cut: String = s.chars().take(max).collect();
+                format!("{cut}…")
             }
-            if !skill.metadata.triggers.is_empty() {
-                summary.push_str(&format!(
-                    " [触发词: {}]",
-                    skill.metadata.triggers.join(", ")
-                ));
-            }
-            if skill.metadata.disable_model_invocation {
-                summary.push_str(" (需手动触发)");
-            }
-            summary.push('\n');
         }
-        summary.push_str(
-            "\n如需查看某个 Skill 的完整内容（工作流定义、检查清单等），请用 read_file 读取 `skill://<技能名>` 按需加载。",
+
+        fn assemble(lines: &[String]) -> String {
+            format!("{HEADER}{}{FOOTER}", lines.join("\n"))
+        }
+
+        // 第 1 档：完整元数据（描述/标签/触发词）
+        let full: Vec<String> = self
+            .plugin
+            .skills
+            .iter()
+            .map(|skill| {
+                let meta = &skill.metadata;
+                let mut line = format!(
+                    "- **{}**: {}",
+                    meta.name,
+                    truncate_chars(&meta.description, DESC_MAX_CHARS)
+                );
+                if !meta.tags.is_empty() {
+                    line.push_str(&format!(" [标签: {}]", meta.tags.join(", ")));
+                }
+                if !meta.triggers.is_empty() {
+                    line.push_str(&format!(" [触发词: {}]", meta.triggers.join(", ")));
+                }
+                if meta.disable_model_invocation {
+                    line.push_str(" (需手动触发)");
+                }
+                line
+            })
+            .collect();
+        let summary = assemble(&full);
+        if summary.chars().count() <= TOTAL_BUDGET_CHARS {
+            return summary;
+        }
+
+        // 第 2 档：只留描述首句（≤100 字符），丢弃标签与触发词
+        let brief: Vec<String> = self
+            .plugin
+            .skills
+            .iter()
+            .map(|skill| {
+                let meta = &skill.metadata;
+                let head = meta
+                    .description
+                    .split(['。', '.', '\n'])
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let desc = if head.is_empty() {
+                    truncate_chars(&meta.description, 100)
+                } else {
+                    truncate_chars(&head, 100)
+                };
+                let mut line = format!("- **{}**: {}", meta.name, desc);
+                if meta.disable_model_invocation {
+                    line.push_str(" (需手动触发)");
+                }
+                line
+            })
+            .collect();
+        let summary = assemble(&brief);
+        if summary.chars().count() <= TOTAL_BUDGET_CHARS {
+            tracing::debug!(
+                "Skills 清单超预算，已降级为描述首句（{} 个技能）",
+                brief.len()
+            );
+            return summary;
+        }
+
+        // 第 3 档：纯名称，仍超预算则截断并说明总数
+        let total = self.plugin.skills.len();
+        let mut names = String::from(HEADER);
+        let mut listed = 0usize;
+        for skill in &self.plugin.skills {
+            let name = &skill.metadata.name;
+            // 预留分隔符、截断提示与 FOOTER 的空间（预留量大于尾部实际长度，
+            // 保证最终整段仍落在 TOTAL_BUDGET_CHARS 以内）
+            if names.chars().count() + name.chars().count() + 256 > TOTAL_BUDGET_CHARS {
+                break;
+            }
+            if listed > 0 {
+                names.push_str("、");
+            }
+            names.push_str(name);
+            listed += 1;
+        }
+        if listed < total {
+            names.push_str(&format!(
+                "\n\n（共 {total} 个 Skill，仅列出前 {listed} 个）"
+            ));
+        }
+        names.push_str(FOOTER);
+        tracing::warn!(
+            "Skills 清单超出 {TOTAL_BUDGET_CHARS} 字符预算，已降级为纯名称列表（{listed}/{total}）"
         );
-        summary
+        names
     }
 
     // =========================================================================
@@ -1763,6 +1853,97 @@ mod tests {
             "摘要必须包含 skill:// URI 形式，实际: {}",
             summary
         );
+    }
+
+    // ---- Skill 元数据摘要预算测试 ----
+
+    fn runtime_with_skills(skills: Vec<Skill>) -> PluginRuntime {
+        let mut runtime = create_test_runtime();
+        runtime.plugin.skills = skills;
+        runtime
+    }
+
+    fn make_skill(name: &str, description: &str) -> Skill {
+        Skill {
+            metadata: SkillMetadata {
+                name: name.to_string(),
+                description: description.to_string(),
+                version: "1.0.0".to_string(),
+                disable_model_invocation: false,
+                tags: vec!["预算测试".to_string()],
+                author: None,
+                ..Default::default()
+            },
+            content: String::new(),
+            supporting_files: vec![],
+            scripts: vec![],
+        }
+    }
+
+    /// 单个技能的长描述必须按字符截断（不能按字节，否则中文会切出乱码）。
+    #[test]
+    fn test_skill_summary_caps_long_description() {
+        let runtime = runtime_with_skills(vec![make_skill("verbose", &"描".repeat(1_000))]);
+        let summary = runtime.skill_metadata_summary();
+
+        assert!(
+            summary.contains(&format!("{}…", "描".repeat(250))),
+            "长描述应截到 250 字符并加省略号"
+        );
+        assert!(
+            !summary.contains(&"描".repeat(251)),
+            "描述不得超出 250 字符上限"
+        );
+    }
+
+    /// 技能多到第一档超预算时，降级为「描述首句」，并丢弃标签/触发词。
+    #[test]
+    fn test_skill_summary_degrades_when_over_budget() {
+        let skills: Vec<Skill> = (0..100)
+            .map(|i| {
+                make_skill(
+                    &format!("skill-{i:02}"),
+                    &"描述正文。后续补充说明".repeat(60),
+                )
+            })
+            .collect();
+        let runtime = runtime_with_skills(skills);
+        let summary = runtime.skill_metadata_summary();
+
+        assert!(
+            summary.chars().count() <= 20_000,
+            "摘要必须受 20k 字符预算约束，实际 {}",
+            summary.chars().count()
+        );
+        assert!(summary.contains("skill-99"), "降级后仍应保留全部技能");
+        assert!(!summary.contains("[标签:"), "降级后应丢弃标签");
+        assert!(summary.contains("read_file"), "降级后仍要保留加载方式指引");
+    }
+
+    /// 极端规模（第二档仍超预算）降级为纯名称，并说明清单被截断。
+    #[test]
+    fn test_skill_summary_names_only_when_extremely_large() {
+        let skills: Vec<Skill> = (0..200)
+            .map(|i| {
+                make_skill(
+                    &format!("skill-{i:03}-{}", "名".repeat(100)),
+                    &"描述正文。".repeat(10),
+                )
+            })
+            .collect();
+        let runtime = runtime_with_skills(skills);
+        let summary = runtime.skill_metadata_summary();
+
+        assert!(
+            summary.chars().count() <= 20_000,
+            "纯名称档同样不得超预算，实际 {}",
+            summary.chars().count()
+        );
+        assert!(
+            summary.contains("仅列出前"),
+            "清单被截断时必须说明总数与已列数量"
+        );
+        assert!(summary.contains("read_file"), "仍需保留加载方式指引");
     }
 
     // ---- Skill 执行测试 ----

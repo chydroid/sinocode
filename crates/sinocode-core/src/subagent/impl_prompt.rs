@@ -4,6 +4,16 @@
 
 use super::*;
 
+/// 所有子代理共享的输出纪律（对标 ZCode 的 subagent common notes）。
+///
+/// 子代理把报告写成 .md 文件会污染用户仓库，而且调用方根本不读文件——
+/// 结论只存在于最终回复里，父代理才能直接汇总。
+const SUBAGENT_COMMON_NOTES: &str = "\n\n【输出纪律】\n\
+    - 最终回复写全调用方需要的信息：结论、绝对路径、文件:行、关键证据；调用方看不到你的中间过程。\n\
+    - 不创建报告/总结/分析类的 .md 文件，发现直接写进最终回复。\n\
+    - 不复述读过的文件内容，不臆测；没发现问题也明确说明。\n\
+    - 不使用 emoji。";
+
 impl SubagentManager {
     /// 根据子代理类型构建系统提示词
     pub(super) fn build_system_prompt(&self, config: &SubagentConfig) -> String {
@@ -53,9 +63,15 @@ impl SubagentManager {
         let prefix = config.system_prompt_prefix.as_deref().unwrap_or("");
 
         if prefix.is_empty() {
-            format!("{}{}", type_prompt, permission_prompt)
+            format!(
+                "{}{}{}",
+                type_prompt, SUBAGENT_COMMON_NOTES, permission_prompt
+            )
         } else {
-            format!("{}\n\n{}{}", prefix, type_prompt, permission_prompt)
+            format!(
+                "{}\n\n{}{}{}",
+                prefix, type_prompt, SUBAGENT_COMMON_NOTES, permission_prompt
+            )
         }
     }
 

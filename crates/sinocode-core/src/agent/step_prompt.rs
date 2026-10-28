@@ -3,6 +3,7 @@
 // =============================================================================
 
 use super::*;
+use crate::context::prompt_sections;
 
 impl AgentLoop {
     // =========================================================================
@@ -399,6 +400,24 @@ impl AgentLoop {
             self.session_created_at.format("%Y-%m-%d")
         ));
 
+        // 长期记忆写入契约（对齐 ZCode `# Memory`）：memory_save / memory_search 是
+        // 延迟工具，未加载时模型看不到其使用指南；契约常驻中段，避免「什么都记」
+        // 或「该记的不记」。仅在接入持久化存储时注入，否则工具本身不可用。
+        if self.persistent_memory.is_some() {
+            semi_parts.push(format!("\n\n{}", prompt_sections::MEMORY_CONTRACT_SECTION));
+        }
+
+        // Git 快照（每用户轮次采集一次，同轮复用）：直接给出分支/脏净/最近提交，
+        // 省掉模型反复 `git status` 的开销，也避免它凭训练记忆臆造仓库状态。
+        // 放 Tier3 动态后缀，轮次间变化不击穿稳定前缀缓存。
+        if !self.git_snapshot_loaded {
+            self.git_snapshot_loaded = true;
+            self.git_snapshot = super::git_snapshot::collect_git_snapshot(&self.project_root).await;
+        }
+        if let Some(snapshot) = self.git_snapshot.as_ref() {
+            dynamic_parts.push(snapshot.clone());
+        }
+
         // 注入当前实际使用的模型名，避免模型虚构自身身份
         // 在构建阶段即解析（与 step_infer 的 route 决策一致），使模型能如实回答
         // "当前用的什么模型 / 你是什么模型" 之类的问题。
@@ -416,6 +435,19 @@ impl AgentLoop {
             "\n\n[[当前模型]]\n你当前运行使用的模型名称是: {}。被问\"当前用的什么模型/你是什么模型\"时如实回答该名称，不要虚构其他模型身份。",
             resolved_model
         ));
+
+        // 呈现能力说明（对标 ZCode 的 harness 能力段）：GUI 用 Markdown 渲染，
+        // 说清楚支持哪些格式，模型才会用表格/图，而不是为终端做 ASCII 排版。
+        // 会话内稳定，放中段；CLI 不注入。
+        if self.config.gui_surface {
+            semi_parts.push(format!("\n\n{}", prompt_sections::GUI_SURFACE_SECTION));
+        }
+
+        // 计划模式：只有模型知道「现在是计划模式、写操作不会落地」，才不会
+        // 反复重试被记录为计划步骤的工具调用，也才知道何时该停下等审批。
+        if self.config.plan_mode {
+            dynamic_parts.push(format!("\n\n{}", prompt_sections::PLAN_MODE_SECTION));
+        }
 
         // 不在系统提示词中硬编码项目专属的构建/打包规则（否则易被模型原文引用而泄漏
         // 系统提示）；确有约定时写入项目记忆或按需加载的 Skill。
