@@ -311,7 +311,7 @@ const TaskProgressCard: React.FC<{
         <FiList className="w-4 h-4 flex-shrink-0 text-accent" />
         <span className="text-xs opacity-80 tabular-nums">{done}/{total}</span>
         {latestStep && (
-          <span className="text-xs opacity-90 truncate max-w-[200px]">
+          <span className="text-xs opacity-90 truncate max-w-[260px]">
             {latestStep}
           </span>
         )}
