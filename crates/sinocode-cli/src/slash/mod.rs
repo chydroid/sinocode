@@ -877,8 +877,7 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                                     let time = meta.updated_at.format("%Y-%m-%d %H:%M");
                                     // 按字符截断：会话 ID 理论上可能含非 ASCII
                                     // （用户自定义/导入），按字节 &id[..8] 会 panic
-                                    let preview_id: String =
-                                        meta.id.chars().take(8).collect();
+                                    let preview_id: String = meta.id.chars().take(8).collect();
                                     println!(
                                         "  {:>3}. [{}] {} ({} 条消息, {:?}) {}",
                                         i + 1,
@@ -907,8 +906,7 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                                     let time = meta.updated_at.format("%Y-%m-%d %H:%M");
                                     // 按字符截断：会话 ID 理论上可能含非 ASCII
                                     // （用户自定义/导入），按字节 &id[..8] 会 panic
-                                    let preview_id: String =
-                                        meta.id.chars().take(8).collect();
+                                    let preview_id: String = meta.id.chars().take(8).collect();
                                     println!(
                                         "  {:>3}. [{}] {} ({} 条消息, {:?}) {}",
                                         i + 1,

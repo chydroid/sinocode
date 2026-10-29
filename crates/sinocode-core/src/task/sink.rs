@@ -162,13 +162,9 @@ impl HostShared {
             let Ok(Some(state)) = graph.settle_completing(&id) else {
                 continue;
             };
-            let Some(line) = self.enqueue(
-                id.as_str(),
-                &TaskEvent::StateChanged {
-                    state,
-                    phase: None,
-                },
-            ) else {
+            let Some(line) =
+                self.enqueue(id.as_str(), &TaskEvent::StateChanged { state, phase: None })
+            else {
                 continue;
             };
             // 本地投影同步推进：多级父任务链（父的父）也能在同一轮收尾

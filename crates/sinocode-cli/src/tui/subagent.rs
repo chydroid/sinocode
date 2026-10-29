@@ -16,9 +16,9 @@
 use std::sync::Arc;
 
 use sinocode_core::subagent::{
-    general_subagent_toolset, parse_parallel_tasks, readonly_subagent_toolset,
-    SubagentConfig, SubagentManager, SubagentPermission, SubagentResult, SubagentType,
-    EXPLORE_MAX_ITERATIONS, GENERAL_MAX_ITERATIONS, PLAN_MAX_ITERATIONS,
+    general_subagent_toolset, parse_parallel_tasks, readonly_subagent_toolset, SubagentConfig,
+    SubagentManager, SubagentPermission, SubagentResult, SubagentType, EXPLORE_MAX_ITERATIONS,
+    GENERAL_MAX_ITERATIONS, PLAN_MAX_ITERATIONS,
 };
 use sinocode_models::provider::ModelProvider;
 use sinocode_tools::executor::ToolExecutor;
@@ -174,11 +174,7 @@ fn aggregate_results(results: &[SubagentResult]) -> ToolExecutionResult {
         let mark = if r.success { "✓" } else { "✗" };
         out.push_str(&format!(
             "【{}】{}（{} 轮 / {} token / {}ms）\n",
-            r.name,
-            mark,
-            r.iterations,
-            r.tokens_used,
-            r.duration_ms
+            r.name, mark, r.iterations, r.tokens_used, r.duration_ms
         ));
         if let Some(err) = &r.error {
             out.push_str(&format!("  错误: {}\n", err));
@@ -249,7 +245,10 @@ mod tests {
         let text = aggregate_results(&results).content.unwrap();
         // 超长结论被截断，带截断提示，且原文不整段塞进 tool_result
         assert!(text.contains("已截断"));
-        assert!(text.chars().count() < 6000, "长文本必须被截断，不应整段进入结果");
+        assert!(
+            text.chars().count() < 6000,
+            "长文本必须被截断，不应整段进入结果"
+        );
     }
 
     #[test]
