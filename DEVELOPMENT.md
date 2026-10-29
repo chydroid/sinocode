@@ -47,8 +47,8 @@ SinoCode 对代码质量有严格要求，任何提交合入前都应满足以�
 | 命令 | 用途 | 耗时 |
 |------|------|------|
 | `.\scripts\build.ps1` | 日常开发：版本同步 + `cargo build --release` | 视增量，10m~40m |
-| `.\scripts\build.ps1 -WithNsis` | 发版：额外打 NSIS 安装包 | +13~16m |
-| `.\scripts\build.ps1 -Release` | 发版全流程：NSIS + CLI zip | +13~16m |
+| `.\scripts\build.ps1 -WithNsis` | 额外打 NSIS 安装包（仅本地构建，不含发版动作） | +13~16m |
+| `pwsh scripts\publish.ps1 -Version X.Y.Z` | 发版全流程：构建 + 提交 + Gitee Release + 附件（见下方发版顺序） | 约 1~3m（复用已构建产物时） |
 
 > NSIS 必须在 `gui\` 目录下构建。脚本已处理，手工执行时注意：
 > 在仓库根跑 tauri 会 panic `Couldn't recognize the current folder as a Tauri project`。
@@ -63,17 +63,17 @@ SinoCode 对代码质量有严格要求，任何提交合入前都应满足以�
 > 换句话说：只要走 `build.ps1 -WithNsis`，就不可能再发出名实不符的包。
 > 确需跳过同步时用 `-SkipVersionSync`，但要自己承担风险。
 
-#### 发版顺序（易错，务必按序）
+#### 发版顺序
+1. 改代码，并在根 `CHANGELOG.md` 顶部写新版本段（版本号 = 当前 tag +1）
+2. 干跑确认计划：`pwsh scripts\publish.ps1 -Version X.Y.Z -WhatIf`——打印版本 bump / 构建 / git / Gitee release / 历史清理计划，重点核对「待提交改动」清单是否等于本次实际改动的文件
+3. 真发布：`pwsh scripts\publish.ps1 -Version X.Y.Z`（去掉 -WhatIf）——脚本自动完成：Cargo.toml bump + sync-version 同步、GNU 增量重编 CLI + NSIS（版本变更时强制）、生成 CLI zip、提交 + tag + push、创建 Gitee Release + 上传双附件、清理历史 release 只留最新
+4. 核对：`git status --porcelain` 应为空；`git describe --tags --exact-match HEAD` 应等于新 tag
 
-1. 改根 `Cargo.toml` 的 `[workspace.package].version`
-2. 更新 `CHANGELOG.md`
-3. `.\scripts\build.ps1 -Release`（自动同步版本号 + NSIS + CLI zip）
-4. **提交并推送全部改动**（含版本号同步产生的改动）
-5. 创建 Gitee Release 并上传附件
-6. 推 tag——**必须在第4 步之后**。Gitee 创建 release 时会自动按当时的 master 打 tag；若此时还有未推送的提交，tag 会落后于实际发布内容
-7. 用 `verify_release.py` 实际下载附件逐字节核对 sha256（唯一可信验收）
-
-> 第 6 步的坑已真实发生过：`push tag` 报 `already exists`，远端 tag 由第 5 步自动创建且落后 2 个提交，需 `git push --force origin refs/tags/<tag>:refs/tags/<tag>` 修正。
+> `build.ps1` 仍用于日常本地编译与产物版本一致性校验；发版全流程走 `publish.ps1`，不再需要手动提交、手动创建 Gitee Release、手动推 tag。
+>
+> 可选参数：`-NoPrune`（保留历史 release）、`-Note "说明"`（附到 commit 与 release 正文）、`-Build`（强制全量重编）。
+>
+> 幂等：重跑同一命令不会重复创建 release/tag/附件；上传中断直接重跑即可续传。
 
 - MSI 版本仅在明确需要时构建
 
