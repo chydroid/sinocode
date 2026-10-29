@@ -8,13 +8,23 @@
 
 ## [1.0.525] — 2026-10-29
 
-CLI 沙箱根不再被 GUI 的「上次打开的项目」状态劫持：在任意目录执行 `sinocode`，沙箱根默认就是当前目录。
+本轮收口三条会话记录里的线上问题：CLI 沙箱根不再被 GUI 的「上次打开的项目」状态劫持；`run_command` 不再把含 `source` / `exec` 字样的普通命令当危险命令硬拦；模型把「下一步动作」写进正文却不调用工具时不再半途静默结束，并新增 Goal Gate 收尾仲裁（`[agent] goal_judge_before_stop`）。
 
-验证：`cargo test -p sinocode-cli --bins` 184 项全绿（含新增 4 项解析单测）；`cargo build -p sinocode-cli --release` 通过；py13 目录端到端验证（rpc 模式 + 管道交互）沙箱根正确落到 `D:\develop\pythonstudy\py13`。
+验证：`cargo test --workspace --lib --bins` 全绿；`cargo test -p sinocode-core --lib` 2292 项通过（含本轮新增 8 项回归测试）；`cargo test -p sinocode-cli` 184 项通过；`cargo clippy --workspace --all-targets` 无 error；改动文件 `rustfmt --edition 2021 --check` 逐个通过。CLI 项目根修复另有 py13 目录端到端验证（rpc 模式 + 管道交互）沙箱根正确落到 `D:\develop\pythonstudy\py13`。
 
 ### 修复
 
 - **CLI 项目根优先级改为 `--project` > `SINOCODE_PROJECT_ROOT` > 当前目录**（`crates/sinocode-cli/src/main.rs`）：此前会把全局 `config.toml` 的 `general.project_root` 排在当前目录之前——该字段实际是 GUI「上次打开的项目」状态（`gui/src-tauri/src/commands/config.rs` 每次切换项目都会写回），导致在 `py13` 目录启动 CLI 时沙箱根被拉回 `D:\develop\sinocode`，「可信沙箱启动确认」展示的路径与用户所在目录不符。headless / rpc 模式的 `working_dir` 同步改为跟随该优先级，不再各自回落 `general.project_root`（`headless.rs`）；`config.rs` 的 `project_root` 字段注释补充说明其 GUI 状态语义，避免后续误用。
+
+- **`run_command` 把普通命令误判为危险命令**（2026-10-29 20:59–21:00 会话多条命令被硬拦；`crates/sinocode-tools/src/executor/search_shell.rs`）：`has_shell_builtin_call` 判断 `source` / `exec` / `eval` 是否处在「命令名位置」时只沿空白回退找前置字符，逗号、路径分隔符、赋值号以及紧邻的中文等非 ASCII 字符一律落进保守拦截分支，于是 `Get-Command … | Format-List Name,Source`、`curl -o /tmp/source`、`git commit -m "docs: 说明 source 与 exec 的调用约定"` 这类正常命令被当成内建调用拒绝，模型被迫改走 `-F` 临时文件的变通写法。现按 shell 真实语义把这些前置字符归为参数 / 路径 / 赋值 / 单词内部上下文放行，仅 `;` `|` `&` `(` `{`、引号与反引号之后仍视为命令名位置，`)` `]` `}` 等维持旧有保守拦截。测试补入 8 条事故误杀命令与 5 条真危险命令（`source /etc/evil.sh`、`ls; source evil.sh`、`bash -c "eval $payload"`、`` `source /evil.sh` ``、`echo ${EMPTY}source /evil.sh`）。
+
+- **长推演被当作最终回复、任务半途静默结束**（2026-10-29 21:11 事故；`crates/sinocode-core/src/agent/task_completion.rs` + `tool_recovery.rs`）：模型输出 16,073 字符英文推演、最后一句是「Let me check `run_command_shell` first.」、本轮零工具调用，被分类为 `Final` → 会话直接 `Completed`，用户既没看到完成也没看到总结。新增 `content_ends_with_pending_action`：只取最后一句（≤300 字符）判断是否为「让我… / 我这就… / Let me / I'll / now I'll」这类第一人称即将动手的表达，并显式排除「让我总结一下」「Let me know if…」「接下来你可以…」等总结与征询式收尾，避免误伤正常最终回复；`classify_assistant_step` 增加第 7.5 步，命中即判 `ThinkOnly` 走既有自愈续写而不是收尾。
+
+- **headless（`sinocode -p`）不再把半截推演当产出**（`crates/sinocode-cli/src/headless.rs`）：旧实现只看开头意图短语与内容长度，长推演会直接作为结果返回。现复用主循环同一判定，连续 3 次「只在正文描述下一步、不调用任何工具」即把 `success` 置 false 并在输出里如实说明任务未完成。
+
+### 新功能
+
+- **Goal Gate 收尾仲裁**（`crates/sinocode-core/src/agent/goal_gate.rs`，配置项 `[agent] goal_judge_before_stop`，默认开启）：启发式规则判定可以停止（`Completed`）、但收尾既不是规范总结（无 `<summary-start>` / `## 任务完成`）又较长（≥800 字符）时，让独立 LLM judge 复核一次是否真的完成——原先这条路径是「默认放行」，21:11 那类半途推演正是从这里漏出去的。judge 判未完成则注入原因续写，每用户轮次最多仲裁 2 次（`MAX_STOP_ARBITRATIONS`，避免与 `MAX_GOAL_REACT = 12` 叠加成十几次额外模型调用），judge 调用或解析失败时维持原放行。judge 模型优先取 `goal_judge_model`，未配置则用当前提供商默认模型；不需要额外调用的场景（规范总结、短回复、等用户回答的提问式收尾）不会触发，关闭开关即回到旧行为。新增 6 项测试钉住事故正文被拦、judge 确认放行、开关关闭 / 规范总结 / judge 故障 / 预算用完四条不产生额外调用的路径。
 
 ## [1.0.524] — 2026-10-29
 
