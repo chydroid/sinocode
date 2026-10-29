@@ -123,10 +123,11 @@ impl AgentCore {
         config: &HeadlessConfig,
         app_config: &SinoCodeConfig,
     ) -> anyhow::Result<Self> {
+        // 未显式给出工作目录时用当前目录；不回落 `config.general.project_root`——
+        // 那是 GUI 的「上次打开的项目」，回落会让 headless 任务悄悄跑在别的项目上。
         let working_dir = config
             .working_dir
             .clone()
-            .or(app_config.general.project_root.clone())
             .unwrap_or_else(|| ".".to_string());
 
         let model_name = config

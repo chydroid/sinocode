@@ -194,7 +194,11 @@ pub struct GeneralConfig {
     #[serde(default = "default_context_window")]
     pub context_window: usize,
 
-    /// 项目根目录
+    /// 项目根目录（GUI 的「上次打开的项目」状态）
+    ///
+    /// GUI 每次切换项目都会写回全局 config.toml，因此它不代表「用户当前所在的目录」：
+    /// CLI 不拿它当沙箱根（否则在任意目录执行 `sinocode` 都会被拉回上次 GUI 打开的项目）。
+    /// CLI 的沙箱根只取 `--project` / `SINOCODE_PROJECT_ROOT` / 当前目录。
     #[serde(default)]
     pub project_root: Option<String>,
     /// 最近打开的项目列表（完整路径，按最近打开时间倒序）

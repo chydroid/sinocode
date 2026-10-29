@@ -122,6 +122,19 @@ async fn main() {
     }
 }
 
+/// 解析 CLI 的项目根目录（沙箱根）。
+///
+/// 优先级：`--project` > `SINOCODE_PROJECT_ROOT` > 当前目录。
+/// 刻意不读 `config.general.project_root`：该字段是 GUI 的「上次打开的项目」状态，
+/// 每次在 GUI 里切换项目都会写回全局 config.toml。若 CLI 也跟随它，在任何目录
+/// 执行 `sinocode` 都会被拉回上次 GUI 打开的项目，与用户所在目录不符。
+fn resolve_project_dir(cli_project: Option<String>, env_project: Option<String>) -> String {
+    let pick = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
+    pick(cli_project)
+        .or_else(|| pick(env_project))
+        .unwrap_or_else(|| ".".to_string())
+}
+
 async fn main_inner() -> anyhow::Result<()> {
     // ── 预解析命令行参数以获取 verbose/debug 标志 ──
     // 需要在正式 parse 之前知道日志级别，所以先做一次轻量解析
@@ -296,13 +309,14 @@ async fn main_inner() -> anyhow::Result<()> {
     };
 
     // ── 确定项目目录（供子命令和主流程使用） ──
-    // 项目目录来源优先级：--project 参数 > config.general.project_root > 当前目录(".")。
+    // 项目目录来源优先级：--project 参数 > SINOCODE_PROJECT_ROOT > 当前目录(".")。
+    // 注意：不读 config.general.project_root——它是 GUI 的「上次打开的项目」，
+    // 会把 CLI 的沙箱根拽到上次 GUI 打开的项目上（详见 resolve_project_dir 注释）。
     // R29-FIX：交互式标准终端启动时一律弹出"可信沙箱确认"（见下方），无论是否显式指定。
-    let mut project_dir = cli
-        .project
-        .clone()
-        .or(config.general.project_root.clone())
-        .unwrap_or_else(|| ".".to_string());
+    let mut project_dir = resolve_project_dir(
+        cli.project.clone(),
+        std::env::var("SINOCODE_PROJECT_ROOT").ok(),
+    );
     // 迁移旧 .cncoder/ 目录
     sinocode_core::legacy_compat::migrate_legacy_project_dir(std::path::Path::new(&project_dir));
 
@@ -449,7 +463,7 @@ async fn main_inner() -> anyhow::Result<()> {
             max_iterations,
             permission_mode,
             output_format: headless::OutputFormat::Quiet,
-            working_dir: cli.project.clone(),
+            working_dir: Some(project_dir.clone()),
             model: if !cli.model.is_empty() {
                 Some(cli.model.clone())
             } else {
@@ -502,7 +516,7 @@ async fn main_inner() -> anyhow::Result<()> {
             max_iterations,
             permission_mode,
             output_format,
-            working_dir: cli.project.clone(),
+            working_dir: Some(project_dir.clone()),
             model: if !cli.model.is_empty() {
                 // 显式指定 --model 时使用该模型；否则交由 headless 走配置默认模型
                 Some(cli.model.clone())
@@ -907,6 +921,36 @@ async fn main_inner() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // =================================================================
+    // 项目根目录解析：CLI 不跟随 GUI 的 config.general.project_root
+    // =================================================================
+
+    #[test]
+    fn resolve_project_dir_prefers_cli_project() {
+        assert_eq!(
+            resolve_project_dir(Some("D:/a".into()), Some("D:/b".into())),
+            "D:/a"
+        );
+    }
+
+    #[test]
+    fn resolve_project_dir_falls_back_to_env() {
+        assert_eq!(resolve_project_dir(None, Some("D:/b".into())), "D:/b");
+    }
+
+    #[test]
+    fn resolve_project_dir_defaults_to_cwd() {
+        assert_eq!(resolve_project_dir(None, None), ".");
+    }
+
+    #[test]
+    fn resolve_project_dir_ignores_blank_values() {
+        assert_eq!(
+            resolve_project_dir(Some("  ".into()), Some(String::new())),
+            "."
+        );
+    }
 
     #[test]
     fn is_valid_iso_date_accepts_valid_dates() {

@@ -6,6 +6,16 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.525] — 2026-10-29
+
+CLI 沙箱根不再被 GUI 的「上次打开的项目」状态劫持：在任意目录执行 `sinocode`，沙箱根默认就是当前目录。
+
+验证：`cargo test -p sinocode-cli --bins` 184 项全绿（含新增 4 项解析单测）；`cargo build -p sinocode-cli --release` 通过；py13 目录端到端验证（rpc 模式 + 管道交互）沙箱根正确落到 `D:\develop\pythonstudy\py13`。
+
+### 修复
+
+- **CLI 项目根优先级改为 `--project` > `SINOCODE_PROJECT_ROOT` > 当前目录**（`crates/sinocode-cli/src/main.rs`）：此前会把全局 `config.toml` 的 `general.project_root` 排在当前目录之前——该字段实际是 GUI「上次打开的项目」状态（`gui/src-tauri/src/commands/config.rs` 每次切换项目都会写回），导致在 `py13` 目录启动 CLI 时沙箱根被拉回 `D:\develop\sinocode`，「可信沙箱启动确认」展示的路径与用户所在目录不符。headless / rpc 模式的 `working_dir` 同步改为跟随该优先级，不再各自回落 `general.project_root`（`headless.rs`）；`config.rs` 的 `project_root` 字段注释补充说明其 GUI 状态语义，避免后续误用。
+
 ## [1.0.524] — 2026-10-29
 
 「让AI自行选择」升级为可拖动排序的模型链 + 兜底模型；并修复会话记录中连续发生的 edit_file / run_command 工具调用失败。
