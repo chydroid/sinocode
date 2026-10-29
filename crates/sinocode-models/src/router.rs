@@ -537,9 +537,43 @@ impl ModelRouter {
         provider.is_model_available(model) || self.is_model_known_for(name, model)
     }
 
+    /// 解析模型值里的显式提供商前缀：`provider/model` → `(provider, model)`。
+    ///
+    /// 在已注册提供商名里取**最长**的 `name/` 前缀（提供商名本身可能含 `/`，
+    /// 不能按首个 `/` 切分）。前缀不是已注册提供商（如 openrouter 的
+    /// `deepseek/deepseek-chat`）时返回 None，调用方按裸模型名处理。
+    /// 聊天框/设置页为区分不同提供商的同名模型，保存值统一带提供商前缀，
+    /// 路由、可用性校验、能力查询都经此解析。
+    fn explicit_provider_prefix<'a>(&'a self, model: &'a str) -> Option<(&'a str, &'a str)> {
+        let mut best: Option<(&'a str, &'a str)> = None;
+        for name in self.providers.keys() {
+            if name.is_empty() {
+                continue;
+            }
+            let Some(bare) = model.strip_prefix(&format!("{name}/")) else {
+                continue;
+            };
+            if bare.is_empty() {
+                continue;
+            }
+            if best.map_or(true, |(prev, _)| name.len() > prev.len()) {
+                best = Some((name.as_str(), bare));
+            }
+        }
+        best
+    }
+
     /// 查找支持指定模型的提供商
     ///
     /// 优先返回非冷却期的提供商。
+    ///
+    /// 设置页的自动选择链/兜底下拉为区分不同提供商的同名模型，保存值形如
+    /// `provider/model`。前两轮按完整字符串匹配（兼容裸模型名与 magpie 这类
+    /// 目录本身带前缀的模型）；全串无人认领时，第三轮在已注册提供商名中找
+    /// 最长的 `name/` 前缀精确路由（提供商名本身可能含 `/`，不能按首个 `/`
+    /// 切分），请求模型名剥掉该前缀。前缀不是已注册提供商（如 openrouter 的
+    /// `deepseek/deepseek-chat`）或该提供商未声明此模型时，仍按不可用处理，
+    /// 交由调用方走后续候选。
     fn find_provider_for_model(
         &self,
         model: &str,
@@ -561,6 +595,22 @@ impl ModelRouter {
                     name
                 );
                 return Ok((name.clone(), model.to_string()));
+            }
+        }
+        // 第三轮：显式 `provider/model` 形式按前缀精确路由（同轮 1 口径：
+        // 提供商在冷却期视为本轮不可用，由顺序链换下一个候选）。
+        if let Some((prefix, bare_model)) = self.explicit_provider_prefix(model) {
+            let provider = &self.providers[prefix];
+            if self.provider_claims_model(prefix, provider, bare_model) {
+                if crate::provider_health::should_skip_provider(prefix) {
+                    tracing::warn!(
+                        "显式指定提供商 '{}' 的模型 '{}' 处于冷却期，视为本轮不可用",
+                        prefix,
+                        bare_model
+                    );
+                } else {
+                    return Ok((prefix.to_string(), bare_model.to_string()));
+                }
             }
         }
         Err(crate::error::ModelError::ApiError(format!(
@@ -1002,6 +1052,10 @@ impl ModelRouter {
     ///
     /// 判定来源 = 静态 `available_models`/`default_model`（`is_model_available`）
     /// ∪ 动态目录缓存。供模型切换等校验使用，使刷新后新发现的模型可直接切换。
+    ///
+    /// `provider/model` 形式（聊天框/设置页保存值）按前缀解析到对应提供商后
+    /// 用剥前缀的模型名校验——子代理模型校验与运行时故障恢复（`try_model_recovery`）
+    /// 都走这里，不认前缀会把用户明确选择的模型静默调包成默认模型。
     pub fn is_model_known(&self, model: &str) -> bool {
         if self
             .providers
@@ -1009,6 +1063,13 @@ impl ModelRouter {
             .any(|provider| provider.is_model_available(model))
         {
             return true;
+        }
+        if let Some((prefix, bare_model)) = self.explicit_provider_prefix(model) {
+            if let Some(provider) = self.providers.get(prefix) {
+                if self.provider_claims_model(prefix, provider, bare_model) {
+                    return true;
+                }
+            }
         }
         let cache = self
             .catalog_cache
@@ -1534,7 +1595,22 @@ impl ModelRouter {
                 return Some(provider.supports_images());
             }
         }
+        // `provider/model` 形式：按前缀定位提供商后查其图像能力
+        if let Some((prefix, bare_model)) = self.explicit_provider_prefix(model) {
+            if let Some(provider) = self.providers.get(prefix) {
+                if self.provider_claims_model(prefix, provider, bare_model) {
+                    return Some(provider.supports_images());
+                }
+            }
+        }
         None
+    }
+
+    /// 按模型值解析提供商（供 GUI 健康检查等外部调用方与路由共用同一套判定）。
+    ///
+    /// 支持裸模型名与 `provider/model` 前缀形式；解析失败返回 None。
+    pub fn resolve_provider_for_model(&self, model: &str) -> Option<(String, String)> {
+        self.find_provider_for_model(model).ok()
     }
 
     /// 获取模型的上下文窗口大小
@@ -1979,6 +2055,197 @@ mod tests {
             "回退原因应说明使用了兜底模型: {}",
             info.fallback_reason
         );
+    }
+
+    /// 测试：`provider/model` 形式按前缀精确路由，区分不同提供商的同名模型，
+    /// 且请求模型名剥掉提供商前缀
+    #[test]
+    fn test_route_auto_select_explicit_provider_prefix() {
+        let mut router = ModelRouter::new();
+        for name in ["zhipu", "scnet"] {
+            let mut provider_config = ProviderConfig::deepseek("test-key");
+            provider_config.available_models = vec!["glm-4.7".to_string()];
+            router.add_provider(
+                name,
+                Arc::new(MockProvider::with_config(
+                    provider_config,
+                    "glm-4.7",
+                    "回复",
+                )),
+                None,
+            );
+        }
+        router.set_router_config(RouterConfig {
+            auto_select_models: vec!["zhipu/glm-4.7".to_string()],
+            auto_fallback_model: String::new(),
+            ..Default::default()
+        });
+        router.set_user_override(Some(AUTO_MODEL_SELECT.to_string()));
+
+        let (provider, model) = router.route("hi").unwrap();
+        assert_eq!(provider, "zhipu", "带前缀的链项应精确路由到指定提供商");
+        assert_eq!(model, "glm-4.7", "发往 API 的模型名应剥掉提供商前缀");
+        let info = router.get_last_route_info().expect("应记录路由信息");
+        assert!(!info.fallback_occurred);
+
+        // 换另一个提供商的前缀应路由到另一个提供商
+        router.set_router_config(RouterConfig {
+            auto_select_models: vec!["scnet/glm-4.7".to_string()],
+            auto_fallback_model: String::new(),
+            ..Default::default()
+        });
+        let (provider, model) = router.route("hi").unwrap();
+        assert_eq!(provider, "scnet");
+        assert_eq!(model, "glm-4.7");
+    }
+
+    /// 测试：magpie 这类目录自带前缀的模型，链项写 `magpie/上游/模型` 时
+    /// 只剥掉第一段提供商前缀，上游前缀保留
+    #[test]
+    fn test_route_auto_select_nested_prefix_keeps_upstream() {
+        let mut router = ModelRouter::new();
+        let mut provider_config = ProviderConfig::deepseek("test-key");
+        provider_config.available_models = vec!["anthropic/claude".to_string()];
+        router.add_provider(
+            "magpie",
+            Arc::new(MockProvider::with_config(
+                provider_config,
+                "anthropic/claude",
+                "回复",
+            )),
+            None,
+        );
+        router.set_router_config(RouterConfig {
+            auto_select_models: vec!["magpie/anthropic/claude".to_string()],
+            auto_fallback_model: String::new(),
+            ..Default::default()
+        });
+        router.set_user_override(Some(AUTO_MODEL_SELECT.to_string()));
+
+        let (provider, model) = router.route("hi").unwrap();
+        assert_eq!(provider, "magpie");
+        assert_eq!(model, "anthropic/claude", "上游前缀不应被剥掉");
+    }
+
+    /// 测试：提供商名本身含 `/` 时按最长 `name/` 前缀匹配，不会切错提供商
+    #[test]
+    fn test_route_auto_select_provider_name_with_slash() {
+        let mut router = ModelRouter::new();
+        for (name, models) in [
+            ("up", vec!["x".to_string()]),
+            ("up/nested", vec!["m".to_string()]),
+        ] {
+            let mut provider_config = ProviderConfig::deepseek("test-key");
+            provider_config.available_models = models;
+            router.add_provider(
+                name,
+                Arc::new(MockProvider::with_config(provider_config, "m", "回复")),
+                None,
+            );
+        }
+        router.set_router_config(RouterConfig {
+            auto_select_models: vec!["up/nested/m".to_string()],
+            auto_fallback_model: String::new(),
+            ..Default::default()
+        });
+        router.set_user_override(Some(AUTO_MODEL_SELECT.to_string()));
+
+        let (provider, model) = router.route("hi").unwrap();
+        assert_eq!(provider, "up/nested", "应匹配最长的提供商名前缀");
+        assert_eq!(model, "m");
+    }
+
+    /// 测试：`provider/model` 形式的可用性校验（is_model_known / supports_images /
+    /// resolve_provider_for_model）按前缀解析到对应提供商，供子代理模型校验、
+    /// 运行时故障恢复与健康检查共用
+    #[test]
+    fn test_model_known_and_supports_images_with_prefix() {
+        let mut router = ModelRouter::new();
+        let mut provider_config = ProviderConfig::deepseek("test-key");
+        provider_config.available_models = vec!["glm-4.7".to_string()];
+        router.add_provider(
+            "zhipu",
+            Arc::new(MockProvider::with_config(
+                provider_config,
+                "glm-4.7",
+                "回复",
+            )),
+            None,
+        );
+
+        assert!(router.is_model_known("zhipu/glm-4.7"));
+        assert!(
+            !router.is_model_known("scnet/glm-4.7"),
+            "未注册提供商的前缀不算已知"
+        );
+        assert_eq!(
+            router
+                .resolve_provider_for_model("zhipu/glm-4.7")
+                .map(|(p, m)| (p.as_str().to_string(), m)),
+            Some(("zhipu".to_string(), "glm-4.7".to_string()))
+        );
+        // 图像能力由 provider 配置决定，这里只验证前缀形式能解析到提供商（Some）而非 None
+        assert!(router.supports_images("zhipu/glm-4.7").is_some());
+        assert!(router.supports_images("scnet/glm-4.7").is_none());
+    }
+
+    /// 测试：裸模型名（旧配置）仍按全串匹配路由；前缀未注册、前缀提供商
+    /// 未声明该模型时按不可用处理，顺序链换下一项
+    #[test]
+    fn test_route_auto_select_prefix_fallback_and_bare_compat() {
+        let mut router = ModelRouter::new();
+        for (name, models) in [
+            ("zhipu", vec!["glm-4.7".to_string()]),
+            (
+                "scnet",
+                vec!["glm-4.7".to_string(), "scnet-pro".to_string()],
+            ),
+        ] {
+            let mut provider_config = ProviderConfig::deepseek("test-key");
+            provider_config.available_models = models;
+            router.add_provider(
+                name,
+                Arc::new(MockProvider::with_config(
+                    provider_config,
+                    "glm-4.7",
+                    "回复",
+                )),
+                None,
+            );
+        }
+        router.set_user_override(Some(AUTO_MODEL_SELECT.to_string()));
+
+        // 旧配置的裸模型名：仍按全串匹配（命中任一声明提供商即可）
+        router.set_router_config(RouterConfig {
+            auto_select_models: vec!["glm-4.7".to_string()],
+            auto_fallback_model: String::new(),
+            ..Default::default()
+        });
+        let (provider, model) = router.route("hi").unwrap();
+        assert!(provider == "zhipu" || provider == "scnet");
+        assert_eq!(model, "glm-4.7");
+
+        // 前缀不是已注册提供商 → 该项不可用，换下一项
+        router.set_router_config(RouterConfig {
+            auto_select_models: vec!["ghost/glm-4.7".to_string(), "scnet-pro".to_string()],
+            auto_fallback_model: String::new(),
+            ..Default::default()
+        });
+        let (provider, model) = router.route("hi").unwrap();
+        assert_eq!(provider, "scnet");
+        assert_eq!(model, "scnet-pro");
+        let info = router.get_last_route_info().expect("应记录回退信息");
+        assert!(info.fallback_occurred);
+
+        // 前缀是已注册提供商但其未声明该模型 → 同样视为不可用，换下一项
+        router.set_router_config(RouterConfig {
+            auto_select_models: vec!["zhipu/scnet-pro".to_string(), "scnet-pro".to_string()],
+            auto_fallback_model: String::new(),
+            ..Default::default()
+        });
+        let (provider, model) = router.route("hi").unwrap();
+        assert_eq!(provider, "scnet");
+        assert_eq!(model, "scnet-pro");
     }
 
     /// 测试：候选链去空值、去哨兵、去重复，兜底模型排在最后
