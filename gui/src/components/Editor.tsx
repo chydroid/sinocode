@@ -18,9 +18,7 @@ import ReferencesWidget, { type ReferenceItem } from "./ReferencesWidget";
 import type { DiagnosticItem } from "./ProblemsPanel";
 import { sortTabsForDisplay } from "../utils/editorTabs";
 
-// R-v1.0.384：PluginManager/MemoryPanel/GitPanel/AgentViewPanel
-// 已被 Layout.tsx 静态导入，这里再 lazy() 不会产生独立 chunk（vite 构建告警），
-// 改为直接静态导入；仅保留真正可延迟的面板为懒加载。
+// 高频面板（Layout 常驻）静态导入；低频面板才用 lazy() 拆 chunk。
 import PluginManager from "./PluginManager";
 import MemoryPanel from "./MemoryPanel";
 import GitPanel from "./GitPanel";

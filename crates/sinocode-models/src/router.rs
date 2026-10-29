@@ -315,9 +315,7 @@ impl ModelRouter {
             }
         }
 
-        // 无候选或全部拒绝 → 多 provider 兜底链
-        // v1.0.362：原来只兜底 default_provider，如果它也冷却就直接报错。
-        // 现在遍历所有 provider 的 default_model，只要有一个不冷却就用。
+        // 无候选或全部拒绝 → 多 provider 兜底链：遍历所有 provider 的 default_model，只要有一个不冷却就用。
         tracing::warn!(
             "模型 {} 无可用候选，default_provider={:?} 也不可用/冷却，尝试遍历全部 provider",
             model,

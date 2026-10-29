@@ -54,15 +54,9 @@ pub struct AuditLogger {
     log_file: PathBuf,
     /// 内存中的日志条目（最近 N 条）
     recent_entries: VecDeque<AuditEntry>,
-    /// 尚未落盘的条目队列（v1.0.480：让 flush 幂等）
+    /// 尚未落盘的条目队列，保证 flush 幂等。
     ///
-    /// 旧实现每次 flush 都把**整个** `recent_entries` 环形缓冲 append 进 JSONL，
-    /// 于是第二次 flush 就把同一批条目再写一遍；`load` 又不按 id 去重，重启后
-    /// `count()` 与审计导出被同一条记录刷屏。审计日志是安全证据，重复即失真。
-    /// 用 `Mutex` 而非 `&mut self`，是为了保住 `flush(&self)` 的既有签名
-    /// （`SandboxGuard::flush(&self)` 依赖它）。外层 `Arc` 是必须的：`AuditLogger`
-    /// 是 `Clone` 的，深拷贝一份待写队列会让每个克隆都把同一批条目再落盘一次，
-    /// 那等于把重复写盘换了个形式留下。
+    /// `Arc<Mutex>` 避免 `Clone` 时深拷贝待写队列导致重复落盘；`Mutex` 保留 `flush(&self)` 既有签名。
     pending: std::sync::Arc<std::sync::Mutex<VecDeque<AuditEntry>>>,
     /// 最大内存条目数
     max_entries: usize,
@@ -79,10 +73,7 @@ const MAX_ROTATED_FILES: usize = 3;
 
 /// 待写队列达到该长度时自动落盘。
 ///
-/// v1.0.481：生产路径此前没有任何 `flush()` 调用者，条目只进内存队列，
-/// 进程退出即全部丢失。`log()` 内置阈值触发后，最多只损失最近
-/// `AUTO_FLUSH_THRESHOLD - 1` 条低风险记录（高风险/拒绝记录见
-/// [`entry_requires_immediate_flush`]，会立即落盘）。
+/// 生产路径没有外部 flush 调用者；阈值触发保证进程异常退出时只损失最近少量低风险记录。
 const AUTO_FLUSH_THRESHOLD: usize = 32;
 
 /// 该条目是否必须立即落盘。
@@ -118,11 +109,9 @@ impl AuditLogger {
         }
     }
 
-    /// 记录操作
+    /// 记录操作。
     ///
-    /// v1.0.481：生产路径没有外部 flush 调用者，因此这里在两种情况下主动落盘：
-    /// 1. 高风险或非放行（拒绝/待审批）条目——立即写盘；
-    /// 2. 待写队列达到 [`AUTO_FLUSH_THRESHOLD`]——批量写盘。
+    /// 两种情况主动落盘：1. 高风险或非放行条目立即写盘；2. 待写队列达到阈值批量写盘。
     ///
     /// 写盘失败不会丢条目：`flush()` 会把批次原序放回队列，下次再试。
     pub async fn log(&mut self, entry: AuditEntry) {
@@ -140,9 +129,7 @@ impl AuditLogger {
         if self.recent_entries.len() >= self.max_entries {
             self.recent_entries.pop_front();
         }
-        // 待写队列与环形缓冲分开记：条目被 `max_entries` 驱逐之前必须先落到磁盘。
-        // 旧实现只写「内存里还剩的那些」，高频写入下早期条目会被驱逐掉，
-        // 于是那几次操作的审计证据凭空消失。
+        // 待写队列与环形缓冲分开记：条目被 `max_entries` 驱逐前必须先落盘。
         let pending_len = match self.pending.lock() {
             Ok(mut pending) => {
                 pending.push_back(entry.clone());

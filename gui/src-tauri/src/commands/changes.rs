@@ -139,7 +139,6 @@ pub(crate) fn convert_checkpoint_diff(
         .map(|f| {
             let patch = f.patch.clone().unwrap_or_default();
             // 直接取核心层 TextDiff 精确统计的行数（行尾归一化），
-            // 不再对 unified diff 文本逐行反推（会误计 hunk 头 @@ 行及 CRLF 全量替换）
             FileDiffDto {
                 path: f.path.clone(),
                 diff_type: format!("{:?}", f.diff_type),
@@ -459,7 +458,6 @@ pub(crate) async fn get_session_changes(
                     }
                 };
                 // 直接取核心层 TextDiff 精确统计的行数（行尾归一化），
-                // 不再对 unified diff 文本逐行反推（会误计 hunk 头 @@ 行及 CRLF 全量替换）
                 let (lines_added, lines_removed) = (diff.lines_added, diff.lines_removed);
                 files.push(SessionFileChangeDto {
                     file_path: ch.file_path.clone(),
@@ -543,7 +541,6 @@ pub(crate) async fn get_session_changes(
             }
         };
         // 直接取核心层 TextDiff 精确统计的行数（行尾归一化），
-        // 不再对 unified diff 文本逐行反推（会误计 hunk 头 @@ 行及 CRLF 全量替换）
         let (lines_added, lines_removed) = (diff.lines_added, diff.lines_removed);
         files.push(SessionFileChangeDto {
             file_path: ch.file_path.clone(),
@@ -605,7 +602,6 @@ pub(crate) async fn diff_session_file(
 
     let patch = diff.patch.clone().unwrap_or_default();
     // 直接取核心层 TextDiff 精确统计的行数（行尾归一化），
-    // 不再对 unified diff 文本逐行反推（会误计 hunk 头 @@ 行及 CRLF 全量替换）
     let (lines_added, lines_removed) = (diff.lines_added, diff.lines_removed);
 
     Ok(SessionFileDiffDto {
@@ -954,3 +950,4 @@ mod is_temp_script_file_tests {
         assert!(!is_temp_script_file("README.md"));
     }
 }
+

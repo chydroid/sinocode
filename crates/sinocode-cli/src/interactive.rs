@@ -249,13 +249,7 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
 
                 // 普通文本：发送给 Agent
                 //
-                // R3a-4: Ctrl+C 在推理期间杀死进程的修复
-                //
-                // 原实现：`session.process_user_message(trimmed).await` 期间 rustyline
-                // 不在 readline 状态，未安装 SIGINT handler，Ctrl+C 触发默认行为
-                // 直接终止进程，导致未保存的对话丢失，与"Ctrl+C 中断推理"的提示矛盾。
-                //
-                // 修复：pin 住消息处理 future，用 `tokio::select!` 同时等待 ctrl_c。
+                // Ctrl+C 在推理期间：pin 住消息处理 future，用 `tokio::select!` 同时等待 ctrl_c。
                 // ctrl_c 触发时只取消本轮令牌，**不能丢弃 future**：
                 // 丢弃会让 spawn 出的推理任务失去 JoinHandle，AgentLoop 随任务结束被
                 // drop，`self.agent_loop` 永久为 None，本轮消息也不会同步进历史。

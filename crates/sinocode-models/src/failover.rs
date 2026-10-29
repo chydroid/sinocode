@@ -196,13 +196,8 @@ pub fn classify_failover_error_message(error_message: &str) -> FailoverDecision 
     }
 
     // 4. 认证/凭据失败 → 标记不可用并切换
-    // J5-004
     // 凭据失败时，同一 provider 的所有路由都会失败（共享凭据）。
-    // 原实现返回 None（不切换），导致：
-    //   - 单 provider 配置：无 fallback，错误直接传播（行为不变）
-    //   - 多 provider 配置：本可切换到其他 provider 却不切换，用户体验差
-    // 现改为 RetryAndMarkUnavailable：标记当前 provider 不可用，尝试下一个 provider。
-    // 若只有一个 provider 配置，则无 fallback 可用，错误仍会传播。
+    // 标记当前 provider 不可用并尝试下一个；只有一个 provider 时无 fallback，错误直接传播。
     let auth_markers = [
         "forbidden",
         "invalid x-api-key",

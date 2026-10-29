@@ -65,7 +65,7 @@ export default function StatusBar({
   const [effortLevel, setEffortLevel] = useState<EffortLevel>("Medium");
   const [showModePicker, setShowModePicker] = useState(false);
   const [showEffortPicker, setShowEffortPicker] = useState(false);
-  // R15-F3: 模式切换历史（利用之前未调用的 mode_history 命令）
+  // 模式切换历史（基于 mode_history 命令）
   const [modeHistory, setModeHistory] = useState<Array<{
     from: string;
     to: string;

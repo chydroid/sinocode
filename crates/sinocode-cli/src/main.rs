@@ -303,7 +303,7 @@ async fn main_inner() -> anyhow::Result<()> {
         .clone()
         .or(config.general.project_root.clone())
         .unwrap_or_else(|| ".".to_string());
-    // 项目内旧版 .cncoder/ 目录（含 CNCODER.md）一次性改名
+    // 迁移旧 .cncoder/ 目录
     sinocode_core::legacy_compat::migrate_legacy_project_dir(std::path::Path::new(&project_dir));
 
     // ── 处理子命令 ──

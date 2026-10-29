@@ -97,7 +97,7 @@ const CheckpointMode: React.FC = () => {
     | { type: 'rewindLast' }
     | null
   >(null);
-  // R15-F5: 检查点对比模式（利用之前未调用的 diff_checkpoints 命令）
+  // 检查点对比模式（基于 diff_checkpoints 命令）
   const [compareMode, setCompareMode] = useState(false);
   const [compareFrom, setCompareFrom] = useState<string | null>(null);
 
@@ -457,7 +457,7 @@ const GitDiffMode: React.FC = () => {
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [patch, setPatch] = useState<string>('');
   const [loading, setLoading] = useState(false);
-  // R15-F4: 全量 diff 模式（利用之前未调用的 git_diff_all 命令）
+  // 全量 diff 模式（基于 git_diff_all 命令）
   const [showAllDiff, setShowAllDiff] = useState(false);
 
   // 组件挂载状态，防止卸载后 setState

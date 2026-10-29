@@ -353,7 +353,7 @@ pub struct ChatMessage {
     ///
     /// v1.0.404 起：所有真实对话消息构造器（user/assistant/tool_result 等）在创建时
     /// 写入 `Utc::now()` 秒级时间并随会话持久化；GUI 恢复历史会话时用它显示每条消息的
-    /// 真实创建时间（旧实现恒为 None，导致重启后消息时间只能回退成会话创建时间/打开时间）。
+    /// 真实创建时间。
     /// 历史会话 JSON 中无该字段时按 None 反序列化（`#[serde(default)]`），由 GUI 侧
     /// 事件 created_at / 会话创建时间稳定兜底。
     #[serde(default, skip_serializing_if = "Option::is_none")]

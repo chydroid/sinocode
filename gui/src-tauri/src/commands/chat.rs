@@ -301,8 +301,8 @@ pub(crate) async fn send_message(
     // GUI 宿主的回复由 Markdown 渲染（表格/任务列表/代码高亮/mermaid），
     // 让提示词按真实呈现能力给排版建议。
     agent_config.gui_surface = true;
-    // v1.0.381：把设置中的「上下文窗口」(general.context_window) 传给 Agent，
-    // v1.0.412：派发子代理时每个子代理的 token 预算 = 该值的 90%（原 80%）。
+    // 把设置中的「上下文窗口」(general.context_window) 传给 Agent；
+    // 派发子代理时每个子代理的 token 预算 = 该值的 90%。
     agent_config.context_window_override = Some(config.general.context_window);
     // 整个 agent.run() 的外层兜底总超时（绝对墙钟，仅防灾难性挂死）。
     // agent_timeout_secs（默认 1800s）语义已改为内部「产出感知」滚动超时：

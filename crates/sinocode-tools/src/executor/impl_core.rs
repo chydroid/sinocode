@@ -1071,8 +1071,7 @@ impl ToolExecutor {
         let tool_def = self.registry.get(tool_name);
 
         // 3.6. JSON Schema 参数验证
-        // P0-2：改用 SchemaValidator 缓存校验器（JSONSchema 编译结果按工具缓存，
-        // 不再每次调用重新编译；默认 Lenient 策略行为与原逻辑一致）。
+        // JSONSchema 编译结果按工具缓存，避免每次调用重新编译。
         if let Some(tool) = &tool_def {
             let validation_result =
                 self.schema_validator

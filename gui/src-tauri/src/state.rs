@@ -488,7 +488,6 @@ impl AppState {
             project_root: Arc::new(RwLock::new(".".to_string())),
             cli_pending_project_root: Arc::new(RwLock::new(None)),
             is_second_instance,
-            // 新增模块
             memory_store: Arc::new(RwLock::new(memory_store)),
             mode_state: Arc::new(RwLock::new(mode_state)),
             current_iteration_count,
@@ -507,7 +506,6 @@ impl AppState {
         };
 
         // 启动时重建路由器，注册所有已配置的提供商（支持全量提供商类型）
-        // 此前遗留代码仅注册 openai/custom，导致重启后 deepseek/anthropic 等提供商丢失
         app_state.rebuild_router().await;
 
         // ── M14: 启动配置文件热重载监听 ──

@@ -78,8 +78,7 @@ enum AppEvent {
     /// 工具调用开始
     ///
     /// `call_id` 是模型给这次调用的标识（`ToolCall.id`）：卡片按它聚合，
-    /// 同名工具的并发/连续调用不会互相串结果（旧版按「名字 + 未完成」倒查，
-    /// 连续两次同名调用会把结果记到第一条上）。
+    /// 同名工具的并发/连续调用不会互相串结果。
     ToolCallStart {
         call_id: String,
         name: String,
@@ -1101,7 +1100,7 @@ impl App {
 
     /// Ctrl+K：剪掉光标到行尾（多行输入下「行尾」= 本行 `\n` 之前；
     /// 光标恰在行尾时剪掉 `\n` 与下一行拼接——Emacs `kill-line` 语义，
-    /// 连按两次清空当前行。单行输入下行为与旧实现完全一致）
+    /// 连按两次清空当前行）
     fn kill_to_end(&mut self) {
         let rest = &self.input[self.cursor_position..];
         let to = match rest.find('\n') {
@@ -2006,7 +2005,6 @@ async fn try_stream_inference(
     }
 
     // 按流式增量解析时的 index 键排序，恢复模型返回的工具调用原始顺序
-    // （原实现按 id 字符串排序，id 可能为空或非顺序，导致参数错位）
     let mut tool_calls: Vec<(u32, ToolCall)> = tool_calls_map.into_iter().collect();
     tool_calls.sort_by_key(|(idx, _)| *idx);
     let tool_calls: Vec<ToolCall> = tool_calls.into_iter().map(|(_, tc)| tc).collect();

@@ -238,11 +238,8 @@ impl AgentCheckpointManager {
         };
 
         // 保存到文件
-        // Bug 修复：原实现 file_size 恒为 0（注释写"写入时计算"但从未真正计算），
-        // 导致 CheckpointSummary.file_size 永远是 0。现在让 save_checkpoint_to_disk
-        // 返回写入字节数，用于填充 in-memory 检查点与摘要。
         // 注：on-disk JSON 中 file_size 仍为 0（自引用问题，序列化时无法预知自身大小），
-        // 但 in-memory 摘要（用于展示/统计）现在正确。
+        // 但 in-memory 摘要（用于展示/统计）正确。
         let file_size = self.save_checkpoint_to_disk(&checkpoint).await?;
 
         let checkpoint = AgentCheckpoint {

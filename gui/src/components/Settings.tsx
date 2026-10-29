@@ -4328,9 +4328,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                   setConfig((prev) => prev ? { ...prev, [key]: value } : prev);
                 }}
                 onSave={async () => {
-                  // v1.0.410：字段已通过 onFieldChange → set_config 即时持久化，
-                  // 后端无 save_config 命令（旧实现点击会 reject 且未 catch）。
-                  // 这里保留接口供"发送测试消息"前 await，直接返回即可。
+                  // 字段已通过 onFieldChange → set_config 即时持久化，这里保留接口供"发送测试消息"前 await，直接返回即可。
                 }}
               />
             </div>
@@ -4892,8 +4890,7 @@ function ToggleSwitch({
 }
 
 // =============================================================================
-// R15-F6: 工具浏览器标签页
-// 利用之前未被前端调用的命令：
+// 工具浏览器标签页
 //   - list_tools: 列出所有工具（含 risk_level / category / permission_policy）
 //   - execute_tool: 手动执行工具（受 AgentMode 白名单限制）
 // =============================================================================
@@ -4931,7 +4928,6 @@ function ToolBrowserTab() {
   const loadTools = useCallback(async () => {
     setLoading(true);
     try {
-      // R15-F6: 利用 list_tools 命令（之前未被前端调用）
       const result = await invoke<ToolBrowserEntry[]>("list_tools");
       if (!isMountedRef.current) return;
       setTools(result);
@@ -4982,7 +4978,6 @@ function ToolBrowserTab() {
     }
   }, []);
 
-  // R15-F6: 手动执行工具（利用 execute_tool 命令）
   const handleExecute = useCallback(async () => {
     if (!selectedTool) return;
     setExecuting(true);

@@ -44,7 +44,6 @@ export default function ToolBrowser(_props?: ToolBrowserProps) {
   const loadTools = useCallback(async () => {
     setLoading(true);
     try {
-      // R15-F6: 利用 list_tools 命令（之前未被前端调用）
       const result = await invoke<ToolBrowserEntry[]>("list_tools");
       if (!isMountedRef.current) return;
       setTools(result);

@@ -905,7 +905,6 @@ pub(crate) async fn handle_plugin_update(
 ///
 /// 返回 (skill_name, marketplace_name)
 /// 如果没有 @，则默认使用 "anthropic-official" 市场
-/// R16-DEEP-029: 默认市场从 sinocode-official（指向不存在的仓库）改为 anthropic-official
 pub(crate) fn parse_market_ref(input: &str) -> (String, String) {
     if let Some(idx) = input.find('@') {
         let skill = input[..idx].to_string();
