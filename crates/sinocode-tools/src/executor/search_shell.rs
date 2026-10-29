@@ -813,7 +813,16 @@ pub(super) fn has_bare_call(cmd: &str, idents: &[&str], require_call: bool) -> b
 /// - 引号 `"` `'` 内（`bash -c "eval …"` 这类嵌入执行代码）→ 拦截；
 /// - 命令词/变量等标识符后（`winget source list`、`$eval`、`->exec`、
 ///   `curl_exec(`）→ 参数或成员位置，放行；
+/// - 参数列表逗号、路径分隔符、赋值号后（`Format-List Name,Source`、
+///   `/tmp/source`、`C:\source`、`NAME=source`）→ 参数/路径/赋值上下文，放行；
 /// - 其余前置字符（`)` `]` 等）→ 与旧行为一致，保守拦截。
+///
+/// # 2026-10-29 线上误杀
+///
+/// `Get-Command ... | Format-List Name,Source; Select-String ...` 被硬拦：
+/// `Name,Source` 的 `Source` 后置为分段边界，前置字符是 `,`，旧实现把它当
+/// 「命令名位置」保守拦截。同类误杀还有 `Select-Object Name,Exec`、
+/// `curl -o /tmp/source`、`cd C:\source`——这些一律不是 shell 内建调用。
 ///
 /// 后置边界与 `has_bare_call(require_call=false)` 一致：空白/`(`/结尾。
 pub(super) fn has_shell_builtin_call(cmd: &str, idents: &[&str]) -> bool {
@@ -853,7 +862,9 @@ pub(super) fn has_shell_builtin_call(cmd: &str, idents: &[&str]) -> bool {
                 b'"' | b'\'' | b'`' => return true,
                 // 命令词、路径段、变量、方法访问：参数/成员位置，放行
                 // （与 has_bare_call 的排除集保持一致：. > : - $ _ 与字母数字）
-                b'.' | b'>' | b':' | b'-' | b'_' | b'$' => continue,
+                // 逗号/路径分隔符/赋值号同样是参数上下文：`Name,Source`、
+                // `/tmp/source`、`C:\source`、`NAME=source` 都不是命令名位置。
+                b'.' | b'>' | b':' | b'-' | b'_' | b'$' | b',' | b'/' | b'\\' | b'=' => continue,
                 c if c.is_ascii_alphanumeric() => continue,
                 // 其余字符（) ] 等）：与旧行为一致，保守拦截
                 _ => return true,

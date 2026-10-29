@@ -1923,6 +1923,30 @@ fn test_not_dangerous_source_as_argument() {
     assert!(is_dangerous_command("`source /evil.sh`"));
 }
 
+/// 2026-10-29 会话回归：属性名 `Source` / `Exec` 被当成 shell 内建命令。
+///
+/// 现场命令 `Get-Command ... | Format-List Name,Source; Select-String ...`
+/// 曾被硬拦：逗号后的 `Source` 在分段边界处被保守判定为命令名位置。
+/// 参数列表逗号、路径分隔符与赋值号都属于参数上下文，不应按命令位置处理。
+#[test]
+fn test_not_dangerous_builtin_names_in_arguments_and_paths() {
+    assert!(!is_dangerous_command(
+        "Get-Command sinocode -ErrorAction SilentlyContinue | Format-List Name,Source; \
+         Select-String -Path \"D:/develop/sinocode/crates/sinocode-cli/src/commands.rs\" \
+         -Pattern \"fn handle_doctor\" -Context 0,10 | ForEach-Object { $_.ToString() }"
+    ));
+    assert!(!is_dangerous_command("Format-List Name,Source"));
+    assert!(!is_dangerous_command("Select-Object Name,Exec"));
+    assert!(!is_dangerous_command("curl -o /tmp/source"));
+    assert!(!is_dangerous_command("cd C:\\source"));
+    assert!(!is_dangerous_command("NAME=source some_tool"));
+    // 真正的命令位置仍须拦截（回归保护）
+    assert!(is_dangerous_command("source /etc/evil.sh"));
+    assert!(is_dangerous_command("ls; source evil.sh"));
+    assert!(is_dangerous_command("bash -c \"eval $payload\""));
+    assert!(is_dangerous_command("`source /evil.sh`"));
+}
+
 #[test]
 fn test_is_dangerous_command_substitution() {
     assert!(is_dangerous_command("echo $(rm -rf /)"));
