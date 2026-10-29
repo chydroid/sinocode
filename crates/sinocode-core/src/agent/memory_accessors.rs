@@ -219,9 +219,10 @@ impl AgentLoop {
                 let mut out = format!("检索到 {} 条与「{}」相关的记忆：\n", rs.len(), query);
                 for r in rs {
                     out.push_str(&format!(
-                        "\n- [{}] {}\n  {}\n",
+                        "\n- [{}] {} ({})\n  {}\n",
                         r.entry.category.as_str(),
                         r.entry.title,
+                        r.entry.age_label(),
                         r.entry.content.replace('\n', "\n  ")
                     ));
                 }

@@ -2319,30 +2319,110 @@ pub fn spawn_mcp_health_watchdog(
 // 辅助函数
 // =============================================================================
 
-/// 从 MCP tools/call 结果中提取文本内容
+/// 从 MCP tools/call 结果中提取模型可见文本
+///
+/// 标准格式: `{ content: [{ type: "text", text: "..." }] }`。
+/// 非文本项（图片/音频/二进制资源）一律降级为占位说明：此前图片项直接被丢弃，
+/// 而只有图片时回退 `result.to_string()` 会把整段 base64 塞进模型上下文，
+/// 单条可达数十万字符并直接触发压缩。
 fn extract_tool_result_text(result: &serde_json::Value) -> String {
-    // 标准格式: { content: [{ type: "text", text: "..." }] }
-    if let Some(content) = result.get("content").and_then(|c| c.as_array()) {
-        let texts: Vec<String> = content
-            .iter()
-            .filter_map(|item| {
-                if item.get("type").and_then(|t| t.as_str()) == Some("text") {
-                    item.get("text")
-                        .and_then(|t| t.as_str())
-                        .map(|s| s.to_string())
-                } else {
-                    None
-                }
-            })
-            .collect();
+    const EMPTY_TEXT: &str = "(MCP 工具执行完成，未返回文本内容)";
 
-        if !texts.is_empty() {
-            return texts.join("\n");
+    let Some(content) = result.get("content").and_then(|c| c.as_array()) else {
+        // 非标准结果（无 content 数组）：保留原始 JSON，便于模型与用户排查
+        return result.to_string();
+    };
+    if content.is_empty() {
+        return EMPTY_TEXT.to_string();
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    for item in content {
+        let ty = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        let mime = item
+            .get("mimeType")
+            .or_else(|| item.get("mime_type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("未知类型");
+        match ty {
+            "text" => {
+                if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
+                    if !text.is_empty() {
+                        parts.push(text.to_string());
+                    }
+                }
+            }
+            "image" | "audio" => {
+                let kind = if ty == "image" { "图片" } else { "音频" };
+                parts.push(omitted_media_note(kind, mime, item.get("data")));
+            }
+            "resource" => {
+                let res = item.get("resource").unwrap_or(item);
+                let uri = res.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+                let res_mime = res
+                    .get("mimeType")
+                    .or_else(|| res.get("mime_type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(mime);
+                if let Some(text) = res.get("text").and_then(|v| v.as_str()) {
+                    parts.push(text.to_string());
+                } else if res.get("blob").is_some() {
+                    let note = omitted_media_note("资源内容", res_mime, res.get("blob"));
+                    parts.push(if uri.is_empty() {
+                        note
+                    } else {
+                        format!("{note} uri={uri}")
+                    });
+                } else if !uri.is_empty() {
+                    parts.push(format!("[资源] {uri}"));
+                }
+            }
+            "resource_link" => {
+                if let Some(uri) = item.get("uri").and_then(|v| v.as_str()) {
+                    parts.push(format!("[资源链接] {uri}"));
+                }
+            }
+            other => parts.push(format!("[{other} 内容已省略]")),
         }
     }
 
-    // 降级：直接返回整个结果的字符串表示
-    result.to_string()
+    if parts.is_empty() {
+        EMPTY_TEXT.to_string()
+    } else {
+        parts.join("\n")
+    }
+}
+
+/// 生成“非文本内容已省略”的占位说明（含估算体积，避免把 base64 塞进上下文）
+fn omitted_media_note(kind: &str, mime: &str, data: Option<&serde_json::Value>) -> String {
+    let bytes = data
+        .and_then(|v| v.as_str())
+        .map(base64_decoded_len)
+        .unwrap_or(0);
+    if bytes == 0 {
+        format!("[{kind}已省略：{mime}]")
+    } else {
+        format!("[{kind}已省略：{mime}，约 {}]", human_size(bytes))
+    }
+}
+
+/// 估算 base64 字符串解码后的字节数
+fn base64_decoded_len(data: &str) -> usize {
+    let pad = data.bytes().rev().take(2).filter(|b| *b == b'=').count();
+    (data.len() / 4).saturating_mul(3).saturating_sub(pad)
+}
+
+fn human_size(bytes: usize) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    let f = bytes as f64;
+    if f >= MB {
+        format!("{:.1} MB", f / MB)
+    } else if f >= KB {
+        format!("{:.0} KB", f / KB)
+    } else {
+        format!("{bytes} 字节")
+    }
 }
 
 // =============================================================================

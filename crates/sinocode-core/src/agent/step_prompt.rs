@@ -565,11 +565,17 @@ impl AgentLoop {
         // R26-FIX: 上下文压缩后在 dynamic_parts 中注入指引，提示模型 few-shot 示例仅作
         // 格式参考而非真实任务，避免模型将压缩后残留的 few-shot 误当作已完成任务。
         if self.context.compaction_count() > 0 {
-            dynamic_parts.push(
+            let mut notice = String::from(
                 "\n\n⚠️ 上下文已压缩：few-shot 示例仅作格式参考，不是真实任务；\
-                 以压缩摘要和最近真实对话为准。"
-                    .to_string(),
+                 以压缩摘要和最近真实对话为准。",
             );
+            // 计划文件本身不在对话历史里，压缩后摘要可能丢掉步骤：补一句路径让模型重读
+            if let Some(plan) = &self.plan_file_path {
+                notice.push_str(&format!(
+                    "\n当前执行计划见 `{plan}`，执行前按需 read_file 重读，不要凭记忆续写。"
+                ));
+            }
+            dynamic_parts.push(notice);
         }
 
         // 3. session-context 信封（对齐 Reasonix `sessioncontext.Build`）

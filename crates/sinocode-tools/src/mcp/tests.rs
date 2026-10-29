@@ -384,10 +384,62 @@ fn test_extract_tool_result_text() {
     let result = serde_json::json!({
         "content": []
     });
-    assert_eq!(extract_tool_result_text(&result), "{\"content\":[]}");
+    assert_eq!(
+        extract_tool_result_text(&result),
+        "(MCP 工具执行完成，未返回文本内容)"
+    );
 
     let result = serde_json::json!({"status": "ok"});
     assert!(extract_tool_result_text(&result).contains("ok"));
+}
+
+#[test]
+fn test_extract_tool_result_text_keeps_image_as_placeholder() {
+    let png_b64 = "iVBORw0KGgo=";
+    let result = serde_json::json!({
+        "content": [
+            {"type": "text", "text": "screenshot taken"},
+            {"type": "image", "mimeType": "image/png", "data": png_b64}
+        ]
+    });
+    let out = extract_tool_result_text(&result);
+    assert!(out.contains("screenshot taken"), "文本项必须保留: {out}");
+    assert!(out.contains("图片已省略"), "图片项必须显式占位: {out}");
+    assert!(out.contains("image/png"), "占位应带 MIME: {out}");
+    assert!(!out.contains(png_b64), "占位不得包含 base64 原文: {out}");
+}
+
+#[test]
+fn test_extract_tool_result_text_image_only_does_not_dump_base64() {
+    let big = "A".repeat(100_000);
+    let result = serde_json::json!({
+        "content": [{"type": "image", "mimeType": "image/png", "data": big}]
+    });
+    let out = extract_tool_result_text(&result);
+    assert!(
+        out.chars().count() < 200,
+        "只有图片时不得回退原始 base64，实际长度 {}",
+        out.chars().count()
+    );
+    assert!(out.contains("图片已省略"), "应给出占位说明: {out}");
+}
+
+#[test]
+fn test_extract_tool_result_text_binary_resource_placeholder() {
+    let result = serde_json::json!({
+        "content": [{
+            "type": "resource",
+            "resource": {
+                "uri": "file:///tmp/a.pdf",
+                "mimeType": "application/pdf",
+                "blob": "JVBERi0="
+            }
+        }]
+    });
+    let out = extract_tool_result_text(&result);
+    assert!(out.contains("资源内容已省略"), "二进制资源应占位: {out}");
+    assert!(out.contains("file:///tmp/a.pdf"), "应保留资源 URI: {out}");
+    assert!(!out.contains("JVBERi0"), "不得包含 blob 原文: {out}");
 }
 
 #[test]

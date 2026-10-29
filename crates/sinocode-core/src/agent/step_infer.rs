@@ -270,17 +270,8 @@ impl AgentLoop {
             // 使用 ProviderFailoverPrompt 生成带预估 token 成本的中文提示，避免静默切换。
             if let Some(route_info) = router.get_last_route_info() {
                 if route_info.fallback_occurred {
-                    let notice = Self::failover_user_notice(&route_info, &user_input_owned);
-                    // 去重：同一 from→to 切换的提示每个 Agent 运行只提示一次，
-                    // 避免主模型被标记为不可用后每轮迭代都重复刷屏「provider 切换 …」。
-                    // fallback 恢复（fallback_occurred=false）时清空，便于下次真正切换时再提示。
-                    if self.last_failover_notice.as_deref() != Some(notice.as_str()) {
-                        self.last_failover_notice = Some(notice.clone());
-                        let _ = self
-                            .event_tx
-                            .send(AgentStreamEvent::Warning(format!("🔄 {}", notice)))
-                            .await;
-                    }
+                    self.notify_route_fallback(&route_info, &user_input_owned)
+                        .await;
                 } else {
                     self.last_failover_notice = None;
                 }
@@ -389,6 +380,24 @@ impl AgentLoop {
 
             match response_result {
                 Ok((content, mut tool_calls, usage, rule_trigger, finish_reason)) => {
+                    // 推理期间路由可能再次发生回退（提供商冷却切换、候选切换、
+                    // 默认提供商兜底等）——这类回退在 route() 预检时看不到，
+                    // 需要拿到响应后补发一次可见提示，并同步真实调用的模型名，
+                    // 保证 UI 显示与计费口径都指向实际使用的模型。
+                    let late_route_info =
+                        self.router.as_ref().and_then(|r| r.get_last_route_info());
+                    if let Some(info) = late_route_info {
+                        if info.fallback_occurred {
+                            self.notify_route_fallback(&info, &user_input_owned).await;
+                            if !info.actual_model.is_empty()
+                                && self.last_inference_model.as_deref()
+                                    != Some(info.actual_model.as_str())
+                            {
+                                self.last_inference_model = Some(info.actual_model.clone());
+                                self.last_iteration_model = Some(info.actual_model.clone());
+                            }
+                        }
+                    }
                     // TTSR: 如果规则触发，注入提醒并重试推理
                     if let Some(trigger) = rule_trigger {
                         info!("流式规则 '{}' 触发，注入提醒后重试推理", trigger.rule_name);
@@ -601,6 +610,25 @@ impl AgentLoop {
         } else {
             // 使用默认 provider 推理
             self.step_infer_with_provider().await
+        }
+    }
+
+    /// 发送一次「模型/提供商回退」用户提示（同一提示每次运行仅一次）。
+    ///
+    /// 去重键是完整提示文本：主模型被标记不可用后每轮迭代都会算出同一条提示，
+    /// 只提示一次即可；真正换了回退目标会算出新文本，能再次提示。
+    async fn notify_route_fallback(
+        &mut self,
+        route_info: &sinocode_models::router::RouteInfo,
+        user_input: &str,
+    ) {
+        let notice = Self::failover_user_notice(route_info, user_input);
+        if self.last_failover_notice.as_deref() != Some(notice.as_str()) {
+            self.last_failover_notice = Some(notice.clone());
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::Warning(format!("🔄 {}", notice)))
+                .await;
         }
     }
 

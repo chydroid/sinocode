@@ -12,6 +12,7 @@
 // 决策矩阵：
 // - 瞬时传输错误（connection reset / TLS / HTTP2）→ None（同 provider 重试）
 // - 413 / 上下文超限 → RetryNextProvider（换更大上下文 provider）
+// - 5xx 服务端错误（500/502/503/504）→ RetryNextProvider（provider 后端故障，换一个）
 // - 402 / 429 / 配额耗尽 → RetryAndMarkUnavailable（标记不可用并切换）
 // - 401 / 403 / 凭据失败 → RetryAndMarkUnavailable（J5-004：标记不可用并切换，
 //   多 provider 配置时可降级到其他 provider；单 provider 时错误仍会传播）
@@ -157,6 +158,7 @@ pub fn error_looks_like_quota_exhaustion(error_message: &str) -> bool {
 /// 根据错误文本中的标记词决定故障转移策略：
 /// - 瞬时传输错误 → `None`（同 provider 重试，网络问题会自行恢复）
 /// - 上下文超限 / 413 → `RetryNextProvider`（换更大上下文窗口的 provider）
+/// - 5xx 服务端错误 → `RetryNextProvider`（provider 后端故障，换一个 provider 重试）
 /// - 配额耗尽 / 402 / 429 → `RetryAndMarkUnavailable`（标记不可用并切换）
 /// - 认证/凭据失败 / 401 / 403 → `RetryAndMarkUnavailable`（J5-004：标记不可用并切换）
 /// - 其他未知错误 → `None`（保守策略，不切换）
@@ -190,12 +192,30 @@ pub fn classify_failover_error_message(error_message: &str) -> FailoverDecision 
         return FailoverDecision::RetryNextProvider;
     }
 
-    // 3. 瞬时传输错误 → 同 provider 重试
+    // 3. 5xx 服务端错误 → 换 provider（provider 后端故障，不冷却但值得换个源）
+    // 必须先于瞬时传输判断：`504 Gateway Timeout` 同时命中 "timeout"，
+    // 若落在瞬时分支会返回 None，多 provider 冗余形同虚设。
+    let server_markers = [
+        "internal server error",
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "server overloaded",
+    ];
+    if server_markers.iter().any(|m| lower.contains(m))
+        || ["500", "502", "503", "504"]
+            .iter()
+            .any(|code| contains_independent_status_code(&lower, code))
+    {
+        return FailoverDecision::RetryNextProvider;
+    }
+
+    // 4. 瞬时传输错误 → 同 provider 重试
     if is_transient_transport_error(error_message) {
         return FailoverDecision::None;
     }
 
-    // 4. 认证/凭据失败 → 标记不可用并切换
+    // 5. 认证/凭据失败 → 标记不可用并切换
     // 凭据失败时，同一 provider 的所有路由都会失败（共享凭据）。
     // 标记当前 provider 不可用并尝试下一个；只有一个 provider 时无 fallback，错误直接传播。
     let auth_markers = [
@@ -213,7 +233,7 @@ pub fn classify_failover_error_message(error_message: &str) -> FailoverDecision 
         return FailoverDecision::RetryAndMarkUnavailable;
     }
 
-    // 5. 模型不存在 → 换 provider（其他 provider 可能有此模型）
+    // 6. 模型不存在 → 换 provider（其他 provider 可能有此模型）
     let model_markers = [
         "model not found",
         "model_not_found",
@@ -224,7 +244,7 @@ pub fn classify_failover_error_message(error_message: &str) -> FailoverDecision 
         return FailoverDecision::RetryNextProvider;
     }
 
-    // 6. 其他未知错误 → 保守策略，不切换
+    // 7. 其他未知错误 → 保守策略，不切换
     FailoverDecision::None
 }
 
@@ -337,7 +357,7 @@ impl ProviderFailoverPrompt {
 
     /// 生成中文用户友好提示
     ///
-    /// 返回示例：`⚠ provider 切换：openai → anthropy（原因：429 Too Many Requests），将重发约 1200 input tokens`
+    /// 返回示例：`⚠ 模型/提供商切换：openai → anthropic（原因：429 Too Many Requests），将重发约 1200 input tokens`
     pub fn to_user_notice(&self) -> String {
         // 截断过长的 reason，避免提示框溢出
         // R12-DEEP-006: 修复 UTF-8 字符边界 panic。原 `&self.reason[..120]`
@@ -354,7 +374,7 @@ impl ProviderFailoverPrompt {
         };
 
         format!(
-            "⚠ provider 切换：{} → {}（原因：{}），将重发约 {} input tokens",
+            "⚠ 模型/提供商切换：{} → {}（原因：{}），将重发约 {} input tokens",
             self.from_provider, self.to_provider, reason_preview, self.estimated_input_tokens
         )
     }
@@ -408,6 +428,27 @@ mod tests {
                 decision,
                 FailoverDecision::RetryNextProvider,
                 "should switch provider: {err}"
+            );
+            assert!(decision.should_switch_provider());
+            assert!(!decision.should_mark_unavailable());
+        }
+    }
+
+    #[test]
+    fn test_server_error_switches_provider() {
+        // 5xx 是 provider 后端故障：换一个 provider 重试，但不标记不可用
+        let errors = [
+            "500 Internal Server Error",
+            "502 Bad Gateway",
+            "503 Service Unavailable",
+            "504 Gateway Timeout",
+        ];
+        for err in &errors {
+            let decision = classify_failover_error_message(err);
+            assert_eq!(
+                decision,
+                FailoverDecision::RetryNextProvider,
+                "should switch provider on 5xx: {err}"
             );
             assert!(decision.should_switch_provider());
             assert!(!decision.should_mark_unavailable());

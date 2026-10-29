@@ -1117,7 +1117,12 @@ impl PersistentMemoryStore {
         let mut included = Vec::new();
 
         for r in results.iter().take(max_entries) {
-            let prefix = format!("- [{}] {}: ", r.entry.category.as_str(), r.entry.title);
+            let prefix = format!(
+                "- [{}] {} ({}): ",
+                r.entry.category.as_str(),
+                r.entry.title,
+                r.entry.age_label()
+            );
             let prefix_len = prefix.chars().count();
             // 至少保留 24 个字符给内容（+截断标记），否则停止装填
             let min_room = prefix_len + 24;
@@ -1871,6 +1876,16 @@ fn fingerprint_hex(s: &str) -> String {
 }
 
 impl MemoryEntry {
+    /// 记忆年龄短标签：随条目一起显示，便于判断旧结论是否已经过时
+    pub fn age_label(&self) -> String {
+        let days = (Utc::now() - self.updated_at).num_days();
+        if days <= 0 {
+            "今天".to_string()
+        } else {
+            format!("{days}天前")
+        }
+    }
+
     /// 创建一条新的项目记忆（便捷构造器）
     pub fn project(title: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
@@ -1970,6 +1985,19 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let store = PersistentMemoryStore::open(temp_dir.path()).unwrap();
         (temp_dir, store)
+    }
+
+    #[test]
+    fn test_memory_age_label() {
+        let mut entry = MemoryEntry::project("t", "c");
+        assert_eq!(entry.age_label(), "今天");
+
+        entry.updated_at = Utc::now() - chrono::Duration::days(3);
+        assert_eq!(entry.age_label(), "3天前");
+
+        // 时钟回拨/未来时间按今天处理，不输出负数
+        entry.updated_at = Utc::now() + chrono::Duration::days(2);
+        assert_eq!(entry.age_label(), "今天");
     }
 
     #[test]

@@ -254,7 +254,9 @@ pub(crate) async fn send_message(
         let mut found_provider: Option<Arc<dyn ModelProvider>> = None;
         for name in router.list_providers() {
             if let Some(p) = router.get_provider(name) {
-                if p.config().available_models.iter().any(|m| m == model_name) {
+                // 静态 available_models ∪ 动态目录：模型下拉框展示的动态模型
+                // 也必须能匹配到提供商，否则会被静默换成默认提供商。
+                if router.is_model_known_for(name, model_name) {
                     found_provider = Some(p.clone());
                     tracing::info!("前端指定模型 '{}' 匹配到提供商 '{}'", model_name, name);
                     break;

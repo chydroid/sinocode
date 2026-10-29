@@ -1141,6 +1141,7 @@ impl AgentLoop {
     /// 拒绝当前计划，清空计划步骤
     pub async fn reject_plan(&mut self) -> CoreResult<()> {
         self.planned_steps.clear();
+        self.plan_file_path = None;
         // Bug L3 修复：关键事件发送失败时记录警告，便于排查 UI/TUI 无响应问题
         if let Err(e) = self.event_tx.send(AgentStreamEvent::PlanRejected).await {
             tracing::warn!("发送 PlanRejected 事件失败（接收端可能已关闭）: {}", e);
@@ -1193,6 +1194,14 @@ impl AgentLoop {
         tokio::fs::write(&plan_file, &plan_content).await?;
 
         let plan_path = plan_file.to_string_lossy().to_string();
+        // 记录项目相对路径：压缩后提示里只引用路径，避免绝对路径白占 token
+        self.plan_file_path = Some(
+            plan_file
+                .strip_prefix(&self.project_root)
+                .unwrap_or(&plan_file)
+                .to_string_lossy()
+                .replace('\\', "/"),
+        );
         info!("计划文件已生成: {}", plan_path);
 
         if let Err(e) = self

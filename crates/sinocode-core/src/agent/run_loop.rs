@@ -977,13 +977,21 @@ impl AgentLoop {
                         // 模型侧连通性故障（无法连接/连接被重置/DNS/网关 5xx/请求超时）：
                         // 模型确实不可用，重试同一提供商通常无效 → 直接切备用模型兜底。
                         let is_connectivity_error = Self::is_model_connectivity_error(&msg);
-                        if (self.is_auth_error(&msg) || is_rate_limited || is_connectivity_error)
+                        // 模型不可用（模型不存在/未开通/不支持）：同样应切到备用模型，
+                        // 否则任务会卡在用户选错的模型名上反复失败。
+                        let is_model_unavailable = self.is_model_unavailable_error(&msg);
+                        if (self.is_auth_error(&msg)
+                            || is_rate_limited
+                            || is_connectivity_error
+                            || is_model_unavailable)
                             && !self.model_recovery_attempted
                         {
                             let cause = if is_rate_limited {
                                 "提供商限流(HTTP 429)，自动切到备用模型"
                             } else if is_connectivity_error {
                                 "模型无法连接（网络/网关/请求超时），自动切到备用模型"
+                            } else if is_model_unavailable {
+                                "所选模型不可用（模型不存在或未开通），自动切到备用模型"
                             } else {
                                 "API Key 无效或过期（认证失败）"
                             };

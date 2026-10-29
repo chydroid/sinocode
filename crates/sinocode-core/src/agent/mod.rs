@@ -3470,6 +3470,9 @@ pub struct AgentLoop {
     /// Plan Mode 下记录的计划步骤
     planned_steps: Vec<PlannedStep>,
 
+    /// 最近一次生成的计划文件路径（项目相对路径，便于压缩后引用时省 token）
+    plan_file_path: Option<String>,
+
     /// Append-only 会话日志（可选，用于增量持久化）
     session_log: Option<SessionLog>,
 

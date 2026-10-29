@@ -167,7 +167,8 @@ impl SubagentManager {
         //   随后流式推理按调包后的模型路由到无 cookie 的 provider，仍然 401。
         // - 无路由器（测试/外部直接构造 manager）：维持对固定 provider 的校验回退。
         let available = if let Some(router) = &self.router {
-            router.is_model_available(&model_name)
+            // 静态列表 ∪ 动态目录：与 route/find_provider_for_model 的判定口径一致
+            router.is_model_known(&model_name)
         } else {
             self.provider.is_model_available(&model_name)
         };

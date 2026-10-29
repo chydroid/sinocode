@@ -172,6 +172,10 @@ pub struct RouteInfo {
     pub actual_model: String,
     /// 回退原因描述
     pub fallback_reason: String,
+    /// 原始提供商（未知时为 None，例如用户所选模型一开始就不在任何提供商列表中）
+    pub from_provider: Option<String>,
+    /// 实际使用的提供商
+    pub to_provider: Option<String>,
 }
 
 /// 模型路由器
@@ -270,8 +274,9 @@ impl ModelRouter {
         let candidates: Vec<(&String, &Arc<dyn ModelProvider>)> = self
             .providers
             .iter()
-            .filter(|(_, p)| p.is_model_available(model.as_str()))
+            .filter(|(name, p)| self.provider_claims_model(name, p, model.as_str()))
             .collect();
+        let first_candidate = candidates.first().map(|(name, _)| (*name).clone());
 
         let mut last_err: Option<ModelError> = None;
         for (name, provider) in &candidates {
@@ -280,7 +285,14 @@ impl ModelRouter {
                 continue;
             }
             match provider.chat_stream(request.clone()).await {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    if let Some(first) = first_candidate.as_deref() {
+                        if first != name.as_str() {
+                            self.record_provider_switch(first, name, &model);
+                        }
+                    }
+                    return Ok(stream);
+                }
                 Err(e) => {
                     let err_msg = format!("{}", e);
                     // v1.0.347：用 classify_failover_error_message 统一判断故障转移策略
@@ -338,7 +350,22 @@ impl ModelRouter {
                 fallback_model
             );
             match provider.chat_stream(fallback_request).await {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    if fallback_model != model {
+                        self.set_last_route_info(RouteInfo {
+                            fallback_occurred: true,
+                            original_model: model.clone(),
+                            actual_model: fallback_model.clone(),
+                            fallback_reason: format!(
+                                "模型「{}」无可用提供商，已改用提供商 {} 的「{}」",
+                                model, name, fallback_model
+                            ),
+                            from_provider: first_candidate.clone(),
+                            to_provider: Some(name.clone()),
+                        });
+                    }
+                    return Ok(stream);
+                }
                 Err(e) => {
                     tracing::warn!("提供商 {} 兜底模型 {} 也失败: {}", name, fallback_model, e);
                     continue;
@@ -372,6 +399,35 @@ impl ModelRouter {
     /// 设置最近一次路由决策信息
     fn set_last_route_info(&self, info: RouteInfo) {
         *self.last_route_info.lock().unwrap() = Some(info);
+    }
+
+    /// 记录「同模型、换提供商」的切换。
+    ///
+    /// 若 route() 已经记录过「换模型」的回退信息，则保留原始模型与原始原因，
+    /// 仅追加提供商切换说明，避免覆盖掉更重要的信息。
+    fn record_provider_switch(&self, from: &str, to: &str, model: &str) {
+        let switch_note = format!("提供商 {} 不可用，已切换到 {}（模型 {}）", from, to, model);
+        let info = match self.get_last_route_info() {
+            Some(prev) if prev.fallback_occurred => RouteInfo {
+                fallback_reason: format!("{}；{}", prev.fallback_reason, switch_note),
+                actual_model: model.to_string(),
+                from_provider: prev
+                    .from_provider
+                    .clone()
+                    .or_else(|| Some(from.to_string())),
+                to_provider: Some(to.to_string()),
+                ..prev
+            },
+            _ => RouteInfo {
+                fallback_occurred: true,
+                original_model: model.to_string(),
+                actual_model: model.to_string(),
+                fallback_reason: switch_note,
+                from_provider: Some(from.to_string()),
+                to_provider: Some(to.to_string()),
+            },
+        };
+        self.set_last_route_info(info);
     }
 
     /// 添加模型提供商
@@ -458,6 +514,19 @@ impl ModelRouter {
         &self.fallback_models
     }
 
+    /// 提供商是否声明支持该模型（静态 `available_models` ∪ 动态目录缓存）。
+    ///
+    /// 模型下拉框会展示动态目录刷新出来的模型，路由必须同样认它们，
+    /// 否则用户选中动态模型后会被静默替换成自动路由的结果。
+    fn provider_claims_model(
+        &self,
+        name: &str,
+        provider: &std::sync::Arc<dyn ModelProvider>,
+        model: &str,
+    ) -> bool {
+        provider.is_model_available(model) || self.is_model_known_for(name, model)
+    }
+
     /// 查找支持指定模型的提供商
     ///
     /// 优先返回非冷却期的提供商。
@@ -467,7 +536,7 @@ impl ModelRouter {
     ) -> Result<(String, String), crate::error::ModelError> {
         // 第一轮：跳过冷却期的 provider
         for (name, provider) in &self.providers {
-            if provider.is_model_available(model)
+            if self.provider_claims_model(name, provider, model)
                 && !crate::provider_health::should_skip_provider(name)
             {
                 return Ok((name.clone(), model.to_string()));
@@ -475,7 +544,7 @@ impl ModelRouter {
         }
         // 第二轮：所有支持该模型的 provider 都在冷却期，降级返回第一个支持的
         for (name, provider) in &self.providers {
-            if provider.is_model_available(model) {
+            if self.provider_claims_model(name, provider, model) {
                 tracing::warn!(
                     "所有支持模型 '{}' 的 provider 都在冷却期，降级使用 {}",
                     model,
@@ -536,6 +605,11 @@ impl ModelRouter {
             ));
         }
 
+        // 每轮路由重新记录决策，避免上一轮的回退信息误导本轮提示。
+        // 推理期间（chat_with_model / route_and_chat_stream）发生的回退会在本轮
+        // 结束前写入，供上层补发一次可见提示。
+        *self.last_route_info.lock().unwrap() = None;
+
         // ── 模式 1：用户选择了 "让AI自行选择" ──
         if let Some(ref user_model) = self.config.user_override {
             if user_model == AUTO_MODEL_SELECT {
@@ -545,11 +619,31 @@ impl ModelRouter {
             // ── 模式 2：用户指定了具体模型 ──
             match self.find_provider_for_model(user_model) {
                 Ok(result) => Ok(result),
-                Err(_) => {
-                    // 用户指定的模型不在任何提供商的可用列表中
-                    // 回退到自动路由
-                    tracing::warn!("用户指定的模型 '{}' 不可用，回退到自动路由", user_model);
-                    self.route_auto_select(user_input)
+                Err(err) => {
+                    // 用户指定的模型不在任何提供商的可用列表中。
+                    // 仍回退到自动路由保证任务能跑，但必须记录回退信息，
+                    // 否则上层会把「换成了别的模型」当成正常路由静默执行。
+                    tracing::warn!(
+                        "用户指定的模型 '{}' 不可用，回退到自动路由: {}",
+                        user_model,
+                        err
+                    );
+                    let original_model = user_model.clone();
+                    let result = self.route_auto_select(user_input);
+                    if let Ok((provider, model)) = &result {
+                        self.set_last_route_info(RouteInfo {
+                            fallback_occurred: true,
+                            original_model: original_model.clone(),
+                            actual_model: model.clone(),
+                            fallback_reason: format!(
+                                "用户所选模型「{}」当前不可用（{}）",
+                                original_model, err
+                            ),
+                            from_provider: None,
+                            to_provider: Some(provider.clone()),
+                        });
+                    }
+                    result
                 }
             }
         } else {
@@ -649,6 +743,8 @@ impl ModelRouter {
                     original_model: primary_model.to_string(),
                     actual_model: model.clone(),
                     fallback_reason: String::new(),
+                    from_provider: None,
+                    to_provider: Some(provider.clone()),
                 });
                 Ok((provider, model))
             }
@@ -677,6 +773,8 @@ impl ModelRouter {
                                     "主模型 '{}' 不可用，自动回退到 '{}'",
                                     primary_model, model
                                 ),
+                                from_provider: None,
+                                to_provider: Some(provider.clone()),
                             });
                             Ok((provider, model))
                         }
@@ -696,6 +794,8 @@ impl ModelRouter {
                                         "主模型和备选模型均不可用，回退到默认提供商 {} 的模型 {}",
                                         provider, model
                                     ),
+                                    from_provider: None,
+                                    to_provider: Some(provider.clone()),
                                 });
                             }
                             result
@@ -716,6 +816,8 @@ impl ModelRouter {
                                 "主模型不可用，回退到默认提供商 {} 的模型 {}",
                                 provider, model
                             ),
+                            from_provider: None,
+                            to_provider: Some(provider.clone()),
                         });
                     }
                     result
@@ -1004,18 +1106,22 @@ impl ModelRouter {
     async fn chat_with_model(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
         let model = request.model.clone();
 
-        // 收集声明支持该模型的提供商
+        // 收集声明支持该模型的提供商（静态列表 ∪ 动态目录）
         // 跳过处于冷却期的提供商
-        // R14-FIX-002: 使用 is_model_available() 替代直接访问 available_models
         let claiming: Vec<(&String, &std::sync::Arc<dyn ModelProvider>)> = self
             .providers
             .iter()
-            .filter(|(_, p)| p.is_model_available(model.as_str()))
+            .filter(|(name, p)| self.provider_claims_model(name.as_str(), p, model.as_str()))
             .collect();
+
+        // 实际尝试过、但失败/被跳过的提供商。用于在最终改由默认提供商兜底时
+        // 记录 from→to，让上层能向用户提示「模型/提供商被替换了」。
+        let mut attempted_provider: Option<String> = None;
 
         if claiming.len() == 1 {
             // 单一候选（常态）：直接移交所有权，零克隆
             let (name, provider) = claiming[0];
+            attempted_provider = Some(name.clone());
             if !crate::provider_health::should_skip_provider(name) {
                 // v1.0.347：确定性故障需要掉出本分支走到默认提供商兜底，
                 // 提前 clone 一份避免 request 被消费后兜底不可用
@@ -1055,6 +1161,8 @@ impl ModelRouter {
             // 多个候选（配置污染或共享模型场景）：
             // 依次尝试，"Unsupported model" 类错误切换下一个候选
             let mut last_result: Option<ModelResult<ChatResponse>> = None;
+            // 最近一个失败的候选提供商：成功者不是第一个候选时，据此记录切换来源
+            let mut last_failed_provider: Option<String> = None;
             for (name, provider) in &claiming {
                 if crate::provider_health::should_skip_provider(name) {
                     tracing::info!(
@@ -1062,6 +1170,7 @@ impl ModelRouter {
                         name,
                         model
                     );
+                    last_failed_provider.get_or_insert_with(|| name.to_string());
                     continue;
                 }
                 // 保留请求副本供后续候选重试
@@ -1069,6 +1178,21 @@ impl ModelRouter {
                 match &result {
                     Ok(_) => {
                         crate::provider_health::record_success(name);
+                        if let Some(from) = last_failed_provider.as_deref() {
+                            if from != name.as_str() {
+                                self.set_last_route_info(RouteInfo {
+                                    fallback_occurred: true,
+                                    original_model: model.clone(),
+                                    actual_model: model.clone(),
+                                    fallback_reason: format!(
+                                        "同一模型「{}」已从提供商 {} 切换到 {}",
+                                        model, from, name
+                                    ),
+                                    from_provider: Some(from.to_string()),
+                                    to_provider: Some(name.to_string()),
+                                });
+                            }
+                        }
                         return result;
                     }
                     Err(e) => {
@@ -1097,6 +1221,7 @@ impl ModelRouter {
                             crate::provider_health::record_failure(name);
                             return result;
                         }
+                        last_failed_provider = Some(name.to_string());
                         last_result = Some(result);
                         continue;
                     }
@@ -1120,6 +1245,9 @@ impl ModelRouter {
                     tracing::warn!("默认提供商 {} 处于冷却期，无法回退", name);
                 } else {
                     let fallback_model = provider.config().default_model.clone();
+                    let provider_changed = attempted_provider
+                        .as_deref()
+                        .is_some_and(|p| p != name.as_str());
                     if fallback_model != model {
                         tracing::info!(
                             "模型 '{}' 在 provider '{}' 中不可用，回退到默认模型 '{}'",
@@ -1127,6 +1255,30 @@ impl ModelRouter {
                             name,
                             fallback_model
                         );
+                    }
+                    // 换模型或换提供商都是对用户可见的行为变化：记录回退信息，
+                    // 由上层（AgentLoop）向用户提示，避免「以为在用所选模型」。
+                    if fallback_model != model || provider_changed {
+                        let reason = if fallback_model != model {
+                            format!(
+                                "模型「{}」当前不可用，已改用提供商 {} 的「{}」",
+                                model, name, fallback_model
+                            )
+                        } else {
+                            format!(
+                                "提供商 {} 不可用，已切换到 {}",
+                                attempted_provider.as_deref().unwrap_or("?"),
+                                name
+                            )
+                        };
+                        self.set_last_route_info(RouteInfo {
+                            fallback_occurred: true,
+                            original_model: model.clone(),
+                            actual_model: fallback_model.clone(),
+                            fallback_reason: reason,
+                            from_provider: attempted_provider.clone(),
+                            to_provider: Some(name.clone()),
+                        });
                     }
                     let mut fallback_request = request;
                     fallback_request.model = fallback_model;
@@ -1250,7 +1402,7 @@ impl ModelRouter {
             // R14-FIX-002: 使用 is_model_available() 替代直接访问 available_models
             for (alt_name, alt_provider) in &self.providers {
                 if alt_name != &provider_name
-                    && alt_provider.is_model_available(model_name.as_str())
+                    && self.provider_claims_model(alt_name, alt_provider, model_name.as_str())
                     && !crate::provider_health::should_skip_provider(alt_name)
                 {
                     tracing::info!(
@@ -1261,6 +1413,8 @@ impl ModelRouter {
                     let result = alt_provider.chat_stream(request).await;
                     if result.is_err() {
                         crate::provider_health::record_failure(alt_name);
+                    } else {
+                        self.record_provider_switch(&provider_name, alt_name, &model_name);
                     }
                     // 流式路径仅在创建失败时记录失败；
                     // 创建成功时不立即记录成功，因为流消费阶段可能仍会失败。
@@ -1277,10 +1431,9 @@ impl ModelRouter {
         }
 
         // 是否存在其他声明支持该模型的提供商（配置污染时用于切换重试）
-        let has_alt = self
-            .providers
-            .iter()
-            .any(|(n, p)| n != &provider_name && p.is_model_available(model_name.as_str()));
+        let has_alt = self.providers.iter().any(|(n, p)| {
+            n != &provider_name && self.provider_claims_model(n, p, model_name.as_str())
+        });
 
         if !has_alt {
             // 无候选替代（常态）：直接移交所有权，零克隆
@@ -1332,7 +1485,9 @@ impl ModelRouter {
     ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
     {
         for (name, provider) in &self.providers {
-            if Some(name.as_str()) == skip_provider || !provider.is_model_available(model_name) {
+            if Some(name.as_str()) == skip_provider
+                || !self.provider_claims_model(name, provider, model_name)
+            {
                 continue;
             }
             if crate::provider_health::should_skip_provider(name) {
@@ -1342,6 +1497,9 @@ impl ModelRouter {
             let result = provider.chat_stream(request.clone()).await;
             match result {
                 Ok(stream) => {
+                    if let Some(from) = skip_provider {
+                        self.record_provider_switch(from, name, model_name);
+                    }
                     return Ok(stream);
                 }
                 Err(e) => {
@@ -1777,6 +1935,74 @@ mod tests {
         assert_eq!(
             router.user_override(),
             Some("deepseek-v4-flash".to_string())
+        );
+    }
+
+    /// 测试：用户选中的模型不在任何提供商列表中时，必须记录回退信息
+    /// （供上层向用户明确提示），而不是静默换成自动路由的模型。
+    #[test]
+    fn test_route_user_override_unknown_model_records_fallback() {
+        let mut router = ModelRouter::new();
+        let mut config = ProviderConfig::deepseek("test-key");
+        config.available_models = vec!["deepseek-v4-flash".to_string()];
+        router.add_provider(
+            "deepseek",
+            Arc::new(MockProvider::with_config(
+                config,
+                "deepseek-v4-flash",
+                "回复",
+            )),
+            None,
+        );
+        router.set_router_config(RouterConfig {
+            simple_model: "deepseek-v4-flash".to_string(),
+            medium_model: "deepseek-v4-flash".to_string(),
+            complex_model: "deepseek-v4-flash".to_string(),
+            exploration_model: "deepseek-v4-flash".to_string(),
+            user_override: None,
+        });
+        router.set_user_override(Some("ghost-model".to_string()));
+
+        let (provider, model) = router.route("hi").unwrap();
+        assert_eq!(provider, "deepseek");
+        assert_eq!(model, "deepseek-v4-flash", "不可用时应回退到自动路由");
+
+        let info = router.get_last_route_info().expect("应记录回退信息");
+        assert!(info.fallback_occurred);
+        assert_eq!(info.original_model, "ghost-model");
+        assert_eq!(info.actual_model, "deepseek-v4-flash");
+        assert_eq!(info.to_provider.as_deref(), Some("deepseek"));
+        assert!(
+            info.fallback_reason.contains("ghost-model"),
+            "回退原因应包含原始模型: {}",
+            info.fallback_reason
+        );
+    }
+
+    /// 测试：动态目录刷新出来的模型必须可被路由（下拉框会展示它们），
+    /// 否则用户选中动态模型后会被静默替换成自动路由的结果。
+    #[tokio::test]
+    async fn test_route_user_override_dynamic_catalog_model() {
+        let mut router = ModelRouter::new();
+        let provider = CatalogProvider::new(&["static-a"], &["dyn-a"]);
+        router.add_provider("p", Arc::new(provider), None);
+        // 模拟前端刷新模型目录后再选择动态模型
+        router.list_models_cached("p", false).await.unwrap();
+        router.set_router_config(RouterConfig {
+            simple_model: "static-a".to_string(),
+            medium_model: "static-a".to_string(),
+            complex_model: "static-a".to_string(),
+            exploration_model: "static-a".to_string(),
+            user_override: None,
+        });
+        router.set_user_override(Some("dyn-a".to_string()));
+
+        let (provider, model) = router.route("hi").unwrap();
+        assert_eq!(provider, "p");
+        assert_eq!(model, "dyn-a", "动态目录模型不应被静默替换");
+        assert!(
+            router.get_last_route_info().is_none(),
+            "成功使用用户所选模型时不应记录回退"
         );
     }
 

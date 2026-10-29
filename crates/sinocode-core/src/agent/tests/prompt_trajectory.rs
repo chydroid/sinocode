@@ -213,6 +213,64 @@ async fn dynamic_only_sections_never_leak_into_tier1() {
 }
 
 #[tokio::test]
+async fn compaction_notice_carries_plan_file_path() {
+    let mut agent = create_test_agent(MockProvider::new_with_text_response("好"));
+    agent.context.compaction_count = 1;
+    agent.plan_file_path = Some(".sinocode/plans/plan_20261029_120000.md".to_string());
+    build_once(&mut agent, "继续执行").await;
+    let (tier1, tier2, tier3) = tiers(&agent);
+
+    assert!(
+        tier3.contains(".sinocode/plans/plan_20261029_120000.md"),
+        "压缩后应提示计划文件路径: {tier3}"
+    );
+    assert!(
+        tier3.contains("上下文已压缩"),
+        "计划路径应并入既有压缩提示，而不是新增独立段落"
+    );
+    for text in [&tier1, &tier2] {
+        assert!(
+            !text.contains("plan_20261029_120000"),
+            "计划路径属于随轮变化内容，不得进入 Tier1/Tier2"
+        );
+    }
+}
+
+#[tokio::test]
+async fn plan_generation_records_project_relative_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = create_test_agent(MockProvider::new_with_text_response("好"));
+    agent.project_root = dir.path().to_path_buf();
+
+    agent.generate_plan("分析内容").await.unwrap();
+    let recorded = agent
+        .plan_file_path
+        .clone()
+        .expect("生成计划后应记录计划文件路径");
+    assert!(
+        recorded.starts_with(".sinocode/plans/plan_"),
+        "应记录项目相对路径: {recorded}"
+    );
+    assert!(
+        !recorded.contains('\\'),
+        "路径分隔符应归一化为 /: {recorded}"
+    );
+    assert!(
+        dir.path().join(&recorded).exists(),
+        "计划文件应真实落盘: {recorded}"
+    );
+
+    // 压缩后提示引用的必须是同一路径，模型才能 read_file 找回计划
+    agent.context.compaction_count = 1;
+    build_once(&mut agent, "继续").await;
+    let (_, _, tier3) = tiers(&agent);
+    assert!(tier3.contains(&recorded), "压缩提示应引用计划文件路径");
+
+    agent.reject_plan().await.unwrap();
+    assert!(agent.plan_file_path.is_none(), "拒绝计划后应清空路径");
+}
+
+#[tokio::test]
 async fn subagent_section_tracks_tool_table() {
     let mut agent = create_test_agent(MockProvider::new_with_text_response("好"));
     build_once(&mut agent, "你好").await;

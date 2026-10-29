@@ -523,7 +523,7 @@ impl AgentLoop {
         // 需先通过 router 校验，不可用则回退到 provider 的 default_model
         let parent_model = self.model_name().to_string();
         let resolved_model = if let Some(router) = &self.router {
-            if router.is_model_available(&parent_model) {
+            if router.is_model_known(&parent_model) {
                 parent_model
             } else {
                 let fallback = router
@@ -533,6 +533,14 @@ impl AgentLoop {
                     "子代理(task): 父模型 '{}' 在 router 中不可用，回退到 '{}'",
                     parent_model, fallback
                 );
+                // 子代理换模型必须让用户看见，不能只在日志里静默调包
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Warning(format!(
+                        "🔄 子代理无法继承父模型「{}」（路由器未配置该模型），已改用「{}」执行",
+                        parent_model, fallback
+                    )))
+                    .await;
                 fallback
             }
         } else {
@@ -888,7 +896,7 @@ impl AgentLoop {
         // 需先通过 router 校验，不可用则回退到 provider 的 default_model
         let parent_model = self.model_name().to_string();
         let resolved_model = if let Some(router) = &self.router {
-            if router.is_model_available(&parent_model) {
+            if router.is_model_known(&parent_model) {
                 parent_model
             } else {
                 let fallback = router
@@ -898,6 +906,14 @@ impl AgentLoop {
                     "子代理: 父模型 '{}' 在 router 中不可用，回退到 '{}'",
                     parent_model, fallback
                 );
+                // 批量子代理同样需要可见的模型替换提示
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Warning(format!(
+                        "🔄 并行子代理无法继承父模型「{}」（路由器未配置该模型），已改用「{}」执行",
+                        parent_model, fallback
+                    )))
+                    .await;
                 fallback
             }
         } else {

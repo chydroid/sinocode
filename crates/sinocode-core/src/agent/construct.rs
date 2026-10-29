@@ -231,6 +231,7 @@ impl AgentLoop {
             pending_user_input: None,
             project_root: PathBuf::from("."),
             planned_steps: Vec::new(),
+            plan_file_path: None,
             session_log: None,
             stream_rules: crate::stream_rules::StreamRuleEngine::new(),
             task_tree: crate::task_tree::TaskTree::new(),
@@ -595,18 +596,23 @@ impl AgentLoop {
     /// 当路由发生模型回退时，用 `ProviderFailoverPrompt` 生成带预估 token
     /// 成本的中文提示，让用户对"静默切换"的 token 消耗有感知。预估 token 数
     /// 基于即将重发的用户输入字符数换算（见 `estimate_tokens_from_chars`）。
+    /// 已知提供商时附带 `模型（提供商）` 标签，避免同名模型跨提供商时提示含糊。
     pub(super) fn failover_user_notice(
         route_info: &sinocode_models::router::RouteInfo,
         user_input: &str,
     ) -> String {
         let estimated_chars = user_input.chars().count() as u64;
+        let label = |model: &str, provider: &Option<String>| match provider {
+            Some(p) if !p.is_empty() => format!("{}（{}）", model, p),
+            _ => model.to_string(),
+        };
         let prompt = sinocode_models::failover::ProviderFailoverPrompt::new(
-            route_info.original_model.clone(),
-            route_info.actual_model.clone(),
+            label(&route_info.original_model, &route_info.from_provider),
+            label(&route_info.actual_model, &route_info.to_provider),
             route_info.fallback_reason.clone(),
             estimated_chars,
         );
-        format!("🔄 {}", prompt.to_user_notice())
+        prompt.to_user_notice()
     }
 
     /// v1.0.325：任务执行过程中模型发生切换时，向用户发送明确通知——
@@ -687,6 +693,27 @@ impl AgentLoop {
         .any(|p| m.contains(p))
     }
 
+    /// 判断错误是否为「模型不可用」（模型不存在/未开通/不支持当前模型名）。
+    ///
+    /// 这类失败重试同一模型同样无效，应切到备用模型继续任务。
+    pub(super) fn is_model_unavailable_error(&self, msg: &str) -> bool {
+        let m = msg.to_lowercase();
+        [
+            "model not found",
+            "model_not_found",
+            "model does not exist",
+            "unsupported model",
+            "invalid model",
+            "no such model",
+            "model unavailable",
+            "模型不存在",
+            "模型不可用",
+            "不支持该模型",
+        ]
+        .iter()
+        .any(|p| m.contains(p))
+    }
+
     /// 尝试因模型病态（超时/循环/认证失败等原因）进行模型恢复
     ///
     /// 当模型长时间无正文输出时（仅思考/工具调用），或单次推理直接抛错
@@ -720,21 +747,32 @@ impl AgentLoop {
             let simple = config.simple_model.as_str();
             let complex = config.complex_model.as_str();
 
-            // 当前是 simple 模型 → 切换到 complex
-            if current_str == simple && !complex.is_empty() && complex != current_str {
-                Some(complex.to_string())
-            // 当前是 complex 模型 → 切换到 simple
-            } else if current_str == complex && !simple.is_empty() && simple != current_str {
-                Some(simple.to_string())
-            // 当前是 medium 或其他 → 优先尝试 complex
-            } else if !complex.is_empty() && complex != current_str {
-                Some(complex.to_string())
-            // 最后尝试 simple
-            } else if !simple.is_empty() && simple != current_str {
-                Some(simple.to_string())
-            } else {
-                None
-            }
+            // 当前是 simple → complex；当前是 complex → simple；
+            // 其他情况优先 complex，最后尝试 simple。
+            let from_config =
+                if current_str == simple && !complex.is_empty() && complex != current_str {
+                    Some(complex.to_string())
+                } else if current_str == complex && !simple.is_empty() && simple != current_str {
+                    Some(simple.to_string())
+                } else if !complex.is_empty() && complex != current_str {
+                    Some(complex.to_string())
+                } else if !simple.is_empty() && simple != current_str {
+                    Some(simple.to_string())
+                } else {
+                    None
+                };
+
+            // simple/complex 未配置（GUI 只配置回退链的情形）时，
+            // 退而使用回退链中第一个非当前、且路由器已知的模型。
+            from_config.or_else(|| {
+                router
+                    .fallback_models()
+                    .iter()
+                    .find(|m| {
+                        !m.is_empty() && m.as_str() != current_str && router.is_model_known(m)
+                    })
+                    .cloned()
+            })
         };
 
         let alt_model = match alternative {

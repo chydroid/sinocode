@@ -1907,6 +1907,8 @@ fn test_failover_user_notice_includes_token_estimate() {
         original_model: "gpt-4o".to_string(),
         actual_model: "deepseek-chat".to_string(),
         fallback_reason: "主模型 'gpt-4o' 不可用，自动回退".to_string(),
+        from_provider: Some("openai".to_string()),
+        to_provider: Some("deepseek".to_string()),
     };
     // 3600 字符 → 约 1200 token（CHARS_PER_TOKEN=3）
     let notice = AgentLoop::failover_user_notice(&route_info, &"x".repeat(3600));
@@ -1915,6 +1917,9 @@ fn test_failover_user_notice_includes_token_estimate() {
         notice.contains("deepseek-chat"),
         "应包含目标 provider: {notice}"
     );
+    // 已知提供商名时提示需带提供商标签，避免同名模型跨提供商时含糊
+    assert!(notice.contains("openai"), "应包含源提供商名: {notice}");
+    assert!(notice.contains("deepseek"), "应包含目标提供商名: {notice}");
     assert!(notice.contains("1200"), "应包含预估 token 数: {notice}");
     assert!(
         notice.contains("input tokens"),
@@ -4631,9 +4636,14 @@ async fn test_memory_tools_roundtrip() {
         .await
         .expect("memory_search 不应返回 Err");
     assert!(search.success, "memory_search 应成功");
+    let search_text = search.content.unwrap_or_default();
     assert!(
-        search.content.unwrap_or_default().contains("项目结构约定"),
+        search_text.contains("项目结构约定"),
         "检索应命中刚保存的记忆"
+    );
+    assert!(
+        search_text.contains("(今天)"),
+        "检索结果应标注记忆年龄: {search_text}"
     );
 
     // 缺参 → InvalidArguments

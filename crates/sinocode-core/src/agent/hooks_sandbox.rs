@@ -229,7 +229,19 @@ impl AgentLoop {
     pub(super) fn apply_next_turn_patch(&mut self, patch: &serde_json::Value) {
         if let Some(model) = patch.get("model").and_then(|v| v.as_str()).map(str::trim) {
             if !model.is_empty() {
+                let previous = self.model_name().to_string();
                 self.set_override_model(Some(model.to_string()));
+                // 路由模式下 override_model 不参与决策（router.user_override 优先），
+                // 必须同步过去，否则 Hook 改了模型但实际仍用旧模型，且用户看不到。
+                if let Some(router) = self.router.as_mut() {
+                    router.set_user_override(Some(model.to_string()));
+                }
+                if previous != model {
+                    let _ = self.event_tx.try_send(AgentStreamEvent::Warning(format!(
+                        "🔄 Hook 将下一轮模型从「{}」切换为「{}」",
+                        previous, model
+                    )));
+                }
             }
         }
         if let Some(level) = patch.get("thinking_level").and_then(|v| v.as_str()) {
