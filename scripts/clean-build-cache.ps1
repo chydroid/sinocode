@@ -76,19 +76,9 @@ function Get-RecycleBinEntries {
 
 function Assert-AllowedDeletePath {
     param([string]$Path, [string]$Label)
-    $normalized = ($Path -replace '\\', '/')
-    $sourcePatterns = @(
-        'crates/',
-        'gui/src/',
-        'gui/src-tauri/src/',
-        'scripts/',
-        'tests/',
-        'skills/'
-    )
-    foreach ($pat in $sourcePatterns) {
-        if ($normalized -match ('/' + [regex]::Escape($pat) + '(?:/|$)')) {
-            Die "禁止删除项目源码/项目文件：$Label -> $Path\n规则：可再生构建产物可永久删除；我们自己写出的代码/项目文件删除时进入回收站并保留可恢复。"
-        }
+    # 源码判定统一由 lib\Permanently.ps1 的 Test-IsSourcePath 提供，避免两处清单漂移。
+    if (Test-IsSourcePath -Path $Path) {
+        Die "禁止删除项目源码/项目文件：$Label -> $Path`n规则：可再生构建产物可永久删除；我们自己写出的代码/项目文件删除时进入回收站并保留可恢复（Remove-ToRecycleBin）。"
     }
 }
 

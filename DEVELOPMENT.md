@@ -76,6 +76,21 @@ SinoCode 对代码质量有严格要求，任何提交合入前都应满足以�
 
 - MSI 版本仅在明确需要时构建
 
+#### 文件删除规则（回收站）
+
+区分两类文件，删除方式不同：
+
+| 类别 | 例子 | 删除方式 |
+|------|------|----------|
+| 生成过程中用到、可重新下载/重新构建的文件 | `target*/`、`node_modules/.vite`、`gui/dist`、`%TEMP%\sinocode_pub_*`、发布临时文件 | 可永久删除（`lib\Permanently.ps1` 的 `Remove-DirPermanently` / `Remove-FilesPermanently`，不经回收站） |
+| 我们自己写出的代码/项目文件 | `crates/`、`gui/src/`、`gui/src-tauri/src/`、`scripts/`、`tests/`、`skills/`、`docs/`、根目录 `Cargo.toml` / `README.md` / `CHANGELOG.md` 等 | 必须进 Windows 回收站（`Remove-ToRecycleBin`），保留可恢复 |
+
+守卫已内置，不是口头约定：
+
+- `Remove-DirPermanently` / `Remove-FilesPermanently` 遇到源码路径会直接抛错，禁止绕过；
+- `clean-build-cache.ps1` 的 `Assert-AllowedDeletePath` 复用同一判定 `Test-IsSourcePath`，误匹配即中止；
+- `Remove-ToRecycleBin` 用 `Microsoft.VisualBasic.FileIO.FileSystem` + `RecycleOption::SendToRecycleBin` 实现，若该 API 不可用则抛错，不得降级为永久删除。
+
 ## 开发路线图
 
 | 阶段 | 状态 | 目标 |
