@@ -967,7 +967,7 @@ impl AgentLoop {
 
                         // 认证/凭证类错误，或持久限流(HTTP 429)：
                         // 这类错误重试同一模型毫无意义（同样的坏 Key/同样被限流的 Key 会再次失败），
-                        // 直接尝试切换到备用模型（simple ↔ complex，往往落在另一提供商）。
+                        // 直接尝试切换到备用模型（按「让AI自行选择」的顺序链，往往落在另一提供商）。
                         // 尤其 SCNet 等国内聚合网关会间歇性 429，HTTP 层退避重试耗尽后若仍失败，
                         // 切到备用提供商能让任务继续，避免因单个提供商限流而整体失败。
                         let is_rate_limited = matches!(
@@ -980,11 +980,10 @@ impl AgentLoop {
                         // 模型不可用（模型不存在/未开通/不支持）：同样应切到备用模型，
                         // 否则任务会卡在用户选错的模型名上反复失败。
                         let is_model_unavailable = self.is_model_unavailable_error(&msg);
-                        if (self.is_auth_error(&msg)
+                        if self.is_auth_error(&msg)
                             || is_rate_limited
                             || is_connectivity_error
-                            || is_model_unavailable)
-                            && !self.model_recovery_attempted
+                            || is_model_unavailable
                         {
                             let cause = if is_rate_limited {
                                 "提供商限流(HTTP 429)，自动切到备用模型"

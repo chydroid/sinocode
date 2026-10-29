@@ -3352,11 +3352,11 @@ pub struct AgentLoop {
     /// 避免 fallback 持续生效时每轮迭代都刷屏。fallback 解除（fallback_occurred=false）时清空。
     last_failover_notice: Option<String>,
 
-    /// 模型超时恢复：是否已尝试切换备选模型
+    /// 模型超时恢复：已尝试切换过的模型（防止无限重试同一模型）
     ///
-    /// 当模型长时间无正文输出触发超时后，AI 会尝试切换到另一个配置的模型
-    /// （simple ↔ complex）继续执行。此标志防止无限重试。
-    model_recovery_attempted: bool,
+    /// 当模型长时间无正文输出或请求失败后，AI 会按「让AI自行选择」的顺序链
+    /// 切换到下一个尚未尝试的模型继续执行。此列表记录已试过的模型。
+    model_recovery_tried: Vec<String>,
 
     /// 模型超时恢复：触发恢复时使用的原始模型
     ///

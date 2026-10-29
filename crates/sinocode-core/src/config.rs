@@ -224,13 +224,21 @@ pub struct GeneralConfig {
     #[serde(default)]
     pub fallback_models: Vec<String>,
 
-    /// 简单任务模型（用于 AI 自动选择模式）
+    /// 简单任务模型（旧版 AI 自动选择配置，仅用于迁移到 auto_select_models）
     #[serde(default)]
     pub simple_model: String,
 
-    /// 复杂任务模型（用于 AI 自动选择模式）
+    /// 复杂任务模型（旧版 AI 自动选择配置，仅用于迁移到 auto_select_models）
     #[serde(default)]
     pub complex_model: String,
+
+    /// "让AI自行选择"模式的模型顺序列表：从上到下依次尝试，前一个不行就换下一个
+    #[serde(default)]
+    pub auto_select_models: Vec<String>,
+
+    /// "让AI自行选择"模式的兜底模型：列表内所有模型都不可用时使用
+    #[serde(default)]
+    pub auto_fallback_model: String,
 
     /// 接入 Magpie 前用户正在使用的默认 provider（断开时精确恢复）
     ///
@@ -507,6 +515,8 @@ impl Default for GeneralConfig {
             fallback_models: Vec::new(),
             simple_model: String::new(),
             complex_model: String::new(),
+            auto_select_models: Vec::new(),
+            auto_fallback_model: String::new(),
             magpie_previous_provider: None,
             magpie_previous_model: None,
             reasoning_preview_len: default_reasoning_preview_len(),
@@ -1147,6 +1157,11 @@ impl SinoCodeConfig {
             warn!("内存中的配置含 __sinocode_auto__ 标记，已在内存中清洗（磁盘文件未变更）");
         }
 
+        // 旧版 simple_model/complex_model → 新版自动选择顺序链（仅内存迁移）
+        if config.migrate_auto_select_models() {
+            debug!("已迁移/规范化自动选择模型顺序链");
+        }
+
         // P7.3b: 配置加载后验证关键参数范围，防止非法值（如 max_iterations=0）
         // 导致 Agent 立即退出或即时超时。验证失败时回退到默认值并记录警告。
         if let Err(e) = config.agent.validate() {
@@ -1596,6 +1611,66 @@ impl SinoCodeConfig {
         }
     }
 
+    /// 旧配置迁移：把 simple_model / complex_model 转成新的顺序模型列表
+    ///
+    /// 旧版「让AI自行选择」只有简单/复杂两个模型，新版是任意长度的顺序链。
+    /// 仅当 `auto_select_models` 为空时迁移，避免覆盖用户已配置的列表；
+    /// 同时清洗列表与兜底模型中的空值和 `__sinocode_auto__` 哨兵。
+    /// 返回 `true` 表示配置在内存中发生了变更。
+    pub fn migrate_auto_select_models(&mut self) -> bool {
+        let mut changed = false;
+
+        let mut cleaned: Vec<String> = Vec::new();
+        for model in self.general.auto_select_models.iter().map(|m| m.trim()) {
+            if model.is_empty() || model == AUTO_MODEL_SELECT {
+                continue;
+            }
+            if cleaned.iter().any(|m| m == model) {
+                continue;
+            }
+            cleaned.push(model.to_string());
+        }
+        if cleaned != self.general.auto_select_models {
+            self.general.auto_select_models = cleaned;
+            changed = true;
+        }
+
+        if self.general.auto_select_models.is_empty() {
+            let mut migrated: Vec<String> = Vec::new();
+            for legacy in [&self.general.simple_model, &self.general.complex_model] {
+                let model = legacy.trim();
+                if model.is_empty() || model == AUTO_MODEL_SELECT {
+                    continue;
+                }
+                if migrated.iter().any(|m| m == model) {
+                    continue;
+                }
+                migrated.push(model.to_string());
+            }
+            if !migrated.is_empty() {
+                info!(
+                    "旧版简单/复杂任务模型已迁移为自动选择顺序链: {}",
+                    migrated.join(", ")
+                );
+                self.general.auto_select_models = migrated;
+                changed = true;
+            }
+        }
+
+        let fallback = self.general.auto_fallback_model.trim().to_string();
+        let fallback = if fallback == AUTO_MODEL_SELECT {
+            String::new()
+        } else {
+            fallback
+        };
+        if fallback != self.general.auto_fallback_model {
+            self.general.auto_fallback_model = fallback;
+            changed = true;
+        }
+
+        changed
+    }
+
     /// 清洗历史版本可能污染的 `__sinocode_auto__` 内部路由标记
     ///
     /// 该标记是"让AI自行选择"的哨兵值，绝不是真实模型名。历史版本在保存
@@ -1708,6 +1783,12 @@ default_model = "custom-model-name"
 default_provider = "custom"
 # 上下文窗口大小（Token 数）
 context_window = 200000
+
+# 「让AI自行选择」模式：聊天框选择该模式后，按此顺序从上到下尝试模型，
+# 前一个不可用或请求失败时自动换下一个
+# auto_select_models = ["deepseek-v4-flash", "claude-sonnet-4-20250514"]
+# 兜底模型：以上模型全部不可用时使用
+# auto_fallback_model = "deepseek-v4-pro"
 
 # 模型提供商配置（可配置多个）
 [[general.providers]]
@@ -2014,6 +2095,14 @@ port = 9876
                 self.general.fallback_models.len(),
                 self.general.fallback_models.join(", ")
             );
+        }
+
+        // 「让AI自行选择」顺序链：CLI/Server/GUI 共用同一份配置
+        {
+            let mut route_config = router.router_config().clone();
+            route_config.auto_select_models = self.general.auto_select_models.clone();
+            route_config.auto_fallback_model = self.general.auto_fallback_model.clone();
+            router.set_router_config(route_config);
         }
 
         Ok(router)
@@ -3393,10 +3482,45 @@ stream_options = true
         );
     }
 
+    /// 测试旧版 simple/complex 自动迁移为顺序模型列表
+    #[test]
+    fn test_migrate_auto_select_models_from_legacy_fields() {
+        let mut config = SinoCodeConfig::default();
+        config.general.simple_model = "deepseek-v4-flash".to_string();
+        config.general.complex_model = "deepseek-v4-pro".to_string();
+
+        assert!(config.migrate_auto_select_models());
+        assert_eq!(
+            config.general.auto_select_models,
+            vec!["deepseek-v4-flash".to_string(), "deepseek-v4-pro".to_string()]
+        );
+    }
+
+    /// 测试已配置顺序列表时不会被旧字段覆盖，且会清洗空值/哨兵/重复
+    #[test]
+    fn test_migrate_auto_select_models_keeps_configured_list() {
+        let mut config = SinoCodeConfig::default();
+        config.general.simple_model = "legacy-simple".to_string();
+        config.general.complex_model = "legacy-complex".to_string();
+        config.general.auto_select_models = vec![
+            "model-a".to_string(),
+            "".to_string(),
+            "model-a".to_string(),
+            AUTO_MODEL_SELECT.to_string(),
+        ];
+        config.general.auto_fallback_model = format!("  {}  ", AUTO_MODEL_SELECT);
+
+        assert!(config.migrate_auto_select_models());
+        assert_eq!(
+            config.general.auto_select_models,
+            vec!["model-a".to_string()]
+        );
+        assert_eq!(config.general.auto_fallback_model, "");
+    }
+
     /// 测试未污染配置不会被误修改
     #[test]
-    fn test_sanitize_auto_select_unchanged_when_clean() {
-        let mut config = SinoCodeConfig::default();
+    fn test_sanitize_auto_select_unchanged_when_clean() {        let mut config = SinoCodeConfig::default();
         config.general.default_provider = "deepseek".to_string();
         config.general.simple_model = "deepseek-v4-flash".to_string();
         config.general.complex_model = "deepseek-v4-pro".to_string();

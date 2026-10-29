@@ -99,6 +99,8 @@ pub(crate) async fn get_config(
         auto_fix_after_edit: config.agent.auto_fix_after_edit,
         simple_model: config.general.simple_model.clone(),
         complex_model: config.general.complex_model.clone(),
+        auto_select_models: config.general.auto_select_models.clone(),
+        auto_fallback_model: config.general.auto_fallback_model.clone(),
         reasoning_preview_len: config.general.reasoning_preview_len,
         collapse_completed_process: config.general.collapse_completed_process,
     })
@@ -1637,6 +1639,54 @@ pub(crate) async fn set_config(
         state.rebuild_router().await;
     }
 
+    Ok(())
+}
+
+/// 保存「让AI自行选择」的顺序模型列表与兜底模型
+///
+/// 一次写入两个字段（列表 + 兜底），保证顺序链与兜底不会出现一半新一半旧的
+/// 中间状态；保存成功后立即重建路由器，使下次聊天即生效。
+#[tauri::command]
+pub(crate) async fn set_auto_select_models(
+    state: tauri::State<'_, Arc<AppState>>,
+    models: Vec<String>,
+    fallback_model: String,
+) -> Result<(), String> {
+    let save_result = {
+        let _save_guard = state.config_save_mutex.lock().await;
+        let config_to_save = {
+            let mut config = state.config.write().await;
+
+            let mut cleaned: Vec<String> = Vec::new();
+            for model in models.iter().map(|m| m.trim()) {
+                if model.is_empty() || model == sinocode_models::router::AUTO_MODEL_SELECT {
+                    continue;
+                }
+                if cleaned.iter().any(|m| m == model) {
+                    continue;
+                }
+                cleaned.push(model.to_string());
+            }
+            config.general.auto_select_models = cleaned;
+
+            let fallback = fallback_model.trim().to_string();
+            config.general.auto_fallback_model = if fallback
+                == sinocode_models::router::AUTO_MODEL_SELECT
+            {
+                String::new()
+            } else {
+                fallback
+            };
+
+            config.clone()
+        };
+        config_to_save.save()
+    };
+    if let Err(e) = save_result {
+        return Err(format!("保存配置到文件失败: {}", e));
+    }
+
+    state.rebuild_router().await;
     Ok(())
 }
 

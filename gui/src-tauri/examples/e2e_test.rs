@@ -294,6 +294,7 @@ async fn main() {
                         complex_model: primary.clone(),
                         exploration_model: primary.clone(),
                         user_override: None,
+                        ..Default::default()
                     };
                     router.set_router_config(route_cfg);
                     println!("  RouterConfig 已设置");

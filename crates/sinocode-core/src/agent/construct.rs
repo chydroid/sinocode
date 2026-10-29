@@ -208,7 +208,7 @@ impl AgentLoop {
             last_inference_model: None,
             last_iteration_model: None,
             last_failover_notice: None,
-            model_recovery_attempted: false,
+            model_recovery_tried: Vec::new(),
             model_recovery_original_model: None,
             last_finish_reason: None,
             last_inference_had_thinking: false,
@@ -717,25 +717,22 @@ impl AgentLoop {
     /// 尝试因模型病态（超时/循环/认证失败等原因）进行模型恢复
     ///
     /// 当模型长时间无正文输出时（仅思考/工具调用），或单次推理直接抛错
-    /// （如 API Key 认证失败），此方法尝试：
-    /// 1. 获取当前使用的模型
-    /// 2. 从路由器配置中找到备选模型（simple ↔ complex）
-    /// 3. 如果备选模型可用且不同，强制切换到备选模型
-    /// 4. 重置超时计数器，继续执行
+    /// （如 API Key 认证失败），此方法按「让AI自行选择」的顺序链找到下一个
+    /// 尚未尝试过的可用模型并强制切换过去，然后继续执行。
     ///
     /// # 返回
     /// - `true`: 已成功切换模型，应重置计数器并继续循环
-    /// - `false`: 无法恢复（已尝试过或无备选模型），应停止任务
+    /// - `false`: 无法恢复（顺序链已耗尽或无可用备选模型），应停止任务
     pub(super) async fn try_model_recovery(&mut self, reason: &str) -> bool {
-        if self.model_recovery_attempted {
-            return false;
-        }
-
         let current_model = self
             .last_inference_model
             .clone()
             .unwrap_or_else(|| self.model_name().to_string());
-        let current_str = current_model.as_str();
+
+        // 当前模型算已尝试，避免后续再选回它
+        if !self.model_recovery_tried.iter().any(|m| m == &current_model) {
+            self.model_recovery_tried.push(current_model.clone());
+        }
 
         // 确定备选模型（只读借用）
         let alternative = {
@@ -743,46 +740,61 @@ impl AgentLoop {
                 Some(r) => r,
                 None => return false,
             };
+            let tried = &self.model_recovery_tried;
+            let untried_and_known =
+                |model: &String| !tried.iter().any(|t| t == model) && router.is_model_known(model);
+
+            // 1. 「让AI自行选择」顺序链：从当前模型之后继续往下找
+            let candidates = router.auto_select_candidates();
+            let start = candidates
+                .iter()
+                .position(|m| m == &current_model)
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let from_chain = candidates
+                .iter()
+                .skip(start)
+                .find(|m| untried_and_known(m))
+                .cloned();
+
+            // 2. 旧版兼容：simple / complex 互切
             let config = router.router_config();
             let simple = config.simple_model.as_str();
             let complex = config.complex_model.as_str();
+            let legacy_next = if current_model == simple {
+                Some(complex)
+            } else if current_model == complex {
+                Some(simple)
+            } else {
+                None
+            };
+            let from_legacy = legacy_next
+                .filter(|m| !m.is_empty() && *m != current_model && router.is_model_known(m))
+                .map(|m| m.to_string());
 
-            // 当前是 simple → complex；当前是 complex → simple；
-            // 其他情况优先 complex，最后尝试 simple。
-            let from_config =
-                if current_str == simple && !complex.is_empty() && complex != current_str {
-                    Some(complex.to_string())
-                } else if current_str == complex && !simple.is_empty() && simple != current_str {
-                    Some(simple.to_string())
-                } else if !complex.is_empty() && complex != current_str {
-                    Some(complex.to_string())
-                } else if !simple.is_empty() && simple != current_str {
-                    Some(simple.to_string())
-                } else {
-                    None
-                };
+            // 3. 最后尝试提供商顺序回退链
+            let from_fallback_chain = router
+                .fallback_models()
+                .iter()
+                .find(|m| !m.is_empty() && **m != current_model && untried_and_known(m))
+                .cloned();
 
-            // simple/complex 未配置（GUI 只配置回退链的情形）时，
-            // 退而使用回退链中第一个非当前、且路由器已知的模型。
-            from_config.or_else(|| {
-                router
-                    .fallback_models()
-                    .iter()
-                    .find(|m| {
-                        !m.is_empty() && m.as_str() != current_str && router.is_model_known(m)
-                    })
-                    .cloned()
-            })
+            from_chain.or(from_legacy).or(from_fallback_chain)
         };
 
         let alt_model = match alternative {
             Some(m) if m != current_model => m,
-            _ => return false,
+            _ => {
+                warn!(
+                    "模型恢复: 顺序链已无未尝试的可用模型，停止任务（原因：{}）",
+                    reason
+                );
+                return false;
+            }
         };
 
         // 记录原始模型并切换
         self.model_recovery_original_model = Some(current_model.clone());
-        self.model_recovery_attempted = true;
 
         if let Some(ref mut router) = self.router {
             router.set_user_override(Some(alt_model.clone()));

@@ -142,6 +142,10 @@ pub struct RouterConfig {
     pub exploration_model: String,
     /// 用户手动指定的模型（覆盖自动路由）
     pub user_override: Option<String>,
+    /// "让AI自行选择"模式的模型顺序列表：从上到下依次尝试，前一个不可用就换下一个
+    pub auto_select_models: Vec<String>,
+    /// "让AI自行选择"模式的兜底模型：列表内所有模型都不可用时使用
+    pub auto_fallback_model: String,
 }
 
 impl RouterConfig {
@@ -153,6 +157,12 @@ impl RouterConfig {
             complex_model: "claude-opus-4-20250514".to_string(),
             exploration_model: "claude-haiku-4-20250514".to_string(),
             user_override: None,
+            auto_select_models: vec![
+                "claude-haiku-4-20250514".to_string(),
+                "claude-sonnet-4-20250514".to_string(),
+                "claude-opus-4-20250514".to_string(),
+            ],
+            auto_fallback_model: String::new(),
         }
     }
 }
@@ -585,16 +595,16 @@ impl ModelRouter {
         fallback
     }
 
-    /// 自动路由：根据任务复杂度选择最优模型
+    /// 自动路由
     ///
     /// 支持三种模式：
     /// 1. 用户指定具体模型 → 直接使用（带健康检查）
-    /// 2. 用户选择 "让AI自行选择" → 根据任务复杂度选择 simple_model/complex_model
-    ///    并实现双向回退（simple 不可用 → complex，反之亦然）
-    /// 3. 无用户指定 → 使用 RouterConfig 默认配置
+    /// 2. 用户选择 "让AI自行选择" → 按 `auto_select_models` 顺序依次尝试，
+    ///    全部不可用时使用 `auto_fallback_model`，仍未命中再回退默认提供商
+    /// 3. 无用户指定 → 使用 RouterConfig 默认配置（按任务复杂度）
     ///
     /// # 参数
-    /// - `user_input`: 用户输入，用于判断任务复杂度
+    /// - `user_input`: 用户输入（模式 3 下用于判断任务复杂度）
     ///
     /// # 返回
     /// - `(provider_name, model_name)`: 选中的提供商名称和模型名称
@@ -652,178 +662,141 @@ impl ModelRouter {
         }
     }
 
-    /// AI 自动选择模式：根据任务复杂度从配置的 simple/complex 模型中选择
+    /// AI 自动选择模式：按配置的顺序链依次尝试模型
     ///
-    /// 回退策略：
-    /// - 简单任务优先使用 simple_model，不可用时回退到 complex_model
-    /// - 复杂/中等/探索任务优先使用 complex_model，不可用时回退到 simple_model
-    /// - 两个都不可用时回退到默认提供商的 default_model
-    fn route_auto_select(&self, user_input: &str) -> ModelResult<(String, String)> {
-        let complexity = TaskComplexity::from_user_input(user_input);
-
+    /// 规则：
+    /// - 从上到下逐个尝试，模型不在任何提供商的可用列表中即视为「不行」，换下一个；
+    /// - 列表内全部不可用时使用 `auto_fallback_model` 兜底；
+    /// - 兜底模型也不可用时回退到默认提供商的 default_model。
+    fn route_auto_select(&self, _user_input: &str) -> ModelResult<(String, String)> {
         // 清除上一次路由信息
         *self.last_route_info.lock().unwrap() = None;
 
-        // 如果所有模型配置都为空，直接回退到默认提供商
-        if self.config.simple_model.is_empty()
-            && self.config.medium_model.is_empty()
-            && self.config.complex_model.is_empty()
-            && self.config.exploration_model.is_empty()
-        {
-            tracing::info!("AI 自动选择: 所有模型配置为空，回退到默认提供商");
-            return self.fallback_to_default_provider(complexity, "(未指定)", "(未指定)");
+        let mut chain = self.auto_select_candidates();
+        if chain.is_empty() {
+            // 兼容只填了旧版 simple/complex 的 RouterConfig（配置迁移前的调用方）
+            for legacy in [&self.config.simple_model, &self.config.complex_model] {
+                let model = legacy.trim();
+                if model.is_empty() || model == AUTO_MODEL_SELECT {
+                    continue;
+                }
+                if chain.iter().any(|m| m == model) {
+                    continue;
+                }
+                chain.push(model.to_string());
+            }
+        }
+        if chain.is_empty() {
+            tracing::info!("AI 自动选择: 未配置候选模型，回退到默认提供商");
+            return self.fallback_to_default_provider(
+                TaskComplexity::Medium,
+                "(未指定)",
+                "(未指定)",
+            );
         }
 
-        // 确定主模型和备选模型
-        let (primary_model, fallback_model, complexity_label) = match complexity {
-            TaskComplexity::Simple => {
-                let primary = if !self.config.simple_model.is_empty() {
-                    &self.config.simple_model
-                } else {
-                    &self.config.medium_model
-                };
-                let fallback = if !self.config.complex_model.is_empty() {
-                    &self.config.complex_model
-                } else {
-                    &self.config.medium_model
-                };
-                (primary, fallback, "简单")
-            }
-            TaskComplexity::Medium => {
-                let primary = if !self.config.complex_model.is_empty() {
-                    &self.config.complex_model
-                } else if !self.config.medium_model.is_empty() {
-                    &self.config.medium_model
-                } else {
-                    &self.config.simple_model
-                };
-                let fallback = if !self.config.simple_model.is_empty() {
-                    &self.config.simple_model
-                } else {
-                    &self.config.medium_model
-                };
-                (primary, fallback, "中等")
-            }
-            TaskComplexity::Complex | TaskComplexity::Exploration => {
-                let primary = if !self.config.complex_model.is_empty() {
-                    &self.config.complex_model
-                } else if !self.config.medium_model.is_empty() {
-                    &self.config.medium_model
-                } else {
-                    &self.config.simple_model
-                };
-                let fallback = if !self.config.simple_model.is_empty() {
-                    &self.config.simple_model
-                } else {
-                    &self.config.medium_model
-                };
-                (primary, fallback, "复杂")
-            }
-        };
+        let fallback = self.config.auto_fallback_model.trim().to_string();
+        let fallback_in_list = !fallback.is_empty()
+            && self
+                .config
+                .auto_select_models
+                .iter()
+                .any(|m| m.trim() == fallback);
 
-        tracing::info!(
-            "AI 自动选择: 复杂度={:?}({}), 主模型={}, 备选模型={}",
-            complexity,
-            complexity_label,
-            primary_model,
-            fallback_model
-        );
-
-        // 尝试主模型
-        match self.find_provider_for_model(primary_model) {
-            Ok((provider, model)) => {
-                tracing::info!(
-                    "AI 自动选择成功: 使用 {} 模型 (复杂度={})",
-                    model,
-                    complexity_label
-                );
-                // 主模型直接成功，无回退
-                self.set_last_route_info(RouteInfo {
-                    fallback_occurred: false,
-                    original_model: primary_model.to_string(),
-                    actual_model: model.clone(),
-                    fallback_reason: String::new(),
-                    from_provider: None,
-                    to_provider: Some(provider.clone()),
-                });
-                Ok((provider, model))
-            }
-            Err(_) => {
-                // 主模型不可用，尝试回退模型
-                if primary_model != fallback_model && !fallback_model.is_empty() {
-                    tracing::warn!(
-                        "主模型 '{}' 不可用，回退到 '{}'",
-                        primary_model,
-                        fallback_model
-                    );
-                    match self.find_provider_for_model(fallback_model) {
-                        Ok((provider, model)) => {
-                            tracing::info!(
-                                "AI 自动选择回退成功: 使用 {} 模型 (复杂度={}, 回退自 {})",
-                                model,
-                                complexity_label,
-                                primary_model
-                            );
-                            // 记录回退信息
-                            self.set_last_route_info(RouteInfo {
-                                fallback_occurred: true,
-                                original_model: primary_model.to_string(),
-                                actual_model: model.clone(),
-                                fallback_reason: format!(
-                                    "主模型 '{}' 不可用，自动回退到 '{}'",
-                                    primary_model, model
-                                ),
-                                from_provider: None,
-                                to_provider: Some(provider.clone()),
-                            });
-                            Ok((provider, model))
-                        }
-                        Err(_) => {
-                            // 两个模型都不可用，回退到默认提供商
-                            let result = self.fallback_to_default_provider(
-                                complexity,
-                                primary_model,
-                                fallback_model,
-                            );
-                            if let Ok((ref provider, ref model)) = result {
-                                self.set_last_route_info(RouteInfo {
-                                    fallback_occurred: true,
-                                    original_model: primary_model.to_string(),
-                                    actual_model: model.clone(),
-                                    fallback_reason: format!(
-                                        "主模型和备选模型均不可用，回退到默认提供商 {} 的模型 {}",
-                                        provider, model
-                                    ),
-                                    from_provider: None,
-                                    to_provider: Some(provider.clone()),
-                                });
-                            }
-                            result
-                        }
-                    }
-                } else {
-                    let result = self.fallback_to_default_provider(
-                        complexity,
-                        primary_model,
-                        fallback_model,
-                    );
-                    if let Ok((ref provider, ref model)) = result {
+        for (idx, model) in chain.iter().enumerate() {
+            match self.find_provider_for_model(model) {
+                Ok((provider, resolved)) => {
+                    let is_fallback =
+                        !fallback_in_list && !fallback.is_empty() && model == &fallback;
+                    if idx == 0 {
+                        tracing::info!("AI 自动选择: 使用顺序链首项模型 '{}'", resolved);
+                        self.set_last_route_info(RouteInfo {
+                            fallback_occurred: false,
+                            original_model: resolved.clone(),
+                            actual_model: resolved.clone(),
+                            fallback_reason: String::new(),
+                            from_provider: None,
+                            to_provider: Some(provider.clone()),
+                        });
+                    } else {
+                        let reason = if is_fallback {
+                            format!(
+                                "自动选择列表中的模型均不可用，已使用兜底模型「{}」",
+                                resolved
+                            )
+                        } else {
+                            format!(
+                                "自动选择顺序中的前 {} 个模型不可用，已改用「{}」",
+                                idx, resolved
+                            )
+                        };
+                        tracing::warn!(
+                            "AI 自动选择: {}，实际使用 '{}'",
+                            reason,
+                            resolved
+                        );
                         self.set_last_route_info(RouteInfo {
                             fallback_occurred: true,
-                            original_model: primary_model.to_string(),
-                            actual_model: model.clone(),
-                            fallback_reason: format!(
-                                "主模型不可用，回退到默认提供商 {} 的模型 {}",
-                                provider, model
-                            ),
+                            original_model: chain[0].clone(),
+                            actual_model: resolved.clone(),
+                            fallback_reason: reason,
                             from_provider: None,
                             to_provider: Some(provider.clone()),
                         });
                     }
-                    result
+                    return Ok((provider, resolved));
+                }
+                Err(err) => {
+                    tracing::warn!("AI 自动选择: 模型 '{}' 不可用: {}", model, err);
                 }
             }
         }
+
+        // 顺序链全部不可用：回退到默认提供商的 default_model
+        let first_model = chain[0].as_str();
+        let result = self.fallback_to_default_provider(
+            TaskComplexity::Medium,
+            first_model,
+            chain.last().map(String::as_str).unwrap_or(first_model),
+        );
+        if let Ok((ref provider, ref model)) = result {
+            self.set_last_route_info(RouteInfo {
+                fallback_occurred: true,
+                original_model: first_model.to_string(),
+                actual_model: model.clone(),
+                fallback_reason: format!(
+                    "自动选择与兜底模型均不可用，回退到默认提供商 {} 的模型 {}",
+                    provider, model
+                ),
+                from_provider: None,
+                to_provider: Some(provider.clone()),
+            });
+        }
+        result
+    }
+
+    /// "让AI自行选择"模式的候选模型顺序：配置列表 + 兜底模型
+    ///
+    /// 去空值、去内部哨兵、去重复。路由与运行时模型故障切换共用这一顺序，
+    /// 保证「从上到下一个不行了换下一个」在首轮选择和运行中切换时一致。
+    pub fn auto_select_candidates(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for model in self
+            .config
+            .auto_select_models
+            .iter()
+            .map(|m| m.trim())
+            .chain(std::iter::once(self.config.auto_fallback_model.trim()))
+        {
+            if model.is_empty() || model == AUTO_MODEL_SELECT {
+                continue;
+            }
+            if out.iter().any(|m| m == model) {
+                continue;
+            }
+            out.push(model.to_string());
+        }
+        out
     }
 
     /// 回退到默认提供商的 default_model
@@ -1327,7 +1300,28 @@ impl ModelRouter {
         }
 
         // 按顺序尝试回退模型
-        for fallback_model in &self.fallback_models {
+        //
+        // 「让AI自行选择」模式下先走配置的顺序链（含兜底模型），再走提供商顺序
+        // 回退链，保证非流式路径与首轮路由是同一套「从上到下一个不行换下一个」。
+        // 顺序链里路由器不认识的模型直接跳过：chat_with_model 对未知模型会降级
+        // 到默认提供商的默认模型，等于把无关模型也重试一遍。
+        let mut fallback_sequence: Vec<String> = Vec::new();
+        if self.config.user_override.as_deref() == Some(AUTO_MODEL_SELECT) {
+            fallback_sequence.extend(
+                self.auto_select_candidates()
+                    .into_iter()
+                    .filter(|m| self.is_model_known(m)),
+            );
+        }
+        let extra_fallbacks: Vec<String> = self
+            .fallback_models
+            .iter()
+            .filter(|m| !fallback_sequence.contains(m))
+            .cloned()
+            .collect();
+        fallback_sequence.extend(extra_fallbacks);
+
+        for fallback_model in &fallback_sequence {
             if fallback_model == &primary_model {
                 continue;
             }
@@ -1725,6 +1719,7 @@ mod tests {
             complex_model: "gpt-5.4".to_string(),
             exploration_model: "gpt-5-mini".to_string(),
             user_override: None,
+            ..Default::default()
         });
 
         let (provider, model) = router.route("hi").unwrap();
@@ -1746,6 +1741,7 @@ mod tests {
             complex_model: "gpt-5.4".to_string(),
             exploration_model: "gpt-5-mini".to_string(),
             user_override: None,
+            ..Default::default()
         });
 
         let (provider, model) = router.route("帮我重构整个系统架构").unwrap();
@@ -1804,6 +1800,7 @@ mod tests {
             complex_model: "gpt-5.4".to_string(),
             exploration_model: "gpt-5-mini".to_string(),
             user_override: None,
+            ..Default::default()
         });
 
         let (provider, model) = router.route_info("帮我重构架构").unwrap();
@@ -1867,6 +1864,7 @@ mod tests {
             complex_model: "deepseek-v4-pro".to_string(),
             exploration_model: "deepseek-v4-flash".to_string(),
             user_override: None,
+            ..Default::default()
         });
 
         // 用户在前端选择了 "deepseek-v4-flash" 模型
@@ -1878,10 +1876,139 @@ mod tests {
         assert_eq!(model, "deepseek-v4-flash"); // user_override 优先
     }
 
+    /// 测试：AI 自动选择按配置顺序尝试，首项不可用就换下一个，并记录回退信息
+    #[test]
+    fn test_route_auto_select_falls_through_ordered_chain() {
+        let mut router = ModelRouter::new();
+        let mut provider_config = ProviderConfig::deepseek("test-key");
+        provider_config.available_models = vec![
+            "deepseek-v4-flash".to_string(),
+            "deepseek-v4-pro".to_string(),
+        ];
+        router.add_provider(
+            "deepseek",
+            Arc::new(MockProvider::with_config(
+                provider_config,
+                "deepseek-v4-pro",
+                "回复",
+            )),
+            None,
+        );
+        router.set_router_config(RouterConfig {
+            auto_select_models: vec![
+                "ghost-model".to_string(),
+                "deepseek-v4-pro".to_string(),
+                "deepseek-v4-flash".to_string(),
+            ],
+            auto_fallback_model: "deepseek-v4-flash".to_string(),
+            ..Default::default()
+        });
+        router.set_user_override(Some(AUTO_MODEL_SELECT.to_string()));
+
+        let (provider, model) = router.route("帮我重构").unwrap();
+        assert_eq!(provider, "deepseek");
+        assert_eq!(model, "deepseek-v4-pro", "首项不可用时应使用第二项");
+
+        let info = router.get_last_route_info().expect("应记录回退信息");
+        assert!(info.fallback_occurred);
+        assert_eq!(info.original_model, "ghost-model");
+        assert_eq!(info.actual_model, "deepseek-v4-pro");
+        assert_eq!(info.to_provider.as_deref(), Some("deepseek"));
+    }
+
+    /// 测试：顺序链首项可用时不产生回退记录
+    #[test]
+    fn test_route_auto_select_prefers_first_available_model() {
+        let mut router = ModelRouter::new();
+        let mut provider_config = ProviderConfig::deepseek("test-key");
+        provider_config.available_models = vec![
+            "deepseek-v4-flash".to_string(),
+            "deepseek-v4-pro".to_string(),
+        ];
+        router.add_provider(
+            "deepseek",
+            Arc::new(MockProvider::with_config(
+                provider_config,
+                "deepseek-v4-flash",
+                "回复",
+            )),
+            None,
+        );
+        router.set_router_config(RouterConfig {
+            auto_select_models: vec![
+                "deepseek-v4-flash".to_string(),
+                "deepseek-v4-pro".to_string(),
+            ],
+            auto_fallback_model: "deepseek-v4-pro".to_string(),
+            ..Default::default()
+        });
+        router.set_user_override(Some(AUTO_MODEL_SELECT.to_string()));
+
+        let (_, model) = router.route("hi").unwrap();
+        assert_eq!(model, "deepseek-v4-flash");
+
+        let info = router.get_last_route_info().expect("应记录路由信息");
+        assert!(!info.fallback_occurred);
+    }
+
+    /// 测试：顺序链全部不可用时使用兜底模型
+    #[test]
+    fn test_route_auto_select_uses_fallback_model() {
+        let mut router = ModelRouter::new();
+        let mut provider_config = ProviderConfig::deepseek("test-key");
+        provider_config.available_models = vec!["deepseek-v4-pro".to_string()];
+        router.add_provider(
+            "deepseek",
+            Arc::new(MockProvider::with_config(
+                provider_config,
+                "deepseek-v4-pro",
+                "回复",
+            )),
+            None,
+        );
+        router.set_router_config(RouterConfig {
+            auto_select_models: vec!["ghost-a".to_string(), "ghost-b".to_string()],
+            auto_fallback_model: "deepseek-v4-pro".to_string(),
+            ..Default::default()
+        });
+        router.set_user_override(Some(AUTO_MODEL_SELECT.to_string()));
+
+        let (_, model) = router.route("hi").unwrap();
+        assert_eq!(model, "deepseek-v4-pro");
+
+        let info = router.get_last_route_info().expect("应记录回退信息");
+        assert!(info.fallback_occurred);
+        assert!(
+            info.fallback_reason.contains("兜底模型"),
+            "回退原因应说明使用了兜底模型: {}",
+            info.fallback_reason
+        );
+    }
+
+    /// 测试：候选链去空值、去哨兵、去重复，兜底模型排在最后
+    #[test]
+    fn test_auto_select_candidates_cleaning() {
+        let mut router = ModelRouter::new();
+        router.set_router_config(RouterConfig {
+            auto_select_models: vec![
+                "model-a".to_string(),
+                "".to_string(),
+                "model-a".to_string(),
+                AUTO_MODEL_SELECT.to_string(),
+                "model-b".to_string(),
+            ],
+            auto_fallback_model: "model-b".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(
+            router.auto_select_candidates(),
+            vec!["model-a".to_string(), "model-b".to_string()]
+        );
+    }
+
     /// 测试：不设置 user_override 时，使用 RouterConfig 自动路由
     #[test]
-    fn test_route_with_custom_config_no_override() {
-        let mut router = ModelRouter::new();
+    fn test_route_with_custom_config_no_override() {        let mut router = ModelRouter::new();
         let mut config = ProviderConfig::deepseek("test-key");
         config.available_models = vec![
             "deepseek-v4-pro".to_string(),
@@ -1897,6 +2024,7 @@ mod tests {
             complex_model: "deepseek-v4-pro".to_string(),
             exploration_model: "deepseek-v4-flash".to_string(),
             user_override: None,
+            ..Default::default()
         });
 
         // 简单任务应使用 simple_model
@@ -1929,6 +2057,7 @@ mod tests {
             complex_model: "deepseek-v4-flash".to_string(),
             exploration_model: "deepseek-v4-flash".to_string(),
             user_override: None,
+            ..Default::default()
         });
 
         // user_override 应仍然存在
@@ -1960,6 +2089,7 @@ mod tests {
             complex_model: "deepseek-v4-flash".to_string(),
             exploration_model: "deepseek-v4-flash".to_string(),
             user_override: None,
+            ..Default::default()
         });
         router.set_user_override(Some("ghost-model".to_string()));
 
@@ -1994,6 +2124,7 @@ mod tests {
             complex_model: "static-a".to_string(),
             exploration_model: "static-a".to_string(),
             user_override: None,
+            ..Default::default()
         });
         router.set_user_override(Some("dyn-a".to_string()));
 

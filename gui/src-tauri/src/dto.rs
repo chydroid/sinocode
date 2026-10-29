@@ -208,6 +208,12 @@ pub(crate) struct AppConfig {
     pub(crate) simple_model: String,
     #[serde(default)]
     pub(crate) complex_model: String,
+    /// 「让AI自行选择」模式的模型顺序列表
+    #[serde(default)]
+    pub(crate) auto_select_models: Vec<String>,
+    /// 「让AI自行选择」模式的兜底模型
+    #[serde(default)]
+    pub(crate) auto_fallback_model: String,
     #[serde(default)]
     pub(crate) reasoning_preview_len: usize,
     #[serde(default)]

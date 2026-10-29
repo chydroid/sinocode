@@ -963,12 +963,16 @@ impl AppState {
                 complex_model: auto_complex,
                 exploration_model: exploration,
                 user_override: None,
+                auto_select_models: config.general.auto_select_models.clone(),
+                auto_fallback_model: config.general.auto_fallback_model.clone(),
             };
             tracing::info!(
-                "已为路由器设置 RouterConfig: simple={}, medium={}, complex={}",
+                "已为路由器设置 RouterConfig: simple={}, medium={}, complex={}, 自动选择链={:?}, 兜底={}",
                 route_cfg.simple_model,
                 route_cfg.medium_model,
-                route_cfg.complex_model
+                route_cfg.complex_model,
+                route_cfg.auto_select_models,
+                route_cfg.auto_fallback_model
             );
             router.set_router_config(route_cfg);
         }

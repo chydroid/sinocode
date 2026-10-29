@@ -34,6 +34,7 @@ import {
   FiSettings,
   FiGitMerge,
   FiPackage,
+  FiMenu,
 } from "react-icons/fi";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppConfig, ToolInfo } from "../types";
@@ -84,8 +85,6 @@ type SettingKey =
   | "auto_fix_after_edit"
   | "permission_mode"
   | "show_international_models"
-  | "simple_model"
-  | "complex_model"
   | "reasoning_preview_len"
   | "collapse_completed_process";
 
@@ -369,13 +368,16 @@ export default function Settings({ onClose }: SettingsProps) {
     inference_timeout_secs: 120,
     agent_timeout_secs: 1800,
     compaction_threshold: 150000,
-    simple_model: "",
-    complex_model: "",
   });
   const [testingConnection, setTestingConnection] = useState(false);
   const [modelDirty, setModelDirty] = useState(false);
-  // 模型选择是否被修改（简单/复杂任务模型）
-  const [modelSelectionDirty, setModelSelectionDirty] = useState(false);
+  // 「让AI自行选择」顺序模型列表 + 兜底模型（独立保存）
+  const [autoSelectModels, setAutoSelectModels] = useState<string[]>([]);
+  const [autoFallbackModel, setAutoFallbackModel] = useState("");
+  const [autoSelectDirty, setAutoSelectDirty] = useState(false);
+  // 拖动排序中的行下标（-1 表示没有拖动）
+  const [draggingModelIndex, setDraggingModelIndex] = useState(-1);
+  const [dragOverModelIndex, setDragOverModelIndex] = useState(-1);
   const [providerModels, setProviderModels] = useState<string[]>([]);
   const [fetchingModels, setFetchingModels] = useState(false);
   // 国际模型开关：默认隐藏国外提供商（国内无法直接访问）
@@ -405,7 +407,7 @@ export default function Settings({ onClose }: SettingsProps) {
     api_key_env?: string;
   }>>([]);
 
-  // 简单/复杂任务模型下拉：按提供商分组（customProviders 是 configuredProviders 的子集，不重复计入）；
+  // 自动选择模型链/兜底模型下拉：按提供商分组（customProviders 是 configuredProviders 的子集，不重复计入）；
   // Magpie 的二级分组展开为「magpie › anthropic」等单层 optgroup
   const providerModelGroups = useMemo(
     () => buildSelectModelGroups(configuredProviders),
@@ -614,9 +616,10 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
             inference_timeout_secs: result.inference_timeout_secs ?? 120,
             agent_timeout_secs: result.agent_timeout_secs ?? 1800,
             compaction_threshold: result.compaction_threshold ?? 150000,
-            simple_model: result.simple_model ?? "",
-            complex_model: result.complex_model ?? "",
           });
+          setAutoSelectModels(result.auto_select_models ?? []);
+          setAutoFallbackModel(result.auto_fallback_model ?? "");
+          setAutoSelectDirty(false);
           setProviderModels(providerInfo?.models ?? []);
           setModelDirty(false);
           // v1.0.462 修复：立即结束加载态。此前「实时模型列表拉取」
@@ -852,37 +855,66 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     }
   }, [config, modelDraft, customProviders]);
 
-  // 保存模型选择（简单/复杂任务模型，无需测试连接）
-  const saveModelSelection = useCallback(async () => {
-    if (!config) return;
-    try {
-      const configEntries: Array<[string, string]> = [
-        ["simple_model", modelDraft.simple_model],
-        ["complex_model", modelDraft.complex_model],
-      ];
-      const results = await Promise.allSettled(
-        configEntries.map(([key, value]) => invoke("set_config", { key, value }))
-      );
-      const failures = results.filter(r => r.status === "rejected");
-      if (failures.length > 0) {
-        throw new Error(`${failures.length}/${configEntries.length} 项配置保存失败`);
-      }
+  // 自动选择顺序链的本地操作（保存前只改 draft）
+  const addAutoSelectModel = useCallback(() => {
+    // 新行默认空，用户从下拉里选；保存时会过滤空值
+    setAutoSelectModels(prev => [...prev, ""]);
+    setAutoSelectDirty(true);
+  }, []);
 
-      // 更新本地 config state
+  const removeAutoSelectModel = useCallback((index: number) => {
+    setAutoSelectModels(prev => prev.filter((_, i) => i !== index));
+    setAutoSelectDirty(true);
+  }, []);
+
+  const changeAutoSelectModel = useCallback((index: number, model: string) => {
+    setAutoSelectModels(prev => prev.map((m, i) => (i === index ? model : m)));
+    setAutoSelectDirty(true);
+  }, []);
+
+  const moveAutoSelectModel = useCallback((from: number, to: number) => {
+    if (from === to) return;
+    setAutoSelectModels(prev => {
+      if (from < 0 || from >= prev.length || to < 0 || to >= prev.length) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(from, 1);
+      next.splice(to, 0, moved);
+      return next;
+    });
+    setAutoSelectDirty(true);
+  }, []);
+
+  // 保存「让AI自行选择」顺序链 + 兜底模型（无需测试连接）
+  const saveAutoSelectModels = useCallback(async () => {
+    if (!config) return;
+    // 去空值、去重，避免把未选完的空行写进配置
+    const models: string[] = [];
+    for (const raw of autoSelectModels) {
+      const model = raw.trim();
+      if (!model || models.includes(model)) continue;
+      models.push(model);
+    }
+    try {
+      await invoke("set_auto_select_models", {
+        models,
+        fallbackModel: autoFallbackModel.trim(),
+      });
       if (!mountedRef.current) return;
+      setAutoSelectModels(models);
+      setAutoFallbackModel(autoFallbackModel.trim());
       setConfig(prev => prev ? {
         ...prev,
-        simple_model: modelDraft.simple_model,
-        complex_model: modelDraft.complex_model,
+        auto_select_models: models,
+        auto_fallback_model: autoFallbackModel.trim(),
       } : prev);
-      setModelSelectionDirty(false);
-      toast("success", "模型选择已保存", 2000);
+      setAutoSelectDirty(false);
+      toast("success", "自动选择模型已保存", 2000);
       // 通知其他组件（如 ChatPanel）重新加载模型列表
       window.dispatchEvent(new CustomEvent("config-changed"));
     } catch (err) {
       toast("error", `保存失败：${String(err)}`, 4000);
     }
-  }, [config, modelDraft]);
+  }, [config, autoSelectModels, autoFallbackModel]);
 
   // 保存全局 Agent 设置（上下文窗口、超时等，无需测试连接）
   const saveGlobalSettings = useCallback(async () => {
@@ -924,12 +956,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     value: typeof modelDraft[K]
   ) => {
     setModelDraft(prev => ({ ...prev, [key]: value }));
-    // simple_model 和 complex_model 单独追踪修改状态
-    if (key === "simple_model" || key === "complex_model") {
-      setModelSelectionDirty(true);
-    } else {
-      setModelDirty(true);
-    }
+    setModelDirty(true);
   }, []);
 
   // 切换 provider 时同步 api_key 和 base_url，并拉取模型列表
@@ -2972,69 +2999,158 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
             <div className="pt-4 border-t border-border mt-4">
               <div className="text-sm font-medium text-text mb-2">AI 自动选择模型</div>
               <div className="text-xs text-text-secondary mb-3">
-                当聊天框选择"让AI自行选择"时，AI 根据任务复杂度自动使用以下模型。简单任务用简单模型，复杂任务用复杂模型，一个不可用时自动回退到另一个。
+                当聊天框选择"让AI自行选择"时，按下面的顺序从上到下尝试模型：前一个不可用或请求失败时自动换下一个；全部不可用后使用兜底模型。拖动行可调整顺序。
               </div>
-              <div className="grid grid-cols-2 gap-3">
+
+              {autoSelectModels.length === 0 ? (
+                <p className="text-xs text-text-tertiary mb-2">
+                  尚未添加模型，选择"让AI自行选择"时会回退到默认提供商的默认模型。
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {autoSelectModels.map((model, index) => (
+                    <div
+                      key={`auto-model-${index}`}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        if (draggingModelIndex !== -1 && dragOverModelIndex !== index) {
+                          setDragOverModelIndex(index);
+                        }
+                      }}
+                      onDragLeave={() =>
+                        setDragOverModelIndex(prev => (prev === index ? -1 : prev))
+                      }
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        if (draggingModelIndex !== -1) {
+                          moveAutoSelectModel(draggingModelIndex, index);
+                        }
+                        setDraggingModelIndex(-1);
+                        setDragOverModelIndex(-1);
+                      }}
+                      className={`flex items-center gap-1.5 rounded-lg border px-2 py-1.5 transition-colors ${
+                        dragOverModelIndex === index && draggingModelIndex !== -1
+                          ? "border-accent bg-accent/5"
+                          : "border-border"
+                      } ${draggingModelIndex === index ? "opacity-50" : ""}`}
+                    >
+                      <button
+                        type="button"
+                        draggable
+                        onDragStart={(e) => {
+                          setDraggingModelIndex(index);
+                          e.dataTransfer.effectAllowed = "move";
+                        }}
+                        onDragEnd={() => {
+                          setDraggingModelIndex(-1);
+                          setDragOverModelIndex(-1);
+                        }}
+                        className="cursor-grab active:cursor-grabbing text-text-tertiary hover:text-text p-0.5"
+                        title="拖动调整顺序"
+                        aria-label="拖动调整顺序"
+                      >
+                        <FiMenu className="w-3.5 h-3.5" />
+                      </button>
+                      <span className="w-5 text-center text-xs text-text-tertiary">{index + 1}</span>
+                      <select
+                        value={model}
+                        onChange={(e) => changeAutoSelectModel(index, e.target.value)}
+                        className="input flex-1 min-w-0"
+                      >
+                        <option value="">选择模型…</option>
+                        {providerModelGroups.map((group) => (
+                          <optgroup key={`${group.key}-${index}`} label={group.label}>
+                            {group.models.map((m) => (
+                              <option key={`${group.key}:${m}`} value={m}>{m}</option>
+                            ))}
+                          </optgroup>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => moveAutoSelectModel(index, index - 1)}
+                        disabled={index === 0}
+                        className="p-1 text-text-tertiary hover:text-text disabled:opacity-30 disabled:cursor-not-allowed"
+                        title="上移"
+                        aria-label="上移"
+                      >
+                        <FiChevronUp className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => moveAutoSelectModel(index, index + 1)}
+                        disabled={index === autoSelectModels.length - 1}
+                        className="p-1 text-text-tertiary hover:text-text disabled:opacity-30 disabled:cursor-not-allowed"
+                        title="下移"
+                        aria-label="下移"
+                      >
+                        <FiChevronDown className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeAutoSelectModel(index)}
+                        className="p-1 text-text-tertiary hover:text-error"
+                        title="移除"
+                        aria-label="移除"
+                      >
+                        <FiTrash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={addAutoSelectModel}
+                className="mt-2 text-xs text-accent hover:underline flex items-center gap-1"
+              >
+                <FiPlus className="w-3 h-3" />
+                添加模型
+              </button>
+
+              <div className="mt-3">
                 <SettingField
-                  label="简单任务模型"
-                  description="用于简单任务（代码补全、语法检查等）"
+                  label="兜底模型"
+                  description="以上模型都不可用时使用；未设置则回退到默认提供商的默认模型"
                 >
                   <select
-                    value={modelDraft.simple_model}
-                    onChange={(e) => updateModelDraft("simple_model", e.target.value)}
+                    value={autoFallbackModel}
+                    onChange={(e) => {
+                      setAutoFallbackModel(e.target.value);
+                      setAutoSelectDirty(true);
+                    }}
                     className="input w-full"
                   >
                     <option value="">未设置（使用默认）</option>
                     {providerModelGroups.map((group) => (
-                      <optgroup key={group.key} label={group.label}>
+                      <optgroup key={`fallback-${group.key}`} label={group.label}>
                         {group.models.map((m) => (
                           <option key={`${group.key}:${m}`} value={m}>{m}</option>
                         ))}
                       </optgroup>
                     ))}
                   </select>
-                  {providerModelGroups.length === 0 && (
-                    <p className="mt-1 text-xs text-text-tertiary">
-                      暂无可用模型，请先在上方添加模型提供商
-                    </p>
-                  )}
-                </SettingField>
-                <SettingField
-                  label="复杂任务模型"
-                  description="用于复杂任务（重构、架构设计等）"
-                >
-                  <select
-                    value={modelDraft.complex_model}
-                    onChange={(e) => updateModelDraft("complex_model", e.target.value)}
-                    className="input w-full"
-                  >
-                    <option value="">未设置（使用默认）</option>
-                    {providerModelGroups.map((group) => (
-                      <optgroup key={group.key} label={group.label}>
-                        {group.models.map((m) => (
-                          <option key={`${group.key}:${m}`} value={m}>{m}</option>
-                        ))}
-                      </optgroup>
-                    ))}
-                  </select>
-                  {providerModelGroups.length === 0 && (
-                    <p className="mt-1 text-xs text-text-tertiary">
-                      暂无可用模型，请先在上方添加模型提供商
-                    </p>
-                  )}
                 </SettingField>
               </div>
-              {/* 保存模型选择按钮（独立保存，无需测试连接） */}
+
+              {providerModelGroups.length === 0 && (
+                <p className="mt-2 text-xs text-text-tertiary">
+                  暂无可用模型，请先在上方添加模型提供商
+                </p>
+              )}
+
+              {/* 保存自动选择设置按钮（独立保存，无需测试连接） */}
               <div className="flex items-center gap-2 mt-3">
                 <button
-                  onClick={saveModelSelection}
-                  disabled={!modelSelectionDirty}
+                  onClick={saveAutoSelectModels}
+                  disabled={!autoSelectDirty}
                   className="px-3 py-1.5 text-xs bg-success/20 text-success rounded-lg hover:bg-success/30 transition-colors flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
-                  title={modelSelectionDirty ? "保存模型选择" : "无未保存的更改"}
+                  title={autoSelectDirty ? "保存自动选择设置" : "无未保存的更改"}
                 >
                   <FiSave className="w-3 h-3" />
-                  保存模型选择
-                  {modelSelectionDirty && <span className="w-1.5 h-1.5 bg-yellow-400 rounded-full" />}
+                  保存自动选择设置
+                  {autoSelectDirty && <span className="w-1.5 h-1.5 bg-yellow-400 rounded-full" />}
                 </button>
               </div>
             </div>

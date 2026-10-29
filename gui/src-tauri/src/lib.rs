@@ -1142,6 +1142,7 @@ Start-Sleep -Milliseconds 300
             commands::config::get_config,
             commands::config::get_version,
             commands::config::set_config,
+            commands::config::set_auto_select_models,
             commands::config::launch_new_window,
             commands::config::get_pending_project_root,
             commands::config::list_available_models,
