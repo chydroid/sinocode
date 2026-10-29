@@ -163,14 +163,24 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
     let mut in_multiline = false;
     let mut multiline_buffer = String::new();
 
-    // REPL 主循环
-    loop {
-        let prompt = if in_multiline {
+    /// 渲染 REPL 提示符：`sinocode>`（或 `sinocode..`）着为青色，使输入区在运行期与输出区区分清晰。
+    /// 非 TTY 时退化为纯文本，避免在管道/重定向里混入转义序列。
+    fn colored_repl_prompt(multiline: bool) -> String {
+        let base = if multiline {
             "sinocode.. "
         } else {
             "sinocode> "
         };
-        let readline = rl.readline(prompt);
+        cli_color(base, "\x1b[1;36m")
+    }
+
+    // REPL 主循环：每次展示 prompt 前，先打印一条青色分隔线，把「上一轮运行时输出区」
+    // 与「本次输入条」隔开，使输入条始终有清晰的视觉边界。
+    let divider = cli_color(&"─".repeat(72), "\x1b[1;36m");
+    loop {
+        println!("{}", divider);
+        let prompt = colored_repl_prompt(in_multiline);
+        let readline = rl.readline(&prompt);
 
         match readline {
             Ok(line) => {
@@ -192,7 +202,8 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
                         let _ = rl.add_history_entry(&full_input);
                         let _ = rl.save_history(&history_path);
 
-                        // 发送给 Agent
+                        // 发送给 Agent：循环开头的青色分隔线已经把「上一轮输出区」与「本次输入条」隔开；
+                        // 本轮输出结束后不再重复打印，下一轮循环开头再补一条新的分隔线。
                         let msg_result = tokio::select! {
                             biased;
                             _ = tokio::signal::ctrl_c() => {
@@ -249,10 +260,8 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
 
                 // 普通文本：发送给 Agent
                 //
-                // Ctrl+C 在推理期间：pin 住消息处理 future，用 `tokio::select!` 同时等待 ctrl_c。
-                // ctrl_c 触发时只取消本轮令牌，**不能丢弃 future**：
-                // 丢弃会让 spawn 出的推理任务失去 JoinHandle，AgentLoop 随任务结束被
-                // drop，`self.agent_loop` 永久为 None，本轮消息也不会同步进历史。
+                // 循环开头的青色分隔线已把「上一轮输出区」与「本次输入条」隔开；
+                // 本轮输出结束后不再重复打印，下一轮循环开头再补一条新的分隔线。
                 let cancel_slot = session.agent_cancel_token.clone();
                 let agent_fut = session.process_user_message(trimmed);
                 tokio::pin!(agent_fut);
