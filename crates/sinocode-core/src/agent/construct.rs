@@ -121,9 +121,12 @@ impl AgentLoop {
 
         let extended_thinking = config.extended_thinking.clone();
 
-        // 若配置了 goal_judge_model，创建 Goal Gate 的 LLM Judge 评估器
-        let goal_evaluator = if let Some(ref judge_model) = config.goal_judge_model {
-            info!("已启用 Goal Gate LLM Judge（模型: {}）", judge_model);
+        // Goal Gate 的 LLM Judge：显式配置 judge 模型 → 启发式拿不准时评审；
+        // 开启收尾仲裁（默认）→ 启发式想放行时再复核一次是否真的完成。
+        let goal_evaluator = if config.goal_judge_model.is_some() || config.goal_judge_before_stop {
+            if let Some(ref judge_model) = config.goal_judge_model {
+                info!("已启用 Goal Gate LLM Judge（模型: {}）", judge_model);
+            }
             Some(GoalEvaluator::new())
         } else {
             None

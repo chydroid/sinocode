@@ -1711,6 +1711,19 @@ pub struct AgentLoopConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_judge_model: Option<String>,
 
+    /// 收尾仲裁开关（默认开启）
+    ///
+    /// 启发式规则判定"可以停止"、但收尾既不是规范总结（无 `<summary-start>` /
+    /// `## 任务完成`）又较长（≥800 字符）时，用 LLM judge 复核一次是否真的完成：
+    /// - judge 认为未完成 → 注入原因，回到循环继续工作（每轮最多仲裁 2 次）；
+    /// - judge 认为完成 / 调用失败 → 放行（与旧行为一致）。
+    ///
+    /// judge 优先用 `goal_judge_model`，未配置则用当前提供商默认模型。
+    /// 关闭后不产生额外模型调用。2026-10-29 21:11 事故：16k 字英文推演被
+    /// 启发式默认放行，会话直接 Completed，任务半途而废。
+    #[serde(default = "default_goal_judge_before_stop")]
+    pub goal_judge_before_stop: bool,
+
     /// 费用上限（美元），超过后自动停止推理循环
     ///
     /// 任务级资源配额：用户可设"花费超 $X 即停"
@@ -1915,6 +1928,11 @@ fn default_command_idle_timeout_secs() -> u64 {
 /// `agent_timeout_secs` 的默认值函数（供 serde 属性使用）
 fn default_agent_timeout_secs() -> u64 {
     1800
+}
+
+/// `goal_judge_before_stop` 的默认值函数（供 serde 属性使用）
+fn default_goal_judge_before_stop() -> bool {
+    true
 }
 
 /// 产出感知总超时触发后，自动「继续」续跑的最大次数（防真死时无限空转）。
@@ -2554,6 +2572,7 @@ impl Default for AgentLoopConfig {
             extended_thinking: ExtendedThinkingConfig::default(),
             show_international_models: false,
             goal_judge_model: None,
+            goal_judge_before_stop: true,
             cost_cap: None,
             token_cap: None,
             autonomous_mode: false,

@@ -3,6 +3,7 @@
 // =============================================================================
 
 use super::*;
+use crate::agent::goal_gate::MAX_STOP_ARBITRATIONS;
 
 // ── 审批阈值（auto_approve_low_risk 接线）回归测试 ──
 
@@ -3221,6 +3222,184 @@ async fn test_goal_gate_detects_strong_completion() {
         )
         .await;
     assert_eq!(verdict, GoalGateVerdict::Completed);
+}
+
+// =============================================================================
+// v1.0.525：Goal Gate 收尾仲裁（启发式想放行时，让 LLM judge 复核一次）
+// =============================================================================
+
+/// 2026-10-29 21:11 事故正文的等价形态：长推演、有列表结构、既无规范总结标签
+/// 也不含完成信号——启发式一路落到规则 8 默认放行，会话直接 Completed。
+const ARBITRATION_DELIBERATION: &str = "The failure is in the CLI streaming path, and the analysis below maps what each layer does.\n\
+1. `run_command_shell` builds the PowerShell invocation and returns the child raw byte stream.\n\
+2. `decode_output` turns those bytes into text; on Windows the console codepage is cp936 while the child writes UTF-8, so Chinese lines arrive as mojibake in the transcript.\n\
+3. `format_output` wraps the decoded text for the model, which is where the garbled characters become visible.\n\
+The narrowest fix is to emit the same UTF-8 encoding prefix that the streaming and non-streaming branches already use, and reuse it for the background branch. The background branch spawns the shell with no prefix at all, which explains why only background output is broken.\n\
+Still open: whether the non-streaming branch drops the trailing newline, and whether `decode_output` should fall back to the OEM codepage when UTF-8 decoding fails.\n\
+The next step is to read both functions and compare their prefix handling.";
+
+/// 构造只驱动 Goal Gate 的 agent，并返回 provider 以便断言 judge 是否真的被调用。
+fn agent_with_queue_provider(responses: Vec<ChatResponse>) -> (AgentLoop, Arc<MockQueueProvider>) {
+    let provider = Arc::new(MockQueueProvider::new(responses));
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), provider.clone(), executor);
+    // 执行型任务的中后段：Gate 启发式才有检查资格，且未触及反应上限
+    agent.config.max_iterations = 50;
+    agent.state.iteration = 5;
+    agent.state.tool_call_count = 3;
+    (agent, provider)
+}
+
+/// judge 的 JSON 结论响应。
+fn judge_response(all_satisfied: bool, summary: &str) -> ChatResponse {
+    MockQueueProvider::text_response(&format!(
+        r#"{{"criteria_evaluations":[],"all_satisfied":{},"confidence":0.9,"summary":"{}"}}"#,
+        all_satisfied, summary
+    ))
+}
+
+/// 仲裁只针对"有歧义的收尾"：够长且不是规范总结。
+#[test]
+fn test_stop_needs_judge_targets_ambiguous_long_final() {
+    assert!(
+        ARBITRATION_DELIBERATION.chars().count() >= 800,
+        "事故等价正文应达到仲裁门槛，实际 {} 字符",
+        ARBITRATION_DELIBERATION.chars().count()
+    );
+    // 长推演、无总结标签 → 需要复核
+    assert!(AgentLoop::stop_needs_judge(ARBITRATION_DELIBERATION));
+
+    // 规范总结已按 TASK_SUMMARY_INSTRUCTION 收尾 → 不再重复提问
+    assert!(!AgentLoop::stop_needs_judge(&format!(
+        "<summary-start>\n## 任务完成\n**修改的文件**：x.rs\n{}\n</summary-end>",
+        ARBITRATION_DELIBERATION
+    )));
+
+    // 短回复交给启发式规则 5/6，不进仲裁
+    assert!(!AgentLoop::stop_needs_judge("改好了，见上面的 diff。"));
+
+    // 等用户回答的提问式收尾不算"拿不准的停止"
+    let question = format!(
+        "{}\n你希望我先改解码分支还是编码前缀？",
+        ARBITRATION_DELIBERATION
+    );
+    assert!(question.chars().count() < 2000);
+    assert!(!AgentLoop::stop_needs_judge(&question));
+}
+
+/// 回归：2026-10-29 21:11 事故——judge 认为未完成时，收尾仲裁应拦住停止。
+#[tokio::test]
+async fn test_goal_gate_stop_arbitration_blocks_when_judge_disagrees() {
+    let (mut agent, provider) =
+        agent_with_queue_provider(vec![judge_response(false, "只分析了方案，未实现任何修复")]);
+
+    let verdict = agent.goal_gate_check(ARBITRATION_DELIBERATION).await;
+
+    match verdict {
+        GoalGateVerdict::NeedsMoreWork(hint) => {
+            assert!(
+                hint.contains("收尾仲裁"),
+                "提示应标明来自收尾仲裁，实际：{hint}"
+            );
+            assert!(
+                hint.contains("未实现任何修复"),
+                "judge 的原因需注入：{hint}"
+            );
+        }
+        other => panic!("期望 NeedsMoreWork，得到 {:?}", other),
+    }
+    assert_eq!(agent.state.goal_gate_react_count, 1);
+    assert_eq!(
+        provider.responses.lock().unwrap().len(),
+        0,
+        "judge 应被调用一次"
+    );
+}
+
+/// judge 确认完成时保持放行，且不额外消耗反应次数。
+#[tokio::test]
+async fn test_goal_gate_stop_arbitration_allows_when_judge_confirms() {
+    let (mut agent, provider) =
+        agent_with_queue_provider(vec![judge_response(true, "编码前缀已统一，任务达成")]);
+
+    let verdict = agent.goal_gate_check(ARBITRATION_DELIBERATION).await;
+
+    assert_eq!(verdict, GoalGateVerdict::Completed);
+    assert_eq!(agent.state.goal_gate_react_count, 0);
+    assert_eq!(provider.responses.lock().unwrap().len(), 0);
+}
+
+/// 开关关闭 / 收尾本身是规范总结时，不得产生额外模型调用。
+#[tokio::test]
+async fn test_goal_gate_stop_arbitration_skips_without_needing_judge() {
+    // 1) 关闭开关（config.toml `[agent] goal_judge_before_stop = false`）
+    let (mut agent, provider) =
+        agent_with_queue_provider(vec![judge_response(false, "不应被调用")]);
+    agent.config.goal_judge_before_stop = false;
+    assert_eq!(
+        agent.goal_gate_check(ARBITRATION_DELIBERATION).await,
+        GoalGateVerdict::Completed
+    );
+    assert_eq!(
+        provider.responses.lock().unwrap().len(),
+        1,
+        "关闭后不应调用 judge"
+    );
+
+    // 2) 规范总结：启发式规则 4 直接放行，无需仲裁
+    let (mut agent2, provider2) =
+        agent_with_queue_provider(vec![judge_response(false, "不应被调用")]);
+    let summary =
+        "<summary-start>\n## 任务完成\n**修改的文件**：x.rs\n**结论**：全部通过\n</summary-end>";
+    assert_eq!(
+        agent2.goal_gate_check(summary).await,
+        GoalGateVerdict::Completed
+    );
+    assert_eq!(provider2.responses.lock().unwrap().len(), 1);
+}
+
+/// judge 故障降级：调用失败时维持启发式的放行，不把会话拖进重试。
+#[tokio::test]
+async fn test_goal_gate_stop_arbitration_degrades_to_completed_on_judge_failure() {
+    let (mut agent, _provider) = agent_with_queue_provider(vec![]); // 空队列 → chat 报错
+
+    assert_eq!(
+        agent.goal_gate_check(ARBITRATION_DELIBERATION).await,
+        GoalGateVerdict::Completed
+    );
+    assert_eq!(agent.state.goal_gate_react_count, 0);
+}
+
+/// 仲裁预算用完（每轮 2 次）后不再调用 judge，避免"judge 持续不同意"变成
+/// 十几次额外模型调用；预算内最后一次仍会仲裁。
+#[tokio::test]
+async fn test_goal_gate_stop_arbitration_stops_at_budget_limit() {
+    // 预算已用完 → 不再仲裁
+    let (mut agent, provider) =
+        agent_with_queue_provider(vec![judge_response(false, "不该再被调用")]);
+    agent.state.goal_gate_react_count = MAX_STOP_ARBITRATIONS;
+
+    assert_eq!(
+        agent.goal_gate_check(ARBITRATION_DELIBERATION).await,
+        GoalGateVerdict::Completed
+    );
+    assert_eq!(
+        provider.responses.lock().unwrap().len(),
+        1,
+        "达预算上限后不再仲裁"
+    );
+
+    // 预算还剩一次 → 仍会仲裁
+    let (mut agent2, provider2) =
+        agent_with_queue_provider(vec![judge_response(false, "仍未实现修复")]);
+    agent2.state.goal_gate_react_count = MAX_STOP_ARBITRATIONS - 1;
+
+    assert!(matches!(
+        agent2.goal_gate_check(ARBITRATION_DELIBERATION).await,
+        GoalGateVerdict::NeedsMoreWork(_)
+    ));
+    assert_eq!(provider2.responses.lock().unwrap().len(), 0);
 }
 
 /// 测试 Goal Gate 拦截「中间进度报告」

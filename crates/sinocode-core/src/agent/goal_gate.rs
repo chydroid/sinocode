@@ -4,6 +4,13 @@
 
 use super::*;
 
+/// 收尾仲裁的最大次数（每个用户轮次，与 Goal Gate 共用 react 计数器）
+///
+/// 每次仲裁都要多打一次 judge 模型调用。沿用 `MAX_GOAL_REACT = 12` 会让
+/// "judge 持续不同意、模型持续输出长推演"退化成十几次额外调用，故单独收紧
+/// 到 2 次：模型只要补出规范总结就不会再被问，之后按启发式原样放行。
+pub(super) const MAX_STOP_ARBITRATIONS: u32 = 2;
+
 impl AgentLoop {
     /// Task Gate 检查（对标 MiMo-Code 的 task/gate.ts）
     ///
@@ -102,16 +109,73 @@ impl AgentLoop {
     ///   则调用 `GoalEvaluator` 做独立 LLM judge 评估：
     ///     - judge 返回 `all_satisfied=true` → 允许停止（Completed）
     ///     - judge 返回 `all_satisfied=false` → 注入 judge 的 `summary` 作为续写提示
+    /// - v1.0.525 收尾仲裁：启发式要放行（Completed）、但收尾较长且不是规范总结时，
+    ///   同样问一次 judge（开关 `goal_judge_before_stop`，默认开启；每轮最多
+    ///   `MAX_STOP_ARBITRATIONS` 次，模型补出规范总结后不再追问）。
     ///
-    ///   LLM 调用失败或响应解析失败时降级为启发式结果。
+    ///   LLM 调用失败或响应解析失败时降级：NeedMoreWork 路径保持原提示，
+    ///   收尾仲裁路径保持放行，保证不会因 judge 故障而阻塞或拖住 Agent Loop。
     pub(super) async fn goal_gate_check(&mut self, content: &str) -> GoalGateVerdict {
         let verdict = self.goal_gate_heuristic_check(content).await;
         match verdict {
-            GoalGateVerdict::NeedsMoreWork(ref hint) if self.goal_evaluator.is_some() => {
+            // 启发式拿不准：显式配置了 judge 模型时才评审（保持原语义）
+            GoalGateVerdict::NeedsMoreWork(ref hint) if self.config.goal_judge_model.is_some() => {
                 self.goal_gate_judge(content, hint).await
+            }
+            // 启发式要放行，但收尾不像规范总结：交给 judge 复核，避免"默认放行"
+            // 把半截推演当最终答复（2026-10-29 21:11 事故）。
+            GoalGateVerdict::Completed if self.should_judge_stop(content) => {
+                self.goal_gate_judge_before_stop(content).await
             }
             _ => verdict,
         }
+    }
+
+    /// 启发式判定"可停止"后，是否应让 LLM judge 复核一次。
+    fn should_judge_stop(&self, content: &str) -> bool {
+        if !self.config.goal_judge_before_stop || self.goal_evaluator.is_none() {
+            return false;
+        }
+        // 单轮问答是问答模式，不做仲裁
+        if self.config.max_iterations <= 1 {
+            return false;
+        }
+        // 仲裁预算已用完：按启发式原样放行。这里也顺带覆盖了规则 1 的
+        // goal_gate_react_count >= MAX_GOAL_REACT 强制放行分支（2 < 12），
+        // 否则会出现"上限放行 → 再仲裁"的死循环。
+        if self.state.goal_gate_react_count >= MAX_STOP_ARBITRATIONS {
+            return false;
+        }
+        Self::stop_needs_judge(content)
+    }
+
+    /// 收尾形态是否"拿不准"：够长、又不是规范总结。
+    ///
+    /// 规范总结（`<summary-start>` / `## 任务完成` 等）不重复提问，省一次模型调用；
+    /// 短回复由启发式规则 5/6 处理；较短的提问式收尾是在等用户回答，也不仲裁。
+    pub(super) fn stop_needs_judge(content: &str) -> bool {
+        let trimmed = content.trim();
+        let len = trimmed.chars().count();
+        if len < 800 {
+            return false;
+        }
+        let lower = trimmed.to_lowercase();
+        let has_summary_block = [
+            "<summary-start>",
+            "## 任务完成",
+            "## 总结",
+            "## 已完成",
+            "## 完成",
+        ]
+        .iter()
+        .any(|s| lower.contains(s));
+        if has_summary_block {
+            return false;
+        }
+        if len < 2000 && (trimmed.contains('?') || trimmed.contains('？')) {
+            return false;
+        }
+        true
     }
 
     /// Goal Gate 启发式检查（轻量级规则版本）
@@ -758,31 +822,18 @@ impl AgentLoop {
         GoalGateVerdict::Completed
     }
 
-    /// Goal Gate LLM Judge 评估
+    /// 调用 judge 模型并解析其结论。
     ///
-    /// 当启发式规则返回 NeedsMoreWork 时，调用独立 LLM judge 评估任务是否真正完成。
-    /// - judge 返回 `all_satisfied=true` → Completed（允许停止）
-    /// - judge 返回 `all_satisfied=false` → NeedsMoreWork（注入 judge summary 作为续写提示）
-    ///
-    /// LLM 调用或响应解析失败时降级为启发式结果（NeedsMoreWork + 原始 hint），
-    /// 保证不会因 judge 故障而阻塞 Agent Loop。
-    pub(super) async fn goal_gate_judge(
+    /// 返回 None 表示"没有可用的 judge 或调用/解析失败"——降级方向由调用方决定：
+    /// 启发式"需继续"时降级为需继续，收尾仲裁时降级为放行。
+    async fn judge_all_satisfied(
         &mut self,
         content: &str,
-        heuristic_hint: &str,
-    ) -> GoalGateVerdict {
+    ) -> Option<crate::goal_evaluator::JudgeResponse> {
         let user_request = self.find_original_user_request().unwrap_or_default();
         let evidence = self.build_goal_evidence(content);
 
-        // R3b-4: 防御性编程 — 调用方应已检查 is_some()，但若因代码演进漏检，
-        // 降级为启发式结果而非 panic
-        let evaluator = match self.goal_evaluator.as_ref() {
-            Some(e) => e,
-            None => {
-                warn!("goal_evaluator 为 None，降级为启发式结果");
-                return GoalGateVerdict::NeedsMoreWork(heuristic_hint.to_string());
-            }
-        };
+        let evaluator = self.goal_evaluator.as_ref()?;
         let prompt = evaluator.build_gate_judge_prompt(&user_request, content, &evidence);
 
         let model = self
@@ -803,39 +854,94 @@ impl AgentLoop {
                     .next()
                     .map(|c| c.message.content.as_text())
                     .unwrap_or_default();
-
-                match GoalEvaluator::parse_judge_response(&judge_text) {
-                    Some(judged) => {
-                        if judged.all_satisfied {
-                            info!(
-                                "Goal Gate Judge 判定任务已完成 (confidence={:.2}): {}",
-                                judged.confidence, judged.summary
-                            );
-                            GoalGateVerdict::Completed
-                        } else {
-                            let reason = if judged.summary.trim().is_empty() {
-                                heuristic_hint.to_string()
-                            } else {
-                                format!("Goal Judge: {}", judged.summary)
-                            };
-                            info!(
-                                "Goal Gate Judge 判定任务未完成 (confidence={:.2}): {}",
-                                judged.confidence, reason
-                            );
-                            GoalGateVerdict::NeedsMoreWork(reason)
-                        }
-                    }
-                    None => {
-                        warn!("Goal Gate Judge 响应解析失败，降级为启发式结果");
-                        GoalGateVerdict::NeedsMoreWork(heuristic_hint.to_string())
-                    }
+                let judged = GoalEvaluator::parse_judge_response(&judge_text);
+                if judged.is_none() {
+                    warn!("Goal Gate Judge 响应解析失败，降级处理");
                 }
+                judged
             }
             Err(e) => {
-                warn!("Goal Gate Judge LLM 调用失败: {}，降级为启发式结果", e);
-                GoalGateVerdict::NeedsMoreWork(heuristic_hint.to_string())
+                warn!("Goal Gate Judge LLM 调用失败: {}，降级处理", e);
+                None
             }
         }
+    }
+
+    /// Goal Gate LLM Judge 评估
+    ///
+    /// 当启发式规则返回 NeedsMoreWork 时，调用独立 LLM judge 评估任务是否真正完成。
+    /// - judge 返回 `all_satisfied=true` → Completed（允许停止）
+    /// - judge 返回 `all_satisfied=false` → NeedsMoreWork（注入 judge summary 作为续写提示）
+    ///
+    /// LLM 调用或响应解析失败时降级为启发式结果（NeedsMoreWork + 原始 hint），
+    /// 保证不会因 judge 故障而阻塞 Agent Loop。
+    pub(super) async fn goal_gate_judge(
+        &mut self,
+        content: &str,
+        heuristic_hint: &str,
+    ) -> GoalGateVerdict {
+        let Some(judged) = self.judge_all_satisfied(content).await else {
+            // 调用或解析失败：降级为启发式结论
+            return GoalGateVerdict::NeedsMoreWork(heuristic_hint.to_string());
+        };
+
+        if judged.all_satisfied {
+            info!(
+                "Goal Gate Judge 判定任务已完成 (confidence={:.2}): {}",
+                judged.confidence, judged.summary
+            );
+            return GoalGateVerdict::Completed;
+        }
+
+        let reason = if judged.summary.trim().is_empty() {
+            heuristic_hint.to_string()
+        } else {
+            format!("Goal Judge: {}", judged.summary)
+        };
+        info!(
+            "Goal Gate Judge 判定任务未完成 (confidence={:.2}): {}",
+            judged.confidence, reason
+        );
+        GoalGateVerdict::NeedsMoreWork(reason)
+    }
+
+    /// 收尾仲裁：启发式要放行时，让 judge 复核是否真的完成。
+    ///
+    /// 2026-10-29 21:11 事故：16k 字英文推演（结尾 "Let me check … first."）
+    /// 既无 `<summary-start>`、也不含放弃信号，规则 7.6 因"看起来有结构"放行，
+    /// 规则 8 默认 Completed——会话直接结束，任务半途而废且没有总结。
+    ///
+    /// 结论处理：
+    /// - judge 认为未完成 → NeedsMoreWork（注入原因，回到循环继续工作）；
+    /// - judge 认为完成 / 调用失败 / 解析失败 → Completed（维持原来的放行）。
+    pub(super) async fn goal_gate_judge_before_stop(&mut self, content: &str) -> GoalGateVerdict {
+        let Some(judged) = self.judge_all_satisfied(content).await else {
+            return GoalGateVerdict::Completed;
+        };
+
+        if judged.all_satisfied {
+            info!(
+                "Goal Gate 收尾仲裁：judge 确认任务已完成 (confidence={:.2}): {}",
+                judged.confidence, judged.summary
+            );
+            return GoalGateVerdict::Completed;
+        }
+
+        self.state.goal_gate_react_count += 1;
+        let reason = if judged.summary.trim().is_empty() {
+            "judge 判定任务尚未完成（未给出具体原因）".to_string()
+        } else {
+            judged.summary.clone()
+        };
+        warn!(
+            "Goal Gate 收尾仲裁：judge 判定任务未完成（第 {}/{} 次仲裁，confidence={:.2}）: {}",
+            self.state.goal_gate_react_count, MAX_STOP_ARBITRATIONS, judged.confidence, reason
+        );
+        GoalGateVerdict::NeedsMoreWork(format!(
+            "【Goal Gate 收尾仲裁】独立评估认为任务尚未完成：{reason}\n\
+             请继续用工具完成剩余工作；若确实已全部完成，请输出唯一一份规范总结\
+             （`<summary-start>` … `</summary-end>`，正文以 `## 任务完成` 为标题）。"
+        ))
     }
 
     /// 从当前 Agent 状态构建 Goal 评估证据
