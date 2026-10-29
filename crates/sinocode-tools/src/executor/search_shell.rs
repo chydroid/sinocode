@@ -1077,6 +1077,109 @@ pub(super) fn run_command_shell() -> (String, Vec<String>) {
     }
 }
 
+/// 解包「命令本身又调用同一个 PowerShell」的冗余嵌套。
+///
+/// # 为什么需要（2026-10-29 会话实证）
+///
+/// 模型写 `pwsh -NoProfile -Command "…; $errors=$null; …"`。运行器本就把命令
+/// 直接交给 pwsh 执行，于是内层双引号字符串先被**外层** PowerShell 展开：
+/// `$errors` / `$null` / `$?` 全变成空串，内层收到 `…; =; if(){…}`，
+/// 连续 3 次 ParserError。这层嵌套纯属多余——直接取内层脚本执行即可。
+///
+/// 只在以下条件全部满足时解包，否则原样返回 `None`：
+/// - 程序名与运行器自身的 shell 相同（避免把 `powershell` 5.1 改成 pwsh 7）；
+/// - 参数只含无副作用的通用开关（-NoLogo/-NoProfile/-NonInteractive/-ExecutionPolicy）；
+/// - `-Command` 之后是**单个**完整引号包裹的脚本，且脚本内不再含同种引号。
+pub(super) fn unwrap_self_nested_shell(command: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        unwrap_self_nested_shell_impl(command)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+        None
+    }
+}
+
+#[cfg(windows)]
+fn unwrap_self_nested_shell_impl(command: &str) -> Option<String> {
+    let mut s = command.trim();
+    if let Some(rest) = s.strip_prefix('&') {
+        s = rest.trim_start();
+    }
+    let (program, mut rest) = split_first_token(s)?;
+    if program_stem(program) != program_stem(&windows_shell_program()) {
+        return None;
+    }
+    let mut seen_command = false;
+    while !rest.is_empty() {
+        let (flag, after) = split_first_token(rest)?;
+        match flag.to_ascii_lowercase().as_str() {
+            "-nologo" | "-noprofile" | "-noninteractive" => rest = after,
+            "-executionpolicy" => {
+                let (_, after_value) = split_first_token(after)?;
+                rest = after_value;
+            }
+            "-command" => {
+                seen_command = true;
+                rest = after;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if !seen_command {
+        return None;
+    }
+    let rest = rest.trim();
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    if rest.len() < 2 || !rest.ends_with(quote) {
+        return None;
+    }
+    let inner = &rest[1..rest.len() - quote.len_utf8()];
+    if inner.is_empty() || inner.contains(quote) {
+        return None;
+    }
+    Some(inner.to_string())
+}
+
+/// 取第一个 token（支持引号包裹的带空格路径），返回 (token, 剩余文本)
+#[cfg(windows)]
+fn split_first_token(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    let first = s.as_bytes()[0] as char;
+    if first == '"' || first == '\'' {
+        let rest = &s[1..];
+        let idx = rest.find(first)?;
+        Some((&rest[..idx], rest[idx + first.len_utf8()..].trim_start()))
+    } else {
+        let idx = s.find(char::is_whitespace).unwrap_or(s.len());
+        Some((&s[..idx], s[idx..].trim_start()))
+    }
+}
+
+/// 程序名归一化：取文件名、去 .exe、转小写
+#[cfg(windows)]
+fn program_stem(program: &str) -> String {
+    let file = program
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(program)
+        .trim_matches('"')
+        .trim_matches('\'');
+    file.strip_suffix(".exe")
+        .or_else(|| file.strip_suffix(".EXE"))
+        .unwrap_or(file)
+        .to_ascii_lowercase()
+}
+
 /// 探测 Windows 上可用的 PowerShell：必须优先 pwsh 7+。
 /// 5.1 会错误剥离原生命令的内嵌双引号（php -r / node -e / python -c 内联脚本必败），
 /// 且按 ANSI/GBK 处理脚本编码导致中文乱码；pwsh 7 引号与 UTF-8 处理均正确。
@@ -1204,4 +1307,65 @@ pub(super) fn is_command_allowed(context: &ToolContext, command: &str) -> Result
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod nested_shell_tests {
+    use super::*;
+
+    fn runner_name() -> String {
+        program_stem(&windows_shell_program())
+    }
+
+    #[test]
+    fn unwraps_redundant_same_shell_command() {
+        let name = runner_name();
+        let cmd = format!("{name} -NoProfile -Command \"$x=1; Write-Host $x\"");
+        assert_eq!(
+            unwrap_self_nested_shell(&cmd).as_deref(),
+            Some("$x=1; Write-Host $x")
+        );
+    }
+
+    #[test]
+    fn unwraps_with_benign_flags_and_leading_ampersand() {
+        let name = runner_name();
+        let cmd = format!(
+            "& \"{name}\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command '$env:FOO = 1'"
+        );
+        assert_eq!(
+            unwrap_self_nested_shell(&cmd).as_deref(),
+            Some("$env:FOO = 1")
+        );
+    }
+
+    #[test]
+    fn ignores_other_programs() {
+        assert_eq!(unwrap_self_nested_shell("python -c \"print(1)\""), None);
+        assert_eq!(unwrap_self_nested_shell("pwsh -File .\\scripts.ps1"), None);
+    }
+
+    #[test]
+    fn ignores_other_shell_version() {
+        let other = if runner_name() == "pwsh" {
+            "powershell"
+        } else {
+            "pwsh"
+        };
+        let cmd = format!("{other} -Command \"Write-Host $x\"");
+        assert_eq!(unwrap_self_nested_shell(&cmd), None);
+    }
+
+    #[test]
+    fn ignores_unquoted_or_nested_quotes() {
+        let name = runner_name();
+        assert_eq!(
+            unwrap_self_nested_shell(&format!("{name} -Command Write-Host")),
+            None
+        );
+        assert_eq!(
+            unwrap_self_nested_shell(&format!("{name} -Command \"Write-Host \"x\"\"")),
+            None
+        );
+    }
 }

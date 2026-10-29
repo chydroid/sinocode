@@ -366,6 +366,12 @@ impl AgentLoop {
             "windows" => "禁止 bash/Unix 语法（ls / mv / cp / rm / cat / cd /d 等）",
             _ => "禁止 cmd/PowerShell 专有语法",
         };
+        // 命令由本 shell 直接执行。模型若再套一层 `pwsh -Command "..."`，外层会先把
+        // 内层双引号里的 $变量 展开成空串（2026-10-29 连续 ParserError 事故）。
+        let shell_nesting_hint = match os_name {
+            "windows" => "\n命令已由该 Shell 直接执行：不要嵌套 `pwsh -Command \"...\"`；需要字面 $ 时用单引号字符串。",
+            _ => "\n命令已由该 Shell 直接执行：不要嵌套 `sh -c \"...\"` 造成二次展开。",
+        };
         let project_root_str = self.project_root.to_string_lossy();
         // R29-FIX(权威环境块/防臆造路径)：环境信息是模型判断"我在哪、能在哪里读文件"的
         // 唯一权威依据。此前该块埋在中段提示词较深处，模型可能凭训练记忆臆造一个
@@ -388,7 +394,7 @@ impl AgentLoop {
         semi_parts.push(format!(
             "\n\n=== 环境信息（权威，禁止臆造路径）===\n\
              操作系统: {} | Shell: {}\n\
-             命令语法: {}；{}\n\
+             命令语法: {}；{}{}\n\
              项目根目录(沙箱根): {}\n\
              路径必须基于项目根目录；臆造其他顶级路径（/Users/xxx、~/xxx 等）会被沙箱拦截。\n\
              当前日期: {}",
@@ -396,6 +402,7 @@ impl AgentLoop {
             shell_display,
             shell_commands_hint,
             shell_forbidden_hint,
+            shell_nesting_hint,
             project_root_escaped,
             self.session_created_at.format("%Y-%m-%d")
         ));

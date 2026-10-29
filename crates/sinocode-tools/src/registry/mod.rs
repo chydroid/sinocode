@@ -1263,7 +1263,8 @@ impl ToolRegistry {
                 "old_str 须逐字一致（缩进/空白/换行）；匹配失败先重读文件，不要猜空白",
                 "old_str 在唯一前提下尽量短，只含最小片段加少量上下文",
                 "单编辑用 old_str + new_str；批量只填 edits[]，两种形态不混用",
-                "匹配依次尝试精确、LF/CRLF、NFKC 模糊、整行空白容忍；命中后用 diff 确认",
+                "匹配依次尝试精确、LF/CRLF、NFKC 模糊、整行空白容忍、字符级近似（结果会标注 [近似匹配]）；命中后用 diff 确认",
+                "0 匹配时提示里会给出「可直接使用的 old_str」代码块：逐字复制，不要凭记忆重写",
                 "删除内容传 new_str 空串，不要省略"
             ]),
         )?;
@@ -1318,7 +1319,8 @@ impl ToolRegistry {
             .with_parallelizable(false) // 可能有副作用，需串行
             .with_timeout(300)
             .with_usage_guidelines([
-                "删除/移动前先 search_files 确认路径；批量/递归操作用 shell 语法，不要逐文件循环调用"
+                "删除/移动前先 search_files 确认路径；批量/递归操作用 shell 语法，不要逐文件循环调用",
+                "命令已由「环境信息」声明的 Shell 直接执行：不要嵌套 `pwsh -Command \"...\"`（外层会先展开内层双引号里的 $变量）；需要字面 $ 时用单引号字符串",
             ]),
         )?;
 

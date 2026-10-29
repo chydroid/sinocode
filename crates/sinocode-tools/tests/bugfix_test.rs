@@ -652,3 +652,44 @@ keep2",
     assert!(!content.contains("remove me"), "删除未生效: {:?}", content);
     assert!(content.contains("keep") && content.contains("keep2"));
 }
+
+/// 2026-10-29 事故：`pwsh -Command "<含 $变量 的脚本>"` 嵌套时，外层 PowerShell
+/// 会先把内层双引号里的 `$x` 展开成空串，内层收到残缺脚本 → ParserError。
+/// 运行器应解包这层冗余嵌套，直接执行内层脚本。
+#[cfg(windows)]
+#[tokio::test]
+async fn test_run_command_unwraps_nested_powershell() {
+    // 仅在 PATH 有 pwsh（即运行器会选 pwsh）时验证
+    if std::process::Command::new("pwsh")
+        .args(["-NoProfile", "-Command", "exit 0"])
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let executor = create_executor(tmp.path());
+
+    let r = executor
+        .execute(
+            "run_command",
+            &serde_json::json!({
+                "command": "pwsh -NoProfile -Command \"$x = 41; Write-Output ($x + 1)\"",
+                "timeout_ms": 30000
+            }),
+        )
+        .await
+        .expect("命令应被执行");
+    assert!(r.success, "命令应成功: {:?}", r);
+    let content = r.content.unwrap_or_default();
+    assert!(
+        content.contains("42"),
+        "内层 $变量 被外层展开成空串？输出: {}",
+        content
+    );
+    assert!(
+        content.contains("已解包"),
+        "应在结果里说明解包了嵌套调用: {}",
+        content
+    );
+}

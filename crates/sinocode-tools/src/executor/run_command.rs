@@ -11,10 +11,25 @@ pub(super) async fn execute_run_command(
     context: &ToolContext,
     executor: &ToolExecutor,
 ) -> ToolResult<ToolExecutionResult> {
-    let command = get_string_arg(args, "command").map_err(|_| ToolError::InvalidArguments {
+    let raw_command = get_string_arg(args, "command").map_err(|_| ToolError::InvalidArguments {
         tool: "run_command".to_string(),
         message: "缺少必需参数 command".to_string(),
     })?;
+
+    // 自嵌套解包：`pwsh -Command "…"` 里的 $变量 会被外层 shell 先行展开成空串。
+    // 命令本就由 pwsh 直接执行，这层嵌套没有意义，直接执行内层脚本。
+    let (command, nested_shell_note) = match unwrap_self_nested_shell(raw_command) {
+        Some(inner) => (
+            std::borrow::Cow::Owned(inner),
+            Some(
+                "[提示] 已解包冗余的 `pwsh -Command \"…\"` 嵌套调用，直接在本 shell 中执行内层脚本。\
+                 （嵌套时外层会先展开内层双引号里的 $变量，导致脚本被掏空。）\n"
+                    .to_string(),
+            ),
+        ),
+        None => (std::borrow::Cow::Borrowed(raw_command), None),
+    };
+    let command = command.as_ref();
 
     // 危险命令黑名单：破坏性命令（rm -rf /、format、黑名单等）硬拦截、绝不弹窗。
     // 必须先于白名单门校验，防止破坏性命令退化为用户审批弹窗。
@@ -61,6 +76,9 @@ pub(super) async fn execute_run_command(
         },
         None => PathBuf::from(&context.working_dir),
     };
+    if let Some(note) = nested_shell_note {
+        cwd_fallback_note.insert_str(0, &note);
+    }
 
     // 命令执行超时：
     // 1. 优先使用本次调用传入的 timeout_ms（毫秒）

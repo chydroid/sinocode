@@ -279,6 +279,9 @@ pub(super) async fn execute_edit_file(
             MatchMode::LineTolerant => summary.push_str(
                 "\n[容错匹配] 已忽略整行首尾空白并保留原缩进完成替换，请以本结果为准。",
             ),
+            MatchMode::NearMiss => summary.push_str(
+                "\n[近似匹配] old_str 与文件仅有少量字符差异（逐行差异见上方 diff），已按文件真实内容定位并替换。若替换位置不符合预期，请立即核对 diff 并回改。",
+            ),
         }
     }
     if let Some(first) = selected.first() {
@@ -343,6 +346,7 @@ enum MatchMode {
     Eol,
     Fuzzy,
     LineTolerant,
+    NearMiss,
 }
 
 /// 单次批量编辑的条数上限：防止模型一次塞入几百条把单次调用拖成批量重写。
@@ -475,10 +479,11 @@ fn find_edit_matches(content: &str, old_str: &str, use_crlf: bool) -> (Vec<EditS
     if !fuzzy.is_empty() {
         return (fuzzy, MatchMode::Fuzzy);
     }
-    (
-        find_whole_line_spans(content, old_str),
-        MatchMode::LineTolerant,
-    )
+    let whole_line = find_whole_line_spans(content, old_str);
+    if !whole_line.is_empty() {
+        return (whole_line, MatchMode::LineTolerant);
+    }
+    (find_near_miss_spans(content, old_str), MatchMode::NearMiss)
 }
 
 /// 从全部命中中选定本次要替换的区间：唯一命中直接取；replace_all 全取；
@@ -1128,14 +1133,8 @@ pub(super) fn find_substring_spans(content: &str, needle: &str) -> Vec<EditSpan>
     spans
 }
 
-/// 整行匹配：按行比较（每行仅忽略首尾空白，区分大小写），命中整行区间。
-/// 不重叠滑窗；行尾 \r 随 \n 天然剥离。
-pub(super) fn find_whole_line_spans(content: &str, old_str: &str) -> Vec<EditSpan> {
-    let old_lines: Vec<&str> = old_str.lines().collect();
-    if old_lines.is_empty() {
-        return Vec::new();
-    }
-    // (行文本, 行首字节, 行尾字节（不含 EOL）)
+/// 内容按行的 (行文本, 行首字节, 行尾字节) 表；行尾不含 CR/LF。
+fn content_lines(content: &str) -> Vec<(&str, usize, usize)> {
     let mut lines: Vec<(&str, usize, usize)> = Vec::new();
     let mut seg_start = 0usize;
     for (i, &b) in content.as_bytes().iter().enumerate() {
@@ -1151,7 +1150,21 @@ pub(super) fn find_whole_line_spans(content: &str, old_str: &str) -> Vec<EditSpa
     if seg_start < content.len() {
         lines.push((&content[seg_start..], seg_start, content.len()));
     }
+    lines
+}
+
+/// 整行匹配：按行比较（每行仅忽略首尾空白，区分大小写），命中整行区间。
+/// 不重叠滑窗；行尾 \r 随 \n 天然剥离。
+pub(super) fn find_whole_line_spans(content: &str, old_str: &str) -> Vec<EditSpan> {
+    let old_lines: Vec<&str> = old_str.lines().collect();
+    if old_lines.is_empty() {
+        return Vec::new();
+    }
+    let lines = content_lines(content);
     let n = old_lines.len();
+    // old_str 以换行结尾时，命中区间要连带最后一行的 EOL，否则 new_str 自带的
+    // 结尾换行会与原文残留换行叠加，凭空多出一个空行。
+    let include_trailing_eol = old_str.ends_with('\n');
     let mut spans = Vec::new();
     let mut i = 0usize;
     while i + n <= lines.len() {
@@ -1160,9 +1173,13 @@ pub(super) fn find_whole_line_spans(content: &str, old_str: &str) -> Vec<EditSpa
             .zip(&old_lines)
             .all(|(a, b)| a.0.trim() == b.trim());
         if hit {
+            let mut end = lines[i + n - 1].2;
+            if include_trailing_eol {
+                end = extend_over_eol(content, end);
+            }
             spans.push(EditSpan {
                 start: lines[i].1,
-                end: lines[i + n - 1].2,
+                end,
                 line: i + 1,
             });
             i += n;
@@ -1171,6 +1188,164 @@ pub(super) fn find_whole_line_spans(content: &str, old_str: &str) -> Vec<EditSpa
         }
     }
     spans
+}
+
+/// 若位置 `end` 正好落在行尾，向后吞掉一个 `\r\n` / `\n`
+fn extend_over_eol(content: &str, end: usize) -> usize {
+    let bytes = content.as_bytes();
+    if end + 1 < bytes.len() && bytes[end] == b'\r' && bytes[end + 1] == b'\n' {
+        end + 2
+    } else if end < bytes.len() && bytes[end] == b'\n' {
+        end + 1
+    } else {
+        end
+    }
+}
+
+/// 近失匹配的单行相似度下限
+const NEAR_MISS_MIN_LINE_RATIO: f64 = 0.90;
+/// 近失匹配的整段平均相似度下限
+const NEAR_MISS_MIN_AVG_RATIO: f64 = 0.93;
+/// 近失匹配允许的总编辑距离上限（按字符计）
+const NEAR_MISS_MAX_CHAR_DIFFS: usize = 5;
+
+/// 近失匹配：old_str 与文件整段只差个别字符。
+///
+/// # 为什么需要（2026-10-29 会话实证）
+///
+/// 模型把 `` | `.\scripts\build.ps1` | `` 抄成 `` | `\scripts\build.ps1` | ``
+/// （丢一个点、反斜杠被 JSON 转义写坏成制表符），同一段 3 行表格连续 3 次
+/// 「0 处匹配」。精确 / EOL / NFKC / 整行四档都要求每行逐字相等，一个字符抄错
+/// 就全体落空，而失败信息已给出真实内容模型仍会照记忆重写。
+///
+/// 安全边界（宁可失败，不做猜谜）：
+/// - 行数一致，且至少 1 行 trim 后逐字相等（锚点，排除整段漂移）；
+/// - 每行相似度 ≥ 0.90、整段平均 ≥ 0.93，且总编辑距离 ≤ 5（排除结构性改写）；
+/// - 全文件唯一最佳窗口，并列即放弃（有歧义就不改）。
+fn find_near_miss_spans(content: &str, old_str: &str) -> Vec<EditSpan> {
+    let old_lines: Vec<&str> = old_str.lines().collect();
+    let n = old_lines.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let lines = content_lines(content);
+    if lines.len() < n {
+        return Vec::new();
+    }
+
+    // 候选窗口只从「锚点行」（trim 后逐字相等）推导，避免对整文件做 O(n·m·L²) 比较
+    let mut candidates = std::collections::BTreeSet::new();
+    for (j, ol) in old_lines.iter().enumerate() {
+        let ot = ol.trim();
+        if ot.is_empty() {
+            continue;
+        }
+        for (i, fl) in lines.iter().enumerate() {
+            if fl.0.trim() != ot {
+                continue;
+            }
+            if let Some(start) = i.checked_sub(j) {
+                if start + n <= lines.len() {
+                    candidates.insert(start);
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    // (起始行下标, 平均相似度, 逐字相等行数)
+    let mut best: Option<(usize, f64, usize)> = None;
+    let mut tied = false;
+    for start in candidates {
+        let mut sum = 0.0f64;
+        let mut exact = 0usize;
+        let mut char_diff = 0usize;
+        let mut ok = true;
+        for j in 0..n {
+            let a = lines[start + j].0.trim();
+            let b = old_lines[j].trim();
+            if a == b {
+                exact += 1;
+                sum += 1.0;
+                continue;
+            }
+            if a.is_empty() || b.is_empty() {
+                ok = false;
+                break;
+            }
+            let av: Vec<char> = a.chars().take(400).collect();
+            let bv: Vec<char> = b.chars().take(400).collect();
+            let dist = edit_distance(&av, &bv);
+            let ratio = 1.0 - dist as f64 / av.len().max(bv.len()) as f64;
+            if ratio < NEAR_MISS_MIN_LINE_RATIO {
+                ok = false;
+                break;
+            }
+            char_diff += dist;
+            sum += ratio;
+        }
+        if !ok || exact == 0 || char_diff > NEAR_MISS_MAX_CHAR_DIFFS {
+            continue;
+        }
+        let avg = sum / n as f64;
+        if avg < NEAR_MISS_MIN_AVG_RATIO {
+            continue;
+        }
+        match best {
+            None => {
+                best = Some((start, avg, exact));
+                tied = false;
+            }
+            Some((_, bavg, bexact)) => {
+                if avg > bavg + 1e-9 || ((avg - bavg).abs() <= 1e-9 && exact > bexact) {
+                    best = Some((start, avg, exact));
+                    tied = false;
+                } else if (avg - bavg).abs() <= 1e-9 && exact == bexact {
+                    tied = true;
+                }
+            }
+        }
+    }
+
+    if tied {
+        return Vec::new();
+    }
+    best.map(|(start, _, _)| {
+        let mut end = lines[start + n - 1].2;
+        if old_str.ends_with('\n') {
+            end = extend_over_eol(content, end);
+        }
+        vec![EditSpan {
+            start: lines[start].1,
+            end,
+            line: start + 1,
+        }]
+    })
+    .unwrap_or_default()
+}
+
+/// 字符级编辑距离（两行滚动数组）
+fn edit_distance(a: &[char], b: &[char]) -> usize {
+    let (n, m) = (a.len(), b.len());
+    if n == 0 {
+        return m;
+    }
+    if m == 0 {
+        return n;
+    }
+    let mut prev: Vec<usize> = (0..=m).collect();
+    let mut cur = vec![0usize; m + 1];
+    for i in 1..=n {
+        cur[0] = i;
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[m]
 }
 
 /// NFKC 归一化后的文本及「归一化字符 → 原文字符」映射
@@ -1347,8 +1522,9 @@ pub(super) fn adapt_eol(s: &str, crlf: bool) -> String {
 /// 2. 回报该窗口的真实行号区间与真实内容（带行号）；
 /// 3. 逐行比出第一个不一致，明确写出「old_str 第 j 行 ≠ 文件第 i 行」。
 ///
-/// 模型据此一次就能自查修正，不必再盲试。只提示、不自动替换——位置有歧义时
-/// 宁可失败，也不做静默的猜测性修改。
+/// 模型据此一次就能自查修正，不必再盲试。只提示、不自动替换——位置有歧义、
+/// 或差异属于结构性改写（改动超过字符级阈值）时宁可失败，不做静默的猜测性修改；
+/// 只有 `find_near_miss_spans` 认定的「唯一 + 逐行高度相似」才允许自动替换。
 pub(super) fn nearest_mismatch_hint(content: &str, old_str: &str) -> String {
     let old_lines: Vec<&str> = old_str.lines().collect();
     let file_lines: Vec<&str> = content.lines().collect();
@@ -1476,6 +1652,23 @@ pub(super) fn nearest_mismatch_hint(content: &str, old_str: &str) -> String {
                 file_line.trim()
             ));
         }
+    }
+    // 可直接复制块：只给带行号的预览时，模型仍会照记忆重写 old_str 并连续失败
+    // （2026-10-29 会话：同一段 3 行 old_str 连错 3 次）。给一段无行号的纯文本，
+    // 让模型能逐字复制，避免再次引入字符级偏差。
+    const COPY_BLOCK_MAX_LINES: usize = 60;
+    if best_score > 0 && n <= COPY_BLOCK_MAX_LINES {
+        out.push_str("【可直接使用的 old_str】逐字复制下面代码块（不要凭记忆重写）：\n~~~\n");
+        for line in file_lines.iter().take(best_i + n).skip(best_i) {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str("~~~\n");
+    } else if n > COPY_BLOCK_MAX_LINES {
+        out.push_str(&format!(
+            "【建议】old_str 过长（{} 行），请缩小到 1–3 行唯一锚点后重试，减少抄写偏差。\n",
+            n
+        ));
     }
     out
 }
