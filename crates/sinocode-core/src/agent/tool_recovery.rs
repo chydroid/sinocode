@@ -1395,6 +1395,27 @@ impl AgentLoop {
             return StepClassification::TextToolCall;
         }
 
+        // 7.5 v1.0.525 安全网：正文最后一句是「我这就去做」这类未完成的行动意图，
+        //    但本轮没有任何工具调用 —— 模型把动作写进了正文却没发调用。若按
+        //    Final 收尾，任务会在半途静默结束（用户只看到一大段推演、既没完成
+        //    也没总结）。2026-10-29 21:11 事故：16k 字英文推演以
+        //    "Let me check `run_command_shell` first." 结尾，会话直接 Completed。
+        if Self::content_ends_with_pending_action(content) {
+            warn!(
+                "正文以未完成的行动意图结尾却无工具调用，判为需续写而非最终回复；\
+                 content 尾部 80 字符：{:?}",
+                content_trimmed
+                    .chars()
+                    .rev()
+                    .take(80)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect::<String>()
+            );
+            return StepClassification::ThinkOnly;
+        }
+
         // 8. 正常完成
         StepClassification::Final
     }

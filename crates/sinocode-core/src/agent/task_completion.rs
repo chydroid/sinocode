@@ -760,6 +760,121 @@ impl AgentLoop {
         starts_with_intent
     }
 
+    /// 检查内容末尾是否停在「我这就去做」这类**未完成的行动意图**上。
+    ///
+    /// 与 `starts_with_task_intent`（看开头）互补：模型有时把整段推演写进正文，
+    /// 最后一句是「Let me check `run_command_shell` first.」/「让我先确认一下。」
+    /// 却没有任何工具调用。此时若按 Final 收尾，任务会在半途静默结束，
+    /// 用户只看到一大段思考、既没有完成也没有总结。
+    ///
+    /// 2026-10-29 21:11 事故：会话以 16k 字英文推演 + 该结尾句直接 Completed。
+    ///
+    /// 只认最后一句（≤300 字符）且必须是第一人称即将动手的表达；总结性收尾
+    /// （「让我总结…」「Let me know if…」）与给用户的建议（「接下来你可以…」）
+    /// 一律不命中，避免误伤正常最终回复。
+    ///
+    /// 公开给 CLI 无头模式复用（`headless::run_turn` 有独立的完成判定）。
+    pub fn content_ends_with_pending_action(content: &str) -> bool {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+
+        // 剥掉句末标点，再截取最后一个句界之后的内容作为「最后一句」
+        let without_trailing = trimmed.trim_end_matches(|c: char| {
+            matches!(
+                c,
+                '.' | '。'
+                    | '!'
+                    | '！'
+                    | '?'
+                    | '？'
+                    | ';'
+                    | '；'
+                    | '"'
+                    | '\''
+                    | '”'
+                    | '’'
+                    | ')'
+                    | '）'
+                    | '`'
+                    | '*'
+                    | ' '
+            )
+        });
+        let mut cut = 0usize;
+        for (idx, c) in without_trailing.char_indices() {
+            if matches!(c, '.' | '。' | '!' | '！' | '?' | '？' | ';' | '；' | '\n') {
+                cut = idx + c.len_utf8();
+            }
+        }
+        let tail = without_trailing[cut..].trim();
+        if tail.is_empty() || tail.chars().count() > 300 {
+            return false;
+        }
+        let tail_lower = tail.to_lowercase();
+
+        // 总结 / 征询式收尾不是「未完成的行动」
+        let summary_or_ask_starts = [
+            "let me know",
+            "let me summarize",
+            "let me recap",
+            "让我总结",
+            "让我回顾",
+            "我来总结",
+            "我来回顾",
+            "总结",
+            "以上就是",
+            "接下来你可以",
+            "接下来你",
+            "下一步你可以",
+            "如果需要",
+            "需要我",
+        ];
+        if summary_or_ask_starts
+            .iter()
+            .any(|s| tail_lower.starts_with(s))
+        {
+            return false;
+        }
+
+        [
+            // 英文：第一人称即将动手
+            "let me ",
+            "let's ",
+            "i'll ",
+            "i will ",
+            "i'm going to",
+            "i am going to",
+            "i'm about to",
+            "i am about to",
+            "i need to",
+            "i still need",
+            "now let me",
+            "now i'll",
+            "next, let me",
+            "next let me",
+            "next, i'll",
+            "then let me",
+            "then i'll",
+            "first, let me",
+            // 中文：第一人称即将动手
+            "让我",
+            "我来",
+            "我先",
+            "我这就",
+            "我马上",
+            "我准备",
+            "我需要先",
+            "接下来我",
+            "现在我",
+            "下一步我",
+            "下面我",
+        ]
+        .iter()
+        .any(|s| tail_lower.starts_with(s))
+    }
+
     /// 检查内容开头是否是任务意图短语（如"让我检查…"、"I need to…"）
     ///
     /// 与 `looks_like_task_intent` 的区别：后者附带 500 字符长度限制（长内容通常是

@@ -6,6 +6,7 @@
 // =============================================================================
 
 use futures::StreamExt;
+use sinocode_core::agent::AgentLoop;
 use sinocode_core::config::SinoCodeConfig;
 use sinocode_core::convert::tool_to_definition;
 use sinocode_models::effort::EffortLevel as AgentEffortLevel;
@@ -286,6 +287,9 @@ pub async fn run_turn(
     let mut final_output = String::new();
     let mut success = true;
     let mut aborted = false;
+    // 连续「只描述下一步、不调工具」的续写提示次数上限
+    const PENDING_ACTION_LIMIT: u32 = 3;
+    let mut pending_action_nudges: u32 = 0;
 
     state.messages.push(ChatMessage::user(prompt));
 
@@ -373,8 +377,25 @@ pub async fn run_turn(
             ];
             let has_intent = intent_signals.iter().any(|s| content_lower.starts_with(s));
 
-            // 如果内容太短或以意图短语开头，注入续写提示
-            if is_too_short || (has_intent && iterations > 1) {
+            // 与主循环同一判定：正文停在「我这就去做」这类未完成意图上却无工具调用。
+            // 旧实现只看开头短语，模型的超长推演（例如 16k 字英文、最后一句
+            // "Let me check … first."）会被当成最终回复，任务半途而废。
+            let pending_action = AgentLoop::content_ends_with_pending_action(&content);
+
+            if pending_action && pending_action_nudges >= PENDING_ACTION_LIMIT {
+                // 连续多轮只说不做：如实失败，不把半截推演当产出
+                final_output = format!(
+                    "模型连续 {PENDING_ACTION_LIMIT} 次只在正文中描述下一步、未调用任何工具，任务未完成。"
+                );
+                success = false;
+                break;
+            }
+
+            // 如果内容太短、以意图短语开头或停在未完成意图上，注入续写提示
+            if is_too_short || (has_intent && iterations > 1) || pending_action {
+                if pending_action {
+                    pending_action_nudges += 1;
+                }
                 state.messages.push(ChatMessage::user(
                     "你的回复太短或只是在描述计划。请使用工具继续执行任务，完成后再输出总结。",
                 ));

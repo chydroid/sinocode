@@ -1088,6 +1088,76 @@ fn test_classify_finish_reason_none_with_trailing_colon_is_not_final() {
     );
 }
 
+/// 回归（2026-10-29 21:11 事故）：正文以「我这就去做」结尾却无工具调用
+///
+/// 会话把 16k 字英文推演写进正文，最后一句是
+/// `Let me check \`run_command_shell\` first.`，本轮无工具调用、句号收尾，
+/// 旧逻辑落到 Final → 会话 Completed：任务半途而废，用户既没看到完成也没看到总结。
+#[test]
+fn test_content_ends_with_pending_action() {
+    // 事故原句（尾部）
+    assert!(AgentLoop::content_ends_with_pending_action(
+        "The user's complaint is about CLI execution. Let me check `run_command_shell` first."
+    ));
+    assert!(AgentLoop::content_ends_with_pending_action(
+        "先看现场：工具结果里没有 diff。让我先确认 run_command_shell 的实现。"
+    ));
+    assert!(AgentLoop::content_ends_with_pending_action(
+        "I've narrowed it down.\nI'll verify the fix now"
+    ));
+
+    // 总结性 / 征询式收尾不得命中
+    assert!(!AgentLoop::content_ends_with_pending_action(
+        "修复已完成。Let me know if you need anything else."
+    ));
+    assert!(!AgentLoop::content_ends_with_pending_action(
+        "全部改完了，让我总结一下本次修改。"
+    ));
+    assert!(!AgentLoop::content_ends_with_pending_action(
+        "改动已提交。接下来你可以运行 cargo test 验证。"
+    ));
+    assert!(!AgentLoop::content_ends_with_pending_action(
+        "任务完成，测试全绿。"
+    ));
+    assert!(!AgentLoop::content_ends_with_pending_action(""));
+}
+
+/// 端到端分类：事故正文必须判为需续写（无论 finish_reason 是否缺失）
+#[test]
+fn test_classify_pending_action_tail_is_not_final() {
+    let provider = MockProvider::new_with_text_response("test");
+    let agent = create_test_agent(provider);
+
+    let deliberation = "\
+Now let's check the streaming path. Option A: set [Console]::OutputEncoding in the shell prefix. \
+Option B: set i18n.logOutputEncoding. Option C: reverse-convert in decode_output. \
+The user's complaint is about CLI execution. Let me check `run_command_shell` first.";
+
+    assert_eq!(
+        agent.classify_assistant_step(&[], deliberation, &None),
+        StepClassification::ThinkOnly,
+        "以未完成行动意图结尾的推演不得当最终回复收尾"
+    );
+    assert_eq!(
+        agent.classify_assistant_step(&[], deliberation, &Some("stop".to_string())),
+        StepClassification::ThinkOnly,
+        "provider 报 stop 只代表生成结束，不代表任务完成"
+    );
+    // 带工具调用的同一段正文仍按 Continue 执行工具
+    let call = ToolCall {
+        id: "call-1".to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: "run_command".to_string(),
+            arguments: "{}".to_string(),
+        },
+    };
+    assert_eq!(
+        agent.classify_assistant_step(&[call], deliberation, &Some("stop".to_string())),
+        StepClassification::Continue
+    );
+}
+
 /// 端到端回归：v1.0.473 `collect_stream` 的截断哨兵（修复项 1）
 ///
 /// 构造一个"网络正常、从不发 finish_reason、正文写到冒号就结束"的流
