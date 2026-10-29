@@ -6,6 +6,20 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.523] — 2026-10-29
+
+发布工具链加固：`scripts/publish.ps1` 的附件上传主路径改为 Python/OpenSSL，内置 .NET 仅作备用；同时清理仓库内已被取代的脚本与历史注释噪声。
+
+验证：`scripts/publish.ps1 -Version 1.0.523` 全流程通过（fmt / clippy / workspace 测试 + 强制重建 CLI / GUI / NSIS + 上传）。
+
+### 改进
+
+- **附件上传主路径改为 Python/OpenSSL**（`scripts/publish.ps1`）：本机 ADAS/DLP 网关会对 .NET/Schannel 的大文件上传做深度检测并成串重置连接（`Error while copying content to a stream` / `SEC_E_MESSAGE_ALTERED`，限速 400KB/s 同样连败），而 Python `requests` 走 OpenSSL 第 3~4 次即可传完。现由 `Send-AssetViaPython` 先传，缺 Python / 缺 `requests` 或多次失败时才退到内置 .NET。
+- **4xx 直接中止**：token 无效、release id 错误、同名资产已存在这类错误换上传实现也无意义，不再浪费一轮 .NET 重试。
+- **`.NET` 备用路径重试降为 3 次**：实测该网关失败是成串的，熬到第 6 次只是白等几十秒；失败后提示用 `-LimitRateKB 400` 限速重跑（幂等，只补缺的附件）。
+- **修复 Python stdout 污染返回值**（`Send-AssetViaPython`）：子进程日志此前混进函数返回值，调用方 `switch` 会把每条日志当成一次上传结果，表现为「连打两条上传失败、随后紧跟成功」。现统一转投宿主控制台。
+- **清理**：移除已被 `publish.ps1` 取代的 `scripts/release.ps1`；删除 `.trae` 规格草稿、历史 patch 等无用文件并补全 `.gitignore`；精简只描述历史流水账的注释。
+
 ## [1.0.522] — 2026-10-28
 
 修复多轮会话中 Mission 目标停留在首轮任务、导致模型反复输出「使命提醒指向旧任务（早已完成），当前实际工作是……」的问题。

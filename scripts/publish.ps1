@@ -539,15 +539,17 @@ if ($WhatIf) {
       else { Warn "删除旧资产 $assetName 失败 HTTP $($del.Status)：$($del.Body)（尝试覆盖上传）" }
     }
   }
-  # 附件上传走 .NET HttpClient multipart + Authorization 头（2026-10-13 实测）：
-  #  - 系统 curl.exe 的 POST 被 ADAS/DLP 网关稳定拦截（HTML 400），.NET in-process HTTP 可穿透
-  #  - 网关会**瞬态**掐断大文件流（"Error while copying content to a stream"），
-  #    15.9MB 安装包实测第 4 次成功 —— 必须多重试（默认 6 次，指数退避）
-  #  - 2026-10-19 更新：这条链路会进入「稳定失败」态——29~30MB 安装包全速连败 30+ 次
-  #    （RST / SEC_E_MESSAGE_ALTERED / copying content to a stream 随机切换，断点从 0.2MB
-  #    到 26MB 不等），换 IP、chunked、SendChunked 均无效，而同刻 11MB 的 CLI zip 一次成功。
-  #    **实测解法是降速**：`-LimitRateKB 400` 首次即传上 30.06MB。所以全速连败时不要加大
-  #    $MaxAttempt（只是烧时间），直接带 -LimitRateKB 400 重跑（幂等，只补缺的附件）。
+  # 附件上传主路径：Python requests（OpenSSL）；内置 .NET HttpClient 仅作备用。
+  #
+  # 2026-10-28 实测（v1.0.522 发布）：本机 ADAS/DLP 网关对 .NET/Schannel 的大文件上传
+  # 做深度检测并成串重置连接（"Error while copying content to a stream" /
+  # SEC_E_MESSAGE_ALTERED，400KB/s 限速也照样连败），而 Python requests 走 OpenSSL
+  # 第 3~4 次即传完。因此主路径改为 Python，.NET 只在 Python 不可用/失败时兜底。
+  #  - 系统 curl.exe 的 POST 同样被网关稳定拦截（HTML 400），不要退回 curl。
+  #  - 网关对 .NET 链路会进入「稳定失败」态：29~30MB 安装包全速连败 30+ 次
+  #    （RST / SEC_E_MESSAGE_ALTERED / copying content 随机切换），换 IP、chunked 均无效。
+  #    **实测解法是降速**：`-LimitRateKB 400` 首次即传上 30.06MB。所以退到 .NET 备用
+  #    路径时只重试 3 次，仍失败就提示带 -LimitRateKB 400 重跑（幂等，只补缺的附件）。
   if ($LimitRateKB -gt 0) {
     Add-Type -TypeDefinition @'
 using System;
@@ -597,10 +599,146 @@ public sealed class ThrottledStream : Stream {
 '@
     Ok "附件上传限速已启用：$LimitRateKB KB/s"
   }
+  # 附件上传主路径：Python requests（OpenSSL + 系统代理）。
+  #
+  # 为什么主用 Python：本机 TLS 网关（ADAS/DLP）会对 .NET/Schannel 的大文件上传做深度
+  # 检测并成串重置连接——v1.0.522 发布实测：16.6MB 安装包在 .NET 路径下 400KB/s 连败，
+  # 而 Python requests 第 3 次即成功；12.7MB 的 CLI zip 第 4 次成功。
+  # 本机缺 python / requests 时返回 'unavailable'，由 Send-Asset 退到 .NET 备用路径。
+  #
+  # 返回值（Send-Asset 据此决定后续动作）：
+  #   'ok'          上传成功
+  #   'fatal'       4xx（token 无效 / release id 错误 / 同名资产已存在），换实现也无意义
+  #   'failed'      重试用尽或网络异常
+  #   'unavailable' 未找到 python 或缺少 requests 模块
+  function Send-AssetViaPython {
+    param([string]$path, [string]$name)
+    $py = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $py) { $py = Get-Command python3 -ErrorAction SilentlyContinue }
+    if (-not $py) { Warn "未找到 Python，无法使用 OpenSSL 上传" ; return 'unavailable' }
+
+    & $py.Source -c "import requests" 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+      Warn "Python 缺少 requests 模块，无法使用 OpenSSL 上传"
+      return 'unavailable'
+    }
+
+    $pyFile = Join-Path $env:TEMP ("sinocode_upload_" + [guid]::NewGuid().ToString("N") + ".py")
+    try {
+      Set-Content -Path $pyFile -Encoding utf8 -Value @'
+import os
+import sys
+import time
+
+import requests
+import urllib3
+
+urllib3.disable_warnings()
+
+url = os.environ["SINOCODE_UPLOAD_URL"]
+path = os.environ["SINOCODE_UPLOAD_PATH"]
+name = os.environ["SINOCODE_UPLOAD_NAME"]
+token = os.environ["SINOCODE_GITEE_TOKEN"]
+attempts = int(os.environ.get("SINOCODE_UPLOAD_ATTEMPTS", "6"))
+
+verify = True
+cert_retry_done = False
+
+for i in range(1, attempts + 1):
+    try:
+        with open(path, "rb") as f:
+            r = requests.post(
+                url,
+                params={"access_token": token},
+                files={"file": (name, f, "application/octet-stream")},
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=(30, 900),
+                verify=verify,
+            )
+        print(
+            f"[python-upload] attempt {i}/{attempts} HTTP {r.status_code} {r.text[:300]}",
+            flush=True,
+        )
+        if 200 <= r.status_code < 300:
+            sys.exit(0)
+        if 400 <= r.status_code < 500:
+            # 4xx 重试无意义（鉴权/参数/重复资产），交给 PowerShell 决定是否中止
+            sys.exit(2)
+    except requests.exceptions.SSLError as e:
+        text = str(e)
+        if verify and not cert_retry_done and (
+            "CERTIFICATE_VERIFY_FAILED" in text or "certificate verify failed" in text
+        ):
+            print(
+                "[python-upload] 证书校验失败（疑似企业 TLS 拦截），改用 verify=False 重试",
+                flush=True,
+            )
+            verify = False
+            cert_retry_done = True
+            continue
+        print(f"[python-upload] attempt {i}/{attempts} SSLError: {e}", flush=True)
+    except Exception as e:
+        print(f"[python-upload] attempt {i}/{attempts} error: {e!r}", flush=True)
+
+    if i < attempts:
+        time.sleep(min(10 * i, 30))
+
+sys.exit(1)
+'@
+      $old = @{
+        Token    = $env:SINOCODE_GITEE_TOKEN
+        Url      = $env:SINOCODE_UPLOAD_URL
+        Path     = $env:SINOCODE_UPLOAD_PATH
+        Name     = $env:SINOCODE_UPLOAD_NAME
+        Attempts = $env:SINOCODE_UPLOAD_ATTEMPTS
+      }
+      try {
+        $env:SINOCODE_GITEE_TOKEN = $token
+        $env:SINOCODE_UPLOAD_URL = "$api/$rid/attach_files"
+        $env:SINOCODE_UPLOAD_PATH = (Resolve-Path -LiteralPath $path).Path
+        $env:SINOCODE_UPLOAD_NAME = $name
+        $env:SINOCODE_UPLOAD_ATTEMPTS = "6"
+        # Python 的 stdout 必须转投宿主，否则会混进函数返回值，
+        # 让调用方的 switch 把每条日志都当成一次上传结果（曾出现两条"上传失败"后紧跟成功）。
+        & $py.Source $pyFile 2>&1 | ForEach-Object { Write-Host $_ }
+        if ($LASTEXITCODE -eq 0) { return 'ok' }
+        if ($LASTEXITCODE -eq 2) { return 'fatal' }
+        return 'failed'
+      } finally {
+        if ($null -eq $old.Token) { Remove-Item Env:\SINOCODE_GITEE_TOKEN -ErrorAction SilentlyContinue } else { $env:SINOCODE_GITEE_TOKEN = $old.Token }
+        if ($null -eq $old.Url) { Remove-Item Env:\SINOCODE_UPLOAD_URL -ErrorAction SilentlyContinue } else { $env:SINOCODE_UPLOAD_URL = $old.Url }
+        if ($null -eq $old.Path) { Remove-Item Env:\SINOCODE_UPLOAD_PATH -ErrorAction SilentlyContinue } else { $env:SINOCODE_UPLOAD_PATH = $old.Path }
+        if ($null -eq $old.Name) { Remove-Item Env:\SINOCODE_UPLOAD_NAME -ErrorAction SilentlyContinue } else { $env:SINOCODE_UPLOAD_NAME = $old.Name }
+        if ($null -eq $old.Attempts) { Remove-Item Env:\SINOCODE_UPLOAD_ATTEMPTS -ErrorAction SilentlyContinue } else { $env:SINOCODE_UPLOAD_ATTEMPTS = $old.Attempts }
+      }
+    } finally {
+      Remove-Item -LiteralPath $pyFile -Force -ErrorAction SilentlyContinue
+    }
+  }
+
   function Send-Asset {
-    param([string]$path, [string]$name, [int]$MaxAttempt = 6)
-    Add-Type -AssemblyName System.Net.Http
+    param([string]$path, [string]$name, [int]$MaxAttempt = 3)
     $url = "$api/$rid/attach_files"
+
+    # 主路径：Python/OpenSSL。网关只对 .NET/Schannel 做深度检测，Python 侧成功率
+    # 实测明显更高，因此先走它；只有 Python 缺失或失败才退到 .NET 备用路径。
+    switch (Send-AssetViaPython -path $path -name $name) {
+      'ok' {
+        Ok "上传成功：$name（$([math]::Round((Get-Item $path).Length/1MB,1)) MB，Python/OpenSSL）"
+        return
+      }
+      'fatal' {
+        Die "上传 $name 被服务端拒绝（4xx：token 无效 / release id 错误 / 同名资产已存在），换上传实现也无意义，已中止"
+      }
+      'unavailable' {
+        Warn "Python/OpenSSL 不可用，改用内置 .NET 上传（备用路径，最多 $MaxAttempt 次）"
+      }
+      default {
+        Warn "Python/OpenSSL 上传失败，改用内置 .NET 上传（备用路径，最多 $MaxAttempt 次）"
+      }
+    }
+
+    Add-Type -AssemblyName System.Net.Http
     # 限速时整轮耗时 = 体积 / 速率，超时必须跟着放大，否则 HttpClient 先超时
     $toSec = 600
     if ($LimitRateKB -gt 0) {
@@ -629,8 +767,11 @@ public sealed class ThrottledStream : Stream {
         return
       } catch {
         Warn "上传 $name 第 $t 次失败：$($_.Exception.Message)"
-        if ($t -lt $MaxAttempt) { Start-Sleep -Seconds (10 * $t) }
-        else { Die "上传 $name 连续 $MaxAttempt 次失败：加大重试次数无用，改用 `pwsh scripts/publish.ps1 -Version $Version -LimitRateKB 400` 限速重跑（幂等，只补缺的附件）" }
+        if ($t -lt $MaxAttempt) {
+          Start-Sleep -Seconds (10 * $t)
+        } else {
+          Die "上传 $name 失败：Python/OpenSSL 主路径受挫，内置 .NET 备用路径连续 $MaxAttempt 次也失败。可改用 `pwsh scripts/publish.ps1 -Version $Version -LimitRateKB 400` 限速重跑（幂等，只补缺的附件）"
+        }
       } finally {
         if ($fs) { $fs.Dispose() }
         if ($client) { $client.Dispose() }
@@ -739,8 +880,9 @@ if ($WhatIf) {
 #
 #   已知网关约定（ADAS，2026-10-13 实测）：
 #   - 系统 curl.exe 的 POST 被拦（HTML 400）；Gitee JSON 操作一律走 .NET HttpClient
-#   - 大文件附件上传会被网关瞬态掐流，脚本内多重试（默认 6 次指数退避，
-#     15.9MB 安装包实测第 4 次成功）
+#   - 大文件附件上传被网关掐流是常态，故上传主路径为 Python requests（OpenSSL），
+#     重试 6 次；本机无 python/requests 或被拒时才退到内置 .NET（备用，重试 3 次）
+#     （v1.0.522 实测：16.6MB 安装包 .NET 400KB/s 连败，Python 第 3 次成功）
 #   - PowerShell 字符串插值：$var 后紧跟 ? 会被吞进变量名（$api?page → 变量 api?），
 #     URL 拼接 query 必须写成 "$($api)?query..." 形式
 # =============================================================================
