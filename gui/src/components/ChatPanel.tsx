@@ -180,9 +180,6 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const [refKind, setRefKind] = useState<"type" | "file" | "symbol" | "skill" | null>(null);
   const projectFilesRef = useRef<RefCandidate[] | null>(null);
   const [selectedModel, setSelectedModel] = useState("");
-  // 选中模型所属提供商：同名模型可能存在于多个提供商，仅靠模型名无法唯一标识，
-  // 需要联合比较才能在分组下拉框中高亮唯一一项
-  const [selectedModelProvider, setSelectedModelProvider] = useState("");
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   // 提供商到模型列表的映射（用于分组显示）
   const [providerModelsMap, setProviderModelsMap] = useState<Map<string, string[]>>(new Map());
@@ -1261,33 +1258,45 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       }
       setProviderModelsMap(mapping);
 
+      // 选项值统一为 `provider/model`（区分不同提供商的同名模型，后端按前缀精确路由）；
+      // 该映射用于把持久化值解析回所属提供商
+      const qualifiedProvider = new Map<string, string>();
+      for (const [p, pModels] of mapping) {
+        for (const m of pModels) qualifiedProvider.set(`${p}/${m}`, p);
+      }
+
       // 仅当默认模型存在于可用列表中时才选中，否则清空
       let initialModel = "";
+      let initialProvider = "";
       if (cfg.default_model === AUTO_MODEL_SELECT) {
         // 用户选择了"让AI自行选择"，保留该值
         initialModel = AUTO_MODEL_SELECT;
-      } else if (cfg.default_model && models.includes(cfg.default_model)) {
+      } else if (cfg.default_model && qualifiedProvider.has(cfg.default_model)) {
+        // 新格式：值自带提供商前缀，直接采用
         initialModel = cfg.default_model;
-      } else if (models.length > 0) {
-        // 默认选择第一个可用模型
-        initialModel = models[0];
-      }
-      setSelectedModel(initialModel);
-      // 同名模型跨提供商时，优先使用随默认模型一并持久化的 default_provider 精确定位；
-      // 该提供商不含此模型（配置被外部改动等）时，回退到第一个包含该模型的提供商，
-      // 确保下拉框只高亮一项
-      let initialProvider = "";
-      if (initialModel && initialModel !== AUTO_MODEL_SELECT) {
+        initialProvider = qualifiedProvider.get(cfg.default_model) ?? "";
+      } else if (cfg.default_model && models.includes(cfg.default_model)) {
+        // 旧格式裸模型名：按持久化的 default_provider 优先定位归属，并升级为
+        // 带前缀的新格式，路由不再依赖提供商注册顺序
+        initialModel = cfg.default_model;
         const preferred = cfg.default_provider;
         if (preferred && (mapping.get(preferred)?.includes(initialModel) ?? false)) {
           initialProvider = preferred;
         } else {
-          for (const [provider, models] of mapping) {
-            if (models.includes(initialModel)) { initialProvider = provider; break; }
+          for (const [provider, pModels] of mapping) {
+            if (pModels.includes(initialModel)) { initialProvider = provider; break; }
           }
         }
+        if (initialProvider) initialModel = `${initialProvider}/${initialModel}`;
+      } else if (models.length > 0) {
+        // 未持久化默认模型：选第一个可用模型，归属到第一个包含它的提供商
+        const bare = models[0];
+        for (const [provider, pModels] of mapping) {
+          if (pModels.includes(bare)) { initialProvider = provider; break; }
+        }
+        initialModel = initialProvider ? `${initialProvider}/${bare}` : bare;
       }
-      setSelectedModelProvider(initialProvider);
+      setSelectedModel(initialModel);
       onModelChange?.(initialModel);
     };
     loadModels();
@@ -3231,33 +3240,36 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     };
   }, []);
 
-  // 模型下拉的单行选项：Magpie 二级分组下只显示模型名，title 保留完整 ID
+  // 模型下拉的单行选项：选项值统一为 `provider/model`（区分不同提供商的同名模型，
+  // 后端按前缀精确路由）；provider 为空（无分组信息的回退列表）时退回裸模型名。
+  // Magpie 二级分组下只显示上游短名，title 保留完整选项值
   const renderModelOption = (
     model: string,
     provider: string,
     displayName?: string,
   ) => {
-    const active = model === selectedModel && provider === selectedModelProvider;
+    const value = provider ? `${provider}/${model}` : model;
+    const active = value === selectedModel;
     return (
       <button
-        key={model}
+        key={value}
         type="button"
-        title={displayName && displayName !== model ? model : undefined}
+        title={displayName && displayName !== value ? value : undefined}
         onClick={() => {
-          setSelectedModel(model);
-          setSelectedModelProvider(provider);
+          setSelectedModel(value);
           setModelDropdownOpen(false);
-          onModelChange?.(model);
-          // 选中的模型持久化为默认大模型，并把所属提供商一并写入
-          // default_provider——同名模型跨提供商时可精确定位归属，
-          // 下次启动恢复默认模型不再退化为"第一个包含该模型的提供商"
-          invoke("set_config", { key: "default_model", value: model }).catch((e) => {
+          onModelChange?.(value);
+          // 选中的值持久化为默认大模型（带提供商前缀），并把所属提供商一并写入
+          // default_provider，供设置页卡片与下次启动恢复使用
+          invoke("set_config", { key: "default_model", value }).catch((e) => {
             console.error("持久化默认模型失败:", e);
             toast("error", `设置默认模型失败：${String(e)}`, 4000);
           });
-          invoke("set_config", { key: "default_provider", value: provider }).catch((e) => {
-            console.error("持久化默认提供商失败:", e);
-          });
+          if (provider) {
+            invoke("set_config", { key: "default_provider", value: provider }).catch((e) => {
+              console.error("持久化默认提供商失败:", e);
+            });
+          }
         }}
         className={`flex items-center gap-2 w-full px-3 py-1.5 text-left text-xs hover:bg-surface-hover transition-colors ${
           active
@@ -3266,7 +3278,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         }`}
       >
         {active && <FiCheck className="w-3 h-3 flex-shrink-0" />}
-        <span className="truncate">{displayName ?? model}</span>
+        <span className="truncate">{displayName ?? value}</span>
       </button>
     );
   };
@@ -4229,7 +4241,6 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                         type="button"
                         onClick={() => {
                           setSelectedModel(AUTO_MODEL_SELECT);
-                          setSelectedModelProvider("");
                           setModelDropdownOpen(false);
                           onModelChange?.(AUTO_MODEL_SELECT);
                           invoke("set_config", { key: "default_model", value: AUTO_MODEL_SELECT }).catch((e) => {
@@ -4262,7 +4273,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                               {group.provider}
                             </span>
                           </div>
-                          {/* 分组内的模型选项；Magpie 再按上游提供商做二级分组 */}
+                          {/* 分组内的模型选项；Magpie 再按上游提供商做二级分组。
+                              无分组信息时的回退列表（"全部模型"）没有提供商归属，
+                              选项值退回裸模型名 */}
                           {group.subgroups
                             ? group.subgroups.map((subgroup) => (
                                 <div key={subgroup.label}>
@@ -4281,7 +4294,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                                 </div>
                               ))
                             : group.models.map((model) =>
-                                renderModelOption(model, group.provider),
+                                renderModelOption(
+                                  model,
+                                  group.provider === "全部模型" ? "" : group.provider,
+                                ),
                               )}
                         </div>
                       ))}

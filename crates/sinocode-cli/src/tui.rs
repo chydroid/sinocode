@@ -15,7 +15,8 @@
 
 use crossterm::{
     event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyModifiers,
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -757,6 +758,13 @@ impl App {
 
     /// 处理键盘事件
     fn handle_key_event(&mut self, key: KeyEvent, tx: &mpsc::UnboundedSender<AppEvent>) -> bool {
+        // Windows 终端（Windows Terminal/conpty）对每个键都会上报 Press 与 Release
+        // 两种事件（crossterm 0.24+；macOS/Linux 只报 Press），不过滤时 Release 会被
+        // 再处理一遍：字符插入两次（"你好"→"你你好好"）、发送/审批等动作触发两遍。
+        // 只处理 Press 与按住不放的 Repeat，忽略 Release。
+        if key.kind == KeyEventKind::Release {
+            return true;
+        }
         // 审批优先于一切输入模式：此时后台循环正挂起等待，
         // 任何按键都不应被当成编辑操作或退出指令。
         if self.pending_approval.is_some() {

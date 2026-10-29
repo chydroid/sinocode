@@ -6,6 +6,27 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.526] — 2026-10-30
+
+本轮三件事：模型选中值升级为带提供商前缀的 `provider/model` 格式，不同提供商提供同名模型时不再被按注册顺序静默调包；TUI 在 Windows 终端下的「每个键被处理两遍」修掉；发布脚本的 Gitee 附件上传路径修掉两处自我伤害（第 1 试必然因证书校验作废、请求体写超时被 30 秒判死），并堵住 PAT 落进日志的泄露路径。
+
+验证：`cargo test --workspace --lib --bins` 全绿；GUI `npm test` 420 项通过 / 1 跳过 + `npx tsc --noEmit` 通过；`cargo clippy --workspace --all-targets` 无 error；改动文件 `rustfmt --edition 2021 --check` 逐个通过；`scripts/check-file-sizes.ps1` 通过（505 个文件，11 个预警）。上传改动另用本地 mock 服务器对抽出后的内嵌实现跑过 5 项验收：multipart 字节与 `Content-Length` 逐字节一致且非 chunked、201 → 退出码 0、4xx → 退出码 2 且不重试、连不上 → 重试用尽退出码 1 且日志无凭据、3MB@400KB/s 实测 7.9 秒（节流生效）。证书链路在真机网关上复测：certifi 握手失败，改用 Windows 根存储导出的 bundle 后 0.2 秒通过。
+
+### 新功能
+
+- **模型选中值改为 `provider/model` 前缀格式**（`gui/src/utils/modelGroups.ts`、`gui/src/components/ChatPanel.tsx`、`gui/src/components/Settings.tsx`、`crates/sinocode-models/src/router.rs`）：此前下拉框只保存裸模型名，而 `glm-4.7` 这类同名模型同时存在于智谱、scnet 等多个提供商，归属只能按提供商注册顺序猜，选中的往往不是实际调用的那个。现在选项值统一带 `provider/` 前缀（跨提供商重名模型不再做全局去重，仅在组内去重），路由 `find_provider_for_model` 增加第三轮按**最长已注册提供商名**剥前缀精确路由（提供商名本身可含 `/`，不能按首个 `/` 切分；`magpie/anthropic/claude` 这类只剥第一段，上游前缀保留），请求发往 API 的模型名剥掉前缀；`is_model_known`、`supports_images` 同步认前缀，否则子代理模型校验与运行时故障恢复会把用户明确选择的模型静默换成默认模型。旧配置里的裸模型名在读取时按 `default_provider` 优先定位归属并升级成新格式，Tauri 侧健康检查改走与路由同一套解析（新增 `resolve_provider_for_model`），不再各自维护一份匹配逻辑。
+
+### 修复
+
+- **发布脚本的 Gitee 附件上传第 1 试必然作废**（`scripts/publish.ps1` 的 `Send-AssetViaPython`）：requests 默认只信 certifi 的公共根集合，不含本机 TLS 网关重签证书用的企业 CA，所以每一次上传的 attempt 1 都在 0.1 秒报 `CERTIFICATE_VERIFY_FAILED`，日志里固定的「证书失败 → 代理拒连 → 第 3 次才成」三段就是这个。新增 `Get-RootCaBundle`，把 Windows 根证书存储（按指纹去重）导出成 PEM 交给 OpenSSL，7 天内复用缓存；bundle 缺失时退回 certifi 并在日志里显式警告，仍然校验失败才降 `verify=False`。
+- **请求体写超时被硬编码成 30 秒**（同上）：`timeout=(30, 900)` 里的 30 秒实际是**整个请求体的写超时**——urllib3 在发送 body 前把 socket 超时设成 connect 分量，于是网关深检期间任何一次停滞超过 30 秒就整试判死（25MB 实测四条不同节奏的尝试全部卡在 30.1~30.7 秒）。现按体积与限速计算写超时（限速时 = 体积/速率 + 120 秒余量，全速 300 秒）。顺带修好 `-LimitRateKB`：它此前只作用于 .NET 备用路径，而 Python 才是主路径，等于这个开关在默认路径上根本不起作用；现在用只读节流包装让它在两条路径都生效，且仍保留 `Content-Length`（退化成 chunked 网关处理得更差）。剩余的重试失败是网关侧随机的 10054 隧道重置（同进程连发三次大 body 实测约 1/3 中招，与节奏和间隔无关），不是代码问题，据此把重试次数从 6 收敛到 4、退避从 10/20/30 秒缩到 5/10/15 秒。
+- **TUI 在 Windows 终端下每个键被处理两遍**（`crates/sinocode-cli/src/tui.rs`）：Windows Terminal / conpty 对每次按键同时上报 `Press` 与 `Release` 两种事件（crossterm 0.24+，macOS/Linux 只报 `Press`），原实现不过滤，`Release` 被再处理一遍——字符插入两次（「你好」打成「你你好好」）、发送与审批等动作触发两遍。现只处理 `Press` 与按住不放的 `Repeat`，忽略 `Release`，并补一条覆盖三种按键事件类型的回归测试。
+- **Gitee PAT 明文落进控制台与发布日志**（同上）：上传把凭据拼在 `?access_token=` 查询参数上，而 requests 的异常文本会连 URL 一起打印，1.0.525 发布日志里 attempt 2/3/4 的报错原文都带着完整 PAT。改为统一走 `Authorization: token` 请求头，并在打印前正则抹掉 `access_token=` / `token=` / `pat=` 兜底。子进程 stdout 是管道、Windows 用 cp936 编码，异常文本里的不可映射字节还会让 `print` 自己抛 `UnicodeEncodeError` 打断整轮上传，故 Python 侧日志改为纯 ASCII 并允许编码降级替换。
+
+### 其他
+
+- **CLI REPL 每轮输入前打印青色分隔线**（`crates/sinocode-cli/src/interactive.rs`）：提示符 `sinocode>` / `sinocode..` 一并着色为青色，非 TTY 时退回纯文本，避免管道与重定向里混入转义序列；本轮输出结束后不再重复打印分隔线，下一轮循环开头补新的。
+
 ## [1.0.525] — 2026-10-29
 
 本轮收口三条会话记录里的线上问题：CLI 沙箱根不再被 GUI 的「上次打开的项目」状态劫持；`run_command` 不再把含 `source` / `exec` 字样的普通命令当危险命令硬拦；模型把「下一步动作」写进正文却不调用工具时不再半途静默结束，并新增 Goal Gate 收尾仲裁（`[agent] goal_judge_before_stop`）。

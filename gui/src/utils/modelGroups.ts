@@ -42,6 +42,8 @@ export interface SelectModelGroup {
   key: string;
   /** optgroup 显示名 */
   label: string;
+  /** 该分组的提供商名：下拉选项值写成 `provider/model` 以区分不同提供商的同名模型 */
+  provider: string;
   models: string[];
 }
 
@@ -49,13 +51,13 @@ export interface SelectModelGroup {
  * 按提供商分组，保持配置里的 provider 顺序与模型顺序。
  *
  * - `available_models` 为空时回退到 `model`（与设置页原有行为一致）；
- * - 跨 provider 重名的模型只保留在首个出现的分组（下拉值只存模型名，重复项无意义）；
- * - 内部自动选择标记不进入分组。
+ * - 跨 provider 重名的模型在各分组中都保留——不同提供商提供同名模型很常见，
+ *   下拉选项值带 `provider/` 前缀消歧，不能按模型名跨组去重；
+ * - 同一分组内去重（重复选项无意义），内部自动选择标记不进入分组。
  */
 export function groupModelsByProvider(
   providers: readonly ConfiguredProviderLike[],
 ): ProviderModelGroup[] {
-  const seen = new Set<string>();
   const groups: ProviderModelGroup[] = [];
 
   for (const provider of providers) {
@@ -63,6 +65,7 @@ export function groupModelsByProvider(
     const source = available.length > 0
       ? available
       : (provider.model ? [provider.model] : []);
+    const seen = new Set<string>();
     const models: string[] = [];
     for (const model of source) {
       if (model === AUTO_MODEL_SELECT || seen.has(model)) continue;
@@ -86,15 +89,16 @@ export function buildSelectModelGroups(
 ): SelectModelGroup[] {
   return groupModelsByProvider(providers).flatMap((group) => {
     if (group.provider !== MAGPIE_PROVIDER_NAME) {
-      return [{ key: group.provider, label: group.provider, models: group.models }];
+      return [{ key: group.provider, label: group.provider, provider: group.provider, models: group.models }];
     }
     const subgroups = splitMagpieSubgroups(group.models);
     if (subgroups.length === 0) {
-      return [{ key: group.provider, label: group.provider, models: group.models }];
+      return [{ key: group.provider, label: group.provider, provider: group.provider, models: group.models }];
     }
     return subgroups.map((subgroup) => ({
       key: `${group.provider}:${subgroup.label}`,
       label: `${group.provider} › ${subgroup.label}`,
+      provider: group.provider,
       models: subgroup.models,
     }));
   });

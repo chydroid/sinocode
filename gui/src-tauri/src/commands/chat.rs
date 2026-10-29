@@ -1730,31 +1730,20 @@ pub(crate) async fn health_check(
         });
     }
 
-    // 根据模型名查找正确的提供商（类似 send_message 的查找逻辑）
+    // 根据模型名查找正确的提供商（与 send_message 的路由判定共用同一套解析，
+    // 含 `provider/model` 前缀形式——聊天框保存的选中值带提供商前缀）
     let provider = if let Some(model_name) = &model {
         let router = state.router.read().await;
-        let mut found_provider: Option<Arc<dyn ModelProvider>> = None;
-        for name in router.list_providers() {
-            if let Some(p) = router.get_provider(name) {
-                let cfg = p.config();
-                // 优先按 available_models 匹配；若不匹配，再按 provider 的默认 model 字段匹配
-                // （某些 provider 的 default_model 与 available_models 不一致，按此也能锁定归属）。
-                if cfg.available_models.iter().any(|m| m == model_name)
-                    || cfg.default_model == *model_name
-                {
-                    found_provider = Some(p.clone());
-                    tracing::info!("健康检查: 模型 '{}' 匹配到提供商 '{}'", model_name, name);
-                    break;
-                }
-            }
-        }
-        if found_provider.is_none() {
+        let found = router
+            .resolve_provider_for_model(model_name)
+            .and_then(|(name, _)| router.get_provider(&name).cloned());
+        if found.is_none() {
             tracing::warn!(
                 "健康检查: 模型 '{}' 未匹配到任何提供商，使用默认提供商",
                 model_name
             );
         }
-        found_provider.or_else(|| {
+        found.or_else(|| {
             router
                 .default_provider_name()
                 .and_then(|n| router.get_provider(n).cloned())

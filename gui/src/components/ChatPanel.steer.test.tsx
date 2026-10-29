@@ -170,9 +170,10 @@ describe("ChatPanel 指令排队：插话投递到运行中的会话", () => {
   ): Promise<AgentApi> {
     await sendOrQueue(container, "第一条指令");
     await waitFor(() => {
+      // 选中值升级为带提供商前缀的新格式（区分不同提供商的同名模型）
       expect(idleAgent.sendMessage).toHaveBeenCalledWith(
         "第一条指令",
-        "gpt-4o",
+        "openai/gpt-4o",
         []
       );
     });

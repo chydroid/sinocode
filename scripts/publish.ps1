@@ -426,7 +426,9 @@ if ($WhatIf) {
 # 网关实测约定（2026-10-13 复测，ADAS/1.0.214）：
 #   - 系统 curl.exe 的 POST/PATCH/DELETE 全部被网关拦（HTML 400，GET 可过）
 #   - .NET 客户端（HttpClient/Invoke-RestMethod）稳定穿透 —— JSON 操作一律走 .NET
-#   - 附件上传：HttpClient multipart + access_token query 参数（原方案保留）
+#   - 附件上传：Python/OpenSSL 主路径 + .NET HttpClient 备用，凭据一律走
+#     Authorization: token 请求头；不要放回 access_token 查询参数——requests 的异常
+#     文本会连 URL 一起打印，PAT 会原样落进控制台和发布日志。
 function Invoke-GiteeJson {
   param([string]$Method, [string]$Uri, $Payload, [int]$MaxAttempt = 5)
   $st = 0; $raw = ""; $data = $null
@@ -472,6 +474,44 @@ function Get-GiteeJson {
   if ($r.Success) { return $r.Data }
   Warn "GET 失败（HTTP $($r.Status)，尝试 $($r.Attempt) 次）：$($r.Body)"
   return $null
+}
+
+# 导出 Windows 根证书存储为 PEM，交给 Python 的 OpenSSL 做服务端证书校验。
+#
+# 为什么需要：本机 TLS 网关（ADAS/DLP）会用企业自签 CA 重签 gitee 的证书。
+# .NET/Schannel 信任 Windows 根存储所以没感觉，requests 默认只信 certifi 的公共根集合，
+# 于是每一次上传的第 1 试都必然停在 CERTIFICATE_VERIFY_FAILED（2026-10-30 实测：
+# 同一台机器上 certifi 握手失败、这份 bundle 握手 0.2s 通过）。
+function Get-RootCaBundle {
+  $p = Join-Path $env:TEMP "sinocode_root_ca.pem"
+  if ((Test-Path -LiteralPath $p) -and (Get-Item -LiteralPath $p).Length -gt 10000 -and
+      ((Get-Date) - (Get-Item -LiteralPath $p).LastWriteTime).TotalDays -lt 7) {
+    return $p
+  }
+  $certs = @(
+    Get-ChildItem Cert:\LocalMachine\Root -ErrorAction SilentlyContinue
+    Get-ChildItem Cert:\CurrentUser\Root -ErrorAction SilentlyContinue
+  ) | Group-Object -Property Thumbprint | ForEach-Object { $_.Group[0] }
+  if (-not $certs) {
+    Warn "读不到 Windows 根证书存储，Python 上传将退回 certifi（第 1 试会因企业 CA 不被信任而失败）"
+    return $null
+  }
+  $lines = foreach ($c in $certs) {
+    "-----BEGIN CERTIFICATE-----"
+    $b64 = [Convert]::ToBase64String($c.RawData)
+    for ($i = 0; $i -lt $b64.Length; $i += 64) {
+      $b64.Substring($i, [Math]::Min(64, $b64.Length - $i))
+    }
+    "-----END CERTIFICATE-----"
+  }
+  try {
+    [System.IO.File]::WriteAllText($p, (($lines -join "`r`n") + "`r`n"))
+  } catch {
+    Warn "写入根证书 bundle 失败：$($_.Exception.Message)"
+    return $null
+  }
+  Ok "已导出 Windows 根证书 bundle：$p（$($certs.Count) 张）"
+  return $p
 }
 
 # ── 7. Gitee Release：创建/更新 + 双附件幂等上传 ────────────────────────────
@@ -528,6 +568,9 @@ if ($WhatIf) {
   if (-not ($rel -and $rel.id)) { Die "无法取得 release id（多次返回空对象），无法上传附件" }
   $rid = [string]$rel.id
   Ok "使用 release id=$rid（tag=$($rel.tag_name)）"
+  # 先把 Windows 根存储导出成 PEM：Python/OpenSSL 只认 certifi 的公共根集合，
+  # 不含本机网关重签证书用的企业 CA，缺了它每一次上传的第 1 试都会白扔。
+  $caBundle = Get-RootCaBundle
 
   # 幂等上传：同名旧资产先删（.NET HttpClient DELETE），再传（HttpClient multipart）
   function Remove-Asset {
@@ -550,6 +593,16 @@ if ($WhatIf) {
   #    （RST / SEC_E_MESSAGE_ALTERED / copying content 随机切换），换 IP、chunked 均无效。
   #    **实测解法是降速**：`-LimitRateKB 400` 首次即传上 30.06MB。所以退到 .NET 备用
   #    路径时只重试 3 次，仍失败就提示带 -LimitRateKB 400 重跑（幂等，只补缺的附件）。
+  #
+  # 2026-10-30 复测（v1.0.524/525 发布日志逐条对照 + 本机探针）：Python 路径此前固定
+  # 三段「attempt1 证书失败 → attempt2 代理拒连 → attempt3 成功」，其中只有第 1 段是
+  # 我们自己的问题，两处已修：
+  #  - certifi 不含网关重签用的企业 CA ⇒ 第 1 试必然 CERTIFICATE_VERIFY_FAILED（0.1s）。
+  #    改用 Get-RootCaBundle 导出的 Windows 根存储 PEM 后，同一端点 3.2s 直接通过。
+  #  - timeout=(30, 900) 的 30 秒其实是**整个请求体的写超时**（urllib3 在发 body 前把
+  #    socket 超时设成 connect 分量），网关深检一停滞就在 30.1s 判死；现按体积/速率放大。
+  # 剩下的 10054 代理拒连是网关侧随机事件（同一进程连发 3 次大 body，实测约 1/3 中招），
+  # 与节奏、间隔无关，只能靠换连接重试消化——首传概率约 2/3，两次内基本必成。
   if ($LimitRateKB -gt 0) {
     Add-Type -TypeDefinition @'
 using System;
@@ -604,6 +657,7 @@ public sealed class ThrottledStream : Stream {
   # 为什么主用 Python：本机 TLS 网关（ADAS/DLP）会对 .NET/Schannel 的大文件上传做深度
   # 检测并成串重置连接——v1.0.522 发布实测：16.6MB 安装包在 .NET 路径下 400KB/s 连败，
   # 而 Python requests 第 3 次即成功；12.7MB 的 CLI zip 第 4 次成功。
+  # 那两次「第 3/4 次才成」里前面的尝试并没有真的在传数据，成因与修法见上一段注释。
   # 本机缺 python / requests 时返回 'unavailable'，由 Send-Asset 退到 .NET 备用路径。
   #
   # 返回值（Send-Asset 据此决定后续动作）：
@@ -627,6 +681,7 @@ public sealed class ThrottledStream : Stream {
     try {
       Set-Content -Path $pyFile -Encoding utf8 -Value @'
 import os
+import re
 import sys
 import time
 
@@ -635,53 +690,119 @@ import urllib3
 
 urllib3.disable_warnings()
 
+# stdout 在这里是管道，Windows 给管道用的是本地代码页（cp936）：异常文本里只要出现
+# 无法映射的字节，print 自己就抛 UnicodeEncodeError 把整轮上传打断。所以日志一律 ASCII，
+# 并让编码错误只做成替换，绝不让一行日志毁掉一次重试。
+try:
+    sys.stdout.reconfigure(errors="replace")
+except Exception:
+    pass
+
 url = os.environ["SINOCODE_UPLOAD_URL"]
 path = os.environ["SINOCODE_UPLOAD_PATH"]
 name = os.environ["SINOCODE_UPLOAD_NAME"]
 token = os.environ["SINOCODE_GITEE_TOKEN"]
-attempts = int(os.environ.get("SINOCODE_UPLOAD_ATTEMPTS", "6"))
+attempts = int(os.environ.get("SINOCODE_UPLOAD_ATTEMPTS", "4"))
+rate_kbps = float(os.environ.get("SINOCODE_UPLOAD_RATE_KB", "0") or 0)
+ca_bundle = (os.environ.get("SINOCODE_CA_BUNDLE") or "").strip()
 
-verify = True
-cert_retry_done = False
+
+def log(msg):
+    # 凭据只走请求头，但异常文本仍可能回显带凭据的 URL；落到控制台/日志前先抹掉。
+    text = re.sub(r"(?i)(access_token|access-token|token|pat)=([^&\s'\"\\)\]]+)", r"\1=***", str(msg))
+    print("[python-upload] " + text.replace(token, "***"), flush=True)
+
+
+class Paced:
+    """只读节流包装：让 -LimitRateKB 在 Python 主路径上也生效。
+
+    seek/tell 必须继续转发给底层文件，否则 requests 算不出 Content-Length，
+    会退化成 chunked 请求体——网关对 chunked 的处理更差。
+    """
+
+    def __init__(self, fh, bytes_per_sec):
+        self.fh = fh
+        self.bps = bytes_per_sec
+        self.sent = 0
+        self.clock = None
+
+    def read(self, size=-1):
+        buf = self.fh.read(size)
+        if buf:
+            if self.clock is None:
+                self.clock = time.monotonic()
+            self.sent += len(buf)
+            wait = self.sent / self.bps - (time.monotonic() - self.clock)
+            if wait > 0:
+                time.sleep(wait)
+        return buf
+
+    def seek(self, *args):
+        return self.fh.seek(*args)
+
+    def tell(self):
+        return self.fh.tell()
+
+    def __getattr__(self, item):
+        return getattr(self.fh, item)
+
+
+size = os.path.getsize(path)
+
+# urllib3 在发送请求体之前把 socket 超时设成 **connect** 分量，所以真正约束「一次阻塞
+# 写多久」的是它而不是 read：原来写死的 30 秒，让网关深检期间每一次停滞都在 30.1 秒整
+# 被判死（2026-10-30 实测，四条不同节奏的尝试全部卡在 30.1~30.7 秒）。
+# 限速时按体积/速率给出写完所需的时间，再留 120 秒余量。
+write_to = int(size / (rate_kbps * 1024) + 120) if rate_kbps > 0 else 300
+read_to = 900
+
+verify = ca_bundle if ca_bundle and os.path.exists(ca_bundle) else True
+if verify is True:
+    log("WARNING: no CA bundle, using certifi; attempt 1 will fail on the "
+        "intercepting gateway CA")
+else:
+    log(f"using CA bundle {os.path.basename(ca_bundle)} "
+        f"({os.path.getsize(ca_bundle)} bytes)")
+
+cert_fallback_done = False
 
 for i in range(1, attempts + 1):
+    t0 = time.time()
     try:
         with open(path, "rb") as f:
+            body = Paced(f, rate_kbps * 1024) if rate_kbps > 0 else f
             r = requests.post(
                 url,
-                params={"access_token": token},
-                files={"file": (name, f, "application/octet-stream")},
-                headers={"User-Agent": "Mozilla/5.0"},
-                timeout=(30, 900),
+                files={"file": (name, body, "application/octet-stream")},
+                headers={
+                    "Authorization": "token " + token,
+                    "User-Agent": "Mozilla/5.0",
+                },
+                timeout=(write_to, read_to),
                 verify=verify,
             )
-        print(
-            f"[python-upload] attempt {i}/{attempts} HTTP {r.status_code} {r.text[:300]}",
-            flush=True,
-        )
+        dt = time.time() - t0
+        log(f"attempt {i}/{attempts} HTTP {r.status_code} in {dt:.1f}s {r.text[:300]}")
         if 200 <= r.status_code < 300:
             sys.exit(0)
         if 400 <= r.status_code < 500:
-            # 4xx 重试无意义（鉴权/参数/重复资产），交给 PowerShell 决定是否中止
+            # 4xx 重试无意义（鉴权 / release id / 同名资产），交给 PowerShell 决定是否中止
             sys.exit(2)
     except requests.exceptions.SSLError as e:
         text = str(e)
-        if verify and not cert_retry_done and (
+        if not cert_fallback_done and (
             "CERTIFICATE_VERIFY_FAILED" in text or "certificate verify failed" in text
         ):
-            print(
-                "[python-upload] 证书校验失败（疑似企业 TLS 拦截），改用 verify=False 重试",
-                flush=True,
-            )
+            log("certificate still untrusted, retrying with verify=False")
             verify = False
-            cert_retry_done = True
+            cert_fallback_done = True
             continue
-        print(f"[python-upload] attempt {i}/{attempts} SSLError: {e}", flush=True)
+        log(f"attempt {i}/{attempts} SSLError: {text}")
     except Exception as e:
-        print(f"[python-upload] attempt {i}/{attempts} error: {e!r}", flush=True)
+        log(f"attempt {i}/{attempts} {type(e).__name__} after {time.time()-t0:.1f}s: {e!r}")
 
     if i < attempts:
-        time.sleep(min(10 * i, 30))
+        time.sleep(min(5 * i, 30))
 
 sys.exit(1)
 '@
@@ -691,13 +812,17 @@ sys.exit(1)
         Path     = $env:SINOCODE_UPLOAD_PATH
         Name     = $env:SINOCODE_UPLOAD_NAME
         Attempts = $env:SINOCODE_UPLOAD_ATTEMPTS
+        Rate     = $env:SINOCODE_UPLOAD_RATE_KB
+        Ca       = $env:SINOCODE_CA_BUNDLE
       }
       try {
         $env:SINOCODE_GITEE_TOKEN = $token
         $env:SINOCODE_UPLOAD_URL = "$api/$rid/attach_files"
         $env:SINOCODE_UPLOAD_PATH = (Resolve-Path -LiteralPath $path).Path
         $env:SINOCODE_UPLOAD_NAME = $name
-        $env:SINOCODE_UPLOAD_ATTEMPTS = "6"
+        $env:SINOCODE_UPLOAD_ATTEMPTS = "4"
+        $env:SINOCODE_UPLOAD_RATE_KB = [string]$LimitRateKB
+        $env:SINOCODE_CA_BUNDLE = [string]$caBundle
         # Python 的 stdout 必须转投宿主，否则会混进函数返回值，
         # 让调用方的 switch 把每条日志都当成一次上传结果（曾出现两条"上传失败"后紧跟成功）。
         & $py.Source $pyFile 2>&1 | ForEach-Object { Write-Host $_ }
@@ -710,6 +835,8 @@ sys.exit(1)
         if ($null -eq $old.Path) { Remove-Item Env:\SINOCODE_UPLOAD_PATH -ErrorAction SilentlyContinue } else { $env:SINOCODE_UPLOAD_PATH = $old.Path }
         if ($null -eq $old.Name) { Remove-Item Env:\SINOCODE_UPLOAD_NAME -ErrorAction SilentlyContinue } else { $env:SINOCODE_UPLOAD_NAME = $old.Name }
         if ($null -eq $old.Attempts) { Remove-Item Env:\SINOCODE_UPLOAD_ATTEMPTS -ErrorAction SilentlyContinue } else { $env:SINOCODE_UPLOAD_ATTEMPTS = $old.Attempts }
+        if ($null -eq $old.Rate) { Remove-Item Env:\SINOCODE_UPLOAD_RATE_KB -ErrorAction SilentlyContinue } else { $env:SINOCODE_UPLOAD_RATE_KB = $old.Rate }
+        if ($null -eq $old.Ca) { Remove-Item Env:\SINOCODE_CA_BUNDLE -ErrorAction SilentlyContinue } else { $env:SINOCODE_CA_BUNDLE = $old.Ca }
       }
     } finally {
       Remove-Item -LiteralPath $pyFile -Force -ErrorAction SilentlyContinue

@@ -22,7 +22,7 @@ describe("groupModelsByProvider", () => {
     ]);
   });
 
-  it("跨 provider 重名只保留首个分组，并过滤自动选择标记", () => {
+  it("跨 provider 重名各分组都保留，并过滤自动选择标记", () => {
     const groups = groupModelsByProvider([
       { name: "a", available_models: ["shared", AUTO_MODEL_SELECT, "x"] },
       { name: MAGPIE_PROVIDER_NAME, available_models: ["shared", "anthropic/claude"] },
@@ -30,7 +30,7 @@ describe("groupModelsByProvider", () => {
 
     expect(groups).toEqual([
       { provider: "a", models: ["shared", "x"] },
-      { provider: MAGPIE_PROVIDER_NAME, models: ["anthropic/claude"] },
+      { provider: MAGPIE_PROVIDER_NAME, models: ["shared", "anthropic/claude"] },
     ]);
   });
 });
@@ -41,7 +41,19 @@ describe("buildSelectModelGroups", () => {
       buildSelectModelGroups([
         { name: "alpha", available_models: ["a1", "a2"] },
       ]),
-    ).toEqual([{ key: "alpha", label: "alpha", models: ["a1", "a2"] }]);
+    ).toEqual([{ key: "alpha", label: "alpha", provider: "alpha", models: ["a1", "a2"] }]);
+  });
+
+  it("跨 provider 重名时各分组选项都在，provider 字段用于选项值加前缀", () => {
+    expect(
+      buildSelectModelGroups([
+        { name: "a", available_models: ["shared"] },
+        { name: "b", available_models: ["shared"] },
+      ]),
+    ).toEqual([
+      { key: "a", label: "a", provider: "a", models: ["shared"] },
+      { key: "b", label: "b", provider: "b", models: ["shared"] },
+    ]);
   });
 
   it("Magpie 的二级分组展开为「magpie › 上游提供商」标签", () => {
@@ -58,16 +70,19 @@ describe("buildSelectModelGroups", () => {
       {
         key: "magpie:anthropic",
         label: "magpie › anthropic",
+        provider: MAGPIE_PROVIDER_NAME,
         models: ["anthropic/claude-sonnet-5", "anthropic/claude-opus-4"],
       },
       {
         key: "magpie:deepseek",
         label: "magpie › deepseek",
+        provider: MAGPIE_PROVIDER_NAME,
         models: ["deepseek/deepseek-v4-pro"],
       },
       {
         key: "magpie:其他",
         label: "magpie › 其他",
+        provider: MAGPIE_PROVIDER_NAME,
         models: ["legacy-model"],
       },
     ]);
@@ -79,7 +94,7 @@ describe("buildSelectModelGroups", () => {
         { name: MAGPIE_PROVIDER_NAME, available_models: ["plain-a", "plain-b"] },
       ]),
     ).toEqual([
-      { key: "magpie", label: "magpie", models: ["plain-a", "plain-b"] },
+      { key: "magpie", label: "magpie", provider: MAGPIE_PROVIDER_NAME, models: ["plain-a", "plain-b"] },
     ]);
   });
 });

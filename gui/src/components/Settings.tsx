@@ -414,6 +414,13 @@ export default function Settings({ onClose }: SettingsProps) {
     [configuredProviders],
   );
 
+  // 下拉选项的合法值集合（`provider/model`，区分不同提供商的同名模型）。
+  // 旧配置存的是裸模型名，不在集合里时补渲染一个原值选项，避免行显示成未选择。
+  const autoSelectOptionValues = useMemo(
+    () => new Set(providerModelGroups.flatMap((g) => g.models.map((m) => `${g.provider}/${m}`))),
+    [providerModelGroups],
+  );
+
   const [reordering, setReordering] = useState(false);
   // 新建自定义提供商表单
   const [showCustomForm, setShowCustomForm] = useState(false);
@@ -607,11 +614,19 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
           // 初始化模型配置 draft
           const providerKey = result.default_provider ?? "openai";
           const providerInfo = findProvider(providerKey);
+          // 聊天框持久化的默认模型带提供商前缀（provider/model）；本卡片按提供商
+          // 展示裸模型名，前缀与当前提供商一致时剥掉
+          const rawDefaultModel = result.default_model ?? "";
+          const cardDefaultModel = result.default_model != null
+            ? (rawDefaultModel.startsWith(`${providerKey}/`)
+              ? rawDefaultModel.slice(providerKey.length + 1)
+              : rawDefaultModel)
+            : (providerInfo?.models?.[0] ?? "");
           setModelDraft({
             default_provider: providerKey,
             api_key: keyPoolOf(result.api_keys, providerKey)[0] ?? "",
             base_url: result.base_url ?? providerInfo?.baseUrl ?? "",
-            default_model: result.default_model ?? providerInfo?.models?.[0] ?? "",
+            default_model: cardDefaultModel,
             context_window: result.context_window ?? 200000,
             inference_timeout_secs: result.inference_timeout_secs ?? 120,
             agent_timeout_secs: result.agent_timeout_secs ?? 1800,
@@ -3058,11 +3073,17 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                         className="input flex-1 min-w-0"
                       >
                         <option value="">选择模型…</option>
+                        {model && !autoSelectOptionValues.has(model) && (
+                          <option value={model}>{model}</option>
+                        )}
                         {providerModelGroups.map((group) => (
                           <optgroup key={`${group.key}-${index}`} label={group.label}>
-                            {group.models.map((m) => (
-                              <option key={`${group.key}:${m}`} value={m}>{m}</option>
-                            ))}
+                            {group.models.map((m) => {
+                              const value = `${group.provider}/${m}`;
+                              return (
+                                <option key={`${group.key}:${value}`} value={value}>{value}</option>
+                              );
+                            })}
                           </optgroup>
                         ))}
                       </select>
@@ -3123,11 +3144,17 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                     className="input w-full"
                   >
                     <option value="">未设置（使用默认）</option>
+                    {autoFallbackModel && !autoSelectOptionValues.has(autoFallbackModel) && (
+                      <option value={autoFallbackModel}>{autoFallbackModel}</option>
+                    )}
                     {providerModelGroups.map((group) => (
                       <optgroup key={`fallback-${group.key}`} label={group.label}>
-                        {group.models.map((m) => (
-                          <option key={`${group.key}:${m}`} value={m}>{m}</option>
-                        ))}
+                        {group.models.map((m) => {
+                          const value = `${group.provider}/${m}`;
+                          return (
+                            <option key={`fallback-${group.key}:${value}`} value={value}>{value}</option>
+                          );
+                        })}
                       </optgroup>
                     ))}
                   </select>

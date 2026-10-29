@@ -585,6 +585,30 @@ fn set_input(app: &mut App, text: &str, cursor_byte: usize) {
 
 // ── 多行输入（§9.18）──
 
+// ── Windows Release 事件过滤 ──
+
+#[test]
+fn release_key_events_are_ignored_and_repeat_still_inserts() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    set_input(&mut app, "你", 3);
+
+    // Windows 终端对每个键上报 Press + Release 两种事件；Release 必须忽略，
+    // 否则字符被插入两次（"你好"→"你你好好"），发送/审批键也会触发两遍
+    let mut release = key(KeyCode::Char('好'));
+    release.kind = KeyEventKind::Release;
+    let keep_running = app.handle_key_event(release, &tx);
+    assert!(keep_running, "Release 不应退出 TUI");
+    assert_eq!(app.input, "你", "Release 事件不得插入字符");
+
+    // 按住不放产生的 Repeat 事件要正常插入，否则无法连续输入
+    let mut repeat = key(KeyCode::Char('a'));
+    repeat.kind = KeyEventKind::Repeat;
+    app.handle_key_event(repeat, &tx);
+    assert_eq!(app.input, "你a");
+    assert_eq!(app.cursor_position, app.input.len());
+}
+
 // ── bracketed paste（§9.19）──
 
 #[test]
