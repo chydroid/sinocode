@@ -9,7 +9,8 @@
 #   pwsh scripts/publish.ps1 -WhatIf             # 只读演练：打印计划，不改任何文件/不发布
 #   pwsh scripts/publish.ps1 -PruneHistory       # 发布并删除 Gitee 历史 release（默认保留全部历史）
 #   pwsh scripts/publish.ps1 -SkipChecks         # 跳过质量门（fmt/clippy/test），仅紧急发布使用
-#   pwsh scripts/publish.ps1 -LimitRateKB 400    # 附件限速上传（KB/s），治大文件被链路掐断
+#   pwsh scripts/publish.ps1 -LimitRateKB 400    # 附件限速上传（KB/s）。注意 2026-10-30 实测
+#                                                #   限速救不了网关掐断；上传已默认「直连优先」
 #
 # 流程（对应用户要求的发布前动作）：
 #   1. 预检：仓库 / 分支 / 工作树 / 产物 / token / 版本
@@ -591,8 +592,8 @@ if ($WhatIf) {
   #  - 系统 curl.exe 的 POST 同样被网关稳定拦截（HTML 400），不要退回 curl。
   #  - 网关对 .NET 链路会进入「稳定失败」态：29~30MB 安装包全速连败 30+ 次
   #    （RST / SEC_E_MESSAGE_ALTERED / copying content 随机切换），换 IP、chunked 均无效。
-  #    **实测解法是降速**：`-LimitRateKB 400` 首次即传上 30.06MB。所以退到 .NET 备用
-  #    路径时只重试 3 次，仍失败就提示带 -LimitRateKB 400 重跑（幂等，只补缺的附件）。
+  #    2026-10-19 曾实测 `-LimitRateKB 400` 首次即传上 30.06MB，但这条路 10-30 已不再成立
+  #    （见下段），别再把它当兜底解法。
   #
   # 2026-10-30 复测（v1.0.524/525 发布日志逐条对照 + 本机探针）：Python 路径此前固定
   # 三段「attempt1 证书失败 → attempt2 代理拒连 → attempt3 成功」，其中只有第 1 段是
@@ -601,8 +602,22 @@ if ($WhatIf) {
   #    改用 Get-RootCaBundle 导出的 Windows 根存储 PEM 后，同一端点 3.2s 直接通过。
   #  - timeout=(30, 900) 的 30 秒其实是**整个请求体的写超时**（urllib3 在发 body 前把
   #    socket 超时设成 connect 分量），网关深检一停滞就在 30.1s 判死；现按体积/速率放大。
-  # 剩下的 10054 代理拒连是网关侧随机事件（同一进程连发 3 次大 body，实测约 1/3 中招），
-  # 与节奏、间隔无关，只能靠换连接重试消化——首传概率约 2/3，两次内基本必成。
+  #
+  # 2026-10-30 晚（v1.0.526）决定性复测：**掐断看的是单连接上行体积，且阈值随时间收紧，
+  # 与内容、扩展名、容器类型都无关，降速和猛重试都不保证**：
+  #  - 安装包 17,391,899B 走代理连打 117 次全灭（全速 60+30、400KB/s、chunked 300KB/s、
+  #    curl/schannel、.NET 备用皆中）。
+  #  - 同体积 4 种载荷（随机字节/安装包字节 × .bin/.exe 文件名）各 5 试仅 1 次活到响应；
+  #    把安装包再套一层 zip（17,380,651B）0/5 ⇒ 不是 PE 特征扫描，也不是容器问题。
+  #  - 同一时刻 204,800B 小请求 5/5 通过（0.4~0.5s），而 40 分钟前刚成功过的同一份
+  #    13,326,760B CLI zip 此刻 0/5 ⇒ 阈值在收紧，不是固定体积线。
+  # **有效解法：绕过本机代理直连**（requests 的 Session.trust_env=False）。用户 2026-10-30
+  # 明确授权「以后可以绕过 HTTPS_PROXY=127.0.0.1:31181（ADAS/DLP）直连，而且应该这么做」。
+  # 实测同一个 17.39MB 安装包直连第 2 试 24.3s 传完（HTTP 201），而它走代理 117 次未成。
+  # 证书不受影响：Get-RootCaBundle 导出的 Windows 根存储同样包含公网根 CA，直连校验照常通过。
+  # 因此顺序改为「直连优先，前 3 试；再退回系统代理」——保留代理路径是因为换网环境
+  # （直连被封）时它仍是唯一出路。
+  # 另：不要靠短时间猛重试硬闯，上百条大流量连接本身可能就是让阈值收紧的诱因。
   if ($LimitRateKB -gt 0) {
     Add-Type -TypeDefinition @'
 using System;
@@ -652,7 +667,7 @@ public sealed class ThrottledStream : Stream {
 '@
     Ok "附件上传限速已启用：$LimitRateKB KB/s"
   }
-  # 附件上传主路径：Python requests（OpenSSL + 系统代理）。
+  # 附件上传主路径：Python requests（OpenSSL；优先直连，系统代理兜底）。
   #
   # 为什么主用 Python：本机 TLS 网关（ADAS/DLP）会对 .NET/Schannel 的大文件上传做深度
   # 检测并成串重置连接——v1.0.522 发布实测：16.6MB 安装包在 .NET 路径下 400KB/s 连败，
@@ -702,9 +717,17 @@ url = os.environ["SINOCODE_UPLOAD_URL"]
 path = os.environ["SINOCODE_UPLOAD_PATH"]
 name = os.environ["SINOCODE_UPLOAD_NAME"]
 token = os.environ["SINOCODE_GITEE_TOKEN"]
-attempts = int(os.environ.get("SINOCODE_UPLOAD_ATTEMPTS", "4"))
+attempts = int(os.environ.get("SINOCODE_UPLOAD_ATTEMPTS", "5"))
 rate_kbps = float(os.environ.get("SINOCODE_UPLOAD_RATE_KB", "0") or 0)
 ca_bundle = (os.environ.get("SINOCODE_CA_BUNDLE") or "").strip()
+
+# 直连优先：本机代理（ADAS/DLP @127.0.0.1:31181）按单连接上行体积掐断大 POST，17.4MB
+# 安装包走代理 117 次全灭、直连第 2 试 24.3s 成功。前 direct_budget 次忽略 *_PROXY 环境变量
+# 直连，之后退回系统代理——换到直连被封的网络时代理路径仍是唯一出路。
+direct_budget = int(os.environ.get("SINOCODE_UPLOAD_DIRECT_TRIES", "3"))
+_sess_direct = requests.Session()
+_sess_direct.trust_env = False
+_sess_proxy = requests.Session()
 
 
 def log(msg):
@@ -768,10 +791,12 @@ cert_fallback_done = False
 
 for i in range(1, attempts + 1):
     t0 = time.time()
+    route = "direct" if i <= direct_budget else "proxy"
+    sess = _sess_direct if route == "direct" else _sess_proxy
     try:
         with open(path, "rb") as f:
             body = Paced(f, rate_kbps * 1024) if rate_kbps > 0 else f
-            r = requests.post(
+            r = sess.post(
                 url,
                 files={"file": (name, body, "application/octet-stream")},
                 headers={
@@ -782,7 +807,7 @@ for i in range(1, attempts + 1):
                 verify=verify,
             )
         dt = time.time() - t0
-        log(f"attempt {i}/{attempts} HTTP {r.status_code} in {dt:.1f}s {r.text[:300]}")
+        log(f"attempt {i}/{attempts} [{route}] HTTP {r.status_code} in {dt:.1f}s {r.text[:300]}")
         if 200 <= r.status_code < 300:
             sys.exit(0)
         if 400 <= r.status_code < 500:
@@ -797,9 +822,9 @@ for i in range(1, attempts + 1):
             verify = False
             cert_fallback_done = True
             continue
-        log(f"attempt {i}/{attempts} SSLError: {text}")
+        log(f"attempt {i}/{attempts} [{route}] SSLError: {text}")
     except Exception as e:
-        log(f"attempt {i}/{attempts} {type(e).__name__} after {time.time()-t0:.1f}s: {e!r}")
+        log(f"attempt {i}/{attempts} [{route}] {type(e).__name__} after {time.time()-t0:.1f}s: {e!r}")
 
     if i < attempts:
         time.sleep(min(5 * i, 30))
@@ -820,7 +845,8 @@ sys.exit(1)
         $env:SINOCODE_UPLOAD_URL = "$api/$rid/attach_files"
         $env:SINOCODE_UPLOAD_PATH = (Resolve-Path -LiteralPath $path).Path
         $env:SINOCODE_UPLOAD_NAME = $name
-        $env:SINOCODE_UPLOAD_ATTEMPTS = "4"
+        # 5 = 前 3 试走直连（SINOCODE_UPLOAD_DIRECT_TRIES），后 2 试退回系统代理。
+        $env:SINOCODE_UPLOAD_ATTEMPTS = "5"
         $env:SINOCODE_UPLOAD_RATE_KB = [string]$LimitRateKB
         $env:SINOCODE_CA_BUNDLE = [string]$caBundle
         # Python 的 stdout 必须转投宿主，否则会混进函数返回值，
@@ -882,7 +908,10 @@ sys.exit(1)
         $fc = New-Object System.Net.Http.StreamContent($fs)
         $fc.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse("application/octet-stream")
         $multipart.Add($fc, "file", $name)
-        $client = New-Object System.Net.Http.HttpClient
+        # 与 Python 主路径一致：绕开本机 ADAS/DLP 代理直连（大 body 走代理会被按体积掐断）。
+        $handler = New-Object System.Net.Http.HttpClientHandler
+        $handler.UseProxy = $false
+        $client = New-Object System.Net.Http.HttpClient($handler)
         $client.Timeout = [TimeSpan]::FromSeconds($toSec)
         $client.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", "token $token") | Out-Null
         $client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", $ua) | Out-Null
@@ -897,7 +926,7 @@ sys.exit(1)
         if ($t -lt $MaxAttempt) {
           Start-Sleep -Seconds (10 * $t)
         } else {
-          Die "上传 $name 失败：Python/OpenSSL 主路径受挫，内置 .NET 备用路径连续 $MaxAttempt 次也失败。可改用 `pwsh scripts/publish.ps1 -Version $Version -LimitRateKB 400` 限速重跑（幂等，只补缺的附件）"
+          Die "上传 $name 失败：Python/OpenSSL（直连优先）主路径受挫，内置 .NET 备用路径连续 $MaxAttempt 次也失败。发布已中止，但 release 已建好、历史 release 的安装包仍在（GUI 用户暂时可下上一版）；隔几小时后重跑 `pwsh -NoProfile -File scripts/publish.ps1 -Version $Version` 即可幂等续跑（跳过 commit/tag/push，同名附件跳过，只补缺的那个）。别短时间猛重试：本机代理是按单连接上行体积掐断，上百条大流量连接只会让阈值更紧。"
         }
       } finally {
         if ($fs) { $fs.Dispose() }
