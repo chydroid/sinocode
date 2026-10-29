@@ -815,7 +815,9 @@ pub(super) fn has_bare_call(cmd: &str, idents: &[&str], require_call: bool) -> b
 ///   `curl_exec(`）→ 参数或成员位置，放行；
 /// - 参数列表逗号、路径分隔符、赋值号后（`Format-List Name,Source`、
 ///   `/tmp/source`、`C:\source`、`NAME=source`）→ 参数/路径/赋值上下文，放行；
-/// - 其余前置字符（`)` `]` 等）→ 与旧行为一致，保守拦截。
+/// - 非 ASCII 字符后（中文相邻，如 `修复 source 识别`）→ 属于单词的一部分而非
+///   命令名位置，放行；
+/// - 其余前置字符（`)` `]` `}` 等）→ 与旧行为一致，保守拦截。
 ///
 /// # 2026-10-29 线上误杀
 ///
@@ -866,7 +868,11 @@ pub(super) fn has_shell_builtin_call(cmd: &str, idents: &[&str]) -> bool {
                 // `/tmp/source`、`C:\source`、`NAME=source` 都不是命令名位置。
                 b'.' | b'>' | b':' | b'-' | b'_' | b'$' | b',' | b'/' | b'\\' | b'=' => continue,
                 c if c.is_ascii_alphanumeric() => continue,
-                // 其余字符（) ] 等）：与旧行为一致，保守拦截
+                // 非 ASCII 前置字符（中文等）说明内置名是某个多字节单词的一部分
+                // （`修复 source 识别`、`说明 exec 的约定`），shell 不把这类字符
+                // 当分隔符，故不是命令名位置。2026-10-29 21:00 `git commit -m "…"` 误杀。
+                c if !c.is_ascii() => continue,
+                // 其余字符（) ] } 等）：与旧行为一致，保守拦截
                 _ => return true,
             }
         }

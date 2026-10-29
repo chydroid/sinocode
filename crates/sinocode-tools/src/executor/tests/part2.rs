@@ -1940,11 +1940,22 @@ fn test_not_dangerous_builtin_names_in_arguments_and_paths() {
     assert!(!is_dangerous_command("curl -o /tmp/source"));
     assert!(!is_dangerous_command("cd C:\\source"));
     assert!(!is_dangerous_command("NAME=source some_tool"));
+    // 2026-10-29 21:00 线上误杀：内置名紧邻中文（提交信息里的普通文字）
+    assert!(!is_dangerous_command(
+        "git commit -m \"docs: 说明 source 与 exec 的调用约定\""
+    ));
+    assert!(!is_dangerous_command(
+        "git commit -m \"fix(tools): 修复 Format-List Name,Source 等参数上下文误拦\" \
+         -m \"has_bare_call 的 source 识别把参数列表逗号、路径分隔符后的 source/exec \
+         等内置名误判为命令位置而硬拦。\""
+    ));
     // 真正的命令位置仍须拦截（回归保护）
     assert!(is_dangerous_command("source /etc/evil.sh"));
     assert!(is_dangerous_command("ls; source evil.sh"));
     assert!(is_dangerous_command("bash -c \"eval $payload\""));
     assert!(is_dangerous_command("`source /evil.sh`"));
+    // 花括号等保守上下文不放宽（`${EMPTY}source` 展开后就是真命令）
+    assert!(is_dangerous_command("echo ${EMPTY}source /evil.sh"));
 }
 
 #[test]
