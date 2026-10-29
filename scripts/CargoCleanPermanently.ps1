@@ -12,7 +12,7 @@
 #   「可恢复删除」并放进 $RECYCLE.BIN。而 PowerShell 的 `Remove-Item` 同样
 #   如此（这正是 lib\Permanently.ps1 头部记录的历史坑：6 天堆了 262 GB）。
 #
-#   已有防护：build.ps1 / clean-build-cache.ps1 内部都用
+#   已有防护：clean-build-cache.ps1 内部用
 #   [System.IO.Directory]::Delete（见 lib\Permanently.ps1），不碰回收站。
 #   但**任何人直接敲 cargo clean 都会踩坑**，包括 AI 助手在修编译错误时
 #   顺手执行的 `cargo clean -p <crate>`。本脚本就是给那类场景用的。

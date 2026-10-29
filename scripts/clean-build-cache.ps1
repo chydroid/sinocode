@@ -21,9 +21,16 @@
 #   更是完全不在清理范围内。现在改为「按 target 根 + 自动识别 triple 子目录」枚举，
 #   不再依赖硬编码路径。
 #
-# ⚠ 所有删除均走 lib\Permanently.ps1 永久删除（绕回收站）。
-#   历史坑见其头部注释：Remove-Item 会把 target/ 搬进回收站，磁盘已用不降
-#   —— 曾 6 天堆出 262 GB 回收站垃圾。
+# 删除规则（v1.0.524 起明确）：
+#   - 生成过程中用到、可再下载/可再构建的文件（target*/、node_modules/.vite、
+#     gui/dist、发布临时目录等）走 lib\Permanently.ps1 永久删除，不进回收站。
+#   - 我们自己写出的代码/项目文件（crates/、gui/src/、gui/src-tauri/src/、
+#     scripts/、tests/、skills/ 等）删除时默认进入 Windows 回收站并保留可恢复；
+#     本脚本只清理可再生产物，绝不删这些路径，若误匹配/误传目标会立即中止。
+#
+# ⚠ 历史坑：Remove-Item 会把 target/ 搬进回收站，磁盘已用不降 —— 曾 6 天堆
+#   出 262 GB 回收站垃圾。因此构建产物清理必须走 .NET 永久删除；回收站守护
+#   用于发现第三方构建程序或受管环境把「可再生产物」偷偷搬进回收站。
 #
 # ⚠ 清理永不触碰 release/bundle/（NSIS 安装包）与 release 根下的 *.exe，
 #   否则发版流水线（publish.ps1 复用产物路径）会在清缓存后被断掉。
@@ -47,6 +54,43 @@ $projectRoot = Split-Path -Parent $projectRoot
 function Die([string]$m) { Write-Host "[中止] $m" -ForegroundColor Red; exit 1 }
 function Info([string]$m) { Write-Host $m -ForegroundColor Cyan }
 function Warn([string]$m) { Write-Host $m -ForegroundColor Yellow }
+
+# 回收站守护：清理前后采样回收站条目数，发现可再生产物被搬进回收站时告警。
+# 源码删除规则相反：我们自己写出的代码文件若被删除，应保留在回收站可恢复；
+# 因此本脚本不做源码清理，只提供误删/误匹配路径的硬性保护。
+function Get-RecycleBinEntries {
+    param([string]$RootPath)
+    try {
+        $drive = (Split-Path -Qualifier $RootPath).TrimEnd(':')
+        $rb = Join-Path "$drive`:" '$RECYCLE.BIN'
+        if (-not (Test-Path -LiteralPath $rb)) { return 0 }
+        $n = 0
+        Get-ChildItem -LiteralPath $rb -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            $n += [System.IO.Directory]::GetFileSystemEntries($_.FullName).Length
+        }
+        return $n
+    } catch {
+        return -1
+    }
+}
+
+function Assert-AllowedDeletePath {
+    param([string]$Path, [string]$Label)
+    $normalized = ($Path -replace '\\', '/')
+    $sourcePatterns = @(
+        'crates/',
+        'gui/src/',
+        'gui/src-tauri/src/',
+        'scripts/',
+        'tests/',
+        'skills/'
+    )
+    foreach ($pat in $sourcePatterns) {
+        if ($normalized -match ('/' + [regex]::Escape($pat) + '(?:/|$)')) {
+            Die "禁止删除项目源码/项目文件：$Label -> $Path\n规则：可再生构建产物可永久删除；我们自己写出的代码/项目文件删除时进入回收站并保留可恢复。"
+        }
+    }
+}
 
 # ── target 根目录清单 ────────────────────────────────────────────────────────
 # 本仓库同时在用 4 个 target 根：target（历史/裸命令）、target-gnu-cli、
@@ -128,6 +172,7 @@ $script:FreedGB = 0.0
 function Remove-CachePath {
     param([string]$Path, [string]$Label)
     if (-not (Test-Path -LiteralPath $Path)) { return }
+    Assert-AllowedDeletePath -Path $Path -Label $Label
     if ($DryRun) {
         $gb = [math]::Round((Get-DirSizeBytes -Path $Path) / 1GB, 2)
         Warn "  [DryRun] 将永久删除 $Label（$gb GB）"
@@ -182,12 +227,17 @@ function Invoke-ReleaseClean {
 # ── 主流程 ───────────────────────────────────────────────────────────────────
 $targetRoots = Get-TargetRoots -Override $Roots
 if ($targetRoots.Count -eq 0) { Warn "未发现任何 target 根目录（$projectRoot 下无 target*/）" }
+$rbBefore = Get-RecycleBinEntries -RootPath $projectRoot
 
 if ($Aggressive) {
     Warn "=== Aggressive：清空全部 target 根目录（含 release 产物，下次发版必须重编）==="
     Warn "受影响：$($targetRoots -join ', ')"
     foreach ($root in $targetRoots) { Remove-CachePath $root "target root: $(Split-Path $root -Leaf)/" }
-    Info ("已永久释放 {0:N2} GB（未进回收站）" -f $script:FreedGB)
+    $rbAfter = Get-RecycleBinEntries -RootPath $projectRoot
+    if ($rbBefore -ge 0 -and $rbAfter -ge 0 -and ($rbAfter - $rbBefore) -gt 200) {
+        Warn ("回收站新增约 {0} 条：部分可再生构建产物可能未走永久删除，请核对第三方构建链或受管环境。" -f ($rbAfter - $rbBefore))
+    }
+    Info ("已永久释放 {0:N2} GB（目标清理未进回收站；源码删除仍保留可恢复规则）" -f $script:FreedGB)
     exit 0
 }
 
@@ -217,7 +267,11 @@ if ($Guard) {
     }
     if ($DryRun) { Warn "演练到最后一档：实际执行会释放上述体积；当前仍为 $now GB > $LimitGB GB"; exit 0 }
     Warn "已清到最后一档仍为 $now GB > $LimitGB GB：release 依赖缓存也清完了。"
-    Warn "剩余是源码 / .git / gui/node_modules；再压只能 -Aggressive（连发布产物一起删）。"
+    Warn "剩余是源码 / .git / gui/node_modules；本脚本不清理源码，且源码删除应保留回收站可恢复。"
+    $rbAfter = Get-RecycleBinEntries -RootPath $projectRoot
+    if ($rbBefore -ge 0 -and $rbAfter -ge 0 -and ($rbAfter - $rbBefore) -gt 200) {
+        Warn ("回收站新增约 {0} 条：部分可再生构建产物可能未走永久删除，请核对第三方构建链或受管环境。" -f ($rbAfter - $rbBefore))
+    }
     exit 0
 }
 
@@ -230,5 +284,9 @@ foreach ($root in $targetRoots) {
     $gb = [math]::Round((Get-DirSizeBytes -Path $root) / 1GB, 2)
     Info ("  {0} 剩余 {1} GB" -f (Split-Path $root -Leaf), $gb)
 }
-Info ("已永久释放 {0:N2} GB（未进回收站）" -f $script:FreedGB)
-Info "Clean completed. -Deep 清 debug 全树；-Guard -LimitGB 50 为体积闸门；-Aggressive 全清（含 release）。"
+$rbAfter = Get-RecycleBinEntries -RootPath $projectRoot
+if ($rbBefore -ge 0 -and $rbAfter -ge 0 -and ($rbAfter - $rbBefore) -gt 200) {
+    Warn ("回收站新增约 {0} 条：部分可再生构建产物可能未走永久删除，请核对第三方构建链或受管环境。" -f ($rbAfter - $rbBefore))
+}
+Info ("已永久释放 {0:N2} GB（目标清理未进回收站；源码删除仍保留可恢复规则）" -f $script:FreedGB)
+Info "Clean completed. -Deep 清 debug 全树；-Guard -LimitGB 50 为体积闸门；-Aggressive 全清可再生构建产物（含 release 中间缓存，保留 bundle/exe 与源码）。"

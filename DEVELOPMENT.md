@@ -46,8 +46,8 @@ SinoCode 对代码质量有严格要求，任何提交合入前都应满足以�
 
 | 命令 | 用途 | 耗时 |
 |------|------|------|
-| `.\scripts\build.ps1` | 日常开发：版本同步 + `cargo build --release` | 视增量，10m~40m |
-| `.\scripts\build.ps1 -WithNsis` | 额外打 NSIS 安装包（仅本地构建，不含发版动作） | +13~16m |
+| `pwsh .sinocode\cli_gnu_build.ps1` | 日常本地构建 CLI（GNU 工具链，产物 `target-gnu-cli`） | 视增量 |
+| `pwsh .sinocode\nsis_build.ps1` | 本地构建 GUI + NSIS 安装包（GNU 工具链，产物 `target-gnu-gui`） | +13~16m |
 | `pwsh scripts\publish.ps1 -Version X.Y.Z` | 发版全流程：构建 + 提交 + Gitee Release + 附件（见下方发版顺序） | 约 1~3m（复用已构建产物时） |
 
 > NSIS 必须在 `gui\` 目录下构建。脚本已处理，手工执行时注意：
@@ -55,13 +55,12 @@ SinoCode 对代码质量有严格要求，任何提交合入前都应满足以�
 
 #### 两条内置防线（v1.0.435 起）
 
-`build.ps1` 会自动完成版本同步与产物校验，**不要手工跳过**——它们针对的是两类「静默产出错误产物」的故障：
+`publish.ps1` 已内建版本同步与产物校验，**不要手工跳过**——它们针对的是两类「静默产出错误产物」的故障：
 
 1. **构建前同步 + 回读校验**：`tauri.conf.json` 版本落后于 `Cargo.toml` 时，Tauri **不会报错**，照常编译新代码，却让 makensis 按旧版本号命名产物，并静默覆盖同名旧包（实测：编译 1.0.435 的代码，产出 `SinoCode_1.0.434_x64-setup.exe`）。脚本会先同步、再回读 `tauri.conf.json` 确认一致，不一致直接中止。
 2. **打包后校验产物名**：比对 `SinoCode_<Cargo.toml版本>_x64-setup.exe` 是否存在，不一致即失败并列出实际产出。
 
-> 换句话说：只要走 `build.ps1 -WithNsis`，就不可能再发出名实不符的包。
-> 确需跳过同步时用 `-SkipVersionSync`，但要自己承担风险。
+> 换句话说：只要走 `publish.ps1`，发版产物命名与版本同步都会被脚本显式校验，避免发出名实不符的包。
 
 #### 发版顺序
 1. 改代码，并在根 `CHANGELOG.md` 顶部写新版本段（版本号 = 当前 tag +1）
@@ -69,9 +68,9 @@ SinoCode 对代码质量有严格要求，任何提交合入前都应满足以�
 3. 真发布：`pwsh scripts\publish.ps1 -Version X.Y.Z`（去掉 -WhatIf）——脚本自动完成：Cargo.toml bump + sync-version 同步、GNU 增量重编 CLI + NSIS（版本变更时强制）、生成 CLI zip、提交 + tag + push、创建 Gitee Release + 上传双附件、清理历史 release 只留最新
 4. 核对：`git status --porcelain` 应为空；`git describe --tags --exact-match HEAD` 应等于新 tag
 
-> `build.ps1` 仍用于日常本地编译与产物版本一致性校验；发版全流程走 `publish.ps1`，不再需要手动提交、手动创建 Gitee Release、手动推 tag。
+> `build.ps1` 已退役：日常本地编译走 `.sinocode\cli_gnu_build.ps1` / `.sinocode\nsis_build.ps1`，发版全流程走 `publish.ps1`，不再需要手动提交、手动创建 Gitee Release、手动推 tag。
 >
-> 可选参数：`-NoPrune`（保留历史 release）、`-Note "说明"`（附到 commit 与 release 正文）、`-Build`（强制全量重编）。
+> 可选参数：`-PruneHistory`（删除历史 release）、`-NoPrune`（兼容旧参数，等价默认保留历史 release）、`-Note "说明"`（附到 commit 与 release 正文）、`-Build`（强制全量重编）。
 >
 > 幂等：重跑同一命令不会重复创建 release/tag/附件；上传中断直接重跑即可续传。
 

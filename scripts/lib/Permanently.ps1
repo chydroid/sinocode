@@ -7,7 +7,7 @@
 #   PowerShell 的 Remove-Item 走外壳「删除」语义，文件会被搬进回收站
 #   （E:\$RECYCLE.BIN），**磁盘已用空间一点不降**。
 #
-#   实测后果：6 天内 build.ps1 / clean-build-cache.ps1 反复触发清理，
+#   实测后果：6 天内 clean-build-cache.ps1 反复触发清理，
 #   累计向回收站写入 262.63 GB / 523,675 条（100% 是 sinocode\target 的
 #   Rust 构建产物），E 盘照样 91% 满。单笔最大一次删了 8 万个文件、
 #   耗时 4 小时（因为要给每个文件写 $I 元数据 + 移动）。
@@ -16,6 +16,13 @@
 #   [System.IO.File]::Delete，直接释放磁盘簇，不经过回收站。
 #
 #   ⚠ 禁止在构建脚本里再用 Remove-Item / del / rd / rm 清理产物。
+#
+#   删除边界（v1.0.524 起明确）：
+#   - 生成过程中用到、可再下载/可再构建的文件（target*/、node_modules/.vite、
+#     gui/dist、发布临时目录等）可使用本模块永久删除，不进回收站。
+#   - 我们自己写出的代码/项目文件（crates/、gui/src/、gui/src-tauri/src/、
+#     scripts/、tests/、skills/ 等）删除时应进入 Windows 回收站并保留可恢复；
+#     不要把这些路径交给本模块永久删除。
 #
 # 用法：
 #   . "$PSScriptRoot\lib\Permanently.ps1"
