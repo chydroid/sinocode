@@ -219,22 +219,41 @@ impl AgentLoop {
 
         // 3. 放弃信号 → Impossible
         // 模型明确表示无法完成任务，允许停止
-        let impossible_signals = [
-            "无法完成",
-            "无法实现",
-            "不能完成",
-            "无法继续",
-            "无法访问",
-            "没有权限",
-            "无法解决",
-            "i cannot",
-            "i can't",
-            "unable to",
-            "not possible",
-            "impossible to",
-        ];
-        if impossible_signals.iter().any(|s| content_lower.contains(s)) {
-            return GoalGateVerdict::Impossible("模型表示无法完成任务".to_string());
+        // 优化：增加上下文感知，避免在讨论子任务时误判为放弃
+        // 检查是否为总结性内容（含 summary 标签或明确完成信号）
+        let has_summary_tag = content_lower.contains("<summary-start>")
+            || content_lower.contains("<summary-end>")
+            || content_lower.contains("## 任务完成")
+            || content_lower.contains("## 总结")
+            || content_lower.contains("## 已完成")
+            || content_lower.contains("## 完成");
+        // 检查是否含自然完成信号
+        let has_natural_completion = [
+            "已完成", "完成了", "已全部完成", "全部完成", "搞定", "已搞定",
+            "done", "completed", "finished", "successfully", "accomplished",
+            "任务完成", "工作完成", "处理完成", "全部搞定", "搞定了",
+        ].iter().any(|s| content_lower.contains(*s));
+
+        // 只有在内容不含总结标签且不含完成信号时，才检查放弃信号
+        // 这样可以避免模型在总结中讨论子任务"无法完成"时被误判为放弃
+        if !has_summary_tag && !has_natural_completion {
+            let impossible_signals = [
+                "无法完成",
+                "无法实现",
+                "不能完成",
+                "无法继续",
+                "无法访问",
+                "没有权限",
+                "无法解决",
+                "i cannot",
+                "i can't",
+                "unable to",
+                "not possible",
+                "impossible to",
+            ];
+            if impossible_signals.iter().any(|s| content_lower.contains(s)) {
+                return GoalGateVerdict::Impossible("模型表示无法完成任务".to_string());
+            }
         }
 
         // 3.5 中间进度报告 → 未完成
