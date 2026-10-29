@@ -3492,7 +3492,10 @@ stream_options = true
         assert!(config.migrate_auto_select_models());
         assert_eq!(
             config.general.auto_select_models,
-            vec!["deepseek-v4-flash".to_string(), "deepseek-v4-pro".to_string()]
+            vec![
+                "deepseek-v4-flash".to_string(),
+                "deepseek-v4-pro".to_string()
+            ]
         );
     }
 
@@ -3520,7 +3523,8 @@ stream_options = true
 
     /// 测试未污染配置不会被误修改
     #[test]
-    fn test_sanitize_auto_select_unchanged_when_clean() {        let mut config = SinoCodeConfig::default();
+    fn test_sanitize_auto_select_unchanged_when_clean() {
+        let mut config = SinoCodeConfig::default();
         config.general.default_provider = "deepseek".to_string();
         config.general.simple_model = "deepseek-v4-flash".to_string();
         config.general.complex_model = "deepseek-v4-pro".to_string();

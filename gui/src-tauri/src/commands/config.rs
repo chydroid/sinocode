@@ -1670,13 +1670,12 @@ pub(crate) async fn set_auto_select_models(
             config.general.auto_select_models = cleaned;
 
             let fallback = fallback_model.trim().to_string();
-            config.general.auto_fallback_model = if fallback
-                == sinocode_models::router::AUTO_MODEL_SELECT
-            {
-                String::new()
-            } else {
-                fallback
-            };
+            config.general.auto_fallback_model =
+                if fallback == sinocode_models::router::AUTO_MODEL_SELECT {
+                    String::new()
+                } else {
+                    fallback
+                };
 
             config.clone()
         };

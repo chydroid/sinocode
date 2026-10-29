@@ -730,11 +730,7 @@ impl ModelRouter {
                                 idx, resolved
                             )
                         };
-                        tracing::warn!(
-                            "AI 自动选择: {}，实际使用 '{}'",
-                            reason,
-                            resolved
-                        );
+                        tracing::warn!("AI 自动选择: {}，实际使用 '{}'", reason, resolved);
                         self.set_last_route_info(RouteInfo {
                             fallback_occurred: true,
                             original_model: chain[0].clone(),
@@ -2008,7 +2004,8 @@ mod tests {
 
     /// 测试：不设置 user_override 时，使用 RouterConfig 自动路由
     #[test]
-    fn test_route_with_custom_config_no_override() {        let mut router = ModelRouter::new();
+    fn test_route_with_custom_config_no_override() {
+        let mut router = ModelRouter::new();
         let mut config = ProviderConfig::deepseek("test-key");
         config.available_models = vec![
             "deepseek-v4-pro".to_string(),

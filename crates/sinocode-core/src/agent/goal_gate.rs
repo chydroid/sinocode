@@ -229,10 +229,25 @@ impl AgentLoop {
             || content_lower.contains("## 完成");
         // 检查是否含自然完成信号
         let has_natural_completion = [
-            "已完成", "完成了", "已全部完成", "全部完成", "搞定", "已搞定",
-            "done", "completed", "finished", "successfully", "accomplished",
-            "任务完成", "工作完成", "处理完成", "全部搞定", "搞定了",
-        ].iter().any(|s| content_lower.contains(*s));
+            "已完成",
+            "完成了",
+            "已全部完成",
+            "全部完成",
+            "搞定",
+            "已搞定",
+            "done",
+            "completed",
+            "finished",
+            "successfully",
+            "accomplished",
+            "任务完成",
+            "工作完成",
+            "处理完成",
+            "全部搞定",
+            "搞定了",
+        ]
+        .iter()
+        .any(|s| content_lower.contains(*s));
 
         // 只有在内容不含总结标签且不含完成信号时，才检查放弃信号
         // 这样可以避免模型在总结中讨论子任务"无法完成"时被误判为放弃

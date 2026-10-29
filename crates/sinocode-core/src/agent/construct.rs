@@ -730,7 +730,11 @@ impl AgentLoop {
             .unwrap_or_else(|| self.model_name().to_string());
 
         // 当前模型算已尝试，避免后续再选回它
-        if !self.model_recovery_tried.iter().any(|m| m == &current_model) {
+        if !self
+            .model_recovery_tried
+            .iter()
+            .any(|m| m == &current_model)
+        {
             self.model_recovery_tried.push(current_model.clone());
         }
 
