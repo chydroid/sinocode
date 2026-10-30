@@ -128,7 +128,7 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
     println!(
         "    {} 查看可用命令    {} 退出",
         cli_color("/help", "\x1b[36m"),
-        cli_color("/exit 或 Ctrl+C", "\x1b[36m")
+        cli_color("/exit", "\x1b[36m")
     );
     println!();
 
@@ -326,14 +326,14 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
                 }
             }
             Err(ReadlineError::Interrupted) => {
-                // Ctrl+C（readline 期间）：推理进行中则中断推理，否则退出
+                // Ctrl+C（readline 期间）：不再直接退出，提示用户使用 /exit 退出
                 if session.is_agent_running() {
                     session.interrupt_agent();
                     println!("[中断] 正在取消当前推理...");
                     continue;
                 } else {
-                    println!("\n再见！");
-                    break;
+                    println!("请使用/exit来退出");
+                    continue;
                 }
             }
             Err(ReadlineError::Eof) => {

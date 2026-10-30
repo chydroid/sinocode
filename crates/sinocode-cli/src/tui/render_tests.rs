@@ -97,7 +97,11 @@ fn pending_with_all_options() -> PendingApproval {
 fn render(app: &mut App, width: u16, height: u16) -> (Vec<String>, Option<(u16, u16)>) {
     app.sync_chat_cache(render::chat_area_width(width, app.side_panel));
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-    terminal.draw(|f| render::ui(f, app)).unwrap();
+    terminal
+        .draw(|f| {
+            render::ui(f, app);
+        })
+        .unwrap();
 
     let lines: Vec<String> = {
         let buffer = terminal.backend().buffer();
@@ -464,6 +468,23 @@ fn scrolling_to_bottom_reveals_the_last_line() {
 }
 
 #[test]
+fn auto_follow_shows_latest_output_when_content_overflows() {
+    let mut a = app();
+    // 远超一屏的消息：默认跟随态必须显示最新一条，而不是文档顶部
+    for i in 0..40 {
+        a.messages.push(ChatMessage::user(format!("消息{i}")));
+    }
+
+    let (lines, _) = render(&mut a, 40, 12);
+    let text = squeezed(&lines.join(""));
+    assert!(
+        text.contains("消息39"),
+        "跟随态应显示最新输出（原 bug：offset 恒设为 0 把视口钉在顶部）: {lines:?}"
+    );
+    assert!(!text.contains("消息0"), "跟随态不该停在文档顶部: {lines:?}");
+}
+
+#[test]
 fn focus_scrolls_exactly_to_the_card_physical_row() {
     let mut a = app();
     // 卡片上方放会折行的长消息：物理行号 > 逻辑行号，联动若仍按逻辑行计
@@ -513,7 +534,7 @@ fn shortcut_bar_keeps_legacy_text_under_default_keymap() {
     a.input_mode = InputMode::Editing;
     assert_eq!(
         render::shortcut_bar_text(&a),
-        " Enter/Ctrl+S:发送  Ctrl+←→:按词  ↑↓:移行  Ctrl+W/K/U/Y/Z:编辑  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  Ctrl+C:退出"
+        " Enter/Ctrl+S:发送  Ctrl+←→:按词  ↑↓:移行  Ctrl+W/K/U/Y/Z:编辑  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏"
     );
 
     // 聚焦态

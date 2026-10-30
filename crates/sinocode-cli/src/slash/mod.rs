@@ -582,6 +582,11 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                         } else {
                             println!("未知命令: /{}", cmd_name);
                             println!("使用 /help 查看所有可用命令。");
+                            if let Some(s) = sinocode_core::slash_commands::suggest_command(
+                                &format!("/{}", cmd_name),
+                            ) {
+                                println!("你是要输入 {} 吗？", s);
+                            }
                         }
                     }
                 }
@@ -1722,6 +1727,10 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                         | SlashCommand::Undo
                         | SlashCommand::Redo => {
                             println!("未知命令: {}。输入 /help 查看可用命令", command);
+                            if let Some(s) = sinocode_core::slash_commands::suggest_command(command)
+                            {
+                                println!("你是要输入 {} 吗？", s);
+                            }
                         }
                         // 其余内置命令：渲染为自然语言指令，交给完整 AgentLoop 执行
                         _ => {
@@ -1790,6 +1799,9 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 }
             } else {
                 println!("未知命令: {}。输入 /help 查看可用命令", command);
+                if let Some(s) = sinocode_core::slash_commands::suggest_command(command) {
+                    println!("你是要输入 {} 吗？", s);
+                }
             }
         }
     }

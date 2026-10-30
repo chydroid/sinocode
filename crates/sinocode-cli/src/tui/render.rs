@@ -29,7 +29,10 @@ pub(super) fn chat_area_width(total_width: u16, side_panel: SidePanel) -> u16 {
 // =============================================================================
 
 /// 渲染 TUI 界面（`tui` 每帧调这一个入口，其余函数都是它的内部构件）
-pub(super) fn ui(f: &mut Frame, app: &App) {
+///
+/// 返回对话区可见行数（不含边框）：主循环存回 `App.chat_viewport`，让
+/// 键鼠滚动与渲染用同一个视口口径计算 `max_scroll`。
+pub(super) fn ui(f: &mut Frame, app: &App) -> u16 {
     // 根据右侧面板状态决定布局
     let right_constraint = match app.side_panel {
         SidePanel::Hidden => Constraint::Min(0),
@@ -92,6 +95,9 @@ pub(super) fn ui(f: &mut Frame, app: &App) {
             SidePanel::Hidden => {}
         }
     }
+
+    // 对话区可见行数（render_chat_area 的同一口径：减掉边框）
+    left_layout[1].height.saturating_sub(2)
 }
 
 /// 渲染任务图面板（规划 M5「对外暴露」→ TUI 消费入口）。
@@ -165,8 +171,7 @@ fn render_title_bar(f: &mut Frame, area: Rect, app: &App) {
         ),
     ]);
 
-    let paragraph =
-        Paragraph::new(title).style(Style::default().bg(Color::DarkGray).fg(Color::White));
+    let paragraph = Paragraph::new(title).style(Style::default().bg(Color::Black).fg(Color::White));
     f.render_widget(paragraph, area);
 }
 
@@ -193,10 +198,15 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
     let doc = &app.chat_cache.doc;
     let total_lines = doc.rows.len();
 
-    // 计算滚动
+    // 计算滚动：跟随态直接钉住底部（内容变长也不会把用户甩回顶部）；
+    // 手动态用用户偏移并夹在 `max_scroll` 内。
     let visible_height = area.height.saturating_sub(2) as usize; // 减去边框
     let max_scroll = total_lines.saturating_sub(visible_height);
-    let effective_scroll = app.scroll_offset.min(max_scroll);
+    let effective_scroll = if app.follow_bottom {
+        max_scroll
+    } else {
+        app.scroll_offset.min(max_scroll)
+    };
 
     let chat_block = Block::default()
         .borders(Borders::TOP)
@@ -440,7 +450,7 @@ const BAR_FOCUSED_DEFAULT: &str =
 const BAR_NORMAL_DEFAULT: &str =
     " ↑↓:滚动  o/O:工具卡片  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  i:编辑  q:退出";
 const BAR_EDITING_DEFAULT: &str =
-    " Enter/Ctrl+S:发送  Ctrl+←→:按词  ↑↓:移行  Ctrl+W/K/U/Y/Z:编辑  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  Ctrl+C:退出";
+    " Enter/Ctrl+S:发送  Ctrl+←→:按词  ↑↓:移行  Ctrl+W/K/U/Y/Z:编辑  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏";
 
 /// 绑定的展示名（提示条口径）：方向键用箭头字形，命名键首写大写；
 /// 带修饰键的字符按「Ctrl+S」惯例大写——裸字符保持原样（o 与 O 是

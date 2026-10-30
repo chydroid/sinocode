@@ -554,8 +554,9 @@ export default function Layout() {
         handleToggleFocusMode();
         return;
       }
-      // Ctrl+N - 新建会话（始终触发，即使在输入框内；由 ChatPanel 监听事件执行）
-      if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && (e.key === "n" || e.key === "N")) {
+      // 新建会话：Ctrl+N（Win/Linux）或 Cmd+N（Mac），始终触发（即使在输入框内）；
+      // 由 ChatPanel 监听 sinocode:new-session 事件执行
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === "n" || e.key === "N")) {
         e.preventDefault();
         window.dispatchEvent(new CustomEvent("sinocode:new-session"));
         return;

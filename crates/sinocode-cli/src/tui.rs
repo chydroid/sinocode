@@ -15,8 +15,9 @@
 
 use crossterm::{
     event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+        MouseEventKind,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -420,8 +421,14 @@ pub struct App {
     current_task_id: Option<String>,
 
     // ── 滚动 ──
-    /// 对话区滚动偏移
+    /// 对话区滚动偏移（距文档顶部；仅在手动滚动时参与渲染）
     scroll_offset: usize,
+    /// 是否跟随最新输出（默认开启）：流式输出只钉住底部，不覆盖用户的上滚
+    follow_bottom: bool,
+    /// 最近一帧对话区可见行数（渲染层 `ui` 回报，滚动边界/步进共用）
+    chat_viewport: usize,
+    /// 鼠标左键拖拽滚动的上一个行号
+    drag_row: Option<u16>,
 
     // ── 键位表（§9.2 #4 键位配置化）──
     /// 生效键位（默认表 + keybindings.json 覆盖）
@@ -577,6 +584,9 @@ impl App {
             task_host: None,
             current_task_id: None,
             scroll_offset: 0,
+            follow_bottom: true,
+            chat_viewport: 0,
+            drag_row: None,
             keymap: keymap::Keymap::default_map(),
             chat_cache: ChatCache {
                 key: ChatCacheKey {
@@ -612,7 +622,7 @@ impl App {
     fn push_notice(&mut self, text: &str) {
         self.messages
             .push(ChatMessage::assistant(format!("[系统] {}", text)));
-        self.scroll_offset = 0;
+        self.follow_to_bottom();
     }
 
     /// TUI 斜杠命令（对标 pi 的 TUI 命令层）
@@ -649,6 +659,7 @@ impl App {
                 self.diff_content.clear();
                 self.stream_tool_preview.clear();
                 self.scroll_offset = 0;
+                self.follow_bottom = true;
                 self.undo_stack = tui_edit::UndoStack::default();
                 self.push_notice("对话历史已清空：后续回复不再引用之前的任何内容。");
             }
@@ -661,11 +672,15 @@ impl App {
                 return false;
             }
             _ => {
-                self.push_notice(&format!(
+                let mut notice = format!(
                     "TUI 暂不支持命令「{}」（参数已忽略：{}）。可用命令见 /help；\
                      该命令在 CLI 模式或 GUI 下可用。",
                     command, args
-                ));
+                );
+                if let Some(s) = sinocode_core::slash_commands::suggest_command(&command) {
+                    notice.push_str(&format!("你是要输入 {} 吗？", s));
+                }
+                self.push_notice(&notice);
             }
         }
         true
@@ -859,7 +874,112 @@ impl App {
         self.stream_tool_preview.clear();
         self.messages
             .push(ChatMessage::assistant("[本轮推理已被用户停止]"));
-        self.scroll_offset = 0;
+        self.follow_to_bottom();
+    }
+
+    // ── 对话区滚动 ──
+    //
+    // 两个口径分工：`scroll_offset` 是距文档顶部的物理行偏移（渲染层
+    // `Paragraph::scroll` 用），`follow_bottom` 是「是否跟随最新输出」。
+    // 流式输出期间只可能发生「底部在长高」，跟随态由渲染层直接取
+    // `max_scroll`，绝不再把用户的 `scroll_offset` 清零——那会把视口钉回
+    // 文档顶部，输出越多越看不到最新内容（原 bug）。
+
+    /// 当前文档的最大滚动偏移（物理行口径）
+    fn max_scroll(&self) -> usize {
+        self.chat_cache
+            .doc
+            .rows
+            .len()
+            .saturating_sub(self.chat_viewport)
+    }
+
+    /// 回到并保持跟随最新输出
+    fn follow_to_bottom(&mut self) {
+        self.follow_bottom = true;
+        self.scroll_offset = self.max_scroll();
+    }
+
+    /// 每帧渲染前校正滚动位置（跟随态取底部；手动态越界则夹住并恢复跟随）
+    fn settle_scroll(&mut self) {
+        let max = self.max_scroll();
+        if self.follow_bottom || self.scroll_offset >= max {
+            self.scroll_offset = max;
+            self.follow_bottom = true;
+        }
+    }
+
+    /// 渲染层回报对话区可见行数（`render::ui` 的返回值）
+    fn note_chat_viewport(&mut self, rows: u16) {
+        self.chat_viewport = rows as usize;
+    }
+
+    /// 已回到底部（或内容本来就不足一屏）时恢复跟随
+    ///
+    /// 在应用事件改写内容**之前**调用：此时 `max_scroll` 还是用户看到的
+    /// 那一帧的口径，能正确判断「用户是否停在底部」。
+    fn adopt_bottom_if_at_bottom(&mut self) {
+        if !self.follow_bottom && self.scroll_offset >= self.max_scroll() {
+            self.follow_bottom = true;
+        }
+    }
+
+    /// 手动向上滚动 `lines` 行；从跟随态开始滚动时先锚定当前底部
+    fn scroll_up(&mut self, lines: usize) {
+        if lines == 0 {
+            return;
+        }
+        let max = self.max_scroll();
+        let current = if self.follow_bottom {
+            max
+        } else {
+            self.scroll_offset.min(max)
+        };
+        self.scroll_offset = current.saturating_sub(lines);
+        // 内容不足一屏时「上滚」没有意义，保持跟随
+        self.follow_bottom = self.scroll_offset >= max;
+    }
+
+    /// 手动向下滚动 `lines` 行；到底后恢复跟随最新输出
+    fn scroll_down(&mut self, lines: usize) {
+        if lines == 0 {
+            return;
+        }
+        let max = self.max_scroll();
+        let current = if self.follow_bottom {
+            max
+        } else {
+            self.scroll_offset.min(max)
+        };
+        self.scroll_offset = current.saturating_add(lines).min(max);
+        self.follow_bottom = self.scroll_offset >= max;
+    }
+
+    /// 处理鼠标事件：滚轮滚动对话区，左键拖拽按行差滚动
+    ///
+    /// 鼠标捕获开启后终端不再把拖拽交给原生文本选择（这是让滚轮/拖拽可用的
+    /// 必要代价；多数终端可按住 Shift 临时恢复选择）。其它按钮与移动忽略。
+    fn handle_mouse_event(&mut self, mouse: MouseEvent) {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.scroll_up(3),
+            MouseEventKind::ScrollDown => self.scroll_down(3),
+            MouseEventKind::Down(MouseButton::Left) => self.drag_row = Some(mouse.row),
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let Some(last) = self.drag_row else {
+                    self.drag_row = Some(mouse.row);
+                    return;
+                };
+                // 抓住内容往上拖 = 看更下面的输出，反之亦然
+                if mouse.row < last {
+                    self.scroll_down((last - mouse.row) as usize);
+                } else if mouse.row > last {
+                    self.scroll_up((mouse.row - last) as usize);
+                }
+                self.drag_row = Some(mouse.row);
+            }
+            MouseEventKind::Up(_) => self.drag_row = None,
+            _ => {}
+        }
     }
 
     /// 处理键盘事件
@@ -1006,6 +1126,7 @@ impl App {
         // 文档，流式变化期最多滞后一帧。
         if let Some(row) = self.chat_cache.doc.card_row(ids[next]) {
             self.scroll_offset = row;
+            self.follow_bottom = false;
         }
     }
 
@@ -1050,13 +1171,13 @@ impl App {
                 return false;
             }
         } else if self.keymap.is(&key, TuiAction::ScrollUp) {
-            self.scroll_offset = self.scroll_offset.saturating_sub(1);
+            self.scroll_up(1);
         } else if self.keymap.is(&key, TuiAction::ScrollDown) {
-            self.scroll_offset = self.scroll_offset.saturating_add(1);
+            self.scroll_down(1);
         } else if self.keymap.is(&key, TuiAction::PageUp) {
-            self.scroll_offset = self.scroll_offset.saturating_sub(10);
+            self.scroll_up(10);
         } else if self.keymap.is(&key, TuiAction::PageDown) {
-            self.scroll_offset = self.scroll_offset.saturating_add(10);
+            self.scroll_down(10);
         } else if self.keymap.is(&key, TuiAction::FocusNextCard) {
             self.focus_card(true);
         } else if self.keymap.is(&key, TuiAction::FocusPrevCard) {
@@ -1091,7 +1212,9 @@ impl App {
             // 多行输入（§9.18）：换行是普通字符插入，undo 帧由 insert_char 压
             self.insert_char('\n');
         } else if self.keymap.is(&key, TuiAction::QuitEditing) {
-            return false;
+            // Ctrl+C 不再直接退出 TUI：提示用户使用 /exit 退出
+            self.push_notice("请使用/exit来退出");
+            return true;
         } else if self.keymap.is(&key, TuiAction::ClearScreen) {
             self.clear_screen();
         } else if self.keymap.is(&key, TuiAction::TogglePlan) {
@@ -1122,9 +1245,9 @@ impl App {
         } else if self.keymap.is(&key, TuiAction::MoveLineDown) {
             self.move_line_or_scroll(1);
         } else if self.keymap.is(&key, TuiAction::PageUp) {
-            self.scroll_offset = self.scroll_offset.saturating_sub(10);
+            self.scroll_up(10);
         } else if self.keymap.is(&key, TuiAction::PageDown) {
-            self.scroll_offset = self.scroll_offset.saturating_add(10);
+            self.scroll_down(10);
         } else {
             match key.code {
                 KeyCode::Char(c) => {
@@ -1175,7 +1298,7 @@ impl App {
 
     /// ↑↓：编辑态在缓冲内上/下移一行（§9.18 边界①），已在首/末行时回退成
     /// 滚动对话——单行输入下的行为与移行实现之前逐字节一致。
-    /// 回退滚动沿用「生成中不滚」的守卫（§9.5：流式跟随会吃掉手动滚动）。
+    /// 滚动与生成态无关：手动上滚由 `follow_bottom` 保护，不会被流式输出抢走。
     fn move_line_or_scroll(&mut self, delta: isize) {
         if let Some(pos) =
             tui_edit::move_line(&self.input, self.cursor_position, delta, &self.pasted)
@@ -1183,14 +1306,11 @@ impl App {
             self.cursor_position = pos;
             return;
         }
-        if self.is_generating {
-            return;
-        }
-        self.scroll_offset = if delta < 0 {
-            self.scroll_offset.saturating_sub(1)
+        if delta < 0 {
+            self.scroll_up(1);
         } else {
-            self.scroll_offset.saturating_add(1)
-        };
+            self.scroll_down(1);
+        }
     }
 
     /// Ctrl+←：退回上一个词的起点（落进占位符内部时收到标记起点）
@@ -1367,11 +1487,14 @@ impl App {
         self.diff_content.clear();
         self.total_prompt_tokens = 0;
         self.total_completion_tokens = 0;
-        self.scroll_offset = 0;
+        self.follow_to_bottom();
     }
 
     /// 处理应用事件
     fn handle_app_event(&mut self, event: AppEvent) {
+        // 应用事件会改写对话内容：先按「用户看到的最后一帧」判断是否停在
+        // 底部，停着就恢复跟随；用户上滚过则保持原位，不被新输出拖走。
+        self.adopt_bottom_if_at_bottom();
         match event {
             AppEvent::StreamToken(token) => {
                 // 首个正文 token 到达表示思考阶段结束，清空 thinking 区块
@@ -1379,13 +1502,9 @@ impl App {
                     self.current_thinking.clear();
                 }
                 self.current_output.push_str(&token);
-                // 自动滚动到底部
-                self.scroll_offset = 0;
             }
             AppEvent::StreamThinking(thinking) => {
                 self.current_thinking.push_str(&thinking);
-                // 自动滚动到底部
-                self.scroll_offset = 0;
             }
             AppEvent::StreamToolCallDelta {
                 index,
@@ -2257,18 +2376,30 @@ struct TerminalGuard;
 
 impl TerminalGuard {
     /// 初始化终端（进入 raw 模式和备用屏幕；开启 bracketed paste——
-    /// 否则粘贴多行文本时每个 `\n` 都会变成 Enter 逐行发送）
+    /// 否则粘贴多行文本时每个 `\n` 都会变成 Enter 逐行发送；开启鼠标捕获——
+    /// 否则滚轮/拖拽只会在终端本地生效，事件根本到不了对话区）
     fn init() -> anyhow::Result<Self> {
         enable_raw_mode()?;
-        execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+        execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            EnableMouseCapture
+        )?;
         Ok(Self)
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        // 恢复终端状态
-        execute!(io::stdout(), LeaveAlternateScreen, DisableBracketedPaste).unwrap_or_else(|e| {
+        // 恢复终端状态（顺序与 init 相反，鼠标捕获最后关闭）
+        execute!(
+            io::stdout(),
+            LeaveAlternateScreen,
+            DisableBracketedPaste,
+            DisableMouseCapture
+        )
+        .unwrap_or_else(|e| {
             eprintln!("恢复终端失败: {}", e);
         });
         disable_raw_mode().unwrap_or_else(|e| {
@@ -2330,7 +2461,8 @@ pub async fn run_tui(
             let _ = crossterm::execute!(
                 std::io::stdout(),
                 crossterm::terminal::LeaveAlternateScreen,
-                crossterm::event::DisableBracketedPaste
+                crossterm::event::DisableBracketedPaste,
+                crossterm::event::DisableMouseCapture
             );
             let _ = crossterm::terminal::disable_raw_mode();
             default_hook(info);
@@ -2417,10 +2549,16 @@ pub async fn run_tui(
         // 折行宽度与渲染布局共用同一来源（render::chat_area_width）
         let term_width = terminal.size()?.width;
         app.sync_chat_cache(render::chat_area_width(term_width, app.side_panel));
-        // 渲染
-        terminal.draw(|f| render::ui(f, &app))?;
+        // 跟随态把偏移钉到最新底部；手动态只夹住越界值（绝不清零）
+        app.settle_scroll();
+        // 渲染；`ui` 回报对话区实际可见行数，供滚动步进与边界使用
+        let mut chat_viewport = 0u16;
+        terminal.draw(|f| {
+            chat_viewport = render::ui(f, &app);
+        })?;
+        app.note_chat_viewport(chat_viewport);
 
-        // 处理事件（键盘 + 粘贴 + 应用事件）
+        // 处理事件（键盘 + 粘贴 + 鼠标 + 应用事件）
         // 使用 poll 避免阻塞，以便同时处理 channel 消息
         if event::poll(std::time::Duration::from_millis(50))? {
             match event::read()? {
@@ -2430,6 +2568,7 @@ pub async fn run_tui(
                     }
                 }
                 Event::Paste(text) => app.handle_paste(text),
+                Event::Mouse(mouse) => app.handle_mouse_event(mouse),
                 _ => {}
             }
         }

@@ -1157,6 +1157,160 @@ pub fn list_commands_with_category() -> Vec<CommandInfo> {
         .collect()
 }
 
+/// 返回所有「候选命令名」（不含前导 `/`）的集合。
+///
+/// 合并两类来源，保证 `suggest_command` 的纠错面与 `/help` 实际可用命令一致：
+/// - 核心枚举命令（`SlashCommand::name()`，与 GUI 自动补全等源）；
+/// - CLI 专属字面量命令（`/exit`、`/q`、`/model`、`/plan` 等不进核心枚举的）。
+fn candidate_command_names() -> std::collections::HashSet<String> {
+    let mut set: std::collections::HashSet<String> = SlashCommand::builtin_commands()
+        .iter()
+        .map(|c| c.name().to_string())
+        .collect();
+    // CLI 专属命令（与 slash/mod.rs 的 match 分支及 /help 文案保持一致）
+    for extra in [
+        "exit",
+        "quit",
+        "q",
+        "help",
+        "h",
+        "?",
+        "model",
+        "models",
+        "mode",
+        "plan",
+        "approve",
+        "reject",
+        "showplan",
+        "resume",
+        "ambient",
+        "recap",
+        "think",
+        "fast",
+        "normal",
+        "high",
+        "ultra",
+        "review",
+        "simplify",
+        "init",
+        "status",
+        "checkpoints",
+        "sessions",
+        "preview",
+        "schedule",
+        "loop",
+        "task-graph",
+        "style",
+        "batch",
+        "context",
+        "tools-audit",
+        "agents",
+        "agent",
+        "plugin",
+        "permissions",
+        "memory",
+        "hooks",
+        "mcp",
+        "trust",
+        "history",
+    ] {
+        set.insert(extra.to_string());
+    }
+    set
+}
+
+/// 计算两个字符串的受限 Damerau-Levenshtein（OSA）距离。
+///
+/// 在普通 Levenshtein（插入/删除/替换各计 1）基础上，额外允许一次
+/// 「相邻字符交换」只计 1 次编辑，这样 `eixt`↔`exit`、`looop`↔`loop` 这类
+/// 常见手误能被识别和纠正。取 `char` 维度以确保对 Unicode 正确。
+fn damerau_levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let (n, m) = (a.len(), b.len());
+    if n == 0 {
+        return m;
+    }
+    if m == 0 {
+        return n;
+    }
+    let mut d = vec![vec![0usize; m + 1]; n + 1];
+    for i in 0..=n {
+        d[i][0] = i;
+    }
+    for j in 0..=m {
+        d[0][j] = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            let sub = d[i - 1][j - 1] + cost;
+            let ins = d[i][j - 1] + 1;
+            let del = d[i - 1][j] + 1;
+            let mut dist = sub.min(ins).min(del);
+            // 相邻交换：a[i-1] 与 a[i-2] 被 b[j-2] 与 b[j-1] 对调
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                let trans = d[i - 2][j - 2] + 1;
+                dist = dist.min(trans);
+            }
+            d[i][j] = dist;
+        }
+    }
+    d[n][m]
+}
+
+/// 用户输入了未知斜杠命令时，给出最可能的正确命令（含前导 `/`）。
+///
+/// 适用于「命令级容错」：例如 `/eixt` → `Some("/exit")`、`/clera` → `Some("/clear")`。
+/// 超过两处编辑差异（或输入过短）时返回 `None`，避免乱猜。
+///
+/// `typed` 可带或不带前导 `/`，大小写不敏感；函数只建议命中的候选，
+/// 不会建议用户已输入的内容本身。
+pub fn suggest_command(typed: &str) -> Option<String> {
+    let raw = typed.trim().trim_start_matches('/');
+    let normalized: String = raw.to_lowercase();
+    if normalized.len() < 2 {
+        return None;
+    }
+    let candidates = candidate_command_names();
+    if candidates.contains(&normalized) {
+        // 命中已知命令（无视大小写）。
+        // 原样已是规范小写写法（如 /exit）→ 不算拼错，不提示；
+        // 只是大小写写错（如 /EXIT、/Help）→ 提示规范写法。
+        if !raw.chars().any(|c| c.is_uppercase()) {
+            return None;
+        }
+        return Some(format!("/{}", normalized));
+    }
+    // 阈值：短命令（≤6 字符，如 exit/q/clear）容忍 2 处差异；
+    // 较长命令容忍 3 处，避免拼写残半也强行纠错。
+    let threshold = if normalized.len() <= 6 { 2 } else { 3 };
+    let mut best: Option<(usize, String)> = None;
+    for cand in &candidates {
+        let dist = damerau_levenshtein(&normalized, cand);
+        if dist == 0 || dist > threshold {
+            continue;
+        }
+        let replace = match &best {
+            None => true,
+            Some((bd, bn)) => {
+                if dist < *bd {
+                    true
+                } else if dist == *bd {
+                    // 距离相等：确定性 tie-break——更短优先，再字典序更小
+                    cand.len() < bn.len() || (cand.len() == bn.len() && cand < bn)
+                } else {
+                    false
+                }
+            }
+        };
+        if replace {
+            best = Some((dist, cand.clone()));
+        }
+    }
+    best.map(|(_, name)| format!("/{}", name))
+}
+
 // =============================================================================
 // 单元测试
 // =============================================================================
@@ -1862,5 +2016,46 @@ mod tests {
                 assert_eq!(cmd.category, "utility");
             }
         }
+    }
+
+    #[test]
+    fn test_suggest_command_transposition() {
+        // 相邻字符交换（ei↔ie）应被纠正为 /exit
+        assert_eq!(suggest_command("/eixt"), Some("/exit".to_string()));
+        assert_eq!(suggest_command("eixt"), Some("/exit".to_string()));
+    }
+
+    #[test]
+    fn test_suggest_command_single_delete() {
+        assert_eq!(suggest_command("/exi"), Some("/exit".to_string()));
+        assert_eq!(suggest_command("/clera"), Some("/clear".to_string()));
+    }
+
+    #[test]
+    fn test_suggest_command_case_insensitive() {
+        assert_eq!(suggest_command("/EXIT"), Some("/exit".to_string()));
+        assert_eq!(suggest_command("/Clear"), Some("/clear".to_string()));
+    }
+
+    #[test]
+    fn test_suggest_command_exact_no_suggestion() {
+        // 精确命中已知命令不应给出「你是要输入」提示
+        assert_eq!(suggest_command("/exit"), None);
+        assert_eq!(suggest_command("/clear"), None);
+    }
+
+    #[test]
+    fn test_suggest_command_too_different() {
+        assert_eq!(suggest_command("/xyzqwert"), None);
+        assert_eq!(suggest_command("/z"), None);
+        assert_eq!(suggest_command(""), None);
+    }
+
+    #[test]
+    fn test_suggest_command_longer_command() {
+        assert_eq!(
+            suggest_command("/diagostics"),
+            Some("/diagnostics".to_string())
+        );
     }
 }

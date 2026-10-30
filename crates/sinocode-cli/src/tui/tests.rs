@@ -129,6 +129,22 @@ fn test_app() -> App {
     )
 }
 
+/// 给 App 装一份假对话文档并置于跟随底部：`rows` 物理行、`viewport` 可见行
+fn seed_scroll(app: &mut App, rows: usize, viewport: usize) {
+    app.chat_cache.doc.rows = vec![super::rows::CachedRow::empty(); rows];
+    app.chat_viewport = viewport;
+    app.follow_to_bottom();
+}
+
+fn mouse(kind: MouseEventKind, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column: 0,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
 }
@@ -851,20 +867,23 @@ fn up_down_fall_back_to_scrolling_when_no_line_is_left() {
     let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
     // 单行输入是 §9.18 之前 ↑↓ 的唯一形态：行为逐字节保持
     set_input(&mut app, "hello", 5);
-    app.scroll_offset = 4;
+    seed_scroll(&mut app, 20, 10); // max_scroll = 10，视口停在底部
 
     app.handle_editing_mode(key(KeyCode::Up), &tx);
-    assert_eq!(app.scroll_offset, 3, "已在首行 → ↑ 回退成滚动对话");
+    assert_eq!(app.scroll_offset, 9, "已在首行 → ↑ 回退成滚动对话");
+    assert!(!app.follow_bottom, "上滚后应脱离跟随，流式输出不得覆盖");
     assert_eq!(app.cursor_position, 5, "回退不该动光标");
 
     app.handle_editing_mode(key(KeyCode::Down), &tx);
     app.handle_editing_mode(key(KeyCode::Down), &tx);
-    assert_eq!(app.scroll_offset, 5, "已在末行 → ↓ 同样回退成滚动");
+    assert_eq!(app.scroll_offset, 10, "已在末行 → ↓ 同样回退成滚动");
+    assert!(app.follow_bottom, "滚回底部后恢复跟随最新输出");
 
-    // 回退滚动沿用「生成中不滚」的守卫（§9.5：流式跟随会吃掉手动滚动）
+    // 生成中也能手动滚动（流式输出不再把 offset 清零）
     app.is_generating = true;
     app.handle_editing_mode(key(KeyCode::Up), &tx);
-    assert_eq!(app.scroll_offset, 5, "生成中不该抢走手动滚动");
+    assert_eq!(app.scroll_offset, 9, "生成中上滚位置必须保留");
+    assert!(!app.follow_bottom);
 
     // 但移行本身不受 is_generating 影响——改的是自己的草稿，不是视图
     set_input(&mut app, "aaa\nbbb", 4);
@@ -877,11 +896,61 @@ fn page_up_and_down_still_scroll_while_editing() {
     let mut app = test_app();
     let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
     set_input(&mut app, "aaa\nbbb", 4);
-    app.scroll_offset = 3;
+    seed_scroll(&mut app, 20, 10);
 
     app.handle_editing_mode(key(KeyCode::PageUp), &tx);
     assert_eq!(app.scroll_offset, 0, "翻页键仍归滚动（↑↓ 移行不占用它）");
     assert_eq!(app.cursor_position, 4, "翻页不该动光标");
+}
+
+#[test]
+fn mouse_wheel_scrolls_and_returning_to_bottom_resumes_follow() {
+    let mut app = test_app();
+    seed_scroll(&mut app, 30, 10); // max_scroll = 20
+
+    app.handle_mouse_event(mouse(MouseEventKind::ScrollUp, 5));
+    assert_eq!(app.scroll_offset, 17, "滚轮上滚 3 行");
+    assert!(!app.follow_bottom, "上滚后脱离跟随");
+
+    app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, 5));
+    assert_eq!(app.scroll_offset, 20, "滚轮下滚到底并被 max_scroll 夹住");
+    assert!(app.follow_bottom, "回到底部恢复跟随");
+}
+
+#[test]
+fn mouse_drag_scrolls_by_row_delta() {
+    let mut app = test_app();
+    seed_scroll(&mut app, 30, 10);
+
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 10));
+    app.handle_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), 13));
+    assert_eq!(app.scroll_offset, 17, "往下拖动内容 → 查看更早的输出");
+    assert!(!app.follow_bottom);
+
+    app.handle_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), 10));
+    assert_eq!(app.scroll_offset, 20, "往上拖动内容 → 回到最新输出");
+    assert!(app.follow_bottom);
+
+    app.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), 10));
+    assert!(app.drag_row.is_none(), "松开左键后结束拖拽");
+}
+
+#[test]
+fn streaming_output_does_not_steal_manual_scroll() {
+    let mut app = test_app();
+    seed_scroll(&mut app, 30, 10);
+    app.handle_mouse_event(mouse(MouseEventKind::ScrollUp, 5));
+    let pinned = app.scroll_offset;
+
+    for _ in 0..5 {
+        app.handle_app_event(AppEvent::StreamToken("新输出".into()));
+    }
+
+    assert_eq!(
+        app.scroll_offset, pinned,
+        "流式输出不得重置手动滚动位置（原 bug：每个 token 都把 offset 清零）"
+    );
+    assert!(!app.follow_bottom, "用户仍在阅读历史，不该被拖回底部");
 }
 
 #[test]

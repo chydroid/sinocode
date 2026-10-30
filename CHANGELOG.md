@@ -6,6 +6,23 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.528] — 2026-10-30
+
+本轮聚焦 TUI/CLI 交互的 `Ctrl+C` 退出行为与界面细节，并补齐 GUI 新建会话快捷键的 Mac 适配与斜杠命令容错：TUI/CLI 里 `Ctrl+C` 不再直接退出，改为提示「请使用 /exit 来退出」（保留运行态中断与 Esc 停止本轮的语义）；TUI 底部编辑态提示条移除「Ctrl+C:退出」以与新行为一致；标题栏背景由灰色改为近黑；GUI 新建会话快捷键 `Ctrl+N` 增加 Mac `Cmd+N` 支持；未知斜杠命令（如 `/eixt`）会提示「你是要输入 /exit 吗？」。
+
+验证：`cargo test -p sinocode-cli` 全绿（194 项，含快捷键提示条断言更新）；`cargo test -p sinocode-core` 含 `suggest_command` 单测（相邻交换/删字/大小写/精确不提示/过长不提示等 6 例）；GUI `npx tsc --noEmit` 通过。
+
+### 修复
+
+- **TUI/CLI 交互 `Ctrl+C` 不再退出**（`crates/sinocode-cli/src/interactive.rs`、`tui.rs`）：CLI 交互模式空闲态按 `Ctrl+C` 由原「再见！+ 退出」改为打印「请使用/exit来退出」并继续循环；TUI 编辑态 `Ctrl+C`（`QuitEditing`）由原直接退出 TUI 改为在对话区弹出系统提示「请使用/exit来退出」并留在编辑态。运行态的中断逻辑（CLI select 分支取消 token、TUI Esc 停止本轮）保持不变——`/exit`、`/quit`、`/q` 仍是正式退出入口。
+- **TUI 底部提示条移除「Ctrl+C:退出」**（`crates/sinocode-cli/src/tui/render.rs`、`render_tests.rs`）：编辑态 `BAR_EDITING_DEFAULT` 去掉末尾 `Ctrl+C:退出`，同步更新对应单元测试断言，与新行为保持一致。
+- **TUI 标题栏背景改近黑**（`crates/sinocode-cli/src/tui/render.rs`）：顶部标题栏（第一行）背景由 `Color::DarkGray` 改为 `Color::Black`，消除原本偏灰的条带。
+
+### 新功能
+
+- **GUI 新建会话快捷键支持 Mac `Cmd+N`**（`gui/src/components/Layout.tsx`）：原仅 `Ctrl+N`（Win/Linux）扩展为同时识别 `metaKey`，即 Mac 上 `Cmd+N` 也可新建会话；触发仍 `preventDefault` 并派发 `sinocode:new-session` 事件，由 `ChatPanel` 监听执行（复用「Agent 运行中禁止新建」拦截）。已确认 `src-tauri` 无 `Menu`/`accelerator` 绑定 `Cmd+N`，不会被 OS 菜单抢走。
+- **未知斜杠命令相似纠错提示**（`sinocode-core/src/slash_commands.rs` 新增 `suggest_command`，接线至 `crates/sinocode-cli/src/slash/mod.rs` 与 `tui.rs`）：用户输入拼写近似但不存在的命令时，给出「你是要输入 /xxx 吗？」的人性化提示。采用 Damerau-Levenshtein（容忍相邻字符交换，如 `eixt`↔`exit`），候选集覆盖核心枚举命令与 CLI 专属字面量（`/exit`、`/q`、`/model`、`/plan` 等，与 `/help` 文案一致）；短命令容忍 2 处差异、长命令容忍 3 处，精确命中或差异过大则不强猜。CLI 三处未知命令分支（含 `/help <topic>`）与 TUI 未知命令分支均接入。
+
 ## [1.0.527] — 2026-10-30
 
 本轮以 Pi 的 TUI/CLI 行为为参照做了一次系统性对齐：TUI 有了自己的本地斜杠命令层（不再把 `/xxx` 当普通文本发给模型），生成中 Esc 只停本轮而不是退出；`/goal set` 从「提示词增强」升级为真正注册到 Goal Gate；CLI/GUI 的 `/export`、`/rewind`、`/cost`、自定义命令不再空转；配置与 provider 写盘改为作用域感知，堵住跨作用域明文密钥物化。
