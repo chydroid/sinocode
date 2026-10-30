@@ -5,6 +5,7 @@
 // 这一层不写规则、不改状态。拆成子模块而不是新 crate：渲染函数要读 `App` 的
 // 私有字段，子模块天然看得见，不必为此把字段改成 pub(crate) 而对全 crate 开放。
 
+use super::component::Component;
 use super::*;
 use unicode_width::UnicodeWidthStr;
 
@@ -28,11 +29,20 @@ pub(super) fn chat_area_width(total_width: u16, side_panel: SidePanel) -> u16 {
 // 渲染
 // =============================================================================
 
+/// 一帧渲染产出的几何信息（主循环存回 `App`，键鼠/滚动条/搜索定位共用）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FrameInfo {
+    /// 对话区可见行数（不含边框）
+    pub viewport_rows: u16,
+    /// 对话区内容矩形（滚动条就贴在它最右列）
+    pub chat_inner: Rect,
+}
+
 /// 渲染 TUI 界面（`tui` 每帧调这一个入口，其余函数都是它的内部构件）
 ///
-/// 返回对话区可见行数（不含边框）：主循环存回 `App.chat_viewport`，让
-/// 键鼠滚动与渲染用同一个视口口径计算 `max_scroll`。
-pub(super) fn ui(f: &mut Frame, app: &App) -> u16 {
+/// 返回对话区几何（[`FrameInfo`]）：主循环存回 `App.chat_viewport` 与
+/// `App.chat_inner`，让键鼠滚动、滚动条拖拽、搜索定位与渲染用同一视口口径。
+pub(super) fn ui(f: &mut Frame, app: &App) -> FrameInfo {
     // 根据右侧面板状态决定布局
     let right_constraint = match app.side_panel {
         SidePanel::Hidden => Constraint::Min(0),
@@ -78,26 +88,98 @@ pub(super) fn ui(f: &mut Frame, app: &App) -> u16 {
         ])
         .split(left_area);
 
-    render_title_bar(f, left_layout[0], app);
-    render_chat_area(f, left_layout[1], app);
+    // 各区域都是 `Component`：布局定矩形，组件只画（组件实现见下方）
+    TitleBar.render(f, left_layout[0], app);
+    ChatView.render(f, left_layout[1], app);
     if show_approval {
-        render_approval_bar(f, left_layout[2], app);
+        ApprovalBar.render(f, left_layout[2], app);
     }
-    render_input_box(f, left_layout[3], app);
-    render_shortcut_bar(f, left_layout[4], app);
+    EditorHost.render(f, left_layout[3], app);
+    ShortcutBar.render(f, left_layout[4], app);
 
-    // 右侧面板
-    if app.side_panel != SidePanel::Hidden {
-        match app.side_panel {
-            SidePanel::Token => render_token_panel(f, right_area, app),
-            SidePanel::Diff => render_diff_panel(f, right_area, app),
-            SidePanel::TaskGraph => render_task_graph_panel(f, right_area, app),
-            SidePanel::Hidden => {}
-        }
+    // 右侧面板（Component，按需绘制）
+    match app.side_panel {
+        SidePanel::Token => TokenPanel.render(f, right_area, app),
+        SidePanel::Diff => DiffPanel.render(f, right_area, app),
+        SidePanel::TaskGraph => TaskGraphPanel.render(f, right_area, app),
+        SidePanel::Hidden => {}
     }
 
-    // 对话区可见行数（render_chat_area 的同一口径：减掉边框）
-    left_layout[1].height.saturating_sub(2)
+    // 对话区几何：可见行数（render_chat_area 的同一口径：减掉边框）+ 内容矩形
+    let chat_area = left_layout[1];
+    FrameInfo {
+        viewport_rows: chat_area.height.saturating_sub(2),
+        chat_inner: Rect {
+            x: chat_area.x,
+            y: chat_area.y.saturating_add(1),
+            width: chat_area.width,
+            height: chat_area.height.saturating_sub(1),
+        },
+    }
+}
+
+// ── UI 组件（`Component` 的区域实现；绘制逻辑即下方各 render_* 函数）──
+//
+// 零大小结构体 + 一段委托，把「区域绘制」纳入统一的 `Component` 接口：`ui()`
+// 布局定矩形，组件只画。加新面板 = 实现一个 Component，不动 `ui()`（结构价值）。
+// 绘制逻辑**不动**（render_tests 逐帧锁着输出），此处只套统一接口。
+
+pub(super) struct TitleBar;
+impl Component for TitleBar {
+    fn render(&self, f: &mut Frame, area: Rect, app: &App) {
+        render_title_bar(f, area, app);
+    }
+}
+
+pub(super) struct ChatView;
+impl Component for ChatView {
+    fn render(&self, f: &mut Frame, area: Rect, app: &App) {
+        render_chat_area(f, area, app);
+    }
+}
+
+pub(super) struct ApprovalBar;
+impl Component for ApprovalBar {
+    fn render(&self, f: &mut Frame, area: Rect, app: &App) {
+        render_approval_bar(f, area, app);
+    }
+}
+
+/// 输入框宿主（Pi `EditorHost`）：多行编辑缓冲 + 光标 + 粘贴占位渲染
+pub(super) struct EditorHost;
+impl Component for EditorHost {
+    fn render(&self, f: &mut Frame, area: Rect, app: &App) {
+        render_input_box(f, area, app);
+    }
+}
+
+/// 状态/快捷键栏（Pi `StatusBar`）
+pub(super) struct ShortcutBar;
+impl Component for ShortcutBar {
+    fn render(&self, f: &mut Frame, area: Rect, app: &App) {
+        render_shortcut_bar(f, area, app);
+    }
+}
+
+pub(super) struct TokenPanel;
+impl Component for TokenPanel {
+    fn render(&self, f: &mut Frame, area: Rect, app: &App) {
+        render_token_panel(f, area, app);
+    }
+}
+
+pub(super) struct DiffPanel;
+impl Component for DiffPanel {
+    fn render(&self, f: &mut Frame, area: Rect, app: &App) {
+        render_diff_panel(f, area, app);
+    }
+}
+
+pub(super) struct TaskGraphPanel;
+impl Component for TaskGraphPanel {
+    fn render(&self, f: &mut Frame, area: Rect, app: &App) {
+        render_task_graph_panel(f, area, app);
+    }
 }
 
 /// 渲染任务图面板（规划 M5「对外暴露」→ TUI 消费入口）。
@@ -210,16 +292,86 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
 
     let chat_block = Block::default()
         .borders(Borders::TOP)
-        .border_style(Style::default().fg(Color::DarkGray));
+        .border_style(Style::default().fg(app.theme.border));
 
     // 行内容已预折（chat_doc → wrap，§9.2 #5）且为自管行类型（rows.rs，
     // §9.14 边界 3）：`borrow_rows` 以 Cow::Borrowed 借用缓存里的 Rc<str>——
-    // 字符串零拷贝，每帧只剩每行一个 Vec<Span> 骨架分配
-    let paragraph = Paragraph::new(super::rows::borrow_rows(&doc.rows))
+    // 字符串零拷贝，每帧只剩每行一个 Vec<Span> 骨架分配。
+    // 文本选区激活时改用 `highlighted_lines`（选中段加背景，选区瞬态）。
+    let mut lines = match &app.selection {
+        Some(sel) => selection::highlighted_lines(&doc.rows, sel),
+        None => super::rows::borrow_rows(&doc.rows),
+    };
+    // 全文搜索高亮：命中行加背景，当前命中更强（Pi transcript search 同款）
+    if !app.search_matches.is_empty() {
+        let current = app.search_matches.get(app.search_current).copied();
+        for (i, line) in lines.iter_mut().enumerate() {
+            if app.search_matches.contains(&i) {
+                let bg = if Some(i) == current {
+                    app.theme.search_current
+                } else {
+                    app.theme.search_other
+                };
+                line.style = line.style.bg(bg);
+            }
+        }
+    }
+    let paragraph = Paragraph::new(lines)
         .block(chat_block)
         .scroll((effective_scroll as u16, 0));
 
     f.render_widget(paragraph, area);
+
+    // 滚动条 + 「回到底部」提示（借鉴 Pi ScrollView：auto 滚动条 + Jump to latest）
+    // 只在内容溢出视口时画；提示只在脱离跟随（用户在翻历史）时出现，
+    // 不遮挡「正在跟随最新输出」的常规视野。
+    if total_lines > visible_height {
+        let inner = Rect {
+            x: area.x,
+            y: area.y.saturating_add(1),
+            width: area.width,
+            height: area.height.saturating_sub(1),
+        };
+        if inner.height > 0 && inner.width > 1 {
+            let bar_area = Rect {
+                x: inner.x + inner.width - 1,
+                y: inner.y,
+                width: 1,
+                height: inner.height,
+            };
+            let mut state = ScrollbarState::new(total_lines)
+                .position(effective_scroll)
+                .viewport_content_length(visible_height);
+            f.render_stateful_widget(
+                Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .begin_symbol(None)
+                    .end_symbol(None)
+                    .thumb_style(Style::default().fg(Color::White))
+                    .track_style(Style::default().fg(Color::DarkGray)),
+                bar_area,
+                &mut state,
+            );
+        }
+        if !app.follow_bottom {
+            let jump_key = primary_label(app, keymap::TuiAction::ScrollToBottom)
+                .unwrap_or_else(|| "End".to_string());
+            let label = format!(" ↓ {jump_key}:最新 ");
+            let w = (label.width() as u16).min(inner.width);
+            if w > 0 && inner.height > 0 {
+                let hint_area = Rect {
+                    x: inner.x + inner.width.saturating_sub(w),
+                    y: inner.y + inner.height.saturating_sub(1),
+                    width: w,
+                    height: 1,
+                };
+                f.render_widget(
+                    Paragraph::new(label)
+                        .style(Style::default().fg(Color::White).bg(Color::DarkGray)),
+                    hint_area,
+                );
+            }
+        }
+    }
 }
 
 /// 渲染审批条
@@ -388,10 +540,10 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) {
             String::from(" 输入消息 (Enter 发送，生成中则排队; Alt+Enter 换行; Esc 退出编辑) ")
         }
     };
-    if !app.follow_ups.is_empty() {
+    if !app.queue_is_empty() {
         title.push_str(&format!(
             "· 排队 {} 条，空输入时 Esc 取回 ",
-            app.follow_ups.len()
+            app.queue_len()
         ));
     }
 
@@ -466,9 +618,12 @@ fn display_label(b: &keymap::KeyBinding) -> String {
         keymap::BindingCode::Right => "→".to_string(),
         keymap::BindingCode::PageUp => "PgUp".to_string(),
         keymap::BindingCode::PageDown => "PgDn".to_string(),
+        keymap::BindingCode::Home => "Home".to_string(),
+        keymap::BindingCode::End => "End".to_string(),
         keymap::BindingCode::Enter => "Enter".to_string(),
         keymap::BindingCode::Tab => "Tab".to_string(),
         keymap::BindingCode::Space => "Space".to_string(),
+        keymap::BindingCode::Backspace => "Backspace".to_string(),
     };
     let mut s = String::new();
     if b.ctrl {
@@ -603,6 +758,12 @@ pub(super) fn shortcut_bar_text(app: &App) -> String {
             InputMode::Normal => &[
                 TuiAction::ScrollUp,
                 TuiAction::ScrollDown,
+                TuiAction::PageUp,
+                TuiAction::PageDown,
+                TuiAction::HalfPageUp,
+                TuiAction::HalfPageDown,
+                TuiAction::ScrollToTop,
+                TuiAction::ScrollToBottom,
                 TuiAction::FocusNextCard,
                 TuiAction::FocusPrevCard,
                 TuiAction::CyclePanel,
@@ -617,11 +778,14 @@ pub(super) fn shortcut_bar_text(app: &App) -> String {
                 TuiAction::WordRight,
                 TuiAction::MoveLineUp,
                 TuiAction::MoveLineDown,
+                TuiAction::PageUp,
+                TuiAction::PageDown,
                 TuiAction::DeleteWord,
                 TuiAction::KillToEnd,
                 TuiAction::KillToStart,
                 TuiAction::Yank,
                 TuiAction::Undo,
+                TuiAction::ExternalEditor,
                 TuiAction::CyclePanel,
                 TuiAction::TogglePlan,
                 TuiAction::ClearScreen,
@@ -674,6 +838,26 @@ pub(super) fn shortcut_bar_text(app: &App) -> String {
                     ":滚动",
                     &mut segs,
                 );
+                dense_pair_seg(
+                    app,
+                    TuiAction::PageUp,
+                    TuiAction::PageDown,
+                    ":翻页",
+                    &mut segs,
+                );
+                dense_pair_seg(
+                    app,
+                    TuiAction::HalfPageUp,
+                    TuiAction::HalfPageDown,
+                    ":半页",
+                    &mut segs,
+                );
+                if let (Some(top), Some(bottom)) = (
+                    primary_label(app, TuiAction::ScrollToTop),
+                    primary_label(app, TuiAction::ScrollToBottom),
+                ) {
+                    segs.push(format!("{top}/{bottom}:首尾"));
+                }
                 pair_seg(
                     app,
                     TuiAction::FocusNextCard,
@@ -717,6 +901,9 @@ pub(super) fn shortcut_bar_text(app: &App) -> String {
                     &mut segs,
                 );
                 edit_group_seg(app, &mut segs);
+                if let Some(k) = primary_label(app, TuiAction::ExternalEditor) {
+                    segs.push(format!("{k}:外部编辑"));
+                }
                 if let Some(k) = primary_label(app, TuiAction::CyclePanel) {
                     segs.push(format!("{k}:面板"));
                 }
@@ -737,7 +924,11 @@ pub(super) fn shortcut_bar_text(app: &App) -> String {
 
 /// 渲染快捷键提示栏
 fn render_shortcut_bar(f: &mut Frame, area: Rect, app: &App) {
-    let shortcuts = shortcut_bar_text(app);
+    // 瞬时反馈（如「已复制」）优先占用提示栏；下次输入即被清除
+    let shortcuts = match &app.status_flash {
+        Some(flash) => format!(" ✓ {flash}"),
+        None => shortcut_bar_text(app),
+    };
 
     let paragraph =
         Paragraph::new(shortcuts).style(Style::default().fg(Color::DarkGray).bg(Color::Black));

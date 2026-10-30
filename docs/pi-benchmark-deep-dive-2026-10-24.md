@@ -1068,6 +1068,27 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 
 ---
 
+### 9.24 实施状态：视口/滚动对标 Pi——跟随底部 + 鼠标 + 翻页/首尾（已完成，待发布）
+
+用户报告「有限界面显示无限内容：不自动上滚、鼠标拖不动滚不动」。对照 Pi `packages/tui` 的 `ScrollView`/`tui-alt-screen` 逐项核对后确认三个根因，本轮一次性收口，并把后续差距整理成专项计划（[docs/tui-pi-improvement-plan.md](tui-pi-improvement-plan.md)，P1–P5 路线）：
+
+- **根因 1（最致命）**：流式事件每个 token 都把 `scroll_offset = 0`——注释写「自动滚动到底部」，但 `scroll_offset` 是**距文档顶部**的偏移（`Paragraph::scroll` 口径），等于把视口钉回**顶部**：输出越多用户越看不到最新内容。修复：拆成「`scroll_offset`（顶部偏移，仅手动滚动）+ `follow_bottom`（跟随态）」双口径——跟随态渲染期直接取 `max_scroll`（Pi `ScrollView.follow:"end"` 同语义）；应用事件改写内容**之前**先 `adopt_bottom_if_at_bottom`（按用户看到的上一帧判断是否停在底部，停着才恢复跟随），用户上滚过则新输出绝不拖走视图，滚回底部自动恢复跟随。
+- **根因 2**：`run_tui` 只分发 `Event::Key`/`Event::Paste`，`Event::Mouse` 被丢弃；`TerminalGuard` 从未开启鼠标捕获——滚轮/拖拽事件根本到不了应用。修复：`EnableMouseCapture/DisableMouseCapture`（含 panic hook 恢复），滚轮每格 3 行、左键拖拽按行差滚动（Pi 的滚动条拖拽/选区/滚轮加速登记 P2）。
+- **根因 3**：翻页固定 10 行、编辑态生成中「↑↓ 回退滚动」被 `is_generating` 守卫禁用。修复：PgUp/PgDn = 视口高 − 4 行上下文（Pi `PAGE_SCROLL_OVERLAP = 4`），新增 `HalfPageUp/Down`（Ctrl+U/D）、`ScrollToTop/Bottom`（Home/End，Normal）四个可配置动作（`BindingCode` 补 Home/End），编辑态 ↑↓ 回退滚动在生成中同样生效。
+- **可见性（Pi 的 auto scrollbar + Jump to latest）**：内容溢出时对话区右缘画 `Scrollbar` 滑块（位置 = 当前偏移，`ScrollbarState::viewport_content_length` 对齐视口）；脱离跟随时右下角出现「↓ <key>:最新」跳转提示（文案取 keymap 主绑定，重绑后跟随）。`render::ui` 现返回对话区可见行数，主循环回灌 `App.chat_viewport`——键鼠滚动与渲染共用同一 `max_scroll` 口径（此前只有渲染层知道视口高度）。
+
+**验证**：`cargo test -p sinocode-cli` **201 通过 / 0 失败**（本轮 +6：视口步长/翻页/Home/End/半页、滚轮跟随恢复、拖拽、流式不抢滚动位置、自动跟随显示最新输出、提示与滚动条出现/消失；既有 `up_down_fall_back…`、`scrolling_to_bottom_reveals…`、`focus_scrolls_exactly…` 等滚动测试全部保持通过）。clippy 无新增告警（上游 `sinocode-models` 一条历史 `unnecessary_map_or` 与 `tests.rs` 一条历史 `push_str` 字面量与本轮无关）。
+
+**已知边界**（登记至专项计划 P2/P5）：滚动条覆盖最右列文本（Pi auto 模式同）；跳转提示覆盖对话区最后一行右下角；鼠标捕获后终端原生选择需按住 Shift（应用级选区 P2）；滚轮每格固定 3 行（速度加速 P2）；鼠标事件真机投递未回归（同 §9.6 以来登记）。**下一步**按 [tui-pi-improvement-plan.md](tui-pi-improvement-plan.md) P2（输入历史/补全/外部编辑器/应用选区/滚动条拖拽/`/hotkeys`）推进。
+
+### 9.25 实施状态：P2 第一批——输入历史 + TUI `/hotkeys` + 滚轮加速（已完成，待发布）
+
+- **输入历史**（Pi `editor-component.ts` History 约定）：`App.history/history_index/history_draft`（封顶 100、相邻去重，仅真正发出的消息入史）；编辑态 ↑↓ 回退顺序改为「翻历史 → 滚动对话」，首行 ↑ / 末行 ↓ 触发，浏览时草稿完整暂存、↓ 到尽头还原（字节边界落光标）。
+- **TUI `/hotkeys`**（别名 `/keys`）：按模式列出生效键位；分组文本抽成 `Keymap::summary_text()`，CLI `sinocode hotkeys` 同源复用。
+- **滚轮速度加速**：新模块 `tui/wheel.rs` 移植 Pi `wheel-scroll.ts` 判定（孤立一格 1 行、快滚最多 6 行/格、burst<5ms 同格不加速、gesture>200ms 重置、小数进位；macOS 本地不二次加速），`handle_mouse_event` 接入。
+
+**验证**：`cargo test -p sinocode-cli` **210 通过 / 0 失败**（本轮 +9）；clippy 无新增告警；fmt 通过。**边界**：历史仅存内存；多行草稿首/末行 ↑↓ 也翻历史（shell 同款、草稿可还原）；滚轮只有 auto 模式（行数配置待议）。其余 P2 项（模糊补全、外部编辑器、应用级选区、滚动条拖拽）在 [tui-pi-improvement-plan.md](tui-pi-improvement-plan.md) 登记待做。
+
 ---
 
 ## 10. 工程化：CI、评测、发布与供应链

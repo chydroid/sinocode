@@ -74,6 +74,7 @@ fn card(call_id: &str, msg_index: usize) -> ToolCallStatus {
         duration_ms: 0,
         file_path: None,
         diff: Vec::new(),
+        output_tail: std::collections::VecDeque::new(),
     }
 }
 
@@ -300,6 +301,176 @@ fn ansi_escapes_in_tool_results_keep_text_visible() {
     );
 }
 
+#[test]
+fn ansi_in_message_content_is_stripped_not_drawn() {
+    let mut a = app();
+    // 用户消息正文夹 ANSI 颜色码 + 清屏序列：渲染应剥离，不留控制字符
+    a.messages
+        .push(ChatMessage::user("\x1b[2J\x1b[32m带色正文\x1b[0m"));
+    let (lines, _) = render(&mut a, 40, 12);
+    let text = squeezed(&lines.join(""));
+    assert!(text.contains("带色正文"), "正文应可见: {lines:?}");
+    assert!(!text.contains('\x1b'), "不该画出 ESC 控制字符: {lines:?}");
+}
+
+#[test]
+fn queued_messages_are_visible_in_the_transcript() {
+    let mut a = app();
+    a.messages.push(ChatMessage::user("当前这轮"));
+    a.queue_push("排队的第一件事".to_string());
+    a.queue_push("排队的第二件事".to_string());
+
+    let (lines, _) = render(&mut a, 50, 14);
+    let text = squeezed(&lines.join(""));
+    assert!(text.contains("排队"), "排队消息应可见: {lines:?}");
+    assert!(text.contains("第一件事"), "{lines:?}");
+    assert!(text.contains("第二件事"), "{lines:?}");
+}
+
+#[test]
+fn emoji_and_wide_chars_wrap_without_overflow() {
+    let mut a = app();
+    // emoji + CJK 混排 + 超长无空格串：折行不 panic、不丢字
+    a.messages
+        .push(ChatMessage::user("🎯🎯🎯 中文测试 ".repeat(10)));
+    let (lines, _) = render(&mut a, 30, 20);
+    assert!(!lines.is_empty());
+    // 每行显示宽度不超过面板宽（CJK/emoji 占双列）
+    for l in &lines {
+        assert!(
+            physical_width(l) <= 30,
+            "行超宽: {:?} ({})",
+            l,
+            physical_width(l)
+        );
+    }
+}
+
+#[test]
+fn tab_chars_do_not_break_wrapping() {
+    let mut a = app();
+    a.messages
+        .push(ChatMessage::user("列1\t列2\t列3 一些正文 ".repeat(6)));
+    let (lines, _) = render(&mut a, 30, 16);
+    assert!(!lines.is_empty());
+    for l in &lines {
+        assert!(physical_width(l) <= 30, "Tab 行超宽: {:?}", l);
+    }
+}
+
+#[test]
+fn theme_light_dark_changes_assistant_text_color() {
+    // 按主题取助手正文 cell 的前景色：深色 White，浅色 Black
+    let fg_for = |theme: theme::Theme| -> Option<Color> {
+        let mut a = app();
+        a.messages.push(ChatMessage::assistant("正文"));
+        a.theme = theme;
+        a.sync_chat_cache(render::chat_area_width(40, a.side_panel));
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        terminal
+            .draw(|f| {
+                render::ui(f, &a);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        for y in 0..12 {
+            for x in 0..40 {
+                if buf[(x, y)].symbol() == "正" {
+                    return Some(buf[(x, y)].fg);
+                }
+            }
+        }
+        None
+    };
+
+    assert_eq!(fg_for(theme::Theme::dark()), Some(Color::White));
+    assert_eq!(fg_for(theme::Theme::light()), Some(Color::Black));
+}
+
+#[test]
+fn selection_highlight_shows_in_chat_area() {
+    use super::selection::{SelPos, Selection};
+    let mut a = app();
+    a.messages.push(ChatMessage::user("hello world"));
+    a.sync_chat_cache(render::chat_area_width(40, a.side_panel));
+    // 选中 doc 行 1（"hello world"）的列 0..=4（"hello"）
+    a.selection = Some(Selection::new(
+        SelPos { row: 1, col: 0 },
+        SelPos { row: 1, col: 4 },
+    ));
+
+    let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    terminal
+        .draw(|f| {
+            render::ui(f, &a);
+        })
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    let mut highlighted = 0;
+    for y in 0..12 {
+        for x in 0..40 {
+            if buf[(x, y)].symbol() == "h" && buf[(x, y)].bg == Color::DarkGray {
+                highlighted += 1;
+            }
+        }
+    }
+    assert!(highlighted > 0, "选中字符应有高亮背景");
+}
+
+#[test]
+fn components_render_standalone() {
+    use super::component::Component;
+    use super::render::{ShortcutBar, TitleBar};
+    let a = app();
+    // 单组件可脱离 ui() 独立渲染到 TestBackend（组件化收益：可单独测/组合）
+    let mut terminal = Terminal::new(TestBackend::new(40, 3)).unwrap();
+    terminal
+        .draw(|f| {
+            TitleBar.render(
+                f,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 40,
+                    height: 1,
+                },
+                &a,
+            );
+            ShortcutBar.render(
+                f,
+                Rect {
+                    x: 0,
+                    y: 1,
+                    width: 40,
+                    height: 1,
+                },
+                &a,
+            );
+        })
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    let row0: String = (0..40).map(|x| buf[(x, 0)].symbol()).collect();
+    assert!(row0.contains("SinoCode"), "标题栏组件独立渲染: {row0}");
+}
+
+#[test]
+fn running_card_renders_streaming_output_tail() {
+    let mut a = app();
+    a.messages.push(ChatMessage::assistant("带工具"));
+    let mut c = card("t0:0", 0); // completed=false（运行中）
+    c.name = "run_command".to_string();
+    c.output_tail
+        .push_back(("stdout".into(), "第一行输出".into()));
+    c.output_tail.push_back(("stderr".into(), "错误行".into()));
+    a.tool_calls.push(c);
+
+    let (lines, _) = render(&mut a, 60, 16);
+    let text = squeezed(&lines.join(""));
+    assert!(text.contains("执行中"), "运行中卡片标识: {lines:?}");
+    assert!(text.contains("第一行输出"), "stdout 尾部应显示: {lines:?}");
+    assert!(text.contains("错误行"), "stderr 尾部应显示: {lines:?}");
+}
+
 // ── 输入框光标：列号按显示宽度，不按字符数 ──
 
 #[test]
@@ -485,6 +656,37 @@ fn auto_follow_shows_latest_output_when_content_overflows() {
 }
 
 #[test]
+fn jump_hint_and_scrollbar_show_when_scrolled_away() {
+    let mut a = app();
+    for i in 0..40 {
+        a.messages.push(ChatMessage::user(format!("消息{i}")));
+    }
+    a.input_mode = InputMode::Normal;
+    // 手动上滚：脱离跟随
+    a.scroll_offset = 5;
+    a.follow_bottom = false;
+
+    let (lines, _) = render(&mut a, 40, 12);
+    let text = squeezed(&lines.join(""));
+    assert!(
+        text.contains("最新"),
+        "脱离跟随时要给「回到底部」提示: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains('█')),
+        "内容溢出时右缘应有滚动条滑块: {lines:?}"
+    );
+
+    // 回到底部：提示消失，恢复跟随视野
+    a.follow_to_bottom();
+    let (lines, _) = render(&mut a, 40, 12);
+    assert!(
+        !squeezed(&lines.join("")).contains("最新"),
+        "跟随底部不该出现提示: {lines:?}"
+    );
+}
+
+#[test]
 fn focus_scrolls_exactly_to_the_card_physical_row() {
     let mut a = app();
     // 卡片上方放会折行的长消息：物理行号 > 逻辑行号，联动若仍按逻辑行计
@@ -560,6 +762,30 @@ fn shortcut_bar_rerenders_rebound_actions() {
     assert!(!bar.contains("q:退出"), "{bar}");
     // scroll_up 被重绑成 k：滚动段跟着变（k 与 ↓ 都单字形，密排）
     assert!(bar.contains("k↓:滚动"), "{bar}");
+}
+
+#[test]
+fn shortcut_bar_links_new_scroll_actions_when_rebound() {
+    let mut a = app();
+    a.input_mode = InputMode::Normal;
+    // 触发重排：改绑任一动作 → 新滚动动作也按当前绑定展示（联动）
+    a.keymap.apply_overrides(r#"{"quit": ["ctrl+q"]}"#, "测试");
+    a.keymap.detect_conflicts();
+
+    let bar = render::shortcut_bar_text(&a);
+    // 翻页/半页/首尾都进提示（默认绑定口径）
+    assert!(bar.contains(":翻页"), "{bar}");
+    assert!(bar.contains(":半页"), "{bar}");
+    assert!(bar.contains(":首尾"), "{bar}");
+
+    // 重绑 Home/End → 首尾段跟着变
+    a.keymap.apply_overrides(
+        r#"{"scroll_top": ["ctrl+home"], "scroll_bottom": ["ctrl+end"]}"#,
+        "测试",
+    );
+    a.keymap.detect_conflicts();
+    let bar = render::shortcut_bar_text(&a);
+    assert!(bar.contains("Ctrl+Home/Ctrl+End:首尾"), "{bar}");
 }
 
 #[test]

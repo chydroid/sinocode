@@ -1603,37 +1603,16 @@ pub(crate) fn handle_models() -> anyhow::Result<()> {
 /// 与 TUI 启动时走同一个 `Keymap::load`，因此打印的就是实际生效值：
 /// 默认表 → 用户级 → 项目级 → 冲突消解后的结果。
 pub(crate) fn handle_hotkeys(project_dir: &str) -> anyhow::Result<()> {
-    use crate::tui::keymap::{Keymap, ModeSet, TuiAction};
+    use crate::tui::keymap::Keymap;
 
     let home = dirs::home_dir();
     let project_root = std::path::Path::new(project_dir);
     let map = Keymap::load(home.as_deref(), project_root);
 
     println!("TUI 键位表（生效值）\n");
-    for mode in [ModeSet::Both, ModeSet::Normal, ModeSet::Editing] {
-        println!("[{}]", mode.label());
-        for action in TuiAction::all() {
-            if action.modes() != mode {
-                continue;
-            }
-            let keys = map.bindings_of(*action);
-            let binding = if keys.is_empty() {
-                "(未绑定)".to_string()
-            } else {
-                keys.iter()
-                    .map(|k| k.label())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            println!(
-                "  {:<18} {:<24} {}",
-                action.config_name(),
-                binding,
-                action.description()
-            );
-        }
-        println!();
-    }
+    // 分组展示与 TUI `/hotkeys` 共用 `Keymap::summary_text`（同一口径不漂移）
+    print!("{}", map.summary_text());
+    println!();
 
     println!("覆盖来源（后者覆盖前者，动作粒度整表替换）:");
     match Keymap::user_file(home.as_deref()) {

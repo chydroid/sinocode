@@ -36,6 +36,14 @@ pub(crate) enum TuiAction {
     // ── Normal ──
     ScrollUp,
     ScrollDown,
+    HalfPageUp,
+    HalfPageDown,
+    ScrollToTop,
+    ScrollToBottom,
+    JumpPrevPrompt,
+    JumpNextPrompt,
+    SearchNext,
+    SearchPrev,
     Quit,
     EnterEdit,
     FocusNextCard,
@@ -54,6 +62,7 @@ pub(crate) enum TuiAction {
     KillToStart,
     Yank,
     Undo,
+    ExternalEditor,
 }
 
 impl TuiAction {
@@ -63,6 +72,14 @@ impl TuiAction {
         match self {
             ScrollUp => "scroll_up",
             ScrollDown => "scroll_down",
+            HalfPageUp => "half_page_up",
+            HalfPageDown => "half_page_down",
+            ScrollToTop => "scroll_top",
+            ScrollToBottom => "scroll_bottom",
+            JumpPrevPrompt => "jump_prev_prompt",
+            JumpNextPrompt => "jump_next_prompt",
+            SearchNext => "search_next",
+            SearchPrev => "search_prev",
             PageUp => "page_up",
             PageDown => "page_down",
             CyclePanel => "cycle_panel",
@@ -85,6 +102,7 @@ impl TuiAction {
             KillToStart => "kill_to_start",
             Yank => "yank",
             Undo => "undo",
+            ExternalEditor => "external_editor",
         }
     }
 
@@ -97,10 +115,13 @@ impl TuiAction {
             // ↑↓ 在编辑态归移行（`MoveLineUp/Down`），滚动只属于普通态；
             // 移行到首/末行时的滚动回退是那两个动作自身的行为，不是
             // `scroll_up` 的绑定，故不把 ↑↓ 记在两模式共有上。
-            ScrollUp | ScrollDown | Quit | EnterEdit | FocusNextCard | FocusPrevCard
-            | ToggleCardExpand => ModeSet::Normal,
+            ScrollUp | ScrollDown | HalfPageUp | HalfPageDown | ScrollToTop | ScrollToBottom
+            | JumpPrevPrompt | JumpNextPrompt | SearchNext | SearchPrev | Quit | EnterEdit
+            | FocusNextCard | FocusPrevCard | ToggleCardExpand => ModeSet::Normal,
             Send | InsertNewline | MoveLineUp | MoveLineDown | QuitEditing | WordLeft
-            | WordRight | DeleteWord | KillToEnd | KillToStart | Yank | Undo => ModeSet::Editing,
+            | WordRight | DeleteWord | KillToEnd | KillToStart | Yank | Undo | ExternalEditor => {
+                ModeSet::Editing
+            }
         }
     }
 
@@ -115,6 +136,14 @@ impl TuiAction {
             ClearScreen,
             ScrollUp,
             ScrollDown,
+            HalfPageUp,
+            HalfPageDown,
+            ScrollToTop,
+            ScrollToBottom,
+            JumpPrevPrompt,
+            JumpNextPrompt,
+            SearchNext,
+            SearchPrev,
             Quit,
             EnterEdit,
             FocusNextCard,
@@ -132,6 +161,7 @@ impl TuiAction {
             KillToStart,
             Yank,
             Undo,
+            ExternalEditor,
         ]
     }
 
@@ -141,6 +171,14 @@ impl TuiAction {
         match self {
             ScrollUp => "上滚一行",
             ScrollDown => "下滚一行",
+            HalfPageUp => "上滚半页",
+            HalfPageDown => "下滚半页",
+            ScrollToTop => "滚到对话开头",
+            ScrollToBottom => "滚到最新输出",
+            JumpPrevPrompt => "跳到上一条用户消息",
+            JumpNextPrompt => "跳到下一条用户消息",
+            SearchNext => "跳到下一处搜索命中",
+            SearchPrev => "跳到上一处搜索命中",
             PageUp => "上翻一页",
             PageDown => "下翻一页",
             CyclePanel => "切换右侧面板",
@@ -163,6 +201,7 @@ impl TuiAction {
             KillToStart => "剪切至行首",
             Yank => "粘贴最近剪切",
             Undo => "撤销",
+            ExternalEditor => "用外部编辑器编辑输入",
         }
     }
 }
@@ -222,9 +261,12 @@ pub(crate) enum BindingCode {
     Right,
     PageUp,
     PageDown,
+    Home,
+    End,
     Enter,
     Tab,
     Space,
+    Backspace,
 }
 
 impl BindingCode {
@@ -238,9 +280,12 @@ impl BindingCode {
             BindingCode::Right => "right".into(),
             BindingCode::PageUp => "pageup".into(),
             BindingCode::PageDown => "pagedown".into(),
+            BindingCode::Home => "home".into(),
+            BindingCode::End => "end".into(),
             BindingCode::Enter => "enter".into(),
             BindingCode::Tab => "tab".into(),
             BindingCode::Space => "space".into(),
+            BindingCode::Backspace => "backspace".into(),
         }
     }
 }
@@ -277,9 +322,12 @@ impl KeyBinding {
             (BindingCode::Right, KeyCode::Right) => true,
             (BindingCode::PageUp, KeyCode::PageUp) => true,
             (BindingCode::PageDown, KeyCode::PageDown) => true,
+            (BindingCode::Home, KeyCode::Home) => true,
+            (BindingCode::End, KeyCode::End) => true,
             (BindingCode::Enter, KeyCode::Enter) => true,
             (BindingCode::Tab, KeyCode::Tab) => true,
             (BindingCode::Space, KeyCode::Char(' ')) => true,
+            (BindingCode::Backspace, KeyCode::Backspace) => true,
             _ => false,
         };
         code_ok
@@ -310,6 +358,9 @@ impl KeyBinding {
             "right" => BindingCode::Right,
             "pageup" => BindingCode::PageUp,
             "pagedown" => BindingCode::PageDown,
+            "home" => BindingCode::Home,
+            "end" => BindingCode::End,
+            "backspace" => BindingCode::Backspace,
             "enter" => BindingCode::Enter,
             "tab" => BindingCode::Tab,
             "space" => BindingCode::Space,
@@ -335,7 +386,9 @@ impl Keymap {
     /// 默认键位表（与既有硬编码一一对应——改造后既有键位测试零改动
     /// 通过即是「默认零行为变化」的证明）
     pub fn default_map() -> Self {
-        use BindingCode::{Char as C, Down, Enter, PageDown as PgDn, PageUp as PgUp, Tab, Up};
+        use BindingCode::{
+            Char as C, Down, End, Enter, Home, PageDown as PgDn, PageUp as PgUp, Tab, Up,
+        };
         let mut bindings = HashMap::new();
         let plain = |c: char| KeyBinding {
             code: C(c),
@@ -361,6 +414,28 @@ impl Keymap {
         set(TuiAction::EnterEdit, vec![plain('i'), solo(Enter)]);
         set(TuiAction::ScrollUp, vec![solo(Up)]);
         set(TuiAction::ScrollDown, vec![solo(Down)]);
+        set(TuiAction::HalfPageUp, vec![ctrl('u')]);
+        set(TuiAction::HalfPageDown, vec![ctrl('d')]);
+        set(TuiAction::ScrollToTop, vec![solo(Home)]);
+        set(TuiAction::ScrollToBottom, vec![solo(End)]);
+        set(
+            TuiAction::JumpPrevPrompt,
+            vec![KeyBinding {
+                code: Up,
+                ctrl: false,
+                alt: true,
+            }],
+        );
+        set(
+            TuiAction::JumpNextPrompt,
+            vec![KeyBinding {
+                code: Down,
+                ctrl: false,
+                alt: true,
+            }],
+        );
+        set(TuiAction::SearchNext, vec![plain('n')]);
+        set(TuiAction::SearchPrev, vec![plain('N')]);
         set(TuiAction::PageUp, vec![solo(PgUp)]);
         set(TuiAction::PageDown, vec![solo(PgDn)]);
         set(TuiAction::CyclePanel, vec![solo(Tab)]);
@@ -396,6 +471,7 @@ impl Keymap {
             ],
         );
         set(TuiAction::QuitEditing, vec![ctrl('c')]);
+        set(TuiAction::ExternalEditor, vec![ctrl('g')]);
         // 编辑态 ↑↓ 优先移行（§9.18 边界①）：与普通态的 scroll_up/down 共用
         // 物理键不是冲突——冲突检测按模式分组，两边各自生效。
         set(TuiAction::MoveLineUp, vec![solo(Up)]);
@@ -425,10 +501,39 @@ impl Keymap {
         set(TuiAction::Yank, vec![ctrl('y')]);
         set(TuiAction::Undo, vec![ctrl('z')]);
 
+        // 平台别名：只补充等效键，不替换默认键
+        for (action, extra) in Self::platform_extras() {
+            bindings.entry(action).or_default().extend(extra);
+        }
+
         Self {
             bindings,
             overridden: std::collections::HashSet::new(),
             diagnostics: Vec::new(),
+        }
+    }
+
+    /// 平台特定的默认绑定**补充**（Pi `platform override`）
+    ///
+    /// 不同终端对修饰键的投递不一致（Windows Terminal 的删词习惯发
+    /// `Ctrl+Backspace`，Unix 是 `Ctrl+W`）。这里按 `cfg(target_os)` 补**别名**，
+    /// 让两种投递都能命中同一动作。更多平台差异需真机投递矩阵验证后补（P5），
+    /// 不凭空造绑定。
+    pub fn platform_extras() -> Vec<(TuiAction, Vec<KeyBinding>)> {
+        #[cfg(windows)]
+        {
+            vec![(
+                TuiAction::DeleteWord,
+                vec![KeyBinding {
+                    code: BindingCode::Backspace,
+                    ctrl: true,
+                    alt: false,
+                }],
+            )]
+        }
+        #[cfg(not(windows))]
+        {
+            Vec::new()
         }
     }
 
@@ -457,6 +562,37 @@ impl Keymap {
         actions
             .iter()
             .any(|a| self.bindings_of(*a) != default.bindings_of(*a))
+    }
+
+    /// 生效键位表的分组文本（模式 × 动作 × 绑定 + 说明）
+    ///
+    /// TUI `/hotkeys` 与 CLI `sinocode hotkeys` 共用同一口径，避免两处漂移。
+    pub fn summary_text(&self) -> String {
+        let mut out = String::new();
+        for mode in [ModeSet::Both, ModeSet::Normal, ModeSet::Editing] {
+            out.push_str(&format!("[{}]\n", mode.label()));
+            for action in TuiAction::all() {
+                if action.modes() != mode {
+                    continue;
+                }
+                let keys = self.bindings_of(*action);
+                let binding = if keys.is_empty() {
+                    "(未绑定)".to_string()
+                } else {
+                    keys.iter()
+                        .map(|k| k.label())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                out.push_str(&format!(
+                    "  {:<18} {:<24} {}\n",
+                    action.config_name(),
+                    binding,
+                    action.description()
+                ));
+            }
+        }
+        out
     }
 
     /// 应用 JSON 覆盖（Action 粒度整表替换；调用方先用户级后项目级）
@@ -662,13 +798,55 @@ mod tests {
 
     #[test]
     fn parse_roundtrips_labels() {
-        for spec in ["ctrl+o", "alt+left", "pageup", "O", "ctrl+alt+enter"] {
+        for spec in [
+            "ctrl+o",
+            "alt+left",
+            "pageup",
+            "O",
+            "ctrl+alt+enter",
+            "home",
+            "end",
+        ] {
             let b = KeyBinding::parse(spec).unwrap_or_else(|| panic!("{spec} 应可解析"));
             assert_eq!(b.label(), spec);
         }
         assert!(KeyBinding::parse("not a key").is_none());
         assert!(KeyBinding::parse("").is_none());
         assert!(KeyBinding::parse("ctrl+").is_none());
+    }
+
+    #[test]
+    fn viewport_scroll_defaults_do_not_steal_editing_keys() {
+        let map = Keymap::default_map();
+        // 普通态：Home/End 到头/到底，Ctrl+U/Ctrl+D 半页
+        assert!(map.is(&key(KeyCode::Home, false, false), TuiAction::ScrollToTop));
+        assert!(map.is(&key(KeyCode::End, false, false), TuiAction::ScrollToBottom));
+        assert!(map.is(&key(KeyCode::Char('u'), true, false), TuiAction::HalfPageUp));
+        assert!(map.is(
+            &key(KeyCode::Char('d'), true, false),
+            TuiAction::HalfPageDown
+        ));
+        // 编辑态 Ctrl+U 仍是剪切至行首（模式隔离，不是冲突）
+        assert!(map.is(
+            &key(KeyCode::Char('u'), true, false),
+            TuiAction::KillToStart
+        ));
+    }
+
+    #[test]
+    fn platform_extras_add_aliases_without_replacing_defaults() {
+        let map = Keymap::default_map();
+        // 默认 Ctrl+W 删词恒在
+        assert!(map.is(&key(KeyCode::Char('w'), true, false), TuiAction::DeleteWord));
+        // 平台别名只增不减
+        for (_action, extra) in Keymap::platform_extras() {
+            assert!(!extra.is_empty(), "平台别名不该是空绑定");
+        }
+        #[cfg(windows)]
+        {
+            // Windows：Ctrl+Backspace 也删词
+            assert!(map.is(&key(KeyCode::Backspace, true, false), TuiAction::DeleteWord));
+        }
     }
 
     #[test]

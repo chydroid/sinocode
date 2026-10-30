@@ -1851,25 +1851,33 @@ pub(crate) async fn health_check(
     }
 
     // 根据模型名查找正确的提供商（与 send_message 的路由判定共用同一套解析，
-    // 含 `provider/model` 前缀形式——聊天框保存的选中值带提供商前缀）
-    let provider = if let Some(model_name) = &model {
+    // 含 `provider/model` 前缀形式——聊天框保存的选中值带提供商前缀）。
+    // resolve_provider_for_model 返回 (provider, 裸模型名)：前缀形式会剥掉
+    // provider/ 前缀。请求必须用裸模型名发给 API，带前缀的形式 API 不认
+    // （openai.rs 不剥前缀），会导致健康检查误判为「未连接」。
+    let (provider, resolved_model) = if let Some(model_name) = &model {
         let router = state.router.read().await;
-        let found = router
-            .resolve_provider_for_model(model_name)
-            .and_then(|(name, _)| router.get_provider(&name).cloned());
+        let resolved = router.resolve_provider_for_model(model_name);
+        let found = resolved
+            .as_ref()
+            .and_then(|(name, _)| router.get_provider(name).cloned());
         if found.is_none() {
             tracing::warn!(
                 "健康检查: 模型 '{}' 未匹配到任何提供商，使用默认提供商",
                 model_name
             );
         }
-        found.or_else(|| {
-            router
-                .default_provider_name()
-                .and_then(|n| router.get_provider(n).cloned())
-        })
+        let bare = resolved.map(|(_, bare)| bare);
+        (
+            found.or_else(|| {
+                router
+                    .default_provider_name()
+                    .and_then(|n| router.get_provider(n).cloned())
+            }),
+            bare,
+        )
     } else {
-        state.get_default_provider().await
+        (state.get_default_provider().await, None)
     };
 
     match provider {
@@ -1882,8 +1890,15 @@ pub(crate) async fn health_check(
             // 1. 优先使用前端传入的 model（用户在 ChatPanel 切换的模型）
             // 2. 其次 default_model，但如果它不在 available_models 中
             //    （且 available_models 非空），则使用 available_models 的第一个模型
-            let model = if let Some(m) = model {
+            //
+            // 注：resolved_model 为路由解析出的裸模型名（剥掉 provider/ 前缀），
+            // 优先于原始 model，确保发给 API 的模型名合法。
+            let model = if let Some(m) = resolved_model {
                 m
+            } else if model.is_some() {
+                // 传入模型未匹配到任何提供商，回退到默认提供商的默认模型，
+                // 避免把带前缀的值直接发给 API
+                default_model
             } else if !available_models.is_empty() && !available_models.contains(&default_model) {
                 tracing::warn!(
                     "健康检查: default_model '{}' 不在 available_models {:?} 中，改用 '{}'",

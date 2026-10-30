@@ -145,6 +145,24 @@ fn mouse(kind: MouseEventKind, row: u16) -> MouseEvent {
     }
 }
 
+fn mouse_at(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+fn mouse_shift(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::SHIFT,
+    }
+}
+
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
 }
@@ -804,7 +822,7 @@ async fn sending_expands_the_placeholder_into_the_message() {
     app.handle_paste(pasted.clone());
     app.send_message(tx);
     assert_eq!(
-        app.follow_ups.back().map(String::as_str),
+        app.queue_back().as_deref(),
         Some(pasted.as_str()),
         "排队的消息也要展开"
     );
@@ -899,8 +917,120 @@ fn page_up_and_down_still_scroll_while_editing() {
     seed_scroll(&mut app, 20, 10);
 
     app.handle_editing_mode(key(KeyCode::PageUp), &tx);
-    assert_eq!(app.scroll_offset, 0, "翻页键仍归滚动（↑↓ 移行不占用它）");
+    assert_eq!(
+        app.scroll_offset, 4,
+        "翻页 = 视口高度 − 4 行上下文（10 − 6 = 4）；↑↓ 移行不占用它"
+    );
     assert_eq!(app.cursor_position, 4, "翻页不该动光标");
+}
+
+#[test]
+fn page_half_page_and_home_end_scroll_by_viewport() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    seed_scroll(&mut app, 40, 10); // max_scroll = 30，跟随底部
+    app.input_mode = InputMode::Normal;
+
+    app.handle_key_event(key(KeyCode::PageUp), &tx);
+    assert_eq!(app.scroll_offset, 24, "上翻一页 = 视口 10 − 4 行上下文");
+    assert!(!app.follow_bottom);
+
+    app.handle_key_event(key(KeyCode::Home), &tx);
+    assert_eq!(app.scroll_offset, 0, "Home 滚到对话开头");
+
+    app.handle_key_event(key(KeyCode::PageDown), &tx);
+    assert_eq!(app.scroll_offset, 6, "下翻一页");
+    app.handle_key_event(key(KeyCode::Down), &tx);
+    assert_eq!(app.scroll_offset, 7, "↓ 逐行");
+    app.handle_key_event(key(KeyCode::Up), &tx);
+    assert_eq!(app.scroll_offset, 6, "↑ 逐行");
+
+    app.handle_key_event(key(KeyCode::End), &tx);
+    assert_eq!(app.scroll_offset, 30, "End 滚到最新输出");
+    assert!(app.follow_bottom, "回到底部恢复跟随");
+
+    app.handle_key_event(ctrl(KeyCode::Char('u')), &tx);
+    assert_eq!(app.scroll_offset, 25, "Ctrl+U 上滚半页（视口 10 / 2）");
+    assert!(!app.follow_bottom);
+}
+
+#[test]
+fn find_search_highlights_and_n_navigates() {
+    let mut app = test_app();
+    app.input_mode = InputMode::Normal;
+    app.messages.push(ChatMessage::user("hello world"));
+    app.messages.push(ChatMessage::assistant("foo bar"));
+    app.messages.push(ChatMessage::user("hello again"));
+    app.sync_chat_cache(render::chat_area_width(40, app.side_panel));
+    app.chat_viewport = 3;
+
+    app.run_search("hello");
+    assert_eq!(app.search_query.as_deref(), Some("hello"));
+    assert_eq!(
+        app.search_matches.len(),
+        2,
+        "两行含 hello: {:?}",
+        app.search_matches
+    );
+    let first = app.search_matches[0];
+    assert_eq!(app.scroll_offset, first, "跳到第一处命中");
+    assert!(!app.follow_bottom);
+
+    let cur = app.search_current;
+    app.search_step(true);
+    assert_ne!(app.search_current, cur, "n 前进到下一处");
+    app.search_step(false);
+    assert_eq!(app.search_current, cur, "N 回退到上一处");
+
+    // 无命中 → 提示并清空
+    app.run_search("zzz_not_found");
+    assert!(app.search_matches.is_empty());
+}
+
+#[test]
+fn find_via_slash_command_sets_search_state() {
+    let mut app = test_app();
+    app.messages.push(ChatMessage::user("关键词在此"));
+    app.sync_chat_cache(render::chat_area_width(40, app.side_panel));
+    app.chat_viewport = 2;
+
+    assert!(app.handle_tui_slash("/find 关键词"));
+    assert_eq!(app.search_query.as_deref(), Some("关键词"));
+    assert!(!app.search_matches.is_empty(), "应命中含关键词的行");
+}
+
+#[test]
+fn jump_prompt_navigates_between_user_messages() {
+    let mut app = test_app();
+    app.input_mode = InputMode::Normal;
+    for i in 0..5 {
+        app.messages.push(ChatMessage::user(format!("消息{i}")));
+    }
+    app.messages.push(ChatMessage::assistant("回答"));
+    app.sync_chat_cache(render::chat_area_width(40, app.side_panel));
+    app.chat_viewport = 3;
+    app.follow_to_bottom();
+
+    let rows = app.chat_cache.doc.prompt_rows.clone();
+    assert_eq!(rows.len(), 5, "五条用户消息都记录了行号");
+
+    // 从底部跳到上一条用户消息（脱离跟随，贴顶定位）
+    app.focus_prompt(false);
+    assert!(!app.follow_bottom, "跳转后脱离跟随");
+    assert_eq!(
+        app.scroll_offset,
+        *rows.last().unwrap(),
+        "跳到最近的上一条用户消息"
+    );
+
+    // 再跳上一条，行号变小
+    let prev = app.scroll_offset;
+    app.focus_prompt(false);
+    assert!(app.scroll_offset < prev, "上跳到更早的用户消息");
+
+    // 向下跳回
+    app.focus_prompt(true);
+    assert_eq!(app.scroll_offset, prev, "下跳回到下一条用户消息");
 }
 
 #[test]
@@ -909,7 +1039,10 @@ fn mouse_wheel_scrolls_and_returning_to_bottom_resumes_follow() {
     seed_scroll(&mut app, 30, 10); // max_scroll = 20
 
     app.handle_mouse_event(mouse(MouseEventKind::ScrollUp, 5));
-    assert_eq!(app.scroll_offset, 17, "滚轮上滚 3 行");
+    assert_eq!(
+        app.scroll_offset, 19,
+        "孤立一格滚轮 = 1 行（Pi WheelAccel 口径）"
+    );
     assert!(!app.follow_bottom, "上滚后脱离跟随");
 
     app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, 5));
@@ -936,6 +1069,160 @@ fn mouse_drag_scrolls_by_row_delta() {
 }
 
 #[test]
+fn scrollbar_drag_jumps_to_proportional_position() {
+    let mut app = test_app();
+    seed_scroll(&mut app, 30, 10); // rows=30, viewport=10, max_scroll=20
+                                   // 模拟对话区内容矩形：x=0..39(宽40)，y=1 起，高 10；滚动条贴最右列 x=39
+    app.chat_inner = Some(Rect {
+        x: 0,
+        y: 1,
+        width: 40,
+        height: 10,
+    });
+    let bar_col = 39;
+
+    // 点滚动条顶行 → offset=0，脱离跟随
+    app.handle_mouse_event(mouse_at(
+        MouseEventKind::Down(MouseButton::Left),
+        bar_col,
+        1,
+    ));
+    assert_eq!(app.scroll_offset, 0);
+    assert!(!app.follow_bottom);
+
+    // 拖到滚动条底行 → offset=max_scroll=20，恢复跟随
+    app.handle_mouse_event(mouse_at(
+        MouseEventKind::Drag(MouseButton::Left),
+        bar_col,
+        10,
+    ));
+    assert_eq!(app.scroll_offset, 20);
+    assert!(app.follow_bottom);
+
+    app.handle_mouse_event(mouse_at(MouseEventKind::Up(MouseButton::Left), bar_col, 10));
+    assert!(!app.scrollbar_drag, "松开后结束滚动条拖拽");
+}
+
+#[test]
+fn mouse_event_sequence_end_to_end() {
+    // 端到端：滚轮上滚 → 内容拖拽 → 滚动条拖到底，全程状态连贯
+    let mut app = test_app();
+    seed_scroll(&mut app, 40, 10); // max_scroll = 30
+    app.chat_inner = Some(Rect {
+        x: 0,
+        y: 1,
+        width: 40,
+        height: 10,
+    });
+
+    // 1) 滚轮上滚两次 → 脱离跟随，offset 递减
+    app.handle_mouse_event(mouse(MouseEventKind::ScrollUp, 5));
+    app.handle_mouse_event(mouse(MouseEventKind::ScrollUp, 5));
+    assert!(!app.follow_bottom);
+    assert!(app.scroll_offset < 30);
+
+    // 2) 内容拖拽往下 → 查看更早输出（offset 减小）
+    let before = app.scroll_offset;
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 4));
+    app.handle_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), 7));
+    assert!(app.scroll_offset < before, "下拖内容 → 更早");
+
+    // 3) 滚动条拖到底 → offset=max，恢复跟随
+    app.handle_mouse_event(mouse_at(MouseEventKind::Down(MouseButton::Left), 39, 10));
+    assert_eq!(app.scroll_offset, 30);
+    assert!(app.follow_bottom);
+}
+
+#[test]
+fn shift_drag_selects_text_and_copies_on_release() {
+    let mut app = test_app();
+    app.input_mode = InputMode::Normal;
+    app.messages.push(ChatMessage::user("hello world"));
+    app.sync_chat_cache(render::chat_area_width(40, app.side_panel));
+    app.chat_viewport = 3;
+    app.chat_inner = Some(Rect {
+        x: 0,
+        y: 1,
+        width: 40,
+        height: 10,
+    });
+    app.follow_to_bottom();
+
+    // "hello world" 在 doc 行 1（badge 行 0、内容行 1、空行 2）；
+    // Shift+拖选列 0..=4 → "hello"，松开复制
+    app.handle_mouse_event(mouse_shift(MouseEventKind::Down(MouseButton::Left), 0, 2));
+    app.handle_mouse_event(mouse_shift(MouseEventKind::Drag(MouseButton::Left), 4, 2));
+    let sel = app.selection.expect("拖选中应有选区");
+    let text = super::selection::extract(&app.chat_cache.doc.rows, &sel);
+    assert_eq!(text, "hello", "选区文本应是 hello");
+
+    app.handle_mouse_event(mouse_shift(MouseEventKind::Up(MouseButton::Left), 4, 2));
+    assert!(app.selection.is_none(), "复制后清空选区");
+    let flash = app.status_flash.clone().unwrap_or_default();
+    assert!(flash.contains("已复制"), "复制后应有瞬时提示: {flash}");
+    // 反馈不得进对话历史（否则污染发给模型的上下文）
+    assert!(
+        !app.messages
+            .iter()
+            .any(|m| m.content.as_text().contains("已复制")),
+        "复制反馈不该写进对话历史"
+    );
+}
+
+#[test]
+fn selection_freezes_follow_during_streaming() {
+    let mut app = test_app();
+    seed_scroll(&mut app, 30, 10); // max_scroll=20，跟随底部
+    app.chat_inner = Some(Rect {
+        x: 0,
+        y: 1,
+        width: 40,
+        height: 10,
+    });
+    assert!(app.follow_bottom);
+
+    // Shift+按下开始选区 → 冻结跟随
+    app.handle_mouse_event(mouse_shift(MouseEventKind::Down(MouseButton::Left), 0, 2));
+    assert!(!app.follow_bottom, "选区开始应冻结跟随");
+    assert!(app.selection.is_some());
+
+    // 流式输出 + 内容增长（模拟 doc 行数增加）
+    app.handle_app_event(AppEvent::StreamToken("新输出".into()));
+    app.chat_cache
+        .doc
+        .rows
+        .push(super::rows::CachedRow::empty());
+    app.settle_scroll();
+
+    assert!(
+        !app.follow_bottom,
+        "选区进行中流式输出不得恢复跟随（自动滚屏会拖走正在选的内容）"
+    );
+    assert!(app.selection.is_some());
+}
+
+#[test]
+fn plain_click_clears_selection() {
+    let mut app = test_app();
+    app.messages.push(ChatMessage::user("hello world"));
+    app.sync_chat_cache(render::chat_area_width(40, app.side_panel));
+    app.chat_viewport = 3;
+    app.chat_inner = Some(Rect {
+        x: 0,
+        y: 1,
+        width: 40,
+        height: 10,
+    });
+    app.follow_to_bottom();
+
+    app.handle_mouse_event(mouse_shift(MouseEventKind::Down(MouseButton::Left), 0, 2));
+    assert!(app.selection.is_some());
+    // 普通按下（无 Shift）→ 清掉旧选区
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 4));
+    assert!(app.selection.is_none(), "普通按下清掉选区");
+}
+
+#[test]
 fn streaming_output_does_not_steal_manual_scroll() {
     let mut app = test_app();
     seed_scroll(&mut app, 30, 10);
@@ -951,6 +1238,132 @@ fn streaming_output_does_not_steal_manual_scroll() {
         "流式输出不得重置手动滚动位置（原 bug：每个 token 都把 offset 清零）"
     );
     assert!(!app.follow_bottom, "用户仍在阅读历史，不该被拖回底部");
+}
+
+#[test]
+fn empty_input_up_down_walks_history_and_restores_the_draft() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    // 记历史走纯入口（send_message 会起 tokio 任务）
+    app.remember_history("第一条");
+    app.remember_history("第二条");
+    app.remember_history("第二条"); // 相邻重复去重
+
+    app.handle_editing_mode(key(KeyCode::Up), &tx);
+    assert_eq!(app.input, "第二条", "↑ 取最近一条");
+    app.handle_editing_mode(key(KeyCode::Up), &tx);
+    assert_eq!(app.input, "第一条", "↑ 再取更早一条");
+    app.handle_editing_mode(key(KeyCode::Up), &tx);
+    assert_eq!(app.input, "第一条", "到头停住");
+    app.handle_editing_mode(key(KeyCode::Down), &tx);
+    assert_eq!(app.input, "第二条", "↓ 回到更新一条");
+    app.handle_editing_mode(key(KeyCode::Down), &tx);
+    assert_eq!(app.input, "", "↓ 到尽头还原草稿（空输入）");
+    assert_eq!(app.history.len(), 2, "相邻重复去重");
+
+    // 带草稿浏览：还原的必须是浏览前那条草稿
+    set_input(&mut app, "草稿", "草稿".len());
+    app.handle_editing_mode(key(KeyCode::Up), &tx);
+    assert_eq!(app.input, "第二条");
+    app.handle_editing_mode(key(KeyCode::Down), &tx);
+    assert_eq!(app.input, "草稿", "草稿要还原");
+    assert_eq!(app.cursor_position, "草稿".len(), "光标落末尾（字节边界）");
+}
+
+#[test]
+fn history_replaces_input_but_the_draft_survives() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.remember_history("旧消息");
+    set_input(&mut app, "正在打", "正在打".len());
+
+    // shell/readline 约定：首行 ↑ 翻历史，但草稿完整暂存
+    app.handle_editing_mode(key(KeyCode::Up), &tx);
+    assert_eq!(app.input, "旧消息", "↑ 取历史");
+    app.handle_editing_mode(key(KeyCode::Down), &tx);
+    assert_eq!(app.input, "正在打", "↓ 到尽头还原草稿");
+}
+
+#[test]
+fn slash_hotkeys_lists_effective_bindings() {
+    let mut app = test_app();
+    assert!(app.handle_tui_slash("/hotkeys"));
+    let text = app
+        .messages
+        .last()
+        .map(|m| m.content.as_text().to_string())
+        .unwrap_or_default();
+    assert!(text.contains("scroll_up"), "应列出动作名: {text}");
+    assert!(text.contains("scroll_bottom"), "新滚动动作也应出现: {text}");
+    assert!(text.contains("half_page_up"), "应列出半页滚动: {text}");
+}
+
+#[test]
+fn tab_completes_slash_command_and_cycles_candidates() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    set_input(&mut app, "/he", 3);
+
+    // 第一次 Tab：补全到排序最前的候选（/help 前缀命中）
+    app.handle_editing_mode(key(KeyCode::Tab), &tx);
+    assert_eq!(app.input, "/help", "前缀命中应排最前");
+    assert_eq!(app.cursor_position, 5, "光标落候选末尾");
+
+    // 同一 token 再 Tab：循环到下一个候选
+    app.handle_editing_mode(key(KeyCode::Tab), &tx);
+    assert!(
+        app.input != "/help",
+        "多候选时 Tab 应循环到下一个: {}",
+        app.input
+    );
+    assert!(app.input.starts_with('/'), "仍是斜杠命令: {}", app.input);
+}
+
+#[test]
+fn tab_completes_paths_and_clears_session_on_typing() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    let base = std::env::temp_dir().join(format!("sinocode-tui-path-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("alpha.txt"), "x").unwrap();
+    // 把工作目录指到临时目录，路径补全只碰临时目录
+    Arc::get_mut(&mut app.executor)
+        .unwrap()
+        .context_mut()
+        .working_dir = base.to_string_lossy().to_string();
+
+    set_input(&mut app, "al", 2);
+    app.handle_editing_mode(key(KeyCode::Tab), &tx);
+    assert_eq!(app.input, "alpha.txt", "路径补全应命中 alpha.txt");
+
+    // 打字 → 补全会话失效，避免旧候选写回
+    app.handle_editing_mode(key(KeyCode::Char('x')), &tx);
+    assert!(
+        app.input.starts_with("alpha.txt"),
+        "输入继续增长: {}",
+        app.input
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn tab_falls_through_to_panel_when_no_candidate() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    Arc::get_mut(&mut app.executor)
+        .unwrap()
+        .context_mut()
+        .working_dir = std::env::temp_dir().to_string_lossy().to_string();
+    let before = app.side_panel;
+    set_input(&mut app, "zzzz_no_such_zzz", 15);
+
+    app.handle_editing_mode(key(KeyCode::Tab), &tx);
+    assert_ne!(
+        app.side_panel, before,
+        "无候选时 Tab 回退成切换面板（默认键位）"
+    );
+    assert_eq!(app.input, "zzzz_no_such_zzz", "无候选不该改动输入");
 }
 
 #[test]
@@ -1189,6 +1602,7 @@ async fn agent_loop_asks_before_running_an_ask_rule_tool() {
         tx,
         None,
         None,
+        Arc::new(Mutex::new(VecDeque::new())),
     ));
 
     // 1) 工具调用被挂起等待审批——此时绝不能已经执行出结果
@@ -1280,6 +1694,7 @@ async fn agent_loop_feeds_rejection_back_to_the_model() {
         tx,
         None,
         None,
+        Arc::new(Mutex::new(VecDeque::new())),
     ));
 
     let respond = loop {
@@ -1370,6 +1785,7 @@ async fn agent_loop_path_grant_unblocks_only_the_named_file() {
         tx,
         None,
         None,
+        Arc::new(Mutex::new(VecDeque::new())),
     ));
 
     let (respond, target) = loop {
@@ -1443,7 +1859,7 @@ async fn submit_while_generating_queues_the_message() {
     app.send_message(tx.clone());
 
     assert_eq!(
-        app.follow_ups.back().map(String::as_str),
+        app.queue_back().as_deref(),
         Some("顺便看下测试"),
         "生成中的提交必须排队而不是丢掉"
     );
@@ -1462,8 +1878,8 @@ async fn submit_while_generating_queues_the_message() {
 async fn follow_ups_drain_fifo_one_per_turn() {
     let mut app = test_app();
     let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
-    app.follow_ups.push_back("第一条".to_string());
-    app.follow_ups.push_back("第二条".to_string());
+    app.queue_push("第一条".to_string());
+    app.queue_push("第二条".to_string());
     app.is_generating = false;
 
     app.drain_follow_up(&tx);
@@ -1473,7 +1889,7 @@ async fn follow_ups_drain_fifo_one_per_turn() {
         Some("第一条".to_string()),
         "应先提交队首"
     );
-    assert_eq!(app.follow_ups.len(), 1, "一次只提交一条，其余继续排队");
+    assert_eq!(app.queue_len(), 1, "一次只提交一条，其余继续排队");
     assert!(app.is_generating, "提交后应重新进入生成状态");
 
     app.is_generating = false;
@@ -1482,7 +1898,7 @@ async fn follow_ups_drain_fifo_one_per_turn() {
         app.messages.last().map(|m| m.content.as_text()),
         Some("第二条".to_string())
     );
-    assert!(app.follow_ups.is_empty());
+    assert!(app.queue_is_empty());
 }
 
 /// 生成中与待审批时都不插队
@@ -1490,35 +1906,186 @@ async fn follow_ups_drain_fifo_one_per_turn() {
 async fn follow_ups_do_not_jump_the_running_turn() {
     let mut app = test_app();
     let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
-    app.follow_ups.push_back("别插队".to_string());
+    app.queue_push("别插队".to_string());
 
     app.is_generating = true;
     app.drain_follow_up(&tx);
-    assert_eq!(app.follow_ups.len(), 1, "推理未结束不得提交队列");
+    assert_eq!(app.queue_len(), 1, "推理未结束不得提交队列");
     assert!(app.messages.is_empty(), "推理未结束不得提交队列");
 
     app.is_generating = false;
     let _answered = push_approval(&mut app);
     app.drain_follow_up(&tx);
     assert_eq!(
-        app.follow_ups.len(),
+        app.queue_len(),
         1,
         "后台循环只是挂起等待审批，队列不该抢在审批前发出去"
     );
 }
 
 /// 空输入时 Esc 先把排队的那条取回来，而不是直接退出编辑
+#[tokio::test]
+async fn steer_injects_queued_message_at_tool_boundary() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "内容").unwrap();
+    let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
+    let context = sinocode_tools::types::ToolContext {
+        working_dir: dir.path().to_string_lossy().to_string(),
+        skip_approval: true,
+        ..Default::default()
+    };
+    let executor = Arc::new(ToolExecutor::new(registry, context));
+
+    // 迭代1：read_file 工具调用；迭代2：收尾作答
+    let first = ScriptedProvider::response(ChatMessage::assistant_with_tools(
+        "",
+        vec![tool_call("read_file", r#"{"path":"notes.txt"}"#)],
+    ));
+    let second = ScriptedProvider::response(ChatMessage::assistant("收尾"));
+    let provider = Arc::new(ScriptedProvider::new(vec![first, second]));
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+    let steer_queue = Arc::new(Mutex::new(VecDeque::new()));
+    steer_queue
+        .lock()
+        .unwrap()
+        .push_back("steer中途消息".to_string());
+
+    run_agent_loop(
+        provider,
+        executor,
+        Vec::new(),
+        vec![ChatMessage::user("开始")],
+        "fake-model".to_string(),
+        1024,
+        5,
+        tx,
+        None,
+        None,
+        steer_queue.clone(),
+    )
+    .await;
+
+    // 收集最终权威历史，断言 steer 消息注入到工具边界之后
+    let mut final_msgs: Option<Vec<ChatMessage>> = None;
+    while let Ok(ev) = rx.try_recv() {
+        if let AppEvent::MessagesSynced(m) = ev {
+            final_msgs = Some(m);
+        }
+    }
+    let msgs = final_msgs.expect("应有 MessagesSynced");
+    let steer_idx = msgs
+        .iter()
+        .position(|m| m.content.as_text().contains("steer中途消息"))
+        .expect("steer消息应注入到历史");
+    // 注入点在工具结果之后（工具边界），不是开头
+    assert!(steer_idx > 0, "steer 消息不在历史开头");
+    assert!(
+        steer_queue.lock().unwrap().is_empty(),
+        "队列应被工具边界取空"
+    );
+}
+
+#[test]
+fn tool_output_delta_appends_to_running_card_tail() {
+    let mut app = test_app();
+    // 造一张运行中卡片
+    app.handle_app_event(AppEvent::ToolCallStart {
+        call_id: "t0:0".into(),
+        name: "run_command".into(),
+        args: "{}".into(),
+    });
+    assert_eq!(app.tool_calls.len(), 1);
+
+    // 送流式输出（超过尾部上限）
+    let total = super::OUTPUT_TAIL_MAX + 5;
+    for i in 0..total {
+        app.handle_app_event(AppEvent::ToolOutputDelta {
+            stream_type: "stdout".into(),
+            line: format!("line{i}"),
+        });
+    }
+
+    let tc = &app.tool_calls[0];
+    assert_eq!(tc.output_tail.len(), super::OUTPUT_TAIL_MAX, "尾部有界");
+    assert_eq!(
+        tc.output_tail.back().unwrap().1,
+        format!("line{}", total - 1),
+        "保留末尾若干行"
+    );
+    // 完成后再来输出不应再进已完成卡片
+    app.handle_app_event(AppEvent::ToolCallResult {
+        call_id: "t0:0".into(),
+        success: true,
+        content: "ok".into(),
+        duration_ms: 1,
+    });
+    app.handle_app_event(AppEvent::ToolOutputDelta {
+        stream_type: "stdout".into(),
+        line: "late".into(),
+    });
+    assert!(
+        app.tool_calls[0].output_tail.back().unwrap().1 != "late",
+        "已完成卡片不再累积流式输出"
+    );
+}
+
+#[tokio::test]
+async fn output_callback_streams_command_output_end_to_end() {
+    // 证明 run_tui 依赖的缝真通：设 output_callback（同 run_tui 闭包）→
+    // 执行 run_command → 回调捕获到命令输出。执行器侧的流式读取由
+    // sinocode-tools 自己的测试覆盖，这里验证「接到 TUI 后确实收到输出」。
+    let dir = tempfile::TempDir::new().unwrap();
+    let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
+    let context = sinocode_tools::types::ToolContext {
+        working_dir: dir.path().to_string_lossy().to_string(),
+        skip_approval: true,
+        ..Default::default()
+    };
+    let executor = Arc::new(ToolExecutor::new(registry, context));
+
+    let collected: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = collected.clone();
+    #[allow(clippy::type_complexity)]
+    let output_callback: std::sync::Arc<dyn Fn(&str, &str) + Send + Sync> =
+        std::sync::Arc::new(move |stream_type: &str, line: &str| {
+            sink.lock()
+                .unwrap()
+                .push((stream_type.to_string(), line.to_string()));
+        });
+    *executor
+        .context()
+        .output_callback
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some(output_callback);
+
+    let result = executor
+        .execute(
+            "run_command",
+            &serde_json::json!({"command": "echo streaming_ok"}),
+        )
+        .await;
+    assert!(result.is_ok(), "命令应执行成功: {:?}", result.err());
+
+    let lines = collected.lock().unwrap().clone();
+    assert!(
+        lines.iter().any(|(_, l)| l.contains("streaming_ok")),
+        "output_callback 应捕获命令输出: {lines:?}"
+    );
+}
+
 #[test]
 fn esc_recalls_a_queued_message_before_leaving_editing() {
     let mut app = test_app();
     let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
-    app.follow_ups.push_back("取回我".to_string());
+    app.queue_push("取回我".to_string());
     app.input.clear();
 
     app.handle_editing_mode(key(KeyCode::Esc), &tx);
 
     assert_eq!(app.input, "取回我", "Esc 应把队尾取回输入框");
-    assert!(app.follow_ups.is_empty());
+    assert!(app.queue_is_empty());
     assert_eq!(app.input_mode, InputMode::Editing, "取回后仍在编辑模式");
     assert_eq!(
         app.cursor_position,
@@ -1639,6 +2206,7 @@ async fn run_agent_loop_syncs_history_and_does_not_duplicate_streamed_final() {
         tx,
         None,
         None,
+        Arc::new(Mutex::new(VecDeque::new())),
     )
     .await;
 

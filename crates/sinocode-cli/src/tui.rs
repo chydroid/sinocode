@@ -28,7 +28,9 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Gauge, Paragraph, Wrap},
+    widgets::{
+        Block, Borders, Gauge, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
+    },
     Frame, Terminal,
 };
 use sinocode_core::config::SinoCodeConfig;
@@ -39,18 +41,24 @@ use sinocode_models::types::{ChatMessage, ChatRequest, ToolCall, ToolDefinition}
 use sinocode_tools::executor::ToolExecutor;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 use crate::tui_edit;
 
 /// 渲染层（见文件头：只画不改）
 mod chat_doc;
+mod complete;
+mod component;
 pub(crate) mod keymap;
 mod render;
 mod render_card;
 mod rows;
+mod selection;
 mod subagent;
+mod textutil;
+mod theme;
+mod wheel;
 mod wrap;
 
 // =============================================================================
@@ -95,6 +103,13 @@ enum AppEvent {
         content: String,
         duration_ms: u64,
     },
+    /// 工具执行的**流式**输出增量（`output_callback` 逐行触发）
+    ///
+    /// `run_command`/`bash` 等命令类工具在执行中逐行产出 stdout/stderr，
+    /// 通过执行器上下文的 `output_callback` 回调到此，让「进行中」卡片实时
+    /// 显示输出尾部（Pi `tool-execution.ts` 的 partial 结果）。命令工具执行
+    /// 时是**串行**的，故路由到「当前未完成」那张卡即可。
+    ToolOutputDelta { stream_type: String, line: String },
     /// 非流式推理完成
     InferenceComplete {
         content: String,
@@ -231,6 +246,10 @@ struct ChatCacheKey {
     output_len: usize,
     is_generating: bool,
     status: AppStatus,
+    /// 排队 follow-up 摘要：(条数, 总长)——排队消息在对话区可见，变动要触发重建
+    queued: (usize, usize),
+    /// 主题（明暗）——换主题要重建行（着色在构建期固化进 CachedRow）
+    theme_light: bool,
     /// 对话区内宽（折行宽度）：resize 触发一次重折，其余时候内容签名
     /// 未变即复用（§9.2 #6「resize 全量重绘」的正确形态）
     width: u16,
@@ -359,7 +378,9 @@ pub struct App {
     ///
     /// 推理进行中按 Enter 不再被吞掉：消息进队，本轮结束后按 FIFO 自动提交。
     /// 队列在输入框标题上可见，未提交的那条可以用 Esc 取回输入框。
-    follow_ups: VecDeque<String>,
+    /// 生成期排队/steer 队列（`Arc<Mutex<..>>` 共享给 agent 循环：工具边界拉取注入）。
+    /// 单一事实源——App 侧渲染/取回读它，后台循环在工具边界 drain 它（Pi steering）。
+    follow_ups: Arc<Mutex<VecDeque<String>>>,
     /// 剪切环：`Ctrl+K` / `Ctrl+U` / `Ctrl+W` 剪掉的片段，`Ctrl+Y` 取回最近一条
     kill_ring: tui_edit::KillRing,
     /// 撤销栈：每个会改动文本的操作前压一帧
@@ -427,8 +448,48 @@ pub struct App {
     follow_bottom: bool,
     /// 最近一帧对话区可见行数（渲染层 `ui` 回报，滚动边界/步进共用）
     chat_viewport: usize,
+    /// 最近一帧对话区内容矩形（滚动条拖拽/搜索定位命中测试用）
+    chat_inner: Option<Rect>,
     /// 鼠标左键拖拽滚动的上一个行号
     drag_row: Option<u16>,
+    /// 正在拖动滚动条（右缘贴条）
+    scrollbar_drag: bool,
+    /// 文本选区（Shift+拖动；None = 无选区）
+    selection: Option<selection::Selection>,
+    /// 正在拖选（按下 Shift+左键后未松开）
+    selecting: bool,
+    /// 滚轮速度加速（Pi `WheelScrollAccelerator`：孤立 1 行、快滚最多 6 行）
+    wheel: wheel::WheelAccel,
+    /// 滚轮加速的单调时钟起点（事件时刻 = 距起点毫秒）
+    wheel_clock: std::time::Instant,
+
+    /// 主题（语义配色表，明暗切换）
+    theme: theme::Theme,
+
+    // ── 输入历史 ──
+    /// 已发送消息历史（最新在后，去重相邻重复，封顶 [`HISTORY_LIMIT`]）
+    history: Vec<String>,
+    /// 历史浏览位置：None = 不在浏览（输入框是用户自己的草稿）
+    history_index: Option<usize>,
+    /// 开始浏览前的草稿（浏览到尽头时还原）
+    history_draft: String,
+
+    // ── Tab 补全 ──
+    /// 当前补全会话（Tab 循环切换；输入变化即失效）
+    completion: Option<complete::Completion>,
+
+    // ── 全文搜索 ──
+    /// 当前搜索词（None = 未搜索）
+    search_query: Option<String>,
+    /// 命中的物理行下标（高亮 + n/N 导航）
+    search_matches: Vec<usize>,
+    /// 当前命中下标
+    search_current: usize,
+
+    // ── 瞬时状态反馈 ──
+    /// 一次性提示（如「已复制 N 字符」）：显示在快捷栏，下次输入即清除。
+    /// **不进对话历史**——复制/选区这类 UI 反馈不该污染发给模型的上下文。
+    status_flash: Option<String>,
 
     // ── 键位表（§9.2 #4 键位配置化）──
     /// 生效键位（默认表 + keybindings.json 覆盖）
@@ -457,6 +518,11 @@ pub struct App {
 /// 渲染时挂在**发起它的 assistant 消息**之下（按 `call_id` 与
 /// `ChatMessage.tool_calls[].id` 对齐），不进入 `App.messages`——那个列表
 /// 会整个克隆发给模型，显示用的记录混进去就是重复的 tool 消息。
+///
+/// 进行中卡片的流式输出尾部最多保留这么多行（命令类工具逐行产出，
+/// 有界避免长输出撑爆内存；完整结果在 `result_full`）。
+const OUTPUT_TAIL_MAX: usize = 8;
+
 #[derive(Debug, Clone)]
 pub struct ToolCallStatus {
     /// 模型给这次调用的标识（`ToolCall.id`，run_agent_loop 重写为
@@ -487,6 +553,11 @@ pub struct ToolCallStatus {
     /// 变更 diff（§9.20：结果文本里 `--- 变更 diff ---` 段的解析产物，
     /// 卡片内联着色渲染；无 diff 段或非写文件类工具为空）
     pub diff: Vec<DiffLine>,
+    /// 执行中的**流式输出尾部**（`output_callback` 逐行累积，仅保留末尾若干行）
+    ///
+    /// 命令类工具（`run_command`/`bash`）执行时逐行产出 stdout/stderr，
+    /// 「进行中」卡片实时显示这个尾部；完成后的完整结果走 `result_full`。
+    pub output_tail: VecDeque<(String, String)>,
 }
 
 /// 应用状态枚举
@@ -562,7 +633,7 @@ impl App {
             is_generating: false,
             inference_task: None,
             pending_approval: None,
-            follow_ups: VecDeque::new(),
+            follow_ups: Arc::new(Mutex::new(VecDeque::new())),
             kill_ring: tui_edit::KillRing::default(),
             undo_stack: tui_edit::UndoStack::default(),
             pasted: tui_edit::PasteStore::default(),
@@ -586,7 +657,22 @@ impl App {
             scroll_offset: 0,
             follow_bottom: true,
             chat_viewport: 0,
+            chat_inner: None,
             drag_row: None,
+            scrollbar_drag: false,
+            selection: None,
+            selecting: false,
+            wheel: wheel::WheelAccel::default(),
+            wheel_clock: std::time::Instant::now(),
+            theme: theme::Theme::from_env(),
+            history: Vec::new(),
+            history_index: None,
+            history_draft: String::new(),
+            completion: None,
+            search_query: None,
+            search_matches: Vec::new(),
+            search_current: 0,
+            status_flash: None,
             keymap: keymap::Keymap::default_map(),
             chat_cache: ChatCache {
                 key: ChatCacheKey {
@@ -599,11 +685,14 @@ impl App {
                     output_len: 0,
                     is_generating: false,
                     status: AppStatus::Idle,
+                    queued: (0, 0),
+                    theme_light: false,
                     width: 0,
                 },
                 doc: chat_doc::ChatDocument {
                     rows: Vec::new(),
                     card_rows: Vec::new(),
+                    prompt_rows: Vec::new(),
                 },
             },
             provider,
@@ -641,8 +730,10 @@ impl App {
                 self.push_notice(
                     "TUI 可用命令：\n\
                      /help        显示本帮助\n\
+                     /find <词>   全文搜索（n/N 跳转上/下一处）\n\
                      /clear       清空当前对话上下文\n\
                      /cost        查看跨 provider 消费账本\n\
+                     /hotkeys     显示生效键位表\n\
                      /quit        退出 TUI（亦可 Ctrl+C / 空闲 Esc）\n\
                      其余斜杠命令（/model /review /compact 等）请使用 CLI 模式或 GUI。",
                 );
@@ -658,6 +749,8 @@ impl App {
                 self.tool_calls.clear();
                 self.diff_content.clear();
                 self.stream_tool_preview.clear();
+                self.clear_search();
+                self.selection = None;
                 self.scroll_offset = 0;
                 self.follow_bottom = true;
                 self.undo_stack = tui_edit::UndoStack::default();
@@ -666,6 +759,15 @@ impl App {
             "/cost" => {
                 let summary = sinocode_models::provider_activity::summary_text();
                 self.push_notice(&format!("消费账本：\n{}", summary));
+            }
+            "/hotkeys" | "/keys" => {
+                self.push_notice(&format!(
+                    "TUI 键位表（生效值，可在 ~/.sinocode/keybindings.json 或项目 .sinocode/keybindings.json 覆盖）：\n{}",
+                    self.keymap.summary_text()
+                ));
+            }
+            "/find" | "/search" => {
+                self.run_search(args);
             }
             "/quit" | "/exit" | "/q" => {
                 self.push_notice("再见！");
@@ -710,7 +812,7 @@ impl App {
             let queued = expanded.trim().to_string();
             self.input.clear();
             self.cursor_position = 0;
-            self.follow_ups.push_back(queued);
+            self.queue_push(queued);
             return;
         }
 
@@ -740,6 +842,7 @@ impl App {
         }
 
         let user_message = expanded;
+        self.remember_history(&user_message);
         self.messages.push(ChatMessage::user(&user_message));
         self.input.clear();
         self.cursor_position = 0;
@@ -784,6 +887,8 @@ impl App {
             None => None,
         };
         self.current_task_id = task_id.clone();
+        // steer 队列共享给后台循环：工具边界拉取排队消息注入当前回合
+        let steer_queue = self.follow_ups.clone();
         let handle = tokio::spawn(async move {
             run_agent_loop(
                 provider,
@@ -796,6 +901,7 @@ impl App {
                 tx,
                 task_sink,
                 task_id,
+                steer_queue,
             )
             .await;
         });
@@ -807,18 +913,51 @@ impl App {
     /// 正在生成说明本轮没结束；待审批时后台循环只是**挂起**，同样不该被插队。
     /// 每次只提交一条，剩下的继续排队，避免把队列一次性灌成并发任务。
     fn drain_follow_up(&mut self, tx: &mpsc::UnboundedSender<AppEvent>) {
-        if self.is_generating || self.pending_approval.is_some() || self.follow_ups.is_empty() {
+        if self.is_generating || self.pending_approval.is_some() {
             return;
         }
-        if let Some(next) = self.follow_ups.pop_front() {
+        let next = self.queue().pop_front();
+        if let Some(next) = next {
             self.input = next;
             self.send_message(tx.clone());
         }
     }
 
+    /// steer 队列的互斥访问（毒化时取回数据，不 panic）
+    fn queue(&self) -> std::sync::MutexGuard<'_, VecDeque<String>> {
+        self.follow_ups.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 入队一条排队/steer 消息
+    fn queue_push(&self, text: String) {
+        self.queue().push_back(text);
+    }
+
+    /// 队尾一条（Esc 取回用；返回克隆避免借用临时 guard）
+    #[cfg(test)]
+    fn queue_back(&self) -> Option<String> {
+        self.queue().back().cloned()
+    }
+
+    /// 队列长度
+    fn queue_len(&self) -> usize {
+        self.queue().len()
+    }
+
+    /// 队列是否为空
+    fn queue_is_empty(&self) -> bool {
+        self.queue().is_empty()
+    }
+
+    /// 队列快照（渲染/签名用）
+    fn queue_snapshot(&self) -> Vec<String> {
+        self.queue().iter().cloned().collect()
+    }
+
     /// 把队尾那条取回输入框（尚未提交的内容重新可编辑）
     fn recall_follow_up(&mut self) -> bool {
-        match self.follow_ups.pop_back() {
+        let popped = self.queue().pop_back();
+        match popped {
             Some(text) => {
                 self.input = text;
                 // cursor_position 是字节偏移，不是字符数：中文消息用字符数会落在
@@ -900,18 +1039,25 @@ impl App {
         self.scroll_offset = self.max_scroll();
     }
 
-    /// 每帧渲染前校正滚动位置（跟随态取底部；手动态越界则夹住并恢复跟随）
+    /// 每帧渲染前校正滚动位置（跟随态取底部；手动态越界则夹住，回底恢复跟随）
+    ///
+    /// 选区进行中**不**恢复跟随——否则自动滚屏会把正在选的内容拖走。
     fn settle_scroll(&mut self) {
         let max = self.max_scroll();
-        if self.follow_bottom || self.scroll_offset >= max {
+        if self.follow_bottom {
             self.scroll_offset = max;
-            self.follow_bottom = true;
+        } else {
+            self.scroll_offset = self.scroll_offset.min(max);
+            if self.selection.is_none() && self.scroll_offset >= max {
+                self.follow_bottom = true;
+            }
         }
     }
 
-    /// 渲染层回报对话区可见行数（`render::ui` 的返回值）
-    fn note_chat_viewport(&mut self, rows: u16) {
-        self.chat_viewport = rows as usize;
+    /// 渲染层回报对话区几何（`render::ui` 的返回值）
+    fn note_frame(&mut self, info: render::FrameInfo) {
+        self.chat_viewport = info.viewport_rows as usize;
+        self.chat_inner = Some(info.chat_inner);
     }
 
     /// 已回到底部（或内容本来就不足一屏）时恢复跟随
@@ -919,6 +1065,9 @@ impl App {
     /// 在应用事件改写内容**之前**调用：此时 `max_scroll` 还是用户看到的
     /// 那一帧的口径，能正确判断「用户是否停在底部」。
     fn adopt_bottom_if_at_bottom(&mut self) {
+        if self.selection.is_some() {
+            return; // 选区进行中不恢复跟随，避免自动滚屏拖走选区
+        }
         if !self.follow_bottom && self.scroll_offset >= self.max_scroll() {
             self.follow_bottom = true;
         }
@@ -955,30 +1104,344 @@ impl App {
         self.follow_bottom = self.scroll_offset >= max;
     }
 
+    /// 一页滚动步长：视口高度留 4 行上下文（Pi `PAGE_SCROLL_OVERLAP`）
+    fn page_step(&self) -> usize {
+        self.chat_viewport.saturating_sub(4).max(1)
+    }
+
+    /// 半页滚动步长
+    fn half_page_step(&self) -> usize {
+        (self.chat_viewport / 2).max(1)
+    }
+
+    /// 滚到对话开头（脱离跟随；滚回底部由 [`Self::scroll_down`] 恢复跟随）
+    fn scroll_to_top(&mut self) {
+        self.follow_bottom = false;
+        self.scroll_offset = 0;
+    }
+
     /// 处理鼠标事件：滚轮滚动对话区，左键拖拽按行差滚动
     ///
     /// 鼠标捕获开启后终端不再把拖拽交给原生文本选择（这是让滚轮/拖拽可用的
     /// 必要代价；多数终端可按住 Shift 临时恢复选择）。其它按钮与移动忽略。
     fn handle_mouse_event(&mut self, mouse: MouseEvent) {
         match mouse.kind {
-            MouseEventKind::ScrollUp => self.scroll_up(3),
-            MouseEventKind::ScrollDown => self.scroll_down(3),
-            MouseEventKind::Down(MouseButton::Left) => self.drag_row = Some(mouse.row),
-            MouseEventKind::Drag(MouseButton::Left) => {
-                let Some(last) = self.drag_row else {
+            MouseEventKind::ScrollUp => {
+                let lines = self.wheel.next(-1, self.wheel_ms());
+                self.scroll_up(lines);
+            }
+            MouseEventKind::ScrollDown => {
+                let lines = self.wheel.next(1, self.wheel_ms());
+                self.scroll_down(lines);
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                    // Shift+左键：开始文本选区（不滚动）；冻结自动跟随，
+                    // 否则流式输出的自动滚屏会把正在选的内容拖走
+                    if let Some(pos) = self.sel_pos(mouse) {
+                        self.follow_bottom = false;
+                        self.selection = Some(selection::Selection::new(pos, pos));
+                        self.selecting = true;
+                    }
+                } else if self.on_scrollbar(mouse) {
+                    self.selection = None;
+                    self.scrollbar_drag = true;
+                    self.scrollbar_to_row(mouse.row);
+                } else {
+                    self.selection = None;
                     self.drag_row = Some(mouse.row);
-                    return;
-                };
-                // 抓住内容往上拖 = 看更下面的输出，反之亦然
-                if mouse.row < last {
-                    self.scroll_down((last - mouse.row) as usize);
-                } else if mouse.row > last {
-                    self.scroll_up((mouse.row - last) as usize);
                 }
-                self.drag_row = Some(mouse.row);
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if self.selecting {
+                    if let Some(pos) = self.sel_pos(mouse) {
+                        if let Some(sel) = self.selection.as_mut() {
+                            sel.focus = pos;
+                        }
+                    }
+                } else if self.scrollbar_drag {
+                    self.scrollbar_to_row(mouse.row);
+                } else {
+                    let Some(last) = self.drag_row else {
+                        self.drag_row = Some(mouse.row);
+                        return;
+                    };
+                    // 抓住内容往下拖 = 看更早的输出，反之亦然
+                    if mouse.row < last {
+                        self.scroll_down((last - mouse.row) as usize);
+                    } else if mouse.row > last {
+                        self.scroll_up((mouse.row - last) as usize);
+                    }
+                    self.drag_row = Some(mouse.row);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.scrollbar_drag = false;
+                self.drag_row = None;
+                if self.selecting {
+                    self.selecting = false;
+                    self.copy_selection();
+                }
             }
             MouseEventKind::Up(_) => self.drag_row = None,
             _ => {}
+        }
+    }
+
+    /// 鼠标位置 → 对话文档 (物理行, 显示列)；在对话区外返回 None
+    fn sel_pos(&self, mouse: MouseEvent) -> Option<selection::SelPos> {
+        let inner = self.chat_inner?;
+        if mouse.row < inner.y || mouse.row >= inner.y + inner.height {
+            return None;
+        }
+        if mouse.column < inner.x || mouse.column >= inner.x + inner.width {
+            return None;
+        }
+        let top = if self.follow_bottom {
+            self.max_scroll()
+        } else {
+            self.scroll_offset.min(self.max_scroll())
+        };
+        Some(selection::SelPos {
+            row: top + (mouse.row - inner.y) as usize,
+            col: (mouse.column - inner.x) as usize,
+        })
+    }
+
+    /// 选区收尾：提取文本并复制到剪贴板（OSC52），清空选区
+    ///
+    /// 反馈走 `status_flash`（瞬时、不入对话历史）——复制是 UI 操作，不该把
+    /// 「已复制…」写进发给模型的上下文，也不该 `follow_to_bottom` 跳走选区视图。
+    fn copy_selection(&mut self) {
+        let Some(sel) = self.selection.take() else {
+            return;
+        };
+        let text = selection::extract(&self.chat_cache.doc.rows, &sel);
+        if text.trim().is_empty() {
+            return;
+        }
+        let n = text.chars().count();
+        self.status_flash = Some(match copy_to_clipboard(&text) {
+            Ok(()) => format!("已复制 {n} 字符到剪贴板"),
+            Err(e) => format!("复制失败：{e}"),
+        });
+    }
+
+    /// 命中测试：鼠标是否落在对话区滚动条（右缘贴条，且内容真溢出）
+    fn on_scrollbar(&self, mouse: MouseEvent) -> bool {
+        let Some(inner) = self.chat_inner else {
+            return false;
+        };
+        if inner.width == 0 || inner.height == 0 {
+            return false;
+        }
+        // 只有内容溢出视口时渲染层才画滚动条，命中口径与之一致
+        let overflows = self.chat_cache.doc.rows.len() > self.chat_viewport;
+        overflows
+            && mouse.column == inner.x + inner.width - 1
+            && mouse.row >= inner.y
+            && mouse.row < inner.y + inner.height
+    }
+
+    /// 滚动条拖拽：把指针行映射到滚动比例（顶行=0，底行=max_scroll）
+    fn scrollbar_to_row(&mut self, row: u16) {
+        let Some(inner) = self.chat_inner else {
+            return;
+        };
+        if inner.height == 0 {
+            return;
+        }
+        let max = self.max_scroll();
+        let span = inner.height.saturating_sub(1).max(1) as f64;
+        let frac = (row.saturating_sub(inner.y) as f64) / span;
+        self.scroll_offset = ((frac * max as f64).round() as usize).min(max);
+        self.follow_bottom = self.scroll_offset >= max;
+    }
+
+    /// 滚轮加速的单调时钟（毫秒）
+    fn wheel_ms(&self) -> u64 {
+        self.wheel_clock.elapsed().as_millis() as u64
+    }
+
+    // ── 输入历史（借鉴 Pi editor-component 的 History 约定）──
+    //
+    // 编辑态在**首行 ↑ / 末行 ↓** 且输入框为空（或正在浏览历史）时翻历史；
+    // 有正文时 ↑↓ 仍是移行/滚动——绝不覆盖用户正在打的字。浏览到尽头还原
+    // 开始浏览前的草稿。
+
+    /// 历史条数上限（超出淘汰最旧）
+    const HISTORY_LIMIT: usize = 100;
+
+    /// 发送成功后记入历史（相邻重复去重，超出上限淘汰最旧）
+    fn remember_history(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        if self.history.last().map(String::as_str) == Some(text) {
+            self.history_index = None;
+            self.history_draft.clear();
+            return;
+        }
+        self.history.push(text.to_string());
+        if self.history.len() > Self::HISTORY_LIMIT {
+            self.history.remove(0);
+        }
+        self.history_index = None;
+        self.history_draft.clear();
+    }
+
+    /// ↑ 翻到更早一条历史；返回 false 表示无可翻（调用方回退成滚动）
+    ///
+    /// shell/readline 约定（Pi editor History 同）：光标已在首行时 ↑ 就翻历史，
+    /// 当前输入作为草稿暂存，↓ 到尽头可完整还原——不丢用户正在打的字。
+    fn recall_history_prev(&mut self) -> bool {
+        if self.history.is_empty() {
+            return false;
+        }
+        let idx = match self.history_index {
+            None => {
+                self.history_draft = self.input.clone();
+                self.history.len() - 1
+            }
+            Some(0) => 0,
+            Some(i) => i - 1,
+        };
+        self.history_index = Some(idx);
+        self.input = self.history[idx].clone();
+        self.cursor_position = self.input.len();
+        true
+    }
+
+    /// ↓ 翻到更新一条历史；到尽头还原草稿。返回 false 表示未在浏览
+    fn recall_history_next(&mut self) -> bool {
+        let Some(i) = self.history_index else {
+            return false;
+        };
+        if i + 1 < self.history.len() {
+            self.history_index = Some(i + 1);
+            self.input = self.history[i + 1].clone();
+        } else {
+            self.history_index = None;
+            self.input = std::mem::take(&mut self.history_draft);
+        }
+        self.cursor_position = self.input.len();
+        true
+    }
+
+    // ── Tab 补全（借鉴 Pi Tab/autocomplete）──
+    //
+    // 编辑态 Tab 先补全光标前的 token（斜杠命令 / 文件路径），无候选时回退成
+    // 键位表原动作（默认 = 切换面板）。Tab 反复按下在候选间循环，输入一变即失效。
+
+    /// Tab：补全光标前 token；有候选时消费事件并返回 true
+    fn try_complete(&mut self) -> bool {
+        let cursor = self.cursor_position.min(self.input.len());
+        let (start, end) = complete::token_span(&self.input, cursor);
+        // 同一 token 连续 Tab：循环下一个候选
+        if let Some(session) = self.completion.as_mut() {
+            if session.span == (start, end) && !session.candidates.is_empty() {
+                session.advance();
+                let chosen = session.current().to_string();
+                self.apply_completion(start, end, &chosen);
+                return true;
+            }
+        }
+        let token = &self.input[start..end];
+        let candidates = if token.starts_with('/') {
+            complete::slash_candidates(token, TUI_SLASH_COMMANDS)
+        } else {
+            let cwd = std::path::PathBuf::from(&self.executor.context().working_dir);
+            complete::path_candidates(token, &cwd)
+        };
+        if candidates.is_empty() {
+            self.completion = None;
+            return false;
+        }
+        let chosen = candidates[0].clone();
+        self.apply_completion(start, end, &chosen);
+        // 多候选才保留会话供 Tab 循环；单候选用完即弃，让下次 Tab 对**新** token
+        // 重新补全（如目录 `sub/` → 列出其内容，连续补全更顺手）
+        self.completion = if candidates.len() > 1 {
+            Some(complete::Completion {
+                span: (start, start + chosen.len()),
+                candidates,
+                index: 0,
+            })
+        } else {
+            None
+        };
+        true
+    }
+
+    /// 把 `[start, end)` 换成候选文本并把光标挪到末尾
+    fn apply_completion(&mut self, start: usize, end: usize, chosen: &str) {
+        self.record_undo();
+        self.input.replace_range(start..end, chosen);
+        self.cursor_position = start + chosen.len();
+    }
+
+    /// 任何改动输入的操作都先作废补全会话（避免旧候选写回新输入）
+    fn invalidate_completion(&mut self) {
+        self.completion = None;
+    }
+
+    // ── 外部编辑器（借鉴 Pi `external-editor.ts`）──
+    //
+    // 编辑态 Ctrl+G：把当前草稿写进临时文件，挂起 TUI（还原终端）→ 启动
+    // `$VISUAL`/`$EDITOR` 编辑 → 读回全文替换草稿。长提示词用真正的编辑器写
+    // 比在单行输入框里敲舒服得多。挂起/恢复成对出现，编辑器崩溃也照样恢复。
+
+    /// 用 `$VISUAL`/`$EDITOR` 编辑当前输入（阻塞到编辑器退出）
+    fn open_external_editor(&mut self) {
+        let editor = std::env::var("VISUAL")
+            .or_else(|_| std::env::var("EDITOR"))
+            .unwrap_or_else(|_| {
+                if cfg!(windows) {
+                    "notepad".to_string()
+                } else {
+                    "vi".to_string()
+                }
+            });
+
+        let mut tmp = match tempfile::Builder::new()
+            .prefix("sinocode-edit-")
+            .suffix(".md")
+            .tempfile()
+        {
+            Ok(t) => t,
+            Err(e) => {
+                self.push_notice(&format!("无法创建临时文件：{e}"));
+                return;
+            }
+        };
+        if let Err(e) = std::io::Write::write_all(&mut tmp, self.input.as_bytes()) {
+            self.push_notice(&format!("无法写入临时文件：{e}"));
+            return;
+        }
+
+        // 挂起 TUI：还原终端（离开备用屏 + 关 raw/鼠标），编辑器接管
+        if let Err(e) = suspend_terminal() {
+            self.push_notice(&format!("挂起 TUI 失败：{e}"));
+            return;
+        }
+        let path = tmp.path().to_path_buf();
+        let status = std::process::Command::new(&editor).arg(&path).status();
+        if let Err(e) = resume_terminal() {
+            eprintln!("恢复 TUI 失败: {e}");
+        }
+
+        match status {
+            Ok(s) if s.success() => match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    self.invalidate_completion();
+                    self.input = text.trim_end_matches('\n').to_string();
+                    self.cursor_position = self.input.len();
+                }
+                Err(e) => self.push_notice(&format!("读回编辑结果失败：{e}")),
+            },
+            Ok(s) => self.push_notice(&format!("编辑器退出码 {s}，草稿保持不变")),
+            Err(e) => self.push_notice(&format!("启动编辑器 {editor} 失败：{e}")),
         }
     }
 
@@ -991,6 +1454,8 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return true;
         }
+        // 任意按键清除瞬时反馈（如「已复制」），提示栏回到快捷键
+        self.status_flash = None;
         // 审批优先于一切输入模式：此时后台循环正挂起等待，
         // 任何按键都不应被当成编辑操作或退出指令。
         if self.pending_approval.is_some() {
@@ -1087,6 +1552,11 @@ impl App {
             output_len: self.current_output.len(),
             is_generating: self.is_generating,
             status: self.status,
+            queued: {
+                let snap = self.queue_snapshot();
+                (snap.len(), snap.iter().map(|s| s.len()).sum())
+            },
+            theme_light: self.theme == theme::Theme::light(),
             width,
         }
     }
@@ -1140,6 +1610,78 @@ impl App {
         }
     }
 
+    /// 跳到上一条（`forward=false`）或下一条用户消息（Pi `scrollToPrompt`）
+    ///
+    /// 以当前视口顶行为基准找最近的用户消息行；跳转后脱离跟随（在历史里定位，
+    /// 不是跟随最新）。无更早/更晚的用户消息时夹在首/末条不动。
+    fn focus_prompt(&mut self, forward: bool) {
+        let prompts = &self.chat_cache.doc.prompt_rows;
+        if prompts.is_empty() {
+            return;
+        }
+        let current = self.scroll_offset.min(self.max_scroll());
+        let target = if forward {
+            prompts.iter().copied().find(|&r| r > current)
+        } else {
+            prompts.iter().copied().filter(|&r| r < current).max()
+        };
+        if let Some(row) = target {
+            self.follow_bottom = false;
+            self.scroll_offset = row;
+        }
+    }
+
+    // ── 全文搜索（借鉴 Pi transcript search）──
+    //
+    // `/find <词>` 高亮命中行并跳到第一处；`n`/`N`（Normal）循环跳转。
+    // 搜索作用于当前对话文档（物理行口径），大小写不敏感子串匹配。
+
+    /// 执行搜索：计算命中行、跳到第一处；无命中时提示并清除
+    fn run_search(&mut self, query: &str) {
+        let query = query.trim();
+        if query.is_empty() {
+            self.clear_search();
+            return;
+        }
+        let matches = self.chat_cache.doc.search_rows(query);
+        self.search_query = Some(query.to_string());
+        if matches.is_empty() {
+            self.search_matches.clear();
+            self.search_current = 0;
+            self.push_notice(&format!("未找到「{query}」"));
+            return;
+        }
+        self.search_matches = matches;
+        self.search_current = 0;
+        let row = self.search_matches[0];
+        self.follow_bottom = false;
+        self.scroll_offset = row;
+    }
+
+    /// 清除搜索高亮与状态
+    fn clear_search(&mut self) {
+        self.search_query = None;
+        self.search_matches.clear();
+        self.search_current = 0;
+    }
+
+    /// `n`（forward=true）/ `N`（forward=false）循环跳到上/下一处命中
+    fn search_step(&mut self, forward: bool) {
+        let n = self.search_matches.len();
+        if n == 0 {
+            return;
+        }
+        let next = if forward {
+            (self.search_current + 1) % n
+        } else {
+            (self.search_current + n - 1) % n
+        };
+        self.search_current = next;
+        let row = self.search_matches[next];
+        self.follow_bottom = false;
+        self.scroll_offset = row;
+    }
+
     fn handle_normal_mode(&mut self, key: KeyEvent, _tx: &mpsc::UnboundedSender<AppEvent>) -> bool {
         use keymap::TuiAction;
 
@@ -1163,9 +1705,11 @@ impl App {
         } else if self.keymap.is(&key, TuiAction::Quit) {
             return false; // 退出
         } else if key.code == KeyCode::Esc {
-            // Esc 是语义锚（§9.5）：生成中 = 停止本轮推理（GUI 同款语义，
-            // 不退出 TUI）；空闲 = 退出。聚焦卡片时已被上方分支拦截（取消聚焦）。
-            if self.is_generating {
+            // Esc 是语义锚（§9.5）：有选区先清选区；否则生成中 = 停止本轮推理
+            // （GUI 同款语义，不退出 TUI）；空闲 = 退出。聚焦卡片时已被上方分支拦截。
+            if self.selection.is_some() {
+                self.selection = None;
+            } else if self.is_generating {
                 self.stop_generation();
             } else {
                 return false;
@@ -1174,10 +1718,26 @@ impl App {
             self.scroll_up(1);
         } else if self.keymap.is(&key, TuiAction::ScrollDown) {
             self.scroll_down(1);
+        } else if self.keymap.is(&key, TuiAction::HalfPageUp) {
+            self.scroll_up(self.half_page_step());
+        } else if self.keymap.is(&key, TuiAction::HalfPageDown) {
+            self.scroll_down(self.half_page_step());
+        } else if self.keymap.is(&key, TuiAction::ScrollToTop) {
+            self.scroll_to_top();
+        } else if self.keymap.is(&key, TuiAction::ScrollToBottom) {
+            self.follow_to_bottom();
+        } else if self.keymap.is(&key, TuiAction::JumpPrevPrompt) {
+            self.focus_prompt(false);
+        } else if self.keymap.is(&key, TuiAction::JumpNextPrompt) {
+            self.focus_prompt(true);
+        } else if self.keymap.is(&key, TuiAction::SearchNext) {
+            self.search_step(true);
+        } else if self.keymap.is(&key, TuiAction::SearchPrev) {
+            self.search_step(false);
         } else if self.keymap.is(&key, TuiAction::PageUp) {
-            self.scroll_up(10);
+            self.scroll_up(self.page_step());
         } else if self.keymap.is(&key, TuiAction::PageDown) {
-            self.scroll_down(10);
+            self.scroll_down(self.page_step());
         } else if self.keymap.is(&key, TuiAction::FocusNextCard) {
             self.focus_card(true);
         } else if self.keymap.is(&key, TuiAction::FocusPrevCard) {
@@ -1206,10 +1766,23 @@ impl App {
     fn handle_editing_mode(&mut self, key: KeyEvent, tx: &mpsc::UnboundedSender<AppEvent>) -> bool {
         use keymap::TuiAction;
 
+        // Tab 补全优先（Pi Tab/autocomplete 语义）：光标前有可补全 token 时先补全
+        // （无修饰的 Tab），无候选才回退成键位表原动作（默认 = 切换面板）。
+        if key.code == KeyCode::Tab
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && self.try_complete()
+        {
+            return true;
+        }
+
         if self.keymap.is(&key, TuiAction::Send) {
+            self.invalidate_completion();
             self.send_message(tx.clone());
         } else if self.keymap.is(&key, TuiAction::InsertNewline) {
             // 多行输入（§9.18）：换行是普通字符插入，undo 帧由 insert_char 压
+            self.invalidate_completion();
             self.insert_char('\n');
         } else if self.keymap.is(&key, TuiAction::QuitEditing) {
             // Ctrl+C 不再直接退出 TUI：提示用户使用 /exit 退出
@@ -1227,15 +1800,23 @@ impl App {
                 SidePanel::Hidden => SidePanel::Token,
             };
         } else if self.keymap.is(&key, TuiAction::DeleteWord) {
+            self.invalidate_completion();
             self.delete_word_backward();
         } else if self.keymap.is(&key, TuiAction::KillToEnd) {
+            self.invalidate_completion();
             self.kill_to_end();
         } else if self.keymap.is(&key, TuiAction::KillToStart) {
+            self.invalidate_completion();
             self.kill_to_start();
         } else if self.keymap.is(&key, TuiAction::Yank) {
+            self.invalidate_completion();
             self.yank();
         } else if self.keymap.is(&key, TuiAction::Undo) {
+            self.invalidate_completion();
             self.undo_edit();
+        } else if self.keymap.is(&key, TuiAction::ExternalEditor) {
+            self.invalidate_completion();
+            self.open_external_editor();
         } else if self.keymap.is(&key, TuiAction::WordLeft) {
             self.move_word_left();
         } else if self.keymap.is(&key, TuiAction::WordRight) {
@@ -1245,19 +1826,21 @@ impl App {
         } else if self.keymap.is(&key, TuiAction::MoveLineDown) {
             self.move_line_or_scroll(1);
         } else if self.keymap.is(&key, TuiAction::PageUp) {
-            self.scroll_up(10);
+            self.scroll_up(self.page_step());
         } else if self.keymap.is(&key, TuiAction::PageDown) {
-            self.scroll_down(10);
+            self.scroll_down(self.page_step());
         } else {
             match key.code {
                 KeyCode::Char(c) => {
                     if !key.modifiers.contains(KeyModifiers::CONTROL) {
+                        self.invalidate_completion();
                         self.insert_char(c);
                     }
                     // 未绑定的 Ctrl 组合必须吞掉：否则会往输入框里打进一个
                     // 字面字符（例如 Ctrl+A 变成 'a'），这是编辑器的假输入。
                 }
                 KeyCode::Backspace => {
+                    self.invalidate_completion();
                     self.delete_char();
                 }
                 KeyCode::Left => {
@@ -1296,14 +1879,21 @@ impl App {
         self.undo_stack.record(&self.input, self.cursor_position);
     }
 
-    /// ↑↓：编辑态在缓冲内上/下移一行（§9.18 边界①），已在首/末行时回退成
-    /// 滚动对话——单行输入下的行为与移行实现之前逐字节一致。
+    /// ↑↓：编辑态在缓冲内上/下移一行（§9.18 边界①），已在首/末行时依次回退：
+    /// ① 翻输入历史（空输入或正在浏览时，Pi editor History 约定）→ ② 滚动对话。
     /// 滚动与生成态无关：手动上滚由 `follow_bottom` 保护，不会被流式输出抢走。
     fn move_line_or_scroll(&mut self, delta: isize) {
         if let Some(pos) =
             tui_edit::move_line(&self.input, self.cursor_position, delta, &self.pasted)
         {
             self.cursor_position = pos;
+            return;
+        }
+        if delta < 0 {
+            if self.recall_history_prev() {
+                return;
+            }
+        } else if self.recall_history_next() {
             return;
         }
         if delta < 0 {
@@ -1424,6 +2014,7 @@ impl App {
         if text.is_empty() {
             return;
         }
+        self.invalidate_completion();
         self.record_undo();
         if tui_edit::PasteStore::should_fold(text) {
             let marker = self.pasted.fold(text);
@@ -1487,6 +2078,8 @@ impl App {
         self.diff_content.clear();
         self.total_prompt_tokens = 0;
         self.total_completion_tokens = 0;
+        self.clear_search();
+        self.selection = None;
         self.follow_to_bottom();
     }
 
@@ -1530,6 +2123,7 @@ impl App {
                         duration_ms: 0,
                         file_path: None,
                         diff: Vec::new(),
+                        output_tail: std::collections::VecDeque::new(),
                     });
                 }
                 let tc = &mut self.stream_tool_preview[index as usize];
@@ -1635,6 +2229,7 @@ impl App {
                     duration_ms: 0,
                     file_path,
                     diff: Vec::new(),
+                    output_tail: std::collections::VecDeque::new(),
                 });
             }
             AppEvent::ToolCallResult {
@@ -1666,6 +2261,16 @@ impl App {
                     };
                     tc.result_full = content;
                     tc.duration_ms = duration_ms;
+                }
+            }
+            AppEvent::ToolOutputDelta { stream_type, line } => {
+                // 命令类工具串行执行，输出归属「当前未完成」那张卡；
+                // 路由到最后一张未完成卡片，尾部有界（只留末尾若干行）。
+                if let Some(tc) = self.tool_calls.iter_mut().rev().find(|tc| !tc.completed) {
+                    tc.output_tail.push_back((stream_type, line));
+                    while tc.output_tail.len() > OUTPUT_TAIL_MAX {
+                        tc.output_tail.pop_front();
+                    }
                 }
             }
             AppEvent::InferenceComplete {
@@ -1838,6 +2443,7 @@ async fn run_agent_loop(
     tx: mpsc::UnboundedSender<AppEvent>,
     task_sink: Option<std::sync::Arc<dyn sinocode_core::task::TaskEventSink>>,
     task_id: Option<String>,
+    steer_queue: Arc<Mutex<VecDeque<String>>>,
 ) {
     // A1 任务图接线（TUI 侧）：任务创建事件边界。
     // 任务 ID 由 App 侧在 spawn 前分配（App 持有 `task_host`），循环只按此 ID 发事件；
@@ -1892,6 +2498,23 @@ async fn run_agent_loop(
         let mut non_stream_fallback = false;
 
         // 构建推理请求
+        // 工具边界注入 steer（Pi steering）：把排队的用户消息插进当前回合，
+        // 让模型在下一次推理前就看到并调整，而非等整轮结束。iteration 1 之前
+        // 队列为空（用户首条消息在 messages 里），故只在 2+ 注入 = 真工具边界。
+        if iteration > 1 {
+            let injected: Vec<String> = {
+                let mut q = steer_queue.lock().unwrap_or_else(|e| e.into_inner());
+                q.drain(..).collect()
+            };
+            if !injected.is_empty() {
+                for steer_msg in injected {
+                    messages.push(ChatMessage::user(steer_msg));
+                }
+                // 立即同步权威历史，让注入的用户消息出现在对话区（否则要等本轮收尾）
+                let _ = tx.send(AppEvent::MessagesSynced(messages.clone()));
+            }
+        }
+
         let mut request = ChatRequest::new(&model_name, messages.clone());
         if !tools.is_empty() && provider.supports_tools() {
             request = request.with_tools(tools.clone());
@@ -2369,6 +2992,50 @@ async fn try_non_stream_inference(
 // 终端恢复守卫
 // =============================================================================
 
+/// TUI 斜杠命令名（Tab 补全候选池；与 `handle_tui_slash` 分支保持一致）
+const TUI_SLASH_COMMANDS: &[&str] = &[
+    "help", "h", "?", "find", "search", "clear", "cost", "hotkeys", "keys", "quit", "exit", "q",
+];
+
+/// 挂起 TUI：还原终端给外部编辑器/子进程接管
+fn suspend_terminal() -> anyhow::Result<()> {
+    execute!(
+        io::stdout(),
+        LeaveAlternateScreen,
+        DisableBracketedPaste,
+        DisableMouseCapture
+    )?;
+    disable_raw_mode()?;
+    Ok(())
+}
+
+/// 恢复 TUI：重进备用屏 + raw 模式 + 鼠标捕获（外部编辑器退出后调用）
+fn resume_terminal() -> anyhow::Result<()> {
+    enable_raw_mode()?;
+    execute!(
+        io::stdout(),
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableMouseCapture
+    )?;
+    Ok(())
+}
+
+/// 复制文本到系统剪贴板（OSC52）
+///
+/// 不依赖外部 `clip`/`pbcopy`：写 `ESC ] 52 ; c ; <base64> BEL`，Windows
+/// Terminal / iTerm2 / kitty 等现代终端直接把 base64 解进系统剪贴板，SSH 会话
+/// 也能透传（剪贴板在**本地**端，正是所求）。不支持的终端忽略序列，无副作用。
+fn copy_to_clipboard(text: &str) -> anyhow::Result<()> {
+    use base64::Engine;
+    use std::io::Write;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(text);
+    let mut out = io::stdout();
+    write!(out, "\x1b]52;c;{}\x07", b64)?;
+    out.flush()?;
+    Ok(())
+}
+
 /// 终端状态恢复守卫
 ///
 /// 使用 RAII 模式确保终端状态在退出时恢复。
@@ -2543,24 +3210,61 @@ pub async fn run_tui(
     // 创建事件 channel
     let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
 
-    // 事件循环
-    loop {
-        // 内容变化才重建对话区文档（签名未变时复用缓存，§9.2 #5 增量渲染）；
-        // 折行宽度与渲染布局共用同一来源（render::chat_area_width）
-        let term_width = terminal.size()?.width;
-        app.sync_chat_cache(render::chat_area_width(term_width, app.side_panel));
-        // 跟随态把偏移钉到最新底部；手动态只夹住越界值（绝不清零）
-        app.settle_scroll();
-        // 渲染；`ui` 回报对话区实际可见行数，供滚动步进与边界使用
-        let mut chat_viewport = 0u16;
-        terminal.draw(|f| {
-            chat_viewport = render::ui(f, &app);
-        })?;
-        app.note_chat_viewport(chat_viewport);
+    // 接上执行器的流式输出回调（核心 AgentLoop 同款，见 construct.rs）：命令类
+    // 工具（run_command/bash）逐行产出 stdout/stderr 时回调到 ToolOutputDelta，
+    // 让「进行中」卡片实时显示输出尾部（Pi tool-execution.ts 的 partial 结果）。
+    // 用 RwLock 内部可变性设置（Arc 引用计数 > 1 时也能设，见 construct.rs 注释）。
+    {
+        let event_tx = tx.clone();
+        #[allow(clippy::type_complexity)]
+        let output_callback: std::sync::Arc<dyn Fn(&str, &str) + Send + Sync> =
+            std::sync::Arc::new(move |stream_type: &str, line: &str| {
+                // 流式输出丢失单条不影响正确性（channel 关闭时丢弃即可）
+                let _ = event_tx.send(AppEvent::ToolOutputDelta {
+                    stream_type: stream_type.to_string(),
+                    line: line.to_string(),
+                });
+            });
+        let mut cb_guard = app
+            .executor
+            .context()
+            .output_callback
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *cb_guard = Some(output_callback);
+    }
 
-        // 处理事件（键盘 + 粘贴 + 鼠标 + 应用事件）
+    // 事件循环
+    //
+    // 脏标记渲染（借鉴 Pi「无变化不重绘」）：只有状态真变了才 `terminal.draw`。
+    // 空闲时主循环仍在 50ms 轮询等事件，但跳过整帧构建/draw，CPU 从「恒 20fps
+    // 全量重建」降到「事件驱动」。触发重绘的时机：终端事件（键/粘贴/鼠标/resize）、
+    // 应用事件（流式/工具/审批）、任务图推送、排队消息被提交。
+    let mut dirty = true; // 首帧必画
+    loop {
+        if dirty {
+            // 内容变化才重建对话区文档（签名未变时复用缓存，§9.2 #5 增量渲染）；
+            // 折行宽度与渲染布局共用同一来源（render::chat_area_width）
+            let term_width = terminal.size()?.width;
+            app.sync_chat_cache(render::chat_area_width(term_width, app.side_panel));
+            // 跟随态把偏移钉到最新底部；手动态只夹住越界值（绝不清零）
+            app.settle_scroll();
+            // 渲染；`ui` 回报对话区实际可见行数与内容矩形，供滚动/滚动条/搜索定位
+            let mut frame_info = render::FrameInfo {
+                viewport_rows: 0,
+                chat_inner: Rect::default(),
+            };
+            terminal.draw(|f| {
+                frame_info = render::ui(f, &app);
+            })?;
+            app.note_frame(frame_info);
+            dirty = false;
+        }
+
+        // 处理事件（键盘 + 粘贴 + 鼠标 + resize + 应用事件）
         // 使用 poll 避免阻塞，以便同时处理 channel 消息
         if event::poll(std::time::Duration::from_millis(50))? {
+            dirty = true;
             match event::read()? {
                 Event::Key(key) => {
                     if !app.handle_key_event(key, &tx) {
@@ -2569,13 +3273,19 @@ pub async fn run_tui(
                 }
                 Event::Paste(text) => app.handle_paste(text),
                 Event::Mouse(mouse) => app.handle_mouse_event(mouse),
+                // Resize 落到这里：`dirty` 已置位，下一帧按新尺寸重建
                 _ => {}
             }
         }
 
         // 处理应用事件
+        let mut got_app_event = false;
         while let Ok(app_event) = rx.try_recv() {
             app.handle_app_event(app_event);
+            got_app_event = true;
+        }
+        if got_app_event {
+            dirty = true;
         }
 
         // /quit 请求：处理完本轮事件后退出（走统一的收尾：中止推理、恢复终端）
@@ -2591,6 +3301,7 @@ pub async fn run_tui(
             match task_rx.has_changed() {
                 Ok(true) => {
                     // 有新快照：consume 的底层图与 watch 共享，下一帧自然读到新图。
+                    dirty = true;
                 }
                 Ok(false) => {}
                 Err(_) => {
@@ -2601,8 +3312,12 @@ pub async fn run_tui(
             }
         }
 
-        // 本轮结束后提交排队的 follow-up 消息
+        // 本轮结束后提交排队的 follow-up 消息（提交即改变可见状态 → 重绘）
+        let queued_before = app.queue_len();
         app.drain_follow_up(&tx);
+        if app.queue_len() != queued_before {
+            dirty = true;
+        }
     }
 
     // 退出时中止未完成的后台推理任务，避免任务在 TUI 结束后继续运行

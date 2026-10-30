@@ -15,6 +15,7 @@
 use ratatui::style::{Color, Modifier, Style};
 
 use super::rows::CachedRow;
+use super::textutil;
 
 /// 展开态结果正文的字符上限（超长截尾加提示）。
 ///
@@ -53,9 +54,9 @@ pub(super) fn card_rows(
 ) -> Vec<CachedRow> {
     let focus_mark = if focused { "❯ " } else { "  " };
 
-    // 进行中：无结果可展开，固定单行
+    // 进行中：无结果可展开，固定单行 + 流式输出尾部（命令类工具逐行产出）
     if !card.completed {
-        return vec![CachedRow::of(vec![
+        let mut rows = vec![CachedRow::of(vec![
             (Style::default().fg(Color::Cyan), focus_mark.to_string()),
             (
                 Style::default().fg(Color::Black).bg(Color::Yellow),
@@ -72,6 +73,16 @@ pub(super) fn card_rows(
                 format!("({})… 执行中", clip(&card.args_summary, ARGS_CLIP)),
             ),
         ])];
+        // 流式输出尾部：stdout 灰、stderr 红，只画末尾若干行（有界）
+        for (stream_type, line) in &card.output_tail {
+            let style = if stream_type == "stderr" {
+                Style::default().fg(Color::Red)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            rows.push(CachedRow::styled(style, format!("    {}", clip(line, 120))));
+        }
+        return rows;
     }
 
     let (badge, badge_color) = if card.success {
@@ -113,20 +124,20 @@ pub(super) fn card_rows(
     // 展开体：参数行 + 结果全文 + diff 段（§9.20；缩进与头行的聚焦标等宽对齐）
     rows.push(CachedRow::styled(
         Style::default().fg(Color::DarkGray),
-        format!("    参数: {}", card.args_summary),
+        format!("    参数: {}", textutil::strip_ansi(&card.args_summary)),
     ));
     let text = if card.result_full.is_empty() {
         "(空结果)".to_string()
     } else if card.result_full.chars().count() > RESULT_CLIP {
         format!(
             "{}\n…（结果过长，已截断显示前 {RESULT_CLIP} 字符）",
-            card.result_full
+            textutil::strip_ansi(&card.result_full)
                 .chars()
                 .take(RESULT_CLIP)
                 .collect::<String>()
         )
     } else {
-        card.result_full.clone()
+        textutil::strip_ansi(&card.result_full)
     };
     let body_style = if card.success {
         Style::default().fg(Color::White)
@@ -191,6 +202,7 @@ mod tests {
             duration_ms: 0,
             file_path: None,
             diff: Vec::new(),
+            output_tail: std::collections::VecDeque::new(),
         }
     }
 

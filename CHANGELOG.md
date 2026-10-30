@@ -6,6 +6,42 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.529] — 2026-10-30
+
+本轮是 TUI 的一次结构性升级：对照 Pi 的 `packages/tui` 补齐视口/滚动、输入体验、流式渲染与渲染内核四大块——跟随底部滚动模型、鼠标滚轮与拖拽、应用级选区复制、输入历史与模糊补全、外部编辑器、steer 中途注入、工具卡片部分结果流式展示、ANSI 安全渲染、transcript 搜索、主题抽象与组件化。同时修掉 GUI 侧把带 `provider/` 前缀的模型名直发 API 的问题。
+
+验证：`cargo test -p sinocode-cli` **251 通过 / 0 失败**（本轮 TUI 单测与渲染快照同步扩充）；fmt/clippy 无新增告警。
+
+### 新增
+
+- **视口与滚动模型**（`crates/sinocode-cli/src/tui.rs`、`tui/render.rs`、`tui/keymap.rs`）：`follow_bottom` + `scroll_offset` 双口径取代原来每帧把偏移钉回 0 的做法——流式输出不再把视口拽回顶部，用户上滚后新输出不拖走视图，滚回底部自动恢复跟随。新增 PgUp/PgDn（视口高 − 4 行上下文）、Ctrl+U/D 半页、Home/End 首尾、滚轮上下、左键拖拽按行差滚动；内容溢出时右缘滚动条，脱离跟随时右下角「↓ End:最新」跳转提示（文案跟随 keymap 绑定）。`TerminalGuard` 负责开关鼠标捕获（含 panic 恢复）。
+- **应用级文本选区与复制**（`tui/selection.rs`）：Shift+拖动选中对话区文本（CJK 按显示列命中、多行以 `\n` 连接），松开即通过 OSC52 复制到系统剪贴板并提示，选中范围高亮；Esc 或普通点击清除。不再依赖终端自身的原生选择（鼠标捕获下需按 Shift）。
+- **输入历史**（`tui.rs`）：发出过的消息进历史（相邻去重、封顶 100），编辑态光标在首行 ↑ / 末行 ↓ 时翻历史，浏览期间当前草稿完整暂存、↓ 到尽头还原。
+- **模糊补全**（`tui/complete.rs`）：Tab 补全光标前 token，覆盖斜杠命令与文件路径，前缀命中优先于子序列（fuzzy）；多候选 Tab 循环、单候选（如目录）连补；任一编辑动作作废会话；无候选时回退为面板切换。
+- **外部编辑器**（`tui.rs`）：编辑态 Ctrl+G 把草稿写入临时文件 → 挂起 TUI → 调 `$VISUAL`/`$EDITOR` → 读回替换草稿；挂起与恢复成对，编辑器异常退出也能恢复终端。
+- **TUI 内 `/hotkeys`（别名 `/keys`）**（`tui.rs`、`tui/keymap.rs`、`commands.rs`）：按模式分组列出生效键位；CLI `sinocode hotkeys` 与 TUI 共用 `Keymap::summary_text()`，两处不再各自维护一份表。`Keymap::platform_extras` 按平台补键位别名（Windows 删词补 `Ctrl+Backspace`，Unix 用 `Ctrl+W`），只加别名不覆盖默认键。
+- **滚轮速度加速**（`tui/wheel.rs`）：移植 Pi `wheel-scroll.ts` 的判定——孤立一格 1 行、快速滚动每格最多 6 行、burst/gesture 间隔判定 + 小数进位；macOS 本地终端不二次加速。
+- **steer 中途注入**（`tui.rs`）：生成中提交的消息进共享 steer 队列，agent 循环在工具边界取用，实现「边跑边改指令」；排队 follow-up 在对话区以 `⏳ [排队 N]` 行可见。
+- **transcript 全文搜索**（`tui.rs`、`tui/chat_doc.rs`）：`/find <词>` 大小写不敏感子串匹配，`n`/`N` 循环跳转，当前命中高亮强于其余命中；`/clear` 或清屏时清除搜索态。
+- **主题抽象**（`tui/theme.rs`）：语义配色表 + 明暗两套，`SINOCODE_THEME=light` 切换，接入对话区着色与搜索高亮；主题纳入缓存签名，换主题即重建行。
+- **组件级抽象**（`tui/component.rs`）：`Component` trait + 区域组件（`ChatView`/`EditorHost`/`ShortcutBar`/面板等），`ui()` 只做布局，绘制交给组件；组件可脱离 `ui()` 单独渲染到 `TestBackend`。
+
+### 优化
+
+- **脏标记渲染**（`tui.rs`）：终端/应用/任务/提交事件驱动重绘，空闲时跳过整帧构建，不再恒定 20fps 空转；Resize 同样走脏标记。
+- **进行中工具卡片流式展示**（`tui.rs`、`tui/render_card.rs`）：参数增量 + 部分结果尾部——命令类工具（`run_command`/`bash`）执行中实时显示 stdout/stderr 末尾 8 行（stdout 灰、stderr 红）。TUI 的 agent 循环接上了执行器早就提供的 `output_callback`，执行器无需改动。
+- **ANSI 转义内容安全渲染**（`tui/textutil.rs`）：剥离 CSI/OSC/两字节转义，消息正文、思考、流式输出、工具结果统一走该路径，避免命令输出里的控制序列污染界面。
+- **跳转到上/下一条用户消息**（`tui/chat_doc.rs`）：Alt+↑/↓ 贴顶定位，靠 `ChatDocument.prompt_rows` 索引。
+
+### 修复
+
+- **GUI 模型名带前缀直发 API**（`gui/src-tauri/src/commands/chat.rs`）：改用路由解析出的裸模型名（`resolved_model`）发送；传入模型未匹配到任何提供商时回退默认提供商的默认模型，不再把 `provider/model` 形式的字符串原样丢给上游。
+
+### 文档
+
+- 新增 `docs/tui-pi-improvement-plan.md`：与 Pi 的能力对比矩阵、分阶段路线与各阶段实施记录（含已知边界）。
+- 更新 `docs/pi-benchmark-deep-dive-2026-10-24.md`：补充本轮 TUI 对照结论。
+
 ## [1.0.528] — 2026-10-30
 
 本轮聚焦 TUI/CLI 交互的 `Ctrl+C` 退出行为与界面细节，并补齐 GUI 新建会话快捷键的 Mac 适配与斜杠命令容错：TUI/CLI 里 `Ctrl+C` 不再直接退出，改为提示「请使用 /exit 来退出」（保留运行态中断与 Esc 停止本轮的语义）；TUI 底部编辑态提示条移除「Ctrl+C:退出」以与新行为一致；标题栏背景由灰色改为近黑；GUI 新建会话快捷键 `Ctrl+N` 增加 Mac `Cmd+N` 支持；未知斜杠命令（如 `/eixt`）会提示「你是要输入 /exit 吗？」。
