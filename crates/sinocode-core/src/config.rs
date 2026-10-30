@@ -954,7 +954,16 @@ fn write_text_atomic(path: &Path, content: &str) -> Result<(), ConfigError> {
 
     // R4-BUG-003 修复：用 File + sync_all 替代 fs::write，确保数据落盘后再 rename。
     // 与 session_store/ 的 atomic_write 和 checkpoint.rs::atomic_write_json 保持一致。
-    let temp_path = path.with_extension("toml.tmp");
+    // 临时名带进程 id + 纳秒时间戳：固定名 `.toml.tmp` 在两个进程并发保存时共享
+    // 同一临时路径，截断与写入交错可能把混合内容 rename 成正式配置（损坏）。
+    let temp_path = path.with_extension(format!(
+        "toml.tmp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
     {
         use std::io::Write;
         let mut file = fs::File::create(&temp_path)
@@ -1018,6 +1027,20 @@ impl SinoCodeConfig {
             info!("未找到配置文件，使用默认配置");
         }
 
+        Self::from_merged_value(merged)
+    }
+
+    /// 读取**单个**配置文件作为写盘基线（不合并其他作用域）
+    ///
+    /// 供 CLI 的 provider/config **写命令**使用：写盘基线必须只含目标作用域
+    /// 自己的内容——用 [`Self::load()`] 的深合并结果做基线会把另一作用域的
+    /// 明文 API Key、feishu secret 等敏感字段整体物化进目标文件（跨作用域
+    /// 泄漏，可能随项目目录进 git）。文件不存在时返回默认配置。
+    pub fn load_scope_file(path: &Path) -> Self {
+        let mut merged = default_config_value();
+        if path.exists() {
+            merge_file_into(&mut merged, path);
+        }
         Self::from_merged_value(merged)
     }
 

@@ -181,8 +181,30 @@ pub(crate) async fn mode_history(
 }
 
 /// 列出所有可用的斜杠命令（供前端自动补全，含分类）
+///
+/// 除内置命令外合并项目/用户自定义命令（.sinocode/commands 等，与 CLI 同源）——
+/// 此前 GUI 下拉不含自定义命令，用户放了命令文件也无法发现。
 #[tauri::command]
 pub(crate) async fn slash_commands_list(
+    state: tauri::State<'_, crate::state::AppState>,
 ) -> Result<Vec<sinocode_core::slash_commands::CommandInfo>, String> {
-    Ok(sinocode_core::slash_commands::list_commands_with_category())
+    let mut out = sinocode_core::slash_commands::list_commands_with_category();
+    let project_root = crate::commands::util::get_project_root(state.inner()).await;
+    for cmd in sinocode_plugins::load_all_custom_commands(std::path::Path::new(&project_root)) {
+        use sinocode_core::slash_commands::SlashCommand;
+        if let Some((builtin, _)) = SlashCommand::parse(&format!("/{}", cmd.name)) {
+            if !matches!(builtin, SlashCommand::Custom(_)) {
+                tracing::warn!(
+                    "自定义命令 /{} 与内置命令冲突，将被内置命令遮蔽（与 CLI 加载时的警告同源）",
+                    cmd.name
+                );
+            }
+        }
+        out.push(sinocode_core::slash_commands::CommandInfo {
+            name: cmd.name,
+            description: cmd.description,
+            category: "custom".to_string(),
+        });
+    }
+    Ok(out)
 }

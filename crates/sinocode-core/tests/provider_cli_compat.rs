@@ -349,10 +349,7 @@ fn removing_default_provider_resets_to_first_remaining() {
     cfg.api_keys
         .insert("a".to_string(), ApiKeyValues::Single("sk-a".to_string()));
 
-    let providers = &mut cfg.general.providers;
-    let api_keys = &mut cfg.api_keys;
-    let dp = &mut cfg.general.default_provider;
-    remove_provider(providers, api_keys, dp, "a").unwrap();
+    remove_provider(&mut cfg.general, &mut cfg.api_keys, "a").unwrap();
 
     assert_eq!(cfg.general.default_provider, "b", "应回退到剩下的第一个");
     assert!(
@@ -370,10 +367,7 @@ fn removing_last_provider_clears_default() {
     cfg.general.providers.push(entry("only", "m"));
     cfg.general.default_provider = "only".into();
 
-    let providers = &mut cfg.general.providers;
-    let api_keys = &mut cfg.api_keys;
-    let dp = &mut cfg.general.default_provider;
-    remove_provider(providers, api_keys, dp, "only").unwrap();
+    remove_provider(&mut cfg.general, &mut cfg.api_keys, "only").unwrap();
 
     assert!(
         cfg.general.default_provider.is_empty(),
@@ -498,5 +492,54 @@ fn corrupt_config_is_backed_up_not_silently_dropped() {
     assert!(
         !backups.is_empty(),
         "解析失败应先备份原文件，避免用户密钥随损坏丢失"
+    );
+}
+
+// =============================================================================
+// 作用域写盘基线（P1 跨作用域泄漏修复）
+// =============================================================================
+
+#[test]
+fn scope_file_write_does_not_materialize_other_scope_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let user_path = dir.path().join("user.toml");
+    let project_path = dir.path().join("project").join("config.toml");
+
+    // 用户级：定义提供商 + 明文 key
+    let mut user = SinoCodeConfig::default();
+    user.general.providers.push(entry("secret-provider", "m"));
+    user.general.default_provider = "secret-provider".into();
+    user.api_keys.insert(
+        "secret-provider".to_string(),
+        ApiKeyValues::Single("sk-USER-PLAINTEXT".to_string()),
+    );
+    user.save_to_file(&user_path).unwrap();
+
+    // 写盘基线 = 项目作用域文件自己的内容（尚不存在 → 默认配置）
+    assert!(
+        !SinoCodeConfig::load_scope_file(&project_path)
+            .api_keys
+            .contains_key("secret-provider"),
+        "单作用域基线不得包含用户级密钥"
+    );
+    let mut project = SinoCodeConfig::load_scope_file(&project_path);
+    project.general.default_provider = "secret-provider".into();
+    project.save_to_file(&project_path).unwrap();
+
+    // 落盘的项目文件里不得出现用户级明文 key 与提供商条目
+    let written = std::fs::read_to_string(&project_path).unwrap();
+    assert!(
+        !written.contains("sk-USER-PLAINTEXT"),
+        "项目级配置不得物化用户级明文 API Key，实有:\n{}",
+        written
+    );
+    assert!(
+        !written.contains("[[general.providers]]"),
+        "项目级配置不得物化用户级提供商条目，实有:\n{}",
+        written
+    );
+    assert!(
+        written.contains("default_provider = \"secret-provider\""),
+        "覆盖键本身应写入"
     );
 }

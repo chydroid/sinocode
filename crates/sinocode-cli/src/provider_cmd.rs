@@ -204,8 +204,16 @@ fn mask_secret(s: &str) -> String {
 /// 里跑 `sinocode config set` 会静默写到用户目录，但下次启动读到的是项目目录 ——
 /// 表现为「配置改了却不生效」。这里显式按 scope 选路径，并把实际写入的路径
 /// 打印出来，让用户看得见。
-fn load_and_target(scope: &ScopeArg) -> Result<(SinoCodeConfig, std::path::PathBuf)> {
-    let config = SinoCodeConfig::load();
+///
+/// # 写盘基线（P1 泄漏修复）
+///
+/// 基线是**目标作用域文件自己的内容**（[`SinoCodeConfig::load_scope_file`]），
+/// 不再是 [`SinoCodeConfig::load()`] 的深合并结果——合并结果会把另一作用域的
+/// 明文 API Key、feishu secret 等敏感字段整体物化进目标文件（项目级 config.toml
+/// 可能随 git 泄漏），未信任工作区时还会把项目自身配置覆盖丢失。
+/// 需要**合并视图做校验**的命令（provider use 的存在性检查等）另行调
+/// [`SinoCodeConfig::load()`]，两者职责分离。
+pub(crate) fn load_and_target(scope: &ScopeArg) -> Result<(SinoCodeConfig, std::path::PathBuf)> {
     let user_path = SinoCodeConfig::user_config_path_pub()
         .context("无法定位用户级配置目录（HOME/USERPROFILE 未设置？）")?;
     let path = match scope {
@@ -216,11 +224,12 @@ fn load_and_target(scope: &ScopeArg) -> Result<(SinoCodeConfig, std::path::PathB
         }
         ScopeArg::Active => SinoCodeConfig::find_config_file().unwrap_or(user_path),
     };
+    let config = SinoCodeConfig::load_scope_file(&path);
     Ok((config, path))
 }
 
 /// 保存到指定路径（复用 core 的原子写）
-fn save_to(config: &SinoCodeConfig, path: &std::path::Path) -> Result<()> {
+pub(crate) fn save_to(config: &SinoCodeConfig, path: &std::path::Path) -> Result<()> {
     config
         .save_to_file(path)
         .with_context(|| format!("保存配置到 {} 失败", path.display()))
@@ -469,6 +478,26 @@ fn handle_add(args: ProviderAddArgs) -> Result<()> {
         confirm_plaintext(&args, &path)?;
     }
 
+    // 环境变量名合法性预检：运行期 `env_var_current` 只认 `[A-Za-z0-9_]`，
+    // 名字里带 `-` 或非 ASCII 时永远解析不到，用户对着已 export 的变量排查
+    // 半天也找不到原因——在入口就 fail-fast 并说清楚
+    let valid_env_name = |name: &str| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    for name in args
+        .api_key_env
+        .iter()
+        .chain(args.api_key_envs.iter())
+        .map(String::as_str)
+        .filter(|n| !n.trim().is_empty())
+    {
+        if !valid_env_name(name.trim()) {
+            bail!(
+                "环境变量名 '{name}' 不合法：只能包含字母、数字和下划线（不能有 '-'、空格或非 ASCII 字符）"
+            );
+        }
+    }
+
     // 可用模型：显式传入优先；只给了 --model 时自动补进列表
     let mut available_models = args.available_models.clone();
     if available_models.is_empty() {
@@ -566,10 +595,27 @@ fn handle_add(args: ProviderAddArgs) -> Result<()> {
 }
 
 fn handle_remove(name: &str, yes: bool) -> Result<()> {
-    let (mut config, path) = load_and_target(&ScopeArg::Active)?;
-    if !config.general.providers.iter().any(|p| p.name == name) {
-        bail!("provider '{}' 不存在", name);
+    // 定位提供商真正所在的配置文件（项目级优先）；它定义在另一作用域时
+    // 透明地在那个文件里删除并明确打印路径，而不是在错误的作用域里报「不存在」
+    let user_path = SinoCodeConfig::user_config_path_pub()
+        .context("无法定位用户级配置目录（HOME/USERPROFILE 未设置？）")?;
+    let project_path = std::env::current_dir()
+        .ok()
+        .map(|cwd| cwd.join(".sinocode").join("config.toml"));
+    let mut owning: Option<(SinoCodeConfig, std::path::PathBuf)> = None;
+    for path in [project_path.as_deref(), Some(user_path.as_path())]
+        .into_iter()
+        .flatten()
+    {
+        let cfg = SinoCodeConfig::load_scope_file(path);
+        if cfg.general.providers.iter().any(|p| p.name == name) {
+            owning = Some((cfg, path.to_path_buf()));
+            break;
+        }
     }
+    let Some((mut config, path)) = owning else {
+        bail!("provider '{}' 不存在（已检查项目级与用户级配置）", name);
+    };
     if !yes {
         if !crate::tty_enabled() {
             bail!("删除 provider 是破坏性操作，非交互式环境请显式加 --yes");
@@ -588,19 +634,28 @@ fn handle_remove(name: &str, yes: bool) -> Result<()> {
             return Ok(());
         }
     }
-    let providers = &mut config.general.providers;
-    let api_keys = &mut config.api_keys;
-    let default_provider = &mut config.general.default_provider;
-    remove_provider(providers, api_keys, default_provider, name).map_err(|e| anyhow::anyhow!(e))?;
+    let dropped = remove_provider(&mut config.general, &mut config.api_keys, name)
+        .map_err(|e| anyhow::anyhow!(e))?;
     save_to(&config, &path)?;
     println!("✅ 已删除 provider: {}", name);
     println!("   配置文件: {}", path.display());
+    if !dropped.is_empty() {
+        // 降级链里被删提供商独供的模型已一并清除，明示给用户（可自行加回）
+        println!(
+            "   已从降级链清除 {} 个悬空模型: {}",
+            dropped.len(),
+            dropped.join(", ")
+        );
+    }
     Ok(())
 }
 
 fn handle_use(name: &str, model: Option<&str>) -> Result<()> {
-    let (mut config, path) = load_and_target(&ScopeArg::Active)?;
-    let Some(p) = config
+    // 校验用合并视图（provider 可能定义在另一作用域）；写入用目标作用域
+    // 自己的文件——default_provider/default_model 是可覆盖键，写到当前
+    // 作用域即生效，无需把提供商条目物化过去
+    let merged = SinoCodeConfig::load();
+    let Some(p) = merged
         .general
         .providers
         .iter()
@@ -610,7 +665,7 @@ fn handle_use(name: &str, model: Option<&str>) -> Result<()> {
         bail!(
             "provider '{}' 不存在。已配置: {}",
             name,
-            config
+            merged
                 .general
                 .providers
                 .iter()
@@ -636,6 +691,7 @@ fn handle_use(name: &str, model: Option<&str>) -> Result<()> {
         None => p.model.clone(),
     };
 
+    let (mut config, path) = load_and_target(&ScopeArg::Active)?;
     config.general.default_provider = name.to_string();
     config.general.default_model = target_model.clone();
     save_to(&config, &path)?;
@@ -647,6 +703,18 @@ fn handle_use(name: &str, model: Option<&str>) -> Result<()> {
 
 fn handle_reorder(names: &[String]) -> Result<()> {
     let (mut config, path) = load_and_target(&ScopeArg::Active)?;
+    if config.general.providers.is_empty() {
+        // 写盘基线是目标作用域自己的文件：提供商都定义在另一作用域时，
+        // 在这里重排等于排一个空列表——给出明确指引而不是报「不存在」
+        let merged = SinoCodeConfig::load();
+        if !merged.general.providers.is_empty() {
+            bail!(
+                "当前作用域配置文件（{}）没有提供商列表——提供商定义在另一作用域，\
+                 请切到该作用域目录运行，或用 provider add --scope 先在当前作用域补齐",
+                path.display()
+            );
+        }
+    }
     let providers = &mut config.general.providers;
     let default_provider = &mut config.general.default_provider;
     let fallback_models = &mut config.general.fallback_models;
@@ -861,6 +929,34 @@ pub fn print_provider_slash_help() {
 ///
 /// 逻辑全部委托 `sinocode_core::magpie`（与 GUI 是同一份实现）。
 /// 只读写 SinoCode 自己的配置；Magpie 的 settings.json 仅只读探测端口。
+/// Magpie 写操作的目标文件：当前作用域文件里已接入就用它；否则顺着
+/// 项目级 → 用户级找接入定义所在的文件（magpie 子命令没有 --scope，透明处理）
+fn magpie_write_target(
+    active: &(SinoCodeConfig, std::path::PathBuf),
+) -> (SinoCodeConfig, std::path::PathBuf) {
+    use sinocode_core::magpie;
+    if magpie::entry(&active.0).is_some() {
+        return active.clone();
+    }
+    if let Some(user) = SinoCodeConfig::user_config_path_pub() {
+        let mut candidates = Vec::new();
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join(".sinocode").join("config.toml"));
+        }
+        candidates.push(user);
+        for p in candidates {
+            if p == active.1 {
+                continue;
+            }
+            let cfg = SinoCodeConfig::load_scope_file(&p);
+            if magpie::entry(&cfg).is_some() {
+                return (cfg, p);
+            }
+        }
+    }
+    active.clone()
+}
+
 async fn handle_magpie(action: MagpieAction) -> Result<()> {
     use sinocode_core::magpie;
 
@@ -868,7 +964,9 @@ async fn handle_magpie(action: MagpieAction) -> Result<()> {
 
     match action {
         MagpieAction::Status => {
-            let status = magpie::status(&config).await;
+            // 状态展示用合并视图：接入配置定义在另一作用域时也能看到
+            let merged = SinoCodeConfig::load();
+            let status = magpie::status(&merged).await;
             println!("🔌 Magpie 本地网关");
             println!(
                 "   运行: {}",
@@ -938,6 +1036,8 @@ async fn handle_magpie(action: MagpieAction) -> Result<()> {
             Ok(())
         }
         MagpieAction::Off => {
+            // 接入配置定义在另一作用域时，到那份文件里断开并明确打印路径
+            let (mut config, path) = magpie_write_target(&(config, path));
             let changed = magpie::disconnect(&mut config).map_err(|e| anyhow::anyhow!(e))?;
             if !changed {
                 println!("当前未接入 Magpie，无需断开");
@@ -958,6 +1058,7 @@ async fn handle_magpie(action: MagpieAction) -> Result<()> {
             Ok(())
         }
         MagpieAction::Models => {
+            let (mut config, path) = magpie_write_target(&(config, path));
             if !magpie::is_configured(&config) {
                 bail!("尚未接入 Magpie，先运行 sinocode provider magpie on");
             }

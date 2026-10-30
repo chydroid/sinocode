@@ -162,6 +162,20 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
     // 多行输入模式状态
     let mut in_multiline = false;
     let mut multiline_buffer = String::new();
+    // 连续读取失败计数（非 Interrupted/Eof 的 rustyline 错误重试用）
+    let mut consecutive_read_errors = 0u32;
+
+    // 进程级 Ctrl+C 处理器预注册：tokio 的 ctrl_c 监听在首次 poll 时才向控制台
+    // 注册处理器，此前按 Ctrl+C 走系统默认行为直接硬杀进程（跳过会话自动保存）。
+    // 预先 spawn 一个常驻消费者可保证处理器全程在位；信号是广播语义，
+    // 不会抢走主循环 select 里各监听者的事件。
+    tokio::spawn(async {
+        loop {
+            if tokio::signal::ctrl_c().await.is_err() {
+                break;
+            }
+        }
+    });
 
     /// 渲染 REPL 提示符：`sinocode>`（或 `sinocode..`）着为青色，使输入区在运行期与输出区区分清晰。
     /// 非 TTY 时退化为纯文本，避免在管道/重定向里混入转义序列。
@@ -184,6 +198,7 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
 
         match readline {
             Ok(line) => {
+                consecutive_read_errors = 0;
                 let trimmed = line.trim_end();
 
                 // 多行输入模式
@@ -202,24 +217,31 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
                         let _ = rl.add_history_entry(&full_input);
                         let _ = rl.save_history(&history_path);
 
-                        // 发送给 Agent：循环开头的青色分隔线已经把「上一轮输出区」与「本次输入条」隔开；
-                        // 本轮输出结束后不再重复打印，下一轮循环开头再补一条新的分隔线。
-                        let msg_result = tokio::select! {
-                            biased;
-                            _ = tokio::signal::ctrl_c() => {
-                                if session.is_agent_running() {
-                                    session.interrupt_agent();
-                                    println!("\n[中断] 正在取消当前推理...");
-                                    while session.is_agent_running() {
-                                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        // 发送给 Agent：与普通消息相同的 pinned-future + 循环 select。
+                        // 此前这里把未固定的 future 直接放进 select——Ctrl+C 分支的
+                        // continue 会把 future 连同内部的 JoinHandle 一起 drop，
+                        // process_user_message 已取出的 agent_loop 永远放不回
+                        // session，之后所有消息都降级成简化循环（丢审批/压缩/检查点）。
+                        let cancel_slot = session.agent_cancel_token.clone();
+                        let agent_fut = session.process_user_message(&full_input);
+                        tokio::pin!(agent_fut);
+                        let msg_result = loop {
+                            tokio::select! {
+                                biased;
+                                _ = tokio::signal::ctrl_c() => {
+                                    let token = cancel_slot
+                                        .lock()
+                                        .ok()
+                                        .and_then(|mut guard| guard.take());
+                                    if let Some(token) = token {
+                                        token.cancel();
+                                        println!("\n[中断] 正在取消当前推理...");
+                                    } else {
+                                        println!("\n[中断] 推理正在收尾，请稍候...");
                                     }
-                                    continue;
-                                } else {
-                                    println!("\n再见！");
-                                    break;
                                 }
+                                r = &mut agent_fut => break r,
                             }
-                            r = session.process_user_message(&full_input) => r,
                         };
                         if let Err(e) = msg_result {
                             println!("[错误] 处理消息失败: {}", e);
@@ -252,7 +274,23 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
 
                 // 处理斜杠命令
                 if trimmed.starts_with('/') {
-                    if !handle_slash_command(trimmed, session).await {
+                    // 斜杠命令同样纳入 Ctrl+C 监听：不监听时——(a) 若进程还没有
+                    // 任何 ctrl_c 监听被 poll（预注册兜底除外），Ctrl+C 走系统默认
+                    // 处理器硬杀进程；(b) 信号事件没有消费者时被静默丢弃，卡死的
+                    // /command 既中断不了也退不出。命令本体不提供取消语义，
+                    // Ctrl+C 在此仅提示并等待其自然结束。
+                    let slash_fut = handle_slash_command(trimmed, session);
+                    tokio::pin!(slash_fut);
+                    let exit = loop {
+                        tokio::select! {
+                            biased;
+                            _ = tokio::signal::ctrl_c() => {
+                                println!("\n[中断] 斜杠命令不可取消，等待其自然结束...");
+                            }
+                            r = &mut slash_fut => break r,
+                        }
+                    };
+                    if !exit {
                         break; // 退出命令
                     }
                     continue;
@@ -304,8 +342,20 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
                 break;
             }
             Err(err) => {
-                println!("输入错误: {:?}", err);
-                break;
+                // 非 Interrupted/Eof 的读取错误（控制台异常、非 UTF-8 转换失败等）：
+                // 直接退出会丢掉整个会话的交互机会——提示重试，连续失败才退出
+                consecutive_read_errors += 1;
+                if consecutive_read_errors >= 3 {
+                    println!(
+                        "输入连续 {} 次读取失败（{:?}），退出会话。",
+                        consecutive_read_errors, err
+                    );
+                    break;
+                }
+                println!(
+                    "[警告] 读取输入失败（{:?}），已重试（{}/3）。",
+                    err, consecutive_read_errors
+                );
             }
         }
     }

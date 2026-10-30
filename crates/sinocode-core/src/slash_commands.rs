@@ -1064,7 +1064,9 @@ pub fn list_commands() -> Vec<(SlashCommand, &'static str)> {
                 SlashCommand::Optimize => "性能优化",
                 SlashCommand::Commit => "生成提交信息",
                 SlashCommand::Security => "安全检查",
-                SlashCommand::Memory => "持久化记忆管理",
+                SlashCommand::Memory => {
+                    "持久化记忆（CLI：记忆文件管理 show|open|path；GUI：引导模型调用记忆工具）"
+                }
                 SlashCommand::Tasks => "任务树管理",
                 SlashCommand::Mode => "切换 Agent 模式",
                 SlashCommand::Max => "Max Mode 并行推理",
@@ -1074,16 +1076,22 @@ pub fn list_commands() -> Vec<(SlashCommand, &'static str)> {
                 SlashCommand::Clear => "清空会话",
                 SlashCommand::Save => "保存会话",
                 SlashCommand::Export => "导出会话",
-                SlashCommand::Rewind => "回滚到指定检查点",
+                SlashCommand::Rewind => {
+                    "回滚到指定检查点（无参/last 回滚最近一个，/rewind list 列出）"
+                }
                 SlashCommand::Undo => "撤销最近一次写操作",
                 SlashCommand::Redo => "重做最近一次被撤销的操作",
                 SlashCommand::Verify => "质量验证",
-                SlashCommand::Test => "测试驱动修复循环（运行测试→失败→修复→重试）",
+                SlashCommand::Test => {
+                    "测试驱动修复循环（运行测试→失败→修复→重试；GUI 端为单次修复提示）"
+                }
                 SlashCommand::Progress => "进度仪表盘",
                 SlashCommand::Cost => "查看跨 provider 消费账本",
                 SlashCommand::Diagnostics => "代码诊断",
                 SlashCommand::Compact => "上下文压缩",
-                SlashCommand::Init => "初始化项目指令",
+                SlashCommand::Init => {
+                    "初始化项目（CLI：本地生成 SINOCODE.md；GUI：由模型生成 AGENTS.md）"
+                }
                 SlashCommand::Custom(_) => "",
             };
             (cmd, desc)

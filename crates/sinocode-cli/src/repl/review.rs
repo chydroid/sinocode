@@ -52,11 +52,12 @@ impl ReplSession {
             self.messages.push(ChatMessage::user(&prompt));
 
             // 调用模型
+            // 审查/简化都是一次性推理、不执行工具——不附 tools 定义：模型一旦
+            // 发起 tool_calls 没有任何执行方，悬空的 assistant(tool_calls) 入历史
+            // 后随会话持久化，--resume 加载即被 API 400 拒绝（tool_use 必须跟随
+            // tool_result），整个恢复会话不可用
             let model = self.current_model.clone();
             let mut request = ChatRequest::new(&model, self.messages.clone());
-            if !self.tools.is_empty() {
-                request = request.with_tools(self.tools.clone());
-            }
             let max_tokens = self
                 .router
                 .get_provider(self.router.default_provider_name().unwrap_or(""))
@@ -64,11 +65,11 @@ impl ReplSession {
                 .unwrap_or(4096);
             request = request.with_max_tokens(max_tokens);
 
-            let (content, tool_calls) =
+            let (content, _tool_calls) =
                 match self.try_route_stream_inference(&prompt, request).await {
                     Ok(result) => result,
                     Err(_) => {
-                        match self.try_route_non_stream_inference(&prompt).await {
+                        match self.try_route_non_stream_inference(&prompt, false).await {
                             Ok(result) => result,
                             Err(e) => {
                                 println!("   ❌ 审查失败: {}", e);
@@ -79,13 +80,9 @@ impl ReplSession {
                     }
                 };
 
-            // 将助手响应添加到对话历史
-            let assistant_msg = if tool_calls.is_empty() {
-                ChatMessage::assistant(&content)
-            } else {
-                ChatMessage::assistant_with_tools(&content, tool_calls)
-            };
-            self.messages.push(assistant_msg);
+            // 将助手响应添加到对话历史（审查路径无工具执行，防御性只入正文：
+            // 即使模型返回了 tool_calls 也不入历史，避免悬空引用毒化会话）
+            self.messages.push(ChatMessage::assistant(&content));
 
             // 解析审查结果
             let result = self.parse_review_output_from_text(dimension, &content);
@@ -491,11 +488,12 @@ impl ReplSession {
             self.messages.push(ChatMessage::user(&prompt));
 
             // 调用模型
+            // 审查/简化都是一次性推理、不执行工具——不附 tools 定义：模型一旦
+            // 发起 tool_calls 没有任何执行方，悬空的 assistant(tool_calls) 入历史
+            // 后随会话持久化，--resume 加载即被 API 400 拒绝（tool_use 必须跟随
+            // tool_result），整个恢复会话不可用
             let model = self.current_model.clone();
             let mut request = ChatRequest::new(&model, self.messages.clone());
-            if !self.tools.is_empty() {
-                request = request.with_tools(self.tools.clone());
-            }
             let max_tokens = self
                 .router
                 .get_provider(self.router.default_provider_name().unwrap_or(""))
@@ -503,10 +501,10 @@ impl ReplSession {
                 .unwrap_or(4096);
             request = request.with_max_tokens(max_tokens);
 
-            let (content, tool_calls) =
+            let (content, _tool_calls) =
                 match self.try_route_stream_inference(&prompt, request).await {
                     Ok(result) => result,
-                    Err(_) => match self.try_route_non_stream_inference(&prompt).await {
+                    Err(_) => match self.try_route_non_stream_inference(&prompt, false).await {
                         Ok(result) => result,
                         Err(e) => {
                             println!("   ❌ 简化分析失败: {}", e);
@@ -516,12 +514,8 @@ impl ReplSession {
                     },
                 };
 
-            let assistant_msg = if tool_calls.is_empty() {
-                ChatMessage::assistant(&content)
-            } else {
-                ChatMessage::assistant_with_tools(&content, tool_calls)
-            };
-            self.messages.push(assistant_msg);
+            // 简化路径同样防御性只入正文（无工具执行方，悬空 tool_calls 会毒化会话）
+            self.messages.push(ChatMessage::assistant(&content));
 
             // 解析简化结果
             let result = self.parse_simplify_output_from_text(file_path, &content);

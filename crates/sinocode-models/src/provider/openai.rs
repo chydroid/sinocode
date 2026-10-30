@@ -197,7 +197,10 @@ impl OpenAiProvider {
 #[async_trait]
 impl ModelProvider for OpenAiProvider {
     async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
-        let url = format!("{}/chat/completions", self.config.base_url.trim_end_matches('/'));
+        let url = format!(
+            "{}/chat/completions",
+            self.config.base_url.trim_end_matches('/')
+        );
 
         // 条件性构建请求体，避免包含 null 字段
         let mut body = serde_json::json!({
@@ -273,7 +276,10 @@ impl ModelProvider for OpenAiProvider {
         request: ChatRequest,
     ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
     {
-        let url = format!("{}/chat/completions", self.config.base_url.trim_end_matches('/'));
+        let url = format!(
+            "{}/chat/completions",
+            self.config.base_url.trim_end_matches('/')
+        );
 
         // 条件性构建请求体，避免包含 null 字段
         let mut body = serde_json::json!({

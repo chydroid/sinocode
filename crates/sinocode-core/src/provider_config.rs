@@ -23,7 +23,7 @@
 //!
 //! 调用方负责读写 `SinoCodeConfig` 并落盘（本模块不碰文件 I/O）。
 
-use crate::config::{ApiKeyValues, ProviderEntry, AUTO_MODEL_SELECT};
+use crate::config::{ApiKeyValues, GeneralConfig, ProviderEntry, AUTO_MODEL_SELECT};
 use std::collections::HashMap;
 
 // =============================================================================
@@ -351,16 +351,15 @@ pub fn upsert_provider(
 /// 列表空则清空默认值 —— 不能留一个指向已删除条目的 default_provider，
 /// 否则下次启动会因找不到 provider 而失败。
 pub fn remove_provider(
-    providers: &mut Vec<ProviderEntry>,
+    general: &mut GeneralConfig,
     api_keys: &mut HashMap<String, ApiKeyValues>,
-    default_provider: &mut String,
     name: &str,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let name = name.trim();
-    let Some(idx) = providers.iter().position(|p| p.name == name) else {
+    let Some(idx) = general.providers.iter().position(|p| p.name == name) else {
         return Err(format!("提供商 '{}' 不存在", name));
     };
-    providers.remove(idx);
+    general.providers.remove(idx);
 
     // 清除该 provider 的明文 key。
     //
@@ -375,13 +374,50 @@ pub fn remove_provider(
     let target_lower = name.to_lowercase();
     api_keys.retain(|k, _| k.to_lowercase() != target_lower);
 
-    if *default_provider == name {
-        *default_provider = providers
+    if general.default_provider == name {
+        general.default_provider = general
+            .providers
             .first()
             .map(|p| p.name.clone())
             .unwrap_or_default();
     }
-    Ok(())
+
+    // 清理降级链（fallback_models / auto_select_models / auto_fallback_model）
+    // 里的悬空模型：被删提供商独供的模型留在链里只会在路由时被当「不可用」
+    // 静默跳过——链条缩水且无任何提示。判定口径与路由一致：剩余任一提供商
+    // 声明（available_models 含它、available_models 为空视为全认领、或它的
+    // default_model 等于它）即保留；带 `{name}/` 前缀的显式条目同理。
+    // 返回被剔除的条目，调用方据此提示用户。
+    let claimed_by_remaining = |model: &str| {
+        general.providers.iter().any(|p| {
+            p.available_models.is_empty()
+                || p.available_models.iter().any(|m| m == model)
+                || (!p.model.is_empty() && p.model == model)
+        })
+    };
+    let mut dropped: Vec<String> = Vec::new();
+    general.fallback_models.retain(|m| {
+        if claimed_by_remaining(m) {
+            true
+        } else {
+            dropped.push(m.clone());
+            false
+        }
+    });
+    general.auto_select_models.retain(|m| {
+        if claimed_by_remaining(m) {
+            true
+        } else {
+            dropped.push(m.clone());
+            false
+        }
+    });
+    let fallback = general.auto_fallback_model.trim().to_string();
+    if !fallback.is_empty() && !claimed_by_remaining(&fallback) {
+        dropped.push(fallback.clone());
+        general.auto_fallback_model.clear();
+    }
+    Ok(dropped)
 }
 
 // =============================================================================
@@ -903,26 +939,40 @@ mod tests {
 
     // ── remove ────────────────────────────────────────────────────────────
 
+    /// remove_provider 现在直接操作 `GeneralConfig`（含降级链清理）
+    fn general_fixture() -> GeneralConfig {
+        GeneralConfig {
+            providers: providers_fixture(),
+            default_provider: String::new(),
+            ..Default::default()
+        }
+    }
+
+    fn keys_unused() -> HashMap<String, ApiKeyValues> {
+        HashMap::new()
+    }
+
     #[test]
     fn remove_deletes_entry_and_its_key() {
-        let mut ps = providers_fixture();
+        let mut general = general_fixture();
         let mut keys = HashMap::new();
         keys.insert("beta".to_string(), ApiKeyValues::Single("k".into()));
-        let mut dp = String::from("beta");
-        let _dm = String::from("b-model");
+        general.default_provider = "beta".into();
 
-        remove_provider(&mut ps, &mut keys, &mut dp, "beta").unwrap();
-        assert_eq!(ps.len(), 1);
+        remove_provider(&mut general, &mut keys, "beta").unwrap();
+        assert_eq!(general.providers.len(), 1);
         assert!(!keys.contains_key("beta"));
-        assert_eq!(dp, "alpha", "删掉默认后应重置为列表首个");
+        assert_eq!(
+            general.default_provider, "alpha",
+            "删掉默认后应重置为列表首个"
+        );
     }
 
     #[test]
     fn remove_missing_errors() {
-        let mut ps = providers_fixture();
+        let mut general = general_fixture();
         let mut keys = HashMap::new();
-        let mut dp = String::new();
-        assert!(remove_provider(&mut ps, &mut keys, &mut dp, "ghost").is_err());
+        assert!(remove_provider(&mut general, &mut keys, "ghost").is_err());
     }
 
     #[test]
@@ -930,16 +980,15 @@ mod tests {
         // v1.0.442：provider 名是 "Beta" 但历史 key 以原始大小写存 "Beta"，
         // 而规范形式应为小写 "beta"。若只 try-remove 这两个精确值，
         // "BETA" 这类变体会残留 —— 删了 provider 却把密钥留在磁盘上。
-        let mut ps = providers_fixture();
-        ps[1].name = "Beta".into();
+        let mut general = general_fixture();
+        general.providers[1].name = "Beta".into();
         let mut keys = HashMap::new();
         keys.insert(
             "BETA".to_string(),
             ApiKeyValues::Single("leftover-secret".into()),
         );
-        let mut dp = String::new();
 
-        remove_provider(&mut ps, &mut keys, &mut dp, "Beta").unwrap();
+        remove_provider(&mut general, &mut keys, "Beta").unwrap();
         assert!(
             keys.is_empty(),
             "删除 provider 后不得残留任何大小写变体的明文密钥，实有: {:?}",
@@ -950,16 +999,15 @@ mod tests {
     #[test]
     fn remove_keeps_other_providers_keys() {
         // 大小写不敏感清理不能误伤别的 provider
-        let mut ps = providers_fixture();
+        let mut general = general_fixture();
         let mut keys = HashMap::new();
         keys.insert("alpha".to_string(), ApiKeyValues::Single("keep-me".into()));
         keys.insert(
             "gamma".to_string(),
             ApiKeyValues::Single("keep-me-too".into()),
         );
-        let mut dp = String::new();
 
-        remove_provider(&mut ps, &mut keys, &mut dp, "beta").unwrap();
+        remove_provider(&mut general, &mut keys, "beta").unwrap();
         assert_eq!(keys.len(), 2, "只该删被删 provider 的密钥");
         assert!(keys.contains_key("alpha"));
         assert!(keys.contains_key("gamma"));
@@ -967,14 +1015,45 @@ mod tests {
 
     #[test]
     fn remove_last_provider_clears_default() {
-        let mut ps = providers_fixture();
+        let mut general = general_fixture();
         let mut keys = HashMap::new();
-        let mut dp = String::from("alpha");
-        let _dm = String::from("a-model");
+        general.default_provider = "alpha".into();
 
-        remove_provider(&mut ps, &mut keys, &mut dp, "alpha").unwrap();
-        remove_provider(&mut ps, &mut keys, &mut dp, "beta").unwrap();
-        assert!(dp.is_empty(), "删光后不能留下悬空的默认 provider 名");
+        remove_provider(&mut general, &mut keys, "alpha").unwrap();
+        remove_provider(&mut general, &mut keys, "beta").unwrap();
+        assert!(
+            general.default_provider.is_empty(),
+            "删光后不能留下悬空的默认 provider 名"
+        );
+    }
+
+    #[test]
+    fn remove_purges_dangling_models_from_fallback_chains() {
+        // 删除提供商独供的模型后，降级链里的同名条目必须一并清掉——
+        // 否则路由时被当「不可用」静默跳过，链条缩水且无提示
+        let mut general = general_fixture();
+        // beta 独供 b-model；alpha 也供 shared
+        general.providers[1].available_models = vec!["b-model".into(), "shared".into()];
+        general.providers[0].available_models = vec!["shared".into()];
+        general.fallback_models = vec!["shared".into(), "b-model".into(), "beta/b-model".into()];
+        general.auto_select_models = vec!["b-model".into()];
+        general.auto_fallback_model = "b-model".into();
+
+        let dropped = remove_provider(&mut general, &mut keys_unused(), "beta").unwrap();
+
+        assert_eq!(
+            general.fallback_models,
+            vec!["shared".to_string()],
+            "alpha 仍供 shared，保留"
+        );
+        assert!(
+            general.auto_select_models.is_empty(),
+            "b-model 只由 beta 供应，应清除"
+        );
+        assert!(general.auto_fallback_model.is_empty(), "兜底同理");
+        assert!(dropped.contains(&"b-model".to_string()));
+        assert!(dropped.contains(&"beta/b-model".to_string()));
+        assert!(!dropped.contains(&"shared".to_string()));
     }
 
     // ── reorder ───────────────────────────────────────────────────────────

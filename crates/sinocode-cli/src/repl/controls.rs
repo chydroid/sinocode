@@ -37,7 +37,27 @@ impl ReplSession {
             self.router.set_user_override(Some(model_name.to_string()));
             println!("已切换模型到: {}", model_name);
         } else {
-            // 即使不在列表中也允许切换（可能是自定义模型），但给出更明确的引导
+            // 即使不在列表中也允许切换（可能是自定义模型），但未知名会让之后
+            // 每轮推理都失败——先确认再切，避免手滑输入错误名称后反复排错
+            if !crate::tty_enabled() {
+                anyhow::bail!(
+                    "模型 '{}' 不在任何提供商的可用列表中。非交互式环境不切换未知模型名；\
+                     如确要切换请先在交互模式确认",
+                    model_name
+                );
+            }
+            print!(
+                "⚠️  模型 '{}' 不在任何提供商的可用列表中，切换后每轮推理都会失败。确认切换？[y/N] ",
+                model_name
+            );
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
+            let mut answer = String::new();
+            let _ = std::io::stdin().read_line(&mut answer);
+            if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+                println!("已取消切换，保持当前模型");
+                return Ok(());
+            }
             self.current_model = model_name.to_string();
             self.router.set_user_override(Some(model_name.to_string()));
             println!(
@@ -64,6 +84,12 @@ impl ReplSession {
             .agent_loop
             .as_ref()
             .map(|al| al.create_context_snapshot());
+        // /goal 注册的目标条件同样随重建丢失（新引擎是全新 GoalEvaluator），
+        // 与压缩快照一起搬运，否则 /model 切换后 Gate 收尾仲裁静默失效。
+        let carried_goal = self
+            .agent_loop
+            .as_ref()
+            .and_then(|al| al.goal_condition().cloned());
         match Self::try_create_agent_loop_with_reason(
             &self.router,
             &self.executor,
@@ -88,6 +114,10 @@ impl ReplSession {
                     new_agent_loop.restore_from_context_snapshot(snapshot);
                 }
                 new_agent_loop.set_context_snapshot_store(self.context_snapshot.clone());
+                // 回灌 /goal 目标条件（GoalCondition: Clone）
+                if let Some(goal) = carried_goal {
+                    new_agent_loop.set_goal_condition(goal);
+                }
                 self.approval_tx = new_agent_loop.approval_sender();
                 self.agent_loop = Some(new_agent_loop);
                 println!("[AgentLoop] 核心引擎已重建");

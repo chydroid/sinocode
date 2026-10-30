@@ -68,8 +68,10 @@ pub(crate) async fn list_checkpoints(
         .ok_or_else(|| "检查点管理器未初始化".to_string())?;
     let manager = callback.manager();
     let checkpoints = manager.list_checkpoints();
+    // core 索引最旧在前；对上统一按最新在前返回，与 /rewind 的编号语义一致
     let result: Vec<CheckpointMetaDto> = checkpoints
         .iter()
+        .rev()
         .map(|cp| CheckpointMetaDto {
             id: cp.id.clone(),
             description: cp.description.clone(),
@@ -807,6 +809,18 @@ pub(crate) async fn clear_session_changes(
 pub(crate) async fn rewind_last_checkpoint(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<RewindRoundResultDto, String> {
+    rewind_checkpoint_opt(state, None).await
+}
+
+/// 回滚到指定检查点（`target` 为 None 时回滚最近一个）
+///
+/// `/rewind [n|id]`：按序号（与 `/rewind list` 的编号一致，最新在前）或
+/// 检查点 ID（支持前缀）回滚。此前 GUI 端任何参数都被静默当成「回滚最近」，
+/// `/rewind 3` 实际回滚到最近检查点，与 CLI 行为、core 描述都不符。
+pub(crate) async fn rewind_checkpoint_opt(
+    state: tauri::State<'_, Arc<AppState>>,
+    target: Option<&str>,
+) -> Result<RewindRoundResultDto, String> {
     // 从当前会话状态读取 session_id（前端无需传递，避免按钮因缺参必崩）
     let session_id = state
         .current_session_id
@@ -824,11 +838,35 @@ pub(crate) async fn rewind_last_checkpoint(
     };
     let manager = callback.manager();
 
-    // 1. 回滚文件到最近一个检查点
-    let file_result = manager
-        .rewind_last()
-        .await
-        .map_err(|e| format!("文件回滚失败: {}", e))?;
+    // 1. 回滚文件到目标检查点
+    let file_result = match target {
+        None => manager.rewind_last().await,
+        Some(t) => {
+            // 序号 → list_checkpoints 的第 N 项（最新在前）；其余按 ID 前缀匹配
+            let cps = manager.list_checkpoints();
+            let resolved = if let Ok(n) = t.parse::<usize>() {
+                if n == 0 {
+                    None
+                } else {
+                    // core 索引最旧在前，编号按最新在前：第 N 项 = 倒数第 N 个
+                    cps.iter().rev().nth(n - 1).map(|cp| cp.id.clone())
+                }
+            } else {
+                // ID 前缀匹配同样优先取最新（重复前缀时不让旧检查点抢先）
+                cps.iter()
+                    .rev()
+                    .find(|cp| cp.id.starts_with(t))
+                    .map(|cp| cp.id.clone())
+            };
+            let Some(checkpoint_id) = resolved else {
+                return Err(format!(
+                    "未找到检查点 '{t}'。用 /rewind list（或无参回滚）查看可用检查点。"
+                ));
+            };
+            manager.rewind(&checkpoint_id).await
+        }
+    }
+    .map_err(|e| format!("文件回滚失败: {}", e))?;
 
     // 2. 加载回滚到的检查点，计算对话截断点
     let checkpoint = manager
@@ -950,4 +988,3 @@ mod is_temp_script_file_tests {
         assert!(!is_temp_script_file("README.md"));
     }
 }
-

@@ -87,16 +87,37 @@ impl ReplSession {
         // 4. 应用 Agent 配置
         // 4a. 注入 system 消息
         self.messages.push(ChatMessage::system(&system_prompt));
+        // 引擎持有自己的历史（run_single 只接收用户文本），不同步的话注入的
+        // system prompt 根本到不了模型。跑完后第 7 步会从 session 历史移除，
+        // 那里再对称地把引擎历史同步回去，避免注入内容永久留在引擎里。
+        if let Some(al) = self.agent_loop.as_mut() {
+            al.set_messages(self.messages.clone());
+        }
 
         // 4b. 切换模型（如果指定）
+        //
+        // 仅改 user_override 不生效：引擎构造时绑定了 provider，不读路由器的
+        // 覆盖值——/model 切换之所以专门 rebuild_agent_loop 就是这个原因。
+        let mut rebuilt = false;
         if let Some(model) = &agent.model {
             self.current_model = model.clone();
             self.router.set_user_override(Some(model.clone()));
+            self.rebuild_agent_loop();
+            rebuilt = true;
         }
 
         // 4c. 过滤工具集（如果指定）
         if let Some(allowed) = &agent.allowed_tools {
             if !allowed.is_empty() {
+                if self.agent_loop.is_some() {
+                    // 引擎的工具清单来自 executor 注册表（构造时绑定），单次 run
+                    // 无法安全替换（会丢审批/检查点/权限接线）。此前这里是静默
+                    // 失效——至少要明示；简化循环路径不受影响，过滤照常生效。
+                    println!(
+                        "⚠️  AgentLoop 激活时 allowed_tools 暂不生效（仅简化循环路径生效）: {:?}",
+                        allowed
+                    );
+                }
                 self.tools = self
                     .tools
                     .iter()
@@ -116,6 +137,10 @@ impl ReplSession {
         self.current_model = saved_model;
         self.tools = saved_tools;
         self.router.set_user_override(saved_override);
+        // 模型切换时重建过引擎，恢复覆盖值后再重建一次，绑定回原提供商
+        if rebuilt {
+            self.rebuild_agent_loop();
+        }
 
         // 7. 移除注入的 system 消息（避免污染后续对话历史）
         // 只移除我们注入的那一条，位置在 messages_len_before
@@ -124,6 +149,11 @@ impl ReplSession {
             if self.messages[idx].role == "system" {
                 self.messages.remove(idx);
             }
+        }
+        // 引擎历史同样撤掉注入的 system 消息：它已经在 4a 被同步进引擎，
+        // 不撤回会永久留在引擎历史里污染后续每一轮
+        if let Some(al) = self.agent_loop.as_mut() {
+            al.set_messages(self.messages.clone());
         }
 
         result
@@ -670,8 +700,16 @@ impl ReplSession {
                                 print!("[y] 批准 [n] 拒绝 [a] 全部批准: ");
                                 let _ = std::io::stdout().flush();
 
-                                let mut input = String::new();
-                                let _ = std::io::stdin().read_line(&mut input);
+                                // 阻塞的 stdin 读移入 spawn_blocking：在 async 上下文里
+                                // 直接 read_line 会卡死当前 worker 线程，Ctrl+C 只能
+                                // 等用户补按 Enter 才被处理
+                                let input = tokio::task::spawn_blocking(|| {
+                                    let mut buf = String::new();
+                                    let _ = std::io::stdin().read_line(&mut buf);
+                                    buf
+                                })
+                                .await
+                                .unwrap_or_default();
                                 let answer = input.trim().to_lowercase();
 
                                 let decision = match answer.as_str() {
@@ -775,8 +813,14 @@ impl ReplSession {
                                 }
                                 print!("{}: ", options);
                                 let _ = std::io::stdout().flush();
-                                let mut input = String::new();
-                                let _ = std::io::stdin().read_line(&mut input);
+                                // 同上：阻塞读移入 spawn_blocking，避免卡死 worker
+                                let input = tokio::task::spawn_blocking(|| {
+                                    let mut buf = String::new();
+                                    let _ = std::io::stdin().read_line(&mut buf);
+                                    buf
+                                })
+                                .await
+                                .unwrap_or_default();
                                 let answer = input.trim().to_lowercase();
                                 let decision = match answer.as_str() {
                                     "1" | "y" | "yes" | "allow" if can_grant => {
@@ -1115,7 +1159,10 @@ impl ReplSession {
                     Ok(result) => result,
                     Err(_) => {
                         // 路由流式失败，尝试路由非流式
-                        match self.try_route_non_stream_inference(user_message).await {
+                        match self
+                            .try_route_non_stream_inference(user_message, true)
+                            .await
+                        {
                             Ok(result) => result,
                             Err(e2) => {
                                 println!("\n[错误] 模型推理失败: {}", e2);
@@ -1254,14 +1301,18 @@ impl ReplSession {
     }
 
     /// 尝试路由非流式推理
+    ///
+    /// `include_tools` 为 `false` 时不附加工具定义：审查/简化等一次性推理路径
+    /// 没有工具执行方，模型返回的 tool_calls 若入历史会形成悬空引用。
     pub(crate) async fn try_route_non_stream_inference(
         &mut self,
         user_input: &str,
+        include_tools: bool,
     ) -> anyhow::Result<(String, Vec<ToolCall>)> {
         let model = self.current_model.clone();
         let mut request = ChatRequest::new(&model, self.messages.clone());
 
-        if !self.tools.is_empty() {
+        if include_tools && !self.tools.is_empty() {
             request = request.with_tools(self.tools.clone());
         }
         let max_tokens = self

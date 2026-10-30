@@ -145,6 +145,24 @@ impl ReplSession {
 
         // 加载自定义斜杠命令（从 .sinocode/commands/*.md 和 .claude/commands/*.md）
         let custom_commands = sinocode_plugins::load_all_custom_commands(&project_dir);
+        // 自定义命令与内置名/别名冲突时，parse 层会把名字先认成内置变体，
+        // 自定义文件永远执行不到（静默失效）。加载时打警告而非默默放过。
+        for cmd in &custom_commands {
+            if let Some((builtin, _)) =
+                sinocode_core::slash_commands::SlashCommand::parse(&format!("/{}", cmd.name))
+            {
+                if !matches!(
+                    builtin,
+                    sinocode_core::slash_commands::SlashCommand::Custom(_)
+                ) {
+                    eprintln!(
+                        "⚠️  自定义命令 /{} 与内置命令冲突（同名/别名），将被内置命令遮蔽。\
+                         请换一个名字。",
+                        cmd.name
+                    );
+                }
+            }
+        }
         if !custom_commands.is_empty() {
             println!("[Commands] 已加载 {} 个自定义命令", custom_commands.len());
         }

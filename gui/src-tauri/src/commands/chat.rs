@@ -340,6 +340,15 @@ pub(crate) async fn send_message(
     let fresh_executor = Arc::new(fresh_executor);
     let mut agent = AgentLoop::new(agent_config, provider, fresh_executor);
 
+    // 应用用户通过 /goal set 注册的目标条件（跨轮持久于 AppState；
+    // 注册目标本身会启用 Goal Gate 收尾仲裁，见 goal_gate::should_judge_stop）
+    {
+        let stored_goal = state.goal_condition.read().await.clone();
+        if let Some(goal) = stored_goal {
+            agent.set_goal_condition(goal);
+        }
+    }
+
     // 安装实时历史镜像（v1.0.492）：Agent 每轮构建 Prompt 前同步内部历史。
     // 若这一轮被 abort（用户插话/停止）或外层超时，下一轮开头可据此回填
     // 已产生的工具结果，不再"失忆"。
@@ -711,6 +720,7 @@ pub(crate) async fn send_message(
 
         // Slash 命令解析
         if let Some((cmd, args)) = SlashCommand::parse(&message) {
+            let is_custom_cmd = matches!(&cmd, SlashCommand::Custom(_));
             // /mode 特殊处理：先切换模式状态
             if matches!(cmd, SlashCommand::Mode) && !args.is_empty() {
                 if let Some(target_mode) = AgentMode::parse_str(args.trim()) {
@@ -727,7 +737,8 @@ pub(crate) async fn send_message(
             // /export /rewind /undo /redo /compact 同样是指示模型做它做不到的事——
             // 这些命令在菜单里看似有效，实际全是假动作（CLI 侧本就真实现，GUI 缺失）。
             // 此处直接调用对应基础设施，结果以 system 事件回显到对话。
-            match cmd {
+            // （按引用匹配：Custom 臂借用 name 做查找，其它臂保持原语义）
+            match &cmd {
                 SlashCommand::Clear => {
                     state.current_messages.write().await.clear();
                     // 清空上下文后旧镜像也必须丢弃，否则下一次发消息会把已清空的
@@ -763,6 +774,9 @@ pub(crate) async fn send_message(
                             format!("❌ 导出失败：{}", e),
                         ),
                     }
+                    // v1.0.460 清理漏网：真实导出后必须 return，否则控制流落到
+                    // build_slash_prompt，把「请将当前会话导出为…」的假提示词发给模型
+                    return Ok(session_id);
                 }
                 SlashCommand::Rewind => {
                     let arg = args.trim().to_lowercase();
@@ -780,7 +794,7 @@ pub(crate) async fn send_message(
                                     "📜 暂无检查点。".to_string()
                                 } else {
                                     let mut t = String::from("📜 可用检查点（最新在前）：\n");
-                                    for (i, cp) in cps.iter().take(10).enumerate() {
+                                    for (i, cp) in cps.iter().rev().take(10).enumerate() {
                                         t.push_str(&format!(
                                             "{}. [{}] {}（{}）\n",
                                             i + 1,
@@ -797,7 +811,15 @@ pub(crate) async fn send_message(
                         };
                         emit_system_event(&app_handle, &session_id, text);
                     } else {
-                        match crate::commands::changes::rewind_last_checkpoint(state.clone()).await
+                        // /rewind [n|id|last]：序号（与 list 编号一致）或 ID 前缀，
+                        // 空参/last 回滚最近——此前任何参数都被静默当成「回滚最近」
+                        let target = if arg.is_empty() || arg == "last" {
+                            None
+                        } else {
+                            Some(arg.as_str())
+                        };
+                        match crate::commands::changes::rewind_checkpoint_opt(state.clone(), target)
+                            .await
                         {
                             Ok(r) => {
                                 emit_system_event(
@@ -854,16 +876,114 @@ pub(crate) async fn send_message(
                     emit_system_event(&app_handle, &session_id, text);
                     return Ok(session_id);
                 }
+                SlashCommand::Goal => {
+                    // 目标条件注册到 AppState（构造 AgentLoop 时应用，见上方
+                    // set_goal_condition 调用点）。此前 /goal 只是提示词增强，
+                    // GoalEvaluator 从未拿到目标——注册链路全端面断裂。
+                    let mut parts = args.splitn(2, char::is_whitespace);
+                    let sub = parts.next().unwrap_or("").trim().to_lowercase();
+                    let body = parts.next().unwrap_or("").trim().to_string();
+                    let text = match sub.as_str() {
+                        "set" if !body.is_empty() => {
+                            let goal = sinocode_core::goal_evaluator::GoalCondition::custom(
+                                body.clone(),
+                                vec![],
+                            );
+                            *state.goal_condition.write().await = Some(goal);
+                            format!(
+                                "🎯 已注册目标条件：{body}\n任务收尾时 Goal Gate 将对照该条件仲裁，未达成会被要求继续。"
+                            )
+                        }
+                        "set" => "用法: /goal set <目标条件描述>".to_string(),
+                        "clear" => {
+                            *state.goal_condition.write().await = None;
+                            "已清除目标条件。".to_string()
+                        }
+                        _ => match state.goal_condition.read().await.as_ref() {
+                            Some(goal) => format!(
+                                "🎯 当前目标条件（{}）: {}",
+                                format!("{:?}", goal.goal_type).to_lowercase(),
+                                goal.description
+                            ),
+                            None => "当前未注册目标条件。用 /goal set <描述> 注册。".to_string(),
+                        },
+                    };
+                    emit_system_event(&app_handle, &session_id, text);
+                    return Ok(session_id);
+                }
+                SlashCommand::Cost => {
+                    // 消费账本是本地数据，直接回显——此前走提示词增强把账本
+                    // 塞给 LLM「转述」，多一轮推理且结果可能被改写
+                    let detail = args.trim().eq_ignore_ascii_case("detail")
+                        || args.trim().eq_ignore_ascii_case("all")
+                        || args.trim().eq_ignore_ascii_case("verbose");
+                    let text = if detail {
+                        use sinocode_models::provider_activity;
+                        let entries = provider_activity::all_entries();
+                        if entries.is_empty() {
+                            "暂无消费记录（账本为空）。".to_string()
+                        } else {
+                            let mut buf = String::from("# 跨 Provider 消费账本（明细）\n\n");
+                            buf.push_str(&format!(
+                                "**汇总**：{}\n",
+                                provider_activity::summary_text()
+                            ));
+                            buf.push_str(&format!("共 {} 个 provider 有消费记录。", entries.len()));
+                            buf
+                        }
+                    } else {
+                        sinocode_models::provider_activity::summary_text()
+                    };
+                    emit_system_event(&app_handle, &session_id, format!("💰 {}", text));
+                    return Ok(session_id);
+                }
+                SlashCommand::Custom(name) => {
+                    // GUI 侧加载与 CLI 同源的自定义命令（.sinocode/commands、
+                    // .claude/commands 等）。此前 GUI 把「执行自定义命令 /xxx」
+                    // 空壳模板发给 LLM——命令正文、参数展开全部丢失。
+                    let project_root = get_project_root(&state).await;
+                    let custom = sinocode_plugins::load_all_custom_commands(std::path::Path::new(
+                        &project_root,
+                    ))
+                    .into_iter()
+                    .find(|c| c.name == *name);
+                    match custom {
+                        Some(custom_cmd) => {
+                            prompt = custom_cmd.render_prompt(&args);
+                            if custom_cmd.model.is_some() || custom_cmd.allowed_tools.is_some() {
+                                emit_system_event(
+                                    &app_handle,
+                                    &session_id,
+                                    "⚠️ 该自定义命令声明了 model / allowed-tools，GUI 端暂不应用（CLI 端生效）。"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        None => {
+                            emit_system_event(
+                                &app_handle,
+                                &session_id,
+                                format!(
+                                    "未知命令 /{name}。输入 / 可查看可用命令列表（含项目自定义命令）。"
+                                ),
+                            );
+                            return Ok(session_id);
+                        }
+                    }
+                }
                 _ => {}
             }
             // 其余命令（提示词类 / 工作流类）：构建增强提示词
-            let result = build_slash_prompt(&cmd, &args, None);
-            prompt = result.prompt;
-            tracing::info!(
-                "Slash 命令 /{} 已展开为提示词（{} 字符）",
-                cmd.name(),
-                prompt.len()
-            );
+            // （Custom 已在分支内渲染命令自己的模板，不再走通用模板）
+            if !is_custom_cmd {
+                let result = build_slash_prompt(&cmd, &args, None);
+                prompt = result.prompt;
+                tracing::info!(
+                    "Slash 命令 /{} 已展开为提示词（{} 字符）",
+                    cmd.name(),
+                    prompt.len()
+                );
+            }
         }
 
         // 模式系统提示段注入（非 Build 模式）

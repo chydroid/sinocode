@@ -294,6 +294,7 @@ const en: TranslationDict = {
   "slash.category.workflow": "Workflow",
   "slash.category.mode": "Mode",
   "slash.category.utility": "Utility",
+  "slash.category.custom": "Custom",
 
   // Command Palette
   "cmd.palette.title": "Command Palette",

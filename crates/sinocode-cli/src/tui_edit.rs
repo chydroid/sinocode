@@ -193,15 +193,19 @@ fn display_width(s: &str) -> usize {
 
 // ─── 粘贴折叠（§9.23）────────────────────────────────────────────────────────
 // 大段粘贴折成占位符留在缓冲里，原文寄存进 [`PasteStore`]，发送时才展开。
-// 缓冲里的形态是 `\u{E000}{id}\u{E001}`（私用区哨兵 + 十进制 id）：正常
-// 输入/粘贴不会产生这两个字符，因此用户文本不会被误认成标记；渲染、光标列、
-// 折行、移行全部走同一条**显示投影**（标记 → `[粘贴 N 行]`）。
+// 缓冲里的形态是 `\u{E000}{id}:{nonce}\u{E001}`（私用区哨兵 + 十进制 id +
+// 会话口令）：正常输入/粘贴不会产生哨兵字符，而口令保证用户内容里即使出现
+// 同形序列也不会被误认成本会话的标记；渲染、光标列、折行、移行全部走同一
+// 条**显示投影**（标记 → `[粘贴 N 行]`）。
 
 /// 标记开/闭哨兵（私用区，各 3 字节）
 const MARK_OPEN: char = '\u{E000}';
 const MARK_CLOSE: char = '\u{E001}';
 const MARK_OPEN_BYTES: usize = 3;
 const MARK_CLOSE_BYTES: usize = 3;
+
+/// 标记体分隔符：`{id}:{nonce}` 中的 `:`
+const MARK_SEP: char = ':';
 
 /// 折叠阈值：3 行及以上、或 800 字节及以上（两行短文本直接可见更好改）
 const FOLD_MIN_LINES: usize = 3;
@@ -220,9 +224,28 @@ struct PastedBlock {
 #[derive(Debug, Default)]
 pub(crate) struct PasteStore {
     blocks: Vec<PastedBlock>,
+    /// 本会话的标记口令：标记体是 `{id}:{nonce}`，expand/project 只认口令
+    /// 匹配的标记。用户粘贴的内容理论上可以包含与标记同形的私用区序列——
+    /// 没有口令时（纯 `{id}` 形态），恰好运气的序列会被误认成标记整体替换
+    /// 成块原文（静默内容损坏）；口令是会话级随机值，撞上它等于猜密码。
+    nonce: Option<String>,
 }
 
 impl PasteStore {
+    /// 会话口令（首次折叠时生成；时间戳 + 进程 id 足够防撞，非安全用途）
+    fn nonce(&mut self) -> &str {
+        self.nonce.get_or_insert_with(|| {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            format!(
+                "{:06}",
+                (nanos ^ ((std::process::id() as u64) << 20)) % 1_000_000
+            )
+        })
+    }
+
     /// 是否值得折叠；含哨兵字符的文本一律不折叠——它们会与标记混淆
     pub(crate) fn should_fold(text: &str) -> bool {
         !text.contains(MARK_OPEN)
@@ -243,23 +266,29 @@ impl PasteStore {
             text: text.to_string(),
             label,
         });
-        format!("{MARK_OPEN}{id}{MARK_CLOSE}")
+        let marker = format!("{MARK_OPEN}{id}{MARK_SEP}{}{MARK_CLOSE}", self.nonce());
+        marker
     }
 
     fn block(&self, id: usize) -> Option<&PastedBlock> {
         self.blocks.get(id)
     }
 
-    /// 发送前展开：缓冲里仍在的标记换成原文（无标记时是原文副本）
+    /// 发送前展开：缓冲里仍在的**本会话签发**（口令匹配）的标记换成原文
+    /// （无标记时是原文副本）。与用户粘贴进来的同形私用区序列不混淆——
+    /// 那不是标记，是内容。
     pub(crate) fn expand(&self, text: &str) -> String {
+        let expected_nonce = self.nonce.as_deref().unwrap_or("");
         let mut out = String::with_capacity(text.len());
         let mut i = 0;
         while i < text.len() {
-            if let Some((_, end, id)) = marker_at(text, i) {
-                if let Some(block) = self.block(id) {
-                    out.push_str(&block.text);
-                    i = end;
-                    continue;
+            if let Some((_, end, id, nonce)) = marker_at(text, i) {
+                if nonce == expected_nonce {
+                    if let Some(block) = self.block(id) {
+                        out.push_str(&block.text);
+                        i = end;
+                        continue;
+                    }
                 }
             }
             let c = char_at(text, i).expect("cursor must stay on char boundaries");
@@ -269,22 +298,25 @@ impl PasteStore {
         out
     }
 
-    /// 显示投影：标记替换成占位符文案，并给出显示下标 ↔ 原文下标的映射
+    /// 显示投影：本会话签发的标记替换成占位符文案，并给出显示下标 ↔ 原文下标的映射
     pub(crate) fn project(&self, text: &str) -> Projection {
+        let expected_nonce = self.nonce.as_deref().unwrap_or("");
         let mut display = String::with_capacity(text.len());
         let mut map: Vec<usize> = Vec::with_capacity(text.len() + 1);
         let mut marks: Vec<(usize, usize)> = Vec::new();
         let mut i = 0;
         while i < text.len() {
-            if let Some((start, end, id)) = marker_at(text, i) {
-                if let Some(block) = self.block(id) {
-                    let from = display.len();
-                    display.push_str(&block.label);
-                    marks.push((from, display.len()));
-                    // 占位符内部的显示下标一律映射回标记起点：光标不落进去
-                    map.extend(std::iter::repeat_n(start, display.len() - from));
-                    i = end;
-                    continue;
+            if let Some((start, end, id, nonce)) = marker_at(text, i) {
+                if nonce == expected_nonce {
+                    if let Some(block) = self.block(id) {
+                        let from = display.len();
+                        display.push_str(&block.label);
+                        marks.push((from, display.len()));
+                        // 占位符内部的显示下标一律映射回标记起点：光标不落进去
+                        map.extend(std::iter::repeat_n(start, display.len() - from));
+                        i = end;
+                        continue;
+                    }
                 }
             }
             let c = char_at(text, i).expect("cursor must stay on char boundaries");
@@ -313,22 +345,31 @@ pub(crate) struct Projection {
     pub marks: Vec<(usize, usize)>,
 }
 
-/// 解析原文 `pos` 处的标记：返回 (起点, 终点, id)
-fn marker_at(text: &str, pos: usize) -> Option<(usize, usize, usize)> {
+/// 解析原文 `pos` 处的标记：返回 (起点, 终点, id, nonce)
+///
+/// 标记体形如 `{id}:{nonce}`（nonce 由 [`PasteStore`] 按会话签发）。调用方
+/// 若在意真伪（展开/投影）必须核对 nonce；仅做光标整段跨越的调用方可以忽略。
+fn marker_at(text: &str, pos: usize) -> Option<(usize, usize, usize, &str)> {
     let rest = text.get(pos..)?;
     if !rest.starts_with(MARK_OPEN) {
         return None;
     }
     let body = pos + MARK_OPEN_BYTES;
     let close_rel = text.get(body..)?.find(MARK_CLOSE)?;
-    let digits = &text[body..body + close_rel];
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    let body_str = &text[body..body + close_rel];
+    let (id_str, nonce) = body_str.split_once(MARK_SEP)?;
+    if id_str.is_empty()
+        || nonce.is_empty()
+        || !id_str.bytes().all(|b| b.is_ascii_digit())
+        || !nonce.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     Some((
         pos,
         body + close_rel + MARK_CLOSE_BYTES,
-        digits.parse().ok()?,
+        id_str.parse().ok()?,
+        nonce,
     ))
 }
 
@@ -339,13 +380,13 @@ pub(crate) fn marker_ending_at(text: &str, pos: usize) -> Option<(usize, usize)>
         return None;
     }
     let open = text[..end].rfind(MARK_OPEN)?;
-    let (start, marker_end, _) = marker_at(text, open)?;
+    let (start, marker_end, _, _) = marker_at(text, open)?;
     (marker_end == end).then_some((start, marker_end))
 }
 
 /// 恰在 `pos` 开始的标记（右移按整段跳过）
 pub(crate) fn marker_starting_at(text: &str, pos: usize) -> Option<(usize, usize)> {
-    let (_, end, _) = marker_at(text, pos)?;
+    let (_, end, _, _) = marker_at(text, pos)?;
     Some((pos, end))
 }
 
@@ -387,7 +428,7 @@ pub(crate) fn snap_out_of_marker(text: &str, pos: usize) -> usize {
         .unwrap_or(floor);
     match text[..limit].rfind(MARK_OPEN) {
         Some(open) => match marker_at(text, open) {
-            Some((start, end, _)) if pos < end => start,
+            Some((start, end, _, _)) if pos < end => start,
             _ => pos,
         },
         None => pos,

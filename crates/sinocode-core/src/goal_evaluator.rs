@@ -504,6 +504,21 @@ impl GoalEvaluator {
         prompt.push_str("\n\n## 助手最终回复\n");
         prompt.push_str(&Self::truncate(assistant_response, 2000));
 
+        // 用户显式注册的目标条件（/goal set）：judge 必须同时对照它评估。
+        // 此前该字段从未进入任何判定路径——/goal set 是一个全端面死命令。
+        if let Some(goal) = &self.goal {
+            prompt.push_str(&format!(
+                "\n\n## 用户注册的目标条件（除用户请求外必须逐条核对）\n目标类型: {:?}\n目标描述: {}\n",
+                goal.goal_type, goal.description
+            ));
+            if !goal.success_criteria.is_empty() {
+                prompt.push_str("达成标准:\n");
+                for (i, c) in goal.success_criteria.iter().enumerate() {
+                    prompt.push_str(&format!("{}. {}\n", i + 1, c));
+                }
+            }
+        }
+
         if !evidence.modified_files.is_empty() {
             prompt.push_str(&format!(
                 "\n\n## 已修改文件\n{}\n",
@@ -610,6 +625,40 @@ pub struct JudgeCriterionEval {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_gate_judge_prompt_includes_registered_goal() {
+        // /goal set 注册的目标条件必须进入 judge prompt——此前 goal 字段
+        // 从未进入任何判定路径，/goal set 是 CLI/GUI 全端面死命令
+        let mut evaluator = GoalEvaluator::new();
+        evaluator.set_goal(GoalCondition::custom(
+            "支持 UTF-8 文件读写",
+            vec!["load/save 不乱码".to_string()],
+        ));
+        let prompt = evaluator.build_gate_judge_prompt(
+            "做文件读写",
+            "已完成",
+            &EvaluationEvidence {
+                modified_files: vec![],
+                ..Default::default()
+            },
+        );
+        assert!(prompt.contains("用户注册的目标条件"), "prompt 应携带目标段");
+        assert!(prompt.contains("支持 UTF-8 文件读写"));
+        assert!(prompt.contains("load/save 不乱码"));
+
+        // 未注册时不含目标段（行为不变）
+        let evaluator = GoalEvaluator::new();
+        let prompt = evaluator.build_gate_judge_prompt(
+            "做文件读写",
+            "已完成",
+            &EvaluationEvidence {
+                modified_files: vec![],
+                ..Default::default()
+            },
+        );
+        assert!(!prompt.contains("用户注册的目标条件"));
+    }
 
     #[test]
     fn test_goal_task_completion() {

@@ -498,6 +498,29 @@ impl AgentLoop {
         &self.messages
     }
 
+    /// 注册用户显式目标条件（/goal set）
+    ///
+    /// 此前 `GoalEvaluator.goal` 没有任何写入路径——/goal 在 CLI/GUI 都只是
+    /// 提示词增强，Goal Gate 收尾仲裁从未拿到用户显式注册的目标条件。
+    /// 注册后：(a) judge prompt 携带目标条件；(b) 目标存在本身视作收尾
+    /// 仲裁的启用条件（用户明确要求 gate 把关，见 goal_gate::should_judge_stop）。
+    pub fn set_goal_condition(&mut self, goal: crate::goal_evaluator::GoalCondition) {
+        let evaluator = self.goal_evaluator.get_or_insert_with(GoalEvaluator::new);
+        evaluator.set_goal(goal);
+    }
+
+    /// 清除用户注册的目标条件（/goal clear）
+    pub fn clear_goal_condition(&mut self) {
+        if let Some(evaluator) = self.goal_evaluator.as_mut() {
+            evaluator.clear_goal();
+        }
+    }
+
+    /// 当前注册的目标条件（/goal status）
+    pub fn goal_condition(&self) -> Option<&crate::goal_evaluator::GoalCondition> {
+        self.goal_evaluator.as_ref().and_then(|e| e.goal())
+    }
+
     /// 设置初始消息列表（用于会话恢复）
     ///
     /// 恢复会话后，将之前保存的对话历史同步到 AgentLoop，

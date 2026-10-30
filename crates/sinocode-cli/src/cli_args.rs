@@ -3,6 +3,7 @@
 // =============================================================================
 
 use super::*;
+use crate::provider_cmd::ScopeArg;
 
 // =============================================================================
 // CLI 参数定义
@@ -203,7 +204,13 @@ pub enum ConfigAction {
     /// 显示当前配置
     Show,
     /// 设置配置项
-    Set { key: String, value: String },
+    Set {
+        key: String,
+        value: String,
+        /// 写入作用域：user=用户级，project=项目级，active=当前生效的那份（默认）
+        #[arg(long = "scope", default_value = "active")]
+        scope: ScopeArg,
+    },
     /// 初始化配置
     Init,
 }

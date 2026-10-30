@@ -99,6 +99,13 @@ enum AppEvent {
         content: String,
         tool_calls: Vec<ToolCall>,
     },
+    /// 后台循环把权威会话历史同步回界面
+    ///
+    /// App 侧在流式过程中自行拼装的历史是**展示级**的：工具参数截断到 100 字符、
+    /// tool_call_id 多为空、且缺少配对的 tool_result——直接用它开启下一轮会把
+    /// 非法历史发给 API（400 "tool_calls must be followed by tool messages"）。
+    /// 循环收尾时把带完整参数、会话唯一 id 与 tool_result 的权威历史推回来整体替换。
+    MessagesSynced(Vec<ChatMessage>),
     /// 推理错误
     InferenceError(String),
     /// 需要用户审批才能执行某个工具调用
@@ -434,6 +441,8 @@ pub struct App {
     tools: Vec<ToolDefinition>,
     /// 最大工具调用迭代次数
     max_tool_iterations: usize,
+    /// 用户通过 /quit 请求退出（主循环在处理完本轮事件后检查并 break）
+    quit_requested: bool,
 }
 
 /// 工具调用状态（对话流里的工具卡片）
@@ -591,7 +600,75 @@ impl App {
             executor,
             tools,
             max_tool_iterations: 50,
+            quit_requested: false,
         }
+    }
+
+    /// 向对话区插入一条本地系统通知
+    ///
+    /// TUI 的对话区只渲染 user/assistant 两种角色，这里以带 `[系统]` 前缀的
+    /// assistant 消息作为最低开销的本地回显通道；短文本随历史进入下一轮
+    /// 上下文，模型也能看到此前命令的执行结果。
+    fn push_notice(&mut self, text: &str) {
+        self.messages
+            .push(ChatMessage::assistant(format!("[系统] {}", text)));
+        self.scroll_offset = 0;
+    }
+
+    /// TUI 斜杠命令（对标 pi 的 TUI 命令层）
+    ///
+    /// 此前 TUI 输入 "/xxx" 会作为普通文本发给模型——模型既不能执行本地操作，
+    /// 又把命令文本污染进上下文。发送前在这里拦截：本地能执行的直接执行，
+    /// 不支持的明确告知可用清单，同样不进模型上下文。
+    ///
+    /// 返回 `false` 表示用户请求退出（/quit）。
+    fn handle_tui_slash(&mut self, input: &str) -> bool {
+        let mut parts = input.splitn(2, char::is_whitespace);
+        let command = parts.next().unwrap_or("").to_lowercase();
+        let args = parts.next().unwrap_or("").trim();
+        match command.as_str() {
+            "/help" | "/h" | "/?" => {
+                self.push_notice(
+                    "TUI 可用命令：\n\
+                     /help        显示本帮助\n\
+                     /clear       清空当前对话上下文\n\
+                     /cost        查看跨 provider 消费账本\n\
+                     /quit        退出 TUI（亦可 Ctrl+C / 空闲 Esc）\n\
+                     其余斜杠命令（/model /review /compact 等）请使用 CLI 模式或 GUI。",
+                );
+            }
+            "/clear" => {
+                // 生成中清空会被后台任务收尾的 MessagesSynced 整体换回旧历史，
+                // 让用户误以为清空失败；此时明确拒绝，等本轮收口再清。
+                if self.is_generating {
+                    self.push_notice("当前仍在生成中：请等本轮结束（或 Esc 停止）后再 /clear。");
+                    return true;
+                }
+                self.messages.clear();
+                self.tool_calls.clear();
+                self.diff_content.clear();
+                self.stream_tool_preview.clear();
+                self.scroll_offset = 0;
+                self.undo_stack = tui_edit::UndoStack::default();
+                self.push_notice("对话历史已清空：后续回复不再引用之前的任何内容。");
+            }
+            "/cost" => {
+                let summary = sinocode_models::provider_activity::summary_text();
+                self.push_notice(&format!("消费账本：\n{}", summary));
+            }
+            "/quit" | "/exit" | "/q" => {
+                self.push_notice("再见！");
+                return false;
+            }
+            _ => {
+                self.push_notice(&format!(
+                    "TUI 暂不支持命令「{}」（参数已忽略：{}）。可用命令见 /help；\
+                     该命令在 CLI 模式或 GUI 下可用。",
+                    command, args
+                ));
+            }
+        }
+        true
     }
 
     /// 发送用户消息，启动后台推理任务
@@ -602,6 +679,16 @@ impl App {
         // 折叠的粘贴在这里展开：对话历史与模型看到的都是原文（§9.23）
         let expanded = self.pasted.expand(&self.input);
         if expanded.trim().is_empty() {
+            return;
+        }
+        // 斜杠命令拦截：本地处理，绝不把 "/xxx" 当普通文本发给模型
+        if expanded.trim_start().starts_with('/') {
+            let quit = !self.handle_tui_slash(expanded.trim());
+            self.input.clear();
+            self.cursor_position = 0;
+            if quit {
+                self.quit_requested = true;
+            }
             return;
         }
         if self.is_generating {
@@ -651,11 +738,11 @@ impl App {
         // 清掉历史轮的记录，对话流里的工具调用就只剩当轮有痕迹。
         // 聚焦/展开态同理保留——用户翻历史时展开的卡片不该自己合上。
 
-        // 克隆推理所需的状态
+        // 克隆推理所需的状态（安全网：剥离 panic/abort 轮留下的未配对 tool_calls）
         let provider = self.provider.clone();
         let executor = self.executor.clone();
         let tools = self.tools.clone();
-        let messages = self.messages.clone();
+        let messages = sanitize_history_for_api(self.messages.clone());
         let model_name = self.model_name.clone();
         let max_output_tokens = self.provider.max_output_tokens();
         let max_iterations = self.max_tool_iterations;
@@ -754,6 +841,25 @@ impl App {
                 );
             }
         }
+    }
+
+    /// 用户主动停止本轮推理（生成中在普通模式按 Esc），不退出 TUI
+    ///
+    /// 中止语义与退出路径的 [`Self::abort_inference_task`] 相同，另需复位
+    /// 生成态并清掉可能挂着的审批（respond 发送端随 abort 一起消失，循环侧
+    /// 按「拒绝」处理——但任务已中止，不会再走到那里）。停止通知入对话历史，
+    /// 模型下一轮能看到上一轮被用户中断。
+    fn stop_generation(&mut self) {
+        self.abort_inference_task();
+        self.is_generating = false;
+        self.status = AppStatus::Idle;
+        self.pending_approval = None;
+        self.current_output.clear();
+        self.current_thinking.clear();
+        self.stream_tool_preview.clear();
+        self.messages
+            .push(ChatMessage::assistant("[本轮推理已被用户停止]"));
+        self.scroll_offset = 0;
     }
 
     /// 处理键盘事件
@@ -933,8 +1039,16 @@ impl App {
         // 动作分发的顺序与原 match 分支一致（优先级不变量）
         if self.keymap.is(&key, TuiAction::EnterEdit) {
             self.input_mode = InputMode::Editing;
-        } else if self.keymap.is(&key, TuiAction::Quit) || key.code == KeyCode::Esc {
-            return false; // 退出（Esc 是语义锚，不进键位表）
+        } else if self.keymap.is(&key, TuiAction::Quit) {
+            return false; // 退出
+        } else if key.code == KeyCode::Esc {
+            // Esc 是语义锚（§9.5）：生成中 = 停止本轮推理（GUI 同款语义，
+            // 不退出 TUI）；空闲 = 退出。聚焦卡片时已被上方分支拦截（取消聚焦）。
+            if self.is_generating {
+                self.stop_generation();
+            } else {
+                return false;
+            }
         } else if self.keymap.is(&key, TuiAction::ScrollUp) {
             self.scroll_offset = self.scroll_offset.saturating_sub(1);
         } else if self.keymap.is(&key, TuiAction::ScrollDown) {
@@ -1361,11 +1475,15 @@ impl App {
                 self.current_output.clear();
             }
             AppEvent::StreamError(err) => {
+                // 流式块错误：本轮流式尝试已失败，后台任务会回退非流式重试。
+                // 这里只清掉半截流式缓冲（thinking/正文），让回退路径的
+                // StreamDone 从干净状态组装；**不能**动 is_generating/status——
+                // 回退仍在跑，重置会让用户在回退期间再发消息、并发两个推理任务。
+                // 最终态由 StreamDone / InferenceComplete / InferenceError 收口。
+                tracing::warn!("流式尝试失败，等待非流式回退: {}", err);
                 self.current_thinking.clear();
-                self.status = AppStatus::Error;
-                self.is_generating = false;
+                self.current_output.clear();
                 self.stream_tool_preview.clear();
-                self.current_output = format!("[流式输出错误] {}", err);
             }
             AppEvent::ToolCallStart {
                 call_id,
@@ -1471,6 +1589,34 @@ impl App {
                 });
                 self.status = AppStatus::AwaitingApproval;
             }
+            AppEvent::MessagesSynced(msgs) => {
+                // 用后台循环的权威历史整体替换展示级拼装（工具参数全文、
+                // 会话唯一 call_id、配对的 tool_result）。工具消息在渲染端
+                // 按 `_ => {}` 跳过——结果展示仍由工具卡片承担。
+                //
+                // 权威历史比展示级历史多出配对的 tool 行，消息下标整体后移；
+                // 卡片挂靠键 `msg_index` 必须按 `call_id` 重新对齐，否则后续轮次
+                // 的卡片会挂到错位的 assistant 消息下（或落在末尾不再渲染）。
+                let index_by_call: std::collections::HashMap<&str, usize> = msgs
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, m)| {
+                        m.tool_calls
+                            .iter()
+                            .flatten()
+                            .map(move |tc| (tc.id.as_str(), i))
+                    })
+                    .collect();
+                for card in &mut self.tool_calls {
+                    card.msg_index = index_by_call
+                        .get(card.call_id.as_str())
+                        .copied()
+                        // 未出现在权威历史里的调用（提升前被中断）：挂到尾部之外，
+                        // 不误挂到别的消息下。
+                        .unwrap_or(msgs.len());
+                }
+                self.messages = msgs;
+            }
             AppEvent::InferenceError(err) => {
                 self.current_thinking.clear();
                 self.status = AppStatus::Error;
@@ -1517,6 +1663,42 @@ impl App {
 // Agent 循环（后台任务）
 // =============================================================================
 
+/// 把 App 侧历史整理成可发 API 的形态（发送前的安全网）。
+///
+/// 正常路径下后台循环收尾会发 [`AppEvent::MessagesSynced`] 用权威历史整体
+/// 替换；但推理任务 panic / 被 abort 时没有同步事件，历史里会留下
+/// 「assistant(tool_calls) 后面没有配对 tool_result」的非法序列——下一轮
+/// 请求会被 OpenAI 兼容端点 400 拒绝。这里把没有紧跟配对 tool_result 的
+/// tool_calls 从 assistant 消息上剥掉（保留正文，正文照常入上下文）。
+fn sanitize_history_for_api(mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    for i in 0..messages.len() {
+        let call_ids: Vec<String> = match messages.get(i) {
+            Some(m) if m.role == "assistant" => match &m.tool_calls {
+                Some(tcs) if !tcs.is_empty() => tcs.iter().map(|tc| tc.id.clone()).collect(),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        // 合法配对：assistant 之后**紧邻**的连续 tool 消息覆盖全部 call_id
+        let mut j = i + 1;
+        let mut paired: std::collections::HashSet<String> = std::collections::HashSet::new();
+        while j < messages.len() && messages[j].role == "tool" {
+            paired.insert(messages[j].tool_call_id.clone().unwrap_or_default());
+            j += 1;
+        }
+        if !call_ids.iter().all(|id| paired.contains(id)) {
+            if let Some(m) = messages.get_mut(i) {
+                tracing::warn!(
+                    "历史中 assistant 消息的 {} 个 tool_calls 缺少配对结果，发送前剥离",
+                    call_ids.len()
+                );
+                m.tool_calls = None;
+            }
+        }
+    }
+    messages
+}
+
 /// 后台 Agent 循环
 ///
 /// 处理完整的推理 → 工具调用 → 推理循环，
@@ -1555,10 +1737,6 @@ async fn run_agent_loop(
     }
 
     let mut iteration = 0;
-    // 非流式回退标记：回退路径的正文没经过 StreamToken/current_output，
-    // 结束时要靠 InferenceComplete 载荷把正文带回 App.messages（流式路径
-    // StreamDone 已组装，空载防重复）。
-    let mut non_stream_fallback = false;
 
     // TUI 子代理管理器：循环内拦截 run_subagents_parallel 时派并行子代理。
     // 用 TUI 已有的 provider + executor 直接构造（无 router，鉴权与主会话一致），
@@ -1568,6 +1746,7 @@ async fn run_agent_loop(
     loop {
         iteration += 1;
         if iteration > max_iterations {
+            let _ = tx.send(AppEvent::MessagesSynced(messages.clone()));
             let _ = tx.send(AppEvent::InferenceError(format!(
                 "达到最大工具调用迭代次数 ({})",
                 max_iterations
@@ -1585,6 +1764,13 @@ async fn run_agent_loop(
             }
             return;
         }
+
+        // 非流式回退标记（**每轮独立**）：回退路径的正文没经过
+        // StreamToken/current_output，结束时要靠 InferenceComplete 载荷把正文
+        // 带回 App.messages（流式路径 StreamDone 已组装，空载防重复）。
+        // 此前标记跨迭代不重置：首轮回退成功、后续轮流式正常时，收尾仍把
+        // 流式正文塞进 InferenceComplete，与 StreamDone 组装的气泡重复入列。
+        let mut non_stream_fallback = false;
 
         // 构建推理请求
         let mut request = ChatRequest::new(&model_name, messages.clone());
@@ -1612,6 +1798,7 @@ async fn run_agent_loop(
                     Err(e) => {
                         // A1 任务图接线：推理失败也是终态，必须收口，
                         // 否则面板会永久残留一个「运行中」的僵尸任务。
+                        let _ = tx.send(AppEvent::MessagesSynced(messages.clone()));
                         if let (Some(sink), Some(tid)) = (&task_sink, current_task_id.as_ref()) {
                             let _ = sink.emit_event(
                                 tid,
@@ -1659,6 +1846,9 @@ async fn run_agent_loop(
             } else {
                 String::new()
             };
+            // 权威历史回传：完整参数 + 会话唯一 call_id + 配对 tool_result，
+            // 下一轮 send_message 不再基于展示级拼装拼出非法历史
+            let _ = tx.send(AppEvent::MessagesSynced(messages.clone()));
             let _ = tx.send(AppEvent::InferenceComplete {
                 content,
                 tool_calls: Vec::new(),
@@ -2006,8 +2196,13 @@ async fn try_stream_inference(
                 }
             }
             Err(e) => {
-                tracing::warn!("流式响应块错误: {}", e);
+                // 流中块错误（网络中断、SSE 断流）：本轮流式尝试作废。
+                // 必须终止并交由调用方回退非流式——此前只是告警后继续消费，
+                // 界面侧 StreamError 已重置 is_generating，循环却还在跑，
+                // 用户此时再发消息会并发第二个推理任务、事件互相穿插。
+                tracing::warn!("流式响应块错误，终止本轮流式尝试: {}", e);
                 let _ = tx.send(AppEvent::StreamError(e.to_string()));
+                return Err(anyhow::anyhow!("流式响应中断: {}", e));
             }
         }
     }
@@ -2126,6 +2321,22 @@ pub async fn run_tui(
     // 初始化终端
     let _guard = TerminalGuard::init()?;
 
+    // panic hook：panic 报错默认打进备用屏，随后 LeaveAlternateScreen 一起被
+    // 清掉——用户只看到"闪退"，线索全失。先恢复终端再走默认 hook，把 panic
+    // 信息留在主屏。TerminalGuard 的 Drop 在 unwind 时还会再跑一次，幂等无害。
+    {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = crossterm::execute!(
+                std::io::stdout(),
+                crossterm::terminal::LeaveAlternateScreen,
+                crossterm::event::DisableBracketedPaste
+            );
+            let _ = crossterm::terminal::disable_raw_mode();
+            default_hook(info);
+        }));
+    }
+
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
 
@@ -2226,6 +2437,11 @@ pub async fn run_tui(
         // 处理应用事件
         while let Ok(app_event) = rx.try_recv() {
             app.handle_app_event(app_event);
+        }
+
+        // /quit 请求：处理完本轮事件后退出（走统一的收尾：中止推理、恢复终端）
+        if app.quit_requested {
+            break;
         }
 
         // 订阅式推送实时刷新（规划 §M3 验收第 3 条）

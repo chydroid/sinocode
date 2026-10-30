@@ -415,9 +415,8 @@ pub fn disconnect(config: &mut SinoCodeConfig) -> Result<bool, String> {
     let was_default = config.general.default_provider == MAGPIE_PROVIDER_NAME;
 
     remove_provider(
-        &mut config.general.providers,
+        &mut config.general,
         &mut config.api_keys,
-        &mut config.general.default_provider,
         MAGPIE_PROVIDER_NAME,
     )?;
 

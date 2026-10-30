@@ -17,11 +17,12 @@ use rustyline::validate::Validator;
 use rustyline::Helper;
 use std::cell::RefCell;
 
-/// 内置斜杠命令列表
+/// CLI 专属分发分支（不在核心 `SlashCommand` 枚举里的命令）
 ///
-/// 与 handle_slash_command 中的 match 分支保持一致。
-/// 每个元素是 (命令名, 简短描述)。
-const BUILTIN_COMMANDS: &[(&str, &str)] = &[
+/// 内置命令的主列表在运行时从核心 `list_commands_with_category()` 生成
+/// （提示词类 /tests /docs /fix、工作流类 /verify /goal /cost 等此前缺失 16+ 条）；
+/// 这里只保留 CLI 分发器自己独有的分支。
+const CLI_EXTRAS: &[(&str, &str)] = &[
     ("/help", "显示帮助信息（/help <cmd> 查看特定命令详细帮助）"),
     ("/history", "显示最近使用的命令历史"),
     ("/exit", "退出 SinoCode"),
@@ -36,35 +37,23 @@ const BUILTIN_COMMANDS: &[(&str, &str)] = &[
     ("/approve", "批准当前计划"),
     ("/reject", "拒绝当前计划"),
     ("/showplan", "显示当前计划步骤"),
-    ("/compact", "手动压缩上下文"),
     ("/recap", "生成会话回顾摘要"),
+    ("/ambient", "环境上下文"),
     ("/think", "切换扩展思考模式"),
     ("/fast", "快速模式"),
     ("/normal", "标准模式"),
     ("/high", "高级模式"),
     ("/ultra", "超级模式"),
-    ("/review", "代码审查"),
     ("/simplify", "代码简化分析"),
-    ("/init", "生成项目指令初稿"),
     ("/status", "显示当前状态"),
-    ("/clear", "清空对话历史"),
-    ("/rewind", "回滚到指定检查点"),
-    ("/undo", "撤销最近一次写操作"),
-    ("/redo", "重做最近一次被撤销的操作"),
-    ("/test", "测试驱动修复循环"),
     ("/checkpoints", "列出所有检查点"),
-    ("/save", "保存当前会话"),
     ("/sessions", "列出所有已保存的会话"),
     ("/preview", "预览指定会话"),
     ("/schedule", "添加定时任务"),
     ("/loop", "添加循环任务"),
-    ("/tasks", "列出所有定时任务"),
     ("/task-graph", "显示本会话任务图（任务 / 状态 / 阻塞原因）"),
-    ("/style", "设置输出风格"),
     ("/batch", "并行执行多个任务"),
-    ("/export", "导出当前会话为 Markdown/JSON"),
     ("/context", "显示上下文使用情况"),
-    ("/cost", "显示 Token 用量与成本估算"),
     ("/tools-audit", "审计工具 Token 成本"),
     ("/diff", "显示 Git 变更"),
     ("/changes", "显示当前会话修改的文件"),
@@ -76,9 +65,10 @@ const BUILTIN_COMMANDS: &[(&str, &str)] = &[
     ),
     ("/plugin", "插件/技能管理"),
     ("/permissions", "权限规则管理"),
-    ("/memory", "记忆文件管理"),
     ("/hooks", "Hooks 配置查看"),
     ("/mcp", "MCP 服务器管理"),
+    ("/trust", "工作区信任管理（status / 信任 / off）"),
+    ("/resume", "恢复指定会话（last 或会话 ID）"),
 ];
 
 /// 斜杠命令补全器
@@ -86,6 +76,8 @@ const BUILTIN_COMMANDS: &[(&str, &str)] = &[
 /// 持有当前可用的命令列表（内置 + 自定义）。
 /// 自定义命令可通过 `set_custom_commands` 动态更新。
 pub struct SlashCommandCompleter {
+    /// 内置命令（核心枚举 + CLI 专属分支），`new()` 时生成
+    builtin: Vec<String>,
     /// 自定义命令名（不含 / 前缀）
     custom_commands: RefCell<Vec<String>>,
 }
@@ -93,7 +85,20 @@ pub struct SlashCommandCompleter {
 impl SlashCommandCompleter {
     /// 创建新的补全器
     pub fn new() -> Self {
+        // 主列表以核心枚举为准（list_commands_with_category），CLI 专属分支补充——
+        // 此前是手写常量且缺 /tests /docs /fix /verify /goal 等 16+ 条，
+        // 与 /help 输出和实际分发都不一致
+        let mut builtin: Vec<String> = sinocode_core::slash_commands::list_commands_with_category()
+            .into_iter()
+            .map(|c| format!("/{}", c.name))
+            .collect();
+        for (name, _) in CLI_EXTRAS {
+            if !builtin.iter().any(|n| n == name) {
+                builtin.push(name.to_string());
+            }
+        }
         Self {
+            builtin,
             custom_commands: RefCell::new(Vec::new()),
         }
     }
@@ -107,10 +112,7 @@ impl SlashCommandCompleter {
 
     /// 获取所有候选命令（内置 + 自定义），已去重
     fn all_candidates(&self) -> Vec<String> {
-        let mut cmds: Vec<String> = BUILTIN_COMMANDS
-            .iter()
-            .map(|(c, _)| c.to_string())
-            .collect();
+        let mut cmds: Vec<String> = self.builtin.clone();
         let custom = self.custom_commands.borrow();
         for name in custom.iter() {
             let full = format!("/{}", name);
@@ -187,6 +189,52 @@ impl Helper for SlashCommandCompleter {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 内置列表此前手写常量，缺 /tests /docs /fix /verify /goal 等 16+ 条
+    /// 可执行命令——现在运行时从核心枚举生成，这里钉住关键命令在场
+    #[test]
+    fn builtin_candidates_cover_core_commands() {
+        let cmds = SlashCommandCompleter::new().all_candidates();
+        for want in [
+            "/tests",
+            "/docs",
+            "/fix",
+            "/explain",
+            "/refactor",
+            "/optimize",
+            "/commit",
+            "/security",
+            "/verify",
+            "/diagnostics",
+            "/goal",
+            "/max",
+            "/distill",
+            "/compose",
+            "/cost",
+            "/compact",
+            "/progress",
+            "/clear",
+            "/save",
+            "/export",
+            "/rewind",
+            "/undo",
+            "/redo",
+            "/mode",
+            "/tasks",
+            "/memory",
+            "/init",
+            "/test",
+            "/help",
+            "/batch",
+            "/task-graph",
+            "/resume",
+            "/ambient",
+            "/simplify",
+        ] {
+            assert!(cmds.contains(&want.to_string()), "补全列表缺 {want}");
+        }
+    }
+
     use rustyline::history::DefaultHistory;
 
     /// 构造测试用 Context（空历史）

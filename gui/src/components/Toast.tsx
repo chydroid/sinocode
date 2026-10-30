@@ -311,7 +311,8 @@ const TaskProgressCard: React.FC<{
         <FiList className="w-4 h-4 flex-shrink-0 text-accent" />
         <span className="text-xs opacity-80 tabular-nums">{done}/{total}</span>
         {latestStep && (
-          <span className="text-xs opacity-90 truncate max-w-[260px]">
+          // 截断阀值：max-w 较默认 +48px（≈ 4 汉字 / 8 英文显示宽），让最新步骤文本多露出一截
+          <span className="text-xs opacity-90 truncate max-w-[308px]">
             {latestStep}
           </span>
         )}

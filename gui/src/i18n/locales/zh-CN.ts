@@ -293,6 +293,7 @@ const zhCN = {
   "slash.category.workflow": "工作流",
   "slash.category.mode": "模式",
   "slash.category.utility": "实用",
+  "slash.category.custom": "自定义",
 
   // 命令面板
   "cmd.palette.title": "命令面板",

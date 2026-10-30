@@ -479,21 +479,48 @@ pub(crate) async fn persist_messages_now(state: tauri::State<'_, Arc<AppState>>,
 
 /// 导出当前会话到 `~/.sinocode/exports/`（R-FIX-2026-10-12，/export 命令）
 ///
-/// 默认 Markdown；参数含 `--json` / `json` 时导出 JSON。返回导出文件路径。
+/// 默认 Markdown；`--json` 导出 JSON。支持自定义文件名：`/export 报告.md` /
+/// `/export --json data.json`（与 CLI 的 `/export [--json] [file]` 同源——
+/// 此前 GUI 忽略任何文件名参数）。文件名只取最后一段（防路径穿越），
+/// 扩展名决定格式。
 pub(crate) async fn export_session_to_file(
     state: tauri::State<'_, Arc<AppState>>,
     session_id: &str,
     args: &str,
 ) -> Result<String, String> {
-    let as_json = args
-        .split_whitespace()
-        .any(|a| a == "--json" || a.eq_ignore_ascii_case("json"));
+    let (as_json, fname_arg) = match args.split_whitespace().next() {
+        Some(first) if first == "--json" => (
+            true,
+            args.split_whitespace()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        _ => (false, args.to_string()),
+    };
     let messages = state.current_messages.read().await.clone();
     let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
     let dir = home.join(".sinocode").join("exports");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败: {}", e))?;
     let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
-    let (content, ext) = if as_json {
+    let fname = if fname_arg.trim().is_empty() {
+        let suffix = if as_json { "json" } else { "md" };
+        format!("{}_{}.{}", session_id, ts, suffix)
+    } else {
+        fname_arg.trim().to_string()
+    };
+    let fname = fname
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&fname)
+        .to_string();
+    // 扩展名决定格式（缺省 md），与 CLI 语义一致
+    let as_json = if fname.ends_with(".json") {
+        true
+    } else {
+        as_json
+    };
+    let (content, _ext) = if as_json {
         (
             serde_json::to_string_pretty(&messages).map_err(|e| e.to_string())?,
             "json",
@@ -522,7 +549,7 @@ pub(crate) async fn export_session_to_file(
         }
         (md, "md")
     };
-    let path = dir.join(format!("{}_{}.{}", session_id, ts, ext));
+    let path = dir.join(&fname);
     std::fs::write(&path, content).map_err(|e| format!("写入导出文件失败: {}", e))?;
     Ok(path.to_string_lossy().to_string())
 }

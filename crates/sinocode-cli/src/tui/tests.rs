@@ -517,6 +517,60 @@ fn cards_attach_to_the_assistant_message_that_started_them() {
     assert_eq!(app.tool_calls[1].msg_index, app.messages.len() - 1);
 }
 
+/// 权威历史同步会插入配对的 tool 行、下标整体后移：
+/// 卡片按 `call_id` 重映射，不能沿用旧下标。
+#[test]
+fn messages_synced_remaps_card_indices_by_call_id() {
+    fn call(id: &str, name: &str) -> sinocode_models::types::ToolCall {
+        sinocode_models::types::ToolCall {
+            id: id.to_string(),
+            call_type: "function".to_string(),
+            function: sinocode_models::types::FunctionCall {
+                name: name.to_string(),
+                arguments: "{}".to_string(),
+            },
+        }
+    }
+
+    let mut app = test_app();
+    // 展示级历史：user(0)、assistant(t1:0)(1)、assistant(t2:0)(2)
+    app.messages.push(ChatMessage::user("跑一下"));
+    app.messages.push(ChatMessage::assistant_with_tools(
+        "",
+        vec![call("t1:0", "a")],
+    ));
+    app.handle_app_event(card_event_start("t1:0", "a", "{}"));
+    app.messages.push(ChatMessage::assistant_with_tools(
+        "",
+        vec![call("t2:0", "b")],
+    ));
+    app.handle_app_event(card_event_start("t2:0", "b", "{}"));
+    assert_eq!(app.tool_calls[1].msg_index, 2);
+
+    // 权威历史插入两条 tool 行：第二张卡片的发起消息移到下标 3
+    app.handle_app_event(AppEvent::MessagesSynced(vec![
+        ChatMessage::user("跑一下"),
+        ChatMessage::assistant_with_tools("", vec![call("t1:0", "a")]),
+        ChatMessage::tool_result("t1:0", "ok"),
+        ChatMessage::assistant_with_tools("", vec![call("t2:0", "b")]),
+        ChatMessage::tool_result("t2:0", "ok"),
+    ]));
+    assert_eq!(app.tool_calls[0].msg_index, 1);
+    assert_eq!(
+        app.tool_calls[1].msg_index, 3,
+        "第二张卡片应跟随 call_id 移到新的 assistant 下标"
+    );
+
+    // 未出现在权威历史里的卡片不误挂：落到消息列表之外
+    app.handle_app_event(card_event_start("t9:9", "c", "{}"));
+    app.handle_app_event(AppEvent::MessagesSynced(vec![
+        ChatMessage::user("跑一下"),
+        ChatMessage::assistant("只有正文"),
+    ]));
+    assert_eq!(app.tool_calls[0].msg_index, 2);
+    assert_eq!(app.tool_calls[2].msg_index, 2);
+}
+
 /// `o`/`O` 循环聚焦，聚焦态 Esc 取消聚焦而不是退出
 #[test]
 fn card_focus_cycles_and_esc_cancels_without_quitting() {
@@ -1417,4 +1471,353 @@ fn esc_recalls_a_queued_message_before_leaving_editing() {
     app.cursor_position = 0;
     app.handle_editing_mode(key(KeyCode::Esc), &tx);
     assert_eq!(app.input_mode, InputMode::Normal);
+}
+
+// ── 流式错误回退与历史同步（审计修复回归测试）──
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// 第 1 轮流式创建即失败 → 非流式回退返回一个工具调用 → 第 2 轮流式正常收尾。
+/// 用于验证：① 收尾 InferenceComplete 不再携带流式正文（防重复气泡）；
+/// ② MessagesSynced 把带 tool_result 的权威历史推回界面。
+struct FlakyStreamProvider {
+    stream_calls: AtomicUsize,
+    chat_calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl ModelProvider for FlakyStreamProvider {
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::OpenAI
+    }
+    fn config(&self) -> &ProviderConfig {
+        fake_cfg()
+    }
+    async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
+        assert_eq!(
+            self.chat_calls.fetch_add(1, Ordering::SeqCst),
+            0,
+            "非流式只应被回退调用一次"
+        );
+        Ok(ChatResponse {
+            id: "r1".into(),
+            model: "fake".into(),
+            choices: vec![sinocode_models::types::Choice {
+                index: 0,
+                message: ChatMessage::assistant_with_tools(
+                    "",
+                    vec![sinocode_models::types::ToolCall {
+                        id: String::new(),
+                        call_type: "function".into(),
+                        function: sinocode_models::types::FunctionCall {
+                            name: "no_such_tool".into(),
+                            arguments: "{}".into(),
+                        },
+                    }],
+                ),
+                finish_reason: "tool_calls".into(),
+            }],
+            usage: sinocode_models::types::Usage::default(),
+            thinking: None,
+        })
+    }
+    async fn chat_stream(
+        &self,
+        _request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        if self.stream_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(ModelError::ApiError("模拟流创建失败".into()));
+        }
+        let chunk = ChatStreamChunk {
+            id: "x".into(),
+            model: "fake".into(),
+            choices: vec![StreamChoice {
+                index: 0,
+                delta: DeltaMessage {
+                    content: Some("最终答案".into()),
+                    tool_calls: None,
+                    thinking: None,
+                    reasoning_content: None,
+                },
+                finish_reason: Some("stop".to_string()),
+            }],
+            usage: None,
+            thinking_signature: None,
+        };
+        Ok(Box::new(futures::stream::iter(vec![Ok(chunk)])))
+    }
+}
+
+#[tokio::test]
+async fn run_agent_loop_syncs_history_and_does_not_duplicate_streamed_final() {
+    let provider = Arc::new(FlakyStreamProvider {
+        stream_calls: AtomicUsize::new(0),
+        chat_calls: AtomicUsize::new(0),
+    });
+    let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(registry, Default::default()));
+    let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    run_agent_loop(
+        provider,
+        executor,
+        Vec::new(),
+        vec![ChatMessage::user("hi")],
+        "fake-model".to_string(),
+        1024,
+        5,
+        tx,
+        None,
+        None,
+    )
+    .await;
+
+    let mut synced: Option<Vec<ChatMessage>> = None;
+    let mut final_content: Option<String> = None;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            AppEvent::MessagesSynced(msgs) => synced = Some(msgs),
+            AppEvent::InferenceComplete { content, .. } => final_content = Some(content),
+            _ => {}
+        }
+    }
+
+    // 回退标记每轮独立：末轮流式正常时 InferenceComplete 不携带正文，
+    // 否则 StreamDone 组装的气泡 + InferenceComplete 载荷会把最终答案入列两次
+    assert_eq!(
+        final_content.as_deref(),
+        Some(""),
+        "末轮流式路径收尾时 InferenceComplete 应空载防重复"
+    );
+
+    // 权威历史：assistant(tool_calls) 后面紧跟配对的 tool_result
+    let msgs = synced.expect("循环收尾应发 MessagesSynced");
+    let tool_idx = msgs
+        .iter()
+        .position(|m| m.role == "assistant" && m.tool_calls.as_ref().is_some_and(|t| !t.is_empty()))
+        .expect("权威历史应包含带 tool_calls 的 assistant 消息");
+    assert_eq!(
+        msgs.get(tool_idx + 1).map(|m| m.role.as_str()),
+        Some("tool"),
+        "assistant(tool_calls) 后面必须紧跟配对的 tool_result"
+    );
+}
+
+/// 流创建成功但中途块错误：try_stream_inference 必须以 Err 终止并通知界面，
+/// 而不是告警后继续消费剩余块
+struct MidStreamErrProvider;
+
+#[async_trait::async_trait]
+impl ModelProvider for MidStreamErrProvider {
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::OpenAI
+    }
+    fn config(&self) -> &ProviderConfig {
+        fake_cfg()
+    }
+    async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
+        Err(ModelError::UnsupportedFeature("测试用".into()))
+    }
+    async fn chat_stream(
+        &self,
+        _request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        let ok_chunk = ChatStreamChunk {
+            id: "x".into(),
+            model: "fake".into(),
+            choices: vec![StreamChoice {
+                index: 0,
+                delta: DeltaMessage {
+                    content: Some("半截".into()),
+                    tool_calls: None,
+                    thinking: None,
+                    reasoning_content: None,
+                },
+                finish_reason: None,
+            }],
+            usage: None,
+            thinking_signature: None,
+        };
+        Ok(Box::new(futures::stream::iter(vec![
+            Ok(ok_chunk),
+            Err(ModelError::ApiError("模拟流中断".into())),
+        ])))
+    }
+}
+
+#[tokio::test]
+async fn mid_stream_chunk_error_terminates_attempt_and_notifies() {
+    let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+    let request = ChatRequest::new("fake-model", vec![ChatMessage::user("hi")]);
+
+    let provider: Arc<dyn ModelProvider> = Arc::new(MidStreamErrProvider);
+    let result = try_stream_inference(&provider, request, &tx).await;
+
+    assert!(result.is_err(), "流中块错误应以 Err 终止本轮流式尝试");
+    let mut saw_stream_error = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, AppEvent::StreamError(_)) {
+            saw_stream_error = true;
+        }
+    }
+    assert!(saw_stream_error, "终止前应发 StreamError 让界面清半截缓冲");
+}
+
+#[test]
+fn stream_error_event_clears_buffers_but_keeps_generating() {
+    let mut app = test_app();
+    app.is_generating = true;
+    app.status = AppStatus::Generating;
+    app.current_output.push_str("半截输出");
+    app.current_thinking.push_str("半截思考");
+
+    app.handle_app_event(AppEvent::StreamError("网络中断".into()));
+
+    // 回退还在跑：is_generating 必须保持，否则回退期间用户再发消息会并发第二个推理任务
+    assert!(app.is_generating, "StreamError 不得重置 is_generating");
+    assert_eq!(app.status, AppStatus::Generating);
+    assert!(
+        app.current_output.is_empty(),
+        "半截流式正文应清空待回退重组"
+    );
+    assert!(app.current_thinking.is_empty());
+}
+
+#[test]
+fn sanitize_history_strips_unpaired_and_keeps_paired_tool_calls() {
+    use sinocode_models::types::{FunctionCall, ToolCall};
+
+    let tool_call = |id: &str| ToolCall {
+        id: id.into(),
+        call_type: "function".into(),
+        function: FunctionCall {
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        },
+    };
+
+    // 展示级拼装：assistant(tool_calls) 直接接 user——非法历史，发送前必须剥离
+    let unpaired = vec![
+        ChatMessage::user("hi"),
+        ChatMessage::assistant_with_tools("", vec![tool_call("t1:0")]),
+        ChatMessage::user("继续"),
+    ];
+    let sanitized = sanitize_history_for_api(unpaired);
+    assert!(
+        sanitized[1].tool_calls.is_none(),
+        "未配对的 tool_calls 应被剥离"
+    );
+
+    // 权威历史（MessagesSynced 之后）：配对完整，原样保留
+    let paired = vec![
+        ChatMessage::user("hi"),
+        ChatMessage::assistant_with_tools("", vec![tool_call("t1:0")]),
+        ChatMessage::tool_result("t1:0", "结果"),
+        ChatMessage::assistant("完成"),
+    ];
+    let sanitized = sanitize_history_for_api(paired);
+    assert!(
+        sanitized[1].tool_calls.is_some(),
+        "配对完整的 tool_calls 应原样保留"
+    );
+}
+
+#[test]
+fn expand_does_not_reinterpret_user_pasted_sentinel_sequence() {
+    // 用户粘贴（或敲入）与标记同形的私用区序列时，expand 不得把它当成
+    // 本会话签发的标记整体替换成原文——没有口令校验时（纯 `{id}` 形态、
+    // 或 id 恰好命中已折叠块）会发生静默内容损坏
+    let mut app = test_app();
+    let big = "l1\nl2\nl3\nl4";
+    app.handle_paste(big.to_string());
+    assert_eq!(app.pasted.expand(&app.input), big, "真标记应展开");
+
+    // 在真标记后面补两段用户内容：纯 `{id}` 形态 + 带伪造口令的完整形态
+    app.input.push('\u{E000}');
+    app.input.push_str("0");
+    app.input.push('\u{E001}');
+    app.input.push('\u{E000}');
+    app.input.push_str("0:ffffff");
+    app.input.push('\u{E001}');
+    let expanded = app.pasted.expand(&app.input);
+    assert!(
+        expanded.starts_with(big),
+        "已折叠块仍应正常展开，实有: {:?}",
+        expanded
+    );
+    assert!(
+        expanded.ends_with("\u{E000}0\u{E001}\u{E000}0:ffffff\u{E001}"),
+        "用户原文里的哨兵序列是内容不是标记，必须原样保留，实有: {:?}",
+        expanded
+    );
+}
+
+// ── TUI 斜杠命令（对标 pi 的 TUI 命令层）──
+
+#[test]
+fn tui_slash_commands_handled_locally_without_llm() {
+    // 此前 TUI 输入 "/xxx" 会作为普通文本发给模型——模型既不能执行本地操作，
+    // 又把命令文本污染进上下文。斜杠命令必须被本地拦截处理
+    let mut app = test_app();
+
+    // /help：提示入对话，不退出
+    assert!(app.handle_tui_slash("/help"));
+    let last = app.messages.last().unwrap().content.as_text().to_string();
+    assert!(last.starts_with("[系统] TUI 可用命令"), "实有: {last}");
+
+    // /clear：历史清空 + 提示（旧的 user 消息不进模型上下文）
+    app.messages.push(ChatMessage::user("旧消息"));
+    assert!(app.handle_tui_slash("/clear"));
+    assert_eq!(app.messages.len(), 1, "只剩清除提示");
+    assert!(!app.messages.iter().any(|m| m.content.as_text() == "旧消息"));
+
+    // /cost：账本摘要入对话（本地数据，不需要 LLM）
+    assert!(app.handle_tui_slash("/cost"));
+    assert!(app
+        .messages
+        .last()
+        .unwrap()
+        .content
+        .as_text()
+        .contains("消费账本"));
+
+    // 未知命令：明确告知可用清单，绝不当普通文本发给模型
+    assert!(app.handle_tui_slash("/rewind"));
+    let unknown = app.messages.last().unwrap().content.as_text().to_string();
+    assert!(unknown.contains("TUI 暂不支持"), "实有: {unknown}");
+    assert!(unknown.contains("/rewind"));
+
+    // /quit：返回 false（主循环据此退出）
+    assert!(!app.handle_tui_slash("/quit"));
+    assert!(!app.handle_tui_slash("/exit"));
+}
+
+#[test]
+fn esc_during_generation_stops_inference_without_exit() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.input_mode = InputMode::Normal;
+    app.is_generating = true;
+    app.status = AppStatus::Generating;
+    let msgs_before = app.messages.len();
+
+    let keep_running = app.handle_normal_mode(key(KeyCode::Esc), &tx);
+
+    // 停止而非退出
+    assert!(keep_running, "生成中 Esc 应停止推理而不是退出 TUI");
+    assert!(!app.is_generating);
+    assert_eq!(app.status, AppStatus::Idle);
+    assert!(app.pending_approval.is_none());
+    assert_eq!(
+        app.messages.last().map(|m| m.content.as_text()),
+        Some("[本轮推理已被用户停止]".to_string()),
+        "停止通知应入对话历史"
+    );
+    assert_eq!(app.messages.len(), msgs_before + 1);
+
+    // 空闲时 Esc 恢复退出语义
+    let keep_running = app.handle_normal_mode(key(KeyCode::Esc), &tx);
+    assert!(!keep_running, "空闲时 Esc 应退出 TUI");
 }

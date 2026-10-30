@@ -8,6 +8,31 @@ use crate::agent::goal_gate::MAX_STOP_ARBITRATIONS;
 // ── 审批阈值（auto_approve_low_risk 接线）回归测试 ──
 
 #[test]
+fn goal_condition_accessors_register_and_clear() {
+    use crate::goal_evaluator::GoalCondition;
+    // /goal 的注册链路此前断在没有任何调用方——AgentLoop 层暴露
+    // set/clear/get 三件套，注册后目标进入 evaluator
+    let temp = tempfile::tempdir().unwrap();
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(
+        registry,
+        ToolContext {
+            working_dir: temp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        },
+    ));
+    let provider = MockQueueProvider::new(vec![MockQueueProvider::text_response("已完成")]);
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+
+    assert!(agent.goal_condition().is_none());
+    agent.set_goal_condition(GoalCondition::custom("支持 UTF-8", vec![]));
+    let goal = agent.goal_condition().expect("注册后应可读回");
+    assert_eq!(goal.description, "支持 UTF-8");
+    agent.clear_goal_condition();
+    assert!(agent.goal_condition().is_none());
+}
+
+#[test]
 fn approval_threshold_keeps_mode_defaults_when_low_risk_on() {
     // 开关开（默认）：各权限模式维持原阈值，低风险读写自动放行
     assert_eq!(

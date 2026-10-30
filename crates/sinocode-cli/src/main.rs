@@ -506,6 +506,11 @@ async fn main_inner() -> anyhow::Result<()> {
     };
 
     if let Some(prompt) = headless_prompt {
+        // headless 分支先于 TUI return：--tui 与 -p/--headless/--stdin 同时给出时
+        // --tui 被静默忽略，显式告警避免用户以为会进界面
+        if cli.tui {
+            eprintln!("⚠️  已指定 -p/--headless/--stdin，按 Headless 模式执行，忽略 --tui");
+        }
         let permission_mode = headless::PermissionMode::from_str(&cli.permission_mode)
             .unwrap_or(headless::PermissionMode::AutoEdit);
         let output_format = headless::OutputFormat::from_str(&cli.output_format)
@@ -636,6 +641,25 @@ async fn main_inner() -> anyhow::Result<()> {
 
     // ── TUI 模式 ──
     if cli.tui {
+        // 互斥参数显式告警：以下参数的处理在 TUI 分支 return 之后，TUI 模式下
+        // 不生效——静默忽略会让用户以为参数已起作用（--resume 进了空会话、
+        // -m 消息被丢弃、--effort/--max-iterations 没应用）。
+        let mut ignored: Vec<&str> = Vec::new();
+        if cli.resume.is_some() {
+            ignored.push("--resume <id>（TUI 暂不支持会话恢复）");
+        }
+        if cli.message.is_some() {
+            ignored.push("-m <消息>（TUI 暂不支持启动即发送，进入界面后手动输入）");
+        }
+        if cli.effort.is_some() {
+            ignored.push("--effort（TUI 暂不读取该参数）");
+        }
+        if cli.max_iterations.is_some() {
+            ignored.push("--max-iterations（TUI 使用 config 的默认值）");
+        }
+        for hint in &ignored {
+            eprintln!("⚠️  TUI 模式忽略参数：{hint}");
+        }
         // TUI 模式暂时仍使用单个 provider
         let provider = router
             .get_provider(router.default_provider_name().unwrap_or(""))
@@ -665,6 +689,13 @@ async fn main_inner() -> anyhow::Result<()> {
         config.general.context_window,
         config.agent.clone(),
     );
+
+    // ── 接线 --yes / --no-save ──
+    // 此前两个参数是死参数（ReplSession 构造时硬编码 false）：--no-save 下会话
+    // 照常自动落盘（与用户"不落盘"的指令相反，有隐私含义），--yes 下审批提示
+    // 照常弹出。
+    session.auto_approve = cli.yes;
+    session.no_save = cli.no_save;
 
     // ── 加载 MCP 服务器配置 ──
     session.load_mcp_clients().await;

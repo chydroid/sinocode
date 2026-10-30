@@ -22,8 +22,31 @@ use session::*;
 
 pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
     let parts: Vec<&str> = cmd.splitn(2, ' ').collect();
-    let command = parts[0];
+    let mut command = parts[0];
     let args = parts.get(1).copied().unwrap_or("");
+
+    // 别名归一：parse 层承诺的别名（/compress /spend /rollback /code-review
+    // /mem /task /todo /initialize 等）必须与规范名同义——此前大 match 只认
+    // 规范名，别名落到 default 分支被误报「未知命令」（parse 单测承诺的行为
+    // 与实际分发不一致）。只重定向有专用实现臂的系统命令；提示词类命令
+    // （/tests /docs 等）本来就走 default 分支的 build_prompt，无需归一。
+    if let Some((slash_cmd, _)) = SlashCommand::parse(cmd) {
+        let canonical: Option<&str> = match slash_cmd {
+            SlashCommand::Compact => Some("/compact"),
+            SlashCommand::Cost => Some("/cost"),
+            SlashCommand::Progress => Some("/progress"),
+            SlashCommand::Rewind => Some("/rewind"),
+            SlashCommand::Review => Some("/review"),
+            SlashCommand::Test => Some("/test"),
+            SlashCommand::Memory => Some("/memory"),
+            SlashCommand::Tasks => Some("/tasks"),
+            SlashCommand::Init => Some("/init"),
+            _ => None,
+        };
+        if let Some(canon) = canonical {
+            command = canon;
+        }
+    }
 
     // 统一复用核心 SlashCommand 解析，确保 CLI 与 GUI 命令源一致
     if let Some((slash_cmd, slash_args)) = SlashCommand::parse(cmd) {
@@ -852,6 +875,47 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                     }
                     Err(e) => println!("[警告] 无法初始化会话存储: {}", e),
                 }
+            }
+        }
+        "/goal" => {
+            use sinocode_core::goal_evaluator::GoalCondition;
+            let (sub, body) = {
+                let mut it = args.splitn(2, char::is_whitespace);
+                (
+                    it.next().unwrap_or("").to_lowercase(),
+                    it.next().unwrap_or("").trim().to_string(),
+                )
+            };
+            match session.agent_loop.as_mut() {
+                Some(agent_loop) => match sub.as_str() {
+                    "set" => {
+                        if body.is_empty() {
+                            println!(
+                                "用法: /goal set <目标条件描述>（收尾仲裁将对照它判定任务完成）"
+                            );
+                        } else {
+                            agent_loop
+                                .set_goal_condition(GoalCondition::custom(body.clone(), vec![]));
+                            println!("🎯 已注册目标条件：{body}");
+                            println!(
+                                "   任务收尾时 Goal Gate 将对照该条件仲裁，未达成会被要求继续"
+                            );
+                        }
+                    }
+                    "clear" => {
+                        agent_loop.clear_goal_condition();
+                        println!("已清除目标条件");
+                    }
+                    _ => match agent_loop.goal_condition() {
+                        Some(goal) => println!(
+                            "🎯 当前目标条件（{}）: {}",
+                            format!("{:?}", goal.goal_type).to_lowercase(),
+                            goal.description
+                        ),
+                        None => println!("当前未注册目标条件。用 /goal set <描述> 注册"),
+                    },
+                },
+                None => println!("AgentLoop 未激活（简化循环），/goal 需要 AgentLoop 才能注册"),
             }
         }
         "/sessions" => {
@@ -1685,13 +1749,21 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 let saved_override = session.router.user_override();
 
                 // 应用命令配置
+                let mut rebuilt = false;
                 if let Some(model) = &custom_cmd.model {
                     println!("[命令] 使用模型: {}", model);
                     session.current_model = model.clone();
                     session.router.set_user_override(Some(model.clone()));
+                    // 引擎构造时绑定 provider，仅改 override 不生效（/model 切换
+                    // 之所以专门 rebuild 就是这个原因）——切完必须重建
+                    session.rebuild_agent_loop();
+                    rebuilt = true;
                 }
                 if let Some(allowed) = &custom_cmd.allowed_tools {
                     if !allowed.is_empty() {
+                        if session.agent_loop.is_some() {
+                            println!("⚠️  AgentLoop 激活时 allowed_tools 暂不生效（仅简化循环路径生效）: {:?}", allowed);
+                        }
                         println!("[命令] 限制工具: {}", allowed.join(", "));
                         session.tools = session
                             .tools
@@ -1708,6 +1780,10 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 session.current_model = saved_model;
                 session.tools = saved_tools;
                 session.router.set_user_override(saved_override);
+                if rebuilt {
+                    // 恢复覆盖值后重建，绑定回原提供商
+                    session.rebuild_agent_loop();
+                }
 
                 if let Err(e) = result {
                     println!("[错误] 执行自定义命令失败: {}", e);

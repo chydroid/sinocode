@@ -111,16 +111,43 @@ pub(crate) fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> 
                 println!("   ⚠️  {}", warning);
             }
         }
-        Some(ConfigAction::Set { key, value }) => {
-            let mut config = SinoCodeConfig::load();
+        Some(ConfigAction::Set { key, value, scope }) => {
+            // 作用域感知写盘：基线是目标作用域文件自己的内容。此前的
+            // `config.save()` 恒写用户级 + 深合并基线，会同时造成两个问题：
+            // ① 项目级配置存在时改动「写了不生效」；② 合并结果把另一作用域
+            // 的明文 API Key 物化进目标文件（泄漏）
+            let (mut config, path) = crate::provider_cmd::load_and_target(&scope)?;
             // 根据键路径设置配置项
             match key.as_str() {
-                "general.default_provider" => config.general.default_provider = value.clone(),
+                "general.default_provider" => {
+                    // fail-fast：指向不存在提供商的默认值只会让启动降级成简化循环
+                    let v = value.trim();
+                    if !v.is_empty() {
+                        let merged = SinoCodeConfig::load();
+                        if !merged.general.providers.iter().any(|p| p.name == v) {
+                            let names: Vec<&str> = merged
+                                .general
+                                .providers
+                                .iter()
+                                .map(|p| p.name.as_str())
+                                .collect();
+                            anyhow::bail!("提供商 '{}' 不存在。已配置: {}", v, names.join(", "));
+                        }
+                    }
+                    config.general.default_provider = v.to_string();
+                }
                 "general.default_model" => config.general.default_model = value.clone(),
                 "general.context_window" => {
-                    config.general.context_window = value
+                    // 与加载期下限（config.rs 的 MIN_CONTEXT_WINDOW）同口径：
+                    // 旧版先收下 0，下次启动又被静默重置回 200000
+                    const MIN_CONTEXT_WINDOW: usize = 1000;
+                    let n: usize = value
                         .parse()
                         .map_err(|_| anyhow::anyhow!("context_window 必须是正整数"))?;
+                    if n < MIN_CONTEXT_WINDOW {
+                        anyhow::bail!("context_window 不能小于 {MIN_CONTEXT_WINDOW}");
+                    }
+                    config.general.context_window = n;
                 }
                 "agent.max_iterations" => {
                     config.agent.max_iterations = value
@@ -164,19 +191,15 @@ pub(crate) fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> 
                     config.api_keys.insert(provider_name.to_lowercase(), values);
                 }
                 _ => {
-                    println!("⚠️  未知配置项: {}", key);
-                    println!("   支持的配置项:");
-                    println!("   general.default_provider, general.default_model, general.context_window");
-                    println!(
-                        "   agent.max_iterations, agent.plan_mode, agent.auto_approve_low_risk"
+                    // 未知键 fail-fast：旧版只警告并以 0 退出，脚本无法感知拼写错误
+                    anyhow::bail!(
+                        "未知配置项: {}\n支持的配置项:\n  general.default_provider, general.default_model, general.context_window\n  agent.max_iterations, agent.plan_mode, agent.auto_approve_low_risk\n  sandbox.network_enabled, sandbox.strict_mode\n  api_keys.<provider_name>\n（可加 --scope user|project|active 指定写入作用域）",
+                        key
                     );
-                    println!("   sandbox.network_enabled, sandbox.strict_mode");
-                    println!("   api_keys.<provider_name>");
-                    return Ok(());
                 }
             }
 
-            config.save()?;
+            crate::provider_cmd::save_to(&config, &path)?;
             // 安全：对 api_keys 等敏感值进行掩码输出，防止明文泄露到终端/日志
             let display_value = if key.starts_with("api_keys.")
                 || key.contains("secret")
@@ -188,7 +211,7 @@ pub(crate) fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> 
                 value.clone()
             };
             println!("⚙️  设置 {} = {}", key, display_value);
-            println!("   配置已保存");
+            println!("   已保存到: {}", path.display());
         }
         Some(ConfigAction::Init) => match SinoCodeConfig::init() {
             Ok(path) => {
@@ -460,7 +483,11 @@ pub(crate) async fn handle_plugin_rollback(
     println!(
         "✓ {}已回滚到 {} → {}",
         kind_label,
-        entry.commit.as_deref().map(short_sha).unwrap_or("未知提交"),
+        entry
+            .commit
+            .as_deref()
+            .map(short_sha)
+            .unwrap_or_else(|| "未知提交".to_string()),
         entry.path.display()
     );
     Ok(())
@@ -626,8 +653,12 @@ pub(crate) async fn handle_plugin_list(project_root: &std::path::Path) -> anyhow
 }
 
 /// 提交号短形式（git 惯例 7 位）
-fn short_sha(sha: &str) -> &str {
-    &sha[..sha.len().min(7)]
+///
+/// 按**字符**截取：commit 串来自 InstallLock 记录/市场 manifest，理论上是 hex，
+/// 但被第三方内容写坏成多字节 UTF-8 时按字节切片会 panic（byte index not on
+/// char boundary）。
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(7).collect()
 }
 
 /// 打印安装记录的来源行

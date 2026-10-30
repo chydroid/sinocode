@@ -174,13 +174,15 @@ impl ReplSession {
                 println!("暂无检查点");
                 return;
             }
-            println!("检查点列表 (共 {} 个):", checkpoints.len());
+            // 与 /rewind N 的步数语义对齐：#1 = 最新（N 步前）。core 的索引是
+            // 最旧在前，直接正序列出会让「列表第 1 项」和「/rewind 1」指向相反两端。
+            println!("检查点列表 (共 {} 个，最新在前):", checkpoints.len());
             println!(
                 "{:<4} {:<36} {:<20} {:<15} 描述",
                 "#", "ID", "时间", "触发原因"
             );
             println!("{}", "─".repeat(100));
-            for (i, cp) in checkpoints.iter().enumerate() {
+            for (i, cp) in checkpoints.iter().rev().enumerate() {
                 let trigger_str = match &cp.trigger {
                     sinocode_core::checkpoint::CheckpointTrigger::FileCreated => "文件创建",
                     sinocode_core::checkpoint::CheckpointTrigger::FileModified => "文件修改",
@@ -268,6 +270,29 @@ impl ReplSession {
 
         // R17-BUG-007: 并发度上限，可考虑未来从配置读取
         const MAX_CONCURRENT_BATCH_TASKS: usize = 4;
+
+        // worktree 依赖 git：非 git 仓库时任务会在真空目录里执行、结果无处可寻，
+        // 必须在启动前显式失败，而不是静默跑完返回「成功」
+        let git_ok = tokio::process::Command::new("git")
+            .arg("rev-parse")
+            .arg("--is-inside-work-tree")
+            .current_dir(&self.project_dir)
+            .output()
+            .await
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        if !git_ok {
+            return vec![BatchTaskResult {
+                task: "(batch)".to_string(),
+                success: false,
+                output: String::new(),
+                error:
+                    "/batch 依赖 git worktree 隔离执行，但当前项目不是 git 仓库（或 git 不可用）。\
+                        请先 git init/clone 后再使用 /batch。"
+                        .to_string(),
+            }];
+        }
+
         let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_BATCH_TASKS));
 
         let mut handles = Vec::new();
@@ -306,18 +331,46 @@ impl ReplSession {
                     }
                 };
 
-                // 为每个任务创建独立的 worktree
-                let worktree_name = format!("batch-{}", i);
+                // 为每个任务创建真正的 git worktree（HEAD 游离检出）。
+                // 此前只是 create_dir_all 一个空目录——任务引用项目文件必报
+                // 「不存在」，写出的结果又在结束时被 remove_dir_all 连根删除。
+                // 名字带毫秒时间戳：固定 batch-{i} 在两次 /batch 之间会撞残留目录。
+                let run_stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let worktree_name = format!("batch-{run_stamp}-{}", i);
                 let worktree_path =
                     project_dir.join(format!(".sinocode/worktrees/{}", worktree_name));
 
-                // 创建 worktree 目录
-                if let Err(e) = tokio::fs::create_dir_all(&worktree_path).await {
+                // git worktree add（游离 HEAD）：任务得到完整的项目副本与独立工作区
+                let add_out = tokio::process::Command::new("git")
+                    .args(["worktree", "add", "--detach"])
+                    .arg(&worktree_path)
+                    .arg("HEAD")
+                    .current_dir(&project_dir)
+                    .output()
+                    .await;
+                if let Ok(out) = &add_out {
+                    if !out.status.success() {
+                        return BatchTaskResult {
+                            task: task.clone(),
+                            success: false,
+                            output: String::new(),
+                            error: format!(
+                                "创建 worktree 失败: {}",
+                                String::from_utf8_lossy(&out.stderr).trim()
+                            ),
+                        };
+                    }
+                }
+                let worktree_created = add_out.map(|o| o.status.success()).unwrap_or(false);
+                if !worktree_created {
                     return BatchTaskResult {
                         task: task.clone(),
                         success: false,
                         output: String::new(),
-                        error: format!("创建 worktree 失败: {}", e),
+                        error: "创建 worktree 失败：git 命令执行出错".to_string(),
                     };
                 }
 
@@ -339,8 +392,13 @@ impl ReplSession {
                 )
                 .await;
 
-                // 清理 worktree
-                let _ = tokio::fs::remove_dir_all(&worktree_path).await;
+                // 结果保留：worktree 里的改动就是本次任务产物，删掉等于销毁结果。
+                // 打印保留路径与清理方式，由用户检查后自行处理。
+                println!(
+                    "[batch] 任务「{}」的工作树已保留: {}（检查后可 git worktree remove 删除）",
+                    task,
+                    worktree_path.display()
+                );
 
                 result
             });

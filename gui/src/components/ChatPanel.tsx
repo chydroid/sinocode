@@ -2499,7 +2499,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         e.preventDefault();
         const selected = slashSuggestions[slashIndex];
         if (selected) {
-          setInput(`/${selected.name} `);
+          // 只替换第一个空白前的命令 token，保留用户已输入的参数——
+          // 此前整体覆盖成 `/${name} `，输入 `/cost detail` 后按 Enter
+          // 会把参数抹掉
+          const sp = input.indexOf(" ");
+          const rest = sp >= 0 ? input.slice(sp + 1) : "";
+          setInput(rest ? `/${selected.name} ${rest}` : `/${selected.name} `);
           setSlashOpen(false);
         }
         return;
@@ -4036,6 +4041,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                       ? t("slash.category.workflow")
                       : s.category === "mode"
                       ? t("slash.category.mode")
+                      : s.category === "custom"
+                      ? t("slash.category.custom")
                       : t("slash.category.utility")}
                   </span>
                   <span className="text-text-tertiary truncate">{s.desc}</span>

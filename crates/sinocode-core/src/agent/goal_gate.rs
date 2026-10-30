@@ -133,7 +133,13 @@ impl AgentLoop {
 
     /// 启发式判定"可停止"后，是否应让 LLM judge 复核一次。
     fn should_judge_stop(&self, content: &str) -> bool {
-        if !self.config.goal_judge_before_stop || self.goal_evaluator.is_none() {
+        // 用户通过 /goal set 显式注册了目标条件 = 明确要求 gate 把关，
+        // 本身就是仲裁的启用条件（不依赖 goal_judge_before_stop 配置）
+        let user_goal_registered = self.goal_evaluator.as_ref().is_some_and(|e| e.has_goal());
+        if !self.config.goal_judge_before_stop && !user_goal_registered {
+            return false;
+        }
+        if self.goal_evaluator.is_none() {
             return false;
         }
         // 单轮问答是问答模式，不做仲裁

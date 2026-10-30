@@ -6,6 +6,52 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.527] — 2026-10-30
+
+本轮以 Pi 的 TUI/CLI 行为为参照做了一次系统性对齐：TUI 有了自己的本地斜杠命令层（不再把 `/xxx` 当普通文本发给模型），生成中 Esc 只停本轮而不是退出；`/goal set` 从「提示词增强」升级为真正注册到 Goal Gate；CLI/GUI 的 `/export`、`/rewind`、`/cost`、自定义命令不再空转；配置与 provider 写盘改为作用域感知，堵住跨作用域明文密钥物化。
+
+验证：`cargo test --workspace` 全绿（core lib 2295 项、CLI 194 项、tools 638 项等，含新增 TUI、Goal、作用域写盘回归）；`cargo clippy --workspace --all-targets` 无 error；改动文件 `cargo fmt`；GUI `npm test` 420 项通过 / 1 跳过 + `npx tsc --noEmit` 通过。
+
+### 新功能
+
+- **TUI 本地斜杠命令层**（`crates/sinocode-cli/src/tui.rs`）：`/help`、`/clear`、`/cost`、`/quit` 在发送前本地执行，绝不把命令文本当用户消息发给模型；其余斜杠命令明确提示「请用 CLI 模式或 GUI」，同样不污染上下文。`/quit` 走统一的退出收尾（中止推理、恢复终端）。
+- **TUI 生成中按 Esc 停止本轮**：此前 Esc 无条件退出整个 TUI，正在跑的推理被硬中断。现在生成中 Esc 只中止本轮（清理流式缓冲与待审批项，向历史写入「本轮推理已被用户停止」），空闲时 Esc 仍退出；聚焦工具卡片时 Esc 仍只取消聚焦。
+- **`/goal set|clear|status` 真正接入 Goal Gate**（`crates/sinocode-core/src/agent/construct.rs`、`goal_evaluator.rs`、`agent/goal_gate.rs`）：`AgentLoop` 新增 `set_goal_condition` / `clear_goal_condition` / `goal_condition` 三件套；judge prompt 携带目标类型、描述与达成标准；注册目标本身即视为启用收尾仲裁（不再依赖 `goal_judge_before_stop`）。CLI 与 GUI 双端接入，`/model` 切换或自定义命令切模型导致引擎重建时目标条件一并搬运。
+- **CLI 斜杠命令补全改由核心命令表生成**（`crates/sinocode-cli/src/completer.rs`）：主列表运行时取 `list_commands_with_category()`，不再手写常量；补全从此覆盖 `/tests`、`/docs`、`/fix`、`/verify`、`/goal` 等 16+ 条此前只在分发器里存在的命令，并补上 `/trust`、`/resume`、`/ambient`。自定义命令与内置名冲突时加载期告警（此前会被静默遮蔽）。
+- **GUI 自定义命令真正执行**（`gui/src-tauri/src/commands/chat.rs`、`memory.rs`）：从与 CLI 同源的 `.sinocode/commands`、`.claude/commands` 加载命令并 `render_prompt(&args)`，不再把「执行自定义命令 /xxx」的空壳模板发给模型；GUI 补全列表合并自定义命令并新增 `custom` 分类（中英文案齐备）。
+- **GUI `/export` 支持文件名与 `--json`**（`gui/src-tauri/src/persistence.rs`）：`/export 报告.md`、`/export --json data.json` 与 CLI 同语义，扩展名决定格式；文件名只取最后一段防路径穿越。`/cost` 改为本地账本直接回显（`detail` 显示明细），不再多一轮推理让模型转述。
+- **`--yes` / `--no-save` 接线**（`crates/sinocode-cli/src/main.rs`）：两个参数此前是死参数（构造时硬编码 false）。现在 `--no-save` 真正阻止自动落盘，`--yes` 真正跳过审批提示。
+- **provider / config 写入作用域**（`crates/sinocode-cli/src/provider_cmd.rs`、`commands.rs`、`cli_args.rs`）：`config set` 新增 `--scope user|project|active`，`provider remove` 自动定位提供商真正所在的配置文件（项目级优先），`provider magpie off/models` 同样到接入定义所在文件执行，并打印实际路径；`provider add` 对 `--api-key-env` 变量名做合法性预检（只允许字母、数字、下划线）。
+- **`/batch` 使用真实 git worktree**（`crates/sinocode-cli/src/repl/status.rs`）：此前只是 `create_dir_all` 一个空目录，任务引用项目文件必报「不存在」，产物还会在结束时被 `remove_dir_all` 销毁。现在 `git worktree add --detach HEAD`，目录名带毫秒时间戳避免撞残留；任务结束后保留工作树并打印路径，由用户检查后自行 `git worktree remove`。非 git 仓库在启动前显式失败。
+
+### 修复
+
+- **审查/简化路径的悬空 `tool_calls` 毒化会话**（`crates/sinocode-cli/src/repl/review.rs`、`repl/run.rs`）：`/review`、`/simplify` 是一次性推理、没有工具执行方，却附带了 tools 定义，模型一旦返回 `tool_calls`，悬空的 `assistant(tool_calls)` 随会话持久化，`--resume` 加载即被 API 400 拒绝（tool_use 必须跟随 tool_result）。现在两条路径都不附 tools，非流式回退新增 `include_tools` 参数并传 `false`，历史里防御性只写正文。
+- **TUI 展示级历史与会话权威历史分叉**（`crates/sinocode-cli/src/tui.rs`）：新增 `MessagesSynced`，后台循环每轮收尾（含推理失败、达到最大迭代次数）把带完整参数、会话唯一 `call_id` 与配对 `tool_result` 的权威历史整体推回界面；替换后按 `call_id` 重映射工具卡片的 `msg_index`（权威历史多出 tool 行会让下标整体后移，此前会让后续轮次卡片挂错消息或不再渲染）。发送前另有 `sanitize_history_for_api` 兜底：panic/abort 轮遗留的未配对 `tool_calls` 在发给 API 前剥离。非流式回退标记改为每轮独立重置，避免首轮回退后后续轮次重复入列正文。
+- **流式响应块错误只告警不终止**（`tui.rs`）：SSE 断流/网络中断时此前发完 `StreamError` 还继续消费，界面已重置 `is_generating` 而循环仍在跑，用户再发消息会并发第二个推理任务。现在块错误立即终止本轮流式并交由调用方回退非流式；`StreamError` 也不再把半截错误文本塞进正文。
+- **TUI panic 提示被备用屏吞掉**（`tui.rs`）：panic 默认输出在备用屏，随后 `LeaveAlternateScreen` 一起清掉，用户只看到闪退。现在 panic hook 先恢复主屏与原始模式，再走默认 hook，线索留在终端。
+- **TUI `/clear` 在生成中被 `MessagesSynced` 复活**：生成中清空后后台任务收尾会整体换回旧历史，用户以为清空失败。现在生成中明确拒绝，等本轮结束再清。
+- **折叠粘贴占位符可被用户内容误认**（`crates/sinocode-cli/src/tui_edit.rs`）：标记从 `{id}` 改为 `{id}:{nonce}`，nonce 为会话级随机口令；`expand`/`project` 只认本会话签发的标记，用户粘贴的同形私用区序列按普通内容处理，不再被静默替换或折叠。
+- **CLI 交互模式 Ctrl+C 硬杀进程 / future 被 drop**（`crates/sinocode-cli/src/interactive.rs`）：进程启动时预注册常驻 `ctrl_c` 消费者，避免第一次 Ctrl+C 走系统默认行为跳过会话自动保存；推理与斜杠命令都改为 pinned future + `select!`，中断只取消 token，不会把已取出的 `agent_loop` 连同 future 一起丢掉（此前中断一次后所有消息都降级成简化循环，丢审批/压缩/检查点）。输入读取非 Interrupted/Eof 错误改为重试 3 次再退出。
+- **CLI 审批提示阻塞 worker 线程**（`repl/run.rs`）：两处 `stdin().read_line` 移入 `spawn_blocking`，Ctrl+C 不再要等用户补按 Enter 才被处理。
+- **单次 run 注入的 system prompt 到不了引擎**（`repl/run.rs`、`slash/mod.rs`）：`run_single` 开始把注入后的历史同步进 `AgentLoop`，结束再对称撤回；`agent.model` / 自定义命令的 model 切换现在会重建引擎并在结束后恢复原 provider 绑定；`allowed_tools` 在 AgentLoop 激活时无法生效的情况明确告警（仅简化循环路径生效）。
+- **`/model` 切到未知模型名后每轮必失败**（`repl/controls.rs`）：非交互环境直接拒绝切换未知模型；交互环境先提示并确认 `[y/N]`。另修复 `rebuild_agent_loop` 丢失 `/goal` 目标条件。
+- **配置写盘的作用域与敏感信息问题**（`crates/sinocode-core/src/config.rs`、`scripts` 无关）：新增 `load_scope_file`，写盘基线只含目标作用域自己的内容——此前用深合并结果做基线会把用户级明文 API Key、feishu secret 物化进项目级 `config.toml`（可能随 git 泄漏），且项目级配置存在时 `config set` 恒写用户级导致「改了不生效」。原子写临时文件名加入进程 id + 纳秒时间戳，避免并发保存互相截断。`config set` 未知键改为 fail-fast（脚本可感知拼写错误），`context_window` 与加载期同口径拒绝小于 1000，`default_provider` 写入前校验提供商存在。
+- **删除 provider 后降级链留下悬空模型**（`crates/sinocode-core/src/provider_config.rs`）：`remove_provider` 改收 `&mut GeneralConfig`，同时清理 `fallback_models`、`auto_select_models`、`auto_fallback_model` 中只由被删提供商供应的条目并返回清单，CLI 明示被清除的模型；大小写不敏感清理密钥的逻辑保持不变。
+- **插件提交号按字节切片可能 panic**（`commands.rs`）：`short_sha` 改为按字符取前 7 位，第三方 manifest 写坏成多字节 UTF-8 时不再炸。
+- **检查点编号与回滚语义相反**（`crates/sinocode-cli/src/repl/status.rs`、`gui/src-tauri/src/commands/changes.rs`、`chat.rs`）：core 索引最旧在前，CLI `/rewind list` 此前 #1 是最旧、而 `/rewind 1` 回滚最新。现在 CLI/GUI 列表统一最新在前，GUI `/rewind N` 按 `rev().nth(n-1)` 解析、ID 前缀优先匹配最新；`/rewind list` 也真正 `rev().take(10)`。
+- **GUI 系统斜杠命令仍会落到提示词模板**：`/export` 分支缺 `return`，导出成功后继续把「请将当前会话导出为…」发给模型；`/rewind 3` 等参数被静默当成「回滚最近」；`/custom` 只发空壳。均已按真实实现收口并 `return`。
+- **TUI 参数静默忽略**（`crates/sinocode-cli/src/main.rs`）：`--tui` 与 `-p/--headless/--stdin` 同给时告警按 Headless 执行；TUI 模式下 `--resume`、`-m`、`--effort`、`--max-iterations` 不生效的逐项告警，不再让用户以为参数已起作用。
+- **GUI 补全覆盖已输入参数**（`gui/src/components/ChatPanel.tsx`）：选择补全项时只替换命令 token，保留 `/cost detail` 这类已输入参数。
+- **`provider remove` 在错误作用域报「不存在」**：按项目级 → 用户级定位真正定义文件，找到后在该文件删除并打印路径；`magpie off/models` 同样透明定位。
+
+### 改进
+
+- **斜杠命令描述区分端侧行为**（`crates/sinocode-core/src/slash_commands.rs`）：`/memory`、`/init`、`/test`、`/rewind` 等描述写明 CLI 与 GUI 各自实际做什么，不再让菜单文案承诺未实现的行为。
+- **CLI 斜杠命令别名归一**（`crates/sinocode-cli/src/slash/mod.rs`）：`/compress`、`/spend`、`/rollback`、`/code-review`、`/mem`、`/task`、`/todo`、`/initialize` 等 parse 层承诺的别名现在与规范名同义，不再落进「未知命令」。
+- **任务进度提示更宽**（`gui/src/components/Toast.tsx`）：最新步骤文本的截断阈值增加 48px，少截一截。
+- **TUI 回归测试**：新增斜杠命令、Esc 停止、`MessagesSynced` 卡片重映射、流式错误回退、panic 安全网、粘贴 nonce 等覆盖（CLI 单测增至 194 项）。
+
 ## [1.0.526] — 2026-10-30
 
 本轮三件事：模型选中值升级为带提供商前缀的 `provider/model` 格式，不同提供商提供同名模型时不再被按注册顺序静默调包；TUI 在 Windows 终端下的「每个键被处理两遍」修掉；发布脚本的 Gitee 附件上传路径修掉两处自我伤害（第 1 试必然因证书校验作废、请求体写超时被 30 秒判死），并堵住 PAT 落进日志的泄露路径。

@@ -137,6 +137,12 @@ pub struct AppState {
     /// 在 AgentLoop 运行期间创建并保存，用于在关闭软件时保存上下文状态，
     /// 当软件重新打开时读取并恢复上下文状态，确保上下文压缩信息不会丢失。
     pub context_snapshot: Arc<RwLock<Option<sinocode_core::context::ContextSnapshot>>>,
+    /// 用户通过 /goal set 显式注册的目标条件（跨轮持久于窗口生命周期）
+    ///
+    /// 每次构造 AgentLoop 时应用到引擎（set_goal_condition），Goal Gate 收尾
+    /// 仲裁据此判定任务是否达成。此前 /goal 在 GUI 只是提示词增强，
+    /// GoalEvaluator 从未拿到目标——注册链路是断的。
+    pub goal_condition: Arc<RwLock<Option<sinocode_core::goal_evaluator::GoalCondition>>>,
     pub feishu_bridge: Arc<feishu::FeishuBridge>,
 
     /// 当前会话的插件按需 MCP 连接中枢（切换会话时旧 Hub 被 deactivate）
@@ -498,6 +504,7 @@ impl AppState {
 
             preview_server: Arc::new(tokio::sync::Mutex::new(None)),
             context_snapshot: Arc::new(RwLock::new(None)),
+            goal_condition: Arc::new(RwLock::new(None)),
             feishu_bridge: Arc::new(feishu::FeishuBridge::new()),
             on_demand_session: Arc::new(RwLock::new(None)),
             on_demand_table: Arc::new(RwLock::new(HashMap::new())),
