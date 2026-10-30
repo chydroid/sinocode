@@ -6,6 +6,28 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.530] — 2026-10-31
+
+本轮主线是 GUI 闪退取证的直接增强：2026-10-30 两次同址闪退（`0xC000001D`，符号化定位到 `tauri-runtime-wry` 的 `Context::clone` 在 `lock incq; jle ud2` 处自陷，即克隆前 `window_id_map` 的 Arc 强计数已 ≤0）始终缺少「故障那一刻」的现场——此前的 minidump 里存的是 dbghelp 写 dump 时的寄存器，真正的 `Rax`（被破坏的 Arc 头）从未留下。本轮给未处理异常过滤器加装探针：把内核在异常瞬间保存的寄存器写进 crash.log（`NATIVE_CONTEXT`），直接读出 `Rax` 指向的 Arc 头（`NATIVE_PROBE`），并对该异常码改落全内存 dump，便于事后扫描「还有谁持有这个 Arc」。同批连带发布并发会话在途的 TUI 三问题修复（选区复制重做、斜杠命令对齐 CLI、快捷键提示条修正）与构建并发上限配置。
+
+验证：`cargo check -p sinocode-cli --all-targets` 通过（含 TUI 批次）；`cargo test -p sinocode-gui --lib crash_log` 通过（含合成 `0xC000001D` 的寄存器/Arc 头探针与全内存 dump 选择用例）；`cargo tauri build --no-bundle`（前端嵌入）成功；全部改动的 `.rs` 文件 `rustfmt --check` 通过。
+
+### 新增
+
+- **闪退取证：故障现场寄存器 `NATIVE_CONTEXT`**（`gui/src-tauri/src/crash_log.rs`）：改用 `ExceptionPointers.context_record`——这是内核对异常瞬间保存的 CONTEXT，而不是 dbghelp 写 dump 时取得的现场。记录 `Rip`/`Rsp`/`Rbp` 与全部 16 个通用寄存器；2026-10-30 两次崩溃的 dump 此前因 rip=0、rsi=线程号而无法回溯，根因就在这里。
+- **闪退取证：Arc 头探针 `NATIVE_PROBE`**（`gui/src-tauri/src/crash_log.rs`）：`0xC000001D` 来自 Arc 计数溢出保护（`lock incq (%rax); jle ud2`），走到 `ud2` 时 `Rax` 指向 `ArcInner` 头、`[Rax]` 已是自增后的强计数（只有 ≤0 才会进）。探针用 `ReadProcessMemory`（自身进程，地址不可读时返回 `?` 而非伪造成 0）读出 `rax-16` 起的 64 字节窗口，落 `strong`/`weak`/`data` 与堆头，用于区分「多一次 drop 掉成负数」「分配已释放/复用」「头被堆写坏」三种成因。
+- **`0xC000001D` 改落全内存 dump**（`gui/src-tauri/src/crash_log.rs`）：`MINIDUMP_WITH_THREAD_INFO | MINIDUMP_WITH_FULL_MEMORY`，Arc 头只能证明「已经坏了」，要找回是谁多 drop 了一次必须能扫描全堆的持有者。dump 仍只保留最近 3 份，全内存快照会挤掉更早的。
+
+### 修复（TUI，连带并发会话在途改动）
+
+- **选区复制重做**（`crates/sinocode-cli/src/tui.rs`）：内容区拖拽直接等于选中（普通/Shift 同效，不再占用拖拽滚动），滚动条拖拽/滚轮/键盘仍负责滚动；`Ctrl+C` / `Ctrl+Insert` 通过 OSC52 复制选区，跨输入模式优先于编辑态 `Ctrl+C` 的退出提示；选区松开后保留可反复复制，`Esc` 清除；复制反馈走瞬时状态提示，不写入对话历史。
+- **斜杠命令对齐 CLI**（`crates/sinocode-cli/src/tui.rs`）：`handle_tui_slash` 改为路由到核心 `SlashCommand::parse` + `build_prompt`——agent 类命令（`/review`、`/test`、`/fix`、`/compact`、`/init` 等）转成 prompt 交给模型执行；新增本地命令 `/plan`、`/status`、`/model`、`/models`；`/save`、`/export`、`/rewind`、`/undo`、`/redo` 明确提示需 CLI；未知命令给出拼写建议；`/help` 列全量命令。发送路径抽出 `submit_message` 复用，斜杠生成的 prompt 不进输入历史。
+- **快捷键提示条修正**（`crates/sinocode-cli/src/tui/render.rs`）：编辑态 `Tab` 现在先补全，提示改为「Tab:补全/面板」，并补上 `Ctrl+G:外部编辑`、`PgUp/Dn:翻页`、`Home/End:首尾`、`↑↓:移行/历史`；三段提示逐条对齐默认键位并精简。
+
+### 优化
+
+- **cargo 并发上限**（`.cargo/config.toml`）：`[build] jobs = 4`——本机 32 核默认会同时起 32 个 rustc/clippy-driver，全 workspace `--all-targets` 时内存被打爆（分配失败 + `STATUS_STACK_BUFFER_OVERRUN`），半写的 rmeta 又级联出 E0786/E0463 假错；需要更高并发时用 `$env:CARGO_BUILD_JOBS` 覆盖（环境变量优先）。
+
 ## [1.0.529] — 2026-10-30
 
 本轮是 TUI 的一次结构性升级：对照 Pi 的 `packages/tui` 补齐视口/滚动、输入体验、流式渲染与渲染内核四大块——跟随底部滚动模型、鼠标滚轮与拖拽、应用级选区复制、输入历史与模糊补全、外部编辑器、steer 中途注入、工具卡片部分结果流式展示、ANSI 安全渲染、transcript 搜索、主题抽象与组件化。同时修掉 GUI 侧把带 `provider/` 前缀的模型名直发 API 的问题。

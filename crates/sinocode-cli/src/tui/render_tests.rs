@@ -721,22 +721,22 @@ fn focus_scrolls_exactly_to_the_card_physical_row() {
 // ═══ 提示条联动（§9.17 边界①收口）═══
 
 #[test]
-fn shortcut_bar_keeps_legacy_text_under_default_keymap() {
+fn shortcut_bar_default_text_under_default_keymap() {
     let mut a = app();
     // App 启动即 Editing（§9.14 的老坑）：三态逐个显式设置
     a.input_mode = InputMode::Normal;
 
-    // 普通态：逐字节等于历史硬编码文案（钉死——默认键位零视觉变化）
+    // 普通态：准确反映默认键位（含滚动族 / 卡片 / 面板 / 编辑 / 退出）
     assert_eq!(
         render::shortcut_bar_text(&a),
-        " ↑↓:滚动  o/O:工具卡片  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  i:编辑  q:退出"
+        " ↑↓:滚动  PgUp/Dn:翻页  Home/End:首尾  o/O:卡片  Tab:面板  Ctrl+L:清屏  i:编辑  q:退出"
     );
 
-    // 编辑态
+    // 编辑态：Tab 现在先补全、Ctrl+G 外部编辑、↑↓ 也翻历史
     a.input_mode = InputMode::Editing;
     assert_eq!(
         render::shortcut_bar_text(&a),
-        " Enter/Ctrl+S:发送  Ctrl+←→:按词  ↑↓:移行  Ctrl+W/K/U/Y/Z:编辑  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏"
+        " Enter:发送  Ctrl+G:外部编辑  Tab:补全/面板  ↑↓:移行/历史  Ctrl+W/K/U/Y/Z:编辑  Esc:退"
     );
 
     // 聚焦态

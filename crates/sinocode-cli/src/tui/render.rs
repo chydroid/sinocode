@@ -600,9 +600,9 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) {
 const BAR_FOCUSED_DEFAULT: &str =
     " ❯卡片  Enter/Space:展开/收起  o/O:切卡片  Esc:取消聚焦  ↑↓:滚动";
 const BAR_NORMAL_DEFAULT: &str =
-    " ↑↓:滚动  o/O:工具卡片  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  i:编辑  q:退出";
+    " ↑↓:滚动  PgUp/Dn:翻页  Home/End:首尾  o/O:卡片  Tab:面板  Ctrl+L:清屏  i:编辑  q:退出";
 const BAR_EDITING_DEFAULT: &str =
-    " Enter/Ctrl+S:发送  Ctrl+←→:按词  ↑↓:移行  Ctrl+W/K/U/Y/Z:编辑  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏";
+    " Enter:发送  Ctrl+G:外部编辑  Tab:补全/面板  ↑↓:移行/历史  Ctrl+W/K/U/Y/Z:编辑  Esc:退";
 
 /// 绑定的展示名（提示条口径）：方向键用箭头字形，命名键首写大写；
 /// 带修饰键的字符按「Ctrl+S」惯例大写——裸字符保持原样（o 与 O 是

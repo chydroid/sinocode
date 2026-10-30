@@ -993,8 +993,9 @@ fn find_via_slash_command_sets_search_state() {
     app.messages.push(ChatMessage::user("关键词在此"));
     app.sync_chat_cache(render::chat_area_width(40, app.side_panel));
     app.chat_viewport = 2;
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
 
-    assert!(app.handle_tui_slash("/find 关键词"));
+    assert!(app.handle_tui_slash("/find 关键词", &tx));
     assert_eq!(app.search_query.as_deref(), Some("关键词"));
     assert!(!app.search_matches.is_empty(), "应命中含关键词的行");
 }
@@ -1051,21 +1052,29 @@ fn mouse_wheel_scrolls_and_returning_to_bottom_resumes_follow() {
 }
 
 #[test]
-fn mouse_drag_scrolls_by_row_delta() {
+fn mouse_drag_selects_text_in_content_area() {
     let mut app = test_app();
     seed_scroll(&mut app, 30, 10);
+    app.chat_inner = Some(Rect {
+        x: 0,
+        y: 1,
+        width: 40,
+        height: 10,
+    });
 
-    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 10));
-    app.handle_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), 13));
-    assert_eq!(app.scroll_offset, 17, "往下拖动内容 → 查看更早的输出");
-    assert!(!app.follow_bottom);
+    // 内容区拖拽 = 选中（普通/Shift 同效）
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 3));
+    assert!(app.selection.is_some(), "按下开始选区");
+    assert!(app.selecting);
+    app.handle_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), 6));
+    let sel = app.selection.expect("拖选中应有选区");
+    assert_eq!(sel.anchor.row, 22, "锚点 = top20 + (行3-1)");
+    assert_eq!(sel.focus.row, 25, "焦点 = top20 + (行6-1)");
 
-    app.handle_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), 10));
-    assert_eq!(app.scroll_offset, 20, "往上拖动内容 → 回到最新输出");
-    assert!(app.follow_bottom);
-
-    app.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), 10));
-    assert!(app.drag_row.is_none(), "松开左键后结束拖拽");
+    // 松开保留选区（供 Ctrl+C / Ctrl+Insert 复制），不再自动复制
+    app.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), 6));
+    assert!(app.selection.is_some(), "松开后保留选区");
+    assert!(!app.selecting);
 }
 
 #[test]
@@ -1105,7 +1114,7 @@ fn scrollbar_drag_jumps_to_proportional_position() {
 
 #[test]
 fn mouse_event_sequence_end_to_end() {
-    // 端到端：滚轮上滚 → 内容拖拽 → 滚动条拖到底，全程状态连贯
+    // 端到端：滚轮上滚 → 内容拖拽选中 → 滚动条拖到底，全程状态连贯
     let mut app = test_app();
     seed_scroll(&mut app, 40, 10); // max_scroll = 30
     app.chat_inner = Some(Rect {
@@ -1121,11 +1130,11 @@ fn mouse_event_sequence_end_to_end() {
     assert!(!app.follow_bottom);
     assert!(app.scroll_offset < 30);
 
-    // 2) 内容拖拽往下 → 查看更早输出（offset 减小）
-    let before = app.scroll_offset;
+    // 2) 内容拖拽 → 选中（普通/Shift 同效）
     app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 4));
     app.handle_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), 7));
-    assert!(app.scroll_offset < before, "下拖内容 → 更早");
+    assert!(app.selection.is_some(), "内容拖拽 → 选中");
+    assert!(app.selecting);
 
     // 3) 滚动条拖到底 → offset=max，恢复跟随
     app.handle_mouse_event(mouse_at(MouseEventKind::Down(MouseButton::Left), 39, 10));
@@ -1134,8 +1143,9 @@ fn mouse_event_sequence_end_to_end() {
 }
 
 #[test]
-fn shift_drag_selects_text_and_copies_on_release() {
+fn ctrl_c_and_ctrl_insert_copy_selection_and_keep_it() {
     let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
     app.input_mode = InputMode::Normal;
     app.messages.push(ChatMessage::user("hello world"));
     app.sync_chat_cache(render::chat_area_width(40, app.side_panel));
@@ -1148,18 +1158,35 @@ fn shift_drag_selects_text_and_copies_on_release() {
     });
     app.follow_to_bottom();
 
-    // "hello world" 在 doc 行 1（badge 行 0、内容行 1、空行 2）；
-    // Shift+拖选列 0..=4 → "hello"，松开复制
-    app.handle_mouse_event(mouse_shift(MouseEventKind::Down(MouseButton::Left), 0, 2));
-    app.handle_mouse_event(mouse_shift(MouseEventKind::Drag(MouseButton::Left), 4, 2));
+    // 拖选 "hello world" 列 0..=4 → "hello"；松开保留选区（不自动复制）
+    app.handle_mouse_event(mouse_at(MouseEventKind::Down(MouseButton::Left), 0, 2));
+    app.handle_mouse_event(mouse_at(MouseEventKind::Drag(MouseButton::Left), 4, 2));
     let sel = app.selection.expect("拖选中应有选区");
-    let text = super::selection::extract(&app.chat_cache.doc.rows, &sel);
-    assert_eq!(text, "hello", "选区文本应是 hello");
+    assert_eq!(
+        super::selection::extract(&app.chat_cache.doc.rows, &sel),
+        "hello"
+    );
+    app.handle_mouse_event(mouse_at(MouseEventKind::Up(MouseButton::Left), 4, 2));
+    assert!(app.selection.is_some(), "松开后保留选区");
+    assert!(app.status_flash.is_none(), "松开不自动复制");
 
-    app.handle_mouse_event(mouse_shift(MouseEventKind::Up(MouseButton::Left), 4, 2));
-    assert!(app.selection.is_none(), "复制后清空选区");
+    // Ctrl+C 复制（跨模式优先），选区保留
+    app.handle_key_event(ctrl(KeyCode::Char('c')), &tx);
+    assert!(app.selection.is_some(), "复制后仍保留选区");
     let flash = app.status_flash.clone().unwrap_or_default();
-    assert!(flash.contains("已复制"), "复制后应有瞬时提示: {flash}");
+    assert!(flash.contains("已复制"), "Ctrl+C 复制应有提示: {flash}");
+
+    // Ctrl+Insert 同效
+    app.status_flash = None;
+    app.handle_key_event(ctrl(KeyCode::Insert), &tx);
+    assert!(
+        app.status_flash
+            .clone()
+            .unwrap_or_default()
+            .contains("已复制"),
+        "Ctrl+Insert 也应复制"
+    );
+
     // 反馈不得进对话历史（否则污染发给模型的上下文）
     assert!(
         !app.messages
@@ -1202,8 +1229,10 @@ fn selection_freezes_follow_during_streaming() {
 }
 
 #[test]
-fn plain_click_clears_selection() {
+fn esc_clears_selection() {
     let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.input_mode = InputMode::Normal;
     app.messages.push(ChatMessage::user("hello world"));
     app.sync_chat_cache(render::chat_area_width(40, app.side_panel));
     app.chat_viewport = 3;
@@ -1215,11 +1244,14 @@ fn plain_click_clears_selection() {
     });
     app.follow_to_bottom();
 
-    app.handle_mouse_event(mouse_shift(MouseEventKind::Down(MouseButton::Left), 0, 2));
+    app.handle_mouse_event(mouse_at(MouseEventKind::Down(MouseButton::Left), 0, 2));
     assert!(app.selection.is_some());
-    // 普通按下（无 Shift）→ 清掉旧选区
-    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 4));
-    assert!(app.selection.is_none(), "普通按下清掉选区");
+    // Esc（普通态）→ 清掉选区（而非退出）
+    assert!(
+        app.handle_key_event(key(KeyCode::Esc), &tx),
+        "有选区时 Esc 不退出"
+    );
+    assert!(app.selection.is_none(), "Esc 清掉选区");
 }
 
 #[test]
@@ -1287,7 +1319,8 @@ fn history_replaces_input_but_the_draft_survives() {
 #[test]
 fn slash_hotkeys_lists_effective_bindings() {
     let mut app = test_app();
-    assert!(app.handle_tui_slash("/hotkeys"));
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    assert!(app.handle_tui_slash("/hotkeys", &tx));
     let text = app
         .messages
         .last()
@@ -2395,23 +2428,25 @@ fn expand_does_not_reinterpret_user_pasted_sentinel_sequence() {
 
 #[test]
 fn tui_slash_commands_handled_locally_without_llm() {
-    // 此前 TUI 输入 "/xxx" 会作为普通文本发给模型——模型既不能执行本地操作，
-    // 又把命令文本污染进上下文。斜杠命令必须被本地拦截处理
+    // 本地命令（/help /clear /cost）由 TUI 直接处理、不发给模型；
+    // 会话类（/rewind）明确告知不支持；/quit 返回 false 供主循环退出。
     let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
 
     // /help：提示入对话，不退出
-    assert!(app.handle_tui_slash("/help"));
+    assert!(app.handle_tui_slash("/help", &tx));
     let last = app.messages.last().unwrap().content.as_text().to_string();
-    assert!(last.starts_with("[系统] TUI 可用命令"), "实有: {last}");
+    assert!(last.contains("TUI 命令"), "实有: {last}");
+    assert!(last.contains("/review"), "任务命令应列出: {last}");
 
     // /clear：历史清空 + 提示（旧的 user 消息不进模型上下文）
     app.messages.push(ChatMessage::user("旧消息"));
-    assert!(app.handle_tui_slash("/clear"));
+    assert!(app.handle_tui_slash("/clear", &tx));
     assert_eq!(app.messages.len(), 1, "只剩清除提示");
     assert!(!app.messages.iter().any(|m| m.content.as_text() == "旧消息"));
 
     // /cost：账本摘要入对话（本地数据，不需要 LLM）
-    assert!(app.handle_tui_slash("/cost"));
+    assert!(app.handle_tui_slash("/cost", &tx));
     assert!(app
         .messages
         .last()
@@ -2420,15 +2455,43 @@ fn tui_slash_commands_handled_locally_without_llm() {
         .as_text()
         .contains("消费账本"));
 
-    // 未知命令：明确告知可用清单，绝不当普通文本发给模型
-    assert!(app.handle_tui_slash("/rewind"));
+    // 会话类命令：明确告知不支持（含命令名）
+    assert!(app.handle_tui_slash("/rewind", &tx));
     let unknown = app.messages.last().unwrap().content.as_text().to_string();
     assert!(unknown.contains("TUI 暂不支持"), "实有: {unknown}");
     assert!(unknown.contains("/rewind"));
 
     // /quit：返回 false（主循环据此退出）
-    assert!(!app.handle_tui_slash("/quit"));
-    assert!(!app.handle_tui_slash("/exit"));
+    assert!(!app.handle_tui_slash("/quit", &tx));
+    assert!(!app.handle_tui_slash("/exit", &tx));
+}
+
+#[tokio::test]
+async fn slash_task_command_sends_prompt_to_model() {
+    // agent 任务命令（/explain 等）应转成 prompt 发给模型，而非「暂不支持」
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.handle_tui_slash("/explain foo.rs", &tx);
+    // submit_message 走非生成路径：push 一条 user 消息（即构造的 prompt）
+    assert_eq!(app.messages.len(), 1, "应发一条 prompt 给模型");
+    assert_eq!(app.messages[0].role, "user");
+    let msg = app.messages[0].content.as_text().to_string();
+    assert!(
+        !msg.contains("暂不支持"),
+        "任务命令不该是「暂不支持」: {msg}"
+    );
+    assert!(
+        msg.contains("explain") || msg.contains("解释") || msg.contains("foo.rs"),
+        "应是解释指令: {msg}"
+    );
+}
+
+#[test]
+fn model_command_switches_model_name() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.handle_tui_slash("/model gpt-x", &tx);
+    assert_eq!(app.model_name, "gpt-x", "/model 应切换模型名");
 }
 
 #[test]

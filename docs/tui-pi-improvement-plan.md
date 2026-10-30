@@ -90,6 +90,14 @@
 
 ---
 
+## 维护批次：TUI 三问题修复（2026-10-30）
+
+1. **复制选区**：内容区拖拽 = **选中**（普通/Shift 同效，自然「鼠标选中」），滚动条拖拽/滚轮/键盘 = 滚动；**Ctrl+C / Ctrl+Insert** 复制选区（OSC52，跨模式优先，有选区时优先于编辑态 Ctrl+C 的退出提示）；选区松开后**保留**（可反复复制），Esc 清除。复制反馈走瞬时 `status_flash`（不入对话历史）。
+2. **斜杠命令对齐 CLI**：`handle_tui_slash` 路由到核心 `SlashCommand::parse` + `build_prompt`——**agent 任务命令**（/review /test /tests /docs /fix /explain /refactor /optimize /commit /security /compact /init /diagnostics /verify /progress /memory /tasks /goal /max /distill /compose /mode 等）转 prompt 交给模型执行；新增本地命令 **/plan /status /model /models**；会话/检查点类（/save /export /rewind /undo /redo）明确告知需 CLI；未知命令提示拼写。`/help` 列全量命令。`submit_message` 抽出复用（斜杠生成的 prompt 不入输入历史）。
+3. **快捷键提示修复 + 优化**：编辑态「Tab:面板」不准（Tab 现先补全）→「Tab:补全/面板」；补 **Ctrl+G:外部编辑**、**PgUp/Dn:翻页**、**Home/End:首尾**、**↑↓:移行/历史**；三段提示精简且逐条对齐默认键位。
+
+---
+
 ## 三、P1 实施记录（2026-10-30）
 
 **根因**（修复前）：

@@ -20,6 +20,11 @@
 
 [build]
 target = "x86_64-pc-windows-gnu"
+# 并发上限：本机 32 核默认会起 32 个 rustc/clippy-driver，全 workspace
+# --all-targets 时内存被打爆（memory allocation failed + STATUS_STACK_BUFFER_OVERRUN），
+# 半写的 rmeta 进而级联出 E0786/E0463 假错。4 并发实测 clippy 全量 1m30s 可过。
+# 需要更高并发时显式覆盖：$env:CARGO_BUILD_JOBS=8（环境变量优先于本配置）。
+jobs = 4
 
 # WinLibs UCRT MinGW：指向裸 gcc/g++/ar，依赖系统 PATH 中已安装
 # （winget install BrentchSanders.WinLibs.POSIX.UCRT）；

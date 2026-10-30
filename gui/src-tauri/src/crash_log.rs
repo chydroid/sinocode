@@ -10,8 +10,8 @@
 // 结果：历史上多次闪退（含 2026-10-18 09:58 那次）事后拿不到任何证据。
 //
 // 本模块提供一条与 tracing 完全解耦的同步落盘通道，记录：
-//   START / HEARTBEAT / PANIC / NATIVE_CRASH / EXIT_REQUESTED / EXIT /
-//   WINDOW_* / PREVIOUS_CRASH / UPDATE / WATCHDOG_*。
+//   START / HEARTBEAT / PANIC / NATIVE_CRASH / NATIVE_CONTEXT / NATIVE_PROBE /
+//   EXIT_REQUESTED / EXIT / WINDOW_* / PREVIOUS_CRASH / UPDATE / WATCHDOG_*。
 // 「有没有 EXIT 行」正是区分「程序自己退出」与「进程被打死」的判据。
 //
 // NATIVE_CRASH 由 SetUnhandledExceptionFilter 写入（Windows）：panic hook 收不到
@@ -291,8 +291,10 @@ fn find_exit_watchdog() -> Option<PathBuf> {
 // windows crate 版本间 API 位置差异。dbghelp.dll 由静态导入表在进程启动时
 // 加载，过滤器中调用 MiniDumpWriteDump 不会触发运行时加载（避免 loader lock 死锁）。
 //
-// 过滤器只做两件事：同步写 NATIVE_CRASH / NATIVE_FAILFAST 行 + 落 minidump，
-// 然后返回 EXCEPTION_CONTINUE_SEARCH 交还系统默认处理（进程仍按原语义终止）。
+// 过滤器只做一件事：同步写 NATIVE_* 行 + 落 minidump，然后返回
+// EXCEPTION_CONTINUE_SEARCH 交还系统默认处理（进程仍按原语义终止）。
+// 未处理异常过滤器额外先记录故障现场的寄存器（NATIVE_CONTEXT）；0xC000001D
+// 还会把 Rax 指向的 Arc 头读出来（NATIVE_PROBE）并改落全内存 dump。
 #[cfg(target_os = "windows")]
 mod native_crash {
     use super::log_dir;
@@ -314,6 +316,31 @@ mod native_crash {
     /// 绕过 SetUnhandledExceptionFilter 的 fail-fast 异常码。
     /// STATUS_HEAP_CORRUPTION / STATUS_STACK_BUFFER_OVERRUN / STATUS_FAIL_FAST_EXCEPTION
     const FAILFAST_CODES: [u32; 3] = [0xC000_0374, 0xC000_0409, 0xC000_0602];
+
+    /// STATUS_ILLEGAL_INSTRUCTION：Arc 计数溢出保护（`lock incq (%rax); jle ud2`）
+    /// 和 `debug_assert` 都用这条码。2026-10-30 两次闪退都是它。
+    const STATUS_ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
+
+    /// x64 CONTEXT 中通用寄存器的偏移（winnt.h：ContextFlags@0x30 之后按序排列，
+    /// Rax@0x88 … R15@0x100，Rip@0x108）。已按 2026-10-30 的 dump 实测校正。
+    const CTX_CONTEXT_FLAGS: usize = 0x30;
+    const CTX_RAX: usize = 0x88;
+    const CTX_RCX: usize = 0x90;
+    const CTX_RDX: usize = 0x98;
+    const CTX_RBX: usize = 0xa0;
+    const CTX_RSP: usize = 0xa8;
+    const CTX_RBP: usize = 0xb0;
+    const CTX_RSI: usize = 0xb8;
+    const CTX_RDI: usize = 0xc0;
+    const CTX_R8: usize = 0xc8;
+    const CTX_R9: usize = 0xd0;
+    const CTX_R10: usize = 0xd8;
+    const CTX_R11: usize = 0xe0;
+    const CTX_R12: usize = 0xe8;
+    const CTX_R13: usize = 0xf0;
+    const CTX_R14: usize = 0xf8;
+    const CTX_R15: usize = 0x100;
+    const CTX_RIP: usize = 0x108;
 
     /// 异常记录的前 32 字节布局（winnt.h 的 EXCEPTION_RECORD 前缀）。
     /// 只读取过滤判断需要的字段，ExceptionInformation 固定 15 项。
@@ -355,6 +382,13 @@ mod native_crash {
         ) -> *mut c_void;
         fn GetCurrentThreadId() -> u32;
         fn GetCurrentProcess() -> *mut c_void;
+        fn ReadProcessMemory(
+            process: *mut c_void,
+            base_address: *const c_void,
+            buffer: *mut c_void,
+            size: usize,
+            bytes_read: *mut usize,
+        ) -> i32;
     }
 
     #[allow(non_snake_case)]
@@ -426,7 +460,15 @@ mod native_crash {
             }
         }
 
-        let dump = write_minidump(info, "crash", MINIDUMP_WITH_THREAD_INFO);
+        // 故障现场的寄存器必须先落盘：dump 里的 context 是 dbghelp 写 dump 时
+        // （本过滤器内部）取得的，2026-10-30 两次崩溃的 dump 都没留下真正的 Rax/Rdx。
+        log_fault_context(info);
+
+        // 0xC000001D 来自 Arc 计数溢出保护：Rax 指向被破坏的 ArcInner 头。
+        if code == STATUS_ILLEGAL_INSTRUCTION {
+            probe_arc_header(info);
+        }
+        let dump = write_minidump(info, "crash", dump_type_for(code));
         super::write_line(
             "NATIVE_CRASH",
             format_args!(
@@ -443,6 +485,149 @@ mod native_crash {
         );
 
         EXCEPTION_CONTINUE_SEARCH
+    }
+
+    /// 0xC000001D 一律落全内存快照：Arc 头只能证明「已经坏了」，要找回是谁多 drop
+    /// 了一次，必须能扫描整个堆里的持有者。
+    pub(super) fn dump_type_for(code: u32) -> u32 {
+        if code == STATUS_ILLEGAL_INSTRUCTION {
+            MINIDUMP_WITH_THREAD_INFO | MINIDUMP_WITH_FULL_MEMORY
+        } else {
+            MINIDUMP_WITH_THREAD_INFO
+        }
+    }
+
+    /// 用 ReadProcessMemory 读自身进程内存：地址不可读时返回 false 而不是触发访问违例。
+    /// 崩溃现场的裸解引用会把取证通道本身打死，探针的所有读取都必须走这里。
+    unsafe fn read_self(addr: usize, out: &mut [u8]) -> bool {
+        if addr == 0 || out.is_empty() {
+            return false;
+        }
+        let mut read = 0usize;
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            addr as *const c_void,
+            out.as_mut_ptr() as *mut c_void,
+            out.len(),
+            &mut read,
+        ) != 0
+            && read == out.len()
+    }
+
+    unsafe fn read_qword(addr: usize) -> Option<u64> {
+        let mut raw = [0u8; 8];
+        if read_self(addr, &mut raw) {
+            Some(u64::from_le_bytes(raw))
+        } else {
+            None
+        }
+    }
+
+    fn ctx_qword(ctx: &[u8], offset: usize) -> u64 {
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&ctx[offset..offset + 8]);
+        u64::from_le_bytes(raw)
+    }
+
+    /// 读失败显示 "?"：探针不能把「读不到」和「值是 0」混为一谈。
+    struct HexOrUnknown(Option<u64>);
+
+    impl std::fmt::Display for HexOrUnknown {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self.0 {
+                Some(v) => write!(f, "0x{:X}", v),
+                None => f.write_str("?"),
+            }
+        }
+    }
+
+    /// 把内核在故障现场保存的 CONTEXT 复制出来。除 null 外不信任任何字段。
+    unsafe fn fault_context(info: *mut ExceptionPointers) -> Option<[u8; CTX_RIP + 8]> {
+        let ctx_addr = if info.is_null() {
+            0
+        } else {
+            (*info).context_record as usize
+        };
+        let mut ctx = [0u8; CTX_RIP + 8];
+        if read_self(ctx_addr, &mut ctx) {
+            Some(ctx)
+        } else {
+            None
+        }
+    }
+
+    /// NATIVE_CONTEXT：故障瞬间的通用寄存器。
+    ///
+    /// 不能拿 minidump 里的 context 代替：那是 dbghelp 在写 dump 时（本过滤器内部）
+    /// 取得的现场——2026-10-30 两次 0xC000001D 的 dump 里 rip=0、rsi=线程号，
+    /// 真正的 Rax（被破坏的 Arc 头地址）根本没留下。
+    unsafe fn log_fault_context(info: *mut ExceptionPointers) {
+        let Some(ctx) = fault_context(info) else {
+            super::write_line("NATIVE_CONTEXT", format_args!("unreadable"));
+            return;
+        };
+        super::write_line(
+            "NATIVE_CONTEXT",
+            format_args!(
+                "flags=0x{:08X} rip=0x{:016X} rsp=0x{:016X} rbp=0x{:016X} rax=0x{:016X} rbx=0x{:016X} rcx=0x{:016X} rdx=0x{:016X} rsi=0x{:016X} rdi=0x{:016X} r8=0x{:016X} r9=0x{:016X} r10=0x{:016X} r11=0x{:016X} r12=0x{:016X} r13=0x{:016X} r14=0x{:016X} r15=0x{:016X}",
+                ctx_qword(&ctx, CTX_CONTEXT_FLAGS) as u32,
+                ctx_qword(&ctx, CTX_RIP),
+                ctx_qword(&ctx, CTX_RSP),
+                ctx_qword(&ctx, CTX_RBP),
+                ctx_qword(&ctx, CTX_RAX),
+                ctx_qword(&ctx, CTX_RBX),
+                ctx_qword(&ctx, CTX_RCX),
+                ctx_qword(&ctx, CTX_RDX),
+                ctx_qword(&ctx, CTX_RSI),
+                ctx_qword(&ctx, CTX_RDI),
+                ctx_qword(&ctx, CTX_R8),
+                ctx_qword(&ctx, CTX_R9),
+                ctx_qword(&ctx, CTX_R10),
+                ctx_qword(&ctx, CTX_R11),
+                ctx_qword(&ctx, CTX_R12),
+                ctx_qword(&ctx, CTX_R13),
+                ctx_qword(&ctx, CTX_R14),
+                ctx_qword(&ctx, CTX_R15),
+            ),
+        );
+    }
+
+    /// NATIVE_PROBE：0xC000001D 来自 Arc 的计数溢出保护（`lock incq (%rax); jle ud2`）。
+    /// 走到 ud2 时 Rax 指向 ArcInner 头，[Rax] 已是自增后的强计数——只有它 <= 0
+    /// 才会进这里。把头部前后各 16 字节一起读出来，用来区分三种成因：
+    /// 「多一次 drop 掉成 -1」「分配已释放/复用」「头被堆写坏」。
+    unsafe fn probe_arc_header(info: *mut ExceptionPointers) {
+        let Some(ctx) = fault_context(info) else {
+            super::write_line("NATIVE_PROBE", format_args!("unreadable ctx"));
+            return;
+        };
+        let rax = ctx_qword(&ctx, CTX_RAX) as usize;
+        if rax == 0 {
+            super::write_line("NATIVE_PROBE", format_args!("rax=0"));
+            return;
+        }
+        // ArcInner { strong, weak, data }；strong 在 rax、weak 在 rax+8，
+        // rax-16 起是 Windows 堆块头/前一个块的尾部，可用于判断是否已释放。
+        let base = rax.wrapping_sub(16);
+        let mut words = [None; 8];
+        for (i, word) in words.iter_mut().enumerate() {
+            *word = read_qword(base.wrapping_add(i * 8));
+        }
+        super::write_line(
+            "NATIVE_PROBE",
+            format_args!(
+                "arc=0x{:X} pre=[{} {}] strong={} weak={} data=[{} {} {} {}]",
+                rax,
+                HexOrUnknown(words[0]),
+                HexOrUnknown(words[1]),
+                HexOrUnknown(words[2]),
+                HexOrUnknown(words[3]),
+                HexOrUnknown(words[4]),
+                HexOrUnknown(words[5]),
+                HexOrUnknown(words[6]),
+                HexOrUnknown(words[7]),
+            ),
+        );
     }
 
     /// 向量化异常过滤：捕获未处理异常过滤器看不到的 fail-fast。
@@ -563,6 +748,33 @@ mod native_crash {
         };
         unsafe {
             vectored_filter(&mut info);
+        }
+    }
+
+    /// 单测入口：用伪造的 CONTEXT 走一遍故障现场探针（不触发真实崩溃、不写 dump）。
+    /// rax 应指向一块 `[strong, weak, data…]` 布局的内存。
+    #[cfg(test)]
+    pub(super) fn simulate_illegal_instruction(rax: usize) {
+        let mut ctx = [0u8; CTX_RIP + 8];
+        ctx[CTX_CONTEXT_FLAGS..CTX_CONTEXT_FLAGS + 8]
+            .copy_from_slice(&0x0010_005fu64.to_le_bytes());
+        ctx[CTX_RAX..CTX_RAX + 8].copy_from_slice(&(rax as u64).to_le_bytes());
+        ctx[CTX_RIP..CTX_RIP + 8].copy_from_slice(&0xdead_beefu64.to_le_bytes());
+        let mut record = ExceptionRecord {
+            exception_code: STATUS_ILLEGAL_INSTRUCTION,
+            exception_flags: 1,
+            exception_record: std::ptr::null_mut(),
+            exception_address: 0x1000usize as *mut c_void,
+            number_parameters: 0,
+            exception_information: [0usize; 15],
+        };
+        let mut info = ExceptionPointers {
+            exception_record: &mut record,
+            context_record: ctx.as_mut_ptr() as *mut c_void,
+        };
+        unsafe {
+            log_fault_context(&mut info);
+            probe_arc_header(&mut info);
         }
     }
 
@@ -721,6 +933,36 @@ mod tests {
             assert!(
                 dumps[0].metadata().expect("dump 应可读").len() > 0,
                 "dump 不应为空"
+            );
+
+            // 0xC000001D 必须落全内存 dump（否则事后无法扫描 Arc 的持有者）
+            assert_eq!(native_crash::dump_type_for(0xC000_001D), 0x1002);
+            assert_eq!(native_crash::dump_type_for(0xC000_0374), 0x1000);
+
+            // 合成 0xC000001D：故障现场探针必须原样读出 CONTEXT 与 Arc 头
+            let mut arc = Box::new([0u64; 4]);
+            arc[0] = 0; // 自增后的强计数：<=0 才会走到 ud2
+            arc[1] = 2; // 弱计数
+            arc[2] = 0x1234;
+            arc[3] = 0x5678;
+            let arc_ptr = arc.as_ptr() as usize;
+            native_crash::simulate_illegal_instruction(arc_ptr);
+            let content = std::fs::read_to_string(path()).expect("crash.log 应存在");
+            assert!(
+                content.contains("NATIVE_CONTEXT flags=0x0010005F"),
+                "实际内容: {content}"
+            );
+            assert!(
+                content.contains("rip=0x00000000DEADBEEF"),
+                "探针必须记录故障瞬间的 RIP，实际内容: {content}"
+            );
+            assert!(
+                content.contains(&format!("NATIVE_PROBE arc=0x{arc_ptr:X} ")),
+                "实际内容: {content}"
+            );
+            assert!(
+                content.contains("strong=0x0 weak=0x2 data=[0x1234 0x5678"),
+                "Arc 头读错，实际内容: {content}"
             );
         }
 

@@ -450,11 +450,9 @@ pub struct App {
     chat_viewport: usize,
     /// 最近一帧对话区内容矩形（滚动条拖拽/搜索定位命中测试用）
     chat_inner: Option<Rect>,
-    /// 鼠标左键拖拽滚动的上一个行号
-    drag_row: Option<u16>,
     /// 正在拖动滚动条（右缘贴条）
     scrollbar_drag: bool,
-    /// 文本选区（Shift+拖动；None = 无选区）
+    /// 文本选区（拖动选中；Ctrl+C/Ctrl+Insert 复制，None = 无选区）
     selection: Option<selection::Selection>,
     /// 正在拖选（按下 Shift+左键后未松开）
     selecting: bool,
@@ -658,7 +656,6 @@ impl App {
             follow_bottom: true,
             chat_viewport: 0,
             chat_inner: None,
-            drag_row: None,
             scrollbar_drag: false,
             selection: None,
             selecting: false,
@@ -721,24 +718,16 @@ impl App {
     /// 不支持的明确告知可用清单，同样不进模型上下文。
     ///
     /// 返回 `false` 表示用户请求退出（/quit）。
-    fn handle_tui_slash(&mut self, input: &str) -> bool {
+    fn handle_tui_slash(&mut self, input: &str, tx: &mpsc::UnboundedSender<AppEvent>) -> bool {
+        use sinocode_core::slash_commands::{build_prompt, SlashCommand as SC};
         let mut parts = input.splitn(2, char::is_whitespace);
         let command = parts.next().unwrap_or("").to_lowercase();
         let args = parts.next().unwrap_or("").trim();
         match command.as_str() {
             "/help" | "/h" | "/?" => {
-                self.push_notice(
-                    "TUI 可用命令：\n\
-                     /help        显示本帮助\n\
-                     /find <词>   全文搜索（n/N 跳转上/下一处）\n\
-                     /clear       清空当前对话上下文\n\
-                     /cost        查看跨 provider 消费账本\n\
-                     /hotkeys     显示生效键位表\n\
-                     /quit        退出 TUI（亦可 Ctrl+C / 空闲 Esc）\n\
-                     其余斜杠命令（/model /review /compact 等）请使用 CLI 模式或 GUI。",
-                );
+                self.push_notice(&self.help_text());
             }
-            "/clear" => {
+            "/clear" | "/cls" | "/reset" => {
                 // 生成中清空会被后台任务收尾的 MessagesSynced 整体换回旧历史，
                 // 让用户误以为清空失败；此时明确拒绝，等本轮收口再清。
                 if self.is_generating {
@@ -756,7 +745,7 @@ impl App {
                 self.undo_stack = tui_edit::UndoStack::default();
                 self.push_notice("对话历史已清空：后续回复不再引用之前的任何内容。");
             }
-            "/cost" => {
+            "/cost" | "/spend" | "/spending" => {
                 let summary = sinocode_models::provider_activity::summary_text();
                 self.push_notice(&format!("消费账本：\n{}", summary));
             }
@@ -769,23 +758,126 @@ impl App {
             "/find" | "/search" => {
                 self.run_search(args);
             }
+            "/plan" => {
+                self.toggle_plan_mode();
+                self.push_notice(&format!(
+                    "Plan 模式：{}",
+                    if self.plan_mode {
+                        "开（只读，不改文件）"
+                    } else {
+                        "关"
+                    }
+                ));
+            }
+            "/status" => {
+                self.push_notice(&self.status_text());
+            }
+            "/model" => {
+                self.switch_model(args);
+            }
+            "/models" => {
+                self.push_notice(&self.models_text());
+            }
             "/quit" | "/exit" | "/q" => {
                 self.push_notice("再见！");
                 return false;
             }
             _ => {
-                let mut notice = format!(
-                    "TUI 暂不支持命令「{}」（参数已忽略：{}）。可用命令见 /help；\
-                     该命令在 CLI 模式或 GUI 下可用。",
-                    command, args
-                );
-                if let Some(s) = sinocode_core::slash_commands::suggest_command(&command) {
-                    notice.push_str(&format!("你是要输入 {} 吗？", s));
+                // 核心斜杠命令（与 CLI 同源）：agent 类转 prompt 发给模型，
+                // 会话/检查点类 TUI 暂不支持，未知命令提示拼写。
+                if let Some((cmd, cmd_args)) = SC::parse(input) {
+                    match cmd {
+                        SC::Save | SC::Export | SC::Rewind | SC::Undo | SC::Redo => {
+                            self.push_notice(&format!(
+                                "{} 需要会话持久化/检查点能力，TUI 暂不支持，请用 CLI 模式。",
+                                command
+                            ));
+                        }
+                        SC::Custom(_) => {
+                            let mut notice = format!("TUI 暂不支持命令「{}」。", command);
+                            if let Some(s) =
+                                sinocode_core::slash_commands::suggest_command(&command)
+                            {
+                                notice.push_str(&format!("你是要输入 {} 吗？", s));
+                            }
+                            notice.push_str("可用命令见 /help。");
+                            self.push_notice(&notice);
+                        }
+                        _ => {
+                            // agent 任务（review/test/compact/init/explain…）：
+                            // 用 CLI 同款提示词模板构造指令，交给模型执行
+                            let result = build_prompt(&cmd, &cmd_args, None);
+                            self.submit_message(result.prompt, false, tx.clone());
+                        }
+                    }
+                } else {
+                    self.push_notice(&format!("未知命令「{}」。可用命令见 /help。", command));
                 }
-                self.push_notice(&notice);
             }
         }
         true
+    }
+
+    /// /help 文案：本地命令 + 核心任务命令（与 CLI 对齐）
+    fn help_text(&self) -> String {
+        use sinocode_core::slash_commands::{list_commands, SlashCommand as SC};
+        let mut s = String::from("TUI 命令（与 CLI 对齐）：\n");
+        s.push_str("【本地】/help /clear /cost /find <词> /hotkeys /plan /status /model <名> /models /quit\n");
+        s.push_str("【任务】生成提示交给模型执行：\n");
+        for (cmd, desc) in list_commands() {
+            if matches!(
+                cmd,
+                SC::Clear | SC::Cost | SC::Save | SC::Export | SC::Rewind | SC::Undo | SC::Redo
+            ) {
+                continue;
+            }
+            s.push_str(&format!("  /{:<12} {}\n", cmd.name(), desc));
+        }
+        s.push_str(
+            "【暂不支持】/save /export /rewind /undo /redo（需会话/检查点能力，请用 CLI）。",
+        );
+        s
+    }
+
+    /// /status 文案
+    fn status_text(&self) -> String {
+        let status = match self.status {
+            AppStatus::Idle => "就绪",
+            AppStatus::Generating => "推理中",
+            AppStatus::ToolCalling => "工具调用中",
+            AppStatus::AwaitingApproval => "等待审批",
+            AppStatus::Error => "错误",
+        };
+        format!(
+            "会话状态：\n  模型：{}\n  模式：{}\n  状态：{}\n  消息数：{}\n  工具数：{}\n  上下文窗口：{}\n  已用 token：{}（输入 {} / 输出 {}）",
+            self.model_name,
+            if self.plan_mode { "Plan" } else { "Code" },
+            status,
+            self.messages.len(),
+            self.tools.len(),
+            self.context_window,
+            self.total_prompt_tokens + self.total_completion_tokens,
+            self.total_prompt_tokens,
+            self.total_completion_tokens,
+        )
+    }
+
+    /// /models 文案（当前模型 + 切换提示；完整目录用 `sinocode models`）
+    fn models_text(&self) -> String {
+        format!(
+            "当前模型：{}\n切换：/model <模型名>（下一条消息生效）\n完整模型目录请用 CLI 的 `sinocode models`。",
+            self.model_name
+        )
+    }
+
+    /// /model <名>：切换当前模型（改 `model_name`，下一条消息生效）
+    fn switch_model(&mut self, name: &str) {
+        if name.is_empty() {
+            self.push_notice("用法：/model <模型名>（查看可用模型用 /models）");
+            return;
+        }
+        self.model_name = name.to_string();
+        self.push_notice(&format!("已切换到模型「{}」，下一条消息生效。", name));
     }
 
     /// 发送用户消息，启动后台推理任务
@@ -800,7 +892,7 @@ impl App {
         }
         // 斜杠命令拦截：本地处理，绝不把 "/xxx" 当普通文本发给模型
         if expanded.trim_start().starts_with('/') {
-            let quit = !self.handle_tui_slash(expanded.trim());
+            let quit = !self.handle_tui_slash(expanded.trim(), &tx);
             self.input.clear();
             self.cursor_position = 0;
             if quit {
@@ -808,11 +900,20 @@ impl App {
             }
             return;
         }
+        let text = expanded.trim().to_string();
+        self.input.clear();
+        self.cursor_position = 0;
+        self.submit_message(text, true, tx);
+    }
+
+    /// 把一条用户文本发给模型（启动后台推理）
+    ///
+    /// `record`：是否记入输入历史——用户键入的消息记（↑↓ 可翻），斜杠命令生成的
+    /// prompt 不记（那是自动构造的指令，不是用户敲的字）。生成中则入 steer 队列
+    /// （工具边界注入），不直接丢弃。
+    fn submit_message(&mut self, text: String, record: bool, tx: mpsc::UnboundedSender<AppEvent>) {
         if self.is_generating {
-            let queued = expanded.trim().to_string();
-            self.input.clear();
-            self.cursor_position = 0;
-            self.queue_push(queued);
+            self.queue_push(text);
             return;
         }
 
@@ -841,11 +942,11 @@ impl App {
             }
         }
 
-        let user_message = expanded;
-        self.remember_history(&user_message);
+        let user_message = text;
+        if record {
+            self.remember_history(&user_message);
+        }
         self.messages.push(ChatMessage::user(&user_message));
-        self.input.clear();
-        self.cursor_position = 0;
         self.is_generating = true;
         self.status = AppStatus::Generating;
         self.current_output.clear();
@@ -1135,21 +1236,17 @@ impl App {
                 self.scroll_down(lines);
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                if mouse.modifiers.contains(KeyModifiers::SHIFT) {
-                    // Shift+左键：开始文本选区（不滚动）；冻结自动跟随，
-                    // 否则流式输出的自动滚屏会把正在选的内容拖走
-                    if let Some(pos) = self.sel_pos(mouse) {
-                        self.follow_bottom = false;
-                        self.selection = Some(selection::Selection::new(pos, pos));
-                        self.selecting = true;
-                    }
-                } else if self.on_scrollbar(mouse) {
+                if self.on_scrollbar(mouse) {
+                    // 右缘滚动条：拖拽滚动
                     self.selection = None;
                     self.scrollbar_drag = true;
                     self.scrollbar_to_row(mouse.row);
-                } else {
-                    self.selection = None;
-                    self.drag_row = Some(mouse.row);
+                } else if let Some(pos) = self.sel_pos(mouse) {
+                    // 内容区按下（普通/Shift 同效）= 开始选区；冻结自动跟随，
+                    // 否则流式输出的自动滚屏会把正在选的内容拖走
+                    self.follow_bottom = false;
+                    self.selection = Some(selection::Selection::new(pos, pos));
+                    self.selecting = true;
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -1161,29 +1258,13 @@ impl App {
                     }
                 } else if self.scrollbar_drag {
                     self.scrollbar_to_row(mouse.row);
-                } else {
-                    let Some(last) = self.drag_row else {
-                        self.drag_row = Some(mouse.row);
-                        return;
-                    };
-                    // 抓住内容往下拖 = 看更早的输出，反之亦然
-                    if mouse.row < last {
-                        self.scroll_down((last - mouse.row) as usize);
-                    } else if mouse.row > last {
-                        self.scroll_up((mouse.row - last) as usize);
-                    }
-                    self.drag_row = Some(mouse.row);
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 self.scrollbar_drag = false;
-                self.drag_row = None;
-                if self.selecting {
-                    self.selecting = false;
-                    self.copy_selection();
-                }
+                self.selecting = false;
+                // 选区保留（Ctrl+C / Ctrl+Insert 复制），不在松开时自动复制
             }
-            MouseEventKind::Up(_) => self.drag_row = None,
             _ => {}
         }
     }
@@ -1208,16 +1289,17 @@ impl App {
         })
     }
 
-    /// 选区收尾：提取文本并复制到剪贴板（OSC52），清空选区
+    /// 复制当前选区到剪贴板（OSC52），**保留**选区（可 Ctrl+C 反复复制）
     ///
     /// 反馈走 `status_flash`（瞬时、不入对话历史）——复制是 UI 操作，不该把
     /// 「已复制…」写进发给模型的上下文，也不该 `follow_to_bottom` 跳走选区视图。
     fn copy_selection(&mut self) {
-        let Some(sel) = self.selection.take() else {
+        let Some(sel) = self.selection else {
             return;
         };
         let text = selection::extract(&self.chat_cache.doc.rows, &sel);
         if text.trim().is_empty() {
+            self.status_flash = Some("选区为空".to_string());
             return;
         }
         let n = text.chars().count();
@@ -1456,6 +1538,18 @@ impl App {
         }
         // 任意按键清除瞬时反馈（如「已复制」），提示栏回到快捷键
         self.status_flash = None;
+
+        // Ctrl+C / Ctrl+Insert 复制选区（跨模式优先；无选区时 Ctrl+C 仍走原语义，
+        // 如编辑态的「退出提示」）
+        if self.selection.is_some() {
+            let is_copy = (key.code == KeyCode::Char('c')
+                && key.modifiers.contains(KeyModifiers::CONTROL))
+                || (key.code == KeyCode::Insert && key.modifiers.contains(KeyModifiers::CONTROL));
+            if is_copy {
+                self.copy_selection();
+                return true;
+            }
+        }
         // 审批优先于一切输入模式：此时后台循环正挂起等待，
         // 任何按键都不应被当成编辑操作或退出指令。
         if self.pending_approval.is_some() {
@@ -2992,9 +3086,58 @@ async fn try_non_stream_inference(
 // 终端恢复守卫
 // =============================================================================
 
-/// TUI 斜杠命令名（Tab 补全候选池；与 `handle_tui_slash` 分支保持一致）
+/// TUI 斜杠命令名（Tab 补全候选池；本地命令 + 核心命令全集）
 const TUI_SLASH_COMMANDS: &[&str] = &[
-    "help", "h", "?", "find", "search", "clear", "cost", "hotkeys", "keys", "quit", "exit", "q",
+    // 本地
+    "help",
+    "h",
+    "?",
+    "clear",
+    "cls",
+    "reset",
+    "cost",
+    "spend",
+    "spending",
+    "hotkeys",
+    "keys",
+    "find",
+    "search",
+    "plan",
+    "status",
+    "model",
+    "models",
+    "quit",
+    "exit",
+    "q",
+    // 任务（发给模型）
+    "tests",
+    "test",
+    "docs",
+    "fix",
+    "explain",
+    "review",
+    "refactor",
+    "optimize",
+    "commit",
+    "security",
+    "memory",
+    "tasks",
+    "mode",
+    "max",
+    "distill",
+    "compose",
+    "goal",
+    "verify",
+    "progress",
+    "diagnostics",
+    "compact",
+    "init",
+    // 会话/检查点（TUI 暂不支持，但补全提示存在）
+    "save",
+    "export",
+    "rewind",
+    "undo",
+    "redo",
 ];
 
 /// 挂起 TUI：还原终端给外部编辑器/子进程接管
