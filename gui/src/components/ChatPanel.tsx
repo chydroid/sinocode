@@ -2835,6 +2835,18 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     setToolCallDecisions(new Map());
   };
 
+  // 监听全局「新建会话」事件（Ctrl+N 快捷键由 Layout 派发）。
+  // 用 ref 持有最新的 handleNewSession，避免闭包捕获过期引用，且只注册一次监听器。
+  const handleNewSessionRef = useRef(handleNewSession);
+  handleNewSessionRef.current = handleNewSession;
+  useEffect(() => {
+    const handler = () => {
+      void handleNewSessionRef.current();
+    };
+    window.addEventListener("sinocode:new-session", handler);
+    return () => window.removeEventListener("sinocode:new-session", handler);
+  }, []);
+
   // 关闭会话
   const handleCloseSession = (sessionId: string) => {
     if (sessions.length <= 1) return;
