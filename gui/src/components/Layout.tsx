@@ -554,6 +554,12 @@ export default function Layout() {
         handleToggleFocusMode();
         return;
       }
+      // Ctrl+N - 新建会话（始终触发，即使在输入框内；由 ChatPanel 监听事件执行）
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && (e.key === "n" || e.key === "N")) {
+        e.preventDefault();
+        window.dispatchEvent(new CustomEvent("sinocode:new-session"));
+        return;
+      }
 
       // ── 工具菜单快捷键 ──
       // 与文件搜索类快捷键不同，这些是「打开某个面板」，在聊天输入框里也应生效
