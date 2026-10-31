@@ -51,7 +51,10 @@ pub(crate) fn interactive_startup_confirm(
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     let ans = line.trim().to_lowercase();
-    if ans.starts_with('n') {
+    // 用户已把当前目录确认为可信项目根时，下面的工作区信任不再二次追问：
+    // 同一个启动流程里连问两次「是否信任」、要用户连按两次 y，是此前的体验缺陷。
+    let sandbox_confirmed = !ans.starts_with('n');
+    if !sandbox_confirmed {
         print!("  请输入新的项目根目录路径（Enter 保持当前）: ");
         std::io::stdout().flush().ok();
         let mut path = String::new();
@@ -91,23 +94,35 @@ pub(crate) fn interactive_startup_confirm(
             println!("  ⚠ 工作区已被标记为不受信任：仅加载全局资源（可用 /trust 重新信任）");
         }
         sinocode_core::TrustStatus::Unconfirmed => {
-            println!();
-            println!("{}", cli_color("🛡  项目资源信任确认", "\x1b[1;33m"));
-            println!("  未信任时不会加载项目内 hooks / 扩展 / MCP / config.toml，");
-            println!("  避免克隆来的仓库直接执行命令或改写 base_url。");
-            print!("  是否信任此工作区？[y/N]: ");
-            std::io::stdout().flush().ok();
-            let mut ans = String::new();
-            std::io::stdin().read_line(&mut ans)?;
-            if ans.trim().to_lowercase().starts_with('y') {
-                if sinocode_core::trust_workspace(&workspace, Some("CLI 启动确认")) {
+            if sandbox_confirmed {
+                // 沙箱根确认与工作区信任是同一件事的两个侧面：用户刚刚回答 y
+                // 确认当前目录可信，这里直接落信任记录，不再重复问一次。
+                if sinocode_core::trust_workspace(&workspace, Some("CLI 启动确认（随沙箱根确认）"))
+                {
                     trust_granted = true;
-                    println!("  ✓ 已信任工作区，项目资源将在本次启动加载");
+                    println!("  ✓ 已同时信任工作区：项目 hooks/扩展/配置将在本次启动加载");
                 } else {
                     println!("  ⚠ 信任记录写入失败，本次仍按未信任处理");
                 }
             } else {
-                println!("  ⚠ 保持未信任：项目内 hooks/扩展/配置不会生效（可稍后运行 /trust）");
+                println!();
+                println!("{}", cli_color("🛡  项目资源信任确认", "\x1b[1;33m"));
+                println!("  未信任时不会加载项目内 hooks / 扩展 / MCP / config.toml，");
+                println!("  避免克隆来的仓库直接执行命令或改写 base_url。");
+                print!("  是否信任此工作区？[y/N]: ");
+                std::io::stdout().flush().ok();
+                let mut ans = String::new();
+                std::io::stdin().read_line(&mut ans)?;
+                if ans.trim().to_lowercase().starts_with('y') {
+                    if sinocode_core::trust_workspace(&workspace, Some("CLI 启动确认")) {
+                        trust_granted = true;
+                        println!("  ✓ 已信任工作区，项目资源将在本次启动加载");
+                    } else {
+                        println!("  ⚠ 信任记录写入失败，本次仍按未信任处理");
+                    }
+                } else {
+                    println!("  ⚠ 保持未信任：项目内 hooks/扩展/配置不会生效（可稍后运行 /trust）");
+                }
             }
         }
     }

@@ -108,11 +108,13 @@
 4. **推理强度**：`/think [none|minimal|low|medium|high|xhigh|max]` 与 `/fast` `/normal` `/high` `/ultra` 写入 `App.reasoning_effort`，经 `run_agent_loop` / `try_non_stream_inference` 一路带进 `ChatRequest.reasoning_effort`；provider 不支持时明确提示「可能不生效」，不静默。
 5. **诊断面补齐**：`/trust`、`/untrust`、`/permissions`、`/add-dir`、`/mcp`、`/hooks`、`/agents`、`/config`、`/doctor`、`/reload`、`/theme`、`/history`、`/copy`、`/changelog`、`/tools-audit`、`/diff`、`/context`、`/cost --all`、`/provider`。
 6. **输入框内文本选区 + 系统剪贴板**（`tui.rs` / `tui/render.rs` / `tui/wrap.rs`）：此前只有对话区能选中复制，输入框里改了字只能整条重打。现在 `Ctrl+A` 全选、鼠标拖选（CJK 按显示列、折行后按物理行反查逻辑行）、`Ctrl+C` / `Ctrl+Insert` 复制（保留选区）、`Ctrl+X` 剪切（进 kill ring，`Ctrl+Y` 贴回）、`Ctrl+V` / `Shift+Insert` 读系统剪贴板（Windows 走 Win32，其他平台回退 `pbpaste`/`wl-paste`/`xclip`/`xsel`）。命中几何由 `render_input_box` 回报的 `FrameInfo.input_view`（文本矩形 + 视口滚动行）驱动，与渲染共用同一折行口径。
+7. **残影由 ratatui 的缓冲重置兜底，不靠整帧 `Clear`**：`Terminal::try_draw` 在 `flush` 后调用 `swap_buffers`，后者对「将要画的下一帧」缓冲执行 `Buffer::reset()`（全部 cell 归位为空格），而 `flush` 只写 `previous.diff(current)`——布局一变（输入框长高、审批条出现/消失、面板开合），新帧里原本该空的格子是真正的空格，与上一帧有内容的格子构成 diff，会被写出去覆盖旧字形。因此**不需要也不存在**「每帧先 `Clear` 再画」这一步（本批未新增 `render_widget(Clear, ...)`）；输入框里「删不掉的错误行」的真实成因是 TUI 独占终端时 tracing 的 stdout layer 把日志直接写屏（ratatui 差分不知道这些格子被动过），修法见 `main.rs` 的 `is_tui` 分支（TUI 下不挂 stdout layer）。
+
 8. **指引文案只引用真实接口**：`Guidance` 类命令的价值在于「照做能成」，本批逐条核对后修掉 6 处杜撰引用——`sinocode --ide`（该标志不存在）、`config set output.style`（`config set` 只接受白名单键，未知键直接报错）、`config.toml` 的 `[privacy]` 段（不存在）、`sinocode /batch ...`（`/batch` 只是 REPL 内斜杠命令，不是 CLI 子命令）、`provider add <名称>`（实际必须 `--name`）、`plugin install <git URL>`（必须加 `--git`）。改为指向真实存在的入口（`--check-update` / `--auto-update`、REPL 的 `/style`、`[agent] output_style`、REPL 内 `/batch`、`provider add --name ...`、`plugin install <url> --git`），并把隐私类改为如实说明「无遥测，实际本地数据落在哪三个目录、怎么删」。`guidance_text_only_cites_cli_surface_that_exists` 锁住这几处不再回退。
 
 9. **Markdown 管道表格排版**（`markdown_table.rs` 新增；`tui/table.rs` 与 `formatter.rs` 共用）：模型输出的表格此前按普通正文逐行画——分隔行 `|---|` 留在屏幕上、列宽靠模型凑空格（CJK 占两列，永远对不齐）、超宽时折行从中间切断整行。现在「表头 + 分隔行」整块缓冲后一次性排版：按分隔行冒号取左/中/右对齐，按 `unicode-width` 计宽，超宽时最宽列优先收缩并在单元格内折行（词间断行 + CJK 硬折），整表宽度不超过可用宽度；TUI 套边框/表头样式，REPL/headless 套 ANSI 或 plain。代码块内的表格、表格外的孤立 `|` 仍按普通文本；宽度连每列 1 格都保证不了时回退为原文。
 
-验证：`cargo test -p sinocode-cli --bins` 299 通过 / 0 失败；`cargo fmt --all -- --check` 与 `cargo clippy -p sinocode-cli --all-targets --no-deps -- -D warnings` 干净。
+验证：`cargo test -p sinocode-cli --bins` 304 通过 / 0 失败；`cargo fmt --all -- --check` 与 `cargo clippy -p sinocode-cli --all-targets --no-deps -- -D warnings` 干净。
 
 ---
 
@@ -146,4 +148,4 @@
 
 **验证**：`cargo test -p sinocode-cli` **210 通过 / 0 失败**（本轮 +9：wheel.rs 6 项判定单测、历史翻页/草稿还原/非空草稿暂存、`/hotkeys` 列表；既有滚动测试随滚轮口径更新为「孤立 1 行」）；clippy 无新增告警；fmt 通过。
 
-**已知边界**：历史仅存内存（退出即忘，跨会话持久化待议）；↑↓ 在多行草稿的首/末行也会翻历史（shell 同款，草稿可还原）；滚轮加速仅「auto」模式，行数配置项（Pi `wheelScrollLines`）留待后续。
+**已知边界**：历史持久化到 `~/.sinocode/tui_history.json`（JSON 数组，多行输入原样保留；写入失败静默，不影响输入）；↑↓ 在多行草稿的首/末行也会翻历史（shell 同款，草稿可还原）；滚轮加速仅「auto」模式，行数配置项（Pi `wheelScrollLines`）留待后续。

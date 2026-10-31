@@ -136,6 +136,24 @@ fn resolve_project_dir(cli_project: Option<String>, env_project: Option<String>)
         .unwrap_or_else(|| ".".to_string())
 }
 
+/// 这次启动是否**真的**会进入 TUI 界面。
+///
+/// 日志层的挂载与 TUI 分支必须在同一个判据上：`main_inner` 里子命令、更新检查、
+/// MCP Server、`--mode rpc`、headless 都在 TUI 分支之前 `return`，只看 `--tui`
+/// 会把 `sinocode --tui doctor` 这类「带 --tui 但走别的分支」的启动也当成 TUI，
+/// 连带关掉 stdout 日志（用户看不到 doctor 的 tracing 输出）。
+fn enters_tui(cli: &Cli) -> bool {
+    cli.tui
+        && !cli.stdin
+        && cli.prompt.is_none()
+        && cli.headless.is_none()
+        && cli.command.is_none()
+        && !cli.check_update
+        && !cli.auto_update
+        && !cli.mcp_server
+        && cli.mode.is_none()
+}
+
 async fn main_inner() -> anyhow::Result<()> {
     // ── 预解析命令行参数以获取 verbose/debug 标志 ──
     // 需要在正式 parse 之前知道日志级别，所以先做一次轻量解析
@@ -203,8 +221,16 @@ async fn main_inner() -> anyhow::Result<()> {
         .open(&log_path)
         .ok();
 
-    // 同时输出到 stdout 和文件
-    let stdout_layer = fmt::layer().with_target(false);
+    // TUI 独占终端（alternate screen + raw mode）：终端光标停在输入框光标处，
+    // 此时任何 tracing 输出都会以原始文本写进屏幕，而 ratatui 的差分并不知道
+    // 这些格子被改过，日志行就永久留在输入框里——删不掉、不挡输入、随输入右移。
+    // 因此 TUI 模式下不挂 stdout layer，日志只落文件。
+    //
+    // 判定走 `enters_tui()`：与「真正进入 TUI」的条件逐项一致（子命令、更新检查、
+    // MCP Server、--mode rpc、headless 都先于 TUI 分支 return），只写 `cli.tui`
+    // 会把 `sinocode --tui doctor` 这类组合的 stdout 日志一并关掉。
+    let is_tui = matches!(&pre_cli, Ok(cli) if enters_tui(cli));
+    let stdout_layer = (!is_tui).then(|| fmt::layer().with_target(false));
     let file_layer = log_file.map(|f| {
         fmt::layer()
             .with_target(true)
@@ -644,7 +670,7 @@ async fn main_inner() -> anyhow::Result<()> {
     if cli.tui {
         // 互斥参数显式告警：以下参数的处理在 TUI 分支 return 之后，TUI 模式下
         // 不生效——静默忽略会让用户以为参数已起作用（--resume 进了空会话、
-        // -m 消息被丢弃、--effort/--max-iterations 没应用）。
+        // -m 消息被丢弃、--effort 没应用）。--max-iterations 已传入 run_tui，不再告警。
         let mut ignored: Vec<&str> = Vec::new();
         if cli.resume.is_some() {
             ignored.push("--resume <id>（TUI 暂不支持会话恢复）");
@@ -654,9 +680,6 @@ async fn main_inner() -> anyhow::Result<()> {
         }
         if cli.effort.is_some() {
             ignored.push("--effort（TUI 暂不读取该参数）");
-        }
-        if cli.max_iterations.is_some() {
-            ignored.push("--max-iterations（TUI 使用 config 的默认值）");
         }
         for hint in &ignored {
             eprintln!("⚠️  TUI 模式忽略参数：{hint}");
@@ -672,7 +695,15 @@ async fn main_inner() -> anyhow::Result<()> {
         if let Err(e) = executor.registry().register_subagent_tools() {
             tracing::warn!("注册 TUI 子代理工具失败: {}", e);
         }
-        return tui::run_tui(provider, executor, config, current_model, cli.plan).await;
+        return tui::run_tui(
+            provider,
+            executor,
+            config,
+            current_model,
+            cli.plan,
+            max_iterations,
+        )
+        .await;
     }
 
     // ── 创建 REPL 会话 ──
@@ -982,6 +1013,48 @@ mod tests {
             resolve_project_dir(Some("  ".into()), Some(String::new())),
             "."
         );
+    }
+
+    // =================================================================
+    // TUI 日志层判定：只有「真的会进 TUI」才关掉 stdout 日志
+    // =================================================================
+
+    /// 用真实参数解析构造 `Cli`，避免手写结构体时漏掉新字段。
+    fn parse_cli(args: &[&str]) -> Cli {
+        Cli::try_parse_from(std::iter::once("sinocode").chain(args.iter().copied()))
+            .expect("参数应当解析成功")
+    }
+
+    #[test]
+    fn enters_tui_only_for_a_plain_tui_launch() {
+        assert!(enters_tui(&parse_cli(&["--tui"])));
+    }
+
+    #[test]
+    fn enters_tui_is_false_when_another_mode_wins() {
+        // 这些分支都在 TUI 分支之前 return：日志仍应走 stdout，
+        // 否则 `sinocode --tui doctor` 的 tracing 输出会凭空消失。
+        for args in [
+            &["--tui", "--stdin"][..],
+            &["--tui", "-p", "hi"],
+            &["--tui", "--headless", "hi"],
+            &["--tui", "doctor"],
+            &["--tui", "--check-update"],
+            &["--tui", "--auto-update"],
+            &["--tui", "--mcp-server"],
+            &["--tui", "--mode", "rpc"],
+        ] {
+            let cli = parse_cli(args);
+            assert!(
+                !enters_tui(&cli),
+                "{args:?} 不应判定为进入 TUI（会误关 stdout 日志）"
+            );
+        }
+    }
+
+    #[test]
+    fn enters_tui_is_false_without_the_tui_flag() {
+        assert!(!enters_tui(&parse_cli(&[])));
     }
 
     #[test]

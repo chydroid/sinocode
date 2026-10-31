@@ -120,13 +120,18 @@ async fn test_try_stream_inference_forwards_thinking_to_streamthinking() {
 fn test_app() -> App {
     let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
     let executor = Arc::new(ToolExecutor::new(registry, Default::default()));
-    App::new(
+    let mut app = App::new(
         Arc::new(FakeThinkingProvider),
         executor,
         "fake-model".to_string(),
         false,
         200_000,
-    )
+    );
+    // 测试不依赖、也不污染真实用户的输入历史（`~/.sinocode/tui_history.json`）：
+    // 清掉 `App::new` 载入的条目，并关闭落盘。
+    app.history.clear();
+    app.history_persist = false;
+    app
 }
 
 /// 给 App 装一份假对话文档并置于跟随底部：`rows` 物理行、`viewport` 可见行
@@ -2893,6 +2898,49 @@ fn tab_completion_knows_new_session_commands() {
         "检查点命令应可补全: {}",
         app.input
     );
+}
+
+#[test]
+fn editing_end_returns_to_latest_output() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    seed_scroll(&mut app, 40, 10); // max_scroll = 30
+    app.scroll_to_top();
+    assert_eq!(app.scroll_offset, 0);
+    assert!(!app.follow_bottom);
+
+    // 编辑态（正在输入）按 End：此前落到 `_ => {}` 被吞，右下角提示按不动
+    app.input_mode = InputMode::Editing;
+    app.handle_key_event(key(KeyCode::End), &tx);
+    assert!(app.follow_bottom, "编辑态 End 应回到最新输出");
+    assert_eq!(app.scroll_offset, app.max_scroll(), "偏移落在文档底部");
+}
+
+#[test]
+fn tui_history_round_trips_through_json_file() {
+    // 用临时文件验证持久化格式（多行输入必须原样保留，不能被拆成多条）
+    let path = std::env::temp_dir().join(format!(
+        "sinocode-tui-history-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let entries = vec![
+        "第一行".to_string(),
+        "多行\n输入".to_string(),
+        "/save 会话".to_string(),
+    ];
+    save_history_file(&path, &entries);
+    assert_eq!(load_history_file(&path), entries);
+    let _ = std::fs::remove_file(&path);
+
+    // 文件缺失/损坏时退化为空历史，而不是 panic
+    assert!(load_history_file(&path).is_empty());
+    std::fs::write(&path, "{not json").unwrap();
+    assert!(load_history_file(&path).is_empty());
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]

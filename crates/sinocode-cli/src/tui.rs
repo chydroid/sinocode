@@ -495,6 +495,8 @@ pub struct App {
     history_index: Option<usize>,
     /// 开始浏览前的草稿（浏览到尽头时还原）
     history_draft: String,
+    /// 是否把历史写盘（测试置 false：避免污染真实用户的 tui_history.json）
+    history_persist: bool,
 
     // ── Tab 补全 ──
     /// 当前补全会话（Tab 循环切换；输入变化即失效）
@@ -712,9 +714,10 @@ impl App {
             wheel: wheel::WheelAccel::default(),
             wheel_clock: std::time::Instant::now(),
             theme: theme::Theme::from_env(),
-            history: Vec::new(),
+            history: load_tui_history(),
             history_index: None,
             history_draft: String::new(),
+            history_persist: true,
             completion: None,
             search_query: None,
             search_matches: Vec::new(),
@@ -1471,6 +1474,9 @@ impl App {
         }
         self.history_index = None;
         self.history_draft.clear();
+        if self.history_persist {
+            save_tui_history(&self.history);
+        }
     }
 
     /// ↑ 翻到更早一条历史；返回 false 表示无可翻（调用方回退成滚动）
@@ -2054,6 +2060,16 @@ impl App {
             self.scroll_up(self.page_step());
         } else if self.keymap.is(&key, TuiAction::PageDown) {
             self.scroll_down(self.page_step());
+        } else if self.keymap.is(&key, TuiAction::ScrollToTop) {
+            // 编辑态同样响应 Home/End：此前只在 Normal 分支处理，编辑态按 End
+            // 落到 `_ => {}` 被吞掉——右下角「↓ End:最新」提示看得见却按不动。
+            self.scroll_to_top();
+        } else if self.keymap.is(&key, TuiAction::ScrollToBottom) {
+            self.follow_to_bottom();
+        } else if self.keymap.is(&key, TuiAction::JumpPrevPrompt) {
+            self.focus_prompt(false);
+        } else if self.keymap.is(&key, TuiAction::JumpNextPrompt) {
+            self.focus_prompt(true);
         } else {
             match key.code {
                 KeyCode::Char(c) => {
@@ -3283,6 +3299,48 @@ async fn try_non_stream_inference(
 }
 
 // =============================================================================
+// 输入历史持久化（跨 /exit 与重启）
+// =============================================================================
+//
+// 之前历史只在 `App.history` 里，退出即忘；用户重进 TUI 后 ↑ 翻不到上次输入。
+// 用独立 JSON 文件而不是复用 rustyline 的 history：TUI 允许多行输入，rustyline
+// 的「一行一条」格式会把换行拆成多条伪历史。写入量最多 100 条，同步落盘足够。
+
+fn tui_history_path() -> Option<std::path::PathBuf> {
+    dirs::home_dir().map(|home| home.join(".sinocode").join("tui_history.json"))
+}
+
+fn load_tui_history() -> Vec<String> {
+    tui_history_path()
+        .map(|path| load_history_file(&path))
+        .unwrap_or_default()
+}
+
+/// 从指定文件读历史（测试可注入临时路径，避免触碰真实用户目录）
+fn load_history_file(path: &std::path::Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(&text).unwrap_or_default()
+}
+
+fn save_tui_history(entries: &[String]) {
+    if let Some(path) = tui_history_path() {
+        save_history_file(&path, entries);
+    }
+}
+
+/// 写历史到指定文件（失败静默：历史不是关键数据，不能因落盘失败打断输入）
+fn save_history_file(path: &std::path::Path, entries: &[String]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string(entries) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+// =============================================================================
 // 终端恢复守卫
 // =============================================================================
 
@@ -3426,6 +3484,7 @@ pub async fn run_tui(
     config: SinoCodeConfig,
     model_name: String,
     plan_mode: bool,
+    max_iterations: usize,
 ) -> anyhow::Result<()> {
     // 读回用户此前逐条确认过的路径白名单。
     // TUI 有自己的 executor，且 main.rs 里 AgentLoop 的那套装配在本函数之前就已
@@ -3482,6 +3541,9 @@ pub async fn run_tui(
         plan_mode,
         config.general.context_window,
     );
+    // 迭代上限与 REPL/headless 同源：CLI --max-iterations > config.agent.max_iterations，
+    // 由 main 解析后传入。此前 TUI 硬编码 50，GUI 改到 500 也不生效。
+    app.max_tool_iterations = max_iterations.max(1);
     app.keymap = keymap;
     for d in &keymap_diagnostics {
         tracing::warn!("键位配置: {}", d);
