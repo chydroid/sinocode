@@ -51,6 +51,7 @@ import {
   MOCK_INJECTION_INTERVAL_MS,
 } from "../utils/mockStreamingReasoning";
 import { detectAtReference, getTypeCandidates } from "../utils/refAutocomplete";
+import { decideFollowOnScroll } from "../utils/chatScrollFollow";
 import {
   MAGPIE_PROVIDER_NAME,
   magpieModelDisplayName,
@@ -71,6 +72,10 @@ import { DEFAULT_REASONING_PREVIEW_LEN } from "./chat/markdown";
 
 // 供既有测试与外部使用方从 ChatPanel 导入。
 export { ReasoningBlocks } from "./chat/markdown";
+
+// 手势有效期：触控板惯性减速期间不再产生输入事件，但 scrollTop 仍会继续变化
+// （「暂停/恢复跟随」的判定见 utils/chatScrollFollow.ts）
+const USER_SCROLL_GESTURE_MS = 1200;
 
 interface ChatPanelProps {
   loadedSession?: SessionDetail | null;
@@ -316,13 +321,38 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     //    Virtuoso 的 rangeChanged 在整个滚动过程中区间不变、根本不触发，圆点推导
     //    只能改由原生 scroll 事件驱动。
     const onScroll = () => {
-      const cur = (el as HTMLElement).scrollTop;
+      const scroller = el as HTMLElement;
+      const cur = scroller.scrollTop;
       if (cur !== lastScrollTopRef.current) {
+        const prevScrollTop = lastScrollTopRef.current;
         lastScrollTopRef.current = cur;
         // 程序贴底跟随产生的 scroll 事件在免疫窗口内不刷新惯性时间戳，
         // 切断 followOutput 的自我抑制环路（见 programmaticFollowUntilRef）。
-        if (Date.now() >= programmaticFollowUntilRef.current) {
+        const programmatic = Date.now() < programmaticFollowUntilRef.current;
+        if (!programmatic) {
           lastScrollMoveAtRef.current = Date.now();
+        }
+        // 用户主动上翻 → 暂停跟随。不能只依赖 Virtuoso 的 atBottomStateChange：
+        // 流式增长早已把它的内部 atBottom 变成 false，用户随后上翻不会产生
+        // 「状态变化」回调，away 标记永远立不起来；等手势停止后，定时钉底与
+        // followOutput 又把视口拽回最新——正是「往上看历史就被抢回去」的根因。
+        const decision = decideFollowOnScroll({
+          scrollTop: cur,
+          previousScrollTop: prevScrollTop,
+          scrollHeight: scroller.scrollHeight,
+          clientHeight: scroller.clientHeight,
+          programmatic,
+          gestureActive:
+            scrollerPointerDownRef.current ||
+            Date.now() - lastUserInteractAtRef.current < USER_SCROLL_GESTURE_MS,
+          paused: isUserAwayFromBottomRef.current,
+        });
+        if (decision === "pause") {
+          isUserAwayFromBottomRef.current = true;
+          setShowScrollBottomBtn(true);
+        } else if (decision === "resume") {
+          isUserAwayFromBottomRef.current = false;
+          setShowScrollBottomBtn(false);
         }
       }
       if (dotComputeRafRef.current === null) {
@@ -1084,8 +1114,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     return covered;
   }, [renderItems]);
 
-  // 右侧圆点导航：为每一轮用户消息记录其在 renderItems 中的索引、内容与前 15 字预览。
-  // 悬停显示预览，点击可精准跳转到对应的聊天位置。
+  // 右侧圆点导航：为每一轮用户消息记录其在 renderItems 中的索引、内容与前 100 字预览。
+  // 悬停显示预览（最多 7 行的悬浮标签，可选中文本复制），点击可精准跳转到对应的聊天位置。
   const userMessagePositions = useMemo(() => {
     const positions: { index: number; content: string; preview: string }[] = [];
     renderItems.forEach((item, idx) => {
@@ -1094,7 +1124,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         positions.push({
           index: idx,
           content,
-          preview: content.replace(/\s+/g, " ").trim().slice(0, 15),
+          preview: content.replace(/\s+/g, " ").trim().slice(0, 100),
         });
       }
     });
@@ -3588,11 +3618,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                 return;
               }
               if (!streamActive) return;
-              // 仅当离底发生在用户真实滚动输入后 300ms 内，或滚动条拖拽按下中，
+              // 仅当离底发生在用户真实滚动输入的手势有效期内，或滚动条拖拽按下中，
               // 才认定为"用户主动查看历史"并暂停跟随；程序跟随/高度增长造成的
               // 瞬时离底忽略，避免流式输出中途跟随被误杀。
+              // （主判定已改到 onScroll 里按真实上移判定，这里是双保险。）
               const recentUserInput =
-                Date.now() - lastUserInteractAtRef.current < 300 ||
+                Date.now() - lastUserInteractAtRef.current < USER_SCROLL_GESTURE_MS ||
                 scrollerPointerDownRef.current;
               if (recentUserInput) {
                 isUserAwayFromBottomRef.current = true;
@@ -3795,56 +3826,66 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             }}
           />
         )}
-        {/* 右侧纵向圆点导航：每一点对应一轮用户消息，悬停显示前 15 字预览，点击精准跳转 */}
+        {/* 右侧纵向圆点导航：每一点对应一轮用户消息，悬停显示前 100 字预览（最多 7 行），点击精准跳转 */}
         {userMessagePositions.length > 0 && (
           <div
             className="absolute right-1.5 top-1/2 -translate-y-1/2 z-10 flex flex-col items-center gap-1.5 select-none"
             aria-label={t("chat.nav.dots")}
           >
             {userMessagePositions.map((pos, i) => (
-              <button
-                key={i}
-                type="button"
-                onClick={() => {
-                  // 点击圆点 = 显式定位：抑制后续滚动推导覆盖，直到用户滚离目标位置
-                  explicitDotRef.current = true;
-                  setActiveDot(i);
-                  // 立即跳一次，先给出视觉反馈
-                  virtuosoRef.current?.scrollToIndex({ index: pos.index, align: "center" });
-                  // v1.0.343：Virtuoso 虚拟化下首次跳转常因未测量条目的高度估算偏差而
-                  // 定位不准（表现为"展开过程后圆点位置不准确"）。分帧重发滚动指令，
-                  // 让条目完成高度测量后再次校正到精确中心；
-                  // 重发期间 explicitDotRef 保持 true，防止中间态触发滚动推导覆盖。
-                  [30, 150, 400].forEach((d) => {
-                    setTimeout(() => {
-                      virtuosoRef.current?.scrollToIndex({ index: pos.index, align: "center" });
-                      if (d >= 400) {
-                        explicitDotRef.current = false;
-                        // 释放显式定位后按实际落点校准一次（程序化滚动期间
-                        // scroll 事件可能因 rAF 合并而漏掉最后一帧）
-                        computeDotFromScroll();
-                      }
-                    }, d);
-                  });
-                }}
-                className="group relative w-4 h-4 flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent rounded"
-                aria-label={pos.preview}
-                title={pos.preview}
-              >
-                {/* 圆点：全不透明度 + 描边，保证在三种主题下都清晰可见；悬停放大并高亮。
-                    高亮项 = 当前 activeDot（点击或滚动到对应轮次），无点击时默认高亮最新一轮。 */}
+              <div key={i} className="group relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    // 点击圆点 = 显式定位：抑制后续滚动推导覆盖，直到用户滚离目标位置
+                    explicitDotRef.current = true;
+                    setActiveDot(i);
+                    // 立即跳一次，先给出视觉反馈
+                    virtuosoRef.current?.scrollToIndex({ index: pos.index, align: "center" });
+                    // v1.0.343：Virtuoso 虚拟化下首次跳转常因未测量条目的高度估算偏差而
+                    // 定位不准（表现为"展开过程后圆点位置不准确"）。分帧重发滚动指令，
+                    // 让条目完成高度测量后再次校正到精确中心；
+                    // 重发期间 explicitDotRef 保持 true，防止中间态触发滚动推导覆盖。
+                    [30, 150, 400].forEach((d) => {
+                      setTimeout(() => {
+                        virtuosoRef.current?.scrollToIndex({ index: pos.index, align: "center" });
+                        if (d >= 400) {
+                          explicitDotRef.current = false;
+                          // 释放显式定位后按实际落点校准一次（程序化滚动期间
+                          // scroll 事件可能因 rAF 合并而漏掉最后一帧）
+                          computeDotFromScroll();
+                        }
+                      }, d);
+                    });
+                  }}
+                  className="relative w-4 h-4 flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent rounded"
+                  aria-label={pos.preview}
+                >
+                  {/* 圆点：全不透明度 + 描边，保证在三种主题下都清晰可见；悬停放大并高亮。
+                      高亮项 = 当前 activeDot（点击或滚动到对应轮次），无点击时默认高亮最新一轮。 */}
+                  <span
+                    className={`w-2 h-2 rounded-full border transition-all ${
+                      i === activeDot
+                        ? "bg-accent border-accent"
+                        : "bg-transparent border-accent/60"
+                    } group-hover:bg-accent group-hover:border-accent group-hover:scale-150`}
+                  />
+                </button>
+                {/* 过桥热区：盖住圆点与标签之间的 4px 空隙，鼠标从圆点滑入标签全程悬停不中断。
+                    必须放在 button 之外（本 wrapper 之内）：桥上按下/松开不会触发跳转点击。 */}
                 <span
-                  className={`w-2 h-2 rounded-full border transition-all ${
-                    i === activeDot
-                      ? "bg-accent border-accent"
-                      : "bg-transparent border-accent/60"
-                  } group-hover:bg-accent group-hover:border-accent group-hover:scale-150`}
+                  aria-hidden
+                  className="absolute right-full top-1/2 -translate-y-1/2 h-10 w-1"
                 />
-                {/* 悬停提示：前 15 字 */}
-                <span className="pointer-events-none absolute right-full mr-2 whitespace-nowrap rounded bg-surface border border-border px-2 py-1 text-xs text-text shadow opacity-0 group-hover:opacity-100 transition-opacity max-w-[240px] truncate">
+                {/* 悬停标签：前 100 字，-webkit-line-clamp 硬截断最多 7 行。
+                    在 button 之外故可拖选文字且不会误触跳转；选后用系统快捷键（Ctrl+C）复制。
+                    w-max + max-w-[200px]：短文本按内容收缩，长文本按 ~15 字/行折行（100 字 ≈ 7 行）；
+                    mr-1 = 标签右缘离按钮盒 4px；标签仅在悬停可见，此时圆点放大到 12px
+                    （可见边缘距按钮盒 2px），故标签右缘离小圆点恰为 6px。 */}
+                <span className="absolute right-full top-1/2 -translate-y-1/2 mr-1 w-max max-w-[200px] rounded bg-surface border border-border px-2 py-1 text-xs text-text shadow select-text break-words opacity-0 group-hover:opacity-100 transition-opacity [display:-webkit-box] [-webkit-box-orient:vertical] [-webkit-line-clamp:7] overflow-hidden">
                   {pos.preview}
                 </span>
-              </button>
+              </div>
             ))}
           </div>
         )}

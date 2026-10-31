@@ -8,9 +8,9 @@
 
 ## [1.0.531] — 2026-10-31
 
-本轮把 TUI 的 `/` 命令层从「十几条手写分支」升级为集中式命令目录（对标 Pi `core/slash-commands.ts` 与 Claude Code 的命令面），补齐输入框内文本选区与剪贴板读写，并修掉遗留的交互/渲染缺陷。命令目录是 `/help`、Tab 补全、命令分发的**单一事实源**，不再出现「补全里有、help 里没有、按下去没反应」。
+本轮把 TUI 的 `/` 命令层从「十几条手写分支」升级为集中式命令目录（对标 Pi `core/slash-commands.ts` 与 Claude Code 的命令面），补齐输入框内文本选区与剪贴板读写，并修掉遗留的交互/渲染缺陷。命令目录是 `/help`、Tab 补全、命令分发的**单一事实源**，不再出现「补全里有、help 里没有、按下去没反应」。同批还带上 GUI 两处改动：Rust 堆分配失败不再直接 `abort()` 的分配器级防护与取证（内存耗尽不再闪退），以及右侧圆点导航的长预览。
 
-验证：`cargo test -p sinocode-cli --bins` **304 通过 / 0 失败**（工作区共新增 51 项测试：TUI 相关 23 项（命令目录与帮助 8、输入框选区/剪贴板/鼠标命中 8、编辑态 End 与历史持久化 2、折行反查 2、TUI 日志层判定 3）、Markdown 表格排版 28 项）；`cargo clippy -p sinocode-cli --all-targets --no-deps -- -D warnings` 干净；`cargo fmt --all -- --check` 干净；`cargo check --workspace --all-targets` 通过；文件体积棘轮 511 文件通过（12 个预警，均低于 6000 行）。
+验证：`cargo test -p sinocode-cli --bins` **304 通过 / 0 失败**（工作区共新增 51 项测试：TUI 相关 23 项（命令目录与帮助 8、输入框选区/剪贴板/鼠标命中 8、编辑态 End 与历史持久化 2、折行反查 2、TUI 日志层判定 3）、Markdown 表格排版 28 项）；`cargo clippy -p sinocode-cli --all-targets --no-deps -- -D warnings` 干净；`cargo fmt --all -- --check` 干净；`cargo check --workspace --all-targets` 通过；文件体积棘轮 514 文件通过（12 个预警，均低于 6000 行）。GUI 侧：`cargo test -p sinocode-gui --lib` **44 通过 / 0 失败**（含 alloc_guard 的预留武装/释放、重试恢复、预算耗尽、重复释放取证 6 项）；`npx vitest run`（2 线程）**420 通过 / 1 跳过**；`npx tsc --noEmit` 干净。
 
 ### 新增
 
@@ -20,6 +20,7 @@
 - **推理强度**：`/think [none|minimal|low|medium|high|xhigh|max]` 与快捷命令 `/fast` `/normal` `/high` `/ultra`，值写入 `App.reasoning_effort` 并接入 `ChatRequest.reasoning_effort`；provider/模型不支持时明确提示「可能不生效」。
 - **工作区与诊断**：`/trust [status|off]`、`/untrust`、`/permissions`、`/add-dir`、`/mcp`、`/hooks`、`/agents`、`/config`、`/doctor`、`/reload`、`/theme`、`/history`、`/copy`、`/changelog`、`/tools-audit`、`/diff`、`/context`、`/cost --all`、`/provider`。
 - **Markdown 管道表格排版**（`markdown_table.rs` 新增，TUI / REPL 共用）：此前模型输出的表格按普通正文逐行画——分隔行 `|---|` 原样留在屏幕上，列宽靠模型自己凑空格，CJK 占两列永远对不齐，超宽时折行从中间切断整行、后续物理行失去列结构。现在识别「表头 + 分隔行」后整块缓冲，按分隔行冒号取左/中/右对齐、按 `unicode-width` 计宽，超宽时最宽列优先收缩并在单元格内折行（词间断行 + CJK 硬折），整表宽度不超过可用宽度；TUI 侧（`tui/table.rs`）套用边框/表头样式，REPL/headless 侧（`formatter.rs`）套 ANSI 或 plain 原样输出；代码块内的表格、表格外的孤立 `|` 仍按普通文本显示，宽度连每列 1 格都放不下时回退为原文。
+- **GUI 内存耗尽防护与分配器级取证**（`gui/src-tauri/src/alloc_guard.rs`、`rawlog.rs` 新增，`crash_log.rs` / `lib.rs` 接入）：Windows 上 Rust 堆分配失败会直接 `abort()`（`0xC0000409` fast-fail，绕过 panic hook、UEF/VEH 与 WER），此前内存紧张时 GUI 就是这样消失的。现在以自定义 `#[global_allocator]` 在启动时逐页触碰预占 64MB 紧急预留：`alloc`/`alloc_zeroed`/`realloc` 返回 null 时先落 `ALLOC_FAIL`（大小/线程/提交余量/返回地址链），释放预留把提交额度还给系统，再按 20ms→500ms 指数退避重试约 58 秒（`ALLOC_RESCUE` / `ALLOC_RECOVERED`，预算耗尽才 `ALLOC_FATAL`）；心跳在水位健康时自动重新武装预留，并在 `MEMORY_PRESSURE` / `MEMORY_RECOVERED` 边沿记录，`HEARTBEAT` 增加 `alloc_live_mb` / `alloc_peak_mb` / `reserve_armed`。另加一条**零分配**的取证通道 `rawlog`（定长栈缓冲 + `CreateFileW`/`WriteFile`），供分配失败与 `STATUS_STACK_OVERFLOW`（新 `NATIVE_STACK_OVERFLOW` 标签）这两种「已经不能再分配」的现场落盘。边界：只管 Rust 堆，WebView2/MSVC C++ 侧 `new` 失败仍由系统 abort；若 58 秒内系统提交额度持续为 0，仍会 abort 并留下 `ALLOC_FATAL` 证据。
 - **输入框内文本选区**（`tui.rs` / `tui/render.rs` / `tui/wrap.rs`）：`Ctrl+A` 全选、鼠标拖选（CJK 按显示列命中、折行后按物理行反查逻辑行）、`Ctrl+C` / `Ctrl+Insert` 复制（保留选区可反复复制）、`Ctrl+X` 剪切（同时进 kill ring，`Ctrl+Y` 贴回）、`Ctrl+V` / `Shift+Insert` 读系统剪贴板（Windows 走 Win32，其他平台回退 `pbpaste`/`wl-paste`/`xclip`/`xsel`）；`Esc` 与方向键收起选区，任何编辑动作先清选区，避免「选区还在、文本已变」的错位。粘贴占位符整体按标记起点着色与复制，与折叠语义一致。
 
 ### 修复
@@ -29,6 +30,7 @@
 - **`/exit` 后重进丢失输入历史**（`tui.rs`）：历史改为落盘并在 `App::new` 载入，`/history` 可查看；测试通过 `history_persist=false` 隔离，避免污染真实用户目录。
 - **日志写进输入框擦不掉**（`crates/sinocode-cli/src/main.rs`）：TUI 独占终端时 tracing 的 stdout layer 会把日志原样写屏，而 ratatui 的差分不知道这些格子被改过，日志行就永久留在输入框里（删不掉、随输入右移）。TUI 模式下不再挂 stdout layer，日志只落文件。
 - **`--max-iterations` 在 TUI 下被丢弃**（`main.rs` / `tui.rs`）：此前 TUI 固定用 config 默认值并额外打印「已忽略」告警；现在参数传入 `run_tui` 落到 `App.max_tool_iterations`，与 REPL/headless 同源（CLI 参数 > `config.agent.max_iterations`）。
+- **右侧圆点导航悬停提示太短**（`gui/src/components/ChatPanel.tsx`）：预览从 15 字扩到 100 字，标签最多 7 行（`-webkit-line-clamp`）宽度上限 200px，并移出按钮独立成层——可拖选文字用 `Ctrl+C` 复制；标签与圆点之间加过桥热区，鼠标滑入不中断悬停，桥上按下/松开不会误触跳转。
 
 ## [1.0.530] — 2026-10-31
 

@@ -14,6 +14,7 @@ use tauri::{Emitter, Manager};
 use tracing_subscriber::prelude::*;
 
 // 自动更新模块（单一状态源 + 原子 rename 下载落盘 + PowerShell 外部安装脚本）
+mod alloc_guard;
 mod commands;
 mod crash_log;
 mod dto;
@@ -23,9 +24,15 @@ mod fs_watch;
 mod instance;
 mod persistence;
 mod plugin_catalog;
+mod rawlog;
 mod state;
 mod update;
 mod window_registry;
+
+/// 分配器级取证：0xC0000409 这类 fast-fail 绕过全部异常处理器与 WER，
+/// 只有分配器自身还能在进程消失前留下 ALLOC_FAIL / ALLOC_DOUBLE_FREE 证据。
+#[global_allocator]
+static GLOBAL_ALLOCATOR: alloc_guard::GuardedAlloc = alloc_guard::GuardedAlloc;
 
 pub(crate) use persistence::{clean_persist_events, compact_large_session_files};
 pub use state::AppState;
@@ -276,6 +283,9 @@ pub fn run() {
     // ── 闪退取证通道（crash.log）──
     // 早于 tracing init：日志系统本身起不来时，这条通道仍然可用。
     crash_log::init();
+    // 紧急预留必须赶在任何业务分配之前：系统提交额度耗尽时，分配失败 →
+    // 释放这段预留 → 退避重试（见 alloc_guard.rs），避免重演 0xC0000409。
+    alloc_guard::arm_reserve();
     crash_log::record_startup();
     // 原生异常（访问违例 / abort / 栈溢出）不经过 panic hook：
     // 顶层异常过滤器负责在进程死前写 NATIVE_CRASH + 落 minidump。

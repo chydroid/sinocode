@@ -10,13 +10,21 @@
 // 结果：历史上多次闪退（含 2026-10-18 09:58 那次）事后拿不到任何证据。
 //
 // 本模块提供一条与 tracing 完全解耦的同步落盘通道，记录：
-//   START / HEARTBEAT / PANIC / NATIVE_CRASH / NATIVE_CONTEXT / NATIVE_PROBE /
+//   START / HEARTBEAT / MEMORY_PRESSURE / MEMORY_RECOVERED / PANIC /
+//   NATIVE_CRASH / NATIVE_CONTEXT / NATIVE_PROBE / NATIVE_STACK_OVERFLOW /
+//   ALLOC_RESERVE / ALLOC_FAIL / ALLOC_RESCUE / ALLOC_RECOVERED / ALLOC_FATAL /
+//   ALLOC_BIG / ALLOC_DOUBLE_FREE /
 //   EXIT_REQUESTED / EXIT / WINDOW_* / PREVIOUS_CRASH / UPDATE / WATCHDOG_*。
 // 「有没有 EXIT 行」正是区分「程序自己退出」与「进程被打死」的判据。
 //
 // NATIVE_CRASH 由 SetUnhandledExceptionFilter 写入（Windows）：panic hook 收不到
 // 访问违例、std::process::abort() 等原生异常，这里在进程死前把异常码/地址写进
 // crash.log，并落一张 minidump（logs/minidumps/，保留最近 5 份）供事后分析。
+//
+// 0xC0000409（__fastfail，int 0x29）不走任何用户态异常分发：UEF / VEH /
+// vectored-continue 实测全部收不到，WER 在本机也不落 dump。这条死法只剩两个
+// 进程内取证点：分配器（ALLOC_*，见 alloc_guard.rs）与栈耗尽专用的 raw 通道
+// （NATIVE_STACK_OVERFLOW，见 rawlog.rs）。
 //
 // WATCHDOG_ARMED / WATCHDOG_EXIT 来自独立进程 sinocode-watchdog.exe（见
 // spawn_exit_watchdog）：fast-fail、外部 TerminateProcess、Job 整体终止这类
@@ -49,6 +57,8 @@ const ENV_DIR: &str = "SINOCODE_CRASH_LOG_DIR";
 
 static FILE: OnceLock<Mutex<File>> = OnceLock::new();
 static RECORDING: AtomicBool = AtomicBool::new(false);
+/// 上一次心跳是否处于「提交额度紧张」：只在边沿写 MEMORY_PRESSURE / MEMORY_RECOVERED
+static MEMORY_PRESSURE: AtomicBool = AtomicBool::new(false);
 
 /// crash.log 路径：与 tracing 日志同目录，便于和 app_YYYY-Www.log 对照排查
 pub fn path() -> PathBuf {
@@ -77,6 +87,9 @@ pub fn init() {
     let _ = std::fs::create_dir_all(&parent);
     if let Ok(file) = OpenOptions::new().create(true).append(true).open(&p) {
         let _ = FILE.set(Mutex::new(file));
+        // 同一路径再开一条「不分配」的 raw 通道：分配失败 / 栈耗尽时
+        // write_line 的 format! 与 Mutex 可能再次崩溃，只有 raw 通道还能落盘。
+        crate::rawlog::init(&p);
     }
     rotate_if_oversized(&parent, &p);
 }
@@ -320,6 +333,10 @@ mod native_crash {
     /// STATUS_ILLEGAL_INSTRUCTION：Arc 计数溢出保护（`lock incq (%rax); jle ud2`）
     /// 和 `debug_assert` 都用这条码。2026-10-30 两次闪退都是它。
     const STATUS_ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
+
+    /// STATUS_STACK_OVERFLOW：栈耗尽。VEH 能拿到它（实测），但此时线程已没有
+    /// 可用栈，write_line 的格式化/加锁都可能二次崩溃，必须走 raw 通道。
+    const STATUS_STACK_OVERFLOW: u32 = 0xC000_00FD;
 
     /// x64 CONTEXT 中通用寄存器的偏移（winnt.h：ContextFlags@0x30 之后按序排列，
     /// Rax@0x88 … R15@0x100，Rip@0x108）。已按 2026-10-30 的 dump 实测校正。
@@ -645,6 +662,27 @@ mod native_crash {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let code = (*record).exception_code;
+        // 栈耗尽：这里线程已经没有可用栈，任何堆分配/加锁都可能二次崩溃。
+        // 只用 raw 通道（定长栈缓冲 + WriteFile）落一行，再交还后续处理器
+        // （Rust 的栈溢出处理器或 UEF 会尝试落 dump）。
+        if code == STATUS_STACK_OVERFLOW {
+            let mut rsp = 0u64;
+            let mut rip = 0u64;
+            if let Some(ctx) = fault_context(info) {
+                rsp = ctx_qword(&ctx, CTX_RSP);
+                rip = ctx_qword(&ctx, CTX_RIP);
+            }
+            crate::rawlog::line(
+                "NATIVE_STACK_OVERFLOW",
+                format_args!(
+                    "thread={} rsp=0x{:016X} rip=0x{:016X}",
+                    GetCurrentThreadId(),
+                    rsp,
+                    rip
+                ),
+            );
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         if !FAILFAST_CODES.contains(&code) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
@@ -861,18 +899,58 @@ fn heartbeat(uptime: Duration) {
                     std::mem::size_of::<ProcessMemoryCounters>() as u32,
                 )
             } != 0;
+            // alloc_live_mb 是分配器自身记账的 Rust 堆活跃字节（见 alloc_guard.rs），
+            // 可与 priv_mb 对照：差距大说明内存不在 Rust 堆上（WebView2/GPU/映射文件）。
+            let (alloc_live, alloc_peak) = (
+                crate::alloc_guard::live_bytes() as u64 / MB,
+                crate::alloc_guard::peak_bytes() as u64 / MB,
+            );
+            let commit_avail_mb = status.ullAvailPageFile / MB;
+            let priv_mb = if proc_ok {
+                proc.pagefile_usage as u64 / MB
+            } else {
+                0
+            };
             write_line(
                 "HEARTBEAT",
                 format_args!(
-                    "up={}s commit_avail_mb={} commit_total_mb={} phys_avail_mb={} priv_mb={} ws_mb={}",
+                    "up={}s commit_avail_mb={} commit_total_mb={} phys_avail_mb={} priv_mb={} ws_mb={} alloc_live_mb={} alloc_peak_mb={} reserve_armed={}",
                     uptime.as_secs(),
-                    status.ullAvailPageFile / MB,
+                    commit_avail_mb,
                     status.ullTotalPageFile / MB,
                     status.ullAvailPhys / MB,
-                    if proc_ok { proc.pagefile_usage as u64 / MB } else { 0 },
+                    priv_mb,
                     if proc_ok { proc.working_set_size as u64 / MB } else { 0 },
+                    alloc_live,
+                    alloc_peak,
+                    crate::alloc_guard::reserve_armed(),
                 ),
             );
+            // 低水位边沿：这是下一次分配失败的前兆，记下当时谁在占内存
+            let low = commit_avail_mb < crate::alloc_guard::PRESSURE_COMMIT_AVAIL_MB;
+            if low && !MEMORY_PRESSURE.swap(true, Ordering::AcqRel) {
+                write_line(
+                    "MEMORY_PRESSURE",
+                    format_args!(
+                        "commit_avail_mb={} priv_mb={} alloc_live_mb={} reserve_armed={}",
+                        commit_avail_mb,
+                        priv_mb,
+                        alloc_live,
+                        crate::alloc_guard::reserve_armed()
+                    ),
+                );
+            } else if !low && MEMORY_PRESSURE.swap(false, Ordering::AcqRel) {
+                write_line(
+                    "MEMORY_RECOVERED",
+                    format_args!("commit_avail_mb={}", commit_avail_mb),
+                );
+            }
+            // 水位健康且预留已被救援用掉 → 重新武装，保证下一次仍有余量可放
+            if commit_avail_mb >= crate::alloc_guard::REARM_COMMIT_AVAIL_MB
+                && !crate::alloc_guard::reserve_armed()
+            {
+                crate::alloc_guard::arm_reserve();
+            }
             return;
         }
     }
@@ -886,6 +964,10 @@ mod tests {
     /// crash.log 必须同步落盘：进程下一秒就 abort 时，缓冲里的记录等于没有记录。
     #[test]
     fn writes_lines_immediately_to_configured_dir() {
+        // init() 会把 raw 通道指向本用例的临时目录；与 alloc_guard 的单测串行
+        let _serial = crate::rawlog::TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let dir = std::env::temp_dir().join(format!("sinocode_crash_log_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::env::set_var(ENV_DIR, &dir);
