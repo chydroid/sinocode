@@ -116,6 +116,7 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
   isStreaming,
   streamingLikelySummary,
   isTurnFinal = false,
+  turnInterrupted = false,
 }: {
   content: string;
   isStreaming: boolean;
@@ -126,6 +127,11 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
    * 包裹的进度/阶段性总结（progressive summary）被误渲染成「任务完成」卡片。
    */
   isTurnFinal?: boolean;
+  /**
+   * 本轮 run 以异常方式终止（error/手动终止/超时/断流）时由收官逻辑标记（chatTransformers）。
+   * 为 true 时总结卡片标题显示「⚠ 任务已中断」而非「✅ 任务完成」——如实反映任务状态。
+   */
+  turnInterrupted?: boolean;
 }) {
   const { t } = useI18n();
   // R-FIX(任务一启动即误判完成)：模型常拿 `<summary-start>` 包装任务**早期**的计划/进展
@@ -137,10 +143,11 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
   //   - 中间模型自带的 `<summary-start>` 进度总结 → 不显示「任务完成」卡片（按普通文本）；
   //   - 真正的收尾总结 → 正常显示「任务完成」卡片，且不受渲染期竞态影响（标记提前打好）。
   const hasSummaryTag = isTaskSummaryContent(content);
-  // 仅「真正收尾」的普通总结（isTurnFinal）或「中断总结」（interrupt-start 属终极停点）渲染为总结卡片；
+  // 仅「真正收尾」的普通总结（isTurnFinal）、「中断总结」（interrupt-start 属终极停点）
+  // 或「异常终止轮的收尾」（turnInterrupted）渲染为总结卡片；
   // 中间模型自带的 <summary-start> 进度总结不会误渲染成「任务完成」。
   const isInterruptContent = isInterruptSummaryContent(content);
-  const isSummary = hasSummaryTag && (isTurnFinal || isInterruptContent);
+  const isSummary = hasSummaryTag && (isTurnFinal || isInterruptContent || turnInterrupted);
   const isInterrupt = isSummary && isInterruptContent;
   const summaryParts = isSummary ? splitSummaryContent(content) : null;
   const lines = content.split("\n");
@@ -197,10 +204,15 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
             )}
             <SummaryDivider />
             {/* 正常完成总结显示「任务完成」标题；中断总结不显示标题，
-                只渲染 body 一行「用户已主动终止」，避免多余输出 */}
+                只渲染 body 一行「用户已主动终止」，避免多余输出；
+                异常终止轮（turnInterrupted）如实显示「任务已中断」，不得沿用完成文案 */}
             {!isInterrupt && (
-              <div className="text-lg font-semibold text-accent mb-2">
-                ✅ {t("chat.summary.done")}
+              <div
+                className={`text-lg font-semibold mb-2 ${
+                  turnInterrupted ? "text-warning" : "text-accent"
+                }`}
+              >
+                {turnInterrupted ? `⚠ ${t("chat.summary.interrupt")}` : `✅ ${t("chat.summary.done")}`}
               </div>
             )}
             <MarkdownContent
@@ -463,6 +475,7 @@ export const MessageItem = memo(
                 isStreaming={!!isStreaming}
                 streamingLikelySummary={streamingLikelySummary}
                 isTurnFinal={item.isTurnFinal}
+                turnInterrupted={item.turnInterrupted}
               />
             </div>
             <div className="flex items-center gap-2 mt-0.5">

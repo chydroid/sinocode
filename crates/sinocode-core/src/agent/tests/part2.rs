@@ -590,6 +590,42 @@ fn test_strip_empty_link_refs_keeps_content_text() {
     assert!(cleaned.contains("完成"), "应保留后置正文");
 }
 
+/// 测试工具调用协议残留剥离（v1.0.533 修复根因）
+///
+/// 用户场景（session_202610301112593100000）：GLM 系模型把内部「函数结果占位」
+/// 模板标签 `<function_results_placeholder/>` 直接打进正文（三处泄露，均伴随真实
+/// 工具调用），原样显示给用户且进历史被下一轮模仿。清洗应移除该标签（含缺 `/`
+/// 的残缺变体），保留正文与其它内容。
+#[test]
+fn test_strip_function_results_placeholder() {
+    let input = concat!(
+        "<git_status>branch: master | last 75c1af57</git_status>\n\n",
+        "先看提交历史里普通提交的信息风格。\n\n",
+        "<function_results_placeholder/>\n\n",
+    );
+    let cleaned = AgentLoop::strip_empty_link_refs(input);
+    assert!(
+        !cleaned.contains("function_results_placeholder"),
+        "应移除 function_results_placeholder 标签"
+    );
+    assert!(
+        cleaned.contains("先看提交历史里普通提交的信息风格"),
+        "应保留正文"
+    );
+
+    // 残缺变体（缺 `/`）同样剥离
+    let cleaned2 =
+        AgentLoop::strip_empty_link_refs("正文一\n<function_results_placeholder>\n正文二");
+    assert!(
+        !cleaned2.contains("function_results_placeholder"),
+        "应移除缺斜杠的残缺变体"
+    );
+    assert!(
+        cleaned2.contains("正文一") && cleaned2.contains("正文二"),
+        "应保留前后正文"
+    );
+}
+
 /// 测试单方括号空链接变体（v1.0.131 修复根因）
 ///
 /// mimo 模型退化时除 `[](pattern:...)` 双括号外，还会输出仅含单个 `[` 的

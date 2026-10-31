@@ -119,6 +119,13 @@ export type ChatDisplayItem = (
        * 只有在显示为 true 的收尾总结上才显示「任务完成」标题/分隔线，中间消息一律按普通文本渲染。
        */
       isTurnFinal?: boolean;
+      /**
+       * 本轮 run 以**异常方式终止**（error 事件收尾 / 手动终止 / 超时 / 断流）时由收官逻辑标记。
+       * 渲染层据此把带 `<summary-start>` 的收尾消息显示为「⚠ 任务已中断」而非「✅ 任务完成」——
+       * 任务没做完就是没做完，不得沿用完成文案（2026-10-31 用户实测反馈）。
+       * 与 isTurnFinal 互斥：finalize/rebuild 在中断路径只打本标志、不打 isTurnFinal。
+       */
+      turnInterrupted?: boolean;
     }
   | ToolCallDisplayItem
   | AskUserDisplayItem
@@ -756,6 +763,11 @@ export function rebuildDisplayItemsFromEvents(
   let sawToolCall = false;
   // 记录「工具调用之后流出」的助手消息在 items 中的索引（即任务总结），用于结束时光注 <summary-start>
   let summaryAssistantIdx = -1;
+  // 最后一个 user 之后是否出现过 error 终止事件。前端语义里 error 即本轮终止
+  // （useAgent 收到 error 立即 isRunning=false），重载时据此把最后一轮标记为
+  // 「中断」而非「任务完成」，与实时 finalize 的 interrupted 口径对齐。
+  // 手动终止走 <interrupt-start> 内容标记（isInterruptSummaryContent），不依赖此标志。
+  let errorAfterLastUser = false;
 
   const flushAssistant = () => {
     if (!currentBuilder) return;
@@ -780,6 +792,7 @@ export function rebuildDisplayItemsFromEvents(
     switch (event.type) {
       case "user":
         flushAssistant();
+        errorAfterLastUser = false;
         items.push({
           type: "user",
           content: event.content || "",
@@ -940,6 +953,7 @@ export function rebuildDisplayItemsFromEvents(
         flushAssistant();
         // 任务终止：将残留的 running 工具卡片标记为 interrupted
         markRunningToolsInterrupted(items);
+        errorAfterLastUser = true;
         items.push({ type: "error", content: event.content || "未知错误" });
         break;
       case "warning":
@@ -1057,7 +1071,8 @@ export function rebuildDisplayItemsFromEvents(
               if (last.type === "assistant") {
                 const partial = isPartialCompletionClaim(last.content, allUserTexts);
                 const terminal = isTerminalCompletionContent(last.content);
-                shouldAddCard = terminal && !partial;
+                // error 终止后即使补发 done 也不加「任务完成」卡片（异常终止不是完成）
+                shouldAddCard = terminal && !partial && !errorAfterLastUser;
               }
             }
           }
@@ -1090,15 +1105,32 @@ export function rebuildDisplayItemsFromEvents(
     const actuallyTerminal = terminal && !isPartial;
     const shouldInject =
       actuallyTerminal &&
+      !errorAfterLastUser &&
       !last.content.trimStart().startsWith("<summary-start>") &&
       !last.content.trimStart().startsWith("<interrupt-start>");
-    // 只有真正的终态总结才标记 isTurnFinal 并注入 <summary-start>
-    if (actuallyTerminal) {
+    // 只有真正的终态总结才标记 isTurnFinal 并注入 <summary-start>；
+    // 以 error 终止的最后一轮不判完成（下方统一打 turnInterrupted）
+    if (actuallyTerminal && !errorAfterLastUser) {
       items[summaryAssistantIdx] = {
         ...last,
         isTurnFinal: true,
         ...(shouldInject ? { content: `<summary-start>\n${last.content}` } : {}),
       };
+    }
+  }
+
+  // ── 重载路径的「中断」标记 ──
+  // 最后一轮以 error 事件收尾（异常终止）→ 给最后一条助手消息打 turnInterrupted：
+  // 若模型中断前已自行输出 <summary-start>（摘要流到一半断掉），渲染层显示
+  // 「⚠ 任务已中断」卡片而非「✅ 任务完成」；无 summary 标志时按普通文本渲染，
+  // 错误详情由 error 条目本身承担。
+  if (errorAfterLastUser) {
+    const lastAssistantIdx = [...items.keys()].reverse().find((i) => items[i].type === "assistant");
+    if (lastAssistantIdx !== undefined) {
+      const last = items[lastAssistantIdx];
+      if (last.type === "assistant") {
+        items[lastAssistantIdx] = { ...last, turnInterrupted: true };
+      }
     }
   }
 
@@ -1834,6 +1866,24 @@ export function finalizeFinishedTurn(
             out = copy;
           }
         }
+      }
+    }
+  }
+
+  // 1.5) 中断轮如实标记（v1.0.533）：本轮 run 以中断/异常收尾时，给最后一条助手消息打
+  // turnInterrupted——若模型断流前已自行输出 <summary-start>（摘要写到一半断掉），
+  // 渲染层据此显示「⚠ 任务已中断」而非「✅ 任务完成」；无 summary 标志时按普通文本
+  // 渲染，中断原因由 ⚠ 横幅承担。手动终止的后端会注入 <interrupt-start> 中断总结
+  // （isInterruptSummaryContent 路径，渲染为无标题中断卡），本标志覆盖的是后端
+  // 没来得及注入中断总结的异常终止场景。
+  if (endedByInterrupt) {
+    const lastAssistantIdx = [...out.keys()].reverse().find((i) => out[i].type === "assistant");
+    if (lastAssistantIdx !== undefined) {
+      const last = out[lastAssistantIdx];
+      if (last.type === "assistant") {
+        const copy = out.slice();
+        copy[lastAssistantIdx] = { ...last, turnInterrupted: true };
+        out = copy;
       }
     }
   }

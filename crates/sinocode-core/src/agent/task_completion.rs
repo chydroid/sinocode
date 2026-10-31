@@ -1130,6 +1130,15 @@ impl AgentLoop {
         // auto_capture 记忆沉淀三处，切断「推理原文进历史→下一轮继续模仿→沉淀进
         // MEMORY.md 反哺提示词」的反馈循环。
         let s = Self::strip_self_authored_reasoning_blocks(content);
+        // v1.0.533：剥离模型工具调用协议残留 <function_results_placeholder/>。GLM 系
+        // 模型偶尔把内部「函数结果占位」模板标签直接打进正文（实证会话
+        // session_202610301112593100000 三处泄露，均伴随真实工具调用）。不剥离会原样
+        // 显示给用户，还会进历史被下一轮模仿（反馈循环，理由同上方 v1.0.487）。
+        // 自闭合与缺 `/` 的残缺变体一并处理；该标签在合法代码/文档中几乎不可能出现，
+        // 不做围栏感知（与下方空链接剥离同级风险）。
+        let s = s
+            .replace("<function_results_placeholder/>", "")
+            .replace("<function_results_placeholder>", "");
         let s = Self::normalize_summary_tag_dialect(&s);
         let s = s.replace('\u{FFFC}', "");
         let s = re1.replace_all(&s, "").to_string();

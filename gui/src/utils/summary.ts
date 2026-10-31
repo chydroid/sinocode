@@ -176,7 +176,13 @@ export function stripSummaryMarkers(content: string): string {
     .replace(/<\/?(?:summary|interrupt)[-_](?:start|end)\s*/g, "")
     // v1.0.476：裸 <summary>/</summary>（模型把 <summary-start> 退化写成 <summary>）。
     // 注意正则要求标签名后立即闭合，不会误伤 <summary-start>/<summary-end>。
-    .replace(/<\/?summary\s*>\s*/g, "");
+    .replace(/<\/?summary\s*>\s*/g, "")
+    // v1.0.533：剥离模型工具调用协议残留 <function_results_placeholder/>（GLM 系模型
+    // 把内部「函数结果占位」模板标签直接打进正文，实证 session_202610301112593100000
+    // 三处泄露）。后端 task_completion 清洗链已同步剥离并切断进历史→被下一轮模仿的
+    // 反馈环；此处覆盖旧会话重载与流式渲染两条后端管不到的路径。自闭合与残缺
+    // （缺 `/`）变体一并处理；该标签在合法代码/文档中几乎不可能出现，不做围栏感知。
+    .replace(/<function_results_placeholder\s*\/?\s*>\s*/g, "");
 }
 
 /// 移除总结正文**开头**的「任务完成」标题行（一级/多级 Markdown 标题、加粗、或裸文字行）。

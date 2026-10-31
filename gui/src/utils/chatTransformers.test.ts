@@ -1503,6 +1503,47 @@ describe("appendEvents", () => {
     expect(last.content.trimStart().startsWith("<summary-start>")).toBe(true);
   });
 
+  it("v1.0.533：finalizeFinishedTurn 中断轮打标 turnInterrupted 且不判任务完成", () => {
+    // 模拟异常终止：模型断流前已自行输出 <summary-start>（摘要写到一半），
+    // 收官时 interrupted=true——不得判完成，须标记 turnInterrupted
+    const base: ChatDisplayItem[] = [
+      { type: "user", content: "帮我修复 bug" },
+      { type: "tool_call", call_id: "c1", tool_name: "edit_file", status: "success" },
+      { type: "assistant", content: "<summary-start>\n## 任务完成\n主体功能已修复，剩余：…（断流）" },
+    ];
+    const finalized = finalizeFinishedTurn(base, undefined, { interrupted: true });
+    const assistants = finalized.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    const last = assistants[assistants.length - 1];
+    expect(last.turnInterrupted).toBe(true);
+    expect(last.isTurnFinal).not.toBe(true);
+    // 不重复注入 <summary-start>（模型已自带）
+    expect(last.content.split("<summary-start>").length - 1).toBe(1);
+    // 不追加 task_summary 卡片
+    expect(finalized.some((i) => i.type === "task_summary")).toBe(false);
+  });
+
+  it("v1.0.533：事件流重载时 error 终止的最后一轮打标 turnInterrupted", () => {
+    // 模拟重载：本轮以 error 事件终止（无正常 done 收尾），模型断流前已输出 summary 标志
+    const events = [
+      makeEvent({ type: "user", content: "帮我修复 bug" }),
+      makeEvent({ type: "tool_call_started", call_id: "c1", tool_name: "edit_file" }),
+      makeEvent({
+        type: "token",
+        content: "<summary-start>\n## 任务完成\n主体功能已修复（断流）",
+      }),
+      makeEvent({ type: "error", content: "provider stream dropped" }),
+    ];
+    const items = rebuildDisplayItemsFromEvents(events);
+    const assistants = items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    const last = assistants[assistants.length - 1];
+    expect(last.turnInterrupted).toBe(true);
+    expect(last.isTurnFinal).not.toBe(true);
+  });
+
   it("正常流式：inference_complete 内容已由 token 承载时不重复渲染", () => {
     // 正常流程中正文已通过 token 事件流式输出，inference_complete 只是标记，
     // 不应把完整正文再渲染一遍导致重复

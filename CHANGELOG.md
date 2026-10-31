@@ -6,6 +6,18 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.533] — 2026-10-31
+
+三处对话流忠实度修复，均来自用户实测反馈（session_202610301112593100000）：模型工具协议残留标签泄露进聊天正文、任务异常中断后收官误报「✅ 任务完成」，以及右侧圆点导航标签会误触发邻居圆点的标签。
+
+### 修复
+
+- **`<function_results_placeholder/>` 标签泄露**（`crates/sinocode-core/src/agent/task_completion.rs`、`gui/src/utils/summary.ts`）：GLM 系模型偶尔把内部「函数结果占位」模板标签直接打进正文（实测 3 处泄露，均伴随真实工具调用），代码中并无此字符串——纯模型侧协议残留。后端在所有写历史路径的统一清洗入口（`strip_empty_link_refs`，即 v1.0.487 剥 `<system-reasoning>` 的同一挂钩点）剥离自闭合与缺 `/` 残缺变体，切断「泄露进历史→下一轮模仿→沉淀反哺」的反馈环；前端 `stripSummaryMarkers`（assistant 正文渲染统一出口）同步兜底，已落盘的旧泄露在重载/流式渲染时一并遮蔽。
+- **异常中断误报任务完成**（`gui/src/hooks/useAgent.ts`、`chatTransformers.ts`、`chat/message-item.tsx`）：run 以 error 事件终止时前端不设中断原因，收官 `finalizeFinishedTurn` 的中断口径（`interruptReason != null`）失守，把断流轮次当正常完成——注入 `<summary-start>` 并打 `isTurnFinal`，渲染出「✅ 任务完成」卡（logo+渐隐线）。现在：error 分支补设中断原因（截 200 字并持久化，重开应用可恢复 ⚠ 横幅）；finalize 中断时给最后一条助手消息打 `turnInterrupted` 标记（不判完成、不注入完成标志、不追加完成卡片）；会话重载按「最后一个 user 之后出现 error 终止事件」重导同一标记，error 后补发的 done 也不再追加完成卡片；渲染层带 summary 标志的中断轮如实显示「⚠ 任务已中断」（warning 色，复用既有 i18n 键）。手动终止路径原本即诚实（后端注入 `<interrupt-start>` 中断卡 + ⚠ 横幅），不受影响。
+- **圆点导航标签误触发邻居**（`gui/src/components/ChatPanel.tsx`）：悬停标签改为可交互后，隐藏态（opacity-0）标签仍参与鼠标命中，而相邻标签盒子垂直方向大量重叠（最多 7 行 ≈130px vs 22px 圆点间距），命中被 DOM 更靠后的邻居隐藏标签截走——表现为「当前标签消失、其它圆点的标签弹出」；40px 高的过桥热区也与相邻圆点的桥重叠。修复：隐藏态 `pointer-events-none`、仅显示后（group-hover）可交互；桥高缩至与按钮同高（16px < 22px 间距）。悬停语义不变：标签仅在悬停对应圆点时出现，滑入标签全程悬停不中断，可拖选后 Ctrl+C 复制。
+
+验证：`cargo test -p sinocode-core --lib` 清洗链 7 项全过（含新增 `test_strip_function_results_placeholder`）；改动 `.rs` 文件 `rustfmt --check` 干净；`cargo clippy -p sinocode-core --lib` 无新告警；`npx tsc --noEmit` 干净。GUI 新增 2 个 vitest 用例（finalize 中断打标 / 事件流重载 error 打标）。
+
 ## [1.0.532] — 2026-10-31
 
 设置页「已配置提供商」列表的视觉降噪。「已验证」文字徽章改为对号图标（`FiCheck`，保留绿色胶囊底与 `title`/`aria-label`，悬停与读屏信息不丢，20px 与相邻文本徽章等高）；删除非默认项的「回退N」徽章——回退次序已由左侧序号（★ / 2、3…）与表头、底部说明承载，徽章属于重复表达。「未验证」红色徽章维持原样。

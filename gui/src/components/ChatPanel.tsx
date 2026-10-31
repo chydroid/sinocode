@@ -3872,17 +3872,22 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                   />
                 </button>
                 {/* 过桥热区：盖住圆点与标签之间的 4px 空隙，鼠标从圆点滑入标签全程悬停不中断。
-                    必须放在 button 之外（本 wrapper 之内）：桥上按下/松开不会触发跳转点击。 */}
+                    必须放在 button 之外（本 wrapper 之内）：桥上按下/松开不会触发跳转点击。
+                    高度与按钮同高（16px < 22px 圆点间距）：相邻圆点的桥互不重叠，
+                    否则在圆点上/下沿悬停会命中邻居的桥、误触发邻居的标签。 */}
                 <span
                   aria-hidden
-                  className="absolute right-full top-1/2 -translate-y-1/2 h-10 w-1"
+                  className="absolute right-full top-1/2 -translate-y-1/2 h-4 w-1"
                 />
                 {/* 悬停标签：前 100 字，-webkit-line-clamp 硬截断最多 7 行。
                     在 button 之外故可拖选文字且不会误触跳转；选后用系统快捷键（Ctrl+C）复制。
+                    隐藏态必须 pointer-events-none：相邻标签的盒子垂直方向大量重叠，
+                    若隐藏标签仍可命中，悬停会被 DOM 更靠后的邻居标签截走，
+                    表现为「当前标签消失、其它圆点的标签弹出」。仅在显示后（group-hover）才可交互。
                     w-max + max-w-[200px]：短文本按内容收缩，长文本按 ~15 字/行折行（100 字 ≈ 7 行）；
                     mr-1 = 标签右缘离按钮盒 4px；标签仅在悬停可见，此时圆点放大到 12px
                     （可见边缘距按钮盒 2px），故标签右缘离小圆点恰为 6px。 */}
-                <span className="absolute right-full top-1/2 -translate-y-1/2 mr-1 w-max max-w-[200px] rounded bg-surface border border-border px-2 py-1 text-xs text-text shadow select-text break-words opacity-0 group-hover:opacity-100 transition-opacity [display:-webkit-box] [-webkit-box-orient:vertical] [-webkit-line-clamp:7] overflow-hidden">
+                <span className="absolute right-full top-1/2 -translate-y-1/2 mr-1 w-max max-w-[200px] rounded bg-surface border border-border px-2 py-1 text-xs text-text shadow select-text break-words opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto transition-opacity [display:-webkit-box] [-webkit-box-orient:vertical] [-webkit-line-clamp:7] overflow-hidden">
                   {pos.preview}
                 </span>
               </div>

@@ -450,6 +450,17 @@ export function useAgent() {
             isRunningRef.current = false;
             reviewIndexRef.current = 0;
             setActiveReview(null);
+            // v1.0.533：error 终止也必须落中断原因——收官 finalize 的 interrupted
+            // 口径是 interruptReason != null，漏设会把异常终止的轮次当正常完成，
+            // 给出「✅ 任务完成」卡片（用户实测：任务中途断流仍显示任务完成）。
+            // 原因截断到 200 字，避免超长错误刷爆 ⚠ 横幅。
+            {
+              const reason = String(streamEvent.content || "").trim() || "执行异常中断";
+              const short = reason.length > 200 ? `${reason.slice(0, 200)}…` : reason;
+              setInterruptReason(short);
+              // 持久化中断原因，重开应用后仍能恢复提示（与超时路径同口径）
+              invoke("set_session_interrupt", { reason: short }).catch(() => {});
+            }
             // 同步冲刷 pending 事件（含 error）：确保终止事件在 isRunning=false 触发
             // 的前端清理（ChatPanel 会清空 streamingAssistant）之前被 appendEvents 处理，
             // 否则流式累积的正文会被丢弃——任务结束实时看不到总结，重开软件才可见。
