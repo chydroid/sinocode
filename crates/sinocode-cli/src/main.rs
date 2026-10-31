@@ -79,6 +79,7 @@ mod commands;
 mod formatter;
 mod interactive;
 mod logging;
+mod markdown_table;
 mod repl;
 mod runtime;
 mod slash;

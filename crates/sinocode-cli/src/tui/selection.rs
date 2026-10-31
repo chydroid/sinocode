@@ -193,7 +193,7 @@ fn finish_span(style: Style, text: String, selected: bool) -> Span<'static> {
 }
 
 /// 选区高亮背景（与搜索高亮区分）
-const SELECTION_BG: Color = Color::DarkGray;
+pub(super) const SELECTION_BG: Color = Color::DarkGray;
 
 #[cfg(test)]
 mod tests {

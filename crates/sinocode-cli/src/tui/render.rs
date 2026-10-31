@@ -36,6 +36,17 @@ pub(super) struct FrameInfo {
     pub viewport_rows: u16,
     /// 对话区内容矩形（滚动条就贴在它最右列）
     pub chat_inner: Rect,
+    /// 输入框内容区（鼠标拖选命中用）
+    pub input_view: InputView,
+}
+
+/// 输入框内容区几何：文本矩形 + 当前视口滚动行
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct InputView {
+    /// 输入文本的可用矩形（不含边框与左右留白）
+    pub text_rect: Rect,
+    /// 内容向上滚出的行数（命中反查要加回来）
+    pub scroll: usize,
 }
 
 /// 渲染 TUI 界面（`tui` 每帧调这一个入口，其余函数都是它的内部构件）
@@ -94,7 +105,7 @@ pub(super) fn ui(f: &mut Frame, app: &App) -> FrameInfo {
     if show_approval {
         ApprovalBar.render(f, left_layout[2], app);
     }
-    EditorHost.render(f, left_layout[3], app);
+    let input_view = render_input_box(f, left_layout[3], app);
     ShortcutBar.render(f, left_layout[4], app);
 
     // 右侧面板（Component，按需绘制）
@@ -115,6 +126,7 @@ pub(super) fn ui(f: &mut Frame, app: &App) -> FrameInfo {
             width: chat_area.width,
             height: chat_area.height.saturating_sub(1),
         },
+        input_view,
     }
 }
 
@@ -142,14 +154,6 @@ pub(super) struct ApprovalBar;
 impl Component for ApprovalBar {
     fn render(&self, f: &mut Frame, area: Rect, app: &App) {
         render_approval_bar(f, area, app);
-    }
-}
-
-/// 输入框宿主（Pi `EditorHost`）：多行编辑缓冲 + 光标 + 粘贴占位渲染
-pub(super) struct EditorHost;
-impl Component for EditorHost {
-    fn render(&self, f: &mut Frame, area: Rect, app: &App) {
-        render_input_box(f, area, app);
     }
 }
 
@@ -466,34 +470,70 @@ const INPUT_MAX_HEIGHT: u16 = 8;
 ///
 /// 折叠的粘贴（§9.23）在缓冲里是私用区标记，这里走显示投影换成
 /// `[粘贴 N 行]` 并单独着色——占位符一眼可辨，且不泄漏标记字节。
+/// 输入选区（`App::input_selection_range`）在投影后的文本上按原文下标
+/// 着背景：占位符整体按标记起点归属，与复制/剪切取到的区间一致。
 fn input_logical_rows(app: &App) -> Vec<rows::CachedRow> {
     let style = match app.input_mode {
         InputMode::Normal => Style::default().fg(Color::DarkGray),
         InputMode::Editing => Style::default().fg(Color::White),
     };
     let label_style = Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM);
-    app.input
-        .split('\n')
-        .map(|line| {
-            let proj = app.pasted.project(line);
-            if proj.marks.is_empty() {
-                return rows::CachedRow::styled(style, line);
+    let selection = app.input_selection_range();
+
+    let mut out = Vec::new();
+    let mut line_base = 0usize;
+    for line in app.input.split('\n') {
+        out.push(input_row(
+            app,
+            line,
+            line_base,
+            style,
+            label_style,
+            selection.as_ref(),
+        ));
+        line_base += line.len() + 1;
+    }
+    out
+}
+
+/// 一条逻辑行的显示行（投影 + 占位符/选区着色）
+fn input_row(
+    app: &App,
+    line: &str,
+    line_base: usize,
+    style: Style,
+    label_style: Style,
+    selection: Option<&std::ops::Range<usize>>,
+) -> rows::CachedRow {
+    if selection.is_none() && !line.contains('\u{E000}') {
+        // 快路径：无选区、无折叠标记 → 单 span，不逐字符重排
+        let proj = app.pasted.project(line);
+        return rows::CachedRow::styled(style, proj.text);
+    }
+    let proj = app.pasted.project(line);
+    if proj.text.is_empty() {
+        return rows::CachedRow::empty();
+    }
+    let mut spans: Vec<(Style, String)> = Vec::new();
+    for (display_pos, ch) in proj.text.char_indices() {
+        let raw = line_base + proj.map[display_pos];
+        // 占位符内部一律按标记起点着色（map 已把内部下标映射回起点）
+        let in_mark = proj
+            .marks
+            .iter()
+            .any(|&(from, to)| display_pos >= from && display_pos < to);
+        let mut cell_style = if in_mark { label_style } else { style };
+        if let Some(sel) = selection {
+            if raw >= sel.start && raw < sel.end {
+                cell_style = cell_style.bg(selection::SELECTION_BG);
             }
-            let mut spans: Vec<(Style, String)> = Vec::new();
-            let mut pos = 0;
-            for &(from, to) in &proj.marks {
-                if from > pos {
-                    spans.push((style, proj.text[pos..from].to_string()));
-                }
-                spans.push((label_style, proj.text[from..to].to_string()));
-                pos = to;
-            }
-            if pos < proj.text.len() {
-                spans.push((style, proj.text[pos..].to_string()));
-            }
-            rows::CachedRow::of(spans)
-        })
-        .collect()
+        }
+        match spans.last_mut() {
+            Some((last, text)) if *last == cell_style => text.push(ch),
+            _ => spans.push((cell_style, ch.to_string())),
+        }
+    }
+    rows::CachedRow::of(spans)
 }
 
 /// 输入框内容区宽度（与渲染共用同一口径）
@@ -533,7 +573,8 @@ fn input_cursor_phys(app: &App, width: usize, mapping: &[usize]) -> (usize, usiz
     (mapping[logical_row] + prefix_rows.len() - 1, col)
 }
 
-fn render_input_box(f: &mut Frame, area: Rect, app: &App) {
+/// 画输入框；返回文本区几何（鼠标命中/选区拖拽要用与渲染同源的坐标）
+fn render_input_box(f: &mut Frame, area: Rect, app: &App) -> InputView {
     let mut title = match app.input_mode {
         InputMode::Normal => String::from(" 按 i 进入编辑模式 "),
         InputMode::Editing => {
@@ -589,6 +630,16 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) {
     if app.input_mode == InputMode::Editing {
         let cursor_row = phys_cursor.saturating_sub(scroll) as u16;
         f.set_cursor_position((input_area.x + col as u16, input_area.y + 1 + cursor_row));
+    }
+
+    InputView {
+        text_rect: Rect {
+            x: input_area.x,
+            y: input_area.y + 1,
+            width: input_area.width,
+            height: visible as u16,
+        },
+        scroll,
     }
 }
 

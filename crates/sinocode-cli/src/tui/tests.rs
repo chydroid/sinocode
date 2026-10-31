@@ -801,6 +801,160 @@ fn placeholder_is_edited_and_deleted_as_one_unit() {
     );
 }
 
+// ── 输入框选区（Ctrl+A / 鼠标拖选 / Ctrl+C / Ctrl+X）──
+
+fn seed_input_view(app: &mut App, x: u16, y: u16, width: u16, height: u16) {
+    app.input_view = Some(render::InputView {
+        text_rect: Rect {
+            x,
+            y,
+            width,
+            height,
+        },
+        scroll: 0,
+    });
+}
+
+#[test]
+fn ctrl_a_selects_all_and_typing_replaces_selection() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    let text = "hello 世界";
+    set_input(&mut app, text, text.len());
+
+    app.handle_key_event(ctrl(KeyCode::Char('a')), &tx);
+    assert_eq!(app.input_selection_range(), Some(0..text.len()));
+    assert_eq!(app.cursor_position, text.len(), "全选后光标停在末尾");
+
+    app.handle_key_event(key(KeyCode::Char('x')), &tx);
+    assert_eq!(app.input, "x", "输入字符应替换整个选区");
+    assert_eq!(app.cursor_position, 1);
+    assert!(app.input_selection.is_none(), "替换后选区必须清掉");
+}
+
+#[test]
+fn ctrl_x_cuts_selection_to_kill_ring_and_undo_restores() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    set_input(&mut app, "alpha beta", "alpha beta".len());
+
+    app.handle_key_event(ctrl(KeyCode::Char('a')), &tx);
+    app.handle_key_event(ctrl(KeyCode::Char('x')), &tx);
+    assert_eq!(app.input, "", "剪切应删掉整个选区");
+    assert_eq!(
+        app.kill_ring.peek(),
+        Some("alpha beta"),
+        "剪下的内容进 kill ring"
+    );
+    assert!(app.input_selection.is_none());
+    assert!(
+        app.status_flash
+            .as_deref()
+            .is_some_and(|s| s.contains("已剪切")),
+        "剪切要有瞬时反馈: {:?}",
+        app.status_flash
+    );
+
+    // Ctrl+Y 贴回，再撤销贴回
+    app.handle_key_event(ctrl(KeyCode::Char('y')), &tx);
+    assert_eq!(app.input, "alpha beta");
+    app.handle_key_event(ctrl(KeyCode::Char('z')), &tx);
+    assert_eq!(app.input, "", "撤销贴回回到剪切后的状态");
+}
+
+#[test]
+fn ctrl_c_copies_input_selection_and_keeps_it() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    set_input(&mut app, "abcdef", 6);
+
+    app.handle_key_event(ctrl(KeyCode::Char('a')), &tx);
+    app.handle_key_event(ctrl(KeyCode::Char('c')), &tx);
+    assert_eq!(app.input_selection_range(), Some(0..6), "复制保留选区");
+    assert!(
+        app.status_flash
+            .as_deref()
+            .is_some_and(|s| s.contains("已复制")),
+        "复制要有瞬时反馈: {:?}",
+        app.status_flash
+    );
+}
+
+#[test]
+fn esc_and_arrows_collapse_input_selection() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    set_input(&mut app, "abcdef", 6);
+
+    app.handle_key_event(ctrl(KeyCode::Char('a')), &tx);
+    app.handle_key_event(key(KeyCode::Left), &tx);
+    assert!(app.input_selection.is_none());
+    assert_eq!(app.cursor_position, 0, "左键收缩到选区起点");
+
+    app.handle_key_event(ctrl(KeyCode::Char('a')), &tx);
+    app.handle_key_event(key(KeyCode::Esc), &tx);
+    assert!(app.input_selection.is_none(), "Esc 只清选区");
+    assert_eq!(app.input, "abcdef", "Esc 不删文本");
+    assert_eq!(
+        app.input_mode,
+        InputMode::Editing,
+        "有内容时 Esc 不退出编辑"
+    );
+}
+
+#[test]
+fn mouse_drag_selects_input_text_by_display_columns() {
+    let mut app = test_app();
+    set_input(&mut app, "hello world", 0);
+    seed_input_view(&mut app, 1, 2, 40, 1);
+
+    app.handle_mouse_event(mouse_at(MouseEventKind::Down(MouseButton::Left), 1, 2));
+    app.handle_mouse_event(mouse_at(MouseEventKind::Drag(MouseButton::Left), 6, 2));
+    assert_eq!(
+        app.input_selection_range(),
+        Some(0..5),
+        "拖到第 5 显示列应选中 hello"
+    );
+    app.handle_mouse_event(mouse_at(MouseEventKind::Up(MouseButton::Left), 6, 2));
+    assert!(
+        app.input_selection_range().is_some(),
+        "松开后选区保留（Ctrl+C 再复制）"
+    );
+    assert_eq!(app.input_mode, InputMode::Editing, "点进输入框即聚焦编辑");
+}
+
+#[test]
+fn mouse_drag_hit_tests_cjk_by_display_width() {
+    let mut app = test_app();
+    set_input(&mut app, "中文测试", 0);
+    seed_input_view(&mut app, 0, 0, 40, 1);
+
+    app.handle_mouse_event(mouse_at(MouseEventKind::Down(MouseButton::Left), 0, 0));
+    // 显示列 4 = 第三个汉字「测」的起始列（每字 2 列）
+    app.handle_mouse_event(mouse_at(MouseEventKind::Drag(MouseButton::Left), 4, 0));
+    assert_eq!(
+        app.input_selection_range(),
+        Some(0..6),
+        "两个汉字占 4 显示列 = 6 字节"
+    );
+}
+
+#[test]
+fn mouse_hit_test_maps_wrapped_physical_rows_back_to_logical_lines() {
+    let mut app = test_app();
+    set_input(&mut app, "abcd\nefgh", 0);
+    // 宽 2：第一逻辑行折成 ab / cd 两行，第二逻辑行从第 3 物理行开始
+    seed_input_view(&mut app, 0, 0, 2, 4);
+
+    app.handle_mouse_event(mouse_at(MouseEventKind::Down(MouseButton::Left), 0, 0));
+    app.handle_mouse_event(mouse_at(MouseEventKind::Drag(MouseButton::Left), 0, 2));
+    assert_eq!(
+        app.input_selection_range(),
+        Some(0..5),
+        "第 3 物理行首列 = 第二逻辑行行首（'e' 的字节偏移 5）"
+    );
+}
+
 #[tokio::test]
 async fn sending_expands_the_placeholder_into_the_message() {
     let mut app = test_app();
@@ -1632,6 +1786,7 @@ async fn agent_loop_asks_before_running_an_ask_rule_tool() {
         "fake-model".to_string(),
         1024,
         5,
+        None,
         tx,
         None,
         None,
@@ -1724,6 +1879,7 @@ async fn agent_loop_feeds_rejection_back_to_the_model() {
         "fake-model".to_string(),
         1024,
         5,
+        None,
         tx,
         None,
         None,
@@ -1815,6 +1971,7 @@ async fn agent_loop_path_grant_unblocks_only_the_named_file() {
         "fake-model".to_string(),
         1024,
         5,
+        None,
         tx,
         None,
         None,
@@ -1992,6 +2149,7 @@ async fn steer_injects_queued_message_at_tool_boundary() {
         "fake-model".to_string(),
         1024,
         5,
+        None,
         tx,
         None,
         None,
@@ -2236,6 +2394,7 @@ async fn run_agent_loop_syncs_history_and_does_not_duplicate_streamed_final() {
         "fake-model".to_string(),
         1024,
         5,
+        None,
         tx,
         None,
         None,
@@ -2406,7 +2565,7 @@ fn expand_does_not_reinterpret_user_pasted_sentinel_sequence() {
 
     // 在真标记后面补两段用户内容：纯 `{id}` 形态 + 带伪造口令的完整形态
     app.input.push('\u{E000}');
-    app.input.push_str("0");
+    app.input.push('0');
     app.input.push('\u{E001}');
     app.input.push('\u{E000}');
     app.input.push_str("0:ffffff");
@@ -2426,8 +2585,8 @@ fn expand_does_not_reinterpret_user_pasted_sentinel_sequence() {
 
 // ── TUI 斜杠命令（对标 pi 的 TUI 命令层）──
 
-#[test]
-fn tui_slash_commands_handled_locally_without_llm() {
+#[tokio::test]
+async fn tui_slash_commands_handled_locally_without_llm() {
     // 本地命令（/help /clear /cost）由 TUI 直接处理、不发给模型；
     // 会话类（/rewind）明确告知不支持；/quit 返回 false 供主循环退出。
     let mut app = test_app();
@@ -2455,11 +2614,14 @@ fn tui_slash_commands_handled_locally_without_llm() {
         .as_text()
         .contains("消费账本"));
 
-    // 会话类命令：明确告知不支持（含命令名）
-    assert!(app.handle_tui_slash("/rewind", &tx));
-    let unknown = app.messages.last().unwrap().content.as_text().to_string();
-    assert!(unknown.contains("TUI 暂不支持"), "实有: {unknown}");
-    assert!(unknown.contains("/rewind"));
+    // 需要外部基础设施的命令：不再笼统「暂不支持」，而是给出精确 CLI 指引
+    assert!(app.handle_tui_slash("/import foo.jsonl", &tx));
+    let guidance = app.messages.last().unwrap().content.as_text().to_string();
+    assert!(guidance.contains("需要 CLI"), "实有: {guidance}");
+    assert!(guidance.contains("import"), "实有: {guidance}");
+
+    // 会话/检查点命令已本地接管（异步执行，不再落到「未知命令」）
+    assert!(app.handle_tui_slash("/rewind list", &tx));
 
     // /quit：返回 false（主循环据此退出）
     assert!(!app.handle_tui_slash("/quit", &tx));
@@ -2492,6 +2654,245 @@ fn model_command_switches_model_name() {
     let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
     app.handle_tui_slash("/model gpt-x", &tx);
     assert_eq!(app.model_name, "gpt-x", "/model 应切换模型名");
+}
+
+#[test]
+fn command_catalog_has_no_duplicate_names_or_aliases() {
+    // 目录是单一事实源：重名会让 `canonical()` 只命中第一条，后一条永远
+    // 无法通过名称触发（补全里出现、按下去却是另一个命令）。
+    let mut seen: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for spec in commands::COMMANDS {
+        for name in std::iter::once(spec.name).chain(spec.aliases.iter().copied()) {
+            if let Some(previous) = seen.insert(name, spec.name) {
+                panic!(
+                    "命令名/别名重复：{name} 同时属于 /{previous} 与 /{}",
+                    spec.name
+                );
+            }
+        }
+    }
+    // 规范名必须能在补全池里被检索到
+    let names = commands::all_names();
+    for spec in commands::COMMANDS {
+        assert!(names.contains(&spec.name), "补全池缺少 /{}", spec.name);
+    }
+}
+
+#[test]
+fn every_local_command_has_a_dedicated_handler_arm() {
+    // 目录里标成 `Local` 的命令若在 `run_local_command` 里没有对应 arm，按下
+    // 去只会落到兜底分支说「尚未在 TUI 中实现」——`/help` 里写着本地执行、
+    // 实际什么都没发生。反向也要查：arm 指向目录里不存在的命令（改名后漏改
+    // 分发）会让一条命令永远不可达。
+    let source = include_str!("commands.rs");
+    let body_start = source
+        .find("fn run_local_command(")
+        .expect("run_local_command 应存在于 commands.rs");
+    let body = &source[body_start..];
+    let body_end = body.find("\n    // =====").unwrap_or(body.len());
+    let body = &body[..body_end];
+
+    let mut arms: Vec<&str> = Vec::new();
+    for line in body.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix('"') else {
+            continue;
+        };
+        let Some(close) = rest.find('"') else {
+            continue;
+        };
+        let name = &rest[..close];
+        if rest[close + 1..].trim_start().starts_with("=>") {
+            arms.push(name);
+        }
+    }
+
+    for spec in commands::COMMANDS {
+        if spec.kind == commands::CommandKind::Local {
+            assert!(
+                arms.contains(&spec.name),
+                "/{} 标为 Local，但 run_local_command 没有对应 arm",
+                spec.name
+            );
+        }
+    }
+    for arm in &arms {
+        let spec = commands::canonical(arm)
+            .unwrap_or_else(|| panic!("分发 arm /{arm} 不在命令目录里（改名后漏改分发？）"));
+        assert_eq!(
+            spec.name, *arm,
+            "分发 arm /{arm} 是别名，应改为规范名 /{}",
+            spec.name
+        );
+        assert!(
+            spec.kind == commands::CommandKind::Local,
+            "/{arm} 标为 {:?}，却出现在本地命令分发里",
+            spec.kind
+        );
+    }
+}
+
+#[test]
+fn guidance_text_only_cites_cli_surface_that_exists() {
+    // 指引文案的价值在于「照做能成」：此前 `--ide`、`config set output.style`、
+    // `[privacy]` 段、`sinocode /batch` 全是杜撰的接口，用户复制即报错。
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    for (cmd, forbidden) in [
+        ("/ide", "sinocode --ide"),
+        ("/output-style", "config set output.style"),
+        ("/privacy-settings", "config.toml 的 [privacy] 段配置"),
+        ("/batch", "sinocode /batch"),
+        ("/plugins", "install <名称|git URL>"),
+    ] {
+        assert!(app.handle_tui_slash(cmd, &tx));
+        let text = app.messages.last().unwrap().content.as_text().to_string();
+        assert!(
+            !text.contains(forbidden),
+            "{cmd} 的指引引用了不存在的接口 {forbidden}：{text}"
+        );
+    }
+
+    // 升级指引必须落到真实存在的参数
+    assert!(app.handle_tui_slash("/upgrade", &tx));
+    let text = app.messages.last().unwrap().content.as_text().to_string();
+    assert!(text.contains("--check-update"), "应给出真实参数: {text}");
+    assert!(text.contains("--auto-update"), "应给出真实参数: {text}");
+}
+
+#[tokio::test]
+async fn report_and_bug_keep_distinct_meanings_across_interfaces() {
+    // 同一个名字在 TUI 与 REPL 里不能有两种语义：
+    // - `/bug` 由核心 `SlashCommand::parse` 定为 `/fix` 的别名（修复提示词），
+    //   目录外落到那条路径，REPL 也是同一个行为；
+    // - 「报告问题」用 `/report`（别名 `/issue`），给出问题追踪链接。
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    assert!(app.handle_tui_slash("/bug 登录按钮无响应", &tx));
+    let bug = app.messages.last().unwrap().content.as_text().to_string();
+    assert!(
+        !bug.contains("gitee.com/chydroid/sinocode/issues"),
+        "`/bug` 应仍是修复提示词，不该变成报告指引: {bug}"
+    );
+
+    for cmd in ["/report", "/issue"] {
+        assert!(app.handle_tui_slash(cmd, &tx));
+        let text = app.messages.last().unwrap().content.as_text().to_string();
+        assert!(
+            text.contains("gitee.com/chydroid/sinocode/issues"),
+            "{cmd} 应给出问题追踪链接: {text}"
+        );
+        assert!(text.contains("/doctor"), "{cmd} 应提示附上诊断信息: {text}");
+    }
+}
+
+#[test]
+fn help_overview_covers_the_full_command_surface() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    assert!(app.handle_tui_slash("/help", &tx));
+    let text = app.messages.last().unwrap().content.as_text().to_string();
+
+    // 命令目录是 /help、Tab 补全、分发的单一事实源：会话/模型/工作区/配置
+    // 四类都要出现在总览里，避免「补全有、help 没有」。
+    for name in [
+        "/save",
+        "/export",
+        "/sessions",
+        "/resume",
+        "/fork",
+        "/tree",
+        "/checkpoints",
+        "/rewind",
+        "/think",
+        "/fast",
+        "/ultra",
+        "/context",
+        "/trust",
+        "/permissions",
+        "/doctor",
+        "/history",
+        "/review",
+    ] {
+        assert!(text.contains(name), "命令总览缺少 {name}: {text}");
+    }
+    assert!(text.contains("会话与历史"), "应按分类分组: {text}");
+    assert!(text.contains("模型与推理"), "应按分类分组: {text}");
+    assert!(text.contains("需 CLI"), "应标注需要 CLI 的命令: {text}");
+}
+
+#[test]
+fn help_for_single_command_shows_usage_and_aliases() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    assert!(app.handle_tui_slash("/help rewind", &tx));
+    let text = app.messages.last().unwrap().content.as_text().to_string();
+    assert!(text.contains("用法：/rewind"), "应展示用法: {text}");
+    assert!(text.contains("别名：/rollback"), "应展示别名: {text}");
+    assert!(text.contains("TUI 本地执行"), "应说明执行方式: {text}");
+
+    // 别名同样能查到同一条详情
+    assert!(app.handle_tui_slash("/help rollback", &tx));
+    let text = app.messages.last().unwrap().content.as_text().to_string();
+    assert!(text.contains("用法：/rewind"), "别名应命中规范名: {text}");
+
+    // 拼错时给建议，且不会出现 `//rewind` 这种双斜杠
+    assert!(app.handle_tui_slash("/help rewnd", &tx));
+    let text = app.messages.last().unwrap().content.as_text().to_string();
+    assert!(text.contains("没有命令"), "应说明命令不存在: {text}");
+    assert!(text.contains("/rewind"), "应给出拼写建议: {text}");
+    assert!(!text.contains("//rewind"), "建议不该带双斜杠: {text}");
+}
+
+#[test]
+fn think_sets_reasoning_effort_for_next_turn() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    assert_eq!(app.reasoning_effort, None, "默认跟随 provider");
+
+    assert!(app.handle_tui_slash("/think high", &tx));
+    assert_eq!(app.reasoning_effort, Some(ReasoningEffort::High));
+
+    // 快捷命令直接映射到推理强度阶梯
+    assert!(app.handle_tui_slash("/fast", &tx));
+    assert_eq!(app.reasoning_effort, Some(ReasoningEffort::Low));
+    assert!(app.handle_tui_slash("/ultra", &tx));
+    assert_eq!(app.reasoning_effort, Some(ReasoningEffort::Xhigh));
+
+    // 无参数只报告当前值，不改动
+    assert!(app.handle_tui_slash("/think", &tx));
+    let text = app.messages.last().unwrap().content.as_text().to_string();
+    assert!(text.contains("xhigh"), "应报告当前强度: {text}");
+    assert_eq!(app.reasoning_effort, Some(ReasoningEffort::Xhigh));
+
+    // 非法值给出可选清单，且不覆盖原值
+    assert!(app.handle_tui_slash("/think 疯狂", &tx));
+    let text = app.messages.last().unwrap().content.as_text().to_string();
+    assert!(text.contains("未知推理强度"), "应拒绝非法值: {text}");
+    assert_eq!(app.reasoning_effort, Some(ReasoningEffort::Xhigh));
+}
+
+#[test]
+fn tab_completion_knows_new_session_commands() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    set_input(&mut app, "/rewi", 5);
+    app.handle_editing_mode(key(KeyCode::Tab), &tx);
+    assert_eq!(app.input, "/rewind", "新命令应进入补全池");
+
+    set_input(&mut app, "/checkp", 7);
+    let names = commands::all_names();
+    let candidates = complete::slash_candidates("/checkp", &names);
+    assert!(!candidates.is_empty(), "候选池应命中检查点命令");
+    let completed = app.try_complete();
+    assert!(completed, "try_complete 应消费 Tab");
+    assert!(
+        app.input == "/checkpoints" || app.input == "/checkpoint",
+        "检查点命令应可补全: {}",
+        app.input
+    );
 }
 
 #[test]

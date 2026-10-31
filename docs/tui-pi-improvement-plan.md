@@ -69,7 +69,7 @@
 - [x] 无变化不 draw（脏标记渲染）：终端/应用/任务/提交事件驱动重绘，空闲时跳过整帧构建，CPU 从恒 20fps 降到事件驱动；Resize 也走脏标记。
 - [x] transcript 全文搜索（`/find <词>` + `n`/`N`）：大小写不敏感子串命中、命中行高亮（当前更强）、循环跳转、`/clear`/清屏清除（`ChatDocument.search_rows`）。
 - [x] 主题抽象（`tui/theme.rs`）：语义配色表 + 明暗两套（`SINOCODE_THEME=light` 切换）；接入对话区着色与搜索高亮；主题进缓存签名（换主题重建行）。
-- [x] 组件级抽象（`tui/component.rs`）：`Component` trait + 区域组件（`ChatView`/`EditorHost`/`ShortcutBar`/面板等），`ui()` 只做布局再交给组件画；与 Pi Component/EditorHost/StatusBar 分层对齐；组件可脱离 `ui()` 独立渲染（`components_render_standalone`）。
+- [x] 组件级抽象（`tui/component.rs`）：`Component` trait + 区域组件（`TitleBar`/`ChatView`/`ApprovalBar`/`ShortcutBar`/`TokenPanel`/`DiffPanel`/`TaskGraphPanel`），`ui()` 只做布局再交给组件画；与 Pi Component/StatusBar 分层对齐；组件可脱离 `ui()` 独立渲染（`components_render_standalone`）。输入框是例外：`render_input_box` 要回报文本区几何（`FrameInfo.input_view`）供鼠标命中与拖拽选区使用，故保留为有返回值的专用渲染函数。
 
 ### P5 一致性与工程化（大部分完成）
 
@@ -95,6 +95,24 @@
 1. **复制选区**：内容区拖拽 = **选中**（普通/Shift 同效，自然「鼠标选中」），滚动条拖拽/滚轮/键盘 = 滚动；**Ctrl+C / Ctrl+Insert** 复制选区（OSC52，跨模式优先，有选区时优先于编辑态 Ctrl+C 的退出提示）；选区松开后**保留**（可反复复制），Esc 清除。复制反馈走瞬时 `status_flash`（不入对话历史）。
 2. **斜杠命令对齐 CLI**：`handle_tui_slash` 路由到核心 `SlashCommand::parse` + `build_prompt`——**agent 任务命令**（/review /test /tests /docs /fix /explain /refactor /optimize /commit /security /compact /init /diagnostics /verify /progress /memory /tasks /goal /max /distill /compose /mode 等）转 prompt 交给模型执行；新增本地命令 **/plan /status /model /models**；会话/检查点类（/save /export /rewind /undo /redo）明确告知需 CLI；未知命令提示拼写。`/help` 列全量命令。`submit_message` 抽出复用（斜杠生成的 prompt 不入输入历史）。
 3. **快捷键提示修复 + 优化**：编辑态「Tab:面板」不准（Tab 现先补全）→「Tab:补全/面板」；补 **Ctrl+G:外部编辑**、**PgUp/Dn:翻页**、**Home/End:首尾**、**↑↓:移行/历史**；三段提示精简且逐条对齐默认键位。
+
+---
+
+## 维护批次：斜杠命令层升级（2026-10-31）
+
+上一批把 `/` 命令对齐了 CLI 的**语义**（任务命令转提示词），但命令面仍是「十几条手写分支 + 一张硬编码补全表」，补全、`/help`、分发三处各自维护，新增命令必然漏一处。本批改为**一张表驱动**，并把会话/检查点类从「请用 CLI」升级为 TUI 内真实执行。
+
+1. **集中式命令目录**（`tui/commands.rs` 的 `COMMANDS`）：87 条命令，每条含规范名、别名、分类、描述、用法与执行方式（`Local` 本地直接执行 / `Prompt` 构造提示词交模型 / `Guidance` 给出精确 CLI 指引）。`/help` 分组总览、`/help <命令>` 详情、Tab 补全（`commands::all_names()`）与 `handle_slash_command` 分发全部读同一张表——「补全里有、help 里没有、按下去没反应」在结构上不再可能，并由 `command_catalog_has_no_duplicate_names_or_aliases` 与 `help_overview_covers_the_full_command_surface` 两个测试锁住。
+2. **会话与历史落到 TUI 内**：`/save`、`/export`（md/json/jsonl）、`/sessions`、`/resume`、`/fork`、`/tree`、`/session`、`/name` 读写 `~/.sinocode/sessions/`；`/resume` 整体替换对话与会话标识，`/tree` 按 `parent_session_id` 渲染分支树。异步 IO 走 `tokio::spawn` + `AppEvent::SessionLoaded` / `CommandNotice` 回送，不阻塞渲染。
+3. **检查点与撤销**：`/checkpoints`、`/rewind [last|ID|list]`、`/undo`、`/redo`。`/rewind` 复用核心 `CheckpointManager` 回滚文件，并尽量把对话恢复到该检查点（`AppEvent::ConversationRestored`），因此「回滚文件」和「回滚对话」不再错位。
+4. **推理强度**：`/think [none|minimal|low|medium|high|xhigh|max]` 与 `/fast` `/normal` `/high` `/ultra` 写入 `App.reasoning_effort`，经 `run_agent_loop` / `try_non_stream_inference` 一路带进 `ChatRequest.reasoning_effort`；provider 不支持时明确提示「可能不生效」，不静默。
+5. **诊断面补齐**：`/trust`、`/untrust`、`/permissions`、`/add-dir`、`/mcp`、`/hooks`、`/agents`、`/config`、`/doctor`、`/reload`、`/theme`、`/history`、`/copy`、`/changelog`、`/tools-audit`、`/diff`、`/context`、`/cost --all`、`/provider`。
+6. **输入框内文本选区 + 系统剪贴板**（`tui.rs` / `tui/render.rs` / `tui/wrap.rs`）：此前只有对话区能选中复制，输入框里改了字只能整条重打。现在 `Ctrl+A` 全选、鼠标拖选（CJK 按显示列、折行后按物理行反查逻辑行）、`Ctrl+C` / `Ctrl+Insert` 复制（保留选区）、`Ctrl+X` 剪切（进 kill ring，`Ctrl+Y` 贴回）、`Ctrl+V` / `Shift+Insert` 读系统剪贴板（Windows 走 Win32，其他平台回退 `pbpaste`/`wl-paste`/`xclip`/`xsel`）。命中几何由 `render_input_box` 回报的 `FrameInfo.input_view`（文本矩形 + 视口滚动行）驱动，与渲染共用同一折行口径。
+8. **指引文案只引用真实接口**：`Guidance` 类命令的价值在于「照做能成」，本批逐条核对后修掉 6 处杜撰引用——`sinocode --ide`（该标志不存在）、`config set output.style`（`config set` 只接受白名单键，未知键直接报错）、`config.toml` 的 `[privacy]` 段（不存在）、`sinocode /batch ...`（`/batch` 只是 REPL 内斜杠命令，不是 CLI 子命令）、`provider add <名称>`（实际必须 `--name`）、`plugin install <git URL>`（必须加 `--git`）。改为指向真实存在的入口（`--check-update` / `--auto-update`、REPL 的 `/style`、`[agent] output_style`、REPL 内 `/batch`、`provider add --name ...`、`plugin install <url> --git`），并把隐私类改为如实说明「无遥测，实际本地数据落在哪三个目录、怎么删」。`guidance_text_only_cites_cli_surface_that_exists` 锁住这几处不再回退。
+
+9. **Markdown 管道表格排版**（`markdown_table.rs` 新增；`tui/table.rs` 与 `formatter.rs` 共用）：模型输出的表格此前按普通正文逐行画——分隔行 `|---|` 留在屏幕上、列宽靠模型凑空格（CJK 占两列，永远对不齐）、超宽时折行从中间切断整行。现在「表头 + 分隔行」整块缓冲后一次性排版：按分隔行冒号取左/中/右对齐，按 `unicode-width` 计宽，超宽时最宽列优先收缩并在单元格内折行（词间断行 + CJK 硬折），整表宽度不超过可用宽度；TUI 套边框/表头样式，REPL/headless 套 ANSI 或 plain。代码块内的表格、表格外的孤立 `|` 仍按普通文本；宽度连每列 1 格都保证不了时回退为原文。
+
+验证：`cargo test -p sinocode-cli --bins` 299 通过 / 0 失败；`cargo fmt --all -- --check` 与 `cargo clippy -p sinocode-cli --all-targets --no-deps -- -D warnings` 干净。
 
 ---
 

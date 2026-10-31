@@ -956,6 +956,50 @@ fn cursor_column_after_placeholder_uses_label_width() {
     );
 }
 
+// ═══ 输入框选区渲染 ═══
+
+#[test]
+fn input_selection_highlights_selected_characters() {
+    let mut a = app();
+    a.input_mode = InputMode::Editing;
+    a.input = "hello".to_string();
+    a.cursor_position = 5;
+    a.input_selection = Some(InputSelection {
+        anchor: 0,
+        focus: 5,
+    });
+
+    let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    terminal
+        .draw(|f| {
+            render::ui(f, &a);
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+
+    let mut found = None;
+    for y in 0..12u16 {
+        for x in 0..39u16 {
+            if buffer[(x, y)].symbol() == "h" && buffer[(x + 1, y)].symbol() == "e" {
+                found = Some((x, y));
+            }
+        }
+    }
+    let (x, y) = found.expect("输入框里应画出 hello");
+    for i in 0..5u16 {
+        assert_eq!(
+            buffer[(x + i, y)].bg,
+            selection::SELECTION_BG,
+            "第 {i} 个字符必须带选区背景"
+        );
+    }
+    assert_ne!(
+        buffer[(x + 5, y)].bg,
+        selection::SELECTION_BG,
+        "选区后的格子不该带选区背景"
+    );
+}
+
 // ═══ diff 面板联动（§9.21）═══
 
 /// 聚焦卡片的 diff 优先，标题带目标文件
@@ -1061,4 +1105,117 @@ fn squeezed_lines(lines: &[String]) -> String {
         .map(|s| squeezed(s))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+// ═══ Markdown 表格 ═══
+
+/// 取 buffer 里表格块的行（`┬`/`┴` 只由表格顶/底边绘制；输入框边框不带）
+fn table_block(lines: &[String]) -> Vec<&String> {
+    let Some(top) = lines
+        .iter()
+        .position(|l| l.starts_with('┌') && l.contains('┬'))
+    else {
+        return Vec::new();
+    };
+    let Some(bottom) = lines
+        .iter()
+        .rposition(|l| l.starts_with('└') && l.contains('┴'))
+    else {
+        return Vec::new();
+    };
+    if bottom < top {
+        return Vec::new();
+    }
+    lines[top..=bottom].iter().collect()
+}
+
+#[test]
+fn markdown_table_renders_aligned_box_and_hides_delimiter() {
+    let mut a = app();
+    a.messages.push(ChatMessage::assistant(
+        "表格如下：\n\n| 名称 | 状态 |\n|---|:---:|\n| alpha | OK |\n| 中文名字 | 失败 |\n\n结束。"
+            .to_string(),
+    ));
+    let (lines, _) = render(&mut a, 40, 20);
+    assert_fits(&lines, 40, "表格");
+    let joined = lines.join("\n");
+    assert!(!joined.contains("|---"), "分隔行不应原样显示: {lines:?}");
+    assert!(
+        joined.contains('┌') && joined.contains('└'),
+        "表格应有完整边框: {lines:?}"
+    );
+
+    // 表格每一行（含表头/表体）显示宽度一致：CJK 列按 2 列补齐
+    let table_rows = table_block(&lines);
+    assert!(table_rows.len() >= 6, "表格行应完整: {lines:?}");
+    let widths: Vec<usize> = table_rows.iter().map(|l| physical_width(l)).collect();
+    assert!(
+        widths.windows(2).all(|w| w[0] == w[1]),
+        "表格每行显示宽度必须一致（CJK 列宽）: {widths:?}"
+    );
+
+    let flat = squeezed_lines(&lines);
+    for piece in ["名称", "状态", "alpha", "OK", "中文名字", "失败"] {
+        assert!(flat.contains(piece), "表格内容不得丢失 {piece}: {lines:?}");
+    }
+}
+
+#[test]
+fn wide_table_shrinks_and_wraps_inside_chat_area() {
+    let mut a = app();
+    a.messages.push(ChatMessage::assistant(
+        "| 名称 | 说明 |\n|---|---|\n| 中文名字 | 很长的说明文字，用来检查折行后的对齐情况，再补一点内容 |"
+            .to_string(),
+    ));
+    let (lines, _) = render(&mut a, 36, 24);
+    assert_fits(&lines, 36, "超宽表格");
+    let flat = squeezed_lines(&lines);
+    assert!(flat.contains("很长的说明文字"), "折行不得丢字: {lines:?}");
+    assert!(
+        table_block(&lines).len() >= 3,
+        "应有上下边框与表头分隔线: {lines:?}"
+    );
+}
+
+#[test]
+fn pipes_outside_a_table_stay_plain_text() {
+    let mut a = app();
+    a.messages.push(ChatMessage::assistant(
+        "命令是 cat a | grep b，没有分隔行就不是表格。".to_string(),
+    ));
+    let (lines, _) = render(&mut a, 50, 16);
+    let joined = lines.join("\n");
+    assert!(
+        !joined.contains('┬'),
+        "普通管道文本不应被画成表格: {lines:?}"
+    );
+    assert!(squeezed(&joined).contains(&squeezed("cat a | grep b")));
+}
+
+#[test]
+fn table_inside_code_block_is_not_rendered_as_table() {
+    let mut a = app();
+    a.messages.push(ChatMessage::assistant(
+        "```\n| a | b |\n|---|---|\n```".to_string(),
+    ));
+    let (lines, _) = render(&mut a, 40, 16);
+    let joined = lines.join("\n");
+    assert!(
+        !joined.contains('┬'),
+        "代码块内的管道表应保持原文: {lines:?}"
+    );
+}
+
+#[test]
+fn streaming_output_table_renders_too() {
+    let mut a = app();
+    a.current_output = "| 名称 | 状态 |\n|---|---|\n| alpha | OK |".to_string();
+    a.is_generating = true;
+    let (lines, _) = render(&mut a, 40, 16);
+    let joined = lines.join("\n");
+    assert!(
+        joined.contains('┬') && joined.contains('└'),
+        "流式输出里的表格同样要画成表格: {lines:?}"
+    );
+    assert!(!joined.contains("|---"), "分隔行不应原样显示: {lines:?}");
 }

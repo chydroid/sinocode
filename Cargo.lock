@@ -5878,6 +5878,7 @@ dependencies = [
  "chrono",
  "clap",
  "clap_complete",
+ "clipboard-win",
  "crossterm",
  "dirs 5.0.1",
  "futures",

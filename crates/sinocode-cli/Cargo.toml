@@ -80,3 +80,8 @@ sinocode-plugins = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
+
+# 读取系统剪贴板（Ctrl+V / Shift+Insert）。Windows 直接走 Win32；
+# 其他平台在代码里调 pbpaste/wl-paste/xclip/xsel（与 OSC52 复制对称）。
+[target.'cfg(windows)'.dependencies]
+clipboard-win = "5.4"

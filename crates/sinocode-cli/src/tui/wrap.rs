@@ -45,8 +45,24 @@ pub(super) fn wrap_rows(rows: &[CachedRow], width: usize) -> (Vec<CachedRow>, Ve
 
 /// 单行折行（整行放得下时**共享原行**——Rc 计数 +1，零拷贝）
 pub(super) fn wrap_row(row: &CachedRow, width: usize) -> Vec<CachedRow> {
+    wrap_row_indexed(row, width)
+        .into_iter()
+        .map(|(row, _, _)| row)
+        .collect()
+}
+
+/// 折行中间态：物理行字符 + 它在原行扁平字符流里的 `[start, end)`
+type WrappedChars = (Vec<(Style, char)>, usize, usize);
+
+/// 单行折行，同时给出每个物理行在**原行字符流**（spans 顺序拼接）里的
+/// 扁平下标区间 `[start, end)`——鼠标命中反查（屏幕坐标 → 字符下标）用。
+///
+/// 断点处被吃掉的空白不属于任何物理行，所以区间之间可能有空洞；调用方
+/// 按「行区间 → 显示列」走同一条扁平流即可得到与渲染一致的位置。
+pub(super) fn wrap_row_indexed(row: &CachedRow, width: usize) -> Vec<(CachedRow, usize, usize)> {
     if width == 0 || row_width(row) <= width {
-        return vec![row.clone()];
+        let chars = row.spans.iter().map(|s| s.text.chars().count()).sum();
+        return vec![(row.clone(), 0, chars)];
     }
 
     // 展平为 (style, char)：断点回退需要扁平下标，跨 span 的状态机没有
@@ -58,32 +74,41 @@ pub(super) fn wrap_row(row: &CachedRow, width: usize) -> Vec<CachedRow> {
         .flat_map(|s| s.text.chars().map(move |c| (s.style, c)))
         .collect();
 
-    let mut out: Vec<Vec<(Style, char)>> = Vec::new();
+    let mut out: Vec<WrappedChars> = Vec::new();
     let mut cur: Vec<(Style, char)> = Vec::new();
     let mut cur_w = 0usize;
+    // cur[0] 在 flat 里的下标（每行一个，凹口处跳过被吃掉的空白）
+    let mut row_start = 0usize;
     // 最近一次可断点：cur 里的扁平下标，指向**空白字符本身**
     //（断在此处：前段不含它，后段从它之后开始——空白被吃掉）
     let mut break_at: Option<usize> = None;
 
-    for &(style, c) in &flat {
+    for (flat_idx, &(style, c)) in flat.iter().enumerate() {
         let cw = c.width().unwrap_or(0);
         if cur_w + cw > width && !cur.is_empty() {
             // 必须断行：优先断在最后一个空白，没有就硬折在当前位置
             match break_at {
                 Some(at) => {
                     let tail = cur.split_off(at);
+                    let mut rest = tail;
+                    let mut dropped = 0usize;
                     // split_off(at) 留下 [0..at)（不含空白），tail 以空白开头——
                     // 丢掉开头的空白（断点空白不进任何行）
-                    let mut rest = tail;
                     while rest.first().is_some_and(|(_, ch)| ch.is_whitespace()) {
                         rest.remove(0);
+                        dropped += 1;
                     }
-                    out.push(std::mem::take(&mut cur));
+                    let end = row_start + at;
+                    out.push((std::mem::take(&mut cur), row_start, end));
                     cur = rest;
+                    row_start = end + dropped;
                     cur_w = cur.iter().map(|(_, ch)| ch.width().unwrap_or(0)).sum();
                 }
                 None => {
-                    out.push(std::mem::take(&mut cur));
+                    let end = row_start + cur.len();
+                    out.push((std::mem::take(&mut cur), row_start, end));
+                    // 当前字符将成为新一行的首字符
+                    row_start = flat_idx;
                     cur_w = 0;
                 }
             }
@@ -96,11 +121,14 @@ pub(super) fn wrap_row(row: &CachedRow, width: usize) -> Vec<CachedRow> {
         }
     }
     if !cur.is_empty() || out.is_empty() {
-        out.push(cur);
+        let end = row_start + cur.len();
+        out.push((cur, row_start, end));
     }
 
     // 重建 CachedRow：相邻同样式合并（折行不改着色，只切位置）
-    out.into_iter().map(rebuild_row).collect()
+    out.into_iter()
+        .map(|(chars, start, end)| (rebuild_row(chars), start, end))
+        .collect()
 }
 
 /// 相邻同样式合并重建为 CachedRow
@@ -258,6 +286,25 @@ mod tests {
         let (physical, mapping) = wrap_rows(&rows, 10);
         assert_eq!(mapping, vec![0, 2]);
         assert_eq!(physical.len(), 3);
+    }
+
+    #[test]
+    fn indexed_ranges_cover_flat_chars_and_skip_eaten_whitespace() {
+        let row = text_row("alpha beta gamma");
+        let pieces = wrap_row_indexed(&row, 11);
+        assert_eq!(pieces.len(), 2);
+        // 首行 [0,10) = "alpha beta"；断点空白（下标 10）不属于任何行
+        assert_eq!((pieces[0].1, pieces[0].2), (0, 10));
+        assert_eq!((pieces[1].1, pieces[1].2), (11, 16));
+    }
+
+    #[test]
+    fn indexed_ranges_tile_hard_wrapped_rows() {
+        // 无空白断点：宽 4、每字 2 列 → 每物理行 2 个字符，区间首尾相接
+        let row = text_row(&"汉".repeat(5));
+        let pieces = wrap_row_indexed(&row, 4);
+        let ranges: Vec<(usize, usize)> = pieces.iter().map(|(_, s, e)| (*s, *e)).collect();
+        assert_eq!(ranges, vec![(0, 2), (2, 4), (4, 5)]);
     }
 
     #[test]

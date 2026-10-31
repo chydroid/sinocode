@@ -6,6 +6,23 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.531] — 2026-10-31
+
+本轮把 TUI 的 `/` 命令层从「十几条手写分支」升级为集中式命令目录（对标 Pi `core/slash-commands.ts` 与 Claude Code 的命令面），补齐输入框内文本选区与剪贴板读写，并修掉遗留的交互/渲染缺陷。命令目录是 `/help`、Tab 补全、命令分发的**单一事实源**，不再出现「补全里有、help 里没有、按下去没反应」。
+
+验证：`cargo test -p sinocode-cli --bins` **299 通过 / 0 失败**（本轮新增 46 项：命令目录与帮助 8、输入框选区/剪贴板/鼠标命中 8、折行反查 2、Markdown 表格排版 28）；`cargo clippy -p sinocode-cli --all-targets --no-deps -- -D warnings` 干净；`cargo fmt --all -- --check` 干净。
+
+### 新增
+
+- **集中式斜杠命令目录**（`crates/sinocode-cli/src/tui/commands.rs`，新文件）：87 条命令，按「会话与历史 / 模型与推理 / 上下文与输出 / 工作区与安全 / 配置与诊断 / 任务 / 信息与帮助」分类，每条含名称、别名、描述、用法与执行方式（本地 / 任务提示词 / 需 CLI 指引）。`/help` 分组总览、`/help <命令>` 单条详情（含别名与执行方式）、Tab 补全全部由同一张表生成；目录内重名/别名冲突由 `command_catalog_has_no_duplicate_names_or_aliases` 兜底，`/help` 漏项由 `help_overview_covers_the_full_command_surface` 兜底。
+- **会话持久化**：`/save [标题]`、`/export [路径.md|.json|.jsonl]`、`/sessions [数量]`、`/resume <ID|last>`、`/fork [标题]`、`/tree`、`/session`、`/name`——读写 `~/.sinocode/sessions/`，异步执行并回送对话区；`/resume` 整体替换当前对话与会话标识，`/tree` 按 `parent_session_id` 渲染分支树。
+- **检查点与撤销**：`/checkpoints`、`/rewind [last|ID|list]`、`/undo`、`/redo`——`/rewind` 复用 `CheckpointManager` 回滚文件并尽量恢复对话快照（`ConversationRestored` 事件）。
+- **推理强度**：`/think [none|minimal|low|medium|high|xhigh|max]` 与快捷命令 `/fast` `/normal` `/high` `/ultra`，值写入 `App.reasoning_effort` 并接入 `ChatRequest.reasoning_effort`；provider/模型不支持时明确提示「可能不生效」。
+- **工作区与诊断**：`/trust [status|off]`、`/untrust`、`/permissions`、`/add-dir`、`/mcp`、`/hooks`、`/agents`、`/config`、`/doctor`、`/reload`、`/theme`、`/history`、`/copy`、`/changelog`、`/tools-audit`、`/diff`、`/context`、`/cost --all`、`/provider`。
+- **Markdown 管道表格排版**（`markdown_table.rs` 新增，TUI / REPL 共用）：此前模型输出的表格按普通正文逐行画——分隔行 `|---|` 原样留在屏幕上，列宽靠模型自己凑空格，CJK 占两列永远对不齐，超宽时折行从中间切断整行、后续物理行失去列结构。现在识别「表头 + 分隔行」后整块缓冲，按分隔行冒号取左/中/右对齐、按 `unicode-width` 计宽，超宽时最宽列优先收缩并在单元格内折行（词间断行 + CJK 硬折），整表宽度不超过可用宽度；TUI 侧（`tui/table.rs`）套用边框/表头样式，REPL/headless 侧（`formatter.rs`）套 ANSI 或 plain 原样输出；代码块内的表格、表格外的孤立 `|` 仍按普通文本显示，宽度连每列 1 格都放不下时回退为原文。
+- **输入历史跨会话持久化**（`tui.rs`）：发出过的消息写入 `~/.sinocode/tui_history.json`（JSON 数组，多行输入原样保留；不用 rustyline 的单行格式以免把换行拆成多条伪历史），启动时载入，落盘失败静默。
+- **输入框内文本选区**（`tui.rs` / `tui/render.rs` / `tui/wrap.rs`）：`Ctrl+A` 全选、鼠标拖选（CJK 按显示列命中、折行后按物理行反查逻辑行）、`Ctrl+C` / `Ctrl+Insert` 复制（保留选区可反复复制）、`Ctrl+X` 剪切（同时进 kill ring，`Ctrl+Y` 贴回）、`Ctrl+V` / `Shift+Insert` 读系统剪贴板（Windows 走 Win32，其他平台回退 `pbpaste`/`wl-paste`/`xclip`/`xsel`）；`Esc` 与方向键收起选区，任何编辑动作先清选区，避免「选区还在、文本已变」的错位。粘贴占位符整体按标记起点着色与复制，与折叠语义一致。
+
 ## [1.0.530] — 2026-10-31
 
 本轮主线是 GUI 闪退取证的直接增强：2026-10-30 两次同址闪退（`0xC000001D`，符号化定位到 `tauri-runtime-wry` 的 `Context::clone` 在 `lock incq; jle ud2` 处自陷，即克隆前 `window_id_map` 的 Arc 强计数已 ≤0）始终缺少「故障那一刻」的现场——此前的 minidump 里存的是 dbghelp 写 dump 时的寄存器，真正的 `Rax`（被破坏的 Arc 头）从未留下。本轮给未处理异常过滤器加装探针：把内核在异常瞬间保存的寄存器写进 crash.log（`NATIVE_CONTEXT`），直接读出 `Rax` 指向的 Arc 头（`NATIVE_PROBE`），并对该异常码改落全内存 dump，便于事后扫描「还有谁持有这个 Arc」。同批连带发布并发会话在途的 TUI 三问题修复（选区复制重做、斜杠命令对齐 CLI、快捷键提示条修正）与构建并发上限配置。

@@ -37,17 +37,20 @@ use sinocode_core::config::SinoCodeConfig;
 use sinocode_core::convert::tool_to_definition;
 use sinocode_core::task::{TaskConsumeView, TaskEventHost, TaskGraphSnapshot};
 use sinocode_models::provider::ModelProvider;
+use sinocode_models::reasoning_effort::ReasoningEffort;
 use sinocode_models::types::{ChatMessage, ChatRequest, ToolCall, ToolDefinition};
 use sinocode_tools::executor::ToolExecutor;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
+use unicode_width::UnicodeWidthChar;
 
 use crate::tui_edit;
 
 /// 渲染层（见文件头：只画不改）
 mod chat_doc;
+mod commands;
 mod complete;
 mod component;
 pub(crate) mod keymap;
@@ -56,6 +59,7 @@ mod render_card;
 mod rows;
 mod selection;
 mod subagent;
+mod table;
 mod textutil;
 mod theme;
 mod wheel;
@@ -122,6 +126,16 @@ enum AppEvent {
     /// 非法历史发给 API（400 "tool_calls must be followed by tool messages"）。
     /// 循环收尾时把带完整参数、会话唯一 id 与 tool_result 的权威历史推回来整体替换。
     MessagesSynced(Vec<ChatMessage>),
+    /// 本地斜杠命令的异步结果（保存/列表/撤销/诊断等），以系统通知入对话
+    CommandNotice(String),
+    /// `/resume` 恢复了历史会话：整体替换对话与当前会话标识
+    SessionLoaded {
+        session_id: String,
+        title: Option<String>,
+        messages: Vec<ChatMessage>,
+    },
+    /// `/rewind` 从检查点恢复了对话快照（文件回滚已在任务内完成）
+    ConversationRestored { messages: Vec<ChatMessage> },
     /// 推理错误
     InferenceError(String),
     /// 需要用户审批才能执行某个工具调用
@@ -423,6 +437,10 @@ pub struct App {
     status: AppStatus,
     /// 当前模型名称
     model_name: String,
+    /// 用户显式设置的推理强度（None = 跟随 provider 默认）
+    reasoning_effort: Option<ReasoningEffort>,
+    /// 会话标题（/name 设置，/save 持久化）
+    session_title: Option<String>,
     /// 是否 Plan 模式
     plan_mode: bool,
     /// 右侧面板
@@ -456,6 +474,12 @@ pub struct App {
     selection: Option<selection::Selection>,
     /// 正在拖选（按下 Shift+左键后未松开）
     selecting: bool,
+    /// 输入框文本选区（Ctrl+A 全选 / 鼠标拖选 / Ctrl+X 剪切）
+    input_selection: Option<InputSelection>,
+    /// 正在拖选输入框（在输入框文本区按下后未松开）
+    input_selecting: bool,
+    /// 最近一帧输入框文本区几何（鼠标命中反查要加回滚动行）
+    input_view: Option<render::InputView>,
     /// 滚轮速度加速（Pi `WheelScrollAccelerator`：孤立 1 行、快滚最多 6 行）
     wheel: wheel::WheelAccel,
     /// 滚轮加速的单调时钟起点（事件时刻 = 距起点毫秒）
@@ -573,6 +597,27 @@ pub enum AppStatus {
     Error,
 }
 
+/// 输入框文本选区（`App.input` 的字节偏移，anchor = 按下点，focus = 当前点）
+///
+/// 与对话区选区（`selection::Selection`，文档物理行 + 显示列）是两套坐标：
+/// 输入框是**可编辑缓冲**，选中语义必须落在原始字节上才能剪切/替换。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InputSelection {
+    anchor: usize,
+    focus: usize,
+}
+
+impl InputSelection {
+    /// 归一化为 (起点, 终点)，起点 ≤ 终点
+    fn normalized(&self) -> (usize, usize) {
+        if self.anchor <= self.focus {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+}
+
 /// Diff 行
 #[derive(Debug, Clone)]
 pub struct DiffLine {
@@ -645,6 +690,8 @@ impl App {
             diff_content: Vec::new(),
             status: AppStatus::Idle,
             model_name,
+            reasoning_effort: None,
+            session_title: None,
             plan_mode,
             side_panel: SidePanel::Hidden,
             session_id: None,
@@ -659,6 +706,9 @@ impl App {
             scrollbar_drag: false,
             selection: None,
             selecting: false,
+            input_selection: None,
+            input_selecting: false,
+            input_view: None,
             wheel: wheel::WheelAccel::default(),
             wheel_clock: std::time::Instant::now(),
             theme: theme::Theme::from_env(),
@@ -711,173 +761,15 @@ impl App {
         self.follow_to_bottom();
     }
 
-    /// TUI 斜杠命令（对标 pi 的 TUI 命令层）
+    /// TUI 斜杠命令入口（命令目录与分发见 `tui/commands.rs`）
     ///
     /// 此前 TUI 输入 "/xxx" 会作为普通文本发给模型——模型既不能执行本地操作，
     /// 又把命令文本污染进上下文。发送前在这里拦截：本地能执行的直接执行，
-    /// 不支持的明确告知可用清单，同样不进模型上下文。
+    /// 任务类命令构造提示词，需要 CLI 的命令给出精确指引。
     ///
     /// 返回 `false` 表示用户请求退出（/quit）。
     fn handle_tui_slash(&mut self, input: &str, tx: &mpsc::UnboundedSender<AppEvent>) -> bool {
-        use sinocode_core::slash_commands::{build_prompt, SlashCommand as SC};
-        let mut parts = input.splitn(2, char::is_whitespace);
-        let command = parts.next().unwrap_or("").to_lowercase();
-        let args = parts.next().unwrap_or("").trim();
-        match command.as_str() {
-            "/help" | "/h" | "/?" => {
-                self.push_notice(&self.help_text());
-            }
-            "/clear" | "/cls" | "/reset" => {
-                // 生成中清空会被后台任务收尾的 MessagesSynced 整体换回旧历史，
-                // 让用户误以为清空失败；此时明确拒绝，等本轮收口再清。
-                if self.is_generating {
-                    self.push_notice("当前仍在生成中：请等本轮结束（或 Esc 停止）后再 /clear。");
-                    return true;
-                }
-                self.messages.clear();
-                self.tool_calls.clear();
-                self.diff_content.clear();
-                self.stream_tool_preview.clear();
-                self.clear_search();
-                self.selection = None;
-                self.scroll_offset = 0;
-                self.follow_bottom = true;
-                self.undo_stack = tui_edit::UndoStack::default();
-                self.push_notice("对话历史已清空：后续回复不再引用之前的任何内容。");
-            }
-            "/cost" | "/spend" | "/spending" => {
-                let summary = sinocode_models::provider_activity::summary_text();
-                self.push_notice(&format!("消费账本：\n{}", summary));
-            }
-            "/hotkeys" | "/keys" => {
-                self.push_notice(&format!(
-                    "TUI 键位表（生效值，可在 ~/.sinocode/keybindings.json 或项目 .sinocode/keybindings.json 覆盖）：\n{}",
-                    self.keymap.summary_text()
-                ));
-            }
-            "/find" | "/search" => {
-                self.run_search(args);
-            }
-            "/plan" => {
-                self.toggle_plan_mode();
-                self.push_notice(&format!(
-                    "Plan 模式：{}",
-                    if self.plan_mode {
-                        "开（只读，不改文件）"
-                    } else {
-                        "关"
-                    }
-                ));
-            }
-            "/status" => {
-                self.push_notice(&self.status_text());
-            }
-            "/model" => {
-                self.switch_model(args);
-            }
-            "/models" => {
-                self.push_notice(&self.models_text());
-            }
-            "/quit" | "/exit" | "/q" => {
-                self.push_notice("再见！");
-                return false;
-            }
-            _ => {
-                // 核心斜杠命令（与 CLI 同源）：agent 类转 prompt 发给模型，
-                // 会话/检查点类 TUI 暂不支持，未知命令提示拼写。
-                if let Some((cmd, cmd_args)) = SC::parse(input) {
-                    match cmd {
-                        SC::Save | SC::Export | SC::Rewind | SC::Undo | SC::Redo => {
-                            self.push_notice(&format!(
-                                "{} 需要会话持久化/检查点能力，TUI 暂不支持，请用 CLI 模式。",
-                                command
-                            ));
-                        }
-                        SC::Custom(_) => {
-                            let mut notice = format!("TUI 暂不支持命令「{}」。", command);
-                            if let Some(s) =
-                                sinocode_core::slash_commands::suggest_command(&command)
-                            {
-                                notice.push_str(&format!("你是要输入 {} 吗？", s));
-                            }
-                            notice.push_str("可用命令见 /help。");
-                            self.push_notice(&notice);
-                        }
-                        _ => {
-                            // agent 任务（review/test/compact/init/explain…）：
-                            // 用 CLI 同款提示词模板构造指令，交给模型执行
-                            let result = build_prompt(&cmd, &cmd_args, None);
-                            self.submit_message(result.prompt, false, tx.clone());
-                        }
-                    }
-                } else {
-                    self.push_notice(&format!("未知命令「{}」。可用命令见 /help。", command));
-                }
-            }
-        }
-        true
-    }
-
-    /// /help 文案：本地命令 + 核心任务命令（与 CLI 对齐）
-    fn help_text(&self) -> String {
-        use sinocode_core::slash_commands::{list_commands, SlashCommand as SC};
-        let mut s = String::from("TUI 命令（与 CLI 对齐）：\n");
-        s.push_str("【本地】/help /clear /cost /find <词> /hotkeys /plan /status /model <名> /models /quit\n");
-        s.push_str("【任务】生成提示交给模型执行：\n");
-        for (cmd, desc) in list_commands() {
-            if matches!(
-                cmd,
-                SC::Clear | SC::Cost | SC::Save | SC::Export | SC::Rewind | SC::Undo | SC::Redo
-            ) {
-                continue;
-            }
-            s.push_str(&format!("  /{:<12} {}\n", cmd.name(), desc));
-        }
-        s.push_str(
-            "【暂不支持】/save /export /rewind /undo /redo（需会话/检查点能力，请用 CLI）。",
-        );
-        s
-    }
-
-    /// /status 文案
-    fn status_text(&self) -> String {
-        let status = match self.status {
-            AppStatus::Idle => "就绪",
-            AppStatus::Generating => "推理中",
-            AppStatus::ToolCalling => "工具调用中",
-            AppStatus::AwaitingApproval => "等待审批",
-            AppStatus::Error => "错误",
-        };
-        format!(
-            "会话状态：\n  模型：{}\n  模式：{}\n  状态：{}\n  消息数：{}\n  工具数：{}\n  上下文窗口：{}\n  已用 token：{}（输入 {} / 输出 {}）",
-            self.model_name,
-            if self.plan_mode { "Plan" } else { "Code" },
-            status,
-            self.messages.len(),
-            self.tools.len(),
-            self.context_window,
-            self.total_prompt_tokens + self.total_completion_tokens,
-            self.total_prompt_tokens,
-            self.total_completion_tokens,
-        )
-    }
-
-    /// /models 文案（当前模型 + 切换提示；完整目录用 `sinocode models`）
-    fn models_text(&self) -> String {
-        format!(
-            "当前模型：{}\n切换：/model <模型名>（下一条消息生效）\n完整模型目录请用 CLI 的 `sinocode models`。",
-            self.model_name
-        )
-    }
-
-    /// /model <名>：切换当前模型（改 `model_name`，下一条消息生效）
-    fn switch_model(&mut self, name: &str) {
-        if name.is_empty() {
-            self.push_notice("用法：/model <模型名>（查看可用模型用 /models）");
-            return;
-        }
-        self.model_name = name.to_string();
-        self.push_notice(&format!("已切换到模型「{}」，下一条消息生效。", name));
+        self.handle_slash_command(input, tx)
     }
 
     /// 发送用户消息，启动后台推理任务
@@ -893,6 +785,7 @@ impl App {
         // 斜杠命令拦截：本地处理，绝不把 "/xxx" 当普通文本发给模型
         if expanded.trim_start().starts_with('/') {
             let quit = !self.handle_tui_slash(expanded.trim(), &tx);
+            self.clear_input_selection();
             self.input.clear();
             self.cursor_position = 0;
             if quit {
@@ -901,6 +794,7 @@ impl App {
             return;
         }
         let text = expanded.trim().to_string();
+        self.clear_input_selection();
         self.input.clear();
         self.cursor_position = 0;
         self.submit_message(text, true, tx);
@@ -965,6 +859,7 @@ impl App {
         let model_name = self.model_name.clone();
         let max_output_tokens = self.provider.max_output_tokens();
         let max_iterations = self.max_tool_iterations;
+        let reasoning_effort = self.reasoning_effort;
 
         // 启动后台推理任务并保存 JoinHandle
         // 任务 panic 会被 tokio 运行时捕获，存放在 JoinHandle 中
@@ -999,6 +894,7 @@ impl App {
                 model_name,
                 max_output_tokens,
                 max_iterations,
+                reasoning_effort,
                 tx,
                 task_sink,
                 task_id,
@@ -1060,6 +956,7 @@ impl App {
         let popped = self.queue().pop_back();
         match popped {
             Some(text) => {
+                self.clear_input_selection();
                 self.input = text;
                 // cursor_position 是字节偏移，不是字符数：中文消息用字符数会落在
                 // 非字符边界上，下一次 insert_char 直接 panic。
@@ -1159,6 +1056,7 @@ impl App {
     fn note_frame(&mut self, info: render::FrameInfo) {
         self.chat_viewport = info.viewport_rows as usize;
         self.chat_inner = Some(info.chat_inner);
+        self.input_view = Some(info.input_view);
     }
 
     /// 已回到底部（或内容本来就不足一屏）时恢复跟随
@@ -1239,18 +1137,39 @@ impl App {
                 if self.on_scrollbar(mouse) {
                     // 右缘滚动条：拖拽滚动
                     self.selection = None;
+                    self.clear_input_selection();
                     self.scrollbar_drag = true;
                     self.scrollbar_to_row(mouse.row);
+                } else if let Some(offset) = self.input_offset_from_mouse(mouse, false) {
+                    // 输入框文本区按下：开始输入选区（与对话选区互斥）。
+                    // 点进输入框即聚焦编辑——否则用户点完还得再按 i 才能打字。
+                    self.input_mode = InputMode::Editing;
+                    self.selection = None;
+                    self.selecting = false;
+                    self.cursor_position = offset;
+                    self.input_selection = Some(InputSelection {
+                        anchor: offset,
+                        focus: offset,
+                    });
+                    self.input_selecting = true;
                 } else if let Some(pos) = self.sel_pos(mouse) {
                     // 内容区按下（普通/Shift 同效）= 开始选区；冻结自动跟随，
                     // 否则流式输出的自动滚屏会把正在选的内容拖走
+                    self.clear_input_selection();
                     self.follow_bottom = false;
                     self.selection = Some(selection::Selection::new(pos, pos));
                     self.selecting = true;
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                if self.selecting {
+                if self.input_selecting {
+                    if let Some(offset) = self.input_offset_from_mouse(mouse, true) {
+                        self.cursor_position = offset;
+                        if let Some(sel) = self.input_selection.as_mut() {
+                            sel.focus = offset;
+                        }
+                    }
+                } else if self.selecting {
                     if let Some(pos) = self.sel_pos(mouse) {
                         if let Some(sel) = self.selection.as_mut() {
                             sel.focus = pos;
@@ -1263,6 +1182,7 @@ impl App {
             MouseEventKind::Up(MouseButton::Left) => {
                 self.scrollbar_drag = false;
                 self.selecting = false;
+                self.input_selecting = false;
                 // 选区保留（Ctrl+C / Ctrl+Insert 复制），不在松开时自动复制
             }
             _ => {}
@@ -1307,6 +1227,186 @@ impl App {
             Ok(()) => format!("已复制 {n} 字符到剪贴板"),
             Err(e) => format!("复制失败：{e}"),
         });
+    }
+
+    // ── 输入框选区（Ctrl+A / 鼠标拖选 / Ctrl+C / Ctrl+X / Ctrl+V）──
+
+    /// 输入框选区（夹到字符边界）；空选区视为没有
+    fn input_selection_range(&self) -> Option<std::ops::Range<usize>> {
+        let sel = self.input_selection?;
+        let (a, b) = sel.normalized();
+        let start = floor_char_boundary(&self.input, a);
+        let end = floor_char_boundary(&self.input, b);
+        if start >= end {
+            None
+        } else {
+            Some(start..end)
+        }
+    }
+
+    fn clear_input_selection(&mut self) {
+        self.input_selection = None;
+        self.input_selecting = false;
+    }
+
+    /// 取走当前选区并清空选中状态（调用方负责真正删除文本）
+    fn take_input_selection(&mut self) -> Option<std::ops::Range<usize>> {
+        let range = self.input_selection_range();
+        self.clear_input_selection();
+        range
+    }
+
+    /// Ctrl+A：全选输入框（空输入时无动作）
+    fn select_all_input(&mut self) {
+        if self.input.is_empty() {
+            return;
+        }
+        self.input_selection = Some(InputSelection {
+            anchor: 0,
+            focus: self.input.len(),
+        });
+        self.cursor_position = self.input.len();
+    }
+
+    /// 选区文本（折叠的粘贴标记展开成原文，剪贴板里是用户看到的真实内容）
+    fn selected_input_text(&self, range: &std::ops::Range<usize>) -> String {
+        self.pasted.expand(&self.input[range.clone()])
+    }
+
+    /// Ctrl+C / Ctrl+Insert：复制输入框选区（保留选区），返回是否处理
+    fn copy_input_selection(&mut self) -> bool {
+        let Some(range) = self.input_selection_range() else {
+            return false;
+        };
+        let text = self.selected_input_text(&range);
+        if text.trim().is_empty() {
+            self.status_flash = Some("选区为空".to_string());
+            return true;
+        }
+        let n = text.chars().count();
+        self.status_flash = Some(match copy_to_clipboard(&text) {
+            Ok(()) => format!("已复制 {n} 字符到剪贴板"),
+            Err(e) => format!("复制失败：{e}"),
+        });
+        true
+    }
+
+    /// Ctrl+X：剪切输入框选区（进剪贴板 + kill ring，可 Ctrl+Y 贴回）
+    fn cut_input_selection(&mut self) {
+        let Some(range) = self.input_selection_range() else {
+            return;
+        };
+        let text = self.selected_input_text(&range);
+        self.record_undo();
+        self.input.replace_range(range.clone(), "");
+        self.cursor_position = range.start;
+        self.clear_input_selection();
+        if text.is_empty() {
+            return;
+        }
+        let n = text.chars().count();
+        self.kill_ring.push(text.clone());
+        self.status_flash = Some(match copy_to_clipboard(&text) {
+            Ok(()) => format!("已剪切 {n} 字符"),
+            Err(e) => format!("已剪切 {n} 字符（写入剪贴板失败：{e}）"),
+        });
+    }
+
+    /// ←/→：有选区时收起选区（左到起点、右到终点），返回是否处理
+    fn collapse_input_selection(&mut self, to_end: bool) -> bool {
+        let Some(range) = self.input_selection_range() else {
+            return false;
+        };
+        self.cursor_position = if to_end { range.end } else { range.start };
+        self.clear_input_selection();
+        true
+    }
+
+    /// Ctrl+V / Shift+Insert：从系统剪贴板粘贴（走与 bracketed paste 同一条入口）
+    fn paste_from_clipboard(&mut self) {
+        match read_clipboard() {
+            Ok(text) if !text.is_empty() => self.handle_paste(text),
+            Ok(_) => self.status_flash = Some("剪贴板为空".to_string()),
+            Err(e) => self.status_flash = Some(format!("读取剪贴板失败：{e}")),
+        }
+    }
+
+    /// 鼠标 → 输入缓冲的字节偏移；`clamp` 为真时（拖选中）越界按首/尾处理
+    fn input_offset_from_mouse(&self, mouse: MouseEvent, clamp: bool) -> Option<usize> {
+        let view = self.input_view?;
+        let rect = view.text_rect;
+        if rect.width == 0 || rect.height == 0 {
+            return None;
+        }
+        if clamp {
+            if mouse.row < rect.y {
+                return Some(0);
+            }
+            if mouse.row >= rect.y + rect.height {
+                return Some(self.input.len());
+            }
+            if mouse.column < rect.x {
+                return Some(self.input_offset_at_phys(
+                    view.scroll + (mouse.row - rect.y) as usize,
+                    0,
+                    rect.width as usize,
+                ));
+            }
+        } else if mouse.row < rect.y
+            || mouse.row >= rect.y + rect.height
+            || mouse.column < rect.x
+            || mouse.column >= rect.x + rect.width
+        {
+            return None;
+        }
+        let col = (mouse.column.saturating_sub(rect.x)) as usize;
+        Some(self.input_offset_at_phys(
+            view.scroll + (mouse.row - rect.y) as usize,
+            col,
+            rect.width as usize,
+        ))
+    }
+
+    /// 输入框第 `phys_row` 个物理行、显示列 `col` → 输入缓冲字节偏移
+    ///
+    /// 走与渲染完全相同的折行管线（`wrap_row_indexed` + 显示投影），保证
+    /// 鼠标选中的字符就是屏幕上那一个；占位符整体按标记处理（不选进内部）。
+    fn input_offset_at_phys(&self, phys_row: usize, col: usize, width: usize) -> usize {
+        let width = width.max(1);
+        let mut row_base = 0usize;
+        let mut line_base = 0usize;
+        for line in self.input.split('\n') {
+            let proj = self.pasted.project(line);
+            let row = rows::CachedRow::styled(Style::default(), proj.text.clone());
+            let pieces = wrap::wrap_row_indexed(&row, width);
+            if phys_row < row_base + pieces.len() {
+                let (_, start, end) = pieces[phys_row - row_base];
+                let chars: Vec<char> = proj.text.chars().collect();
+                let char_bytes: Vec<usize> = proj
+                    .text
+                    .char_indices()
+                    .map(|(b, _)| b)
+                    .chain(std::iter::once(proj.text.len()))
+                    .collect();
+                let mut idx = start.min(chars.len());
+                let mut w = 0usize;
+                while idx < end {
+                    let cw = chars[idx].width().unwrap_or(0);
+                    if w + cw > col {
+                        break;
+                    }
+                    w += cw;
+                    idx += 1;
+                }
+                let display_byte = char_bytes[idx.min(char_bytes.len() - 1)];
+                let raw = line_base + proj.map[display_byte];
+                return tui_edit::snap_out_of_marker(&self.input, raw);
+            }
+            row_base += pieces.len();
+            line_base += line.len() + 1;
+        }
+        // 指针在已有内容之下（内容刚变短的一帧）：落到末尾
+        self.input.len()
     }
 
     /// 命中测试：鼠标是否落在对话区滚动条（右缘贴条，且内容真溢出）
@@ -1431,7 +1531,8 @@ impl App {
         }
         let token = &self.input[start..end];
         let candidates = if token.starts_with('/') {
-            complete::slash_candidates(token, TUI_SLASH_COMMANDS)
+            let names = commands::all_names();
+            complete::slash_candidates(token, &names)
         } else {
             let cwd = std::path::PathBuf::from(&self.executor.context().working_dir);
             complete::path_candidates(token, &cwd)
@@ -1458,6 +1559,7 @@ impl App {
 
     /// 把 `[start, end)` 换成候选文本并把光标挪到末尾
     fn apply_completion(&mut self, start: usize, end: usize, chosen: &str) {
+        self.clear_input_selection();
         self.record_undo();
         self.input.replace_range(start..end, chosen);
         self.cursor_position = start + chosen.len();
@@ -1517,6 +1619,7 @@ impl App {
             Ok(s) if s.success() => match std::fs::read_to_string(&path) {
                 Ok(text) => {
                     self.invalidate_completion();
+                    self.clear_input_selection();
                     self.input = text.trim_end_matches('\n').to_string();
                     self.cursor_position = self.input.len();
                 }
@@ -1539,13 +1642,26 @@ impl App {
         // 任意按键清除瞬时反馈（如「已复制」），提示栏回到快捷键
         self.status_flash = None;
 
-        // Ctrl+C / Ctrl+Insert 复制选区（跨模式优先；无选区时 Ctrl+C 仍走原语义，
-        // 如编辑态的「退出提示」）
-        if self.selection.is_some() {
-            let is_copy = (key.code == KeyCode::Char('c')
-                && key.modifiers.contains(KeyModifiers::CONTROL))
-                || (key.code == KeyCode::Insert && key.modifiers.contains(KeyModifiers::CONTROL));
-            if is_copy {
+        // Ctrl+A：编辑态全选输入框（审批挂起时审批层吞掉一切，不抢）
+        if self.input_mode == InputMode::Editing
+            && self.pending_approval.is_none()
+            && key.code == KeyCode::Char('a')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            self.select_all_input();
+            return true;
+        }
+        // Ctrl+C / Ctrl+Insert 复制选区（跨模式优先）：输入框选区优先于对话
+        // 选区；两者都没有时 Ctrl+C 仍走原语义（编辑态的「请使用 /exit」提示）。
+        let is_copy = (key.code == KeyCode::Char('c')
+            && key.modifiers.contains(KeyModifiers::CONTROL))
+            || (key.code == KeyCode::Insert && key.modifiers.contains(KeyModifiers::CONTROL));
+        if is_copy {
+            if self.input_selection_range().is_some() {
+                self.copy_input_selection();
+                return true;
+            }
+            if self.selection.is_some() {
                 self.copy_selection();
                 return true;
             }
@@ -1871,6 +1987,21 @@ impl App {
             return true;
         }
 
+        // Ctrl+V / Shift+Insert：从系统剪贴板粘贴（与 bracketed paste 同一条
+        // 入口，折叠/展开规则一致）；Ctrl+X 剪切选区
+        if (key.code == KeyCode::Char('v') && key.modifiers.contains(KeyModifiers::CONTROL))
+            || (key.code == KeyCode::Insert && key.modifiers.contains(KeyModifiers::SHIFT))
+        {
+            self.invalidate_completion();
+            self.paste_from_clipboard();
+            return true;
+        }
+        if key.code == KeyCode::Char('x') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.invalidate_completion();
+            self.cut_input_selection();
+            return true;
+        }
+
         if self.keymap.is(&key, TuiAction::Send) {
             self.invalidate_completion();
             self.send_message(tx.clone());
@@ -1938,11 +2069,12 @@ impl App {
                     self.delete_char();
                 }
                 KeyCode::Left => {
-                    // 带 Ctrl/Alt 却没命中 WordLeft（例如被用户重绑掉）时
-                    // 不降级成逐字符移动——按住修饰键的按键不该改变语义。
+                    // 有输入选区先收起到起点（编辑器通例）；带 Ctrl/Alt 却没命中
+                    // WordLeft（例如被用户重绑掉）时不降级成逐字符移动。
                     if !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && !self.collapse_input_selection(false)
                     {
                         self.move_cursor_left();
                     }
@@ -1951,12 +2083,16 @@ impl App {
                     if !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && !self.collapse_input_selection(true)
                     {
                         self.move_cursor_right();
                     }
                 }
                 KeyCode::Esc => {
-                    if self.input.is_empty() && self.recall_follow_up() {
+                    if self.input_selection_range().is_some() {
+                        // Esc 先清输入选区（与普通模式「有对话选区先清选区」同构）
+                        self.clear_input_selection();
+                    } else if self.input.is_empty() && self.recall_follow_up() {
                         // 输入框是空的，先还给用户他排队还没发出去的那条
                     } else if self.input.is_empty() {
                         self.input_mode = InputMode::Normal;
@@ -1977,6 +2113,7 @@ impl App {
     /// ① 翻输入历史（空输入或正在浏览时，Pi editor History 约定）→ ② 滚动对话。
     /// 滚动与生成态无关：手动上滚由 `follow_bottom` 保护，不会被流式输出抢走。
     fn move_line_or_scroll(&mut self, delta: isize) {
+        self.clear_input_selection();
         if let Some(pos) =
             tui_edit::move_line(&self.input, self.cursor_position, delta, &self.pasted)
         {
@@ -1999,18 +2136,21 @@ impl App {
 
     /// Ctrl+←：退回上一个词的起点（落进占位符内部时收到标记起点）
     fn move_word_left(&mut self) {
+        self.clear_input_selection();
         let pos = tui_edit::word_start(&self.input, self.cursor_position);
         self.cursor_position = tui_edit::snap_out_of_marker(&self.input, pos);
     }
 
     /// Ctrl+→：前进到下一个词的终点（落进占位符内部时收到标记起点）
     fn move_word_right(&mut self) {
+        self.clear_input_selection();
         let pos = tui_edit::word_end(&self.input, self.cursor_position);
         self.cursor_position = tui_edit::snap_out_of_marker(&self.input, pos);
     }
 
     /// Ctrl+W：删掉光标前一个词，剪下的内容进 kill ring
     fn delete_word_backward(&mut self) {
+        self.clear_input_selection();
         let from = tui_edit::snap_out_of_marker(
             &self.input,
             tui_edit::word_start(&self.input, self.cursor_position),
@@ -2028,6 +2168,7 @@ impl App {
     /// 光标恰在行尾时剪掉 `\n` 与下一行拼接——Emacs `kill-line` 语义，
     /// 连按两次清空当前行）
     fn kill_to_end(&mut self) {
+        self.clear_input_selection();
         let rest = &self.input[self.cursor_position..];
         let to = match rest.find('\n') {
             Some(0) => self.cursor_position + 1,
@@ -2046,6 +2187,7 @@ impl App {
     /// Ctrl+U：剪掉光标到行首（多行输入下「行首」= 上一 `\n` 之后；
     /// 光标恰在行首时剪掉前面的 `\n`——与 kill_to_end 对称）
     fn kill_to_start(&mut self) {
+        self.clear_input_selection();
         if self.cursor_position == 0 {
             return;
         }
@@ -2066,6 +2208,7 @@ impl App {
 
     /// Ctrl+Y：把最近剪掉的那段贴回光标处
     fn yank(&mut self) {
+        self.clear_input_selection();
         let Some(chunk) = self.kill_ring.peek().map(str::to_string) else {
             return;
         };
@@ -2076,14 +2219,19 @@ impl App {
     /// Ctrl+Z：撤销上一次改动输入文本的操作
     fn undo_edit(&mut self) {
         if let Some((text, cursor)) = self.undo_stack.undo() {
+            self.clear_input_selection();
             self.input = text;
             self.cursor_position = cursor;
         }
     }
 
-    /// 在光标位置插入字符
+    /// 在光标位置插入字符（有选区时替换选区，单帧撤销）
     fn insert_char(&mut self, c: char) {
         self.record_undo();
+        if let Some(range) = self.take_input_selection() {
+            self.input.replace_range(range.clone(), "");
+            self.cursor_position = range.start;
+        }
         self.input.insert(self.cursor_position, c);
         self.cursor_position += c.len_utf8();
     }
@@ -2110,6 +2258,10 @@ impl App {
         }
         self.invalidate_completion();
         self.record_undo();
+        if let Some(range) = self.take_input_selection() {
+            self.input.replace_range(range.clone(), "");
+            self.cursor_position = range.start;
+        }
         if tui_edit::PasteStore::should_fold(text) {
             let marker = self.pasted.fold(text);
             tui_edit::insert(&mut self.input, &mut self.cursor_position, &marker);
@@ -2118,8 +2270,14 @@ impl App {
         }
     }
 
-    /// 删除光标前一个字符（占位符按整段删除）
+    /// 删除光标前一个字符（有选区先删选区；占位符按整段删除）
     fn delete_char(&mut self) {
+        if let Some(range) = self.take_input_selection() {
+            self.record_undo();
+            self.input.replace_range(range.clone(), "");
+            self.cursor_position = range.start;
+            return;
+        }
         if self.cursor_position > 0 {
             self.record_undo();
             if let Some((start, _)) = tui_edit::marker_ending_at(&self.input, self.cursor_position)
@@ -2435,6 +2593,39 @@ impl App {
                 }
                 self.messages = msgs;
             }
+            AppEvent::CommandNotice(text) => {
+                self.push_notice(&text);
+            }
+            AppEvent::SessionLoaded {
+                session_id,
+                title,
+                messages,
+            } => {
+                self.messages = messages;
+                self.tool_calls.clear();
+                self.stream_tool_preview.clear();
+                self.diff_content.clear();
+                self.current_output.clear();
+                self.current_thinking.clear();
+                self.clear_search();
+                self.selection = None;
+                self.session_id = Some(session_id.clone());
+                self.session_title = title.clone();
+                self.follow_to_bottom();
+                let title = title.unwrap_or_else(|| "(无标题)".to_string());
+                self.push_notice(&format!(
+                    "已恢复会话 {session_id}（{title}，{} 条消息）。",
+                    self.messages.len()
+                ));
+            }
+            AppEvent::ConversationRestored { messages } => {
+                self.messages = messages;
+                self.tool_calls.clear();
+                self.stream_tool_preview.clear();
+                self.current_output.clear();
+                self.current_thinking.clear();
+                self.follow_to_bottom();
+            }
             AppEvent::InferenceError(err) => {
                 self.current_thinking.clear();
                 self.status = AppStatus::Error;
@@ -2534,6 +2725,7 @@ async fn run_agent_loop(
     model_name: String,
     max_output_tokens: u32,
     max_iterations: usize,
+    reasoning_effort: Option<ReasoningEffort>,
     tx: mpsc::UnboundedSender<AppEvent>,
     task_sink: Option<std::sync::Arc<dyn sinocode_core::task::TaskEventSink>>,
     task_id: Option<String>,
@@ -2614,6 +2806,9 @@ async fn run_agent_loop(
             request = request.with_tools(tools.clone());
         }
         request = request.with_max_tokens(max_output_tokens);
+        if reasoning_effort.is_some() {
+            request.reasoning_effort = reasoning_effort;
+        }
 
         // 尝试流式推理
         let (content, tool_calls) = match try_stream_inference(&provider, request, &tx).await {
@@ -2627,6 +2822,7 @@ async fn run_agent_loop(
                     &messages,
                     &tools,
                     max_output_tokens,
+                    reasoning_effort,
                 )
                 .await
                 {
@@ -3058,12 +3254,16 @@ async fn try_non_stream_inference(
     messages: &[ChatMessage],
     tools: &[ToolDefinition],
     max_output_tokens: u32,
+    reasoning_effort: Option<ReasoningEffort>,
 ) -> anyhow::Result<(String, Vec<ToolCall>)> {
     let mut request = ChatRequest::new(model_name, messages.to_vec());
     if !tools.is_empty() && provider.supports_tools() {
         request = request.with_tools(tools.to_vec());
     }
     request = request.with_max_tokens(max_output_tokens);
+    if reasoning_effort.is_some() {
+        request.reasoning_effort = reasoning_effort;
+    }
 
     let response = provider
         .chat(request)
@@ -3085,60 +3285,6 @@ async fn try_non_stream_inference(
 // =============================================================================
 // 终端恢复守卫
 // =============================================================================
-
-/// TUI 斜杠命令名（Tab 补全候选池；本地命令 + 核心命令全集）
-const TUI_SLASH_COMMANDS: &[&str] = &[
-    // 本地
-    "help",
-    "h",
-    "?",
-    "clear",
-    "cls",
-    "reset",
-    "cost",
-    "spend",
-    "spending",
-    "hotkeys",
-    "keys",
-    "find",
-    "search",
-    "plan",
-    "status",
-    "model",
-    "models",
-    "quit",
-    "exit",
-    "q",
-    // 任务（发给模型）
-    "tests",
-    "test",
-    "docs",
-    "fix",
-    "explain",
-    "review",
-    "refactor",
-    "optimize",
-    "commit",
-    "security",
-    "memory",
-    "tasks",
-    "mode",
-    "max",
-    "distill",
-    "compose",
-    "goal",
-    "verify",
-    "progress",
-    "diagnostics",
-    "compact",
-    "init",
-    // 会话/检查点（TUI 暂不支持，但补全提示存在）
-    "save",
-    "export",
-    "rewind",
-    "undo",
-    "redo",
-];
 
 /// 挂起 TUI：还原终端给外部编辑器/子进程接管
 fn suspend_terminal() -> anyhow::Result<()> {
@@ -3177,6 +3323,52 @@ fn copy_to_clipboard(text: &str) -> anyhow::Result<()> {
     write!(out, "\x1b]52;c;{}\x07", b64)?;
     out.flush()?;
     Ok(())
+}
+
+/// 读取系统剪贴板（Ctrl+V / Shift+Insert）
+///
+/// 与 [`copy_to_clipboard`] 的 OSC52 对称：读的是**本地**终端所在机器的剪贴板。
+/// SSH 会话下 OSC52 写的是客户端剪贴板、这里读的是远端剪贴板，两者不互通——
+/// 这是终端协议的限制，不在此处兜底。
+#[cfg(windows)]
+fn read_clipboard() -> anyhow::Result<String> {
+    use clipboard_win::{formats, Getter};
+    let mut text = String::new();
+    formats::Unicode
+        .read_clipboard(&mut text)
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    Ok(text)
+}
+
+#[cfg(not(windows))]
+fn read_clipboard() -> anyhow::Result<String> {
+    // 依次尝试平台常见的剪贴板读取命令（首个成功即返回）
+    let candidates: &[(&str, &[&str])] = &[
+        ("pbpaste", &[]),
+        ("wl-paste", &["--no-newline"]),
+        ("xclip", &["-selection", "clipboard", "-o"]),
+        ("xsel", &["--clipboard", "--output"]),
+    ];
+    let mut last_err = String::new();
+    for (cmd, args) in candidates {
+        match std::process::Command::new(cmd).args(*args).output() {
+            Ok(out) if out.status.success() => {
+                return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+            Ok(out) => last_err = format!("{cmd} 退出码 {:?}", out.status.code()),
+            Err(e) => last_err = format!("{cmd}: {e}"),
+        }
+    }
+    Err(anyhow::anyhow!("没有可用的剪贴板读取工具（{last_err}）"))
+}
+
+/// 把偏移收到字符边界上（不越界、不 panic）
+fn floor_char_boundary(s: &str, pos: usize) -> usize {
+    let mut pos = pos.min(s.len());
+    while pos > 0 && !s.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
 }
 
 /// 终端状态恢复守卫
@@ -3396,6 +3588,7 @@ pub async fn run_tui(
             let mut frame_info = render::FrameInfo {
                 viewport_rows: 0,
                 chat_inner: Rect::default(),
+                input_view: render::InputView::default(),
             };
             terminal.draw(|f| {
                 frame_info = render::ui(f, &app);

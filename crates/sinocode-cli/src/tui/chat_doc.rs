@@ -23,7 +23,9 @@ use sinocode_models::types::ChatMessage;
 
 use super::render_card;
 use super::rows::CachedRow;
+use super::table;
 use super::textutil;
+use super::theme::Theme;
 use super::wrap;
 
 /// 对话区的内容模型：物理行 + 工具卡片首行映射
@@ -112,35 +114,8 @@ pub(super) fn build(app: &App, width: usize) -> ChatDocument {
                     ),
                     (Style::default(), " ".to_string()),
                 ]));
-                // 简单 Markdown 渲染：代码块高亮
-                let mut in_code_block = false;
-                for text_line in textutil::strip_ansi(&msg.content.as_text()).lines() {
-                    if text_line.starts_with("```") {
-                        in_code_block = !in_code_block;
-                        if in_code_block {
-                            // 代码块开始行
-                            let lang = text_line.trim_start_matches('`').trim();
-                            lines.push(CachedRow::styled(
-                                Style::default().fg(t.muted),
-                                format!("┌ {} ", lang),
-                            ));
-                        } else {
-                            lines.push(CachedRow::styled(Style::default().fg(t.muted), "└──"));
-                        }
-                        continue;
-                    }
-                    if in_code_block {
-                        lines.push(CachedRow::styled(
-                            Style::default().fg(t.code),
-                            format!("│ {}", text_line),
-                        ));
-                    } else {
-                        lines.push(CachedRow::styled(
-                            Style::default().fg(t.assistant),
-                            text_line,
-                        ));
-                    }
-                }
+                // 简单 Markdown 渲染：代码块高亮 + 管道表格
+                push_markdown_lines(&mut lines, &msg.content.as_text(), &t, width);
                 lines.push(CachedRow::empty()); // 空行分隔
 
                 // 工具卡片内联在这条 assistant 消息之下：卡片记录带着发起它的
@@ -242,33 +217,7 @@ pub(super) fn build(app: &App, width: usize) -> ChatDocument {
             (Style::default(), " ".to_string()),
         ]));
 
-        let mut in_code_block = false;
-        for text_line in textutil::strip_ansi(&app.current_output).lines() {
-            if text_line.starts_with("```") {
-                in_code_block = !in_code_block;
-                if in_code_block {
-                    let lang = text_line.trim_start_matches('`').trim();
-                    lines.push(CachedRow::styled(
-                        Style::default().fg(t.muted),
-                        format!("┌ {} ", lang),
-                    ));
-                } else {
-                    lines.push(CachedRow::styled(Style::default().fg(t.muted), "└──"));
-                }
-                continue;
-            }
-            if in_code_block {
-                lines.push(CachedRow::styled(
-                    Style::default().fg(t.code),
-                    format!("│ {}", text_line),
-                ));
-            } else {
-                lines.push(CachedRow::styled(
-                    Style::default().fg(t.assistant),
-                    text_line,
-                ));
-            }
-        }
+        push_markdown_lines(&mut lines, &app.current_output, &t, width);
     }
 
     // 排队中的 follow-up 消息（可见，Pi QueuedMessages 同款）：让用户看得见
@@ -311,6 +260,59 @@ pub(super) fn build(app: &App, width: usize) -> ChatDocument {
         rows,
         card_rows,
         prompt_rows,
+    }
+}
+
+/// 逐行渲染一段 Markdown：围栏代码块高亮 + 管道表格，其余按正文画。
+///
+/// 表格只在代码块外识别（代码块里的竖线是原文）；表格行已按 `width`
+/// 排好列并折好行，不会再进后续自管折行。
+fn push_markdown_lines(lines: &mut Vec<CachedRow>, text: &str, t: &Theme, width: usize) {
+    let text = textutil::strip_ansi(text);
+    let raw: Vec<&str> = text.lines().collect();
+    let mut in_code_block = false;
+    let mut i = 0;
+    while i < raw.len() {
+        let line = raw[i];
+        if line.starts_with("```") {
+            in_code_block = !in_code_block;
+            if in_code_block {
+                let lang = line.trim_start_matches('`').trim();
+                lines.push(CachedRow::styled(
+                    Style::default().fg(t.muted),
+                    format!("┌ {} ", lang),
+                ));
+            } else {
+                lines.push(CachedRow::styled(Style::default().fg(t.muted), "└──"));
+            }
+            i += 1;
+            continue;
+        }
+        if !in_code_block {
+            if let Some((table_rows, next)) = table::render_markdown_table(
+                &raw,
+                i,
+                width,
+                Style::default().fg(t.border),
+                Style::default()
+                    .fg(t.assistant)
+                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(t.assistant),
+            ) {
+                lines.extend(table_rows);
+                i = next;
+                continue;
+            }
+        }
+        if in_code_block {
+            lines.push(CachedRow::styled(
+                Style::default().fg(t.code),
+                format!("│ {}", line),
+            ));
+        } else {
+            lines.push(CachedRow::styled(Style::default().fg(t.assistant), line));
+        }
+        i += 1;
     }
 }
 
