@@ -2210,11 +2210,15 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                           {idx === 0 && (
                             <span className="text-xs px-1.5 py-0.5 rounded bg-accent/20 text-accent">默认</span>
                           )}
-                          {idx > 0 && (
-                            <span className="text-xs px-1.5 py-0.5 rounded bg-surface-hover text-text-tertiary">回退{idx}</span>
-                          )}
                           {p.is_active ? (
-                            <span className="text-xs px-1.5 py-0.5 rounded bg-success/20 text-success">已验证</span>
+                            /* 已验证用对号图标表达；回退次序由左侧序号与表头/底部说明承载，不再单列徽章 */
+                            <span
+                              className="flex items-center justify-center w-5 h-5 rounded bg-success/20 text-success"
+                              title="已验证"
+                              aria-label="已验证"
+                            >
+                              <FiCheck className="w-3.5 h-3.5" />
+                            </span>
                           ) : (
                             <span className="text-xs px-1.5 py-0.5 rounded bg-error/20 text-error">未验证</span>
                           )}
