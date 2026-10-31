@@ -821,9 +821,11 @@ impl AgentLoop {
         }
         let sse_drops =
             sinocode_models::provider::sse_parse_drop_count().saturating_sub(sse_drops_before);
-        if sse_drops > 0 {
-            // 计数是进程级的，并行子代理的丢包也会计进来，因此只作为「发生在解析层」
-            // 的强提示，不宣称一定属于本轮。
+        // 只在**本轮确实出现了参数异常**时才补这条归因线索：丢包计数是进程级的
+        // （并行子代理的丢包也会计进来），把它挂到每次成功轮次上纯属噪音——
+        // 2026-10-31 20:10 的会话就是一次完全成功的回答后弹了这条 Warning。
+        // 载荷级的取证由 openai.rs 的 note_sse_parse_drops（error 级日志）负责。
+        if sse_drops > 0 && !arg_diags.is_empty() {
             arg_diags.push(format!(
                 "同期有 {} 条 SSE data 载荷解析失败被丢弃",
                 sse_drops

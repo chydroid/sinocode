@@ -571,7 +571,9 @@ impl ModelProvider for OpenAiProvider {
 
 /// OpenAI SSE 流解析器，带行缓冲
 ///
-/// 进程内累计「因无法解析而被丢弃的 SSE data 载荷」条数。
+/// 进程内累计「因无法解析而被丢弃的 SSE data 载荷」条数。只有**连 JSON 都不是**
+/// 的载荷计入；合法 JSON 但不是流式 chunk 的载荷（仅带 usage 的收尾块、网关心跳、
+/// 元数据）与上游 `error` 对象分别按「忽略」与「报错」处理，见 `parse_payload`。
 ///
 /// 供上层（`AgentLoop::collect_stream`）在每轮推理前后取差值，用来区分
 /// 「参数在传输层被吃掉」与「模型本来就没给参数」——GUI/CLI 默认日志级别是
@@ -583,7 +585,12 @@ pub fn sse_parse_drop_count() -> u64 {
     SSE_PARSE_DROP_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// 累计丢弃计数，并给前 3 条留一条带载荷片段的 warn 日志（避免异常流刷满日志）。
+/// 累计丢弃计数，并给前 3 条留一条带载荷片段的日志（避免异常流刷满日志）。
+///
+/// 用 `error!` 而非 `warn!`：GUI 与 TUI 的默认过滤级别是 error，`warn!` 根本不
+/// 落盘——2026-10-31 20:10 的会话里只留下了「同期有 1 条 SSE data 载荷解析失败被
+/// 丢弃」这条计数，载荷本身完全无从查证。丢弃是传输层真实的数据丢失，前 3 条
+/// 必须留下证据（每进程至多 3 条，不会刷屏）。
 fn note_sse_parse_drops(failed: &[String]) {
     let first =
         SSE_PARSE_DROP_COUNT.fetch_add(failed.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -592,7 +599,7 @@ fn note_sse_parse_drops(failed: &[String]) {
         if seq >= 3 {
             break;
         }
-        tracing::warn!(
+        tracing::error!(
             "SSE data 载荷无法解析，整条丢弃（本进程第 {} 次）: {}",
             seq + 1,
             preview
@@ -614,6 +621,61 @@ pub struct OpenAiSseStream {
     /// R-PROVIDER-001: 一个 SSE 事件可能解析出多条 chunk（多行 data），
     /// 先入队，每次 poll 只产出其中一条。
     pending_chunks: std::collections::VecDeque<ChatStreamChunk>,
+    /// 上游在流中以 `error` 对象报错：同事件里已解析出的 chunk 先产出，
+    /// 之后再把错误交给上层（此前该错误被当作「解析失败」静默丢弃）。
+    pending_error: Option<ModelError>,
+}
+
+/// 单条 `data:` 载荷的归类。
+enum PayloadKind {
+    /// 可用的流式 chunk
+    Chunk(Box<ChatStreamChunk>),
+    /// 合法 JSON 但不是流式 chunk（仅带 usage 的收尾块、网关心跳、元数据）：静默忽略
+    Ignored,
+    /// 上游在流内报错（`{"error": {...}}`）
+    Upstream(String),
+    /// 连 JSON 都不是（或自称 chunk 却解析不出来）：真丢弃，计入计数
+    Malformed(String),
+}
+
+/// 一次 SSE 事件的解析结果。
+#[derive(Default)]
+struct ParsedEvent {
+    chunks: Vec<ChatStreamChunk>,
+    malformed: Vec<String>,
+    upstream_error: Option<String>,
+}
+
+fn payload_preview(data: &str) -> String {
+    data.chars().take(300).collect()
+}
+
+/// 从 `{"error": ...}` 形态的载荷里取出可读文案。
+fn upstream_error_text(value: &serde_json::Value) -> Option<String> {
+    let err = value.get("error")?;
+    if err.is_null() {
+        return None;
+    }
+    let text = match err {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Object(_) => ["message", "type", "code"]
+            .iter()
+            .filter_map(|k| err.get(*k))
+            .filter(|v| !v.is_null())
+            .map(|v| match v {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(": "),
+        other => other.to_string(),
+    };
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text.chars().take(300).collect())
+    }
 }
 
 impl OpenAiSseStream {
@@ -625,12 +687,35 @@ impl OpenAiSseStream {
             pending_bytes: Vec::new(),
             done: false,
             pending_chunks: std::collections::VecDeque::new(),
+            pending_error: None,
         }
     }
 
-    /// 解析单条 data 载荷为 chunk，并合并 reasoning 字段
-    fn parse_chunk(data: &str) -> Option<ChatStreamChunk> {
-        let mut chunk = serde_json::from_str::<ChatStreamChunk>(data).ok()?;
+    /// 解析并归类单条 `data:` 载荷。
+    ///
+    /// 关键区分（2026-10-31 20:10 会话的诊断噪音就是这里缺了分类）：
+    /// - 连 JSON 都不是 → 真丢弃，计入 [`SSE_PARSE_DROP_COUNT`]；
+    /// - 自称 chunk（带 `choices`）却解析不出来 → 同样算丢弃，参数可能就丢在这；
+    /// - 合法 JSON 但没有 `choices`/`usage`（网关心跳、元数据）→ 忽略，不算丢弃；
+    /// - 上游 `error` 对象 → 作为流错误上抛，而不是当成「解析失败」吞掉。
+    fn parse_payload(data: &str) -> PayloadKind {
+        let value: serde_json::Value = match serde_json::from_str(data) {
+            Ok(v) => v,
+            Err(_) => return PayloadKind::Malformed(payload_preview(data)),
+        };
+        // 错误对象必须排在最前：`ChatStreamChunk` 容忍缺省字段，`{"error":...}`
+        // 也能被反序列化成一条空 chunk，不先判就会把上游错误吞成「什么都没发生」。
+        if let Some(err) = upstream_error_text(&value) {
+            return PayloadKind::Upstream(err);
+        }
+        // 既无 choices 也无 usage：心跳 / 元数据。不是丢包，也不必产出空 chunk。
+        if value.get("choices").is_none() && value.get("usage").is_none() {
+            return PayloadKind::Ignored;
+        }
+        let Ok(mut chunk) = serde_json::from_str::<ChatStreamChunk>(data) else {
+            // 带 choices（或用量）却解析不出来：正文/参数可能就丢在这里
+            return PayloadKind::Malformed(payload_preview(data));
+        };
         // DeepSeek 的 reasoning_content 与 Ecloud 聚合平台的 reasoning（serde alias 已并入）
         // 均映射为 thinking 增量，避免长推理阶段前端一片空白
         //
@@ -638,21 +723,17 @@ impl OpenAiSseStream {
         // 把完整 reasoning 放在最后一个 chunk 的 `choices[].message.reasoning_content`
         // （而非逐 delta 流式）。常规 OpenAI 流没有该字段，这里用 raw JSON 兜底提取，
         // 仅当 delta 阶段未收到任何思考时并入 delta.thinking，避免「只有工具调用、没有思考」。
-        let final_reasoning: Option<String> = match serde_json::from_str::<serde_json::Value>(data)
-        {
-            Ok(v) => v
-                .get("choices")
-                .and_then(|c| c.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|ch| ch.get("message").or_else(|| v.get("message")))
-                .and_then(|m| {
-                    m.get("reasoning_content")
-                        .or_else(|| m.get("reasoning"))
-                        .and_then(|r| r.as_str())
-                        .map(|s| s.to_string())
-                }),
-            Err(_) => None,
-        };
+        let final_reasoning: Option<String> = value
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|ch| ch.get("message").or_else(|| value.get("message")))
+            .and_then(|m| {
+                m.get("reasoning_content")
+                    .or_else(|| m.get("reasoning"))
+                    .and_then(|r| r.as_str())
+                    .map(|s| s.to_string())
+            });
         for choice in &mut chunk.choices {
             if let Some(ref reasoning) = choice.delta.reasoning_content {
                 if !reasoning.is_empty() {
@@ -674,35 +755,39 @@ impl OpenAiSseStream {
                 }
             }
         }
-        Some(chunk)
+        PayloadKind::Chunk(Box::new(chunk))
     }
 
     /// 解析一个 SSE 事件里的全部 `data:` 载荷。
     ///
-    /// 返回（成功解析的 chunk，彻底解析失败的载荷预览）。同一事件的多个 data 行
-    /// 按 SSE 规范应拼成一条 JSON，但部分聚合网关会把多条完整 JSON 分放在同一
-    /// 事件的各行里，所以拼接失败后还要逐行兜底——只有两种尝试都失败的载荷才算
-    /// 真丢弃（此前所有失败都静默返回 None，工具调用参数就是这么消失的）。
-    fn parse_event_payloads(payloads: &[&str]) -> (Vec<ChatStreamChunk>, Vec<String>) {
+    /// 同一事件的多个 data 行按 SSE 规范应拼成一条 JSON，但部分聚合网关会把多条
+    /// 完整 JSON 分放在同一事件的各行里，所以拼接失败后还要逐行兜底——只有拼、逐行
+    /// 两种尝试都失败的载荷才算真丢弃（此前所有失败都静默返回 None，工具调用参数
+    /// 就是这么消失的）。
+    fn parse_event_payloads(payloads: &[&str]) -> ParsedEvent {
+        let mut parsed = ParsedEvent::default();
         if payloads.is_empty() {
-            return (Vec::new(), Vec::new());
+            return parsed;
         }
-        if let Some(chunk) = Self::parse_chunk(&payloads.join("\n")) {
-            return (vec![chunk], Vec::new());
-        }
-        let mut chunks = Vec::new();
-        let mut failed = Vec::new();
         if payloads.len() > 1 {
-            for payload in payloads {
-                match Self::parse_chunk(payload) {
-                    Some(chunk) => chunks.push(chunk),
-                    None => failed.push(payload.chars().take(300).collect()),
-                }
+            if let PayloadKind::Chunk(chunk) = Self::parse_payload(&payloads.join("\n")) {
+                parsed.chunks.push(*chunk);
+                return parsed;
             }
-        } else {
-            failed.push(payloads[0].chars().take(300).collect());
         }
-        (chunks, failed)
+        for payload in payloads {
+            match Self::parse_payload(payload) {
+                PayloadKind::Chunk(chunk) => parsed.chunks.push(*chunk),
+                PayloadKind::Ignored => {}
+                PayloadKind::Upstream(msg) => {
+                    if parsed.upstream_error.is_none() {
+                        parsed.upstream_error = Some(msg);
+                    }
+                }
+                PayloadKind::Malformed(preview) => parsed.malformed.push(preview),
+            }
+        }
+        parsed
     }
 }
 
@@ -717,6 +802,10 @@ impl Stream for OpenAiSseStream {
             // 先消费积压的 chunk：含 [DONE] 的事件入队后，这里保证载荷不丢
             if let Some(chunk) = this.pending_chunks.pop_front() {
                 return Poll::Ready(Some(Ok(chunk)));
+            }
+            // 同事件里的 chunk 已产出完毕，再把上游错误交给上层
+            if let Some(err) = this.pending_error.take() {
+                return Poll::Ready(Some(Err(err)));
             }
             if this.done {
                 return Poll::Ready(None);
@@ -750,12 +839,21 @@ impl Stream for OpenAiSseStream {
                     // R-PROVIDER-001: 按 SSE 规范，同一事件的多条 data 行须用 \n
                     // 拼接成一个载荷后再解析；部分聚合网关则在单个事件里直接塞多条
                     // 完整 JSON，此时拼接解析会失败，逐条兜底。
-                    let (chunks, failed) = Self::parse_event_payloads(&payloads);
-                    for chunk in chunks {
+                    let parsed = Self::parse_event_payloads(&payloads);
+                    for chunk in parsed.chunks {
                         this.pending_chunks.push_back(chunk);
                     }
-                    if !failed.is_empty() {
-                        note_sse_parse_drops(&failed);
+                    if !parsed.malformed.is_empty() {
+                        note_sse_parse_drops(&parsed.malformed);
+                    }
+                    if let Some(msg) = parsed.upstream_error {
+                        // 已产出的 chunk 仍会先被取走（循环顶部），错误随后上抛，
+                        // 由 collect_stream 标记 stream_interrupted 并自动续写。
+                        this.pending_error = Some(ModelError::StreamError(format!(
+                            "上游流式响应报错: {}",
+                            msg
+                        )));
+                        this.done = true;
                     }
                     // [DONE] 只标记流结束，不清空队列：同事件中先于 [DONE]
                     // 的载荷仍须产出（循环顶部会先取完 pending_chunks）。

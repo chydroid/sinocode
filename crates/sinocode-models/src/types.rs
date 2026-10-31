@@ -899,7 +899,9 @@ pub struct ChatStreamChunk {
     #[serde(default)]
     pub model: String,
 
-    /// 增量内容
+    /// 增量内容（部分网关的收尾块只带 `usage`、完全没有 `choices`，缺省容忍：
+    /// 这类载荷此前会整条反序列化失败，用量信息被当作「解析失败」丢掉）
+    #[serde(default)]
     pub choices: Vec<StreamChoice>,
 
     /// 使用量（流式响应的最后一个 chunk 可能包含）

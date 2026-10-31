@@ -1014,11 +1014,18 @@ async fn test_sse_stream_survives_multibyte_split_across_reads() {
     );
 }
 
+/// 载荷丢弃计数是进程级全局量：断言它与具体载荷一一对应时，串行才有确定性
+/// （与 `rawlog::TEST_LOCK` 同一思路）。
+static SSE_PAYLOAD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 载荷彻底解析失败时必须计入丢弃计数（上层据此判断参数丢在哪一层），
 /// 同时不能影响同流后续事件的产出。
 #[tokio::test]
 async fn test_sse_stream_counts_unparseable_payloads() {
     use futures::StreamExt as _;
+    let _serial = SSE_PAYLOAD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let sse = concat!(
         "data: {\"choices\":[{\"delta\":{\"content\":\"坏载荷在下一行\"},\"index\":0}]}\n\n",
         "data: {\"choices\":[{\"delta\":{\"content\":oops}}],\"index\":0}\n\n",
@@ -1084,6 +1091,119 @@ async fn test_sse_stream_keeps_tool_call_deltas_without_index() {
         args, r#"{"file_path":"D:/a.rs"}"#,
         "续传 arguments 不能因缺 index 而整条丢失"
     );
+}
+
+/// 合法 JSON 但不是 chunk 的载荷（网关心跳 / 元数据）不是「解析失败」：
+/// 2026-10-31 20:10 的会话里，一次完全成功的回答后弹出了
+/// 「同期有 1 条 SSE data 载荷解析失败被丢弃」，就是这类载荷被误计数。
+#[tokio::test]
+async fn test_sse_stream_ignores_valid_non_chunk_payloads() {
+    use futures::StreamExt as _;
+    let _serial = SSE_PAYLOAD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = sse_parse_drop_count();
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"回答\"},\"index\":0}]}\n\n",
+        "data: {\"keep_alive\":true}\n\n",
+        "data: {\"object\":\"chat.completion\",\"status\":\"ok\"}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
+        futures::stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from(sse))]).boxed();
+    let mut sse_stream = OpenAiSseStream::new(stream);
+
+    let mut content = String::new();
+    while let Some(res) = sse_stream.next().await {
+        if let Ok(chunk) = res {
+            for choice in chunk.choices {
+                if let Some(c) = choice.delta.content {
+                    content.push_str(&c);
+                }
+            }
+        }
+    }
+    assert_eq!(content, "回答");
+    assert_eq!(
+        sse_parse_drop_count(),
+        before,
+        "合法 JSON 的非 chunk 载荷不应计入解析失败（否则用户会收到无意义的诊断）"
+    );
+}
+
+/// 只带 `usage`、没有 `choices` 的收尾块：不得计为失败，用量本身还要送达。
+#[tokio::test]
+async fn test_sse_stream_keeps_usage_only_chunk() {
+    use futures::StreamExt as _;
+    let _serial = SSE_PAYLOAD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = sse_parse_drop_count();
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"好\"},\"index\":0}]}\n\n",
+        "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
+        futures::stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from(sse))]).boxed();
+    let mut sse_stream = OpenAiSseStream::new(stream);
+
+    let mut usage = None;
+    while let Some(res) = sse_stream.next().await {
+        if let Ok(chunk) = res {
+            if let Some(u) = chunk.usage {
+                usage = Some(u);
+            }
+        }
+    }
+    assert_eq!(
+        usage.map(|u| u.total_tokens),
+        Some(12),
+        "仅带 usage 的收尾块必须产出用量"
+    );
+    assert_eq!(sse_parse_drop_count(), before, "usage 收尾块不是解析失败");
+}
+
+/// 流内 `error` 对象必须上抛为流错误（此前被当成「解析失败」静默吞掉，
+/// 表现为回答莫名截断），且同事件之前的内容照常产出、错误不计入丢弃计数。
+#[tokio::test]
+async fn test_sse_stream_surfaces_upstream_error_payload() {
+    use futures::StreamExt as _;
+    let _serial = SSE_PAYLOAD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = sse_parse_drop_count();
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"半截回答\"},\"index\":0}]}\n\n",
+        "data: {\"error\":{\"message\":\"upstream boom\",\"type\":\"server_error\"}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
+        futures::stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from(sse))]).boxed();
+    let mut sse_stream = OpenAiSseStream::new(stream);
+
+    let mut content = String::new();
+    let mut error = None;
+    while let Some(res) = sse_stream.next().await {
+        match res {
+            Ok(chunk) => {
+                for choice in chunk.choices {
+                    if let Some(c) = choice.delta.content {
+                        content.push_str(&c);
+                    }
+                }
+            }
+            Err(e) => error = Some(e.to_string()),
+        }
+    }
+    assert_eq!(content, "半截回答", "错误事件之前的 chunk 必须先产出");
+    let error = error.expect("流内 error 载荷必须上抛为错误");
+    assert!(
+        error.contains("upstream boom"),
+        "错误文案应包含上游信息: {}",
+        error
+    );
+    assert_eq!(sse_parse_drop_count(), before, "error 载荷不是解析失败");
 }
 
 #[test]

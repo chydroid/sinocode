@@ -6,6 +6,20 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.534] — 2026-10-31
+
+流式解析层的一处误报诊断被修掉，同时把「上游在 SSE 流里报错」从静默吞掉改为如实上抛。触发点是用户实测：`session_202610312010111060000`（20:10，DeepSeek-V4.1-Flash）一轮**完全成功**的回答（无工具调用、正文完整）后，聊天里弹出了 `[工具参数诊断] 同期有 1 条 SSE data 载荷解析失败被丢弃`。
+
+### 修复
+
+- **`[工具参数诊断]` 误报**（`crates/sinocode-core/src/agent/stream_inference.rs`、`crates/sinocode-models/src/provider/openai.rs`）：三层成因一次修齐。
+  1. **无条件拼接**——SSE 丢包数原来只要非零就写进 `arg_diags`，于是「进程内有过丢包」本身就能激活整条工具参数诊断弹窗，哪怕本轮一个工具调用都没有。现在它只在确实出现参数异常（`xxx 未收到任何参数增量` / `参数不是合法 JSON`）时才作为归因线索附带。
+  2. **归类过宽**——旧 `parse_chunk` 把「不能反序列化成 `ChatStreamChunk`」一律算解析失败丢弃，而只带 `usage` 的收尾块（缺 `choices` 字段）、网关心跳与元数据这类**合法 JSON 但非 chunk** 的载荷同被判为丢包。现在 `parse_payload` 四分类：连 JSON 都不是（真丢包，计数）／自称 chunk 却解析不出来（计数）／合法 JSON 但非 chunk（忽略，不计数）／上游 `error` 对象（见下条）。
+  3. **流内 `error` 载荷不再被吞**——`{"error":{...}}` 过去被当成「解析失败」静默丢弃，表现为回答莫名截断且不给任何原因；现在同事件里已解析出的 chunk 先产出，随后以 `ModelError::StreamError("上游流式响应报错: …")` 上抛，`collect_stream` 据此标 `stream_interrupted` 并走自动续写／失败切换。
+- **丢包取证能落盘**（`openai.rs`、`crates/sinocode-models/src/types.rs`）：真丢包的前 3 条载荷片段由 `warn!` 提为 `error!`——GUI 与 TUI 的默认过滤级别是 error，`warn!` 根本不落盘，这次只剩一个计数、丢的是什么完全无从查证。`ChatStreamChunk.choices` 补 `#[serde(default)]`，仅带 usage 的收尾块不再整条反序列化失败，用量正常送达。
+
+验证：`cargo test -p sinocode-models` 336+2 通过（新增 3 个回归用例：非 chunk 载荷不计为丢包／usage 收尾块保留用量／流内 error 上抛且不计为丢包，并用 `SSE_PAYLOAD_TEST_LOCK` 让进程级计数断言串行化）；`cargo test -p sinocode-core --lib stream` 26 通过；`cargo check -p sinocode-core --tests`、`cargo check -p sinocode-cli` 干净；改动 `.rs` 逐文件 `rustfmt --check` 与 clippy 无新告警。本批纯 Rust 解析层改动，无 GUI/TS 变更。
+
 ## [1.0.533] — 2026-10-31
 
 三处对话流忠实度修复，均来自用户实测反馈（session_202610301112593100000）：模型工具协议残留标签泄露进聊天正文、任务异常中断后收官误报「✅ 任务完成」，以及右侧圆点导航标签会误触发邻居圆点的标签。
