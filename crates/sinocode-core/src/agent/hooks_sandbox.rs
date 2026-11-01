@@ -4,6 +4,18 @@
 
 use super::*;
 
+/// 沙箱预检结论（[`AgentLoop::check_sandbox_for_tool`] 的返回，GUI/REPL/TUI 三端共用）
+#[derive(Debug)]
+pub enum SandboxVerdict {
+    /// 放行（含路径白名单豁免）
+    Allow,
+    /// 权限不足但可询问（严格模式白名单外命令等），调用方应弹审批
+    Ask(String),
+    /// 硬性拒绝（网络禁用/受保护文件/路径越界/破坏性命令），调用方直接反馈，
+    /// 绝不弹窗
+    Hard(String),
+}
+
 impl AgentLoop {
     /// P0-1：请求发送前触发 PrepareRequest 钩子
     ///
@@ -423,22 +435,49 @@ impl AgentLoop {
             Some(ref g) => g.clone(),
             None => return Ok(()), // 未注入，回退到原行为
         };
+        match Self::check_sandbox_for_tool(&self.executor, &guard, tool_name, args).await {
+            SandboxVerdict::Allow => Ok(()),
+            SandboxVerdict::Ask(reason) => Err(SandboxDenial::Ask(reason)),
+            SandboxVerdict::Hard(reason) => Err(SandboxDenial::Hard(reason)),
+        }
+    }
 
-        // 从工具名 + args 推导 OperationRequest
+    /// 沙箱预检的**三端共享实现**（GUI `check_sandbox_guard` 与 TUI 审批门都走这里）
+    ///
+    /// guard_operation + 路径白名单豁免 + 错误分类一次做完，任何宿主不得绕开
+    /// 自己调 `guard_operation`——否则豁免逻辑漂移，[p] 放行的路径会被某一端
+    /// 的沙箱层再次硬拒（TUI 首版就栽在这里：直接调 guard_operation，豁免失效）。
+    ///
+    /// 路径白名单豁免：文件操作 + 目标命中执行器路径白名单——那是用户在审批条
+    /// 上明确放行过的路径（`[p]` 授权 / `/add-dir`），与执行器 protected_path_hit
+    /// 的豁免同一口径。此前沙箱层不认这份授权：[p] 放行后 .env 仍被硬拒。
+    pub async fn check_sandbox_for_tool(
+        executor: &sinocode_tools::executor::ToolExecutor,
+        guard: &std::sync::Arc<tokio::sync::RwLock<SandboxGuard>>,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> SandboxVerdict {
+        // 从工具名 + args 推导 OperationRequest；None = 工具不涉及沙箱检查
         let request = match Self::build_operation_request(tool_name, args) {
             Some(r) => r,
-            None => return Ok(()), // 工具不涉及沙箱检查（如 grep/glob 等只读工具）
+            None => return SandboxVerdict::Allow,
         };
+        // 豁免判定材料先取（guard_operation 会消费 request）
+        let is_file_op = matches!(
+            request.operation,
+            OperationType::FileRead | OperationType::FileWrite | OperationType::FileDelete
+        );
+        let allowlisted = is_file_op && executor.context().is_path_allowlisted(&request.target);
 
         let mut guard = guard.write().await;
         match guard.guard_operation(request).await {
-            Ok(()) => Ok(()),
-            Err(e) => match e {
-                // 权限不足但可询问 → 交给调用方汇入审批对话框
-                SandboxError::ApprovalRequired(reason) => Err(SandboxDenial::Ask(reason)),
-                // 其余（含 PermissionDenied 硬拒）→ 硬性拒绝
-                other => Err(SandboxDenial::Hard(format!("{}", other))),
-            },
+            Ok(()) => SandboxVerdict::Allow,
+            // 路径白名单豁免：拒绝被用户显式放行的路径覆盖（错误内容不关心）
+            Err(_) if allowlisted => SandboxVerdict::Allow,
+            // 权限不足但可询问 → 调用方弹审批
+            Err(SandboxError::ApprovalRequired(reason)) => SandboxVerdict::Ask(reason),
+            // 其余（含 PermissionDenied 硬拒）→ 硬性拒绝
+            Err(other) => SandboxVerdict::Hard(format!("{other}")),
         }
     }
 
@@ -465,7 +504,7 @@ impl AgentLoop {
     /// 统一入口设计：
     /// - 文件写工具（write_file / edit_file / multi_edit / delete_file）→ FileWrite
     /// - 文件读工具（read_file / grep / glob / ls）→ FileRead
-    /// - 命令执行工具（run_command / bash）→ CommandExecute
+    /// - 命令执行工具（run_command / bash / shell）→ CommandExecute
     /// - 网络访问工具（web_fetch / web_search）→ NetworkAccess
     /// - 其他工具（无沙箱风险）→ None
     ///
@@ -475,36 +514,47 @@ impl AgentLoop {
     /// - FileDelete: High（需审批）
     /// - CommandExecute: High（需审批，含危险命令硬性检测）
     /// - NetworkAccess: Medium（需审批，含域名白名单）
-    pub(super) fn build_operation_request(
+    pub fn build_operation_request(
         tool_name: &str,
         args: &serde_json::Value,
     ) -> Option<OperationRequest> {
+        // 路径参数别名与执行器同一份表（PATH_ARG_KEYS）：模型可能传 `path` /
+        // `file` 别名，只认 `file_path` 会让这类调用以空目标溜过沙箱检查
+        //（执行器的 check_permission 认全部别名，两层清单漂移就是检查缺口）。
+        let path_arg = || {
+            sinocode_tools::executor::ToolExecutor::PATH_ARG_KEYS
+                .iter()
+                .find_map(|key| args.get(*key).and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_string()
+        };
         let (operation, target, risk) = match tool_name {
             "write_file" | "edit_file" | "multi_edit" => {
+                let target = path_arg();
+                (OperationType::FileWrite, target, SandboxRiskLevel::Medium)
+            }
+            "delete_file" => {
+                let target = path_arg();
+                (OperationType::FileDelete, target, SandboxRiskLevel::High)
+            }
+            "read_file" => {
+                let target = path_arg();
+                (OperationType::FileRead, target, SandboxRiskLevel::Low)
+            }
+            // move/copy 触及源与目标两个路径，沙箱按**目标**归为写操作
+            //（源由执行器的路径安全门覆盖）；此前完全没有映射，属于盲区。
+            "move_file" | "copy_file" => {
                 let target = args
-                    .get("file_path")
+                    .get("destination")
+                    .or_else(|| args.get("source"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
                 (OperationType::FileWrite, target, SandboxRiskLevel::Medium)
             }
-            "delete_file" => {
-                let target = args
-                    .get("file_path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                (OperationType::FileDelete, target, SandboxRiskLevel::High)
-            }
-            "read_file" => {
-                let target = args
-                    .get("file_path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                (OperationType::FileRead, target, SandboxRiskLevel::Low)
-            }
-            "run_command" | "bash" => {
+            // 与执行器 command_arg_of 的清单对齐（run_command / bash / shell）：
+            // 漏 `shell` 会让该工具整体绕过沙箱的危险命令/白名单检查。
+            "run_command" | "bash" | "shell" => {
                 let target = args
                     .get("command")
                     .and_then(|v| v.as_str())

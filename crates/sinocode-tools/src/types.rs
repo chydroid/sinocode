@@ -1394,7 +1394,17 @@ impl ToolContext {
     /// 否则白名单里的 `E:/proj` 会误放行 `E:/project-x/.env` ——
     /// 这类误放行比不放行危险得多。
     pub fn is_path_allowlisted(&self, path: &str) -> bool {
-        let target = Self::normalize_allow_path(path);
+        // 相对路径先按工作目录解析成绝对形态：调用方可能传模型给的**原始参数**
+        // （如沙箱层的 FileRead 目标），而白名单条目（[p] 授权、/add-dir）存的
+        // 是绝对路径——不解析的话相对参数永远匹配不上，豁免就成了假承诺。
+        // 绝对入参 join 后仍是自身，执行器既有调用点的行为不变。
+        let candidate = std::path::Path::new(path);
+        let resolved = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            std::path::PathBuf::from(&self.working_dir).join(candidate)
+        };
+        let target = Self::normalize_allow_path(&resolved.to_string_lossy());
         if target.is_empty() {
             return false;
         }

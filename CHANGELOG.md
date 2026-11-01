@@ -6,6 +6,32 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.535] — 2026-11-01
+
+TUI 审批提示修复与 GUI / CLI / TUI 三端权限·沙箱设置互通，均来自用户实测反馈：TUI 执行 py 代码等待审批却看不到任何可批准的按键、GUI 设置页的权限模式/沙箱开关对 CLI/TUI 不生效。三批内容：审批条高度随内容走、`/permissions` 可写与审批门槛对齐、沙箱守卫接线。
+
+### TUI 审批提示与权限设置互通（用户实测：run_command 执行 py 代码等待审批，却看不到任何可批准的按键/提示）
+
+- **审批条高度随内容走**（`crates/sinocode-cli/src/tui/render.rs`）：根因是条高固定 6 行（有路径 7 行）而参数交给 `Paragraph` 自折——run_command 内联 py 代码时参数折 2+ 行，最底下的按键提示行被裁掉，用户只看到状态栏「等待审批」却找不到 `[y]`/`[n]`。现在布局与渲染共用同一份内容构造 `approval_bar_content`（行先按内容区宽度手工折好，渲染不再自折），高度 = 行数 + 边框（上限 16 行）；参数对 run_command/bash/shell 解析 JSON 显示 `command` 原文（多行保留、超 5 行截断加标记），不再显示转义过的原始 JSON 串；按键行永远最后一行，窄终端折行也计入高度（旧「窄屏键行被裁」登记边界随之消除）。短参数下条高与旧版一致，既有快照测试不变。
+- **TUI `/permissions` 升级为可写**（`crates/sinocode-cli/src/tui/commands.rs`）：此前只读（文案自己写着「用 CLI 的 /permissions」）。现在与 REPL/GUI 同语义：`/permissions mode <strict|recommended|relaxed|full>` 热切换（executor 句柄即时生效）并落盘 `~/.sinocode/config.toml`；`/permissions add|remove|clear <allow|deny|ask> [rule]` 编辑 allow/deny/ask 规则并落盘 `~/.sinocode/permissions.json`。GUI 设置页读同一份文件，两端互通；GUI 侧改动在 TUI 下次启动时生效。内存变更与落盘分离，测试不碰真实用户目录。
+- **TUI 审批门对齐 GUI 权限模式**（`crates/sinocode-cli/src/tui.rs`、`crates/sinocode-core/src/agent/step_decide.rs`）：`strict/recommended/relaxed` 的审批阈值此前只在 core AgentLoop（GUI/REPL）生效，TUI 共用的执行器只认 `full` 模式——GUI 设「宽松」后 run_command 不弹审批、TUI 照弹。现在 TUI 审批门在安全门未拦、执行器要求确认时按 GUI 同款口径自动裁决：per-tool 策略（`config.agent.tool_permissions`，Deny 直接拒/Auto 直接放行/Confirm 走阈值）、信任工具、风险阈值（直接复用 core 的 `AgentLoop::approval_threshold`，本批将其从 `pub(super)` 改 `pub`，单一实现不抄第二份）。安全拒绝（危险命令/受保护文件/deny 规则）照旧弹条。
+- **REPL `/permissions mode` 补落盘，三端互通收口**（`crates/sinocode-cli/src/slash/handlers.rs`、`crates/sinocode-cli/src/runtime.rs`、`tui/commands.rs`）：REPL 的 `/permissions mode <…>` 此前只改当前会话不落盘，GUI 设置页与 TUI 看不到这里的切换。现在 REPL 与 TUI 共用新助手 `runtime::persist_permission_mode_to_user_config`——按「磁盘现状 + 新模式」写回 `~/.sinocode/config.toml`（只改 `agent.permission_mode` 一个字段，会话启动快照不会把另一端运行期间写下的设置悄悄回退），写盘失败仅提示本会话生效。至此权限模式在 GUI 设置页 / CLI REPL / TUI 三端共用同一份文件，任一端修改其余两端下次启动生效、本端即时生效。
+- **执行期 `RequiresApproval` 文案补引导**（`crates/sinocode-tools/src/executor/impl_core.rs`）：该错误只会出现在没有审批界面的上下文（并行子代理、后台执行路径），旧文案「工具 'x' 需要审批才能执行」会让子代理模型拿同一错误反复撞墙；新文案明确「请勿重复调用，请在主对话中直接发起该工具或改用其他方式」。
+
+验证：`cargo test -p sinocode-cli` 315 通过（新增 11 个用例：长命令审批条按键可见且显示命令原文／超限截断后按键行仍在／窄终端键行折行不丢「拒绝」／权限模式切换同步句柄与配置副本／规则增删幂等与未命中提示／门槛五档组合——relaxed 放行 High、recommended 仍问 High、显式 Auto/Deny 压过阈值、信任工具放行、auto_approve_low_risk 关收紧到 Medium）；`cargo test -p sinocode-core -p sinocode-tools` 全量通过（阈值函数公开化与文案改动无回归）；改动 `.rs` 逐文件 `rustfmt --check` 干净、`cargo clippy -p sinocode-cli` 无新告警。
+
+### 沙箱严格模式与网络访问对 CLI/TUI 生效（用户确认补齐三端互通的最后两项）
+
+- **共享装配**（`crates/sinocode-cli/src/runtime.rs::create_sandbox_guard`）：与 GUI `AppState::new` 同一份语义装配 `SandboxGuard`——`config.sandbox` 的 `network_enabled` / `strict_mode` 在此接线，`allowed_paths` 对齐 GUI（项目根或 `.`），并加载持久化「始终允许」规则（`~/.sinocode/approval_rules.json`，与 GUI 安全页的已信任命令列表共用同一份）。`sinocode-cli` 已依赖 sinocode-sandbox，无 Cargo 改动。
+- **REPL**（`main.rs`、`repl/{mod,setup,controls,status}.rs`）：`ReplSession` 持有守卫，经 `attach_sandbox_guard` 挂到全部三处 AgentLoop 创建点（初始创建 / `rebuild_agent_loop` / 批量子任务）——漏挂重建点会让 /model 切换后沙箱静默失效。core 管线零改动：Ask→既有 PermissionRequired 对话框、ApprovedAll→`add_persistent_command_rule` 全部现成。
+- **TUI**（`tui.rs`）：`App` 持有守卫，`run_agent_loop` 在执行器审批门之后接沙箱门（与 GUI `process_tool_calls` 顺序一致）。工具→操作映射复用 core 的 `build_operation_request`（`pub(super)`→`pub`，单一实现）。`SandboxError::ApprovalRequired` → 复用现有审批条（[y]/[a]/[p] 自动隐藏——执行器临时放行解不开沙箱门）：[s] 始终允许 = 命令级持久规则（内存即生效 + 落盘跨会话）；其余错误 = 硬拒直接反馈，绝不弹条。
+- **core 小修：沙箱层尊重用户已放行路径，三端共享同一实现**（`hooks_sandbox.rs`）：新增 `AgentLoop::check_sandbox_for_tool(executor, guard, tool, args) -> SandboxVerdict`（guard_operation + 路径白名单豁免 + 错误分类一次做完），core `check_sandbox_guard` 与 TUI 审批门都走它——TUI 首版直接调 `guard_operation` 绕过了豁免，[p] 放行 `.env` 后沙箱层仍硬拒（发布前审查用例揪出）。文件操作目标命中执行器路径白名单（`ToolContext::is_path_allowlisted`，现于内部按工作目录解析相对参数——白名单条目是绝对路径，不解析则豁免永远落空）→ 放行。GUI 的同款潜在缺陷一并修齐。
+- **沙箱映射补漏**（`hooks_sandbox.rs::build_operation_request`，发布前审查发现）：文件操作参数只认 `file_path` 一个键名，模型传 `path`/`file` 别名的调用会以空目标溜过沙箱检查——改用执行器 `PATH_ARG_KEYS` 同一份别名表（`pub(super)`→`pub`）；命令工具清单漏 `shell`（该工具整体绕过沙箱）——对齐 `run_command|bash|shell`；`move_file`/`copy_file` 完全没有映射（盲区）——补 FileWrite（按 destination）。
+
+预期行为变化（默认 strict=false / network=true）：黑名单命令（curl/ssh/docker/find/chmod 等）从直接执行改为弹审批（GUI 今天已是如此，属对齐）；`network_enabled=false` 后 web 工具硬拒「网络访问已禁用」；`strict_mode=true` 后白名单外命令弹审批、越界路径硬拒。
+
+验证：`cargo test -p sinocode-cli` 322 通过（新增 3 个沙箱门用例：网络禁用硬拒 web 工具且不弹条／严格模式未知命令弹审批条且 [y] 不亮、[s] 可用、拒绝反馈带沙箱语境／执行器 [p] 放行后沙箱层放行 `.env` 读取）；`cargo test -p sinocode-core` 2308 全过（hooks_sandbox 豁免无回归）；改动 `.rs` 逐文件 rustfmt 干净、clippy 无新告警；守卫审计日志经 `with_log_dir` 指向临时目录，测试不碰用户数据。
+
 ## [1.0.534] — 2026-10-31
 
 流式解析层的一处误报诊断被修掉，同时把「上游在 SSE 流里报错」从静默吞掉改为如实上抛。触发点是用户实测：`session_202610312010111060000`（20:10，DeepSeek-V4.1-Flash）一轮**完全成功**的回答（无工具调用、正文完整）后，聊天里弹出了 `[工具参数诊断] 同期有 1 条 SSE data 载荷解析失败被丢弃`。

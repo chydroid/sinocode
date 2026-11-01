@@ -438,8 +438,8 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "permissions",
         &["perms"],
         Category::Workspace,
-        "查看权限模式与 allow/deny/ask 规则",
-        "permissions",
+        "权限设置：模式切换与 allow/deny/ask 规则（与 GUI 设置页共用）",
+        "permissions [mode <strict|recommended|relaxed|full>|add|remove|clear]",
         CommandKind::Local,
     ),
     cmd(
@@ -991,7 +991,7 @@ impl App {
             "tools-audit" => self.push_notice(&self.tools_audit_text()),
             "trust" => self.cmd_trust(args),
             "untrust" => self.cmd_trust("off"),
-            "permissions" => self.push_notice(&self.permissions_text()),
+            "permissions" => self.cmd_permissions(args),
             "add-dir" => self.cmd_add_dir(args),
             "mcp" => self.push_notice(&self.mcp_text()),
             "hooks" => self.push_notice(&self.hooks_text()),
@@ -1779,8 +1779,197 @@ impl App {
         for rule in guard.ask.iter().take(30) {
             s.push_str(&format!("  ? {rule}\n"));
         }
-        s.push_str("修改规则：编辑上述 JSON，或用 CLI 的 /permissions add|remove。");
+        s.push_str("修改：/permissions mode <strict|recommended|relaxed|full>\n");
+        s.push_str("      /permissions add|remove|clear <allow|deny|ask> [rule]\n");
+        s.push_str("与 GUI 设置页共用同一份 config.toml 与 permissions.json；GUI 侧的修改在下次启动 TUI 时生效。");
         s
+    }
+
+    /// `/permissions` 权限设置：模式切换 + allow/deny/ask 规则管理
+    ///
+    /// 与 REPL 的 `/permissions`（`slash/handlers.rs`）和 GUI 安全页共用同一份
+    /// 存储：权限模式落 `~/.sinocode/config.toml`（executor 句柄即时生效），
+    /// 规则落 `~/.sinocode/permissions.json`。GUI 侧改动在 TUI 下次启动时生效。
+    ///
+    /// 内存变更（`set_permission_mode` / `apply_permission_rule_*`）与落盘
+    /// 分离：测试直接调内存版，不碰真实用户目录。
+    fn cmd_permissions(&mut self, args: &str) {
+        let parts: Vec<&str> = args.splitn(3, ' ').collect();
+        match parts.first().copied().unwrap_or("list") {
+            "" | "list" | "show" => self.push_notice(&self.permissions_text()),
+            "mode" => self.cmd_permissions_mode(parts.get(1).copied().unwrap_or("").trim()),
+            "add" | "remove" => {
+                let sub = parts.first().copied().unwrap_or("add");
+                let list_name = parts.get(1).copied().unwrap_or("");
+                let rule = parts.get(2).copied().unwrap_or("").trim();
+                if !matches!(list_name, "allow" | "deny" | "ask") || rule.is_empty() {
+                    self.push_notice(&format!(
+                        "用法: /permissions {sub} <allow|deny|ask> <rule>\n示例: /permissions {sub} allow run_command(git status)"
+                    ));
+                    return;
+                }
+                let message = if sub == "add" {
+                    self.apply_permission_rule_add(list_name, rule)
+                } else {
+                    self.apply_permission_rule_remove(list_name, rule)
+                };
+                // 已存在的规则/未命中的移除不重复落盘
+                if message.starts_with('✓') {
+                    match self.persist_permission_rules() {
+                        None => self.push_notice(&format!("{message}\n（已写入 ~/.sinocode/permissions.json，GUI 与 REPL 共用，立即生效）")),
+                        Some(err) => self.push_notice(&format!(
+                            "{message}\n（内存已生效，但 {err}——下次启动会回退，请检查目录权限）"
+                        )),
+                    }
+                } else {
+                    self.push_notice(&message);
+                }
+            }
+            "clear" => {
+                let list_name = parts.get(1).copied().unwrap_or("").trim();
+                let message = match list_name {
+                    "" => self.apply_permission_rule_clear(None),
+                    "allow" | "deny" | "ask" => self.apply_permission_rule_clear(Some(list_name)),
+                    other => {
+                        self.push_notice(&format!(
+                            "用法: /permissions clear [allow|deny|ask]（未知列表: {other}）"
+                        ));
+                        return;
+                    }
+                };
+                match self.persist_permission_rules() {
+                    None => self.push_notice(&format!(
+                        "{message}\n（已写入 ~/.sinocode/permissions.json，立即生效）"
+                    )),
+                    Some(err) => self.push_notice(&format!(
+                        "{message}\n（内存已生效，但 {err}——下次启动会回退，请检查目录权限）"
+                    )),
+                }
+            }
+            other => self.push_notice(&format!(
+                "未知子命令: {other}。可用子命令: list, mode, add, remove, clear"
+            )),
+        }
+    }
+
+    /// `/permissions mode`：热切换权限模式并落盘 config.toml
+    fn cmd_permissions_mode(&mut self, target: &str) {
+        if target.is_empty() {
+            let current = self
+                .executor
+                .permission_mode_handle()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            self.push_notice(&format!(
+                "当前权限模式: {current}\n\
+                 用法: /permissions mode <strict|recommended|relaxed|full>\n  \
+                 strict      全部工具调用需确认\n  \
+                 recommended 高风险才确认（默认）\n  \
+                 relaxed     仅 Dangerous 级确认\n  \
+                 full        全自动放行（谨慎）"
+            ));
+            return;
+        }
+        if !matches!(target, "strict" | "recommended" | "relaxed" | "full") {
+            self.push_notice(&format!(
+                "[错误] 无效权限模式: {target}（可选 strict/recommended/relaxed/full）"
+            ));
+            return;
+        }
+        self.set_permission_mode(target);
+        // 落盘：GUI 设置页与 REPL `/permissions mode` 共用同一份 config.toml，
+        // 三端互通。共享助手按「磁盘现状 + 新模式」写，会话启动快照不会把
+        // 另一端运行期间写下的设置悄悄回退。写盘失败不回滚内存——本会话按
+        // 用户的意思生效，只是重启后回旧值（与「始终允许」同一取舍）。
+        let persist_note = match crate::runtime::persist_permission_mode_to_user_config(target) {
+            Ok(()) => {
+                "已写入 ~/.sinocode/config.toml（GUI 设置页与 CLI 共用，重启后仍有效）".to_string()
+            }
+            Err(e) => format!("写盘失败（本会话仍已生效，重启后回旧值）: {e}"),
+        };
+        self.push_notice(&format!("权限模式已切换为: {target}\n{persist_note}"));
+    }
+
+    /// 权限模式热切换（仅内存）：executor 句柄即时生效 + 会话配置副本同步
+    ///
+    /// 落盘由调用方决定：真实命令写 config.toml，测试不碰磁盘。
+    pub(super) fn set_permission_mode(&mut self, mode: &str) {
+        *self
+            .executor
+            .permission_mode_handle()
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = mode.to_string();
+        self.config.agent.permission_mode = mode.to_string();
+    }
+
+    /// 添加一条权限规则（仅内存）。与审批门/「始终允许」用同一份规则集。
+    pub(super) fn apply_permission_rule_add(&mut self, list_name: &str, rule: &str) -> String {
+        let rules_handle = self.executor.permission_rules_handle();
+        let mut guard = rules_handle.write().unwrap_or_else(|e| e.into_inner());
+        let target = match list_name {
+            "allow" => &mut guard.allow,
+            "deny" => &mut guard.deny,
+            _ => &mut guard.ask,
+        };
+        if target.iter().any(|r| r == rule) {
+            return format!("ℹ️ 规则已存在于 {list_name} 列表: {rule}");
+        }
+        target.push(rule.to_string());
+        format!("✓ 已添加 {list_name} 规则: {rule}")
+    }
+
+    /// 移除匹配的权限规则（仅内存）
+    pub(super) fn apply_permission_rule_remove(&mut self, list_name: &str, rule: &str) -> String {
+        let rules_handle = self.executor.permission_rules_handle();
+        let mut guard = rules_handle.write().unwrap_or_else(|e| e.into_inner());
+        let target = match list_name {
+            "allow" => &mut guard.allow,
+            "deny" => &mut guard.deny,
+            _ => &mut guard.ask,
+        };
+        let before = target.len();
+        target.retain(|r| r != rule);
+        let removed = before - target.len();
+        if removed > 0 {
+            format!("✓ 已从 {list_name} 列表移除 {removed} 条规则: {rule}")
+        } else {
+            format!("ℹ️ 未在 {list_name} 列表中找到规则: {rule}")
+        }
+    }
+
+    /// 清空权限规则（仅内存）：指定列表或全部
+    fn apply_permission_rule_clear(&mut self, list_name: Option<&str>) -> String {
+        let rules_handle = self.executor.permission_rules_handle();
+        let mut guard = rules_handle.write().unwrap_or_else(|e| e.into_inner());
+        match list_name {
+            Some("allow") => guard.allow.clear(),
+            Some("deny") => guard.deny.clear(),
+            Some("ask") => guard.ask.clear(),
+            _ => {
+                guard.allow.clear();
+                guard.deny.clear();
+                guard.ask.clear();
+            }
+        }
+        match list_name {
+            Some(name) => format!("✓ 已清空 {name} 列表"),
+            None => "✓ 已清空所有权限规则".to_string(),
+        }
+    }
+
+    /// 当前规则集落盘到 ~/.sinocode/permissions.json；失败返回错误摘要
+    fn persist_permission_rules(&self) -> Option<String> {
+        let rules = self
+            .executor
+            .permission_rules_handle()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match crate::runtime::save_permission_rules(&rules) {
+            Ok(()) => None,
+            Err(e) => Some(e.to_string()),
+        }
     }
 
     fn cmd_add_dir(&mut self, args: &str) {

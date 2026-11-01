@@ -649,6 +649,12 @@ async fn main_inner() -> anyhow::Result<()> {
         config.general.allowed_commands.clone(),
     );
 
+    // ── 沙箱守卫装配（与 GUI 同一份语义）──
+    // 设置页的「网络访问 / 沙箱严格模式」在此对 CLI/TUI 生效；REPL 挂到每次
+    // 创建/重建的 AgentLoop，TUI 在 run_tui 内接到自己的审批门。TUI 分支在下方
+    // return，所以装配必须发生在分支之前（config 此后仍被 TUI 分支按值消费）。
+    let sandbox_guard = create_sandbox_guard(&config, &project_dir);
+
     // ── 确定当前模型名称 ──
     // 显式指定 --model 时使用之；未指定时回退到配置默认提供商的默认模型
     let current_model = if !cli.model.is_empty() {
@@ -702,6 +708,7 @@ async fn main_inner() -> anyhow::Result<()> {
             current_model,
             cli.plan,
             max_iterations,
+            Some(sandbox_guard),
         )
         .await;
     }
@@ -720,6 +727,7 @@ async fn main_inner() -> anyhow::Result<()> {
         cli.verbose,
         config.general.context_window,
         config.agent.clone(),
+        Some(sandbox_guard),
     );
 
     // ── 接线 --yes / --no-save ──

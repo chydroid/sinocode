@@ -129,6 +129,11 @@ pub(crate) struct ReplSession {
     /// 权限规则共享句柄（与 ToolExecutor 共享，支持运行时热更新）
     pub(crate) permission_rules: Arc<StdRwLock<PermissionRules>>,
 
+    /// 沙箱守卫（与 GUI 同一份语义：网络访问/沙箱严格模式/危险命令硬检/
+    /// 受保护文件/持久化「始终允许」规则）。由 `attach_sandbox_guard` 挂到
+    /// 每次创建/重建的 AgentLoop 上；None = 未装配，行为与旧版一致。
+    pub(crate) sandbox_guard: Option<Arc<tokio::sync::RwLock<sinocode_sandbox::SandboxGuard>>>,
+
     /// 自动确认模式（--yes 标志）
     pub(crate) auto_approve: bool,
 

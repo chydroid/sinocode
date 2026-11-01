@@ -64,6 +64,10 @@ use sinocode_sandbox::guard::SandboxGuard;
 use sinocode_sandbox::permission::{
     OperationRequest, OperationType, RiskLevel as SandboxRiskLevel,
 };
+
+// 沙箱预检结论类型：hooks_sandbox 是私有模块，经此处再导出给宿主（TUI 审批门
+// match 它的变体）；实现见 `hooks_sandbox::check_sandbox_for_tool`。
+pub use hooks_sandbox::SandboxVerdict;
 use sinocode_tools::error::ToolError;
 use sinocode_tools::executor::ToolExecutor;
 use sinocode_tools::mcp::McpClient;

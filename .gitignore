@@ -87,3 +87,4 @@ nouse.zip
 .test_logs/
 test_logs/
 tests/session_*.json
+.zcode/

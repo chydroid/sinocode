@@ -1832,6 +1832,8 @@ async fn agent_loop_asks_before_running_an_ask_rule_tool() {
         None,
         None,
         Arc::new(Mutex::new(VecDeque::new())),
+        PermissionGateSettings::default(),
+        None,
     ));
 
     // 1) 工具调用被挂起等待审批——此时绝不能已经执行出结果
@@ -1925,6 +1927,8 @@ async fn agent_loop_feeds_rejection_back_to_the_model() {
         None,
         None,
         Arc::new(Mutex::new(VecDeque::new())),
+        PermissionGateSettings::default(),
+        None,
     ));
 
     let respond = loop {
@@ -2017,6 +2021,8 @@ async fn agent_loop_path_grant_unblocks_only_the_named_file() {
         None,
         None,
         Arc::new(Mutex::new(VecDeque::new())),
+        PermissionGateSettings::default(),
+        None,
     ));
 
     let (respond, target) = loop {
@@ -2195,6 +2201,8 @@ async fn steer_injects_queued_message_at_tool_boundary() {
         None,
         None,
         steer_queue.clone(),
+        PermissionGateSettings::default(),
+        None,
     )
     .await;
 
@@ -2440,6 +2448,8 @@ async fn run_agent_loop_syncs_history_and_does_not_duplicate_streamed_final() {
         None,
         None,
         Arc::new(Mutex::new(VecDeque::new())),
+        PermissionGateSettings::default(),
+        None,
     )
     .await;
 
@@ -3005,4 +3015,436 @@ fn esc_during_generation_stops_inference_without_exit() {
     // 空闲时 Esc 恢复退出语义
     let keep_running = app.handle_normal_mode(key(KeyCode::Esc), &tx);
     assert!(!keep_running, "空闲时 Esc 应退出 TUI");
+}
+
+// ── /permissions：与 GUI 设置页共用的权限设置（v1.0.534 批次）──
+//
+// 内存变更（set_permission_mode / apply_permission_rule_*）与落盘分离：
+// 这里只测内存语义；真实命令路径的落盘写的是用户主目录，测试不碰。
+
+#[test]
+fn permissions_mode_switch_updates_executor_handle_and_config() {
+    let mut app = test_app();
+    app.set_permission_mode("relaxed");
+
+    let handle_mode = app
+        .executor
+        .permission_mode_handle()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    assert_eq!(
+        handle_mode, "relaxed",
+        "executor 句柄应即时生效（审批门现读它）"
+    );
+    assert_eq!(
+        app.config.agent.permission_mode, "relaxed",
+        "会话配置副本应同步，/permissions mode 落盘写的就是它"
+    );
+}
+
+#[test]
+fn permissions_rule_add_is_idempotent_and_remove_reports_miss() {
+    let mut app = test_app();
+    let rule = "run_command(git status)";
+
+    assert!(app
+        .apply_permission_rule_add("allow", rule)
+        .starts_with('✓'));
+    assert!(
+        app.apply_permission_rule_add("allow", rule)
+            .starts_with('ℹ'),
+        "重复添加应提示已存在（调用方据此跳过落盘）"
+    );
+    {
+        let rules = app.executor.permission_rules_handle();
+        assert!(
+            rules
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .allow
+                .iter()
+                .any(|r| r == rule),
+            "规则应写入执行器那份规则集（审批门/始终允许共用）"
+        );
+    }
+
+    assert!(app
+        .apply_permission_rule_remove("allow", rule)
+        .starts_with('✓'));
+    assert!(
+        app.apply_permission_rule_remove("allow", rule)
+            .starts_with('ℹ'),
+        "移除不存在的规则应提示未命中"
+    );
+}
+
+// ── 审批门 GUI 同款判定（阈值 / per-tool 策略 / 信任工具）──
+//
+// core AgentLoop（GUI/REPL 用）在确认前还有两道口径：per-tool 策略与
+// 风险阈值。TUI 的 `gate_auto_bypass` 复用同一份阈值实现，这里钉住各档
+// 组合的结论，防止两端口径漂移。
+
+fn gate_executor(mode: &str) -> Arc<ToolExecutor> {
+    let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
+    let context = sinocode_tools::types::ToolContext {
+        permission_mode: Arc::new(std::sync::RwLock::new(mode.to_string())),
+        ..Default::default()
+    };
+    Arc::new(ToolExecutor::new(registry, context))
+}
+
+fn gate_settings(
+    trusted: &[&str],
+    tool_permissions: &[(&str, sinocode_tools::types::PermissionPolicy)],
+) -> PermissionGateSettings {
+    PermissionGateSettings {
+        // GUI 默认值：低风险自动放行开
+        auto_approve_low_risk: true,
+        trusted_tools: trusted.iter().map(|s| s.to_string()).collect(),
+        tool_permissions: tool_permissions
+            .iter()
+            .map(|(k, v)| (k.to_string(), *v))
+            .collect(),
+    }
+}
+
+#[test]
+fn gate_bypass_relaxed_lets_high_risk_tool_through_without_bar() {
+    // relaxed 阈值 = Dangerous；run_command 是 High → 低于阈值，不弹条
+    // （GUI 宽松模式下同样不会问——两端口径一致是本次改动的目标）
+    let executor = gate_executor("relaxed");
+    assert!(matches!(
+        gate_auto_bypass(&executor, "run_command", &gate_settings(&[], &[])),
+        GateAutoBypass::Pass
+    ));
+}
+
+#[test]
+fn gate_bypass_recommended_still_asks_for_high_risk_tool() {
+    // recommended 阈值 = High；run_command 恰好达到阈值 → 弹条
+    let executor = gate_executor("recommended");
+    assert!(matches!(
+        gate_auto_bypass(&executor, "run_command", &gate_settings(&[], &[])),
+        GateAutoBypass::Ask
+    ));
+}
+
+#[test]
+fn gate_bypass_per_tool_policy_beats_threshold() {
+    use sinocode_tools::types::PermissionPolicy;
+
+    let executor = gate_executor("recommended");
+    // 显式 Auto：即使达到阈值也不弹条
+    assert!(matches!(
+        gate_auto_bypass(
+            &executor,
+            "run_command",
+            &gate_settings(&[], &[("run_command", PermissionPolicy::Auto)])
+        ),
+        GateAutoBypass::Pass
+    ));
+    // 显式 Deny：不弹条，直接拒绝并附说明
+    assert!(matches!(
+        gate_auto_bypass(
+            &executor,
+            "run_command",
+            &gate_settings(&[], &[("run_command", PermissionPolicy::Deny)])
+        ),
+        GateAutoBypass::Reject(_)
+    ));
+}
+
+#[test]
+fn gate_bypass_trusted_tool_passes_without_bar() {
+    let executor = gate_executor("recommended");
+    assert!(matches!(
+        gate_auto_bypass(
+            &executor,
+            "run_command",
+            &gate_settings(&["run_command"], &[])
+        ),
+        GateAutoBypass::Pass
+    ));
+}
+
+#[test]
+fn gate_bypass_keeps_asking_when_auto_approve_low_risk_off() {
+    // auto_approve_low_risk=false：阈值收紧到 Medium；strict 模式下
+    // Medium 及以上都要问（v1.0.459 接线语义，core approval_threshold 单一实现）
+    let executor = gate_executor("strict");
+    let settings = PermissionGateSettings {
+        auto_approve_low_risk: false,
+        ..gate_settings(&[], &[])
+    };
+    assert!(matches!(
+        gate_auto_bypass(&executor, "run_command", &settings),
+        GateAutoBypass::Ask
+    ));
+}
+
+#[test]
+fn gate_bypass_never_touches_readonly_tools_without_approval_flag() {
+    // read_file 风险 Medium、requires_approval=false：回退策略按 Auto，
+    // 任何模式下都不弹条（与旧行为一致——执行器 permission_decision 本就 Allow）
+    let executor = gate_executor("strict");
+    assert!(matches!(
+        gate_auto_bypass(&executor, "read_file", &gate_settings(&[], &[])),
+        GateAutoBypass::Pass
+    ));
+}
+
+// ── 沙箱门（与 GUI/REPL 同一管线）：网络禁用硬拒 / 严格模式询问 / 路径白名单豁免 ──
+//
+// 设置页的「网络访问 / 沙箱严格模式」经 create_sandbox_guard 对 TUI 生效；
+// 守卫审计日志写进临时目录（with_log_dir），测试不碰用户数据。「始终允许」
+// 的应用分支会落盘 approval_rules.json（真实用户目录），与「始终允许」
+// 同一惯例不在测试内驱动。
+
+/// 带自定义日志目录的沙箱守卫夹具
+fn sandbox_guard_fixture(
+    network_enabled: bool,
+    strict_mode: bool,
+    project_root: &std::path::Path,
+    log_dir: &std::path::Path,
+) -> Arc<tokio::sync::RwLock<sinocode_sandbox::SandboxGuard>> {
+    let config = sinocode_sandbox::SandboxConfig {
+        network_enabled,
+        strict_mode,
+        allowed_paths: vec![project_root.to_path_buf()],
+        ..Default::default()
+    };
+    Arc::new(tokio::sync::RwLock::new(
+        sinocode_sandbox::SandboxGuard::with_log_dir(config, log_dir.to_path_buf()),
+    ))
+}
+
+#[tokio::test]
+async fn sandbox_gate_hard_denies_web_tools_when_network_disabled() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let logs = tempfile::TempDir::new().unwrap();
+    let guard = sandbox_guard_fixture(false, false, dir.path(), logs.path());
+    let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(registry, Default::default()));
+
+    let first = ScriptedProvider::response(ChatMessage::assistant_with_tools(
+        "",
+        vec![tool_call("web_fetch", r#"{"url":"https://example.com"}"#)],
+    ));
+    let second = ScriptedProvider::response(ChatMessage::assistant("收尾"));
+    let provider = Arc::new(ScriptedProvider::new(vec![first, second]));
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+    let handle = tokio::spawn(run_agent_loop(
+        provider,
+        executor,
+        Vec::new(),
+        vec![ChatMessage::user("抓一下网页")],
+        "fake-model".to_string(),
+        1024,
+        5,
+        None,
+        tx,
+        None,
+        None,
+        Arc::new(Mutex::new(VecDeque::new())),
+        PermissionGateSettings::default(),
+        Some(guard),
+    ));
+
+    let mut saw_denial = false;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AppEvent::ToolCallResult {
+                success, content, ..
+            } => {
+                assert!(!success, "网络禁用下 web 工具不应执行成功: {content}");
+                assert!(
+                    content.contains("沙箱拒绝") && content.contains("网络访问已禁用"),
+                    "硬拒反馈应点明沙箱与根因: {content}"
+                );
+                saw_denial = true;
+                break;
+            }
+            AppEvent::ApprovalRequired { .. } => {
+                panic!("网络禁用是硬性拒绝，不应弹审批条")
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_denial, "应收到沙箱硬拒的工具结果");
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn sandbox_gate_asks_for_unknown_command_in_strict_mode() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let logs = tempfile::TempDir::new().unwrap();
+    let guard = sandbox_guard_fixture(true, true, dir.path(), logs.path());
+    let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(registry, Default::default()));
+
+    let first = ScriptedProvider::response(ChatMessage::assistant_with_tools(
+        "",
+        vec![tool_call(
+            "run_command",
+            r#"{"command":"definitely-not-a-real-cmd-12345 --flag"}"#,
+        )],
+    ));
+    let second = ScriptedProvider::response(ChatMessage::assistant("收尾"));
+    let provider = Arc::new(ScriptedProvider::new(vec![first, second]));
+
+    // 执行器门用显式 Auto 放开 run_command（GUI per-tool 策略同语义），
+    // 让请求走到沙箱门：严格模式下未知命令应可询问。
+    let gate = PermissionGateSettings {
+        tool_permissions: {
+            let mut m = std::collections::HashMap::new();
+            m.insert(
+                "run_command".to_string(),
+                sinocode_tools::types::PermissionPolicy::Auto,
+            );
+            m
+        },
+        ..Default::default()
+    };
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+    let handle = tokio::spawn(run_agent_loop(
+        provider,
+        executor,
+        Vec::new(),
+        vec![ChatMessage::user("跑一下")],
+        "fake-model".to_string(),
+        1024,
+        5,
+        None,
+        tx,
+        None,
+        None,
+        Arc::new(Mutex::new(VecDeque::new())),
+        gate,
+        Some(guard),
+    ));
+
+    // 1) 应弹审批条（沙箱 Ask），不是直接执行
+    let respond = loop {
+        match rx.recv().await {
+            Some(AppEvent::ApprovalRequired {
+                reason,
+                can_grant,
+                can_persist_allow,
+                respond,
+                ..
+            }) => {
+                assert!(
+                    reason.contains("沙箱权限不足"),
+                    "原因应标明来自沙箱: {reason}"
+                );
+                assert!(!can_grant, "[y]/[a] 解不开沙箱门，不该亮");
+                assert!(can_persist_allow, "[s] 始终允许应可用");
+                break respond;
+            }
+            Some(AppEvent::ToolCallResult { content, .. }) => {
+                panic!("未获审批就执行了工具: {content}")
+            }
+            Some(_) => {}
+            None => panic!("后台循环提前结束，未发出沙箱审批请求"),
+        }
+    };
+    // 2) 拒绝 → 工具不执行，反馈带沙箱语境（拒绝分支不落盘，可安全测试）
+    respond.send(TuiApproval::Reject).unwrap();
+    let mut saw_reject = false;
+    while let Some(ev) = rx.recv().await {
+        if let AppEvent::ToolCallResult {
+            success, content, ..
+        } = ev
+        {
+            assert!(!success);
+            assert!(
+                content.contains("沙箱权限不足"),
+                "拒绝反馈应带沙箱语境: {content}"
+            );
+            saw_reject = true;
+            break;
+        }
+    }
+    assert!(saw_reject, "拒绝后应收到反馈");
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn sandbox_gate_honors_executor_path_allowlist_for_protected_files() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join(".env"), "KEY=1").unwrap();
+    let logs = tempfile::TempDir::new().unwrap();
+    let guard = sandbox_guard_fixture(true, false, dir.path(), logs.path());
+    let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
+    // working_dir 指向临时项目根：read_file 的相对路径按它解析
+    let context = sinocode_tools::types::ToolContext {
+        working_dir: dir.path().to_string_lossy().to_string(),
+        ..Default::default()
+    };
+    let executor = Arc::new(ToolExecutor::new(registry, context));
+
+    let first = ScriptedProvider::response(ChatMessage::assistant_with_tools(
+        "",
+        vec![tool_call("read_file", r#"{"path":".env"}"#)],
+    ));
+    let second = ScriptedProvider::response(ChatMessage::assistant("收尾"));
+    let provider = Arc::new(ScriptedProvider::new(vec![first, second]));
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+    let handle = tokio::spawn(run_agent_loop(
+        provider,
+        executor,
+        Vec::new(),
+        vec![ChatMessage::user("读一下配置")],
+        "fake-model".to_string(),
+        1024,
+        5,
+        None,
+        tx,
+        None,
+        None,
+        Arc::new(Mutex::new(VecDeque::new())),
+        PermissionGateSettings::default(),
+        Some(guard),
+    ));
+
+    // 1) 执行器门先拦（受保护文件），给出可放行路径 → [p] 授权
+    let respond = loop {
+        match rx.recv().await {
+            Some(AppEvent::ApprovalRequired {
+                path_target,
+                respond,
+                ..
+            }) => {
+                assert!(path_target.is_some(), "受保护文件拒绝应给出可放行路径");
+                break respond;
+            }
+            Some(AppEvent::ToolCallResult { content, .. }) => {
+                panic!("未放行就读到了内容: {content}")
+            }
+            Some(_) => {}
+            None => panic!("后台循环提前结束"),
+        }
+    };
+    respond.send(TuiApproval::Path).unwrap();
+    // 2) [p] 放行后沙箱层必须尊重这份授权（路径白名单豁免）——否则 [p] 成了假承诺
+    let mut saw_success = false;
+    while let Some(ev) = rx.recv().await {
+        if let AppEvent::ToolCallResult {
+            success, content, ..
+        } = ev
+        {
+            assert!(
+                success && content.contains("KEY=1"),
+                "[p] 放行后应能读到内容（沙箱层不得再拦）: success={success} {content}"
+            );
+            saw_success = true;
+            break;
+        }
+    }
+    assert!(saw_success);
+    handle.await.unwrap();
 }

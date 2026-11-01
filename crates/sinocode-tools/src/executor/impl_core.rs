@@ -399,7 +399,9 @@ impl ToolExecutor {
     /// `check_permission`（做拒绝判定）与 `path_grant_target`（给 UI 找可放行路径）
     /// 必须用同一份列表：两套列表一旦漂移，就会出现「审批框上给了路径授权按键，
     /// 但那个参数其实不是本次拒绝的原因」——用户按了却仍被拒。
-    pub(super) const PATH_ARG_KEYS: &'static [&'static str] =
+    /// `pub` 供 core 的沙箱映射（`build_operation_request`）复用：沙箱层若只认
+    /// `file_path` 一个键名，模型传 `path` 别名的调用会以空目标溜过沙箱检查。
+    pub const PATH_ARG_KEYS: &'static [&'static str] =
         &["file_path", "path", "file", "source", "destination"];
 
     /// 预检查工具是否会因权限被拒绝（不实际执行工具）
@@ -1055,8 +1057,13 @@ impl ToolExecutor {
                     )));
                 }
                 crate::types::PermissionDecision::Ask => {
+                    // 有审批界面的宿主（GUI/REPL/TUI 主循环）都会在 execute 之前
+                    // 弹审批，走不到这里；能拿到这个错误的只有**没有审批通道**的
+                    // 上下文（并行子代理、后台执行路径）。文案必须告诉模型「别重试」，
+                    // 否则子代理会拿同一个错误反复撞墙（v1.0.533 会话实测）。
                     return Err(ToolError::RequiresApproval(format!(
-                        "工具 '{}' 需要审批才能执行",
+                        "工具 '{}' 需要用户审批才能执行，而当前上下文没有审批界面（子代理/后台路径）。\
+                         请勿重复同一调用：请在主对话中直接发起该工具（会弹出审批条），或改用无需审批的方式完成任务。",
                         tool_name
                     )));
                 }

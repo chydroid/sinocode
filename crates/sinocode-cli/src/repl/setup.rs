@@ -22,6 +22,7 @@ impl ReplSession {
         verbose: bool,
         context_window: usize,
         agent_cfg: AgentLoopConfig,
+        sandbox_guard: Option<Arc<tokio::sync::RwLock<sinocode_sandbox::SandboxGuard>>>,
     ) -> Self {
         // 从工具注册表导出工具定义
         let mut tools = executor
@@ -76,6 +77,15 @@ impl ReplSession {
         // 退出保存时据此落盘，--resume 时据此恢复压缩历史。
         if let Some(ref mut agent) = agent_loop {
             agent.set_context_snapshot_store(context_snapshot.clone());
+        }
+
+        // 沙箱守卫接线：与 GUI 同一份语义（网络访问/严格模式/危险命令硬检）。
+        // 初始创建在这里挂，/model /style 等触发的重建在 controls.rs 回灌——
+        // 两条路都不挂的话，重建一次沙箱就静默失效。
+        if let Some(ref mut agent) = agent_loop {
+            if let Some(ref g) = sandbox_guard {
+                agent.set_sandbox_guard(g.clone());
+            }
         }
 
         // 注入 Skills 元数据到系统提示（让模型知道有哪些可用 Skill，以及**怎么用**）
@@ -202,6 +212,7 @@ impl ReplSession {
             context_snapshot,
             task_event_host: None,
             permission_rules,
+            sandbox_guard,
             auto_approve: false,
             no_save: false,
             context_window,

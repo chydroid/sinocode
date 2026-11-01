@@ -360,12 +360,13 @@ fn long_unbroken_line_wraps_without_losing_characters() {
     );
 }
 
-// ── 审批条：固定条高下的可见性（§9.7/§9.8 两次踩坑的回归钉）──
+// ── 审批条：条高随内容走（§9.7/§9.8 两次踩坑的回归钉 + v1.0.533 长命令回归）──
 //
 // 键提示行全开（y/a/s/p/n）的物理宽度是 77 列（汉字按 2 列计；§9.8 登记
 // 的「约 54 字符」是字符数口径，终端宽度是物理列口径），加边框 2 列 =
-// 79 列。80 列是终端的事实标准下限，本组测试承诺 80 列完整可见；更窄时
-// 键行折行、第二行被固定条高裁掉是登记在案的已知边界（Esc 仍恒可用）。
+// 79 列。80 列是终端的事实标准下限，本组测试承诺 80 列完整可见。
+// 布局与渲染共用同一份内容构造（`approval_bar_content`）：参数/键行折行
+// 全部计入条高，窄终端下键行折成两行也不再被裁掉（旧固定条高的已知边界已消除）。
 
 #[test]
 fn approval_bar_keeps_every_key_hint_visible_with_path_target() {
@@ -407,6 +408,93 @@ fn approval_bar_deny_only_still_fits_at_80_columns() {
     assert!(
         lines.iter().any(|l| squeezed(l).contains("拒绝")),
         "只剩拒绝档时提示必须完整可见: {lines:?}"
+    );
+}
+
+// ── 长命令（内联 py 代码）：v1.0.533 实测回归钉 ──
+//
+// run_command 执行 py 代码时参数是几百字符的长命令：旧固定 6 行条高下，
+// 参数折 2+ 行把最底下的按键提示挤出屏幕，用户只看到「等待审批」却找不到
+// 任何可批准的按键。现在参数按行折入条高、命令原文替代原始 JSON 串。
+
+fn pending_with_long_python() -> PendingApproval {
+    PendingApproval {
+        tool: "run_command".to_string(),
+        args: concat!(
+            r#"{"command":"python -c \"import sys\n"#,
+            r#"for i in range(10):\n"#,
+            r#"    print('第', i, '行输出内容比较长会折行')\n"#,
+            r#"print('done')\""}"#
+        )
+        .to_string(),
+        reason: "工具 'run_command' 按权限规则需要你确认后执行".to_string(),
+        path_target: None,
+        can_persist_allow: true,
+        can_grant: true,
+        respond: None,
+    }
+}
+
+#[test]
+fn approval_bar_long_command_shows_key_hints_and_decoded_command() {
+    let mut a = app();
+    a.pending_approval = Some(pending_with_long_python());
+
+    let (lines, _) = render(&mut a, 80, 24);
+    let key_line = lines
+        .iter()
+        .find(|l| l.contains("[y] "))
+        .expect("长命令下按键提示行必须可见（被裁掉就是本测试要钉的回归）");
+    let flat = squeezed(key_line);
+    assert!(
+        flat.contains("拒绝"),
+        "拒绝键不得被长参数挤出屏幕: {key_line:?}"
+    );
+    // 参数显示 command 解码后的原文（多行），不再是转义过的原始 JSON 串
+    //（squeezed 会去掉空白，宽字符后还有 TestBackend 的续格空格）
+    let all = squeezed(&lines.join(""));
+    assert!(
+        all.contains("python-c") && all.contains("importsys"),
+        "参数应显示 command 原文: {all}"
+    );
+    assert!(
+        !all.contains("{\"command\""),
+        "不应再显示原始 JSON 串（py 代码全是转义引号没法读）: {all}"
+    );
+}
+
+#[test]
+fn approval_bar_oversized_args_truncate_but_keep_keys_visible() {
+    let mut a = app();
+    let mut pending = pending_with_long_python();
+    // 解码后 13 行的命令，超出 5 行上限：必须截断并保住按键行
+    let code: Vec<String> = (0..12).map(|i| format!("print({i})")).collect();
+    pending.args = format!(r#"{{"command":"python script.py\n{}"}}"#, code.join("\\n"));
+    a.pending_approval = Some(pending);
+
+    let (lines, _) = render(&mut a, 80, 24);
+    let all = squeezed(&lines.join(""));
+    assert!(
+        all.contains("已截断"),
+        "超限参数应有截断标记，用户得知道下面还有: {lines:?}"
+    );
+    assert!(
+        all.contains("[y]") && all.contains("拒绝"),
+        "截断后按键行（含拒绝键）仍必须可见: {lines:?}"
+    );
+}
+
+#[test]
+fn approval_bar_keys_stay_visible_on_narrow_terminal() {
+    let mut a = app();
+    a.pending_approval = Some(pending_with_all_options());
+
+    // 40 列下键行（77 列）必然折行：折行要计入条高，最后一截（拒绝）不能丢
+    let (lines, _) = render(&mut a, 40, 24);
+    let all = squeezed(&lines.join(""));
+    assert!(
+        all.contains("[n]") && all.contains("拒绝"),
+        "窄终端下键行折行后拒绝键必须仍可见（动态条高）: {lines:?}"
     );
 }
 

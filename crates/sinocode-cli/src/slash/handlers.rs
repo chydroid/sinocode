@@ -45,6 +45,15 @@ pub(crate) async fn handle_permissions_slash(args: &str, session: &mut ReplSessi
                 // 同步 core 校验器认知的合法模式集合（agent/）
                 session.rebuild_agent_loop();
                 println!("权限模式已切换为: {}", target);
+                // 落盘 ~/.sinocode/config.toml：GUI 设置页与 TUI `/permissions mode`
+                // 共用同一份文件，三端互通。此前 REPL 只改会话不落盘，GUI/TUI 看
+                // 不到这里的切换。写盘失败仅提示本会话生效（不回滚内存放行）。
+                match crate::runtime::persist_permission_mode_to_user_config(&target) {
+                    Ok(()) => println!(
+                        "  已写入 ~/.sinocode/config.toml（GUI 设置页与 TUI 共用，重启后仍有效）"
+                    ),
+                    Err(e) => println!("  [警告] 写盘失败（本会话仍已生效，重启后回旧值）: {e}"),
+                }
             } else {
                 println!(
                     "[错误] 无效权限模式: {}（可选 strict/recommended/relaxed/full）",

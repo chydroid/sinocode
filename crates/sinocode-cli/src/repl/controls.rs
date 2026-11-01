@@ -72,6 +72,16 @@ impl ReplSession {
         Ok(())
     }
 
+    /// 把沙箱守卫挂到 AgentLoop（初始创建 / 重建 / 批量子任务三处共用）
+    ///
+    /// AgentLoop 的沙箱检查在 `process_tool_calls` 执行前跑（与 GUI 同一管线）；
+    /// 每次**重建**都会换掉整个引擎，漏挂一次沙箱就静默失效。
+    pub(crate) fn attach_sandbox_guard(&self, agent_loop: &mut sinocode_core::agent::AgentLoop) {
+        if let Some(ref g) = self.sandbox_guard {
+            agent_loop.set_sandbox_guard(g.clone());
+        }
+    }
+
     /// 重建 AgentLoop
     ///
     /// 在模型切换或配置变更后调用，尝试用当前路由器状态重建 AgentLoop。
@@ -103,6 +113,8 @@ impl ReplSession {
                 if let Some(ref mgr) = self.subagent_manager {
                     new_agent_loop.set_subagent_manager(mgr.clone());
                 }
+                // 沙箱守卫随重建回灌（漏挂 = /model 切换后沙箱静默失效）
+                self.attach_sandbox_guard(&mut new_agent_loop);
                 // R-FIX-2026-10-12（CLI 补齐）：重建后回灌对话历史——
                 // run_single 只接收本轮 prompt，循环内历史存于 AgentLoop 内部状态；
                 // 此前仅 --resume 路径调用 set_messages，/model /style 切换重建后
@@ -442,6 +454,7 @@ mod tests {
             false,
             32_000,
             AgentLoopConfig::default(),
+            None,
         );
         assert!(
             session.agent_loop.is_none(),

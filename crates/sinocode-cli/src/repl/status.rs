@@ -308,6 +308,8 @@ impl ReplSession {
         // R-FIX-2026-10-12（CLI 补齐）：batch 子任务共用 config.agent 全量配置
         // （owned clone，避免 &self 借用逃逸进 tokio::spawn）
         let agent_cfg = self.agent_cfg.clone();
+        // 沙箱守卫同样 owned clone 后进 spawn（避免借用逃逸）
+        let sandbox_guard = self.sandbox_guard.clone();
 
         for (i, task) in tasks.iter().enumerate() {
             let task = task.to_string();
@@ -315,6 +317,7 @@ impl ReplSession {
             let provider = provider.clone();
             let executor = executor.clone();
             let agent_cfg = agent_cfg.clone();
+            let sandbox_guard = sandbox_guard.clone();
             let permit_sem = semaphore.clone();
 
             let handle = tokio::spawn(async move {
@@ -389,6 +392,7 @@ impl ReplSession {
                     provider.clone(),
                     &executor,
                     &task_cfg,
+                    sandbox_guard.clone(),
                 )
                 .await;
 
@@ -431,6 +435,7 @@ impl ReplSession {
         provider: Option<Arc<dyn ModelProvider>>,
         executor: &Arc<ToolExecutor>,
         task_cfg: &AgentLoopConfig,
+        sandbox_guard: Option<Arc<tokio::sync::RwLock<sinocode_sandbox::SandboxGuard>>>,
     ) -> BatchTaskResult {
         // 验证 worktree 路径存在
         if !worktree_path.exists() {
@@ -482,6 +487,10 @@ impl ReplSession {
         let config = task_cfg.clone();
         let mut agent_loop = AgentLoop::new(config, provider, task_executor);
         agent_loop.set_subagent_manager(subagent_manager);
+        // 批量子任务同样挂沙箱守卫（与主会话/重建同一份语义）
+        if let Some(ref g) = sandbox_guard {
+            agent_loop.set_sandbox_guard(g.clone());
+        }
 
         // 执行单次任务
         match agent_loop.run_single(task.to_string()).await {

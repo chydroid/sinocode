@@ -412,6 +412,15 @@ pub struct App {
     /// 上下文窗口大小
     context_window: usize,
 
+    // ── 权限设置（与 GUI 设置页共用同一份 ~/.sinocode/config.toml）──
+    /// 会话配置副本：`/permissions` 读写 `agent` 段（权限模式等）并经
+    /// `save_to_user_dir()` 落盘，GUI 设置页读的是同一份文件，两端互通；
+    /// 审批门在 spawn 后台循环时也从这里拷 GUI 同款判定快照。
+    config: SinoCodeConfig,
+    /// 沙箱守卫（与 GUI/REPL 同一份语义）：后台循环执行工具前做沙箱检查
+    /// （网络访问禁用/严格模式/危险命令/受保护文件）。None = 未装配（测试）。
+    sandbox_guard: Option<Arc<tokio::sync::RwLock<sinocode_sandbox::SandboxGuard>>>,
+
     // ── 工具调用状态 ──
     /// 工具调用卡片（本会话全部，按发生顺序；渲染时挂到各自的 assistant 消息下）
     ///
@@ -685,6 +694,9 @@ impl App {
             total_prompt_tokens: 0,
             total_completion_tokens: 0,
             context_window,
+            // 会话内被 run_tui 用真实启动配置覆盖；测试场景用默认值即可
+            config: SinoCodeConfig::default(),
+            sandbox_guard: None,
             tool_calls: Vec::new(),
             focused_card: None,
             expanded_cards: HashSet::new(),
@@ -888,6 +900,11 @@ impl App {
         self.current_task_id = task_id.clone();
         // steer 队列共享给后台循环：工具边界拉取排队消息注入当前回合
         let steer_queue = self.follow_ups.clone();
+        // 审批门的 GUI 同款判定快照：per-tool 策略/信任工具/低风险开关
+        //（权限模式不进快照，门内从 executor 句柄现读，/permissions mode 热切换即时生效）
+        let gate = PermissionGateSettings::from_agent_config(&self.config.agent);
+        // 沙箱守卫随循环带入：执行前检查与 GUI 同一管线
+        let sandbox_guard = self.sandbox_guard.clone();
         let handle = tokio::spawn(async move {
             run_agent_loop(
                 provider,
@@ -902,6 +919,8 @@ impl App {
                 task_sink,
                 task_id,
                 steer_queue,
+                gate,
+                sandbox_guard,
             )
             .await;
         });
@@ -2724,6 +2743,112 @@ fn sanitize_history_for_api(mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> 
     messages
 }
 
+// =============================================================================
+// 审批门：GUI（core AgentLoop）同款的自动裁决
+// =============================================================================
+
+/// 审批门用的 GUI 同款设置快照（spawn 后台循环前从 `App.config.agent` 拷出）
+///
+/// `permission_mode` 不进快照：`/permissions mode` 热切换要即时生效，门在
+/// 判定时从 executor 句柄现读（与 core `step_decide` 从实时上下文读同一口径）。
+/// 快照只装 TUI 会话内不变的三项。
+#[derive(Clone, Debug, Default)]
+struct PermissionGateSettings {
+    auto_approve_low_risk: bool,
+    trusted_tools: std::collections::HashSet<String>,
+    tool_permissions: std::collections::HashMap<String, sinocode_tools::types::PermissionPolicy>,
+}
+
+impl PermissionGateSettings {
+    fn from_agent_config(agent: &sinocode_core::agent::AgentLoopConfig) -> Self {
+        Self {
+            auto_approve_low_risk: agent.auto_approve_low_risk,
+            trusted_tools: agent.trusted_tools.clone(),
+            tool_permissions: agent.tool_permissions.clone(),
+        }
+    }
+}
+
+/// 安全门未拦、但执行器要求确认（Ask）时的自动裁决
+enum GateAutoBypass {
+    /// 不弹条直接放行（策略 Auto / 已信任 / 风险低于模式阈值）
+    Pass,
+    /// 不弹条直接拒绝，附给模型的说明
+    Reject(&'static str),
+    /// 弹审批条（确认类策略且风险达到模式阈值）
+    Ask,
+}
+
+/// GUI（core AgentLoop）同款的 per-tool 策略与风险阈值判定
+///
+/// 语义对齐 core `step_decide` 的两道口径，实现尽量复用：
+/// - per-tool 策略读 `config.agent.tool_permissions`（GUI 设置页写的就是这份
+///   映射）。缺省回退按注册表 `requires_approval` 折算，而不是照抄注册表默认
+///   策略 Auto——全库工具默认策略都是 Auto，照抄会让空 config 的 TUI 连高风险
+///   工具都不过问，比今天更不安全（GUI 侧靠设置页生成的映射兜住，TUI 的
+///   config 常是空的）。
+/// - 风险阈值直接调用 core 的 `AgentLoop::approval_threshold`，单一实现，
+///   TUI 不抄第二份阈值表。
+///
+/// `check_permission` 的安全拒绝（危险命令/受保护文件/deny 规则）在调用方
+/// 先行弹条，不经过本函数。
+fn gate_auto_bypass(
+    executor: &ToolExecutor,
+    tool_name: &str,
+    settings: &PermissionGateSettings,
+) -> GateAutoBypass {
+    use sinocode_tools::types::PermissionPolicy;
+
+    let Some(tool) = executor.registry().get(tool_name) else {
+        return GateAutoBypass::Ask;
+    };
+    // 信任工具与 core 同口径：跳过审批
+    if settings.trusted_tools.contains(tool_name) {
+        return GateAutoBypass::Pass;
+    }
+    let policy = settings
+        .tool_permissions
+        .get(tool_name)
+        .copied()
+        .unwrap_or({
+            // 未配置的策略：需要审批的工具按 Confirm 处理（保持 TUI 现状的安全下限）
+            if tool.requires_approval {
+                PermissionPolicy::Confirm
+            } else {
+                PermissionPolicy::Auto
+            }
+        });
+    match policy {
+        PermissionPolicy::Deny => {
+            GateAutoBypass::Reject("该工具在权限设置中被配置为 deny（自动拒绝）。")
+        }
+        PermissionPolicy::Auto => GateAutoBypass::Pass,
+        PermissionPolicy::Confirm => {
+            if !tool.requires_approval {
+                return GateAutoBypass::Pass;
+            }
+            let mode = executor
+                .permission_mode_handle()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if mode == "full" {
+                // full 模式不会走到这里（permission_decision 已 Allow），防御性兜底
+                return GateAutoBypass::Pass;
+            }
+            let threshold = sinocode_core::agent::AgentLoop::approval_threshold(
+                &mode,
+                settings.auto_approve_low_risk,
+            );
+            if tool.risk_level < threshold {
+                GateAutoBypass::Pass
+            } else {
+                GateAutoBypass::Ask
+            }
+        }
+    }
+}
+
 /// 后台 Agent 循环
 ///
 /// 处理完整的推理 → 工具调用 → 推理循环，
@@ -2746,6 +2871,8 @@ async fn run_agent_loop(
     task_sink: Option<std::sync::Arc<dyn sinocode_core::task::TaskEventSink>>,
     task_id: Option<String>,
     steer_queue: Arc<Mutex<VecDeque<String>>>,
+    gate: PermissionGateSettings,
+    sandbox_guard: Option<Arc<tokio::sync::RwLock<sinocode_sandbox::SandboxGuard>>>,
 ) {
     // A1 任务图接线（TUI 侧）：任务创建事件边界。
     // 任务 ID 由 App 侧在 spawn 前分配（App 持有 `task_host`），循环只按此 ID 发事件；
@@ -2959,13 +3086,41 @@ async fn run_agent_loop(
             // 两种都先问一次用户，而不是像此前那样把错误文本塞回对话让模型反复重试。
             // 门槛用的就是执行器自己那一份规则（`check_permission` +
             // `permission_decision`），TUI 不另立一套判定。
-            let gate_reason = match executor.check_permission(tool_name, &args) {
-                Some(reason) => Some(reason),
-                None if executor.needs_user_approval(tool_name, &args) => {
-                    Some(format!("工具 '{}' 按权限规则需要你确认后执行", tool_name))
+            // 「本次允许」的临时授权：守卫在**本轮迭代结束**时 drop，
+            // 不会把工具名长期留在执行器的放行集合里。
+            let mut approval_grant: Option<sinocode_tools::executor::ApprovalGrant> = None;
+            let mut gate_reason = executor.check_permission(tool_name, &args);
+            // 安全门没拦、但权限规则要求确认（Ask）时，再过一遍 GUI（core
+            // AgentLoop）同款的 per-tool 策略与风险阈值：GUI 设置页写进
+            // config.toml 的权限模式/auto/deny 在 TUI 同样生效，两端口径一致
+            // （阈值实现直接复用 core 的 `AgentLoop::approval_threshold`）。
+            if gate_reason.is_none() && executor.needs_user_approval(tool_name, &args) {
+                match gate_auto_bypass(&executor, tool_name, &gate) {
+                    GateAutoBypass::Pass => {
+                        // 不弹条直接放行：临时授权与「本次允许」同语义（守卫随后 drop）
+                        approval_grant = Some(
+                            executor.approve_once(tool_name, session_command(tool_name, &args)),
+                        );
+                    }
+                    GateAutoBypass::Reject(reason) => {
+                        let feedback = format!(
+                            "用户拒绝执行工具 '{tool_name}'。{reason}请改用其他方式完成任务，不要重复同一调用。"
+                        );
+                        let _ = tx.send(AppEvent::ToolCallResult {
+                            call_id: call_id.clone(),
+                            success: false,
+                            content: feedback.clone(),
+                            duration_ms: 0,
+                        });
+                        messages.push(ChatMessage::tool_result(call_id, &feedback));
+                        continue;
+                    }
+                    GateAutoBypass::Ask => {
+                        gate_reason =
+                            Some(format!("工具 '{}' 按权限规则需要你确认后执行", tool_name));
+                    }
                 }
-                None => None,
-            };
+            }
             // 「始终允许」是不是真的能一劳永逸，同样交给执行器判定：拦下这次的若是
             // 安全门（危险命令、受保护文件、沙箱外、deny 规则），allow 规则解不开，
             // 亮出 `[s]` 就是假承诺。命令白名单门（allowed_commands）allow 规则也
@@ -2976,9 +3131,6 @@ async fn run_agent_loop(
             // 临时放行解不开短路之前的安全门时，`[y]`/`[a]` 同样不该亮。
             let can_grant = gate_reason.is_some() && executor.grant_can_unblock(tool_name, &args);
 
-            // 「本次允许」的临时授权：守卫在**本轮迭代结束**时 drop，
-            // 不会把工具名长期留在执行器的放行集合里。
-            let mut approval_grant: Option<sinocode_tools::executor::ApprovalGrant> = None;
             if let Some(reason) = gate_reason {
                 // 「允许该路径」这一档只在**路径放行真能解开这次拒绝**时才给出：
                 // 判定权交给执行器（`path_grant_target`），TUI 不从参数文本里猜路径。
@@ -3061,6 +3213,99 @@ async fn run_agent_loop(
                     TuiApproval::Reject => {
                         let feedback = format!(
                             "用户拒绝执行工具 '{}'。请改用其他方式完成任务，不要重复同一调用。",
+                            tool_name
+                        );
+                        let _ = tx.send(AppEvent::ToolCallResult {
+                            call_id: call_id.clone(),
+                            success: false,
+                            content: feedback.clone(),
+                            duration_ms: 0,
+                        });
+                        messages.push(ChatMessage::tool_result(call_id, &feedback));
+                        continue;
+                    }
+                }
+            }
+
+            // ── 沙箱门（与 GUI/REPL 同一管线）──
+            // 执行器门通过后再过一道沙箱（GUI process_tool_calls 的顺序一致）：
+            // 网络访问禁用 / 严格模式白名单外命令 / 危险命令与黑名单 / 受保护文件。
+            // 守卫未注入（旧配置/测试）时整段跳过，行为与旧版一致。
+            // 必须走三端共享的 `check_sandbox_for_tool`（映射 + 路径白名单豁免 +
+            // 错误分类都在里面）：绕开它直接调 guard_operation 会让 [p] 放行的
+            // 路径被沙箱层再次硬拒——豁免失效正是首版踩过的坑。
+            if let Some(ref sandbox_guard) = sandbox_guard {
+                match sinocode_core::agent::AgentLoop::check_sandbox_for_tool(
+                    &executor,
+                    sandbox_guard,
+                    tool_name,
+                    &args,
+                )
+                .await
+                {
+                    sinocode_core::agent::SandboxVerdict::Allow => {}
+                    sinocode_core::agent::SandboxVerdict::Ask(reason) => {
+                        // 可询问（严格模式白名单外 / 黑名单非破坏性命令）→ 审批条。
+                        // 只有 [s] 始终允许（命令级持久规则，落盘
+                        // approval_rules.json，GUI 已信任命令列表共用）与
+                        // [n]/Esc 拒绝两档真实可用：[y]/[a] 的执行器临时放行
+                        // 解不开沙箱门，亮出来就是假承诺。
+                        let (respond_tx, respond_rx) = tokio::sync::oneshot::channel();
+                        if tx
+                            .send(AppEvent::ApprovalRequired {
+                                tool: tool_name.clone(),
+                                args: tc.function.arguments.clone(),
+                                reason: format!("沙箱权限不足：{reason}"),
+                                path_target: None,
+                                can_persist_allow: true,
+                                can_grant: false,
+                                respond: respond_tx,
+                            })
+                            .is_err()
+                        {
+                            messages.push(ChatMessage::tool_result(
+                                call_id,
+                                format!("工具 '{}' 未执行：界面已退出，无法获得审批", tool_name),
+                            ));
+                            continue;
+                        }
+                        match respond_rx.await.unwrap_or(TuiApproval::Reject) {
+                            TuiApproval::Always => {
+                                // 命令级持久规则：内存立即生效 + 落盘跨会话。
+                                // `session_command` 的命令类工具清单与
+                                // build_operation_request 的 CommandExecute 映射一致。
+                                if let Some(command) = session_command(tool_name, &args) {
+                                    if !command.trim().is_empty() {
+                                        let mut guard = sandbox_guard.write().await;
+                                        guard.permissions_mut().add_persistent_rule(
+                                            command.to_string(),
+                                            "CommandExecute".to_string(),
+                                            executor.context().working_dir.clone(),
+                                        );
+                                    }
+                                }
+                            }
+                            _ => {
+                                let feedback = format!(
+                                    "用户拒绝执行工具 '{}'（沙箱权限不足）。请改用其他方式完成任务，不要重复同一调用。",
+                                    tool_name
+                                );
+                                let _ = tx.send(AppEvent::ToolCallResult {
+                                    call_id: call_id.clone(),
+                                    success: false,
+                                    content: feedback.clone(),
+                                    duration_ms: 0,
+                                });
+                                messages.push(ChatMessage::tool_result(call_id, &feedback));
+                                continue;
+                            }
+                        }
+                    }
+                    sinocode_core::agent::SandboxVerdict::Hard(reason) => {
+                        // 硬性拒绝（网络禁用/受保护文件/路径越界/破坏性命令）→
+                        // 直接反馈，绝不弹条（与 GUI SandboxDenial::Hard 同口径）
+                        let feedback = format!(
+                            "工具 '{}' 被沙箱拒绝：{reason}（可在 GUI 设置-安全与沙箱或 config.toml 的 sandbox 段调整）",
                             tool_name
                         );
                         let _ = tx.send(AppEvent::ToolCallResult {
@@ -3485,6 +3730,7 @@ pub async fn run_tui(
     model_name: String,
     plan_mode: bool,
     max_iterations: usize,
+    sandbox_guard: Option<Arc<tokio::sync::RwLock<sinocode_sandbox::SandboxGuard>>>,
 ) -> anyhow::Result<()> {
     // 读回用户此前逐条确认过的路径白名单。
     // TUI 有自己的 executor，且 main.rs 里 AgentLoop 的那套装配在本函数之前就已
@@ -3541,6 +3787,12 @@ pub async fn run_tui(
         plan_mode,
         config.general.context_window,
     );
+    // 权限设置互通：App 持有启动配置副本，`/permissions` 的修改经
+    // `save_to_user_dir()` 落盘到 ~/.sinocode/config.toml，GUI 设置页读同一份
+    app.config = config;
+    // 沙箱守卫（与 GUI/REPL 同一份语义）：挂到 App，send_message 时 clone 进
+    // 后台循环做执行前沙箱检查。None = 未装配（测试），行为与旧版一致。
+    app.sandbox_guard = sandbox_guard;
     // 迭代上限与 REPL/headless 同源：CLI --max-iterations > config.agent.max_iterations，
     // 由 main 解析后传入。此前 TUI 硬编码 50，GUI 改到 500 也不生效。
     app.max_tool_iterations = max_iterations.max(1);

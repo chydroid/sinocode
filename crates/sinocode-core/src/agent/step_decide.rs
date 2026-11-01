@@ -213,7 +213,7 @@ impl AgentLoop {
     /// 中等风险操作也必须经用户确认。注意用 `min` 而非 `max` —— 所有
     /// `mode_threshold` 均 ≥ Medium，`max` 会让开关在任何模式下都变成 no-op
     /// （v1.0.459 初版曾因此失效，见 commit 5c4dd43 复盘）。
-    pub(super) fn approval_threshold(mode: &str, auto_approve_low_risk: bool) -> RiskLevel {
+    pub fn approval_threshold(mode: &str, auto_approve_low_risk: bool) -> RiskLevel {
         let mode_threshold = match mode {
             "strict" => RiskLevel::Medium,
             "relaxed" => RiskLevel::Dangerous,

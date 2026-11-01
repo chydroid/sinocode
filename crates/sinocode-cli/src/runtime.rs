@@ -214,6 +214,53 @@ pub(crate) fn add_persistent_allow_rule(
     Ok(added)
 }
 
+/// 把权限模式落盘到用户级 `~/.sinocode/config.toml`（GUI 设置页 / CLI / TUI 三端共用）
+///
+/// 用「现读现改现写」而不是会话内的启动快照：只落盘 `agent.permission_mode`
+/// 这一个字段，其余字段保持磁盘现状——另一端（GUI/TUI）在本会话期间写下的
+/// 设置不会被过期的快照悄悄回退。REPL `/permissions mode` 与 TUI
+/// `/permissions mode` 共用本助手，保证三端同一份文件、同一种写法。
+///
+/// 写盘失败由调用方决定降级语义（两端均为「本会话已生效，重启回旧值」，
+/// 不回滚内存里已经生效的模式）。
+pub(crate) fn persist_permission_mode_to_user_config(mode: &str) -> anyhow::Result<()> {
+    let mut config = sinocode_core::config::SinoCodeConfig::load();
+    config.agent.permission_mode = mode.to_string();
+    config
+        .save_to_user_dir()
+        .map_err(|e| anyhow::anyhow!("写入 config.toml 失败: {e}"))
+}
+
+/// 按用户配置装配沙箱守卫（CLI/TUI 与 GUI 同一份语义）
+///
+/// 对齐 GUI `AppState::new` 的装配（`gui/src-tauri/src/state.rs:404-415`）：
+/// `config.sandbox` 的「网络访问 / 沙箱严格模式」两档在这里真正生效——
+/// - `network_enabled = false`：web_fetch / web_search 等网络操作被守卫硬拒；
+/// - `strict_mode = true`：白名单外命令需用户审批、越界路径硬拒；
+/// - 附加生效项：危险命令/黑名单硬检、受保护文件（.env 等）硬拒、
+///   持久化「始终允许」规则（`~/.sinocode/approval_rules.json`，与 GUI
+///   安全页的已信任命令列表共用同一份）。
+///
+/// `allowed_paths` 对齐 GUI：配置了项目根就只放开项目根本身，否则放开 `.`。
+pub(crate) fn create_sandbox_guard(
+    config: &SinoCodeConfig,
+    project_dir: &str,
+) -> Arc<tokio::sync::RwLock<sinocode_sandbox::SandboxGuard>> {
+    let mut sandbox_config = sinocode_sandbox::SandboxConfig {
+        network_enabled: config.sandbox.network_enabled,
+        strict_mode: config.sandbox.strict_mode,
+        ..Default::default()
+    };
+    if project_dir.is_empty() || project_dir == "." {
+        sandbox_config.allowed_paths = vec![std::path::PathBuf::from(".")];
+    } else {
+        sandbox_config.allowed_paths = vec![std::path::PathBuf::from(project_dir)];
+    }
+    let mut guard = sinocode_sandbox::SandboxGuard::new(sandbox_config);
+    guard.permissions_mut().load_persistent_rules(project_dir);
+    Arc::new(tokio::sync::RwLock::new(guard))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{add_persistent_allow_rule, save_permission_rules_to};

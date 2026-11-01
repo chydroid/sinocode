@@ -77,23 +77,24 @@ pub(super) fn ui(f: &mut Frame, app: &App) -> FrameInfo {
     // 左侧布局：标题栏 + 对话区 + 审批条 + 输入框
     // 审批条只在有待批请求时占位，否则收成 0 行，不动其余渲染函数。
     let show_approval = app.pending_approval.is_some();
-    // 审批条高度是定值，多一行内容就多留一行：有「可放行路径」时若仍给 6 行，
-    // 最底下的按键提示会被裁掉，用户看不到 `[p]` 也就永远不会去按它。
-    let has_path_target = app
-        .pending_approval
-        .as_ref()
-        .map(|pending| pending.path_target.is_some())
-        .unwrap_or(false);
+    // 审批条高度与渲染同源：先用与 `render_approval_bar` 同一份内容构造数出
+    // 逻辑行数（宽度口径 = 左区宽度 − 边框 2），再加边框定高。此前高度固定
+    // 6/7 行、参数折行交给 Paragraph 自折，长 py 命令会把最底下的按键提示行
+    // 挤出屏幕——用户只看到「等待审批」却找不到任何可批准的按键（v1.0.533 实测）。
+    // 上限 16 行：极端长输入不允许吃满整屏。
+    let approval_height = if show_approval {
+        (approval_bar_content(app, left_area.width).len() as u16)
+            .saturating_add(2)
+            .min(APPROVAL_BAR_MAX_HEIGHT)
+    } else {
+        0
+    };
     let left_layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1), // 标题栏
             Constraint::Min(5),    // 对话区
-            if show_approval {
-                Constraint::Length(if has_path_target { 7 } else { 6 })
-            } else {
-                Constraint::Length(0)
-            },
+            Constraint::Length(approval_height),
             Constraint::Length(input_height(app, left_area.width)), // 输入框：单行 3，多行自适应长高（上限 8）
             Constraint::Length(1),                                  // 快捷键提示
         ])
@@ -378,88 +379,242 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
     }
 }
 
-/// 渲染审批条
-///
-/// 显示待批工具、参数摘要与被拦原因（原因来自执行器本身，不另立一套判定），
-/// 并列出三个按键。参数与原因各自截断，避免长命令撑爆固定 6 行区块。
-fn render_approval_bar(f: &mut Frame, area: Rect, app: &App) {
-    let Some(pending) = app.pending_approval.as_ref() else {
-        return;
-    };
-    let clip = |text: &str, max: usize| -> String {
-        if text.chars().count() <= max {
-            text.to_string()
-        } else {
-            format!(
-                "{}…",
-                text.chars().take(max.saturating_sub(1)).collect::<String>()
-            )
-        }
-    };
+// ── 审批条内容（布局与渲染共用同一份：先定行数再定高度）──
 
+/// 参数显示的折行上限：长命令（如内联 py 脚本）逐行展示到这个数为止
+const APPROVAL_ARGS_MAX_LINES: usize = 5;
+/// 原因 / 可放行路径行的折行上限
+const APPROVAL_FIELD_MAX_LINES: usize = 2;
+/// 审批条总高度上限（含边框）：极端长输入不允许吃满整屏
+const APPROVAL_BAR_MAX_HEIGHT: u16 = 16;
+
+/// 审批条的全部内容行（`ui()` 据此定高，`render_approval_bar` 据此绘制）
+///
+/// 单一事实来源：行在本函数里就按内容区宽度**手工折好**，渲染不再交给
+/// `Paragraph` 自折——布局数出的行数与实际画出的行数永远一致，长参数
+/// 无论折多少行，最后的按键提示行都不会被裁掉。
+///
+/// 键位提示永远排在最后一行：审批条的使命就是让用户看到能按什么。
+pub(super) fn approval_bar_content(app: &App, area_width: u16) -> Vec<Line<'static>> {
+    let Some(pending) = app.pending_approval.as_ref() else {
+        return Vec::new();
+    };
+    // 内容区宽度 = 区块宽度 − 左右边框；极窄终端下保底 8 列，折行行数才有界
+    let inner_width = area_width.saturating_sub(2).max(8) as usize;
+    let mut lines = Vec::new();
+
+    // 工具行：单行截断（工具名都是短 ASCII）
+    lines.push(Line::from(vec![
+        Span::styled("工具: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            clip_chars(&pending.tool, 60),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    // 参数行：命令类工具显示 command 原文（多行保留、可读），其余显示原始 JSON
+    let args_text = pending_args_display(&pending.tool, &pending.args);
+    push_field_lines(
+        &mut lines,
+        "参数: ",
+        &args_text,
+        inner_width,
+        APPROVAL_ARGS_MAX_LINES,
+        Style::default().fg(Color::White),
+    );
+    // 原因行（原因来自执行器本身，不另立一套判定）
+    push_field_lines(
+        &mut lines,
+        "原因: ",
+        &pending.reason,
+        inner_width,
+        APPROVAL_FIELD_MAX_LINES,
+        Style::default().fg(Color::Yellow),
+    );
+    // 有可放行路径时才多一行：用户要看得见「这次授权到底放开哪个文件」
+    if let Some(target) = pending.path_target.as_ref() {
+        push_field_lines(
+            &mut lines,
+            "可放行路径: ",
+            target,
+            inner_width,
+            APPROVAL_FIELD_MAX_LINES,
+            Style::default().fg(Color::Cyan),
+        );
+    }
+    // 四个放行档位只显示**真的能解开这次拒绝**的键，可用性全部来自执行器
+    // （见 `AppEvent::ApprovalRequired` 的 `can_grant` / `can_persist_allow` /
+    // `path_target`）。被安全门拦下的调用只留「拒绝」，用户不会按到一个
+    // 按了不生效的键。
+    lines.extend(approval_keys_lines(pending, inner_width));
+    lines
+}
+
+/// 渲染审批条：画边框 + 画共享内容构造给出的行（行宽已折好，不再自折）
+fn render_approval_bar(f: &mut Frame, area: Rect, app: &App) {
+    let content = approval_bar_content(app, area.width);
+    if content.is_empty() {
+        return;
+    }
     let block = Block::default()
         .borders(Borders::ALL)
         .title(" 需要你的确认 ")
         .style(Style::default().fg(Color::LightRed));
     let inner = block.inner(area);
     f.render_widget(block, area);
+    f.render_widget(Paragraph::new(content), inner);
+}
 
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled("工具: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                clip(&pending.tool, 60),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("参数: ", Style::default().fg(Color::DarkGray)),
-            Span::raw(clip(&pending.args, inner.width.saturating_mul(2) as usize)),
-        ]),
-        Line::from(vec![
-            Span::styled("原因: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                clip(&pending.reason, 120),
-                Style::default().fg(Color::Yellow),
-            ),
-        ]),
-    ];
-    // 有可放行路径时才多一行：用户要看得见「这次授权到底放开哪个文件」
-    if let Some(target) = pending.path_target.as_ref() {
+/// 按字符数截断并带省略号（工具名等短文本用；长文本走 `push_field_lines` 折行）
+fn clip_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        format!(
+            "{}…",
+            text.chars().take(max.saturating_sub(1)).collect::<String>()
+        )
+    }
+}
+
+/// 审批条参数行显示文本：命令类工具解析参数 JSON、直接显示 `command` 原文
+///
+/// 此前显示的是原始 JSON 串（`{"command":"python -c \"...\""}`），py 代码
+/// 里全是转义引号，用户根本读不出要执行什么。解析失败或非命令工具时
+/// 回退原始 JSON 串（与旧行为一致）。
+fn pending_args_display(tool: &str, raw_args: &str) -> String {
+    const COMMAND_TOOLS: [&str; 3] = ["run_command", "bash", "shell"];
+    if COMMAND_TOOLS.contains(&tool) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_args) {
+            if let Some(command) = v.get("command").and_then(|c| c.as_str()) {
+                return command.to_string();
+            }
+        }
+    }
+    raw_args.to_string()
+}
+
+/// 按显示宽度把一段文本折成若干行（CJK 按 2 列计；`\n` 显式换行保留）
+fn wrap_by_width(text: &str, width: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for paragraph in text.split('\n') {
+        if paragraph.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        let mut current_width = 0usize;
+        for ch in paragraph.chars() {
+            let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if current_width + ch_width > width && !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+                current_width = 0;
+            }
+            current.push(ch);
+            current_width += ch_width;
+        }
+        out.push(current);
+    }
+    out
+}
+
+/// 一个字段的多行渲染：首行带标签，续行按标签宽度对齐；超出 `max_lines`
+/// 行时截断，末尾补一行截断标记（用户知道下面还有内容被藏了）
+fn push_field_lines(
+    lines: &mut Vec<Line<'static>>,
+    label: &str,
+    text: &str,
+    inner_width: usize,
+    max_lines: usize,
+    style: Style,
+) {
+    let label_width = unicode_width::UnicodeWidthStr::width(label);
+    let text_width = inner_width.saturating_sub(label_width).max(1);
+    let wrapped = wrap_by_width(text, text_width);
+    let truncated = wrapped.len() > max_lines;
+    let shown = wrapped.len().min(max_lines);
+    for (i, row) in wrapped.iter().enumerate().take(shown) {
+        let prefix = if i == 0 {
+            label.to_string()
+        } else {
+            " ".repeat(label_width)
+        };
         lines.push(Line::from(vec![
-            Span::styled("可放行路径: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(prefix, Style::default().fg(Color::DarkGray)),
+            Span::styled(row.clone(), style),
+        ]));
+    }
+    if truncated {
+        let remaining = wrapped.len() - shown;
+        lines.push(Line::from(vec![
             Span::styled(
-                clip(target, inner.width.saturating_mul(2) as usize),
-                Style::default().fg(Color::Cyan),
+                " ".repeat(label_width),
+                Style::default().fg(Color::DarkGray),
+            ),
+            Span::styled(
+                format!("…（剩余 {remaining} 行已截断）"),
+                Style::default().fg(Color::DarkGray),
             ),
         ]));
     }
-    // 四个放行档位只显示**真的能解开这次拒绝**的键，可用性全部来自执行器
-    // （见 `AppEvent::ApprovalRequired` 的 `can_grant` / `can_persist_allow` /
-    // `path_target`）。被安全门拦下的调用只留「拒绝」，用户不会按到一个
-    // 按了不生效的键。键位提示保持短标签：条高按「一行提示占一行」留白，
-    // 提示折行就会被裁掉。
-    let mut keys = Vec::new();
+}
+
+/// 按键提示行（可能折成多行）：带样式的分段按宽度贪心折行
+///
+/// 80 列下四键全开是 77 列（单行）；更窄的终端折成两行也必须计入高度，
+/// 否则「拒绝」那半截会被裁掉——Esc 恒可用就成了没人看得见的承诺。
+fn approval_keys_lines(pending: &PendingApproval, inner_width: usize) -> Vec<Line<'static>> {
+    let green = Style::default().fg(Color::Green);
+    let red = Style::default().fg(Color::Red);
+    let mut segments: Vec<(String, Style)> = Vec::new();
     if pending.can_grant {
-        keys.push(Span::styled("[y] ", Style::default().fg(Color::Green)));
-        keys.push(Span::raw("本次允许  "));
-        keys.push(Span::styled("[a] ", Style::default().fg(Color::Green)));
-        keys.push(Span::raw("本会话都允许  "));
+        segments.push(("[y] ".to_string(), green));
+        segments.push(("本次允许  ".to_string(), green));
+        segments.push(("[a] ".to_string(), green));
+        segments.push(("本会话都允许  ".to_string(), green));
     }
     if pending.can_persist_allow {
-        keys.push(Span::styled("[s] ", Style::default().fg(Color::Green)));
-        keys.push(Span::raw("始终允许  "));
+        segments.push(("[s] ".to_string(), green));
+        segments.push(("始终允许  ".to_string(), green));
     }
     if pending.path_target.is_some() {
-        keys.push(Span::styled("[p] ", Style::default().fg(Color::Green)));
-        keys.push(Span::raw("允许该路径  "));
+        segments.push(("[p] ".to_string(), green));
+        segments.push(("允许该路径  ".to_string(), green));
     }
-    keys.push(Span::styled("[n]/Esc ", Style::default().fg(Color::Red)));
-    keys.push(Span::raw("拒绝"));
-    lines.push(Line::from(keys));
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    segments.push(("[n]/Esc ".to_string(), red));
+    segments.push(("拒绝".to_string(), red));
+
+    // 贪心折行：逐字符累计宽度，超宽起一行；段边界保留各自的样式
+    let mut rows: Vec<Vec<(String, Style)>> = vec![Vec::new()];
+    let mut row_width = 0usize;
+    for (text, style) in segments {
+        for ch in text.chars() {
+            let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if row_width + ch_width > inner_width {
+                rows.push(Vec::new());
+                row_width = 0;
+            }
+            match rows.last_mut() {
+                Some(last) => match last.last_mut() {
+                    // 同样式相邻段合并，避免每字符一个 Span
+                    Some((last_text, last_style)) if *last_style == style => last_text.push(ch),
+                    _ => last.push((ch.to_string(), style)),
+                },
+                None => break,
+            }
+            row_width += ch_width;
+        }
+    }
+    rows.into_iter()
+        .map(|row| {
+            Line::from(
+                row.into_iter()
+                    .map(|(text, style)| Span::styled(text, style))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect()
 }
 
 /// 渲染输入框
