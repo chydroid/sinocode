@@ -923,9 +923,14 @@ pub(super) fn resolve_bundled_ripgrep() -> Option<PathBuf> {
                 return Some(sibling);
             }
 
-            // 3. 向上查找 resources/bin/（Tauri 安装目录 & 开发态仓库根）
+            // 3. 向上查找 resources/bin/（Tauri 安装目录 & 开发态仓库根）。
+            //    开发态的深度随构建布局浮动：平铺 target/debug/deps 是 3 层父跳到
+            //    仓库根，而 .cargo/config.toml 锁定 GNU 目标后多一层三元组目录
+            //    （deps→debug→x86_64-pc-windows-gnu→target→仓库根 = 4 层父跳），
+            //    旧边界 0..4 恰好查不到根（v1.0.536 实测内置 rg 解析失败）。给到
+            //    6 层余量，两种布局都覆盖；到根即止，不会越出仓库向上扫盘。
             let mut ancestor: Option<&Path> = Some(exe_dir);
-            for _ in 0..4 {
+            for _ in 0..6 {
                 let dir = ancestor?;
                 let candidate = dir.join("resources").join("bin").join(exe_name);
                 if candidate.is_file() {

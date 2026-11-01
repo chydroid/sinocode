@@ -54,7 +54,6 @@ import { detectAtReference, getTypeCandidates } from "../utils/refAutocomplete";
 import { decideFollowOnScroll } from "../utils/chatScrollFollow";
 import {
   MAGPIE_PROVIDER_NAME,
-  magpieModelDisplayName,
   splitMagpieSubgroups,
 } from "../utils/modelGroups";
 import {
@@ -1239,6 +1238,40 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     }
     return groups;
   }, [providerModelsMap, availableModels]);
+
+  // v1.0.536：跨分组同名的**显示标签**集合——裸名显示后，同一模型名出现在多个
+  // 提供商分组时必须在选项上补回提供商标识，否则分不清（用户明确要求）。
+  // Magpie 例外（用户 11-02 追加）：其模型名里的上游前缀（auto/、deepseek/ 等）
+  // 是模型身份的一部分，**保留显示**——要剥的只是 magpie/ 这个提供商前缀
+  //（分组标题已示），因此 Magpie 的显示标签就是目录名本身，天然区分上游。
+  // 高亮不受此影响：active 一直按完整 value（provider/model）比较，同名项各自
+  // 的 value 不同，绝不互相高亮。
+  const ambiguousModelLabels = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const group of groupedModels) {
+      if (group.provider === "全部模型") continue;
+      for (const m of group.models) {
+        counts.set(m, (counts.get(m) ?? 0) + 1);
+      }
+    }
+    return new Set([...counts.entries()].filter(([, c]) => c > 1).map(([l]) => l));
+  }, [groupedModels]);
+
+  // v1.0.536：选中模型的**显示**口径——分组内剥掉提供商前缀，其余原样显示
+  //（Magpie 目录名的上游前缀保留，见上）。仅显示层：selectedModel 的值与
+  // 持久化/路由口径（provider/model）不变；找不到归属分组（如历史遗留值）
+  // 时原样显示；显示名跨分组同名时补回提供商标识。
+  const selectedModelDisplay = useMemo(() => {
+    if (!selectedModel || selectedModel === AUTO_MODEL_SELECT) return selectedModel;
+    for (const group of groupedModels) {
+      if (group.provider === "全部模型") continue;
+      for (const m of group.models) {
+        if (`${group.provider}/${m}` !== selectedModel) continue;
+        return ambiguousModelLabels.has(m) ? `${m}（${group.provider}）` : m;
+      }
+    }
+    return selectedModel;
+  }, [selectedModel, groupedModels, ambiguousModelLabels]);
 
   // 仅在切换会话时重置圆点到最新一轮；流式追加消息不触发，避免圆点乱跳。
   const prevSessionIdRef = useRef<string>("");
@@ -3289,19 +3322,28 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
 
   // 模型下拉的单行选项：选项值统一为 `provider/model`（区分不同提供商的同名模型，
   // 后端按前缀精确路由）；provider 为空（无分组信息的回退列表）时退回裸模型名。
-  // Magpie 二级分组下只显示上游短名，title 保留完整选项值
+  // v1.0.536：**显示**口径——分组内剥掉提供商前缀，其余（含 Magpie 目录名的
+  // 上游前缀，用户确认可显示）原样展示；分组标题已标明提供商，选项里再带一遍
+  // provider/ 长前缀会把真正的模型名挤到后面。仅显示层：value 与持久化/路由
+  // 口径不变；title 悬浮保留完整选项值供核对；ambiguousHint 非空表示该显示名
+  // 跨分组同名，补回「（提供商）」尾巴以满足同名可辨识（用户明确要求）。
   const renderModelOption = (
     model: string,
     provider: string,
-    displayName?: string,
+    ambiguousHint?: string,
   ) => {
     const value = provider ? `${provider}/${model}` : model;
+    let label = provider ? model : value;
+    if (ambiguousHint && label !== value) {
+      label = `${label}（${ambiguousHint}）`;
+    }
+    // 高亮判定始终用完整 value：同名不同提供商的项 value 不同，绝不互相高亮
     const active = value === selectedModel;
     return (
       <button
         key={value}
         type="button"
-        title={displayName && displayName !== value ? value : undefined}
+        title={label !== value ? value : undefined}
         onClick={() => {
           setSelectedModel(value);
           setModelDropdownOpen(false);
@@ -3325,7 +3367,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         }`}
       >
         {active && <FiCheck className="w-3 h-3 flex-shrink-0" />}
-        <span className="truncate">{displayName ?? value}</span>
+        <span className="truncate">{label}</span>
       </button>
     );
   };
@@ -4282,7 +4324,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                 >
                   <FiCpu className="w-3.5 h-3.5 flex-shrink-0" />
                   <span className="truncate">
-                    {availableModels.length === 0 ? "无可用模型" : (selectedModel === AUTO_MODEL_SELECT ? AUTO_MODEL_SELECT_LABEL : selectedModel)}
+                    {/* v1.0.536：显示剥前缀的裸模型名（selectedModelDisplay），悬浮 title 保留完整 provider/model 值 */}
+                    {availableModels.length === 0 ? "无可用模型" : (selectedModel === AUTO_MODEL_SELECT ? AUTO_MODEL_SELECT_LABEL : selectedModelDisplay)}
                   </span>
                   {availableModels.length > 0 && <FiChevronDown className="w-3 h-3 flex-shrink-0" />}
                 </button>
@@ -4338,9 +4381,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                               {group.provider}
                             </span>
                           </div>
-                          {/* 分组内的模型选项；Magpie 再按上游提供商做二级分组。
+                          {/* 分组内的模型选项；Magpie 再按上游提供商做二级分组，
+                              选项文本保留目录名的上游前缀（用户确认可显示）。
                               无分组信息时的回退列表（"全部模型"）没有提供商归属，
-                              选项值退回裸模型名 */}
+                              选项值退回裸模型名。跨分组同名的项补回「（提供商）」
+                              尾巴（用户要求同名可辨识），高亮不受影响 */}
                           {group.subgroups
                             ? group.subgroups.map((subgroup) => (
                                 <div key={subgroup.label}>
@@ -4353,17 +4398,24 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                                     renderModelOption(
                                       model,
                                       group.provider,
-                                      magpieModelDisplayName(model),
+                                      ambiguousModelLabels.has(model)
+                                        ? group.provider
+                                        : undefined,
                                     ),
                                   )}
                                 </div>
                               ))
-                            : group.models.map((model) =>
-                                renderModelOption(
+                            : group.models.map((model) => {
+                                const provider =
+                                  group.provider === "全部模型" ? "" : group.provider;
+                                return renderModelOption(
                                   model,
-                                  group.provider === "全部模型" ? "" : group.provider,
-                                ),
-                              )}
+                                  provider,
+                                  provider && ambiguousModelLabels.has(model)
+                                    ? provider
+                                    : undefined,
+                                );
+                              })}
                         </div>
                       ))}
                     </div>

@@ -267,18 +267,22 @@ impl AgentLoop {
                 .unwrap_or_else(|_| self.model_name().to_string());
 
             // 检查是否发生了模型回退，如果有则通知用户（三b：故障切换可见）
-            // 使用 ProviderFailoverPrompt 生成带预估 token 成本的中文提示，避免静默切换。
+            // 使用 ProviderFailoverPrompt 生成带预估 token 成本的中文提示。
+            // v1.0.536：去重已移除——每次实际替换都提示（用户要求不许静默兜底）。
             if let Some(route_info) = router.get_last_route_info() {
                 if route_info.fallback_occurred {
                     self.notify_route_fallback(&route_info, &user_input_owned)
                         .await;
-                } else {
-                    self.last_failover_notice = None;
                 }
             }
 
-            // v1.0.325：任务执行中途模型发生变化时，明确告知用户 from→to + 当前时间
-            self.notify_model_switch(&model).await;
+            // v1.0.325：任务执行中途模型发生变化时，明确告知用户 from→to + 当前时间。
+            // v1.0.536：通知**不再在请求前发**——此处拿到的只是「选定模型」，而
+            // 路由兜底（提供商冷却/默认兜底）后实际用的是另一个模型，响应后才会
+            // 同步进 last_iteration_model。两个口径交替，导致「选定 agnes → 实际
+            // dots」的每个迭代都误报一条「模型已切换：dots → agnes」（实测
+            // v1.0.535 会话 50 秒刷 4 条，实际每轮都在用 dots）。通知统一挪到
+            // 响应后按**实际模型**发（见下方 late_route_info 同步处）。
             self.last_inference_model = Some(model.clone());
             let mut request = ChatRequest::new(model, self.messages.clone());
 
@@ -386,17 +390,28 @@ impl AgentLoop {
                     // 保证 UI 显示与计费口径都指向实际使用的模型。
                     let late_route_info =
                         self.router.as_ref().and_then(|r| r.get_last_route_info());
-                    if let Some(info) = late_route_info {
+                    let route_fallback_actual = late_route_info
+                        .as_ref()
+                        .filter(|info| info.fallback_occurred && !info.actual_model.is_empty())
+                        .map(|info| info.actual_model.clone());
+                    if let Some(info) = &late_route_info {
                         if info.fallback_occurred {
-                            self.notify_route_fallback(&info, &user_input_owned).await;
-                            if !info.actual_model.is_empty()
-                                && self.last_inference_model.as_deref()
-                                    != Some(info.actual_model.as_str())
-                            {
-                                self.last_inference_model = Some(info.actual_model.clone());
-                                self.last_iteration_model = Some(info.actual_model.clone());
-                            }
+                            self.notify_route_fallback(info, &user_input_owned).await;
                         }
+                    }
+                    // v1.0.536：模型切换通知统一在**响应后**按「实际使用的模型」发
+                    //（有路由回退用 actual_model，否则就是选定模型）。请求前发的旧
+                    // 口径拿的是选定模型，与响应后同步进 last_iteration_model 的
+                    // 实际模型每迭代交替——「选定 agnes → 实际 dots」的每个迭代都
+                    // 误报一条「模型已切换：dots → agnes」（实测 v1.0.535 某会话
+                    // 50 秒刷 4 条，而实际每轮都在用 dots）。按实际口径后，冷却
+                    // 兜底期间每个迭代 actual 相同不再误报；真正换模型（恢复切换、
+                    // 冷却结束切回）仍各提示一次。
+                    let actual_model = route_fallback_actual
+                        .unwrap_or_else(|| self.last_inference_model.clone().unwrap_or_default());
+                    if !actual_model.is_empty() {
+                        self.notify_model_switch(&actual_model).await;
+                        self.last_inference_model = Some(actual_model);
                     }
                     // TTSR: 如果规则触发，注入提醒并重试推理
                     if let Some(trigger) = rule_trigger {
@@ -613,23 +628,23 @@ impl AgentLoop {
         }
     }
 
-    /// 发送一次「模型/提供商回退」用户提示（同一提示每次运行仅一次）。
+    /// 发送一次「模型/提供商回退」用户提示。
     ///
-    /// 去重键是完整提示文本：主模型被标记不可用后每轮迭代都会算出同一条提示，
-    /// 只提示一次即可；真正换了回退目标会算出新文本，能再次提示。
+    /// v1.0.536（用户明确要求）：**每次实际发生的替换都要提示，不许静默兜底**。
+    /// 此前按提示文本去重（主模型不可用时每轮迭代算出同一条提示，只发一次），
+    /// 首条之后的迭代全部静默——用户看到第一条后就以为一直在用选定模型，
+    /// 实际每轮都被替换。现在每次被替换的推理都会提示；提示不再出现本身就是
+    /// 「没有再被替换」的信号。
     async fn notify_route_fallback(
         &mut self,
         route_info: &sinocode_models::router::RouteInfo,
         user_input: &str,
     ) {
         let notice = Self::failover_user_notice(route_info, user_input);
-        if self.last_failover_notice.as_deref() != Some(notice.as_str()) {
-            self.last_failover_notice = Some(notice.clone());
-            let _ = self
-                .event_tx
-                .send(AgentStreamEvent::Warning(format!("🔄 {}", notice)))
-                .await;
-        }
+        let _ = self
+            .event_tx
+            .send(AgentStreamEvent::Warning(format!("🔄 {}", notice)))
+            .await;
     }
 
     /// 使用默认 provider 进行推理

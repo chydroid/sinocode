@@ -578,6 +578,20 @@ impl ModelRouter {
         &self,
         model: &str,
     ) -> Result<(String, String), crate::error::ModelError> {
+        // 第零轮（v1.0.536）：显式 `provider/model` 前缀优先——与 chat_with_model
+        // 同口径。设置页/顺序链的带前缀模型名是用户的显式意图（AGNES 提供商的
+        // agnes-3.0-flash），必须优先于「整串被别的提供商认领」的污染口径，否则
+        // AgentLoop 绑定的提供商与 chat 实际路由的提供商分叉。前缀提供商在冷却
+        // 期时不在此轮返回，交由后续轮次与默认兜底（与原有降级语义一致）。
+        if let Some((prefix, bare)) = self.explicit_provider_prefix(model) {
+            if let Some(provider) = self.providers.get(prefix) {
+                if self.provider_claims_model(prefix, provider, bare)
+                    && !crate::provider_health::should_skip_provider(prefix)
+                {
+                    return Ok((prefix.to_string(), bare.to_string()));
+                }
+            }
+        }
         // 第一轮：跳过冷却期的 provider
         for (name, provider) in &self.providers {
             if self.provider_claims_model(name, provider, model)
@@ -1133,6 +1147,14 @@ impl ModelRouter {
     /// R17-FIX: 配置污染场景下多个提供商可能同时声明支持同一模型
     /// （HashMap 遍历顺序不定），若先命中的提供商被 API 拒绝
     /// （"Unsupported model"），依次尝试下一个候选提供商。
+    ///
+    /// v1.0.536：本函数**不做**前缀解释，模型名原样认领、原样发 API——
+    /// 用户在设置里人工添加的模型名可能本身就带「提供商样式」前缀
+    /// （如 0.5折模型 下的 `magpie/dots3/dots3-note-prev`），那是模型身份
+    /// 的一部分，必须完整送达该提供商；在这里再做前缀解释会把请求劫持到
+    /// 前缀同名的其他提供商。带前缀口径（`provider/model`）的**解释只发生在
+    /// `find_provider_for_model` 的第零轮**：route() 解析时剥掉的仅是归属
+    /// 提供商自己的前缀，进入本函数的名字就是该提供商目录里的真名。
     async fn chat_with_model(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
         let model = request.model.clone();
 
@@ -2644,5 +2666,123 @@ mod tests {
 
         // 未注册 provider → 空 map
         assert!(router.refresh_catalog(Some("nope"), true).await.is_empty());
+    }
+
+    // ═══ v1.0.536：显式 provider/ 前缀优先路由（选定模型必须真触达）═══
+    //
+    // 两类「带斜杠的模型名」必须区分（用户明确要求）：
+    // 1. 设置页口径的限定值 `AGNES/agnes-3.0-flash`（= AGNES 提供商的
+    //    agnes-3.0-flash）——第零轮按前缀解释、剥掉归属提供商前缀；
+    // 2. 人工添加的**模型名本身**带提供商样式前缀（如 0.5折模型 下的
+    //    `magpie/dots3/dots3-note-prev`）——那是名字的一部分，必须完整保留，
+    //    绝不能被前缀解释劫持到前缀同名的其他提供商。
+
+    /// 构造多提供商路由器（AGNES / justworker1 / 0.5折模型 / magpie）
+    fn prefix_priority_router(agnes_knows_bare: bool) -> ModelRouter {
+        let mut agnes_cfg = ProviderConfig::openai("mock-key");
+        // available_models 为空 = 来者不拒（transport.rs 语义），default_model 也会参与
+        // 认领——不认领场景两者都必须显式错开
+        let agnes_model = if agnes_knows_bare {
+            "agnes-3.0-flash"
+        } else {
+            "unrelated-model"
+        };
+        agnes_cfg.default_model = agnes_model.to_string();
+        agnes_cfg.available_models = vec![agnes_model.to_string()];
+
+        let mut gw_cfg = ProviderConfig::openai("mock-key");
+        gw_cfg.default_model = "AGNES/agnes-3.0-flash".to_string();
+        gw_cfg.available_models = vec!["AGNES/agnes-3.0-flash".to_string()];
+
+        // 人工添加场景：0.5折模型 的目录里登记了带前缀的**完整模型名**
+        let mut discount_cfg = ProviderConfig::openai("mock-key");
+        discount_cfg.default_model = "magpie/dots3/dots3-note-prev".to_string();
+        discount_cfg.available_models = vec!["magpie/dots3/dots3-note-prev".to_string()];
+
+        // magpie 提供商认领剥掉自己前缀后的裸名（最坏的劫持前提）
+        let mut magpie_cfg = ProviderConfig::openai("mock-key");
+        magpie_cfg.default_model = "dots3/dots3-note-prev".to_string();
+        magpie_cfg.available_models = vec!["dots3/dots3-note-prev".to_string()];
+
+        let mut router = ModelRouter::new();
+        router.add_provider(
+            "AGNES",
+            Arc::new(MockProvider::with_config(
+                agnes_cfg,
+                "agnes-3.0-flash",
+                "from-agnes",
+            )),
+            None,
+        );
+        router.add_provider(
+            "justworker1",
+            Arc::new(MockProvider::with_config(
+                gw_cfg,
+                "AGNES/agnes-3.0-flash",
+                "from-gw",
+            )),
+            None,
+        );
+        router.add_provider(
+            "0.5折模型",
+            Arc::new(MockProvider::with_config(
+                discount_cfg,
+                "magpie/dots3/dots3-note-prev",
+                "from-discount",
+            )),
+            None,
+        );
+        router.add_provider(
+            "magpie",
+            Arc::new(MockProvider::with_config(
+                magpie_cfg,
+                "dots3/dots3-note-prev",
+                "from-magpie",
+            )),
+            None,
+        );
+        router.set_default_provider("AGNES");
+        router
+    }
+
+    /// 回归（v1.0.535 会话实测）：限定值 `AGNES/agnes-3.0-flash` 必须按前缀解释、
+    /// 剥前缀路由到 AGNES 提供商——即便整串被 justworker1 认领（配置污染），
+    /// 用户的显式意图也高于污染口径，选定模型必须真触达。
+    #[test]
+    fn find_provider_for_model_prefers_explicit_prefix() {
+        let router = prefix_priority_router(true);
+        let (provider, wire) = router
+            .find_provider_for_model("AGNES/agnes-3.0-flash")
+            .expect("前缀提供商认领裸名时应路由成功");
+        assert_eq!(provider, "AGNES", "必须路由到前缀指向的提供商");
+        assert_eq!(wire, "agnes-3.0-flash", "wire 名必须是剥前缀后的裸名");
+    }
+
+    /// 回归（用户 11-02 要求）：人工添加的模型名本身带提供商样式前缀时，
+    /// 限定值剥掉的只是**归属提供商**自己的前缀，其余部分是模型身份、
+    /// 必须完整保留——即便前缀同名的其他提供商认领剥后的裸名（最坏前提），
+    /// 也不得劫持。
+    #[test]
+    fn find_provider_for_model_preserves_manual_prefixed_name() {
+        let router = prefix_priority_router(true);
+        let (provider, wire) = router
+            .find_provider_for_model("0.5折模型/magpie/dots3/dots3-note-prev")
+            .expect("人工添加的带前缀模型名应路由成功");
+        assert_eq!(provider, "0.5折模型", "必须路由到模型登记所属的提供商");
+        assert_eq!(
+            wire, "magpie/dots3/dots3-note-prev",
+            "人工前缀是模型身份的一部分，wire 名必须完整保留"
+        );
+    }
+
+    /// 前缀提供商不认领裸名时，第零轮跳过、回退到整串认领者（兼容旧行为）
+    #[test]
+    fn find_provider_for_model_falls_back_to_full_string_claimer_without_prefix_claim() {
+        let router = prefix_priority_router(false);
+        let (provider, wire) = router
+            .find_provider_for_model("AGNES/agnes-3.0-flash")
+            .expect("整串认领者应接手");
+        assert_eq!(provider, "justworker1");
+        assert_eq!(wire, "AGNES/agnes-3.0-flash", "整串认领按原样发送");
     }
 }

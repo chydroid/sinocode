@@ -3371,10 +3371,6 @@ pub struct AgentLoop {
     /// 上一轮迭代使用的模型名称（v1.0.325：用于检测任务中途的模型切换并明确通知用户）
     last_iteration_model: Option<String>,
 
-    /// 上一轮已发出的故障回退提示（🔄 provider 切换）：用于去重，同一 from→to 切换只提示一次，
-    /// 避免 fallback 持续生效时每轮迭代都刷屏。fallback 解除（fallback_occurred=false）时清空。
-    last_failover_notice: Option<String>,
-
     /// 模型故障恢复：本轮（同一任务内）已尝试过的模型
     ///
     /// 存的是路由器 `api_model_name` 归一化后的裸名，

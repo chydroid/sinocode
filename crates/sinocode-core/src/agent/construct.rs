@@ -210,7 +210,6 @@ impl AgentLoop {
             last_inference_usage: None,
             last_inference_model: None,
             last_iteration_model: None,
-            last_failover_notice: None,
             model_recovery_tried: Vec::new(),
             model_recovery_round: 1,
             model_recovery_original_model: None,

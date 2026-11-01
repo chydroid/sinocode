@@ -3084,8 +3084,10 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                           <optgroup key={`${group.key}-${index}`} label={group.label}>
                             {group.models.map((m) => {
                               const value = `${group.provider}/${m}`;
+                              // v1.0.536：分组标题已标明提供商，选项文本只显示裸模型名
+                              //（value 保持 provider/model 口径，路由识别不受影响）
                               return (
-                                <option key={`${group.key}:${value}`} value={value}>{value}</option>
+                                <option key={`${group.key}:${value}`} value={value} title={value}>{m}</option>
                               );
                             })}
                           </optgroup>
@@ -3155,8 +3157,9 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                       <optgroup key={`fallback-${group.key}`} label={group.label}>
                         {group.models.map((m) => {
                           const value = `${group.provider}/${m}`;
+                          // v1.0.536：同链编辑器——选项文本只显示裸模型名，value 口径不变
                           return (
-                            <option key={`fallback-${group.key}:${value}`} value={value}>{value}</option>
+                            <option key={`fallback-${group.key}:${value}`} value={value} title={value}>{m}</option>
                           );
                         })}
                       </optgroup>
