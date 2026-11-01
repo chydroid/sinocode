@@ -3371,11 +3371,18 @@ pub struct AgentLoop {
     /// 避免 fallback 持续生效时每轮迭代都刷屏。fallback 解除（fallback_occurred=false）时清空。
     last_failover_notice: Option<String>,
 
-    /// 模型超时恢复：已尝试切换过的模型（防止无限重试同一模型）
+    /// 模型故障恢复：本轮（同一任务内）已尝试过的模型
     ///
-    /// 当模型长时间无正文输出或请求失败后，AI 会按「让AI自行选择」的顺序链
-    /// 切换到下一个尚未尝试的模型继续执行。此列表记录已试过的模型。
+    /// 存的是路由器 `api_model_name` 归一化后的裸名，
+    /// 这样才能和运行时记录的当前模型直接比较。当模型长时间无正文输出或请求失败后，
+    /// AI 会按「让AI自行选择」的顺序链往后切到尚未尝试的模型继续执行。
     model_recovery_tried: Vec<String>,
+
+    /// 模型故障恢复：当前处于顺序链的第几轮（从 1 开始）
+    ///
+    /// 一整条链（含末尾的兜底模型）走完仍无可用模型时回到链首、轮次 +1；
+    /// 达到 `MAX_MODEL_RECOVERY_ROUNDS`（3 轮）后停止任务并报无可用模型。
+    model_recovery_round: u32,
 
     /// 模型超时恢复：触发恢复时使用的原始模型
     ///
@@ -4484,6 +4491,7 @@ mod goal_gate;
 mod hooks_sandbox;
 mod mcp_tools;
 mod memory_accessors;
+mod model_chain;
 mod persistence_effort;
 mod review;
 mod run_loop;

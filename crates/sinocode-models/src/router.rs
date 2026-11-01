@@ -1613,6 +1613,21 @@ impl ModelRouter {
         self.find_provider_for_model(model).ok()
     }
 
+    /// 把模型值归一化成「真正发给 API 的名字」：剥掉已注册提供商的 `provider/` 前缀。
+    ///
+    /// 设置页保存的自动选择链项形如 `provider/model`，而运行时记录的当前模型是
+    /// 路由剥掉前缀后的裸名。两者直接字符串比较永远不相等，会让「当前模型在链里的
+    /// 位置」查不出来、「这个模型还没试过」永远判不成立。对齐链序时必须走这里。
+    ///
+    /// 与 [`Self::resolve_provider_for_model`] 的区别：本方法只看前缀是否为已注册
+    /// 提供商名，**不考虑提供商冷却状态**，因此对同一输入恒定返回同一结果。
+    pub fn api_model_name(&self, model: &str) -> String {
+        match self.explicit_provider_prefix(model) {
+            Some((_, bare)) => bare.to_string(),
+            None => model.to_string(),
+        }
+    }
+
     /// 获取模型的上下文窗口大小
     ///
     /// 查询 [`crate::model_catalog`] 的 per-model 元数据；未登记模型返回 200_000
@@ -1946,6 +1961,39 @@ mod tests {
         let (provider_name, model) = router.route("帮我创建一个 hello world 程序").unwrap();
         assert_eq!(provider_name, "deepseek");
         assert_eq!(model, "deepseek-v4-flash"); // user_override 优先
+    }
+
+    /// 测试：链项归一化只认「已注册提供商名」构成的前缀
+    #[test]
+    fn test_api_model_name_strips_registered_provider_prefix() {
+        let mut router = ModelRouter::new();
+        let mut provider_config = ProviderConfig::deepseek("test-key");
+        provider_config.available_models = vec!["zcode/GLM-5.3-Flash".to_string()];
+        router.add_provider(
+            "magpie",
+            Arc::new(MockProvider::with_config(
+                provider_config,
+                "zcode/GLM-5.3-Flash",
+                "回复",
+            )),
+            None,
+        );
+
+        assert_eq!(
+            router.api_model_name("magpie/zcode/GLM-5.3-Flash"),
+            "zcode/GLM-5.3-Flash",
+            "带已注册前缀的链项须剥掉前缀，才能与运行时记录的当前模型对齐"
+        );
+        assert_eq!(
+            router.api_model_name("zcode/GLM-5.3-Flash"),
+            "zcode/GLM-5.3-Flash",
+            "已是裸名时保持不变"
+        );
+        assert_eq!(
+            router.api_model_name("openrouter/deepseek/deepseek-chat"),
+            "openrouter/deepseek/deepseek-chat",
+            "前缀不是已注册提供商时按裸模型名整体处理"
+        );
     }
 
     /// 测试：AI 自动选择按配置顺序尝试，首项不可用就换下一个，并记录回退信息

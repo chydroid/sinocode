@@ -132,6 +132,11 @@ impl AgentLoop {
         // v1.0.389：重置本轮"是否发生过写操作"标记（同 run()），作为 auto_review 门槛
         self.task_mutation_observed = false;
 
+        // 模型故障恢复状态同样按任务重置（同 run()）：批量任务/子代理每次
+        // run_single 都从顺序链第 1 轮开始。
+        self.model_recovery_tried.clear();
+        self.model_recovery_round = 1;
+
         // R28-FIX(会话/任务隔离)：清除上下文管理器跨任务残留的旧压缩摘要
         //（可能从会话恢复带入），避免 LLM 压缩降级时回退误用数小时前旧任务的摘要。
         self.context.clear_compaction_state();

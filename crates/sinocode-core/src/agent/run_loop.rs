@@ -477,6 +477,10 @@ impl AgentLoop {
         self.readonly_calls_without_parallel = 0;
         // v1.0.389：重置本轮"是否发生过写操作"标记，作为 auto_review 的触发门槛
         self.task_mutation_observed = false;
+        // 模型故障恢复按任务重新计预算：新任务应有完整的 3 轮顺序链，不该沿用
+        // 上个任务试过的模型（CLI REPL 的 AgentLoop 跨任务长期存活）。
+        self.model_recovery_tried.clear();
+        self.model_recovery_round = 1;
         self.parallel_hint_applicable = self.subagent_manager.is_some()
             && self.config.max_iterations > 1
             && is_broad_decomposable_task(&user_message);

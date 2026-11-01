@@ -4343,3 +4343,105 @@ fn test_is_model_connectivity_error() {
         "模型返回了无法解析的 JSON"
     ));
 }
+
+// =============================================================================
+// v1.0.535：运行时模型故障恢复必须走完「让AI自行选择」顺序链
+// =============================================================================
+
+/// 登记 4 个链上模型 + 1 个兜底模型的路由器。
+///
+/// 链项用设置页的真实口径（`provider/model`，为区分不同提供商的同名模型），
+/// 提供商目录里只登记剥前缀后的裸名——正是这个「两边形态不一致」把旧实现打回链首。
+fn auto_select_chain_router() -> sinocode_models::router::ModelRouter {
+    use sinocode_models::router::{ModelRouter, RouterConfig};
+
+    let mut config = ProviderConfig::openai("mock-key");
+    config.default_model = "m1".to_string();
+    config.available_models = ["m1", "m2", "m3", "m4", "fb"]
+        .iter()
+        .map(|m| m.to_string())
+        .collect();
+    let provider: Arc<dyn ModelProvider> = Arc::new(MockProvider {
+        config,
+        response: None,
+    });
+
+    let mut router = ModelRouter::new();
+    router.add_provider("gw", provider, None);
+    router.set_router_config(RouterConfig {
+        auto_select_models: ["gw/m1", "gw/m2", "gw/m3", "gw/m4"]
+            .iter()
+            .map(|m| m.to_string())
+            .collect(),
+        auto_fallback_model: "fb".to_string(),
+        ..Default::default()
+    });
+    router
+}
+
+/// 回归（用户 2026-10-31 报告）：配了 4 个自动切换模型，实际只在第 1、2 个与兜底之间打转。
+///
+/// 根因是链项带 `provider/` 前缀、运行时记录的当前模型是路由器剥前缀后的裸名，
+/// 旧实现两边直接比较：位置查不到 → 每轮都从链首重找；已试记录存裸名 → 链项永远
+/// 算没试过。第 3、4 项因此永远轮不到。这里用真实 AgentLoop + 真实 ModelRouter
+/// 把完整推进次序钉死，含兜底后回卷、3 轮后报无可用模型。
+#[tokio::test]
+async fn test_model_recovery_walks_configured_chain_and_stops_after_three_rounds() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.set_router(auto_select_chain_router());
+    agent.last_inference_model = Some("m1".to_string());
+
+    let mut switches: Vec<String> = Vec::new();
+    let mut stop_at: Option<usize> = None;
+    for i in 0..40 {
+        if !agent.try_model_recovery("长时间无正文输出").await {
+            stop_at = Some(i);
+            break;
+        }
+        let chosen = agent
+            .router()
+            .and_then(|r| r.user_override())
+            .expect("切换后必须写入 user_override");
+        // 模拟切换后的推理：路由器把链项剥前缀后发给 API，运行时记录裸名
+        let bare = agent.router().map(|r| r.api_model_name(&chosen)).unwrap();
+        agent.last_inference_model = Some(bare);
+        switches.push(chosen);
+    }
+
+    assert_eq!(
+        switches,
+        vec![
+            "gw/m2", "gw/m3", "gw/m4", "fb", "gw/m1", "gw/m2", "gw/m3", "gw/m4", "fb", "gw/m1",
+            "gw/m2", "gw/m3", "gw/m4", "fb",
+        ],
+        "必须按顺序切完链上每一个模型（含兜底），兜底失败后回卷到链首"
+    );
+    assert_eq!(
+        stop_at,
+        Some(14),
+        "第 3 轮走完（共 14 次切换）后应判定无可用模型并停止任务"
+    );
+    assert_eq!(agent.model_recovery_round, 3, "停止时应处于第 3 轮");
+    assert!(
+        agent
+            .model_recovery_tried
+            .iter()
+            .all(|m| ["m1", "m2", "m3", "m4", "fb"].contains(&m.as_str())),
+        "已试记录必须存归一化裸名，实际：{:?}",
+        agent.model_recovery_tried
+    );
+
+    let mut warnings = Vec::new();
+    if let Some(rx) = agent.event_rx.as_mut() {
+        while let Ok(event) = rx.try_recv() {
+            if let AgentStreamEvent::Warning(text) = event {
+                warnings.push(text);
+            }
+        }
+    }
+    assert!(
+        warnings.iter().any(|w| w.contains("无可用模型")),
+        "轮次耗尽必须向用户报「无可用模型」，实际警告：{:?}",
+        warnings
+    );
+}
