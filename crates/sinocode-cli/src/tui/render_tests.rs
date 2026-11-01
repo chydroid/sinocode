@@ -170,6 +170,158 @@ fn cjk_message_wraps_without_losing_characters() {
 }
 
 #[test]
+fn user_box_rules_are_excluded_from_real_doc_copy() {
+    // 框线字符（chat_doc::user_rule）与复制过滤（selection::is_rule）只靠
+    // 字符 + 框线色对齐：这里用真实 doc 走一遍，谁改了字符/颜色就当场断。
+    use super::selection::{extract, SelPos, Selection};
+    let mut a = app();
+    a.messages
+        .push(ChatMessage::user("带 emoji 🎉 和中文 mixed 的行"));
+    a.messages.push(ChatMessage::assistant("正文"));
+    a.messages.push(ChatMessage::user("🎉🎉🎉"));
+    let width = render::chat_area_width(40, a.side_panel) as usize;
+    a.sync_chat_cache(width as u16);
+
+    // 靠右补齐后的宽度不变量：任何物理行都不得超出构建宽度
+    for (i, r) in a.chat_cache.doc.rows.iter().enumerate() {
+        let text: String = r.spans.iter().map(|s| s.text.as_ref()).collect();
+        assert!(
+            UnicodeWidthStr::width(text.as_str()) <= width,
+            "第 {i} 行超出构建宽度: {text:?}"
+        );
+    }
+
+    let sel = Selection::new(
+        SelPos { row: 0, col: 0 },
+        SelPos {
+            row: a.chat_cache.doc.rows.len() - 1,
+            col: width,
+        },
+    );
+    let copied = extract(&a.chat_cache.doc.rows, &sel, a.theme.user);
+    // 框线整行消失（不留空行）、靠右的行首补白不进剪贴板、消息间的空行照旧
+    assert_eq!(copied, "带 emoji 🎉 和中文 mixed 的行\n\n正文\n\n🎉🎉🎉\n");
+}
+
+#[test]
+fn user_message_is_framed_and_right_aligned() {
+    let mut a = app();
+    a.messages.push(ChatMessage::user("短消息"));
+    a.messages.push(ChatMessage::assistant("助手正文"));
+    a.messages.push(ChatMessage::user("第二条"));
+    let (lines, _) = render(&mut a, 40, 24);
+    // 正文可用宽 = 对话区内宽 - 1（最右列留给滚动条）
+    let rule = "─".repeat(render::chat_area_width(40, a.side_panel) as usize - 1);
+
+    // 首条用户消息免顶线：会和聊天区的 Borders::TOP 贴成双线，只画底线
+    let first = lines
+        .iter()
+        .position(|l| squeezed(l) == "短消息")
+        .expect("用户消息可见");
+    assert_ne!(
+        lines[first - 1].trim_end(),
+        rule,
+        "首条消息上方不画横线（正上方就是区域顶框）"
+    );
+    assert_eq!(lines[first + 1].trim_end(), rule, "用户消息下方横线");
+    assert!(
+        lines[first].starts_with("  "),
+        "正文靠右显示（行首留白）: {:?}",
+        lines[first]
+    );
+
+    // 不是首条的用户消息：上下都有横线
+    let second = lines
+        .iter()
+        .position(|l| squeezed(l) == "第二条")
+        .expect("第二条用户消息可见");
+    assert_eq!(lines[second - 1].trim_end(), rule, "第二条消息上方横线");
+    assert_eq!(lines[second + 1].trim_end(), rule, "第二条消息下方横线");
+    assert!(!lines.iter().any(|l| squeezed(l) == "你"), "不再画角色徽标");
+
+    // 助手正文不受影响：仍从左起
+    let body = lines
+        .iter()
+        .position(|l| squeezed(l).contains("助手正文"))
+        .expect("助手正文可见");
+    assert!(lines[body].starts_with('助'), "助手正文左对齐");
+}
+
+#[test]
+fn long_user_line_wraps_then_right_aligns() {
+    // 先折后补：超宽行先按可用宽折行，每个物理行都补白贴齐右缘，
+    // 不出现「第一行贴右、折行续行贴左」的锯齿
+    use super::selection::{extract, SelPos, Selection};
+    let mut a = app();
+    let text = "alpha beta gamma delta epsilon zeta eta theta";
+    a.messages.push(ChatMessage::user(text.to_string()));
+    let width = render::chat_area_width(40, a.side_panel) as usize;
+    a.sync_chat_cache(width as u16);
+    let w = width - 1;
+
+    // 首条消息免顶线：底部框线之前的都是正文物理行
+    let rule_pos = a
+        .chat_cache
+        .doc
+        .rows
+        .iter()
+        .rposition(|r| {
+            let t: String = r.spans.iter().map(|s| s.text.as_ref()).collect();
+            !t.is_empty() && t.chars().all(|c| c == '─')
+        })
+        .expect("底部框线应存在");
+    assert!(rule_pos >= 2, "长行应折成多行，实际 {rule_pos} 行正文");
+
+    for r in &a.chat_cache.doc.rows[..rule_pos] {
+        let t: String = r.spans.iter().map(|s| s.text.as_ref()).collect();
+        assert_eq!(
+            UnicodeWidthStr::width(t.as_str()),
+            w,
+            "每个折行物理行都应补白到右缘: {t:?}"
+        );
+    }
+
+    // 复制还原原文（折行处以 \n 相接，断点空白已被折行吃掉）
+    let sel = Selection::new(
+        SelPos { row: 0, col: 0 },
+        SelPos {
+            row: rule_pos,
+            col: width,
+        },
+    );
+    let copied = extract(&a.chat_cache.doc.rows, &sel, a.theme.user);
+    assert_eq!(copied.replace('\n', " "), text);
+}
+
+#[test]
+fn pulse_marker_only_shown_while_generating() {
+    let mut a = app();
+    a.current_output = "正在输出".to_string();
+    let width = render::chat_area_width(40, a.side_panel);
+
+    a.is_generating = true;
+    a.sync_chat_cache(width);
+    let first: String = a.chat_cache.doc.rows[0]
+        .spans
+        .iter()
+        .map(|s| s.text.as_ref())
+        .collect();
+    assert_eq!(first, " ●", "生成中首行是脉冲标记");
+
+    a.is_generating = false;
+    a.sync_chat_cache(width);
+    let first: String = a.chat_cache.doc.rows[0]
+        .spans
+        .iter()
+        .map(|s| s.text.as_ref())
+        .collect();
+    assert_eq!(
+        first, "正在输出",
+        "生成结束后直接从正文开始，不再多出一行空行"
+    );
+}
+
+#[test]
 fn cjk_glyphs_occupy_two_columns() {
     // 对照法：同样 10 个字符，CJK 版的物理占宽必须是 ASCII 版的约两倍。
     // 允许 1 列行尾续格误差（行尾宽字符的续格 cell 被空白 trim 掉）。
@@ -182,7 +334,8 @@ fn cjk_glyphs_occupy_two_columns() {
             .iter()
             .find(|l| squeezed(l).contains(&needle))
             .expect("消息行应可见");
-        physical_width(row)
+        // 用户正文靠右显示，行首补的空白不算内容宽度
+        physical_width(row.trim_start())
     };
     let ascii = measure("0123456789");
     let cjk = measure("一二三四五六七八九十");
@@ -393,10 +546,28 @@ fn selection_highlight_shows_in_chat_area() {
     let mut a = app();
     a.messages.push(ChatMessage::user("hello world"));
     a.sync_chat_cache(render::chat_area_width(40, a.side_panel));
-    // 选中 doc 行 1（"hello world"）的列 0..=4（"hello"）
+    // 选中正文行的 "hello"：用户正文靠右，行号与列偏移都从缓存里取，
+    // 不写死（写死就等于把布局钉在「第一行、从第 0 列起」）
+    let row = a
+        .chat_cache
+        .doc
+        .rows
+        .iter()
+        .position(|r| {
+            r.spans
+                .iter()
+                .any(|s| s.text.as_ref().contains("hello world"))
+        })
+        .expect("正文行在缓存里");
+    let text: String = a.chat_cache.doc.rows[row]
+        .spans
+        .iter()
+        .map(|s| s.text.as_ref())
+        .collect();
+    let col = text.find("hello").unwrap_or(0);
     a.selection = Some(Selection::new(
-        SelPos { row: 1, col: 0 },
-        SelPos { row: 1, col: 4 },
+        SelPos { row, col },
+        SelPos { row, col: col + 4 },
     ));
 
     let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();

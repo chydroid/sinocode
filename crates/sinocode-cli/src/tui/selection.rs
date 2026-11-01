@@ -80,10 +80,33 @@ fn text_width(s: &str) -> usize {
         .sum()
 }
 
+/// 行首「排印补白」的显示宽度：只认首个 span——纯空白且不带任何颜色
+///
+/// 这是 [`chat_doc`](super::chat_doc) 里用户正文靠右补齐的那段空白。选中范围
+/// 从补白之后起算，剪贴板里就只有正文。
+fn leading_pad(row: &CachedRow) -> usize {
+    match row.spans.first() {
+        Some(span)
+            if span.style.fg.is_none()
+                && span.style.bg.is_none()
+                && !span.text.is_empty()
+                && span.text.chars().all(char::is_whitespace) =>
+        {
+            text_width(&span.text)
+        }
+        _ => 0,
+    }
+}
+
 /// 提取选区文本：多行以 `\n` 连接（复制到剪贴板的即是它）
-pub(super) fn extract(rows: &[CachedRow], sel: &Selection) -> String {
+///
+/// 两类东西不进剪贴板：用户消息的框线行（画出来的装饰，`rule_fg` 是它的
+/// 前景色，用来把「整行 `─`」和助手正文里同样的字符区分开），以及靠右显示
+/// 的行首补白。跳过框线时不补换行，否则会多出一个空行。
+pub(super) fn extract(rows: &[CachedRow], sel: &Selection, rule_fg: Color) -> String {
     let (start, end) = sel.normalized();
     let mut out = String::new();
+    let mut written = false;
     for (i, row) in rows.iter().enumerate() {
         if i < start.row || i > end.row {
             continue;
@@ -91,12 +114,33 @@ pub(super) fn extract(rows: &[CachedRow], sel: &Selection) -> String {
         let Some((lo, hi)) = sel.row_cols(i, row_width(row)) else {
             continue;
         };
-        if i > start.row {
+        // 起点抬到补白之后；整段都落在补白里则给空行（保留行结构）
+        let lo = lo.max(leading_pad(row));
+        let text = if lo > hi {
+            String::new()
+        } else {
+            slice_cols(row, lo, hi)
+        };
+        if is_rule(&text, row, rule_fg) {
+            continue;
+        }
+        if written {
             out.push('\n');
         }
-        out.push_str(&slice_cols(row, lo, hi));
+        written = true;
+        out.push_str(&text);
     }
     out
+}
+
+/// 是否为画出来的横线：整行全是 U+2500，且行首 span 用的就是框线色
+fn is_rule(text: &str, row: &CachedRow, rule_fg: Color) -> bool {
+    !text.is_empty()
+        && text.chars().all(|c| c == '─')
+        && row
+            .spans
+            .first()
+            .is_some_and(|span| span.style.fg == Some(rule_fg))
 }
 
 /// 切出一行在显示列 `[lo, hi]`（闭区间）内的文本
@@ -199,8 +243,23 @@ pub(super) const SELECTION_BG: Color = Color::DarkGray;
 mod tests {
     use super::*;
 
+    /// 框线色（生产代码里是 `Theme.user`）；普通正文行不带这个色
+    const RULE_FG: Color = Color::Green;
+
     fn row(text: &str) -> CachedRow {
         CachedRow::styled(Style::default(), text)
+    }
+
+    fn ruled(text: &str) -> CachedRow {
+        CachedRow::styled(Style::default().fg(RULE_FG), text)
+    }
+
+    /// 用户正文行的形态：无样式补白 span + 着色正文 span
+    fn padded(pad: usize, text: &str) -> CachedRow {
+        CachedRow::of(vec![
+            (Style::default(), " ".repeat(pad)),
+            (Style::default().fg(RULE_FG), text.to_string()),
+        ])
     }
 
     fn pos(row: usize, col: usize) -> SelPos {
@@ -211,7 +270,7 @@ mod tests {
     fn single_row_selection_extracts_columns() {
         let rows = vec![row("hello world")];
         let sel = Selection::new(pos(0, 0), pos(0, 4));
-        assert_eq!(extract(&rows, &sel), "hello");
+        assert_eq!(extract(&rows, &sel, RULE_FG), "hello");
     }
 
     #[test]
@@ -220,7 +279,7 @@ mod tests {
         let rows = vec![row("中文测试")];
         let sel = Selection::new(pos(0, 0), pos(0, 3));
         // 起始列 0(中)、2(文) 纳入；3 落在「文」的续列，「文」起始列 2 ≤ 3 纳入
-        assert_eq!(extract(&rows, &sel), "中文");
+        assert_eq!(extract(&rows, &sel, RULE_FG), "中文");
     }
 
     #[test]
@@ -228,14 +287,58 @@ mod tests {
         let rows = vec![row("first line"), row("second line"), row("third")];
         let sel = Selection::new(pos(0, 6), pos(2, 4));
         // 首行 6..→"line"；中间行整行；末行 ..4→"third"[0..=4]="third"
-        assert_eq!(extract(&rows, &sel), "line\nsecond line\nthird");
+        assert_eq!(extract(&rows, &sel, RULE_FG), "line\nsecond line\nthird");
     }
 
     #[test]
     fn reversed_selection_normalizes() {
         let rows = vec![row("hello world")];
         let sel = Selection::new(pos(0, 9), pos(0, 0));
-        assert_eq!(extract(&rows, &sel), "hello worl");
+        assert_eq!(extract(&rows, &sel, RULE_FG), "hello worl");
+    }
+
+    #[test]
+    fn box_rule_rows_are_left_out_of_the_copy() {
+        // 用户消息形如「框线 / 正文 / 框线」：整段拖选只该拿到正文
+        let rows = vec![ruled("──────"), row("hello"), ruled("──────"), row("")];
+        let sel = Selection::new(pos(0, 0), pos(3, 0));
+        assert_eq!(
+            extract(&rows, &sel, RULE_FG),
+            "hello\n",
+            "框线不进剪贴板，空行仍保留"
+        );
+
+        // 只框到框线 → 空选区（调用方据此提示「选区为空」）
+        let sel = Selection::new(pos(0, 0), pos(0, 3));
+        assert_eq!(extract(&rows, &sel, RULE_FG), "");
+    }
+
+    #[test]
+    fn assistant_dash_line_is_not_a_rule() {
+        // 助手正文里真出现整行 ─：着色不是框线色，照常复制
+        let rows = vec![row("──────")];
+        let sel = Selection::new(pos(0, 0), pos(0, 5));
+        assert_eq!(extract(&rows, &sel, RULE_FG), "──────");
+    }
+
+    #[test]
+    fn leading_print_padding_is_left_out_of_the_copy() {
+        let rows = vec![padded(30, "hi")];
+        // 从第 0 列（补白里）起拖，拿到的也该是正文本身
+        let sel = Selection::new(pos(0, 0), pos(0, 31));
+        assert_eq!(extract(&rows, &sel, RULE_FG), "hi");
+
+        // 整段都落在补白里 → 空文本，但行位不丢
+        let sel = Selection::new(pos(0, 0), pos(0, 3));
+        assert_eq!(extract(&rows, &sel, RULE_FG), "");
+    }
+
+    #[test]
+    fn non_rule_box_drawing_is_kept() {
+        // 代码块/表格的边框混着 └ │ ┼ 等字符，不是横线，照常复制
+        let rows = vec![row("└──"), row("├───┼───┤")];
+        let sel = Selection::new(pos(0, 0), pos(1, 9));
+        assert_eq!(extract(&rows, &sel, RULE_FG), "└──\n├───┼───┤");
     }
 
     #[test]

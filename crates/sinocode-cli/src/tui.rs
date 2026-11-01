@@ -1220,7 +1220,7 @@ impl App {
         let Some(sel) = self.selection else {
             return;
         };
-        let text = selection::extract(&self.chat_cache.doc.rows, &sel);
+        let text = selection::extract(&self.chat_cache.doc.rows, &sel, self.theme.user);
         if text.trim().is_empty() {
             self.status_flash = Some("选区为空".to_string());
             return;

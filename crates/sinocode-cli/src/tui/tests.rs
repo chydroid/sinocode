@@ -1317,15 +1317,51 @@ fn ctrl_c_and_ctrl_insert_copy_selection_and_keep_it() {
     });
     app.follow_to_bottom();
 
-    // 拖选 "hello world" 列 0..=4 → "hello"；松开保留选区（不自动复制）
-    app.handle_mouse_event(mouse_at(MouseEventKind::Down(MouseButton::Left), 0, 2));
-    app.handle_mouse_event(mouse_at(MouseEventKind::Drag(MouseButton::Left), 4, 2));
+    // 拖选 "hello world" 里的 "hello"；松开保留选区（不自动复制）。
+    // 用户正文靠右显示且被框线夹住，行号与列偏移都从缓存实算，不写死坐标。
+    let doc_row = app
+        .chat_cache
+        .doc
+        .rows
+        .iter()
+        .position(|r| {
+            r.spans
+                .iter()
+                .any(|s| s.text.as_ref().contains("hello world"))
+        })
+        .expect("正文行在缓存里");
+    let text: String = app.chat_cache.doc.rows[doc_row]
+        .spans
+        .iter()
+        .map(|s| s.text.as_ref())
+        .collect();
+    let col = text.find("hello").unwrap_or(0) as u16;
+    let top = if app.follow_bottom {
+        app.max_scroll()
+    } else {
+        app.scroll_offset
+    };
+    let screen_row = app.chat_inner.unwrap().y + (doc_row - top) as u16;
+    app.handle_mouse_event(mouse_at(
+        MouseEventKind::Down(MouseButton::Left),
+        col,
+        screen_row,
+    ));
+    app.handle_mouse_event(mouse_at(
+        MouseEventKind::Drag(MouseButton::Left),
+        col + 4,
+        screen_row,
+    ));
     let sel = app.selection.expect("拖选中应有选区");
     assert_eq!(
-        super::selection::extract(&app.chat_cache.doc.rows, &sel),
+        super::selection::extract(&app.chat_cache.doc.rows, &sel, app.theme.user),
         "hello"
     );
-    app.handle_mouse_event(mouse_at(MouseEventKind::Up(MouseButton::Left), 4, 2));
+    app.handle_mouse_event(mouse_at(
+        MouseEventKind::Up(MouseButton::Left),
+        col + 4,
+        screen_row,
+    ));
     assert!(app.selection.is_some(), "松开后保留选区");
     assert!(app.status_flash.is_none(), "松开不自动复制");
 

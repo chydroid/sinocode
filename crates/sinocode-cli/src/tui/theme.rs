@@ -34,8 +34,6 @@ pub(super) struct Theme {
     pub ok: Color,
     /// 边框
     pub border: Color,
-    /// 角色徽标底色（你/AI 标签）
-    pub badge_bg: Color,
     /// 搜索当前命中高亮
     pub search_current: Color,
     /// 搜索其它命中高亮
@@ -57,7 +55,6 @@ impl Theme {
             warn: Color::Yellow,
             ok: Color::Green,
             border: Color::DarkGray,
-            badge_bg: Color::Cyan,
             search_current: Color::Blue,
             search_other: Color::DarkGray,
         }
@@ -77,7 +74,6 @@ impl Theme {
             warn: Color::Yellow,
             ok: Color::Green,
             border: Color::Gray,
-            badge_bg: Color::Cyan,
             search_current: Color::Blue,
             search_other: Color::Gray,
         }

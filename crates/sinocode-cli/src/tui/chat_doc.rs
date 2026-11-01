@@ -20,6 +20,7 @@
 use crate::tui::{App, AppStatus};
 use ratatui::style::{Color, Modifier, Style};
 use sinocode_models::types::ChatMessage;
+use unicode_width::UnicodeWidthStr;
 
 use super::render_card;
 use super::rows::CachedRow;
@@ -85,35 +86,24 @@ pub(super) fn build(app: &App, width: usize) -> ChatDocument {
     for (msg_index, msg) in app.messages.iter().enumerate() {
         match msg.role.as_str() {
             "user" => {
-                // 用户消息：绿色背景标识
+                // 用户消息：上下横线围框、正文靠右，不带角色标识。
+                // 右侧留 1 列：`render_chat_area` 把滚动条画在区域最右列，
+                // 贴边的正文会被它盖掉最后一格。
+                let w = width.saturating_sub(1);
                 prompt_rows.push(lines.len());
-                lines.push(CachedRow::of(vec![
-                    (
-                        Style::default()
-                            .fg(Color::Black)
-                            .bg(t.user)
-                            .add_modifier(Modifier::BOLD),
-                        " 你 ".to_string(),
-                    ),
-                    (Style::default(), " ".to_string()),
-                ]));
-                for text_line in textutil::strip_ansi(&msg.content.as_text()).lines() {
-                    lines.push(CachedRow::styled(Style::default().fg(t.user), text_line));
+                let user = Style::default().fg(t.user);
+                // 会话首条就是用户消息时，顶部框线会和聊天区的 Borders::TOP
+                // 贴成双线，此时省掉（有前置内容才画）
+                if !lines.is_empty() {
+                    lines.push(CachedRow::styled(user, user_rule(w)));
                 }
+                for text_line in textutil::strip_ansi(&msg.content.as_text()).lines() {
+                    lines.extend(user_body_rows(text_line, w, user));
+                }
+                lines.push(CachedRow::styled(user, user_rule(w)));
                 lines.push(CachedRow::empty()); // 空行分隔
             }
             "assistant" => {
-                // AI 回复：白色文本
-                lines.push(CachedRow::of(vec![
-                    (
-                        Style::default()
-                            .fg(Color::Black)
-                            .bg(t.badge_bg)
-                            .add_modifier(Modifier::BOLD),
-                        " AI ".to_string(),
-                    ),
-                    (Style::default(), " ".to_string()),
-                ]));
                 // 简单 Markdown 渲染：代码块高亮 + 管道表格
                 push_markdown_lines(&mut lines, &msg.content.as_text(), &t, width);
                 lines.push(CachedRow::empty()); // 空行分隔
@@ -198,25 +188,10 @@ pub(super) fn build(app: &App, width: usize) -> ChatDocument {
 
     // 渲染当前流式输出
     if !app.current_output.is_empty() {
-        lines.push(CachedRow::of(vec![
-            (
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(t.badge_bg)
-                    .add_modifier(Modifier::BOLD),
-                " AI ".to_string(),
-            ),
-            (
-                Style::default().fg(t.code),
-                if app.is_generating {
-                    " ●".to_string()
-                } else {
-                    String::new()
-                },
-            ),
-            (Style::default(), " ".to_string()),
-        ]));
-
+        // 生成中的脉冲标记（生成已结束就不再画，免得多出一行空行）
+        if app.is_generating {
+            lines.push(CachedRow::styled(Style::default().fg(t.code), " ●"));
+        }
         push_markdown_lines(&mut lines, &app.current_output, &t, width);
     }
 
@@ -261,6 +236,32 @@ pub(super) fn build(app: &App, width: usize) -> ChatDocument {
         card_rows,
         prompt_rows,
     }
+}
+
+/// 用户消息框线：占满给定宽度（正文可用宽，已扣掉滚动条那一列）
+fn user_rule(width: usize) -> String {
+    "─".repeat(width)
+}
+
+/// 用户正文行：靠右 = 行首补白 span + 正文 span
+///
+/// 超宽的行先按 `width` 自管折行、再逐物理行补白——先折后补，补白才不会
+/// 扭曲断点，折出来的每一行也都能贴齐右缘。补白独立成一个**没有任何颜色**
+/// 的 span，是为了让 [`selection::extract`](super::selection) 认出它并把
+/// 剪贴板里的补白去掉——粘出去的应该是正文本身，不是 30 个前导空格。
+fn user_body_rows(text: &str, width: usize, user: Style) -> Vec<CachedRow> {
+    let logical = CachedRow::styled(user, text.to_string());
+    wrap::wrap_row(&logical, width)
+        .into_iter()
+        .map(|phys| {
+            let body: String = phys.spans.iter().map(|s| s.text.as_ref()).collect();
+            let pad = width.saturating_sub(UnicodeWidthStr::width(body.as_str()));
+            if pad == 0 {
+                return phys;
+            }
+            CachedRow::of(vec![(Style::default(), " ".repeat(pad)), (user, body)])
+        })
+        .collect()
 }
 
 /// 逐行渲染一段 Markdown：围栏代码块高亮 + 管道表格，其余按正文画。
