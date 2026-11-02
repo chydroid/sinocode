@@ -378,7 +378,7 @@ pub(crate) async fn handle_sandbox_slash(args: &str, session: &mut ReplSession) 
     let parts: Vec<&str> = args.split_whitespace().collect();
     match parts.as_slice() {
         [] | ["status"] => {
-            let (strict, network) = sandbox_current(session);
+            let (strict, network) = sandbox_current(session).await;
             println!("沙箱设置：");
             println!("  严格模式 (strict): {}", if strict { "开" } else { "关" });
             println!(
@@ -446,10 +446,14 @@ pub(crate) async fn handle_sandbox_slash(args: &str, session: &mut ReplSession) 
 }
 
 /// 读取当前生效的沙箱开关（守卫内容优先，未装配时读磁盘配置）
-fn sandbox_current(session: &ReplSession) -> (bool, bool) {
+///
+/// 守卫是 `tokio::sync::RwLock`：本命令跑在 async 上下文里，`blocking_read()`
+/// 会 panic（"Cannot block the current thread from within a runtime"），
+/// 所以用 `.await` 取读锁。
+async fn sandbox_current(session: &ReplSession) -> (bool, bool) {
     match &session.sandbox_guard {
         Some(guard) => {
-            let g = guard.blocking_read();
+            let g = guard.read().await;
             (g.config().strict_mode, g.config().network_enabled)
         }
         None => {
