@@ -443,6 +443,14 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         CommandKind::Local,
     ),
     cmd(
+        "sandbox",
+        &[],
+        Category::Workspace,
+        "沙箱设置：严格模式与网络访问（与 GUI 安全页共用，热生效）",
+        "sandbox [strict|network] [on|off]",
+        CommandKind::Local,
+    ),
+    cmd(
         "add-dir",
         &[],
         Category::Workspace,
@@ -992,6 +1000,7 @@ impl App {
             "trust" => self.cmd_trust(args),
             "untrust" => self.cmd_trust("off"),
             "permissions" => self.cmd_permissions(args),
+            "sandbox" => self.cmd_sandbox(args),
             "add-dir" => self.cmd_add_dir(args),
             "mcp" => self.push_notice(&self.mcp_text()),
             "hooks" => self.push_notice(&self.hooks_text()),
@@ -1846,8 +1855,327 @@ impl App {
                     )),
                 }
             }
+            "tool" => {
+                // /permissions tool                       列出 per-tool 策略
+                // /permissions tool <名> <auto|confirm|deny>
+                // /permissions tool <名> clear            恢复默认
+                let name = parts.get(1).copied().unwrap_or("").trim();
+                let policy = parts.get(2).copied().unwrap_or("").trim();
+                if name.is_empty() {
+                    self.push_notice(&self.tool_permissions_text());
+                    return;
+                }
+                if policy.is_empty() || policy.eq_ignore_ascii_case("clear") {
+                    let message = self.apply_tool_policy_clear(name);
+                    match crate::runtime::persist_config_edit_to_user_config(|c| {
+                        c.agent.tool_permissions.remove(name);
+                    }) {
+                        Ok(()) => self.push_notice(&format!(
+                            "{message}\n（已写入 ~/.sinocode/config.toml，GUI 设置页共用；下一条消息起生效）"
+                        )),
+                        Err(e) => self.push_notice(&format!(
+                            "{message}\n（内存已生效，但 {e}——下次启动会回退）"
+                        )),
+                    }
+                    return;
+                }
+                let Some(parsed) = Self::parse_tool_policy(policy) else {
+                    self.push_notice(&format!(
+                        "[错误] 无效策略: {policy}（可选 auto/confirm/deny，或 clear 恢复默认）"
+                    ));
+                    return;
+                };
+                let message = self.apply_tool_policy_set(name, parsed);
+                match crate::runtime::persist_config_edit_to_user_config(|c| {
+                    c.agent.tool_permissions.insert(name.to_string(), parsed);
+                }) {
+                    Ok(()) => self.push_notice(&format!(
+                        "{message}\n（已写入 ~/.sinocode/config.toml，GUI 设置页共用；下一条消息起生效）"
+                    )),
+                    Err(e) => self.push_notice(&format!(
+                        "{message}\n（内存已生效，但 {e}——下次启动会回退）"
+                    )),
+                }
+            }
+            "whitelist" => {
+                // /permissions whitelist                     查看生效白名单
+                // /permissions whitelist add|remove <命令>    增删（支持 * 通配）
+                // /permissions whitelist clear                清空 = 不限制
+                let sub = parts.get(1).copied().unwrap_or("list");
+                let rest = parts.get(2).copied().unwrap_or("").trim();
+                match sub {
+                    "list" | "" => self.push_notice(&self.command_whitelist_text()),
+                    "add" | "remove" => {
+                        if rest.is_empty() {
+                            self.push_notice(&format!("用法: /permissions whitelist {sub} <命令>（支持 * 通配，如 \"git *\"）"));
+                            return;
+                        }
+                        let (message, list) = if sub == "add" {
+                            self.apply_command_whitelist_add(rest)
+                        } else {
+                            self.apply_command_whitelist_remove(rest)
+                        };
+                        // 热通道 + 落盘
+                        self.sync_command_whitelist_override(&list);
+                        match crate::runtime::persist_config_edit_to_user_config(|c| {
+                            c.general.allowed_commands = list;
+                        }) {
+                            Ok(()) => self.push_notice(&format!(
+                                "{message}\n（已写入 ~/.sinocode/config.toml 并热同步执行器，立即生效）"
+                            )),
+                            Err(e) => self.push_notice(&format!(
+                                "{message}\n（内存已生效，但 {e}——下次启动会回退）"
+                            )),
+                        }
+                    }
+                    "clear" => {
+                        let message = self.apply_command_whitelist_clear();
+                        self.sync_command_whitelist_override(&Vec::new());
+                        match crate::runtime::persist_config_edit_to_user_config(|c| {
+                            c.general.allowed_commands = Vec::new();
+                        }) {
+                            Ok(()) => self.push_notice(&format!(
+                                "{message}\n（已写入 ~/.sinocode/config.toml 并热同步执行器；白名单语义 = 空列表不限制）"
+                            )),
+                            Err(e) => self.push_notice(&format!(
+                                "{message}\n（内存已生效，但 {e}——下次启动会回退）"
+                            )),
+                        }
+                    }
+                    other => self.push_notice(&format!(
+                        "未知子命令: whitelist {other}。可用: list, add, remove, clear"
+                    )),
+                }
+            }
             other => self.push_notice(&format!(
-                "未知子命令: {other}。可用子命令: list, mode, add, remove, clear"
+                "未知子命令: {other}。可用子命令: list, mode, add, remove, clear, tool, whitelist"
+            )),
+        }
+    }
+
+    /// 解析 per-tool 策略参数（大小写不敏感）
+    fn parse_tool_policy(text: &str) -> Option<sinocode_tools::types::PermissionPolicy> {
+        use sinocode_tools::types::PermissionPolicy;
+        match text.to_ascii_lowercase().as_str() {
+            "auto" => Some(PermissionPolicy::Auto),
+            "confirm" => Some(PermissionPolicy::Confirm),
+            "deny" => Some(PermissionPolicy::Deny),
+            _ => None,
+        }
+    }
+
+    /// per-tool 策略清单文本（含未显式配置时的回退口径说明）
+    fn tool_permissions_text(&self) -> String {
+        let map = &self.config.agent.tool_permissions;
+        let mut s = format!("per-tool 工具策略（{} 项显式配置）：\n", map.len());
+        let mut names: Vec<_> = map.keys().collect();
+        names.sort();
+        for name in names {
+            s.push_str(&format!("  {name}: {:?}\n", map[name]));
+        }
+        if map.is_empty() {
+            s.push_str("  （无显式配置——需要审批的工具按 confirm 处理，其余 auto）\n");
+        }
+        s.push_str(
+            "设置: /permissions tool <工具名> <auto|confirm|deny>；clear 恢复默认。\n\
+             显式 deny 的工具在 TUI 不弹审批、直接拒；auto 不弹审批直接放行。",
+        );
+        s
+    }
+
+    /// 命令白名单的生效清单文本（含来源标注）
+    fn command_whitelist_text(&self) -> String {
+        let override_active = self
+            .executor
+            .allowed_commands_override_handle()
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone());
+        let (source, list) = match &override_active {
+            Some(v) => ("运行时热更白名单", v.clone()),
+            None => (
+                "启动配置（config.general.allowed_commands）",
+                self.config.general.allowed_commands.clone(),
+            ),
+        };
+        if list.is_empty() {
+            return format!("命令白名单：未启用（所有命令不受白名单限制）\n来源: {source}\n启用: /permissions whitelist add <命令>（支持 * 通配）");
+        }
+        let mut s = format!("命令白名单（{} 项，来源: {source}）：\n", list.len());
+        for cmd in &list {
+            s.push_str(&format!("  {cmd}\n"));
+        }
+        s.push_str("语义: 仅清单内命令直接执行，其余命令走审批/拒绝；clear = 清空（不限制）。");
+        s
+    }
+
+    /// per-tool 策略写入（仅内存）：会话配置副本同步，审批门在下一条消息的
+    /// 快照里生效
+    pub(super) fn apply_tool_policy_set(
+        &mut self,
+        tool: &str,
+        policy: sinocode_tools::types::PermissionPolicy,
+    ) -> String {
+        self.config
+            .agent
+            .tool_permissions
+            .insert(tool.to_string(), policy);
+        format!("✓ 已设置 {tool} 的工具策略: {policy:?}")
+    }
+
+    /// 移除 per-tool 策略（仅内存），恢复默认口径
+    pub(super) fn apply_tool_policy_clear(&mut self, tool: &str) -> String {
+        if self.config.agent.tool_permissions.remove(tool).is_some() {
+            format!("✓ 已清除 {tool} 的显式策略（恢复默认口径）")
+        } else {
+            format!("ℹ️ {tool} 本就没有显式策略")
+        }
+    }
+
+    /// 白名单加一条（仅内存）；首条会改变语义，提示里说明
+    pub(super) fn apply_command_whitelist_add(&mut self, command: &str) -> (String, Vec<String>) {
+        let was_empty = self.config.general.allowed_commands.is_empty();
+        let mut list = std::mem::take(&mut self.config.general.allowed_commands);
+        if list.iter().any(|c| c == command) {
+            self.config.general.allowed_commands = list.clone();
+            return (format!("ℹ️ 白名单已存在: {command}"), list);
+        }
+        list.push(command.to_string());
+        self.config.general.allowed_commands = list.clone();
+        let mut message = format!("✓ 已加入命令白名单: {command}");
+        if was_empty {
+            message.push_str(
+                "\n⚠ 白名单从「未启用」变为「启用」：此后仅清单内命令直接执行，其余命令将走审批/拒绝。用 /permissions whitelist clear 可回到不限制。",
+            );
+        }
+        self.sync_command_whitelist_override(&list);
+        (message, list)
+    }
+
+    /// 白名单移除一条（仅内存）
+    pub(super) fn apply_command_whitelist_remove(
+        &mut self,
+        command: &str,
+    ) -> (String, Vec<String>) {
+        let mut list = std::mem::take(&mut self.config.general.allowed_commands);
+        let before = list.len();
+        list.retain(|c| c != command);
+        self.config.general.allowed_commands = list.clone();
+        self.sync_command_whitelist_override(&list);
+        if list.len() < before {
+            (format!("✓ 已从白名单移除: {command}"), list)
+        } else {
+            (format!("ℹ️ 白名单中没有: {command}"), list)
+        }
+    }
+
+    /// 清空白名单（仅内存）。语义 = 空列表不限制
+    pub(super) fn apply_command_whitelist_clear(&mut self) -> String {
+        self.config.general.allowed_commands = Vec::new();
+        self.sync_command_whitelist_override(&Vec::new());
+        "✓ 已清空命令白名单（不限制任何命令）".to_string()
+    }
+
+    /// 把内存白名单同步到执行器热通道（GUI set_config 同一份语义：空列表 = 不限制）
+    fn sync_command_whitelist_override(&self, list: &[String]) {
+        let effective = if list.is_empty() {
+            None
+        } else {
+            Some(list.to_vec())
+        };
+        *self
+            .executor
+            .allowed_commands_override_handle()
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = effective;
+    }
+
+    /// `/sandbox`：查看/热切换沙箱设置（严格模式、网络访问）
+    ///
+    /// 与 GUI 安全页共用同一份 config.sandbox：修改后**就地重建**共享守卫
+    /// （所有持有同一 Arc 的审批门立即用上新配置）并落盘 config.toml。
+    /// 守卫未装配（测试）时仅落盘，重启后生效。
+    fn cmd_sandbox(&mut self, args: &str) {
+        let parts: Vec<&str> = args.split_whitespace().collect();
+        match parts.as_slice() {
+            [] | ["status"] => {
+                let s = &self.config.sandbox;
+                self.push_notice(&format!(
+                    "沙箱设置：
+  严格模式 (strict): {}
+  网络访问 (network): {}
+
+                     切换: /sandbox strict on|off　/sandbox network on|off
+                     严格模式 = 白名单外命令需审批、越界路径硬拒；网络关 = web 工具硬拒。",
+                    if s.strict_mode { "开" } else { "关" },
+                    if s.network_enabled { "开" } else { "关" },
+                ));
+            }
+            [field, value] => {
+                let is_strict = match field.to_ascii_lowercase().as_str() {
+                    "strict" => true,
+                    "network" => false,
+                    other => {
+                        self.push_notice(&format!(
+                            "[错误] 未知字段: {other}（可选 strict/network）"
+                        ));
+                        return;
+                    }
+                };
+                let value = match value.to_ascii_lowercase().as_str() {
+                    "on" | "开" => true,
+                    "off" | "关" => false,
+                    other => {
+                        self.push_notice(&format!("[错误] 无效值: {other}（on/off）"));
+                        return;
+                    }
+                };
+                if is_strict {
+                    self.config.sandbox.strict_mode = value;
+                } else {
+                    self.config.sandbox.network_enabled = value;
+                }
+                let persist = crate::runtime::persist_config_edit_to_user_config(|c| {
+                    if is_strict {
+                        c.sandbox.strict_mode = value;
+                    } else {
+                        c.sandbox.network_enabled = value;
+                    }
+                });
+                let label = format!(
+                    "{}={}",
+                    if is_strict {
+                        "严格模式"
+                    } else {
+                        "网络访问"
+                    },
+                    if value { "开" } else { "关" }
+                );
+                match (&self.sandbox_guard, &persist) {
+                    (Some(guard), Ok(())) => {
+                        // 就地重建守卫内容：审批门持有的同一 Arc 立即用上新配置
+                        let cfg = self.config.clone();
+                        let dir = self.executor.context().working_dir.clone();
+                        let g = guard.clone();
+                        tokio::spawn(async move {
+                            crate::runtime::apply_sandbox_settings_in_place(&g, &cfg, &dir).await;
+                        });
+                        self.push_notice(&format!(
+                            "✓ 沙箱 {label}（守卫已热重建，立即生效；config.toml 已写入，GUI 安全页共用）"
+                        ));
+                    }
+                    (None, _) => {
+                        self.push_notice(&format!("✓ 沙箱 {label}（守卫未装配，重启后生效）"));
+                    }
+                    (_, Err(e)) => {
+                        self.push_notice(&format!(
+                            "✓ 沙箱 {label}（内存已生效，但 {e}——下次启动会回退）"
+                        ));
+                    }
+                }
+            }
+            other => self.push_notice(&format!(
+                "用法: /sandbox [strict|network] [on|off]（当前参数: {other:?}）"
             )),
         }
     }
@@ -2039,7 +2367,7 @@ impl App {
         if !found {
             s.push_str("  未找到 .mcp.json / .sinocode/mcp.json / .claude/mcp.json\n");
         }
-        s.push_str("管理：用 CLI 的 /mcp list|add|remove（TUI 启动时已按配置连接）。");
+        s.push_str("管理：用 CLI 的 /mcp list|add|remove（TUI 启动时按项目级/用户级配置连接）。");
         s
     }
 

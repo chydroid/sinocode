@@ -7,7 +7,7 @@ use super::*;
 mod controls;
 mod review;
 mod run;
-mod setup;
+pub(crate) mod setup;
 mod status;
 
 // =============================================================================

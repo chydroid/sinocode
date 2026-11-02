@@ -3079,6 +3079,117 @@ fn permissions_rule_add_is_idempotent_and_remove_reports_miss() {
     );
 }
 
+// ── /permissions tool|whitelist 与 /sandbox（三端设置能力对齐，v1.0.537）──
+//
+// 内存变更助手可直接测；落盘走 persist_config_edit_to_user_config（真实用户
+// 目录），与「始终允许」同一惯例不在测试内驱动。
+
+#[test]
+fn tool_policy_set_clear_round_trip() {
+    use sinocode_tools::types::PermissionPolicy;
+    let mut app = test_app();
+
+    let msg = app.apply_tool_policy_set("run_command", PermissionPolicy::Deny);
+    assert!(msg.starts_with('✓'));
+    assert_eq!(
+        app.config.agent.tool_permissions.get("run_command"),
+        Some(&PermissionPolicy::Deny),
+        "显式 deny 必须进会话配置副本（审批门下一条消息的快照读它）"
+    );
+
+    let msg = app.apply_tool_policy_clear("run_command");
+    assert!(msg.starts_with('✓'));
+    assert!(!app
+        .config
+        .agent
+        .tool_permissions
+        .contains_key("run_command"));
+
+    let msg = app.apply_tool_policy_clear("run_command");
+    assert!(msg.starts_with('ℹ'), "重复清除应提示本就没有");
+}
+
+#[test]
+fn command_whitelist_add_remove_clear_updates_override_handle() {
+    let mut app = test_app();
+
+    // 首条 add：白名单从「未启用」变「启用」，提示必须带语义警告
+    let (msg, list) = app.apply_command_whitelist_add("git");
+    assert!(msg.contains("⚠"), "首条 add 必须警告语义变化: {msg}");
+    assert_eq!(list, vec!["git".to_string()]);
+    let override_now = app
+        .executor
+        .allowed_commands_override_handle()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    assert_eq!(
+        override_now,
+        Some(vec!["git".to_string()]),
+        "热通道必须同步"
+    );
+
+    // 再加一条 + remove
+    let (_, list) = app.apply_command_whitelist_add("cargo");
+    assert_eq!(list.len(), 2);
+    let (msg, list) = app.apply_command_whitelist_remove("git");
+    assert!(msg.starts_with('✓'));
+    assert_eq!(list, vec!["cargo".to_string()]);
+
+    // clear：空列表语义 = 不限制，热通道回 None
+    let msg = app.apply_command_whitelist_clear();
+    assert!(msg.contains("不限制"));
+    let override_now = app
+        .executor
+        .allowed_commands_override_handle()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    assert_eq!(override_now, None, "空列表语义 = 不限制（None）");
+}
+
+/// /sandbox 热重建：就地替换守卫内容后，同一 Arc 的读取方立即看到新开关
+#[tokio::test]
+async fn sandbox_settings_rebuild_guard_content_in_place() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut app = test_app();
+    app.sandbox_guard = Some(crate::runtime::create_sandbox_guard(
+        &app.config,
+        dir.path().to_string_lossy().as_ref(),
+    ));
+    app.config.sandbox.strict_mode = false;
+    // 守卫与 app.config 同步到起点
+    crate::runtime::apply_sandbox_settings_in_place(
+        app.sandbox_guard.as_ref().unwrap(),
+        &app.config,
+        dir.path().to_string_lossy().as_ref(),
+    )
+    .await;
+    assert!(
+        !app.sandbox_guard
+            .as_ref()
+            .unwrap()
+            .read()
+            .await
+            .config()
+            .strict_mode
+    );
+
+    // 切到严格：内存 + 就地重建
+    app.config.sandbox.strict_mode = true;
+    crate::runtime::apply_sandbox_settings_in_place(
+        app.sandbox_guard.as_ref().unwrap(),
+        &app.config,
+        dir.path().to_string_lossy().as_ref(),
+    )
+    .await;
+    let guard = app.sandbox_guard.as_ref().unwrap();
+    assert!(
+        guard.read().await.config().strict_mode,
+        "同一 Arc 的读取方必须立即看到新配置（热重建语义）"
+    );
+}
+
 // ── 审批门 GUI 同款判定（阈值 / per-tool 策略 / 信任工具）──
 //
 // core AgentLoop（GUI/REPL 用）在确认前还有两道口径：per-tool 策略与
@@ -3447,4 +3558,57 @@ async fn sandbox_gate_honors_executor_path_allowlist_for_protected_files() {
     }
     assert!(saw_success);
     handle.await.unwrap();
+}
+
+// ── 回归：TUI 全链路绝对路径 read_file（项目内）──
+// 沙箱门（check_sandbox_for_tool）+ 执行器对「正斜杠绝对路径」的完整放行：
+// 建模常用绝对路径读项目内文件，任何一层误拦都会让读文件整批失败。
+#[tokio::test]
+async fn tui_gate_allows_absolute_read_inside_project() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "hello-abs").unwrap();
+    let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
+    let context = sinocode_tools::types::ToolContext {
+        working_dir: dir.path().to_string_lossy().to_string(),
+        ..Default::default()
+    };
+    let executor = Arc::new(ToolExecutor::new(registry, context));
+    let config = sinocode_sandbox::SandboxConfig {
+        network_enabled: true,
+        strict_mode: false,
+        allowed_paths: vec![dir.path().to_path_buf()],
+        ..Default::default()
+    };
+    let guard = Arc::new(tokio::sync::RwLock::new(
+        sinocode_sandbox::SandboxGuard::with_log_dir(config, dir.path().join("logs")),
+    ));
+    // 模型习惯的正斜杠绝对路径
+    let abs = format!(
+        "{}/notes.txt",
+        dir.path().to_string_lossy().replace('\\', "/")
+    );
+    let args = serde_json::json!({"file_path": abs});
+    let verdict = sinocode_core::agent::AgentLoop::check_sandbox_for_tool(
+        &executor,
+        &guard,
+        "read_file",
+        &args,
+    )
+    .await;
+    println!("verdict = {verdict:?}");
+    let result = executor.execute("read_file", &args).await.unwrap();
+    println!("execute success = {}", result.success);
+    println!(
+        "content = {:?}",
+        result.content.as_deref().map(|c| &c[..c.len().min(120)])
+    );
+    println!(
+        "error = {:?}",
+        result.error.as_deref().map(|c| &c[..c.len().min(200)])
+    );
+    assert!(
+        matches!(verdict, sinocode_core::agent::SandboxVerdict::Allow),
+        "沙箱门应放行项目内绝对路径"
+    );
+    assert!(result.success, "绝对路径 read_file 应成功");
 }

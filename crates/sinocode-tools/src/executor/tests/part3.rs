@@ -2920,14 +2920,18 @@ fn once_grant_reaches_where_the_short_circuit_reaches() {
         "危险命令绝不因授权放行"
     );
 
+    // v1.0.536：沙箱外检查移到授权短路之后——用户实测 TUI 仓库外绝对路径读取
+    // 无条件失败（拒绝文案承诺「本次允许」却亮不出按键）。语义按用户要求翻转：
+    // 沙箱越界**可被「本次允许/本会话允许」解锁**（visible 的一次性/会话级授权），
+    // 与 resolve_path 的已授权分支（允许根外文件）对齐。
     let outside = TempDir::new().unwrap();
     let far = outside.path().join("data.txt");
     assert!(
-        !ex.grant_can_unblock(
+        ex.grant_can_unblock(
             "read_file",
             &serde_json::json!({"path": far.to_string_lossy()})
         ),
-        "沙箱越界不因授权放行"
+        "沙箱越界必须可被「本次允许」解锁（拒绝文案承诺的按键必须真实存在）"
     );
 
     let guarded = protected_ex(&temp);

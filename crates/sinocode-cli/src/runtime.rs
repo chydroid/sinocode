@@ -224,8 +224,19 @@ pub(crate) fn add_persistent_allow_rule(
 /// 写盘失败由调用方决定降级语义（两端均为「本会话已生效，重启回旧值」，
 /// 不回滚内存里已经生效的模式）。
 pub(crate) fn persist_permission_mode_to_user_config(mode: &str) -> anyhow::Result<()> {
+    persist_config_edit_to_user_config(|c| c.agent.permission_mode = mode.to_string())
+}
+
+/// 把一次配置编辑落盘到用户级 `~/.sinocode/config.toml`
+///
+/// 「磁盘现状 + 编辑」口径（与 [`persist_permission_mode_to_user_config`] 同源）：
+/// 只改编辑闭包触及的字段，其余字段保持磁盘现状——另一端运行期间写下的设置
+/// 不会被会话启动快照悄悄回退。REPL/TUI 的权限设置命令共用本助手。
+pub(crate) fn persist_config_edit_to_user_config(
+    edit: impl FnOnce(&mut SinoCodeConfig),
+) -> anyhow::Result<()> {
     let mut config = sinocode_core::config::SinoCodeConfig::load();
-    config.agent.permission_mode = mode.to_string();
+    edit(&mut config);
     config
         .save_to_user_dir()
         .map_err(|e| anyhow::anyhow!("写入 config.toml 失败: {e}"))
@@ -242,10 +253,10 @@ pub(crate) fn persist_permission_mode_to_user_config(mode: &str) -> anyhow::Resu
 ///   安全页的已信任命令列表共用同一份）。
 ///
 /// `allowed_paths` 对齐 GUI：配置了项目根就只放开项目根本身，否则放开 `.`。
-pub(crate) fn create_sandbox_guard(
+pub(crate) fn build_sandbox_guard(
     config: &SinoCodeConfig,
     project_dir: &str,
-) -> Arc<tokio::sync::RwLock<sinocode_sandbox::SandboxGuard>> {
+) -> sinocode_sandbox::SandboxGuard {
     let mut sandbox_config = sinocode_sandbox::SandboxConfig {
         network_enabled: config.sandbox.network_enabled,
         strict_mode: config.sandbox.strict_mode,
@@ -258,7 +269,31 @@ pub(crate) fn create_sandbox_guard(
     }
     let mut guard = sinocode_sandbox::SandboxGuard::new(sandbox_config);
     guard.permissions_mut().load_persistent_rules(project_dir);
-    Arc::new(tokio::sync::RwLock::new(guard))
+    guard
+}
+
+/// 包装成共享句柄（启动装配用）
+pub(crate) fn create_sandbox_guard(
+    config: &SinoCodeConfig,
+    project_dir: &str,
+) -> Arc<tokio::sync::RwLock<sinocode_sandbox::SandboxGuard>> {
+    Arc::new(tokio::sync::RwLock::new(build_sandbox_guard(
+        config,
+        project_dir,
+    )))
+}
+
+/// **就地重建**共享守卫的内容（CLI/TUI 的 `/sandbox` 热更新用）
+///
+/// AgentLoop / 审批门都攥着同一个 Arc 句柄，就地替换内容即可让所有持有者
+/// 立即用上新配置；持久化「始终允许」规则随重建重新加载（与启动装配同一份
+/// 语义，见 [`build_sandbox_guard`]）。
+pub(crate) async fn apply_sandbox_settings_in_place(
+    guard: &Arc<tokio::sync::RwLock<sinocode_sandbox::SandboxGuard>>,
+    config: &SinoCodeConfig,
+    project_dir: &str,
+) {
+    *guard.write().await = build_sandbox_guard(config, project_dir);
 }
 
 #[cfg(test)]

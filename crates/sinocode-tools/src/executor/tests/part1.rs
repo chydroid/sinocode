@@ -196,12 +196,15 @@ fn non_full_permission_outside_sandbox_yields_permission_denied() {
 }
 
 #[test]
-fn check_path_permission_flags_outside_path_for_prompting() {
+fn check_permission_flags_outside_path_for_prompting() {
     // 预检查侧（check_permission）也要报出来，这样能在**执行前**就弹窗，
     // 避免白跑一次工具调用。
+    // v1.0.536：沙箱外检查自 check_path_permission 迁到 permission_rejection
+    // 的授权短路之后（见该函数 4.5 步），预检查入口统一为 check_permission。
     let (ctx, target) = outside_sandbox_ctx("recommended");
     let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), ctx);
-    let reason = ex.check_path_permission(&target.to_string_lossy());
+    let args = serde_json::json!({"file_path": target.to_string_lossy()});
+    let reason = ex.check_permission("read_file", &args);
     assert!(
         reason.is_some(),
         "非全权访问沙箱外路径时预检查应给出拦截理由（以触发权限请求）"
@@ -212,6 +215,64 @@ fn check_path_permission_flags_outside_path_for_prompting() {
         "预检查报错应说明路径在项目根之外，实际: {}",
         msg
     );
+}
+
+/// 回归（v1.0.536，用户实测 TUI 仓库外绝对路径读取无条件失败）：
+/// 沙箱外拒绝此前排在授权短路之前，`grant_can_unblock` 永远为 false，
+/// 审批条亮不出拒绝文案承诺的「本次允许」。现在必须可批准；
+/// allow 规则（[s] 始终允许）仍不得静默打开沙箱边界。
+#[test]
+fn sandbox_outside_read_is_grantable() {
+    let (ctx, target) = outside_sandbox_ctx("recommended");
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), ctx);
+    let args = serde_json::json!({"file_path": target.to_string_lossy()});
+    assert!(
+        ex.grant_can_unblock("read_file", &args),
+        "沙箱外拒绝必须可被「本次允许/本会话允许」解锁（拒绝文案承诺的按键必须存在）"
+    );
+    assert!(
+        !ex.allow_rule_can_unblock("read_file", &args),
+        "allow 规则解不开沙箱外拒绝（持久规则不许静默开边界）"
+    );
+}
+
+/// 端到端：批准（approve_once）之后，仓库外绝对路径 read_file 真的能读到内容
+/// （权限门放行 + resolve_path 已授权分支允许根外文件，两处语义对齐）。
+#[tokio::test]
+async fn approved_outside_sandbox_read_executes() {
+    let (ctx, target) = outside_sandbox_ctx("recommended");
+    // 夹具里的「另一个」临时目录出函数即被删除，这里重建目录再写文件
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, "outside-ok").unwrap();
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), ctx);
+    let args = serde_json::json!({"file_path": target.to_string_lossy()});
+
+    // 批准前：预检查拦截 + 执行返回权限拒绝错误（Agent 据此弹审批）
+    assert!(ex.check_permission("read_file", &args).is_some());
+    match ex.execute("read_file", &args).await {
+        Err(ToolError::PermissionDenied(msg)) => {
+            assert!(msg.contains("沙箱外"), "应为沙箱外拒绝，实际: {msg}");
+        }
+        other => panic!("批准前应返回权限拒绝错误，实际: {other:?}"),
+    }
+
+    // 批准（本次允许）后：预检查放行（短路）+ 执行成功
+    let _grant = ex.approve_once("read_file", None);
+    assert!(
+        ex.check_permission("read_file", &args).is_none(),
+        "批准后预检查应短路放行"
+    );
+    let result = ex.execute("read_file", &args).await.unwrap();
+    assert!(
+        result.success,
+        "批准后仓库外读取应成功，实际: {:?}",
+        result.error
+    );
+    assert!(result
+        .content
+        .as_deref()
+        .unwrap_or("")
+        .contains("outside-ok"));
 }
 
 // ── v1.0.426 双额度模型（脚本可见额度 > 模型可见额度）────────────────────

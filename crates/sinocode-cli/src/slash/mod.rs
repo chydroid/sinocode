@@ -124,6 +124,9 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
         "/permissions" => {
             handle_permissions_slash(args, session).await;
         }
+        "/sandbox" => {
+            handle_sandbox_slash(args, session).await;
+        }
         "/memory" => {
             handle_memory_slash(args, session).await;
         }
@@ -209,7 +212,8 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 println!("  /agents           列出自定义 Agent");
                 println!("  /agent <name> [args]   调用自定义 Agent");
                 println!("  /plugin [list|install|uninstall|search|marketplace|enable|disable|update|info]  插件/技能管理");
-                println!("  /permissions [list|mode|add|remove|clear]  权限规则与权限模式管理");
+                println!("  /permissions [list|mode|add|remove|clear|tool|whitelist]  权限规则/模式/per-tool 策略/命令白名单管理");
+                println!("  /sandbox [strict|network] [on|off]  沙箱严格模式与网络访问开关（与 GUI 共用）");
                 println!("  /memory [show|open|path]  记忆文件管理");
                 println!("  /hooks [list|event <EventName>]  Hooks 配置查看");
                 println!("  /mcp [list|add|remove]  MCP 服务器管理");

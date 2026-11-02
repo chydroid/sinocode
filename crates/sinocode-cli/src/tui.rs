@@ -376,8 +376,10 @@ pub struct App {
     cursor_position: usize,
 
     // ── 对话历史 ──
-    /// 对话消息列表
+    /// 对话消息列表（仅 user/assistant/tool，不含 system）
     messages: Vec<ChatMessage>,
+    /// 系统提示：不进入对话区渲染，每轮请求时置于 messages 最前
+    system_prompt: Option<String>,
     /// 模型当前流式输出
     current_output: String,
     /// 模型当前思考（推理）内容——实时展示，正文出现后清空
@@ -682,6 +684,7 @@ impl App {
             input_mode: InputMode::Editing,
             cursor_position: 0,
             messages: Vec::new(),
+            system_prompt: None,
             current_output: String::new(),
             current_thinking: String::new(),
             is_generating: false,
@@ -870,7 +873,14 @@ impl App {
         let provider = self.provider.clone();
         let executor = self.executor.clone();
         let tools = self.tools.clone();
-        let messages = sanitize_history_for_api(self.messages.clone());
+        // 系统提示单独存放，请求时再置于最前；先剥离历史里可能残留的
+        // system，避免每轮重复注入。
+        let mut history = self.messages.clone();
+        history.retain(|m| m.role != "system");
+        if let Some(ref sp) = self.system_prompt {
+            history.insert(0, ChatMessage::system(sp.clone()));
+        }
+        let messages = sanitize_history_for_api(history);
         let model_name = self.model_name.clone();
         let max_output_tokens = self.provider.max_output_tokens();
         let max_iterations = self.max_tool_iterations;
@@ -2600,7 +2610,12 @@ impl App {
                 });
                 self.status = AppStatus::AwaitingApproval;
             }
-            AppEvent::MessagesSynced(msgs) => {
+            AppEvent::MessagesSynced(mut msgs) => {
+                // 系统提示不进入对话区：从权威历史里取出单独保存，下一轮请求
+                // 时再置于最前（避免渲染成气泡、避免重复注入）。
+                if let Some(pos) = msgs.iter().position(|m| m.role == "system") {
+                    self.system_prompt = Some(msgs.remove(pos).content.as_text().to_string());
+                }
                 // 用后台循环的权威历史整体替换展示级拼装（工具参数全文、
                 // 会话唯一 call_id、配对的 tool_result）。工具消息在渲染端
                 // 按 `_ => {}` 跳过——结果展示仍由工具卡片承担。
@@ -2849,6 +2864,10 @@ fn gate_auto_bypass(
     }
 }
 
+/// 连续「只说不做」的续写提醒上限（与 headless 同值）；超过后如实结束，
+/// 不把半截推演当产出。
+const PENDING_ACTION_LIMIT: u32 = 3;
+
 /// 后台 Agent 循环
 ///
 /// 处理完整的推理 → 工具调用 → 推理循环，
@@ -2891,6 +2910,15 @@ async fn run_agent_loop(
     }
 
     let mut iteration = 0;
+    // 「只说不做」续写提醒计数：与 headless 同口径，达到上限后如实结束，
+    // 不把半截推演当产出。
+    let mut pending_nudges: u32 = 0;
+    // 上下文压缩器：长会话每轮前检查，超阈值做确定性压缩（不调 LLM），
+    // 避免撞上下文上限后直接报错中断。
+    let mut context_manager = sinocode_core::context::ContextManager::new(
+        sinocode_core::context::TokenBudget::for_model(provider.context_window().max(1)),
+        sinocode_core::context::compaction_threshold_tokens(provider.context_window().max(1)),
+    );
 
     // TUI 子代理管理器：循环内拦截 run_subagents_parallel 时派并行子代理。
     // 用 TUI 已有的 provider + executor 直接构造（无 router，鉴权与主会话一致），
@@ -2940,6 +2968,16 @@ async fn run_agent_loop(
                     messages.push(ChatMessage::user(steer_msg));
                 }
                 // 立即同步权威历史，让注入的用户消息出现在对话区（否则要等本轮收尾）
+                let _ = tx.send(AppEvent::MessagesSynced(messages.clone()));
+            }
+        }
+
+        // 长会话自动压缩：只压历史、不碰系统提示；压缩失败（无法安全
+        // 配对 tool_use/tool_result）时消息数不变，保持原样继续。
+        if iteration > 1 && context_manager.needs_compaction_for_messages(&messages) {
+            let compacted = context_manager.compact(&messages);
+            if compacted.len() < messages.len() {
+                messages = compacted;
                 let _ = tx.send(AppEvent::MessagesSynced(messages.clone()));
             }
         }
@@ -3014,8 +3052,19 @@ async fn run_agent_loop(
         // 通知流式输出完成
         let _ = tx.send(AppEvent::StreamDone);
 
-        // 如果没有工具调用，结束循环
+        // 如果没有工具调用，先做完成判定：空响应或正文停在「我这就去做」
+        // 上时注入续写提示（与 headless/主循环同口径），避免任务半途而废。
         if tool_calls.is_empty() {
+            let needs_nudge = content.trim().is_empty()
+                || sinocode_core::agent::AgentLoop::content_ends_with_pending_action(&content);
+            if needs_nudge && pending_nudges < PENDING_ACTION_LIMIT {
+                pending_nudges += 1;
+                messages.push(ChatMessage::user(
+                    "你的回复为空或只是在描述下一步。请使用工具继续执行任务，完成后再输出总结。",
+                ));
+                let _ = tx.send(AppEvent::MessagesSynced(messages.clone()));
+                continue;
+            }
             let content = if non_stream_fallback {
                 content
             } else {
@@ -3723,6 +3772,41 @@ impl Drop for TerminalGuard {
 /// 处理键盘事件 → 更新状态 → 渲染。
 /// 用户发送消息时，在后台任务中调用模型，
 /// 模型响应通过 channel 传回主循环更新 UI。
+/// 构建 TUI 会话的系统提示。
+///
+/// TUI 走独立循环，不经过 `AgentLoop`；此前请求里完全没有 system 消息，
+/// 模型看不到工作目录、工具规范、项目规则与 Skills，复杂任务行为明显退化。
+/// 这里复用 core 的 `PromptBuilder`，与 GUI/REPL 的提示内容同源。
+fn build_tui_system_prompt(
+    executor: &ToolExecutor,
+    project_dir: &std::path::Path,
+    context_window: usize,
+    skills_metadata: &str,
+) -> String {
+    let window = context_window.max(1);
+    let mut builder = sinocode_core::context::PromptBuilder::new(
+        sinocode_core::context::TokenBudget::for_model(window),
+        sinocode_core::context::compaction_threshold_tokens(window),
+    );
+    builder.set_project_dir(project_dir.to_path_buf());
+    builder.set_tools_prompt_section(executor.registry().system_prompt_section());
+    let available: HashSet<String> = executor
+        .registry()
+        .all()
+        .iter()
+        .map(|t| t.name.clone())
+        .collect();
+    builder.set_available_tools(available);
+    if let Some(instructions) = sinocode_core::load_project_instructions(project_dir) {
+        let _ = builder.add_project_instructions(instructions);
+    }
+    if !skills_metadata.trim().is_empty() {
+        let _ = builder.add_skills_metadata(skills_metadata.to_string());
+    }
+    builder.build_system_message()
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn run_tui(
     provider: Arc<dyn ModelProvider>,
     executor: Arc<ToolExecutor>,
@@ -3731,6 +3815,7 @@ pub async fn run_tui(
     plan_mode: bool,
     max_iterations: usize,
     sandbox_guard: Option<Arc<tokio::sync::RwLock<sinocode_sandbox::SandboxGuard>>>,
+    skills_metadata: String,
 ) -> anyhow::Result<()> {
     // 读回用户此前逐条确认过的路径白名单。
     // TUI 有自己的 executor，且 main.rs 里 AgentLoop 的那套装配在本函数之前就已
@@ -3779,6 +3864,14 @@ pub async fn run_tui(
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
 
+    // 系统提示必须在 executor 被 App 接管前构建（App::new 会 move 走 executor）。
+    let system_prompt = build_tui_system_prompt(
+        &executor,
+        std::path::Path::new(&executor.context().working_dir),
+        config.general.context_window,
+        &skills_metadata,
+    );
+
     // 创建应用状态
     let mut app = App::new(
         provider,
@@ -3787,6 +3880,7 @@ pub async fn run_tui(
         plan_mode,
         config.general.context_window,
     );
+    app.system_prompt = Some(system_prompt);
     // 权限设置互通：App 持有启动配置副本，`/permissions` 的修改经
     // `save_to_user_dir()` 落盘到 ~/.sinocode/config.toml，GUI 设置页读同一份
     app.config = config;

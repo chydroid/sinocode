@@ -214,9 +214,247 @@ pub(crate) async fn handle_permissions_slash(args: &str, session: &mut ReplSessi
                 println!("✓ 已清空 {} 列表", list_name);
             }
         }
+        "tool" => {
+            // /permissions tool                        列出 per-tool 策略
+            // /permissions tool <名> <auto|confirm|deny>
+            // /permissions tool <名> clear             恢复默认
+            let name = parts.get(1).copied().unwrap_or("").trim();
+            let policy = parts.get(2).copied().unwrap_or("").trim();
+            if name.is_empty() {
+                let map = &session.agent_cfg.tool_permissions;
+                println!("per-tool 工具策略（{} 项显式配置）：", map.len());
+                let mut names: Vec<_> = map.keys().collect();
+                names.sort();
+                for n in names {
+                    println!("  {n}: {:?}", map[n]);
+                }
+                if map.is_empty() {
+                    println!("  （无显式配置——需要审批的工具按 confirm 处理，其余 auto）");
+                }
+                println!("设置: /permissions tool <工具名> <auto|confirm|deny>；clear 恢复默认");
+                return;
+            }
+            if policy.is_empty() || policy.eq_ignore_ascii_case("clear") {
+                let existed = session.agent_cfg.tool_permissions.remove(name).is_some();
+                if existed {
+                    println!("✓ 已清除 {name} 的显式策略（恢复默认口径）");
+                } else {
+                    println!("ℹ️ {name} 本就没有显式策略");
+                    return;
+                }
+            } else {
+                let parsed = match policy.to_ascii_lowercase().as_str() {
+                    "auto" => sinocode_tools::types::PermissionPolicy::Auto,
+                    "confirm" => sinocode_tools::types::PermissionPolicy::Confirm,
+                    "deny" => sinocode_tools::types::PermissionPolicy::Deny,
+                    other => {
+                        println!(
+                            "[错误] 无效策略: {other}（可选 auto/confirm/deny，或 clear 恢复默认）"
+                        );
+                        return;
+                    }
+                };
+                session
+                    .agent_cfg
+                    .tool_permissions
+                    .insert(name.to_string(), parsed);
+                println!("✓ 已设置 {name} 的工具策略: {parsed:?}");
+            }
+            // 热生效：AgentLoop 以 agent_cfg 为基底重建（与 /permissions mode 同路）
+            session.rebuild_agent_loop();
+            match crate::runtime::persist_config_edit_to_user_config(|c| {
+                c.agent.tool_permissions = session.agent_cfg.tool_permissions.clone();
+            }) {
+                Ok(()) => {
+                    println!("  已写入 ~/.sinocode/config.toml（GUI 设置页共用，重启后仍有效）")
+                }
+                Err(e) => println!("  [警告] 写盘失败（本会话仍已生效，重启后回旧值）: {e}"),
+            }
+        }
+        "whitelist" => {
+            // /permissions whitelist                     查看生效白名单
+            // /permissions whitelist add|remove <命令>    增删（支持 * 通配）
+            // /permissions whitelist clear                清空 = 不限制
+            let wsub = parts.get(1).copied().unwrap_or("list");
+            let rest = parts.get(2).copied().unwrap_or("").trim();
+            let handle = session.executor.allowed_commands_override_handle();
+            // 生效清单：热更白名单优先，未设置时回退执行器静态配置
+            let static_allowed = session
+                .executor
+                .context()
+                .allowed_commands
+                .clone()
+                .unwrap_or_default();
+            let mut list = {
+                let current = match handle.read() {
+                    Ok(g) => g.clone(),
+                    Err(e) => e.into_inner().clone(),
+                };
+                current.unwrap_or(static_allowed)
+            };
+            match wsub {
+                "list" | "" => {
+                    if list.is_empty() {
+                        println!("命令白名单：未启用（所有命令不受白名单限制）");
+                        println!("启用: /permissions whitelist add <命令>（支持 * 通配）");
+                    } else {
+                        println!("命令白名单（{} 项）：", list.len());
+                        for c in &list {
+                            println!("  {c}");
+                        }
+                    }
+                }
+                "add" | "remove" => {
+                    if rest.is_empty() {
+                        println!("用法: /permissions whitelist {wsub} <命令>（支持 * 通配）");
+                        return;
+                    }
+                    let was_empty = list.is_empty();
+                    if wsub == "add" {
+                        if list.iter().any(|c| c == rest) {
+                            println!("ℹ️ 白名单已存在: {rest}");
+                            return;
+                        }
+                        list.push(rest.to_string());
+                        println!("✓ 已加入命令白名单: {rest}");
+                        if was_empty {
+                            println!("⚠ 白名单已启用：此后仅清单内命令直接执行，其余命令将走审批/拒绝。用 /permissions whitelist clear 回到不限制。");
+                        }
+                    } else {
+                        let before = list.len();
+                        list.retain(|c| c != rest);
+                        if list.len() < before {
+                            println!("✓ 已从白名单移除: {rest}");
+                        } else {
+                            println!("ℹ️ 白名单中没有: {rest}");
+                            return;
+                        }
+                    }
+                    // 热通道 + 落盘
+                    let effective = if list.is_empty() {
+                        None
+                    } else {
+                        Some(list.clone())
+                    };
+                    *handle.write().unwrap_or_else(|e| e.into_inner()) = effective;
+                    match crate::runtime::persist_config_edit_to_user_config(|c| {
+                        c.general.allowed_commands = list.clone();
+                    }) {
+                        Ok(()) => {
+                            println!("  已写入 ~/.sinocode/config.toml 并热同步执行器，立即生效")
+                        }
+                        Err(e) => {
+                            println!("  [警告] 写盘失败（本会话仍已生效，重启后回旧值）: {e}")
+                        }
+                    }
+                }
+                "clear" => {
+                    list.clear();
+                    *handle.write().unwrap_or_else(|e| e.into_inner()) = None;
+                    match crate::runtime::persist_config_edit_to_user_config(|c| {
+                        c.general.allowed_commands = Vec::new();
+                    }) {
+                        Ok(()) => println!("✓ 已清空命令白名单（不限制）；已热同步执行器并写盘"),
+                        Err(e) => println!("✓ 已清空（本会话生效）；写盘失败: {e}"),
+                    }
+                }
+                other => {
+                    println!("[错误] 未知子命令: whitelist {other}。可用: list, add, remove, clear")
+                }
+            }
+        }
         _ => {
             println!("[错误] 未知子命令: {}", sub);
-            println!("可用子命令: list, add, remove, clear");
+            println!("可用子命令: list, mode, add, remove, clear, tool, whitelist");
+        }
+    }
+}
+
+/// `/sandbox` 斜杠命令：查看/热切换沙箱严格模式与网络访问（v1.0.537）
+///
+/// 与 GUI 安全页、TUI `/sandbox` 共用同一份 config.sandbox：修改后**就地重建**
+/// 共享守卫（AgentLoop 审批门立即用上新配置）并落盘 config.toml。
+pub(crate) async fn handle_sandbox_slash(args: &str, session: &mut ReplSession) {
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    match parts.as_slice() {
+        [] | ["status"] => {
+            let (strict, network) = sandbox_current(session);
+            println!("沙箱设置：");
+            println!("  严格模式 (strict): {}", if strict { "开" } else { "关" });
+            println!(
+                "  网络访问 (network): {}",
+                if network { "开" } else { "关" }
+            );
+            println!();
+            println!("切换: /sandbox strict on|off　/sandbox network on|off");
+            println!("严格模式 = 白名单外命令需审批、越界路径硬拒；网络关 = web 工具硬拒。");
+        }
+        [field, value] => {
+            let is_strict = match field.to_ascii_lowercase().as_str() {
+                "strict" => true,
+                "network" => false,
+                other => {
+                    println!("[错误] 未知字段: {other}（可选 strict/network）");
+                    return;
+                }
+            };
+            let value = match value.to_ascii_lowercase().as_str() {
+                "on" | "开" => true,
+                "off" | "关" => false,
+                other => {
+                    println!("[错误] 无效值: {other}（on/off）");
+                    return;
+                }
+            };
+            if let Err(e) = crate::runtime::persist_config_edit_to_user_config(|c| {
+                if is_strict {
+                    c.sandbox.strict_mode = value;
+                } else {
+                    c.sandbox.network_enabled = value;
+                }
+            }) {
+                println!("✓ 已切换（本会话生效），但写盘失败: {e}");
+            }
+            // 就地重建守卫内容（AgentLoop 审批门持同一 Arc，立即用上新配置）
+            let config = sinocode_core::config::SinoCodeConfig::load();
+            let label = format!(
+                "{}={}",
+                if is_strict {
+                    "严格模式"
+                } else {
+                    "网络访问"
+                },
+                if value { "开" } else { "关" }
+            );
+            match &session.sandbox_guard {
+                Some(guard) => {
+                    let dir = session.project_dir.to_string_lossy().to_string();
+                    crate::runtime::apply_sandbox_settings_in_place(guard, &config, &dir).await;
+                    println!(
+                        "✓ 沙箱 {label}（守卫已热重建，立即生效；config.toml 已写入，GUI 安全页共用）"
+                    );
+                }
+                None => {
+                    println!("✓ 沙箱 {label}（守卫未装配，重启后生效）");
+                }
+            }
+        }
+        other => {
+            println!("用法: /sandbox [strict|network] [on|off]（当前参数: {other:?}）");
+        }
+    }
+}
+
+/// 读取当前生效的沙箱开关（守卫内容优先，未装配时读磁盘配置）
+fn sandbox_current(session: &ReplSession) -> (bool, bool) {
+    match &session.sandbox_guard {
+        Some(guard) => {
+            let g = guard.blocking_read();
+            (g.config().strict_mode, g.config().network_enabled)
+        }
+        None => {
+            let c = sinocode_core::config::SinoCodeConfig::load();
+            (c.sandbox.strict_mode, c.sandbox.network_enabled)
         }
     }
 }

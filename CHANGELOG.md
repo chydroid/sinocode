@@ -25,6 +25,20 @@
 - **模型选择的显示还原：分组内只显示模型名**（`gui/src/components/ChatPanel.tsx`、`gui/src/components/Settings.tsx`）：聊天框模型下拉与设置页顺序链/兜底下拉的选项此前整串显示 `provider/model`，分组标题（提供商/optgroup）已标明归属，选项里再带一遍长前缀会把真正的模型名挤到后面。现在选项文本只显示模型名本身；**值与持久化/路由口径（`provider/model`）不变**，识别与触达不受影响。边界处理：① Magpie 目录名的上游前缀（`auto/`、`deepseek/` 等）是模型身份的一部分，按用户确认**保留显示**（剥掉的只是 `magpie/` 提供商前缀）；② 跨分组同名的显示名自动补回「（提供商）」尾巴，保证同名可辨识；③ 高亮/选中判定始终按完整 value 比较，同名不同提供商的项绝不互相高亮；④ 收起态按钮同步剥前缀（悬浮 title 保留完整值）。
 验证：`cargo test -p sinocode-models` 340 全过（新增 3 个前缀路由用例：污染认领存在时前缀仍优先且 wire 名剥前缀／**人工添加的带前缀模型名完整保留不劫持**／前缀提供商不认领裸名时回退整串认领者）；`cargo test -p sinocode-core` 2308、`cargo test -p sinocode-cli` 326、`cargo test -p sinocode-tools` 638（含修复后的内置 rg 解析）全过；GUI `tsc --noEmit` 干净、vitest 430 全过；rustfmt / clippy 无新告警。
 
+## [1.0.537] — 2026-11-02
+
+TUI 仓库外绝对路径读取无条件失败的修复，来自用户实测（「每次全用绝对路径读文件都会失败」）。
+
+### 修复
+
+- **沙箱外拒绝移到授权短路之后，批准按键真实可用**（`crates/sinocode-tools/src/executor/impl_core.rs`）：`check_path_permission` 对「项目根之外的绝对路径」返回拒绝，文案承诺「请在权限对话框中选择『本次允许』或『加入白名单』」，但该检查排在 `permission_rejection` 的**用户授权短路之前**——`grant_can_unblock` 永远为 false，TUI 审批条只剩 `[n] 拒绝`、GUI/REPL 的批准按键同样亮不出来，承诺无从兑现：仓库外绝对路径读取在非全权模式下无条件失败。现在沙箱外检查迁到授权短路**之后**（4.5 步）：`[y]`/`[a]`（本次/本会话允许）真实可解锁，批准后 `resolve_path` 的已授权分支（本就允许根外文件）完成读取，三端（TUI/GUI/REPL）行为一致。
+- **安全底线不动**：路径遍历与受保护文件检查仍在授权短路之前（批准也不放行遍历；受保护文件走 `[p]` 路径白名单）；allow 规则（`[s]` 始终允许）解不开沙箱外拒绝——持久规则不得在用户看不见时静默打开沙箱边界；全权模式行为不变；沙箱严格模式（`strict_mode=true`）下仓库外仍由沙箱层硬拒（与 GUI 同一口径，属该模式的显式契约）。
+- 旧语义测试按新要求翻转（`executor/tests/part3.rs`：原「沙箱越界不因授权放行」钉反了用户实际想要的语义），新增 3 个回归用例：预检查入口统一为 `check_permission`／`grant_can_unblock` 为 true 且 allow 规则仍为 false／`approve_once` 后仓库外 `read_file` 端到端读取成功。
+- **三端权限设置能力完全对齐（用户 11-02 追加要求）**：CLI/TUI 此前吃得到 4 项设置的判定效果但没有设置命令（仅 GUI 可写），现在补齐——`/permissions tool <名> <auto|confirm|deny|clear>`（per-tool 工具策略，TUI 下一条消息生效/REPL 重建引擎即时生效）、`/permissions whitelist add|remove|list|clear`（命令白名单，经执行器热通道**立即生效**；首条启用带语义警告、空列表 = 不限制）、`/sandbox [strict|network] on|off`（沙箱严格模式/网络访问，**就地重建共享守卫**立即生效）。三者均写 `~/.sinocode/config.toml` 与 GUI 安全页互通（「磁盘现状 + 编辑」口径，不会回退另一端运行期间的写入）。实现：`runtime.rs` 通用落盘助手 `persist_config_edit_to_user_config` 与守卫热重建 `apply_sandbox_settings_in_place`；`SandboxGuard::config()` 只读访问器（既有）供状态行展示。新增 3 个 TUI 回归用例（策略往返／白名单热通道与 None 语义／守卫就地重建）。
+- 顺带修复（同批发版）：内置 ripgrep 在 GNU 三元组构建布局下的解析边界（`args_truncate.rs`，`0..4`→`0..6`）。
+
+验证：`cargo test -p sinocode-tools` 640 全过（含 3 个新用例）、`sinocode-core` 2308、`sinocode-cli` 330（含 TUI 全链路绝对路径读取回归与 3 个新设置命令用例）、`sinocode-models` 340 全过；GUI `tsc --noEmit` 干净、vitest 430 全过；rustfmt / clippy 无新告警。
+
 ## [1.0.535] — 2026-11-01
 
 TUI 审批提示修复与 GUI / CLI / TUI 三端权限·沙箱设置互通，均来自用户实测反馈：TUI 执行 py 代码等待审批却看不到任何可批准的按键、GUI 设置页的权限模式/沙箱开关对 CLI/TUI 不生效。三批内容：审批条高度随内容走、`/permissions` 可写与审批门槛对齐、沙箱守卫接线。

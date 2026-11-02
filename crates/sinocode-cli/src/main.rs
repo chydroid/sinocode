@@ -701,6 +701,12 @@ async fn main_inner() -> anyhow::Result<()> {
         if let Err(e) = executor.registry().register_subagent_tools() {
             tracing::warn!("注册 TUI 子代理工具失败: {}", e);
         }
+        // 系统提示所需的 Skills 元数据（与 REPL 同源）。
+        let skills_metadata = plugin_runtime.read().await.skill_metadata_summary();
+        // MCP 装配必须发生在 TUI 分支 return 之前：此前这里直接 return，
+        // 项目级/用户级 MCP 都未连接（tui/commands.rs 的「启动时已连接」注释
+        // 与实际不符）。装配后再建 App，工具清单快照才包含 mcp__* 工具。
+        crate::repl::setup::load_tui_mcp(&executor, std::path::Path::new(&project_dir)).await;
         return tui::run_tui(
             provider,
             executor,
@@ -709,6 +715,7 @@ async fn main_inner() -> anyhow::Result<()> {
             cli.plan,
             max_iterations,
             Some(sandbox_guard),
+            skills_metadata,
         )
         .await;
     }

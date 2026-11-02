@@ -672,3 +672,207 @@ impl ReplSession {
         al.set_mcp_clients_shared(shared).await;
     }
 }
+
+/// TUI 专用 MCP 装配：项目级 + 用户级。
+///
+/// TUI 走独立循环，`main` 在 REPL 的 MCP 装配之前就 return 了，此前项目级/用户级
+/// MCP 都不会连接（`/mcp` 只读配置文件、统计数量）。这里直接对 TUI 的 executor
+/// 做与 REPL 同源的事：
+/// - 项目级：读 `.mcp.json` / `.sinocode/mcp.json`，启动客户端并注册工具；
+/// - 用户级：复用 `LazyUserMcpHub`（GUI 设置页写入的 mcp_servers.json，按需冷启动）。
+/// 插件级按需 MCP 依赖 AgentLoop 的 OnDemandMcpHub，TUI 暂不支持。
+pub(crate) async fn load_tui_mcp(executor: &Arc<ToolExecutor>, project_dir: &Path) {
+    load_project_mcp_into(executor, project_dir).await;
+    let _ = load_user_mcp_into(executor).await;
+}
+
+/// 项目级 MCP：启动客户端、共享给 executor，并把工具注册进 registry。
+///
+/// 必须用「活跃」注册（`register_mcp_tools`，而非 deferred）：TUI 的工具清单
+/// 在 `App::new` 时从 `registry().all()` 快照导出，deferred 工具不在其中。
+async fn load_project_mcp_into(executor: &Arc<ToolExecutor>, project_dir: &Path) {
+    let claude_path = project_dir.join(".mcp.json");
+    let sinocode_path = project_dir.join(".sinocode").join("mcp.json");
+    let config_path = if claude_path.exists() {
+        claude_path
+    } else if sinocode_path.exists() {
+        sinocode_path
+    } else {
+        return;
+    };
+    let content = match std::fs::read_to_string(&config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("读取 MCP 配置文件失败: {}", e);
+            return;
+        }
+    };
+    let config: serde_json::Value = match serde_json::from_str(&content) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("解析 MCP 配置文件失败: {}", e);
+            return;
+        }
+    };
+    let Some(servers) = config
+        .get("mcpServers")
+        .or_else(|| config.get("mcp_servers"))
+        .and_then(|v| v.as_object())
+    else {
+        return;
+    };
+
+    let mut clients = Vec::new();
+    for (name, server_config) in servers {
+        if server_config.get("auto_connect").and_then(|v| v.as_bool()) == Some(false) {
+            tracing::info!("MCP 服务器 '{}' 已停用（auto_connect=false），跳过", name);
+            continue;
+        }
+        match ReplSession::create_mcp_client(name, server_config).await {
+            Some(client) => clients.push(client),
+            None => tracing::warn!("MCP 服务器 '{}' 启动失败，已跳过", name),
+        }
+    }
+    if clients.is_empty() {
+        return;
+    }
+    let client_count = clients.len();
+
+    let shared: sinocode_tools::mcp::SharedMcpClients = Arc::new(tokio::sync::Mutex::new(
+        clients
+            .into_iter()
+            .map(|c| Arc::new(tokio::sync::Mutex::new(c)))
+            .collect(),
+    ));
+    executor.set_mcp_clients(shared.clone());
+
+    let client_arcs: Vec<sinocode_tools::mcp::SharedMcpClient> = {
+        let guard = shared.lock().await;
+        guard.iter().cloned().collect()
+    };
+    for client_arc in client_arcs {
+        let mut client = client_arc.lock().await;
+        let server_name = client.server_name().to_string();
+        if !client.is_healthy() {
+            continue;
+        }
+        let listed =
+            tokio::time::timeout(std::time::Duration::from_secs(30), client.list_tools()).await;
+        match listed {
+            Ok(Ok(tools)) => {
+                executor.registry().register_mcp_tools(tools, &server_name);
+            }
+            Ok(Err(e)) => tracing::warn!("MCP 服务器 '{}' 列工具失败: {}", server_name, e),
+            Err(_) => tracing::warn!("MCP 服务器 '{}' 列工具超时（30秒）", server_name),
+        }
+    }
+    tracing::info!("TUI 已连接 {} 个项目级 MCP 服务器", client_count);
+}
+
+/// 用户级 MCP：读 `%APPDATA%\sinocode\mcp_servers.json`，挂 `LazyUserMcpHub`。
+///
+/// 与 `ReplSession::load_user_mcp` 同源；独立成自由函数供 TUI 复用。
+async fn load_user_mcp_into(
+    executor: &Arc<ToolExecutor>,
+) -> Option<Arc<sinocode_tools::lazy_user_mcp::LazyUserMcpHub>> {
+    let path = match dirs::config_dir() {
+        Some(d) => d.join("sinocode").join("mcp_servers.json"),
+        None => return None,
+    };
+    let content = match std::fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(_) => return None, // 文件不存在：用户未配置
+    };
+    let v: serde_json::Value = match serde_json::from_str(&content) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("用户级 MCP 配置解析失败（{}）: {}", path.display(), e);
+            return None;
+        }
+    };
+    let servers = match v.get("servers").cloned() {
+        Some(s) => s,
+        None => return None,
+    };
+
+    let mut configs: Vec<sinocode_tools::McpServerConfig> = Vec::new();
+    if let Some(arr) = servers.as_array() {
+        for item in arr {
+            let raw_name = item
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .to_string();
+            if raw_name.is_empty() {
+                continue;
+            }
+            let auto_connect = item
+                .get("auto_connect")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            let command = item
+                .get("command")
+                .and_then(|c| c.as_str())
+                .unwrap_or("")
+                .to_string();
+            let args: Vec<String> = item
+                .get("args")
+                .and_then(|a| a.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|s| s.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let env: std::collections::HashMap<String, String> = item
+                .get("env")
+                .and_then(|e| e.as_object())
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            configs.push(sinocode_tools::McpServerConfig {
+                name: raw_name,
+                command,
+                args,
+                env,
+                auto_connect,
+            });
+        }
+    }
+    if configs.is_empty() {
+        return None;
+    }
+
+    let shared: sinocode_tools::mcp::SharedMcpClients = {
+        let handle = executor.mcp_clients_handle();
+        let existing = handle
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned();
+        match existing {
+            Some(c) => c,
+            None => {
+                let c: sinocode_tools::mcp::SharedMcpClients =
+                    Arc::new(tokio::sync::Mutex::new(Vec::new()));
+                executor.set_mcp_clients(c.clone());
+                c
+            }
+        }
+    };
+
+    let registry: std::sync::Arc<sinocode_tools::ToolRegistry> = executor.registry().clone();
+    let hub =
+        sinocode_tools::lazy_user_mcp::LazyUserMcpHub::new(std::time::Duration::from_secs(600));
+    hub.set_configs(configs.clone(), &registry, &shared).await;
+    executor.set_lazy_user_mcp_hub(hub.clone());
+
+    tracing::info!(
+        "TUI 已加载 {} 个用户级 MCP 服务器（LazyUserMcpHub，按需冷启动）",
+        configs.len()
+    );
+    Some(hub)
+}

@@ -484,6 +484,49 @@ impl ToolExecutor {
             return None;
         }
 
+        // 4.5 沙箱外绝对路径检查（v1.0.536 自 check_path_permission 迁入，
+        // 移到授权短路**之后**）：非全权模式下绝对路径必须在项目根内，但用户
+        // 显式批准可以触达——「本次允许/本会话允许」把工具名写进
+        // `runtime_overrides` 后再走本函数时已被上面的短路放行（`resolve_path`
+        // 的已授权分支同样允许根外文件，两处语义对齐）。此前该检查排在短路
+        // 之前，`grant_can_unblock` 永远为 false，各端审批界面亮不出拒绝文案
+        // 承诺的「本次允许」，仓库外绝对路径读取无条件失败（TUI 实测）。
+        // 路径遍历与受保护文件两道底线不受影响（仍在短路之前的
+        // `check_path_permission` 里）；allow 规则（[s] 始终允许）也解不开
+        // 本项——持久规则不应在用户看不见的时候静默打开沙箱边界。
+        let is_full_permission_mode = self
+            .context
+            .permission_mode
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_str()
+            == "full";
+        if !is_full_permission_mode {
+            let working_dir = PathBuf::from(&self.context.working_dir);
+            let normalized_working = strip_verbatim_prefix(&normalize_path(&working_dir));
+            for key in Self::PATH_ARG_KEYS {
+                if let Some(file_path) = args.get(*key).and_then(|v| v.as_str()) {
+                    let path = Path::new(file_path);
+                    if path.is_absolute() {
+                        let normalized_path = strip_verbatim_prefix(&normalize_path(path));
+                        // 与 resolve_path 同口径（Windows 忽略大小写），否则小写盘符/
+                        // 目录名差异会让真正可访问的路径被误判为沙箱外而反复弹审批框。
+                        if !super::format_helpers::path_lexically_within(
+                            &normalized_path,
+                            &normalized_working,
+                        ) {
+                            return Some(format!(
+                                "目标路径在项目根目录之外（沙箱外）: {}（项目根目录: {}）。\
+                                 请在权限对话框中选择「本次允许」或「加入白名单」后继续。",
+                                file_path,
+                                working_dir.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         // 1. Plan Mode 检查
         if *self
             .context
@@ -565,41 +608,13 @@ impl ToolExecutor {
     /// 模拟 `resolve_path` 的核心检查逻辑，但不实际解析路径。
     pub(super) fn check_path_permission(&self, file_path: &str) -> Option<String> {
         let path = Path::new(file_path);
-        let working_dir = PathBuf::from(&self.context.working_dir);
 
-        // 全权（full）模式下允许访问项目根目录以外的文件（如沙箱外的日志/资源文件），
-        // 但始终保留路径遍历与受保护敏感文件防护，绝不因全权而放开这两道安全底线。
-        let is_full_permission_mode = self
-            .context
-            .permission_mode
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_str()
-            == "full";
-
-        // 绝对路径检查：必须在工作目录内（全权模式下放宽此边界）
-        // 使用 strip_verbatim_prefix 去除 Windows UNC 前缀（\\?\），
-        // 解决 canonicalize 返回的 verbatim 路径与模型提供的普通绝对路径不匹配的问题
-        //
-        // v1.0.438：非全权时**不直接判失败** —— 本函数只是 `check_permission`
-        // 的预检查（决定是否弹审批框），真正执行时 `resolve_path` 返回的
-        // `PermissionDenied` 同样会触发权限对话框，文案见 resolve_path。
-        // 这里保持返回 Some 以便**提前**弹窗（避免白跑一次执行）。
-        if path.is_absolute() && !is_full_permission_mode {
-            let normalized_working = strip_verbatim_prefix(&normalize_path(&working_dir));
-            let normalized_path = strip_verbatim_prefix(&normalize_path(path));
-            // 与 resolve_path 同一口径（Windows 忽略大小写），否则小写盘符/
-            // 目录名差异会让真正可访问的路径被误判为沙箱外而反复弹审批框。
-            if !super::format_helpers::path_lexically_within(&normalized_path, &normalized_working)
-            {
-                return Some(format!(
-                    "目标路径在项目根目录之外（沙箱外）: {}（项目根目录: {}）。\
-                     请在权限对话框中选择「本次允许」或「加入白名单」后继续。",
-                    file_path,
-                    working_dir.display()
-                ));
-            }
-        }
+        // v1.0.536：**沙箱外检查已移出本函数**——迁到 `permission_rejection` 的
+        // 用户授权短路之后（见该函数 4.5 步）。原因：沙箱外拒绝排在授权短路之前
+        // 会让 `grant_can_unblock` 永远为 false，各端审批界面亮不出「本次允许」，
+        // 而本函数的拒绝文案却在承诺它——仓库外绝对路径读取无条件失败（TUI
+        // 实测）。移到短路之后，用户显式批准即可触达（与 `resolve_path` 的
+        // 已授权分支语义一致）；路径遍历与受保护文件两道底线仍在短路之前。
 
         // 路径遍历检查
         if path
