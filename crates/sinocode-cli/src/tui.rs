@@ -3886,7 +3886,10 @@ pub async fn run_tui(
     );
 
     // 创建应用状态（executor 在此被 move 走，工作目录先取一份副本）
+    // 规范化成绝对路径：默认 `--project` 可能是相对的 `.`，标题栏取 `file_name()`
+    // 前需要绝对路径，否则显示成一个点。规范化失败（目录不存在）回退原始值。
     let working_dir = std::path::PathBuf::from(&executor.context().working_dir);
+    let project_dir = working_dir.canonicalize().unwrap_or_else(|_| working_dir.clone());
     let mut app = App::new(
         provider,
         executor,
@@ -3896,7 +3899,7 @@ pub async fn run_tui(
     );
     app.system_prompt = Some(system_prompt);
     // 工作目录：标题栏显示其文件夹名，与系统提示/路径白名单同源
-    app.project_dir = working_dir;
+    app.project_dir = project_dir;
     // 权限设置互通：App 持有启动配置副本，`/permissions` 的修改经
     // `save_to_user_dir()` 落盘到 ~/.sinocode/config.toml，GUI 设置页读同一份
     app.config = config;

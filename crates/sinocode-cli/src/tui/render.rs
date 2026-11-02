@@ -222,13 +222,14 @@ fn render_title_bar(f: &mut Frame, area: Rect, app: &App) {
         AppStatus::Error => "错误",
     };
 
-    // 工作区文件夹名：取 `project_dir` 的末段，与终端标题同源；
-    // 相对路径（`.`）时回退到绝对路径末段，避免标题栏显示一个点。
+    // 工作区文件夹名：取 `project_dir` 的末段（run_tui 已规范化为绝对路径），
+    // 与系统提示/路径白名单同源。极少数取不到末段（如路径是盘符根）时回退到
+    // 完整路径展示，而非显示一个点。
     let project_label = app
         .project_dir
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| ".".to_string());
+        .unwrap_or_else(|| app.project_dir.to_string_lossy().into_owned());
 
     let title = Line::from(vec![
         Span::styled(
