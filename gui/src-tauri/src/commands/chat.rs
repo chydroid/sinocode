@@ -1141,11 +1141,33 @@ pub(crate) async fn send_message(
                 let mut done_rx = done_rx;
                 // 思考事件前端推送限流：agent.rs 已按 50ms 合并小块，此处再做第二层
                 // 降频（100ms 内最多推送一条 thinking），防止快速模型 thinking 洪泛
-                // 冲击 IPC 与前端渲染主线程（冻结根因）。被限流的 thinking 仍会持久化，
-                // 保证会话回放内容完整。
+                // 冲击 IPC 与前端渲染主线程（冻结根因）。
+                //
+                // v1.0.540 修复「实时思考不完整」：限流语义由「丢弃」改为「合并」。
+                // 此前窗口内到达的 Thinking 只落盘、不 emit，而 InferenceComplete 只携带
+                // content 不携带 reasoning，前端 reasoning 仅靠 Thinking 事件累加，导致
+                // 实时显示永久缺片（重开会话从完整事件流重建才恢复）。现在窗口内的思考
+                // 先并入 pending_thinking，到点一次性推送，内容零丢失且 IPC 频率不变。
                 let mut last_thinking_emit: Option<std::time::Instant> = None;
+                let mut pending_thinking = String::new();
                 const THINKING_EMIT_MIN_INTERVAL: std::time::Duration =
                     std::time::Duration::from_millis(100);
+                // 把待发思考合并为一条 Thinking 事件推送。借用 session_id / event_app_handle，
+                // 只读，不会与循环内的直接 emit 冲突。
+                let emit_pending_thinking =
+                    |pending: &mut String, last: &mut Option<std::time::Instant>| {
+                        if pending.is_empty() {
+                            return;
+                        }
+                        let merged_event = AgentStreamEvent::Thinking {
+                            content: std::mem::take(pending),
+                        };
+                        let data = build_agent_event_data(&session_id, &merged_event);
+                        if let Err(e) = event_app_handle.emit("agent-event", &data) {
+                            tracing::warn!("推送 Agent 事件到前端失败: {}", e);
+                        }
+                        *last = Some(std::time::Instant::now());
+                    };
                 // 命令输出事件限流：run_command 可能瞬间产出海量行（目录递归/大文件/长日志），
                 // 逐条 emit 会洪泛 IPC 与前端渲染主线程（冻结根因）。100ms 内最多推送一条，
                 // 其余仅持久化，保证 UI 始终可响应。
@@ -1197,10 +1219,11 @@ pub(crate) async fn send_message(
                                     // 丢失 InferenceComplete 完整正文）。
                                     let event_data = build_agent_event_data(&session_id, &event);
 
-                                    // 实时推送事件到前端（thinking/command_output/tool_call_started 事件限流：
-                                    // 100ms 内最多推送一条，其余仅持久化，避免高频事件洪泛
-                                    // 拖垮前端渲染主线程。tool_call_finished 永不限流，确保前端
-                                    // 始终能收到工具调用完成通知，避免工具卡片永久显示"运行中"）
+                                    // 实时推送事件到前端（command_output/tool_call_started 事件限流：
+                                    // 100ms 内最多推送一条，其余仅持久化；thinking 走下方合并路径，
+                                    // 窗口内思考累积后一次性推送，不再丢弃，见上方 emit_pending_thinking）。
+                                    // tool_call_finished 永不限流，确保前端始终能收到工具调用完成通知，
+                                    // 避免工具卡片永久显示"运行中"）
                                     let is_thinking = matches!(event, AgentStreamEvent::Thinking { .. });
                                     let is_command_output =
                                         matches!(event, AgentStreamEvent::CommandOutput { .. });
@@ -1209,32 +1232,50 @@ pub(crate) async fn send_message(
                                         AgentStreamEvent::ToolCallStarted { .. }
                                     );
                                     // tool_call_finished 永不限流（见上方注释），无需标记变量
-                                    let throttled = if is_thinking {
-                                        last_thinking_emit
-                                            .map(|t| t.elapsed() < THINKING_EMIT_MIN_INTERVAL)
-                                            .unwrap_or(false)
-                                    } else if is_command_output {
-                                        last_command_output_emit
-                                            .map(|t| t.elapsed() < COMMAND_OUTPUT_EMIT_MIN_INTERVAL)
-                                            .unwrap_or(false)
-                                    } else if is_tool_call_started {
-                                        last_tool_call_started_emit
-                                            .map(|t| t.elapsed() < TOOL_CALL_STARTED_EMIT_MIN_INTERVAL)
-                                            .unwrap_or(false)
-                                    } else {
-                                        // tool_call_finished 及其它事件永不限流
-                                        false
-                                    };
-                                    if !throttled {
-                                        if let Err(e) = event_app_handle.emit("agent-event", &event_data) {
-                                            tracing::warn!("推送 Agent 事件到前端失败: {}", e);
+                                    if is_thinking {
+                                        // 并入待发缓冲；到达推送间隔才真正发一条合并后的 Thinking
+                                        if let AgentStreamEvent::Thinking { content } = &event {
+                                            pending_thinking.push_str(content);
                                         }
-                                        if is_thinking {
-                                            last_thinking_emit = Some(std::time::Instant::now());
-                                        } else if is_command_output {
-                                            last_command_output_emit = Some(std::time::Instant::now());
+                                        let due = last_thinking_emit
+                                            .map(|t| t.elapsed() >= THINKING_EMIT_MIN_INTERVAL)
+                                            .unwrap_or(true);
+                                        if due && !pending_thinking.is_empty() {
+                                            emit_pending_thinking(
+                                                &mut pending_thinking,
+                                                &mut last_thinking_emit,
+                                            );
+                                        }
+                                    } else {
+                                        // 非 thinking 事件到达前先冲刷待发思考，保证思考先于
+                                        // 工具卡片/正文等后续事件送达，不被前端顺序错置。
+                                        if !pending_thinking.is_empty() {
+                                            emit_pending_thinking(
+                                                &mut pending_thinking,
+                                                &mut last_thinking_emit,
+                                            );
+                                        }
+                                        let throttled = if is_command_output {
+                                            last_command_output_emit
+                                                .map(|t| t.elapsed() < COMMAND_OUTPUT_EMIT_MIN_INTERVAL)
+                                                .unwrap_or(false)
                                         } else if is_tool_call_started {
-                                            last_tool_call_started_emit = Some(std::time::Instant::now());
+                                            last_tool_call_started_emit
+                                                .map(|t| t.elapsed() < TOOL_CALL_STARTED_EMIT_MIN_INTERVAL)
+                                                .unwrap_or(false)
+                                        } else {
+                                            // tool_call_finished 及其它事件永不限流
+                                            false
+                                        };
+                                        if !throttled {
+                                            if let Err(e) = event_app_handle.emit("agent-event", &event_data) {
+                                                tracing::warn!("推送 Agent 事件到前端失败: {}", e);
+                                            }
+                                            if is_command_output {
+                                                last_command_output_emit = Some(std::time::Instant::now());
+                                            } else if is_tool_call_started {
+                                                last_tool_call_started_emit = Some(std::time::Instant::now());
+                                            }
                                         }
                                     }
 
@@ -1250,12 +1291,28 @@ pub(crate) async fn send_message(
                                         *ec_iteration_count.write().await = *iteration_count;
                                     }
                                 }
-                                None => break, // channel 已关闭
+                                None => {
+                                    // 通道关闭前冲刷残留思考，避免最后一段丢片
+                                    if !pending_thinking.is_empty() {
+                                        emit_pending_thinking(
+                                            &mut pending_thinking,
+                                            &mut last_thinking_emit,
+                                        );
+                                    }
+                                    break; // channel 已关闭
+                                }
                             }
                         }
                         // agent_run 完成，进入排空模式：继续消费残余事件，但 2 秒后强制退出
                         _ = &mut done_rx => {
                             tracing::info!("Agent 已完成，事件消费进入排空模式（2秒超时）");
+                            // 冲刷尚未推送的思考，避免进入排空时残留丢片
+                            if !pending_thinking.is_empty() {
+                                emit_pending_thinking(
+                                    &mut pending_thinking,
+                                    &mut last_thinking_emit,
+                                );
+                            }
                             loop {
                                 match tokio::time::timeout(
                                     tokio::time::Duration::from_secs(2),
