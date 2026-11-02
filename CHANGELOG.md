@@ -6,6 +6,24 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.539] — 2026-11-02
+
+`/resume` 对齐 Claude 式交互：CLI（REPL）与 TUI 下无参不再只打印用法，而是打开历史会话列表，用 `↑/↓` 或数字选中后载入当前会话；直接回车即载入上一次最新会话。
+
+### 特性
+
+- **CLI（REPL）`/resume` 无参打开交互选择器**（`crates/sinocode-cli/src/slash/mod.rs`、`slash/session.rs`）：在 `spawn_blocking` 线程临时切 crossterm raw 模式读键——Windows 控制台的 `read_line` 拿不到方向键（被控制台行编辑吞掉），必须走事件循环。支持 `↑/↓`、`PgUp/PgDn`、`Home/End`、`k/j/u/d/g/G`、数字键跳选（1 起、支持多位）、回车载入、`Esc`/`Ctrl+C`/`q` 取消；光标默认第 0 条（按 `updated_at` 降序的最近会话），不做任何移动直接回车即载入上一次最新会话。列表最多展示 18 条，窗口跟随光标滚动，选中行反显；raw 模式用 RAII guard 恢复，异常路径不会把终端留在 raw。换会话逻辑抽为共享的 `resume_session_into`，与显式 ID 路径同一套语义（丢弃旧引擎与任务事件宿主 → 重建 → 回灌历史与压缩快照）。
+- **TUI `/resume` 无参打开居中模态选择器**（`crates/sinocode-cli/src/tui.rs`、`tui/render.rs`、`tui/commands.rs`）：键位拦截在编辑/普通模式之前，`↑/↓`、`PgUp/PgDn`、数字跳选、回车载入、`Esc`/`Ctrl+C` 取消；`▸` 光标行加底色高亮，模态覆盖在主布局之上。回车复用新抽出的 `spawn_load_session_into`，走既有 `SessionLoaded` 载入链路。
+- 两端的显式 ID 路径不变：`/resume last`、`/resume <ID|短前缀>` 仍直接载入。
+
+### 修复
+
+- **选择器在超小终端下的滚动计算下溢**（`tui/render.rs`）：可见行数此前 = 高度 − 5，终端高度 ≤5 时为 0，`max_rows - 1` 下溢 panic；现在至少保留 1 行。
+- **`/resume` 无参的交互性判断补上 stdin**（`terminal.rs`）：此前只查 stdout，stdin 被管道/重定向时会进入选择器并立刻 EOF；新增 `stdin_interactive()`，stdout 与 stdin 都为终端才打开选择器，否则退化为打印用法提示。
+- **编辑区顶部误报「This document contains many ambiguous unicode characters」**（`gui/src/components/Editor.tsx`）：Monaco 的 `unicodeHighlight.ambiguousCharacters` 默认开启，其「易混字符」字典（`_common` + `_default`，共 1618 个码点）把中文全角标点 `，` `（` `）` `：` `；` `！` `？` 等算作歧义字符；这类字符在中文文档里密集出现，命中数超过 Monaco 的 1000 条上限（`hasMore`）就会弹出横幅——本项目 `CHANGELOG.md` 实测命中 18851 处。编辑器与 Diff 预览均显式传入 `unicodeHighlight: { ambiguousCharacters: false }`，只关这一类高亮；不可见字符（零宽空格等）仍保留高亮。
+
+验证：`cargo test -p sinocode-cli` 330 全过；`cargo fmt --all -- --check` 干净；`cargo clippy -p sinocode-cli --bin sinocode` 本次改动文件无告警。
+
 ## [1.0.538] — 2026-11-02
 
 对 v1.0.535–537 三轮改动的发布后自审（含 535 的模型链与 TUI 围框特性提交）发现 6 个问题，本版全部修复。三项是 535/537 新引入的回归（REPL `/sandbox` 必 panic、三端权限设置落盘泄漏项目密钥、`--project .` 下标题栏工作区名显示成一个点），三项是沙箱门在严格模式/别名调用/「本次允许」路径上的既有缺陷。
