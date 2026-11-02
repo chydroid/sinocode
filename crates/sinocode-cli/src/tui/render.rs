@@ -1147,8 +1147,7 @@ fn render_shortcut_bar(f: &mut Frame, area: Rect, app: &App) {
         None => shortcut_bar_text(app),
     };
 
-    let paragraph =
-        Paragraph::new(shortcuts).style(Style::default().fg(Color::DarkGray));
+    let paragraph = Paragraph::new(shortcuts).style(Style::default().fg(Color::DarkGray));
     f.render_widget(paragraph, area);
 }
 

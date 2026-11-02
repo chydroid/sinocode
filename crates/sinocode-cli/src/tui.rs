@@ -3889,7 +3889,9 @@ pub async fn run_tui(
     // 规范化成绝对路径：默认 `--project` 可能是相对的 `.`，标题栏取 `file_name()`
     // 前需要绝对路径，否则显示成一个点。规范化失败（目录不存在）回退原始值。
     let working_dir = std::path::PathBuf::from(&executor.context().working_dir);
-    let project_dir = working_dir.canonicalize().unwrap_or_else(|_| working_dir.clone());
+    let project_dir = working_dir
+        .canonicalize()
+        .unwrap_or_else(|_| working_dir.clone());
     let mut app = App::new(
         provider,
         executor,
