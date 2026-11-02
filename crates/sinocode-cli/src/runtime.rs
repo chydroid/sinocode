@@ -229,16 +229,24 @@ pub(crate) fn persist_permission_mode_to_user_config(mode: &str) -> anyhow::Resu
 
 /// 把一次配置编辑落盘到用户级 `~/.sinocode/config.toml`
 ///
-/// 「磁盘现状 + 编辑」口径（与 [`persist_permission_mode_to_user_config`] 同源）：
-/// 只改编辑闭包触及的字段，其余字段保持磁盘现状——另一端运行期间写下的设置
-/// 不会被会话启动快照悄悄回退。REPL/TUI 的权限设置命令共用本助手。
+/// 「目标作用域的磁盘现状 + 编辑」口径（与 [`persist_permission_mode_to_user_config`]
+/// 同源）：只改编辑闭包触及的字段，其余字段保持磁盘现状——另一端运行期间写下的
+/// 设置不会被会话启动快照悄悄回退。REPL/TUI 的权限设置命令共用本助手。
+///
+/// 基线**只取用户级文件**（`load_scope_file`），不用 `SinoCodeConfig::load()`：
+/// 后者是「用户级 + 已信任项目级」的深合并结果，整体回写会把项目级的明文
+/// API Key、feishu secret 等敏感字段物化进 `~/.sinocode/config.toml`——跨作用域
+/// 泄漏，且此后对所有项目生效（见 `SinoCodeConfig::load_scope_file` 的同款警告）。
+/// 项目级设置留在项目文件里，读取时照常按信任门覆盖，两边语义都不受影响。
 pub(crate) fn persist_config_edit_to_user_config(
     edit: impl FnOnce(&mut SinoCodeConfig),
 ) -> anyhow::Result<()> {
-    let mut config = sinocode_core::config::SinoCodeConfig::load();
+    let path = SinoCodeConfig::user_config_path_pub()
+        .ok_or_else(|| anyhow::anyhow!("无法确定用户主目录，config.toml 未写入"))?;
+    let mut config = SinoCodeConfig::load_scope_file(&path);
     edit(&mut config);
     config
-        .save_to_user_dir()
+        .save_to_file(&path)
         .map_err(|e| anyhow::anyhow!("写入 config.toml 失败: {e}"))
 }
 
