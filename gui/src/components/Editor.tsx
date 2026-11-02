@@ -306,6 +306,15 @@ function shouldTriggerCompletion(
   return true;
 }
 
+// Monaco 的 unicodeHighlight.ambiguousCharacters 默认开启：它的「易混字符」字典把中文
+// 全角标点（，。！？：（）“”）、全角数字、各种连字符/空格变体都算作歧义字符，一篇中文
+// 文档能命中上千处，编辑器顶部就会弹出「This document contains many ambiguous unicode
+// characters / Disable Ambiguous Highlight」。我们打开的是源码和中文文档，全角标点是正常
+// 内容，故关闭这一类高亮；不可见字符（零宽空格等）仍保留高亮，便于发现 AI 输出里的隐形字符。
+const UNICODE_HIGHLIGHT_OPTIONS: editor.IUnicodeHighlightOptions = {
+  ambiguousCharacters: false,
+};
+
 // 需要触发 diff 预览的编辑工具集合
 const EDIT_TOOLS = new Set([
   "write_file",
@@ -1991,6 +2000,7 @@ export default function EditorPanel() {
                 lineNumbers: "on",
                 renderLineHighlight: "line",
                 bracketPairColorization: { enabled: true },
+                unicodeHighlight: UNICODE_HIGHLIGHT_OPTIONS,
               }}
             />
           ) : (
@@ -2013,6 +2023,7 @@ export default function EditorPanel() {
                 lineNumbers: "on",
                 renderLineHighlight: "line",
                 bracketPairColorization: { enabled: true },
+                unicodeHighlight: UNICODE_HIGHLIGHT_OPTIONS,
                 // 内联补全建议设置
                 suggest: {
                   showInlineDetails: true,
