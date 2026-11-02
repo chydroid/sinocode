@@ -2005,6 +2005,9 @@ impl AgentLoop {
                                             self.executor.approve_once(&name, cmd.as_deref()),
                                         );
                                     }
+                                    // 沙箱门不认执行器的临时放行：本轮被沙箱 Ask 拦下的
+                                    // 操作要单独回记，否则批准完还是重复弹窗。
+                                    self.grant_sandbox_once_for_pending().await;
                                     self.pending_permission_denied.clear();
                                     self.handle_event(AgentEvent::UserApproved).await?;
                                 }
@@ -2042,6 +2045,8 @@ impl AgentLoop {
                                         let cmd = extract_pending_command(tc);
                                         self.executor.approve_command_for_session(cmd.as_deref());
                                     }
+                                    // 「允许该路径」也是对本轮沙箱 Ask 的批准，同样回记
+                                    self.grant_sandbox_once_for_pending().await;
                                     self.pending_permission_denied.clear();
                                     self.handle_event(AgentEvent::UserApproved).await?;
                                 }
@@ -2074,6 +2079,7 @@ impl AgentLoop {
                                     if let Err(e) = self.save_trusted_tools().await {
                                         warn!("保存信任工具失败: {}", e);
                                     }
+                                    self.grant_sandbox_once_for_pending().await;
                                     self.pending_permission_denied.clear();
                                     self.handle_event(AgentEvent::UserApproved).await?;
                                 }

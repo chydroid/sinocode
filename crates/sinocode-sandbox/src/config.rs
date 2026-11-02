@@ -44,6 +44,32 @@ pub struct SandboxConfig {
     pub os_sandbox: OsSandboxConfig,
 }
 
+impl SandboxConfig {
+    /// 把 `allowed_paths` 里的相对形态解析成绝对路径（`"."` / 空路径 → 当前工作目录）
+    ///
+    /// `PermissionManager::check_file_path` 拿白名单与工具目标做**路径前缀**比较，
+    /// 而它内部的 `normalize_path` 只去 `.` 组件、不补工作目录。相对白名单留在
+    /// 原地有两种坏结果：
+    /// - `"."` 规范化成空串，命中「空 = 放开一切」的短路 → 严格模式的路径限制
+    ///   整体失效（项目外的绝对路径也一并放行）；
+    /// - 别的相对形态与模型给的绝对路径永不匹配，或绝对白名单与模型给的相对
+    ///   路径永不匹配 → 项目内的正常读写被误判为越界硬拒。
+    ///
+    /// 装配守卫时统一成绝对口径（`SandboxGuard::new` / `PermissionManager::new`
+    /// 都会调用），调用方不必各自处理。已是绝对路径的条目原样保留，故幂等。
+    pub fn absolutize_allowed_paths(&mut self) {
+        if self.allowed_paths.iter().all(|p| p.is_absolute()) {
+            return;
+        }
+        let base = std::env::current_dir().unwrap_or_default();
+        for path in &mut self.allowed_paths {
+            if !path.is_absolute() {
+                *path = base.join(&*path);
+            }
+        }
+    }
+}
+
 impl Default for SandboxConfig {
     fn default() -> Self {
         Self {

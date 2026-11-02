@@ -214,6 +214,9 @@ impl AgentLoop {
         self.turn_result_fingerprints.clear();
         self.turn_executed_calls.clear();
         self.write_success_records.clear();
+        // 沙箱 Ask 的「待回记一次性授权」按轮生命周期：批准的已经交给守卫，
+        // 剩下的（用户拒绝/审批通道关闭）不该留到下一轮再自动生效。
+        self.pending_sandbox_requests.clear();
 
         for layer in &layers {
             // 连续失败上限守护：内层 break 后此处再次判断并退出外层循环
@@ -675,6 +678,14 @@ impl AgentLoop {
                         // Finished；用户拒绝或全权模式的兜底 drain 负责补发失败事件。
                         SandboxDenial::Ask(reason) => {
                             warn!("沙箱守卫要求审批工具 '{}': {}", tool_name, reason);
+                            // 记下这次被沙箱拦下的操作请求：用户批准审批条后由 run_loop
+                            // 向守卫回记一次性授权，否则「本次允许」解不开沙箱门、
+                            // 下一轮原样再弹一遍。
+                            if let Some(req) =
+                                Self::sandbox_request_for_tool(&self.executor, &tool_name, &args)
+                            {
+                                self.pending_sandbox_requests.push((call_id.clone(), req));
+                            }
                             self.pending_permission_denied.push(((*tc).clone(), reason));
                         }
                         // 硬性拒绝（危险命令/路径越界等）→ 直接反馈，绝不弹窗

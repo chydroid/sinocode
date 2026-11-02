@@ -3447,6 +3447,14 @@ pub struct AgentLoop {
     /// （拒绝/加入白名单/允许），用户选择后继续执行。
     pending_permission_denied: Vec<(ToolCall, String)>,
 
+    /// 本轮被沙箱判为「可询问」（Ask）的工具调用对应的沙箱操作请求
+    ///
+    /// 用户批准审批条后（`run_loop` 的 Approved / ApprovedWithPath / ApprovedAll
+    /// 分支）据此向守卫回记**一次性**授权：执行器的 `approve_once` 只解执行器的门，
+    /// 解不开沙箱门，不回记的话批准完下一轮照样再弹（v1.0.538 修的循环）。
+    /// 用户拒绝或本轮未进入审批时清空，不留到以后自动生效。
+    pending_sandbox_requests: Vec<(String, sinocode_sandbox::permission::OperationRequest)>,
+
     /// doom_loop 权限询问标记
     ///
     /// 当检测到连续相同工具调用达到阈值时（对标 MiMo-Code DOOM_LOOP_THRESHOLD），

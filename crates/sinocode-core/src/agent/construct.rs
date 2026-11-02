@@ -225,6 +225,7 @@ impl AgentLoop {
             pending_tool_calls: Vec::new(),
             pending_rejected_ids: HashSet::new(),
             pending_permission_denied: Vec::new(),
+            pending_sandbox_requests: Vec::new(),
             pending_doom_loop: false,
             approval_grants: Vec::new(),
             approval_tx: Some(approval_tx),

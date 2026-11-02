@@ -29,6 +29,11 @@ impl SandboxGuard {
             .join("sandbox")
             .join("logs");
 
+        // 白名单绝对化后再交给权限管理器与 config()：两处必须是同一口径，
+        // 否则 GUI/CLI 读 config() 展示的放行范围与实际判定不一致
+        let mut config = config;
+        config.absolutize_allowed_paths();
+
         let audit_logger = AuditLogger::new(log_dir);
         let permission_manager = PermissionManager::new(config.clone());
 
@@ -41,6 +46,8 @@ impl SandboxGuard {
 
     /// 使用自定义日志目录创建
     pub fn with_log_dir(config: SandboxConfig, log_dir: std::path::PathBuf) -> Self {
+        let mut config = config;
+        config.absolutize_allowed_paths();
         let audit_logger = AuditLogger::new(log_dir);
         let permission_manager = PermissionManager::new(config.clone());
 
@@ -82,6 +89,26 @@ impl SandboxGuard {
                     .permission_manager
                     .is_destructive_command(&request.target);
             if is_askable_command {
+                // 用户在上一轮审批条里已经「本次允许」过同一操作：这次放行并消费授权。
+                // 没有这一步，执行器的 approve_once 守卫解不开沙箱门，批准完下一轮
+                // 还会再弹一遍（v1.0.538 修的死循环）。只覆盖可询问类拒绝，
+                // 破坏性命令/受保护文件等硬拒走不到这里，依然拦得住。
+                if self
+                    .permission_manager
+                    .take_once_grant(&request.operation, &request.target)
+                {
+                    let entry = AuditLogger::create_entry_with_tier(
+                        request.operation.clone(),
+                        request.target.clone(),
+                        request.risk_level.clone(),
+                        ApprovalResult::Approved,
+                        Some("用户已批准本次操作（会话内一次性授权）".to_string()),
+                        Some(ActionTier::RequiresPermission),
+                        None,
+                    );
+                    self.audit_logger.log(entry).await;
+                    return Ok(());
+                }
                 let reason = match &check_result {
                     ApprovalResult::Denied { reason } => reason.clone(),
                     _ => "命令权限不足，需要用户确认".to_string(),
@@ -224,6 +251,16 @@ impl SandboxGuard {
         &mut self.permission_manager
     }
 
+    /// 记一条会话内「本次允许」的一次性授权
+    ///
+    /// 供宿主在用户批准沙箱审批条后调用：下一轮同一操作（同类型 + 同目标）
+    /// 由 `guard_operation` 命中并消费，不再重复弹窗。不落盘、不跨会话，
+    /// 也不会放开硬拒类拒绝（破坏性命令、受保护文件、网络禁用）。
+    pub fn grant_operation_once(&mut self, operation: &OperationType, target: &str) {
+        self.permission_manager
+            .grant_operation_once(operation, target);
+    }
+
     /// 获取配置
     pub fn config(&self) -> &SandboxConfig {
         &self.config
@@ -325,6 +362,65 @@ mod tests {
         assert!(
             matches!(result, Err(SandboxError::ApprovalRequired(_))),
             "严格模式未知命令应返回 ApprovalRequired，实际: {:?}",
+            result
+        );
+    }
+
+    /// v1.0.538：「本次允许」必须真解得开沙箱门。执行器的 `approve_once` 只解执行器
+    /// 那道门，沙箱不认它——批准完下一轮原样再弹。宿主在用户批准后调
+    /// [`SandboxGuard::grant_operation_once`]，命中一次即消费。
+    #[tokio::test]
+    async fn once_grant_unblocks_ask_and_is_consumed() {
+        use crate::error::SandboxError;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config();
+        config.strict_mode = true;
+        config.allowed_commands = vec!["echo".to_string()];
+        let mut guard = SandboxGuard::with_log_dir(config, dir.path().to_path_buf());
+
+        let ask = || {
+            OperationRequest::new(
+                OperationType::CommandExecute,
+                "ls -la".to_string(),
+                RiskLevel::High,
+            )
+        };
+        assert!(matches!(
+            guard.guard_operation(ask()).await,
+            Err(SandboxError::ApprovalRequired(_))
+        ));
+
+        guard.grant_operation_once(&OperationType::CommandExecute, "ls -la");
+        guard.guard_operation(ask()).await.unwrap();
+
+        // 一次性授权已被消费：下一轮重新要求审批，不留到以后自动生效
+        assert!(matches!(
+            guard.guard_operation(ask()).await,
+            Err(SandboxError::ApprovalRequired(_))
+        ));
+    }
+
+    /// 一次性授权只覆盖「可询问」类拒绝，硬拒照样拦得住
+    #[tokio::test]
+    async fn once_grant_does_not_unblock_hard_denials() {
+        use crate::error::SandboxError;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config();
+        config.strict_mode = true;
+        let mut guard = SandboxGuard::with_log_dir(config, dir.path().to_path_buf());
+
+        // 破坏性命令是硬拒，即便记了同键的一次性授权也不该放行
+        guard.grant_operation_once(&OperationType::CommandExecute, "sudo rm -rf /");
+        let result = guard
+            .guard_operation(OperationRequest::new(
+                OperationType::CommandExecute,
+                "sudo rm -rf /".to_string(),
+                RiskLevel::Dangerous,
+            ))
+            .await;
+        assert!(
+            matches!(result, Err(SandboxError::PermissionDenied(_))),
+            "破坏性命令必须仍是硬拒，实际: {:?}",
             result
         );
     }

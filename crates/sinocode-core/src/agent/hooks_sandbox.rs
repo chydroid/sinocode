@@ -408,6 +408,34 @@ impl AgentLoop {
         injected
     }
 
+    /// 把本轮被沙箱 Ask 拦下、且用户刚刚批准过的操作回记成**一次性**授权
+    ///
+    /// 为什么需要：执行器的 `approve_once` 守卫只解执行器那道门，沙箱门不认它，
+    /// 于是「本次允许」点完下一轮照样再弹（v1.0.538 修的循环）。这里按
+    /// `pending_sandbox_requests` 里记过的 call_id 精确回记，命中即由
+    /// `guard_operation` 消费；未被批准（拒绝/通道关闭）的条目随 `take` 一起丢弃，
+    /// 不会留到以后自动生效。
+    pub(super) async fn grant_sandbox_once_for_pending(&mut self) {
+        let pending = std::mem::take(&mut self.pending_sandbox_requests);
+        if pending.is_empty() {
+            return;
+        }
+        let approved: std::collections::HashSet<String> = self
+            .pending_tool_calls
+            .iter()
+            .map(|tc| tc.id.clone())
+            .collect();
+        let Some(guard) = self.sandbox_guard.clone() else {
+            return;
+        };
+        let mut g = guard.write().await;
+        for (call_id, req) in pending {
+            if approved.contains(&call_id) {
+                g.grant_operation_once(&req.operation, &req.target);
+            }
+        }
+    }
+
     /// 沙箱守卫检查（pre_tool gate）
     ///
     /// 在工具执行前调用 `SandboxGuard::guard_operation`，统一执行：
@@ -458,9 +486,8 @@ impl AgentLoop {
         args: &serde_json::Value,
     ) -> SandboxVerdict {
         // 从工具名 + args 推导 OperationRequest；None = 工具不涉及沙箱检查
-        let request = match Self::build_operation_request(tool_name, args) {
-            Some(r) => r,
-            None => return SandboxVerdict::Allow,
+        let Some(request) = Self::sandbox_request_for_tool(executor, tool_name, args) else {
+            return SandboxVerdict::Allow;
         };
         // 豁免判定材料先取（guard_operation 会消费 request）
         let is_file_op = matches!(
@@ -468,7 +495,6 @@ impl AgentLoop {
             OperationType::FileRead | OperationType::FileWrite | OperationType::FileDelete
         );
         let allowlisted = is_file_op && executor.context().is_path_allowlisted(&request.target);
-
         let mut guard = guard.write().await;
         match guard.guard_operation(request).await {
             Ok(()) => SandboxVerdict::Allow,
@@ -479,6 +505,56 @@ impl AgentLoop {
             // 其余（含 PermissionDenied 硬拒）→ 硬性拒绝
             Err(other) => SandboxVerdict::Hard(format!("{other}")),
         }
+    }
+
+    /// 推导一次工具调用的沙箱操作请求（三端共用口径）
+    ///
+    /// `check_sandbox_for_tool` 与「用户批准沙箱审批条后回记一次性授权」都必须
+    /// 用同一份推导结果，否则记下的目标与实际判定的目标对不上：这里做名字映射
+    /// （`build_operation_request`）与文件目标的按工作目录绝对化。
+    pub fn sandbox_request_for_tool(
+        executor: &sinocode_tools::executor::ToolExecutor,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Option<OperationRequest> {
+        let mut request = Self::build_operation_request(tool_name, args)?;
+        // 文件类目标按工作目录绝对化后再进沙箱：守卫的 `allowed_paths` 是绝对项目根
+        // （见 `SandboxConfig::absolutize_allowed_paths`），而模型传的多是相对路径
+        // （`src/main.rs`）——两边不同口径比较时，严格模式会把项目内的正常读写判成
+        // 越界硬拒。执行器随后也是按工作目录解析这些相对路径的，这里与它对齐。
+        if matches!(
+            request.operation,
+            OperationType::FileRead | OperationType::FileWrite | OperationType::FileDelete
+        ) {
+            request.target =
+                Self::absolute_file_target(&executor.context().working_dir, &request.target);
+        }
+        Some(request)
+    }
+
+    /// 相对文件目标展开成绝对路径（基准 = 执行器工作目录，工作目录自身相对时再落到进程 cwd）
+    ///
+    /// 只做词法拼接，不 canonicalize：Windows 上 canonicalize 会给出 `\\?\` 前缀的
+    /// verbatim 形态，与白名单里的普通绝对路径永不相等。`Path::starts_with` 按组件
+    /// 比较，中间的 `.` 组件由调用方的 `normalize_path` 一并去掉。
+    ///
+    /// 空目标（缺路径参数的畸形调用）按工作目录本身处理，行为与展开前一致——
+    /// 缺参由执行器的 schema 校验去报，沙箱不该抢一条「路径越界」的假原因。
+    fn absolute_file_target(working_dir: &str, target: &str) -> String {
+        let base = std::path::Path::new(working_dir);
+        let base = if base.is_absolute() {
+            base.to_path_buf()
+        } else {
+            std::env::current_dir().unwrap_or_default().join(base)
+        };
+        let target_path = std::path::Path::new(target);
+        if target.is_empty() {
+            return base.to_string_lossy().into_owned();
+        }
+        if target_path.is_absolute() {
+            return target.to_string();
+        }
+        base.join(target_path).to_string_lossy().into_owned()
     }
 
     /// 把用户选择"始终允许"的命令写入沙箱持久化审批规则（`~/.sinocode/approval_rules.json`），

@@ -330,6 +330,38 @@ fn normalize_path(path: &Path) -> PathBuf {
     components.iter().collect()
 }
 
+/// 相对路径按进程工作目录绝对化（绝对入参原样返回）
+///
+/// 只做词法拼接，不 `canonicalize`：Windows 上 canonicalize 给出 `\\?\` 的 verbatim
+/// 形态，与白名单里的普通绝对路径永不相等。`allowed_paths` 在装配守卫时走的是
+/// 同一个基准（`SandboxConfig::absolutize_allowed_paths`），两侧同坐标系才比得对。
+fn absolute_against_cwd(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::env::current_dir()
+        .unwrap_or_default()
+        .join(path)
+        .to_path_buf()
+}
+
+/// 「本次允许」一次性授权的匹配键
+///
+/// 文件类目标与 `check_file_path` 用同一套归一（绝对化 + 去 `.` 组件），否则
+/// 授予时记 `src/main.rs`、判定比 `cwd/src/main.rs`，两边永不相等，等于没记。
+/// 命令/网络类目标本就是字符串，原样参与匹配。
+fn once_grant_key(operation: &OperationType, target: &str) -> String {
+    let normalized = match operation {
+        OperationType::FileRead | OperationType::FileWrite | OperationType::FileDelete => {
+            normalize_path(&absolute_against_cwd(Path::new(target)))
+                .display()
+                .to_string()
+        }
+        _ => target.to_string(),
+    };
+    format!("{:?}::{}", operation, normalized)
+}
+
 /// 检查路径是否匹配受保护文件规则（R8-BUG-005 修复）
 ///
 /// 匹配策略（按精确度从高到低）：
@@ -419,6 +451,11 @@ pub struct PermissionManager {
     permissions: Vec<Permission>,
     /// 持久化审批规则（跨会话生效）
     persistent_rules: Vec<PersistentApprovalRule>,
+    /// 会话内「本次允许」的一次性授权（`once_grant_key` 形态）
+    ///
+    /// 执行器侧的 `approve_once` 只解执行器的门，解不开沙箱门：批准完下一轮
+    /// 仍会弹同样的审批（v1.0.538 修的循环）。沙箱层自己记一笔，命中即消费。
+    once_grants: Vec<String>,
     /// 权限审批通知器（OnceLock 注入）
     ///
     /// None 表示未注入通知器，RequiresPermission 操作将直接被拒绝。
@@ -427,11 +464,36 @@ pub struct PermissionManager {
 
 impl PermissionManager {
     pub fn new(config: SandboxConfig) -> Self {
+        // 白名单一律绝对化后再参与比较，否则严格模式的路径限制会随
+        // `allowed_paths = ["."]` 退化成「放开一切」（见方法文档）
+        let mut config = config;
+        config.absolutize_allowed_paths();
         Self {
             config,
             permissions: Vec::new(),
             persistent_rules: Vec::new(),
+            once_grants: Vec::new(),
             notifier: None,
+        }
+    }
+
+    /// 「本次允许」记一笔一次性授权（按操作类型 + 目标匹配，命中即消费）
+    ///
+    /// 不去重：同批里有两条完全相同的调用（同工具同目标）时，用户批准的是这两条，
+    /// 就该各拿一份授权；去重会让第二条再弹一次窗——正是要修的问题本身。
+    pub fn grant_operation_once(&mut self, operation: &OperationType, target: &str) {
+        self.once_grants.push(once_grant_key(operation, target));
+    }
+
+    /// 消费一条匹配的一次性授权；有则返回 true（该操作已由用户显式批准过一次）
+    pub fn take_once_grant(&mut self, operation: &OperationType, target: &str) -> bool {
+        let key = once_grant_key(operation, target);
+        match self.once_grants.iter().position(|k| k == &key) {
+            Some(idx) => {
+                self.once_grants.remove(idx);
+                true
+            }
+            None => false,
         }
     }
 
@@ -831,12 +893,18 @@ impl PermissionManager {
 
         // 2. 检查路径是否在允许的目录范围内
         // 先对路径进行规范化（去除 `.`），否则 `allowed_paths` 中的 `"."` 无法匹配子路径。
-        let normalized_path = normalize_path(path_buf);
+        //
+        // 相对入参先落到与白名单**同一坐标系**（进程 cwd）：`allowed_paths` 在装配时
+        // 已被 `SandboxConfig::absolutize_allowed_paths` 绝对化，不同口径直接比较会让
+        // 项目内的相对路径（模型最常给的 `src/main.rs`）永不相等——严格模式下那是
+        // 硬拒，连审批都弹不出来。
+        let normalized_path = normalize_path(&absolute_against_cwd(path_buf));
         let in_allowed = self.config.allowed_paths.iter().any(|allowed| {
             let normalized_allowed = normalize_path(allowed);
-            // 空路径表示允许范围是项目根目录本身（即原路径为 "."）
-            normalized_allowed.as_os_str().is_empty()
-                || normalized_path.starts_with(&normalized_allowed)
+            // 空条目不视为「放开一切」：绝对化失败（拿不到 cwd）时才会出现，
+            // 此时宁可判为不匹配，也不能让严格模式的路径限制静默失效。
+            !normalized_allowed.as_os_str().is_empty()
+                && normalized_path.starts_with(&normalized_allowed)
         });
 
         if !in_allowed && !self.config.allowed_paths.is_empty() {
@@ -1472,6 +1540,55 @@ mod tests {
         // 正常路径应该被允许
         assert!(pm.check_file_path("src/main.rs", false).is_allowed());
         assert!(pm.check_file_path("./README.md", true).is_allowed());
+    }
+
+    /// v1.0.538：`allowed_paths = ["."]` 规范化后是**空路径**，曾命中「空 = 放开一切」
+    /// 的短路，严格模式的路径限制整体失效（项目外绝对路径也放行）。现在装配时
+    /// 绝对化、判定时把相对入参落到同一坐标系，两侧都按真实前缀比较。
+    #[test]
+    fn dot_allowlist_means_project_root_not_wildcard() {
+        let cwd = std::env::current_dir().unwrap();
+        let mut config = strict_config();
+        config.allowed_paths = vec![PathBuf::from(".")];
+        let pm = PermissionManager::new(config);
+
+        // 项目内相对路径：放行
+        assert!(pm.check_file_path("src/main.rs", false).is_allowed());
+        // 项目外绝对路径：严格模式拒绝（不再是通配放行）
+        // 用 cwd 的父目录拼探针名，得到「绝对且不含 .. 组件」的越界路径
+        // （含 `..` 会被遍历检查先拦下，测不到白名单这一层）
+        let outside = cwd
+            .parent()
+            .unwrap_or(cwd.as_path())
+            .join("outside-probe.txt");
+        assert!(
+            !pm.check_file_path(&outside.to_string_lossy(), false)
+                .is_allowed(),
+            "项目外的绝对路径不该被 \".\" 白名单放行"
+        );
+    }
+
+    /// 一次性授权的键必须与判定口径一致：授予时给相对路径、判定时给绝对路径
+    /// （核心层按工作目录绝对化后才进守卫），两边得落到同一条记录上。
+    #[test]
+    fn once_grant_key_matches_relative_and_absolute_forms() {
+        let cwd = std::env::current_dir().unwrap();
+        let mut pm = PermissionManager::new(test_config());
+        pm.grant_operation_once(&OperationType::FileWrite, "src/main.rs");
+        assert!(
+            pm.take_once_grant(
+                &OperationType::FileWrite,
+                &cwd.join("src/main.rs").to_string_lossy()
+            ),
+            "相对授予应能被绝对判定命中"
+        );
+        // 命中即消费
+        assert!(!pm.take_once_grant(&OperationType::FileWrite, "src/main.rs"));
+
+        // 操作类型也要参与匹配：读授权解不开写
+        pm.grant_operation_once(&OperationType::FileRead, "docs/a.md");
+        assert!(!pm.take_once_grant(&OperationType::FileWrite, "docs/a.md"));
+        assert!(pm.take_once_grant(&OperationType::FileRead, "docs/a.md"));
     }
 
     #[test]
