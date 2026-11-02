@@ -51,6 +51,49 @@ pub(crate) fn build_session_data(
     }
 }
 
+/// 把历史会话 `session_id` 载入当前 REPL 会话（与 TUI `cmd_resume` / 选择器回车
+/// 同一套语义：丢弃当前引擎 → 重建 → 回灌历史与压缩快照 → 任务事件宿主重建）
+///
+/// 调用方负责取到 `SessionData`（`/resume` 显式 ID、选择器回车、`/sessions` 列表
+/// 等），本函数只做「换会话」这一步，避免两处各写一份重复的重建逻辑。
+pub(crate) async fn resume_session_into(
+    session: &mut ReplSession,
+    session_id: String,
+    data: sinocode_core::session_store::SessionData,
+) {
+    session.messages = data.messages.clone();
+    session.session_id = Some(session_id.clone());
+    sinocode_core::process_title::set_client_session_title(&session_id);
+    // 先丢弃当前引擎，避免 rebuild 把**旧会话**的压缩快照搬运到目标会话；
+    // 随后恢复目标会话自己的快照。
+    session.agent_loop = None;
+    // 任务事件宿主绑定旧 session_id，必须重建，否则恢复后的事件继续写入旧会话文件。
+    session.task_event_host = None;
+    session.planned_steps.clear();
+    // 重建引擎并回灌历史（复用 rebuild 的子代理重注入/审批通道重连）
+    session.rebuild_agent_loop();
+    if let Some(ref mut al) = session.agent_loop {
+        al.set_messages(session.messages.clone());
+        if let Some(ref snapshot) = data.context_snapshot {
+            al.restore_from_context_snapshot(snapshot);
+        }
+    }
+    *session.context_snapshot.write().await = data.context_snapshot.clone();
+    match &data.title {
+        Some(t) => println!(
+            "📂 已恢复会话: {} (ID: {}, {} 条消息)",
+            t,
+            session_id,
+            session.messages.len()
+        ),
+        None => println!(
+            "📂 已恢复会话 (ID: {}, {} 条消息)",
+            session_id,
+            session.messages.len()
+        ),
+    }
+}
+
 /// 保存当前会话到 JSON 文件
 pub(crate) async fn handle_save_session(session: &mut ReplSession) {
     match SessionStore::default_path() {

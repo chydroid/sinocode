@@ -181,7 +181,7 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 println!("  /reject           拒绝当前计划");
                 println!("  /showplan         显示当前计划步骤");
                 println!("  /compact          手动压缩上下文（LLM 摘要）");
-                println!("  /resume [last|id] 会话内恢复历史会话");
+                println!("  /resume [last|id] 会话内恢复历史会话（无参打开选择器，↑↓/数字/回车选中，直接回车即载入最近一条）");
                 println!("  /ambient          后台自主循环模式");
                 println!("  /recap            生成会话回顾摘要");
                 println!("  /think            切换扩展思考模式");
@@ -816,7 +816,16 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
         "/resume" => {
             let target = args.trim();
             if target.is_empty() {
-                println!("用法: /resume last 或 /resume <会话ID>（/sessions 可列出全部）");
+                // Claude 同款：无参打开会话选择器（↑↓/数字/回车/ Esc），直接回车即
+                // 载入最近一条。非 TTY（管道/重定向/CI）时退化为打印用法，避免
+                // 在不可交互的 stdin 上切 raw 模式/阻塞读键。
+                if !crate::tty_enabled() || !crate::stdin_interactive() {
+                    println!("非交互环境，无法打开选择器。用法：/resume last 或 /resume <会话ID>（/sessions 可列出全部）");
+                } else {
+                    if let Err(e) = resume_session_picker(session).await {
+                        println!("[错误] 打开会话选择器失败: {}", e);
+                    }
+                }
             } else {
                 match SessionStore::default_path() {
                     Ok(store) => {
@@ -839,41 +848,7 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                         if !session_id.is_empty() {
                             match store.load(&session_id).await {
                                 Ok(data) => {
-                                    session.messages = data.messages.clone();
-                                    session.session_id = Some(session_id.clone());
-                                    sinocode_core::process_title::set_client_session_title(
-                                        &session_id,
-                                    );
-                                    // 先丢弃当前引擎，避免 rebuild 把**旧会话**的
-                                    // 压缩快照搬运到目标会话；随后恢复目标会话自己的快照。
-                                    session.agent_loop = None;
-                                    // 任务事件宿主绑定旧 session_id，必须重建，
-                                    // 否则恢复后的事件继续写入旧会话文件。
-                                    session.task_event_host = None;
-                                    session.planned_steps.clear();
-                                    // 重建引擎并回灌历史（复用 rebuild 的子代理重注入/审批通道重连）
-                                    session.rebuild_agent_loop();
-                                    if let Some(ref mut al) = session.agent_loop {
-                                        al.set_messages(session.messages.clone());
-                                        if let Some(ref snapshot) = data.context_snapshot {
-                                            al.restore_from_context_snapshot(snapshot);
-                                        }
-                                    }
-                                    *session.context_snapshot.write().await =
-                                        data.context_snapshot.clone();
-                                    match &data.title {
-                                        Some(t) => println!(
-                                            "📂 已恢复会话: {} (ID: {}, {} 条消息)",
-                                            t,
-                                            session_id,
-                                            session.messages.len()
-                                        ),
-                                        None => println!(
-                                            "📂 已恢复会话 (ID: {}, {} 条消息)",
-                                            session_id,
-                                            session.messages.len()
-                                        ),
-                                    }
+                                    resume_session_into(session, session_id, data).await;
                                 }
                                 Err(e) => {
                                     println!("恢复会话失败 (ID: {}): {}", session_id, e);
@@ -1811,6 +1786,227 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
     }
 
     true
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 会话选择器：/resume（无参）——Claude 同款交互
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// CLI `/resume`（无参）的会话选择器（Claude 同款交互）
+///
+/// 列出历史会话，↑/↓/PgUp/PgDn 移动光标、直接输数字跳选、回车载入选中项、
+/// Esc/Ctrl+C/q 取消。默认光标第 0 条（最近会话），故「不做任何移动直接回车」
+/// 即载入上一次最新会话。非 TTY 时由调用方提前拦截。
+///
+/// 交互循环走 `spawn_blocking` + crossterm 事件读取：handle_slash_command 跑在
+/// tokio async 上下文里，直接阻塞读键会卡死 worker；而 Windows 控制台的
+/// `read_line` 拿不到方向键（被控制台行编辑吞掉），故必须临时切 raw 模式。
+async fn resume_session_picker(session: &mut ReplSession) -> std::io::Result<()> {
+    let store = match SessionStore::default_path() {
+        Ok(s) => s,
+        Err(e) => {
+            println!("[错误] 无法初始化会话存储: {}", e);
+            return Ok(());
+        }
+    };
+    let mut list = match store.list().await {
+        Ok(l) => l,
+        Err(e) => {
+            println!("[错误] 读取会话列表失败: {}", e);
+            return Ok(());
+        }
+    };
+    if list.is_empty() {
+        println!("📭 暂无可恢复的历史会话。用 /save 保存当前会话后可再 /resume。");
+        return Ok(());
+    }
+    list.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
+
+    let list_for_thread = list.clone();
+    let joined =
+        tokio::task::spawn_blocking(move || pick_session_interactively(&list_for_thread)).await;
+    let selected = match joined {
+        Ok(result) => result?,
+        Err(e) => return Err(std::io::Error::other(format!("选择器线程异常退出: {e}"))),
+    };
+
+    if let Some(id) = selected {
+        match store.load(&id).await {
+            Ok(data) => {
+                resume_session_into(session, id, data).await;
+            }
+            Err(e) => {
+                println!("恢复会话失败 (ID: {}): {}", id, e);
+                println!("使用 /sessions 查看可用会话");
+            }
+        }
+    } else {
+        println!("已取消 /resume。");
+    }
+    Ok(())
+}
+
+/// 选择器的同步交互循环（在 `spawn_blocking` 线程里跑，终端临时切 raw 模式）
+///
+/// 返回 `Some(session_id)` = 用户选中；`None` = 用户取消（Esc/Ctrl+C/q 或读键失败）。
+/// raw 模式用 RAII guard 恢复，提前 return / panic unwind 都不会把终端留在 raw。
+fn pick_session_interactively(
+    list: &[sinocode_core::session_store::SessionMetadata],
+) -> std::io::Result<Option<String>> {
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use crossterm::terminal::{Clear, ClearType};
+    use crossterm::{cursor, execute, queue};
+
+    /// raw 模式守卫：任何路径退出都恢复终端（含 panic 前的 unwind）
+    struct RawModeGuard;
+    impl Drop for RawModeGuard {
+        fn drop(&mut self) {
+            let _ = crossterm::terminal::disable_raw_mode();
+            let _ = crossterm::execute!(std::io::stdout(), cursor::Show);
+        }
+    }
+
+    let total = list.len();
+    let max_rows = 18usize; // 选择器最多展示 18 条
+    let rows = total.min(max_rows);
+    let mut cursor: usize = 0; // 默认第 0 条 = 最近会话
+    let mut num: u32 = 0;
+    let mut scroll: usize = 0;
+    let mut drawn = false;
+
+    crossterm::terminal::enable_raw_mode()?;
+    let _guard = RawModeGuard;
+    let mut out = std::io::stdout();
+    use std::io::Write as _;
+    let _ = execute!(out, cursor::Hide);
+
+    let outcome = loop {
+        // 可见窗口跟随光标，保证选中项总在窗口内
+        if cursor >= scroll + rows {
+            scroll = cursor - rows + 1;
+        }
+        if cursor < scroll {
+            scroll = cursor;
+        }
+        // 重绘：回到上一帧块首行并清空（块高 rows + 4：标题/分隔/列表/分隔/提示）
+        if drawn {
+            queue!(
+                out,
+                cursor::MoveToColumn(0),
+                cursor::MoveUp((rows + 4) as u16),
+                Clear(ClearType::FromCursorDown)
+            )?;
+        }
+        draw_session_picker(&mut out, list, cursor, scroll, rows)?;
+        drawn = true;
+
+        match event::read()? {
+            Event::Key(k) if k.kind != KeyEventKind::Release => match k.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    num = 0;
+                    cursor = cursor.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    num = 0;
+                    if cursor + 1 < total {
+                        cursor += 1;
+                    }
+                }
+                KeyCode::PageUp | KeyCode::Char('u') => {
+                    num = 0;
+                    cursor = cursor.saturating_sub(5).min(total.saturating_sub(1));
+                }
+                KeyCode::PageDown | KeyCode::Char('d') => {
+                    num = 0;
+                    cursor = (cursor + 5).min(total.saturating_sub(1));
+                }
+                KeyCode::Home | KeyCode::Char('g') => {
+                    num = 0;
+                    cursor = 0;
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    num = 0;
+                    cursor = total.saturating_sub(1);
+                }
+                KeyCode::Char(c @ ('0'..='9')) => {
+                    // 累积数字（1 起）即跳选；封顶防溢出，数字越界时不动光标
+                    let d = c as u8 - b'0';
+                    num = num.saturating_mul(10).saturating_add(d as u32).min(9999);
+                    if num >= 1 && (num as usize) <= total {
+                        cursor = num as usize - 1;
+                    }
+                }
+                KeyCode::Backspace => num /= 10,
+                KeyCode::Enter => {
+                    // 回车：优先用已输入的数字，否则用当前光标（默认第 0 = 最近）
+                    let idx = if num >= 1 && (num as usize) <= total {
+                        num as usize - 1
+                    } else {
+                        cursor
+                    };
+                    break Some(list[idx].id.clone());
+                }
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => break None,
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break None,
+                _ => {}
+            },
+            // Resize/Paste/Mouse 等：下一轮重绘即可
+            _ => {}
+        }
+    };
+
+    // 收尾：清掉选择器块，把光标留在块首行，后续 println 接在对话流里
+    queue!(
+        out,
+        cursor::MoveToColumn(0),
+        cursor::MoveUp((rows + 4) as u16),
+        Clear(ClearType::FromCursorDown)
+    )?;
+    out.flush()?;
+    Ok(outcome)
+}
+
+/// 选择器单帧绘制：标题 + 分隔线 + 列表窗口 + 提示，选中行反显
+///
+/// 调用前光标须位于块首行行首；返回时光标停在块下一行行首，下一帧
+/// `MoveUp(rows + 4)` 正好回到块首。
+fn draw_session_picker(
+    out: &mut impl std::io::Write,
+    list: &[sinocode_core::session_store::SessionMetadata],
+    cursor: usize,
+    scroll: usize,
+    rows: usize,
+) -> std::io::Result<()> {
+    use crossterm::queue;
+    use crossterm::style::{Attribute, SetAttribute};
+
+    write!(out, "📂 恢复会话（{} 个）：\r\n", list.len())?;
+    write!(out, "{}\r\n", "─".repeat(72))?;
+    for (i, m) in list.iter().enumerate().skip(scroll).take(rows) {
+        let title = m.title.as_deref().unwrap_or("(无标题)");
+        let time = m.updated_at.format("%m-%d %H:%M");
+        let id: String = m.id.chars().take(8).collect();
+        let marker = if i == cursor { "▸ " } else { "  " };
+        let idx = format!("{:>3}", i + 1);
+        let title_clip = truncate_str(title, 34);
+        if i == cursor {
+            queue!(out, SetAttribute(Attribute::Reverse))?;
+        }
+        write!(
+            out,
+            "{marker}{idx}  {}  {}  [{:>3} 条]  {}\r\n",
+            id, time, m.message_count, title_clip
+        )?;
+        if i == cursor {
+            queue!(out, SetAttribute(Attribute::Reset))?;
+        }
+    }
+    write!(out, "{}\r\n", "─".repeat(72))?;
+    write!(
+        out,
+        " ↑↓/PgUp/PgDn:移动 · 数字:跳选 · 回车:载入 · Esc:取消\r\n"
+    )?;
+    out.flush()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

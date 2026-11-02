@@ -159,8 +159,8 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "resume",
         &["load"],
         Category::Session,
-        "恢复历史会话到当前 TUI",
-        "resume <会话ID|last>",
+        "恢复历史会话到当前 TUI（无参打开选择器，↑↓/数字/回车选中，直接回车即载入最近一条）",
+        "resume [会话ID|last]",
         CommandKind::Local,
     ),
     cmd(
@@ -1232,16 +1232,39 @@ impl App {
 
     fn cmd_resume(&mut self, args: &str, tx: &mpsc::UnboundedSender<AppEvent>) {
         let target = args.trim().to_string();
+        // 无参 = Claude 同款：打开会话选择器（↑↓/数字/回车/ Esc），直接回车即载入
+        // 最近一条；`/resume last` 保持旧语义直接载入最近一条。
         if target.is_empty() {
-            self.push_notice("用法：/resume <会话ID|last>（/sessions 可列出全部）");
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let sessions = match SessionStore::default_path() {
+                    Ok(store) => store
+                        .list()
+                        .await
+                        .map_err(|e| format!("读取会话列表失败：{e}")),
+                    Err(e) => Err(format!("无法初始化会话存储：{e}")),
+                };
+                match sessions {
+                    Ok(mut list) => {
+                        list.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
+                        let _ = tx.send(AppEvent::SessionPickerReady { sessions: list });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::CommandNotice(e));
+                    }
+                }
+            });
+            self.push_notice("正在列出历史会话 …");
             return;
         }
         let tx = tx.clone();
+        // 解析目标 ID（last / 完整 ID / 短前缀）后走同一套载入路径
+        let target_for_id = target.clone();
         tokio::spawn(async move {
-            let result: Result<(String, Option<String>, Vec<ChatMessage>), String> = async {
+            let resolved: Result<String, String> = async {
                 let store =
                     SessionStore::default_path().map_err(|e| format!("无法初始化会话存储：{e}"))?;
-                let id = if target == "last" {
+                let id = if target_for_id == "last" {
                     let mut list = store
                         .list()
                         .await
@@ -1250,8 +1273,8 @@ impl App {
                     list.first()
                         .map(|m| m.id.clone())
                         .ok_or_else(|| "没有可恢复的历史会话。".to_string())?
-                } else if target.contains('-') || target.len() > 12 {
-                    target.clone()
+                } else if target_for_id.contains('-') || target_for_id.len() > 12 {
+                    target_for_id.clone()
                 } else {
                     // 允许短 ID 前缀
                     let list = store
@@ -1259,25 +1282,16 @@ impl App {
                         .await
                         .map_err(|e| format!("读取会话列表失败：{e}"))?;
                     list.iter()
-                        .find(|m| m.id.starts_with(&target))
+                        .find(|m| m.id.starts_with(&target_for_id))
                         .map(|m| m.id.clone())
-                        .unwrap_or_else(|| target.clone())
+                        .unwrap_or_else(|| target_for_id.clone())
                 };
-                let data = store.load(&id).await.map_err(|e| {
-                    format!("恢复会话失败（{id}）：{e}\n用 /sessions 查看可用会话。")
-                })?;
-                Ok((id, data.title, data.messages))
+                Ok(id)
             }
             .await;
 
-            match result {
-                Ok((session_id, title, messages)) => {
-                    let _ = tx.send(AppEvent::SessionLoaded {
-                        session_id,
-                        title,
-                        messages,
-                    });
-                }
+            match resolved {
+                Ok(id) => spawn_load_session_into(&tx, id),
                 Err(e) => {
                     let _ = tx.send(AppEvent::CommandNotice(e));
                 }
@@ -2734,6 +2748,38 @@ fn default_title(messages: &[ChatMessage]) -> Option<String> {
 
 fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
+}
+
+/// 按会话 ID 载入历史会话（后台读盘 + 发 [`AppEvent::SessionLoaded` 的异步路径）
+///
+/// 供会话选择器（`/resume` 无参）回车后调用，与 `cmd_resume` 的显式 ID 路径共用
+/// 同一套落盘读取与事件派发。
+pub(crate) fn spawn_load_session_into(tx: &mpsc::UnboundedSender<AppEvent>, session_id: String) {
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        let result: Result<(String, Option<String>, Vec<ChatMessage>), String> = async {
+            let store =
+                SessionStore::default_path().map_err(|e| format!("无法初始化会话存储：{e}"))?;
+            let data = store
+                .load(&session_id)
+                .await
+                .map_err(|e| format!("恢复会话失败（{session_id}）：{e}"))?;
+            Ok((session_id, data.title, data.messages))
+        }
+        .await;
+        match result {
+            Ok((session_id, title, messages)) => {
+                let _ = tx.send(AppEvent::SessionLoaded {
+                    session_id,
+                    title,
+                    messages,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(AppEvent::CommandNotice(e));
+            }
+        }
+    });
 }
 
 fn render_tree_node(

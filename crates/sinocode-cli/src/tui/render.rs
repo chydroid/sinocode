@@ -117,6 +117,11 @@ pub(super) fn ui(f: &mut Frame, app: &App) -> FrameInfo {
         SidePanel::Hidden => {}
     }
 
+    // 会话选择器（/resume 无参）：模态覆盖层，画在主布局之上（最后画 = 最上层）
+    if app.session_picker.is_some() {
+        render_session_picker(f, f.area(), app);
+    }
+
     // 对话区几何：可见行数（render_chat_area 的同一口径：减掉边框）+ 内容矩形
     let chat_area = left_layout[1];
     FrameInfo {
@@ -1149,6 +1154,106 @@ fn render_shortcut_bar(f: &mut Frame, area: Rect, app: &App) {
 
     let paragraph = Paragraph::new(shortcuts).style(Style::default().fg(Color::DarkGray));
     f.render_widget(paragraph, area);
+}
+
+/// 渲染 `/resume`（无参）会话选择器——居中模态覆盖层（Claude 同款）。
+///
+/// 列出历史会话，光标行加底色高亮；↑/↓/数字/回车/Esc 的键位判定都在 `App`
+/// 侧（`handle_session_picker_key`），这里只按 `App.session_picker` 画。列表超
+/// 视口时按光标滚动，选中项始终可见。
+fn render_session_picker(f: &mut Frame, area: Rect, app: &App) {
+    let Some(picker) = &app.session_picker else {
+        return;
+    };
+    let sessions = &picker.sessions;
+    let cursor = picker.cursor;
+    let total = sessions.len();
+    if total == 0 {
+        return;
+    }
+
+    // 可见行数 = 全屏高度去掉：边框 2 + 标题 1 + 底部提示 1；至少给 1 行，
+    // 否则超小终端（高度 ≤5）下 scroll_top 的 `max_rows - 1` 会下溢 panic。
+    let max_rows = area.height.saturating_sub(5).max(1);
+    let rows = total.min(max_rows as usize) as u16;
+    let box_w = area.width.saturating_sub(4).min(90);
+    let box_h = rows + 4;
+    let x = area.x + (area.width.saturating_sub(box_w)) / 2;
+    let y = area.y + (area.height.saturating_sub(box_h)) / 2;
+    let picker_box = Rect::new(x, y, box_w, box_h);
+
+    // 光标可见性滚动：把选中项推到可见窗口内（Paragraph::scroll 按行）
+    let scroll_top = if cursor >= max_rows as usize {
+        (cursor - (max_rows as usize - 1)) as u16
+    } else {
+        0
+    };
+
+    let mut lines: Vec<Line> = Vec::with_capacity(total);
+    for (i, m) in sessions.iter().enumerate() {
+        let title = m.title.as_deref().unwrap_or("(无标题)");
+        let time = m.updated_at.format("%m-%d %H:%M");
+        let id: String = m.id.chars().take(8).collect();
+        let count = m.message_count;
+        let marker = if i == cursor { "▸ " } else { "  " };
+        let idx = format!("{:>4}", i + 1);
+        // 标题截断按显示宽度（CJK 占 2 列），给时间/条数留出固定位
+        let title_clip: String = clip_display_width(title, 28);
+        let row_text = format!(
+            "{marker}{idx}  {}  {}  [{:>3} 条]  {}",
+            id, time, count, title_clip
+        );
+        if i == cursor {
+            lines.push(Line::from(Span::styled(
+                row_text,
+                Style::default()
+                    .fg(Color::Cyan)
+                    .bg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        } else {
+            lines.push(Line::from(Span::raw(row_text)));
+        }
+    }
+
+    let hint = Line::from(Span::styled(
+        " ↑↓/PgUp/PgDn:移动 · 数字:跳选 · 回车:载入 · Esc:取消 ",
+        Style::default().fg(Color::DarkGray),
+    ));
+    let top = Line::from(Span::styled(
+        format!(" 恢复会话（{total} 个）"),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    ));
+    let block = Block::bordered()
+        .title(top)
+        .title_bottom(hint)
+        .border_style(Style::default().fg(Color::Cyan))
+        .style(Style::default().bg(Color::Reset));
+
+    let paragraph = Paragraph::new(lines).scroll((scroll_top, 0)).block(block);
+    f.render_widget(paragraph, picker_box);
+}
+
+/// 按显示宽度（`UnicodeWidthStr`）截断字符串，超宽补「…」
+fn clip_display_width(s: &str, max: u16) -> String {
+    use unicode_width::UnicodeWidthStr;
+    if s.width() <= max as usize {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut w: usize = 0;
+    for ch in s.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if w + cw > max as usize - 1 {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out.push('…');
+    out
 }
 
 /// 渲染 Token 监控面板

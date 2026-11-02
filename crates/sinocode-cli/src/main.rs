@@ -97,6 +97,7 @@ use terminal::*;
 
 // 供既有子模块以 `crate::` 路径引用。
 pub(crate) use runtime::load_permission_rules_with_settings;
+pub(crate) use terminal::stdin_interactive;
 pub(crate) use terminal::tty_enabled;
 // =============================================================================
 // 主函数

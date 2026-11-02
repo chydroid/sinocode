@@ -134,6 +134,10 @@ enum AppEvent {
         title: Option<String>,
         messages: Vec<ChatMessage>,
     },
+    /// `/resume`（无参）打开了会话选择器：列出历史会话，用户 ↑/↓/数字/回车选中后载入
+    SessionPickerReady {
+        sessions: Vec<sinocode_core::session_store::SessionMetadata>,
+    },
     /// `/rewind` 从检查点恢复了对话快照（文件回滚已在任务内完成）
     ConversationRestored { messages: Vec<ChatMessage> },
     /// 推理错误
@@ -529,6 +533,9 @@ pub struct App {
     /// **不进对话历史**——复制/选区这类 UI 反馈不该污染发给模型的上下文。
     status_flash: Option<String>,
 
+    /// `/resume`（无参）会话选择器：Some 时按键被选择器拦截，回车载入/ Esc 取消
+    session_picker: Option<SessionPicker>,
+
     // ── 键位表（§9.2 #4 键位配置化）──
     /// 生效键位（默认表 + keybindings.json 覆盖）
     keymap: keymap::Keymap,
@@ -632,6 +639,21 @@ impl InputSelection {
             (self.focus, self.anchor)
         }
     }
+}
+
+/// `/resume`（无参）的会话选择器（模态覆盖层）
+///
+/// Claude 同款：列出历史会话，↑/↓ 移动光标、直接输数字跳转、回车载入选中项、
+/// Esc 取消。默认光标落在第 0 条（最近会话），故「不做任何移动直接回车」即载入
+/// 上一次最新会话。渲染层读 `App.session_picker`，键位在 `handle_key_event` 拦截。
+#[derive(Debug, Clone)]
+struct SessionPicker {
+    /// 会话列表（按 `updated_at` 降序，第 0 条即最近）
+    sessions: Vec<sinocode_core::session_store::SessionMetadata>,
+    /// 光标下标
+    cursor: usize,
+    /// 累积输入的数字（1 起）；按数字键即跳选，↑/↓/重置时清空
+    num: u32,
 }
 
 /// Diff 行
@@ -742,6 +764,7 @@ impl App {
             search_matches: Vec::new(),
             search_current: 0,
             status_flash: None,
+            session_picker: None,
             keymap: keymap::Keymap::default_map(),
             chat_cache: ChatCache {
                 key: ChatCacheKey {
@@ -1681,6 +1704,12 @@ impl App {
         // 任意按键清除瞬时反馈（如「已复制」），提示栏回到快捷键
         self.status_flash = None;
 
+        // 会话选择器模态（/resume 无参打开）：占用键盘，优先于编辑/普通模式，
+        // ↑↓/数字/回车/Esc 全归它，回车前不让任何字符漏进输入框。
+        if self.session_picker.is_some() {
+            return self.handle_session_picker_key(key, tx);
+        }
+
         // Ctrl+A：编辑态全选输入框（审批挂起时审批层吞掉一切，不抢）
         if self.input_mode == InputMode::Editing
             && self.pending_approval.is_none()
@@ -1929,6 +1958,82 @@ impl App {
         let row = self.search_matches[next];
         self.follow_bottom = false;
         self.scroll_offset = row;
+    }
+
+    /// 会话选择器（/resume 无参）的按键处理：↑/↓/PgUp/PgDn 移动、数字直接跳选、
+    /// 回车载入选中项、Esc 取消。默认光标第 0 条（最近），故不做任何移动直接
+    /// 回车即载入上一次最新会话。选中/取消后回到普通模式，键盘还给对话。
+    fn handle_session_picker_key(
+        &mut self,
+        key: KeyEvent,
+        tx: &mpsc::UnboundedSender<AppEvent>,
+    ) -> bool {
+        let Some(picker) = self.session_picker.as_mut() else {
+            return true;
+        };
+        let n = picker.sessions.len();
+        match key.code {
+            KeyCode::Up => {
+                picker.num = 0;
+                if picker.cursor > 0 {
+                    picker.cursor -= 1;
+                }
+            }
+            KeyCode::Down => {
+                picker.num = 0;
+                if picker.cursor + 1 < n {
+                    picker.cursor += 1;
+                }
+            }
+            KeyCode::PageUp => {
+                picker.num = 0;
+                picker.cursor = picker.cursor.saturating_sub(5).min(n.saturating_sub(1));
+            }
+            KeyCode::PageDown => {
+                picker.num = 0;
+                picker.cursor = (picker.cursor + 5).min(n.saturating_sub(1));
+            }
+            KeyCode::Char(c @ ('0'..='9')) => {
+                // 累积数字（1 起）即跳选；封顶防溢出，数字越界时不动光标
+                let d = c as u8 - b'0';
+                picker.num = picker
+                    .num
+                    .saturating_mul(10)
+                    .saturating_add(d as u32)
+                    .min(9999);
+                if picker.num >= 1 && (picker.num as usize) <= n {
+                    picker.cursor = picker.num as usize - 1;
+                }
+            }
+            KeyCode::Backspace => {
+                picker.num /= 10;
+            }
+            KeyCode::Enter => {
+                // 回车：优先用已输入的数字，否则用当前光标（默认第 0 = 最近）
+                let idx = if picker.num >= 1 && (picker.num as usize) <= n {
+                    picker.num as usize - 1
+                } else {
+                    picker.cursor
+                };
+                let id = picker.sessions[idx].id.clone();
+                self.session_picker = None;
+                self.input_mode = InputMode::Normal;
+                commands::spawn_load_session_into(tx, id);
+            }
+            KeyCode::Esc => {
+                self.session_picker = None;
+                self.input_mode = InputMode::Normal;
+                self.push_notice("已取消 /resume。");
+            }
+            // Ctrl+C 与 Esc 同义：取消选择器（否则模态会静默吞掉这个常用键）
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.session_picker = None;
+                self.input_mode = InputMode::Normal;
+                self.push_notice("已取消 /resume。");
+            }
+            _ => {}
+        }
+        true
     }
 
     fn handle_normal_mode(&mut self, key: KeyEvent, _tx: &mpsc::UnboundedSender<AppEvent>) -> bool {
@@ -2671,6 +2776,17 @@ impl App {
                     "已恢复会话 {session_id}（{title}，{} 条消息）。",
                     self.messages.len()
                 ));
+            }
+            AppEvent::SessionPickerReady { sessions } => {
+                if sessions.is_empty() {
+                    self.push_notice("暂无可恢复的历史会话。用 /save 保存当前会话后可再 /resume。");
+                } else {
+                    self.session_picker = Some(SessionPicker {
+                        sessions,
+                        cursor: 0,
+                        num: 0,
+                    });
+                }
             }
             AppEvent::ConversationRestored { messages } => {
                 self.messages = messages;

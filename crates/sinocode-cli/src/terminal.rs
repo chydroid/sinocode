@@ -26,6 +26,15 @@ pub(crate) fn tty_enabled() -> bool {
     std::io::stdout().is_terminal()
 }
 
+/// stdin 是否交互终端（`/resume` 选择器等需要读按键的场景）
+///
+/// 与 `tty_enabled()` 分开判断：`sinocode` 的 stdout 可以是终端而 stdin 被
+/// 管道/重定向（或反之），只查 stdout 会在读键时立刻 EOF。
+#[inline]
+pub(crate) fn stdin_interactive() -> bool {
+    std::io::stdin().is_terminal()
+}
+
 /// 计算字符串在终端中的显示宽度（CJK/全角/emoji 占 2 格，ASCII 占 1 格）
 pub(crate) fn cli_display_width(s: &str) -> usize {
     s.chars()
