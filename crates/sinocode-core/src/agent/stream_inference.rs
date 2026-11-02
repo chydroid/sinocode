@@ -258,13 +258,19 @@ impl AgentLoop {
             if buffer.is_empty() {
                 return;
             }
-            if thinking_tx
-                .try_send(AgentStreamEvent::Thinking {
-                    content: std::mem::take(buffer),
-                })
-                .is_err()
-            {
-                tracing::trace!("Thinking 事件因通道满被丢弃");
+            // 通道满时把内容回填缓冲，下一轮冲刷重试。此前 try_send 失败即丢弃
+            // 整段思考，前端实时输出会整词/整句缺失（落盘内容完整，重开会话才正常）。
+            // 只有通道关闭（接收端已不存在）才真正放弃。
+            match thinking_tx.try_send(AgentStreamEvent::Thinking {
+                content: std::mem::take(buffer),
+            }) {
+                Ok(()) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(AgentStreamEvent::Thinking {
+                    content,
+                })) => {
+                    buffer.push_str(&content);
+                }
+                Err(_) => {}
             }
             *last_flush = std::time::Instant::now();
         };
@@ -284,13 +290,15 @@ impl AgentLoop {
             if buffer.is_empty() {
                 return;
             }
-            if token_tx
-                .try_send(AgentStreamEvent::Token(std::mem::take(buffer)))
-                .is_err()
-            {
-                // R5-BUG-004: Token 是 UI 输出的核心数据，通道满时
-                // 记录 debug 日志（不阻塞推理），便于诊断输出残缺。
-                tracing::trace!("Token 事件因通道满被丢弃（节流缓冲 {} 字符）", buffer.len());
+            // 与思考事件同理：通道满时回填缓冲、下一轮重试，避免实时正文残缺。
+            match token_tx.try_send(AgentStreamEvent::Token(std::mem::take(buffer))) {
+                Ok(()) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(AgentStreamEvent::Token(
+                    content,
+                ))) => {
+                    buffer.push_str(&content);
+                }
+                Err(_) => {}
             }
             *last_flush = std::time::Instant::now();
         };
@@ -715,10 +723,35 @@ impl AgentLoop {
             }
         }
 
-        // 流结束/中断，冲刷残留的思考缓冲（保证最后一段思考内容不丢失）
-        flush_thinking(&mut thinking_buffer, &mut last_thinking_flush);
-        // 同步冲刷残留的正文缓冲（节流缓冲里可能还有未发送的尾部增量）
-        flush_token(&mut token_buffer, &mut last_token_flush);
+        // 流结束/中断，冲刷残留的思考与正文缓冲（保证最后一段内容不丢失）。
+        // 流已结束、没有下一次冲刷机会，这里改用带超时的 send().await：
+        // 通道满时等待消费端腾出空间，而不是像 try_send 那样把尾段直接丢掉。
+        if !thinking_buffer.is_empty() {
+            let content = std::mem::take(&mut thinking_buffer);
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                thinking_tx.send(AgentStreamEvent::Thinking { content }),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => tracing::trace!("流结束时思考事件发送失败：接收端已关闭"),
+                Err(_) => tracing::warn!("流结束时思考事件发送超时（通道持续满），末尾思考未送达"),
+            }
+        }
+        if !token_buffer.is_empty() {
+            let content = std::mem::take(&mut token_buffer);
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                token_tx.send(AgentStreamEvent::Token(content)),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => tracing::trace!("流结束时正文事件发送失败：接收端已关闭"),
+                Err(_) => tracing::warn!("流结束时正文事件发送超时（通道持续满），末尾正文未送达"),
+            }
+        }
 
         // 将工具调用按索引排序
         let mut tool_calls: Vec<(u32, ToolCall)> = tool_calls_map.into_iter().collect();

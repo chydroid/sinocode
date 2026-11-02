@@ -6,6 +6,19 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.540] — 2026-11-02
+
+两处修复：TUI 在 Magpie 等多提供商网关下不再因模型名带 `provider/` 前缀而 404；GUI 实时思考输出不再因推送限流缺片（落盘与重开会话一直是完整的）。
+
+### 修复
+
+- **TUI 发请求前剥掉模型名的提供商限定前缀，Magpie 网关不再 404**（`crates/sinocode-cli/src/main.rs`、`crates/sinocode-cli/src/tui.rs`）：设置页/聊天框为区分不同提供商的同名模型，持久化口径统一写成 `provider/model`（Magpie 即 `magpie/workbuddy/deepseek-v4.1-flash`）；GUI 与 REPL 的主循环都过 `ModelRouter`，由其 `api_model_name` 剥掉前缀，TUI 只绑定单个 provider、不过路由器，把限定名原样发出——Magpie 按目录名精确匹配，直接 404「knows no model」，表现为同一份配置 GUI 正常、TUI 全挂。现在发送前先剥前缀，且只在剥完的名字确实被绑定 provider 声明时才剥（`is_model_available`，空目录视为来者不拒）：模型身份自带前缀的条目（`0.5折模型` 下的 `magpie/dots3/...`）原样送达；标题栏显示、`/model` 列表与会话持久化仍用限定名。
+- **GUI 实时思考输出缺片**（`gui/src-tauri/src/commands/chat.rs`）：思考事件的 100ms 推送限流此前命中即跳过 `emit`、不补发，而核心层约每 50ms 就产生一条合并后的 `Thinking`，约一半内容到不了前端；`InferenceComplete` 又不携带 reasoning，前端只能靠 Thinking 事件累加，于是实时显示永久缺片（事件落盘与消息里的 reasoning 完整，重开会话才正常）。限流改为合并：窗口内思考先拼入 `pending_thinking`，到点整批推送；非 Thinking 事件到达前、通道关闭时、2 秒排空模式时均补一次冲刷，保证顺序与末段内容不丢，推送频率仍保持 100ms 上限。
+
+- **核心层思考/正文事件在通道满时不再静默丢弃**（`crates/sinocode-core/src/agent/stream_inference.rs`）：`try_send` 在 1024 容量通道满时会直接丢掉整段缓冲（思考 50ms/200 字、正文 100ms/512 字），与 GUI 限流丢片叠加，实时输出会出现整词/整句缺失。现在通道满时把内容回填缓冲、下一轮冲刷重试；流结束（含中断）时改用带 5 秒超时的 `send().await` 等待消费端腾出空间，保证末段内容送达。
+
+验证：`cargo test -p sinocode-cli` 332 全过（新增 2 个前缀口径用例）；`cargo test -p sinocode-gui --lib` 44 全过；`cargo test -p sinocode-core --lib` 全过；`cargo fmt --all -- --check` 干净。
+
 ## [1.0.539] — 2026-11-02
 
 `/resume` 对齐 Claude 式交互：CLI（REPL）与 TUI 下无参不再只打印用法，而是打开历史会话列表，用 `↑/↓` 或数字选中后载入当前会话；直接回车即载入上一次最新会话。
