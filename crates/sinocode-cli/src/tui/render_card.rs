@@ -85,10 +85,12 @@ pub(super) fn card_rows(
         return rows;
     }
 
-    let (badge, badge_color) = if card.success {
-        (" ✓ ", Color::Green)
+    // 状态徽标：不带背景块——带底色的方框会与相邻卡片上下连成一片，
+    // 显得臃肿。改成 Claude 同款的纯色字形（绿✓/红✗），紧凑又规整。
+    let (badge, badge_style) = if card.success {
+        (" ✓ ", Style::default().fg(Color::Green))
     } else {
-        (" ✗ ", Color::Red)
+        (" ✗ ", Style::default().fg(Color::Red))
     };
     let mut rows = Vec::new();
 
@@ -102,10 +104,7 @@ pub(super) fn card_rows(
     };
     rows.push(CachedRow::of(vec![
         (Style::default().fg(Color::Cyan), focus_mark.to_string()),
-        (
-            Style::default().fg(Color::Black).bg(badge_color),
-            badge.to_string(),
-        ),
+        (badge_style, badge.to_string()),
         (name_style, format!(" {} ", card.name)),
         (
             Style::default().fg(Color::DarkGray),

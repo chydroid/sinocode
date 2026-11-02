@@ -222,6 +222,14 @@ fn render_title_bar(f: &mut Frame, area: Rect, app: &App) {
         AppStatus::Error => "错误",
     };
 
+    // 工作区文件夹名：取 `project_dir` 的末段，与终端标题同源；
+    // 相对路径（`.`）时回退到绝对路径末段，避免标题栏显示一个点。
+    let project_label = app
+        .project_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| ".".to_string());
+
     let title = Line::from(vec![
         Span::styled(
             " SinoCode",
@@ -256,9 +264,11 @@ fn render_title_bar(f: &mut Frame, area: Rect, app: &App) {
                 AppStatus::Error => Color::Red,
             }),
         ),
+        Span::raw(" │ "),
+        Span::styled(project_label, Style::default().fg(Color::DarkGray)),
     ]);
 
-    let paragraph = Paragraph::new(title).style(Style::default().bg(Color::Black).fg(Color::White));
+    let paragraph = Paragraph::new(title).style(Style::default().fg(Color::White));
     f.render_widget(paragraph, area);
 }
 
@@ -1137,7 +1147,7 @@ fn render_shortcut_bar(f: &mut Frame, area: Rect, app: &App) {
     };
 
     let paragraph =
-        Paragraph::new(shortcuts).style(Style::default().fg(Color::DarkGray).bg(Color::Black));
+        Paragraph::new(shortcuts).style(Style::default().fg(Color::DarkGray));
     f.render_widget(paragraph, area);
 }
 

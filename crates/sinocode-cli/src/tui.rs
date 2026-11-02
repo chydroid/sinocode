@@ -448,6 +448,9 @@ pub struct App {
     status: AppStatus,
     /// 当前模型名称
     model_name: String,
+    /// 当前工作目录（项目根）：标题栏显示其文件夹名，
+    /// 系统提示构建与路径白名单加载共用同一份。
+    project_dir: std::path::PathBuf,
     /// 用户显式设置的推理强度（None = 跟随 provider 默认）
     reasoning_effort: Option<ReasoningEffort>,
     /// 会话标题（/name 设置，/save 持久化）
@@ -707,6 +710,7 @@ impl App {
             diff_content: Vec::new(),
             status: AppStatus::Idle,
             model_name,
+            project_dir: std::path::PathBuf::from("."),
             reasoning_effort: None,
             session_title: None,
             plan_mode,
@@ -3091,13 +3095,22 @@ async fn run_agent_loop(
 
         // 执行工具调用
         for tc in &tool_calls {
-            let tool_name = &tc.function.name;
+            // 工具名规范化（与 core `step_decide` 同一份映射表）：**必须**在过审批门
+            // 与沙箱门之前。两道门都按注册表规范名查工具/建沙箱操作请求，原始别名
+            // （大小写、旧名、分隔符变体）会让 `build_operation_request` 返回 None
+            // → 沙箱整段放行（绕过），而执行器要到 `execute` 内部才解析名字。
+            let raw_name = tc.function.name.clone();
+            let resolved_name = sinocode_tools::executor::sanitize_tool_name(&raw_name);
+            let tool_name: &str = &resolved_name;
+            if tool_name != raw_name {
+                tracing::warn!("TUI 工具名规范化: {} → {}", raw_name, tool_name);
+            }
             let call_id = &tc.id;
 
             // 通知工具调用开始
             let _ = tx.send(AppEvent::ToolCallStart {
                 call_id: call_id.clone(),
-                name: tool_name.clone(),
+                name: tool_name.to_string(),
                 args: tc.function.arguments.clone(),
             });
 
@@ -3187,7 +3200,7 @@ async fn run_agent_loop(
                 let (respond_tx, respond_rx) = tokio::sync::oneshot::channel();
                 if tx
                     .send(AppEvent::ApprovalRequired {
-                        tool: tool_name.clone(),
+                        tool: tool_name.to_string(),
                         args: tc.function.arguments.clone(),
                         reason,
                         path_target: path_target.clone(),
@@ -3302,7 +3315,7 @@ async fn run_agent_loop(
                         let (respond_tx, respond_rx) = tokio::sync::oneshot::channel();
                         if tx
                             .send(AppEvent::ApprovalRequired {
-                                tool: tool_name.clone(),
+                                tool: tool_name.to_string(),
                                 args: tc.function.arguments.clone(),
                                 reason: format!("沙箱权限不足：{reason}"),
                                 path_target: None,
@@ -3872,7 +3885,8 @@ pub async fn run_tui(
         &skills_metadata,
     );
 
-    // 创建应用状态
+    // 创建应用状态（executor 在此被 move 走，工作目录先取一份副本）
+    let working_dir = std::path::PathBuf::from(&executor.context().working_dir);
     let mut app = App::new(
         provider,
         executor,
@@ -3881,6 +3895,8 @@ pub async fn run_tui(
         config.general.context_window,
     );
     app.system_prompt = Some(system_prompt);
+    // 工作目录：标题栏显示其文件夹名，与系统提示/路径白名单同源
+    app.project_dir = working_dir;
     // 权限设置互通：App 持有启动配置副本，`/permissions` 的修改经
     // `save_to_user_dir()` 落盘到 ~/.sinocode/config.toml，GUI 设置页读同一份
     app.config = config;
