@@ -6,6 +6,25 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.538] — 2026-11-02
+
+对 v1.0.535–537 三轮改动的发布后自审（含 535 的模型链与 TUI 围框特性提交）发现 6 个问题，本版全部修复。三项是 535/537 新引入的回归（REPL `/sandbox` 必 panic、三端权限设置落盘泄漏项目密钥、`--project .` 下标题栏工作区名显示成一个点），三项是沙箱门在严格模式/别名调用/「本次允许」路径上的既有缺陷。
+
+### 修复
+
+- **REPL `/sandbox` 在装配守卫后必 panic**（`crates/sinocode-cli/src/slash/handlers.rs`）：`sandbox_current` 用 `tokio::sync::RwLock::blocking_read()`，而该斜杠命令跑在 tokio async 上下文里——REPL 自 535 起默认装配沙箱守卫，因此 `/sandbox`（含 `status`）每次执行都 panic `Cannot block the current thread from within a runtime`。改为 `async fn` + `.read().await`。
+- **权限设置落盘把项目级密钥物化到用户级**（`crates/sinocode-cli/src/runtime.rs::persist_config_edit_to_user_config`）：基线原先取 `SinoCodeConfig::load()`，它是「用户级 + 已信任项目级」的深合并结果，带着项目级明文 `api_keys`、feishu secret 等字段；整体 `save_to_user_dir()` 回写后，这些密钥被抄进 `~/.sinocode/config.toml`，**此后对所有项目（含不受信目录）生效**，属跨作用域泄漏。改为 `load_scope_file(用户级路径)` 单作用域基线 + `save_to_file`；项目级设置仍留在项目文件里按信任门覆盖。影响 TUI/REPL 所有写用户级配置的命令（`/permissions`、`/sandbox` 等，535/537 引入的同一助手）。
+- **沙箱严格模式的路径白名单两处失效**（`sinocode-sandbox` 的 `config.rs`/`permission.rs`/`guard.rs`、core `hooks_sandbox.rs`）：`check_file_path` 的归一只去 `.` 组件、不补工作目录，而白名单条目与工具目标口径不同，于是 ① `allowed_paths = ["."]` 归一成空串，命中「空 = 放开一切」的旧短路——严格模式的路径限制整体失效，项目外绝对路径也放行；② 白名单是绝对项目根（GUI 正是如此装配）而模型给相对路径（`src/main.rs`）时两者永不相等，项目内正常读写被判越界硬拒，连审批都弹不出来。现在装配守卫时把 `allowed_paths` 一律绝对化（`SandboxConfig::absolutize_allowed_paths`，词法 join、不 `canonicalize`——Windows 上 canonicalize 给出 `\\?\` verbatim 形态，同样永不相等），相对目标按同一基准绝对化，空条目不再视为通配。
+- **「本次允许」解不开沙箱门，批准后下一轮原样再弹**（`sinocode-sandbox` 的 `guard.rs`/`permission.rs`、core `agent/{hooks_sandbox,mod,construct,run_loop}.rs`、`async_tools/impl_step.rs`）：执行器的 `approve_once` 只解执行器那道门，沙箱门不认它，core/GUI 循环里用户批准完仍会重复弹窗。新增 `SandboxGuard::grant_operation_once`（内存一次性、不落盘）：core 把被沙箱 Ask 拦下的操作请求按 call_id 记入 `pending_sandbox_requests`，`Approved`/`ApprovedWithPath`/`ApprovedAll` 三个分支回记一次，`guard_operation` 命中即消费；拒绝或本轮未进审批则随轮次清空，不留到以后自动生效。目标匹配与判定共用同一套归一（文件类绝对化 + 去 `.`），否则记相对、比绝对等于没记。硬拒类（破坏性命令、受保护文件、网络禁用）不经过这条通道，依然拦得住；TUI 的沙箱 Ask 自 535 起只提供 `[s]` 始终允许、隐藏 `[y]/[a]`，本就没有这条循环，行为不变。
+- **TUI 用原始工具名过审批门/沙箱门，别名可整段绕过沙箱**（`crates/sinocode-cli/src/tui.rs`，随 84c6b628 提交）：两道门都按注册表规范名查工具、建沙箱操作请求，而执行器要到 `execute` 内部才解析名字——模型给的别名（大小写、旧名、分隔符变体）让 `build_operation_request` 返回 `None`，沙箱整段放行。现在过门之前先 `sanitize_tool_name`（与 core `step_decide` 同一份映射表），别名按规范名接受检查。
+- **`--project .` 时标题栏工作区名显示成一个点**（`crates/sinocode-cli/src/tui.rs`、`tui/render.rs`）：`project_dir` 直接取自配置的工作目录，默认值 `.` 是相对路径，`file_name()` 取不到末段后回退成 `"."`。改为先 `canonicalize()`（失败回退原值，不改动 executor 持有的工作目录）再取末段，取不到时展示完整路径。
+
+### 同一版本内还包含
+
+- TUI 样式调整（`84c6b628`）：工具徽标去底色改纯色字形、标题/快捷栏去背景、标题栏显示工作区文件夹名。
+
+验证：`cargo test -p sinocode-sandbox` 92 全过（新增 4 用例：`"."` 白名单不再通配、一次性授权键相对/绝对互认、Ask 授权命中即消费、硬拒不被一次性授权解开）；`sinocode-core` 2308 + 59 + 14 + 5、`sinocode-cli` 330 全过；`cargo check --workspace` 干净；改动文件 rustfmt 干净，`cargo clippy -p sinocode-sandbox` 无告警（core/cli 存量告警均不在改动文件）。
+
 ## [1.0.536] — 2026-11-02
 
 模型切换的可见性与触达修复，来自用户实测（会话 `session_202611012007093840000`，20:07-20:08 之间 50 秒刷 4 条「模型已切换」）与用户的明确要求：**不许静默兜底、每次实际替换都要提示；选定模型与自动选择链上的每个模型都必须真正触达，不能因代码问题名义在用、实际不通路**。
