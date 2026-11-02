@@ -571,6 +571,25 @@ async fn test_edit_file_missing_new_str_error_teaches_correct_shape() {
     assert!(e.contains("new_string"), "应告知可用别名: {}", e);
     assert!(e.contains("空串"), "应说明删除要显式传空串: {}", e);
     assert!(e.contains("file_path"), "应给出正确形态示例: {}", e);
+    // v1.0.541：session_202611022134313220000 连续 3 次 new_str 缺失，
+    // 模型推理里其实已经写了 new_str。回执必须给出「补一个键即可」的最短纠法，
+    // 并补上截断/超大参数场景的建议，避免模型原样重发同一组参数。
+    assert!(
+        e.contains("补上 new_str") && e.contains("不必重写 old_str"),
+        "应给出保留 old_str、只补 new_str 的纠法: {}",
+        e
+    );
+    assert!(e.contains("截断"), "应点破输出截断的可能: {}", e);
+    assert!(
+        e.contains("old_str 之前") && e.contains("最小片段"),
+        "应给出缩短 old_str / 调整参数顺序的建议: {}",
+        e
+    );
+    assert!(
+        e.contains("拆成多次"),
+        "应建议把大改动拆成多次小调用: {}",
+        e
+    );
 }
 
 /// v1.0.511 事故回归：session_202610271017554360000

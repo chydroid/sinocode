@@ -109,10 +109,25 @@ pub(super) fn get_new_str_arg<'a>(args: &'a serde_json::Value, tool: &str) -> To
         .and_then(|v| v.as_str())
         .ok_or_else(|| ToolError::InvalidArguments {
             tool: tool.to_string(),
-            message: "缺少必需参数 new_str (或 new_string)。edit 类工具必须有替换后的内容才能执行；\
+            message: {
+                // v1.0.541：重复失败的自救指引。
+                //
+                // 【实测事故】session_202611022134313220000：模型连续 3 次调用
+                // edit_file，参数只有 file_path + old_str（old_str 1313 字符），
+                // 而推理正文每次都明确写了「Now the new_str / Let me write it」，
+                // 说明它并非不知道要替换，只是 new_str 没随参数发出。旧回执只讲
+                // 「删除要传空串」，模型读不出「补一个键即可」，于是原样重发同一组
+                // 参数直至第 4 次。回执必须先给出最省事的纠法，再补截断/超大参数
+                // 的兜底建议。
+                "缺少必需参数 new_str (或 new_string)。edit 类工具必须有替换后的内容才能执行；\
                  若你想删除 old_str 命中的片段，请显式传 new_str=“”（空串），\
-                 省略本参数不构成删除。正确形态: {\"file_path\": \"...\", \"old_str\": \"旧片段\", \"new_str\": \"新片段或空串\"}"
-                    .to_string(),
+                 省略本参数不构成删除。正确形态: {\"file_path\": \"...\", \"old_str\": \"旧片段\", \"new_str\": \"新片段或空串\"}\
+                 \n若你本意是替换、只是漏传了 new_str：保留本次 file_path / old_str，补上 new_str 后重试即可，不必重写 old_str。\
+                 若输出被长度截断（old_str 很长时常见）：把 new_str 放到 old_str 之前传（截断只发生在末尾），\
+                 把 old_str 缩短为能唯一定位的最小片段，并把大改动拆成多次小 edit_file 调用；\
+                 不要原样重发同一组超长参数。"
+                    .to_string()
+            },
         })
 }
 
