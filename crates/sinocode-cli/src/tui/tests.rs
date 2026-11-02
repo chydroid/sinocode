@@ -3612,3 +3612,145 @@ async fn tui_gate_allows_absolute_read_inside_project() {
     );
     assert!(result.success, "绝对路径 read_file 应成功");
 }
+
+// ── v1.0.540：TUI 发给 API 的模型名要剥掉提供商限定前缀 ──────────────────────
+//
+// 设置页/聊天框为区分不同提供商的同名模型，持久化口径统一是 `provider/model`
+// （Magpie 即 `magpie/workbuddy/deepseek-v4.1-flash`）。GUI 与 REPL 的主循环过
+// `ModelRouter`，由 `api_model_name` 剥掉前缀；TUI 绑定单个 provider、不过路由器，
+// 原样发送会被按目录名精确匹配的网关直接 404（症状：GUI 正常、TUI 全挂）。
+
+/// 记录最近一次请求的模型名，流式一律以纯文本收尾
+struct RecordingProvider {
+    cfg: ProviderConfig,
+    seen: std::sync::Mutex<Option<String>>,
+}
+
+impl RecordingProvider {
+    /// 目录里同时存在裸名与限定名的 Magpie 式 provider
+    fn magpie() -> Self {
+        let mut cfg = ProviderConfig::openai("magpie-sinocode");
+        cfg.default_model = "workbuddy/deepseek-v4.1-flash".to_string();
+        cfg.available_models = vec![
+            "workbuddy/deepseek-v4.1-flash".to_string(),
+            "magpie/workbuddy/deepseek-v4.1-flash".to_string(),
+        ];
+        Self {
+            cfg,
+            seen: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn seen_model(&self) -> Option<String> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelProvider for RecordingProvider {
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::OpenAI
+    }
+    fn config(&self) -> &ProviderConfig {
+        &self.cfg
+    }
+    async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        *self.seen.lock().unwrap() = Some(request.model);
+        Err(ModelError::UnsupportedFeature("本用例只走流式".to_string()))
+    }
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        *self.seen.lock().unwrap() = Some(request.model);
+        let chunk = ChatStreamChunk {
+            id: "rec".into(),
+            model: "rec".into(),
+            choices: vec![StreamChoice {
+                index: 0,
+                delta: DeltaMessage {
+                    content: Some("答复".into()),
+                    tool_calls: None,
+                    thinking: None,
+                    reasoning_content: None,
+                },
+                finish_reason: None,
+            }],
+            usage: None,
+            thinking_signature: None,
+        };
+        let stream: Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send> =
+            Box::new(futures::stream::iter(vec![Ok::<_, ModelError>(chunk)]));
+        Ok(stream)
+    }
+}
+
+#[test]
+fn api_model_name_strips_only_the_bound_provider_prefix() {
+    let provider: Arc<dyn ModelProvider> = Arc::new(RecordingProvider::magpie());
+
+    assert_eq!(
+        api_model_name(&provider, "magpie", "magpie/workbuddy/deepseek-v4.1-flash"),
+        "workbuddy/deepseek-v4.1-flash",
+        "限定名要剥掉绑定提供商自己的前缀"
+    );
+    assert_eq!(
+        api_model_name(&provider, "magpie", "workbuddy/deepseek-v4.1-flash"),
+        "workbuddy/deepseek-v4.1-flash",
+        "已是裸名时原样"
+    );
+    assert_eq!(
+        api_model_name(&provider, "0.5折模型", "magpie/dots3/dots3-note-prev"),
+        "magpie/dots3/dots3-note-prev",
+        "前缀不是绑定提供商时，那是模型身份的一部分，原样送达"
+    );
+    assert_eq!(
+        api_model_name(&provider, "magpie", "magpie/ghost/model"),
+        "magpie/ghost/model",
+        "剥完的名字不在该提供商目录里时不猜，原样送达"
+    );
+    assert_eq!(
+        api_model_name(&provider, "", "magpie/workbuddy/deepseek-v4.1-flash"),
+        "magpie/workbuddy/deepseek-v4.1-flash",
+        "未绑定提供商名（测试/异常装配）时原样"
+    );
+}
+
+#[tokio::test]
+async fn send_message_sends_the_bare_model_to_the_bound_provider() {
+    let rec = Arc::new(RecordingProvider::magpie());
+    let provider: Arc<dyn ModelProvider> = rec.clone();
+    let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(registry, Default::default()));
+
+    let mut app = App::new(
+        provider,
+        executor,
+        "magpie/workbuddy/deepseek-v4.1-flash".to_string(),
+        false,
+        200_000,
+    );
+    app.provider_name = "magpie".to_string();
+    app.history.clear();
+    app.history_persist = false;
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+    set_input(&mut app, "你好", 6);
+    app.send_message(tx);
+
+    let mut sent = None;
+    for _ in 0..64 {
+        if let Some(model) = rec.seen_model() {
+            sent = Some(model);
+            break;
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await;
+    }
+
+    assert_eq!(
+        sent.as_deref(),
+        Some("workbuddy/deepseek-v4.1-flash"),
+        "TUI 必须与 GUI 同口径：发请求前剥掉提供商限定前缀，否则 Magpie 网关 404"
+    );
+}

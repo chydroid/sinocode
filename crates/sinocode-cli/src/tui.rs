@@ -452,6 +452,10 @@ pub struct App {
     status: AppStatus,
     /// 当前模型名称
     model_name: String,
+    /// 绑定提供商的注册名（配置 `[general.providers]` 的 `name`）
+    ///
+    /// 只在发请求前剥掉模型限定名的提供商前缀时用到，见 [`api_model_name`]。
+    provider_name: String,
     /// 当前工作目录（项目根）：标题栏显示其文件夹名，
     /// 系统提示构建与路径白名单加载共用同一份。
     project_dir: std::path::PathBuf,
@@ -732,6 +736,7 @@ impl App {
             diff_content: Vec::new(),
             status: AppStatus::Idle,
             model_name,
+            provider_name: String::new(),
             project_dir: std::path::PathBuf::from("."),
             reasoning_effort: None,
             session_title: None,
@@ -908,7 +913,9 @@ impl App {
             history.insert(0, ChatMessage::system(sp.clone()));
         }
         let messages = sanitize_history_for_api(history);
-        let model_name = self.model_name.clone();
+        // 发请求用剥掉提供商前缀后的裸名；`self.model_name` 仍保留配置口径的
+        // 限定名（标题栏显示、/model 列表、会话持久化都按它走）
+        let model_name = api_model_name(&self.provider, &self.provider_name, &self.model_name);
         let max_output_tokens = self.provider.max_output_tokens();
         let max_iterations = self.max_tool_iterations;
         let reasoning_effort = self.reasoning_effort;
@@ -2984,6 +2991,28 @@ fn gate_auto_bypass(
     }
 }
 
+/// 发给 API 的模型名：剥掉「绑定提供商自己的」`<name>/` 限定前缀
+///
+/// 设置页/聊天框为区分不同提供商的同名模型，持久化口径统一写成
+/// `provider/model`（Magpie 即 `magpie/workbuddy/deepseek-v4.1-flash`）。
+/// GUI 与 REPL 的主循环都过 `ModelRouter`，由它的 `api_model_name` 剥掉
+/// 前缀；TUI 只绑定单个 provider、不过路由器，不剥就把限定名原样送上门 ——
+/// Magpie 这类按目录名精确匹配的网关直接 404「knows no model」，
+/// 而同一份配置在 GUI 里是正常的。
+///
+/// 只在剥完的名字确实被该提供商声明时才剥（`is_model_available`：空目录
+/// 视为来者不拒）：模型身份本身带前缀的条目（如 `0.5折模型` 下的
+/// `magpie/dots3/dots3-note-prev`）必须原样送达，否则会把请求劫持走。
+fn api_model_name(provider: &Arc<dyn ModelProvider>, provider_name: &str, model: &str) -> String {
+    if provider_name.is_empty() {
+        return model.to_string();
+    }
+    match model.strip_prefix(&format!("{provider_name}/")) {
+        Some(bare) if !bare.is_empty() && provider.is_model_available(bare) => bare.to_string(),
+        _ => model.to_string(),
+    }
+}
+
 /// 连续「只说不做」的续写提醒上限（与 headless 同值）；超过后如实结束，
 /// 不把半截推演当产出。
 const PENDING_ACTION_LIMIT: u32 = 3;
@@ -3938,6 +3967,7 @@ fn build_tui_system_prompt(
 #[allow(clippy::too_many_arguments)]
 pub async fn run_tui(
     provider: Arc<dyn ModelProvider>,
+    provider_name: String,
     executor: Arc<ToolExecutor>,
     config: SinoCodeConfig,
     model_name: String,
@@ -4016,6 +4046,8 @@ pub async fn run_tui(
         config.general.context_window,
     );
     app.system_prompt = Some(system_prompt);
+    // 绑定提供商的注册名：发请求前用来剥掉模型限定名前缀（见 api_model_name）
+    app.provider_name = provider_name;
     // 工作目录：标题栏显示其文件夹名，与系统提示/路径白名单同源
     app.project_dir = project_dir;
     // 权限设置互通：App 持有启动配置副本，`/permissions` 的修改经

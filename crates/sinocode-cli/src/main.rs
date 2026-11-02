@@ -692,8 +692,9 @@ async fn main_inner() -> anyhow::Result<()> {
             eprintln!("⚠️  TUI 模式忽略参数：{hint}");
         }
         // TUI 模式暂时仍使用单个 provider
+        let provider_name = router.default_provider_name().unwrap_or("").to_string();
         let provider = router
-            .get_provider(router.default_provider_name().unwrap_or(""))
+            .get_provider(&provider_name)
             .ok_or_else(|| anyhow::anyhow!("没有可用的模型提供商"))?
             .clone();
         // 接线 TUI 子代理派发：把 run_subagents_parallel 注册进模型工具清单（幂等），
@@ -710,6 +711,7 @@ async fn main_inner() -> anyhow::Result<()> {
         crate::repl::setup::load_tui_mcp(&executor, std::path::Path::new(&project_dir)).await;
         return tui::run_tui(
             provider,
+            provider_name,
             executor,
             config,
             current_model,
