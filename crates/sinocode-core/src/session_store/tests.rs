@@ -1000,6 +1000,35 @@ fn test_import_jsonl_foreign_handwritten() {
     assert_eq!(roundtrip.messages.len(), 2);
 }
 
+/// 导入 Pi v3 会话：`type`/`parentId` 键、Pi 消息形状、工具调用与压缩条目
+#[test]
+fn test_import_pi_v3_session() {
+    let text = r#"{"type":"session","version":3,"id":"pi-1","timestamp":"2026-01-01T00:00:00Z","cwd":"/work"}
+{"type":"message","id":"p1","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":[{"type":"text","text":"看一下目录"}]}}
+{"type":"message","id":"p2","parentId":"p1","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"好的"},{"type":"toolCall","id":"call-1","name":"bash","arguments":{"command":"ls"}}]}}
+{"type":"message","id":"p3","parentId":"p2","timestamp":"2026-01-01T00:00:03Z","message":{"role":"toolResult","toolCallId":"call-1","content":[{"type":"text","text":"a.txt"}],"isError":false}}
+{"type":"compaction","id":"c1","parentId":"p3","timestamp":"2026-01-01T00:00:10Z","summary":"用户要求查看目录","firstKeptEntryId":"p1","tokensBefore":900}
+"#;
+    let imported = SessionStore::import_jsonl(text).unwrap();
+    assert_eq!(imported.id, "pi-1");
+    assert_eq!(imported.config.working_dir.as_deref(), Some("/work"));
+    assert_eq!(imported.messages.len(), 3);
+    let calls = imported.messages[1]
+        .tool_calls
+        .as_ref()
+        .expect("Pi toolCall 块应转为 SinoCode tool_calls");
+    assert_eq!(calls[0].id, "call-1");
+    assert_eq!(calls[0].function.name, "bash");
+    assert_eq!(imported.messages[2].role, "tool");
+    assert_eq!(imported.messages[2].tool_call_id.as_deref(), Some("call-1"));
+    let snapshot = imported.context_snapshot.expect("Pi 压缩应映射为快照");
+    assert_eq!(
+        snapshot.compacted_summary.as_deref(),
+        Some("用户要求查看目录")
+    );
+    assert_eq!(snapshot.compactions[0].first_kept_index, 0);
+}
+
 // =============================================================================
 // M1 持久化闭环：事件流 → 磁盘 → 回放 → 图
 // =============================================================================

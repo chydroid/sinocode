@@ -1695,51 +1695,22 @@ impl SessionStore {
         serde_json::to_string_pretty(data).map_err(CoreError::SerializationError)
     }
 
-    /// 开放 JSONL 会话格式（sinocode-session-jsonl v1）导出
+    /// 开放 JSONL 会话格式（sinocode-session-jsonl v2）导出
     // 设计参考 earendil-works/pi 的会话树格式（id/parentId JSONL），
     // 目标是让 SinoCode 会话可被外部工具/脚本消费，并可导入回本工具链。
     // 内部存储仍是 JSON/SQLite（权威源），JSONL 是开放交换格式。
-    // 线格式类型与常量定义见本模块（impl 块外）：
-    // SessionJsonlHeader / SessionJsonlMessage / SessionJsonlMeta / SESSION_JSONL_VERSION
     /// 导出会话为开放 JSONL 文本
     ///
     /// 布局：
-    /// 1. 第 1 行 `{"typ":"session", ...}` 头
-    /// 2. 每条消息一行 `{"typ":"message","id":..,"parent_id":..,"message":{ChatMessage}}`
+    /// 1. 第 1 行会话头 `{"typ":"session","version":2, ...}`
+    /// 2. 条目行（`id` + `parent_id` 串成树）：消息 `{"typ":"message", ...}`；
+    ///    存在压缩记录时插入 `{"typ":"compaction","first_kept_entry_id":...}` 一等条目
     /// 3. 末行 `{"typ":"meta","data":{... 除 messages 外的 SessionData 全量 ...}}`
     ///
-    /// 导出→导入→再导出是幂等的（消息 ID 按顺序确定性生成 `m{index}`）。
+    /// 导出→导入→再导出是幂等的（条目 ID 按顺序确定性生成 `m{index}` / `c{n}`）。
     pub fn export_jsonl(data: &SessionData) -> CoreResult<String> {
-        let iso = |t: &DateTime<Utc>| t.to_rfc3339();
-        let header = SessionJsonlHeader {
-            typ: "session".into(),
-            version: SESSION_JSONL_VERSION,
-            id: data.id.clone(),
-            timestamp: iso(&data.created_at),
-            title: data.title.clone(),
-            cwd: data.config.working_dir.clone(),
-            parent_session_id: data.parent_session_id.clone(),
-        };
-        let mut out = String::new();
-        out.push_str(&serde_json::to_string(&header).map_err(CoreError::SerializationError)?);
-        out.push('\n');
-
-        let mut prev_id: Option<String> = None;
-        for (i, msg) in data.messages.iter().enumerate() {
-            let msg_id = format!("m{}", i);
-            let entry = SessionJsonlMessage {
-                typ: "message".into(),
-                id: msg_id.clone(),
-                parent_id: prev_id,
-                timestamp: String::new(),
-                message: serde_json::to_value(msg).map_err(CoreError::SerializationError)?,
-            };
-            // timestamp 字段在结构体里必须存在（serde 无 skip），
-            // 占位空串表示"消息本身未携带时间戳"，导入时忽略。
-            out.push_str(&serde_json::to_string(&entry).map_err(CoreError::SerializationError)?);
-            out.push('\n');
-            prev_id = Some(msg_id);
-        }
+        let log = crate::session_entry_log::SessionEntryLog::from_session_data(data);
+        let mut out = log.to_jsonl()?;
 
         // meta 行：SessionData 去掉 messages（避免与逐行重复），其余全量保留
         let mut data_value = serde_json::to_value(data).map_err(CoreError::SerializationError)?;
@@ -1758,17 +1729,12 @@ impl SessionStore {
     /// 导入开放 JSONL 文本为 SessionData
     ///
     /// 兼容规则：
-    /// - 第 1 行必须是 `typ:"session"` 头，版本需为 1
-    /// - `typ:"message"` 行逐条反序列化为 ChatMessage 追加到 messages
-    /// - 末行 `typ:"meta"` 提供除 messages 外的全量字段（以 meta.data 为准，
-    ///   头/消息行中的 id/title 等字段在冲突时以 meta.data 优先）
-    /// - 无 meta 行时：从头 + 消息行重建最小 SessionData（config 默认）
+    /// - 首条目必须是会话头（`typ`/`type` 为 `"session"`）
+    /// - 版本 ≥ 2 或条目使用 Pi 的 `type` 键 → 走条目日志 v2 解析
+    ///   （支持 Pi v1/v2/v3 会话文件、压缩投影、上下文编辑、标签）
+    /// - 版本 1（`typ` 键）→ 走 v1 线性消息解析（历史兼容）
+    /// - `meta` 行提供除 messages 外的全量字段（以 meta.data 为准）
     pub fn import_jsonl(text: &str) -> CoreResult<SessionData> {
-        let mut header: Option<SessionJsonlHeader> = None;
-        let mut messages: Vec<ChatMessage> = Vec::new();
-        let mut meta_data: Option<serde_json::Value> = None;
-
-        // 流式解析：逐 JSON 值迭代，天然支持跨行（pretty-printed）JSON 对象
         let values: Result<Vec<serde_json::Value>, _> = serde_json::Deserializer::from_str(text)
             .into_iter::<serde_json::Value>()
             .collect();
@@ -1782,15 +1748,32 @@ impl SessionStore {
             ));
         }
 
+        // v2 判定：版本 ≥ 2，或任一条目使用 Pi 的 `type` 键
+        let version = values
+            .first()
+            .and_then(|v| v.get("version"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1);
+        let uses_pi_keys = values.iter().any(|v| v.get("type").is_some());
+        if version >= 2 || uses_pi_keys {
+            let (log, meta) = crate::session_entry_log::SessionEntryLog::parse_values(values)?;
+            return log.to_session_data(meta);
+        }
+
+        let mut header: Option<SessionJsonlHeader> = None;
+        let mut messages: Vec<ChatMessage> = Vec::new();
+        let mut meta_data: Option<serde_json::Value> = None;
+
         for (i, value) in values.iter().enumerate() {
             let typ = value.get("typ").and_then(|v| v.as_str()).unwrap_or("");
             match typ {
                 "session" => {
                     let h: SessionJsonlHeader = serde_json::from_value(value.clone())
                         .map_err(|e| CoreError::SessionError(format!("会话头解析失败: {}", e)))?;
-                    if h.version != SESSION_JSONL_VERSION {
+                    // v1 线性格式历史兼容：接受 ≤ 当前版本号的旧文件
+                    if h.version > SESSION_JSONL_VERSION {
                         return Err(CoreError::SessionError(format!(
-                            "不支持的 JSONL 会话版本: {}（当前支持 {}）",
+                            "不支持的 JSONL 会话版本: {}（当前支持 ≤ {}）",
                             h.version, SESSION_JSONL_VERSION
                         )));
                     }
@@ -1896,7 +1879,11 @@ impl SessionStore {
 // 内部存储仍是 JSON/SQLite（权威源），JSONL 是开放交换格式。
 
 /// 开放 JSONL 格式的版本号
-pub const SESSION_JSONL_VERSION: u32 = 1;
+///
+/// v1：线性消息数组（`typ:"message"` + `meta`）+ 索引级镜像；
+/// v2：Pi 风格条目日志（`id`/`parent_id` 树 + 压缩/上下文编辑/标签等一等条目），
+///     见 [`crate::session_entry_log`]。v1 文件仍可导入。
+pub const SESSION_JSONL_VERSION: u32 = 2;
 
 /// JSONL 首行：会话头
 #[derive(Debug, Clone, Serialize, Deserialize)]

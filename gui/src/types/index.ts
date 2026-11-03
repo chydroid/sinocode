@@ -32,6 +32,11 @@ export interface ToolCall {
 export const AUTO_MODEL_SELECT = "__sinocode_auto__";
 export const AUTO_MODEL_SELECT_LABEL = "让AI自行选择";
 
+// 斜杠命令（/permissions、/mcp、/hooks、/config…）要求设置页停在某个标签。
+// 设置页是 lazy 挂在编辑器标签页里的，DOM 事件可能早于它挂载就到达，所以待切的
+// 标签先写进这个键，由设置页挂载时消费并删除；已经开着时走事件当场切。
+export const SETTINGS_TAB_STORAGE_KEY = "sinocode:settingsTab";
+
 // 应用配置
 export interface AppConfig {
   model: string;

@@ -105,7 +105,7 @@ export default function StatusBar({
     refreshEffortLevel();
   }, [refreshEffortLevel]);
 
-  // 斜杠命令在后端改了级别时同步回读
+  // 斜杠命令改到界面状态时同步回读/执行：级别回读，主题交给 ThemeContext
   useEffect(() => {
     let unlisten: UnlistenFn | null = null;
     let active = true;
@@ -113,7 +113,14 @@ export default function StatusBar({
       try {
         unlisten = await listen<{ action: string }>("slash-ui", (e) => {
           if (!active || !isMountedRef.current) return;
-          if (e.payload?.action === "effort-changed") refreshEffortLevel();
+          const action = e.payload?.action;
+          if (action === "effort-changed") {
+            refreshEffortLevel();
+          } else if (action === "toggle-theme") {
+            // 主题的真相在前端（渲染与 localStorage 都归 ThemeContext），后端只把
+            // 动作送过来，走的是状态栏主题按钮同一个开关——自己算下一个主题会切劈。
+            toggleTheme();
+          }
         });
       } catch {
         // 监听失败静默（非关键路径）
@@ -123,7 +130,7 @@ export default function StatusBar({
       active = false;
       unlisten?.();
     };
-  }, [refreshEffortLevel]);
+  }, [refreshEffortLevel, toggleTheme]);
 
   // R15-F3: 打开模式选择器时加载切换历史（带 seq 保护防止旧结果覆盖新请求）
   useEffect(() => {

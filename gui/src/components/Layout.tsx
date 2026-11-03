@@ -22,7 +22,7 @@ import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { useAgent } from "../hooks/useAgent";
 import { useI18n } from "../i18n";
 import type { SessionDetail, AppConfig } from "../types";
-import { AUTO_MODEL_SELECT, AUTO_MODEL_SELECT_LABEL } from "../types";
+import { AUTO_MODEL_SELECT, AUTO_MODEL_SELECT_LABEL, SETTINGS_TAB_STORAGE_KEY } from "../types";
 
 // 面板最小宽度
 const MIN_PANEL_WIDTH = 200;
@@ -691,6 +691,51 @@ export default function Layout() {
     const handler = () => openSettings();
     window.addEventListener("sinocode:open-settings", handler);
     return () => window.removeEventListener("sinocode:open-settings", handler);
+  }, [openSettings]);
+
+  // 斜杠命令的面板动作：面板的开合状态只在这里有（设置页是编辑器里的标签、命令面板
+  // 是 Layout 的 state），所以后端发过来的「开哪个面板/哪个标签」由这里接手。
+  // 设置页是 lazy 挂载的，DOM 事件可能早于它出现，所以待切标签同时写进 sessionStorage
+  // 供它挂载时消费；已经开着时走事件当场切。
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let mounted = true;
+    (async () => {
+      try {
+        unlisten = await listen<{ action: string; value?: string }>("slash-ui", (e) => {
+          if (!mounted || !isMountedRef.current) return;
+          const { action, value } = e.payload;
+          if (action === "open-settings-tab") {
+            if (value) {
+              try {
+                sessionStorage.setItem(SETTINGS_TAB_STORAGE_KEY, value);
+              } catch {
+                // sessionStorage 不可用时仍然打开设置页，只是停在默认标签
+              }
+              window.dispatchEvent(new CustomEvent("sinocode:settings-tab", { detail: value }));
+            }
+            openSettings();
+          } else if (action === "open-command-palette") {
+            setCommandPaletteOpen(true);
+          } else if (action === "config-changed") {
+            // 后端已把新值写进 config.toml，但前端的 config 状态和连接灯还停在旧值上；
+            // 走 Settings 保存后同一条事件，让所有监听方重新读配置。
+            window.dispatchEvent(new CustomEvent("config-changed"));
+          }
+        });
+      } catch {
+        // 监听失败静默（非关键路径）
+      }
+      // 处理在 listen resolve 前组件已卸载的情况
+      if (!mounted && unlisten) {
+        unlisten();
+        unlisten = null;
+      }
+    })();
+    return () => {
+      mounted = false;
+      unlisten?.();
+    };
   }, [openSettings]);
 
   // 命令面板命令列表

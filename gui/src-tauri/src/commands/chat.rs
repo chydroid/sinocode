@@ -913,6 +913,14 @@ pub(crate) async fn send_message(
                     emit_system_event(&app_handle, &session_id, format!("💰 {}", text));
                     return Ok(session_id);
                 }
+                SlashCommand::Progress if slash_local_name(&message) == "status" => {
+                    // 用户打的是 `/status`：目录里它是本地读取（TUI/REPL 也直接展示状态），
+                    // 交给模型「转述」会多一轮推理，还可能把数字说错。
+                    // `/progress` 仍走提示词那条路——它是 GUI 的进度仪表盘提示，不是同一个东西。
+                    let text = crate::commands::slash::status_text(&state).await;
+                    emit_system_event(&app_handle, &session_id, text);
+                    return Ok(session_id);
+                }
                 SlashCommand::Custom(name) => {
                     // 命令目录里的名字（TUI/REPL 同名）先走 GUI 分发；GUI 还没接入
                     // 的继续找项目自定义命令文件——用户放了 /sessions.md 时应当真的
@@ -1539,6 +1547,20 @@ pub(crate) async fn get_messages(
             }),
         })
         .collect())
+}
+
+/// 用户实际打出的斜杠命令名（去掉 `/`、参数与大小写）。
+///
+/// 只在「同一个枚举值对应多个名字、而它们的 GUI 行为不同」时分叉用：
+/// `/status` 本地读状态、`/progress` 展开成进度仪表盘提示词，两者都解析成
+/// `SlashCommand::Progress`，光看枚举分不开。
+fn slash_local_name(message: &str) -> String {
+    message
+        .trim_start()
+        .strip_prefix('/')
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or("")
+        .to_lowercase()
 }
 
 /// 取出 E4 队列中的下一条消息并通知前端发起新一轮。

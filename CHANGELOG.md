@@ -6,6 +6,17 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.544] — 2026-11-03
+
+两项架构层改进（对齐 Pi 的会话模型与命令面）：会话持久化从「线性消息数组」升级为**条目级日志**（树形分支 + 压缩 + 上下文编辑 + 标签，JSONL v2），并支持直接导入 Pi v1–v3 会话；斜杠命令目录上移到 core，成为 TUI / REPL / GUI 的**单一事实源**，GUI 里此前「列得出、按不动」的命令真正接通。
+
+### 特性
+
+- **条目级会话日志 + Pi 会话互通**（`crates/sinocode-core/src/session_entry_log.rs`（新）、`crates/sinocode-core/src/session_store/mod.rs`、`crates/sinocode-core/src/lib.rs`）：此前会话只在消息数组上做压缩快照，历史分支、上下文编辑无法表达，也读不进 Pi 的会话文件。现在持久化格式升级为条目日志（`SESSION_JSONL_VERSION` 1 → 2）：每条消息/压缩/分支摘要/上下文编辑/标签/模型切换/推理档位切换/会话信息都是带 `id` + `parent_id` 的独立条目，`leaf` 指向活动路径，新写入以父指针追加，天然支持树形分支与回溯；压缩条目以 `first_kept_entry_id` 截断早期消息且**保留被压缩原文**，`context_edit` 为追加式编辑（`replacement = null` 删除、有值替换），原始条目不被覆盖，可审计。导入侧放宽到 v3 且自动识别 Pi 形状（`type`/`parentId`/`firstKeptEntryId` 等），把 Pi 的 `toolCall`/`toolResult`/图片块/thinking 映射为本项目消息结构；CLI `/import` 因此可直接导入 Pi 会话，`/export` 产物可被 Pi 读取。新增单测覆盖活动路径分支、压缩截断、context_edit 追加语义、Pi v3 解析、压缩往返、未来版本拒绝、未知条目跳过。
+- **斜杠命令目录上移到 core，三端共用一张表**（`crates/sinocode-core/src/slash_catalog.rs`（新）、`crates/sinocode-cli/src/tui/commands.rs`、`gui/src-tauri/src/commands/slash.rs`（新）、`gui/src-tauri/src/commands/chat.rs`、`gui/src/components/ChatPanel.tsx`）：命令名、别名、分类、描述、用法、执行方式此前 TUI 与 GUI 各写一份，已经出现「GUI 的 /help 列了命令却按不下去」的漂移。现在目录集中在 `sinocode_core::slash_catalog`，TUI 只保留执行分发与文案包装（`tui/commands.rs` 精简约 860 行），GUI 新增 `commands::slash` 分发：`/help`、`/sessions`、`/session`、`/resume`、`/new`、`/fork`、`/tree`、`/checkpoints`、`/name` 在 GUI 里真正执行，下拉只列「GUI 真能执行」的命令，未接入的命令按下去给出准确指引而不是冒充未知命令；会话切换、历史面板、标签改名经 `slash-ui` 事件交回前端唯一真相处理，`/resume` 与历史下拉复用同一条加载路径（运行中切会话的统一拦截不再两处各写一套），`/rewind list` 与 `/checkpoints` 共用同一份清单文本。
+
+验证：`cargo clippy --workspace --all-targets` 无 error；`cargo test --workspace --lib --bins` 全过（含新增条目日志 7 例与 Pi v3 导入端到端 1 例）；GUI `npm run build`（tsc + vite）通过；CLI 与 NSIS 安装包均由 GNU 工具链重新构建并嵌入 1.0.544。
+
 ## [1.0.543] — 2026-11-03
 
 一轮「会话恢复」修复 + 两项 TUI 阅读体验改进：`/resume` 列表只列完整任务会话，续接片段合并回根会话；历史里的工具调用不再退化成「工具调用准备中…」；注入的检索上下文不再冒充用户指令；TUI 的 markdown 结论按块级/行内语法渲染，结论块前用绿色双线与任务过程分隔；**文件改动在 TUI 与 REPL 里像 Claude Code 那样默认直接画出来**（行号 + 绿/红底色条 + 增删统计）。

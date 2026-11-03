@@ -50,13 +50,36 @@ enum Route {
     /// `/fast` `/normal` `/high` `/ultra`：固定档位
     Effort(&'static str),
     Context,
-    Status,
     Find,
     Diff,
     ToolsAudit,
     Doctor,
     History,
     Changelog,
+    /// `/trust [status|off]`
+    Trust,
+    /// `/untrust`（等价 /trust off）
+    Untrust,
+    /// `/permissions [list|mode|add|remove|clear|tool|whitelist]`
+    Permissions,
+    /// `/sandbox [strict|network] [on|off]`
+    Sandbox,
+    /// `/add-dir <路径>`
+    AddDir,
+    /// `/mcp`
+    Mcp,
+    /// `/hooks`
+    Hooks,
+    /// `/agents`
+    Agents,
+    /// `/config [set <键> <值>]`
+    Config,
+    /// `/theme`
+    Theme,
+    /// `/hotkeys`
+    Hotkeys,
+    /// `/copy`
+    Copy,
 }
 
 /// 命令名 → 分发目标。表驱动，守卫测试据此核对「每条路由的名字都在目录里」。
@@ -79,13 +102,24 @@ const ROUTES: &[(&str, Route)] = &[
     ("high", Route::Effort("high")),
     ("ultra", Route::Effort("xhigh")),
     ("context", Route::Context),
-    ("status", Route::Status),
     ("find", Route::Find),
     ("diff", Route::Diff),
     ("tools-audit", Route::ToolsAudit),
     ("doctor", Route::Doctor),
     ("history", Route::History),
     ("changelog", Route::Changelog),
+    ("trust", Route::Trust),
+    ("untrust", Route::Untrust),
+    ("permissions", Route::Permissions),
+    ("sandbox", Route::Sandbox),
+    ("add-dir", Route::AddDir),
+    ("mcp", Route::Mcp),
+    ("hooks", Route::Hooks),
+    ("agents", Route::Agents),
+    ("config", Route::Config),
+    ("theme", Route::Theme),
+    ("hotkeys", Route::Hotkeys),
+    ("copy", Route::Copy),
 ];
 
 fn route(name: &str) -> Option<Route> {
@@ -105,6 +139,9 @@ struct UiCommand<'a> {
     session_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<&'a str>,
+    /// 面板类动作的参数（目前只用来带设置页标签 id）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<&'a str>,
 }
 
 fn send_ui(
@@ -120,6 +157,20 @@ fn send_ui(
             action,
             session_id,
             title,
+            value: None,
+        },
+    );
+}
+
+fn send_ui_value(app: &tauri::AppHandle, action: &'static str, value: &str) {
+    use tauri::Emitter;
+    let _ = app.emit(
+        "slash-ui",
+        UiCommand {
+            action,
+            session_id: None,
+            title: None,
+            value: Some(value),
         },
     );
 }
@@ -342,7 +393,6 @@ pub(crate) async fn dispatch(
         Route::Think => return think_action(state, app, session_id, args).await,
         Route::Effort(level) => return apply_effort(state, app, session_id, level).await,
         Route::Context => context_text(&state).await,
-        Route::Status => status_text(&state).await,
         Route::Find => {
             // 正文只在对话面板里有实例（滚动位置、渲染后的条目都在前端），
             // 后端翻事件流找不到用户此刻看到的那条消息，所以交给前端跳转。
@@ -359,6 +409,31 @@ pub(crate) async fn dispatch(
         Route::Doctor => doctor_text(&state).await,
         Route::History => history_text(&state, args).await,
         Route::Changelog => changelog_text(&state).await,
+        Route::Trust => return trust_action(state, app, session_id, args, false).await,
+        Route::Untrust => return trust_action(state, app, session_id, args, true).await,
+        Route::Permissions => return permissions_action(state, app, session_id, args).await,
+        Route::Sandbox => return sandbox_action(state, app, session_id, args).await,
+        Route::AddDir => add_dir_text(&state, args).await,
+        Route::Mcp => return mcp_action(state, app, session_id).await,
+        Route::Hooks => return hooks_action(state, app, session_id).await,
+        Route::Agents => agents_text(&state).await,
+        Route::Config => return config_action(state, app, session_id, args).await,
+        Route::Theme => {
+            // 主题的真相在前端（ThemeContext 决定渲染并记进 localStorage），
+            // 后端自己算一份"下一个主题"就会和状态栏按钮各切各的。
+            send_ui(app, "toggle-theme", None, None);
+            "🌓 已切换界面主题（深色 → 浅色 → 高对比度循环，和状态栏的主题按钮同一个开关）。"
+                .to_string()
+        }
+        Route::Hotkeys => {
+            send_ui(app, "open-command-palette", None, None);
+            hotkeys_text()
+        }
+        Route::Copy => {
+            // 复制走前端：剪贴板 API 只在 WebView 里有，正文也在前端渲染着。
+            send_ui(app, "copy-last-reply", None, None);
+            "📋 已请求复制最近一条助手回复（没有可复制内容时界面会提示）。".to_string()
+        }
     };
     emit_system_event(app, session_id, notice);
     Outcome::Handled
@@ -877,7 +952,10 @@ async fn context_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
 }
 
 /// `/status`：模型、模式、会话、Token 与项目根
-async fn status_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+///
+/// `chat.rs` 的 `SlashCommand::Progress` 臂也调它：`/status` 这个名字在 core 枚举里
+/// 是提示词类命令，分发器只会收到枚举不认识的名字，所以那条臂才是 GUI 的实际入口。
+pub(crate) async fn status_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
     let (model, provider_name) = {
         let config = state.config.read().await;
         (
@@ -1062,6 +1140,833 @@ async fn changelog_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
     s
 }
 
+// ── 工作区与安全 ──────────────────────────────────────────────
+
+/// 设置页标签 id，与 `gui/src/components/Settings.tsx` 的 `TabId` 同名。
+/// 前端只认名单内的值（名单外的停在当前标签），守卫测试再挡住拼错的常量。
+const SETTINGS_TAB_SECURITY: &str = "security";
+const SETTINGS_TAB_MCP: &str = "mcp";
+const SETTINGS_TAB_HOOKS: &str = "hooks";
+const SETTINGS_TAB_MODEL: &str = "model";
+
+/// 让前端把设置页打开并停在指定标签上
+fn open_settings(app: &tauri::AppHandle, tab: &str) {
+    send_ui_value(app, "open-settings-tab", tab);
+}
+
+/// `/trust` 想做的三件事：看状态、授予、撤销
+enum TrustOp {
+    Status,
+    Grant,
+    Revoke,
+}
+
+/// `/trust [status|off]` 与 `/untrust`
+///
+/// 授予/撤销复用设置页与信任门那两条命令（写完会热重载插件运行时），
+/// 不在这里另起一套信任存储，否则设置页读到的还是旧值。
+async fn trust_action(
+    state: tauri::State<'_, Arc<AppState>>,
+    app: &tauri::AppHandle,
+    session_id: &str,
+    args: &str,
+    untrust: bool,
+) -> Outcome {
+    let root = crate::commands::util::get_project_root(&state).await;
+    let arg = args.trim().to_lowercase();
+    let op = if untrust || arg == "off" || arg == "untrust" {
+        TrustOp::Revoke
+    } else if arg.is_empty() || arg == "status" {
+        TrustOp::Status
+    } else {
+        TrustOp::Grant
+    };
+    let notice = match op {
+        TrustOp::Status => {
+            let status = sinocode_core::workspace_trust_status(std::path::Path::new(&root));
+            let hint = if status == sinocode_core::TrustStatus::Trusted {
+                "项目内 hooks / 扩展 / MCP 会加载。"
+            } else {
+                "未信任：只加载全局资源。用 /trust 授予，/trust off 撤销。"
+            };
+            format!("🛡 工作区：{root}\n信任状态：{status}\n{hint}")
+        }
+        TrustOp::Grant => match crate::commands::plugins::trust_current_workspace(state.clone()).await
+        {
+            Ok(()) => format!(
+                "🛡 已信任工作区：{root}\n项目内 hooks / 扩展 / MCP 已热重载生效；项目级 config.toml 属启动期配置，需下次启动应用。"
+            ),
+            Err(e) => format!("❌ 信任失败：{e}"),
+        },
+        TrustOp::Revoke => {
+            match crate::commands::plugins::untrust_current_workspace(state.clone()).await {
+                Ok(()) => format!(
+                    "🛡 已撤销工作区信任：{root}\n项目内 hooks / 扩展 / MCP 已卸载，只保留全局资源。"
+                ),
+                Err(e) => format!("❌ 撤销信任失败：{e}"),
+            }
+        }
+    };
+    emit_system_event(app, session_id, notice);
+    Outcome::Handled
+}
+
+const PERMISSIONS_USAGE: &str = "用法：\n  /permissions                                  当前权限与「始终允许」列表\n  /permissions mode <strict|recommended|relaxed|full>  切换权限模式\n  /permissions add <allow|deny|ask> <规则>           增删规则\n  /permissions remove <allow|deny|ask> <规则>\n  /permissions clear [allow|deny|ask]\n  /permissions tool <工具名> [auto|confirm|deny|clear]  per-tool 策略\n  /permissions whitelist [add|remove|clear] <命令>       命令白名单";
+
+/// GUI 侧的权限只有两个真实存储：
+/// - `config.toml`：权限模式、per-tool 策略、命令白名单（设置页同一份，写下去即热生效）
+/// - `approval_rules.json`：沙箱「始终允许」命令（按项目隔离）
+///
+/// TUI/REPL 的 allow/deny/ask 列表在 `~/.sinocode/permissions.json`，GUI 的执行链
+/// 不读那一份，所以 `deny` / `ask` 在这里只说清去哪改，不谎称已经拦住了。
+async fn permissions_action(
+    state: tauri::State<'_, Arc<AppState>>,
+    app: &tauri::AppHandle,
+    session_id: &str,
+    args: &str,
+) -> Outcome {
+    let parts: Vec<&str> = args.splitn(3, ' ').collect();
+    let sub = parts
+        .first()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("list");
+    let second = parts.get(1).copied().unwrap_or("").trim();
+    let third = parts.get(2).copied().unwrap_or("").trim();
+    let notice = match sub {
+        "list" | "show" => {
+            open_settings(app, SETTINGS_TAB_SECURITY);
+            permissions_text(&state).await
+        }
+        "mode" => set_permission_mode(&state, second).await,
+        "add" | "remove" => {
+            if third.is_empty() {
+                format!("用法：/permissions {sub} <allow|deny|ask> <规则>\n示例：/permissions {sub} allow git status")
+            } else if matches!(second, "deny" | "ask") {
+                cli_side_rules_notice(second, third)
+            } else if second != "allow" {
+                format!(
+                    "未知列表：{second}\nGUI 这侧写得动的是 allow（本项目的「始终允许」）；deny/ask 只存在于 CLI/TUI 的 permissions.json。\n{PERMISSIONS_USAGE}"
+                )
+            } else {
+                edit_approval_rule(&state, sub == "add", third).await
+            }
+        }
+        "clear" => {
+            if matches!(second, "deny" | "ask") {
+                cli_side_rules_notice(second, "*")
+            } else {
+                clear_approval_rules(&state, second).await
+            }
+        }
+        "tool" => edit_tool_permission(&state, second, third).await,
+        "whitelist" => edit_command_whitelist(&state, second, third).await,
+        other => format!("未知子命令：permissions {other}\n{PERMISSIONS_USAGE}"),
+    };
+    emit_system_event(app, session_id, notice);
+    Outcome::Handled
+}
+
+/// deny/ask 列表：GUI 不读 `permissions.json`，说清去哪改，别给假承诺
+fn cli_side_rules_notice(list_name: &str, rule: &str) -> String {
+    format!(
+        "⚠️ GUI 的执行链不读 ~/.sinocode/permissions.json 里的 {list_name} 列表（那条通道只有 CLI/TUI 生效）。\n这条 {list_name} 操作（规则「{rule}」）不会改变 GUI 的执行行为，这里也不会替你写它。\n可以做的：/permissions tool <工具名> deny 拦整个工具，/permissions whitelist 限制可执行命令，或在终端里改 {list_name} 列表。"
+    )
+}
+
+/// `/permissions` 现状：模式 + 「始终允许」+ per-tool 策略 + 白名单 + 沙箱开关
+async fn permissions_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+    let (mode, tools, allowed, strict, network) = {
+        let config = state.config.read().await;
+        (
+            config.agent.permission_mode.clone(),
+            config
+                .agent
+                .tool_permissions
+                .iter()
+                .map(|(name, policy)| format!("{name}={}", policy_label(policy)))
+                .collect::<Vec<String>>(),
+            config.general.allowed_commands.clone(),
+            config.sandbox.strict_mode,
+            config.sandbox.network_enabled,
+        )
+    };
+    let rules = state
+        .sandbox_guard
+        .read()
+        .await
+        .permissions()
+        .list_persistent_rules();
+    let mut s = String::from("🔐 权限\n");
+    s.push_str(&format!("  权限模式：{mode}\n"));
+    s.push_str(&format!(
+        "  严格模式={} 网络访问={}\n",
+        on_off(strict),
+        on_off(network)
+    ));
+    s.push_str(&format!("  「始终允许」（本项目，{} 条）：\n", rules.len()));
+    if rules.is_empty() {
+        s.push_str("    （空）\n");
+    }
+    for rule in rules.iter().take(20) {
+        s.push_str(&format!("    + {}（{}）\n", rule.pattern, rule.operation));
+    }
+    if rules.len() > 20 {
+        s.push_str(&format!("    … 还有 {} 条\n", rules.len() - 20));
+    }
+    s.push_str(&format!("  per-tool 策略（{} 条）：\n", tools.len()));
+    if tools.is_empty() {
+        s.push_str("    （未单独设置，按权限模式判定）\n");
+    }
+    for line in tools.iter().take(20) {
+        s.push_str(&format!("    - {line}\n"));
+    }
+    if allowed.is_empty() {
+        s.push_str("  命令白名单：未限制（空列表 = 不限制）\n");
+    } else {
+        s.push_str(&format!(
+            "  命令白名单（{} 条）：{}\n",
+            allowed.len(),
+            allowed
+                .iter()
+                .take(12)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    s.push_str("存储：模式/策略/白名单在 config.toml，「始终允许」在 ~/.sinocode/approval_rules.json，均与设置页「安全与沙箱」同一份；改完立即生效。");
+    s
+}
+
+fn policy_label(policy: &sinocode_tools::types::PermissionPolicy) -> &'static str {
+    use sinocode_tools::types::PermissionPolicy as P;
+    match policy {
+        P::Auto => "auto",
+        P::Confirm => "confirm",
+        P::Deny => "deny",
+    }
+}
+
+fn on_off(value: bool) -> &'static str {
+    if value {
+        "开"
+    } else {
+        "关"
+    }
+}
+
+/// `/permissions mode <x>`：唯一写入口仍是 `config::set_config`（含执行器热同步）
+async fn set_permission_mode(state: &tauri::State<'_, Arc<AppState>>, target: &str) -> String {
+    if target.is_empty() {
+        let current = state.config.read().await.agent.permission_mode.clone();
+        return format!(
+            "当前权限模式：{current}\n可选：strict（全部工具需确认）/ recommended（高风险才确认）/ relaxed（仅 Dangerous 级确认）/ full（全自动放行，谨慎）"
+        );
+    }
+    if !matches!(target, "strict" | "recommended" | "relaxed" | "full") {
+        return format!("无效权限模式：{target}（可选 strict/recommended/relaxed/full）");
+    }
+    match crate::commands::config::set_config(
+        state.clone(),
+        "permission_mode".to_string(),
+        target.to_string(),
+    )
+    .await
+    {
+        Ok(()) => format!("✓ 权限模式已设为 {target}（config.toml 已写入，设置页「安全与沙箱」同步，下一条工具调用起生效）"),
+        Err(e) => format!("❌ 切换权限模式失败：{e}"),
+    }
+}
+
+/// 增删「始终允许」：写沙箱持久规则（`add_persistent_rule` 内部即落盘）
+async fn edit_approval_rule(
+    state: &tauri::State<'_, Arc<AppState>>,
+    add: bool,
+    rule: &str,
+) -> String {
+    let root = crate::commands::util::get_project_root(state).await;
+    let mut guard = state.sandbox_guard.write().await;
+    if add {
+        if guard
+            .permissions()
+            .list_persistent_rules()
+            .iter()
+            .any(|r| r.pattern == rule)
+        {
+            return format!("规则已存在：{rule}（本项目「始终允许」里已有这条）");
+        }
+        guard.permissions_mut().add_persistent_rule(
+            rule.to_string(),
+            "CommandExecute".to_string(),
+            root,
+        );
+        return format!("✓ 已加入「始终允许」：{rule}\n（写入 ~/.sinocode/approval_rules.json，按项目隔离，重启后仍有效）");
+    }
+    if guard.permissions_mut().remove_persistent_rule(rule) {
+        format!("✓ 已移除「始终允许」：{rule}")
+    } else {
+        format!("没找到这条规则：{rule}\n用 /permissions 看当前列表。")
+    }
+}
+
+async fn clear_approval_rules(state: &tauri::State<'_, Arc<AppState>>, list_name: &str) -> String {
+    if !list_name.is_empty() && list_name != "allow" {
+        return format!("用法：/permissions clear [allow|deny|ask]（未知列表：{list_name}）");
+    }
+    let mut guard = state.sandbox_guard.write().await;
+    let count = guard.permissions().list_persistent_rules().len();
+    guard.permissions_mut().clear_persistent_rules();
+    format!("✓ 已清空本项目「始终允许」的 {count} 条规则（approval_rules.json 已写回）")
+}
+
+/// `/permissions tool`：per-tool 策略整表读写（set_config 的 tool_permissions 是全量替换）
+async fn edit_tool_permission(
+    state: &tauri::State<'_, Arc<AppState>>,
+    name: &str,
+    policy: &str,
+) -> String {
+    let current: Vec<(String, String)> = {
+        let config = state.config.read().await;
+        config
+            .agent
+            .tool_permissions
+            .iter()
+            .map(|(k, v)| (k.clone(), policy_label(v).to_string()))
+            .collect()
+    };
+    if name.is_empty() {
+        if current.is_empty() {
+            return "（未设置 per-tool 策略，全部按权限模式判定）\n用法：/permissions tool <工具名> <auto|confirm|deny|clear>".to_string();
+        }
+        let mut s = format!("per-tool 策略（{} 条）：\n", current.len());
+        for (tool, value) in &current {
+            s.push_str(&format!("  {tool}={value}\n"));
+        }
+        s.push_str("修改：/permissions tool <工具名> <auto|confirm|deny>，clear 恢复默认。");
+        return s;
+    }
+    let mut map: serde_json::Map<String, serde_json::Value> = current
+        .into_iter()
+        .map(|(tool, value)| (tool, serde_json::Value::String(value)))
+        .collect();
+    if policy.is_empty() || policy.eq_ignore_ascii_case("clear") {
+        map.remove(name);
+    } else {
+        if !matches!(policy.to_lowercase().as_str(), "auto" | "confirm" | "deny") {
+            return format!("无效策略：{policy}（可选 auto/confirm/deny，或 clear 恢复默认）");
+        }
+        map.insert(
+            name.to_string(),
+            serde_json::Value::String(policy.to_lowercase()),
+        );
+    }
+    let json = serde_json::Value::Object(map).to_string();
+    match crate::commands::config::set_config(
+        state.clone(),
+        "tool_permissions".to_string(),
+        json,
+    )
+    .await
+    {
+        Ok(()) => format!(
+            "✓ 工具「{name}」策略已设为 {}\n（写入 config.toml，与设置页「工具权限」共用；下一条消息起生效）",
+            if policy.is_empty() || policy.eq_ignore_ascii_case("clear") { "默认（清除单独设置）" } else { policy }
+        ),
+        Err(e) => format!("❌ 设置工具策略失败：{e}"),
+    }
+}
+
+/// `/permissions whitelist`：可执行命令白名单（空列表 = 不限制），写下去热同步执行器
+async fn edit_command_whitelist(
+    state: &tauri::State<'_, Arc<AppState>>,
+    sub: &str,
+    rest: &str,
+) -> String {
+    let current: Vec<String> = state.config.read().await.general.allowed_commands.clone();
+    match sub {
+        "" | "list" => {
+            if current.is_empty() {
+                return "命令白名单：未限制（空列表 = 不限制可执行命令）\n用法：/permissions whitelist add <命令>（支持 * 通配，如 \"git *\"）".to_string();
+            }
+            let mut s = format!("命令白名单（{} 条）：\n", current.len());
+            for cmd in &current {
+                s.push_str(&format!("  + {cmd}\n"));
+            }
+            s.push_str("修改：/permissions whitelist add|remove <命令>，clear 清空（= 不限制）。");
+            s
+        }
+        "add" | "remove" => {
+            if rest.is_empty() {
+                return format!(
+                    "用法：/permissions whitelist {sub} <命令>（支持 * 通配，如 \"git *\"）"
+                );
+            }
+            let mut list = current.clone();
+            if sub == "add" {
+                if list.iter().any(|c| c == rest) {
+                    return format!("白名单里已有这条：{rest}");
+                }
+                list.push(rest.to_string());
+            } else {
+                let before = list.len();
+                list.retain(|c| c != rest);
+                if list.len() == before {
+                    return format!("没找到这条：{rest}");
+                }
+            }
+            let message = if sub == "add" {
+                format!("✓ 已加入白名单「{rest}」")
+            } else {
+                format!("✓ 已从白名单移除「{rest}」")
+            };
+            apply_whitelist(state, list, message).await
+        }
+        "clear" => {
+            apply_whitelist(
+                state,
+                Vec::new(),
+                "✓ 已清空命令白名单（= 不限制）".to_string(),
+            )
+            .await
+        }
+        other => format!("未知子命令：whitelist {other}。可用：list / add / remove / clear"),
+    }
+}
+
+/// 白名单整表写回 `set_config`（它同时热同步执行器，避免只有磁盘有新版）
+async fn apply_whitelist(
+    state: &tauri::State<'_, Arc<AppState>>,
+    list: Vec<String>,
+    message: String,
+) -> String {
+    let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string());
+    match crate::commands::config::set_config(state.clone(), "allowed_commands".to_string(), json)
+        .await
+    {
+        Ok(()) => {
+            format!("{message}\n（写入 config.toml 并热同步执行器，立即生效；空列表 = 不限制）")
+        }
+        Err(e) => format!("❌ 更新命令白名单失败：{e}"),
+    }
+}
+
+/// `/sandbox`：严格模式与网络访问（与设置页共用 config.toml，写下去即重建守卫）
+async fn sandbox_action(
+    state: tauri::State<'_, Arc<AppState>>,
+    app: &tauri::AppHandle,
+    session_id: &str,
+    args: &str,
+) -> Outcome {
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    let notice = match parts.as_slice() {
+        [] | ["status"] => {
+            open_settings(app, SETTINGS_TAB_SECURITY);
+            sandbox_text(&state).await
+        }
+        [field, value] => {
+            let key = match field.to_ascii_lowercase().as_str() {
+                "strict" => Some("strict_mode"),
+                "network" => Some("network_enabled"),
+                _ => None,
+            };
+            let on = match value.to_ascii_lowercase().as_str() {
+                "on" | "true" | "开" => Some("true"),
+                "off" | "false" | "关" => Some("false"),
+                _ => None,
+            };
+            match (key, on) {
+                (None, _) => format!(
+                    "未知字段：{field}（可选 strict/network）\n用法：/sandbox [strict|network] [on|off]"
+                ),
+                (Some(_), None) => format!("无效值：{value}（on/off）"),
+                (Some(key), Some(on)) => {
+                    match crate::commands::config::set_config(
+                        state.clone(),
+                        key.to_string(),
+                        on.to_string(),
+                    )
+                    .await
+                    {
+                        Ok(()) => format!(
+                            "✓ 沙箱 {field} 已设为 {on}（config.toml 已写入，沙箱守卫即时重建，立即生效；设置页「安全与沙箱」同步）"
+                        ),
+                        Err(e) => format!("❌ 设置沙箱项失败：{e}"),
+                    }
+                }
+            }
+        }
+        other => format!(
+            "用法：/sandbox [strict|network] [on|off]（当前参数：{other:?}）\n严格模式 = 白名单外命令需审批、越界路径硬拒；网络关 = web 工具硬拒。"
+        ),
+    };
+    emit_system_event(app, session_id, notice);
+    Outcome::Handled
+}
+
+async fn sandbox_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+    let (strict, network) = {
+        let config = state.config.read().await;
+        (config.sandbox.strict_mode, config.sandbox.network_enabled)
+    };
+    let root = crate::commands::util::get_project_root(state).await;
+    let patterns = sinocode_core::path_allowlist::load(std::path::Path::new(&root));
+    format!(
+        "🧱 沙箱\n  严格模式 (strict)：{}\n  网络访问 (network)：{}\n  路径白名单（{} 条，存 {}）\n\n切换：/sandbox strict on|off　/sandbox network on|off\n严格模式 = 白名单外命令需审批、越界路径硬拒；网络关 = web 工具硬拒。",
+        on_off(strict),
+        on_off(network),
+        patterns.len(),
+        sinocode_core::path_allowlist::file_for(std::path::Path::new(&root)).display()
+    )
+}
+
+/// `/add-dir <路径>`：会话内放行 + 持久化到项目路径白名单（与 TUI 同一个文件）
+async fn add_dir_text(state: &tauri::State<'_, Arc<AppState>>, args: &str) -> String {
+    let raw = args.trim();
+    if raw.is_empty() {
+        return "用法：/add-dir <路径>\n把目录加入工具路径白名单：本会话立即生效，并持久化到项目 `.sinocode/path_allowlist.json`。"
+            .to_string();
+    }
+    let root = crate::commands::util::get_project_root(state).await;
+    let candidate = std::path::PathBuf::from(raw);
+    let absolute = if candidate.is_absolute() {
+        candidate
+    } else {
+        std::path::Path::new(&root).join(candidate)
+    };
+    let canonical = absolute.canonicalize().unwrap_or(absolute);
+    if !canonical.exists() {
+        return format!("❌ 目录不存在：{}", canonical.display());
+    }
+    let pattern = format!("{}/**", canonical.display());
+    // 先让本会话生效，再落盘：落盘失败时话要说清「只在这轮对话里放行」
+    state.executor.context().allow_path(&pattern);
+    let project = std::path::Path::new(&root);
+    let mut patterns = sinocode_core::path_allowlist::load(project);
+    if !patterns.iter().any(|p| p == &pattern) {
+        patterns.push(pattern.clone());
+        if let Err(e) = sinocode_core::path_allowlist::save(project, &patterns) {
+            return format!(
+                "⚠️ 已在本会话放行 {}，但持久化失败：{e}",
+                canonical.display()
+            );
+        }
+    }
+    format!(
+        "📂 已把目录加入路径白名单：{}\n（模式：{pattern}，跨会话生效；/sandbox 看现状）",
+        canonical.display()
+    )
+}
+
+/// `/mcp`：列 GUI 的 MCP 存储并打开设置页对应标签
+async fn mcp_action(
+    state: tauri::State<'_, Arc<AppState>>,
+    app: &tauri::AppHandle,
+    session_id: &str,
+) -> Outcome {
+    open_settings(app, SETTINGS_TAB_MCP);
+    let text = mcp_text(&state).await;
+    emit_system_event(app, session_id, text);
+    Outcome::Handled
+}
+
+/// JSON 里某个字段的条目数：对象算键数、数组算元素数，读不到/格式不对返回 None。
+/// （`mcpServers` 是对象，GUI 的 `hooks.json` 写的是数组，两种都得认）
+fn json_entries_len(path: &std::path::Path, field: &str) -> Option<usize> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let node = value.get(field)?;
+    if let Some(map) = node.as_object() {
+        return Some(map.len());
+    }
+    node.as_array().map(|items| items.len())
+}
+
+async fn mcp_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+    let root = crate::commands::util::get_project_root(state).await;
+    let servers = crate::commands::mcp::load_mcp_configs().await;
+    let store = crate::commands::mcp::mcp_config_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|e| format!("(不可用：{e})"));
+    let mut s = String::from("🔌 MCP 服务器\n");
+    s.push_str(&format!("  GUI 存储：{store}\n"));
+    s.push_str(&format!("  已配置：{} 个\n", servers.len()));
+    for cfg in &servers {
+        s.push_str(&format!(
+            "    {} {name}：{command} {args}\n",
+            if cfg.auto_connect { "▶" } else { "⏸" },
+            name = cfg.name,
+            command = cfg.command,
+            args = cfg.args.join(" ")
+        ));
+    }
+    if servers.is_empty() {
+        s.push_str("    （空）在设置页「MCP 服务器」里添加。\n");
+    }
+    let mut extras: Vec<String> = Vec::new();
+    for rel in [".mcp.json", ".sinocode/mcp.json", ".claude/mcp.json"] {
+        let path = std::path::Path::new(&root).join(rel);
+        if path.exists() {
+            let count = json_entries_len(&path, "mcpServers")
+                .map(|n| format!("{n} 个服务器"))
+                .unwrap_or_else(|| "解析不到 mcpServers".to_string());
+            extras.push(format!("    {}（{count}）", path.display()));
+        }
+    }
+    if !extras.is_empty() {
+        s.push_str("  项目里另有（走插件/Claude 兼容层加载，GUI 那份列表不读写它们）：\n");
+        s.push_str(&extras.join("\n"));
+        s.push('\n');
+    }
+    s.push_str("连接状态、工具数与启停在设置页「MCP 服务器」标签里管理（已为你打开）。");
+    s
+}
+
+/// `/hooks`：运行时已注册的 hooks + 配置文件来源，并打开设置页对应标签
+async fn hooks_action(
+    state: tauri::State<'_, Arc<AppState>>,
+    app: &tauri::AppHandle,
+    session_id: &str,
+) -> Outcome {
+    open_settings(app, SETTINGS_TAB_HOOKS);
+    let text = hooks_text(&state).await;
+    emit_system_event(app, session_id, text);
+    Outcome::Handled
+}
+
+async fn hooks_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+    let registered: Vec<String> = {
+        let runtime = state.plugin_runtime.read().await;
+        let manager = runtime.hook_manager().read().await;
+        manager
+            .list_hooks()
+            .iter()
+            .map(|h| {
+                format!(
+                    "    {} {name}（{event}）\n",
+                    if h.enabled { "▶" } else { "⏸" },
+                    name = h.name,
+                    event = format!("{:?}", h.event)
+                )
+            })
+            .collect()
+    };
+    let mut s = String::from("🪝 Hooks\n");
+    s.push_str(&format!("  已注册进运行时：{} 个\n", registered.len()));
+    s.push_str(&registered.iter().take(25).cloned().collect::<String>());
+    if registered.len() > 25 {
+        s.push_str(&format!("    … 还有 {} 个\n", registered.len() - 25));
+    }
+    let root = crate::commands::util::get_project_root(state).await;
+    let mut files: Vec<String> = Vec::new();
+    for rel in [
+        ".sinocode/settings.json",
+        ".claude/settings.json",
+        ".sinocode/hooks/hooks.json",
+    ] {
+        let path = std::path::Path::new(&root).join(rel);
+        if let Some(n) = json_entries_len(&path, "hooks") {
+            files.push(format!("    {}（{n} 个 hook）", path.display()));
+        } else if path.exists() {
+            files.push(format!("    {}（存在，未配置 hooks 字段）", path.display()));
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        for rel in ["settings.json", "hooks/hooks.json"] {
+            let path = home.join(".sinocode").join(rel);
+            if let Some(n) = json_entries_len(&path, "hooks") {
+                files.push(format!("    {}（{n} 个 hook）", path.display()));
+            } else if path.exists() {
+                files.push(format!("    {}（存在，未配置 hooks 字段）", path.display()));
+            }
+        }
+    }
+    s.push_str("  配置文件：\n");
+    if files.is_empty() {
+        s.push_str("    （没有找到 hooks 配置文件）\n");
+    } else {
+        s.push_str(&files.join("\n"));
+        s.push('\n');
+    }
+    s.push_str(
+        "编辑与新增在设置页「Hooks」标签（已为你打开）；项目级 hooks 需要工作区受信任（/trust）。",
+    );
+    s
+}
+
+/// `/agents`：扫自定义 Agent 目录（与 TUI 同一套路径）
+async fn agents_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+    let root = crate::commands::util::get_project_root(state).await;
+    let project = std::path::Path::new(&root);
+    let mut dirs = vec![
+        project.join(".sinocode").join("agents"),
+        project.join(".claude").join("agents"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join(".sinocode").join("agents"));
+    }
+    let mut s = String::from("🤖 自定义 Agent\n");
+    let mut total = 0usize;
+    for dir in &dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                let ext = path.extension().and_then(|e| e.to_str())?;
+                if matches!(ext, "md" | "toml" | "yaml" | "yml") {
+                    path.file_stem()
+                        .map(|stem| stem.to_string_lossy().to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        names.sort();
+        if names.is_empty() {
+            continue;
+        }
+        total += names.len();
+        s.push_str(&format!("  {}（{}）：\n", dir.display(), names.len()));
+        for name in names.iter().take(20) {
+            s.push_str(&format!("    - {name}\n"));
+        }
+        if names.len() > 20 {
+            s.push_str(&format!("    … 还有 {} 个\n", names.len() - 20));
+        }
+    }
+    if total == 0 {
+        s.push_str("  未找到自定义 Agent 定义（.sinocode/agents、.claude/agents 或 ~/.sinocode/agents）。\n");
+    }
+    s.push_str("运行中的子代理在「子智能体视图」看（Ctrl+Shift+A）。");
+    s
+}
+
+// ── 配置与界面 ────────────────────────────────────────────────
+
+/// `/config`：无参看现状并打开设置页；`set <键> <值>` 走 GUI 唯一的写入口 `set_config`
+async fn config_action(
+    state: tauri::State<'_, Arc<AppState>>,
+    app: &tauri::AppHandle,
+    session_id: &str,
+    args: &str,
+) -> Outcome {
+    let rest = args.trim();
+    let notice = if rest.is_empty() || rest == "list" {
+        open_settings(app, SETTINGS_TAB_MODEL);
+        config_text(&state).await
+    } else {
+        let mut parts = rest.split_whitespace();
+        match parts.next() {
+            Some("set") | Some("s") => {
+                let key = parts.next().unwrap_or("").to_string();
+                let value = parts.next().unwrap_or("").to_string();
+                let scope = parts.next().unwrap_or("");
+                if key.is_empty() || value.is_empty() {
+                    format!(
+                        "用法：/config set <键> <值>\n{CONFIG_KEY_HINT}\nGUI 的作用域固定为用户级 config.toml（与设置页同一份），不接受 CLI 的 --scope。"
+                    )
+                } else if !scope.is_empty() {
+                    format!(
+                        "⚠️ 未执行：GUI 的 /config set 不区分作用域（--scope 是 CLI 的参数，会写到项目文件里）。\n要改用户级配置就去掉 --scope 重试，或直接在设置页改。"
+                    )
+                } else {
+                    match crate::commands::config::set_config(
+                        state.clone(),
+                        key.clone(),
+                        value.clone(),
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            // 前端各面板靠 DOM 的 config-changed 重新读配置；不通知的话
+                            // 状态栏与设置页会一直显示旧值，用户以为没写进去。
+                            send_ui(app, "config-changed", None, None);
+                            let mut notice = format!(
+                                "⚙️ 已写入 {key} = {value}\n（用户级 config.toml，界面与设置页已同步刷新）"
+                            );
+                            // 主题与语言的界面真相在前端本地状态（localStorage），这两键
+                            // 只写进 config.toml。说「界面已刷新」就是假承诺，直说去哪切。
+                            if matches!(key.as_str(), "theme" | "language") {
+                                notice.push_str(
+                                    "\n注意：本界面的主题/语言由界面自己的状态决定，这一项不影响它——主题用状态栏按钮或 /theme，语言在设置页「外观」里切。",
+                                );
+                            }
+                            notice
+                        }
+                        Err(e) => format!("❌ 设置 {key} 失败：{e}\n{CONFIG_KEY_HINT}"),
+                    }
+                }
+            }
+            Some(other) => format!("未知 /config 子命令：{other}\n用法：/config [set <键> <值>]"),
+            None => String::new(),
+        }
+    };
+    emit_system_event(app, session_id, notice);
+    Outcome::Handled
+}
+
+const CONFIG_KEY_HINT: &str = "常用键：default_model、default_provider、context_window、permission_mode、strict_mode、network_enabled、allowed_commands、tool_permissions、max_iterations、compaction_threshold、extended_thinking_enabled、thinking_effort_level、theme、language、server_port";
+
+async fn config_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+    let config = state.config.read().await;
+    let effort = format!("{:?}", *state.effort_level.read().await);
+    let mut s = String::from("⚙️ 配置（GUI 运行时 = 设置页读写的那份）\n");
+    s.push_str(&format!(
+        "  模型={} provider={}\n",
+        config.general.default_model, config.general.default_provider
+    ));
+    s.push_str(&format!(
+        "  上下文窗口={} 语言={} 主题={}\n",
+        config.general.context_window, config.general.language, config.general.theme
+    ));
+    s.push_str(&format!(
+        "  权限模式={} 严格模式={} 网络={}\n",
+        config.agent.permission_mode,
+        on_off(config.sandbox.strict_mode),
+        on_off(config.sandbox.network_enabled)
+    ));
+    s.push_str(&format!(
+        "  Plan={} 推理强度={effort}\n  最大迭代={} 压缩阈值={}\n",
+        on_off(config.agent.plan_mode),
+        config.agent.max_iterations,
+        config.agent.compaction_threshold
+    ));
+    drop(config);
+    s.push_str(&format!(
+        "  项目配置文件：{}\n  用户配置文件：{}\n",
+        sinocode_core::config::SinoCodeConfig::find_config_file()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(未找到)".to_string()),
+        sinocode_core::config::SinoCodeConfig::user_config_path_pub()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(不可用)".to_string())
+    ));
+    s.push_str(&format!(
+        "修改：/config set <键> <值>（写用户级 config.toml），或在已打开的设置页里改。\n{CONFIG_KEY_HINT}"
+    ));
+    s
+}
+
+/// `/hotkeys`：GUI 的键位内置在前端，这里给出实际生效的那份清单
+fn hotkeys_text() -> String {
+    let rows = [
+        "全局：Ctrl+Shift+P 命令面板 / Ctrl+, 设置 / Ctrl+Shift+M 纯交互模式 / Ctrl+N 新对话",
+        "面板（Ctrl+Shift+字母）：E 会话历史 / X 插件 / Y 记忆 / G Git / A 子智能体 / T 任务图 / K Diff / H 提示记录 / D 仪表盘",
+        "编辑器：Ctrl+P 文件搜索 / Ctrl+Shift+F 内容搜索 / Ctrl+T 符号搜索 / Ctrl+H 替换 / Ctrl+B 文件树 / Ctrl+` 终端",
+    ];
+    let mut s = String::from("⌨️ GUI 快捷键（已打开命令面板，可按名字搜索全部动作）\n");
+    for row in rows {
+        s.push_str(&format!("  {row}\n"));
+    }
+    s.push_str("说明：GUI 的键位写在前端里，不吃 TUI 的 keymap.toml（自定义键位与 /reload 只影响 CLI/TUI）。");
+    s
+}
+
 /// RFC3339 → 「月-日 时:分」；解析失败时原样截断，不让一条脏时间把命令整体打回
 fn short_time(rfc3339: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(rfc3339)
@@ -1155,5 +2060,57 @@ mod tests {
                 cmd.name
             );
         }
+    }
+
+    /// `/config` 的「常用键」清单必须全是 `set_config` 认得的分支：白名单外的键
+    /// 会被回一句「未知的配置项」，清单里列一个就是命令自己在教用户怎么踩空。
+    #[test]
+    fn config_hint_lists_only_keys_set_config_accepts() {
+        let set_config_src = include_str!("config.rs");
+        let keys = CONFIG_KEY_HINT
+            .split('：')
+            .nth(1)
+            .expect("常用键清单应为「常用键：a、b…」格式")
+            .split('、')
+            .map(str::trim)
+            .filter(|k| !k.is_empty());
+        let mut counted = 0;
+        for key in keys {
+            assert!(
+                set_config_src.contains(&format!("\"{key}\" =>")),
+                "/config 提示了 set_config 不认的键：{key}"
+            );
+            counted += 1;
+        }
+        // 分隔符被改动时上面会静默解析出 0~1 个键，断言锚点本身还在
+        assert!(counted >= 10, "只解析出 {counted} 个键，清单格式可能变了");
+    }
+
+    /// deny/ask 走的是 GUI 执行链读不到的 `permissions.json`，回复里不能出现
+    /// 任何「已经拦住/已经写入」的口气——假的安全感比一句「做不到」危险得多。
+    #[test]
+    fn cli_side_rule_refusal_never_claims_success() {
+        let notice = cli_side_rules_notice("deny", "rm -rf*");
+        assert!(notice.contains("permissions.json"), "要说清去哪份文件改");
+        assert!(notice.contains("rm -rf*"), "要回显用户想加的规则");
+        for lie in ["已添加", "已写入", "已生效", "已拦住", "✅"] {
+            assert!(
+                !notice.contains(lie),
+                "deny 列表的拒绝文案里出现了「{lie}」，会被读成已经生效"
+            );
+        }
+    }
+
+    /// GUI 的键位硬编码在前端，与 TUI 的 keymap.toml 是两套。这句话被删掉后
+    /// `/hotkeys` 就成了「改了键位表却没反应」的悬案现场。
+    #[test]
+    fn hotkeys_text_says_keymap_is_cli_only() {
+        let text = hotkeys_text();
+        assert!(text.contains("keymap.toml"), "/hotkeys 不再说明键位来源");
+        assert!(text.contains("Ctrl+Shift+P"), "/hotkeys 少了实际键位");
+        assert!(
+            !text.contains('\u{3000}'),
+            "全角空格会被 rustfmt 判为未跳过的空白字符，用普通缩进"
+        );
     }
 }

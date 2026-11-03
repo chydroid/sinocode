@@ -1435,6 +1435,24 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     [activeSession.displayItems, attemptAnchorJump]
   );
 
+  // `/copy`：剪贴板 API 只在 WebView 里有，正文也是前端渲染的那份，所以后端把动作
+  // 送过来、这里找当前会话最后一条助手回复。
+  const copyLastReply = useCallback(async () => {
+    const items = activeSession.displayItems;
+    for (let i = items.length - 1; i >= 0; i--) {
+      const item = items[i];
+      if (item.type !== "assistant" || !item.content.trim()) continue;
+      try {
+        await navigator.clipboard.writeText(item.content);
+        toast("info", `已复制最近一条助手回复（${item.content.length} 字符）。`, 2500);
+      } catch {
+        toast("error", "复制失败：界面拒绝了剪贴板访问。", 3000);
+      }
+      return;
+    }
+    toast("info", "当前对话里还没有可复制的助手回复。", 2500);
+  }, [activeSession.displayItems]);
+
   // 关键修复：监听项目根目录变更，自动重置会话状态
   // 当用户在 Settings 或 FileTree 中切换项目后，后端已重置 session_id 和消息历史，
   // 这里同步清空前端 UI 的会话列表和事件缓存，避免旧会话内容残留
@@ -2991,8 +3009,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // 唯一真相：后端自己切会话会让标签停在源会话上，下一句话就写进了错的会话。
   // 处理函数用 ref 持有最新闭包（displayItems 在流式期间每个 token 都变），
   // 监听器本身只注册一次。
-  const slashUiActionsRef = useRef({ loadHistory, setModelDropdownOpen, resolveModelChoice, applyModelSelection, findInConversation });
-  slashUiActionsRef.current = { loadHistory, setModelDropdownOpen, resolveModelChoice, applyModelSelection, findInConversation };
+  const slashUiActionsRef = useRef({ loadHistory, setModelDropdownOpen, resolveModelChoice, applyModelSelection, findInConversation, copyLastReply });
+  slashUiActionsRef.current = { loadHistory, setModelDropdownOpen, resolveModelChoice, applyModelSelection, findInConversation, copyLastReply };
   useEffect(() => {
     let unlisten: UnlistenFn | null = null;
     let active = true;
@@ -3025,6 +3043,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             else toast("error", `找不到模型「${title}」，可用 /models 打开选择器查看。`, 4000);
           } else if (action === "find-in-chat" && title) {
             actions.findInConversation(title);
+          } else if (action === "copy-last-reply") {
+            await actions.copyLastReply();
           }
         });
       } catch {

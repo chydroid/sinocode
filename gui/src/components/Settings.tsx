@@ -38,6 +38,7 @@ import {
 } from "react-icons/fi";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppConfig, ToolInfo } from "../types";
+import { SETTINGS_TAB_STORAGE_KEY } from "../types";
 import { useTheme } from "../hooks/useTheme";
 import { parseOutputStyle } from "../utils/settingsParsers";
 import { buildSelectModelGroups } from "../utils/modelGroups";
@@ -340,6 +341,30 @@ export default function Settings({ onClose }: SettingsProps) {
   const [savingKey, setSavingKey] = useState<SettingKey | null>(null);
   const [savedKey, setSavedKey] = useState<SettingKey | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("model");
+
+  // 斜杠命令要求停在某个标签：挂载时消费 Layout 记下的待切标签，面板已经开着时走
+  // 事件当场切。名单外的标签 id 一律忽略——后端拼错常量最多是「停在当前标签」，
+  // 不会跳到一个不存在的标签上。
+  useEffect(() => {
+    const jump = (tab: string) => {
+      if (TABS.some((def) => def.id === tab)) setActiveTab(tab as TabId);
+    };
+    try {
+      const stored = sessionStorage.getItem(SETTINGS_TAB_STORAGE_KEY);
+      if (stored) {
+        sessionStorage.removeItem(SETTINGS_TAB_STORAGE_KEY);
+        jump(stored);
+      }
+    } catch {
+      // sessionStorage 不可用（隐私模式等）就跳过，面板照常打开在默认标签
+    }
+    const handler = (e: Event) => {
+      const tab = (e as CustomEvent<string>).detail;
+      if (typeof tab === "string") jump(tab);
+    };
+    window.addEventListener("sinocode:settings-tab", handler);
+    return () => window.removeEventListener("sinocode:settings-tab", handler);
+  }, []);
 
   // 编辑器：保存时自动格式化（纯前端 localStorage，不走后端 config）
   const [autoFormat, setAutoFormat] = useState(() => {
