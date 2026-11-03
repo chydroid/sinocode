@@ -1,5 +1,6 @@
 import { useState, useCallback, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { FiZap, FiWifi, FiWifiOff, FiTerminal, FiSun, FiMoon, FiCpu, FiActivity } from "react-icons/fi";
 import { useTheme } from "../hooks/useTheme";
 
@@ -85,16 +86,44 @@ export default function StatusBar({
     setMode(planMode ? "plan" : "act");
   }, [planMode]);
 
-  // R15-F6: 初始化时加载当前 AgentMode 和 EffortLevel
-  useEffect(() => {
-    invoke<string>("mode_get").then((m) => { if (isMountedRef.current) setAgentMode(m as AgentMode); }).catch(() => {});
+  // 回读后端的思考级别。唯一写入口是 effort::set_effort_level（含落盘与预算换算），
+  // 这里只负责让标签不落后于后端——/think 与 /ultra 那类斜杠命令也在后端改。
+  const refreshEffortLevel = useCallback(() => {
     invoke<string>("get_effort_level").then((e) => {
       if (!isMountedRef.current) return;
       // 后端返回 "Low" / "Medium" / "High" / "XHigh"
       const level = e.replace(/["']/g, "") as EffortLevel;
-      if (EFFORT_LEVELS.includes(level)) setEffortLevel(level);
+      // 用标签表而不是 EFFORT_LEVELS 判定：后者是下拉候选，不含 XHigh，
+      // 否则 /ultra 改成功后状态栏仍显示旧档位。
+      if (EFFORT_LABELS[level]) setEffortLevel(level);
     }).catch(() => {});
   }, []);
+
+  // R15-F6: 初始化时加载当前 AgentMode 和 EffortLevel
+  useEffect(() => {
+    invoke<string>("mode_get").then((m) => { if (isMountedRef.current) setAgentMode(m as AgentMode); }).catch(() => {});
+    refreshEffortLevel();
+  }, [refreshEffortLevel]);
+
+  // 斜杠命令在后端改了级别时同步回读
+  useEffect(() => {
+    let unlisten: UnlistenFn | null = null;
+    let active = true;
+    (async () => {
+      try {
+        unlisten = await listen<{ action: string }>("slash-ui", (e) => {
+          if (!active || !isMountedRef.current) return;
+          if (e.payload?.action === "effort-changed") refreshEffortLevel();
+        });
+      } catch {
+        // 监听失败静默（非关键路径）
+      }
+    })();
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [refreshEffortLevel]);
 
   // R15-F3: 打开模式选择器时加载切换历史（带 seq 保护防止旧结果覆盖新请求）
   useEffect(() => {

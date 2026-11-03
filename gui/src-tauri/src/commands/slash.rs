@@ -26,7 +26,8 @@ pub(crate) enum Outcome {
     Continue,
 }
 
-/// GUI 已接入的目录命令。新增一条 = 加变体 + dispatch 臂，下拉与 /help 会自动跟上。
+/// GUI 已接入的目录命令。新增一条 = 在 `ROUTES` 登记 + 加 dispatch 臂，
+/// 下拉与 /help 会自动跟上（表本身由守卫测试校验，写错名字编不出「看不见」的命令）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Route {
     Help,
@@ -38,21 +39,60 @@ enum Route {
     Tree,
     Checkpoints,
     Name,
+    /// `/model [模型名]`
+    Model,
+    /// `/models`
+    Models,
+    /// `/provider`
+    Provider,
+    /// `/think [级别]`
+    Think,
+    /// `/fast` `/normal` `/high` `/ultra`：固定档位
+    Effort(&'static str),
+    Context,
+    Status,
+    Find,
+    Diff,
+    ToolsAudit,
+    Doctor,
+    History,
+    Changelog,
 }
 
+/// 命令名 → 分发目标。表驱动，守卫测试据此核对「每条路由的名字都在目录里」。
+const ROUTES: &[(&str, Route)] = &[
+    ("help", Route::Help),
+    ("sessions", Route::Sessions),
+    ("session", Route::Session),
+    ("resume", Route::Resume),
+    ("new", Route::New),
+    ("fork", Route::Fork),
+    ("tree", Route::Tree),
+    ("checkpoints", Route::Checkpoints),
+    ("name", Route::Name),
+    ("model", Route::Model),
+    ("models", Route::Models),
+    ("provider", Route::Provider),
+    ("think", Route::Think),
+    ("fast", Route::Effort("low")),
+    ("normal", Route::Effort("medium")),
+    ("high", Route::Effort("high")),
+    ("ultra", Route::Effort("xhigh")),
+    ("context", Route::Context),
+    ("status", Route::Status),
+    ("find", Route::Find),
+    ("diff", Route::Diff),
+    ("tools-audit", Route::ToolsAudit),
+    ("doctor", Route::Doctor),
+    ("history", Route::History),
+    ("changelog", Route::Changelog),
+];
+
 fn route(name: &str) -> Option<Route> {
-    match name {
-        "help" => Some(Route::Help),
-        "sessions" => Some(Route::Sessions),
-        "session" => Some(Route::Session),
-        "resume" => Some(Route::Resume),
-        "new" => Some(Route::New),
-        "fork" => Some(Route::Fork),
-        "tree" => Some(Route::Tree),
-        "checkpoints" => Some(Route::Checkpoints),
-        "name" => Some(Route::Name),
-        _ => None,
-    }
+    ROUTES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, route)| *route)
 }
 
 /// 需要前端接手的动作。会话标签、面板开关、剪贴板只在前端有唯一真相，后端
@@ -93,7 +133,7 @@ fn in_builtin_enum(name: &str) -> bool {
 }
 
 /// 别名 → 规范名；目录里没有的名字原样返回
-fn canonical_name<'a>(name: &'a str) -> &'a str {
+fn canonical_name(name: &str) -> &str {
     catalog::canonical(name)
         .map(|spec| spec.name)
         .unwrap_or(name)
@@ -293,6 +333,32 @@ pub(crate) async fn dispatch(
             send_ui(app, "new-session", None, None);
             "🆕 已新建对话。原会话仍在磁盘上，用 /sessions 找回。".to_string()
         }
+        Route::Model => return model_action(state, app, session_id, args).await,
+        Route::Models => {
+            send_ui(app, "open-model-menu", None, None);
+            "🧭 已打开模型选择器；也可以直接 /model <模型名> 切换。".to_string()
+        }
+        Route::Provider => provider_text(&state).await,
+        Route::Think => return think_action(state, app, session_id, args).await,
+        Route::Effort(level) => return apply_effort(state, app, session_id, level).await,
+        Route::Context => context_text(&state).await,
+        Route::Status => status_text(&state).await,
+        Route::Find => {
+            // 正文只在对话面板里有实例（滚动位置、渲染后的条目都在前端），
+            // 后端翻事件流找不到用户此刻看到的那条消息，所以交给前端跳转。
+            let keyword = args.trim();
+            if keyword.is_empty() {
+                "用法：/find <关键词>\n在当前对话里查找并跳到第一条命中。".to_string()
+            } else {
+                send_ui(app, "find-in-chat", None, Some(keyword));
+                format!("🔎 已在当前对话中查找「{keyword}」。")
+            }
+        }
+        Route::Diff => diff_text(&state).await,
+        Route::ToolsAudit => tools_audit_text(&state),
+        Route::Doctor => doctor_text(&state).await,
+        Route::History => history_text(&state, args).await,
+        Route::Changelog => changelog_text(&state).await,
     };
     emit_system_event(app, session_id, notice);
     Outcome::Handled
@@ -584,6 +650,418 @@ async fn rename_text(
     format!("✏️ 会话已命名为「{title}」。")
 }
 
+/// `/model [模型名]`：无参打开选择器；带参先在后端校验，再交给前端落地。
+///
+/// 切换动作留在前端做：选中值的形态（`provider/model`）、持久化 default_model +
+/// default_provider、以及下拉高亮都由同一段逻辑负责，后端另写一份必然分叉。
+async fn model_action(
+    state: tauri::State<'_, Arc<AppState>>,
+    app: &tauri::AppHandle,
+    session_id: &str,
+    args: &str,
+) -> Outcome {
+    let raw = args.trim();
+    if raw.is_empty() {
+        send_ui(app, "open-model-menu", None, None);
+        emit_system_event(
+            app,
+            session_id,
+            "🧭 已打开模型选择器；也可以直接 /model <模型名> 切换。".to_string(),
+        );
+        return Outcome::Handled;
+    }
+    let models = crate::commands::config::list_available_models(state)
+        .await
+        .unwrap_or_default();
+    match resolve_model(raw, &models) {
+        ModelMatch::Found(name) => {
+            send_ui(app, "set-model", None, Some(&name));
+            emit_system_event(
+                app,
+                session_id,
+                format!("🧭 正在把模型切到「{name}」，下一条消息生效。"),
+            );
+        }
+        ModelMatch::Ambiguous(hits) => emit_system_event(
+            app,
+            session_id,
+            format!(
+                "⚠️ 「{raw}」在多个提供商下同名：{}。请用完整写法 /model 提供商/{raw}。",
+                hits.join("、")
+            ),
+        ),
+        ModelMatch::Missing => emit_system_event(
+            app,
+            session_id,
+            format!(
+                "❌ 模型「{raw}」不在当前可用列表里。\n可用（最多列 12 个）：{}\n/models 可打开选择器逐个看。",
+                if models.is_empty() {
+                    "（没有已配置的提供商）".to_string()
+                } else {
+                    models.iter().take(12).cloned().collect::<Vec<_>>().join("、")
+                }
+            ),
+        ),
+    }
+    Outcome::Handled
+}
+
+/// 模型名匹配结果
+enum ModelMatch {
+    /// 命中唯一模型，值即应当写入配置的选中值
+    Found(String),
+    /// 裸名在多个提供商下都有
+    Ambiguous(Vec<String>),
+    /// 一个都没命中
+    Missing,
+}
+
+fn resolve_model(raw: &str, models: &[String]) -> ModelMatch {
+    let lowered = raw.to_lowercase();
+    if models.iter().any(|m| *m == raw) {
+        return ModelMatch::Found(raw.to_string());
+    }
+    let hits: Vec<String> = models
+        .iter()
+        .filter(|m| {
+            let bare = m.rsplit('/').next().unwrap_or(m);
+            m.to_lowercase() == lowered || bare.to_lowercase() == lowered
+        })
+        .cloned()
+        .collect();
+    match hits.len() {
+        0 => ModelMatch::Missing,
+        1 => ModelMatch::Found(hits[0].clone()),
+        _ => ModelMatch::Ambiguous(hits),
+    }
+}
+
+/// `/think [级别]`：无参回显当前档位，带参写入（状态栏随后端重新读取）
+async fn think_action(
+    state: tauri::State<'_, Arc<AppState>>,
+    app: &tauri::AppHandle,
+    session_id: &str,
+    args: &str,
+) -> Outcome {
+    let level = args.trim();
+    if level.is_empty() {
+        let current = format!("{:?}", *state.effort_level.read().await);
+        emit_system_event(
+            app,
+            session_id,
+            format!(
+                "当前推理强度：{current}\n用法：/think <none|low|medium|high|xhigh>\n快捷：/fast /normal /high /ultra"
+            ),
+        );
+        return Outcome::Handled;
+    }
+    apply_effort(state, app, session_id, level).await
+}
+
+/// 写入推理强度：唯一写入口仍是 `effort::set_effort_level`（含落盘与预算换算），
+/// 这里只负责回显并通知状态栏重新读取，避免第二套持久化。
+async fn apply_effort(
+    state: tauri::State<'_, Arc<AppState>>,
+    app: &tauri::AppHandle,
+    session_id: &str,
+    level: &str,
+) -> Outcome {
+    match crate::commands::effort::set_effort_level(state, level.to_string()).await {
+        Ok(display) => {
+            send_ui(app, "effort-changed", None, Some(&display));
+            emit_system_event(
+                app,
+                session_id,
+                format!("🧠 推理强度已设为 {display}，下一条消息生效（状态栏「思考」同步）。"),
+            );
+        }
+        Err(e) => emit_system_event(
+            app,
+            session_id,
+            format!("❌ {e}\nGUI 的档位与状态栏一致：none / low / medium / high / xhigh。"),
+        ),
+    }
+    Outcome::Handled
+}
+
+/// `/provider`：当前提供商与能力
+async fn provider_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+    let (model, provider_name) = {
+        let config = state.config.read().await;
+        (
+            config.general.default_model.clone(),
+            config.general.default_provider.clone(),
+        )
+    };
+    let Some(provider) = state.get_default_provider().await else {
+        return format!(
+            "🔌 未配置可用提供商（default_provider={:?}，default_model={:?}）。\n在设置面板填好 API Key 后再试。",
+            provider_name, model
+        );
+    };
+    let cfg = provider.config();
+    format!(
+        "🔌 提供商\n名称：{provider_name}\n类型：{:?}\n默认模型：{}\n端点：{}\n上下文窗口：{}\n最大输出：{}\n能力：工具={} 图像={} Prompt Cache={} 扩展思考={} 推理强度={}",
+        provider.provider_type(),
+        if cfg.default_model.is_empty() { &model } else { &cfg.default_model },
+        cfg.base_url,
+        cfg.max_context_window,
+        provider.max_output_tokens(),
+        cfg.supports_tools,
+        cfg.supports_images,
+        cfg.supports_prompt_caching,
+        cfg.supports_extended_thinking,
+        provider.supports_reasoning_effort(),
+    )
+}
+
+/// 工具定义的序列化字符数（估算口径与 TUI 一致：约 3 字符 1 token）
+fn tool_definition_chars(state: &tauri::State<'_, Arc<AppState>>) -> Vec<(String, usize)> {
+    state
+        .executor
+        .registry()
+        .all()
+        .iter()
+        .map(|tool| {
+            let json = serde_json::to_string(&serde_json::json!({
+                "name": tool.name.clone(),
+                "description": tool.description.clone(),
+                "parameters": tool.parameters.clone(),
+            }))
+            .map(|s| s.chars().count())
+            .unwrap_or(0);
+            (tool.name.clone(), json)
+        })
+        .collect()
+}
+
+/// `/context`：估算上下文占用与剩余空间
+async fn context_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+    let chars: usize = state
+        .current_messages
+        .read()
+        .await
+        .iter()
+        .map(|m| m.content.as_text().chars().count())
+        .sum();
+    let tools = tool_definition_chars(state);
+    let tool_chars: usize = tools.iter().map(|(_, chars)| chars).sum();
+    let estimate = (chars + tool_chars) / 3;
+    let window = match state.get_default_provider().await {
+        Some(provider) => provider.config().max_context_window,
+        None => 0,
+    };
+    let compactions = state
+        .context_snapshot
+        .read()
+        .await
+        .as_ref()
+        .map(|s| s.compaction_count)
+        .unwrap_or(0);
+    let mut s = format!(
+        "📊 上下文估算\n  消息字符：{chars}\n  工具定义字符：{tool_chars}（{} 个工具）\n  估算 Token：{estimate}\n  上下文窗口：{}\n",
+        tools.len(),
+        if window == 0 { "未知".to_string() } else { window.to_string() }
+    );
+    if window > 0 {
+        let used = estimate as f64 / window as f64 * 100.0;
+        s.push_str(&format!(
+            "  估算占用：{used:.1}%\n  剩余约：{}\n",
+            window.saturating_sub(estimate)
+        ));
+    }
+    s.push_str(&format!(
+        "  已压缩次数：{compactions}\n提示：/compact 让模型压缩上下文；Token 记账见 /cost。"
+    ));
+    s
+}
+
+/// `/status`：模型、模式、会话、Token 与项目根
+async fn status_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+    let (model, provider_name) = {
+        let config = state.config.read().await;
+        (
+            config.general.default_model.clone(),
+            config.general.default_provider.clone(),
+        )
+    };
+    let effort = format!("{:?}", *state.effort_level.read().await);
+    let mode = state
+        .mode_state
+        .read()
+        .await
+        .current
+        .display_name()
+        .to_string();
+    let messages = state.current_messages.read().await.len();
+    let tool_count = state.executor.registry().all().len();
+    let window = match state.get_default_provider().await {
+        Some(provider) => provider.config().max_context_window,
+        None => 0,
+    };
+    let session = state
+        .current_session_id
+        .read()
+        .await
+        .clone()
+        .unwrap_or_else(|| "(未保存)".to_string());
+    let root = crate::commands::util::get_project_root(state).await;
+    format!(
+        "📡 状态\n  模型：{model}\n  提供商：{provider_name}\n  推理强度：{effort}\n  模式：{mode}\n  消息数：{messages}\n  工具数：{tool_count}\n  上下文窗口：{}\n  会话：{session}\n  项目：{root}\n提示：Token 与费用见 /cost，上下文占用见 /context。",
+        if window == 0 { "未知".to_string() } else { window.to_string() }
+    )
+}
+
+/// `/diff`：工作区变更摘要（完整 diff 在「变更」面板里看）
+async fn diff_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+    let dir = crate::commands::util::get_project_root(state).await;
+    let mut s = String::from("🗂 工作区变更\n");
+    match git_text(&dir, &["status", "--short"]).await {
+        Ok(text) if !text.trim().is_empty() => {
+            s.push_str("【git status --short】\n");
+            s.push_str(&truncate(&text, 4000));
+            s.push('\n');
+        }
+        Ok(_) => s.push_str("  git status：干净\n"),
+        Err(e) => s.push_str(&format!("  git status 失败：{e}\n")),
+    }
+    match git_text(&dir, &["diff", "--stat"]).await {
+        Ok(text) if !text.trim().is_empty() => {
+            s.push_str("【git diff --stat】\n");
+            s.push_str(&truncate(&text, 4000));
+        }
+        Ok(_) => s.push_str("  git diff：无未暂存改动"),
+        Err(e) => s.push_str(&format!("  git diff 失败：{e}")),
+    }
+    s.push_str("\n提示：逐文件行级 diff 在「变更」面板里看。");
+    s
+}
+
+/// 在项目根跑一条只读 git 命令，返回 stdout；失败时把 stderr 当错误文本带回
+async fn git_text(dir: &str, args: &[&str]) -> Result<String, String> {
+    let output = crate::commands::git::git_command()
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if output.status.success() {
+        Ok(crate::decode_terminal_output(&output.stdout))
+    } else {
+        Err(crate::decode_terminal_output(&output.stderr))
+    }
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut s: String = text.chars().take(max_chars).collect();
+    s.push_str("\n…（已截断）");
+    s
+}
+
+/// `/tools-audit`：估算工具定义占用的上下文 Token
+fn tools_audit_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+    let mut rows: Vec<(String, usize)> = tool_definition_chars(state)
+        .into_iter()
+        .map(|(name, chars)| (name, chars / 3))
+        .collect();
+    rows.sort_by_key(|row| std::cmp::Reverse(row.1));
+    let total: usize = rows.iter().map(|(_, tokens)| *tokens).sum();
+    let mut s = format!(
+        "🧰 工具定义 Token 估算（共 {} 个，约 {} Token）：\n",
+        rows.len(),
+        total
+    );
+    for (name, tokens) in rows.iter().take(25) {
+        s.push_str(&format!("  {name:<28} ~{tokens}\n"));
+    }
+    if rows.len() > 25 {
+        s.push_str(&format!("  … 还有 {} 个\n", rows.len() - 25));
+    }
+    s.push_str("提示：工具定义每轮都会发送；精简 MCP/工具可降低固定开销。");
+    s
+}
+
+/// `/doctor`：复用与设置页同一个连接检查，不另起一套判定
+async fn doctor_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+    let version = crate::commands::config::get_version();
+    match crate::commands::chat::health_check(state.clone(), None).await {
+        Ok(result) => {
+            let head = if result.connected {
+                format!(
+                    "🩺 连接正常（{} / {}）",
+                    version,
+                    result.provider.unwrap_or_default()
+                )
+            } else {
+                format!(
+                    "🩺 连接不可用（{version}）：{}",
+                    result.error.unwrap_or_else(|| "未知原因".to_string())
+                )
+            };
+            format!(
+                "{head}\n模型：{}\n其余自检项（hooks、MCP、工作区信任）在设置面板对应标签里看。",
+                result.model.unwrap_or_else(|| "(未指定)".to_string())
+            )
+        }
+        Err(e) => format!("🩺 自检失败（{version}）：{e}"),
+    }
+}
+
+/// `/history [条数]`：本会话的用户输入。
+///
+/// TUI 的同名命令读的是 `tui_history.json`（行编辑历史），GUI 没有这份状态；
+/// 这里给的是当前会话里的输入历史，并在文案里说明差别，不让用户以为丢了记录。
+async fn history_text(state: &tauri::State<'_, Arc<AppState>>, args: &str) -> String {
+    let limit = args.trim().parse::<usize>().unwrap_or(20).clamp(1, 100);
+    let messages = state.current_messages.read().await;
+    let inputs: Vec<String> = messages
+        .iter()
+        .filter(|m| m.role == "user")
+        .map(|m| m.content.as_text())
+        .filter(|text| !text.trim().is_empty())
+        .collect();
+    if inputs.is_empty() {
+        return "🕘 当前会话还没有用户输入。".to_string();
+    }
+    let total = inputs.len();
+    let mut s = format!(
+        "🕘 本会话输入历史（共 {total} 条，显示最近 {} 条）：\n",
+        total.min(limit)
+    );
+    for (index, entry) in inputs.iter().enumerate().skip(total.saturating_sub(limit)) {
+        let one_line = entry.replace('\n', " ⏎ ");
+        s.push_str(&format!(
+            "  {:>4}. {}\n",
+            index + 1,
+            truncate(&one_line, 160)
+        ));
+    }
+    s.push_str("说明：GUI 不共享 TUI 的行编辑历史（tui_history.json）。");
+    s
+}
+
+/// `/changelog`：读项目根的 CHANGELOG.md（与 TUI 同源，取前 20 行）
+async fn changelog_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+    let version = crate::commands::config::get_version();
+    let root = crate::commands::util::get_project_root(state).await;
+    let path = std::path::Path::new(&root).join("CHANGELOG.md");
+    let mut s = format!("📜 SinoCode GUI {version}\n");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            s.push_str(&format!("更新日志：{}\n最近条目：\n", path.display()));
+            for line in text.lines().take(20) {
+                s.push_str(&format!("  {line}\n"));
+            }
+            s = s.trim_end().to_string();
+        }
+        Err(_) => s.push_str("当前项目里没有 CHANGELOG.md。"),
+    }
+    s
+}
+
 /// RFC3339 → 「月-日 时:分」；解析失败时原样截断，不让一条脏时间把命令整体打回
 fn short_time(rfc3339: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(rfc3339)
@@ -631,6 +1109,20 @@ mod tests {
                 );
                 assert!(gui_executable(alias), "别名 /{alias} 被判为 GUI 不可执行");
             }
+        }
+    }
+
+    /// 路由表的名字必须都在共享目录里且只登记一次：写错一个字母的命令既不进下拉、
+    /// 也永远不会被触发，只会作为死代码躺在 dispatch 里。
+    #[test]
+    fn routed_names_exist_in_the_catalog_and_are_registered_once() {
+        let mut seen = HashSet::new();
+        for (name, _) in ROUTES {
+            assert!(
+                catalog::canonical(name).is_some(),
+                "路由表登记了目录里没有的 /{name}"
+            );
+            assert!(seen.insert(*name), "路由表重复登记 /{name}");
         }
     }
 

@@ -1370,6 +1370,71 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     return () => window.removeEventListener("config-changed", handler);
   }, []);
 
+  // 把选中值同时落到 UI 与配置（default_model + 归属 provider）。下拉点击与
+  // /model 共用这一条路径，避免两处各写一份持久化逻辑。
+  const applyModelSelection = useCallback(
+    (value: string, provider: string) => {
+      setSelectedModel(value);
+      setModelDropdownOpen(false);
+      onModelChange?.(value);
+      invoke("set_config", { key: "default_model", value }).catch((e) => {
+        console.error("持久化默认模型失败:", e);
+        toast("error", `设置默认模型失败：${String(e)}`, 4000);
+      });
+      if (provider) {
+        invoke("set_config", { key: "default_provider", value: provider }).catch((e) => {
+          console.error("持久化默认提供商失败:", e);
+        });
+      }
+    },
+    [onModelChange]
+  );
+
+  // /model 的参数 → 下拉的选项值（`provider/model`）。名字存在性已由后端核对，
+  // 这里只把它翻译成前端自己的取值口径；同名跨提供商时取第一个包含它的提供商，
+  // 与启动时恢复默认模型的规则一致。
+  const resolveModelChoice = useCallback(
+    (raw: string): { value: string; provider: string } | null => {
+      if (raw === AUTO_MODEL_SELECT) return { value: raw, provider: "" };
+      const slash = raw.indexOf("/");
+      if (slash > 0) {
+        const provider = raw.slice(0, slash);
+        const bare = raw.slice(slash + 1);
+        if (providerModelsMap.get(provider)?.includes(bare)) return { value: raw, provider };
+      }
+      for (const [provider, models] of providerModelsMap) {
+        if (models.includes(raw)) return { value: `${provider}/${raw}`, provider };
+      }
+      if (availableModels.includes(raw)) return { value: raw, provider: "" };
+      return null;
+    },
+    [providerModelsMap, availableModels]
+  );
+
+  // /find：在当前对话的用户/助手正文里找关键词，命中即复用锚点跳转（居中滚动 +
+  // 高亮 2.2s），与右侧圆点导航同一套定位机制。
+  const findInConversation = useCallback(
+    (keyword: string) => {
+      const needle = keyword.toLowerCase();
+      const matches = activeSession.displayItems.filter(
+        (it) =>
+          (it.type === "user" || it.type === "assistant") &&
+          it.content.toLowerCase().includes(needle)
+      );
+      if (matches.length === 0) {
+        toast("info", `当前对话里没有包含「${keyword}」的消息。`, 3000);
+        return;
+      }
+      const anchorId = getMessageAnchorId(matches[0]);
+      if (!anchorId || !attemptAnchorJump(anchorId)) {
+        toast("info", `找到 ${matches.length} 条包含「${keyword}」的消息，但暂时无法定位。`, 3000);
+        return;
+      }
+      toast("info", `命中 ${matches.length} 条，已跳到第一条：${keyword}`, 3000);
+    },
+    [activeSession.displayItems, attemptAnchorJump]
+  );
+
   // 关键修复：监听项目根目录变更，自动重置会话状态
   // 当用户在 Settings 或 FileTree 中切换项目后，后端已重置 session_id 和消息历史，
   // 这里同步清空前端 UI 的会话列表和事件缓存，避免旧会话内容残留
@@ -2924,6 +2989,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
 
   // 斜杠命令的后端分发需要前端接手时的动作总线。会话标签、历史面板只在前端有
   // 唯一真相：后端自己切会话会让标签停在源会话上，下一句话就写进了错的会话。
+  // 处理函数用 ref 持有最新闭包（displayItems 在流式期间每个 token 都变），
+  // 监听器本身只注册一次。
+  const slashUiActionsRef = useRef({ loadHistory, setModelDropdownOpen, resolveModelChoice, applyModelSelection, findInConversation });
+  slashUiActionsRef.current = { loadHistory, setModelDropdownOpen, resolveModelChoice, applyModelSelection, findInConversation };
   useEffect(() => {
     let unlisten: UnlistenFn | null = null;
     let active = true;
@@ -2936,10 +3005,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         }>("slash-ui", async (e) => {
           if (!active || !isMountedRef.current) return;
           const { action, sessionId, title } = e.payload;
+          const actions = slashUiActionsRef.current;
           if (action === "new-session") {
             await handleNewSessionRef.current();
           } else if (action === "open-history") {
-            void loadHistory();
+            void actions.loadHistory();
             setHistoryOpen(true);
           } else if (action === "resume-session" && sessionId) {
             await loadSessionByIdRef.current(sessionId);
@@ -2947,6 +3017,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             setSessions((prev) =>
               prev.map((s) => (s.id === sessionId ? { ...s, title } : s))
             );
+          } else if (action === "open-model-menu") {
+            actions.setModelDropdownOpen(true);
+          } else if (action === "set-model" && title) {
+            const choice = actions.resolveModelChoice(title);
+            if (choice) actions.applyModelSelection(choice.value, choice.provider);
+            else toast("error", `找不到模型「${title}」，可用 /models 打开选择器查看。`, 4000);
+          } else if (action === "find-in-chat" && title) {
+            actions.findInConversation(title);
           }
         });
       } catch {
@@ -2957,7 +3035,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       active = false;
       unlisten?.();
     };
-  }, [loadHistory]);
+  }, []);
 
   // 关闭会话
   const handleCloseSession = (sessionId: string) => {
@@ -3393,22 +3471,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         key={value}
         type="button"
         title={label !== value ? value : undefined}
-        onClick={() => {
-          setSelectedModel(value);
-          setModelDropdownOpen(false);
-          onModelChange?.(value);
-          // 选中的值持久化为默认大模型（带提供商前缀），并把所属提供商一并写入
-          // default_provider，供设置页卡片与下次启动恢复使用
-          invoke("set_config", { key: "default_model", value }).catch((e) => {
-            console.error("持久化默认模型失败:", e);
-            toast("error", `设置默认模型失败：${String(e)}`, 4000);
-          });
-          if (provider) {
-            invoke("set_config", { key: "default_provider", value: provider }).catch((e) => {
-              console.error("持久化默认提供商失败:", e);
-            });
-          }
-        }}
+        onClick={() => applyModelSelection(value, provider)}
         className={`flex items-center gap-2 w-full px-3 py-1.5 text-left text-xs hover:bg-surface-hover transition-colors ${
           active
             ? "text-accent font-medium bg-accent/5"

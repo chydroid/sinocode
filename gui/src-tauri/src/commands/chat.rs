@@ -1864,13 +1864,13 @@ pub(crate) async fn cancel_subagent(
 /// 健康检查返回结构
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct HealthCheckResult {
-    connected: bool,
+    pub(crate) connected: bool,
     /// 失败时的错误信息（连接成功时为 None）
-    error: Option<String>,
+    pub(crate) error: Option<String>,
     /// 使用的 provider 名称
-    provider: Option<String>,
+    pub(crate) provider: Option<String>,
     /// 使用的模型名称
-    model: Option<String>,
+    pub(crate) model: Option<String>,
 }
 
 /// 连接健康检查
