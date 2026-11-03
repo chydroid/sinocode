@@ -2240,6 +2240,8 @@ fn guidance_text(name: &str, args: &str) -> String {
             "插件/技能管理请用 CLI（`plugin install` 从 git 装时必须显式加 --git）：\n  sinocode plugin list\n  sinocode plugin search <关键词>\n  sinocode plugin install <技能名|名称@市场>\n  sinocode plugin install <git URL> --git\n  sinocode plugin install <本地目录> --path\n  sinocode plugin update [名称]\n  sinocode plugin rollback <名称>\n{}\nTUI 的 /agents 可查看项目内自定义 Agent。",
             if args.is_empty() { String::new() } else { format!("（你输入了：{args}）") }
         ),
+        "task-graph" => "/task-graph 由 REPL 与 GUI 提供，TUI 没有本地任务图渲染。\n  REPL：不带 --tui 直接运行 sinocode，在提示符里 /task-graph\n  GUI：工具菜单的「任务图」面板（也可在里面输入 /task-graph）\n任务数据本身照常写进会话记录，切到上述任一端都能看到。".to_string(),
+        "skills" => "TUI 没有 /skills。已安装技能来自 ~/.sinocode/skills/、项目 .sinocode/skills/ 与插件包内的 skills/。\n列出与安装：\n  sinocode plugin list\n  sinocode plugin search <关键词>\n  sinocode plugin install <技能名|名称@市场>\n  sinocode plugin install <git URL> --git\n  sinocode plugin install <本地目录> --path\nREPL（不带 --tui 运行 sinocode）里可用 /skills 直接列出全部技能名。".to_string(),
         "vim" => "TUI 已内置两种模式：Normal（滚动/聚焦卡片）与 Editing（输入）。\nEsc 在两种模式间切换；键位可用 ~/.sinocode/keybindings.json 覆盖，/hotkeys 查看。".to_string(),
         "statusline" => "TUI 状态栏由渲染器固定生成（模型 / 模式 / Token / 会话），当前没有自定义配置项。\n如需改动布局，请修改 crates/sinocode-cli/src/tui/render.rs 的底部状态栏。".to_string(),
         "output-style" => format!(

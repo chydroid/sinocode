@@ -12,6 +12,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use sinocode_core::agent_mode::AgentMode;
 use sinocode_core::slash_catalog::{self as catalog, Category, CommandSpec, Surface};
 use sinocode_core::slash_commands::{list_commands_with_category, CommandInfo, SlashCommand};
 
@@ -80,6 +81,23 @@ enum Route {
     Hotkeys,
     /// `/copy`
     Copy,
+    /// `/plan`：切到 Plan（只读）模式
+    Plan,
+    /// `/showplan`：只读回显最近一次写盘的计划文件
+    ShowPlan,
+    /// `/approve` `/reject`：回应正在等待的审批
+    Approve,
+    Reject,
+    /// `/plugins`：插件/技能面板 + 已装清单
+    Plugins,
+    /// `/task-graph`：打开任务图面板 + 状态分布
+    TaskGraph,
+    /// `/skills`：列出运行时已装技能
+    Skills,
+    /// `/output-style [风格]`
+    OutputStyle,
+    /// 只给精确指引的命令（GUI 没有对应基础设施，或本就属于外部工具）
+    Guide,
 }
 
 /// 命令名 → 分发目标。表驱动，守卫测试据此核对「每条路由的名字都在目录里」。
@@ -120,6 +138,28 @@ const ROUTES: &[(&str, Route)] = &[
     ("theme", Route::Theme),
     ("hotkeys", Route::Hotkeys),
     ("copy", Route::Copy),
+    ("plan", Route::Plan),
+    ("showplan", Route::ShowPlan),
+    ("approve", Route::Approve),
+    ("reject", Route::Reject),
+    ("plugins", Route::Plugins),
+    ("task-graph", Route::TaskGraph),
+    ("skills", Route::Skills),
+    ("output-style", Route::OutputStyle),
+    ("import", Route::Guide),
+    ("share", Route::Guide),
+    ("batch", Route::Guide),
+    ("login", Route::Guide),
+    ("logout", Route::Guide),
+    ("upgrade", Route::Guide),
+    ("feedback", Route::Guide),
+    ("ide", Route::Guide),
+    ("vim", Route::Guide),
+    ("statusline", Route::Guide),
+    ("terminal-setup", Route::Guide),
+    ("install-github-app", Route::Guide),
+    ("pr-comments", Route::Guide),
+    ("privacy-settings", Route::Guide),
 ];
 
 fn route(name: &str) -> Option<Route> {
@@ -296,7 +336,7 @@ fn gui_help_text(project_root: &str) -> String {
         s.push_str("【项目/用户自定义命令】\n");
         s.push_str(&custom.join(""));
     }
-    s.push_str("提示：本地命令在 GUI 内直接执行；提示词类命令会展开后交给模型。");
+    s.push_str("提示：本地命令在 GUI 内直接执行；提示词类命令会展开后交给模型；只给指引的命令会说明该在哪个面板或命令行里做，GUI 不代做。");
     s
 }
 
@@ -327,7 +367,27 @@ pub(crate) fn unknown_command_notice(name: &str) -> String {
 fn command_detail(name: &str) -> String {
     if let Some(spec) = catalog::canonical(name) {
         let mut text = catalog::command_help(name, Surface::Gui).unwrap_or_default();
-        text.push_str(if gui_executable(spec.name) {
+        // 「执行」行来自共享 kind，而 kind 描述的是 CLI/TUI 的现实：/plugins、
+        // /output-style 在目录里是指引类，GUI 里却真执行。以 GUI 的实际行为重写。
+        if let Some(target) = route(spec.name) {
+            let gui_kind = if matches!(target, Route::Guide) {
+                "GUI 内只给指引（不代做）"
+            } else {
+                "GUI 本地执行（不进模型上下文）"
+            };
+            if let Some(start) = text.find("\n执行：") {
+                let end = text[start + 1..]
+                    .find('\n')
+                    .map(|offset| start + 1 + offset)
+                    .unwrap_or(text.len());
+                text.replace_range(start..end, &format!("\n执行：{gui_kind}"));
+            }
+        }
+        // 指引类命令确实「能用」，但它不替你做这件事。说成「可直接使用」会让
+        // 用户在 GUI 里等一个永远不会发生的登录/导入。
+        text.push_str(if matches!(route(spec.name), Some(Route::Guide)) {
+            "\n状态：GUI 只给指引——运行它会说清该在哪个面板或命令行里做，不代做。"
+        } else if gui_executable(spec.name) {
             "\n状态：GUI 已接入，可直接使用。"
         } else {
             "\n状态：GUI 端未接入，请在 CLI/TUI 中使用。"
@@ -434,6 +494,18 @@ pub(crate) async fn dispatch(
             send_ui(app, "copy-last-reply", None, None);
             "📋 已请求复制最近一条助手回复（没有可复制内容时界面会提示）。".to_string()
         }
+        Route::Plan => return plan_action(state, app, session_id).await,
+        Route::ShowPlan => showplan_text(&state).await,
+        Route::Approve => return approval_action(state, app, session_id, true).await,
+        Route::Reject => return approval_action(state, app, session_id, false).await,
+        Route::Plugins => return plugins_action(state, app, session_id).await,
+        Route::TaskGraph => {
+            send_ui_value(app, "open-panel", "task-graph");
+            task_graph_text(&state, session_id).await
+        }
+        Route::Skills => skills_text(&state).await,
+        Route::OutputStyle => return output_style_action(state, app, session_id, args).await,
+        Route::Guide => gui_guidance_text(canonical_name(name), args),
     };
     emit_system_event(app, session_id, notice);
     Outcome::Handled
@@ -1211,7 +1283,7 @@ async fn trust_action(
     Outcome::Handled
 }
 
-const PERMISSIONS_USAGE: &str = "用法：\n  /permissions                                  当前权限与「始终允许」列表\n  /permissions mode <strict|recommended|relaxed|full>  切换权限模式\n  /permissions add <allow|deny|ask> <规则>           增删规则\n  /permissions remove <allow|deny|ask> <规则>\n  /permissions clear [allow|deny|ask]\n  /permissions tool <工具名> [auto|confirm|deny|clear]  per-tool 策略\n  /permissions whitelist [add|remove|clear] <命令>       命令白名单";
+const PERMISSIONS_USAGE: &str = "用法：\n  /permissions                                  当前权限与「始终允许」列表\n  /permissions mode <strict|recommended|relaxed|full>  切换权限模式\n  /permissions add allow <规则>                       加入本项目「始终允许」\n  /permissions remove allow <规则>\n  /permissions clear [allow]\n  （deny/ask 只写在 CLI/TUI 的 permissions.json，GUI 执行链不读那份）\n  /permissions tool <工具名> [auto|confirm|deny|clear]  per-tool 策略\n  /permissions whitelist [add|remove|clear] <命令>       命令白名单";
 
 /// GUI 侧的权限只有两个真实存储：
 /// - `config.toml`：权限模式、per-tool 策略、命令白名单（设置页同一份，写下去即热生效）
@@ -1241,7 +1313,9 @@ async fn permissions_action(
         "mode" => set_permission_mode(&state, second).await,
         "add" | "remove" => {
             if third.is_empty() {
-                format!("用法：/permissions {sub} <allow|deny|ask> <规则>\n示例：/permissions {sub} allow git status")
+                format!(
+                    "用法：/permissions {sub} allow <规则>\n示例：/permissions {sub} allow git status\nGUI 这侧写得动的只有 allow（本项目「始终允许」）；deny/ask 只在 CLI/TUI 的 permissions.json 里生效。\n{PERMISSIONS_USAGE}"
+                )
             } else if matches!(second, "deny" | "ask") {
                 cli_side_rules_notice(second, third)
             } else if second != "allow" {
@@ -1743,10 +1817,10 @@ async fn hooks_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
             .iter()
             .map(|h| {
                 format!(
-                    "    {} {name}（{event}）\n",
+                    "    {} {name}（{event:?}）\n",
                     if h.enabled { "▶" } else { "⏸" },
                     name = h.name,
-                    event = format!("{:?}", h.event)
+                    event = h.event
                 )
             })
             .collect()
@@ -1871,9 +1945,7 @@ async fn config_action(
                         "用法：/config set <键> <值>\n{CONFIG_KEY_HINT}\nGUI 的作用域固定为用户级 config.toml（与设置页同一份），不接受 CLI 的 --scope。"
                     )
                 } else if !scope.is_empty() {
-                    format!(
-                        "⚠️ 未执行：GUI 的 /config set 不区分作用域（--scope 是 CLI 的参数，会写到项目文件里）。\n要改用户级配置就去掉 --scope 重试，或直接在设置页改。"
-                    )
+                    "⚠️ 未执行：GUI 的 /config set 不区分作用域（--scope 是 CLI 的参数，会写到项目文件里）。\n要改用户级配置就去掉 --scope 重试，或直接在设置页改。".to_string()
                 } else {
                     match crate::commands::config::set_config(
                         state.clone(),
@@ -1965,6 +2037,336 @@ fn hotkeys_text() -> String {
     }
     s.push_str("说明：GUI 的键位写在前端里，不吃 TUI 的 keymap.toml（自定义键位与 /reload 只影响 CLI/TUI）。");
     s
+}
+
+// ── 计划、审批、插件与输出风格 ────────────────────────────────
+
+/// `/plan`：在 Plan（只读）与 Build 之间切换执行模式
+///
+/// 唯一真相是 `state.mode_state`：每轮发消息时 `chat.rs` 把它同步给 AgentLoop，
+/// 工具能否执行由 `AgentMode::is_tool_allowed` 判定。`config.agent.plan_mode`
+/// 与 AppState 里那个同名布尔位执行链都不读，写它们只是让设置页的勾动一下。
+async fn plan_action(
+    state: tauri::State<'_, Arc<AppState>>,
+    app: &tauri::AppHandle,
+    session_id: &str,
+) -> Outcome {
+    let mut machine = state.mode_state.write().await;
+    let from = machine.current;
+    let to = if matches!(from, AgentMode::Plan) {
+        AgentMode::Build
+    } else {
+        AgentMode::Plan
+    };
+    let notice = match machine.transition(to) {
+        Ok(()) => {
+            // 状态栏的模式标签只在挂载时读一次；不通知就会一直显示旧模式。
+            drop(machine);
+            send_ui(app, "mode-changed", None, None);
+            plan_notice(from, to)
+        }
+        Err(e) => format!(
+            "⚠️ 模式切换失败：{e}\n当前仍是「{}」。",
+            from.display_name()
+        ),
+    };
+    emit_system_event(app, session_id, notice);
+    Outcome::Handled
+}
+
+/// `/plan` 成功后的说明。措辞限定在 mode_state 真正改变了什么：
+/// 设置页那个「Plan 模式」勾选读的是 `config.agent.plan_mode`，执行链不看它，
+/// 说「设置页同步」就是骗用户去对一个不会动的勾。
+fn plan_notice(from: AgentMode, to: AgentMode) -> String {
+    format!(
+        "🗺 执行模式：{} → {}（下一轮消息起生效）\nPlan = 只读：写文件与执行命令类工具会被拦下，读/搜索/诊断不受影响。\n配套：/showplan 看已写盘的步骤计划；生成中的审批卡片就是 /approve 与 /reject。",
+        from.display_name(),
+        to.display_name()
+    )
+}
+
+/// `/showplan`：读最近一次写盘的执行计划（`.sinocode/plans/plan_<时间戳>.md`）
+///
+/// 计划文件由核心在 Plan 模式分析后写盘；GUI 没有 REPL 那种「批准/拒绝计划」的
+/// 内存通道（agent 在跑着的那一轮里才持有 planned_steps），所以这里只做只读回显。
+async fn showplan_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+    let root = crate::commands::util::get_project_root(state).await;
+    let dir = std::path::Path::new(&root).join(".sinocode").join("plans");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().and_then(|e| e.to_str()) == Some("md")
+                && path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().starts_with("plan_"))
+                    .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+    let Some(newest) = files.last().cloned() else {
+        return format!(
+            "🗺 还没有写盘的执行计划（{}）。\n计划由 Plan 模式的分析产出：/plan 进入 Plan 模式，让智能体给出步骤后落到这里。",
+            dir.display()
+        );
+    };
+    let body = std::fs::read_to_string(&newest).unwrap_or_default();
+    let shown: String = body.chars().take(1400).collect();
+    let total = body.chars().count();
+    format!(
+        "🗺 执行计划（最新一份，项目里共 {} 份）\n  文件：{}\n{}\n",
+        files.len(),
+        newest.display(),
+        if total > shown.chars().count() {
+            format!(
+                "{shown}\n… 其余 {} 字见文件全文",
+                total - shown.chars().count()
+            )
+        } else {
+            shown
+        }
+    )
+}
+
+/// `/approve` `/reject`：回应正在等待的审批，唯一入口是 `submit_approval`
+///
+/// 它只往 `state.approval_tx` 投一个决定；没有卡片在等时核心回「当前没有等待
+/// 审批的操作」，这里原样转达，不假装批准成功。
+async fn approval_action(
+    state: tauri::State<'_, Arc<AppState>>,
+    app: &tauri::AppHandle,
+    session_id: &str,
+    approved: bool,
+) -> Outcome {
+    let result = crate::commands::approval::submit_approval(
+        state.clone(),
+        approved,
+        if approved {
+            None
+        } else {
+            Some("用户用 /reject 拒绝".to_string())
+        },
+        Some(false),
+        None,
+    )
+    .await;
+    let notice = approval_notice(result, approved);
+    emit_system_event(app, session_id, notice);
+    Outcome::Handled
+}
+
+/// 审批回发的措辞。核心的错误原样转达：没有卡片在等时，`/approve` 什么也没批准，
+/// 把它写成「已放行」会让用户以为被拦下的工具已经在跑。
+fn approval_notice(result: Result<(), String>, approved: bool) -> String {
+    match result {
+        Ok(()) if approved => "✅ 已批准当前等待的操作（与审批卡片同一个通道，agent 立刻继续）。\n想一次性放行同类操作：在卡片里选「始终允许」，或 /permissions add allow <规则>。".to_string(),
+        Ok(()) => "⛔ 已拒绝当前等待的操作，这一步不会执行。".to_string(),
+        Err(e) => format!(
+            "⚠️ {e}\n/approve 与 /reject 只在有审批卡片等待时用（生成中弹出）。平时看权限用 /permissions，看沙箱用 /sandbox。"
+        ),
+    }
+}
+
+/// `/plugins`：打开插件管理面板并回显运行时已装的包与技能
+async fn plugins_action(
+    state: tauri::State<'_, Arc<AppState>>,
+    app: &tauri::AppHandle,
+    session_id: &str,
+) -> Outcome {
+    send_ui_value(app, "open-panel", "plugins");
+    let text = plugins_text(&state).await;
+    emit_system_event(app, session_id, text);
+    Outcome::Handled
+}
+
+async fn plugins_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+    let packages = crate::commands::plugins::list_installed_packages(state.clone())
+        .await
+        .unwrap_or_default();
+    let skills = crate::commands::plugins::list_installed_skills(state.clone())
+        .await
+        .unwrap_or_default();
+    let mut s = String::from("🧩 插件与技能（已打开「插件管理」面板）\n");
+    s.push_str(&format!("  插件包：{} 个\n", packages.len()));
+    for pkg in packages.iter().take(20) {
+        s.push_str(&format!(
+            "    {} {}：{}\n",
+            if pkg.enabled { "▶" } else { "⏸" },
+            pkg.name,
+            pkg.description
+        ));
+    }
+    if packages.len() > 20 {
+        s.push_str(&format!("    … 还有 {} 个\n", packages.len() - 20));
+    }
+    s.push_str(&format!("  技能：{} 个\n", skills.len()));
+    for skill in skills.iter().take(20) {
+        s.push_str(&format!("    {}：{}\n", skill.name, skill.description));
+    }
+    if skills.len() > 20 {
+        s.push_str(&format!("    … 还有 {} 个\n", skills.len() - 20));
+    }
+    s.push_str(
+        "安装与市场在面板里做；命令行方式（两边读同一份配置）：\n  sinocode plugin list | search <关键词> | install <技能名|名称@市场> | install <git URL> --git | install <本地目录> --path | update [名称] | rollback <名称>\n项目内的 hooks / 扩展 / MCP 需要工作区受信任（/trust）。",
+    );
+    s
+}
+
+/// `/task-graph`：状态分布 + 前若干行。面板（TaskGraphPanel）里有子任务缩进、
+/// 等待依赖与重启次数，这里只给一屏能读完的摘要。
+async fn task_graph_text(state: &tauri::State<'_, Arc<AppState>>, session_id: &str) -> String {
+    match crate::commands::session::get_task_graph(state.clone(), session_id.to_string()).await {
+        Ok(graph) => task_graph_summary(&graph, session_id),
+        Err(e) => format!(
+            "⚠️ 读取任务图失败：{e}\n会话还没保存过（本轮第一条消息之前没有落盘）时读不到任务图；先发一条消息，或在会话历史面板里选一个已保存的会话再看。"
+        ),
+    }
+}
+
+fn task_graph_summary(graph: &crate::dto::TaskGraphDto, session_id: &str) -> String {
+    if graph.total == 0 {
+        return "🧵 任务图（已打开面板）\n本会话没有任务记录。\n任务由智能体拆分工单时产生；/tasks 是待办清单提示词，两者不是同一份数据。".to_string();
+    }
+    let mut s = format!(
+        "🧵 任务图（已打开面板，会话 {session_id}）\n  总计 {}：待办 {} / 运行 {} / 等待 {} / 休眠 {} / 收尾 {} / 终态 {} / 跳过 {}\n  阻塞 {} 个\n",
+        graph.total,
+        graph.pending,
+        graph.running,
+        graph.waiting,
+        graph.sleeping,
+        graph.completing,
+        graph.terminal,
+        graph.skipped,
+        graph.blocked
+    );
+    for line in graph.lines.iter().take(15) {
+        let mut tail = Vec::new();
+        if let Some(reason) = line.blocked.as_ref() {
+            tail.push(format!("阻塞：{reason}"));
+        }
+        if let Some(outcome) = line.outcome_status.as_ref() {
+            tail.push(format!("结果：{outcome}"));
+        }
+        let suffix = if tail.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", tail.join(" · "))
+        };
+        s.push_str(&format!(
+            "  - {} · {} · {}{suffix}\n",
+            line.id, line.kind, line.state
+        ));
+    }
+    if graph.lines.len() > 15 {
+        s.push_str(&format!("  … 还有 {} 行见面板\n", graph.lines.len() - 15));
+    }
+    s.push_str("依赖关系、子任务层级与重启次数在面板里看（阻塞原因是派生视图，不落盘）。");
+    s
+}
+
+/// `/skills`：运行时已装技能清单（与 @ 菜单的「技能」类同一份来源）
+async fn skills_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+    let skills = crate::commands::plugins::list_installed_skills(state.clone())
+        .await
+        .unwrap_or_default();
+    skills_list_text(&skills)
+}
+
+fn skills_list_text(skills: &[crate::dto::SkillBrief]) -> String {
+    if skills.is_empty() {
+        return "🎯 没有已加载的技能。\n可放技能的目录：~/.sinocode/skills/（用户级）、项目 .sinocode/skills/，以及已安装插件包内的 skills/。\n也可以用 `sinocode plugin install <技能名|名称@市场>` 从市场装（GUI 的插件管理面板里有安装入口）。".to_string();
+    }
+    let mut s = format!(
+        "🎯 已加载技能（共 {} 个，与输入框 @ 菜单的「技能」类同一份来源）：\n",
+        skills.len()
+    );
+    for skill in skills.iter().take(30) {
+        s.push_str(&format!("  - {}：{}\n", skill.name, skill.description));
+    }
+    if skills.len() > 30 {
+        s.push_str(&format!("  … 还有 {} 个\n", skills.len() - 30));
+    }
+    s.push_str("用法：输入框里打 @ 选技能，或直接写 @skill:<名称>（名称用上面这份）。\n/plugin 看已安装的插件包，安装与更新在「插件管理」面板里做。");
+    s
+}
+
+/// `/output-style`：写 `config.agent.output_style`（AgentLoop 每轮从配置克隆，下一句即生效）
+async fn output_style_action(
+    state: tauri::State<'_, Arc<AppState>>,
+    app: &tauri::AppHandle,
+    session_id: &str,
+    args: &str,
+) -> Outcome {
+    let value = args.trim();
+    let current = {
+        let config = state.config.read().await;
+        output_style_label(&config.agent.output_style)
+    };
+    let notice = if value.is_empty() {
+        format!(
+            "🎨 输出风格：{current}\n可选 default / explanatory / learning；其它文本会作为自定义指令整段注入。\n设置页「模型」里是同一个字段（下拉 + 自定义指令框）。用法：/output-style <风格>"
+        )
+    } else {
+        match crate::commands::config::set_config(
+            state.clone(),
+            "output_style".to_string(),
+            value.to_string(),
+        )
+        .await
+        {
+            Ok(()) => {
+                send_ui(app, "config-changed", None, None);
+                format!(
+                    "🎨 输出风格已设为 {value}（原：{current}）\n写入用户级 config.toml，下一轮消息起生效；要回到默认用 /output-style default。"
+                )
+            }
+            Err(e) => format!("❌ 设置输出风格失败：{e}"),
+        }
+    };
+    emit_system_event(app, session_id, notice);
+    Outcome::Handled
+}
+
+fn output_style_label(style: &sinocode_core::config::OutputStyle) -> String {
+    use sinocode_core::config::OutputStyle as O;
+    match style {
+        O::Default => "default".to_string(),
+        O::Explanatory => "explanatory".to_string(),
+        O::Learning => "learning".to_string(),
+        O::Custom { instructions } => format!("自定义：{instructions}"),
+    }
+}
+
+/// 只给指引、GUI 不代做的外部能力。文案必须落到真实存在的入口：
+/// 面板名、快捷键、CLI 子命令与参数都要能在仓库里对上，编出来的标志会让用户复制即报错。
+fn gui_guidance_text(name: &str, args: &str) -> String {
+    let extra = if args.is_empty() {
+        String::new()
+    } else {
+        format!("\n（你输入了：{args}）")
+    };
+    let base = match name {
+        "import" => "📥 GUI 里没有会话导入入口，用 CLI 导（只接受 sinocode-session-jsonl v1，即 `sinocode session export <会话ID> jsonl` 产出的文件）：\n  sinocode session import <文件.jsonl>\n  sinocode session import <文件.jsonl> --id <会话ID>\n导入后回到这里：/sessions 或会话历史面板（Ctrl+Shift+E）能看到，用 /resume <会话ID> 打开。".to_string(),
+        "share" => "🔗 GUI 没有云端分享链接，分发靠导出文件：\n  /export <文件.md>            当前对话导出到项目里（Markdown/JSON 都支持）\n  sinocode session export <会话ID> markdown   命令行导出\n导出物自己发出去即可；/sessions 能查到会话 ID。".to_string(),
+        "batch" => "⚙️ /batch 需要 git worktree 隔离与并行子进程，只有 CLI/REPL 有：直接运行 sinocode（不带 --tui），在提示符里 /batch 任务1 | 任务2 | 任务3。\nGUI 里的等效做法：一条消息列出多个任务（生成期收到的消息进入队列按序跑），或用 /ultra 提高子代理并发。".to_string(),
+        "login" => "🔑 提供商与 API Key 在设置页「模型」里配（新增/编辑提供商、密钥与环境变量都在那一页）。\n命令行方式（与 GUI 共用 ~/.sinocode/config.toml）：\n  sinocode provider list\n  sinocode provider add --name <名称> --base-url <地址> --model <模型> --api-key-env <环境变量名>\n  sinocode provider test <名称>".to_string(),
+        "logout" => "🚪 移除提供商或换密钥请在设置页「模型」里改（提供商条目与密钥池）。\n命令行：\n  sinocode provider remove <名称> --yes\n  sinocode provider list".to_string(),
+        "upgrade" => "⬆️ 检查与安装新版在设置页「更新」里做（下载、安装、重启都在 GUI 流程内）。\n命令行：\n  sinocode --check-update      只检查\n  sinocode --auto-update       检查并下载安装当前平台包\n发布页：https://gitee.com/chydroid/sinocode/releases".to_string(),
+        "feedback" => "📮 反馈渠道：https://gitee.com/chydroid/sinocode/issues\n请附上 /doctor 的输出、/changelog 里的版本号与复现步骤。".to_string(),
+        "ide" => "🧩 SinoCode 没有 IDE 扩展，也没有 `--ide` 参数（这个标志不存在，照抄会报错）。\n你现在用的 GUI 就自带文件树、编辑器、内置终端与 Diff 面板；要终端形态就跑 `sinocode --tui`。".to_string(),
+        "vim" => "⌨️ GUI 编辑器没有 vim 键位模式：界面快捷键写在前端，/hotkeys 看当前生效的那份清单（已打开命令面板，可搜索动作）。\n终端侧的 Normal/Editing 两态在 TUI 里用 Esc 切换，键位可用 ~/.sinocode/keybindings.json 覆盖。".to_string(),
+        "statusline" => "📊 GUI 状态栏由前端组件固定（模型 / 模式 / Token / 推理强度 / 主题），没有自定义配置项。\n要改布局：gui/src/components/StatusBar.tsx；TUI 的状态栏在 crates/sinocode-cli/src/tui/render.rs。".to_string(),
+        "terminal-setup" => "🖥 这条命令是给终端客户端的建议，GUI 不接管终端渲染（内置终端面板用 Ctrl+` 开）。\nCLI/TUI 侧：优先 Windows Terminal / iTerm2 / kitty 等支持真彩色与 bracketed paste 的终端；End/Home 被占用时可在 keybindings.json 重绑。".to_string(),
+        "install-github-app" => "🔐 本仓库主站在 Gitee，没有 GitHub App 安装流程。\n确实要接 GitHub 时，在对话里让智能体跑 gh CLI（先 `gh auth login`），GUI 没有独立面板。".to_string(),
+        "pr-comments" => "💬 GUI 没有 PR 评论面板，走 gh CLI：在对话里发送 `gh pr view <PR编号> --comments`（需要 gh 已登录），或在内置终端里直接跑。".to_string(),
+        "privacy-settings" => "🕵️ SinoCode 没有遥测，也没有 config.toml 的 `[privacy]` 段（这个键不存在，写了会报未知配置项）。\n留在本地的数据与清理方式：\n  - 会话记录 ~/.sinocode/sessions/（sinocode session delete <会话ID>）\n  - 运行日志与崩溃日志在应用数据目录的 logs 下\n  - 记忆库 ~/.sinocode/memory/（GUI 记忆面板 Ctrl+Shift+Y 可看可删）\nAPI Key 以环境变量名或明文写在用户级 config.toml，不会外发。".to_string(),
+        other => format!(
+            "/{other} 需要 CLI 或外部基础设施，GUI 没有对应执行链；请在终端里运行 sinocode（TUI/REPL 都支持），/help 看 GUI 已接入的命令。"
+        ),
+    };
+    format!("{base}{extra}")
 }
 
 /// RFC3339 → 「月-日 时:分」；解析失败时原样截断，不让一条脏时间把命令整体打回
@@ -2111,6 +2513,228 @@ mod tests {
         assert!(
             !text.contains('\u{3000}'),
             "全角空格会被 rustfmt 判为未跳过的空白字符，用普通缩进"
+        );
+    }
+
+    /// 登记成 `Route::Guide` 的命令必须有自己的文案。只加路由行、忘了写文案，
+    /// 用户点下去得到的是一句对谁都不负责的兜底废话。
+    #[test]
+    fn every_guide_route_has_purpose_built_copy() {
+        let fallback = gui_guidance_text("这个名字不在任何分支里", "");
+        let mut checked = 0;
+        for (name, target) in ROUTES {
+            if !matches!(*target, Route::Guide) {
+                continue;
+            }
+            let text = gui_guidance_text(*name, "");
+            checked += 1;
+            assert!(!text.trim().is_empty(), "/{name} 的指引是空的");
+            assert_ne!(text, fallback, "/{name} 只有兜底文案，没写 GUI 的实际去处");
+        }
+        assert!(
+            checked >= 10,
+            "只扫到 {checked} 条指引命令，路由表格式可能变了"
+        );
+    }
+
+    /// 指引里的每个入口都要真实存在：编一个 `sinocode --ide` 这样的标志，用户照抄
+    /// 就报错。同时每条指引必须指向一个能落地动作的地方（面板/快捷键/CLI/仓库文件）。
+    #[test]
+    fn gui_guidance_cites_only_interfaces_that_exist() {
+        const FABRICATED: &[&str] = &[
+            "sinocode --ide",
+            "config set output.style",
+            "sinocode /batch",
+            "install <名称|git URL>",
+        ];
+        let mut checked = 0;
+        for (name, target) in ROUTES {
+            if !matches!(*target, Route::Guide) {
+                continue;
+            }
+            let text = gui_guidance_text(*name, "示例参数");
+            checked += 1;
+            for bad in FABRICATED {
+                assert!(
+                    !text.contains(bad),
+                    "/{name} 的指引里出现了不存在的接口：{bad}"
+                );
+            }
+            assert!(
+                text.contains("（你输入了：示例参数）"),
+                "/{name} 吞掉了用户带的参数"
+            );
+            assert!(
+                text.contains("设置页")
+                    || text.contains("面板")
+                    || text.contains("sinocode")
+                    || text.contains("Ctrl+")
+                    || text.contains("gui/src")
+                    || text.contains("https://"),
+                "/{name} 的指引没指向任何真实入口"
+            );
+        }
+        assert!(
+            checked >= 10,
+            "只扫到 {checked} 条指引命令，路由表格式可能变了"
+        );
+    }
+
+    /// 指引类命令在 `/help <命令>` 里不能写「GUI 已接入，可直接使用」——它不替用户
+    /// 登录、不替用户导入，这样写会让用户在现场等一个永远不会发生的动作。
+    #[test]
+    fn help_detail_marks_guide_commands_as_advice_only() {
+        let text = command_detail("login");
+        assert!(text.contains("只给指引"), "/help login 没说清 GUI 不代做");
+        assert!(
+            !text.contains("可直接使用"),
+            "/help login 承诺了 GUI 做不到的动作"
+        );
+        // 真接入的命令仍然要说「可用」，否则守卫把两类命令一起抹平也测不出来
+        assert!(
+            command_detail("sessions").contains("可直接使用"),
+            "/help sessions 的接入状态说明丢了"
+        );
+    }
+
+    /// 没有卡片在等时，核心的错误必须原样转达。把 `/approve` 写成「已放行」，
+    /// 用户会以为被拦下的工具已经在跑。
+    #[test]
+    fn approval_relay_keeps_the_core_error_and_never_fakes_a_decision() {
+        let empty = approval_notice(Err("当前没有等待审批的操作".to_string()), true);
+        assert!(
+            empty.contains("当前没有等待审批的操作"),
+            "核心的错误被改写了，用户看不出真实原因"
+        );
+        for lie in ["已批准", "已放行", "已拒绝", "✅", "⛔"] {
+            assert!(
+                !empty.contains(lie),
+                "无待审批时的 /approve 回复里出现了「{lie}」"
+            );
+        }
+        assert!(approval_notice(Ok(()), true).contains("✅"));
+        assert!(approval_notice(Ok(()), false).contains("已拒绝"));
+    }
+
+    /// `/plan` 改的是 mode_state；设置页那个「Plan 模式」勾选读的是
+    /// `config.agent.plan_mode`，执行链不看它。文案提到设置页就是在让用户对空勾。
+    #[test]
+    fn plan_notice_reports_modes_and_stays_off_the_settings_switch() {
+        let text = plan_notice(AgentMode::Build, AgentMode::Plan);
+        assert!(text.contains("构建模式"), "没说清从哪个模式离开");
+        assert!(text.contains("计划模式"), "没说清进了哪个模式");
+        assert!(text.contains("只读"), "没说清 Plan 到底拦什么");
+        assert!(
+            !text.contains("设置页"),
+            "/plan 不会动设置页的勾选，文案别指向它"
+        );
+    }
+
+    /// `/showplan` 读的是核心计划写盘的那个目录。两边路径拼错一处，命令不会报错，
+    /// 只会永远回一句「还没有写盘的计划」——所以直接盯住核心那侧的字面量。
+    #[test]
+    fn showplan_reads_the_directory_the_core_plan_writer_uses() {
+        let core = include_str!("../../../../crates/sinocode-core/src/agent/review.rs");
+        assert!(
+            core.contains("join(\"plans\")"),
+            "核心的计划目录变了，/showplan 的读取路径要跟着改"
+        );
+        assert!(
+            core.contains("plan_{}.md"),
+            "核心的计划文件名格式变了，/showplan 的 plan_ 前缀过滤要跟着改"
+        );
+    }
+
+    /// 「执行」行来自共享 kind，说的是 CLI/TUI 的现实。GUI 真执行却仍写着「需要
+    /// 外部基础设施」，用户等的就是一个永远不会发生的动作；重写时也不能吃掉别名行。
+    #[test]
+    fn help_detail_execution_line_follows_gui_behaviour() {
+        for name in ["plugins", "output-style", "task-graph", "skills"] {
+            let text = command_detail(name);
+            assert!(
+                text.contains("GUI 本地执行"),
+                "/{name} 在 GUI 里真执行，「执行」行却还写着指引：{text}"
+            );
+            assert!(
+                !text.contains("外部基础设施"),
+                "/{name} 的「执行」行没被重写：{text}"
+            );
+        }
+        assert!(
+            command_detail("output-style").contains("别名：/style"),
+            "重写执行行时吃掉了别名行"
+        );
+        assert!(
+            command_detail("login").contains("只给指引"),
+            "/help login 丢了指引标记"
+        );
+    }
+
+    /// 技能与任务图的文案在取数据之前就写死，最容易说假话：空清单不能报计数，
+    /// 无任务时不能留一句好看的「总计 0」。
+    #[test]
+    fn skills_and_task_graph_copy_stay_honest_when_empty() {
+        let empty = skills_list_text(&[]);
+        assert!(empty.contains("没有已加载的技能"));
+        assert!(
+            empty.contains("plugin install"),
+            "要给出真实可执行的安装路径"
+        );
+        assert!(!empty.contains("共 0 个"), "空清单不该报出计数行");
+
+        let skill = crate::dto::SkillBrief {
+            name: "tdd".to_string(),
+            description: "测试驱动开发".to_string(),
+        };
+        let text = skills_list_text(&[skill]);
+        assert!(
+            text.contains("共 1 个") && text.contains("tdd"),
+            "清单里要回显技能名"
+        );
+        assert!(text.contains("@skill:"), "要给出 GUI 里真能用的调用方式");
+
+        let none = crate::dto::TaskGraphDto {
+            total: 0,
+            pending: 0,
+            running: 0,
+            waiting: 0,
+            sleeping: 0,
+            completing: 0,
+            terminal: 0,
+            blocked: 0,
+            last_seq: None,
+            skipped: 0,
+            lines: vec![],
+        };
+        let text = task_graph_summary(&none, "abc123");
+        assert!(text.contains("没有任务记录"));
+        assert!(text.contains("/tasks"), "要说清和待办清单不是一回事");
+        assert!(!text.contains("总计"), "没有任务时不要报计数行");
+
+        let line = crate::dto::TaskGraphLineDto {
+            id: "t1".to_string(),
+            kind: "agent".to_string(),
+            state: "waiting".to_string(),
+            phase: None,
+            waiting_on: vec!["t0".to_string()],
+            sleeping_until_ms: None,
+            background: false,
+            abort_reason: None,
+            restarts: 0,
+            outcome_status: None,
+            outcome_message: None,
+            blocked: Some("task_too_old".to_string()),
+            parent: None,
+        };
+        let mut some = none.clone();
+        some.total = 3;
+        some.waiting = 1;
+        some.blocked = 1;
+        some.lines = vec![line];
+        let text = task_graph_summary(&some, "abc123");
+        assert!(
+            text.contains("t1") && text.contains("task_too_old") && text.contains("阻塞 1 个"),
+            "任务行与派生阻塞原因没进摘要：{text}"
         );
     }
 }

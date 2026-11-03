@@ -721,6 +721,11 @@ export default function Layout() {
             // 后端已把新值写进 config.toml，但前端的 config 状态和连接灯还停在旧值上；
             // 走 Settings 保存后同一条事件，让所有监听方重新读配置。
             window.dispatchEvent(new CustomEvent("config-changed"));
+          } else if (action === "open-panel") {
+            // /plugins 这类命令只说「开哪个面板」，怎么开仍归工具入口那套（Tab 名与
+            // 组件名只有一份定义），后端不另起一套开面板的方式。
+            if (value === "plugins") openPluginManager();
+            else if (value === "task-graph") openTaskGraph();
           }
         });
       } catch {
@@ -736,7 +741,7 @@ export default function Layout() {
       mounted = false;
       unlisten?.();
     };
-  }, [openSettings]);
+  }, [openSettings, openPluginManager, openTaskGraph]);
 
   // 命令面板命令列表
   const paletteCommands: PaletteCommand[] = useMemo(

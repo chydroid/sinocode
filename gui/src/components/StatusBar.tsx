@@ -100,10 +100,21 @@ export default function StatusBar({
   }, []);
 
   // R15-F6: 初始化时加载当前 AgentMode 和 EffortLevel
+  const refreshAgentMode = useCallback(() => {
+    // 后端 mode_get 回的是 snake_case（"plan"），这里的键表是 PascalCase（"Plan"）。
+    // 不规范化就查不到 MODE_LABELS，芯片直接空掉——状态栏从此看不出当前模式。
+    invoke<string>("mode_get").then((m) => {
+      if (!isMountedRef.current) return;
+      const raw = m.replace(/["']/g, "");
+      const label = (raw.charAt(0).toUpperCase() + raw.slice(1).toLowerCase()) as AgentMode;
+      if (MODE_LABELS[label]) setAgentMode(label);
+    }).catch(() => {});
+  }, []);
+
   useEffect(() => {
-    invoke<string>("mode_get").then((m) => { if (isMountedRef.current) setAgentMode(m as AgentMode); }).catch(() => {});
+    refreshAgentMode();
     refreshEffortLevel();
-  }, [refreshEffortLevel]);
+  }, [refreshAgentMode, refreshEffortLevel]);
 
   // 斜杠命令改到界面状态时同步回读/执行：级别回读，主题交给 ThemeContext
   useEffect(() => {
@@ -116,6 +127,10 @@ export default function StatusBar({
           const action = e.payload?.action;
           if (action === "effort-changed") {
             refreshEffortLevel();
+          } else if (action === "mode-changed") {
+            // /plan 在后端改的是 mode_state（工具放行与否的唯一真相），
+            // 这里只回读标签，否则模式芯片会一直显示切换前的模式。
+            refreshAgentMode();
           } else if (action === "toggle-theme") {
             // 主题的真相在前端（渲染与 localStorage 都归 ThemeContext），后端只把
             // 动作送过来，走的是状态栏主题按钮同一个开关——自己算下一个主题会切劈。
@@ -130,7 +145,7 @@ export default function StatusBar({
       active = false;
       unlisten?.();
     };
-  }, [refreshEffortLevel, toggleTheme]);
+  }, [refreshEffortLevel, refreshAgentMode, toggleTheme]);
 
   // R15-F3: 打开模式选择器时加载切换历史（带 seq 保护防止旧结果覆盖新请求）
   useEffect(() => {
