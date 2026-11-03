@@ -294,6 +294,12 @@ const zhCN = {
   "slash.category.mode": "模式",
   "slash.category.utility": "实用",
   "slash.category.custom": "自定义",
+  "slash.category.session": "会话",
+  "slash.category.model": "模型",
+  "slash.category.context": "上下文",
+  "slash.category.workspace": "工作区",
+  "slash.category.config": "配置",
+  "slash.category.info": "信息",
 
   // 命令面板
   "cmd.palette.title": "命令面板",

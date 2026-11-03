@@ -295,6 +295,12 @@ const en: TranslationDict = {
   "slash.category.mode": "Mode",
   "slash.category.utility": "Utility",
   "slash.category.custom": "Custom",
+  "slash.category.session": "Session",
+  "slash.category.model": "Model",
+  "slash.category.context": "Context",
+  "slash.category.workspace": "Workspace",
+  "slash.category.config": "Config",
+  "slash.category.info": "Info",
 
   // Command Palette
   "cmd.palette.title": "Command Palette",

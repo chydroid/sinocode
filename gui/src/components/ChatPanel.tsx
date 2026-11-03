@@ -61,7 +61,7 @@ import {
   sessionToHtml,
   downloadSession,
 } from "../utils/sessionExport";
-import { useI18n } from "../i18n";
+import { useI18n, type TranslationKey } from "../i18n";
 import { MessageItem } from "./chat/message-item";
 import { SummaryChangesCard, type SessionChangesDto } from "./chat/cards";
 import { TaskProgressBar } from "./chat/task-progress";
@@ -75,6 +75,30 @@ export { ReasoningBlocks } from "./chat/markdown";
 // 手势有效期：触控板惯性减速期间不再产生输入事件，但 scrollTop 仍会继续变化
 // （「暂停/恢复跟随」的判定见 utils/chatScrollFollow.ts）
 const USER_SCROLL_GESTURE_MS = 1200;
+
+// 斜杠命令补全的分类徽标。分类串由后端 `slash_commands_list` 给出：core 枚举列表
+// 用 prompt/workflow/mode/utility，命令目录的 GUI 追加项用 session/model/context/
+// workspace/config/info。表里没有的值统一按 utility 渲染，新增分类只需各加一行。
+const SLASH_CATEGORY_LABEL: Record<string, TranslationKey> = {
+  prompt: "slash.category.prompt",
+  workflow: "slash.category.workflow",
+  mode: "slash.category.mode",
+  utility: "slash.category.utility",
+  custom: "slash.category.custom",
+  session: "slash.category.session",
+  model: "slash.category.model",
+  context: "slash.category.context",
+  workspace: "slash.category.workspace",
+  config: "slash.category.config",
+  info: "slash.category.info",
+};
+
+// 只有需要强调的分类有独立配色，其余（含选中态以外的 utility）走中性底色。
+const SLASH_CATEGORY_TONE: Record<string, string> = {
+  prompt: "bg-info/20 text-info",
+  workflow: "bg-success/20 text-success",
+  mode: "bg-warning/20 text-warning",
+};
 
 interface ChatPanelProps {
   loadedSession?: SessionDetail | null;
@@ -4258,24 +4282,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                   <span className="font-mono">/{s.name}</span>
                   <span
                     className={`px-1 rounded text-2xs ${
-                      s.category === "prompt"
-                        ? i === slashIndex ? "bg-white/20" : "bg-info/20 text-info"
-                        : s.category === "workflow"
-                        ? i === slashIndex ? "bg-white/20" : "bg-success/20 text-success"
-                        : s.category === "mode"
-                        ? i === slashIndex ? "bg-white/20" : "bg-warning/20 text-warning"
-                        : i === slashIndex ? "bg-white/20" : "bg-surface-hover text-text-secondary"
+                      i === slashIndex
+                        ? "bg-white/20"
+                        : SLASH_CATEGORY_TONE[s.category] ?? "bg-surface-hover text-text-secondary"
                     }`}
                   >
-                    {s.category === "prompt"
-                      ? t("slash.category.prompt")
-                      : s.category === "workflow"
-                      ? t("slash.category.workflow")
-                      : s.category === "mode"
-                      ? t("slash.category.mode")
-                      : s.category === "custom"
-                      ? t("slash.category.custom")
-                      : t("slash.category.utility")}
+                    {t(SLASH_CATEGORY_LABEL[s.category] ?? "slash.category.utility")}
                   </span>
                   <span className="text-text-tertiary truncate">{s.desc}</span>
                 </div>
