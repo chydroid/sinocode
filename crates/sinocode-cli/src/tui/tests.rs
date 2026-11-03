@@ -2726,7 +2726,7 @@ async fn tui_slash_commands_handled_locally_without_llm() {
     // /help：提示入对话，不退出
     assert!(app.handle_tui_slash("/help", &tx));
     let last = app.messages.last().unwrap().content.as_text().to_string();
-    assert!(last.contains("TUI 命令"), "实有: {last}");
+    assert!(last.contains("命令一览"), "实有: {last}");
     assert!(last.contains("/review"), "任务命令应列出: {last}");
 
     // /clear：历史清空 + 提示（旧的 user 消息不进模型上下文）
@@ -2792,7 +2792,7 @@ fn command_catalog_has_no_duplicate_names_or_aliases() {
     // 目录是单一事实源：重名会让 `canonical()` 只命中第一条，后一条永远
     // 无法通过名称触发（补全里出现、按下去却是另一个命令）。
     let mut seen: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-    for spec in commands::COMMANDS {
+    for spec in sinocode_core::slash_catalog::COMMANDS {
         for name in std::iter::once(spec.name).chain(spec.aliases.iter().copied()) {
             if let Some(previous) = seen.insert(name, spec.name) {
                 panic!(
@@ -2804,7 +2804,7 @@ fn command_catalog_has_no_duplicate_names_or_aliases() {
     }
     // 规范名必须能在补全池里被检索到
     let names = commands::all_names();
-    for spec in commands::COMMANDS {
+    for spec in sinocode_core::slash_catalog::COMMANDS {
         assert!(names.contains(&spec.name), "补全池缺少 /{}", spec.name);
     }
 }
@@ -2838,7 +2838,7 @@ fn every_local_command_has_a_dedicated_handler_arm() {
         }
     }
 
-    for spec in commands::COMMANDS {
+    for spec in sinocode_core::slash_catalog::COMMANDS {
         if spec.kind == commands::CommandKind::Local {
             assert!(
                 arms.contains(&spec.name),
@@ -2962,7 +2962,7 @@ fn help_for_single_command_shows_usage_and_aliases() {
     let text = app.messages.last().unwrap().content.as_text().to_string();
     assert!(text.contains("用法：/rewind"), "应展示用法: {text}");
     assert!(text.contains("别名：/rollback"), "应展示别名: {text}");
-    assert!(text.contains("TUI 本地执行"), "应说明执行方式: {text}");
+    assert!(text.contains("本地执行"), "应说明执行方式: {text}");
 
     // 别名同样能查到同一条详情
     assert!(app.handle_tui_slash("/help rollback", &tx));
