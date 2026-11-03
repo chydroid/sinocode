@@ -1246,6 +1246,8 @@ impl App {
                 };
                 match sessions {
                     Ok(mut list) => {
+                        // 0 条消息的空壳会话不可恢复，不进入选择器
+                        list.retain(|m| m.message_count > 0);
                         list.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
                         let _ = tx.send(AppEvent::SessionPickerReady { sessions: list });
                     }
@@ -1269,6 +1271,8 @@ impl App {
                         .list()
                         .await
                         .map_err(|e| format!("读取会话列表失败：{e}"))?;
+                    // 0 条消息的空壳会话不可恢复，跳过
+                    list.retain(|m| m.message_count > 0);
                     list.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
                     list.first()
                         .map(|m| m.id.clone())
@@ -2793,6 +2797,64 @@ where
         let text = future.await;
         let _ = tx.send(AppEvent::CommandNotice(text));
     });
+}
+
+impl App {
+    /// TUI 退出时把本轮对话落盘（与 CLI/GUI 共用 `~/.sinocode/sessions/`）。
+    ///
+    /// 此前 TUI 只有显式 `/save` 才写会话文件，导致 TUI 里的对话在 `/resume`
+    /// 中完全看不到。这里在退出前落盘一次；`messages` 为空则跳过，
+    /// 避免重新产生「0 条内容」的空壳会话。
+    pub(crate) async fn persist_session_on_exit(&mut self) {
+        if self.messages.is_empty() {
+            return;
+        }
+        let store = match SessionStore::default_path() {
+            Ok(store) => store,
+            Err(e) => {
+                tracing::warn!("TUI 退出保存会话失败：无法初始化会话存储（{e}）");
+                return;
+            }
+        };
+        self.persist_session_to(&store).await;
+    }
+
+    /// 把当前对话落盘到指定 store（退出路径与测试共用）；空对话直接跳过。
+    pub(crate) async fn persist_session_to(&mut self, store: &SessionStore) {
+        if self.messages.is_empty() {
+            return;
+        }
+        let id = self
+            .session_id
+            .clone()
+            .unwrap_or_else(|| sinocode_core::generate_session_id(None));
+        self.session_id = Some(id.clone());
+        let title = self
+            .session_title
+            .clone()
+            .or_else(|| default_title(&self.messages));
+        let project_root = self.project_dir.to_string_lossy().into_owned();
+        let mut data = match store.load_existing(&id).await {
+            Ok(Some(data)) => data,
+            _ => make_session_data(
+                &id,
+                title.clone(),
+                self.messages.clone(),
+                &self.model_name,
+                &project_root,
+            ),
+        };
+        data.messages = self.messages.clone();
+        data.title = title;
+        data.model = Some(self.model_name.clone());
+        data.updated_at = Utc::now();
+        if data.project_root.is_none() {
+            data.project_root = Some(project_root);
+        }
+        if let Err(e) = store.save_data(&data).await {
+            tracing::warn!("TUI 退出保存会话 {id} 失败: {e}");
+        }
+    }
 }
 
 fn make_session_data(

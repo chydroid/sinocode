@@ -286,6 +286,38 @@ impl SessionData {
     pub fn task_graph(&self) -> crate::task::ReplayOutcome {
         crate::task::TaskGraph::replay(self.task_events.iter())
     }
+
+    /// 构造空会话骨架（无消息、无标题、无任务事件）。
+    ///
+    /// 用于会话文件尚不存在时由 `TaskEventHost::open` 与
+    /// `SessionStore::append_task_event` 懒创建：TUI/CLI 启动期不再预落盘
+    /// 空文件，避免 0 条消息的「怪名字」空壳污染 `/resume` 列表。首个任务事件
+    /// 或显式 `/save` 落盘时才会真正写盘。
+    pub fn empty(id: impl Into<String>) -> Self {
+        let now = chrono::Utc::now();
+        Self {
+            id: id.into(),
+            title: None,
+            created_at: now,
+            updated_at: now,
+            status: crate::session::SessionStatus::Completed,
+            config: crate::session::SessionConfig::default(),
+            messages: Vec::new(),
+            snapshots: Vec::new(),
+            snapshot_index: 0,
+            events: None,
+            parent_session_id: None,
+            agent_loop_state: None,
+            model: None,
+            interrupt_reason: None,
+            context_snapshot: None,
+            iteration_count: 0,
+            tool_call_decisions: std::collections::HashMap::new(),
+            rewind_undo_snapshot: None,
+            task_events: Vec::new(),
+            project_root: None,
+        }
+    }
 }
 
 // =============================================================================
@@ -575,7 +607,14 @@ impl SessionStore {
         let lock = self.get_write_lock(session_id);
         let _guard = lock.lock().await;
 
-        let mut data = self.load(session_id).await?;
+        // 会话文件可能尚不存在（启动期不再预落盘空文件）：缺失时以空骨架
+        // 创建，首个任务事件即可落盘，无需先落一份 0 消息的空壳。文件存在但
+        // 损坏仍按既有逻辑报错，避免覆盖原数据。
+        let mut data = match self.load_existing(session_id).await {
+            Ok(Some(d)) => d,
+            Ok(None) => SessionData::empty(session_id),
+            Err(e) => return Err(e),
+        };
 
         let last_seq = data.task_graph().last_seq;
         if let Some(prev) = last_seq {

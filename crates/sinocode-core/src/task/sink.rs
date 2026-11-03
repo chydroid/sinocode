@@ -187,7 +187,14 @@ impl TaskEventHost {
         store: Arc<crate::session_store::SessionStore>,
         session_id: &str,
     ) -> Result<Self, crate::CoreError> {
-        let data = store.load(session_id).await?;
+        // 会话文件可能尚不存在（TUI/CLI 启动期不再预落盘空文件，首个任务事件/
+        // 显式 /save 落盘时才创建）。文件缺失时以空骨架构建视图，不报错，
+        // 使任务图仍能正常接线；文件存在但损坏仍按既有逻辑返回错误。
+        let data = match store.load_existing(session_id).await {
+            Ok(Some(d)) => d,
+            Ok(None) => crate::session_store::SessionData::empty(session_id),
+            Err(e) => return Err(e),
+        };
         let replayed = data.task_graph();
         let watch = TaskGraphWatch::observe(replayed.clone());
         // 任务 ID 起点：既有图中最大的 `task-<n>` 编号 + 1（重启续接，避免冲突）

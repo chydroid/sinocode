@@ -3754,3 +3754,24 @@ async fn send_message_sends_the_bare_model_to_the_bound_provider() {
         "TUI 必须与 GUI 同口径：发请求前剥掉提供商限定前缀，否则 Magpie 网关 404"
     );
 }
+
+#[tokio::test]
+async fn exit_persist_skips_empty_and_saves_real_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = sinocode_core::session_store::SessionStore::new(dir.path().to_path_buf());
+    let mut app = test_app();
+
+    // 空对话不落盘：否则 /resume 里又会出现「0 条内容 + 怪名字」的空壳会话
+    app.persist_session_to(&store).await;
+    assert!(store.list().await.unwrap().is_empty());
+
+    // 有对话则落盘，标题取自首条用户消息，与 /save 的规则一致
+    app.messages.push(ChatMessage::user("你好，TUI 会话"));
+    app.persist_session_to(&store).await;
+
+    let list = store.list().await.unwrap();
+    assert_eq!(list.len(), 1, "TUI 退出时应产生会话记录");
+    assert_eq!(list[0].message_count, 1);
+    let loaded = store.load(&list[0].id).await.unwrap();
+    assert_eq!(loaded.title.as_deref(), Some("你好，TUI 会话"));
+}

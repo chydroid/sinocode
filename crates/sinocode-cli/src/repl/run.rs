@@ -268,44 +268,9 @@ impl ReplSession {
             .unwrap_or_else(|| sinocode_core::generate_session_id(None));
         self.session_id = Some(session_id.clone());
 
-        // 新会话：索引中不存在 → 创建空会话文件（与退出自动保存同一构造模式）
-        match store.list().await {
-            Ok(list) if !list.iter().any(|m| m.id == session_id) => {
-                let now = chrono::Utc::now();
-                let data = sinocode_core::session_store::SessionData {
-                    id: session_id.clone(),
-                    title: None,
-                    created_at: now,
-                    updated_at: now,
-                    status: sinocode_core::session::SessionStatus::Completed,
-                    config: sinocode_core::session::SessionConfig::default(),
-                    messages: Vec::new(),
-                    snapshots: Vec::new(),
-                    snapshot_index: 0,
-                    events: None,
-                    parent_session_id: None,
-                    agent_loop_state: None,
-                    model: None,
-                    interrupt_reason: None,
-                    context_snapshot: None,
-                    iteration_count: 0,
-                    tool_call_decisions: std::collections::HashMap::new(),
-                    rewind_undo_snapshot: None,
-                    task_events: Vec::new(),
-                    project_root: None,
-                };
-                if let Err(e) = store.save_data(&data).await {
-                    tracing::warn!("创建空会话文件失败，跳过任务图接线: {e}");
-                    return;
-                }
-            }
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!("读取会话索引失败，跳过任务图接线: {e}");
-                return;
-            }
-        }
-
+        // 不在启动期预落盘空会话文件：0 条消息的空壳会污染 /resume 列表并
+        // 生成「怪名字」。会话文件改为首个任务事件或显式 /save 落盘时才创建；
+        // TaskEventHost::open 对尚不存在的文件以空骨架接线，不报错。
         match sinocode_core::task::TaskEventHost::open(std::sync::Arc::new(store), &session_id)
             .await
         {

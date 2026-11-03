@@ -835,12 +835,24 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                                 .unwrap_or_else(|| {
                                     std::path::PathBuf::from(".sinocode/last_session")
                                 });
-                            match std::fs::read_to_string(&last_file) {
-                                Ok(id) if !id.trim().is_empty() => id.trim().to_string(),
-                                _ => {
-                                    println!("[警告] 未找到最近会话记录");
-                                    String::new()
-                                }
+                            let pointer = std::fs::read_to_string(&last_file)
+                                .ok()
+                                .map(|id| id.trim().to_string())
+                                .filter(|id| !id.is_empty());
+                            // 0 条消息的空壳会话不可恢复：指针指向空壳或失效时，
+                            // 回退到最近一条有内容的会话。
+                            let mut list = store.list().await.unwrap_or_default();
+                            list.retain(|m| m.message_count > 0);
+                            list.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
+                            match pointer {
+                                Some(id) if list.iter().any(|m| m.id == id) => id,
+                                _ => match list.first() {
+                                    Some(m) => m.id.clone(),
+                                    None => {
+                                        println!("[警告] 没有可恢复的历史会话");
+                                        String::new()
+                                    }
+                                },
                             }
                         } else {
                             target.to_string()
@@ -1816,6 +1828,9 @@ async fn resume_session_picker(session: &mut ReplSession) -> std::io::Result<()>
             return Ok(());
         }
     };
+    // 0 条消息的会话是空壳（旧版 TUI/CLI 启动期预落盘留下的），不可恢复，
+    // 不出现在 /resume 选择器里。
+    list.retain(|m| m.message_count > 0);
     if list.is_empty() {
         println!("📭 暂无可恢复的历史会话。用 /save 保存当前会话后可再 /resume。");
         return Ok(());

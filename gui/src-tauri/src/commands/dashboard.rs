@@ -23,11 +23,14 @@ use crate::AppState;
 pub(crate) async fn get_dashboard_stats(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<DashboardStats, String> {
-    let sessions = state
+    let mut sessions = state
         .session_store
         .list()
         .await
         .map_err(|e| e.to_string())?;
+    // 0 条消息的空壳会话（旧版 TUI/CLI 启动期预落盘遗留）没有内容可展示，
+    // 不进任务卡片与最近活动，避免出现「空任务 + 怪名字」。
+    sessions.retain(|s| s.message_count > 0);
 
     let now = chrono::Utc::now();
     let today_start = now.date_naive();

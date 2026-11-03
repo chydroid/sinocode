@@ -819,13 +819,36 @@ async fn main_inner() -> anyhow::Result<()> {
             let last_file = dirs::config_dir()
                 .map(|d| d.join("sinocode").join("last_session"))
                 .unwrap_or_else(|| std::path::PathBuf::from(".sinocode/last_session"));
-            match std::fs::read_to_string(&last_file) {
-                Ok(id) if !id.trim().is_empty() => {
-                    println!("🔄 恢复最近一次会话 (ID: {})", id.trim());
-                    id.trim().to_string()
+            let pointer = std::fs::read_to_string(&last_file)
+                .ok()
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty());
+            // 0 条消息的空壳会话（旧版启动期预落盘遗留）不可恢复：
+            // 指针指向空壳或失效时，回退到最近一条有内容的会话。
+            match SessionStore::default_path() {
+                Ok(store) => {
+                    let mut list = store.list().await.unwrap_or_default();
+                    list.retain(|m| m.message_count > 0);
+                    list.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
+                    match pointer {
+                        Some(id) if list.iter().any(|m| m.id == id) => {
+                            println!("🔄 恢复最近一次会话 (ID: {})", id);
+                            id
+                        }
+                        _ => match list.first() {
+                            Some(m) => {
+                                println!("🔄 恢复最近一次会话 (ID: {})", m.id);
+                                m.id.clone()
+                            }
+                            None => {
+                                println!("[警告] 没有可恢复的历史会话，将创建新会话");
+                                String::new()
+                            }
+                        },
+                    }
                 }
-                _ => {
-                    println!("[警告] 未找到最近会话记录，将创建新会话");
+                Err(e) => {
+                    println!("[警告] 无法初始化会话存储: {e}，将创建新会话");
                     String::new()
                 }
             }

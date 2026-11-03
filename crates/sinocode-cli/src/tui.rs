@@ -4073,35 +4073,10 @@ pub async fn run_tui(
     // 卸载后订阅自动失效），故存入 `app.task_host` 而非局部变量。
     if let Ok(store) = sinocode_core::session_store::SessionStore::default_path() {
         let session_id = sinocode_core::generate_session_id(None);
-        // 新会话：创建空会话文件，任务事件才有落盘目标
-        if let Ok(list) = store.list().await {
-            if !list.iter().any(|m| m.id == session_id) {
-                let now = chrono::Utc::now();
-                let data = sinocode_core::session_store::SessionData {
-                    id: session_id.clone(),
-                    title: None,
-                    created_at: now,
-                    updated_at: now,
-                    status: sinocode_core::session::SessionStatus::Completed,
-                    config: sinocode_core::session::SessionConfig::default(),
-                    messages: Vec::new(),
-                    snapshots: Vec::new(),
-                    snapshot_index: 0,
-                    events: None,
-                    parent_session_id: None,
-                    agent_loop_state: None,
-                    model: None,
-                    interrupt_reason: None,
-                    context_snapshot: None,
-                    iteration_count: 0,
-                    tool_call_decisions: std::collections::HashMap::new(),
-                    rewind_undo_snapshot: None,
-                    task_events: Vec::new(),
-                    project_root: None,
-                };
-                let _ = store.save_data(&data).await;
-            }
-        }
+        // 不在启动期预落盘空会话文件：0 条消息的空壳会污染 /resume 列表并
+        // 生成「怪名字」（memorable name）。会话文件改为首个任务事件
+        // （append_task_event）或显式 /save 落盘时才创建；
+        // TaskEventHost::open 对尚不存在的文件以空骨架接线，不报错。
         match TaskEventHost::open(std::sync::Arc::new(store), &session_id).await {
             Ok(host) => {
                 let consume = host.consumption();
@@ -4236,6 +4211,10 @@ pub async fn run_tui(
     // 退出时中止未完成的后台推理任务，避免任务在 TUI 结束后继续运行
     // （任务可能正在 await 模型响应或工具执行，abort 会让其下次 await 时返回 Cancelled）
     app.abort_inference_task();
+
+    // 再落盘本轮对话：TUI 此前只有显式 /save 才写会话文件，退出即丢失，
+    // 导致 /resume 里看不到 TUI 的聊天记录。空对话不写，避免产生空壳会话。
+    app.persist_session_on_exit().await;
 
     // TerminalGuard 的 Drop 会自动恢复终端
     Ok(())

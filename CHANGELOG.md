@@ -6,6 +6,19 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.542] — 2026-11-03
+
+一项会话持久化修复 + 一项能力补齐：TUI/CLI 启动期不再预落盘空会话，`/resume` 各入口不再出现「0 条内容 + 怪名字」的空壳；TUI 退出时自动保存本轮对话，与 CLI/GUI 共用同一会话目录。
+
+### 修复
+
+- **`/resume` 里大量「0 条内容 + 怪名字」会话**（`crates/sinocode-cli/src/tui.rs`、`crates/sinocode-cli/src/repl/run.rs`、`crates/sinocode-core/src/session_store/mod.rs`、`crates/sinocode-core/src/task/sink.rs`）：TUI 与 REPL 启动时无条件创建一个 `messages` 为空、`title` 为 `None` 的会话文件，只为让任务事件有落盘目标；列表对无标题会话按 `memorable_name` 生成随机名，于是每次启动都多出一条「0 条内容 + 怪名字」的空壳。现在启动期不再预落盘：`TaskEventHost::open` 对尚不存在的文件以 `SessionData::empty` 骨架接线，会话文件改由首个任务事件（`append_task_event`）或显式 `/save` 创建。
+- **空壳会话仍出现在各入口**（`crates/sinocode-cli/src/slash/mod.rs`、`crates/sinocode-cli/src/main.rs`、`crates/sinocode-cli/src/tui/commands.rs`、`gui/src-tauri/src/commands/dashboard.rs`）：TUI `/resume` 选择器与 `last`、CLI `/resume` 选择器与 `last`、`--resume last`、GUI 仪表盘任务/活动列表统一过滤 `message_count == 0` 的会话；`last` 指针若指向空壳或已失效，回退到最近一条有内容的会话。
+
+### 特性
+
+- **TUI 退出自动保存会话**（`crates/sinocode-cli/src/tui/commands.rs`、`crates/sinocode-cli/src/tui.rs`）：此前 TUI 只有显式 `/save` 才写会话文件，TUI 里的对话在 `/resume` 中完全看不到。现在退出前（先中止后台推理）自动落盘本轮消息与标题，空对话跳过以免重新产生空壳；新增单测 `exit_persist_skips_empty_and_saves_real_conversation` 覆盖「空对话不落盘 / 有对话落盘且标题取自首条用户消息」。
+
 ## [1.0.541] — 2026-11-03
 
 五项修复 + 四项能力补齐：项目内绝对路径读取不再因 `working_dir="."` 被硬拒；`edit_file` 缺参回执可指导模型补键；工作区信任改为按目录树继承、且家目录的全局配置目录不再被误判成项目标记；TUI 不再把别的提供商的限定名原样发给网关；CLI `config set` 补齐可写键并在 TUI 内提供 `/config`；GUI 压缩提示改为分隔行、记忆召回预算可在设置页直接改。
