@@ -7,7 +7,7 @@ use sinocode_core::config::ApiKeyValues;
 use sinocode_core::session_store::SessionMetadata;
 
 /// 处理配置子命令
-pub(crate) fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> {
+pub(crate) fn handle_config(action: Option<ConfigAction>, quiet: bool) -> anyhow::Result<()> {
     match action {
         Some(ConfigAction::Show) => {
             let config = SinoCodeConfig::load();
@@ -154,6 +154,21 @@ pub(crate) fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> 
                         .parse()
                         .map_err(|_| anyhow::anyhow!("max_iterations 必须是正整数"))?;
                 }
+                "agent.inference_timeout_secs" => {
+                    config.agent.inference_timeout_secs = value
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("inference_timeout_secs 必须是正整数"))?;
+                }
+                "agent.agent_timeout_secs" => {
+                    config.agent.agent_timeout_secs = value
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("agent_timeout_secs 必须是正整数"))?;
+                }
+                "agent.compaction_threshold" => {
+                    config.agent.compaction_threshold = value
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("compaction_threshold 必须是正整数"))?;
+                }
                 "agent.plan_mode" => {
                     config.agent.plan_mode = value
                         .parse()
@@ -163,6 +178,198 @@ pub(crate) fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> 
                     config.agent.auto_approve_low_risk = value.parse().map_err(|_| {
                         anyhow::anyhow!("auto_approve_low_risk 必须是 true 或 false")
                     })?;
+                }
+                "agent.permission_mode" => {
+                    config.agent.permission_mode = value.clone();
+                }
+                "agent.auto_review" => {
+                    config.agent.auto_review = value
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("auto_review 必须是 true 或 false"))?;
+                }
+                "agent.auto_lint_after_edit" => {
+                    config.agent.auto_lint_after_edit = value.parse().map_err(|_| {
+                        anyhow::anyhow!("auto_lint_after_edit 必须是 true 或 false")
+                    })?;
+                }
+                "agent.auto_test_after_edit" => {
+                    config.agent.auto_test_after_edit = value.parse().map_err(|_| {
+                        anyhow::anyhow!("auto_test_after_edit 必须是 true 或 false")
+                    })?;
+                }
+                "agent.auto_fix_after_edit" => {
+                    config.agent.auto_fix_after_edit = value
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("auto_fix_after_edit 必须是 true 或 false"))?;
+                }
+                "agent.auto_commit_after_task" => {
+                    config.agent.auto_commit_after_task = value.parse().map_err(|_| {
+                        anyhow::anyhow!("auto_commit_after_task 必须是 true 或 false")
+                    })?;
+                }
+                "agent.stream_idle_timeout_secs" => {
+                    config.agent.stream_idle_timeout_secs = value
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("stream_idle_timeout_secs 必须是正整数"))?;
+                }
+                "agent.thinking_only_timeout_secs" => {
+                    config.agent.thinking_only_timeout_secs = value
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("thinking_only_timeout_secs 必须是正整数"))?;
+                }
+                "agent.no_content_wall_clock_timeout_secs" => {
+                    config.agent.no_content_wall_clock_timeout_secs =
+                        value.parse().map_err(|_| {
+                            anyhow::anyhow!("no_content_wall_clock_timeout_secs 必须是正整数")
+                        })?;
+                }
+                "agent.command_idle_timeout_secs" => {
+                    config.agent.command_idle_timeout_secs = value
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("command_idle_timeout_secs 必须是正整数"))?;
+                }
+                "agent.trusted_tools" => {
+                    config.agent.trusted_tools = value
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+                "agent.tool_permissions" => {
+                    let map: std::collections::HashMap<String, String> =
+                        serde_json::from_str(&value)
+                            .map_err(|e| anyhow::anyhow!("无效的工具权限策略 JSON: {}", e))?;
+                    config.agent.tool_permissions = map
+                        .into_iter()
+                        .filter_map(|(k, v)| {
+                            let policy = match v.to_lowercase().as_str() {
+                                "auto" => sinocode_tools::types::PermissionPolicy::Auto,
+                                "confirm" => sinocode_tools::types::PermissionPolicy::Confirm,
+                                "deny" => sinocode_tools::types::PermissionPolicy::Deny,
+                                _ => return None,
+                            };
+                            Some((k, policy))
+                        })
+                        .collect();
+                }
+                "agent.agent_effort_level" => {
+                    config.agent.agent_effort_level = match value.to_lowercase().as_str() {
+                        "fast" => sinocode_models::effort::EffortLevel::Fast,
+                        "normal" => sinocode_models::effort::EffortLevel::Normal,
+                        "high" => sinocode_models::effort::EffortLevel::High,
+                        "ultra" => sinocode_models::effort::EffortLevel::Ultra,
+                        _ => {
+                            anyhow::bail!("无效努力级别: {}（可选 fast|normal|high|ultra）", value)
+                        }
+                    };
+                }
+                "agent.output_style" => {
+                    config.agent.output_style = match value.to_lowercase().as_str() {
+                        "default" => sinocode_core::config::OutputStyle::Default,
+                        "explanatory" => sinocode_core::config::OutputStyle::Explanatory,
+                        "learning" => sinocode_core::config::OutputStyle::Learning,
+                        other => sinocode_core::config::OutputStyle::Custom {
+                            instructions: other.to_string(),
+                        },
+                    };
+                }
+                "agent.extended_thinking_enabled" => {
+                    config.agent.extended_thinking.enabled = value.parse().map_err(|_| {
+                        anyhow::anyhow!("extended_thinking_enabled 必须是 true 或 false")
+                    })?;
+                }
+                "agent.thinking_effort_level" => {
+                    config.agent.extended_thinking.effort_level =
+                        match value.to_lowercase().as_str() {
+                            "none" => sinocode_models::types::EffortLevel::None,
+                            "low" => sinocode_models::types::EffortLevel::Low,
+                            "medium" => sinocode_models::types::EffortLevel::Medium,
+                            "high" => sinocode_models::types::EffortLevel::High,
+                            "xhigh" => sinocode_models::types::EffortLevel::XHigh,
+                            _ => anyhow::bail!(
+                                "无效思考级别: {}（可选 none|low|medium|high|xhigh）",
+                                value
+                            ),
+                        };
+                }
+                "agent.show_international_models" => {
+                    config.agent.show_international_models = value == "true";
+                }
+                "general.reasoning_preview_len" => {
+                    let n: usize = value
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("reasoning_preview_len 必须是正整数"))?;
+                    if n > 1000 {
+                        anyhow::bail!("reasoning_preview_len 不能大于 1000");
+                    }
+                    config.general.reasoning_preview_len = n;
+                }
+                "general.collapse_completed_process" => {
+                    config.general.collapse_completed_process = value.parse().map_err(|_| {
+                        anyhow::anyhow!("collapse_completed_process 必须是 true 或 false")
+                    })?;
+                }
+                "general.theme" => {
+                    config.general.theme = value.clone();
+                }
+                "general.language" => {
+                    config.general.language = value.clone();
+                }
+                "general.simple_model" => {
+                    config.general.simple_model = value.clone();
+                }
+                "general.complex_model" => {
+                    config.general.complex_model = value.clone();
+                }
+                "general.allowed_commands" => {
+                    // JSON 数组：命令白名单，限制 run_command 可执行的命令
+                    let commands: Vec<String> = serde_json::from_str(&value)
+                        .map_err(|e| anyhow::anyhow!("无效的命令白名单 JSON: {}", e))?;
+                    config.general.allowed_commands = commands;
+                }
+                // ── R-v1.0.309: 飞书双向通知配置项 ──
+                // 这些 key 自 v1.0.309 飞书功能上线起就在 GeneralConfig 中存在，
+                // 但 CLI 的 config set 此前遗漏了处理，所有 feishu_* 修改被静默拒绝
+                // （落到 fail-fast 分支），导致配置从未真正持久化。
+                "general.feishu_enabled" => {
+                    config.general.feishu_enabled = value
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("feishu_enabled 必须是 true 或 false"))?;
+                }
+                "general.feishu_app_id" => {
+                    config.general.feishu_app_id = value.clone();
+                }
+                "general.feishu_app_secret" => {
+                    config.general.feishu_app_secret = value.clone();
+                }
+                "general.feishu_target_open_id" => {
+                    config.general.feishu_target_open_id = value.clone();
+                }
+                "general.feishu_timeout_minutes" => {
+                    let n: u64 = value
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("feishu_timeout_minutes 必须是正整数"))?;
+                    config.general.feishu_timeout_minutes = n.clamp(5, 1440);
+                }
+                // ── [memory] 持久记忆配置 ──
+                "memory.auto_capture" => {
+                    config.memory.auto_capture = value
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("memory.auto_capture 必须是 true 或 false"))?;
+                }
+                "memory.recall_budget_chars" => {
+                    let n: usize = value
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("memory.recall_budget_chars 必须是正整数"))?;
+                    config.memory.recall_budget_chars = n.clamp(100, 20_000);
+                }
+                "server.host" => {
+                    config.server.host = value.clone();
+                }
+                "server.port" => {
+                    config.server.port = value
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("server.port 必须是正整数"))?;
                 }
                 "sandbox.network_enabled" => {
                     config.sandbox.network_enabled = value
@@ -191,9 +398,30 @@ pub(crate) fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> 
                     config.api_keys.insert(provider_name.to_lowercase(), values);
                 }
                 _ => {
-                    // 未知键 fail-fast：旧版只警告并以 0 退出，脚本无法感知拼写错误
+                    // 未知键 fail-fast：旧版只警告并以 0 退出，脚本无法感知拼写错误。
+                    // 下方列表必须与上面的 match 分支保持同步，否则用户按提示仍会踩到 fail-fast。
                     anyhow::bail!(
-                        "未知配置项: {}\n支持的配置项:\n  general.default_provider, general.default_model, general.context_window\n  agent.max_iterations, agent.plan_mode, agent.auto_approve_low_risk\n  sandbox.network_enabled, sandbox.strict_mode\n  api_keys.<provider_name>\n（可加 --scope user|project|active 指定写入作用域）",
+                        "未知配置项: {}\n支持的配置项:\n  \
+                         general.default_provider, general.default_model, general.context_window\n  \
+                         general.reasoning_preview_len, general.collapse_completed_process\n  \
+                         general.theme, general.language, general.simple_model, general.complex_model\n  \
+                         general.allowed_commands\n  \
+                         general.feishu_enabled, general.feishu_app_id, general.feishu_app_secret\n  \
+                         general.feishu_target_open_id, general.feishu_timeout_minutes\n  \
+                         agent.max_iterations, agent.inference_timeout_secs, agent.agent_timeout_secs\n  \
+                         agent.compaction_threshold, agent.plan_mode, agent.auto_approve_low_risk\n  \
+                         agent.permission_mode, agent.auto_review, agent.auto_lint_after_edit\n  \
+                         agent.auto_test_after_edit, agent.auto_fix_after_edit\n  \
+                         agent.auto_commit_after_task, agent.stream_idle_timeout_secs\n  \
+                         agent.thinking_only_timeout_secs, agent.no_content_wall_clock_timeout_secs\n  \
+                         agent.command_idle_timeout_secs, agent.trusted_tools, agent.tool_permissions\n  \
+                         agent.agent_effort_level, agent.output_style\n  \
+                         agent.extended_thinking_enabled, agent.thinking_effort_level\n  \
+                         agent.show_international_models\n  \
+                         memory.auto_capture, memory.recall_budget_chars\n  \
+                         server.host, server.port\n  \
+                         sandbox.network_enabled, sandbox.strict_mode\n  \
+                         api_keys.<provider_name>\n（可加 --scope user|project|active 指定写入作用域）",
                         key
                     );
                 }
@@ -201,17 +429,21 @@ pub(crate) fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> 
 
             crate::provider_cmd::save_to(&config, &path)?;
             // 安全：对 api_keys 等敏感值进行掩码输出，防止明文泄露到终端/日志
-            let display_value = if key.starts_with("api_keys.")
-                || key.contains("secret")
-                || key.contains("token")
-                || key.contains("password")
-            {
-                mask_secret(&value)
-            } else {
-                value.clone()
-            };
-            println!("⚙️  设置 {} = {}", key, display_value);
-            println!("   已保存到: {}", path.display());
+            // quiet 模式（TUI 复用同一套写盘逻辑）：不往 stdout 打点，
+            // 否则会污染 TUI 的 alternate screen
+            if !quiet {
+                let display_value = if key.starts_with("api_keys.")
+                    || key.contains("secret")
+                    || key.contains("token")
+                    || key.contains("password")
+                {
+                    mask_secret(&value)
+                } else {
+                    value.clone()
+                };
+                println!("⚙️  设置 {} = {}", key, display_value);
+                println!("   已保存到: {}", path.display());
+            }
         }
         Some(ConfigAction::Init) => match SinoCodeConfig::init() {
             Ok(path) => {

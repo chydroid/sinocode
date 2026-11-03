@@ -6,6 +6,29 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.541] — 2026-11-03
+
+五项修复 + 四项能力补齐：项目内绝对路径读取不再因 `working_dir="."` 被硬拒；`edit_file` 缺参回执可指导模型补键；工作区信任改为按目录树继承、且家目录的全局配置目录不再被误判成项目标记；TUI 不再把别的提供商的限定名原样发给网关；CLI `config set` 补齐可写键并在 TUI 内提供 `/config`；GUI 压缩提示改为分隔行、记忆召回预算可在设置页直接改。
+
+### 修复
+
+- **`working_dir="."` 时项目内绝对路径读取必失败**（`crates/sinocode-cli/src/main.rs`、`crates/sinocode-tools/src/executor/format_helpers.rs`）：默认项目目录是相对的 `.`，`create_executor` 原样塞进 `ToolContext.working_dir`；`resolve_path` 的绝对路径分支里 `normalize_path(".")` 过滤掉 `CurDir` 后根退化为空，绝对路径在空根下 `strip_prefix` 结果仍是绝对路径，命中 R13-DEEP-004 防递归闸门「工作目录配置异常（规范化后为空）」被硬拒——症状恰为「相对路径能读、绝对路径无条件失败」，TUI 与 REPL 共用同一执行器所以两端同病，GUI 在 `project_root` 未配置时同样回退 `.`。现在启动时用 `absolutize_project_dir`（canonicalize + 去 Windows `\?\` verbatim 前缀，UNC 保留；canonicalize 失败则词法绝对化）在 `resolve_project_dir` 之后统一应用，执行器/沙箱守卫/AgentLoop/headless/RPC 拿到的都是干净绝对路径；`resolve_path` 空根时回退进程 cwd（与相对路径分支同一基准），cwd 也拿不到时仍由 R13 闸门兜底。效果：项目内绝对路径转为相对后正常读取；项目外绝对路径从「硬拒」变为「沙箱外」可授权拒绝，审批通过后可触达。
+- **`edit_file` 缺 `new_str` 时模型连续原样重试**（`crates/sinocode-tools/src/executor/args_truncate.rs`）：实测会话 `session_202611022134313220000` 中模型连续 3 次只传 `file_path` + `old_str`（推理里已计划 `new_str`），旧回执只讲「删除要传空串」，模型读不出「补一个键即可」，于是重发同一组 1438 字符参数。回执现在先给最短纠法（保留 `file_path`/`old_str`，补上 `new_str`），再补截断/超大参数场景的建议（`new_str` 前置、缩短 `old_str`、拆成多次调用）。
+- **家目录的 `.sinocode` / `.claude` 不再被当成工作区标记**（`crates/sinocode-core/src/workspace_trust.rs`）：这两个目录在本机就是全局配置目录（信任记录本身也存在 `~/.sinocode`），旧版向上解析会在家目录命中它，导致家目录下任何无标记项目都被解析成「家目录工作区」，信任记录写到家目录、一次确认扩散到整个家目录树。现在把「家目录及其上级」单独判定，只有家目录之下自身的 `.sinocode`/`.claude` 才算项目标记（`%TEMP%` 位于家目录之下的场景同样覆盖）。
+- **子目录启动重复弹信任询问**（`crates/sinocode-core/src/workspace_trust.rs`、`crates/sinocode-cli/src/interactive.rs`）：新增 `get_trust_status_inherited`，当前目录无记录时沿父目录向上取最近一条记录——由近及远使「显式撤销过信任的子目录」不被上级信任覆盖，兄弟目录也不受影响；`is_workspace_trusted` / `workspace_trust_status` 改走继承口径，`get_trust_status` 保持精确匹配以区分两种语义。CLI 启动确认据此在已有记录（含继承）时直接沿用并打印现状、不再二次询问，只有首次打开（Unconfirmed）才进入交互；沙箱配置展示抽成 `print_sandbox_config`，两条路径共用。
+- **TUI 把「别的提供商」限定名的模型原样发给网关导致 404**（`crates/sinocode-cli/src/main.rs`、`crates/sinocode-models/src/router.rs`）：v1.0.540 只在发请求前剥掉「绑定提供商自己」的前缀；默认 provider 的 `model` 字段若残留的是**另一个已注册提供商**的限定名（如 magpie 条目的 `小红书dots/dots3-note-prev`），TUI 仍把整串发给 magpie，网关按目录精确匹配 404「magpie knows no model」。新增 `ModelRouter::explicit_provider_binding`：仅当前缀是已注册提供商、且该提供商认领裸模型名时返回 `(提供商, 裸模型)`，裸模型名与未注册前缀一律不臆断（与 `find_provider_for_model` 第零轮同口径）；TUI 启动时据此改绑到模型值真正指向的提供商。该配置下实测绑定 `小红书dots` + `dots3-note-prev`，调用正常返回。
+
+### 特性
+
+- **CLI `config set` 键白名单补齐**（`crates/sinocode-cli/src/commands.rs`）：此前只认 8 个键（`general.default_provider/default_model/context_window`、`agent.max_iterations/plan_mode/auto_approve_low_risk`、`sandbox.network_enabled/strict_mode`），其余配置项只能手改 TOML，`config set` 一律 fail-fast。本次新增 36 个键：`agent.*` 20 个（`inference_timeout_secs`、`agent_timeout_secs`、`compaction_threshold`、`permission_mode`、`auto_review`、`auto_lint_after_edit`、`auto_test_after_edit`、`auto_fix_after_edit`、`auto_commit_after_task`、`stream_idle_timeout_secs`、`thinking_only_timeout_secs`、`no_content_wall_clock_timeout_secs`、`command_idle_timeout_secs`、`trusted_tools`（逗号分隔）、`tool_permissions`（JSON，auto|confirm|deny）、`agent_effort_level`（fast|normal|high|ultra）、`output_style`、`extended_thinking_enabled`、`thinking_effort_level`、`show_international_models`）、`general.*` 12 个（`reasoning_preview_len`、`collapse_completed_process`、`theme`、`language`、`simple_model`、`complex_model`、`allowed_commands`、`feishu_enabled`、`feishu_app_id`、`feishu_app_secret`、`feishu_target_open_id`、`feishu_timeout_minutes`）、`memory.*` 2 个（`auto_capture`、`recall_budget_chars`）、`server.*` 2 个（`host`、`port`）。带范围的键按后端口径夹紧（`recall_budget_chars` 100–20000、`feishu_timeout_minutes` 5–1440）。未知键的错误提示列表同步补全，避免用户「按提示照做仍踩 fail-fast」。
+- **TUI 内 `/config`**（`crates/sinocode-cli/src/tui/commands.rs`、`crates/sinocode-cli/src/commands.rs`、`crates/sinocode-cli/src/cli_args.rs`）：无参展示配置现状，`/config set <键> <值> [--scope user|project|active]` 复用 CLI 同一套写盘逻辑——键白名单、作用域、fail-fast 全部一致，不留两份实现漂移。`handle_config` 新增 `quiet` 参数（TUI 不能往 stdout 打点，否则污染 alternate screen），回执改走面板通知；写盘成功后重新加载内存配置并同步当前会话状态，改动即时生效。`ScopeArg` 由 `pub use` 导出供 TUI 复用。
+- **GUI 压缩提示改为聊天流中的一行分隔提示**（`gui/src/components/chat/cards.tsx`）：`CompactionSummaryCard` 去掉原先的卡片外框（背景/边框/圆角），用两侧横线与居中文字呈现「—— 上下文已自动压缩 ——」；线条与文字颜色全部走主题 CSS 变量，浅色/深色主题自动适配。整行仍是 button（热区不缩小），展开/收起详情与「查看被压缩的原始消息」交互保持不变。
+- **GUI 设置页新增记忆召回字符预算编辑**（`gui/src/components/PluginSettingsSection.tsx`）：输入框写 `memory.recall_budget_chars`，前端按 100–20000 校验并给错误 toast；编辑态用独立 draft，避免 stats 轮询回填覆盖正在输入的值；保存期间置 `budgetSaving` 防重复提交，成功后回填并清空草稿。
+
+验证：6 个改动 .rs 文件 `rustfmt --edition 2021 --check` 全部合规；`cargo clippy --workspace --all-targets` 无 error；`cargo test -p sinocode-cli --bins` 335 全过、`cargo test -p sinocode-core --lib` 2313 全过（连跑 3 轮）、新增 `crates/sinocode-core/tests/workspace_trust_inheritance.rs` 3 例全过；GUI `npm test` 433 通过 / 1 跳过（32 个文件，含新增 `compaction.test.tsx` 3 例）、`npx tsc --noEmit` 干净；文件体积棘轮通过（519 个文件，14 个预警、无超限）；TUI 限定名修复另跑 `cargo test -p sinocode-models --lib` 341 全过、`cargo test -p sinocode-cli` 335 全过，实机 `-p --model "小红书dots/dots3-note-prev"` 路由到 `小红书dots`/`dots3-note-prev` 并正常返回。
+
+已知存量竞态（与本次改动无关）：`sinocode-core` 的 `usage_accounting::tests::test_rollup_cache_init_is_stale_and_no_panic` 断言的是进程级全局 `ROLLUP_CACHE` 的「初始态」，而并行运行的其它用例（`query_all` 路径）会先把 rollup 写进同一份缓存，命中条件因此成立而断言失败；单跑或重跑必过。
+
 ## [1.0.540] — 2026-11-02
 
 两处修复：TUI 在 Magpie 等多提供商网关下不再因模型名带 `provider/` 前缀而 404；GUI 实时思考输出不再因推送限流缺片（落盘与重开会话一直是完整的）。

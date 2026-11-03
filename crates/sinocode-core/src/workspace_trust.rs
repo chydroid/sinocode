@@ -185,7 +185,7 @@ impl WorkspaceTrustManager {
         manager
     }
 
-    /// 获取工作区的信任状态
+    /// 获取工作区的信任状态（仅匹配当前目录自身的记录）
     pub fn get_trust_status(&self, workspace_path: &Path) -> TrustStatus {
         let canonical = self.canonicalize_path(workspace_path);
         let key = self.path_key(&canonical);
@@ -201,15 +201,41 @@ impl WorkspaceTrustManager {
             }
         }
 
-        // 没有记录，检查自动信任策略
+        self.auto_trust_status(&canonical)
+    }
+
+    /// 获取工作区的信任状态，当前目录无记录时沿父目录向上继承最近的一条记录。
+    ///
+    /// 信任按目录树继承：用户在项目根目录确认过一次后，从它的子目录启动不应再次
+    /// 询问。由近及远查找使最近的记录优先——显式撤销过信任的子目录不会被上级
+    /// 目录的信任覆盖。
+    pub fn get_trust_status_inherited(&self, workspace_path: &Path) -> TrustStatus {
+        let canonical = self.canonicalize_path(workspace_path);
+
+        if let Ok(records) = self.records.read() {
+            for ancestor in canonical.ancestors() {
+                if let Some(record) = records.get(&self.path_key(ancestor)) {
+                    if let Some(expiry) = self.check_trust_expiry(record) {
+                        return expiry;
+                    }
+                    return record.status;
+                }
+            }
+        }
+
+        self.auto_trust_status(&canonical)
+    }
+
+    /// 没有信任记录时的自动信任策略判定
+    fn auto_trust_status(&self, canonical: &Path) -> TrustStatus {
         if let Ok(policy) = self.policy.read() {
-            if policy.trust_home_workspaces && self.is_home_workspace(&canonical) {
+            if policy.trust_home_workspaces && self.is_home_workspace(canonical) {
                 return TrustStatus::Trusted;
             }
-            if policy.trust_git_repos && self.is_git_repo(&canonical) {
+            if policy.trust_git_repos && self.is_git_repo(canonical) {
                 return TrustStatus::Trusted;
             }
-            if policy.trust_configured_workspaces && self.has_sinocode_config(&canonical) {
+            if policy.trust_configured_workspaces && self.has_sinocode_config(canonical) {
                 return TrustStatus::Trusted;
             }
         }
@@ -530,19 +556,33 @@ pub fn init_default_workspace_trust_manager() {
 /// 从给定路径向上查找 `.git` / `.sinocode` / `.claude` / `SINOCODE.md` /
 /// `CLAUDE.md` 中最先出现的标记目录；找不到时返回规范化后的原路径。
 /// 这样在子目录中启动 CLI 也能命中用户对整个仓库的信任决策。
+///
+/// 家目录下的 `.sinocode` / `.claude` 是全局配置目录（本程序的信任记录也存在
+/// `~/.sinocode`），不是项目标记：若把它们当作工作区标记，家目录下任何无标记的
+/// 项目都会被解析成「家目录工作区」，信任记录也会写到那里，一次确认就扩散到
+/// 整个家目录树。
 pub fn resolve_workspace_root(path: &Path) -> PathBuf {
     let start = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let home = dirs::home_dir().and_then(|h| h.canonicalize().ok());
+    resolve_workspace_root_from(&start, home.as_deref())
+}
+
+fn resolve_workspace_root_from(start: &Path, home: Option<&Path>) -> PathBuf {
     for ancestor in start.ancestors() {
+        // 家目录及其上级目录上的 .sinocode/.claude 只能是全局配置目录
+        // （家目录可能是临时目录的上级，判定要覆盖整条上级链路）
+        let config_dir_is_global = matches!(home, Some(h) if h.starts_with(ancestor));
+        let has_project_config = !config_dir_is_global
+            && (ancestor.join(".sinocode").exists() || ancestor.join(".claude").exists());
         if ancestor.join(".git").exists()
-            || ancestor.join(".sinocode").exists()
-            || ancestor.join(".claude").exists()
+            || has_project_config
             || ancestor.join("SINOCODE.md").exists()
             || ancestor.join("CLAUDE.md").exists()
         {
             return ancestor.to_path_buf();
         }
     }
-    start
+    start.to_path_buf()
 }
 
 /// 环境变量显式放行：`SINOCODE_TRUST_WORKSPACE=1`（仅供 CI/受控自动化）
@@ -562,7 +602,7 @@ pub fn is_workspace_trusted(path: &Path) -> bool {
     }
     let root = resolve_workspace_root(path);
     global_trust_manager()
-        .map(|m| m.get_trust_status(&root).is_trusted())
+        .map(|m| m.get_trust_status_inherited(&root).is_trusted())
         .unwrap_or(false)
 }
 
@@ -570,7 +610,7 @@ pub fn is_workspace_trusted(path: &Path) -> bool {
 pub fn workspace_trust_status(path: &Path) -> TrustStatus {
     let root = resolve_workspace_root(path);
     global_trust_manager()
-        .map(|m| m.get_trust_status(&root))
+        .map(|m| m.get_trust_status_inherited(&root))
         .unwrap_or(TrustStatus::Unconfirmed)
 }
 
@@ -655,6 +695,65 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(manager.get_trust_status(dir.path()), TrustStatus::Trusted);
+    }
+
+    #[test]
+    fn test_child_inherits_parent_trust() {
+        let dir = TempDir::new().unwrap();
+        let parent = dir.path().join("proj");
+        let child = parent.join("crates").join("demo");
+        std::fs::create_dir_all(&child).unwrap();
+
+        let manager = WorkspaceTrustManager::new(dir.path());
+        assert_eq!(
+            manager.get_trust_status_inherited(&child),
+            TrustStatus::Unconfirmed
+        );
+
+        manager.trust_workspace(&parent, Some("父目录信任"));
+        assert_eq!(
+            manager.get_trust_status_inherited(&child),
+            TrustStatus::Trusted,
+            "父目录信任后，子目录不应再次询问"
+        );
+        // 精确查询不含继承语义，两者保持区分
+        assert_eq!(manager.get_trust_status(&child), TrustStatus::Unconfirmed);
+    }
+
+    #[test]
+    fn test_untrusted_child_overrides_parent_trust() {
+        let dir = TempDir::new().unwrap();
+        let parent = dir.path().join("proj");
+        let child = parent.join("vendor");
+        std::fs::create_dir_all(&child).unwrap();
+
+        let manager = WorkspaceTrustManager::new(dir.path());
+        manager.trust_workspace(&parent, None);
+        manager.untrust_workspace(&child);
+
+        assert_eq!(
+            manager.get_trust_status_inherited(&child),
+            TrustStatus::Untrusted,
+            "显式撤销的子目录不能被父目录信任覆盖"
+        );
+    }
+
+    #[test]
+    fn test_sibling_not_affected_by_parent_trust() {
+        let dir = TempDir::new().unwrap();
+        let parent = dir.path().join("proj");
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let manager = WorkspaceTrustManager::new(dir.path());
+        manager.trust_workspace(&parent, None);
+
+        assert_eq!(
+            manager.get_trust_status_inherited(&other),
+            TrustStatus::Unconfirmed,
+            "信任只沿目录树向下继承，不影响兄弟目录"
+        );
     }
 
     #[test]
@@ -753,6 +852,35 @@ mod tests {
         manager.trust_workspace(Path::new("/tmp/fresh"), None);
         let removed = manager.cleanup_expired_trusts();
         assert_eq!(removed, 0); // 刚信任的不会过期
+    }
+
+    #[test]
+    fn test_home_config_dir_is_not_workspace_marker() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let project = home.join("code").join("demo");
+        std::fs::create_dir_all(home.join(".sinocode")).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+
+        assert_eq!(
+            resolve_workspace_root_from(&project, Some(&home)),
+            project,
+            "家目录的全局 .sinocode 不应把无标记项目解析成家目录"
+        );
+    }
+
+    #[test]
+    fn test_project_config_dir_is_still_workspace_marker() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let project = home.join("code").join("demo");
+        std::fs::create_dir_all(project.join(".sinocode")).unwrap();
+
+        assert_eq!(
+            resolve_workspace_root_from(&project.join("src"), Some(&home)),
+            project,
+            "项目自身的 .sinocode 仍是工作区标记"
+        );
     }
 
     #[test]

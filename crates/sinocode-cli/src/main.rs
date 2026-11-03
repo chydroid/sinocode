@@ -730,8 +730,20 @@ async fn main_inner() -> anyhow::Result<()> {
         for hint in &ignored {
             eprintln!("⚠️  TUI 模式忽略参数：{hint}");
         }
-        // TUI 模式暂时仍使用单个 provider
-        let provider_name = router.default_provider_name().unwrap_or("").to_string();
+        // TUI 模式暂时仍使用单个 provider。模型值可能带「别的」提供商的限定前缀
+        // （如 magpie 条目的 model 字段残留 `小红书dots/dots3-note-prev`）：GUI/REPL
+        // 过 ModelRouter，按显式前缀路由到真正的提供商；TUI 不过路由器，直接绑定
+        // 默认提供商就会把这个限定名原样发给网关，Magpie 按目录精确匹配时 404
+        // 「knows no model」。这里先做同一套前缀解析，仅在显式前缀命中时才改绑，
+        // 裸模型名保持原有绑定不变。
+        let (provider_name, current_model) = router
+            .explicit_provider_binding(&current_model)
+            .unwrap_or_else(|| {
+                (
+                    router.default_provider_name().unwrap_or("").to_string(),
+                    current_model.clone(),
+                )
+            });
         let provider = router
             .get_provider(&provider_name)
             .ok_or_else(|| anyhow::anyhow!("没有可用的模型提供商"))?

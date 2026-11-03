@@ -655,8 +655,8 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "config",
         &["settings"],
         Category::Config,
-        "显示配置文件路径与关键设置",
-        "config",
+        "查看/修改配置项（与 CLI `config set` 同一套键白名单）",
+        "config [set <键> <值> [--scope user|project|active]]",
         CommandKind::Local,
     ),
     cmd(
@@ -1005,7 +1005,7 @@ impl App {
             "mcp" => self.push_notice(&self.mcp_text()),
             "hooks" => self.push_notice(&self.hooks_text()),
             "agents" => self.push_notice(&self.agents_text()),
-            "config" => self.push_notice(&self.config_text()),
+            "config" => self.cmd_config(args),
             "doctor" => self.push_notice(&self.doctor_text()),
             "reload" => self.cmd_reload(),
             "theme" => self.cmd_theme(),
@@ -2505,8 +2505,101 @@ impl App {
             self.plan_mode,
             self.reasoning_effort.map(|e| e.as_str()).unwrap_or("默认")
         ));
-        s.push_str("修改配置：编辑上述 TOML/JSON，或运行 `sinocode config`。");
+        s.push_str("修改配置：编辑上述 TOML/JSON，或运行 `/config set <键> <值>`。");
         s
+    }
+
+    /// `/config` 入口：无参展示现状，`set <键> <值>` 走 CLI 同一套写盘逻辑
+    /// （键白名单、作用域、fail-fast 全部一致，避免两份实现漂移）。
+    ///
+    /// 写盘成功后重新加载内存配置并同步当前会话状态，让改动即时生效。
+    fn cmd_config(&mut self, args: &str) {
+        let rest = args.trim();
+        if rest.is_empty() {
+            self.push_notice(&self.config_text());
+            return;
+        }
+        let mut parts = rest.split_whitespace();
+        match parts.next() {
+            Some("set") | Some("s") => {
+                let key = match parts.next() {
+                    Some(k) if !k.is_empty() => k.to_string(),
+                    _ => {
+                        self.push_notice(
+                            "用法：/config set <键> <值> [--scope user|project|active]",
+                        );
+                        return;
+                    }
+                };
+                let value = match parts.next() {
+                    Some(v) if !v.is_empty() => v.to_string(),
+                    _ => {
+                        self.push_notice(
+                            "用法：/config set <键> <值> [--scope user|project|active]",
+                        );
+                        return;
+                    }
+                };
+                let scope = match parts.next() {
+                    Some("--scope") => match parts.next() {
+                        Some("user") => crate::cli_args::ScopeArg::User,
+                        Some("project") => crate::cli_args::ScopeArg::Project,
+                        Some("active") => crate::cli_args::ScopeArg::Active,
+                        Some(other) => {
+                            self.push_notice(&format!(
+                                "未知作用域：{other}。可选 user|project|active"
+                            ));
+                            return;
+                        }
+                        None => {
+                            self.push_notice("--scope 需要一个值：user|project|active");
+                            return;
+                        }
+                    },
+                    Some(other) => {
+                        self.push_notice(&format!("未知参数：{other}。用法：/config set <键> <值> [--scope user|project|active]"));
+                        return;
+                    }
+                    None => crate::cli_args::ScopeArg::Active,
+                };
+                // 复用 CLI 的 handle_config（quiet=true 避免 stdout 污染 TUI 屏幕）
+                match crate::commands::handle_config(
+                    Some(crate::cli_args::ConfigAction::Set { key, value, scope }),
+                    true,
+                ) {
+                    Ok(()) => {
+                        // 写盘成功：重新加载并同步内存态，让本次会话立即看到新值
+                        self.reload_config();
+                        self.push_notice("⚙️  配置已保存并同步到当前会话。");
+                    }
+                    Err(e) => {
+                        self.push_notice(&format!("设置配置项失败：{e}"));
+                    }
+                }
+            }
+            Some(other) => {
+                self.push_notice(&format!(
+                    "未知 /config 子命令：{other}。用法：/config [set <键> <值>]"
+                ));
+            }
+            None => {}
+        }
+    }
+
+    /// 重新加载 SinoCodeConfig 并同步到当前会话状态（模型名/上下文/plan/推理强度等）
+    fn reload_config(&mut self) {
+        let cfg = sinocode_core::config::SinoCodeConfig::load();
+        // 模型与默认 provider：仅在用户未在会话里手动切过时跟随配置
+        // （会话内的 /model 优先级高于配置文件，避免「改了配置却把模型改回去」）
+        if self.model_name == cfg.general.default_model || self.model_name.is_empty() {
+            self.model_name = cfg.general.default_model.clone();
+        }
+        self.context_window = cfg.general.context_window;
+        self.plan_mode = cfg.agent.plan_mode;
+        self.config = cfg.clone();
+        // 推理强度：仅在配置里显式声明了 effort 时跟随
+        self.reasoning_effort = None;
+        // 权限/沙箱规则已在各自命令里直接落盘，这里只刷新引用
     }
 
     fn doctor_text(&self) -> String {

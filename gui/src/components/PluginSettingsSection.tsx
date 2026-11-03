@@ -428,6 +428,9 @@ interface MemoryStats {
 function LocalMemorySection() {
   const [stats, setStats] = useState<MemoryStats | null>(null);
   const [saving, setSaving] = useState(false);
+  // 召回字符预算编辑态：独立于 stats，避免输入时被 stats 回填覆盖
+  const [budgetDraft, setBudgetDraft] = useState("");
+  const [budgetSaving, setBudgetSaving] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -461,6 +464,29 @@ function LocalMemorySection() {
       toast("error", `设置失败：${String(e)}`, 4000);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const saveBudget = async () => {
+    if (!stats || budgetSaving) return;
+    const n = parseInt(budgetDraft, 10);
+    if (isNaN(n) || n < 100 || n > 20_000) {
+      toast("error", "召回字符预算须为 100–20000 之间的整数", 3000);
+      return;
+    }
+    setBudgetSaving(true);
+    try {
+      await invoke("set_config", {
+        key: "memory.recall_budget_chars",
+        value: String(n),
+      });
+      setStats((prev) => (prev ? { ...prev, recallBudgetChars: n } : prev));
+      setBudgetDraft("");
+      toast("success", "召回字符预算已更新", 2000);
+    } catch (e) {
+      toast("error", `设置失败：${String(e)}`, 4000);
+    } finally {
+      setBudgetSaving(false);
     }
   };
 
@@ -507,6 +533,33 @@ function LocalMemorySection() {
           </code>
         </div>
       )}
+      {/* 召回字符预算 */}
+      <div className="flex items-end gap-2">
+        <div className="flex-1">
+          <label className="text-2xs text-text-tertiary block mb-1">
+            召回字符预算（100–20000）
+          </label>
+          <input
+            type="number"
+            min={100}
+            max={20000}
+            step={100}
+            value={budgetDraft}
+            onChange={(e) => setBudgetDraft(e.target.value)}
+            placeholder={stats ? String(stats.recallBudgetChars) : ""}
+            disabled={budgetSaving || !stats}
+            className="w-full px-2 py-1.5 text-sm rounded bg-surface border border-border focus:outline-none focus:ring-1 focus:ring-accent disabled:opacity-50"
+          />
+        </div>
+        <button
+          type="button"
+          onClick={saveBudget}
+          disabled={budgetSaving || !stats || !budgetDraft}
+          className="px-3 py-1.5 text-xs rounded bg-accent text-white hover:bg-accent/90 transition-colors disabled:opacity-50"
+        >
+          {budgetSaving ? "保存中..." : "保存"}
+        </button>
+      </div>
     </div>
   );
 }

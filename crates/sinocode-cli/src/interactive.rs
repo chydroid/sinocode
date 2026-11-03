@@ -5,7 +5,8 @@
 use super::*;
 
 /// 交互模式启动确认：询问是否将当前目录作为项目根目录，并展示安全沙箱配置。
-/// 仅在交互式标准终端、且用户未显式指定项目根目录时调用。
+/// 仅在交互式标准终端下调用。目录已有信任记录（含父目录继承）时直接沿用、
+/// 不再询问；只有首次打开（未确认）才进入交互。
 /// 用户拒绝当前目录时允许输入新的项目根目录路径，更新 `project_dir` 后供后续会话使用。
 pub(crate) fn interactive_startup_confirm(
     project_dir: &mut String,
@@ -39,6 +40,31 @@ pub(crate) fn interactive_startup_confirm(
         }
     }
 
+    // 信任按目录树继承：同一项目目录（或其子目录）确认过一次后，后续启动直接沿用，
+    // 不再弹出启动确认；只有首次打开（Unconfirmed）才需要交互。
+    let initial_status =
+        sinocode_core::workspace_trust_status(std::path::Path::new(project_dir.as_str()));
+    if initial_status != sinocode_core::TrustStatus::Unconfirmed {
+        println!();
+        println!(
+            "{}",
+            cli_color("🔒 可信沙箱（沿用已有记录，跳过启动询问）", "\x1b[1;36m")
+        );
+        println!("  操作系统: {}", os_display);
+        println!("  项目根目录(沙箱根): {}", display_path);
+        match initial_status {
+            sinocode_core::TrustStatus::Trusted => {
+                println!("  ✓ 该目录（或其上级目录）已信任；项目 hooks/扩展/配置将加载（撤销: /trust off）");
+            }
+            _ => {
+                println!("  ⚠ 该目录已被标记为不受信任，仅加载全局资源（恢复: /trust）");
+            }
+        }
+        print_sandbox_config(config);
+        println!();
+        return Ok(false);
+    }
+
     println!();
     println!("{}", cli_color("🔒 可信沙箱启动确认", "\x1b[1;36m"));
     println!("  操作系统: {}", os_display);
@@ -69,22 +95,12 @@ pub(crate) fn interactive_startup_confirm(
     }
 
     // 安全沙箱配置展示（调整请运行 /config 或编辑 config.toml）
-    let net = if config.sandbox.network_enabled {
-        "允许"
-    } else {
-        "禁止"
-    };
-    let strict = if config.sandbox.strict_mode {
-        "开启"
-    } else {
-        "关闭"
-    };
-    println!("    安全沙箱: 网络访问 {}，严格模式 {}", net, strict);
-    println!("  （如需调整: 交互中运行 /config，或修改 config.toml 的 [sandbox]）");
+    print_sandbox_config(config);
 
     // 工作区信任确认（安全门禁）：未确认时默认不信任，
     // 项目内 hooks / 扩展 / MCP / config.toml 均不会加载。
     let mut trust_granted = false;
+    // 用户可能在上一步改过 project_dir，按最终目录重新判定
     let workspace = std::path::PathBuf::from(project_dir.as_str());
     match sinocode_core::workspace_trust_status(&workspace) {
         sinocode_core::TrustStatus::Trusted => {
@@ -128,6 +144,22 @@ pub(crate) fn interactive_startup_confirm(
     }
     println!();
     Ok(trust_granted)
+}
+
+/// 展示当前安全沙箱配置（启动确认与沿用信任记录时共用）
+fn print_sandbox_config(config: &SinoCodeConfig) {
+    let net = if config.sandbox.network_enabled {
+        "允许"
+    } else {
+        "禁止"
+    };
+    let strict = if config.sandbox.strict_mode {
+        "开启"
+    } else {
+        "关闭"
+    };
+    println!("    安全沙箱: 网络访问 {}，严格模式 {}", net, strict);
+    println!("  （如需调整: 交互中运行 /config，或修改 config.toml 的 [sandbox]）");
 }
 
 /// 处理交互模式

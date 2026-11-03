@@ -1635,6 +1635,20 @@ impl ModelRouter {
         self.find_provider_for_model(model).ok()
     }
 
+    /// 仅解析显式 `provider/model` 前缀：前缀是已注册提供商、且该提供商认领裸模型时
+    /// 返回 `(提供商名, 裸模型名)`，否则返回 None。
+    ///
+    /// 与 [`Self::resolve_provider_for_model`] 的区别：不落到默认提供商/轮询兜底，
+    /// 因此裸模型名不会被臆断给某个提供商。供「只绑定单个提供商、不过路由器」的
+    /// 调用方（TUI）在启动时选中模型值真正指向的提供商，与 GUI 的显式前缀路由同口径
+    /// （只做前缀解析，不含冷却期降级）。
+    pub fn explicit_provider_binding(&self, model: &str) -> Option<(String, String)> {
+        let (prefix, bare) = self.explicit_provider_prefix(model)?;
+        let provider = self.providers.get(prefix)?;
+        self.provider_claims_model(prefix, provider, bare)
+            .then(|| (prefix.to_string(), bare.to_string()))
+    }
+
     /// 把模型值归一化成「真正发给 API 的名字」：剥掉已注册提供商的 `provider/` 前缀。
     ///
     /// 设置页保存的自动选择链项形如 `provider/model`，而运行时记录的当前模型是
@@ -2167,6 +2181,51 @@ mod tests {
         let (provider, model) = router.route("hi").unwrap();
         assert_eq!(provider, "scnet");
         assert_eq!(model, "glm-4.7");
+    }
+
+    /// 测试：显式前缀解析供「绑定单个提供商」的调用方使用——模型值属于另一个
+    /// 提供商时返回该提供商与裸模型名；裸模型名/未注册前缀不臆断提供商。
+    #[test]
+    fn test_explicit_provider_binding_only_resolves_explicit_prefixes() {
+        let mut router = ModelRouter::new();
+        let mut notes = ProviderConfig::deepseek("test-key");
+        notes.available_models = vec!["dots3-note-prev".to_string()];
+        router.add_provider(
+            "小红书dots",
+            Arc::new(MockProvider::with_config(notes, "dots3-note-prev", "回复")),
+            None,
+        );
+        let mut magpie = ProviderConfig::deepseek("test-key");
+        magpie.available_models = vec!["workbuddy/deepseek-v4.1-flash".to_string()];
+        router.add_provider(
+            "magpie",
+            Arc::new(MockProvider::with_config(
+                magpie,
+                "workbuddy/deepseek-v4.1-flash",
+                "回复",
+            )),
+            None,
+        );
+
+        // magpie 条目里残留的「别的提供商」限定名 → 应改绑到 小红书dots
+        assert_eq!(
+            router.explicit_provider_binding("小红书dots/dots3-note-prev"),
+            Some(("小红书dots".to_string(), "dots3-note-prev".to_string()))
+        );
+        // 提供商自己的限定名 → 剥前缀，上游前缀保留
+        assert_eq!(
+            router.explicit_provider_binding("magpie/workbuddy/deepseek-v4.1-flash"),
+            Some((
+                "magpie".to_string(),
+                "workbuddy/deepseek-v4.1-flash".to_string()
+            ))
+        );
+        // 裸模型名 / 前缀不是已注册提供商 → 不做臆断
+        assert_eq!(router.explicit_provider_binding("dots3-note-prev"), None);
+        assert_eq!(
+            router.explicit_provider_binding("openrouter/dots-studio/dots-3-note-preview:free"),
+            None
+        );
     }
 
     /// 测试：magpie 这类目录自带前缀的模型，链项写 `magpie/上游/模型` 时

@@ -184,95 +184,105 @@ export const CompactionSummaryCard = memo(function CompactionSummaryCard({
   const roleLabel = (role: string) =>
     role === "user" ? "你" : role === "assistant" ? "助手" : `[工具结果]`;
 
+  // v1.0.479：视觉改为聊天流中的「一行分隔提示」，去掉原先的卡片外框
+  // （背景/边框/圆角），用两侧横线与居中文字呈现「—— 上下文已自动压缩 ——」。
+  // 整行仍是 button（热区不缩小），展开/收起详情交互保持不变；
+  // 线条与文字颜色全部走主题 CSS 变量，浅色/深色主题自动适配。
   return (
-    <div className="flex flex-col items-start max-w-[92%]">
-      <div className="w-full border border-border/60 rounded bg-surface/40">
-        <button
-          type="button"
-          onClick={() => setOpen((v) => !v)}
-          className="w-full flex items-center gap-2 px-3 py-2 text-xs text-text-secondary hover:bg-border/20 rounded"
-          aria-expanded={open}
-        >
-          <span
-            className={`inline-block transition-transform text-2xs ${open ? "rotate-90" : ""}`}
+    <div className="w-full">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="group w-full flex items-center gap-3 py-1 text-xs text-text-tertiary hover:text-text-secondary transition-colors"
+        aria-expanded={open}
+      >
+        <span
+          className="h-px flex-1 bg-border opacity-60 transition-opacity group-hover:opacity-90"
+          aria-hidden
+        />
+        <span className="shrink-0 inline-flex items-center gap-1.5">
+          <FiChevronRight
+            className={`w-3 h-3 transition-transform ${open ? "rotate-90" : ""}`}
             aria-hidden
-          >
-            ▶
-          </span>
+          />
           <span className="font-medium">{item.header}</span>
-        </button>
-        {open && (
-          <div className="border-t border-border/60 px-3 py-2">
-            <div className="text-xs text-text-secondary max-h-64 overflow-auto">
-              <MarkdownContent content={item.body} />
+        </span>
+        <span
+          className="h-px flex-1 bg-border opacity-60 transition-opacity group-hover:opacity-90"
+          aria-hidden
+        />
+      </button>
+      {open && (
+        <div className="px-3 pb-1 pt-1.5">
+          <div className="text-xs text-text-secondary max-h-64 overflow-auto">
+            <MarkdownContent content={item.body} />
+          </div>
+          {hasSource && (
+            <div className="mt-3">
+              <button
+                type="button"
+                onClick={() => setSrcOpen((v) => !v)}
+                className="text-2xs text-primary underline decoration-dotted underline-offset-2 hover:text-primary/80"
+                aria-expanded={srcOpen}
+              >
+                {srcOpen
+                  ? `收起被压缩的原始消息（${source.length} 条）`
+                  : "查看被压缩的原始消息"}
+              </button>
+              {srcOpen && (
+                <div className="mt-2 space-y-2 border border-border/40 rounded p-2 max-h-72 overflow-auto text-2xs">
+                  {source.map((m, i) => (
+                    <div key={i} className="flex flex-col gap-0.5">
+                      <span className="text-2xs text-text-tertiary">{roleLabel(m.role)}</span>
+                      <pre className="whitespace-pre-wrap font-mono text-text-secondary bg-border/10 p-1.5 rounded">
+                        {m.content}
+                      </pre>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
-            {hasSource && (
-              <div className="mt-3">
-                <button
-                  type="button"
-                  onClick={() => setSrcOpen((v) => !v)}
-                  className="text-2xs text-primary underline decoration-dotted underline-offset-2 hover:text-primary/80"
-                  aria-expanded={srcOpen}
-                >
-                  {srcOpen
-                    ? `收起被压缩的原始消息（${source.length} 条）`
-                    : "查看被压缩的原始消息"}
-                </button>
-                {srcOpen && (
-                  <div className="mt-2 space-y-2 border border-border/40 rounded p-2 max-h-72 overflow-auto text-2xs">
-                    {source.map((m, i) => (
-                      <div key={i} className="flex flex-col gap-0.5">
-                        <span className="text-2xs text-text-tertiary">{roleLabel(m.role)}</span>
-                        <pre className="whitespace-pre-wrap font-mono text-text-secondary bg-border/10 p-1.5 rounded">
-                          {m.content}
-                        </pre>
-                      </div>
+          )}
+          {hasFiles && (
+            <div className="mt-2 space-y-2">
+              {modifiedFiles.length > 0 && (
+                <div>
+                  <div className="text-2xs text-text-tertiary mb-1">
+                    已修改 / 新增文件（{modifiedFiles.length}）
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {modifiedFiles.map((f) => (
+                      <code
+                        key={f}
+                        className="px-1 py-0.5 rounded bg-border/20 text-primary text-2xs"
+                      >
+                        {f}
+                      </code>
                     ))}
                   </div>
-                )}
-              </div>
-            )}
-            {hasFiles && (
-              <div className="mt-2 space-y-2">
-                {modifiedFiles.length > 0 && (
-                  <div>
-                    <div className="text-2xs text-text-tertiary mb-1">
-                      已修改 / 新增文件（{modifiedFiles.length}）
-                    </div>
-                    <div className="flex flex-wrap gap-1">
-                      {modifiedFiles.map((f) => (
-                        <code
-                          key={f}
-                          className="px-1 py-0.5 rounded bg-border/20 text-primary text-2xs"
-                        >
-                          {f}
-                        </code>
-                      ))}
-                    </div>
+                </div>
+              )}
+              {readFiles.length > 0 && (
+                <div>
+                  <div className="text-2xs text-text-tertiary mb-1">
+                    已读取文件（{readFiles.length}）
                   </div>
-                )}
-                {readFiles.length > 0 && (
-                  <div>
-                    <div className="text-2xs text-text-tertiary mb-1">
-                      已读取文件（{readFiles.length}）
-                    </div>
-                    <div className="flex flex-wrap gap-1">
-                      {readFiles.map((f) => (
-                        <code
-                          key={f}
-                          className="px-1 py-0.5 rounded bg-border/20 text-text-secondary text-2xs"
-                        >
-                          {f}
-                        </code>
-                      ))}
-                    </div>
+                  <div className="flex flex-wrap gap-1">
+                    {readFiles.map((f) => (
+                      <code
+                        key={f}
+                        className="px-1 py-0.5 rounded bg-border/20 text-text-secondary text-2xs"
+                      >
+                        {f}
+                      </code>
+                    ))}
                   </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 });
