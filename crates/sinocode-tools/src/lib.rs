@@ -6,6 +6,7 @@
 //! 3. 内置核心工具集
 //! 4. MCP 客户端（Phase 1+）
 
+pub mod diff_view;
 pub mod error;
 pub mod executor;
 pub mod file_mutation_queue;

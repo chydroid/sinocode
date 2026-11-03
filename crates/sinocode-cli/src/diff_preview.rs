@@ -8,6 +8,7 @@
 // =============================================================================
 
 use std::io::{IsTerminal, Write};
+use unicode_width::UnicodeWidthStr;
 
 /// ANSI 颜色码
 const COLOR_GREEN: &str = "\x1b[32m";
@@ -258,6 +259,145 @@ pub fn print_diff_preview(text: &str) {
     let _ = stdout.flush();
 }
 
+// ── 执行后变更展示（§9.22：REPL 对齐 TUI 卡片 / Claude Code 的 Update 样式）──
+
+/// 变更行色条：新增绿底黑字、删除红底白字
+const BG_ADDED: &str = "\x1b[30;42m";
+/// 变更行色条：删除红底白字
+const BG_REMOVED: &str = "\x1b[37;41m";
+/// 变更行号列（色条内偏暗）
+const FG_BAR_DIM: &str = "\x1b[2m";
+
+/// 色条最大宽度（字符）；超出按实际内容宽度收口，避免整行铺满终端
+const BAR_MAX_WIDTH: usize = 100;
+
+/// 把一次写文件类工具调用的结果渲染成「已应用变更」文本（ANSI）
+///
+/// 审批前预览（`render_edit_diff` / `render_write_diff`）说的是「将要改什么」；
+/// 这里说的是「已经改了什么」——直接解析工具结果里的 `--- 变更 diff ---`
+/// 段（`sinocode_tools::diff_view`，与 TUI 卡片同一来源），带行号与色条。
+///
+/// 非写文件类工具、或结果里没有变更段时返回 `None`（调用方不打印）。
+pub fn render_applied_change_diff(tool_name: &str, result: &str) -> Option<String> {
+    use sinocode_tools::diff_view::{
+        parse_change_diff_section, parse_change_stats, parse_target_path, ChangeKind,
+    };
+
+    if !matches!(tool_name, "write_file" | "edit_file") {
+        return None;
+    }
+    let lines = parse_change_diff_section(result);
+    let stats = parse_change_stats(result);
+    if lines.is_empty() && stats.is_none() {
+        return None;
+    }
+
+    let target = parse_target_path(result).unwrap_or_else(|| "(未知目标)".to_string());
+    let verb = if tool_name == "write_file" {
+        "Write"
+    } else {
+        "Update"
+    };
+    let (added, removed) = stats.unwrap_or_else(|| {
+        let added = lines.iter().filter(|l| l.kind == ChangeKind::Added).count();
+        let removed = lines
+            .iter()
+            .filter(|l| l.kind == ChangeKind::Removed)
+            .count();
+        (added, removed)
+    });
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{COLOR_DIM} ⏺ {COLOR_RESET}{COLOR_BOLD}{verb}({target}){COLOR_RESET}\n"
+    ));
+    out.push_str(&format!(
+        "{COLOR_DIM} ⎿ {COLOR_RESET}{COLOR_GREEN}新增 {added} 行{COLOR_RESET}{COLOR_DIM}, {COLOR_RESET}{COLOR_RED}删除 {removed} 行{COLOR_RESET}\n"
+    ));
+
+    // 色条宽度：本段可见行最宽者（含行号与符号列），封顶
+    let bar_width = lines
+        .iter()
+        .map(|l| 6 + 2 + UnicodeWidthStr::width(strip_ansi_for_width(&l.content).as_str()))
+        .max()
+        .unwrap_or(0)
+        .min(BAR_MAX_WIDTH);
+
+    for line in &lines {
+        let no = line
+            .line_no
+            .map(|n| format!("{n:>5} "))
+            .unwrap_or_else(|| "      ".to_string());
+        match line.kind {
+            ChangeKind::Added | ChangeKind::Removed => {
+                let bg = if line.kind == ChangeKind::Added {
+                    BG_ADDED
+                } else {
+                    BG_REMOVED
+                };
+                let marker = if line.kind == ChangeKind::Added {
+                    " + "
+                } else {
+                    " - "
+                };
+                let pad = bar_width.saturating_sub(
+                    6 + 2 + UnicodeWidthStr::width(strip_ansi_for_width(&line.content).as_str()),
+                );
+                let content = strip_ansi_for_width(&line.content);
+                out.push_str(&format!(
+                    "{bg}{FG_BAR_DIM}{no}{COLOR_BOLD}{marker}{COLOR_RESET}{bg}{content}{}{COLOR_RESET}\n",
+                    " ".repeat(pad)
+                ));
+            }
+            ChangeKind::Header => {
+                out.push_str(&format!(
+                    "{COLOR_DIM}{no}{COLOR_RESET}{COLOR_CYAN}{COLOR_BOLD}{}{COLOR_RESET}\n",
+                    line.content
+                ));
+            }
+            ChangeKind::Context => {
+                out.push_str(&format!(
+                    "{COLOR_DIM}{no}{COLOR_RESET}{COLOR_DIM}   {}{COLOR_RESET}\n",
+                    line.content
+                ));
+            }
+            ChangeKind::Notice => {
+                out.push_str(&format!(
+                    "{COLOR_DIM}      {COLOR_DIM}   {}{COLOR_RESET}\n",
+                    line.content
+                ));
+            }
+        }
+    }
+
+    Some(out)
+}
+
+/// 取文本的显示宽度（先去掉 ANSI 序列）
+fn strip_ansi_for_width(text: &str) -> String {
+    if !text.contains('\x1b') {
+        return text.to_string();
+    }
+    // 只剥 CSI（颜色/光标/清屏）：diff 行内容来自文件原文，夹带的就是这些
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        if chars.peek() == Some(&'[') {
+            chars.next();
+            for n in chars.by_ref() {
+                if ('\x40'..='\x7e').contains(&n) {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,5 +463,69 @@ mod tests {
     fn test_expand_path_no_tilde() {
         let expanded = expand_path("/usr/local/bin");
         assert_eq!(expanded, "/usr/local/bin");
+    }
+
+    #[test]
+    fn test_render_applied_change_diff_edit_file() {
+        let result = "文件: src/a.rs\n编辑行: 2\n变更统计: 新增 1 行, 删除 1 行\n\n--- 变更 diff ---\n     1-     let x = 1;\n     1+     let y = 1;\n     2  let z = 2;";
+        let out = render_applied_change_diff("edit_file", result).expect("应渲染变更");
+        assert!(out.contains("⎿ "), "缺 Claude Code 式统计行: {out}");
+        assert!(out.contains("Update(src/a.rs)"), "头行应带目标文件: {out}");
+        // 统计数字各自着色，断言前先剥 ANSI
+        let plain = strip_ansi_for_width(&out);
+        assert!(
+            plain.contains("新增 1 行, 删除 1 行"),
+            "缺增删统计: {plain}"
+        );
+        assert!(plain.contains("    1 "), "缺右对齐行号: {plain}");
+        assert!(out.contains(BG_ADDED), "新增行缺绿底色条: {out}");
+        assert!(out.contains(BG_REMOVED), "删除行缺红底色条: {out}");
+    }
+
+    #[test]
+    fn test_render_applied_change_diff_write_file_new_file() {
+        let result = "成功写入文件: /tmp/new.txt\n变更统计: 新增 2 行, 删除 0 行\n\n--- 变更 diff ---\n     1+ hello\n     2+ world";
+        let out = render_applied_change_diff("write_file", result).expect("应渲染变更");
+        assert!(
+            out.contains("Write(/tmp/new.txt)"),
+            "写新文件用 Write 动词: {out}"
+        );
+        let plain = strip_ansi_for_width(&out);
+        assert!(plain.contains("新增 2 行, 删除 0 行"), "{plain}");
+        assert!(!out.contains(BG_REMOVED), "纯新增不应出现删除色条: {out}");
+    }
+
+    #[test]
+    fn test_render_applied_change_diff_skips_other_tools() {
+        assert!(render_applied_change_diff("read_file", "文件: /tmp/a.rs").is_none());
+        assert!(render_applied_change_diff("bash", "--- 变更 diff ---\n     1+ x").is_none());
+    }
+
+    #[test]
+    fn test_render_applied_change_diff_without_section() {
+        assert!(render_applied_change_diff("edit_file", "文件: /tmp/a.rs\n(无行级差异)").is_none());
+    }
+
+    #[test]
+    fn test_render_applied_change_diff_pads_bars_to_equal_width() {
+        let result =
+            "文件: /tmp/a.rs\n\n--- 变更 diff ---\n     1- x\n     1+ a longer replacement line";
+        let out = render_applied_change_diff("edit_file", result).expect("应渲染变更");
+        let visible: Vec<&str> = out
+            .lines()
+            .filter(|l| l.contains(BG_ADDED) || l.contains(BG_REMOVED))
+            .collect();
+        assert_eq!(visible.len(), 2);
+        let widths: Vec<usize> = visible
+            .iter()
+            .map(|l| UnicodeWidthStr::width(strip_ansi_for_width(l).as_str()))
+            .collect();
+        assert_eq!(widths[0], widths[1], "色条应等宽: {visible:#?}");
+    }
+
+    #[test]
+    fn test_strip_ansi_for_width_handles_csi() {
+        assert_eq!(strip_ansi_for_width("\x1b[31mred\x1b[0m"), "red");
+        assert_eq!(strip_ansi_for_width("plain"), "plain");
     }
 }

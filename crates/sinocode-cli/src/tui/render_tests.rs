@@ -74,6 +74,7 @@ fn card(call_id: &str, msg_index: usize) -> ToolCallStatus {
         duration_ms: 0,
         file_path: None,
         diff: Vec::new(),
+        diff_stats: None,
         output_tail: std::collections::VecDeque::new(),
     }
 }
@@ -1269,6 +1270,7 @@ fn diff_panel_shows_focused_card_diff() {
     a.diff_content = vec![DiffLine {
         content: "- 全局面板的旧内容".to_string(),
         line_type: DiffLineType::Removed,
+        line_no: None,
     }];
     let mut c = card("t1:0", 0);
     c.name = "edit_file".to_string();
@@ -1278,10 +1280,12 @@ fn diff_panel_shows_focused_card_diff() {
         DiffLine {
             content: "- old line".to_string(),
             line_type: DiffLineType::Removed,
+            line_no: None,
         },
         DiffLine {
             content: "+ new line".to_string(),
             line_type: DiffLineType::Added,
+            line_no: None,
         },
     ];
     a.tool_calls.push(c);
@@ -1311,6 +1315,7 @@ fn diff_panel_without_focus_falls_back_to_global() {
     a.diff_content = vec![DiffLine {
         content: "- 全局面板内容".to_string(),
         line_type: DiffLineType::Removed,
+        line_no: None,
     }];
     let mut c = card("t1:0", 0);
     c.completed = true;
@@ -1318,6 +1323,7 @@ fn diff_panel_without_focus_falls_back_to_global() {
     c.diff = vec![DiffLine {
         content: "- 卡片的 diff".to_string(),
         line_type: DiffLineType::Removed,
+        line_no: None,
     }];
     a.tool_calls.push(c);
 
@@ -1338,6 +1344,7 @@ fn diff_panel_focused_card_without_diff_shows_notice() {
     a.diff_content = vec![DiffLine {
         content: "- 别人的 diff".to_string(),
         line_type: DiffLineType::Removed,
+        line_no: None,
     }];
     let mut c = card("t1:0", 0);
     c.completed = true;

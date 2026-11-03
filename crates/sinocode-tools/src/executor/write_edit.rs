@@ -56,6 +56,14 @@ pub(super) async fn execute_write_file(
     }
 
     // 写入文件（Bug High 修复：原子写入，避免崩溃时留下半截文件）
+    //
+    // v1.0.543：写前尽力读取旧内容，用于结果里附变更 diff。界面（TUI 工具
+    // 卡片 / REPL 执行后输出）要像 Claude Code 那样直接显示改了什么，而
+    // write_file 此前只回一句「成功写入文件」，界面拿不到任何变更信息。
+    // 读取失败（新文件 / 无权限 / 超大文件）一律当作「无旧内容」，
+    // 绝不影响写入本身——diff 只是展示，不是写入的前置条件。
+    let previous = read_previous_content_for_diff(&full_path).await;
+
     crate::atomic_write_file(&full_path, content.as_bytes())
         .await
         // v1.0.437：权限不足转 PermissionDenied → 触发用户授权对话框
@@ -64,10 +72,31 @@ pub(super) async fn execute_write_file(
     // 写入成功：更新文件内容指纹，避免后续 multi_edit 误报过期
     record_file_fingerprint(context, &full_path, content);
 
+    let (diff, added, removed) = generate_edit_diff_with_stats(&previous, content, 30);
     Ok(ToolExecutionResult::success(
         "write_file",
-        format!("成功写入文件: {}", full_path.display()),
+        format!(
+            "成功写入文件: {}\n{}\n\n--- 变更 diff ---\n{}",
+            full_path.display(),
+            crate::diff_view::format_change_stats(added, removed),
+            diff
+        ),
     ))
+}
+
+/// 变更 diff 的旧内容上限：超过就跳过 diff（避免把大文件读进内存再算 diff）。
+const DIFF_PREVIOUS_CONTENT_LIMIT: u64 = 4 * 1024 * 1024;
+
+/// 读取写入前的旧内容；不存在/不可读/超大一律返回空串（新文件语义）。
+async fn read_previous_content_for_diff(full_path: &std::path::Path) -> String {
+    match tokio::fs::metadata(full_path).await {
+        Ok(meta) if meta.is_file() && meta.len() <= DIFF_PREVIOUS_CONTENT_LIMIT => {
+            tokio::fs::read_to_string(full_path)
+                .await
+                .unwrap_or_default()
+        }
+        _ => String::new(),
+    }
 }
 
 /// edit_file：查找替换，支持单编辑（old_str/new_str）与批量编辑（edits[]）。
@@ -251,7 +280,6 @@ pub(super) async fn execute_edit_file(
         context,
     )?;
 
-    let diff = generate_edit_diff(&content, &new_content, 30);
     let changed_lines = selected
         .iter()
         .map(|e| e.span.line.to_string())
@@ -261,9 +289,14 @@ pub(super) async fn execute_edit_file(
     if multi {
         summary.push_str(&format!("（{} 条编辑）", requests.len()));
     }
+    // 统计行放在 diff 段之前：界面要显示「Added N lines, removed M lines」，
+    // 而 diff 段本身有 30 行截断预算，不能靠数它反推真实改动量。
+    let (diff, added, removed) = generate_edit_diff_with_stats(&content, &new_content, 30);
     summary.push_str(&format!(
-        "\n编辑行: {}\n\n--- 变更 diff ---\n{}",
-        changed_lines, diff
+        "\n编辑行: {}\n{}\n\n--- 变更 diff ---\n{}",
+        changed_lines,
+        crate::diff_view::format_change_stats(added, removed),
+        diff
     ));
 
     let mut modes: Vec<MatchMode> = selected.iter().map(|e| e.mode).collect();
@@ -588,7 +621,7 @@ fn replacement_line_count(edit: &SelectedEdit, content: &str) -> usize {
     repl.lines().count().max(1)
 }
 
-/// 生成编辑前后内容的紧凑 diff（带行号，generate_diff）。
+/// 生成变更 diff，同时返回真实的增删行数
 ///
 /// 用 `similar::text::TextDiff` 做按内容对齐的行级 diff（而非按行号错位对比）：
 /// 旧逻辑用 `old_lines[i] vs new_lines[i]` 逐行号比较，一旦编辑导致行数变化
@@ -596,24 +629,35 @@ fn replacement_line_count(edit: &SelectedEdit, content: &str) -> usize {
 /// 即使完全相同也会被判定为"差异"，导致 CHANGELOG.md 头部插入几十行却报
 /// "±7000 行"的误报。TextDiff 按内容对齐，只输出真正变化的行。
 ///
+/// 界面要显示「新增 N 行, 删除 M 行」，而 diff 文本受 `max_changes` 截断，
+/// 数它得到的不是真实改动量。两件事在一次遍历里一起做——同一个
+/// `TextDiff` 只算一遍（此前是「生成 diff」与「统计」各跑一次全文 diff，
+/// 大文件上是双倍开销）。
+///
 /// 输出格式：每段用 `@@ <旧行起>-<旧行止> <新行起>-<新行止> @@` 标位置，
 /// 段内 `- ` 删除行（带旧行号）/ `+ ` 新增行（带新行号），最多显示 max_changes
 /// 个变化行，超出截断。
-pub(super) fn generate_edit_diff(
+pub(super) fn generate_edit_diff_with_stats(
     old_content: &str,
     new_content: &str,
     max_changes: usize,
-) -> String {
+) -> (String, usize, usize) {
     let diff = similar::TextDiff::from_lines(old_content, new_content);
 
     let mut output = String::new();
-    let mut change_rows = 0usize; // 计入截断预算的变化行（- 或 +）
+    let mut change_rows = 0usize; // 已输出的变化行（受截断预算限制）
     let mut total_changed = 0usize; // 全部变化行（截断提示用）
+    let mut added = 0usize; // 真实新增行数（不受截断影响）
+    let mut removed = 0usize; // 真实删除行数（不受截断影响）
     let mut old_line_no = 0usize; // 旧文件行号（0-based 计数，输出时 +1 转 1-based）
     let mut new_line_no = 0usize; // 新文件行号（0-based 计数）
 
     for line in diff.iter_all_changes() {
         let tag = line.tag();
+        // `from_lines` 的行值自带行尾（`\n` 或 `\r\n`），不剥掉的话下面模板
+        // 再补一个 `\n`，每行 diff 后面都会多出一个空行——结果文本体积翻倍，
+        // 界面上也是一行改动隔一行空白。
+        let text = line.as_str().unwrap_or("").trim_end_matches(['\r', '\n']);
         match tag {
             similar::ChangeTag::Equal => {
                 // 未变化行：只推进行号
@@ -622,13 +666,14 @@ pub(super) fn generate_edit_diff(
             }
             similar::ChangeTag::Delete => {
                 total_changed += 1;
+                removed += 1;
                 if change_rows < max_changes {
                     let _ = std::fmt::write(
                         &mut output,
                         format_args!(
                             "{:>6}- {}\n",
                             old_line_no + 1,
-                            truncate_str_preview(line.as_str().unwrap_or(""), 200)
+                            truncate_str_preview(text, 200)
                         ),
                     );
                     change_rows += 1;
@@ -637,13 +682,14 @@ pub(super) fn generate_edit_diff(
             }
             similar::ChangeTag::Insert => {
                 total_changed += 1;
+                added += 1;
                 if change_rows < max_changes {
                     let _ = std::fmt::write(
                         &mut output,
                         format_args!(
                             "{:>6}+ {}\n",
                             new_line_no + 1,
-                            truncate_str_preview(line.as_str().unwrap_or(""), 200)
+                            truncate_str_preview(text, 200)
                         ),
                     );
                     change_rows += 1;
@@ -651,20 +697,23 @@ pub(super) fn generate_edit_diff(
                 new_line_no += 1;
             }
         }
-        if change_rows >= max_changes && total_changed > change_rows {
-            output.push_str(&format!(
-                "... 还有 {} 行差异未显示（本行之后）\n",
-                total_changed - change_rows
-            ));
-            break;
-        }
     }
 
-    if output.trim().is_empty() {
+    // 截断提示放在已输出行的末尾（与逐行输出时「本行之后」的位置一致），
+    // 但计数要跑完整个 diff 才准，所以不在循环里提前 break
+    if total_changed > change_rows {
+        output.push_str(&format!(
+            "... 还有 {} 行差异未显示（本行之后）\n",
+            total_changed - change_rows
+        ));
+    }
+
+    let text = if output.trim().is_empty() {
         "(无行级差异)".to_string()
     } else {
         output.trim_end().to_string()
-    }
+    };
+    (text, added, removed)
 }
 
 /// 将字节位置转换为 1-based 行号（find_line_number）

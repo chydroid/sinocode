@@ -629,23 +629,49 @@ fn test_format_read_line_truncates_long_lines() {
     assert!(formatted.chars().count() <= MAX_READ_LINE_LEN + 3);
 }
 
-/// generate_edit_diff：生成带行号的紧凑 diff
+/// generate_edit_diff_with_stats：生成带行号的紧凑 diff
 #[test]
 fn test_generate_edit_diff() {
     let old = "line1\nline2\nline3\nline4";
     let new = "line1\nline2 modified\nline3\nline4";
-    let diff = generate_edit_diff(old, new, 30);
+    let (diff, added, removed) = generate_edit_diff_with_stats(old, new, 30);
     assert!(diff.contains("2- line2"), "应包含删除行: {}", diff);
     assert!(diff.contains("2+ line2 modified"), "应包含新增行: {}", diff);
     assert!(!diff.contains("line1"), "未变化行不应出现: {}", diff);
+    assert_eq!((added, removed), (1, 1));
 
     // 无变化
-    let no_change = generate_edit_diff("same", "same", 30);
+    let (no_change, added, removed) = generate_edit_diff_with_stats("same", "same", 30);
     assert!(
         no_change.contains("无行级差异"),
         "无变化时应提示: {}",
         no_change
     );
+    assert_eq!((added, removed), (0, 0));
+}
+
+/// generate_edit_diff_with_stats：增删计数不受 max_changes 截断影响
+#[test]
+fn test_generate_edit_diff_with_stats_counts_beyond_truncation() {
+    let old: String = (0..50).map(|i| format!("old{i}\n")).collect();
+    let new: String = (0..50).map(|i| format!("new{i}\n")).collect();
+    let (diff, added, removed) = generate_edit_diff_with_stats(&old, &new, 4);
+    // 真实改动量是 50/50，而展示只留 4 行
+    assert_eq!((added, removed), (50, 50));
+    let shown = diff.lines().filter(|l| !l.starts_with("...")).count();
+    assert_eq!(shown, 4, "展示行应受 max_changes 限制: {diff}");
+    assert!(
+        diff.contains("还有 96 行差异未显示"),
+        "截断提示应给出剩余行数: {diff}"
+    );
+
+    // 未截断时，展示行数与统计口径一致
+    let old = "line1\nline2\nline3";
+    let new = "line1\nline2 modified\nline3";
+    let (diff, added, removed) = generate_edit_diff_with_stats(old, new, 30);
+    assert!(!diff.contains("未显示"), "未截断时不应有截断提示: {diff}");
+    assert_eq!(diff.lines().count(), 2, "只输出变化行: {diff}");
+    assert_eq!((added, removed), (1, 1));
 }
 
 /// read_file 支持 start_line/end_line（1-based）

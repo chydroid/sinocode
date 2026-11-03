@@ -941,8 +941,16 @@ impl ReplSession {
                                 .take(200)
                                 .collect();
                             println!("\n\x1b[2m[✅ 成功] {tool_name} 执行完成 (输出 {total_chars} 字符)\x1b[0m");
-                            if !first_line.is_empty() {
-                                println!("\x1b[90m  │ {}\x1b[0m", first_line);
+                            // §9.22：写文件类工具把「已应用的变更」直接画出来（行号 + 色条），
+                            // 与 TUI 卡片同一份解析（sinocode_tools::diff_view）。此时首行
+                            // 通常就是 diff 段头，画了 diff 就不再重复打首行。
+                            match diff_preview::render_applied_change_diff(&tool_name, &result) {
+                                Some(rendered) => diff_preview::print_diff_preview(&rendered),
+                                None => {
+                                    if !first_line.is_empty() {
+                                        println!("\x1b[90m  │ {}\x1b[0m", first_line);
+                                    }
+                                }
                             }
                         }
                     }

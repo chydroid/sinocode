@@ -6,6 +6,24 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.543] — 2026-11-03
+
+一轮「会话恢复」修复 + 两项 TUI 阅读体验改进：`/resume` 列表只列完整任务会话，续接片段合并回根会话；历史里的工具调用不再退化成「工具调用准备中…」；注入的检索上下文不再冒充用户指令；TUI 的 markdown 结论按块级/行内语法渲染，结论块前用绿色双线与任务过程分隔；**文件改动在 TUI 与 REPL 里像 Claude Code 那样默认直接画出来**（行号 + 绿/红底色条 + 增删统计）。
+
+### 修复
+
+- **`/resume` 列表混入「继续」续接片段**（`crates/sinocode-core/src/session_store/mod.rs`、`crates/sinocode-cli/src/tui.rs`、`crates/sinocode-cli/src/commands.rs`、`crates/sinocode-cli/src/main.rs`、`crates/sinocode-cli/src/slash/mod.rs`）：TUI 选择器、CLI `--resume`、`/sessions`、`/resume last` 等入口统一过滤「无消息」与「标题为续接提示」的会话。续接片段不再作为独立会话出现在列表里。
+- **打开会话只看到半截任务**（`crates/sinocode-core/src/session_store/mod.rs`）：新增 `load_with_continuations`，恢复时沿续接链把片段的消息按时间序合并回根会话（片段开头的「继续」提示是续接指令本身，不并入；重复内容按指纹去重），TUI / CLI / `--resume` 全部改走该入口，打开即完整任务过程。
+- **历史消息显示成一堆「工具调用准备中…」**（`crates/sinocode-cli/src/tui.rs`）：恢复会话时按持久化消息与工具结果重建工具卡片（已有结果的调用显示为已完成，缺结果的标注「会话在调用途中结束」），不再依赖运行时事件流。
+- **`<retrieved_context>` 块被当成用户发言**（`crates/sinocode-core/src/session_store/mod.rs`、`crates/sinocode-cli/src/commands.rs`、`crates/sinocode-cli/src/slash/session.rs`）：读写两侧统一剥离注入块，标题生成、`/save`、`/export`、渲染都不再带出检索内容。
+- **老会话文件整体解析失败**（`crates/sinocode-core/src/agent/mod.rs`）：`PermissionRequired.grants` 补 `#[serde(default)]`，缺该字段的历史事件不再导致整份会话「解析失败且无可用备份」。
+- **新会话里发一句「继续」会从空白历史重新开始**（`crates/sinocode-cli/src/tui.rs`）：新会话首句命中续跑提示时，接管本项目最近一条可恢复会话的消息与 ID（`continuation_candidate` 启动时预载、只在首句真是续跑提示时才用），不再产生一条从中间开始的「继续」会话。
+
+### 特性
+
+- **TUI 助手结论的 markdown 渲染补齐 + 结论块分隔**（`crates/sinocode-cli/src/tui/chat_doc.rs`）：此前对话区只解析围栏代码块和管道表格，助手结论里的 `## 标题`、`- 列表`、`**加粗**`、`` `行内代码` ``、`> 引用`、`---` 分隔线全部原样输出，结论包在 `<summary-start>`/`</summary-end>` 标记里也原样画出来。现在补齐块级与行内解析（标题加粗、一二级标题视觉区分、列表转圆点、引用转 `▏` 斜体、整行 `---`/`***`/`___` 画分隔线、加粗/行内代码按 span 着色，标记未配对时按字面保留不误吞），`<summary-start>` 标记改为渲染「空行 + 绿色双线 + 空行」，把最终结论和上面的任务过程隔开，`</summary-end>` 不再外显。新增单测 `markdown_renders_summary_separator_and_block_syntax`、`markdown_keeps_unpaired_inline_markers_literal`，并用 3 个含结论块的真实会话做了渲染比对。
+- **文件改动默认直接显示（TUI + REPL，Claude Code 式内联 diff）**（`crates/sinocode-tools/src/diff_view.rs`（新）、`crates/sinocode-tools/src/executor/write_edit.rs`、`crates/sinocode-cli/src/tui.rs`、`crates/sinocode-cli/src/tui/render_card.rs`、`crates/sinocode-cli/src/tui/render.rs`、`crates/sinocode-cli/src/diff_preview.rs`、`crates/sinocode-cli/src/repl/run.rs`）：此前变更 diff 只在工具卡片**展开后**可见（REPL 更是执行完就看不到改了什么），与 Claude Code 的默认可见形态差一档。现在 TUI 折叠态卡片也直接画 `⏺ Update(path)` 头行、`⎿ 新增 N 行, 删除 M 行` 统计行与带右对齐行号的着色 diff（新增行绿底、删除行红底，色条等宽，CJK 折行后仍对齐），展开态放开到全量并在真截断时提示；REPL 在工具执行成功后直接打印同一形态的改动。格式约定收进 `sinocode-tools::diff_view` 单一来源（生成侧与 TUI/REPL 两个消费端共用解析器），`write_file` 覆盖类变更现在也产出 diff（读旧内容 4 MiB 上限，读不到按纯新增）；增删统计走独立的 `变更统计:` 行，不再从被截断的 diff 反推。顺带修掉 `similar` 行值自带行尾导致的「每行 diff 后多一个空行」——结果文本体积曾翻倍（白烧 token）且界面一行改动隔一行空白。
+
 ## [1.0.542] — 2026-11-03
 
 一项会话持久化修复 + 一项能力补齐：TUI/CLI 启动期不再预落盘空会话，`/resume` 各入口不再出现「0 条内容 + 怪名字」的空壳；TUI 退出时自动保存本轮对话，与 CLI/GUI 共用同一会话目录。

@@ -842,7 +842,12 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                             // 0 条消息的空壳会话不可恢复：指针指向空壳或失效时，
                             // 回退到最近一条有内容的会话。
                             let mut list = store.list().await.unwrap_or_default();
-                            list.retain(|m| m.message_count > 0);
+                            list.retain(|m| {
+                                m.message_count > 0
+                                    && !sinocode_core::session_store::is_continuation_session_title(
+                                        m.title.as_deref().unwrap_or(""),
+                                    )
+                            });
                             list.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
                             match pointer {
                                 Some(id) if list.iter().any(|m| m.id == id) => id,
@@ -858,7 +863,7 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                             target.to_string()
                         };
                         if !session_id.is_empty() {
-                            match store.load(&session_id).await {
+                            match store.load_with_continuations(&session_id).await {
                                 Ok(data) => {
                                     resume_session_into(session, session_id, data).await;
                                 }
@@ -955,31 +960,39 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                         }
                     } else {
                         match store.list().await {
-                            Ok(sessions) if sessions.is_empty() => {
-                                println!("📭 暂无已保存的会话");
-                            }
-                            Ok(sessions) => {
-                                println!("📂 已保存的会话 (共 {} 个):", sessions.len());
-                                println!("{}", "─".repeat(80));
-                                for (i, meta) in sessions.iter().enumerate() {
-                                    let title = meta.title.as_deref().unwrap_or("(未命名)");
-                                    let time = meta.updated_at.format("%Y-%m-%d %H:%M");
-                                    // 按字符截断：会话 ID 理论上可能含非 ASCII
-                                    // （用户自定义/导入），按字节 &id[..8] 会 panic
-                                    let preview_id: String = meta.id.chars().take(8).collect();
-                                    println!(
-                                        "  {:>3}. [{}] {} ({} 条消息, {:?}) {}",
-                                        i + 1,
-                                        preview_id,
-                                        truncate_str(title, 40),
-                                        meta.message_count,
-                                        meta.status,
-                                        time
-                                    );
+                            Ok(mut sessions) => {
+                                // 与 /resume 同口径：空壳会话与「继续」片段都不是任务起点
+                                sessions.retain(|m| {
+                                    m.message_count > 0
+                                        && !sinocode_core::session_store::is_continuation_session_title(
+                                            m.title.as_deref().unwrap_or(""),
+                                        )
+                                });
+                                if sessions.is_empty() {
+                                    println!("📭 暂无已保存的会话");
+                                } else {
+                                    println!("📂 已保存的会话 (共 {} 个):", sessions.len());
+                                    println!("{}", "─".repeat(80));
+                                    for (i, meta) in sessions.iter().enumerate() {
+                                        let title = meta.title.as_deref().unwrap_or("(未命名)");
+                                        let time = meta.updated_at.format("%Y-%m-%d %H:%M");
+                                        // 按字符截断：会话 ID 理论上可能含非 ASCII
+                                        // （用户自定义/导入），按字节 &id[..8] 会 panic
+                                        let preview_id: String = meta.id.chars().take(8).collect();
+                                        println!(
+                                            "  {:>3}. [{}] {} ({} 条消息, {:?}) {}",
+                                            i + 1,
+                                            preview_id,
+                                            truncate_str(title, 40),
+                                            meta.message_count,
+                                            meta.status,
+                                            time
+                                        );
+                                    }
+                                    println!("{}", "─".repeat(80));
+                                    println!("💡 使用 /preview <id> 查看会话详情");
+                                    println!("💡 使用 /sessions search <关键词> 搜索会话");
                                 }
-                                println!("{}", "─".repeat(80));
-                                println!("💡 使用 /preview <id> 查看会话详情");
-                                println!("💡 使用 /sessions search <关键词> 搜索会话");
                             }
                             Err(e) => println!("[错误] 列出会话失败: {}", e),
                         }
@@ -1828,9 +1841,14 @@ async fn resume_session_picker(session: &mut ReplSession) -> std::io::Result<()>
             return Ok(());
         }
     };
-    // 0 条消息的会话是空壳（旧版 TUI/CLI 启动期预落盘留下的），不可恢复，
-    // 不出现在 /resume 选择器里。
-    list.retain(|m| m.message_count > 0);
+    // 0 条消息的会话是空壳（旧版 TUI/CLI 启动期预落盘留下的），不可恢复；
+    // 「继续」类续跑片段不是任务起点。两者都不出现在 /resume 选择器里。
+    list.retain(|m| {
+        m.message_count > 0
+            && !sinocode_core::session_store::is_continuation_session_title(
+                m.title.as_deref().unwrap_or(""),
+            )
+    });
     if list.is_empty() {
         println!("📭 暂无可恢复的历史会话。用 /save 保存当前会话后可再 /resume。");
         return Ok(());
@@ -1846,7 +1864,7 @@ async fn resume_session_picker(session: &mut ReplSession) -> std::io::Result<()>
     };
 
     if let Some(id) = selected {
-        match store.load(&id).await {
+        match store.load_with_continuations(&id).await {
             Ok(data) => {
                 resume_session_into(session, id, data).await;
             }

@@ -264,7 +264,8 @@ fn user_body_rows(text: &str, width: usize, user: Style) -> Vec<CachedRow> {
         .collect()
 }
 
-/// 逐行渲染一段 Markdown：围栏代码块高亮 + 管道表格，其余按正文画。
+/// 逐行渲染一段 Markdown：围栏代码块高亮 + 管道表格 + 标题/引用/分隔线/列表
+/// + 行内样式；`<summary-start>` 结论块用「空行 + 绿色双线」与任务过程分隔。
 ///
 /// 表格只在代码块外识别（代码块里的竖线是原文）；表格行已按 `width`
 /// 排好列并折好行，不会再进后续自管折行。
@@ -290,6 +291,24 @@ fn push_markdown_lines(lines: &mut Vec<CachedRow>, text: &str, t: &Theme, width:
             continue;
         }
         if !in_code_block {
+            // 结论块边界：`<summary-start>` / `</summary-end>` 是模型给最终
+            // 结论打的标记，标记本身不渲染——开头处画「空行 + 绿色双线」，
+            // 把结论和上面的任务过程隔开。
+            let tline = line.trim();
+            if tline == "<summary-start>" {
+                lines.push(CachedRow::empty());
+                lines.push(CachedRow::styled(
+                    Style::default().fg(t.ok),
+                    "═".repeat(width),
+                ));
+                lines.push(CachedRow::empty());
+                i += 1;
+                continue;
+            }
+            if tline == "</summary-end>" {
+                i += 1;
+                continue;
+            }
             if let Some((table_rows, next)) = table::render_markdown_table(
                 &raw,
                 i,
@@ -304,6 +323,10 @@ fn push_markdown_lines(lines: &mut Vec<CachedRow>, text: &str, t: &Theme, width:
                 i = next;
                 continue;
             }
+            if render_block_line(lines, line, t, width) {
+                i += 1;
+                continue;
+            }
         }
         if in_code_block {
             lines.push(CachedRow::styled(
@@ -311,10 +334,114 @@ fn push_markdown_lines(lines: &mut Vec<CachedRow>, text: &str, t: &Theme, width:
                 format!("│ {}", line),
             ));
         } else {
-            lines.push(CachedRow::styled(Style::default().fg(t.assistant), line));
+            let spans = inline_spans(line, Style::default().fg(t.assistant), t);
+            lines.push(CachedRow::of(spans));
         }
         i += 1;
     }
+}
+
+/// 单行块级 Markdown（标题/引用/分隔线/无序列表）→ 渲染行。
+///
+/// 返回 `false` 表示这一行不是块级语法，交给普通正文路径（仍吃行内样式）。
+fn render_block_line(lines: &mut Vec<CachedRow>, line: &str, t: &Theme, width: usize) -> bool {
+    let trimmed = line.trim();
+    // 分隔线：--- / *** / ___（整行至少 3 个同一字符）
+    if let Some(first) = trimmed.chars().next() {
+        if trimmed.chars().count() >= 3 && trimmed.chars().all(|c| c == first) {
+            lines.push(CachedRow::styled(
+                Style::default().fg(t.border),
+                "─".repeat(width),
+            ));
+            return true;
+        }
+    }
+    // 标题：# ~ ######（后跟空格才算，#标签 不误伤）
+    let after_hashes = trimmed.trim_start_matches('#');
+    let hash_count = trimmed.len() - after_hashes.len();
+    if (1..=6).contains(&hash_count) && after_hashes.starts_with(' ') {
+        let title = after_hashes.trim_start();
+        let mut style = Style::default()
+            .fg(t.assistant)
+            .add_modifier(Modifier::BOLD);
+        if hash_count == 1 {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        lines.push(CachedRow::styled(style, title.to_string()));
+        return true;
+    }
+    // 引用：> 文本
+    if let Some(rest) = trimmed.strip_prefix("> ") {
+        lines.push(CachedRow::styled(
+            Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
+            format!("▏ {}", rest),
+        ));
+        return true;
+    }
+    if trimmed == ">" {
+        lines.push(CachedRow::styled(Style::default().fg(t.muted), "▏"));
+        return true;
+    }
+    // 无序列表：- / * 开头 → 圆点；正文吃行内样式（**加粗**、`代码`）
+    for marker in ["- ", "* "] {
+        if let Some(rest) = trimmed.strip_prefix(marker) {
+            let spans = inline_spans(&format!("• {}", rest), Style::default().fg(t.assistant), t);
+            lines.push(CachedRow::of(spans));
+            return true;
+        }
+    }
+    false
+}
+
+/// 行内样式：`**加粗**` 与 `` `行内代码` ``。
+///
+/// 标记成对出现才生效，否则按字面保留——数学式 `2**3`、单个反引号不被误吞。
+fn inline_spans(text: &str, base: Style, t: &Theme) -> Vec<(Style, String)> {
+    let has_bold = text.matches("**").count() >= 2;
+    let has_code = text.matches('`').count() >= 2;
+    if !has_bold && !has_code {
+        return vec![(base, text.to_string())];
+    }
+    let style_now = |bold: bool, code: bool| {
+        let mut style = base;
+        if bold {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        if code {
+            style = style.fg(t.code);
+        }
+        style
+    };
+    let mut spans: Vec<(Style, String)> = Vec::new();
+    let mut buf = String::new();
+    let mut bold = false;
+    let mut code = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if has_bold && c == '*' && chars.peek() == Some(&'*') {
+            chars.next();
+            if !buf.is_empty() {
+                spans.push((style_now(bold, code), std::mem::take(&mut buf)));
+            }
+            bold = !bold;
+            continue;
+        }
+        if has_code && c == '`' {
+            if !buf.is_empty() {
+                spans.push((style_now(bold, code), std::mem::take(&mut buf)));
+            }
+            code = !code;
+            continue;
+        }
+        buf.push(c);
+    }
+    if !buf.is_empty() {
+        spans.push((style_now(bold, code), buf));
+    }
+    if spans.is_empty() {
+        return vec![(base, text.to_string())];
+    }
+    spans
 }
 
 /// 消息内容的签名口径：历史消息入列后不可变，只有末条会随流式增长，

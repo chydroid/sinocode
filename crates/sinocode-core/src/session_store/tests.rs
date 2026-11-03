@@ -1332,3 +1332,151 @@ async fn test_restart_recovery_matches_disk() {
     );
     assert!(child.abort_requested, "级联中止必须留下中止标记");
 }
+
+#[test]
+fn strip_retrieved_context_blocks_removes_injected_prefix() {
+    let text = "<retrieved_context>\n[持久记忆] 某条旧结论\n</retrieved_context>\n\n真正的用户指令";
+    assert_eq!(strip_retrieved_context_blocks(text), "真正的用户指令");
+}
+
+#[test]
+fn strip_retrieved_context_blocks_drops_unclosed_block() {
+    // 未闭合的注入块按「到这里都是上下文」处理，宁可少显示也不外泄
+    assert_eq!(
+        strip_retrieved_context_blocks("<retrieved_context>\n半截内容"),
+        ""
+    );
+}
+
+#[test]
+fn sanitize_messages_drops_context_only_user_turn() {
+    let mut msgs = vec![
+        ChatMessage::user("<retrieved_context>\n记忆\n</retrieved_context>"),
+        ChatMessage::user("继续"),
+        ChatMessage::assistant("好的"),
+    ];
+    sanitize_messages(&mut msgs);
+    assert_eq!(msgs.len(), 2, "纯上下文载体不应作为用户消息保留");
+    assert_eq!(msgs[0].content.as_text(), "继续");
+}
+
+#[test]
+fn continuation_title_detection_covers_bare_and_host_wrapper() {
+    assert!(is_continuation_session_title("继续"));
+    assert!(is_continuation_session_title("【继续】"));
+    assert!(is_continuation_session_title(
+        "（系统提示）用户回复【继续】不是新指令…"
+    ));
+    assert!(!is_continuation_session_title("修复 /resume 列表"));
+    assert!(!is_continuation_session_title(""));
+}
+
+#[test]
+fn continuation_prompt_detection_ignores_real_instructions() {
+    assert!(is_continuation_prompt("继续"));
+    assert!(is_continuation_prompt("  继续。 "));
+    assert!(is_continuation_prompt(
+        "<retrieved_context>\n记忆\n</retrieved_context>\n继续"
+    ));
+    assert!(is_continuation_prompt(
+        "（系统提示）用户回复【继续】不是新指令…"
+    ));
+    assert!(!is_continuation_prompt(
+        "继续修 /resume 的列表，但要先补测试"
+    ));
+    assert!(!is_continuation_prompt(""));
+}
+
+/// 存盘与读盘两侧都要剥离注入的检索上下文：磁盘上不能留、恢复后不能回显。
+#[tokio::test]
+async fn save_and_load_strip_injected_retrieved_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+    let session = create_test_session();
+    let id = session.id().to_string();
+    let messages = vec![
+        ChatMessage::user(
+            "<retrieved_context>\n[持久记忆] 旧结论\n</retrieved_context>\n真正的指令",
+        ),
+        ChatMessage::assistant("好的"),
+        ChatMessage::user("<retrieved_context>\n只有上下文\n</retrieved_context>"),
+    ];
+    store.save(&session, &messages).await.unwrap();
+
+    let raw = std::fs::read_to_string(dir.path().join(format!("{id}.json"))).unwrap();
+    assert!(!raw.contains("<retrieved_context>"), "磁盘上不得残留注入块");
+
+    let loaded = store.load(&id).await.unwrap();
+    assert_eq!(
+        loaded.messages.len(),
+        2,
+        "纯上下文载体不应作为用户消息恢复出来"
+    );
+    assert_eq!(loaded.messages[0].content.as_text(), "真正的指令");
+}
+
+#[test]
+fn continuation_prompt_detection_ignores_retrieved_context() {
+    assert!(is_continuation_prompt("继续"));
+    assert!(is_continuation_prompt(
+        "<retrieved_context>\n[记忆] 旧结论\n</retrieved_context>\n\n继续"
+    ));
+    assert!(is_continuation_prompt(
+        "（系统提示）用户回复【继续】不是新指令，而是…"
+    ));
+    assert!(!is_continuation_prompt("继续之前先修一下登录页"));
+    assert!(!is_continuation_prompt(
+        "<retrieved_context>\n只有上下文\n</retrieved_context>"
+    ));
+}
+
+/// 「继续」续跑片段不是任务起点：载入任务起点时按时间把它接在后面，
+/// 恢复出完整任务过程；重复载入不会重复拼接。
+#[tokio::test]
+async fn test_load_with_continuations_merges_fragment_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+    let base = Utc::now();
+    let project = Some("d:/develop/demo".to_string());
+
+    let mut root = SessionData::empty("root-task");
+    root.title = Some("实现登录功能".to_string());
+    root.project_root = project.clone();
+    root.created_at = base;
+    root.messages = vec![
+        ChatMessage::user("实现登录功能"),
+        ChatMessage::assistant("先看一下现有代码"),
+    ];
+
+    let mut frag = SessionData::empty("frag-continue");
+    frag.title = Some("继续".to_string());
+    frag.project_root = project.clone();
+    frag.created_at = base + chrono::Duration::seconds(1);
+    frag.messages = vec![
+        ChatMessage::user("用户回复【继续】不是新指令，请继续推进最初的目标任务。"),
+        ChatMessage::assistant("继续实现登录接口"),
+    ];
+
+    let mut other = SessionData::empty("other-task");
+    other.title = Some("修复导出乱码".to_string());
+    other.project_root = project;
+    other.created_at = base + chrono::Duration::seconds(2);
+    other.messages = vec![ChatMessage::user("修复导出乱码")];
+
+    for data in [&root, &frag, &other] {
+        store.save_data(data).await.unwrap();
+    }
+
+    let merged = store.load_with_continuations("root-task").await.unwrap();
+    assert_eq!(
+        merged.messages.len(),
+        3,
+        "只接紧随其后的续跑片段，并丢弃续接指令本身"
+    );
+    assert_eq!(merged.messages[2].content.as_text(), "继续实现登录接口");
+
+    // 合并结果落盘后再载入：片段已是连续子序列，不得重复拼接
+    store.save_data(&merged).await.unwrap();
+    let again = store.load_with_continuations("root-task").await.unwrap();
+    assert_eq!(again.messages.len(), 3, "重复载入必须幂等");
+}

@@ -1449,6 +1449,9 @@ fn render_diff_panel(f: &mut Frame, area: Rect, app: &App) {
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
                 DiffLineType::Context => Style::default().fg(Color::White),
+                DiffLineType::Notice => Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::ITALIC),
             };
             Line::from(Span::styled(&dl.content, style))
         })

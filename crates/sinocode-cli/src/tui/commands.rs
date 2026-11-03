@@ -1203,6 +1203,13 @@ impl App {
                 Ok(list) => list,
                 Err(e) => return format!("读取会话列表失败：{e}"),
             };
+            // 与 /resume 选择器同口径：0 条消息的空壳和「继续」片段都不是任务起点
+            list.retain(|m| {
+                m.message_count > 0
+                    && !sinocode_core::session_store::is_continuation_session_title(
+                        m.title.as_deref().unwrap_or(""),
+                    )
+            });
             if list.is_empty() {
                 return "暂无已保存会话。用 /save 保存当前会话。".to_string();
             }
@@ -1246,8 +1253,14 @@ impl App {
                 };
                 match sessions {
                     Ok(mut list) => {
-                        // 0 条消息的空壳会话不可恢复，不进入选择器
-                        list.retain(|m| m.message_count > 0);
+                        // 0 条消息的空壳会话不可恢复；以「继续」开头的续跑片段
+                        // 也不是任务起点（用户要的是完整任务过程），都不进入选择器。
+                        list.retain(|m| {
+                            m.message_count > 0
+                                && !sinocode_core::session_store::is_continuation_session_title(
+                                    m.title.as_deref().unwrap_or(""),
+                                )
+                        });
                         list.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
                         let _ = tx.send(AppEvent::SessionPickerReady { sessions: list });
                     }
@@ -1271,8 +1284,14 @@ impl App {
                         .list()
                         .await
                         .map_err(|e| format!("读取会话列表失败：{e}"))?;
-                    // 0 条消息的空壳会话不可恢复，跳过
-                    list.retain(|m| m.message_count > 0);
+                    // 0 条消息的空壳会话不可恢复，跳过；「继续」类续跑片段
+                    // 同样跳过（它们不是任务起点）。
+                    list.retain(|m| {
+                        m.message_count > 0
+                            && !sinocode_core::session_store::is_continuation_session_title(
+                                m.title.as_deref().unwrap_or(""),
+                            )
+                    });
                     list.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
                     list.first()
                         .map(|m| m.id.clone())
@@ -2894,7 +2913,9 @@ fn default_title(messages: &[ChatMessage]) -> Option<String> {
         .iter()
         .find(|m| m.role == "user")
         .map(|m| {
-            let text = m.content.as_text();
+            // 注入的检索上下文不属于用户说的话，标题里不能带出来
+            let text =
+                sinocode_core::session_store::strip_retrieved_context_blocks(&m.content.as_text());
             let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
             truncate(&one_line, 48)
         })
@@ -2916,7 +2937,7 @@ pub(crate) fn spawn_load_session_into(tx: &mpsc::UnboundedSender<AppEvent>, sess
             let store =
                 SessionStore::default_path().map_err(|e| format!("无法初始化会话存储：{e}"))?;
             let data = store
-                .load(&session_id)
+                .load_with_continuations(&session_id)
                 .await
                 .map_err(|e| format!("恢复会话失败（{session_id}）：{e}"))?;
             Ok((session_id, data.title, data.messages))

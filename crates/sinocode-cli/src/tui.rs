@@ -39,6 +39,7 @@ use sinocode_core::task::{TaskConsumeView, TaskEventHost, TaskGraphSnapshot};
 use sinocode_models::provider::ModelProvider;
 use sinocode_models::reasoning_effort::ReasoningEffort;
 use sinocode_models::types::{ChatMessage, ChatRequest, ToolCall, ToolDefinition};
+use sinocode_tools::diff_view::ChangeKind;
 use sinocode_tools::executor::ToolExecutor;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -254,8 +255,12 @@ pub enum SidePanel {
 #[derive(Debug, Clone, PartialEq)]
 struct ChatCacheKey {
     messages: (usize, usize, Option<(String, usize)>),
-    /// 卡片摘要：(条数, 完成数, 成功数, 参数总长, 结果总长, diff 总长, 耗时之和)
-    cards: (usize, usize, usize, usize, usize, usize, u64),
+    /// 卡片摘要：(条数, 完成数, 成功数, 参数总长, 结果总长, diff 总长, 耗时之和,
+    /// 行号之和, 增删统计之和)
+    ///
+    /// 行号与增删统计单独入摘要：diff 内容长度不随它们变化（同一段文本换了
+    /// 行号或统计值时内容总长可以完全相同），漏掉就会渲染旧行。
+    cards: (usize, usize, usize, usize, usize, usize, u64, usize, usize),
     /// 流式预览摘要：(条数, 名字总长, 参数总长)
     preview: (usize, usize, usize),
     expanded: (usize, usize),
@@ -292,63 +297,61 @@ fn extract_file_path(name: &str, args: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// 结果文本里的 `--- 变更 diff ---` 段解析为着色行（§9.20）
+/// 结果文本里的 `--- 变更 diff ---` 段解析为着色行（§9.20 / §9.22）
 ///
-/// 段内 `- 行号`（删除，红）/ `+ 行号`（新增，绿）/ `@@`（段头，青）/
-/// 其余按上下文（白）。写文件类工具（write_file/edit_file）才解析，
-/// 别的工具结果里即使有 +/- 开头的行也不碰——避免误读。
+/// 解析本身走 `sinocode_tools::diff_view`（与工具侧生成格式同一来源），
+/// 这里只做「写文件类工具才解析」的白名单过滤与类型转换：别的工具结果里
+/// 即使有 +/- 开头的行也不碰——避免误读。
 fn extract_change_diff(name: &str, content: &str) -> Vec<DiffLine> {
     if !matches!(name, "write_file" | "edit_file") {
         return Vec::new();
     }
-    let Some(start) = content.find("--- 变更 diff ---") else {
-        return Vec::new();
-    };
-    content[start + "--- 变更 diff ---".len()..]
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|line| {
-            // 行格式：右对齐 6 位行号 + 符号 + 空格（`{:>6}- ` / `{:>6}+ `），
-            // 也可能没有行号前缀（外部工具手工 diff）
-            // 判定：跳过行号前缀（数字，可带空格）后紧跟符号与空格。
-            // 注意行号是 `{:>6}` 右对齐（如 `     1- `），trim 后首字符
-            // 仍可能是数字——不能用首字符判符号，要跳过行号。
-            let trimmed = line.trim_start();
-            let (line_type, content) = if trimmed.starts_with("@@") {
-                (DiffLineType::Header, trimmed)
-            } else {
-                let after_digits = trimmed.trim_start_matches(|c: char| c.is_ascii_digit());
-                let after_gap = after_digits.strip_prefix(' ').unwrap_or(after_digits);
-                match after_gap.strip_prefix('-') {
-                    Some(rest) if rest.starts_with(' ') => {
-                        (DiffLineType::Removed, rest[1..].trim_start())
-                    }
-                    _ => match after_gap.strip_prefix('+') {
-                        Some(rest) if rest.starts_with(' ') => {
-                            (DiffLineType::Added, rest[1..].trim_start())
-                        }
-                        _ => {
-                            // 上下文行同样带行号（`     2  let z`）——跳过数字与间隙
-                            let ctx = trimmed
-                                .trim_start_matches(|c: char| c.is_ascii_digit())
-                                .strip_prefix(' ')
-                                .unwrap_or(trimmed);
-                            (DiffLineType::Context, ctx.trim_start())
-                        }
-                    },
-                }
-            };
-            let trimmed = content;
-            DiffLine {
-                content: trimmed.to_string(),
-                line_type,
-            }
+    sinocode_tools::diff_view::parse_change_diff_section(content)
+        .into_iter()
+        .map(|line| DiffLine {
+            line_no: line.line_no,
+            content: line.content,
+            line_type: match line.kind {
+                ChangeKind::Header => DiffLineType::Header,
+                ChangeKind::Added => DiffLineType::Added,
+                ChangeKind::Removed => DiffLineType::Removed,
+                ChangeKind::Context => DiffLineType::Context,
+                ChangeKind::Notice => DiffLineType::Notice,
+            },
         })
         .collect()
 }
 
-fn card_signature(cards: &[ToolCallStatus]) -> (usize, usize, usize, usize, usize, usize, u64) {
-    let mut sig = (cards.len(), 0usize, 0usize, 0usize, 0usize, 0usize, 0u64);
+/// 结果文本里的 `变更统计: 新增 N 行, 删除 M 行`（§9.22 增删计数）
+///
+/// diff 段本身有 30 行截断预算，数它得到的不是真实改动量，故统计走独立一行。
+/// 旧结果（本版本之前产生的）没有该行，回退到按 diff 行数估算。
+fn extract_change_stats(name: &str, content: &str, diff: &[DiffLine]) -> Option<(usize, usize)> {
+    if !matches!(name, "write_file" | "edit_file") {
+        return None;
+    }
+    if let Some(stats) = sinocode_tools::diff_view::parse_change_stats(content) {
+        return Some(stats);
+    }
+    let added = diff
+        .iter()
+        .filter(|d| d.line_type == DiffLineType::Added)
+        .count();
+    let removed = diff
+        .iter()
+        .filter(|d| d.line_type == DiffLineType::Removed)
+        .count();
+    if added == 0 && removed == 0 {
+        None
+    } else {
+        Some((added, removed))
+    }
+}
+
+type CardSignature = (usize, usize, usize, usize, usize, usize, u64, usize, usize);
+
+fn card_signature(cards: &[ToolCallStatus]) -> CardSignature {
+    let mut sig: CardSignature = (cards.len(), 0, 0, 0, 0, 0, 0, 0, 0);
     for c in cards {
         sig.1 += c.completed as usize;
         sig.2 += c.success as usize;
@@ -356,6 +359,17 @@ fn card_signature(cards: &[ToolCallStatus]) -> (usize, usize, usize, usize, usiz
         sig.4 += c.result_full.len();
         sig.5 += c.diff.iter().map(|d| d.content.len()).sum::<usize>();
         sig.6 += c.duration_ms;
+        sig.7 += c.diff.iter().filter_map(|d| d.line_no).sum::<usize>();
+        // 增删计数：用滚动混合而不是 `a * K + r` 累加——后者会让
+        // (新增 1, 删除 0) 与 (新增 0, 删除 K) 撞成同一个签名
+        if let Some((added, removed)) = c.diff_stats {
+            sig.8 = sig
+                .8
+                .wrapping_mul(31)
+                .wrapping_add(added)
+                .wrapping_mul(31)
+                .wrapping_add(removed);
+        }
     }
     sig
 }
@@ -471,6 +485,12 @@ pub struct App {
     // ── 任务图消费端（规划 M5「对外暴露」→ TUI 接入）──
     /// 会话 ID（任务图面板标题用；None = 未启用会话保存）
     session_id: Option<String>,
+    /// 「继续」类首句的接续目标：上一会话的 (id, 标题, 消息)。
+    ///
+    /// 新会话里用户只发一句「继续」时，语义是接着上一会话做，而不是从空白
+    /// 历史重新开始。启动时预载最近一条可恢复会话，首句命中续跑提示就接管
+    /// 它的消息与 ID，不再产生一条从中间开始的「继续」会话。
+    continuation_candidate: Option<(String, Option<String>, Vec<ChatMessage>)>,
     /// 只读消费视图（等价 Pi `watchTaskGraph`）；None = 未装配
     task_consume: Option<TaskConsumeView>,
     /// 增量流订阅接收端（规划 §M3 验收第 3 条：成功推进推新快照）
@@ -602,6 +622,11 @@ pub struct ToolCallStatus {
     /// 变更 diff（§9.20：结果文本里 `--- 变更 diff ---` 段的解析产物，
     /// 卡片内联着色渲染；无 diff 段或非写文件类工具为空）
     pub diff: Vec<DiffLine>,
+    /// 变更增删统计（§9.22 卡片头「Added N lines, removed M lines」）
+    ///
+    /// 取自结果文本的独立统计行而非数 `diff`：diff 段有截断预算，数它得到的
+    /// 不是真实改动量。旧结果没有统计行时回退到数 diff 行数。
+    pub diff_stats: Option<(usize, usize)>,
     /// 执行中的**流式输出尾部**（`output_callback` 逐行累积，仅保留末尾若干行）
     ///
     /// 命令类工具（`run_command`/`bash`）执行时逐行产出 stdout/stderr，
@@ -663,10 +688,12 @@ struct SessionPicker {
 /// Diff 行
 #[derive(Debug, Clone)]
 pub struct DiffLine {
-    /// 行内容
+    /// 行内容（已去掉行号与符号前缀，保留原有缩进）
     pub content: String,
     /// 行类型
     pub line_type: DiffLineType,
+    /// 行号（删除行是旧文件行号、新增行是新文件行号；段头/提示行为 None）
+    pub line_no: Option<usize>,
 }
 
 /// Diff 行类型
@@ -680,6 +707,8 @@ pub enum DiffLineType {
     Removed,
     /// 文件头
     Header,
+    /// 提示行（截断说明等）
+    Notice,
 }
 
 impl App {
@@ -743,6 +772,7 @@ impl App {
             plan_mode,
             side_panel: SidePanel::Hidden,
             session_id: None,
+            continuation_candidate: None,
             task_consume: None,
             task_rx: None,
             task_host: None,
@@ -774,7 +804,7 @@ impl App {
             chat_cache: ChatCache {
                 key: ChatCacheKey {
                     messages: (0, 0, None),
-                    cards: (0, 0, 0, 0, 0, 0, 0),
+                    cards: (0, 0, 0, 0, 0, 0, 0, 0, 0),
                     preview: (0, 0, 0),
                     expanded: (0, 0),
                     focused: None,
@@ -887,6 +917,19 @@ impl App {
         }
 
         let user_message = text;
+        // 「继续」不是新任务：新会话的首句是续跑提示时，接管上一会话的消息与 ID。
+        // 否则用户看到的是一条从半截开始、模型也没有前文可接的新会话。
+        if self.messages.is_empty()
+            && sinocode_core::session_store::is_continuation_prompt(&user_message)
+        {
+            if let Some((id, title, messages)) = self.continuation_candidate.take() {
+                self.messages = messages;
+                self.session_id = Some(id);
+                self.session_title = title;
+                self.rebuild_tool_cards_from_messages();
+                self.push_notice("已接续上一会话（「继续」= 延续前一任务，不新开会话）。");
+            }
+        }
         if record {
             self.remember_history(&user_message);
         }
@@ -2536,6 +2579,7 @@ impl App {
                         duration_ms: 0,
                         file_path: None,
                         diff: Vec::new(),
+                        diff_stats: None,
                         output_tail: std::collections::VecDeque::new(),
                     });
                 }
@@ -2642,6 +2686,7 @@ impl App {
                     duration_ms: 0,
                     file_path,
                     diff: Vec::new(),
+                    diff_stats: None,
                     output_tail: std::collections::VecDeque::new(),
                 });
             }
@@ -2666,6 +2711,8 @@ impl App {
                     // §9.20：写文件类工具的结果挂变更 diff 段（先解析再 move）
                     if matches!(tc.name.as_str(), "write_file" | "edit_file") {
                         tc.diff = extract_change_diff(&tc.name, &content);
+                        // §9.22：卡片头的增删计数
+                        tc.diff_stats = extract_change_stats(&tc.name, &content, &tc.diff);
                     }
                     tc.result_summary = if content.chars().count() > 200 {
                         format!("{}...", content.chars().take(197).collect::<String>())
@@ -2768,7 +2815,10 @@ impl App {
                 messages,
             } => {
                 self.messages = messages;
-                self.tool_calls.clear();
+                // 历史 assistant 消息里的 tool_calls 没有运行时卡片，渲染层
+                // 会把它们全部显示成「工具调用准备中…」。按 call_id 回填持久化
+                // 结果，恢复后直接显示为已完成/已中断的真实卡片。
+                self.rebuild_tool_cards_from_messages();
                 self.stream_tool_preview.clear();
                 self.diff_content.clear();
                 self.current_output.clear();
@@ -2797,7 +2847,7 @@ impl App {
             }
             AppEvent::ConversationRestored { messages } => {
                 self.messages = messages;
-                self.tool_calls.clear();
+                self.rebuild_tool_cards_from_messages();
                 self.stream_tool_preview.clear();
                 self.current_output.clear();
                 self.current_thinking.clear();
@@ -2814,32 +2864,114 @@ impl App {
         }
     }
 
+    /// 会话恢复时按持久化消息重建工具卡片。
+    ///
+    /// 卡片表只存在于运行时：`/resume` 只载入消息，历史 assistant 消息里的
+    /// `tool_calls` 找不到对应卡片，渲染层于是统一显示「工具调用准备中…」。
+    /// 这里按 `tool_call_id` 配对紧随其后的 tool 消息，回填结果与成败；
+    /// 没有结果的调用（会话在调用途中结束）也标记为已结束并注明原因，
+    /// 不再伪装成「准备中」。
+    fn rebuild_tool_cards_from_messages(&mut self) {
+        self.tool_calls.clear();
+
+        // call_id -> (结果全文, 是否成功)
+        let mut results: std::collections::HashMap<String, (String, bool)> =
+            std::collections::HashMap::new();
+        for m in &self.messages {
+            if m.role != "tool" {
+                continue;
+            }
+            let Some(id) = m.tool_call_id.as_deref() else {
+                continue;
+            };
+            let text = m.content.as_text();
+            let trimmed = text.trim_start();
+            let failed = trimmed.starts_with("[错误]")
+                || trimmed
+                    .strip_prefix("命令退出码: ")
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|code| code.parse::<i32>().ok())
+                    .is_some_and(|code| code != 0);
+            results.insert(id.to_string(), (text, !failed));
+        }
+
+        for (idx, m) in self.messages.iter().enumerate() {
+            if m.role != "assistant" {
+                continue;
+            }
+            let Some(calls) = m.tool_calls.as_ref() else {
+                continue;
+            };
+            for call in calls {
+                let name = call.function.name.clone();
+                let args = call.function.arguments.clone();
+                let (success, result_full) = match results.get(&call.id) {
+                    Some((text, ok)) => (*ok, text.clone()),
+                    None => (
+                        false,
+                        "[会话恢复] 该工具调用没有记录结果（会话在调用途中结束）".to_string(),
+                    ),
+                };
+                // 恢复出来的历史卡片同样要能显示变更 diff（§9.20/§9.22）：
+                // 结果文本本来就在历史里，重新解析即可，不必落盘额外结构。
+                let diff = extract_change_diff(&name, &result_full);
+                let diff_stats = extract_change_stats(&name, &result_full, &diff);
+                self.tool_calls.push(ToolCallStatus {
+                    call_id: call.id.clone(),
+                    msg_index: idx,
+                    name: name.clone(),
+                    args_summary: if args.chars().count() > 100 {
+                        format!("{}...", args.chars().take(97).collect::<String>())
+                    } else {
+                        args.clone()
+                    },
+                    completed: true,
+                    success,
+                    result_summary: String::new(),
+                    result_full,
+                    duration_ms: 0,
+                    file_path: extract_file_path(&name, &args),
+                    diff,
+                    diff_stats,
+                    output_tail: std::collections::VecDeque::new(),
+                });
+            }
+        }
+    }
+
     /// 尝试从工具结果中解析 Diff 内容
     fn try_parse_diff(&mut self, content: &str) {
         self.diff_content.clear();
 
         for line in content.lines() {
-            let diff_line = if line.starts_with("+++") || line.starts_with("---") {
-                DiffLine {
-                    content: line.to_string(),
-                    line_type: DiffLineType::Header,
-                }
-            } else if line.starts_with('+') {
-                DiffLine {
-                    content: line.to_string(),
-                    line_type: DiffLineType::Added,
-                }
-            } else if line.starts_with('-') {
-                DiffLine {
-                    content: line.to_string(),
-                    line_type: DiffLineType::Removed,
-                }
-            } else {
-                DiffLine {
-                    content: line.to_string(),
-                    line_type: DiffLineType::Context,
-                }
-            };
+            // 全局面板吃的是标准 unified diff 文本（`+++`/`---`/`@@`/`+`/`-`），
+            // 行号由面板自己按顺序推算，这里不带（卡片内联 diff 才带真实行号）。
+            let diff_line =
+                if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@") {
+                    DiffLine {
+                        content: line.to_string(),
+                        line_type: DiffLineType::Header,
+                        line_no: None,
+                    }
+                } else if line.starts_with('+') {
+                    DiffLine {
+                        content: line.to_string(),
+                        line_type: DiffLineType::Added,
+                        line_no: None,
+                    }
+                } else if line.starts_with('-') {
+                    DiffLine {
+                        content: line.to_string(),
+                        line_type: DiffLineType::Removed,
+                        line_no: None,
+                    }
+                } else {
+                    DiffLine {
+                        content: line.to_string(),
+                        line_type: DiffLineType::Context,
+                        line_no: None,
+                    }
+                };
             self.diff_content.push(diff_line);
         }
     }
@@ -4072,6 +4204,25 @@ pub async fn run_tui(
     // `task_host` 必须存活整个事件循环（`TaskGraphWatch` 按引用计数挂图，
     // 卸载后订阅自动失效），故存入 `app.task_host` 而非局部变量。
     if let Ok(store) = sinocode_core::session_store::SessionStore::default_path() {
+        // 「继续」接续目标：本项最近一条可恢复会话（有内容、不是续跑片段）。
+        // 只预载不接管——首句真是「继续」时才用，不影响正常新任务。
+        let project_root = app.project_dir.to_string_lossy().into_owned();
+        let mut candidates = store
+            .list_by_project(&project_root)
+            .await
+            .unwrap_or_default();
+        candidates.retain(|m| {
+            m.message_count > 0
+                && !sinocode_core::session_store::is_continuation_session_title(
+                    m.title.as_deref().unwrap_or(""),
+                )
+        });
+        candidates.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
+        if let Some(meta) = candidates.first() {
+            if let Ok(data) = store.load_with_continuations(&meta.id).await {
+                app.continuation_candidate = Some((meta.id.clone(), data.title, data.messages));
+            }
+        }
         let session_id = sinocode_core::generate_session_id(None);
         // 不在启动期预落盘空会话文件：0 条消息的空壳会污染 /resume 列表并
         // 生成「怪名字」（memorable name）。会话文件改为首个任务事件

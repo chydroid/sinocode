@@ -103,7 +103,15 @@ pub(crate) async fn handle_save_session(session: &mut ReplSession) {
                 .messages
                 .iter()
                 .find(|m| m.role == "user")
-                .map(|m| truncate_str(&m.content.as_text(), 50));
+                .map(|m| {
+                    truncate_str(
+                        &sinocode_core::session_store::strip_retrieved_context_blocks(
+                            &m.content.as_text(),
+                        ),
+                        50,
+                    )
+                })
+                .filter(|t| !t.trim().is_empty());
             // 复用当前会话 ID：每次 /save 新生成会把同一对话复制成多份，
             // 且退出自动保存还会再写一份。
             let session_id = session
@@ -180,7 +188,15 @@ pub(crate) async fn handle_export_session(session: &ReplSession, args: &str) {
             .messages
             .iter()
             .find(|m| m.role == "user")
-            .map(|m| truncate_str(&m.content.as_text(), 50)),
+            .map(|m| {
+                truncate_str(
+                    &sinocode_core::session_store::strip_retrieved_context_blocks(
+                        &m.content.as_text(),
+                    ),
+                    50,
+                )
+            })
+            .filter(|t| !t.trim().is_empty()),
         created_at: now,
         updated_at: now,
         status: sinocode_core::session::SessionStatus::WaitingForUser,

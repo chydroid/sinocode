@@ -1141,6 +1141,7 @@ pub enum AgentStreamEvent {
         ///
         /// 判定权在执行器：界面只负责呈现，不自己猜「这次批准能不能生效」。
         /// 长度与 `tools` 一致；老事件（无此字段）按 `tools` 逐项补默认值。
+        #[serde(default)]
         grants: Vec<PermissionGrant>,
     },
 

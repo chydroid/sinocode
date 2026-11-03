@@ -18,7 +18,7 @@ use crate::session_store_sqlite::SqliteIndex;
 use chrono::{DateTime, Local, Utc};
 use jsonl_mirror::MirrorState;
 use serde::{Deserialize, Serialize};
-use sinocode_models::types::ChatMessage;
+use sinocode_models::types::{ChatMessage, ContentBlock, MessageContent};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,6 +34,117 @@ pub use jsonl_mirror::MirrorAudit;
 /// 原子写入临时文件的进程内自增计数器。
 /// 配合进程 id 生成唯一的临时文件名，防止多进程并发保存同一会话时踩踏同一个 tmp。
 static TMP_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// 剥离用户消息正文里注入的 `<retrieved_context>…</retrieved_context>` 块。
+///
+/// 这些块是当轮记忆检索的临时上下文（由宿主或 `fold_retrieved_context`
+/// 拼进用户消息），**不是用户指令**。若随会话持久化，`/resume` 恢复后会
+/// 被当成用户说过的话回显，后续轮次里还会被模型误读成指令。因此读、写
+/// 两侧统一清理。
+pub fn strip_retrieved_context_blocks(text: &str) -> String {
+    const OPEN: &str = "<retrieved_context>";
+    const CLOSE: &str = "</retrieved_context>";
+    if !text.contains(OPEN) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(OPEN) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + OPEN.len()..];
+        match after.find(CLOSE) {
+            Some(end) => rest = &after[end + CLOSE.len()..],
+            // 未闭合：按「从这里到结尾都是注入块」处理，宁可少显示也不外泄
+            None => rest = "",
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
+/// 会话标题是否只是「继续」类续跑片段（不是任务起点）。
+///
+/// 续跑片段是上一个任务的中途续接（首条用户消息就是「继续」，或宿主注入的
+/// 「用户回复【继续】…」提示），不是独立任务。会话列表只展示任务起点，避免
+/// 用户打开后从半截开始。
+pub fn is_continuation_session_title(title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let core = t
+        .trim_start_matches(|c: char| matches!(c, '【' | '[' | '（' | '('))
+        .trim_end_matches(|c: char| matches!(c, '】' | ']' | '）' | ')' | '。' | '.' | '！' | '!'))
+        .trim();
+    if matches!(core, "继续" | "continue" | "Continue" | "go on") {
+        return true;
+    }
+    // 宿主注入的续跑提示（标题截断后仍保留该片段）
+    t.contains("用户回复【继续】") || t.contains("用户回复[继续]")
+}
+
+/// 用户消息是否只是一句「继续」类续跑提示（含宿主包装）。
+///
+/// 「继续」的语义是**接着上一会话往下做**，不是新任务。宿主/用户在新会话里
+/// 只发一句「继续」时，应当把上一会话接进来，而不是从空白历史重新开始。
+pub fn is_continuation_prompt(text: &str) -> bool {
+    let cleaned = strip_retrieved_context_blocks(text);
+    let t = cleaned.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let core = t
+        .trim_start_matches(|c: char| matches!(c, '【' | '[' | '（' | '('))
+        .trim_end_matches(|c: char| matches!(c, '】' | ']' | '）' | ')' | '。' | '.' | '！' | '!'))
+        .trim();
+    if matches!(core, "继续" | "continue" | "Continue" | "go on") {
+        return true;
+    }
+    t.contains("用户回复【继续】") || t.contains("用户回复[继续]")
+}
+
+/// 消息指纹：判断续跑片段是否已经并入会话（避免重复拼接）。
+fn message_fingerprint(message: &ChatMessage) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    message.role.hash(&mut hasher);
+    message.tool_call_id.hash(&mut hasher);
+    message.content.as_text().hash(&mut hasher);
+    hasher.finish()
+}
+
+/// 会话读/写两侧的正文清洗：剥离注入的检索上下文块；清洗后为空的
+/// 用户消息整条丢弃（它只是上下文载体，不含用户说的话）。
+pub fn sanitize_messages(messages: &mut Vec<ChatMessage>) {
+    messages.retain_mut(|m| {
+        if m.role != "user" {
+            return true;
+        }
+        match &mut m.content {
+            MessageContent::Text(text) => {
+                let cleaned = strip_retrieved_context_blocks(text);
+                if cleaned.is_empty() {
+                    return false;
+                }
+                if cleaned != *text {
+                    *text = cleaned;
+                }
+                true
+            }
+            MessageContent::Blocks(blocks) => {
+                for block in blocks.iter_mut() {
+                    if let ContentBlock::Text { text } = block {
+                        *text = strip_retrieved_context_blocks(text);
+                    }
+                }
+                blocks.iter().any(|b| match b {
+                    ContentBlock::Text { text } => !text.trim().is_empty(),
+                    _ => true,
+                })
+            }
+        }
+    });
+}
 
 // =============================================================================
 // 会话 ID 生成
@@ -490,6 +601,8 @@ impl SessionStore {
         let mut data = session.to_data();
         // 使用传入的 messages 覆盖（可能比 session 内部的更新）
         data.messages = messages.to_vec();
+        // 与 save_data 一致：注入的检索上下文不属于用户指令，落盘前剥离
+        sanitize_messages(&mut data.messages);
 
         let json = serde_json::to_string(&data)
             .map_err(|e| CoreError::Internal(format!("序列化会话 {} 失败: {}", session.id(), e)))?;
@@ -565,7 +678,7 @@ impl SessionStore {
 
         // 当 title 为 None 时自动生成可记忆名称
         // 让用户在 /resume 选择会话时看到 "clever-otter-abc123" 而非空白
-        let data = if data.title.is_none() {
+        let mut data = if data.title.is_none() {
             let memorable = crate::memorable_name::memorable_name_from_session_id(&data.id);
             let mut data = data.clone();
             data.title = Some(memorable);
@@ -573,6 +686,9 @@ impl SessionStore {
         } else {
             data.clone()
         };
+        // 注入的检索上下文不属于用户指令：落盘前统一剥离，避免恢复后被
+        // 当成用户说过的话回显、被后续轮次误读为指令。
+        sanitize_messages(&mut data.messages);
 
         let json = serde_json::to_string(&data)
             .map_err(|e| CoreError::Internal(format!("序列化会话 {} 失败: {}", data.id, e)))?;
@@ -897,8 +1013,9 @@ impl SessionStore {
 
         // 尝试解析主文件
         match serde_json::from_str::<SessionData>(&content) {
-            Ok(data) => {
+            Ok(mut data) => {
                 debug!("会话已加载: {:?}", path);
+                sanitize_messages(&mut data.messages);
                 Ok(data)
             }
             Err(parse_err) => {
@@ -913,8 +1030,9 @@ impl SessionStore {
                     match tokio::fs::read_to_string(&bak_path).await {
                         Ok(bak_content) => {
                             match serde_json::from_str::<SessionData>(&bak_content) {
-                                Ok(bak_data) => {
+                                Ok(mut bak_data) => {
                                     warn!("从 .bak 备份恢复会话成功: {:?}", bak_path);
+                                    sanitize_messages(&mut bak_data.messages);
                                     // best-effort：用备份覆盖损坏的主文件
                                     // R11-DEEP-006: 不再静默丢弃 copy 错误。覆盖失败时
                                     // 主文件仍为损坏状态，下次加载还会触发 .bak 恢复流程，
@@ -949,6 +1067,70 @@ impl SessionStore {
                 )))
             }
         }
+    }
+
+    /// 载入会话，并把紧随其后的「继续」类续跑片段接在后面。
+    ///
+    /// 旧版 TUI/CLI 每次重启都新开一个会话，宿主随后送来的「继续」就落在
+    /// 新会话里 —— 磁盘上于是出现一串只含半截任务的片段。列表里它们已被
+    /// 过滤（见 `is_continuation_session_title`），但只隐藏片段会让恢复出的
+    /// 内容停在半截。这里按创建时间把「任务起点 + 后续片段」串起来，恢复后
+    /// 就是完整任务过程。
+    ///
+    /// 幂等：合并结果落盘后再载入时，片段消息已是 `messages` 的一段连续
+    /// 子序列，会被识别并跳过，不会重复拼接。
+    pub async fn load_with_continuations(&self, id: &str) -> CoreResult<SessionData> {
+        let mut data = self.load(id).await?;
+        let project_root = data.project_root.clone();
+        let mut list = match project_root.as_deref() {
+            Some(root) => self.list_by_project(root).await?,
+            None => self.list().await?,
+        };
+        // 只接同归属的会话：老会话（None）不跨项目拼接别人的片段
+        list.retain(|m| m.message_count > 0 && m.project_root == project_root);
+        list.sort_by_key(|m| m.created_at);
+        let Some(pos) = list.iter().position(|m| m.id == id) else {
+            return Ok(data);
+        };
+
+        let mut seen: Vec<u64> = data.messages.iter().map(message_fingerprint).collect();
+        for meta in list.iter().skip(pos + 1) {
+            // 片段只会紧跟在它的任务起点之后：遇到下一条真实任务就停
+            if !is_continuation_session_title(meta.title.as_deref().unwrap_or("")) {
+                break;
+            }
+            let Ok(frag) = self.load(&meta.id).await else {
+                continue;
+            };
+            // 片段开头的「继续」提示是续接指令本身，不是新增的用户发言。
+            // 若首条用户消息并不是续接提示，说明它只是标题碰巧像「继续」的
+            // 独立会话（老会话无项目归属时尤其容易误判），不拼接。
+            let mut skipped_prompt = false;
+            let tail: Vec<ChatMessage> = frag
+                .messages
+                .into_iter()
+                .skip_while(|m| {
+                    let is_prompt =
+                        m.role == "user" && is_continuation_prompt(&m.content.as_text());
+                    skipped_prompt |= is_prompt;
+                    is_prompt
+                })
+                .collect();
+            if !skipped_prompt || tail.is_empty() {
+                continue;
+            }
+            let keys: Vec<u64> = tail.iter().map(message_fingerprint).collect();
+            let already_merged = keys.len() <= seen.len()
+                && seen
+                    .windows(keys.len())
+                    .any(|window| window == keys.as_slice());
+            if already_merged {
+                continue;
+            }
+            seen.extend(keys);
+            data.messages.extend(tail);
+        }
+        Ok(data)
     }
 
     /// 读取「既有会话」用于覆盖写入前的合并

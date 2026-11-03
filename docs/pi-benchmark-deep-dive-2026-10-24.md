@@ -304,7 +304,7 @@ SinoCode 的摘要在 `ContextManager.compacted_summary`（`context/mod.rs:346`�
 - 文件陈旧检测（`:146`）、最近不匹配提示（`:548`、`:1352`）、相似文件深搜（`:111`）
 - 多匹配消歧：`start_line ±5` 或 `replace_all`（`:486` `select_spans_for_request`）
 - 编码/BOM/CRLF 保留（`:108` 读、`:151` CRLF 多数派、`:745` 写）
-- 内容对齐 diff（`similar::TextDiff`，`:597` `generate_edit_diff`）
+- 内容对齐 diff（`similar::TextDiff`，`:640` `generate_edit_diff_with_stats`；格式契约 `diff_view.rs`，§9.26）
 
 **Pi**（`packages/coding-agent/src/core/tools/edit.ts`、`edit-diff.ts`）：
 
@@ -317,7 +317,7 @@ SinoCode 的摘要在 `ContextManager.compacted_summary`（`context/mod.rs:346`�
 
 1. **批量多编辑**：SinoCode 一次只能改一处，多改要多次往返，且中间态可能被其他工具看到。建议给 `edit_file` 增加可选 `edits[]`，保持现有单编辑参数兼容；所有编辑先校验再一次性原子写。
 2. **NFKC 模糊层**：在现有「整行空白容忍」之前加一层 NFKC + 智能标点归一化，但必须沿用 Pi 的「唯一性 + 不重叠 + 未改动行原字节」约束，否则会把错误区域改坏。
-3. **结构化 patch**：在 `generate_edit_diff` 之外生成 unified patch，写入工具结果 `details`，供 UI 展示、审计与回滚。成本低。
+3. **结构化 patch**：在 `generate_edit_diff_with_stats` 之外生成 unified patch，写入工具结果 `details`，供 UI 展示、审计与回滚。成本低。
 4. **不要借**：Pi 的 `prepareArguments` 兼容 shim（JSON 字符串/单对象/旧字段名）是历史包袱，SinoCode 已有更清晰的参数校验与错误提示。
 
 **实施状态（1–3 项已完成，待 v1.0.505 发布）**：
@@ -1008,7 +1008,7 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 
 §9.2 #3 的另一半（§9.12 已做参数/结果卡片）。此前变更 diff 只进右侧「Diff 预览」面板（且是「最近一次工具的输出」全局口径，多轮编辑后早已对不上号）；Pi 的形态是 diff 按 toolCallId 聚合、对话流内联可见。本批把 diff 挂上卡片：
 
-- **数据**（`ToolCallStatus`，`tui.rs:463,467`）：新增 `file_path: Option<String>`（卡片创建时从 `ToolCallStart.args` 提取，写文件类工具才有，`extract_file_path` `:238`）与 `diff: Vec<DiffLine>`（`ToolCallResult` 时解析，`:1393`）。写文件类工具白名单 `write_file`/`edit_file`——其他工具结果里即使有 `+`/`-` 开头的行也不解析（`read_file` 读到代码注释不会误读成 diff）。结果文本是 `--- 变更 diff ---` 段（`write_edit.rs` 的 `generate_edit_diff` 产物），行格式 `{:>6}- `/`{:>6}+ `（右对齐行号 + 符号）——解析跳过行号再判符号（不能按首字符：trim 后首字符仍是数字），红删绿增、段头青、上下文白。
+- **数据**（`ToolCallStatus`，`tui.rs:621,624`）：新增 `file_path: Option<String>`（卡片创建时从 `ToolCallStart.args` 提取，写文件类工具才有，`extract_file_path` `:289`）与 `diff: Vec<DiffLine>`（`ToolCallResult` 时解析，`:2713`）。写文件类工具白名单 `write_file`/`edit_file`——其他工具结果里即使有 `+`/`-` 开头的行也不解析（`read_file` 读到代码注释不会误读成 diff）。结果文本是 `--- 变更 diff ---` 段（`write_edit.rs` 的 `generate_edit_diff_with_stats` 产物，§9.26 后 `write_file` 同样产出），行格式 `{:>6}- `/`{:>6}+ `（右对齐行号 + 符号）——解析跳过行号再判符号（不能按首字符：trim 后首字符仍是数字），红删绿增、段头青、上下文白。
 - **渲染**（`render_card.rs`）：展开体在参数/结果后加 `diff:` 段（目标文件入头行），着色渲染、上限 `DIFF_CLIP:24` 行 + 截断提示（防大 diff 撑爆每帧重建的渲染缓冲）；折叠态不渲染。与 §9.16 的零拷贝行管线无缝——diff 行走同一 `CachedRow` 缓冲。
 - **缓存签名**：`card_signature` 增 diff 总长一维（`ChatCacheKey.cards` 六元组→七元组）——diff 内容变化才触发对话区重建，命中路径零成本。
 - **右侧面板**：保持现状（仍显示最近一次工具的原始输出，旧消费方零改动）；「聚焦卡片 → 右侧面板切到该次调用的 diff」联动登记为后续。
@@ -1088,6 +1088,20 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 - **滚轮速度加速**：新模块 `tui/wheel.rs` 移植 Pi `wheel-scroll.ts` 判定（孤立一格 1 行、快滚最多 6 行/格、burst<5ms 同格不加速、gesture>200ms 重置、小数进位；macOS 本地不二次加速），`handle_mouse_event` 接入。
 
 **验证**：`cargo test -p sinocode-cli` **210 通过 / 0 失败**（本轮 +9）；clippy 无新增告警；fmt 通过。**边界**：历史仅存内存；多行草稿首/末行 ↑↓ 也翻历史（shell 同款、草稿可还原）；滚轮只有 auto 模式（行数配置待议）。其余 P2 项（模糊补全、外部编辑器、应用级选区、滚动条拖拽）在 [tui-pi-improvement-plan.md](tui-pi-improvement-plan.md) 登记待做。
+
+### 9.26 实施状态：变更 diff 默认可见——Claude Code 式内联 diff（TUI + REPL）（已完成，待发布）
+
+用户报告「TUI 和 REPL 模式下的文件代码修改要像 Claude Code 的 TUI 那样，把代码改动直接显示出来」。§9.20/§9.21 只让 diff **展开卡后**可见（REPL 更是完全没有改动后的 diff），与截图里的默认可见形态还差一档。本批把 diff 抬到默认可见，并把「生成/解析」的格式约定收成单一来源。
+
+- **共享格式契约**（新模块 `sinocode-tools/src/diff_view.rs`，236 行）：`CHANGE_DIFF_MARKER`/`CHANGE_STATS_PREFIX`、`ChangeKind`、`ChangeLine`、`format_change_stats`/`parse_change_stats`、`parse_target_path`、`strip_change_diff_section`、`parse_change_diff_section`。此前 TUI 在 `ToolCallResult` 事件分支里内联解析 diff 段、REPL 干脆没有，两边各猜一次格式；现在生成侧（`write_edit.rs`）与两个消费端共用同一份常量与解析器（`tui.rs:305` 的 `extract_change_diff` 只做 `ChangeKind` → `DiffLineType` 的映射）。格式仍是**文本约定**而非结构化字段——`AppEvent::ToolCallResult` 没有 metadata 通道，而结果文本本来就要进模型历史，一份文本两用。注：右侧面板的 `try_parse_diff`（`tui.rs:2943`）解析的是**标准 unified diff**（`+++`/`@@`），与变更 diff 段是两套输入，不共用。
+- **生成侧**（`executor/write_edit.rs`）：①`generate_edit_diff_with_stats`（`:640`）单遍 `TextDiff` 同时产出展示文本与真实增删数——此前「生成 diff」与「统计」各跑一次全文 diff，大文件双倍开销；计数跑完整个 diff（不因 `max_changes` 截断提前 break），展示行仍受预算限制。②`write_file` 也产 diff（`:65-86`）：写入前读旧内容（`DIFF_PREVIOUS_CONTENT_LIMIT` 4 MiB 上限，读失败按空内容处理 → 纯新增），覆盖类变更不再是「已写入 N 字节」的黑箱。③结果文本在 diff 段前加 `变更统计: 新增 N 行, 删除 M 行`——**截断后行数不等于真实改动量**，界面只能读这一行。
+- **顺带修掉一个真 bug**（`similar` 的 `line.as_str()` 自带行尾）：旧模板再补一个 `\n`，每行 diff 后面多一个空行——结果文本体积翻倍（白烧模型 token），界面上是一行改动隔一行空白。新测试 `test_generate_edit_diff_with_stats_counts_beyond_truncation` 先以 `left: 8, right: 4` 暴露它，修法是 `trim_end_matches(['\r','\n'])`。
+- **TUI**（`tui.rs` + `tui/render_card.rs`）：`ToolCallStatus.diff_stats: Option<(usize, usize)>`（`:629`）；`extract_change_diff`（`:305`）/`extract_change_stats`（`:329`，统计行缺失时按已解析 diff 行数回退，兼容旧会话历史）；会话恢复路径从 `result_full` 同样解析。渲染 `push_change_diff`（`render_card.rs:204`）在**折叠态也画**（`DIFF_CLIP:24` 行预算），展开态放开到全量（`max_lines` 参数区分，只有真截断时才出提示）；展开体同时用 `strip_change_diff_section` 剥掉原文 diff 段并滤掉重复的统计行——**同一份信息不会画两遍**。头行 `⏺ Update(path)`/`Write(path)`、统计行 `⎿ 新增 N 行, 删除 M 行`（绿/红加粗），行体 `{:>5}` 右对齐行号 + 符号 + 内容，绿/红底色条等宽（`DIFF_BAR_MAX_WIDTH:100` 封顶，CJK 折行后仍对齐——复用 §9.16 的零拷贝行管线，`wrap.rs` 会跨折行保持样式）。
+- **缓存签名**（`card_signature`，`tui.rs:353`，九元组）：新增 diff 行号总和与增删统计两维。统计对用**滚动混合**而不是 `a * K + r` 累加——后者会让「新增 1, 删除 0」与「新增 0, 删除 K」撞成同一签名，diff 变了却不重建。
+- **REPL**（`diff_preview.rs` + `repl/run.rs:947`）：`render_applied_change_diff(tool_name, result)` 在工具执行成功分支直接画出改动（同一套头行/统计行/色条，`BAR_MAX_WIDTH:100`），画了 diff 就不再重复打首行；此前 REPL 只在审批前显示 diff，执行后看不到结果。测试用 `strip_ansi_for_width`（CSI 专用剥离器）先剥色再断言文案——统计数字各自着色，连续子串断言会失效。
+- **配色约束**：全仓无 `Color::Indexed`（已核），色条只用 16 色标准调色板（`fg(Black).bg(Green)` / `fg(White).bg(Red)`）。
+- **验证**：新增 12 测——`diff_view` 4（统计往返、带行号解析且保留缩进、遇到下一分节即止并标记尾注、无段返回空）、`write_edit` 2（统计不受截断影响、无变化/单行变更口径）、`tui::tests` 2（结果挂 diff 与统计、旧结果按行数回退）、`tui::render_card` 2（折叠默认可见 + 色条等宽、长 diff 折叠截断 vs 展开全量）、`diff_preview` 6（edit/write 两形态、非写文件类跳过、无段返回 None、色条等宽、ANSI 剥离器）。`tui::` **110 项**、`tui::render_card` **10 项**、`diff_preview` **15 项**、`tui_edit::` 13 项全绿；全量门 `cargo test --workspace --lib --bins` **4,084 通过 / 0 失败**；`cargo clippy --workspace --all-targets` 本批文件零告警（余下均为在途历史告警：`session_store/mod.rs` 4、`task/consume.rs` 7、`task/view.rs` 6 等）；`cargo fmt --all -- --check` 零 diff。
+- **已知边界**：①diff 段是整行单色（无词级高亮，§9.20 边界②同源）；②只覆盖 `write_file`/`edit_file`，其它工具（含 `run_command` 里脚本自己改的文件）不产生 diff 段；③超过 `DIFF_PREVIOUS_CONTENT_LIMIT`（4 MiB）的旧文件按空内容算，覆盖时会显示为纯新增；④REPL 的色条宽度按 `BAR_MAX_WIDTH` 封顶，超宽终端不铺满；⑤没有真机渲染回归（同 §9.6–§9.25）。
 
 ---
 
@@ -1218,6 +1232,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 - TUI 工具卡片化（**已完成，待 v1.0.505 发布**，见 §9.12 实施状态：按卡聚合 + 折叠/聚焦/展开，渲染层首批单测落在 `tui/render_card.rs`）
 - TUI diff 卡片化（**已完成，待发布**，见 §9.20 实施状态：写文件类工具结果内联着色 diff、写文件类白名单防误读、diff 入缓存签名）
 - TUI diff 面板联动（**已完成，待发布**，见 §9.21 实施状态：面板内容跟随聚焦卡片，无聚焦回落全局面板、聚焦无 diff 段明确告知不撒谎）
+- 变更 diff 默认可见（Claude Code 式内联 diff，TUI + REPL）（**已完成，待发布**，见 §9.26 实施状态：`diff_view.rs` 统一格式契约、`write_file` 也产 diff、真实增删统计不受截断影响、折叠态默认画 diff、REPL 执行后直接画改动；词级高亮与真机回归未做）
 - TUI 渲染层拆出 `tui/render.rs`（**已完成，待 v1.0.505 发布**，见 §9.9 实施状态；§9.2 #6 的宽度/折行快照测试已由 §9.13 落地第一块；§9.2 #5 的第一块——ChatDocument 内容模型 + 签名增量缓存 + 聚焦滚动联动——已由 §9.14 落地，自管行类型（零拷贝渲染）与折行归属（物理行口径）分别由 §9.16/§9.15 落地；EditorHost/StatusBar 组件层未做）
 - 性能档位自动降档链路（**已按「删除不可达采样链」收口**，见 §10.7 尾注收口：`update_profile`/`sample_system`/`PerfPolicy`/采样 FFI 全部移除，档位机制 `set_tier`/`current_tier` 保留；将来需要时再接定时器）
 - TUI 流式期间输入可用 + follow-up 队列（**已完成，待 v1.0.505 发布**，见 §9.5 实施状态；steer 注入运行中循环、默认 REPL 非阻塞输入尚未做）
@@ -1336,7 +1351,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 |---|---|
 | Sino edit 匹配阶梯 | **已扩为四级** `write_edit.rs:462` `find_edit_matches`（精确/LF-CRLF/NFKC/整行空白） |
 | Sino stale/nearest/similar | `write_edit.rs:146,548,111` |
-| Sino diff | `write_edit.rs:597` |
+| Sino diff | `write_edit.rs:640` `generate_edit_diff_with_stats`（展示文本 + 真实增删数同遍产出）；格式契约 `diff_view.rs:20-122`（生成侧与 TUI/REPL 解析共用的单一来源，§9.26） |
 | Pi 批量编辑 | `packages/coding-agent/src/core/tools/edit.ts` 多编辑分支 |
 | Sino 批量 `edits[]` | **已补**（v1.0.505）`write_edit.rs:352` 解析、`:213` 重叠校验、单次原子写；`registry/mod.rs` schema + 7 条指南 |
 | Sino NFKC 模糊层 | **已补**（v1.0.505）`write_edit.rs:1221` 归一化、`:1188` 回映射命中区间 |
@@ -1408,7 +1423,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 | TUI 输入框不能换行（多行只能靠围栏） | **已修复**（§9.18）：`InsertNewline` 键位（`tui/keymap.rs:46`）+ 行感知 kill（`tui.rs:1095,1113`）+ 折行视口渲染与高度自适应（`tui/render.rs:301-431`）；光标 y 基准没扣上边框的旧账顺带修掉（§9.13 只钉 x，y 从未断言） |
 | TUI 编辑态 ↑↓ 只滚动不移行（多行缓冲无法纵向移动光标） | **已修复**（§9.22）：`tui_edit::move_line`（`tui_edit.rs:129`，按逻辑行移动、显示宽度对齐列）+ `App::move_line_or_scroll`（`tui.rs:1048`，首/末行回退滚动并保留「生成中不滚」守卫）+ `move_line_up`/`move_line_down` 键位（`tui/keymap.rs:47,48`，`scroll_up`/`scroll_down` 改判普通态） |
 | TUI 大段粘贴占满输入框（Pi 的 `[Pasted N lines]` 折叠） | **已收口**（§9.23）：缓冲内私用区标记 + 只追加 `PasteStore`（`tui_edit.rs:221`）+ 显示投影（`project` `:273`）+ 发送时 `expand`（`tui.rs:593`）；光标/退格/词移动/移行按整段处理，渲染单独着色不泄漏标记 |
-| TUI 变更 diff 只进侧面板、对话流不可见 | **已修复**（§9.20）：`ToolCallStatus.diff` 挂卡片（`tui.rs:1393`）+ `render_card.rs` 展开体内联着色 diff（上限 24 行截断）；写文件类白名单防 `read_file` 结果误读 |
+| TUI 变更 diff 只进侧面板、对话流不可见 | **已修复**（§9.20）：`ToolCallStatus.diff` 挂卡片（`tui.rs:305`）+ `render_card.rs` 展开体内联着色 diff；写文件类白名单防 `read_file` 结果误读；**默认可见**由 §9.26 收口（折叠态也画 + 真实增删统计 + REPL 同步） |
 | TUI 键位硬编码 | **已配置化**（§9.17）：`tui/keymap.rs` 声明式键位表（现 24 动作）+ 用户级/项目级 JSON 覆盖 + 模式×焦点态冲突检测 + `sinocode hotkeys`；默认表与改造前硬编码一一对应，既有键位测试零改动；提示条已联动（重绑后重排、默认文案逐字节不变，§9.17 尾注） |
 | `tui.rs` 越过 3,000 行体积预警 | **已拆两轮**（§9.9）：渲染层移到 `crates/sinocode-cli/src/tui/render.rs`（683 行），`tui.rs` 3,069 → 2,400；第二轮回升 3,128 后单元测试平移到 `crates/sinocode-cli/src/tui/tests.rs`（§9.19），`tui.rs` → 2,037（§9.22 后 2,133，仍在预警线内），棘轮 10 预警 |
 | 子代理进度测试偶发失败 | **已修**（§10.7）：`subagent/tests/part2.rs:507-523` 的 `TierGuard` + 不依赖分批的断言（:1102-1139）；根因是进程全局档位（当时是 `perf::GLOBAL_POLICY`，采样链删除后为 `perf::GLOBAL_TIER`，`perf.rs:71`）被兄弟测试改写 |

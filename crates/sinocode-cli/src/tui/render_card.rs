@@ -13,6 +13,10 @@
 // 发起它的 assistant 消息之下、按 `call_id` 与 `tool_calls` 表对齐。
 
 use ratatui::style::{Color, Modifier, Style};
+use sinocode_tools::diff_view::{
+    parse_target_path, strip_change_diff_section, CHANGE_STATS_PREFIX,
+};
+use unicode_width::UnicodeWidthStr;
 
 use super::rows::CachedRow;
 use super::textutil;
@@ -29,6 +33,13 @@ const DIFF_CLIP: usize = 24;
 /// 参数摘要在卡片头行的字符上限
 const ARGS_CLIP: usize = 60;
 
+/// diff 行号的显示宽度（右对齐；万行级文件也够）
+const DIFF_NO_WIDTH: usize = 5;
+
+/// 变更色条的最大宽度（字符）——取「本段 diff 最宽一行」再封顶，
+/// 让整块 diff 的色条收成矩形（对齐截图里的条形效果）
+const DIFF_BAR_MAX_WIDTH: usize = 100;
+
 fn clip(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         text.to_string()
@@ -40,11 +51,24 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
+/// 变更行的色条样式（§9.22：Claude Code 同款整行底色条）
+///
+/// 前景按底色挑：绿底配黑字、红底配白字——标准终端调色板里这两种组合
+/// 对比度最高（`Color::Red` 的亮度低，黑字会糊）。不用 `Color::Indexed`
+/// （仓库约定：只用标准 16 色，避免终端自定义调色板把语义色映射错）。
+fn change_bar_style(added: bool) -> Style {
+    if added {
+        Style::default().fg(Color::Black).bg(Color::Green)
+    } else {
+        Style::default().fg(Color::White).bg(Color::Red)
+    }
+}
+
 /// 渲染一张工具卡片
 ///
 /// - 进行中：单行 `● name(args…) 执行中`
-/// - 折叠：单行 `▸ [工具] name (123ms) · 参数首行`
-/// - 展开：头行 + 参数行 + 结果全文（超长截尾）
+/// - 折叠：单行 `▸ [工具] name (123ms) · 参数首行`；写文件类工具另附变更 diff
+/// - 展开：头行 + 变更 diff + 参数行 + 结果全文（超长截尾）
 ///
 /// 聚焦态行首加 `❯` 并加亮，用户翻历史时看得见选中落在哪张卡上。
 pub(super) fn card_rows(
@@ -116,27 +140,43 @@ pub(super) fn card_rows(
         ),
     ]));
 
+    // §9.22：变更 diff 默认可见——不再等展开（截图里的 Claude Code 就是
+    // 编辑完直接在对话流里显示改了什么）。没有 diff 段的卡片不受影响。
+    // 折叠态受 DIFF_CLIP 预算限制，展开态放开到全部行。
+    push_change_diff(
+        &mut rows,
+        card,
+        if expanded { usize::MAX } else { DIFF_CLIP },
+    );
+
     if !expanded {
         return rows;
     }
 
-    // 展开体：参数行 + 结果全文 + diff 段（§9.20；缩进与头行的聚焦标等宽对齐）
+    // 展开体：参数行 + 结果全文（diff 段已在上方着色渲染，正文里剥掉，
+    // 否则同一份改动会在卡片里出现两遍）
     rows.push(CachedRow::styled(
         Style::default().fg(Color::DarkGray),
         format!("    参数: {}", textutil::strip_ansi(&card.args_summary)),
     ));
-    let text = if card.result_full.is_empty() {
+    // 统计行与 diff 段都已在卡片上方渲染过，正文里去掉避免重复
+    let result_text = strip_change_diff_section(&card.result_full)
+        .lines()
+        .filter(|l| !l.trim_start().starts_with(CHANGE_STATS_PREFIX))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = if result_text.is_empty() {
         "(空结果)".to_string()
-    } else if card.result_full.chars().count() > RESULT_CLIP {
+    } else if result_text.chars().count() > RESULT_CLIP {
         format!(
             "{}\n…（结果过长，已截断显示前 {RESULT_CLIP} 字符）",
-            textutil::strip_ansi(&card.result_full)
+            textutil::strip_ansi(&result_text)
                 .chars()
                 .take(RESULT_CLIP)
                 .collect::<String>()
         )
     } else {
-        textutil::strip_ansi(&card.result_full)
+        textutil::strip_ansi(&result_text)
     };
     let body_style = if card.success {
         Style::default().fg(Color::White)
@@ -146,42 +186,173 @@ pub(super) fn card_rows(
     for text_line in text.lines() {
         rows.push(CachedRow::styled(body_style, format!("    {}", text_line)));
     }
-
-    // diff 段：变更前后对照（红删绿增、段头青色、上下文白），
-    // 上限 24 行 + 截断提示，防止大 diff 撑爆对话区
-    if !card.diff.is_empty() {
-        let target = card
-            .file_path
-            .as_deref()
-            .map(|p| format!(" {}", p))
-            .unwrap_or_default();
-        rows.push(CachedRow::styled(
-            Style::default().fg(Color::DarkGray),
-            format!("    diff:{target}"),
-        ));
-        for dl in card.diff.iter().take(DIFF_CLIP) {
-            let style = match dl.line_type {
-                super::DiffLineType::Added => Style::default().fg(Color::Green),
-                super::DiffLineType::Removed => Style::default().fg(Color::Red),
-                super::DiffLineType::Header => Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-                super::DiffLineType::Context => Style::default().fg(Color::White),
-            };
-            rows.push(CachedRow::styled(style, format!("      {}", dl.content)));
-        }
-        if card.diff.len() > DIFF_CLIP {
-            rows.push(CachedRow::styled(
-                Style::default().fg(Color::DarkGray),
-                format!(
-                    "      …（diff 共 {} 行，已截断显示前 {DIFF_CLIP} 行）",
-                    card.diff.len()
-                ),
-            ));
-        }
-    }
     rows.push(CachedRow::empty()); // 空行分隔，与消息间距一致
     rows
+}
+
+/// 内联变更 diff（§9.22）
+///
+/// 三部分，对齐 Claude Code 的 `⏺ Update(path)` 卡片：
+/// 1. `⏺ Update(<path>)`——目标文件头
+/// 2. `⎿ 新增 N 行, 删除 M 行`——增删统计（取结果文本里的独立统计行，
+///    不受 diff 段 30 行截断预算影响）
+/// 3. 带行号的 diff 行：删除红底、新增绿底，整行色条收成矩形
+///
+/// 没有变更（无 diff 段且无统计）时一行都不加，非写文件类工具零开销。
+///
+/// `max_lines`：折叠态用 `DIFF_CLIP` 控预算，展开态传 `usize::MAX` 显示全量。
+fn push_change_diff(rows: &mut Vec<CachedRow>, card: &super::ToolCallStatus, max_lines: usize) {
+    if card.diff.is_empty() && card.diff_stats.is_none() {
+        return;
+    }
+
+    // 目标文件：优先参数里的 file_path（准确），回退到结果文本里的
+    // `文件: …` / `成功写入文件: …`（会话恢复、参数被截断时仍能显示）
+    let target = card
+        .file_path
+        .as_deref()
+        .map(str::to_string)
+        .or_else(|| parse_target_path(&card.result_full))
+        .unwrap_or_default();
+    let verb = if card.name == "write_file" {
+        "Write"
+    } else {
+        "Update"
+    };
+    rows.push(CachedRow::of(vec![
+        (Style::default().fg(Color::DarkGray), " ⏺ ".to_string()),
+        (
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+            format!("{verb}({target})"),
+        ),
+    ]));
+
+    // 增删统计：统计行缺失（本版本之前的旧结果）时按已解析的 diff 行数回退
+    let (added, removed) = card.diff_stats.unwrap_or_else(|| {
+        let added = card
+            .diff
+            .iter()
+            .filter(|d| d.line_type == super::DiffLineType::Added)
+            .count();
+        let removed = card
+            .diff
+            .iter()
+            .filter(|d| d.line_type == super::DiffLineType::Removed)
+            .count();
+        (added, removed)
+    });
+    // 一句话说清改动量（对齐截图里的 `⎿ Added 7 lines, removed 1 line`），
+    // 数字着色区分方向，不再额外重复 `+N / -M`
+    rows.push(CachedRow::of(vec![
+        (Style::default().fg(Color::DarkGray), " ⎿ ".to_string()),
+        (
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+            format!("新增 {added} 行"),
+        ),
+        (Style::default().fg(Color::DarkGray), ", ".to_string()),
+        (
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            format!("删除 {removed} 行"),
+        ),
+    ]));
+
+    // 色条宽度：本段可见行里最宽的一行（含行号与符号列），封顶
+    let shown = card.diff.len().min(max_lines);
+    let bar_width = card
+        .diff
+        .iter()
+        .take(shown)
+        .map(|dl| {
+            DIFF_NO_WIDTH
+                + 1
+                + 2
+                + UnicodeWidthStr::width(textutil::strip_ansi(&dl.content).as_str())
+        })
+        .max()
+        .unwrap_or(0)
+        .min(DIFF_BAR_MAX_WIDTH);
+
+    for dl in card.diff.iter().take(shown) {
+        let content = textutil::strip_ansi(&dl.content);
+        let kind = dl.line_type;
+        match kind {
+            super::DiffLineType::Added | super::DiffLineType::Removed => {
+                let added = kind == super::DiffLineType::Added;
+                let bar = change_bar_style(added);
+                let no = dl
+                    .line_no
+                    .map(|n| format!("{n:>DIFF_NO_WIDTH$} "))
+                    .unwrap_or_else(|| " ".repeat(DIFF_NO_WIDTH + 1));
+                let marker = if added { " + " } else { " - " };
+                // 补空格让色条铺满统一宽度：多 span 行里补齐必须落在同一个
+                // 带底色的 span 上，否则条形会在内容末尾断掉
+                let pad = bar_width.saturating_sub(
+                    DIFF_NO_WIDTH + 1 + 2 + UnicodeWidthStr::width(content.as_str()),
+                );
+                rows.push(CachedRow::of(vec![
+                    (bar.add_modifier(Modifier::DIM), no),
+                    (bar.add_modifier(Modifier::BOLD), marker.to_string()),
+                    (bar, format!("{}{}", content, " ".repeat(pad))),
+                ]));
+            }
+            super::DiffLineType::Header => {
+                let no = dl
+                    .line_no
+                    .map(|n| format!("{n:>DIFF_NO_WIDTH$} "))
+                    .unwrap_or_else(|| " ".repeat(DIFF_NO_WIDTH + 1));
+                rows.push(CachedRow::of(vec![
+                    (Style::default().fg(Color::DarkGray), no),
+                    (
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                        content,
+                    ),
+                ]));
+            }
+            super::DiffLineType::Context | super::DiffLineType::Notice => {
+                let muted = kind == super::DiffLineType::Notice;
+                let no = dl
+                    .line_no
+                    .map(|n| format!("{n:>DIFF_NO_WIDTH$} "))
+                    .unwrap_or_else(|| " ".repeat(DIFF_NO_WIDTH + 1));
+                let style = if muted {
+                    Style::default()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::ITALIC)
+                } else {
+                    Style::default().fg(Color::Gray)
+                };
+                rows.push(CachedRow::of(vec![
+                    (Style::default().fg(Color::DarkGray), no),
+                    (style, format!("   {content}")),
+                ]));
+            }
+        }
+    }
+
+    // 折叠态才提示「展开看完整」；展开态已经全量渲染，不该再出现这行
+    if card.diff.len() > shown {
+        rows.push(CachedRow::of(vec![
+            (
+                Style::default().fg(Color::DarkGray),
+                " ".repeat(DIFF_NO_WIDTH + 1),
+            ),
+            (
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::ITALIC),
+                format!(
+                    "   …（diff 共 {} 行，已截断显示前 {shown} 行，展开卡片看完整结果）",
+                    card.diff.len()
+                ),
+            ),
+        ]));
+    }
 }
 
 #[cfg(test)]
@@ -201,7 +372,20 @@ mod tests {
             duration_ms: 0,
             file_path: None,
             diff: Vec::new(),
+            diff_stats: None,
             output_tail: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn diff_line(
+        line_no: Option<usize>,
+        line_type: super::super::DiffLineType,
+        content: &str,
+    ) -> super::super::DiffLine {
+        super::super::DiffLine {
+            content: content.to_string(),
+            line_type,
+            line_no,
         }
     }
 
@@ -270,35 +454,19 @@ mod tests {
         c.result_full = "文件: /tmp/a.rs".to_string();
         c.file_path = Some("/tmp/a.rs".to_string());
         c.diff = vec![
-            super::super::DiffLine {
-                content: "let x = 1;".to_string(),
-                line_type: super::super::DiffLineType::Removed,
-            },
-            super::super::DiffLine {
-                content: "let y = 1;".to_string(),
-                line_type: super::super::DiffLineType::Added,
-            },
+            diff_line(Some(1), super::super::DiffLineType::Removed, "let x = 1;"),
+            diff_line(Some(1), super::super::DiffLineType::Added, "let y = 1;"),
         ];
+        c.diff_stats = Some((1, 1));
 
         let rows = card_rows(&c, true, false);
-        let joined: String = rows.iter().map(text_of).collect::<Vec<_>>().join(
-            "
-",
-        );
+        let joined: String = rows.iter().map(text_of).collect::<Vec<_>>().join("\n");
         assert!(
-            joined.contains("diff: /tmp/a.rs"),
-            "diff 头行带目标文件: {joined}"
+            joined.contains("Update(/tmp/a.rs)"),
+            "变更头行带目标文件: {joined}"
         );
         assert!(joined.contains("let x = 1;"), "删除行入 diff 段: {joined}");
         assert!(joined.contains("let y = 1;"), "新增行入 diff 段: {joined}");
-
-        // 折叠态不渲染 diff 段
-        let collapsed = card_rows(&c, false, false);
-        let joined_c: String = collapsed.iter().map(text_of).collect::<Vec<_>>().join(
-            "
-",
-        );
-        assert!(!joined_c.contains("diff:"), "折叠态无 diff: {joined_c}");
     }
 
     /// §9.20：diff 段超 DIFF_CLIP 行截断 + 提示
@@ -309,17 +477,18 @@ mod tests {
         c.success = true;
         c.result_full = "ok".to_string();
         c.diff = (0..DIFF_CLIP + 10)
-            .map(|i| super::super::DiffLine {
-                content: format!("line {i}"),
-                line_type: super::super::DiffLineType::Added,
+            .map(|i| {
+                diff_line(
+                    Some(i + 1),
+                    super::super::DiffLineType::Added,
+                    &format!("line {i}"),
+                )
             })
             .collect();
 
-        let rows = card_rows(&c, true, false);
-        let joined: String = rows.iter().map(text_of).collect::<Vec<_>>().join(
-            "
-",
-        );
+        // 折叠态：只渲染前 DIFF_CLIP 行 + 截断提示
+        let rows = card_rows(&c, false, false);
+        let joined: String = rows.iter().map(text_of).collect::<Vec<_>>().join("\n");
         assert!(
             joined.contains(&format!("diff 共 {} 行", DIFF_CLIP + 10)),
             "超长 diff 应有截断提示: {joined}"
@@ -327,9 +496,146 @@ mod tests {
         let diff_line_count = rows
             .iter()
             .map(text_of)
-            .filter(|l| l.trim_start().starts_with("line "))
+            .filter(|l| l.contains("line "))
             .count();
-        assert_eq!(diff_line_count, DIFF_CLIP, "只渲染前 {DIFF_CLIP} 行 diff");
+        assert_eq!(
+            diff_line_count, DIFF_CLIP,
+            "折叠态只渲染前 {DIFF_CLIP} 行 diff"
+        );
+
+        // 展开态：全量渲染，不再有「展开卡片看完整结果」的空话
+        let expanded_rows = card_rows(&c, true, false);
+        let expanded_line_count = expanded_rows
+            .iter()
+            .map(text_of)
+            .filter(|l| l.contains("line "))
+            .count();
+        assert_eq!(expanded_line_count, DIFF_CLIP + 10, "展开态应显示完整 diff");
+        let expanded_joined: String = expanded_rows
+            .iter()
+            .map(text_of)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !expanded_joined.contains("展开卡片看完整结果"),
+            "展开态不应再提示展开: {expanded_joined}"
+        );
+    }
+
+    /// §9.22：变更 diff 在**折叠态**默认可见（Claude Code 同款），
+    /// 带目标文件头、增删统计、右对齐行号与整行色条
+    #[test]
+    fn collapsed_card_shows_the_change_diff_by_default() {
+        let mut c = card("edit_file", r#"{"file_path": "src/a.rs"}"#);
+        c.completed = true;
+        c.success = true;
+        c.file_path = Some("src/a.rs".to_string());
+        c.result_full = "文件: src/a.rs\n替换: 1 处\n变更统计: 新增 7 行, 删除 1 行\n\n--- 变更 diff ---\n     4- old();\n     4+ new1();\n     5+ new2();".to_string();
+        c.diff = vec![
+            diff_line(Some(4), super::super::DiffLineType::Removed, "old();"),
+            diff_line(Some(4), super::super::DiffLineType::Added, "new1();"),
+            diff_line(Some(5), super::super::DiffLineType::Added, "new2();"),
+        ];
+        c.diff_stats = Some((7, 1));
+
+        let rows = card_rows(&c, false, false);
+        let joined: String = rows.iter().map(text_of).collect::<Vec<_>>().join("\n");
+
+        assert!(
+            joined.contains("Update(src/a.rs)"),
+            "折叠态应有目标文件头: {joined}"
+        );
+        assert!(
+            joined.contains("新增 7 行, 删除 1 行"),
+            "统计取结果里的独立统计行（7/1，而不是数可见的 3 行）: {joined}"
+        );
+        assert!(joined.contains("new1();"), "新增行应可见: {joined}");
+        assert!(joined.contains("old();"), "删除行应可见: {joined}");
+        assert!(
+            joined.contains("   4 ") || joined.contains("  4 -"),
+            "行号应右对齐显示: {joined}"
+        );
+
+        // 新增行整行绿底、删除行整行红底（色条是 Claude Code 的标志性样式）
+        let added_row = rows
+            .iter()
+            .find(|r| text_of(r).contains("new1();"))
+            .expect("新增行");
+        let removed_row = rows
+            .iter()
+            .find(|r| text_of(r).contains("old();"))
+            .expect("删除行");
+        assert_eq!(added_row.spans[1].style.bg, Some(Color::Green));
+        assert_eq!(removed_row.spans[1].style.bg, Some(Color::Red));
+
+        // 色条收成矩形：同段里每行的总宽度一致
+        let bar_width = |r: &CachedRow| -> usize { UnicodeWidthStr::width(text_of(r).as_str()) };
+        assert_eq!(
+            bar_width(added_row),
+            bar_width(removed_row),
+            "色条宽度应一致（矩形化）"
+        );
+    }
+
+    /// §9.22：没有 diff 也没有统计的卡片（非写文件类工具）不产生任何附加行
+    #[test]
+    fn card_without_changes_adds_no_diff_rows() {
+        let mut c = card("read_file", r#"{"path":"a.txt"}"#);
+        c.completed = true;
+        c.success = true;
+        let rows = card_rows(&c, false, false);
+        assert_eq!(rows.len(), 1, "无变更时仍是一行摘要");
+        assert!(!text_of(&rows[0]).contains("⎿"));
+    }
+
+    /// §9.22：参数里的 file_path 缺失（会话恢复 / 参数被截断）时，
+    /// 从结果文本的 `文件: …` 取目标路径
+    #[test]
+    fn target_path_falls_back_to_result_text() {
+        let mut c = card("edit_file", "{}");
+        c.completed = true;
+        c.success = true;
+        c.result_full =
+            "文件: /tmp/restored.rs\n替换: 1 处\n\n--- 变更 diff ---\n     1+ a".to_string();
+        c.diff = vec![diff_line(Some(1), super::super::DiffLineType::Added, "a")];
+        c.diff_stats = Some((1, 0));
+
+        let joined: String = card_rows(&c, false, false)
+            .iter()
+            .map(text_of)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("Update(/tmp/restored.rs)"),
+            "应从结果文本取目标文件: {joined}"
+        );
+    }
+
+    /// §9.22：展开态正文不再重复渲染纯文本 diff（卡片已着色渲染同一段）
+    #[test]
+    fn expanded_body_strips_the_raw_diff_section() {
+        let mut c = card("edit_file", "{}");
+        c.completed = true;
+        c.success = true;
+        c.result_full = "文件: /tmp/a.rs\n替换: 1 处\n变更统计: 新增 1 行, 删除 1 行\n\n--- 变更 diff ---\n     1- old\n     1+ new\n\n--- 编辑后上下文 (第 1 行) ---\n     1\tnew".to_string();
+        c.diff = vec![
+            diff_line(Some(1), super::super::DiffLineType::Removed, "old"),
+            diff_line(Some(1), super::super::DiffLineType::Added, "new"),
+        ];
+        c.diff_stats = Some((1, 1));
+
+        let rows = card_rows(&c, true, false);
+        let texts: Vec<String> = rows.iter().map(text_of).collect();
+        let raw_diff_rows = texts
+            .iter()
+            .filter(|t| t.contains("1- old") || t.contains("1+ new"))
+            .count();
+        assert_eq!(raw_diff_rows, 0, "正文里不应再有原始 diff 文本: {texts:#?}");
+        // 编辑后上下文属于结果正文，要保留
+        assert!(
+            texts.iter().any(|t| t.contains("new") && t.contains('1')),
+            "编辑后上下文应保留: {texts:#?}"
+        );
     }
 
     #[test]

@@ -828,7 +828,12 @@ async fn main_inner() -> anyhow::Result<()> {
             match SessionStore::default_path() {
                 Ok(store) => {
                     let mut list = store.list().await.unwrap_or_default();
-                    list.retain(|m| m.message_count > 0);
+                    list.retain(|m| {
+                        m.message_count > 0
+                            && !sinocode_core::session_store::is_continuation_session_title(
+                                m.title.as_deref().unwrap_or(""),
+                            )
+                    });
                     list.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
                     match pointer {
                         Some(id) if list.iter().any(|m| m.id == id) => {
@@ -859,7 +864,7 @@ async fn main_inner() -> anyhow::Result<()> {
         if !session_id.is_empty() {
             match SessionStore::default_path() {
                 Ok(store) => {
-                    match store.load(&session_id).await {
+                    match store.load_with_continuations(&session_id).await {
                         Ok(data) => {
                             // 恢复对话消息历史
                             session.messages = data.messages;

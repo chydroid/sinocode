@@ -456,6 +456,8 @@ fn edit_file_result_carries_change_diff_into_the_card() {
         "文件: /tmp/a.rs
 替换: 1 处
 
+变更统计: 新增 1 行, 删除 1 行
+
 --- 变更 diff ---
      1- let x = 1;
      1+ let y = 1;
@@ -467,10 +469,41 @@ fn edit_file_result_carries_change_diff_into_the_card() {
     assert_eq!(card.diff.len(), 3, "diff 段三行: {:#?}", card.diff);
     assert_eq!(card.diff[0].line_type, DiffLineType::Removed);
     assert_eq!(card.diff[0].content, "let x = 1;");
+    assert_eq!(card.diff[0].line_no, Some(1), "删除行带旧文件行号");
     assert_eq!(card.diff[1].line_type, DiffLineType::Added);
     assert_eq!(card.diff[1].content, "let y = 1;");
+    assert_eq!(card.diff[1].line_no, Some(1), "新增行带新文件行号");
     assert_eq!(card.diff[2].line_type, DiffLineType::Context);
     assert_eq!(card.diff[2].content, "let z = 2;");
+    assert_eq!(card.diff[2].line_no, Some(2));
+    assert_eq!(
+        card.diff_stats,
+        Some((1, 1)),
+        "增删统计取独立统计行（不受 diff 截断影响）"
+    );
+}
+
+/// §9.22：结果里没有统计行的旧会话，按 diff 行数回退估出增删数
+#[test]
+fn diff_stats_falls_back_to_parsed_lines_for_old_results() {
+    let mut app = test_app();
+    app.handle_app_event(card_event_start(
+        "t1:0",
+        "edit_file",
+        r#"{"file_path": "/tmp/a.rs", "old_str": "x", "new_str": "y"}"#,
+    ));
+    app.handle_app_event(card_event_result(
+        "t1:0",
+        true,
+        "文件: /tmp/a.rs
+
+--- 变更 diff ---
+     1- a
+     1+ b
+     2+ c",
+    ));
+    let card = &app.tool_calls[0];
+    assert_eq!(card.diff_stats, Some((2, 1)));
 }
 
 /// read_file 等工具的结果里若有 +/- 行也不当 diff 解析（不误读）
@@ -2083,6 +2116,53 @@ async fn agent_loop_path_grant_unblocks_only_the_named_file() {
 }
 
 // ── follow-up 队列：生成期间输入可用 ──
+
+/// 新会话首句是「继续」时接管上一会话，而不是从空白历史重新开始
+#[tokio::test]
+async fn continuation_first_message_adopts_previous_session() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.continuation_candidate = Some((
+        "prev-session".to_string(),
+        Some("上一个任务".to_string()),
+        vec![
+            ChatMessage::user("原任务"),
+            ChatMessage::assistant("进行中"),
+        ],
+    ));
+
+    app.submit_message("继续".to_string(), false, tx);
+
+    assert_eq!(app.session_id.as_deref(), Some("prev-session"));
+    assert_eq!(app.session_title.as_deref(), Some("上一个任务"));
+    assert_eq!(app.messages[0].content.as_text(), "原任务");
+    assert_eq!(
+        app.messages.last().map(|m| m.content.as_text()).as_deref(),
+        Some("继续")
+    );
+    assert!(
+        app.continuation_candidate.is_none(),
+        "接管后不应重复使用同一接续目标"
+    );
+}
+
+/// 普通首句不接管上一会话（不干扰新任务）
+#[tokio::test]
+async fn normal_first_message_keeps_new_session() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.continuation_candidate = Some((
+        "prev-session".to_string(),
+        Some("上一个任务".to_string()),
+        vec![ChatMessage::user("原任务")],
+    ));
+
+    app.submit_message("新任务：修一个 bug".to_string(), false, tx);
+
+    assert!(app.session_id.is_none(), "普通首句不得篡改成上一会话的 ID");
+    assert_eq!(app.messages.len(), 1, "只应有本条用户消息");
+    assert!(app.continuation_candidate.is_some());
+}
 
 /// Enter 在生成中不再被吞掉，而是入队并清空输入框
 #[tokio::test]
@@ -3774,4 +3854,109 @@ async fn exit_persist_skips_empty_and_saves_real_conversation() {
     assert_eq!(list[0].message_count, 1);
     let loaded = store.load(&list[0].id).await.unwrap();
     assert_eq!(loaded.title.as_deref(), Some("你好，TUI 会话"));
+}
+
+/// 恢复会话后必须按持久化消息重建工具卡片：否则历史 assistant 消息里的
+/// `tool_calls` 找不到卡片，整段历史显示成一堆「工具调用准备中…」。
+#[tokio::test]
+async fn restore_rebuilds_tool_cards_for_persisted_calls() {
+    let mut app = test_app();
+    let call = sinocode_models::types::ToolCall {
+        id: "call_1".to_string(),
+        call_type: "function".to_string(),
+        function: sinocode_models::types::FunctionCall {
+            name: "read_file".to_string(),
+            arguments: "{\"path\":\"a.txt\"}".to_string(),
+        },
+    };
+    app.messages = vec![
+        sinocode_models::types::ChatMessage::user("读一下 a.txt"),
+        sinocode_models::types::ChatMessage::assistant_with_tools("", vec![call]),
+        sinocode_models::types::ChatMessage::tool_result("call_1", "文件内容"),
+    ];
+
+    app.rebuild_tool_cards_from_messages();
+
+    assert_eq!(app.tool_calls.len(), 1, "每条持久化工具调用都要有卡片");
+    let card = &app.tool_calls[0];
+    assert_eq!(card.msg_index, 1, "卡片必须挂到发起它的 assistant 消息下");
+    assert!(card.completed, "已有结果的调用恢复后应显示为已完成");
+    assert!(card.success);
+    assert_eq!(card.result_full, "文件内容");
+}
+/// 结论块渲染：summary 标记不外显；结论前有「空行 + 绿色双线」；
+/// 标题/无序列表/加粗/行内代码要被解析成样式，不原样输出。
+#[test]
+fn markdown_renders_summary_separator_and_block_syntax() {
+    let mut app = test_app();
+    let md = "任务过程正文。\n<summary-start>\n## 结论\n- **要点一**与`代码`\n</summary-end>";
+    app.messages = vec![sinocode_models::types::ChatMessage::assistant(md)];
+    app.chat_cache.doc = super::chat_doc::build(&app, 60);
+
+    let texts: Vec<String> = app
+        .chat_cache
+        .doc
+        .rows
+        .iter()
+        .map(|r| r.spans.iter().map(|s| s.text.as_ref()).collect())
+        .collect();
+    let joined = texts.join("\n");
+    assert!(!joined.contains("summary-start"), "标记不应渲染: {joined}");
+    assert!(!joined.contains("summary-end"), "标记不应渲染: {joined}");
+    assert!(!joined.contains("## "), "标题 # 不应外显: {joined}");
+    assert!(texts.iter().any(|t| t == "结论"), "标题应剥离 #: {joined}");
+    assert!(
+        texts.iter().any(|t| t.starts_with("• 要点一")),
+        "列表应转圆点: {joined}"
+    );
+    // 绿色双线：ok 色在明暗两套主题里都是 Green
+    let sep = app
+        .chat_cache
+        .doc
+        .rows
+        .iter()
+        .find(|r| r.spans.first().is_some_and(|s| s.text.starts_with("══")))
+        .expect("结论前应有双线分隔");
+    assert_eq!(sep.spans[0].style.fg, Some(ratatui::style::Color::Green));
+    // 加粗 / 行内代码 span 样式生效
+    let bullet = app
+        .chat_cache
+        .doc
+        .rows
+        .iter()
+        .find(|r| r.spans.first().is_some_and(|s| s.text.starts_with("• ")))
+        .expect("列表应渲染");
+    assert!(
+        bullet.spans.iter().any(|s| s
+            .style
+            .add_modifier
+            .contains(ratatui::style::Modifier::BOLD)),
+        "加粗应生效"
+    );
+    assert!(
+        bullet
+            .spans
+            .iter()
+            .any(|s| s.style.fg == Some(ratatui::style::Color::Yellow)),
+        "行内代码应用代码色"
+    );
+}
+
+/// 未配对的行内标记按字面保留（`2**3`、单个反引号不被误吞）。
+#[test]
+fn markdown_keeps_unpaired_inline_markers_literal() {
+    let mut app = test_app();
+    app.messages = vec![sinocode_models::types::ChatMessage::assistant(
+        "计算 2**3 与单独的 ` 反引号。",
+    )];
+    app.chat_cache.doc = super::chat_doc::build(&app, 60);
+    let joined: String = app
+        .chat_cache
+        .doc
+        .rows
+        .iter()
+        .flat_map(|r| r.spans.iter().map(|s| s.text.as_ref()))
+        .collect();
+    assert!(joined.contains("2**3"), "未配对 ** 应字面保留: {joined}");
+    assert!(joined.contains('`'), "未配对反引号应字面保留: {joined}");
 }
