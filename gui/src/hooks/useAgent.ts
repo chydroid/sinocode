@@ -471,6 +471,11 @@ export function useAgent() {
           case "warning":
             push(streamEvent);
             break;
+          // 斜杠命令回执（/model、/permissions、/doctor 等）走 system 事件。
+          // 此前缺分支，事件落进 default 只 console.warn，前端表现为「输入命令毫无反应」。
+          case "system":
+            push(streamEvent);
+            break;
           case "done":
             isRunningRef.current = false;
             reviewIndexRef.current = 0;

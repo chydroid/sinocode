@@ -186,10 +186,11 @@ pub(crate) async fn mode_history(
 /// 此前 GUI 下拉不含自定义命令，用户放了命令文件也无法发现。
 #[tauri::command]
 pub(crate) async fn slash_commands_list(
-    state: tauri::State<'_, crate::state::AppState>,
+    state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<Vec<sinocode_core::slash_commands::CommandInfo>, String> {
     let mut out = sinocode_core::slash_commands::list_commands_with_category();
-    let project_root = crate::commands::util::get_project_root(state.inner()).await;
+    crate::commands::slash::append_gui_commands(&mut out);
+    let project_root = crate::commands::util::get_project_root(&state).await;
     for cmd in sinocode_plugins::load_all_custom_commands(std::path::Path::new(&project_root)) {
         use sinocode_core::slash_commands::SlashCommand;
         if let Some((builtin, _)) = SlashCommand::parse(&format!("/{}", cmd.name)) {
