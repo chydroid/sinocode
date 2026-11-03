@@ -750,6 +750,45 @@ fn test_resolve_path_normal_relative() {
     assert!(resolve_path("a/b/c.txt", &context).is_ok());
 }
 
+// ── v1.0.540：working_dir = "."（CLI/TUI 默认项目目录）时的绝对路径解析 ──
+// 此前 "." 规范化后根为空，绝对路径一律命中「工作目录配置异常（规范化后为空）」
+// 防递归闸门——TUI 实测 read_file 用绝对路径必失败。现在空根回退到进程 cwd，
+// 与相对路径分支同一基准。
+
+#[test]
+fn test_resolve_path_absolute_inside_dot_workdir() {
+    let context = ToolContext {
+        working_dir: ".".to_string(),
+        ..Default::default()
+    };
+    // 进程 cwd（测试运行时为本 crate 目录）下必然存在的文件
+    let abs = std::env::current_dir().unwrap().join("Cargo.toml");
+    let resolved = resolve_path(&abs.to_string_lossy(), &context).unwrap();
+    // 项目内的绝对路径转成相对路径返回（与相对路径分支同一口径）
+    assert_eq!(resolved, PathBuf::from("Cargo.toml"));
+}
+
+#[test]
+fn test_resolve_path_absolute_outside_dot_workdir_is_authorized_denial() {
+    let context = ToolContext {
+        working_dir: ".".to_string(),
+        ..Default::default()
+    };
+    // cwd 之外的绝对路径：不再命中「工作目录配置异常」硬拒，
+    // 而是走「沙箱外」可授权拒绝（弹审批，用户批准即可触达）
+    let outside = if cfg!(windows) {
+        r"C:\Windows\win.ini".to_string()
+    } else {
+        "/etc/hosts".to_string()
+    };
+    match resolve_path(&outside, &context) {
+        Err(ToolError::PermissionDenied(msg)) => {
+            assert!(msg.contains("沙箱外"), "应报沙箱外而非空根硬拒: {msg}");
+        }
+        other => panic!("cwd 外绝对路径应被拒绝，实际: {:?}", other.map(|_| ())),
+    }
+}
+
 // ── 智能截断测试 ──
 
 #[test]

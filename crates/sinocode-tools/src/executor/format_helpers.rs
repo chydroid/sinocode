@@ -601,7 +601,19 @@ pub(crate) fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult
     // 使用 strip_verbatim_prefix 去除 Windows UNC 前缀（\\?\），
     // 解决 canonicalize 返回的 verbatim 路径与模型提供的普通绝对路径不匹配的问题
     if path.is_absolute() {
-        let normalized_working = strip_verbatim_prefix(&normalize_path(&working_dir));
+        let mut normalized_working = strip_verbatim_prefix(&normalize_path(&working_dir));
+        // v1.0.540（TUI 实测「read_file 用绝对路径必失败」）：working_dir 为 "."/空
+        // 时 normalize 后根退化为**空路径**——空根下 path_lexically_within 对一切
+        // 绝对路径真空为真、strip_prefix 结果仍是绝对路径，随即命中下方 R13 防递归
+        // 闸门（「工作目录配置异常」）被硬拒：项目内绝对路径读取无条件失败。相对
+        // 路径分支对 "." 是按进程 cwd 解析的，绝对路径这里对齐同一基准：空根 →
+        // 用进程 cwd 当根（GUI 在 project_root 未配置时同样回退 "."，一并修复）。
+        // cwd 都拿不到时保持空根，让 R13 闸门继续兜底真正异常的配置。
+        if normalized_working.as_os_str().is_empty() {
+            normalized_working = strip_verbatim_prefix(&normalize_path(
+                &std::env::current_dir().unwrap_or_default(),
+            ));
+        }
         let normalized_path = strip_verbatim_prefix(&normalize_path(path));
         if path_lexically_within(&normalized_path, &normalized_working) {
             // 绝对路径在项目根目录内，转为相对路径继续处理。

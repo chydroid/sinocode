@@ -74,7 +74,7 @@ mod updater;
 // 子模块组织（拆分自原单文件 main.rs，约 9700 行）
 // =============================================================================
 
-mod cli_args;
+pub(crate) mod cli_args;
 mod commands;
 mod formatter;
 mod interactive;
@@ -135,6 +135,41 @@ fn resolve_project_dir(cli_project: Option<String>, env_project: Option<String>)
     pick(cli_project)
         .or_else(|| pick(env_project))
         .unwrap_or_else(|| ".".to_string())
+}
+
+/// 把项目目录规范成**干净的绝对路径**（canonicalize + 去 Windows `\\?\` verbatim 前缀）
+///
+/// 为什么必须在启动时做（v1.0.540，TUI 实测「read_file 用绝对路径必失败」）：
+/// 默认项目目录是 `.`（相对），`create_executor` 把它原样塞进
+/// `ToolContext.working_dir`。`resolve_path` 对绝对路径的「项目内→转相对」分支里，
+/// `normalize_path(".")` 过滤掉 CurDir 后根退化为**空路径**——绝对路径在空根下
+/// `strip_prefix` 结果仍是自身（绝对），命中 R13-DEEP-004 的防递归闸门
+/// 「工作目录配置异常（规范化后为空）」被硬拒：项目内的绝对路径读取无条件失败，
+/// 且与 `check_path_permission`/沙箱白名单（进程 cwd 坐标系）口径不一致。
+/// 相对路径不受影响（join 后归一仍是相对），所以症状恰好是「只有绝对路径失败」。
+///
+/// canonicalize 在 Windows 返回 `\\?\D:\...` 的 verbatim 形态：`std::fs` 认它，
+/// 但沙箱 `check_file_path` 的前缀比较、`~/.sinocode/approval_rules.json` 的项目
+/// 匹配等字符串口径不认——盘符路径（`\\?\D:\...`）剥掉前缀还原成普通形态；
+/// UNC（`\\?\UNC\server\share`）保留原样。
+fn absolutize_project_dir(dir: &str) -> String {
+    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| {
+        // canonicalize 失败（目录尚不存在等）：词法绝对化，仍保证非相对
+        let p = Path::new(dir);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir().unwrap_or_default().join(p)
+        }
+    });
+    let s = canonical.to_string_lossy().to_string();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        // 盘符形态：`\\?\D:\...` → `D:\...`（第 2 字符是 `:` 才是盘符，UNC 不动）
+        if rest.as_bytes().get(1) == Some(&b':') {
+            return rest.to_string();
+        }
+    }
+    s
 }
 
 /// 这次启动是否**真的**会进入 TUI 界面。
@@ -345,6 +380,10 @@ async fn main_inner() -> anyhow::Result<()> {
         cli.project.clone(),
         std::env::var("SINOCODE_PROJECT_ROOT").ok(),
     );
+    // v1.0.540：执行器/沙箱/AgentLoop 拿到的项目目录一律是干净绝对路径（见
+    // absolutize_project_dir 注释）——保持 `.` 默认值会让 TUI/REPL 的绝对路径
+    // 读取在 resolve_path 里被「规范化后为空」闸门硬拒。
+    project_dir = absolutize_project_dir(&project_dir);
     // 迁移旧 .cncoder/ 目录
     sinocode_core::legacy_compat::migrate_legacy_project_dir(std::path::Path::new(&project_dir));
 
@@ -399,7 +438,7 @@ async fn main_inner() -> anyhow::Result<()> {
     // ── 处理子命令 ──
     if let Some(command) = cli.command {
         match command {
-            Commands::Config { action } => handle_config(action)?,
+            Commands::Config { action } => handle_config(action, false)?,
             Commands::Provider { action } => provider_cmd::handle_provider(action).await?,
             Commands::Plugin { action } => handle_plugin(action, &project_dir).await?,
             Commands::Session { action } => handle_session(action).await?,
@@ -1030,6 +1069,46 @@ mod tests {
         assert_eq!(
             resolve_project_dir(Some("  ".into()), Some(String::new())),
             "."
+        );
+    }
+
+    // =================================================================
+    // 项目目录绝对化：执行器 working_dir 不能停留在 "."（v1.0.540，
+    // TUI 实测 read_file 用绝对路径必失败——见 absolutize_project_dir 注释）
+    // =================================================================
+
+    #[test]
+    fn absolutize_project_dir_resolves_dot_to_clean_absolute() {
+        let got = absolutize_project_dir(".");
+        assert!(Path::new(&got).is_absolute(), "应为绝对路径: {got}");
+        assert!(!got.starts_with(r"\\?\"), "不应保留 verbatim 前缀: {got}");
+        // 与进程 cwd 指向同一目录（canonicalize 后比较，容忍大小写/短名差异）
+        assert_eq!(
+            std::fs::canonicalize(&got).unwrap(),
+            std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap()
+        );
+    }
+
+    #[test]
+    fn absolutize_project_dir_handles_missing_dir_lexically() {
+        // canonicalize 失败（目录不存在）时词法绝对化，仍保证非相对且保留末段
+        let got = absolutize_project_dir("no_such_dir_absolutize_test");
+        let p = Path::new(&got);
+        assert!(p.is_absolute(), "应为绝对路径: {got}");
+        assert!(p.ends_with("no_such_dir_absolutize_test"));
+    }
+
+    #[test]
+    fn absolutize_project_dir_keeps_absolute_input_idempotent() {
+        let cwd = std::env::current_dir().unwrap();
+        let got = absolutize_project_dir(&cwd.to_string_lossy());
+        assert!(
+            !got.starts_with(r"\\?\"),
+            "盘符路径不应带 verbatim 前缀: {got}"
+        );
+        assert_eq!(
+            std::fs::canonicalize(&got).unwrap(),
+            std::fs::canonicalize(&cwd).unwrap()
         );
     }
 
