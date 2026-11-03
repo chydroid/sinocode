@@ -783,32 +783,8 @@ pub(crate) async fn send_message(
                     if arg == "list" || arg == "ls" {
                         // 列出检查点（描述承诺的「无参列出」由 /rewind list 承担；
                         // 无参默认回滚到最近检查点，与 CLI 和界面回退按钮一致）
-                        let cb = {
-                            let g = state.checkpoint_callback.read().await;
-                            g.clone()
-                        };
-                        let text = match cb {
-                            Some(cb) => {
-                                let cps = cb.manager().list_checkpoints();
-                                if cps.is_empty() {
-                                    "📜 暂无检查点。".to_string()
-                                } else {
-                                    let mut t = String::from("📜 可用检查点（最新在前）：\n");
-                                    for (i, cp) in cps.iter().rev().take(10).enumerate() {
-                                        t.push_str(&format!(
-                                            "{}. [{}] {}（{}）\n",
-                                            i + 1,
-                                            cp.id,
-                                            cp.description,
-                                            cp.created_at.format("%m-%d %H:%M")
-                                        ));
-                                    }
-                                    t.push_str("\n输入 /rewind 回滚到最近一个检查点。");
-                                    t
-                                }
-                            }
-                            None => "检查点管理器未初始化。".to_string(),
-                        };
+                        // 清单文本与 /checkpoints 共用同一份实现，两处说法不会分叉
+                        let text = crate::commands::slash::checkpoints_text(&state).await;
                         emit_system_event(&app_handle, &session_id, text);
                     } else {
                         // /rewind [n|id|last]：序号（与 list 编号一致）或 ID 前缀，
@@ -938,6 +914,22 @@ pub(crate) async fn send_message(
                     return Ok(session_id);
                 }
                 SlashCommand::Custom(name) => {
+                    // 命令目录里的名字（TUI/REPL 同名）先走 GUI 分发；GUI 还没接入
+                    // 的继续找项目自定义命令文件——用户放了 /sessions.md 时应当真的
+                    // 能跑，而不是收到一句「请在 CLI 中使用」。
+                    if matches!(
+                        crate::commands::slash::dispatch(
+                            state.clone(),
+                            &app_handle,
+                            &session_id,
+                            name,
+                            &args,
+                        )
+                        .await,
+                        crate::commands::slash::Outcome::Handled
+                    ) {
+                        return Ok(session_id);
+                    }
                     // GUI 侧加载与 CLI 同源的自定义命令（.sinocode/commands、
                     // .claude/commands 等）。此前 GUI 把「执行自定义命令 /xxx」
                     // 空壳模板发给 LLM——命令正文、参数展开全部丢失。
@@ -963,9 +955,7 @@ pub(crate) async fn send_message(
                             emit_system_event(
                                 &app_handle,
                                 &session_id,
-                                format!(
-                                    "未知命令 /{name}。输入 / 可查看可用命令列表（含项目自定义命令）。"
-                                ),
+                                crate::commands::slash::unknown_command_notice(name),
                             );
                             return Ok(session_id);
                         }

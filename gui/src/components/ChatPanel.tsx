@@ -1713,22 +1713,21 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     }
   }, [t]);
 
-  // 从历史下拉中选择会话：拉取详情并加载到当前聊天窗口
-  const handleLoadFromHistory = useCallback(
-    async (meta: SessionMetadata) => {
-      // 运行中不允许载入历史：后端 resume 会 abort 当前回合，但不会补发
+  // 把指定会话载入聊天窗口。历史下拉与 /resume 的后端分发共用这条路径，
+  // 避免两处各自维护「运行中不能切会话」的规则。
+  const loadSessionById = useCallback(
+    async (id: string) => {
+      // 运行中不允许载入：后端 resume 会 abort 当前回合，但不会补发
       // done/快照事件，前端 isRunning 永远保持 true（spinner 永久旋转、
       // 输入被锁、本轮输出直接丢失）。先让用户停止当前运行。
       if (agent.isRunning) {
         toast("warning", t("chat.history.running_blocked"));
-        setHistoryOpen(false);
         return;
       }
-      setHistoryOpen(false);
       try {
-        const detail = await invoke<SessionDetail>("get_session", { id: meta.id });
+        const detail = await invoke<SessionDetail>("get_session", { id });
         if (!isMountedRef.current) return;
-        latestLoadSessionIdRef.current = meta.id;
+        latestLoadSessionIdRef.current = id;
         await applyLoadedSession(detail);
       } catch (e) {
         console.error("加载会话详情失败:", e);
@@ -1736,6 +1735,19 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       }
     },
     [applyLoadedSession, t, agent.isRunning]
+  );
+
+  // /resume 从后端事件里进来，用 ref 持有最新实现，监听器只注册一次
+  const loadSessionByIdRef = useRef(loadSessionById);
+  loadSessionByIdRef.current = loadSessionById;
+
+  // 从历史下拉中选择会话：拉取详情并加载到当前聊天窗口
+  const handleLoadFromHistory = useCallback(
+    async (meta: SessionMetadata) => {
+      setHistoryOpen(false);
+      await loadSessionById(meta.id);
+    },
+    [loadSessionById]
   );
 
   // 点击历史下拉外部时关闭下拉
@@ -2909,6 +2921,43 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     window.addEventListener("sinocode:new-session", handler);
     return () => window.removeEventListener("sinocode:new-session", handler);
   }, []);
+
+  // 斜杠命令的后端分发需要前端接手时的动作总线。会话标签、历史面板只在前端有
+  // 唯一真相：后端自己切会话会让标签停在源会话上，下一句话就写进了错的会话。
+  useEffect(() => {
+    let unlisten: UnlistenFn | null = null;
+    let active = true;
+    (async () => {
+      try {
+        unlisten = await listen<{
+          action: string;
+          sessionId?: string;
+          title?: string;
+        }>("slash-ui", async (e) => {
+          if (!active || !isMountedRef.current) return;
+          const { action, sessionId, title } = e.payload;
+          if (action === "new-session") {
+            await handleNewSessionRef.current();
+          } else if (action === "open-history") {
+            void loadHistory();
+            setHistoryOpen(true);
+          } else if (action === "resume-session" && sessionId) {
+            await loadSessionByIdRef.current(sessionId);
+          } else if (action === "rename-session" && sessionId && title) {
+            setSessions((prev) =>
+              prev.map((s) => (s.id === sessionId ? { ...s, title } : s))
+            );
+          }
+        });
+      } catch {
+        // 监听失败静默（非关键路径）
+      }
+    })();
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [loadHistory]);
 
   // 关闭会话
   const handleCloseSession = (sessionId: string) => {
