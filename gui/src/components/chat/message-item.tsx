@@ -8,18 +8,14 @@ import {
   FiChevronRight,
   FiRotateCcw,
   FiCheck,
-  FiX,
   FiCpu,
-  FiLoader,
-  FiFile,
   FiLink,
   FiCopy,
 } from "react-icons/fi";
 import { useI18n } from "../../i18n";
 import { toast } from "../Toast";
 import { accessibleClick } from "../../utils/a11y";
-import { extractFilePaths } from "../Editor";
-import { emit } from "@tauri-apps/api/event";
+import { isFileEditingTool, showsDiffHint } from "../../utils/toolRegistry";
 import {
   type ChatDisplayItem,
   type ToolCallDisplayItem,
@@ -38,10 +34,10 @@ import {
 } from "../../utils/summary";
 import { MarkdownRenderer } from "../MarkdownRenderer";
 import { MarkdownContent, ReasoningBlocks } from "./markdown";
-import { FILE_EDITING_TOOLS } from "./constants";
 import { AskUserCard } from "./ask-user";
 import { PermissionApprovalCard } from "./permission";
 import { CompactionSummaryCard, ReviewSummaryCard } from "./cards";
+import { ToolDetailSlotView } from "./tool-details";
 import { formatMessageTime } from "./time";
 
 interface MessageItemProps {
@@ -489,7 +485,7 @@ export const MessageItem = memo(
       }
       case "tool_call": {
         const toggleId = item.call_id || String(index);
-        const isFileEditing = FILE_EDITING_TOOLS.has(item.tool_name);
+        const isFileEditing = isFileEditingTool(item.tool_name);
         const showAcceptReject =
           isFileEditing &&
           item.status === "success" &&
@@ -497,11 +493,6 @@ export const MessageItem = memo(
           acceptRejectState === "none" &&
           !!onAccept &&
           !!onReject;
-        // P3-盲区三：多文件编辑工具的文件列表（点击可跳转到 Editor 的 diff 标签）
-        const multiFiles = item.tool_name === "multi_file_edit" && item.status === "success"
-          ? extractFilePaths(item.tool_args)
-          : [];
-        const showMultiFileSummary = multiFiles.length > 1;
         // LLM 自洽纠正：被后续同工具成功重试覆盖的失败调用，不再作为醒目错误展示
         const treatedAsError = item.status === "error" && !selfCorrected;
         // 可恢复错误（参数无效/文件不存在/工具不存在/瞬时，模型可自我纠正）以中性样式展示并打印具体原因，
@@ -573,7 +564,7 @@ export const MessageItem = memo(
                     <FiRotateCcw className="w-3 h-3" /> {t("chat.rejected")}
                   </span>
                 )}
-                {isFileEditing && item.tool_name !== "delete_file" && item.status === "success" && (
+                {showsDiffHint(item.tool_name) && item.status === "success" && (
                   <span className="text-accent/70 text-2xs" title="Diff 预览已在编辑器中打开">
                     · Diff 预览
                   </span>
@@ -585,52 +576,8 @@ export const MessageItem = memo(
                   {displayReason}
                 </div>
               )}
-              {/* v1.0.436 P1：子代理运行期明细。
-                  此前仅在 `status === "running"` 时渲染，导致批次一结束（无论成败）
-                  这块明细立刻消失 —— 用户恰恰在这时最需要知道「哪个失败了、为什么」，
-                  只能看到一句笼统的「已中断」。现改为只要有子代理明细就展示，
-                  工具完成后作为「执行明细」保留在卡片里。 */}
-              {item.subagentProgress && (item.subagentProgress.action?.action || item.subagentProgress.entries.length > 0) && (
-                <div className="px-3 py-1.5 border-t border-border text-xs space-y-0.5">
-                  {item.status === "running" && item.subagentProgress.action && item.subagentProgress.action.action && (
-                    <div className="text-text-tertiary truncate flex items-center gap-1">
-                      <FiLoader className="w-3 h-3 shrink-0 animate-spin" />
-                      <span>{item.subagentProgress.action.name}</span>
-                      <span className="truncate">{item.subagentProgress.action.action}</span>
-                    </div>
-                  )}
-                  {item.subagentProgress.entries.length > 0 && (
-                    <div className="space-y-0.5">
-                      <div className="text-text-tertiary">
-                        {item.status === "running" ? t("chat.tool.subagent_done") : t("chat.tool.subagent_summary")}：
-                        {/* v1.0.436：明确「成功几个 / 失败几个」，不再让用户自己数 */}
-                        {(() => {
-                          const ok = item.subagentProgress!.entries.filter((e) => e.success).length;
-                          const bad = item.subagentProgress!.entries.length - ok;
-                          if (bad === 0) return ` ${ok} 成功`;
-                          if (ok === 0) return ` ${bad} 失败`;
-                          return ` ${ok} 成功 / ${bad} 失败`;
-                        })()}
-                      </div>
-                      {item.subagentProgress.entries.map((e, i) => (
-                        <div key={`${e.name}-${i}`} className="flex items-start gap-1 min-w-0">
-                          {e.success ? (
-                            <FiCheck className="w-3 h-3 shrink-0 mt-0.5 text-success" />
-                          ) : (
-                            <FiX className="w-3 h-3 shrink-0 mt-0.5 text-error" />
-                          )}
-                          <span className={e.success ? "text-text-secondary" : "text-error/90"}>
-                            {e.name}
-                          </span>
-                          {e.detail && (
-                            <span className="text-text-tertiary truncate min-w-0" title={e.detail}>{e.detail}</span>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
+              {/* 工具专属详情（如子代理执行明细）由注册表按 tool_name 提供 */}
+              <ToolDetailSlotView slot="body" item={item} />
               {isExpanded && (
                 <div className="px-3 pb-2 text-xs font-mono text-text-secondary border-t border-border">
                   <div className="mt-1">
@@ -641,27 +588,8 @@ export const MessageItem = memo(
                         : JSON.stringify(item.tool_args, null, 2)}
                     </pre>
                   </div>
-                  {showMultiFileSummary && (
-                    <div className="mt-2 pt-2 border-t border-border">
-                      <span className="text-text-tertiary">修改的文件 ({multiFiles.length}):</span>
-                      <div className="mt-1 space-y-0.5">
-                        {multiFiles.map((fp) => {
-                          const fn = fp.split(/[/\\]/).pop() || fp;
-                          return (
-                            <button
-                              key={fp}
-                              onClick={() => emit("focus-editor-tab", { filePath: fp })}
-                              className="flex items-center gap-1 text-text-secondary hover:text-text hover:bg-surface-hover rounded px-1 py-0.5 w-full text-left"
-                            >
-                              <FiFile className="w-3 h-3 shrink-0" />
-                              <span>{fn}</span>
-                              <span className="text-text-tertiary truncate ml-1 text-2xs">{fp}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
+                  {/* 展开态的工具专属详情（如多文件编辑的文件列表） */}
+                  <ToolDetailSlotView slot="expanded" item={item} />
                 </div>
               )}
               {showAcceptReject && (

@@ -118,7 +118,7 @@ use crate::process_tree::{spawn_with_process_tree, ProcessTreeChild};
 use crate::registry::ToolRegistry;
 use crate::types::{
     BackgroundProcessInfo, PermissionRules, RiskLevel, Tool, ToolCategory, ToolContext,
-    ToolExecutionResult, UndoAction,
+    ToolExecutionResult, ToolImage, UndoAction,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};

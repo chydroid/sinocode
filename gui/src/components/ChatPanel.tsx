@@ -66,7 +66,7 @@ import { MessageItem } from "./chat/message-item";
 import { SummaryChangesCard, type SessionChangesDto } from "./chat/cards";
 import { TaskProgressBar } from "./chat/task-progress";
 import { formatHistoryTime } from "./chat/time";
-import { FILE_EDITING_TOOLS } from "./chat/constants";
+import { isFileEditingTool } from "../utils/toolRegistry";
 import { DEFAULT_REASONING_PREVIEW_LEN } from "./chat/markdown";
 
 // 供既有测试与外部使用方从 ChatPanel 导入。
@@ -3290,7 +3290,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       const next = new Map(prev);
       // 遍历所有显示项，找到文件编辑工具调用并标记为 accepted
       activeSession.displayItems.forEach((item) => {
-        if (item.type === "tool_call" && FILE_EDITING_TOOLS.has(item.tool_name)) {
+        if (item.type === "tool_call" && isFileEditingTool(item.tool_name)) {
           const callId = item.call_id;
           if (callId) {
             next.set(callId, "accepted");
@@ -3908,12 +3908,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                     isRunning={agent.isRunning}
                     onRetry={typedItem.type === "error" ? () => handleRetry(index) : undefined}
                     onAccept={
-                      typedItem.type === "tool_call" && FILE_EDITING_TOOLS.has(typedItem.tool_name)
+                      typedItem.type === "tool_call" && isFileEditingTool(typedItem.tool_name)
                         ? () => handleAcceptToolCall(callId)
                         : undefined
                     }
                     onReject={
-                      typedItem.type === "tool_call" && FILE_EDITING_TOOLS.has(typedItem.tool_name)
+                      typedItem.type === "tool_call" && isFileEditingTool(typedItem.tool_name)
                         ? () => handleRejectToolCall(callId)
                         : undefined
                     }

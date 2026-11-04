@@ -1132,7 +1132,8 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "read_file",
-                "读取文件内容（默认一页 2000 行/256KB，更长时末尾给出 next_offset 续读位置）。",
+                "读取文件内容（默认一页 2000 行/256KB，更长时末尾给出 next_offset 续读位置）；\
+                 png/jpg/jpeg/gif/webp 图片直接作为多模态图片返回。",
                 ToolCategory::FileSystem,
                 RiskLevel::Low,
             )
@@ -1153,6 +1154,7 @@ impl ToolRegistry {
                 "见 [PAGING next_offset=N] 说明未读完，用 offset=N 续读",
                 "整份大文件改用 script 的 tools.read_all(path, max_pages)：自动翻页、只回摘要，比逐页读省",
                 "查特定内容先用 search_files 的 content 定位行号，再按范围读",
+                "看图片（png/jpg/jpeg/gif/webp）直接 read_file，不要用 script 读字节",
             ]),
         )?;
 
@@ -1321,7 +1323,18 @@ impl ToolRegistry {
             .with_usage_guidelines([
                 "删除/移动前先 search_files 确认路径；批量/递归操作用 shell 语法，不要逐文件循环调用",
                 "命令已由「环境信息」声明的 Shell 直接执行：不要嵌套 `pwsh -Command \"...\"`（外层会先展开内层双引号里的 $变量）；需要字面 $ 时用单引号字符串",
-            ]),
+            ])
+            .with_output_schema(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "exit_code": {"type": ["integer", "null"], "description": "进程退出码；转入后台时为 null"},
+                    "wall_time_ms": {"type": "integer", "description": "前台等待耗时（毫秒）"},
+                    "truncated": {"type": "boolean", "description": "返回给模型的输出是否被截断"},
+                    "full_output_path": {"type": ["string", "null"], "description": "完整输出落盘路径；truncated 为 true 时可用 read_file 分页取回"},
+                    "background": {"type": "boolean", "description": "是否已转入后台继续执行"}
+                },
+                "required": ["exit_code", "wall_time_ms", "truncated", "background"]
+            })),
         )?;
 
         // ── 网络工具（v1.0.440：延迟加载）──

@@ -281,7 +281,7 @@ pub(crate) struct InlineCompletionResponse {
 }
 
 /// 会话元数据（前端格式）
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionMetadataFront {
     pub(crate) id: String,

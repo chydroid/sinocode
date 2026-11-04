@@ -399,6 +399,36 @@ async fn read_file_pages_and_reports_true_next_offset() {
     assert!(c3.contains("line-4999"), "末行内容应可见");
 }
 
+/// read_file 图片直读：图片必须作为多模态结果返回，而不是被二进制检测拒掉。
+#[tokio::test]
+async fn read_file_returns_images_as_multimodal_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("shot.png");
+    // 合法 PNG 文件头（8 字节）；本条只验证格式判定与投递路径，不做解码
+    std::fs::write(&p, [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]).unwrap();
+
+    let ex = ToolExecutor::new(
+        std::sync::Arc::new(ToolRegistry::default()),
+        test_context(dir.path()),
+    );
+    let r = ex
+        .execute("read_file", &serde_json::json!({"file_path": "shot.png"}))
+        .await
+        .unwrap();
+
+    assert!(r.success);
+    assert_eq!(r.images.len(), 1, "图片应挂到 images，而不是被当作文本读取");
+    assert_eq!(r.images[0].media_type, "image/png");
+    let content = r.content.unwrap_or_default();
+    assert!(
+        content.contains("IMAGE_READ_META"),
+        "正文应给出图片元信息，实际:\n{}",
+        content
+    );
+    let details = r.details.expect("图片读取应带结构化 details");
+    assert_eq!(details["kind"], "image");
+}
+
 /// 空文件与「只有空行」的文件，行为与分页改造前一致
 ///
 /// # 这条锁的是什么

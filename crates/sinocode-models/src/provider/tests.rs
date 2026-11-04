@@ -1260,3 +1260,200 @@ fn test_anthropic_does_not_replay_thinking_without_signature() {
         "无签名时保持原有纯文本格式"
     );
 }
+
+// =============================================================================
+// P3：Provider 适配器一致性矩阵
+// =============================================================================
+//
+// 同一组「通用形态」的消息（system + 多模态 user + assistant 工具调用 + tool 结果）
+// 同时喂给各适配器，验证它们在同一条契约上不漂移：
+//   1. 系统提示必须进入各 API 的系统位（不能被静默丢弃）；
+//   2. tool_call 与 tool 结果必须能配对（OpenAI/Anthropic/Bedrock 用 id，
+//      Gemini 用函数名——Gemini 没有 id 字段）；
+//   3. 图片按各 API 的原生格式编码，且文本部分不得因带图而丢失。
+
+fn contract_history() -> Vec<ChatMessage> {
+    let mut assistant = ChatMessage::assistant("");
+    assistant.tool_calls = Some(vec![ToolCall {
+        id: "call_1".to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: "read_file".to_string(),
+            arguments: r#"{"file_path":"a.rs"}"#.to_string(),
+        },
+    }]);
+    vec![
+        ChatMessage::system("SYSTEM-STABLE"),
+        ChatMessage::user_multimodal("看图", vec![("image/png".into(), "QUJD".into())]),
+        assistant,
+        ChatMessage::tool_result("call_1", "文件内容 OK"),
+    ]
+}
+
+#[test]
+fn test_openai_contract_consistency() {
+    let provider =
+        OpenAiProvider::new(ProviderConfig::openai("test-key")).expect("OpenAI provider 应能创建");
+    let values = provider.openai_messages(&contract_history());
+
+    assert_eq!(values[0]["role"], "system", "系统提示不得丢失");
+    assert_eq!(values[0]["content"], "SYSTEM-STABLE");
+
+    let img = values[1]["content"]
+        .as_array()
+        .expect("多模态消息 content 应为数组")
+        .iter()
+        .find(|p| p["type"] == "image_url")
+        .expect("应包含 image_url part");
+    assert_eq!(img["image_url"]["url"], "data:image/png;base64,QUJD");
+
+    assert_eq!(values[2]["tool_calls"][0]["id"], "call_1");
+    assert_eq!(values[2]["tool_calls"][0]["function"]["name"], "read_file");
+    assert_eq!(values[3]["role"], "tool");
+    assert_eq!(values[3]["tool_call_id"], "call_1");
+    assert_eq!(values[3]["content"], "文件内容 OK");
+}
+
+#[test]
+fn test_anthropic_contract_consistency() {
+    let provider = AnthropicProvider::new(ProviderConfig::anthropic("test-key"))
+        .expect("Anthropic provider 应能创建");
+    let converted = provider.convert_messages(&contract_history(), false);
+
+    assert_eq!(converted[0]["role"], "system");
+    assert_eq!(converted[0]["content"], "SYSTEM-STABLE");
+
+    // 图片必须是 Anthropic 原生 image/source 形状（不是 OpenAI 的 image_url）。
+    let user_blocks = converted[1]["content"]
+        .as_array()
+        .expect("多模态消息应转换为 block 数组");
+    let img = user_blocks
+        .iter()
+        .find(|b| b["type"] == "image")
+        .expect("应包含 Anthropic image 块");
+    assert_eq!(img["source"]["type"], "base64");
+    assert_eq!(img["source"]["media_type"], "image/png");
+    assert_eq!(img["source"]["data"], "QUJD");
+    assert!(
+        user_blocks
+            .iter()
+            .any(|b| b["type"] == "text" && b["text"] == "看图"),
+        "带图片不得丢失文本部分"
+    );
+
+    let assistant_blocks = converted[2]["content"]
+        .as_array()
+        .expect("带工具调用的 assistant 应为 block 数组");
+    assert!(
+        assistant_blocks
+            .iter()
+            .any(|b| b["type"] == "tool_use" && b["id"] == "call_1"),
+        "tool_use 的 id 必须保留"
+    );
+
+    let tool_blocks = converted[3]["content"]
+        .as_array()
+        .expect("tool 结果应为 user block 数组");
+    let tr = tool_blocks
+        .iter()
+        .find(|b| b["type"] == "tool_result")
+        .expect("应包含 tool_result 块");
+    assert_eq!(tr["tool_use_id"], "call_1", "tool_result 必须与调用配对");
+    assert!(tr["content"].to_string().contains("文件内容 OK"));
+}
+
+#[test]
+fn test_gemini_contract_consistency() {
+    let provider =
+        GeminiProvider::new(ProviderConfig::gemini("test-key")).expect("Gemini provider 应能创建");
+    let (contents, system_instruction) = provider.convert_messages(&contract_history());
+
+    let si = system_instruction
+        .expect("应存在 system_instruction")
+        .to_string();
+    assert!(si.contains("SYSTEM-STABLE"), "系统提示不得丢失");
+
+    let all_parts = |pred: &dyn Fn(&serde_json::Value) -> bool| -> bool {
+        contents
+            .iter()
+            .filter_map(|c| c["parts"].as_array())
+            .flat_map(|parts| parts.iter())
+            .any(pred)
+    };
+
+    assert!(
+        all_parts(&|p| p["inlineData"]["data"] == "QUJD"),
+        "图片应以 Gemini inlineData 编码"
+    );
+    assert!(
+        all_parts(&|p| p["text"] == "看图"),
+        "带图片不得丢失文本部分"
+    );
+    assert!(
+        all_parts(&|p| p["functionCall"]["name"] == "read_file"),
+        "functionCall 应保留函数名"
+    );
+    assert!(
+        all_parts(&|p| p["functionResponse"]["name"] == "read_file"),
+        "Gemini 的 functionResponse 必须用【函数名】配对，而不是 tool_call_id"
+    );
+    assert!(
+        all_parts(&|p| p["functionResponse"]["response"] == "文件内容 OK"),
+        "工具结果内容不得丢失"
+    );
+}
+
+#[test]
+fn test_bedrock_contract_consistency() {
+    let mut cfg = ProviderConfig::bedrock();
+    cfg.api_key = Some("test-key".to_string());
+    cfg.secret_key = Some("test-secret".to_string());
+    let provider = BedrockProvider::new(cfg).expect("Bedrock provider 应能创建");
+    let (converted, system) = provider.convert_messages(&contract_history());
+
+    assert!(
+        system
+            .expect("应抽出 system")
+            .to_string()
+            .contains("SYSTEM-STABLE"),
+        "系统提示不得丢失"
+    );
+
+    let find_in_content = |pred: &dyn Fn(&serde_json::Value) -> bool| -> bool {
+        converted
+            .iter()
+            .filter_map(|m| m["content"].as_array())
+            .flat_map(|blocks| blocks.iter())
+            .any(pred)
+    };
+
+    assert!(
+        find_in_content(&|b| b["image"]["source"]["bytes"] == "QUJD"),
+        "图片应以 Bedrock image bytes 编码"
+    );
+    assert!(
+        find_in_content(&|b| b["text"] == "看图"),
+        "带图片不得丢失文本部分"
+    );
+    assert!(
+        find_in_content(&|b| b["toolUse"]["toolUseId"] == "call_1"),
+        "toolUse 的 id 必须保留"
+    );
+    assert!(
+        find_in_content(&|b| b["toolResult"]["toolUseId"] == "call_1"),
+        "toolResult 必须与调用配对"
+    );
+}
+
+#[test]
+fn test_wenxin_contract_consistency_degrades_without_images_or_tools() {
+    // 能力矩阵声明 supports_images=false / supports_tools=false：转换必须如实降级，
+    // 不得把图片数据塞进请求，也不能把带图消息的文本一起丢掉。
+    let converted = WenxinProvider::convert_messages(&contract_history());
+    let serialized = serde_json::to_string(&converted).expect("应可序列化");
+
+    assert!(!serialized.contains("QUJD"), "不支持图片时不得携带图片数据");
+    assert!(serialized.contains("看图"), "丢图片不得连文本一起丢");
+    assert!(serialized.contains("SYSTEM-STABLE"), "系统提示不得丢失");
+    assert!(serialized.contains("文件内容 OK"), "工具结果内容不得丢失");
+}

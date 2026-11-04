@@ -561,8 +561,11 @@ impl AgentLoop {
                             FinalizeOutcome::Continue => {}
                             // 权限被拒：已汇入审批队列且不产出 tool_result，等用户决定
                             FinalizeOutcome::PermissionDeferred => continue,
-                            // 连续失败达上限：终止本层，剩余层由外层守护检查一并跳过
+                            // 连续失败达上限：终止本批
                             FinalizeOutcome::LimitReached => break,
+                            // 工具声明终止：并发批次已全部执行完，结果照常交付；
+                            // 此处中断会丢弃同批已执行的结果、留下悬空调用
+                            FinalizeOutcome::Terminate => {}
                         }
                     }
                 }
@@ -570,7 +573,7 @@ impl AgentLoop {
 
             // ── 串行执行特殊工具（task / MCP）──
             // task 工具需要 SubagentManager，MCP 工具需要特殊执行路径
-            for tc in &serial_calls {
+            for (si, tc) in serial_calls.iter().enumerate() {
                 let tool_name = tc.function.name.clone();
                 let call_id = tc.id.clone();
 
@@ -815,6 +818,22 @@ impl AgentLoop {
                     FinalizeOutcome::PermissionDeferred => continue,
                     // 连续失败达上限：终止本层，剩余层由外层守护检查一并跳过
                     FinalizeOutcome::LimitReached => break,
+                    // 工具声明终止：剩余调用不再执行，但必须补齐 tool_result，
+                    // 否则下一轮请求会因悬空 tool_call 被 400 拒绝
+                    FinalizeOutcome::Terminate => {
+                        let remaining: Vec<ToolCall> = serial_calls[si + 1..]
+                            .iter()
+                            .map(|t| (*t).clone())
+                            .collect();
+                        self.skip_tool_calls(
+                            &remaining,
+                            si + 1,
+                            None,
+                            "[工具调用未执行：前序工具声明终止本轮]",
+                        )
+                        .await;
+                        break;
+                    }
                 }
             }
         }

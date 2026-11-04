@@ -208,6 +208,41 @@ async fn test_run_command_cancelled_before_execution() {
     );
 }
 
+/// P2：run_command 必须给出可解析的退出码/耗时/截断状态（Pi bash 契约对齐）。
+#[tokio::test]
+async fn test_run_command_exposes_contract_fields() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let executor = ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        test_context(temp_dir.path()),
+    );
+
+    let result = executor
+        .execute("run_command", &serde_json::json!({"command": "echo hello"}))
+        .await
+        .unwrap();
+
+    assert!(result.success);
+    let structured = result
+        .structured_content
+        .as_ref()
+        .expect("run_command 应给出 structured_content");
+    assert_eq!(structured["exit_code"], 0, "正常退出的 exit_code 应为 0");
+    assert!(
+        structured["wall_time_ms"].as_u64().is_some(),
+        "应带 wall_time_ms"
+    );
+    assert_eq!(structured["truncated"], false);
+    assert!(
+        structured["full_output_path"].is_null(),
+        "未截断时不应有落盘路径"
+    );
+    assert_eq!(structured["background"], false);
+
+    let details = result.details.expect("应同步给出 UI details");
+    assert_eq!(details["kind"], "command");
+}
+
 #[tokio::test]
 async fn test_run_python_cancelled_before_execution() {
     // M6: execute_code_with_sandbox（run_python）在调用前检查取消信号

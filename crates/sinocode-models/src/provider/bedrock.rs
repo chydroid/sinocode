@@ -161,7 +161,7 @@ impl BedrockProvider {
     /// - user 消息：`{"role": "user", "content": [{"text": "..."}]}`
     /// - assistant 消息：`{"role": "assistant", "content": [{"text": "..."}, ...]}`
     /// - tool 结果：`{"role": "user", "content": [{"toolResult": {...}}]}`
-    fn convert_messages(
+    pub(super) fn convert_messages(
         &self,
         messages: &[ChatMessage],
     ) -> (Vec<serde_json::Value>, Option<serde_json::Value>) {

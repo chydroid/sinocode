@@ -82,6 +82,11 @@ impl GeminiProvider {
         // 且语义上也不属于系统前缀——折叠进相邻 user turn 的 parts。
         let mut leading_done = false;
         let mut mid_system_pending: Vec<String> = Vec::new();
+        // Gemini 的 functionResponse 按【函数名】与 functionCall 配对（没有 id 字段），
+        // 因此需要从历史里的 assistant tool_calls 建 id → name 映射；
+        // 直接用 tool_call_id 当 name 会被 API 判定为「响应与调用不匹配」。
+        let mut tool_names: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
 
         for m in messages {
             match m.role.as_str() {
@@ -126,6 +131,9 @@ impl GeminiProvider {
                     // 提取工具调用
                     if let Some(tool_calls) = &m.tool_calls {
                         for tc in tool_calls {
+                            tool_names
+                                .entry(tc.id.clone())
+                                .or_insert_with(|| tc.function.name.clone());
                             let args: serde_json::Value =
                                 serde_json::from_str(&tc.function.arguments)
                                     .unwrap_or(serde_json::Value::Null);
@@ -153,11 +161,16 @@ impl GeminiProvider {
                     let response_content: serde_json::Value =
                         serde_json::from_str(&m.content.as_text())
                             .unwrap_or(serde_json::Value::String(m.content.as_text()));
+                    // 优先用函数名配对；历史缺失（如裁剪掉 assistant 调用）时退回 id
+                    let function_name = tool_names
+                        .get(&tool_call_id)
+                        .cloned()
+                        .unwrap_or_else(|| tool_call_id.clone());
                     contents.push(serde_json::json!({
                         "role": "function",
                         "parts": [{
                             "functionResponse": {
-                                "name": tool_call_id,
+                                "name": function_name,
                                 "response": response_content,
                             }
                         }],

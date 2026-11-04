@@ -148,12 +148,14 @@ pub(crate) fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::V
             result,
             is_error,
             async_pending,
+            details,
         } => serde_json::json!({
             "type": "tool_executed",
             "tool_name": tool_name,
             "result": result,
             "is_error": is_error,
             "async_pending": async_pending,
+            "details": details,
         }),
         AgentStreamEvent::ApprovalRequired { tools } => serde_json::json!({
             "type": "approval_required",

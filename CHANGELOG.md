@@ -6,6 +6,29 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.545] — 2026-11-04
+
+五项架构层改进：工具结果契约补齐（结构化内容、图片直读、终止信号、输出模式）、命令输出契约（退出码与落盘全文）、五个 Provider 的一致性测试并修掉两处真实协议 bug、core 两个巨型模块的机械拆分、GUI 工具卡片改为注册表驱动。
+
+### 特性
+
+- **ToolResult 契约扩展**（`crates/sinocode-tools/src/types.rs`、`crates/sinocode-core/src/agent/async_tools/impl_finalize.rs`、`crates/sinocode-core/src/agent/async_tools/impl_step.rs`、`crates/sinocode-core/src/agent/mod.rs`、`gui/src-tauri/src/events.rs`）：工具结果此前只有一段纯文本，前端与模型拿不到结构化字段，也无法表达「本次工具调用后应结束任务」。现在 `ToolResult` 增加 `details`（机器可读明细）、`structured_content`（结构化正文）、`terminate`（终止信号）、`output_schema`（输出模式）；core 侧 `FinalizeOutcome::Terminate` 落地终止语义并补齐 `skip_tool_calls` 的 `tool_result` 配对，工具结果之后追加一条 `user_multimodal` 消息承载图片；`AgentStreamEvent::ToolExecuted` 同步新增 `details` 字段供 GUI 使用。
+- **`read_file` 直接读图**（`crates/sinocode-tools/src/executor/read_file.rs`、`crates/sinocode-tools/src/executor/mod.rs`、`crates/sinocode-tools/src/registry/mod.rs`）：图片文件此前只能返回「二进制/不可读」，模型无法看图。现在按 3MB 上限读入并以 `with_image` 附带 base64 数据，同时在 `details.kind = "image"` 里标注，超限则明确回执而不是静默降级。
+- **命令输出契约**（`crates/sinocode-tools/src/executor/run_command.rs`、`crates/sinocode-tools/src/executor/output_spool.rs`、`crates/sinocode-tools/src/executor/impl_background.rs`、`crates/sinocode-tools/src/executor/impl_mcp_undo.rs`）：命令结果统一附带 `exit_code` / `wall_time_ms` / `truncated` / `full_output_path` / `background`；输出超长的部分由 `OutputSpool` 落盘到 `.sinocode/cmd-output/` 并给出全文路径，模型与用户都可继续检索，不再只是一句「输出已截断」。`run_command` 另支持 `output_schema`，让调用方声明期望的结构化输出。
+- **GUI 工具卡片改为注册表驱动**（`gui/src/utils/toolRegistry.ts`（新）、`gui/src/components/chat/tool-details.tsx`（新）、`gui/src/components/chat/message-item.tsx`、`gui/src/components/ChatPanel.tsx`、`gui/src/utils/chatTransformers.ts`）：此前「哪些工具算文件编辑」「哪些工具显示 Diff 提示」「子代理卡片明细」「多文件改动列表」「running 卡片超时阈值」散落在三个文件里，且文件编辑名单存在两份拷贝。现在集中到工具注册表（文件编辑能力、Diff 提示、running 超时）与详情渲染注册表（`body` / `expanded` 两个插槽，按 `tool_name` 注册）；新增工具只需注册一次，不再同时改三处。原有的 `chat/constants.ts` 与 `chatTransformers` 内的重复名单随之删除。
+
+### 修复
+
+- **Anthropic 图片消息被拼成错误形状**（`crates/sinocode-models/src/provider/anthropic.rs`）：图片此前被序列化为普通文本块，模型侧收不到图。现在按 Anthropic 原生 `ContentBlock` 形状输出（`type: "image"` + `source.type: "base64"`）。
+- **Gemini `functionResponse.name` 误用 tool_call_id**（`crates/sinocode-models/src/provider/gemini.rs`）：回填函数响应时 `name` 填的是调用 ID 而非函数名，Gemini 端按名字匹配不到工具。现在统一使用函数名。
+
+### 重构
+
+- **`context` 与 `agent` 模块拆分**（`crates/sinocode-core/src/context/budgets.rs`（新）、`crates/sinocode-core/src/context/mod.rs`、`crates/sinocode-core/src/agent/heuristics.rs`（新）、`crates/sinocode-core/src/agent/mod.rs`）：压缩相关常量与三个阈值函数收进 `context/budgets`，`context/mod.rs` 只保留重导出；`agent/mod.rs` 中五段纯函数/常量（约 1400 行）机械外移到 `agent/heuristics`，主文件由 4524 行降到 3128 行，行为不变。
+- **Provider 一致性测试**（`crates/sinocode-models/src/provider/tests.rs`）：为五个 Provider 补上同一组请求/响应形状断言，覆盖文本、工具调用、图片与函数响应，防止各 Provider 的序列化再次漂移（上述两处 bug 即由这组测试发现）。
+
+验证：`cargo check --workspace` 通过；`cargo test -p sinocode-core --lib` 2330 项通过；GUI `tsc --noEmit` 通过、`vitest run` 453 项通过（含新增工具注册表与详情渲染测试）。
+
 ## [1.0.544] — 2026-11-03
 
 两项架构层改进（对齐 Pi 的会话模型与命令面）：会话持久化从「线性消息数组」升级为**条目级日志**（树形分支 + 压缩 + 上下文编辑 + 标签，JSONL v2），并支持直接导入 Pi v1–v3 会话；斜杠命令目录上移到 core，成为 TUI / REPL / GUI 的**单一事实源**，GUI 里此前「列得出、按不动」的命令真正接通。

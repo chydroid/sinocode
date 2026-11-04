@@ -176,6 +176,7 @@ impl AgentLoop {
                 result: text.clone(),
                 is_error: !c.outcome.success,
                 async_pending: false,
+                details: None,
             })
             .await;
 

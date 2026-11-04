@@ -422,46 +422,16 @@ impl AnthropicProvider {
                 }
                 "user" => {
                     // 检查内容是否包含多模态块（图像等）
-                    let content_value = match &m.content {
-                        MessageContent::Blocks(blocks) => {
-                            let has_image = blocks
-                                .iter()
-                                .any(|b| matches!(b, ContentBlock::Image { .. }));
-                            if has_image && self.supports_images() {
-                                // 转换为 OpenAI 多模态格式
-                                let parts: Vec<serde_json::Value> = blocks.iter().filter_map(|block| {
-                                    match block {
-                                        ContentBlock::Text { text } => {
-                                            Some(serde_json::json!({"type": "text", "text": text}))
-                                        }
-                                        ContentBlock::Image { source } => {
-                                            match source {
-                                                ImageSource::Base64 { media_type, data } => {
-                                                    Some(serde_json::json!({
-                                                        "type": "image_url",
-                                                        "image_url": {
-                                                            "url": format!("data:{};base64,{}", media_type, data)
-                                                        }
-                                                    }))
-                                                }
-                                                ImageSource::Url { url } => {
-                                                    Some(serde_json::json!({
-                                                        "type": "image_url",
-                                                        "image_url": {"url": url}
-                                                    }))
-                                                }
-                                            }
-                                        }
-                                        _ => None,
-                                    }
-                                }).collect();
-                                serde_json::Value::Array(parts)
-                            } else {
-                                serde_json::to_value(&m.content).unwrap_or(serde_json::Value::Null)
-                            }
-                        }
-                        _ => serde_json::to_value(&m.content).unwrap_or(serde_json::Value::Null),
-                    };
+                    // 直接用本仓库 ContentBlock 的原生序列化形状：Text →
+                    // `{"type":"text","text":...}`、Image → `{"type":"image",
+                    // "source":{"type":"base64","media_type":...,"data":...}}`，正是
+                    // Anthropic Messages API 要求的格式。
+                    //
+                    // 此前这里手工转成 OpenAI 的 `image_url`（data URL），发给
+                    // Anthropic 会被 400 拒绝；工具图片直读（read_file）上线后
+                    // 该路径必然会走到。P3 一致性用例 test_anthropic_contract_consistency 覆盖。
+                    let content_value =
+                        serde_json::to_value(&m.content).unwrap_or(serde_json::Value::Null);
                     result.push(serde_json::json!({
                         "role": "user",
                         "content": content_value,

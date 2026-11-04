@@ -89,9 +89,16 @@ impl AgentLoop {
                         exec_result.content.clone().unwrap_or_default(),
                     )
                     .await;
+                // 结构化结果并入模型可见文本（形状见 Tool::output_schema）
+                let content = Self::merge_structured_content(
+                    content,
+                    exec_result.structured_content.as_ref(),
+                );
 
                 self.messages
                     .push(ChatMessage::tool_result(&tc.id, &content));
+                // 图片单独以 user 多模态消息投递（tool 消息不能带图片块）
+                self.push_tool_result_images(tool_name, &exec_result.images);
 
                 self.record_tool_result_effects(
                     tc,
@@ -107,6 +114,10 @@ impl AgentLoop {
                 if self.tool_failure_limit_reached() {
                     self.push_tool_failure_limit_notice();
                     return FinalizeOutcome::LimitReached;
+                }
+                // 工具声明终止（如提问/提交计划）：不再执行本批次剩余调用
+                if exec_result.terminate {
+                    return FinalizeOutcome::Terminate;
                 }
                 FinalizeOutcome::Continue
             }
@@ -223,6 +234,7 @@ impl AgentLoop {
                 result: text,
                 is_error: false,
                 async_pending: true,
+                details: None,
             })
             .await;
         true
@@ -598,6 +610,80 @@ impl AgentLoop {
         }
     }
 
+    /// 把工具返回的结构化结果并入模型可见文本。
+    ///
+    /// 自然语言摘要仍然保留在前，JSON 追加在后——模型既能读到解释，也能解析
+    /// 精确字段（退出码、行号等）而不必从散文里猜。`None` 时原样返回。
+    pub(crate) fn merge_structured_content(
+        content: String,
+        structured: Option<&serde_json::Value>,
+    ) -> String {
+        match structured {
+            Some(v) => format!("{}\n\n[structured_content]\n{}", content, v),
+            None => content,
+        }
+    }
+
+    /// 把工具返回的图片作为一条 user 多模态消息追加到历史。
+    ///
+    /// OpenAI 兼容协议规定 tool 角色消息的内容只能是字符串，不能携带图片块；
+    /// 因此图片必须紧跟在 tool_result 之后以 user 消息投递（Anthropic 的
+    /// tool_result 同样允许后续 user 消息）。图片为空时不产生任何消息。
+    pub(crate) fn push_tool_result_images(&mut self, tool_name: &str, images: &[ToolImage]) {
+        if images.is_empty() {
+            return;
+        }
+        let caption = format!(
+            "[{} 返回的图片（共 {} 张），请直接查看]",
+            tool_name,
+            images.len()
+        );
+        let pairs: Vec<(String, String)> = images
+            .iter()
+            .map(|img| (img.media_type.clone(), img.data.clone()))
+            .collect();
+        self.messages
+            .push(ChatMessage::user_multimodal(&caption, pairs));
+    }
+
+    /// 放弃剩余工具调用：为每个调用补一条 tool_result，避免悬空。
+    ///
+    /// 协议要求每个 tool_call 必须有且仅有一条 tool 消息；提前 `break` 会让
+    /// 后续调用悬空，下一轮请求被服务端以 400 拒绝。
+    ///
+    /// `started_indices` 用于 CLI 路径：它在执行前就已为整批调用发过
+    /// `ToolCallStarted`，因此这里必须为已发过的事件配对补发
+    /// `ToolCallFinished`（`start_idx` 为 `remaining[0]` 在该批中的绝对下标）；
+    /// GUI 串行路径是「执行前才发 Started」，剩余调用从未开始，传 `None` 即可。
+    pub(crate) async fn skip_tool_calls(
+        &mut self,
+        remaining: &[ToolCall],
+        start_idx: usize,
+        started_indices: Option<&HashSet<usize>>,
+        reason: &str,
+    ) {
+        for (offset, tc) in remaining.iter().enumerate() {
+            self.messages
+                .push(ChatMessage::tool_result(&tc.id, reason.to_string()));
+            let was_started = started_indices
+                .map(|set| set.contains(&(start_idx + offset)))
+                .unwrap_or(false);
+            if was_started {
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::ToolCallFinished {
+                        call_id: tc.id.clone(),
+                        tool_name: tc.function.name.clone(),
+                        success: false,
+                        duration_ms: 0,
+                        error_message: Some(reason.to_string()),
+                        recoverable: true,
+                    })
+                    .await;
+            }
+        }
+    }
+
     /// E2: Mistake Limits 检查（是否达到连续失败上限）。
     ///
     /// 提示语由 [`push_tool_failure_limit_notice`](Self::push_tool_failure_limit_notice)
@@ -632,5 +718,26 @@ impl AgentLoop {
             e,
             ToolError::PermissionDenied(_) | ToolError::RequiresApproval(_)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 结构化结果只在存在时追加，且保留原有自然语言摘要（模型两种都能用）。
+    #[test]
+    fn merge_structured_content_appends_json_only_when_present() {
+        let content = "退出码 0，耗时 12ms".to_string();
+        assert_eq!(
+            AgentLoop::merge_structured_content(content.clone(), None),
+            content
+        );
+
+        let json = serde_json::json!({"exit_code": 0, "wall_time_ms": 12});
+        let merged = AgentLoop::merge_structured_content(content.clone(), Some(&json));
+        assert!(merged.starts_with(&content), "自然语言摘要必须保留在前");
+        assert!(merged.contains("[structured_content]"));
+        assert!(merged.contains("\"exit_code\":0"));
     }
 }

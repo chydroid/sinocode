@@ -908,6 +908,7 @@ impl ReplSession {
                         result,
                         is_error,
                         async_pending,
+                        ..
                     } => {
                         // v1.0.384：run_single 路径现在同时发 ToolCallFinished，
                         // 失败原因统一由 Finished 分支打印一次，此处错误时不再重复输出。

@@ -10,6 +10,7 @@ import {
   isTaskSummaryContent,
   isInterruptSummaryContent,
 } from "./summary";
+import { isFileEditingTool, toolRunningTimeoutMs } from "./toolRegistry";
 
 /// v1.0.280：将耗时毫秒格式化为 `，耗时：MM分SS秒`（秒零填充两位，便于读秒）。
 /// 无耗时或为 0 时返回空串，不追加任何后缀。
@@ -362,19 +363,6 @@ export function getMessageAnchorId(item: ChatDisplayItem): string | null {
 // #5 编辑冲突检测：file→edits 追踪
 // ============================================================================
 
-/// 会修改文件内容/结构的工具名集合（与前端 ChatPanel 的 FILE_EDITING_TOOLS 保持一致）
-export const FILE_EDITING_TOOL_NAMES = new Set<string>([
-  "write_file",
-  "edit_file",
-  "multi_edit",
-  "multi_file_edit",
-  "hash_edit",
-  "syntax_aware_edit",
-  "insert_at_line",
-  "replace_lines",
-  "delete_file",
-]);
-
 export interface FileEditWarning {
   /// 触发警告的编辑工具调用的 call_id
   callId: string;
@@ -435,7 +423,7 @@ export function computeFileEditWarnings(
 
   for (const item of items) {
     if (item.type !== "tool_call") continue;
-    if (!FILE_EDITING_TOOL_NAMES.has(item.tool_name)) continue;
+    if (!isFileEditingTool(item.tool_name)) continue;
     const callId = item.call_id || "";
     const files = filePathsOfTool(item);
     for (const file of files) {
@@ -664,25 +652,6 @@ function markRunningToolsInterrupted(items: ChatDisplayItem[]): void {
 /// 前端超时兜底：将运行时长超过 maxAgeMs 的 running 工具卡片标记为 interrupted。
 /// 后端工具调用可能因事件丢失/执行挂起而永不发送 tool_call_finished，导致卡片永久"运行中"。
 /// 无变化时返回原数组引用，避免触发不必要的重渲染。
-/**
- * 判定某工具是否为「天然长耗时」工具。
- *
- * v1.0.436 P0 修复背景：此前所有 running 工具统一按 150s 判超时，而
- * `run_subagents_parallel` 整批实测耗时 336s / 400s（日志 ToolCallFinished
- * duration_ms=336783 / 400735），远超阈值 → 子代理**仍在正常执行**却被前端
- * 抢先标成「已中断」，用户看到的是全部中断、且无任何原因。
- * 这类工具必须给足时间（后端批级墙钟 1200s + 收尾余量）。
- */
-function isLongRunningTool(toolName: string): boolean {
-  return toolName === "run_subagents_parallel" || toolName === "task";
-}
-
-/** 长耗时工具的超时阈值：后端批级墙钟 1200s，留 300s 收尾余量。 */
-const LONG_RUNNING_TOOL_MAX_AGE_MS = 1_500_000;
-
-/** run_command 收尾余量：工具自身 timeout_ms 之外再给 60s，避免临界点误判。 */
-const RUN_COMMAND_TIMEOUT_MARGIN_MS = 60_000;
-
 /** 读取工具调用参数（tool_args 可能是 JSON 字符串或已解析对象）。 */
 function toolArgsObject(item: ToolCallDisplayItem): Record<string, unknown> | null {
   if (typeof item.tool_args === "string") {
@@ -701,23 +670,13 @@ function toolArgsObject(item: ToolCallDisplayItem): Record<string, unknown> | nu
 /**
  * 单次工具调用允许的最长 running 时长。
  *
- * - 子代理类：批级墙钟 1200s + 余量（见上）；
- * - `run_command`：工具自己声明了 `timeout_ms` 时，后端**合法地**会一直跑到该时限
- *   （到期后按 `timeout_to_background` 转后台，进程不终止）。此前统一按 150s 判定，
- *   实测 `timeout_ms=600000` 的命令跑到 ~9 分钟仍在正常执行，卡片却被提前标成
- *   「已中断」——用户看到的"中断"其实是前端误判。此处按声明时限 + 余量放宽；
- * - 其它工具：沿用调用方给的默认阈值（MCP 默认 120s → 150s）。
+ * 各工具的差异（子代理批级墙钟 1200s、`run_command` 自带 `timeout_ms` 的放宽）
+ * 由展示注册表（`utils/toolRegistry`）提供，此处只负责「未注册则用默认值」。
  */
 function staleMaxAgeMsOf(item: ToolCallDisplayItem, defaultMaxAgeMs: number): number {
-  if (isLongRunningTool(item.tool_name)) return LONG_RUNNING_TOOL_MAX_AGE_MS;
-  if (item.tool_name === "run_command") {
-    const args = toolArgsObject(item);
-    const declared = Number(args?.timeout_ms);
-    if (Number.isFinite(declared) && declared > 0) {
-      return Math.max(defaultMaxAgeMs, declared + RUN_COMMAND_TIMEOUT_MARGIN_MS);
-    }
-  }
-  return defaultMaxAgeMs;
+  return (
+    toolRunningTimeoutMs(item.tool_name, toolArgsObject(item), defaultMaxAgeMs) ?? defaultMaxAgeMs
+  );
 }
 
 export function markStaleRunningTools(

@@ -189,7 +189,7 @@ impl WenxinProvider {
     }
 
     /// 将通用 ChatMessage 转换为文心 API 格式
-    fn convert_messages(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+    pub(super) fn convert_messages(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
         let mut result = Vec::new();
         for m in messages {
             match m.role.as_str() {

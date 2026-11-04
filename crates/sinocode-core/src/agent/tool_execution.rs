@@ -1961,8 +1961,15 @@ impl AgentLoop {
                                     exec_result.content.clone().unwrap_or_default(),
                                 )
                                 .await;
+                            // 结构化结果并入模型可见文本（形状见 Tool::output_schema）
+                            let result_content = Self::merge_structured_content(
+                                result_content,
+                                exec_result.structured_content.as_ref(),
+                            );
                             self.messages
                                 .push(ChatMessage::tool_result(&tc.id, &result_content));
+                            // 图片单独以 user 多模态消息投递（tool 消息不能带图片块）
+                            self.push_tool_result_images(&tool_name, &exec_result.images);
 
                             let _ = self
                                 .event_tx
@@ -1971,6 +1978,7 @@ impl AgentLoop {
                                     result: result_content.clone(),
                                     is_error: !exec_result.success,
                                     async_pending: false,
+                                    details: exec_result.details.clone(),
                                 })
                                 .await;
 
@@ -2014,29 +2022,26 @@ impl AgentLoop {
                             .await;
 
                             if self.tool_failure_limit_reached() {
-                                let abort_msg =
-                                    "[工具调用未执行：因前序工具连续失败，推理循环已终止]";
-                                for (remaining_idx, remaining) in
-                                    tool_calls.iter().enumerate().skip(idx + 1)
-                                {
-                                    self.messages
-                                        .push(ChatMessage::tool_result(&remaining.id, abort_msg));
-                                    // 已发 Started 的剩余调用必须配对 Finished
-                                    if started_indices.contains(&remaining_idx) {
-                                        let _ = self
-                                            .event_tx
-                                            .send(AgentStreamEvent::ToolCallFinished {
-                                                call_id: remaining.id.clone(),
-                                                tool_name: remaining.function.name.clone(),
-                                                success: false,
-                                                duration_ms: 0,
-                                                error_message: Some(abort_msg.to_string()),
-                                                recoverable: true,
-                                            })
-                                            .await;
-                                    }
-                                }
+                                self.skip_tool_calls(
+                                    &tool_calls[idx + 1..],
+                                    idx + 1,
+                                    Some(&started_indices),
+                                    "[工具调用未执行：因前序工具连续失败，推理循环已终止]",
+                                )
+                                .await;
                                 self.push_tool_failure_limit_notice();
+                                break;
+                            }
+
+                            // 工具声明终止：本批剩余调用不再执行，但必须补齐 tool_result
+                            if exec_result.terminate {
+                                self.skip_tool_calls(
+                                    &tool_calls[idx + 1..],
+                                    idx + 1,
+                                    Some(&started_indices),
+                                    "[工具调用未执行：前序工具声明终止本轮]",
+                                )
+                                .await;
                                 break;
                             }
                         }
@@ -2065,6 +2070,7 @@ impl AgentLoop {
                                     result: err_content.clone(),
                                     is_error: true,
                                     async_pending: false,
+                                    details: None,
                                 })
                                 .await;
 
@@ -2097,28 +2103,13 @@ impl AgentLoop {
                             .await;
 
                             if self.tool_failure_limit_reached() {
-                                let abort_msg =
-                                    "[工具调用未执行：因前序工具连续失败，推理循环已终止]";
-                                for (remaining_idx, remaining) in
-                                    tool_calls.iter().enumerate().skip(idx + 1)
-                                {
-                                    self.messages
-                                        .push(ChatMessage::tool_result(&remaining.id, abort_msg));
-                                    // 已发 Started 的剩余调用必须配对 Finished
-                                    if started_indices.contains(&remaining_idx) {
-                                        let _ = self
-                                            .event_tx
-                                            .send(AgentStreamEvent::ToolCallFinished {
-                                                call_id: remaining.id.clone(),
-                                                tool_name: remaining.function.name.clone(),
-                                                success: false,
-                                                duration_ms: 0,
-                                                error_message: Some(abort_msg.to_string()),
-                                                recoverable: true,
-                                            })
-                                            .await;
-                                    }
-                                }
+                                self.skip_tool_calls(
+                                    &tool_calls[idx + 1..],
+                                    idx + 1,
+                                    Some(&started_indices),
+                                    "[工具调用未执行：因前序工具连续失败，推理循环已终止]",
+                                )
+                                .await;
                                 self.push_tool_failure_limit_notice();
                                 break;
                             }

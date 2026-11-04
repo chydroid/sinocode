@@ -94,6 +94,16 @@ pub(super) async fn execute_read_file(
     let with_hashes = get_optional_bool_arg(args, "with_hashes").unwrap_or(false);
     let has_range = offset > 0 || limit.is_some();
 
+    // ── 图片直读：把图片作为多模态结果返回（不按文本解码）──
+    //
+    // 视觉模型能直接看图。若走文本路径，图片会在下面的二进制检测处被拒绝，
+    // 模型只能改用 script 读字节再手工 base64，几乎不可用。图片分支必须放在
+    // 「大小预检」**之前**：默认 max_file_read_size（256KB）的 8 倍预算会把
+    // 常见截图/照片全部误判为「超预算文本」。
+    if let Some(media_type) = image_media_type(&full_path) {
+        return read_image_file(&full_path, media_type).await;
+    }
+
     // ── 大小预检（防 OOM）+ 体积分流 ──
     // 文件不存在时跳过预检，由下方 read 的 NotFound 分支给出相似文件建议
     let mut file_len: Option<u64> = None;
@@ -398,6 +408,80 @@ pub(super) async fn execute_read_file(
     record_file_fingerprint(context, &full_path, &full_content);
 
     Ok(ToolExecutionResult::success("read_file", result_content))
+}
+
+/// 单张图片读取的字节上限。
+///
+/// base64 后体积约放大 1.33 倍，且图片会随每轮请求回放 —— 过大既费钱又容易
+/// 触发上下文溢出。3 MB 原始数据约 4 MB base64，仍低于 Anthropic 的
+/// 单图 5 MB 限制。超限时给出明确建议，而不是静默拒绝。
+const IMAGE_READ_MAX_BYTES: u64 = 3 * 1024 * 1024;
+
+/// 扩展名 → 视觉模型可消费的 MIME 类型（无法识别的格式返回 None，按文本处理）
+fn image_media_type(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// 把图片文件读成多模态结果。
+///
+/// `content` 只放一行元信息（文件名、格式、大小），图片本体挂在 `images` 上；
+/// AgentLoop 随后以一条 user 多模态消息投递图片（OpenAI 兼容协议的 tool 消息
+/// 不能携带图片块）。
+async fn read_image_file(
+    full_path: &Path,
+    media_type: &'static str,
+) -> ToolResult<ToolExecutionResult> {
+    let display_path = full_path.to_string_lossy();
+    let meta = tokio::fs::metadata(full_path)
+        .await
+        .map_err(|e| file_io_error("read_file", "读取图片", &display_path, &e))?;
+    let size_mb = meta.len() as f64 / (1024.0 * 1024.0);
+    if meta.len() > IMAGE_READ_MAX_BYTES {
+        return Err(ToolError::ExecutionFailed {
+            tool: "read_file".to_string(),
+            message: format!(
+                "图片 '{}' 大小约 {:.1} MB，超过 {} MB 单图上限。请先压缩/缩小分辨率后重试，\
+                 或改用 script 处理该文件。",
+                full_path.display(),
+                size_mb,
+                IMAGE_READ_MAX_BYTES / (1024 * 1024)
+            ),
+        });
+    }
+
+    let raw = tokio::fs::read(full_path)
+        .await
+        .map_err(|e| file_io_error("read_file", "读取图片", &display_path, &e))?;
+    let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &raw);
+    let file_name = full_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown");
+
+    Ok(ToolExecutionResult::success(
+        "read_file",
+        format!(
+            "[IMAGE_READ_META: file='{}', media_type={}, bytes={}]\n\
+                 图片已作为多模态内容随本次结果返回，可直接查看。",
+            file_name,
+            media_type,
+            raw.len()
+        ),
+    )
+    .with_image(ToolImage::new(media_type, data))
+    .with_details(serde_json::json!({
+        "kind": "image",
+        "path": display_path.as_ref(),
+        "media_type": media_type,
+        "bytes": raw.len(),
+    })))
 }
 
 /// read_file 的统一收尾：格式化行号 + 元信息头 + **分页续读信号**

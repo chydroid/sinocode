@@ -252,6 +252,11 @@ impl OutputSpool {
         ))
     }
 
+    /// 落盘文件路径（未落盘时为 None）；供结构化结果透出 full_output_path
+    pub(super) fn spill_path(&self) -> Option<&std::path::Path> {
+        self.path.as_deref()
+    }
+
     /// 渲染 + 落盘说明，供工具结果直接使用
     pub(super) fn render_with_note(&self) -> String {
         let mut out = self.render();
@@ -264,6 +269,22 @@ impl OutputSpool {
         }
         out
     }
+}
+
+/// 把一段完整输出直接写成一个落盘文件，返回路径（失败即 None，不影响命令结果）。
+///
+/// 非流式路径（无输出回调，如子代理）此前截断后全量直接丢失；有了这个入口，
+/// 它也能给出 `full_output_path`，让模型用 `read_file` 分页取回。
+pub(super) fn spill_text(spill_dir: &std::path::Path, content: &str) -> Option<PathBuf> {
+    if content.is_empty() {
+        return None;
+    }
+    std::fs::create_dir_all(spill_dir).ok()?;
+    prune_output_dir(spill_dir);
+    let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = spill_dir.join(format!("cmd-{}-{}.log", std::process::id(), seq));
+    std::fs::write(&path, content).ok()?;
+    Some(path)
 }
 
 /// 有界清理落盘目录：先删超过 `MAX_SPILL_AGE_HOURS` 的，再按修改时间淘汰

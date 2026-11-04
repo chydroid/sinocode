@@ -134,6 +134,7 @@ pub(super) async fn execute_run_command(
             shell_args.push(command.to_string());
             let shell_args: Vec<&str> = shell_args.iter().map(|s| s.as_str()).collect();
 
+            let sandbox_started = std::time::Instant::now();
             let output = sinocode_sandbox::os_sandbox::execute_in_sandbox(
                 os_sandbox_config,
                 &shell,
@@ -163,9 +164,16 @@ pub(super) async fn execute_run_command(
                 )
             };
 
-            return Ok(ToolExecutionResult::success(
-                "run_command",
-                format!("{}{}", cwd_fallback_note, result_content),
+            return Ok(attach_command_contract(
+                ToolExecutionResult::success(
+                    "run_command",
+                    format!("{}{}", cwd_fallback_note, result_content),
+                ),
+                output.exit_code,
+                sandbox_started.elapsed().as_millis() as u64,
+                false,
+                None,
+                false,
             ));
         }
     }
@@ -219,6 +227,7 @@ pub(super) async fn execute_run_command(
     // timeout 后仍会被 Job Object 回收）。select! 让 Agent 立即响应取消。
     let mut cmd_args = shell_prefix;
     cmd_args.push(command.to_string());
+    let cmd_started = std::time::Instant::now();
     let cmd_result = tokio::select! {
         biased;
         _ = context.cancellation_token.cancelled() => {
@@ -258,14 +267,31 @@ pub(super) async fn execute_run_command(
 
     // 先尝试诊断行提取，不够再回退到 smart truncate
     let decoded_stdout = crate::decode_output(&output.stdout);
+    let decoded_stderr = crate::decode_output(&output.stderr);
     let diagnostic = extract_diagnostic_lines(&decoded_stdout, 50_000);
     let stdout = if diagnostic.len() > 50_000 {
         truncate_output_smart(&diagnostic, 50_000)
     } else {
         diagnostic
     };
-    let stderr = truncate_output_smart(&crate::decode_output(&output.stderr), 10000);
+    let stderr = truncate_output_smart(&decoded_stderr, 10000);
     let exit_code = output.status.code().unwrap_or(-1);
+
+    // 非流式路径没有 OutputSpool 落盘，截断后全量会永久丢失 —— 此处补一次落盘，
+    // 让 `full_output_path` 与流式路径一样可用（子代理也走这条路径）。
+    let stdout_truncated = stdout != decoded_stdout;
+    let stderr_truncated = stderr != decoded_stderr;
+    let spill_dir = spill_dir_for(context);
+    let stdout_full_path = if stdout_truncated {
+        super::output_spool::spill_text(&spill_dir, &decoded_stdout)
+    } else {
+        None
+    };
+    let stderr_full_path = if stderr_truncated {
+        super::output_spool::spill_text(&spill_dir, &decoded_stderr)
+    } else {
+        None
+    };
 
     let result_content = if output.status.success() {
         if stderr.is_empty() {
@@ -281,9 +307,17 @@ pub(super) async fn execute_run_command(
     };
 
     // 即使命令执行失败（非零退出码），也返回成功的结果，将错误信息包含在内容中
-    Ok(ToolExecutionResult::success(
-        "run_command",
-        format!("{}{}", cwd_fallback_note, result_content),
+    let mut content = format!("{}{}", cwd_fallback_note, result_content);
+    content.push_str(&spill_note_for("stdout", stdout_full_path.as_deref()));
+    content.push_str(&spill_note_for("stderr", stderr_full_path.as_deref()));
+
+    Ok(attach_command_contract(
+        ToolExecutionResult::success("run_command", content),
+        Some(exit_code),
+        cmd_started.elapsed().as_millis() as u64,
+        stdout_truncated || stderr_truncated,
+        stdout_full_path.as_deref(),
+        false,
     ))
 }
 
@@ -324,6 +358,44 @@ fn spill_dir_for(context: &ToolContext) -> std::path::PathBuf {
         .join("cmd-output")
 }
 
+/// 为 run_command 结果补齐结构化契约字段（Pi bash 对齐：exitCode / wallTime /
+/// truncated / fullOutputPath）。
+///
+/// 同一份 JSON 同时充当两类消费者：`details` 给 UI 渲染命令卡片，
+/// `structured_content` 由 AgentLoop 并入模型可见文本，避免模型从散文里猜退出码。
+pub(super) fn attach_command_contract(
+    result: ToolExecutionResult,
+    exit_code: Option<i32>,
+    wall_time_ms: u64,
+    truncated: bool,
+    full_output_path: Option<&std::path::Path>,
+    background: bool,
+) -> ToolExecutionResult {
+    let contract = serde_json::json!({
+        "kind": "command",
+        "exit_code": exit_code,
+        "wall_time_ms": wall_time_ms,
+        "truncated": truncated,
+        "full_output_path": full_output_path.map(|p| p.to_string_lossy().to_string()),
+        "background": background,
+    });
+    result
+        .with_details(contract.clone())
+        .with_structured_content(contract)
+}
+
+/// 截断发生时，把完整输出落盘并把路径写进结果文本（模型据此分页取回）。
+fn spill_note_for(label: &str, path: Option<&std::path::Path>) -> String {
+    match path {
+        Some(p) => format!(
+            "[完整 {} 已写入 {}；需要时用 read_file 传该路径与 offset/limit 分页取回]\n",
+            label,
+            p.display()
+        ),
+        None => String::new(),
+    }
+}
+
 pub(super) async fn execute_run_command_streaming(
     command: &str,
     cwd: &Path,
@@ -333,6 +405,7 @@ pub(super) async fn execute_run_command_streaming(
     context: &ToolContext,
     executor: &ToolExecutor,
 ) -> ToolResult<ToolExecutionResult> {
+    let started = std::time::Instant::now();
     let mut cmd = command_no_window(shell);
     cmd.args(shell_args)
         .arg(command)
@@ -350,6 +423,9 @@ pub(super) async fn execute_run_command_streaming(
             child: Box<ProcessTreeChild>,
             stdout_content: String,
             stderr_content: String,
+            /// OutputSpool 的落盘文件（未越阈值时为 None）
+            stdout_full_path: Option<String>,
+            stderr_full_path: Option<String>,
         },
         Cancelled,
         // v1.0.445：原 TimedOut 变体已删除 —— 用户 timeout_ms 到期不再终止进程，
@@ -620,42 +696,65 @@ pub(super) async fn execute_run_command_streaming(
             child: Box::new(child),
             stdout_content: stdout_spool.render_with_note(),
             stderr_content: stderr_spool.render_with_note(),
+            stdout_full_path: stdout_spool
+                .spill_path()
+                .map(|p| p.to_string_lossy().to_string()),
+            stderr_full_path: stderr_spool
+                .spill_path()
+                .map(|p| p.to_string_lossy().to_string()),
         }
     }
     .await;
 
-    let (mut child, stdout_content, stderr_content) = match read_outcome {
-        ReadOutcome::Cancelled => {
-            return Ok(ToolExecutionResult::failure(
-                "run_command",
-                "命令被用户取消（已终止进程树）",
-            ));
-        }
-        ReadOutcome::ConvertedToBackground(launch, reason) => {
-            // v1.0.439：原先提示「可用 check_command 工具查询进度」，而该工具
-            // 已移除 —— 属于引导模型去调不存在工具的断链提示。
-            // 改为直接给出 PID 与日志路径，让模型用系统命令/read_file 完成。
-            // v1.0.445：措辞改为说明「进程仍在跑、每 60s 自动看护」，
-            // 避免模型误以为命令已被终止而重复发起同一个命令。
-            let mut res = ToolExecutionResult::success(
-                "run_command",
-                format!(
-                    "{}\n已自动转入后台执行（进程未被终止，仍在继续运行）。\n{}\n\
+    let spill_dir = spill_dir_for(context);
+    let (mut child, stdout_content, stderr_content, spool_stdout_path, spool_stderr_path) =
+        match read_outcome {
+            ReadOutcome::Cancelled => {
+                return Ok(ToolExecutionResult::failure(
+                    "run_command",
+                    "命令被用户取消（已终止进程树）",
+                ));
+            }
+            ReadOutcome::ConvertedToBackground(launch, reason) => {
+                // v1.0.439：原先提示「可用 check_command 工具查询进度」，而该工具
+                // 已移除 —— 属于引导模型去调不存在工具的断链提示。
+                // 改为直接给出 PID 与日志路径，让模型用系统命令/read_file 完成。
+                // v1.0.445：措辞改为说明「进程仍在跑、每 60s 自动看护」，
+                // 避免模型误以为命令已被终止而重复发起同一个命令。
+                let mut res = ToolExecutionResult::success(
+                    "run_command",
+                    format!(
+                        "{}\n已自动转入后台执行（进程未被终止，仍在继续运行）。\n{}\n\
                      系统会每 60 秒自动检查一次进度，直到命令执行完毕或出错。\n\
                      你可以继续做下一步动作；需要立刻查看结果时用 read_file 读上面的日志文件。",
-                    reason,
-                    format_background_launch(&launch, command, cwd)
-                ),
-            );
-            res.background_id = Some(launch.id);
-            return Ok(res);
-        }
-        ReadOutcome::Completed {
-            child,
-            stdout_content,
-            stderr_content,
-        } => (*child, stdout_content, stderr_content),
-    };
+                        reason,
+                        format_background_launch(&launch, command, cwd)
+                    ),
+                );
+                res.background_id = Some(launch.id);
+                return Ok(attach_command_contract(
+                    res,
+                    None,
+                    started.elapsed().as_millis() as u64,
+                    false,
+                    launch.log_path.as_deref(),
+                    true,
+                ));
+            }
+            ReadOutcome::Completed {
+                child,
+                stdout_content,
+                stderr_content,
+                stdout_full_path,
+                stderr_full_path,
+            } => (
+                *child,
+                stdout_content,
+                stderr_content,
+                stdout_full_path,
+                stderr_full_path,
+            ),
+        };
 
     // 正常等待进程退出，加超时防止守护进程等场景无限阻塞
     debug!("run_command: 输出流读取完毕，等待进程退出（5秒超时）");
@@ -695,24 +794,65 @@ pub(super) async fn execute_run_command_streaming(
     };
 
     // 截断输出
-    let stdout_truncated = truncate_output_smart(&stdout_content, 50000);
-    let stderr_truncated = truncate_output_smart(&stderr_content, 10000);
+    let stdout_rendered = truncate_output_smart(&stdout_content, 50000);
+    let stderr_rendered = truncate_output_smart(&stderr_content, 10000);
+    let was_truncated = stdout_rendered != stdout_content || stderr_rendered != stderr_content;
+
+    // 保证「截断了就一定有可取回的全量」：OutputSpool 只在越过 512KB 才落盘，
+    // 但模型只看 50KB —— 50KB~512KB 这一段此前截断后无处取回。未落盘时补写一份。
+    let mut full_path_notes = String::new();
+    let stdout_full_path = if stdout_rendered != stdout_content {
+        match spool_stdout_path {
+            Some(p) => Some(PathBuf::from(p)),
+            None => {
+                let p = super::output_spool::spill_text(&spill_dir, &stdout_content);
+                if p.is_some() {
+                    full_path_notes.push_str(&spill_note_for("stdout", p.as_deref()));
+                }
+                p
+            }
+        }
+    } else {
+        None
+    };
+    let stderr_full_path = if stderr_rendered != stderr_content {
+        match spool_stderr_path {
+            Some(p) => Some(PathBuf::from(p)),
+            None => {
+                let p = super::output_spool::spill_text(&spill_dir, &stderr_content);
+                if p.is_some() {
+                    full_path_notes.push_str(&spill_note_for("stderr", p.as_deref()));
+                }
+                p
+            }
+        }
+    } else {
+        None
+    };
 
     let result_content = if exit_code == 0 {
-        if stderr_truncated.is_empty() {
-            stdout_truncated
+        if stderr_rendered.is_empty() {
+            stdout_rendered
         } else {
-            format!("{}\n[stderr] {}", stdout_truncated, stderr_truncated)
+            format!("{}\n[stderr] {}", stdout_rendered, stderr_rendered)
         }
     } else {
         format!(
             "命令退出码: {}\n[stdout] {}\n[stderr] {}",
-            exit_code, stdout_truncated, stderr_truncated
+            exit_code, stdout_rendered, stderr_rendered
         )
     };
+    let result_content = format!("{}{}", result_content, full_path_notes);
 
     // 即使命令执行失败（非零退出码），也返回成功的结果，将错误信息包含在内容中
-    Ok(ToolExecutionResult::success("run_command", result_content))
+    Ok(attach_command_contract(
+        ToolExecutionResult::success("run_command", result_content),
+        Some(exit_code),
+        started.elapsed().as_millis() as u64,
+        was_truncated,
+        stdout_full_path.as_deref().or(stderr_full_path.as_deref()),
+        false,
+    ))
 }
 
 // =============================================================================

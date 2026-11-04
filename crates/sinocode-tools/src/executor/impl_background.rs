@@ -15,6 +15,7 @@ impl ToolExecutor {
         &self,
         args: &serde_json::Value,
     ) -> ToolResult<ToolExecutionResult> {
+        let started = std::time::Instant::now();
         let command = match get_string_arg(args, "command") {
             Ok(cmd) => cmd,
             Err(_) => {
@@ -81,14 +82,20 @@ impl ToolExecutor {
         loop {
             // 检查取消信号
             if self.context.cancellation_token.is_cancelled() {
-                return Ok(ToolExecutionResult::success(
-                    "run_command",
-                    format!(
-                        "命令被用户取消，但后台进程仍在运行 (ID: {})\n\
-                         使用 check_command 工具查询状态，或 kill_background_command 终止。\n\
-                         命令: {}",
-                        bg_id, command
+                return Ok(super::run_command::attach_command_contract(
+                    ToolExecutionResult::success(
+                        "run_command",
+                        format!(
+                            "命令被用户取消，但后台进程仍在运行 (ID: {})\n\
+                             命令仍在后台继续执行。\n命令: {}",
+                            bg_id, command
+                        ),
                     ),
+                    None,
+                    started.elapsed().as_millis() as u64,
+                    false,
+                    self.background_log_path(bg_id).as_deref(),
+                    true,
                 ));
             }
 
@@ -153,7 +160,14 @@ impl ToolExecutor {
                     howto,
                     partial_output
                 );
-                return Ok(ToolExecutionResult::success("run_command", msg));
+                return Ok(super::run_command::attach_command_contract(
+                    ToolExecutionResult::success("run_command", msg),
+                    None,
+                    started.elapsed().as_millis() as u64,
+                    false,
+                    self.background_log_path(bg_id).as_deref(),
+                    true,
+                ));
             }
 
             // 检查进程是否已完成
@@ -195,17 +209,33 @@ impl ToolExecutor {
                         if let Err(e) = self.remove_background_process(bg_id).await {
                             tracing::warn!("清理后台进程注册条目失败: bg_id={}, err={}", bg_id, e);
                         }
-                        return Ok(ToolExecutionResult::success("run_command", content));
+                        let truncated = info.exit_code.is_some_and(|c| c != 0)
+                            && (info.stdout.len() > 50_000 || info.stderr.len() > 10_000);
+                        return Ok(super::run_command::attach_command_contract(
+                            ToolExecutionResult::success("run_command", content),
+                            info.exit_code,
+                            started.elapsed().as_millis() as u64,
+                            truncated,
+                            self.background_log_path(bg_id).as_deref(),
+                            true,
+                        ));
                     }
                 }
                 Err(_) => {
                     // 查询失败（进程可能已被回收），返回转后台消息
-                    return Ok(ToolExecutionResult::success(
-                        "run_command",
-                        format!(
-                            "命令已转后台执行 (ID: {})\n使用 check_command 工具查询状态。\n命令: {}",
-                            bg_id, command
+                    return Ok(super::run_command::attach_command_contract(
+                        ToolExecutionResult::success(
+                            "run_command",
+                            format!(
+                                "命令已转后台执行 (ID: {})\n使用 check_command 工具查询状态。\n命令: {}",
+                                bg_id, command
+                            ),
                         ),
+                        None,
+                        started.elapsed().as_millis() as u64,
+                        false,
+                        self.background_log_path(bg_id).as_deref(),
+                        true,
                     ));
                 }
             }

@@ -170,6 +170,14 @@ pub struct Tool {
     /// 参数定义（JSON Schema 格式）
     pub parameters: serde_json::Value,
 
+    /// 结构化输出 Schema（JSON Schema，可选）。
+    ///
+    /// 描述 [`ToolExecutionResult::structured_content`] 的形状，供上层校验与
+    /// 前端按工具类型渲染。**不会随工具定义发给模型**（模型只看到
+    /// name / description / parameters，见 `sinocode_core::convert::tool_to_definition`）。
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub output_schema: Option<serde_json::Value>,
+
     /// 工具分类
     pub category: ToolCategory,
 
@@ -257,6 +265,7 @@ impl Tool {
             name: name.into(),
             description: description.into(),
             parameters: serde_json::json!({}),
+            output_schema: None,
             category,
             risk_level,
             parallelizable: true,
@@ -345,6 +354,12 @@ impl Tool {
         guidelines: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
         self.usage_guidelines = guidelines.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// 声明结构化输出 Schema（JSON Schema）
+    pub fn with_output_schema(mut self, schema: serde_json::Value) -> Self {
+        self.output_schema = Some(schema);
         self
     }
 }
@@ -570,6 +585,28 @@ pub struct ToolExecutionResult {
     /// 额外元数据
     pub metadata: HashMap<String, String>,
 
+    /// 结构化细节（可选，供 UI / 观察者消费，**不进入模型上下文**）。
+    ///
+    /// 与 [`Self::metadata`]（扁平字符串键值）不同，这里可以携带任意 JSON
+    /// 结构（退出码、耗时、变更文件列表等），供前端按工具类型渲染卡片。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
+
+    /// 机器可读的结构化结果（可选）。
+    ///
+    /// 存在时由 AgentLoop 以 JSON 文本追加进模型可见的工具结果（与自然语言
+    /// 摘要并存），让模型能解析精确字段而不必从散文里猜。
+    /// 形状由 [`Tool::output_schema`] 声明。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_content: Option<serde_json::Value>,
+
+    /// 执行后是否终止当前工具循环（Pi 的 `terminate`）。
+    ///
+    /// 置为 true 时，本批次剩余的工具调用不再执行，控制权直接回到模型收尾。
+    /// 供「提问 / 提交计划 / 等待用户输入」这类必须中断后续动作的工具使用。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminate: bool,
+
     /// 结果标题（可选，供 UI 展示）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -619,6 +656,9 @@ impl ToolExecutionResult {
             error: None,
             duration_ms: 0,
             metadata: HashMap::new(),
+            details: None,
+            structured_content: None,
+            terminate: false,
             title: None,
             images: Vec::new(),
             background_id: None,
@@ -635,6 +675,9 @@ impl ToolExecutionResult {
             error: Some(error.into()),
             duration_ms: 0,
             metadata: HashMap::new(),
+            details: None,
+            structured_content: None,
+            terminate: false,
             title: None,
             images: Vec::new(),
             background_id: None,
@@ -742,6 +785,24 @@ impl ToolExecutionResult {
     /// 添加多张图片
     pub fn with_images(mut self, images: Vec<ToolImage>) -> Self {
         self.images.extend(images);
+        self
+    }
+
+    /// 附加结构化细节（仅 UI / 观察者可见，不进入模型上下文）
+    pub fn with_details(mut self, details: serde_json::Value) -> Self {
+        self.details = Some(details);
+        self
+    }
+
+    /// 附加机器可读的结构化结果（会并入模型可见的工具结果文本）
+    pub fn with_structured_content(mut self, content: serde_json::Value) -> Self {
+        self.structured_content = Some(content);
+        self
+    }
+
+    /// 标记执行后终止当前工具循环
+    pub fn with_terminate(mut self) -> Self {
+        self.terminate = true;
         self
     }
 }
