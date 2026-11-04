@@ -622,6 +622,9 @@ pub struct BedrockSseStream {
     output_tokens: u32,
     /// 停止原因
     stop_reason: Option<String>,
+    /// 一个 SSE 事件可能含多组 `event:` + 多条 `data:` 行，解析出的结果先入队，
+    /// 每次 poll 只产出一条（对齐 OpenAiSseStream 的 pending_chunks）。
+    pending_results: std::collections::VecDeque<ModelResult<ChatStreamChunk>>,
 }
 
 impl BedrockSseStream {
@@ -637,6 +640,7 @@ impl BedrockSseStream {
             input_tokens: 0,
             output_tokens: 0,
             stop_reason: None,
+            pending_results: std::collections::VecDeque::new(),
         }
     }
 
@@ -825,6 +829,10 @@ impl Stream for BedrockSseStream {
         let mut iterations = 0usize;
 
         loop {
+            // 先消费积压结果，再判 done：同事件里的多条 chunk 必须全部产出
+            if let Some(result) = this.pending_results.pop_front() {
+                return Poll::Ready(Some(result));
+            }
             if this.done {
                 return Poll::Ready(None);
             }
@@ -837,24 +845,17 @@ impl Stream for BedrockSseStream {
 
             if let Some(event_text) = extract_sse_event(&mut this.buffer) {
                 iterations += 1;
-                let mut event_type = "";
-                let mut data = "";
-
-                for line in event_text.lines() {
-                    if let Some(et) = line.strip_prefix("event: ") {
-                        event_type = et.trim();
-                    } else if let Some(d) = line.strip_prefix("data: ") {
-                        data = d.trim();
+                // 按 `event:` 切组、逐组解析全部 `data:` 行（含 \n 拼接 +
+                // 逐行兜底）。旧实现的标量 event_type/data 只留最后一组，
+                // messageStop / metadata 与前面的 contentBlockDelta 同处一个
+                // `\n\n` 块时会被静默丢弃。
+                for (event_type, payloads) in sse_event_groups(&event_text) {
+                    let results =
+                        parse_sse_payloads(&payloads, |data| this.parse_event(event_type, data));
+                    for result in results {
+                        this.pending_results.push_back(result);
                     }
                 }
-
-                if !data.is_empty() {
-                    if let Some(result) = this.parse_event(event_type, data) {
-                        return Poll::Ready(Some(result));
-                    }
-                    continue;
-                }
-
                 continue;
             }
 

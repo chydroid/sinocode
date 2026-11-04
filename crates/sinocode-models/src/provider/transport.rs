@@ -16,6 +16,111 @@ pub(super) fn extract_sse_event(buffer: &mut String) -> Option<String> {
     Some(event_text)
 }
 
+/// 取出一个 SSE 事件里的全部 `data:` 载荷。
+///
+/// SSE 规范允许 `data: {...}` 与 `data:{...}`（冒号后一个空格可选），且同一事件里
+/// 多条 `data:` 行按规范须用 `\n` 拼接成一个载荷。`event:` / `id:` / `retry:` /
+/// 注释行（`:` 开头）与空 `data:` 行都跳过。
+///
+/// 此前 Anthropic / Bedrock / Gemini / Wenxin 各自用 `strip_prefix("data: ")` 且只取
+/// 一行（标量覆盖或首次命中即 `return`）：同一事件里的其余 `data:` 行会被静默丢弃，
+/// 聚合网关把多条事件塞进同一 `\n\n` 块时就会丢文本 / 丢工具参数。与
+/// [`OpenAiSseStream`](super::openai::OpenAiSseStream) 的 `parse_event_payloads` 同口径。
+pub(super) fn sse_data_payloads(event_text: &str) -> Vec<&str> {
+    event_text
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("data:")?;
+            let payload = rest
+                .strip_prefix(' ')
+                .unwrap_or(rest)
+                .trim_end_matches('\r')
+                .trim();
+            (!payload.is_empty()).then_some(payload)
+        })
+        .collect()
+}
+
+/// 按 `event:` 行把一个 SSE 事件切成「(事件类型, 该组全部 data 载荷)」序列。
+///
+/// 规范上一个事件只有一种 event 类型、其 data 行拼成一个载荷；但聚合网关会把
+/// 多个带各自 `event:` 的子事件合并进同一个 `\n\n` 块（Anthropic / Bedrock
+/// 的 `event:` + `data:` 形态）。旧实现用标量 `event_type` / `data`，最后一条
+/// `data` 会与最后一条 `event` 配对、前面的全部丢失。这里切组后逐组解析，
+/// 保证顺序与配对都不丢。
+pub(super) fn sse_event_groups<'a>(event_text: &'a str) -> Vec<(&'a str, Vec<&'a str>)> {
+    let mut groups: Vec<(&'a str, Vec<&'a str>)> = Vec::new();
+    let mut current_event: &'a str = "";
+    let mut current_payloads: Vec<&'a str> = Vec::new();
+
+    for line in event_text.lines() {
+        if let Some(et) = line.strip_prefix("event:") {
+            // 只在遇到新 `event:` 且当前组已有载荷时才切组；
+            // 否则（组开头的连续 event: 行）只更新类型，避免造出空组。
+            if !current_payloads.is_empty() {
+                groups.push((
+                    std::mem::take(&mut current_event),
+                    std::mem::take(&mut current_payloads),
+                ));
+            }
+            current_event = et
+                .strip_prefix(' ')
+                .unwrap_or(et)
+                .trim_end_matches('\r')
+                .trim();
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            let payload = rest
+                .strip_prefix(' ')
+                .unwrap_or(rest)
+                .trim_end_matches('\r')
+                .trim();
+            if !payload.is_empty() {
+                current_payloads.push(payload);
+            }
+        }
+    }
+    if !current_payloads.is_empty() {
+        groups.push((current_event, current_payloads));
+    }
+    groups
+}
+
+/// 同一组的多条 `data:` 行：先按 SSE 规范用 `\n` 拼接后解析；拼接结果不是合法
+/// JSON 再逐行兜底（部分网关把多条**完整** JSON 直接塞进同一事件）。
+///
+/// 返回所有成功解析出的结果；任一行都不会被静默吞掉（解析错误本身会作为
+/// `Some(Err(..))` 结果入队，合法但无需产出的事件则没有结果）。与 OpenAI 侧
+/// `parse_event_payloads` 的行为一致。
+///
+/// 之所以要单独校验「拼接串是否合法 JSON」而不能只看 `parse` 是否返回
+/// `Some`：这些 provider 的 `parse_event` 对非法 JSON 返回的是
+/// `Some(Err(ParseError))`，若把它当成「拼接成功」就会带着错误提前返回、
+/// 跳过逐行兜底，反而把同事件里其余完整载荷全丢了。
+pub(super) fn parse_sse_payloads<T, F>(payloads: &[&str], mut parse: F) -> Vec<T>
+where
+    F: FnMut(&str) -> Option<T>,
+{
+    let mut results = Vec::new();
+    if payloads.is_empty() {
+        return results;
+    }
+    if payloads.len() > 1 {
+        let joined = payloads.join("\n");
+        if serde_json::from_str::<serde_json::Value>(&joined).is_ok() {
+            if let Some(value) = parse(&joined) {
+                results.push(value);
+            }
+            return results;
+        }
+    }
+    for payload in payloads {
+        if let Some(value) = parse(payload) {
+            results.push(value);
+        }
+    }
+    results
+}
+
 // =============================================================================
 // 带重试的 HTTP 请求
 // =============================================================================
@@ -739,5 +844,82 @@ mod retry_tests {
         assert_eq!(days_from_civil(1970, 1, 2), Some(1));
         // 2024-01-01
         assert_eq!(days_from_civil(2024, 1, 1), Some(19723));
+    }
+}
+
+#[cfg(test)]
+mod sse_helpers_tests {
+    use super::*;
+
+    #[test]
+    fn test_sse_data_payloads_accepts_optional_space_and_skips_non_data() {
+        let event = concat!(
+            ": comment\n",
+            "id: abc\n",
+            "event: content_block_delta\n",
+            "data: {\"a\":1}\n",
+            "data:{\"b\":2}\n",
+            "data:\n",
+            "data:   \n",
+        );
+        assert_eq!(
+            sse_data_payloads(event),
+            vec!["{\"a\":1}", "{\"b\":2}"],
+            "冒号后空格可选；空 data 行、注释、id、event 行都不应算载荷"
+        );
+    }
+
+    #[test]
+    fn test_sse_event_groups_pairs_each_event_with_its_own_data() {
+        let event = concat!(
+            "event: message_start\n",
+            "data: {\"m\":1}\n",
+            "event: content_block_delta\n",
+            "data: {\"d\":1}\n",
+            "data: {\"d\":2}\n",
+        );
+        let groups = sse_event_groups(event);
+        assert_eq!(groups.len(), 2, "两个 event: 段应切成两组");
+        assert_eq!(groups[0].0, "message_start");
+        assert_eq!(groups[0].1, vec!["{\"m\":1}"]);
+        assert_eq!(groups[1].0, "content_block_delta");
+        assert_eq!(
+            groups[1].1,
+            vec!["{\"d\":1}", "{\"d\":2}"],
+            "同一 event 段的多条 data 行必须都留在该组"
+        );
+    }
+
+    #[test]
+    fn test_sse_event_groups_accepts_bare_prefix_and_no_event_line() {
+        // 无 event: 行时全部 data 归到空类型组；event: 后无空格也合法。
+        assert_eq!(
+            sse_event_groups("data: {\"x\":1}\ndata: {\"x\":2}\n"),
+            vec![("", vec!["{\"x\":1}", "{\"x\":2}"])]
+        );
+        assert_eq!(
+            sse_event_groups("event:content_block_delta\ndata:{\"x\":1}\n"),
+            vec![("content_block_delta", vec!["{\"x\":1}"])]
+        );
+    }
+
+    #[test]
+    fn test_parse_sse_payloads_joins_multiline_then_falls_back_per_line() {
+        // ① 规范多行：拼接后是一个合法 JSON。
+        let split = ["{\"a\":1,", "\"b\":2}"];
+        let joined = parse_sse_payloads(&split, |s| {
+            serde_json::from_str::<serde_json::Value>(s).ok()
+        });
+        assert_eq!(joined.len(), 1, "多行拼接应只产出一个结果");
+        assert_eq!(joined[0]["b"], 2);
+
+        // ② 非标准网关：多条完整 JSON 塞同一事件，拼接非法 → 逐行兜底全部产出。
+        let multi = ["{\"a\":1}", "{\"a\":2}"];
+        let each = parse_sse_payloads(&multi, |s| {
+            serde_json::from_str::<serde_json::Value>(s).ok()
+        });
+        assert_eq!(each.len(), 2, "逐行兜底不得丢任何一条");
+        assert_eq!(each[0]["a"], 1);
+        assert_eq!(each[1]["a"], 2);
     }
 }

@@ -1457,3 +1457,359 @@ fn test_wenxin_contract_consistency_degrades_without_images_or_tools() {
     assert!(serialized.contains("SYSTEM-STABLE"), "系统提示不得丢失");
     assert!(serialized.contains("文件内容 OK"), "工具结果内容不得丢失");
 }
+
+// =============================================================================
+// SSE 单事件多 data 行丢包回归（R-PROVIDER-001 扩展到 4 个原生 provider）
+// =============================================================================
+//
+// 背景：`extract_sse_event` 以 `\n\n` 切事件，多个完整事件在一次网络读里到达时
+// 由 loop 逐次提取、本来不会丢。真正会丢的是**同一个事件内部的多条 `data:` 行**：
+// - Anthropic / Bedrock 旧实现用标量 event_type/data，最后一条 data 覆盖前面所有行，
+//   且只与最后一个 event 配对；
+// - Gemini / Wenxin 旧实现命中第一条能产出 chunk 的 data 行就 `return`，
+//   同事件其余行随局部 event_text 一起被丢弃；Wenxin 的 is_end 还会提前置 done。
+//
+// 只有 `OpenAiSseStream` 用 `pending_chunks` 队列 + 「多行先 \n 拼接、失败再逐行
+// 兜底」处理过（见本文件上方 v1.0.481 的三个回归测试）。这里把同一口径推广到
+// Anthropic / Bedrock / Gemini / Wenxin，并补上端到端 poll_next 回归。
+
+/// 把一个 SSE 文本喂给指定 provider 的流解析器，收集所有产出的 chunk。
+/// 断言流能自然结束、且不含 Err（除专门测错误路径的用例）。
+async fn collect_sse_chunks<S>(mut stream: S) -> Vec<ChatStreamChunk>
+where
+    S: Stream<Item = ModelResult<ChatStreamChunk>> + Unpin,
+{
+    use futures::StreamExt as _;
+    let mut chunks = Vec::new();
+    while let Some(res) = stream.next().await {
+        chunks.push(res.expect("SSE 解析不应报错"));
+    }
+    chunks
+}
+
+/// 汇总 chunk 序列里的正文增量与工具参数增量，便于断言「一条都不丢且保序」。
+fn summarize_chunks(chunks: &[ChatStreamChunk]) -> (String, String) {
+    let mut text = String::new();
+    let mut args = String::new();
+    for chunk in chunks {
+        for choice in &chunk.choices {
+            if let Some(c) = &choice.delta.content {
+                text.push_str(c);
+            }
+            if let Some(calls) = &choice.delta.tool_calls {
+                for call in calls {
+                    if let Some(a) = &call.arguments {
+                        args.push_str(a);
+                    }
+                }
+            }
+        }
+    }
+    (text, args)
+}
+
+fn mock_byte_stream(
+    sse: &'static str,
+) -> Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> {
+    futures::stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from(sse))]).boxed()
+}
+
+// ----- Anthropic -----
+
+#[tokio::test]
+async fn test_anthropic_sse_emits_multiple_events_in_one_block() {
+    // 聚合网关把 message_start / 两个 content_block_delta / message_stop 合并进
+    // 同一个 \n\n 块。旧实现只保留最后一个 data（message_stop，不产出 chunk）
+    // 且把 event_type 也覆盖成 message_stop —— 两个 text_delta 与 signature 全丢。
+    let sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg-1\",\"model\":\"claude\",\"usage\":{\"input_tokens\":10}}}\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"A\"}}\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"B\"}}\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu-1\",\"name\":\"write_file\"}}\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"x.md\\\"}\"}}\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let chunks = collect_sse_chunks(AnthropicSseStream::new(mock_byte_stream(sse))).await;
+    let (text, args) = summarize_chunks(&chunks);
+    assert_eq!(text, "AB", "同一事件内的多个 text_delta 必须全部产出且保序");
+    assert_eq!(
+        args, "{\"path\":\"x.md\"}",
+        "同一事件内的 input_json_delta 不得丢失"
+    );
+    assert!(
+        chunks.iter().any(|c| c.choices[0]
+            .delta
+            .tool_calls
+            .as_ref()
+            .is_some_and(|calls| calls[0].name.as_deref() == Some("write_file"))),
+        "content_block_start 的 tool_use 名不得因同块里还有别的事件而丢失"
+    );
+}
+
+#[tokio::test]
+async fn test_anthropic_sse_joins_multiline_data_payload() {
+    // SSE 规范：同一事件的多条 data 行须以 \n 拼成一个 JSON 再解析。
+    let sse = concat!(
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\n",
+        "data: \"text\":\"多行拼接\"}}\n\n",
+    );
+    let chunks = collect_sse_chunks(AnthropicSseStream::new(mock_byte_stream(sse))).await;
+    let (text, _) = summarize_chunks(&chunks);
+    assert_eq!(
+        text, "多行拼接",
+        "规范多行 data 必须用 \\n 拼接后解析，否则整条内容被静默丢弃"
+    );
+}
+
+#[tokio::test]
+async fn test_anthropic_sse_accepts_bare_data_prefix() {
+    // 冒号后无空格（`data:{...}`）是合法的 SSE；旧实现 strip_prefix("data: ") 会漏掉。
+    let sse = concat!(
+        "event: content_block_delta\n",
+        "data:{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"裸前缀\"}}\n\n",
+    );
+    let chunks = collect_sse_chunks(AnthropicSseStream::new(mock_byte_stream(sse))).await;
+    let (text, _) = summarize_chunks(&chunks);
+    assert_eq!(text, "裸前缀", "data: 后无空格也必须能解析");
+}
+
+// ----- Bedrock -----
+
+#[tokio::test]
+async fn test_bedrock_sse_emits_multiple_events_in_one_block() {
+    let sse = concat!(
+        "event: messageStart\n",
+        "data: {\"role\":\"assistant\"}\n",
+        "event: contentBlockDelta\n",
+        "data: {\"contentBlockIndex\":0,\"delta\":{\"text\":\"A\"}}\n",
+        "event: contentBlockDelta\n",
+        "data: {\"contentBlockIndex\":0,\"delta\":{\"text\":\"B\"}}\n",
+        "event: contentBlockStart\n",
+        "data: {\"contentBlockIndex\":1,\"start\":{\"toolUse\":{\"toolUseId\":\"tu-1\",\"name\":\"write_file\"}}}\n",
+        "event: contentBlockDelta\n",
+        "data: {\"contentBlockIndex\":1,\"delta\":{\"toolUse\":{\"input\":\"{\\\"path\\\":\\\"x.md\\\"}\"}}}\n",
+        "event: messageStop\n",
+        "data: {\"stopReason\":\"end_turn\"}\n",
+        "event: metadata\n",
+        "data: {\"usage\":{\"inputTokens\":10,\"outputTokens\":5,\"totalTokens\":15}}\n\n",
+    );
+    let chunks = collect_sse_chunks(BedrockSseStream::new(mock_byte_stream(sse))).await;
+    let (text, args) = summarize_chunks(&chunks);
+    assert_eq!(text, "AB", "同块内多个 contentBlockDelta 不得丢失");
+    assert_eq!(args, "{\"path\":\"x.md\"}", "同块内 toolUse.input 不得丢失");
+    assert!(
+        chunks.iter().any(|c| c.usage.is_some()),
+        "与 messageStop 同块的 metadata usage 不得丢失"
+    );
+    assert!(
+        chunks.iter().any(|c| c.choices[0].finish_reason.is_some()),
+        "messageStop 的 finish_reason 不得丢失"
+    );
+}
+
+#[tokio::test]
+async fn test_bedrock_sse_accepts_bare_data_prefix() {
+    let sse = concat!(
+        "event: contentBlockDelta\n",
+        "data:{\"contentBlockIndex\":0,\"delta\":{\"text\":\"裸前缀\"}}\n\n",
+    );
+    let chunks = collect_sse_chunks(BedrockSseStream::new(mock_byte_stream(sse))).await;
+    let (text, _) = summarize_chunks(&chunks);
+    assert_eq!(text, "裸前缀", "data: 后无空格也必须能解析");
+}
+
+// ----- Gemini -----
+
+#[tokio::test]
+async fn test_gemini_sse_emits_multiple_data_lines_in_one_event() {
+    // 一个 \n\n 块里塞两条完整 GenerateContentResponse（非标准网关形态）。
+    let sse = concat!(
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"A\"}]}}]}\n",
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"B\"}]}}]}\n\n",
+    );
+    let chunks = collect_sse_chunks(GeminiSseStream::new(
+        mock_byte_stream(sse),
+        "gemini-test".to_string(),
+    ))
+    .await;
+    let (text, _) = summarize_chunks(&chunks);
+    // Gemini 的 parse_event 用 accumulated_text 前缀去重：第二条含 "B" 而非 "AB"，
+    // 故重置累积文本后整条 B 作为增量；两段都产出即证明没有丢行。
+    assert_eq!(text, "AB", "同一事件里的两条 data 行不得只产出第一条");
+    assert_eq!(chunks.len(), 2, "两条 data 行应产出两条 chunk");
+}
+
+#[tokio::test]
+async fn test_gemini_sse_joins_multiline_data_payload() {
+    let sse = concat!(
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"多行拼接\"}]\n",
+        "data: }}]}\n\n",
+    );
+    let chunks = collect_sse_chunks(GeminiSseStream::new(
+        mock_byte_stream(sse),
+        "gemini-test".to_string(),
+    ))
+    .await;
+    let (text, _) = summarize_chunks(&chunks);
+    assert_eq!(text, "多行拼接", "规范多行 data 必须用 \\n 拼接后解析");
+}
+
+#[tokio::test]
+async fn test_gemini_sse_accepts_bare_data_prefix() {
+    let sse =
+        concat!("data:{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"裸前缀\"}]}}]}\n\n",);
+    let chunks = collect_sse_chunks(GeminiSseStream::new(
+        mock_byte_stream(sse),
+        "gemini-test".to_string(),
+    ))
+    .await;
+    let (text, _) = summarize_chunks(&chunks);
+    assert_eq!(text, "裸前缀", "data: 后无空格也必须能解析");
+}
+
+// ----- Wenxin -----
+
+#[tokio::test]
+async fn test_wenxin_sse_emits_multiple_data_lines_in_one_event() {
+    let sse = concat!(
+        "data: {\"id\":\"w1\",\"result\":\"A\",\"is_end\":false}\n",
+        "data: {\"id\":\"w2\",\"result\":\"B\",\"is_end\":true,\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\n",
+    );
+    let chunks = collect_sse_chunks(WenxinSseStream::new(
+        mock_byte_stream(sse),
+        "wenxin-test".to_string(),
+    ))
+    .await;
+    let (text, _) = summarize_chunks(&chunks);
+    assert_eq!(text, "AB", "同一事件里的两条 data 行不得只产出第一条");
+    assert!(
+        chunks.iter().any(|c| c.usage.is_some()),
+        "is_end 行的 usage 不得丢失"
+    );
+    assert!(
+        chunks
+            .iter()
+            .any(|c| c.choices[0].finish_reason.as_deref() == Some("stop")),
+        "is_end 的 finish_reason 不得丢失"
+    );
+}
+
+#[tokio::test]
+async fn test_wenxin_sse_is_end_before_sibling_does_not_truncate() {
+    // is_end 出现在同事件第一条时，旧实现 return 前置 done=true，第二条全丢。
+    // 现在 is_end 只标记流结束、队列里的兄弟载荷仍须保序产出。
+    let sse = concat!(
+        "data: {\"id\":\"w1\",\"result\":\"末\",\"is_end\":true}\n",
+        "data: {\"id\":\"w2\",\"result\":\"尾\",\"is_end\":false}\n\n",
+    );
+    let chunks = collect_sse_chunks(WenxinSseStream::new(
+        mock_byte_stream(sse),
+        "wenxin-test".to_string(),
+    ))
+    .await;
+    let (text, _) = summarize_chunks(&chunks);
+    assert_eq!(text, "末尾", "is_end 不得截断同事件中尚未产出的兄弟载荷");
+}
+
+#[tokio::test]
+async fn test_wenxin_sse_joins_multiline_data_payload() {
+    let sse = concat!(
+        "data: {\"id\":\"w1\",\"result\":\"多行拼接\",\n",
+        "data: \"is_end\":false}\n\n",
+    );
+    let chunks = collect_sse_chunks(WenxinSseStream::new(
+        mock_byte_stream(sse),
+        "wenxin-test".to_string(),
+    ))
+    .await;
+    let (text, _) = summarize_chunks(&chunks);
+    assert_eq!(text, "多行拼接", "规范多行 data 必须用 \\n 拼接后解析");
+}
+
+#[tokio::test]
+async fn test_anthropic_sse_multiple_blocks_in_one_read_still_ordered() {
+    // 一次网络读里含多个 \n\n 事件：队列消费与事件提取交错时仍须保序、不丢。
+    let sse = concat!(
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"A\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"B\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"C\"}}\n\n",
+    );
+    let chunks = collect_sse_chunks(AnthropicSseStream::new(mock_byte_stream(sse))).await;
+    let (text, _) = summarize_chunks(&chunks);
+    assert_eq!(text, "ABC", "多个 SSE 事件在同一次读里到达时须全部保序产出");
+}
+
+#[tokio::test]
+async fn test_wenxin_sse_accepts_bare_data_prefix() {
+    let sse = concat!("data:{\"id\":\"w1\",\"result\":\"裸前缀\",\"is_end\":false}\n\n",);
+    let chunks = collect_sse_chunks(WenxinSseStream::new(
+        mock_byte_stream(sse),
+        "wenxin-test".to_string(),
+    ))
+    .await;
+    let (text, _) = summarize_chunks(&chunks);
+    assert_eq!(text, "裸前缀", "data: 后无空格也必须能解析");
+}
+
+#[tokio::test]
+async fn test_four_native_streams_multiple_blocks_in_one_read() {
+    // 同一份「多事件」载荷分别喂给 4 个流，验证队列改造没有破坏既有
+    // extract_sse_event + loop 的跨事件保序语义。
+    let anthropic = concat!(
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"A\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"B\"}}\n\n",
+    );
+    let (text, _) = summarize_chunks(
+        &collect_sse_chunks(AnthropicSseStream::new(mock_byte_stream(anthropic))).await,
+    );
+    assert_eq!(text, "AB");
+
+    let bedrock = concat!(
+        "event: contentBlockDelta\n",
+        "data: {\"contentBlockIndex\":0,\"delta\":{\"text\":\"A\"}}\n\n",
+        "event: contentBlockDelta\n",
+        "data: {\"contentBlockIndex\":0,\"delta\":{\"text\":\"B\"}}\n\n",
+    );
+    let (text, _) = summarize_chunks(
+        &collect_sse_chunks(BedrockSseStream::new(mock_byte_stream(bedrock))).await,
+    );
+    assert_eq!(text, "AB");
+
+    let gemini = concat!(
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"A\"}]}}]}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"B\"}]}}]}\n\n",
+    );
+    let (text, _) = summarize_chunks(
+        &collect_sse_chunks(GeminiSseStream::new(
+            mock_byte_stream(gemini),
+            "gemini-test".to_string(),
+        ))
+        .await,
+    );
+    assert_eq!(text, "AB");
+
+    let wenxin = concat!(
+        "data: {\"id\":\"w1\",\"result\":\"A\",\"is_end\":false}\n\n",
+        "data: {\"id\":\"w2\",\"result\":\"B\",\"is_end\":true}\n\n",
+    );
+    let (text, _) = summarize_chunks(
+        &collect_sse_chunks(WenxinSseStream::new(
+            mock_byte_stream(wenxin),
+            "wenxin-test".to_string(),
+        ))
+        .await,
+    );
+    assert_eq!(text, "AB");
+}

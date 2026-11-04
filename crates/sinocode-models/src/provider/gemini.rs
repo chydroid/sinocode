@@ -635,6 +635,9 @@ pub struct GeminiSseStream {
     pending_tool_call: Option<(String, String, String)>, // (id, name, accumulated_args)
     /// 已发送的 tool_call 数量
     tool_call_count: u32,
+    /// 一个 SSE 事件可能含多条 `data:` 行（聚合网关合并 / 规范多行拼接），
+    /// 解析出的结果先入队，每次 poll 只产出一条，避免「第一条就 return」丢包。
+    pending_results: std::collections::VecDeque<ModelResult<ChatStreamChunk>>,
 }
 
 impl GeminiSseStream {
@@ -652,6 +655,7 @@ impl GeminiSseStream {
             accumulated_text: String::new(),
             pending_tool_call: None,
             tool_call_count: 0,
+            pending_results: std::collections::VecDeque::new(),
         }
     }
 
@@ -836,29 +840,34 @@ impl Stream for GeminiSseStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        // R7-FIX-004: 限制单次 poll 的迭代次数，防止调度器饥饿
+        let mut iterations = 0usize;
 
         loop {
+            // 先消费积压结果，再判 done
+            if let Some(result) = this.pending_results.pop_front() {
+                return Poll::Ready(Some(result));
+            }
             if this.done {
                 return Poll::Ready(None);
+            }
+            // 先守上限再提取，避免已取出的事件随 Pending 一起丢失
+            if iterations >= SSE_MAX_ITEMS_PER_POLL {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
             }
 
             // 尝试从缓冲区提取完整的 SSE 事件
             if let Some(event_text) = extract_sse_event(&mut this.buffer) {
-                // 解析 SSE 事件中的 data 行
-                for line in event_text.lines() {
-                    if let Some(data) = line.strip_prefix("data: ") {
-                        let data = data.trim();
-                        if data.is_empty() {
-                            continue;
-                        }
-                        if let Some(result) = this.parse_event(data) {
-                            return Poll::Ready(Some(result));
-                        }
-                        // 事件不产生输出，继续提取
-                        continue;
-                    }
+                iterations += 1;
+                // 解析事件里的**全部** `data:` 行：先按规范 \n 拼接，
+                // 拼接不成合法 JSON 再逐行兜底。旧实现遇到第一条能产出
+                // chunk 的 data 行就 return，同事件其余行全丢。
+                let payloads = sse_data_payloads(&event_text);
+                let results = parse_sse_payloads(&payloads, |data| this.parse_event(data));
+                for result in results {
+                    this.pending_results.push_back(result);
                 }
-                // 没有有效的 data 行，继续提取下一个事件
                 continue;
             }
 

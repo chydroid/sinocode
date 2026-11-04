@@ -51,9 +51,9 @@ pub use types::{ProviderConfig, ProviderType};
 pub use wenxin::{WenxinProvider, WenxinSseStream};
 
 use transport::{
-    build_shared_client_builder, extract_sse_event, mask_url_secrets, request_with_retry,
-    BODY_READ_TIMEOUT_SECS, DEFAULT_MAX_RETRIES, SSE_MAX_BUFFER_SIZE, SSE_MAX_ITEMS_PER_POLL,
-    STREAM_TIMEOUT_SECS,
+    build_shared_client_builder, extract_sse_event, mask_url_secrets, parse_sse_payloads,
+    request_with_retry, sse_data_payloads, sse_event_groups, BODY_READ_TIMEOUT_SECS,
+    DEFAULT_MAX_RETRIES, SSE_MAX_BUFFER_SIZE, SSE_MAX_ITEMS_PER_POLL, STREAM_TIMEOUT_SECS,
 };
 use util::*;
 

@@ -883,6 +883,11 @@ pub struct AnthropicSseStream {
     cache_creation_input_tokens: u32,
     /// 是否完成
     done: bool,
+    /// 一个 SSE 事件（\n\n 分隔块）可能含多组 `event:` + 多条 `data:` 行，
+    /// 旧实现只保留最后一组、且解析出第一个结果就 return，其余载荷全丢。
+    /// 与 OpenAiSseStream 的 pending_chunks 同口径：解析出的结果先入队，
+    /// 每次 poll 只产出一条，保证顺序不丢。
+    pending_results: std::collections::VecDeque<ModelResult<ChatStreamChunk>>,
 }
 
 impl AnthropicSseStream {
@@ -898,6 +903,7 @@ impl AnthropicSseStream {
             cache_read_input_tokens: 0,
             cache_creation_input_tokens: 0,
             done: false,
+            pending_results: std::collections::VecDeque::new(),
         }
     }
 
@@ -1165,6 +1171,11 @@ impl Stream for AnthropicSseStream {
         let mut iterations = 0usize;
 
         loop {
+            // 先消费积压的结果：一个事件里解析出的多条 chunk 必须全部产出，
+            // 不能像旧实现那样「第一条就 return」把同事件其余载荷丢掉。
+            if let Some(result) = this.pending_results.pop_front() {
+                return Poll::Ready(Some(result));
+            }
             if this.done {
                 return Poll::Ready(None);
             }
@@ -1180,27 +1191,17 @@ impl Stream for AnthropicSseStream {
             // 尝试从缓冲区提取完整的 SSE 事件
             if let Some(event_text) = extract_sse_event(&mut this.buffer) {
                 iterations += 1;
-                // 解析 SSE 事件中的 event 和 data 行
-                let mut event_type = "";
-                let mut data = "";
-
-                for line in event_text.lines() {
-                    if let Some(et) = line.strip_prefix("event: ") {
-                        event_type = et.trim();
-                    } else if let Some(d) = line.strip_prefix("data: ") {
-                        data = d.trim();
+                // 按 `event:` 行切组，逐组解析全部 `data:` 行。
+                // 旧实现用标量 event_type/data：最后一个 data 覆盖前面所有行、
+                // 且只与最后一个 event 配对，聚合网关把多个事件塞进同一
+                // `\n\n` 块时会丢 content_block_start / input_json_delta 等增量。
+                for (event_type, payloads) in sse_event_groups(&event_text) {
+                    let results =
+                        parse_sse_payloads(&payloads, |data| this.parse_event(event_type, data));
+                    for result in results {
+                        this.pending_results.push_back(result);
                     }
                 }
-
-                if !data.is_empty() {
-                    if let Some(result) = this.parse_event(event_type, data) {
-                        return Poll::Ready(Some(result));
-                    }
-                    // 事件不产生输出，继续提取下一个事件
-                    continue;
-                }
-
-                // 没有有效数据，继续提取下一个事件
                 continue;
             }
 

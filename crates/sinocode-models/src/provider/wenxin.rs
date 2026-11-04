@@ -459,6 +459,10 @@ pub struct WenxinSseStream {
     model: String,
     /// chunk 计数器（用于 choices index）
     chunk_index: u32,
+    /// 一个 SSE 事件可能含多条 `data:` 行，解析出的结果先入队，每次 poll 只
+    /// 产出一条（对齐 OpenAiSseStream 的 pending_chunks）。`is_end` 只标记流结束，
+    /// 不清空队列——同事件中位于它之后/之前的载荷仍须保序产出。
+    pending_results: std::collections::VecDeque<ModelResult<ChatStreamChunk>>,
 }
 
 impl WenxinSseStream {
@@ -474,7 +478,69 @@ impl WenxinSseStream {
             done: false,
             model,
             chunk_index: 0,
+            pending_results: std::collections::VecDeque::new(),
         }
+    }
+
+    /// 解析单条 `data:` 载荷并构造 chunk。`is_end` 只置位 `done`，不提前
+    /// 截断流（旧实现在 `return` 前把 `done=true`，同事件后续载荷全丢）。
+    fn parse_event(&mut self, data: &str) -> Option<ModelResult<ChatStreamChunk>> {
+        let wenxin_chunk: serde_json::Value = match serde_json::from_str(data) {
+            Ok(v) => v,
+            Err(_) => return None, // 解析失败跳过此行（与旧行为一致）
+        };
+        let result_text = wenxin_chunk["result"].as_str().unwrap_or("").to_string();
+        let is_end = wenxin_chunk["is_end"].as_bool().unwrap_or(false);
+        let id = wenxin_chunk["id"].as_str().unwrap_or("wenxin").to_string();
+
+        let usage = if is_end {
+            let u = &wenxin_chunk["usage"];
+            if !u.is_null() {
+                Some(Usage {
+                    prompt_tokens: token_u32(Some(u), "prompt_tokens"),
+                    completion_tokens: token_u32(Some(u), "completion_tokens"),
+                    total_tokens: token_u32(Some(u), "total_tokens"),
+                    ..Default::default()
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let idx = self.chunk_index;
+        self.chunk_index += 1;
+
+        let chunk = ChatStreamChunk {
+            id,
+            model: self.model.clone(),
+            choices: vec![StreamChoice {
+                index: idx,
+                delta: DeltaMessage {
+                    content: if result_text.is_empty() {
+                        None
+                    } else {
+                        Some(result_text)
+                    },
+                    tool_calls: None,
+                    thinking: None,
+                    reasoning_content: None,
+                },
+                finish_reason: if is_end {
+                    Some("stop".to_string())
+                } else {
+                    None
+                },
+            }],
+            usage,
+            thinking_signature: None,
+        };
+
+        if is_end {
+            self.done = true;
+        }
+        Some(Ok(chunk))
     }
 }
 
@@ -487,6 +553,10 @@ impl Stream for WenxinSseStream {
         let mut iterations = 0usize;
 
         loop {
+            // 先消费积压结果，再判 done：is_end 所在的事件里其余载荷仍须产出
+            if let Some(result) = this.pending_results.pop_front() {
+                return Poll::Ready(Some(result));
+            }
             if this.done {
                 return Poll::Ready(None);
             }
@@ -500,69 +570,14 @@ impl Stream for WenxinSseStream {
             // 尝试从缓冲区提取完整的 SSE 事件
             if let Some(event_text) = extract_sse_event(&mut this.buffer) {
                 iterations += 1;
-                for line in event_text.lines() {
-                    if let Some(data) = line.strip_prefix("data: ") {
-                        let data = data.trim();
-                        // 文心一言无 [DONE] 标记，通过 is_end 字段判断
-                        if let Ok(wenxin_chunk) = serde_json::from_str::<serde_json::Value>(data) {
-                            let result_text =
-                                wenxin_chunk["result"].as_str().unwrap_or("").to_string();
-                            let is_end = wenxin_chunk["is_end"].as_bool().unwrap_or(false);
-                            let id = wenxin_chunk["id"].as_str().unwrap_or("wenxin").to_string();
-
-                            let usage = if is_end {
-                                let u = &wenxin_chunk["usage"];
-                                if !u.is_null() {
-                                    Some(Usage {
-                                        prompt_tokens: token_u32(Some(u), "prompt_tokens"),
-                                        completion_tokens: token_u32(Some(u), "completion_tokens"),
-                                        total_tokens: token_u32(Some(u), "total_tokens"),
-                                        ..Default::default()
-                                    })
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            };
-
-                            let idx = this.chunk_index;
-                            this.chunk_index += 1;
-
-                            let chunk = ChatStreamChunk {
-                                id,
-                                model: this.model.clone(),
-                                choices: vec![StreamChoice {
-                                    index: idx,
-                                    delta: DeltaMessage {
-                                        content: if result_text.is_empty() {
-                                            None
-                                        } else {
-                                            Some(result_text)
-                                        },
-                                        tool_calls: None,
-                                        thinking: None,
-                                        reasoning_content: None,
-                                    },
-                                    finish_reason: if is_end {
-                                        Some("stop".to_string())
-                                    } else {
-                                        None
-                                    },
-                                }],
-                                usage,
-                                thinking_signature: None,
-                            };
-
-                            if is_end {
-                                this.done = true;
-                            }
-                            return Poll::Ready(Some(Ok(chunk)));
-                        }
-                        // 解析失败，跳过此行继续
-                    }
+                // 解析事件里的**全部** `data:` 行（\n 拼接 + 逐行兜底）。
+                // 旧实现命中第一条合法 data 行就 return，且 is_end 会提前
+                // 置 done，同事件其余载荷全丢。
+                let payloads = sse_data_payloads(&event_text);
+                let results = parse_sse_payloads(&payloads, |data| this.parse_event(data));
+                for result in results {
+                    this.pending_results.push_back(result);
                 }
-                // 没有有效的 data 行，继续提取下一个事件
                 continue;
             }
 
