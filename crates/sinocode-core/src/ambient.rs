@@ -16,14 +16,18 @@
 // 4. 用户可随时通过 stop_ambient 终止
 //
 // =============================================================================
-// ⚠️ 状态：部分接入（仅清理钩子，核心功能未启用）
+// ⚠️ 状态：仅 CLI/REPL 接入（进程内循环，不跨进程持久化）
 // =============================================================================
-// R9-IMPROVE-029: 本模块已在 lib.rs 注册为 pub mod，但仅 session_store/ 的
-// delete_session 路径调用了 ambient::remove_session（会话删除时清理 ambient 状态）。
-// 核心后台循环功能（start_ambient/stop_ambient/ambient_cycle）未启用。
-//
-// 当前仅作为基础设施储备，供未来无人值守任务场景接入。
-// 接入前不应在 UI 或文档中宣称"支持后台自主循环"。
+// 注册表本身不含执行循环：唤醒由 `sinocode-cli` 的 REPL 泵驱动
+// （`repl/pump.rs` 用 `next_due_at` 排程，到点跑一轮 `process_user_message`
+// 并 `record_cycle`）。因此：
+//   - 只在 REPL 进程存活期间推进，进程退出即丢失全部登记（不落盘、不跨进程补跑）。
+//   - 触发时机：普通会话在每一轮结束回到提示符时；`--yes`（自动批准）会话还可在
+//     空闲等待中按墙钟即时触发——普通会话不敢在空闲时抢占终端，因为一轮推理的
+//     审批提示要从 stdin 读答案，会与 rustyline 持有的控制台互相抢字符。
+//   - TUI 与 GUI 没有接这个泵，两端只给指引，不要在文案里宣称会自动跑。
+// R9-IMPROVE-029 的历史状态（仅 session_store 删除路径调用 remove_session）
+// 已被上述泵取代；`remove_session` 的清理语义不变。
 // =============================================================================
 
 use chrono::{DateTime, Utc};
@@ -396,6 +400,26 @@ pub fn next_delay(session_id: &str) -> Option<Duration> {
     reg.get(session_id).map(|s| s.next_delay())
 }
 
+/// 下一次循环的到期时刻。
+///
+/// 以「上一轮结束时间」（首轮用启动时间）加调度间隔计算；已终态或触碰安全
+/// 上限的会话返回 `None`，调用方据此不再排程。
+pub fn next_due_at(session_id: &str) -> Option<chrono::DateTime<Utc>> {
+    let session = get_session(session_id)?;
+    if !session.should_continue() {
+        return None;
+    }
+    let base = session
+        .stats
+        .last_cycle_at
+        .unwrap_or(session.config.started_at);
+    let secs = session
+        .config
+        .schedule
+        .next_delay_secs(session.stats.cycles_completed);
+    Some(base + chrono::Duration::seconds(secs.min(i64::MAX as u64) as i64))
+}
+
 /// 移除会话
 pub fn remove_session(session_id: &str) {
     let mut reg = lock_registry();
@@ -600,6 +624,26 @@ mod tests {
         let session = AmbientSession::new(config);
         let delay = session.next_delay();
         assert_eq!(delay, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn test_next_due_at_schedules_first_round_and_stops_when_bounded() {
+        remove_session("test_due");
+        let mut config = make_config("test_due");
+        config.schedule = AmbientSchedule::Fixed { interval_secs: 300 };
+        config.safety.max_cycles = 1;
+        start_ambient(config);
+
+        // 首轮按启动时刻 + 间隔排程
+        let due = next_due_at("test_due").expect("活跃会话应给出到期时刻");
+        assert!(due <= Utc::now() + chrono::Duration::seconds(301), "{due}");
+
+        // 跑满 max_cycles 后会话进入终态，不该再占用唤醒定时器
+        mark_cycle_start("test_due");
+        record_cycle("test_due", "done".to_string(), 1, 0, 0.1);
+        assert_eq!(get_status("test_due"), AmbientStatus::Completed);
+        assert_eq!(next_due_at("test_due"), None, "终态会话不再排程");
+        remove_session("test_due");
     }
 
     #[test]

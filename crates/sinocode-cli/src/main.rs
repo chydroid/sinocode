@@ -11,9 +11,6 @@
 
 use clap::{Parser, Subcommand};
 use futures::StreamExt;
-use rustyline::error::ReadlineError;
-use rustyline::history::DefaultHistory;
-use rustyline::Editor;
 use sinocode_core::agent::{
     AgentLoop, AgentLoopConfig, AgentOutput, AgentStreamEvent, ApprovalDecision, ReviewDimension,
     ReviewResult, SimplifyResult,
@@ -61,6 +58,7 @@ use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 mod completer;
 mod diff_preview;
 mod headless;
+mod input_reader;
 mod provider_cmd;
 mod provider_factory;
 mod rpc_mode;

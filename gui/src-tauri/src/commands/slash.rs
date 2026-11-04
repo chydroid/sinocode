@@ -2533,9 +2533,9 @@ fn gui_guidance_text(name: &str, args: &str) -> String {
         "privacy-settings" => "🕵️ SinoCode 没有遥测，也没有 config.toml 的 `[privacy]` 段（这个键不存在，写了会报未知配置项）。\n留在本地的数据与清理方式：\n  - 会话记录 ~/.sinocode/sessions/（sinocode session delete <会话ID>）\n  - 运行日志与崩溃日志在应用数据目录的 logs 下\n  - 记忆库 ~/.sinocode/memory/（GUI 记忆面板 Ctrl+Shift+Y 可看可删）\nAPI Key 以环境变量名或明文写在用户级 config.toml，不会外发。".to_string(),
         "simplify" => "🧹 /simplify 由只读子代理执行（core 的 AgentLoop::execute_simplify），而 GUI 的斜杠分发跑在智能体轮次开始之前，起不了那个子代理。\nGUI 里的等效做法：/review <文件> 拿多维度审查（含可维护性），或直接发一句「分析 <文件> 的复杂度与冗余，按原始/简化两段代码给建议」。\n要原样行为：在终端运行 sinocode（不带 --tui），在提示符里 /simplify <文件>。".to_string(),
         "agent" => "🤖 /agent 会按 Agent 定义切模型与工具集，这条执行链只在 REPL 里有：运行 sinocode（不带 --tui）后 /agent <名称> [参数]。\nGUI 里 /agents 列出已加载的 Agent 及所在目录（项目 .sinocode/agents、.claude/agents 与 ~/.sinocode/agents）；把那份 .md 正文贴进对话，智能体会按同一个角色工作，但 GUI 不替它换模型、也不收工具权限。\n命令行一次性执行：sinocode -p \"<提示词>\"。".to_string(),
-        "schedule" => "⏱ GUI 没有常驻调度器。/schedule 在 REPL 里也只是把任务登记进当次进程的 TaskScheduler：进程退出即失效，而且当前没有任何一端在跑 SchedulerRunner 触发它们——登记了不会自动执行。\n要真的定时运行，用系统计划任务（Windows 任务计划程序 / crontab）按点调用命令行：sinocode -p \"<提示词>\"。\n本会话的任务进度看「任务图」面板（/task-graph），那是任务树，不是定时器。".to_string(),
-        "loop" => "🔁 /loop 和 /schedule 共用同一个调度器：任务只登记在当次 REPL 进程里，且当前没有执行循环去触发它们，不会真的按间隔重复跑。\n固定间隔重复执行请交给系统计划任务（Windows 任务计划程序 / crontab），里面写 sinocode -p \"<提示词>\"。\n只想在一次对话里连续推进多步：把步骤与验收条件写清发给智能体，中途可用 /status 看进展。".to_string(),
-        "ambient" => "🌗 /ambient 只往 core 的 ambient 注册表里登记一个后台观察会话（REPL 才有这个入口）；那张表只记录状态，当前没有执行循环按目标推进它，GUI 也没有对应面板。\n想「等某个条件成立再继续」：把判定条件写进消息，智能体会用工具去查；真要周期性巡检，用系统计划任务按点跑 sinocode -p \"<提示词>\"。".to_string(),
+        "schedule" => "⏱ GUI 没有常驻调度器，GUI 里不会触发这些任务。REPL（在终端运行 sinocode，不带 --tui）里到点的任务会真跑：载荷作为斜杠命令执行，默认在用户那一轮结束回到提示符时触发，--yes 会话按墙钟即时触发；任务只活在当次进程，退出即失效。\n要跨进程定时运行，用系统计划任务（Windows 任务计划程序 / crontab）按点调用命令行：sinocode -p \"<提示词>\"。\n本会话的任务进度看「任务图」面板（/task-graph），那是任务树，不是定时器。".to_string(),
+        "loop" => "🔁 /loop 与 /schedule 共用同一个调度器：REPL 里到点按间隔重复执行载荷，一轮推理进行中会排队等它结束；任务只登记在当次 REPL 进程里，GUI 里没有调度器，GUI 里不会触发。\n固定间隔重复执行请交给系统计划任务（Windows 任务计划程序 / crontab），里面写 sinocode -p \"<提示词>\"。\n只想在一次对话里连续推进多步：把步骤与验收条件写清发给智能体，中途可用 /status 看进展。".to_string(),
+        "ambient" => "🌗 /ambient 启动后台自主循环：REPL 里到点的一轮会把目标注入会话、让模型推进一步，受轮次/时长/成本/连续错误四类上限约束，状态只存在那个进程里。GUI 没有对应面板，GUI 里不会触发。\n想「等某个条件成立再继续」：把判定条件写进消息，智能体会用工具去查；真要跨进程周期性巡检，用系统计划任务按点跑 sinocode -p \"<提示词>\"。".to_string(),
         other => format!(
             "/{other} 需要 CLI 或外部基础设施，GUI 没有对应执行链；请在终端里运行 sinocode（TUI/REPL 都支持），/help 看 GUI 已接入的命令。"
         ),
@@ -2805,18 +2805,20 @@ mod tests {
         assert!(text.contains("/resume"), "要给出接着聊的入口：{text}");
     }
 
-    /// 调度器和 ambient 注册表在当前代码里没有任何执行端（没有消费者跑
-    /// SchedulerRunner，`start_ambient` 只写表）。指引若只剩「登记任务」的口气，用
-    /// 户会以为后台会按点触发，所以「其实不会跑」必须留在文案里。
+    /// 任务载荷与 ambient 轮次现在由 REPL 的泵真执行，但 GUI 自己仍没有执行端。
+    /// 指引必须说清「GUI 里不会触发」，也不能再宣称「哪儿都不执行」——那会把一条
+    /// REPL 里可用的命令说成废命令，用户会白白切一次端。
     #[test]
-    fn inert_backend_guidance_admits_nothing_will_fire() {
+    fn scheduling_guidance_scopes_the_missing_pump_to_gui_only() {
         for name in ["schedule", "loop", "ambient"] {
             let text = gui_guidance_text(name, "");
             assert!(
-                text.contains("不会自动执行")
-                    || text.contains("没有执行循环")
-                    || text.contains("不会真的按间隔重复跑"),
-                "/{name} 的指引没交代登记后并不会真的执行：{text}"
+                text.contains("GUI 里不会触发"),
+                "/{name} 的指引没交代 GUI 端不执行：{text}"
+            );
+            assert!(
+                !text.contains("登记了不会自动执行") && !text.contains("没有执行循环"),
+                "/{name} 的指引还在用「哪儿都不执行」的过时说法：{text}"
             );
         }
     }

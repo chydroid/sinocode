@@ -719,7 +719,9 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                         tags: vec!["interactive".to_string()],
                     };
                     if start_ambient(config) {
-                        println!("✅ Ambient 模式已启动（5 分钟/次，最多 10 轮）");
+                        println!("✅ Ambient 已启动：每 5 分钟一轮，最多 100 轮 / 累计 1 小时；成本达 $1.00 或连续 3 轮出错即停");
+                        println!("每轮把目标作为一条消息注入本会话（与你自己发的消息同一条链路），跑完记账。");
+                        println!("触发时机：默认在你这一轮结束回到提示符时，--yes 会话按墙钟即时；只活在本进程，退出即不再循环。");
                         println!("💡 使用 /ambient stop 停止，/ambient status 查看状态");
                     } else {
                         println!("❌ Ambient 模式启动失败（可能已有同名会话）");
@@ -754,6 +756,10 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                     println!("  /ambient start [objective]  - 启动后台自主循环");
                     println!("  /ambient stop               - 停止后台循环");
                     println!("  /ambient status             - 查看活跃会话");
+                    println!();
+                    println!("循环由本会话推进：到点的一轮会把目标注入会话让模型推进一步，");
+                    println!("默认在你的这一轮结束回到提示符时触发（--yes 会话按墙钟即时触发）。");
+                    println!("状态只存在本进程，退出即停；轮次/时长/成本/连续错误四类上限任一触顶即终止。");
                     println!();
                     println!("示例:");
                     println!("  /ambient start 等待构建完成");
@@ -1425,7 +1431,11 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                     .scheduler
                     .add_cron_task(command.clone(), &expression, command, None)
                 {
-                    Ok(id) => println!("已添加定时任务 (ID: {}, cron: {})", id, expression),
+                    Ok(id) => {
+                        println!("已添加定时任务 (ID: {}, cron: {})", id, expression);
+                        println!("cron 按本地时间解释；到点后载荷会作为斜杠命令在本会话执行。");
+                        println!("默认在你这一轮结束回到提示符时执行，--yes 会话按墙钟即时执行；任务不落盘，进程退出即失效。");
+                    }
                     Err(e) => println!("添加定时任务失败: {}", e),
                 }
             }
@@ -1451,7 +1461,11 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                     .scheduler
                     .add_interval_task(command.clone(), interval, command, None)
                 {
-                    Ok(id) => println!("已添加循环任务 (ID: {}, 间隔: {})", id, interval),
+                    Ok(id) => {
+                        println!("已添加循环任务 (ID: {}, 间隔: {})", id, interval);
+                        println!("到点后载荷会作为斜杠命令在本会话执行：默认在你这一轮结束回到提示符时，--yes 会话按墙钟即时。");
+                        println!("一轮推理进行中不会插队（排队等这一轮跑完）；任务不落盘，进程退出即失效。");
+                    }
                     Err(e) => println!("添加循环任务失败: {}", e),
                 }
             }
@@ -1481,9 +1495,19 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                         "[{}] {} - {} ({})",
                         task.id, status, task.command, schedule_desc
                     );
-                    println!("  下次执行: {}", task.next_run.as_deref().unwrap_or("N/A"));
+                    println!(
+                        "  下次执行: {}  已执行: {} 次{}",
+                        task.next_run.as_deref().unwrap_or("N/A"),
+                        task.run_count,
+                        match task.last_run.as_deref() {
+                            // 次数为 0 时上次执行必然为空，报「上次」只会让人以为数据丢了
+                            Some(at) if task.run_count > 0 => format!("  上次: {}", at),
+                            _ => "  上次: 尚未触发".to_string(),
+                        }
+                    );
                 }
                 println!("{}", "─".repeat(80));
+                println!("这些任务只在当前 REPL 会话里触发（TUI/GUI 不会触发它们）。");
             }
         }
         "/task-graph" => {

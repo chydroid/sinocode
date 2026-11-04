@@ -179,32 +179,22 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
     );
     println!();
 
-    // 初始化 rustyline 编辑器（带斜杠命令 Tab 补全）
-    let completer = completer::SlashCommandCompleter::new();
-    // 注入自定义命令到补全器
-    if !session.custom_commands.is_empty() {
-        let names: Vec<String> = session
-            .custom_commands
-            .iter()
-            .map(|c| c.name.clone())
-            .collect();
-        completer.set_custom_commands(names);
-    }
-    let mut rl = Editor::<completer::SlashCommandCompleter, DefaultHistory>::new()?;
-    rl.set_helper(Some(completer));
-
-    // 加载历史命令（跨会话持久化）
+    // 输入端交给专用线程持有：rustyline 的 `readline` 是阻塞调用，留在主任务里
+    // 整个 async 上下文就没有唤醒点，到点的定时任务与 ambient 轮次永远跑不到
+    // （见 `input_reader` 与 `repl::pump`）。编辑器与补全器都在线程内构造，
+    // 不跨线程移动。
+    use input_reader::ReadEv;
+    use repl::pump;
+    // 历史命令路径（跨会话持久化；落盘目录由读线程保证存在）
     let history_path = dirs::config_dir()
         .map(|d| d.join("sinocode").join("history"))
         .unwrap_or_else(|| std::path::PathBuf::from(".sinocode/history"));
-    // 确保目录存在
-    if let Some(parent) = history_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if rl.load_history(&history_path).is_err() {
-        // 首次使用，历史文件不存在是正常情况
-        tracing::debug!("无历史命令文件可加载: {:?}", history_path);
-    }
+    let custom_names: Vec<String> = session
+        .custom_commands
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+    let mut reader = input_reader::InputReader::spawn(history_path.clone(), custom_names);
 
     // 多行输入模式状态
     let mut in_multiline = false;
@@ -235,16 +225,66 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
         cli_color(base, "\x1b[1;36m")
     }
 
-    // REPL 主循环：每次展示 prompt 前，先打印一条青色分隔线，把「上一轮运行时输出区」
+    /// 主循环一次等待的结果：用户的输入事件，或后台工作到点。
+    enum Waited {
+        /// `None` = 读线程已退出，拿不到输入了
+        Input(Option<ReadEv>),
+        Wake,
+    }
+
+    /// 没有排程工作时挂起：只等输入，不产生空转唤醒
+    async fn sleep_or_pending(at: Option<tokio::time::Instant>) {
+        match at {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending::<()>().await,
+        }
+    }
+
+    // REPL 主循环：每次发起 readline 前，先打印一条青色分隔线，把「上一轮运行时输出区」
     // 与「本次输入条」隔开，使输入条始终有清晰的视觉边界。
     let divider = cli_color(&"─".repeat(72), "\x1b[1;36m");
+    // readline 是否正握在读线程手里。true 时不再发起第二条（两条 readline 会从同一个
+    // 控制台输入缓冲抢按键）：后台工作跑完就接着等同一条的结果。
+    let mut awaiting_input = false;
     loop {
-        println!("{}", divider);
-        let prompt = colored_repl_prompt(in_multiline);
-        let readline = rl.readline(&prompt);
+        if !awaiting_input {
+            // 提示符边界：终端此刻空闲，先把到点的定时任务与 ambient 轮次排空。
+            // 默认会话里一轮推理的审批提示要走 stdin 读答案，只有在这里执行才不会
+            // 和读线程持有的控制台互相抢字符（见 `pump::idle_wake_allowed`）。
+            pump::pump_due_work(session).await;
+            println!("{}", divider);
+            reader.readline(colored_repl_prompt(in_multiline));
+            awaiting_input = true;
+        }
 
-        match readline {
-            Ok(line) => {
+        // 自动批准会话才有空闲唤醒：用户没按键也能按时触发后台工作
+        let wake = if pump::idle_wake_allowed(session) {
+            pump::next_wake(session)
+        } else {
+            None
+        };
+        let waited = tokio::select! {
+            biased;
+            ev = reader.next_event() => Waited::Input(ev),
+            _ = sleep_or_pending(wake) => Waited::Wake,
+        };
+        let ev = match waited {
+            Waited::Wake => {
+                // 跑完这一轮后台工作；用户那半行输入仍在读线程里，继续等它
+                pump::pump_due_work(session).await;
+                continue;
+            }
+            Waited::Input(Some(ev)) => ev,
+            Waited::Input(None) => {
+                println!("\n[错误] 输入线程已退出，本次会话结束。");
+                break;
+            }
+        };
+        // Line/Interrupted/Eof/Failed 都意味着这次 readline 已经返回
+        awaiting_input = false;
+
+        match ev {
+            ReadEv::Line(line) => {
                 consecutive_read_errors = 0;
                 let trimmed = line.trim_end();
 
@@ -261,8 +301,8 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
                         }
 
                         // 整体添加到历史
-                        let _ = rl.add_history_entry(&full_input);
-                        let _ = rl.save_history(&history_path);
+                        reader.add_history(&full_input);
+                        reader.save_history(&history_path);
 
                         // 发送给 Agent：与普通消息相同的 pinned-future + 循环 select。
                         // 此前这里把未固定的 future 直接放进 select——Ctrl+C 分支的
@@ -316,8 +356,8 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
                 }
 
                 // 添加到历史并立即持久化（防止崩溃丢失）
-                let _ = rl.add_history_entry(trimmed);
-                let _ = rl.save_history(&history_path);
+                reader.add_history(trimmed);
+                reader.save_history(&history_path);
 
                 // 处理斜杠命令
                 if trimmed.starts_with('/') {
@@ -372,7 +412,7 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
                     println!("[错误] 处理消息失败: {}", e);
                 }
             }
-            Err(ReadlineError::Interrupted) => {
+            ReadEv::Interrupted => {
                 // Ctrl+C（readline 期间）：不再直接退出，提示用户使用 /exit 退出
                 if session.is_agent_running() {
                     session.interrupt_agent();
@@ -383,26 +423,31 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
                     continue;
                 }
             }
-            Err(ReadlineError::Eof) => {
+            ReadEv::Eof => {
                 // Ctrl+D：退出
                 println!("\n再见！");
                 break;
             }
-            Err(err) => {
+            ReadEv::Failed(err) => {
                 // 非 Interrupted/Eof 的读取错误（控制台异常、非 UTF-8 转换失败等）：
                 // 直接退出会丢掉整个会话的交互机会——提示重试，连续失败才退出
                 consecutive_read_errors += 1;
                 if consecutive_read_errors >= 3 {
                     println!(
-                        "输入连续 {} 次读取失败（{:?}），退出会话。",
+                        "输入连续 {} 次读取失败（{}），退出会话。",
                         consecutive_read_errors, err
                     );
                     break;
                 }
                 println!(
-                    "[警告] 读取输入失败（{:?}），已重试（{}/3）。",
+                    "[警告] 读取输入失败（{}），已重试（{}/3）。",
                     err, consecutive_read_errors
                 );
+            }
+            ReadEv::Unavailable(msg) => {
+                // 读线程连编辑器都建不起来：没有输入端就不可能继续交互会话
+                println!("[错误] {msg}，本次会话无法继续。");
+                break;
             }
         }
     }

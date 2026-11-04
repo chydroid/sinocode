@@ -4,6 +4,10 @@
 // 支持两种调度模式：
 // 1. Cron 表达式定时执行任务（如工作日9点自动审查）
 // 2. 固定间隔循环执行任务（如每5分钟循环审查）
+//
+// 本模块只做到期判定与状态推进（`TaskScheduler::tick` / `next_due_at`），执行由
+// 宿主负责：目前的消费者是 `sinocode-cli` 的 REPL 泵（`repl/pump.rs`，到点把任务
+// 载荷作为斜杠命令在本会话执行）。任务只活在进程内，不落盘、不跨会话补跑。
 // =============================================================================
 
 use chrono::{DateTime, Datelike, Timelike, Utc};
@@ -280,7 +284,7 @@ pub fn parse_interval(s: &str) -> Result<Duration, String> {
 /// 任务调度器
 ///
 /// 管理定时任务的注册、删除、启用/禁用等操作。
-/// 实际执行由 CLI 事件循环驱动，调度器本身不包含运行循环。
+/// 到期推进由宿主调用 `tick`，本模块自己不含运行循环。
 pub struct TaskScheduler {
     /// 已注册的任务
     tasks: Vec<ScheduledTask>,
@@ -385,6 +389,75 @@ impl TaskScheduler {
             false
         }
     }
+
+    /// 推进所有到期任务并返回触发事件。
+    ///
+    /// 这是唯一的到期判定：REPL 的空闲泵和 `SchedulerRunner` 后台循环都走这里。
+    /// 两处各写一份的话，任一侧改了重排策略，另一侧就会静默漂移（补射/漏射不一致）。
+    ///
+    /// 触发的同时把 `next_run` 推到下一个周期，因此进程空闲很久后只会补射一次，
+    /// 不会把欠下的 N 个周期一次性打满。
+    pub fn tick(&mut self, now: DateTime<Utc>) -> Vec<SchedulerEvent> {
+        let mut events = Vec::new();
+        for task in self.tasks.iter_mut() {
+            if !task.enabled || !is_due(task.next_run.as_ref(), &now) {
+                continue;
+            }
+            events.push(SchedulerEvent::TaskTriggered {
+                task_id: task.id.clone(),
+                command: task.command.clone(),
+            });
+            task.last_run = Some(now.to_rfc3339());
+            task.run_count += 1;
+            task.next_run = Self::compute_next_run(&task.schedule, &now);
+        }
+        events
+    }
+
+    /// 最早的下一个到期时刻（只看到启用的任务）。
+    ///
+    /// 调用方据此武装单个定时器，而不是按固定间隔空转轮询。
+    pub fn next_due_at(&self) -> Option<DateTime<Utc>> {
+        self.tasks
+            .iter()
+            .filter(|task| task.enabled)
+            .filter_map(|task| parse_rfc3339(task.next_run.as_ref()))
+            .min()
+    }
+
+    /// 根据调度模式计算下次执行时间
+    fn compute_next_run(schedule: &ScheduleMode, now: &DateTime<Utc>) -> Option<String> {
+        match schedule {
+            ScheduleMode::Cron { expression } => {
+                // BUG-040 修复：cron 表达式语义为本地时间，需转换
+                let local_now = now.with_timezone(&chrono::Local);
+                parse_cron(expression)
+                    .ok()
+                    .and_then(|s| s.next_run_after(&local_now).map(|t| t.to_rfc3339()))
+            }
+            ScheduleMode::Interval { seconds, .. } => {
+                let next = *now
+                    + chrono::Duration::from_std(std::time::Duration::from_secs(*seconds))
+                        .unwrap_or(chrono::Duration::seconds(300));
+                Some(next.to_rfc3339())
+            }
+            ScheduleMode::Once { .. } => {
+                // 一次性任务不设置下次执行时间
+                None
+            }
+        }
+    }
+}
+
+/// 解析 `next_run` 的 RFC3339 时间戳；格式错误时按「未到期」处理。
+fn parse_rfc3339(value: Option<&String>) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value?)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+fn is_due(next_run: Option<&String>, now: &DateTime<Utc>) -> bool {
+    parse_rfc3339(next_run).is_some_and(|t| t <= *now)
 }
 
 impl Default for TaskScheduler {
@@ -401,6 +474,10 @@ impl Default for TaskScheduler {
 ///
 /// 包装 `TaskScheduler` 在独立的后台 tokio 任务中运行，使其不依赖 CLI 会话
 /// 保持运行。
+///
+/// REPL 不用它：任务载荷是一条斜杠命令，必须与会话的其它轮次串行执行，不能从
+/// 后台回调里插队，所以 REPL 走 `next_due_at` + 提示符排程（见 `repl/pump.rs`）。
+/// 有事件循环、且命令执行能回到同一个任务里排队宿主（TUI/GUI）才适合用它。
 ///
 /// 独立后台任务调度器：
 ///   - 后台 task 使用 `tokio::time::interval` 定时 tick
@@ -519,78 +596,16 @@ impl SchedulerRunner {
         }
     }
 
-    /// 检查到期任务并更新状态
-    ///
-    /// 锁定调度器，找出所有到期且启用的任务，更新它们的 last_run/next_run/run_count，
-    /// 返回触发的调度事件列表。
+    /// 检查到期任务并更新状态（到期判定见 [`TaskScheduler::tick`]）
     fn check_due_tasks(scheduler: &Arc<std::sync::Mutex<TaskScheduler>>) -> Vec<SchedulerEvent> {
-        let mut events = Vec::new();
-        let now = Utc::now();
-
         let mut scheduler = scheduler.lock().unwrap_or_else(|e| e.into_inner());
-        let tasks = scheduler.list_tasks_mut();
-
-        for task in tasks.iter_mut() {
-            if !task.enabled {
-                continue;
-            }
-
-            // 检查是否到期
-            let due = task
-                .next_run
-                .as_ref()
-                .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-                .map(|t| t.with_timezone(&Utc) <= now)
-                .unwrap_or(false);
-
-            if !due {
-                continue;
-            }
-
-            // 触发事件
-            events.push(SchedulerEvent::TaskTriggered {
-                task_id: task.id.clone(),
-                command: task.command.clone(),
-            });
-
-            // 更新任务状态
-            task.last_run = Some(now.to_rfc3339());
-            task.run_count += 1;
-
-            // 计算下次执行时间
-            task.next_run = Self::compute_next_run(&task.schedule, &now);
-        }
-
-        events
-    }
-
-    /// 根据调度模式计算下次执行时间
-    fn compute_next_run(schedule: &ScheduleMode, now: &DateTime<Utc>) -> Option<String> {
-        match schedule {
-            ScheduleMode::Cron { expression } => {
-                // BUG-040 修复：cron 表达式语义为本地时间，需转换
-                let local_now = now.with_timezone(&chrono::Local);
-                parse_cron(expression)
-                    .ok()
-                    .and_then(|s| s.next_run_after(&local_now).map(|t| t.to_rfc3339()))
-            }
-            ScheduleMode::Interval { seconds, .. } => {
-                let next = *now
-                    + chrono::Duration::from_std(std::time::Duration::from_secs(*seconds))
-                        .unwrap_or(chrono::Duration::seconds(300));
-                Some(next.to_rfc3339())
-            }
-            ScheduleMode::Once { .. } => {
-                // 一次性任务不设置下次执行时间
-                None
-            }
-        }
+        scheduler.tick(Utc::now())
     }
 }
 
 impl TaskScheduler {
-    /// 获取所有任务的可变引用（供 SchedulerRunner 使用）
-    fn list_tasks_mut(&mut self) -> &mut Vec<ScheduledTask> {
+    /// 获取所有任务的可变引用（宿主侧需要直接改写字段时用；常规推进走 `tick`）
+    pub fn list_tasks_mut(&mut self) -> &mut Vec<ScheduledTask> {
         &mut self.tasks
     }
 }
@@ -768,6 +783,81 @@ mod tests {
         assert!(events.is_empty());
     }
 
+    // ── TaskScheduler::tick / next_due_at（REPL 空闲泵的驱动入口）──
+
+    #[test]
+    fn test_tick_fires_once_and_reschedules() {
+        let mut scheduler = TaskScheduler::new();
+        scheduler
+            .add_interval_task("测试".to_string(), "5m", "/review".to_string(), None)
+            .unwrap();
+        scheduler.list_tasks_mut()[0].next_run =
+            Some((Utc::now() - chrono::Duration::minutes(1)).to_rfc3339());
+
+        let events = scheduler.tick(Utc::now());
+        assert_eq!(events.len(), 1, "到期任务应触发一次");
+        // 同一时刻再 tick 一次：next_run 已被推走，不得补射第二枪
+        assert!(
+            scheduler.tick(Utc::now()).is_empty(),
+            "重复 tick 不应再次触发"
+        );
+        assert_eq!(scheduler.list_tasks()[0].run_count, 1);
+    }
+
+    #[test]
+    fn test_tick_after_long_idle_does_not_catch_up_every_missed_period() {
+        // 进程挂了三小时再回到提示符：只补一次，不是把欠下的 180 个周期一次性打满。
+        let mut scheduler = TaskScheduler::new();
+        scheduler
+            .add_interval_task("循环".to_string(), "1m", "/status".to_string(), None)
+            .unwrap();
+        scheduler.list_tasks_mut()[0].next_run =
+            Some((Utc::now() - chrono::Duration::hours(3)).to_rfc3339());
+
+        assert_eq!(scheduler.tick(Utc::now()).len(), 1, "长空闲只补射一次");
+        let next = scheduler.list_tasks()[0]
+            .next_run
+            .as_ref()
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.with_timezone(&Utc))
+            .expect("间隔任务应已排下一次");
+        assert!(next > Utc::now(), "下一次应落在未来: {next}");
+    }
+
+    #[test]
+    fn test_next_due_at_skips_disabled_and_unparsable() {
+        let mut scheduler = TaskScheduler::new();
+        let disabled = scheduler
+            .add_interval_task("禁用".to_string(), "1m", "/a".to_string(), None)
+            .unwrap();
+        scheduler.toggle_task(&disabled);
+        scheduler
+            .add_interval_task("坏时间戳".to_string(), "1m", "/b".to_string(), None)
+            .unwrap();
+        scheduler.list_tasks_mut()[1].next_run = Some("不是 RFC3339".to_string());
+        assert_eq!(
+            scheduler.next_due_at(),
+            None,
+            "禁用与不可解析都不该参与排程"
+        );
+
+        scheduler
+            .add_interval_task("正常".to_string(), "1h", "/c".to_string(), None)
+            .unwrap();
+        let due = scheduler.next_due_at().expect("应排到正常任务");
+        let expected = DateTime::parse_from_rfc3339(
+            scheduler
+                .list_tasks()
+                .iter()
+                .find(|t| t.command == "/c")
+                .and_then(|t| t.next_run.as_ref())
+                .expect("正常任务应已排程"),
+        )
+        .unwrap()
+        .with_timezone(&Utc);
+        assert_eq!(due, expected, "应取启用任务里最早的到期时刻");
+    }
+
     #[test]
     fn test_compute_next_run_cron() {
         // BUG-040 修复后 cron 表达式语义为本地时间（如 "0 9 * * *" = 本地 9 点）。
@@ -776,7 +866,7 @@ mod tests {
             expression: "0 9 * * *".to_string(),
         };
         let now = Utc::now();
-        let next = SchedulerRunner::compute_next_run(&schedule, &now);
+        let next = TaskScheduler::compute_next_run(&schedule, &now);
         assert!(next.is_some());
         let next_time = DateTime::parse_from_rfc3339(&next.unwrap())
             .unwrap()
@@ -795,7 +885,7 @@ mod tests {
             description: "5m".to_string(),
         };
         let now = Utc::now();
-        let next = SchedulerRunner::compute_next_run(&schedule, &now);
+        let next = TaskScheduler::compute_next_run(&schedule, &now);
         assert!(next.is_some());
         let next_time = DateTime::parse_from_rfc3339(&next.unwrap())
             .unwrap()
@@ -809,7 +899,7 @@ mod tests {
     fn test_compute_next_run_once() {
         let schedule = ScheduleMode::Once { delay_seconds: 60 };
         let now = Utc::now();
-        let next = SchedulerRunner::compute_next_run(&schedule, &now);
+        let next = TaskScheduler::compute_next_run(&schedule, &now);
         assert!(next.is_none()); // 一次性任务无下次执行
     }
 

@@ -5,6 +5,7 @@
 use super::*;
 
 mod controls;
+pub(crate) mod pump;
 mod review;
 mod run;
 pub(crate) mod setup;

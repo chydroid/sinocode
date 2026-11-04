@@ -2971,17 +2971,20 @@ fn guidance_text_only_cites_cli_surface_that_exists() {
     assert!(text.contains("--check-update"), "应给出真实参数: {text}");
     assert!(text.contains("--auto-update"), "应给出真实参数: {text}");
 
-    // 调度器与 ambient 注册表在当前代码里没有执行端（没人跑 SchedulerRunner，
-    // start_ambient 只写注册表）。文案若改成「已登记，会按时触发」就是许诺一个不
-    // 存在的后台，所以「其实不会跑」这句必须留在文本里。
+    // 这三条在 REPL 里到点真跑（任务载荷作为斜杠命令执行、ambient 按目标推进一轮），
+    // 但 TUI 自己仍然没有执行端。把 REPL 的行为说成 TUI 的行为，用户就会在 TUI 里等
+    // 一个永远不会来的触发；反过来写「哪儿都不执行」也已经过时，会让人以为
+    // /schedule 是条废命令、不值得切回 REPL 用。
     for cmd in ["/schedule", "/loop", "/ambient"] {
         assert!(app.handle_tui_slash(cmd, &tx));
         let text = app.messages.last().unwrap().content.as_text().to_string();
         assert!(
-            text.contains("不会自动执行")
-                || text.contains("没有执行循环")
-                || text.contains("不会真的按间隔重复跑"),
-            "{cmd} 的指引没交代登记后并不会真的执行：{text}"
+            text.contains("TUI 里不会触发"),
+            "{cmd} 的指引没交代 TUI 端不执行：{text}"
+        );
+        assert!(
+            !text.contains("登记了不会自动执行") && !text.contains("没有执行循环"),
+            "{cmd} 的指引还在用「哪儿都不执行」的过时说法：{text}"
         );
     }
 }
