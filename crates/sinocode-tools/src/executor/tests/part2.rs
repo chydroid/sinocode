@@ -556,6 +556,38 @@ fn test_max_foreground_wall_is_180s() {
     );
 }
 
+/// 回归测试：显式 `timeout_ms` 不再被 180 秒兜底提前架空。
+///
+/// 【会话实证】session_202611042048359350000（2026-11-05 00:58）里 `cargo test`
+/// 显式传了 `timeout_ms: 900000`，却在 180 秒处被判定为「长驻进程」移交后台，
+/// 模型只能另加 3 次调用去轮询后台日志——而它要的就是在前台拿到测试结果。
+#[test]
+fn test_foreground_wall_cap_honors_explicit_timeout() {
+    let secs = |d: std::time::Duration| d.as_secs();
+
+    // 不传超时：沿用 180s 兜底（持续输出的长命令不该占住 agent 更久）
+    assert_eq!(secs(foreground_wall_cap(None)), 180);
+
+    // 传了比兜底更短的超时：兜底仍是下限。显式短超时若直接当上限用，
+    // 会让「前台跑 30 秒」这类调用比不传参数更早被赶进后台。
+    assert_eq!(
+        secs(foreground_wall_cap(Some(std::time::Duration::from_secs(
+            60
+        )))),
+        180,
+        "小于兜底的显式超时不应缩短前台窗口"
+    );
+
+    // 传了比兜底更长的超时：以显式值为准（实测的 900s 场景）
+    assert_eq!(
+        secs(foreground_wall_cap(Some(std::time::Duration::from_secs(
+            900
+        )))),
+        900,
+        "显式 timeout_ms 大过兜底时应作为前台上限"
+    );
+}
+
 #[tokio::test]
 async fn test_list_background_commands_empty() {
     let temp_dir = tempfile::tempdir().unwrap();

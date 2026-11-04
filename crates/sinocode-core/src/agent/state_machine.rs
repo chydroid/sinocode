@@ -317,6 +317,7 @@ impl AgentLoop {
             consecutive_tool_failures: 0,
             consecutive_failed_key: None,
             consecutive_failed_count: 0,
+            identical_failure: Default::default(),
             consecutive_timeouts: 0,
             max_iterations_nudge_injected: false,
             invalid_output_continuation_count: 0,

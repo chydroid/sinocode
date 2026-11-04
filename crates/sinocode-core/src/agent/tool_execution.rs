@@ -2021,7 +2021,9 @@ impl AgentLoop {
                             )
                             .await;
 
-                            if self.tool_failure_limit_reached() {
+                            // 与 GUI 同一口径：判停只在失败的调用之后询问，成功不触发
+                            // （空转计数不随穿插的成功归零，见 tool_failure_limit_reached）
+                            if !success && self.tool_failure_limit_reached() {
                                 self.skip_tool_calls(
                                     &tool_calls[idx + 1..],
                                     idx + 1,

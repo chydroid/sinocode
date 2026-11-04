@@ -6,7 +6,33 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.548] — 2026-11-05
+
+1.0.547 掐掉了「截断参数被 salvage 成残缺对象」这一半根因；本次收尾另一半——**同一坏调用原样重发时，循环里没有任何一道防线会拦它**——并修掉 00:55 之后新窗口实测到的 `run_command` 被提前移交后台。
+
+### 背景（会话实证 `session_202611042048359350000`）
+
+同一 GUI 会话的 21:02–22:25 段，`write_file` 缺 `content` 被**逐字相同**地重发 49 次，报错始终是 `参数验证失败: … "content" is a required property`。事后复盘：三道既有防线全部静默。① `consecutive_tool_failures`（Mistake Limits，上限 5）只在**不可恢复**错误上累加，而参数错误按 `ToolErrorClass::is_recoverable()` 归为可恢复，全程为 0；② 按归一化目标计数的 `consecutive_failed_key` 理论上能数到 49，但它**任一工具成功即归零**，模型每轮穿插一次 `read_file` 就把它清零，换策略提示实测 0 次触发（grep 会话 JSONL 证实）；③ 执行器 Doom Loop 依赖 `recent_tool_signatures` 窗口，只读工具的签名与写入不同批次交错，同样没拦住。结论：缺一条**只认「逐字相同的失败」、且不看穿插成功**的计数。
+
+00:55–01:04 的新窗口只剩 2 次失败，其中 `run_command` 那次是模型显式传 `timeout_ms: 900000` 跑 `cargo test`，却在 180 秒处被 `MAX_FOREGROUND_WALL` 兜底判定为「长驻进程」移交后台，模型只能再加 3 次调用去轮询后台日志——兜底反向架空了明确表达的超时意图。
+
+### 修复
+
+- **无进展空转硬停**（`crates/sinocode-core/src/agent/mod.rs`、`async_tools/impl_finalize.rs`）：新增 `IdenticalFailureStreak`（`target` = 工具名 + 参数 `fnv1a64`，`err` = 报错 `fnv1a64`，两者同时相同才累加；`#[serde(default)]` 挂进 `AgentLoopState::identical_failure`，旧会话 JSON 可直接恢复）。`record_tool_outcome` 每次失败返回当前连发次数：第 `IDENTICAL_FAILURE_HINT_AT`(2) 次注入一次性系统提示（明确「原样重发不会补回缺失参数」），第 `IDENTICAL_FAILURE_HARD_STOP`(5) 次由扩展后的 `tool_failure_limit_reached()` 终止本轮。刻意**不**把重发计入 `consecutive_tool_failures`：那个计数被任何成功归零，借它当闸门恰好复现②的失效。`clear_identical_failure_on_success` 只在**同工具 + 同参数**成功时清零，其它工具的成功不替坏调用洗白。
+- **终止提示按原因措辞**（`async_tools/impl_finalize.rs`）：空转停止说「同一个调用已连续失败 N 次，原样重发无效」，而非沿用「请检查参数、权限或环境配置后重试」——后者会把模型推向「换个环境再重发一次」。
+- **同批次剩余层一并跳过**（`async_tools/impl_step.rs`）：GUI 层循环守护由直接比 `consecutive_tool_failures` 改为共享谓词 `tool_failure_limit_reached()`，否则空转已在第 1 层判定停止，第 2 层仍会把同样的坏调用再跑一遍。
+- **显式 `timeout_ms` 优先于前台兜底**（`crates/sinocode-tools/src/executor/run_command.rs`）：新增 `foreground_wall_cap(user_timeout) = max(180s, 显式 timeout)`，与既有非流式路径 `NON_STREAMING_MIN_TIMEOUT_SECS` 的「只抬默认值、不动显式值」口径对齐；不传超时时兜底仍是 180 秒，持续输出的长命令不会因此多占住 agent。两条判定的顺序与文案同步纠正：空闲看门狗（连续无输出）与前台总时长（跑够但未退出）此前互换，日志把持续输出的命令误记为「连续 N 秒无任何输出」。两条路径到点都只移交后台、不终止进程，放大上限不产生进程泄漏。
+
+### 测试
+
+- `agent/tests/part2.rs`：`test_identical_failure_streak_signature_rules`（同签名累加 / 换报错或换参数重置 / 其它工具成功不清零 / 同工具同参数成功清零）、`test_identical_failure_streak_backwards_compatible_deserialization`（旧会话缺字段回落默认值）、`test_identical_bad_args_repeats_hit_mistake_limit`（每轮穿插一次 `read_file` 成功，复刻 49 连发的真实节奏：同签名计数照累加、`consecutive_tool_failures` 恒为 0、断路器不计、提示只注入一次、第 5 次 `FinalizeOutcome::LimitReached`）。
+- `executor/tests/part2.rs`：`test_foreground_wall_cap_honors_explicit_timeout`（不传 → 180s；传 60s → 仍 180s；传 900s → 900s）。
+
+验证：`cargo fmt` / `cargo clippy` 干净；`cargo test -p sinocode-core --lib` 与 `cargo test -p sinocode-tools --lib` 通过。
+
 ## [1.0.547] — 2026-11-04
+
+
 
 发布 1.0.546 后的根因修复：流式工具参数被截断后，不再被「补全」成合法却缺参的残缺对象，改为整批失败化并给模型精确回执，打断无限重试死循环。对标 Pi `parseToolCallArguments`（`packages/ai/src/utils/json-parse.ts:106`）与 `agent-loop.ts` 对 `stopReason=length` 的整批处理。
 

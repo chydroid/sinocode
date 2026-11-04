@@ -437,6 +437,7 @@ impl AgentLoop {
                             consecutive_tool_failures: self.state.consecutive_tool_failures,
                             consecutive_failed_key: self.state.consecutive_failed_key.clone(),
                             consecutive_failed_count: self.state.consecutive_failed_count,
+                            identical_failure: self.state.identical_failure.clone(),
                             consecutive_timeouts: self.state.consecutive_timeouts,
                             max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
                             invalid_output_continuation_count: self
@@ -793,6 +794,7 @@ impl AgentLoop {
                         consecutive_tool_failures: self.state.consecutive_tool_failures,
                         consecutive_failed_key: self.state.consecutive_failed_key.clone(),
                         consecutive_failed_count: self.state.consecutive_failed_count,
+                        identical_failure: self.state.identical_failure.clone(),
                         consecutive_timeouts: self.state.consecutive_timeouts,
                         max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
                         invalid_output_continuation_count: self
@@ -875,6 +877,7 @@ impl AgentLoop {
                     consecutive_tool_failures: self.state.consecutive_tool_failures,
                     consecutive_failed_key: self.state.consecutive_failed_key.clone(),
                     consecutive_failed_count: self.state.consecutive_failed_count,
+                    identical_failure: self.state.identical_failure.clone(),
                     consecutive_timeouts: self.state.consecutive_timeouts,
                     max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
                     invalid_output_continuation_count: self.state.invalid_output_continuation_count,
@@ -945,6 +948,7 @@ impl AgentLoop {
                         consecutive_tool_failures: self.state.consecutive_tool_failures,
                         consecutive_failed_key: self.state.consecutive_failed_key.clone(),
                         consecutive_failed_count: self.state.consecutive_failed_count,
+                        identical_failure: self.state.identical_failure.clone(),
                         consecutive_timeouts: self.state.consecutive_timeouts,
                         max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
                         invalid_output_continuation_count: self

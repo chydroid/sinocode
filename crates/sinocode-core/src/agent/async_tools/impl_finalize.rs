@@ -111,7 +111,11 @@ impl AgentLoop {
                 )
                 .await;
 
-                if self.tool_failure_limit_reached() {
+                // 只在**这次调用失败**之后询问：`consecutive_tool_failures` 会被成功
+                // 归零所以无所谓，但空转计数只在「同工具+同参数成功」时清零——判停后
+                // 穿插的其它成功若也走这个判定，会重复推同一条终止提示，并把一次健康
+                // 调用当成停止信号。
+                if !success && self.tool_failure_limit_reached() {
                     self.push_tool_failure_limit_notice();
                     return FinalizeOutcome::LimitReached;
                 }
@@ -265,6 +269,10 @@ impl AgentLoop {
             // 成功说明目标可达、方法有效，复位防幻觉失速计数
             self.state.consecutive_failed_key = None;
             self.state.consecutive_failed_count = 0;
+            // 同参数的调用这次成功了 → 此前那些失败不再说明无进展，清空转签名。
+            // 注意只按「工具+参数」匹配，其它工具的成功**不**清零（见该方法注释）。
+            self.state
+                .clear_identical_failure_on_success(tool_name, args);
             // v1.0.389：记录本轮确实产生了写操作（auto_review 门槛）
             if MUTATING_TOOL_NAMES.contains(&tool_name) {
                 self.task_mutation_observed = true;
@@ -293,10 +301,21 @@ impl AgentLoop {
 
         // RecoverableError：可恢复错误不记录断路器失败
         // （对标 MiMo-Code：参数错误/文件不存在等可由模型自我纠正）
+        //
+        // 「可由模型自我纠正」只对**换了参数的重试**成立，所以这里保持原样：
+        // 无进展重发不去污染 consecutive_tool_failures——那个计数会被任何一次工具
+        // 成功归零（见上面的 success 分支），穿插一次 read_file 就能把它清零，
+        // 拿它当空转闸门恰好继承了它要治的那个失效。空转由 `identical_failure`
+        // 自持计数，硬停在 `tool_failure_limit_reached()` 里独立判定。
+        // 【会话实证】session_202611042048359350000（2026-11-04 21:02–22:25）里
+        // `write_file` 缺 `content` 被原样重发 **49 次**，报错逐字相同；因参数错误
+        // 归类为 `is_recoverable()`，`consecutive_tool_failures` 全程为 0，5 次
+        // Mistake Limits 形同虚设，而按目标计数的 `consecutive_failed_key` 又被
+        // 穿插的成功反复归零，连换策略提示都是 0 次触发。
+        let identical_streak = self.state.record_identical_failure(tool_name, args, err);
         if !recoverable {
             self.state.circuit_breaker.record_failure();
-            // E2: 工具执行失败，仅不可恢复错误才递增连续失败计数
-            // （可恢复错误由模型自我纠正，不计入，避免同批次误触发硬停止）
+            // E2: 工具执行失败，递增连续失败计数
             self.state.consecutive_tool_failures += 1;
             // 仅不可恢复错误才记录失败方案（避免策略误导）
             if error_class.needs_strategy_change() {
@@ -309,6 +328,26 @@ impl AgentLoop {
                     self.state.failed_approaches.remove(0);
                 }
             }
+        }
+
+        // 只注入一次：达到阈值后每次失败都推一条同文系统提示，既淹没报错本身，
+        // 也让模型读到一堆重复提示而没有新信息。
+        if identical_streak >= IDENTICAL_FAILURE_HINT_AT
+            && !self.state.identical_failure.hint_injected
+        {
+            self.state.identical_failure.hint_injected = true;
+            let head: String = err.chars().take(200).collect();
+            warn!(
+                "无进展空转：'{}' 同参数同报错连续失败 {} 次",
+                tool_name, identical_streak
+            );
+            self.messages.push(ChatMessage::system(&format!(
+                "（系统提示）你已经连续 {identical_streak} 次用**完全相同的参数**调用 {tool_name}，\
+                 每次都得到同一个报错：{head}\n\
+                 原样重发不会产生不同结果，也不会自己补回缺失的参数。请改变这次调用本身：\
+                 按工具的正确形态补齐必需参数、重新 read_file 后复制最新锚点，或换一种工具与方法；\
+                 若确认无法推进，请直接停下并说明阻塞点，不要继续空转。"
+            )));
         }
 
         // 防幻觉失速检测：即便可恢复错误，也统计"同一归一化目标"连续失败，
@@ -686,15 +725,50 @@ impl AgentLoop {
 
     /// E2: Mistake Limits 检查（是否达到连续失败上限）。
     ///
+    /// 两条独立的停止条件：
+    /// 1. `consecutive_tool_failures` —— 连续**不可恢复**失败数，任一工具成功即归零；
+    /// 2. `identical_failure.count` —— 同工具+同参数+同报错的原样重发数，
+    ///    **不随穿插的成功归零**。
+    ///
+    /// (2) 必须自带闸门而不能挂到 (1) 上：可恢复错误（参数缺字段这类）原本
+    /// 不计入 (1)，而把计数借给 (1) 又会让一次穿插的 read_file 成功把它清零
+    /// ——恰好复现 (2) 要治的失效。会话实证见
+    /// [`AgentLoopState::identical_failure`](super::super::AgentLoopState::identical_failure)。
+    ///
     /// 提示语由 [`push_tool_failure_limit_notice`](Self::push_tool_failure_limit_notice)
     /// 单独插入：CLI 需先为被跳过的剩余调用补齐 tool_result / Finished 事件，
     /// 系统提示必须排在这些 tool 消息之后，否则会打断 assistant→tool 的配对。
     pub(crate) fn tool_failure_limit_reached(&self) -> bool {
         self.state.consecutive_tool_failures >= MAX_CONSECUTIVE_TOOL_FAILURES
+            || self.state.identical_failure.count >= IDENTICAL_FAILURE_HARD_STOP
     }
 
     /// 达到上限时注入的系统提示（文案与两条主循环的历史口径一致）。
+    ///
+    /// 按触发原因分别措辞：连续失败说「检查参数/权限/环境」，无进展重发说
+    /// 「原样重发无效」——后者若套用前者的文案，会把模型推向「换个环境再试」，
+    /// 而它该做的是改变这次调用本身。
     pub(crate) fn push_tool_failure_limit_notice(&mut self) {
+        let streak = self.state.identical_failure.count;
+        if streak >= IDENTICAL_FAILURE_HARD_STOP {
+            warn!(
+                "同一调用原样重发达到上限 {}，终止当前迭代",
+                IDENTICAL_FAILURE_HARD_STOP
+            );
+            let tool = self
+                .state
+                .identical_failure
+                .target
+                .as_deref()
+                .and_then(|t| t.split('\u{0}').next())
+                .unwrap_or("工具");
+            self.messages.push(ChatMessage::system(format!(
+                "⚠️ 你对 {tool} 的同一个调用（参数逐字相同、每次报错也相同）已连续失败 {streak} 次，已自动停止本轮。\
+                原样重发不会产生不同结果：请改变这次调用本身——按工具的正确形态补齐必需参数、\
+                重新 read_file 后复制最新内容，或换一种工具与方法；若确认无法推进，请停下并说明阻塞点。"
+            )));
+            return;
+        }
         warn!(
             "连续工具失败达到上限 {}，终止当前迭代",
             MAX_CONSECUTIVE_TOOL_FAILURES

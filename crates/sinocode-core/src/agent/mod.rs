@@ -385,6 +385,22 @@ const TASK_SUMMARY_INSTRUCTION: &str = "\
 /// 避免模型反复尝试同一失败操作浪费 token。设为 5 次给予模型合理的试错空间。
 const MAX_CONSECUTIVE_TOOL_FAILURES: u32 = 5;
 
+/// 同一「工具 + 参数 + 报错」的原样重发，第几次起提醒、第几次起硬停。
+///
+/// 背景（session_202611042048359350000，2026-11-04 21:02–22:25）：`write_file` 的
+/// `content` 在流式传输中丢失后，模型连续 **49 次**原样重发同一个
+/// `{"file_path": "..."}`，每次都以 `参数验证失败: "content" is a required property`
+/// 收场。参数错误按分类属于 `is_recoverable()`，**不计入**
+/// `consecutive_tool_failures`，5 次 Mistake Limits 对这种循环形同虚设；而按归一化
+/// 目标计数的 `consecutive_failed_key` 又被穿插的 read_file 成功反复归零，连换策略
+/// 提示都是 0 次触发 —— 两道防线都以「穿插的成功」为盲区。
+///
+/// 因此单列一条只认「逐字相同的失败」的计数，且**不看穿插的成功**：
+/// - 第 2 次：注入一次提醒（第一次留给模型看到报错后自行改正）；
+/// - 第 5 次：与 Mistake Limits 同额预算，终止本轮循环。
+const IDENTICAL_FAILURE_HINT_AT: u32 = 2;
+pub(crate) const IDENTICAL_FAILURE_HARD_STOP: u32 = 5;
+
 /// 上下文超限自动压缩重试次数上限（MAX_CONTEXT_LIMIT_RETRIES）
 ///
 /// 当 provider 返回上下文超限错误时，自动触发压缩并重试推理。
@@ -2102,6 +2118,19 @@ pub struct AgentLoopState {
     #[serde(default)]
     pub consecutive_failed_count: u32,
 
+    /// 无进展空转检测 —— 「同一个调用原样重发」的连续失败计数。
+    ///
+    /// 与 [`Self::consecutive_failed_key`] 的区别是它**不随穿插的成功而复位**：
+    /// 那个键按归一化目标（工具+路径）计数，任一其它调用成功即归零，因此抓不住
+    /// 「坏参数调用 → 穿插一次 read_file 成功 → 再发同一个坏调用」这种循环
+    /// （2026-11-04 会话实测连续 49 次，提示 0 次触发）。本计数只认工具、参数、
+    /// 报错三者逐字相同的失败，正是「原样重发必然得到同样结果」的纯无进展形态。
+    ///
+    /// 达到 [`IDENTICAL_FAILURE_HINT_AT`] 注入一次提醒，达到
+    /// [`IDENTICAL_FAILURE_HARD_STOP`] 由 `tool_failure_limit_reached` 终止本轮循环。
+    #[serde(default)]
+    pub identical_failure: IdenticalFailureStreak,
+
     /// 连续推理超时次数（超过阈值后终止循环）
     /// 持久化到会话数据中，确保会话恢复后不会丢失超时历史
     #[serde(default)]
@@ -2322,6 +2351,90 @@ impl fmt::Display for AgentLoopState {
     }
 }
 
+/// 「同一调用原样重发」的空转计数，挂在 [`AgentLoopState::identical_failure`]。
+///
+/// 单独成结构体是为了让状态在多处逐字构造（`construct.rs` / `state_machine.rs` /
+/// `step_infer.rs`）只需带上一个 `identical_failure` 字段，日后加维度不再扩散。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IdenticalFailureStreak {
+    /// 最近一次失败的「工具 + 参数」签名（`fnv1a64` 十六进制串）。
+    #[serde(default)]
+    pub target: Option<String>,
+
+    /// 上述失败的报错签名；与 target 同时相同才算一次原样重发。
+    ///
+    /// 报错入签名是因为同参数遇到不同错误（先「文件被占用」、后「缺少 content」）
+    /// 说明情况在变，不该被当成空转累加。
+    #[serde(default)]
+    pub err: Option<String>,
+
+    /// 连续次数（签名变化即重置为 1）。
+    #[serde(default)]
+    pub count: u32,
+
+    /// 是否已就当前签名注入过提醒。
+    ///
+    /// 只注入一次：达到升级阈值后每次失败都推一条同文系统提示，既淹没报错本身，
+    /// 也让模型读到一堆重复提示而没有新信息。
+    #[serde(default)]
+    pub hint_injected: bool,
+}
+
+impl AgentLoopState {
+    /// 记录一次工具失败，返回「同工具 + 同参数 + 同报错」的连续失败次数。
+    ///
+    /// 签名用 [`crate::tool_intent_log::fnv1a64`] 而非 `DefaultHasher`：后者带进程级
+    /// 随机种子，而本计数随会话持久化，恢复后要能接着上一次的次数继续数。
+    pub(crate) fn record_identical_failure(
+        &mut self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        err_msg: &str,
+    ) -> u32 {
+        let target = IdenticalFailureStreak::target_of(tool_name, args);
+        let err = crate::tool_intent_log::fnv1a64(err_msg);
+        let streak = &mut self.identical_failure;
+        if streak.target.as_deref() == Some(target.as_str())
+            && streak.err.as_deref() == Some(err.as_str())
+        {
+            streak.count = streak.count.saturating_add(1);
+        } else {
+            streak.target = Some(target);
+            streak.err = Some(err);
+            streak.count = 1;
+            streak.hint_injected = false;
+        }
+        streak.count
+    }
+
+    /// 同一「工具 + 参数」的成功执行作废当前空转签名；其它工具的成功**不**触碰它。
+    ///
+    /// 只看工具与参数、不看报错：这条调用既然成功了，此前那些失败就不再说明模型
+    /// 无进展（典型场景：命令因文件被占用失败一次，重试即成功）。若连其它工具的
+    /// 成功也一并清零，就退化成 `consecutive_failed_key` 那种「穿插一次 read_file
+    /// 即归零」、对 49 次原样重发毫无感知的失效方式。
+    pub(crate) fn clear_identical_failure_on_success(
+        &mut self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) {
+        if self.identical_failure.target.as_deref()
+            == Some(IdenticalFailureStreak::target_of(tool_name, args).as_str())
+        {
+            self.identical_failure = IdenticalFailureStreak::default();
+        }
+    }
+}
+
+impl IdenticalFailureStreak {
+    fn target_of(tool_name: &str, args: &serde_json::Value) -> String {
+        format!(
+            "{tool_name}\u{0}{}",
+            crate::tool_intent_log::fnv1a64(&args.to_string())
+        )
+    }
+}
+
 impl Default for AgentLoopState {
     fn default() -> Self {
         Self {
@@ -2340,6 +2453,7 @@ impl Default for AgentLoopState {
             consecutive_tool_failures: 0,
             consecutive_failed_key: None,
             consecutive_failed_count: 0,
+            identical_failure: Default::default(),
             consecutive_timeouts: 0,
             max_iterations_nudge_injected: false,
             invalid_output_continuation_count: 0,

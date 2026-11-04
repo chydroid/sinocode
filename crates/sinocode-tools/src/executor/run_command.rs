@@ -333,6 +333,26 @@ pub(super) async fn execute_run_command(
 /// 看护任务每 60s 轮询，兼顾"不误杀"与"不阻塞"。
 pub(super) const MAX_FOREGROUND_WALL: u64 = 180;
 
+/// 前台执行总时长上限：模型显式传入的 `timeout_ms` 大过兜底值时以显式值为准。
+///
+/// `MAX_FOREGROUND_WALL` 是为「不显式传超时也别把 agent 卡死」准备的兜底，它不该
+/// 反过来架空模型明确表达的超时意图。此前两条判定同在 100ms tick 分支里，180 秒的
+/// 兜底**先于**用户 timeout 命中，等于把显式 timeout 的上限压到 180 秒——
+/// 【会话实证】session_202611042048359350000（2026-11-05 00:58）里 `cargo test`
+/// 显式传了 `timeout_ms: 900000`，跑到 180 秒即被判定为"长驻进程"移交后台，模型
+/// 只能改用 3 次额外调用去轮询后台日志，而它要的就是在前台拿到测试结果。
+///
+/// 非流式路径早已按「只抬默认值、不动显式传值」处理（见 `run_command` 中
+/// NON_STREAMING_MIN_TIMEOUT_SECS 的注释），这里与它对齐同一口径。
+/// 两条路径到点都只是移交后台、不终止进程，故放大上限不会造成进程泄漏；
+/// 外层仍有 agent 超时兜底，不存在"前台无限阻塞"。
+pub(super) fn foreground_wall_cap(
+    user_timeout: Option<std::time::Duration>,
+) -> std::time::Duration {
+    let floor = std::time::Duration::from_secs(MAX_FOREGROUND_WALL);
+    user_timeout.map_or(floor, |t| t.max(floor))
+}
+
 /// 流式捕获的内存预算（v1.0.505，替代原 10MB/5MB 全量驻留）。
 ///
 /// 此前 stdout/stderr 各按 10MB/5MB **整段留在内存**，而模型最终只看到
@@ -417,6 +437,8 @@ pub(super) async fn execute_run_command_streaming(
     // 无任何输出且进程仍存活才判定为"卡死/静默"→ 自动转入后台执行（不硬杀）。
     let idle_secs = context.command_idle_timeout();
     let idle_timeout = std::time::Duration::from_secs(idle_secs);
+    // 前台总时长兜底（显式 timeout_ms 优先，见 `foreground_wall_cap`）
+    let wall_cap = foreground_wall_cap(user_timeout);
 
     enum ReadOutcome {
         Completed {
@@ -613,25 +635,13 @@ pub(super) async fn execute_run_command_streaming(
                         }
                     }
 
-                    // ② 总前台执行时长兜底：进程持续输出不进入"空闲超时"，但只要在前台
-                    // 跑了 MAX_FOREGROUND_WALL 秒仍未退出，就按长驻进程转后台。
-                    if !wall_timed_out
-                        && foreground_start.elapsed()
-                            >= std::time::Duration::from_secs(MAX_FOREGROUND_WALL)
-                    {
-                        let child_alive = child.try_wait().map(|w| w.is_none()).unwrap_or(false);
-                        if child_alive {
-                            warn!(
-                                "run_command: 命令前台执行已达 {} 秒仍存活，判定为长驻进程，自动转入后台执行（不终止进程）",
-                                MAX_FOREGROUND_WALL
-                            );
-                            wall_timed_out = true;
-                            break;
-                        }
-                    }
-
-                    // ③ 空闲看门狗：连续 idle_timeout 秒无任何输出且进程仍存活，
+                    // ② 空闲看门狗：连续 idle_timeout 秒无任何输出且进程仍存活，
                     // 判定为"卡死/静默"，转后台（不硬杀）。
+                    //
+                    // 必须先于③判断：两者默认都是 180 秒，旧顺序让「一声不响」的命令
+                    // 抢先命中③，回给模型的却是 hand_off 文案「命令持续输出，但前台执行
+                    // 时间较长仍未退出」——恰好把事实说反，模型据此以为自己在等的还是进度
+                    // 输出，于是反复去 tail 后台日志。让「无输出」走它自己的文案。
                     if last_output_instant.elapsed() >= idle_timeout {
                         let child_alive = child.try_wait().map(|w| w.is_none()).unwrap_or(false);
                         if child_alive {
@@ -640,6 +650,22 @@ pub(super) async fn execute_run_command_streaming(
                                 idle_secs
                             );
                             idle_timed_out = true;
+                            break;
+                        }
+                    }
+
+                    // ③ 总前台执行时长兜底：进程持续输出因而不会进入"空闲超时"，但只要
+                    // 在前台跑了 wall_cap 仍未退出，就按长驻进程转后台。
+                    // wall_cap = max(MAX_FOREGROUND_WALL, 显式 timeout_ms)，
+                    // 模型显式要求更长前台时间时不被 180 秒兜底架空。
+                    if !wall_timed_out && foreground_start.elapsed() >= wall_cap {
+                        let child_alive = child.try_wait().map(|w| w.is_none()).unwrap_or(false);
+                        if child_alive {
+                            warn!(
+                                "run_command: 命令前台执行已达 {} 秒仍存活，判定为长驻进程，自动转入后台执行（不终止进程）",
+                                wall_cap.as_secs()
+                            );
+                            wall_timed_out = true;
                             break;
                         }
                     }

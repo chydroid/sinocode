@@ -217,14 +217,20 @@ impl AgentLoop {
         // 沙箱 Ask 的「待回记一次性授权」按轮生命周期：批准的已经交给守卫，
         // 剩下的（用户拒绝/审批通道关闭）不该留到下一轮再自动生效。
         self.pending_sandbox_requests.clear();
+        // 空转计数的**本批基线**：`identical_failure.count` 刻意跨轮保持（模型换个
+        // 批次重发同一个坏调用应立刻再被判停），因此不能直接拿它当层顶守护——那样
+        // 一次判停会永久跳过此后每一个健康批次的所有层。只有在本批内**新增**的重发
+        // （count 高于基线）才说明这批已经判过停。
+        let stall_baseline = self.state.identical_failure.count;
 
         for layer in &layers {
-            // 连续失败上限守护：内层 break 后此处再次判断并退出外层循环
-            if self.state.consecutive_tool_failures >= MAX_CONSECUTIVE_TOOL_FAILURES {
-                warn!(
-                    "连续工具失败已达上限 {}，跳过剩余层的工具执行",
-                    MAX_CONSECUTIVE_TOOL_FAILURES
-                );
+            // 连续失败上限守护：内层 break 后此处再次判断并退出外层循环。
+            // 除 `consecutive_tool_failures` 外还要认本批新增的空转重发：否则同批次
+            // 后续层会把已经判停的坏调用再跑一遍。
+            if self.state.consecutive_tool_failures >= MAX_CONSECUTIVE_TOOL_FAILURES
+                || self.state.identical_failure.count > stall_baseline
+            {
+                warn!("工具失败已达上限，跳过剩余层的工具执行");
                 break;
             }
             // 分离当前层的工具调用为并发组和串行组：
