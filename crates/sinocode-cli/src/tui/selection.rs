@@ -164,12 +164,23 @@ fn slice_cols(row: &CachedRow, lo: usize, hi: usize) -> String {
 ///
 /// 未选中的行走零拷贝借用（`Cow::Borrowed`）；选中行重建 span（选区是瞬态，
 /// 重建开销可接受）。背景色用 `SELECTION_BG`，与搜索高亮区分。
-pub(super) fn highlighted_lines<'a>(rows: &'a [CachedRow], sel: &Selection) -> Vec<Line<'a>> {
+/// `rows` 是整份文档的**可见窗口**：`base` 是窗口首行在整份文档里的物理行号。
+///
+/// 选区坐标始终是整份文档的绝对行号；渲染层只把可见窗口交给 ratatui
+/// （长历史不再受 `Paragraph::scroll` 的 u16 上限约束），所以这里要把
+/// 窗口内下标换算回绝对行号再判命中——否则上滚到第 70000 行时，选区
+/// 会按 0 起的窗口下标错位。
+pub(super) fn highlighted_lines_at<'a>(
+    rows: &'a [CachedRow],
+    sel: &Selection,
+    base: usize,
+) -> Vec<Line<'a>> {
     let (start, end) = sel.normalized();
     rows.iter()
         .enumerate()
         .map(|(i, row)| {
-            if i < start.row || i > end.row {
+            let abs = base + i;
+            if abs < start.row || abs > end.row {
                 // 未选中行：借用原始 span（零拷贝）
                 Line::from(
                     row.spans
@@ -178,7 +189,7 @@ pub(super) fn highlighted_lines<'a>(rows: &'a [CachedRow], sel: &Selection) -> V
                         .collect::<Vec<_>>(),
                 )
             } else {
-                highlight_row(row, sel.row_cols(i, row_width(row)))
+                highlight_row(row, sel.row_cols(abs, row_width(row)))
             }
         })
         .collect()
@@ -345,7 +356,7 @@ mod tests {
     fn highlight_marks_only_selected_columns() {
         let rows = vec![row("abcdef")];
         let sel = Selection::new(pos(0, 1), pos(0, 3));
-        let lines = highlighted_lines(&rows, &sel);
+        let lines = highlighted_lines_at(&rows, &sel, 0);
         // 三段：'a'(未选) 'bcd'(选中) 'ef'(未选)
         assert_eq!(lines[0].spans.len(), 3);
         assert!(lines[0].spans[1].style.bg.is_some(), "选中段有背景");

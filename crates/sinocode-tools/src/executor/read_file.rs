@@ -101,7 +101,11 @@ pub(super) async fn execute_read_file(
     // 「大小预检」**之前**：默认 max_file_read_size（256KB）的 8 倍预算会把
     // 常见截图/照片全部误判为「超预算文本」。
     if let Some(media_type) = image_media_type(&full_path) {
-        return read_image_file(&full_path, media_type).await;
+        // 文件不存在时不要直接走图片分支：文本分支的 NotFound 处理会给出相似文件
+        // 建议与最近存在的祖先目录，这正是模型臆造路径（xxx.png）时最需要的纠错信息。
+        if tokio::fs::metadata(&full_path).await.is_ok() {
+            return read_image_file(&full_path, media_type).await;
+        }
     }
 
     // ── 大小预检（防 OOM）+ 体积分流 ──

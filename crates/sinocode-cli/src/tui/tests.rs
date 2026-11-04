@@ -589,10 +589,10 @@ fn cards_attach_to_the_assistant_message_that_started_them() {
     assert_eq!(app.tool_calls[1].msg_index, app.messages.len() - 1);
 }
 
-/// 权威历史同步会插入配对的 tool 行、下标整体后移：
-/// 卡片按 `call_id` 重映射，不能沿用旧下标。
+/// 权威历史同步会插入配对的 tool 行；卡片挂靠的是**展示下标**（只数
+/// user/assistant），tool 行不占位，所以卡片下标不随同步漂移。
 #[test]
-fn messages_synced_remaps_card_indices_by_call_id() {
+fn messages_synced_keeps_card_indices_stable_despite_tool_rows() {
     fn call(id: &str, name: &str) -> sinocode_models::types::ToolCall {
         sinocode_models::types::ToolCall {
             id: id.to_string(),
@@ -619,7 +619,7 @@ fn messages_synced_remaps_card_indices_by_call_id() {
     app.handle_app_event(card_event_start("t2:0", "b", "{}"));
     assert_eq!(app.tool_calls[1].msg_index, 2);
 
-    // 权威历史插入两条 tool 行：第二张卡片的发起消息移到下标 3
+    // 权威历史插入两条 tool 行：展示下标只数 user/assistant，卡片位置不变
     app.handle_app_event(AppEvent::MessagesSynced(vec![
         ChatMessage::user("跑一下"),
         ChatMessage::assistant_with_tools("", vec![call("t1:0", "a")]),
@@ -629,18 +629,39 @@ fn messages_synced_remaps_card_indices_by_call_id() {
     ]));
     assert_eq!(app.tool_calls[0].msg_index, 1);
     assert_eq!(
-        app.tool_calls[1].msg_index, 3,
-        "第二张卡片应跟随 call_id 移到新的 assistant 下标"
+        app.tool_calls[1].msg_index, 2,
+        "tool 行不占展示下标，第二张卡片仍挂在下标 2 的 assistant 上"
     );
 
-    // 未出现在权威历史里的卡片不误挂：落到消息列表之外
+    // 尾部停在 tool 行的间隙里来的卡片：落到展示序列之外，不误挂到
+    // 别的 assistant 消息下（与旧口径一致）。
     app.handle_app_event(card_event_start("t9:9", "c", "{}"));
-    app.handle_app_event(AppEvent::MessagesSynced(vec![
-        ChatMessage::user("跑一下"),
-        ChatMessage::assistant("只有正文"),
-    ]));
-    assert_eq!(app.tool_calls[0].msg_index, 2);
-    assert_eq!(app.tool_calls[2].msg_index, 2);
+    assert_eq!(app.tool_calls[2].msg_index, 3);
+}
+
+/// 压缩归档只取被裁掉的旧前缀，system（系统提示/摘要）不进对话区。
+#[test]
+fn compacted_away_prefix_returns_dropped_history_without_system() {
+    let full = vec![
+        ChatMessage::system("sys"),
+        ChatMessage::user("u1"),
+        ChatMessage::assistant("a1"),
+        ChatMessage::tool_result("t1", "r1"),
+        ChatMessage::user("u2"),
+        ChatMessage::assistant("a2"),
+    ];
+    let compacted = vec![
+        ChatMessage::system("sys"),
+        ChatMessage::system("[已压缩历史摘要]"),
+        ChatMessage::assistant("a2"),
+    ];
+    let dropped = super::compacted_away_prefix(&full, &compacted);
+    let texts: Vec<String> = dropped.iter().map(|m| m.content.as_text()).collect();
+    assert_eq!(
+        texts,
+        vec!["u1", "a1", "u2"],
+        "保留段（a2）之前的内容都是本次压缩裁掉的旧历史；tool 结果不进归档"
+    );
 }
 
 /// `o`/`O` 循环聚焦，聚焦态 Esc 取消聚焦而不是退出

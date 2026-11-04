@@ -237,11 +237,11 @@ fn render_title_bar(f: &mut Frame, area: Rect, app: &App) {
         .unwrap_or_else(|| app.project_dir.to_string_lossy().into_owned());
 
     let title = Line::from(vec![
+        // 标题栏/快捷键栏是固定不动的信息条：终端不能逐行改字号，这里用
+        // 「去粗体 + DIM」把视觉权重压到比正文小一号的水平，正文保持原样。
         Span::styled(
             " SinoCode",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM),
         ),
         Span::styled(
             format!(" v{}", env!("CARGO_PKG_VERSION")),
@@ -258,7 +258,7 @@ fn render_title_bar(f: &mut Frame, area: Rect, app: &App) {
                 } else {
                     Color::Green
                 })
-                .add_modifier(Modifier::BOLD),
+                .add_modifier(Modifier::DIM),
         ),
         Span::raw(" │ "),
         Span::styled(
@@ -274,8 +274,22 @@ fn render_title_bar(f: &mut Frame, area: Rect, app: &App) {
         Span::styled(project_label, Style::default().fg(Color::DarkGray)),
     ]);
 
-    let paragraph = Paragraph::new(title).style(Style::default().fg(Color::White));
+    // 整条标题栏统一压暗（span 自带的前景色/修饰在此之上叠加）
+    let paragraph = Paragraph::new(title).style(
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::DIM),
+    );
     f.render_widget(paragraph, area);
+}
+
+/// 可见窗口的物理行区间 `[start, end)`（纯函数，便于单测长历史偏移）
+///
+/// `offset` 越界时夹到文档末尾，`viewport` 为 0 时返回空区间。
+fn visible_rows(total: usize, viewport: usize, offset: usize) -> std::ops::Range<usize> {
+    let start = offset.min(total);
+    let end = start.saturating_add(viewport).min(total);
+    start..end
 }
 
 /// 渲染对话区域
@@ -284,6 +298,11 @@ fn render_title_bar(f: &mut Frame, area: Rect, app: &App) {
 /// 刷新，内容变化才重建，§9.2 #5 增量渲染）；本函数只负责滚动计算与
 /// `Paragraph` 绘制。debug 构建下核对缓存签名与当前状态一致，防止将来
 /// 出现「忘了 sync 就渲染」的调用方画出陈旧内容。
+///
+/// 只把**可见窗口**交给 ratatui：`Paragraph::scroll` 的偏移参数是 `u16`，
+/// 长会话超过 65535 物理行后会被截断（上滚只能看到一段、更早内容错位/
+/// 消失）。窗口切片后偏移恒为 0，行数不再有上限；同时每帧只构造可见行，
+/// 长历史的渲染成本从 O(全文) 降到 O(视口)。
 ///
 /// 缓存命中路径的渲染零字符串拷贝（自管行类型 `rows.rs`，`Cow::Borrowed`
 /// 借用缓存里的 `Rc<str>`）——每帧只剩每行一个 `Vec<Span>` 骨架分配
@@ -315,20 +334,27 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
         .borders(Borders::TOP)
         .border_style(Style::default().fg(app.theme.border));
 
+    // 可见窗口：只取视口覆盖的物理行（偏移不再交给 Paragraph::scroll，
+    // 见函数头注释——u16 截断与 O(全文) 渲染都在这里收口）。
+    let window = visible_rows(total_lines, visible_height, effective_scroll);
+    let rows = &doc.rows[window.clone()];
+
     // 行内容已预折（chat_doc → wrap，§9.2 #5）且为自管行类型（rows.rs，
     // §9.14 边界 3）：`borrow_rows` 以 Cow::Borrowed 借用缓存里的 Rc<str>——
     // 字符串零拷贝，每帧只剩每行一个 Vec<Span> 骨架分配。
-    // 文本选区激活时改用 `highlighted_lines`（选中段加背景，选区瞬态）。
+    // 文本选区激活时改用 `highlighted_lines_at`（选中段加背景，选区瞬态；
+    // `window.start` 把窗口下标换算回整份文档的绝对行号）。
     let mut lines = match &app.selection {
-        Some(sel) => selection::highlighted_lines(&doc.rows, sel),
-        None => super::rows::borrow_rows(&doc.rows),
+        Some(sel) => selection::highlighted_lines_at(rows, sel, window.start),
+        None => super::rows::borrow_rows(rows),
     };
     // 全文搜索高亮：命中行加背景，当前命中更强（Pi transcript search 同款）
     if !app.search_matches.is_empty() {
         let current = app.search_matches.get(app.search_current).copied();
         for (i, line) in lines.iter_mut().enumerate() {
-            if app.search_matches.contains(&i) {
-                let bg = if Some(i) == current {
+            let abs = window.start + i;
+            if app.search_matches.contains(&abs) {
+                let bg = if Some(abs) == current {
                     app.theme.search_current
                 } else {
                     app.theme.search_other
@@ -337,9 +363,7 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
             }
         }
     }
-    let paragraph = Paragraph::new(lines)
-        .block(chat_block)
-        .scroll((effective_scroll as u16, 0));
+    let paragraph = Paragraph::new(lines).block(chat_block);
 
     f.render_widget(paragraph, area);
 
@@ -364,11 +388,15 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
                 .position(effective_scroll)
                 .viewport_content_length(visible_height);
             f.render_stateful_widget(
+                // 细滑块：不画整条轨道（track_symbol(None)），滑块用半宽块
+                // `▐` 贴右缘——视觉上只有原文滚动条的一半宽，不再用一条
+                // 贯穿整个对话区的亮色竖条抢视线。拖拽/命中口径不变。
                 Scrollbar::new(ScrollbarOrientation::VerticalRight)
                     .begin_symbol(None)
                     .end_symbol(None)
-                    .thumb_style(Style::default().fg(Color::White))
-                    .track_style(Style::default().fg(Color::DarkGray)),
+                    .track_symbol(None)
+                    .thumb_symbol("▐")
+                    .thumb_style(Style::default().fg(Color::Gray)),
                 bar_area,
                 &mut state,
             );
@@ -759,13 +787,21 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) -> InputView {
         ));
     }
 
+    // 输入提示条（编辑态那条蓝字）同样压暗：终端字号是单一尺寸，这里用
+    // DIM 降低视觉权重，让它看起来比上面的对话正文轻一档。
+    let title_style = match app.input_mode {
+        InputMode::Normal => Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::DIM),
+        InputMode::Editing => Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM),
+    };
     let input_block = Block::default()
         .borders(Borders::ALL)
         .border_style(match app.input_mode {
             InputMode::Normal => Style::default().fg(Color::DarkGray),
             InputMode::Editing => Style::default().fg(Color::Cyan),
         })
-        .title(title);
+        .title(Line::from(Span::styled(title, title_style)));
 
     let input_area = area.inner(Margin {
         vertical: 0,
@@ -1152,7 +1188,11 @@ fn render_shortcut_bar(f: &mut Frame, area: Rect, app: &App) {
         None => shortcut_bar_text(app),
     };
 
-    let paragraph = Paragraph::new(shortcuts).style(Style::default().fg(Color::DarkGray));
+    let paragraph = Paragraph::new(shortcuts).style(
+        Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::DIM),
+    );
     f.render_widget(paragraph, area);
 }
 

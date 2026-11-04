@@ -681,7 +681,7 @@ impl ReplSession {
 /// 做与 REPL 同源的事：
 /// - 项目级：读 `.mcp.json` / `.sinocode/mcp.json`，启动客户端并注册工具；
 /// - 用户级：复用 `LazyUserMcpHub`（GUI 设置页写入的 mcp_servers.json，按需冷启动）。
-/// 插件级按需 MCP 依赖 AgentLoop 的 OnDemandMcpHub，TUI 暂不支持。
+///   插件级按需 MCP 依赖 AgentLoop 的 OnDemandMcpHub，TUI 暂不支持。
 pub(crate) async fn load_tui_mcp(executor: &Arc<ToolExecutor>, project_dir: &Path) {
     load_project_mcp_into(executor, project_dir).await;
     let _ = load_user_mcp_into(executor).await;

@@ -127,6 +127,12 @@ enum AppEvent {
     /// 非法历史发给 API（400 "tool_calls must be followed by tool messages"）。
     /// 循环收尾时把带完整参数、会话唯一 id 与 tool_result 的权威历史推回来整体替换。
     MessagesSynced(Vec<ChatMessage>),
+    /// 上下文压缩裁掉的旧消息（展示归档，不参与下一轮请求）
+    ///
+    /// 自动压缩把 `messages` 的旧前缀折成摘要后，这个事件把那批旧消息送回来；
+    /// App 追加到 `archived_messages`，渲染层排在 `messages` 之前——压缩只让
+    /// 模型忘掉旧上下文，用户在对话区仍能上滚看到完整聊天记录。
+    MessagesArchived(Vec<ChatMessage>),
     /// 本地斜杠命令的异步结果（保存/列表/撤销/诊断等），以系统通知入对话
     CommandNotice(String),
     /// `/resume` 恢复了历史会话：整体替换对话与当前会话标识
@@ -254,6 +260,8 @@ pub enum SidePanel {
 /// 被更新（`ToolCallResult` 按 `call_id` 精确匹配）都会改变摘要。
 #[derive(Debug, Clone, PartialEq)]
 struct ChatCacheKey {
+    /// 消息摘要：(条数, 字节摘要, 末条)。字节摘要 = 实时段全量 + 归档段末条
+    /// （归档只增不改，见 `chat_doc::messages_signature`）。
     messages: (usize, usize, Option<(String, usize)>),
     /// 卡片摘要：(条数, 完成数, 成功数, 参数总长, 结果总长, diff 总长, 耗时之和,
     /// 行号之和, 增删统计之和)
@@ -282,6 +290,14 @@ struct ChatCacheKey {
 struct ChatCache {
     key: ChatCacheKey,
     doc: chat_doc::ChatDocument,
+    /// 归档段的构建缓存（压缩/换宽度才重建；流式 token 不重扫归档消息）
+    archived: chat_doc::ChatDocument,
+    /// 归档段签名：(条数, 末条文本长度, 宽度)
+    ///
+    /// 归档只增不改，条数 + 末条长度足以检测追加；宽度变化要重折行。
+    archived_key: (usize, usize, u16),
+    /// 归档段展示消息条数（只数 user/assistant；实时段卡片下标基准）
+    archived_count: usize,
 }
 
 /// 工具卡片的摘要 fold（`ChatCacheKey.cards` / `.preview` 的口径）
@@ -394,8 +410,18 @@ pub struct App {
     cursor_position: usize,
 
     // ── 对话历史 ──
-    /// 对话消息列表（仅 user/assistant/tool，不含 system）
+    /// 权威对话消息列表（仅 user/assistant/tool，不含 system）
+    ///
+    /// 会被后台循环的自动压缩整体替换（旧消息折成摘要），因此它**不是**
+    /// 展示历史的全部：压缩裁掉的旧消息进 [`Self::archived_messages`]，
+    /// 渲染层按 `archived_messages` + `messages` 的拼接顺序显示。
     messages: Vec<ChatMessage>,
+    /// 上下文压缩归档：被 [`Self::messages`] 替换掉的旧消息（只增不减）
+    ///
+    /// 压缩只该影响发给模型的上下文，不该让用户上滚时“失忆”。压缩每次
+    /// 裁掉的是 `messages` 的前缀，归档追加在展示序列之前，保留段的行号
+    /// 与工具卡片下标因此完全不变（滚动位置也不会跳）。
+    archived_messages: Vec<ChatMessage>,
     /// 系统提示：不进入对话区渲染，每轮请求时置于 messages 最前
     system_prompt: Option<String>,
     /// 模型当前流式输出
@@ -597,11 +623,13 @@ pub struct ToolCallStatus {
     /// 模型给这次调用的标识（`ToolCall.id`，run_agent_loop 重写为
     /// `t{iteration}:{idx}` 会话唯一键，跨轮不撞）
     pub call_id: String,
-    /// 发起本次调用的 assistant 消息在 `App.messages` 中的下标——渲染挂靠键。
+    /// 发起本次调用的 assistant 消息在**展示消息序列**中的下标——渲染挂靠键。
     ///
+    /// 展示序列 = `archived_messages` + `messages` 里只数 user/assistant
+    /// （`App::display_messages` 口径）：tool 行与压缩摘要 system 不占位，
+    /// 压缩归档追加在前缀也不移动保留段，所以这个下标不随同步/压缩漂移。
     /// 不用消息里的 `tool_calls[].id` 对齐：App 侧 StreamDone 组装消息与
-    /// run_agent_loop 重写 id 是两个时刻，靠 id 会吃两侧不同源的问题；
-    /// 卡片创建时最后一条消息就是刚入列的 assistant 消息，直接记下标。
+    /// run_agent_loop 重写 id 是两个时刻，靠 id 会吃两侧不同源的问题。
     pub msg_index: usize,
     /// 工具名称
     pub name: String,
@@ -742,6 +770,7 @@ impl App {
             input_mode: InputMode::Editing,
             cursor_position: 0,
             messages: Vec::new(),
+            archived_messages: Vec::new(),
             system_prompt: None,
             current_output: String::new(),
             current_thinking: String::new(),
@@ -821,6 +850,13 @@ impl App {
                     card_rows: Vec::new(),
                     prompt_rows: Vec::new(),
                 },
+                archived: chat_doc::ChatDocument {
+                    rows: Vec::new(),
+                    card_rows: Vec::new(),
+                    prompt_rows: Vec::new(),
+                },
+                archived_key: (0, 0, 0),
+                archived_count: 0,
             },
             provider,
             executor,
@@ -839,6 +875,23 @@ impl App {
         self.messages
             .push(ChatMessage::assistant(format!("[系统] {}", text)));
         self.follow_to_bottom();
+    }
+
+    /// 对话区可显示的消息迭代器：压缩归档在前，权威历史在后
+    ///
+    /// 只放 user/assistant：tool 结果由工具卡片承担，system（含压缩摘要）
+    /// 不进对话区。工具卡片的 `msg_index` 与这里 enumerate 出的下标同源，
+    /// 因此归档前缀追加在 `messages` 之前不会移动保留段的卡片位置。
+    fn display_messages(&self) -> impl Iterator<Item = &ChatMessage> {
+        self.archived_messages
+            .iter()
+            .chain(self.messages.iter())
+            .filter(|m| m.role == "user" || m.role == "assistant")
+    }
+
+    /// 展示用消息条数（`ToolCallStart` 给卡片算挂靠下标）
+    fn display_message_count(&self) -> usize {
+        self.display_messages().count()
     }
 
     /// TUI 斜杠命令入口（命令目录与分发见 `tui/commands.rs`）
@@ -1851,15 +1904,57 @@ impl App {
 
     /// 刷新对话区内容缓存（每帧 `draw` 之前由主循环调用一次）
     ///
-    /// 签名未变时零成本复用：长会话下「每帧全量重建 `Vec<Line>`」的根因
-    /// （§9.9 边界 1）收敛为「内容变化才重建」。渲染层只读 `chat_cache`，
-    /// 不改状态——缓存归属状态侧，分层约定不破。
+    /// 签名未变时零成本复用；内容变化时也只重建**实时段**——压缩归档段
+    /// 只在压缩/换宽度时重建，长会话流式输出的每帧成本不再随历史归档增长
+    /// （「每帧全量重建 `Vec<Line>`」的根因见 §9.9 边界 1）。渲染层只读
+    /// `chat_cache`，不改状态——缓存归属状态侧，分层约定不破。
     fn sync_chat_cache(&mut self, width: u16) {
         let key = self.chat_cache_key(width);
-        if self.chat_cache.key != key {
-            let doc = chat_doc::build(self, width as usize);
-            self.chat_cache = ChatCache { key, doc };
+        if self.chat_cache.key == key {
+            return;
         }
+
+        let archived_key = (
+            self.archived_messages.len(),
+            self.archived_messages
+                .last()
+                .map(|m| m.content.as_text().len())
+                .unwrap_or(0),
+            width,
+        );
+        if self.chat_cache.archived_key != archived_key {
+            // 归档变了（上下文压缩 / 换宽度）：重建归档段，再整体拼一次。
+            // 这是低频路径——流式 token 不会进这里。
+            let archived_count = chat_doc::display_message_count_in(&self.archived_messages);
+            let archived = chat_doc::build_archived(self, width as usize);
+            let live = chat_doc::build_live(self, width as usize, archived_count);
+            self.chat_cache.doc = chat_doc::combine(&archived, live);
+            self.chat_cache.archived = archived;
+            self.chat_cache.archived_key = archived_key;
+            self.chat_cache.archived_count = archived_count;
+        } else {
+            // 只重建实时段：保留归档前缀，truncate + extend 不重扫历史归档
+            // （长会话流式输出的每帧成本只跟当前 `messages` 有关）。
+            let archived_count = self.chat_cache.archived_count;
+            let live = chat_doc::build_live(self, width as usize, archived_count);
+            let archived_rows = self.chat_cache.archived.rows.len();
+            let archived_cards = self.chat_cache.archived.card_rows.len();
+            let archived_prompts = self.chat_cache.archived.prompt_rows.len();
+
+            let doc = &mut self.chat_cache.doc;
+            doc.rows.truncate(archived_rows);
+            doc.rows.extend(live.rows);
+            doc.card_rows.truncate(archived_cards);
+            doc.card_rows.extend(
+                live.card_rows
+                    .into_iter()
+                    .map(|(id, row)| (id, row + archived_rows)),
+            );
+            doc.prompt_rows.truncate(archived_prompts);
+            doc.prompt_rows
+                .extend(live.prompt_rows.into_iter().map(|row| row + archived_rows));
+        }
+        self.chat_cache.key = key;
     }
 
     /// 当前状态的内容签名（对照 `ChatCacheKey` 字段注释核对覆盖面）
@@ -1868,7 +1963,7 @@ impl App {
     /// 折行宽度变化本身就是重建信号（§9.2 #6 的 resize 语义）。
     fn chat_cache_key(&self, width: u16) -> ChatCacheKey {
         ChatCacheKey {
-            messages: chat_doc::messages_signature(&self.messages),
+            messages: chat_doc::messages_signature(&self.archived_messages, &self.messages),
             cards: card_signature(&self.tool_calls),
             preview: preview_signature(&self.stream_tool_preview),
             expanded: (
@@ -2526,6 +2621,7 @@ impl App {
     /// 清屏
     fn clear_screen(&mut self) {
         self.messages.clear();
+        self.archived_messages.clear();
         self.current_output.clear();
         self.tool_calls.clear();
         self.focused_card = None;
@@ -2661,13 +2757,17 @@ impl App {
                 args,
             } => {
                 self.status = AppStatus::ToolCalling;
-                // 挂靠键：此刻最后一条消息就是刚入列的 assistant 消息
+                // 挂靠键：此刻最后一条**展示消息**就是刚入列的 assistant
                 //（StreamDone/InferenceComplete 先 push、ToolCallStart 后到）。
-                // 兜底：消息列表尾部不是 assistant 时指向下一条的位置（非流式
-                // 回退补 push 前的间隙），保证卡片分组键的稳定性。
+                // 口径只数 user/assistant（见 `display_messages`）：权威历史里的
+                // tool 行、压缩摘要 system 都不占下标，压缩归档也不移动它。
+                // 兜底：尾部不是 assistant（非流式回退补 push 前的间隙）时指向
+                // 下一条的位置，与旧口径一致，保证卡片分组键稳定。
                 let msg_index = match self.messages.last() {
-                    Some(m) if m.role == "assistant" => self.messages.len() - 1,
-                    _ => self.messages.len(),
+                    Some(m) if m.role == "assistant" => {
+                        self.display_message_count().saturating_sub(1)
+                    }
+                    _ => self.display_message_count(),
                 };
                 let file_path = extract_file_path(&name, &args);
                 self.tool_calls.push(ToolCallStatus {
@@ -2779,32 +2879,22 @@ impl App {
                 if let Some(pos) = msgs.iter().position(|m| m.role == "system") {
                     self.system_prompt = Some(msgs.remove(pos).content.as_text().to_string());
                 }
-                // 用后台循环的权威历史整体替换展示级拼装（工具参数全文、
-                // 会话唯一 call_id、配对的 tool_result）。工具消息在渲染端
-                // 按 `_ => {}` 跳过——结果展示仍由工具卡片承担。
+                // 用后台循环的权威历史替换展示级拼装（工具参数全文、会话唯一
+                // call_id、配对的 tool_result）。工具消息在渲染端跳过——结果
+                // 展示仍由工具卡片承担。
                 //
-                // 权威历史比展示级历史多出配对的 tool 行，消息下标整体后移；
-                // 卡片挂靠键 `msg_index` 必须按 `call_id` 重新对齐，否则后续轮次
-                // 的卡片会挂到错位的 assistant 消息下（或落在末尾不再渲染）。
-                let index_by_call: std::collections::HashMap<&str, usize> = msgs
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(i, m)| {
-                        m.tool_calls
-                            .iter()
-                            .flatten()
-                            .map(move |tc| (tc.id.as_str(), i))
-                    })
-                    .collect();
-                for card in &mut self.tool_calls {
-                    card.msg_index = index_by_call
-                        .get(card.call_id.as_str())
-                        .copied()
-                        // 未出现在权威历史里的调用（提升前被中断）：挂到尾部之外，
-                        // 不误挂到别的消息下。
-                        .unwrap_or(msgs.len());
-                }
+                // 卡片 `msg_index` 是**展示下标**（`display_messages()` 的
+                // enumerate 口径，只数 user/assistant）：权威历史多出的 tool 行
+                // 与压缩摘要 system 都不计数，压缩前已归档的前缀又原样排在
+                // `messages` 之前，所以保留段的下标天然不变，无需按 call_id
+                // 重新对齐。
                 self.messages = msgs;
+            }
+            AppEvent::MessagesArchived(dropped) => {
+                // 压缩裁掉的旧消息只进展示归档：它们已经不在下一轮请求里，
+                // 但用户上滚时仍应看得见。追加在 messages 之前，保留段的
+                // 展示下标与滚动位置都不动。
+                self.archived_messages.extend(dropped);
             }
             AppEvent::CommandNotice(text) => {
                 self.push_notice(&text);
@@ -2815,6 +2905,8 @@ impl App {
                 messages,
             } => {
                 self.messages = messages;
+                // 换会话 = 换整套展示历史：上一个会话的压缩归档不能带进来
+                self.archived_messages.clear();
                 // 历史 assistant 消息里的 tool_calls 没有运行时卡片，渲染层
                 // 会把它们全部显示成「工具调用准备中…」。按 call_id 回填持久化
                 // 结果，恢复后直接显示为已完成/已中断的真实卡片。
@@ -2847,6 +2939,7 @@ impl App {
             }
             AppEvent::ConversationRestored { messages } => {
                 self.messages = messages;
+                self.archived_messages.clear();
                 self.rebuild_tool_cards_from_messages();
                 self.stream_tool_preview.clear();
                 self.current_output.clear();
@@ -2895,7 +2988,14 @@ impl App {
             results.insert(id.to_string(), (text, !failed));
         }
 
-        for (idx, m) in self.messages.iter().enumerate() {
+        // 卡片挂靠下标与渲染层同源：只数 user/assistant（tool 行不占位）。
+        let mut display_idx = 0usize;
+        for m in &self.messages {
+            if m.role != "user" && m.role != "assistant" {
+                continue;
+            }
+            let idx = display_idx;
+            display_idx += 1;
             if m.role != "assistant" {
                 continue;
             }
@@ -2980,6 +3080,53 @@ impl App {
 // =============================================================================
 // Agent 循环（后台任务）
 // =============================================================================
+
+/// 自动压缩从 `full` 里裁掉的旧前缀（展示归档用）。
+///
+/// 压缩保留的是 `full` 的**尾部**（`recent.iter().cloned()` 原样搬过去），
+/// 所以从后往前逐条比对 `compacted` 就能算出保留了多长的后缀；剩下的前缀
+/// 就是这次被折进摘要、即将从 `messages` 里消失的旧消息。只保留
+/// user/assistant：system（系统提示/压缩摘要）与 tool 结果都不进对话区，
+/// 归档它们只会白占内存（工具输出可能有几 MB）。
+fn compacted_away_prefix(full: &[ChatMessage], compacted: &[ChatMessage]) -> Vec<ChatMessage> {
+    let mut keep = 0usize;
+    while keep < full.len()
+        && keep < compacted.len()
+        && same_message(
+            &full[full.len() - 1 - keep],
+            &compacted[compacted.len() - 1 - keep],
+        )
+    {
+        keep += 1;
+    }
+    full[..full.len().saturating_sub(keep)]
+        .iter()
+        .filter(|m| m.role == "user" || m.role == "assistant")
+        .cloned()
+        .collect()
+}
+
+/// 两条历史消息是否同一份内容（压缩保留段是 clone，逐字相等）
+fn same_message(a: &ChatMessage, b: &ChatMessage) -> bool {
+    if a.role != b.role || a.tool_call_id != b.tool_call_id {
+        return false;
+    }
+    if a.content.as_text() != b.content.as_text() {
+        return false;
+    }
+    match (&a.tool_calls, &b.tool_calls) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            x.len() == y.len()
+                && x.iter().zip(y.iter()).all(|(p, q)| {
+                    p.id == q.id
+                        && p.function.name == q.function.name
+                        && p.function.arguments == q.function.arguments
+                })
+        }
+        _ => false,
+    }
+}
 
 /// 把 App 侧历史整理成可发 API 的形态（发送前的安全网）。
 ///
@@ -3258,6 +3405,12 @@ async fn run_agent_loop(
         if iteration > 1 && context_manager.needs_compaction_for_messages(&messages) {
             let compacted = context_manager.compact(&messages);
             if compacted.len() < messages.len() {
+                // 压缩只该影响发给模型的上下文；对话区保留完整聊天记录。
+                // 先把被裁掉的旧前缀送给 App 归档（展示用），再同步权威历史。
+                let archived = compacted_away_prefix(&messages, &compacted);
+                if !archived.is_empty() {
+                    let _ = tx.send(AppEvent::MessagesArchived(archived));
+                }
                 messages = compacted;
                 let _ = tx.send(AppEvent::MessagesSynced(messages.clone()));
             }

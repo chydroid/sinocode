@@ -899,6 +899,112 @@ fn scrolling_to_bottom_reveals_the_last_line() {
 }
 
 #[test]
+fn long_history_renders_window_without_u16_scroll_truncation() {
+    let mut a = app();
+    // 先把缓存签名固定为空内容，再塞入超过 u16::MAX 的合成文档；
+    // render() 的 sync_chat_cache 会因签名未变而复用这份文档。
+    a.sync_chat_cache(render::chat_area_width(40, a.side_panel));
+    a.chat_cache.doc.rows = (0..70_000)
+        .map(|i| super::rows::CachedRow::styled(ratatui::style::Style::default(), format!("行{i}")))
+        .collect();
+    a.chat_cache.doc.card_rows.clear();
+    a.chat_cache.doc.prompt_rows.clear();
+
+    a.input_mode = InputMode::Normal;
+    a.follow_bottom = false;
+    a.scroll_offset = 69_990;
+
+    let (lines, _) = render(&mut a, 40, 12);
+    let text = squeezed(&lines.join(""));
+    assert!(
+        text.contains("行69990"),
+        "上滚到 69990 行必须真的渲染这一行（旧实现 Paragraph::scroll 的 u16 截断会画成 4454 附近）: {lines:?}"
+    );
+}
+
+#[test]
+fn archived_messages_stay_visible_after_compaction_sync() {
+    let mut a = app();
+    a.messages.push(ChatMessage::user("压缩前的旧问题"));
+    a.messages.push(ChatMessage::assistant("压缩前的旧回答"));
+    a.sync_chat_cache(render::chat_area_width(40, a.side_panel));
+
+    // 模拟后台循环：压缩把旧前缀裁掉，先发归档、再发压缩后的权威历史。
+    a.handle_app_event(AppEvent::MessagesArchived(vec![
+        ChatMessage::user("压缩前的旧问题"),
+        ChatMessage::assistant("压缩前的旧回答"),
+    ]));
+    a.handle_app_event(AppEvent::MessagesSynced(vec![
+        ChatMessage::system("[已压缩历史摘要] 旧内容已折叠"),
+        ChatMessage::user("压缩后的新问题"),
+        ChatMessage::assistant("压缩后的新回答"),
+    ]));
+
+    assert!(
+        a.messages
+            .iter()
+            .all(|m| !m.content.as_text().contains("压缩前")),
+        "旧消息应从权威历史（下一轮请求上下文）里移除"
+    );
+    assert_eq!(a.archived_messages.len(), 2, "旧消息应进入展示归档");
+
+    a.input_mode = InputMode::Normal;
+    a.follow_bottom = false;
+    a.scroll_offset = 0;
+    let (lines, _) = render(&mut a, 40, 20);
+    let text = squeezed(&lines.join(""));
+    assert!(
+        text.contains("压缩前的旧问题") && text.contains("压缩前的旧回答"),
+        "压缩只该影响模型上下文，对话区仍要保留完整聊天记录: {lines:?}"
+    );
+    assert!(
+        text.contains("压缩后的新问题"),
+        "压缩后的新消息也应显示: {lines:?}"
+    );
+}
+
+#[test]
+fn live_update_after_compaction_keeps_archived_prefix() {
+    let mut a = app();
+    a.messages.push(ChatMessage::user("归档在前的旧问题"));
+    a.messages.push(ChatMessage::assistant("归档在前的旧回答"));
+    let (lines, _) = render(&mut a, 40, 20);
+    assert!(squeezed(&lines.join("")).contains("归档在前的旧问题"));
+
+    // 压缩：旧消息进归档，权威历史换成新的一轮
+    a.handle_app_event(AppEvent::MessagesArchived(vec![
+        ChatMessage::user("归档在前的旧问题"),
+        ChatMessage::assistant("归档在前的旧回答"),
+    ]));
+    a.handle_app_event(AppEvent::MessagesSynced(vec![ChatMessage::user(
+        "压缩后的新问题",
+    )]));
+
+    // 先渲染一帧建立「归档前缀 + 实时段」的缓存
+    let _ = render(&mut a, 40, 20);
+
+    // 实时段继续增长：走缓存的热路径（归档未变，只 truncate + extend 实时段）
+    a.messages
+        .push(ChatMessage::assistant("压缩后追加的实时回答"));
+    a.follow_bottom = true;
+    let (lines, _) = render(&mut a, 40, 20);
+    assert!(
+        squeezed(&lines.join("")).contains("压缩后追加的实时回答"),
+        "实时段更新必须反映到渲染: {lines:?}"
+    );
+
+    // 热路径重建实时段后，归档前缀不能被截掉
+    a.follow_bottom = false;
+    a.scroll_offset = 0;
+    let (lines, _) = render(&mut a, 40, 20);
+    let text = squeezed(&lines.join(""));
+    assert!(
+        text.contains("归档在前的旧问题") && text.contains("归档在前的旧回答"),
+        "归档前缀在实时段热更新后仍必须保留: {lines:?}"
+    );
+}
+
+#[test]
 fn auto_follow_shows_latest_output_when_content_overflows() {
     let mut a = app();
     // 远超一屏的消息：默认跟随态必须显示最新一条，而不是文档顶部
@@ -933,8 +1039,8 @@ fn jump_hint_and_scrollbar_show_when_scrolled_away() {
         "脱离跟随时要给「回到底部」提示: {lines:?}"
     );
     assert!(
-        lines.iter().any(|l| l.contains('█')),
-        "内容溢出时右缘应有滚动条滑块: {lines:?}"
+        lines.iter().any(|l| l.contains('▐')),
+        "内容溢出时右缘应有细滑块（半宽块，无整条轨道）: {lines:?}"
     );
 
     // 回到底部：提示消失，恢复跟随视野

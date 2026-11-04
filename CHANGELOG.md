@@ -6,6 +6,21 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.546] — 2026-11-04
+
+发布 1.0.545 后的修正：TUI 聊天文档分段缓存，图片读取的路径纠错回退，以及 `/ambient` 启动参数误把子命令当成目标。
+
+### 改进
+
+- **TUI 聊天文档分段缓存**（`crates/sinocode-cli/src/tui/chat_doc.rs`、`tui.rs`、`render.rs`、`selection.rs`）：把展示序列拆成「压缩归档段 + 实时历史段」分别构建与缓存，流式 token 只重建实时段，归档段仅在压缩时重算；工具卡片按展示消息下标挂靠，滚动与选区同步基于缓存行，减少长会话每 token 全量重排的开销。
+
+### 修复
+
+- **`read_file` 读取不存在的图片路径时丢失纠错建议**（`crates/sinocode-tools/src/executor/read_file.rs`）：图片直读分支此前无条件优先于文本分支，模型臆造 `xxx.png` 时只会得到一句通用 IO 错误，拿不到「相似文件建议」与「最近存在的祖先目录」——而这正是路径猜错时最需要的恢复信息。现在仅在文件确实存在时走图片分支，不存在则回落到原有 NotFound 处理，与文本文件的纠错口径一致。
+- **`/ambient start` 把子命令并入目标**（`crates/sinocode-cli/src/slash/mod.rs`）：`args` 是 `/ambient` 之后的全部文本（含子命令），此前直接当作目标，导致 `/ambient start 等待构建` 的目标变成「start 等待构建」，泵每轮注入的提示词都多一个首词。现在统一剥离子命令前缀，空目标回落为「继续当前任务」；默认轮次上限同步对齐 `AmbientSafetyLimits::default`（5 分钟一轮、最多 100 轮 / 累计 1 小时）。
+
+验证：`cargo test -p sinocode-tools --lib` 649 项通过；发布质量门（rustfmt / clippy / workspace 测试）通过。
+
 ## [1.0.545] — 2026-11-04
 
 五项架构层改进：工具结果契约补齐（结构化内容、图片直读、终止信号、输出模式）、命令输出契约（退出码与落盘全文）、五个 Provider 的一致性测试并修掉两处真实协议 bug、core 两个巨型模块的机械拆分、GUI 工具卡片改为注册表驱动。

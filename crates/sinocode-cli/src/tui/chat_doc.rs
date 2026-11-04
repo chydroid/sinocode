@@ -74,75 +74,76 @@ impl ChatDocument {
 
 /// 从应用状态构建对话区内容（纯函数：不改状态）
 ///
-/// 构建逻辑行（与原 `render_chat_area` 的构建段一致，快照测试护航），
-/// 再按 `width`（对话区内宽）折成物理行；卡片行号随映射换算到物理行。
+/// 展示序列 = 压缩归档 + 权威历史。生产路径（`App::sync_chat_cache`）把
+/// 两段分开缓存、流式 token 只重建实时段；本函数是完整拼装版本，测试与
+/// 一次性构建用（非测试构建会报 dead_code，故只在 `cfg(test)` 下编译）。
+#[cfg(test)]
 pub(super) fn build(app: &App, width: usize) -> ChatDocument {
+    let archived = build_archived(app, width);
+    let live = build_live(app, width, display_message_count_in(&app.archived_messages));
+    combine(&archived, live)
+}
+
+/// 展示消息条数（只数 user/assistant；与工具卡片 `msg_index` 同口径）
+pub(super) fn display_message_count_in(messages: &[ChatMessage]) -> usize {
+    messages
+        .iter()
+        .filter(|m| m.role == "user" || m.role == "assistant")
+        .count()
+}
+
+/// 构建归档段的文档（只有压缩时才会变；流式 token 不重建这一段）
+pub(super) fn build_archived(app: &App, width: usize) -> ChatDocument {
+    let mut lines: Vec<CachedRow> = Vec::new();
+    let mut card_rows: Vec<(String, usize)> = Vec::new();
+    let mut prompt_rows: Vec<usize> = Vec::new();
+
+    let mut display_idx = 0usize;
+    for msg in &app.archived_messages {
+        if msg.role != "user" && msg.role != "assistant" {
+            continue;
+        }
+        push_message_rows(
+            app,
+            display_idx,
+            msg,
+            width,
+            false,
+            &mut lines,
+            &mut card_rows,
+            &mut prompt_rows,
+        );
+        display_idx += 1;
+    }
+    finish_document(lines, card_rows, prompt_rows, width)
+}
+
+/// 构建实时历史 + 流式/排队/错误状态的文档（每个流式 token 都会变）
+///
+/// `msg_index_base` 是实时段首条展示消息在整份展示序列里的下标（= 归档段
+/// 条数）：工具卡片按它换算挂靠位置。
+pub(super) fn build_live(app: &App, width: usize, msg_index_base: usize) -> ChatDocument {
     let t = app.theme;
     let mut lines: Vec<CachedRow> = Vec::new();
     let mut card_rows: Vec<(String, usize)> = Vec::new();
     let mut prompt_rows: Vec<usize> = Vec::new();
 
-    // 渲染历史消息（下标即工具卡片的挂靠键 `msg_index`）
-    for (msg_index, msg) in app.messages.iter().enumerate() {
-        match msg.role.as_str() {
-            "user" => {
-                // 用户消息：上下横线围框、正文靠右，不带角色标识。
-                // 右侧留 1 列：`render_chat_area` 把滚动条画在区域最右列，
-                // 贴边的正文会被它盖掉最后一格。
-                let w = width.saturating_sub(1);
-                prompt_rows.push(lines.len());
-                let user = Style::default().fg(t.user);
-                // 会话首条就是用户消息时，顶部框线会和聊天区的 Borders::TOP
-                // 贴成双线，此时省掉（有前置内容才画）
-                if !lines.is_empty() {
-                    lines.push(CachedRow::styled(user, user_rule(w)));
-                }
-                for text_line in textutil::strip_ansi(&msg.content.as_text()).lines() {
-                    lines.extend(user_body_rows(text_line, w, user));
-                }
-                lines.push(CachedRow::styled(user, user_rule(w)));
-                lines.push(CachedRow::empty()); // 空行分隔
-            }
-            "assistant" => {
-                // 简单 Markdown 渲染：代码块高亮 + 管道表格
-                push_markdown_lines(&mut lines, &msg.content.as_text(), &t, width);
-                lines.push(CachedRow::empty()); // 空行分隔
-
-                // 工具卡片内联在这条 assistant 消息之下：卡片记录带着发起它的
-                // 消息下标（`msg_index`），按它分组取出，顺序即调用顺序。
-                // 不查消息里的 `tool_calls[].id` 对齐——App 侧组装消息与
-                // run_agent_loop 重写调用 id 是两个时刻，id 不同源。
-                let msg_idx = msg_index;
-                let cards = app
-                    .tool_calls
-                    .iter()
-                    .filter(|c| c.msg_index == msg_idx)
-                    .collect::<Vec<_>>();
-                if cards.is_empty() {
-                    // 该消息声称有工具调用但卡片还没到（ToolCallStart 在
-                    // StreamDone 之后才到的渲染间隙）：占位一行。
-                    if msg
-                        .tool_calls
-                        .as_ref()
-                        .is_some_and(|calls| !calls.is_empty())
-                    {
-                        lines.push(CachedRow::styled(
-                            Style::default().fg(t.muted),
-                            "  ○ 工具调用准备中…",
-                        ));
-                    }
-                } else {
-                    for card in cards {
-                        let expanded = app.expanded_cards.contains(&card.call_id);
-                        let focused = app.focused_card.as_deref() == Some(card.call_id.as_str());
-                        // 记录卡片首行：聚焦滚动联动按它把卡片滚进视口
-                        card_rows.push((card.call_id.clone(), lines.len()));
-                        lines.extend(render_card::card_rows(card, expanded, focused));
-                    }
-                }
-            }
-            _ => {}
+    let mut display_idx = 0usize;
+    for msg in &app.messages {
+        if msg.role != "user" && msg.role != "assistant" {
+            continue;
         }
+        push_message_rows(
+            app,
+            msg_index_base + display_idx,
+            msg,
+            width,
+            msg_index_base > 0,
+            &mut lines,
+            &mut card_rows,
+            &mut prompt_rows,
+        );
+        display_idx += 1;
     }
 
     // 流式增量阶段的工具调用预览：参数还在拼装，正式卡片要等 StreamDone
@@ -218,7 +219,117 @@ pub(super) fn build(app: &App, width: usize) -> ChatDocument {
         ));
     }
 
-    // 自管折行（§9.2 #5）：逻辑行 → 物理行；卡片行号随映射换算
+    finish_document(lines, card_rows, prompt_rows, width)
+}
+
+/// 拼合归档段与实时段：实时段的物理行号统一加上归档前缀长度
+pub(super) fn combine(archived: &ChatDocument, live: ChatDocument) -> ChatDocument {
+    let row_offset = archived.rows.len();
+
+    let mut rows = archived.rows.clone();
+    rows.extend(live.rows);
+
+    let mut card_rows = archived.card_rows.clone();
+    card_rows.extend(
+        live.card_rows
+            .into_iter()
+            .map(|(id, row)| (id, row + row_offset)),
+    );
+
+    let mut prompt_rows = archived.prompt_rows.clone();
+    prompt_rows.extend(live.prompt_rows.into_iter().map(|row| row + row_offset));
+
+    ChatDocument {
+        rows,
+        card_rows,
+        prompt_rows,
+    }
+}
+
+/// 单条展示消息 → 逻辑行（用户框线 / assistant markdown + 工具卡片）
+///
+/// `has_preceding`：这条消息之前是否已有内容（决定用户消息顶部框线画不画）。
+/// 归档段与实时段分开构建时，实时段首个用户消息前面其实还有归档行，不能
+/// 只看本段 `lines.is_empty()`。
+#[allow(clippy::too_many_arguments)]
+fn push_message_rows(
+    app: &App,
+    msg_index: usize,
+    msg: &ChatMessage,
+    width: usize,
+    has_preceding: bool,
+    lines: &mut Vec<CachedRow>,
+    card_rows: &mut Vec<(String, usize)>,
+    prompt_rows: &mut Vec<usize>,
+) {
+    let t = app.theme;
+    match msg.role.as_str() {
+        "user" => {
+            // 用户消息：上下横线围框、正文靠右，不带角色标识。
+            // 右侧留 1 列：`render_chat_area` 把滚动条画在区域最右列，
+            // 贴边的正文会被它盖掉最后一格。
+            let w = width.saturating_sub(1);
+            prompt_rows.push(lines.len());
+            let user = Style::default().fg(t.user);
+            // 会话首条就是用户消息时，顶部框线会和聊天区的 Borders::TOP
+            // 贴成双线，此时省掉（有前置内容才画）
+            if has_preceding || !lines.is_empty() {
+                lines.push(CachedRow::styled(user, user_rule(w)));
+            }
+            for text_line in textutil::strip_ansi(&msg.content.as_text()).lines() {
+                lines.extend(user_body_rows(text_line, w, user));
+            }
+            lines.push(CachedRow::styled(user, user_rule(w)));
+            lines.push(CachedRow::empty()); // 空行分隔
+        }
+        "assistant" => {
+            // 简单 Markdown 渲染：代码块高亮 + 管道表格
+            push_markdown_lines(lines, &msg.content.as_text(), &t, width);
+            lines.push(CachedRow::empty()); // 空行分隔
+
+            // 工具卡片内联在这条 assistant 消息之下：卡片记录带着发起它的
+            // 消息下标（`msg_index`），按它分组取出，顺序即调用顺序。
+            // 不查消息里的 `tool_calls[].id` 对齐——App 侧组装消息与
+            // run_agent_loop 重写调用 id 是两个时刻，id 不同源。
+            let cards = app
+                .tool_calls
+                .iter()
+                .filter(|c| c.msg_index == msg_index)
+                .collect::<Vec<_>>();
+            if cards.is_empty() {
+                // 该消息声称有工具调用但卡片还没到（ToolCallStart 在
+                // StreamDone 之后才到的渲染间隙）：占位一行。
+                if msg
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|calls| !calls.is_empty())
+                {
+                    lines.push(CachedRow::styled(
+                        Style::default().fg(t.muted),
+                        "  ○ 工具调用准备中…",
+                    ));
+                }
+            } else {
+                for card in cards {
+                    let expanded = app.expanded_cards.contains(&card.call_id);
+                    let focused = app.focused_card.as_deref() == Some(card.call_id.as_str());
+                    // 记录卡片首行：聚焦滚动联动按它把卡片滚进视口
+                    card_rows.push((card.call_id.clone(), lines.len()));
+                    lines.extend(render_card::card_rows(card, expanded, focused));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 自管折行（§9.2 #5）：逻辑行 → 物理行；卡片/用户消息行号随映射换算
+fn finish_document(
+    lines: Vec<CachedRow>,
+    card_rows: Vec<(String, usize)>,
+    prompt_rows: Vec<usize>,
+    width: usize,
+) -> ChatDocument {
     let (rows, mapping) = wrap::wrap_rows(&lines, width);
     let card_rows = card_rows
         .into_iter()
@@ -445,14 +556,27 @@ fn inline_spans(text: &str, base: Style, t: &Theme) -> Vec<(Style, String)> {
 }
 
 /// 消息内容的签名口径：历史消息入列后不可变，只有末条会随流式增长，
-/// 所以「条数 + 总字节 + 末条长度」足以检测任何可见变化。
+/// 所以「条数 + 字节摘要 + 末条长度」足以检测任何可见变化。
+///
+/// 归档与权威历史分开传：压缩会把 `messages` 的前缀挪进归档，两边条数
+/// 此消彼长但展示序列不变；签名合起来算才不会因为一次压缩误判成「内容
+/// 大变」而丢掉缓存（也不会漏掉归档真正增长的那次）。
+///
+/// 归档段只增不改，用「末条长度」代替整段求和：长会话里归档可能有几 MB，
+/// 每帧对它做 O(总字节) 扫描会把流式渲染拖慢。
 pub(super) fn messages_signature(
+    archived: &[ChatMessage],
     messages: &[ChatMessage],
 ) -> (usize, usize, Option<(String, usize)>) {
-    let count = messages.len();
-    let total_bytes: usize = messages.iter().map(|m| m.content.as_text().len()).sum();
+    let count = archived.len() + messages.len();
+    let archived_bytes = archived
+        .last()
+        .map(|m| m.content.as_text().len())
+        .unwrap_or(0);
+    let live_bytes: usize = messages.iter().map(|m| m.content.as_text().len()).sum();
     let last = messages
         .last()
+        .or_else(|| archived.last())
         .map(|m| (m.role.clone(), m.content.as_text().len()));
-    (count, total_bytes, last)
+    (count, archived_bytes + live_bytes, last)
 }
