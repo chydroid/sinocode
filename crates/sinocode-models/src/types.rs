@@ -599,8 +599,11 @@ pub struct ChatRequest {
     pub messages: Vec<ChatMessage>,
 
     /// 可用工具列表
+    ///
+    /// 用 `Arc` 共享：调用方（AgentLoop）每步向请求附加的是**快照引用**，
+    /// 不再逐请求深拷贝整张工具表（MCP 场景下可达数十 KB）。
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Vec<ToolDefinition>>,
+    pub tools: Option<std::sync::Arc<Vec<ToolDefinition>>>,
 
     /// 工具选择策略
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -690,8 +693,12 @@ impl ChatRequest {
     }
 
     /// 设置可用工具
-    pub fn with_tools(mut self, tools: Vec<ToolDefinition>) -> Self {
-        self.tools = Some(tools);
+    /// 设置工具列表（接受 `Vec` 或 `Arc<Vec<_>>`，内部零拷贝共享）
+    pub fn with_tools(
+        mut self,
+        tools: impl Into<std::sync::Arc<Vec<ToolDefinition>>>,
+    ) -> Self {
+        self.tools = Some(tools.into());
         self
     }
 

@@ -52,7 +52,7 @@ pub(super) async fn generate_turn_digest(
     // C3：携带与主请求一致的工具 schema，共享完整缓存前缀
     if let Some(tools) = tools {
         if !tools.is_empty() && provider.supports_tools() {
-            request.tools = Some(tools.to_vec());
+            request.tools = Some(std::sync::Arc::new(tools.to_vec()));
         }
     }
     let response = provider

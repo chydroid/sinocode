@@ -149,13 +149,16 @@ impl AgentLoop {
         // Plan-Boundary Compaction（SoL-Pi 对齐 #11 P1-2）：
         // 默认只在 todo_write 标记 step 完成（pending_boundary 存在）时才触发 compaction。
         // 唯一例外是 window_protection：context 接近硬上限（剩 16K token 预留）时强制触发。
+        // v1.0.414：压缩水位改用「真实 usage 锚点 + 尾部增量」估算
+        // （对标 Pi estimate.ts），无锚点/锚点失配时自动回退全量词法；
+        // 与 needs_compaction_for_messages 的阈值口径一致（> threshold），
+        // 此处直接复用同一 estimated，避免两种估算同轮打架。
+        //
+        // 该估算在下面 4 层管线中同样复用（estimate_hint）：两者作用于同一份
+        // messages（中间无任何变更），管线内再全量扫一遍属纯重复工作。
+        let estimated = self.current_context_token_estimate();
+        let threshold = self.context.builder().compaction_threshold();
         {
-            // v1.0.414：压缩水位改用「真实 usage 锚点 + 尾部增量」估算
-            // （对标 Pi estimate.ts），无锚点/锚点失配时自动回退全量词法；
-            // 与 needs_compaction_for_messages 的阈值口径一致（> threshold），
-            // 此处直接复用同一 estimated，避免两种估算同轮打架。
-            let estimated = self.current_context_token_estimate();
-            let threshold = self.context.builder().compaction_threshold();
             const WINDOW_RESERVE_TOKENS: usize = 16_384; // 与 Pi DEFAULT_COMPACTION_ECONOMICS.windowReserveTokens 对齐
             let window_protection = estimated >= threshold.saturating_sub(WINDOW_RESERVE_TOKENS);
 
@@ -228,8 +231,11 @@ impl AgentLoop {
         }
 
         // 运行 4 层压缩管线（对标 compaction pipeline）
-        // 在构建最终 Prompt 前对消息列表进行渐进式压缩
-        let pipeline_result = self.context.compact_pipeline(&mut self.messages);
+        // 在构建最终 Prompt 前对消息列表进行渐进式压缩；复用上方锚点估算，
+        // 避免每步再全量词法扫一遍历史（第 1 层截断时管线自动回退全量）。
+        let pipeline_result = self
+            .context
+            .compact_pipeline_with_estimate(&mut self.messages, Some(estimated));
         // v1.0.318：从全清改成智能保留——只清 tool_call_id 已从 messages 完全消失的条目。
         // 旧代码直接 clear_results() 会导致截断消息里的 read_tool_result 引用悬空（消息还在但存储没了）
         // live id 来源有两类：① tool 结果消息的 tool_call_id；② assistant 工具调用消息
@@ -656,7 +662,12 @@ impl AgentLoop {
         // 3. 对话历史
         // session-context 信封已并入 Tier3 动态后缀（见上），不再作为历史中的
         // 独立消息插入 —— 无论记忆是否变化，历史前缀都保持字节稳定。
-        final_messages.extend(self.messages.clone());
+        //
+        // 这里原本是 `final_messages.extend(self.messages.clone())`：每步都把整段
+        // 历史连每条 String 深拷贝一遍（300KB ≈ 32 µs + 数百次分配）。历史消息
+        // 本轮不再单独使用，直接 `mem::take` 接管所有权，只搬运结构体本身。
+        let history = std::mem::take(&mut self.messages);
+        final_messages.extend(history);
 
         // 用构建好的消息列表替换 self.messages，供后续推理使用
         self.messages = final_messages;

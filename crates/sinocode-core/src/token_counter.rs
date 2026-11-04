@@ -440,9 +440,8 @@ impl ContextTokenAnchor {
 pub fn count_chat_message_tokens(msg: &sinocode_models::types::ChatMessage) -> usize {
     // 4 token 固定开销（role + 信封）
     let content = msg.content.as_text_cow();
-    let mut tokens = 4usize
-        + TokenCounter::count_tokens(&msg.role)
-        + TokenCounter::count_tokens(&content);
+    let mut tokens =
+        4usize + TokenCounter::count_tokens(&msg.role) + TokenCounter::count_tokens(&content);
     if let Some(tcs) = &msg.tool_calls {
         for tc in tcs {
             tokens += 4

@@ -2979,7 +2979,7 @@ pub struct AgentLoop {
     ///
     /// 清空时机：会话切换、rewind、显式 mcp 管理工具调用、
     /// 以及一次性 MCP 后台注册补齐。
-    locked_tools: Option<Vec<ToolDefinition>>,
+    locked_tools: Option<std::sync::Arc<Vec<ToolDefinition>>>,
 
     /// MCP 后台注册 race 的一次性 guard
     ///

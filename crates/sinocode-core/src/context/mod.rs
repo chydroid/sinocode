@@ -1529,6 +1529,20 @@ impl ContextManager {
         &mut self,
         messages: &mut Vec<ChatMessage>,
     ) -> PipelineCompactionResult {
+        self.compact_pipeline_with_estimate(messages, None)
+    }
+
+    /// 4 层压缩管线（可传入调用方已有的上下文估算）
+    ///
+    /// `estimate_hint` 是调用方在**同一份 messages 上**刚算出的上下文估算
+    /// （通常是 v1.0.414 的 usage 锚点估算，O(尾部)）。这里直接复用它作为
+    /// 「压缩前」水位，避免每步再全量词法扫一遍历史；若第 1 层截断了工具结果
+    /// （messages 已变化），hint 失效则自动回退全量估算。
+    pub fn compact_pipeline_with_estimate(
+        &mut self,
+        messages: &mut Vec<ChatMessage>,
+        estimate_hint: Option<usize>,
+    ) -> PipelineCompactionResult {
         let mut result = PipelineCompactionResult::default();
         let budget = self.builder.budget().clone();
 
@@ -1554,13 +1568,18 @@ impl ContextManager {
         let compaction_threshold = self.builder.compaction_threshold();
         // clamp 到 budget.total_capacity，防止用户设置超过模型窗口导致永远不触发
         let effective_threshold = compaction_threshold.min(budget.total_capacity);
-        let estimated_tokens_before = Self::estimate_messages_tokens(messages);
+        let estimated_tokens_before = match estimate_hint {
+            // 第 1 层未改动 messages 时，hint 与当前列表一一对应，直接复用；
+            // 锚点路径下这一步把 O(历史) 的词法扫描降为 0。
+            Some(hint) if result.tool_result_truncated == 0 => hint,
+            _ => Self::estimate_messages_tokens(messages),
+        };
         // 压缩质量验证需要「压缩前」快照，但只有跨过第 2 层触发线（65%）才可能
         // 发生 snip / LLM 压缩。快照下沉到这个条件：绝大多数步（未接近阈值）
         // 不再无条件深拷贝整段历史（300KB 历史约 32 µs + 数百次分配）。
         // 计算位置保持在工具结果预算之后，与既有阈值口径完全一致。
-        let original_messages = (estimated_tokens_before > effective_threshold * 65 / 100)
-            .then(|| messages.clone());
+        let original_messages =
+            (estimated_tokens_before > effective_threshold * 65 / 100).then(|| messages.clone());
         let pressure = Self::compute_pressure_level(estimated_tokens_before, effective_threshold);
         if estimated_tokens_before > effective_threshold * 65 / 100 {
             result.snip_compacted = Self::snip_compact_if_needed(

@@ -101,7 +101,7 @@ impl AgentLoop {
     /// 防止"波浪式连接"的 MCP 服务器反复 thrash 缓存。
     ///
     /// 清空快照的时机：rewind、undo_rewind、会话切换、显式 mcp 管理工具调用。
-    pub async fn tool_definitions(&mut self) -> Vec<ToolDefinition> {
+    pub async fn tool_definitions(&mut self) -> std::sync::Arc<Vec<ToolDefinition>> {
         // 拾取经技能懒连接注册的按需 MCP 工具：加入 self.tools 并解锁快照，
         // 使本轮/下一轮推理的工具清单包含它们（接受一次有意识的 cache miss）。
         if let Some(hub) = self.on_demand_hub.as_ref() {
@@ -137,7 +137,7 @@ impl AgentLoop {
         if let Some(ref locked) = self.locked_tools {
             // 一次性 guard 已 latch：直接返回快照，不再扫描 registry
             if self.mcp_late_register_resolved {
-                return locked.clone();
+                return std::sync::Arc::clone(locked);
             }
             // 检测 registry 中是否有快照里没有的 mcp__ 工具
             if self.registry_has_new_mcp_tools(locked).await {
@@ -154,12 +154,12 @@ impl AgentLoop {
                 // fallthrough 到下方的重建逻辑
             } else {
                 // 无新 MCP 工具（可能还在连接中），下次 turn 再检查
-                return locked.clone();
+                return std::sync::Arc::clone(locked);
             }
         }
 
         // 构建当前工具列表并锁定快照
-        let tools = self.deduplicate_tools(self.tools.clone());
+        let tools = std::sync::Arc::new(self.deduplicate_tools(self.tools.clone()));
         let original_count = self.tools.len();
         let dedup_count = original_count - tools.len();
         if dedup_count > 0 {
@@ -171,7 +171,7 @@ impl AgentLoop {
             );
         }
         info!("锁定工具列表（{} 个工具）以保持 cache 稳定性", tools.len());
-        self.locked_tools = Some(tools.clone());
+        self.locked_tools = Some(std::sync::Arc::clone(&tools));
         tools
     }
 

@@ -44,7 +44,8 @@ license = "Apache-2.0"
 tokio = { version = "1", features = ["full"] }
 
 # ── 序列化 ──
-serde = { version = "1", features = ["derive"] }
+# rc: 允许 `Arc<Vec<T>>` 直接参与 Serialize/Deserialize（工具定义跨请求共享）
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 serde_yaml = "0.9"
 serde_ignored = "0.1"
