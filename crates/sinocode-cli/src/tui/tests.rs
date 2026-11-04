@@ -2864,6 +2864,87 @@ fn every_local_command_has_a_dedicated_handler_arm() {
 }
 
 #[test]
+fn every_guidance_command_has_a_dedicated_arm() {
+    // Guidance 命令的全部价值就是那段文案：漏写分支不会编译报错，只会让用户按下
+    // `/preview` 拿到一句「需要 CLI 或外部基础设施」——既没说去哪做，也没说为什么
+    // 这端做不了。目录里每加一条 Guidance，就得同时给 TUI 写清去处。
+    let source = include_str!("commands.rs");
+    let body_start = source
+        .find("fn guidance_text(")
+        .expect("guidance_text 应存在于 commands.rs");
+    let body = &source[body_start..];
+    let body_end = body[1..].find("\nfn ").map(|i| i + 1).unwrap_or(body.len());
+    let body = &body[..body_end];
+
+    fn quoted_names(head: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = head;
+        while let Some(open) = rest.find('"') {
+            rest = &rest[open + 1..];
+            let Some(close) = rest.find('"') else {
+                break;
+            };
+            out.push(rest[..close].to_string());
+            rest = &rest[close + 1..];
+        }
+        out
+    }
+
+    let mut arms: Vec<String> = Vec::new();
+    let mut pending = String::new();
+    for line in body.lines() {
+        // 8 空格缩进才是 match 的 arm 头；更深缩进的行是文案正文，里面也带引号
+        let Some(head) = line.strip_prefix("        ") else {
+            continue;
+        };
+        let head = head.trim_end();
+        if !(head.starts_with('"') || head.starts_with("| \"")) {
+            continue;
+        }
+        match head.find("=>") {
+            Some(pos) => {
+                pending.push_str(&head[..pos]);
+                arms.extend(quoted_names(&pending));
+                pending.clear();
+            }
+            None => {
+                pending.push_str(head);
+                pending.push(' ');
+            }
+        }
+    }
+    assert!(
+        !pending.chars().any(|c| c == '"') && arms.len() >= 20,
+        "只解析出 {} 个指引分支，guidance_text 的格式可能变了",
+        arms.len()
+    );
+
+    for spec in sinocode_core::slash_catalog::COMMANDS {
+        if spec.kind == commands::CommandKind::Guidance {
+            assert!(
+                arms.iter().any(|arm| arm == spec.name),
+                "/{} 标为 Guidance，但 guidance_text 没有专属分支，只会拿到兜底文案",
+                spec.name
+            );
+        }
+    }
+    for arm in &arms {
+        let spec = commands::canonical(arm)
+            .unwrap_or_else(|| panic!("guidance_text 的分支 /{arm} 不在命令目录里"));
+        assert_eq!(
+            spec.name, *arm,
+            "指引分支 /{arm} 是别名，应改为规范名 /{}",
+            spec.name
+        );
+        assert!(
+            spec.kind == commands::CommandKind::Guidance,
+            "/{arm} 标为 {:?}，却出现在指引文案里",
+            spec.kind
+        );
+    }
+}
+
+#[test]
 fn guidance_text_only_cites_cli_surface_that_exists() {
     // 指引文案的价值在于「照做能成」：此前 `--ide`、`config set output.style`、
     // `[privacy]` 段、`sinocode /batch` 全是杜撰的接口，用户复制即报错。
@@ -2889,6 +2970,20 @@ fn guidance_text_only_cites_cli_surface_that_exists() {
     let text = app.messages.last().unwrap().content.as_text().to_string();
     assert!(text.contains("--check-update"), "应给出真实参数: {text}");
     assert!(text.contains("--auto-update"), "应给出真实参数: {text}");
+
+    // 调度器与 ambient 注册表在当前代码里没有执行端（没人跑 SchedulerRunner，
+    // start_ambient 只写注册表）。文案若改成「已登记，会按时触发」就是许诺一个不
+    // 存在的后台，所以「其实不会跑」这句必须留在文本里。
+    for cmd in ["/schedule", "/loop", "/ambient"] {
+        assert!(app.handle_tui_slash(cmd, &tx));
+        let text = app.messages.last().unwrap().content.as_text().to_string();
+        assert!(
+            text.contains("不会自动执行")
+                || text.contains("没有执行循环")
+                || text.contains("不会真的按间隔重复跑"),
+            "{cmd} 的指引没交代登记后并不会真的执行：{text}"
+        );
+    }
 }
 
 #[tokio::test]

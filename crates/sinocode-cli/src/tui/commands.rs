@@ -2242,6 +2242,13 @@ fn guidance_text(name: &str, args: &str) -> String {
         ),
         "task-graph" => "/task-graph 由 REPL 与 GUI 提供，TUI 没有本地任务图渲染。\n  REPL：不带 --tui 直接运行 sinocode，在提示符里 /task-graph\n  GUI：工具菜单的「任务图」面板（也可在里面输入 /task-graph）\n任务数据本身照常写进会话记录，切到上述任一端都能看到。".to_string(),
         "skills" => "TUI 没有 /skills。已安装技能来自 ~/.sinocode/skills/、项目 .sinocode/skills/ 与插件包内的 skills/。\n列出与安装：\n  sinocode plugin list\n  sinocode plugin search <关键词>\n  sinocode plugin install <技能名|名称@市场>\n  sinocode plugin install <git URL> --git\n  sinocode plugin install <本地目录> --path\nREPL（不带 --tui 运行 sinocode）里可用 /skills 直接列出全部技能名。".to_string(),
+        "preview" => "TUI 没有 /preview。看会话列表与打开会话用：\n  /sessions            列出本项目会话（ID / 标题 / 更新时间 / 消息数）\n  /resume <序号>       直接打开其中一条（会切换当前会话）\n只想预览不切换：不带 --tui 运行 sinocode 在 REPL 里 /preview <会话ID前缀>，或在 GUI 的对话里输入同一条命令。".to_string(),
+        "recap" => "TUI 没有 /recap（它要另起一次模型调用做总结）。\n  REPL：不带 --tui 运行 sinocode，提示符里 /recap\n  GUI：对话里 /recap，结果作为系统消息回到时间线\nTUI 里的等价做法：直接发「请回顾本会话：主要话题 / 已完成 / 未完成任务 / 重要结论」。".to_string(),
+        "simplify" => "TUI 没有 /simplify（REPL 用只读子代理跑核心 AgentLoop::execute_simplify）。\n  本端可用：/review <文件> 做多维度审查，结果已含可维护性维度\n  要专门的简化建议：不带 --tui 运行 sinocode，在提示符里 /simplify <文件路径>".to_string(),
+        "agent" => "TUI 没有 /agent。调用自定义 Agent 要按定义切模型与工具集，这条链只在 REPL 里跑：\n  不带 --tui 运行 sinocode，然后 /agent <名称> [参数]\n本端可先用 /agents 查看已加载的 Agent 与定义目录（项目 .sinocode/agents、.claude/agents、~/.sinocode/agents）；一次性任务也能用 sinocode -p \"<提示词>\"。".to_string(),
+        "schedule" => "TUI 没有 /schedule，也没有常驻调度器。REPL 的 /schedule 只把任务登记进当次进程的 TaskScheduler：进程退出即失效，且当前没有任何一端运行 SchedulerRunner 去触发它们——登记了不会自动执行。\n要真正定时执行：用系统计划任务（Windows 任务计划程序 / crontab）按点调用 sinocode -p \"<提示词>\"。\n注意 TUI 的 /tasks 是任务树拆解（发给模型），不是定时器。".to_string(),
+        "loop" => "TUI 没有 /loop。它与 /schedule 共用 REPL 进程内的 TaskScheduler：任务只在当次进程里存在，且当前没有执行循环触发它们，不会真的按间隔重复跑。\n固定间隔重复执行请交给系统计划任务（Windows 任务计划程序 / crontab），里面写 sinocode -p \"<提示词>\"；想立刻跑一次，直接把内容发进对话即可。".to_string(),
+        "ambient" => "TUI 没有 /ambient。REPL 的那条只往 core 的 ambient 注册表登记一个后台观察会话：注册表只记录状态，当前没有执行循环按目标推进它，所以不会自动跑起来。\n要「等条件成立再继续」：把判定条件写进消息，让模型用工具去查；要周期性巡检：用系统计划任务按点调用 sinocode -p \"<提示词>\"。".to_string(),
         "vim" => "TUI 已内置两种模式：Normal（滚动/聚焦卡片）与 Editing（输入）。\nEsc 在两种模式间切换；键位可用 ~/.sinocode/keybindings.json 覆盖，/hotkeys 查看。".to_string(),
         "statusline" => "TUI 状态栏由渲染器固定生成（模型 / 模式 / Token / 会话），当前没有自定义配置项。\n如需改动布局，请修改 crates/sinocode-cli/src/tui/render.rs 的底部状态栏。".to_string(),
         "output-style" => format!(

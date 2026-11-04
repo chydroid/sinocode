@@ -15,6 +15,7 @@ use std::sync::Arc;
 use sinocode_core::agent_mode::AgentMode;
 use sinocode_core::slash_catalog::{self as catalog, Category, CommandSpec, Surface};
 use sinocode_core::slash_commands::{list_commands_with_category, CommandInfo, SlashCommand};
+use sinocode_models::types::{ChatMessage as ModelChatMessage, ChatRequest};
 
 use crate::persistence::emit_system_event;
 use crate::AppState;
@@ -94,6 +95,10 @@ enum Route {
     TaskGraph,
     /// `/skills`：列出运行时已装技能
     Skills,
+    /// `/preview <会话ID前缀>`：只读预览别的会话，不切换当前会话
+    Preview,
+    /// `/recap`：另起一次模型调用生成会话回顾，不占用对话轮次
+    Recap,
     /// `/output-style [风格]`
     OutputStyle,
     /// 只给精确指引的命令（GUI 没有对应基础设施，或本就属于外部工具）
@@ -104,6 +109,8 @@ enum Route {
 const ROUTES: &[(&str, Route)] = &[
     ("help", Route::Help),
     ("sessions", Route::Sessions),
+    ("preview", Route::Preview),
+    ("recap", Route::Recap),
     ("session", Route::Session),
     ("resume", Route::Resume),
     ("new", Route::New),
@@ -160,6 +167,11 @@ const ROUTES: &[(&str, Route)] = &[
     ("install-github-app", Route::Guide),
     ("pr-comments", Route::Guide),
     ("privacy-settings", Route::Guide),
+    ("simplify", Route::Guide),
+    ("agent", Route::Guide),
+    ("schedule", Route::Guide),
+    ("loop", Route::Guide),
+    ("ambient", Route::Guide),
 ];
 
 fn route(name: &str) -> Option<Route> {
@@ -504,6 +516,8 @@ pub(crate) async fn dispatch(
             task_graph_text(&state, session_id).await
         }
         Route::Skills => skills_text(&state).await,
+        Route::Preview => preview_text(&state, args).await,
+        Route::Recap => return recap_action(state, app, session_id).await,
         Route::OutputStyle => return output_style_action(state, app, session_id, args).await,
         Route::Guide => gui_guidance_text(canonical_name(name), args),
     };
@@ -2292,6 +2306,161 @@ fn skills_list_text(skills: &[crate::dto::SkillBrief]) -> String {
     s
 }
 
+/// `/preview <会话ID前缀>`：只读预览别的会话，当前会话不受影响（对齐 REPL 的同名命令）
+async fn preview_text(state: &tauri::State<'_, Arc<AppState>>, args: &str) -> String {
+    let target = args.trim();
+    if target.is_empty() {
+        return "用法：/preview <会话ID 或 ID 前缀>\n/sessions 里能看到每个会话的 ID；预览只读，不会切换当前会话。"
+            .to_string();
+    }
+    // 前缀匹配用 /sessions 同一份列表（同样按更新时间倒序）：换一份来源，用户照着
+    // 那份 ID 敲进来的前缀就会指到别的会话。
+    let items = sorted_sessions(state).await;
+    let matched: Vec<&crate::dto::SessionMetadataFront> = items
+        .iter()
+        .filter(|item| item.id.starts_with(target))
+        .collect();
+    if matched.is_empty() {
+        return format!(
+            "🔎 本项目里没有 ID 以「{target}」开头的会话。\n跨项目找请用 /sessions <关键词>（按标题与 ID 全文搜）。"
+        );
+    }
+    if matched.len() > 1 && !matched.iter().any(|item| item.id == target) {
+        let mut s = format!(
+            "🔎 前缀「{target}」在本项目匹配到 {} 个会话，请再补几位 ID：\n",
+            matched.len()
+        );
+        for item in matched.iter().take(10) {
+            s.push_str(&format!(
+                "  {} {}（{} 条消息）\n",
+                item.id,
+                item.title.as_deref().unwrap_or("(未命名)"),
+                item.message_count
+            ));
+        }
+        return s;
+    }
+    // 精确 ID 优先，其次唯一前缀
+    let session_id = matched
+        .iter()
+        .find(|item| item.id == target)
+        .unwrap_or(&matched[0])
+        .id
+        .clone();
+    let data = match state.session_store.load(&session_id).await {
+        Ok(data) => data,
+        Err(e) => return format!("❌ 读取会话 {session_id} 失败：{e}"),
+    };
+    let mut s = format!(
+        "📋 会话预览（只读，当前会话未切换）\n  ID：{}\n  标题：{}\n  创建：{}\n  更新：{}\n  状态：{:?}\n  消息数：{}\n",
+        data.id,
+        data.title.as_deref().unwrap_or("(未命名)"),
+        data.created_at.format("%Y-%m-%d %H:%M:%S UTC"),
+        data.updated_at.format("%Y-%m-%d %H:%M:%S UTC"),
+        data.status,
+        data.messages.len()
+    );
+    if let Some(model) = &data.model {
+        s.push_str(&format!("  最近模型：{model}\n"));
+    }
+    if let Some(parent) = &data.parent_session_id {
+        s.push_str(&format!("  父会话：{parent}\n"));
+    }
+    s.push_str(&preview_message_lines(&data.messages));
+    s
+}
+
+/// 预览正文：只铺前 3 条消息，其余给个数——整份历史既不 necessary 也会刷屏
+fn preview_message_lines(messages: &[ModelChatMessage]) -> String {
+    if messages.is_empty() {
+        return "  这条会话没有消息记录（新建后还没发过内容，或历史已被清理）。\n".to_string();
+    }
+    let mut s = String::from("  开头几条消息：\n");
+    for msg in messages.iter().take(3) {
+        let label = match msg.role.as_str() {
+            "system" => "⚙️ System",
+            "user" => "👤 User",
+            "assistant" => "🤖 Assistant",
+            "tool" => "🔧 Tool",
+            other => other,
+        };
+        s.push_str(&format!(
+            "    {label}: {}\n",
+            truncate(&msg.content.as_text(), 100)
+        ));
+    }
+    if messages.len() > 3 {
+        s.push_str(&format!("    … 还有 {} 条\n", messages.len() - 3));
+    }
+    s.push_str("  要接着聊这条会话：/sessions 看序号，/resume <序号> 打开（会切换当前会话）。\n");
+    s
+}
+
+/// `/recap`：另起一次模型调用总结本会话，和 REPL 一样不占用对话轮次
+async fn recap_action(
+    state: tauri::State<'_, Arc<AppState>>,
+    app: &tauri::AppHandle,
+    session_id: &str,
+) -> Outcome {
+    emit_system_event(
+        app,
+        session_id,
+        "📋 正在生成会话回顾（另起一次模型调用，不进对话轮次）…".to_string(),
+    );
+    let text = recap_text(&state).await;
+    emit_system_event(app, session_id, text);
+    Outcome::Handled
+}
+
+async fn recap_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+    let (turns, user_count, assistant_count) = {
+        let messages = state.current_messages.read().await;
+        let user_count = messages.iter().filter(|m| m.role == "user").count();
+        let assistant_count = messages.iter().filter(|m| m.role == "assistant").count();
+        let turns: Vec<String> = messages
+            .iter()
+            .filter(|m| m.role == "user" || m.role == "assistant")
+            .map(|m| format!("{}: {}", m.role, truncate(&m.content.as_text(), 500)))
+            .collect();
+        (turns, user_count, assistant_count)
+    };
+    if turns.is_empty() {
+        return "📋 当前会话还没有用户与助手的往来，没有可回顾的内容。".to_string();
+    }
+    let stats = recap_stats(user_count, assistant_count);
+    // 只取最近 40 条：整份历史塞进去，回顾请求自己就会顶满上下文
+    let skip = turns.len().saturating_sub(RECAP_MAX_TURNS);
+    let prompt = recap_prompt(&turns[skip..].join("\n"));
+    let router = state.router.read().await;
+    if router.provider_count() == 0 {
+        return format!("📋 回顾降级（还没有可用的模型提供商）：\n{stats}");
+    }
+    let request = ChatRequest::new("default", vec![ModelChatMessage::user(&prompt)]);
+    match router.route_and_chat(&prompt, request).await {
+        Ok(response) => match response.choices.into_iter().next() {
+            Some(choice) => format!("📋 会话回顾\n{}", choice.message.content.as_text()),
+            None => format!("📋 模型返回空响应，降级为统计：\n{stats}"),
+        },
+        Err(e) => format!("📋 回顾生成失败（{e}），降级为统计：\n{stats}"),
+    }
+}
+
+/// 回顾时铺进提示词的往来条数上限
+const RECAP_MAX_TURNS: usize = 40;
+
+/// 回顾提示词：与 REPL 的 /recap 同文，守卫测试逐条比对，避免两端问出不同的东西
+fn recap_prompt(conversation: &str) -> String {
+    format!(
+        "请为以下对话生成一个简洁的回顾摘要，包括：\n1. 讨论的主要话题\n2. 已完成的工作\n3. 未完成的任务\n4. 重要的决策和结论\n\n对话内容:\n{conversation}"
+    )
+}
+
+fn recap_stats(user_count: usize, assistant_count: usize) -> String {
+    format!(
+        "  用户消息：{user_count} 条\n  助手回复：{assistant_count} 条\n提示：模型可用时 /recap 会给出话题、已完成、未完成任务与结论。"
+    )
+}
+
 /// `/output-style`：写 `config.agent.output_style`（AgentLoop 每轮从配置克隆，下一句即生效）
 async fn output_style_action(
     state: tauri::State<'_, Arc<AppState>>,
@@ -2362,6 +2531,11 @@ fn gui_guidance_text(name: &str, args: &str) -> String {
         "install-github-app" => "🔐 本仓库主站在 Gitee，没有 GitHub App 安装流程。\n确实要接 GitHub 时，在对话里让智能体跑 gh CLI（先 `gh auth login`），GUI 没有独立面板。".to_string(),
         "pr-comments" => "💬 GUI 没有 PR 评论面板，走 gh CLI：在对话里发送 `gh pr view <PR编号> --comments`（需要 gh 已登录），或在内置终端里直接跑。".to_string(),
         "privacy-settings" => "🕵️ SinoCode 没有遥测，也没有 config.toml 的 `[privacy]` 段（这个键不存在，写了会报未知配置项）。\n留在本地的数据与清理方式：\n  - 会话记录 ~/.sinocode/sessions/（sinocode session delete <会话ID>）\n  - 运行日志与崩溃日志在应用数据目录的 logs 下\n  - 记忆库 ~/.sinocode/memory/（GUI 记忆面板 Ctrl+Shift+Y 可看可删）\nAPI Key 以环境变量名或明文写在用户级 config.toml，不会外发。".to_string(),
+        "simplify" => "🧹 /simplify 由只读子代理执行（core 的 AgentLoop::execute_simplify），而 GUI 的斜杠分发跑在智能体轮次开始之前，起不了那个子代理。\nGUI 里的等效做法：/review <文件> 拿多维度审查（含可维护性），或直接发一句「分析 <文件> 的复杂度与冗余，按原始/简化两段代码给建议」。\n要原样行为：在终端运行 sinocode（不带 --tui），在提示符里 /simplify <文件>。".to_string(),
+        "agent" => "🤖 /agent 会按 Agent 定义切模型与工具集，这条执行链只在 REPL 里有：运行 sinocode（不带 --tui）后 /agent <名称> [参数]。\nGUI 里 /agents 列出已加载的 Agent 及所在目录（项目 .sinocode/agents、.claude/agents 与 ~/.sinocode/agents）；把那份 .md 正文贴进对话，智能体会按同一个角色工作，但 GUI 不替它换模型、也不收工具权限。\n命令行一次性执行：sinocode -p \"<提示词>\"。".to_string(),
+        "schedule" => "⏱ GUI 没有常驻调度器。/schedule 在 REPL 里也只是把任务登记进当次进程的 TaskScheduler：进程退出即失效，而且当前没有任何一端在跑 SchedulerRunner 触发它们——登记了不会自动执行。\n要真的定时运行，用系统计划任务（Windows 任务计划程序 / crontab）按点调用命令行：sinocode -p \"<提示词>\"。\n本会话的任务进度看「任务图」面板（/task-graph），那是任务树，不是定时器。".to_string(),
+        "loop" => "🔁 /loop 和 /schedule 共用同一个调度器：任务只登记在当次 REPL 进程里，且当前没有执行循环去触发它们，不会真的按间隔重复跑。\n固定间隔重复执行请交给系统计划任务（Windows 任务计划程序 / crontab），里面写 sinocode -p \"<提示词>\"。\n只想在一次对话里连续推进多步：把步骤与验收条件写清发给智能体，中途可用 /status 看进展。".to_string(),
+        "ambient" => "🌗 /ambient 只往 core 的 ambient 注册表里登记一个后台观察会话（REPL 才有这个入口）；那张表只记录状态，当前没有执行循环按目标推进它，GUI 也没有对应面板。\n想「等某个条件成立再继续」：把判定条件写进消息，智能体会用工具去查；真要周期性巡检，用系统计划任务按点跑 sinocode -p \"<提示词>\"。".to_string(),
         other => format!(
             "/{other} 需要 CLI 或外部基础设施，GUI 没有对应执行链；请在终端里运行 sinocode（TUI/REPL 都支持），/help 看 GUI 已接入的命令。"
         ),
@@ -2578,6 +2752,73 @@ mod tests {
             checked >= 10,
             "只扫到 {checked} 条指引命令，路由表格式可能变了"
         );
+    }
+
+    /// GUI 的 `/recap` 是另起一次模型调用，提示词一旦和 REPL 分叉，同一个会话在两
+    /// 端会回顾出不同的东西，而用户看不出差别。逐段比对真实来源，改一端漏另一端
+    /// 当场失败。
+    #[test]
+    fn recap_prompt_asks_for_the_same_four_things_as_the_repl() {
+        let repl_src = include_str!("../../../../crates/sinocode-cli/src/repl/status.rs");
+        let compact: String = repl_src.chars().filter(|c| !c.is_whitespace()).collect();
+        let prompt = recap_prompt("<会话记录>");
+        // 只比问题本身：「对话内容:」之后是喂进去的历史，REPL 源码里当然没有
+        let head = prompt
+            .split("对话内容:")
+            .next()
+            .expect("回顾提示词应以「对话内容:」接上正文");
+        let mut checked = 0;
+        for line in head.lines().filter(|line| !line.trim().is_empty()) {
+            let key = line.replace(' ', "");
+            assert!(
+                compact.contains(&key),
+                "GUI 的 /recap 提示词与 REPL 分叉，REPL 里没有这句：{line}"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 5, "只比对了 {checked} 行，提示词格式可能变了");
+        assert!(
+            prompt.ends_with("对话内容:\n<会话记录>"),
+            "回顾提示词应以「对话内容:」接上正文"
+        );
+    }
+
+    /// 空会话不能显示成「开头几条消息：（什么都没有）」——用户会以为历史被删了。
+    #[test]
+    fn preview_of_an_empty_session_says_so() {
+        let text = preview_message_lines(&[]);
+        assert!(text.contains("没有消息记录"), "{text}");
+        assert!(!text.contains("开头几条消息"), "{text}");
+    }
+
+    /// 预览只铺前 3 条并交代剩余条数：整份历史既没必要，也会把面板刷满。
+    #[test]
+    fn preview_shows_three_messages_and_counts_the_rest() {
+        let messages: Vec<ModelChatMessage> = (0..5)
+            .map(|i| ModelChatMessage::user(format!("第 {i} 条消息内容")))
+            .collect();
+        let text = preview_message_lines(&messages);
+        assert!(text.contains("第 0 条消息内容"), "{text}");
+        assert!(text.contains("第 2 条消息内容"), "{text}");
+        assert!(!text.contains("第 3 条消息内容"), "第 4 条不该铺开：{text}");
+        assert!(text.contains("还有 2 条"), "剩余条数要说清：{text}");
+        assert!(text.contains("/resume"), "要给出接着聊的入口：{text}");
+    }
+
+    /// 调度器和 ambient 注册表在当前代码里没有任何执行端（没有消费者跑
+    /// SchedulerRunner，`start_ambient` 只写表）。指引若只剩「登记任务」的口气，用
+    /// 户会以为后台会按点触发，所以「其实不会跑」必须留在文案里。
+    #[test]
+    fn inert_backend_guidance_admits_nothing_will_fire() {
+        for name in ["schedule", "loop", "ambient"] {
+            let text = gui_guidance_text(name, "");
+            assert!(
+                text.contains("不会自动执行")
+                    || text.contains("没有执行循环")
+                    || text.contains("不会真的按间隔重复跑"),
+                "/{name} 的指引没交代登记后并不会真的执行：{text}"
+            );
+        }
     }
 
     /// 指引类命令在 `/help <命令>` 里不能写「GUI 已接入，可直接使用」——它不替用户
