@@ -795,6 +795,8 @@ async fn main_inner() -> anyhow::Result<()> {
     // 照常弹出。
     session.auto_approve = cli.yes;
     session.no_save = cli.no_save;
+    // Ambient 的单轮工具预算等默认值来自 config.toml [ambient]
+    session.ambient_cfg = config.ambient.clone();
 
     // ── 加载 MCP 服务器配置 ──
     session.load_mcp_clients().await;

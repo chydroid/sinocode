@@ -177,6 +177,34 @@ pub struct SinoCodeConfig {
     /// 留空或 `enabled=false` 时不发送任何邮件。
     #[serde(default)]
     pub email: crate::notify_email::EmailConfig,
+
+    /// Ambient 后台循环默认参数（`/ambient start` 使用）
+    #[serde(default)]
+    pub ambient: AmbientSettings,
+}
+
+/// Ambient 后台循环的默认参数（对应 TOML 的 `[ambient]` 段）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AmbientSettings {
+    /// 单轮工具调用预算。
+    ///
+    /// 一轮自主推进常要连着读文件、跑命令、再验证，预算过小会把没跑完的轮次
+    /// 记成超支；低于 [`crate::ambient::MIN_TOOL_CALLS_PER_CYCLE`]（500）一律按
+    /// 该下限生效。
+    #[serde(default = "default_ambient_tool_budget")]
+    pub max_tool_calls_per_cycle: u32,
+}
+
+impl Default for AmbientSettings {
+    fn default() -> Self {
+        Self {
+            max_tool_calls_per_cycle: default_ambient_tool_budget(),
+        }
+    }
+}
+
+fn default_ambient_tool_budget() -> u32 {
+    crate::ambient::MIN_TOOL_CALLS_PER_CYCLE
 }
 
 /// 通用配置

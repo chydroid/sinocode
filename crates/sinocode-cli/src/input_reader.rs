@@ -50,8 +50,11 @@ pub(crate) enum ReadEv {
 
 /// REPL 的输入端：持有一条读线程和它与主循环之间的 channel
 pub(crate) struct InputReader {
-    cmd_tx: mpsc::UnboundedSender<ReadCmd>,
+    /// `None` = 通道已关闭（`shutdown` 收尾后），读线程会把队列里剩余指令处理完再退出
+    cmd_tx: Option<mpsc::UnboundedSender<ReadCmd>>,
     ev_rx: mpsc::UnboundedReceiver<ReadEv>,
+    /// 读线程句柄：退出时 join，保证最后一次历史落盘不丢
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl InputReader {
@@ -66,8 +69,8 @@ impl InputReader {
         // 是因为这条线程要一直活到会话结束（阻塞池线程被占满时会排队等待空闲，
         // 而审批读取等其它 spawn_blocking 正是要和它并发的）。
         // 线程起不来（资源耗尽）时 closure 连同 channel 端点一起被丢弃，主循环
-        // 随后的 recv() 拿到 None，按「读线程已退出」处理，这里不需要句柄。
-        let _ = std::thread::Builder::new()
+        // 随后的 recv() 拿到 None，按「读线程已退出」处理。
+        let thread = std::thread::Builder::new()
             .name("sinocode-input".to_string())
             .spawn(move || {
                 let mut rl = match Editor::<SlashCommandCompleter, DefaultHistory>::new() {
@@ -114,13 +117,19 @@ impl InputReader {
                 }
             });
 
-        Self { cmd_tx, ev_rx }
+        Self {
+            cmd_tx: Some(cmd_tx),
+            ev_rx,
+            thread: thread.ok(),
+        }
     }
 
     fn send(&self, cmd: ReadCmd) {
-        // channel 断开只可能是读线程已退出；主循环随后 recv() 会拿到 None 并按
-        // Unavailable 处理，这里不必重复报错
-        let _ = self.cmd_tx.send(cmd);
+        // channel 断开只可能是读线程已退出或已在收尾；主循环随后 recv() 会拿到
+        // None 并按「读线程已退出」处理，这里不必重复报错
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.send(cmd);
+        }
     }
 
     pub(crate) fn readline(&self, prompt: String) {
@@ -138,5 +147,19 @@ impl InputReader {
     /// 取下一个输入事件；`None` 表示读线程已经退出（会话无法继续）
     pub(crate) async fn next_event(&mut self) -> Option<ReadEv> {
         self.ev_rx.recv().await
+    }
+
+    /// 会话收尾：最后一次历史落盘 → 关闭指令通道 → 等读线程退出。
+    ///
+    /// 主循环里的 `add_history`/`save_history` 是异步投递，进程退出可能抢在写盘
+    /// 之前；join 保证队列里最后那条 `/exit` 也进了历史文件。调用点都在 readline
+    /// 已返回之后，读线程不会卡在控制台读取上。
+    pub(crate) fn shutdown(mut self, history_path: &std::path::Path) {
+        self.send(ReadCmd::SaveHistory(history_path.to_path_buf()));
+        // 丢弃发送端：读线程处理完队列里的指令后阻塞读返回 None，循环结束
+        self.cmd_tx = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }

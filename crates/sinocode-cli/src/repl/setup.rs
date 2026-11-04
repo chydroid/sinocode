@@ -215,6 +215,7 @@ impl ReplSession {
             sandbox_guard,
             auto_approve: false,
             no_save: false,
+            ambient_cfg: sinocode_core::config::AmbientSettings::default(),
             context_window,
             agent_cfg,
             agent_task_mode: sinocode_core::agent_mode::AgentMode::Build,

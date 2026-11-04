@@ -421,17 +421,21 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                     }
                     "schedule" => {
                         println!("📖 /schedule - 添加定时任务");
-                        println!("  用法: /schedule <cron表达式> <命令>");
+                        println!("  用法: /schedule <cron表达式> <命令或提示词>");
                         println!("  示例: /schedule '0 9 * * 1-5' /review");
-                        println!("  说明: 添加按 cron 表达式定时执行的命令。");
+                        println!(
+                            "  说明: 到点执行载荷：/ 开头按斜杠命令执行，否则作为提示词发给模型。"
+                        );
                     }
                     "loop" => {
                         println!("📖 /loop - 添加循环任务");
-                        println!("  用法: /loop <间隔> <命令>");
+                        println!("  用法: /loop <间隔> <命令或提示词>");
                         println!("  示例: /loop 5m /review");
                         println!("         /loop 1h /status");
-                        println!("  间隔: s(秒) m(分) h(时) d(天)");
-                        println!("  说明: 添加按固定间隔循环执行的命令。");
+                        println!("  间隔: s(秒) m(分) h(时) d(天)，最小 1 秒");
+                        println!(
+                            "  说明: 到点执行载荷：/ 开头按斜杠命令执行，否则作为提示词发给模型。"
+                        );
                     }
                     "tasks" => {
                         println!("📖 /tasks - 列出所有定时任务");
@@ -713,22 +717,29 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
             match sub_cmd {
                 "start" | "s" => {
                     // 默认配置与 AmbientSafetyLimits::default 一致：5 分钟一轮、
-                    // 最多 100 轮 / 累计 1 小时，成本 $1.00 或连续 3 轮出错即停
+                    // 最多 100 轮 / 累计 1 小时，成本 $1.00 或连续 3 轮出错即停；
+                    // 单轮工具预算取 config.toml [ambient]（低于 500 按 500）
                     let objective = ambient_objective(args, sub_cmd);
                     let session_id = session
                         .session_id
                         .clone()
                         .unwrap_or_else(|| "ambient_default".to_string());
+                    let safety = AmbientSafetyLimits {
+                        max_tool_calls_per_cycle: session.ambient_cfg.max_tool_calls_per_cycle,
+                        ..AmbientSafetyLimits::default()
+                    };
+                    let budget = safety.effective_tool_call_budget();
                     let config = AmbientConfig {
                         session_id: format!("{}_ambient", session_id),
                         objective,
                         schedule: AmbientSchedule::Fixed { interval_secs: 300 },
-                        safety: AmbientSafetyLimits::default(),
+                        safety,
                         started_at: chrono::Utc::now(),
                         tags: vec!["interactive".to_string()],
                     };
                     if start_ambient(config) {
                         println!("✅ Ambient 已启动：每 5 分钟一轮，最多 100 轮 / 累计 1 小时；成本达 $1.00 或连续 3 轮出错即停");
+                        println!("单轮工具调用预算 {budget} 次，超支的轮次记一次错误（config.toml [ambient] max_tool_calls_per_cycle 可调，低于 500 按 500）。");
                         println!("每轮把目标作为一条消息注入本会话（与你自己发的消息同一条链路），跑完记账。");
                         println!("触发时机：默认在你这一轮结束回到提示符时，--yes 会话按墙钟即时；只活在本进程，退出即不再循环。");
                         println!("💡 使用 /ambient stop 停止，/ambient status 查看状态");
@@ -1405,9 +1416,10 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
             // 格式: /schedule "0 9 * * 1-5" /review
             let rest = args.trim();
             if rest.is_empty() {
-                println!("用法: /schedule <cron表达式> <命令>");
+                println!("用法: /schedule <cron表达式> <命令或提示词>");
                 println!("示例: /schedule \"0 9 * * 1-5\" /review");
                 println!("      /schedule \"*/5 * * * *\" /review");
+                println!("      /schedule \"0 9 * * 1-5\" 汇总昨天的提交并列出风险点");
             } else {
                 // 尝试解析带引号的 cron 表达式
                 let (expression, command) = if let Some(rest) = rest.strip_prefix('"') {
@@ -1424,7 +1436,7 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                     // 不带引号：第一个空格前是 cron 表达式
                     let parts: Vec<&str> = rest.splitn(2, ' ').collect();
                     if parts.len() < 2 {
-                        println!("用法: /schedule <cron表达式> <命令>");
+                        println!("用法: /schedule <cron表达式> <命令或提示词>");
                         println!("示例: /schedule \"0 9 * * 1-5\" /review");
                         return true;
                     }
@@ -1442,7 +1454,7 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 {
                     Ok(id) => {
                         println!("已添加定时任务 (ID: {}, cron: {})", id, expression);
-                        println!("cron 按本地时间解释；到点后载荷会作为斜杠命令在本会话执行。");
+                        println!("cron 按本地时间解释；到点后载荷是斜杠命令就按命令执行，否则当作一条用户消息发给模型。");
                         println!("默认在你这一轮结束回到提示符时执行，--yes 会话按墙钟即时执行；任务不落盘，进程退出即失效。");
                     }
                     Err(e) => println!("添加定时任务失败: {}", e),
@@ -1453,14 +1465,15 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
             // 格式: /loop 5m /review
             let rest = args.trim();
             if rest.is_empty() {
-                println!("用法: /loop <间隔> <命令>");
+                println!("用法: /loop <间隔> <命令或提示词>");
                 println!("示例: /loop 5m /review");
                 println!("      /loop 1h /status");
-                println!("间隔单位: s(秒) m(分) h(时) d(天)");
+                println!("      /loop 30m 检查 CI 状态，失败就定位第一个报错");
+                println!("间隔单位: s(秒) m(分) h(时) d(天)，最小 1 秒");
             } else {
                 let parts: Vec<&str> = rest.splitn(2, ' ').collect();
                 if parts.len() < 2 {
-                    println!("用法: /loop <间隔> <命令>");
+                    println!("用法: /loop <间隔> <命令或提示词>");
                     println!("示例: /loop 5m /review");
                     return true;
                 }
@@ -1472,8 +1485,11 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 {
                     Ok(id) => {
                         println!("已添加循环任务 (ID: {}, 间隔: {})", id, interval);
-                        println!("到点后载荷会作为斜杠命令在本会话执行：默认在你这一轮结束回到提示符时，--yes 会话按墙钟即时。");
-                        println!("一轮推理进行中不会插队（排队等这一轮跑完）；任务不落盘，进程退出即失效。");
+                        println!(
+                            "到点后载荷是斜杠命令就按命令执行，否则当作一条用户消息发给模型。"
+                        );
+                        println!("默认在你这一轮结束回到提示符时触发，--yes 会话按墙钟即时；一轮推理进行中不会插队。");
+                        println!("任务不落盘，进程退出即失效。");
                     }
                     Err(e) => println!("添加循环任务失败: {}", e),
                 }

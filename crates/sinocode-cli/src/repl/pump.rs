@@ -68,40 +68,78 @@ pub(crate) fn idle_wake_allowed(session: &ReplSession) -> bool {
     session.auto_approve
 }
 
-/// 定时载荷能否自动执行。
+/// 一条到点载荷该怎么执行。
+#[derive(Debug, PartialEq, Eq)]
+enum Payload<'a> {
+    /// 斜杠命令：在当前位置按命令执行
+    Slash(&'a str),
+    /// 自然语言：作为一条用户消息注入会话（pi 的调度载荷同样是提示词）
+    Prompt(&'a str),
+    /// 会结束会话：不自动执行
+    EndSession,
+    /// 需要独占控制台（读 stdin / 切 raw 模式），空闲唤醒期间不能跑
+    NeedsConsole,
+}
+
+/// 判定载荷的执行方式。
 ///
 /// 结束 REPL 的命令必须挡掉：`/schedule "*/5 * * * *" /exit` 合法地登记进调度器，
-/// 但若照跑，用户会在某次敲回车前发现会话自己没了。其余命令按登记的文本原样执行。
-fn auto_runnable(command: &str) -> bool {
-    let name = command
+/// 但若照跑，用户会在某次敲回车前发现会话自己没了。
+///
+/// 控制台独占命令（`/resume` 的会话选择器、`/model <未知模型>` 的确认）只在空闲
+/// 唤醒时挡掉：那时 rustyline 正握着控制台，后台再读 stdin / 切 raw 模式会抢同一个
+/// 输入缓冲（表现为按键乱码、确认永远等不到回答）。回到提示符边界执行就没有冲突。
+fn plan_payload(command: &str, idle_wake: bool) -> Payload<'_> {
+    let trimmed = command.trim();
+    if !trimmed.starts_with('/') {
+        return Payload::Prompt(trimmed);
+    }
+    let name = trimmed
         .trim_start_matches('/')
         .split_whitespace()
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
-    !matches!(name.as_str(), "exit" | "quit" | "q")
+    if matches!(name.as_str(), "exit" | "quit" | "q") {
+        return Payload::EndSession;
+    }
+    if idle_wake && matches!(name.as_str(), "resume" | "model") {
+        return Payload::NeedsConsole;
+    }
+    Payload::Slash(trimmed)
 }
 
-/// 触发所有到点的定时任务：把载荷当作斜杠命令在当前位置执行。
+/// 触发所有到点的定时任务。
 ///
-/// 返回触发条数（含被拒载的条数——任务状态已由 `tick` 推进，不会下一轮再问一次）。
-pub(crate) async fn fire_due_tasks(session: &mut ReplSession) -> usize {
+/// 载荷是斜杠命令就按命令执行；自然语言则作为一条用户消息发给模型。返回触发条数
+/// （含被跳过的条数——任务状态已由 `tick` 推进，不会下一轮再问一次）。
+pub(crate) async fn fire_due_tasks(session: &mut ReplSession, idle_wake: bool) -> usize {
     let events = session.scheduler.tick(chrono::Utc::now());
     let count = events.len();
     for event in events {
         let SchedulerEvent::TaskTriggered { task_id, command } = event else {
             continue;
         };
-        if !auto_runnable(&command) {
-            println!(
+        match plan_payload(&command, idle_wake) {
+            Payload::EndSession => println!(
                 "⚠ 定时任务 {task_id} 的载荷「{command}」会结束会话，不自动执行（本轮已跳过，下次到期仍会提示）"
-            );
-            continue;
-        }
-        println!("\n⏰ 定时任务 {task_id} 触发：{command}");
-        // 返回值 false 表示命令要求退出 REPL；泵不替用户结束会话，只提示。
-        if !handle_slash_command(&command, session).await {
-            println!("⚠ 定时任务 {task_id} 的载荷请求结束会话，已忽略；REPL 继续。");
+            ),
+            Payload::NeedsConsole => println!(
+                "⏭ 定时任务 {task_id} 的载荷「{command}」需要控制台交互，空闲唤醒时跳过（本次不执行；回到提示符后可手动运行）"
+            ),
+            Payload::Slash(cmd) => {
+                println!("\n⏰ 定时任务 {task_id} 触发：{cmd}");
+                // 返回值 false 表示命令要求退出 REPL；泵不替用户结束会话，只提示。
+                if !handle_slash_command(cmd, session).await {
+                    println!("⚠ 定时任务 {task_id} 的载荷请求结束会话，已忽略；REPL 继续。");
+                }
+            }
+            Payload::Prompt(text) => {
+                println!("\n⏰ 定时任务 {task_id} 触发：{text}");
+                if let Err(e) = session.process_user_message(text).await {
+                    println!("⚠ 定时任务 {task_id} 执行失败: {e}");
+                }
+            }
         }
     }
     count
@@ -169,7 +207,15 @@ pub(crate) async fn run_due_ambient_cycles(session: &mut ReplSession) -> usize {
         let after = cumulative_stats(session);
         let tool_calls = after.0.saturating_sub(before.0);
         let cost = (after.1 - before.1).max(0.0);
-        let errors = u32::from(result.is_err());
+        // 单轮工具预算：超支的轮次按一次错误记账，交给连续错误上限决定是否终止
+        let budget = view.config.safety.effective_tool_call_budget();
+        let over_budget = tool_calls > budget as u64;
+        if over_budget {
+            println!(
+                "⚠ Ambient 本轮工具调用 {tool_calls} 次，超过单轮预算 {budget}，本轮记一次错误"
+            );
+        }
+        let errors = u32::from(result.is_err()) + u32::from(over_budget);
         if let Err(e) = &result {
             println!("⚠ Ambient 本轮失败: {e}");
         }
@@ -190,8 +236,11 @@ pub(crate) async fn run_due_ambient_cycles(session: &mut ReplSession) -> usize {
 }
 
 /// 一次唤醒里该做的全部后台工作：先跑定时任务，再推 ambient 循环。
-pub(crate) async fn pump_due_work(session: &mut ReplSession) {
-    fire_due_tasks(session).await;
+///
+/// `idle_wake` 为 true 表示用户正在提示符前打字（只有 `--yes` 会话会走到这里），
+/// 此时需要独占控制台的载荷要推迟到提示符边界执行，见 [`plan_payload`]。
+pub(crate) async fn pump_due_work(session: &mut ReplSession, idle_wake: bool) {
+    fire_due_tasks(session, idle_wake).await;
     run_due_ambient_cycles(session).await;
 }
 
@@ -200,13 +249,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn auto_runnable_blocks_session_ending_payloads() {
+    fn payload_plan_blocks_session_ending_slash_commands() {
         // 用户能登记，泵不能照跑——否则会话在无人操作时自己退出
         for cmd in ["/exit", "/quit", "/q", "/Q", "/quit --force"] {
-            assert!(!auto_runnable(cmd), "{cmd} 不该被自动执行");
+            assert_eq!(
+                plan_payload(cmd, false),
+                Payload::EndSession,
+                "{cmd} 不该被自动执行"
+            );
         }
         for cmd in ["/review", "/status", "/tasks", "/loop 5m /status"] {
-            assert!(auto_runnable(cmd), "{cmd} 应可自动执行");
+            assert_eq!(plan_payload(cmd, false), Payload::Slash(cmd));
+        }
+    }
+
+    /// 自然语言载荷按提示词执行（与 pi 的调度载荷同义），不能被当「未知命令」丢掉；
+    /// 提示词里出现 exit 也只是普通文本，不该套用结束会话的守卫
+    #[test]
+    fn payload_plan_treats_plain_text_as_prompt() {
+        assert_eq!(
+            plan_payload("检查构建是否通过", true),
+            Payload::Prompt("检查构建是否通过")
+        );
+        assert_eq!(
+            plan_payload("exit 之后总结一下", true),
+            Payload::Prompt("exit 之后总结一下")
+        );
+    }
+
+    /// 需要独占控制台的命令只在空闲唤醒时推迟：那时 rustyline 握着控制台，
+    /// 后台再读 stdin / 切 raw 模式会抢同一个输入缓冲
+    #[test]
+    fn payload_plan_defers_console_commands_only_while_idle() {
+        for cmd in ["/resume", "/resume last", "/model gpt-4o"] {
+            assert_eq!(plan_payload(cmd, true), Payload::NeedsConsole, "{cmd}");
+            assert_eq!(plan_payload(cmd, false), Payload::Slash(cmd), "{cmd}");
         }
     }
 
@@ -318,7 +395,11 @@ mod tests {
             .next_run = Some((chrono::Utc::now() - chrono::Duration::seconds(5)).to_rfc3339());
 
         assert!(!session.plan_mode);
-        assert_eq!(fire_due_tasks(&mut session).await, 1, "到点任务应触发一次");
+        assert_eq!(
+            fire_due_tasks(&mut session, false).await,
+            1,
+            "到点任务应触发一次"
+        );
         assert!(
             session.plan_mode,
             "载荷 /plan 必须真的被执行——只计数不执行就是原缺陷"
@@ -341,7 +422,7 @@ mod tests {
 
         // 未到点的任务不会被顺带执行
         let before = session.plan_mode;
-        assert_eq!(fire_due_tasks(&mut session).await, 0);
+        assert_eq!(fire_due_tasks(&mut session, false).await, 0);
         assert_eq!(session.plan_mode, before, "未到点不应再动状态");
     }
 

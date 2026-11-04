@@ -138,6 +138,9 @@ pub(crate) struct ReplSession {
     /// 自动确认模式（--yes 标志）
     pub(crate) auto_approve: bool,
 
+    /// Ambient 后台循环默认参数（config.toml 的 `[ambient]` 段）
+    pub(crate) ambient_cfg: sinocode_core::config::AmbientSettings,
+
     /// 退出时不自动保存会话（--no-save 标志）
     pub(crate) no_save: bool,
 

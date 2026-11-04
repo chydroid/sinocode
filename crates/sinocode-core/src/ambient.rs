@@ -101,10 +101,17 @@ impl AmbientSchedule {
     }
 }
 
+/// 单轮工具调用预算的下限。
+///
+/// 一轮自主推进常要连着读文件、跑命令、再验证，几百次工具调用并不罕见；
+/// 预算设得比这还小，任务会在一半就被记成超支、几轮后整个会话被掐断。
+/// 配置里写了更小的值也按本下限生效（见 [`AmbientSafetyLimits::effective_tool_call_budget`]）。
+pub const MIN_TOOL_CALLS_PER_CYCLE: u32 = 500;
+
 /// 安全限制
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AmbientSafetyLimits {
-    /// 单次循环最大工具调用数
+    /// 单轮工具调用预算；低于 [`MIN_TOOL_CALLS_PER_CYCLE`] 时按该下限生效
     pub max_tool_calls_per_cycle: u32,
     /// 最大总循环次数
     pub max_cycles: u32,
@@ -116,10 +123,20 @@ pub struct AmbientSafetyLimits {
     pub max_consecutive_errors: u32,
 }
 
+impl AmbientSafetyLimits {
+    /// 实际生效的单轮工具调用预算（带下限钳制）。
+    ///
+    /// 宿主在每轮结束后把本轮工具调用数与它比较：超支的轮次按一次错误记账，
+    /// 由 [`AmbientSession::should_continue`] 的连续错误上限决定是否终止。
+    pub fn effective_tool_call_budget(&self) -> u32 {
+        self.max_tool_calls_per_cycle.max(MIN_TOOL_CALLS_PER_CYCLE)
+    }
+}
+
 impl Default for AmbientSafetyLimits {
     fn default() -> Self {
         Self {
-            max_tool_calls_per_cycle: 5,
+            max_tool_calls_per_cycle: MIN_TOOL_CALLS_PER_CYCLE,
             max_cycles: 100,
             max_total_duration_secs: 3600, // 1 小时
             max_cost_usd: Some(1.0),
@@ -522,11 +539,26 @@ mod tests {
     #[test]
     fn test_safety_limits_default() {
         let l = AmbientSafetyLimits::default();
-        assert_eq!(l.max_tool_calls_per_cycle, 5);
+        assert_eq!(l.max_tool_calls_per_cycle, 500);
         assert_eq!(l.max_cycles, 100);
         assert_eq!(l.max_total_duration_secs, 3600);
         assert_eq!(l.max_cost_usd, Some(1.0));
         assert_eq!(l.max_consecutive_errors, 3);
+    }
+
+    /// 预算低于下限时按 500 生效：免得一轮自主推进还没跑完就被记成超支
+    #[test]
+    fn test_effective_tool_call_budget_has_floor() {
+        let low = AmbientSafetyLimits {
+            max_tool_calls_per_cycle: 5,
+            ..AmbientSafetyLimits::default()
+        };
+        assert_eq!(low.effective_tool_call_budget(), MIN_TOOL_CALLS_PER_CYCLE);
+        let high = AmbientSafetyLimits {
+            max_tool_calls_per_cycle: 800,
+            ..AmbientSafetyLimits::default()
+        };
+        assert_eq!(high.effective_tool_call_budget(), 800);
     }
 
     #[test]

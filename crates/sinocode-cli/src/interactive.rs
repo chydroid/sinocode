@@ -251,7 +251,7 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
             // 提示符边界：终端此刻空闲，先把到点的定时任务与 ambient 轮次排空。
             // 默认会话里一轮推理的审批提示要走 stdin 读答案，只有在这里执行才不会
             // 和读线程持有的控制台互相抢字符（见 `pump::idle_wake_allowed`）。
-            pump::pump_due_work(session).await;
+            pump::pump_due_work(session, false).await;
             println!("{}", divider);
             reader.readline(colored_repl_prompt(in_multiline));
             awaiting_input = true;
@@ -270,8 +270,9 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
         };
         let ev = match waited {
             Waited::Wake => {
-                // 跑完这一轮后台工作；用户那半行输入仍在读线程里，继续等它
-                pump::pump_due_work(session).await;
+                // 跑完这一轮后台工作；用户那半行输入仍在读线程里，继续等它。
+                // 空闲唤醒时 rustyline 握着控制台，需要独占控制台的载荷会推迟执行。
+                pump::pump_due_work(session, true).await;
                 continue;
             }
             Waited::Input(Some(ev)) => ev,
@@ -451,6 +452,10 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
             }
         }
     }
+
+    // 输入线程收尾：把队列里最后一次 AddHistory/SaveHistory 落盘，再关通道并 join。
+    // 主循环里的历史保存是异步投递的，不 join 的话进程退出可能抢在写盘之前。
+    reader.shutdown(&history_path);
 
     // 会话结束，自动保存到持久化存储（防止数据丢失）
     // 仅在 --no-save 未设置时保存
