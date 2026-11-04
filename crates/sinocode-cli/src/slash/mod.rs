@@ -20,6 +20,18 @@ use plugin::*;
 
 use session::*;
 
+/// `/ambient` 的目标参数：`args` 是 "/ambient" 之后的全部文本（含子命令），
+/// 必须剔掉子命令本身，否则 `/ambient start 等待构建` 的目标会变成
+/// 「start 等待构建」，泵每轮注入的提示词都带一个多余首词。
+fn ambient_objective(args: &str, sub_cmd: &str) -> String {
+    args.trim()
+        .strip_prefix(sub_cmd)
+        .map(str::trim)
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or("继续当前任务")
+        .to_string()
+}
+
 pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
     let parts: Vec<&str> = cmd.splitn(2, ' ').collect();
     let mut command = parts[0];
@@ -700,12 +712,9 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
             };
             match sub_cmd {
                 "start" | "s" => {
-                    // 默认配置：每 300 秒（5 分钟）循环一次，最多 10 次
-                    let objective = if args.is_empty() {
-                        "继续当前任务".to_string()
-                    } else {
-                        args.to_string()
-                    };
+                    // 默认配置与 AmbientSafetyLimits::default 一致：5 分钟一轮、
+                    // 最多 100 轮 / 累计 1 小时，成本 $1.00 或连续 3 轮出错即停
+                    let objective = ambient_objective(args, sub_cmd);
                     let session_id = session
                         .session_id
                         .clone()
@@ -2069,3 +2078,18 @@ fn draw_session_picker(
 // ─────────────────────────────────────────────────────────────────────────────
 // 辅助函数：退出前暂停，防止双击 exe 时窗口闪退
 // ─────────────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::ambient_objective;
+
+    /// 回归：`/ambient start <目标>` 的子命令不能被当成目标的一部分，
+    /// 否则泵每轮注入的提示词都是「目标：start ...」。
+    #[test]
+    fn ambient_objective_strips_the_subcommand() {
+        assert_eq!(ambient_objective("start 等待构建", "start"), "等待构建");
+        assert_eq!(ambient_objective("s 盯日志", "s"), "盯日志");
+        assert_eq!(ambient_objective("start", "start"), "继续当前任务");
+        assert_eq!(ambient_objective("start   ", "start"), "继续当前任务");
+    }
+}

@@ -274,6 +274,11 @@ pub fn parse_interval(s: &str) -> Result<Duration, String> {
         // P7.3f: unreachable! 改为返回错误，避免未来扩展 unit 时 panic
         _ => return Err(format!("未知的间隔单位: {}（仅支持 s/m/h/d）", unit)),
     };
+    // 0 秒间隔在宿主里是永不满足的到期条件（next_run 恒等于触发时刻），
+    // REPL 泵按「最早到期」武装定时器时会把空闲唤醒变成紧循环。
+    if secs == 0 {
+        return Err("间隔至少 1 秒".to_string());
+    }
     Ok(Duration::from_secs(secs))
 }
 
@@ -653,6 +658,9 @@ mod tests {
     fn test_parse_interval_invalid() {
         assert!(parse_interval("").is_err());
         assert!(parse_interval("5x").is_err());
+        // 0 秒会让宿主永远处于「已到期」，空闲唤醒变成紧循环
+        assert!(parse_interval("0s").is_err());
+        assert!(parse_interval("0m").is_err());
     }
 
     #[test]
