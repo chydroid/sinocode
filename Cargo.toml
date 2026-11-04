@@ -157,6 +157,26 @@ sinocode-sandbox = { path = "crates/sinocode-sandbox" }
 sinocode-plugins = { path = "crates/sinocode-plugins" }
 
 # =============================================================================
+# 依赖补丁：tao Windows 事件循环共享句柄 Rc → Arc
+# =============================================================================
+# 闪退根因（v1.0.528 / v1.0.544 两次同型 0xC000001D，minidump 取证已定位到指令级）：
+#   tauri-runtime-wry 的 `unsafe impl Send + Sync for Context` 让 AppHandle 可在
+#   tokio 工作线程上克隆，而 Context 内含 tao 的
+#   `EventLoopRunnerShared<T> = Rc<EventLoopRunner<T>>`（非原子计数）。跨线程
+#   `incq (%rsi)` 与普通 `lock incq` 并发 → 丢增量 → strong 计数低于真实引用数并
+#   最终回绕成 usize::MAX → 下一次 `<Context as Clone>::clone` 命中溢出守卫
+#   `mov ecx,7; int 0x29`（__fastfail）→ 进程直接消失，无 panic、无 Rust 栈可捕。
+#   上游追踪：tauri#15408（open，同签名）、tao#1290（Rc→Arc，已关闭未合并）、
+#   tauri#15411（open，计划进 2.13）。我们用的 2.12.5/2.12.3/0.37.2 已是 2.x 最新，
+#   无升级即修复的版本，故本地打补丁。
+# 补丁内容：third_party/tao-patched/SinoCode-PATCH.diff，共 4 行（Rc→Arc 及导入）。
+#   EventLoopRunner 内部仍只被事件循环线程使用，补丁只把引用计数变成原子，
+#   不引入任何跨线程数据访问。
+# 摘除条件：上游合并 tauri#15411 并发布可升级版本后，删除本段与 third_party/tao-patched。
+[patch.crates-io]
+tao = { path = "third_party/tao-patched" }
+
+# =============================================================================
 # 全局 Profile 配置
 # =============================================================================
 [profile.release]
