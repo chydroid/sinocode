@@ -353,14 +353,15 @@ impl AgentLoop {
                                         }
                                         Err(_) => {
                                             tracing::warn!(
-                                                "工具参数 JSON 解析失败且无法修复: {} (工具: {})",
+                                                "工具参数在流式传输中被截断/损坏，拒绝执行: {} (工具: {})",
                                                 e,
                                                 tc.function.name
                                             );
-                                            let parse_err = format!(
-                                                "工具参数 JSON 解析失败且无法修复: {}。请检查参数格式后重新调用。",
-                                                e
-                                            );
+                                            let parse_err =
+                                                crate::agent::truncated_tool_arguments_message(
+                                                    &tc.function.name,
+                                                    &e.to_string(),
+                                                );
                                             self.messages
                                                 .push(ChatMessage::tool_result(&tc.id, &parse_err));
                                             self.emit_tool_finished_failed(
@@ -375,13 +376,13 @@ impl AgentLoop {
                                     }
                                 } else {
                                     tracing::warn!(
-                                        "工具参数 JSON 解析失败且无法修复: {} (工具: {})",
+                                        "工具参数在流式传输中被截断/损坏，拒绝执行: {} (工具: {})",
                                         e,
                                         tc.function.name
                                     );
-                                    let parse_err = format!(
-                                        "工具参数 JSON 解析失败且无法修复: {}。请检查参数格式后重新调用。",
-                                        e
+                                    let parse_err = crate::agent::truncated_tool_arguments_message(
+                                        &tc.function.name,
+                                        &e.to_string(),
                                     );
                                     self.messages
                                         .push(ChatMessage::tool_result(&tc.id, &parse_err));
@@ -611,13 +612,13 @@ impl AgentLoop {
                                 }
                                 Err(_) => {
                                     tracing::warn!(
-                                        "工具参数 JSON 解析失败且无法修复: {} (工具: {})",
+                                        "工具参数在流式传输中被截断/损坏，拒绝执行: {} (工具: {})",
                                         e,
                                         tc.function.name
                                     );
-                                    let parse_err = format!(
-                                        "工具参数 JSON 解析失败且无法修复: {}。请检查参数格式后重新调用。",
-                                        e
+                                    let parse_err = crate::agent::truncated_tool_arguments_message(
+                                        &tool_name,
+                                        &e.to_string(),
                                     );
                                     self.messages
                                         .push(ChatMessage::tool_result(&call_id, &parse_err));
@@ -631,13 +632,13 @@ impl AgentLoop {
                             }
                         } else {
                             tracing::warn!(
-                                "工具参数 JSON 解析失败且无法修复: {} (工具: {})",
+                                "工具参数在流式传输中被截断/损坏，拒绝执行: {} (工具: {})",
                                 e,
                                 tc.function.name
                             );
-                            let parse_err = format!(
-                                "工具参数 JSON 解析失败且无法修复: {}。请检查参数格式后重新调用。",
-                                e
+                            let parse_err = crate::agent::truncated_tool_arguments_message(
+                                &tool_name,
+                                &e.to_string(),
                             );
                             self.messages
                                 .push(ChatMessage::tool_result(&call_id, &parse_err));

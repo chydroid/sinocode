@@ -79,15 +79,33 @@ fn approval_threshold_tightens_to_medium_when_low_risk_off() {
     );
 }
 
-// ── JSON 截断修复（try_fix_truncated_json 原 doctest 迁移而来）──
+// ── JSON 修复（try_fix_truncated_json）──
+//
+// 会话实证 session_202611042048359350000：旧实现会把流式传输中被截断的
+// 工具参数「逐步回退 + 补括号」救成合法但缺参的 JSON（write_file 的
+// content / edit_file 的 new_str 丢失），导致模型连续 47 次原样重试。
+// 现在只放行「原样合法 JSON」与 `"key"::` 双冒号笔误，截断一律拒绝执行。
 
 #[test]
-fn try_fix_truncated_json_completes_unclosed_object() {
-    // 截断了最后的闭合 }：{"path": "/foo", "line": 1
-    let fixed =
-        try_fix_truncated_json(r#"{"path": "/foo", "line": 1"#).expect("未闭合对象应当可被补全");
-    // 修复结果必须是合法 JSON
-    serde_json::from_str::<serde_json::Value>(&fixed).expect("修复产物必须是合法 JSON");
+fn try_fix_truncated_json_refuses_truncated_object() {
+    // 截断了最后的闭合 }：{"path": "/foo", "line": 1 —— 属于「数据被截断」，
+    // 不允许补全成看似完整、实则可能缺后续键的对象。
+    assert_eq!(
+        try_fix_truncated_json(r#"{"path": "/foo", "line": 1"#),
+        None
+    );
+}
+
+#[test]
+fn try_fix_truncated_json_refuses_truncated_content_value() {
+    // 真实事故形态：write_file 的 content（长文）在流式传输中被截断在末尾。
+    let truncated = "{\"file_path\":\"D:/x.md\", \"content\":\"# Performance Analysis\\n\\n> 生成";
+    assert_eq!(try_fix_truncated_json(truncated), None);
+    // edit_file 的 new_str 被截断同理
+    assert_eq!(
+        try_fix_truncated_json(r#"{"file_path":"D:/x.md", "old_str":"abc""#),
+        None
+    );
 }
 
 #[test]

@@ -194,12 +194,19 @@ pub fn is_length_stop(reason: &str) -> bool {
 //   ① 半截 assistant 文本被当成完整回复入库（会话实证：句子停在「现在改 handle_event：」）；
 //   ② 流中途被打断的空/残缺工具调用没被过滤，照常执行并报错。
 // 这两处的后果都是「模型以为自己说完/调用过了」，历史里留下与实际不符的记录。
-pub const TRUNCATED_FINISH_REASONS: [&str; 5] = [
+// v1.0.547：新增 `tool_arguments_truncated` —— `collect_stream` 收尾处用
+// `check_finished_tool_arguments` 判出「本轮工具调用的参数文本在流式传输中
+// 被截断/损坏」时设置该哨兵。它与 length 同样是「输出被外力截断」，但更精确
+// 地指向工具参数本身，让 `step_decide` 能给出针对性的失败反馈。
+// 会话实证 session_202611042048359350000：write_file 的 content 被截断后被
+// 旧 repair 补成合法却缺参的对象，模型连续 47 次原样重试。
+pub const TRUNCATED_FINISH_REASONS: [&str; 6] = [
     "length",
     "max_tokens",
     "max_output_tokens",
     "stream_interrupted",
     "stream_idle_timeout",
+    "tool_arguments_truncated",
 ];
 
 pub fn is_output_truncated_stop(reason: Option<&str>) -> bool {

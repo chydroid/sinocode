@@ -1106,21 +1106,49 @@ pub struct FunctionCall {
 }
 
 // =============================================================================
-// 工具调用参数修复
+// 工具调用参数修复 / 完整性判定
 // =============================================================================
 
-/// 修复工具调用参数中被截断的 JSON
+/// 判定一串「已完成」的 tool_call `arguments` 文本是否为完整、合法的 JSON 对象。
 ///
-/// 流式响应中断（网络错误 / 超时 / 达到 max_tokens）可能导致 tool_call 的
-/// `arguments` 被截断（如缺少闭合的 `}`）。无效 JSON 会被 API 服务端拒绝，
-/// 返回 HTTP 400 "Invalid request parameters"；且该消息持久化在会话历史中，
-/// 导致后续每次重试携带同样的损坏数据而持续失败。
+/// 对标 Pi `parseToolCallArguments`（`packages/ai/src/utils/json-parse.ts:106`）：
+/// 一次工具调用**结束后**，它的参数文本必须是原样可直接解析的 JSON 对象；
+/// 任何靠补后缀、截断前缀「救」出来的合法 JSON 都可能是**语义不完整**的
+/// （例如 `{"file_path":"x", "content":"<长文>"` 被补成
+/// `{"file_path":"x", "content":"<长文>"}`，或回退成 `{"file_path":"x"}`），
+/// 一旦拿去执行就会静默写入半截内容 / 缺参报错，模型随后反复原样重试。
 ///
-/// 修复策略：
-/// 1. 空字符串 → `{}`（部分 API 拒绝空字符串参数）；
-/// 2. 合法 JSON → 原样返回；
-/// 3. 截断 JSON → 依次尝试补全常见闭合后缀（`}`、`"}`、`"]}` 等）；
-/// 4. 无法修复 → `{}`（保持 tool_call 与 tool 消息的配对完整，请求仍可发出）。
+/// 返回 `Ok(())` 仅表示「文本本身完整合法，可安全执行」；`Err` 表示数据已在
+/// 流式传输中被截断/损坏，调用方**不得执行**，应整批失败并让模型重发。
+pub fn check_finished_tool_arguments(args: &str) -> Result<(), String> {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return Err("参数文本为空".to_string());
+    }
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(v) if v.is_object() => Ok(()),
+        Ok(_) => Err("参数不是 JSON 对象".to_string()),
+        Err(e) => Err(format!("参数 JSON 不完整或非法: {}", e)),
+    }
+}
+
+/// 清洗会话历史里的 tool_call `arguments`，使其可安全回放到 API 请求。
+///
+/// 流式响应中断（网络错误 / 超时 / 达到 max_tokens）可能让历史消息里的
+/// `arguments` 变成半截 JSON，直接回放会触发 API 400 "Invalid request
+/// parameters"。这里把它归一成合法的空对象 `{}`——**绝不补全成看似完整、
+/// 实则缺参的对象**：
+///
+/// - 补后缀会把 `{"file_path":"x", "content":"<长文>"` 变成合法但 content
+///   被截短的 JSON；下游 `filter_truncated_tool_calls` 只丢 `{}`/`null`，
+///   空参守卫也只看 `object.is_empty()`，于是这个「合法的残缺对象」会一路
+///   通过校验、被真正执行，写坏文件或抛 `content is a required property`。
+/// - 归一为 `{}` 则明确表示「这次没有可用参数」，现有空参守卫 / 截断过滤
+///   会拦下它；配合 [`check_finished_tool_arguments`] 在流式收尾处的整批
+///   失败化，模型能拿到准确反馈而不是反复重试同一组坏参数。
+///
+/// 该函数只用于**历史/请求侧**的协议清洗；当前轮工具调用能否执行，由
+/// `check_finished_tool_arguments` 在 `collect_stream` 收尾时判定。
 pub fn repair_json_arguments(args: &str) -> String {
     let trimmed = args.trim();
     if trimmed.is_empty() {
@@ -1129,20 +1157,11 @@ pub fn repair_json_arguments(args: &str) -> String {
     if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
         return args.to_string();
     }
-    // 截断预览（按字符截取，避免多字节字符边界 panic）
-    let preview: String = trimmed.chars().take(60).collect();
-    for suffix in ["}", "\"}", "\"]}", "\"]", "\""] {
-        let candidate = format!("{}{}", trimmed, suffix);
-        if serde_json::from_str::<serde_json::Value>(&candidate).is_ok() {
-            tracing::warn!(
-                "修复被截断的工具调用参数（补全后缀 {:?}）: {}...",
-                suffix,
-                preview
-            );
-            return candidate;
-        }
-    }
-    tracing::warn!("工具调用参数无法修复，回退为空对象: {}...", preview);
+    let preview: String = trimmed.chars().take(80).collect();
+    tracing::warn!(
+        "工具调用参数在流式传输中被截断/损坏，拒绝补全为残缺对象，回退为空对象: {}...",
+        preview
+    );
     "{}".to_string()
 }
 
@@ -1350,29 +1369,41 @@ mod tests {
             repair_json_arguments(r#"{"path":"E:\\test"}"#),
             r#"{"path":"E:\\test"}"#
         );
-        // 截断：缺少闭合大括号（会话历史索引261的实际损坏形态）
+        // 截断 / 损坏的 JSON 一律回退为 `{}`，绝不补全成「合法但缺参」的残缺对象。
+        // 会话实证：session_202611042048359350000 里 write_file 的
+        // `{"file_path":"...", "content":"<长文>"` 被补 `}` 后 content 丢失，
+        // 变成 `{"file_path":"..."}` 一路通过校验并执行，模型连续 47 次
+        // 拿到 "content is a required property" 反复原样重试。
         assert_eq!(
             repair_json_arguments(r#"{"path":"E:\\develop\\csip-php""#),
-            r#"{"path":"E:\\develop\\csip-php"}"#
+            "{}"
         );
-        // 截断：缺少引号和大括号
-        assert_eq!(
-            repair_json_arguments(r#"{"path":"E:\\test"#),
-            r#"{"path":"E:\\test"}"#
-        );
-        // 截断：数组值缺少闭合
-        assert_eq!(
-            repair_json_arguments(r#"{"files":["a.txt","b.txt"#),
-            r#"{"files":["a.txt","b.txt"]}"#
-        );
-        // 截断：值未闭合（补全引号后仍可修复）
-        assert_eq!(
-            repair_json_arguments(r#"{"path": "unclosed"#),
-            r#"{"path": "unclosed"}"#
-        );
-        // 无法修复（结构性语法错误）→ {}
+        assert_eq!(repair_json_arguments(r#"{"path":"E:\\test"#), "{}");
+        assert_eq!(repair_json_arguments(r#"{"files":["a.txt","b.txt"#), "{}");
+        assert_eq!(repair_json_arguments(r#"{"path": "unclosed"#), "{}");
+        // 结构性语法错误 → {}
         assert_eq!(repair_json_arguments(r#"{"path" "no-colon"#), "{}");
         assert_eq!(repair_json_arguments("not json at all"), "{}");
+        // 真实事故形态：content 被截断在末尾，补全后缀本会产出「合法但缺参」对象
+        let truncated = "{\"file_path\":\"D:/x.md\", \"content\":\"# Performance";
+        assert_eq!(repair_json_arguments(truncated), "{}");
+    }
+
+    #[test]
+    fn test_check_finished_tool_arguments() {
+        // 完整合法对象 → 可执行
+        assert!(check_finished_tool_arguments(r#"{"file_path":"D:/x.md","content":"ok"}"#).is_ok());
+        // 空 / 非对象 / 截断 → 拒绝执行
+        assert!(check_finished_tool_arguments("").is_err());
+        assert!(check_finished_tool_arguments("   ").is_err());
+        assert!(check_finished_tool_arguments("null").is_err());
+        assert!(check_finished_tool_arguments("[]").is_err());
+        assert!(check_finished_tool_arguments(r#"{"file_path":"D:/x.md""#).is_err());
+        let truncated = "{\"file_path\":\"D:/x.md\",\"content\":\"# Sino";
+        assert!(check_finished_tool_arguments(truncated).is_err());
+        // 关键回归：一个「合法但缺必填参数」的对象仍算文本完整（由 schema 校验拦截），
+        // 但被截断后补 `}` 得到的残缺对象必须在这里被识别为不完整。
+        assert!(check_finished_tool_arguments(r#"{"file_path":"D:/x.md"}"#).is_ok());
     }
 
     fn parse_delta(json: &str) -> ToolCallDelta {
@@ -1465,8 +1496,9 @@ mod tests {
         let args = &request.messages[0].tool_calls.as_ref().unwrap()[0]
             .function
             .arguments;
-        // 构造请求时自动补全闭合大括号
-        assert_eq!(args, r#"{"path":"E:\\develop\\csip-php"}"#);
+        // 截断/损坏的 JSON 归一为 `{}`（合法且能安全回放给 API），
+        // 绝不补全成「合法但缺参」的残缺对象被执行（见 repair_json_arguments）。
+        assert_eq!(args, "{}");
     }
 
     #[test]

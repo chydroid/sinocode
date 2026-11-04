@@ -414,28 +414,43 @@ impl AgentLoop {
             && sinocode_models::overflow_detect::is_output_truncated_stop(finish_reason.as_deref())
         {
             let total = tool_calls.len();
+            // 工具参数截断是比「输出长度上限」更精确的归因：参数在流式传输中
+            // 断在半截 JSON，旧 repair 会把它补成合法却缺参的对象继续执行。
+            // 给模型一个**不同于**"content is a required property"的明确信号，
+            // 才能打断「原样重发同一组坏参数」的死循环（session_202611042048359350000
+            // 里连续 47 次）。
+            let arguments_truncated = finish_reason.as_deref() == Some("tool_arguments_truncated");
             warn!(
-                "输出在长度上限处被截断（finish_reason={:?}），同批 {} 个工具调用全部失败化、均不执行",
-                finish_reason, total
+                "输出被截断（finish_reason={:?}，参数截断={}），同批 {} 个工具调用全部失败化、均不执行",
+                finish_reason, arguments_truncated, total
             );
             let snapshot: Vec<(String, String)> = tool_calls
                 .iter()
                 .map(|tc| (tc.id.clone(), tc.function.name.clone()))
                 .collect();
             for (id, name) in &snapshot {
-                self.emit_tool_finished_failed(
-                    id,
-                    name,
-                    format!("响应在输出长度上限处被截断，参数可能不完整，工具 {name} 未执行"),
-                    true,
-                )
-                .await;
-                let feedback = format!(
-                    "【系统提示】工具调用 \"{name}\" 未执行：上一轮响应命中输出长度上限（finish_reason=length），\
+                let short_reason = if arguments_truncated {
+                    format!("工具 {name} 的参数在流式传输中被截断/损坏，未执行")
+                } else {
+                    format!("响应在输出长度上限处被截断，参数可能不完整，工具 {name} 未执行")
+                };
+                self.emit_tool_finished_failed(id, name, short_reason, true)
+                    .await;
+                let feedback = if arguments_truncated {
+                    format!(
+                        "【系统提示】工具调用 \"{name}\" 未执行：上一轮该调用的 **arguments 文本在流式传输中途被截断**（不是你漏传了参数，是数据没传完）。\
+本批共 {total} 个调用的参数都可能不完整，因此整批未执行，请勿假设任何调用已经生效，也不要原样重发同一组参数。\
+请重新发起：① 单次只调用 1 个工具，且把参数拆到最小；② 写大段内容时，先用一次调用写文件头部，再用 edit_file 分多次追加，\
+避免把整篇文档塞进一次 write_file 的 content；③ 若仍需一次写完，先缩短 content、确保参数 JSON 完整闭合后再提交。"
+                    )
+                } else {
+                    format!(
+                        "【系统提示】工具调用 \"{name}\" 未执行：上一轮响应命中输出长度上限（finish_reason=length），\
 同批共 {total} 个调用的参数都可能被截断（即使 JSON 看似完整也可能静默缺参），因此本批全部未执行，\
 请勿假设任何调用已经生效。请重新发起：① 一次只发最关键的调用、减少同批数量；\
 ② 大段内容先用 write_file 落盘而不是塞进参数；③ 确保参数完整后再提交。"
-                );
+                    )
+                };
                 self.messages.push(ChatMessage::tool_result(id, &feedback));
                 self.log_entry(LogEntry::ToolResult {
                     tool_call_id: id.clone(),

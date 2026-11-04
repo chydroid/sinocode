@@ -829,27 +829,47 @@ impl AgentLoop {
             warnings_collected.push(msg);
         }
 
-        // ── 工具参数丢失诊断 ──
-        // 会话记录里成批出现过「工具调用只带 id 与工具名、arguments 为空」的失败
-        // （同一网关的 GLM 模型，search_files / read_file / run_command 共 13 次），
-        // 执行器只能回「缺少必需参数」，模型下一轮重发才对。但丢失发生在哪一层
-        // （模型没给参数 / 参数增量在 SSE 解析时被丢弃 / 模型给的 JSON 非法被回退成
-        // `{}`）当时无法判定——GUI 与 CLI 默认日志级别是 error，链路上的 `warn!`
-        // 根本不落盘。这里把三种形态合成一条 Warning 事件（随会话事件持久化），
-        // 下次复发即可据此直接定位。
+        // ── 工具参数完整性闸门（对标 Pi `parseToolCallArguments` + `stopReason=length` 批处理）──
+        //
+        // 会话实证 session_202611042048359350000（20:48）：模型想写一份很长的
+        // performance-analysis.md，write_file 的 `content` 在流式传输中被截断，
+        // 旧逻辑用 `repair_json_arguments` 补 `}` 把半截串「救」成合法 JSON
+        // （`{"file_path":"..."}`，或 content 被截短的合法对象）。因为补出来的
+        // JSON **语法合法**，它能通过 `arg_diags`、`filter_truncated_tool_calls`
+        // （只丢空/`{}`/`null`）、空参守卫，一路走到执行器才报
+        // `"content" is a required property`；模型据此连续 **47 次** 原样重发同一组
+        // 坏参数，任务彻底卡死。edit_file 缺 `new_str` 同理（13 次）。
+        //
+        // Pi 的做法是：一次工具调用结束后，参数文本必须**原样**是完整合法 JSON；
+        // 截断/损坏一律不 salvage、不执行，同批调用整批失败并把原始文本回给模型
+        // （`json-parse.ts:106` 的 `argumentsError` + `agent-loop.ts` 的
+        // `failToolCallsFromTruncatedMessage`）。这里复用现成的
+        // `step_decide` 批处理失败化分支：把 finish_reason 标成
+        // `tool_arguments_truncated`（已登记进 `TRUNCATED_FINISH_REASONS`），
+        // `step_decide` 会为同批每个调用补失败 tool_result、不执行任何调用，
+        // 并明确提示模型「参数没传完、拆小调用重发」，从根上打断重试死循环。
         let mut arg_diags: Vec<String> = Vec::new();
+        let mut arguments_truncated = false;
         for tc in &tool_calls {
             let raw = tc.function.arguments.trim();
-            if raw.is_empty() {
-                if self.tool_accepts_parameters(&tc.function.name) {
-                    arg_diags.push(format!("{} 未收到任何参数增量", tc.function.name));
+            // 使用 models 层的**共享**判定，避免本处与执行层各自漂移。
+            // 空串 / 非对象 / 非法 JSON 都算「传输中被截断或模型没给全」。
+            if let Err(reason) = sinocode_models::types::check_finished_tool_arguments(raw) {
+                // 判定「数据确实丢了」的两条互不依赖工具快照的充分条件：
+                // ① 该工具本应带参数（properties 非空）却拿到空/残缺参数；
+                // ② 参数文本以 `{`/`[` 开头却解析失败——这必然是被截断/损坏的
+                //    JSON 结构，与工具是否需要参数无关（工具清单为空/未同步时
+                //    也能拦住，避免像旧逻辑那样悄悄补 `}` 后照常执行）。
+                // 零参数工具偶然出现的 `"null"` / 纯文本等不会被误报。
+                let looks_like_object = raw.starts_with('{') || raw.starts_with('[');
+                if self.tool_accepts_parameters(&tc.function.name) || looks_like_object {
+                    arguments_truncated = true;
+                    let preview: String = raw.chars().take(120).collect();
+                    arg_diags.push(format!(
+                        "{} 参数在流式传输中被截断/损坏（{}），原始片段：{}",
+                        tc.function.name, reason, preview
+                    ));
                 }
-            } else if serde_json::from_str::<serde_json::Value>(raw).is_err() {
-                let preview: String = raw.chars().take(120).collect();
-                arg_diags.push(format!(
-                    "{} 参数不是合法 JSON，将被回退为空对象；原始片段：{}",
-                    tc.function.name, preview
-                ));
             }
         }
         let sse_drops =
@@ -876,6 +896,19 @@ impl AgentLoop {
                 .is_err()
             {
                 warn!("[工具参数诊断] 事件通道已满，仅记入日志: {}", summary);
+            }
+        }
+        if arguments_truncated {
+            // 复用 `step_decide` 的「输出被截断，同批工具调用全部失败化」分支。
+            // 只在本轮确实产出过工具调用时覆盖 finish_reason——没有工具调用就
+            // 没有需要拦下的执行，正常正文收尾不应被误标成中断。
+            if !tool_calls.is_empty() {
+                warn!(
+                    "检测到 {} 个工具调用的参数在流式传输中被截断，整批失败化、均不执行（原 finish_reason={:?}）",
+                    tool_calls.len(),
+                    finish_reason
+                );
+                finish_reason = Some("tool_arguments_truncated".to_string());
             }
         }
 

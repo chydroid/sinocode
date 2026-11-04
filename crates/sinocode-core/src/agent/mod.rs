@@ -84,28 +84,32 @@ use tracing::{debug, error, info, trace, warn};
 // JSON 修复辅助函数
 // =============================================================================
 
-/// 尝试修复截断的 JSON 字符串
+/// 尝试修复「模型笔误」型的 JSON 字符串；**不修复被截断的参数**。
 ///
-/// 当流式响应中断或模型输出被截断时，JSON 参数可能不完整。
-/// 此函数通过分析括号/引号配对来尝试补全缺失的闭合符。
+/// 对标 Pi `parseToolCallArguments`（`packages/ai/src/utils/json-parse.ts:106`）：
+/// 一次工具调用**结束后**，参数文本必须原样是完整合法的 JSON；靠补后缀、
+/// 截前缀救出来的「合法」JSON 往往语义不完整（content 被截短 / 缺
+/// new_str），拿去执行会静默写坏文件或抛缺参错误，模型随后反复原样重试。
 ///
-/// # 示例
-/// ```text
-/// // 截断的 JSON: {"path": "/foo", "line": 1
-/// // 修复后: {"path": "/foo", "line": 1}
-/// ```
+/// 会话实证 session_202611042048359350000：旧实现把
+/// `{"file_path":"...", "content":"<长文>"` 逐步回退 + 补括号，救成
+/// `{"file_path":"..."}` 或 content 被截短的合法对象，导致 write_file
+/// 连续 47 次报 `"content" is a required property`、任务卡死。
 ///
-/// 该函数原为 `mod agent` 私有；子代理循环与 TUI 循环复用同一修复口径后
-/// 提为 `pub`。其行为由 `mod tests::try_fix_truncated_json_*` 单测覆盖。
-/// 此处用 `text` 避免每个 doctest 单独编译成 crate 触发 Windows
-/// `ERROR_PIPE_BUSY`（Os code 231）。
+/// 因此这里只保留两类**不丢数据**的修复：
+/// 1. 原样合法 JSON → 直接返回；
+/// 2. `"key"::` 双冒号笔误 → 折叠为 `"key":`（纯 ASCII、整体重解析成功才返回）。
+///
+/// 对于「截断/不完整」的 JSON 一律返回 `None`，由各调用点（主循环串行/并发
+/// 分支、子代理、TUI）把「参数在流式传输中被截断、未执行」作为工具结果回给
+/// 模型，配合 `collect_stream` 收尾处的整批失败化打断重试死循环。
 pub fn try_fix_truncated_json(input: &str) -> Option<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    // 如果已经是有效的 JSON，直接返回
+    // 原样合法 JSON：直接放行（不改动任何字节）。
     if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
         return Some(trimmed.to_string());
     }
@@ -113,8 +117,8 @@ pub fn try_fix_truncated_json(input: &str) -> Option<String> {
     // 双冒号笔误修复：模型偶发把 "key": 写成 "key"::（v1.0.506 会话实测，
     // deepseek 流式输出 read_file 参数时出现 "estimate"::）。只折叠紧跟在
     // 引号后的 `::`——字符串值内部的 ::（如 "a::b"）前面不是引号，不受影响；
-    // 合法 JSON 在上方已提前返回，这里折叠后必须整体重解析成功才返回，
-    // 失败则继续走下方的截断补全。纯 ASCII 替换，无字符边界问题。
+    // 合法 JSON 在上方已提前返回，这里折叠后必须整体重解析成功才返回。
+    // 纯 ASCII 替换，无字符边界问题。
     if trimmed.contains("\"::") {
         let collapsed = trimmed.replace("\"::", "\":");
         if serde_json::from_str::<serde_json::Value>(&collapsed).is_ok() {
@@ -122,28 +126,23 @@ pub fn try_fix_truncated_json(input: &str) -> Option<String> {
         }
     }
 
-    // 尝试逐步修复：从后向前删除字符，直到找到有效 JSON
-    // 这处理了 JSON 在任意位置被截断的情况。
-    // 特别注意：必须逐字符（而非逐字节）回退。若工具调用参数含多字节 UTF-8
-    // 字符（中文/emoji，如图片或路径、intent 字段），按字节回退会让 `end` 落在
-    // 字符中间，`&trimmed[..end]` 直接 panic
-    // （实测报错：start byte index 72 is not a char boundary; it is inside '范'）。
-    let mut end = trimmed.len();
-    loop {
-        let candidate = &trimmed[..end];
-        // 尝试补全闭合括号
-        let fixed = complete_json_brackets(candidate);
-        if serde_json::from_str::<serde_json::Value>(&fixed).is_ok() {
-            return Some(fixed);
-        }
-        if end == 0 {
-            break;
-        }
-        // 回退到前一个字符边界（跳过可能被截断的多字节字符）
-        end = trimmed.floor_char_boundary(end - 1);
-    }
-
+    // 截断/不完整的 JSON 不再 salvage：返回 None，让调用方 fail-fast。
     None
+}
+
+/// 工具参数在流式传输中被截断/损坏、且无法安全修复时，回给模型的统一提示。
+///
+/// 与 Pi `argumentsError` 同口径：明确告诉模型「是数据没传完，不是你漏传参数」，
+/// 并要求拆小重发，避免它把半截参数原样重发形成重试死循环
+/// （session_202611042048359350000 中 write_file 连续 47 次即此症状）。
+pub fn truncated_tool_arguments_message(tool_name: &str, parse_err: &str) -> String {
+    format!(
+        "工具 {tool_name} 的参数在流式传输中途被截断/损坏，未执行（解析错误: {parse_err}）。\
+这不是你漏传了某个参数，而是参数 JSON 没传完整。请勿原样重发同一组参数；\
+请重新发起：① 单次只调用 1 个工具、把 content/new_str 等长文本拆到最小；\
+② 写大段内容先写文件头部，再用 edit_file 分多次追加，避免整篇文档塞进一次调用；\
+③ 缩短内容、确保参数 JSON 完整闭合后再提交。"
+    )
 }
 
 /// 工具失败事件的 `error_message` 统一截断口径：超过 `max_chars`（按字符计，
@@ -174,66 +173,6 @@ pub(crate) fn truncate_error_message(msg: &str, max_chars: usize) -> String {
     }
     out.push_str(SUFFIX);
     out
-}
-
-/// 根据括号配对补全 JSON 字符串
-fn complete_json_brackets(input: &str) -> String {
-    let mut result = input.to_string();
-    let chars: Vec<char> = input.chars().collect();
-
-    let mut brace_count: i32 = 0;
-    let mut bracket_count: i32 = 0;
-    let mut in_string = false;
-    let mut escape_next = false;
-    let mut string_char = ' ';
-
-    for &ch in &chars {
-        if escape_next {
-            escape_next = false;
-            continue;
-        }
-        if in_string {
-            if ch == '\\' {
-                escape_next = true;
-                continue;
-            }
-            if ch == string_char {
-                in_string = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => {
-                in_string = true;
-                string_char = ch;
-            }
-            '{' => brace_count += 1,
-            '}' => brace_count -= 1,
-            '[' => bracket_count += 1,
-            ']' => bracket_count -= 1,
-            _ => {}
-        }
-    }
-
-    // 补全缺失的引号
-    if in_string {
-        result.push(string_char);
-    }
-
-    // 补全缺失的右括号/大括号
-    for _ in 0..bracket_count {
-        result.push(']');
-    }
-    for _ in 0..brace_count {
-        result.push('}');
-    }
-
-    // 移除末尾的逗号（无效 JSON）
-    if result.ends_with(',') {
-        result.truncate(result.len() - 1);
-    }
-
-    result
 }
 
 // =============================================================================

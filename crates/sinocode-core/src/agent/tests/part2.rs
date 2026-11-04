@@ -1293,6 +1293,114 @@ async fn test_collect_stream_marks_interrupted_on_clean_end_without_finish_reaso
     );
 }
 
+/// 回归 session_202611042048359350000（20:48，write_file 连续 47 次缺 content）。
+///
+/// 事故链：模型把整篇 performance-analysis.md 塞进 write_file 的 content，
+/// 流式传输中 `delta.function.arguments` 被截断在 `{"file_path":"..."` 处，
+/// 旧 `repair_json_arguments` 补 `}` 把它救成「合法但缺 content」的对象；
+/// 因为语法合法，它能穿过 arg_diags / filter_truncated_tool_calls / 空参守卫，
+/// 一路执行才报 `"content" is a required property`，模型据此反复原样重试。
+///
+/// 修复后：`collect_stream` 收尾用 `check_finished_tool_arguments` 判定参数文本
+/// 是否**原样完整**；截断即把 finish_reason 标为 `tool_arguments_truncated`，
+/// 复用 step_decide 的整批失败化分支（对标 Pi `failToolCallsFromTruncatedMessage`），
+/// 同批调用一个都不执行，并给模型「参数没传完、拆小重发」的明确信号。
+#[tokio::test]
+async fn test_collect_stream_marks_truncated_tool_arguments_as_batch_fail() {
+    use sinocode_models::error::ModelError;
+
+    fn tc_chunk(args: &str, finish_reason: Option<&str>) -> ChatStreamChunk {
+        ChatStreamChunk {
+            id: "chunk-tc".to_string(),
+            model: "mock-model".to_string(),
+            choices: vec![sinocode_models::types::StreamChoice {
+                index: 0,
+                delta: sinocode_models::types::DeltaMessage {
+                    content: None,
+                    tool_calls: Some(vec![sinocode_models::types::ToolCallDelta {
+                        index: 0,
+                        id: Some("call_write_1".to_string()),
+                        name: Some("write_file".to_string()),
+                        arguments: Some(args.to_string()),
+                    }]),
+                    thinking: None,
+                    reasoning_content: None,
+                },
+                finish_reason: finish_reason.map(str::to_string),
+            }],
+            usage: None,
+            thinking_signature: None,
+        }
+    }
+
+    type TestStream = Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>;
+
+    let provider = MockProvider::new_with_text_response("test");
+    let mut agent = create_test_agent(provider);
+
+    // ① 真实事故形态：content 长文被截断，参数文本停在半截 JSON（缺闭合 }）。
+    //    旧逻辑会补 `}` 成 `{"file_path":"..."}` 并照常执行。
+    let truncated_args = "{\"file_path\":\"D:/develop/sinocode/performance-analysis.md\", \"content\":\"# SinoCode 性能分析";
+    let stream: TestStream = Box::new(futures::stream::iter(vec![Ok::<_, ModelError>(tc_chunk(
+        truncated_args,
+        Some("tool_calls"),
+    ))]));
+    let (_content, tool_calls, _usage, _rule, finish_reason) =
+        agent.collect_stream(stream).await.expect("流收集应成功");
+    assert_eq!(
+        tool_calls.len(),
+        1,
+        "截断的调用仍应被收集（随后整批失败化）"
+    );
+    assert_eq!(
+        finish_reason.as_deref(),
+        Some("tool_arguments_truncated"),
+        "参数文本不完整必须标记为整批失败，绝不可放行执行"
+    );
+    assert!(
+        sinocode_models::overflow_detect::is_output_truncated_stop(finish_reason.as_deref()),
+        "该哨兵必须触发 step_decide 的整批失败化"
+    );
+
+    // ② 完整合法的参数不得被误判（正常 write_file 必须仍能执行）。
+    let complete_args = "{\"file_path\":\"D:/x.md\",\"content\":\"# ok\"}";
+    let stream2: TestStream = Box::new(futures::stream::iter(vec![Ok::<_, ModelError>(tc_chunk(
+        complete_args,
+        Some("tool_calls"),
+    ))]));
+    let (_content, _tool_calls, _usage, _rule, finish_reason2) =
+        agent.collect_stream(stream2).await.expect("流收集应成功");
+    assert_eq!(
+        finish_reason2.as_deref(),
+        Some("tool_calls"),
+        "完整参数不应被误标为截断"
+    );
+
+    // ③ 多片段拼接：content 分多次 delta 到达、最终文本完整，不得误判。
+    let fragments = vec![
+        "{\"file_path\":\"D:/x.md\",\"content\":\"# Performance",
+        " Analysis\\n\\n> 生成日期: 2026-11-04\"}",
+    ];
+    let stream3: TestStream = Box::new(futures::stream::iter(
+        fragments
+            .into_iter()
+            .map(|f| Ok::<_, ModelError>(tc_chunk(f, None)))
+            .collect::<Vec<_>>(),
+    ));
+    let (_content, tool_calls3, _usage, _rule, finish_reason3) =
+        agent.collect_stream(stream3).await.expect("流收集应成功");
+    assert_eq!(tool_calls3.len(), 1);
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&tool_calls3[0].function.arguments).is_ok(),
+        "多片段拼接后的完整参数必须可解析"
+    );
+    assert_ne!(
+        finish_reason3.as_deref(),
+        Some("tool_arguments_truncated"),
+        "拼接完整的参数不得被误标为截断"
+    );
+}
+
 /// 测试 Checkpoint Rebuild 增强版的 generate_progress_summary 包含任务树状态
 #[test]
 fn test_generate_progress_summary_includes_task_tree() {
@@ -1667,16 +1775,14 @@ fn test_try_fix_truncated_json_multibyte_no_panic() {
     // 无论是否成功修复，都绝不允许 panic。
     let result = std::panic::catch_unwind(|| try_fix_truncated_json(input));
     assert!(result.is_ok(), "不应 panic");
+    // 新口径：截断/不完整的 JSON 一律拒绝（返回 None），不再 salvage 成残缺对象。
+    assert_eq!(result.unwrap(), None, "截断参数不应被补全后执行");
 
-    // 纯 ASCII 版本仍能正常工作（保证原修复逻辑未被破坏）
+    // 尾部 junk 同样属于「非原样合法 JSON」，按新口径拒绝，避免把
+    // `{"path":"/foo"}junk` 误当成可安全执行的完整参数。
     let ascii = "{\"path\":\"/foo\"}junk";
     let r = try_fix_truncated_json(ascii);
-    // junk 被去掉后得到 {"path":"/foo"} 应为有效 JSON
-    assert_eq!(
-        r.as_deref(),
-        Some("{\"path\":\"/foo\"}"),
-        "应剔除尾部 junk 并修复"
-    );
+    assert_eq!(r, None, "尾部 junk 不应被静默剔除后执行");
 }
 
 /// Bug C3 回归测试：恰好等于阈值的签名不截断
