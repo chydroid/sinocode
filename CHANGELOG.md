@@ -6,6 +6,24 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.547] — 2026-11-04
+
+发布 1.0.546 后的根因修复：流式工具参数被截断后，不再被「补全」成合法却缺参的残缺对象，改为整批失败化并给模型精确回执，打断无限重试死循环。对标 Pi `parseToolCallArguments`（`packages/ai/src/utils/json-parse.ts:106`）与 `agent-loop.ts` 对 `stopReason=length` 的整批处理。
+
+### 背景（会话实证 `session_202611042048359350000`）
+
+20:48 GUI 会话（provider=magpie/auto/hy4free）中，模型试图把整篇 `performance-analysis.md` 塞进 `write_file` 的 `content`：495 次工具调用里 64 次真实失败——`write_file` 缺 `content` 47 次（arguments 恒为 60 字节 `{"file_path": "D:/develop/sinocode/performance-analysis.md"}`）、`edit_file` 缺 `new_str` 13 次、`read_file` 路径不存在 2 次、`run_command` 缺 `command` 2 次。小内容能成功、大内容必失败，失败与成功间隔 0 秒（排除网络超时）。根因是流式 `delta.function.arguments` 在传大 `content`/`new_str` 时中途被截断，累积串停在半截 JSON；`repair_json_arguments`（补 `}`）与 `try_fix_truncated_json`（逐字符回退+补括号）把截断串救成**语法合法但语义残缺**的对象，躲过 `arg_diags`、`filter_truncated_tool_calls`、空参守卫与执行器 `from_str`，一路执行才报 `"content" is a required property`，模型据此原样重发同一组坏参数 47 次。旧版 1.0.541 只改了报错文案（提示词层面）故复发。
+
+### 修复
+
+- **完整性判定与协议清洗拆分**（`crates/sinocode-models/src/types.rs`）：新增 `check_finished_tool_arguments`——一次工具调用结束后参数文本必须**原样**是完整合法的 JSON 对象，空串 / 非对象 / 非法 JSON 一律判为截断；`repair_json_arguments` 只负责历史/请求侧的协议清洗，对截断或非法 JSON 不再补 `}` 伪造残缺对象，统一归一为 `{}`（合法可回放、会被现有空参守卫拦下）。
+- **拒绝 salvage 截断参数**（`crates/sinocode-core/src/agent/mod.rs`）：`try_fix_truncated_json` 只保留「原样合法 JSON」与 `"key"::` 双冒号笔误两类不丢数据的修复，截断一律返回 `None`；删除 `complete_json_brackets`，新增统一的 `truncated_tool_arguments_message`（明确告诉模型「是数据没传完、不是漏传参数、拆小调用重发、别原样重发」）。
+- **流式收尾完整性闸门**（`crates/sinocode-core/src/agent/stream_inference.rs`、`crates/sinocode-models/src/overflow_detect.rs`）：`collect_stream` 收尾逐调用检查参数文本，任一非原样完整合法 JSON（且工具带参数、或文本以 `{`/`[` 开头）即把 `finish_reason` 覆盖为新哨兵 `tool_arguments_truncated`（登记进 `TRUNCATED_FINISH_REASONS`，5→6），复用 `step_decide` 的整批失败化分支，同批调用一个都不执行。
+- **精确失败反馈**（`crates/sinocode-core/src/agent/step_decide.rs`、`async_tools/impl_step.rs`）：整批失败化分支针对该哨兵给出与「输出长度上限」不同的归因；串行/并发执行分支的 parse-failure 回执改用统一 fail-fast 文案，避免模型拿 `"content" is a required property` 反复原样重试。
+- **测试**：`agent/tests/part1.rs` 的 `try_fix_truncated_json_*` 改判为拒绝截断；`agent/tests/part2.rs` 新增 `test_collect_stream_marks_truncated_tool_arguments_as_batch_fail`（真实事故形态 / 完整参数不误伤 / 多片段拼接不误伤三例），并改写 `test_try_fix_truncated_json_multibyte_no_panic`；`models/types.rs` 新增 `test_check_finished_tool_arguments` 与 `repair_json_arguments` 截断归一断言。
+
+验证：`cargo check --workspace` 通过；`cargo test -p sinocode-models --lib` 347 项通过；`cargo test -p sinocode-core --lib` 2337 项通过；8 个改动文件 `rustfmt --check` 干净，clippy 无新增告警。
+
 ## [1.0.546] — 2026-11-04
 
 发布 1.0.545 后的修正：TUI 聊天文档分段缓存，图片读取的路径纠错回退，以及 `/ambient` 启动参数误把子命令当成目标。
