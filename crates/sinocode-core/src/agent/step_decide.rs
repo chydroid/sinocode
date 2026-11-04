@@ -154,6 +154,16 @@ impl AgentLoop {
     ///
     /// 四级匹配：别名映射 → 精确 → 大小写不敏感 → canonical（忽略分隔符和大小写）
     pub(super) fn resolve_tool_name(&self, requested: &str) -> String {
+        // 快路径：模型绝大多数时候原样返回注册名，直接查表命中即返回，
+        // 免去每次调用重建全量名字列表（Vec<String>）与后续 lowercase 分配。
+        // 这一步每轮每个工具调用都会执行，属于纯可避免开销。
+        if requested.is_empty() {
+            return String::new();
+        }
+        if self.executor.registry().get(requested).is_some() {
+            return requested.to_string();
+        }
+
         let registered: Vec<String> = self.executor.registry().names();
 
         // 0. JC-IDEA-005：别名映射（functions. 前缀剥离 + Claude Code/OAuth 别名）

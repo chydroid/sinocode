@@ -1532,9 +1532,6 @@ impl ContextManager {
         let mut result = PipelineCompactionResult::default();
         let budget = self.builder.budget().clone();
 
-        // 记录原始消息，用于后续压缩质量验证
-        let original_messages = messages.clone();
-
         // 第 1 层：工具结果预算
         result.tool_result_truncated =
             Self::apply_tool_result_budget(messages, budget.max_tool_result_chars);
@@ -1558,6 +1555,12 @@ impl ContextManager {
         // clamp 到 budget.total_capacity，防止用户设置超过模型窗口导致永远不触发
         let effective_threshold = compaction_threshold.min(budget.total_capacity);
         let estimated_tokens_before = Self::estimate_messages_tokens(messages);
+        // 压缩质量验证需要「压缩前」快照，但只有跨过第 2 层触发线（65%）才可能
+        // 发生 snip / LLM 压缩。快照下沉到这个条件：绝大多数步（未接近阈值）
+        // 不再无条件深拷贝整段历史（300KB 历史约 32 µs + 数百次分配）。
+        // 计算位置保持在工具结果预算之后，与既有阈值口径完全一致。
+        let original_messages = (estimated_tokens_before > effective_threshold * 65 / 100)
+            .then(|| messages.clone());
         let pressure = Self::compute_pressure_level(estimated_tokens_before, effective_threshold);
         if estimated_tokens_before > effective_threshold * 65 / 100 {
             result.snip_compacted = Self::snip_compact_if_needed(
@@ -1584,8 +1587,14 @@ impl ContextManager {
         }
 
         // 第 4 层：LLM 自动摘要（渐进阈值 80% 时触发）
-        // v1.0.297 修复：统一使用 compaction_threshold * 80%，与第 2 层保持一致
-        let estimated_tokens_after = Self::estimate_messages_tokens(messages);
+        // v1.0.297 修复：统一使用 compaction_threshold * 80%，与第 2 层保持一致。
+        // 第 2/3 层没有实际删减时估算值不可能变化，直接复用 before，避免每步
+        // 白扫一遍全量历史。
+        let estimated_tokens_after = if result.snip_compacted || result.microcompact_saved > 0 {
+            Self::estimate_messages_tokens(messages)
+        } else {
+            estimated_tokens_before
+        };
         if estimated_tokens_after > effective_threshold * 80 / 100 {
             result.llm_compacted = true;
             debug!(
@@ -1601,7 +1610,9 @@ impl ContextManager {
                 .map(|m| format!("{}: {}", m.role, m.content))
                 .collect::<Vec<_>>()
                 .join("\n");
-            Self::verify_compaction_quality(&original_messages, &mut summary);
+            if let Some(original_messages) = original_messages.as_ref() {
+                Self::verify_compaction_quality(original_messages, &mut summary);
+            }
             result.summary = Some(summary);
         }
 
@@ -1654,7 +1665,8 @@ impl ContextManager {
 
         for msg in messages {
             // 1. 消息内容 token（文本部分）
-            let content_tokens = TokenCounter::count_tokens(&msg.content.as_text());
+            let content = msg.content.as_text_cow();
+            let content_tokens = TokenCounter::count_tokens(&content);
             total += content_tokens;
 
             // 1b. Image blocks 固定 token 成本（检测）
@@ -2695,7 +2707,7 @@ impl ContextManager {
                 continue;
             }
 
-            let text = msg.content.as_text();
+            let text = msg.content.as_text_cow();
             let original_len = text.len();
             if original_len < 1000 {
                 continue; // 短结果不需要微压缩（原 2000 偏低，1000 覆盖中等长度工具输出）

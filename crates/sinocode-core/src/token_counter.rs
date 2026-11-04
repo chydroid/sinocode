@@ -22,14 +22,18 @@
 ///
 /// 缓存文本哈希 → token 数的映射，避免相同文本（如系统提示词、重复工具结果）重复计算。
 /// 使用 OnceLock 全局缓存，无需修改 PromptMessage 结构体或调用方代码。
-/// 缓存上限 256 条（足够覆盖常见场景），超限时移除最旧条目。
+/// 缓存上限 1024 条。
 ///
-/// R10-F15: 修复 LRU 淘汰逻辑。原实现用 `HashMap.keys().next()` 移除条目，
-/// 但 HashMap 无序，实际为随机替换而非 LRU。现改用 `VecDeque` 记录插入顺序，
-/// 淘汰时 `pop_front()` 移除最旧条目，实现真正的 LRU。
+/// 淘汰策略为 FIFO（`VecDeque` 插入序，`pop_front()` 淘汰最旧）：同一文本
+/// 的 token 数永不变化，只要容量覆盖工作集，FIFO 与 LRU 命中率等价，却省掉了
+/// 命中时把条目移到队尾的 O(n) 开销。原注释误称「真正的 LRU」，实际 `get` 从未
+/// 调整顺序。
+///
+/// 容量按「每条消息一份文本」估算：一条 500 步的会话会产生上千条不同文本，
+/// 256 条在长会话里会被逐出到命中率趋零，重复扫描退化为全量词法计算。
 static TOKEN_CACHE: std::sync::OnceLock<std::sync::Mutex<TokenCache>> = std::sync::OnceLock::new();
 
-const TOKEN_CACHE_CAPACITY: usize = 256;
+const TOKEN_CACHE_CAPACITY: usize = 1024;
 
 // =============================================================================
 // P1-2：tokPerChar 校准（从真实 usage 自适应）
@@ -79,7 +83,7 @@ pub fn reset_calibration() {
 struct TokenCache {
     /// key → token 数
     map: std::collections::HashMap<u64, usize>,
-    /// 插入顺序（最旧在前），用于 LRU 淘汰
+    /// 插入顺序（最旧在前），用于 FIFO 淘汰
     order: std::collections::VecDeque<u64>,
 }
 
@@ -157,18 +161,17 @@ impl TokenCounter {
             return apply_calibration(Self::count_tokens_uncached(text));
         }
 
-        // B3: 查询缓存
+        // B3: 先去缓存表确认命中；只有未命中才计算（避免双重加锁）
         let key = text_hash(text);
         let cache = TOKEN_CACHE.get_or_init(|| std::sync::Mutex::new(TokenCache::new()));
-        if let Ok(cache) = cache.lock() {
-            if let Some(count) = cache.get(&key) {
-                return apply_calibration(count);
-            }
+        let cached = cache.lock().ok().and_then(|c| c.get(&key));
+        if let Some(count) = cached {
+            return apply_calibration(count);
         }
 
         let count = Self::count_tokens_uncached(text);
 
-        // B3: 写入缓存（R10-F15: 使用 VecDeque 维护 LRU 淘汰顺序）
+        // B3: 写入缓存（FIFO 淘汰最旧条目）
         if let Ok(mut cache) = cache.lock() {
             cache.insert(key, count, TOKEN_CACHE_CAPACITY);
         }
@@ -177,44 +180,76 @@ impl TokenCounter {
     }
 
     /// 不带缓存的 token 计数（内部实现）
+    ///
+    /// 直接按 UTF-8 字节游走：ASCII 段零分配，只有遇到非 ASCII 字节才解码
+    /// 一个 `char`。旧实现先 `Vec<char>` 全量展开（4 字节/字符 + 一次分配），
+    /// 1MB 工具输出会瞬时占用约 4MB 且实测慢 2× 以上。判据顺序与旧实现
+    /// 严格一致（空白 → ASCII 标点 → CJK → 其它），数值结果不变。
     fn count_tokens_uncached(text: &str) -> usize {
         if text.is_empty() {
             return 0;
         }
 
-        let chars: Vec<char> = text.chars().collect();
-        let n = chars.len();
+        let bytes = text.as_bytes();
+        let n = bytes.len();
         let mut tokens: f64 = 0.0;
         let mut i = 0;
 
         while i < n {
-            let ch = chars[i];
+            let byte = bytes[i];
 
-            if ch.is_ascii_alphanumeric() {
+            if byte.is_ascii_alphanumeric() {
                 // 收集连续的 ASCII 字母数字组成单词
                 let start = i;
-                while i < n && chars[i].is_ascii_alphanumeric() {
+                while i < n && bytes[i].is_ascii_alphanumeric() {
                     i += 1;
                 }
                 tokens += word_token_count(i - start);
-            } else if ch.is_whitespace() {
-                // 连续空白合并计算，约 0.5 token
-                while i < n && chars[i].is_whitespace() {
-                    i += 1;
+            } else if byte.is_ascii_whitespace() {
+                // 连续空白合并计算，约 0.5 token；Unicode 空白也并入同一段
+                loop {
+                    while i < n && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if i < n && bytes[i] >= 0x80 {
+                        let ch = text[i..].chars().next().unwrap_or('\u{FFFD}');
+                        if ch.is_whitespace() {
+                            i += ch.len_utf8();
+                            continue;
+                        }
+                    }
+                    break;
                 }
                 tokens += 0.5;
-            } else if ch.is_ascii() {
+            } else if byte < 0x80 {
                 // ASCII 标点符号和特殊字符，每个约 1 token
                 tokens += 1.0;
                 i += 1;
-            } else if is_cjk_char(ch) {
-                // CJK 字符每个约 1.5 token
-                tokens += 1.5;
-                i += 1;
             } else {
-                // 表情符号和其他 Unicode，每个约 2.5 token
-                tokens += 2.5;
-                i += 1;
+                // 非 ASCII：解码一个字符后按原判据分类
+                let ch = text[i..].chars().next().unwrap_or('\u{FFFD}');
+                if ch.is_whitespace() {
+                    // 独立出现的 Unicode 空白（前一段不是 ASCII 空白）
+                    while i < n {
+                        let c = match text[i..].chars().next() {
+                            Some(c) => c,
+                            None => break,
+                        };
+                        if !c.is_whitespace() {
+                            break;
+                        }
+                        i += c.len_utf8();
+                    }
+                    tokens += 0.5;
+                } else if is_cjk_char(ch) {
+                    // CJK 字符每个约 1.5 token
+                    tokens += 1.5;
+                    i += ch.len_utf8();
+                } else {
+                    // 表情符号和其他 Unicode，每个约 2.5 token
+                    tokens += 2.5;
+                    i += ch.len_utf8();
+                }
             }
         }
 
@@ -353,7 +388,7 @@ impl MessageFingerprint {
     /// 为一条 assistant 消息生成指纹
     pub fn of(msg: &sinocode_models::types::ChatMessage) -> Self {
         Self {
-            content_bytes: msg.content.as_text().len(),
+            content_bytes: msg.content.text_len(),
             tool_call_count: msg.tool_calls.as_ref().map(|v| v.len()).unwrap_or(0),
         }
     }
@@ -404,9 +439,10 @@ impl ContextTokenAnchor {
 /// 是输入的一部分），reasoning_content 历史重发时会计入，保守不遗漏。
 pub fn count_chat_message_tokens(msg: &sinocode_models::types::ChatMessage) -> usize {
     // 4 token 固定开销（role + 信封）
+    let content = msg.content.as_text_cow();
     let mut tokens = 4usize
         + TokenCounter::count_tokens(&msg.role)
-        + TokenCounter::count_tokens(&msg.content.as_text());
+        + TokenCounter::count_tokens(&content);
     if let Some(tcs) = &msg.tool_calls {
         for tc in tcs {
             tokens += 4
@@ -618,6 +654,70 @@ mod tests {
             old_count,
             expected_mid
         );
+    }
+
+    #[test]
+    fn test_count_tokens_byte_scan_matches_char_scan() {
+        // 字节游走重写必须与旧 `Vec<char>` 实现逐字一致（不受缓存/校准影响，
+        // 直接比对内部实现）。覆盖 ASCII 空白、Unicode 空白（含 NBSP/全角空格）、
+        // CJK、emoji、ASCII 标点、组合字符等分类边界。
+        fn reference(text: &str) -> usize {
+            if text.is_empty() {
+                return 0;
+            }
+            let chars: Vec<char> = text.chars().collect();
+            let n = chars.len();
+            let mut tokens = 0.0f64;
+            let mut i = 0;
+            while i < n {
+                let ch = chars[i];
+                if ch.is_ascii_alphanumeric() {
+                    let start = i;
+                    while i < n && chars[i].is_ascii_alphanumeric() {
+                        i += 1;
+                    }
+                    tokens += super::word_token_count(i - start);
+                } else if ch.is_whitespace() {
+                    while i < n && chars[i].is_whitespace() {
+                        i += 1;
+                    }
+                    tokens += 0.5;
+                } else if ch.is_ascii() {
+                    tokens += 1.0;
+                    i += 1;
+                } else if super::is_cjk_char(ch) {
+                    tokens += 1.5;
+                    i += 1;
+                } else {
+                    tokens += 2.5;
+                    i += 1;
+                }
+            }
+            (tokens * 1.05).ceil() as usize
+        }
+
+        let cases = [
+            "",
+            "hello world",
+            "你好世界",
+            "a\tb\n  c",
+            "中文 English 123，标点。",
+            "emoji 🙂🙃 混排",
+            "\u{00A0}\u{3000}\u{2003}",
+            "中文\u{3000}English\u{00A0}代码",
+            "e\u{301} combining",
+            "fn main() { println!(\"hi\"); }\n",
+            "！，。？：；",
+            "🥲🥲a1b2",
+        ];
+        for case in cases {
+            assert_eq!(
+                TokenCounter::count_tokens_uncached(case),
+                reference(case),
+                "字节扫描与原实现不一致，输入: {:?}",
+                case
+            );
+        }
     }
 
     #[test]

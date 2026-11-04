@@ -89,16 +89,49 @@ impl MessageContent {
 
     /// 获取纯文本内容（如果是 Blocks，拼接所有 Text 块）
     pub fn as_text(&self) -> String {
+        self.as_text_cow().into_owned()
+    }
+
+    /// 获取纯文本内容的零拷贝视图
+    ///
+    /// `Text` 变体直接借用内部字符串；`Blocks` 变体才需要拼接。
+    /// 热路径（token 估算、缓存指纹、微压缩）用本方法可避免每条消息
+    /// 一次整段内容克隆。
+    pub fn as_text_cow(&self) -> std::borrow::Cow<'_, str> {
+        use std::borrow::Cow;
         match self {
-            MessageContent::Text(s) => s.clone(),
-            MessageContent::Blocks(blocks) => blocks
-                .iter()
-                .filter_map(|b| match b {
-                    ContentBlock::Text { text } => Some(text.clone()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
+            MessageContent::Text(s) => Cow::Borrowed(s.as_str()),
+            MessageContent::Blocks(blocks) => {
+                let mut out = String::new();
+                for block in blocks {
+                    if let ContentBlock::Text { text } = block {
+                        if !out.is_empty() {
+                            out.push('\n');
+                        }
+                        out.push_str(text);
+                    }
+                }
+                Cow::Owned(out)
+            }
+        }
+    }
+
+    /// 纯文本内容的字节长度（与 `as_text().len()` 完全一致，但不分配）
+    pub fn text_len(&self) -> usize {
+        match self {
+            MessageContent::Text(s) => s.len(),
+            MessageContent::Blocks(blocks) => {
+                let mut len = 0usize;
+                let mut texts = 0usize;
+                for block in blocks {
+                    if let ContentBlock::Text { text } = block {
+                        len += text.len();
+                        texts += 1;
+                    }
+                }
+                // join("\n") 的分隔符开销
+                len + texts.saturating_sub(1)
+            }
         }
     }
 
