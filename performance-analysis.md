@@ -201,9 +201,10 @@ let registered: Vec<String> = self.executor.registry().names();   // 每次调�
 | 阶段 | 内容 | 依赖 | 完成标准 |
 |------|------|------|----------|
 | 阶段 0（本次已落地） | S1–S5 | 无 | 编译通过 + token_counter/context 测试通过 + 报告 §7 实施记录 |
-| 阶段 1（本迭代） | S1 的延伸：把 `compact_pipeline` 的「before」估算也换成锚点估算 | 阶段 0 | 压缩语义不变，单步估算从全量降为 O(尾部) |
-| 阶段 2（下一迭代） | S6 历史 `Arc` 共享 | 阶段 1；需要改 `ChatRequest` 与 provider 签名 | 全 workspace 测试通过，300KB 历史每步不再深拷贝 |
-| 阶段 3（可选） | S7 按消息记忆化 + 工具定义 `Arc` 化 | 阶段 2 | 稳态单步上下文 CPU 进入 50 µs 量级 |
+| 阶段 1（本次已落地） | S1 延伸：`compact_pipeline` 接收 `estimate_hint`，复用调用方已算出的 usage 锚点估算，不再每步全量词法扫历史 | 阶段 0 | 压缩语义不变；context 测试全绿 |
+| 阶段 2a（本次已落地） | S6 的**工具定义**部分：`ChatRequest.tools` 与 `AgentLoop.locked_tools` 改为 `Arc<Vec<ToolDefinition>>`，`serde` 开 `rc` feature | 阶段 1 | 全 workspace `cargo check --all-targets` 0 error；core 2341 passed；models/tools 全绿 |
+| 阶段 2b（**已决策不实施**） | S6 的**历史消息**部分：`self.messages` 从 `Vec<ChatMessage>` 改为 `Arc<[ChatMessage]>` | 需改 `ChatRequest`、provider 签名与 ~30 处 mutation 点 | 见下方「未实施决策」 |
+| 阶段 3（**已决策不实施**） | S7 按消息记忆化 token 数 | 阶段 2b | 见下方「未实施决策」；S1 + usage 锚点已把全量估算降到 O(尾部)，S7 的核心收益已被吸收 |
 
 预期合计（阶段 0 后）：典型步 CPU 从约 0.1–1.6 ms 降到约 0.05–0.2 ms；**墙钟收益只在大历史 + 本地模型 + 高并发场景可见**，对远端 API 的单会话延迟几乎无感。
 
@@ -247,6 +248,8 @@ cargo test -p sinocode-core --lib context
 | S4 | `crates/sinocode-models/src/types.rs` + `context/mod.rs` + `token_counter.rs` | 新增 `as_text_cow()` / `text_len()`；估算、指纹、微压缩改零拷贝读取 | 编译 + context/token_counter 测试 |
 | S5 | `crates/sinocode-core/src/agent/step_decide.rs` | 精确命中快路径，未命中才走三级模糊匹配 | step_decide 测试 |
 | 附加 | `crates/sinocode-models/src/provider/transport.rs` 等 | SSE 解析抽出 `parse_sse_payloads` / `sse_event_groups` / `sse_data_payloads`，各 provider 复用同一条分帧路径，减少逐事件字符串拼接与重复判断 | provider 测试（含新增 356 行用例） |
+| 阶段 1 | `crates/sinocode-core/src/context/mod.rs` + `agent/step_prompt.rs` | `compact_pipeline` 新增 `estimate_hint` 参数，复用调用方已算出的 usage 锚点估算作为「压缩前」水位；`step_prompt` 在同一份 messages 上一次估算、全管线复用 | context 测试全绿；压缩语义不变 |
+| S6-工具定义 | `Cargo.toml`、`sinocode-models/src/types.rs`、`agent/mcp_tools.rs`、`agent/mod.rs`、`context/digest.rs` | `ChatRequest.tools` 与 `AgentLoop.locked_tools` 改为 `Arc<Vec<ToolDefinition>>`；`with_tools` 接受 `Into<Arc<...>>`；`serde` 开 `rc` feature；每步工具表不再 2–3 次整表克隆 | 全 workspace `cargo check --all-targets` 0 error；core 2341 passed；models/tools 全绿 |
 
 验证命令与结果见 §7.1。
 
