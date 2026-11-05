@@ -20,15 +20,24 @@
 
 - **无进展空转硬停**（`crates/sinocode-core/src/agent/mod.rs`、`async_tools/impl_finalize.rs`）：新增 `IdenticalFailureStreak`（`target` = 工具名 + 参数 `fnv1a64`，`err` = 报错 `fnv1a64`，两者同时相同才累加；`#[serde(default)]` 挂进 `AgentLoopState::identical_failure`，旧会话 JSON 可直接恢复）。`record_tool_outcome` 每次失败返回当前连发次数：第 `IDENTICAL_FAILURE_HINT_AT`(2) 次注入一次性系统提示（明确「原样重发不会补回缺失参数」），第 `IDENTICAL_FAILURE_HARD_STOP`(5) 次由扩展后的 `tool_failure_limit_reached()` 终止本轮。刻意**不**把重发计入 `consecutive_tool_failures`：那个计数被任何成功归零，借它当闸门恰好复现②的失效。`clear_identical_failure_on_success` 只在**同工具 + 同参数**成功时清零，其它工具的成功不替坏调用洗白。
 - **终止提示按原因措辞**（`async_tools/impl_finalize.rs`）：空转停止说「同一个调用已连续失败 N 次，原样重发无效」，而非沿用「请检查参数、权限或环境配置后重试」——后者会把模型推向「换个环境再重发一次」。
-- **同批次剩余层一并跳过**（`async_tools/impl_step.rs`）：GUI 层循环守护由直接比 `consecutive_tool_failures` 改为共享谓词 `tool_failure_limit_reached()`，否则空转已在第 1 层判定停止，第 2 层仍会把同样的坏调用再跑一遍。
+- **判停是边沿事件，不是电平事件**（`async_tools/impl_finalize.rs`、`tool_execution.rs`、`async_tools/impl_step.rs`）：空转计数刻意跨轮保持（模型换个批次重发同一个坏调用应立刻再被判停），代价是它不能当电平用——否则判停之后每一个健康批次都会被误判。三处收口：① GUI/CLI 的每调用检查改为只在**这次调用失败**后询问（`!success &&`），否则判停后穿插的一次 `read_file` 成功会重复推同一条终止提示、并把成功当成停止信号；② 层循环守护除 `consecutive_tool_failures` 外只看**本批新增**的重发（进层循环前取 `stall_baseline`，比它高才说明这批已判过停），否则一次判停会永久跳过此后所有批次的每一层；③ 同批次内已判停时，后续层一并跳过。
 - **显式 `timeout_ms` 优先于前台兜底**（`crates/sinocode-tools/src/executor/run_command.rs`）：新增 `foreground_wall_cap(user_timeout) = max(180s, 显式 timeout)`，与既有非流式路径 `NON_STREAMING_MIN_TIMEOUT_SECS` 的「只抬默认值、不动显式值」口径对齐；不传超时时兜底仍是 180 秒，持续输出的长命令不会因此多占住 agent。两条判定的顺序与文案同步纠正：空闲看门狗（连续无输出）与前台总时长（跑够但未退出）此前互换，日志把持续输出的命令误记为「连续 N 秒无任何输出」。两条路径到点都只移交后台、不终止进程，放大上限不产生进程泄漏。
 
 ### 测试
 
-- `agent/tests/part2.rs`：`test_identical_failure_streak_signature_rules`（同签名累加 / 换报错或换参数重置 / 其它工具成功不清零 / 同工具同参数成功清零）、`test_identical_failure_streak_backwards_compatible_deserialization`（旧会话缺字段回落默认值）、`test_identical_bad_args_repeats_hit_mistake_limit`（每轮穿插一次 `read_file` 成功，复刻 49 连发的真实节奏：同签名计数照累加、`consecutive_tool_failures` 恒为 0、断路器不计、提示只注入一次、第 5 次 `FinalizeOutcome::LimitReached`）。
+- `agent/tests/part2.rs`：`test_identical_failure_streak_signature_rules`（同签名累加 / 换报错或换参数重置 / 其它工具成功不清零 / 同工具同参数成功清零）、`test_identical_failure_streak_backwards_compatible_deserialization`（旧会话缺字段回落默认值）、`test_identical_bad_args_repeats_hit_mistake_limit`（每轮穿插一次 `read_file` 成功，复刻 49 连发的真实节奏：同签名计数照累加、`consecutive_tool_failures` 恒为 0、断路器不计、提示只注入一次、第 5 次 `FinalizeOutcome::LimitReached`，并断言穿插的成功调用必须返回 `Continue` 而不被判停接管）。
 - `executor/tests/part2.rs`：`test_foreground_wall_cap_honors_explicit_timeout`（不传 → 180s；传 60s → 仍 180s；传 900s → 900s）。
 
-验证：`cargo fmt` / `cargo clippy` 干净；`cargo test -p sinocode-core --lib` 与 `cargo test -p sinocode-tools --lib` 通过。
+### 同批连带发布（1.0.547 之后已提交、未单独发版的内容）
+
+- **聚合网关的 SSE 单事件多 `data:` 行不再丢包**（`crates/sinocode-models/src/provider/transport.rs`、`anthropic.rs`、`bedrock.rs`、`gemini.rs`、`wenxin.rs`）：这四个 provider 此前各自 `strip_prefix("data: ")` 且一个事件只取一行（标量覆盖或首次命中即 `return`），聚合网关把多条事件塞进同一个 `\n\n` 块时会静默丢掉前面的文本与工具参数。现抽出统一的 `sse_data_payloads` / 按 `event:` 切组的取包函数，与 `OpenAiSseStream::parse_event_payloads` 同口径，顺序与配对都不丢（`provider/tests.rs` +356 行回归用例）。
+- **单步上下文开销削减**（`crates/sinocode-core/src/token_counter.rs`、`context/mod.rs`、`context/digest.rs`、`agent/step_prompt.rs`、`crates/sinocode-models/src/types.rs`）：`count_tokens` 改 UTF-8 字节游走（ASCII 约 2.3x）并把缓存容量 256→1024；`MessageContent` 新增 `as_text_cow` / `text_len`，估算、指纹与微压缩不再逐消息克隆整段文本；压缩管线 `compact_pipeline` 的历史快照克隆下沉到 65% 阈值分支，并新增 `estimate_hint` 复用调用方已算出的 usage 锚点，避免每步再全量词法扫一遍历史；`resolve_tool_name` 加精确命中快路径。`ChatRequest.tools` 与 `AgentLoop.locked_tools` 改为 `Option<Arc<Vec<ToolDefinition>>>`（`serde` 开 `rc` feature），每步不再 2–3 次整表克隆——MCP 场景工具表可达数十 KB。附带实施记录与不实施决策见 `performance-analysis.md`。
+
+### 验证与连带说明
+
+本轮发布物 = `master` 上 `v1.0.547` 之后的全部已提交内容（4 个提交：SSE 丢包修复、上下文开销削减、本次空转/`run_command` 修复、工具定义 Arc 共享）。发布时工作树干净，改动均已各自提交，不存在未提交的在途代码混入。
+
+验证：改动 `.rs` 逐文件 `rustfmt --check` 干净；`cargo clippy --workspace --all-targets` 0 error；`cargo test --workspace --lib --bins` 全绿（含新增的 4 个用例）。
 
 ## [1.0.547] — 2026-11-04
 

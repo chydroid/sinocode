@@ -430,6 +430,7 @@ fn write_args(path: &str) -> serde_json::Value {
 
 mod part1;
 mod part2;
+mod part3;
 mod prompt_trajectory;
 
 // =======================================================================
