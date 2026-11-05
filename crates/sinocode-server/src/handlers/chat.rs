@@ -88,17 +88,23 @@ pub async fn chat(
     // 转发器按固定顺序：① 投递 /chat 发起连接（SSE 行为与断线收敛语义不变）；
     // ② publish 到会话事件总线 fan-out 给全部 attachments。
     // 发起连接不在 attachment 注册表中，故不会收到重复事件。
-    let (sse_tx, sse_rx) = tokio::sync::mpsc::channel::<SseEvent>(64);
+    //
+    // 事件在**这里**唯一一次包装成 SharedSseEvent（内含唯一一次事件体序列化），
+    // 之后发起连接与全部 attachment 共享同一个 Arc：对照 Pi 的引用扇出
+    // （agent.ts:619-621），不再 N+2 次深拷贝大 String 载荷。
+    let (sse_tx, sse_rx) =
+        tokio::sync::mpsc::channel::<std::sync::Arc<crate::types::SharedSseEvent>>(64);
     let fwd_router = state.event_router.clone();
     let fwd_session = session_id.clone();
     tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
-            if sse_tx.send(event.clone()).await.is_err() {
+            let shared = std::sync::Arc::new(crate::types::SharedSseEvent::new(event));
+            if sse_tx.send(std::sync::Arc::clone(&shared)).await.is_err() {
                 // 发起连接断开：停止转发并 drop 内部 rx，任务侧 tx.is_closed()
                 // 随即成立，按既有逻辑收敛退出。
                 break;
             }
-            fwd_router.publish(&fwd_session, event);
+            fwd_router.publish_shared(&fwd_session, shared);
         }
     });
 
@@ -498,30 +504,17 @@ pub async fn chat(
     // 当 SSE 流结束（客户端断开），rx 被 drop，spawn 闭包内的 tx.is_closed() 会正确
     // 返回 true。此处的修复仅为添加注释说明，无需代码变更。
     let receiver_stream = tokio_stream::wrappers::ReceiverStream::new(sse_rx);
-    let stream = tokio_stream::StreamExt::map(receiver_stream, move |event| {
-        // R11-DEEP-004: 修复错误吞噬。原 `unwrap_or_default()` 在序列化失败时
-        // 返回空字符串，客户端收到空 data 字段的 SSE 事件，既无错误提示也无重试，
-        // 后端完全无日志。改为显式记录失败原因，至少返回一个错误占位 JSON。
-        let data = match serde_json::to_string(&event) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!("SSE 事件序列化失败: {}, event={:?}", e, event);
-                "{\"error\":\"internal_serialization_failed\"}".to_string()
-            }
-        };
-        let event_type = match &event {
-            SseEvent::Token { .. } => "token",
-            SseEvent::ToolCall { .. } => "tool_call",
-            SseEvent::ToolResult { .. } => "tool_result",
-            SseEvent::Done { .. } => "done",
-            SseEvent::Error { .. } => "error",
-            SseEvent::CommandOutput { .. } => "command_output",
-        };
+    let stream = tokio_stream::StreamExt::map(receiver_stream, move |shared| {
+        // 事件体已在 SharedSseEvent::new 里序列化并做失败兜底（含错误日志），
+        // /chat 流直接复用同一份文本，与 /events 附件流共享序列化结果。
+        let event_type = shared.event_type();
         // 递增事件 ID 并设置到 SSE 事件的 id 字段
         let event_id = event_counter.fetch_add(1, Ordering::Relaxed) + 1;
         Ok(Event::default()
             .event(event_type)
-            .data(data)
+            // payload 在 Arc 里与附件流共享，不能移出；克隆一份 String 只为交给
+            // axum 的 Event（一次 memcpy），昂贵的 JSON 序列化仍只有 new() 那一次。
+            .data(shared.payload.clone())
             .id(event_id.to_string()))
     });
 

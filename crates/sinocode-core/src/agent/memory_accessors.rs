@@ -378,25 +378,55 @@ impl AgentLoop {
     /// 用于 Plan Mode 生成计划文件时确定保存路径，
     /// 同时更新 PromptBuilder 的项目目录以支持技术栈检测。
     /// 同时尝试从 `.sinocode/task_tree.md` 加载持久化的任务树。
+    ///
+    /// Pi 口径（`resource-loader.ts` + `diffSystemPromptSections`）：项目指令与
+    /// 扩展动态资源只在**内容签名变化**时重新读盘并重新注入，其余调用直接复用
+    /// 进程级快照；不做文件监听，变更由显式 `invalidate_project_context` 触发。
+    /// GUI 每条消息新建 AgentLoop，因此缓存放在进程级而非 AgentLoop 内。
     pub fn set_project_root(&mut self, root: PathBuf) {
+        use crate::context::project_context_cache as pcc;
+
+        // 注册一次性 reload 钩子（幂等），对齐 Pi 的显式 /reload。
+        crate::context::register_reload_hook();
         self.context.builder_mut().set_project_dir(root.clone());
-        // 尝试加载持久化的任务树
+
+        // 任务树刻意**不缓存**：它是跨消息持久化进度的可变状态，且 from_markdown
+        // 会注入 Utc::now()，缓存会复活陈旧树并覆盖本轮进度（见 pcc 模块头）。
         match crate::task_tree::TaskTree::load_from_disk_sync(&root) {
             Ok(loaded) if loaded.total_count() > 0 => {
                 info!("已加载持久化任务树: {}", loaded.progress_summary());
                 self.task_tree = loaded;
             }
-            Ok(_) => {
-                // 空树，无任务可恢复
-            }
+            Ok(_) => {}
             Err(e) => {
                 warn!("加载任务树失败: {}", e);
             }
         }
 
-        // 加载项目指令文件（AGENTS.md / SINOCODE.md / CLAUDE.md）并注入上下文
-        // 对标 AGENTS.md 自动注入机制
-        if let Some(instructions) = crate::context::load_project_instructions(&root) {
+        let sig = pcc::signature(&root);
+        if self.project_context_applied.is_some() {
+            // 本 AgentLoop 已完成过一次项目上下文注入。
+            //
+            // `add_project_instructions` / `add_system_prompt` 是**追加**语义并会
+            // 累加 budget.used，重复调用必然产生重复系统消息。Pi 的做法是
+            // `diffSystemPromptSections` 只在 section 变化时 patch transcript；
+            // 这里对应地约定：一个 AgentLoop 的 project context 只注入一次，
+            // 内容刷新由 host 新建 AgentLoop 完成（GUI 每条消息本来就新建，
+            // CLI 只在启动时调用一次）。签名变化时的显式 /reload 走新建循环。
+            //
+            // 因此无论签名是否变化，这里都不再 append；只更新 root 字段。
+            self.project_root = root;
+            return;
+        }
+
+        let root_for_load = root.clone();
+        let snapshot = pcc::get_or_load(&root, || pcc::ProjectContextSnapshot {
+            signature: 0, // 由 get_or_load 覆写
+            instructions: crate::context::load_project_instructions(&root_for_load),
+            dynamic_resources: Self::render_extension_dynamic_resources(&root_for_load),
+        });
+
+        if let Some(instructions) = snapshot.instructions.as_ref() {
             if let Err(e) = self
                 .context
                 .builder_mut()
@@ -404,24 +434,25 @@ impl AgentLoop {
             {
                 warn!("项目指令注入失败（超出预算）: {}", e);
             } else {
-                info!("已加载项目指令: {} 字符", instructions.len());
+                info!("已应用项目指令: {} 字符（缓存复用）", instructions.len());
             }
         }
 
-        // 注入宿主扩展贡献的动态上下文资源（差距 F：dynamic resources 落地）
-        // 扫描 .sinocode/extensions / .claude/extensions 的 extension.json，渲染其
-        // Text/File/Glob 资源并作为系统提示块注入，实现"加扩展即注入上下文"。
-        if let Some(dynamic) = Self::render_extension_dynamic_resources(&root) {
+        if let Some(dynamic) = snapshot.dynamic_resources.as_ref() {
             match self
                 .context
                 .builder_mut()
                 .add_system_prompt(dynamic.clone())
             {
-                Ok(()) => info!("已注入扩展动态上下文资源: {} 字符", dynamic.len()),
+                Ok(()) => info!(
+                    "已注入扩展动态上下文资源: {} 字符（缓存复用）",
+                    dynamic.len()
+                ),
                 Err(e) => warn!("扩展动态上下文资源注入失败（超出预算）: {}", e),
             }
         }
 
+        self.project_context_applied = Some((root.clone(), sig));
         self.project_root = root;
 
         // v1.0.388：CodeGraph 相关的索引/repo map/自动同步空桩已整体移除。

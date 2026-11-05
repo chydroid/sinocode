@@ -4463,3 +4463,51 @@ async fn test_model_recovery_walks_configured_chain_and_stops_after_three_rounds
         warnings
     );
 }
+
+// ── B4：set_project_root 幂等 + 跨消息缓存（Pi ResourceLoader 口径）──
+
+/// 同一 AgentLoop 上重复调用 set_project_root 不得重复 append 系统消息 /
+/// 重复累加 budget（CLI 长生命周期场景）。缓存命中时第二次调用应完全跳过注入。
+#[test]
+fn set_project_root_is_idempotent_on_same_agent_loop() {
+    let temp = tempfile::tempdir().unwrap();
+    // 放一份指令文件，确保第一次调用确实有内容可注入
+    std::fs::write(
+        temp.path().join("AGENTS.md"),
+        "# 项目约定\n遵守 Rust 惯用法。",
+    )
+    .unwrap();
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(
+        registry,
+        ToolContext {
+            working_dir: temp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        },
+    ));
+    let provider = MockQueueProvider::new(vec![MockQueueProvider::text_response("ok")]);
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+
+    // 清掉进程级缓存，保证本用例从冷启动开始
+    crate::context::clear_project_context_cache();
+    agent.set_project_root(temp.path().to_path_buf());
+    let after_first = agent.context.builder().build().len();
+
+    agent.set_project_root(temp.path().to_path_buf());
+    agent.set_project_root(temp.path().to_path_buf());
+    let after_three = agent.context.builder().build().len();
+
+    assert!(
+        after_first > 0,
+        "首次调用应注入项目指令（builder 非空），实际 {after_first}"
+    );
+    assert_eq!(
+        after_first, after_three,
+        "重复 set_project_root 不得重复 append：首次 {after_first} → 三次 {after_three}"
+    );
+    assert_eq!(
+        agent.project_root,
+        temp.path().to_path_buf(),
+        "project_root 仍应更新为最后一次传入值"
+    );
+}

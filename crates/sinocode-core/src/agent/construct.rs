@@ -235,6 +235,7 @@ impl AgentLoop {
             user_input_rx: Some(user_input_rx),
             pending_user_input: None,
             project_root: PathBuf::from("."),
+            project_context_applied: None,
             planned_steps: Vec::new(),
             plan_file_path: None,
             session_log: None,

@@ -8,7 +8,9 @@ use crate::error::ApiError;
 use crate::protocol::NegotiatedJson;
 use crate::session_router::RoutedEvent;
 use crate::state::AppState;
-use crate::types::{CreateSessionRequest, SessionDetail, SessionInfo, SseEvent};
+#[cfg(test)]
+use crate::types::SseEvent;
+use crate::types::{CreateSessionRequest, SessionDetail, SessionInfo};
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -239,42 +241,24 @@ impl Drop for AttachmentGuard {
     }
 }
 
-/// 返回 SseEvent 的 SSE 事件类型名（与 /chat 流保持一致）
-fn sse_event_type_name(event: &SseEvent) -> &'static str {
-    match event {
-        SseEvent::Token { .. } => "token",
-        SseEvent::ToolCall { .. } => "tool_call",
-        SseEvent::ToolResult { .. } => "tool_result",
-        SseEvent::Done { .. } => "done",
-        SseEvent::Error { .. } => "error",
-        SseEvent::CommandOutput { .. } => "command_output",
-    }
-}
-
-/// 构造附件事件信封 JSON：原事件扁平字段保留在顶层，仅新增 seq / attachment_id
-fn routed_event_envelope(attachment_id: &str, routed: &RoutedEvent) -> serde_json::Value {
-    let mut value = serde_json::to_value(&routed.event).unwrap_or_else(
-        |_| serde_json::json!({"type":"error","message":"internal_serialization_failed"}),
-    );
-    if let Some(object) = value.as_object_mut() {
-        object.insert("seq".to_string(), serde_json::json!(routed.seq));
-        object.insert(
-            "attachment_id".to_string(),
-            serde_json::json!(attachment_id),
-        );
-    }
-    value
+/// 构造附件事件信封文本：共享的事件体 JSON + 顶层 seq / attachment_id。
+///
+/// 对照 Pi 事件扇出的引用共享口径：事件体已在 [`SharedSseEvent::new`] 里
+/// 序列化一次，这里只在共享文本上拼接外壳，**不再**把 SseEvent 反序列化成
+/// `serde_json::Value` 树再逐 attachment 克隆一遍。
+fn routed_event_envelope(attachment_id: &str, routed: &RoutedEvent) -> String {
+    routed.event.envelope(routed.seq, attachment_id)
 }
 
 /// 渲染附件事件信封：原事件扁平字段保留在顶层，仅新增 seq / attachment_id
 fn render_routed_event(attachment_id: &str, routed: RoutedEvent) -> Event {
-    let event_type = sse_event_type_name(&routed.event);
+    let event_type = routed.event.event_type();
     let seq = routed.seq;
-    let value = routed_event_envelope(attachment_id, &routed);
+    let data = routed_event_envelope(attachment_id, &routed);
     Event::default()
         .event(event_type)
         .id(seq.to_string())
-        .data(value.to_string())
+        .data(data)
 }
 
 /// 构造回放缺口提示 JSON（seq 过旧、环形缓冲无法补全）
@@ -382,21 +366,37 @@ pub async fn detach_attachment(
 mod tests {
     use super::*;
     use crate::session_router::RoutedEvent;
+    use crate::types::SharedSseEvent;
+    use std::sync::Arc;
 
     /// 附件信封：原事件扁平字段保留，顶层新增 seq / attachment_id
     #[test]
     fn test_render_routed_event_envelope() {
         let routed = RoutedEvent {
             seq: 42,
-            event: SseEvent::Token {
+            event: Arc::new(SharedSseEvent::new(SseEvent::Token {
                 content: "你好".to_string(),
-            },
+            })),
         };
-        let value = routed_event_envelope("att-1", &routed);
+        let text = routed_event_envelope("att-1", &routed);
+        let value: serde_json::Value = serde_json::from_str(&text).expect("信封必须是合法 JSON");
         assert_eq!(value["type"], "token");
         assert_eq!(value["content"], "你好");
         assert_eq!(value["seq"], 42);
         assert_eq!(value["attachment_id"], "att-1");
+    }
+
+    /// 信封拼接在空载荷与特殊字符 id 下仍是合法 JSON（防 JSON 注入）
+    #[test]
+    fn test_shared_event_envelope_escapes_attachment_id() {
+        let shared = SharedSseEvent::new(SseEvent::Done {
+            output: "a\"b\\c".to_string(),
+        });
+        let text = shared.envelope(7, "att\"\\\n1");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("转义后仍是合法 JSON");
+        assert_eq!(value["seq"], 7);
+        assert_eq!(value["attachment_id"], "att\"\\\n1");
+        assert_eq!(value["output"], "a\"b\\c");
     }
 
     /// 回放缺口提示载荷字段齐全

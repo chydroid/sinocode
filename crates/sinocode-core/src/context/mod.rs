@@ -62,6 +62,7 @@ mod checkpoint;
 mod compaction;
 mod digest;
 mod instructions;
+pub(crate) mod project_context_cache;
 mod prompt;
 pub(crate) mod prompt_sections;
 mod token_budget;
@@ -78,6 +79,9 @@ pub use compaction::{
 };
 pub use instructions::{
     generate_init_instructions, load_project_instructions, load_project_instructions_with_cwd,
+};
+pub use project_context_cache::{
+    clear_project_context_cache, invalidate_project_context, register_reload_hook,
 };
 pub use prompt::{MessageSource, PromptBuilder, PromptMessage};
 pub use token_budget::TokenBudget;
@@ -688,8 +692,33 @@ impl ContextManager {
         ceiling_tokens: usize,
     ) -> CeilingEnforceReport {
         let mut report = CeilingEnforceReport::default();
-        if ceiling_tokens == 0 || Self::estimate_messages_tokens(messages) <= ceiling_tokens {
+        if ceiling_tokens == 0 {
             return report;
+        }
+
+        // ── 阶段 3 重定义：单次压缩操作内的「按消息 token 记账」──
+        //
+        // 旧实现每级收紧前后都调 `estimate_messages_tokens`（全量词法扫描），
+        // 本函数最多 6+ 次 O(总字节) 扫描。这里建一张与 messages 平行的
+        // `tokens` 表，只在某条消息真的被改写/丢弃时重算那一条并更新 total，
+        // 每级达标判定从 O(n) 降为 O(1)。缓存作用域严格限于本次调用：
+        // 不跨轮、不受 `observe_actual_tokens` 校准漂移影响、不进 ChatMessage，
+        // 因此没有阶段 2b/3 原本担心的失效与序列化兼容问题。
+        let mut tokens: Vec<usize> = messages
+            .iter()
+            .map(Self::estimate_one_message_tokens)
+            .collect();
+        let mut total: usize = tokens.iter().sum();
+        if total <= ceiling_tokens {
+            return report;
+        }
+
+        /// 改写一条消息后同步刷新表项与总量（唯一改法，避免漏更新）。
+        /// 只借用被改写的那条消息，避免与外层 `iter_mut()` 冲突。
+        fn refresh(msg: &ChatMessage, tokens: &mut [usize], total: &mut usize, idx: usize) {
+            let next = ContextManager::estimate_one_message_tokens(msg);
+            *total = total.saturating_sub(tokens[idx]).saturating_add(next);
+            tokens[idx] = next;
         }
 
         let is_tool_like = |m: &ChatMessage| -> bool {
@@ -698,10 +727,10 @@ impl ContextManager {
 
         // ── 第 1 级：工具结果 3000 → 1000 → 300 字符递进收缩 ──
         for &cap in &[3_000usize, 1_000, 300] {
-            if Self::estimate_messages_tokens(messages) <= ceiling_tokens {
+            if total <= ceiling_tokens {
                 return report;
             }
-            for m in messages.iter_mut() {
+            for (i, m) in messages.iter_mut().enumerate() {
                 if !is_tool_like(m) {
                     continue;
                 }
@@ -711,16 +740,17 @@ impl ContextManager {
                         Self::cap_serialized_text(&text, cap),
                     );
                     report.truncated_messages += 1;
+                    refresh(m, &mut tokens, &mut total, i);
                 }
             }
         }
 
-        if Self::estimate_messages_tokens(messages) <= ceiling_tokens {
+        if total <= ceiling_tokens {
             return report;
         }
 
         // ── 第 2 级：移除 assistant 自产进度摘要块 ──
-        for m in messages.iter_mut() {
+        for (i, m) in messages.iter_mut().enumerate() {
             if m.role != "assistant" {
                 continue;
             }
@@ -730,16 +760,17 @@ impl ContextManager {
                 if stripped != text {
                     m.content = sinocode_models::types::MessageContent::text(stripped);
                     report.truncated_messages += 1;
+                    refresh(m, &mut tokens, &mut total, i);
                 }
             }
         }
 
-        if Self::estimate_messages_tokens(messages) <= ceiling_tokens {
+        if total <= ceiling_tokens {
             return report;
         }
 
         // ── 第 3 级：其余非系统非用户消息统一 1500 字符 ──
-        for m in messages.iter_mut() {
+        for (i, m) in messages.iter_mut().enumerate() {
             if m.role == "system" || m.role == "user" || is_tool_like(m) {
                 continue;
             }
@@ -749,12 +780,13 @@ impl ContextManager {
                     Self::cap_serialized_text(&text, 1_500),
                 );
                 report.truncated_messages += 1;
+                refresh(m, &mut tokens, &mut total, i);
             }
         }
 
         // ── 第 4 级：从最旧开始丢弃，保护任务目标与最新消息 ──
         loop {
-            if Self::estimate_messages_tokens(messages) <= ceiling_tokens {
+            if total <= ceiling_tokens {
                 break;
             }
             let n = messages.len();
@@ -791,6 +823,7 @@ impl ContextManager {
                 m.tool_call_id = None;
                 m.tool_calls = None;
                 report.truncated_messages += 1;
+                refresh(m, &mut tokens, &mut total, idx);
                 continue;
             }
             let mut group_end = idx + 1;
@@ -799,9 +832,13 @@ impl ContextManager {
                     group_end += 1;
                 }
             }
+            // 丢弃组：表与总量同步收缩，不做全量重算
+            let removed: usize = tokens[idx..group_end].iter().sum();
+            total = total.saturating_sub(removed);
             messages.drain(idx..group_end);
+            tokens.drain(idx..group_end);
             report.dropped_messages += group_end - idx;
-            Self::downgrade_orphan_tool_heads(messages, &mut report);
+            Self::downgrade_orphan_tool_heads(messages, &mut tokens, &mut total, &mut report);
             if messages.is_empty() {
                 break;
             }
@@ -810,8 +847,8 @@ impl ContextManager {
         // ── 第 5 级（终极兜底）：仍超天花板时，连受保护的用户目标/最后 2 条
         // 也压到 300 字符。只在极端情况（单条用户消息本身就超过天花板）触发，
         // 保证函数在 ceiling≥2000 token 的任何输入下都能收敛到达标线。 ──
-        if Self::estimate_messages_tokens(messages) > ceiling_tokens {
-            for m in messages.iter_mut() {
+        if total > ceiling_tokens {
+            for (i, m) in messages.iter_mut().enumerate() {
                 if m.role == "system" {
                     continue;
                 }
@@ -821,6 +858,7 @@ impl ContextManager {
                         Self::cap_serialized_text(&text, 300),
                     );
                     report.truncated_messages += 1;
+                    refresh(m, &mut tokens, &mut total, i);
                 }
             }
         }
@@ -921,26 +959,33 @@ impl ContextManager {
     /// 连续多条 tool 结果（并行工具调用）允许同属一个 assistant(tool_calls)。
     fn downgrade_orphan_tool_heads(
         messages: &mut [ChatMessage],
+        tokens: &mut [usize],
+        total: &mut usize,
         report: &mut CeilingEnforceReport,
     ) {
         let mut preceded_by_tool_calls = false;
-        for m in messages.iter_mut() {
-            match m.role.as_str() {
+        // 借用拆分：迭代需要同时改 messages[i] 与 tokens[i]，用索引避免双 &mut。
+        for i in 0..messages.len() {
+            let role = messages[i].role.clone();
+            match role.as_str() {
                 "assistant" => {
-                    preceded_by_tool_calls = m.tool_calls.is_some();
+                    preceded_by_tool_calls = messages[i].tool_calls.is_some();
                 }
                 "tool" => {
                     if !preceded_by_tool_calls {
-                        let content = m.content.as_text();
+                        let content = messages[i].content.as_text();
                         let stub: String = content.chars().take(200).collect();
-                        m.role = "user".to_string();
-                        m.content = sinocode_models::types::MessageContent::text(format!(
-                            "[早期工具结果（配对消息已裁剪，仅保留片段）] {}",
-                            stub
-                        ));
-                        m.tool_call_id = None;
-                        m.tool_calls = None;
+                        messages[i].role = "user".to_string();
+                        messages[i].content = sinocode_models::types::MessageContent::text(
+                            format!("[早期工具结果（配对消息已裁剪，仅保留片段）] {}", stub),
+                        );
+                        messages[i].tool_call_id = None;
+                        messages[i].tool_calls = None;
                         report.truncated_messages += 1;
+                        // 同步刷新本次改写对应的表项（阶段 3 增量记账）
+                        let next = Self::estimate_one_message_tokens(&messages[i]);
+                        *total = total.saturating_sub(tokens[i]).saturating_add(next);
+                        tokens[i] = next;
                     }
                     // tool 之后仍允许连续 tool（同一 assistant 的并行结果）
                 }
@@ -1677,65 +1722,74 @@ impl ContextManager {
     ///
     /// 这确保压缩管线在实际 token 数接近窗口限制之前就能触发，
     /// 避免因 token 估算严重低估导致 LLM 推理变慢（长考）。
-    fn estimate_messages_tokens(messages: &[ChatMessage]) -> usize {
+    /// 单条消息的词法 token 估算（`estimate_messages_tokens` 的唯一口径来源）。
+    ///
+    /// 阶段 3 重定义：不往 `ChatMessage` 上加缓存字段（校准因子每次推理都会
+    /// 变、step_prompt 每轮重建整个向量，缓存必然失效且会污染压缩阈值判定），
+    /// 而是把「按消息记账」限制在**单次压缩操作内部**：`enforce_context_ceiling`
+    /// 维护一张与本轮 messages 平行的 token 表，只在某条消息真的被改写/丢弃时
+    /// 更新那一条，把该函数的 6 次全量扫描降为 1 次建表 + O(改变量) 增量。
+    /// 对照 Pi `compaction.ts:227-262`：Pi 同样不在消息上挂 token 数，只在
+    /// context_edit/compaction 后回退一次全扫。
+    fn estimate_one_message_tokens(msg: &ChatMessage) -> usize {
         use sinocode_models::types::{ContentBlock, MessageContent};
-
         let mut total: usize = 0;
 
-        for msg in messages {
-            // 1. 消息内容 token（文本部分）
-            let content = msg.content.as_text_cow();
-            let content_tokens = TokenCounter::count_tokens(&content);
-            total += content_tokens;
+        // 1. 消息内容 token（文本部分）
+        let content = msg.content.as_text_cow();
+        total += TokenCounter::count_tokens(&content);
 
-            // 1b. Image blocks 固定 token 成本（检测）
-            // MessageContent::Blocks 里的 Image 不进 as_text()，需要单独计入
-            // 如果忽略这里，多模态场景下图片 token 会被 100% 低估 → 压缩触发过晚
-            if let MessageContent::Blocks(blocks) = &msg.content {
-                let image_count = blocks
-                    .iter()
-                    .filter(|b| matches!(b, ContentBlock::Image { .. }))
-                    .count();
-                total += image_count * IMAGE_TOKEN_COST;
-            }
+        // 1b. Image blocks 固定 token 成本（检测）
+        // MessageContent::Blocks 里的 Image 不进 as_text()，需要单独计入
+        // 如果忽略这里，多模态场景下图片 token 会被 100% 低估 → 压缩触发过晚
+        if let MessageContent::Blocks(blocks) = &msg.content {
+            let image_count = blocks
+                .iter()
+                .filter(|b| matches!(b, ContentBlock::Image { .. }))
+                .count();
+            total += image_count * IMAGE_TOKEN_COST;
+        }
 
-            // 2. 消息 role 元数据开销
-            //    system 消息开销最大（含指令包装），其他角色较小
-            total += match msg.role.as_str() {
-                "system" => 25,
-                "user" => 12,
-                "assistant" => 12,
-                "tool" => 18,
-                _ => 15,
-            };
+        // 2. 消息 role 元数据开销
+        //    system 消息开销最大（含指令包装），其他角色较小
+        total += match msg.role.as_str() {
+            "system" => 25,
+            "user" => 12,
+            "assistant" => 12,
+            "tool" => 18,
+            _ => 15,
+        };
 
-            // 3. 消息 JSON 格式开销（结构包装）
-            total += 15;
+        // 3. 消息 JSON 格式开销（结构包装）
+        total += 15;
 
-            // 4. tool_calls 结构开销
-            if let Some(ref tool_calls) = msg.tool_calls {
-                for tc in tool_calls {
-                    // 每个 tool_call 约 60-100 tokens（含 id, type, function 结构）
-                    total += 60;
-                    // function.name 开销
-                    total += TokenCounter::count_tokens(&tc.function.name);
-                    // function.arguments 开销（JSON 序列化后）
-                    total += TokenCounter::count_tokens(&tc.function.arguments);
-                }
-            }
-
-            // 5. tool_call_id 引用开销
-            if let Some(ref id) = msg.tool_call_id {
-                total += TokenCounter::count_tokens(id) + 5;
-            }
-
-            // 6. reasoning_content 开销
-            if let Some(ref reasoning) = msg.reasoning_content {
-                total += TokenCounter::count_tokens(reasoning);
+        // 4. tool_calls 结构开销
+        if let Some(ref tool_calls) = msg.tool_calls {
+            for tc in tool_calls {
+                // 每个 tool_call 约 60-100 tokens（含 id, type, function 结构）
+                total += 60;
+                // function.name 开销
+                total += TokenCounter::count_tokens(&tc.function.name);
+                // function.arguments 开销（JSON 序列化后）
+                total += TokenCounter::count_tokens(&tc.function.arguments);
             }
         }
 
+        // 5. tool_call_id 引用开销
+        if let Some(ref id) = msg.tool_call_id {
+            total += TokenCounter::count_tokens(id) + 5;
+        }
+
+        // 6. reasoning_content 开销
+        if let Some(ref reasoning) = msg.reasoning_content {
+            total += TokenCounter::count_tokens(reasoning);
+        }
+
         total
+    }
+
+    fn estimate_messages_tokens(messages: &[ChatMessage]) -> usize {
+        messages.iter().map(Self::estimate_one_message_tokens).sum()
     }
 
     /// 第 1 层压缩：限制每条工具结果的大小

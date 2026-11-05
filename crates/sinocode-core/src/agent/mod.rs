@@ -2781,6 +2781,16 @@ pub struct AgentLoop {
     /// 项目根目录（用于生成计划文件）
     project_root: PathBuf,
 
+    /// 本 AgentLoop 已应用过的项目上下文签名（root + 文件签名）。
+    ///
+    /// Pi 的 `diffSystemPromptSections` 口径：内容未变时不再往 transcript
+    /// 追加系统消息。CLI 的 AgentLoop 是长生命周期的，重复调用
+    /// `set_project_root` 若不去重，`add_project_instructions` /
+    /// `add_system_prompt` 会重复 append 并重复累加 budget；GUI 每条消息
+    /// 新建 AgentLoop，此字段天然为 None，正常注入一次。
+    /// 详见 `context::project_context_cache`。
+    project_context_applied: Option<(PathBuf, u64)>,
+
     /// Plan Mode 下记录的计划步骤
     planned_steps: Vec<PlannedStep>,
 

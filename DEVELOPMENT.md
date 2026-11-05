@@ -14,7 +14,7 @@ sinocode/
 │   ├── sinocode-plugins/    # 插件系统：Skills/Hooks/Subagents/Commands
 │   ├── sinocode-cli/        # CLI：TUI、Headless、补全、MCP Server
 │   ├── sinocode-server/     # 本地 HTTP 服务：供 GUI 调用
-│   └── sinocode-codegraph/  # 代码图：符号索引、依赖解析、代码上下文
+│   └── sinocode-watchdog/   # GUI 外部退出码看门狗（sidecar）
 ├── gui/
 │   ├── src/                # React 前端
 │   └── src-tauri/          # Tauri Rust 后端
@@ -24,6 +24,16 @@ sinocode/
 ├── CHANGELOG.md
 └── Cargo.toml              # Workspace 根配置
 ```
+
+> **关于代码地图 / Repo Map**：历史版本曾有 `sinocode-codegraph/`（符号索引、
+> 依赖解析），v1.0.384 随 tree-sitter 全家桶一并移除；v1.0.455 进一步撤回
+> 静态 `repo_map` 系统提示注入（每条消息重生成约 2k token、击穿前缀缓存、
+> 快照不可追问）。对照 Pi：`D:\develop\pi` **没有** code map / `/map` /
+> tree-sitter / LSP / 符号索引，模型靠 `ls` / `find` / `grep` / `read` 按需探索
+> （`README.md:19` 明确把这类特性交给扩展）。本项目保持同一口径：结构发现由
+> `list_directory(recursive=true)`、`search_files`、`grep_content` 与 GUI 按需
+> `search_symbols` 完成，**不做预建索引、不注入系统提示**。详见
+> `docs/pi-benchmark-deep-dive-2026-10-24.md` 与本文件末的决策记录。
 
 架构与模块划分的深入说明见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 

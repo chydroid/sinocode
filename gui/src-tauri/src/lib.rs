@@ -1147,6 +1147,7 @@ Start-Sleep -Milliseconds 300
             commands::fs::read_image_data,
             commands::fs::search_files,
             commands::fs::grep_content,
+            commands::fs::search_symbols,
             commands::fs::list_project_files,
             // 配置
             commands::config::get_config,

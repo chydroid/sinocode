@@ -6,6 +6,38 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.550] — 2026-11-05
+
+本版是**跨模块/生命周期改造批次**：把上一版点出的 4 项刻意递延项逐项落地，并顺带收口「Pi 代码地图」的历史遗留。与 1.0.549 一样，全部以 Pi 实证为准绳——核查后发现清单里 3 项的字面做法与 Pi 的实际设计相反，因此按「Pi 怎么做 + 本项目是否已有等价实现」修正了口径，而不是照单实现。完整论证见 `docs/code-map-decision-2026-11-05.md` 与 `performance-analysis.md` §9。
+
+### 三项口径修正（本批最重要的结论）
+
+- **per-message token 记忆化（阶段 3）**：Pi **没有** per-message 缓存字段，`packages/ai/src/utils/estimate.ts:97-112` 用的是「最近一条 assistant 的真实 `usage` 作锚点 + 只估算尾部消息」，`compaction.ts:227-262` 在 `context_edit`/`compaction` 后丢弃锚点回退全扫。本项目 `ContextTokenAnchor` 已是同一套口径，`performance-analysis.md:206-207` 早已决策不实施 S7；且 `observe_actual_tokens` 每次推理都会改全局校准因子，缓存的终值下一轮即失效，`step_prompt.rs:669-673` 每轮还会重建整个消息向量。**因此不往 `ChatMessage` 加字段**，改为把「按消息记账」限制在 `enforce_context_ceiling` 单次调用内部。
+- **`set_project_root` 文件监听缓存**：Pi **明确不 watch** 指令文件——`resource-loader.ts:678-687` 只在启动/显式 `reload()` 重读，`system-prompt.ts:216-228` 的 `diffSystemPromptSections` 保证 system prompt 内容未变时不再往 transcript 追加系统消息。而 GUI 每条消息都新建 `AgentLoop`（`chat.rs:341`），缓存放 AgentLoop 内必然冷启动；`instructions.rs` 的 `@path` 导入还可以是项目根之外的绝对路径。因此改为**进程级快照 + 显式 reload + 幂等**，不新增 watcher。
+- **Pi 的 code map 功能**：全仓穷举核查后确认 **Pi 根本没有此特性**（无 `/map` 命令、无 tree-sitter/LSP/ctags/符号索引、无注入系统提示的结构概览；`README.md:19` 明说这类特性交给扩展）。`/tree` 是会话树、`apps/p2` 的 `FileIndex` 是另一个 app 的文件名补全，都不是代码地图。本项目 v1.0.455 也**刻意撤回**了静态 `repo_map` 注入（前缀缓存击穿 + 快照不可追问）。因此**不重新实现索引**，而是让遗留的 GUI 死桩真正可用。
+
+### 落地改动
+
+- **B1 · server SSE `Arc` 扇出**（`sinocode-server`）：新增 `SharedSseEvent`——事件体在 `new()` 里**唯一一次**序列化，之后用 `Arc` 引用分发；环形缓冲、所有 attachment、Last-Event-ID 回放从「N+2 次深拷贝大 String」降为 O(1) `Arc::clone()`；附件信封改为在共享 JSON 文本上拼接 `seq`/`attachment_id`，不再把事件重建为 `serde_json::Value` 树。对照 Pi `agent.ts:619-621` 的事件按引用扇出。
+- **B2 · `html_to_markdown` 单遍 tokenizer**（`sinocode-tools`）：以 index-based scanner + 标签栈 + 就地实体解码 + 跳过块深度计数，替代旧版 18 道有序 `replace_all` 全串扫描（每道都重新分配整段字符串，h/a/li/blockquote 的捕获片段还递归调用 `html_to_text`）。对照 Pi `utils/syntax-highlight.ts:148-205` 的 index + 作用域栈结构；1MB 页面约 20 次全量拷贝收敛为 O(输入长度)。输出契约由既有 15 项断言守护。
+- **B3 · 阶段 3 重定义**（`sinocode-core/context`）：新增 `estimate_one_message_tokens` 作为唯一计数口径，`estimate_messages_tokens` 委托于它；`enforce_context_ceiling` 维护一张与 messages 平行的 token 表，改写/丢弃消息时只更新那一条并同步 total，把该函数最多 6+ 次全量词法扫描降为 **1 次建表 + O(改变量) 增量**。缓存作用域严格限于本次调用，不跨轮、不受校准漂移影响、不进 `ChatMessage`。
+- **B4 · `set_project_root` 幂等 + 跨消息缓存**（`sinocode-core`）：新增 `context/project_context_cache.rs`——进程级 `OnceLock<Mutex<HashMap<PathBuf, Snapshot>>>`，签名覆盖可发现的指令文件与扩展清单的 `(len, mtime)`，命中时只 stat 不重读；失效挂到既有 `config_reload_listeners`（Pi 的显式 `/reload` 口径）。`AgentLoop` 增加 `project_context_applied` 幂等快路径，避免 CLI 长生命周期循环里 `add_project_instructions`/`add_system_prompt` 重复 append 与重复累加 budget。**`TaskTree` 刻意不缓存**（跨消息持久化进度 + `from_markdown` 注入 `Utc::now()`）。外部 `@import` / Glob 资源的变更依赖显式 invalidate，已写入模块头已知边界。
+- **B5 · code map 收口**（GUI + 文档）：新增按需 `search_symbols`（`commands/fs.rs`）——现场遍历项目源码、有界（2000 文件 / 256KB / 200 结果）、轻量定义式识别 Rust/TS-JS/Python/Go 等声明、**不预建索引、不缓存、不注入系统提示**，修好 `SymbolSearch.tsx` 与 ChatPanel `@symbol:` 两处调已删除后端的死桩。订正 `DEVELOPMENT.md`（移除不存在的 `sinocode-codegraph/` crate，补 Pi 对照说明）、`Cargo.toml` SQLite 注释、`fs_watch.rs` 模块头（`repo_map_invalidated` 事件名作为前端 wire 契约保留，但明确当前无索引可失效）。
+
+### 文档与记录
+
+- 新增 `docs/code-map-decision-2026-11-05.md`：Pi 侧零命中的复现命令、本项目 v1.0.384→455 的撤回时间线、本次「补齐」的口径、刻意不做清单。
+- `performance-analysis.md` §9：三项口径修正、5 批落地项、最终验证、两处真实回归教训。
+
+### 质量门
+
+- 全量 `cargo test --workspace --lib --bins`：**4,190 passed / 0 failed**（1 ignored），较 1.0.549 基线净增 16 个门禁用例；`cargo check --workspace --all-targets` 0 error / 0 unused warning；`cd gui && npx tsc --noEmit` EXIT=0。
+- clippy 触及文件零告警（`-D warnings`，仅放行 HEAD 既有 lint）；本批 17 个 `.rs` 全部 `rustfmt --check` 干净；体积棘轮 645 文件 / 13 预警 / 0 超限。
+- 新增门禁：server 信封转义 2、html scanner 6、ceiling 全量数值等价性 1、项目上下文缓存 4、`set_project_root` 幂等 1、符号搜索 3。
+- **两处真实回归均由门禁抓出并修复**：`parse_definition` 首版只剥一个修饰符导致 `export async function` 漏识别、`TSX` 大小写漏判；heredoc 写入把 Rust 字符字面量 `'\\'` 压成 `'\'` 导致编译失败。
+
+---
+
 ## [1.0.549] — 2026-11-05
 
 本版把性能优化从「agent loop 单步 CPU」推到**全链路**：对照 Pi 逐环节核查「用户输入 → 执行 → 交付」后，收敛了 5 类「每帧 / 每事件 / 每 2 秒」的重复工作。改动集中在 CLI TUI、5 个 SSE provider、工具输出裁剪与 GUI 会话持久化，全部带等价性门禁。

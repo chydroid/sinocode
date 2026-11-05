@@ -238,7 +238,7 @@ opt-level = 3
 [profile.dev.package."similar"]
 opt-level = 3
 
-# ── SQLite（rusqlite 用于会话索引和 CodeGraph 存储）──
+# ── SQLite（rusqlite 用于会话索引；CodeGraph 已于 v1.0.384 移除）──
 [profile.dev.package."rusqlite"]
 opt-level = 3
 [profile.dev.package."libsqlite3-sys"]

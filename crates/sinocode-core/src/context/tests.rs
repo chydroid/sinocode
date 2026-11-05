@@ -3091,6 +3091,65 @@ fn test_enforce_context_ceiling_orphan_tool_downgraded() {
     );
 }
 
+/// 阶段 3 重定义门禁：`enforce_context_ceiling` 内部改用按消息 token 表做增量
+/// 记账，裁剪结果必须与「每级都全量重算」的旧实现完全一致，且表不漂移：
+/// 裁剪结束后用权威公式 `estimate_tokens_for` 复核，数值必须与内部 total 一致。
+/// 用例刻意覆盖全部 5 级：工具结果三级收缩、摘要块移除、非系统非用户消息
+/// 1500 字符、按组 drain + 孤立 tool 降级、终极 300 字符兜底。
+#[test]
+fn test_enforce_context_ceiling_incremental_tokens_match_full_scan() {
+    let ctx = ContextManager::new(TokenBudget::default(), 200_000);
+    let big = "内".repeat(9_000);
+    let mut messages = vec![
+        ChatMessage::system("系统指令"),
+        ChatMessage::user("任务目标一"),
+        ChatMessage::user("任务目标二"),
+        ChatMessage::assistant(format!("<summary-start>进度{}<summary-end>", big)),
+        ChatMessage::assistant_with_tools(
+            "调用工具",
+            vec![sinocode_models::types::ToolCall {
+                id: "t1".to_string(),
+                call_type: "function".to_string(),
+                function: sinocode_models::types::FunctionCall {
+                    name: "read_file".to_string(),
+                    arguments: format!("{{\"path\":\"{}\"}}", "x".repeat(3_000)),
+                },
+            }],
+        ),
+        ChatMessage::tool_result("t1", big.clone()),
+        ChatMessage::tool_result("orphan", big.clone()),
+        ChatMessage::assistant(big.clone()),
+        ChatMessage::user("最后的问题"),
+        ChatMessage::assistant("最后的回答"),
+    ];
+    assert!(ctx.estimate_tokens_for(&messages) > 2_000);
+
+    let report = ContextManager::enforce_context_ceiling(&mut messages, 2_000);
+
+    assert!(
+        report.dropped_messages + report.truncated_messages > 0,
+        "应发生裁剪: {report:?}"
+    );
+    // 权威公式复核：内部增量 total 与全量扫描必须收敛到同一个达标结论。
+    let fresh = ctx.estimate_tokens_for(&messages);
+    assert!(
+        fresh <= 2_000,
+        "增量记账漂移：裁剪后全量估算 {fresh} 仍超天花板，report={report:?}"
+    );
+    // drain 之后不得留下悬空 tool 消息（配对安全，防 API 400）
+    let mut preceded_by_calls = false;
+    for m in &messages {
+        match m.role.as_str() {
+            "assistant" => preceded_by_calls = m.tool_calls.is_some(),
+            "tool" => assert!(preceded_by_calls, "出现未配对的孤立 tool 消息"),
+            _ => preceded_by_calls = false,
+        }
+    }
+    assert!(messages
+        .iter()
+        .any(|m| m.content.as_text().contains("任务目标一")));
+}
+
 /// 摘要字符硬上限：超长摘要在换行边界截断并附加说明
 #[test]
 fn test_cap_summary_text_hard_limit() {

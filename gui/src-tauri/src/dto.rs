@@ -496,6 +496,21 @@ pub(crate) struct GrepResult {
     pub(crate) preview: String,
 }
 
+/// 按需符号搜索结果（无预建索引，见 `fs::search_symbols`）
+///
+/// 字段名与前端 `gui/src/types/index.ts::SymbolInfo` 一一对应，
+/// `#[serde(rename_all = "camelCase")]` 保证 `qualifiedName` / `filePath` /
+/// `startLine` 的 wire 形态。
+#[derive(Serialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SymbolInfo {
+    pub(crate) name: String,
+    pub(crate) qualified_name: String,
+    pub(crate) file_path: String,
+    pub(crate) kind: String,
+    pub(crate) start_line: usize,
+}
+
 /// Skill 搜索缓存类型
 pub(crate) type SkillSearchCache =
     Arc<RwLock<HashMap<String, (std::time::Instant, Vec<SkillSearchResult>)>>>;

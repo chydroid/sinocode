@@ -694,3 +694,297 @@ pub(crate) async fn grep_content(
 
     Ok(results)
 }
+
+// =============================================================================
+// 按需符号搜索（Pi 口径：给模型「探索工具」，不做预建仓库地图）
+// =============================================================================
+//
+// 背景：Pi 实测**没有** code map / repo map 特性（无 /map 命令、无 tree-sitter /
+// LSP / 符号索引、无注入系统提示的结构概览），模型靠 ls/find/grep/read 按需探索。
+// 本项目 v1.0.455 也刻意撤回了静态 repo_map 注入（前缀缓存击穿 + 快照不可追问）。
+//
+// 但 GUI 的 `SymbolSearch.tsx` 与 ChatPanel 的 `@symbol:` 补全一直调用
+// `search_symbols` —— 后端自 CodeGraph 移除后就不存在了，是两处死桩。
+// 这里补一个**按需、无索引、无系统提示注入**的实现：每次查询现场遍历项目
+// 源码、按行做轻量定义式识别，返回上限 200 条。刻意不缓存、不写盘、不注入
+// prompt，避免重演 v1.0.455 的回归。
+
+/// 单次查询的文件数上限（防大仓库拖垮 UI）
+const SYMBOL_MAX_FILES: usize = 2_000;
+/// 单文件读取上限（跳过超大生成文件）
+const SYMBOL_MAX_FILE_BYTES: u64 = 256 * 1024;
+/// 结果条数上限
+const SYMBOL_MAX_RESULTS: usize = 200;
+
+/// 常见源码扩展名（其余扩展名跳过，避免二进制/资源文件）
+fn is_source_ext(ext: &str) -> bool {
+    let ext = ext.to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "py"
+            | "go"
+            | "java"
+            | "kt"
+            | "kts"
+            | "c"
+            | "h"
+            | "cpp"
+            | "cc"
+            | "hpp"
+            | "cs"
+            | "rb"
+            | "php"
+            | "swift"
+            | "scala"
+            | "lua"
+            | "sh"
+    )
+}
+
+/// 从一行源码里识别一个「定义」。返回 (符号名, kind)。
+///
+/// 只用前缀/子串判定，不引正则、不建 AST：这是按需补全，不是语义索引。
+/// 覆盖 Rust / TS-JS / Python / Go / Java-C#-C-C++ 的常见声明形态。
+fn parse_definition(line: &str) -> Option<(String, &'static str)> {
+    let t = line.trim_start();
+    // 逐个剥离修饰符（可叠加，如 `export async function` / `pub unsafe fn`）。
+    // 每轮只剥一个前缀，直到没有匹配为止。
+    let mut rest = t;
+    loop {
+        let mut stripped_any = false;
+        for prefix in [
+            "pub(crate) ",
+            "pub(super) ",
+            "pub ",
+            "export ",
+            "default ",
+            "async ",
+            "static ",
+            "unsafe ",
+            "extern ",
+            "abstract ",
+            "final ",
+            "override ",
+            "virtual ",
+            "inline ",
+        ] {
+            if let Some(stripped) = rest.strip_prefix(prefix) {
+                rest = stripped.trim_start();
+                stripped_any = true;
+                break;
+            }
+        }
+        if !stripped_any {
+            break;
+        }
+    }
+
+    // (前缀, kind) 表：顺序敏感（`function ` 需在 `fn ` 之后，`def ` 需在
+    // `default ` 剥离之后）。命中即取声明名，未命中返回 None。
+    const DECL_PREFIXES: &[(&str, &str)] = &[
+        ("fn ", "function"),
+        ("struct ", "struct"),
+        ("enum ", "enum"),
+        ("trait ", "trait"),
+        ("impl ", "impl"),
+        ("mod ", "module"),
+        ("class ", "class"),
+        ("interface ", "interface"),
+        ("function ", "function"),
+        ("def ", "function"),
+        ("func ", "function"),
+        ("type ", "type"),
+        ("const ", "constant"),
+        ("let ", "variable"),
+        ("var ", "variable"),
+    ];
+    let (kind, after) = DECL_PREFIXES
+        .iter()
+        .find_map(|(prefix, kind)| rest.strip_prefix(*prefix).map(|a| (*kind, a)))?;
+
+    // 取声明名：到第一个非标识符字符为止
+    let name: String = after
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if name.is_empty() || name.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((name, kind))
+}
+
+/// 按需搜索项目里的符号定义（不预建索引、不缓存、不注入系统提示）。
+///
+/// 参数 `path` 缺省为项目根；`query` 为符号名子串（大小写不敏感）。
+/// 同步遍历放在 `spawn_blocking`，避免阻塞 tokio 运行时。
+#[tauri::command]
+pub(crate) async fn search_symbols(
+    state: tauri::State<'_, Arc<AppState>>,
+    query: String,
+    path: Option<String>,
+) -> Result<Vec<SymbolInfo>, String> {
+    let project_root = get_project_root(&state).await;
+    let root = match path {
+        Some(p) => validate_path_within_root(&p, &project_root, true).await?,
+        None => std::path::PathBuf::from(&project_root),
+    };
+    if query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let query_lower = query.to_lowercase();
+
+    let results = tokio::task::spawn_blocking(move || {
+        let mut out: Vec<SymbolInfo> = Vec::new();
+        let mut files_visited = 0usize;
+
+        fn walk(
+            dir: &std::path::Path,
+            root: &std::path::Path,
+            query: &str,
+            out: &mut Vec<SymbolInfo>,
+            files_visited: &mut usize,
+        ) {
+            if out.len() >= SYMBOL_MAX_RESULTS || *files_visited >= SYMBOL_MAX_FILES {
+                return;
+            }
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                if out.len() >= SYMBOL_MAX_RESULTS || *files_visited >= SYMBOL_MAX_FILES {
+                    break;
+                }
+                let p = entry.path();
+                if p.is_dir() {
+                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if name.starts_with('.')
+                        || matches!(
+                            name,
+                            "node_modules" | "target" | "dist" | "build" | "__pycache__" | "vendor"
+                        )
+                    {
+                        continue;
+                    }
+                    walk(&p, root, query, out, files_visited);
+                } else if p.is_file() {
+                    let ext = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if !is_source_ext(&ext) {
+                        continue;
+                    }
+                    if std::fs::metadata(&p)
+                        .map(|m| m.len() > SYMBOL_MAX_FILE_BYTES)
+                        .unwrap_or(true)
+                    {
+                        continue;
+                    }
+                    *files_visited += 1;
+                    let Ok(bytes) = std::fs::read(&p) else {
+                        continue;
+                    };
+                    let content = decode_file_content(&bytes);
+                    for (idx, line) in content.lines().enumerate() {
+                        if let Some((name, kind)) = parse_definition(line) {
+                            if !name.to_lowercase().contains(query) {
+                                continue;
+                            }
+                            let rel = p
+                                .strip_prefix(root)
+                                .unwrap_or(&p)
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            out.push(SymbolInfo {
+                                qualified_name: name.clone(),
+                                name,
+                                file_path: rel,
+                                kind: kind.to_string(),
+                                start_line: idx + 1,
+                            });
+                            if out.len() >= SYMBOL_MAX_RESULTS {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        walk(&root, &root, &query_lower, &mut out, &mut files_visited);
+        out
+    })
+    .await
+    .map_err(|e| format!("符号搜索任务失败: {}", e))?;
+
+    Ok(results)
+}
+
+#[cfg(test)]
+mod symbol_search_tests {
+    use super::{is_source_ext, parse_definition};
+
+    #[test]
+    fn parse_definition_covers_common_languages() {
+        let cases: &[(&str, &str, &str)] = &[
+            ("pub fn run_loop() {", "run_loop", "function"),
+            ("fn helper(x: i32)", "helper", "function"),
+            ("pub struct ChatMessage {", "ChatMessage", "struct"),
+            ("enum Mode {", "Mode", "enum"),
+            ("pub trait Provider {", "Provider", "trait"),
+            ("impl Foo for Bar {", "Foo", "impl"),
+            ("mod context;", "context", "module"),
+            ("export class App extends React.Component", "App", "class"),
+            ("interface Props {", "Props", "interface"),
+            ("export async function fetchData()", "fetchData", "function"),
+            ("def compute(x):", "compute", "function"),
+            ("class Handler:", "Handler", "class"),
+            ("type Config struct {", "Config", "type"),
+            ("const MAX = 10;", "MAX", "constant"),
+        ];
+        for (line, name, kind) in cases {
+            let got = parse_definition(line);
+            assert!(got.is_some(), "未识别定义: {line:?}");
+            let (got_name, got_kind) = got.unwrap();
+            assert_eq!(got_name, *name, "符号名不符: {line:?}");
+            assert_eq!(got_kind, *kind, "kind 不符: {line:?}");
+        }
+    }
+
+    #[test]
+    fn parse_definition_rejects_non_definitions() {
+        for line in [
+            "",
+            "let x = compute();",
+            "// fn commented_out()",
+            "return foo;",
+            "123 invalid",
+            "    ",
+            "println!(\"hello\");",
+        ] {
+            // `let` 会被识别为 variable，属预期；其余必须拒绝
+            if line.trim_start().starts_with("let ") {
+                continue;
+            }
+            assert!(
+                parse_definition(line).is_none(),
+                "不应把普通语句当定义: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn source_ext_filter_is_bounded() {
+        assert!(is_source_ext("rs"));
+        assert!(is_source_ext("TSX"));
+        assert!(is_source_ext("py"));
+        assert!(!is_source_ext("png"));
+        assert!(!is_source_ext("json"));
+        assert!(!is_source_ext("md"));
+    }
+}

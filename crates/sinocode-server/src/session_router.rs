@@ -5,12 +5,18 @@
 // - 环形缓冲保留最近 [`RING_BUFFER_CAPACITY`] 个事件，支持 Last-Event-ID 回放；
 // - 多个 attachment（外部 SSE 客户端）各自持有容量
 //   [`ATTACHMENT_CHANNEL_CAPACITY`] 的 mpsc，慢消费者被单独断开不影响他人；
-// - 路由器只依赖可 clone 的 SseEvent，不持有 Agent/会话实体（见计划 §5.1）。
+// - 路由器只依赖 [`Arc<SharedSseEvent>`]，不持有 Agent/会话实体（见计划 §5.1）。
 //
 // 顺序约定：/chat 发起连接由 chat.rs 的 forwarder 先行投递（行为不变），
 // 随后才调用 publish；发起连接不在 attachment 注册表中，因此不会重复收事件。
+//
+// 扇出共享（对照 Pi `agent.ts:619-621` 的引用传递）：事件体只在
+// [`SharedSseEvent::new`] 里序列化一次，ring / attachments / replay 全部只
+// 克隆 Arc，不再 N+2 次深拷贝大 String 载荷。
 // =============================================================================
 
+use crate::types::SharedSseEvent;
+#[cfg(test)]
 use crate::types::SseEvent;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -26,14 +32,14 @@ pub const ATTACHMENT_CHANNEL_CAPACITY: usize = 128;
 pub struct RoutedEvent {
     /// 会话内单调递增序号（从 1 开始）
     pub seq: u64,
-    /// 原始 SSE 事件（与 /chat 流同构）
-    pub event: SseEvent,
+    /// 共享事件载荷（`Arc` 克隆，事件体不复制）
+    pub event: Arc<SharedSseEvent>,
 }
 
 /// 单会话内部状态（std::sync::Mutex：所有操作均为无 await 的短临界区）
 struct BusInner {
-    /// 环形事件缓冲（seq 单调）
-    ring: VecDeque<(u64, SseEvent)>,
+    /// 环形事件缓冲（seq 单调；只存 Arc）
+    ring: VecDeque<(u64, Arc<SharedSseEvent>)>,
     /// 下一个事件序号
     next_seq: u64,
     /// 已 attach 的客户端
@@ -63,17 +69,29 @@ impl SessionBus {
     ///
     /// 慢消费者（通道满）或已失效的 sender 会被当场摘除，不影响其他客户端。
     /// 同步无 await，可在同步上下文与异步任务中直接调用。
+    ///
+    /// 入参仍是 `SseEvent`，事件体在此**唯一一次**序列化后包成 `Arc`，ring 与
+    /// 所有 attachment 拿到的都是 `Arc::clone()`（O(1)），不再逐客户端深拷贝。
+    ///
+    /// 生产路径走 [`Self::publish_shared`]（forwarder 已包装好共享载荷）；
+    /// 本方法保留给直接持有 `SseEvent` 的生产者，以及路由器的单元测试。
+    #[cfg(test)]
     pub fn publish(&self, event: SseEvent) -> u64 {
+        self.publish_shared(Arc::new(SharedSseEvent::new(event)))
+    }
+
+    /// [`Self::publish`] 的共享载荷版本：直接分发已经序列化好的事件。
+    fn publish_shared(&self, shared: Arc<SharedSseEvent>) -> u64 {
         let mut dead: Vec<String> = Vec::new();
         let seq = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let seq = inner.next_seq;
             inner.next_seq += 1;
-            inner.ring.push_back((seq, event.clone()));
+            inner.ring.push_back((seq, Arc::clone(&shared)));
             if inner.ring.len() > RING_BUFFER_CAPACITY {
                 inner.ring.pop_front();
             }
-            let routed = RoutedEvent { seq, event };
+            let routed = RoutedEvent { seq, event: shared };
             for (id, tx) in inner.attachments.iter() {
                 if let Err(TrySendError::Full(_) | TrySendError::Closed(_)) =
                     tx.try_send(routed.clone())
@@ -129,11 +147,12 @@ impl SessionBus {
             if !unavailable && replay_after > 0 {
                 for (seq, event) in inner.ring.iter() {
                     if *seq > replay_after {
-                        // 上面已校验总量不超过通道容量，正常情况下不会 Full
+                        // 上面已校验总量不超过通道容量，正常情况下不会 Full。
+                        // 回放同样只克隆 Arc，不复制事件体。
                         if tx
                             .try_send(RoutedEvent {
                                 seq: *seq,
-                                event: event.clone(),
+                                event: Arc::clone(event),
                             })
                             .is_err()
                         {
@@ -196,9 +215,20 @@ impl SessionEventRouter {
             .clone()
     }
 
-    /// 向会话发布事件（总线不存在时惰性创建）
+    /// 向会话发布事件（总线不存在时惰性创建）。
+    ///
+    /// 生产路径走 [`Self::publish_shared`]；本便捷入口供路由器单测使用。
+    #[cfg(test)]
     pub fn publish(&self, session_id: &str, event: SseEvent) -> u64 {
         self.bus_for(session_id).publish(event)
+    }
+
+    /// 向会话发布**已共享**的事件（总线不存在时惰性创建）。
+    ///
+    /// /chat 的 forwarder 用它把同一个 `Arc<SharedSseEvent>` 同时交给发起连接
+    /// 与附件路由：事件体只序列化一次，两条流共用，见 chat.rs 的单触点双发注释。
+    pub fn publish_shared(&self, session_id: &str, shared: Arc<SharedSseEvent>) -> u64 {
+        self.bus_for(session_id).publish_shared(shared)
     }
 
     /// attach 到某会话。
@@ -265,8 +295,8 @@ mod tests {
 
     async fn recv_seq(rx: &mut Receiver<RoutedEvent>) -> Option<(u64, String)> {
         rx.recv().await.map(|r| {
-            let content = match r.event {
-                SseEvent::Token { content } => content,
+            let content = match r.event.event.as_ref() {
+                SseEvent::Token { content } => content.clone(),
                 other => format!("{other:?}"),
             };
             (r.seq, content)

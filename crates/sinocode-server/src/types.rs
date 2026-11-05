@@ -115,6 +115,78 @@ impl From<&ChatMessage> for ChatMessageInfo {
     }
 }
 
+/// SSE 事件的共享载荷：事件体**只序列化一次**，随后以引用在路由器里分发。
+///
+/// 对照 Pi 的事件扇出口径（`packages/agent/src/agent.ts:619-621` 把同一个 event
+/// 对象引用依次交给所有 listener，不做 per-listener 拷贝）：此前每个事件在
+/// forwarder、`ring`、每个 attachment、每次回放里都要 `SseEvent::clone()`，
+/// 而 `ToolResult.content` / `Done.output` 可达数百 KB，N 个客户端就是 N+2 次
+/// 整段深拷贝，且 /chat 流与 /events 流各自再 `to_string` 一遍。
+///
+/// 这里把「所有权 + 序列化结果 + 事件类型」收进一个 `Arc`：
+/// - `payload` 是 `serde_json::to_string(&event)` 的唯一产物，/chat 流直接复用；
+/// - attachment 信封在 `payload` 上做一次字符串拼接注入 seq/attachment_id，
+///   不再把事件重建为 `serde_json::Value` 树；
+/// - 环形缓冲与所有 attachment 只克隆 `Arc`（O(1)）。
+#[derive(Debug)]
+pub struct SharedSseEvent {
+    /// 原始事件（供类型判断、Debug 日志与测试使用）
+    pub event: std::sync::Arc<SseEvent>,
+    /// 事件体的 JSON 文本（不含 seq / attachment_id）
+    pub payload: String,
+}
+
+impl SharedSseEvent {
+    /// 从事件构造共享载荷：唯一一次事件体序列化发生在这里。
+    pub fn new(event: SseEvent) -> Self {
+        let payload = serde_json::to_string(&event).unwrap_or_else(|e| {
+            tracing::error!("SSE 事件序列化失败: {}, event={:?}", e, event);
+            "{\"type\":\"error\",\"message\":\"internal_serialization_failed\"}".to_string()
+        });
+        Self {
+            event: std::sync::Arc::new(event),
+            payload,
+        }
+    }
+
+    /// SSE `event:` 字段值（一次枚举匹配，非序列化）
+    pub fn event_type(&self) -> &'static str {
+        sse_event_type_name(&self.event)
+    }
+
+    /// 构造 attachment 信封文本：共享的事件体 JSON + 顶层 seq / attachment_id。
+    ///
+    /// 事件体是 `{"type":...,"content":...}`，把开头 `{` 换成带两个新字段的
+    /// 前缀即可，避免反序列化/再序列化一整棵 `Value` 树（Pi 的
+    /// `json-event.ts:40-61` 也是「只改 wire 外壳、不重算内容」的口径）。
+    pub fn envelope(&self, seq: u64, attachment_id: &str) -> String {
+        let mut out = String::with_capacity(self.payload.len() + 64);
+        out.push_str("{\"seq\":");
+        out.push_str(&seq.to_string());
+        out.push_str(",\"attachment_id\":");
+        // attachment_id 来自客户端查询参数，必须按 JSON 字符串转义
+        out.push_str(&serde_json::to_string(attachment_id).unwrap_or_else(|_| "\"\"".to_string()));
+        let body = self.payload.strip_prefix('{').unwrap_or("{}");
+        if body.len() > 1 {
+            out.push(',');
+        }
+        out.push_str(body);
+        out
+    }
+}
+
+/// 返回 SseEvent 的 SSE 事件类型名（/chat 与 /events 两条流共用同一张表）
+pub fn sse_event_type_name(event: &SseEvent) -> &'static str {
+    match event {
+        SseEvent::Token { .. } => "token",
+        SseEvent::ToolCall { .. } => "tool_call",
+        SseEvent::ToolResult { .. } => "tool_result",
+        SseEvent::Done { .. } => "done",
+        SseEvent::Error { .. } => "error",
+        SseEvent::CommandOutput { .. } => "command_output",
+    }
+}
+
 /// SSE 流式事件
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
