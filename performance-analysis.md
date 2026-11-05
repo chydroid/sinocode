@@ -265,3 +265,38 @@ cargo test -p sinocode-core --lib context
 
 若后续修改 token 词法器或压缩阈值，必须重跑以上命令；S3 的 `test_count_tokens_byte_scan_matches_char_scan` 是防止词法数值漂移的主要门禁。
 
+---
+
+## 8. 全链路性能优化批次（2026-11-05）
+
+> 范围：从用户输入 → 执行 → 交付的**全链路**，而非仅 agent loop CPU。与 Pi 对照后的
+> 结论是差距集中在「每帧/每事件/每 2 秒」的重复工作，而不是单次推理的算法。
+> 完整 analysis 与路线图见本报告；此处只记落地项与门禁。
+
+| 优先级 | 问题 | 落地改动 | 门禁 |
+|--------|------|----------|------|
+| P0 | GUI `save_interval` 每 2s 无条件整会话 `load`+clone+序列化+fsync+JSONL 重写 | `RunSaveGuard` 增加 `dirty_version/saved_version` 原子版本号；`tick` 无变更直接跳过；`mark_saved()` 仅在写入成功后推进；首轮显式 `mark_dirty()` 保证不丢首次快照 | `save_guard_tests`（2 用例）+ 全量 GUI 编译 |
+| P1 | TUI 每帧 `chat_cache_key` 用 `as_text().len()` 克隆每条消息整段文本；`queue_snapshot()` 克隆整个队列 | `messages_signature` / `archived_key` 改 `text_len()`；新增 `queue_signature()`（锁内 fold）与 `with_queue()`（渲染只读借用）；`build_live` 渲染改 `as_text_cow()` | `chat_doc::signature_tests::signature_matches_as_text_len`（含 Blocks 变体等价性） |
+| P2 | SSE 每事件 `to_string()` + `buffer.drain(..)`（整段 memmove），每网络读两次 String 分配 | 新增 `SseBuffer`（累积文本 + 跨读 UTF-8 残字节 + 消费游标）：`take_event()` 只推进游标、越过 64KB 阈值才压紧一次；`push_bytes()` 用 `Cow` 解码、无 CRLF 时零额外拷贝。5 个 provider 统一接入 | `sse_buffer_tests`（5 用例：多事件保序/跨读多字节与 CRLF/残事件/压紧不丢/非法字节）+ 既有 63 项 provider SSE 回归 |
+| P3 | `line_is_error_bearing` 对每行 `to_lowercase()` 分配（10MB 日志 = 20 万次） | 改 `windows(needle.len()).any(eq_ignore_ascii_case)` 零分配扫描 | `keyword_matcher_tests`（2 用例，逐例对照旧 `lowercase().contains()`） |
+| P4 | GUI 每个 `Token` 事件都 `event.clone()` 进持久化 Vec，而 `should_persist()` 本就丢弃它 | 收集侧改用 `event.should_persist()` 单一判据过滤，并顺带 `mark_dirty()`；实时 emit 路径不变 | 全量 workspace 测试 + GUI 编译 |
+
+刻意未做（避免重做已决策项 / 风险高于收益）：`Arc<[ChatMessage]>` 历史改造（阶段 2b 已决策不实施）、
+per-message token 记忆化（阶段 3）、整会话序列化改流式 `to_writer`（跨 crate 签名）、
+`set_project_root` 文件监听缓存、server SSE `Arc` 扇出、`html_to_markdown` 单遍 tokenizer。
+
+### 8.1 验证结果（2026-11-05 实测）
+
+| 命令 | 结果 |
+|------|------|
+| `cargo test --workspace --lib --bins` | **4,174 passed / 0 failed**（1 ignored），含新增 10 个门禁用例 |
+| `cargo check --workspace --all-targets` | 0 error / 0 unused warning |
+| `cargo clippy -p sinocode-models -p sinocode-tools -p sinocode-cli --all-targets --no-deps` | 触及文件零告警（`-D warnings`；仅放行 3 个 HEAD 既有 lint：`unnecessary_map_or` / `await_holding_lock` / `useless_concat`） |
+| `cargo clippy -p sinocode-gui --lib --bins --no-deps` | 触及文件零告警（仅放行 2 个 HEAD 既有 lint：`unnecessary_cast` / `redundant_guards`） |
+| `cargo fmt --all --check` | 本批 13 个文件全部干净；仅剩 HEAD 既有 `types.rs:694` 一处（`with_tools` 签名，本批未改） |
+| `pwsh -NoProfile -File scripts/check-file-sizes.ps1` | 通过：645 文件、13 预警、0 超限 |
+
+**回归教训**：P3 首版用 `haystack[..=len-needle.len()].windows(needle.len())`，精确匹配时
+切片不足一个窗口导致漏判，被全量 suite 抓出；改为直接对完整 `haystack` 取 `windows()`。
+等价性用例（`matches_lowercase_reference`）是这类改造的必备门禁。
+

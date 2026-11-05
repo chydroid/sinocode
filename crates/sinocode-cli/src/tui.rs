@@ -1108,9 +1108,18 @@ impl App {
         self.queue().is_empty()
     }
 
-    /// 队列快照（渲染/签名用）
-    fn queue_snapshot(&self) -> Vec<String> {
-        self.queue().iter().cloned().collect()
+    /// 队列签名：条数 + 总字节数，锁内一次 fold 完成，不克隆任何字符串。
+    ///
+    /// `chat_cache_key` 每帧都要算这个签名，此前走 `queue_snapshot()` 会把整个
+    /// 队列复制成 `Vec<String>` 只为求和，属于 O(排队内容) 的纯浪费。
+    fn queue_signature(&self) -> (usize, usize) {
+        let q = self.queue();
+        (q.len(), q.iter().map(|s| s.len()).sum())
+    }
+
+    /// 在持锁状态下只读访问队列，避免渲染时克隆整份队列。
+    fn with_queue<R>(&self, f: impl FnOnce(&std::collections::VecDeque<String>) -> R) -> R {
+        f(&self.queue())
     }
 
     /// 把队尾那条取回输入框（尚未提交的内容重新可编辑）
@@ -1918,7 +1927,7 @@ impl App {
             self.archived_messages.len(),
             self.archived_messages
                 .last()
-                .map(|m| m.content.as_text().len())
+                .map(|m| m.content.text_len())
                 .unwrap_or(0),
             width,
         );
@@ -1975,10 +1984,7 @@ impl App {
             output_len: self.current_output.len(),
             is_generating: self.is_generating,
             status: self.status,
-            queued: {
-                let snap = self.queue_snapshot();
-                (snap.len(), snap.iter().map(|s| s.len()).sum())
-            },
+            queued: self.queue_signature(),
             theme_light: self.theme == theme::Theme::light(),
             width,
         }

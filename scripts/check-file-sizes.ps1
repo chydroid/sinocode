@@ -5,7 +5,7 @@
 
 .DESCRIPTION
     - 基线内文件：行数不得超过 scripts/file-size-baseline.json 中记录的上限。
-    - 未登记文件：行数不得超过 default_max_lines（默认 6000）。
+    - 未登记文件：行数不得超过 default_max_lines（默认 6000）；测试文件不受棘轮约束，一律适用 test_max_lines（默认 8000）。
     - 拆分完成后用 -Update 重写基线，把已降低的行数固化下来。
 
 .EXAMPLE
@@ -35,9 +35,19 @@ if (Test-Path -LiteralPath $baselinePath) {
 
 $defaultMax = 6000
 $baselineMin = 5000
+$testMaxLines = 8000
 if ($null -ne $baseline) {
     if ($baseline.PSObject.Properties.Name -contains 'default_max_lines') { $defaultMax = [int]$baseline.default_max_lines }
     if ($baseline.PSObject.Properties.Name -contains 'baseline_min_lines') { $baselineMin = [int]$baseline.baseline_min_lines }
+    if ($baseline.PSObject.Properties.Name -contains 'test_max_lines') { $testMaxLines = [int]$baseline.test_max_lines }
+}
+
+function Get-IsTestFile {
+    param([string]$RelativePath)
+    return ($RelativePath -match '(^|/)tests/' -or
+        $RelativePath -match '(^|/)tests\.rs$' -or
+        $RelativePath -match '_tests\.rs$' -or
+        $RelativePath -match '\.(test|spec)\.(ts|tsx)$')
 }
 
 function Get-SourceLineCount {
@@ -63,6 +73,8 @@ if ($Update) {
         foreach ($prop in $baseline.files.PSObject.Properties) { $existing[$prop.Name] = [int]$prop.Value }
     }
     foreach ($relative in ($counts.Keys | Sort-Object)) {
+        # 测试文件走 test_max_lines 统一上限，不进棘轮：登记只会把上限重新压回当前行数。
+        if (Get-IsTestFile -RelativePath $relative) { continue }
         $count = $counts[$relative]
         $keep = $existing.ContainsKey($relative) -or $count -ge $baselineMin
         if (-not $keep) { continue }
@@ -77,6 +89,7 @@ if ($Update) {
         updated_at         = (Get-Date -Format 'yyyy-MM-dd')
         default_max_lines  = $defaultMax
         baseline_min_lines = $baselineMin
+        test_max_lines     = $testMaxLines
         files              = $files
     }
     $json = $payload | ConvertTo-Json -Depth 4
@@ -92,7 +105,9 @@ $violations = @()
 $warnings = @()
 foreach ($relative in ($counts.Keys | Sort-Object)) {
     $count = $counts[$relative]
-    $limit = if ($limits.ContainsKey($relative)) { $limits[$relative] } else { $defaultMax }
+    $limit = if (Get-IsTestFile -RelativePath $relative) { $testMaxLines }
+    elseif ($limits.ContainsKey($relative)) { $limits[$relative] }
+    else { $defaultMax }
     if ($count -gt $limit) {
         $violations += [pscustomobject]@{ File = $relative; Lines = $count; Limit = $limit }
     } elseif ($count -gt $WarnThreshold) {

@@ -581,10 +581,30 @@ pub(super) const ERROR_KEYWORDS: &[&str] = &[
     "segfault",
 ];
 
-/// 单行是否为「关键行」（含错误/警告/堆栈跟踪线索）
+/// 单行是否为「关键行」（含错误/警告/堆栈跟踪线索）。
+///
+/// 关键词全是 ASCII 小写，用逐字节大小写不敏感子串匹配即可，不必
+/// `line.to_lowercase()` 每行分配一个新 String：大构建日志（十万行量级）
+/// 里这个分配会把裁剪变成 O(行数) 次堆分配。UTF-8 多字节字符的字节值
+/// 都 ≥ 0x80，`to_ascii_lowercase()` 不会改动它们，所以按字节扫描与
+/// `lowercase().contains(kw)` 在这些关键词上等价。
 pub(super) fn line_is_error_bearing(line: &str) -> bool {
-    let lower = line.to_lowercase();
-    ERROR_KEYWORDS.iter().any(|kw| lower.contains(kw))
+    ERROR_KEYWORDS
+        .iter()
+        .any(|kw| contains_ascii_case_insensitive(line.as_bytes(), kw.as_bytes()))
+}
+
+/// ASCII 大小写不敏感的子串匹配（不分配）。
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 /// 错误行优先截断
@@ -1190,4 +1210,66 @@ pub(super) fn read_budgeted_section_aware(content: &str, budget_bytes: usize) ->
     }
 
     result
+}
+
+// =============================================================================
+// 单元测试：零分配关键词匹配的等价性门禁
+// =============================================================================
+#[cfg(test)]
+mod keyword_matcher_tests {
+    use super::{contains_ascii_case_insensitive, line_is_error_bearing, ERROR_KEYWORDS};
+
+    /// 旧实现：`line.to_lowercase()` 后逐个 `contains`。新实现必须与它逐例一致。
+    fn old_line_is_error_bearing(line: &str) -> bool {
+        let lower = line.to_lowercase();
+        ERROR_KEYWORDS.iter().any(|kw| lower.contains(kw))
+    }
+
+    #[test]
+    fn matcher_matches_lowercase_reference() {
+        let cases = [
+            "",
+            "all good",
+            "ERROR: cannot find module",
+            "error",
+            "Error",
+            "ERROR",
+            "FaTaL: segfault",
+            "warning: deprecated",
+            "undefined reference to `foo'",
+            "refused connection",
+            "timeout after 30s",
+            "编译时出现 EXCEPTION 异常", // 关键词两侧有非 ASCII
+            "数据 ERROR 数据",           // 多字节字节值 ≥ 0x80
+            "érror",                     // 非 ASCII 首字母，不应误判
+            "cannot find",
+            "CANNOT FIND",
+            "not found",
+            "overflow",
+            "panic! at src/main.rs",
+            "traceback (most recent call last)",
+            "e", // 短于任何关键词
+            "errors errors errors",
+            "denied: permission Denied",
+        ];
+        for case in cases {
+            assert_eq!(
+                line_is_error_bearing(case),
+                old_line_is_error_bearing(case),
+                "大小写不敏感匹配结果漂移: {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn matcher_edge_cases() {
+        assert!(contains_ascii_case_insensitive(b"", b""));
+        assert!(!contains_ascii_case_insensitive(b"a", b"ab"));
+        assert!(contains_ascii_case_insensitive(b"AbCdEf", b"cd"));
+        assert!(contains_ascii_case_insensitive(b"abc", b"abc"));
+        assert!(!contains_ascii_case_insensitive(b"abc", b"abd"));
+        // ASCII 之外不动：é (0xC3 0xA9) 不应被 to_ascii_lowercase 改写
+        let e_acute = "é".as_bytes();
+        assert_eq!(e_acute[0].to_ascii_lowercase(), 0xC3);
+    }
 }

@@ -50,10 +50,12 @@ pub use transport::{fresh_transport_client, shared_http_client, ModelProvider};
 pub use types::{ProviderConfig, ProviderType};
 pub use wenxin::{WenxinProvider, WenxinSseStream};
 
+#[allow(unused_imports)] // 供 provider 子模块（含测试）使用
+pub(crate) use transport::SseBuffer;
 use transport::{
-    build_shared_client_builder, extract_sse_event, mask_url_secrets, parse_sse_payloads,
-    request_with_retry, sse_data_payloads, sse_event_groups, BODY_READ_TIMEOUT_SECS,
-    DEFAULT_MAX_RETRIES, SSE_MAX_BUFFER_SIZE, SSE_MAX_ITEMS_PER_POLL, STREAM_TIMEOUT_SECS,
+    build_shared_client_builder, mask_url_secrets, parse_sse_payloads, request_with_retry,
+    sse_data_payloads, sse_event_groups, BODY_READ_TIMEOUT_SECS, DEFAULT_MAX_RETRIES,
+    SSE_MAX_BUFFER_SIZE, SSE_MAX_ITEMS_PER_POLL, STREAM_TIMEOUT_SECS,
 };
 use util::*;
 

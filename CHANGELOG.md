@@ -6,6 +6,35 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.549] — 2026-11-05
+
+本版把性能优化从「agent loop 单步 CPU」推到**全链路**：对照 Pi 逐环节核查「用户输入 → 执行 → 交付」后，收敛了 5 类「每帧 / 每事件 / 每 2 秒」的重复工作。改动集中在 CLI TUI、5 个 SSE provider、工具输出裁剪与 GUI 会话持久化，全部带等价性门禁。
+
+### 背景
+
+既有 `performance-analysis.md` 的 S1–S6 已把单步 CPU 压到 O(尾部)，但真实链路里仍有四处结构性浪费：GUI 每 2 秒无条件重写整个会话文件（含 `load()` 全量反序列化、两次全历史 clone、`serde_json::to_string`、`.bak` 拷贝、`sync_all`、JSONL 逐消息重序列化）；TUI 每帧为求一个长度把每条消息正文整段克隆成 `String`；SSE 每事件 `to_string()` + `drain(..)` 把剩余缓冲区 memmove 一遍；`line_is_error_bearing` 对大日志每行 `to_lowercase()` 分配。Pi 侧对应的是单一可变 transcript + 引用传递 + 每条 `message_end` 一行 JSONL 追加 + 增量式流式解析，这是本批的对照基准。
+
+### 优化
+
+- **GUI 周期快照脏门控**（`gui/src-tauri/src/persistence.rs`、`commands/chat.rs`）：`RunSaveGuard` 增加 `dirty_version/saved_version` 原子版本号。可持久化事件到达时 `mark_dirty()`；`save_interval.tick()` 无变更直接跳过，不再触发整文件 load/序列化/fsync/镜像重写；`mark_saved()` 仅在写入成功后推进水位。首轮显式置脏保证首次快照不丢，**崩溃恢复语义不变**（变更仍 ≤2s 落盘），最终 `Completed` 保存路径不受影响。
+- **收集侧事件过滤**（`commands/chat.rs`）：持久化 Vec 改用 `should_persist()` 单一判据，`Token`/`CommandOutput`/`RuleTriggered`/`StreamKeepalive`/`SubagentStep` 不再每事件 `clone()` 进内存；实时 emit 路径不变。与 `clean_persist_events` 同源，消除两处口径漂移。
+- **TUI 零分配签名**（`crates/sinocode-cli/src/tui.rs`、`tui/chat_doc.rs`）：`messages_signature` / `archived_key` 从 `as_text().len()` 换 `text_len()`；新增 `queue_signature()`（锁内 fold）与 `with_queue()`（渲染只读借用）替代 `queue_snapshot()` 的整 Vec 克隆；`build_live` 渲染改 `as_text_cow()`。
+- **SSE 游标分帧**（`crates/sinocode-models/src/provider/transport.rs` 及 5 个 provider）：新增 `SseBuffer`（累积文本 + 跨读 UTF-8 残字节 + 消费游标）。`take_event()` 只推进游标、越过 64KB 阈值才压紧一次，消除每事件 `drain(..)` 的整段 memmove；`push_bytes()` 用 `Cow` 解码、无 CRLF 时零额外拷贝。OpenAI / Anthropic / Gemini / Bedrock / Wenxin 统一接入，旧 `push_sse_bytes` 降级为 `cfg(test)` 解码语义回归基准。
+- **工具输出裁剪零分配关键词匹配**（`crates/sinocode-tools/src/executor/args_truncate.rs`）：`line_is_error_bearing` 从 `line.to_lowercase()` 改为 `windows(needle.len()).any(eq_ignore_ascii_case)`，10MB 构建日志下省去约 20 万次小分配。
+
+### 质量门与回归
+
+- 新增 10 个门禁用例：SSE 多事件保序 / 跨读多字节与 CRLF / 残事件 / 压紧不丢 / 非法字节；TUI 签名 `text_len()` 与 `as_text().len()` 等价（含多模态 Blocks）；关键词匹配逐例对照旧实现；脏门控水位语义。
+- 全量 `cargo test --workspace --lib --bins`：**4,174 passed / 0 failed**（1 ignored）；`cargo check --workspace --all-targets` 0 error / 0 unused warning；`cargo fmt --all --check` 本批 13 文件全净；体积棘轮 645 文件 / 13 预警 / 0 超限。
+- **一处真实回归**：关键词匹配首版用 `haystack[..=len-needle.len()].windows(len)`，精确匹配时切片不足一个窗口导致漏判，被全量 suite 抓出后改为对完整 `haystack` 取 `windows()`；等价性用例是本批的主要防线。
+- 实施记录见 `performance-analysis.md` §8。
+
+### 顺带
+
+- 文件体积棘轮（`scripts/check-file-sizes.ps1`、`scripts/file-size-baseline.json`）：测试文件统一适用 `test_max_lines`（8000），不再进棘轮基线，避免登记后把上限压回当前行数。
+
+---
+
 ## [1.0.548] — 2026-11-05
 
 1.0.547 掐掉了「截断参数被 salvage 成残缺对象」这一半根因；本次收尾另一半——**同一坏调用原样重发时，循环里没有任何一道防线会拦它**——并修掉 00:55 之后新窗口实测到的 `run_command` 被提前移交后台。

@@ -198,18 +198,20 @@ pub(super) fn build_live(app: &App, width: usize, msg_index_base: usize) -> Chat
 
     // 排队中的 follow-up 消息（可见，Pi QueuedMessages 同款）：让用户看得见
     // 「还有几件事等着发」，而不是只在输入框标题里给个数字。
-    for (i, queued) in app.queue_snapshot().iter().enumerate() {
-        let preview: String = queued.chars().take(60).collect();
-        let more = if queued.chars().count() > 60 {
-            "…"
-        } else {
-            ""
-        };
-        lines.push(CachedRow::styled(
-            Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
-            format!("  ⏳ [排队 {}] {}{}", i + 1, preview, more),
-        ));
-    }
+    app.with_queue(|queue| {
+        for (i, queued) in queue.iter().enumerate() {
+            let preview: String = queued.chars().take(60).collect();
+            let more = if queued.chars().count() > 60 {
+                "…"
+            } else {
+                ""
+            };
+            lines.push(CachedRow::styled(
+                Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
+                format!("  ⏳ [排队 {}] {}{}", i + 1, preview, more),
+            ));
+        }
+    });
 
     // 错误状态
     if app.status == AppStatus::Error && app.current_output.is_empty() {
@@ -276,7 +278,8 @@ fn push_message_rows(
             if has_preceding || !lines.is_empty() {
                 lines.push(CachedRow::styled(user, user_rule(w)));
             }
-            for text_line in textutil::strip_ansi(&msg.content.as_text()).lines() {
+            let body = msg.content.as_text_cow();
+            for text_line in textutil::strip_ansi(&body).lines() {
                 lines.extend(user_body_rows(text_line, w, user));
             }
             lines.push(CachedRow::styled(user, user_rule(w)));
@@ -284,7 +287,7 @@ fn push_message_rows(
         }
         "assistant" => {
             // 简单 Markdown 渲染：代码块高亮 + 管道表格
-            push_markdown_lines(lines, &msg.content.as_text(), &t, width);
+            push_markdown_lines(lines, &msg.content.as_text_cow(), &t, width);
             lines.push(CachedRow::empty()); // 空行分隔
 
             // 工具卡片内联在这条 assistant 消息之下：卡片记录带着发起它的
@@ -564,19 +567,75 @@ fn inline_spans(text: &str, base: Style, t: &Theme) -> Vec<(Style, String)> {
 ///
 /// 归档段只增不改，用「末条长度」代替整段求和：长会话里归档可能有几 MB，
 /// 每帧对它做 O(总字节) 扫描会把流式渲染拖慢。
+///
+/// 性能口径：签名使用 `text_len()` 零分配读取，数值必须与改造前的
+/// `as_text().len()` 完全一致，见下方 `signature_matches_as_text_len` 门禁。
 pub(super) fn messages_signature(
     archived: &[ChatMessage],
     messages: &[ChatMessage],
 ) -> (usize, usize, Option<(String, usize)>) {
+    // 这里每帧都会跑（每次击键 / 每个流式 token / 每次 50ms dirty 帧），
+    // 用 `text_len()` 而不是 `as_text().len()`：后者会把每条消息的正文整段
+    // 克隆成 String 只为取一个长度，长工具结果下是 O(历史字节) 的无谓分配。
     let count = archived.len() + messages.len();
-    let archived_bytes = archived
-        .last()
-        .map(|m| m.content.as_text().len())
-        .unwrap_or(0);
-    let live_bytes: usize = messages.iter().map(|m| m.content.as_text().len()).sum();
+    let archived_bytes = archived.last().map(|m| m.content.text_len()).unwrap_or(0);
+    let live_bytes: usize = messages.iter().map(|m| m.content.text_len()).sum();
     let last = messages
         .last()
         .or_else(|| archived.last())
-        .map(|m| (m.role.clone(), m.content.as_text().len()));
+        .map(|m| (m.role.clone(), m.content.text_len()));
     (count, archived_bytes + live_bytes, last)
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::messages_signature;
+    use sinocode_models::types::{ChatMessage, ContentBlock, MessageContent};
+
+    /// 零分配改造的等价性门禁：`text_len()` 必须与旧的 `as_text().len()`
+    /// 逐条一致（含多模态 Blocks 的 `join("\n")` 分隔符口径），否则缓存签名
+    /// 会在旧会话里漂移，导致重建或缺帧。
+    #[test]
+    fn signature_matches_as_text_len() {
+        let mut archived = vec![
+            ChatMessage::user("归档首条"),
+            ChatMessage::assistant("归档 *markdown* 内容\n第二行"),
+        ];
+        archived.push(ChatMessage::user_multimodal(
+            "图片问题",
+            vec![("image/png".into(), "base64-data".into())],
+        ));
+        let mut live = vec![
+            ChatMessage::user("实时提问"),
+            ChatMessage::assistant("实时回答，含中文与 emoji 🚀"),
+        ];
+        let blocks_msg = ChatMessage {
+            content: MessageContent::blocks(vec![
+                ContentBlock::Text {
+                    text: "第一块".into(),
+                },
+                ContentBlock::Text {
+                    text: "第二块".into(),
+                },
+            ]),
+            ..ChatMessage::assistant("")
+        };
+        live.push(blocks_msg);
+
+        let (count, bytes, last) = messages_signature(&archived, &live);
+        let old_archived_bytes = archived.last().unwrap().content.as_text().len();
+        let old_live_bytes: usize = live.iter().map(|m| m.content.as_text().len()).sum();
+        let old_last = live
+            .last()
+            .map(|m| (m.role.clone(), m.content.as_text().len()));
+
+        assert_eq!(count, archived.len() + live.len());
+        assert_eq!(bytes, old_archived_bytes + old_live_bytes);
+        assert_eq!(last, old_last);
+        // Blocks 变体的分隔符开销必须被算进去（不是简单把两块长度相加）
+        assert_eq!(
+            live.last().unwrap().content.text_len(),
+            live.last().unwrap().content.as_text().len()
+        );
+    }
 }

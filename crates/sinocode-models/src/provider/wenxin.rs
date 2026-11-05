@@ -449,10 +449,8 @@ impl ModelProvider for WenxinProvider {
 pub struct WenxinSseStream {
     /// 底层字节流
     stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
-    /// 行缓冲区
-    buffer: String,
-    /// 跨读边界被切断的不完整 UTF-8 序列（见 `push_sse_bytes`）
-    pending_bytes: Vec<u8>,
+    /// SSE 分帧缓冲（累积文本 + 跨读 UTF-8 残字节 + 消费游标，见 `SseBuffer`）
+    sse: SseBuffer,
     /// 是否完成
     done: bool,
     /// 模型名称（用于构造 ChatStreamChunk）
@@ -473,8 +471,7 @@ impl WenxinSseStream {
     ) -> Self {
         Self {
             stream,
-            buffer: String::new(),
-            pending_bytes: Vec::new(),
+            sse: SseBuffer::new(),
             done: false,
             model,
             chunk_index: 0,
@@ -568,7 +565,7 @@ impl Stream for WenxinSseStream {
             }
 
             // 尝试从缓冲区提取完整的 SSE 事件
-            if let Some(event_text) = extract_sse_event(&mut this.buffer) {
+            if let Some(event_text) = this.sse.take_event() {
                 iterations += 1;
                 // 解析事件里的**全部** `data:` 行（\n 拼接 + 逐行兜底）。
                 // 旧实现命中第一条合法 data 行就 return，且 is_end 会提前
@@ -585,14 +582,14 @@ impl Stream for WenxinSseStream {
             match this.stream.poll_next_unpin(cx) {
                 Poll::Ready(Some(Ok(bytes))) => {
                     // R4-BUG-011 修复：缓冲区上限保护，避免无 \n\n 分隔符时 OOM
-                    if this.buffer.len() + bytes.len() > SSE_MAX_BUFFER_SIZE {
+                    if this.sse.len() + bytes.len() > SSE_MAX_BUFFER_SIZE {
                         this.done = true;
                         return Poll::Ready(Some(Err(ModelError::ParseError(format!(
                             "SSE 缓冲区超过上限 ({} bytes)，上游数据格式异常（缺少事件分隔符）",
                             SSE_MAX_BUFFER_SIZE
                         )))));
                     }
-                    push_sse_bytes(&mut this.pending_bytes, &mut this.buffer, &bytes);
+                    this.sse.push_bytes(&bytes);
                     continue;
                 }
                 Poll::Ready(Some(Err(e))) => {

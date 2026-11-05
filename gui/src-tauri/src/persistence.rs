@@ -290,6 +290,17 @@ pub(crate) async fn compact_large_session_files(
 pub(crate) struct RunSaveGuard {
     finished: std::sync::atomic::AtomicBool,
     lock: tokio::sync::Mutex<()>,
+    /// 自上次成功周期快照以来的「可持久化状态变更」版本号。
+    ///
+    /// 周期快照每 2 秒触发一次，但大部分 tick 之间模型只是在慢慢吐 token
+    /// （Token 事件明确不落盘、`current_messages` 只在迭代边界变化）。此前每次
+    /// tick 都无条件做 `load()` 全文件反序列化 + 两次全历史 clone + 整会话
+    /// `to_string` + `.bak` 拷贝 + `sync_all` + JSONL 逐消息重序列化，长任务里
+    /// 是数量级最大的一块固定税。用版本号把「没有新状态」的 tick 变成 O(1)
+    /// 的原子读，只有真正有变更时才落盘；崩溃恢复语义不变（变更仍 ≤2s 落盘）。
+    dirty_version: std::sync::atomic::AtomicU64,
+    /// 最近一次成功快照对应的版本号。
+    saved_version: std::sync::atomic::AtomicU64,
 }
 
 impl RunSaveGuard {
@@ -297,6 +308,63 @@ impl RunSaveGuard {
     pub(crate) fn mark_finished(&self) {
         self.finished
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// 记录一次可持久化状态变更（消息推进 / 可落盘事件到达）。
+    pub(crate) fn mark_dirty(&self) {
+        self.dirty_version
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// 是否有尚未落盘的变更。
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty_version
+            .load(std::sync::atomic::Ordering::Acquire)
+            != self
+                .saved_version
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// 一次快照成功写入后推进水位（取调用时刻的版本号，期间新增变更留到下次）。
+    pub(crate) fn mark_saved(&self) {
+        let v = self
+            .dirty_version
+            .load(std::sync::atomic::Ordering::Acquire);
+        self.saved_version
+            .store(v, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod save_guard_tests {
+    use super::RunSaveGuard;
+
+    #[test]
+    fn dirty_gate_skips_only_when_no_change_since_last_save() {
+        let g = RunSaveGuard::default();
+        assert!(!g.is_dirty(), "初始水位一致，不应触发快照");
+
+        g.mark_dirty();
+        assert!(g.is_dirty(), "可持久化事件到达后必须置脏");
+        g.mark_dirty();
+        g.mark_saved();
+        assert!(!g.is_dirty(), "成功快照后应清空脏标记");
+
+        // 快照期间又来了新事件：水位取的是调用时刻，新变更留到下次
+        let g2 = RunSaveGuard::default();
+        g2.mark_dirty();
+        g2.mark_saved();
+        g2.mark_dirty();
+        assert!(g2.is_dirty(), "保存之后的新变更不得被吞掉");
+    }
+
+    #[test]
+    fn finished_and_dirty_are_independent() {
+        let g = RunSaveGuard::default();
+        g.mark_finished();
+        g.mark_dirty();
+        assert!(g.is_dirty());
+        assert!(g.finished.load(std::sync::atomic::Ordering::Acquire));
     }
 }
 
@@ -403,6 +471,9 @@ pub(crate) async fn persist_session_snapshot(
     };
     if let Err(e) = session_store.save_data(&session_data).await {
         tracing::warn!("保存会话快照失败: {}", e);
+    } else if let Some(g) = save_guard {
+        // 只有写入成功才推进水位；失败时下一 tick 会重试。
+        g.mark_saved();
     }
 }
 

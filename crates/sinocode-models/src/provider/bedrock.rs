@@ -606,10 +606,8 @@ impl ModelProvider for BedrockProvider {
 pub struct BedrockSseStream {
     /// 底层字节流
     stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
-    /// 行缓冲区
-    buffer: String,
-    /// 跨读边界被切断的不完整 UTF-8 序列（见 `push_sse_bytes`）
-    pending_bytes: Vec<u8>,
+    /// SSE 分帧缓冲（累积文本 + 跨读 UTF-8 残字节 + 消费游标，见 `SseBuffer`）
+    sse: SseBuffer,
     /// 消息 ID
     message_id: String,
     /// 模型名称
@@ -632,8 +630,7 @@ impl BedrockSseStream {
     pub fn new(stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>) -> Self {
         Self {
             stream,
-            buffer: String::new(),
-            pending_bytes: Vec::new(),
+            sse: SseBuffer::new(),
             message_id: String::new(),
             model: String::new(),
             done: false,
@@ -843,7 +840,7 @@ impl Stream for BedrockSseStream {
                 return Poll::Pending;
             }
 
-            if let Some(event_text) = extract_sse_event(&mut this.buffer) {
+            if let Some(event_text) = this.sse.take_event() {
                 iterations += 1;
                 // 按 `event:` 切组、逐组解析全部 `data:` 行（含 \n 拼接 +
                 // 逐行兜底）。旧实现的标量 event_type/data 只留最后一组，
@@ -861,14 +858,14 @@ impl Stream for BedrockSseStream {
 
             match this.stream.poll_next_unpin(cx) {
                 Poll::Ready(Some(Ok(bytes))) => {
-                    if this.buffer.len() + bytes.len() > SSE_MAX_BUFFER_SIZE {
+                    if this.sse.len() + bytes.len() > SSE_MAX_BUFFER_SIZE {
                         this.done = true;
                         return Poll::Ready(Some(Err(ModelError::ParseError(format!(
                             "SSE 缓冲区超过上限 ({} bytes)，上游数据格式异常（缺少事件分隔符）",
                             SSE_MAX_BUFFER_SIZE
                         )))));
                     }
-                    push_sse_bytes(&mut this.pending_bytes, &mut this.buffer, &bytes);
+                    this.sse.push_bytes(&bytes);
                     continue;
                 }
                 Poll::Ready(Some(Err(e))) => {

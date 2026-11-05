@@ -4,16 +4,91 @@
 
 use super::*;
 
-/// 从缓冲区中提取下一个完整的 SSE 事件
+/// SSE 分帧缓冲：把「累积文本 + 跨读 UTF-8 残字节 + 消费游标」收在一个结构里。
 ///
-/// SSE 事件以空行（\n\n）分隔。此函数查找事件边界，
-/// 提取事件文本并从缓冲区中移除已处理的部分。
-pub(super) fn extract_sse_event(buffer: &mut String) -> Option<String> {
-    let boundary = buffer.find("\n\n")?;
-    let event_end = boundary + 2;
-    let event_text = buffer[..boundary].to_string();
-    buffer.drain(..event_end);
-    Some(event_text)
+/// 旧实现每读一次网络字节就 `String::from_utf8_lossy(...).to_string()` +
+/// `replace("\r\n", "\n")` 两次整段分配，每提取一个事件又 `to_string()` +
+/// `drain(..)` 把剩余缓冲区 memmove 一遍（一个 TCP 段里带几十个事件时近似
+/// O(n²)）。这里改为：
+/// - `take_event()` 返回借用 `&str`，只推进 `cursor`，不搬移缓冲区；
+/// - 只有游标越过阈值才 `drain` 一次，摊还 O(1)；
+/// - `push_bytes` 用 `Cow` 解码、就地做 CRLF 归一化，无 CRLF 时零额外拷贝。
+pub(crate) struct SseBuffer {
+    buffer: String,
+    pending_bytes: Vec<u8>,
+    cursor: usize,
+}
+
+/// 游标超过这个比例/绝对量才压紧缓冲区，避免长期只增不减。
+const SSE_COMPACT_THRESHOLD: usize = 64 * 1024;
+
+impl SseBuffer {
+    pub(super) fn new() -> Self {
+        Self {
+            buffer: String::new(),
+            pending_bytes: Vec::new(),
+            cursor: 0,
+        }
+    }
+
+    /// 供缓冲区上限保护使用的「未消费 + 待解码」字节量。
+    pub(super) fn len(&self) -> usize {
+        self.buffer.len().saturating_sub(self.cursor) + self.pending_bytes.len()
+    }
+
+    /// 把一次网络读到的字节追加进来（跨读边界的 UTF-8 残字节留到下次）。
+    pub(super) fn push_bytes(&mut self, bytes: &[u8]) {
+        self.pending_bytes.extend_from_slice(bytes);
+        let take = match std::str::from_utf8(&self.pending_bytes) {
+            Ok(_) => self.pending_bytes.len(),
+            Err(e) => match e.error_len() {
+                None => e.valid_up_to(),
+                Some(_) => self.pending_bytes.len(),
+            },
+        };
+        if take == 0 {
+            return;
+        }
+        // `\r\n` 被拆到两次读时，尾部裸 `\r` 留到下次，否则逐段 replace 配不成对。
+        let take = if self.pending_bytes[take - 1] == b'\r' {
+            take - 1
+        } else {
+            take
+        };
+        if take == 0 {
+            return;
+        }
+        let text = match std::str::from_utf8(&self.pending_bytes[..take]) {
+            Ok(s) => std::borrow::Cow::Borrowed(s),
+            Err(_) => String::from_utf8_lossy(&self.pending_bytes[..take]),
+        };
+        // 只有真的含 CRLF 才分配：绝大多数 SSE 流是纯 \n，直接 push_str 借用。
+        if text.contains("\r\n") {
+            let normalized = text.replace("\r\n", "\n");
+            self.buffer.push_str(&normalized);
+        } else {
+            self.buffer.push_str(&text);
+        }
+        self.pending_bytes.drain(..take);
+    }
+
+    /// 取出下一个完整事件，只推进游标、**不搬移剩余缓冲区**。
+    ///
+    /// 旧实现每个事件都 `buffer.drain(..event_end)`：一个 TCP 段里带几十个
+    /// 事件时，剩余内容被反复 memmove，复杂度近似 O(n²)。这里返回事件文本
+    /// 的一份所有权拷贝（每个事件 1 次小分配），把代价从「整段缓冲区搬移」
+    /// 降到「事件本身一次拷贝」；游标越过阈值才压紧一次，摊还 O(1)。
+    pub(super) fn take_event(&mut self) -> Option<String> {
+        // 上一次留下的游标若已越过阈值，先搬掉已消费前缀再找新事件。
+        if self.cursor >= SSE_COMPACT_THRESHOLD && self.cursor >= self.buffer.len() / 2 {
+            self.buffer.drain(..self.cursor);
+            self.cursor = 0;
+        }
+        let boundary = self.buffer[self.cursor..].find("\n\n")? + self.cursor;
+        let event = self.buffer[self.cursor..boundary].to_string();
+        self.cursor = boundary + 2;
+        Some(event)
+    }
 }
 
 /// 取出一个 SSE 事件里的全部 `data:` 载荷。
@@ -781,6 +856,80 @@ pub trait ModelProvider: Send + Sync {
 // =============================================================================
 // 单元测试
 // =============================================================================
+
+#[cfg(test)]
+mod sse_buffer_tests {
+    use super::SseBuffer;
+
+    #[test]
+    fn test_multiple_events_in_one_read_preserve_order() {
+        let mut buf = SseBuffer::new();
+        buf.push_bytes(b"data: {\"a\":1}\n\ndata: {\"a\":2}\n\ndata: {\"a\":3}\n\n");
+        let got: Vec<String> = std::iter::from_fn(|| buf.take_event()).collect();
+        assert_eq!(
+            got,
+            vec!["data: {\"a\":1}", "data: {\"a\":2}", "data: {\"a\":3}"]
+        );
+        assert_eq!(buf.len(), 0, "事件全部取出后不应残留字节");
+    }
+
+    #[test]
+    fn test_split_reads_and_split_multibyte_char() {
+        let mut buf = SseBuffer::new();
+        // 「数据」被 TCP 切成两段；\r\n 也被拆开
+        let s = "data: 数据\r\n\r\n";
+        let bytes = s.as_bytes();
+        buf.push_bytes(&bytes[..bytes.len() - 4]);
+        assert!(buf.take_event().is_none(), "事件未完整前不应产出");
+        buf.push_bytes(&bytes[bytes.len() - 4..]);
+        assert_eq!(
+            buf.take_event().as_deref(),
+            Some("data: 数据"),
+            "CRLF 归一化与跨读多字节字符都必须正确"
+        );
+    }
+
+    #[test]
+    fn test_partial_event_stays_buffered_and_crlf_normalized() {
+        let mut buf = SseBuffer::new();
+        buf.push_bytes(b"event: x\r\ndata: {\"k\":");
+        assert!(buf.take_event().is_none());
+        buf.push_bytes(b"1}\r\n\r\n");
+        assert_eq!(
+            buf.take_event().as_deref(),
+            Some("event: x\ndata: {\"k\":1}")
+        );
+    }
+
+    #[test]
+    fn test_compaction_does_not_lose_unread_bytes() {
+        let mut buf = SseBuffer::new();
+        // 大量小事件推过 64KB 压紧阈值，验证压紧后剩余事件不丢
+        let mut payload = Vec::new();
+        for i in 0..9000 {
+            payload.extend_from_slice(format!("data: {{\"i\":{i}}}\n\n").as_bytes());
+        }
+        buf.push_bytes(&payload);
+        let mut count = 0;
+        while let Some(ev) = buf.take_event() {
+            assert!(ev.starts_with("data: "));
+            count += 1;
+        }
+        assert_eq!(count, 9000, "压紧过程中不得丢失任何事件");
+        assert_eq!(buf.len(), 0);
+    }
+
+    #[test]
+    fn test_invalid_utf8_is_lossy_decoded() {
+        let mut buf = SseBuffer::new();
+        buf.push_bytes(b"data: ab\xffcd\n\n");
+        let ev = buf.take_event().unwrap();
+        assert!(
+            ev.contains('\u{fffd}'),
+            "非法字节按 lossy 处理，不得卡住缓冲区"
+        );
+    }
+}
 
 #[cfg(test)]
 mod retry_tests {

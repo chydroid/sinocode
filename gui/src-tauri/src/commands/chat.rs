@@ -1050,6 +1050,9 @@ pub(crate) async fn send_message(
 
         // v1.0.326：本轮运行的保存防覆盖守卫（周期快照 vs 最终/失败保存互斥）
         let save_guard = Arc::new(RunSaveGuard::default());
+        // 首 tick 必然要落一次盘：user 消息与加载的历史事件是在守卫创建之前
+        // 写入 collected_events 的，必须显式置脏，否则首轮快照会被脏门控跳过。
+        save_guard.mark_dirty();
         let tick_save_guard = save_guard.clone();
 
         // Task 1: 运行 Agent（使用经 slash 命令展开、模式/记忆增强后的 effective_message）
@@ -1187,6 +1190,12 @@ pub(crate) async fn send_message(
                     tokio::select! {
                         // 周期增量保存
                         _ = save_interval.tick() => {
+                            // 脏门控：自上次快照以来没有任何可持久化状态变更时直接跳过。
+                            // 纯 token 流式 tick 不再触发整文件 load/序列化/fsync/镜像重写；
+                            // 变更仍由下方 mark_dirty 保证 ≤2s 内落盘，崩溃恢复语义不变。
+                            if !tick_save_guard.is_dirty() {
+                                continue;
+                            }
                             let iter = *ec_iteration_count.read().await;
                             let decisions = ec_tool_call_decisions.read().await.clone();
                             let snapshot_messages = match crate::persistence::messages_snapshot_from_mirror(&save_mirror_slot).await {
@@ -1277,9 +1286,15 @@ pub(crate) async fn send_message(
                                         }
                                     }
 
-                                    // 收集事件用于会话恢复（剔除无展示价值的状态变更事件）
-                                    if !matches!(event, AgentStreamEvent::StateChanged { .. }) {
+                                    // 收集事件用于会话恢复：只保留真正会落盘的事件。
+                                    // Token / CommandOutput / RuleTriggered / StreamKeepalive
+                                    // 等在 clean_persist_events 里本来就会被过滤掉，
+                                    // 此前却每个流式 token 都 clone 一份进内存 Vec，
+                                    // 长回复下是 O(token 数) 的无用分配与内存驻留。
+                                    // 与落盘同一判据（should_persist），避免两处漂移。
+                                    if event.should_persist() {
                                         consume_events.write().await.push(event.clone());
+                                        tick_save_guard.mark_dirty();
                                     }
 
                                     // R21-FIX-004: 实时更新当前迭代计数，用于保存到 session 恢复状态栏 Iter
@@ -1326,8 +1341,9 @@ pub(crate) async fn send_message(
                                         if let Err(e) = event_app_handle.emit("agent-event", &event_data) {
                                             tracing::warn!("排空模式推送事件失败: {}", e);
                                         }
-                                        if !matches!(event, AgentStreamEvent::StateChanged { .. }) {
+                                        if event.should_persist() {
                                             consume_events.write().await.push(event);
+                                            tick_save_guard.mark_dirty();
                                         }
                                     }
                                     Ok(None) => break, // channel 已关闭
