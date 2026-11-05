@@ -3642,3 +3642,28 @@ fn test_normalize_compact_tail_pairing_downgrades_unclaimed_tool_result() {
     assert!(msgs[2].content.as_text().starts_with("[孤立工具结果] "));
     assert!(msgs[2].tool_call_id.is_none());
 }
+
+/// 补盲区门禁：`post_compaction_ceiling_tokens`（TUI 规则压缩后 / Server 循环内
+/// 使用的整段兜底天花板）必须与 `finalize_llm_compaction` 的 recent_ceiling 同口径
+/// ——阈值 × 60%，下限 2000——且在常规窗口下低于阈值，才能真正终止「压完仍超
+/// → 再压」循环。
+#[test]
+fn post_compaction_ceiling_matches_finalize_formula() {
+    use crate::context::{compaction_threshold_tokens, post_compaction_ceiling_tokens};
+    for window in [4_000usize, 8_000, 32_000, 128_000, 200_000] {
+        let threshold = compaction_threshold_tokens(window);
+        let ceiling = post_compaction_ceiling_tokens(window);
+        assert_eq!(
+            ceiling,
+            (threshold * 60 / 100).max(2_000),
+            "口径漂移: window={window}"
+        );
+        assert!(ceiling >= 2_000, "收敛下限: window={window}");
+        if threshold >= 2_000 {
+            assert!(
+                ceiling < threshold,
+                "天花板必须低于阈值: window={window} threshold={threshold} ceiling={ceiling}"
+            );
+        }
+    }
+}

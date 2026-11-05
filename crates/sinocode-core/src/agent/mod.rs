@@ -58,7 +58,6 @@ use sinocode_models::types::{
     MessageContent, ToolCall, ToolDefinition,
 };
 use sinocode_plugins::hooks::{HookContext, HookEvent, HookManager};
-use sinocode_plugins::{load_extensions_from_dir, render_dynamic_resources, DynamicResource};
 use sinocode_sandbox::error::SandboxError;
 use sinocode_sandbox::guard::SandboxGuard;
 use sinocode_sandbox::permission::{

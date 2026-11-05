@@ -40,8 +40,8 @@ mod budgets;
 
 pub use budgets::{
     approx_tokens_from_chars, compaction_threshold_tokens, critical_threshold_tokens,
-    CHARS_PER_TOKEN, COMPACTION_COOLDOWN_DELTA_RATIO, COMPACTION_INEFFECTIVE_RATIO,
-    COMPACTION_SERIALIZE_MSG_CAP_CHARS, COMPACTION_SUMMARY_MAX_CHARS,
+    post_compaction_ceiling_tokens, CHARS_PER_TOKEN, COMPACTION_COOLDOWN_DELTA_RATIO,
+    COMPACTION_INEFFECTIVE_RATIO, COMPACTION_SERIALIZE_MSG_CAP_CHARS, COMPACTION_SUMMARY_MAX_CHARS,
     COMPACTION_SUMMARY_MAX_TOKENS, COMPACTION_THRESHOLD_RATIO, CONTEXT_GUARD_THRESHOLD,
     CRITICAL_STATE_MSG_CHARS, CRITICAL_THRESHOLD_RATIO, DEFAULT_TOKEN_BUDGET,
     EMERGENCY_TOOL_RESULT_MAX_CHARS, IMAGE_TOKEN_COST, MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY,
@@ -81,7 +81,8 @@ pub use instructions::{
     generate_init_instructions, load_project_instructions, load_project_instructions_with_cwd,
 };
 pub use project_context_cache::{
-    clear_project_context_cache, invalidate_project_context, register_reload_hook,
+    clear_project_context_cache, invalidate_project_context, load_project_instructions_cached,
+    register_reload_hook,
 };
 pub use prompt::{MessageSource, PromptBuilder, PromptMessage};
 pub use token_budget::TokenBudget;

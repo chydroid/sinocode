@@ -364,3 +364,66 @@ per-message token 记忆化（阶段 3）、整会话序列化改流式 `to_writ
 
 **代码改动规模**：18 个已跟踪文件 + 2 个新文件，+1,400 / −320 行
 （其中 `html_utils.rs` 单遍 scanner 重写占 +738）。
+
+---
+
+## 10. 三界面生效面核查与盲区补齐（2026-11-06）
+
+> 触发：用户要求核查 §8/§9 的优化在 GUI/TUI/REPL 三界面是否都正常生效受益。
+> 方法：2 个 agent 独立调用链核查 + 本机符号/调用点验证 + 三端编译与门禁实测。
+> 结构性前提：**四个前端不共用同一条循环**——GUI/REPL 走 core AgentLoop（`run` / `run_single`
+> 又是两套），TUI（`tui.rs:3314 run_agent_loop`）与 Server（`handlers/chat.rs:192`）各自手写。
+
+### 10.1 核查结论（生效矩阵）
+
+| 优化 | GUI | TUI | REPL | Server |
+|---|:---:|:---:|:---:|:---:|
+| P0 快照脏门控 / P4 事件过滤 | 生效 | 不适用 | 不适用 | 不适用 |
+| P1 TUI 零分配签名 | 不适用 | 生效 | 不适用 | 不适用 |
+| P2 SSE 游标分帧 | 生效(流式) | 生效(流式) | 生效(流式) | 盲区(见 10.2) |
+| P3 零分配关键词匹配 | 生效 | 生效 | 生效 | 生效 |
+| B1 server SSE Arc 扇出 | 不适用 | 不适用 | 不适用 | 生效 |
+| B2 html 单遍 scanner | 生效 | 生效 | 生效 | 生效 |
+| B3 ceiling 增量记账 | 生效 | **盲区→已补** | 生效 | **盲区→已补** |
+| B4 项目上下文缓存 | 生效(最大) | **盲区→已补** | 生效(弱) | 不适用 |
+| B5 search_symbols | 生效 | 不适用 | 不适用 | 不适用 |
+| S1–S6 | 最全 | 部分 | 部分 | 几乎无 |
+
+「不适用」= 该端本来就没有这条路径（TUI 退出时才存一次、REPL 按轮保存、Server 每请求一次——
+**它们没有「每 2s 无条件整文件重写」这个被优化掉的浪费**，故无需对应优化），不是缺陷。
+
+### 10.2 补齐的盲区（本批改动）
+
+| # | 盲区 | 落地 | 门禁 |
+|---|---|---|---|
+| ① | Server 完全没有上下文压缩：`messages` 只增不减直至 `max_iterations` | `handlers/chat.rs` 新增 `compact_context_if_needed`（core `ContextManager::compact` 规则压缩 + `enforce_context_ceiling` 确定性天花板，B3 增量记账），循环每轮检查（首轮即查，历史可能已超阈） | server 2 单测（超阈压回阈值下 + 未超纯判定不改消息；测试首版构造了孤立 tool 历史被配对断言抓出，改真实形态） |
+| ② | TUI 规则压缩不走 `finalize_llm_compaction`，从不触发 ceiling（唯一生产调用点 `context/mod.rs:3911`） | `tui.rs` compact 块后补 `enforce_context_ceiling`；**归档计算保持在 ceiling 之前**（`compacted_away_prefix` 靠尾部逐字比对，ceiling 截断会让比对提前断开误归档）；ceiling 各级保护 system（TUI `messages[0]` 即系统提示） | 编译 + 既有 ceiling 等价性用例 |
+| ③ | TUI `tui.rs:4249` 直调未缓存的 `load_project_instructions`；**REPL `rebuild_agent_loop` 重建后根本不调 `set_project_root`——`/model` 切换后新引擎丢失 AGENTS.md 项目指令（真实功能回归，核查时发现）** | core 新增 canonical loader（`render_extension_dynamic_resources` 自 AgentLoop 关联函数迁入缓存模块——loader 必须唯一且全量加载，防部分快照写缓存后到者拿不到字段）+ 公开 `load_project_instructions_cached`；TUI 接入；`repl/controls.rs` 重建时补 `set_project_root`（缓存命中只 stat） | 缓存 5 单测（+cached wrapper roundtrip）+ ceiling 公式口径门禁 |
+| ④ | TUI `with_tools(tools.clone())` 每轮迭代深拷贝整表（S6 盲区） | `run_agent_loop` 顶部 `Arc::new(tools)`，每轮 `with_tools(Arc::clone(&tools))`；非流式回退路径借用不变 | 编译（deref coercion `&Arc<Vec<_>>`→`&[_]`） |
+
+新增 `context::post_compaction_ceiling_tokens`（阈值 × 60%，下限 2000，与 finalize 的
+`recent_ceiling` 同口径但不扣 system/summary——整段兜底用，system 在 ceiling 各级受保护）。
+
+### 10.3 质量门（2026-11-06 实测）
+
+`cargo test --workspace --lib --bins` **4,194 passed / 0 failed**（较 1.0.550 基线 +4：ceiling
+公式 1、cached wrapper 1、server 压缩 2）；`cargo check --workspace --all-targets` 干净；
+clippy `-D warnings`（既有 lint 白名单下）触及的 11 个文件零告警；体积棘轮 646 文件 / 0 超限。
+
+### 10.4 刻意不做 / 遗留观察
+
+- **Server 不改流式**（吃 P2）：`handlers/chat.rs:238` 注释明说非流式是为便于处理工具调用，
+  且下游 SSE 扇出已由 B1 优化；改流式收益不抵行为风险。
+- **~~Server 请求不带工具定义~~（已修，2026-11-06）**：核查时发现 `chat.rs` 的
+  `ChatRequest` 从不带 `with_tools`——模型看不到工具 schema 就不会产出 `tool_calls`，
+  `executor.execute` 的工具循环实际不可达，Server 退化为纯问答。已对齐 core AgentLoop
+  口径修复：`build_model_tools`（`registry.visible_to_llm()` 过滤 hidden_from_llm +
+  缓存友好排序 → `convert::tool_to_definition` → `Arc` 共享），请求侧 `supports_tools`
+  门控。注意 default registry 的 `visible_to_llm` 只含 5 个非延迟工具
+  （read_file/run_command/edit_file/search_files/todo_write）——web_fetch/list_directory/
+  script 等是延迟工具（`.with_deferred()`），刻意不占每轮上下文，与 AgentLoop 一致。
+  门禁：server `tools_tests` 3 项（与 visible_to_llm 逐一对应含顺序 / 顺序确定性 /
+  核心工具+schema+延迟工具排除）。
+- TUI `submit_message` 处 `self.tools.clone()`（`:1002`）是**每用户消息一次**的深拷贝（非每轮
+  迭代），量级可接受，未动。
+- 阶段 2b（历史 `Arc<[ChatMessage]>`）维持既定不实施决策：四端每轮 `messages.clone()` 仍在。

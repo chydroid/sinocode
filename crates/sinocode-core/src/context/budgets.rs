@@ -249,6 +249,18 @@ pub fn compaction_threshold_tokens(total_capacity: usize) -> usize {
     ((total_capacity as f64) * COMPACTION_THRESHOLD_RATIO) as usize
 }
 
+/// 压缩后的确定性天花板（token）。
+///
+/// 与 `finalize_llm_compaction` 的 `recent_ceiling` 同口径（阈值 ×
+/// [`POST_COMPACTION_TARGET_RATIO`]），并保留同一道 `.max(2_000)` 下限——
+/// `enforce_context_ceiling` 的收敛性证明以「ceiling ≥ 2000 token」为前提。
+/// 区别在于不扣 system/summary 估计：本函数供不经 `finalize_llm_compaction`
+/// 的调用方（TUI 规则压缩后、Server 推理循环内）对**整段 messages** 兜底使用；
+/// system 消息在 ceiling 各级都被保护（不丢弃、不截断），因此整段传入是安全的。
+pub fn post_compaction_ceiling_tokens(total_capacity: usize) -> usize {
+    (compaction_threshold_tokens(total_capacity) * POST_COMPACTION_TARGET_RATIO / 100).max(2_000)
+}
+
 /// 计算"达到紧急压缩阈值"时的 token 数
 ///
 /// `threshold = total_capacity * CRITICAL_THRESHOLD_RATIO`

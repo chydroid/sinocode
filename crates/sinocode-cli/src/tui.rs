@@ -3327,6 +3327,10 @@ async fn run_agent_loop(
     gate: PermissionGateSettings,
     sandbox_guard: Option<Arc<tokio::sync::RwLock<sinocode_sandbox::SandboxGuard>>>,
 ) {
+    // S6 同款（盲区 ④）：工具定义整轮不变，包成 Arc 后每轮迭代只做 O(1)
+    // 引用克隆；此前 `with_tools(tools.clone())` 每轮深拷贝整表（MCP 场景
+    // 可达数十 KB 描述与 schema）。
+    let tools = std::sync::Arc::new(tools);
     // A1 任务图接线（TUI 侧）：任务创建事件边界。
     // 任务 ID 由 App 侧在 spawn 前分配（App 持有 `task_host`），循环只按此 ID 发事件；
     // 这样中止收尾时 App 也能用同一个 ID 补发 `Outcome(aborted)`。
@@ -3413,6 +3417,8 @@ async fn run_agent_loop(
             if compacted.len() < messages.len() {
                 // 压缩只该影响发给模型的上下文；对话区保留完整聊天记录。
                 // 先把被裁掉的旧前缀送给 App 归档（展示用），再同步权威历史。
+                // 归档计算必须发生在 ceiling 之前：compacted_away_prefix 靠尾部
+                // 逐字比对，ceiling 截断内容会让比对提前断开、误归档仍保留的消息。
                 let archived = compacted_away_prefix(&messages, &compacted);
                 if !archived.is_empty() {
                     let _ = tx.send(AppEvent::MessagesArchived(archived));
@@ -3420,11 +3426,27 @@ async fn run_agent_loop(
                 messages = compacted;
                 let _ = tx.send(AppEvent::MessagesSynced(messages.clone()));
             }
+            // 盲区 ② 补齐：TUI 的规则压缩不走 finalize_llm_compaction，从不触发
+            // enforce_context_ceiling（唯一生产调用点在 core LLM 压缩收尾）。
+            // 这里补一次确定性天花板（B3 增量 token 表：1 次建表 + O(改变量)），
+            // 防止「压完仍超阈值 → 下一轮立刻再压」。ceiling 各级都保护 system
+            // 消息（messages[0] 即系统提示），整段传入安全。极小概率下 ceiling
+            // 额外裁掉的尾部消息不再单独归档（罕见路径，撞上限报错更糟）。
+            let ceiling = sinocode_core::context::post_compaction_ceiling_tokens(
+                provider.context_window().max(1),
+            );
+            let ceiling_report = sinocode_core::context::ContextManager::enforce_context_ceiling(
+                &mut messages,
+                ceiling,
+            );
+            if ceiling_report.dropped_messages > 0 || ceiling_report.truncated_messages > 0 {
+                let _ = tx.send(AppEvent::MessagesSynced(messages.clone()));
+            }
         }
 
         let mut request = ChatRequest::new(&model_name, messages.clone());
         if !tools.is_empty() && provider.supports_tools() {
-            request = request.with_tools(tools.clone());
+            request = request.with_tools(std::sync::Arc::clone(&tools));
         }
         request = request.with_max_tokens(max_output_tokens);
         if reasoning_effort.is_some() {
@@ -4246,7 +4268,10 @@ fn build_tui_system_prompt(
         .map(|t| t.name.clone())
         .collect();
     builder.set_available_tools(available);
-    if let Some(instructions) = sinocode_core::load_project_instructions(project_dir) {
+    // 盲区 ③ 补齐：走进程级 project_context_cache（与 GUI/REPL 的
+    // set_project_root 同一份快照与显式 reload 钩子）。TUI 每进程只构建一次
+    // 系统提示，收益是路径统一 + 未来多轮构建时不重读盘；签名命中时只 stat。
+    if let Some(instructions) = sinocode_core::load_project_instructions_cached(project_dir) {
         let _ = builder.add_project_instructions(instructions);
     }
     if !skills_metadata.trim().is_empty() {

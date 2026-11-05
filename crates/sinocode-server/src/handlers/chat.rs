@@ -189,6 +189,24 @@ pub async fn chat(
             let mut iterations = 0;
             let mut final_content = String::new();
 
+            // 模型工具清单（盲区补齐）：此前 ChatRequest 从不带工具定义——模型
+            // 看不到任何工具 schema 就不会产出 tool_calls，下方 `executor.execute`
+            // 的工具循环实际不可达，Server 退化为纯问答。对齐 core AgentLoop 构建
+            // 工具清单的口径：`registry.visible_to_llm()`（过滤 hidden_from_llm 的
+            // 废弃工具 + 缓存友好排序，见 registry 注释），经 `tool_to_definition`
+            // 转换后包成 Arc，循环内每轮 `with_tools` 只做 O(1) 引用克隆。
+            let model_tools = build_model_tools(&executor);
+
+            // 上下文管理：此前 Server 完全没有压缩——messages 只增不减直至
+            // max_iterations，长会话直接撞模型上下文上限。复用 core
+            // ContextManager 的规则压缩 + 确定性天花板（B3 增量 token 表：
+            // 1 次建表 + O(改变量)），与 TUI 独立循环同口径。
+            let context_window = provider.context_window().max(1);
+            let mut context_manager = sinocode_core::context::ContextManager::new(
+                sinocode_core::context::TokenBudget::for_model(context_window),
+                sinocode_core::context::compaction_threshold_tokens(context_window),
+            );
+
             loop {
                 // 客户端断连检查：SSE receiver drop 时 tx.closed() 返回 true
                 if tx.is_closed() {
@@ -218,12 +236,28 @@ pub async fn chat(
                 }
                 iterations += 1;
 
-                // 构建推理请求
-                let chat_request = sinocode_models::types::ChatRequest::new(
+                // 上下文压缩检查：会话历史本身可能已超阈值（首轮即检查），且
+                // 每轮工具结果都在追加。压缩/天花板只影响发给模型的上下文，
+                // 请求结束时压缩后的历史照常写回会话存储（与 core 压缩语义一致）。
+                if compact_context_if_needed(&mut messages, &mut context_manager, context_window)
+                {
+                    tracing::info!(
+                        "Server 上下文已压缩 (session={}, iteration={iterations}, messages={})",
+                        session_id_clone,
+                        messages.len()
+                    );
+                }
+
+                // 构建推理请求（带工具定义；provider 不支持工具时省略，
+                // 与 TUI/AgentLoop 的 supports_tools 门控同口径）
+                let mut chat_request = sinocode_models::types::ChatRequest::new(
                     &model,
                     messages.clone(),
-                )
-                .with_max_tokens(provider.max_output_tokens());
+                );
+                if !model_tools.is_empty() && provider.supports_tools() {
+                    chat_request = chat_request.with_tools(std::sync::Arc::clone(&model_tools));
+                }
+                let chat_request = chat_request.with_max_tokens(provider.max_output_tokens());
 
                 // 尝试推理（非流式，便于处理工具调用）
                 let response = match provider.chat(chat_request).await {
@@ -558,6 +592,60 @@ pub async fn get_messages(
     Ok(Json(messages))
 }
 
+/// 上下文压缩检查：Server 此前完全没有压缩，长会话 `messages` 只增不减直至
+/// `max_iterations`，直接撞模型上下文上限。
+///
+/// 复用 core `ContextManager` 的规则压缩（`compact`）+ 确定性天花板
+/// （`enforce_context_ceiling`，B3 增量 token 表：1 次建表 + O(改变量)），
+/// 与 TUI 独立循环同口径；天花板取 [`post_compaction_ceiling_tokens`]（阈值
+/// × 60%，下限 2000），system 消息在各级都被保护（不丢不截）。
+///
+/// 返回是否发生了压缩/裁剪（调用方据此记日志）。
+fn compact_context_if_needed(
+    messages: &mut Vec<sinocode_models::types::ChatMessage>,
+    context_manager: &mut sinocode_core::context::ContextManager,
+    context_window: usize,
+) -> bool {
+    if !context_manager.needs_compaction_for_messages(messages) {
+        return false;
+    }
+    let mut compacted = context_manager.compact(messages);
+    let ceiling = sinocode_core::context::post_compaction_ceiling_tokens(context_window);
+    let report =
+        sinocode_core::context::ContextManager::enforce_context_ceiling(&mut compacted, ceiling);
+    *messages = compacted;
+    if report.dropped_messages > 0 || report.truncated_messages > 0 {
+        tracing::info!(
+            "确定性天花板兜底：丢弃 {} 条、截断/降级 {} 条（ceiling={ceiling} token）",
+            report.dropped_messages,
+            report.truncated_messages
+        );
+    }
+    true
+}
+
+/// 构建发给模型的工具定义清单（Server 循环用）。
+///
+/// 口径与 core AgentLoop 一致：`registry.visible_to_llm()`——
+/// - 过滤 `hidden_from_llm`（search_content、git_status 等废弃工具不暴露给模型）；
+/// - 缓存友好排序（基础工具按名字节序、中途上线工具尾部追加），tools 数组
+///   序列化在请求前部，顺序稳定是 DeepSeek 等协议前缀缓存的前提；
+/// - 经 `sinocode_core::convert::tool_to_definition` 转换（与 AgentLoop/TUI
+///   同一转换器）。
+///
+/// 返回 `Arc`：请求逐轮构建时只克隆引用，不深拷贝整表（S6 口径）。
+fn build_model_tools(
+    executor: &sinocode_tools::executor::ToolExecutor,
+) -> std::sync::Arc<Vec<sinocode_models::types::ToolDefinition>> {
+    let definitions: Vec<sinocode_models::types::ToolDefinition> = executor
+        .registry()
+        .visible_to_llm()
+        .iter()
+        .map(sinocode_core::convert::tool_to_definition)
+        .collect();
+    std::sync::Arc::new(definitions)
+}
+
 /// 修复孤立的 tool_calls 消息
 ///
 /// 当推理被中断（客户端断连或超迭代上限）时，最后一条 assistant 消息可能包含
@@ -690,6 +778,187 @@ async fn save_chat_history(
                 session_id,
                 e,
                 messages.len()
+            );
+        }
+    }
+}
+
+// =============================================================================
+// 单元测试：上下文压缩（补盲区 ①）
+// =============================================================================
+#[cfg(test)]
+mod compaction_tests {
+    use super::compact_context_if_needed;
+    use sinocode_models::types::ChatMessage;
+
+    /// 超阈值历史必须被压回阈值以下，且受保护消息保留、不留下悬空 tool 消息。
+    #[test]
+    fn compaction_trims_over_threshold_history() {
+        let window = 8_000usize;
+        let mut ctx = sinocode_core::context::ContextManager::new(
+            sinocode_core::context::TokenBudget::for_model(window),
+            sinocode_core::context::compaction_threshold_tokens(window),
+        );
+        let big = "内".repeat(30_000);
+        // 配对良好的真实形态：tool_result 前面必须有 assistant(tool_calls)
+        //（Server 历史来自工具循环 + repair_orphan_tool_calls 兜底）。
+        let mut messages = vec![
+            ChatMessage::system("系统指令"),
+            ChatMessage::user("任务目标"),
+            ChatMessage::assistant_with_tools(
+                "中间回答",
+                vec![sinocode_models::types::ToolCall {
+                    id: "t1".to_string(),
+                    call_type: "function".to_string(),
+                    function: sinocode_models::types::FunctionCall {
+                        name: "read_file".to_string(),
+                        arguments: "{\"path\":\"a.txt\"}".to_string(),
+                    },
+                }],
+            ),
+            ChatMessage::tool_result("t1", big.clone()),
+            ChatMessage::user("最后的问题"),
+        ];
+        assert!(
+            ctx.needs_compaction_for_messages(&messages),
+            "前置：构造的历史必须超阈值"
+        );
+
+        let changed = compact_context_if_needed(&mut messages, &mut ctx, window);
+        assert!(changed, "超阈值时必须发生压缩");
+
+        // 核心不变量：压缩 + 确定性天花板后必须回到阈值以下（终止「压完仍超」循环）
+        assert!(
+            !ctx.needs_compaction_for_messages(&messages),
+            "压缩后仍超阈值 = 天花板失效"
+        );
+        // 受保护消息保留
+        assert!(messages
+            .iter()
+            .any(|m| m.content.as_text().contains("任务目标")));
+        assert!(messages
+            .iter()
+            .any(|m| m.content.as_text().contains("最后的问题")));
+        // 配对安全：不允许出现无 assistant(tool_calls) 前导的孤立 tool 消息
+        let mut preceded_by_calls = false;
+        for m in &messages {
+            match m.role.as_str() {
+                "assistant" => preceded_by_calls = m.tool_calls.is_some(),
+                "tool" => assert!(preceded_by_calls, "出现未配对的孤立 tool 消息"),
+                _ => preceded_by_calls = false,
+            }
+        }
+    }
+
+    /// 未超阈值时是纯 O(阈值) 判定，不得改动消息。
+    #[test]
+    fn compaction_is_noop_under_threshold() {
+        let window = 8_000usize;
+        let mut ctx = sinocode_core::context::ContextManager::new(
+            sinocode_core::context::TokenBudget::for_model(window),
+            sinocode_core::context::compaction_threshold_tokens(window),
+        );
+        let mut messages = vec![
+            ChatMessage::system("系统指令"),
+            ChatMessage::user("你好"),
+            ChatMessage::assistant("你好，有什么可以帮你？"),
+        ];
+        let before_len = messages.len();
+        let before_first = messages[0].content.as_text();
+        assert!(!compact_context_if_needed(&mut messages, &mut ctx, window));
+        assert_eq!(messages.len(), before_len, "未超阈值时不得增删消息");
+        assert_eq!(
+            messages[0].content.as_text(),
+            before_first,
+            "未超阈值时不得改写消息内容"
+        );
+    }
+}
+
+// =============================================================================
+// 单元测试：模型工具清单（补盲区：Server 此前请求不带工具定义）
+// =============================================================================
+#[cfg(test)]
+mod tools_tests {
+    use super::build_model_tools;
+
+    fn test_executor() -> sinocode_tools::executor::ToolExecutor {
+        let registry = std::sync::Arc::new(sinocode_tools::registry::ToolRegistry::default());
+        sinocode_tools::executor::ToolExecutor::new(
+            registry,
+            sinocode_tools::types::ToolContext {
+                working_dir: std::env::temp_dir().to_string_lossy().to_string(),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// 清单必须非空（default registry 含内置工具），且与 registry.visible_to_llm()
+    /// 的名字序列**逐一对应**——这是对 AgentLoop 口径一致性的直接断言：既不能
+    /// 暴露 hidden_from_llm 的废弃工具，也不能漏掉应可见的工具。
+    #[test]
+    fn model_tools_match_visible_to_llm_exactly() {
+        let executor = test_executor();
+        let tools = build_model_tools(&executor);
+        assert!(!tools.is_empty(), "default registry 的内置工具不应为空");
+
+        let expected: Vec<String> = executor
+            .registry()
+            .visible_to_llm()
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        let got: Vec<String> = tools.iter().map(|d| d.function.name.clone()).collect();
+        assert_eq!(
+            got, expected,
+            "工具清单必须与 visible_to_llm 完全一致（含顺序）"
+        );
+    }
+
+    /// 顺序确定性：tools 数组位于请求前部，DeepSeek 等协议的前缀缓存按
+    /// 最长公共前缀匹配——同 registry 两次构建必须逐字节同序。
+    #[test]
+    fn model_tools_order_is_deterministic() {
+        let executor = test_executor();
+        let a = build_model_tools(&executor);
+        let b = build_model_tools(&executor);
+        let a_names: Vec<String> = a.iter().map(|d| d.function.name.clone()).collect();
+        let b_names: Vec<String> = b.iter().map(|d| d.function.name.clone()).collect();
+        assert_eq!(a_names, b_names, "两次构建顺序必须一致（前缀缓存前提）");
+    }
+
+    /// 定义内容抽查：非延迟的核心工具必须在清单中，且 parameters 为 JSON 对象。
+    /// 注意：web_fetch / list_directory / script 等是**延迟工具**（`.with_deferred()`，
+    /// 刻意不占每轮上下文），与 AgentLoop 口径一致地不在 visible_to_llm 里——
+    /// 本测试首版误把它们当预期，被真实输出纠正。
+    #[test]
+    fn model_tools_contain_core_builtins_with_schema() {
+        let executor = test_executor();
+        let tools = build_model_tools(&executor);
+        let names: Vec<&str> = tools.iter().map(|d| d.function.name.as_str()).collect();
+        for core in [
+            "read_file",
+            "run_command",
+            "edit_file",
+            "search_files",
+            "todo_write",
+        ] {
+            assert!(
+                names.contains(&core),
+                "核心工具 {core} 必须在清单中: {names:?}"
+            );
+        }
+        for deferred in ["list_directory", "web_fetch"] {
+            assert!(
+                !names.contains(&deferred),
+                "延迟工具 {deferred} 不应进每轮工具清单: {names:?}"
+            );
+        }
+        for d in tools.iter() {
+            assert!(
+                d.function.parameters.is_object(),
+                "工具 {} 的 parameters 应为 JSON 对象",
+                d.function.name
             );
         }
     }

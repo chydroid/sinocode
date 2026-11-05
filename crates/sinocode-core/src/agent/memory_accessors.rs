@@ -419,12 +419,9 @@ impl AgentLoop {
             return;
         }
 
-        let root_for_load = root.clone();
-        let snapshot = pcc::get_or_load(&root, || pcc::ProjectContextSnapshot {
-            signature: 0, // 由 get_or_load 覆写
-            instructions: crate::context::load_project_instructions(&root_for_load),
-            dynamic_resources: Self::render_extension_dynamic_resources(&root_for_load),
-        });
+        // canonical_load 由缓存模块提供：指令 + 扩展动态资源一次读全。
+        // loader 必须唯一——部分加载的快照写进缓存会让后到者拿不到自己的字段。
+        let snapshot = pcc::get_or_load(&root, || pcc::canonical_load(&root));
 
         if let Some(instructions) = snapshot.instructions.as_ref() {
             if let Err(e) = self
@@ -460,30 +457,6 @@ impl AgentLoop {
         // set_project_root 在 GUI 位于 send_message 内、**每条用户消息都会执行**，
         // 且 agent 干活会增删文件导致地图漂移 → Tier2 前缀缓存被系统性击穿；
         // 结构探索由 list_directory（recursive=true 自动剪枝忽略名单 + 截断提示）按需完成。
-    }
-
-    /// 渲染宿主扩展贡献的动态上下文资源为可注入系统提示的文本块
-    ///
-    /// 扫描 `<root>/.sinocode/extensions/*/extension.json` 与 `.claude` 兼容目录，
-    /// 汇总各扩展的 `resources`（Text/File/Glob），经 `render_dynamic_resources`
-    /// 渲染成 `[扩展动态资源] ... [/扩展动态资源]` 文本。无任何扩展或全部为空则
-    /// 返回 None（调用方跳过注入）。
-    pub(super) fn render_extension_dynamic_resources(root: &std::path::Path) -> Option<String> {
-        // 返回值带冲突报告（同名 id 的扩展已被解析层去重）；这里只要扩展列表
-        let (extensions, _conflicts) = load_extensions_from_dir(root);
-        if extensions.is_empty() {
-            return None;
-        }
-        let resources: Vec<DynamicResource> = extensions
-            .into_iter()
-            .flat_map(|e| e.resources.into_iter())
-            .collect();
-        let rendered = render_dynamic_resources(&resources);
-        if rendered.is_empty() {
-            None
-        } else {
-            Some(rendered)
-        }
     }
 
     /// 截断签名到 max_chars 字符（按字符而非字节，避免 UTF-8 panic）

@@ -171,12 +171,12 @@ pub use context::{
     emergency_truncate_tool_result, emergency_truncate_tool_results,
     emergency_truncate_tool_results_default, generate_init_instructions, guard_context_overflow,
     hard_compact_with_binary_decrease, is_request_payload_too_large_error,
-    load_project_instructions, load_project_instructions_with_cwd, safe_compaction_cutoff,
-    truncate_str_boundary, CompactionResult, ContextManager, ImageTypeCounts,
-    PipelineCompactionResult, PromptBuilder, TokenBudget, CHARS_PER_TOKEN,
-    COMPACTION_THRESHOLD_RATIO, CONTEXT_GUARD_THRESHOLD, CRITICAL_THRESHOLD_RATIO,
-    DEFAULT_TOKEN_BUDGET, EMERGENCY_TOOL_RESULT_MAX_CHARS, IMAGE_TOKEN_COST,
-    MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY, MIN_TURNS_TO_KEEP, RECENT_TURNS_TO_KEEP,
+    load_project_instructions, load_project_instructions_cached,
+    load_project_instructions_with_cwd, safe_compaction_cutoff, truncate_str_boundary,
+    CompactionResult, ContextManager, ImageTypeCounts, PipelineCompactionResult, PromptBuilder,
+    TokenBudget, CHARS_PER_TOKEN, COMPACTION_THRESHOLD_RATIO, CONTEXT_GUARD_THRESHOLD,
+    CRITICAL_THRESHOLD_RATIO, DEFAULT_TOKEN_BUDGET, EMERGENCY_TOOL_RESULT_MAX_CHARS,
+    IMAGE_TOKEN_COST, MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY, MIN_TURNS_TO_KEEP, RECENT_TURNS_TO_KEEP,
     SINGLE_OUTPUT_MAX_FRACTION,
 };
 pub use context_rebuilder::{

@@ -529,15 +529,19 @@ fn test_digest_prose_dominated_output_prefers_tail_over_musing_head() {
     assert!(d.chars().count() <= 200);
 }
 
-/// 回归测试：render_extension_dynamic_resources 应发现扩展的 Text/File 资源
-/// 并渲染出可注入系统提示的文本块；无扩展时返回 None。
+/// 回归测试：`project_context_cache::render_extension_dynamic_resources`（自
+/// `AgentLoop` 关联函数迁移，canonical loader 随缓存）应发现扩展的 Text/File
+/// 资源并渲染出可注入系统提示的文本块；无扩展时返回 None。
 #[test]
 fn test_render_extension_dynamic_resources() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
 
     // 无扩展 → None
-    assert_eq!(AgentLoop::render_extension_dynamic_resources(root), None);
+    assert_eq!(
+        crate::context::project_context_cache::render_extension_dynamic_resources(root),
+        None
+    );
 
     // 构造一个声明 Text + File 资源的扩展
     let ext_dir = root.join(".sinocode").join("extensions").join("demo-ext");
@@ -557,7 +561,8 @@ fn test_render_extension_dynamic_resources() {
     )
     .unwrap();
 
-    let rendered = AgentLoop::render_extension_dynamic_resources(root).unwrap();
+    let rendered =
+        crate::context::project_context_cache::render_extension_dynamic_resources(root).unwrap();
     assert!(rendered.contains("[扩展动态资源]"));
     assert!(rendered.contains("这是介绍"));
     assert!(rendered.contains("note-body"));

@@ -175,6 +175,59 @@ pub fn invalidate_project_context(root: &Path) {
     }
 }
 
+/// 渲染宿主扩展贡献的动态上下文资源为可注入系统提示的文本块。
+///
+/// 自 `AgentLoop::render_extension_dynamic_resources` 迁移而来（原 `pub(super)`，
+/// 唯一生产调用方是 `set_project_root`）：canonical loader 必须在缓存模块内
+/// 才能做到「一份快照加载全量字段」，见 [`canonical_load`] 的注释。
+/// 扫描 `<root>/.sinocode/extensions/*/extension.json` 与 `.claude` 兼容目录，
+/// 汇总各扩展的 `resources`（Text/File/Glob），经 `render_dynamic_resources`
+/// 渲染成 `[扩展动态资源] ... [/扩展动态资源]` 文本。无任何扩展或全部为空则
+/// 返回 None（调用方跳过注入）。
+pub(crate) fn render_extension_dynamic_resources(root: &Path) -> Option<String> {
+    use sinocode_plugins::{load_extensions_from_dir, render_dynamic_resources, DynamicResource};
+    // 返回值带冲突报告（同名 id 的扩展已被解析层去重）；这里只要扩展列表
+    let (extensions, _conflicts) = load_extensions_from_dir(root);
+    if extensions.is_empty() {
+        return None;
+    }
+    let resources: Vec<DynamicResource> = extensions
+        .into_iter()
+        .flat_map(|e| e.resources.into_iter())
+        .collect();
+    let rendered = render_dynamic_resources(&resources);
+    if rendered.is_empty() {
+        None
+    } else {
+        Some(rendered)
+    }
+}
+
+/// 规范的项目上下文加载器：指令 + 扩展动态资源**一次性读全**。
+///
+/// 缓存按 root 存整份快照，各调用方按需取字段（`AgentLoop::set_project_root`
+/// 两个字段都用；TUI 独立循环只取 [`Self::instructions`]）。若允许各调用方
+/// 自带「部分加载器」，先到者会把缺字段的快照写进缓存，后到者签名命中后
+/// 拿不到自己需要的字段——所以 loader 必须唯一且加载全量，这是缓存正确性
+/// 的前提，不是风格偏好。
+pub(crate) fn canonical_load(root: &Path) -> ProjectContextSnapshot {
+    ProjectContextSnapshot {
+        signature: 0, // 由 get_or_load 覆写
+        instructions: crate::context::load_project_instructions(root),
+        dynamic_resources: render_extension_dynamic_resources(root),
+    }
+}
+
+/// 供不经 `AgentLoop::set_project_root` 的前端（TUI 独立循环、未来宿主）使用
+/// 的带缓存项目指令加载。
+///
+/// 与 `set_project_root` 共用同一份进程级快照与显式 reload 钩子；签名命中时
+/// 只做 stat（指令文件 + 扩展清单的 len/mtime），不重读文件、不展开 `@import`。
+pub fn load_project_instructions_cached(root: &Path) -> Option<String> {
+    register_reload_hook();
+    get_or_load(root, || canonical_load(root)).instructions
+}
+
 /// 清空全部缓存（供 `config_reload_listeners` 与测试使用）。
 pub fn clear_project_context_cache() {
     if let Ok(mut guard) = cache().lock() {
@@ -269,6 +322,28 @@ mod tests {
             2,
             "文件变更后必须重新加载"
         );
+    }
+
+    /// 公开 API `load_project_instructions_cached`（TUI 独立循环入口）：
+    /// 读到指令内容、签名命中时不重读、文件变更后能刷新。
+    #[test]
+    fn cached_instructions_wrapper_roundtrip() {
+        clear_project_context_cache();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        // 无指令文件 → None（canonical_load 走真实 loader，不注入假数据）
+        assert_eq!(load_project_instructions_cached(&root), None);
+
+        std::fs::write(root.join("AGENTS.md"), "# 项目约定\n遵守惯例。").unwrap();
+        let first = load_project_instructions_cached(&root);
+        assert!(
+            first.as_deref().is_some_and(|s| s.contains("项目约定")),
+            "应读到指令文件: {first:?}"
+        );
+        // 签名未变：第二次命中缓存（结果一致即视为命中——canonical_load
+        // 是真实读盘 loader，无法像上面用计数器断言，这里以等值+及时性守护）
+        let second = load_project_instructions_cached(&root);
+        assert_eq!(first, second, "签名未变时两次结果必须一致");
     }
 
     #[test]

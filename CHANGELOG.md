@@ -6,6 +6,33 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.551] — 2026-11-06
+
+本版完成三界面生效面核查后的**盲区补齐**（`performance-analysis.md` §10）：对 1.0.549/1.0.550 的每项优化按真实调用链核查 GUI/TUI/REPL/Server 四前端的实际生效面（GUI/REPL 走 core AgentLoop，TUI 与 Server 各自手写循环），把「本可受益却没走到」的盲区逐项落地。
+
+### 修复
+
+- **Server 请求不带工具定义（本次核心）**：`handlers/chat.rs` 的 `ChatRequest` 从不带 `with_tools`——模型看不到任何工具 schema 就不会产出 `tool_calls`，`executor.execute` 的工具循环实际不可达，Server 一直退化为纯问答。新增 `build_model_tools`：对齐 core AgentLoop 口径，`registry.visible_to_llm()`（过滤 `hidden_from_llm` 废弃工具 + 缓存友好排序，tools 数组顺序稳定是 DeepSeek 等协议前缀缓存的前提）→ `convert::tool_to_definition` → `Arc` 共享；请求侧加 `supports_tools` 门控（与 TUI/AgentLoop 同口径）。注意 default registry 下 `visible_to_llm` 只含 5 个非延迟工具（web_fetch/list_directory/script 等是延迟工具，刻意不占每轮上下文），测试首版误判被真实输出纠正。
+- **Server 完全没有上下文压缩**：新增 `compact_context_if_needed`（core `ContextManager::compact` 规则压缩 + `enforce_context_ceiling` 确定性天花板，B3 增量 token 表），推理循环每轮检查（首轮即查——会话历史可能已超阈），messages 不再只增不减直至撞模型上下文上限。
+- **REPL `/model` 切换后丢失项目指令（真实功能回归）**：`rebuild_agent_loop` 重建 AgentLoop 后从不调 `set_project_root`，新引擎丢失 AGENTS.md 项目指令、任务树与技术栈检测。已在重建时补调（进程级 project_context_cache 命中时只 stat 不重读盘）。
+
+### 盲区补齐（TUI）
+
+- **压缩后确定性天花板**：TUI 规则压缩不走 `finalize_llm_compaction`，从不触发 `enforce_context_ceiling`（唯一生产调用点在 core LLM 压缩收尾）。compact 块后补一次；归档计算保持在 ceiling 之前——`compacted_away_prefix` 靠尾部逐字比对，ceiling 截断会让比对提前断开、误归档仍保留的消息。ceiling 各级保护 system 消息（TUI `messages[0]` 即系统提示）。
+- **项目指令走进程级缓存**：`build_tui_system_prompt` 此前直调未缓存的 `load_project_instructions`，改走新增公开 API `load_project_instructions_cached`（与 GUI/REPL 的 `set_project_root` 共用同一份快照与显式 reload 钩子）。
+- **工具表 Arc 共享**：`run_agent_loop` 此前每轮迭代 `with_tools(tools.clone())` 深拷贝整表（S6 同款盲区），改为循环外 `Arc::new` + 每轮 O(1) 引用克隆。
+
+### 基础设施
+
+- core 新增 `post_compaction_ceiling_tokens`（阈值 × 60%、下限 2000，与 `finalize_llm_compaction` 的 `recent_ceiling` 同口径但不扣 system/summary——供整段 messages 兜底使用，system 在 ceiling 各级受保护）；canonical loader 迁入 `project_context_cache`（loader 必须唯一且全量加载，防部分快照写缓存后到者拿不到字段）。
+
+### 质量门
+
+- 全量 `cargo test --workspace --lib --bins`：**4,197 passed / 0 failed**（较 1.0.550 基线 +7：server 压缩 2 + 工具清单 3 + 缓存 wrapper 1 + ceiling 公式 1）；`cargo check --workspace --all-targets` 干净；clippy `-D warnings` 触及文件零告警；体积棘轮 646 文件 / 0 超限。
+- server 单测两处被真实输出纠正：压缩测试首版构造了孤立 tool 历史（ceiling 只在 drain 循环中顺带降级孤儿，真实历史本就配对良好）；工具清单测试首版误把延迟工具当预期。
+
+---
+
 ## [1.0.550] — 2026-11-05
 
 本版是**跨模块/生命周期改造批次**：把上一版点出的 4 项刻意递延项逐项落地，并顺带收口「Pi 代码地图」的历史遗留。与 1.0.549 一样，全部以 Pi 实证为准绳——核查后发现清单里 3 项的字面做法与 Pi 的实际设计相反，因此按「Pi 怎么做 + 本项目是否已有等价实现」修正了口径，而不是照单实现。完整论证见 `docs/code-map-decision-2026-11-05.md` 与 `performance-analysis.md` §9。

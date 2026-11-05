@@ -115,6 +115,14 @@ impl ReplSession {
                 }
                 // 沙箱守卫随重建回灌（漏挂 = /model 切换后沙箱静默失效）
                 self.attach_sandbox_guard(&mut new_agent_loop);
+                // 盲区 ③ 补齐：重建后的新引擎此前不带项目根——AGENTS.md 项目
+                // 指令、任务树、技术栈检测全部丢失，/model 切换后模型失忆项目
+                // 约定。进程级 project_context_cache 命中时这次只 stat 不重读盘。
+                {
+                    let project_dir = std::fs::canonicalize(&self.project_dir)
+                        .unwrap_or_else(|_| self.project_dir.clone());
+                    new_agent_loop.set_project_root(project_dir);
+                }
                 // R-FIX-2026-10-12（CLI 补齐）：重建后回灌对话历史——
                 // run_single 只接收本轮 prompt，循环内历史存于 AgentLoop 内部状态；
                 // 此前仅 --resume 路径调用 set_messages，/model /style 切换重建后
