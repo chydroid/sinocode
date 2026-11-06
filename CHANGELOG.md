@@ -6,6 +6,22 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.552] — 2026-11-06
+
+本版是**全面代码审查后的确认性 bug 修复批次**：逐模块核查全项目后，只对「能定位到具体触发条件与调用链、确有错误后果」的候选落地修复，其余疑似项一律不改动，避免把猜测当成 bug 顺带重构。最终确认并修复 2 个真实 bug（完整登记见 `test_logs/bugs.md`）。
+
+### 修复
+
+- **`edit_file` 最接近位置诊断的越界 panic（高危）**：`executor/write_edit.rs` 的 `nearest_mismatch_hint` 用锚点投票对齐窗口，但只保证 `best_i = i - j`（某对 trim 相等行的偏移），从未校验 `best_i + n <= file_lines.len()`。当 `old_str` 首行恰好 trim 等于文件尾部某行、其余行不匹配时，`best_i` 会落在靠近文件末尾处，预览/差异循环访问 `file_lines[best_i + j]` 越界 panic，整个 `edit_file` 工具挂掉。修复：把 `best_i` 钳到「窗口完整落在文件内」的最大合法起点（`best_i.min(file_lines.len().saturating_sub(n))`），不改变命中逻辑，只消除越界。
+- **GUI 优化提示词命令带 `provider/` 前缀直发 API 致 404（高危）**：`commands/chat.rs` 的 `optimize_prompt` 从 `cfg.available_models[0]` 或 `cfg.default_model` 取模型名后直接发给 API；`default_model` 存的是设置页/聊天框的选中值（形如 `provider/model`），而 openai 兼容 transport 不剥前缀，带前缀直发会被网关判成未知模型。修复：取到选中值后经 `ModelRouter::api_model_name` 归一化成裸模型名，与 `chat` 命令、健康检查共用同一前缀归一化口径。
+
+### 质量门
+
+- `cargo test --workspace --lib`：**3,791 passed / 0 failed / 1 ignored**；`cargo check --package sinocode-tools --package sinocode-gui` 通过；两个改动文件 rustfmt 通过。
+- 两处均为最小变更，未改动相邻代码、未新增功能或抽象。
+
+---
+
 ## [1.0.551] — 2026-11-06
 
 本版完成三界面生效面核查后的**盲区补齐**（`performance-analysis.md` §10）：对 1.0.549/1.0.550 的每项优化按真实调用链核查 GUI/TUI/REPL/Server 四前端的实际生效面（GUI/REPL 走 core AgentLoop，TUI 与 Server 各自手写循环），把「本可受益却没走到」的盲区逐项落地。

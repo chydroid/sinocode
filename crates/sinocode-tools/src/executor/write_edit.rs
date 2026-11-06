@@ -1624,6 +1624,12 @@ pub(super) fn nearest_mismatch_hint(content: &str, old_str: &str) -> String {
     let (anchor_i, anchor_j) = anchor[best_d];
     let best_i = anchor_i.saturating_sub(anchor_j);
 
+    // R-FIX-2026-11-05 (F1)：锚点投票只保证 best_i = i - j（某对 trim 相等行的偏移），
+    // 从未校验 best_i + n <= file_lines.len()。当 old_str 首行恰好 trim 等于文件尾部某行、
+    // 其余行不匹配时，best_i 会落在靠近末尾处，预览/差异循环访问 file_lines[best_i + j]
+    // 越界 panic。这里把 best_i 钳到「窗口完整落在文件内」的最大合法起点。
+    let best_i = best_i.min(file_lines.len().saturating_sub(n));
+
     // 打分门槛：连 trim 后都没一行对得上，说明完全不是同一段——
     // 退回用 old_str 首个非空行当锚点，只给附近内容，避免误导。
     let anchor_hit = if best_score == 0 {

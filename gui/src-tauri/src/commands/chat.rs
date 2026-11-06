@@ -2076,12 +2076,19 @@ pub(crate) async fn optimize_prompt(
         .ok_or_else(|| "无法获取默认模型提供商，请检查配置".to_string())?;
 
     let cfg = provider.config();
-    let model =
+    let selected_model =
         if !cfg.available_models.is_empty() && !cfg.available_models.contains(&cfg.default_model) {
             cfg.available_models[0].clone()
         } else {
             cfg.default_model.clone()
         };
+    // 发给 API 必须是裸模型名：default_model 存的是设置页/聊天框的选中值，形如
+    // `provider/model`，而 openai 兼容 transport 不剥前缀，带前缀直发会被网关判成
+    // 未知模型（404）。口径与健康检查一致，都走路由的前缀归一化。
+    let model = {
+        let router = state.router.read().await;
+        router.api_model_name(&selected_model)
+    };
 
     let system_prompt = "你是提示词工程专家，把用户的原始提示词改写为更清晰、具体、有效的版本。\
 要求：\n\
