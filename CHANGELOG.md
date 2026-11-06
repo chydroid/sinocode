@@ -63,6 +63,36 @@ tool_result）与 `.json` 事件交叉核对，避免把事件展示层的截断
 - 回执文案同步改为中性归因：模型确实可能漏填 `tasks`，旧文案硬断言「不是你漏传了参数」
   并劝「拆小重发」会把它推回同一个 `{}`。
 
+### 续批修复（子代理账本、并发判定与用量核算）
+
+同一取证的后续 6 项，落在子代理与用量核算侧：
+
+- **批墙钟中止占位符谎报「同批 N 个已完成…已保留」（中）**：占位符在同一个循环里边
+  插入边读 `collected.len()`，被中止的任务把自己也算成「已完成」，返回失败结果的 worker
+  同样计入——0 成功时仍能印出「同批 3 个已完成…已保留」，属于主动误导主代理。口径改为
+  在插占位符**之前**取，分开报「已收口 N（成功/失败）、其余 M 被中止」，并明确「被中止
+  任务的账本随其 future 一起丢弃，本结果中的 0 不代表真实用量」。文案抽成纯函数
+  `wall_abort_message` 以便自测。
+- **限流证据翻倍、并发收缩快一倍（中）**：批次尾部按错误文案关键词再数一遍
+  `note_inference_timeout()`，而 worker 的派生 manager 与本批共享同一个
+  `inference_timeouts`（spawn 前那次 clone），循环内每次超时已经计过一次。于是 4 个
+  worker 超时会被记成 +8，而 `RATE_LIMIT_STREAK` 的口径是「连续 N 次」，降档提前一半
+  发生。删除批级重数，关键词扫描只保留用于日志与「干净批次清零」。
+- **Fork 模式中断路径仍丢账本（中）**：`run_agent_loop_fork` 的失败分支把 worker 回传的
+  结果对象整个扔掉、只留错误文案，父侧只能收口成「0 轮 / 0 token」，与 1.0.554 修掉的
+  Inline 属同一类。改为返回 `Ok(SubagentRunOutcome { abort_reason })` 并复用抽出的
+  `fork_token_split`——1.0.554 那句「Fork 与 Inline 两条路径共用」自此才真正成立。
+- **子代理推理入口缺模型前缀归一化（高危）**：`chat_stream_for_model` 按整串匹配提供商，
+  带 `provider/` 前缀的保存值无人认领时会落到「遍历全部 provider 各取其 default_model」
+  的兜底，模型名被静默调包（与既往 401 事故同形态）。现在仅在「原值无提供商认领、剥
+  `provider/` 前缀后有提供商认领」时换成裸名：实测 `magpie/auto/hy4free` → 404、
+  `auto/hy4free` → 200。今天本来能跑通的请求一律不改。
+- **测试与 harness 把合成用量写进真实账本（中）**：v1.0.392 的 `#[cfg(test)]` 隔离只对
+  sinocode-core 自己的单测为真，把 core 当依赖链接的 `sinocode-evals` ScriptedProvider、
+  CLI 脚本化 TUI provider 一律漏过（Windows 上临时 HOME 也重定向不掉）。补上对所有构建
+  生效的 `SINOCODE_USAGE_DISABLE` 开关与合成哨兵模型过滤：实测当日 1,655 行里 795 行
+  （48%）是 `scripted-model`。
+
 ### 质量门
 
 - 新增/扩充 5 组定向回归用例（延迟工具空参整批失败化、`edits` 字符串归一、后台轮询
@@ -74,6 +104,16 @@ tool_result）与 `.json` 事件交叉核对，避免把事件展示层的截断
 - 全仓 `-D warnings` 级 clippy 仍被 `sinocode-models` / `sinocode-plugins` /
   `sinocode-core` 的既有告警阻断，已在干净树上 stash 复现确认与本次改动无关，未顺手改动
   无关文件。
+- **续批并入后复跑（发布前最终门）**：`cargo test --workspace` **4,387 passed / 0 failed**；
+  本轮 9 个改动文件（含并发会话已提交的 `19fcd263` / `34b89740` 涉及文件）逐个
+  `rustfmt --edition 2021 --check` 全部 exit 0，`cargo clippy --workspace --all-targets`
+  对这些文件 0 诊断。续批新增 5 条回归用例（中止文案纯函数、批墙钟端到端「已收口 0」、
+  错误文案不构成限流证据、provider 前缀被剥、中断路径账本），其中 3 条经 mutation 复跑
+  证明可承重。
+- **续批已知不做**：Fork 路径没有自动化测试（要真起 `sinocode subagent-worker` 子进程，
+  生产默认 `SubagentExecutionMode::Inline`）；`chat_stream_for_model` 本身仍不解析
+  `provider/` 前缀，本轮只在子代理入口规避，彻底修法是让流式路由复用
+  `explicit_provider_prefix`——那会波及父会话链路，另批处理。
 
 ---
 
