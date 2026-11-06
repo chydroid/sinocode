@@ -273,19 +273,43 @@ impl ModelRouter {
     /// 冷却跳过 → 多候选依次尝试 → 默认提供商兜底），区别仅在于调用 `chat_stream`。
     /// 供子代理使用：必须与父代理走完全相同的「模型→提供商（含鉴权）」解析链路，
     /// 同时流式输出可规避非流式请求在长输出时的「响应体读取超时」。
+    ///
+    /// v1.0.556 起入口先做 [`Self::resolve_direct_call_target`]：本函数拿到的是设置页
+    /// 保存的原始值、从来没经过 `route()`，因此必须自己解释 `provider/` 前缀，
+    /// 并把解析出的提供商置于候选首位。`chat_with_model` 仍保持 v1.0.536 口径
+    /// （它由 `route()` 喂已剥前缀的真名，不做二次解释）。
     pub async fn chat_stream_for_model(
         &self,
-        request: ChatRequest,
+        mut request: ChatRequest,
     ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
     {
+        // v1.0.556 入口解析：本函数过去按「原始保存值」找候选，并把该值原样放进请求体，
+        // 等于绕过了 find_provider_for_model 的第零轮——同一个模型值在父会话（经 route()）
+        // 能正确剥前缀路由，在子代理却带着 `provider/` 前缀直达 API（网关实测
+        // `magpie/auto/hy4free` → 404、`auto/hy4free` → 200）。
+        let explicit_provider =
+            self.resolve_direct_call_target(&request.model)
+                .map(|(name, wire)| {
+                    request.model = wire;
+                    name
+                });
         let model = request.model.clone();
 
         // 收集声明支持该模型的提供商，跳过冷却中的
-        let candidates: Vec<(&String, &Arc<dyn ModelProvider>)> = self
+        let mut candidates: Vec<(&String, &Arc<dyn ModelProvider>)> = self
             .providers
             .iter()
             .filter(|(name, p)| self.provider_claims_model(name, p, model.as_str()))
             .collect();
+        // 显式前缀指向的提供商置于候选首位（同 find_provider_for_model 第零轮的
+        // 「显式意图优先」）；其余认领裸名的提供商仍留在链里做故障转移。
+        if let Some(name) = explicit_provider.as_deref() {
+            if let Some(idx) = candidates.iter().position(|(n, _)| n.as_str() == name) {
+                if idx > 0 {
+                    candidates.swap(0, idx);
+                }
+            }
+        }
         let first_candidate = candidates.first().map(|(name, _)| (*name).clone());
 
         let mut last_err: Option<ModelError> = None;
@@ -402,7 +426,13 @@ impl ModelRouter {
     ///
     /// 与 [ModelRouter::chat_stream_for_model] 相同的提供商解析/兜底规则，
     /// 供不支持流式的 provider 作为回退路径使用。
-    pub async fn chat_for_model(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+    pub async fn chat_for_model(&self, mut request: ChatRequest) -> ModelResult<ChatResponse> {
+        // 入口解析与 chat_stream_for_model 同口径：provider 不支持流式而回退到这里时，
+        // 带 `provider/` 前缀的保存值同样必须剥掉，否则非流式路径仍是硬 404。
+        // chat_with_model 自身保持 v1.0.536 口径（它拿到的是已剥前缀的真名，不再二次解释）。
+        if let Some((_, wire)) = self.resolve_direct_call_target(&request.model) {
+            request.model = wire;
+        }
         self.chat_with_model(request).await
     }
 
@@ -631,6 +661,30 @@ impl ModelRouter {
             "模型 '{}' 不在任何已注册提供商的可用模型列表中",
             model
         )))
+    }
+
+    /// 「不经 `route()` 的直接调用入口」的前缀解析：返回 `(提供商, 真正发给 API 的名字)`。
+    ///
+    /// [Self::chat_stream_for_model] / [Self::chat_for_model] 拿到的是设置页/配置里的
+    /// 原始保存值（可能带 `provider/` 前缀），从来没经过 [Self::find_provider_for_model]；
+    /// 这里复用同一条解析，让子代理与父会话共享「模型 → 提供商（含鉴权）」判定。
+    ///
+    /// 只在**确实剥掉了已注册提供商自己的前缀**时返回 `Some`：整串认领的形态（人工添加
+    /// 的 `magpie/…` 式模型名、openrouter 的 `deepseek/deepseek-chat`）返回 `None` 并原样
+    /// 发送，保持 v1.0.536「不做二次前缀解释，否则会被同名提供商劫持」的口径。
+    fn resolve_direct_call_target(&self, model: &str) -> Option<(String, String)> {
+        let (provider, wire) = self.find_provider_for_model(model).ok()?;
+        (wire != model).then(|| (provider, wire))
+    }
+
+    /// 直接调用入口实际会发给 API 的模型名，与上面两个入口内部同一判定。
+    ///
+    /// 供调用方（子代理推理入口）把「展示值/用量账本里的模型名」与真正发出去的名字
+    /// 对齐——否则同一个值在请求体里是裸名、在账本里是带前缀的保存值。
+    pub fn effective_wire_model(&self, model: &str) -> String {
+        self.resolve_direct_call_target(model)
+            .map(|(_, wire)| wire)
+            .unwrap_or_else(|| model.to_string())
     }
 
     /// 解析当前应生效的推理提供商（用于绑定 AgentLoop）
@@ -2843,5 +2897,244 @@ mod tests {
             .expect("整串认领者应接手");
         assert_eq!(provider, "justworker1");
         assert_eq!(wire, "AGNES/agnes-3.0-flash", "整串认领按原样发送");
+    }
+}
+
+/// `chat_stream_for_model` / `chat_for_model` 是「不经 route()」的直接调用入口
+/// （子代理链路）。它们必须与 route() 用同一套 `provider/` 前缀解析，否则同一个
+/// 保存值在父会话能跑通、在子代理却把带前缀的名字原样发给 API。
+#[cfg(test)]
+mod direct_call_prefix_tests {
+    use super::*;
+    use crate::error::ModelError;
+    use crate::provider::{ModelProvider, ProviderConfig, ProviderType};
+    use crate::types::{ChatMessage, ChatStreamChunk, DeltaMessage, StreamChoice};
+
+    /// 记录每次收到的 request.model 的探针 provider；可指定是否实现流式。
+    struct ProbeProvider {
+        config: ProviderConfig,
+        streaming: bool,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ProbeProvider {
+        fn new(available: &[&str], streaming: bool) -> Self {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            Self {
+                config: ProviderConfig {
+                    default_model: available.first().map(|m| m.to_string()).unwrap_or_default(),
+                    available_models: available.iter().map(|m| m.to_string()).collect(),
+                    ..ProviderConfig::openai("mock-key")
+                },
+                streaming,
+                seen,
+            }
+        }
+
+        fn with_empty_catalog(streaming: bool) -> Self {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            Self {
+                config: ProviderConfig {
+                    default_model: "auto/hy4free".to_string(),
+                    available_models: Vec::new(),
+                    ..ProviderConfig::openai("mock-key")
+                },
+                streaming,
+                seen,
+            }
+        }
+
+        fn models(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for ProbeProvider {
+        async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+            self.seen.lock().unwrap().push(request.model.clone());
+            Ok(ChatResponse {
+                id: "probe-id".to_string(),
+                model: request.model.clone(),
+                choices: vec![crate::types::Choice {
+                    index: 0,
+                    message: ChatMessage::assistant("from-probe"),
+                    finish_reason: "stop".to_string(),
+                }],
+                usage: crate::types::Usage::default(),
+                thinking: None,
+            })
+        }
+
+        async fn chat_stream(
+            &self,
+            request: ChatRequest,
+        ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+        {
+            if !self.streaming {
+                return Err(ModelError::UnsupportedFeature("流式输出".to_string()));
+            }
+            self.seen.lock().unwrap().push(request.model.clone());
+            let chunk = ChatStreamChunk {
+                id: "probe-id".to_string(),
+                model: request.model.clone(),
+                choices: vec![StreamChoice {
+                    index: 0,
+                    delta: DeltaMessage {
+                        content: Some("from-probe".to_string()),
+                        tool_calls: None,
+                        thinking: None,
+                        reasoning_content: None,
+                    },
+                    finish_reason: Some("stop".to_string()),
+                }],
+                usage: None,
+                thinking_signature: None,
+            };
+            Ok(Box::new(futures::stream::iter(vec![Ok(chunk)])))
+        }
+
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+
+        fn config(&self) -> &ProviderConfig {
+            &self.config
+        }
+    }
+
+    fn probe(streaming: bool, available: &[&str]) -> Arc<ProbeProvider> {
+        Arc::new(ProbeProvider::new(available, streaming))
+    }
+
+    fn request(model: &str) -> ChatRequest {
+        ChatRequest::new(model, vec![ChatMessage::user("只读任务：回答 ok")])
+    }
+
+    /// 显式前缀优先于「整串被别的提供商认领」：带前缀的保存值必须剥掉归属提供商
+    /// 自己的前缀后发给该提供商，污染提供商一律不得接手。
+    #[tokio::test]
+    async fn stream_for_model_sends_bare_wire_to_prefixed_provider() {
+        let owner = probe(true, &["auto/hy4free"]);
+        let hijack = probe(true, &["dcpp1-owner/auto/hy4free"]);
+        let mut router = ModelRouter::new();
+        router.add_provider("dcpp1-owner", owner.clone(), None);
+        router.add_provider("dcpp1-hijack", hijack.clone(), None);
+        router.set_default_provider("dcpp1-owner");
+
+        let mut stream = router
+            .chat_stream_for_model(request("dcpp1-owner/auto/hy4free"))
+            .await
+            .expect("显式前缀应解析成功");
+        use futures::StreamExt;
+        while stream.next().await.is_some() {}
+
+        assert_eq!(
+            owner.models(),
+            vec!["auto/hy4free".to_string()],
+            "提供商必须收到剥掉自己前缀后的裸名"
+        );
+        assert_eq!(hijack.models(), Vec::<String>::new(), "污染提供商不得接手");
+    }
+
+    /// 人工添加的模型名本身带「提供商样式」前缀时，剥掉的只是归属提供商自己的
+    /// 前缀，其余部分是模型身份，必须完整送达；同名前缀的其他提供商不得劫持。
+    #[tokio::test]
+    async fn stream_for_model_preserves_manual_prefixed_model_identity() {
+        let shop = probe(true, &["magpie/dots3/dots3-note-prev"]);
+        let magpie = probe(true, &["dots3/dots3-note-prev"]);
+        let mut router = ModelRouter::new();
+        router.add_provider("dcpp2-shop", shop.clone(), None);
+        router.add_provider("dcpp2-magpie", magpie.clone(), None);
+        router.set_default_provider("dcpp2-shop");
+
+        let mut stream = router
+            .chat_stream_for_model(request("dcpp2-shop/magpie/dots3/dots3-note-prev"))
+            .await
+            .expect("人工添加的带前缀模型名应解析成功");
+        use futures::StreamExt;
+        while stream.next().await.is_some() {}
+
+        assert_eq!(
+            shop.models(),
+            vec!["magpie/dots3/dots3-note-prev".to_string()],
+            "只剥归属提供商前缀，模型身份必须完整保留"
+        );
+        assert_eq!(
+            magpie.models(),
+            Vec::<String>::new(),
+            "同名前缀提供商不得劫持"
+        );
+    }
+
+    /// available_models 为空 = 该提供商认领一切（transport 默认实现）。此时带前缀
+    /// 的保存值会被「整串认领」，路由层不做解析就原样发出去——网关实测
+    /// `magpie/auto/hy4free` → 404、`auto/hy4free` → 200。这条是线上 404 的真实形态。
+    #[tokio::test]
+    async fn stream_for_model_strips_prefix_when_available_models_is_empty() {
+        let any = Arc::new(ProbeProvider::with_empty_catalog(true));
+        let mut router = ModelRouter::new();
+        router.add_provider("dcpp3-any", any.clone(), None);
+        router.set_default_provider("dcpp3-any");
+
+        let mut stream = router
+            .chat_stream_for_model(request("dcpp3-any/auto/hy4free"))
+            .await
+            .expect("空目录提供商应按前缀认领裸名");
+        use futures::StreamExt;
+        while stream.next().await.is_some() {}
+
+        assert_eq!(
+            any.models(),
+            vec!["auto/hy4free".to_string()],
+            "空 available_models 不得成为「带前缀原样发送」的理由"
+        );
+    }
+
+    /// 非流式回退路径（provider 未实现 chat_stream 时子代理会走这里）同样必须剥前缀。
+    #[tokio::test]
+    async fn chat_for_model_strips_prefix_on_non_streaming_fallback() {
+        let owner = probe(false, &["auto/hy4free"]);
+        let hijack = probe(false, &["dcpp4-owner/auto/hy4free"]);
+        let mut router = ModelRouter::new();
+        router.add_provider("dcpp4-owner", owner.clone(), None);
+        router.add_provider("dcpp4-hijack", hijack.clone(), None);
+        router.set_default_provider("dcpp4-owner");
+
+        let resp = router
+            .chat_for_model(request("dcpp4-owner/auto/hy4free"))
+            .await
+            .expect("非流式回退应解析成功");
+
+        assert_eq!(
+            owner.models(),
+            vec!["auto/hy4free".to_string()],
+            "非流式回退也必须发给 API 裸名"
+        );
+        assert_eq!(hijack.models(), Vec::<String>::new());
+        assert_eq!(resp.model, "auto/hy4free");
+    }
+
+    /// 前缀不是已注册提供商（如 openrouter 的 `deepseek/deepseek-chat`）时按
+    /// 完整模型名处理，原样送达——不得被「剥前缀」误伤。
+    #[tokio::test]
+    async fn stream_for_model_leaves_unregistered_prefix_verbatim() {
+        let gw = probe(true, &["deepseek/deepseek-chat"]);
+        let mut router = ModelRouter::new();
+        router.add_provider("dcpp5-gw", gw.clone(), None);
+        router.set_default_provider("dcpp5-gw");
+
+        let mut stream = router
+            .chat_stream_for_model(request("deepseek/deepseek-chat"))
+            .await
+            .expect("整串认领应路由成功");
+        use futures::StreamExt;
+        while stream.next().await.is_some() {}
+
+        assert_eq!(
+            gw.models(),
+            vec!["deepseek/deepseek-chat".to_string()],
+            "非提供商前缀必须原样保留"
+        );
     }
 }

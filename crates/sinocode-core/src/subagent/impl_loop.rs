@@ -260,23 +260,23 @@ impl SubagentManager {
         iteration: usize,
     ) -> CoreResult<(ChatResponse, bool)> {
         if let Some(router) = &self.router {
-            // v1.0.556：chat_stream_for_model / chat_with_model 都把 request.model 原样
-            // 放进请求体，而这里的 model 来自 select_model → default_model，是配置里可能
-            // 带 `provider/` 前缀的保存值（state.rs 直接写入 general.default_model）。
-            // 实测网关侧前缀形态是硬 404：`magpie/auto/hy4free` → 404、
-            // `auto/hy4free` → 200。只在「原值无人认领、剥前缀后有提供商认领」时替换，
-            // 保证不改动今天本来就能跑通的请求。
-            let raw_model = request.model.clone();
-            let bare_model = router.api_model_name(&raw_model);
-            if bare_model != raw_model
-                && !router.is_model_available(&raw_model)
-                && router.is_model_available(&bare_model)
-            {
+            // v1.0.556：`provider/` 前缀的解释统一放在路由层——chat_stream_for_model /
+            // chat_for_model 复用 find_provider_for_model，与父会话 route() 同一套「模型→
+            // 提供商（含鉴权）」判定。过去这里自己判一次、路由层再按原值找候选，两处口径
+            // 分叉（且这里的 `!is_model_available(原值)` 条件在提供商 available_models
+            // 为空时永远不成立，正是线上 404 的形态）。现在这里只把请求里的模型名对齐成
+            // 「真正发给 API 的名字」，让响应标签与用量账本记的是同一个值。
+            // 实测网关侧前缀形态是硬 404：`magpie/auto/hy4free` → 404、`auto/hy4free` → 200。
+            let wire_model = router.effective_wire_model(&request.model);
+            if wire_model != request.model {
                 warn!(
-                    "子代理 [{}] 模型 {} 无提供商认领，按裸名 {} 重发",
-                    id, raw_model, bare_model
+                    "子代理 [{}] 第 {} 轮：模型按显式前缀改发裸名 {} → {}",
+                    id,
+                    iteration + 1,
+                    request.model,
+                    wire_model
                 );
-                request.model = bare_model;
+                request.model = wire_model;
             }
             let model = request.model.clone();
             // 优先流式：与父会话相同鉴权链路，且规避非流式长输出读超时。

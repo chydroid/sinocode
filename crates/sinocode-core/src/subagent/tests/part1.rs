@@ -1533,11 +1533,12 @@ async fn test_error_text_alone_is_not_rate_limit_evidence() {
     );
 }
 
-/// v1.0.556 回归：子代理推理入口必须剥掉「无人认领」的 `provider/` 前缀。
+/// v1.0.556 回归：子代理推理入口发出的请求必须是不带 `provider/` 前缀的真名。
 ///
-/// `chat_stream_for_model` / `chat_with_model` 都把 request.model 原样放进请求体，
-/// 而 `general.default_model` 存的正是带前缀的保存值。网关实测 A/B：
-/// `magpie/auto/hy4free` → 404，`auto/hy4free` → 200。
+/// 前缀解释统一在路由层（`chat_stream_for_model` / `chat_for_model` 复用
+/// `find_provider_for_model`，与父会话 `route()` 同一套判定），这里端到端验证
+/// 子代理链路真的收到了裸名。网关实测 A/B：`magpie/auto/hy4free` → 404，
+/// `auto/hy4free` → 200。
 #[tokio::test]
 async fn test_subagent_inference_strips_unroutable_provider_prefix() {
     use sinocode_models::router::ModelRouter;
