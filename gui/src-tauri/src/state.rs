@@ -810,7 +810,16 @@ impl AppState {
                 let model = if e.model == AUTO_MODEL_SELECT || e.model.is_empty() {
                     available_models.first().cloned().unwrap_or_default()
                 } else {
-                    e.model.clone()
+                    // v1.0.557：存量坏数据自愈——历史版本曾把 provider/ 限定值再包
+                    // 一层本提供商前缀写进 entry.model（magpie/magpie/auto/hy4free），
+                    // is_model_available 的「default_model 恒可用」条款会让坏值
+                    // 自我认领、原样发 API。与 core 的 create_provider_from_entry
+                    // 同口径归一（剥到目录成员为止），两条构造路径行为必须一致。
+                    sinocode_core::provider_config::normalize_entry_model(
+                        &e.name,
+                        &e.model,
+                        &available_models,
+                    )
                 };
                 ProviderEntryInfo {
                     name: e.name.clone(),

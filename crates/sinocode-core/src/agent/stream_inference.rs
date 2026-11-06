@@ -78,6 +78,38 @@ impl AgentLoop {
                 let usage = Some(response.usage);
                 let finish_reason = Some(choice.finish_reason);
 
+                // v1.0.557：非流式回退同样要透出思考——此前 thinking 既不发
+                // Thinking 事件也不随助手消息持久化，推理模型走这条回退时整轮
+                // 思考在界面上消失（前端实时视图只认 Thinking 事件）。
+                // 与 collect_stream 的末尾兜底同口径：ThinkingBlock 优先（带
+                // Anthropic 签名），其次 message.reasoning_content；整块一次性
+                // 下发（GUI 端有合并限流，不会洪泛）。
+                self.last_inference_had_thinking = false;
+                self.last_inference_reasoning = None;
+                self.last_inference_reasoning_signature = None;
+                let mut reasoning_text: Option<String> = None;
+                if let Some(block) = response.thinking {
+                    if !block.thinking.trim().is_empty() {
+                        reasoning_text = Some(block.thinking);
+                        self.last_inference_reasoning_signature = block.signature;
+                    }
+                }
+                if reasoning_text.is_none() {
+                    if let Some(reasoning) = choice.message.reasoning_content.as_deref() {
+                        if !reasoning.trim().is_empty() {
+                            reasoning_text = Some(reasoning.to_string());
+                        }
+                    }
+                }
+                if let Some(reasoning) = reasoning_text {
+                    self.last_inference_had_thinking = true;
+                    self.last_inference_reasoning = Some(reasoning.clone());
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::Thinking { content: reasoning })
+                        .await;
+                }
+
                 // 非流式也要检查规则
                 let trigger = self.stream_rules.check(&content);
                 if let Some(ref t) = trigger {
@@ -176,19 +208,32 @@ impl AgentLoop {
         let content = choice.message.content.as_text();
         // 非流式路径同样要把思考（及 Anthropic 签名）随助手消息持久化：
         // 此前 response.thinking 没有任何消费方，非流式回退轮次的思考被整体丢弃。
+        // v1.0.557：同时补发一条 Thinking 事件——前端实时视图只认 Thinking
+        // 事件累加渲染，只落历史不发事件会让整轮思考在界面上消失（实测
+        // magpie 网关整会话 0 条 Thinking 事件、content 全为空串）。
+        // 另补 had_thinking 复位：此前只在有思考时置 true，无思考轮次会残留
+        // 上一轮的 true，误导 provider_guardrail_notice 判定。
+        self.last_inference_had_thinking = false;
         self.last_inference_reasoning = None;
         self.last_inference_reasoning_signature = None;
+        let mut reasoning_text: Option<String> = None;
         if let Some(block) = thinking {
             if !block.thinking.trim().is_empty() {
-                self.last_inference_had_thinking = true;
-                self.last_inference_reasoning = Some(block.thinking);
+                reasoning_text = Some(block.thinking);
                 self.last_inference_reasoning_signature = block.signature;
             }
         } else if let Some(reasoning) = choice.message.reasoning_content.as_deref() {
             if !reasoning.trim().is_empty() {
-                self.last_inference_had_thinking = true;
-                self.last_inference_reasoning = Some(reasoning.to_string());
+                reasoning_text = Some(reasoning.to_string());
             }
+        }
+        if let Some(reasoning) = reasoning_text {
+            self.last_inference_had_thinking = true;
+            self.last_inference_reasoning = Some(reasoning.clone());
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::Thinking { content: reasoning })
+                .await;
         }
         let tool_calls = choice.message.tool_calls.unwrap_or_default();
         let finish_reason = Some(choice.finish_reason);

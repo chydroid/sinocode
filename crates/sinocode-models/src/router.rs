@@ -371,7 +371,9 @@ impl ModelRouter {
             if crate::provider_health::should_skip_provider(name) {
                 continue;
             }
-            let fallback_model = provider.config().default_model.clone();
+            // v1.0.557：default_model 可能是存量双前缀坏数据（magpie/magpie/…），
+            // 原样发 API 会让 wire 名在坏值与剥好前缀的选定名之间横跳，先归一。
+            let fallback_model = self.normalize_provider_default_model(name, provider.as_ref());
             if fallback_model.is_empty() {
                 continue;
             }
@@ -657,6 +659,36 @@ impl ModelRouter {
                 }
             }
         }
+        // 第四轮（v1.0.557）：存量坏数据自愈——历史版本写进配置的「provider/
+        // 限定值再包一层提供商前缀」（如 magpie/magpie/auto/hy4free，目录真名
+        // auto/hy4free）整串无人认领，走到这里会被判「不可用」，用户显式选择被
+        // 静默调包进自动链/默认兜底。归一到目录真名后按第零轮同口径认领：
+        // 优先原前缀归属提供商，其次任意认领者；全部冷却则仍按不可用处理
+        //（交由调用方走顺序链换候选，保持冷却语义）。
+        let healed = self.normalize_claimed_model(model);
+        if healed != model {
+            if let Some((prefix, _)) = self.explicit_provider_prefix(model) {
+                if let Some(p) = self.providers.get(prefix) {
+                    if self.provider_claims_model(prefix, p, &healed)
+                        && !crate::provider_health::should_skip_provider(prefix)
+                    {
+                        tracing::warn!(
+                            "模型值 '{}' 带冗余提供商前缀，已归一为 '{}'",
+                            model,
+                            healed
+                        );
+                        return Ok((prefix.to_string(), healed));
+                    }
+                }
+            }
+            if let Some((name, _)) = self.providers.iter().find(|(n, p)| {
+                self.provider_claims_model(n, p, &healed)
+                    && !crate::provider_health::should_skip_provider(n)
+            }) {
+                tracing::warn!("模型值 '{}' 带冗余提供商前缀，已归一为 '{}'", model, healed);
+                return Ok((name.clone(), healed));
+            }
+        }
         Err(crate::error::ModelError::ApiError(format!(
             "模型 '{}' 不在任何已注册提供商的可用模型列表中",
             model
@@ -924,10 +956,12 @@ impl ModelRouter {
             crate::error::ModelError::ApiError("没有注册任何模型提供商".to_string())
         })?;
 
+        // v1.0.557：default_model 可能是存量双前缀坏数据（magpie/magpie/…），
+        // 原样返回会让 request.model 带坏值发 API，先归一到目录真名。
         let fallback_model = self
             .providers
             .get(provider_name)
-            .map(|p| p.config().default_model.clone())
+            .map(|p| self.normalize_provider_default_model(provider_name, p.as_ref()))
             .unwrap_or_else(|| primary_model.to_string());
 
         // 降为 debug：自动回退属正常容错，默认不打扰用户；当前使用的模型由
@@ -1139,13 +1173,22 @@ impl ModelRouter {
                 }
             }
         }
-        let cache = self
-            .catalog_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache
-            .values()
-            .any(|entry| entry.dynamic_models.iter().any(|m| m == model))
+        let cache_hit = {
+            let cache = self
+                .catalog_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache
+                .values()
+                .any(|entry| entry.dynamic_models.iter().any(|m| m == model))
+        };
+        if cache_hit {
+            return true;
+        }
+        // v1.0.557：存量双前缀坏数据自愈——剥到目录真名再认领一次，否则
+        // 子代理模型校验与运行时故障恢复会把用户实际在用的模型判成未知。
+        let healed = self.normalize_claimed_model(model);
+        healed != model && self.is_model_claimed(&healed)
     }
 
     /// P1-1：指定 provider 是否已知某模型（静态 `default_model`/`available_models`
@@ -1350,7 +1393,11 @@ impl ModelRouter {
                 if crate::provider_health::should_skip_provider(name) {
                     tracing::warn!("默认提供商 {} 处于冷却期，无法回退", name);
                 } else {
-                    let fallback_model = provider.config().default_model.clone();
+                    // v1.0.557：default_model 可能是存量双前缀坏数据（magpie/magpie/…），
+                    // 原样发 API 会让 wire 名在坏值与剥好前缀的选定名之间横跳
+                    //（实测「模型已切换」提示每轮交替刷屏），先归一到目录真名。
+                    let fallback_model =
+                        self.normalize_provider_default_model(name, provider.as_ref());
                     let provider_changed = attempted_provider
                         .as_deref()
                         .is_some_and(|p| p != name.as_str());
@@ -1703,19 +1750,90 @@ impl ModelRouter {
             .then(|| (prefix.to_string(), bare.to_string()))
     }
 
+    /// 是否被任一已注册提供商认领（静态目录 ∪ 动态缓存，不考虑冷却）。
+    fn is_model_claimed(&self, model: &str) -> bool {
+        self.providers
+            .iter()
+            .any(|(name, p)| self.provider_claims_model(name, p, model))
+    }
+
+    /// default_model 专用归一：剥掉冗余的「本提供商名/」前缀，剥到目录成员
+    /// 为止（v1.0.557）。
+    ///
+    /// 不能复用 [`Self::normalize_claimed_model`]：is_model_available 的
+    /// 「default_model 恒可用」条款（R14-FIX-003）会让坏值**自我认领**，
+    /// 归一在第一步就被短路。这里直接比对静态目录（available_models）与
+    /// 动态缓存，绕开该条款。目录为空时不剥（「来者不拒」语义，无比对基准）。
+    fn normalize_provider_default_model(&self, name: &str, provider: &dyn ModelProvider) -> String {
+        let default_model = provider.config().default_model.trim().to_string();
+        if default_model.is_empty() {
+            return default_model;
+        }
+        if provider
+            .config()
+            .available_models
+            .iter()
+            .any(|m| m == &default_model)
+        {
+            return default_model;
+        }
+        let own_prefix = format!("{name}/");
+        let mut cur = default_model.as_str();
+        while let Some(bare) = cur.strip_prefix(&own_prefix) {
+            if bare.is_empty() {
+                break;
+            }
+            if self.is_model_known_for(name, bare) {
+                return bare.to_string();
+            }
+            cur = bare;
+        }
+        default_model
+    }
+
+    /// 把模型值归一化成「提供商目录里真实存在的名字」（v1.0.557）。
+    ///
+    /// 背景：历史版本曾把 `provider/` 限定值再包一层提供商前缀写进配置
+    /// （实测 magpie 提供商存过 `magpie/magpie/auto/hy4free`，目录真名是
+    /// `auto/hy4free`）。这类值整串无人认领，路由按「不可用」处理掉进默认
+    /// 兜底，兜底又把坏值原样发 API，且 RouteInfo.actual_model 在剥好前缀的
+    /// 选定名与坏值之间反复横跳（「模型已切换」提示刷屏）。
+    ///
+    /// 口径：**认领优先**——整串已被认领（含 0.5折 `magpie/dots3/…` 这类
+    /// 自样式前缀即模型身份的合法形态）原样返回；仅当无人认领时才逐层剥
+    /// 已注册提供商前缀，每剥一层看是否被认领，剥到认领为止；剥穿仍无人
+    /// 认领则原样返回（保持旧语义，由调用方按不可用处理）。
+    ///
+    /// 与 [`Self::resolve_provider_for_model`] 的区别：本方法**不考虑提供商
+    /// 冷却状态**，对同一输入恒定返回同一结果。
+    fn normalize_claimed_model(&self, model: &str) -> String {
+        let mut cur = model.trim().to_string();
+        if cur.is_empty() || self.is_model_claimed(&cur) {
+            return cur;
+        }
+        while let Some((_, bare)) = self.explicit_provider_prefix(&cur) {
+            if bare.is_empty() {
+                break;
+            }
+            cur = bare.to_string();
+            if self.is_model_claimed(&cur) {
+                return cur;
+            }
+        }
+        model.to_string()
+    }
+
     /// 把模型值归一化成「真正发给 API 的名字」：剥掉已注册提供商的 `provider/` 前缀。
     ///
     /// 设置页保存的自动选择链项形如 `provider/model`，而运行时记录的当前模型是
     /// 路由剥掉前缀后的裸名。两者直接字符串比较永远不相等，会让「当前模型在链里的
     /// 位置」查不出来、「这个模型还没试过」永远判不成立。对齐链序时必须走这里。
     ///
-    /// 与 [`Self::resolve_provider_for_model`] 的区别：本方法只看前缀是否为已注册
-    /// 提供商名，**不考虑提供商冷却状态**，因此对同一输入恒定返回同一结果。
+    /// v1.0.557：委托 [`Self::normalize_claimed_model`]——认领优先、可剥多层，
+    /// 兼容存量双前缀坏数据，且整串被认领的自样式前缀模型名（0.5折 的
+    /// `magpie/dots3/…`）不再被误剥。
     pub fn api_model_name(&self, model: &str) -> String {
-        match self.explicit_provider_prefix(model) {
-            Some((_, bare)) => bare.to_string(),
-            None => model.to_string(),
-        }
+        self.normalize_claimed_model(model)
     }
 
     /// 获取模型的上下文窗口大小
@@ -2083,6 +2201,125 @@ mod tests {
             router.api_model_name("openrouter/deepseek/deepseek-chat"),
             "openrouter/deepseek/deepseek-chat",
             "前缀不是已注册提供商时按裸模型名整体处理"
+        );
+    }
+
+    /// v1.0.557：归一化可剥多层，兼容存量「双前缀」坏数据
+    /// （实测 magpie 提供商配置里存过 magpie/magpie/auto/hy4free，目录真名 auto/hy4free）
+    #[test]
+    fn test_api_model_name_strips_multi_layer_doubled_prefix() {
+        let mut router = ModelRouter::new();
+        let mut provider_config = ProviderConfig::deepseek("test-key");
+        provider_config.available_models = vec!["auto/hy4free".to_string()];
+        router.add_provider(
+            "magpie",
+            Arc::new(MockProvider::with_config(
+                provider_config,
+                "auto/hy4free",
+                "回复",
+            )),
+            None,
+        );
+
+        assert_eq!(
+            router.api_model_name("magpie/magpie/auto/hy4free"),
+            "auto/hy4free",
+            "双前缀坏值应剥到目录真名"
+        );
+        assert_eq!(
+            router.api_model_name("magpie/auto/hy4free"),
+            "auto/hy4free",
+            "单层限定值剥到目录真名"
+        );
+        assert_eq!(
+            router.api_model_name("auto/hy4free"),
+            "auto/hy4free",
+            "已是目录真名时保持不变"
+        );
+        assert_eq!(
+            router.api_model_name("magpie/totally-unknown"),
+            "magpie/totally-unknown",
+            "剥后仍无人认领时原样返回（保持不可用语义）"
+        );
+    }
+
+    /// v1.0.557：route() 对双前缀坏值自愈——归一到目录真名而不是判不可用，
+    /// 避免用户显式选择被静默调包进自动链/默认兜底。
+    /// default_model 用构建期治愈后的干净值（真实链路里 create_provider_from_entry /
+    /// GUI rebuild_router 已归一），坏数据只出现在持久化的用户选择值上。
+    #[test]
+    fn test_route_heals_doubled_provider_prefix() {
+        let mut router = ModelRouter::new();
+        let mut provider_config = ProviderConfig::deepseek("test-key");
+        provider_config.available_models = vec!["auto/hy4free".to_string()];
+        provider_config.default_model = "auto/hy4free".to_string();
+        router.add_provider(
+            "magpie",
+            Arc::new(MockProvider::with_config(
+                provider_config,
+                "auto/hy4free",
+                "回复",
+            )),
+            None,
+        );
+
+        // 聊天框保存值（坏数据形态：provider/ 限定值再包一层前缀）
+        router.set_user_override(Some("magpie/magpie/auto/hy4free".to_string()));
+        let (provider_name, model) = router.route("测试任务").unwrap();
+        assert_eq!(provider_name, "magpie");
+        assert_eq!(model, "auto/hy4free", "双前缀坏值应归一到目录真名");
+    }
+
+    /// v1.0.557：is_model_known 对双前缀坏值自愈——子代理模型校验与运行时
+    /// 故障恢复不应把用户实际在用的模型判成未知
+    #[test]
+    fn test_is_model_known_heals_doubled_prefix() {
+        let mut router = ModelRouter::new();
+        let mut provider_config = ProviderConfig::deepseek("test-key");
+        provider_config.available_models = vec!["auto/hy4free".to_string()];
+        router.add_provider(
+            "magpie",
+            Arc::new(MockProvider::with_config(
+                provider_config,
+                "auto/hy4free",
+                "回复",
+            )),
+            None,
+        );
+
+        assert!(router.is_model_known("auto/hy4free"));
+        assert!(router.is_model_known("magpie/magpie/auto/hy4free"));
+        assert!(!router.is_model_known("magpie/totally-unknown"));
+    }
+
+    /// v1.0.557：默认提供商兜底时 default_model 若是双前缀坏值，须归一后再发，
+    /// RouteInfo.actual_model 也记归一后的名字（否则「模型已切换」提示在
+    /// 剥好前缀的选定名与坏值之间反复横跳——实测每轮交替刷屏）
+    #[tokio::test]
+    async fn test_default_fallback_normalizes_doubled_default_model() {
+        let mut router = ModelRouter::new();
+        let mut provider_config = ProviderConfig::deepseek("test-key");
+        provider_config.available_models = vec!["auto/hy4free".to_string()];
+        provider_config.default_model = "magpie/magpie/auto/hy4free".to_string();
+        router.add_provider(
+            "magpie",
+            Arc::new(MockProvider::with_config(
+                provider_config,
+                "auto/hy4free",
+                "回复",
+            )),
+            None,
+        );
+
+        // 请求目录外的模型 → 无认领候选 → 默认提供商兜底
+        let request = ChatRequest::new("nonexistent-model".to_string(), vec![]);
+        let response = router.chat_with_fallback(request).await.unwrap();
+        assert_eq!(response.model, "auto/hy4free", "兜底应使用归一后的目录真名");
+        let info = router.get_last_route_info().expect("兜底应记录 RouteInfo");
+        assert!(info.fallback_occurred);
+        assert_eq!(
+            info.actual_model, "auto/hy4free",
+            "actual_model 记归一后的名字，供切换提示与账本对齐"
         );
     }
 

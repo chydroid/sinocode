@@ -6,6 +6,72 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.557] — 2026-11-07
+
+本版两项修复，同源于 2026-11-07 05:24 的本机会话（`session_202611070523255880000`，
+网关 `magpie/workbuddy-ai/hy4free`）：
+
+### 修复一：非流式回退路径的思考内容不进前端（「只有工具调用标签、没有思考」）
+
+**取证**：该会话全部 assistant 消息 `content` 均为 `"\n\n"`（2 字符），思考全在
+`reasoning_content`（105–3,124 字符）；`.json` 事件流中 **Thinking 事件为 0 条**，
+而 `should_persist()` 并不过滤 Thinking。原因：网关不支持流式，每轮都走非流式回退
+（`try_stream_inference` 的 `provider.chat` 兜底 / `try_route_non_stream_inference`），
+这两条路径只把 reasoning 写进 `last_inference_reasoning`（甚至 `try_stream_inference`
+回退连持久化都没有），从不发 `AgentStreamEvent::Thinking`——前端实时视图只靠
+Thinking 事件累加渲染，于是整轮思考在界面上消失，用户看到的全是工具调用标签。
+
+**修复**：两条非流式回退路径在拿到完整响应后，与 `collect_stream` 的末尾兜底同口径
+处理思考——`ThinkingBlock` 优先（随 Anthropic 签名一起持久化），其次
+`message.reasoning_content`；设置 `last_inference_*` 后补发一条整块 `Thinking` 事件
+（GUI 端有 100ms 合并限流，不会洪泛 IPC）。顺带修掉 `try_route_non_stream_inference`
+不复位 `last_inference_had_thinking` 的残留 true（无思考轮次会误导 provider 守门
+判定）。
+
+### 修复二：`magpie/magpie/` 双前缀坏数据自我认领、wire 名反复横跳
+
+**取证**：会话中「🕒 模型已切换」提示每轮交替刷屏，且 `InferenceComplete.model_name`
+显示**发出去的 wire 名本身就是双前缀**——先在
+`magpie/workbuddy-ai/hy4free` ↔ `magpie/magpie/workbuddy-ai/hy4free` 之间横跳，
+后持续 50+ 轮 `magpie/magpie/auto/hy4free`。本机配置实锤：magpie 提供商目录真名是
+`auto/hy4free`、`agnes/agnes-3.0-flash` 这类**自带斜杠但不带 `magpie/` 前缀**的形态，
+而 `ProviderEntry.model` 与 `general.default_model` 存的是
+`magpie/magpie/auto/hy4free`——历史版本把 `provider/` 限定值再包一层提供商前缀
+写进了配置。
+
+**根因链**：坏值整串不在目录里，但 `is_model_available` 的「default_model 恒可用」
+条款（R14-FIX-003）让它**自我认领**——`route()` 第 1/2 轮直接把坏值当认领结果返回，
+坏值成为 wire 名；provider 故障兜底时又与剥好前缀的选定名交替，切换提示每轮刷屏。
+
+**修复（三层）**：
+
+1. **构建期归一（主修复）**：新增
+   `sinocode-core::provider_config::normalize_entry_model(提供商名, 模型值, 目录)`——
+   模型值整串在目录 → 原样（保住 0.5折 `magpie/dots3/…` 自样式前缀即模型身份的
+   v1.0.536 合法形态）；否则逐层剥本提供商名前缀（可多层），剥到目录成员为止；
+   剥穿仍不在目录 → 原样（保持不可用语义）。`create_provider_from_entry` 入口对
+   `entry.model` 归一一次（9 处下游赋值全量治愈）；GUI `rebuild_router` 的条目清洗
+   与 core 同口径（两条构造路径行为一致）。
+2. **router 兜底点专用归一**：新增
+   `ModelRouter::normalize_provider_default_model`——不能复用入值归一，否则
+   default_model 恒可用条款让坏值自我认领、归一被短路；直接比对静态目录 ∪ 动态
+   缓存。流式多提供商兜底、`fallback_to_default_provider`、`chat_with_model` 默认
+   兜底三处统一接入，`RouteInfo.actual_model` 记归一后的名字。
+3. **入值自愈**：`find_provider_for_model` 末轮新增第四轮——整串无人认领的模型值
+   归一到目录真名后按第零轮同口径认领（优先原前缀归属提供商、尊重冷却）； 
+   `is_model_known` 尾部同样自愈（子代理模型校验与运行时故障恢复不再拒认）；
+   `api_model_name` 委托同一归一（可剥多层、认领优先）。
+
+### 质量门
+
+- 新增回归用例 6 例：`normalize_entry_model_heals_doubled_prefix`（含自样式前缀
+  不误剥）、`test_api_model_name_strips_multi_layer_doubled_prefix`、
+  `test_route_heals_doubled_provider_prefix`、`test_is_model_known_heals_doubled_prefix`、
+  `test_default_fallback_normalizes_doubled_default_model`（钉住
+  `RouteInfo.actual_model` 记归一名）。
+
+---
+
 ## [1.0.556] — 2026-11-07
 
 本版有两项修复：**非流式回退路径空参拦截**（下节），以及**子代理直接调用入口的

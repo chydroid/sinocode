@@ -2257,6 +2257,33 @@ pub fn create_provider_from_entry(
     config: &SinoCodeConfig,
     entry: &ProviderEntry,
 ) -> Result<Arc<dyn ModelProvider>, String> {
+    // v1.0.557：存量坏数据自愈——entry.model 可能被历史版本写成「provider/
+    // 限定值再包一层本提供商前缀」（实测 magpie 存过 magpie/magpie/auto/hy4free，
+    // 目录真名 auto/hy4free）。is_model_available 的「default_model 恒可用」
+    // 条款会让坏值自我认领、原样发 API。所有下游赋值点都读 entry.model，
+    // 在入口归一一次即可全链路治愈。剥穿仍不在目录则原样保留（旧语义）。
+    let mut healed_entry: ProviderEntry;
+    let entry = {
+        let healed = crate::provider_config::normalize_entry_model(
+            &entry.name,
+            &entry.model,
+            &entry.available_models,
+        );
+        if healed == entry.model {
+            entry
+        } else {
+            tracing::warn!(
+                "提供商 {} 的默认模型 '{}' 带冗余提供商前缀，已归一为 '{}'",
+                entry.name,
+                entry.model,
+                healed
+            );
+            healed_entry = entry.clone();
+            healed_entry.model = healed;
+            &healed_entry
+        }
+    };
+
     // 凭据解析：一次拿到整个 key 池，而不是只取第一把。
     //
     // v1.0.325：原先这里用 `std::env::var`，而下面 get_api_key 内部用的是

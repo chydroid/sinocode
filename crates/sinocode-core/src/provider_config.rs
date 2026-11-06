@@ -124,6 +124,42 @@ pub fn sanitize_model_list(models: &[String]) -> Vec<String> {
     out
 }
 
+/// 把存量坏数据的 default_model 归一到提供商目录真名（v1.0.557）。
+///
+/// 历史版本曾把 `provider/` 限定值再包一层提供商前缀写进 ProviderEntry.model
+/// （实测 magpie 存过 `magpie/magpie/auto/hy4free`，目录真名 `auto/hy4free`）。
+/// 这种值整串不在目录里，而 is_model_available 的「default_model 恒可用」条款
+/// （R14-FIX-003）会让它**自我认领**：route() 直接把坏值当 wire 名发 API，
+/// 默认兜底也原样放行，「模型已切换」提示在坏值与剥好前缀的选定名之间反复
+/// 横跳（实测每个迭代交替刷屏）。
+///
+/// 口径：模型值整串已在目录 → 原样（含 0.5折 `magpie/dots3/…` 这类自样式
+/// 前缀即模型身份的合法形态）；否则逐层剥 `{provider_name}/` 前缀（可多层），
+/// 剥到目录成员为止；剥穿仍不在目录 → 原样返回（保持旧语义，调用方按
+/// 不可用处理）。目录为空时不剥（available_models 空语义是「来者不拒」，
+/// 没有比对基准）。
+pub fn normalize_entry_model(provider_name: &str, model: &str, catalog: &[String]) -> String {
+    let model = model.trim();
+    if model.is_empty() || catalog.is_empty() || catalog.iter().any(|m| m == model) {
+        return model.to_string();
+    }
+    let own_prefix = format!("{}/", provider_name.trim());
+    if own_prefix.len() <= 1 {
+        return model.to_string();
+    }
+    let mut cur = model;
+    while let Some(bare) = cur.strip_prefix(&own_prefix) {
+        if bare.is_empty() {
+            break;
+        }
+        if catalog.iter().any(|m| m == bare) {
+            return bare.to_string();
+        }
+        cur = bare;
+    }
+    model.to_string()
+}
+
 /// 解析最终生效的默认模型，并保证它在 available_models 里
 ///
 /// 返回 `(default_model, models)`。models 为空时报错 —— 一个模型都没有的
@@ -561,6 +597,43 @@ mod tests {
     }
 
     // ── 名称校验 ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn normalize_entry_model_heals_doubled_prefix() {
+        let catalog = vec![
+            "auto/hy4free".to_string(),
+            "agnes/agnes-3.0-flash".to_string(),
+        ];
+        // 双前缀坏值 → 目录真名（本 bug 的实锤形态）
+        assert_eq!(
+            normalize_entry_model("magpie", "magpie/magpie/auto/hy4free", &catalog),
+            "auto/hy4free"
+        );
+        // 单层限定值同样剥到目录真名
+        assert_eq!(
+            normalize_entry_model("magpie", "magpie/auto/hy4free", &catalog),
+            "auto/hy4free"
+        );
+        // 已是目录真名 → 原样
+        assert_eq!(
+            normalize_entry_model("magpie", "auto/hy4free", &catalog),
+            "auto/hy4free"
+        );
+        // 自样式前缀模型名整串在目录里 → 原样（v1.0.536 合法形态，不许误剥）
+        let catalog2 = vec!["magpie/dots3/dots3-note-prev".to_string()];
+        assert_eq!(
+            normalize_entry_model("0.5折", "magpie/dots3/dots3-note-prev", &catalog2),
+            "magpie/dots3/dots3-note-prev"
+        );
+        // 剥穿仍不在目录 → 原样（保持不可用语义）
+        assert_eq!(
+            normalize_entry_model("magpie", "magpie/totally-unknown", &catalog),
+            "magpie/totally-unknown"
+        );
+        // 空目录 / 空模型 → 原样
+        assert_eq!(normalize_entry_model("magpie", "magpie/x", &[]), "magpie/x");
+        assert_eq!(normalize_entry_model("magpie", "", &catalog), "");
+    }
 
     #[test]
     fn rejects_empty_name() {
