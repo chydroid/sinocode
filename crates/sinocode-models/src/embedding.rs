@@ -464,11 +464,16 @@ mod onnx_embedder {
                 if mask_sum > 0.0 {
                     // 获取原始数据
                     let data = unsafe { output.as_slice_unchecked::<f32>() };
+                    // 防御：data 实际长度 = shape[0] * out_seq_len * out_dim，
+                    // 这里假设 batch=1，故 data.len() == out_seq_len * out_dim。
+                    // embedding 长度恒为 self.dim，若 out_dim > self.dim 则
+                    // embedding[j] 会越界 panic——必须 clamp 到 self.dim。
+                    let dim = self.dim.min(out_dim);
                     for i in 0..out_seq_len {
                         let weight = mask_f32[i];
                         if weight > 0.0 {
                             let offset = i * out_dim;
-                            for j in 0..out_dim {
+                            for j in 0..dim {
                                 embedding[j] += data[offset + j] * weight;
                             }
                         }
@@ -481,7 +486,11 @@ mod onnx_embedder {
                 // Shape: (batch, hidden_size) → 已经 Pooling 过
                 let out_dim = shape[1];
                 let data = unsafe { output.as_slice_unchecked::<f32>() };
-                embedding.copy_from_slice(&data[..out_dim.min(self.dim)]);
+                // 修复：copy_from_slice 要求源/目标等长。out_dim < self.dim 时
+                // 源更短会 panic；out_dim > self.dim 时需截断。这里显式按 copy_len
+                // 拷贝，超出 self.dim 的部分丢弃，不足的部分保留 0.0。
+                let copy_len = out_dim.min(self.dim);
+                embedding[..copy_len].copy_from_slice(&data[..copy_len]);
             } else {
                 return Err(anyhow::anyhow!(
                     "不支持的输出形状: {:?} (期望 2D 或 3D)",

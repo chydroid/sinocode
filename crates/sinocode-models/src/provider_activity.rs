@@ -262,23 +262,51 @@ fn roll_spend(spend: &mut ProviderSpend) {
 /// 记录一次 provider 使用
 ///
 /// 仅更新最后使用时间，不涉及消费。
+///
+/// # 并发正确性（CONC-BUG-006 / TOCTOU 修复）
+///
+/// 旧实现的路径是：`ensure_loaded → 改内存 → drop 进程锁 → 抢跨进程锁 →
+/// 直接把内存快照写盘`。跨进程锁只在**写盘**那一瞬间才拿到，而**读盘**在
+/// 锁外（ensure_loaded 时）。于是：进程 A 读到 t0 的账本、进程 B 读到 t0 的
+/// 账本、B 先写盘、A 后写盘——A 的快照把 B 的写入原样覆盖，B 的 `record_use`
+/// 悄悄丢失。这与 `record_spend` 的做法不一致：后者持锁期间**重新从磁盘
+/// 加载**再合并，所以不会丢。
+///
+/// 这里把 `record_use` 与 `record_spend` 统一成同一条流水线：
+/// ① 抢跨进程锁 → ② 从磁盘重新加载最新账本（不复用内存缓存）→ ③ 合并本次
+/// 更新 → ④ 写盘 → ⑤ 回写内存缓存。读写在同一个锁保护区内，跨进程不再有
+/// 「各读各的、后写覆盖先写」的窗口。
 pub fn record_use(source_key: &str) {
-    ensure_loaded();
     // CONC-BUG-005 修复：Mutex 中毒恢复
     let mut store_guard = STORE.lock().unwrap_or_else(|e| e.into_inner());
-    let store = store_guard
-        .as_mut()
-        .expect("STORE 应在 ensure_loaded() 后已初始化");
+
+    // CONC-BUG-002 修复：跨进程文件锁保护「读-改-写」整个临界区
+    let _lock = acquire_ledger_lock();
+
+    // 每次都从磁盘重新加载最新账本，避免跨进程覆盖（与 record_spend 同一口径）
+    let mut store = match load_from_disk() {
+        Some(store) => store,
+        None => {
+            let path = ledger_path();
+            if path.exists() {
+                warn!(
+                    "ProviderActivity 账本读取失败但文件存在，跳过本次使用记录避免数据丢失: {}",
+                    path.display()
+                );
+                return;
+            }
+            ProviderActivityStore::default()
+        }
+    };
 
     let entry = store.entries.entry(source_key.to_string()).or_default();
     entry.last_used_unix_secs = Some(Utc::now().timestamp() as u64);
 
-    // best-effort 持久化
-    let store_clone = store.clone();
-    drop(store_guard);
-    // CONC-BUG-002 修复：跨进程锁保护持久化
-    let _lock = acquire_ledger_lock();
-    persist_to_disk(&store_clone);
+    // 持久化到磁盘（持锁期间，保证进程内原子性）
+    persist_to_disk(&store);
+
+    // 更新内存缓存（供 spend_snapshot 等读取，避免每次都读磁盘）
+    *store_guard = Some(store);
 }
 
 /// 记录一次消费

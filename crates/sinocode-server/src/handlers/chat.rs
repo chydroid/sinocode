@@ -353,58 +353,88 @@ pub async fn chat(
                             serde_json::json!({"error": "参数解析失败", "tool_name": tc.function.name})
                         });
 
-                    // 沙箱权限检查：对 shell 类工具检查实际命令（非工具名），
-                    // 其他工具的路径安全由 executor 内部的 check_permission 覆盖。
-                    // 先取出 check 结果并 drop 读锁，避免 guard 跨 tx.send().await 持有
-                    // R11-F4: 扩展匹配 bash/shell 工具名，与 executor/ check_permission 保持一致
-                    let sandbox_check = {
-                        let guard = sandbox_guard.read().await;
-                        let is_shell_tool = matches!(
-                            tc.function.name.as_str(),
-                            "run_command" | "bash" | "shell"
-                        );
-                        if is_shell_tool {
-                            // 不同工具的参数字段名可能不同，按优先级尝试
-                            let cmd_str = args
-                                .get("command")
-                                .or_else(|| args.get("script"))
-                                .or_else(|| args.get("cmd"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            guard.permissions().check_command(cmd_str)
-                        } else {
-                            sinocode_sandbox::permission::ApprovalResult::Approved
-                        }
+                    // 沙箱权限检查：统一走三端共享的 `check_sandbox_for_tool`。
+                    //
+                    // 此前 Server 只对 run_command/bash/shell 三个 shell 类工具调
+                    // `guard.permissions().check_command`，其余工具（write_file /
+                    // edit_file / delete_file / move_file / copy_file / web_fetch /
+                    // web_search / http_request / read_file / grep / ls …）完全不进
+                    // 沙箱门——等于把 core AgentLoop 与 TUI 都有的整套检查在 Server
+                    // 侧整段旁路。典型逃逸：模型用 write_file 往项目外写文件、用
+                    // web_fetch 打白名单外域名、用 delete_file 删受保护的 .env /
+                    // .git/*——这些在 TUI 会被硬拒或弹审批，在 Server 却直接执行。
+                    //
+                    // `check_sandbox_for_tool` 内部一次性完成：OperationRequest 推导
+                    // （与 build_operation_request 同一份映射表）+ guard_operation
+                    // 硬性检查 + 路径白名单豁免（[p] 放行 / /add-dir）+ 错误分类
+                    // （Allow / Ask / Hard）。这里按三类 verdict 分别处理，与 TUI
+                    // 的审批门、core 的 pending_permission_denied 语义对齐。
+                    //
+                    // 读锁在判定结果出来后立即 drop，不跨 tx.send().await。
+                    let sandbox_verdict = {
+                        sinocode_core::agent::AgentLoop::check_sandbox_for_tool(
+                            &executor,
+                            &sandbox_guard,
+                            &tc.function.name,
+                            &args,
+                        )
+                        .await
                     };
-                    if !sandbox_check.is_allowed() {
-                        let deny_reason = match &sandbox_check {
-                            sinocode_sandbox::permission::ApprovalResult::Denied { reason } => reason.clone(),
-                            _ => "操作被拒绝".to_string(),
-                        };
-                        // R14-DEEP-007: 不再忽略 send 错误。客户端断开后继续执行
-                        // 会浪费 API tokens 和计算资源。
-                        if tx
-                            .send(SseEvent::ToolResult {
-                                call_id: tc.id.clone(),
-                                tool_name: tc.function.name.clone(),
-                                success: false,
-                                content: format!("沙箱策略拒绝: {}", deny_reason),
-                            })
-                            .await
-                            .is_err()
-                        {
-                            tracing::info!(
-                                "SSE 客户端已断开（沙箱拒绝通知发送失败），终止工具循环 (session: {})",
-                                session_id_clone
-                            );
-                            repair_orphan_tool_calls(&mut messages);
-                            break;
+                    match sandbox_verdict {
+                        sinocode_core::agent::SandboxVerdict::Allow => {}
+                        sinocode_core::agent::SandboxVerdict::Ask(reason) => {
+                            // 权限不足但可询问（严格模式白名单外命令等）。
+                            // Server 无人可审批，按「拒绝并说明」处理——与 TUI 拒绝
+                            // 语义一致，不静默放行也不假装有审批 UI。
+                            if tx
+                                .send(SseEvent::ToolResult {
+                                    call_id: tc.id.clone(),
+                                    tool_name: tc.function.name.clone(),
+                                    success: false,
+                                    content: format!("沙箱权限不足（需用户审批）: {}", reason),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                tracing::info!(
+                                    "SSE 客户端已断开（沙箱审批需求通知发送失败），终止工具循环 (session: {})",
+                                    session_id_clone
+                                );
+                                repair_orphan_tool_calls(&mut messages);
+                                break;
+                            }
+                            messages.push(sinocode_models::types::ChatMessage::tool_result(
+                                &tc.id,
+                                format!("沙箱权限不足（需用户审批）: {}", reason),
+                            ));
+                            continue;
                         }
-                        messages.push(sinocode_models::types::ChatMessage::tool_result(
-                            &tc.id,
-                            format!("沙箱策略拒绝: {}", deny_reason),
-                        ));
-                        continue;
+                        sinocode_core::agent::SandboxVerdict::Hard(reason) => {
+                            // 硬性拒绝（网络禁用 / 受保护文件 / 路径越界 /
+                            // 破坏性命令）——直接反馈，绝不弹窗。
+                            if tx
+                                .send(SseEvent::ToolResult {
+                                    call_id: tc.id.clone(),
+                                    tool_name: tc.function.name.clone(),
+                                    success: false,
+                                    content: format!("沙箱策略拒绝: {}", reason),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                tracing::info!(
+                                    "SSE 客户端已断开（沙箱拒绝通知发送失败），终止工具循环 (session: {})",
+                                    session_id_clone
+                                );
+                                repair_orphan_tool_calls(&mut messages);
+                                break;
+                            }
+                            messages.push(sinocode_models::types::ChatMessage::tool_result(
+                                &tc.id,
+                                format!("沙箱策略拒绝: {}", reason),
+                            ));
+                            continue;
+                        }
                     }
 
                     // 执行工具

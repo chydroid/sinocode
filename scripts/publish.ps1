@@ -896,6 +896,55 @@ sys.exit(1)
     $toSec = 600
     if ($LimitRateKB -gt 0) {
       $toSec = [Math]::Max(600, [Math]::Ceiling((Get-Item $path).Length / ($LimitRateKB * 1024.0) * 3) + 120)
+      # ThrottledStream 类型定义在函数外层（if($LimitRateKB>0) 块内），
+      # 此处必须在同一作用域内再次确保已载入：若本函数被重跑（幂等续传）而外层
+      # Add-Type 已执行过，PowerShell 会缓存该类型，重复 Add-Type 会抛
+      # “类型已存在”异常；用 try/catch 吞掉即可。
+      try { Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.IO;
+
+/// 只读节流包装流：按累计字节数换算应有耗时，不足就 Sleep，把读取速率压到目标值。
+/// HttpClient 的 StreamContent 序列化会经 Read(byte[],int,int) 逐块取数据（异步默认实现
+/// 也回落到这里），因此节流点放在 Read 上即可覆盖全速与限速两条路径。
+public sealed class ThrottledStream : Stream {
+    private readonly Stream _inner;
+    private readonly long _bytesPerSec;
+    private readonly Stopwatch _watch = new Stopwatch();
+    private long _carried;
+    public ThrottledStream(Stream inner, long bytesPerSec) {
+        _inner = inner;
+        _bytesPerSec = bytesPerSec;
+    }
+    public override bool CanRead { get { return _inner.CanRead; } }
+    public override bool CanSeek { get { return _inner.CanSeek; } }
+    public override bool CanWrite { get { return false; } }
+    public override long Length { get { return _inner.Length; } }
+    public override long Position {
+        get { return _inner.Position; }
+        set { _inner.Position = value; }
+    }
+    public override void Flush() { }
+    public override int Read(byte[] buffer, int offset, int count) {
+        if (!_watch.IsRunning) _watch.Start();
+        int n = _inner.Read(buffer, offset, count);
+        if (n > 0 && _bytesPerSec > 0) {
+            _carried += n;
+            double waitSec = (double)_carried / _bytesPerSec - _watch.Elapsed.TotalSeconds;
+            if (waitSec > 0) Thread.Sleep((int)Math.Ceiling(waitSec * 1000.0));
+        }
+        return n;
+    }
+    public override long Seek(long offset, SeekOrigin origin) { return _inner.Seek(offset, origin); }
+    public override void SetLength(long value) { throw new NotSupportedException(); }
+    public override void Write(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+    protected override void Dispose(bool disposing) {
+        if (disposing) { _inner.Dispose(); }
+        base.Dispose(disposing);
+    }
+}
+'@ } catch { }
     }
     for ($t = 1; $t -le $MaxAttempt; $t++) {
       $client = $null; $fs = $null

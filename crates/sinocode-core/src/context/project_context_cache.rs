@@ -46,6 +46,15 @@ pub(crate) struct ProjectContextSnapshot {
 
 static CACHE: OnceLock<Mutex<HashMap<PathBuf, ProjectContextSnapshot>>> = OnceLock::new();
 
+/// 测试隔离锁（仅测试构建存在）。
+///
+/// `clear_project_context_cache` / `invalidate_project_context` 会改动**全局**缓存，
+/// 与并行运行的其它缓存测试竞争。持有本锁可串行化所有缓存变更，使
+/// `get_or_load_only_calls_loader_on_signature_change` 这类依赖「断言窗口内缓存
+/// 不被外部清空」的测试确定性通过。生产构建不含本锁，零开销。
+#[cfg(test)]
+static CACHE_ISOLATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn cache() -> &'static Mutex<HashMap<PathBuf, ProjectContextSnapshot>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -169,7 +178,14 @@ where
 }
 
 /// 使某个项目根的缓存失效（显式 reload 口径）。
+///
+/// 测试隔离：见 [`clear_project_context_cache`]——测试期间与全局隔离锁协同，
+/// 避免并行测试在他人断言窗口内删条目。
 pub fn invalidate_project_context(root: &Path) {
+    #[cfg(test)]
+    let _iso = CACHE_ISOLATION_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Ok(mut guard) = cache().lock() {
         guard.remove(root);
     }
@@ -229,7 +245,16 @@ pub fn load_project_instructions_cached(root: &Path) -> Option<String> {
 }
 
 /// 清空全部缓存（供 `config_reload_listeners` 与测试使用）。
+///
+/// 测试隔离：本函数清空**全部**条目，会破坏其它正在断言「签名未变时不应重新加载」
+/// 的并行测试（`get_or_load_only_calls_loader_on_signature_change` 在
+/// `cargo test` 并行模式下偶发 `calls=2`）。测试构建下本函数与
+/// [`CACHE_ISOLATION_LOCK`] 协同，使该测试的断言窗口内不会被其它测试清空。
 pub fn clear_project_context_cache() {
+    #[cfg(test)]
+    let _iso = CACHE_ISOLATION_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Ok(mut guard) = cache().lock() {
         guard.clear();
     }
@@ -286,6 +311,11 @@ mod tests {
     #[test]
     fn get_or_load_only_calls_loader_on_signature_change() {
         clear_project_context_cache();
+        // 断言窗口内持有隔离锁，防止其它并行测试调用 clear_project_context_cache
+        // 清空全局缓存导致本测试重复加载（calls=2）。
+        let _iso_guard = CACHE_ISOLATION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let root = dir.path().to_path_buf();

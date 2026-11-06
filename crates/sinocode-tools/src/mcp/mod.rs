@@ -211,10 +211,15 @@ struct JsonRpcNotification {
 }
 
 /// JSON-RPC 2.0 响应
+///
+/// `id` 不能固定为 `u64`：JSON-RPC 2.0 规范允许 id 为字符串，而部分 MCP
+/// 服务器（如某些 Python 实现）确实用字符串 id。旧实现用 `Option<u64>` 反序列化，
+/// 遇到字符串 id 时静默变成 None，导致本请求的响应被当成「别人的」永久丢弃，
+/// 请求只能空耗到 300s 超时。这里保留原始 Value，匹配时再做数字/字符串双重判定。
 #[derive(Debug, Deserialize)]
 struct JsonRpcResponse {
     jsonrpc: String,
-    id: Option<u64>,
+    id: Option<serde_json::Value>,
     result: Option<serde_json::Value>,
     error: Option<JsonRpcError>,
 }
@@ -225,6 +230,18 @@ struct JsonRpcError {
     code: i64,
     message: String,
     data: Option<serde_json::Value>,
+}
+
+/// 判断 JSON-RPC 响应里的 id（原始 Value）是否等于请求 id（u64）。
+///
+/// JSON-RPC 2.0 规范允许 id 为 number 或 string，二者语义等价但序列化形态不同。
+/// 只做 `as_u64` 比较会让字符串 id 的响应永远对不上号。
+fn jsonrpc_id_matches(resp_id: &serde_json::Value, expected: u64) -> bool {
+    match resp_id {
+        serde_json::Value::Number(n) => n.as_u64() == Some(expected),
+        serde_json::Value::String(s) => s.parse::<u64>().ok() == Some(expected),
+        _ => false,
+    }
 }
 
 // =============================================================================
@@ -957,9 +974,11 @@ impl StdioMcpClient {
                 // 同一个 stdout 锁，本请求可能先读到「别人的」响应。直接丢弃会
                 // 让那个请求再也等不到自己的响应（空耗到 300s 超时）。
                 // 按 id 暂存到 early_responses，对方拿锁后即可取回。
-                let resp_id = response.get("id").and_then(|v| v.as_u64());
-                if resp_id != Some(id) {
-                    if let Some(other_id) = resp_id {
+                let resp_id = response.get("id");
+                if !resp_id.map_or(false, |v| jsonrpc_id_matches(v, id)) {
+                    if let Some(other_id) = resp_id.and_then(|v| v.as_u64().or_else(|| {
+                        v.as_str().and_then(|s| s.parse::<u64>().ok())
+                    })) {
                         let mut stash = self.early_responses.lock().await;
                         // 已超时/被丢弃的请求不会再来取回响应，若不加约束这些条目会
                         // 随 McpServer 生命周期常驻内存（单条可能是大体积工具结果）。
@@ -1027,10 +1046,14 @@ impl StdioMcpClient {
             }
             error_msg.push_str(&format!("): {}", error.message));
 
-            // 验证响应 ID 与请求 ID 匹配
+            // 验证响应 ID 与请求 ID 匹配（兼容数字与字符串两种 id 形态）
             if let Some(resp_id) = response.id {
-                if resp_id != id {
-                    tracing::warn!("MCP 响应 ID 不匹配: 请求 id={}, 响应 id={}", id, resp_id);
+                if !jsonrpc_id_matches(&resp_id, id) {
+                    tracing::warn!(
+                        "MCP 响应 ID 不匹配: 请求 id={}, 响应 id={}",
+                        id,
+                        resp_id
+                    );
                 }
             }
 

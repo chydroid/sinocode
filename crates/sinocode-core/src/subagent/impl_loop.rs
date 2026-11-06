@@ -105,7 +105,18 @@ impl SubagentManager {
         let effective_timeout = std::time::Duration::from_secs(timeout_secs);
 
         // ── 5. 等待子进程完成、超时或取消 ──
-        // biased 确保取消信号优先于 child.wait 和 timeout 被轮询
+        // biased 确保取消信号优先于 child.wait 和 timeout 被轮询。
+        //
+        // v1.0.553：**必须同时读取 stdout/stderr**。我们已从 child 取出管道为
+        // reader（步骤 4），tokio 不再代读；若 select! 里只 `child.wait()`，
+        // Windows 同步匿名管道无 ClientRead、无 drain 线程（同 process_tree.rs:319
+        // 注释），worker 的 tracing stderr + 末行 JSON stdout 累计超 ~64K 即阻塞写
+        // → 子进程永不退出 → 父进程烧满 900s 才报超时。这里用 tokio::join! 并发
+        // 读取，任一读完即停止读取（read_to_end 会因 EOF 返回），同时等待 child。
+        use futures::future::join;
+        use tokio::io::AsyncReadExt;
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
         let exit_status = tokio::select! {
             biased;
             _ = cancel_token.cancelled() => {
@@ -121,17 +132,15 @@ impl SubagentManager {
                     id, effective_timeout
                 )));
             }
-            r = child.wait() => r.map_err(|e| CoreError::Internal(format!("等待 subagent-worker 失败: {}", e)))?,
+            _ = join(
+                stdout_reader.read_to_end(&mut stdout_buf),
+                stderr_reader.read_to_end(&mut stderr_buf)
+            ) => {
+                child.wait().await.map_err(|e| CoreError::Internal(format!("等待 subagent-worker 失败: {}", e)))?
+            }
         };
 
-        // ── 6. 读取 stdout/stderr 全部内容 ──
-        use tokio::io::AsyncReadExt;
-        let mut stdout_buf = Vec::new();
-        let mut stderr_buf = Vec::new();
-        let _ = stdout_reader.read_to_end(&mut stdout_buf).await;
-        let _ = stderr_reader.read_to_end(&mut stderr_buf).await;
-
-        // ── 7. 清理临时配置文件 ──
+        // ── 6. 清理临时配置文件 ──
         let _ = std::fs::remove_file(&config_path);
 
         let output = std::process::Output {

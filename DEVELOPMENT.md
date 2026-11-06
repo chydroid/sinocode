@@ -75,16 +75,24 @@ SinoCode 对代码质量有严格要求，任何提交合入前都应满足以�
 #### 发版顺序
 1. 改代码，并在根 `CHANGELOG.md` 顶部写新版本段（版本号 = 当前 tag +1）
 2. 干跑确认计划：`pwsh scripts\publish.ps1 -Version X.Y.Z -WhatIf`——打印版本 bump / 构建 / git / Gitee release / 历史清理计划，重点核对「待提交改动」清单是否等于本次实际改动的文件
-3. 真发布：`pwsh scripts\publish.ps1 -Version X.Y.Z`（去掉 -WhatIf）——脚本自动完成：Cargo.toml bump + sync-version 同步、GNU 增量重编 CLI + NSIS（版本变更时强制）、生成 CLI zip、提交 + tag + push、创建 Gitee Release + 上传双附件、清理历史 release 只留最新
+3. 真发布：`pwsh scripts\publish.ps1 -Version X.Y.Z`（去掉 -WhatIf）——脚本自动完成：Cargo.toml bump + sync-version 同步、GNU 增量重编 CLI + NSIS（版本变更时强制）、生成 CLI zip、提交 + tag + push、创建 Gitee Release + 上传双附件（历史 release 默认全部保留，见下方硬约束）
 4. 核对：`git status --porcelain` 应为空；`git describe --tags --exact-match HEAD` 应等于新 tag
 
 > `build.ps1` 已退役：日常本地编译走 `.sinocode\cli_gnu_build.ps1` / `.sinocode\nsis_build.ps1`，发版全流程走 `publish.ps1`，不再需要手动提交、手动创建 Gitee Release、手动推 tag。
 >
-> 可选参数：`-PruneHistory`（删除历史 release）、`-NoPrune`（兼容旧参数，等价默认保留历史 release）、`-Note "说明"`（附到 commit 与 release 正文）、`-Build`（强制全量重编）。
+> 可选参数：`-PruneHistory`（删除历史 release；⚠ 用户约定：任何以释放配额为目的的清理都不得删历史 release 及其文件，禁止为此使用该参数，见下方硬约束）、`-NoPrune`（兼容旧参数，等价默认保留历史 release）、`-Note "说明"`（附到 commit 与 release 正文）、`-Build`（强制全量重编）。
 >
 > 幂等：重跑同一命令不会重复创建 release/tag/附件；上传中断直接重跑即可续传。
 
 - MSI 版本仅在明确需要时构建
+
+#### 释放配额 / 清理时的硬约束（用户约定）
+
+**任何以释放配额、腾磁盘/仓库空间、清理为目的的操作，都不得删除历史 release 目录中的文件。** 各版本发布产物（NSIS 安装包、CLI zip、Gitee 历史 release 及其附件）属发布归档、不可再生，一律保留。
+
+- 发布流程：默认保留全部历史 release；不得为腾 Gitee 附件配额而用 `-PruneHistory` 删除历史 release。
+- 本地清理：`clean-build-cache.ps1` 已保护 `release/bundle/`（NSIS 包）与 release 根下 `*.exe`；`-Aggressive`（清空整个 target 根）和 `Invoke-ReleaseClean` 会触及 release 目录，执行前必须排除历史 release 产物，不得删其中文件。
+- 清空回收站 / 手动清理：若含历史 release 产物，须先恢复，不得一并永久删除。
 
 #### 文件删除规则（回收站）
 

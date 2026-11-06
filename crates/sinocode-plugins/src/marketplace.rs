@@ -1142,9 +1142,13 @@ impl MarketplaceClient {
         );
         let mirrors = [
             format!("https://{}", direct), // 直连
+            // jsdelivr CDN 需要 owner/repo@branch，直接把 source.branch
+            // 重复填到 repo 位置会得到 gh/owner/branch@branch/，永远 404。
+            // 正确形态：gh/{owner}/{repo}@{branch}/，其中 owner/repo 取自
+            // source.source（如 "anthropics/claude-plugins-official"）。
             format!(
-                "https://cdn.jsdelivr.net/gh/{}/{}@{}/",
-                source.source, source.branch, source.branch
+                "https://cdn.jsdelivr.net/gh/{}@{}/",
+                source.source, source.branch
             ),
             format!("https://gh-proxy.com/https://{}", direct),
             format!("https://ghproxy.net/https://{}", direct),
@@ -2388,11 +2392,14 @@ fn is_real_dir(path: &Path) -> bool {
 /// `../../../.ssh` 这类值必须先挡住，否则会把仓库外的目录装进插件目录。
 fn join_within(base: &Path, rel: &str) -> PluginResult<PathBuf> {
     let candidate = base.join(rel);
-    let base_canonical = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
-    let candidate_canonical = candidate
-        .canonicalize()
-        .unwrap_or_else(|_| candidate.clone());
-    if !candidate_canonical.starts_with(&base_canonical) {
+    // 词法归一化后再比前缀：canonicalize 在「源目录或候选路径尚不存在」时会
+    // 失败并回退到原始字符串，而 `Path::starts_with` 对**未归一化的 `..` 组件**
+    // 是放行的——`base/../../../etc` 的组件序列前几个仍等于 base 的组件，
+    // 于是逃逸成功（R-FIX-2026-11-06）。这里先把两侧都按组件折叠 `.`/`..`
+    // （与 sandbox::permission::normalize_path 同一口径），再比前缀。
+    let base_norm = normalize_path(base);
+    let candidate_norm = normalize_path(&candidate);
+    if !candidate_norm.starts_with(&base_norm) {
         return Err(PluginError::Other(format!(
             "安全的路径遍历检测: '{}' 逃逸了源目录 {}",
             rel,
@@ -2400,6 +2407,29 @@ fn join_within(base: &Path, rel: &str) -> PluginResult<PathBuf> {
         )));
     }
     Ok(candidate)
+}
+
+/// 词法归一化路径：去除 `.` 组件并折叠 `..` 组件。
+///
+/// 与 `sandbox::permission::normalize_path` 同一口径，但这里不假设调用方已拒绝
+/// `..`——折叠后若仍以 `..` 开头（说明逃逸到了 base 之上），由 `join_within`
+/// 的 `starts_with` 检查拦下。
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut components = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if matches!(components.last(), Some(std::path::Component::Normal(_))) {
+                    components.pop();
+                } else {
+                    components.push(comp);
+                }
+            }
+            c => components.push(c),
+        }
+    }
+    components.iter().collect()
 }
 
 /// 目录相对抓取根的路径（安装记录里的 `entry_path`，统一用 `/` 分隔）

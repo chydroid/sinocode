@@ -526,6 +526,17 @@ pub fn run() {
     /// Windows：通过 PowerShell 内联脚本调用 WinRT ToastNotificationManager 发 toast
     ///         + System.Media.SystemSounds 播系统提示音
     ///         AUMID 统一为 com.cncoder.app（与 setup 里 SetCurrentProcessExplicitAppUserModelID 一致）
+    /// 把文本安全嵌进 toast 的 XML（WinRT ToastNotificationManager 要求合法 XML）。
+    /// 只转义 `&` `<` `>`：单引号在双引号文本节点里无需转义，且本函数调用方
+    /// 已先用 `replace('\'', "''")` 处理 PowerShell 单引号字符串断裂。
+    /// 转义后 title/body 里的 `&`/`<`/`>` 不再让 `XmlDocument.LoadXml` 抛异常，
+    /// 避免通知静默失败（原实现直接插值，含 `A & B` 时 toast 不弹）。
+    fn escape_xml_text(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+
     /// macOS：  osascript + afplay
     /// Linux：  notify-send + paplay
     ///
@@ -545,9 +556,12 @@ pub fn run() {
         #[cfg(target_os = "windows")]
         {
             // 构建 PowerShell 内联命令：WinRT toast + System.Media 声音
-            // 注意：title/body 里的单引号要转义，避免 PowerShell 字符串断裂
-            let title_escaped = title.replace('\'', "''");
-            let body_escaped = body.replace('\'', "''");
+            // 注意：title/body 里的单引号要转义，避免 PowerShell 字符串断裂；
+            // 同时 title/body 会嵌进 toast 的 XML（:561），含 & < > 时
+            // LoadXml(:563) 直接抛异常、通知静默失败——这里按 XML 规则
+            // 先做实体转义（单引号在双引号属性/文本里无需转义，故不处理）。
+            let title_escaped = escape_xml_text(&title.replace('\'', "''"));
+            let body_escaped = escape_xml_text(&body.replace('\'', "''"));
             let sound_ps = match sound.as_str() {
                 "task_complete" => "[System.Media.SystemSounds]::Asterisk.Play()",
                 "question" => "[System.Media.SystemSounds]::Question.Play()",
@@ -601,11 +615,23 @@ Start-Sleep -Milliseconds 300
         #[cfg(target_os = "macos")]
         {
             // macOS: osascript 发通知 + afplay 播声音
+            //
+            // R-FIX-2026-11-06：title/body 直接拼进 AppleScript 字符串字面量，
+            // 不做转义时用户/插件塞入的 `"` 会提前闭合字符串、`;` 会跳出
+            // display notification 语句执行任意 osascript——典型的命令注入。
+            //
+            // 用 Rust `std::process::Command::args` 传参（不经过 shell），所以
+            // 注入面只剩 AppleScript 一层：只需把 title/body 里的 `\` 与 `"` 按
+            // AppleScript 字面量规则转义后嵌进脚本即可，不存在 shell 层二次
+            // 解释的风险。转义顺序必须先 `\` 后 `"`（否则 `\"` 会被二次处理）。
+            let title_escaped = title.replace('\\', "\\\\").replace('"', "\\\"");
+            let body_escaped = body.replace('\\', "\\\\").replace('"', "\\\"");
+            let script = format!(
+                "display notification \"{}\" with title \"{}\"",
+                body_escaped, title_escaped
+            );
             let _ = std::process::Command::new("osascript")
-                .args([
-                    "-e",
-                    &format!("display notification \"{}\" with title \"{}\"", body, title),
-                ])
+                .args(["-e", &script])
                 .spawn();
             let sound_file = match sound.as_str() {
                 "task_complete" => "/System/Library/Sounds/Glass.aiff",

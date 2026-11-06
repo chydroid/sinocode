@@ -298,6 +298,13 @@ fn command_contains_pattern(cmd_lower: &str, pattern: &str) -> bool {
 /// `format-table` 是一个完整 token，不会再命中独立词 `format`；
 /// 而 `mkfs.ext4` 中的 '.' 仍是边界，原保护不受影响。
 fn token_matches(pattern_token: &str, cmd_token: &str) -> bool {
+    // 空 pattern 不可能命中任何真实命令：DANGEROUS_PATTERNS 里的模式都至少
+    // 一个字符，但防御性地提前返回，避免下面 `starts_with("")` 恒真 + 边界
+    // 字符判定把「以非字母数字开头的任意 token」（如 `.bashrc`、`-rf`、
+    // `*`）误判成命中。
+    if pattern_token.is_empty() {
+        return false;
+    }
     if pattern_token == cmd_token {
         return true;
     }

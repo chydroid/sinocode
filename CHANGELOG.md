@@ -6,6 +6,43 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.553] — 2026-11-06
+
+本版是**第二轮全面审计后的确认性 bug 修复批次**：上一轮（1.0.552）声称已修的两处高危 bug
+经逐行复核发现**未真正落地**，本轮修正并补跑全量测试；同时修复审计新发现的一处笔误。
+
+### 修复
+
+- **MCP 字符串 id 响应仍被丢弃（上一轮漏改，高危）**：`crates/sinocode-tools/src/mcp/mod.rs`
+  的 `jsonrpc_id_matches` 只在错误分支（:1044）被调用，**响应匹配主路径 :977 仍用
+  `response.get("id").and_then(|v| v.as_u64())`**。服务器返回 `{"id":"5","result":...}`
+  时 `as_u64()` 为 None，本请求自己的响应被当成「别人的」丢进 `early_responses`，
+  请求空耗到 300s 超时或报「服务器可能异常」。修复：主路径改用 `jsonrpc_id_matches`，
+  `other_id` 取值同步兼容数字/字符串两种形态（`as_u64().or_else(as_str().parse())`）。
+  上一轮的 `stash.insert` 因类型不匹配编译失败，正是主路径漏改的佐证。
+
+- **Fork 模式超时消息括号笔误（中）**：`crates/sinocode-core/src/subagent/impl_loop.rs:131`
+  的 `format!("子代理 [{}] 执行超时（{:?})", ...)` 多了一个右括号，是上一轮
+  改 stdout/stderr 并发读取时顺手引入的。虽不阻断逻辑（Rust 编译期报错会拦下），
+  但一旦被其它路径绕过就是错消息。已改为对称的 `（{:?}）`。
+
+### 质量门
+
+- `cargo check --workspace`：**0 error**
+- `cargo test`（逐 crate，含 `--lib`/全量两种目标形态）：
+  - `sinocode-tools` **658 passed / 0 failed / 1 ignored**
+  - `sinocode-core` **2349 passed / 0 failed**
+  - `sinocode-models` **370 passed / 0 failed**
+  - `sinocode-sandbox` **92 passed / 0 failed**
+  - `sinocode-server` **37 passed / 0 failed**
+  - `sinocode-cli` **366 passed / 0 failed**
+  - `sinocode-plugins` **253 passed / 0 failed**
+  - `sinocode-evals` **0 passed / 0 failed**（无测试）
+  - `sinocode-gui` **0 passed / 0 failed**（无测试）
+- 两处均为最小变更，未改动相邻代码、未新增功能或抽象。
+
+---
+
 ## [1.0.552] — 2026-11-06
 
 本版是**全面代码审查后的确认性 bug 修复批次**：逐模块核查全项目后，只对「能定位到具体触发条件与调用链、确有错误后果」的候选落地修复，其余疑似项一律不改动，避免把猜测当成 bug 顺带重构。最终确认并修复 2 个真实 bug（完整登记见 `test_logs/bugs.md`）。
