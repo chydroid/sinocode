@@ -327,6 +327,28 @@ impl SubagentManager {
             .await
     }
 
+    /// 批墙钟中止占位符的文案（纯函数，便于自测）。
+    ///
+    /// `settled` / `kept_success` 必须由调用方在插入占位符**之前**取值：
+    /// 此前这里直接吃 `collected.len()`，而占位符正在同一个循环里逐条插入，
+    /// 于是中止任务把自己也算成「已完成」，0 成功时也能印出「同批 3 个已完成…已保留」。
+    pub(super) fn wall_abort_message(
+        batch_wall: std::time::Duration,
+        settled: usize,
+        kept_success: usize,
+        total: usize,
+    ) -> String {
+        format!(
+            "子代理批次墙钟超时（{:.1}s）：本批整体已达时间上限，该任务被中止。\
+             被中止任务的账本随其 future 一起丢弃，本结果中的 0 不代表真实用量。\
+             本批中止前已收口 {settled} 个（成功 {kept_success}、失败 {}），其余 {} 个被中止；\
+             请缩小任务范围（只读 explore 单次聚焦一个目录/主题）后在下一轮重新派发",
+            batch_wall.as_secs_f64(),
+            settled - kept_success,
+            total - settled
+        )
+    }
+
     /// 构造一个「未产出」的失败子代理结果（join 失败/执行错误等占位用）。
     pub(super) fn make_failed_subagent(name: String, err: String) -> SubagentResult {
         SubagentResult {
@@ -707,11 +729,15 @@ impl SubagentManager {
         }
 
         if batch_timed_out {
+            // v1.0.556：口径必须在插入占位符**之前**取。此前这里印的是 collected.len()，
+            // 而占位符正在同一个循环里逐条 insert，于是中止任务把自己也算进「已完成」，
+            // 返回失败结果的 worker 也算——0 成功时仍能印出「同批 3 个已完成…已保留」，
+            // 属于主动误导主代理。
+            let kept_success = collected.values().filter(|r| r.success).count();
+            let settled = collected.len();
             warn!(
-                "并行子代理批次墙钟 {}s 到点：已完成 {}/{}，中止其余任务并保留已完成结果",
-                batch_wall_secs,
-                collected.len(),
-                total
+                "并行子代理批次墙钟 {}s 到点：已收口 {}/{}（其中成功 {}），中止其余任务并保留已返回结果",
+                batch_wall_secs, settled, total, kept_success
             );
             // abort 全部未完成 task 并等待取消落地（worker 的 ActiveAgentGuard
             // 在 drop 时回收槽位，不依赖外层兜底清理）
@@ -736,12 +762,11 @@ impl SubagentManager {
                         output_tokens_used: 0,
                         iterations: 0,
                         success: false,
-                        error: Some(format!(
-                            "子代理批次墙钟超时（{}s）：本批整体已达时间上限，该任务被中止；\
-                             同批 {} 个已完成子代理的结果已保留并随本次返回。\
-                             请缩小任务范围（只读 explore 单次聚焦一个目录/主题）后在下一轮重新派发",
-                            batch_wall_secs,
-                            collected.len()
+                        error: Some(Self::wall_abort_message(
+                            batch_wall,
+                            settled,
+                            kept_success,
+                            total,
                         )),
                         duration_ms: batch_start.elapsed().as_millis() as u64,
                         // 墙钟超时中止，未走完循环，无落盘账本可采信
@@ -779,12 +804,16 @@ impl SubagentManager {
             }
         }
 
-        // v1.0.434：批级限流统计——把「哪些 worker 是因推理超时死的」折算成
-        // 后续批次的降档依据。
+        // v1.0.434：批级限流统计——识别「哪些 worker 是因推理超时死的」。
         //
-        // 只在**本批自己的**结果上统计：墙钟超时被 abort 的 worker 错误文案里
-        // 不含「推理超时」关键词（是批次中止而非单 worker 推理超时），因此不会
-        // 重复计一次限流；它们的时间损失由批墙钟本身兜住。
+        // v1.0.556：这里不再调用 note_inference_timeout()。worker 的派生 manager
+        // 与本批共享同一个 inference_timeouts（见 spawn 前那次 clone），循环内每次
+        // 超时已经计过一次证据；再按错误文案关键词重数一遍会让 4 个 worker 超时变成
+        // +8，而 RATE_LIMIT_STREAK 的口径是「连续 N 次」，并发收缩直接快一倍。
+        // 关键词扫描保留，只用于日志与「干净批次清零」的判断。
+        //
+        // 墙钟超时被 abort 的 worker 错误文案不含「推理超时」关键词（是批次中止而非
+        // 单 worker 推理超时），因此不会被当成限流证据；它们的时间损失由批墙钟本身兜住。
         let timeout_failures = results
             .iter()
             .filter(|r| !r.success)
@@ -794,11 +823,8 @@ impl SubagentManager {
             })
             .count();
         if timeout_failures > 0 {
-            for _ in 0..timeout_failures {
-                self.note_inference_timeout();
-            }
             warn!(
-                "本批 {} 个子代理因推理超时失败，后续批次并发将自动收缩（当前上限 {}）",
+                "本批 {} 个子代理因推理超时失败（证据已在循环内累计），后续批次并发将自动收缩（当前上限 {}）",
                 timeout_failures,
                 self.max_concurrent()
             );

@@ -1282,6 +1282,337 @@ async fn test_empty_response_subagent_not_reported_success() {
         "失败原因应说明未产出，实际: {}",
         err
     );
+    assert!(
+        result.iterations > 0,
+        "空转终止也要如实上报已完成的轮次，不得填 0（实际 {}）",
+        result.iterations
+    );
+}
+
+/// 2026-11-06 15:00 会话实证回归：子代理推理中断（重试后仍错）时，
+/// **已完成轮次的账本必须随失败一起交回**。旧实现走 `Err` 返回，
+/// `execute` 的 Err 臂只能硬编码 0，父代理看到「迭代 0 轮 / Token 0」
+/// 便判定子代理什么都没干而整批重做——已经烧掉的 token 和已经落盘的
+/// 文件凭空蒸发。
+#[tokio::test]
+async fn test_aborted_subagent_keeps_completed_round_accounting() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// 第 1 轮返回空正文（框架续写提醒，记为已完成 1 轮并计入 token），
+    /// 第 2 轮起持续失败 —— 触发「推理失败（重试后仍错）」中断路径。
+    struct FailAfterFirstRoundProvider {
+        config: ProviderConfig,
+        calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl ModelProvider for FailAfterFirstRoundProvider {
+        async fn chat(
+            &self,
+            _request: ChatRequest,
+        ) -> sinocode_models::error::ModelResult<ChatResponse> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n >= 1 {
+                return Err(sinocode_models::error::ModelError::ApiError(
+                    "模拟网关 500".to_string(),
+                ));
+            }
+            Ok(ChatResponse {
+                id: "round1-id".to_string(),
+                model: "round1-model".to_string(),
+                choices: vec![Choice {
+                    index: 0,
+                    message: ChatMessage::assistant(""),
+                    finish_reason: "stop".to_string(),
+                }],
+                usage: Usage {
+                    prompt_tokens: 10,
+                    completion_tokens: 20,
+                    total_tokens: 30,
+                    ..Default::default()
+                },
+                thinking: None,
+            })
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+        fn config(&self) -> &ProviderConfig {
+            &self.config
+        }
+    }
+
+    let provider = Arc::new(FailAfterFirstRoundProvider {
+        config: ProviderConfig::openai("mock-key"),
+        calls: AtomicUsize::new(0),
+    });
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+    let manager = SubagentManager::new(provider, executor);
+    let config = SubagentConfig {
+        name: "abort-test".to_string(),
+        ..Default::default()
+    };
+    let result = manager
+        .execute(config, "排查压缩管线的根因".to_string())
+        .await
+        .unwrap();
+
+    assert!(
+        !result.success,
+        "推理中断必须是失败，不得冒充成功: {:?}",
+        result.output
+    );
+    assert!(
+        result.output.is_empty(),
+        "中断时不得编造结论正文: {:?}",
+        result.output
+    );
+    let err = result.error.unwrap_or_default();
+    assert!(
+        err.contains("重试后仍错"),
+        "失败原因应保留中断原文，实际: {}",
+        err
+    );
+    // 这三行就是本次修复的全部意义：账本不能是 0
+    assert_eq!(result.iterations, 1, "已完成轮次必须如实上报（旧实现填 0）");
+    assert_eq!(result.input_tokens_used, 10, "第 1 轮的输入 token 必须回流");
+    assert_eq!(
+        result.output_tokens_used, 20,
+        "第 1 轮的输出 token 必须回流"
+    );
+    assert_eq!(result.tokens_used, 30, "合计口径 = 输入 + 输出");
+}
+
+/// v1.0.556 回归：批墙钟占位符不许把「被中止的任务」算成已完成。
+///
+/// 旧实现直接取 `collected.len()`，而占位符正是在同一个循环里逐条插入的，
+/// 于是 0 成功时也能印出「同批 3 个已完成子代理的结果已保留」，主动误导主代理。
+#[test]
+fn test_wall_abort_message_does_not_claim_completed_slots() {
+    let none = SubagentManager::wall_abort_message(std::time::Duration::from_secs(1200), 0, 0, 3);
+    assert!(
+        none.contains("已收口 0 个（成功 0、失败 0），其余 3 个被中止"),
+        "实际: {}",
+        none
+    );
+    assert!(
+        !none.contains("已完成"),
+        "不得再出现把中止槽位也算进去的「已完成」措辞，实际: {}",
+        none
+    );
+
+    // 混合批次：成功 / 失败 / 中止三个口径必须各自独立
+    let mixed = SubagentManager::wall_abort_message(std::time::Duration::from_secs(1200), 3, 1, 5);
+    assert!(
+        mixed.contains("已收口 3 个（成功 1、失败 2），其余 2 个被中止"),
+        "实际: {}",
+        mixed
+    );
+}
+
+/// v1.0.556 回归（调用点）：批墙钟真的触发时，占位符文案的口径必须来自
+/// 「插入占位符之前」的收口数。两个 worker 都挂住 → 成功/失败都应为 0，
+/// 而旧实现会在同一个循环里把自己数成「同批 N 个已完成」。
+#[tokio::test]
+async fn test_wall_batch_abort_reports_zero_settled() {
+    let provider = Arc::new(HangingProvider::new());
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+    let manager = SubagentManager::new(provider, executor);
+    let mk = |desc: &str| {
+        (
+            SubagentConfig {
+                name: desc.to_string(),
+                ..Default::default()
+            },
+            format!("挂起任务 {} HANG", desc),
+        )
+    };
+    // 300ms 墙钟 vs provider 的 3600s 挂起：批次必然在 0 收口时中止
+    let scope = crate::subagent::ParallelBatchScope {
+        deadline: Some(std::time::Instant::now() + std::time::Duration::from_millis(300)),
+        progress_offset: 0,
+        progress_total: 2,
+    };
+    let results = manager
+        .execute_parallel_with_router_scoped(vec![mk("a"), mk("b")], None, scope)
+        .await
+        .expect("批墙钟中止应按槽位返回，不应整体报错");
+    assert_eq!(results.len(), 2, "返回长度必须恒等于任务数");
+    for r in &results {
+        assert!(!r.success, "被中止的任务不得标成功");
+        let err = r.error.as_deref().unwrap_or("");
+        assert!(
+            err.contains("已收口 0 个（成功 0、失败 0），其余 2 个被中止"),
+            "中止文案应按真实收口口径计数，实际: {}",
+            err
+        );
+        assert!(
+            !err.contains("已完成"),
+            "不得声称有已完成同伴，实际: {}",
+            err
+        );
+    }
+}
+
+/// v1.0.556 回归：仅凭错误**文案**不得累加限流证据。
+///
+/// worker 的派生 manager 与本批共享 `inference_timeouts`，循环内每次真超时已经计过
+/// 一次；批收尾再按「推理超时 / 无响应」关键词重数一遍，4 个 worker 失败就变成 +8，
+/// 而 RATE_LIMIT_STREAK 的口径是「连续 N 次」——并发收缩直接快一倍。
+#[tokio::test]
+async fn test_error_text_alone_is_not_rate_limit_evidence() {
+    /// 每次都返回「无响应」文案、但**从不真正挂到超时**的 provider
+    struct SilentGatewayProvider {
+        config: ProviderConfig,
+    }
+    #[async_trait::async_trait]
+    impl ModelProvider for SilentGatewayProvider {
+        async fn chat(
+            &self,
+            _request: ChatRequest,
+        ) -> sinocode_models::error::ModelResult<ChatResponse> {
+            Err(sinocode_models::error::ModelError::ApiError(
+                "上游网关静默，连接无响应".to_string(),
+            ))
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+        fn config(&self) -> &ProviderConfig {
+            &self.config
+        }
+    }
+
+    let provider = Arc::new(SilentGatewayProvider {
+        config: ProviderConfig::openai("mock-key"),
+    });
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+    let manager = SubagentManager::new(provider, executor);
+    manager
+        .max_concurrent
+        .store(2, std::sync::atomic::Ordering::Relaxed);
+
+    let mk = |desc: &str| {
+        (
+            SubagentConfig {
+                name: desc.to_string(),
+                ..Default::default()
+            },
+            format!("只读任务 {}：回答 ok", desc),
+        )
+    };
+    let results = manager
+        .execute_parallel(vec![mk("a"), mk("b")])
+        .await
+        .expect("并行批次不应整体报错");
+    assert_eq!(results.len(), 2, "返回长度必须恒等于任务数");
+    assert!(
+        results.iter().all(|r| !r.success),
+        "provider 持续失败，两个槽位都应为失败"
+    );
+    // 前提核对：文案里确实含关键词，旧实现正是靠它重数的
+    assert!(
+        results
+            .iter()
+            .any(|r| r.error.as_deref().unwrap_or("").contains("无响应")),
+        "本用例依赖文案含「无响应」，实际: {:?}",
+        results
+            .iter()
+            .map(|r| r.error.as_deref())
+            .collect::<Vec<_>>()
+    );
+    // 结论：没有任何真实推理超时，限流证据必须仍是 0
+    assert_eq!(
+        manager
+            .inference_timeouts
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "仅凭错误文案不得累加限流证据（旧实现在这里会 +2）"
+    );
+}
+
+/// v1.0.556 回归：子代理推理入口必须剥掉「无人认领」的 `provider/` 前缀。
+///
+/// `chat_stream_for_model` / `chat_with_model` 都把 request.model 原样放进请求体，
+/// 而 `general.default_model` 存的正是带前缀的保存值。网关实测 A/B：
+/// `magpie/auto/hy4free` → 404，`auto/hy4free` → 200。
+#[tokio::test]
+async fn test_subagent_inference_strips_unroutable_provider_prefix() {
+    use sinocode_models::router::ModelRouter;
+
+    /// 把每次收到的 request.model 记下来的 provider
+    struct RecordingProvider {
+        config: ProviderConfig,
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    #[async_trait::async_trait]
+    impl ModelProvider for RecordingProvider {
+        async fn chat(
+            &self,
+            request: ChatRequest,
+        ) -> sinocode_models::error::ModelResult<ChatResponse> {
+            self.seen.lock().unwrap().push(request.model.clone());
+            Ok(ChatResponse {
+                id: "rec-id".to_string(),
+                model: request.model.clone(),
+                choices: vec![Choice {
+                    index: 0,
+                    message: ChatMessage::assistant("任务完成"),
+                    finish_reason: "stop".to_string(),
+                }],
+                usage: Usage::default(),
+                thinking: None,
+            })
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+        fn config(&self) -> &ProviderConfig {
+            &self.config
+        }
+    }
+
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let provider = Arc::new(RecordingProvider {
+        config: ProviderConfig {
+            default_model: "auto/hy4free".to_string(),
+            available_models: vec!["auto/hy4free".to_string()],
+            ..ProviderConfig::openai("mock-key")
+        },
+        seen: seen.clone(),
+    });
+    let dyn_provider: Arc<dyn ModelProvider> = provider.clone();
+    let mut router = ModelRouter::new();
+    router.add_provider("magpie", dyn_provider.clone(), None);
+    router.set_default_provider("magpie");
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+    let manager = SubagentManager::with_router(dyn_provider, executor, router);
+
+    // 前提核对：前缀形态确实无人认领
+    let rt = manager.router.as_ref().expect("本用例必须带路由器");
+    assert!(!rt.is_model_available("magpie/auto/hy4free"));
+    assert!(rt.is_model_available("auto/hy4free"));
+
+    let req = ChatRequest::new(
+        "magpie/auto/hy4free",
+        vec![ChatMessage::user("只读任务：回答 ok")],
+    );
+    let (resp, _thinking) = manager
+        .run_subagent_inference(req, "sub-x", 0)
+        .await
+        .expect("剥前缀后应能正常推理");
+
+    let models = seen.lock().unwrap().clone();
+    assert_eq!(models.len(), 1, "应恰好发出一次请求，实际 {:?}", models);
+    assert_eq!(
+        models[0], "auto/hy4free",
+        "无提供商认领的 provider/ 前缀必须剥掉后再发"
+    );
+    assert_eq!(resp.model, "auto/hy4free");
 }
 
 /// v1.0.480 事故回归：模型把工具调用写成正文时，子代理不许把这段协议文本当

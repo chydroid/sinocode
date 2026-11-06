@@ -30,6 +30,14 @@ pub const USAGE_SCHEMA_VERSION: i32 = 1;
 /// 跨进程文件锁的有效期（秒），超过视为 stale（进程崩溃遗留）可强制覆盖
 const LOCK_STALE_SECS: u64 = 30;
 
+/// 合成/回放 provider 的哨兵模型名。这些用量并非真实网关调用，不得计入账本。
+const SYNTHETIC_MODELS: &[&str] = &["scripted-model", "mock-model", "fake-model"];
+
+/// 模型名是否为合成 provider 的哨兵值（纯函数，供记账入口与自测共用）。
+pub fn is_synthetic_model(model: &str) -> bool {
+    SYNTHETIC_MODELS.contains(&model)
+}
+
 // =============================================================================
 // 数据模型
 // =============================================================================
@@ -316,6 +324,20 @@ fn append_record(rec: &DailyUsageRecord) -> Option<AppendReceipt> {
     // 生产构建不受 cfg(test) 影响。
     #[cfg(test)]
     if std::env::var("SINOCODE_HOME").is_err() {
+        return None;
+    }
+
+    // v1.0.556：上面的 cfg(test) 只对 sinocode-core **自己的**单测为真。
+    // sinocode-evals 的 ScriptedProvider、sinocode-cli 的脚本化 TUI provider 把
+    // core 当依赖链接，cfg(test) 为假，于是照样直写真实 HOME（Windows 上临时
+    // HOME 也重定向不掉）。这个开关在所有构建生效，harness 起手置位即可。
+    if std::env::var("SINOCODE_USAGE_DISABLE").is_ok_and(|v| v != "0") {
+        return None;
+    }
+
+    // 合成 provider 的用量没有真实成本，不该进账本：
+    // 实测 2026-11-06 单日 1655 行里 795 行（48%）是 scripted-model。
+    if is_synthetic_model(&rec.model) {
         return None;
     }
 
@@ -750,6 +772,52 @@ mod tests {
         assert_eq!(parsed.prompt, 100);
         assert_eq!(parsed.completion, 50);
         assert_eq!(parsed.total, 150);
+        teardown_isolated_home();
+    }
+
+    /// v1.0.556 回归：合成 provider 的哨兵模型不得进真实账本。
+    ///
+    /// 取证：2026-11-06 单日 1655 行里 795 行（48%）是 evals ScriptedProvider 的
+    /// `scripted-model`。v1.0.392 那道 `#[cfg(test)]` 闸只对 sinocode-core 自己的
+    /// 单测为真，把 core 当依赖链接的 harness 一律漏过。
+    #[test]
+    fn test_synthetic_model_not_recorded() {
+        assert!(is_synthetic_model("scripted-model"));
+        assert!(is_synthetic_model("mock-model"));
+        assert!(is_synthetic_model("fake-model"));
+        assert!(!is_synthetic_model("auto/hy4free"));
+        assert!(!is_synthetic_model("deepseek-chat"));
+
+        let _lock = setup_isolated_home().0;
+        let r = record_usage(
+            "__default__",
+            "scripted-model",
+            "openai",
+            100,
+            50,
+            0,
+            100,
+            0.0,
+        );
+        assert!(r.is_none(), "哨兵模型必须被跳过");
+        // 同一条路径上真实模型照常入账，证明闸门没有误伤
+        let real = record_usage("src", "deepseek-chat", "deepseek", 100, 50, 20, 80, 0.001);
+        assert!(real.is_some(), "真实模型名不应被哨兵规则拦掉");
+        teardown_isolated_home();
+    }
+
+    /// v1.0.556：SINOCODE_USAGE_DISABLE 在**所有**构建生效，供 harness 起手置位；
+    /// 显式 `=0` 视为未禁用。
+    #[test]
+    fn test_usage_disable_env_gate() {
+        let _lock = setup_isolated_home().0;
+        std::env::set_var("SINOCODE_USAGE_DISABLE", "1");
+        let blocked = record_usage("src", "deepseek-chat", "deepseek", 100, 50, 20, 80, 0.001);
+        assert!(blocked.is_none(), "置位后不得写账本");
+        std::env::set_var("SINOCODE_USAGE_DISABLE", "0");
+        let allowed = record_usage("src", "deepseek-chat", "deepseek", 100, 50, 20, 80, 0.001);
+        assert!(allowed.is_some(), "=0 应视为未禁用");
+        std::env::remove_var("SINOCODE_USAGE_DISABLE");
         teardown_isolated_home();
     }
 

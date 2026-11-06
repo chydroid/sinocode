@@ -50,6 +50,17 @@ impl SubagentManager {
         }
     }
 
+    /// Fork worker 回传的 token 拆分兼容：旧版 worker 未输出拆分字段时，
+    /// 总量不能漏，整体计入输入（拆分粒度以同版本 worker 为准）。
+    fn fork_token_split(result: &SubagentResult) -> (usize, usize) {
+        if result.input_tokens_used == 0 && result.output_tokens_used == 0 && result.tokens_used > 0
+        {
+            (result.tokens_used, 0)
+        } else {
+            (result.input_tokens_used, result.output_tokens_used)
+        }
+    }
+
     /// Fork 模式执行：派生独立子进程运行子代理。
     ///
     /// 通过 `sinocode subagent-worker <config.json> <task>` 派生子进程，
@@ -207,28 +218,26 @@ impl SubagentManager {
         })?;
 
         if !subagent_result.success {
-            return Err(CoreError::Internal(format!(
-                "子代理 [{}] 执行失败: {}",
-                id,
-                subagent_result
-                    .error
-                    .unwrap_or_else(|| "未知错误".to_string())
-            )));
+            // v1.0.556：worker 的 stdout JSON 里已经带了真实账本（迭代/token/落盘），
+            // 此前这里只取错误文案、把结果对象整个扔掉，父侧只能收口成「0 轮 / 0 token」，
+            // 与 Inline 中断路径同类。失败仍是失败，但已完成轮次的成本必须如实带回。
+            let (input_used, output_used) = Self::fork_token_split(&subagent_result);
+            return Ok(SubagentRunOutcome {
+                output: String::new(),
+                input_tokens: input_used,
+                output_tokens: output_used,
+                iterations: subagent_result.iterations,
+                files_written: subagent_result.files_written,
+                write_failures: subagent_result.write_failures,
+                abort_reason: Some(
+                    subagent_result
+                        .error
+                        .unwrap_or_else(|| "未知错误".to_string()),
+                ),
+            });
         }
 
-        // 兼容旧版 worker（未输出拆分字段）：若拆分均为 0 但总数 >0，
-        // 总量不能漏，整体计入输入（拆分粒度以同版本 worker 为准）。
-        let (input_used, output_used) = if subagent_result.input_tokens_used == 0
-            && subagent_result.output_tokens_used == 0
-            && subagent_result.tokens_used > 0
-        {
-            (subagent_result.tokens_used, 0)
-        } else {
-            (
-                subagent_result.input_tokens_used,
-                subagent_result.output_tokens_used,
-            )
-        };
+        let (input_used, output_used) = Self::fork_token_split(&subagent_result);
         // Fork 子进程已把落盘账本随结论 JSON 回传，直接沿用
         Ok(SubagentRunOutcome {
             output: subagent_result.output,
@@ -246,11 +255,29 @@ impl SubagentManager {
     /// - 无路由器：退回固定 provider 的非流式调用（兼容旧测试/外部直接构造的 manager）。
     pub(super) async fn run_subagent_inference(
         &self,
-        request: ChatRequest,
+        mut request: ChatRequest,
         id: &str,
         iteration: usize,
     ) -> CoreResult<(ChatResponse, bool)> {
         if let Some(router) = &self.router {
+            // v1.0.556：chat_stream_for_model / chat_with_model 都把 request.model 原样
+            // 放进请求体，而这里的 model 来自 select_model → default_model，是配置里可能
+            // 带 `provider/` 前缀的保存值（state.rs 直接写入 general.default_model）。
+            // 实测网关侧前缀形态是硬 404：`magpie/auto/hy4free` → 404、
+            // `auto/hy4free` → 200。只在「原值无人认领、剥前缀后有提供商认领」时替换，
+            // 保证不改动今天本来就能跑通的请求。
+            let raw_model = request.model.clone();
+            let bare_model = router.api_model_name(&raw_model);
+            if bare_model != raw_model
+                && !router.is_model_available(&raw_model)
+                && router.is_model_available(&bare_model)
+            {
+                warn!(
+                    "子代理 [{}] 模型 {} 无提供商认领，按裸名 {} 重发",
+                    id, raw_model, bare_model
+                );
+                request.model = bare_model;
+            }
             let model = request.model.clone();
             // 优先流式：与父会话相同鉴权链路，且规避非流式长输出读超时。
             match router.chat_stream_for_model(request.clone()).await {
@@ -503,10 +530,17 @@ impl SubagentManager {
             // 总执行超时检查（与 Fork 模式一致，防止长任务无限挂起）
             if run_start.elapsed().as_secs() >= total_timeout_secs {
                 warn!("子代理 [{}] 执行超时（{}s），终止", id, total_timeout_secs);
-                return Err(CoreError::Internal(format!(
-                    "子代理 [{}] 执行超时（{}s）",
-                    id, total_timeout_secs
-                )));
+                return Ok(Self::aborted_outcome(
+                    CoreError::Internal(format!(
+                        "子代理 [{}] 执行超时（{}s）",
+                        id, total_timeout_secs
+                    )),
+                    total_input_tokens,
+                    total_output_tokens,
+                    iterations,
+                    files_written,
+                    write_failures,
+                ));
             }
 
             // 检查迭代次数限制
@@ -773,11 +807,18 @@ impl SubagentManager {
                     empty_rounds += 1;
                     iterations += 1;
                     if empty_rounds > MAX_EMPTY_ROUNDS {
-                        return Err(CoreError::ModelError(format!(
-                            "子代理 [{}] 连续 {} 轮把工具调用写成正文且框架无法解析，已终止\
-                             （不会拿协议文本冒充结论）",
-                            id, MAX_EMPTY_ROUNDS
-                        )));
+                        return Ok(Self::aborted_outcome(
+                            CoreError::ModelError(format!(
+                                "子代理 [{}] 连续 {} 轮把工具调用写成正文且框架无法解析，已终止\
+                                 （不会拿协议文本冒充结论）",
+                                id, MAX_EMPTY_ROUNDS
+                            )),
+                            total_input_tokens,
+                            total_output_tokens,
+                            iterations,
+                            files_written,
+                            write_failures,
+                        ));
                     }
                     warn!(
                         "子代理 [{}] 第 {} 轮正文含未解析的工具调用标记，注入重发提醒 {}/{}",
@@ -813,12 +854,19 @@ impl SubagentManager {
                 empty_rounds += 1;
                 iterations += 1;
                 if empty_rounds > MAX_EMPTY_ROUNDS {
-                    return Err(CoreError::ModelError(format!(
-                        "子代理 [{}] 连续 {} 轮未产出任何正文或工具调用{}，已终止（避免空转冒充成功）",
-                        id,
-                        MAX_EMPTY_ROUNDS,
-                        if truncated { "（输出被长度上限截断）" } else { "" },
-                    )));
+                    return Ok(Self::aborted_outcome(
+                        CoreError::ModelError(format!(
+                            "子代理 [{}] 连续 {} 轮未产出任何正文或工具调用{}，已终止（避免空转冒充成功）",
+                            id,
+                            MAX_EMPTY_ROUNDS,
+                            if truncated { "（输出被长度上限截断）" } else { "" },
+                        )),
+                        total_input_tokens,
+                        total_output_tokens,
+                        iterations,
+                        files_written,
+                        write_failures,
+                    ));
                 }
                 // 撤回刚加入的空 assistant 消息（部分网关拒绝空 assistant content），
                 // 改为注入续写提醒
@@ -1035,13 +1083,20 @@ impl SubagentManager {
         // 并给出可操作的粒度建议，帮助父代理决定"缩小范围重试"还是"亲自窄查"。
         if final_output.trim().is_empty() {
             let reason = limit_reason.unwrap_or("资源上限");
-            return Err(CoreError::Internal(format!(
-                "子代理 [{}] 达到{reason}（迭代 {}/{}，累计 token {}/{}）且未产出任何结论正文，任务未完成。\
-                 常见原因：任务范围太宽（单个子代理被要求排查 5 个以上方向）或读取了过多大文件，\
-                 建议把任务收窄到 1 个区域、2-3 个具体检查点后重试，或由主代理亲自定向排查",
-                id, iterations, config.max_iterations, total_tokens, config.max_tokens,
-                reason = reason,
-            )));
+            return Ok(Self::aborted_outcome(
+                CoreError::Internal(format!(
+                    "子代理 [{}] 达到{reason}（迭代 {}/{}，累计 token {}/{}）且未产出任何结论正文，任务未完成。\
+                     常见原因：任务范围太宽（单个子代理被要求排查 5 个以上方向）或读取了过多大文件，\
+                     建议把任务收窄到 1 个区域、2-3 个具体检查点后重试，或由主代理亲自定向排查",
+                    id, iterations, config.max_iterations, total_tokens, config.max_tokens,
+                    reason = reason,
+                )),
+                total_input_tokens,
+                total_output_tokens,
+                iterations,
+                files_written,
+                write_failures,
+            ));
         }
 
         // 有阶段性结论但确实是触顶退出的：标注"不完整"，避免父代理当成全覆盖结论
