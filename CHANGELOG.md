@@ -24,10 +24,13 @@ tool_result）与 `.json` 事件交叉核对，避免把事件展示层的截断
   清洗归一成合法空对象 `{}` 时，闸门只判「JSON 文本是否原样完整」也放行。于是空参数
   一路走到执行器，只报「缺少 tasks / content」这类症状错误，模型据此原样重发同一组坏
   参数（实测 `run_subagents_parallel` 连发 14 次、`write_file` 空参反复重发）。修复：
-  `collect_stream` 的 schema 查询回退 `registry.get()`（覆盖活跃表与延迟池），并对
-  **声明了 `required` 的工具**把「合法但空的 `{}`」同样判定为参数丢失，整批失败化、
-  回执明确「不是你漏传参数，是数据没传完，拆小重发」。用 `required` 而非 `properties`
-  判定，避免误伤 `list_directory` / `read_file` 这类允许空参调用的工具。
+  `collect_stream` 一律取 registry 原始 schema（覆盖活跃表、延迟池与 MCP 目录），
+  按「缺失的**业务**必填字段」判定参数丢失，同时覆盖 `{}` 与 `{"intent":...}` 这类
+  非空缺参形态；整批失败化的回执改为中性归因，同时说明「可能被截断，也可能漏填」并
+  要求补齐必填字段后重发，不再硬断言「不是你漏传了参数」。
+  **不能用 `self.tools` 的 schema 判 `required`**：`tool_to_definition` 会给所有活跃
+  工具无条件注入 `intent` 进 `required`，那样会让 `read_file` / `search_files` /
+  `list_directory` 的合法 `{}` 调用恒被误判；判定必须剔除 `intent`。
 
 - **`edit_file` 的 `edits` 被二次序列化成 JSON 字符串（中）**：实测 2 次把
   `"edits": "[{\"old_str\":...}]"` 传给工具，JSON Schema 在解析函数之前就报
@@ -40,19 +43,31 @@ tool_result）与 `.json` 事件交叉核对，避免把事件展示层的截断
   回执明确写「查看进度: read_file 读日志（实时追加）」，模型照做却被 Doom Loop 第 3 次
   硬拒——这类轮询间隔常为 4~9 秒、日志短时间无新行，既够不到既有 10 秒「主动间隔」
   阈值也没有「输出变化」指纹。实测同一形态在两个会话里连拒 10 次。新增第三个「有进展」
-  信号：进程表中存在运行中的后台进程时清空连续串、不判空转；进程结束后宽限自动消失，
-  真正的死循环仍按原阈值拦截（回归用例覆盖这一收口）。
+  信号，但**只豁免确实引用该后台进程日志路径或 PID 的只读/状态查询工具**：写入类工具
+  与无关循环仍按原阈值拦截，避免「任意后台进程存活」把整场会话的死循环闸门关掉。
+  配套两处加固：`check_doom_loop` 每次顺带 `try_wait` 刷新 `finished`（否则进程退出后
+  豁免可能永久残留），`run_in_background` 结果带上 `background_id` 以复用 60s 看护。
 
 - **上下文压缩摘要列出失效取回 id（中）**：第 2 层折叠摘要把「参数 `{}`、从未真正派发」
   的失败调用 id 当作可用取回键写进摘要，模型照抄 `read_tool_result` 必然报「本会话从未
-  以该 id 保留过任何内容」。改为只列 `tool_result_store` / 批次登记里此刻真实存在的 id；
+  以该 id 保留过任何内容」。改为只列 `tool_result_store` 里以 `call_id` 真实存在的条目；
   全部失效时改走「字面量查最近批次」兜底，不再给出误导性清单。
+
+### 复核修正（发布前独立审查）
+
+- 独立只读审查发现初版修复引入 3 处回归并已逐一修正：① 用 `self.tools` 判 `required`
+  会被框架注入的 `intent` 污染，改为取 registry 原始 schema 并剔除 `intent`；
+  ② Doom Loop 的后台豁免过宽（全局信号、连写入类死循环一起放行），收窄为只读且参数
+  关联后台进程；③ 折叠摘要的 `get_batch(tc.id)` 是死分支（批次表以 batch UUID 为键），
+  移除，并把测试里的全局 `clear_results_and_history()` 改为唯一 id，消除并行 flaky。
+- 回执文案同步改为中性归因：模型确实可能漏填 `tasks`，旧文案硬断言「不是你漏传了参数」
+  并劝「拆小重发」会把它推回同一个 `{}`。
 
 ### 质量门
 
-- 新增 5 个定向回归用例（延迟工具空参整批失败化、`edits` 字符串归一、后台轮询豁免与
-  收口、折叠摘要失效 id 过滤），各自单独通过。
-- `cargo test --workspace --lib --bins`：**4,200 passed / 0 failed**；
+- 新增/扩充 5 组定向回归用例（延迟工具空参整批失败化、`edits` 字符串归一、后台轮询
+  豁免与收口、折叠摘要失效 id 过滤、活跃工具 `{}` 与写入类不豁免的反向边界）。
+- `cargo test --workspace --lib --bins`：**4,207 passed / 0 failed**；
   `cargo clippy --workspace --all-targets`：0 error（存量 warning 不阻断）；
   本次改动 8 个 .rs 文件 `rustfmt --edition 2021 --check` 全部干净（全仓仍有 3 处历史
   格式噪音，位于未改动文件，不阻断）。
