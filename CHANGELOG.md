@@ -8,10 +8,11 @@
 
 ## [1.0.556] — 2026-11-07
 
-本版是**非流式回退路径空参拦截修复**：2026-11-06 23:32 的本机安装版 1.0.555 会话
-（`session_202611062313529260001`）中，模型连续 6 次调用 `write_file`、arguments 均为
-空对象 `{}`，全部直达执行器，每次只被 `"content" is a required property` 这一症状级
-错误挡回；模型 reasoning 三次写下「我每次调用都没传 content…这次认真写」随后又发 `{}`。
+本版有两项修复：**非流式回退路径空参拦截**（下节），以及**子代理直接调用入口的
+`provider/` 前缀路由**（见「追加修复」节）。先说第一项：2026-11-06 23:32 的本机安装版
+1.0.555 会话（`session_202611062313529260001`）中，模型连续 6 次调用 `write_file`、
+arguments 均为空对象 `{}`，全部直达执行器，每次只被 `"content" is a required property`
+这一症状级错误挡回；模型 reasoning 三次写下「我每次调用都没传 content…这次认真写」随后又发 `{}`。
 
 ### 根因
 
@@ -41,16 +42,49 @@
 - **事件配对**：拦截路径同时发送 `ToolCallStarted` + `ToolCallFinished(success=false)`
   配对事件，遵守 v1.0.384 的「前端卡片不转圈」契约。
 
+### 追加修复（子代理直接调用入口的 `provider/` 前缀路由）
+
+1.0.555 续批里我在子代理推理入口加了「原值无人认领才剥前缀」的守卫，并在发布说明
+留了一句「彻底修法在路由层复用 `explicit_provider_prefix`，会波及父会话链路，另批
+处理」。本次复查，两句话都不成立：
+
+- **父会话不受影响**：父链路走 `route()` → `find_provider_for_model()`（认前缀、
+  返回剥前缀的真名），随后 `request.model` 被改写成这个真名。`chat_stream_for_model`
+  / `chat_for_model` 的生产调用方只有 `subagent/impl_loop.rs`，在路由层补齐波及不到
+  父会话——「会波及父会话链路」是我当时的误判。
+- **守卫确实漏判，缺陷真实存在**：它要求「原值无人认领」，而 `available_models`
+  为空的提供商认领一切（`provider/transport.rs` 的 `is_model_available` 默认实现），
+  带前缀的保存值因此恒被「认领」，守卫从不触发；线上 404（`magpie/auto/hy4free`
+  → 404、`auto/hy4free` → 200）走的正是这条形态。更糟的是原值无人认领时会落进
+  「遍历所有提供商的 `default_model`」兜底链，用户所选模型被静默换成别的模型。
+
+修法：前缀解释下沉到路由层。新增 `ModelRouter::resolve_direct_call_target` 复用
+`find_provider_for_model`，`chat_stream_for_model` / `chat_for_model` 在入口调用它：
+确实剥掉了**已注册提供商自己的**前缀时改写请求体，并把该提供商置于候选首位（其余
+认领裸名的提供商仍留在链里做故障转移）；否则原样发送。`chat_with_model` 保持
+v1.0.536 口径不动——它由 `route()` 喂已剥前缀的真名，在这里再做二次解释会被同名
+提供商劫持。子代理入口不再自己判路由，改用 `effective_wire_model` 把响应标签与
+用量账本里的模型名对齐成真正发出去的那个值。
+
+新增 `router::direct_call_prefix_tests` 5 例（修复前 4 红 1 绿）把三条前缀语义和两
+条链路钉住：显式前缀优先于「整串被污染提供商认领」、人工添加的 `magpie/dots3/…`
+式模型名只剥归属提供商前缀、`available_models` 为空时照样剥前缀、非流式回退同样
+剥前缀、openrouter 的 `deepseek/deepseek-chat` 原样送达。
+
 ### 质量门
 
-- `cargo test --workspace --lib --bins`：**4,208 passed / 0 failed**；
-  `cargo clippy --workspace --all-targets`：0 error。
+- `cargo test --workspace --lib --bins`：**4,213 passed / 0 failed**（4,208 +
+  追加修复新增的 5 例前缀路由用例）；`cargo clippy --workspace --all-targets`：0 error。
 - 新增回归用例钉住 registry schema 判据（write_file→content、
   run_subagents_parallel→tasks、run_command→command 必填；
   list_directory/read_file/search_files/search_tools 允许空参）。
 - 既有用例 `test_run_tool_call_invalid_json_pairs_finished` 继续通过：`read_file`
   的 arguments 非法串在 repair 后为 `{}`，但 read_file 的 required 为空，不会被
   本闸门拦截，仍走原有执行失败路径并保持事件配对。
+- 追加修复的门禁：`cargo test -p sinocode-core -p sinocode-models` 0 failed；
+  `cargo clippy -p sinocode-models -p sinocode-core --all-targets` 0 诊断；改动的
+  3 个文件分别 `rustfmt --edition 2021 --check` 通过；文件体积棘轮通过（router.rs
+  仍在阈值内）。5 例新用例在修复前实测 4 红 1 绿，修复后全绿。
 
 ---
 
