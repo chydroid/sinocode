@@ -1448,6 +1448,12 @@ async fn test_collect_stream_fails_empty_required_args_for_deferred_tools() {
         // 历史清洗归一后的合法空对象
         ("write_file", "{}"),
         ("run_subagents_parallel", "{}"),
+        // 非空但缺必填字段（会话实证 L874：只有 intent 没有 tasks）
+        (
+            "run_subagents_parallel",
+            r#"{"intent":"并行派发 4 个子代理"}"#,
+        ),
+        ("write_file", r#"{"file_path":"D:/x.md","intent":"写文件"}"#),
     ] {
         let stream: TestStream = Box::new(futures::stream::iter(vec![Ok::<_, ModelError>(
             tc_chunk(name, args),
@@ -1461,17 +1467,35 @@ async fn test_collect_stream_fails_empty_required_args_for_deferred_tools() {
         );
     }
 
-    // 边界：required 为空的工具合法地不传参数，不得被误判为丢参。
+    // 边界①：required 为空的**延迟**工具合法地不传参数，不得被误判。
+    // 边界②③（独立审查实证的回归）：`self.tools` 里的活跃工具 schema 被
+    // `tool_to_definition` 注入了 `intent` 进 required（convert.rs:28-69），
+    // 若直接用 self.tools 判 required，read_file / search_files 的合法 `{}`
+    // 会被误标为截断。修复后一律取 registry 原始 schema 并剔除 intent。
+    for name in ["list_directory", "read_file", "search_files"] {
+        let stream: TestStream = Box::new(futures::stream::iter(vec![Ok::<_, ModelError>(
+            tc_chunk(name, "{}"),
+        )]));
+        let (_content, _tool_calls, _usage, _rule, finish_reason) =
+            agent.collect_stream(stream).await.expect("流收集应成功");
+        assert_eq!(
+            finish_reason.as_deref(),
+            Some("tool_calls"),
+            "{name} 允许空参，不得被误标为截断"
+        );
+    }
+
+    // 活跃工具缺必填字段仍应拦下（run_command 的 required=["command"]）。
     let stream: TestStream = Box::new(futures::stream::iter(vec![Ok::<_, ModelError>(tc_chunk(
-        "list_directory",
-        "{}",
+        "run_command",
+        r#"{"intent":"查看状态"}"#,
     ))]));
     let (_content, _tool_calls, _usage, _rule, finish_reason) =
         agent.collect_stream(stream).await.expect("流收集应成功");
     assert_eq!(
         finish_reason.as_deref(),
-        Some("tool_calls"),
-        "允许空参的工具不得被误标为截断"
+        Some("tool_arguments_truncated"),
+        "活跃工具缺 command 必须整批失败化"
     );
 }
 

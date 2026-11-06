@@ -185,26 +185,73 @@ impl ToolExecutor {
     ///
     /// 命中任一信号时清空连续串重新计数，避免长轮询后紧跟一次快速重试就被误判。
     ///
-    /// 信号 3（v1.0.555）：**框架自己登记了运行中的后台进程**。
+    /// 信号 3（v1.0.555）：**本次调用确实是在查询框架自己登记的后台进程状态**。
     /// `run_command(run_in_background)` / 超时转后台的回执明确引导模型
-    /// 「查看进度: read_file 读日志（实时追加）」，模型照做就是同参数重复调用；
-    /// 但这类轮询往往 4~9 秒一次、且后台日志短时间内没有新行，于是既够不到
-    /// 10 秒的「主动间隔」阈值，也拿不到「输出变化」指纹，第 3 次必被硬拒——
+    /// 「查看进度: read_file 读日志（实时追加）」并给出 PID，模型照做就是同参数
+    /// 重复调用；但这类轮询往往 4~9 秒一次、日志短时间内没有新行，既够不到
+    /// 10 秒「主动间隔」阈值也拿不到「输出变化」指纹，第 3 次必被硬拒——
     /// 引导与拦截自相矛盾（会话实证 session_202611060915358590001：bg-2.log
-    /// 读 3 次被拒、发布进程 status 轮询连拒 6 次；session_202611061728143360000
-    /// 同一形态又发生一次）。后台进程真在跑时，重复查询状态就是正当推进，
-    /// 清空连续串重新计数；进程结束后宽限自动消失，真正的死循环仍按原阈值拦截。
+    /// 读 3 次被拒、发布进程 PID 34032 轮询连拒 6 次；session_202611061728143360000
+    /// 同一形态又发生一次）。
+    ///
+    /// 【豁免必须收窄】只认「只读/状态查询工具 + 参数确实引用该后台进程的日志
+    /// 路径或 PID」。19fcd263 初版用「存在任意后台进程」这一全局信号，会把整场
+    /// 会话所有工具（含写入类、无关循环）一并豁免，真死循环可逃逸——独立审查
+    /// 实证的回归。写入类工具一律不豁免。
     pub(super) async fn check_doom_loop(
         &self,
         tool_name: &str,
         args: &serde_json::Value,
     ) -> Option<usize> {
-        let background_active = self
-            .background_processes
-            .lock()
-            .await
-            .values()
-            .any(|handle| !handle.finished);
+        // 先刷新后台进程状态：`finished` 原本只在 check_background_process /
+        // list_background_processes 被惰性刷新，而 `run_in_background:true` 路径
+        // 没有 60s 看护，进程退出后可能长期停留在 false，造成永久豁免。
+        // try_wait 是非阻塞的，放在这里每次执行工具顺带做一次即可。
+        let active_backgrounds: Vec<(u64, Option<u32>)> = {
+            let mut processes = self.background_processes.lock().await;
+            for handle in processes.values_mut() {
+                if handle.finished {
+                    continue;
+                }
+                match handle.child.try_wait() {
+                    Ok(Some(status)) => {
+                        handle.finished = true;
+                        handle.finished_at = Some(std::time::Instant::now());
+                        handle.exit_code = status.code();
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        // 查询失败时保守视为已结束：宁可不再豁免，也不能永久关闭闸门
+                        handle.finished = true;
+                        handle.finished_at = Some(std::time::Instant::now());
+                        handle.exit_code = None;
+                    }
+                }
+            }
+            processes
+                .iter()
+                .filter(|(_, h)| !h.finished)
+                .map(|(id, h)| (*id, h.pid))
+                .collect()
+        };
+        let background_poll_exempt = if active_backgrounds.is_empty() {
+            false
+        } else {
+            let is_readonly = matches!(
+                tool_name,
+                "read_file" | "run_command" | "list_directory" | "search_files"
+            );
+            let args_text = args.to_string();
+            is_readonly
+                && active_backgrounds.iter().any(|(id, pid)| {
+                    args_text.contains(&format!("bg-{id}.log"))
+                        || pid.is_some_and(|p| {
+                            args_text.contains(&format!("PID eq {p}"))
+                                || args_text.contains(&format!("ps -p {p}"))
+                                || args_text.contains(&format!("/PID {p}"))
+                        })
+                })
+        };
         let hash = normalized_target_hash(tool_name, args, &self.context.working_dir);
         let mut calls = self.recent_calls.lock().await;
         // 统计最近【连续】相同 (tool_name, args_hash) 的次数（从队尾向前数）
@@ -234,7 +281,7 @@ impl ToolExecutor {
         let deliberate_poll = last_at
             .map(|t| t.elapsed() >= DOOM_LOOP_POLL_INTERVAL)
             .unwrap_or(false);
-        let progressed = output_progressed || deliberate_poll || background_active;
+        let progressed = output_progressed || deliberate_poll || background_poll_exempt;
 
         // 有进展时把连续串清掉重新计数：长轮询后模型若突然快速重复同一调用，
         // 仍需累积到阈值才判定，而不是沿用此前轮询的计数立即拦截。
@@ -1405,8 +1452,13 @@ impl ToolExecutor {
                         let duration = start.elapsed().as_millis() as u64;
                         self.registry.record_usage(tool_name);
                         let msg = format_background_launch(&launch, command, &cwd);
-                        return Ok(ToolExecutionResult::success("run_command", msg)
-                            .with_duration(duration));
+                        let mut result = ToolExecutionResult::success("run_command", msg)
+                            .with_duration(duration);
+                        // 与「空闲超时自动转后台」路径同口径：带 id 才能由
+                        // maybe_spawn_background_watch 起 60s 看护，及时刷新
+                        // handle.finished，避免 Doom Loop 的后台轮询豁免永久残留。
+                        result.background_id = Some(launch.id);
+                        return Ok(result);
                     }
                     Err(e) => {
                         return Ok(ToolExecutionResult::failure(

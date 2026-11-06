@@ -2372,12 +2372,13 @@ impl ContextManager {
         // read_tool_result 却报「本会话从未以该 id 保留过任何内容」——该 id
         // 是参数被截断、从未真正派发成功的失败调用，store 里根本没有条目。
         // 摘要把「调用过」与「取回过」混为一谈，等于主动派模型去踩一个必败调用。
-        // 用 store 的真实状态过滤：没有条目、也没有登记批次的 id 一律不列；
+        // 只保留 `store_result` 里真实存在的 id：批完成时以 `call_id`（即 tc.id）
+        // 为键写入（`impl_async.rs:148`），所以 tc.id 就是合法取回键。
+        // 注意不要拿 `get_batch(id)` 来判：`register_batch` 以**批次 UUID** 为键，
+        // tc.id 永远查不到（独立审查实证的死分支）。
         // 全部失效时走下方的「字面量查最近批次」兜底，不再给误导性清单。
-        folded_subagent_ids.retain(|id| {
-            sinocode_tools::tool_result_store::get_result(id).is_some()
-                || sinocode_tools::tool_result_store::get_batch(id).is_some()
-        });
+        folded_subagent_ids
+            .retain(|id| sinocode_tools::tool_result_store::get_result(id).is_some());
 
         for msg in middle_msgs {
             match msg.role.as_str() {

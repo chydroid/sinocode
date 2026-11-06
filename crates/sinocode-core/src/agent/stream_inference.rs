@@ -863,29 +863,31 @@ impl AgentLoop {
             // 零参数工具偶然出现的 `"null"` / 纯文本等不会被误报。
             let looks_like_object = raw.starts_with('{') || raw.starts_with('[');
             let accepts_parameters = self.tool_accepts_parameters(&tc.function.name);
-            // 语法合法但语义为空的 `{}`：对**声明了必填参数**的工具，这是参数
-            // 在流式传输中整段丢失后被历史清洗归一的结果，不是模型真的想传空。
-            // 若放行，执行器只会报「缺少 tasks/content」这类症状错误，模型据此
-            // 原样重发同一组坏参数（会话实证 session_202611060915358590001 里
-            // run_subagents_parallel 连发 14 次、session_202611060100134580000 里
-            // write_file 空参），而真正的原因「参数没传完」始终没被告知。
-            // 用 schema 的 required 而非 properties 判定，避免误伤 list_directory
-            // / read_file 这类 required 为空、允许空对象调用的工具。
-            let empty_object_missing_required = args_check.is_ok()
-                && self.tool_has_required_params(&tc.function.name)
-                && serde_json::from_str::<serde_json::Value>(raw)
+            // 语法合法的对象若缺**业务必填参数**（排除框架注入的 intent），
+            // 说明参数在流式传输中整段丢失、或模型确实漏填。两种情形都不该
+            // 原样执行：执行器只会报「缺少 tasks/content」这类症状错误，模型
+            // 据此反复重发同一组坏参数（会话实证 session_202611060915358590001
+            // 里 run_subagents_parallel 连发 14 次、session_202611060100134580000
+            // 里 write_file 空参）。覆盖 `{}` 与 `{"intent":...}` 等非空缺参形态。
+            // 用 registry 原始 schema 的 required（剔除 intent）判定，避免误伤
+            // list_directory / read_file / search_files 这类允许空参调用的工具。
+            let missing_required = if args_check.is_ok() {
+                serde_json::from_str::<serde_json::Value>(raw)
                     .ok()
-                    .and_then(|v| v.as_object().map(|o| o.is_empty()))
-                    .unwrap_or(false);
+                    .map(|v| self.missing_business_required_params(&tc.function.name, &v))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let data_lost = match &args_check {
                 Err(_) => accepts_parameters || looks_like_object,
-                Ok(()) => empty_object_missing_required,
+                Ok(()) => !missing_required.is_empty(),
             };
             if data_lost {
                 arguments_truncated = true;
                 let reason = match &args_check {
                     Err(e) => e.clone(),
-                    Ok(()) => "参数对象为空，但工具声明了必填参数".to_string(),
+                    Ok(()) => format!("参数对象缺少必填字段: {}", missing_required.join(", ")),
                 };
                 let preview: String = raw.chars().take(120).collect();
                 arg_diags.push(format!(
@@ -981,21 +983,42 @@ impl AgentLoop {
             .unwrap_or(false)
     }
 
-    /// 工具的 JSON Schema 是否声明了**必填**参数（`required` 非空）。
+    /// 工具 schema 中**业务必填参数**（排除框架注入的 `intent`）是否缺失。
     ///
-    /// 只用于「参数文本是合法但空的 `{}`」这一场景：合法的空对象本身不能证明
-    /// 数据丢了，但若该工具明确要求参数，空对象必然是流式丢参/历史清洗的产物。
-    pub(super) fn tool_has_required_params(&self, name: &str) -> bool {
+    /// 【必须排除 intent】`tool_to_definition`（`convert.rs:103`）会给所有活跃工具
+    /// 的 schema 无条件注入 `intent` 进 `required`（`convert.rs:28-69`，供前端紧凑
+    /// 展示调用意图）。若直接判「required 非空」，则 `read_file` / `search_files` /
+    /// `list_directory` 这些**本可合法以 `{}` 调用**的活跃工具都会恒被判为丢参，
+    /// 连同批其它合法调用一起失败化——这是 19fcd263 引入的真实回归。
+    /// 因此这里只从 registry 的**原始** schema 取 required，并剔除 `intent`。
+    /// 返回缺失的参数名列表（含 `{}` 与 `{"intent":...}` 两种形态）。
+    pub(super) fn missing_business_required_params(
+        &self,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> Vec<String> {
+        let Some(obj) = args.as_object() else {
+            return Vec::new();
+        };
         let schema = Self::tool_schema(name, &self.tools, &self.executor);
-        schema
+        let Some(required) = schema
             .as_ref()
             .and_then(|s| s.get("required"))
-            .and_then(|required| required.as_array())
-            .map(|required| !required.is_empty())
-            .unwrap_or(false)
+            .and_then(|r| r.as_array())
+        else {
+            return Vec::new();
+        };
+        required
+            .iter()
+            .filter_map(|v| v.as_str())
+            // intent 是框架注入的展示字段，不是业务参数；模型漏填它不该被当成丢参。
+            .filter(|key| *key != "intent")
+            .filter(|key| !obj.contains_key(*key))
+            .map(str::to_string)
+            .collect()
     }
 
-    /// 取工具 schema：先查本轮模型可见清单（`self.tools`），再回退 registry。
+    /// 取工具 schema：**一律以 registry 的原始 schema 为准**。
     ///
     /// v1.0.440 起延迟工具（write_file / run_subagents_parallel / 会话历史工具等）
     /// 平时停在 registry 延迟池，不进 `self.tools`；模型按名字盲调时由 agent 层
@@ -1003,19 +1026,23 @@ impl AgentLoop {
     /// false，`collect_stream` 的参数完整性闸门因此对它们完全失效——
     /// 会话实证 session_202611060915358590001 里 `run_subagents_parallel` 的
     /// 参数整段丢失成 `{}` 后连续 14 次被执行器报「缺少 tasks」。
-    /// `registry.get()` 覆盖活跃表与延迟池，是这里的可靠单一事实来源。
+    /// `registry.get()` 覆盖活跃表、延迟池与 MCP 按需目录。
+    ///
+    /// **不能优先取 `self.tools`**：那里的 schema 已被 `tool_to_definition` 注入
+    /// `intent`，会污染 `required`（见 `missing_business_required_params`）。
+    /// registry 找不到时（例如仅在 self.tools 里的历史定义）才回退。
     /// 返回 owned Value：`registry.get()` 返回的是 Tool 克隆，无法借用其字段。
     fn tool_schema(
         name: &str,
         tools: &[ToolDefinition],
         executor: &std::sync::Arc<sinocode_tools::executor::ToolExecutor>,
     ) -> Option<serde_json::Value> {
-        if let Some(def) = tools.iter().find(|t| t.function.name == name) {
-            return Some(def.function.parameters.clone());
+        if let Some(tool) = executor.registry().get(name) {
+            return Some(tool.parameters.clone());
         }
-        executor
-            .registry()
-            .get(name)
-            .map(|tool| tool.parameters.clone())
+        tools
+            .iter()
+            .find(|t| t.function.name == name)
+            .map(|def| def.function.parameters.clone())
     }
 }

@@ -701,10 +701,10 @@ async fn test_check_command_not_found() {
 
 /// 回归 session_202611060915358590001 / session_202611061728143360000：
 /// 框架回执引导「read_file 读日志（实时追加）」查看后台任务进度，模型照做却被
-/// Doom Loop 第 3 次硬拒。存在运行中的后台进程时，同参数状态轮询是正当推进，
-/// 必须持续放行；后台进程结束后，真正的死循环仍按原阈值拦截。
+/// Doom Loop 第 3 次硬拒。**只豁免确实引用后台进程日志/PID 的只读状态查询**；
+/// 无关循环、写入类工具在后台进程存活时仍必须被拦（独立审查实证的回归边界）。
 #[tokio::test]
-async fn test_doom_loop_allows_status_polling_while_background_process_runs() {
+async fn test_doom_loop_allows_only_background_related_readonly_polling() {
     let temp = TempDir::new().unwrap();
     let registry = Arc::new(ToolRegistry::default());
     let mut executor = ToolExecutor::new(registry, test_context(temp.path()));
@@ -722,6 +722,10 @@ async fn test_doom_loop_allows_status_polling_while_background_process_runs() {
         .await
         .unwrap();
     assert!(launched.success, "后台命令启动失败: {:?}", launched.error);
+    assert!(
+        launched.background_id.is_some(),
+        "run_in_background 结果必须带 background_id，否则没有看护会刷新 finished"
+    );
 
     let poll = serde_json::json!({
         "file_path": ".sinocode/background/bg-1.log",
@@ -735,6 +739,42 @@ async fn test_doom_loop_allows_status_polling_while_background_process_runs() {
             i + 1
         );
     }
+
+    // 反向边界①：写入类工具不因后台进程存活而豁免，仍按阈值拦截。
+    let write = serde_json::json!({"file_path": "a.txt", "content": "x"});
+    assert!(executor
+        .check_doom_loop("write_file", &write)
+        .await
+        .is_none());
+    assert!(executor
+        .check_doom_loop("write_file", &write)
+        .await
+        .is_none());
+    assert!(
+        executor
+            .check_doom_loop("write_file", &write)
+            .await
+            .is_some(),
+        "写入类死循环不得被后台进程豁免"
+    );
+
+    // 反向边界②：与后台进程无关的只读循环也不豁免。
+    let unrelated = serde_json::json!({"file_path": "unrelated.rs"});
+    assert!(executor
+        .check_doom_loop("read_file", &unrelated)
+        .await
+        .is_none());
+    assert!(executor
+        .check_doom_loop("read_file", &unrelated)
+        .await
+        .is_none());
+    assert!(
+        executor
+            .check_doom_loop("read_file", &unrelated)
+            .await
+            .is_some(),
+        "与后台进程无关的循环不得被豁免"
+    );
 
     // 标记后台进程已结束（模拟真实完成），宽限随即消失。
     // Agent 每轮推理结束会清空 doom loop 历史，这里对齐真实语义开一个新阶段：

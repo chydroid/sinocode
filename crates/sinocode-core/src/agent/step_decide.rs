@@ -440,18 +440,25 @@ impl AgentLoop {
                 .collect();
             for (id, name) in &snapshot {
                 let short_reason = if arguments_truncated {
-                    format!("工具 {name} 的参数在流式传输中被截断/损坏，未执行")
+                    format!("工具 {name} 的参数为空、不完整或缺必填字段，未执行")
                 } else {
                     format!("响应在输出长度上限处被截断，参数可能不完整，工具 {name} 未执行")
                 };
                 self.emit_tool_finished_failed(id, name, short_reason, true)
                     .await;
                 let feedback = if arguments_truncated {
+                    // 【归因必须中性】会话实证 session_202611060915358590001：13 次
+                    // `run_subagents_parallel {}` 里模型自己的 reasoning 明确写着
+                    // 「漏了 tasks 参数」；旧文案硬断言「不是你漏传了参数，是数据没传完」
+                    // 反而劝它「拆小重发」，把模型推回同一个 `{}` 并形成新死循环。
+                    // 这里同时覆盖两种成因，并明确要求补齐必填字段后重发。
                     format!(
-                        "【系统提示】工具调用 \"{name}\" 未执行：上一轮该调用的 **arguments 文本在流式传输中途被截断**（不是你漏传了参数，是数据没传完）。\
-本批共 {total} 个调用的参数都可能不完整，因此整批未执行，请勿假设任何调用已经生效，也不要原样重发同一组参数。\
-请重新发起：① 单次只调用 1 个工具，且把参数拆到最小；② 写大段内容时，先用一次调用写文件头部，再用 edit_file 分多次追加，\
-避免把整篇文档塞进一次 write_file 的 content；③ 若仍需一次写完，先缩短 content、确保参数 JSON 完整闭合后再提交。"
+                        "【系统提示】工具调用 \"{name}\" 未执行：上一轮该调用的 arguments 为空、不完整，或缺少必填参数。\
+这可能是流式传输中途被截断，也可能是本次调用确实漏填了参数——两种情况的修法相同：\
+请对照该工具的 JSON Schema **补齐全部必填字段**后重新发起，不要原样重发上一组参数。\
+本批共 {total} 个调用因此整批未执行，请勿假设任何调用已经生效。\
+重新发起时：① 单次只调用 1 个工具；② 写大段内容先用一次调用写文件头部，再用 edit_file 分多次追加，\
+避免把整篇文档塞进一次 write_file 的 content；③ 确保参数 JSON 完整闭合、必填字段齐全后再提交。"
                     )
                 } else {
                     format!(
