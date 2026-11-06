@@ -26,6 +26,30 @@ impl SubagentManager {
         }
     }
 
+    /// 推理中断时的收尾：已完成轮次的真实账本必须随失败原因一起带回。
+    ///
+    /// 走 `Err` 时 `iterations` / token / 落盘账本全部随 `CoreError` 蒸发，
+    /// `execute` 只能填 0，父代理看到「0 轮 / 0 token」会认定子代理什么都没
+    /// 干而整批重做——已完成的 5 轮工作和已烧掉的 token 凭空消失。
+    fn aborted_outcome(
+        err: CoreError,
+        input_tokens: usize,
+        output_tokens: usize,
+        iterations: usize,
+        files_written: Vec<String>,
+        write_failures: usize,
+    ) -> SubagentRunOutcome {
+        SubagentRunOutcome {
+            output: String::new(),
+            input_tokens,
+            output_tokens,
+            iterations,
+            files_written,
+            write_failures,
+            abort_reason: Some(err.to_string()),
+        }
+    }
+
     /// Fork 模式执行：派生独立子进程运行子代理。
     ///
     /// 通过 `sinocode subagent-worker <config.json> <task>` 派生子进程，
@@ -213,6 +237,7 @@ impl SubagentManager {
             iterations: subagent_result.iterations,
             files_written: subagent_result.files_written,
             write_failures: subagent_result.write_failures,
+            abort_reason: None,
         })
     }
 
@@ -589,13 +614,20 @@ impl SubagentManager {
                     // v1.0.434：计入限流证据，供后续批次自动收缩并发
                     // （整批 worker 同时打网关时，一次超时往往不是偶发抖动）。
                     self.note_inference_timeout();
-                    return Err(CoreError::Internal(format!(
-                        "子代理 [{}] 第 {} 次推理超时（{}s 无响应），已中断。\
-                         疑似 provider 限流或并发过高：请每批只派 {} 个以内子代理（分批执行），\
-                         或改用付费模型",
-                        id, iterations + 1, INFERENCE_TIMEOUT_SECS,
-                        (self.max_concurrent() / 2).max(1)
-                    )));
+                    return Ok(Self::aborted_outcome(
+                        CoreError::Internal(format!(
+                            "子代理 [{}] 第 {} 次推理超时（{}s 无响应），已中断。\
+                             疑似 provider 限流或并发过高：请每批只派 {} 个以内子代理（分批执行），\
+                             或改用付费模型",
+                            id, iterations + 1, INFERENCE_TIMEOUT_SECS,
+                            (self.max_concurrent() / 2).max(1)
+                        )),
+                        total_input_tokens,
+                        total_output_tokens,
+                        iterations,
+                        files_written,
+                        write_failures,
+                    ));
                 }
                 r = self.run_subagent_inference(request.clone(), id, iterations) => {
                     match r {
@@ -623,14 +655,36 @@ impl SubagentManager {
                                     }
                                     _ = tokio::time::sleep(inference_timeout) => {
                                         self.note_inference_timeout();
-                                        return Err(CoreError::Internal(format!(
-                                            "子代理 [{}] 第 {} 次推理重试超时（{}s 无响应），已中断。\
-                                             疑似 provider 限流：请缩小每批并发并重试",
-                                            id, iterations + 1, INFERENCE_TIMEOUT_SECS
-                                        )));
+                                        return Ok(Self::aborted_outcome(
+                                            CoreError::Internal(format!(
+                                                "子代理 [{}] 第 {} 次推理重试超时（{}s 无响应），已中断。\
+                                                 疑似 provider 限流：请缩小每批并发并重试",
+                                                id, iterations + 1, INFERENCE_TIMEOUT_SECS
+                                            )),
+                                            total_input_tokens,
+                                            total_output_tokens,
+                                            iterations,
+                                            files_written,
+                                            write_failures,
+                                        ));
                                     }
                                     retry = self.run_subagent_inference(request.clone(), id, iterations) => {
-                                        retry.map_err(|re| CoreError::ModelError(format!("推理失败（重试后仍错）: {} / {}", err_str, re)))?
+                                        match retry {
+                                            Ok(v) => v,
+                                            Err(re) => {
+                                                return Ok(Self::aborted_outcome(
+                                                    CoreError::ModelError(format!(
+                                                        "推理失败（重试后仍错）: {} / {}",
+                                                        err_str, re
+                                                    )),
+                                                    total_input_tokens,
+                                                    total_output_tokens,
+                                                    iterations,
+                                                    files_written,
+                                                    write_failures,
+                                                ))
+                                            }
+                                        }
                                     }
                                 }
                             } else {
@@ -748,6 +802,7 @@ impl SubagentManager {
                         iterations: iterations + 1,
                         files_written,
                         write_failures,
+                        abort_reason: None,
                     });
                 }
 
@@ -1017,6 +1072,7 @@ impl SubagentManager {
                     iterations,
                     files_written,
                     write_failures,
+                    abort_reason: None,
                 });
             }
         }
@@ -1027,6 +1083,7 @@ impl SubagentManager {
             iterations,
             files_written,
             write_failures,
+            abort_reason: None,
         })
     }
 }

@@ -6,6 +6,35 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.554] — 2026-11-06
+
+本版是**子代理中断路径账本修复批次**：推理超时/重试失败等中断场景此前走 `Err` 返回，
+已完成轮次的迭代数、token、落盘文件随 `CoreError` 一起蒸发，`execute` 只能填 0，
+父代理于是看到「✅ 0 成功 … 迭代 0 轮 / Token 0」而判定子代理什么都没做、整批重做，
+白烧一遍已经花掉的成本（2026-11-06 15:00 会话实证：明明跑了 5 轮却被当成空转）。
+
+### 修复
+
+- **子代理中断路径带回真实账本（中）**：`SubagentRunOutcome` 新增 `abort_reason: Option<String>`
+  字段，中断路径不再走 `Err`，而是返回 `Ok(SubagentRunOutcome { abort_reason: Some(...) })`，
+  把已完成轮次的 `iterations` / `input_tokens` / `output_tokens` / `files_written` /
+  `write_failures` 一并带回。`execute` 在 `abort_reason` 分支组装 `success: false` 的
+  `SubagentResult`，父代理看到的是「❌ 失败 … 迭代 5 轮 / Token 12,345 / 落盘 2 个文件」，
+  可据真实账本决定重试范围或亲自接手，而不是无差别整批重做。
+  - 新增 `aborted_outcome` helper（`impl_loop.rs:34`），Fork 与 Inline 两条路径共用，
+    口径不许分叉。
+  - Fork 模式的取消/超时、Inline 模式的单次推理超时与重试后仍错，三处中断点全部改走
+    `aborted_outcome`；Inline 正常收尾/触顶/空响应三条成功路径显式置 `abort_reason: None`，
+    避免误判。
+  - 三处均为最小变更，未改动相邻代码、未新增功能或抽象。
+
+### 质量门
+
+- `cargo build -p sinocode-core`：**0 error**
+- `cargo test --workspace --lib --bins`：见下方实测（后台全量重跑中）
+
+---
+
 ## [1.0.553] — 2026-11-06
 
 本版是**第二轮全面审计后的确认性 bug 修复批次**：上一轮（1.0.552）声称已修的两处高危 bug

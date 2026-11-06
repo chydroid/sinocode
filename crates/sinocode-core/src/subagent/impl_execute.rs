@@ -167,8 +167,35 @@ impl SubagentManager {
                     iterations,
                     files_written,
                     write_failures,
+                    abort_reason,
                 } = outcome;
                 let tokens_used = input_tokens_used.saturating_add(output_tokens_used);
+                // v1.0.554：中断（推理超时/重试失败）路径带回了真实账本。
+                // 失败仍然是失败，但已完成轮次的迭代数、token 与落盘文件必须
+                // 如实上报——否则父代理看到「0 轮 / 0 token」会判定子代理
+                // 什么都没做而整批重做，白烧一遍已经花掉的成本。
+                if let Some(reason) = abort_reason {
+                    error!("子代理 [{}] 执行失败: {}", id, reason);
+                    let failed = SubagentResult {
+                        id,
+                        name: config.name,
+                        agent_type: config.agent_type,
+                        output: String::new(),
+                        tokens_used,
+                        input_tokens_used,
+                        output_tokens_used,
+                        iterations,
+                        success: false,
+                        error: Some(reason),
+                        duration_ms,
+                        files_written,
+                        write_failures,
+                    };
+                    if let Some(cb) = self.progress_callback_ref() {
+                        Self::emit_progress(Some(&cb), 0, &failed, 1, 1);
+                    }
+                    return Ok(failed);
+                }
                 // v1.0.327 兜底：任何路径返回的空白输出都不得标记成功，
                 // 防止父代理收到"✅ 成功"却无任何发现（真实事故：3 个子代理空输出成功）
                 if output.trim().is_empty() {

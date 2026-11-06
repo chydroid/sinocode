@@ -754,6 +754,15 @@ struct SubagentRunOutcome {
     iterations: usize,
     files_written: Vec<String>,
     write_failures: usize,
+    /// 中断路径（如单次推理超时）的失败原因。
+    ///
+    /// `Some` 表示这次运行**没有正常收尾**：`output` 为空，但前面的迭代
+    /// 确实已经花了 token、也确实落盘过文件。走 Err 返回的话这些账本会随
+    /// `CoreError` 一起蒸发，`execute` 只能填 0，父代理于是看到
+    /// 「✅ 0 成功 … 迭代 0 轮 / Token 0」——明明跑了 5 轮却被判定为
+    /// 「什么都没干」，只能整批重做（2026-11-06 15:00 会话实证）。
+    /// 因此中断也要把真实账本带回来，失败原因改用这个字段传递。
+    abort_reason: Option<String>,
 }
 
 /// 并行批次内的进度事件（v1.0.425 P2）。
