@@ -1452,10 +1452,8 @@ async fn test_collect_stream_fails_empty_required_args_for_deferred_tools() {
         let stream: TestStream = Box::new(futures::stream::iter(vec![Ok::<_, ModelError>(
             tc_chunk(name, args),
         )]));
-        let (_content, _tool_calls, _usage, _rule, finish_reason) = agent
-            .collect_stream(stream)
-            .await
-            .expect("流收集应成功");
+        let (_content, _tool_calls, _usage, _rule, finish_reason) =
+            agent.collect_stream(stream).await.expect("流收集应成功");
         assert_eq!(
             finish_reason.as_deref(),
             Some("tool_arguments_truncated"),
@@ -1464,9 +1462,10 @@ async fn test_collect_stream_fails_empty_required_args_for_deferred_tools() {
     }
 
     // 边界：required 为空的工具合法地不传参数，不得被误判为丢参。
-    let stream: TestStream = Box::new(futures::stream::iter(vec![Ok::<_, ModelError>(
-        tc_chunk("list_directory", "{}"),
-    )]));
+    let stream: TestStream = Box::new(futures::stream::iter(vec![Ok::<_, ModelError>(tc_chunk(
+        "list_directory",
+        "{}",
+    ))]));
     let (_content, _tool_calls, _usage, _rule, finish_reason) =
         agent.collect_stream(stream).await.expect("流收集应成功");
     assert_eq!(

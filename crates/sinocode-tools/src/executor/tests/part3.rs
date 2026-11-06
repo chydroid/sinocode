@@ -2465,8 +2465,8 @@ fn normalize_edit_file_unwraps_stringified_edits_array() {
         "file_path": "D:/x.rs",
         "edits": edits
     });
-    let normalized = super::normalize_edit_file_args(&args)
-        .expect("字符串形态的 edits 应被拆包成数组");
+    let normalized =
+        super::normalize_edit_file_args(&args).expect("字符串形态的 edits 应被拆包成数组");
     let arr = normalized
         .get("edits")
         .and_then(|v| v.as_array())
