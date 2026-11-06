@@ -52,11 +52,15 @@ arguments 均为空对象 `{}`，全部直达执行器，每次只被 `"content"
   返回剥前缀的真名），随后 `request.model` 被改写成这个真名。`chat_stream_for_model`
   / `chat_for_model` 的生产调用方只有 `subagent/impl_loop.rs`，在路由层补齐波及不到
   父会话——「会波及父会话链路」是我当时的误判。
-- **守卫确实漏判，缺陷真实存在**：它要求「原值无人认领」，而 `available_models`
-  为空的提供商认领一切（`provider/transport.rs` 的 `is_model_available` 默认实现），
-  带前缀的保存值因此恒被「认领」，守卫从不触发；线上 404（`magpie/auto/hy4free`
-  → 404、`auto/hy4free` → 200）走的正是这条形态。更糟的是原值无人认领时会落进
-  「遍历所有提供商的 `default_model`」兜底链，用户所选模型被静默换成别的模型。
+- **守卫确实漏判，缺陷真实存在**：它要求「原值无人认领」，但有两种形态原值是被
+  「认领」的，守卫因此不触发、带前缀的名字原样发出：① 提供商 `available_models`
+  为空时认领一切（`provider/transport.rs` 的 `is_model_available` 默认实现）；
+  ② 整串被另一个提供商登记进自己的目录（v1.0.536 为父会话修掉的「配置污染」同款，
+  当时只改了 `find_provider_for_model`，没改这两条直接调用入口）。此外原值无人
+  认领时，`chat_stream_for_model` 会落进「遍历所有提供商的 `default_model`」兜底链，
+  用户所选模型被静默换成别的模型。网关侧 A/B 实测前缀形态是硬 404
+  （`magpie/auto/hy4free` → 404、`auto/hy4free` → 200）。以上四种形态各由一条
+  新用例复现（修复前红），见下。
 
 修法：前缀解释下沉到路由层。新增 `ModelRouter::resolve_direct_call_target` 复用
 `find_provider_for_model`，`chat_stream_for_model` / `chat_for_model` 在入口调用它：
