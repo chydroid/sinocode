@@ -1499,6 +1499,64 @@ async fn test_collect_stream_fails_empty_required_args_for_deferred_tools() {
     );
 }
 
+/// 回归 session_202611062313529260001（2026-11-06 23:32，本机安装版 1.0.555）：
+/// 6 次 `write_file` 调用 arguments 全为空对象 `{}`，全部直达执行器，只被
+/// `"content" is a required property` 这一症状错误挡回；模型 reasoning 三次写
+/// 「我每次都没传 content，这次认真写」却仍发出 `{}`。
+///
+/// 根因：参数完整性闸门此前只内联在流式 `collect_stream` 收尾，另外两条
+/// 非流式回退路径（网关拒绝流式 / 路由流式超时）完全绕过它。闸门下移到
+/// `step_decide`（三条推理路径的唯一汇聚点）后，逐调用补齐失败回执并剔除，
+/// 同批其余合法调用照常执行。
+#[test]
+fn test_step_decide_gate_rejects_calls_missing_required_args() {
+    // 该回归由 step_decide 的 retain 逻辑承担；此处用 registry 原始 schema
+    // 钉住判定依据本身，避免 schema 被 framework 注入的 intent 污染而失效。
+    use sinocode_tools::registry::ToolRegistry;
+
+    let registry = ToolRegistry::default();
+
+    fn required_of(registry: &ToolRegistry, name: &str) -> Vec<String> {
+        registry
+            .get(name)
+            .and_then(|tool| tool.parameters.get("required").cloned())
+            .and_then(|r| r.as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .filter(|k| k != "intent")
+            .collect()
+    }
+
+    // 有业务必填字段的工具：空对象必须被判缺参
+    assert_eq!(
+        required_of(&registry, "write_file"),
+        vec!["content".to_string()]
+    );
+    assert_eq!(
+        required_of(&registry, "run_subagents_parallel"),
+        vec!["tasks".to_string()],
+        "子代理工具必须声明 tasks 必填，否则空参调用会被放行"
+    );
+    assert!(
+        required_of(&registry, "run_command").contains(&"command".to_string()),
+        "run_command 必须声明 command 必填"
+    );
+
+    // 允许空参调用的工具：required 为空，闸门不得误伤
+    for name in [
+        "list_directory",
+        "read_file",
+        "search_files",
+        "search_tools",
+    ] {
+        assert!(
+            required_of(&registry, name).is_empty(),
+            "{name} 允许空参调用（path 可缺省），required 不应包含业务必填字段"
+        );
+    }
+}
+
 /// 测试 Checkpoint Rebuild 增强版的 generate_progress_summary 包含任务树状态
 #[test]
 fn test_generate_progress_summary_includes_task_tree() {

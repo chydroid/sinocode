@@ -491,6 +491,96 @@ impl AgentLoop {
         // 当 tool_calls 为空时尝试从 content 中解析出工具调用。
         Self::recover_text_wrapped_tool_call(&mut content, &mut tool_calls);
 
+        // ── 参数为空/缺必填字段的调用前置拦截（v1.0.557）──
+        //
+        // 【为什么必须放在这里】此前的参数完整性闸门只内联在
+        // `stream_inference::collect_stream` 收尾，也就是**只有流式路径**才拦。
+        // 但 `step_infer` 有三个收口：流式、`try_stream_inference` 的非流式回退、
+        // 以及 `try_route_non_stream_inference` 的路由非流式回退——后两条完全
+        // 绕过闸门。`step_decide` 是三者唯一的汇聚点，放在这里才能保证
+        // 无论网关怎么答都拦得住。
+        //
+        // 【会话实证】session_202611062313529260001（2026-11-06 23:32，本机
+        // 安装版 1.0.555）走网关非流式回退：模型连续 6 次调用 `write_file`，
+        // arguments 均为空对象 `{}`，全部直达执行器，每次只被
+        // `"content" is a required property` 这一**症状级**错误挡回；模型自己在
+        // reasoning 里三次写下「我每次调用都没传 content…这次认真写」，随后又发出
+        // `{}`——症状错误既不告诉它「参数整段是空的」，也不留任何诊断。
+        //
+        // 【为什么不整批失败】整批作废会连带丢弃同批里参数完好的合法调用。
+        // 这里逐调用判定：缺必填字段的那条补失败回执并剔除，其余照常执行。
+        // 只有全部被剔除时才回到 BuildingPrompt 让模型重发。
+        let before_reject = tool_calls.len();
+        let mut rejected: Vec<(String, String, Vec<String>)> = Vec::new();
+        let mut kept: Vec<ToolCall> = Vec::with_capacity(before_reject);
+        for tc in tool_calls.drain(..) {
+            let raw = tc.function.arguments.trim();
+            let parsed: Option<serde_json::Value> = serde_json::from_str(raw).ok();
+            let missing: Vec<String> = self
+                .executor
+                .registry()
+                .get(&tc.function.name)
+                .and_then(|tool| tool.parameters.get("required").cloned())
+                .and_then(|r| r.as_array().cloned())
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                // intent 是框架注入的展示字段，不是业务参数：活跃工具的 schema
+                // 都被 `tool_to_definition` 追加过它，漏填不能算丢参。
+                .filter(|key| key != "intent")
+                .filter(|key| {
+                    parsed
+                        .as_ref()
+                        .and_then(|p| p.as_object())
+                        .map(|obj| !obj.contains_key(key))
+                        .unwrap_or(false)
+                })
+                .collect();
+            if missing.is_empty() {
+                kept.push(tc);
+            } else {
+                rejected.push((tc.id.clone(), tc.function.name.clone(), missing));
+            }
+        }
+        tool_calls = kept;
+        for (id, name, missing) in &rejected {
+            warn!(
+                "工具 '{}'（{}）参数缺少必填字段 {:?}，已拦截并回执",
+                name, id, missing
+            );
+            // 先发 Started 再发配对的 Finished：前端按 Started 建卡片、
+            // 按 Finished 停转圈，只发后者会让卡片永久转圈（v1.0.384 契约）。
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::ToolCallStarted {
+                    call_id: id.clone(),
+                    tool_name: name.clone(),
+                    arguments: String::new(),
+                })
+                .await;
+            let short_reason = format!(
+                "工具 {name} 的参数缺少必填字段（{}），未执行",
+                missing.join(", ")
+            );
+            self.emit_tool_finished_failed(id, name, short_reason, true)
+                .await;
+            self.messages.push(ChatMessage::tool_result(
+                id,
+                format!(
+                    "【系统提示】工具调用 \"{name}\" 未执行：arguments 缺少必填字段（{}）。\
+这通常不是你有意省略，而是参数在生成/传输过程中被整段截断——网关的流式与非流式回退都可能发生。\
+请重新发起本次调用，完整写出全部必填字段的键与值；写大段内容时先写文件头部，再用 edit_file 分多次追加。\
+不要原样重发上一组参数。",
+                    missing.join(", ")
+                ),
+            ));
+        }
+        if tool_calls.is_empty() && before_reject > 0 {
+            // 全批坏调用：已逐条回执，让模型据此重发。
+            self.transition_to(AgentState::BuildingPrompt, None);
+            return Ok(());
+        }
+
         // ── 步骤分类（对标 MiMo-Code classifyAssistantStep）──
         // 根据 finish_reason 和内容判断下一步行为，避免 think-only/empty
         // 响应被误判为最终回复导致任务过早终止。

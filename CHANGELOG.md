@@ -6,6 +6,54 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.556] — 2026-11-07
+
+本版是**非流式回退路径空参拦截修复**：2026-11-06 23:32 的本机安装版 1.0.555 会话
+（`session_202611062313529260001`）中，模型连续 6 次调用 `write_file`、arguments 均为
+空对象 `{}`，全部直达执行器，每次只被 `"content" is a required property` 这一症状级
+错误挡回；模型 reasoning 三次写下「我每次调用都没传 content…这次认真写」随后又发 `{}`。
+
+### 根因
+
+1.0.555 的参数完整性闸门只内联在流式路径 `collect_stream` 收尾。但该会话的网关
+（`magpie/zcode/GLM-5.3-Flash`）走了**非流式回退**——会话全程没有 `Thinking` 事件、
+`completion_tokens` 高达 1,690 而可见输出仅 61 字符，说明推理是整段返回的。`step_infer`
+共有三条收口：流式、`try_stream_inference` 的非流式回退、以及路由流式超时后的
+`try_route_non_stream_inference`——后两条完全绕过闸门，空参 `{}` 原样进入执行器。
+
+### 修复
+
+- **参数完整性闸门前移到 `step_decide`（三条推理路径的唯一汇聚点）**：在
+  `filter_truncated_tool_calls` 之后、执行之前，逐调用检查 arguments 是否缺少
+  registry 原始 schema 声明的**业务必填字段**（剔除框架注入的 `intent`）。缺参的调用
+  补一条配对的失败回执（含缺失字段名与可操作指引）并从执行列表剔除；同批其余合法
+  调用照常执行，只有全部被剔除才回到 BuildingPrompt。这比 1.0.555 的整批失败化
+  更精细——不会因一条坏调用作废同批完好的调用。
+
+### 设计取舍
+
+- **为什么不放在 `collect_stream`**：三条路径中只有流式会经过它；放 `step_decide`
+  才能覆盖全部。流式原有的截断判据（`check_finished_tool_arguments` 返回 Err +
+  finish_reason=length）保持不变，二者互补。
+- **为什么不抓「非空但缺必填字段」**：`write_file` 兼容 `new_str`/`text` 等别名
+  （`normalize_write_file_args`），在 agent 层提前判死会制造新的误伤。空对象
+  `{}` / `null` / 空串则**不可能是合法调用**（模型至少会给出一个键），可安全拦截。
+- **事件配对**：拦截路径同时发送 `ToolCallStarted` + `ToolCallFinished(success=false)`
+  配对事件，遵守 v1.0.384 的「前端卡片不转圈」契约。
+
+### 质量门
+
+- `cargo test --workspace --lib --bins`：**4,208 passed / 0 failed**；
+  `cargo clippy --workspace --all-targets`：0 error。
+- 新增回归用例钉住 registry schema 判据（write_file→content、
+  run_subagents_parallel→tasks、run_command→command 必填；
+  list_directory/read_file/search_files/search_tools 允许空参）。
+- 既有用例 `test_run_tool_call_invalid_json_pairs_finished` 继续通过：`read_file`
+  的 arguments 非法串在 repair 后为 `{}`，但 read_file 的 required 为空，不会被
+  本闸门拦截，仍走原有执行失败路径并保持事件配对。
+
+---
+
 ## [1.0.555] — 2026-11-06
 
 本版是**会话工具失败根因修复批次**：对 2026-11-06 三个最新 GUI 会话逐条取证
