@@ -6,6 +6,62 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.555] — 2026-11-06
+
+本版是**会话工具失败根因修复批次**：对 2026-11-06 三个最新 GUI 会话逐条取证
+（`session_202611060915358590001` 29 次失败、`session_202611061728143360000`、
+`session_202611060100134580000`），把其中反复出现、可归因到框架自身的 4 类失败修掉。
+模型幻觉类失败（路径拼错 `crats`、凭序号猜 `explore-4`、读不存在的文件）工具已自带
+相似路径纠错与正确形态提示，一轮即可自愈，未改代码。取证以 `.jsonl`（模型实际收到的
+tool_result）与 `.json` 事件交叉核对，避免把事件展示层的截断文案当成模型侧口径。
+
+### 修复
+
+- **延迟工具参数整段丢失仍被执行（高危，主因）**：`write_file` /
+  `run_subagents_parallel` 是 v1.0.440 起停在 registry 延迟池的工具，不进模型每轮可见
+  清单 `self.tools`。1.0.547 的流式参数闸门用 `tool_accepts_parameters` 判「该工具本应
+  带参数」时只查 `self.tools`，对它们恒返回 false；而参数在流式传输中整段丢失、被历史
+  清洗归一成合法空对象 `{}` 时，闸门只判「JSON 文本是否原样完整」也放行。于是空参数
+  一路走到执行器，只报「缺少 tasks / content」这类症状错误，模型据此原样重发同一组坏
+  参数（实测 `run_subagents_parallel` 连发 14 次、`write_file` 空参反复重发）。修复：
+  `collect_stream` 的 schema 查询回退 `registry.get()`（覆盖活跃表与延迟池），并对
+  **声明了 `required` 的工具**把「合法但空的 `{}`」同样判定为参数丢失，整批失败化、
+  回执明确「不是你漏传参数，是数据没传完，拆小重发」。用 `required` 而非 `properties`
+  判定，避免误伤 `list_directory` / `read_file` 这类允许空参调用的工具。
+
+- **`edit_file` 的 `edits` 被二次序列化成 JSON 字符串（中）**：实测 2 次把
+  `"edits": "[{\"old_str\":...}]"` 传给工具，JSON Schema 在解析函数之前就报
+  `/edits: "..." is not of type "array"`，模型看不懂裸校验文案便反复重发。新增
+  `normalize_edit_file_args`，在 schema 校验前把能解析成数组的字符串拆包（与
+  `normalize_write_file_args` / `run_subagents_parallel` 的 tasks 容错同口径）；
+  解析层同步容错并给出精确形态提示，真正畸形的值仍交回 schema 原样报错。
+
+- **Doom Loop 误杀框架自己引导的后台状态轮询（中）**：`run_command(run_in_background)`
+  回执明确写「查看进度: read_file 读日志（实时追加）」，模型照做却被 Doom Loop 第 3 次
+  硬拒——这类轮询间隔常为 4~9 秒、日志短时间无新行，既够不到既有 10 秒「主动间隔」
+  阈值也没有「输出变化」指纹。实测同一形态在两个会话里连拒 10 次。新增第三个「有进展」
+  信号：进程表中存在运行中的后台进程时清空连续串、不判空转；进程结束后宽限自动消失，
+  真正的死循环仍按原阈值拦截（回归用例覆盖这一收口）。
+
+- **上下文压缩摘要列出失效取回 id（中）**：第 2 层折叠摘要把「参数 `{}`、从未真正派发」
+  的失败调用 id 当作可用取回键写进摘要，模型照抄 `read_tool_result` 必然报「本会话从未
+  以该 id 保留过任何内容」。改为只列 `tool_result_store` / 批次登记里此刻真实存在的 id；
+  全部失效时改走「字面量查最近批次」兜底，不再给出误导性清单。
+
+### 质量门
+
+- 新增 5 个定向回归用例（延迟工具空参整批失败化、`edits` 字符串归一、后台轮询豁免与
+  收口、折叠摘要失效 id 过滤），各自单独通过。
+- `cargo test --workspace --lib --bins`：**4,200 passed / 0 failed**；
+  `cargo clippy --workspace --all-targets`：0 error（存量 warning 不阻断）；
+  本次改动 8 个 .rs 文件 `rustfmt --edition 2021 --check` 全部干净（全仓仍有 3 处历史
+  格式噪音，位于未改动文件，不阻断）。
+- 全仓 `-D warnings` 级 clippy 仍被 `sinocode-models` / `sinocode-plugins` /
+  `sinocode-core` 的既有告警阻断，已在干净树上 stash 复现确认与本次改动无关，未顺手改动
+  无关文件。
+
+---
+
 ## [1.0.554] — 2026-11-06
 
 本版是**子代理中断路径账本修复批次**：推理超时/重试失败等中断场景此前走 `Err` 返回，
