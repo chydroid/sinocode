@@ -1401,6 +1401,81 @@ async fn test_collect_stream_marks_truncated_tool_arguments_as_batch_fail() {
     );
 }
 
+/// 回归 session_202611060915358590001 / session_202611060100134580000（2026-11-06）：
+/// 延迟工具的参数在流式传输中**整段丢失**，历史清洗把它归一成合法的 `{}`。
+///
+/// 旧闸门只判「参数文本是否原样合法」，`{}` 合法；`tool_accepts_parameters` 又只查
+/// `self.tools`，而 write_file / run_subagents_parallel 是延迟工具、不在可见清单里，
+/// 恒返回 false —— 于是空参数一路放行，执行器报「缺少 tasks/content」，模型据此
+/// 原样重发（实测 14 次 + 1 次）。修复后按 registry（含延迟池）的 schema 判定：
+/// 声明了 required 的工具拿到空对象，等同参数丢失，整批失败化。
+#[tokio::test]
+async fn test_collect_stream_fails_empty_required_args_for_deferred_tools() {
+    use sinocode_models::error::ModelError;
+
+    fn tc_chunk(name: &str, args: &str) -> ChatStreamChunk {
+        ChatStreamChunk {
+            id: "chunk-tc".to_string(),
+            model: "mock-model".to_string(),
+            choices: vec![sinocode_models::types::StreamChoice {
+                index: 0,
+                delta: sinocode_models::types::DeltaMessage {
+                    content: None,
+                    tool_calls: Some(vec![sinocode_models::types::ToolCallDelta {
+                        index: 0,
+                        id: Some("call_empty_1".to_string()),
+                        name: Some(name.to_string()),
+                        arguments: Some(args.to_string()),
+                    }]),
+                    thinking: None,
+                    reasoning_content: None,
+                },
+                finish_reason: Some("tool_calls".to_string()),
+            }],
+            usage: None,
+            thinking_signature: None,
+        }
+    }
+
+    type TestStream = Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>;
+    let provider = MockProvider::new_with_text_response("test");
+    let mut agent = create_test_agent(provider);
+
+    for (name, args) in [
+        // 完全空串：模型本轮一个参数 delta 都没发出来
+        ("write_file", ""),
+        ("run_subagents_parallel", ""),
+        // 历史清洗归一后的合法空对象
+        ("write_file", "{}"),
+        ("run_subagents_parallel", "{}"),
+    ] {
+        let stream: TestStream = Box::new(futures::stream::iter(vec![Ok::<_, ModelError>(
+            tc_chunk(name, args),
+        )]));
+        let (_content, _tool_calls, _usage, _rule, finish_reason) = agent
+            .collect_stream(stream)
+            .await
+            .expect("流收集应成功");
+        assert_eq!(
+            finish_reason.as_deref(),
+            Some("tool_arguments_truncated"),
+            "{name} 的参数 {args:?} 丢失必须整批失败化"
+        );
+    }
+
+    // 边界：required 为空的工具合法地不传参数，不得被误判为丢参。
+    let stream: TestStream = Box::new(futures::stream::iter(vec![Ok::<_, ModelError>(
+        tc_chunk("list_directory", "{}"),
+    )]));
+    let (_content, _tool_calls, _usage, _rule, finish_reason) =
+        agent.collect_stream(stream).await.expect("流收集应成功");
+    assert_eq!(
+        finish_reason.as_deref(),
+        Some("tool_calls"),
+        "允许空参的工具不得被误标为截断"
+    );
+}
+
 /// 测试 Checkpoint Rebuild 增强版的 generate_progress_summary 包含任务树状态
 #[test]
 fn test_generate_progress_summary_includes_task_tree() {

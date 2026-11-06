@@ -184,11 +184,27 @@ impl ToolExecutor {
     ///    说明模型是在有节奏地等待外部任务，而不是紧张重试。
     ///
     /// 命中任一信号时清空连续串重新计数，避免长轮询后紧跟一次快速重试就被误判。
+    ///
+    /// 信号 3（v1.0.555）：**框架自己登记了运行中的后台进程**。
+    /// `run_command(run_in_background)` / 超时转后台的回执明确引导模型
+    /// 「查看进度: read_file 读日志（实时追加）」，模型照做就是同参数重复调用；
+    /// 但这类轮询往往 4~9 秒一次、且后台日志短时间内没有新行，于是既够不到
+    /// 10 秒的「主动间隔」阈值，也拿不到「输出变化」指纹，第 3 次必被硬拒——
+    /// 引导与拦截自相矛盾（会话实证 session_202611060915358590001：bg-2.log
+    /// 读 3 次被拒、发布进程 status 轮询连拒 6 次；session_202611061728143360000
+    /// 同一形态又发生一次）。后台进程真在跑时，重复查询状态就是正当推进，
+    /// 清空连续串重新计数；进程结束后宽限自动消失，真正的死循环仍按原阈值拦截。
     pub(super) async fn check_doom_loop(
         &self,
         tool_name: &str,
         args: &serde_json::Value,
     ) -> Option<usize> {
+        let background_active = self
+            .background_processes
+            .lock()
+            .await
+            .values()
+            .any(|handle| !handle.finished);
         let hash = normalized_target_hash(tool_name, args, &self.context.working_dir);
         let mut calls = self.recent_calls.lock().await;
         // 统计最近【连续】相同 (tool_name, args_hash) 的次数（从队尾向前数）
@@ -218,7 +234,7 @@ impl ToolExecutor {
         let deliberate_poll = last_at
             .map(|t| t.elapsed() >= DOOM_LOOP_POLL_INTERVAL)
             .unwrap_or(false);
-        let progressed = output_progressed || deliberate_poll;
+        let progressed = output_progressed || deliberate_poll || background_active;
 
         // 有进展时把连续串清掉重新计数：长轮询后模型若突然快速重复同一调用，
         // 仍需累积到阈值才判定，而不是沿用此前轮询的计数立即拦截。
@@ -878,6 +894,18 @@ impl ToolExecutor {
             None
         };
         let args: &serde_json::Value = match &normalized_write_args {
+            Some(v) => v,
+            None => args,
+        };
+
+        // v1.0.555：edit_file 的 edits 数组被二次序列化成 JSON 字符串时，
+        // 必须在 schema 校验之前拆包（否则裸校验文案会让模型反复重发）。
+        let normalized_edit_args: Option<serde_json::Value> = if tool_name == "edit_file" {
+            normalize_edit_file_args(args)
+        } else {
+            None
+        };
+        let args: &serde_json::Value = match &normalized_edit_args {
             Some(v) => v,
             None => args,
         };

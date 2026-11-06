@@ -2365,6 +2365,19 @@ impl ContextManager {
             let excess = folded_subagent_ids.len() - 3;
             folded_subagent_ids.drain(..excess);
         }
+        // v1.0.555：只把**此刻确实仍可取回**的 id 写进摘要。
+        //
+        // 【会话实证】session_202611060915358590001：折叠摘要列出
+        // `chatcmpl-tool-82240e29283cf5a9` 等 id，模型照抄去调
+        // read_tool_result 却报「本会话从未以该 id 保留过任何内容」——该 id
+        // 是参数被截断、从未真正派发成功的失败调用，store 里根本没有条目。
+        // 摘要把「调用过」与「取回过」混为一谈，等于主动派模型去踩一个必败调用。
+        // 用 store 的真实状态过滤：没有条目、也没有登记批次的 id 一律不列；
+        // 全部失效时走下方的「字面量查最近批次」兜底，不再给误导性清单。
+        folded_subagent_ids.retain(|id| {
+            sinocode_tools::tool_result_store::get_result(id).is_some()
+                || sinocode_tools::tool_result_store::get_batch(id).is_some()
+        });
 
         for msg in middle_msgs {
             match msg.role.as_str() {

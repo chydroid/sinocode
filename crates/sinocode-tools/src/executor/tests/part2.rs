@@ -699,6 +699,61 @@ async fn test_check_command_not_found() {
     assert!(result.unwrap_err().to_string().contains("不存在"));
 }
 
+/// 回归 session_202611060915358590001 / session_202611061728143360000：
+/// 框架回执引导「read_file 读日志（实时追加）」查看后台任务进度，模型照做却被
+/// Doom Loop 第 3 次硬拒。存在运行中的后台进程时，同参数状态轮询是正当推进，
+/// 必须持续放行；后台进程结束后，真正的死循环仍按原阈值拦截。
+#[tokio::test]
+async fn test_doom_loop_allows_status_polling_while_background_process_runs() {
+    let temp = TempDir::new().unwrap();
+    let registry = Arc::new(ToolRegistry::default());
+    let mut executor = ToolExecutor::new(registry, test_context(temp.path()));
+    executor.set_doom_loop_threshold(3);
+
+    // 启动一个真实的后台进程（长跑，测试期间不会退出）
+    let launched = executor
+        .execute(
+            "run_command",
+            &serde_json::json!({
+                "command": "ping -n 60 127.0.0.1",
+                "run_in_background": true
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(launched.success, "后台命令启动失败: {:?}", launched.error);
+
+    let poll = serde_json::json!({
+        "file_path": ".sinocode/background/bg-1.log",
+        "intent": "查看后台测试进度"
+    });
+    // 连续 5 次同参轮询：旧实现第 3 次即拒绝
+    for i in 0..5 {
+        assert!(
+            executor.check_doom_loop("read_file", &poll).await.is_none(),
+            "后台进程运行中，第 {} 次状态轮询不应被 Doom Loop 拦截",
+            i + 1
+        );
+    }
+
+    // 标记后台进程已结束（模拟真实完成），宽限随即消失。
+    // Agent 每轮推理结束会清空 doom loop 历史，这里对齐真实语义开一个新阶段：
+    // 此后连续 3 次同参空转必须重新被拦截，避免把死循环一并放行。
+    {
+        let mut processes = executor.background_processes.lock().await;
+        for handle in processes.values_mut() {
+            handle.finished = true;
+        }
+    }
+    executor.clear_doom_loop_history().await;
+    assert!(executor.check_doom_loop("read_file", &poll).await.is_none());
+    assert!(executor.check_doom_loop("read_file", &poll).await.is_none());
+    assert!(
+        executor.check_doom_loop("read_file", &poll).await.is_some(),
+        "后台进程结束后，无进展的同参空转仍须触发 Doom Loop"
+    );
+}
+
 /// Round 9 资源泄漏审查补充：验证 ToolExecutor drop 时能回收后台子进程
 #[tokio::test]
 async fn test_tool_executor_drop_reaps_background_process() {

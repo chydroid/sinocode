@@ -87,6 +87,24 @@ pub(super) async fn execute_write_file(
 /// 变更 diff 的旧内容上限：超过就跳过 diff（避免把大文件读进内存再算 diff）。
 const DIFF_PREVIOUS_CONTENT_LIMIT: u64 = 4 * 1024 * 1024;
 
+/// 把被二次序列化成 JSON 字符串的 `edits` 归一为数组（必须在 schema 校验前生效）。
+///
+/// 【会话实证】session_202611060915358590001（2026-11-06 09:15）两次失败：模型把
+/// `edits` 写成 `"[{\"old_str\":...}]"` 字符串，JSON Schema 直接报
+/// `/edits: "..." is not of type "array"`，连 `parse_edit_requests` 都走不到。
+/// 裸校验文案只说「不是数组」不说「你多包了一层引号」，模型据此反复重发。
+/// 与 `normalize_write_file_args` / `normalize_todo_write_args` 同口径：在
+/// `execute_inner` 顶部的参数归一阶段就地拆包，不改变其它参数。
+/// 只接受**能解析成数组**的字符串；其它形态原样交给 schema 报错。
+pub fn normalize_edit_file_args(args: &serde_json::Value) -> Option<serde_json::Value> {
+    let obj = args.as_object()?;
+    let s = obj.get("edits")?.as_str()?;
+    let arr = serde_json::from_str::<Vec<serde_json::Value>>(s).ok()?;
+    let mut normalized = obj.clone();
+    normalized.insert("edits".to_string(), serde_json::Value::Array(arr));
+    Some(serde_json::Value::Object(normalized))
+}
+
 /// 读取写入前的旧内容；不存在/不可读/超大一律返回空串（新文件语义）。
 async fn read_previous_content_for_diff(full_path: &std::path::Path) -> String {
     match tokio::fs::metadata(full_path).await {
@@ -412,12 +430,34 @@ fn parse_edit_requests(args: &serde_json::Value) -> ToolResult<Vec<EditRequest>>
         });
     }
 
-    let arr = edits_val
-        .as_array()
-        .ok_or_else(|| ToolError::InvalidArguments {
-            tool: "edit_file".to_string(),
-            message: "edits 必须是数组。正确形态: {\"file_path\": \"...\", \"edits\": [{\"old_str\": \"旧片段\", \"new_str\": \"新片段\"}]}".to_string(),
-        })?;
+    // v1.0.555：模型偶发把 edits 数组**二次序列化**成 JSON 字符串
+    // （会话实证 session_202611060915358590001 两次：
+    // `"edits": "[{\"old_str\":...}]"`，schema 校验报
+    // `/edits: "..." is not of type "array"`，模型看不懂裸校验文案便反复重发）。
+    // 与 run_subagents_parallel 的 tasks 字符串容错同口径：解析成功即按数组处理，
+    // 解析失败仍回原本的类型错误（不吞掉真正畸形的值）。
+    let edits_array: Vec<serde_json::Value> = match edits_val {
+        serde_json::Value::Array(arr) => arr.clone(),
+        serde_json::Value::String(s) => match serde_json::from_str::<Vec<serde_json::Value>>(s) {
+            Ok(arr) => arr,
+            Err(_) => {
+                return Err(ToolError::InvalidArguments {
+                    tool: "edit_file".to_string(),
+                    message: format!(
+                        "edits 是字符串但无法 parse 为 JSON 数组（前 100 字符：{}）。正确形态: {{\"file_path\": \"...\", \"edits\": [{{\"old_str\": \"旧片段\", \"new_str\": \"新片段\"}}]}}",
+                        s.chars().take(100).collect::<String>()
+                    ),
+                })
+            }
+        },
+        _ => {
+            return Err(ToolError::InvalidArguments {
+                tool: "edit_file".to_string(),
+                message: "edits 必须是数组。正确形态: {\"file_path\": \"...\", \"edits\": [{\"old_str\": \"旧片段\", \"new_str\": \"新片段\"}]}".to_string(),
+            })
+        }
+    };
+    let arr = &edits_array;
     if arr.is_empty() {
         return Err(ToolError::InvalidArguments {
             tool: "edit_file".to_string(),

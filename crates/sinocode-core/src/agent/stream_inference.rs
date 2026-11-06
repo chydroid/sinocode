@@ -854,22 +854,44 @@ impl AgentLoop {
             let raw = tc.function.arguments.trim();
             // 使用 models 层的**共享**判定，避免本处与执行层各自漂移。
             // 空串 / 非对象 / 非法 JSON 都算「传输中被截断或模型没给全」。
-            if let Err(reason) = sinocode_models::types::check_finished_tool_arguments(raw) {
-                // 判定「数据确实丢了」的两条互不依赖工具快照的充分条件：
-                // ① 该工具本应带参数（properties 非空）却拿到空/残缺参数；
-                // ② 参数文本以 `{`/`[` 开头却解析失败——这必然是被截断/损坏的
-                //    JSON 结构，与工具是否需要参数无关（工具清单为空/未同步时
-                //    也能拦住，避免像旧逻辑那样悄悄补 `}` 后照常执行）。
-                // 零参数工具偶然出现的 `"null"` / 纯文本等不会被误报。
-                let looks_like_object = raw.starts_with('{') || raw.starts_with('[');
-                if self.tool_accepts_parameters(&tc.function.name) || looks_like_object {
-                    arguments_truncated = true;
-                    let preview: String = raw.chars().take(120).collect();
-                    arg_diags.push(format!(
-                        "{} 参数在流式传输中被截断/损坏（{}），原始片段：{}",
-                        tc.function.name, reason, preview
-                    ));
-                }
+            let args_check = sinocode_models::types::check_finished_tool_arguments(raw);
+            // 判定「数据确实丢了」的两条互不依赖工具快照的充分条件：
+            // ① 该工具本应带参数（properties 非空）却拿到空/残缺参数；
+            // ② 参数文本以 `{`/`[` 开头却解析失败——这必然是被截断/损坏的
+            //    JSON 结构，与工具是否需要参数无关（工具清单为空/未同步时
+            //    也能拦住，避免像旧逻辑那样悄悄补 `}` 后照常执行）。
+            // 零参数工具偶然出现的 `"null"` / 纯文本等不会被误报。
+            let looks_like_object = raw.starts_with('{') || raw.starts_with('[');
+            let accepts_parameters = self.tool_accepts_parameters(&tc.function.name);
+            // 语法合法但语义为空的 `{}`：对**声明了必填参数**的工具，这是参数
+            // 在流式传输中整段丢失后被历史清洗归一的结果，不是模型真的想传空。
+            // 若放行，执行器只会报「缺少 tasks/content」这类症状错误，模型据此
+            // 原样重发同一组坏参数（会话实证 session_202611060915358590001 里
+            // run_subagents_parallel 连发 14 次、session_202611060100134580000 里
+            // write_file 空参），而真正的原因「参数没传完」始终没被告知。
+            // 用 schema 的 required 而非 properties 判定，避免误伤 list_directory
+            // / read_file 这类 required 为空、允许空对象调用的工具。
+            let empty_object_missing_required = args_check.is_ok()
+                && self.tool_has_required_params(&tc.function.name)
+                && serde_json::from_str::<serde_json::Value>(raw)
+                    .ok()
+                    .and_then(|v| v.as_object().map(|o| o.is_empty()))
+                    .unwrap_or(false);
+            let data_lost = match &args_check {
+                Err(_) => accepts_parameters || looks_like_object,
+                Ok(()) => empty_object_missing_required,
+            };
+            if data_lost {
+                arguments_truncated = true;
+                let reason = match &args_check {
+                    Err(e) => e.clone(),
+                    Ok(()) => "参数对象为空，但工具声明了必填参数".to_string(),
+                };
+                let preview: String = raw.chars().take(120).collect();
+                arg_diags.push(format!(
+                    "{} 参数在流式传输中被截断/损坏（{}），原始片段：{}",
+                    tc.function.name, reason, preview
+                ));
             }
         }
         let sse_drops =
@@ -949,14 +971,51 @@ impl AgentLoop {
     /// 用于区分「本来就是零参数工具」与「参数在链路上丢了」，避免对前者误报。
     /// 注意不能用 `required` 判断：本仓库多个文件类工具刻意把 `required` 留空，
     /// 改由执行器给出带正确形态示例的错误（见 `sinocode-tools` registry）。
-    /// 未在本轮工具清单里的名字返回 false——那种情况由 InvalidTool 前置拦截负责。
     pub(super) fn tool_accepts_parameters(&self, name: &str) -> bool {
-        self.tools
-            .iter()
-            .find(|t| t.function.name == name)
-            .and_then(|t| t.function.parameters.get("properties"))
+        let schema = Self::tool_schema(name, &self.tools, &self.executor);
+        schema
+            .as_ref()
+            .and_then(|s| s.get("properties"))
             .and_then(|properties| properties.as_object())
             .map(|properties| !properties.is_empty())
             .unwrap_or(false)
+    }
+
+    /// 工具的 JSON Schema 是否声明了**必填**参数（`required` 非空）。
+    ///
+    /// 只用于「参数文本是合法但空的 `{}`」这一场景：合法的空对象本身不能证明
+    /// 数据丢了，但若该工具明确要求参数，空对象必然是流式丢参/历史清洗的产物。
+    pub(super) fn tool_has_required_params(&self, name: &str) -> bool {
+        let schema = Self::tool_schema(name, &self.tools, &self.executor);
+        schema
+            .as_ref()
+            .and_then(|s| s.get("required"))
+            .and_then(|required| required.as_array())
+            .map(|required| !required.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// 取工具 schema：先查本轮模型可见清单（`self.tools`），再回退 registry。
+    ///
+    /// v1.0.440 起延迟工具（write_file / run_subagents_parallel / 会话历史工具等）
+    /// 平时停在 registry 延迟池，不进 `self.tools`；模型按名字盲调时由 agent 层
+    /// 直接拦截或 executor 当场装载。旧实现只查 `self.tools`，对这些工具恒返回
+    /// false，`collect_stream` 的参数完整性闸门因此对它们完全失效——
+    /// 会话实证 session_202611060915358590001 里 `run_subagents_parallel` 的
+    /// 参数整段丢失成 `{}` 后连续 14 次被执行器报「缺少 tasks」。
+    /// `registry.get()` 覆盖活跃表与延迟池，是这里的可靠单一事实来源。
+    /// 返回 owned Value：`registry.get()` 返回的是 Tool 克隆，无法借用其字段。
+    fn tool_schema(
+        name: &str,
+        tools: &[ToolDefinition],
+        executor: &std::sync::Arc<sinocode_tools::executor::ToolExecutor>,
+    ) -> Option<serde_json::Value> {
+        if let Some(def) = tools.iter().find(|t| t.function.name == name) {
+            return Some(def.function.parameters.clone());
+        }
+        executor
+            .registry()
+            .get(name)
+            .map(|tool| tool.parameters.clone())
     }
 }

@@ -2455,6 +2455,40 @@ fn normalize_write_file_accepts_edit_style_aliases() {
     assert_eq!(v.get("content").and_then(|x| x.as_str()), Some("world"));
 }
 
+/// 回归 session_202611060915358590001（2026-11-06 09:15）：模型把 `edits`
+/// 数组二次序列化成 JSON 字符串，schema 直接报 `is not of type "array"`，
+/// 连解析函数都走不到。归一必须在 schema 校验之前把字符串拆回数组。
+#[test]
+fn normalize_edit_file_unwraps_stringified_edits_array() {
+    let edits = r#"[{"old_str":"fn a() {}","new_str":"fn a() -> i32 { 1 }"}]"#;
+    let args = serde_json::json!({
+        "file_path": "D:/x.rs",
+        "edits": edits
+    });
+    let normalized = super::normalize_edit_file_args(&args)
+        .expect("字符串形态的 edits 应被拆包成数组");
+    let arr = normalized
+        .get("edits")
+        .and_then(|v| v.as_array())
+        .expect("归一后 edits 必须是数组");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(
+        arr[0].get("old_str").and_then(|v| v.as_str()),
+        Some("fn a() {}")
+    );
+    assert_eq!(
+        normalized.get("file_path").and_then(|v| v.as_str()),
+        Some("D:/x.rs"),
+        "其它参数必须原样保留"
+    );
+
+    // 已是数组 / 字符串不是合法数组 / 没有 edits：一律不改写，交回 schema 原始报错
+    let canonical = serde_json::json!({"edits": [{"old_str": "a", "new_str": "b"}]});
+    assert!(super::normalize_edit_file_args(&canonical).is_none());
+    assert!(super::normalize_edit_file_args(&serde_json::json!({"edits": "not json"})).is_none());
+    assert!(super::normalize_edit_file_args(&serde_json::json!({"old_str": "a"})).is_none());
+}
+
 /// 已含 content（或别名值为空）时不得改写
 #[test]
 fn normalize_write_file_is_idempotent_and_safe() {

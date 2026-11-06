@@ -1715,43 +1715,47 @@ fn test_layer2_meta_summary_is_pinned_not_regenerated() {
 // read_tool_result 参数。
 #[test]
 fn test_layer2_collapse_summary_keeps_subagent_retrieval_ids() {
-    let mut msgs: Vec<ChatMessage> = vec![ChatMessage::system("系统指令")];
-    msgs.push(ChatMessage::assistant_with_tools(
-        "派发子代理",
-        vec![ToolCall {
-            id: "call_sub_abc".to_string(),
-            call_type: "function".to_string(),
-            function: FunctionCall {
-                name: "run_subagents_parallel".to_string(),
-                arguments: "{}".to_string(),
-            },
-        }],
-    ));
-    msgs.push(ChatMessage::tool_result(
-        "call_sub_abc",
-        "批次已派发（后台运行）",
-    ));
-    for i in 0..12 {
-        msgs.push(ChatMessage::assistant(format!(
-            "第{}轮结论：{}",
-            i,
-            "分析".repeat(42)
-        )));
-        msgs.push(ChatMessage::tool_result(
-            format!("call_{}", i),
-            format!("输出{}：{}", i, "数据".repeat(30)),
+    // 进程级全局 store 由本用例独占：两个断言共用同一份登记，避免并发用例
+    // 调 clear_results_and_history() 互相清空。
+    sinocode_tools::tool_result_store::clear_results_and_history();
+    sinocode_tools::tool_result_store::store_result("call_sub_abc", "子代理聚合结论");
+
+    /// 构造一条会触发第 2 层折叠的长会话，返回折叠摘要文本。
+    fn collapse_with_subagent_call(id: &str, result: &str) -> String {
+        let mut msgs: Vec<ChatMessage> = vec![ChatMessage::system("系统指令")];
+        msgs.push(ChatMessage::assistant_with_tools(
+            "派发子代理",
+            vec![ToolCall {
+                id: id.to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name: "run_subagents_parallel".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }],
         ));
+        msgs.push(ChatMessage::tool_result(id, result));
+        for i in 0..12 {
+            msgs.push(ChatMessage::assistant(format!(
+                "第{}轮结论：{}",
+                i,
+                "分析".repeat(42)
+            )));
+            msgs.push(ChatMessage::tool_result(
+                format!("call_{}", i),
+                format!("输出{}：{}", i, "数据".repeat(30)),
+            ));
+        }
+        assert!(ContextManager::snip_compact_if_needed(&mut msgs, 20, 4, 1));
+        msgs.iter()
+            .find(|m| m.content.as_text().contains(COLLAPSED_SUMMARY_MARKER))
+            .expect("应走整段折叠出口")
+            .content
+            .as_text()
+            .to_string()
     }
 
-    assert!(
-        ContextManager::snip_compact_if_needed(&mut msgs, 20, 4, 1),
-        "长会话应触发第 2 层裁剪"
-    );
-    let summary = msgs
-        .iter()
-        .find(|m| m.content.as_text().contains(COLLAPSED_SUMMARY_MARKER))
-        .expect("应走整段折叠出口");
-    let text = summary.content.as_text();
+    let text = collapse_with_subagent_call("call_sub_abc", "批次已派发（后台运行）");
     assert!(
         text.contains("run_subagents_parallel"),
         "摘要应说明子代理派发状态，实际={}",
@@ -1766,6 +1770,25 @@ fn test_layer2_collapse_summary_keeps_subagent_retrieval_ids() {
         text.contains("read_tool_result(tool_call_id="),
         "摘要应给出取回工具的调用形式（含参数名），实际={}",
         text
+    );
+
+    // 回归 session_202611060915358590001：折叠摘要曾把**失败调用**的 id
+    // （chatcmpl-tool-82240e29283cf5a9，参数 `{}` 从未真正派发）当作可用的
+    // 取回键写进摘要，模型照抄去 read_tool_result 必然报「从未保留过」。
+    // 现在只列 store 或批次登记里真实存在的 id；全部失效时改走字面量兜底。
+    let dead_text = collapse_with_subagent_call(
+        "chatcmpl-tool-82240e29283cf5a9",
+        "工具参数错误：缺少必需参数 tasks",
+    );
+    assert!(
+        !dead_text.contains("chatcmpl-tool-82240e29283cf5a9"),
+        "失效 id 不得再写进摘要，实际={}",
+        dead_text
+    );
+    assert!(
+        dead_text.contains("tool_call_id=\"run_subagents_parallel\""),
+        "全部 id 失效时应给出「查最近批次」的字面量兜底，实际={}",
+        dead_text
     );
 }
 
