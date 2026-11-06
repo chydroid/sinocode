@@ -1995,6 +1995,13 @@ pub(crate) async fn health_check(
             } else {
                 default_model
             };
+            // `model: null` 的探活（应用启动、配置变更时状态栏走这条）拿的是 default_model
+            // 原值，它可能仍是设置页保存的 `provider/model` 选中值形态。API 只认裸名，
+            // 口径与 optimize_prompt 一致，交给路由做前缀归一化。
+            let model = {
+                let router = state.router.read().await;
+                router.api_model_name(&model)
+            };
 
             let request = ChatRequest::new(&model, vec![ModelChatMessage::user("ping")])
                 // R21-FIX-003: health_check 使用 max_tokens=1 可能导致某些 OpenAI 兼容提供商
