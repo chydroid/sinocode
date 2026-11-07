@@ -828,8 +828,8 @@ impl AgentLoop {
                     extended_thinking: request.extended_thinking.clone(),
                     reasoning_effort: request.reasoning_effort,
                     cancel_token: Some(self.cancellation_token.clone()),
-                    // 续传重建的请求同样携带会话稳定缓存路由键
-                    prompt_cache_key: Some(self.prompt_cache_key()),
+                    // 续传重建的请求同样携带会话稳定缓存路由键（沿用原请求的键）
+                    prompt_cache_key: request.prompt_cache_key.clone(),
                 }
             };
 
