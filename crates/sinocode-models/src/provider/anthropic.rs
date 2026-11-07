@@ -580,8 +580,15 @@ impl ModelProvider for AnthropicProvider {
         }
 
         // 缓存路由键（metadata.user_id）：相同 user_id 的请求会被路由到同一缓存
-        // 区域，提升前缀缓存命中率；未配置时不发送该字段。
-        if let Some(routing_key) = self.cache_routing_key() {
+        // 区域，提升前缀缓存命中率。键优先级：请求级（会话稳定键）> 配置级。
+        let routing_key = request
+            .prompt_cache_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| self.cache_routing_key().map(|s| s.to_string()));
+        if let Some(routing_key) = routing_key {
             body["metadata"] = serde_json::json!({"user_id": routing_key});
         }
 
@@ -708,6 +715,19 @@ impl ModelProvider for AnthropicProvider {
             ChatMessage::assistant_with_tools(content, tool_calls)
         };
 
+        // 逐请求缓存命中日志（非流式）：用量在此处一次性解析完成
+        let usage_final = Usage {
+            prompt_tokens: token_u32(Some(&usage), "input_tokens"),
+            completion_tokens: token_u32(Some(&usage), "output_tokens"),
+            total_tokens: saturating_u32(
+                usage["input_tokens"].as_u64().unwrap_or(0)
+                    + usage["output_tokens"].as_u64().unwrap_or(0),
+            ),
+            cache_read_input_tokens: token_u32(Some(&usage), "cache_read_input_tokens"),
+            cache_creation_input_tokens: token_u32(Some(&usage), "cache_creation_input_tokens"),
+        };
+        usage_final.log_cache_hit(&request.model, crate::provider::ProviderType::Anthropic);
+
         Ok(ChatResponse {
             id: response_id,
             model: request.model,
@@ -720,16 +740,7 @@ impl ModelProvider for AnthropicProvider {
                     anthropic_response["stop_reason"].as_str(),
                 ),
             }],
-            usage: Usage {
-                prompt_tokens: token_u32(Some(&usage), "input_tokens"),
-                completion_tokens: token_u32(Some(&usage), "output_tokens"),
-                total_tokens: saturating_u32(
-                    usage["input_tokens"].as_u64().unwrap_or(0)
-                        + usage["output_tokens"].as_u64().unwrap_or(0),
-                ),
-                cache_read_input_tokens: token_u32(Some(&usage), "cache_read_input_tokens"),
-                cache_creation_input_tokens: token_u32(Some(&usage), "cache_creation_input_tokens"),
-            },
+            usage: usage_final,
             thinking: thinking_block,
         })
     }
@@ -1119,6 +1130,11 @@ impl AnthropicSseStream {
                 } else {
                     None
                 };
+                // 逐请求缓存命中日志：message_delta 每流一次，此处即每请求一条
+                // （本流属于 AnthropicProvider，provider 类型即 Anthropic）
+                if let Some(u) = usage.as_ref() {
+                    u.log_cache_hit(&self.model, crate::provider::ProviderType::Anthropic);
+                }
 
                 Some(Ok(ChatStreamChunk {
                     id: self.message_id.clone(),

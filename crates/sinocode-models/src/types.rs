@@ -640,6 +640,15 @@ pub struct ChatRequest {
     /// 取消令牌（用于打断重试退避/等待网络恢复）。仅在内存传递，不参与序列化。
     #[serde(skip)]
     pub cancel_token: Option<tokio_util::sync::CancellationToken>,
+
+    /// 缓存路由键（OpenAI `prompt_cache_key` / Anthropic `metadata.user_id`）
+    ///
+    /// 调用方传**会话稳定**的键（会话 id / 实例键）：相同 key 的请求被路由到
+    /// 同一缓存区，同会话逐轮前缀高度重合，输入缓存命中率随之提升。
+    /// 仅在 provider 门控放行时发送（openai 三档 auto/enabled/disabled）；
+    /// 不参与序列化。
+    #[serde(skip)]
+    pub prompt_cache_key: Option<String>,
 }
 
 impl ChatRequest {
@@ -689,7 +698,14 @@ impl ChatRequest {
             extended_thinking: None,
             reasoning_effort: None,
             cancel_token: None,
+            prompt_cache_key: None,
         }
+    }
+
+    /// 设置缓存路由键（会话稳定键；provider 层按三档门控决定是否发送）
+    pub fn with_prompt_cache_key(mut self, key: impl Into<String>) -> Self {
+        self.prompt_cache_key = Some(key.into());
+        self
     }
 
     /// 设置可用工具
@@ -820,6 +836,29 @@ impl Usage {
         if cached_tokens > self.cache_read_input_tokens {
             self.cache_read_input_tokens = cached_tokens;
         }
+    }
+
+    /// 逐请求缓存命中日志（target "cache"）：输入缓存调优的测量基线。
+    ///
+    /// 每请求一条 INFO：模型、账单口径 prompt、cache_read/creation 与命中率。
+    /// 分母用账单口径（OpenAI 协议 prompt 已含缓存命中；Anthropic 三块并列求和），
+    /// 见 [`Self::billable_input_tokens`]。
+    pub fn log_cache_hit(&self, model: &str, provider: crate::provider::ProviderType) {
+        let billed = self.billable_input_tokens(provider) as f64;
+        let ratio = if billed > 0.0 {
+            self.cache_read_input_tokens as f64 / billed * 100.0
+        } else {
+            0.0
+        };
+        tracing::info!(
+            target: "cache",
+            model = %model,
+            prompt = self.prompt_tokens,
+            cache_read = self.cache_read_input_tokens,
+            cache_creation = self.cache_creation_input_tokens,
+            "输入缓存命中率 {:.1}%",
+            ratio
+        );
     }
 
     /// 账单口径的输入 Token 数（本次请求实际发送给模型、厂商按输入计费的全部 token）。

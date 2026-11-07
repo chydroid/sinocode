@@ -244,6 +244,7 @@ impl ProviderDoctor {
                 extended_thinking: None,
                 reasoning_effort: None,
                 cancel_token: None,
+                prompt_cache_key: None,
             })
             .await
         {

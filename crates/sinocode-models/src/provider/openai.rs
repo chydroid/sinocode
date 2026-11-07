@@ -36,6 +36,39 @@ impl OpenAiProvider {
             .filter(|s| !s.is_empty())
     }
 
+    /// 缓存路由键三档门控（对标 Pi 的 promptCacheKeyMode）
+    ///
+    /// - `disabled`：从不发送；
+    /// - `enabled`：有键就发（转发到 OpenAI 的兼容代理受益）；
+    /// - `auto`（缺省）：仅官方 openai.com 域名发送——GLM/DeepSeek 等 OpenAI
+    ///   兼容网关对未知请求字段的处理不可控（可能 400），不盲发；用户显式
+    ///   配置了路由键（extra.prompt_cache_key）视为知情，放行。
+    ///
+    /// 键优先级：请求级（会话稳定键，前端逐请求携带）> 配置级（extra）。
+    fn resolve_prompt_cache_key(&self, request_key: Option<&str>) -> Option<String> {
+        let mode = self
+            .config
+            .extra
+            .get("prompt_cache_key_mode")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "auto".to_string());
+        match mode.as_str() {
+            "disabled" => return None,
+            "enabled" => {}
+            _ => {
+                let is_official = self.config.base_url.contains("openai.com");
+                if !is_official && self.prompt_cache_key().is_none() {
+                    return None;
+                }
+            }
+        }
+        let key = request_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.prompt_cache_key())?;
+        (!key.is_empty()).then(|| key.to_string())
+    }
+
     /// 将多模态用户消息中的图片块转换为 OpenAI 兼容的 image_url 格式
     ///
     /// OpenAiProvider 的 chat()/chat_stream() 直接以 serde_json::json!(request.messages)
@@ -210,8 +243,10 @@ impl ModelProvider for OpenAiProvider {
         });
 
         // 缓存路由键（prompt_cache_key）：相同 key 的请求被路由到同一缓存区域，
-        // 提升前缀缓存命中率；未配置时不发送该字段。
-        if let Some(cache_key) = self.prompt_cache_key() {
+        // 提升前缀缓存命中率。三档门控见 `resolve_prompt_cache_key`。
+        if let Some(cache_key) =
+            self.resolve_prompt_cache_key(request.prompt_cache_key.as_deref())
+        {
             body["prompt_cache_key"] = serde_json::json!(cache_key);
         }
 
@@ -268,6 +303,10 @@ impl ModelProvider for OpenAiProvider {
             ModelError::TimeoutError(format!("响应体读取超时（{}秒）", BODY_READ_TIMEOUT_SECS))
         })?
         .map_err(ModelError::HttpError)?;
+        // 本解析路径属于 OpenAiProvider
+        chat_response
+            .usage
+            .log_cache_hit(&request.model, crate::provider::ProviderType::OpenAI);
         Ok(chat_response)
     }
 
@@ -713,6 +752,11 @@ impl OpenAiSseStream {
             // 带 choices（或用量）却解析不出来：正文/参数可能就丢在这里
             return PayloadKind::Malformed(payload_preview(data));
         };
+        // 逐请求缓存命中日志：usage 只在收尾块出现一次，此处即每请求一条
+        // （本解析器属于 OpenAiProvider，provider 类型即 OpenAI）
+        if let Some(u) = chunk.usage.as_ref() {
+            u.log_cache_hit(&chunk.model, crate::provider::ProviderType::OpenAI);
+        }
         // DeepSeek 的 reasoning_content 与 Ecloud 聚合平台的 reasoning（serde alias 已并入）
         // 均映射为 thinking 增量，避免长推理阶段前端一片空白
         //
