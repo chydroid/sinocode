@@ -303,12 +303,24 @@ fn pulse_marker_only_shown_while_generating() {
 
     a.is_generating = true;
     a.sync_chat_cache(width);
+    // 220369c0 起生成中首行是思考动画（spinner 帧 0 = ⠋），脉冲行 `●` 让位到
+    // spinner 之后的第二行——此前该测试断言旧行为 `●` 在首行，提交改了渲染
+    // 却没同步测试，全量门一直红（2026-11-07 发布预检发现）。
     let first: String = a.chat_cache.doc.rows[0]
         .spans
         .iter()
         .map(|s| s.text.as_ref())
         .collect();
-    assert_eq!(first, " ●", "生成中首行是脉冲标记");
+    assert_eq!(
+        first, " 🧠 思考中  ⠋ ",
+        "生成中首行是思考动画（animation_frame=0 → 帧 ⠋）"
+    );
+    let second: String = a.chat_cache.doc.rows[1]
+        .spans
+        .iter()
+        .map(|s| s.text.as_ref())
+        .collect();
+    assert_eq!(second, " ●", "生成中脉冲标记让位到 spinner 之后仍在正文前");
 
     a.is_generating = false;
     a.sync_chat_cache(width);
