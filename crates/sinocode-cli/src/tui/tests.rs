@@ -4396,3 +4396,48 @@ fn markdown_keeps_unpaired_inline_markers_literal() {
     assert!(joined.contains("2**3"), "未配对 ** 应字面保留: {joined}");
     assert!(joined.contains('`'), "未配对反引号应字面保留: {joined}");
 }
+
+/// 本轮用量：流式/非流式 usage 依次累加，完成时定格进摘要数据。
+#[test]
+fn usage_events_accumulate_into_turn_summary() {
+    let mut app = test_app();
+    app.is_generating = true;
+    app.status = AppStatus::Generating;
+    app.turn_started_at = Some(std::time::Instant::now());
+    app.handle_app_event(AppEvent::Usage {
+        prompt_tokens: 1_200,
+        completion_tokens: 300,
+    });
+    app.handle_app_event(AppEvent::Usage {
+        prompt_tokens: 0,
+        completion_tokens: 150,
+    });
+    assert_eq!(
+        (app.turn_prompt_tokens, app.turn_completion_tokens),
+        (1_200, 450),
+        "多段 usage 应逐段累加"
+    );
+
+    app.handle_app_event(AppEvent::InferenceComplete {
+        content: String::new(),
+        tool_calls: Vec::new(),
+    });
+    let summary = app.turn_summary.expect("轮次结束后应定格摘要");
+    assert_eq!(
+        (
+            summary.prompt_tokens,
+            summary.completion_tokens,
+            summary.label,
+            summary.ok
+        ),
+        (1_200, 450, "已完成", true)
+    );
+    assert!(app.turn_started_at.is_none(), "定格后本轮开始时刻应清空");
+
+    // 未开始新一轮时再次收到完成事件：不得覆盖上一轮的定格值
+    app.handle_app_event(AppEvent::InferenceComplete {
+        content: String::new(),
+        tool_calls: Vec::new(),
+    });
+    assert_eq!(app.turn_summary.expect("摘要应保留").prompt_tokens, 1_200);
+}

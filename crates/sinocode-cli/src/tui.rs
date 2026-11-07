@@ -121,6 +121,11 @@ enum AppEvent {
         content: String,
         tool_calls: Vec<ToolCall>,
     },
+    /// 本轮用量回报（流式末块 / 非流式响应里的 usage）
+    Usage {
+        prompt_tokens: u32,
+        completion_tokens: u32,
+    },
     /// 后台循环把权威会话历史同步回界面
     ///
     /// App 侧在流式过程中自行拼装的历史是**展示级**的：工具参数截断到 100 字符、
@@ -290,6 +295,11 @@ struct ChatCacheKey {
     output_len: usize,
     is_generating: bool,
     status: AppStatus,
+    /// 本轮定格摘要：(耗时秒, 输入, 输出, 是否成功, 文案)。
+    ///
+    /// 摘要行只在轮次结束后出现，且不再随动画帧变化；漏进签名会让「清空
+    /// 摘要」（开新一轮 / `/clear`）后对话区仍挂着上一轮的定格行。
+    turn_summary: Option<(u64, u64, u64, bool, &'static str)>,
     /// 排队 follow-up 摘要：(条数, 总长)——排队消息在对话区可见，变动要触发重建
     queued: (usize, usize),
     /// 主题（明暗）——换主题要重建行（着色在构建期固化进 CachedRow）
@@ -618,6 +628,16 @@ pub struct App {
     /// 上次推进动画帧的时刻（用于 80ms 节流）
     animation_clock: std::time::Instant,
 
+    // ── 本轮运行度量（状态行右侧括号内动态展示）──
+    /// 本轮开始时刻；None 表示当前没有进行中的轮次
+    turn_started_at: Option<std::time::Instant>,
+    /// 本轮已回报的输入 token 累计（usage.prompt_tokens）
+    turn_prompt_tokens: u64,
+    /// 本轮已回报的输出 token 累计（usage.completion_tokens）
+    turn_completion_tokens: u64,
+    /// 本轮结束后的定格摘要；新一轮开始时清空
+    turn_summary: Option<TurnSummary>,
+
     /// `/resume`（无参）会话选择器：Some 时按键被选择器拦截，回车载入/ Esc 取消
     session_picker: Option<SessionPicker>,
 
@@ -710,6 +730,18 @@ pub enum AppStatus {
     AwaitingApproval,
     /// 错误
     Error,
+}
+
+/// 一轮运行结束后的定格度量（耗时 / 用量 / 结束原因）
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TurnSummary {
+    pub elapsed: std::time::Duration,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    /// 结束文案（已完成/已停止/已出错）
+    pub label: &'static str,
+    /// 成功路径着色用
+    pub ok: bool,
 }
 
 /// 输入框文本选区（`App.input` 的字节偏移，anchor = 按下点，focus = 当前点）
@@ -866,6 +898,10 @@ impl App {
             diff_full: false,
             animation_frame: 0,
             animation_clock: std::time::Instant::now(),
+            turn_started_at: None,
+            turn_prompt_tokens: 0,
+            turn_completion_tokens: 0,
+            turn_summary: None,
             session_picker: None,
             keymap: keymap::Keymap::default_map(),
             chat_cache: ChatCache {
@@ -879,6 +915,7 @@ impl App {
                     output_len: 0,
                     is_generating: false,
                     status: AppStatus::Idle,
+                    turn_summary: None,
                     queued: (0, 0),
                     theme_light: false,
                     // 与 App 自身的初始态同源（上方字段初始化处）：并发会话
@@ -1031,6 +1068,10 @@ impl App {
         self.messages.push(ChatMessage::user(&user_message));
         self.is_generating = true;
         self.status = AppStatus::Generating;
+        self.turn_started_at = Some(std::time::Instant::now());
+        self.turn_prompt_tokens = 0;
+        self.turn_completion_tokens = 0;
+        self.turn_summary = None;
         self.current_output.clear();
         self.current_thinking.clear();
         // 流式预览区是临时态：正常已被 StreamDone 转正/清空，这里防御残留
@@ -1208,6 +1249,34 @@ impl App {
         }
     }
 
+    /// 本轮实时用量：已回报 usage + 生成中缓冲区的估算
+    ///
+    /// 流式 usage 通常只在末块下发，生成期间全靠估算让数字动起来；
+    /// 完成后 `current_*` 已清空，只余权威回报值。
+    fn live_turn_tokens(&self) -> (u64, u64) {
+        let mut completion = self.turn_completion_tokens;
+        if self.is_generating {
+            completion += sinocode_core::TokenCounter::count_tokens(&self.current_output) as u64;
+            completion += sinocode_core::TokenCounter::count_tokens(&self.current_thinking) as u64;
+        }
+        (self.turn_prompt_tokens, completion)
+    }
+
+    /// 定格本轮摘要；未处于进行中轮次时无操作
+    fn finish_turn(&mut self, label: &'static str, ok: bool) {
+        let Some(started) = self.turn_started_at.take() else {
+            return;
+        };
+        let (prompt_tokens, completion_tokens) = self.live_turn_tokens();
+        self.turn_summary = Some(TurnSummary {
+            elapsed: started.elapsed(),
+            prompt_tokens,
+            completion_tokens,
+            label,
+            ok,
+        });
+    }
+
     /// 用户主动停止本轮推理（生成中在普通模式按 Esc），不退出 TUI
     ///
     /// 中止语义与退出路径的 [`Self::abort_inference_task`] 相同，另需复位
@@ -1215,6 +1284,7 @@ impl App {
     /// 按「拒绝」处理——但任务已中止，不会再走到那里）。停止通知入对话历史，
     /// 模型下一轮能看到上一轮被用户中断。
     fn stop_generation(&mut self) {
+        self.finish_turn("已停止", false);
         self.abort_inference_task();
         self.is_generating = false;
         self.status = AppStatus::Idle;
@@ -2178,6 +2248,15 @@ impl App {
             output_len: self.current_output.len(),
             is_generating: self.is_generating,
             status: self.status,
+            turn_summary: self.turn_summary.as_ref().map(|s| {
+                (
+                    s.elapsed.as_secs(),
+                    s.prompt_tokens,
+                    s.completion_tokens,
+                    s.ok,
+                    s.label,
+                )
+            }),
             queued: self.queue_signature(),
             theme_light: self.theme == theme::Theme::light(),
             diff_full: self.diff_full,
@@ -2907,6 +2986,10 @@ impl App {
         self.diff_content.clear();
         self.total_prompt_tokens = 0;
         self.total_completion_tokens = 0;
+        self.turn_started_at = None;
+        self.turn_prompt_tokens = 0;
+        self.turn_completion_tokens = 0;
+        self.turn_summary = None;
         self.clear_search();
         self.selection = None;
         self.follow_to_bottom();
@@ -3114,6 +3197,7 @@ impl App {
                 content,
                 tool_calls,
             } => {
+                self.finish_turn("已完成", true);
                 self.current_thinking.clear();
                 // 非流式推理完成
                 // 流式路径（StreamDone）已组装 assistant 消息，此处会收到空的 InferenceComplete，
@@ -3129,6 +3213,13 @@ impl App {
                 self.current_output.clear();
                 self.is_generating = false;
                 self.status = AppStatus::Idle;
+            }
+            AppEvent::Usage {
+                prompt_tokens,
+                completion_tokens,
+            } => {
+                self.turn_prompt_tokens += u64::from(prompt_tokens);
+                self.turn_completion_tokens += u64::from(completion_tokens);
             }
             AppEvent::ApprovalRequired {
                 tool,
@@ -3226,6 +3317,7 @@ impl App {
                 self.follow_to_bottom();
             }
             AppEvent::InferenceError(err) => {
+                self.finish_turn("已出错", false);
                 self.current_thinking.clear();
                 self.status = AppStatus::Error;
                 self.is_generating = false;
@@ -3739,6 +3831,7 @@ async fn run_agent_loop(
                     &tools,
                     max_output_tokens,
                     reasoning_effort,
+                    &tx,
                 )
                 .await
                 {
@@ -4250,11 +4343,17 @@ async fn try_stream_inference(
 
     let mut content = String::new();
     let mut tool_calls_map: HashMap<u32, ToolCall> = HashMap::new();
+    // 末块携带完整 usage（多数 OpenAI 兼容接口）或累计值（Bedrock 等），
+    // 保留最后一个非 None 即可
+    let mut usage: Option<(u32, u32)> = None;
 
     let mut stream = stream;
     while let Some(chunk_result) = stream.next().await {
         match chunk_result {
             Ok(chunk) => {
+                if let Some(u) = chunk.usage {
+                    usage = Some((u.prompt_tokens, u.completion_tokens));
+                }
                 for choice in chunk.choices {
                     // 处理思考（推理）增量——实时展示"模型正在思考"，
                     // 否则 DeepSeek 等模型长推理阶段 TUI 无输出、光标不动被误认为卡死
@@ -4326,6 +4425,13 @@ async fn try_stream_inference(
     tool_calls.sort_by_key(|(idx, _)| *idx);
     let tool_calls: Vec<ToolCall> = tool_calls.into_iter().map(|(_, tc)| tc).collect();
 
+    if let Some((prompt_tokens, completion_tokens)) = usage {
+        let _ = tx.send(AppEvent::Usage {
+            prompt_tokens,
+            completion_tokens,
+        });
+    }
+
     Ok((content, tool_calls))
 }
 
@@ -4337,6 +4443,7 @@ async fn try_non_stream_inference(
     tools: &[ToolDefinition],
     max_output_tokens: u32,
     reasoning_effort: Option<ReasoningEffort>,
+    tx: &mpsc::UnboundedSender<AppEvent>,
 ) -> anyhow::Result<(String, Vec<ToolCall>)> {
     let mut request = ChatRequest::new(model_name, messages.to_vec());
     if !tools.is_empty() && provider.supports_tools() {
@@ -4351,6 +4458,11 @@ async fn try_non_stream_inference(
         .chat(request)
         .await
         .map_err(|e| anyhow::anyhow!("{}", e))?;
+
+    let _ = tx.send(AppEvent::Usage {
+        prompt_tokens: response.usage.prompt_tokens,
+        completion_tokens: response.usage.completion_tokens,
+    });
 
     let choice = response
         .choices

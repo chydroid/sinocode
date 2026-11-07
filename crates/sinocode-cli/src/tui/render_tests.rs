@@ -302,18 +302,26 @@ fn pulse_marker_only_shown_while_generating() {
     let width = render::chat_area_width(40, a.side_panel);
 
     a.is_generating = true;
+    a.status = AppStatus::Generating;
+    a.turn_started_at = Some(std::time::Instant::now());
     a.sync_chat_cache(width);
     // 220369c0 起生成中首行是思考动画（spinner 帧 0 = ⠋），脉冲行 `●` 让位到
     // spinner 之后的第二行——此前该测试断言旧行为 `●` 在首行，提交改了渲染
     // 却没同步测试，全量门一直红（2026-11-07 发布预检发现）。
+    // 2026-11-08：spinner 右侧增加括号段（耗时/token/阶段），首行不再以
+    // 空格结尾，改为前缀断言。
     let first: String = a.chat_cache.doc.rows[0]
         .spans
         .iter()
         .map(|s| s.text.as_ref())
         .collect();
-    assert_eq!(
-        first, " 🧠 思考中  ⠋ ",
-        "生成中首行是思考动画（animation_frame=0 → 帧 ⠋）"
+    assert!(
+        first.starts_with(" 🧠 思考中  ⠋ ("),
+        "生成中首行是思考动画（animation_frame=0 → 帧 ⠋）加括号段，实际: {first:?}"
+    );
+    assert!(
+        first.ends_with("· 生成回答中)"),
+        "已有正文时阶段提示应为「生成回答中」，实际: {first:?}"
     );
     let second: String = a.chat_cache.doc.rows[1]
         .spans
@@ -333,6 +341,94 @@ fn pulse_marker_only_shown_while_generating() {
         first, "正在输出",
         "生成结束后直接从正文开始，不再多出一行空行"
     );
+}
+
+#[test]
+fn live_status_meta_shows_elapsed_tokens_and_phase() {
+    let mut a = app();
+    let width = render::chat_area_width(80, a.side_panel);
+    a.is_generating = true;
+    a.status = AppStatus::Generating;
+    a.turn_started_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(125));
+    a.turn_prompt_tokens = 12_300;
+    a.turn_completion_tokens = 856;
+    a.current_thinking = "再想想".to_string();
+    a.sync_chat_cache(width);
+
+    let first: String = a.chat_cache.doc.rows[0]
+        .spans
+        .iter()
+        .map(|s| s.text.as_ref())
+        .collect();
+    // 输出 token 在流式期间是「已回报 usage + 缓冲区估算」，所以只断言前缀与阶段。
+    assert!(
+        first.starts_with(" 🧠 思考中  ⠋ (2m 05s · ↑12.3k ↓"),
+        "括号段应含耗时与输入/输出 token，实际: {first:?}"
+    );
+    assert!(
+        first.ends_with("· 深度思考中)"),
+        "只有思考内容时阶段提示应为「深度思考中」，实际: {first:?}"
+    );
+
+    // 无缓冲内容 → 阶段回落为「推理中」；token 未回报时整段省略
+    a.current_thinking.clear();
+    a.turn_prompt_tokens = 0;
+    a.turn_completion_tokens = 0;
+    a.sync_chat_cache(width);
+    let first: String = a.chat_cache.doc.rows[0]
+        .spans
+        .iter()
+        .map(|s| s.text.as_ref())
+        .collect();
+    assert_eq!(first, " 🧠 思考中  ⠋ (2m 05s · 推理中)");
+}
+
+#[test]
+fn completed_turn_shows_frozen_summary_row() {
+    let mut a = app();
+    let width = render::chat_area_width(80, a.side_panel);
+    a.messages.push(ChatMessage::assistant("答案"));
+    a.turn_summary = Some(TurnSummary {
+        elapsed: std::time::Duration::from_secs(125),
+        prompt_tokens: 12_300,
+        completion_tokens: 856,
+        label: "已完成",
+        ok: true,
+    });
+    a.sync_chat_cache(width);
+
+    let last: String = a.chat_cache.doc.rows[a.chat_cache.doc.rows.len() - 1]
+        .spans
+        .iter()
+        .map(|s| s.text.as_ref())
+        .collect();
+    assert_eq!(last, " 已完成 (2m 05s · ↑12.3k ↓856)");
+
+    // 新一轮开始前摘要清空，不再残留上一轮的定格行
+    a.turn_summary = None;
+    a.sync_chat_cache(width);
+    let last: String = a.chat_cache.doc.rows[a.chat_cache.doc.rows.len() - 1]
+        .spans
+        .iter()
+        .map(|s| s.text.as_ref())
+        .collect();
+    assert_ne!(last, " 已完成 (2m 05s · ↑12.3k ↓856)");
+}
+
+#[test]
+fn format_elapsed_and_tokens_k() {
+    use super::chat_doc::{format_elapsed, format_tokens_k};
+    let secs = std::time::Duration::from_secs;
+    assert_eq!(format_elapsed(secs(43)), "43s");
+    assert_eq!(format_elapsed(secs(125)), "2m 05s");
+    assert_eq!(format_elapsed(secs(2 * 3600 + 33 * 60 + 43)), "2h 33m 43s");
+
+    assert_eq!(format_tokens_k(856), "856");
+    assert_eq!(format_tokens_k(999), "999");
+    assert_eq!(format_tokens_k(1_000), "1.0k");
+    assert_eq!(format_tokens_k(12_345), "12.3k");
+    assert_eq!(format_tokens_k(99_949), "99.9k");
+    assert_eq!(format_tokens_k(123_456), "123k");
 }
 
 #[test]

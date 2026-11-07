@@ -17,7 +17,7 @@
 // 导入是显式的（§9.9 边界 3 的债）：这个模块到底依赖什么，读 use 段就知道，
 // 不再借 `use super::*;` 搭父模块的便车。
 
-use crate::tui::{App, AppStatus};
+use crate::tui::{App, AppStatus, TurnSummary};
 use ratatui::style::{Color, Modifier, Style};
 use sinocode_models::types::ChatMessage;
 use unicode_width::UnicodeWidthStr;
@@ -158,29 +158,7 @@ pub(super) fn build_live(app: &App, width: usize, msg_index_base: usize) -> Chat
     // 生成中即使 `current_thinking` 为空也要给这一行：不发 thinking token 的模型
     // 恰恰是「用户干等」的场景，把 spinner 只挂在 thinking 块内会漏掉它。
     if app.is_generating || !app.current_thinking.is_empty() {
-        lines.push(CachedRow::of(vec![
-            (
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(t.muted)
-                    .add_modifier(Modifier::BOLD),
-                " 🧠 思考中 ".to_string(),
-            ),
-            (
-                Style::default().fg(t.code),
-                if app.is_generating {
-                    // spinner 帧随 animation_frame 选取：帧号变化 → 签名变化 →
-                    // sync_chat_cache 重建实时段 → 重绘，动画就转起来了。
-                    // 用 braille 帧（⠋⠙⠹…），与 spinner.rs 同源。
-                    let frames: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-                    let frame = frames[(app.animation_frame % frames.len() as u64) as usize];
-                    format!(" {}", frame)
-                } else {
-                    String::new()
-                },
-            ),
-            (Style::default(), " ".to_string()),
-        ]));
+        lines.push(live_status_row(app));
         for line in textutil::strip_ansi(&app.current_thinking).lines() {
             if line.trim().is_empty() {
                 continue;
@@ -201,6 +179,13 @@ pub(super) fn build_live(app: &App, width: usize, msg_index_base: usize) -> Chat
             lines.push(CachedRow::styled(Style::default().fg(t.code), " ●"));
         }
         push_markdown_lines(&mut lines, &app.current_output, &t, width);
+    }
+
+    // 本轮结束摘要：完成/停止/出错后定格一次（实时状态行已随 is_generating 消失）
+    if !app.is_generating {
+        if let Some(summary) = app.turn_summary.as_ref() {
+            lines.push(summary_row(summary, &t));
+        }
     }
 
     // 排队中的 follow-up 消息（可见，Pi QueuedMessages 同款）：让用户看得见
@@ -229,6 +214,131 @@ pub(super) fn build_live(app: &App, width: usize, msg_index_base: usize) -> Chat
     }
 
     finish_document(lines, card_rows, prompt_rows, width)
+}
+
+/// 生成中的实时状态行：` 🧠 思考中  ⠋ (1m 05s · ↑12.3k ↓856 · 深度思考中) `
+///
+/// 括号段的形态借鉴 Claude Code 的运行态行
+/// （`✻ Roosting… (2m · ↓30.5k tokens · deep in thought)`），但不照搬：
+/// 末段是真实阶段（等待确认/执行工具/生成回答/深度思考），token 只在
+/// provider 回报 usage 后给精确值（流式期间用已生成文本估算输出）。
+fn live_status_row(app: &App) -> CachedRow {
+    let t = app.theme;
+    let mut spans: Vec<(Style, String)> = vec![(
+        Style::default()
+            .fg(Color::Black)
+            .bg(t.muted)
+            .add_modifier(Modifier::BOLD),
+        " 🧠 思考中 ".to_string(),
+    )];
+    if app.is_generating {
+        // spinner 帧随 animation_frame 选取：帧号变化 → 签名变化 →
+        // sync_chat_cache 重建实时段 → 重绘，动画就转起来了。
+        // 用 braille 帧（⠋⠙⠹…），与 spinner.rs 同源。
+        let frames: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let frame = frames[(app.animation_frame % frames.len() as u64) as usize];
+        spans.push((Style::default().fg(t.code), format!(" {frame}")));
+    }
+    spans.push((Style::default(), " ".to_string()));
+    if let Some(meta) = live_status_meta(app) {
+        spans.push((Style::default().fg(t.muted), meta));
+    }
+    CachedRow::of(spans)
+}
+
+/// 状态行括号段：`(1m 05s · ↑12.3k ↓856 · 深度思考中)`
+///
+/// 只在本轮仍在跑（生成中或等审批）时给——结束后由 [`summary_row`] 定格
+/// 显示一次。输入 token 等 provider 首次回报 usage 后才有；流式期间的输出
+/// 是估算值。
+fn live_status_meta(app: &App) -> Option<String> {
+    if !(app.is_generating || app.pending_approval.is_some()) {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(started) = app.turn_started_at {
+        parts.push(format_elapsed(started.elapsed()));
+    }
+    let (prompt, completion) = app.live_turn_tokens();
+    if prompt > 0 || completion > 0 {
+        parts.push(token_metrics(prompt, completion));
+    }
+    parts.push(
+        match app.status {
+            AppStatus::AwaitingApproval => "等待确认",
+            AppStatus::ToolCalling => "执行工具中",
+            AppStatus::Generating if !app.current_output.is_empty() => "生成回答中",
+            AppStatus::Generating if !app.current_thinking.is_empty() => "深度思考中",
+            _ => "推理中",
+        }
+        .to_string(),
+    );
+    Some(format!("({})", parts.join(" · ")))
+}
+
+/// 本轮结束摘要行：` 已完成 (1m 05s · ↑12.3k ↓856)`
+///
+/// 完成/停止/出错时定格一次，之后不再随帧变化；不写进消息历史（不喂模型）。
+fn summary_row(summary: &TurnSummary, t: &Theme) -> CachedRow {
+    let badge_style = if summary.ok {
+        Style::default().fg(t.ok).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(t.error).add_modifier(Modifier::BOLD)
+    };
+    let mut parts = vec![format_elapsed(summary.elapsed)];
+    if summary.prompt_tokens > 0 || summary.completion_tokens > 0 {
+        parts.push(token_metrics(
+            summary.prompt_tokens,
+            summary.completion_tokens,
+        ));
+    }
+    CachedRow::of(vec![
+        (badge_style, format!(" {} ", summary.label)),
+        (
+            Style::default().fg(t.muted),
+            format!("({})", parts.join(" · ")),
+        ),
+    ])
+}
+
+/// 输入/输出 token 片段：`↑12.3k ↓856`（两数相邻成组，缺省的一侧省略）
+fn token_metrics(prompt: u64, completion: u64) -> String {
+    match (prompt > 0, completion > 0) {
+        (true, true) => format!(
+            "↑{} ↓{}",
+            format_tokens_k(prompt),
+            format_tokens_k(completion)
+        ),
+        (true, false) => format!("↑{}", format_tokens_k(prompt)),
+        (false, true) => format!("↓{}", format_tokens_k(completion)),
+        (false, false) => String::new(),
+    }
+}
+
+/// 运行时长：`43s` / `2m 05s` / `2h 33m 43s`
+pub(super) fn format_elapsed(elapsed: std::time::Duration) -> String {
+    let secs = elapsed.as_secs();
+    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    if h > 0 {
+        format!("{h}h {m:02}m {s:02}s")
+    } else if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+/// token 数的 k 表示：`856` / `12.3k` / `123k`
+pub(super) fn format_tokens_k(n: u64) -> String {
+    if n < 1000 {
+        return n.to_string();
+    }
+    let k = n as f64 / 1000.0;
+    if k < 100.0 {
+        format!("{k:.1}k")
+    } else {
+        format!("{k:.0}k")
+    }
 }
 
 /// 拼合归档段与实时段：实时段的物理行号统一加上归档前缀长度
