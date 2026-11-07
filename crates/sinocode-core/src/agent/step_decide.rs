@@ -827,6 +827,10 @@ impl AgentLoop {
         if classification == StepClassification::Final
             && self.state.compaction_tolerance_remaining > 0
             && !task_fully_done
+            // 2026-11-07 实测：模型已给出 <summary-start> 最终结论却被"压缩后
+            // 继续任务"拖回循环 3+ 轮（结论-压缩-结论，重复验证烧 token）。
+            // 最后一条 assistant 已是结论块时不再强制续行，走正常停止路径。
+            && !Self::tail_message_already_concluded(&self.messages)
         {
             self.state.compaction_tolerance_remaining -= 1;
             info!(

@@ -270,6 +270,91 @@ impl AgentLoop {
     ///
     /// 返回 (pending_count, in_progress_count, completed_count, total_count)
     /// 如果没有找到 todo_write 工具调用，返回 (0, 0, 0, 0)
+    /// 压缩注入点用的「压缩前已给出最终结论」判定（2026-11-07 23:05 会话实测：
+    /// 模型给出 `<summary-start>` 结论后压缩，注入的"不要认为任务已完成"把已收尾
+    /// 的任务拖回循环——结论-压缩-结论往复 3+ 轮，重复读文件/跑测试烧 token）。
+    ///
+    /// 判定口径：**最后一条** assistant 消息含 `<summary-start>`（含下划线方言，
+    /// 与前端隐藏集/方言归一同源）即视为已收尾——按本项目约定 summary 块是
+    /// 最终结论的唯一标志，中途不出现。
+    pub(super) fn tail_message_already_concluded(messages: &[ChatMessage]) -> bool {
+        messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant")
+            .map(|m| {
+                let t = m.content.as_text();
+                t.contains("<summary-start>") || t.contains("<summary_start>")
+            })
+            .unwrap_or(false)
+    }
+
+    /// 压缩后的继续提醒文案。`already_concluded=false` 走既有强制续行口径；
+    /// `true` 走"已收尾"口径——目标注入保留（防失忆），但把"必须继续完成、
+    /// 不要认为任务已完成"换成"核对后直接收尾、不要重新验证"，
+    /// 并由调用方把容忍计数清零走正常停止路径。
+    pub(super) fn post_compaction_continue_reminder(
+        already_concluded: bool,
+        original_task_goal: &str,
+        compacted_summary: &str,
+        progress_summary: &str,
+    ) -> String {
+        let mut msg = String::new();
+        if !original_task_goal.is_empty() {
+            msg.push_str(&format!(
+                "=== 原始用户任务目标 ===\n{}\n\n",
+                original_task_goal
+            ));
+        }
+        if already_concluded {
+            msg.push_str(&format!(
+                r#"<system-reminder>
+你的对话上下文刚被自动压缩（接近 Token 上限）。
+重要：压缩前你**已经给出过最终结论**（<summary-start> 块）。
+压缩保留了以下摘要（你自己在上文所写）：
+
+=== 压缩前进展摘要 ===
+{}
+=== 压缩前进展摘要（结束） ===
+
+=== 系统确定性进度摘要 ===
+{}
+
+请对照"原始用户任务目标"自查：若压缩摘要与最近消息显示该结论已完整覆盖目标
+（结论是在压缩前刚刚写出的，通常如此），直接简要重申结论并结束本轮——
+**不要重新读取文件、不要重复运行测试或验证**（压缩前已完成）。
+仅当摘要中存在明确未完成的挂起工作项时才继续执行。
+</system-reminder>"#,
+                compacted_summary, progress_summary
+            ));
+        } else {
+            msg.push_str(&format!(
+                r#"<system-reminder>
+你的对话上下文刚被自动压缩（接近 Token 上限）。
+上面的"原始用户任务目标"是你最初收到的完整任务，是硬性目标，必须继续完成、不得偏离。
+压缩保留了以下摘要（你自己在上文所写，代表压缩前的完整进展）：
+
+=== 压缩前进展摘要 ===
+{}
+=== 压缩前进展摘要（结束） ===
+
+=== 系统确定性进度摘要 ===
+{}
+
+请根据以上"原始任务目标 + 压缩摘要 + 系统进度摘要 + 最近的工具结果"继续执行任务。
+不要因为"看不到之前的完整对话"就认为任务已完成。
+特别注意：摘要、进度摘要或任务目标中若提到"待执行"、"计划执行"、"下一步"
+或任何挂起工作项，必须先执行，不能跳过。
+最终的任务总结必须准确反映你本次为该任务目标实际完成的工作，
+不得输出与任务目标无关的通用结束语。
+只有确认所有用户需求已满足、所有代码修改均已验证成功，才可以停止。
+</system-reminder>"#,
+                compacted_summary, progress_summary
+            ));
+        }
+        msg
+    }
+
     pub(super) fn extract_todo_write_status(&self) -> (usize, usize, usize, usize) {
         // v1.0.322：权威来源改为 state.task_step_statuses——它只在模型真正调用
         // todo_write 工具时由 sync_task_steps_from_todo_write 同步。

@@ -1899,38 +1899,17 @@ impl AgentLoop {
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| progress_summary.clone());
-            let mut forced_continue_msg = String::new();
-            if !original_task_goal.is_empty() {
-                forced_continue_msg.push_str(&format!(
-                    "=== 原始用户任务目标 ===\n{}\n\n",
-                    original_task_goal
-                ));
-            }
-            forced_continue_msg.push_str(&format!(
-                r#"<system-reminder>
-你的对话上下文因连续多次压缩后被强制截断（仅保留系统提示与最近消息）。
-上面的"原始用户任务目标"是你最初收到的完整任务，是硬性目标，必须继续完成、不得偏离。
-以下是压缩前保留的进展摘要与系统进度摘要：
-
-=== 压缩前进展摘要 ===
-{}
-=== 压缩前进展摘要（结束） ===
-
-=== 系统确定性进度摘要 ===
-{}
-
-请根据以上"原始任务目标 + 压缩摘要 + 系统进度摘要 + 最近的工具结果"继续执行任务。
-不要因为"看不到之前的完整对话"就认为任务已完成。
-特别注意：摘要、进度摘要或任务目标中若提到"待执行"、"计划执行"、"下一步"
-或任何挂起工作项，必须先执行，不能跳过。
-最终的任务总结必须准确反映你本次为该任务目标实际完成的工作，
-不得输出与任务目标无关的通用结束语。
-只有确认所有用户需求已满足、所有代码修改已验证成功，才可以停止。
-</system-reminder>"#,
-                compacted_summary_text, progress_summary
-            ));
+            // 已收尾口径（同下方常规压缩注入点）：压缩前已给出 <summary-start>
+            // 结论时，"必须继续完成"是错误指令——结论-压缩-结论循环的根因。
+            let already_concluded = Self::tail_message_already_concluded(&self.messages);
+            let forced_continue_msg = Self::post_compaction_continue_reminder(
+                already_concluded,
+                &original_task_goal,
+                &compacted_summary_text,
+                &progress_summary,
+            );
             self.messages.push(ChatMessage::user(forced_continue_msg));
-            self.state.compaction_tolerance_remaining = 3;
+            self.state.compaction_tolerance_remaining = if already_concluded { 0 } else { 3 };
             self.stop_reminder_injected = false;
 
             // 压缩完成，回到 BuildingPrompt
@@ -2173,43 +2152,26 @@ impl AgentLoop {
         // (2) 确定性的进度摘要（含未完成任务/关键文件）。
         // LLM 摘要可能改写/弱化任务目标，而这两个来源是确定性的、不随模型波动，
         // 能保证压缩后模型仍能准确回忆"最初要做什么"，从而让最终总结与任务相关。
-        let mut forced_continue_msg = String::new();
-        if !original_task_goal.is_empty() {
-            forced_continue_msg.push_str(&format!(
-                "=== 原始用户任务目标 ===\n{}\n\n",
-                original_task_goal
-            ));
-        }
-        forced_continue_msg.push_str(&format!(
-            r#"<system-reminder>
-你的对话上下文刚被自动压缩（接近 Token 上限）。
-上面的"原始用户任务目标"是你最初收到的完整任务，是硬性目标，必须继续完成、不得偏离。
-压缩保留了以下摘要（你自己在上文所写，代表压缩前的完整进展）：
-
-=== 压缩前进展摘要 ===
-{}
-=== 压缩前进展摘要（结束） ===
-
-=== 系统确定性进度摘要 ===
-{}
-
-请根据以上"原始任务目标 + 压缩摘要 + 系统进度摘要 + 最近的工具结果"继续执行任务。
-不要因为"看不到之前的完整对话"就认为任务已完成。
-特别注意：摘要、进度摘要或任务目标中若提到"待执行"、"计划执行"、"下一步"
-或任何挂起工作项，必须先执行，不能跳过。
-最终的任务总结必须准确反映你本次为该任务目标实际完成的工作，
-不得输出与任务目标无关的通用结束语。
-只有确认所有用户需求已满足、所有代码修改均已验证成功，才可以停止。
-</system-reminder>"#,
-            compacted_summary_text, progress_summary_before
-        ));
+        //
+        // 2026-11-07 实测（23:05 会话）：模型给出 <summary-start> 结论后压缩，
+        // 无条件的"继续任务"提醒把已收尾的任务拖回"结论-压缩-结论"循环 3+ 轮
+        // （每轮重复读文件/跑测试/重写结论，成倍烧 token）。已收尾时改用
+        // "核对后收尾"口径，并把容忍计数清零——正常停止路径立即生效。
+        let already_concluded = Self::tail_message_already_concluded(&self.messages);
+        let forced_continue_msg = Self::post_compaction_continue_reminder(
+            already_concluded,
+            &original_task_goal,
+            &compacted_summary_text,
+            &progress_summary_before,
+        );
         self.messages.push(ChatMessage::user(forced_continue_msg));
 
         // R21-FIX-003: 压缩后增加 3 次"额外容忍次数"——在此期间 should_continue 的
         // stop_reminder 检查被豁免，给 LLM 足够机会回忆起挂起任务并继续工作。
         // 这解决了"压缩后 LLM 返回纯文本总结 → stop_reminder 给 1 次自省机会 →
         // 第二次还是纯文本就 break"的问题。
-        self.state.compaction_tolerance_remaining = 3;
+        // 已收尾时容忍归零：结论-压缩-结论循环的根因就是这 3 次强制续行。
+        self.state.compaction_tolerance_remaining = if already_concluded { 0 } else { 3 };
 
         // 重置停止提醒标志，让 should_continue 逻辑可以再次生效
         self.stop_reminder_injected = false;

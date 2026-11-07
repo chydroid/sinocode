@@ -673,6 +673,62 @@ fn test_strip_empty_link_refs_single_bracket() {
 ///
 /// v1.0.160 起把合法配对的 `<summary-start>`/`</summary-end>` 一并剥离，
 /// 导致会话重载后前端无法识别任务总结（分隔线/标题/卡片样式全部丢失）。
+/// 压缩注入点的「压缩前已收尾」判定（2026-11-07 23:05 会话实证：结论-
+/// 压缩-结论循环的根因是注入不看压缩前状态）。口径：最后一条 assistant
+/// 含 <summary-start>（含下划线方言）即真。
+#[test]
+fn test_tail_message_already_concluded() {
+    use sinocode_models::types::ChatMessage;
+    // 结论在最后一条 assistant：真
+    let msgs = vec![
+        ChatMessage::user("任务"),
+        ChatMessage::assistant(
+            "<summary-start>
+## 结论
+完成
+</summary-end>",
+        ),
+    ];
+    assert!(AgentLoop::tail_message_already_concluded(&msgs));
+    // 下划线方言：真
+    let dialect = vec![ChatMessage::assistant(
+        "正文
+<summary_start>",
+    )];
+    assert!(AgentLoop::tail_message_already_concluded(&dialect));
+    // 中途结论不算（其后还有 assistant 正文）
+    let mid = vec![
+        ChatMessage::assistant("<summary-start>结论"),
+        ChatMessage::assistant("后续正文"),
+    ];
+    assert!(!AgentLoop::tail_message_already_concluded(&mid));
+    // 无 assistant 消息：假
+    let none = vec![ChatMessage::user("x")];
+    assert!(!AgentLoop::tail_message_already_concluded(&none));
+}
+
+/// 已收尾口径的提醒文案：不再出现"必须继续完成/不要认为任务已完成"，
+/// 改为"核对后直接收尾、不要重新验证"；常规口径文案保持原样。
+#[test]
+fn test_post_compaction_continue_reminder_concluded_variant() {
+    let goal = "TUI快捷键任务";
+    let compacted = "已完成快捷键修改";
+    let progress = "关键文件 keymap.rs";
+    let normal = AgentLoop::post_compaction_continue_reminder(false, goal, compacted, progress);
+    assert!(normal.contains("必须继续完成、不得偏离"), "常规口径不变");
+    assert!(normal.contains("不要因为"));
+    assert!(normal.contains(goal), "目标注入保留（防失忆）");
+    let concluded = AgentLoop::post_compaction_continue_reminder(true, goal, compacted, progress);
+    assert!(
+        concluded.contains("已经给出过最终结论"),
+        "已收尾口径如实告知"
+    );
+    assert!(!concluded.contains("必须继续完成、不得偏离"));
+    assert!(!concluded.contains("不要因为"));
+    assert!(concluded.contains("不要重新读取文件"), "禁止重复验证");
+    assert!(concluded.contains(goal), "目标注入保留");
+}
+
 /// 缺 `/` 的闭标签形态（`<summary-end>`，实证 2026-11-07 TUI 裸显报告）：
 /// 方言归一折成规范 `</summary-end>`，走「保护首个、剥其余」既有逻辑。
 #[test]
@@ -2880,6 +2936,77 @@ async fn test_run_todo_write_emits_task_steps_event() {
     if let Some((steps, current)) = task_steps_events.last() {
         assert_eq!(*current, steps.len(), "任务完成时所有步骤应标记为完成");
     }
+}
+
+/// v1.0.559 回归：「继续」是同一任务的中途续跑，不能清空任务计划。
+///
+/// 会话实证：6 步计划做到第 2 步（进度条 1/6），用户发「继续」后后端把
+/// task_steps 清空，后续 5 项全部做完也没有任何 TaskSteps 事件，
+/// 进度条永远停在 1/6。续跑轮次必须保留计划，并在正常收尾时补发全完成事件。
+#[tokio::test]
+async fn test_run_continuation_preserves_task_steps_and_finishes_all() {
+    let provider = MockProvider::new_with_text_response("## 任务完成\n已完成");
+    let mut agent = create_test_agent(provider);
+    let steps: Vec<String> = (1..=6).map(|i| format!("步骤{i}")).collect();
+    agent.state.task_steps = steps.clone();
+    // 上一轮把 6 项都做完了，但 task_current 还停在 1（与事故现场一致）
+    agent.state.task_step_statuses = vec!["completed".to_string(); 6];
+    agent.state.task_current = 1;
+
+    let mut event_rx = agent.subscribe().unwrap();
+    let handle = tokio::spawn(async move { agent.run("继续".to_string()).await });
+
+    let mut task_events: Vec<(Vec<String>, usize)> = Vec::new();
+    while let Some(event) = event_rx.recv().await {
+        match event {
+            AgentStreamEvent::TaskSteps { steps, current } => task_events.push((steps, current)),
+            AgentStreamEvent::Done { .. } => break,
+            _ => {}
+        }
+    }
+    handle.await.unwrap().expect("run 应成功");
+
+    let (last_steps, last_current) = task_events.last().expect("续跑收尾应补发 TaskSteps 事件");
+    assert_eq!(last_steps.len(), 6, "续跑不应清空上一轮建立的计划");
+    assert_eq!(*last_current, 6, "续跑完成后进度应同步为 6/6");
+    assert!(
+        task_events.iter().all(|(s, _)| s.len() == 6),
+        "续跑期间不应出现空清单事件: {:?}",
+        task_events
+    );
+}
+
+/// v1.0.559 回归：真正的新任务开始时清空旧计划，并显式通知前端。
+///
+/// 旧实现只清后端状态、不发事件，前端进度条会一直挂着上一个任务的清单。
+#[tokio::test]
+async fn test_run_new_task_clears_task_steps_and_notifies_frontend() {
+    let provider = MockProvider::new_with_text_response("## 任务完成\n已完成");
+    let mut agent = create_test_agent(provider);
+    agent.state.task_steps = (1..=6).map(|i| format!("步骤{i}")).collect();
+    agent.state.task_step_statuses = vec!["completed".to_string(); 6];
+    agent.state.task_current = 6;
+
+    let mut event_rx = agent.subscribe().unwrap();
+    let handle = tokio::spawn(async move { agent.run("做点别的".to_string()).await });
+
+    let mut task_events: Vec<(Vec<String>, usize)> = Vec::new();
+    while let Some(event) = event_rx.recv().await {
+        match event {
+            AgentStreamEvent::TaskSteps { steps, current } => task_events.push((steps, current)),
+            AgentStreamEvent::Done { .. } => break,
+            _ => {}
+        }
+    }
+    handle.await.unwrap().expect("run 应成功");
+
+    assert!(
+        task_events
+            .iter()
+            .any(|(steps, current)| steps.is_empty() && *current == 0),
+        "新任务开始时应发空清单事件清空前端进度: {:?}",
+        task_events
+    );
 }
 
 /// 标记为空或未闭合时忽略

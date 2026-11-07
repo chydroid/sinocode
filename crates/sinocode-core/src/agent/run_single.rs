@@ -658,7 +658,12 @@ impl AgentLoop {
                 // 若任务树已全部完成，说明收尾总结无需再被续行拖回，直接结束。
                 let task_fully_done = self.task_tree.total_count() > 0
                     && self.task_tree.completed_count() >= self.task_tree.total_count();
-                if self.state.compaction_tolerance_remaining > 0 && !task_fully_done {
+                if self.state.compaction_tolerance_remaining > 0
+                    && !task_fully_done
+                    // 同 step_decide：最后一条 assistant 已是 <summary-start>
+                    // 结论块时不再强制续行（结论-压缩-结论循环的根因之一）
+                    && !Self::tail_message_already_concluded(&self.messages)
+                {
                     self.state.compaction_tolerance_remaining -= 1;
                     info!(
                         "压缩后容忍计数器递减至 {}，强制注入 continue 提醒",
