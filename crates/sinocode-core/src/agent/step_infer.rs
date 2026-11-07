@@ -285,6 +285,8 @@ impl AgentLoop {
             // 响应后按**实际模型**发（见下方 late_route_info 同步处）。
             self.last_inference_model = Some(model.clone());
             let mut request = ChatRequest::new(model, self.messages.clone());
+            request = request.with_prompt_cache_key(self.prompt_cache_key());
+            request = request.with_prompt_cache_key(self.prompt_cache_key());
 
             // 如果有可用工具且默认 provider 支持工具调用，则附加工具定义
             // 使用锁定的工具快照以保持 prompt cache 命中率

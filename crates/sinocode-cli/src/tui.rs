@@ -429,6 +429,9 @@ fn preview_signature(cards: &[ToolCallStatus]) -> (usize, usize, usize) {
 
 /// 应用状态
 pub struct App {
+    /// 缓存路由键（每实例稳定）：随请求发给 provider，把同会话请求路由到
+    /// 同一缓存区（OpenAI prompt_cache_key / Anthropic metadata.user_id）
+    cache_key: String,
     // ── 输入状态 ──
     /// 当前输入文本
     input: String,
@@ -838,6 +841,13 @@ impl App {
             cursor_position: 0,
             messages: Vec::new(),
             archived_messages: Vec::new(),
+            cache_key: {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                format!("sinocode-tui-{nanos:x}")
+            },
             system_prompt: None,
             current_output: String::new(),
             current_thinking: String::new(),
@@ -1128,6 +1138,8 @@ impl App {
         let gate = PermissionGateSettings::from_agent_config(&self.config.agent);
         // 沙箱守卫随循环带入：执行前检查与 GUI 同一管线
         let sandbox_guard = self.sandbox_guard.clone();
+        // 缓存路由键：spawn 块外克隆（async move 捕获 &mut self 会破坏 Send）
+        let cache_key = self.cache_key.clone();
         let handle = tokio::spawn(async move {
             run_agent_loop(
                 provider,
@@ -1135,6 +1147,7 @@ impl App {
                 tools,
                 messages,
                 model_name,
+                cache_key,
                 max_output_tokens,
                 max_iterations,
                 reasoning_effort,
@@ -3682,6 +3695,7 @@ async fn run_agent_loop(
     tools: Vec<ToolDefinition>,
     mut messages: Vec<ChatMessage>,
     model_name: String,
+    cache_key: String,
     max_output_tokens: u32,
     max_iterations: usize,
     reasoning_effort: Option<ReasoningEffort>,
@@ -3810,6 +3824,7 @@ async fn run_agent_loop(
         }
 
         let mut request = ChatRequest::new(&model_name, messages.clone());
+        request = request.with_prompt_cache_key(cache_key.clone());
         if !tools.is_empty() && provider.supports_tools() {
             request = request.with_tools(std::sync::Arc::clone(&tools));
         }

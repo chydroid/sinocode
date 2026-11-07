@@ -3268,6 +3268,7 @@ impl ContextManager {
         ];
 
         let request = ChatRequest {
+            prompt_cache_key: None,
             model: model.to_string(),
             messages: summary_messages,
             tools: None, // 摘要任务严禁工具

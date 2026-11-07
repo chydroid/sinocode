@@ -262,6 +262,7 @@ impl AgentLoop {
             memory_checkpoint: None,
             cancellation_token,
             session_id: None,
+            cache_key: std::sync::OnceLock::new(),
             watched_backgrounds: std::collections::HashSet::new(),
             goal_evaluator,
             mcp_watchdog_handles: Vec::new(),
@@ -313,6 +314,26 @@ impl AgentLoop {
     /// 应在 `run` 之前调用。会话结束时调用 `forget_session` 清理注册项。
     pub fn set_session_id(&mut self, session_id: impl Into<String>) {
         self.session_id = Some(session_id.into());
+    }
+
+    /// 缓存路由键（每实例稳定，惰性生成；优先取 session_id）
+    ///
+    /// OpenAI 协议发 `prompt_cache_key`、Anthropic 协议发 `metadata.user_id`：
+    /// 相同键的请求被路由到同一缓存区，同会话逐轮前缀高度重合，
+    /// 输入缓存命中率随之提升（键跨实例不同，不牺牲不同会话间的隔离）。
+    pub(crate) fn prompt_cache_key(&self) -> String {
+        self.cache_key
+            .get_or_init(|| match self.session_id.as_deref() {
+                Some(s) if !s.trim().is_empty() => format!("sinocode-session-{s}"),
+                _ => {
+                    let nanos = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    format!("sinocode-{nanos:x}")
+                }
+            })
+            .clone()
     }
 
     /// 获取当前状态

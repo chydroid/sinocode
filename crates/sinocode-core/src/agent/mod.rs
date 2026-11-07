@@ -2932,6 +2932,12 @@ pub struct AgentLoop {
     /// 未设置时（None），跳过注册，保持向后兼容。
     session_id: Option<String>,
 
+    /// 缓存路由键（惰性生成，每实例稳定）：OpenAI `prompt_cache_key` /
+    /// Anthropic `metadata.user_id`。同会话逐轮请求的前缀高度重合，稳定键
+    /// 让 provider 把请求路由到同一缓存区，提升输入缓存命中率。
+    /// 优先取 session_id；缺省按实例创建时间生成。
+    cache_key: std::sync::OnceLock<String>,
+
     /// 已挂接后台看护的命令后台进程 ID 集合（防同一 id 重复 spawn 看护任务）。
     ///
     /// 每次 `maybe_spawn_background_watch` 为某个 `background_id` 启动看护任务时

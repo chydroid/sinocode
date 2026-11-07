@@ -244,8 +244,7 @@ impl ModelProvider for OpenAiProvider {
 
         // 缓存路由键（prompt_cache_key）：相同 key 的请求被路由到同一缓存区域，
         // 提升前缀缓存命中率。三档门控见 `resolve_prompt_cache_key`。
-        if let Some(cache_key) =
-            self.resolve_prompt_cache_key(request.prompt_cache_key.as_deref())
+        if let Some(cache_key) = self.resolve_prompt_cache_key(request.prompt_cache_key.as_deref())
         {
             body["prompt_cache_key"] = serde_json::json!(cache_key);
         }
@@ -1261,5 +1260,79 @@ impl ModelProvider for OllamaProvider {
 
     fn config(&self) -> &ProviderConfig {
         self.inner.config()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::ProviderConfig;
+
+    fn cfg(base_url: &str, extra: &[(&str, &str)]) -> ProviderConfig {
+        let mut c = ProviderConfig::openai("test");
+        c.base_url = base_url.to_string();
+        for (k, v) in extra {
+            c.extra.insert(k.to_string(), v.to_string());
+        }
+        c
+    }
+
+    /// 三档门控（对标 Pi promptCacheKeyMode）：auto 仅官方域、enabled 放行、
+    /// disabled 从不发；请求级键优先于配置级键。
+    #[test]
+    fn resolve_prompt_cache_key_gating() {
+        let req_key = Some("sinocode-session-abc");
+
+        // auto（缺省）+ 官方域名：发请求级键
+        let p = OpenAiProvider::new(cfg("https://api.openai.com/v1", &[])).unwrap();
+        assert_eq!(
+            p.resolve_prompt_cache_key(req_key).as_deref(),
+            Some("sinocode-session-abc")
+        );
+
+        // auto + 非 official + 无配置键：不发（兼容网关不认识该字段）
+        let p = OpenAiProvider::new(cfg("https://open.bigmodel.cn/api/paas/v4", &[])).unwrap();
+        assert_eq!(p.resolve_prompt_cache_key(req_key), None);
+
+        // auto + 非 official + 显式配置键：放行（用户知情），请求级键优先
+        let p = OpenAiProvider::new(cfg(
+            "https://open.bigmodel.cn/api/paas/v4",
+            &[("prompt_cache_key", "cfg-key")],
+        ))
+        .unwrap();
+        assert_eq!(
+            p.resolve_prompt_cache_key(req_key).as_deref(),
+            Some("sinocode-session-abc")
+        );
+
+        // enabled：非官方域也发
+        let p = OpenAiProvider::new(cfg(
+            "https://open.bigmodel.cn/api/paas/v4",
+            &[("prompt_cache_key_mode", "enabled")],
+        ))
+        .unwrap();
+        assert_eq!(
+            p.resolve_prompt_cache_key(req_key).as_deref(),
+            Some("sinocode-session-abc")
+        );
+
+        // disabled：官方域也不发
+        let p = OpenAiProvider::new(cfg(
+            "https://api.openai.com/v1",
+            &[("prompt_cache_key_mode", "disabled")],
+        ))
+        .unwrap();
+        assert_eq!(p.resolve_prompt_cache_key(req_key), None);
+
+        // 请求键缺失时回落配置级键（enabled）
+        let p = OpenAiProvider::new(cfg(
+            "https://open.bigmodel.cn/api/paas/v4",
+            &[
+                ("prompt_cache_key_mode", "enabled"),
+                ("prompt_cache_key", "cfg-key"),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(p.resolve_prompt_cache_key(None).as_deref(), Some("cfg-key"));
     }
 }

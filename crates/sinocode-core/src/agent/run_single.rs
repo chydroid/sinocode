@@ -314,6 +314,7 @@ impl AgentLoop {
             // 构建推理请求
             let model = self.model_name().to_string();
             let mut request = ChatRequest::new(&model, self.messages.clone());
+            request = request.with_prompt_cache_key(self.prompt_cache_key());
 
             // 使用锁定的工具快照以保持 prompt cache 命中率
             let tools_snapshot = self.tool_definitions().await;
@@ -827,6 +828,8 @@ impl AgentLoop {
                     extended_thinking: request.extended_thinking.clone(),
                     reasoning_effort: request.reasoning_effort,
                     cancel_token: Some(self.cancellation_token.clone()),
+                    // 续传重建的请求同样携带会话稳定缓存路由键
+                    prompt_cache_key: Some(self.prompt_cache_key()),
                 }
             };
 

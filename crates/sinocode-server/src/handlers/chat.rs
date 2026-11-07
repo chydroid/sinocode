@@ -257,7 +257,10 @@ pub async fn chat(
                 if !model_tools.is_empty() && provider.supports_tools() {
                     chat_request = chat_request.with_tools(std::sync::Arc::clone(&model_tools));
                 }
-                let chat_request = chat_request.with_max_tokens(provider.max_output_tokens());
+                let chat_request = chat_request
+                    .with_max_tokens(provider.max_output_tokens())
+                    // 会话稳定键：同会话逐轮请求路由到同一缓存区
+                    .with_prompt_cache_key(session_id_clone.clone());
 
                 // 尝试推理（非流式，便于处理工具调用）
                 let response = match provider.chat(chat_request).await {
