@@ -53,14 +53,16 @@ fn clip(text: &str, max: usize) -> String {
 
 /// 变更行的色条样式（§9.22：Claude Code 同款整行底色条）
 ///
-/// 前景按底色挑：绿底配黑字、红底配白字——标准终端调色板里这两种组合
-/// 对比度最高（`Color::Red` 的亮度低，黑字会糊）。不用 `Color::Indexed`
-/// （仓库约定：只用标准 16 色，避免终端自定义调色板把语义色映射错）。
-fn change_bar_style(added: bool) -> Style {
+/// 背景取 256 色盘的深绿/深红（22/52）而不是标准 16 色的 `Green`/`Red`：
+/// 标准盘的这两种底色在多数终端偏亮，整行铺开很刺眼，而 16 色里没有更暗
+/// 的红绿可选。前景统一白色——深底上黑字对比度不足，两种颜色也不统一。
+///
+/// 卡片与右侧全量 Diff 面板共用，保证同一份变更在两处看起来一致。
+pub(super) fn change_bar_style(added: bool) -> Style {
     if added {
-        Style::default().fg(Color::Black).bg(Color::Green)
+        Style::default().fg(Color::White).bg(Color::Indexed(22))
     } else {
-        Style::default().fg(Color::White).bg(Color::Red)
+        Style::default().fg(Color::White).bg(Color::Indexed(52))
     }
 }
 
@@ -563,7 +565,7 @@ mod tests {
             "行号应右对齐显示: {joined}"
         );
 
-        // 新增行整行绿底、删除行整行红底（色条是 Claude Code 的标志性样式）
+        // 新增行整行深绿底、删除行整行深红底（色条是 Claude Code 的标志性样式）
         let added_row = rows
             .iter()
             .find(|r| text_of(r).contains("new1();"))
@@ -572,8 +574,11 @@ mod tests {
             .iter()
             .find(|r| text_of(r).contains("old();"))
             .expect("删除行");
-        assert_eq!(added_row.spans[1].style.bg, Some(Color::Green));
-        assert_eq!(removed_row.spans[1].style.bg, Some(Color::Red));
+        assert_eq!(added_row.spans[1].style.bg, Some(Color::Indexed(22)));
+        assert_eq!(removed_row.spans[1].style.bg, Some(Color::Indexed(52)));
+        // 两种底色统一白字
+        assert_eq!(added_row.spans[1].style.fg, Some(Color::White));
+        assert_eq!(removed_row.spans[1].style.fg, Some(Color::White));
 
         // 色条收成矩形：同段里每行的总宽度一致
         let bar_width = |r: &CachedRow| -> usize { UnicodeWidthStr::width(text_of(r).as_str()) };

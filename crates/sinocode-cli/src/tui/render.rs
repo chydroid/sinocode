@@ -1537,8 +1537,8 @@ fn render_diff_panel(f: &mut Frame, area: Rect, app: &App) {
         .iter()
         .map(|dl| {
             let style = match dl.line_type {
-                DiffLineType::Added => Style::default().fg(Color::Green),
-                DiffLineType::Removed => Style::default().fg(Color::Red),
+                DiffLineType::Added => super::render_card::change_bar_style(true),
+                DiffLineType::Removed => super::render_card::change_bar_style(false),
                 DiffLineType::Header => Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
@@ -1547,7 +1547,17 @@ fn render_diff_panel(f: &mut Frame, area: Rect, app: &App) {
                     .fg(Color::DarkGray)
                     .add_modifier(Modifier::ITALIC),
             };
-            Line::from(Span::styled(&dl.content, style))
+            // 色条补齐到面板内宽，收成矩形——与卡片色条同一视觉；超宽内容
+            // 折行后仍带底色（折行继承 span 样式）
+            let text = match dl.line_type {
+                DiffLineType::Added | DiffLineType::Removed => {
+                    let pad = (inner.width as usize)
+                        .saturating_sub(UnicodeWidthStr::width(dl.content.as_str()));
+                    format!("{}{}", dl.content, " ".repeat(pad))
+                }
+                _ => dl.content.clone(),
+            };
+            Line::from(Span::styled(text, style))
         })
         .collect();
 

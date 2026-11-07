@@ -261,10 +261,10 @@ pub fn print_diff_preview(text: &str) {
 
 // ── 执行后变更展示（§9.22：REPL 对齐 TUI 卡片 / Claude Code 的 Update 样式）──
 
-/// 变更行色条：新增绿底黑字、删除红底白字
-const BG_ADDED: &str = "\x1b[30;42m";
-/// 变更行色条：删除红底白字
-const BG_REMOVED: &str = "\x1b[37;41m";
+/// 变更行色条：新增深绿底白字（256 色 22，与 TUI 卡片同款）
+const BG_ADDED: &str = "\x1b[38;5;15;48;5;22m";
+/// 变更行色条：删除深红底白字（256 色 52，与 TUI 卡片同款）
+const BG_REMOVED: &str = "\x1b[38;5;15;48;5;52m";
 /// 变更行号列（色条内偏暗）
 const FG_BAR_DIM: &str = "\x1b[2m";
 

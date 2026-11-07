@@ -1465,6 +1465,52 @@ fn diff_panel_shows_focused_card_diff() {
     );
 }
 
+/// 面板色条与卡片同款：新增深绿底、删除深红底，两者都是白字
+#[test]
+fn diff_panel_change_bars_use_card_style() {
+    let mut a = app();
+    a.side_panel = SidePanel::Diff;
+    a.diff_content = vec![
+        DiffLine {
+            content: "old line".to_string(),
+            line_type: DiffLineType::Removed,
+            line_no: None,
+        },
+        DiffLine {
+            content: "new line".to_string(),
+            line_type: DiffLineType::Added,
+            line_no: None,
+        },
+    ];
+
+    let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+    terminal
+        .draw(|f| {
+            render::ui(f, &a);
+        })
+        .unwrap();
+    let buf = terminal.backend().buffer();
+
+    let cell_of = |needle: &str| -> Option<ratatui::buffer::Cell> {
+        for y in 0..20u16 {
+            let row: String = (0..60u16).map(|x| buf[(x, y)].symbol()).collect();
+            if let Some(byte) = row.find(needle) {
+                // 边框是宽 1 的制表符但占 3 字节，按字符数列号
+                let x = row[..byte].chars().count() as u16;
+                return Some(buf[(x, y)].clone());
+            }
+        }
+        None
+    };
+
+    let added = cell_of("new line").expect("面板应显示新增行");
+    assert_eq!(added.bg, Color::Indexed(22));
+    assert_eq!(added.fg, Color::White);
+    let removed = cell_of("old line").expect("面板应显示删除行");
+    assert_eq!(removed.bg, Color::Indexed(52));
+    assert_eq!(removed.fg, Color::White);
+}
+
 /// 无聚焦卡片：回落全局面板（§9.12 旧行为不变）
 #[test]
 fn diff_panel_without_focus_falls_back_to_global() {
