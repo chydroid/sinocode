@@ -4203,6 +4203,49 @@ async fn restore_rebuilds_tool_cards_for_persisted_calls() {
     assert!(card.success);
     assert_eq!(card.result_full, "文件内容");
 }
+/// 结论块渲染：方言与缺 `/` 的残缺变体也全部隐藏（实证 2026-11-07：
+/// 模型输出 `<summary-end>` 裸显——渲染层对变体自兜底，同时救旧历史回放）
+#[test]
+fn markdown_hides_summary_tag_dialect_variants() {
+    let mut app = test_app();
+    let md = "过程。
+<summary_start>
+结论正文。
+<summary-end>
+</summary_end>
+</summary-start>";
+    app.messages = vec![sinocode_models::types::ChatMessage::assistant(md)];
+    app.chat_cache.doc = super::chat_doc::build(&app, 60);
+    let joined: String = app
+        .chat_cache
+        .doc
+        .rows
+        .iter()
+        .map(|r| {
+            r.spans
+                .iter()
+                .map(|s| s.text.as_ref())
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        );
+    for bad in [
+        "<summary-end>",
+        "</summary_end>",
+        "</summary-start>",
+        "<summary_start>",
+    ] {
+        assert!(!joined.contains(bad), "变体 {bad} 不应渲染: {joined}");
+    }
+    assert!(joined.contains("结论正文。"), "正文保留: {joined}");
+    // 下划线 start 也画分隔线（与规范 start 同待遇）
+    assert!(joined.contains("══"), "start 变体应画分隔线: {joined}");
+}
+
 /// 结论块渲染：summary 标记不外显；结论前有「空行 + 绿色双线」；
 /// 标题/无序列表/加粗/行内代码要被解析成样式，不原样输出。
 #[test]

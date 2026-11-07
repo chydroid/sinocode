@@ -673,6 +673,42 @@ fn test_strip_empty_link_refs_single_bracket() {
 ///
 /// v1.0.160 起把合法配对的 `<summary-start>`/`</summary-end>` 一并剥离，
 /// 导致会话重载后前端无法识别任务总结（分隔线/标题/卡片样式全部丢失）。
+/// 缺 `/` 的闭标签形态（`<summary-end>`，实证 2026-11-07 TUI 裸显报告）：
+/// 方言归一折成规范 `</summary-end>`，走「保护首个、剥其余」既有逻辑。
+#[test]
+fn test_strip_empty_link_refs_normalizes_slashless_end_tag() {
+    // 模型把闭标签写成开标签形态：折成规范闭标签，不残留开形态
+    let input = "<summary-start>
+## 任务完成
+功能已实现
+<summary-end>";
+    let cleaned = AgentLoop::strip_empty_link_refs(input);
+    assert!(
+        !cleaned.contains("<summary-end>"),
+        "缺斜杠变体不应残留: {cleaned}"
+    );
+    assert_eq!(
+        cleaned.matches("</summary-end>").count(),
+        1,
+        "应恰好一个规范闭标签: {cleaned}"
+    );
+    assert!(cleaned.contains("功能已实现"), "正文保留");
+
+    // 下划线缺斜杠变体同样折算成规范形态；无 start 的游离闭标签由既有
+    // 「保护首个闭标签」逻辑保留（v1.0.197 契约），前端隐藏集负责不渲染
+    let input2 = "正文
+<summary_end>";
+    let cleaned2 = AgentLoop::strip_empty_link_refs(input2);
+    assert!(
+        !cleaned2.contains("<summary_end>") && !cleaned2.contains("<summary-end>"),
+        "缺斜杠开形态不应残留: {cleaned2}"
+    );
+    assert!(
+        cleaned2.contains("</summary-end>"),
+        "已折成规范闭标签: {cleaned2}"
+    );
+}
+
 /// 修复后应：保留首个合法配对，剥离残缺变体与多余重复标签。
 #[test]
 fn test_strip_empty_link_refs_keeps_summary_tags() {

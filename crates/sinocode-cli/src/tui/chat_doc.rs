@@ -172,9 +172,7 @@ pub(super) fn build_live(app: &App, width: usize, msg_index_base: usize) -> Chat
                     // spinner 帧随 animation_frame 选取：帧号变化 → 签名变化 →
                     // sync_chat_cache 重建实时段 → 重绘，动画就转起来了。
                     // 用 braille 帧（⠋⠙⠹…），与 spinner.rs 同源。
-                    let frames: &[&str] = &[
-                        "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏",
-                    ];
+                    let frames: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
                     let frame = frames[(app.animation_frame % frames.len() as u64) as usize];
                     format!(" {}", frame)
                 } else {
@@ -327,7 +325,12 @@ fn push_message_rows(
                     let focused = app.focused_card.as_deref() == Some(card.call_id.as_str());
                     // 记录卡片首行：聚焦滚动联动按它把卡片滚进视口
                     card_rows.push((card.call_id.clone(), lines.len()));
-                    lines.extend(render_card::card_rows(card, expanded, focused, app.diff_full));
+                    lines.extend(render_card::card_rows(
+                        card,
+                        expanded,
+                        focused,
+                        app.diff_full,
+                    ));
                 }
             }
         }
@@ -417,8 +420,11 @@ fn push_markdown_lines(lines: &mut Vec<CachedRow>, text: &str, t: &Theme, width:
             // 结论块边界：`<summary-start>` / `</summary-end>` 是模型给最终
             // 结论打的标记，标记本身不渲染——开头处画「空行 + 绿色双线」，
             // 把结论和上面的任务过程隔开。
+            // 隐藏集覆盖方言与缺 `/` 的残缺形态（实证 2026-11-07：模型输出
+            // `<summary-end>` 裸显——归一化折成规范闭标签只救新会话，旧历史
+            // 回放与流式半程仍会看到，渲染层必须自兜底）。
             let tline = line.trim();
-            if tline == "<summary-start>" {
+            if tline == "<summary-start>" || tline == "<summary_start>" {
                 lines.push(CachedRow::empty());
                 lines.push(CachedRow::styled(
                     Style::default().fg(t.ok),
@@ -428,7 +434,15 @@ fn push_markdown_lines(lines: &mut Vec<CachedRow>, text: &str, t: &Theme, width:
                 i += 1;
                 continue;
             }
-            if tline == "</summary-end>" {
+            if matches!(
+                tline,
+                "</summary-end>"
+                    | "</summary_end>"
+                    | "<summary-end>"
+                    | "<summary_end>"
+                    | "</summary-start>"
+                    | "</summary_start>"
+            ) {
                 i += 1;
                 continue;
             }

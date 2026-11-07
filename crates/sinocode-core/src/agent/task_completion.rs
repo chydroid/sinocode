@@ -961,24 +961,41 @@ impl AgentLoop {
     ///
     /// 绝不影响有文本的正常链接 `[文本](url)` 或图片 `![alt](url)`。
     /// 同时移除 U+FFFC 并折叠连续空行。
-    /// 归一化任务总结标签方言：下划线变体 → 规范连字符变体。
+    /// 归一化任务总结标签方言：下划线变体、**缺 `/` 的闭标签形态** → 规范连字符变体。
     ///
-    /// 实证（2026-10-22 21:39 会话 session_202610222138388990000，claude-opus-4-8）：
+    /// 实证一（2026-10-22 21:39 会话 session_202610222138388990000，claude-opus-4-8）：
     /// 提示词约定 `<summary-start>`/`</summary-end>`，模型却输出
     /// `<summary_start>`/`</summary_end>`，因清洗链路只匹配连字符标签而原样落盘、
     /// 前端裸显。这里在统一清洗入口折成规范标签，去重/闭合兜底/前端总结卡片
     /// 识别即可复用既有逻辑。
+    ///
+    /// 实证二（2026-11-07，TUI 用户报告「完成任务后有 `<summary-end>` 暴露」）：
+    /// 模型把闭标签写成**开标签形态**（缺 `/` 的 `<summary-end>`）。它既不被
+    /// 方言归一认识，也不被前端隐藏集（只认 `</summary-end>`）覆盖——
+    /// `normalize_final_summary` 的未闭合兜底还会再补一个规范闭标签，
+    /// 残缺行与规范行并存入史，前端裸显。折成规范闭标签后，既有
+    /// 「保护首个 `</summary-end>`、剥其余/残缺」逻辑自然接管。
+    ///
+    /// 安全性：`<summary-end`（含缺 `>` 的残缺）不是 `</summary-end>` 的子串
+    /// （后者 `s` 前多一个 `/`），整串 replace 不会误伤规范闭标签；部分残缺
+    /// 形态折成 `</summary-end` 后走既有残缺剥离。
     pub(super) fn normalize_summary_tag_dialect(content: &str) -> String {
-        if !content.contains("summary_") {
+        if !content.contains("summary") {
             return content.to_string();
         }
         content
             .replace("<summary_start>", "<summary-start>")
             .replace("</summary_start>", "</summary-start>")
             .replace("</summary_end>", "</summary-end>")
+            // 缺 `/` 的闭标签形态（连字符与下划线两种写法）
+            .replace("<summary-end>", "</summary-end>")
+            .replace("<summary_end>", "</summary-end>")
+            // 残缺（缺 `>`）变体：折成闭标签残缺形态，交给既有残缺剥离
             .replace("<summary_start", "<summary-start")
             .replace("</summary_start", "</summary-start")
             .replace("</summary_end", "</summary-end")
+            .replace("<summary_end", "</summary-end")
+            .replace("<summary-end", "</summary-end")
     }
 
     /// ——以下为标签去重辅助（v1.0.197）：仅保留 `tag` 首次出现，移除其余重复出现。
