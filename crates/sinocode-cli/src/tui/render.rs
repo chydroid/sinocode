@@ -892,7 +892,7 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) -> InputView {
 const BAR_FOCUSED_DEFAULT: &str =
     " ❯卡片  Enter/Space:展开/收起  o/O:切卡片  Esc:取消聚焦  ↑↓:滚动";
 const BAR_NORMAL_DEFAULT: &str =
-    " ↑↓:滚动  PgUp/Dn:翻页  Home/End:首尾  o/O:卡片  Tab:面板  Ctrl+L:清屏  i:编辑  q:退出";
+    " ↑↓:滚动  PgUp/Dn:翻页  Ctrl+Home/End:首尾  o/O:卡片  Tab:面板  Ctrl+L:清屏  i:编辑  q:退出";
 const BAR_EDITING_DEFAULT: &str =
     " Enter:发送  Ctrl+G:外部编辑  Tab:补全/面板  ↑↓:移行/历史  Ctrl+W/K/U/Y/Z:编辑  Esc:退";
 
@@ -1480,7 +1480,17 @@ fn render_diff_panel(f: &mut Frame, area: Rect, app: &App) {
                 .as_deref()
                 .map(|p| format!(" {}", p))
                 .unwrap_or_default();
-            (format!(" Diff ·{target} {} ", if app.diff_full { "·全量" } else { "·截断" }), card.diff.as_slice())
+            (
+                format!(
+                    " Diff ·{target} {} ",
+                    if app.diff_full {
+                        "·全量"
+                    } else {
+                        "·截断"
+                    }
+                ),
+                card.diff.as_slice(),
+            )
         }
         Some(_) => {
             let block = Block::default()
@@ -1497,7 +1507,14 @@ fn render_diff_panel(f: &mut Frame, area: Rect, app: &App) {
             return;
         }
         None => (
-            format!(" Diff 预览 {} ", if app.diff_full { "·全量" } else { "·截断" }),
+            format!(
+                " Diff 预览 {} ",
+                if app.diff_full {
+                    "·全量"
+                } else {
+                    "·截断"
+                }
+            ),
             app.diff_content.as_slice(),
         ),
     };

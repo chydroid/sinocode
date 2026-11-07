@@ -2547,9 +2547,13 @@ impl App {
             self.scroll_up(self.page_step());
         } else if self.keymap.is(&key, TuiAction::PageDown) {
             self.scroll_down(self.page_step());
+        } else if self.keymap.is(&key, TuiAction::LineStart) {
+            self.move_line_start();
+        } else if self.keymap.is(&key, TuiAction::LineEnd) {
+            self.move_line_end();
         } else if self.keymap.is(&key, TuiAction::ScrollToTop) {
-            // 编辑态同样响应 Home/End：此前只在 Normal 分支处理，编辑态按 End
-            // 落到 `_ => {}` 被吞掉——右下角「↓ End:最新」提示看得见却按不动。
+            // 编辑态下 Ctrl+Home / Ctrl+End 仍回到对话首尾；未加修饰的
+            // Home/End 已交给 LineStart/LineEnd 处理输入行首尾。
             self.scroll_to_top();
         } else if self.keymap.is(&key, TuiAction::ScrollToBottom) {
             self.follow_to_bottom();
@@ -2635,6 +2639,25 @@ impl App {
         } else {
             self.scroll_down(1);
         }
+    }
+
+    /// Home：光标到当前逻辑行行首（多行输入按 `\n` 分界；行中时回到本行开头）
+    fn move_line_start(&mut self) {
+        self.clear_input_selection();
+        let cursor = self.cursor_position.min(self.input.len());
+        let start = self.input[..cursor].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        self.cursor_position = tui_edit::snap_out_of_marker(&self.input, start);
+    }
+
+    /// End：光标到当前逻辑行行尾（多行输入按 `\n` 分界；行中时到本行末尾）
+    fn move_line_end(&mut self) {
+        self.clear_input_selection();
+        let cursor = self.cursor_position.min(self.input.len());
+        let end = self.input[cursor..]
+            .find('\n')
+            .map(|i| cursor + i)
+            .unwrap_or(self.input.len());
+        self.cursor_position = tui_edit::snap_out_of_marker(&self.input, end);
     }
 
     /// Ctrl+←：退回上一个词的起点（落进占位符内部时收到标记起点）
@@ -2746,9 +2769,20 @@ impl App {
                 self.open_completion_menu();
             }
         }
+        // `/` 作为整行第一个字符输入 → 立即弹出斜杠命令菜单（Claude Code 同款）。
+        // 后续字母走 `handle_completion_key` 的 Char 分支实时过滤；菜单默认选中
+        // 第 1 项，Enter 应用并放行发送，即「回车直接执行第一项命令」。
+        // 行中间的 `/`（如 `src/main`）不触发，避免打断路径输入。
+        if c == '/' {
+            let cursor = self.cursor_position.min(self.input.len());
+            if cursor == 1 && self.input.starts_with('/') {
+                self.open_completion_menu();
+            }
+        }
     }
 
-    /// 打开当前 token 的补全菜单（不写输入；`@` 触发入口，Tab 走 `try_complete`）
+    /// 打开当前 token 的补全菜单（不写输入；行首 `/` 与 `@` 是自动触发入口，
+    /// Tab 走 `try_complete`）
     fn open_completion_menu(&mut self) {
         let cursor = self.cursor_position.min(self.input.len());
         let (start, end) = complete::token_span(&self.input, cursor);

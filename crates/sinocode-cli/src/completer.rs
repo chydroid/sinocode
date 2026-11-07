@@ -1,7 +1,9 @@
 // =============================================================================
 // SinoCode CLI - Rustyline 补全器
 // =============================================================================
-// 为终端交互提供斜杠命令（slash command）的 Tab 补全。
+// 为终端交互提供斜杠命令（slash command）补全：Tab 展开/循环候选，
+// 输入过程中用内联 hint 提示首个匹配命令；回车时若仍是命令前缀，
+// 直接按首个匹配命令提交（与 TUI 下拉的 Enter 语义一致）。
 //
 // 特性：
 // 1. 内置命令补全（/help, /model, /exit 等）
@@ -15,6 +17,7 @@ use rustyline::highlight::Highlighter;
 use rustyline::hint::Hinter;
 use rustyline::validate::Validator;
 use rustyline::Helper;
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 /// CLI 专属分发分支（不在核心 `SlashCommand` 枚举里的命令）
@@ -122,6 +125,29 @@ impl SlashCommandCompleter {
         }
         cmds
     }
+
+    /// 取出「命令名阶段」的输入：整行以 `/` 开头且还没有空格（未进入参数）。
+    ///
+    /// 非 `/` 开头或带空格的 `/model gpt` 都不算，返回 `None`。
+    fn slash_query<'a>(&self, line: &'a str) -> Option<&'a str> {
+        if !line.starts_with('/') || line.contains(char::is_whitespace) {
+            return None;
+        }
+        Some(line)
+    }
+
+    /// 首个匹配命令；已精确命中某个命令时返回 `None`（无需补全）。
+    ///
+    /// REPL 的 Enter 语义：用户只输入了命令前缀（如 `/h`）时，回车直接执行
+    /// 第一项匹配命令（与 TUI 下拉一致）；精确命令 / 带参数的行原样提交。
+    pub fn first_match(&self, line: &str) -> Option<String> {
+        let query = self.slash_query(line)?;
+        let first = self
+            .all_candidates()
+            .into_iter()
+            .find(|cmd| cmd.starts_with(query))?;
+        (first != query).then_some(first)
+    }
 }
 
 impl Default for SlashCommandCompleter {
@@ -170,13 +196,30 @@ impl Completer for SlashCommandCompleter {
 impl Hinter for SlashCommandCompleter {
     type Hint = String;
 
-    fn hint(&self, _line: &str, _pos: usize, _ctx: &rustyline::Context<'_>) -> Option<Self::Hint> {
-        // 不提供内联提示（避免干扰用户输入）
-        None
+    /// 行内 ghost 提示（rustyline 无法逐键弹候选列表，用内联提示近似 Claude 的
+    /// 「边输入边提示」）：输入 `/` 或命令前缀时，把首个匹配命令的剩余部分
+    /// 以暗色跟在光标后；Tab 仍可展开完整候选列表。
+    fn hint(&self, line: &str, pos: usize, _ctx: &rustyline::Context<'_>) -> Option<Self::Hint> {
+        // 只在光标位于行尾时提示，避免在行中编辑时显示误导性的后缀
+        if pos != line.len() {
+            return None;
+        }
+        let query = self.slash_query(line)?;
+        let first = self
+            .all_candidates()
+            .into_iter()
+            .find(|cmd| cmd.starts_with(query))?;
+        (first != query).then(|| first[query.len()..].to_string())
     }
 }
 
-impl Highlighter for SlashCommandCompleter {}
+impl Highlighter for SlashCommandCompleter {
+    /// hint 与正文同色时容易被误认为已输入内容；显式染成暗灰。
+    /// rustyline 只在终端启用颜色时调用本方法，重定向输出时不会带转义序列。
+    fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
+        Cow::Owned(format!("\x1b[90m{hint}\x1b[0m"))
+    }
+}
 
 impl Validator for SlashCommandCompleter {}
 
@@ -332,6 +375,33 @@ mod tests {
         let (_, candidates) = completer.complete("/help", 5, &ctx).unwrap();
         let help_count = candidates.iter().filter(|c| c.as_str() == "/help").count();
         assert_eq!(help_count, 1);
+    }
+
+    #[test]
+    fn first_match_expands_incomplete_command_only() {
+        let completer = SlashCommandCompleter::new();
+        assert_eq!(completer.first_match("/hel").as_deref(), Some("/help"));
+        assert_eq!(completer.first_match("/help"), None, "精确命令应原样提交");
+        assert_eq!(completer.first_match("/model gpt"), None, "参数阶段不补全");
+        assert_eq!(completer.first_match("hello"), None);
+        assert_eq!(completer.first_match("/zzz"), None);
+        assert!(
+            completer.first_match("/").is_some(),
+            "只输入 / 应按第一项展开"
+        );
+    }
+
+    #[test]
+    fn hint_shows_rest_of_first_match_at_line_end() {
+        let completer = SlashCommandCompleter::new();
+        let history = DefaultHistory::new();
+        let ctx = make_ctx(&history);
+        let hint = completer.hint("/hel", 4, &ctx).expect("应给出内联提示");
+        assert_eq!(format!("/hel{hint}"), "/help");
+        assert_eq!(completer.hint("/help", 5, &ctx), None, "精确命中不提示");
+        assert_eq!(completer.hint("/hel", 2, &ctx), None, "光标不在行尾不提示");
+        assert_eq!(completer.hint("/model gpt", 10, &ctx), None);
+        assert_eq!(completer.hint("hello", 5, &ctx), None);
     }
 
     #[test]

@@ -462,9 +462,30 @@ impl AgentLoop {
         // v1.0.322：重置上个任务的 todo 清单状态。否则旧任务的 task_step_statuses 会跨
         // 用户轮次残留，导致新任务（未使用 todo_write）仍被注入旧进度提示、Goal Gate 误报
         // 有待完成项。step_build_prompt 会同步清除历史注入的进度消息。
-        self.state.task_steps.clear();
-        self.state.task_step_statuses.clear();
-        self.state.task_current = 0;
+        //
+        // v1.0.559：但「继续 / continue / go on」不是新任务，而是同一任务的中途续跑。
+        // 此时清空计划会同时造成两处不一致：
+        //   ① 前端进度条没有收到清空事件，仍显示上一轮的旧进度；
+        //   ② 后端 task_steps 已空，本次 run 正常结束时的「全部勾选」补发被跳过，
+        //      进度条永远停在旧数字（会话实证：6 步计划做到第 2 步，用户发「继续」，
+        //      后续 5 项全部完成后进度条仍是 1/6）。
+        // 因此续跑轮次保留计划，让 todo_write / 收尾补发继续刷新真实进度。
+        // 真正的「新任务」仍然清空，并显式通知前端，避免留下僵尸进度条。
+        if !crate::session_store::is_continuation_prompt(&user_message) {
+            let had_task_steps = !self.state.task_steps.is_empty();
+            self.state.task_steps.clear();
+            self.state.task_step_statuses.clear();
+            self.state.task_current = 0;
+            if had_task_steps {
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::TaskSteps {
+                        steps: Vec::new(),
+                        current: 0,
+                    })
+                    .await;
+            }
+        }
 
         // 保存用户输入，供路由器使用
         self.last_user_input = Some(user_message.clone());

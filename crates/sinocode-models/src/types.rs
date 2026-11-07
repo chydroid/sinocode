@@ -694,10 +694,7 @@ impl ChatRequest {
 
     /// 设置可用工具
     /// 设置工具列表（接受 `Vec` 或 `Arc<Vec<_>>`，内部零拷贝共享）
-    pub fn with_tools(
-        mut self,
-        tools: impl Into<std::sync::Arc<Vec<ToolDefinition>>>,
-    ) -> Self {
+    pub fn with_tools(mut self, tools: impl Into<std::sync::Arc<Vec<ToolDefinition>>>) -> Self {
         self.tools = Some(tools.into());
         self
     }

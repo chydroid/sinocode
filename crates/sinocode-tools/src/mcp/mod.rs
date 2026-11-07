@@ -976,9 +976,10 @@ impl StdioMcpClient {
                 // 按 id 暂存到 early_responses，对方拿锁后即可取回。
                 let resp_id = response.get("id");
                 if !resp_id.map_or(false, |v| jsonrpc_id_matches(v, id)) {
-                    if let Some(other_id) = resp_id.and_then(|v| v.as_u64().or_else(|| {
-                        v.as_str().and_then(|s| s.parse::<u64>().ok())
-                    })) {
+                    if let Some(other_id) = resp_id.and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                    }) {
                         let mut stash = self.early_responses.lock().await;
                         // 已超时/被丢弃的请求不会再来取回响应，若不加约束这些条目会
                         // 随 McpServer 生命周期常驻内存（单条可能是大体积工具结果）。
@@ -1049,11 +1050,7 @@ impl StdioMcpClient {
             // 验证响应 ID 与请求 ID 匹配（兼容数字与字符串两种 id 形态）
             if let Some(resp_id) = response.id {
                 if !jsonrpc_id_matches(&resp_id, id) {
-                    tracing::warn!(
-                        "MCP 响应 ID 不匹配: 请求 id={}, 响应 id={}",
-                        id,
-                        resp_id
-                    );
+                    tracing::warn!("MCP 响应 ID 不匹配: 请求 id={}, 响应 id={}", id, resp_id);
                 }
             }
 

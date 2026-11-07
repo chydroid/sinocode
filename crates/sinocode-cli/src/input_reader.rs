@@ -97,7 +97,17 @@ impl InputReader {
                     match cmd {
                         ReadCmd::Readline(prompt) => {
                             let ev = match rl.readline(&prompt) {
-                                Ok(line) => ReadEv::Line(line),
+                                Ok(mut line) => {
+                                    // 与 TUI 下拉对齐：用户只输入了命令前缀（`/`、`/h`）
+                                    // 就回车时，直接执行第一项匹配命令；精确命令、带参数
+                                    // 的行（`/model gpt`）和普通输入原样提交。
+                                    if let Some(expanded) =
+                                        rl.helper().and_then(|h| h.first_match(&line))
+                                    {
+                                        line = expanded;
+                                    }
+                                    ReadEv::Line(line)
+                                }
                                 Err(ReadlineError::Interrupted) => ReadEv::Interrupted,
                                 Err(ReadlineError::Eof) => ReadEv::Eof,
                                 Err(err) => ReadEv::Failed(format!("{:?}", err)),

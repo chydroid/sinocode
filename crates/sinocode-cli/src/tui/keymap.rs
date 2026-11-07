@@ -54,6 +54,10 @@ pub(crate) enum TuiAction {
     // ── Editing ──
     Send,
     InsertNewline,
+    /// 光标到当前逻辑行行首（Home）
+    LineStart,
+    /// 光标到当前逻辑行行尾（End）
+    LineEnd,
     MoveLineUp,
     MoveLineDown,
     QuitEditing,
@@ -95,6 +99,8 @@ impl TuiAction {
             ToggleCardExpand => "toggle_card_expand",
             Send => "send",
             InsertNewline => "insert_newline",
+            LineStart => "line_start",
+            LineEnd => "line_end",
             MoveLineUp => "move_line_up",
             MoveLineDown => "move_line_down",
             QuitEditing => "quit_editing",
@@ -114,17 +120,18 @@ impl TuiAction {
     pub fn modes(&self) -> ModeSet {
         use TuiAction::*;
         match self {
-            PageUp | PageDown | CyclePanel | TogglePlan | ClearScreen => ModeSet::Both,
+            // Ctrl+Home / Ctrl+End 在普通态与编辑态都要能回到对话首尾
+            PageUp | PageDown | CyclePanel | TogglePlan | ClearScreen | ScrollToTop
+            | ScrollToBottom => ModeSet::Both,
             // ↑↓ 在编辑态归移行（`MoveLineUp/Down`），滚动只属于普通态；
             // 移行到首/末行时的滚动回退是那两个动作自身的行为，不是
             // `scroll_up` 的绑定，故不把 ↑↓ 记在两模式共有上。
-            ScrollUp | ScrollDown | HalfPageUp | HalfPageDown | ScrollToTop | ScrollToBottom
-            | JumpPrevPrompt | JumpNextPrompt | SearchNext | SearchPrev | Quit | EnterEdit
-            | FocusNextCard | FocusPrevCard | ToggleCardExpand | ToggleDiffFull => ModeSet::Normal,
-            Send | InsertNewline | MoveLineUp | MoveLineDown | QuitEditing | WordLeft
-            | WordRight | DeleteWord | KillToEnd | KillToStart | Yank | Undo | ExternalEditor => {
-                ModeSet::Editing
-            }
+            ScrollUp | ScrollDown | HalfPageUp | HalfPageDown | JumpPrevPrompt | JumpNextPrompt
+            | SearchNext | SearchPrev | Quit | EnterEdit | FocusNextCard | FocusPrevCard
+            | ToggleCardExpand | ToggleDiffFull => ModeSet::Normal,
+            Send | InsertNewline | LineStart | LineEnd | MoveLineUp | MoveLineDown
+            | QuitEditing | WordLeft | WordRight | DeleteWord | KillToEnd | KillToStart | Yank
+            | Undo | ExternalEditor => ModeSet::Editing,
         }
     }
 
@@ -155,6 +162,8 @@ impl TuiAction {
             ToggleCardExpand,
             Send,
             InsertNewline,
+            LineStart,
+            LineEnd,
             MoveLineUp,
             MoveLineDown,
             QuitEditing,
@@ -195,6 +204,8 @@ impl TuiAction {
             ToggleCardExpand => "展开/收起聚焦的卡片",
             Send => "发送消息（生成中排队）",
             InsertNewline => "插入换行（多行输入）",
+            LineStart => "光标到行首",
+            LineEnd => "光标到行尾",
             MoveLineUp => "光标上移一行（首行时滚动对话）",
             MoveLineDown => "光标下移一行（末行时滚动对话）",
             QuitEditing => "退出 TUI（编辑模式）",
@@ -410,6 +421,11 @@ impl Keymap {
             ctrl: false,
             alt: false,
         };
+        let ctrl_code = |code: BindingCode| KeyBinding {
+            code,
+            ctrl: true,
+            alt: false,
+        };
 
         let mut set = |action: TuiAction, keys: Vec<KeyBinding>| {
             bindings.insert(action, keys);
@@ -421,8 +437,11 @@ impl Keymap {
         set(TuiAction::ScrollDown, vec![solo(Down)]);
         set(TuiAction::HalfPageUp, vec![ctrl('u')]);
         set(TuiAction::HalfPageDown, vec![ctrl('d')]);
-        set(TuiAction::ScrollToTop, vec![solo(Home)]);
-        set(TuiAction::ScrollToBottom, vec![solo(End)]);
+        // 对话视口首尾：Ctrl+Home / Ctrl+End（Home/End 归输入框行首/行尾）
+        set(TuiAction::ScrollToTop, vec![ctrl_code(Home)]);
+        set(TuiAction::ScrollToBottom, vec![ctrl_code(End)]);
+        set(TuiAction::LineStart, vec![solo(Home)]);
+        set(TuiAction::LineEnd, vec![solo(End)]);
         set(
             TuiAction::JumpPrevPrompt,
             vec![KeyBinding {
@@ -857,9 +876,12 @@ mod tests {
     #[test]
     fn viewport_scroll_defaults_do_not_steal_editing_keys() {
         let map = Keymap::default_map();
-        // 普通态：Home/End 到头/到底，Ctrl+U/Ctrl+D 半页
-        assert!(map.is(&key(KeyCode::Home, false, false), TuiAction::ScrollToTop));
-        assert!(map.is(&key(KeyCode::End, false, false), TuiAction::ScrollToBottom));
+        // 普通态：Ctrl+Home/End 到头/到底，Ctrl+U/Ctrl+D 半页
+        assert!(map.is(&key(KeyCode::Home, true, false), TuiAction::ScrollToTop));
+        assert!(map.is(&key(KeyCode::End, true, false), TuiAction::ScrollToBottom));
+        // 未加修饰的 Home/End 归输入框行首/行尾
+        assert!(map.is(&key(KeyCode::Home, false, false), TuiAction::LineStart));
+        assert!(map.is(&key(KeyCode::End, false, false), TuiAction::LineEnd));
         assert!(map.is(&key(KeyCode::Char('u'), true, false), TuiAction::HalfPageUp));
         assert!(map.is(
             &key(KeyCode::Char('d'), true, false),

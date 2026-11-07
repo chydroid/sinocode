@@ -35,7 +35,7 @@ const ReasoningBlock = memo(
     // 内容用 MarkdownRenderer 渲染（支持思考里的列表/代码块/伪代码等），
     // 但不启 enableSkillInstall（思考里不会有 skill:// 链接）。
     return (
-      <div className="reasoning-block border-l-2 border-accent/40 pl-2.5 py-1 text-xs text-text-secondary bg-surface-active/40 rounded-r-md">
+      <div className="reasoning-block border-l-2 border-accent/40 pl-2.5 py-1 text-sm text-text-secondary bg-surface-active/40 rounded-r-md">
         <div className="leading-[1.6]">
           {showCursor ? (
             <>
@@ -105,7 +105,7 @@ export const ReasoningBlocks = memo(function ReasoningBlocks({
     const tail = stripEmptyLinkRefs(reasoning.slice(-previewLen));
     return (
       <div className="mb-2">
-        <div className="reasoning-block border-l-2 border-accent/40 pl-2.5 py-1 text-xs text-text-secondary bg-surface-active/40 rounded-r-md">
+        <div className="reasoning-block border-l-2 border-accent/40 pl-2.5 py-1 text-sm text-text-secondary bg-surface-active/40 rounded-r-md">
           <div className="flex items-center gap-1 text-2xs font-medium text-text-tertiary select-none uppercase tracking-wide mb-0.5">
             <FiChevronRight className="w-3 h-3" />
             <span>思考过程</span>
@@ -151,7 +151,7 @@ export const ReasoningBlocks = memo(function ReasoningBlocks({
             <div className="text-2xs font-medium text-text-tertiary select-none uppercase tracking-wide mb-0.5">
               思考过程
             </div>
-            <div className="whitespace-pre-wrap break-words text-text-secondary text-xs leading-[1.6]">
+            <div className="whitespace-pre-wrap break-words text-text-secondary text-sm leading-[1.6]">
               {previewText}
             </div>
           </div>

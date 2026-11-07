@@ -149,7 +149,11 @@ pub(super) fn card_rows(
     push_change_diff(
         &mut rows,
         card,
-        if expanded || diff_full { usize::MAX } else { DIFF_CLIP },
+        if expanded || diff_full {
+            usize::MAX
+        } else {
+            DIFF_CLIP
+        },
     );
 
     if !expanded {

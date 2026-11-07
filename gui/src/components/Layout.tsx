@@ -23,6 +23,7 @@ import { useAgent } from "../hooks/useAgent";
 import { useI18n } from "../i18n";
 import type { SessionDetail, AppConfig } from "../types";
 import { AUTO_MODEL_SELECT, AUTO_MODEL_SELECT_LABEL, SETTINGS_TAB_STORAGE_KEY } from "../types";
+import { clampPref, loadStartupLayoutPrefs, saveLayoutPrefs } from "../services/layoutPrefs";
 
 // 面板最小宽度
 const MIN_PANEL_WIDTH = 200;
@@ -38,11 +39,31 @@ const TERMINAL_DEFAULT_HEIGHT = 200;
 type RightPanel = "chat" | "sessionHistory" | "pluginManager" | "memory" | "git" | "agents";
 
 export default function Layout() {
+  // 布局偏好（localStorage）：文件树显隐/宽度、AI 面板宽度、终端高度。
+  // AI 面板折叠状态也持久化，但启动时**不恢复**——初值恒为展开，
+  // 无论上次是否隐藏（产品约定：打开 APP 必须看到 AI 面板）。
+  const [savedLayout] = useState(loadStartupLayoutPrefs);
   // 面板宽度状态
-  const [fileTreeWidth, setFileTreeWidth] = useState(FILE_TREE_DEFAULT_WIDTH);
-  const [chatPanelWidth, setChatPanelWidth] = useState(CHAT_PANEL_DEFAULT_WIDTH);
+  const [fileTreeWidth, setFileTreeWidth] = useState(() =>
+    clampPref(
+      savedLayout.fileTreeWidth,
+      MIN_PANEL_WIDTH,
+      Number.MAX_SAFE_INTEGER,
+      FILE_TREE_DEFAULT_WIDTH
+    )
+  );
+  const [chatPanelWidth, setChatPanelWidth] = useState(() =>
+    clampPref(
+      savedLayout.chatPanelWidth,
+      MIN_CHAT_PANEL_WIDTH,
+      MAX_CHAT_PANEL_WIDTH,
+      CHAT_PANEL_DEFAULT_WIDTH
+    )
+  );
   // 面板折叠状态
-  const [fileTreeCollapsed, setFileTreeCollapsed] = useState(false);
+  const [fileTreeCollapsed, setFileTreeCollapsed] = useState(
+    savedLayout.fileTreeCollapsed ?? false
+  );
   const [rightPanelCollapsed, setRightPanelCollapsed] = useState(false);
   // 纯交互模式：隐藏左侧文件树和中间编辑器，仅显示右侧交互面板（全宽）
   // 从 localStorage 恢复上次的模式状态
@@ -59,7 +80,9 @@ export default function Layout() {
   const [diffViewerVisible, setDiffViewerVisible] = useState(false);
   // 底部面板状态（终端 / 问题）
   const [bottomPanel, setBottomPanel] = useState<"terminal" | "problems" | null>(null);
-  const [terminalHeight, setTerminalHeight] = useState(TERMINAL_DEFAULT_HEIGHT);
+  const [terminalHeight, setTerminalHeight] = useState(() =>
+    clampPref(savedLayout.terminalHeight, 100, Number.MAX_SAFE_INTEGER, TERMINAL_DEFAULT_HEIGHT)
+  );
   // 文件搜索面板状态
   const [showSearchPanel, setShowSearchPanel] = useState(false);
   // 搜索面板初始模式
@@ -70,6 +93,18 @@ export default function Layout() {
   const [diagnostics, setDiagnostics] = useState<DiagnosticItem[]>([]);
   // 命令面板状态
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+
+  // 布局偏好写回：显隐/宽度一变即持久化（拖动时高频，但内容只有几十字节，
+  // localStorage 同步写可接受）。AI 面板折叠状态同样写入，供下次启动判断。
+  useEffect(() => {
+    saveLayoutPrefs({
+      fileTreeCollapsed,
+      fileTreeWidth,
+      chatPanelWidth,
+      rightPanelCollapsed,
+      terminalHeight,
+    });
+  }, [fileTreeCollapsed, fileTreeWidth, chatPanelWidth, rightPanelCollapsed, terminalHeight]);
 
   // Agent 状态（单一实例，与 ChatPanel 共享，避免双实例状态不同步）
   const agent = useAgent();

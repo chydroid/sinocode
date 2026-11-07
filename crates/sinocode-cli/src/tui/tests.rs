@@ -1195,7 +1195,7 @@ fn page_up_and_down_still_scroll_while_editing() {
 }
 
 #[test]
-fn page_half_page_and_home_end_scroll_by_viewport() {
+fn page_half_page_and_ctrl_home_end_scroll_by_viewport() {
     let mut app = test_app();
     let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
     seed_scroll(&mut app, 40, 10); // max_scroll = 30，跟随底部
@@ -1205,8 +1205,8 @@ fn page_half_page_and_home_end_scroll_by_viewport() {
     assert_eq!(app.scroll_offset, 24, "上翻一页 = 视口 10 − 4 行上下文");
     assert!(!app.follow_bottom);
 
-    app.handle_key_event(key(KeyCode::Home), &tx);
-    assert_eq!(app.scroll_offset, 0, "Home 滚到对话开头");
+    app.handle_key_event(ctrl(KeyCode::Home), &tx);
+    assert_eq!(app.scroll_offset, 0, "Ctrl+Home 滚到对话开头");
 
     app.handle_key_event(key(KeyCode::PageDown), &tx);
     assert_eq!(app.scroll_offset, 6, "下翻一页");
@@ -1215,8 +1215,8 @@ fn page_half_page_and_home_end_scroll_by_viewport() {
     app.handle_key_event(key(KeyCode::Up), &tx);
     assert_eq!(app.scroll_offset, 6, "↑ 逐行");
 
-    app.handle_key_event(key(KeyCode::End), &tx);
-    assert_eq!(app.scroll_offset, 30, "End 滚到最新输出");
+    app.handle_key_event(ctrl(KeyCode::End), &tx);
+    assert_eq!(app.scroll_offset, 30, "Ctrl+End 滚到最新输出");
     assert!(app.follow_bottom, "回到底部恢复跟随");
 
     app.handle_key_event(ctrl(KeyCode::Char('u')), &tx);
@@ -1803,6 +1803,51 @@ fn completion_enter_on_slash_falls_through_to_send() {
     app.handle_key_event(key(KeyCode::Enter), &tx);
     assert!(app.completion.is_none(), "应用后菜单关闭");
     assert!(app.input.is_empty(), "斜杠命令应已发送: {}", app.input);
+}
+
+#[test]
+fn slash_opens_command_menu_and_enter_runs_first_match() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.input_mode = InputMode::Editing;
+
+    // 输入 `/`：菜单立即打开，默认选中第 1 项
+    app.handle_key_event(key(KeyCode::Char('/')), &tx);
+    let session = app.completion.as_ref().expect("输入 / 应弹出命令菜单");
+    assert_eq!(session.index, 0, "默认选中第 1 项");
+    assert!(
+        session.candidates.iter().all(|c| c.label.starts_with('/')),
+        "候选应全是斜杠命令: {:?}",
+        session.candidates
+    );
+
+    // 继续输入字母：实时过滤，菜单保持
+    app.handle_key_event(key(KeyCode::Char('h')), &tx);
+    app.handle_key_event(key(KeyCode::Char('e')), &tx);
+    app.handle_key_event(key(KeyCode::Char('l')), &tx);
+    assert_eq!(app.input, "/hel");
+    let session = app.completion.as_ref().expect("有匹配时应保持菜单");
+    assert_eq!(session.index, 0, "过滤后仍默认选中第 1 项");
+    assert_eq!(session.candidates[0].label, "/help", "首个候选应为 /help");
+
+    // Enter：应用第 1 项并直接执行（本地命令，输入清空）
+    app.handle_key_event(key(KeyCode::Enter), &tx);
+    assert!(app.completion.is_none(), "执行后菜单关闭");
+    assert!(app.input.is_empty(), "应已执行 /help: {}", app.input);
+}
+
+#[test]
+fn slash_mid_line_does_not_open_command_menu() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.input_mode = InputMode::Editing;
+    set_input(&mut app, "see ", 4);
+
+    app.handle_key_event(key(KeyCode::Char('/')), &tx);
+    assert!(
+        app.completion.is_none(),
+        "行中间的 / 不应弹出命令菜单（避免打断路径输入）"
+    );
 }
 
 #[test]
@@ -3346,7 +3391,7 @@ fn tab_completion_knows_new_session_commands() {
 }
 
 #[test]
-fn editing_end_returns_to_latest_output() {
+fn editing_ctrl_end_returns_to_latest_output() {
     let mut app = test_app();
     let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
     seed_scroll(&mut app, 40, 10); // max_scroll = 30
@@ -3354,11 +3399,40 @@ fn editing_end_returns_to_latest_output() {
     assert_eq!(app.scroll_offset, 0);
     assert!(!app.follow_bottom);
 
-    // 编辑态（正在输入）按 End：此前落到 `_ => {}` 被吞，右下角提示按不动
+    // 编辑态（正在输入）按 Ctrl+End：回到最新输出（End 本身归行尾）
     app.input_mode = InputMode::Editing;
-    app.handle_key_event(key(KeyCode::End), &tx);
-    assert!(app.follow_bottom, "编辑态 End 应回到最新输出");
+    app.handle_key_event(ctrl(KeyCode::End), &tx);
+    assert!(app.follow_bottom, "编辑态 Ctrl+End 应回到最新输出");
     assert_eq!(app.scroll_offset, app.max_scroll(), "偏移落在文档底部");
+}
+
+#[test]
+fn editing_home_end_move_to_current_line_bounds() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.input_mode = InputMode::Editing;
+    // 两行输入："abc\ndefgh"，光标停在第二行末尾（9）
+    set_input(&mut app, "abc\ndefgh", 9);
+
+    app.handle_key_event(key(KeyCode::Home), &tx);
+    assert_eq!(app.cursor_position, 4, "Home 到当前行行首");
+
+    app.handle_key_event(key(KeyCode::End), &tx);
+    assert_eq!(app.cursor_position, 9, "End 到当前行行尾");
+
+    // 光标在第二行中间：Home/End 都只作用于本行
+    app.cursor_position = 6;
+    app.handle_key_event(key(KeyCode::Home), &tx);
+    assert_eq!(app.cursor_position, 4, "行中 Home 仍到本行行首");
+    app.handle_key_event(key(KeyCode::End), &tx);
+    assert_eq!(app.cursor_position, 9, "行中 End 到本行行尾");
+
+    // 首行同理
+    app.cursor_position = 1;
+    app.handle_key_event(key(KeyCode::Home), &tx);
+    assert_eq!(app.cursor_position, 0, "首行 Home 到缓冲开头");
+    app.handle_key_event(key(KeyCode::End), &tx);
+    assert_eq!(app.cursor_position, 3, "首行 End 停在换行符前");
 }
 
 #[test]

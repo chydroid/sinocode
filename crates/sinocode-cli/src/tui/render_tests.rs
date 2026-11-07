@@ -1147,7 +1147,7 @@ fn shortcut_bar_default_text_under_default_keymap() {
     // 普通态：准确反映默认键位（含滚动族 / 卡片 / 面板 / 编辑 / 退出）
     assert_eq!(
         render::shortcut_bar_text(&a),
-        " ↑↓:滚动  PgUp/Dn:翻页  Home/End:首尾  o/O:卡片  Tab:面板  Ctrl+L:清屏  i:编辑  q:退出"
+        " ↑↓:滚动  PgUp/Dn:翻页  Ctrl+Home/End:首尾  o/O:卡片  Tab:面板  Ctrl+L:清屏  i:编辑  q:退出"
     );
 
     // 编辑态：Tab 现在先补全、Ctrl+G 外部编辑、↑↓ 也翻历史

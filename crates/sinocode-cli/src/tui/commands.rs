@@ -2257,7 +2257,7 @@ fn guidance_text(name: &str, args: &str) -> String {
             if args.is_empty() { "default" } else { args },
             if args.is_empty() { "default" } else { args }
         ),
-        "terminal-setup" => "终端建议：\n  - 使用 Windows Terminal / iTerm2 / kitty 等支持真彩色与 bracketed paste 的终端\n  - Shift+拖拽 使用终端原生选区；Ctrl+Insert 复制应用选区\n  - 若 End/Home 被终端占用，可在 keybindings.json 重绑 scroll_bottom/scroll_top".to_string(),
+        "terminal-setup" => "终端建议：\n  - 使用 Windows Terminal / iTerm2 / kitty 等支持真彩色与 bracketed paste 的终端\n  - Shift+拖拽 使用终端原生选区；Ctrl+Insert 复制应用选区\n  - 若 Ctrl+End/Ctrl+Home 被终端占用，可在 keybindings.json 重绑 scroll_bottom/scroll_top".to_string(),
         "ide" => "SinoCode 当前没有 IDE 扩展，也没有 `--ide` 参数（该标志不存在，照抄会直接报错）。\n可选替代：\n  - 在终端里运行 sinocode --tui\n  - 用 GUI 桌面版（Tauri 应用，自带文件树与编辑器面板）".to_string(),
         "login" => format!(
             "配置 provider 请用 CLI（`provider add` 必须显式传 --name，密钥推荐走环境变量）：\n  sinocode provider add --name {0} --base-url <地址> --model <模型> --api-key-env <环境变量名> --set-default\n  sinocode provider test {0}\n（明文密钥改用 --key-source plaintext --api-key-stdin，需配合 --yes 确认）\n配置完成后重启 TUI 生效。",
