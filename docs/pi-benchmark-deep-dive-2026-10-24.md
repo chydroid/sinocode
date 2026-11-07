@@ -1103,6 +1103,62 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 - **验证**：新增 12 测——`diff_view` 4（统计往返、带行号解析且保留缩进、遇到下一分节即止并标记尾注、无段返回空）、`write_edit` 2（统计不受截断影响、无变化/单行变更口径）、`tui::tests` 2（结果挂 diff 与统计、旧结果按行数回退）、`tui::render_card` 2（折叠默认可见 + 色条等宽、长 diff 折叠截断 vs 展开全量）、`diff_preview` 6（edit/write 两形态、非写文件类跳过、无段返回 None、色条等宽、ANSI 剥离器）。`tui::` **110 项**、`tui::render_card` **10 项**、`diff_preview` **15 项**、`tui_edit::` 13 项全绿；全量门 `cargo test --workspace --lib --bins` **4,084 通过 / 0 失败**；`cargo clippy --workspace --all-targets` 本批文件零告警（余下均为在途历史告警：`session_store/mod.rs` 4、`task/consume.rs` 7、`task/view.rs` 6 等）；`cargo fmt --all -- --check` 零 diff。
 - **已知边界**：①diff 段是整行单色（无词级高亮，§9.20 边界②同源）；②只覆盖 `write_file`/`edit_file`，其它工具（含 `run_command` 里脚本自己改的文件）不产生 diff 段；③超过 `DIFF_PREVIOUS_CONTENT_LIMIT`（4 MiB）的旧文件按空内容算，覆盖时会显示为纯新增；④REPL 的色条宽度按 `BAR_MAX_WIDTH` 封顶，超宽终端不铺满；⑤没有真机渲染回归（同 §9.6–§9.25）。
 
+### 9.27 实施状态：补全候选下拉 + `@` 附件触发——Pi autocomplete SelectList 形态（已完成，待发布）
+
+§11 遗留的「`@`/slash 模糊补全」收口。Pi 的 Tab 补全是**看得见的下拉列表**（SelectList：label + 描述列 + `(n/total)` 滚动指示 + 实时过滤），本项目 v1.0.529 落地的 Tab 补全只能盲循环——用户不知道有哪些候选、`@` 前缀完全不触发。本批对齐 Pi 交互形态：
+
+- **候选池三路**（`tui/complete.rs`）：①斜杠命令（`slash_candidates`，`complete.rs:151`）——候选池直接换 `sinocode_core::slash_catalog::COMMANDS` 单一事实源（旧实现经 `commands::all_names` 绕一圈），右列描述与 `/help` 同源；②`@` 附件（`at_candidates`，`complete.rs:177`）——从工作目录**递归**收集相对路径（深度 ≤8、候选 ≤100、遍历节点 ≤4000 封顶），跳过 `.git`/`node_modules`/`target`/`dist`/`.venv`/`__pycache__`/`.sinocode` 等黑名单（对标 Pi `fd` 默认排除 `.git` 的形态；本仓无 `fd`/`ignore` 依赖，用自写 DFS），query 对**相对路径整体**做子序列匹配（`@src/ma` 命中 `src/main.rs`，对齐 Pi `resolveScopedFuzzyQuery`）；③裸 token 单层路径补全保持 v1.0.529 行为（`token_candidates` 按 `@` 前缀分流，`complete.rs:265`）。
+- **触发与按键**（`tui.rs`）：Tab 打开/循环（`try_complete`，`tui.rs:1755`，应用当前候选并前进——保留旧循环肌肉记忆）；输入 `@` 于 token 起始处自动开菜单（`insert_char`，`tui.rs:2742`；token 中间的 `@`——邮箱——不触发）；菜单打开期间 ↑↓ 移动高亮（不改输入）、Enter 应用（斜杠 token 应用后**放行给发送**——Pi fall-through 语义，与手敲完整命令回车一致）、Esc 关闭、可打印字符与退格**实时过滤**（`refresh_completion`，`tui.rs:1793`）、←→/Home/End 及其余按键关闭菜单后照常分发（`handle_completion_key`，`tui.rs:1816`；拦截点在 `handle_key_event` 编辑分发之前，`tui.rs:2028`）。菜单打开期间 ↑↓ 归候选导航，多行草稿移行先按 Esc——与 Pi 一致。
+- **渲染**（`render.rs` `render_completion_menu`，`render.rs:1563`）：画在输入框上方的对话区底部（`ui()` 里晚于快捷键条 = 覆盖聊天行，先 `Clear` 再画），最多 5 行、超出滚动窗口对准选中项，选中行反色 + 行尾 `(n/total)` 指示，无边框省 2 行给候选本身。
+- **验证**：`complete.rs` 新增 3 测（`@` 递归命中 + 路径整体子序列 + 黑名单跳过、`token_candidates` 分流、斜杠候选带描述）；`tui::tests` 新增 5 测（`@` 打开 + 实时过滤 + 筛空关闭文本保留、↑↓ 移高亮不改输入、Enter 应用非斜杠候选、Enter 斜杠 fall-through 发送（`/h`→Tab→`/help`→Enter 输入清空）、Esc 关闭保留文本）；`tui::render_tests` 新增 3 测（候选 + `(1/2)` 指示进 buffer、滚动窗口对准选中项 `(7/8)`、无会话不画）。既有 2 测按新语义更新（`/rewi` 单候选即弃、`all_names` 直引 slash_catalog）。`tui::` **258 项**、`tui_edit::` **14 项**全绿。
+- **已知边界**：①斜杠**参数**补全未做（Pi `getArgumentCompletions` 需要 per-command 参数提供者，留待有真实命令集需求时再议）；②`@` 递归搜索不读 `.gitignore`（黑名单形态，Pi 走 fd 天然遵守）——大仓库靠 4000 节点封顶兜底；③菜单打开期间 ↑↓ 被候选导航占用（Esc 释放），多行草稿 + `@` 同屏时移行要先关菜单（Pi 同款取舍）；④鼠标点选候选未做（Pi SelectList 支持，本仓输入框鼠标命中已有基建，候选行命中待接）；⑤`@` 候选不显示描述列（路径即 label，Pi 的「basename+全路径」两列在相对路径口径下冗余）。
+
+### 9.28 实施状态：TUI 审批条 specifier 级细授权——`[c]` 只放开这一条命令（已完成，待发布）
+
+§11 遗留的「specifier 级细授权」收口（§9.8 登记的「更细的 specifier 形态留给带命令展示的宽授权对话框」）。此前 TUI 的「始终允许 `[s]`」只能写**工具名级**规则（`run_command`——等于之后所有非危险命令不再问），命令级规则只能用户手敲 `/permissions add allow Bash(git status)`。而规则引擎的 `matches_specifier` 命令 glob 早就支持（`sinocode-tools/src/types.rs:977-1128`）——差的只是界面这一档：
+
+- **决策通道**：`TuiApproval` 新增 `AlwaysCommand(String)`（`tui.rs:213`，载荷是命令原文——决策经 oneshot 通道回后台循环，命令文本必须随决策走）。可用性门与 `[s]` **同一档**（`can_persist_allow`）：specifier 规则同在 allow 列表、同一位次，allow 解不开的拒绝（危险命令/沙箱外/受保护文件/deny）`Tool(command)` 同样解不开——亮出来就是假承诺（与 `[s]`/`[p]`/`[y]` 的诚实性约束同一条尺子）。非命令工具 `command_target=None` 不亮——对它们 `[c]` 与 `[s]` 同义，不多占一个键。
+- **规则写入**（`tui.rs:3956`）：`Tool(command)` 规则经 `runtime::add_persistent_allow_rule` 落 `permissions.json`——该函数参数从 `tool_name` 泛化为 `rule`（`runtime.rs:203`），工具名与 specifier 形态走同一条落盘路径。精确命令匹配（无通配），想放宽用 `/permissions add allow` 手写 glob。本次调用仍按会话级放行（规则下一次 `permission_decision` 才生效，与 `[s]` 同款降级语义）。
+- **审批条展示**（`render.rs`）：键行只放短标签 `[c] 仅这条命令`（`render.rs:643`），授权范围（`Tool(command)` 规则原文）**单独成行**「命令级授权: …」（`approval_bar_content`，`render.rs:499`）——亮键必须亮范围（与 `[p]` 亮可放行路径同理），但长文本进键行会把 `[n]/Esc` 挤下屏。键行折行改**段级原子**换行（`approval_keys_lines`）：键元 `[n]/Esc` 不许在词元中间拆到两行（窄终端下用户看到的是「[n」「]/Esc」两个残片），单段超行宽才段内断开。
+- **沙箱门不受影响**：沙箱分支的持久化走 `approval_rules.json`（`[s]` 分支），`command_target=None` 不亮 `[c]`——两份持久化各管各的门。
+- **验证**：`tui::tests` 新增 1 测 5 断言（亮键回决策且载荷携带命令原文、`can_persist_allow=false` 吞键、非命令工具吞键、`[s]` 不受影响）；`tui::render_tests` 新增 2 测（`[c]` + 「命令级授权」行可见、无 command_target 不亮）；既有 2 测按五键口径更新（「四键同一行」→「键元完整可见」——折行改段原子后窄终端断言依然成立）。`tui::` 258 项全绿；`runtime::` 既有 `add_persistent_allow_rule` 测（临时路径落盘）零改动通过。
+- **已知边界**：①精确匹配（无 `*`）——`git status --short` 与 `git status` 是两条规则，放宽靠手写 glob（Claude Code `Bash(git status:*)` 前缀形态未做，避免「一条按键放开一族命令」的隐式宽授权）；②GUI 的审批面未加同款档位（GUI 有自己的授权对话框，待 GUI 侧对齐）；③`[c]` 写的是 `run_command(cmd)`，`bash`/`shell` 别名工具各写各的规则名——`matches_specifier` 按工具名分发，别名不互通（与 `[s]` 既有口径一致）。
+
+### 9.29 实施状态：外部编辑器收口——展开粘贴标记 + 编辑器命令带参 + 读回归一（已完成，待发布）
+
+§11 遗留的「Ctrl+G 外部编辑器」本体在 v1.0.529 已落地，本批收口三个实测缺口（对齐 Pi `external-editor.ts` 与其 51313540a 修复）：
+
+- **展开粘贴标记**（`open_external_editor`，`tui.rs:1913`）：写入临时文件前先 `pasted.expand(&self.input)`——缓冲里的 `[粘贴 N 行]` 占位符是私用区标记（§9.23），直接落盘用户在编辑器里看到的是乱码字符。展开成原文交给编辑器，读回后即普通文本（占位符不再复原，与 Pi `setText` 清空 pastes Map 同语义；Pi 51313540a「preserve pasted text during editor restoration」同款）。
+- **编辑器命令带参**：`$VISUAL`/`$EDITOR` 按空白切分程序名与参数（`code -w` 此前整串当程序名必然「找不到命令」；Pi 同款切分，带引号路径同不支持——边界如实沿用）。
+- **读回归一**（`tui_edit::normalize_editor_readback`）：①剥 UTF-8 BOM（Windows 记事本「UTF-8 with BOM」档会写，不剥则发给模型的是带 BOM 文本）；②CRLF / 孤立 CR 统一成 LF（记事本等编辑器可能落 CRLF，缓冲里残留 CR 渲染成乱码控制符）；③剥**一个**尾换行（编辑器惯例：文件以换行结尾是格式要求，不算用户输入——两个尾换行=用户真的输了一个空行）。Pi `stripBom(...).replace(/\n$/, "")` 同款三步。
+- **验证**：`tui_edit` 新增 1 测（BOM+CRLF+尾换行、孤立 CR、无尾换行原样、只剥一个尾换行、空文件 7 断言）。启动/挂起/读回失败路径不 spawn 真编辑器，维持既有行为（退出码非 0 草稿保持不变）。
+- **已知边界**：①没有真机编辑器往返回归（notepad/vim 交互无法离屏测）；②`VISUAL`/`EDITOR` 之外的配置键（Pi `settings.externalEditor` 显式覆盖）未做——环境变量已是事实标准；③占位符展开后若编辑器里删掉了大段内容，PasteStore 里的原文条目残留到会话结束（nonce 标签无用户可见影响，无重编号需求——Pi 的块表回收/重编号是为了 `[paste #N]` 序号连续，本项目标签不显示序号）。
+
+### 9.30 实施状态：路径白名单撤销入口——`/permissions paths`（REPL + TUI 共用）（已完成，待发布）
+
+§11 遗留的「白名单撤销 UI」收口（§9.7 登记的「撤销白名单的 UI 入口尚未做」）。`[p]` 授权写进的是 `<项目>/.sinocode/path_allowlist.json`（`path_allowlist::save`），此前只有授权没有撤销——Pi 的 `/trust`「选择即撤销」语义在本项目没有对应物（权限**规则**有 `/permissions remove`，路径白名单没有）：
+
+- **执行器侧**（`sinocode-tools/src/types.rs:1523`）：`ToolContext::unallow_path(pattern)`——与 `allow_path` 同一把归一化尺子（反斜杠→斜杠、去尾分隔符、小写）做**语义匹配**移除：用户敲 `e:/proj/src` 与 `[p]` 授权时存的 `E:/proj/src` 字面不同，按字面比较会「撤不掉」。落盘由调用方负责（与 `allow_path` 分工一致）。
+- **斜杠命令**（`slash/handlers.rs:222`）：`/permissions paths` 列表（快照 + 撤销提示）、`/permissions paths remove <模式>` 撤销 + 就地快照落盘；写盘失败不回滚内存移除（与 `[p]` 授权的降级语义同源——只是下次启动旧条目回来）。REPL 与 TUI 共用同一处理器（TUI 斜杠命令层 `handle_tui_slash` → 同一注册表）。
+- **验证**：`sinocode-tools` 新增 1 测（归一化语义匹配撤销：盘符大小写/分隔符风格/尾分隔符、重复撤销 false、空白模式拒绝）。
+- **已知边界**：①GUI 的路径白名单页未接同款撤销（GUI 有自己的安全页，待 GUI 侧对齐）；②`paths remove` 只按精确归一化匹配，不支持一次撤多条（glob 语义的条目要整个写出来）。
+
+### 9.31 实施状态：模型错误穿 source 链——连接错误带出最深原因（已完成，待发布）
+
+对标 Pi 4c992154d「keep the underlying cause in connection error messages」。reqwest 的顶层 Display 只有「error sending request for url (…)」，真正可诊断的 `connect ECONNREFUSED 127.0.0.1:8080` / DNS 失败 / 超时藏在 hyper 的 source 链底——此前 `HttpError` 的 thiserror Display 只拼 `{0}`，用户与模型看到的错误等于什么都不说：
+
+- **修法**（`sinocode-models/src/error.rs:89`）：`HttpError` 的 Display 改走 `format_error_chain`——沿 `std::error::Error::source` 下探最多 5 层（`ERROR_CHAIN_DEPTH`，`error.rs:82`，与 Pi 同款上限），取链底消息拼「（原因: …）」；链底与顶层同文或无更深层时不重复拼。一处改动覆盖全部展示点（run_loop 的 `format!("{}", e)`、REPL、GUI 经同一 Display）。
+- **验证**：`sinocode-models` 新增 1 测 3 断言（自造两层错误链：链底 ECONNREFUSED 进文案且顶层在前、无 source 不拼、链底同文不重复）。
+- **已知边界**：①只接了 `HttpError` 变体——`ApiError(String)`/`TimeoutError(String)` 等由 provider 层构造的字符串错误，其底层原因在构造点就已丢失（要穿链需在各 provider 的构造点统一换用链式格式化，涉及面大留待后续）；②5 层之外的链继续丢（Pi 同款取舍——极深链通常是重复包装）。
+
+### 9.32 实施状态：search_files 恰达上限不再误报截断（已完成，待发布）
+
+对标 Pi #11747 同源细节（「恰达 limit 不再显示截断提示」）。`execute_grep_fallback` 的旧口径 `truncated = count >= MAX_RESULTS`（5000）在**恰好**收集满时也提示「results may be truncated」——模型读到提示会再花一轮「继续搜索」，用户以为结果不完整，实际一条不缺：
+
+- **修法**（`sinocode-tools/src/executor/list_grep.rs:540,583,595,605`）：三处收集断点从 `>= MAX` 改 `> MAX`（多收集 1 条才能区分「恰好满」与「还有更多」）；汇总处 `truncated = len > MAX`，真超限才 `truncate(MAX)` 并提示确定性措辞「`5000+ matches (limit 5000, 已截断)`」——`+` 号与「已截断」都是定谳信息，不再有「may be」的模糊话术。
+- **验证**：`sinocode-tools` 新增 2 测（恰好 5000 行命中→「5000 matches:」且无截断提示；5001 行→「5000+ matches」+「已截断」）。主路径（内置 ripgrep）无上限提示语，不受影响。
+- **已知边界**：①超限时多读 1 个文件/多扫 1 行（探测成本，5000 条量级可忽略）；②`execute_grep_with_ripgrep` 主路径对 rg 输出无行数上限提示（rg 自身 `--max-count` 语义，另议）；③`execute_list_sessions` 的 limit 语义不在本批（历史列表 UI 层，无截断提示）。
+
 ---
 
 ## 10. 工程化：CI、评测、发布与供应链
@@ -1225,8 +1281,8 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 - Marketplace 可复现安装（ref/SHA/回滚）（**已完成，待 v1.0.505 发布**，见 §7.4 实施状态及尾注收口：依赖解析递归补装 + GUI 来源展示与回滚入口已接线；npm 源仍后置）
 - Hook 结构化协议（**已完成，含 `PreToolUse` 的 `updatedInput` 端到端接线，待 v1.0.505 发布**，见 §7.7 实施状态及尾注收口：补齐 PostCompact/PermissionRequest/PermissionDenied 三个有触发点的生态事件，第二套 core 死引擎已删除）
 - TUI 审批补全（**已完成，待 v1.0.505 发布**，见 §9.4 实施状态；工具卡片化已由 §9.12 完成，diff 卡片化已由 §9.20 完成，卡片→面板联动已由 §9.21 完成）
-- TUI 路径粒度授权 + 路径白名单持久化闭环（**已完成，待 v1.0.505 发布**，见 §9.7 实施状态；撤销白名单的 UI 入口尚未做）
-- TUI「始终允许」落 `permissions.json`（**已完成，待 v1.0.505 发布**，见 §9.8 实施状态；specifier 级细授权尚未做）
+- TUI 路径粒度授权 + 路径白名单持久化闭环（**已完成，待 v1.0.505 发布**，见 §9.7 实施状态；撤销入口已由 §9.30 收口——`/permissions paths remove`，归一化语义匹配，REPL/TUI 共用）
+- TUI「始终允许」落 `permissions.json`（**已完成，待 v1.0.505 发布**，见 §9.8 实施状态；specifier 级细授权已由 §9.28 收口——审批条 `[c]` 写 `Tool(command)` 规则，授权范围单独成行）
 - TUI 审批条四键可用性全部由执行器回答（**已完成，待 v1.0.505 发布**，见 §9.10 实施状态；「运行时授权压过规则 deny」的既有语义已于第二批收紧：deny 高于一切授权，含 full 模式）
 - core AgentLoop 第二套审批落地并入执行器（**已完成，待 v1.0.505 发布**，见 §9.11 实施状态：四处写入点 + 轮末清理全部改走 `approve_once`/`approve_for_session`/`approve_command_for_session` 守卫，`temp_approved_tools` 字段删除）
 - TUI 工具卡片化（**已完成，待 v1.0.505 发布**，见 §9.12 实施状态：按卡聚合 + 折叠/聚焦/展开，渲染层首批单测落在 `tui/render_card.rs`）
@@ -1237,10 +1293,16 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 - 性能档位自动降档链路（**已按「删除不可达采样链」收口**，见 §10.7 尾注收口：`update_profile`/`sample_system`/`PerfPolicy`/采样 FFI 全部移除，档位机制 `set_tier`/`current_tier` 保留；将来需要时再接定时器）
 - TUI 流式期间输入可用 + follow-up 队列（**已完成，待 v1.0.505 发布**，见 §9.5 实施状态；steer 注入运行中循环、默认 REPL 非阻塞输入尚未做）
 - TUI 编辑器第一批（词移动 + kill-ring + undo）（**已完成，待 v1.0.505 发布**，见 §9.6 实施状态）
-- TUI 多行输入缓冲（**已完成，待发布**，见 §9.18：换行键 InsertNewline（Alt+Enter/Ctrl+J）+ 行感知 kill（Emacs 语义）+ 与对话区同管线的折行视口渲染 + 输入框高度自适应；粘贴折叠已由 §9.23 收口（`[粘贴 N 行]` 占位符 + 发送时展开）；↑↓ 移行已由 §9.22 收口；`@`/slash 模糊补全、Ctrl+G 外部编辑器未做）
+- TUI 多行输入缓冲（**已完成，待发布**，见 §9.18：换行键 InsertNewline（Alt+Enter/Ctrl+J）+ 行感知 kill（Emacs 语义）+ 与对话区同管线的折行视口渲染 + 输入框高度自适应；粘贴折叠已由 §9.23 收口（`[粘贴 N 行]` 占位符 + 发送时展开）；↑↓ 移行已由 §9.22 收口；`@`/slash 模糊补全已由 §9.27 收口（候选下拉 + 实时过滤 + `@` 递归附件搜索）、Ctrl+G 外部编辑器已由 §9.29 收口（展开粘贴标记 + 读回归一））
 - TUI 粘贴折叠（**已完成，待发布**，见 §9.23：≥3 行或 ≥800 字节的粘贴折成 `[粘贴 N 行]` 占位符，光标/退格/词移动/移行按整段走，发送时展开为原文；阈值自适应、占位符预览、块表回收未做）
 - TUI 键位配置化（**已完成，待发布**，见 §9.17：普通/编辑两模式共用声明式键位表 + 用户级/项目级 JSON 覆盖 + 冲突检测 + `sinocode hotkeys`；提示条联动已由 §9.17 尾注收口；TUI 内 `/hotkeys`、平台默认表未做）
 - TUI 编辑态 ↑↓ 移行（**已完成，待发布**，见 §9.22：`tui_edit::move_line` 按逻辑行移动、显示宽度对齐列，首/末行回退滚动保住旧能力，`move_line_up`/`move_line_down` 进键位表、编辑态滚动归 PgUp/PgDn，提示条新增 `↑↓:移行` 段；按折行物理行移行与「记忆列」粘性留待 EditorHost 组件层 §9.2 #5）
+- TUI 补全候选下拉 + `@` 附件触发（**已完成，待发布**，见 §9.27：Pi autocomplete SelectList 形态——Tab 循环保留、`@` 递归搜索（黑名单 + 三重封顶）、↑↓ 高亮 / Enter 应用 / 实时过滤 / 斜杠 fall-through；斜杠参数补全与鼠标点选未做）
+- TUI 审批条 specifier 级细授权（**已完成，待发布**，见 §9.28：`[c]` 写 `Tool(command)` 规则落 permissions.json，可用性与 `[s]` 同门（allow 解不开的 specifier 同样解不开），授权范围单独成行；精确匹配、GUI 未对齐）
+- 外部编辑器收口（**已完成，待发布**，见 §9.29：展开粘贴标记进编辑器、`$VISUAL` 带参切分、读回剥 BOM + CRLF 归一 + 单尾换行）
+- 路径白名单撤销入口（**已完成，待发布**，见 §9.30：`/permissions paths` 列表 + remove，`unallow_path` 归一化语义匹配，REPL/TUI 共用）
+- 模型错误穿 source 链（**已完成，待发布**，见 §9.31：`HttpError` Display 沿链下探 5 层带出 `connect ECONNREFUSED …`；字符串变体的构造点穿链留待后续）
+- search_files 恰达上限不再误报截断（**已完成，待发布**，见 §9.32：多探测 1 条定谳，超限改确定性「`5000+ matches (limit 5000, 已截断)`」）
 
 ### P2 补漏（2026-10-26 复查新增 → 本批已收口）
 
@@ -1282,7 +1344,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 
 **另两处正文滞后（方向相反：代码已做、正文没跟）**：§9.2 #5 曾写「自管行类型（零拷贝渲染）未做」，实际 §9.16 已落地（本轮已就地改掉）；§11 P3 仍列「模型协议 compat 配置化」，实际已随 v1.0.505 的 §8.7 落地。
 
-**判定**：「对标规划已全部落地」**现在成立**。P0 全部、P1 六项、P2 非 TUI 与 TUI §9 全部，加上本批复查挖出的五处「写了没接线 / 只接一半」，均已落到生产路径。剩下未做的是报告自己声明刻意后置的项（`@`/slash 模糊补全、Ctrl+G 外部编辑器、TUI 内 `/hotkeys` 与平台默认表、steer 注入运行中循环、REPL 非阻塞输入、EditorHost/StatusBar 组件层、会话 v2 阶段 B/C、白名单撤销 UI、specifier 级细授权、真机按键/绘制投递回归）——这些是明确后置，不是缺口。
+**判定**：「对标规划已全部落地」**现在成立**。P0 全部、P1 六项、P2 非 TUI 与 TUI §9 全部，加上本批复查挖出的五处「写了没接线 / 只接一半」，均已落到生产路径。剩下未做的是报告自己声明刻意后置的项（TUI 内 `/hotkeys` 与平台默认表、steer 注入运行中循环、REPL 非阻塞输入、EditorHost/StatusBar 组件层、会话 v2 阶段 B/C、真机按键/绘制投递回归）——这些是明确后置，不是缺口。原清单里的 `@`/slash 模糊补全、Ctrl+G 外部编辑器、白名单撤销 UI、specifier 级细授权已分别由 §9.27/§9.29/§9.30/§9.28 落地（2026-11-07 批次，同批另含 §9.31 错误穿链与 §9.32 截断提示定谳）。
 
 ---
 
@@ -1435,6 +1497,12 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 | 发布脚本 add -A / 删历史 | **已修正**：精确路径暂存 + 默认保留历史（v1.0.505） |
 | 体积棘轮 | `scripts/check-file-sizes.ps1:36` |
 | 任务图只发首尾两拍、`plan_restart` 未接线 | **已修**（§11 P2 补漏收口）：阶段推进发 `StateChanged`（`crates/sinocode-core/src/agent/tool_execution.rs:225`，阶段名映射 `:241`）、run 入口发 `Checkpoint`（`agent/run_loop.rs:315`）、用户取消发 `AbortRequested`（`agent/run_loop.rs:335`）、会话重开发 `Restarted`（`task/sink.rs:262`）；`plan_restart`（`task/restart.rs:65`）接进 `TaskEventHost::open`（`task/sink.rs:189`，调用点 `:220`），重启恢复推导结果落盘（`task/sink.rs:292` `persist_restart_line`） |
+| `@`/slash 模糊补全只有盲循环、`@` 不触发 | **已收口**（§9.27）：候选下拉 `render_completion_menu`（`crates/sinocode-cli/src/tui/render.rs:1546`，反色选中 + `(n/total)` 指示）、`@` 递归附件搜索 `at_candidates`（`tui/complete.rs:177`，黑名单 + 深度/候选/节点三重封顶）、实时过滤 `refresh_completion`（`tui.rs:1793`）、斜杠 fall-through `apply_selected_candidate`（`tui.rs:1879`）、`@` 触发在 `insert_char`（`tui.rs:2742`） |
+| 审批条无 specifier 级授权 | **已收口**（§9.28）：`TuiApproval::AlwaysCommand(String)`（`tui.rs:213`）、亮键门控 `[c]`（`tui.rs:2080`）、规则写入 `Tool(command)`（`tui.rs:3956` → `runtime.rs:203` 泛化为任意规则串）、授权范围单独成行（`render.rs:499`）、键行折行改段级原子（`render.rs` `approval_keys_lines`） |
+| 外部编辑器写原始缓冲（占位符泄漏进编辑器）、`$VISUAL` 不带参、读回无归一 | **已收口**（§9.29）：写前 `pasted.expand`（`tui.rs:1913`）、程序/参数空白切分、读回 `tui_edit::normalize_editor_readback`（BOM + CRLF + 单尾换行） |
+| 路径白名单只有授权没有撤销 | **已收口**（§9.30）：`ToolContext::unallow_path` 归一化语义匹配（`sinocode-tools/src/types.rs:1523`）、`/permissions paths` 列表 + remove（`slash/handlers.rs:222`） |
+| 连接错误不带原因（reqwest 顶层 Display 只说 error sending request） | **已收口**（§9.31）：`HttpError` Display 走 `format_error_chain` 沿 source 链下探 5 层（`sinocode-models/src/error.rs:89`，`ERROR_CHAIN_DEPTH:82`） |
+| 恰达结果上限误报「may be truncated」 | **已收口**（§9.32）：fallback 三处断点改 `> MAX` 多探测 1 条（`sinocode-tools/src/executor/list_grep.rs:540,583,595`），超限改确定性「`5000+ matches (limit 5000, 已截断)`」 |
 
 ---
 

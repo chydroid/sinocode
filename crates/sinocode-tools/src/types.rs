@@ -1672,7 +1672,10 @@ mod tests {
         assert!(c.unallow_path("e:/proj/src/**"), "小写盘符应能撤掉");
         assert!(!c.is_path_allowlisted("E:/proj/.env"), "撤销后豁免应失效");
 
-        assert!(c.unallow_path("d:/data/file.txt"), "反斜杠/大小写混合应能撤掉");
+        assert!(
+            c.unallow_path("d:/data/file.txt"),
+            "反斜杠/大小写混合应能撤掉"
+        );
         assert!(!c.is_path_allowlisted("D:/data/file.txt"));
         assert!(!c.unallow_path("不存在的条目"), "重复/不存在应返回 false");
         assert!(!c.unallow_path("   "), "空白模式直接拒绝");

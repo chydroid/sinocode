@@ -247,8 +247,17 @@ pub fn at_candidates(query: &str, root: &Path) -> Vec<Candidate> {
 fn at_skipped_dir(name: &str) -> bool {
     matches!(
         name,
-        ".git" | "node_modules" | "target" | "dist" | "build" | ".venv" | "venv" | "__pycache__"
-            | ".sinocode" | ".idea" | ".vscode"
+        ".git"
+            | "node_modules"
+            | "target"
+            | "dist"
+            | "build"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".sinocode"
+            | ".idea"
+            | ".vscode"
     )
 }
 
@@ -343,7 +352,10 @@ mod tests {
         // 目录候选带尾分隔符
         assert!(out.iter().any(|c| c.label == "@src/"), "{out:?}");
         // 根目录名不出现在候选里（相对路径口径）
-        assert!(!out.iter().any(|c| c.label.contains("sinocode-at-")), "{out:?}");
+        assert!(
+            !out.iter().any(|c| c.label.contains("sinocode-at-")),
+            "{out:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

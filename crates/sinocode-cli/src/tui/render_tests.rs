@@ -400,7 +400,11 @@ fn approval_bar_shows_command_level_allow_option() {
     let mut a = app();
     a.pending_approval = Some(pending_with_all_options());
     let (lines, _) = render(&mut a, 100, 24);
-    let joined: String = lines.iter().map(|l| l.as_str()).collect::<Vec<_>>().join("");
+    let joined: String = lines
+        .iter()
+        .map(|l| l.as_str())
+        .collect::<Vec<_>>()
+        .join("");
     assert!(joined.contains("[c]"), "specifier 档应亮键: {joined}");
     // 规则原文是 ASCII（无宽字符填充），按行定位；中文标签走 squeezed
     assert!(
@@ -420,7 +424,11 @@ fn approval_bar_hides_command_level_allow_without_command_target() {
     pending.command_target = None;
     a.pending_approval = Some(pending);
     let (lines, _) = render(&mut a, 100, 24);
-    let joined: String = lines.iter().map(|l| l.as_str()).collect::<Vec<_>>().join("");
+    let joined: String = lines
+        .iter()
+        .map(|l| l.as_str())
+        .collect::<Vec<_>>()
+        .join("");
     assert!(!joined.contains("[c]"), "非命令工具不应亮 [c]: {joined}");
 }
 

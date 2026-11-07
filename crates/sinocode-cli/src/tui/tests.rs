@@ -377,13 +377,7 @@ fn always_command_key_answers_with_the_command_payload() {
 
     // 亮键：持久化门开 + 命令原文在
     let mut app = test_app();
-    let mut answered = push_approval_full(
-        &mut app,
-        None,
-        true,
-        true,
-        Some("npm test".to_string()),
-    );
+    let mut answered = push_approval_full(&mut app, None, true, true, Some("npm test".to_string()));
     app.handle_key_event(key(KeyCode::Char('c')), &tx);
     assert!(app.pending_approval.is_none(), "c 应完成回答");
     assert_eq!(
@@ -396,7 +390,10 @@ fn always_command_key_answers_with_the_command_payload() {
     let mut app = test_app();
     let mut unanswered = push_approval_full(&mut app, None, false, true, Some("npm test".into()));
     app.handle_key_event(key(KeyCode::Char('c')), &tx);
-    assert!(app.pending_approval.is_some(), "can_persist_allow=false 时 c 应被吞");
+    assert!(
+        app.pending_approval.is_some(),
+        "can_persist_allow=false 时 c 应被吞"
+    );
     assert!(unanswered.try_recv().is_err());
 
     // 不亮键二：非命令工具（command_target=None）——`[c]` 与 `[s]` 同义，不重复亮

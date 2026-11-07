@@ -350,7 +350,10 @@ mod tests {
             out.contains("ECONNREFUSED 127.0.0.1:8080"),
             "链底原因应拼进文案: {out}"
         );
-        assert!(out.starts_with("error sending request"), "顶层文案在前: {out}");
+        assert!(
+            out.starts_with("error sending request"),
+            "顶层文案在前: {out}"
+        );
         assert!(e.source().is_some());
 
         // 无更深层原因时不重复拼

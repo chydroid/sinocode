@@ -1609,7 +1609,9 @@ fn render_completion_menu(f: &mut Frame, input_view: InputView, app: &App) {
         if selected {
             spans.push(Span::styled(
                 indicator,
-                Style::default().fg(Color::White).add_modifier(Modifier::REVERSED),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::REVERSED),
             ));
         }
         lines.push(Line::from(spans));

@@ -219,51 +219,53 @@ pub(crate) async fn handle_permissions_slash(args: &str, session: &mut ReplSessi
         // §9.30：路径白名单（<项目>/.sinocode/path_allowlist.json）的查看与撤销
         // 入口。`[p]` 授权与 /add-dir 写的是这一份，此前只有授权没有撤销——
         // 对齐 Pi `/trust` 的「选择即撤销」语义；REPL 与 TUI 共用本处理器。
-        "paths" => match parts.get(1).copied().map(str::trim) {
-            None | Some("") | Some("list") => {
-                let list = session.executor.context().path_allowlist_snapshot();
-                println!("📂 路径白名单（持久化于 <项目>/.sinocode/path_allowlist.json）");
-                if list.is_empty() {
-                    println!("  （空——所有路径都走常规审批）");
-                }
-                for pat in &list {
-                    println!("  - {pat}");
-                }
-                println!("撤销: /permissions paths remove <模式>");
-            }
-            Some("remove") => {
-                let pattern = parts
-                    .get(2..)
-                    .map(|s| s.join(" "))
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                if pattern.is_empty() {
-                    println!("[错误] 用法: /permissions paths remove <模式>");
-                    println!("模式可用 /permissions paths 查看（按归一化形态匹配，盘符大小写不敏感）");
-                    return;
-                }
-                let removed = session.executor.context().unallow_path(&pattern);
-                if removed {
-                    // 就地快照落盘：内存里已移除，写盘失败不回滚（与 [p] 授权
-                    // 的降级语义同源——只是下次启动会看到旧条目回来）
-                    let ctx = session.executor.context();
-                    let snapshot = ctx.path_allowlist_snapshot();
-                    let root = std::path::PathBuf::from(&ctx.working_dir);
-                    match sinocode_core::path_allowlist::save(&root, &snapshot) {
-                        Ok(()) => println!("✓ 已撤销路径白名单: {pattern}"),
-                        Err(e) => {
-                            println!("✓ 已撤销（本会话生效），但落盘失败: {e}")
-                        }
+        "paths" => {
+            match parts.get(1).copied().map(str::trim) {
+                None | Some("") | Some("list") => {
+                    let list = session.executor.context().path_allowlist_snapshot();
+                    println!("📂 路径白名单（持久化于 <项目>/.sinocode/path_allowlist.json）");
+                    if list.is_empty() {
+                        println!("  （空——所有路径都走常规审批）");
                     }
-                } else {
-                    println!("ℹ️  白名单中没有该模式: {pattern}");
+                    for pat in &list {
+                        println!("  - {pat}");
+                    }
+                    println!("撤销: /permissions paths remove <模式>");
+                }
+                Some("remove") => {
+                    let pattern = parts
+                        .get(2..)
+                        .map(|s| s.join(" "))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if pattern.is_empty() {
+                        println!("[错误] 用法: /permissions paths remove <模式>");
+                        println!("模式可用 /permissions paths 查看（按归一化形态匹配，盘符大小写不敏感）");
+                        return;
+                    }
+                    let removed = session.executor.context().unallow_path(&pattern);
+                    if removed {
+                        // 就地快照落盘：内存里已移除，写盘失败不回滚（与 [p] 授权
+                        // 的降级语义同源——只是下次启动会看到旧条目回来）
+                        let ctx = session.executor.context();
+                        let snapshot = ctx.path_allowlist_snapshot();
+                        let root = std::path::PathBuf::from(&ctx.working_dir);
+                        match sinocode_core::path_allowlist::save(&root, &snapshot) {
+                            Ok(()) => println!("✓ 已撤销路径白名单: {pattern}"),
+                            Err(e) => {
+                                println!("✓ 已撤销（本会话生效），但落盘失败: {e}")
+                            }
+                        }
+                    } else {
+                        println!("ℹ️  白名单中没有该模式: {pattern}");
+                    }
+                }
+                Some(other) => {
+                    println!("[错误] 未知子命令: {other}（可选 list / remove）");
                 }
             }
-            Some(other) => {
-                println!("[错误] 未知子命令: {other}（可选 list / remove）");
-            }
-        },
+        }
         "tool" => {
             // /permissions tool                        列出 per-tool 策略
             // /permissions tool <名> <auto|confirm|deny>
