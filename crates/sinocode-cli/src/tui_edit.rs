@@ -501,8 +501,6 @@ mod tests {
         assert_eq!(normalize_editor_readback("\n"), "");
     }
 
-    use super::*;
-
     #[test]
     fn word_start_walks_back_over_whitespace_then_the_word() {
         // 下标：fix(0-2) _(3) the(4-6) _(7) login(8-12) _(13) bug(14-16)
