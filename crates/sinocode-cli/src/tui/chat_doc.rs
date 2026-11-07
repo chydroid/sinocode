@@ -154,8 +154,10 @@ pub(super) fn build_live(app: &App, width: usize, msg_index_base: usize) -> Chat
         }
     }
 
-    // 渲染当前思考（推理）内容——用灰色/斜体区分于 AI 正文，实时展示模型在工作
-    if !app.current_thinking.is_empty() {
+    // 渲染当前思考（推理）内容——用灰色/斜体区分于 AI 正文，实时展示模型在工作。
+    // 生成中即使 `current_thinking` 为空也要给这一行：不发 thinking token 的模型
+    // 恰恰是「用户干等」的场景，把 spinner 只挂在 thinking 块内会漏掉它。
+    if app.is_generating || !app.current_thinking.is_empty() {
         lines.push(CachedRow::of(vec![
             (
                 Style::default()

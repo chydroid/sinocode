@@ -88,6 +88,7 @@ fn pending_with_all_options() -> PendingApproval {
         path_target: Some("D:\\proj\\受保护文件.txt".to_string()),
         can_persist_allow: true,
         can_grant: true,
+        command_target: Some("cargo test --workspace".to_string()),
         respond: None,
     }
 }
@@ -363,9 +364,9 @@ fn long_unbroken_line_wraps_without_losing_characters() {
 
 // ── 审批条：条高随内容走（§9.7/§9.8 两次踩坑的回归钉 + v1.0.533 长命令回归）──
 //
-// 键提示行全开（y/a/s/p/n）的物理宽度是 77 列（汉字按 2 列计；§9.8 登记
-// 的「约 54 字符」是字符数口径，终端宽度是物理列口径），加边框 2 列 =
-// 79 列。80 列是终端的事实标准下限，本组测试承诺 80 列完整可见。
+// §9.28 起键提示行是五键（y/a/c/s/p/n），80 列下键行会折行——不变量从
+// 「四键同一行」改为「键元完整可见」：折行按段原子换行（`approval_keys_lines`），
+// `[n]/Esc` 这类键元不许被拆到两行，动态条高保证折出去的行仍然全部可见。
 // 布局与渲染共用同一份内容构造（`approval_bar_content`）：参数/键行折行
 // 全部计入条高，窄终端下键行折成两行也不再被裁掉（旧固定条高的已知边界已消除）。
 
@@ -375,23 +376,52 @@ fn approval_bar_keeps_every_key_hint_visible_with_path_target() {
     a.pending_approval = Some(pending_with_all_options());
 
     let (lines, _) = render(&mut a, 80, 24);
-    let key_line = lines
-        .iter()
-        .find(|l| l.contains("[y] "))
-        .expect("按键提示行应可见");
-    let flat = squeezed(key_line);
-    assert!(
-        flat.contains("[a]") && flat.contains("[s]") && flat.contains("[p]"),
-        "四键必须同一行完整可见——被固定条高裁掉等于按键不存在: {key_line:?}"
-    );
-    assert!(
-        flat.contains("拒绝"),
-        "最后的拒绝键不得被折行挤出: {key_line:?}"
-    );
+    let all = squeezed(&lines.join(""));
+    // 五键全部完整可见：折行是段原子的，键元不许被拆断或被条高裁掉
+    for token in ["[y]", "[a]", "[c]", "[s]", "[p]", "[n]"] {
+        assert!(
+            all.contains(token),
+            "键元 {token} 必须完整可见（拆断/裁掉等于按键不存在）: {all}"
+        );
+    }
+    assert!(all.contains("拒绝"), "最后的拒绝键不得丢失: {all}");
     assert!(
         lines.iter().any(|l| squeezed(l).contains("受保护文件")),
-        "可放行路径那一行必须可见（7 行高度多出的就是它）"
+        "可放行路径那一行必须可见（多出的就是它）"
     );
+    assert!(
+        lines.iter().any(|l| squeezed(l).contains("命令级授权")),
+        "[c] 的授权范围应单独成行（亮键必须亮范围）"
+    );
+}
+
+#[test]
+fn approval_bar_shows_command_level_allow_option() {
+    let mut a = app();
+    a.pending_approval = Some(pending_with_all_options());
+    let (lines, _) = render(&mut a, 100, 24);
+    let joined: String = lines.iter().map(|l| l.as_str()).collect::<Vec<_>>().join("");
+    assert!(joined.contains("[c]"), "specifier 档应亮键: {joined}");
+    // 规则原文是 ASCII（无宽字符填充），按行定位；中文标签走 squeezed
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("run_command(cargo test --workspace)")
+                && squeezed(l).contains("命令级授权")),
+        "授权范围（规则原文）应单独成行: {lines:?}"
+    );
+    assert!(joined.contains("[s]"), "工具名级宽授权仍在: {joined}");
+}
+
+#[test]
+fn approval_bar_hides_command_level_allow_without_command_target() {
+    let mut a = app();
+    let mut pending = pending_with_all_options();
+    pending.command_target = None;
+    a.pending_approval = Some(pending);
+    let (lines, _) = render(&mut a, 100, 24);
+    let joined: String = lines.iter().map(|l| l.as_str()).collect::<Vec<_>>().join("");
+    assert!(!joined.contains("[c]"), "非命令工具不应亮 [c]: {joined}");
 }
 
 #[test]
@@ -432,6 +462,7 @@ fn pending_with_long_python() -> PendingApproval {
         path_target: None,
         can_persist_allow: true,
         can_grant: true,
+        command_target: None,
         respond: None,
     }
 }
@@ -490,7 +521,8 @@ fn approval_bar_keys_stay_visible_on_narrow_terminal() {
     let mut a = app();
     a.pending_approval = Some(pending_with_all_options());
 
-    // 40 列下键行（77 列）必然折行：折行要计入条高，最后一截（拒绝）不能丢
+    // 40 列下五键行必然折行：折行要计入条高，且按段原子换行——
+    // [n]/Esc 不许在词元中间拆断，拒绝键不能丢
     let (lines, _) = render(&mut a, 40, 24);
     let all = squeezed(&lines.join(""));
     assert!(

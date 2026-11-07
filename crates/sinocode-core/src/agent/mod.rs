@@ -2552,6 +2552,17 @@ struct WriteFailureRecord {
     state_recheck: bool,
 }
 
+/// 一次「失败了还没补回」的文件改动尝试（Goal Gate 收尾拦截用）
+#[derive(Debug, Clone)]
+struct PendingFailedMutation {
+    /// 发起改动的工具名（提示里回显，便于模型定位是哪次调用）
+    tool_name: String,
+    /// 展示用目标：归一化路径；参数推不出路径时为 `"<未指定目标>"`
+    target: String,
+    /// 错误首行摘要（截断到 160 字符，避免整段报错撑大续写提示）
+    error: String,
+}
+
 pub struct AgentLoop {
     /// 当前执行状态
     state: AgentLoopState,
@@ -3067,6 +3078,15 @@ pub struct AgentLoop {
     /// 写工具「重复成功」熔断计数，键为 `success_repeat_signature`（对齐 Reasonix
     /// `repeatSuccessCounts`）。同一写工具同参成功达到阈值后，在执行前阻塞。
     write_success_records: std::collections::HashMap<String, u8>,
+
+    /// 本用户轮次内「失败后尚未补回」的文件改动尝试，键为归一化目标路径。
+    ///
+    /// 与 `write_failure_records` 的分工：后者按 old_string 锚点判重、达到阈值才
+    /// **阻塞下一次同锚点调用**，且构造不出锚点签名（如模型发出空参数 `{}`）时
+    /// 完全不登记；本账本只回答一个收尾问题——「这次改动到底落盘了没有」。
+    /// 同目标写成功即清除；收尾时若仍非空且模型声称完成，Goal Gate 拦回循环。
+    /// 参数推不出路径时退化为 `"{tool_name}\u{0}"` 键，保证空参数调用同样留痕。
+    pending_failed_mutations: std::collections::HashMap<String, PendingFailedMutation>,
 }
 
 impl Drop for AgentLoop {

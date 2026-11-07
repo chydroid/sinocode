@@ -524,33 +524,24 @@ impl Keymap {
 
     /// Diff 面板「全量/截断」切换的默认键
     ///
-    /// Windows 用 `Ctrl+O`（用户显式指定）；其它 OS 叠加等效别名，让同一
-    /// 物理键在各平台都能命中。macOS 的 Cmd 在 crossterm 里也映射为 CONTROL，
-    /// 故 `Ctrl+O` 双平台通吃——这里显式声明是为了语义清晰、便于用户覆盖。
+    /// 各平台统一绑 `Ctrl+O`，并同时注册大小写两个别名：crossterm 对
+    /// Ctrl+字母投递的 `KeyCode::Char` 大小写不统一（部分终端投递小写
+    /// `'o'`、部分投递大写 `'O'`），而 `KeyBinding::matches` 是大小写精确
+    /// 匹配，只绑一个会在某些平台按不响。macOS 的 Cmd 在 crossterm 里同样
+    /// 映射为 CONTROL，故无需按 OS 分叉。
     pub fn diff_full_keys() -> Vec<KeyBinding> {
-        #[cfg(windows)]
-        {
-            vec![KeyBinding {
+        vec![
+            KeyBinding {
+                code: BindingCode::Char('o'),
+                ctrl: true,
+                alt: false,
+            },
+            KeyBinding {
                 code: BindingCode::Char('O'),
                 ctrl: true,
                 alt: false,
-            }]
-        }
-        #[cfg(not(windows))]
-        {
-            vec![
-                KeyBinding {
-                    code: BindingCode::Char('O'),
-                    ctrl: true,
-                    alt: false,
-                },
-                KeyBinding {
-                    code: BindingCode::Char('o'),
-                    ctrl: true,
-                    alt: false,
-                },
-            ]
-        }
+            },
+        ]
     }
 
     /// 平台特定的默认绑定**补充**（Pi `platform override`）
@@ -834,6 +825,14 @@ mod tests {
             &key(KeyCode::Char('o'), true, false),
             TuiAction::FocusNextCard
         ));
+        // Ctrl+O 切换 Diff 全量视图：大小写两种投递都要命中（曾只绑大写，
+        // Windows 上 crossterm 投递小写 'o' 时按不响）。
+        for c in ['o', 'O'] {
+            assert!(map.is(
+                &key(KeyCode::Char(c), true, false),
+                TuiAction::ToggleDiffFull
+            ));
+        }
     }
 
     #[test]

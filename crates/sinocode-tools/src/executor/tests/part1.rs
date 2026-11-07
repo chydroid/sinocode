@@ -2898,3 +2898,69 @@ fn test_is_command_allowed_whitelist_and_session() {
         "会话放行不豁免复合命令中其他未授权子命令"
     );
 }
+
+// ── §9.32：search_files 恰达上限不再误报截断（fallback 路径）──
+//
+// 旧口径 `truncated = count >= MAX` 在恰好收集满 5000 条时也提示
+// 「may be truncated」——模型与用户都被误导成「结果不完整」。新口径
+// 多收集 1 条再定谳：真超过上限才是截断，提示改确定性措辞「已截断」。
+
+#[tokio::test]
+async fn test_grep_fallback_exact_limit_is_not_reported_truncated() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    // 恰好 5000 行命中（探测拿不到第 5001 条 → 完整结果）
+    let exact: String = (0..5000).map(|i| format!("needle line {i}\n")).collect();
+    tokio::fs::write(temp_dir.path().join("exact.txt"), exact)
+        .await
+        .unwrap();
+    let args = serde_json::json!({"file_pattern": "exact.txt"});
+    let result = crate::executor::list_grep::execute_grep_fallback(
+        "needle",
+        temp_dir.path(),
+        &args,
+        false,
+    )
+    .await
+    .unwrap();
+    let content = result.content.unwrap();
+    assert!(
+        content.contains("5000 matches:"),
+        "恰达上限应按完整结果展示: {}",
+        &content[..content.len().min(400)]
+    );
+    assert!(
+        !content.contains("已截断"),
+        "恰达上限不得显示截断提示: {}",
+        &content[..content.len().min(400)]
+    );
+}
+
+#[tokio::test]
+async fn test_grep_fallback_over_limit_reports_definitive_truncation() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    // 5001 行命中：真超限 → 确定性「已截断」提示，且输出裁回上限
+    let over: String = (0..5001).map(|i| format!("needle line {i}\n")).collect();
+    tokio::fs::write(temp_dir.path().join("over.txt"), over)
+        .await
+        .unwrap();
+    let args = serde_json::json!({"file_pattern": "over.txt"});
+    let result = crate::executor::list_grep::execute_grep_fallback(
+        "needle",
+        temp_dir.path(),
+        &args,
+        false,
+    )
+    .await
+    .unwrap();
+    let content = result.content.unwrap();
+    assert!(
+        content.contains("5000+ matches"),
+        "超限应显示 + 号口径: {}",
+        &content[..content.len().min(400)]
+    );
+    assert!(
+        content.contains("已截断"),
+        "超限应显示确定性截断提示: {}",
+        &content[..content.len().min(400)]
+    );
+}

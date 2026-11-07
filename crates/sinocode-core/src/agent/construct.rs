@@ -282,6 +282,7 @@ impl AgentLoop {
             poll_repeat_state: std::collections::HashMap::new(),
             write_failure_records: std::collections::HashMap::new(),
             write_success_records: std::collections::HashMap::new(),
+            pending_failed_mutations: std::collections::HashMap::new(),
         }
     }
 

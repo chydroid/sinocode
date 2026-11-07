@@ -200,7 +200,7 @@ enum AppEvent {
 /// 沙箱命令规则，而 TUI 既没有 `AgentLoop`（`load_trusted_tools` 够不着它）也没注入
 /// `sandbox_guard`——写那两处对 TUI 就是「写了没人读」。`permissions.json` 才是
 /// `create_executor` 每次启动都读的那一份，授权下次真的有效。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TuiApproval {
     /// 仅本次放行
     Once,
@@ -294,6 +294,11 @@ struct ChatCacheKey {
     queued: (usize, usize),
     /// 主题（明暗）——换主题要重建行（着色在构建期固化进 CachedRow）
     theme_light: bool,
+    /// diff 全量开关（Ctrl+O）：卡片 diff 折叠态由它决定，漏列会让切换后
+    /// 对话区仍渲染截断的旧行。
+    diff_full: bool,
+    /// 思考动画帧号：spinner 帧由它选取，生成期间每帧推进都要重建实时段。
+    animation_frame: u64,
     /// 对话区内宽（折行宽度）：resize 触发一次重折，其余时候内容签名
     /// 未变即复用（§9.2 #6「resize 全量重绘」的正确形态）
     width: u16,
@@ -876,6 +881,10 @@ impl App {
                     status: AppStatus::Idle,
                     queued: (0, 0),
                     theme_light: false,
+                    // 与 App 自身的初始态同源（上方字段初始化处）：并发会话
+                    // 为 Ctrl+O diff 全量开关与思考动画帧补的键位维度
+                    diff_full: false,
+                    animation_frame: 0,
                     width: 0,
                 },
                 doc: chat_doc::ChatDocument {
@@ -1911,6 +1920,18 @@ impl App {
                     "vi".to_string()
                 }
             });
+        // 编辑器命令支持带参数（Pi 同款按空白切分，如 `code -w`）：
+        // 整串当程序名会「找不到命令」。带引号路径不支持——Pi 同一限制。
+        let mut parts = editor.split_whitespace();
+        let program = parts.next().unwrap_or(&editor).to_string();
+        let editor_args: Vec<String> = parts.map(str::to_string).collect();
+
+        // 写入临时文件前先**展开粘贴标记**（对标 Pi 51313540a）：缓冲里的
+        // `[粘贴 N 行]` 占位符是私用区标记，直接落盘用户会在编辑器里看到
+        // 乱码字符。展开成原文交给编辑器，读回后即普通文本（占位符不再复原，
+        // 与 Pi `setText` 清空 pastes Map 同语义）。
+        let draft = self.pasted.expand(&self.input);
+        self.completion = None;
 
         let mut tmp = match tempfile::Builder::new()
             .prefix("sinocode-edit-")
@@ -1923,7 +1944,7 @@ impl App {
                 return;
             }
         };
-        if let Err(e) = std::io::Write::write_all(&mut tmp, self.input.as_bytes()) {
+        if let Err(e) = std::io::Write::write_all(&mut tmp, draft.as_bytes()) {
             self.push_notice(&format!("无法写入临时文件：{e}"));
             return;
         }
@@ -1934,7 +1955,10 @@ impl App {
             return;
         }
         let path = tmp.path().to_path_buf();
-        let status = std::process::Command::new(&editor).arg(&path).status();
+        let status = std::process::Command::new(&program)
+            .args(&editor_args)
+            .arg(&path)
+            .status();
         if let Err(e) = resume_terminal() {
             eprintln!("恢复 TUI 失败: {e}");
         }
@@ -1944,13 +1968,13 @@ impl App {
                 Ok(text) => {
                     self.invalidate_completion();
                     self.clear_input_selection();
-                    self.input = text.trim_end_matches('\n').to_string();
+                    self.input = tui_edit::normalize_editor_readback(&text);
                     self.cursor_position = self.input.len();
                 }
                 Err(e) => self.push_notice(&format!("读回编辑结果失败：{e}")),
             },
             Ok(s) => self.push_notice(&format!("编辑器退出码 {s}，草稿保持不变")),
-            Err(e) => self.push_notice(&format!("启动编辑器 {editor} 失败：{e}")),
+            Err(e) => self.push_notice(&format!("启动编辑器 {program} 失败：{e}")),
         }
     }
 
@@ -2156,6 +2180,8 @@ impl App {
             status: self.status,
             queued: self.queue_signature(),
             theme_light: self.theme == theme::Theme::light(),
+            diff_full: self.diff_full,
+            animation_frame: self.animation_frame,
             width,
         }
     }

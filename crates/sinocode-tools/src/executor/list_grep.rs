@@ -537,7 +537,7 @@ pub(super) async fn execute_grep_fallback(
 
     for entry in candidates {
         // 达到上限时停止搜索
-        if results.len() >= MAX_RESULTS {
+        if results.len() > MAX_RESULTS {
             break;
         }
 
@@ -580,7 +580,7 @@ pub(super) async fn execute_grep_fallback(
                     line_no,
                     truncate_grep_line(&matched)
                 ));
-                if results.len() >= MAX_RESULTS {
+                if results.len() > MAX_RESULTS {
                     break;
                 }
             }
@@ -592,7 +592,7 @@ pub(super) async fn execute_grep_fallback(
                     // #11 行级截断（minified JS 等长行）
                     let truncated_line = truncate_grep_line(line);
                     results.push(format!("{}: {}", file_path_str, truncated_line));
-                    if results.len() >= MAX_RESULTS {
+                    if results.len() > MAX_RESULTS {
                         break;
                     }
                 }
@@ -600,13 +600,18 @@ pub(super) async fn execute_grep_fallback(
         }
     }
 
+    // §9.32：多收集的 1 条在这里定谳——超过上限才是真截断（提示改确定性
+    // 措辞并裁回上限），恰达上限不再显示截断提示（Pi #11747 同源细节）
+    let truncated = results.len() > MAX_RESULTS;
+    if truncated {
+        results.truncate(MAX_RESULTS);
+    }
     let count = results.len();
-    let truncated = count >= MAX_RESULTS;
     let result = if results.is_empty() {
         format!("{}no matches for '{}'", literal_note, pattern)
     } else if truncated {
         format!(
-            "{}{} matches (limit {}, results may be truncated):\n{}",
+            "{}{}+ matches (limit {}, 已截断):\n{}",
             literal_note,
             count,
             MAX_RESULTS,

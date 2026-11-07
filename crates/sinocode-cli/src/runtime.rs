@@ -187,12 +187,15 @@ pub(crate) fn save_permission_rules_to(path: &Path, rules: &PermissionRules) -> 
     Ok(())
 }
 
-/// 「始终允许」某个工具：加进 allow 列表（就地生效）并落盘，返回是否新增
+/// 「始终允许」某个工具或某条命令：规则加进 allow 列表（就地生效）并落盘，返回是否新增
+///
+/// `rule` 可以是**工具名**（`run_command`）或**specifier 形态**（§9.28 的
+/// `run_command(git status)`，规则引擎 `matches_specifier` 按命令 glob 匹配）。
 ///
 /// 与 TUI 的「本会话都允许」是两档：那一档只动 `runtime_overrides`（进程内），
 /// 这一档动的是 `permissions.json`，重启后仍有效，所以必须说清楚放开的范围——
-/// 它放开的是**工具名**，不是这个工具能做的所有事：`check_permission` 里的
-/// `is_dangerous_command`、`check_path_permission`、配置保护都在规则判定之前跑
+/// 它放开的是**规则匹配的那部分调用**，不是这个工具能做的所有事：`check_permission`
+/// 里的 `is_dangerous_command`、`check_path_permission`、配置保护都在规则判定之前跑
 /// （`impl_core.rs:407-440` 的注释就是这条边界），命令白名单也照旧生效。
 ///
 /// 落盘失败**不回滚**内存里的规则：本次会话已经按用户的意思放开，只是下次启动
@@ -200,13 +203,13 @@ pub(crate) fn save_permission_rules_to(path: &Path, rules: &PermissionRules) -> 
 pub(crate) fn add_persistent_allow_rule(
     path: &Path,
     rules: &Arc<std::sync::RwLock<PermissionRules>>,
-    tool_name: &str,
+    rule: &str,
 ) -> anyhow::Result<bool> {
     let (added, snapshot) = {
         let mut guard = rules.write().unwrap_or_else(|e| e.into_inner());
-        let added = !guard.allow.iter().any(|r| r == tool_name);
+        let added = !guard.allow.iter().any(|r| r == rule);
         if added {
-            guard.allow.push(tool_name.to_string());
+            guard.allow.push(rule.to_string());
         }
         (added, guard.clone())
     };

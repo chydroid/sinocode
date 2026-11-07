@@ -491,6 +491,18 @@ pub(super) fn approval_bar_content(app: &App, area_width: u16) -> Vec<Line<'stat
             Style::default().fg(Color::Cyan),
         );
     }
+    // `[c]` 的授权范围单独成行（与「可放行路径」同理）：亮键必须亮出这次
+    // 到底放开哪条命令——`Tool(command)` 规则原文，其它命令照常审批
+    if let Some(command) = pending.command_target.as_ref() {
+        push_field_lines(
+            &mut lines,
+            "命令级授权: ",
+            &format!("{}({})", pending.tool, command),
+            inner_width,
+            APPROVAL_FIELD_MAX_LINES,
+            Style::default().fg(Color::Cyan),
+        );
+    }
     // 四个放行档位只显示**真的能解开这次拒绝**的键，可用性全部来自执行器
     // （见 `AppEvent::ApprovalRequired` 的 `can_grant` / `can_persist_allow` /
     // `path_target`）。被安全门拦下的调用只留「拒绝」，用户不会按到一个
@@ -623,14 +635,12 @@ fn approval_keys_lines(pending: &PendingApproval, inner_width: usize) -> Vec<Lin
         segments.push(("本会话都允许  ".to_string(), green));
     }
     if pending.can_persist_allow {
-        // `[c]` specifier 级：把显示中的这条命令写进 permissions.json，
-        // 其它命令照常审批——亮键同时亮出授权范围（与 `[p]` 亮路径同理）
-        if let Some(command) = pending.command_target.as_ref() {
+        // `[c]` specifier 级（§9.28）：键行只放短标签——授权范围（完整规则文本）
+        // 单独成行（见 `approval_bar_content` 的「命令级授权」），长文本进键行
+        // 会把后面的键挤下屏
+        if pending.command_target.is_some() {
             segments.push(("[c] ".to_string(), green));
-            segments.push((
-                format!("允许命令 {}({})  ", clip_chars(&pending.tool, 20), clip_chars(command, 40)),
-                green,
-            ));
+            segments.push(("仅这条命令  ".to_string(), green));
         }
         segments.push(("[s] ".to_string(), green));
         segments.push(("始终允许  ".to_string(), green));
@@ -642,10 +652,21 @@ fn approval_keys_lines(pending: &PendingApproval, inner_width: usize) -> Vec<Lin
     segments.push(("[n]/Esc ".to_string(), red));
     segments.push(("拒绝".to_string(), red));
 
-    // 贪心折行：逐字符累计宽度，超宽起一行；段边界保留各自的样式
+    // 贪心折行（段为原子单位，§9.28）：段放不进本行剩余宽度就整段换行——
+    // 键元（`[n]/Esc` 这类）不许在词元中间被拆到两行，否则窄终端下用户看到
+    // 的是「[n」「]/Esc」两个残片，哪个都按不动；单段本身超行宽（极窄终端）
+    // 才允许段内断开。
     let mut rows: Vec<Vec<(String, Style)>> = vec![Vec::new()];
     let mut row_width = 0usize;
     for (text, style) in segments {
+        let seg_width: usize = text
+            .chars()
+            .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
+            .sum();
+        if row_width > 0 && row_width + seg_width > inner_width {
+            rows.push(Vec::new());
+            row_width = 0;
+        }
         for ch in text.chars() {
             let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
             if row_width + ch_width > inner_width {

@@ -98,6 +98,20 @@ fn char_at(text: &str, at: usize) -> Option<char> {
     text[at..].chars().next()
 }
 
+/// 外部编辑器读回文本的归一（§9.29，Ctrl+G 读回路径共用）
+///
+/// - 剥 UTF-8 BOM：Windows 记事本「UTF-8 with BOM」档会写，不剥则输入框
+///   开头多一个不可见字符，发送给模型的是带 BOM 的文本；
+/// - `\r\n` / 孤立 `\r` 统一成 `\n`：记事本等编辑器可能落 CRLF，缓冲里
+///   残留 `\r` 会被渲染成乱码控制符；
+/// - 剥**一个**尾换行：编辑器惯例——文件以换行结尾是格式要求，不算用户
+///   输入的一部分（Pi `external-editor.ts` 同款三步）。
+pub fn normalize_editor_readback(text: &str) -> String {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    text.strip_suffix('\n').unwrap_or(&text).to_string()
+}
+
 /// 向前移动一个词的终点（bash `forward-word` 语义）
 pub(crate) fn word_end(text: &str, cursor: usize) -> usize {
     let mut pos = cursor.min(text.len());
@@ -466,6 +480,27 @@ pub(crate) fn cut(text: &mut String, cursor: &mut usize, from: usize, to: usize)
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_editor_readback_strips_bom_crlf_and_trailing_newline() {
+        // BOM + CRLF + 尾换行（Windows 记事本「UTF-8 with BOM」档的落盘形态）
+        assert_eq!(
+            normalize_editor_readback("\u{feff}第一行\r\n第二行\r\n"),
+            "第一行\n第二行"
+        );
+        // 孤立 \r 也归一成 \n
+        assert_eq!(normalize_editor_readback("a\rb"), "a\nb");
+        // 无尾换行原样保留；BOM 独立出现也剥
+        assert_eq!(normalize_editor_readback("plain"), "plain");
+        assert_eq!(normalize_editor_readback("\u{feff}plain"), "plain");
+        // 只剥**一个**尾换行：两个尾换行=用户真的输了一个空行
+        assert_eq!(normalize_editor_readback("x\n\n"), "x\n");
+        // 空文件读回
+        assert_eq!(normalize_editor_readback(""), "");
+        assert_eq!(normalize_editor_readback("\n"), "");
+    }
+
     use super::*;
 
     #[test]

@@ -1621,6 +1621,172 @@ fn test_write_fuse_state_recheck_record_kept_until_recheck() {
     assert_eq!(agent.write_failure_records.len(), 1, "状态复核记录应保留");
 }
 
+// ── 未补回的文件改动失败（2026-11-07 10:54 事故回归）──
+
+/// 空参数 `{}` 的 edit_file 失败必须留痕：构造不出锚点签名时既有写失败熔断
+/// 完全不登记，收尾门禁因此看不到这次失败。
+#[test]
+fn test_pending_mutation_recorded_for_empty_args() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.record_pending_failed_mutation(
+        "edit_file",
+        &serde_json::json!({}),
+        "工具参数错误 [edit_file]: 缺少必需的路径参数\n建议: 参数无效",
+    );
+    let reason = agent
+        .unresolved_mutation_reason()
+        .expect("空参数失败应留痕");
+    assert!(reason.contains("edit_file"), "{}", reason);
+    assert!(reason.contains("<未指定目标>"), "{}", reason);
+    assert!(!reason.contains("建议"), "错误摘要只取首行: {}", reason);
+}
+
+/// 只读工具与命令失败不进账本——否则一次 `cargo test` 失败就能拦住正常收尾。
+#[test]
+fn test_pending_mutation_ignores_non_mutating_tools() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.record_pending_failed_mutation(
+        "read_file",
+        &serde_json::json!({"file_path": "a.rs"}),
+        "boom",
+    );
+    agent.record_pending_failed_mutation(
+        "run_command",
+        &serde_json::json!({"command": "cargo test"}),
+        "exit code 1",
+    );
+    assert!(agent.unresolved_mutation_reason().is_none());
+}
+
+/// 同目标写成功即销账；绝对路径与相对路径要能对上，换工具补回也算。
+#[test]
+fn test_pending_mutation_cleared_on_same_target_success() {
+    let mut agent = create_test_agent(MockProvider::new());
+    let root = agent.project_root.to_string_lossy().replace('\\', "/");
+    agent.record_pending_failed_mutation(
+        "edit_file",
+        &serde_json::json!({"file_path": format!("{}/src/tui.rs", root)}),
+        "old_string not found",
+    );
+    assert!(agent.unresolved_mutation_reason().is_some());
+    agent.clear_pending_failed_mutations(
+        "write_file",
+        &serde_json::json!({"file_path": "src/tui.rs", "content": "x"}),
+    );
+    assert!(
+        agent.unresolved_mutation_reason().is_none(),
+        "同文件换工具写成功也应销账"
+    );
+}
+
+/// 空参数失败后同工具重试成功 → 未知目标项一并销账（重试必然带上了真实路径）。
+#[test]
+fn test_pending_mutation_unknown_target_cleared_by_same_tool_retry() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.record_pending_failed_mutation("edit_file", &serde_json::json!({}), "缺少必需的路径参数");
+    agent.clear_pending_failed_mutations(
+        "edit_file",
+        &serde_json::json!({"file_path": "TUI_GAP_PLAN.md", "old_str": "a", "new_str": "b"}),
+    );
+    assert!(agent.unresolved_mutation_reason().is_none());
+}
+
+/// 事故原文形态：完成词写在正文中段（detect_task_completion 只扫末尾字节，
+/// 检测不到）、todo 与 task_tree 皆空，旧规则一路落到规则 8 默认放行。
+#[tokio::test]
+async fn test_goal_gate_blocks_completion_with_unresolved_mutation() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.config.max_iterations = 500;
+    agent.state.iteration = 6;
+    agent.state.tool_call_count = 8;
+    agent
+        .messages
+        .push(ChatMessage::tool_result("call_read", "读取成功"));
+    agent.record_pending_failed_mutation("edit_file", &serde_json::json!({}), "缺少必需的路径参数");
+
+    let content = "当前状态已核实：工作区干净，最新提交为 db102758，版本 v1.0.557。\
+                   上一轮的 TUI 差距分析与改进任务已全部完成并验证通过（7 项 todo 全部落地，\
+                   24 个测试套件 0 失败，CLI 冒烟 EXIT=0）。\n\n\
+                   **任务目标已达成。** 如果你有新的具体方向，我可以继续推进，例如：\n\
+                   - 针对剩余维度（健壮性/跨平台）做补充性增强\n\
+                   - 打包发布当前版本\n\n请明确指令，我继续。";
+    match agent.goal_gate_check(content).await {
+        GoalGateVerdict::NeedsMoreWork(hint) => {
+            assert!(
+                hint.contains("edit_file"),
+                "hint 应点名失败的改动: {}",
+                hint
+            );
+        }
+        other => panic!("改动未补回时宣称完成应被拦截，得到 {:?}", other),
+    }
+
+    // 拦截后模型只复读同一份总结、没有新工具工作 → 放行，避免无限复读
+    assert_eq!(
+        agent.goal_gate_check(content).await,
+        GoalGateVerdict::Completed
+    );
+}
+
+/// 改动补回后正常放行（拦截不是死闩锁）。
+#[tokio::test]
+async fn test_goal_gate_allows_completion_after_mutation_recovered() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.config.max_iterations = 500;
+    agent.state.iteration = 7;
+    agent.state.tool_call_count = 9;
+    agent.record_pending_failed_mutation("edit_file", &serde_json::json!({}), "缺少必需的路径参数");
+    agent.clear_pending_failed_mutations(
+        "edit_file",
+        &serde_json::json!({"file_path": "TUI_GAP_PLAN.md", "old_str": "a", "new_str": "b"}),
+    );
+    let summary = "<summary-start>\n## 任务完成\n- 计划文档已写入并验证\n</summary-start>";
+    assert_eq!(
+        agent.goal_gate_check(summary).await,
+        GoalGateVerdict::Completed
+    );
+}
+
+/// 提问式收尾是正常停点：即使有未补回的改动，也不能把问题挡在循环里不给用户看。
+#[tokio::test]
+async fn test_goal_gate_allows_question_with_unresolved_mutation() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.config.max_iterations = 500;
+    agent.state.iteration = 3;
+    agent.state.tool_call_count = 5;
+    agent.record_pending_failed_mutation(
+        "edit_file",
+        &serde_json::json!({"file_path": "a.rs"}),
+        "old_string not found",
+    );
+    assert_eq!(
+        agent
+            .goal_gate_check("a.rs 的锚点已经变了，你希望我按新内容重写整段，还是只改这一处？")
+            .await,
+        GoalGateVerdict::Completed
+    );
+}
+
+/// 明确放弃仍是合法停点（规则 3 先于本拦截）。
+#[tokio::test]
+async fn test_goal_gate_allows_impossible_with_unresolved_mutation() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.config.max_iterations = 500;
+    agent.state.iteration = 3;
+    agent.state.tool_call_count = 5;
+    agent.record_pending_failed_mutation(
+        "write_file",
+        &serde_json::json!({"file_path": "a.rs", "content": "x"}),
+        "permission denied",
+    );
+    assert!(matches!(
+        agent
+            .goal_gate_check("没有权限写入 a.rs，无法完成这项改动，请检查文件归属。")
+            .await,
+        GoalGateVerdict::Impossible(_)
+    ));
+}
+
 /// 测试 Agent 初始状态
 #[test]
 fn test_initial_state() {

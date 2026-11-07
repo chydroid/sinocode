@@ -48,7 +48,13 @@ pub enum ModelError {
     StreamError(String),
 
     /// HTTP 请求错误
-    #[error("HTTP 错误: {0}")]
+    ///
+    /// Display 会沿 source 链下探（最多 5 层）取最深层的原因拼进文案：
+    /// reqwest 顶层 Display 只有「error sending request for url (…)」，
+    /// 真正可诊断的 `connect ECONNREFUSED 127.0.0.1:8080` 藏在 source 链底
+    /// （对标 Pi 4c992154d「keep the underlying cause in connection error
+    /// messages」，5 层上限同款）。
+    #[error("HTTP 错误: {}", format_error_chain(.0))]
     HttpError(#[from] reqwest::Error),
 
     /// JSON 序列化错误
@@ -71,6 +77,34 @@ pub enum ModelError {
 /// （`<!DOCTYPE html>…`）原样拼进错误文案，既淹没了真正的故障信息，
 /// 也让错误在日志/UI 里几乎无法阅读。
 const SHOWN_BODY_LEN: usize = 300;
+
+/// source 链下探的层数上限（与 Pi 4c992154d 同款）
+const ERROR_CHAIN_DEPTH: usize = 5;
+
+/// 沿错误 source 链下探，把最深层的原因拼进顶层文案
+///
+/// 连接类错误的原因（`connect ECONNREFUSED …` / DNS 失败 / 超时）不在
+/// reqwest 顶层 Display 里，而在 hyper 的 source 链底——只显示顶层等于
+/// 「Connection error.」什么都不说。链底与顶层同文（无更深原因）时不重复拼。
+pub(crate) fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let top = err.to_string();
+    let mut deepest = String::new();
+    let mut current = err.source();
+    for _ in 0..ERROR_CHAIN_DEPTH {
+        match current {
+            Some(e) => {
+                deepest = e.to_string();
+                current = e.source();
+            }
+            None => break,
+        }
+    }
+    if deepest.is_empty() || deepest == top {
+        top
+    } else {
+        format!("{top}（原因: {deepest}）")
+    }
+}
 
 /// 把 HTTP 错误响应体整理成一句话摘要（v1.0.457）
 ///
@@ -279,5 +313,62 @@ mod tests {
         assert!(!http_status_hint(429).is_empty());
         assert!(!http_status_hint(500).is_empty());
         assert!(!http_status_hint(502).is_empty());
+    }
+
+    /// §9.31：source 链下探——连接类错误的最深层原因必须进文案
+    #[test]
+    fn error_chain_formatting_appends_deepest_cause() {
+        use std::error::Error as _;
+        use std::fmt;
+
+        #[derive(Debug)]
+        struct Leaf(String);
+        impl fmt::Display for Leaf {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}", self.0)
+            }
+        }
+        impl std::error::Error for Leaf {}
+
+        #[derive(Debug)]
+        struct Mid(Box<Leaf>);
+        impl fmt::Display for Mid {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "error sending request for url (https://api.example.com)")
+            }
+        }
+        impl std::error::Error for Mid {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&*self.0)
+            }
+        }
+
+        // 顶层说什么都没说，链底才是可诊断信息
+        let e = Mid(Box::new(Leaf("connect ECONNREFUSED 127.0.0.1:8080".into())));
+        let out = format_error_chain(&e);
+        assert!(
+            out.contains("ECONNREFUSED 127.0.0.1:8080"),
+            "链底原因应拼进文案: {out}"
+        );
+        assert!(out.starts_with("error sending request"), "顶层文案在前: {out}");
+        assert!(e.source().is_some());
+
+        // 无更深层原因时不重复拼
+        let bare = Leaf("只是一条错误".into());
+        assert_eq!(format_error_chain(&bare), "只是一条错误");
+        // 链底与顶层同文也不重复
+        #[derive(Debug)]
+        struct SelfSame;
+        impl fmt::Display for SelfSame {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "same text")
+            }
+        }
+        impl std::error::Error for SelfSame {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                None
+            }
+        }
+        assert_eq!(format_error_chain(&SelfSame), "same text");
     }
 }

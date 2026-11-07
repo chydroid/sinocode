@@ -247,7 +247,7 @@ impl AgentLoop {
     /// 统一记账（成功 / 失败都走这里）。
     ///
     /// 涵盖：断路器、连续失败计数、防幻觉失速、失败方案、写成功/失败熔断表、
-    /// 工具冷却、只读调用复用表、todo_write 同步。
+    /// 未补回改动账本、工具冷却、只读调用复用表、todo_write 同步。
     pub(crate) async fn record_tool_outcome(
         &mut self,
         tool_call_id: &str,
@@ -279,6 +279,7 @@ impl AgentLoop {
             }
             // 写成功 → 清除同文件的写失败熔断记录
             self.clear_write_failures_after_mutation(tool_name, args);
+            self.clear_pending_failed_mutations(tool_name, args);
             self.record_write_success(tool_name, args);
             crate::tool_cooldown::record_success(tool_name);
             // I4：记录本轮已成功执行的只读调用（供后续同参数调用复用）
@@ -298,6 +299,11 @@ impl AgentLoop {
         } else {
             warn!("工具 '{}' 执行失败: {}", tool_name, err);
         }
+
+        // 改动失败先留痕，供收尾时判断「这次改动到底落盘了没有」。刻意放在
+        // recoverable 分支之外：参数错误归为可恢复，恰恰是最容易被模型跳过
+        // 重试、直接宣称完成的一类（2026-11-07 10:54 空参数 edit_file 实证）。
+        self.record_pending_failed_mutation(tool_name, args, err);
 
         // RecoverableError：可恢复错误不记录断路器失败
         // （对标 MiMo-Code：参数错误/文件不存在等可由模型自我纠正）

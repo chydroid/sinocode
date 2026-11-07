@@ -266,7 +266,7 @@ fn approval_keys_map_to_their_decisions() {
         );
         assert_eq!(
             answered.try_recv().ok(),
-            Some(expected),
+            Some(expected.clone()),
             "{:?} 应映射到 {:?}",
             pressed.code,
             expected
@@ -845,6 +845,7 @@ fn paste_is_swallowed_while_awaiting_approval_or_not_editing() {
         path_target: None,
         can_persist_allow: false,
         can_grant: false,
+        command_target: None,
         respond: None,
     });
     app.handle_paste("xyz".to_string());

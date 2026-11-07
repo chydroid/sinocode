@@ -131,6 +131,8 @@ impl AgentLoop {
 
         // v1.0.389：重置本轮"是否发生过写操作"标记（同 run()），作为 auto_review 门槛
         self.task_mutation_observed = false;
+        // 未补回的改动失败按轮次结账（同 run()）
+        self.pending_failed_mutations.clear();
 
         // 模型故障恢复状态同样按任务重置（同 run()）：批量任务/子代理每次
         // run_single 都从顺序链第 1 轮开始。

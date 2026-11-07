@@ -247,6 +247,93 @@ impl AgentLoop {
         });
     }
 
+    /// 改动账本的键与展示目标。
+    ///
+    /// 键用归一化路径，让「同一文件先失败后成功」对得上——模型两次调用可能一次
+    /// 写绝对路径、一次写相对路径。参数里推不出路径时（实测形态是模型发出空参数
+    /// `{}`）退化为工具名键：这类调用恰恰最该留痕，不能因为签名构造失败就漏记。
+    fn mutation_ledger_key(&self, tool_name: &str, args: &serde_json::Value) -> (String, String) {
+        let mut paths = Self::extract_affected_files(tool_name, args, &self.project_root);
+        if paths.is_empty() {
+            if let Some(p) = args.get("file").and_then(|v| v.as_str()) {
+                paths.push(p.to_string());
+            }
+        }
+        let Some(first) = paths.first() else {
+            return (format!("{}\u{0}", tool_name), "<未指定目标>".to_string());
+        };
+        let key = self.normalize_edit_path(first);
+        let target = paths
+            .iter()
+            .map(|p| self.normalize_edit_path(p))
+            .collect::<Vec<_>>()
+            .join(", ");
+        (key, target)
+    }
+
+    /// 登记一次失败的文件改动（收尾时若仍未补回，Goal Gate 不放行"已完成"）。
+    pub(super) fn record_pending_failed_mutation(
+        &mut self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        err_msg: &str,
+    ) {
+        if !MUTATING_TOOL_NAMES.contains(&tool_name) {
+            return;
+        }
+        let (key, target) = self.mutation_ledger_key(tool_name, args);
+        let error: String = err_msg
+            .lines()
+            .next()
+            .unwrap_or(err_msg)
+            .chars()
+            .take(160)
+            .collect();
+        self.pending_failed_mutations.insert(
+            key,
+            PendingFailedMutation {
+                tool_name: tool_name.to_string(),
+                target,
+                error,
+            },
+        );
+    }
+
+    /// 同目标写成功 → 该改动已落盘，撤销对应的失败登记。
+    pub(super) fn clear_pending_failed_mutations(
+        &mut self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) {
+        if self.pending_failed_mutations.is_empty() || !MUTATING_TOOL_NAMES.contains(&tool_name) {
+            return;
+        }
+        let (key, _) = self.mutation_ledger_key(tool_name, args);
+        self.pending_failed_mutations.remove(&key);
+        // 空参数失败登记在「未知目标」键下，无法按路径对上；同工具随后写成功即
+        // 视为那次调用已被补回——重试必然带上了真实路径，否则不会成功。
+        self.pending_failed_mutations
+            .remove(&format!("{}\u{0}", tool_name));
+    }
+
+    /// 收尾拦截用的未补回改动清单；为空返回 None。
+    pub(super) fn unresolved_mutation_reason(&self) -> Option<String> {
+        if self.pending_failed_mutations.is_empty() {
+            return None;
+        }
+        let mut items: Vec<String> = self
+            .pending_failed_mutations
+            .values()
+            .map(|r| format!("- {} 目标 {}：{}", r.tool_name, r.target, r.error))
+            .collect();
+        items.sort();
+        Some(format!(
+            "本轮有 {} 处文件改动失败后从未成功补回：\n{}",
+            items.len(),
+            items.join("\n")
+        ))
+    }
+
     /// 阻塞前状态复核（对齐 `repeatedFailureBlock` + `Preview` 复核）：读当前文件，
     /// 若 old_string 锚点当前可精确匹配（找到了且该处可命中），放行并清空记录。
     pub(super) async fn recheck_anchor_after_fuse(

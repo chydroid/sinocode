@@ -194,6 +194,9 @@ impl AgentLoop {
     /// 1. 反应次数超限 → Completed（强制停止，避免无限循环）
     /// 2. 单轮对话或首轮迭代 → Completed（不做检查，尊重单轮回复）
     /// 3. 内容包含放弃信号 → Impossible（允许停止）
+    ///
+    /// 3.6 声称完成但本轮有未补回的文件改动失败 → NeedsMoreWork
+    ///
     /// 4. 内容包含强完成信号 → Completed
     /// 5. 内容过短（< 30 字符）→ NeedsMoreWork（要求明确说明）
     /// 6. 内容主要是问题/请求更多上下文 → NeedsMoreWork
@@ -365,6 +368,43 @@ impl AgentLoop {
                  全部完成后再输出最终总结；若被阻塞，请说明原因与下一步。",
                 reason
             ));
+        }
+
+        // 3.6 声称完成，但本轮有「失败了还没补回」的文件改动 → 不允许停止
+        // 2026-11-07 10:54 会话实证：edit_file 发出空参数 `{}` 失败（可恢复错误），
+        // 模型接着读了两个文件，下一轮直接输出「任务目标已达成」收尾。既有规则
+        // 只看 todo / task_tree / 总结形态，没有一条回看「改文件的工具失败了、
+        // 此后也没成功过」；todo 与 task_tree 都为空时一路落到规则 8 默认放行。
+        // 判据用宽口径完成信号而非 detect_task_completion：后者只扫末尾 100~200
+        // 字节，完成词写在正文中段（正是该次事故的形态）时根本检测不到。
+        // 只在声称完成时拦——提问式收尾（规则 6/6b/7.7）与明确放弃（规则 3）
+        // 都是正常停点，不能被这条挡住。
+        if has_summary_tag || has_natural_completion {
+            if let Some(reason) = self.unresolved_mutation_reason() {
+                if self.gate_block_repeat_without_progress() {
+                    warn!(
+                        "Goal Gate：改动未补回，拦截后无新工具工作，强制放行以避免重复总结；\
+                         未消除的原因: {}",
+                        reason
+                    );
+                    return GoalGateVerdict::Completed;
+                }
+                self.record_summary_gate_block();
+                warn!(
+                    "Goal Gate：改动未补回（第 {}/{} 次反应），注入续写提示\n{}",
+                    self.state.goal_gate_react_count, MAX_GOAL_REACT, reason
+                );
+                return GoalGateVerdict::NeedsMoreWork(format!(
+                    "【Goal Gate】收尾被拦截：{reason}\n\
+                     失败的文件改动不会自己落盘，请先把它补回来：\n\
+                     1. 参数错误（缺 file_path / old_str / content 等）→ 按报错给出的正确形态重发；\n\
+                        锚点不确定时先 read_file 取当前内容再构造。\n\
+                     2. 锚点找不到 / 不唯一 → 换锚点，或改用 write_file 重写整段。\n\
+                     3. 确实无需或无法完成 → 在最终答复里明确列出该文件与放弃原因，\n\
+                        不要笼统宣称「任务已达成」。\n\
+                     补回并验证后，再输出唯一一份最终总结。"
+                ));
+            }
         }
 
         // 4. 完成信号处理

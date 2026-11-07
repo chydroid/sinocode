@@ -1514,6 +1514,31 @@ impl ToolContext {
         }
     }
 
+    /// §9.30：把路径模式移出白名单，返回是否真的移除了条目
+    ///
+    /// 与 [`Self::allow_path`] 同一把归一化尺子（`\` → `/`、去尾分隔符、
+    /// 小写）：撤销按语义匹配而不是字面匹配——用户敲的形态与 `[p]` 授权时
+    /// 存的形态可以不同（盘符大小写、分隔符风格），按字面比较会「撤不掉」。
+    /// 落盘由调用方负责（与 `allow_path` 的分工一致）。
+    pub fn unallow_path(&self, pattern: &str) -> bool {
+        let norm = Self::normalize_allow_path(pattern.trim());
+        if norm.is_empty() {
+            return false;
+        }
+        let remove = |g: &mut Vec<String>| {
+            let before = g.len();
+            g.retain(|e| Self::normalize_allow_path(e) != norm);
+            before != g.len()
+        };
+        match self.path_allowlist.write() {
+            Ok(mut g) => remove(&mut g),
+            Err(p) => {
+                let mut g = p.into_inner();
+                remove(&mut g)
+            }
+        }
+    }
+
     /// v1.0.437：读取当前白名单集合的副本（供持久化）
     ///
     /// 落盘的调用方不止 core AgentLoop —— TUI/GUI 的审批也要写同一份
@@ -1637,6 +1662,20 @@ mod tests {
         let c = ToolContext::default();
         assert!(!c.is_path_allowlisted("E:/proj/.env"));
         assert!(!c.is_path_allowlisted(""));
+    }
+
+    /// §9.30：撤销按归一化形态语义匹配——盘符大小写、分隔符风格不同也能撤掉
+    #[test]
+    fn unallow_path_matches_semantically_not_literally() {
+        let c = ctx_with(&["E:/proj/src/**", "D:/data/file.txt"]);
+        // 字面不同（大小写 / 分隔符 / 尾分隔符）但归一化后同一条目
+        assert!(c.unallow_path("e:/proj/src/**"), "小写盘符应能撤掉");
+        assert!(!c.is_path_allowlisted("E:/proj/.env"), "撤销后豁免应失效");
+
+        assert!(c.unallow_path("d:/data/file.txt"), "反斜杠/大小写混合应能撤掉");
+        assert!(!c.is_path_allowlisted("D:/data/file.txt"));
+        assert!(!c.unallow_path("不存在的条目"), "重复/不存在应返回 false");
+        assert!(!c.unallow_path("   "), "空白模式直接拒绝");
     }
 
     #[test]
