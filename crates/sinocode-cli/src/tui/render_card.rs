@@ -75,6 +75,7 @@ pub(super) fn card_rows(
     card: &super::ToolCallStatus,
     expanded: bool,
     focused: bool,
+    diff_full: bool,
 ) -> Vec<CachedRow> {
     let focus_mark = if focused { "❯ " } else { "  " };
 
@@ -142,11 +143,13 @@ pub(super) fn card_rows(
 
     // §9.22：变更 diff 默认可见——不再等展开（截图里的 Claude Code 就是
     // 编辑完直接在对话流里显示改了什么）。没有 diff 段的卡片不受影响。
-    // 折叠态受 DIFF_CLIP 预算限制，展开态放开到全部行。
+    // 折叠态受 DIFF_CLIP 预算限制；展开态 / `diff_full` 开关都放开到全部行。
+    // `diff_full` 是 Diff 面板的全局开关（Ctrl+O 切换），与单卡展开态正交：
+    // 它专门解的是「长 diff 被 DIFF_CLIP 折叠」，不影响非写文件类卡片。
     push_change_diff(
         &mut rows,
         card,
-        if expanded { usize::MAX } else { DIFF_CLIP },
+        if expanded || diff_full { usize::MAX } else { DIFF_CLIP },
     );
 
     if !expanded {
@@ -395,7 +398,7 @@ mod tests {
 
     #[test]
     fn in_flight_card_is_a_single_line() {
-        let rows = card_rows(&card("run_command", "{}"), false, false);
+        let rows = card_rows(&card("run_command", "{}"), false, false, false);
         assert_eq!(rows.len(), 1, "进行中只有一行");
         let text = text_of(&rows[0]);
         assert!(text.contains("run_command"), "实际: {text}");
@@ -410,7 +413,7 @@ mod tests {
         c.duration_ms = 123;
         c.result_full = "机密内容".to_string();
 
-        let rows = card_rows(&c, false, false);
+        let rows = card_rows(&c, false, false, false);
         let text = text_of(&rows[0]);
         assert!(text.contains("✓"), "实际: {text}");
         assert!(text.contains("123ms"), "实际: {text}");
@@ -426,7 +429,7 @@ mod tests {
         c.success = true;
         c.result_full = "第一行\n第二行".to_string();
 
-        let rows = card_rows(&c, true, false);
+        let rows = card_rows(&c, true, false, false);
         let joined: String = rows.iter().map(text_of).collect::<Vec<_>>().join("\n");
         assert!(
             joined.contains("第一行") && joined.contains("第二行"),
@@ -437,7 +440,7 @@ mod tests {
         let mut huge = card("run_command", "{}");
         huge.completed = true;
         huge.result_full = "x".repeat(RESULT_CLIP + 500);
-        let rows = card_rows(&huge, true, false);
+        let rows = card_rows(&huge, true, false, false);
         let total: usize = rows.iter().map(|r| text_of(r).chars().count()).sum();
         assert!(
             total < RESULT_CLIP + 200,
@@ -459,7 +462,7 @@ mod tests {
         ];
         c.diff_stats = Some((1, 1));
 
-        let rows = card_rows(&c, true, false);
+        let rows = card_rows(&c, true, false, false);
         let joined: String = rows.iter().map(text_of).collect::<Vec<_>>().join("\n");
         assert!(
             joined.contains("Update(/tmp/a.rs)"),
@@ -487,7 +490,7 @@ mod tests {
             .collect();
 
         // 折叠态：只渲染前 DIFF_CLIP 行 + 截断提示
-        let rows = card_rows(&c, false, false);
+        let rows = card_rows(&c, false, false, false);
         let joined: String = rows.iter().map(text_of).collect::<Vec<_>>().join("\n");
         assert!(
             joined.contains(&format!("diff 共 {} 行", DIFF_CLIP + 10)),
@@ -504,7 +507,7 @@ mod tests {
         );
 
         // 展开态：全量渲染，不再有「展开卡片看完整结果」的空话
-        let expanded_rows = card_rows(&c, true, false);
+        let expanded_rows = card_rows(&c, true, false, false);
         let expanded_line_count = expanded_rows
             .iter()
             .map(text_of)
@@ -538,7 +541,7 @@ mod tests {
         ];
         c.diff_stats = Some((7, 1));
 
-        let rows = card_rows(&c, false, false);
+        let rows = card_rows(&c, false, false, false);
         let joined: String = rows.iter().map(text_of).collect::<Vec<_>>().join("\n");
 
         assert!(
@@ -583,7 +586,7 @@ mod tests {
         let mut c = card("read_file", r#"{"path":"a.txt"}"#);
         c.completed = true;
         c.success = true;
-        let rows = card_rows(&c, false, false);
+        let rows = card_rows(&c, false, false, false);
         assert_eq!(rows.len(), 1, "无变更时仍是一行摘要");
         assert!(!text_of(&rows[0]).contains("⎿"));
     }
@@ -600,7 +603,7 @@ mod tests {
         c.diff = vec![diff_line(Some(1), super::super::DiffLineType::Added, "a")];
         c.diff_stats = Some((1, 0));
 
-        let joined: String = card_rows(&c, false, false)
+        let joined: String = card_rows(&c, false, false, false)
             .iter()
             .map(text_of)
             .collect::<Vec<_>>()
@@ -624,7 +627,7 @@ mod tests {
         ];
         c.diff_stats = Some((1, 1));
 
-        let rows = card_rows(&c, true, false);
+        let rows = card_rows(&c, true, false, false);
         let texts: Vec<String> = rows.iter().map(text_of).collect();
         let raw_diff_rows = texts
             .iter()
@@ -644,8 +647,8 @@ mod tests {
         c.completed = true;
         c.success = false;
 
-        let plain = text_of(&card_rows(&c, false, false)[0]);
-        let focused = text_of(&card_rows(&c, false, true)[0]);
+        let plain = text_of(&card_rows(&c, false, false, false)[0]);
+        let focused = text_of(&card_rows(&c, false, true, false)[0]);
         assert!(plain.contains("✗"), "实际: {plain}");
         assert!(focused.starts_with("❯"), "聚焦标应在行首: {focused}");
         assert!(!plain.starts_with("❯"), "未聚焦不应有聚焦标: {plain}");

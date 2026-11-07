@@ -34,6 +34,8 @@ pub(crate) enum TuiAction {
     TogglePlan,
     ClearScreen,
     // ── Normal ──
+    /// 切换 Diff 面板「全量/截断」视图（长 diff 被折叠时看全部）
+    ToggleDiffFull,
     ScrollUp,
     ScrollDown,
     HalfPageUp,
@@ -70,6 +72,7 @@ impl TuiAction {
     pub fn config_name(&self) -> &'static str {
         use TuiAction::*;
         match self {
+            ToggleDiffFull => "toggle_diff_full",
             ScrollUp => "scroll_up",
             ScrollDown => "scroll_down",
             HalfPageUp => "half_page_up",
@@ -117,7 +120,7 @@ impl TuiAction {
             // `scroll_up` 的绑定，故不把 ↑↓ 记在两模式共有上。
             ScrollUp | ScrollDown | HalfPageUp | HalfPageDown | ScrollToTop | ScrollToBottom
             | JumpPrevPrompt | JumpNextPrompt | SearchNext | SearchPrev | Quit | EnterEdit
-            | FocusNextCard | FocusPrevCard | ToggleCardExpand => ModeSet::Normal,
+            | FocusNextCard | FocusPrevCard | ToggleCardExpand | ToggleDiffFull => ModeSet::Normal,
             Send | InsertNewline | MoveLineUp | MoveLineDown | QuitEditing | WordLeft
             | WordRight | DeleteWord | KillToEnd | KillToStart | Yank | Undo | ExternalEditor => {
                 ModeSet::Editing
@@ -134,6 +137,7 @@ impl TuiAction {
             CyclePanel,
             TogglePlan,
             ClearScreen,
+            ToggleDiffFull,
             ScrollUp,
             ScrollDown,
             HalfPageUp,
@@ -202,6 +206,7 @@ impl TuiAction {
             Yank => "粘贴最近剪切",
             Undo => "撤销",
             ExternalEditor => "用外部编辑器编辑输入",
+            ToggleDiffFull => "切换 Diff 面板全量/截断视图",
         }
     }
 }
@@ -472,6 +477,10 @@ impl Keymap {
         );
         set(TuiAction::QuitEditing, vec![ctrl('c')]);
         set(TuiAction::ExternalEditor, vec![ctrl('g')]);
+        // Diff 面板全量/截断切换：Windows 用 Ctrl+O，其它 OS 叠加等效别名
+        // （macOS 的 Cmd 在 crossterm 里也映射为 CONTROL，Ctrl+O 双平台通吃；
+        // 这里显式声明平台别名是为了语义清晰、便于用户自定义替换）。
+        set(TuiAction::ToggleDiffFull, Self::diff_full_keys());
         // 编辑态 ↑↓ 优先移行（§9.18 边界①）：与普通态的 scroll_up/down 共用
         // 物理键不是冲突——冲突检测按模式分组，两边各自生效。
         set(TuiAction::MoveLineUp, vec![solo(Up)]);
@@ -510,6 +519,37 @@ impl Keymap {
             bindings,
             overridden: std::collections::HashSet::new(),
             diagnostics: Vec::new(),
+        }
+    }
+
+    /// Diff 面板「全量/截断」切换的默认键
+    ///
+    /// Windows 用 `Ctrl+O`（用户显式指定）；其它 OS 叠加等效别名，让同一
+    /// 物理键在各平台都能命中。macOS 的 Cmd 在 crossterm 里也映射为 CONTROL，
+    /// 故 `Ctrl+O` 双平台通吃——这里显式声明是为了语义清晰、便于用户覆盖。
+    pub fn diff_full_keys() -> Vec<KeyBinding> {
+        #[cfg(windows)]
+        {
+            vec![KeyBinding {
+                code: BindingCode::Char('O'),
+                ctrl: true,
+                alt: false,
+            }]
+        }
+        #[cfg(not(windows))]
+        {
+            vec![
+                KeyBinding {
+                    code: BindingCode::Char('O'),
+                    ctrl: true,
+                    alt: false,
+                },
+                KeyBinding {
+                    code: BindingCode::Char('o'),
+                    ctrl: true,
+                    alt: false,
+                },
+            ]
         }
     }
 

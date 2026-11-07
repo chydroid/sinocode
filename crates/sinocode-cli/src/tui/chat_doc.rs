@@ -150,7 +150,7 @@ pub(super) fn build_live(app: &App, width: usize, msg_index_base: usize) -> Chat
     // 之后由 ToolCallStart 创建，这里先给出「正在生成工具调用」的形态。
     for tc in &app.stream_tool_preview {
         if !tc.name.is_empty() {
-            lines.extend(render_card::card_rows(tc, false, false));
+            lines.extend(render_card::card_rows(tc, false, false, app.diff_full));
         }
     }
 
@@ -167,7 +167,14 @@ pub(super) fn build_live(app: &App, width: usize, msg_index_base: usize) -> Chat
             (
                 Style::default().fg(t.code),
                 if app.is_generating {
-                    " ●".to_string()
+                    // spinner 帧随 animation_frame 选取：帧号变化 → 签名变化 →
+                    // sync_chat_cache 重建实时段 → 重绘，动画就转起来了。
+                    // 用 braille 帧（⠋⠙⠹…），与 spinner.rs 同源。
+                    let frames: &[&str] = &[
+                        "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏",
+                    ];
+                    let frame = frames[(app.animation_frame % frames.len() as u64) as usize];
+                    format!(" {}", frame)
                 } else {
                     String::new()
                 },
@@ -318,7 +325,7 @@ fn push_message_rows(
                     let focused = app.focused_card.as_deref() == Some(card.call_id.as_str());
                     // 记录卡片首行：聚焦滚动联动按它把卡片滚进视口
                     card_rows.push((card.call_id.clone(), lines.len()));
-                    lines.extend(render_card::card_rows(card, expanded, focused));
+                    lines.extend(render_card::card_rows(card, expanded, focused, app.diff_full));
                 }
             }
         }

@@ -117,6 +117,10 @@ pub(super) fn ui(f: &mut Frame, app: &App) -> FrameInfo {
         SidePanel::Hidden => {}
     }
 
+    // 补全候选下拉（§9.27）：覆盖对话区底部，晚画 = 在聊天行之上
+    // （模态会话选择器比它更上层，在其后画）
+    render_completion_menu(f, input_view, app);
+
     // 会话选择器（/resume 无参）：模态覆盖层，画在主布局之上（最后画 = 最上层）
     if app.session_picker.is_some() {
         render_session_picker(f, f.area(), app);
@@ -619,6 +623,15 @@ fn approval_keys_lines(pending: &PendingApproval, inner_width: usize) -> Vec<Lin
         segments.push(("本会话都允许  ".to_string(), green));
     }
     if pending.can_persist_allow {
+        // `[c]` specifier 级：把显示中的这条命令写进 permissions.json，
+        // 其它命令照常审批——亮键同时亮出授权范围（与 `[p]` 亮路径同理）
+        if let Some(command) = pending.command_target.as_ref() {
+            segments.push(("[c] ".to_string(), green));
+            segments.push((
+                format!("允许命令 {}({})  ", clip_chars(&pending.tool, 20), clip_chars(command, 40)),
+                green,
+            ));
+        }
         segments.push(("[s] ".to_string(), green));
         segments.push(("始终允许  ".to_string(), green));
     }
@@ -1446,7 +1459,7 @@ fn render_diff_panel(f: &mut Frame, area: Rect, app: &App) {
                 .as_deref()
                 .map(|p| format!(" {}", p))
                 .unwrap_or_default();
-            (format!(" Diff ·{target} "), card.diff.as_slice())
+            (format!(" Diff ·{target} {} ", if app.diff_full { "·全量" } else { "·截断" }), card.diff.as_slice())
         }
         Some(_) => {
             let block = Block::default()
@@ -1462,7 +1475,10 @@ fn render_diff_panel(f: &mut Frame, area: Rect, app: &App) {
             f.render_widget(placeholder, inner);
             return;
         }
-        None => (" Diff 预览 ".to_string(), app.diff_content.as_slice()),
+        None => (
+            format!(" Diff 预览 {} ", if app.diff_full { "·全量" } else { "·截断" }),
+            app.diff_content.as_slice(),
+        ),
     };
 
     let block = Block::default()
@@ -1499,4 +1515,85 @@ fn render_diff_panel(f: &mut Frame, area: Rect, app: &App) {
 
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
     f.render_widget(paragraph, inner);
+}
+
+/// 补全候选下拉（§9.27，对标 Pi SelectList）：画在输入框上方的对话区底部
+///
+/// 最多 5 行，超出时滚动窗口对准选中项；选中行反色，行尾带 `(n/total)`
+/// 滚动指示。无边框——省下 2 行给候选本身。先 `Clear` 再画，避免下面的
+/// 对话行透出来。
+fn render_completion_menu(f: &mut Frame, input_view: InputView, app: &App) {
+    const MENU_MAX_ROWS: usize = 5;
+    let Some(session) = app.completion.as_ref() else {
+        return;
+    };
+    let total = session.candidates.len();
+    if total == 0 {
+        return;
+    }
+    let rect = input_view.text_rect;
+    if rect.width < 8 {
+        return;
+    }
+    let rows = total.min(MENU_MAX_ROWS).min(rect.y as usize).max(1) as u16;
+    let y = rect.y - rows;
+    let area = Rect::new(rect.x, y, rect.width, rows);
+
+    // 滚动窗口：选中项始终可见（与 Paragraph::scroll 的行口径一致）
+    let visible = rows as usize;
+    let start = if session.index < visible {
+        0
+    } else {
+        (session.index + 1 - visible).min(total - visible)
+    };
+
+    let mut lines: Vec<Line> = Vec::with_capacity(visible);
+    for (i, candidate) in session.candidates[start..start + visible]
+        .iter()
+        .enumerate()
+    {
+        let idx = start + i;
+        let selected = idx == session.index;
+        let mut spans: Vec<Span> = Vec::new();
+        let mut style = Style::default().fg(Color::White);
+        if selected {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        // 行宽预算：指示符 `(n/total)` 只在选中行出现，先给它留位
+        let mut budget: u16 = rect.width;
+        let indicator = if selected {
+            let s = format!(" ({}/{})", idx + 1, total);
+            budget = budget.saturating_sub(s.chars().count() as u16);
+            s
+        } else {
+            String::new()
+        };
+        let label = clip_display_width(&candidate.label, budget.saturating_sub(1));
+        budget = budget.saturating_sub(UnicodeWidthStr::width(label.as_str()) as u16);
+        spans.push(Span::styled(label, style));
+        if !candidate.desc.is_empty() {
+            let desc_text = format!(" {}", candidate.desc);
+            let desc = clip_display_width(&desc_text, budget);
+            spans.push(Span::styled(
+                desc,
+                if selected {
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::REVERSED)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                },
+            ));
+        }
+        if selected {
+            spans.push(Span::styled(
+                indicator,
+                Style::default().fg(Color::White).add_modifier(Modifier::REVERSED),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(lines), area);
 }

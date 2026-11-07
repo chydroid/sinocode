@@ -29,7 +29,8 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, Borders, Gauge, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
+        Block, Borders, Clear, Gauge, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+        Wrap,
     },
     Frame, Terminal,
 };
@@ -176,6 +177,12 @@ enum AppEvent {
         /// 沙箱外、路径遍历、受保护文件——临时放行同样解不开（执行器仍会按
         /// 原拒绝失败），`[y]`/`[a]` 就不该亮。
         can_grant: bool,
+        /// 命令类工具的命令原文（§9.28 specifier 级细授权）
+        ///
+        /// `Some` 时审批条亮 `[c]`：只把**这一条命令**写成 `Tool(command)`
+        /// 规则落 `permissions.json`，与 `[s]` 的工具名级宽授权区分。
+        /// 非命令工具为 `None`——对它们 `[c]` 与 `[s]` 同义，不多亮一个键。
+        command_target: Option<String>,
         respond: tokio::sync::oneshot::Sender<TuiApproval>,
     },
 }
@@ -184,7 +191,8 @@ enum AppEvent {
 ///
 /// 语义与 core 的 `ApprovalDecision` 对齐：`Once`＝「本次允许」、`Session`＝
 /// 「本会话都允许」、`Always`＝「始终允许」（`ApprovedAll`）、`Path`＝「允许该路径」
-/// （`ApprovedWithPath`）。规则本身由 `ToolExecutor::approve_once` /
+/// （`ApprovedWithPath`）、`AlwaysCommand`＝「始终允许这条命令」（specifier 级，
+/// §9.28，载荷是命令原文）。规则本身由 `ToolExecutor::approve_once` /
 /// `approve_for_session` / `allow_path` 与 `runtime::add_persistent_allow_rule` 承载，
 /// TUI 只做选择与展示，不另立判定。
 ///
@@ -200,6 +208,9 @@ pub enum TuiApproval {
     Session,
     /// 始终允许：工具名写进 `permissions.json` 的 allow 列表，重启后仍有效
     Always,
+    /// 始终允许**这一条命令**（§9.28）：`Tool(command)` 规则落
+    /// `permissions.json`，载荷是命令原文
+    AlwaysCommand(String),
     /// 放行本次调用，并把执行器给出的那个路径加入白名单（含落盘）
     Path,
     /// 拒绝
@@ -216,6 +227,8 @@ struct PendingApproval {
     can_persist_allow: bool,
     /// `[y]`/`[a]` 这次是否真能解开拒绝（执行器 `grant_can_unblock` 的结论）
     can_grant: bool,
+    /// 命令类工具的命令原文（`[c]` specifier 授权亮键的依据；非命令工具为 None）
+    command_target: Option<String>,
     respond: Option<tokio::sync::oneshot::Sender<TuiApproval>>,
 }
 
@@ -583,6 +596,23 @@ pub struct App {
     /// **不进对话历史**——复制/选区这类 UI 反馈不该污染发给模型的上下文。
     status_flash: Option<String>,
 
+    /// Diff 面板「全量/截断」开关（Ctrl+O 切换）
+    ///
+    /// 长 diff 被 `DIFF_CLIP`（24 行）折叠时，打开此开关让对话流与
+    /// Diff 面板都渲染全量 diff（`card_rows` 的 `diff_full` 参数走 `usize::MAX`）。
+    /// 关闭即回到截断态。与单卡展开态正交：它只解「diff 被折叠」这一件事，
+    /// 不影响非写文件类卡片（无 diff 段，零开销）。
+    diff_full: bool,
+
+    /// 思考动画帧计数器（每帧递增，用于 spinner 帧选取）
+    ///
+    /// 生成中且无键盘/应用事件时，主循环仍按 80ms 推进此计数器并强制重绘，
+    /// 让「🧠 思考中 ⠋」的 spinner 转起来——否则模型推理期间（尤其
+    /// 不发 thinking token 的模型）界面零刷新，用户光标干等误以为卡死。
+    animation_frame: u64,
+    /// 上次推进动画帧的时刻（用于 80ms 节流）
+    animation_clock: std::time::Instant,
+
     /// `/resume`（无参）会话选择器：Some 时按键被选择器拦截，回车载入/ Esc 取消
     session_picker: Option<SessionPicker>,
 
@@ -828,6 +858,9 @@ impl App {
             search_matches: Vec::new(),
             search_current: 0,
             status_flash: None,
+            diff_full: false,
+            animation_frame: 0,
+            animation_clock: std::time::Instant::now(),
             session_picker: None,
             keymap: keymap::Keymap::default_map(),
             chat_cache: ChatCache {
@@ -1318,6 +1351,8 @@ impl App {
                     self.selection = None;
                     self.selecting = false;
                     self.cursor_position = offset;
+                    // 光标挪到别处，旧补全会话的 token 区间已失效
+                    self.completion = None;
                     self.input_selection = Some(InputSelection {
                         anchor: offset,
                         focus: offset,
@@ -1685,40 +1720,52 @@ impl App {
         true
     }
 
-    // ── Tab 补全（借鉴 Pi Tab/autocomplete）──
+    // ── 输入补全（借鉴 Pi autocomplete + SelectList）──
     //
-    // 编辑态 Tab 先补全光标前的 token（斜杠命令 / 文件路径），无候选时回退成
-    // 键位表原动作（默认 = 切换面板）。Tab 反复按下在候选间循环，输入一变即失效。
+    // 编辑态补全「斜杠命令 / 文件路径 / `@` 附件」，候选以**下拉列表**展示
+    // （渲染层 `render_completion_menu`），不再只靠 Tab 盲循环：
+    // - Tab（或输入 `@`）打开/循环；↑↓ 移动高亮；
+    // - Enter 应用选中候选，斜杠 token 应用后放行给发送（Pi 同款 fall-through）；
+    // - Esc 关闭；可打印字符与退格在菜单打开时**实时过滤**候选；
+    // - 其余按键关闭菜单后落回编辑分发。
+    // 菜单打开期间 ↑↓ 归候选导航，多行草稿的移行先按 Esc——与 Pi 一致。
+
+    /// 构建光标前 token 的候选池（斜杠命令带描述，路径/`@` 走文件系统）
+    fn build_candidates(&self, token: &str) -> Vec<complete::Candidate> {
+        if token.starts_with('/') {
+            complete::slash_candidates(token)
+        } else {
+            let cwd = std::path::PathBuf::from(&self.executor.context().working_dir);
+            complete::token_candidates(token, &cwd)
+        }
+    }
 
     /// Tab：补全光标前 token；有候选时消费事件并返回 true
+    ///
+    /// 已有会话且 token 未变 → 应用当前候选并前进（循环）；否则重新构建。
     fn try_complete(&mut self) -> bool {
         let cursor = self.cursor_position.min(self.input.len());
         let (start, end) = complete::token_span(&self.input, cursor);
-        // 同一 token 连续 Tab：循环下一个候选
+        // 同一 token 连续 Tab：应用当前候选并循环下一个
         if let Some(session) = self.completion.as_mut() {
             if session.span == (start, end) && !session.candidates.is_empty() {
                 session.advance();
-                let chosen = session.current().to_string();
+                let chosen = session.current().label.clone();
                 self.apply_completion(start, end, &chosen);
+                self.refresh_completion();
                 return true;
             }
         }
-        let token = &self.input[start..end];
-        let candidates = if token.starts_with('/') {
-            let names = commands::all_names();
-            complete::slash_candidates(token, &names)
-        } else {
-            let cwd = std::path::PathBuf::from(&self.executor.context().working_dir);
-            complete::path_candidates(token, &cwd)
-        };
+        let token = self.input[start..end].to_string();
+        let candidates = self.build_candidates(&token);
         if candidates.is_empty() {
             self.completion = None;
             return false;
         }
-        let chosen = candidates[0].clone();
+        let chosen = candidates[0].label.clone();
         self.apply_completion(start, end, &chosen);
-        // 多候选才保留会话供 Tab 循环；单候选用完即弃，让下次 Tab 对**新** token
-        // 重新补全（如目录 `sub/` → 列出其内容，连续补全更顺手）
+        // 多候选才保留会话供下拉展示与 Tab 循环；单候选用完即弃，让下次 Tab 对
+        // **新** token 重新补全（如目录 `sub/` → 列出其内容，连续补全更顺手）
         self.completion = if candidates.len() > 1 {
             Some(complete::Completion {
                 span: (start, start + chosen.len()),
@@ -1729,6 +1776,109 @@ impl App {
             None
         };
         true
+    }
+
+    /// 菜单打开时的实时过滤：按当前光标 token 重建候选（输入变了仍可继续筛选）
+    ///
+    /// 返回 true 表示菜单还开着。token 变空或无候选时关闭菜单。
+    fn refresh_completion(&mut self) -> bool {
+        let cursor = self.cursor_position.min(self.input.len());
+        let (start, end) = complete::token_span(&self.input, cursor);
+        let token = self.input[start..end].to_string();
+        if token.is_empty() {
+            self.completion = None;
+            return false;
+        }
+        let candidates = self.build_candidates(&token);
+        if candidates.is_empty() {
+            self.completion = None;
+            return false;
+        }
+        let Some(session) = self.completion.as_mut() else {
+            return false;
+        };
+        session.span = (start, end);
+        session.candidates = candidates;
+        session.index = session.index.min(session.candidates.len() - 1);
+        true
+    }
+
+    /// 菜单打开期间的按键：`Some(true)` 已消费、`None` 关闭菜单并放行给编辑分发
+    fn handle_completion_key(&mut self, key: KeyEvent) -> Option<bool> {
+        let no_mods = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Up if no_mods => {
+                if let Some(session) = self.completion.as_mut() {
+                    if session.index == 0 {
+                        session.index = session.candidates.len() - 1;
+                    } else {
+                        session.index -= 1;
+                    }
+                }
+                Some(true)
+            }
+            KeyCode::Down if no_mods => {
+                if let Some(session) = self.completion.as_mut() {
+                    session.advance();
+                }
+                Some(true)
+            }
+            KeyCode::Tab if no_mods => {
+                self.try_complete();
+                Some(true)
+            }
+            KeyCode::Enter if no_mods => {
+                // 应用当前候选；斜杠 token 应用后放行给发送（Pi fall-through）
+                let falls_through = self.apply_selected_candidate();
+                if falls_through {
+                    None
+                } else {
+                    Some(true)
+                }
+            }
+            KeyCode::Esc => {
+                self.completion = None;
+                Some(true)
+            }
+            KeyCode::Char(c) if no_mods => {
+                self.insert_char(c);
+                self.refresh_completion();
+                Some(true)
+            }
+            KeyCode::Backspace => {
+                self.delete_char();
+                self.refresh_completion();
+                Some(true)
+            }
+            // ←→ / Home / End 等移动光标的编辑动作：关闭菜单后照常分发
+            KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End => {
+                self.completion = None;
+                None
+            }
+            _ => {
+                self.completion = None;
+                None
+            }
+        }
+    }
+
+    /// 应用当前选中的候选到输入框；返回是否放行给后续分发（斜杠 token → 发送）
+    ///
+    /// 应用即「选定」：菜单随之关闭（Tab 循环负责换下一个候选）。
+    fn apply_selected_candidate(&mut self) -> bool {
+        let (start, end, label) = {
+            let Some(session) = self.completion.as_ref() else {
+                return false;
+            };
+            let (start, end) = session.span;
+            (start, end, session.current().label.clone())
+        };
+        let was_slash = label.starts_with('/');
+        self.apply_completion(start, end, &label);
+        self.completion = None;
+        was_slash
     }
 
     /// 把 `[start, end)` 换成候选文本并把光标挪到末尾
@@ -1851,13 +2001,24 @@ impl App {
         if self.pending_approval.is_some() {
             return self.handle_approval_key(key);
         }
+        // 补全菜单打开期间，按键先归候选导航/应用（编辑分发前拦截）；
+        // 未被菜单消费的键关闭菜单后照常分发。
+        if self.input_mode == InputMode::Editing
+            && self.pending_approval.is_none()
+            && self.completion.is_some()
+        {
+            if let Some(handled) = self.handle_completion_key(key) {
+                return handled;
+            }
+        }
         match self.input_mode {
             InputMode::Normal => self.handle_normal_mode(key, tx),
             InputMode::Editing => self.handle_editing_mode(key, tx),
         }
     }
 
-    /// 处理审批等待期间的按键：`y` 本次 / `a` 本会话 / `s` 始终 / `p` 该路径 / `n`·`Esc` 拒绝
+    /// 处理审批等待期间的按键：`y` 本次 / `a` 本会话 / `s` 始终 / `c` 这条命令 /
+    /// `p` 该路径 / `n`·`Esc` 拒绝
     ///
     /// 未命中上述按键时吞掉事件（不落入编辑模式），避免用户在待审批时
     /// 误把字符打进输入框。Esc 是拒绝而非退出。
@@ -1871,7 +2032,7 @@ impl App {
     /// - `y`/`a` 的门是 `grant_can_unblock`（两档共用，差别只在生命周期）：
     ///   临时放行解不开授权短路**之前**的安全门。
     fn handle_approval_key(&mut self, key: KeyEvent) -> bool {
-        let (can_grant, can_grant_path, can_persist_allow) = self
+        let (can_grant, can_grant_path, can_persist_allow, command_target) = self
             .pending_approval
             .as_ref()
             .map(|pending| {
@@ -1879,14 +2040,23 @@ impl App {
                     pending.can_grant,
                     pending.path_target.is_some(),
                     pending.can_persist_allow,
+                    pending.command_target.clone(),
                 )
             })
-            .unwrap_or((false, false, false));
+            .unwrap_or((false, false, false, None));
         let decision = match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') if can_grant => Some(TuiApproval::Once),
             KeyCode::Char('a') | KeyCode::Char('A') if can_grant => Some(TuiApproval::Session),
             KeyCode::Char('s') | KeyCode::Char('S') if can_persist_allow => {
                 Some(TuiApproval::Always)
+            }
+            // `[c]`：specifier 级细授权（§9.28）。可用性与 `[s]` 同门
+            // （can_persist_allow——specifier 规则同在 allow 列表、同一位次），
+            // 且只在命令类工具亮（command_target 由后台循环从参数里解析）。
+            KeyCode::Char('c') | KeyCode::Char('C')
+                if can_persist_allow && command_target.is_some() =>
+            {
+                Some(TuiApproval::AlwaysCommand(command_target.unwrap()))
             }
             KeyCode::Char('p') | KeyCode::Char('P') if can_grant_path => Some(TuiApproval::Path),
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Some(TuiApproval::Reject),
@@ -2258,6 +2428,8 @@ impl App {
             self.toggle_plan_mode();
         } else if self.keymap.is(&key, TuiAction::ClearScreen) {
             self.clear_screen();
+        } else if self.keymap.is(&key, TuiAction::ToggleDiffFull) {
+            self.toggle_diff_full();
         }
         true
     }
@@ -2539,6 +2711,31 @@ impl App {
         }
         self.input.insert(self.cursor_position, c);
         self.cursor_position += c.len_utf8();
+        // `@` 在 token 起始处输入 → 打开附件补全菜单（Pi autocomplete 的触发方式；
+        // token 中间的 `@`——如邮箱——不触发）
+        if c == '@' {
+            let cursor = self.cursor_position.min(self.input.len());
+            let (start, _) = complete::token_span(&self.input, cursor);
+            if start + 1 == cursor {
+                self.open_completion_menu();
+            }
+        }
+    }
+
+    /// 打开当前 token 的补全菜单（不写输入；`@` 触发入口，Tab 走 `try_complete`）
+    fn open_completion_menu(&mut self) {
+        let cursor = self.cursor_position.min(self.input.len());
+        let (start, end) = complete::token_span(&self.input, cursor);
+        let token = self.input[start..end].to_string();
+        let candidates = self.build_candidates(&token);
+        if candidates.is_empty() {
+            return;
+        }
+        self.completion = Some(complete::Completion {
+            span: (start, end),
+            candidates,
+            index: 0,
+        });
     }
 
     /// bracketed paste 粘贴（§9.19）：整段文本一次入缓冲
@@ -2622,6 +2819,20 @@ impl App {
             .plan_mode
             .write()
             .unwrap_or_else(|e| e.into_inner()) = self.plan_mode;
+    }
+
+    /// 切换 Diff 面板「全量/截断」视图（Ctrl+O）
+    ///
+    /// 长 diff 被 `DIFF_CLIP`（24 行）折叠时，打开此开关让对话流与 Diff 面板
+    /// 都渲染全量 diff；再按一次回到截断态。与单卡展开态正交：它只解
+    /// 「diff 被折叠」这一件事，不影响非写文件类卡片。
+    fn toggle_diff_full(&mut self) {
+        self.diff_full = !self.diff_full;
+        self.status_flash = Some(if self.diff_full {
+            "Diff 已切换为全量视图（再按一次回到截断）".to_string()
+        } else {
+            "Diff 已回到截断视图".to_string()
+        });
     }
 
     /// 清屏
@@ -2866,6 +3077,7 @@ impl App {
                 path_target,
                 can_persist_allow,
                 can_grant,
+                command_target,
                 respond,
             } => {
                 self.pending_approval = Some(PendingApproval {
@@ -2875,6 +3087,7 @@ impl App {
                     path_target,
                     can_persist_allow,
                     can_grant,
+                    command_target,
                     respond: Some(respond),
                 });
                 self.status = AppStatus::AwaitingApproval;
@@ -3655,6 +3868,10 @@ async fn run_agent_loop(
                 // 「允许该路径」这一档只在**路径放行真能解开这次拒绝**时才给出：
                 // 判定权交给执行器（`path_grant_target`），TUI 不从参数文本里猜路径。
                 let path_target = executor.path_grant_target(&args);
+                // 命令类工具带上命令原文，审批条据此亮 `[c]`（specifier 级授权）；
+                // 与 `[s]` 共用 can_persist_allow 这一门： specifier 规则同在 allow
+                // 列表、同一位次——allow 解不开的拒绝，`Tool(command)` 同样解不开。
+                let command_target = session_command(tool_name, &args).map(str::to_string);
                 let (respond_tx, respond_rx) = tokio::sync::oneshot::channel();
                 if tx
                     .send(AppEvent::ApprovalRequired {
@@ -3664,6 +3881,7 @@ async fn run_agent_loop(
                         path_target: path_target.clone(),
                         can_persist_allow,
                         can_grant,
+                        command_target,
                         respond: respond_tx,
                     })
                     .is_err()
@@ -3707,6 +3925,26 @@ async fn run_agent_loop(
                         }
                         // 本次仍按会话级放行：allow 规则要在下一次 `permission_decision`
                         // 里才起作用，而执行前还得过一次 `check_permission`。
+                        executor.approve_for_session(tool_name, session_command(tool_name, &args));
+                    }
+                    TuiApproval::AlwaysCommand(command) => {
+                        // specifier 级细授权（§9.28）：`Tool(command)` 规则落
+                        // permissions.json，只放开**这一条命令**——宽授权从「工具名级」
+                        // 收窄到「命令级」，同一命令下次不再问，其它命令照常审批
+                        // （Claude Code 的 `Bash(git status)` 形态；matches_specifier
+                        // 的命令 glob 已在规则引擎里）。可用性门与 `[s]` 同一档
+                        // （can_persist_allow）：allow 解不开的拒绝，specifier 同样解不开。
+                        let rule = format!("{}({})", tool_name, command);
+                        let rules = executor.permission_rules_handle();
+                        if let Some(path) = crate::runtime::permissions_file_path() {
+                            if let Err(e) =
+                                crate::runtime::add_persistent_allow_rule(&path, &rules, &rule)
+                            {
+                                // 落盘失败不回滚本次会话的放行：同 `[s]` 的降级语义
+                                tracing::warn!("保存权限规则失败: {}", e);
+                            }
+                        }
+                        // 本次按会话级放行（specifier 规则下一次 decision 才生效）
                         executor.approve_for_session(tool_name, session_command(tool_name, &args));
                     }
                     TuiApproval::Path => {
@@ -3779,6 +4017,9 @@ async fn run_agent_loop(
                                 path_target: None,
                                 can_persist_allow: true,
                                 can_grant: false,
+                                // 沙箱门的持久化走 approval_rules.json（`[s]` 分支），
+                                // 不经 permissions.json 的 specifier 规则，不亮 `[c]`
+                                command_target: None,
                                 respond: respond_tx,
                             })
                             .is_err()
@@ -4540,6 +4781,24 @@ pub async fn run_tui(
         app.drain_follow_up(&tx);
         if app.queue_len() != queued_before {
             dirty = true;
+        }
+
+        // 思考动画 tick（§9.19）：生成中且本轮无任何事件时，按 80ms 推进
+        // `animation_frame` 并强制下一帧重绘，让「🧠 思考中 ⠋」的 spinner 转起来。
+        //
+        // 为什么必须显式推进：`dirty` 只在键盘/应用事件/任务图变更时置位，
+        // 而模型推理期间（尤其不发 thinking token 的模型）这些事件一个都不来，
+        // 主循环会一直停在 `dirty=false` 的空转分支，spinner 帧永远不变——
+        // 用户看到的仍是静止的「●」，误以为卡死。80ms 与 spinner.rs 同周期，
+        // 既看得见动画又不至于每帧都重建对话文档（签名只在帧号变时才变）。
+        if app.is_generating {
+            let now = std::time::Instant::now();
+            let elapsed_ms = now.duration_since(app.animation_clock).as_millis();
+            if elapsed_ms >= 80 {
+                app.animation_frame = app.animation_frame.wrapping_add(1);
+                app.animation_clock = now;
+                dirty = true;
+            }
         }
     }
 

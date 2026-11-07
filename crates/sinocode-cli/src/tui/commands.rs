@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 // 「补全里有、help 里没有、按下去没反应」在三端各写一份而漂移。
 // 本文件只保留 TUI 视角的执行分发与文案包装。
 
-pub(super) use sinocode_core::slash_catalog::{all_names, canonical, CommandKind, CommandSpec};
+pub(super) use sinocode_core::slash_catalog::{canonical, CommandKind, CommandSpec};
 
 /// TUI 视角的 /help 总表
 pub(super) fn help_text() -> String {

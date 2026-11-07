@@ -199,6 +199,17 @@ fn push_approval_with(
     can_persist_allow: bool,
     can_grant: bool,
 ) -> tokio::sync::oneshot::Receiver<TuiApproval> {
+    push_approval_full(app, path_target, can_persist_allow, can_grant, None)
+}
+
+/// 全参数版本：再带 specifier 授权的命令原文（§9.28 的 `[c]` 亮键依据）
+fn push_approval_full(
+    app: &mut App,
+    path_target: Option<String>,
+    can_persist_allow: bool,
+    can_grant: bool,
+    command_target: Option<String>,
+) -> tokio::sync::oneshot::Receiver<TuiApproval> {
     let (respond, answered) = tokio::sync::oneshot::channel();
     app.handle_app_event(AppEvent::ApprovalRequired {
         tool: "run_command".to_string(),
@@ -207,6 +218,7 @@ fn push_approval_with(
         path_target,
         can_persist_allow,
         can_grant,
+        command_target,
         respond,
     });
     answered
@@ -352,6 +364,53 @@ fn always_key_answers_only_when_the_rule_can_unblock() {
         app.pending_approval.is_none(),
         "规则放行能解开时 s 应完成回答"
     );
+    assert_eq!(answered.try_recv().ok(), Some(TuiApproval::Always));
+}
+
+/// `[c]` specifier 授权：亮键 = can_persist_allow 且命令原文存在
+///
+/// 与 `[s]` 同一条诚实性约束（specifier 规则同在 allow 列表、同一位次）；
+/// 额外条件是非命令工具不亮——对它们 `[c]` 与 `[s]` 同义。
+#[test]
+fn always_command_key_answers_with_the_command_payload() {
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    // 亮键：持久化门开 + 命令原文在
+    let mut app = test_app();
+    let mut answered = push_approval_full(
+        &mut app,
+        None,
+        true,
+        true,
+        Some("npm test".to_string()),
+    );
+    app.handle_key_event(key(KeyCode::Char('c')), &tx);
+    assert!(app.pending_approval.is_none(), "c 应完成回答");
+    assert_eq!(
+        answered.try_recv().ok(),
+        Some(TuiApproval::AlwaysCommand("npm test".to_string())),
+        "决策载荷应携带命令原文"
+    );
+
+    // 不亮键一：安全门拦下的拒绝，specifier 同样解不开
+    let mut app = test_app();
+    let mut unanswered = push_approval_full(&mut app, None, false, true, Some("npm test".into()));
+    app.handle_key_event(key(KeyCode::Char('c')), &tx);
+    assert!(app.pending_approval.is_some(), "can_persist_allow=false 时 c 应被吞");
+    assert!(unanswered.try_recv().is_err());
+
+    // 不亮键二：非命令工具（command_target=None）——`[c]` 与 `[s]` 同义，不重复亮
+    let mut app = test_app();
+    let mut unanswered = push_approval_with(&mut app, None, true, true);
+    app.handle_key_event(key(KeyCode::Char('c')), &tx);
+    assert!(app.pending_approval.is_some(), "无命令原文时 c 应被吞");
+    assert!(unanswered.try_recv().is_err());
+
+    // `[s]` 不受影响：工具名级宽授权仍在
+    let mut app = test_app();
+    let mut answered = push_approval_with(&mut app, None, true, true);
+    app.handle_key_event(key(KeyCode::Char('s')), &tx);
+    assert!(app.pending_approval.is_none());
     assert_eq!(answered.try_recv().ok(), Some(TuiApproval::Always));
 }
 
@@ -1629,6 +1688,149 @@ fn tab_completes_paths_and_clears_session_on_typing() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+// ── 补全下拉（§9.27，对标 Pi autocomplete SelectList）──
+
+#[test]
+fn at_opens_completion_menu_and_filters_live() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    let base = std::env::temp_dir().join(format!("sinocode-tui-at-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("readme.md"), "x").unwrap();
+    std::fs::write(base.join("main.rs"), "x").unwrap();
+    Arc::get_mut(&mut app.executor)
+        .unwrap()
+        .context_mut()
+        .working_dir = base.to_string_lossy().to_string();
+    app.input_mode = InputMode::Editing;
+
+    // 输入 `@`（token 起始）：菜单打开，候选保留 `@` 前缀
+    app.handle_key_event(key(KeyCode::Char('@')), &tx);
+    let session = app.completion.as_ref().expect("输入 @ 应打开补全菜单");
+    assert!(
+        session.candidates.iter().any(|c| c.label.starts_with('@')),
+        "候选应保留 @ 前缀: {:?}",
+        session.candidates
+    );
+
+    // 继续输入：实时过滤，菜单保持
+    app.handle_key_event(key(KeyCode::Char('r')), &tx);
+    assert_eq!(app.input, "@r");
+    let session = app.completion.as_ref().expect("继续输入应保持菜单");
+    assert!(
+        session.candidates.iter().any(|c| c.label == "@readme.md"),
+        "应筛出 readme.md: {:?}",
+        session.candidates
+    );
+
+    // 筛不出候选：菜单关闭、文本保留
+    app.handle_key_event(key(KeyCode::Char('z')), &tx);
+    app.handle_key_event(key(KeyCode::Char('z')), &tx);
+    assert!(app.completion.is_none(), "无候选应关闭菜单");
+    assert_eq!(app.input, "@rzz");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn completion_up_down_moves_highlight_without_touching_input() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    let base = std::env::temp_dir().join(format!("sinocode-tui-menu-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("a_one.txt"), "x").unwrap();
+    std::fs::write(base.join("b_two.txt"), "x").unwrap();
+    Arc::get_mut(&mut app.executor)
+        .unwrap()
+        .context_mut()
+        .working_dir = base.to_string_lossy().to_string();
+    app.input_mode = InputMode::Editing;
+
+    app.handle_key_event(key(KeyCode::Char('@')), &tx);
+    let before_index = app.completion.as_ref().unwrap().index;
+
+    // ↓：高亮前进，输入不动
+    app.handle_key_event(key(KeyCode::Down), &tx);
+    let session = app.completion.as_ref().unwrap();
+    assert_ne!(session.index, before_index, "↓ 应移动高亮");
+    assert_eq!(app.input, "@", "移动高亮不改输入");
+    assert_eq!(session.index, before_index + 1);
+
+    // ↑：回绕
+    app.handle_key_event(key(KeyCode::Up), &tx);
+    assert_eq!(app.completion.as_ref().unwrap().index, before_index);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn completion_enter_applies_non_slash_candidate() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    let base = std::env::temp_dir().join(format!("sinocode-tui-apply-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("alpha.txt"), "x").unwrap();
+    std::fs::write(base.join("beta.md"), "x").unwrap();
+    Arc::get_mut(&mut app.executor)
+        .unwrap()
+        .context_mut()
+        .working_dir = base.to_string_lossy().to_string();
+    app.input_mode = InputMode::Editing;
+
+    app.handle_key_event(key(KeyCode::Char('@')), &tx);
+    app.handle_key_event(key(KeyCode::Enter), &tx);
+    assert!(app.completion.is_none(), "应用即选定，菜单关闭");
+    assert!(
+        app.input.starts_with('@') && app.input.len() > 1,
+        "候选文本应写进输入: {}",
+        app.input
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn completion_enter_on_slash_falls_through_to_send() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.input_mode = InputMode::Editing;
+    set_input(&mut app, "/h", 2);
+
+    // Tab：应用首个候选 /help 并保留下拉会话（多候选）
+    app.handle_key_event(key(KeyCode::Tab), &tx);
+    assert_eq!(app.input, "/help", "Tab 应应用首个候选");
+    assert!(app.completion.is_some(), "多候选应保留菜单");
+
+    // Enter：应用 + 放行发送（Pi fall-through；/help 是本地命令，输入被清空）
+    app.handle_key_event(key(KeyCode::Enter), &tx);
+    assert!(app.completion.is_none(), "应用后菜单关闭");
+    assert!(app.input.is_empty(), "斜杠命令应已发送: {}", app.input);
+}
+
+#[test]
+fn completion_esc_closes_menu_and_keeps_text() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    let base = std::env::temp_dir().join(format!("sinocode-tui-esc-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("alpha.txt"), "x").unwrap();
+    Arc::get_mut(&mut app.executor)
+        .unwrap()
+        .context_mut()
+        .working_dir = base.to_string_lossy().to_string();
+    app.input_mode = InputMode::Editing;
+
+    app.handle_key_event(key(KeyCode::Char('@')), &tx);
+    assert!(app.completion.is_some());
+    app.handle_key_event(key(KeyCode::Esc), &tx);
+    assert!(app.completion.is_none(), "Esc 应关闭菜单");
+    assert_eq!(app.input, "@", "Esc 不清输入");
+    // 菜单关了，↑↓ 回到编辑语义（不再被候选导航拦截）
+    app.handle_key_event(key(KeyCode::Up), &tx);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn tab_falls_through_to_panel_when_no_candidate() {
     let mut app = test_app();
@@ -2824,7 +3026,7 @@ fn command_catalog_has_no_duplicate_names_or_aliases() {
         }
     }
     // 规范名必须能在补全池里被检索到
-    let names = commands::all_names();
+    let names = sinocode_core::slash_catalog::all_names();
     for spec in sinocode_core::slash_catalog::COMMANDS {
         assert!(names.contains(&spec.name), "补全池缺少 /{}", spec.name);
     }
@@ -3128,13 +3330,13 @@ fn think_sets_reasoning_effort_for_next_turn() {
 fn tab_completion_knows_new_session_commands() {
     let mut app = test_app();
     let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    // §9.27 下拉语义：Tab 应用首个候选；单候选用完即弃，多候选才保留会话
     set_input(&mut app, "/rewi", 5);
     app.handle_editing_mode(key(KeyCode::Tab), &tx);
     assert_eq!(app.input, "/rewind", "新命令应进入补全池");
 
     set_input(&mut app, "/checkp", 7);
-    let names = commands::all_names();
-    let candidates = complete::slash_candidates("/checkp", &names);
+    let candidates = complete::slash_candidates("/checkp");
     assert!(!candidates.is_empty(), "候选池应命中检查点命令");
     let completed = app.try_complete();
     assert!(completed, "try_complete 应消费 Tab");

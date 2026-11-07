@@ -1591,3 +1591,65 @@ fn streaming_output_table_renders_too() {
     );
     assert!(!joined.contains("|---"), "分隔行不应原样显示: {lines:?}");
 }
+
+// ── 补全候选下拉（§9.27）──
+
+#[test]
+fn completion_menu_renders_candidates_and_indicator() {
+    let mut app = app();
+    app.completion = Some(complete::Completion {
+        span: (0, 2),
+        candidates: vec![
+            complete::Candidate {
+                label: "@alpha.txt".to_string(),
+                desc: String::new(),
+            },
+            complete::Candidate {
+                label: "@beta.md".to_string(),
+                desc: "说明列".to_string(),
+            },
+        ],
+        index: 0,
+    });
+    app.input = "@a".to_string();
+    app.cursor_position = 2;
+    let (lines, _) = render(&mut app, 100, 24);
+    let joined = lines.join("\n");
+    assert!(joined.contains("@alpha.txt"), "候选应画进 buffer: {joined}");
+    assert!(joined.contains("@beta.md"), "第二候选应可见: {joined}");
+    assert!(joined.contains("(1/2)"), "选中行应带滚动指示: {joined}");
+}
+
+#[test]
+fn completion_menu_scrolls_window_to_selection() {
+    let mut app = app();
+    let candidates: Vec<complete::Candidate> = (0..8)
+        .map(|i| complete::Candidate {
+            label: format!("@file{i}.txt"),
+            desc: String::new(),
+        })
+        .collect();
+    app.completion = Some(complete::Completion {
+        span: (0, 2),
+        candidates,
+        index: 6,
+    });
+    app.input = "@f".to_string();
+    app.cursor_position = 2;
+    let (lines, _) = render(&mut app, 100, 24);
+    let joined = lines.join("\n");
+    // 窗口对准选中项：file6 可见，file0 滚出窗口
+    assert!(joined.contains("@file6.txt"), "选中项应可见: {joined}");
+    assert!(!joined.contains("@file0.txt"), "窗口外候选不画: {joined}");
+    assert!(joined.contains("(7/8)"), "指示按全局序号: {joined}");
+}
+
+#[test]
+fn no_completion_menu_when_session_absent() {
+    let mut app = app();
+    app.input = "普通输入".to_string();
+    app.cursor_position = 12;
+    let (lines, _) = render(&mut app, 100, 24);
+    let joined = lines.join("\n");
+    assert!(!joined.contains("(0/0)"), "无会话不画指示: {joined}");
+}
