@@ -6,6 +6,32 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.561] — 2026-11-08
+
+### 输入缓存（prompt cache）命中率专项
+
+同会话逐轮请求的前缀高度重合，此前却没有任何机制把请求路由到同一缓存区，
+也没有任何命中率观测手段。本版三项改进：
+
+- **会话稳定缓存路由键**：`ChatRequest.prompt_cache_key` 携带每会话唯一的
+  稳定键，GUI/REPL/TUI/Server 四前端全部接线（AgentLoop 三处推理请求 +
+  流中断续传重建请求；TUI 每实例稳定键；Server 用 session_id）。OpenAI
+  协议发 `prompt_cache_key`、Anthropic 协议发 `metadata.user_id`——相同键
+  的请求被路由到同一缓存区，前缀复用率随之提升。
+- **三档门控（对标 Pi promptCacheKeyMode）**：`auto`（缺省，仅官方
+  openai.com 域发送——GLM/DeepSeek 等 OpenAI 兼容网关对未知字段的处理
+  不可控，不盲发）/ `enabled`（有键就发，转发代理受益）/ `disabled`。
+  经 `ProviderConfig.extra["prompt_cache_key_mode"]` 配置；键优先级为
+  请求级 > 配置级。
+- **逐请求命中率日志**：`target=cache` 的 INFO 日志记录每次请求的
+  prompt / cache_read / cache_creation 与账单口径命中率（流式与非流式
+  双路径覆盖），后续调优有基线可查（`grep cache ~/.sinocode/logs/…`）。
+- **压缩摘要请求隔离**：`compact_with_llm` 的摘要请求显式不带会话缓存
+  路由键——一次性摘要调用不应污染会话缓存区。
+
+配套：openai 门控单测 6 断言；models/core/cli/server 四 crate 3180 项
+测试全绿。
+
 ## [1.0.560] — 2026-11-08
 
 ### TUI：思考行显示本轮耗时 / token / 阶段
