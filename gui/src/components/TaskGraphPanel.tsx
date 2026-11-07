@@ -18,7 +18,8 @@ interface TaskGraphLine {
   kind: string;
   state: string;
   phase?: string;
-  waitingOn: string[];
+  // 后端 waiting_on 为空数组时 skip_serializing_if 会省略该字段
+  waitingOn?: string[];
   sleepingUntilMs?: number;
   background: boolean;
   abortReason?: string;
@@ -228,10 +229,11 @@ export default function TaskGraphPanel({ onClose }: TaskGraphPanelProps) {
             {data.lines.map((line) => {
               const hasBlock = !!line.blocked;
               const isChild = !!line.parent;
+              const waitingOn = line.waitingOn ?? [];
               const detailParts: string[] = [];
               if (isChild && line.parent) detailParts.push(`父任务 ${line.parent}`);
               if (line.phase) detailParts.push(`阶段 ${line.phase}`);
-              if (line.waitingOn.length > 0) detailParts.push(`等待 ${line.waitingOn.join(", ")}`);
+              if (waitingOn.length > 0) detailParts.push(`等待 ${waitingOn.join(", ")}`);
               if (line.sleepingUntilMs) detailParts.push(`至 ${new Date(line.sleepingUntilMs).toLocaleTimeString()}`);
               if (line.outcomeStatus) detailParts.push(line.outcomeMessage ? `结果 ${line.outcomeStatus}: ${line.outcomeMessage}` : `结果 ${line.outcomeStatus}`);
               if (line.blocked) detailParts.push(`阻塞: ${blockedLabel(line.blocked)}`);

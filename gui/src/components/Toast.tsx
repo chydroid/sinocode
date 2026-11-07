@@ -11,6 +11,7 @@ import {
   FiRefreshCw,
   FiList,
 } from 'react-icons/fi';
+import { TaskStepsList } from "./chat/task-progress";
 
 export type ToastType = 'success' | 'error' | 'warning' | 'info';
 
@@ -289,8 +290,8 @@ const MAX_TOASTS = 5;
 /// 右上角常驻的任务进度卡片
 ///
 /// 需求：把 todo_list（后端由 todo_write 同步为 task_steps）的完成情况
-/// 纳入提示区域。这里只展示**已完成的条目**，未完成项仍由 ChatPanel 的
-/// 任务进度条展开查看，避免右上角被整份清单撑满。
+/// 纳入提示区域。默认只展示**已完成的条目**，避免右上角被整份清单撑满；
+/// 鼠标悬停时在下方展开完整步骤清单，离开 1s 后收起（可移入清单选中复制）。
 const TaskProgressCard: React.FC<{
   progress: TaskProgressSnapshot;
   onDismiss: () => void;
@@ -299,36 +300,86 @@ const TaskProgressCard: React.FC<{
   const done = Math.max(0, Math.min(progress.current, total));
   const completed = progress.steps.slice(0, done);
   const latestStep = completed.length > 0 ? completed[completed.length - 1] : null;
+  // 全部步骤完成且任务已结束后显示「已完成」；中途结束（仍有未完成项）不显示，
+  // 避免把中断/放弃的任务标成完成。
+  const allDone = done >= total;
+
+  // 悬停展开：toast 条与下方清单同属一个 hover 区域，鼠标可在两者之间移动以选中复制；
+  // 离开整个区域 1s 后才收起，期间重新进入会取消收起。
+  const [expanded, setExpanded] = useState(false);
+  const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const cancelHide = () => {
+    if (hideTimerRef.current !== null) {
+      clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
+    }
+  };
+  // 卸载时清掉待执行的隐藏定时器，避免对已卸载组件 setState
+  useEffect(() => {
+    return () => {
+      if (hideTimerRef.current !== null) {
+        clearTimeout(hideTimerRef.current);
+        hideTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleEnter = () => {
+    cancelHide();
+    setExpanded(true);
+  };
+  const handleLeave = () => {
+    cancelHide();
+    hideTimerRef.current = setTimeout(() => {
+      hideTimerRef.current = null;
+      setExpanded(false);
+    }, 1000);
+  };
 
   return (
     <div
-      className="pointer-events-auto mt-12 w-full max-w-[508px] px-3 py-1.5 rounded-lg shadow-lg text-sm bg-[#1f2937] text-white border-l-4 border-accent animate-slide-in"
-      role="status"
-      aria-label="任务进度"
-      data-testid="toast-task-progress"
+      className="pointer-events-auto mt-12 w-full max-w-[508px] flex flex-col"
+      onMouseEnter={handleEnter}
+      onMouseLeave={handleLeave}
+      data-testid="toast-task-progress-region"
     >
-      <div className="flex items-center gap-2">
-        <FiList className="w-4 h-4 flex-shrink-0 text-accent" />
-        <span className="text-xs opacity-80 tabular-nums">{done}/{total}</span>
-        {latestStep && (
-          // 截断阀值：max-w 较默认 +48px（≈ 4 汉字 / 8 英文显示宽），让最新步骤文本多露出一截
-          <span className="text-xs opacity-90 truncate max-w-[308px]">
-            {latestStep}
-          </span>
-        )}
-        {progress.running ? (
-          <span className="ml-auto text-2xs opacity-70">执行中</span>
-        ) : null}
-        <button
-          onClick={onDismiss}
-          className={`opacity-70 hover:opacity-100 transition-opacity flex-shrink-0 ${
-            progress.running ? "" : "ml-auto"
-          }`}
-          aria-label="隐藏任务进度"
-        >
-          <FiX className="w-3.5 h-3.5" />
-        </button>
+      <div
+        className="px-3 py-1.5 rounded-lg shadow-lg text-sm bg-[#1f2937] text-white border-l-4 border-accent animate-slide-in"
+        role="status"
+        aria-label="任务进度"
+        data-testid="toast-task-progress"
+      >
+        <div className="flex items-center gap-2">
+          <FiList className="w-4 h-4 flex-shrink-0 text-accent" />
+          <span className="text-xs opacity-80 tabular-nums">{done}/{total}</span>
+          {latestStep && (
+            // 截断阀值：max-w 较默认 +48px（≈ 4 汉字 / 8 英文显示宽），让最新步骤文本多露出一截
+            <span className="text-xs opacity-90 truncate max-w-[308px]">
+              {latestStep}
+            </span>
+          )}
+          {progress.running ? (
+            <span className="ml-auto text-2xs opacity-70">执行中</span>
+          ) : allDone ? (
+            <span className="ml-auto text-2xs opacity-70">已完成</span>
+          ) : null}
+          <button
+            onClick={onDismiss}
+            className={`opacity-70 hover:opacity-100 transition-opacity flex-shrink-0 ${
+              progress.running || allDone ? "" : "ml-auto"
+            }`}
+            aria-label="隐藏任务进度"
+          >
+            <FiX className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
+      {expanded && (
+        <div className="mt-1 rounded-lg shadow-lg bg-[#1f2937] text-white border border-white/10 animate-slide-in">
+          <TaskStepsList steps={progress.steps} done={done} />
+        </div>
+      )}
     </div>
   );
 };

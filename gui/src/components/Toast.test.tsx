@@ -303,4 +303,65 @@ describe("Toast", () => {
     });
     expect(screen.queryByTestId("toast-task-progress")).not.toBeInTheDocument();
   });
+
+  it("悬停任务进度 toast 展开完整步骤清单，移出 1 秒后收起", () => {
+    render(<ToastContainer />);
+    act(() => {
+      setToastTaskProgress({
+        steps: ["读取文件", "修改代码", "运行测试"],
+        current: 2,
+        running: true,
+      });
+    });
+
+    const region = screen.getByTestId("toast-task-progress-region");
+    // 默认不展开完整清单
+    expect(screen.queryByTestId("task-steps-list")).not.toBeInTheDocument();
+
+    // 悬停 toast 条：展开完整步骤，文本可选中复制
+    fireEvent.mouseEnter(region);
+    const list = screen.getByTestId("task-steps-list");
+    expect(list).toHaveTextContent("读取文件");
+    expect(list).toHaveTextContent("修改代码");
+    expect(list).toHaveTextContent("运行测试");
+
+    // 移出后 1 秒内仍显示（留出时间移入清单复制）
+    fireEvent.mouseLeave(region);
+    act(() => {
+      vi.advanceTimersByTime(999);
+    });
+    expect(screen.queryByTestId("task-steps-list")).toBeInTheDocument();
+
+    // 满 1 秒后收起
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(screen.queryByTestId("task-steps-list")).not.toBeInTheDocument();
+  });
+
+  it("移出后 1 秒内重新进入会取消收起", () => {
+    render(<ToastContainer />);
+    act(() => {
+      setToastTaskProgress({
+        steps: ["步骤一", "步骤二"],
+        current: 1,
+        running: false,
+      });
+    });
+
+    const region = screen.getByTestId("toast-task-progress-region");
+    fireEvent.mouseEnter(region);
+    expect(screen.getByTestId("task-steps-list")).toBeInTheDocument();
+
+    fireEvent.mouseLeave(region);
+    act(() => {
+      vi.advanceTimersByTime(600);
+    });
+    // 重新进入：取消待执行的隐藏定时器
+    fireEvent.mouseEnter(region);
+    act(() => {
+      vi.advanceTimersByTime(600);
+    });
+    expect(screen.getByTestId("task-steps-list")).toBeInTheDocument();
+  });
 });

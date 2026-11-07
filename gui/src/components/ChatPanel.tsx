@@ -64,7 +64,6 @@ import {
 import { useI18n, type TranslationKey } from "../i18n";
 import { MessageItem } from "./chat/message-item";
 import { SummaryChangesCard, type SessionChangesDto } from "./chat/cards";
-import { TaskProgressBar } from "./chat/task-progress";
 import { formatHistoryTime } from "./chat/time";
 import { isFileEditingTool } from "../utils/toolRegistry";
 import { DEFAULT_REASONING_PREVIEW_LEN } from "./chat/markdown";
@@ -1550,7 +1549,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     return () => window.removeEventListener("add-file-to-conversation", handler);
   }, []);
 
-  // 从事件流恢复任务进度（TaskProgressBar 数据源）：
+  // 从事件流恢复任务进度（任务进度清单数据源）：
   // 取最后一个 task_steps 事件，恢复步骤清单与完成数
   const restoreTaskStepsFromEvents = useCallback(
     (events: AgentStreamEvent[]) => {
@@ -1643,7 +1642,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           agent.setContextUsage(Math.min(1, session.tokenCount / capacity));
         }
       }
-      // 从历史事件恢复任务步骤（TaskProgressBar 数据源）：
+      // 从历史事件恢复任务步骤（任务进度清单数据源）：
       // 会话持久化时 task_steps 事件已入库，取最后一个恢复步骤清单与完成数
       restoreTaskStepsFromEvents(events);
       // 恢复该会话持久化的中断提示（clearEvents 会重置 interruptReason）
@@ -1962,7 +1961,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     const targetSessionId = runningSessionIdRef.current || activeSessionId;
     if (!targetSessionId) return;
 
-    // 缓存实时事件到 sessionEventsRef：切换标签/回放时恢复任务进度（TaskProgressBar 数据源）。
+    // 缓存实时事件到 sessionEventsRef：切换标签/回放时恢复任务进度（任务进度清单数据源）。
     // 仅缓存运行中会话的事件；从历史加载的会话已由 applyLoadedSession 写入完整事件流。
     // 设上限防止长任务事件无限增长导致内存膨胀（冻结诱因之一）。
     const MAX_CACHED_EVENTS = 5000;
@@ -4124,7 +4123,6 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           </button>
         )}
       </div>
-      <TaskProgressBar agent={agent} />
       {/* v1.0.324：文件变动卡片已移入消息流（每轮任务完成总结之后内联渲染），不再固定底部 */}
       <div className="flex flex-col p-2 min-h-0 overflow-visible">{/* QueuedMessages: 指令排队面板 —— Agent 运行中发送的消息在此排队，默认任务结束后按序自动发送；支持拖拽排序 / 插话(立即注入) / 撤回(退回编辑)；注意：不能 overflow-hidden，否则模型选择下拉（absolute bottom-full 向上弹出）会被裁掉 */}
         {steerItems.length > 0 && (
