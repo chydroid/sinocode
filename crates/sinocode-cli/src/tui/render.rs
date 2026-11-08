@@ -126,6 +126,11 @@ pub(super) fn ui(f: &mut Frame, app: &App) -> FrameInfo {
         render_session_picker(f, f.area(), app);
     }
 
+    // 模型选择器（/model 无参）：同款模态覆盖层（比会话选择器更上层，后画）
+    if app.model_picker.is_some() {
+        render_model_picker(f, f.area(), app);
+    }
+
     // 对话区几何：可见行数（render_chat_area 的同一口径：减掉边框）+ 内容矩形
     let chat_area = left_layout[1];
     FrameInfo {
@@ -1646,4 +1651,68 @@ fn render_completion_menu(f: &mut Frame, input_view: InputView, app: &App) {
 
     f.render_widget(Clear, area);
     f.render_widget(Paragraph::new(lines), area);
+}
+
+/// 模型选择器（/model 无参）：模态居中盒，↑↓/数字/Enter 切换
+///
+/// 每行：`[n] 模型名`，当前模型带 `✔` 后缀；选中行反色。底部一行操作提示。
+/// 可见行数随终端高度自适应（列表超长时滚动窗口对准光标）。
+fn render_model_picker(f: &mut Frame, area: Rect, app: &App) {
+    let Some(picker) = &app.model_picker else {
+        return;
+    };
+    let models = &picker.models;
+    let total = models.len();
+    if total == 0 {
+        return;
+    }
+
+    // 盒高 = 可见行数 + 标题 1 + 提示 1 + 边框 2；至多 16 行候选
+    let max_rows = area.height.saturating_sub(6).min(16).max(1) as usize;
+    let rows = total.min(max_rows) as u16;
+    let box_w = area.width.saturating_sub(4).min(72).max(24);
+    let box_h = rows + 4;
+    let x = area.x + (area.width.saturating_sub(box_w)) / 2;
+    let y = area.y + (area.height.saturating_sub(box_h)) / 2;
+    let picker_box = Rect::new(x, y, box_w, box_h);
+
+    // 滚动窗口：光标始终可见
+    let cursor = picker.cursor;
+    let scroll_top = if cursor >= max_rows {
+        cursor + 1 - max_rows
+    } else {
+        0
+    };
+
+    let mut lines: Vec<Line> = Vec::with_capacity(total);
+    for i in scroll_top..total {
+        let marker = if models[i] == picker.current {
+            " ✔"
+        } else {
+            ""
+        };
+        let num_label = format!("{:>3}. ", i + 1);
+        let selected = i == cursor;
+        let style = if selected {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{}{}{}", num_label, models[i], marker),
+            style,
+        )));
+    }
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" 选择模型（↑↓/数字，Enter 切换，Esc 取消） ")
+        .style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(picker_box);
+    f.render_widget(Clear, picker_box);
+    f.render_widget(block, picker_box);
+    f.render_widget(Paragraph::new(lines), inner);
 }

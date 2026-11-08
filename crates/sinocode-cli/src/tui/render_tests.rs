@@ -1847,3 +1847,25 @@ fn no_completion_menu_when_session_absent() {
     let joined = lines.join("\n");
     assert!(!joined.contains("(0/0)"), "无会话不画指示: {joined}");
 }
+
+// ── 模型选择器（/model 无参）──
+
+#[test]
+fn model_picker_renders_numbered_list_with_current_marker() {
+    let mut app = app();
+    app.model_picker = Some(ModelPicker {
+        models: vec!["m-a".to_string(), "m-b".to_string(), "m-c".to_string()],
+        current: "m-b".to_string(),
+        cursor: 1,
+        num: 0,
+    });
+    let (lines, _) = render(&mut app, 80, 24);
+    let joined = lines.join("\n");
+    assert!(joined.contains("1. m-a"), "编号列表应渲染: {joined}");
+    assert!(joined.contains("2. m-b"), "编号列表应渲染: {joined}");
+    assert!(joined.contains("3. m-c"), "编号列表应渲染: {joined}");
+    assert!(joined.contains("✔"), "当前模型应有 ✔ 标记: {joined}");
+    // 标题含 CJK 宽字符（buffer 有填充空格），用 squeezed 断言
+    let all = squeezed(&lines.join(""));
+    assert!(all.contains("Enter切换"), "底部应提示操作方式: {all}");
+}

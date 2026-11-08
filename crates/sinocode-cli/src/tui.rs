@@ -644,6 +644,9 @@ pub struct App {
     /// `/resume`（无参）会话选择器：Some 时按键被选择器拦截，回车载入/ Esc 取消
     session_picker: Option<SessionPicker>,
 
+    /// `/model`（无参）模型选择器：Some 时按键被拦截，↑↓/数字/Enter 切换
+    model_picker: Option<ModelPicker>,
+
     // ── 键位表（§9.2 #4 键位配置化）──
     /// 生效键位（默认表 + keybindings.json 覆盖）
     keymap: keymap::Keymap,
@@ -783,6 +786,19 @@ struct SessionPicker {
     num: u32,
 }
 
+/// `/model`（无参）模型选择器（Claude Code 同款交互）：↑↓/数字/Enter 切换
+#[derive(Debug, Clone)]
+struct ModelPicker {
+    /// 候选模型（provider 配置的 available_models，声明顺序）
+    models: Vec<String>,
+    /// 当前模型（列表内标记 ✔）
+    current: String,
+    /// 光标下标
+    cursor: usize,
+    /// 累积输入的数字（1 起）；按数字键即跳选，↑/↓/重置时清空
+    num: u32,
+}
+
 /// Diff 行
 #[derive(Debug, Clone)]
 pub struct DiffLine {
@@ -913,6 +929,7 @@ impl App {
             turn_completion_tokens: 0,
             turn_summary: None,
             session_picker: None,
+            model_picker: None,
             keymap: keymap::Keymap::default_map(),
             chat_cache: ChatCache {
                 key: ChatCacheKey {
@@ -2079,6 +2096,11 @@ impl App {
             return self.handle_session_picker_key(key, tx);
         }
 
+        // 模型选择器模态（/model 无参打开）：同款占用键盘交互
+        if self.model_picker.is_some() {
+            return self.handle_model_picker_key(key);
+        }
+
         // Ctrl+A：编辑态全选输入框（审批挂起时审批层吞掉一切，不抢）
         if self.input_mode == InputMode::Editing
             && self.pending_approval.is_none()
@@ -2469,6 +2491,84 @@ impl App {
                 self.session_picker = None;
                 self.input_mode = InputMode::Normal;
                 self.push_notice("已取消 /resume。");
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// 模型选择器模态按键：↑↓ 移动 / PgUp·PgDn 翻页 / 数字累积跳选 /
+    /// Enter 切换（数字优先，缺省光标位）/ Esc·q·Ctrl+C 取消。
+    fn handle_model_picker_key(&mut self, key: KeyEvent) -> bool {
+        let Some(picker) = self.model_picker.as_mut() else {
+            return true;
+        };
+        let n = picker.models.len();
+        match key.code {
+            KeyCode::Up => {
+                picker.num = 0;
+                picker.cursor = picker.cursor.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                picker.num = 0;
+                if picker.cursor + 1 < n {
+                    picker.cursor += 1;
+                }
+            }
+            KeyCode::PageUp => {
+                picker.num = 0;
+                picker.cursor = picker.cursor.saturating_sub(5).min(n.saturating_sub(1));
+            }
+            KeyCode::PageDown => {
+                picker.num = 0;
+                picker.cursor = (picker.cursor + 5).min(n.saturating_sub(1));
+            }
+            KeyCode::Home => {
+                picker.num = 0;
+                picker.cursor = 0;
+            }
+            KeyCode::End => {
+                picker.num = 0;
+                picker.cursor = n.saturating_sub(1);
+            }
+            KeyCode::Char(c @ ('0'..='9')) => {
+                // 累积数字（1 起）即跳选；越界不动光标
+                let d = c as u8 - b'0';
+                picker.num = picker
+                    .num
+                    .saturating_mul(10)
+                    .saturating_add(d as u32)
+                    .min(9999);
+                if picker.num >= 1 && (picker.num as usize) <= n {
+                    picker.cursor = picker.num as usize - 1;
+                }
+            }
+            KeyCode::Backspace => {
+                picker.num /= 10;
+            }
+            KeyCode::Enter => {
+                // 回车：优先用已输入的数字，否则用当前光标
+                let idx = if picker.num >= 1 && (picker.num as usize) <= n {
+                    picker.num as usize - 1
+                } else {
+                    picker.cursor
+                };
+                let model = picker.models[idx].clone();
+                self.model_picker = None;
+                self.apply_model_choice(&model);
+            }
+            KeyCode::Esc => {
+                self.model_picker = None;
+                self.push_notice("已取消 /model。");
+            }
+            // Ctrl+C 与 Esc 同义；q 取消（选择器不收字符输入，单键安全）
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.model_picker = None;
+                self.push_notice("已取消 /model。");
+            }
+            KeyCode::Char('q') => {
+                self.model_picker = None;
+                self.push_notice("已取消 /model。");
             }
             _ => {}
         }

@@ -619,10 +619,44 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
         }
         "/model" => {
             if args.is_empty() {
-                println!("当前模型: {}", session.current_model);
-                println!("用法: /model <模型名称>");
-                println!("示例: /model deepseek-v4-flash, /model minimax-m2.5, /model qwen3.7-max");
-                println!("使用 /models 查看所有可用模型");
+                // 交互式编号选择（Claude Code 同款）：展平 router 双层清单，
+                // 输入编号或模型名回车切换，直接回车取消
+                let mut flat: Vec<(String, String)> = Vec::new();
+                for provider_name in session.router.list_providers() {
+                    if let Some(models) = session.router.list_models(provider_name) {
+                        for m in models {
+                            flat.push((provider_name.to_string(), m.clone()));
+                        }
+                    }
+                }
+                if flat.is_empty() {
+                    println!("当前模型: {}", session.current_model);
+                    println!("可用模型清单为空（provider 未声明）。用法: /model <模型名>");
+                } else {
+                    println!("当前模型: {}", session.current_model);
+                    println!("── 可用模型（输入编号或模型名回车切换；直接回车取消）──");
+                    for (i, (prov, m)) in flat.iter().enumerate() {
+                        let marker = if *m == session.current_model {
+                            " ← 当前"
+                        } else {
+                            ""
+                        };
+                        println!("  {:>3}. [{}] {}{}", i + 1, prov, m, marker);
+                    }
+                    print!("选择: ");
+                    use std::io::Write as _;
+                    let _ = std::io::stdout().flush();
+                    let mut answer = String::new();
+                    let _ = std::io::stdin().read_line(&mut answer);
+                    match parse_model_choice(answer.trim(), &flat) {
+                        Some(model) => {
+                            if let Err(e) = session.switch_model(&model) {
+                                println!("[错误] 切换模型失败: {}", e);
+                            }
+                        }
+                        None => println!("已取消切换"),
+                    }
+                }
             } else {
                 if let Err(e) = session.switch_model(args) {
                     println!("[错误] 切换模型失败: {}", e);

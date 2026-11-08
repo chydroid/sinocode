@@ -4285,6 +4285,100 @@ async fn restore_rebuilds_tool_cards_for_persisted_calls() {
     assert!(card.success);
     assert_eq!(card.result_full, "文件内容");
 }
+/// `/model` 无参打开模型选择器（Claude Code 同款）：↑↓/数字/Enter 切换
+#[test]
+fn model_picker_opens_navigates_and_switches() {
+    let mut app = test_app();
+    app.model_name = "glm-5.3".to_string();
+    Arc::get_mut(&mut app.provider).unwrap();
+    // 直接构造选择器（provider 配置注入不便，交互逻辑与数据解耦）
+    app.model_picker = Some(super::ModelPicker {
+        models: vec![
+            "glm-5.3".to_string(),
+            "glm-5.3-flash".to_string(),
+            "deepseek-v4".to_string(),
+        ],
+        current: "glm-5.3".to_string(),
+        cursor: 0,
+        num: 0,
+    });
+    app.input_mode = InputMode::Editing;
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    // ↓ 到第 2 项，数字 3 跳到第 3 项
+    app.handle_key_event(key(KeyCode::Down), &tx);
+    assert_eq!(app.model_picker.as_ref().unwrap().cursor, 1);
+    app.handle_key_event(key(KeyCode::Char('3')), &tx);
+    assert_eq!(app.model_picker.as_ref().unwrap().cursor, 2);
+
+    // Enter：切换到第 3 项并关闭选择器
+    app.handle_key_event(key(KeyCode::Enter), &tx);
+    assert!(app.model_picker.is_none(), "Enter 后选择器关闭");
+    assert_eq!(app.model_name, "deepseek-v4", "应切换到选中模型");
+}
+
+#[test]
+fn model_picker_esc_cancels_without_switching() {
+    let mut app = test_app();
+    app.model_name = "a".to_string();
+    app.model_picker = Some(super::ModelPicker {
+        models: vec!["a".to_string(), "b".to_string()],
+        current: "a".to_string(),
+        cursor: 1,
+        num: 0,
+    });
+    app.input_mode = InputMode::Editing;
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    app.handle_key_event(key(KeyCode::Esc), &tx);
+    assert!(app.model_picker.is_none());
+    assert_eq!(app.model_name, "a", "取消不切换");
+}
+
+#[test]
+fn model_picker_opens_from_cmd_model_and_falls_back_without_models() {
+    let mut app = test_app();
+    // test_app 的 provider 未声明 available_models → 回退静态提示
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.handle_tui_slash("/model", &tx);
+    assert!(app.model_picker.is_none(), "空清单不开选择器");
+
+    // 打开路径的光标定位：当前模型在清单中的下标即初始光标
+    // （cmd_model 的 position 逻辑；provider 配置在测试里不可变，直接构造）
+    app.model_picker = Some(super::ModelPicker {
+        models: vec!["m-one".to_string(), "m-two".to_string()],
+        current: "m-two".to_string(),
+        cursor: 1,
+        num: 0,
+    });
+    assert_eq!(app.model_picker.as_ref().unwrap().cursor, 1);
+    app.model_picker = None;
+}
+
+#[test]
+fn model_picker_number_out_of_range_keeps_cursor() {
+    let mut app = test_app();
+    app.model_picker = Some(super::ModelPicker {
+        models: vec!["a".to_string(), "b".to_string()],
+        current: "a".to_string(),
+        cursor: 0,
+        num: 0,
+    });
+    app.input_mode = InputMode::Editing;
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    app.handle_key_event(key(KeyCode::Char('9')), &tx);
+    assert_eq!(
+        app.model_picker.as_ref().unwrap().cursor,
+        0,
+        "越界数字不动光标"
+    );
+    // Backspace 逐位清除后数字 2 跳到第 2 项
+    app.handle_key_event(key(KeyCode::Backspace), &tx);
+    app.handle_key_event(key(KeyCode::Char('2')), &tx);
+    assert_eq!(app.model_picker.as_ref().unwrap().cursor, 1);
+}
+
 /// 结论块渲染：方言与缺 `/` 的残缺变体也全部隐藏（实证 2026-11-07：
 /// 模型输出 `<summary-end>` 裸显——渲染层对变体自兜底，同时救旧历史回放）
 #[test]

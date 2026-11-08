@@ -692,9 +692,30 @@ impl App {
     fn cmd_model(&mut self, args: &str) {
         let name = args.trim();
         if name.is_empty() {
-            self.push_notice(&self.models_text());
+            // 无参数：打开交互式模型选择器（Claude Code 同款，↑↓/数字/Enter）；
+            // provider 未声明可用模型时回退静态清单提示
+            let models = self.provider.config().available_models.clone();
+            if models.is_empty() {
+                self.push_notice(&self.models_text());
+                return;
+            }
+            let cursor = models
+                .iter()
+                .position(|m| m == &self.model_name)
+                .unwrap_or(0);
+            self.model_picker = Some(super::ModelPicker {
+                models,
+                current: self.model_name.clone(),
+                cursor,
+                num: 0,
+            });
             return;
         }
+        self.apply_model_choice(name);
+    }
+
+    /// 应用模型切换（`/model <名>` 与选择器 Enter 共用）：切换 + 推理强度提示
+    pub(super) fn apply_model_choice(&mut self, name: &str) {
         self.model_name = name.to_string();
         let note = if self.provider.supports_reasoning_effort()
             && sinocode_models::model_catalog::supports_reasoning(name)

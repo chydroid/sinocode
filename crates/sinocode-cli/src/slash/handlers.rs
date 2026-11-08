@@ -1019,3 +1019,59 @@ pub(crate) async fn handle_mcp_slash(args: &str, session: &mut ReplSession) {
         }
     }
 }
+
+/// `/model` 交互式选择的输入解析（纯函数，便于单测）
+///
+/// - 空输入 → `None`（取消）；
+/// - 纯数字 → 列表第 N 项的模型名（越界 → `None`）；
+/// - 其它 → 原样作为模型名交给 `switch_model`（其内部处理未知名确认）。
+pub(crate) fn parse_model_choice(input: &str, flat: &[(String, String)]) -> Option<String> {
+    let t = input.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Ok(n) = t.parse::<usize>() {
+        return if n >= 1 && n <= flat.len() {
+            Some(flat[n - 1].1.clone())
+        } else {
+            None
+        };
+    }
+    Some(t.to_string())
+}
+
+#[cfg(test)]
+mod model_choice_tests {
+    use super::parse_model_choice;
+
+    fn flat() -> Vec<(String, String)> {
+        vec![
+            ("zhipu".to_string(), "glm-5.3".to_string()),
+            ("zhipu".to_string(), "glm-5.3-flash".to_string()),
+            ("deepseek".to_string(), "deepseek-v4".to_string()),
+        ]
+    }
+
+    #[test]
+    fn parse_model_choice_number_name_and_cancel() {
+        let f = flat();
+        assert_eq!(
+            parse_model_choice("2", &f).as_deref(),
+            Some("glm-5.3-flash")
+        );
+        assert_eq!(parse_model_choice("3", &f).as_deref(), Some("deepseek-v4"));
+        assert_eq!(parse_model_choice("0", &f), None, "越界编号取消");
+        assert_eq!(parse_model_choice("9", &f), None, "越界编号取消");
+        assert_eq!(parse_model_choice("", &f), None, "空输入取消");
+        assert_eq!(
+            parse_model_choice("  deepseek-v4 ", &f).as_deref(),
+            Some("deepseek-v4"),
+            "模型名原样交给 switch_model"
+        );
+        assert_eq!(
+            parse_model_choice("custom-model", &f).as_deref(),
+            Some("custom-model"),
+            "自定义名交给 switch_model 做确认"
+        );
+    }
+}
