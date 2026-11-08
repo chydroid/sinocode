@@ -6,6 +6,42 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.562] — 2026-11-08
+
+### 内置编目：Playwright 浏览器自动化 / Tavily 联网搜索
+
+设置 → 插件 → 官方插件新增两个一键安装条目。安装只生成按需 MCP 声明
+（`x-sinocode-on-demand`）与包内 SKILL.md，模型加载对应技能时才懒连接：
+
+- **Playwright**：`npx -y @playwright/mcp@latest`，用真实 Chromium 完成需要
+  JS 渲染的导航 / 点击 / 填表 / 截图；首次启动由 npx 拉包并下载浏览器内核。
+- **Tavily**：`npx -y tavily-mcp@latest`，API Key 必填；默认注入
+  `TAVILY_BASE_URL=https://api.tavily.cn`（与手工添加 MCP 的国内镜像一致）。
+
+### 插件密钥元数据通用化
+
+参数新增 `secret_pointer` / `secret_prefix`：密钥在 `mcp/servers.json` 中的存放
+位置由条目声明（HTTP `headers/Authorization` 或 stdio `env/*`）。重装时按指针
+保留旧值，设置页按同一指针回显“是否已设置”（值不回传前端）。`install_builtin`
+改为先保留旧密钥再做必填校验，修复 Tavily 这类必填密钥留空重装被误判缺失。
+
+### 修复
+
+- **Windows 上内置 MCP 无法启动**：`npm` / `npx` / `yarn` / `pnpm` 安装的是
+  `.cmd` 脚本，`CreateProcess` 只会自动补 `.exe`，`Command::new("npx")` 直接报
+  program not found（本机实测 `npx` 失败、`npx.cmd` 成功）。stdio spawn 前按
+  PATH 解析到 `.cmd` 完整路径。
+- **Playwright 浏览器内核路径**：不再写
+  `PLAYWRIGHT_BROWSERS_PATH=~/.cache/ms-playwright`。Playwright 不展开 `~`，
+  相对路径会落到子进程 cwd（装机目录通常不可写），改回各平台默认缓存目录。
+
+### 验证（发布前质量门）
+
+- `cargo clippy --workspace --all-targets`：0 error
+- `cargo test --workspace --lib --bins`：4,270 passed / 0 failed
+- GUI `npm run build`（tsc + vite）通过；`npm test` 463 passed / 1 skipped
+- 文件体积棘轮通过
+
 ## [1.0.561] — 2026-11-08
 
 ### 输入缓存（prompt cache）命中率专项

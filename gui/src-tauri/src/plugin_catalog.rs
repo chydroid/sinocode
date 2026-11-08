@@ -137,10 +137,17 @@ async fn read_installed(
             for field in &meta.params {
                 let pointer = format!("/mcpServers/{}/url", meta.id);
                 if field.secret {
-                    let has = v
-                        .pointer(&format!("/mcpServers/{}/headers/Authorization", meta.id))
-                        .and_then(|x| x.as_str())
-                        .map(|s| !s.is_empty())
+                    // 密钥位置由条目声明（HTTP 头 / stdio env），值不回传，仅回显是否已设置
+                    let has = field
+                        .secret_pointer
+                        .and_then(|ptr| {
+                            v.pointer(&format!("/mcpServers/{}/{}", meta.id, ptr))
+                                .and_then(|x| x.as_str())
+                        })
+                        .map(|s| {
+                            let raw = s.strip_prefix(field.secret_prefix).unwrap_or(s);
+                            !raw.trim().is_empty()
+                        })
                         .unwrap_or(false);
                     secrets_set.insert(field.id.to_string(), has);
                 } else if let Some(val) = v.pointer(&pointer).and_then(|x| x.as_str()) {
@@ -183,6 +190,8 @@ fn catalog_item_from_meta(
                 default: p.default,
                 placeholder: p.placeholder,
                 help: p.help,
+                secret_pointer: p.secret_pointer,
+                secret_prefix: p.secret_prefix,
             })
             .collect(),
         installed,

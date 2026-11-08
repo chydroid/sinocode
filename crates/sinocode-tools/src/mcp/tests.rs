@@ -571,3 +571,44 @@ async fn test_cancel_request_http_not_supported() {
         other => panic!("期望 RequestNotFound，实际: {:?}", other),
     }
 }
+
+/// Windows 上 npm 系命令必须解析到 `.cmd` shim：CreateProcess 不会按 PATHEXT 解析，
+/// 直接 spawn `npx` 会 program not found（内置 Playwright/Tavily 插件即走此路径）。
+#[cfg(target_os = "windows")]
+#[test]
+fn test_stdio_program_resolves_npm_shim_to_cmd() {
+    let config = McpServerConfig {
+        name: "shim-probe".to_string(),
+        command: "npx".to_string(),
+        args: Vec::new(),
+        env: HashMap::new(),
+        auto_connect: false,
+    };
+    let program = stdio_program(&config);
+    if resolve_windows_script_shim("npx").is_some() {
+        assert!(
+            program
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with("npx.cmd"),
+            "应解析到 npx.cmd，实际: {}",
+            program.display()
+        );
+        assert!(program.is_file());
+    } else {
+        // 本机没装 Node 时不硬性要求解析结果
+        assert_eq!(program.to_string_lossy(), "npx");
+    }
+
+    // 非 shim 命令与已带扩展名的路径原样返回
+    for raw in ["cargo", "node.exe", r"C:\Program Files\nodejs\npx.cmd"] {
+        let config = McpServerConfig {
+            name: "shim-probe".to_string(),
+            command: raw.to_string(),
+            args: Vec::new(),
+            env: HashMap::new(),
+            auto_connect: false,
+        };
+        assert_eq!(stdio_program(&config).to_string_lossy(), raw);
+    }
+}

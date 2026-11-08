@@ -300,6 +300,30 @@ struct StdioMcpClient {
 }
 
 /// 校验 MCP stdio 启动命令与参数，防止恶意配置启动任意进程。
+/// Windows 上 `npm` / `npx` / `yarn` / `pnpm` 安装的是 `.cmd` 脚本，
+/// `CreateProcess` 只会自动补 `.exe`，直接 spawn 会报 "program not found"。
+/// 按 PATH 找到同名的 `.cmd` 完整路径；Rust 对 `.cmd` 会自动经 `cmd.exe` 执行。
+#[cfg(target_os = "windows")]
+fn resolve_windows_script_shim(program: &str) -> Option<std::path::PathBuf> {
+    const SHIMS: [&str; 4] = ["npm", "npx", "yarn", "pnpm"];
+    if !SHIMS.contains(&program) {
+        return None;
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(format!("{}.cmd", program)))
+        .find(|candidate| candidate.is_file())
+}
+
+/// stdio 服务器的实际启动程序（解析平台 shim，找不到时原样返回）。
+fn stdio_program(config: &McpServerConfig) -> std::path::PathBuf {
+    #[cfg(target_os = "windows")]
+    if let Some(path) = resolve_windows_script_shim(&config.command) {
+        return path;
+    }
+    std::path::PathBuf::from(&config.command)
+}
+
 fn validate_mcp_stdio_command(command: &str, args: &[String]) -> ToolResult<()> {
     if command.is_empty() {
         return Err(ToolError::Internal("MCP 启动命令不能为空".to_string()));
@@ -378,7 +402,7 @@ impl StdioMcpClient {
         validate_mcp_stdio_command(&self.config.command, &self.config.args)?;
 
         // 1. spawn 子进程（纳入进程树隔离，超时/停止时终止整棵进程树）
-        let mut cmd = Command::new(&self.config.command);
+        let mut cmd = Command::new(stdio_program(&self.config));
         cmd.args(&self.config.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
