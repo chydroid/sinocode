@@ -576,16 +576,9 @@ async fn test_cancel_request_http_not_supported() {
 /// 直接 spawn `npx` 会 program not found（内置 Playwright/Tavily 插件即走此路径）。
 #[cfg(target_os = "windows")]
 #[test]
-fn test_stdio_program_resolves_npm_shim_to_cmd() {
-    let config = McpServerConfig {
-        name: "shim-probe".to_string(),
-        command: "npx".to_string(),
-        args: Vec::new(),
-        env: HashMap::new(),
-        auto_connect: false,
-    };
-    let program = stdio_program(&config);
-    if resolve_windows_script_shim("npx").is_some() {
+fn test_resolve_program_npm_shim_to_cmd() {
+    let program = crate::process_tree::resolve_program("npx");
+    if program.extension().and_then(|e| e.to_str()) == Some("cmd") {
         assert!(
             program
                 .to_string_lossy()
@@ -602,13 +595,9 @@ fn test_stdio_program_resolves_npm_shim_to_cmd() {
 
     // 非 shim 命令与已带扩展名的路径原样返回
     for raw in ["cargo", "node.exe", r"C:\Program Files\nodejs\npx.cmd"] {
-        let config = McpServerConfig {
-            name: "shim-probe".to_string(),
-            command: raw.to_string(),
-            args: Vec::new(),
-            env: HashMap::new(),
-            auto_connect: false,
-        };
-        assert_eq!(stdio_program(&config).to_string_lossy(), raw);
+        assert_eq!(
+            crate::process_tree::resolve_program(raw).to_string_lossy(),
+            raw
+        );
     }
 }

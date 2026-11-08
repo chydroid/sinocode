@@ -16,9 +16,11 @@ use tracing::{debug, info, warn};
 
 use crate::error::{CoreError, CoreResult};
 
-/// 创建子进程命令，Windows 下附加 CREATE_NO_WINDOW 避免闪现控制台窗口
+/// 创建子进程命令，Windows 下附加 CREATE_NO_WINDOW 避免闪现控制台窗口。
+/// npm 系命令经 [`sinocode_tools::process_tree::resolve_program`] 解析到 `.cmd`
+/// （`CreateProcess` 不会按 PATHEXT 解析，直接 spawn `npx` 会找不到文件）。
 fn command_no_window(program: &str) -> Command {
-    let mut cmd = Command::new(program);
+    let mut cmd = Command::new(sinocode_tools::process_tree::resolve_program(program));
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -1542,5 +1544,21 @@ mod tests {
         let deserialized: ValidationResult = serde_json::from_str(&json).unwrap();
         assert!(deserialized.passed);
         assert_eq!(deserialized.language, "rust");
+    }
+
+    /// Windows 上 `npx` 实际是 `npx.cmd`，必须经解析后才能 spawn。
+    /// 回归：此前 `Command::new("npx")` 走 CreateProcess，直接报 program not found。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_command_no_window_spawns_npx_shim() {
+        let resolved = sinocode_tools::process_tree::resolve_program("npx");
+        if resolved.extension().and_then(|e| e.to_str()) != Some("cmd") {
+            return; // 本机未安装 Node.js
+        }
+        let output = command_no_window("npx")
+            .arg("--version")
+            .output()
+            .expect("解析后的 npx.cmd 应能启动");
+        assert!(output.status.success(), "npx --version 退出码非 0");
     }
 }

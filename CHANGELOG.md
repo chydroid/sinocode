@@ -6,6 +6,19 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.564] — 2026-11-08
+
+### 重构：npm 系 shim 解析统一为共享函数
+
+Windows 上 `npm` / `npx` / `yarn` / `pnpm` 安装的是 `.cmd` 脚本，
+`CreateProcess` 只会自动补 `.exe`，直接 spawn 会报 "program not found"。
+此前 MCP stdio 客户端与代码验证子进程各有一份相同的 shim 解析逻辑
+（`resolve_windows_script_shim` + `stdio_program`），两处实现可能漂移。
+本次将解析抽成 `sinocode_tools::process_tree::resolve_program` 公共函数，
+MCP 模块删除私有副本改调共享实现，`code_validation::command_no_window`
+也纳入同一路径（此前它直接 `Command::new(program)`，不经 shim 解析）。
+回归测试 3（MCP shim 解析、code_validation npx 启动、process_tree 原样返回）。
+
 ## [1.0.563] — 2026-11-08
 
 ### 修复：TUI 思考内容一闪即逝（承接 1.0.562）

@@ -14,11 +14,35 @@
 //              的 sleep 孙子进程无法回收。
 // =============================================================================
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::{Child, Command};
 use tracing::{debug, warn};
+
+/// 解析实际要启动的程序路径。
+///
+/// Windows 上 `npm` / `npx` / `yarn` / `pnpm` 安装的是 `.cmd` 脚本，
+/// `CreateProcess` 只会自动补 `.exe`，直接 spawn 会报 "program not found"。
+/// 按 PATH 找到同名的 `.cmd` 完整路径；Rust 对 `.cmd` 会自动经 `cmd.exe` 执行。
+/// 未命中 shim（或其他平台）时原样返回。
+pub fn resolve_program(program: &str) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        const SHIMS: [&str; 4] = ["npm", "npx", "yarn", "pnpm"];
+        if SHIMS.contains(&program) {
+            if let Some(path) = std::env::var_os("PATH") {
+                if let Some(candidate) = std::env::split_paths(&path)
+                    .map(|dir| dir.join(format!("{}.cmd", program)))
+                    .find(|candidate| candidate.is_file())
+                {
+                    return candidate;
+                }
+            }
+        }
+    }
+    PathBuf::from(program)
+}
 
 /// 持有进程树隔离状态的子进程句柄。
 ///
