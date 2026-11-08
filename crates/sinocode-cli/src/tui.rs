@@ -3115,8 +3115,10 @@ impl App {
         self.adopt_bottom_if_at_bottom();
         match event {
             AppEvent::StreamToken(token) => {
-                // 首个正文 token 到达表示思考阶段结束，清空 thinking 区块
-                if !self.current_thinking.is_empty() {
+                // 首个**非空**正文 token 到达表示思考阶段结束，清空 thinking
+                // 区块。空串增量不是正文开始（GLM 等会伴随工具调用发
+                // `content: ""`），不清——否则思考内容一闪即逝。
+                if !token.is_empty() && !self.current_thinking.is_empty() {
                     self.current_thinking.clear();
                 }
                 self.current_output.push_str(&token);
@@ -4478,10 +4480,15 @@ async fn try_stream_inference(
                         }
                     }
 
-                    // 处理文本增量
+                    // 处理文本增量。空串增量（GLM 等模型伴随工具调用发出的
+                    // `content: ""`）必须拦截：零信息量，却会触达 StreamToken
+                    // 处理器把思考区清空——「一上来全是工具调用、思考不显示」
+                    // 的根因（2026-11-08 用户实测报告）。
                     if let Some(token) = choice.delta.content {
                         content.push_str(&token);
-                        let _ = tx.send(AppEvent::StreamToken(token));
+                        if !token.is_empty() {
+                            let _ = tx.send(AppEvent::StreamToken(token));
+                        }
                     }
 
                     // 处理工具调用增量

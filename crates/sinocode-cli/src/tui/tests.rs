@@ -78,6 +78,80 @@ impl ModelProvider for FakeThinkingProvider {
     }
 }
 
+/// 只发「思考 + 空 content + 正文」三块的 provider（模拟 GLM 伴随工具
+/// 调用发出的 `content: ""` 空增量——空串必须被源头拦截，否则下游
+/// StreamToken 处理器清空思考区）
+struct EmptyContentDeltaProvider;
+
+static EMPTY_CFG: std::sync::OnceLock<ProviderConfig> = std::sync::OnceLock::new();
+
+#[async_trait::async_trait]
+impl ModelProvider for EmptyContentDeltaProvider {
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::OpenAI
+    }
+    fn config(&self) -> &ProviderConfig {
+        EMPTY_CFG.get_or_init(|| ProviderConfig::openai("fake-key"))
+    }
+    async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
+        Err(ModelError::UnsupportedFeature("测试用".to_string()))
+    }
+    async fn chat_stream(
+        &self,
+        _request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        let mk = |thinking: Option<&str>, content: Option<&str>| ChatStreamChunk {
+            id: "x".into(),
+            model: "fake".into(),
+            choices: vec![StreamChoice {
+                index: 0,
+                delta: DeltaMessage {
+                    content: content.map(|s| s.to_string()),
+                    tool_calls: None,
+                    thinking: thinking.map(|s| s.to_string()),
+                    reasoning_content: None,
+                },
+                finish_reason: None,
+            }],
+            usage: None,
+            thinking_signature: None,
+        };
+        let stream: Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send> =
+            Box::new(futures::stream::iter(vec![
+                Ok::<_, ModelError>(mk(Some("思考中…"), None)),
+                Ok::<_, ModelError>(mk(None, Some(""))), // ← 空增量（GLM 同款）
+                Ok::<_, ModelError>(mk(None, Some("最终答案"))),
+            ]));
+        Ok(stream)
+    }
+}
+
+/// 源头守卫：空 content 增量不得产生 StreamToken 事件（下游处理器靠它
+/// 保护思考区），正文与思考照常转发。
+#[tokio::test]
+async fn test_try_stream_inference_drops_empty_content_deltas() {
+    let provider: Arc<dyn ModelProvider> = Arc::new(EmptyContentDeltaProvider);
+    let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    let req = ChatRequest::new("fake-model", vec![ChatMessage::user("hi")]);
+    let (content, tool_calls) = try_stream_inference(&provider, req, &tx).await.unwrap();
+    assert_eq!(content, "最终答案");
+    assert!(tool_calls.is_empty());
+
+    let mut empty_tokens = 0;
+    let mut saw_thinking = false;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            AppEvent::StreamThinking(t) if t == "思考中…" => saw_thinking = true,
+            AppEvent::StreamToken(t) if t.is_empty() => empty_tokens += 1,
+            _ => {}
+        }
+    }
+    assert!(saw_thinking, "思考照常转发");
+    assert_eq!(empty_tokens, 0, "空 content 增量必须在源头拦截");
+}
+
 /// 端到端验证：`try_stream_inference` 必须把 `delta.thinking`
 /// 转发成 `AppEvent::StreamThinking`，同时正文仍转发为 `StreamToken`。
 #[tokio::test]
@@ -4285,6 +4359,29 @@ async fn restore_rebuilds_tool_cards_for_persisted_calls() {
     assert!(card.success);
     assert_eq!(card.result_full, "文件内容");
 }
+/// 空正文增量（GLM 伴随工具调用发的 `content: ""`）不清空思考区；
+/// 非空正文 token 才表示思考阶段结束（2026-11-08 用户实测：一上来全是
+/// 工具调用、思考内容一闪即逝——空增量触发清空的根因）。
+#[test]
+fn empty_stream_token_preserves_thinking() {
+    let mut app = test_app();
+    app.is_generating = true;
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    app.handle_app_event(AppEvent::StreamThinking("先想一下步骤".to_string()));
+    assert_eq!(app.current_thinking, "先想一下步骤");
+
+    // 空正文增量：思考保留、正文不加空串痕迹
+    app.handle_app_event(AppEvent::StreamToken(String::new()));
+    assert_eq!(app.current_thinking, "先想一下步骤", "空增量不清思考");
+    assert_eq!(app.current_output, "", "空增量不产生正文");
+
+    // 非空正文：思考阶段结束（既有语义）
+    app.handle_app_event(AppEvent::StreamToken("开始干活".to_string()));
+    assert!(app.current_thinking.is_empty(), "正文开始清思考");
+    assert_eq!(app.current_output, "开始干活");
+}
+
 /// `/model` 无参打开模型选择器（Claude Code 同款）：↑↓/数字/Enter 切换
 #[test]
 fn model_picker_opens_navigates_and_switches() {
