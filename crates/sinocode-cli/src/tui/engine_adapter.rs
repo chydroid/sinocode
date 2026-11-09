@@ -1,0 +1,969 @@
+// =============================================================================
+// SinoCode TUI - 引擎归一 B4：AgentLoop 事件适配层
+// =============================================================================
+//
+// 此前 TUI 在 `tui.rs::run_agent_loop` 里手写了第二套引擎（流式推理 + 工具
+// 执行 + 审批门 + 沙箱门 + 压缩 + 子代理派发），hooks 与 ModelRouter failover
+// 完全不生效。B4 把它收敛到 core `build_engine` + `run_turn`：
+//
+//   App(submit_message) ── EngineTurnConfig ──► build_engine
+//                                              │
+//                          ┌───────────────────┴───────────────────┐
+//                          │  agent.run_turn()     event pump       │
+//                          │  (完整 FSM)           (本文件)         │
+//                          └───────────────────┬───────────────────┘
+//                                              ▼
+//                                   既有 AppEvent → App
+//
+// 设计原则：**App / AppEvent / handle_app_event / 全部 render 层零改动**。
+// 适配层发出与旧手写循环等价的 AppEvent 序列，界面侧无感。唯一新增的是把
+// 审批、取消、steer 从「循环内直接做」改成「经 core 事件/通道回灌」。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use sinocode_core::agent::{
+    AgentOutput, AgentStreamEvent, ApprovalDecision, CompactionSourceMsg, PermissionGrant,
+};
+use sinocode_core::config::SinoCodeConfig;
+use sinocode_core::task::TaskEventSink;
+use sinocode_models::provider::ModelProvider;
+use sinocode_models::router::ModelRouter;
+use sinocode_models::types::ChatMessage;
+use sinocode_plugins::hooks::HookManager;
+use sinocode_sandbox::guard::SandboxGuard;
+use sinocode_tools::executor::ToolExecutor;
+use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio_util::sync::CancellationToken;
+
+use super::{AppEvent, TuiApproval};
+
+/// 启动一轮引擎推理所需的全部输入（由 `App::submit_message` 组装）。
+///
+/// 字段与旧 `run_agent_loop` 的 16 个参数一一对应，但 router / hook_manager
+/// 是新增的必填项（引擎归一的构造不变量）。
+pub(crate) struct EngineTurnConfig {
+    pub provider: Arc<dyn ModelProvider>,
+    pub executor: Arc<ToolExecutor>,
+    pub router: ModelRouter,
+    pub hook_manager: Arc<RwLock<HookManager>>,
+    pub config: SinoCodeConfig,
+    /// 权威历史（不含本轮用户消息；`run_turn` 自行推入）
+    pub messages: Vec<ChatMessage>,
+    /// 系统提示（由 `set_project_root` + core PromptBuilder 取代，保留字段仅为
+    /// 兼容 `MessagesSynced` 里 system 消息的提取/回灌语义）
+    pub system_prompt: Option<String>,
+    pub model_name: String,
+    pub max_iterations: usize,
+    pub session_id: Option<String>,
+    pub sandbox_guard: Option<Arc<RwLock<SandboxGuard>>>,
+    pub task_sink: Option<Arc<dyn TaskEventSink>>,
+    pub project_root: PathBuf,
+    pub subagent_manager: Option<Arc<sinocode_core::subagent::SubagentManager>>,
+    pub user_message: String,
+    pub tx: mpsc::UnboundedSender<AppEvent>,
+    /// Skills 元数据（注入 core 系统提示，替代旧 build_tui_system_prompt）
+    pub skills_metadata: String,
+}
+
+/// 一轮推理的句柄（替代旧的 `JoinHandle::abort()`）。
+pub(crate) struct EngineTurnHandle {
+    /// 优雅取消（core `run_turn` 会在推理/工具/审批等待点检查）
+    pub cancel: CancellationToken,
+    /// 事件泵句柄（主任务完成后仍需短暂排空尾事件）
+    pub pump: tokio::task::JoinHandle<()>,
+    /// 引擎主任务句柄（App 侧借此判断结束/异常）
+    pub run: tokio::task::JoinHandle<()>,
+}
+
+/// 把 TUI 的 6 路审批决定映射成 core `ApprovalDecision`。
+///
+/// `path_target` 来自 `PermissionGrant.path_target`（`AppEvent::ApprovalRequired`
+/// 已把它带给界面）；`command_target` 来自工具参数里的命令原文。
+fn map_approval(decision: TuiApproval, path_target: Option<String>) -> ApprovalDecision {
+    match decision {
+        TuiApproval::Once => ApprovalDecision::Approved,
+        TuiApproval::Session => ApprovalDecision::ApprovedSession,
+        TuiApproval::Always => ApprovalDecision::ApprovedAll,
+        TuiApproval::AlwaysCommand(command) => ApprovalDecision::ApprovedCommand { command },
+        TuiApproval::Path => ApprovalDecision::ApprovedWithPath {
+            path_pattern: path_target.unwrap_or_default(),
+        },
+        TuiApproval::Reject => ApprovalDecision::Rejected {
+            reason: "用户拒绝".to_string(),
+        },
+    }
+}
+
+/// 从 core 的审批事件构造 TUI 审批条所需的字段。
+///
+/// core 的 `ApprovalRequired.tools = (name, risk, args)`、
+/// `PermissionRequired.tools = (name, reason, args)` 同形，只是第二项语义不同；
+/// `grants` 决定 `[y]/[a]/[p]` 是否亮键。批量时只取第一项（TUI 审批条是单工具
+/// 交互，与旧手写循环一致——旧循环也是逐工具弹窗）。
+fn approval_fields(
+    tools: &[(String, String, String)],
+    grants: &[PermissionGrant],
+) -> (
+    String,
+    String,
+    String,
+    Option<String>,
+    bool,
+    bool,
+    Option<String>,
+) {
+    let (tool, reason, args) = tools
+        .first()
+        .cloned()
+        .unwrap_or_else(|| ("未知工具".into(), "需要审批".into(), "{}".into()));
+    let grant = grants.first().cloned().unwrap_or_default();
+    // 命令原文：从参数 JSON 里取 `command`（与 core extract_pending_command 同口径）
+    let command_target = serde_json::from_str::<serde_json::Value>(&args)
+        .ok()
+        .and_then(|v| {
+            v.get("command")
+                .and_then(|c| c.as_str())
+                .map(str::to_string)
+        });
+    (
+        tool,
+        args,
+        reason,
+        grant.path_target,
+        grant.can_grant,
+        grant.can_grant,
+        command_target,
+    )
+}
+
+/// 计算被压缩裁掉的旧消息前缀（TUI 上滚归档用）。
+///
+/// core 只发 `CompactionPerformed.source`（截断到 600 字的尾部快照）和
+/// `MessagesSynced`（终态历史），不保留整份 before。这里用 messages_mirror
+/// 的上一轮快照与新历史做尾部逐字比对，得到被移出的前缀——与旧
+/// `compacted_away_prefix` 完全同一口径。
+fn archived_prefix(before: &[ChatMessage], after: &[ChatMessage]) -> Vec<ChatMessage> {
+    let mut keep = 0usize;
+    let max = before.len().min(after.len());
+    while keep < max {
+        let b = &before[before.len() - 1 - keep];
+        let a = &after[after.len() - 1 - keep];
+        if same_message(b, a) {
+            keep += 1;
+        } else {
+            break;
+        }
+    }
+    before[..before.len() - keep]
+        .iter()
+        .filter(|m| m.role == "user" || m.role == "assistant")
+        .cloned()
+        .collect()
+}
+
+fn same_message(a: &ChatMessage, b: &ChatMessage) -> bool {
+    if a.role != b.role || a.tool_call_id != b.tool_call_id {
+        return false;
+    }
+    if a.content.as_text() != b.content.as_text() {
+        return false;
+    }
+    let empty = Vec::new();
+    let at = a.tool_calls.as_ref().unwrap_or(&empty);
+    let bt = b.tool_calls.as_ref().unwrap_or(&empty);
+    at.len() == bt.len()
+        && at.iter().zip(bt).all(|(x, y)| {
+            x.id == y.id
+                && x.function.name == y.function.name
+                && x.function.arguments == y.function.arguments
+        })
+}
+
+/// `CompactionSourceMsg` → 展示级 `ChatMessage`（归档面板只显示 role + 截断正文）。
+fn source_as_archived(source: &[CompactionSourceMsg]) -> Vec<ChatMessage> {
+    source
+        .iter()
+        .map(|m| match m.role.as_str() {
+            "tool" => ChatMessage::tool_result("", &m.content),
+            "assistant" => ChatMessage::assistant(&m.content),
+            _ => ChatMessage::user(&m.content),
+        })
+        .collect()
+}
+
+/// 处理单条 core 事件，返回 true 表示事件泵应终止。
+///
+/// `Done` 不再终止泵：core 的 `MessagesSynced` 由外层 `run_turn` 在 `Done`
+/// 之后才发；泵的终止改由主任务结束的 oneshot + 排空超时决定。
+#[allow(clippy::too_many_arguments)]
+async fn handle_event(
+    ev: AgentStreamEvent,
+    tx: &mpsc::UnboundedSender<AppEvent>,
+    last_history: &mut Vec<ChatMessage>,
+    streamed_any: &mut bool,
+    pending: &mut Option<(oneshot::Receiver<TuiApproval>, Option<String>)>,
+    pump_cancel: &CancellationToken,
+) -> bool {
+    match ev {
+        AgentStreamEvent::Token(t) => {
+            *streamed_any = true;
+            let _ = tx.send(AppEvent::StreamToken(t));
+        }
+        AgentStreamEvent::Thinking { content } => {
+            let _ = tx.send(AppEvent::StreamThinking(content));
+        }
+        AgentStreamEvent::ToolCallDelta {
+            index,
+            id,
+            name,
+            arguments,
+        } => {
+            let _ = tx.send(AppEvent::StreamToolCallDelta {
+                index,
+                id,
+                name,
+                arguments,
+            });
+        }
+        // 流式结束边界：core 每次推理都发 InferenceComplete（工具轮
+        // `has_tool_calls=true`、收尾轮 `false`）。旧手写循环每轮都发
+        // StreamDone，但**只在最后一轮**发 InferenceComplete——后者被
+        // App::handle_app_event 当作「结束本轮」(is_generating=false / Idle)，
+        // 若在工具轮也发会让界面提前收尾、后续工具卡片全丢。
+        AgentStreamEvent::InferenceComplete {
+            content,
+            has_tool_calls,
+            prompt_tokens,
+            completion_tokens,
+            ..
+        } => {
+            let _ = tx.send(AppEvent::StreamDone);
+            if let (Some(p), Some(c)) = (prompt_tokens, completion_tokens) {
+                let _ = tx.send(AppEvent::Usage {
+                    prompt_tokens: p,
+                    completion_tokens: c,
+                });
+            }
+            // 非流式回退时 core 仍会给完整 content；流式时 content 可能与
+            // Token 重复，故只在未流式输出过正文时下发（与旧
+            // InferenceComplete.content 契约一致）。
+            let payload = if *streamed_any {
+                String::new()
+            } else {
+                content
+            };
+            *streamed_any = false;
+            if !has_tool_calls {
+                let _ = tx.send(AppEvent::InferenceComplete {
+                    content: payload,
+                    tool_calls: Vec::new(),
+                });
+            }
+        }
+        AgentStreamEvent::ToolCallStarted {
+            call_id,
+            tool_name,
+            arguments,
+        } => {
+            let _ = tx.send(AppEvent::ToolCallStart {
+                call_id,
+                name: tool_name,
+                args: arguments,
+            });
+        }
+        AgentStreamEvent::ToolCallResult {
+            call_id,
+            content,
+            success,
+            duration_ms,
+        } => {
+            let _ = tx.send(AppEvent::ToolCallResult {
+                call_id,
+                success,
+                content,
+                duration_ms,
+            });
+        }
+        AgentStreamEvent::ToolExecuted {
+            result, is_error, ..
+        } => {
+            // 异步/占位路径没有 ToolCallResult；用最近一张未完成卡片兜底。
+            let _ = tx.send(AppEvent::ToolCallResult {
+                call_id: String::new(),
+                success: !is_error,
+                content: result,
+                duration_ms: 0,
+            });
+        }
+        AgentStreamEvent::CommandOutput { stream_type, line } => {
+            let _ = tx.send(AppEvent::ToolOutputDelta { stream_type, line });
+        }
+        AgentStreamEvent::CompactionPerformed { source, .. } => {
+            // core 只给截断快照；终态 MessagesSynced 到来时用完整 before/after
+            // 做前缀比对，这里只在没有 source 时兜底。
+            let archived = source_as_archived(&source);
+            if !archived.is_empty() {
+                let _ = tx.send(AppEvent::MessagesArchived(archived));
+            }
+        }
+        AgentStreamEvent::MessagesSynced {
+            messages: new_history,
+            archived,
+        } => {
+            // 权威历史整体替换（App::handle_app_event 会顺带提取 system）。
+            // 被压缩裁掉的旧前缀按尾部逐字比对算出来，供上滚归档。
+            let dropped = archived_prefix(last_history, &new_history);
+            if !dropped.is_empty() {
+                let _ = tx.send(AppEvent::MessagesArchived(dropped));
+            }
+            if !archived.is_empty() {
+                let _ = tx.send(AppEvent::MessagesArchived(archived));
+            }
+            let _ = tx.send(AppEvent::MessagesSynced(new_history.clone()));
+            *last_history = new_history;
+        }
+        // 两种审批事件同形（批量时只取第一项，与旧循环逐工具弹窗一致）；
+        // PermissionRequired 的 grants 决定是否亮 [y]/[a]/[p]。
+        AgentStreamEvent::ApprovalRequired { tools } => {
+            let (tool, args, reason, path_target, can_grant, can_persist, command_target) =
+                approval_fields(&tools, &[]);
+            let (respond, answer_rx) = oneshot::channel();
+            *pending = Some((answer_rx, path_target.clone()));
+            let _ = tx.send(AppEvent::ApprovalRequired {
+                tool,
+                args,
+                reason,
+                path_target,
+                can_persist_allow: can_persist,
+                can_grant,
+                command_target,
+                respond,
+            });
+        }
+        AgentStreamEvent::PermissionRequired { tools, grants } => {
+            let (tool, args, reason, path_target, can_grant, can_persist, command_target) =
+                approval_fields(&tools, &grants);
+            let (respond, answer_rx) = oneshot::channel();
+            *pending = Some((answer_rx, path_target.clone()));
+            let _ = tx.send(AppEvent::ApprovalRequired {
+                tool,
+                args,
+                reason,
+                path_target,
+                can_persist_allow: can_persist,
+                can_grant,
+                command_target,
+                respond,
+            });
+        }
+        AgentStreamEvent::Error(msg) => {
+            // 取消由 stop_generation 统一提示；core 的这条例行 Error
+            // （"推理已被用户取消"）不再重复弹成红色错误条。
+            if !pump_cancel.is_cancelled() {
+                let _ = tx.send(AppEvent::InferenceError(msg));
+            }
+        }
+        AgentStreamEvent::Warning(msg) => {
+            let _ = tx.send(AppEvent::CommandNotice(msg));
+        }
+        // 正文已由 Token/InferenceComplete 输出；Done 只作终态收口，
+        // 不再重复推一条 assistant 消息（旧循环也是靠 InferenceComplete）。
+        // 不 return true：MessagesSynced 还在后面（外层 run_turn 发）。
+        AgentStreamEvent::Done {
+            output: AgentOutput::Error(msg),
+        } => {
+            let _ = tx.send(AppEvent::InferenceError(msg));
+        }
+        AgentStreamEvent::Done { .. } => {}
+        // 其余事件（User / StateChanged / InferenceStart / IterationProgress /
+        // TaskSteps / SessionStats / Subagent* / 计划审查 / 心跳 …）在 TUI
+        // 既有 AppEvent 里没有对应展示项，静默忽略。
+        _ => {}
+    }
+    false
+}
+
+/// 启动一轮引擎推理 + 事件泵。
+pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
+    let EngineTurnConfig {
+        provider,
+        executor,
+        router,
+        hook_manager,
+        config,
+        messages,
+        system_prompt,
+        model_name,
+        max_iterations,
+        session_id,
+        sandbox_guard,
+        task_sink,
+        project_root,
+        subagent_manager,
+        user_message,
+        tx,
+        skills_metadata,
+    } = cfg;
+
+    // ── 1. 装配引擎（B0 唯一装配口：router + hook_manager 强制注入）──
+    let mut agent_config = config.agent.clone();
+    agent_config.max_iterations = max_iterations;
+    agent_config.plan_mode = config.agent.plan_mode;
+    // TUI 由 Markdown/语法高亮渲染，但 GUI 的提示词建议不适用终端窄屏——
+    // gui_surface 保持 false（与旧 build_tui_system_prompt 口径一致）。
+    agent_config.gui_surface = false;
+    agent_config.context_window_override = Some(config.general.context_window);
+
+    // system 提示：core 用 set_project_root 自行构建 PromptBuilder（Tier1/2/3 +
+    // AGENTS.md + 技能元数据），不再由 TUI 手拼。若会话历史里带 system（旧会话
+    // 恢复），保留它进入历史但 core 每轮会注入自己的系统层，二者靠 messages 里
+    // 的 role=system 去重由 step_build_prompt 处理。
+    let mut spec = sinocode_core::EngineSpec::new(
+        agent_config,
+        provider.clone(),
+        executor.clone(),
+        router,
+        hook_manager,
+    )
+    .with_project_root(project_root)
+    .with_messages(messages.clone())
+    .with_override_model(Some(model_name.clone()))
+    .with_messages_synced()
+    .with_tool_call_delta()
+    .with_messages_mirror();
+
+    if !skills_metadata.trim().is_empty() {
+        spec = spec.with_skills_metadata(skills_metadata);
+    }
+    if let Some(sid) = session_id.clone() {
+        spec = spec.with_session_id(sid);
+    }
+    if let Some(guard) = sandbox_guard {
+        spec = spec.with_sandbox_guard(guard);
+    }
+    if let Some(sink) = task_sink {
+        spec = spec.with_task_event_sink(sink);
+    }
+    if let Some(mgr) = subagent_manager {
+        spec = spec.with_subagent_manager(mgr);
+    }
+    let (mut agent, mirror) = sinocode_core::build_engine(spec);
+
+    let event_rx = agent.subscribe();
+    let approval_tx = agent.approval_sender();
+    let cancel = agent.cancellation_token().clone();
+    // 引擎主任务结束时通知事件泵进入排空模式：core 的 `Done` 在 run_inner
+    // 内发出，而 `MessagesSynced` 由外层 run_turn 在返回**之后**才发；若泵见到
+    // Done 就 break，会丢掉终态权威历史。故用 oneshot 显式界定终止点。
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+
+    // ── 2. 引擎主任务 ──
+    let run_cancel = cancel.clone();
+    let run_tx = tx.clone();
+    let run = tokio::spawn(async move {
+        let result = agent.run_turn(user_message).await;
+        let _ = done_tx.send(());
+        if run_cancel.is_cancelled() {
+            // 取消路径由 App::stop_generation 统一推「[本轮推理已被用户停止]」，
+            // 这里不再补 InferenceError，避免与 core 的 Error 事件重复。
+            return;
+        }
+        match result {
+            Ok((AgentOutput::Error(msg), _)) => {
+                let _ = run_tx.send(AppEvent::InferenceError(msg));
+            }
+            Err(e) => {
+                let _ = run_tx.send(AppEvent::InferenceError(e.to_string()));
+            }
+            Ok(_) => {}
+        }
+    });
+
+    // ── 3. 事件泵：core AgentStreamEvent → 既有 AppEvent ──
+    let pump_cancel = cancel.clone();
+    let pump_system_prompt = system_prompt;
+    let pump = tokio::spawn(async move {
+        let Some(mut rx) = event_rx else { return };
+        // 上一轮权威历史（用于压缩归档的前缀比对）
+        let mut last_history: Vec<ChatMessage> = messages.clone();
+        let mut streamed_any = false;
+        // 当前等待用户作答的审批：oneshot 接收端 + 该次拒绝的 path_target
+        let mut pending: Option<(oneshot::Receiver<TuiApproval>, Option<String>)> = None;
+        // 引擎主任务已结束：进入排空模式（core 的 MessagesSynced 在 Done 之后发）。
+        let mut done_rx = Some(done_rx);
+        let mut draining = false;
+
+        loop {
+            // 排空模式：主任务已结束，用短超时把 channel 里剩余尾事件收干净，
+            // 超时即退出（event_tx 被 ToolExecutor 的 output_callback 持有 clone，
+            // channel 永远不会自行关闭，不能等 recv() 返回 None）。
+            if draining {
+                match tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await {
+                    Ok(Some(ev)) => {
+                        if handle_event(
+                            ev,
+                            &tx,
+                            &mut last_history,
+                            &mut streamed_any,
+                            &mut pending,
+                            &pump_cancel,
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+
+            // 四路并发：取消 / 主任务结束 / core 事件 / 用户审批回答。
+            let ev = if let Some((ref mut answer_rx, _)) = pending {
+                tokio::select! {
+                    biased;
+                    _ = pump_cancel.cancelled() => break,
+                    _ = async { done_rx.as_mut().unwrap().await }, if done_rx.is_some() => {
+                        done_rx = None;
+                        draining = true;
+                        continue;
+                    }
+                    answer = &mut *answer_rx => {
+                        let (_, path_target) = pending.take().unwrap();
+                        let decision = answer.unwrap_or(TuiApproval::Reject);
+                        if let Some(atx) = approval_tx.as_ref() {
+                            let _ = atx.send(map_approval(decision, path_target)).await;
+                        }
+                        continue;
+                    }
+                    maybe = rx.recv() => match maybe {
+                        Some(e) => e,
+                        None => break,
+                    },
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = pump_cancel.cancelled() => break,
+                    _ = async { done_rx.as_mut().unwrap().await }, if done_rx.is_some() => {
+                        done_rx = None;
+                        draining = true;
+                        continue;
+                    }
+                    maybe = rx.recv() => match maybe {
+                        Some(e) => e,
+                        None => break,
+                    },
+                }
+            };
+
+            if handle_event(
+                ev,
+                &tx,
+                &mut last_history,
+                &mut streamed_any,
+                &mut pending,
+                &pump_cancel,
+            )
+            .await
+            {
+                break;
+            }
+        }
+
+        // 泵退出后若有未回答的审批，按拒绝收口，避免 core 永远停在 WaitingApproval。
+        if pending.is_some() {
+            if let Some(atx) = approval_tx.as_ref() {
+                let _ = atx
+                    .send(ApprovalDecision::Rejected {
+                        reason: "界面已退出".into(),
+                    })
+                    .await;
+            }
+        }
+        let _ = pump_system_prompt;
+    });
+
+    let _ = mirror; // 镜像由 core 维护；归档比对走 MessagesSynced 的 last_history。
+    EngineTurnHandle { cancel, pump, run }
+}
+
+// =============================================================================
+// 测试兼容层：保留旧 run_agent_loop 的 16 参签名
+// =============================================================================
+//
+// B4 删除了 tui.rs 里 669 行手写循环，但 9 个端到端测试仍通过这个函数驱动
+// 引擎（喂 ScriptedProvider、断言 AppEvent 序列）。这里提供同签名的薄封装：
+// 由传入的 provider 构造最小 Router/HookManager/Config，走同一条
+// spawn_engine_turn 事件链，再 await 主任务与事件泵结束。
+//
+// 这样测试验证的是**真实引擎路径**（含 core 审批/沙箱/压缩），而不是一个
+// 平行实现；断言随 core 语义更新（如审批事件顺序）由测试侧承担。
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_agent_loop(
+    provider: Arc<dyn ModelProvider>,
+    executor: Arc<ToolExecutor>,
+    _tools: Vec<sinocode_models::types::ToolDefinition>,
+    messages: Vec<ChatMessage>,
+    model_name: String,
+    _cache_key: String,
+    _max_output_tokens: u32,
+    max_iterations: usize,
+    _reasoning_effort: Option<sinocode_models::reasoning_effort::ReasoningEffort>,
+    tx: mpsc::UnboundedSender<AppEvent>,
+    task_sink: Option<Arc<dyn TaskEventSink>>,
+    _task_id: Option<String>,
+    steer_queue: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    _gate: super::PermissionGateSettings,
+    sandbox_guard: Option<Arc<RwLock<SandboxGuard>>>,
+    _llm_compaction_enabled: bool,
+) {
+    // 用同一个 provider 建最小路由器（provider 名固定 "test"）。
+    let mut router = ModelRouter::new();
+    router.add_provider("test".to_string(), provider.clone(), None);
+    router.set_default_provider("test".to_string());
+    // 模型名作为 user_override，避免自动路由挑到别的模型把脚本响应打乱。
+    router.set_user_override(Some(model_name.clone()));
+
+    // 排队插话：沿用旧语义，在本轮开始前转进 soft_interrupt 队列。
+    // 测试隔离：把持久化目录指到临时目录，绝不写真实 ~/.sinocode。
+    static TEST_SOFT_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    TEST_SOFT_DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("sinocode-tui-b4-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::env::set_var("SINOCODE_SOFT_INTERRUPT_DIR", &dir);
+        dir
+    });
+    // 每次调用用唯一 session_id：soft_interrupt 的队列是进程全局静态，测试
+    // 并行跑时若共用同一个 id，别的用例会在迭代边界把这条插话先取走。
+    static TEST_SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sid = format!(
+        "tui-engine-test-{}-{}",
+        std::process::id(),
+        TEST_SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let session_id = Some(sid.clone());
+    if let Ok(mut q) = steer_queue.lock() {
+        for text in q.drain(..) {
+            sinocode_core::soft_interrupt::queue_soft_interrupt(
+                &sid,
+                text,
+                false,
+                sinocode_core::soft_interrupt::SoftInterruptSource::UserMessage,
+            );
+        }
+    }
+
+    // 旧签名把本轮用户消息放在 messages 末尾；run_turn 会自行推入 user_message，
+    // 故这里把它摘出来，避免重复一条空 user 消息。
+    let mut messages = messages;
+    let user_message = if messages.last().is_some_and(|m| m.role == "user") {
+        messages
+            .pop()
+            .map(|m| m.content.as_text())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    // 项目根取执行器的工作目录：审批的 path_allowlist 落盘要落在测试临时目录
+    // 而不是仓库根目录（与旧手写循环用 executor.context().working_dir 同口径）。
+    let project_root = std::path::PathBuf::from(&executor.context().working_dir);
+
+    let cfg = EngineTurnConfig {
+        provider,
+        executor,
+        router,
+        hook_manager: Arc::new(RwLock::new(HookManager::new())),
+        config: SinoCodeConfig::default(),
+        messages,
+        system_prompt: None,
+        model_name,
+        max_iterations,
+        session_id,
+        sandbox_guard,
+        task_sink,
+        project_root,
+        subagent_manager: None,
+        user_message,
+        tx,
+        skills_metadata: String::new(),
+    };
+    let handle = spawn_engine_turn(cfg);
+    let _ = handle.run.await;
+    // 事件泵：主任务结束后 channel 里可能还有尾事件，给一点排空时间。
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(300), handle.pump).await;
+}
+
+// =============================================================================
+// 单元测试：B4 适配层自身的纯逻辑
+// =============================================================================
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sinocode_models::types::{FunctionCall, ToolCall};
+
+    fn user(text: &str) -> ChatMessage {
+        ChatMessage::user(text)
+    }
+
+    #[test]
+    fn map_approval_covers_all_six_tui_decisions() {
+        assert!(matches!(
+            map_approval(TuiApproval::Once, None),
+            ApprovalDecision::Approved
+        ));
+        assert!(matches!(
+            map_approval(TuiApproval::Session, None),
+            ApprovalDecision::ApprovedSession
+        ));
+        assert!(matches!(
+            map_approval(TuiApproval::Always, None),
+            ApprovalDecision::ApprovedAll
+        ));
+        assert!(matches!(
+            map_approval(TuiApproval::AlwaysCommand("ls".into()), None),
+            ApprovalDecision::ApprovedCommand { command } if command == "ls"
+        ));
+        assert!(matches!(
+            map_approval(TuiApproval::Path, Some("E:/p/.env".into())),
+            ApprovalDecision::ApprovedWithPath { path_pattern } if path_pattern == "E:/p/.env"
+        ));
+        assert!(matches!(
+            map_approval(TuiApproval::Reject, None),
+            ApprovalDecision::Rejected { .. }
+        ));
+    }
+
+    #[test]
+    fn approval_fields_extracts_command_and_grants() {
+        let tools = vec![(
+            "run_command".to_string(),
+            "需要审批".to_string(),
+            r#"{"command":"git status"}"#.to_string(),
+        )];
+        let grants = vec![PermissionGrant {
+            can_grant: true,
+            path_target: Some("E:/p/.env".to_string()),
+        }];
+        let (tool, args, reason, path, can_grant, can_persist, command) =
+            approval_fields(&tools, &grants);
+        assert_eq!(tool, "run_command");
+        assert!(args.contains("git status"));
+        assert_eq!(reason, "需要审批");
+        assert_eq!(path.as_deref(), Some("E:/p/.env"));
+        assert!(can_grant);
+        assert!(can_persist);
+        assert_eq!(command.as_deref(), Some("git status"));
+    }
+
+    #[test]
+    fn archived_prefix_returns_dropped_head_only() {
+        let before = vec![
+            user("旧1"),
+            ChatMessage::assistant("旧答1"),
+            user("新问"),
+            ChatMessage::assistant("新答"),
+        ];
+        let after = vec![
+            // 压缩把前两条折成摘要，尾部两条原样保留
+            user("新问"),
+            ChatMessage::assistant("新答"),
+        ];
+        let dropped = archived_prefix(&before, &after);
+        assert_eq!(dropped.len(), 2);
+        assert_eq!(dropped[0].content.as_text(), "旧1");
+        assert_eq!(dropped[1].content.as_text(), "旧答1");
+    }
+
+    #[test]
+    fn archived_prefix_is_empty_when_nothing_dropped() {
+        let history = vec![user("a"), ChatMessage::assistant("b")];
+        assert!(archived_prefix(&history, &history).is_empty());
+    }
+
+    #[test]
+    fn same_message_compares_tool_calls() {
+        let tc = ToolCall {
+            id: "c1".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "read_file".into(),
+                arguments: r#"{"path":"a"}"#.into(),
+            },
+        };
+        let a = ChatMessage::assistant_with_tools("x", vec![tc.clone()]);
+        let b = ChatMessage::assistant_with_tools("x", vec![tc]);
+        assert!(same_message(&a, &b));
+        let c = ChatMessage::assistant_with_tools(
+            "x",
+            vec![ToolCall {
+                id: "c1".into(),
+                call_type: "function".into(),
+                function: FunctionCall {
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"b"}"#.into(),
+                },
+            }],
+        );
+        assert!(!same_message(&a, &c));
+    }
+
+    /// ToolCallResult 事件必须转成带 call_id/正文的 AppEvent::ToolCallResult，
+    /// 否则 TUI 结果卡片（按 call_id 匹配 + diff 解析）拿不到内容。
+    #[tokio::test]
+    async fn handle_event_maps_tool_call_result() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+        let mut history = Vec::new();
+        let mut streamed = false;
+        let mut pending = None;
+        let cancel = CancellationToken::new();
+        let stop = handle_event(
+            AgentStreamEvent::ToolCallResult {
+                call_id: "c1".into(),
+                content: "文件内容".into(),
+                success: true,
+                duration_ms: 7,
+            },
+            &tx,
+            &mut history,
+            &mut streamed,
+            &mut pending,
+            &cancel,
+        )
+        .await;
+        assert!(!stop);
+        match rx.recv().await.unwrap() {
+            AppEvent::ToolCallResult {
+                call_id,
+                success,
+                content,
+                duration_ms,
+            } => {
+                assert_eq!(call_id, "c1");
+                assert!(success);
+                assert_eq!(content, "文件内容");
+                assert_eq!(duration_ms, 7);
+            }
+            other => {
+                let _ = other;
+                panic!("期望 ToolCallResult")
+            }
+        }
+    }
+
+    /// PermissionRequired 必须打开 TUI 审批条，并记住 path_target 供
+    /// TuiApproval::Path 映射成 ApprovedWithPath。
+    #[tokio::test]
+    async fn handle_event_opens_approval_bar() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+        let mut history = Vec::new();
+        let mut streamed = false;
+        let mut pending = None;
+        let cancel = CancellationToken::new();
+        handle_event(
+            AgentStreamEvent::PermissionRequired {
+                tools: vec![(
+                    "read_file".into(),
+                    "需要审批".into(),
+                    r#"{"path":"a"}"#.into(),
+                )],
+                grants: vec![PermissionGrant {
+                    can_grant: false,
+                    path_target: Some("E:/p/.env".into()),
+                }],
+            },
+            &tx,
+            &mut history,
+            &mut streamed,
+            &mut pending,
+            &cancel,
+        )
+        .await;
+        assert!(pending.is_some());
+        match rx.recv().await.unwrap() {
+            AppEvent::ApprovalRequired { path_target, .. } => {
+                assert_eq!(path_target.as_deref(), Some("E:/p/.env"));
+            }
+            other => {
+                let _ = other;
+                panic!("期望 ApprovalRequired")
+            }
+        }
+    }
+
+    /// 工具轮（has_tool_calls=true）只发 StreamDone，不发 InferenceComplete：
+    /// 后者会让 App 提前把 is_generating 置 false、卡片全丢。收尾轮才发。
+    #[tokio::test]
+    async fn inference_complete_only_ends_turn_on_final_reply() {
+        let cancel = CancellationToken::new();
+        let mut streamed = false;
+        let mut history = Vec::new();
+        let mut pending = None;
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+        handle_event(
+            AgentStreamEvent::InferenceComplete {
+                content: String::new(),
+                has_tool_calls: true,
+                prompt_tokens: None,
+                completion_tokens: None,
+                cache_read_tokens: None,
+                cache_creation_tokens: None,
+                cost_usd: None,
+                context_usage_ratio: None,
+                context_capacity: None,
+                model_name: None,
+                created_at: None,
+            },
+            &tx,
+            &mut history,
+            &mut streamed,
+            &mut pending,
+            &cancel,
+        )
+        .await;
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert_eq!(events.len(), 1, "工具轮只应有 StreamDone");
+        assert!(matches!(events[0], AppEvent::StreamDone));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, AppEvent::InferenceComplete { .. })));
+
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<AppEvent>();
+        handle_event(
+            AgentStreamEvent::InferenceComplete {
+                content: "收尾".into(),
+                has_tool_calls: false,
+                prompt_tokens: None,
+                completion_tokens: None,
+                cache_read_tokens: None,
+                cache_creation_tokens: None,
+                cost_usd: None,
+                context_usage_ratio: None,
+                context_capacity: None,
+                model_name: None,
+                created_at: None,
+            },
+            &tx2,
+            &mut history,
+            &mut streamed,
+            &mut pending,
+            &cancel,
+        )
+        .await;
+        let mut events2 = Vec::new();
+        while let Ok(ev) = rx2.try_recv() {
+            events2.push(ev);
+        }
+        assert!(events2
+            .iter()
+            .any(|e| matches!(e, AppEvent::InferenceComplete { .. })));
+    }
+}

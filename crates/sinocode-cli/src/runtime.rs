@@ -200,6 +200,10 @@ pub(crate) fn save_permission_rules_to(path: &Path, rules: &PermissionRules) -> 
 ///
 /// 落盘失败**不回滚**内存里的规则：本次会话已经按用户的意思放开，只是下次启动
 /// 要重新确认；把已经给出去的授权悄悄收回来更糟。
+// 引擎归一 B4：TUI 手写审批门删除后，生产路径改由 core 的
+// `ApprovedAll`/`ApprovedCommand` 分支落盘；保留本函数给 runtime.rs 的
+// 持久化回归用例（钉住 permissions.json 的规则形态）。
+#[allow(dead_code)]
 pub(crate) fn add_persistent_allow_rule(
     path: &Path,
     rules: &Arc<std::sync::RwLock<PermissionRules>>,

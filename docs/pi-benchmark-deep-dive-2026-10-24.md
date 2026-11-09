@@ -1258,7 +1258,21 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 - **B2 · REPL**：`repl/setup.rs:267` / `controls.rs`（重建）/ `status.rs:516`（batch）/ `main.rs`（--resume 重建）四处 `AgentLoop::new` 全改 `build_engine`；`process_user_message_inner` 从 `run_single` 切到 `run_turn`（`repl/run.rs:369`），**删除手写降级循环 `process_via_simple_loop`**（~198 行）与「失败降级到无 hooks 循环」的路径——失败时明确报错并放回同一引擎，杜绝 Gate 静默旁路。`/review` `/simplify` `/recap` 一次性推理改走 `gated_lightweight_chat_stream` / `gated_lightweight_chat`（`run.rs:1070/1110`、`status.rs:118`）。
 - **B3 · Server**（`sinocode-server/src/handlers/chat.rs`）：删除手写「非流式 `provider.chat` + 工具执行」循环（约 300 行）及其 3 个专用 helper（压缩/工具清单/孤立 tool_call 修补）与对应测试，改委托 `build_engine` + `run_turn`（`:164/:240`），新增有状态 `SseAdapter`（`:423`）把 `AgentStreamEvent` 翻译成既有 SSE 协议——记 `ToolCallStarted` 的 call_id、把成对的 `ToolCallFinished`/`ToolExecuted` 去重成一条 `ToolResult`（前端契约不变）；审批事件一律回 `Rejected`（Server 无交互 UI），断连由 `CancellationToken` 统一取消，错误路径补一条空 `Done` 保持「每轮恰好一条 Done」。Server 因此白拿 token 级流式、全套 hooks、failover 与 core 压缩管线。
 - **验证**：`cargo fmt --all --check` 干净；`cargo clippy --workspace --all-targets` 零 error、本批新增文件零告警（仅历史告警）；`cargo test --workspace --lib --bins` 全绿（CLI 444 / core 2379 / GUI 69 / tools 381 / models 256 / plugins 92 / server 39 含 7 项 adapter 新测 / sandbox 664 / evals 3 / watchdog 3，0 失败；core builder 25 项含 `run_turn` 可复用与 Gate deny 回归）；体积棘轮 650 文件 / 0 超限（`agent/mod.rs` 3,211→3,281，`tui.rs` 未动）。
-- **已知边界 / 刻意后置**：①**B4 TUI 归一**——`tui.rs:4072` 的 669 行手写循环仍在，需 `tui/engine_adapter.rs` 做 `AgentStreamEvent → AppEvent` 映射、`install_messages_mirror` 权威历史回灌、6 路审批桥接、`queue_soft_interrupt` 替代 follow_ups、`CancellationToken` 替代 `JoinHandle::abort()`；`tui/tests.rs` 9 处 `run_agent_loop` 调用点与审批/沙箱门测试族需重写。②**B5 headless** ——`headless.rs:186` 第三套手写循环 + GUI 空闲态 `/compact` 的压缩引擎 hook 注入。③`ToolCallDelta` / `MessagesSynced` 目前仅 B0 定义 + GI/REPL/Server 穷尽匹配兼容，尚无生产消费者（等 B4 的 TUI adapter 开启两个 config 开关）。④TUI 工具表仍用 `registry().all()`（暴露 hidden 工具）等既有差异随 B4 一并收口。
+- **已知边界 / 刻意后置**：①**B4 TUI 归一**——`tui.rs:4072` 的 669 行手写循环仍在，需 `tui/engine_adapter.rs` 做 `AgentStreamEvent → AppEvent` 映射、`install_messages_mirror` 权威历史回灌、6 路审批桥接、`queue_soft_interrupt` 替代 follow_ups、`CancellationToken` 替代 `JoinHandle::abort()`；`tui/tests.rs` 9 处 `run_agent_loop` 调用点与审批/沙箱门测试族需重写。②**B5 headless** ——`headless.rs:186` 第三套手写循环 + GUI 空闲态 `/compact` 的压缩引擎 hook 注入。③`ToolCallDelta` / `MessagesSynced` 目前仅 B0 定义 + GUI/REPL/Server 穷尽匹配兼容，尚无生产消费者（等 B4 的 TUI adapter 开启两个 config 开关）。④TUI 工具表仍用 `registry().all()`（暴露 hidden 工具）等既有差异随 B4 一并收口。**→ 以上 ①③④ 已由 §9.43 收口，仅 ②（B5）仍后置。**
+
+### 9.43 实施状态：引擎归一 B4——TUI 委托 AgentLoop（已完成，待发布）
+
+§9.42 登记的 P1 最后一套手写循环（`tui.rs` 的 `run_agent_loop`）本批收口。用户决策「先做 B0–B3，B4 后续再做」中的 B4 落地，B5（headless）仍后置。
+
+- **core 增量事件** `AgentStreamEvent::ToolCallResult`（`agent/mod.rs:1042`）：补「call_id + 结果正文」这一对——`ToolCallFinished` 只有成功/失败/耗时，`ToolExecuted` 无 call_id 且只在异步路径发，TUI 结果卡片（按 id 匹配 + diff 解析）两者都不能用。在 `impl_finalize.rs:103/198`（正常成功/失败）、`impl_step.rs` 的 `pending_rejected_ids` 拒绝反馈与沙箱 Hard 硬拒三条路径发出，`should_persist()` 剔除（`mod.rs:1349`），GUI `events.rs:161` 补穷尽匹配 arm。
+- **唯一适配层** `tui/engine_adapter.rs`（约 970 行，含 8 项单测）：`EngineTurnConfig`（`:45`）→ `build_engine`（强制 router+hook_manager，`emit_tool_call_delta`/`emit_messages_synced`/`with_messages_mirror` 全开）→ `run_turn`（`:382`）+ 事件泵。`handle_event`（`:200`）把 30 种 core 事件翻译成既有 `AppEvent`；**App / AppEvent / `handle_app_event` / 全部 render 层零改动**——这是把风险压在一个翻译层而非全 TUI 重写的关键。
+- **审批桥接**（`:83` `map_approval`）：core `ApprovalRequired`/`PermissionRequired` → TUI 6 路审批条 → `ApprovalDecision`（含 B0 的 `ApprovedCommand`/`ApprovedSession`）；`tokio::select!` 并发等用户作答，避免 `WaitingApproval` 永久阻塞；泵退出时未答审批按拒绝收口。`permission_rules.ask` 由 `executor.check_permission` 生效（core 单一判定，不再有 TUI 自己那份 `gate_auto_bypass`）。
+- **终止/取消**：core 的 `Done` 之后外层 `run_turn` 才发 `MessagesSynced`，故泵改用主任务 oneshot + 200ms 排空超时界定终点（见 `Done` 仍 `return false`）；`JoinHandle::abort()`（`tui.rs:1324`）换成 `CancellationToken.cancel()`，core 在推理/工具/审批等待点优雅退出并发 `TaskOutcome::aborted`；排队插话由 `follow_ups` drain 改走 `queue_soft_interrupt`（`session_id` 必填）。
+- **压缩归档**（`:146` `archived_prefix`）：core 只给 `CompactionPerformed.source` 截断快照，适配层用 `MessagesSynced` 的 last_history 与新历史尾部逐字比对算被裁前缀，发 `MessagesArchived` 供上滚展示（旧 `compacted_away_prefix` 同口径，纯函数保留给回归用例）。
+- **装配**：`main.rs:756/771` 不再把 router 折成单 provider，完整 `router.clone()` + `plugin_runtime.hook_manager().clone()` 传入 `run_tui`；删 `build_tui_system_prompt`（core `set_project_root` + PromptBuilder 同源）、删 TUI 自己的 `output_callback`（core `build_engine` 统一装，发 `CommandOutput`）、删 `cache_key` 字段。`App::new` 建最小 router 供单测；模型名仍由 `api_model_name` 剥限定前缀后交给 router（`tui.rs` 现 4,800 行，5,529→4,800 净 -729）。
+- **删除**：`run_agent_loop`（669 行）+ `try_non_stream_inference` + `session_command`、`tui/subagent.rs`（改由 `SubagentManager::with_router` 让 core 派发）。`tui/tests.rs` 9 处循环测试经 `engine_adapter::run_agent_loop`（`:600`，同 16 参签名的 cfg(test) 兼容层）驱动**真实 core 引擎**，断言随 core 语义更新（审批先于 ToolCallStart、拒绝反馈统一文案、沙箱 Ask 的 can_grant 由 `PermissionGrant` 判定等）；新增 7 项适配层单测（6 路审批映射、归档前缀、`ToolCallResult`/审批事件映射）。纯函数 `gate_auto_bypass`/`api_model_name`/`try_stream_inference`/`compacted_away_prefix` 保留给回归用例并标 `allow(dead_code)`。
+- **验证**：`cargo fmt --all --check` 干净；`cargo clippy --workspace --all-targets` 零 error、本批新增文件零告警；`cargo test --workspace --lib --bins` 全绿（CLI 448 含 8 项 adapter 新测 / core 2379 / GUI 69 / server 39 / tools 381 / models 256 / plugins 92 / sandbox 664 / evals 3 / watchdog 3，0 失败）；体积棘轮 650 文件 / 0 超限（`tui.rs` 4,800 行）。
+- **仅剩边界（B5）**：`headless.rs:186` 第三套手写循环；GUI 空闲态 `/compact` 的压缩引擎 hook 注入（需给 `ContextManager` 传 HookManager）。四前端（GUI/REPL/Server/TUI）至此共用同一条 `run_turn` FSM，`performance-analysis.md` §10 的「四前端不共用同一条循环」对这四端全部失效。
 
 ---
 
@@ -1613,7 +1627,8 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 | 无终端程序状态（OSC 9;4 / 7501） | **已收口**（§9.39）：`osc_sequences_for` 纯映射 + 主循环 dirty 分支单点 emit（映射名去重）+ Drop/panic/suspend 清理，draw 闭包之外写 |
 | /find 只有闪现计数、无交互式输入 | **已收口**（§9.40）：`SearchOverlay` 文本输入模态（逐字实时重算 + 常驻 i/N + ↑↓/Ctrl+n/N 跳转 + paste/mouse 护栏），`/find` 无参打开 |
 | /tree 是文本树、/sessions 无搜索 | **已收口第一刀**（§9.41）：`tui/session_tree.rs` 全屏浏览器（树形扁平化 + type-to-search + id 级光标保持 + 折叠），`SessionTreeReady` 事件接线；消息正文搜索/fork-at-message 后置 |
-| 四前端引擎分裂（hooks/failover 仅 GUI） | **已收口 B0–B3**（§9.42）：core `build_engine` 唯一装配口强制注入 router+hook_manager、`run_turn` 可复用完整 FSM、GUI 一次性调用纳入 Gate、REPL/Server 删手写循环委托引擎；B4（TUI）/B5（headless）按用户决策后置 |
+| 四前端引擎分裂（hooks/failover 仅 GUI） | **已收口 B0–B4**（§9.42/§9.43）：core `build_engine` 唯一装配口强制注入 router+hook_manager、`run_turn` 可复用完整 FSM、GUI 一次性调用纳入 Gate、REPL/Server/TUI 全部删手写循环委托引擎；TUI 经 `tui/engine_adapter.rs` 做事件/审批/取消适配（App/渲染层零改动）。仅 B5（headless 独立循环 + GUI 空闲态 /compact 压缩引擎 hook）后置 |
+| TUI 手写循环天花板（无 hooks/failover） | **已收口**（§9.43）：删 `run_agent_loop` 669 行 + `tui/subagent.rs`，`main.rs` 传完整 router/HookManager；`ToolCallResult` 事件补结果正文、6 路审批→`ApprovalDecision` 回灌、`CancellationToken` 替代 abort；`tui.rs` 5,529→4,800 行 |
 
 ---
 
@@ -1668,3 +1683,9 @@ grep -n "Inv-Git add -A\|NoPrune" scripts/publish.ps1
 **落地**：B0 core `EngineSpec`/`build_engine`/`fork_router` + `run_turn(&mut self)` + 事件/审批扩展 + 三个 gated 直连入口；B1 GUI 路由收编 + 一次性调用纳入 Gate（`gated_gui_chat`） + 探针 `gated_direct_chat` + e2e 补 hooks；B2 REPL 四处构造改 `build_engine`、`run_single`→`run_turn`、删 `process_via_simple_loop`、review/recap 走 gated；B3 Server 删手写循环、改 `build_engine`+`run_turn`+有状态 `SseAdapter` SSE 适配。
 
 **P1 状态更新**：原先「TUI 委托 AgentLoop」的单项已拆为可分批的引擎归一；GUI/REPL/Server 三端**已收口**，TUI（B4）与 headless（B5）仍待做——这两端是「手写循环天花板」的最后残根。Observer-only 半接线依旧刻意不做（三端都走完整 `run_turn` FSM，不存在假象）。
+
+### 引擎归一 B4 结论（2026-11-09，TUI 收口）
+
+用户「先提交 B0–B3，然后继续 B4」后，B4 已实施：TUI 删除 669 行 `run_agent_loop` 与 `tui/subagent.rs`，改由 `tui/engine_adapter.rs`（约 970 行，含 8 项单测）委托 `build_engine` + `run_turn`；core 新增 `ToolCallResult` 事件补工具结果正文；`main.rs` 传完整 router + HookManager；审批 6 路映射、`CancellationToken` 取消、`queue_soft_interrupt` 插话、`MessagesSynced` 权威历史回灌与压缩归档全部落到适配层。四前端至此共用同一条 `run_turn` FSM。
+
+**仅剩 B5**：`headless.rs:186` 的独立手写循环 + GUI 空闲态 `/compact` 的压缩引擎 hook 注入。完整实施状态见 §9.43 与 `CHANGELOG.md` [1.0.567]。

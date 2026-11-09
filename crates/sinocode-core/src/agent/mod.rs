@@ -1032,6 +1032,24 @@ pub enum AgentStreamEvent {
         recoverable: bool,
     },
 
+    /// 工具调用的**结果正文**（引擎归一 B4）
+    ///
+    /// `ToolCallFinished` 只带成功/失败/耗时/错误分类，不含结果正文；
+    /// `ToolExecuted` 带正文但无 `call_id`、且只在异步/占位路径发出。
+    /// TUI 的工具结果卡片需要「按 call_id 精确匹配 + 结果正文（diff 解析）」，
+    /// 故在 `finalize_tool_call` 的正常成功/失败路径补一条本事件。纯增量：
+    /// 既有消费者（GUI/REPL/Server）不受影响（穷尽匹配加一条 arm 即可）。
+    ToolCallResult {
+        /// 工具调用 ID（与 ToolCallStarted 配对）
+        call_id: String,
+        /// 结果正文（已过 shape_tool_result_content / 结构化合并）
+        content: String,
+        /// 是否成功
+        success: bool,
+        /// 执行耗时（毫秒）
+        duration_ms: u64,
+    },
+
     /// 工具执行完成（包含执行结果，用于前端显示工具结果卡片）
     ToolExecuted {
         /// 工具名称
@@ -1326,6 +1344,9 @@ impl AgentStreamEvent {
                 // 落盘会与会话自身的 messages 重复且成倍放大会话 JSON。
                 | AgentStreamEvent::ToolCallDelta { .. }
                 | AgentStreamEvent::MessagesSynced { .. }
+                // 引擎归一 B4：工具结果正文与 ToolCallFinished 成对，卡片展示用；
+                // 会话重建靠 ToolCallFinished + 持久化历史，不重复落盘正文。
+                | AgentStreamEvent::ToolCallResult { .. }
         )
     }
 }

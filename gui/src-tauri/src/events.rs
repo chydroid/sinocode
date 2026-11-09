@@ -156,6 +156,20 @@ pub(crate) fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::V
                 "recoverable": effective_recoverable,
             })
         }
+        // 引擎归一 B4：工具结果正文（TUI adapter 消费）；GUI 沿用既有的
+        // ToolCallFinished/ToolExecuted 展示，此事件透传为可渲染的 JSON 备查。
+        AgentStreamEvent::ToolCallResult {
+            call_id,
+            content,
+            success,
+            duration_ms,
+        } => serde_json::json!({
+            "type": "tool_call_result",
+            "call_id": call_id,
+            "content": content,
+            "success": success,
+            "duration_ms": duration_ms,
+        }),
         AgentStreamEvent::ToolExecuted {
             tool_name,
             result,

@@ -6,6 +6,24 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.567] — 2026-11-09（待发布）
+
+### 引擎归一 B4：TUI 委托 core AgentLoop（§9.43）
+
+最后一套「手写引擎」收口：**TUI 不再自己跑推理/工具/审批/压缩循环**，改委托 `build_engine` + `run_turn`，一次性拿到 hooks（Gate deny/modify）、ModelRouter failover、provider 冷却、完整压缩管线、任务图终态与 ask_user。四前端（GUI/REPL/Server/TUI）现在共用同一条 `run_turn` FSM；仅 `headless.rs` 的独立循环留 B5。
+
+- **core 增量事件** `AgentStreamEvent::ToolCallResult { call_id, content, success, duration_ms }`：补上「call_id + 工具结果正文」这一对（`ToolCallFinished` 无正文、`ToolExecuted` 无 call_id 且只在异步路径发），供 TUI 结果卡片按 id 精确匹配并解析 diff。在 `finalize_tool_call` 正常成功/失败、`pending_rejected_ids` 拒绝反馈、沙箱 Hard 硬拒三条路径发出；`should_persist()` 剔除；GUI `events.rs` 补穷尽匹配 arm。
+- **新模块** `crates/sinocode-cli/src/tui/engine_adapter.rs`（约 970 行，含 8 项单测）：`EngineTurnConfig` → `build_engine`（强制 router+hook_manager、`emit_tool_call_delta`/`emit_messages_synced`/`with_messages_mirror` 全开）→ `run_turn` + 事件泵。`handle_event` 把 `AgentStreamEvent` 翻译成既有 `AppEvent`（Token/Thinking/ToolCallDelta/StreamDone/InferenceComplete/ToolCallStart/ToolCallResult/CommandOutput/Usage/MessagesSynced/MessagesArchived/ApprovalRequired/InferenceError），**App / AppEvent / handle_app_event / 全部 render 层零改动**。
+- **审批桥接**：core `ApprovalRequired`/`PermissionRequired` → TUI 6 路审批条 → `map_approval` 回灌 `ApprovalDecision`（含 B0 的 `ApprovedCommand`/`ApprovedSession`）；用 `tokio::select!` 并发等待用户作答，避免 `WaitingApproval` 永久阻塞；泵退出时未答审批按拒绝收口。`permission_rules.ask` 由 `executor.check_permission` 生效（core 单一判定）。
+- **终止与取消**：`Done` 之后还有外层 `MessagesSynced`，故泵改用主任务 oneshot + 200ms 排空超时界定终点（不再见 `Done` 即 break）；`JoinHandle::abort()` 换成 `CancellationToken.cancel()`（core 在推理/工具/审批等待点优雅退出并发 `TaskOutcome::aborted`）；排队插话由 `follow_ups` drain 改走 `queue_soft_interrupt`（`session_id` 必填）。
+- **压缩归档**：core 只给 `CompactionPerformed.source` 截断快照，适配层用 `MessagesSynced` 的 last_history 与新历史做尾部逐字比对（`archived_prefix`/`same_message`，旧 `compacted_away_prefix` 同口径）算被裁掉的旧前缀，发 `MessagesArchived` 供上滚展示。
+- **装配**：`main.rs` 不再把 router 折成单 provider（删 `explicit_provider_binding` 后的单绑语义，完整 `router.clone()` + `plugin_runtime.hook_manager().clone()` 传入）；`run_tui` 删 `build_tui_system_prompt`（core `set_project_root` + PromptBuilder 同源构建）、删 TUI 自己的 `output_callback`（core `build_engine` 统一安装，发 `CommandOutput` → `ToolOutputDelta`）、删 `cache_key` 字段（core 按 session_id 生成）。`App::new` 建最小 router 供脱离 run_tui 的单测使用；模型名仍用 `api_model_name` 剥限定前缀后再交给 router。
+- **删除**：`tui.rs` 的 `run_agent_loop`（669 行）+ `try_non_stream_inference` + `session_command`，以及 `tui/subagent.rs`（`SubagentManager::with_router` 由 core 派发）。`tui.rs` 5,529 → 4,800 行（净 -729），体积棘轮余量恢复。`tui/tests.rs` 9 处循环测试改为经 `engine_adapter::run_agent_loop` 同签名兼容层驱动**真实 core 引擎**，断言随 core 语义更新（审批先于 ToolCallStart、拒绝反馈统一文案、沙箱 Ask 的 can_grant 由 core 判定等）；新增 7 项适配层单测（6 路审批映射、归档前缀、ToolCallResult/审批事件映射）。纯函数（gate/api_model_name/try_stream/compacted_away_prefix）保留给回归用例并标 `allow(dead_code)`。
+
+**刻意后置（B5）**：`headless.rs:186` 第三套手写循环、GUI 空闲态 `/compact` 的压缩引擎 hook 注入。
+
+**验证**：`cargo fmt --all --check` 干净；`cargo clippy --workspace --all-targets` 零 error、本批新增文件零告警；`cargo test --workspace --lib --bins` 全绿（CLI 448 含 8 项 adapter 新测 / core 2379 / GUI 69 / server 39 / tools 381 / models 256 / plugins 92 / sandbox 664 / evals 3 / watchdog 3，0 失败）；体积棘轮 650 文件 / 0 超限（`tui.rs` 4,800 行）。
+
 ## [1.0.566] — 2026-11-09（待发布）
 
 ### 引擎归一 B0–B3：GUI / REPL / Server 收编 core AgentLoop（§9.42）

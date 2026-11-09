@@ -729,12 +729,9 @@ async fn main_inner() -> anyhow::Result<()> {
         for hint in &ignored {
             eprintln!("⚠️  TUI 模式忽略参数：{hint}");
         }
-        // TUI 模式暂时仍使用单个 provider。模型值可能带「别的」提供商的限定前缀
-        // （如 magpie 条目的 model 字段残留 `小红书dots/dots3-note-prev`）：GUI/REPL
-        // 过 ModelRouter，按显式前缀路由到真正的提供商；TUI 不过路由器，直接绑定
-        // 默认提供商就会把这个限定名原样发给网关，Magpie 按目录精确匹配时 404
-        // 「knows no model」。这里先做同一套前缀解析，仅在显式前缀命中时才改绑，
-        // 裸模型名保持原有绑定不变。
+        // 引擎归一 B4：TUI 不再把 router 折成单 provider。bound provider 仍按
+        // 显式前缀解析一份给 App 做能力探测/标题栏展示，但完整 router 一并交给
+        // build_engine，于是 auto-select / failover / 模型恢复链全部生效。
         let (provider_name, current_model) = router
             .explicit_provider_binding(&current_model)
             .unwrap_or_else(|| {
@@ -747,14 +744,16 @@ async fn main_inner() -> anyhow::Result<()> {
             .get_provider(&provider_name)
             .ok_or_else(|| anyhow::anyhow!("没有可用的模型提供商"))?
             .clone();
-        // 接线 TUI 子代理派发：把 run_subagents_parallel 注册进模型工具清单（幂等），
-        // 让 TUI 与 REPL 一样能派并行子代理。此前 TUI 从未注册，模型看不到该工具，
-        // 也就派不出子代理；实际执行在 tui::run_agent_loop 内被拦下改走 SubagentManager。
+        // 接线 TUI 子代理派发：register_subagent_tools 注册进模型工具清单（幂等）。
+        // 引擎归一 B4 后实际派发由 core 的 tool_execution 走 SubagentManager，
+        // 不再由 tui::run_agent_loop 拦截。
         if let Err(e) = executor.registry().register_subagent_tools() {
             tracing::warn!("注册 TUI 子代理工具失败: {}", e);
         }
-        // 系统提示所需的 Skills 元数据（与 REPL 同源）。
+        // 系统提示所需的 Skills 元数据（与 REPL 同源，交给 core 注入系统层）。
         let skills_metadata = plugin_runtime.read().await.skill_metadata_summary();
+        // HookManager：build_engine 强制注入，Gate deny/modify 在 TUI 生效。
+        let hook_manager = plugin_runtime.read().await.hook_manager().clone();
         // MCP 装配必须发生在 TUI 分支 return 之前：此前这里直接 return，
         // 项目级/用户级 MCP 都未连接（tui/commands.rs 的「启动时已连接」注释
         // 与实际不符）。装配后再建 App，工具清单快照才包含 mcp__* 工具。
@@ -769,6 +768,8 @@ async fn main_inner() -> anyhow::Result<()> {
             max_iterations,
             Some(sandbox_guard),
             skills_metadata,
+            router.clone(),
+            hook_manager,
         )
         .await;
     }

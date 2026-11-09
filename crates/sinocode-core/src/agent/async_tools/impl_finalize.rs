@@ -95,6 +95,19 @@ impl AgentLoop {
                     exec_result.structured_content.as_ref(),
                 );
 
+                // 引擎归一 B4：把「call_id + 结果正文」成对透出（TUI 结果卡片
+                // 按 call_id 精确匹配并解析 diff）。与 ToolCallFinished 互补：
+                // 后者只有成功/失败/耗时，不含正文。
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::ToolCallResult {
+                        call_id: tc.id.clone(),
+                        content: content.clone(),
+                        success,
+                        duration_ms: exec_result.duration_ms,
+                    })
+                    .await;
+
                 self.messages
                     .push(ChatMessage::tool_result(&tc.id, &content));
                 // 图片单独以 user 多模态消息投递（tool 消息不能带图片块）
@@ -178,6 +191,18 @@ impl AgentLoop {
                 let error_feedback = self
                     .build_tool_failure_content(tool_name, args, &err_msg)
                     .await;
+                // 引擎归一 B4：失败路径同样透出结果正文（解析失败/工具错误文本），
+                // 让 TUI 结果卡片能显示原因，而不是只有红色状态。
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::ToolCallResult {
+                        call_id: tc.id.clone(),
+                        content: error_feedback.clone(),
+                        success: false,
+                        duration_ms: 0,
+                    })
+                    .await;
+
                 self.messages
                     .push(ChatMessage::tool_result(&tc.id, &error_feedback));
 

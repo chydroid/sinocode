@@ -103,6 +103,17 @@ impl AgentLoop {
                 };
                 self.messages
                     .push(ChatMessage::tool_result(&tc.id, &reject_feedback));
+                // 引擎归一 B4：拒绝反馈也成对透出结果正文（TUI 结果卡片按
+                // call_id 匹配并显示「用户拒绝」，否则卡片只有失败状态没原因）。
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::ToolCallResult {
+                        call_id: tc.id.clone(),
+                        content: reject_feedback.clone(),
+                        success: false,
+                        duration_ms: 0,
+                    })
+                    .await;
                 // v1.0.384：用户在权限对话框点"拒绝"时，该调用在沙箱 Ask 之前
                 // 已发出 ToolCallStarted（审批期间不发 Finished），此处必须补发，
                 // 否则前端工具卡片永久转圈。策略 Deny 在 step_decide 阶段拦截、
@@ -440,6 +451,18 @@ impl AgentLoop {
                                         );
                                         self.messages
                                             .push(ChatMessage::tool_result(&tc.id, &reason));
+                                        // 引擎归一 B4：硬拒也透出结果正文（带「沙箱拒绝」
+                                        // 前缀，与旧 TUI 反馈同口径），供结果卡片显示原因。
+                                        let denial_text = format!("沙箱拒绝：{reason}");
+                                        let _ = self
+                                            .event_tx
+                                            .send(AgentStreamEvent::ToolCallResult {
+                                                call_id: tc.id.clone(),
+                                                content: denial_text,
+                                                success: false,
+                                                duration_ms: 0,
+                                            })
+                                            .await;
                                         self.emit_tool_finished_failed(
                                             &tc.id,
                                             &tc.function.name,
@@ -703,6 +726,17 @@ impl AgentLoop {
                             warn!("沙箱守卫拒绝工具 '{}': {}", tool_name, reason);
                             self.messages
                                 .push(ChatMessage::tool_result(&call_id, &reason));
+                            // 引擎归一 B4：硬拒结果正文（与并发路径同口径）。
+                            let denial_text = format!("沙箱拒绝：{reason}");
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::ToolCallResult {
+                                    call_id: call_id.clone(),
+                                    content: denial_text,
+                                    success: false,
+                                    duration_ms: 0,
+                                })
+                                .await;
                             // v1.0.384：硬拒绝必须配对 Finished（致命错误保留红色警示）
                             self.emit_tool_finished_failed(&call_id, &tool_name, reason, false)
                                 .await;

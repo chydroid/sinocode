@@ -56,13 +56,17 @@ mod chat_doc;
 mod commands;
 mod complete;
 mod component;
+pub(crate) mod engine_adapter;
+// 引擎归一 B4：手写循环已删，测试通过 engine_adapter 的同签名兼容层驱动真实
+// core 引擎（不再是第二套实现）。仅测试构建可见。
+#[cfg(test)]
+pub(crate) use engine_adapter::run_agent_loop;
 pub(crate) mod keymap;
 mod render;
 mod render_card;
 mod rows;
 mod selection;
 mod session_tree;
-mod subagent;
 mod table;
 mod textutil;
 mod theme;
@@ -76,7 +80,9 @@ mod wrap;
 /// TUI 内部事件
 ///
 /// 用于模型推理任务与 TUI 主循环之间的通信。
-enum AppEvent {
+/// 引擎归一 B4：`tui/engine_adapter.rs` 的 pub(crate) 配置需引用本类型，
+/// 故从私有提升为 crate 可见（渲染/命令子模块仍只读，不改语义）。
+pub(crate) enum AppEvent {
     /// 模型流式输出增量文本
     StreamToken(String),
     /// 模型思考（推理）增量文本——用于实时展示"模型正在思考"，
@@ -435,9 +441,6 @@ fn preview_signature(cards: &[ToolCallStatus]) -> (usize, usize, usize) {
 
 /// 应用状态
 pub struct App {
-    /// 缓存路由键（每实例稳定）：随请求发给 provider，把同会话请求路由到
-    /// 同一缓存区（OpenAI prompt_cache_key / Anthropic metadata.user_id）
-    cache_key: String,
     // ── 输入状态 ──
     /// 当前输入文本
     input: String,
@@ -684,6 +687,16 @@ pub struct App {
     tools: Vec<ToolDefinition>,
     /// 最大工具调用迭代次数
     max_tool_iterations: usize,
+    /// 模型路由器（引擎归一 B4：每轮 fork 一份交给 build_engine，获得 failover）
+    router: sinocode_models::router::ModelRouter,
+    /// Hook 管理器（引擎归一 B4：build_engine 强制注入，Gate deny/modify 生效）
+    hook_manager: Arc<tokio::sync::RwLock<sinocode_plugins::hooks::HookManager>>,
+    /// 子代理管理器（引擎归一 B4：run_subagents_parallel 由 core 派发）
+    subagent_manager: Option<Arc<sinocode_core::subagent::SubagentManager>>,
+    /// Skills 元数据（引擎归一 B4：交给 core 注入系统提示）
+    skills_metadata: String,
+    /// 当前轮次的取消令牌（替代 JoinHandle::abort()，见 stop_generation）
+    engine_cancel: Option<tokio_util::sync::CancellationToken>,
     /// 用户通过 /quit 请求退出（主循环在处理完本轮事件后检查并 break）
     quit_requested: bool,
 }
@@ -700,8 +713,8 @@ const OUTPUT_TAIL_MAX: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct ToolCallStatus {
-    /// 模型给这次调用的标识（`ToolCall.id`，run_agent_loop 重写为
-    /// `t{iteration}:{idx}` 会话唯一键，跨轮不撞）
+    /// 模型给这次调用的标识（`ToolCall.id`）。引擎归一 B4 后由 core/provider
+    /// 原样给出（旧手写循环曾重写为 `t{iteration}:{idx}`），卡片按它聚合。
     pub call_id: String,
     /// 发起本次调用的 assistant 消息在**展示消息序列**中的下标——渲染挂靠键。
     ///
@@ -709,7 +722,7 @@ pub struct ToolCallStatus {
     /// （`App::display_messages` 口径）：tool 行与压缩摘要 system 不占位，
     /// 压缩归档追加在前缀也不移动保留段，所以这个下标不随同步/压缩漂移。
     /// 不用消息里的 `tool_calls[].id` 对齐：App 侧 StreamDone 组装消息与
-    /// run_agent_loop 重写 id 是两个时刻，靠 id 会吃两侧不同源的问题。
+    /// 引擎发出的 ToolCallStart 是两个时刻，靠 id 会吃两侧不同源的问题。
     pub msg_index: usize,
     /// 工具名称
     pub name: String,
@@ -865,6 +878,14 @@ impl App {
         plan_mode: bool,
         context_window: usize,
     ) -> Self {
+        // 引擎归一 B4：即使脱离 run_tui 装配（单元测试），也要有一个带
+        // provider 的最小路由器，否则 core 的 route() 找不到 provider 会让
+        // 整轮推理失败。run_tui 会用完整的 config.create_router 覆盖。
+        let mut router = sinocode_models::router::ModelRouter::new();
+        router.add_provider("tui".to_string(), provider.clone(), None);
+        router.set_default_provider("tui".to_string());
+        router.set_user_override(Some(model_name.clone()));
+
         // 从工具注册表导出工具定义
         let mut tools: Vec<ToolDefinition> = executor
             .registry()
@@ -888,13 +909,8 @@ impl App {
             cursor_position: 0,
             messages: Vec::new(),
             archived_messages: Vec::new(),
-            cache_key: {
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                format!("sinocode-tui-{nanos:x}")
-            },
+            // 引擎归一 B4：缓存路由键由 core `AgentLoop::prompt_cache_key()`
+            // 按 session_id 生成（同会话稳定），不再由 TUI 自己生成。
             system_prompt: None,
             current_output: String::new(),
             current_thinking: String::new(),
@@ -1003,6 +1019,15 @@ impl App {
             executor,
             tools,
             max_tool_iterations: 50,
+            // 引擎归一 B4：默认空值，`run_tui` 装配后覆盖；单元测试不依赖引擎
+            // 时保持零成本（test_app() 无需新增参数）。
+            router,
+            hook_manager: Arc::new(tokio::sync::RwLock::new(
+                sinocode_plugins::hooks::HookManager::new(),
+            )),
+            subagent_manager: None,
+            skills_metadata: String::new(),
+            engine_cancel: None,
             quit_requested: false,
         }
     }
@@ -1142,80 +1167,81 @@ impl App {
         // 清掉历史轮的记录，对话流里的工具调用就只剩当轮有痕迹。
         // 聚焦/展开态同理保留——用户翻历史时展开的卡片不该自己合上。
 
-        // 克隆推理所需的状态（安全网：剥离 panic/abort 轮留下的未配对 tool_calls）
-        let provider = self.provider.clone();
-        let executor = self.executor.clone();
-        let tools = self.tools.clone();
-        // 系统提示单独存放，请求时再置于最前；先剥离历史里可能残留的
-        // system，避免每轮重复注入。
+        // ── 引擎归一 B4：委托 core build_engine + run_turn ──
+        // 旧实现在这里克隆 16 个参数喂给手写 run_agent_loop（流式/工具/审批/
+        // 沙箱/压缩全自己拼，hooks 与 failover 不生效）。现在只组装一份
+        // EngineTurnConfig，事件适配、审批回灌、取消、压缩归档全交给
+        // tui/engine_adapter.rs，App/AppEvent/渲染层零改动。
+        //
+        // 历史：剥离 panic/取消轮残留的未配对 tool_calls + 去掉历史里的 system
+        // （core 每轮由 PromptBuilder 自行注入系统层，不再重复带入）。
         let mut history = self.messages.clone();
         history.retain(|m| m.role != "system");
-        if let Some(ref sp) = self.system_prompt {
-            history.insert(0, ChatMessage::system(sp.clone()));
-        }
         let messages = sanitize_history_for_api(history);
-        // 发请求用剥掉提供商前缀后的裸名；`self.model_name` 仍保留配置口径的
-        // 限定名（标题栏显示、/model 列表、会话持久化都按它走）
-        let model_name = api_model_name(&self.provider, &self.provider_name, &self.model_name);
-        let max_output_tokens = self.provider.max_output_tokens();
-        let max_iterations = self.max_tool_iterations;
-        let reasoning_effort = self.reasoning_effort;
 
-        // 启动后台推理任务并保存 JoinHandle
-        // 任务 panic 会被 tokio 运行时捕获，存放在 JoinHandle 中
-        // 下次 send_message / 状态重置时通过 is_finished() 暴露
-        // TUI 任务图生产侧：把 task_host 转成 dyn sink 传给 run_agent_loop；
-        // 未装配（无会话存储）时传 None，循环内静默跳过（零开销）。
-        // 显式尺寸强制转换：Arc<TaskEventHost> → Arc<dyn TaskEventSink>
-        // （必须用方法调用 + 绑定，泛型 Arc::clone(host) 的推断方向不支持）
+        // 任务图 sink（App 侧持有 host，显式 Arc<TaskEventHost> → dyn 强转）
         let task_sink: Option<std::sync::Arc<dyn sinocode_core::task::TaskEventSink>> =
             self.task_host.as_ref().map(|h| {
-                // 先 clone 出 Arc<TaskEventHost> 值，再做 unsized coercion 到 dyn 对象
                 let host_val: std::sync::Arc<sinocode_core::task::TaskEventHost> = h.clone();
                 let sink: std::sync::Arc<dyn sinocode_core::task::TaskEventSink> = host_val;
                 sink
             });
-        // A1 任务图接线：任务 ID 在 App 侧分配（App 持有 task_host），
-        // 循环只按此 ID 发事件；**中止**收尾时 App 也用它补发 Outcome(aborted)
-        // （future 被 abort 后无从 emit，只能由 App 侧兜底，否则面板永久残留僵尸任务）。
-        let task_id: Option<String> = match self.task_host.as_deref() {
+        // 任务 ID 仍由 App 侧分配：abort_inference_task 在取消时用它补发
+        // Outcome(aborted)（core 的 run_turn 也会发一次，属幂等收口）。
+        self.current_task_id = match self.task_host.as_deref() {
             Some(h) => sinocode_core::task::TaskEventSink::allocate_task_id(h),
             None => None,
         };
-        self.current_task_id = task_id.clone();
-        // steer 队列共享给后台循环：工具边界拉取排队消息注入当前回合
-        let steer_queue = self.follow_ups.clone();
-        // 审批门的 GUI 同款判定快照：per-tool 策略/信任工具/低风险开关
-        //（权限模式不进快照，门内从 executor 句柄现读，/permissions mode 热切换即时生效）
-        let gate = PermissionGateSettings::from_agent_config(&self.config.agent);
-        // 沙箱守卫随循环带入：执行前检查与 GUI 同一管线
-        let sandbox_guard = self.sandbox_guard.clone();
-        // 缓存路由键：spawn 块外克隆（async move 捕获 &mut self 会破坏 Send）
-        let cache_key = self.cache_key.clone();
-        let handle = tokio::spawn(async move {
-            run_agent_loop(
-                provider,
-                executor,
-                tools,
-                messages,
-                model_name,
-                cache_key,
-                max_output_tokens,
-                max_iterations,
-                reasoning_effort,
-                tx,
-                task_sink,
-                task_id,
-                steer_queue,
-                gate,
-                sandbox_guard,
-                // TUI 正式路径启用 LLM 语义压缩；测试调用点显式关闭
-                // （ScriptedProvider 没有编排第二次 provider 响应）。
-                true,
-            )
-            .await;
-        });
-        self.inference_task = Some(handle);
+
+        // 排队插话改走 core 的 soft_interrupt 队列（run_turn 在迭代边界消费），
+        // 替代旧手写循环对 follow_ups 的 drain。session_id 为空时 core 不消费，
+        // 与旧行为（无会话存储时零开销）一致。
+        if let Some(sid) = self.session_id.clone() {
+            let queued: Vec<String> = self
+                .follow_ups
+                .lock()
+                .map(|mut q| q.drain(..).collect())
+                .unwrap_or_default();
+            for text in queued {
+                sinocode_core::soft_interrupt::queue_soft_interrupt(
+                    &sid,
+                    text,
+                    false,
+                    sinocode_core::soft_interrupt::SoftInterruptSource::UserMessage,
+                );
+            }
+        }
+
+        // 发请求用剥掉提供商限定前缀后的裸名（与 GUI 同口径，Magpie 之类
+        // 按目录精确匹配的网关不认 `provider/model` 形态）。`self.model_name`
+        // 仍保留配置口径的限定名供标题栏/选择器/会话持久化使用。
+        let bare_model = api_model_name(&self.provider, &self.provider_name, &self.model_name);
+        let cfg = engine_adapter::EngineTurnConfig {
+            provider: self.provider.clone(),
+            executor: self.executor.clone(),
+            router: sinocode_core::fork_router(&self.router, Some(&bare_model)),
+            hook_manager: self.hook_manager.clone(),
+            config: self.config.clone(),
+            messages,
+            system_prompt: self.system_prompt.clone(),
+            model_name: bare_model,
+            max_iterations: self.max_tool_iterations,
+            session_id: self.session_id.clone(),
+            sandbox_guard: self.sandbox_guard.clone(),
+            task_sink,
+            project_root: self.project_dir.clone(),
+            subagent_manager: self.subagent_manager.clone(),
+            user_message: user_message.clone(),
+            tx: tx.clone(),
+            skills_metadata: self.skills_metadata.clone(),
+        };
+        let handle = engine_adapter::spawn_engine_turn(cfg);
+        // 保存取消令牌供 stop_generation 优雅取消（替代 JoinHandle::abort()）。
+        self.engine_cancel = Some(handle.cancel.clone());
+        self.inference_task = Some(handle.run);
+        // pump 独立跑：tokio JoinHandle 被 drop 时任务仍继续执行（不会 abort），
+        // 主任务结束后事件泵自行排空尾事件并退出。
+        drop(handle.pump);
     }
 
     /// 本轮推理结束后提交队列里的下一条
@@ -1291,19 +1317,28 @@ impl App {
 
     /// 中止未完成的后台推理任务
     ///
-    /// 在 TUI 退出时调用，避免推理任务在终端恢复后继续运行。
-    /// abort 会让任务在下次 await 点返回 Cancelled，不会立即终止正在执行的工具命令。
+    /// 在 TUI 退出 / Esc 停止时调用。引擎归一 B4：改用 CancellationToken
+    /// 优雅取消（core `run_turn` 在推理/工具/审批等待点检查并自行收口任务图
+    /// 终态），不再 `JoinHandle::abort()` 硬杀——后者会让 core 来不及发
+    /// Outcome、也来不及保存已产生的工具结果。
     pub fn abort_inference_task(&mut self) {
         let mut aborted = false;
+        if let Some(cancel) = self.engine_cancel.take() {
+            if !cancel.is_cancelled() {
+                cancel.cancel();
+                aborted = true;
+                tracing::info!("已请求取消后台引擎推理");
+            }
+        }
+        // 兼容旧字段：若仍持有 JoinHandle（异常路径），只在它未完成时 abort，
+        // 避免 detach 的任务在终端恢复后继续跑。
         if let Some(handle) = self.inference_task.take() {
             if !handle.is_finished() {
                 handle.abort();
-                aborted = true;
-                tracing::info!("已中止未完成的后台推理任务");
             }
         }
-        // A1 任务图接线：future 被 abort 后循环内无从 emit，只能由 App 侧补发，
-        // 否则面板永久残留「运行中」的僵尸任务。
+        // A1 任务图接线：core 的 run_turn 外层也会发一次 aborted Outcome，
+        // 这里补发是幂等兜底（App 侧持有 host/task_id）。
         if aborted {
             if let (Some(host), Some(tid)) = (&self.task_host, self.current_task_id.take()) {
                 let _ = sinocode_core::task::TaskEventSink::emit_event(
@@ -3400,9 +3435,9 @@ impl App {
                 arguments,
             } => {
                 // 流式增量进**预览区**，不直接进卡片表：卡片的正式记录由
-                // ToolCallStart 创建（那时才有 run_agent_loop 重写过的会话唯一
-                // call_id 与挂靠的 assistant 消息下标）。delta 的 index 是本轮
-                // 响应内的序号，预览区按它对位。
+                // ToolCallStart 创建（那时才有引擎给出的 call_id 与挂靠的
+                // assistant 消息下标）。delta 的 index 是本轮响应内的序号，
+                // 预览区按它对位。
                 let id = id.filter(|s| !s.is_empty());
                 while self.stream_tool_preview.len() <= index as usize {
                     self.stream_tool_preview.push(ToolCallStatus {
@@ -3852,6 +3887,10 @@ impl App {
 /// 就是这次被折进摘要、即将从 `messages` 里消失的旧消息。只保留
 /// user/assistant：system（系统提示/压缩摘要）与 tool 结果都不进对话区，
 /// 归档它们只会白占内存（工具输出可能有几 MB）。
+// 引擎归一 B4：以下纯函数/快照/常量随手写循环退出生产路径，但保留给
+// tui/tests.rs 的回归用例（钉住压缩归档/审批阈值/前缀剥离等口径，防止
+// 将来有人「顺手」把这些语义改歪）。故统一 allow(dead_code)。
+#[allow(dead_code)]
 fn compacted_away_prefix(full: &[ChatMessage], compacted: &[ChatMessage]) -> Vec<ChatMessage> {
     let mut keep = 0usize;
     while keep < full.len()
@@ -3871,6 +3910,7 @@ fn compacted_away_prefix(full: &[ChatMessage], compacted: &[ChatMessage]) -> Vec
 }
 
 /// 两条历史消息是否同一份内容（压缩保留段是 clone，逐字相等）
+#[allow(dead_code)]
 fn same_message(a: &ChatMessage, b: &ChatMessage) -> bool {
     if a.role != b.role || a.tool_call_id != b.tool_call_id {
         return false;
@@ -3938,13 +3978,15 @@ fn sanitize_history_for_api(mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> 
 /// 判定时从 executor 句柄现读（与 core `step_decide` 从实时上下文读同一口径）。
 /// 快照只装 TUI 会话内不变的三项。
 #[derive(Clone, Debug, Default)]
-struct PermissionGateSettings {
+#[allow(dead_code)]
+pub(crate) struct PermissionGateSettings {
     auto_approve_low_risk: bool,
     trusted_tools: std::collections::HashSet<String>,
     tool_permissions: std::collections::HashMap<String, sinocode_tools::types::PermissionPolicy>,
 }
 
 impl PermissionGateSettings {
+    #[allow(dead_code)]
     fn from_agent_config(agent: &sinocode_core::agent::AgentLoopConfig) -> Self {
         Self {
             auto_approve_low_risk: agent.auto_approve_low_risk,
@@ -3955,6 +3997,7 @@ impl PermissionGateSettings {
 }
 
 /// 安全门未拦、但执行器要求确认（Ask）时的自动裁决
+#[allow(dead_code)]
 enum GateAutoBypass {
     /// 不弹条直接放行（策略 Auto / 已信任 / 风险低于模式阈值）
     Pass,
@@ -3977,6 +4020,7 @@ enum GateAutoBypass {
 ///
 /// `check_permission` 的安全拒绝（危险命令/受保护文件/deny 规则）在调用方
 /// 先行弹条，不经过本函数。
+#[allow(dead_code)]
 fn gate_auto_bypass(
     executor: &ToolExecutor,
     tool_name: &str,
@@ -4058,700 +4102,11 @@ fn api_model_name(provider: &Arc<dyn ModelProvider>, provider_name: &str, model:
 
 /// 连续「只说不做」的续写提醒上限（与 headless 同值）；超过后如实结束，
 /// 不把半截推演当产出。
+#[allow(dead_code)]
 const PENDING_ACTION_LIMIT: u32 = 3;
 
-/// 后台 Agent 循环
-///
-/// 处理完整的推理 → 工具调用 → 推理循环，
-/// 通过 channel 将事件发送回 TUI 主循环。
-///
-/// `task_sink`：可选的任务事件推进器（`TaskEventHost` 实现了 `TaskEventSink`）。
-/// 非 `None` 时，循环入口发 `Created`，正常收尾 / 失败收尾各发 `Outcome`，
-/// 使 TUI 任务图面板有事件流入（与 CLI 侧 `AgentLoop` 的接线对齐）。
-#[allow(clippy::too_many_arguments)]
-async fn run_agent_loop(
-    provider: Arc<dyn ModelProvider>,
-    executor: Arc<ToolExecutor>,
-    tools: Vec<ToolDefinition>,
-    mut messages: Vec<ChatMessage>,
-    model_name: String,
-    cache_key: String,
-    max_output_tokens: u32,
-    max_iterations: usize,
-    reasoning_effort: Option<ReasoningEffort>,
-    tx: mpsc::UnboundedSender<AppEvent>,
-    task_sink: Option<std::sync::Arc<dyn sinocode_core::task::TaskEventSink>>,
-    task_id: Option<String>,
-    steer_queue: Arc<Mutex<VecDeque<String>>>,
-    gate: PermissionGateSettings,
-    sandbox_guard: Option<Arc<tokio::sync::RwLock<sinocode_sandbox::SandboxGuard>>>,
-    // 是否启用 LLM 语义压缩（确定性压缩仍作为兜底永远保留）。
-    // 测试里的 ScriptedProvider 只编排主回合响应，不经由第二次 provider 调用，
-    // 故该开关由 `run_tui` 按配置传入、`#[cfg(test)]` 调用点显式关闭。
-    llm_compaction_enabled: bool,
-) {
-    // S6 同款（盲区 ④）：工具定义整轮不变，包成 Arc 后每轮迭代只做 O(1)
-    // 引用克隆；此前 `with_tools(tools.clone())` 每轮深拷贝整表（MCP 场景
-    // 可达数十 KB 描述与 schema）。
-    let tools = std::sync::Arc::new(tools);
-    // A1 任务图接线（TUI 侧）：任务创建事件边界。
-    // 任务 ID 由 App 侧在 spawn 前分配（App 持有 `task_host`），循环只按此 ID 发事件；
-    // 这样中止收尾时 App 也能用同一个 ID 补发 `Outcome(aborted)`。
-    // 未装配（`None`）时静默跳过，零开销。
-    let current_task_id = task_id;
-    if let (Some(sink), Some(tid)) = (&task_sink, current_task_id.as_ref()) {
-        if let Some(record) = sinocode_core::task::types::new_agent_run_record(tid) {
-            let _ = sink.emit_event(
-                tid,
-                &sinocode_core::task::TaskEvent::Created {
-                    record: Box::new(record),
-                },
-            );
-        }
-    }
-
-    let mut iteration = 0;
-    // 「只说不做」续写提醒计数：与 headless 同口径，达到上限后如实结束，
-    // 不把半截推演当产出。
-    let mut pending_nudges: u32 = 0;
-    // 上下文压缩器：长会话每轮前检查，超阈值做确定性压缩（不调 LLM），
-    // 避免撞上下文上限后直接报错中断。
-    let mut context_manager = sinocode_core::context::ContextManager::new(
-        sinocode_core::context::TokenBudget::for_model(provider.context_window().max(1)),
-        sinocode_core::context::compaction_threshold_tokens(provider.context_window().max(1)),
-    );
-
-    // TUI 子代理管理器：循环内拦截 run_subagents_parallel 时派并行子代理。
-    // 用 TUI 已有的 provider + executor 直接构造（无 router，鉴权与主会话一致），
-    // 此前 TUI 从未接入管理器，run_subagents_parallel 会命中执行器的「未初始化」存根。
-    let subagent_manager = subagent::new_manager(provider.clone(), executor.clone());
-
-    loop {
-        iteration += 1;
-        if iteration > max_iterations {
-            let _ = tx.send(AppEvent::MessagesSynced(messages.clone()));
-            let _ = tx.send(AppEvent::InferenceError(format!(
-                "达到最大工具调用迭代次数 ({})",
-                max_iterations
-            )));
-            // A1 任务图接线：失败收尾事件边界。主任务 outcome → Terminal(failed)
-            if let (Some(sink), Some(task_id)) = (&task_sink, current_task_id.clone()) {
-                let _ = sink.emit_event(
-                    &task_id,
-                    &sinocode_core::task::TaskEvent::Outcome {
-                        outcome: sinocode_core::task::TaskOutcome::failed(format!(
-                            "达到最大工具调用迭代次数 ({max_iterations})"
-                        )),
-                    },
-                );
-            }
-            return;
-        }
-
-        // 非流式回退标记（**每轮独立**）：回退路径的正文没经过
-        // StreamToken/current_output，结束时要靠 InferenceComplete 载荷把正文
-        // 带回 App.messages（流式路径 StreamDone 已组装，空载防重复）。
-        // 此前标记跨迭代不重置：首轮回退成功、后续轮流式正常时，收尾仍把
-        // 流式正文塞进 InferenceComplete，与 StreamDone 组装的气泡重复入列。
-        let mut non_stream_fallback = false;
-
-        // 构建推理请求
-        // 工具边界注入 steer（Pi steering）：把排队的用户消息插进当前回合，
-        // 让模型在下一次推理前就看到并调整，而非等整轮结束。iteration 1 之前
-        // 队列为空（用户首条消息在 messages 里），故只在 2+ 注入 = 真工具边界。
-        if iteration > 1 {
-            let injected: Vec<String> = {
-                let mut q = steer_queue.lock().unwrap_or_else(|e| e.into_inner());
-                q.drain(..).collect()
-            };
-            if !injected.is_empty() {
-                for steer_msg in injected {
-                    messages.push(ChatMessage::user(steer_msg));
-                }
-                // 立即同步权威历史，让注入的用户消息出现在对话区（否则要等本轮收尾）
-                let _ = tx.send(AppEvent::MessagesSynced(messages.clone()));
-            }
-        }
-
-        // 长会话自动压缩：优先走 core 的 LLM 语义压缩（与 REPL/GUI 同源，
-        // 摘要保留任务续点），失败/无摘要时回退确定性压缩（永不因压缩
-        // 失败而中断回合）；再补一次确定性天花板，防止压完仍超阈值。
-        if iteration > 1 && context_manager.needs_compaction_for_messages(&messages) {
-            // 归档计算必须发生在任何压缩与 ceiling 之前：compacted_away_prefix
-            // 靠尾部逐字比对，ceiling 截断内容会让比对提前断开、误归档仍保留的消息。
-            // 这里先留一份原始历史，等压缩尘埃落定再按最终 messages 算归档。
-            let before = messages.clone();
-            let mut llm_compacted = false;
-            if llm_compaction_enabled
-                && matches!(
-                    sinocode_core::context::ContextManager::compact_conversation_direct(
-                        &mut messages,
-                        provider.as_ref(),
-                        "",
-                    )
-                    .await,
-                    Ok(Some(_))
-                )
-            {
-                llm_compacted = true;
-                // 无摘要（无需压缩/摘要没生效）/ provider 报错：静默回退
-                // 确定性路径。压缩是优化不是正确性前提，绝不打断回合。
-            }
-            if !llm_compacted {
-                let compacted = context_manager.compact(&messages);
-                if compacted.len() < messages.len() {
-                    messages = compacted;
-                }
-            }
-            if messages.len() < before.len() {
-                // 压缩只该影响发给模型的上下文；对话区保留完整聊天记录。
-                let archived = compacted_away_prefix(&before, &messages);
-                if !archived.is_empty() {
-                    let _ = tx.send(AppEvent::MessagesArchived(archived));
-                }
-                let _ = tx.send(AppEvent::MessagesSynced(messages.clone()));
-            }
-            // 盲区 ② 补齐：TUI 的规则压缩不走 finalize_llm_compaction，从不触发
-            // enforce_context_ceiling（唯一生产调用点在 core LLM 压缩收尾）。
-            // 这里补一次确定性天花板（B3 增量 token 表：1 次建表 + O(改变量)），
-            // 防止「压完仍超阈值 → 下一轮立刻再压」。ceiling 各级都保护 system
-            // 消息（messages[0] 即系统提示），整段传入安全。极小概率下 ceiling
-            // 额外裁掉的尾部消息不再单独归档（罕见路径，撞上限报错更糟）。
-            let ceiling = sinocode_core::context::post_compaction_ceiling_tokens(
-                provider.context_window().max(1),
-            );
-            let ceiling_report = sinocode_core::context::ContextManager::enforce_context_ceiling(
-                &mut messages,
-                ceiling,
-            );
-            if ceiling_report.dropped_messages > 0 || ceiling_report.truncated_messages > 0 {
-                let _ = tx.send(AppEvent::MessagesSynced(messages.clone()));
-            }
-        }
-
-        let mut request = ChatRequest::new(&model_name, messages.clone());
-        request = request.with_prompt_cache_key(cache_key.clone());
-        if !tools.is_empty() && provider.supports_tools() {
-            request = request.with_tools(std::sync::Arc::clone(&tools));
-        }
-        request = request.with_max_tokens(max_output_tokens);
-        if reasoning_effort.is_some() {
-            request.reasoning_effort = reasoning_effort;
-        }
-
-        // 尝试流式推理
-        let (content, tool_calls) = match try_stream_inference(&provider, request, &tx).await {
-            Ok(result) => result,
-            Err(_) => {
-                // 流式失败，尝试非流式
-                non_stream_fallback = true;
-                match try_non_stream_inference(
-                    &provider,
-                    &model_name,
-                    &messages,
-                    &tools,
-                    max_output_tokens,
-                    reasoning_effort,
-                    &tx,
-                )
-                .await
-                {
-                    Ok(result) => result,
-                    Err(e) => {
-                        // A1 任务图接线：推理失败也是终态，必须收口，
-                        // 否则面板会永久残留一个「运行中」的僵尸任务。
-                        let _ = tx.send(AppEvent::MessagesSynced(messages.clone()));
-                        if let (Some(sink), Some(tid)) = (&task_sink, current_task_id.as_ref()) {
-                            let _ = sink.emit_event(
-                                tid,
-                                &sinocode_core::task::TaskEvent::Outcome {
-                                    outcome: sinocode_core::task::TaskOutcome::failed(
-                                        e.to_string(),
-                                    ),
-                                },
-                            );
-                        }
-                        let _ = tx.send(AppEvent::InferenceError(e.to_string()));
-                        return;
-                    }
-                }
-            }
-        };
-
-        // 统一重写调用 id 为会话唯一键 `t{iteration}:{idx}`——卡片事件、局部
-        // 消息的 tool_call_id 配对、渲染挂靠全部同源。provider 的 delta id
-        // 可能为空串，按响应内 index 合成的键两轮就撞（跨轮 t0:0 == t1:0）。
-        let tool_calls: Vec<ToolCall> = tool_calls
-            .into_iter()
-            .enumerate()
-            .map(|(idx, mut tc)| {
-                tc.id = format!("t{iteration}:{idx}");
-                tc
-            })
-            .collect();
-
-        // 将助手响应添加到消息历史
-        let assistant_msg = if tool_calls.is_empty() {
-            ChatMessage::assistant(&content)
-        } else {
-            ChatMessage::assistant_with_tools(&content, tool_calls.clone())
-        };
-        messages.push(assistant_msg);
-
-        // 通知流式输出完成
-        let _ = tx.send(AppEvent::StreamDone);
-
-        // 如果没有工具调用，先做完成判定：空响应或正文停在「我这就去做」
-        // 上时注入续写提示（与 headless/主循环同口径），避免任务半途而废。
-        if tool_calls.is_empty() {
-            let needs_nudge = content.trim().is_empty()
-                || sinocode_core::agent::AgentLoop::content_ends_with_pending_action(&content);
-            if needs_nudge && pending_nudges < PENDING_ACTION_LIMIT {
-                pending_nudges += 1;
-                messages.push(ChatMessage::user(
-                    "你的回复为空或只是在描述下一步。请使用工具继续执行任务，完成后再输出总结。",
-                ));
-                let _ = tx.send(AppEvent::MessagesSynced(messages.clone()));
-                continue;
-            }
-            let content = if non_stream_fallback {
-                content
-            } else {
-                String::new()
-            };
-            // 权威历史回传：完整参数 + 会话唯一 call_id + 配对 tool_result，
-            // 下一轮 send_message 不再基于展示级拼装拼出非法历史
-            let _ = tx.send(AppEvent::MessagesSynced(messages.clone()));
-            let _ = tx.send(AppEvent::InferenceComplete {
-                content,
-                tool_calls: Vec::new(),
-            });
-            // A1 任务图接线：正常收尾事件边界。主任务 outcome → Terminal(completed)
-            if let (Some(sink), Some(task_id)) = (&task_sink, current_task_id.clone()) {
-                let _ = sink.emit_event(
-                    &task_id,
-                    &sinocode_core::task::TaskEvent::Outcome {
-                        outcome: sinocode_core::task::TaskOutcome::completed(),
-                    },
-                );
-            }
-            return;
-        }
-
-        // 执行工具调用
-        for tc in &tool_calls {
-            // 工具名规范化（与 core `step_decide` 同一份映射表）：**必须**在过审批门
-            // 与沙箱门之前。两道门都按注册表规范名查工具/建沙箱操作请求，原始别名
-            // （大小写、旧名、分隔符变体）会让 `build_operation_request` 返回 None
-            // → 沙箱整段放行（绕过），而执行器要到 `execute` 内部才解析名字。
-            let raw_name = tc.function.name.clone();
-            let resolved_name = sinocode_tools::executor::sanitize_tool_name(&raw_name);
-            let tool_name: &str = &resolved_name;
-            if tool_name != raw_name {
-                tracing::warn!("TUI 工具名规范化: {} → {}", raw_name, tool_name);
-            }
-            let call_id = &tc.id;
-
-            // 通知工具调用开始
-            let _ = tx.send(AppEvent::ToolCallStart {
-                call_id: call_id.clone(),
-                name: tool_name.to_string(),
-                args: tc.function.arguments.clone(),
-            });
-
-            // 解析工具参数：失败显式回错给模型并配对 ToolCallResult（Started 已发），
-            // 不允许静默回退空对象——空参数会让 read_file 等工具报
-            // 「缺少必需的路径参数」症状错误，模型无从得知真正原因是参数
-            // JSON 非法（v1.0.506 会话实测）。与主循环同口径：先尝试修复。
-            let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
-                Ok(v) => v,
-                Err(e) => {
-                    match sinocode_core::agent::try_fix_truncated_json(&tc.function.arguments)
-                        .and_then(|fixed| serde_json::from_str::<serde_json::Value>(&fixed).ok())
-                    {
-                        Some(v) => v,
-                        None => {
-                            let parse_err = format!(
-                                "工具参数 JSON 解析失败且无法修复: {}。请检查参数格式后重新调用。",
-                                e
-                            );
-                            let _ = tx.send(AppEvent::ToolCallResult {
-                                call_id: call_id.clone(),
-                                success: false,
-                                content: parse_err.clone(),
-                                duration_ms: 0,
-                            });
-                            messages.push(ChatMessage::tool_result(call_id, &parse_err));
-                            continue;
-                        }
-                    }
-                }
-            };
-
-            // ── 审批门 ──
-            // 执行器要么按权限规则要求确认（Ask），要么已准备以安全理由拒绝（Deny）。
-            // 两种都先问一次用户，而不是像此前那样把错误文本塞回对话让模型反复重试。
-            // 门槛用的就是执行器自己那一份规则（`check_permission` +
-            // `permission_decision`），TUI 不另立一套判定。
-            // 「本次允许」的临时授权：守卫在**本轮迭代结束**时 drop，
-            // 不会把工具名长期留在执行器的放行集合里。
-            let mut approval_grant: Option<sinocode_tools::executor::ApprovalGrant> = None;
-            let mut gate_reason = executor.check_permission(tool_name, &args);
-            // 安全门没拦、但权限规则要求确认（Ask）时，再过一遍 GUI（core
-            // AgentLoop）同款的 per-tool 策略与风险阈值：GUI 设置页写进
-            // config.toml 的权限模式/auto/deny 在 TUI 同样生效，两端口径一致
-            // （阈值实现直接复用 core 的 `AgentLoop::approval_threshold`）。
-            if gate_reason.is_none() && executor.needs_user_approval(tool_name, &args) {
-                match gate_auto_bypass(&executor, tool_name, &gate) {
-                    GateAutoBypass::Pass => {
-                        // 不弹条直接放行：临时授权与「本次允许」同语义（守卫随后 drop）
-                        approval_grant = Some(
-                            executor.approve_once(tool_name, session_command(tool_name, &args)),
-                        );
-                    }
-                    GateAutoBypass::Reject(reason) => {
-                        let feedback = format!(
-                            "用户拒绝执行工具 '{tool_name}'。{reason}请改用其他方式完成任务，不要重复同一调用。"
-                        );
-                        let _ = tx.send(AppEvent::ToolCallResult {
-                            call_id: call_id.clone(),
-                            success: false,
-                            content: feedback.clone(),
-                            duration_ms: 0,
-                        });
-                        messages.push(ChatMessage::tool_result(call_id, &feedback));
-                        continue;
-                    }
-                    GateAutoBypass::Ask => {
-                        gate_reason =
-                            Some(format!("工具 '{}' 按权限规则需要你确认后执行", tool_name));
-                    }
-                }
-            }
-            // 「始终允许」是不是真的能一劳永逸，同样交给执行器判定：拦下这次的若是
-            // 安全门（危险命令、受保护文件、沙箱外、deny 规则），allow 规则解不开，
-            // 亮出 `[s]` 就是假承诺。命令白名单门（allowed_commands）allow 规则也
-            // 解不开，一并算在判定里。
-            let can_persist_allow =
-                gate_reason.is_some() && executor.allow_rule_can_unblock(tool_name, &args);
-            // 「本次/本会话允许」能不能解开，由执行器的授权短路语义回答：
-            // 临时放行解不开短路之前的安全门时，`[y]`/`[a]` 同样不该亮。
-            let can_grant = gate_reason.is_some() && executor.grant_can_unblock(tool_name, &args);
-
-            if let Some(reason) = gate_reason {
-                // 「允许该路径」这一档只在**路径放行真能解开这次拒绝**时才给出：
-                // 判定权交给执行器（`path_grant_target`），TUI 不从参数文本里猜路径。
-                let path_target = executor.path_grant_target(&args);
-                // 命令类工具带上命令原文，审批条据此亮 `[c]`（specifier 级授权）；
-                // 与 `[s]` 共用 can_persist_allow 这一门： specifier 规则同在 allow
-                // 列表、同一位次——allow 解不开的拒绝，`Tool(command)` 同样解不开。
-                let command_target = session_command(tool_name, &args).map(str::to_string);
-                let (respond_tx, respond_rx) = tokio::sync::oneshot::channel();
-                if tx
-                    .send(AppEvent::ApprovalRequired {
-                        tool: tool_name.to_string(),
-                        args: tc.function.arguments.clone(),
-                        reason,
-                        path_target: path_target.clone(),
-                        can_persist_allow,
-                        can_grant,
-                        command_target,
-                        respond: respond_tx,
-                    })
-                    .is_err()
-                {
-                    // 界面已退出，拿不到审批：按拒绝处理，绝不默认放行
-                    messages.push(ChatMessage::tool_result(
-                        call_id,
-                        format!("工具 '{}' 未执行：界面已退出，无法获得审批", tool_name),
-                    ));
-                    continue;
-                }
-                // 挂起等待用户按键；接收端被 drop（退出 / abort）同样视为拒绝
-                let decision = respond_rx.await.unwrap_or(TuiApproval::Reject);
-                match decision {
-                    TuiApproval::Once => {
-                        // 命令类工具连带临时放行确认过的那条命令：否则执行期的
-                        // 命令白名单门（allowed_commands 启用时）照样拦下本次调用，
-                        // 「本次允许」名不副实。守卫在本轮迭代结束时一并撤销。
-                        approval_grant = Some(
-                            executor.approve_once(tool_name, session_command(tool_name, &args)),
-                        );
-                    }
-                    TuiApproval::Session => {
-                        executor.approve_for_session(tool_name, session_command(tool_name, &args));
-                    }
-                    TuiApproval::Always => {
-                        // 「始终」落在 permissions.json 的 allow 列表（工具名级），
-                        // 那是 create_executor 每次启动都会读的一份，所以真的跨会话有效。
-                        // 命令级规则不在这里：TUI 的 executor 没注入 sandbox_guard，
-                        // core 那条 `add_persistent_command_rule` 的路走不通，
-                        // 命令白名单仍由 /permissions add 或 config.general.allowed_commands 管。
-                        let rules = executor.permission_rules_handle();
-                        if let Some(path) = crate::runtime::permissions_file_path() {
-                            if let Err(e) =
-                                crate::runtime::add_persistent_allow_rule(&path, &rules, tool_name)
-                            {
-                                // 落盘失败不回滚本次会话的放行：内存规则已经改过，
-                                // 这次调用照用户的意思执行，只是下次启动还要再问一遍。
-                                tracing::warn!("保存权限规则失败: {}", e);
-                            }
-                        }
-                        // 本次仍按会话级放行：allow 规则要在下一次 `permission_decision`
-                        // 里才起作用，而执行前还得过一次 `check_permission`。
-                        executor.approve_for_session(tool_name, session_command(tool_name, &args));
-                    }
-                    TuiApproval::AlwaysCommand(command) => {
-                        // specifier 级细授权（§9.28）：`Tool(command)` 规则落
-                        // permissions.json，只放开**这一条命令**——宽授权从「工具名级」
-                        // 收窄到「命令级」，同一命令下次不再问，其它命令照常审批
-                        // （Claude Code 的 `Bash(git status)` 形态；matches_specifier
-                        // 的命令 glob 已在规则引擎里）。可用性门与 `[s]` 同一档
-                        // （can_persist_allow）：allow 解不开的拒绝，specifier 同样解不开。
-                        let rule = format!("{}({})", tool_name, command);
-                        let rules = executor.permission_rules_handle();
-                        if let Some(path) = crate::runtime::permissions_file_path() {
-                            if let Err(e) =
-                                crate::runtime::add_persistent_allow_rule(&path, &rules, &rule)
-                            {
-                                // 落盘失败不回滚本次会话的放行：同 `[s]` 的降级语义
-                                tracing::warn!("保存权限规则失败: {}", e);
-                            }
-                        }
-                        // 本次按会话级放行（specifier 规则下一次 decision 才生效）
-                        executor.approve_for_session(tool_name, session_command(tool_name, &args));
-                    }
-                    TuiApproval::Path => {
-                        // 用的是执行器随请求给出的那一份，界面无法改写它：
-                        // 显示的授权范围与实际生效的范围必然是同一个。
-                        if let Some(pattern) = path_target {
-                            let ctx = executor.context();
-                            ctx.allow_path(&pattern);
-                            // 落盘失败不回滚本次放行：内存里已经生效，只是下次启动要重新确认
-                            let root = std::path::PathBuf::from(&ctx.working_dir);
-                            if let Err(e) = sinocode_core::path_allowlist::save(
-                                &root,
-                                &ctx.path_allowlist_snapshot(),
-                            ) {
-                                tracing::warn!("保存路径白名单失败: {}", e);
-                            }
-                            // 工具级只放行本次调用（守卫随后 drop）：路径授权不等于
-                            // 把该工具触及的所有路径一并放开，也不让工具名长期留在放行集合里。
-                            approval_grant = Some(executor.approve_once(tool_name, None));
-                        }
-                        // 没有可授权的路径时不做任何放行，执行器会按原拒绝返回错误。
-                        // 正常走不到这里：界面只在有路径时才给出 `[p]`。
-                    }
-                    TuiApproval::Reject => {
-                        let feedback = format!(
-                            "用户拒绝执行工具 '{}'。请改用其他方式完成任务，不要重复同一调用。",
-                            tool_name
-                        );
-                        let _ = tx.send(AppEvent::ToolCallResult {
-                            call_id: call_id.clone(),
-                            success: false,
-                            content: feedback.clone(),
-                            duration_ms: 0,
-                        });
-                        messages.push(ChatMessage::tool_result(call_id, &feedback));
-                        continue;
-                    }
-                }
-            }
-
-            // ── 沙箱门（与 GUI/REPL 同一管线）──
-            // 执行器门通过后再过一道沙箱（GUI process_tool_calls 的顺序一致）：
-            // 网络访问禁用 / 严格模式白名单外命令 / 危险命令与黑名单 / 受保护文件。
-            // 守卫未注入（旧配置/测试）时整段跳过，行为与旧版一致。
-            // 必须走三端共享的 `check_sandbox_for_tool`（映射 + 路径白名单豁免 +
-            // 错误分类都在里面）：绕开它直接调 guard_operation 会让 [p] 放行的
-            // 路径被沙箱层再次硬拒——豁免失效正是首版踩过的坑。
-            if let Some(ref sandbox_guard) = sandbox_guard {
-                match sinocode_core::agent::AgentLoop::check_sandbox_for_tool(
-                    &executor,
-                    sandbox_guard,
-                    tool_name,
-                    &args,
-                )
-                .await
-                {
-                    sinocode_core::agent::SandboxVerdict::Allow => {}
-                    sinocode_core::agent::SandboxVerdict::Ask(reason) => {
-                        // 可询问（严格模式白名单外 / 黑名单非破坏性命令）→ 审批条。
-                        // 只有 [s] 始终允许（命令级持久规则，落盘
-                        // approval_rules.json，GUI 已信任命令列表共用）与
-                        // [n]/Esc 拒绝两档真实可用：[y]/[a] 的执行器临时放行
-                        // 解不开沙箱门，亮出来就是假承诺。
-                        let (respond_tx, respond_rx) = tokio::sync::oneshot::channel();
-                        if tx
-                            .send(AppEvent::ApprovalRequired {
-                                tool: tool_name.to_string(),
-                                args: tc.function.arguments.clone(),
-                                reason: format!("沙箱权限不足：{reason}"),
-                                path_target: None,
-                                can_persist_allow: true,
-                                can_grant: false,
-                                // 沙箱门的持久化走 approval_rules.json（`[s]` 分支），
-                                // 不经 permissions.json 的 specifier 规则，不亮 `[c]`
-                                command_target: None,
-                                respond: respond_tx,
-                            })
-                            .is_err()
-                        {
-                            messages.push(ChatMessage::tool_result(
-                                call_id,
-                                format!("工具 '{}' 未执行：界面已退出，无法获得审批", tool_name),
-                            ));
-                            continue;
-                        }
-                        match respond_rx.await.unwrap_or(TuiApproval::Reject) {
-                            TuiApproval::Always => {
-                                // 命令级持久规则：内存立即生效 + 落盘跨会话。
-                                // `session_command` 的命令类工具清单与
-                                // build_operation_request 的 CommandExecute 映射一致。
-                                if let Some(command) = session_command(tool_name, &args) {
-                                    if !command.trim().is_empty() {
-                                        let mut guard = sandbox_guard.write().await;
-                                        guard.permissions_mut().add_persistent_rule(
-                                            command.to_string(),
-                                            "CommandExecute".to_string(),
-                                            executor.context().working_dir.clone(),
-                                        );
-                                    }
-                                }
-                            }
-                            _ => {
-                                let feedback = format!(
-                                    "用户拒绝执行工具 '{}'（沙箱权限不足）。请改用其他方式完成任务，不要重复同一调用。",
-                                    tool_name
-                                );
-                                let _ = tx.send(AppEvent::ToolCallResult {
-                                    call_id: call_id.clone(),
-                                    success: false,
-                                    content: feedback.clone(),
-                                    duration_ms: 0,
-                                });
-                                messages.push(ChatMessage::tool_result(call_id, &feedback));
-                                continue;
-                            }
-                        }
-                    }
-                    sinocode_core::agent::SandboxVerdict::Hard(reason) => {
-                        // 硬性拒绝（网络禁用/受保护文件/路径越界/破坏性命令）→
-                        // 直接反馈，绝不弹条（与 GUI SandboxDenial::Hard 同口径）
-                        let feedback = format!(
-                            "工具 '{}' 被沙箱拒绝：{reason}（可在 GUI 设置-安全与沙箱或 config.toml 的 sandbox 段调整）",
-                            tool_name
-                        );
-                        let _ = tx.send(AppEvent::ToolCallResult {
-                            call_id: call_id.clone(),
-                            success: false,
-                            content: feedback.clone(),
-                            duration_ms: 0,
-                        });
-                        messages.push(ChatMessage::tool_result(call_id, &feedback));
-                        continue;
-                    }
-                }
-            }
-
-            // TUI 子代理派发：拦下 run_subagents_parallel，改走 SubagentManager。
-            // 此前 TUI 从未接入管理器，该工具命中执行器的「未初始化」存根、派不出子代理。
-            // 此处阻塞等全批收齐（TUI 循环本就是后台 task），结果一次到位回给模型。
-            if tool_name == "run_subagents_parallel" {
-                drop(approval_grant);
-                let started = std::time::Instant::now();
-                match subagent::run_parallel(&subagent_manager, &model_name, &args).await {
-                    Ok(exec_result) => {
-                        let _ = tx.send(AppEvent::ToolCallResult {
-                            call_id: call_id.clone(),
-                            success: exec_result.success,
-                            content: exec_result.content.clone().unwrap_or_default(),
-                            duration_ms: started.elapsed().as_millis() as u64,
-                        });
-                        let result_content = if exec_result.success {
-                            exec_result.content.unwrap_or_default()
-                        } else {
-                            format!(
-                                "工具执行失败: {}",
-                                exec_result.error.as_deref().unwrap_or("未知错误")
-                            )
-                        };
-                        messages.push(ChatMessage::tool_result(call_id, &result_content));
-                        continue;
-                    }
-                    Err(e) => {
-                        let _ = tx.send(AppEvent::ToolCallResult {
-                            call_id: call_id.clone(),
-                            success: false,
-                            content: e.clone(),
-                            duration_ms: started.elapsed().as_millis() as u64,
-                        });
-                        messages.push(ChatMessage::tool_result(
-                            call_id,
-                            format!("子代理派发失败: {e}"),
-                        ));
-                        continue;
-                    }
-                }
-            }
-
-            // 执行工具
-            let result = executor.execute(tool_name, &args).await;
-            // 立即撤销「本次允许」：下一次同名调用必须重新问用户
-            drop(approval_grant);
-
-            match result {
-                Ok(exec_result) => {
-                    let _ = tx.send(AppEvent::ToolCallResult {
-                        call_id: call_id.clone(),
-                        success: exec_result.success,
-                        content: exec_result.content.clone().unwrap_or_default(),
-                        duration_ms: exec_result.duration_ms,
-                    });
-
-                    let result_content = if exec_result.success {
-                        exec_result.content.unwrap_or_default()
-                    } else {
-                        format!(
-                            "工具执行失败: {}",
-                            exec_result.error.as_deref().unwrap_or("未知错误")
-                        )
-                    };
-                    messages.push(ChatMessage::tool_result(call_id, &result_content));
-                }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::ToolCallResult {
-                        call_id: call_id.clone(),
-                        success: false,
-                        content: e.to_string(),
-                        duration_ms: 0,
-                    });
-                    messages.push(ChatMessage::tool_result(
-                        call_id,
-                        format!("工具执行错误: {}", e),
-                    ));
-                }
-            }
-        }
-
-        // 继续循环让模型处理工具结果
-    }
-}
-
-/// 「本会话都允许」时随工具一并放行的具体命令
-///
-/// 工具级放行不等于命令级放行：执行器的白名单门 `is_command_allowed` 仍会拦下
-/// 下一条命令，所以命令类工具要把用户刚确认过的那条命令一起写进会话放行集合
-/// （对齐 core AgentLoop 的 `ApprovedAll` 分支，仅覆盖命令这一维度）。
-fn session_command<'a>(tool_name: &str, args: &'a serde_json::Value) -> Option<&'a str> {
-    if tool_name != "run_command" && tool_name != "bash" {
-        return None;
-    }
-    args.get("command").and_then(|v| v.as_str())
-}
-
 /// 尝试流式推理
+#[allow(dead_code)]
 async fn try_stream_inference(
     provider: &Arc<dyn ModelProvider>,
     request: ChatRequest,
@@ -4859,47 +4214,6 @@ async fn try_stream_inference(
     }
 
     Ok((content, tool_calls))
-}
-
-/// 尝试非流式推理
-async fn try_non_stream_inference(
-    provider: &Arc<dyn ModelProvider>,
-    model_name: &str,
-    messages: &[ChatMessage],
-    tools: &[ToolDefinition],
-    max_output_tokens: u32,
-    reasoning_effort: Option<ReasoningEffort>,
-    tx: &mpsc::UnboundedSender<AppEvent>,
-) -> anyhow::Result<(String, Vec<ToolCall>)> {
-    let mut request = ChatRequest::new(model_name, messages.to_vec());
-    if !tools.is_empty() && provider.supports_tools() {
-        request = request.with_tools(tools.to_vec());
-    }
-    request = request.with_max_tokens(max_output_tokens);
-    if reasoning_effort.is_some() {
-        request.reasoning_effort = reasoning_effort;
-    }
-
-    let response = provider
-        .chat(request)
-        .await
-        .map_err(|e| anyhow::anyhow!("{}", e))?;
-
-    let _ = tx.send(AppEvent::Usage {
-        prompt_tokens: response.usage.prompt_tokens,
-        completion_tokens: response.usage.completion_tokens,
-    });
-
-    let choice = response
-        .choices
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("模型返回空响应"))?;
-
-    Ok((
-        choice.message.content.as_text(),
-        choice.message.tool_calls.unwrap_or_default(),
-    ))
 }
 
 // =============================================================================
@@ -5175,43 +4489,6 @@ impl Drop for TerminalGuard {
 /// 处理键盘事件 → 更新状态 → 渲染。
 /// 用户发送消息时，在后台任务中调用模型，
 /// 模型响应通过 channel 传回主循环更新 UI。
-/// 构建 TUI 会话的系统提示。
-///
-/// TUI 走独立循环，不经过 `AgentLoop`；此前请求里完全没有 system 消息，
-/// 模型看不到工作目录、工具规范、项目规则与 Skills，复杂任务行为明显退化。
-/// 这里复用 core 的 `PromptBuilder`，与 GUI/REPL 的提示内容同源。
-fn build_tui_system_prompt(
-    executor: &ToolExecutor,
-    project_dir: &std::path::Path,
-    context_window: usize,
-    skills_metadata: &str,
-) -> String {
-    let window = context_window.max(1);
-    let mut builder = sinocode_core::context::PromptBuilder::new(
-        sinocode_core::context::TokenBudget::for_model(window),
-        sinocode_core::context::compaction_threshold_tokens(window),
-    );
-    builder.set_project_dir(project_dir.to_path_buf());
-    builder.set_tools_prompt_section(executor.registry().system_prompt_section());
-    let available: HashSet<String> = executor
-        .registry()
-        .all()
-        .iter()
-        .map(|t| t.name.clone())
-        .collect();
-    builder.set_available_tools(available);
-    // 盲区 ③ 补齐：走进程级 project_context_cache（与 GUI/REPL 的
-    // set_project_root 同一份快照与显式 reload 钩子）。TUI 每进程只构建一次
-    // 系统提示，收益是路径统一 + 未来多轮构建时不重读盘；签名命中时只 stat。
-    if let Some(instructions) = sinocode_core::load_project_instructions_cached(project_dir) {
-        let _ = builder.add_project_instructions(instructions);
-    }
-    if !skills_metadata.trim().is_empty() {
-        let _ = builder.add_skills_metadata(skills_metadata.to_string());
-    }
-    builder.build_system_message()
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn run_tui(
     provider: Arc<dyn ModelProvider>,
@@ -5223,6 +4500,10 @@ pub async fn run_tui(
     max_iterations: usize,
     sandbox_guard: Option<Arc<tokio::sync::RwLock<sinocode_sandbox::SandboxGuard>>>,
     skills_metadata: String,
+    // 引擎归一 B4：完整路由器（不再折成单 provider），获得 auto-select/failover
+    router: sinocode_models::router::ModelRouter,
+    // 引擎归一 B4：项目 HookManager（Gate deny/modify 生效）
+    hook_manager: Arc<tokio::sync::RwLock<sinocode_plugins::hooks::HookManager>>,
 ) -> anyhow::Result<()> {
     // 读回用户此前逐条确认过的路径白名单。
     // TUI 有自己的 executor，且 main.rs 里 AgentLoop 的那套装配在本函数之前就已
@@ -5274,14 +4555,9 @@ pub async fn run_tui(
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
 
-    // 系统提示必须在 executor 被 App 接管前构建（App::new 会 move 走 executor）。
-    let system_prompt = build_tui_system_prompt(
-        &executor,
-        std::path::Path::new(&executor.context().working_dir),
-        config.general.context_window,
-        &skills_metadata,
-    );
-
+    // 引擎归一 B4：系统提示不再由 TUI 手拼（build_tui_system_prompt 已删）。
+    // core 的 set_project_root + PromptBuilder 每轮自行构建 Tier1/2/3 +
+    // AGENTS.md 项目指令 + 技能元数据，与 GUI/REPL 完全同源。
     // 创建应用状态（executor 在此被 move 走，工作目录先取一份副本）
     // 规范化成绝对路径：默认 `--project` 可能是相对的 `.`，标题栏取 `file_name()`
     // 前需要绝对路径，否则显示成一个点。规范化失败（目录不存在）回退原始值。
@@ -5290,13 +4566,25 @@ pub async fn run_tui(
         .canonicalize()
         .unwrap_or_else(|_| working_dir.clone());
     let mut app = App::new(
-        provider,
-        executor,
+        provider.clone(),
+        executor.clone(),
         model_name,
         plan_mode,
         config.general.context_window,
     );
-    app.system_prompt = Some(system_prompt);
+    // 引擎归一 B4：装配 router + hook_manager（build_engine 的构造不变量）。
+    app.router = router;
+    app.hook_manager = hook_manager;
+    app.skills_metadata = skills_metadata;
+    // 子代理管理器：run_subagents_parallel 由 core 派发（with_router 让子代理
+    // 与主会话走同一套 provider 解析链 / failover）。
+    app.subagent_manager = Some(Arc::new(
+        sinocode_core::subagent::SubagentManager::with_router(
+            provider.clone(),
+            executor.clone(),
+            sinocode_core::fork_router(&app.router, None),
+        ),
+    ));
     // 绑定提供商的注册名：发请求前用来剥掉模型限定名前缀（见 api_model_name）
     app.provider_name = provider_name;
     // 工作目录：标题栏显示其文件夹名，与系统提示/路径白名单同源
@@ -5319,7 +4607,7 @@ pub async fn run_tui(
 
     // 任务图消费端（规划 M5「对外暴露」→ TUI 接入）。
     // 与 CLI 侧对齐：SessionStore + TaskEventHost + 订阅推送。
-    // 事件生产侧同样接入 `run_agent_loop`（下方 spawn 前注入 sink），
+    // 事件生产侧由 core `run_turn` 经 `install_task_event_sink` 注入，
     // 使 TUI 面板实时反映任务状态，而非永远显示空图。
     //
     // `task_host` 必须存活整个事件循环（`TaskGraphWatch` 按引用计数挂图，
@@ -5369,29 +4657,12 @@ pub async fn run_tui(
     // 创建事件 channel
     let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
 
-    // 接上执行器的流式输出回调（核心 AgentLoop 同款，见 construct.rs）：命令类
-    // 工具（run_command/bash）逐行产出 stdout/stderr 时回调到 ToolOutputDelta，
-    // 让「进行中」卡片实时显示输出尾部（Pi tool-execution.ts 的 partial 结果）。
-    // 用 RwLock 内部可变性设置（Arc 引用计数 > 1 时也能设，见 construct.rs 注释）。
-    {
-        let event_tx = tx.clone();
-        #[allow(clippy::type_complexity)]
-        let output_callback: std::sync::Arc<dyn Fn(&str, &str) + Send + Sync> =
-            std::sync::Arc::new(move |stream_type: &str, line: &str| {
-                // 流式输出丢失单条不影响正确性（channel 关闭时丢弃即可）
-                let _ = event_tx.send(AppEvent::ToolOutputDelta {
-                    stream_type: stream_type.to_string(),
-                    line: line.to_string(),
-                });
-            });
-        let mut cb_guard = app
-            .executor
-            .context()
-            .output_callback
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        *cb_guard = Some(output_callback);
-    }
+    // 引擎归一 B4：输出回调不再由 TUI 自己装。core `build_engine` 在构造
+    // AgentLoop 时把 executor.context().output_callback 设为发
+    // `AgentStreamEvent::CommandOutput`，engine_adapter 把它翻译成
+    // `AppEvent::ToolOutputDelta`——仍是「进行中」卡片的实时输出尾部，但只有
+    // 一份回调实现（此前 TUI 与 core 各装一次，后者会静默覆盖前者）。
+    // 注意：build_engine 每轮都重设回调，故这里不能也不必再抢先设置。
 
     // 事件循环
     //
