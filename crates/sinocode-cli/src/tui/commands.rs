@@ -129,7 +129,7 @@ impl App {
             "session" => self.push_notice(&self.session_text()),
             "name" => self.cmd_name(args),
             "fork" => self.cmd_fork(args, tx),
-            "tree" => self.cmd_tree(tx),
+            "tree" => self.cmd_tree(args, tx),
             "undo" => self.cmd_undo(tx, false),
             "redo" => self.cmd_undo(tx, true),
             "checkpoints" => self.cmd_checkpoints(tx),
@@ -149,7 +149,15 @@ impl App {
             "context" => self.push_notice(&self.context_text()),
             "cost" => self.cmd_cost(args, tx),
             "status" => self.push_notice(&self.status_text()),
-            "find" => self.run_search(args),
+            // 无参：打开交互式搜索 overlay（逐字实时重算 + 常驻 i/N）；
+            // 有参：保留旧的即时搜索行为（脚本/习惯兼容）
+            "find" => {
+                if args.trim().is_empty() {
+                    self.open_search_overlay();
+                } else {
+                    self.run_search(args);
+                }
+            }
             "diff" => self.push_notice(&self.git_diff_text()),
             "plan" => self.cmd_plan(),
             "tools-audit" => self.push_notice(&self.tools_audit_text()),
@@ -527,7 +535,36 @@ impl App {
         self.push_notice(&format!("正在派生会话 {new_id} …"));
     }
 
-    fn cmd_tree(&mut self, tx: &mpsc::UnboundedSender<AppEvent>) {
+    fn cmd_tree(&mut self, args: &str, tx: &mpsc::UnboundedSender<AppEvent>) {
+        // 无参：全屏会话树浏览器（对标 Pi tree-selector.ts，type-to-search +
+        // 树形展开 + 光标保持）。异步读列表，不阻塞渲染；事件回送由 UI 接管。
+        // `--text` 保留旧的大段文本树（脚本/习惯兼容，也留一条旁路验证数据）。
+        if args.trim() == "--text" {
+            self.cmd_tree_text(tx);
+            return;
+        }
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let sessions = match SessionStore::default_path() {
+                Ok(store) => match store.list().await {
+                    Ok(list) => list,
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::CommandNotice(format!("读取会话列表失败：{e}")));
+                        return;
+                    }
+                },
+                Err(e) => {
+                    let _ = tx.send(AppEvent::CommandNotice(format!("无法初始化会话存储：{e}")));
+                    return;
+                }
+            };
+            let _ = tx.send(AppEvent::SessionTreeReady { sessions });
+        });
+        self.push_notice("正在打开会话树浏览器 …（输入即搜索，↑↓ 导航，Enter 载入，Esc 退出）");
+    }
+
+    /// `/tree --text`：旧的大段文本树（保留给脚本/习惯，数据路径与浏览器一致）
+    fn cmd_tree_text(&mut self, tx: &mpsc::UnboundedSender<AppEvent>) {
         spawn_notice(tx, async move {
             let store = match SessionStore::default_path() {
                 Ok(store) => store,

@@ -1869,3 +1869,60 @@ fn model_picker_renders_numbered_list_with_current_marker() {
     let all = squeezed(&lines.join(""));
     assert!(all.contains("Enter切换"), "底部应提示操作方式: {all}");
 }
+
+/// 搜索 overlay 浮动条：常驻 i/N 计数 + 查询词，不挡住背景高亮行
+#[test]
+fn search_overlay_renders_counter_and_query() {
+    let mut app = app();
+    app.messages = vec![sinocode_models::types::ChatMessage::assistant(
+        "alpha beta\nalpha gamma",
+    )];
+    app.open_search_overlay();
+    // 先让 chat_cache 建成（与真实主循环同序），再灌查询词并实时重算
+    app.sync_chat_cache(render::chat_area_width(80, app.side_panel));
+    if let Some(o) = &mut app.search_overlay {
+        o.query = "alpha".to_string();
+        o.cursor = 5;
+    }
+    app.recompute_search_overlay();
+    assert_eq!(app.search_matches.len(), 2);
+    let (lines, _) = render(&mut app, 80, 24);
+    let joined = squeezed(&lines.join("\n"));
+    assert!(joined.contains("搜索"), "浮动条标题: {joined}");
+    assert!(joined.contains("alpha"), "查询词可见: {joined}");
+    assert!(joined.contains("1/2"), "i/N 计数: {joined}");
+}
+
+/// 全屏会话树：标题、搜索行、树形行、键位提示都画出来
+#[test]
+fn session_tree_renders_fullscreen_with_search_line() {
+    use chrono::TimeZone;
+    use sinocode_core::session::SessionStatus;
+    use sinocode_core::session_store::SessionMetadata;
+    let dt = chrono::Utc.timestamp_opt(1, 0).unwrap();
+    let sessions = vec![SessionMetadata {
+        id: "sess-001".into(),
+        title: Some("聊聊 TUI".into()),
+        created_at: dt,
+        updated_at: dt,
+        status: SessionStatus::Completed,
+        message_count: 5,
+        model: "m".into(),
+        parent_session_id: None,
+        project_root: None,
+    }];
+    let mut app = app();
+    app.handle_app_event(AppEvent::SessionTreeReady { sessions });
+    let (lines, _) = render(&mut app, 80, 24);
+    let joined = squeezed(&lines.join("\n"));
+    assert!(joined.contains("会话树"), "标题: {joined}");
+    assert!(joined.contains("搜索"), "搜索行: {joined}");
+    assert!(
+        joined.contains("sess-001") || joined.contains("聊聊TUI"),
+        "会话行: {joined}"
+    );
+    assert!(
+        joined.contains("Enter载入") || joined.contains("Esc退出"),
+        "键位提示: {joined}"
+    );
+}

@@ -17,6 +17,9 @@
 // 导入是显式的（§9.9 边界 3 的债）：这个模块到底依赖什么，读 use 段就知道，
 // 不再借 `use super::*;` 搭父模块的便车。
 
+use crate::syntax_highlight::{
+    highlight_line, lang_from_fence, strip_html_comments_in_line, HlState, Lang, Tok,
+};
 use crate::tui::{App, AppStatus, TurnSummary};
 use ratatui::style::{Color, Modifier, Style};
 use sinocode_models::types::ChatMessage;
@@ -500,91 +503,137 @@ fn user_body_rows(text: &str, width: usize, user: Style) -> Vec<CachedRow> {
         .collect()
 }
 
-/// 逐行渲染一段 Markdown：围栏代码块高亮 + 管道表格 + 标题/引用/分隔线/列表
-/// + 行内样式；`<summary-start>` 结论块用「空行 + 绿色双线」与任务过程分隔。
+/// 逐行渲染一段 Markdown：围栏代码块语法高亮、HTML 注释隐藏、管道表格、
+/// 标题/引用/分隔线/列表与行内样式；`<summary-start>` 结论块用空行加
+/// 绿色双线与任务过程分隔。
 ///
 /// 表格只在代码块外识别（代码块里的竖线是原文）；表格行已按 `width`
 /// 排好列并折好行，不会再进后续自管折行。
+///
+/// 代码块整块缓冲到围栏闭合后一次性按语言高亮（`syntax_highlight`，对标
+/// Pi 的 highlight.js 代码着色）；HTML 注释（`<!-- -->`，可跨行）按 Pi
+/// 2026-11-04 同款处理——渲染层隐藏，代码块内的注释是字面内容不剥离。
 fn push_markdown_lines(lines: &mut Vec<CachedRow>, text: &str, t: &Theme, width: usize) {
     let text = textutil::strip_ansi(text);
     let raw: Vec<&str> = text.lines().collect();
     let mut in_code_block = false;
+    let mut code_lang = Lang::Generic;
+    let mut code_buf: Vec<&str> = Vec::new();
+    let mut in_html_comment = false;
     let mut i = 0;
     while i < raw.len() {
         let line = raw[i];
         if line.starts_with("```") {
-            in_code_block = !in_code_block;
             if in_code_block {
-                let lang = line.trim_start_matches('`').trim();
+                emit_code_block(lines, &code_buf, code_lang, t);
+                code_buf.clear();
+                in_code_block = false;
+                lines.push(CachedRow::styled(Style::default().fg(t.muted), "└──"));
+            } else {
+                in_code_block = true;
+                let info = line.trim_start_matches('`').trim();
+                code_lang = lang_from_fence(info);
                 lines.push(CachedRow::styled(
                     Style::default().fg(t.muted),
-                    format!("┌ {} ", lang),
+                    format!("┌ {info} "),
                 ));
-            } else {
-                lines.push(CachedRow::styled(Style::default().fg(t.muted), "└──"));
             }
             i += 1;
             continue;
         }
-        if !in_code_block {
-            // 结论块边界：`<summary-start>` / `</summary-end>` 是模型给最终
-            // 结论打的标记，标记本身不渲染——开头处画「空行 + 绿色双线」，
-            // 把结论和上面的任务过程隔开。
-            // 隐藏集覆盖方言与缺 `/` 的残缺形态（实证 2026-11-07：模型输出
-            // `<summary-end>` 裸显——归一化折成规范闭标签只救新会话，旧历史
-            // 回放与流式半程仍会看到，渲染层必须自兜底）。
-            let tline = line.trim();
-            if tline == "<summary-start>" || tline == "<summary_start>" {
-                lines.push(CachedRow::empty());
-                lines.push(CachedRow::styled(
-                    Style::default().fg(t.ok),
-                    "═".repeat(width),
-                ));
-                lines.push(CachedRow::empty());
-                i += 1;
-                continue;
-            }
-            if matches!(
-                tline,
-                "</summary-end>"
-                    | "</summary_end>"
-                    | "<summary-end>"
-                    | "<summary_end>"
-                    | "</summary-start>"
-                    | "</summary_start>"
-            ) {
-                i += 1;
-                continue;
-            }
-            if let Some((table_rows, next)) = table::render_markdown_table(
-                &raw,
-                i,
-                width,
-                Style::default().fg(t.border),
-                Style::default()
-                    .fg(t.assistant)
-                    .add_modifier(Modifier::BOLD),
-                Style::default().fg(t.assistant),
-            ) {
-                lines.extend(table_rows);
-                i = next;
-                continue;
-            }
-            if render_block_line(lines, line, t, width) {
-                i += 1;
-                continue;
-            }
-        }
         if in_code_block {
-            lines.push(CachedRow::styled(
-                Style::default().fg(t.code),
-                format!("│ {}", line),
-            ));
-        } else {
-            let spans = inline_spans(line, Style::default().fg(t.assistant), t);
-            lines.push(CachedRow::of(spans));
+            code_buf.push(line);
+            i += 1;
+            continue;
         }
+        // HTML 注释剥离：整行注释（或注释后只剩空白）不渲染；行内注释删除
+        // 后按剩余内容走常规路径
+        let stripped = strip_html_comments_in_line(line, &mut in_html_comment);
+        let stripped = if stripped == line {
+            None
+        } else {
+            Some(stripped)
+        };
+        if stripped.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            i += 1;
+            continue;
+        }
+        let line: &str = stripped.as_deref().unwrap_or(line);
+
+        // 结论块边界：`<summary-start>` / `</summary-end>` 是模型给最终
+        // 结论打的标记，标记本身不渲染——开头处画「空行 + 绿色双线」，
+        // 把结论和上面的任务过程隔开。
+        // 隐藏集覆盖方言与缺 `/` 的残缺形态（实证 2026-11-07：模型输出
+        // `<summary-end>` 裸显——归一化折成规范闭标签只救新会话，旧历史
+        // 回放与流式半程仍会看到，渲染层必须自兜底）。
+        let tline = line.trim();
+        if tline == "<summary-start>" || tline == "<summary_start>" {
+            lines.push(CachedRow::empty());
+            lines.push(CachedRow::styled(
+                Style::default().fg(t.ok),
+                "═".repeat(width),
+            ));
+            lines.push(CachedRow::empty());
+            i += 1;
+            continue;
+        }
+        if matches!(
+            tline,
+            "</summary-end>"
+                | "</summary_end>"
+                | "<summary-end>"
+                | "<summary_end>"
+                | "</summary-start>"
+                | "</summary_start>"
+        ) {
+            i += 1;
+            continue;
+        }
+        if let Some((table_rows, next)) = table::render_markdown_table(
+            &raw,
+            i,
+            width,
+            Style::default().fg(t.border),
+            Style::default()
+                .fg(t.assistant)
+                .add_modifier(Modifier::BOLD),
+            Style::default().fg(t.assistant),
+        ) {
+            lines.extend(table_rows);
+            i = next;
+            continue;
+        }
+        if render_block_line(lines, line, t, width) {
+            i += 1;
+            continue;
+        }
+        let spans = inline_spans(line, Style::default().fg(t.assistant), t);
+        lines.push(CachedRow::of(spans));
         i += 1;
+    }
+    // 流式半程：围栏未闭合，剩余代码照样高亮
+    if in_code_block {
+        emit_code_block(lines, &code_buf, code_lang, t);
+    }
+}
+
+/// 代码块按语言高亮输出（`│ ` 前缀 + token 着色；跨行状态仅在块内）
+fn emit_code_block(lines: &mut Vec<CachedRow>, body: &[&str], lang: Lang, t: &Theme) {
+    let prefix = Style::default().fg(t.code_border);
+    let mut state = HlState::default();
+    for line in body {
+        let mut toks: Vec<(Tok, String)> = Vec::new();
+        highlight_line(lang, line, &mut state, &mut toks);
+        if toks.is_empty() {
+            lines.push(CachedRow::styled(prefix, "│ "));
+            continue;
+        }
+        let mut spans: Vec<(Style, String)> = Vec::with_capacity(toks.len() + 1);
+        spans.push((prefix, "│ ".to_string()));
+        for (tok, text) in toks {
+            spans.push((t.code_token_style(tok), text));
+        }
+        lines.push(CachedRow::of(spans));
     }
 }
 

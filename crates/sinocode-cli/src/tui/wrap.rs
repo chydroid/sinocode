@@ -9,6 +9,9 @@
 // 折行语义（自管后的定义，与 ratatui `Wrap { trim: false }` 行为接近）：
 // - **word wrap**：优先在空白处断行，断点的那个空白被吃掉（不进任何行），
 //   连续空白的其余部分留在行尾；行首因此不会以断点空白开头；
+// - **CJK 标点断点**（对标 Pi `fa1685152`：bare URL 在 CJK 标点处停）：全角
+//   闭合标点（。，、；：！？等）之后是一个可断点——标点留在行尾（行首禁则），
+//   URL/长 token 后接中文标点时不再把标点并进长词硬折；
 // - **CJK 硬折**：无断点机会（连续中文/长 token）时按显示宽度硬折，
 //   宽字符（2 列）不跨断点；
 // - **样式保持**：Span 切片跨断点时两侧各带原样式（折行不改任何着色）；
@@ -79,26 +82,28 @@ pub(super) fn wrap_row_indexed(row: &CachedRow, width: usize) -> Vec<(CachedRow,
     let mut cur_w = 0usize;
     // cur[0] 在 flat 里的下标（每行一个，凹口处跳过被吃掉的空白）
     let mut row_start = 0usize;
-    // 最近一次可断点：cur 里的扁平下标，指向**空白字符本身**
-    //（断在此处：前段不含它，后段从它之后开始——空白被吃掉）
-    let mut break_at: Option<usize> = None;
+    // 最近一次可断点：(cur 里的扁平下标, 断点字符是否吃掉)。空白断点指向
+    // **空白字符本身**（前段不含它，后段从它之后开始——空白被吃掉）；CJK
+    // 标点断点指向**标点本身**，断在标点之后（标点留行尾，符合行首禁则）
+    let mut break_at: Option<(usize, bool)> = None;
 
     for (flat_idx, &(style, c)) in flat.iter().enumerate() {
         let cw = c.width().unwrap_or(0);
         if cur_w + cw > width && !cur.is_empty() {
-            // 必须断行：优先断在最后一个空白，没有就硬折在当前位置
+            // 必须断行：优先断在最后一个机会（空白/CJK 标点），没有就硬折
             match break_at {
-                Some(at) => {
-                    let tail = cur.split_off(at);
+                Some((at, eat)) => {
+                    let split = if eat { at } else { at + 1 };
+                    let tail = cur.split_off(split);
                     let mut rest = tail;
                     let mut dropped = 0usize;
-                    // split_off(at) 留下 [0..at)（不含空白），tail 以空白开头——
-                    // 丢掉开头的空白（断点空白不进任何行）
+                    // 丢掉后段开头的空白（断点空白不进任何行；标点断点后
+                    // 恰好跟空白时同样不吃进行首）
                     while rest.first().is_some_and(|(_, ch)| ch.is_whitespace()) {
                         rest.remove(0);
                         dropped += 1;
                     }
-                    let end = row_start + at;
+                    let end = row_start + split;
                     out.push((std::mem::take(&mut cur), row_start, end));
                     cur = rest;
                     row_start = end + dropped;
@@ -117,7 +122,9 @@ pub(super) fn wrap_row_indexed(row: &CachedRow, width: usize) -> Vec<(CachedRow,
         cur.push((style, c));
         cur_w += cw;
         if c.is_whitespace() {
-            break_at = Some(cur.len() - 1);
+            break_at = Some((cur.len() - 1, true));
+        } else if is_cjk_break_punct(c) {
+            break_at = Some((cur.len() - 1, false));
         }
     }
     if !cur.is_empty() || out.is_empty() {
@@ -158,6 +165,34 @@ fn row_width(row: &CachedRow) -> usize {
         .flat_map(|s| s.text.chars())
         .map(|c| c.width().unwrap_or(0))
         .sum()
+}
+
+/// CJK 闭合标点（全角）：其之后是可断点（标点留行尾——行首禁则）
+///
+/// 只收全角闭合类；ASCII 标点不在此列（否则 URL/路径会被从中间断开）。
+/// 开括号/开引号不断（行尾禁则的另一半，Pi 也未做，登记不做的理由：
+/// 收益集中在「URL 后接中文标点」这一实证场景）。
+fn is_cjk_break_punct(c: char) -> bool {
+    matches!(
+        c,
+        '，' | '。'
+            | '、'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '…'
+            | '—'
+            | '～'
+            | '·'
+            | '）'
+            | '】'
+            | '》'
+            | '」'
+            | '』'
+            | '〉'
+            | '»'
+    )
 }
 
 #[cfg(test)]
@@ -268,6 +303,44 @@ mod tests {
             joined(&out),
             format!("{}{}", "红".repeat(10), "蓝".repeat(10))
         );
+    }
+
+    #[test]
+    fn bare_url_breaks_after_cjk_punct_not_mid_token() {
+        // URL 本体放得下、后接中文标点：断点在标点之后（标点留行尾），
+        // 而不是把 「URL。谢」 当一个长词硬折
+        let row = text_row("abc https://x.io/p。谢谢");
+        let out = wrap_row(&row, 22);
+        assert_eq!(joined(&out[0..1]), "abc https://x.io/p。");
+        assert_eq!(joined(&out[1..2]), "谢谢");
+        assert!(width_of(&out).iter().all(|w| *w <= 22));
+    }
+
+    #[test]
+    fn cjk_sentence_breaks_after_punct_kinsoku() {
+        // 无空白中文句：断点在句号之后（行首禁则——句号不落行首）
+        let row = text_row("短句。继续");
+        let out = wrap_row(&row, 6);
+        assert_eq!(joined(&out[0..1]), "短句。");
+        assert_eq!(joined(&out[1..2]), "继续");
+    }
+
+    #[test]
+    fn later_punct_opportunity_wins_over_earlier_space() {
+        // 空白与标点都存在时取最后一个机会
+        let row = text_row("a b。ccc");
+        let out = wrap_row(&row, 3);
+        assert_eq!(
+            joined(&out),
+            "ab。ccc",
+            "三行 a / b。 / ccc，断点空白被吃、标点留行尾: {:?}",
+            out.iter()
+                .map(|r| joined(std::slice::from_ref(r)))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(joined(&out[0..1]), "a");
+        assert_eq!(joined(&out[1..2]), "b。");
+        assert_eq!(joined(&out[2..3]), "ccc");
     }
 
     #[test]

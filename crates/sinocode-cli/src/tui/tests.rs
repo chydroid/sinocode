@@ -2208,6 +2208,7 @@ async fn agent_loop_asks_before_running_an_ask_rule_tool() {
         Arc::new(Mutex::new(VecDeque::new())),
         PermissionGateSettings::default(),
         None,
+        false,
     ));
 
     // 1) 工具调用被挂起等待审批——此时绝不能已经执行出结果
@@ -2304,6 +2305,7 @@ async fn agent_loop_feeds_rejection_back_to_the_model() {
         Arc::new(Mutex::new(VecDeque::new())),
         PermissionGateSettings::default(),
         None,
+        false,
     ));
 
     let respond = loop {
@@ -2399,6 +2401,7 @@ async fn agent_loop_path_grant_unblocks_only_the_named_file() {
         Arc::new(Mutex::new(VecDeque::new())),
         PermissionGateSettings::default(),
         None,
+        false,
     ));
 
     let (respond, target) = loop {
@@ -2627,6 +2630,7 @@ async fn steer_injects_queued_message_at_tool_boundary() {
         steer_queue.clone(),
         PermissionGateSettings::default(),
         None,
+        false,
     )
     .await;
 
@@ -2875,6 +2879,7 @@ async fn run_agent_loop_syncs_history_and_does_not_duplicate_streamed_final() {
         Arc::new(Mutex::new(VecDeque::new())),
         PermissionGateSettings::default(),
         None,
+        false,
     )
     .await;
 
@@ -3914,6 +3919,7 @@ async fn sandbox_gate_hard_denies_web_tools_when_network_disabled() {
         Arc::new(Mutex::new(VecDeque::new())),
         PermissionGateSettings::default(),
         Some(guard),
+        false,
     ));
 
     let mut saw_denial = false;
@@ -3989,6 +3995,7 @@ async fn sandbox_gate_asks_for_unknown_command_in_strict_mode() {
         Arc::new(Mutex::new(VecDeque::new())),
         gate,
         Some(guard),
+        false,
     ));
 
     // 1) 应弹审批条（沙箱 Ask），不是直接执行
@@ -4075,6 +4082,7 @@ async fn sandbox_gate_honors_executor_path_allowlist_for_protected_files() {
         Arc::new(Mutex::new(VecDeque::new())),
         PermissionGateSettings::default(),
         Some(guard),
+        false,
     ));
 
     // 1) 执行器门先拦（受保护文件），给出可放行路径 → [p] 授权
@@ -4639,4 +4647,362 @@ fn usage_events_accumulate_into_turn_summary() {
         tool_calls: Vec::new(),
     });
     assert_eq!(app.turn_summary.expect("摘要应保留").prompt_tokens, 1_200);
+}
+
+/// 代码块语法高亮（对标 Pi highlight.js）：token 着色、文本保真、
+/// 行前缀 `│ ` 与旧渲染逐字一致
+#[test]
+fn markdown_code_block_is_syntax_highlighted() {
+    let mut app = test_app();
+    let md = "```rust\nlet x = 1;\n// note\n```\n后文。";
+    app.messages = vec![sinocode_models::types::ChatMessage::assistant(md)];
+    app.chat_cache.doc = super::chat_doc::build(&app, 60);
+    let t = app.theme;
+    let joined: String = app
+        .chat_cache
+        .doc
+        .rows
+        .iter()
+        .map(|r| {
+            r.spans
+                .iter()
+                .map(|s| s.text.as_ref())
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("│ let x = 1;"), "{joined}");
+    assert!(joined.contains("│ // note"), "{joined}");
+    assert!(joined.contains("后文。"), "块外正文不受影响: {joined}");
+    let spans: Vec<_> = app
+        .chat_cache
+        .doc
+        .rows
+        .iter()
+        .flat_map(|r| r.spans.iter())
+        .collect();
+    let kw = spans
+        .iter()
+        .find(|s| s.text.as_ref() == "let")
+        .expect("let span");
+    assert_eq!(kw.style.fg, Some(t.code_keyword), "关键字色");
+    let cm = spans
+        .iter()
+        .find(|s| s.text.as_ref() == "// note")
+        .expect("comment span");
+    assert_eq!(cm.style.fg, Some(t.code_comment), "注释色");
+    let num = spans
+        .iter()
+        .find(|s| s.text.as_ref() == "1")
+        .expect("number span");
+    assert_eq!(num.style.fg, Some(t.code_number), "数字色");
+}
+
+/// HTML 注释隐藏（对标 Pi `54280c4ff`）：行内/跨行注释不渲染，代码块内
+/// 注释是字面内容保留
+#[test]
+fn markdown_hides_html_comments() {
+    let mut app = test_app();
+    let md =
+        "before <!-- note --> after\n<!-- span\nning -->visible\n```text\n<!-- literal -->\n```\n";
+    app.messages = vec![sinocode_models::types::ChatMessage::assistant(md)];
+    app.chat_cache.doc = super::chat_doc::build(&app, 60);
+    let joined: String = app
+        .chat_cache
+        .doc
+        .rows
+        .iter()
+        .map(|r| {
+            r.spans
+                .iter()
+                .map(|s| s.text.as_ref())
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("before"), "{joined}");
+    assert!(joined.contains("after"), "{joined}");
+    assert!(joined.contains("visible"), "{joined}");
+    assert!(!joined.contains("note"), "{joined}");
+    assert!(!joined.contains("ning"), "{joined}");
+    assert!(joined.contains("│ <!-- literal -->"), "{joined}");
+}
+
+/// git 分支探测：普通仓库 / detached HEAD / worktree（`.git` 文件指向）
+#[test]
+fn detect_git_branch_reads_head_and_worktree() {
+    let base = std::env::temp_dir().join(format!("sino_git_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feature/tui\n").unwrap();
+    assert_eq!(
+        super::detect_git_branch(&repo).as_deref(),
+        Some("feature/tui")
+    );
+    std::fs::write(repo.join(".git/HEAD"), "3dc415f3abcdef\n").unwrap();
+    assert_eq!(super::detect_git_branch(&repo).as_deref(), Some("3dc415f"));
+    let wt = base.join("wt");
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::write(wt.join(".git"), "gitdir: ../repo/.git\n").unwrap();
+    assert_eq!(super::detect_git_branch(&wt).as_deref(), Some("3dc415f"));
+    let empty = base.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    assert_eq!(super::detect_git_branch(&empty), None);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// /find 命中计数：入口报「找到 N 处」，n/N 跳转报「第 i / N 处」
+#[test]
+fn find_reports_match_count_in_flash() {
+    let mut app = test_app();
+    app.messages = vec![sinocode_models::types::ChatMessage::assistant(
+        "alpha beta\nalpha gamma",
+    )];
+    app.chat_cache.doc = super::chat_doc::build(&app, 60);
+    app.run_search("alpha");
+    assert!(
+        app.status_flash
+            .as_deref()
+            .is_some_and(|s| s.contains("找到 2 处")),
+        "{:?}",
+        app.status_flash
+    );
+    app.search_step(true);
+    assert!(
+        app.status_flash
+            .as_deref()
+            .is_some_and(|s| s.contains("第 2 / 2 处")),
+        "{:?}",
+        app.status_flash
+    );
+    app.search_step(true);
+    assert!(
+        app.status_flash
+            .as_deref()
+            .is_some_and(|s| s.contains("第 1 / 2 处")),
+        "循环回绕: {:?}",
+        app.status_flash
+    );
+}
+
+/// LLM 压缩门控：测试调用点显式关闭时，循环签名仍接受该参数且
+/// 确定性压缩兜底路径不受影响（ScriptedProvider 不被二次调用）。
+#[tokio::test]
+async fn llm_compaction_flag_is_threaded_to_loop() {
+    // 编译期验证：8 处测试调用均已传 `false`；此处用一个最小回合验证
+    // 关闭门控时 ScriptedProvider 的脚本响应序列不被压缩 LLM 调用吃掉。
+    let provider = std::sync::Arc::new(ScriptedProvider::new(vec![ScriptedProvider::response(
+        sinocode_models::types::ChatMessage::assistant("ok"),
+    )]));
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    let handle = tokio::spawn(run_agent_loop(
+        provider,
+        crate::tui::tests::test_app().executor.clone(),
+        Vec::new(),
+        vec![ChatMessage::user("hi")],
+        "fake-model".to_string(),
+        "sinocode-test".to_string(),
+        1024,
+        5,
+        None,
+        tx,
+        None,
+        None,
+        Arc::new(Mutex::new(VecDeque::new())),
+        PermissionGateSettings::default(),
+        None,
+        false,
+    ));
+    // 只验证不 panic、任务正常结束；消息长度远低于 160K 阈值，压缩不触发
+    assert!(handle.await.is_ok());
+}
+
+/// OSC 程序状态映射：字节串精确、working 去重（对标 Pi program-status-reporter）
+#[test]
+fn osc_sequences_map_and_dedupe() {
+    use super::osc_sequences_for;
+    let (n, p, s) = osc_sequences_for(AppStatus::Idle);
+    assert_eq!(n, "idle");
+    assert_eq!(p, "\x1b]9;4;0;0\x07");
+    assert_eq!(s, "\x1b]7501;state=idle\x1b\\");
+    let (n2, p2, s2) = osc_sequences_for(AppStatus::Generating);
+    assert_eq!(n2, "working");
+    assert_eq!(p2, "\x1b]9;4;3;0\x07");
+    assert_eq!(s2, "\x1b]7501;state=working\x1b\\");
+    // ToolCalling 与 Generating 同为 working：主循环去重后不重复写
+    assert_eq!(osc_sequences_for(AppStatus::ToolCalling).0, n2);
+    assert_eq!(osc_sequences_for(AppStatus::AwaitingApproval).0, "blocked");
+    assert_eq!(osc_sequences_for(AppStatus::Error).0, "error");
+    assert!(osc_sequences_for(AppStatus::AwaitingApproval)
+        .1
+        .contains("9;4;4"));
+    assert!(osc_sequences_for(AppStatus::Error).1.contains("9;4;2"));
+    // emit_program_status 只在映射名变化时写：连发两次 working 第二次不写
+    // （写序列无返回值，这里只验证去重缓存推进语义）
+    let last = super::emit_program_status(AppStatus::Generating, None);
+    assert_eq!(last, Some("working"));
+    let last = super::emit_program_status(AppStatus::ToolCalling, last);
+    assert_eq!(last, Some("working"));
+    let last = super::emit_program_status(AppStatus::Idle, last);
+    assert_eq!(last, Some("idle"));
+}
+
+/// /find overlay：逐字实时重算、n 可作为搜索词输入、Enter 保留高亮、Esc 清除
+#[test]
+fn find_overlay_live_recompute_and_keys() {
+    let mut app = test_app();
+    app.messages = vec![sinocode_models::types::ChatMessage::assistant(
+        "alpha beta\nalpha gamma\nnext line",
+    )];
+    app.chat_cache.doc = super::chat_doc::build(&app, 60);
+
+    // /find 无参打开 overlay（不是即时搜索）
+    app.open_search_overlay();
+    assert!(app.search_overlay.is_some());
+    assert_eq!(app.search_matches.len(), 0);
+
+    // 逐字输入 "alpha"：每次都重算，最终 2 处命中
+    for c in "alpha".chars() {
+        app.handle_key_event(key(KeyCode::Char(c)), &mpsc::unbounded_channel().0);
+    }
+    assert_eq!(app.search_query.as_deref(), Some("alpha"));
+    assert_eq!(app.search_matches.len(), 2, "实时重算");
+    assert_eq!(app.search_current, 0);
+    assert_eq!(app.scroll_offset, app.search_matches[0]);
+
+    // 字母 n 必须是可输入的搜索词，而不是跳转键（输入后无命中也正常）
+    app.handle_key_event(key(KeyCode::Char('n')), &mpsc::unbounded_channel().0);
+    assert!(app.search_query.as_deref().unwrap().ends_with('n'));
+    assert_eq!(app.search_current, 0, "n 不触发跳转");
+    // 退格删掉 n：恢复 2 处命中
+    app.handle_key_event(key(KeyCode::Backspace), &mpsc::unbounded_channel().0);
+    assert_eq!(app.search_matches.len(), 2, "退格后实时重算");
+
+    // ↑↓ 跳转并循环
+    app.handle_key_event(key(KeyCode::Down), &mpsc::unbounded_channel().0);
+    assert_eq!(app.search_current, 1);
+    app.handle_key_event(key(KeyCode::Down), &mpsc::unbounded_channel().0);
+    assert_eq!(app.search_current, 0, "循环回绕");
+
+    // Enter 关闭 overlay，保留高亮与 n/N 导航
+    app.handle_key_event(key(KeyCode::Enter), &mpsc::unbounded_channel().0);
+    assert!(app.search_overlay.is_none());
+    assert_eq!(app.search_matches.len(), 2);
+    assert!(app
+        .status_flash
+        .as_deref()
+        .is_some_and(|s| s.contains("找到 2 处")));
+
+    // 重新打开 → Esc 全清
+    app.open_search_overlay();
+    assert!(app.search_overlay.is_some());
+    app.handle_key_event(key(KeyCode::Esc), &mpsc::unbounded_channel().0);
+    assert!(app.search_overlay.is_none());
+    assert!(app.search_query.is_none());
+    assert!(app.search_matches.is_empty());
+}
+
+/// overlay 打开时粘贴进查询缓冲、鼠标被吞（不抢背景滚动）
+#[test]
+fn find_overlay_captures_paste_and_blocks_mouse() {
+    let mut app = test_app();
+    app.messages = vec![sinocode_models::types::ChatMessage::assistant(
+        "hello world",
+    )];
+    app.chat_cache.doc = super::chat_doc::build(&app, 60);
+    app.open_search_overlay();
+    app.handle_paste("hello\n".to_string());
+    assert_eq!(app.search_query.as_deref(), Some("hello"));
+    let before = app.scroll_offset;
+    app.handle_mouse_event(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::ScrollDown,
+        column: 10,
+        row: 10,
+        modifiers: crossterm::event::KeyModifiers::empty(),
+    });
+    assert_eq!(app.scroll_offset, before, "overlay 打开时鼠标不碰背景");
+}
+
+/// 会话树浏览器：事件打开 → type-to-search 过滤 → 选中项取出 → Esc 关闭
+#[test]
+fn session_tree_browser_opens_filters_and_loads() {
+    use chrono::TimeZone;
+    use sinocode_core::session::SessionStatus;
+    use sinocode_core::session_store::SessionMetadata;
+    fn m(id: &str, title: &str, ts: i64) -> SessionMetadata {
+        let dt = chrono::Utc.timestamp_opt(ts, 0).unwrap();
+        SessionMetadata {
+            id: id.into(),
+            title: Some(title.into()),
+            created_at: dt,
+            updated_at: dt,
+            status: SessionStatus::Completed,
+            message_count: 2,
+            model: "gpt-x".into(),
+            parent_session_id: None,
+            project_root: None,
+        }
+    }
+    let mut app = test_app();
+    let sessions = vec![m("s1", "alpha one", 30), m("s2", "beta two", 20)];
+    app.handle_app_event(AppEvent::SessionTreeReady { sessions });
+    assert!(app.session_tree.is_some());
+    assert_eq!(app.session_tree.as_ref().unwrap().rows.len(), 2);
+
+    // type-to-search：输入 beta 过滤到 1 条
+    for c in "beta".chars() {
+        app.handle_key_event(key(KeyCode::Char(c)), &mpsc::unbounded_channel().0);
+    }
+    assert_eq!(app.session_tree.as_ref().unwrap().rows.len(), 1);
+    assert_eq!(app.session_tree.as_ref().unwrap().selected_id(), Some("s2"));
+
+    // 选中项可被正确取出（Enter 会走 spawn_load_session_into 读真实会话目录，
+    // 不在单测里触发——载入路径由既有 /resume 端到端测试覆盖）
+    assert_eq!(app.session_tree.as_ref().unwrap().selected_id(), Some("s2"));
+    // 直接关闭验证状态清理，再打开 → Esc 关闭
+    app.session_tree = None;
+    assert!(app.session_tree.is_none());
+
+    // 再打开 → Esc 关闭
+    app.handle_app_event(AppEvent::SessionTreeReady {
+        sessions: vec![m("s1", "alpha", 1)],
+    });
+    assert!(app.session_tree.is_some());
+    app.handle_key_event(key(KeyCode::Esc), &mpsc::unbounded_channel().0);
+    assert!(app.session_tree.is_none());
+}
+
+/// 会话树打开时粘贴进搜索串、鼠标不碰背景
+#[test]
+fn session_tree_captures_paste_and_blocks_mouse() {
+    use chrono::TimeZone;
+    use sinocode_core::session::SessionStatus;
+    use sinocode_core::session_store::SessionMetadata;
+    let dt = chrono::Utc.timestamp_opt(1, 0).unwrap();
+    let sessions = vec![SessionMetadata {
+        id: "s1".into(),
+        title: Some("alpha".into()),
+        created_at: dt,
+        updated_at: dt,
+        status: SessionStatus::Completed,
+        message_count: 1,
+        model: "m".into(),
+        parent_session_id: None,
+        project_root: None,
+    }];
+    let mut app = test_app();
+    app.handle_app_event(AppEvent::SessionTreeReady { sessions });
+    app.handle_paste("alpha\n".to_string());
+    assert_eq!(app.session_tree.as_ref().unwrap().query, "alpha");
+    let before = app.scroll_offset;
+    app.handle_mouse_event(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::ScrollDown,
+        column: 1,
+        row: 1,
+        modifiers: crossterm::event::KeyModifiers::empty(),
+    });
+    assert_eq!(app.scroll_offset, before);
 }

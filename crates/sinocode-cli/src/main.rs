@@ -81,6 +81,7 @@ mod markdown_table;
 mod repl;
 mod runtime;
 mod slash;
+mod syntax_highlight;
 mod terminal;
 
 use cli_args::*;

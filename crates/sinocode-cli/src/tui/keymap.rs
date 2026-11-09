@@ -17,7 +17,14 @@
 // - 字符输入 / Backspace / 基础光标移动：编辑器的物理层，不是命令。
 //
 // 匹配语义：`Char` 大小写敏感（`o` 与 `O` 是不同绑定，与既有行为一致）；
-// `ctrl`/`alt` 修饰精确匹配（无 SHIFT 维度——字符大小写已承载）。
+// `ctrl`/`alt`/`shift` 修饰精确匹配。SHIFT 维度只对**非字符键**生效
+// （Enter/方向键等）——字符键的 SHIFT 是打字的物理副产品（`N` 就是
+// Shift+n 投出来的），若精确匹配会让全部大写别名失灵。开启 kitty
+// keyboard protocol（`TerminalGuard`，仅 DISAMBIGUATE 一个 flag）后，
+// 支持的终端（Windows Terminal ≥1.22 / WezTerm / Alacritty / kitty /
+// ghostty）能把 Shift+Enter 与 Enter 区分开，`InsertNewline` 的默认
+// `shift+enter` 绑定随之生效；不支持的终端仍投递裸 Enter → Send，
+// 行为不变（Alt+Enter / Ctrl+J 是全平台换行键）。
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -306,16 +313,18 @@ impl BindingCode {
     }
 }
 
-/// 一个键绑定（物理键 + ctrl/alt 修饰）
+/// 一个键绑定（物理键 + ctrl/alt/shift 修饰）
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct KeyBinding {
     pub code: BindingCode,
     pub ctrl: bool,
     pub alt: bool,
+    /// SHIFT 修饰（仅非字符键参与精确匹配，见模块头「匹配语义」）
+    pub shift: bool,
 }
 
 impl KeyBinding {
-    /// `ctrl+o` / `alt+left` / `O` 形式的展示名
+    /// `ctrl+o` / `alt+left` / `shift+enter` / `O` 形式的展示名
     pub fn label(&self) -> String {
         let mut s = String::new();
         if self.ctrl {
@@ -324,11 +333,15 @@ impl KeyBinding {
         if self.alt {
             s.push_str("alt+");
         }
+        if self.shift {
+            s.push_str("shift+");
+        }
         s.push_str(&self.code.label());
         s
     }
 
-    /// 事件是否命中本绑定（Char 大小写敏感；修饰精确匹配）
+    /// 事件是否命中本绑定（Char 大小写敏感；ctrl/alt 精确匹配；shift 对
+    /// 字符键不参与匹配——大写字母本身就是 Shift 打出来的）
     pub fn matches(&self, key: &crossterm::event::KeyEvent) -> bool {
         let code_ok = match (&self.code, key.code) {
             (BindingCode::Char(c), KeyCode::Char(k)) => *c == k,
@@ -346,15 +359,22 @@ impl KeyBinding {
             (BindingCode::Backspace, KeyCode::Backspace) => true,
             _ => false,
         };
+        // 字符键：SHIFT 是大小写的物理副产品，不参与匹配；非字符键：精确匹配
+        let shift_ok = match (&self.code, key.code) {
+            (BindingCode::Char(_), KeyCode::Char(_)) => true,
+            _ => self.shift == key.modifiers.contains(KeyModifiers::SHIFT),
+        };
         code_ok
             && self.ctrl == key.modifiers.contains(KeyModifiers::CONTROL)
             && self.alt == key.modifiers.contains(KeyModifiers::ALT)
+            && shift_ok
     }
 
-    /// 解析 `"[ctrl+][alt+]name"` 形式的绑定名
+    /// 解析 `"[ctrl+][alt+][shift+]name"` 形式的绑定名
     pub fn parse(spec: &str) -> Option<Self> {
         let mut ctrl = false;
         let mut alt = false;
+        let mut shift = false;
         let mut rest = spec.trim();
         loop {
             if let Some(r) = rest.strip_prefix("ctrl+") {
@@ -362,6 +382,9 @@ impl KeyBinding {
                 rest = r;
             } else if let Some(r) = rest.strip_prefix("alt+") {
                 alt = true;
+                rest = r;
+            } else if let Some(r) = rest.strip_prefix("shift+") {
+                shift = true;
                 rest = r;
             } else {
                 break;
@@ -383,7 +406,12 @@ impl KeyBinding {
             single if single.chars().count() == 1 => BindingCode::Char(single.chars().next()?),
             _ => return None,
         };
-        Some(Self { code, ctrl, alt })
+        Some(Self {
+            code,
+            ctrl,
+            alt,
+            shift,
+        })
     }
 }
 
@@ -410,21 +438,31 @@ impl Keymap {
             code: C(c),
             ctrl: false,
             alt: false,
+            shift: false,
         };
         let ctrl = |c: char| KeyBinding {
             code: C(c),
             ctrl: true,
             alt: false,
+            shift: false,
         };
         let solo = |code: BindingCode| KeyBinding {
             code,
             ctrl: false,
             alt: false,
+            shift: false,
         };
         let ctrl_code = |code: BindingCode| KeyBinding {
             code,
             ctrl: true,
             alt: false,
+            shift: false,
+        };
+        let shift_code = |code: BindingCode| KeyBinding {
+            code,
+            ctrl: false,
+            alt: false,
+            shift: true,
         };
 
         let mut set = |action: TuiAction, keys: Vec<KeyBinding>| {
@@ -448,6 +486,7 @@ impl Keymap {
                 code: Up,
                 ctrl: false,
                 alt: true,
+                shift: false,
             }],
         );
         set(
@@ -456,6 +495,7 @@ impl Keymap {
                 code: Down,
                 ctrl: false,
                 alt: true,
+                shift: false,
             }],
         );
         set(TuiAction::SearchNext, vec![plain('n')]);
@@ -479,10 +519,15 @@ impl Keymap {
                     code: Enter,
                     ctrl: true,
                     alt: false,
+                    shift: false,
                 },
                 ctrl('s'),
             ],
         );
+        // 换行：Alt+Enter / Ctrl+J 全平台可用；Shift+Enter 在开启 kitty
+        // keyboard protocol 的终端（Windows Terminal ≥1.22 / WezTerm /
+        // Alacritty / kitty / ghostty）也可区分——不支持的终端投递裸
+        // Enter（→ Send），故该绑定天然无副作用。
         set(
             TuiAction::InsertNewline,
             vec![
@@ -490,8 +535,10 @@ impl Keymap {
                     code: BindingCode::Enter,
                     ctrl: false,
                     alt: true,
+                    shift: false,
                 },
                 ctrl('j'),
+                shift_code(Enter),
             ],
         );
         set(TuiAction::QuitEditing, vec![ctrl('c')]);
@@ -508,6 +555,7 @@ impl Keymap {
             code,
             ctrl: use_ctrl,
             alt: !use_ctrl,
+            shift: false,
         };
         set(
             TuiAction::WordLeft,
@@ -554,11 +602,13 @@ impl Keymap {
                 code: BindingCode::Char('o'),
                 ctrl: true,
                 alt: false,
+                shift: false,
             },
             KeyBinding {
                 code: BindingCode::Char('O'),
                 ctrl: true,
                 alt: false,
+                shift: false,
             },
         ]
     }
@@ -578,6 +628,7 @@ impl Keymap {
                     code: BindingCode::Backspace,
                     ctrl: true,
                     alt: false,
+                    shift: false,
                 }],
             )]
         }
@@ -1031,5 +1082,63 @@ mod tests {
             project.join(".sinocode").join("keybindings.json")
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 带 SHIFT 修饰的键事件（kitty protocol 开启后支持的终端才投递得出）
+    fn key_shift(code: KeyCode, ctrl: bool, alt: bool) -> crossterm::event::KeyEvent {
+        let mut modifiers = KeyModifiers::empty();
+        if ctrl {
+            modifiers |= KeyModifiers::CONTROL;
+        }
+        if alt {
+            modifiers |= KeyModifiers::ALT;
+        }
+        modifiers |= KeyModifiers::SHIFT;
+        crossterm::event::KeyEvent::new(code, modifiers)
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn shift_enter_is_newline_and_plain_enter_still_sends() {
+        let map = Keymap::default_map();
+        // Shift+Enter（kitty 协议终端投递）→ InsertNewline，不再误触 Send
+        assert!(map.is(&key_shift(KeyCode::Enter, false, false), TuiAction::InsertNewline));
+        assert!(!map.is(&key_shift(KeyCode::Enter, false, false), TuiAction::Send));
+        // 裸 Enter（不支持 kitty 的终端投递）→ 原有语义不变
+        assert!(map.is(&key(KeyCode::Enter, false, false), TuiAction::Send));
+        assert!(!map.is(&key(KeyCode::Enter, false, false), TuiAction::InsertNewline));
+        // Ctrl+Enter 仍发送；Ctrl+J 仍换行
+        assert!(map.is(&key(KeyCode::Enter, true, false), TuiAction::Send));
+        assert!(map.is(&key(KeyCode::Char('j'), true, false), TuiAction::InsertNewline));
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn shift_is_ignored_for_char_keys_and_exact_for_special_keys() {
+        let map = Keymap::default_map();
+        // 大写 N/O 就是 Shift 打出来的：SHIFT 修饰不挡 Char 绑定
+        assert!(map.is(&key_shift(KeyCode::Char('N'), false, false), TuiAction::SearchPrev));
+        assert!(map.is(&key_shift(KeyCode::Char('O'), false, false), TuiAction::FocusPrevCard));
+        assert!(map.is(&key(KeyCode::Char('N'), false, false), TuiAction::SearchPrev));
+        // 非字符键：SHIFT 精确匹配——Shift+Up 不再命中普通态 Up（在支持
+        // kitty 的终端里行为收紧；不支持 shift 的终端仍投递裸 Up）
+        assert!(!map.is(&key_shift(KeyCode::Up, false, false), TuiAction::ScrollUp));
+        assert!(map.is(&key(KeyCode::Up, false, false), TuiAction::ScrollUp));
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn shift_enter_parses_from_json_and_labels() {
+        let b = KeyBinding::parse("shift+enter").expect("shift+enter 应可解析");
+        assert!(b.shift && !b.ctrl && !b.alt);
+        assert_eq!(b.label(), "shift+enter");
+        assert!(b.matches(&key_shift(KeyCode::Enter, false, false)));
+        assert!(!b.matches(&key(KeyCode::Enter, false, false)));
+        // 组合顺序无关
+        assert_eq!(KeyBinding::parse("ctrl+shift+enter"), KeyBinding::parse("shift+ctrl+enter"));
+        // 默认表里 InsertNewline 含 shift+enter 且 label 可读
+        let map = Keymap::default_map();
+        let labels: Vec<String> = map.bindings_of(TuiAction::InsertNewline).iter().map(|k| k.label()).collect();
+        assert!(labels.contains(&"shift+enter".to_string()), "{labels:?}");
     }
 }

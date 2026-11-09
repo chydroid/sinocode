@@ -16,8 +16,9 @@
 use crossterm::{
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
-        MouseEventKind,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+        MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
+        PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -60,6 +61,7 @@ mod render;
 mod render_card;
 mod rows;
 mod selection;
+mod session_tree;
 mod subagent;
 mod table;
 mod textutil;
@@ -149,6 +151,10 @@ enum AppEvent {
     },
     /// `/resume`（无参）打开了会话选择器：列出历史会话，用户 ↑/↓/数字/回车选中后载入
     SessionPickerReady {
+        sessions: Vec<sinocode_core::session_store::SessionMetadata>,
+    },
+    /// `/tree` 会话列表读取完毕：打开全屏会话树浏览器（异步 IO 不阻塞渲染）
+    SessionTreeReady {
         sessions: Vec<sinocode_core::session_store::SessionMetadata>,
     },
     /// `/rewind` 从检查点恢复了对话快照（文件回滚已在任务内完成）
@@ -530,6 +536,9 @@ pub struct App {
     /// 当前工作目录（项目根）：标题栏显示其文件夹名，
     /// 系统提示构建与路径白名单加载共用同一份。
     project_dir: std::path::PathBuf,
+    /// git 分支名（启动时从 `.git/HEAD` 读一次；非 git 目录为 None）。
+    /// 标题栏显示用——Pi 的 footer 也带 git branch（footer.ts）。
+    git_branch: Option<String>,
     /// 用户显式设置的推理强度（None = 跟随 provider 默认）
     reasoning_effort: Option<ReasoningEffort>,
     /// 会话标题（/name 设置，/save 持久化）
@@ -608,11 +617,17 @@ pub struct App {
     search_matches: Vec<usize>,
     /// 当前命中下标
     search_current: usize,
+    /// `/find`（无参）交互式搜索 overlay；Some 时占用键盘
+    search_overlay: Option<SearchOverlay>,
 
     // ── 瞬时状态反馈 ──
     /// 一次性提示（如「已复制 N 字符」）：显示在快捷栏，下次输入即清除。
     /// **不进对话历史**——复制/选区这类 UI 反馈不该污染发给模型的上下文。
     status_flash: Option<String>,
+
+    /// 上次已投递的终端程序状态（OSC 9;4 / 7501）映射名，用于去重：
+    /// Generating 与 ToolCalling 都映射 working，工具密集轮次不重复写序列。
+    last_osc_state: Option<&'static str>,
 
     /// Diff 面板「全量/截断」开关（Ctrl+O 切换）
     ///
@@ -643,6 +658,10 @@ pub struct App {
 
     /// `/resume`（无参）会话选择器：Some 时按键被选择器拦截，回车载入/ Esc 取消
     session_picker: Option<SessionPicker>,
+
+    /// `/tree` 全屏会话树浏览器（对标 Pi tree-selector.ts）：type-to-search、
+    /// 树形缩进/展开、光标保持。Some 时按键被它拦截。
+    session_tree: Option<session_tree::SessionTreeBrowser>,
 
     /// `/model`（无参）模型选择器：Some 时按键被拦截，↑↓/数字/Enter 切换
     model_picker: Option<ModelPicker>,
@@ -786,6 +805,18 @@ struct SessionPicker {
     num: u32,
 }
 
+/// `/find`（无参）交互式搜索 overlay（对标 Pi `alt-screen-search.ts`）：
+/// 自带查询缓冲，逐字实时重算命中；i/N 计数常驻（不靠会被按键清掉的
+/// `status_flash`）。复用 `search_query/search_matches/search_current` 作为
+/// 结果态，故 `render.rs` 的整行高亮与 Normal 态 n/N 导航零改动。
+#[derive(Debug, Clone)]
+struct SearchOverlay {
+    /// 查询缓冲
+    query: String,
+    /// 字节光标（只在行尾追加/退格，但也支持左右移）
+    cursor: usize,
+}
+
 /// `/model`（无参）模型选择器（Claude Code 同款交互）：↑↓/数字/Enter 切换
 #[derive(Debug, Clone)]
 struct ModelPicker {
@@ -889,6 +920,7 @@ impl App {
             model_name,
             provider_name: String::new(),
             project_dir: std::path::PathBuf::from("."),
+            git_branch: None,
             reasoning_effort: None,
             session_title: None,
             plan_mode,
@@ -920,7 +952,9 @@ impl App {
             search_query: None,
             search_matches: Vec::new(),
             search_current: 0,
+            search_overlay: None,
             status_flash: None,
+            last_osc_state: None,
             diff_full: false,
             animation_frame: 0,
             animation_clock: std::time::Instant::now(),
@@ -929,6 +963,7 @@ impl App {
             turn_completion_tokens: 0,
             turn_summary: None,
             session_picker: None,
+            session_tree: None,
             model_picker: None,
             keymap: keymap::Keymap::default_map(),
             chat_cache: ChatCache {
@@ -1174,6 +1209,9 @@ impl App {
                 steer_queue,
                 gate,
                 sandbox_guard,
+                // TUI 正式路径启用 LLM 语义压缩；测试调用点显式关闭
+                // （ScriptedProvider 没有编排第二次 provider 响应）。
+                true,
             )
             .await;
         });
@@ -1437,6 +1475,10 @@ impl App {
     /// 鼠标捕获开启后终端不再把拖拽交给原生文本选择（这是让滚轮/拖拽可用的
     /// 必要代价；多数终端可按住 Shift 临时恢复选择）。其它按钮与移动忽略。
     fn handle_mouse_event(&mut self, mouse: MouseEvent) {
+        // 全屏模态打开时鼠标不碰背后的对话区
+        if self.session_tree.is_some() || self.search_overlay.is_some() {
+            return;
+        }
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 let lines = self.wheel.next(-1, self.wheel_ms());
@@ -2062,6 +2104,8 @@ impl App {
         if let Err(e) = resume_terminal() {
             eprintln!("恢复 TUI 失败: {e}");
         }
+        // 备用屏重建后强制下一帧重发程序状态（suspend 时已清空）
+        self.last_osc_state = None;
 
         match status {
             Ok(s) if s.success() => match std::fs::read_to_string(&path) {
@@ -2089,6 +2133,18 @@ impl App {
         }
         // 任意按键清除瞬时反馈（如「已复制」），提示栏回到快捷键
         self.status_flash = None;
+
+        // 全屏会话树浏览器（/tree）：type-to-search/树形导航，优先级高于
+        // 其它模态（与搜索 overlay 同级）；Enter 载入选中会话后关闭
+        if self.session_tree.is_some() {
+            return self.handle_session_tree_key(key, tx);
+        }
+
+        // 搜索 overlay（/find 无参）：优先级最高，自带文本输入缓冲，
+        // 所有按键都在这里消费，绝不外泄到输入框或 Normal 态
+        if self.search_overlay.is_some() {
+            return self.handle_search_overlay_key(key);
+        }
 
         // 会话选择器模态（/resume 无参打开）：占用键盘，优先于编辑/普通模式，
         // ↑↓/数字/回车/Esc 全归它，回车前不让任何字符漏进输入框。
@@ -2395,6 +2451,10 @@ impl App {
         let row = self.search_matches[0];
         self.follow_bottom = false;
         self.scroll_offset = row;
+        // 命中计数走瞬时反馈（Pi 的搜索 overlay 有 i/N 指示，这里用快捷栏
+        // 承载同一信息；任意按键清除，n/N 跳转时刷新）
+        let n = self.search_matches.len();
+        self.status_flash = Some(format!("找到 {n} 处「{query}」 · n/N 跳转"));
     }
 
     /// 清除搜索高亮与状态
@@ -2402,6 +2462,129 @@ impl App {
         self.search_query = None;
         self.search_matches.clear();
         self.search_current = 0;
+        self.search_overlay = None;
+    }
+
+    /// 打开交互式搜索 overlay（`/find` 无参）。有参调用 `run_search` 兼容旧行为。
+    ///
+    /// overlay 的计数常驻在浮动框里，不依赖会被任意按键清掉的 `status_flash`；
+    /// 打开时若有既有搜索词则预填，方便接着改词。
+    fn open_search_overlay(&mut self) {
+        let query = self.search_query.clone().unwrap_or_default();
+        let cursor = query.len();
+        self.search_overlay = Some(SearchOverlay { query, cursor });
+        self.recompute_search_overlay();
+    }
+
+    /// overlay 内逐字实时重算：命中行、当前下标、视口定位全部刷新。
+    /// 与 `run_search` 的区别是不 `push_notice`（不污染对话历史）、空查询
+    /// 直接清空结果态（浮动框显示 0/0）。
+    fn recompute_search_overlay(&mut self) {
+        let Some(overlay) = &self.search_overlay else {
+            return;
+        };
+        let query = overlay.query.trim().to_string();
+        if query.is_empty() {
+            self.search_query = None;
+            self.search_matches.clear();
+            self.search_current = 0;
+            return;
+        }
+        let matches = self.chat_cache.doc.search_rows(&query);
+        self.search_query = Some(query);
+        self.search_matches = matches;
+        self.search_current = 0;
+        if let Some(&row) = self.search_matches.first() {
+            self.follow_bottom = false;
+            self.scroll_offset = row;
+        }
+    }
+
+    /// 搜索 overlay 的按键处理：打印字符进查询缓冲、Backspace 删除、
+    /// ←→ 移字节光标、n/N（或 ↑↓）跳转、Enter 关闭保留高亮、Esc/Ctrl+C
+    /// 关闭并清除。所有其他按键吞掉，绝不下沉到输入框或 Normal 态。
+    fn handle_search_overlay_key(&mut self, key: KeyEvent) -> bool {
+        use crossterm::event::KeyCode;
+        match key.code {
+            KeyCode::Esc => {
+                self.clear_search();
+                self.input_mode = InputMode::Normal;
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.clear_search();
+                self.input_mode = InputMode::Normal;
+            }
+            KeyCode::Enter => {
+                // 关闭 overlay，保留高亮与 n/N 导航结果；回到 Normal 态
+                self.search_overlay = None;
+                self.input_mode = InputMode::Normal;
+                let n = self.search_matches.len();
+                if n > 0 {
+                    self.status_flash = Some(format!(
+                        "找到 {n} 处「{}」 · n/N 跳转",
+                        self.search_query.as_deref().unwrap_or("")
+                    ));
+                }
+            }
+            // 跳转用 ↑/↓ 与 Ctrl+n/Ctrl+N：字母 n/N 必须能作为搜索词输入
+            // （Pi 的 overlay 用按钮，这里避开语义冲突）。Normal 态仍有 n/N。
+            KeyCode::Down => self.search_step(true),
+            KeyCode::Up => self.search_step(false),
+            KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.search_step(true)
+            }
+            KeyCode::Char('N') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.search_step(false)
+            }
+            KeyCode::Backspace => {
+                if let Some(o) = &mut self.search_overlay {
+                    if o.cursor > 0 {
+                        let mut pos = o.cursor - 1;
+                        while pos > 0 && !o.query.is_char_boundary(pos) {
+                            pos -= 1;
+                        }
+                        o.query.remove(pos);
+                        o.cursor = pos;
+                    }
+                }
+                self.recompute_search_overlay();
+            }
+            KeyCode::Left => {
+                if let Some(o) = &mut self.search_overlay {
+                    if o.cursor > 0 {
+                        let mut pos = o.cursor - 1;
+                        while pos > 0 && !o.query.is_char_boundary(pos) {
+                            pos -= 1;
+                        }
+                        o.cursor = pos;
+                    }
+                }
+            }
+            KeyCode::Right => {
+                if let Some(o) = &mut self.search_overlay {
+                    if o.cursor < o.query.len() {
+                        let mut pos = o.cursor + 1;
+                        while pos < o.query.len() && !o.query.is_char_boundary(pos) {
+                            pos += 1;
+                        }
+                        o.cursor = pos;
+                    }
+                }
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                // n/N 已在上面单独消费，这里只接其余可打印字符
+                if let Some(o) = &mut self.search_overlay {
+                    o.query.insert(o.cursor, c);
+                    o.cursor += c.len_utf8();
+                }
+                self.recompute_search_overlay();
+            }
+            _ => {} // 吞掉其余按键（含 PgUp/PgDn/Tab/Ctrl 组合）
+        }
+        true
     }
 
     /// `n`（forward=true）/ `N`（forward=false）循环跳到上/下一处命中
@@ -2419,6 +2602,69 @@ impl App {
         let row = self.search_matches[next];
         self.follow_bottom = false;
         self.scroll_offset = row;
+        self.status_flash = Some(format!("第 {} / {} 处", next + 1, n));
+    }
+
+    /// 全屏会话树浏览器（/tree）的按键处理：
+    /// - 可打印字符 → type-to-search（实时过滤 + 光标保持）
+    /// - ↑/↓/PgUp/PgDn/Home/End → 移动光标；←/→（或 h/l）→ 折叠/展开
+    /// - Enter → 载入选中会话（复用 `spawn_load_session_into`，与 /resume 同路径）
+    /// - Esc / Ctrl+C / q → 关闭。所有其他按键吞掉，不外泄。
+    fn handle_session_tree_key(
+        &mut self,
+        key: KeyEvent,
+        tx: &mpsc::UnboundedSender<AppEvent>,
+    ) -> bool {
+        use crossterm::event::KeyCode;
+        match key.code {
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.session_tree = None;
+            }
+            KeyCode::Esc => {
+                self.session_tree = None;
+            }
+            KeyCode::Enter => {
+                if let Some(id) = self
+                    .session_tree
+                    .as_ref()
+                    .and_then(|t| t.selected_id())
+                    .map(str::to_string)
+                {
+                    self.session_tree = None;
+                    commands::spawn_load_session_into(tx, id);
+                }
+            }
+            KeyCode::Up => self.session_tree.as_mut().unwrap().move_cursor(-1),
+            KeyCode::Down => self.session_tree.as_mut().unwrap().move_cursor(1),
+            KeyCode::PageUp => self.session_tree.as_mut().unwrap().move_cursor(-10),
+            KeyCode::PageDown => self.session_tree.as_mut().unwrap().move_cursor(10),
+            KeyCode::Home => {
+                let t = self.session_tree.as_mut().unwrap();
+                t.cursor = 0;
+            }
+            KeyCode::End => {
+                let t = self.session_tree.as_mut().unwrap();
+                t.cursor = t.rows.len().saturating_sub(1);
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                self.session_tree.as_mut().unwrap().toggle_expand();
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                self.session_tree.as_mut().unwrap().toggle_expand();
+            }
+            KeyCode::Backspace => self.session_tree.as_mut().unwrap().backspace(),
+            KeyCode::Char(c)
+                if c != 'h'
+                    && c != 'l'
+                    && !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                // h/l 已在上面单独消费；其余字符进查询串
+                self.session_tree.as_mut().unwrap().type_char(c);
+            }
+            _ => {} // 吞掉其余按键
+        }
+        true
     }
 
     /// 会话选择器（/resume 无参）的按键处理：↑/↓/PgUp/PgDn 移动、数字直接跳选、
@@ -3002,6 +3248,27 @@ impl App {
     /// [`tui_edit::PasteStore`]），发送时才展开——否则一次日志粘贴会把输入
     /// 视口撑爆，编辑光标也找不到位置。
     fn handle_paste(&mut self, text: String) {
+        // 会话树浏览器打开时，粘贴内容进搜索串（不漏进输入框）
+        if let Some(t) = &mut self.session_tree {
+            let text = text.replace("\r\n", "\n");
+            let text = text.trim_end_matches('\n');
+            for c in text.chars() {
+                t.query.push(c);
+            }
+            t.rebuild();
+            return;
+        }
+        // overlay 打开时粘贴内容进查询缓冲（不漏进输入框）；其它模态直接吞掉
+        if let Some(o) = &mut self.search_overlay {
+            let text = text.replace("\r\n", "\n");
+            let text = text.trim_end_matches('\n');
+            if !text.is_empty() {
+                o.query.insert_str(o.cursor, text);
+                o.cursor += text.len();
+                self.recompute_search_overlay();
+            }
+            return;
+        }
         if self.pending_approval.is_some() || self.input_mode != InputMode::Editing {
             return;
         }
@@ -3422,6 +3689,17 @@ impl App {
                     });
                 }
             }
+            AppEvent::SessionTreeReady { sessions } => {
+                if sessions.is_empty() {
+                    self.push_notice("暂无已保存会话。用 /save 保存当前会话后可再 /tree。");
+                } else {
+                    self.session_tree = Some(session_tree::SessionTreeBrowser::new(
+                        sessions,
+                        self.session_id.clone(),
+                    ));
+                    self.input_mode = InputMode::Normal;
+                }
+            }
             AppEvent::ConversationRestored { messages } => {
                 self.messages = messages;
                 self.archived_messages.clear();
@@ -3807,6 +4085,10 @@ async fn run_agent_loop(
     steer_queue: Arc<Mutex<VecDeque<String>>>,
     gate: PermissionGateSettings,
     sandbox_guard: Option<Arc<tokio::sync::RwLock<sinocode_sandbox::SandboxGuard>>>,
+    // 是否启用 LLM 语义压缩（确定性压缩仍作为兜底永远保留）。
+    // 测试里的 ScriptedProvider 只编排主回合响应，不经由第二次 provider 调用，
+    // 故该开关由 `run_tui` 按配置传入、`#[cfg(test)]` 调用点显式关闭。
+    llm_compaction_enabled: bool,
 ) {
     // S6 同款（盲区 ④）：工具定义整轮不变，包成 Arc 后每轮迭代只做 O(1)
     // 引用克隆；此前 `with_tools(tools.clone())` 每轮深拷贝整表（MCP 场景
@@ -3891,20 +4173,42 @@ async fn run_agent_loop(
             }
         }
 
-        // 长会话自动压缩：只压历史、不碰系统提示；压缩失败（无法安全
-        // 配对 tool_use/tool_result）时消息数不变，保持原样继续。
+        // 长会话自动压缩：优先走 core 的 LLM 语义压缩（与 REPL/GUI 同源，
+        // 摘要保留任务续点），失败/无摘要时回退确定性压缩（永不因压缩
+        // 失败而中断回合）；再补一次确定性天花板，防止压完仍超阈值。
         if iteration > 1 && context_manager.needs_compaction_for_messages(&messages) {
-            let compacted = context_manager.compact(&messages);
-            if compacted.len() < messages.len() {
+            // 归档计算必须发生在任何压缩与 ceiling 之前：compacted_away_prefix
+            // 靠尾部逐字比对，ceiling 截断内容会让比对提前断开、误归档仍保留的消息。
+            // 这里先留一份原始历史，等压缩尘埃落定再按最终 messages 算归档。
+            let before = messages.clone();
+            let mut llm_compacted = false;
+            if llm_compaction_enabled
+                && matches!(
+                    sinocode_core::context::ContextManager::compact_conversation_direct(
+                        &mut messages,
+                        provider.as_ref(),
+                        "",
+                    )
+                    .await,
+                    Ok(Some(_))
+                )
+            {
+                llm_compacted = true;
+                // 无摘要（无需压缩/摘要没生效）/ provider 报错：静默回退
+                // 确定性路径。压缩是优化不是正确性前提，绝不打断回合。
+            }
+            if !llm_compacted {
+                let compacted = context_manager.compact(&messages);
+                if compacted.len() < messages.len() {
+                    messages = compacted;
+                }
+            }
+            if messages.len() < before.len() {
                 // 压缩只该影响发给模型的上下文；对话区保留完整聊天记录。
-                // 先把被裁掉的旧前缀送给 App 归档（展示用），再同步权威历史。
-                // 归档计算必须发生在 ceiling 之前：compacted_away_prefix 靠尾部
-                // 逐字比对，ceiling 截断内容会让比对提前断开、误归档仍保留的消息。
-                let archived = compacted_away_prefix(&messages, &compacted);
+                let archived = compacted_away_prefix(&before, &messages);
                 if !archived.is_empty() {
                     let _ = tx.send(AppEvent::MessagesArchived(archived));
                 }
-                messages = compacted;
                 let _ = tx.send(AppEvent::MessagesSynced(messages.clone()));
             }
             // 盲区 ② 补齐：TUI 的规则压缩不走 finalize_llm_compaction，从不触发
@@ -4646,8 +4950,11 @@ fn save_history_file(path: &std::path::Path, entries: &[String]) {
 
 /// 挂起 TUI：还原终端给外部编辑器/子进程接管
 fn suspend_terminal() -> anyhow::Result<()> {
+    // 交出终端前清掉进度环/标签状态，避免编辑器期间卡在「working」
+    clear_program_status();
     execute!(
         io::stdout(),
+        PopKeyboardEnhancementFlags,
         LeaveAlternateScreen,
         DisableBracketedPaste,
         DisableMouseCapture
@@ -4663,7 +4970,8 @@ fn resume_terminal() -> anyhow::Result<()> {
         io::stdout(),
         EnterAlternateScreen,
         EnableBracketedPaste,
-        EnableMouseCapture
+        EnableMouseCapture,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     )?;
     Ok(())
 }
@@ -4681,6 +4989,58 @@ fn copy_to_clipboard(text: &str) -> anyhow::Result<()> {
     write!(out, "\x1b]52;c;{}\x07", b64)?;
     out.flush()?;
     Ok(())
+}
+
+// =============================================================================
+// 终端程序状态（OSC 9;4 任务栏进度 + OSC 7501 Ghostty/WezTerm 标签状态）
+// =============================================================================
+// 对标 Pi `program-status-reporter.ts` + `terminal.ts` 的 OSC 9;4 进度。
+// 两者都是终端消费的零宽控制序列（不移动光标、不写单元格），与 OSC52
+// 同款：只能在 `terminal.draw` 之外写（否则会与 ratatui 的差分缓冲竞争）。
+// 不支持的终端忽略未知 OSC，无能力探测、无回退成本。
+
+/// `AppStatus` → (状态名, OSC 9;4, OSC 7501) 的纯映射
+///
+/// 状态名用于去重：Generating 与 ToolCalling 同为 working，工具密集轮次
+/// 不会反复写同样的字节。OSC 9;4: state 3=不确定进度、4=警告(阻塞)、
+/// 2=错误、0=隐藏；OSC 7501 用 ST（`ESC \`）终止（Ghostty 规范）。
+fn osc_sequences_for(status: AppStatus) -> (&'static str, &'static str, &'static str) {
+    match status {
+        AppStatus::Idle => ("idle", "\x1b]9;4;0;0\x07", "\x1b]7501;state=idle\x1b\\"),
+        AppStatus::Generating | AppStatus::ToolCalling => (
+            "working",
+            "\x1b]9;4;3;0\x07",
+            "\x1b]7501;state=working\x1b\\",
+        ),
+        AppStatus::AwaitingApproval => (
+            "blocked",
+            "\x1b]9;4;4;0\x07",
+            "\x1b]7501;state=blocked\x1b\\",
+        ),
+        AppStatus::Error => ("error", "\x1b]9;4;2;0\x07", "\x1b]7501;state=error\x1b\\"),
+    }
+}
+
+/// 写一对 OSC 序列（不在 draw 闭包内调用）
+fn emit_osc(seq9: &str, seq7501: &str) {
+    use std::io::Write;
+    let mut out = io::stdout();
+    let _ = write!(out, "{seq9}{seq7501}");
+    let _ = out.flush();
+}
+
+/// 状态变化时投递终端程序状态；返回新的去重缓存值
+fn emit_program_status(status: AppStatus, last: Option<&'static str>) -> Option<&'static str> {
+    let (name, seq9, seq7501) = osc_sequences_for(status);
+    if last != Some(name) {
+        emit_osc(seq9, seq7501);
+    }
+    Some(name)
+}
+
+/// 退出/挂起前清空进度与标签状态（与 OSC 序列对称，必须写）
+fn clear_program_status() {
+    emit_osc("\x1b]9;4;0;0\x07", "\x1b]7501;state=idle\x1b\\");
 }
 
 /// 读取系统剪贴板（Ctrl+V / Shift+Insert）
@@ -4729,6 +5089,34 @@ fn floor_char_boundary(s: &str, pos: usize) -> usize {
     pos
 }
 
+/// 从项目根读当前 git 分支（`.git/HEAD`，支持 worktree 的 `.git` 文件指向）
+///
+/// 不派生 `git` 进程（启动路径要快）；detached HEAD 显示短哈希；
+/// 非 git 目录返回 None。只显示，不做任何 git 操作。
+fn detect_git_branch(dir: &std::path::Path) -> Option<String> {
+    let git_path = dir.join(".git");
+    let head = match std::fs::read_to_string(git_path.join("HEAD")) {
+        Ok(s) => s,
+        Err(_) => {
+            // worktree/submodule：`.git` 是文件，内容 `gitdir: <路径>`
+            let gitdir = std::fs::read_to_string(&git_path).ok()?;
+            let p = gitdir.trim().strip_prefix("gitdir:")?.trim();
+            let base = std::path::Path::new(p);
+            let base = if base.is_absolute() {
+                base.to_path_buf()
+            } else {
+                dir.join(base)
+            };
+            std::fs::read_to_string(base.join("HEAD")).ok()?
+        }
+    };
+    let head = head.trim();
+    match head.strip_prefix("ref: refs/heads/") {
+        Some(branch) => Some(branch.to_string()),
+        None => Some(head.chars().take(7).collect()), // detached HEAD → 短哈希
+    }
+}
+
 /// 终端状态恢复守卫
 ///
 /// 使用 RAII 模式确保终端状态在退出时恢复。
@@ -4737,14 +5125,19 @@ struct TerminalGuard;
 impl TerminalGuard {
     /// 初始化终端（进入 raw 模式和备用屏幕；开启 bracketed paste——
     /// 否则粘贴多行文本时每个 `\n` 都会变成 Enter 逐行发送；开启鼠标捕获——
-    /// 否则滚轮/拖拽只会在终端本地生效，事件根本到不了对话区）
+    /// 否则滚轮/拖拽只会在终端本地生效，事件根本到不了对话区；推送 kitty
+    /// keyboard protocol 的 DISAMBIGUATE flag——让支持的终端区分
+    /// Shift+Enter 与 Enter（对标 Pi `terminal.ts` 的协议协商；只推这一个
+    /// flag，不开 event types/release，避免事件洪水），不支持的终端忽略
+    /// 该序列，行为不变）
     fn init() -> anyhow::Result<Self> {
         enable_raw_mode()?;
         execute!(
             io::stdout(),
             EnterAlternateScreen,
             EnableBracketedPaste,
-            EnableMouseCapture
+            EnableMouseCapture,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         )?;
         Ok(Self)
     }
@@ -4752,9 +5145,13 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        // 清进度/标签状态必须在 LeaveAlternateScreen 之前（部分终端在
+        // 退出备用屏后丢弃 OSC）；与 panic hook 的清理同源
+        clear_program_status();
         // 恢复终端状态（顺序与 init 相反，鼠标捕获最后关闭）
         execute!(
             io::stdout(),
+            PopKeyboardEnhancementFlags,
             LeaveAlternateScreen,
             DisableBracketedPaste,
             DisableMouseCapture
@@ -4860,8 +5257,11 @@ pub async fn run_tui(
     {
         let default_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            // 崩溃时先把进度环/标签状态清掉，再恢复终端（否则卡在 working）
+            clear_program_status();
             let _ = crossterm::execute!(
                 std::io::stdout(),
+                crossterm::event::PopKeyboardEnhancementFlags,
                 crossterm::terminal::LeaveAlternateScreen,
                 crossterm::event::DisableBracketedPaste,
                 crossterm::event::DisableMouseCapture
@@ -4900,7 +5300,9 @@ pub async fn run_tui(
     // 绑定提供商的注册名：发请求前用来剥掉模型限定名前缀（见 api_model_name）
     app.provider_name = provider_name;
     // 工作目录：标题栏显示其文件夹名，与系统提示/路径白名单同源
-    app.project_dir = project_dir;
+    app.project_dir = project_dir.clone();
+    // git 分支：标题栏展示（读 .git/HEAD 一次，不派生进程）
+    app.git_branch = detect_git_branch(&project_dir);
     // 权限设置互通：App 持有启动配置副本，`/permissions` 的修改经
     // `save_to_user_dir()` 落盘到 ~/.sinocode/config.toml，GUI 设置页读同一份
     app.config = config;
@@ -5000,6 +5402,10 @@ pub async fn run_tui(
     let mut dirty = true; // 首帧必画
     loop {
         if dirty {
+            // 终端程序状态：只在状态映射变化时写 OSC（draw 之外，避免与
+            // ratatui 差分缓冲竞争）。Generating↔ToolCalling 同为 working，
+            // 工具密集轮次不会每帧重写。
+            app.last_osc_state = emit_program_status(app.status, app.last_osc_state);
             // 内容变化才重建对话区文档（签名未变时复用缓存，§9.2 #5 增量渲染）；
             // 折行宽度与渲染布局共用同一来源（render::chat_area_width）
             let term_width = terminal.size()?.width;

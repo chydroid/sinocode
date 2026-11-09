@@ -1159,6 +1159,94 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 - **验证**：`sinocode-tools` 新增 2 测（恰好 5000 行命中→「5000 matches:」且无截断提示；5001 行→「5000+ matches」+「已截断」）。主路径（内置 ripgrep）无上限提示语，不受影响。
 - **已知边界**：①超限时多读 1 个文件/多扫 1 行（探测成本，5000 条量级可忽略）；②`execute_grep_with_ripgrep` 主路径对 rg 输出无行数上限提示（rg 自身 `--max-count` 语义，另议）；③`execute_list_sessions` 的 limit 语义不在本批（历史列表 UI 层，无截断提示）。
 
+### 9.33 实施状态：代码块语法高亮——TUI + REPL 共用轻量 tokenizer（已完成，待发布）
+
+对标 Pi 语法高亮管线（`packages/coding-agent/src/utils/syntax-highlight.ts`，highlight.js 22 eager 语言 + `0f21a3319` 块级缓存）。SinoCode 此前 TUI 代码块整块单色（`chat_doc.rs` 的 `t.code` 黄）、REPL 整块压暗（`formatter.rs` 的 `\x1b[90m`）——模型输出代码的可读性是 TUI 对标批次里**最大的用户可见差距**（Pi 2026-10-24→11-04 的 34 个 TUI 提交里高亮相关占 2 个，说明这条线还在投入）：
+
+- **不引 syntect/highlight.js**：依赖重、编译慢。新模块 `crates/sinocode-cli/src/syntax_highlight.rs`（约 900 行含测试）自写**单遍状态机 tokenizer**：一行进 → token 序列出（`Tok`：Plain/Keyword/Const/String/Comment/Number/Fn/Type/Punct），跨行状态（块注释嵌套、Python 三引号）由调用方携带。**硬约束：token 拼接与原文逐字符相等**（只切边界不改内容，`roundtrip_on_tricky_lines` 等测试钉住）。
+- **语言表**：Rust/JS/TS/Python/Go/Java/C/C++/C#/JSON/TOML/YAML/Shell/SQL/HTML/CSS/Ruby 17 种 + Generic 兜底（fence 别名归一化 `lang_from_fence`：`rs`/`c++`/`py3`/`shell-session`…）。Generic 只做注释/字符串/数字/常量的保守着色，大写词不冒充类型。语义启发式：关键字表（每语言 ~40 高频词）→ 整型后缀类型（`u32`/`f64`）→ 全大写宏常量 → 大写开头 Type → 跟 `(` Fn；rust 原始串 `r#"..."#`（含嵌 `#` 层数）、生命周期 `'a` 不误判字符串、SQL 关键字大小写不敏感、HTML 标签名。
+- **TUI 接线**（`tui/chat_doc.rs` `emit_code_block`）：代码块整块缓冲到围栏闭合后按语言高亮（流式半程未闭合也输出）；行前缀 `│ ` 独立 span，token 走 `Theme::code_token_style`（`tui/theme.rs` 新增 7 个语义色字段 `code_plain/keyword/string/comment/number/fn/type`，明暗两套）。
+- **REPL 接线**（`formatter.rs` `paint_code`）：逐行流式高亮（`HlState` 挂在 formatter 上跨行延续），token → ANSI（keyword 品红加粗/string 绿/comment 灰/number 青/fn 蓝加粗/type 青加粗）；plain（管道）路径保持无转义干净输出。
+- **验证**：`syntax_highlight::tests` 17 项（roundtrip/嵌套块注释/三引号/原始串/生命周期/SQL 大小写/HTML 标签/数字后缀）；`formatter::tests` 新增 2 项（TTY 路径有 ANSI 且与 plain 路径纯文本逐字一致、代码块内 `<!-- -->` 是字面内容）；`tui::tests` 新增 1 项（`markdown_code_block_is_syntax_highlighted`：文本与旧渲染逐字一致 + keyword/comment/number 三色断言）。`cargo test -p sinocode-cli --bins` 428 通过 / 0 失败；clippy 仅剩历史 6 条（棘轮下降）。
+- **已知边界**：无增量缓存（Pi 有 RenderedBlock 块级缓存）——TUI 侧靠 ChatDocument 签名缓存兜底（内容不变不重建），流式期间每 token 重建整文档时代价 O(代码字符数)，实测代码块占比小可接受；块级 memo 留作 P4 深化项。语言集偏保守（dart/nix/groovy 等 Pi 新注册的语言未收，Generic 兜底仍着色字符串/注释）。
+
+### 9.34 实施状态：HTML 注释隐藏——TUI + REPL（已完成，待发布）
+
+对标 Pi `54280c4ff`（markdown 渲染隐藏 HTML 注释，inline + block）。模型输出里 `<!-- ... -->` 是给下游（或自己）的批注，此前两个前端都原样打印：
+
+- **共享实现**（`syntax_highlight.rs` 的 `strip_html_comments_in_line`）：行内成对注释删除后相邻空白合并为单空格；未闭合的 `<!--` 截断本行并置跨行状态（REPL 逐行流式与 TUI 逐行文档构建共用同一函数与同一状态机）。
+- **TUI**（`chat_doc.rs`）：只在代码块外剥离（代码块内的注释是字面内容）；整行注释（或注释后只剩空白）不渲染。
+- **REPL**（`formatter.rs`）：`in_html_comment` 状态挂在 formatter 上；被吞掉的注释行不产生空行（feed 的空行逻辑不受影响）。
+- **验证**：`syntax_highlight::tests::html_comment_stripping_inline_and_multiline` 7 断言（行内/跨行/行首缩进/同行开-关-再开）；`tui::tests::markdown_hides_html_comments`（跨行注释隐藏 + 代码块内保留）；`formatter::tests::html_comments_hidden_inline_and_across_lines`。
+- **已知边界**：表格行内的注释不剥（表格检测在剥离之后读原始行——注释混进表格是异常输入，保持保守）。
+
+### 9.35 实施状态：wrap 在 CJK 闭合标点后新增断点——bare URL 不再硬折（已完成，待发布）
+
+对标 Pi `fa1685152`（bare URL tokenizer 在 CJK 标点处停）。SinoCode 的自管折行（§9.15）此前断点**只有空白**——「URL。谢谢」里的 URL+句号构成一个长词，URL 放不下时从中间硬折：
+
+- **修法**（`tui/wrap.rs`）：`break_at` 从 `Option<usize>` 升级为 `Option<(usize, bool)>`（断点下标 + 断点字符是否吃掉）。空白断点照旧（吃掉）；新增 **CJK 全角闭合标点断点**（`。，、；：！？…—～·）】》」』〉»`）——断在标点之后，标点留行尾（行首禁则），顺带改善所有中文文本的折行位置。
+- **验证**：`tui::wrap` 新增 3 测（`bare_url_breaks_after_cjk_punct_not_mid_token`：URL 本体放得下时在句号后断；`cjk_sentence_breaks_after_punct_kinsoku`：无空白中文句句号不落行首；`later_punct_opportunity_wins_over_earlier_space`：多机会取最后）；既有 12 项 wrap 测试零改动通过（空白语义不变）。
+- **已知边界**：URL 本体超宽时仍硬折（与 Pi 同——tokenizer 断点只让「URL+标点」解耦，救不了单 URL 超宽）；开括号/开引号的行尾禁则不做（Pi 也未做，收益低）；ASCII 标点不设断点（否则 URL/路径会被从中间断开）。
+
+### 9.36 实施状态：键位 SHIFT 维度 + Shift+Enter 换行 + kitty keyboard protocol（已完成，待发布）
+
+对标 Pi `86dc686cf`（Apple Terminal/Windows 上物理 Shift 按住时 ESC+CR 重写为 Shift+Enter）与 `terminal.ts` 的 kitty 协议协商（flags 1|2|4）。SinoCode 键位表此前**无 SHIFT 维度**（`KeyBinding` 只有 ctrl/alt），Shift+Enter 物理上投进来的也被当裸 Enter → 发送——多行输入只能靠 Alt+Enter/Ctrl+J：
+
+- **keymap**（`tui/keymap.rs`）：`KeyBinding` 新增 `shift` 字段；`parse`/`label` 接受与显示 `shift+` 前缀；`matches` 的 SHIFT 匹配语义**只对非字符键精确**——字符键的 SHIFT 是打大写的物理副产品（`N` 就是 Shift+n），精确匹配会让全部大写别名失灵，故字符键忽略 SHIFT（测试钉住：`Shift+N` 仍命中 `SearchPrev`，`Shift+Up` 不再命中普通态 `ScrollUp`）。`InsertNewline` 默认表新增 `shift+enter`。
+- **终端协议**（`tui.rs` `TerminalGuard`）：`PushKeyboardEnhancementFlags(DISAMBIGUATE_ESCAPE_CODES)`——只推这一个 flag（不开 event types/release，避免事件洪水），支持的终端（Windows Terminal ≥1.22 / WezTerm / Alacritty / kitty / ghostty）从此能把 Shift+Enter 与 Enter 区分开；不支持的终端忽略该序列投递裸 Enter（→ Send），**行为不变**，故该默认绑定天然无副作用。panic hook 与 `Drop` 同步 `PopKeyboardEnhancementFlags`。
+- **验证**：`tui::keymap` 新增 3 测（`shift_enter_is_newline_and_plain_enter_still_sends`、`shift_is_ignored_for_char_keys_and_exact_for_special_keys`、`shift_enter_parses_from_json_and_labels`——含 JSON 覆盖可写 `shift+enter`、组合顺序无关、`/hotkeys` 展示）。既有 10 项键位测试零改动通过（「默认零行为变化」约定对非 Shift 键成立）。
+- **已知边界**：①Shift+Enter 是否生效取决于终端（不支持 kitty 协议的终端仍发送）——`/hotkeys` 如实列出 `shift+enter`，文档需注明终端要求；②Pi 的 `native-modifiers`（ESC+CR + 物理 Shift 重写）是针对 crossterm 之外自研输入栈的补救，SinoCode 走 kitty flag 直达，无需等价物；③Windows Terminal 1.22 以下/ conhost 无效果（无害）。
+
+### 9.37 实施状态：标题栏 git 分支 + /find 命中计数（已完成，待发布）
+
+两个小而美的状态可见性项，对齐 Pi 的信息密度口径：
+
+- **标题栏 git 分支**（对标 Pi `footer.ts` 的 git branch 与 `7391dbb0f`「header 显示模型范围」同思路——状态信息进固定信息条）：`App.git_branch`，启动时从 `.git/HEAD` 读一次（**不派生 git 进程**），支持 worktree 的 `.git` 文件指向（相对/绝对 `gitdir:`），detached HEAD 显示短哈希，非 git 目录不显示。标题栏追加 `⎇ <分支>`（暗色，与项目名同段）。测试 `detect_git_branch_reads_head_and_worktree` 四形态。
+- **/find 命中计数**（对标 Pi `alt-screen-search.ts` 的 `i/N` 指示）：`/find <词>` 入口在快捷栏闪现「找到 N 处「词」 · n/N 跳转」，`n`/`N` 跳转时刷新「第 i / N 处」——此前只有行高亮与跳转，用户不知道总共几处、循环到哪了。复用 §维护批次（2026-10-30）的 `status_flash` 瞬时反馈（任意按键清除，不进对话历史）。测试 `find_reports_match_count_in_flash`。
+- **验证**：`cargo test -p sinocode-cli --bins` 428 通过 / 0 失败；clippy 新增为零。
+- **已知边界**：分支只在启动时读（会话中 checkout 不刷新——TUI 内无 git 操作入口，成本/收益不匹配）；`⎇`（U+2387）在个别 CJK 歧义宽度终端可能占 2 列，标题栏为固定信息条，不影响折行。
+
+### 9.38 实施状态：TUI 接 LLM 语义压缩——P1 引擎差距的第一块（已完成，待发布）
+
+§11/计划文档登记的 P1「TUI 手写循环无 hooks / 无 failover / 压缩只有确定性档」经本轮三路探查**重新分诊**：
+
+- **口径纠正**：「REPL 免费获得 hooks/router」不成立——探针核实 REPL 也**没**调 `set_router` / `set_hook_manager`（`repl/setup.rs` 只 `AgentLoop::new`），只有 GUI 接了。故 REPL 不能当薄接线模板。
+- **可薄接线的只有 LLM 压缩**：`ContextManager::compact_conversation_direct(messages, provider, directives)`（`sinocode-core/src/context/mod.rs:3085`）是**无 `AgentLoop` 状态的 pub async 关联函数**，CLI `/compact` 与 GUI 已在用；`finalize_llm_compaction` 是私有方法、`step_compact` 需要完整 AgentLoop 状态，两条都是死路。
+- **实施**（`tui.rs:4179-4210`）：`run_agent_loop` 新增 `llm_compaction_enabled: bool` 参数（生产路径 true，8 处 `ScriptedProvider` 测试调用点显式 false——脚本只编排主回合响应，第二次 provider 调用会吃响应）。触发点先调 `compact_conversation_direct`，`Ok(Some(_))` 视为 LLM 压缩成功；`Ok(None)`/`Err(_)` **静默回退**原确定性 `compact()`；压缩尘埃落定后再按 `before → messages` 算 `compacted_away_prefix`（尾部逐字比对口径不变）、发 `MessagesArchived` / `MessagesSynced`，最后照旧 `enforce_context_ceiling`。压缩是优化不是正确性前提——失败绝不打断回合。
+- **验证**：`tui::tests::llm_compaction_flag_is_threaded_to_loop`（关闭门控时脚本响应序列不被吃掉）；8 处既有端到端测试零改动通过；`cargo test -p sinocode-cli --bins` 444 通过 / 0 失败。
+- **明确不做（登记为引擎归一的一部分）**：①**Hooks**——Observer-only 半接线会误导（项目 hooks 多为 `UserPromptSubmit`/`PreToolUse`/`PrepareRequest` 的 Gate 型 deny/modify，核心 `apply_*_patch` 私有），完整接线 = 行为分叉 150+ 行；②**Failover/熔断**——单 `Arc<dyn ModelProvider>` 贯穿 `App`/`run_agent_loop`/两个 inference helper/`api_model_name`/`main.rs:746`，`route_and_chat_stream` 是不同返回形态，需重写调度层而非局部插入。正确解法是 TUI 委托 `AgentLoop`（本次范围外，单独立项）。
+- **已知边界**：LLM 压缩是回合内的第二次 provider 调用（UI 只看到一次停顿）；`compact_conversation_direct` 用 builder 重建消息会丢 `tool_calls` 结构（与 CLI `/compact` 同口径，触发点在迭代顶部、上一轮工具结果已配对）。
+
+### 9.39 实施状态：终端程序状态 OSC 9;4 / 7501（已完成，待发布）
+
+对标 Pi `program-status-reporter.ts`（agent 事件 → OSC 7501 的 idle/working/blocked/done/error）与 `terminal.ts`（OSC 9;4 indeterminate 进度 + 1s keepalive）。SinoCode 此前只有 OSC52 剪贴板（`copy_to_clipboard`）：
+
+- **纯映射**（`tui.rs` `osc_sequences_for`）：`AppStatus` → (状态名, OSC 9;4, OSC 7501)。Idle=9;4;0;0+state=idle；Generating/ToolCalling=9;4;3;0+state=working；AwaitingApproval=9;4;4;0+state=blocked；Error=9;4;2;0+state=error。OSC 9;4 用 BEL 终止、7501 用 ST（`ESC \`，Ghostty 规范）。
+- **单点 emit**（主循环 `dirty` 分支、`terminal.draw` **之前**）：`App.last_osc_state` 按**映射名**去重（Generating↔ToolCalling 同为 working，工具密集轮次不重复写）；10 处 status 变更点一处不漏（含 ghost-panic 恢复、审批决策、挂起恢复），零 `AppEvent` 改动。
+- **清理**：`TerminalGuard::Drop`、panic hook、`suspend_terminal` 均在 `LeaveAlternateScreen` **之前**清 9;4/7501（崩溃不留卡住的进度环）；外部编辑器 `resume_terminal` 后置 `last_osc_state = None` 强制重发。
+- **安全**：与 OSC52 同款——零宽终端消费序列，只在 draw 闭包**之外**写（raw stdout 写进 draw 会 desync ratatui 差分缓冲）；不支持的终端忽略未知 OSC，无能力探测成本；headless/rpc 路径不构造 `TerminalGuard`，零序列泄漏。
+- **验证**：`osc_sequences_map_and_dedupe`（字节串精确 + working 去重语义）；`cargo test -p sinocode-cli --bins` 444 通过。
+
+### 9.40 实施状态：/find 交互式搜索 overlay（已完成，待发布）
+
+§9.37 的计数是 `status_flash` 闪现（任意按键清除）。对标 Pi `alt-screen-search.ts`（常驻 i/N + 自带查询输入）升级为真正的 overlay：
+
+- **状态**（`tui.rs` `SearchOverlay { query, cursor }` + `App.search_overlay`）：`/find` **无参**打开（有参保留 `run_search` 即时搜索兼容）；复用 `search_query/search_matches/search_current` 作结果态，故 `render.rs:372-386` 的整行高亮与 Normal 态 n/N 导航零改动。
+- **交互**：逐字 `recompute_search_overlay()`（`chat_doc.search_rows` 线性扫缓存物理行）实时重算 + 跳首处；查询词可含字母 n/N（**跳转改用 ↑↓ / Ctrl+n/N**，避开语义冲突——这是与 Pi 按钮式交互的等价取舍）；Backspace/←→ 按字节边界移动；Enter 关闭保留高亮、Esc/Ctrl+C 全清；其余按键吞掉。
+- **护栏**：`handle_paste` 灌进查询缓冲、`handle_mouse_event` 直接 return（滚轮/拖拽不抢背景定位）——既有 picker 只拦键盘，这是文本输入模态必须补的洞。
+- **渲染**（`render.rs` `render_search_overlay`）：对话区底部居中的 3 行浮动框（`Clear` + `Block`），`/ {query}▌  i/N  · ↑↓ · Ctrl+n/N · Enter · Esc`；0 命中时计数标红。
+- **验证**：`find_overlay_live_recompute_and_keys`（逐字重算/字母 n 可输入/↑↓ 循环/Enter 保留/Esc 清除）、`find_overlay_captures_paste_and_blocks_mouse`、`render_tests::search_overlay_renders_counter_and_query`。
+
+### 9.41 实施状态：全屏会话树浏览器（P2 第一刀，已完成，待发布）
+
+对标 Pi `tree-selector.ts`（全屏树 + type-to-search + 光标保持）。此前 `/tree` 往对话里塞大段文本树、`/sessions` 无搜索：
+
+- **新模块** `tui/session_tree.rs`（纯逻辑，约 380 行含测试）：`flatten_tree` 按 `parent_session_id` 构树（悬空父节点升级为根、`visited` 防环、根/子均按 `updated_at` 降序、连接符 `├─`/`└─`）；`SessionTreeBrowser` 提供 type-to-search（title/id/model，大小写不敏感）、**过滤后按选中 id 恢复光标**（Pi 同款 UX）、折叠/展开、上下移动。
+- **接线**：`/tree` 无参 → `tokio::spawn` 读 `SessionStore::list()` → `AppEvent::SessionTreeReady` → 全屏浏览器（当前会话画 ● 且初始光标落其上）；`/tree --text` 保留旧文本树。`handle_session_tree_key` 在 picker 之前拦截；Enter 复用 `spawn_load_session_into`（与 `/resume` 同路径）；paste 进搜索串、鼠标被吞。
+- **渲染**（`render.rs` `render_session_tree`）：整屏 `Clear` + `Block`，顶部搜索行（查询词 + N 个会话）、中部树形行（缩进 + 展开箭头 + 短 ID + 消息数 + 标题，当前会话反色/绿标）、底部键位提示；视口按 cursor 现算（渲染层只读）。
+- **刻意不做**（登记后置）：消息正文搜索（`SessionMetadata` 无正文，需 N 次 `store.load` 建索引）、fork-at-message、分支 rename/delete、预览面板——Pi 的 `tree-selector.ts` 1,439 行，本批只取「浏览 + 搜索 + 树形」基本盘。
+- **验证**：`session_tree::tests` 8 项（排序/缩进、悬空父、防环、折叠、type-to-search 光标保持、元数据匹配、move_cursor 夹取、当前会话初始光标）；`tui::tests` 2 项（事件打开→过滤→选中→Esc、paste/鼠标护栏）；`render_tests::session_tree_renders_fullscreen_with_search_line`。`cargo test -p sinocode-cli --bins` 444 通过 / 0 失败。
+
 ---
 
 ## 10. 工程化：CI、评测、发布与供应链
@@ -1503,6 +1591,15 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 | 路径白名单只有授权没有撤销 | **已收口**（§9.30）：`ToolContext::unallow_path` 归一化语义匹配（`sinocode-tools/src/types.rs:1523`）、`/permissions paths` 列表 + remove（`slash/handlers.rs:222`） |
 | 连接错误不带原因（reqwest 顶层 Display 只说 error sending request） | **已收口**（§9.31）：`HttpError` Display 走 `format_error_chain` 沿 source 链下探 5 层（`sinocode-models/src/error.rs:89`，`ERROR_CHAIN_DEPTH:82`） |
 | 恰达结果上限误报「may be truncated」 | **已收口**（§9.32）：fallback 三处断点改 `> MAX` 多探测 1 条（`sinocode-tools/src/executor/list_grep.rs:540,583,595`），超限改确定性「`5000+ matches (limit 5000, 已截断)`」 |
+| 代码块无语法高亮（TUI 整块单色、REPL 整块压暗） | **已收口**（§9.33）：`syntax_highlight.rs` 轻量 tokenizer（17 语言 + Generic，roundtrip 保真钉死）+ `tui/chat_doc.rs` `emit_code_block` + `Theme::code_token_style` 七色 + `formatter.rs` `paint_code` ANSI |
+| HTML 注释原样渲染 | **已收口**（§9.34）：`strip_html_comments_in_line`（跨行状态机，代码块内保留）接进 `chat_doc.rs` 与 `formatter.rs`，对齐 Pi `54280c4ff` |
+| 自管折行无 CJK 标点断点（URL+句号硬折） | **已收口**（§9.35）：`tui/wrap.rs` `is_cjk_break_punct` + `break_at` 升级 `(下标, 是否吃掉)`，标点留行尾（行首禁则），对齐 Pi `fa1685152` |
+| 键位无 SHIFT 维度（Shift+Enter 不可绑定） | **已收口**（§9.36）：`KeyBinding.shift` + `shift+enter` 默认绑 `InsertNewline` + `TerminalGuard` 推 kitty `DISAMBIGUATE_ESCAPE_CODES`（panic hook/Drop 同步 Pop），对齐 Pi `86dc686cf` |
+| 标题栏无 git 分支；/find 无命中计数 | **已收口**（§9.37）：`detect_git_branch`（.git/HEAD + worktree，零进程派生）进标题栏；`/find`/`n`/`N` 走 `status_flash` 报「找到 N 处/第 i / N 处」 |
+| TUI 压缩只有确定性档（无 LLM 语义摘要） | **已收口**（§9.38）：`compact_conversation_direct`（core 无状态 pub async 入口）薄接线 + 确定性 `compact()` 兜底 + `enforce_context_ceiling`；门控保护 ScriptedProvider 测试。Hooks / failover 明确重分类为「引擎归一」而非薄接线 |
+| 无终端程序状态（OSC 9;4 / 7501） | **已收口**（§9.39）：`osc_sequences_for` 纯映射 + 主循环 dirty 分支单点 emit（映射名去重）+ Drop/panic/suspend 清理，draw 闭包之外写 |
+| /find 只有闪现计数、无交互式输入 | **已收口**（§9.40）：`SearchOverlay` 文本输入模态（逐字实时重算 + 常驻 i/N + ↑↓/Ctrl+n/N 跳转 + paste/mouse 护栏），`/find` 无参打开 |
+| /tree 是文本树、/sessions 无搜索 | **已收口第一刀**（§9.41）：`tui/session_tree.rs` 全屏浏览器（树形扁平化 + type-to-search + id 级光标保持 + 折叠），`SessionTreeReady` 事件接线；消息正文搜索/fork-at-message 后置 | |
 
 ---
 
@@ -1536,3 +1633,16 @@ grep -n "Inv-Git add -A\|NoPrune" scripts/publish.ps1
 ---
 
 **报告结束**。本报告只做分析与建议，未修改任何源码；所有行号以 2026-10-24 工作树与 Pi `36be9c612` 为准。
+
+### 第三批复查结论（2026-11-09，TUI 后续路线）
+
+**方法**：三路并行探查（P1 引擎接线、P2 会话树、P3 /find + OSC）逐项核实生产调用点与真实 API 签名，再按「能否薄接线（<~80 行、无签名手术）」分诊，不凭报告措辞动手。
+
+**口径纠正（重要）**：上一批登记的 P1「TUI 无 hooks/failover/LLM 压缩，REPL/GUI 免费获得」经探针核实**不成立**——REPL 也**没有**调 `set_router`/`set_hook_manager`（`repl/setup.rs:234-259` 只 `AgentLoop::new`），只有 GUI 接了；core 的 `circuit_breaker` 是工具失败冷却而非 provider failover。故不能拿 REPL 当薄接线模板。
+
+**本批落地**（§9.38–§9.41）：①**LLM 压缩薄接线**（`compact_conversation_direct` 无状态入口 + 确定性兜底 + ScriptedProvider 门控）；②**终端程序状态 OSC 9;4 / 7501**（纯映射 + 主循环单点 emit + 清理）；③**/find 交互式 overlay**（逐字实时重算 + 常驻 i/N + paste/mouse 护栏）；④**全屏会话树浏览器第一刀**（树形扁平化 + type-to-search + id 级光标保持）。`cargo test -p sinocode-cli --bins` **444 通过 / 0 失败**；全 workspace `--lib --bins` 全绿（cli 444 / core 2373+69+664 / tools 381 / models 256 / plugins 92 / sandbox 37 / evals 3）；fmt 干净；clippy 新增为零（仅剩历史 6 条）；体积棘轮 648 文件通过。
+
+**明确重分类 / 后置**：
+- **P1 引擎归一（单独立项，非薄接线）**：Hooks 的完整语义（Gate 型 deny/modify + 私有 `apply_*_patch`）与 failover（`ModelRouter` 需重写两个 inference helper 与模型解析链）都要求 TUI 委托 `sinocode_core::agent::AgentLoop`，不是局部插入。Observer-only 半接线会造出「项目 hooks 在 TUI 生效」的假象——刻意不做。
+- **P2 会话树余项**：消息正文搜索/预览（N 次 `store.load` 建索引）、fork-at-message、rename/delete、分支摘要。
+- **P3 余项**：`state=done` 短闪 + 能力探测、/find 子串级高亮与查询历史、EditorHost/StatusBar 组件层、REPL 非阻塞输入、会话 v2 B/C、真机投递矩阵。

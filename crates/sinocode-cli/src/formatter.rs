@@ -23,6 +23,12 @@ pub(crate) struct MarkdownFormatter {
     buf: String,
     /// 是否处于代码块内（由 ``` 围栏切换）
     in_code: bool,
+    /// 当前代码块语言（围栏 info 归一化；未识别退化为通用模式）
+    code_lang: crate::syntax_highlight::Lang,
+    /// 代码块跨行高亮状态（块注释、Python 三引号）
+    hl_state: crate::syntax_highlight::HlState,
+    /// HTML 注释跨行状态（`<!--` 未闭合；代码块内不剥离）
+    in_html_comment: bool,
     /// 是否为纯文本模式（stdout 非终端/管道时开启：不输出 ANSI 转义，仅剥离 markdown 符号）
     plain: bool,
     /// 表格排版可用宽度（TTY 取终端宽度；plain 输出不折行）
@@ -53,6 +59,9 @@ impl MarkdownFormatter {
         Self {
             buf: String::new(),
             in_code: false,
+            code_lang: crate::syntax_highlight::Lang::Generic,
+            hl_state: crate::syntax_highlight::HlState::default(),
+            in_html_comment: false,
             plain,
             width: output_width(plain),
             table: TableDraft::None,
@@ -64,6 +73,9 @@ impl MarkdownFormatter {
         Self {
             buf: String::new(),
             in_code: false,
+            code_lang: crate::syntax_highlight::Lang::Generic,
+            hl_state: crate::syntax_highlight::HlState::default(),
+            in_html_comment: false,
             plain: true,
             width,
             table: TableDraft::None,
@@ -151,13 +163,34 @@ impl MarkdownFormatter {
 
         // 代码围栏：切换代码块状态，围栏行本身不打印
         if trim.starts_with("```") || trim.starts_with("~~~") {
+            let was_in_code = self.in_code;
             self.in_code = !self.in_code;
+            if !was_in_code {
+                // 开块：记录语言（`rust,no_run` 取首个 token），重置跨行状态
+                let info = trim.trim_start_matches(['`', '~']).trim();
+                self.code_lang = crate::syntax_highlight::lang_from_fence(info);
+                self.hl_state = crate::syntax_highlight::HlState::default();
+            }
             return String::new();
         }
-        // 代码块内：整体变暗
+        // 代码块内：语法高亮（非终端时退化为整体变暗，保持管道输出干净）
         if self.in_code {
-            return self.paint("\x1b[90m", raw);
+            return self.paint_code(raw);
         }
+        // HTML 注释：整行注释吞掉；行内注释剥离后按剩余内容走常规路径
+        let stripped =
+            crate::syntax_highlight::strip_html_comments_in_line(raw, &mut self.in_html_comment);
+        let raw_owned: String;
+        let raw = if stripped == raw {
+            raw
+        } else {
+            if stripped.trim().is_empty() {
+                return String::new();
+            }
+            raw_owned = stripped;
+            raw_owned.as_str()
+        };
+        let trim = raw.trim_start();
         // 空行
         if trim.is_empty() {
             return String::new();
@@ -172,6 +205,33 @@ impl MarkdownFormatter {
             return String::new();
         }
         self.render_plain(raw)
+    }
+
+    /// 代码块行着色：token → ANSI（语义与 TUI 的 `Theme::code_token_style` 一致）
+    fn paint_code(&mut self, raw: &str) -> String {
+        if self.plain {
+            return self.paint("\x1b[90m", raw);
+        }
+        let lang = self.code_lang;
+        let mut toks: Vec<(crate::syntax_highlight::Tok, String)> = Vec::new();
+        crate::syntax_highlight::highlight_line(lang, raw, &mut self.hl_state, &mut toks);
+        let mut out = String::new();
+        let mut cur = "";
+        for (tok, text) in toks {
+            let ansi = code_token_ansi(tok);
+            if ansi != cur {
+                if !cur.is_empty() {
+                    out.push_str("\x1b[0m");
+                }
+                out.push_str(ansi);
+                cur = ansi;
+            }
+            out.push_str(&text);
+        }
+        if !cur.is_empty() {
+            out.push_str("\x1b[0m");
+        }
+        out
     }
 
     /// 不含表格识别的行渲染（标题/分割线/引用/列表/正文）
@@ -359,6 +419,20 @@ fn is_horizontal_rule(trim: &str) -> bool {
 }
 
 /// 表格排版宽度：TTY 用终端列数；plain（管道/重定向）按自然宽度输出。
+/// 代码 token → ANSI 前缀（与 TUI `Theme::code_token_style` 语义一致）
+fn code_token_ansi(tok: crate::syntax_highlight::Tok) -> &'static str {
+    use crate::syntax_highlight::Tok;
+    match tok {
+        Tok::Comment => "\x1b[90m",
+        Tok::String => "\x1b[32m",
+        Tok::Number | Tok::Const => "\x1b[36m",
+        Tok::Keyword => "\x1b[1;35m",
+        Tok::Fn => "\x1b[1;34m",
+        Tok::Type => "\x1b[1;36m",
+        Tok::Plain | Tok::Punct => "",
+    }
+}
+
 fn output_width(plain: bool) -> usize {
     if plain {
         return usize::MAX;
@@ -421,6 +495,33 @@ mod tests {
         let mut md = MarkdownFormatter::for_test(width);
         let mut out = md.feed(text);
         out.push_str(&md.flush());
+        out
+    }
+
+    /// 非 plain（真实终端）路径：代码高亮 / HTML 注释同源验证
+    fn render_ansi(width: usize, text: &str) -> String {
+        let mut md = MarkdownFormatter::for_test(width);
+        md.plain = false;
+        let mut out = md.feed(text);
+        out.push_str(&md.flush());
+        out
+    }
+
+    /// 剥掉 ANSI 转义，比较纯文本内容
+    fn strip_ansi(s: &str) -> String {
+        let mut out = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                for c2 in chars.by_ref() {
+                    if c2.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
         out
     }
 
@@ -544,5 +645,40 @@ mod tests {
         assert!(out.contains("1. 第一"));
         assert!(out.contains("▍引用"));
         assert!(!out.contains('┌'));
+    }
+
+    #[test]
+    fn code_block_gets_syntax_ansi_on_tty_and_dim_on_plain() {
+        let src = "```rust\nlet x = 1;\n```\n";
+        // 真实终端：关键字/数字各有 ANSI 色
+        let out = render_ansi(60, src);
+        assert!(out.contains("\x1b[1;35mlet\x1b[0m"), "{out:?}");
+        assert!(out.contains("\x1b[36m1\x1b[0m"), "{out:?}");
+        // plain（管道）路径输出无转义的干净纯文本（paint 在 plain 下剥 ANSI）
+        let plain = render(60, src);
+        assert_eq!(plain, "let x = 1;\n", "{plain:?}");
+        // 两种路径的纯文本内容逐字一致（着色不改内容）
+        assert_eq!(strip_ansi(&out), plain);
+    }
+
+    #[test]
+    fn code_block_html_comments_are_literal_content() {
+        // 代码块内的 `<!-- -->` 是字面内容，不剥离
+        let out = render(60, "```text\n<!-- keep me -->\n```\n");
+        assert!(out.contains("<!-- keep me -->"), "{out:?}");
+    }
+
+    #[test]
+    fn html_comments_hidden_inline_and_across_lines() {
+        let out = render(
+            60,
+            "before <!-- note --> after\n<!-- span\nning -->visible\n",
+        );
+        assert!(out.contains("before"), "{out:?}");
+        assert!(out.contains("after"), "{out:?}");
+        assert!(out.contains("visible"), "{out:?}");
+        assert!(!out.contains("note"), "{out:?}");
+        assert!(!out.contains("span"), "{out:?}");
+        assert!(!out.contains("ning"), "{out:?}");
     }
 }

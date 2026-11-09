@@ -1,5 +1,9 @@
 # TUI 提升计划：对标 Pi（`D:\develop\pi`）
 
+> 2026-11-08 批次（第二批，Pi 侧新增 34 个 TUI 提交后的复查）见文末「维护批次」。
+
+
+
 > 依据：对 Pi `packages/tui`（~1.96 万行）与 `packages/coding-agent/src/modes/interactive` 的全量源码
 > 对照 SinoCode `crates/sinocode-cli/src/tui*` 的现状盘点。
 > 状态：`[x]` 已落地，`[ ]` 待实施。每阶段含验收口径，实施后在对应小节追加「实施状态」。
@@ -149,3 +153,69 @@
 **验证**：`cargo test -p sinocode-cli` **210 通过 / 0 失败**（本轮 +9：wheel.rs 6 项判定单测、历史翻页/草稿还原/非空草稿暂存、`/hotkeys` 列表；既有滚动测试随滚轮口径更新为「孤立 1 行」）；clippy 无新增告警；fmt 通过。
 
 **已知边界**：历史持久化到 `~/.sinocode/tui_history.json`（JSON 数组，多行输入原样保留；写入失败静默，不影响输入）；↑↓ 在多行草稿的首/末行也会翻历史（shell 同款，草稿可还原）；滚轮加速仅「auto」模式，行数配置项（Pi `wheelScrollLines`）留待后续。
+
+---
+
+## 维护批次：TUI 对标第二批（2026-11-08，Pi 2026-10-24→11-04 增量 + 全量复查）
+
+> 背景：Pi 侧自上一批基线（2026-10-24）新增 34 个 TUI 相关提交（v1.5.0 发布，`e88525506`）。
+> 本次全量重扫 `packages/tui`（约 2.0 万行 / 45 测试文件）与 `packages/coding-agent/src/modes/interactive`
+> （约 2.4 万行），并逐项核实本项目 TUI 的接线状态（报告唯一依据：deep-dive §9.33–§9.37 + §13.7）。
+
+### 强项核实（本项目 TUI 相对 Pi 仍然领先/持平的，防回退清单）
+
+| 维度 | 本项目 | Pi 对照 |
+|---|---|---|
+| 审批体系 | 四键（y/a/s/p/c/n）+ specifier 级 `[c]` + 路径粒度 `[p]` + 持久化 `[s]` + `/permissions` 撤销 + 沙箱二次审批 | Pi 仅 trust-selector + OAuth 对话框，**无逐工具审批 UI** |
+| diff 消费 | 卡片内联着色 diff + 默认可见 + diff 面板跟随聚焦 + Ctrl+O 全量切换 | Pi 仅 diff.ts 渲染器 |
+| 任务图面板 | TaskGraphPanel + watch 增量推送 | Pi 无对应物 |
+| 检查点 | /checkpoints /rewind /undo /redo 对话与文件双回滚 | Pi 无（靠会话 fork） |
+| 命令目录 | 97 条目录驱动（/help、补全、分发同源）| 分散在 slash-commands |
+| 输入历史 | 持久化 `~/.sinocode/tui_history.json` | in-memory 100 条 |
+| 表格排版 | 管道表格整块排版（TUI 边框 / REPL ANSI）| GFM 表格（相当）|
+| CJK 工程 | 自管折行 + 宽度快照 200+ 测试 | wrap-ansi（相当）|
+| steer/follow-up | steer 注入（工具边界）+ 队列可见可取回 | 相当（队列面板更丰富）|
+
+### 本批落地（对齐 Pi 2026-10-24→11-04 增量，详见 deep-dive §9.33–§9.37）
+
+1. **代码块语法高亮**（Pi highlight.js + `0f21a3319` 块缓存）：`syntax_highlight.rs` 轻量 tokenizer（17 语言 + Generic，roundtrip 保真）接进 TUI `chat_doc` 与 REPL `formatter`，主题 7 语义色明暗两套；**这是本批最大用户可见差距**。
+2. **HTML 注释隐藏**（Pi `54280c4ff`）：跨行状态机，两前端共用，代码块内保留为字面内容。
+3. **wrap CJK 标点断点**（Pi `fa1685152`）：全角闭合标点后可断、标点留行尾；「URL。谢谢」不再硬折。
+4. **SHIFT 修饰 + Shift+Enter + kitty 协议**（Pi `86dc686cf`）：`KeyBinding.shift`（字符键忽略 SHIFT 防大写别名失灵）+ 默认 `shift+enter` 换行 + `TerminalGuard` 推 `DISAMBIGUATE_ESCAPE_CODES`（panic/Drop 同步 Pop；不支持的终端无害回退）。
+5. **状态可见性**（Pi footer.ts / alt-screen-search i/N）：标题栏 git 分支（零进程派生，worktree 兼容）；`/find` 命中计数闪现。
+
+验证：`cargo test -p sinocode-cli --bins` **428 通过 / 0 失败**（+13：syntax_highlight 17 项含在此前计数、formatter 4、keymap 3、chat_doc 2、git/find 2）；clippy 新增为零（仅剩历史 6 条）；fmt 干净。
+
+### 复查后的剩余差距（本轮不做，按优先级登记）
+
+- **P1（引擎级，单独立项）**：TUI 的 `run_agent_loop` 是第二套引擎实现——**无 hooks**（项目 hooks/插件在 TUI 不生效）、**无 failover/retry/熔断**（启动时解析单 provider，流式失败仅一次非流式回退）、**压缩只有确定性档**（core 的 LLM 压缩路径未接）。Pi 的 TUI 是 AgentSession 薄客户端，所有引擎能力白得。这是「手写循环天花板」的根因，改动面大（`tui.rs` 5,123 行），须与 GUI/REPL 的引擎归一一起立项。
+- **P2（会话/选择器）**：Pi `tree-selector.ts`（1,439 行）全屏会话树浏览器（type-to-search、分支摘要、fork at message）；本项目 `/tree` 是文本渲染。Pi `session-selector-search.ts` 分层搜索（token/regex/phrase + 消息正文）；本项目 `/sessions` 无搜索。
+- **P3（终端集成）**：OSC 9;4 任务栏进度、OSC 7501 program status（Pi 把 agent 状态映射到终端标签页）；本项目无。`/find` 可升级为 Pi 式 overlay（i/N 按钮、高亮当前命中更强）。
+- **P3（延后项不变）**：EditorHost/StatusBar 组件级抽象（§9.2 #5 余项）；REPL 非阻塞输入（§9.5 边界）；会话 v2 B/C。
+- **刻意不做（维持 §9.3 定案）**：LaTeX、终端图片（kitty/sixel）、Mermaid、完整主题 schema——投入产出比低，GUI 主界面已覆盖富内容场景。
+
+---
+
+## 维护批次：TUI 对标第三批（2026-11-09，后续路线）
+
+> 背景：用户「继续后续路线」。先三路并行探查 P1 引擎接线 / P2 会话树 / P3 /find+OSC，
+> 结论见 deep-dive §9.38–§9.41 与 §11「第三批复查结论」。**口径纠正**：上一批说的
+> 「REPL 免费获得 hooks/router」不成立（探针核实 REPL 也没接 `set_router`/
+> `set_hook_manager`，只有 GUI 接了）；core 的 `circuit_breaker` 是工具失败冷却而非
+> provider failover。上面的「复查后的剩余差距」是**第二批快照**，以本节为准。
+
+### 本批落地（四项）
+
+1. **P1-a LLM 语义压缩**（§9.38）：`compact_conversation_direct`（core 无状态 pub async 入口）薄接线，确定性 `compact()` + `enforce_context_ceiling` 兜底；`run_agent_loop` 加 `llm_compaction_enabled` 门控，8 处 ScriptedProvider 测试显式关闭（脚本只编排主回合响应）。**Hooks / Failover 明确不做**（重分类为引擎归一，非局部插入）。
+2. **P3-b 终端程序状态**（§9.39）：OSC 9;4（任务栏进度）+ OSC 7501（标签状态）纯映射，主循环 dirty 分支单点 emit（映射名去重：Generating↔ToolCalling 同为 working），Drop/panic hook/suspend 清理；draw 闭包之外写，与 OSC52 同款安全口径。
+3. **P3-a /find 交互式 overlay**（§9.40）：`SearchOverlay` 文本输入模态（逐字实时重算 + 常驻 i/N），跳转改用 ↑↓/Ctrl+n/N 让字母 n/N 可输入；paste 进查询缓冲、鼠标被吞；`/find` 无参打开，有参兼容旧即时搜索。
+4. **P2 全屏会话树浏览器**（§9.41）：新模块 `tui/session_tree.rs`（纯逻辑：树形扁平化 + 悬空父/防环 + type-to-search + id 级光标保持 + 折叠）；`/tree` 无参 → `SessionTreeReady` → 全屏渲染；`/tree --text` 保留旧文本树。Enter 复用 `spawn_load_session_into`。
+
+验证：`cargo test -p sinocode-cli --bins` **444 通过 / 0 失败**（本批 +16：session_tree 8、LLM 门控 1、OSC 1、/find 3、会话树 2、render 快照 1）；全 workspace `--lib --bins` 全绿（cli 444 / core 2373+69+664 / tools 381 / models 256 / plugins 92 / sandbox 37 / evals 3）；`cargo fmt --all -- --check` 干净；clippy 新增为零（仅剩历史 6 条）；体积棘轮 648 文件通过。
+
+### 本批后的剩余路线（更新版，取代上面的第二批快照）
+
+- **P1 引擎归一**（最大项，单独立项）：TUI 委托 `sinocode_core::agent::AgentLoop`，一次性拿到 hooks（含 Gate deny/modify）、ModelRouter failover、provider_health 冷却、PrepareNextTurn 等全部引擎能力。前置：把 `run_agent_loop` 的 15 个参数收敛成 `AgentLoop` 配置 + 事件适配层；`main.rs:746` 的「router 折成单 provider」删除。这是「手写循环天花板」的根因。
+- **P2 会话树深化**：消息正文索引（N 次 `store.load` 后台建）、fork-at-message、分支 rename/delete、预览面板。
+- **P3**：`state=done` 短闪 + 终端能力探测、/find 子串级高亮、EditorHost/StatusBar、REPL 非阻塞、真机投递矩阵。
+- **刻意不做**：Observer-only hooks 半接线（会造成「hooks 在 TUI 生效」的假象）、failover 局部塞 `ModelRouter`（架构不匹配）。

@@ -131,6 +131,16 @@ pub(super) fn ui(f: &mut Frame, app: &App) -> FrameInfo {
         render_model_picker(f, f.area(), app);
     }
 
+    // 搜索 overlay（/find 无参）：最上层的紧凑浮动条，贴在对话区底部
+    if app.search_overlay.is_some() {
+        render_search_overlay(f, f.area(), app);
+    }
+
+    // 全屏会话树浏览器（/tree）：覆盖整个 frame，最后画 = 最上层
+    if app.session_tree.is_some() {
+        render_session_tree(f, f.area(), app);
+    }
+
     // 对话区几何：可见行数（render_chat_area 的同一口径：减掉边框）+ 内容矩形
     let chat_area = left_layout[1];
     FrameInfo {
@@ -282,6 +292,18 @@ fn render_title_bar(f: &mut Frame, area: Rect, app: &App) {
         Span::raw(" │ "),
         Span::styled(project_label, Style::default().fg(Color::DarkGray)),
     ]);
+    // git 分支（启动时从 .git/HEAD 读一次）：Pi 的 footer 也带 branch
+    let title = if let Some(branch) = &app.git_branch {
+        let mut spans = title.spans;
+        spans.push(Span::raw(" ⎇ "));
+        spans.push(Span::styled(
+            branch.clone(),
+            Style::default().fg(Color::DarkGray),
+        ));
+        Line::from(spans)
+    } else {
+        title
+    };
 
     // 整条标题栏统一压暗（span 自带的前景色/修饰在此之上叠加）
     let paragraph = Paragraph::new(title).style(
@@ -1715,4 +1737,171 @@ fn render_model_picker(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Clear, picker_box);
     f.render_widget(block, picker_box);
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// 搜索 overlay（`/find` 无参，对标 Pi `alt-screen-search.ts` 的常驻 i/N）
+///
+/// 贴在对话区底部的单行浮动条：`/ {query}▌  i/N  · ↑↓ · Enter · Esc`。
+/// 复用 `render_chat_area` 已有的整行高亮（search_current 更强），本函数
+/// 只负责输入框与计数，不碰背景行。先 `Clear` 再画，避免聊天行透出来。
+fn render_search_overlay(f: &mut Frame, area: Rect, app: &App) {
+    let Some(overlay) = app.search_overlay.as_ref() else {
+        return;
+    };
+    let bar_w = area.width.min(72);
+    let bar_h = 3u16;
+    if area.height < 5 || area.width < 12 {
+        return;
+    }
+    let x = area.x + (area.width.saturating_sub(bar_w)) / 2;
+    // 底部往上留 2 行（快捷栏 1 行 + 1 行呼吸），覆盖输入框上方
+    let y = area.y + area.height.saturating_sub(bar_h + 2);
+    let box_area = Rect::new(x, y, bar_w, bar_h);
+
+    let n = app.search_matches.len();
+    let counter = if n == 0 {
+        "0/0".to_string()
+    } else {
+        format!("{}/{}", app.search_current + 1, n)
+    };
+    // 查询文本按显示宽度裁剪，留位置给计数与提示（hint 按 Unicode 显示列算）
+    let hint = "  · ↑↓跳转 · Ctrl+n/N · Enter · Esc";
+    let prefix = " / ";
+    let fixed = prefix.width()
+        + 1 /* 光标 ▌ */
+        + 1 /* 空格 */
+        + counter.width()
+        + hint.width()
+        + 4 /* 边框 + 余量 */;
+    let budget = (bar_w as usize).saturating_sub(fixed);
+    let q = clip_display_width(&overlay.query, (budget.max(4)) as u16);
+    let no_match = n == 0 && !q.is_empty();
+
+    let line = Line::from(vec![
+        Span::styled(prefix, Style::default().fg(Color::Cyan)),
+        Span::styled(q, Style::default().fg(Color::White)),
+        Span::styled("▌", Style::default().fg(Color::Yellow)),
+        Span::raw(" "),
+        Span::styled(
+            counter,
+            Style::default()
+                .fg(if no_match { Color::Red } else { Color::Yellow })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(hint, Style::default().fg(Color::DarkGray)),
+    ]);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" 搜索（实时） ")
+        .style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(box_area);
+    f.render_widget(Clear, box_area);
+    f.render_widget(block, box_area);
+    f.render_widget(Paragraph::new(line), inner);
+}
+
+/// 全屏会话树浏览器（`/tree`，对标 Pi `tree-selector.ts`）
+///
+/// 布局：顶部一行「搜索: {query} (N 个会话)」+ 树形列表 + 底部键位提示。
+/// 只读绘制：视口滚动按 cursor 现算（不 mutate App，符合组件纪律）。
+/// 先 `Clear` 整屏再画，避免主布局透出来。
+fn render_session_tree(f: &mut Frame, area: Rect, app: &App) {
+    let Some(tree) = app.session_tree.as_ref() else {
+        return;
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" 会话树（输入即搜索） ")
+        .style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(area);
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+
+    if inner.height < 3 {
+        return;
+    }
+    // 顶行：搜索词 + 计数；底行：键位提示；中间是列表
+    let head = Rect::new(inner.x, inner.y, inner.width, 1);
+    let foot_y = inner.y + inner.height - 1;
+    let foot = Rect::new(inner.x, foot_y, inner.width, 1);
+    let list = Rect::new(
+        inner.x,
+        inner.y + 1,
+        inner.width,
+        inner.height.saturating_sub(2),
+    );
+
+    let head_line = Line::from(vec![
+        Span::styled(" 搜索: ", Style::default().fg(Color::Cyan)),
+        Span::styled(
+            if tree.query.is_empty() {
+                "（输入标题/ID/模型过滤）".to_string()
+            } else {
+                tree.query.clone()
+            },
+            Style::default().fg(Color::White),
+        ),
+        Span::styled("▌", Style::default().fg(Color::Yellow)),
+        Span::raw("  "),
+        Span::styled(
+            format!("{} 个会话", tree.rows.len()),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ]);
+    f.render_widget(Paragraph::new(head_line), head);
+
+    let viewport = list.height as usize;
+    // 视口顶部：按 cursor 现算（渲染层只读，不 mutate App）
+    let scroll_top = if tree.cursor >= viewport && viewport > 0 {
+        tree.cursor + 1 - viewport
+    } else {
+        0
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    for (i, row) in tree.rows.iter().enumerate().skip(scroll_top).take(viewport) {
+        let selected = i == tree.cursor;
+        let is_current = app.session_id.as_deref() == Some(row.meta.id.as_str());
+        // 树形缩进：每层 3 列（与连接符 `├─`/`└─` 的 2 列 + 1 空格对齐）
+        let indent = "│  ".repeat(row.depth);
+        let marker = if is_current { "● " } else { "  " };
+        let expand = if !row.has_children {
+            "  "
+        } else if row.expanded {
+            "▾ "
+        } else {
+            "▸ "
+        };
+        let id_short: String = row.meta.id.chars().take(8).collect();
+        let title = row.meta.title.as_deref().unwrap_or("(无标题)");
+        let count = format!("[{} 条]", row.meta.message_count);
+        let text = format!(
+            "{}{}{}{}{} {} {}",
+            marker, indent, row.connector, expand, id_short, count, title
+        );
+        let text = clip_display_width(&text, list.width);
+        let style = if selected {
+            Style::default()
+                .fg(Color::Cyan)
+                .bg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD)
+        } else if is_current {
+            Style::default().fg(Color::Green)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::from(vec![Span::styled(text, style)]));
+    }
+    if tree.rows.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  （无匹配会话）",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    f.render_widget(Paragraph::new(lines), list);
+
+    let foot_line = Line::from(vec![Span::styled(
+        " ↑↓/PgUp/PgDn 导航 · Home/End 首尾 · ←/→ 折叠展开 · Enter 载入 · Esc 退出 ",
+        Style::default().fg(Color::DarkGray),
+    )]);
+    f.render_widget(Paragraph::new(foot_line), foot);
 }
