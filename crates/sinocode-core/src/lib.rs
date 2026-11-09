@@ -123,6 +123,11 @@ pub use agent::{
     AgentStreamEvent, ApprovalDecision, ComplexityIssue, PlannedStep, ReviewDimension, ReviewIssue,
     ReviewResult, RunSingleResult, SessionStats, SimplifyResult, SimplifySuggestion,
 };
+// 引擎归一 B0：唯一装配口（四前端共用）
+pub use agent::builder::{
+    build_engine, fork_router, gated_direct_chat, gated_lightweight_chat,
+    gated_lightweight_chat_stream, EngineSpec,
+};
 pub use agent_checkpoint::{
     global_checkpoint_manager, AgentCheckpoint, AgentCheckpointManager, CheckpointConfig,
     CheckpointSummary, CheckpointType,

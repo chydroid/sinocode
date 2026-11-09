@@ -14,7 +14,7 @@ use sinocode_core::agent_mode::AgentMode;
 use sinocode_core::checkpoint::CheckpointManager;
 use sinocode_core::slash_commands::{build_prompt as build_slash_prompt, SlashCommand};
 use sinocode_models::provider::ModelProvider;
-use sinocode_models::router::{ModelRouter, AUTO_MODEL_SELECT};
+use sinocode_models::router::AUTO_MODEL_SELECT;
 use sinocode_models::types::{ChatMessage as ModelChatMessage, ChatRequest};
 
 use crate::commands::util::get_project_root;
@@ -467,7 +467,10 @@ pub(crate) async fn send_message(
     // core 审批分支的「允许该路径」会写这份文件；不读回来就等于授权只在当次会话有效
     agent.load_path_allowlist().await;
 
-    // 设置路由器
+    // 设置路由器（引擎归一 B1）：原手抄的 ~40 行「new + 遍历 provider + 复制
+    // config/fallback + set_user_override」收编进 core 的 fork_router。
+    // state.router 在 rebuild_router 里已带上 fallback_models / RouterConfig，
+    // ModelRouter::clone 会一并保留；只额外设置本轮 user_override。
     {
         let router = state.router.read().await;
         tracing::info!(
@@ -477,36 +480,14 @@ pub(crate) async fn send_message(
             router.default_provider_name()
         );
         if router.provider_count() > 0 {
-            // 克隆路由器供 AgentLoop 使用
-            let mut cloned_router = ModelRouter::new();
-            for name in router.list_providers() {
-                if let Some(p) = router.get_provider(name) {
-                    cloned_router.add_provider(name.to_string(), p.clone(), None);
-                }
+            // 保持与原实现一致：前端传具体模型或 AUTO_MODEL_SELECT 都原样作为
+            // user_override（后者在 router.route() 里进 route_auto_select 分支）。
+            // 未指定模型（None）时不设置，让 auto-select/默认配置生效。
+            let override_model = model.as_deref();
+            if let Some(m) = override_model {
+                tracing::info!("已设置路由器 user_override 为用户选择的模型: {}", m);
             }
-            // 设置默认提供商
-            if let Some(default_name) = router.default_provider_name() {
-                cloned_router.set_default_provider(default_name.to_string());
-            }
-            // 复制 state router 的 RouterConfig（避免使用默认的 GPT 模型名，
-            // 否则当 user_override 未设置时自动路由会因找不到 gpt-5-mini 等模型而失败）
-            let state_config = router.router_config().clone();
-            cloned_router.set_router_config(state_config);
-            // 设置模型回退链（从配置中读取）
-            let config = state.config.read().await;
-            if !config.general.fallback_models.is_empty() {
-                cloned_router.set_fallback_models(config.general.fallback_models.clone());
-            }
-            drop(config);
-            // 如果前端指定了模型，设置 user_override 让路由器优先使用该模型
-            if let Some(ref model_name) = model {
-                cloned_router.set_user_override(Some(model_name.clone()));
-                tracing::info!(
-                    "已设置路由器 user_override 为用户选择的模型: {}",
-                    model_name
-                );
-            }
-            agent.set_router(cloned_router);
+            agent.set_router(sinocode_core::fork_router(&router, override_model));
         }
     }
 
@@ -629,6 +610,14 @@ pub(crate) async fn send_message(
             agent.set_skills_metadata(plugin_runtime.skill_metadata_summary());
         }
     }
+
+    // 引擎归一 B1：主路径的构造不变量自检。router 可能因为「未配置任何
+    // provider」而合法为空，hook_manager 则必须恒已注入；漏接 = Gate
+    // deny/modify 全失效且无报错，是历史上最隐蔽的盲区。
+    debug_assert!(
+        agent.has_hook_manager(),
+        "send_message 构造的 AgentLoop 必须注入 HookManager"
+    );
 
     // 加载已有对话历史到 Agent（解决"上下文没有记忆"问题）
     // 每次 send_message 创建新 AgentLoop，必须将 current_messages 传入
@@ -1911,6 +1900,34 @@ pub(crate) struct HealthCheckResult {
     pub(crate) model: Option<String>,
 }
 
+/// 引擎归一 B1：GUI 一次性文本调用的统一直连口。
+///
+/// 这些调用（health_check / optimize_prompt / legacy chat / inline / recap 等）
+/// 历史上直接 `provider.chat` 或 `router.route_and_chat`，完全绕过 PrepareRequest
+/// Gate deny/modify。按用户决策 2「纳入」，全部收敛到 core 的
+/// `gated_lightweight_chat`（复用同一套 hook 判定 + ModelRouter failover），
+/// 但不跑工具循环、不落会话历史。连通性探测属于运维探针，仍由前端自行
+/// 直连（避免被策略钩子误拦导致「模型其实可用却显示未连接」），不调本函数。
+pub(crate) async fn gated_gui_chat(
+    state: &Arc<AppState>,
+    request: ChatRequest,
+) -> Result<sinocode_models::types::ChatResponse, String> {
+    let router = state.router.read().await;
+    if router.provider_count() == 0 {
+        return Err("未配置任何模型提供商".to_string());
+    }
+    let hook_manager = state.plugin_runtime.read().await.hook_manager().clone();
+    let session_id = state.current_session_id.read().await.clone();
+    sinocode_core::gated_lightweight_chat(
+        &router,
+        Some(&hook_manager),
+        session_id.as_deref(),
+        request,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
 /// 连接健康检查
 ///
 /// 尝试使用 provider 发送一个最小请求，验证 API 连接是否可用。
@@ -2009,7 +2026,18 @@ pub(crate) async fn health_check(
                 // 因为它们对极小 max_tokens 有限制或存在 bug。
                 // 改为 10，与 provider_doctor.rs 中的测试一致，确保兼容性。
                 .with_max_tokens(10);
-            match provider.chat(request).await {
+            // 引擎归一 B1：运维探针同样纳入 PrepareRequest Gate，但保持
+            // 「只探测这个 provider」的语义（不走 failover，见 gated_direct_chat）。
+            let hook_manager = state.plugin_runtime.read().await.hook_manager().clone();
+            let session_id = state.current_session_id.read().await.clone();
+            match sinocode_core::gated_direct_chat(
+                &provider,
+                Some(&hook_manager),
+                session_id.as_deref(),
+                request,
+            )
+            .await
+            {
                 Ok(resp) => {
                     // R21-FIX-003: 判断"连接是否可用"应以是否成功拿到合法的模型响应为准，
                     // 而不是要求返回的正文非空。推理类模型在 max_tokens 较小（如 ping）
@@ -2115,7 +2143,8 @@ pub(crate) async fn optimize_prompt(
         ],
     );
 
-    match provider.chat(request).await {
+    // 引擎归一 B1：走统一直连口，补 PrepareRequest Gate deny/modify + failover。
+    match gated_gui_chat(&state, request).await {
         Ok(response) => {
             let optimized = response
                 .choices
@@ -2151,7 +2180,8 @@ pub(crate) async fn chat(
     let model = request.model.unwrap_or_else(|| "default".to_string());
     let chat_request = ChatRequest::new(&model, vec![ModelChatMessage::user(&request.message)]);
 
-    match router.route_and_chat(&request.message, chat_request).await {
+    // 引擎归一 B1：兼容旧前端接口也纳入 Gate 管控 + failover。
+    match gated_gui_chat(&state, chat_request).await {
         Ok(response) => {
             let reply = response
                 .choices

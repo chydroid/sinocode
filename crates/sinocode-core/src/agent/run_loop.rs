@@ -300,6 +300,20 @@ impl AgentLoop {
         mut self,
         user_message: String,
     ) -> CoreResult<(AgentOutput, Vec<ChatMessage>)> {
+        self.run_turn(user_message).await
+    }
+
+    /// 引擎归一 B2：**可复用实例**的完整 FSM 入口（全 hooks + router + 审批 +
+    /// 压缩 + 事件流），对标 `run()` 但借 `&mut self`，不消费引擎。
+    ///
+    /// 长生命周期宿主（REPL）此前只能用 `run_single`（扁平循环、只有 2 个 hook、
+    /// 无 router/failover）；有了本方法即可与 GUI 共用同一条 `run_inner` 主循环，
+    /// 又无需每轮重建 AgentLoop（避免 ~30 个 setter 的跨轮状态搬运）。
+    /// `run()` 保留消费式签名给 GUI/evals，二者共用下面的任务图/事件收口。
+    pub async fn run_turn(
+        &mut self,
+        user_message: String,
+    ) -> CoreResult<(AgentOutput, Vec<ChatMessage>)> {
         // A1 任务图接线：创建与收口**成对**放在最外层。
         //
         // 为何不散在主循环里：`run_inner` 有十余条提前退出路径（取消、总超时、
@@ -354,7 +368,26 @@ impl AgentLoop {
         // `AbortRequested` 只置标志、不改状态（终态仍由下面的 `Outcome` 收口），
         // 因此不会与 `Terminal` 迁移冲突。
         let abort_requested = cancel.is_cancelled();
+
+        // 引擎归一 B0：按需在终态回灌权威历史（供 TUI/Server 这类「展示级 +
+        // 权威级双副本」前端整体替换）。event_tx 必须在 run_inner 消费 self
+        // 之前克隆出来；放在外层统一发一次，覆盖正常/错误/取消等全部退出路径，
+        // 不逐分支漏发。默认关闭，见 AgentLoopConfig.emit_messages_synced。
+        let sync_tx = self
+            .config
+            .emit_messages_synced
+            .then(|| self.event_tx.clone());
+
         let result = self.run_inner(user_message).await;
+
+        if let (Some(tx), Ok((_, messages))) = (sync_tx.as_ref(), &result) {
+            // archived 由前端按 CompactionPerformed 事件自行累积（core 只发截断
+            // 快照，不重复搬运整份历史）；这里留空不影响历史替换语义。
+            let _ = tx.try_send(AgentStreamEvent::MessagesSynced {
+                messages: messages.clone(),
+                archived: Vec::new(),
+            });
+        }
 
         if let (Some(sink), Some(task_id)) = (sink, task_id) {
             if abort_requested || cancel.is_cancelled() {
@@ -387,9 +420,14 @@ impl AgentLoop {
         result
     }
 
-    /// `run` 的主体（历史上就是 `run`）：创建/收口已上提到外层 `run`。
+    /// `run` / `run_turn` 共用的主体（历史上就是 `run`）：创建/收口已上提到外层。
+    ///
+    /// 引擎归一 B2：改为 `&mut self`，使长生命周期宿主（REPL）可以用
+    /// `run_turn()` 跑完整 FSM（全 hooks + router + 审批 + 压缩）而不必消费引擎。
+    /// 各退出点由 `mem::take` 改为 `clone()`——返回历史不再抽空内部消息，
+    /// 下一轮可继续复用同一实例。
     async fn run_inner(
-        mut self,
+        &mut self,
         user_message: String,
     ) -> CoreResult<(AgentOutput, Vec<ChatMessage>)> {
         info!("Agent Loop 开始运行，用户消息: {:?}", user_message);
@@ -733,7 +771,7 @@ impl AgentLoop {
                     .await;
                 return Ok((
                     AgentOutput::Error("推理已被用户取消".to_string()),
-                    std::mem::take(&mut self.messages),
+                    self.messages.clone(),
                 ));
             }
 
@@ -774,7 +812,7 @@ impl AgentLoop {
                         "Agent 连续 {}s 无有效产出（超过总超时 {}s），任务已停止。",
                         inactivity_secs, self.config.agent_timeout_secs
                     )),
-                    std::mem::take(&mut self.messages),
+                    self.messages.clone(),
                 ));
             }
 
@@ -831,7 +869,7 @@ impl AgentLoop {
                         "模型连续 {}s 既无正文输出也无有效工具产出（疑似卡死或无法连接），已自动停止。",
                         wall_no_content_secs
                     )),
-                    std::mem::take(&mut self.messages),
+                    self.messages.clone(),
                 ));
             }
 
@@ -885,7 +923,7 @@ impl AgentLoop {
                         "模型连续 {} 次迭代未输出实际内容（仅思考/工具调用），已自动停止。",
                         consecutive_no_content_iterations
                     )),
-                    std::mem::take(&mut self.messages),
+                    self.messages.clone(),
                 ));
             }
 
@@ -968,10 +1006,7 @@ impl AgentLoop {
                             // v1.0.447：提前退出也要收口，别让占位停在「后台执行中」
                             self.settle_all_async_tools("任务已停止，不再等待后台任务")
                                 .await;
-                            return Ok((
-                                AgentOutput::Text(notice),
-                                std::mem::take(&mut self.messages),
-                            ));
+                            return Ok((AgentOutput::Text(notice), self.messages.clone()));
                         }
 
                         error!("Inferring 步骤失败: {}", msg);
@@ -1198,7 +1233,7 @@ impl AgentLoop {
                                     "模型连续 {}s 未输出实际内容（仅思考/工具调用），已自动停止。",
                                     no_content_timeout_secs
                                 )),
-                                std::mem::take(&mut self.messages),
+                                self.messages.clone(),
                             ));
                         }
                     }
@@ -1271,7 +1306,7 @@ impl AgentLoop {
                                 .await;
                             return Ok((
                                 AgentOutput::Error(format!("{}，已自动停止。", reason)),
-                                std::mem::take(&mut self.messages),
+                                self.messages.clone(),
                             ));
                         }
 
@@ -1687,7 +1722,7 @@ impl AgentLoop {
                         .await;
                     // 返回前保存 context_snapshot
                     self.save_context_snapshot().await;
-                    return Ok((output, std::mem::take(&mut self.messages)));
+                    return Ok((output, self.messages.clone()));
                 }
 
                 AgentState::Error => {
@@ -1735,10 +1770,7 @@ impl AgentLoop {
                         .await;
                     // 返回前保存 context_snapshot
                     self.save_context_snapshot().await;
-                    return Ok((
-                        AgentOutput::Error(err_msg),
-                        std::mem::take(&mut self.messages),
-                    ));
+                    return Ok((AgentOutput::Error(err_msg), self.messages.clone()));
                 }
 
                 AgentState::Idle => {
@@ -1791,7 +1823,10 @@ impl AgentLoop {
                             // v1.0.437：doom_loop 场景下「加入白名单某路径」同样
                             // 表达「允许继续」，走同一批准分支即可
                             // （路径白名单本身已在 WaitingApproval 分支写入）。
-                            | Some(ApprovalDecision::ApprovedWithPath { .. }) => {
+                            | Some(ApprovalDecision::ApprovedWithPath { .. })
+                            // 引擎归一 B0：命令级/会话级放行同样表达「允许继续」。
+                            | Some(ApprovalDecision::ApprovedCommand { .. })
+                            | Some(ApprovalDecision::ApprovedSession) => {
                                 info!("用户批准 doom_loop 继续，清空循环状态");
                                 // 清空 Agent 层循环检测状态
                                 self.state.recent_tool_signatures.clear();
@@ -2101,6 +2136,40 @@ impl AgentLoop {
                                     // 持久化信任列表
                                     if let Err(e) = self.save_trusted_tools().await {
                                         warn!("保存信任工具失败: {}", e);
+                                    }
+                                    self.grant_sandbox_once_for_pending().await;
+                                    self.pending_permission_denied.clear();
+                                    self.handle_event(AgentEvent::UserApproved).await?;
+                                }
+                                Some(ApprovalDecision::ApprovedCommand { command }) => {
+                                    // 引擎归一 B0（对标 TUI `[c]`）：只把用户当下确认的
+                                    // 这一条命令写成 Tool(command) 规则，持久化跨会话生效；
+                                    // 不放宽整个工具名。用于本次执行的放行仍走 approve_once。
+                                    info!("用户批准并持久化放行该命令: {}", command);
+                                    if !command.trim().is_empty() {
+                                        self.add_persistent_command_rule(&command).await;
+                                        self.executor.approve_command_for_session(Some(&command));
+                                    }
+                                    for tc in &self.pending_tool_calls {
+                                        let name = tc.function.name.clone();
+                                        let cmd = extract_pending_command(tc);
+                                        self.approval_grants.push(
+                                            self.executor.approve_once(&name, cmd.as_deref()),
+                                        );
+                                    }
+                                    self.grant_sandbox_once_for_pending().await;
+                                    self.pending_permission_denied.clear();
+                                    self.handle_event(AgentEvent::UserApproved).await?;
+                                }
+                                Some(ApprovalDecision::ApprovedSession) => {
+                                    // 引擎归一 B0（对标 TUI `[a]`）：本会话内同类操作放行，
+                                    // 由执行器 approve_for_session 承载（不撤销、不落盘），
+                                    // 进程退出即失效；不写 trusted_tools / 命令规则。
+                                    info!("用户批准本会话内同类操作（不持久化）");
+                                    for tc in &self.pending_tool_calls {
+                                        let name = tc.function.name.clone();
+                                        let cmd = extract_pending_command(tc);
+                                        self.executor.approve_for_session(&name, cmd.as_deref());
                                     }
                                     self.grant_sandbox_once_for_pending().await;
                                     self.pending_permission_denied.clear();

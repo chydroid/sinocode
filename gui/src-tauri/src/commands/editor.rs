@@ -50,6 +50,10 @@ pub(crate) async fn inline_completion(
 
     let start = std::time::Instant::now();
 
+    // 引擎归一 B1：一次性调用同样过 PrepareRequest Gate deny/modify。
+    let hook_manager = state.plugin_runtime.read().await.hook_manager().clone();
+    let session_id = state.current_session_id.read().await.clone();
+
     // P2-盲区六：优先使用快速模型（Groq > DeepSeek > Ollama），降低补全延迟
     // Groq 推理延迟 ~200ms，DeepSeek ~500ms，Ollama 本地 ~100ms
     let fast_priority = [
@@ -67,7 +71,14 @@ pub(crate) async fn inline_completion(
                             let mut req = chat_request.clone();
                             req.model = first_model.clone();
                             tracing::info!("内联补全使用快速模型: {} / {}", name, first_model);
-                            match provider.chat(req).await {
+                            match sinocode_core::gated_direct_chat(
+                                provider,
+                                Some(&hook_manager),
+                                session_id.as_deref(),
+                                req,
+                            )
+                            .await
+                            {
                                 Ok(response) => {
                                     let completion = response
                                         .choices
@@ -94,9 +105,10 @@ pub(crate) async fn inline_completion(
         }
     }
 
-    // 回退到默认路由（使用主模型）
+    // 回退到默认路由（使用主模型）——引擎归一 B1：纳入 Gate + failover。
     tracing::info!("内联补全回退到默认路由");
-    match router.route_and_chat(&prompt, chat_request).await {
+    drop(router);
+    match crate::commands::chat::gated_gui_chat(&state, chat_request).await {
         Ok(response) => {
             let completion = response
                 .choices
@@ -160,7 +172,9 @@ pub(crate) async fn inline_edit(
         .with_max_tokens(2048)
         .with_temperature(0.3);
 
-    match router.route_and_chat(&prompt, chat_request).await {
+    // 引擎归一 B1：纳入 Gate + failover（仍是单次调用，不走 agent loop）。
+    drop(router);
+    match crate::commands::chat::gated_gui_chat(&state, chat_request).await {
         Ok(response) => {
             let edited = response
                 .choices

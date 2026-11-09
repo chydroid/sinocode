@@ -358,16 +358,15 @@ impl ReplSession {
                 *guard = Some(agent_loop.cancellation_token().clone());
             }
 
-            // 并发执行：run_single 在后台运行，process_agent_events 实时消费事件
-            // Agent 完成后通知事件消费者进入“排空模式”。
-            // 注意：event_tx 在 ToolExecutor 中有 clone，event channel 永远不会收到 None，
-            // 若只等 rx.recv() 会永久阻塞 → 交互模式在“[路由]”后卡死无输出的根因。
-            // 用 done 信号在 run_single 结束时唤醒事件消费并退出。
+            // 引擎归一 B2：改用 run_turn 跑完整 FSM（全 hooks + router/failover +
+            // 审批 + 压缩），与 GUI 共用 run_inner；仍是 &mut self 的可复用实例，
+            // 不需要每轮重建。done 信号在轮次结束时唤醒事件消费并退出。
+            // 注意：event_tx 在 ToolExecutor 中有 clone，event channel 永远不会收到 None。
             let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
             // 使用移除 @image: 标记后的文本（图片已走多模态块注入）
             let user_msg_owned = cleaned_message;
             let agent_handle = tokio::spawn(async move {
-                let result = agent_loop.run_single(user_msg_owned).await;
+                let result = agent_loop.run_turn(user_msg_owned).await;
                 let _ = done_tx.send(());
                 // 将 agent_loop 和结果一起返回，避免丢失
                 (agent_loop, result)
@@ -384,7 +383,7 @@ impl ReplSession {
                 drop(approval_tx);
             }
 
-            // 等待 run_single 完成，取回 agent_loop 和结果
+            // 等待 run_turn 完成，取回 agent_loop 和结果
             let (mut returned_agent_loop, inner_result) = agent_handle
                 .await
                 .map_err(|e| anyhow::anyhow!("Agent 执行异常: {}", e))?;
@@ -395,61 +394,51 @@ impl ReplSession {
                 *guard = None;
             }
 
-            let result = inner_result;
+            match inner_result {
+                Ok((output, messages)) => {
+                    // run_turn 返回的是本轮结束时的历史克隆（不再抽空引擎内部），
+                    // 同时同步进 ReplSession 供 /cost /save 等宿主视图使用。
+                    self.messages = messages;
 
-            match result {
-                Ok(run_result) => {
-                    // 同步 AgentLoop 的对话历史到 ReplSession
-                    self.messages = returned_agent_loop.messages().to_vec();
+                    // 统计来自引擎累计值（session_stats），与 GUI 同源。
+                    let stats = returned_agent_loop.session_stats();
+                    self.total_prompt_tokens = stats.total_input_tokens;
+                    self.total_completion_tokens = stats.total_output_tokens;
 
-                    // 更新 Token 统计：用 agent 累计的输入/输出 token 精确累加，
-                    // 而非把 totals 单值错误地塞入 prompt_tokens（修复 /cost 统计错乱）
-                    self.total_prompt_tokens += run_result.input_tokens;
-                    self.total_completion_tokens += run_result.output_tokens;
-
-                    if !run_result.success {
-                        println!("\n[AgentLoop] 执行未成功: {}", run_result.message);
-                    } else if !content_streamed {
-                        // 仅当推理内容未通过事件流实时输出时，才在此一次性兜底打印，
-                        // 避免与已流式输出的内容重复。
-                        let answer = run_result.message.trim();
-                        if !answer.is_empty() {
-                            println!();
-                            print!("{}", MarkdownFormatter::render_once(answer));
-                            println!();
+                    // 正文已由事件流（Token/InferenceComplete）实时输出；仅当
+                    // 没流式输出时按 AgentOutput 兜底打印一次，避免重复。
+                    if !content_streamed {
+                        if let AgentOutput::Text(text) = &output {
+                            let answer = text.trim();
+                            if !answer.is_empty() {
+                                println!();
+                                print!("{}", MarkdownFormatter::render_once(answer));
+                                println!();
+                            }
+                        } else if let AgentOutput::Error(err) = &output {
+                            println!("\n[AgentLoop] 错误: {}", err);
                         }
                     }
 
-                    // 显示执行统计
-                    if run_result.tool_call_count > 0 {
-                        let secs = run_result.duration_ms as f64 / 1000.0;
-                        println!(
-                            "[AgentLoop] 工具调用: {} 次, Token(入/出/总): {}/{}/{}, 耗时: {:.1}s",
-                            run_result.tool_call_count,
-                            run_result.input_tokens,
-                            run_result.output_tokens,
-                            run_result.tokens_used,
-                            secs
-                        );
-                    }
-
-                    // 将 AgentLoop 放回，并刷新审批 channel
+                    // 将 AgentLoop 放回，并刷新审批 channel（run_turn 可复用实例）
                     self.approval_tx = returned_agent_loop.approval_sender();
                     self.agent_loop = Some(returned_agent_loop);
                 }
                 Err(e) => {
                     println!("\n[AgentLoop] 执行错误: {}", e);
-                    // AgentLoop 执行失败，降级到简化循环重试
-                    println!("[AgentLoop] 降级到简化循环重试...");
-                    // 不放回 AgentLoop，后续使用简化循环
-                    self.approval_tx = None;
-                    return self.process_via_simple_loop(user_message).await;
+                    // 引擎归一 B2：不再降级到无 hooks/router 的简化循环（那会
+                    // 静默绕过 Gate 管控）。直接把引擎放回并带诊断报错，下一轮
+                    // 仍是同一条完整引擎路径。
+                    self.approval_tx = returned_agent_loop.approval_sender();
+                    self.agent_loop = Some(returned_agent_loop);
                 }
             }
             Ok(())
         } else {
-            // 降级：使用简化循环
-            self.process_via_simple_loop(user_message).await
+            // 引擎归一 B2：引擎未装配（配置缺失）时不再降级到第二套手写循环，
+            // 明确报错，避免「hooks/router 静默失效」的假象。
+            println!("[AgentLoop] 核心引擎未装配，无法执行（请检查模型提供商/API Key 配置）");
+            Ok(())
         }
     }
 
@@ -955,6 +944,9 @@ impl ReplSession {
                             }
                         }
                     }
+                    // 引擎归一 B0：ToolCallDelta / MessagesSynced 是给 TUI/Server
+                    // adapter 用的实时展示/回灌事件，REPL 默认收不到；收到也不输出。
+                    _ => {}
                 }
 
                 // 检查是否需要在无输出时显示 spinner
@@ -1061,216 +1053,29 @@ impl ReplSession {
         }
     }
 
-    /// 简化循环执行用户消息（降级方案）
-    ///
-    /// 当 AgentLoop 不可用时使用此方法，
-    /// 流程：
-    /// 1. 添加用户消息到对话历史
-    /// 2. 使用路由器自动选择模型，调用 route_and_chat() 或 route_and_chat_stream()
-    /// 3. 如果响应包含工具调用，执行工具，添加工具结果到对话历史，回到步骤 2
-    /// 4. 如果响应是纯文本，打印并添加到对话历史
-    pub(crate) async fn process_via_simple_loop(
-        &mut self,
-        user_message: &str,
-    ) -> anyhow::Result<()> {
-        // 记录入轮时的历史长度：推理失败回滚时只移除本轮追加的消息，
-        // 避免多轮 Plan Mode 下误删前几轮已累积的 tool_result（此前 pop 只删
-        // 最后一条，可能删错对象导致历史错位、多轮 Plan 审批后执行丢上下文）
-        let history_len_before = self.messages.len();
-        // 添加用户消息
-        self.messages.push(ChatMessage::user(user_message));
-
-        // 显示路由信息
-        if let Ok((provider_name, model_name)) = self.router.route_info(user_message) {
-            println!("[路由] 提供商: {}, 模型: {}", provider_name, model_name);
-        }
-
-        // Agent 循环：推理 → 工具调用 → 推理 → ... 直到无工具调用
-        let mut iteration = 0;
-
-        loop {
-            iteration += 1;
-            if iteration > self.max_tool_iterations {
-                println!(
-                    "\n[警告] 达到最大工具调用迭代次数 ({})，停止循环",
-                    self.max_tool_iterations
-                );
-                break;
-            }
-
-            // 构建推理请求
-            let model = self.current_model.clone();
-            let mut request = ChatRequest::new(&model, self.messages.clone());
-
-            // 附加工具定义
-            if !self.tools.is_empty() {
-                request = request.with_tools(self.tools.clone());
-            }
-
-            // 设置最大输出 Token（使用默认 provider 的配置）
-            let max_tokens = self
-                .router
-                .get_provider(self.router.default_provider_name().unwrap_or(""))
-                .map(|p| p.max_output_tokens())
-                .unwrap_or(4096);
-            request = request.with_max_tokens(max_tokens);
-
-            // 如果启用了扩展思考且提供商支持，附加思考配置
-            if self.extended_thinking.enabled {
-                if let Some(provider) = self
-                    .router
-                    .get_provider(self.router.default_provider_name().unwrap_or(""))
-                {
-                    if provider.supports_extended_thinking() {
-                        request = request.with_extended_thinking(self.extended_thinking.clone());
-                    }
-                }
-            }
-
-            // 尝试路由流式推理
-            let (content, tool_calls) =
-                match self.try_route_stream_inference(user_message, request).await {
-                    Ok(result) => result,
-                    Err(_) => {
-                        // 路由流式失败，尝试路由非流式
-                        match self
-                            .try_route_non_stream_inference(user_message, true)
-                            .await
-                        {
-                            Ok(result) => result,
-                            Err(e2) => {
-                                println!("\n[错误] 模型推理失败: {}", e2);
-                                // 回滚本轮追加的消息（user + 本轮已生成的 assistant/tool_result），
-                                // 避免多轮 Plan 下误留错位历史
-                                self.messages.truncate(history_len_before);
-                                return Ok(());
-                            }
-                        }
-                    }
-                };
-
-            // 将助手响应添加到对话历史
-            let assistant_msg = if tool_calls.is_empty() {
-                ChatMessage::assistant(&content)
-            } else {
-                ChatMessage::assistant_with_tools(&content, tool_calls.clone())
-            };
-            self.messages.push(assistant_msg);
-
-            // 如果没有工具调用，打印最终回复并结束
-            if tool_calls.is_empty() {
-                // 流式模式下文本已在过程中打印，这里只需换行
-                println!();
-                break;
-            }
-
-            // 有工具调用，执行工具
-            for tc in &tool_calls {
-                let tool_name = &tc.function.name;
-                let call_id = &tc.id;
-
-                // 显示工具调用信息
-                println!(
-                    "\n[工具调用] {}({})",
-                    tool_name,
-                    truncate_str(&tc.function.arguments, 100)
-                );
-
-                // Plan Mode：不执行工具，记录为计划步骤
-                if self.plan_mode {
-                    // 获取工具的风险等级
-                    let risk_level = self
-                        .executor
-                        .registry()
-                        .get(tool_name)
-                        .map(|t| format!("{:?}", t.risk_level))
-                        .unwrap_or_else(|| "Unknown".to_string());
-
-                    self.planned_steps.push(sinocode_core::agent::PlannedStep {
-                        tool_name: tool_name.clone(),
-                        args: tc.function.arguments.clone(),
-                        risk_level,
-                    });
-
-                    // 添加模拟工具结果
-                    let plan_feedback = format!(
-                        "[Plan Mode] 工具调用 '{}' 已记录为计划步骤，等待审批后执行。",
-                        tool_name
-                    );
-                    println!("[Plan Mode] {}", plan_feedback);
-                    self.messages
-                        .push(ChatMessage::tool_result(call_id, &plan_feedback));
-                    continue;
-                }
-
-                // 解析工具参数；解析失败回传错误让模型修正，不能带空对象盲执行
-                let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let err_msg = format!("工具参数 JSON 解析失败 ({}): {}", tool_name, e);
-                        println!("[工具结果] {}", err_msg);
-                        self.messages
-                            .push(ChatMessage::tool_result(call_id, &err_msg));
-                        continue;
-                    }
-                };
-
-                // 执行工具
-                let result = self.executor.execute(tool_name, &args).await;
-
-                match result {
-                    Ok(exec_result) => {
-                        if exec_result.success {
-                            println!(
-                                "[工具结果] 成功 (耗时: {:.1}s)",
-                                exec_result.duration_ms as f64 / 1000.0
-                            );
-                        } else {
-                            println!(
-                                "[工具结果] 失败: {}",
-                                exec_result.error.as_deref().unwrap_or("未知错误")
-                            );
-                        }
-
-                        // 将工具结果添加到对话历史
-                        let result_content = if exec_result.success {
-                            exec_result.content.unwrap_or_default()
-                        } else {
-                            format!(
-                                "工具执行失败: {}",
-                                exec_result.error.as_deref().unwrap_or("未知错误")
-                            )
-                        };
-                        self.messages
-                            .push(ChatMessage::tool_result(call_id, &result_content));
-                    }
-                    Err(e) => {
-                        println!("[工具结果] 执行错误: {}", e);
-                        self.messages.push(ChatMessage::tool_result(
-                            call_id,
-                            format!("工具执行错误: {}", e),
-                        ));
-                    }
-                }
-            }
-
-            // 工具执行完毕，继续循环让模型处理工具结果
-        }
-
-        Ok(())
-    }
-
     /// 尝试路由流式推理，返回 (内容文本, 工具调用列表)
+    ///
+    /// 引擎归一 B2：走 core 的 gated_lightweight_chat_stream，补 PrepareRequest
+    /// Gate deny/modify；仍保留流式输出与 router 路由语义。
     pub(crate) async fn try_route_stream_inference(
         &mut self,
         user_input: &str,
         request: ChatRequest,
     ) -> anyhow::Result<(String, Vec<ToolCall>)> {
-        let stream = self
-            .router
-            .route_and_chat_stream(user_input, request)
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let hook_manager = self
+            .plugin_runtime
+            .try_read()
+            .map(|rt| rt.hook_manager().clone())
+            .unwrap_or_else(|_| Arc::new(RwLock::new(sinocode_plugins::hooks::HookManager::new())));
+        let stream = sinocode_core::gated_lightweight_chat_stream(
+            &self.router,
+            Some(&hook_manager),
+            self.session_id.as_deref(),
+            request,
+            user_input,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
         self.collect_stream(stream).await
     }
 
@@ -1278,9 +1083,10 @@ impl ReplSession {
     ///
     /// `include_tools` 为 `false` 时不附加工具定义：审查/简化等一次性推理路径
     /// 没有工具执行方，模型返回的 tool_calls 若入历史会形成悬空引用。
+    /// 引擎归一 B2：同样过 PrepareRequest Gate（含 failover）。
     pub(crate) async fn try_route_non_stream_inference(
         &mut self,
-        user_input: &str,
+        _user_input: &str,
         include_tools: bool,
     ) -> anyhow::Result<(String, Vec<ToolCall>)> {
         let model = self.current_model.clone();
@@ -1296,11 +1102,19 @@ impl ReplSession {
             .unwrap_or(4096);
         request = request.with_max_tokens(max_tokens);
 
-        let response = self
-            .router
-            .route_and_chat(user_input, request)
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let hook_manager = self
+            .plugin_runtime
+            .try_read()
+            .map(|rt| rt.hook_manager().clone())
+            .unwrap_or_else(|_| Arc::new(RwLock::new(sinocode_plugins::hooks::HookManager::new())));
+        let response = sinocode_core::gated_lightweight_chat(
+            &self.router,
+            Some(&hook_manager),
+            self.session_id.as_deref(),
+            request,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
 
         // 更新 Token 统计
         self.total_prompt_tokens += response.usage.prompt_tokens as u64;

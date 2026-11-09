@@ -53,7 +53,11 @@ impl ReplSession {
         // 引擎在压缩后 / 返回前写入此槽；会话保存时据此落盘，--resume 时据此恢复。
         let context_snapshot = Arc::new(RwLock::new(None));
 
-        // 尝试从路由器的默认提供商创建 AgentLoop
+        // 尝试从路由器的默认提供商创建 AgentLoop（引擎归一 B2：注入 hooks）
+        let hook_manager = plugin_runtime
+            .try_read()
+            .map(|rt| rt.hook_manager().clone())
+            .unwrap_or_else(|_| Arc::new(RwLock::new(sinocode_plugins::hooks::HookManager::new())));
         let mut agent_loop = match Self::try_create_agent_loop_with_reason(
             &router,
             &executor,
@@ -61,6 +65,7 @@ impl ReplSession {
             plan_mode,
             max_iterations,
             context_window,
+            hook_manager,
         ) {
             Ok(al) => Some(al),
             Err(reason) => {
@@ -238,6 +243,7 @@ impl ReplSession {
         plan_mode: bool,
         max_iterations: usize,
         context_window: usize,
+        hook_manager: Arc<RwLock<sinocode_plugins::hooks::HookManager>>,
     ) -> Result<AgentLoop, String> {
         // 优先绑定用户覆盖模型对应的提供商（如 /model 切换到的提供商），
         // 避免 AgentLoop 始终绑定固定默认提供商导致切模型后请求仍打到旧提供商
@@ -255,7 +261,18 @@ impl ReplSession {
         // v1.0.412：子代理预算 = 设置中上下文窗口的 90%
         config.context_window_override = Some(context_window);
 
-        Ok(AgentLoop::new(config, provider, executor.clone()))
+        // 引擎归一 B2：走 core 唯一装配口，强制注入 router + hook_manager。
+        // 此前这里只 `AgentLoop::new`，REPL 因此既无 Gate deny/modify 也无
+        // ModelRouter failover（报告 §9.38 口径纠正记录的正是这处）。
+        let spec = sinocode_core::EngineSpec::new(
+            config,
+            provider,
+            executor.clone(),
+            sinocode_core::fork_router(router, None),
+            hook_manager,
+        );
+        let (agent, _mirror) = sinocode_core::build_engine(spec);
+        Ok(agent)
     }
 
     /// v1.0.405：创建子代理管理器并按需注册 run_subagents_parallel。

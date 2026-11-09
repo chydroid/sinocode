@@ -873,6 +873,16 @@ async fn main_inner() -> anyhow::Result<()> {
                             // 更新进程标题为会话模式
                             sinocode_core::process_title::set_client_session_title(&session_id);
                             // 恢复会话后，尝试重建 AgentLoop，保留完整能力
+                            // 引擎归一 B2：resume 路径同样注入 hook_manager。
+                            let restore_hook_manager = session
+                                .plugin_runtime
+                                .try_read()
+                                .map(|rt| rt.hook_manager().clone())
+                                .unwrap_or_else(|_| {
+                                    std::sync::Arc::new(RwLock::new(
+                                        sinocode_plugins::hooks::HookManager::new(),
+                                    ))
+                                });
                             session.agent_loop =
                                 match ReplSession::try_create_agent_loop_with_reason(
                                     &session.router,
@@ -881,6 +891,7 @@ async fn main_inner() -> anyhow::Result<()> {
                                     session.plan_mode,
                                     session.max_tool_iterations,
                                     session.context_window,
+                                    restore_hook_manager,
                                 ) {
                                     Ok(mut al) => {
                                         // v1.0.405：会话恢复重建引擎后重新注入子代理管理器

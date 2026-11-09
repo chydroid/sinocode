@@ -612,6 +612,9 @@ impl AgentLoop {
                         if let Some(deltas) = choice.delta.tool_calls {
                             // 工具调用也是"输出"，但不重置无正文超时计时器
                             has_any_output = true;
+                            // 引擎归一 B0：按需把增量透出给需要「调用中」预览的前端。
+                            // 默认关闭（config.emit_tool_call_delta），避免高频噪声。
+                            let emit_delta = self.config.emit_tool_call_delta;
                             for delta in deltas {
                                 let entry =
                                     tool_calls_map
@@ -625,18 +628,37 @@ impl AgentLoop {
                                             },
                                         });
 
+                                let mut delta_id = None;
+                                let mut delta_name = None;
+                                let mut delta_args = None;
                                 if let Some(id) = delta.id {
                                     if !id.is_empty() {
-                                        entry.id = id;
+                                        entry.id = id.clone();
+                                        delta_id = Some(id);
                                     }
                                 }
                                 if let Some(name) = delta.name {
                                     if !name.is_empty() {
-                                        entry.function.name = name;
+                                        entry.function.name = name.clone();
+                                        delta_name = Some(name);
                                     }
                                 }
                                 if let Some(args) = delta.arguments {
                                     entry.function.arguments.push_str(&args);
+                                    delta_args = Some(args);
+                                }
+                                if emit_delta
+                                    && (delta_id.is_some()
+                                        || delta_name.is_some()
+                                        || delta_args.is_some())
+                                {
+                                    let _ =
+                                        self.event_tx.try_send(AgentStreamEvent::ToolCallDelta {
+                                            index: delta.index,
+                                            id: delta_id,
+                                            name: delta_name,
+                                            arguments: delta_args,
+                                        });
                                 }
                             }
                         }

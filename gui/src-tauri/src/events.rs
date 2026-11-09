@@ -103,6 +103,19 @@ pub(crate) fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::V
             "model_name": model_name,
             "created_at": created_at.map(|d| d.to_rfc3339()),
         }),
+        // 引擎归一 B0：流式工具参数增量（默认不发送，开启后供前端渲染预览卡片）。
+        AgentStreamEvent::ToolCallDelta {
+            index,
+            id,
+            name,
+            arguments,
+        } => serde_json::json!({
+            "type": "tool_call_delta",
+            "index": index,
+            "id": id,
+            "name": name,
+            "arguments": arguments,
+        }),
         AgentStreamEvent::ToolCallStarted {
             call_id,
             tool_name,
@@ -206,6 +219,10 @@ pub(crate) fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::V
             "type": "task_steps",
             "steps": steps,
             "current": current,
+        }),
+        // 引擎归一 B0：权威历史回灌（GUI 默认收不到；收到也不当作聊天事件渲染）。
+        AgentStreamEvent::MessagesSynced { .. } => serde_json::json!({
+            "type": "messages_synced",
         }),
         AgentStreamEvent::Done { output } => {
             let content = match output {

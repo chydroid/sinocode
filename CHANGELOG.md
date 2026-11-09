@@ -6,6 +6,23 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.566] — 2026-11-09（待发布）
+
+### 引擎归一 B0–B3：GUI / REPL / Server 收编 core AgentLoop（§9.42）
+
+架构级改造：**四前端不再各跑一套循环**。此前只有 GUI 接了 `set_router`/`set_hook_manager`，REPL/Server/TUI 漏接或手写循环，hooks（Gate deny/modify）与 ModelRouter failover 只在 GUI 生效（见 `performance-analysis.md` §10 生效矩阵、§9.38 口径纠正）。本批按用户决策先做 B0–B3，B4（TUI）/B5（headless）后续再做。
+
+- **B0 · core 唯一装配口**：新增 `sinocode-core/src/agent/builder.rs`——`EngineSpec` + `build_engine()` 在 `AgentLoop::new` 之后**无条件第一步**注入 `ModelRouter` + `HookManager`（构造不变量，杜绝「漏接 setter 就静默零 hooks」）；`fork_router()` 收编 GUI 手抄的 ~40 行路由复制；`apply_prepare_request_gate()` 抽出 Gate deny/modify 判定供三个直连入口共用；`gated_lightweight_chat` / `_stream` / `gated_direct_chat` 给一次性文本/流式/绑定 provider 探针补 Gate + failover。
+- **B0 · 事件与审批扩展**：`AgentStreamEvent` 新增 `ToolCallDelta`（流式工具参数增量，保留 TUI 预览能力——用户决策 3 选「后者」）与 `MessagesSynced`（权威历史回灌），均带 `serde(default)`、默认不发、`should_persist()` 剔除；`AgentLoopConfig` 增 `emit_tool_call_delta` / `emit_messages_synced` 开关（默认 false）；`ApprovalDecision` 增 `ApprovedCommand` / `ApprovedSession`（对标 TUI 6 路审批 `[c]`/`[a]`）并补齐落盘/会话级放行语义。
+- **B0 · `run_turn(&mut self)`**：`run_inner` 改借 `&mut self`、9 处 `mem::take(messages)` 改 `clone()`，长生命周期宿主可跑**完整 FSM** 而不必每轮重建引擎；`run()` 保留消费式签名给 GUI/evals，二者共用同一任务图/事件收口。
+- **B1 · GUI**：`send_message` 路由块收编 `fork_router`、hook 注入加 `debug_assert` 自检；`optimize_prompt` / legacy `chat` / `inline_completion` / `inline_edit` / `/recap` 一次性推理**全部纳入 Gate 管控**（用户决策 2「纳入」）；`health_check` 走 `gated_direct_chat`（保持单 provider 探针语义）；配置页连通性探测与空闲态 `/compact` 登记为显式边界（后者属压缩引擎，留 B4/B5）；`e2e_test.rs` 补 `set_hook_manager`。
+- **B2 · REPL**：`repl/setup.rs` / `controls.rs`（重建）/ `status.rs`（batch）/ `main.rs`（--resume）四处构造全改 `build_engine`；`process_user_message_inner` 从 `run_single` 切到 `run_turn`；**删除手写降级循环 `process_via_simple_loop`**（~198 行）与「失败降级到无 hooks 循环」路径（失败明确报错并放回同一引擎）；`/review` `/simplify` `/recap` 改走 gated 直连口。
+- **B3 · Server**：删除手写「非流式 `provider.chat` + 工具执行」循环（约 300 行）及 3 个专用 helper/对应测试，改委托 `build_engine` + `run_turn`；新增有状态 `SseAdapter` 把 `AgentStreamEvent` 翻译成既有 SSE 协议（记 `ToolCallStarted` 的 call_id、把成对的 `ToolCallFinished`/`ToolExecuted` 去重成一条 `ToolResult`，前端契约不变），审批一律回 `Rejected`、断连由 `CancellationToken` 统一取消、错误路径补空 `Done`。Server 白拿 token 级流式、全套 hooks、failover 与 core 压缩管线。
+
+**刻意后置**：B4 TUI 归一（`tui.rs:4072` 669 行手写循环 + `tui/engine_adapter.rs` + 6 路审批/steer/取消桥接 + 9 处循环测试重写）、B5 headless 手写循环 + GUI 空闲态 `/compact` 压缩引擎 hook 注入。Observer-only 半接线依旧不做（三端都走完整 `run_turn` FSM）。
+
+**验证**：`cargo fmt --all --check` 干净；`cargo clippy --workspace --all-targets` 零 error、本批新增文件零告警（仅历史告警）；`cargo test --workspace --lib --bins` 全绿（CLI 444 / core 2379 / GUI 69 / tools 381 / models 256 / plugins 92 / server 39 含 7 项 adapter 新测 / sandbox 664 / evals 3 / watchdog 3，0 失败）；体积棘轮 650 文件 / 0 超限。
+
 ## [1.0.565] — 2026-11-09
 
 ### TUI 对标 Pi：两批增强（§9.33–§9.41）

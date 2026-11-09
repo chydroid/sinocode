@@ -106,11 +106,23 @@ impl ReplSession {
 
         println!("📋 正在生成会话回顾...");
 
-        // 使用路由器调用模型生成摘要
+        // 使用路由器调用模型生成摘要（引擎归一 B2：纳入 PrepareRequest Gate + failover）
         let model = self.current_model.clone();
         let request = ChatRequest::new(&model, vec![ChatMessage::user(&recap_prompt)]);
+        let hook_manager = self
+            .plugin_runtime
+            .try_read()
+            .map(|rt| rt.hook_manager().clone())
+            .unwrap_or_else(|_| Arc::new(RwLock::new(sinocode_plugins::hooks::HookManager::new())));
 
-        match self.router.route_and_chat(&recap_prompt, request).await {
+        match sinocode_core::gated_lightweight_chat(
+            &self.router,
+            Some(&hook_manager),
+            self.session_id.as_deref(),
+            request,
+        )
+        .await
+        {
             Ok(response) => {
                 self.total_prompt_tokens += response.usage.prompt_tokens as u64;
                 self.total_completion_tokens += response.usage.completion_tokens as u64;
@@ -296,6 +308,14 @@ impl ReplSession {
         let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_BATCH_TASKS));
 
         let mut handles = Vec::new();
+        // 引擎归一 B2：batch 子任务同样走 build_engine（router + hook_manager）。
+        // 各参数在 spawn 前 owned clone，避免 &self 借用逃逸进 tokio::spawn。
+        let batch_router = sinocode_core::fork_router(&self.router, None);
+        let batch_hook_manager = self
+            .plugin_runtime
+            .try_read()
+            .map(|rt| rt.hook_manager().clone())
+            .unwrap_or_else(|_| Arc::new(RwLock::new(sinocode_plugins::hooks::HookManager::new())));
         let provider = self
             .router
             .default_provider_name()
@@ -319,6 +339,8 @@ impl ReplSession {
             let agent_cfg = agent_cfg.clone();
             let sandbox_guard = sandbox_guard.clone();
             let permit_sem = semaphore.clone();
+            let batch_router = batch_router.clone();
+            let batch_hook_manager = batch_hook_manager.clone();
 
             let handle = tokio::spawn(async move {
                 // R17-BUG-007: 获取信号量许可，限制并发度
@@ -393,6 +415,8 @@ impl ReplSession {
                     &executor,
                     &task_cfg,
                     sandbox_guard.clone(),
+                    batch_router.clone(),
+                    batch_hook_manager.clone(),
                 )
                 .await;
 
@@ -429,6 +453,7 @@ impl ReplSession {
     /// 使用独立的 AgentLoop 在 worktree 目录中执行完整的推理-执行循环。
     /// `task_cfg` 为调用方已覆盖好 CLI 运行时值（迭代数/计划模式/上下文窗口）的
     /// AgentLoopConfig（原 4 个散参数收敛于此，行为等价）。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_single_task(
         task: &str,
         worktree_path: &std::path::Path,
@@ -436,6 +461,8 @@ impl ReplSession {
         executor: &Arc<ToolExecutor>,
         task_cfg: &AgentLoopConfig,
         sandbox_guard: Option<Arc<tokio::sync::RwLock<sinocode_sandbox::SandboxGuard>>>,
+        batch_router: sinocode_models::router::ModelRouter,
+        batch_hook_manager: Arc<RwLock<sinocode_plugins::hooks::HookManager>>,
     ) -> BatchTaskResult {
         // 验证 worktree 路径存在
         if !worktree_path.exists() {
@@ -485,7 +512,15 @@ impl ReplSession {
         // R-FIX-2026-10-12（CLI 补齐）：batch 子任务同样以 config.agent 全量为基底。
         // CLI 运行时值已在调用方覆盖进 task_cfg，此处直接使用。
         let config = task_cfg.clone();
-        let mut agent_loop = AgentLoop::new(config, provider, task_executor);
+        // 引擎归一 B2：batch 子任务也走唯一装配口（router + hook_manager）。
+        let spec = sinocode_core::EngineSpec::new(
+            config,
+            provider,
+            task_executor,
+            batch_router,
+            batch_hook_manager,
+        );
+        let (mut agent_loop, _mirror) = sinocode_core::build_engine(spec);
         agent_loop.set_subagent_manager(subagent_manager);
         // 批量子任务同样挂沙箱守卫（与主会话/重建同一份语义）
         if let Some(ref g) = sandbox_guard {

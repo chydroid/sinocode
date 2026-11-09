@@ -1247,6 +1247,19 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 - **刻意不做**（登记后置）：消息正文搜索（`SessionMetadata` 无正文，需 N 次 `store.load` 建索引）、fork-at-message、分支 rename/delete、预览面板——Pi 的 `tree-selector.ts` 1,439 行，本批只取「浏览 + 搜索 + 树形」基本盘。
 - **验证**：`session_tree::tests` 8 项（排序/缩进、悬空父、防环、折叠、type-to-search 光标保持、元数据匹配、move_cursor 夹取、当前会话初始光标）；`tui::tests` 2 项（事件打开→过滤→选中→Esc、paste/鼠标护栏）；`render_tests::session_tree_renders_fullscreen_with_search_line`。`cargo test -p sinocode-cli --bins` 444 通过 / 0 失败。
 
+### 9.42 实施状态：引擎归一 B0–B3（GUI / REPL / Server 收编，已完成，待发布）
+
+§9.38 与「第三批复查结论」把 P1 登记为「TUI 委托 `AgentLoop` 的架构级改造、单独立项」。本批按用户决策**先做 B0–B3**（GUI/REPL/Server 归一），**B4/B5（TUI + headless 手写循环收口）明确后置**。目标态：hooks（Gate deny/modify）与 ModelRouter failover 不再分前端生效。
+
+- **B0 · core 唯一装配口**（`sinocode-core/src/agent/builder.rs`）：新增 `EngineSpec`（`builder.rs:46`，`config`/`provider`/`executor`/`router`/`hook_manager` 必填，其余 20+ setter 收敛为可选字段），`build_engine()`（`builder.rs:208`）在 `AgentLoop::new` 之后**无条件第一步**注入 router + hook_manager——把「漏接 setter 就静默零 hooks」变成构造不变量。`fork_router()`（`builder.rs:279`）收编 GUI 原手抄的 ~40 行路由复制（`ModelRouter::clone` 已廉价共享 provider Arc / 目录缓存）。`apply_prepare_request_gate()`（`builder.rs:291`）抽出 Gate deny/modify 判定供三个直连入口共用，不抄第二份。新增 `gated_lightweight_chat` / `gated_lightweight_chat_stream` / `gated_direct_chat`（`builder.rs:336/355/379`）分别给「一次性文本/流式/绑定 provider 探针」补 Gate + failover。
+- **B0 · 事件与审批扩展**（`agent/mod.rs`）：新增 `AgentStreamEvent::ToolCallDelta`（`:992`，流式工具参数增量，保留 TUI 预览能力——用户决策 3 选「后者」）、`MessagesSynced`（`:1096`，权威历史回灌），均带 `#[serde(default)]` 且 `should_persist()` 剔除（`:1327-1328`，不撑大会话 JSON）；`AgentLoopConfig.emit_tool_call_delta` / `emit_messages_synced`（`:1881/1888`）默认 false，不给既有 GUI/REPL/evals 消费者造成高频噪声。`ApprovalDecision` 增 `ApprovedCommand` / `ApprovedSession`（`:1533/1539`，对标 TUI 6 路审批的 `[c]`/`[a]`），`run_loop.rs:2144/2164` 补齐落盘/会话级放行语义。
+- **B0 · `run_turn(&mut self)`**（`agent/run_loop.rs:313`）：把 `run_inner` 从消费 `self` 改为 `&mut self`、9 处 `mem::take(messages)` 改成 `clone()`，于是长生命周期宿主（REPL）可跑**完整 FSM**（全 hooks + router + 审批 + 压缩）而不必每轮重建引擎；`run()` 保留消费式签名给 GUI/evals，二者共用同一任务图/事件收口。这是避免「每轮重建 30 个 setter」的关键取舍。
+- **B1 · GUI**（`gui/src-tauri/src/commands/chat.rs`）：`send_message` 的路由块收编为 `fork_router`（`:490`），hook manager 注入（`:599`）后加 `debug_assert!(has_hook_manager())` 自检。`gated_gui_chat`（`:1911`）把 `optimize_prompt` / legacy `chat` / `inline_completion` / `inline_edit` / `/recap` 一次性推理**全部纳入 Gate 管控**（用户决策 2「纳入」）；`health_check` 走 `gated_direct_chat`（`:2033`，保持「只探测这个 provider」、不做 failover 的运维探针语义）；配置页连通性探测与空闲态 `/compact` 登记为显式边界（前者是未保存的临时 provider 流式首块探测，后者属压缩引擎、需给 `ContextManager` 注入 HookManager，留 B4/B5）。`e2e_test.rs` 补 `set_hook_manager`。
+- **B2 · REPL**：`repl/setup.rs:267` / `controls.rs`（重建）/ `status.rs:516`（batch）/ `main.rs`（--resume 重建）四处 `AgentLoop::new` 全改 `build_engine`；`process_user_message_inner` 从 `run_single` 切到 `run_turn`（`repl/run.rs:369`），**删除手写降级循环 `process_via_simple_loop`**（~198 行）与「失败降级到无 hooks 循环」的路径——失败时明确报错并放回同一引擎，杜绝 Gate 静默旁路。`/review` `/simplify` `/recap` 一次性推理改走 `gated_lightweight_chat_stream` / `gated_lightweight_chat`（`run.rs:1070/1110`、`status.rs:118`）。
+- **B3 · Server**（`sinocode-server/src/handlers/chat.rs`）：删除手写「非流式 `provider.chat` + 工具执行」循环（约 300 行）及其 3 个专用 helper（压缩/工具清单/孤立 tool_call 修补）与对应测试，改委托 `build_engine` + `run_turn`（`:164/:240`），新增有状态 `SseAdapter`（`:423`）把 `AgentStreamEvent` 翻译成既有 SSE 协议——记 `ToolCallStarted` 的 call_id、把成对的 `ToolCallFinished`/`ToolExecuted` 去重成一条 `ToolResult`（前端契约不变）；审批事件一律回 `Rejected`（Server 无交互 UI），断连由 `CancellationToken` 统一取消，错误路径补一条空 `Done` 保持「每轮恰好一条 Done」。Server 因此白拿 token 级流式、全套 hooks、failover 与 core 压缩管线。
+- **验证**：`cargo fmt --all --check` 干净；`cargo clippy --workspace --all-targets` 零 error、本批新增文件零告警（仅历史告警）；`cargo test --workspace --lib --bins` 全绿（CLI 444 / core 2379 / GUI 69 / tools 381 / models 256 / plugins 92 / server 39 含 7 项 adapter 新测 / sandbox 664 / evals 3 / watchdog 3，0 失败；core builder 25 项含 `run_turn` 可复用与 Gate deny 回归）；体积棘轮 650 文件 / 0 超限（`agent/mod.rs` 3,211→3,281，`tui.rs` 未动）。
+- **已知边界 / 刻意后置**：①**B4 TUI 归一**——`tui.rs:4072` 的 669 行手写循环仍在，需 `tui/engine_adapter.rs` 做 `AgentStreamEvent → AppEvent` 映射、`install_messages_mirror` 权威历史回灌、6 路审批桥接、`queue_soft_interrupt` 替代 follow_ups、`CancellationToken` 替代 `JoinHandle::abort()`；`tui/tests.rs` 9 处 `run_agent_loop` 调用点与审批/沙箱门测试族需重写。②**B5 headless** ——`headless.rs:186` 第三套手写循环 + GUI 空闲态 `/compact` 的压缩引擎 hook 注入。③`ToolCallDelta` / `MessagesSynced` 目前仅 B0 定义 + GI/REPL/Server 穷尽匹配兼容，尚无生产消费者（等 B4 的 TUI adapter 开启两个 config 开关）。④TUI 工具表仍用 `registry().all()`（暴露 hidden 工具）等既有差异随 B4 一并收口。
+
 ---
 
 ## 10. 工程化：CI、评测、发布与供应链
@@ -1599,7 +1612,8 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 | TUI 压缩只有确定性档（无 LLM 语义摘要） | **已收口**（§9.38）：`compact_conversation_direct`（core 无状态 pub async 入口）薄接线 + 确定性 `compact()` 兜底 + `enforce_context_ceiling`；门控保护 ScriptedProvider 测试。Hooks / failover 明确重分类为「引擎归一」而非薄接线 |
 | 无终端程序状态（OSC 9;4 / 7501） | **已收口**（§9.39）：`osc_sequences_for` 纯映射 + 主循环 dirty 分支单点 emit（映射名去重）+ Drop/panic/suspend 清理，draw 闭包之外写 |
 | /find 只有闪现计数、无交互式输入 | **已收口**（§9.40）：`SearchOverlay` 文本输入模态（逐字实时重算 + 常驻 i/N + ↑↓/Ctrl+n/N 跳转 + paste/mouse 护栏），`/find` 无参打开 |
-| /tree 是文本树、/sessions 无搜索 | **已收口第一刀**（§9.41）：`tui/session_tree.rs` 全屏浏览器（树形扁平化 + type-to-search + id 级光标保持 + 折叠），`SessionTreeReady` 事件接线；消息正文搜索/fork-at-message 后置 | |
+| /tree 是文本树、/sessions 无搜索 | **已收口第一刀**（§9.41）：`tui/session_tree.rs` 全屏浏览器（树形扁平化 + type-to-search + id 级光标保持 + 折叠），`SessionTreeReady` 事件接线；消息正文搜索/fork-at-message 后置 |
+| 四前端引擎分裂（hooks/failover 仅 GUI） | **已收口 B0–B3**（§9.42）：core `build_engine` 唯一装配口强制注入 router+hook_manager、`run_turn` 可复用完整 FSM、GUI 一次性调用纳入 Gate、REPL/Server 删手写循环委托引擎；B4（TUI）/B5（headless）按用户决策后置 |
 
 ---
 
@@ -1646,3 +1660,11 @@ grep -n "Inv-Git add -A\|NoPrune" scripts/publish.ps1
 - **P1 引擎归一（单独立项，非薄接线）**：Hooks 的完整语义（Gate 型 deny/modify + 私有 `apply_*_patch`）与 failover（`ModelRouter` 需重写两个 inference helper 与模型解析链）都要求 TUI 委托 `sinocode_core::agent::AgentLoop`，不是局部插入。Observer-only 半接线会造出「项目 hooks 在 TUI 生效」的假象——刻意不做。
 - **P2 会话树余项**：消息正文搜索/预览（N 次 `store.load` 建索引）、fork-at-message、rename/delete、分支摘要。
 - **P3 余项**：`state=done` 短闪 + 能力探测、/find 子串级高亮与查询历史、EditorHost/StatusBar 组件层、REPL 非阻塞输入、会话 v2 B/C、真机投递矩阵。
+
+### 引擎归一批次结论（2026-11-09，B0–B3）
+
+**用户决策**：①先做 B0–B3，B4（TUI）/B5（headless）后续再做；②GUI 一次性调用全部纳入 Gate 管控；③保留 TUI 流式工具参数预览（新增 `ToolCallDelta` 事件而非接受降级）。完整实施状态见 §9.42。
+
+**落地**：B0 core `EngineSpec`/`build_engine`/`fork_router` + `run_turn(&mut self)` + 事件/审批扩展 + 三个 gated 直连入口；B1 GUI 路由收编 + 一次性调用纳入 Gate（`gated_gui_chat`） + 探针 `gated_direct_chat` + e2e 补 hooks；B2 REPL 四处构造改 `build_engine`、`run_single`→`run_turn`、删 `process_via_simple_loop`、review/recap 走 gated；B3 Server 删手写循环、改 `build_engine`+`run_turn`+有状态 `SseAdapter` SSE 适配。
+
+**P1 状态更新**：原先「TUI 委托 AgentLoop」的单项已拆为可分批的引擎归一；GUI/REPL/Server 三端**已收口**，TUI（B4）与 headless（B5）仍待做——这两端是「手写循环天花板」的最后残根。Observer-only 半接线依旧刻意不做（三端都走完整 `run_turn` FSM，不存在假象）。

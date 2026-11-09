@@ -2436,7 +2436,9 @@ async fn recap_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
         return format!("📋 回顾降级（还没有可用的模型提供商）：\n{stats}");
     }
     let request = ChatRequest::new("default", vec![ModelChatMessage::user(&prompt)]);
-    match router.route_and_chat(&prompt, request).await {
+    drop(router);
+    // 引擎归一 B1：纳入 PrepareRequest Gate + ModelRouter failover。
+    match crate::commands::chat::gated_gui_chat(state, request).await {
         Ok(response) => match response.choices.into_iter().next() {
             Some(choice) => format!("📋 会话回顾\n{}", choice.message.content.as_text()),
             None => format!("📋 模型返回空响应，降级为统计：\n{stats}"),

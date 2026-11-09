@@ -644,6 +644,14 @@ impl AgentLoop {
         self.router.as_ref()
     }
 
+    /// 是否已注入 Hook 管理器（引擎归一 B0 的诊断/断言用）。
+    ///
+    /// `loop_state()` 因 `#[serde(skip)]` 恒返回 `hook_manager: None`，不能用它
+    /// 判断运行时是否接线；统一装配口与各前端自检改用本方法。
+    pub fn has_hook_manager(&self) -> bool {
+        self.state.hook_manager.is_some()
+    }
+
     /// 构建故障转移用户提示（三b：故障切换可见）。
     ///
     /// 当路由发生模型回退时，用 `ProviderFailoverPrompt` 生成带预估 token

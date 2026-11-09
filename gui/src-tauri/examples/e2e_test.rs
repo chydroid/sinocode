@@ -365,6 +365,11 @@ async fn main() {
 
     let mut agent = AgentLoop::new(agent_config, provider, executor);
     agent.set_router(router);
+    // 引擎归一 B1：与 GUI 主路径一样注入 HookManager（Gate deny/modify 生效）。
+    // 手动 e2e harness 用空 HookManager 即可，真实项目配置由 PluginRuntime 加载。
+    agent.set_hook_manager(Arc::new(tokio::sync::RwLock::new(
+        sinocode_plugins::hooks::HookManager::new(),
+    )));
 
     // 订阅事件
     let event_rx = agent.subscribe();

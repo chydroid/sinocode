@@ -100,6 +100,14 @@ impl ReplSession {
             .agent_loop
             .as_ref()
             .and_then(|al| al.goal_condition().cloned());
+        // 引擎归一 B2：重建同样必须带上 hook_manager（漏挂 = /model 切换后
+        // Gate deny/modify 静默失效）。plugin_runtime 是 std::sync::RwLock，
+        // try_read 失败时退回空管理器，不让重建因瞬时写锁直接失败。
+        let hook_manager = self
+            .plugin_runtime
+            .try_read()
+            .map(|rt| rt.hook_manager().clone())
+            .unwrap_or_else(|_| Arc::new(RwLock::new(sinocode_plugins::hooks::HookManager::new())));
         match Self::try_create_agent_loop_with_reason(
             &self.router,
             &self.executor,
@@ -107,6 +115,7 @@ impl ReplSession {
             self.plan_mode,
             self.max_tool_iterations,
             self.context_window,
+            hook_manager,
         ) {
             Ok(mut new_agent_loop) => {
                 // v1.0.405：重建后重新注入子代理管理器（注册表层共享无需重注册）

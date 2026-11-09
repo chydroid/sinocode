@@ -427,3 +427,9 @@ clippy `-D warnings`（既有 lint 白名单下）触及的 11 个文件零告�
 - TUI `submit_message` 处 `self.tools.clone()`（`:1002`）是**每用户消息一次**的深拷贝（非每轮
   迭代），量级可接受，未动。
 - 阶段 2b（历史 `Arc<[ChatMessage]>`）维持既定不实施决策：四端每轮 `messages.clone()` 仍在。
+
+### 10.5 结构性前提更新（引擎归一 B0–B3，2026-11-09）
+
+上面 §10 开头的「四个前端不共用同一条循环」已于引擎归一批次**部分收口**：GUI / REPL / Server 三端现在都经 core `build_engine`（`sinocode-core/src/agent/builder.rs`）装配、跑同一条 `run_turn` FSM（`agent/run_loop.rs`），hooks 与 ModelRouter failover 不再分前端生效；REPL 的 `run_single` 降级循环与 Server 的手写非流式循环已删除。详见 `docs/pi-benchmark-deep-dive-2026-10-24.md` §9.42 与 `CHANGELOG.md` [1.0.566]。
+
+**仍未收口**：TUI（`tui.rs` 手写 `run_agent_loop`）与 `headless.rs` 两套手写循环（B4/B5，按用户决策后置）。因此本 §10 的生效矩阵对 **TUI 仍适用**，对 GUI/REPL/Server 已被「单一引擎」取代——后续做优化应先问「这条代码在 `run_turn` 里是否唯一一份」，而不是逐前端核查。

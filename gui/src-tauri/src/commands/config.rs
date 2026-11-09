@@ -707,6 +707,12 @@ pub(crate) async fn test_connection(
         &key_pool,
     );
 
+    // 引擎归一 B1 边界登记：本命令是「配置页连通性探测」，用用户刚填、尚未保存的
+    // 临时 provider 直连流式首块，验证的是端点/鉴权本身，不是一次面向用户的推理。
+    // 因此刻意**不**过 gated_* 直连口：① 项目 hooks 属于当前工作区，拿它去拦
+    // 一个尚未接入的新端点会误判；② 探测只取首个 SSE 数据块，与 chat()/chat_with_fallback
+    // 的整轮响应形态不兼容。与「GUI 一次性推理调用全部纳入 Gate」不冲突——
+    // 那条针对的是对已配置模型发起、会产生用户可见输出的调用。
     // 构建最小化测试请求（流式：首个数据块即可确认端点可达且鉴权通过）
     let request = ChatRequest {
         model: provider.default_model().to_string(),

@@ -983,6 +983,26 @@ pub enum AgentStreamEvent {
         created_at: Option<chrono::DateTime<chrono::Utc>>,
     },
 
+    /// 工具调用增量（模型流式吐出工具名/参数片段时实时透出）
+    ///
+    /// 引擎归一（B0）：对标 TUI 的 `AppEvent::StreamToolCallDelta`，让前端在
+    /// 工具参数尚未拼接完成时就渲染「调用中」预览卡片。默认不发送（见
+    /// `AgentLoopConfig.emit_tool_call_delta`），仅需要该预览能力的前端开启，
+    /// 以免给 GUI/REPL/evals 等既有消费者造成高频事件噪声。
+    ToolCallDelta {
+        /// 流中该工具调用的序号（与 collect_stream 的 index 同源）
+        index: u32,
+        /// 本增量携带的调用 ID（首个 delta 才有）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// 本增量携带的工具名（首个 delta 才有）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// 本增量携带的参数片段
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arguments: Option<String>,
+    },
+
     /// 工具调用开始
     ToolCallStarted {
         /// 工具调用 ID
@@ -1062,6 +1082,23 @@ pub enum AgentStreamEvent {
         steps: Vec<String>,
         /// 已完成步骤数（0..=steps.len()）
         current: usize,
+    },
+
+    /// 权威会话历史回灌（引擎归一 B0）
+    ///
+    /// 前端在流式过程中自行拼装的历史是**展示级**的（工具参数截断、call_id 占位、
+    /// 缺 tool_result 配对），直接用于下一轮会发出非法历史。本事件把引擎侧权威
+    /// `messages` 整体推回，供 TUI/Server 这类双副本前端替换；`archived` 携带
+    /// 因压缩被裁掉的旧消息前缀（只用于上滚展示，不参与下一轮请求）。
+    ///
+    /// 默认不发送（见 `AgentLoopConfig.emit_messages_synced`）：GUI/REPL 已经用
+    /// `run()` 返回值与 `install_messages_mirror()`，无需重复一份体积可观的副本。
+    MessagesSynced {
+        /// 本轮结束时的权威消息历史
+        messages: Vec<ChatMessage>,
+        /// 因上下文压缩移出模型视野、仅供界面归档的消息
+        #[serde(default)]
+        archived: Vec<ChatMessage>,
     },
 
     /// Agent 执行完成
@@ -1284,6 +1321,11 @@ impl AgentStreamEvent {
                 | AgentStreamEvent::RuleTriggered { .. }
                 | AgentStreamEvent::StreamKeepalive { .. }
                 | AgentStreamEvent::SubagentStep { .. }
+                // 引擎归一 B0：这两个是纯实时展示/回灌事件，不落盘。
+                // ToolCallDelta 与 Token 同频；MessagesSynced 是整份历史副本，
+                // 落盘会与会话自身的 messages 重复且成倍放大会话 JSON。
+                | AgentStreamEvent::ToolCallDelta { .. }
+                | AgentStreamEvent::MessagesSynced { .. }
         )
     }
 }
@@ -1484,6 +1526,17 @@ pub enum ApprovalDecision {
         /// 用户确认的路径模式（可含 `**`）
         path_pattern: String,
     },
+    /// 引擎归一 B0：批准并把**这一条命令**写成 `Tool(command)` 规则落
+    /// `permissions.json`（对标 TUI 审批条的 `[c]` 键）。
+    ///
+    /// 与 `ApprovedAll`（工具名级宽授权）区分：只放行用户当下确认的那一条命令。
+    ApprovedCommand {
+        /// 命令原文
+        command: String,
+    },
+    /// 引擎归一 B0：本会话内同类操作都放行（对标 TUI 审批条的 `[a]` 键），
+    /// 不写持久化规则，进程退出即失效。
+    ApprovedSession,
     /// 拒绝执行
     Rejected {
         /// 拒绝原因
@@ -1819,6 +1872,20 @@ pub struct AgentLoopConfig {
     ///   并以可恢复错误回灌模型（对齐 Pi / TypeBox 的默认严格风格）。
     #[serde(default)]
     pub strict_tool_param_validation: bool,
+
+    /// 引擎归一 B0：是否发送 `AgentStreamEvent::ToolCallDelta`（流式工具参数增量）。
+    ///
+    /// 默认 false —— 只有需要「调用中」预览卡片的前端（TUI/Server adapter）开启，
+    /// 避免给 GUI/REPL/evals 等既有消费者造成高频事件噪声。
+    #[serde(default)]
+    pub emit_tool_call_delta: bool,
+
+    /// 引擎归一 B0：是否在终态前发送 `AgentStreamEvent::MessagesSynced`（权威历史回灌）。
+    ///
+    /// 默认 false —— GUI/REPL 已用 `run()` 返回值与 `install_messages_mirror()`；
+    /// TUI/Server 这类「展示级历史 + 权威历史双副本」前端开启后由 adapter 整体替换。
+    #[serde(default)]
+    pub emit_messages_synced: bool,
 }
 
 impl AgentLoop {
@@ -1895,6 +1962,8 @@ impl Default for AgentLoopConfig {
             auto_review: false,
             context_window_override: None,
             strict_tool_param_validation: true,
+            emit_tool_call_delta: false,
+            emit_messages_synced: false,
         }
     }
 }
@@ -3186,6 +3255,7 @@ fn extract_pending_command(tc: &ToolCall) -> Option<String> {
 use heuristics::*;
 
 mod async_tools;
+pub mod builder;
 mod construct;
 mod failure_guard;
 mod git_snapshot;

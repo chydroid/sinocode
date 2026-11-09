@@ -71,6 +71,11 @@ pub(crate) async fn compress_context(
         .get_default_provider()
         .await
         .ok_or_else(|| "未配置任何模型提供商，请在设置中配置并测试通过一个提供商".to_string())?;
+    // 引擎归一 B1 边界登记：空闲态 /compact 走 ContextManager 的压缩引擎
+    // （compact_conversation_direct 内部的 LLM 摘要请求），不是上面那类一次性
+    // 推理调用。运行中的压缩已由 step_compact 触发 Pre/PostCompact hooks；
+    // 空闲态这条独立路径要纳入 hook 需要给 ContextManager 注入 HookManager，
+    // 属于压缩引擎改造，留待引擎归一后续批次（B4/B5）处理，此处不改语义。
     let before;
     let after;
     let summary = {
