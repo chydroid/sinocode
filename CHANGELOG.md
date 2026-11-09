@@ -6,6 +6,77 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.565] — 2026-11-09
+
+### TUI 对标 Pi：两批增强（§9.33–§9.41）
+
+对照 Pi `D:\develop\pi`（v1.5.0 @ e88525506）全量复查 TUI 后，落地两批共 9 项改进；
+实施状态与证据见 `docs/pi-benchmark-deep-dive-2026-10-24.md` 与
+`docs/tui-pi-improvement-plan.md`。
+
+**第二批 · 内容渲染与输入（§9.33–§9.37）**
+
+1. **代码块语法高亮**：新增 `syntax_highlight.rs` 轻量 tokenizer（17 种语言 +
+   Generic 兜底，单遍状态机、跨行块注释/三引号状态；硬约束「token 拼接与原文
+   逐字符相等」由 roundtrip 测试钉死）。TUI 走主题 7 语义色（明暗两套）、REPL 走
+   ANSI、管道输出保持纯净，两前端共用同一 tokenizer。
+2. **HTML 注释隐藏**：跨行状态机，`<!-- -->` 不再原样打印；代码块内的注释是
+   字面内容，保留。
+3. **自管折行新增 CJK 闭合标点断点**：`。，、；：！？` 等之后可断行且标点留
+   行尾（行首禁则），「URL。谢谢」里的长 URL 不再从中间硬折。
+4. **键位 SHIFT 维度 + Shift+Enter 换行**：`KeyBinding` 增 `shift`（字符键忽略
+   SHIFT，防 `N`/`O` 等大写别名失灵），`shift+enter` 默认绑 `InsertNewline`；
+   `TerminalGuard` 推 kitty keyboard protocol 的 `DISAMBIGUATE_ESCAPE_CODES`，
+   支持的终端（Windows Terminal ≥1.22 / WezTerm / kitty / Alacritty / ghostty）
+   可区分 Shift+Enter 与 Enter，不支持的终端仍投递裸 Enter（行为不变）。
+   Alt+Enter / Ctrl+J 仍是全平台换行键。
+5. **状态可见性**：标题栏显示 git 分支（读 `.git/HEAD`，零进程派生，兼容
+   worktree 与 detached HEAD）；`/find` 命中计数与 n/N 跳转位置提示。
+
+**第三批 · 后续路线（§9.38–§9.41）**
+
+6. **TUI 接 LLM 语义压缩**：接入 core 的 `compact_conversation_direct`（无
+   `AgentLoop` 状态的 pub async 入口）；失败/无摘要静默回退原确定性压缩，
+   再走 `enforce_context_ceiling`。新增 `llm_compaction_enabled` 门控，
+   测试里的 `ScriptedProvider` 显式关闭（避免第二次 provider 调用吃掉脚本响应）。
+7. **终端程序状态 OSC 9;4 / OSC 7501**：把 agent 状态映射到任务栏进度与终端
+   标签（idle/working/blocked/error）；主循环单点 emit（按映射名去重，
+   Generating↔ToolCalling 同为 working），`Drop`/panic hook/挂起外部编辑器时
+   清理。序列只在 `terminal.draw` 闭包之外写，与既有 OSC52 同款安全口径。
+8. **/find 交互式搜索 overlay**：`/find` 无参打开浮动搜索条，逐字实时重算
+   命中、常驻 `i/N` 计数；跳转用 ↑↓ / Ctrl+n/N（让字母 n/N 可作为搜索词输入）；
+   Enter 保留高亮、Esc 清除；粘贴进查询缓冲、鼠标不抢背景滚动。
+   `/find <词>` 有参行为保持兼容。
+9. **全屏会话树浏览器**：`/tree` 无参打开全屏树（新模块 `tui/session_tree.rs`），
+   按 `parent_session_id` 构树（悬空父升级为根、防环、连接符）、type-to-search
+   过滤 title/id/model、**过滤后按选中会话 id 恢复光标**（Pi 同款）、折叠/展开、
+   Enter 载入；`/tree --text` 保留旧文本树。
+
+**顺手修复**
+
+- 外部编辑器 `suspend_terminal` / `resume_terminal` 此前漏了
+  `Pop/PushKeyboardEnhancementFlags`，往返一次后 kitty 协议状态不一致、
+  Shift+Enter 失效——本版补齐成对操作。
+
+**口径纠正与剩余路线**（文档 §11「第三批复查结论」）
+
+- 复查证实「REPL 免费获得 hooks/router」不成立：REPL 也**没有**调
+  `set_router` / `set_hook_manager`，只有 GUI 接了；core 的 `circuit_breaker`
+  是工具失败冷却而非 provider failover。
+- **Hooks（Gate deny/modify）与 Failover 重分类为「引擎归一」**：需要 TUI 委托
+  `sinocode_core::agent::AgentLoop`，不是局部插入；本版刻意不做 Observer-only
+  半接线（会造成「项目 hooks 在 TUI 生效」的假象）。
+- 会话树余项（消息正文索引 / fork-at-message / 分支 rename-delete / 预览面板）、
+  `/find` 子串级高亮、EditorHost/StatusBar、REPL 非阻塞输入、真机投递矩阵
+  继续后置。
+
+**验证**：`cargo test -p sinocode-cli --bins` **444 通过 / 0 失败**（本批 +29 项：
+syntax_highlight 17、formatter 4、keymap 3、wrap 3、chat_doc/render 3、会话树 8、
+LLM 门控/OSC/find/tree 集成与快照 8）；全 workspace `--lib --bins` 全绿
+（cli 444 / core 2373+69+664 / tools 381 / models 256 / plugins 92 / sandbox 37 /
+evals 3）；`cargo fmt --all -- --check` 干净；clippy 新增为零（仅剩历史 6 条）；
+体积棘轮 648 文件通过。
+
 ## [1.0.564] — 2026-11-08
 
 ### 重构：npm 系 shim 解析统一为共享函数
