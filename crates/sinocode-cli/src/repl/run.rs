@@ -82,7 +82,6 @@ impl ReplSession {
         let saved_model = self.current_model.clone();
         let saved_tools = self.tools.clone();
         let saved_override = self.router.user_override();
-        let messages_len_before = self.messages.len();
 
         // 4. 应用 Agent 配置
         // 4a. 注入 system 消息
@@ -143,15 +142,13 @@ impl ReplSession {
         }
 
         // 7. 移除注入的 system 消息（避免污染后续对话历史）
-        // 只移除我们注入的那一条，位置在 messages_len_before
-        if self.messages.len() > messages_len_before {
-            let idx = messages_len_before;
-            if self.messages[idx].role == "system" {
-                self.messages.remove(idx);
-            }
-        }
-        // 引擎历史同样撤掉注入的 system 消息：它已经在 4a 被同步进引擎，
-        // 不撤回会永久留在引擎历史里污染后续每一轮
+        // B5 全量复查：`run_turn` 返回的是 core 构建后的 prompt 历史（含系统层、
+        // few-shot 示例与续写 nudge），按 `messages_len_before` 下标删一条已不可靠。
+        // 改为按角色/标记过滤所有注入层，只留真实对话——与 TUI/Server/headless
+        // 的 clean 口径一致。
+        self.messages
+            .retain(|m| m.role != "system" && m.name.as_deref() != Some("fewshot"));
+        // 引擎历史同步撤掉注入层，不撤回会永久留在引擎历史里污染后续每一轮。
         if let Some(al) = self.agent_loop.as_mut() {
             al.set_messages(self.messages.clone());
         }
@@ -426,6 +423,11 @@ impl ReplSession {
                 }
                 Err(e) => {
                     println!("\n[AgentLoop] 执行错误: {}", e);
+                    // B5 全量复查：`run_turn` 不再抽空引擎内部历史（clone 返回），
+                    // 错误路径下引擎仍持有本轮已产生的消息。宿主 `self.messages`
+                    // 必须同步，否则 `/save`、`/agent` 的 set_messages 会用旧快照
+                    // 反向覆盖引擎历史（旧 run_single 在两条路径都会同步）。
+                    self.messages = returned_agent_loop.messages().to_vec();
                     // 引擎归一 B2：不再降级到无 hooks/router 的简化循环（那会
                     // 静默绕过 Gate 管控）。直接把引擎放回并带诊断报错，下一轮
                     // 仍是同一条完整引擎路径。

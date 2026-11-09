@@ -1272,7 +1272,19 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 - **装配**：`main.rs:756/771` 不再把 router 折成单 provider，完整 `router.clone()` + `plugin_runtime.hook_manager().clone()` 传入 `run_tui`；删 `build_tui_system_prompt`（core `set_project_root` + PromptBuilder 同源）、删 TUI 自己的 `output_callback`（core `build_engine` 统一装，发 `CommandOutput`）、删 `cache_key` 字段。`App::new` 建最小 router 供单测；模型名仍由 `api_model_name` 剥限定前缀后交给 router（`tui.rs` 现 4,800 行，5,529→4,800 净 -729）。
 - **删除**：`run_agent_loop`（669 行）+ `try_non_stream_inference` + `session_command`、`tui/subagent.rs`（改由 `SubagentManager::with_router` 让 core 派发）。`tui/tests.rs` 9 处循环测试经 `engine_adapter::run_agent_loop`（`:600`，同 16 参签名的 cfg(test) 兼容层）驱动**真实 core 引擎**，断言随 core 语义更新（审批先于 ToolCallStart、拒绝反馈统一文案、沙箱 Ask 的 can_grant 由 `PermissionGrant` 判定等）；新增 7 项适配层单测（6 路审批映射、归档前缀、`ToolCallResult`/审批事件映射）。纯函数 `gate_auto_bypass`/`api_model_name`/`try_stream_inference`/`compacted_away_prefix` 保留给回归用例并标 `allow(dead_code)`。
 - **验证**：`cargo fmt --all --check` 干净；`cargo clippy --workspace --all-targets` 零 error、本批新增文件零告警；`cargo test --workspace --lib --bins` 全绿（CLI 448 含 8 项 adapter 新测 / core 2379 / GUI 69 / server 39 / tools 381 / models 256 / plugins 92 / sandbox 664 / evals 3 / watchdog 3，0 失败）；体积棘轮 650 文件 / 0 超限（`tui.rs` 4,800 行）。
-- **仅剩边界（B5）**：`headless.rs:186` 第三套手写循环；GUI 空闲态 `/compact` 的压缩引擎 hook 注入（需给 `ContextManager` 传 HookManager）。四前端（GUI/REPL/Server/TUI）至此共用同一条 `run_turn` FSM，`performance-analysis.md` §10 的「四前端不共用同一条循环」对这四端全部失效。
+- **仅剩边界（B5）**：`headless.rs:186` 第三套手写循环；GUI 空闲态 `/compact` 的压缩引擎 hook 注入（需给 `ContextManager` 传 HookManager）。四前端（GUI/REPL/Server/TUI）至此共用同一条 `run_turn` FSM，`performance-analysis.md` §10 的「四前端不共用同一条循环」对这四端全部失效。**→ 已由 §9.44 全部收口。**
+
+### 9.44 实施状态：引擎归一 B5 + B0–B5 全量回头复查（已完成，待发布）
+
+用户「开始 B5，完成后把 B0–B5 全部回头检查一遍」后，本批先收口最后两处缺口，再对三次提交（`e28e8ab8`/`cd7492a5` + B5 工作树）做逐 hunk 评审 + 三路并行缺陷审计，修复 15 处缺陷。完整清单见 `CHANGELOG.md` [1.0.566]。
+
+- **B5a · GUI 空闲态 /compact hooks**：`context.rs` 抽 `fire_compact_hook`（`:174`），空闲分支在 `compact_conversation_direct` 前发 `PreCompact`（Gate，`deny` 干净终止）、成功压缩后发 `PostCompact`（Observer）；`HookContext` 带 `session_id`。core `step_compact_with` 同步补 Gate 判定（此前只 `execute_hooks` 丢弃结果）、deny 时跳过压缩并推进 `CompactionComplete` 状态迁移（否则卡死 Compacting）、`PostCompact` 上下文补 `session_id`。新增 3 项 GUI 单测 + 1 项 core 单测。
+- **B5b · headless / rpc 归一**：`headless.rs` 删手写循环（984→733 行），改 `build_engine` + `run_turn`；新增 `headless_adapter.rs`（事件泵 + `AgentStreamEvent → HeadlessEvent` 翻译）。**保持** `run_turn` 6 参签名、`HeadlessEvent` 5 变体 wire 契约、`TurnState` 跨轮语义不变——`main.rs` 的 `-p` 与 `rpc_mode.rs` 持久会话零改动。`AgentCore` 补 `provider`/`hook_manager`/`plugin_runtime`/`session_id` 四个构造不变量，删 effort 派生死字段；rpc 测试改用 `wait_turn`（等响应而非固定 sleep）并放宽为语义断言。新增 4 项 adapter 单测。
+- **全量复查 P0（每轮都错）**：① TUI `submit_message` / Server `chat.rs` 重复 user 消息（core `run_turn` 自推一次，宿主又塞一次）→ 只传已存历史 + 落盘前 `clean_conversation_history`；② `run_turn` 复用实例 `state.iteration` 等 FSM 护栏跨轮泄漏（累计到 max_iterations 后新回合首轮即报废）→ core `run_inner` 加每轮定向重置；③ core 注入的 system/`fewshot` 层污染 `App.messages`/落盘/跨轮历史 → 四处统一过滤，首轮伪归档改为仅 `CompactionPerformed` 后归档。
+- **全量复查 P1**：④ rpc/headless 共享取消令牌被 abort 永久毒化 → 每轮 `clone_shared_with_fresh_token()`；⑤ 事件泵把 `Error`/`Done` 当终止（core 可恢复）→ 只认 `done_rx`；⑥ 审批条死键（`ApprovalRequired` 无 grants 全禁批准键）+ 二次审批覆盖 oneshot → 默认值 + 覆盖前按拒绝收口；⑦ Server 并发批次 `call_id` 错配、TUI 异步工具卡片转圈 → `ToolCallResult` 精确配对 + FIFO 兜底；⑧ 取消后 `JoinHandle::abort()` 硬杀 → detach 让 core 优雅收尾。
+- **全量复查 P2**：⑨ Gate deny 谓词改 `!results_should_proceed()`；⑩ `override_model` 联动 `router.user_override`；⑪ `health_check` 回退为不过 Gate 的运维探针；⑫ REPL 错误路径同步引擎历史；⑬ REPL `/agent` 按标记而非位置删注入 system；⑭ PreCompact Gate 语义 + `session_id`；⑮ 死赋值/语义变化登记（Suggest→plan_mode 仍执行只读工具、`gated_lightweight_chat_stream` 的 hook model 覆盖低危边界）。
+- **验证**：`cargo fmt --all --check` 干净；`cargo clippy --workspace --all-targets` 零 error、新增文件零告警；`cargo test --workspace --lib --bins` **连续两次全绿**（CLI 453 / core 2380 / GUI 72 / server 41 / tools 381 / models 256 / plugins 92 / sandbox 664 / evals 3 / watchdog 3，0 失败；`tools::tool_result_store::test_complete_batch_caps_result` 首轮为既有共享全局态 flaky，单独重跑与次轮全量均通过）；体积棘轮 650 文件 / 0 超限。
+- **结论**：五条执行路径（GUI/REPL/TUI/Server/headless）+ rpc 至此**全部**共用 `build_engine` + `run_turn`；`performance-analysis.md` §10 的「四前端不共用同一条循环」彻底失效，生效矩阵不再需要逐前端核查。Observer-only 半接线全程未做（都走完整 FSM）。
 
 ---
 
@@ -1627,8 +1639,10 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 | 无终端程序状态（OSC 9;4 / 7501） | **已收口**（§9.39）：`osc_sequences_for` 纯映射 + 主循环 dirty 分支单点 emit（映射名去重）+ Drop/panic/suspend 清理，draw 闭包之外写 |
 | /find 只有闪现计数、无交互式输入 | **已收口**（§9.40）：`SearchOverlay` 文本输入模态（逐字实时重算 + 常驻 i/N + ↑↓/Ctrl+n/N 跳转 + paste/mouse 护栏），`/find` 无参打开 |
 | /tree 是文本树、/sessions 无搜索 | **已收口第一刀**（§9.41）：`tui/session_tree.rs` 全屏浏览器（树形扁平化 + type-to-search + id 级光标保持 + 折叠），`SessionTreeReady` 事件接线；消息正文搜索/fork-at-message 后置 |
-| 四前端引擎分裂（hooks/failover 仅 GUI） | **已收口 B0–B4**（§9.42/§9.43）：core `build_engine` 唯一装配口强制注入 router+hook_manager、`run_turn` 可复用完整 FSM、GUI 一次性调用纳入 Gate、REPL/Server/TUI 全部删手写循环委托引擎；TUI 经 `tui/engine_adapter.rs` 做事件/审批/取消适配（App/渲染层零改动）。仅 B5（headless 独立循环 + GUI 空闲态 /compact 压缩引擎 hook）后置 |
+| 四前端引擎分裂（hooks/failover 仅 GUI） | **已收口 B0–B5 全部五条路径**（§9.42/§9.43/§9.44）：core `build_engine` 唯一装配口强制注入 router+hook_manager、`run_turn` 可复用完整 FSM；GUI/REPL/Server/TUI/headless（含 rpc）全部删手写循环委托引擎，各经一层事件适配保持自身 wire 契约；GUI 空闲态 /compact 补 Pre/PostCompact Gate。B5 后 `performance-analysis.md` §10 生效矩阵彻底失效 |
 | TUI 手写循环天花板（无 hooks/failover） | **已收口**（§9.43）：删 `run_agent_loop` 669 行 + `tui/subagent.rs`，`main.rs` 传完整 router/HookManager；`ToolCallResult` 事件补结果正文、6 路审批→`ApprovalDecision` 回灌、`CancellationToken` 替代 abort；`tui.rs` 5,529→4,800 行 |
+| headless / rpc 第三套手写循环 + 空闲态 /compact 无 hooks | **已收口**（§9.44）：`headless.rs` 删循环改 `build_engine`+`run_turn` + `headless_adapter.rs` 事件泵（6 参签名/wire/TurnState 不变）；GUI 空闲态 /compact 与 core `step_compact_with` 补 PreCompact Gate / PostCompact Observer；`headless.rs` 984→733 行 |
+| B0–B5 全量回头复查（重复 user 消息 / FSM 状态泄漏 / 注入层污染 / 取消令牌毒化 等） | **已修复 15 处**（§9.44，逐条见 `CHANGELOG.md` [1.0.566]）：P0 重复 user 消息（TUI+Server）、`iteration` 跨轮泄漏、system/fewshot 污染；P1 取消令牌毒化、事件泵提前终止、审批死键/覆盖、call_id 错配、取消硬杀；P2 Gate 谓词、`override_model`、health_check 探针、REPL 历史分叉、PreCompact Gate 等。均补回归测试，连续两次全量测试全绿 |
 
 ---
 
@@ -1689,3 +1703,9 @@ grep -n "Inv-Git add -A\|NoPrune" scripts/publish.ps1
 用户「先提交 B0–B3，然后继续 B4」后，B4 已实施：TUI 删除 669 行 `run_agent_loop` 与 `tui/subagent.rs`，改由 `tui/engine_adapter.rs`（约 970 行，含 8 项单测）委托 `build_engine` + `run_turn`；core 新增 `ToolCallResult` 事件补工具结果正文；`main.rs` 传完整 router + HookManager；审批 6 路映射、`CancellationToken` 取消、`queue_soft_interrupt` 插话、`MessagesSynced` 权威历史回灌与压缩归档全部落到适配层。四前端至此共用同一条 `run_turn` FSM。
 
 **仅剩 B5**：`headless.rs:186` 的独立手写循环 + GUI 空闲态 `/compact` 的压缩引擎 hook 注入。完整实施状态见 §9.43 与 `CHANGELOG.md` [1.0.567]。
+
+### 引擎归一 B5 + 全量复查结论（2026-11-09，收口 + 发版前）
+
+用户「开始 B5，完成后把 B0–B5 再全部回头检查一遍，确保没有 bug，然后发布」后：B5 收口 headless/rpc 委托与 GUI 空闲态 /compact hooks（§9.44）；随后对 `e28e8ab8`（B0–B3）、`cd7492a5`（B4）与 B5 工作树做逐 hunk 评审 + 三路并行缺陷审计，**修复 15 处缺陷**（P0：TUI/Server 每轮重复 user 消息、`run_turn` 复用实例 FSM 护栏跨轮泄漏、core 注入层污染会话历史；P1：取消令牌毒化、事件泵提前终止、审批死键/覆盖、call_id 错配、取消硬杀；P2：Gate 谓词、`override_model` 联动、health_check 探针、REPL 历史分叉、PreCompact Gate 等）。全部补回归测试，`cargo test --workspace --lib --bins` 连续两次全绿、fmt/clippy/棘轮全过。
+
+**判定**：五条执行路径 + rpc 至此全部共用 `build_engine` + `run_turn`；「四前端不共用同一条循环」彻底失效。三批 CHANGELOG 章节合并为单一 `[1.0.566]` 发版段。完整清单见 §9.44 与 `CHANGELOG.md` [1.0.566]。

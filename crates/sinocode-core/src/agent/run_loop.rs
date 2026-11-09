@@ -497,6 +497,26 @@ impl AgentLoop {
         self.state.js_leak_recovery_count = 0;
         // 重置输出异常恢复计数器（新对话轮次开始，v1.0.388）
         self.state.output_anomaly_recovery_count = 0;
+        // 引擎归一 B5 全量复查：`run_turn` 可复用同一实例（REPL/rpc/headless），
+        // 但下面这些 FSM 护栏原本只在 `run()`（消费 self、每轮新实例）里天然归零。
+        // 不重置会让 `state.iteration` 跨用户轮次累加：累计达到 max_iterations 后，
+        // 每个新回合第一轮就触发「收尾提示 / 达到最大迭代次数 Error」，引擎永久报废。
+        // 保留累计统计（total_* / tool_call_count / task_steps / hook_manager /
+        // circuit_breaker），只清**每轮**判定状态。
+        self.state.iteration = 0;
+        self.state.max_iterations_nudge_injected = false;
+        self.state.consecutive_compactions = 0;
+        self.state.compaction_tolerance_remaining = 0;
+        self.state.compaction_no_reduction = false;
+        self.state.loop_detection_count = 0;
+        self.state.recent_tool_signatures.clear();
+        self.state.failed_approaches.clear();
+        self.state.consecutive_tool_failures = 0;
+        self.state.consecutive_failed_key = None;
+        self.state.consecutive_failed_count = 0;
+        self.state.consecutive_timeouts = 0;
+        self.state.identical_failure = Default::default();
+        self.state.invalid_output_continuation_count = 0;
         // v1.0.322：重置上个任务的 todo 清单状态。否则旧任务的 task_step_statuses 会跨
         // 用户轮次残留，导致新任务（未使用 todo_write）仍被注入旧进度提示、Goal Gate 误报
         // 有待完成项。step_build_prompt 会同步清除历史注入的进度消息。

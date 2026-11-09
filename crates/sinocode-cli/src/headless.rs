@@ -5,18 +5,15 @@
 // 支持三种权限模式：Suggest、AutoEdit、FullAuto。
 // =============================================================================
 
-use futures::StreamExt;
-use sinocode_core::agent::AgentLoop;
 use sinocode_core::config::SinoCodeConfig;
-use sinocode_core::convert::tool_to_definition;
 use sinocode_models::effort::EffortLevel as AgentEffortLevel;
 use sinocode_models::router::ModelRouter;
-use sinocode_models::types::{ChatMessage, ChatRequest, ChatStreamChunk, ToolCall, ToolDefinition};
+use sinocode_models::types::ChatMessage;
 use sinocode_tools::executor::ToolExecutor;
 use sinocode_tools::registry::ToolRegistry;
 use sinocode_tools::types::ToolContext;
 use std::sync::{Arc, RwLock};
-use tracing::{error, warn};
+use tracing::warn;
 
 /// Headless 运行配置
 #[derive(Debug, Clone)]
@@ -96,26 +93,27 @@ impl OutputFormat {
 // `run_headless` 变薄壳——行为与事件序列不变，既有消费方（JsonStream 管道）
 // 无感；rpc 模式与 headless 共享**同一份**循环实现，不养第二份 agent 循环。
 
-/// Agent 装配产物（路由器 / 执行器 / 工具表 / effort 派生参数）
+/// Agent 装配产物（引擎归一 B5：只保留 core 引擎需要的输入）
 pub struct AgentCore {
     pub router: ModelRouter,
     pub executor: Arc<ToolExecutor>,
-    pub tools: Vec<ToolDefinition>,
     /// 实际使用的模型名（用户指定或 provider 默认）
     pub model_name: String,
-    /// effort 折算后的推理上限
-    pub effort_max_tokens: usize,
-    /// effort 折算后的最大迭代数
+    /// effort 折算后的最大迭代数（交给 AgentLoopConfig.max_iterations）
     pub max_iterations: usize,
-    /// effort 折算后的工具输出截断阈值（字节）
-    pub truncate_output: usize,
-    /// effort 是否跳过审查提示
-    pub skip_review: bool,
     pub permission_mode: PermissionMode,
-    pub effort: AgentEffortLevel,
     /// 取消令牌：rpc 的 abort 经它打断工具执行与迭代（推理 await 不可断，
     /// 取消在迭代/工具边界生效——M1 语义，见 §7.9）
     pub cancellation: tokio_util::sync::CancellationToken,
+    // ── 引擎归一 B5：build_engine 的必填构造不变量 ──
+    /// 绑定的默认/回退 provider（自 router 解析，供 AgentLoop 取能力位）
+    pub provider: Arc<dyn sinocode_models::provider::ModelProvider>,
+    /// 项目 HookManager（Gate deny/modify 在 headless/rpc 生效）
+    pub hook_manager: Arc<tokio::sync::RwLock<sinocode_plugins::hooks::HookManager>>,
+    /// 保留 PluginRuntime 引用，确保 hook 配置在会话期不被释放
+    pub plugin_runtime: Arc<tokio::sync::RwLock<sinocode_plugins::PluginRuntime>>,
+    /// 会话 ID（rpc 持久会话用；core 的 steering / 缓存键依赖它）
+    pub session_id: String,
 }
 
 impl AgentCore {
@@ -173,13 +171,16 @@ impl AgentCore {
                 });
         let plugin_runtime: Arc<tokio::sync::RwLock<sinocode_plugins::PluginRuntime>> =
             Arc::new(tokio::sync::RwLock::new(plugin_runtime));
+        // 引擎归一 B5：HookManager 是 build_engine 的必填项，从本会话的
+        // PluginRuntime 取（与 GUI/REPL/TUI/Server 同一份加载入口）。
+        let hook_manager = plugin_runtime.read().await.hook_manager().clone();
 
         let executor = create_headless_executor(
             plan_mode,
             skip_approval,
             &working_dir,
             checkpoint_callback,
-            plugin_runtime,
+            plugin_runtime.clone(),
             app_config.agent.strict_tool_param_validation,
         );
 
@@ -210,41 +211,36 @@ impl AgentCore {
                 .unwrap_or(model_name.clone())
         };
 
-        // 获取工具定义
-        let tools: Vec<ToolDefinition> = executor
-            .registry()
-            .all()
-            .iter()
-            .map(tool_to_definition)
-            .collect();
-
-        // 获取模型最大输出 Token 数
-        let max_output_tokens: usize = router
-            .get_provider(router.default_provider_name().unwrap_or(""))
-            .map(|p| p.max_output_tokens() as usize)
-            .unwrap_or(4096);
-
-        // 根据努力级别调整推理参数和行为
-        let (effort_max_tokens, max_iterations, truncate_output) = match config.effort {
-            AgentEffortLevel::Fast => (max_output_tokens / 2, 10.min(config.max_iterations), 5000),
-            AgentEffortLevel::Normal => (max_output_tokens, config.max_iterations, 50000),
-            AgentEffortLevel::High => (max_output_tokens, config.max_iterations, 50000),
-            AgentEffortLevel::Ultra => (max_output_tokens, 100.max(config.max_iterations), 50000),
+        // 引擎归一 B5：工具表 / max_output_tokens / 输出截断 / 审查提示全部由
+        // core `AgentLoop` 自行管理（visible_to_llm + PromptBuilder + 压缩管线），
+        // 这里只保留 effort 对迭代上限的折算（与 GUI/REPL 的 max_iterations 同义）。
+        let max_iterations = match config.effort {
+            AgentEffortLevel::Fast => 10.min(config.max_iterations),
+            AgentEffortLevel::Ultra => 100.max(config.max_iterations),
+            _ => config.max_iterations,
         };
-        let skip_review = config.effort.skip_review();
+
+        // build_engine 需要一个绑定的 provider（router 内部另有自己的 map）。
+        // 与 GUI main.rs / Server chat.rs 同口径：按 default_provider_name 取。
+        let provider = router
+            .get_provider(router.default_provider_name().unwrap_or(""))
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("headless: 未配置可用的模型提供商"))?;
+
+        // rpc 持久会话用进程级稳定 id；单轮 headless 也用它拿到稳定缓存键。
+        let session_id = format!("headless-{}", std::process::id());
 
         Ok(Self {
             router,
             executor,
-            tools,
             model_name: current_model,
-            effort_max_tokens,
             max_iterations,
-            truncate_output,
-            skip_review,
             permission_mode: config.permission_mode.clone(),
-            effort: config.effort.clone(),
             cancellation: tokio_util::sync::CancellationToken::new(),
+            provider,
+            hook_manager,
+            plugin_runtime,
+            session_id,
         })
     }
 }
@@ -267,14 +263,13 @@ pub struct TurnOutcome {
     pub aborted: bool,
 }
 
-/// 跑一轮 prompt 的完整 agent 循环（事件经 `sink`、工具日志经 `tool_log`）
+/// 跑一轮 prompt（引擎归一 B5：委托 core `build_engine` + `run_turn`）
 ///
-/// 与原 run_headless 循环体一一对应（行为/事件序列不变）：
-/// - `sink` 承接全部 [`HeadlessEvent`]（headless 侧转发 JsonStream；rpc 侧
-///   包上 `{"type":"event",...}` 转发 stdout）；
-/// - `tool_log` 承接人类可读的进度行（headless 侧 eprintln 按 OutputFormat
-///   分流；rpc 侧走 tracing，不污染 stdout 协议流）；
-/// - `core.cancellation` 在迭代边界检查，触发即提前返回 `aborted=true`。
+/// 对外 6 参签名、`HeadlessEvent` wire 契约、`TurnState` 跨轮语义全部保持不变
+/// （`main.rs` 的 `-p` 与 `rpc_mode.rs` 的持久会话都依赖它们）。变化只在内部：
+/// 删掉手写的「推理 → 工具 → 续写」循环，改由 core 完整 FSM 执行，一次性拿到
+/// hooks（Gate deny/modify）、ModelRouter failover、压缩管线与 @ 引用展开。
+/// 事件经 `crate::headless_adapter::pump_events` 翻译成既有 `HeadlessEvent`。
 pub async fn run_turn(
     core: &AgentCore,
     state: &mut TurnState,
@@ -284,268 +279,133 @@ pub async fn run_turn(
     tool_log: &(dyn Fn(&str) + Send + Sync),
 ) -> TurnOutcome {
     let start = std::time::Instant::now();
+
+    // ── 1. 装配 core 引擎（router + hook_manager 强制注入）──
+    // Suggest 映射为 core plan_mode：不执行写操作，把 tool_calls 记成
+    // PlannedStep 并回灌反馈。注意 core plan_mode 仍允许只读工具（read_file /
+    // list_directory / web_fetch …），与旧手写循环「任何工具都不跑」不完全等价
+    // ——这是引擎归一后刻意接受的语义变化，已登记在 §9.44 / CHANGELOG。
+    // headless 无交互审批 UI：审批事件由 pump 统一批准（与旧手写循环「直接
+    // 执行、不弹审批」一致）。`AgentLoopConfig.permission_mode` 在 core 里只
+    // 做校验、运行时读的是 executor.context().permission_mode，故这里不设。
+    let agent_config = sinocode_core::AgentLoopConfig {
+        max_iterations: core.max_iterations.max(1),
+        plan_mode: core.permission_mode == PermissionMode::Suggest,
+        auto_approve_low_risk: true,
+        ..Default::default()
+    };
+
+    // B5 全量复查：rpc 是持久会话，`core.executor` 跨轮复用。core 的
+    // `AgentLoop::new` 从 executor.context 克隆 cancellation_token；一旦某轮
+    // abort 取消了它，token 永久 cancelled，之后**每一轮**都会立即退出。
+    // 与 GUI `chat.rs:335` 同款：每轮用共享状态但全新 token 的执行器。
+    let turn_executor = Arc::new(core.executor.clone_shared_with_fresh_token());
+    let spec = sinocode_core::EngineSpec::new(
+        agent_config,
+        core.provider.clone(),
+        turn_executor,
+        sinocode_core::fork_router(&core.router, Some(&core.model_name)),
+        core.hook_manager.clone(),
+    )
+    .with_project_root(std::path::PathBuf::from(
+        &core.executor.context().working_dir,
+    ))
+    .with_session_id(core.session_id.clone())
+    .with_messages(state.messages.clone())
+    .with_override_model(Some(core.model_name.clone()));
+
+    // 保留 PluginRuntime 引用（hook 配置生命周期），避免被提前释放。
+    let _runtime_guard = core.plugin_runtime.clone();
+    let (mut agent, _mirror) = sinocode_core::build_engine(spec);
+
+    let event_rx = agent.subscribe();
+    let approval_tx = agent.approval_sender();
+    let engine_cancel = agent.cancellation_token().clone();
+
+    // ── 2. 取消桥接：rpc 的 abort（core.cancellation）→ 引擎取消令牌 ──
+    // core 的 run_turn 在推理/工具/审批等待点检查自己的令牌；这里把外部令牌
+    // 桥过去，task 在 run_turn 结束后 abort（不泄漏）。
+    let outer_cancel = cancel.clone();
+    let bridge_cancel = engine_cancel.clone();
+    let bridge = tokio::spawn(async move {
+        tokio::select! {
+            _ = outer_cancel.cancelled() => bridge_cancel.cancel(),
+        }
+    });
+
+    // ── 3. 主任务 + 事件泵并发（oneshot 界定终止，Done 之后还有尾事件）──
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let run_fut = async {
+        let result = agent.run_turn(prompt.to_string()).await;
+        let _ = done_tx.send(());
+        result
+    };
+    let mut stats = crate::headless_adapter::TurnStats::default();
+    let pump_fut = crate::headless_adapter::pump_events(
+        event_rx.unwrap_or_else(|| tokio::sync::mpsc::channel(1).1),
+        sink,
+        tool_log,
+        approval_tx,
+        done_rx,
+        &mut stats,
+    );
+    let (result, ()) = futures::join!(run_fut, pump_fut);
+    bridge.abort();
+
+    // ── 4. 回灌权威历史（rpc 持久会话跨轮依赖它）──
     let mut final_output = String::new();
     let mut success = true;
     let mut aborted = false;
-    // 连续「只描述下一步、不调工具」的续写提示次数上限
-    const PENDING_ACTION_LIMIT: u32 = 3;
-    let mut pending_action_nudges: u32 = 0;
-
-    state.messages.push(ChatMessage::user(prompt));
-
-    for i in 0..core.max_iterations {
-        if cancel.is_cancelled() {
-            aborted = true;
-            success = false;
-            break;
-        }
-        let iterations = i + 1;
-        state.iterations = iterations;
-
-        sink(&HeadlessEvent::InferenceStart {
-            iteration: iterations,
-        });
-
-        // 构建推理请求
-        let mut request = ChatRequest::new(&core.model_name, state.messages.clone());
-        if !core.tools.is_empty() {
-            request = request.with_tools(core.tools.clone());
-        }
-        request = request.with_max_tokens(core.effort_max_tokens as u32);
-
-        // 推理
-        let (content, tool_calls, usage) =
-            match try_stream_inference(&core.router, prompt, request).await {
-                Ok(result) => result,
-                Err(e) => {
-                    final_output = format!("推理失败: {}", e);
+    match result {
+        Ok((agent_out, messages)) => {
+            // B5 全量复查：core 返回的 `messages` 是构建后的 prompt 历史，含
+            // 系统层 + few-shot 示例 + 运行中注入的 system 提示。rpc 会话跨轮
+            // 复用 `state.messages`，若原样回灌会不断累积虚假对话/系统层。
+            // 只保留真实对话（与 Server/TUI 的 clean 口径一致）。
+            state.messages = messages
+                .into_iter()
+                .filter(|m| m.role != "system" && m.name.as_deref() != Some("fewshot"))
+                .collect();
+            match agent_out {
+                sinocode_core::agent::AgentOutput::Text(t) => final_output = t,
+                sinocode_core::agent::AgentOutput::Error(e) => {
+                    final_output = e;
                     success = false;
-                    break;
                 }
-            };
-
-        // 添加助手消息
-        let assistant_msg = if tool_calls.is_empty() {
-            ChatMessage::assistant(&content)
-        } else {
-            ChatMessage::assistant_with_tools(&content, tool_calls.clone())
-        };
-        state.messages.push(assistant_msg);
-
-        // 累加本轮真实 token 用量（优先取 API usage；若接口未返回则回退到字符估算）
-        let prompt_tokens = usage.prompt_tokens as usize;
-        let completion_tokens = usage.completion_tokens as usize;
-        if prompt_tokens > 0 || completion_tokens > 0 {
-            state.total_prompt_tokens += prompt_tokens;
-            state.total_completion_tokens += completion_tokens;
-        } else {
-            state.total_prompt_tokens += content.chars().count() / 4;
-        }
-
-        sink(&HeadlessEvent::InferenceComplete {
-            iteration: iterations,
-            content: content.clone(),
-            tool_call_count: tool_calls.len(),
-        });
-
-        // 如果没有工具调用，检查是否需要继续执行
-        // 关键修复：简单的完成检测，防止模型过早结束任务
-        if tool_calls.is_empty() {
-            // 检查内容是否为空
-            if content.trim().is_empty() {
-                // 空响应，注入续写提示
-                state.messages.push(ChatMessage::user(
-                    "你没有输出任何内容。请继续执行任务，使用工具完成工作。如果任务已完成，请输出总结。",
-                ));
-                continue;
-            }
-
-            // 检查内容是否包含"继续工作"的信号（如太短、只是计划描述等）
-            let content_lower = content.to_lowercase();
-            let is_too_short = content.chars().count() < 20;
-
-            // 检查是否为意图描述而非最终回复
-            let intent_signals = [
-                "让我",
-                "我需要",
-                "我将",
-                "我来",
-                "我先",
-                "let me",
-                "i need to",
-                "i will",
-            ];
-            let has_intent = intent_signals.iter().any(|s| content_lower.starts_with(s));
-
-            // 与主循环同一判定：正文停在「我这就去做」这类未完成意图上却无工具调用。
-            // 旧实现只看开头短语，模型的超长推演（例如 16k 字英文、最后一句
-            // "Let me check … first."）会被当成最终回复，任务半途而废。
-            let pending_action = AgentLoop::content_ends_with_pending_action(&content);
-
-            if pending_action && pending_action_nudges >= PENDING_ACTION_LIMIT {
-                // 连续多轮只说不做：如实失败，不把半截推演当产出
-                final_output = format!(
-                    "模型连续 {PENDING_ACTION_LIMIT} 次只在正文中描述下一步、未调用任何工具，任务未完成。"
-                );
-                success = false;
-                break;
-            }
-
-            // 如果内容太短、以意图短语开头或停在未完成意图上，注入续写提示
-            if is_too_short || (has_intent && iterations > 1) || pending_action {
-                if pending_action {
-                    pending_action_nudges += 1;
+                sinocode_core::agent::AgentOutput::ToolCalls(_) => {
+                    // FSM 正常收尾不会返回未执行的 ToolCalls；保守处理。
+                    success = false;
                 }
-                state.messages.push(ChatMessage::user(
-                    "你的回复太短或只是在描述计划。请使用工具继续执行任务，完成后再输出总结。",
-                ));
-                continue;
-            }
-
-            // 正常完成
-            final_output = content;
-            break;
-        }
-
-        // 执行工具调用
-        for tc in &tool_calls {
-            let tool_name = &tc.function.name;
-
-            sink(&HeadlessEvent::ToolCallStart {
-                iteration: iterations,
-                tool: tool_name.clone(),
-                arguments: tc.function.arguments.clone(),
-            });
-            let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
-                Ok(v) => v,
-                Err(e) => {
-                    // 参数 JSON 解析失败：回传错误让模型修正，而非带空对象盲执行
-                    let err_msg = format!("工具参数 JSON 解析失败 ({}): {}", tool_name, e);
-                    sink(&HeadlessEvent::ToolCallComplete {
-                        iteration: iterations,
-                        tool: tool_name.clone(),
-                        success: false,
-                        duration_ms: 0,
-                        output: err_msg.clone(),
-                    });
-                    state
-                        .messages
-                        .push(ChatMessage::tool_result(&tc.id, &err_msg));
-                    continue;
-                }
-            };
-
-            // 权限检查
-            if core.permission_mode == PermissionMode::Suggest {
-                // 建议模式：不执行，只记录
-                tool_log(&format!(
-                    "[建议] 执行工具: {}({})",
-                    tool_name,
-                    truncate_str(&tc.function.arguments, 100)
-                ));
-                state.messages.push(ChatMessage::tool_result(
-                    &tc.id,
-                    format!("建议模式：跳过执行 {}", tool_name),
-                ));
-                continue;
-            }
-
-            // 执行工具
-            let result = core.executor.execute(tool_name, &args).await;
-            match result {
-                Ok(exec_result) => {
-                    let result_content = if exec_result.success {
-                        exec_result.content.unwrap_or_default()
-                    } else {
-                        format!(
-                            "工具执行失败: {}",
-                            exec_result.error.as_deref().unwrap_or("未知错误")
-                        )
-                    };
-
-                    // 根据 effort 级别截断输出（按字节边界安全截断，避免在多字节 UTF-8 字符中间切片 panic）
-                    let result_content = if result_content.len() > core.truncate_output {
-                        let end = result_content
-                            .char_indices()
-                            .take_while(|(i, _)| *i <= core.truncate_output)
-                            .last()
-                            .map(|(i, c)| i + c.len_utf8())
-                            .unwrap_or(0);
-                        format!(
-                            "{}...[输出已截断，共 {} 字符]",
-                            &result_content[..end],
-                            result_content.chars().count()
-                        ) // R13-F15: 显示字符数而非字节数
-                    } else {
-                        result_content.clone()
-                    };
-
-                    tool_log(&format!(
-                        "[工具] {} - {} ({}ms){}",
-                        tool_name,
-                        if exec_result.success {
-                            "成功"
-                        } else {
-                            "失败"
-                        },
-                        exec_result.duration_ms,
-                        if core.skip_review {
-                            " [快速模式: 跳过审查]"
-                        } else {
-                            ""
-                        }
-                    ));
-
-                    sink(&HeadlessEvent::ToolCallComplete {
-                        iteration: iterations,
-                        tool: tool_name.clone(),
-                        success: exec_result.success,
-                        duration_ms: exec_result.duration_ms,
-                        output: result_content.clone(),
-                    });
-
-                    state
-                        .messages
-                        .push(ChatMessage::tool_result(&tc.id, &result_content));
-                }
-                Err(e) => {
-                    let err_msg = format!("工具执行错误: {}", e);
-                    tool_log(&format!("[工具] {} - 错误: {}", tool_name, e));
-                    sink(&HeadlessEvent::ToolCallComplete {
-                        iteration: iterations,
-                        tool: tool_name.clone(),
-                        success: false,
-                        duration_ms: 0,
-                        output: err_msg.clone(),
-                    });
-                    state
-                        .messages
-                        .push(ChatMessage::tool_result(&tc.id, &err_msg));
-                }
+                sinocode_core::agent::AgentOutput::ToolResult { .. } => {}
             }
         }
-
-        // Ultra 模式下，工具执行后添加审查提示
-        if core.effort == AgentEffortLevel::Ultra && !tool_calls.is_empty() {
-            state.messages.push(ChatMessage::user(
-                "请审查上一步工具调用的结果，确认是否正确，如有问题请修正。",
-            ));
+        Err(e) => {
+            final_output = format!("推理失败: {}", e);
+            success = false;
         }
     }
-
-    // 如果达到最大迭代次数
-    if state.iterations >= core.max_iterations && final_output.is_empty() && !aborted {
-        final_output = "达到最大迭代次数限制".to_string();
+    if cancel.is_cancelled() {
+        aborted = true;
         success = false;
-    }
-    if aborted {
         final_output = "已被中止".to_string();
     }
+    if stats.saw_error {
+        success = false;
+        if final_output.is_empty() {
+            final_output = "推理过程中发生错误".to_string();
+        }
+    }
+
+    // token/迭代统计：core 的 SessionStats 是累计权威值（pump 已折算）。
+    state.total_prompt_tokens = stats.tokens_used;
+    state.total_completion_tokens = 0;
+    state.iterations = stats.iterations.max(1);
 
     let duration_ms = start.elapsed().as_millis() as u64;
+    // 唯一的 Done（与旧手写循环一致，JsonStream/rpc 都靠它收尾）。
     sink(&HeadlessEvent::Done {
         output: final_output.clone(),
-        tokens_used: state.total_prompt_tokens + state.total_completion_tokens,
+        tokens_used: stats.tokens_used,
         iterations: state.iterations,
         success,
         duration_ms,
@@ -762,131 +622,10 @@ fn emit_event(event: &HeadlessEvent, output_format: &OutputFormat) {
     }
 }
 
-/// 尝试流式推理，返回 (内容文本, 工具调用列表, token 用量)
-async fn try_stream_inference(
-    router: &ModelRouter,
-    user_input: &str,
-    request: ChatRequest,
-) -> anyhow::Result<(String, Vec<ToolCall>, StreamUsage)> {
-    // 尝试流式推理
-    match router
-        .route_and_chat_stream(user_input, request.clone())
-        .await
-    {
-        Ok(stream) => collect_stream(stream).await,
-        Err(_) => {
-            // 回退到非流式
-            let response = router
-                .route_and_chat(user_input, request)
-                .await
-                .map_err(|e| anyhow::anyhow!("{}", e))?;
-            let usage = StreamUsage {
-                prompt_tokens: response.usage.prompt_tokens,
-                completion_tokens: response.usage.completion_tokens,
-            };
-            let choice = response
-                .choices
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("模型返回空响应"))?;
-            Ok((
-                choice.message.content.as_text(),
-                choice.message.tool_calls.unwrap_or_default(),
-                usage,
-            ))
-        }
-    }
-}
-
-/// 流式推理的 Token 用量统计
-#[derive(Debug, Default, Clone, Copy)]
-pub struct StreamUsage {
-    /// 累计输入 token
-    pub prompt_tokens: u32,
-    /// 累计输出 token
-    pub completion_tokens: u32,
-}
-
-/// 从流式响应中收集完整内容
-async fn collect_stream(
-    mut stream: Box<
-        dyn futures::Stream<Item = sinocode_models::error::ModelResult<ChatStreamChunk>>
-            + Unpin
-            + Send,
-    >,
-) -> anyhow::Result<(String, Vec<ToolCall>, StreamUsage)> {
-    let mut content = String::new();
-    let mut tool_calls_map: std::collections::HashMap<u32, ToolCall> =
-        std::collections::HashMap::new();
-    let mut usage = StreamUsage::default();
-
-    while let Some(chunk_result) = stream.next().await {
-        match chunk_result {
-            Ok(chunk) => {
-                // 从流式块的 usage 中累加真实 token 用量（多数 OpenAI 兼容接口
-                // 仅在末块携带完整 usage，其余块为 None，累加非 None 即可得到总数）
-                if let Some(u) = chunk.usage {
-                    if u.prompt_tokens > 0 {
-                        usage.prompt_tokens = u.prompt_tokens;
-                    }
-                    if u.completion_tokens > 0 {
-                        usage.completion_tokens = u.completion_tokens;
-                    }
-                }
-                for choice in chunk.choices {
-                    if let Some(token) = choice.delta.content {
-                        content.push_str(&token);
-                    }
-                    if let Some(deltas) = choice.delta.tool_calls {
-                        for delta in deltas {
-                            let entry =
-                                tool_calls_map
-                                    .entry(delta.index)
-                                    .or_insert_with(|| ToolCall {
-                                        id: String::new(),
-                                        call_type: "function".to_string(),
-                                        function: sinocode_models::types::FunctionCall {
-                                            name: String::new(),
-                                            arguments: String::new(),
-                                        },
-                                    });
-                            if let Some(id) = delta.id {
-                                if !id.is_empty() {
-                                    entry.id = id;
-                                }
-                            }
-                            if let Some(name) = delta.name {
-                                if !name.is_empty() {
-                                    entry.function.name = name;
-                                }
-                            }
-                            if let Some(args) = delta.arguments {
-                                entry.function.arguments.push_str(&args);
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                // R-HEADLESS-001: 流式块错误须 error 级（warn 在默认 error 过滤下不可见），
-                // 否则中途断流会被静默当成完整响应。
-                error!("流式响应块错误: {}", e);
-                if !content.ends_with("[流式响应中断]") {
-                    content.push_str("\n[流式响应中断]");
-                }
-            }
-        }
-    }
-
-    // 按 index 键排序，恢复模型返回的工具调用原始顺序
-    let mut tool_calls: Vec<(u32, ToolCall)> = tool_calls_map.into_iter().collect();
-    tool_calls.sort_by_key(|(idx, _)| *idx);
-    let tool_calls: Vec<ToolCall> = tool_calls.into_iter().map(|(_, tc)| tc).collect();
-
-    Ok((content, tool_calls, usage))
-}
-
 /// 截断字符串（字符级别，UTF-8 安全）
+///
+/// 引擎归一 B5 后生产路径改由 core 管工具输出整形；保留本纯函数给回归用例。
+#[allow(dead_code)]
 fn truncate_str(s: &str, max_len: usize) -> String {
     if s.chars().count() <= max_len {
         s.to_string()

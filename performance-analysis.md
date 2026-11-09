@@ -437,3 +437,9 @@ clippy `-D warnings`（既有 lint 白名单下）触及的 11 个文件零告�
 ### 10.6 结构性前提再更新（引擎归一 B4，2026-11-09）
 
 B4 后 **TUI 手写循环也删除**（`tui/engine_adapter.rs` 委托 `build_engine` + `run_turn`），四前端（GUI / REPL / Server / TUI）至此全部跑 core 同一条 `run_turn` FSM，hooks（Gate deny/modify）与 ModelRouter failover 不再分前端生效。上面 §10 开头的「四个前端不共用同一条循环」**对这四端全部失效**；生效矩阵只剩 `headless.rs:186` 一处（B5，按用户决策后置）。详见 §9.43 与 `CHANGELOG.md` [1.0.567]。
+
+### 10.7 结构性前提终态（引擎归一 B5 + 全量复查，2026-11-09）
+
+B5 后 `headless.rs` 手写循环与 `rpc_mode.rs` 也删除/委托 `build_engine` + `run_turn`（`headless_adapter.rs` 事件泵），GUI 空闲态 `/compact` 补上 hooks。**五条执行路径（GUI / REPL / TUI / Server / headless）+ rpc 至此全部共用同一条 `run_turn` FSM**，§10 开头的「四个前端不共用同一条循环」**彻底失效**，整张生效矩阵不再需要逐前端核查——后续任何引擎优化只需问「这条代码在 `run_turn` 里是否唯一一份」。
+
+随后对 B0–B5 三次提交做了全量回头复查，修复 15 处缺陷（含每轮重复 user 消息、FSM 状态跨轮泄漏、core 注入层污染会话历史、取消令牌毒化等），清单见 §9.44 与 `CHANGELOG.md` [1.0.566]。

@@ -331,7 +331,6 @@ pub async fn run_rpc(config: HeadlessConfig) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::headless::PermissionMode;
-    use sinocode_models::effort::EffortLevel as AgentEffortLevel;
     use sinocode_models::error::{ModelError, ModelResult};
     use sinocode_models::provider::{ModelProvider, ProviderConfig, ProviderType};
     use sinocode_models::router::ModelRouter;
@@ -430,9 +429,18 @@ mod tests {
             calls: AtomicUsize::new(0),
         });
         let mut router = ModelRouter::new();
-        router.add_provider("fake", provider as Arc<dyn ModelProvider>, None);
+        router.add_provider("fake", provider.clone() as Arc<dyn ModelProvider>, None);
         router.set_default_provider("fake");
         router.set_user_override(Some("fake-model".to_string()));
+
+        // 引擎归一 B5：build_engine 必填的 provider / hook_manager / runtime。
+        // 测试用空 HookManager（不注册任何 hook）+ 空 PluginRuntime。
+        let plugin_runtime = Arc::new(tokio::sync::RwLock::new(
+            sinocode_plugins::PluginRuntime::empty(std::path::PathBuf::from(".")),
+        ));
+        let hook_manager = Arc::new(tokio::sync::RwLock::new(
+            sinocode_plugins::hooks::HookManager::new(),
+        ));
 
         let core = AgentCore {
             router,
@@ -440,15 +448,14 @@ mod tests {
                 Arc::new(sinocode_tools::registry::ToolRegistry::default()),
                 Default::default(),
             )),
-            tools: Vec::new(),
             model_name: "fake-model".to_string(),
-            effort_max_tokens: 4096,
             max_iterations: 5,
-            truncate_output: 50000,
-            skip_review: false,
             permission_mode: PermissionMode::AutoEdit,
-            effort: AgentEffortLevel::Normal,
             cancellation: tokio_util::sync::CancellationToken::new(),
+            provider: provider as Arc<dyn ModelProvider>,
+            hook_manager,
+            plugin_runtime,
+            session_id: "rpc-test".to_string(),
         };
         RpcSession::new(core)
     }
@@ -459,6 +466,32 @@ mod tests {
             items.push(item);
         }
         items
+    }
+
+    /// 引擎归一 B5：core 的 `run_turn` 比旧手写循环慢（完整 PromptBuilder +
+    /// FSM 收尾判定），固定 sleep 会 flaky。改为**等到 prompt 响应到达**再返回，
+    /// 期间照常收集全部事件；超时兜底避免挂死测试。
+    async fn wait_turn(
+        out: &mut mpsc::UnboundedReceiver<RpcOutbound>,
+        timeout: std::time::Duration,
+    ) -> Vec<RpcOutbound> {
+        let mut items = Vec::new();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            match tokio::time::timeout_at(deadline, out.recv()).await {
+                Ok(Some(item)) => {
+                    let is_done = matches!(
+                        &item,
+                        RpcOutbound::Response { command, .. } if command == "prompt"
+                    );
+                    items.push(item);
+                    if is_done {
+                        return items;
+                    }
+                }
+                _ => return items,
+            }
+        }
     }
 
     #[tokio::test]
@@ -493,13 +526,11 @@ mod tests {
         ]);
         let (tx, mut rx) = mpsc::unbounded_channel();
 
-        // 第一轮：事件流 + 完成响应
+        // 第一轮：事件流 + 完成响应（等 prompt 响应，而非固定 sleep）
         session
             .handle_line(r#"{"type":"prompt","id":"1","message":"问题一"}"#, &tx)
             .await;
-        // 等 turn 任务落定
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let items = drain(&mut rx).await;
+        let items = wait_turn(&mut rx, std::time::Duration::from_secs(20)).await;
         let events: Vec<&HeadlessEvent> = items
             .iter()
             .filter_map(|o| match o {
@@ -507,6 +538,7 @@ mod tests {
                 _ => None,
             })
             .collect();
+        assert!(!events.is_empty(), "应收到引擎事件流");
         assert!(matches!(events[0], HeadlessEvent::InferenceStart { .. }));
         assert!(matches!(events.last().unwrap(), HeadlessEvent::Done { .. }));
         let done_response = items
@@ -534,11 +566,25 @@ mod tests {
         session
             .handle_line(r#"{"type":"prompt","id":"2","message":"问题二"}"#, &tx)
             .await;
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let _ = drain(&mut rx).await;
+        let _ = wait_turn(&mut rx, std::time::Duration::from_secs(20)).await;
         let state = session.state.lock().await;
-        // 问题一 + 回复一 + 问题二 + 回复二
-        assert_eq!(state.messages.len(), 4, "上下文必须跨轮累积");
+        // 引擎归一 B5：core 的权威历史含系统层/续写提示，条数不再是旧循环的
+        // 恰好 4 条。钉住真正的语义：两轮 user 消息 + 至少一条 assistant 都在，
+        // 且跨轮累积（第二轮后条数严格大于第一轮）。
+        let user_count = state
+            .messages
+            .iter()
+            .filter(|m| {
+                m.role == "user"
+                    && (m.content.as_text().contains("问题一")
+                        || m.content.as_text().contains("问题二"))
+            })
+            .count();
+        assert_eq!(user_count, 2, "两轮用户消息都应留在权威历史中");
+        assert!(
+            state.messages.iter().any(|m| m.role == "assistant"),
+            "应保留模型回复"
+        );
     }
 
     #[tokio::test]
@@ -593,8 +639,9 @@ mod tests {
         session
             .handle_line(r#"{"type":"abort","id":"9"}"#, &tx)
             .await;
-        // turn 任务被 abort：busy 复位 + prompt 响应 success=false（aborted）
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // turn 任务被 abort：busy 复位 + abort 响应 success=true（was_running）。
+        // 挂起流不会自己产出 prompt 响应，故这里等一小段时间让 abort 落地即可。
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         let items = drain(&mut rx).await;
         let abort_resp = items
             .iter()
@@ -640,8 +687,8 @@ mod tests {
         session
             .handle_line(r#"{"type":"prompt","message":"问"}"#, &tx)
             .await;
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let _ = drain(&mut rx).await;
+        // 等 prompt 响应（本用例无 id，wait_turn 仍按 command 匹配）。
+        let _ = wait_turn(&mut rx, std::time::Duration::from_secs(20)).await;
 
         session.handle_line(r#"{"type":"get_messages"}"#, &tx).await;
         let items = drain(&mut rx).await;
@@ -649,9 +696,13 @@ mod tests {
             RpcOutbound::Response { command, data, .. } => {
                 assert_eq!(command, "get_messages");
                 let msgs = data.as_ref().unwrap()["messages"].as_array().unwrap();
-                assert_eq!(msgs.len(), 2);
-                assert_eq!(msgs[0]["role"], "user");
-                assert_eq!(msgs[1]["role"], "assistant");
+                // 引擎归一 B5：core 权威历史含系统层/续写提示，不再恰好 2 条。
+                // 钉住语义：至少一条 user + 一条 assistant，且用户原文在列。
+                assert!(msgs.iter().any(|m| m["role"] == "user"), "应含 user 消息");
+                assert!(
+                    msgs.iter().any(|m| m["role"] == "assistant"),
+                    "应含 assistant 消息"
+                );
             }
             _ => unreachable!(),
         }

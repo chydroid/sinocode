@@ -1849,7 +1849,11 @@ impl AgentLoop {
     pub(crate) async fn step_compact_with(&mut self, directives: &str) -> CoreResult<()> {
         trace!("步骤: 压缩上下文");
 
-        // PreCompact hook：在压缩开始前触发，允许插件观察或记录
+        // PreCompact hook：在压缩开始前触发。引擎归一 B5：PreCompact 声明为
+        // Gate（hooks/mod.rs default_mode），此前这里只 execute_hooks 丢弃结果，
+        // deny 形同虚设。现在真正执行判定：被拒则跳过压缩、发一条可读提示，并
+        // **照常推进 CompactionComplete 状态迁移**（否则 FSM 会卡在 Compacting
+        // 死循环）。同时补上 session_id（原上下文全 None，插件拿不到会话归属）。
         if let Some(ref hook_manager) = self.state.hook_manager {
             let context = HookContext {
                 event: HookEvent::PreCompact,
@@ -1857,7 +1861,7 @@ impl AgentLoop {
                 tool_args: None,
                 tool_result: None,
                 user_input: None,
-                session_id: None,
+                session_id: self.session_id.clone(),
                 file_path: None,
                 turn_iteration: None,
                 turn_stats: None,
@@ -1866,9 +1870,25 @@ impl AgentLoop {
             // 注意：execute_hooks 是 &self 方法，调用期间读锁会跨 await 持有
             // （hook 命令执行是异步的）。由于使用 RwLock，多个并发调用可同时读取，
             // 仅在 hook 注册/注销（低频操作）时会有短暂阻塞。
-            {
+            let results = {
                 let hm = hook_manager.read().await;
-                hm.execute_hooks(HookEvent::PreCompact, &context).await;
+                hm.execute_hooks(HookEvent::PreCompact, &context).await
+            };
+            // Gate 判定看 `proceed`（all），不是理由文本是否存在（B5 全量复查）。
+            if !sinocode_plugins::hooks::results_should_proceed(&results) {
+                let reason =
+                    sinocode_plugins::hooks::results_denial_reason(&results).unwrap_or("Hook 拒绝");
+                warn!("PreCompact hook 拒绝上下文压缩: {}", reason);
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Warning(format!(
+                        "上下文压缩被 Hook 拦截: {}",
+                        reason
+                    )))
+                    .await;
+                // 不递增 consecutive_compactions、不重建历史，直接退出压缩状态。
+                self.handle_event(AgentEvent::CompactionComplete).await?;
+                return Ok(());
             }
         }
 
@@ -2219,7 +2239,7 @@ impl AgentLoop {
                 tool_args: None,
                 tool_result: None,
                 user_input: None,
-                session_id: None,
+                session_id: self.session_id.clone(),
                 file_path: None,
                 turn_iteration: None,
                 turn_stats: None,

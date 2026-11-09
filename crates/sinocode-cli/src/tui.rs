@@ -1175,8 +1175,16 @@ impl App {
         //
         // 历史：剥离 panic/取消轮残留的未配对 tool_calls + 去掉历史里的 system
         // （core 每轮由 PromptBuilder 自行注入系统层，不再重复带入）。
+        // 引擎归一 B5 复查：`submit_message` 刚把本轮 user 消息 push 进
+        // `self.messages`（:1155），而 core `run_turn` 会**自行再推一次**（
+        // run_loop.rs:622）。若不摘掉，模型每轮看到两条相同 user 消息。
+        // 同时过滤 core 注入的 fewshot / system 展示污染（见 adapter 的同款过滤）。
         let mut history = self.messages.clone();
-        history.retain(|m| m.role != "system");
+        history.retain(|m| m.role != "system" && m.name.as_deref() != Some("fewshot"));
+        // 摘掉刚 push 的末尾 user 消息（本轮 prompt 由 user_message 单独传入）。
+        if history.last().is_some_and(|m| m.role == "user") {
+            history.pop();
+        }
         let messages = sanitize_history_for_api(history);
 
         // 任务图 sink（App 侧持有 host，显式 Arc<TaskEventHost> → dyn 强转）
@@ -1330,12 +1338,13 @@ impl App {
                 tracing::info!("已请求取消后台引擎推理");
             }
         }
-        // 兼容旧字段：若仍持有 JoinHandle（异常路径），只在它未完成时 abort，
-        // 避免 detach 的任务在终端恢复后继续跑。
+        // B5 全量复查：拿到 `cancel()` 后**不能**再 `JoinHandle::abort()`——
+        // core 的 `run_turn` 正是在下一个 await 点检查取消并走外层收口（发
+        // AbortRequested / Outcome(aborted) / MessagesSynced / 保存部分工具结果）。
+        // 硬杀会把这些都跳过。改为 detach（drop handle 不会取消 tokio 任务），
+        // 让引擎自行优雅收尾；退出路径下进程即将结束，任务随运行时一并终止。
         if let Some(handle) = self.inference_task.take() {
-            if !handle.is_finished() {
-                handle.abort();
-            }
+            drop(handle);
         }
         // A1 任务图接线：core 的 run_turn 外层也会发一次 aborted Outcome，
         // 这里补发是幂等兜底（App 侧持有 host/task_id）。

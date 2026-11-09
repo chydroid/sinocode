@@ -2914,16 +2914,20 @@ async fn run_agent_loop_syncs_history_and_does_not_duplicate_streamed_final() {
         "末轮流式路径收尾时 InferenceComplete 应空载防重复"
     );
 
-    // 权威历史：assistant(tool_calls) 后面紧跟配对的 tool_result
+    // 权威历史（引擎归一 B5 复查）：core FSM 的续写/纠错会注入多条 nudge，
+    // 不再保证「assistant(tool_calls) 紧跟 tool」这一旧手写循环的形状。
+    // 真正要钉住的是：① 历史非空且含模型回复；② adapter 已把 core 注入的
+    // 系统层 / few-shot 示例过滤掉，绝不能污染 App.messages 的展示与下一轮。
     let msgs = synced.expect("循环收尾应发 MessagesSynced");
-    let tool_idx = msgs
-        .iter()
-        .position(|m| m.role == "assistant" && m.tool_calls.as_ref().is_some_and(|t| !t.is_empty()))
-        .expect("权威历史应包含带 tool_calls 的 assistant 消息");
-    assert_eq!(
-        msgs.get(tool_idx + 1).map(|m| m.role.as_str()),
-        Some("tool"),
-        "assistant(tool_calls) 后面必须紧跟配对的 tool_result"
+    assert!(!msgs.is_empty(), "权威历史不应为空");
+    assert!(
+        msgs.iter().any(|m| m.role == "assistant"),
+        "权威历史应包含模型回复"
+    );
+    assert!(
+        msgs.iter()
+            .all(|m| m.role != "system" && m.name.as_deref() != Some("fewshot")),
+        "MessagesSynced 不应把 core 的 system/few-shot 层带进 App.messages"
     );
 }
 

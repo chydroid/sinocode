@@ -214,11 +214,20 @@ pub fn build_engine(
     let mut config = spec.config;
     config.emit_messages_synced = spec.emit_messages_synced;
     config.emit_tool_call_delta = spec.emit_tool_call_delta;
+    // B5 全量复查：路由模式下 `step_infer` 用 router.route() 选模型，
+    // `set_override_model` 只影响 model_name()/计费/提示词，不决定实际请求。
+    // 故 override_model 必须同时写进 router.user_override，否则前端显式选的
+    // 模型被静默忽略。fork_router 已设置同一值时这里是幂等覆盖。
+    let override_model = spec.override_model.clone();
 
     let mut agent = AgentLoop::new(config, spec.provider, spec.executor);
 
     // ── 构造不变量：router 与 hook_manager 无条件第一步注入 ──
-    agent.set_router(spec.router);
+    let mut router = spec.router;
+    if let Some(ref model) = override_model {
+        router.set_user_override(Some(model.clone()));
+    }
+    agent.set_router(router);
     agent.set_hook_manager(spec.hook_manager);
 
     if let Some(root) = spec.project_root {
@@ -305,8 +314,14 @@ async fn apply_prepare_request_gate(
         hm.execute_hooks(sinocode_plugins::hooks::HookEvent::PrepareRequest, &context)
             .await
     };
-    if let Some(reason) = sinocode_plugins::hooks::results_denial_reason(&results) {
-        return Err(crate::error::CoreError::HookGateDenied(reason.to_string()));
+    // B5 全量复查：Gate 判定必须看 `proceed` 本身。`results_denial_reason` 只
+    // 返回拒绝理由文本，遇到 `proceed=false, reason=None`（SDK 扩展可构造）
+    // 会漏判。`results_should_proceed` 才是权威谓词（all(proceed)）。
+    if !sinocode_plugins::hooks::results_should_proceed(&results) {
+        let reason = sinocode_plugins::hooks::results_denial_reason(&results)
+            .unwrap_or("Hook 拒绝")
+            .to_string();
+        return Err(crate::error::CoreError::HookGateDenied(reason));
     }
     if let Some(patch) = results
         .iter()
@@ -538,6 +553,14 @@ mod tests {
         assert!(
             msgs2.len() >= msgs1.len(),
             "第二轮历史应包含第一轮，证明实例可复用"
+        );
+        // B5 全量复查：iteration / max_iterations_nudge_injected 必须每轮归零，
+        // 否则复用实例累计到 max_iterations 后，后续每个新回合第一轮就被判「达到
+        // 最大迭代次数」而报废。
+        assert_eq!(agent.loop_state().iteration, 0, "iteration 应每轮归零");
+        assert!(
+            !agent.loop_state().max_iterations_nudge_injected,
+            "nudge 标志应每轮归零"
         );
     }
 

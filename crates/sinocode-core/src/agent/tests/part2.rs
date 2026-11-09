@@ -3714,6 +3714,49 @@ async fn test_p01_prepare_request_denying_gate() {
     }
 }
 
+/// 引擎归一 B5：PreCompact 是声明的 Gate，deny 必须跳过压缩且把 FSM 从
+/// Compacting 状态迁出（否则主循环会卡死在 Compacting 反复调用 step_compact）。
+/// 同时钉住 HookContext 里 session_id 被填上。
+#[tokio::test]
+async fn test_pre_compact_denying_gate_skips_compaction_and_exits_state() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.set_session_id("b5-compact-test");
+    let mut hm = HookManager::new();
+    hm.register(Hook {
+        if_condition: None,
+        name: "b5-deny-compact".to_string(),
+        event: HookEvent::PreCompact,
+        hook_type: HookType::Command,
+        command: Some("echo deny".to_string()),
+        prompt: None,
+        agent_config: None,
+        matcher: None,
+        enabled: true,
+        status_message: None,
+        timeout: None,
+        async_run: false,
+        mode: Some(HookMode::Gate),
+    });
+    agent.set_hook_manager(Arc::new(RwLock::new(hm)));
+    // 进入压缩状态并放一条历史，deny 时历史应原样保留。
+    agent.transition_to(AgentState::Compacting, None);
+    agent.messages.push(ChatMessage::user("请帮我完成任务"));
+    let before = agent.messages.len();
+
+    agent.step_compact_with("").await.expect("deny 应干净返回");
+
+    assert_eq!(agent.messages.len(), before, "deny 不应改动会话历史");
+    assert_eq!(
+        agent.state.state,
+        AgentState::BuildingPrompt,
+        "deny 必须迁出 Compacting，否则主循环死循环"
+    );
+    assert_eq!(
+        agent.state.consecutive_compactions, 0,
+        "deny 不应计压缩次数"
+    );
+}
+
 /// P0-1：FinishTurn 钩子未设置 HookManager 时应静默无副作用
 #[tokio::test]
 async fn test_p01_finish_turn_no_hook_manager() {

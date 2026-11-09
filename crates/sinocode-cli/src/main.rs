@@ -58,6 +58,7 @@ use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 mod completer;
 mod diff_preview;
 mod headless;
+mod headless_adapter;
 mod input_reader;
 mod provider_cmd;
 mod provider_factory;

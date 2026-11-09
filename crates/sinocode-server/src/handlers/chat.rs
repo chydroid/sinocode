@@ -82,11 +82,10 @@ pub async fn chat(
         .unwrap_or_else(|| ".".to_string());
     drop(config);
 
-    // 构建消息列表
-    let mut messages: Vec<sinocode_models::types::ChatMessage> = session_data.messages.clone();
-
-    // 添加用户消息
-    messages.push(sinocode_models::types::ChatMessage::user(&req.message));
+    // 构建消息列表：只放**已存会话历史**。本轮 user 消息由 core `run_turn`
+    // 自行推入（run_loop.rs:622），若这里再 push 一次，模型每轮会收到两条
+    // 相同 user 消息、落盘历史也会永久累积重复（B5 全量复查修复）。
+    let messages: Vec<sinocode_models::types::ChatMessage> = session_data.messages.clone();
 
     // 创建流式事件 channel
     let (tx, mut rx) = tokio::sync::mpsc::channel::<SseEvent>(64);
@@ -246,7 +245,7 @@ pub async fn chat(
                     // 权威历史：成功用 run_turn 返回的 messages；失败时退回入轮历史
                     // + 本轮用户消息，保证 R14-F9「用户输入不丢」仍然成立。
                     let final_messages = match &run_result {
-                        Ok((_output, msgs)) => msgs.clone(),
+                        Ok((_output, msgs)) => clean_conversation_history(msgs),
                         Err(e) => {
                             tracing::warn!("引擎推理失败 (session={}): {}", session_id_clone, e);
                             let mut fallback = messages.clone();
@@ -419,9 +418,14 @@ pub async fn get_messages(
 /// Server SSE 协议每次工具调用只发一条 `ToolResult`。这里用 `last_call_id` 记住
 /// `ToolCallStarted` 的 id，由 `ToolExecuted`（带完整结果正文）产出唯一一条
 /// `ToolResult`，`ToolCallFinished` 丢弃，避免前端收到重复结果事件。
+///
+/// B5 全量复查：并发工具批次下 core 先**连续**发 N 个 `ToolCallStarted`，再发
+/// `ToolExecuted`；单个 `last_call_id` 会让所有结果都挂到最后一个 id 上。
+/// 优先用 B4 的 `ToolCallResult`（自带 call_id）做精确配对；异步/占位路径
+/// 没有该事件，才用 FIFO 队列兜底。
 #[derive(Default)]
 struct SseAdapter {
-    last_call_id: Option<String>,
+    pending_call_ids: std::collections::VecDeque<String>,
 }
 
 impl SseAdapter {
@@ -435,26 +439,44 @@ impl SseAdapter {
                 tool_name,
                 arguments,
             } => {
-                self.last_call_id = Some(call_id.clone());
+                self.pending_call_ids.push_back(call_id.clone());
                 vec![SseEvent::ToolCall {
                     call_id,
                     tool_name,
                     arguments,
                 }]
             }
-            // 与 ToolExecuted 成对，已在 ToolExecuted 分支产出结果，避免重复。
+            // 与 ToolCallResult 成对；已在 ToolCallResult 分支产出结果，避免重复。
             E::ToolCallFinished { .. } => Vec::new(),
+            // B4 新增：带 call_id 的权威结果，精确配对并移出队列。
+            E::ToolCallResult {
+                call_id,
+                content,
+                success,
+                ..
+            } => {
+                self.pending_call_ids.retain(|id| id != &call_id);
+                vec![SseEvent::ToolResult {
+                    call_id,
+                    tool_name: String::new(),
+                    success,
+                    content,
+                }]
+            }
             E::ToolExecuted {
                 tool_name,
                 result,
                 is_error,
                 ..
-            } => vec![SseEvent::ToolResult {
-                call_id: self.last_call_id.take().unwrap_or_default(),
-                tool_name,
-                success: !is_error,
-                content: result,
-            }],
+            } => {
+                let call_id = self.pending_call_ids.pop_front().unwrap_or_default();
+                vec![SseEvent::ToolResult {
+                    call_id,
+                    tool_name,
+                    success: !is_error,
+                    content: result,
+                }]
+            }
             E::CommandOutput { stream_type, line } => {
                 vec![SseEvent::CommandOutput { stream_type, line }]
             }
@@ -479,6 +501,20 @@ impl SseAdapter {
             _ => Vec::new(),
         }
     }
+}
+
+/// 过滤 core `run_turn` 返回的**展示级污染**（B5 全量复查）。
+///
+/// `step_build_prompt` 会把系统提示、few-shot 示例（`name == "fewshot"`）、
+/// session-context 信封直接塞进 `self.messages`；这些是给模型看的临时层，
+/// 不该落进会话存储或下一轮历史。只保留真实对话（user/assistant/tool）。
+fn clean_conversation_history(
+    msgs: &[sinocode_models::types::ChatMessage],
+) -> Vec<sinocode_models::types::ChatMessage> {
+    msgs.iter()
+        .filter(|m| m.role != "system" && m.name.as_deref() != Some("fewshot"))
+        .cloned()
+        .collect()
 }
 
 /// 无状态便捷封装（仅供单元测试直接断言单条映射语义；生产路径用有状态
@@ -603,6 +639,60 @@ mod adapter_tests {
             matches!(&executed[0], SseEvent::ToolResult { call_id, content, .. }
             if call_id == "c1" && content == "内容")
         );
+    }
+
+    /// B5 全量复查：并发批次 core 先连发 N 个 Started 再发结果，FIFO 配对
+    /// 保证每个 ToolResult 挂到正确的 call_id（旧单 last_call_id 会全挂最后一个）。
+    #[test]
+    fn concurrent_tool_batch_pairs_call_ids_in_fifo_order() {
+        let mut adapter = SseAdapter::default();
+        for id in ["c1", "c2", "c3"] {
+            adapter.map(E::ToolCallStarted {
+                call_id: id.into(),
+                tool_name: "read_file".into(),
+                arguments: "{}".into(),
+            });
+        }
+        // 结果按原批次顺序到达
+        let out = adapter.map(E::ToolExecuted {
+            tool_name: "read_file".into(),
+            result: "A".into(),
+            is_error: false,
+            async_pending: false,
+            details: None,
+        });
+        assert!(matches!(&out[0], SseEvent::ToolResult { call_id, .. } if call_id == "c1"));
+        let out = adapter.map(E::ToolExecuted {
+            tool_name: "read_file".into(),
+            result: "B".into(),
+            is_error: false,
+            async_pending: false,
+            details: None,
+        });
+        assert!(matches!(&out[0], SseEvent::ToolResult { call_id, .. } if call_id == "c2"));
+    }
+
+    /// B4 的 ToolCallResult 自带 call_id，是精确配对的权威来源。
+    #[test]
+    fn tool_call_result_uses_its_own_call_id() {
+        let mut adapter = SseAdapter::default();
+        adapter.map(E::ToolCallStarted {
+            call_id: "c1".into(),
+            tool_name: "read_file".into(),
+            arguments: "{}".into(),
+        });
+        let out = adapter.map(E::ToolCallResult {
+            call_id: "c1".into(),
+            content: "正文".into(),
+            success: true,
+            duration_ms: 2,
+        });
+        assert_eq!(out.len(), 1);
+        assert!(
+            matches!(&out[0], SseEvent::ToolResult { call_id, content, .. }
+            if call_id == "c1" && content == "正文")
+        );
+        assert!(adapter.pending_call_ids.is_empty(), "配对后应清掉队列");
     }
 
     #[test]

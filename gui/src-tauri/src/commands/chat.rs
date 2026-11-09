@@ -2026,17 +2026,13 @@ pub(crate) async fn health_check(
                 // 因为它们对极小 max_tokens 有限制或存在 bug。
                 // 改为 10，与 provider_doctor.rs 中的测试一致，确保兼容性。
                 .with_max_tokens(10);
-            // 引擎归一 B1：运维探针同样纳入 PrepareRequest Gate，但保持
-            // 「只探测这个 provider」的语义（不走 failover，见 gated_direct_chat）。
-            let hook_manager = state.plugin_runtime.read().await.hook_manager().clone();
+            // B5 全量复查：连通性探测属于运维探针，**不**过 PrepareRequest
+            // Gate——否则任何 deny 型策略钩子都会让「模型其实可用」误报为
+            // 「未连接」（与 config.rs test_connection 的刻意直连同口径）。
+            // 保持只探测这个 provider 的语义（gated_direct_chat 不做 failover）。
             let session_id = state.current_session_id.read().await.clone();
-            match sinocode_core::gated_direct_chat(
-                &provider,
-                Some(&hook_manager),
-                session_id.as_deref(),
-                request,
-            )
-            .await
+            match sinocode_core::gated_direct_chat(&provider, None, session_id.as_deref(), request)
+                .await
             {
                 Ok(resp) => {
                     // R21-FIX-003: 判断"连接是否可用"应以是否成功拿到合法的模型响应为准，

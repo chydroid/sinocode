@@ -71,11 +71,21 @@ pub(crate) async fn compress_context(
         .get_default_provider()
         .await
         .ok_or_else(|| "未配置任何模型提供商，请在设置中配置并测试通过一个提供商".to_string())?;
-    // 引擎归一 B1 边界登记：空闲态 /compact 走 ContextManager 的压缩引擎
-    // （compact_conversation_direct 内部的 LLM 摘要请求），不是上面那类一次性
-    // 推理调用。运行中的压缩已由 step_compact 触发 Pre/PostCompact hooks；
-    // 空闲态这条独立路径要纳入 hook 需要给 ContextManager 注入 HookManager，
-    // 属于压缩引擎改造，留待引擎归一后续批次（B4/B5）处理，此处不改语义。
+
+    // 引擎归一 B5：空闲态 /compact 此前完全绕过 hooks（compact_conversation_direct
+    // 是 ContextManager 的无状态关联函数，内部只发 LLM 摘要请求）。这里在调用前后
+    // 补上 PreCompact / PostCompact，与运行中 step_compact_with 同一套事件；且
+    // **真正执行 Gate 判定**——PreCompact 声明为 Gate，deny 必须干净终止本轮压缩。
+    // 不改 core 公共 API，只有 GUI 这一个空闲态入口需要它。
+    let hook_manager = state.plugin_runtime.read().await.hook_manager().clone();
+    fire_compact_hook(
+        &hook_manager,
+        sinocode_plugins::hooks::HookEvent::PreCompact,
+        &sid,
+        true,
+    )
+    .await?;
+
     let before;
     let after;
     let summary = {
@@ -91,6 +101,18 @@ pub(crate) async fn compress_context(
         after = msgs.len();
         result
     };
+
+    // 只有真的发生了压缩（Some 摘要）才发 PostCompact；Observer 口径，
+    // proceed=false 只记日志不回滚已完成的压缩。
+    if summary.is_some() {
+        let _ = fire_compact_hook(
+            &hook_manager,
+            sinocode_plugins::hooks::HookEvent::PostCompact,
+            &sid,
+            false,
+        )
+        .await;
+    }
 
     // 更新合并后快照并持久化会话
     {
@@ -144,4 +166,95 @@ pub(crate) async fn compress_context(
         sid
     );
     Ok("compacted".to_string())
+}
+
+/// 触发一次压缩相关的 Hook（引擎归一 B5）。
+///
+/// `gate = true` 时按 Gate 语义处理：PreCompact 的 `deny` 返回 Err 让调用方
+/// 干净终止压缩；`gate = false`（PostCompact，Observer）只记日志不回滚。
+/// 抽成独立函数是为了能在不构造整套 `AppState` 下单测 Gate 判定。
+async fn fire_compact_hook(
+    hook_manager: &std::sync::Arc<tokio::sync::RwLock<sinocode_plugins::hooks::HookManager>>,
+    event: sinocode_plugins::hooks::HookEvent,
+    session_id: &str,
+    gate: bool,
+) -> Result<(), String> {
+    let ctx = sinocode_plugins::hooks::HookContext::new(event.clone())
+        .with_session_id(session_id.to_string());
+    let results = {
+        let hm = hook_manager.read().await;
+        hm.execute_hooks(event, &ctx).await
+    };
+    // Gate 判定看 `proceed`（all），不是理由文本是否存在：SDK 扩展可以构造
+    // `proceed=false, reason=None`，只用 denial_reason 会漏判（B5 全量复查）。
+    if !sinocode_plugins::hooks::results_should_proceed(&results) {
+        let reason =
+            sinocode_plugins::hooks::results_denial_reason(&results).unwrap_or("Hook 拒绝");
+        if gate {
+            tracing::info!(
+                "PreCompact hook 拒绝空闲态压缩 (session={}): {}",
+                session_id,
+                reason
+            );
+            return Err(format!("压缩被 Hook 拦截: {}", reason));
+        }
+        tracing::warn!(
+            "PostCompact hook 报告问题 (session={}): {}",
+            session_id,
+            reason
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sinocode_plugins::hooks::{Hook, HookEvent, HookManager, HookMode, HookType};
+
+    fn manager_with_deny(event: HookEvent) -> std::sync::Arc<tokio::sync::RwLock<HookManager>> {
+        let mut hm = HookManager::new();
+        hm.register(Hook {
+            if_condition: None,
+            name: "b5-deny".to_string(),
+            event,
+            hook_type: HookType::Command,
+            command: Some("echo deny".to_string()),
+            prompt: None,
+            agent_config: None,
+            matcher: None,
+            enabled: true,
+            status_message: None,
+            timeout: None,
+            async_run: false,
+            mode: Some(HookMode::Gate),
+        });
+        std::sync::Arc::new(tokio::sync::RwLock::new(hm))
+    }
+
+    #[tokio::test]
+    async fn pre_compact_gate_deny_blocks_idle_compaction() {
+        let hm = manager_with_deny(HookEvent::PreCompact);
+        let err = fire_compact_hook(&hm, HookEvent::PreCompact, "s1", true)
+            .await
+            .expect_err("Gate deny 必须拦截");
+        assert!(err.contains("Hook 拦截"), "实际: {err}");
+    }
+
+    #[tokio::test]
+    async fn pre_compact_passes_without_hooks() {
+        let hm = std::sync::Arc::new(tokio::sync::RwLock::new(HookManager::new()));
+        fire_compact_hook(&hm, HookEvent::PreCompact, "s1", true)
+            .await
+            .expect("空 HookManager 应放行");
+    }
+
+    #[tokio::test]
+    async fn post_compact_observer_never_blocks() {
+        // 即使 PostCompact 挂了 deny 钩子（Observer 语义），也不该阻断已完成压缩。
+        let hm = manager_with_deny(HookEvent::PostCompact);
+        fire_compact_hook(&hm, HookEvent::PostCompact, "s1", false)
+            .await
+            .expect("Observer 不应返回 Err");
+    }
 }

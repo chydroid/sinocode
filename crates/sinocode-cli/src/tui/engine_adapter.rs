@@ -22,9 +22,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use sinocode_core::agent::{
-    AgentOutput, AgentStreamEvent, ApprovalDecision, CompactionSourceMsg, PermissionGrant,
-};
+use sinocode_core::agent::{AgentOutput, AgentStreamEvent, ApprovalDecision, PermissionGrant};
 use sinocode_core::config::SinoCodeConfig;
 use sinocode_core::task::TaskEventSink;
 use sinocode_models::provider::ModelProvider;
@@ -117,22 +115,37 @@ fn approval_fields(
         .first()
         .cloned()
         .unwrap_or_else(|| ("未知工具".into(), "需要审批".into(), "{}".into()));
-    let grant = grants.first().cloned().unwrap_or_default();
-    // 命令原文：从参数 JSON 里取 `command`（与 core extract_pending_command 同口径）
-    let command_target = serde_json::from_str::<serde_json::Value>(&args)
-        .ok()
-        .and_then(|v| {
-            v.get("command")
-                .and_then(|c| c.as_str())
-                .map(str::to_string)
-        });
+    // 命令原文 / 路径目标：从参数 JSON 里取（与 core extract_pending_command /
+    // permission_grants 同口径），两种审批事件都能用。
+    let parsed = serde_json::from_str::<serde_json::Value>(&args).ok();
+    let command_target = parsed.as_ref().and_then(|v| {
+        v.get("command")
+            .and_then(|c| c.as_str())
+            .map(str::to_string)
+    });
+    let path_target_from_args = parsed.as_ref().and_then(|v| {
+        v.get("file_path")
+            .or_else(|| v.get("path"))
+            .and_then(|p| p.as_str())
+            .map(str::to_string)
+    });
+
+    // B5 全量复查：`ApprovalRequired`（风险等级审批）不带 grants，旧代码用
+    // `unwrap_or_default()` 得到 can_grant=false / path_target=None，导致 TUI
+    // 审批条所有 [y]/[a]/[s]/[p] 键都被禁用、只剩 Reject——core 永远等不到批准。
+    // 风险审批本身是可批准/可持久化的，故无 grants 时给出可用默认值；
+    // `PermissionRequired`（执行器层拒绝）才用 core 的 PermissionGrant 判定。
+    let (path_target, can_grant, can_persist) = match grants.first() {
+        Some(g) => (g.path_target.clone(), g.can_grant, g.can_grant),
+        None => (path_target_from_args, true, true),
+    };
     (
         tool,
         args,
         reason,
-        grant.path_target,
-        grant.can_grant,
-        grant.can_grant,
+        path_target,
+        can_grant,
+        can_persist,
         command_target,
     )
 }
@@ -180,16 +193,20 @@ fn same_message(a: &ChatMessage, b: &ChatMessage) -> bool {
         })
 }
 
-/// `CompactionSourceMsg` → 展示级 `ChatMessage`（归档面板只显示 role + 截断正文）。
-fn source_as_archived(source: &[CompactionSourceMsg]) -> Vec<ChatMessage> {
-    source
-        .iter()
-        .map(|m| match m.role.as_str() {
-            "tool" => ChatMessage::tool_result("", &m.content),
-            "assistant" => ChatMessage::assistant(&m.content),
-            _ => ChatMessage::user(&m.content),
-        })
-        .collect()
+/// 丢弃上一条未作答的审批并向 core 回「拒绝」，避免覆盖时 core 永久阻塞。
+async fn reject_pending_approval(
+    pending: &mut Option<(oneshot::Receiver<TuiApproval>, Option<String>)>,
+    approval_tx: &Option<mpsc::Sender<ApprovalDecision>>,
+) {
+    if pending.take().is_some() {
+        if let Some(atx) = approval_tx {
+            let _ = atx
+                .send(ApprovalDecision::Rejected {
+                    reason: "新审批到达，上一条自动拒绝".into(),
+                })
+                .await;
+        }
+    }
 }
 
 /// 处理单条 core 事件，返回 true 表示事件泵应终止。
@@ -204,6 +221,9 @@ async fn handle_event(
     streamed_any: &mut bool,
     pending: &mut Option<(oneshot::Receiver<TuiApproval>, Option<String>)>,
     pump_cancel: &CancellationToken,
+    compacted: &mut bool,
+    approval_tx: &Option<mpsc::Sender<ApprovalDecision>>,
+    pending_call_ids: &mut Vec<String>,
 ) -> bool {
     match ev {
         AgentStreamEvent::Token(t) => {
@@ -266,6 +286,7 @@ async fn handle_event(
             tool_name,
             arguments,
         } => {
+            pending_call_ids.push(call_id.clone());
             let _ = tx.send(AppEvent::ToolCallStart {
                 call_id,
                 name: tool_name,
@@ -278,6 +299,8 @@ async fn handle_event(
             success,
             duration_ms,
         } => {
+            // 正常同步路径：ToolCallResult 带 call_id，配对后移出待完成队列。
+            pending_call_ids.retain(|id| id != &call_id);
             let _ = tx.send(AppEvent::ToolCallResult {
                 call_id,
                 success,
@@ -288,9 +311,16 @@ async fn handle_event(
         AgentStreamEvent::ToolExecuted {
             result, is_error, ..
         } => {
-            // 异步/占位路径没有 ToolCallResult；用最近一张未完成卡片兜底。
+            // B5 全量复查：异步/占位路径没有 ToolCallResult。旧实现用空
+            // call_id 发结果，卡片按 id 匹配不到 → 永久转圈。这里取队列里
+            // 最早一个未完成的 ToolCallStarted id（FIFO，与并发批次同序）。
+            let call_id = if pending_call_ids.is_empty() {
+                String::new()
+            } else {
+                pending_call_ids.remove(0)
+            };
             let _ = tx.send(AppEvent::ToolCallResult {
-                call_id: String::new(),
+                call_id,
                 success: !is_error,
                 content: result,
                 duration_ms: 0,
@@ -299,35 +329,49 @@ async fn handle_event(
         AgentStreamEvent::CommandOutput { stream_type, line } => {
             let _ = tx.send(AppEvent::ToolOutputDelta { stream_type, line });
         }
-        AgentStreamEvent::CompactionPerformed { source, .. } => {
-            // core 只给截断快照；终态 MessagesSynced 到来时用完整 before/after
-            // 做前缀比对，这里只在没有 source 时兜底。
-            let archived = source_as_archived(&source);
-            if !archived.is_empty() {
-                let _ = tx.send(AppEvent::MessagesArchived(archived));
-            }
+        AgentStreamEvent::CompactionPerformed { .. } => {
+            // B5 全量复查：core 的 source 是 600 字截断快照，且 MessagesSynced
+            // 到来时还会再做一次前缀比对会重复归档。改为只置一个标志，由
+            // MessagesSynced 统一发一次归档（避免双重 + 首轮误归档）。
+            *compacted = true;
         }
         AgentStreamEvent::MessagesSynced {
             messages: new_history,
             archived,
         } => {
-            // 权威历史整体替换（App::handle_app_event 会顺带提取 system）。
-            // 被压缩裁掉的旧前缀按尾部逐字比对算出来，供上滚归档。
-            let dropped = archived_prefix(last_history, &new_history);
-            if !dropped.is_empty() {
-                let _ = tx.send(AppEvent::MessagesArchived(dropped));
+            // B5 全量复查：core 返回的是「构建后的 prompt 历史」，含系统层与
+            // few-shot 示例（name=="fewshot"）。这些是给模型看的临时层，绝不能
+            // 替换进 App.messages（否则虚构示例会当成真实对话渲染、下一轮又被
+            // 重新灌回、无限膨胀）。这里只保留真实对话消息。
+            let clean: Vec<ChatMessage> = new_history
+                .iter()
+                .filter(|m| m.role != "system" && m.name.as_deref() != Some("fewshot"))
+                .cloned()
+                .collect();
+            // 只有真正发生过压缩才算归档；首轮 MessagesSynced 与 before 做尾部
+            // 比对会得出「整段被移出」的错误结论（core 每轮都会注入新的系统层）。
+            if *compacted {
+                let dropped = archived_prefix(last_history, &clean);
+                if !dropped.is_empty() {
+                    let _ = tx.send(AppEvent::MessagesArchived(dropped));
+                }
+                *compacted = false;
             }
             if !archived.is_empty() {
                 let _ = tx.send(AppEvent::MessagesArchived(archived));
             }
-            let _ = tx.send(AppEvent::MessagesSynced(new_history.clone()));
-            *last_history = new_history;
+            let _ = tx.send(AppEvent::MessagesSynced(clean.clone()));
+            *last_history = clean;
         }
         // 两种审批事件同形（批量时只取第一项，与旧循环逐工具弹窗一致）；
         // PermissionRequired 的 grants 决定是否亮 [y]/[a]/[p]。
         AgentStreamEvent::ApprovalRequired { tools } => {
             let (tool, args, reason, path_target, can_grant, can_persist, command_target) =
                 approval_fields(&tools, &[]);
+            // B5 全量复查：若上一条审批还没作答就来了新审批，旧 oneshot 被覆盖
+            // 会让 core 永远停在 WaitingApproval。先把旧审批按「拒绝」收口，
+            // 再挂新的（App 侧 pending_approval 也会被新事件覆盖，语义一致）。
+            reject_pending_approval(pending, approval_tx).await;
             let (respond, answer_rx) = oneshot::channel();
             *pending = Some((answer_rx, path_target.clone()));
             let _ = tx.send(AppEvent::ApprovalRequired {
@@ -344,6 +388,7 @@ async fn handle_event(
         AgentStreamEvent::PermissionRequired { tools, grants } => {
             let (tool, args, reason, path_target, can_grant, can_persist, command_target) =
                 approval_fields(&tools, &grants);
+            reject_pending_approval(pending, approval_tx).await;
             let (respond, answer_rx) = oneshot::channel();
             *pending = Some((answer_rx, path_target.clone()));
             let _ = tx.send(AppEvent::ApprovalRequired {
@@ -493,6 +538,9 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
         // 引擎主任务已结束：进入排空模式（core 的 MessagesSynced 在 Done 之后发）。
         let mut done_rx = Some(done_rx);
         let mut draining = false;
+        // 只有真正 CompactionPerformed 过才在 MessagesSynced 时算归档前缀。
+        let mut compacted = false;
+        let mut pending_call_ids: Vec<String> = Vec::new();
 
         loop {
             // 排空模式：主任务已结束，用短超时把 channel 里剩余尾事件收干净，
@@ -508,6 +556,9 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
                             &mut streamed_any,
                             &mut pending,
                             &pump_cancel,
+                            &mut compacted,
+                            &approval_tx,
+                            &mut pending_call_ids,
                         )
                         .await
                         {
@@ -565,6 +616,9 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
                 &mut streamed_any,
                 &mut pending,
                 &pump_cancel,
+                &mut compacted,
+                &approval_tx,
+                &mut pending_call_ids,
             )
             .await
             {
@@ -821,6 +875,8 @@ mod tests {
         let mut streamed = false;
         let mut pending = None;
         let cancel = CancellationToken::new();
+        let mut compacted = false;
+        let mut pending_call_ids: Vec<String> = Vec::new();
         let stop = handle_event(
             AgentStreamEvent::ToolCallResult {
                 call_id: "c1".into(),
@@ -833,6 +889,9 @@ mod tests {
             &mut streamed,
             &mut pending,
             &cancel,
+            &mut compacted,
+            &None,
+            &mut pending_call_ids,
         )
         .await;
         assert!(!stop);
@@ -864,6 +923,8 @@ mod tests {
         let mut streamed = false;
         let mut pending = None;
         let cancel = CancellationToken::new();
+        let mut compacted = false;
+        let mut pending_call_ids: Vec<String> = Vec::new();
         handle_event(
             AgentStreamEvent::PermissionRequired {
                 tools: vec![(
@@ -881,6 +942,9 @@ mod tests {
             &mut streamed,
             &mut pending,
             &cancel,
+            &mut compacted,
+            &None,
+            &mut pending_call_ids,
         )
         .await;
         assert!(pending.is_some());
@@ -895,11 +959,61 @@ mod tests {
         }
     }
 
+    /// B5 全量复查：ApprovalRequired（风险审批）不带 grants，旧代码用
+    /// `unwrap_or_default()` 把所有批准键都禁用了，审批条成为死条。修复后
+    /// can_grant / can_persist_allow 必须为 true。
+    #[tokio::test]
+    async fn risk_approval_keeps_approve_keys_enabled() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+        let mut history = Vec::new();
+        let mut streamed = false;
+        let mut pending = None;
+        let cancel = CancellationToken::new();
+        let mut compacted = false;
+        let mut pending_call_ids: Vec<String> = Vec::new();
+        handle_event(
+            AgentStreamEvent::ApprovalRequired {
+                tools: vec![(
+                    "run_command".into(),
+                    "High".into(),
+                    r#"{"command":"ls"}"#.into(),
+                )],
+            },
+            &tx,
+            &mut history,
+            &mut streamed,
+            &mut pending,
+            &cancel,
+            &mut compacted,
+            &None,
+            &mut pending_call_ids,
+        )
+        .await;
+        match rx.recv().await.unwrap() {
+            AppEvent::ApprovalRequired {
+                can_grant,
+                can_persist_allow,
+                command_target,
+                ..
+            } => {
+                assert!(can_grant, "[y]/[a] 必须可用");
+                assert!(can_persist_allow, "[s]/[c] 必须可用");
+                assert_eq!(command_target.as_deref(), Some("ls"));
+            }
+            other => {
+                let _ = other;
+                panic!("期望 ApprovalRequired")
+            }
+        }
+    }
+
     /// 工具轮（has_tool_calls=true）只发 StreamDone，不发 InferenceComplete：
     /// 后者会让 App 提前把 is_generating 置 false、卡片全丢。收尾轮才发。
     #[tokio::test]
     async fn inference_complete_only_ends_turn_on_final_reply() {
         let cancel = CancellationToken::new();
+        let mut compacted = false;
+        let mut pending_call_ids: Vec<String> = Vec::new();
         let mut streamed = false;
         let mut history = Vec::new();
         let mut pending = None;
@@ -924,6 +1038,9 @@ mod tests {
             &mut streamed,
             &mut pending,
             &cancel,
+            &mut compacted,
+            &None,
+            &mut pending_call_ids,
         )
         .await;
         let mut events = Vec::new();
@@ -956,6 +1073,9 @@ mod tests {
             &mut streamed,
             &mut pending,
             &cancel,
+            &mut compacted,
+            &None,
+            &mut pending_call_ids,
         )
         .await;
         let mut events2 = Vec::new();
