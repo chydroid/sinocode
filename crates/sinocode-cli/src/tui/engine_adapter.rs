@@ -412,6 +412,13 @@ async fn handle_event(
         AgentStreamEvent::Warning(msg) => {
             let _ = tx.send(AppEvent::CommandNotice(msg));
         }
+        // todo_write 的任务清单：core 在每次工具成功后、以及「新任务/清空」
+        // 时发出。此前被归入 `_ => {}` 静默丢弃，导致 TUI 是唯一算出了
+        // todo 却无处可看的前端。这里只回灌 App 的只读快照（见 /todolist），
+        // 不进对话历史、不触发推理、不影响当前工作进程。
+        AgentStreamEvent::TaskSteps { steps, current } => {
+            let _ = tx.send(AppEvent::TaskSteps { steps, current });
+        }
         // 正文已由 Token/InferenceComplete 输出；Done 只作终态收口，
         // 不再重复推一条 assistant 消息（旧循环也是靠 InferenceComplete）。
         // 不 return true：MessagesSynced 还在后面（外层 run_turn 发）。
@@ -422,8 +429,8 @@ async fn handle_event(
         }
         AgentStreamEvent::Done { .. } => {}
         // 其余事件（User / StateChanged / InferenceStart / IterationProgress /
-        // TaskSteps / SessionStats / Subagent* / 计划审查 / 心跳 …）在 TUI
-        // 既有 AppEvent 里没有对应展示项，静默忽略。
+        // SessionStats / Subagent* / 计划审查 / 心跳 …）在 TUI 既有 AppEvent
+        // 里没有对应展示项，静默忽略。TaskSteps 已单独回灌只读快照（见上）。
         _ => {}
     }
     false

@@ -400,6 +400,21 @@ pub const COMMANDS: &[CommandSpec] = &[
         CommandKind::Local,
     ),
     cmd(
+        // 规范名刻意不用 `todo`：core 旧枚举把 "todo" 解析成 /tasks 的别名，
+        // 而 GUI 的 gui_executable() 靠「旧枚举是否认识这个名字」判断要不要把
+        // 命令列进 /help 与补全下拉——用 `todo` 会让一条 GUI 未接入的命令
+        // 混进 GUI 的下拉里（按下无路由）。`todolist` 旧枚举不认识，GUI 会
+        // 自动把它挡在下拉外；TUI 里 `/todolist`（规范名）与 `/todo`（别名）
+        // 都能命中，因为 TUI 先查目录再回退旧枚举。
+        // 同时避开 /tasks 已占用的 `todos` 与 /status 的别名 `progress`。
+        "todolist",
+        &["todo"],
+        Category::Context,
+        "查看 todo_write 维护的当前任务清单（只读，不打扰模型工作）",
+        "todolist",
+        CommandKind::Local,
+    ),
+    cmd(
         "find",
         &["search"],
         Category::Context,

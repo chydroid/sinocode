@@ -149,6 +149,7 @@ impl App {
             "context" => self.push_notice(&self.context_text()),
             "cost" => self.cmd_cost(args, tx),
             "status" => self.push_notice(&self.status_text()),
+            "todolist" => self.push_notice(&self.todo_text()),
             // 无参：打开交互式搜索 overlay（逐字实时重算 + 常驻 i/N）；
             // 有参：保留旧的即时搜索行为（脚本/习惯兼容）
             "find" => {
@@ -235,6 +236,9 @@ impl App {
         self.tool_calls.clear();
         self.diff_content.clear();
         self.stream_tool_preview.clear();
+        // /clear 与 /new 重置会话：上一份任务清单快照不再属于当前上下文
+        self.task_steps.clear();
+        self.task_current = 0;
         self.clear_search();
         self.selection = None;
         self.scroll_offset = 0;
@@ -720,6 +724,33 @@ impl App {
             self.total_completion_tokens,
             self.session_id.as_deref().unwrap_or("(未保存)"),
         )
+    }
+
+    /// `/todolist`（别名 `/todo`）：只读展示 `todo_write` 维护的当前任务清单。
+    ///
+    /// 数据源是 `App.task_steps` / `task_current`（由 core 的 TaskSteps 事件
+    /// 回灌），与 GUI 的 taskSteps、REPL 的任务进度栏同源：前 `current` 项
+    /// 视为已完成/进行中。命令本身是 Local，不构造提示词、不调用 submit_message、
+    /// 不读写会话文件，因此查看动作零副作用，不打扰正在进行的工作进程。
+    fn todo_text(&self) -> String {
+        if self.task_steps.is_empty() {
+            return "当前没有任务清单：模型尚未调用 todo_write 规划步骤，或清单已在新一轮任务开始时清空。".to_string();
+        }
+        let total = self.task_steps.len();
+        let done = self.task_current.min(total);
+        let mut out = format!("当前任务清单（{done}/{total} 已完成，来自 todo_write）：\n");
+        for (i, step) in self.task_steps.iter().enumerate() {
+            // 与 REPL 的 ✅/⬜、GUI 的勾选框同一口径：前 current 项打勾，
+            // current 指向的那一项即「进行中」，单独标注。
+            let (mark, tag) = if i < done {
+                ("[x]", if i + 1 == done { " ← 进行中" } else { "" })
+            } else {
+                ("[ ]", "")
+            };
+            out.push_str(&format!("  {} {:>2}. {}{}\n", mark, i + 1, step, tag));
+        }
+        out.push_str("（只读查看，不影响模型工作；清单由 todo_write 自动更新。）");
+        out
     }
 
     // =========================================================================

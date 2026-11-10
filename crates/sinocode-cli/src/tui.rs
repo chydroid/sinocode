@@ -148,6 +148,12 @@ pub(crate) enum AppEvent {
     MessagesArchived(Vec<ChatMessage>),
     /// 本地斜杠命令的异步结果（保存/列表/撤销/诊断等），以系统通知入对话
     CommandNotice(String),
+    /// `todo_write` 维护的任务清单快照（引擎归一后 core 会发 TaskSteps 事件）。
+    ///
+    /// 只更新 App 里的展示快照，供只读 `/todolist`（别名 `/todo`）查阅：
+    /// **不进对话历史、不触发推理、不打断当前工作进程**。空 `steps` 表示
+    /// 新一轮任务开始/清单清空。
+    TaskSteps { steps: Vec<String>, current: usize },
     /// `/resume` 恢复了历史会话：整体替换对话与当前会话标识
     SessionLoaded {
         session_id: String,
@@ -627,6 +633,14 @@ pub struct App {
     /// **不进对话历史**——复制/选区这类 UI 反馈不该污染发给模型的上下文。
     status_flash: Option<String>,
 
+    // ── 任务清单（todo_write）展示快照 ──
+    /// 由 core 的 `AgentStreamEvent::TaskSteps` 回灌的只读快照：
+    /// `steps` 是有序步骤描述，`current` 是已完成/进行中的步骤数（前 N 项）。
+    /// 与 GUI 的 taskSteps、REPL 的任务进度栏同源；**不进 App.messages**，
+    /// 仅供 `/todolist`（别名 `/todo`）查阅，查看动作本身不触发任何推理或工具调用。
+    task_steps: Vec<String>,
+    task_current: usize,
+
     /// 上次已投递的终端程序状态（OSC 9;4 / 7501）映射名，用于去重：
     /// Generating 与 ToolCalling 都映射 working，工具密集轮次不重复写序列。
     last_osc_state: Option<&'static str>,
@@ -969,6 +983,8 @@ impl App {
             search_current: 0,
             search_overlay: None,
             status_flash: None,
+            task_steps: Vec::new(),
+            task_current: 0,
             last_osc_state: None,
             diff_full: false,
             animation_frame: 0,
@@ -3694,6 +3710,13 @@ impl App {
             AppEvent::CommandNotice(text) => {
                 self.push_notice(&text);
             }
+            AppEvent::TaskSteps { steps, current } => {
+                // 只回灌展示快照：todo_write 的状态权威在 core AgentLoop，
+                // 这里的赋值不触碰 messages/推理任务，查看动作零副作用。
+                // 空 steps 是 core 在「新任务/清空」时发的重置事件，照单全收。
+                self.task_steps = steps;
+                self.task_current = current;
+            }
             AppEvent::SessionLoaded {
                 session_id,
                 title,
@@ -3702,6 +3725,9 @@ impl App {
                 self.messages = messages;
                 // 换会话 = 换整套展示历史：上一个会话的压缩归档不能带进来
                 self.archived_messages.clear();
+                // 任务清单快照同样属于上一个会话；本会话下次 todo_write 会重灌
+                self.task_steps.clear();
+                self.task_current = 0;
                 // 历史 assistant 消息里的 tool_calls 没有运行时卡片，渲染层
                 // 会把它们全部显示成「工具调用准备中…」。按 call_id 回填持久化
                 // 结果，恢复后直接显示为已完成/已中断的真实卡片。
@@ -3746,6 +3772,8 @@ impl App {
             AppEvent::ConversationRestored { messages } => {
                 self.messages = messages;
                 self.archived_messages.clear();
+                self.task_steps.clear();
+                self.task_current = 0;
                 self.rebuild_tool_cards_from_messages();
                 self.stream_tool_preview.clear();
                 self.current_output.clear();

@@ -3154,6 +3154,117 @@ fn model_command_switches_model_name() {
     assert_eq!(app.model_name, "gpt-x", "/model 应切换模型名");
 }
 
+// ── /todolist（别名 /todo）：todo_write 任务清单只读展示（TaskSteps 事件回灌）──
+
+#[test]
+fn todo_command_is_local_and_registered() {
+    // 目录登记为 Local（不进模型上下文）。规范名用 `todolist`：旧枚举把
+    // "todo" 认成 /tasks 的别名，GUI 的 gui_executable() 据此判断要不要把
+    // 命令列进下拉——规范名若叫 `todo` 会让 GUI 未接入的命令混进下拉。
+    // `todos`（/tasks 占用）、`progress`（/status 别名）同样避开。
+    let spec = sinocode_core::slash_catalog::canonical("todolist")
+        .expect("/todolist 必须在命令目录里注册");
+    assert_eq!(
+        spec.kind,
+        commands::CommandKind::Local,
+        "/todolist 须本地执行"
+    );
+    assert_eq!(
+        spec.category,
+        sinocode_core::slash_catalog::Category::Context
+    );
+    assert_eq!(spec.name, "todolist");
+    // /todo 作为别名在 TUI 里同样命中（TUI 先查目录再回退旧枚举）
+    assert_eq!(
+        sinocode_core::slash_catalog::canonical("todo")
+            .unwrap()
+            .name,
+        "todolist"
+    );
+    // 规范名不能被旧枚举认成别的命令，否则 GUI 会误判为「已接入」
+    assert!(
+        !matches!(
+            sinocode_core::slash_commands::SlashCommand::parse("/todolist"),
+            Some((c, _)) if !matches!(c, sinocode_core::slash_commands::SlashCommand::Custom(_))
+        ),
+        "/todolist 不应被旧枚举解析成别的内建命令"
+    );
+}
+
+#[test]
+fn todo_command_renders_task_steps_snapshot_without_touching_llm() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    // 模拟 core 在 todo_write 成功后发来的 TaskSteps 事件：3 步，前 1 步完成。
+    app.handle_app_event(AppEvent::TaskSteps {
+        steps: vec![
+            "读取现有代码".to_string(),
+            "实现 /todo 命令".to_string(),
+            "补测试".to_string(),
+        ],
+        current: 1,
+    });
+    assert_eq!(app.task_steps.len(), 3);
+    assert_eq!(app.task_current, 1);
+
+    // /todo 是 Local：只 push 一条系统通知，绝不构造 user prompt / 触发 submit_message。
+    let before = app.messages.len();
+    assert!(app.handle_tui_slash("/todo", &tx));
+    assert_eq!(app.messages.len(), before + 1, "/todo 只应产生一条系统通知");
+    let text = app.messages.last().unwrap().content.as_text().to_string();
+    assert!(text.contains("1/3 已完成"), "实有: {text}");
+    assert!(text.contains("[x]"), "应画出已完成勾选: {text}");
+    assert!(text.contains("读取现有代码"), "实有: {text}");
+    assert!(text.contains("[ ]"), "应有未完成项: {text}");
+    assert!(text.contains("实现 /todo 命令"), "实有: {text}");
+    assert!(text.contains("只读"), "实有: {text}");
+    // 没有任何 user 消息 = 没把命令/清单发给模型，工作进程零打扰。
+    assert!(
+        !app.messages.iter().any(|m| m.role == "user"),
+        "/todo 不应产生发给模型的 user 消息"
+    );
+
+    // 规范名 /todolist 与别名 /todo 指向同一处理器（目录单一事实源）
+    let before = app.messages.len();
+    assert!(app.handle_tui_slash("/todolist", &tx));
+    assert_eq!(app.messages.len(), before + 1);
+    assert!(app
+        .messages
+        .last()
+        .unwrap()
+        .content
+        .as_text()
+        .contains("1/3 已完成"));
+}
+
+#[test]
+fn todo_command_when_empty_and_reset_event_clears_snapshot() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    // 尚无 todo_write 时的空态提示
+    assert!(app.handle_tui_slash("/todo", &tx));
+    let text = app.messages.last().unwrap().content.as_text().to_string();
+    assert!(text.contains("没有任务清单"), "实有: {text}");
+
+    // 灌入一份清单，再收到 core 的「新任务/清空」重置事件（空 steps）。
+    app.handle_app_event(AppEvent::TaskSteps {
+        steps: vec!["步骤 A".to_string(), "步骤 B".to_string()],
+        current: 2,
+    });
+    assert_eq!(app.task_steps.len(), 2);
+    app.handle_app_event(AppEvent::TaskSteps {
+        steps: Vec::new(),
+        current: 0,
+    });
+    assert!(app.task_steps.is_empty(), "重置事件应清空快照");
+    assert_eq!(app.task_current, 0);
+    assert!(app.handle_tui_slash("/todo", &tx));
+    let text = app.messages.last().unwrap().content.as_text().to_string();
+    assert!(text.contains("没有任务清单"), "实有: {text}");
+}
+
 #[test]
 fn command_catalog_has_no_duplicate_names_or_aliases() {
     // 目录是单一事实源：重名会让 `canonical()` 只命中第一条，后一条永远

@@ -6,6 +6,37 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.568] — 2026-11-10（待发布）
+
+### 新增：TUI `/todolist` 只读查看 todo_write 任务清单（§9.46）
+
+引擎归一（v1.0.566）后 TUI 走 core `build_engine` + `run_turn`，每次
+`todo_write` 成功后 core 都会发 `AgentStreamEvent::TaskSteps`，GUI 有 toast
+勾选清单、REPL 有 `✅/⬜` 进度栏，唯独 TUI 在 `engine_adapter.rs` 把它归进
+`_ => {}` 静默丢弃——成了唯一「算了 todo 却没地方看」的前端。
+
+- **接通数据流，零副作用**：`engine_adapter.rs` 新增 `TaskSteps` → `AppEvent::TaskSteps`
+  映射；`App` 新增 `task_steps` / `task_current` 只读快照字段，事件处理只赋值
+  这两个字段——不进 `App.messages`、不触发推理、不打断当前生成。core 发空
+  `steps`（新任务/清空）表示重置，照单全收；`/clear`、`/new`、`/resume`、
+  `/rewind` 恢复路径同步清快照，避免显示上一会话残留清单。
+- **新增只读 `/todolist`（别名 `/todo`）**：登记为 `CommandKind::Local`，
+  `commands.rs::todo_text()` 按 GUI/REPL 同一口径渲染 `[x]` 已完成、`[ ]`
+  未完成、进行中标注与 `N/M 已完成`，空态给出提示。命令文本不进模型上下文、
+  不构造提示词、不调 `submit_message`、不读写会话文件——查看动作不影响工作进程。
+- **跨端命名坑（特意处理）**：规范名不用 `todo`：core 旧枚举把 `"todo"` 解析成
+  `/tasks` 的别名，而 GUI `gui_executable()` 靠「旧枚举是否认识这个名字」决定
+  要不要把命令列进 `/help` 与补全下拉——用 `todo` 会让 GUI 未接入的命令混进
+  下拉（按下无路由）。`todolist` 旧枚举不认识，GUI 自动挡在下拉外；TUI 里
+  `/todolist` 与 `/todo` 都能命中（TUI 先查目录再回退旧枚举）。同时避开
+  `/tasks` 已占用的 `todos` 与 `/status` 的别名 `progress`。
+- **回归测试**（`tui/tests.rs` 3 项）：目录登记为 Local + 命名不与旧枚举/GUI
+  冲突；快照渲染勾选且不产生任何 user 消息（零打扰模型）；空态与重置事件清快照。
+- **验证**：`cargo check -p sinocode-cli --tests` 通过；`cargo test -p sinocode-cli
+  --bin sinocode` 459 通过（+3 项）；GUI `commands::slash` 20 项通过（含
+  「GUI 未接入命令不进 /help」与「下拉命令均可执行」，确认 `/todolist` 未漏进
+  GUI）；目录一致性测试（Local 必有分发 arm、无重名/别名）全绿。
+
 ## [1.0.567] — 2026-11-10（待发布）
 
 ### 修复：TUI 在旧版 Windows 控制台启动崩溃（§9.45）
