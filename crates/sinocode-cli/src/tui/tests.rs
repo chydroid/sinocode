@@ -5034,3 +5034,52 @@ fn session_tree_captures_paste_and_blocks_mouse() {
     });
     assert_eq!(app.scroll_offset, before);
 }
+
+// =============================================================================
+// v1.0.567 启动崩溃回归：kitty keyboard enhancement 必须 best-effort
+// =============================================================================
+
+/// 永远失败的 writer：模拟旧版 Windows 控制台 / 断开的 stdout。
+struct FailingWriter;
+impl std::io::Write for FailingWriter {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Keyboard progressive enhancement not implemented for the legacy Windows API.",
+        ))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 核心回归：`write_keyboard_ansi` 遇到 `Unsupported` 错误必须**吞掉**，
+/// 绝不 panic / 绝不向上抛。旧实现把 crossterm 的
+/// `PushKeyboardEnhancementFlags` 放进 `execute!(...)?`，同样的错误会让
+/// `TerminalGuard::init()` 返回 Err、TUI 在启动确认按完 Y 后直接退出。
+#[test]
+fn keyboard_enhancement_write_is_best_effort_on_unsupported_terminal() {
+    let mut w = FailingWriter;
+    // 不应 panic，也不返回 Result（没有 ? 传播路径）
+    write_keyboard_ansi(&mut w, KBD_PUSH_ANSI.as_bytes());
+    write_keyboard_ansi(&mut w, KBD_POP_ANSI.as_bytes());
+}
+
+/// 直接写的 ANSI 序列必须与 crossterm `write_ansi` 的字节完全一致，
+/// 保证「现代终端启用 kitty flag」这一增强语义没有在绕开 crossterm 后丢失。
+#[test]
+fn keyboard_enhancement_ansi_bytes_match_crossterm() {
+    // crossterm: write!(f, "{}{}u", csi!(">"), bits) -> "\x1b[>1u"
+    assert_eq!(KBD_PUSH_ANSI.as_bytes(), b"\x1b[>1u");
+    // crossterm: f.write_str(csi!("<1u")) -> "\x1b[<1u"
+    assert_eq!(KBD_POP_ANSI.as_bytes(), b"\x1b[<1u");
+}
+
+/// 成功写入时字节原样送达（现代终端路径）。
+#[test]
+fn keyboard_enhancement_writes_expected_sequence() {
+    let mut buf = Vec::new();
+    write_keyboard_ansi(&mut buf, KBD_PUSH_ANSI.as_bytes());
+    write_keyboard_ansi(&mut buf, KBD_POP_ANSI.as_bytes());
+    assert_eq!(buf, b"\x1b[>1u\x1b[<1u");
+}

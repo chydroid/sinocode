@@ -1286,6 +1286,34 @@ Pi 的编辑器是 2,473 行自研内核；SinoCode 的 TUI 输入框原本只�
 - **验证**：`cargo fmt --all --check` 干净；`cargo clippy --workspace --all-targets` 零 error、新增文件零告警；`cargo test --workspace --lib --bins` **连续两次全绿**（CLI 453 / core 2380 / GUI 72 / server 41 / tools 381 / models 256 / plugins 92 / sandbox 664 / evals 3 / watchdog 3，0 失败；`tools::tool_result_store::test_complete_batch_caps_result` 首轮为既有共享全局态 flaky，单独重跑与次轮全量均通过）；体积棘轮 650 文件 / 0 超限。
 - **结论**：五条执行路径（GUI/REPL/TUI/Server/headless）+ rpc 至此**全部**共用 `build_engine` + `run_turn`；`performance-analysis.md` §10 的「四前端不共用同一条循环」彻底失效，生效矩阵不再需要逐前端核查。Observer-only 半接线全程未做（都走完整 FSM）。
 
+### 9.45 实施状态：TUI 旧版 Windows 控制台启动崩溃修复（已完成，待发布）
+
+v1.0.566 发布后用户报告：TUI 启动、按可信沙箱提示输入 `Y` 后程序异常退出，报
+`Keyboard progressive enhancement not implemented for the legacy Windows API.`
+
+- **根因（本机最小复现）**：`cd680dee`（v1.0.565 Pi 第二/三批「Shift+Enter + kitty
+  `DISAMBIGUATE_ESCAPE_CODES`」）把 `PushKeyboardEnhancementFlags` /
+  `PopKeyboardEnhancementFlags` 放进 `TerminalGuard::init()` 的 `execute!(...)?`。
+  crossterm 0.28 在 Windows 上对这两个命令把 `is_ansi_code_supported()` 硬编码为
+  `false`、`execute_winapi()` 无条件返回 `ErrorKind::Unsupported`。旧版 conhost /
+  未启用 VT 且 `TERM` 缺失的 GitBash 下，这条**可选增强**让 `init()` 返回 `Err` →
+  `run_tui` 退出。缺陷与引擎归一无关，是跨版本遗留。
+- **修复**：`tui.rs` 抽 `KBD_PUSH_ANSI`(`\x1b[>1u`) / `KBD_POP_ANSI`(`\x1b[<1u`)
+  （与 crossterm `write_ansi` 字节一致）+ `write_keyboard_ansi` best-effort 内核；
+  `init` / `resume_terminal` / `suspend_terminal` / `Drop` / panic hook **五处**把
+  keyboard flag 从 `execute!?` 拆出单独写，失败只记 debug 不抛错；备屏/粘贴/鼠标/
+  raw 模式等必需命令仍走 `execute!?`、顺序不变。现代终端照常区分 Shift+Enter，
+  老终端忽略未知序列。
+- **复现证据**：临时 `cargo run --example terminal_probe`——修复前
+  `init() full execute! => Err("...legacy Windows API.")`；修复后必需命令序列
+  `Ok`、两个 flag 命令 `[FAIL] Unsupported`（证明必须绕开），probe 已删除不入库。
+- **回归测试**：`tui/tests.rs` 3 项（`FailingWriter` 钉住 `Unsupported` 被吞、
+  ANSI 字节对齐、成功写入序列）。`cargo test -p sinocode-cli --bin sinocode`
+  456 通过（+3），全 workspace 全绿；fmt 干净、clippy 零 error、棘轮 652 文件 0 超限。
+- **已知边界**：`EnableBracketedPaste` 在更老的 Windows（无 VT 支持）同样会返回
+  `Unsupported`，但本机 `TERM` 已设、ANSI 可用，本次未复现；若将来遇到，按同一
+  best-effort 模式把该命令也拆出即可（不影响本次修复的正确性）。
+
 ---
 
 ## 10. 工程化：CI、评测、发布与供应链
@@ -1643,6 +1671,7 @@ Pi 有 `check-*` 脚本（钉住依赖、运行时依赖、TS import、入口图
 | TUI 手写循环天花板（无 hooks/failover） | **已收口**（§9.43）：删 `run_agent_loop` 669 行 + `tui/subagent.rs`，`main.rs` 传完整 router/HookManager；`ToolCallResult` 事件补结果正文、6 路审批→`ApprovalDecision` 回灌、`CancellationToken` 替代 abort；`tui.rs` 5,529→4,800 行 |
 | headless / rpc 第三套手写循环 + 空闲态 /compact 无 hooks | **已收口**（§9.44）：`headless.rs` 删循环改 `build_engine`+`run_turn` + `headless_adapter.rs` 事件泵（6 参签名/wire/TurnState 不变）；GUI 空闲态 /compact 与 core `step_compact_with` 补 PreCompact Gate / PostCompact Observer；`headless.rs` 984→733 行 |
 | B0–B5 全量回头复查（重复 user 消息 / FSM 状态泄漏 / 注入层污染 / 取消令牌毒化 等） | **已修复 15 处**（§9.44，逐条见 `CHANGELOG.md` [1.0.566]）：P0 重复 user 消息（TUI+Server）、`iteration` 跨轮泄漏、system/fewshot 污染；P1 取消令牌毒化、事件泵提前终止、审批死键/覆盖、call_id 错配、取消硬杀；P2 Gate 谓词、`override_model`、health_check 探针、REPL 历史分叉、PreCompact Gate 等。均补回归测试，连续两次全量测试全绿 |
+| TUI 旧版 Windows 控制台启动崩溃（输入 Y 后退出，legacy Windows API 报错） | **已修复**（§9.45）：crossterm 0.28 的 `Push/PopKeyboardEnhancementFlags` 在 Windows `execute_winapi()` 恒返回 `Unsupported`；`TerminalGuard::init()` 用 `execute!(...)?` 让它拖垮启动。改 `KBD_PUSH_ANSI`/`KBD_POP_ANSI` 原生序列 + `write_keyboard_ansi` best-effort，五处站点全部拆出必需 `execute!?`。本机 probe 复现/验证，3 项回归测试，CLI 456 通过 |
 
 ---
 
@@ -1709,3 +1738,7 @@ grep -n "Inv-Git add -A\|NoPrune" scripts/publish.ps1
 用户「开始 B5，完成后把 B0–B5 再全部回头检查一遍，确保没有 bug，然后发布」后：B5 收口 headless/rpc 委托与 GUI 空闲态 /compact hooks（§9.44）；随后对 `e28e8ab8`（B0–B3）、`cd7492a5`（B4）与 B5 工作树做逐 hunk 评审 + 三路并行缺陷审计，**修复 15 处缺陷**（P0：TUI/Server 每轮重复 user 消息、`run_turn` 复用实例 FSM 护栏跨轮泄漏、core 注入层污染会话历史；P1：取消令牌毒化、事件泵提前终止、审批死键/覆盖、call_id 错配、取消硬杀；P2：Gate 谓词、`override_model` 联动、health_check 探针、REPL 历史分叉、PreCompact Gate 等）。全部补回归测试，`cargo test --workspace --lib --bins` 连续两次全绿、fmt/clippy/棘轮全过。
 
 **判定**：五条执行路径 + rpc 至此全部共用 `build_engine` + `run_turn`；「四前端不共用同一条循环」彻底失效。三批 CHANGELOG 章节合并为单一 `[1.0.566]` 发版段。完整清单见 §9.44 与 `CHANGELOG.md` [1.0.566]。
+
+### TUI 旧版 Windows 启动崩溃热修（2026-11-10，v1.0.567）
+
+v1.0.566 发布后用户报告 TUI 启动按 `Y` 后异常退出（`Keyboard progressive enhancement not implemented for the legacy Windows API.`）。本机 probe 复现确认：crossterm 0.28 的 `Push/PopKeyboardEnhancementFlags` 在 Windows `execute_winapi()` 恒返回 `Unsupported`，`TerminalGuard::init()` 的 `execute!(...)?` 让可选增强拖垮启动（缺陷源自 v1.0.565 的 Shift+Enter kitty 协议协商，与引擎归一无关）。修复：原生 ANSI 序列 + best-effort 写入，五处站点拆出必需 `execute!?`；3 项回归测试、CLI 456 通过、全 workspace 全绿。详见 §9.45 与 `CHANGELOG.md` [1.0.567]。

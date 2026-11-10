@@ -6,6 +6,37 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.567] — 2026-11-10（待发布）
+
+### 修复：TUI 在旧版 Windows 控制台启动崩溃（§9.45）
+
+**症状**：TUI 模式启动、按交互提示输入 `Y`（可信沙箱确认）后程序异常退出，报
+`Keyboard progressive enhancement not implemented for the legacy Windows API.`
+
+**根因**（本机最小复现确认）：crossterm 0.28 的 `PushKeyboardEnhancementFlags` /
+`PopKeyboardEnhancementFlags` 在 Windows 上把 `Command::is_ansi_code_supported()`
+硬编码为 `false`，`execute_winapi()` **无条件**返回 `ErrorKind::Unsupported` 的上述错误。
+`TerminalGuard::init()` 原先把它和 `EnterAlternateScreen` / `EnableBracketedPaste` /
+`EnableMouseCapture` 塞进同一个 `execute!(...)?`：旧版 Windows 控制台（conhost、
+部分 GitBash / 未启用 `ENABLE_VIRTUAL_TERMINAL_PROCESSING` 且 `TERM` 缺失）下这条
+**本该可选**的 kitty 协议协商让 `init()` 返回 `Err`，`run_tui` 直接退出。该缺陷由
+`cd680dee`（v1.0.565 Pi 第二/三批 Shift+Enter kitty 协议协商）引入，与引擎归一无关。
+
+- **修复**（`tui.rs`）：抽出 `KBD_PUSH_ANSI` / `KBD_POP_ANSI` 原生序列
+  （`\x1b[>1u` / `\x1b[<1u`，与 crossterm `write_ansi` 字节完全一致）+
+  `write_keyboard_ansi(writer, bytes)` best-effort 写入内核。`init` / `resume_terminal` /
+  `suspend_terminal` / `Drop` / panic hook 五处全部把 keyboard flag 从 `execute!(...)?`
+  里拆出来单独写，写失败只记 debug 日志、绝不向上抛；备屏/粘贴/鼠标/raw 模式等
+  **必需**命令仍走 `execute!?` 且顺序不变。现代终端照常启用 Shift+Enter 区分，
+  老终端忽略未知序列，两者都无副作用。
+- **回归测试**（`tui/tests.rs` 3 项）：`FailingWriter` 模拟旧控制台，钉住
+  「`Unsupported` 错误被吞掉、不 panic」；ANSI 字节与 crossterm 对齐；成功写入时
+  序列原样送达。本机 `cargo run --example terminal_probe` 复现：修复前
+  `init() full execute! => Err(...)`，修复后必需命令序列 `Ok`。
+- **验证**：`cargo fmt --all --check` 干净；`cargo clippy -p sinocode-cli --all-targets`
+  零 error、新增文件零告警；`cargo test -p sinocode-cli --bin sinocode` 456 通过
+  （+3 项回归）/ 全 workspace `--lib --bins` 全绿；体积棘轮 652 文件 / 0 超限。
+
 ## [1.0.566] — 2026-11-09（待发布）
 
 ### 引擎归一 B0–B5：五条执行路径收编 core AgentLoop（§9.42–§9.44）

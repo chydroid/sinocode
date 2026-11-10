@@ -16,9 +16,8 @@
 use crossterm::{
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
-        MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
-        PushKeyboardEnhancementFlags,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+        MouseEventKind,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -4271,13 +4270,52 @@ fn save_history_file(path: &std::path::Path, entries: &[String]) {
 // 终端恢复守卫
 // =============================================================================
 
+/// kitty keyboard protocol 的 DISAMBIGUATE flag 的原生 ANSI 序列。
+///
+/// 与 crossterm `PushKeyboardEnhancementFlags(DISAMBIGUATE_ESCAPE_CODES)`
+/// 的 `write_ansi` 完全等价（`csi!(">") + bits(=1) + "u"`）。
+const KBD_PUSH_ANSI: &str = "\x1b[>1u";
+const KBD_POP_ANSI: &str = "\x1b[<1u";
+
+/// 推送/弹出 kitty keyboard enhancement flag（**best-effort，绝不让终端协商失败
+/// 拖垮 TUI 启动**）。
+///
+/// 背景（v1.0.567 修复）：crossterm 0.28 的 `PushKeyboardEnhancementFlags` /
+/// `PopKeyboardEnhancementFlags` 在 Windows 上把 `is_ansi_code_supported()`
+/// 硬编码为 `false`，`execute_winapi()` 无条件返回
+/// `Unsupported("Keyboard progressive enhancement not implemented for the
+/// legacy Windows API.")`。`TerminalGuard::init()` 原先把它和其它命令塞在
+/// 同一个 `execute!(...)?` 里，于是旧版 Windows 控制台 / 部分 GitBash 环境下
+/// 这条**本该可选**的序列让整个 `run_tui` 返回 Err，用户在启动确认按完 Y 后
+/// 程序直接退出。
+///
+/// 正确做法：这条协议协商只是为了让支持的终端区分 Shift+Enter，属纯增强；
+/// 直接把 ANSI 序列写给 stdout——现代终端识别并启用，老终端忽略未知序列，
+/// 两者都无副作用；任何写失败也只记 debug 日志，不向上抛。
+///
+/// 抽出可注入 writer 的内核，便于单测用「永远失败的 writer」钉住 best-effort
+/// 语义（绝不 panic / 绝不向上抛错）。
+fn write_keyboard_ansi(writer: &mut impl std::io::Write, bytes: &[u8]) {
+    if let Err(e) = writer.write_all(bytes) {
+        tracing::debug!("kitty keyboard enhancement 序列写入失败（已忽略）: {}", e);
+    }
+}
+
+fn push_keyboard_enhancement() {
+    write_keyboard_ansi(&mut io::stdout(), KBD_PUSH_ANSI.as_bytes());
+}
+
+fn pop_keyboard_enhancement() {
+    write_keyboard_ansi(&mut io::stdout(), KBD_POP_ANSI.as_bytes());
+}
+
 /// 挂起 TUI：还原终端给外部编辑器/子进程接管
 fn suspend_terminal() -> anyhow::Result<()> {
     // 交出终端前清掉进度环/标签状态，避免编辑器期间卡在「working」
     clear_program_status();
+    pop_keyboard_enhancement();
     execute!(
         io::stdout(),
-        PopKeyboardEnhancementFlags,
         LeaveAlternateScreen,
         DisableBracketedPaste,
         DisableMouseCapture
@@ -4294,8 +4332,8 @@ fn resume_terminal() -> anyhow::Result<()> {
         EnterAlternateScreen,
         EnableBracketedPaste,
         EnableMouseCapture,
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     )?;
+    push_keyboard_enhancement();
     Ok(())
 }
 
@@ -4448,11 +4486,12 @@ struct TerminalGuard;
 impl TerminalGuard {
     /// 初始化终端（进入 raw 模式和备用屏幕；开启 bracketed paste——
     /// 否则粘贴多行文本时每个 `\n` 都会变成 Enter 逐行发送；开启鼠标捕获——
-    /// 否则滚轮/拖拽只会在终端本地生效，事件根本到不了对话区；推送 kitty
-    /// keyboard protocol 的 DISAMBIGUATE flag——让支持的终端区分
-    /// Shift+Enter 与 Enter（对标 Pi `terminal.ts` 的协议协商；只推这一个
-    /// flag，不开 event types/release，避免事件洪水），不支持的终端忽略
-    /// 该序列，行为不变）
+    /// 否则滚轮/拖拽只会在终端本地生效，事件根本到不了对话区）。
+    ///
+    /// kitty keyboard protocol 的 DISAMBIGUATE flag（区分 Shift+Enter）由
+    /// [`push_keyboard_enhancement`] 单独 best-effort 推送：crossterm 在
+    /// Windows 旧版控制台上会让该命令返回 `Unsupported`，绝不能把它和这些
+    /// 必需命令塞进同一个 `execute!(...)?`（v1.0.567 启动崩溃修复）。
     fn init() -> anyhow::Result<Self> {
         enable_raw_mode()?;
         execute!(
@@ -4460,8 +4499,8 @@ impl TerminalGuard {
             EnterAlternateScreen,
             EnableBracketedPaste,
             EnableMouseCapture,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         )?;
+        push_keyboard_enhancement();
         Ok(Self)
     }
 }
@@ -4471,10 +4510,10 @@ impl Drop for TerminalGuard {
         // 清进度/标签状态必须在 LeaveAlternateScreen 之前（部分终端在
         // 退出备用屏后丢弃 OSC）；与 panic hook 的清理同源
         clear_program_status();
+        pop_keyboard_enhancement();
         // 恢复终端状态（顺序与 init 相反，鼠标捕获最后关闭）
         execute!(
             io::stdout(),
-            PopKeyboardEnhancementFlags,
             LeaveAlternateScreen,
             DisableBracketedPaste,
             DisableMouseCapture
@@ -4549,9 +4588,9 @@ pub async fn run_tui(
         std::panic::set_hook(Box::new(move |info| {
             // 崩溃时先把进度环/标签状态清掉，再恢复终端（否则卡在 working）
             clear_program_status();
+            pop_keyboard_enhancement();
             let _ = crossterm::execute!(
                 std::io::stdout(),
-                crossterm::event::PopKeyboardEnhancementFlags,
                 crossterm::terminal::LeaveAlternateScreen,
                 crossterm::event::DisableBracketedPaste,
                 crossterm::event::DisableMouseCapture
