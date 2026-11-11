@@ -74,7 +74,11 @@ pub async fn chat(
     let provider_name = config.general.default_provider.clone();
     // 引擎归一 B3：完整 AgentLoopConfig 交给 build_engine（权限模式/超时/压缩
     // 阈值等 20+ 配置项不再由手写循环自己拼），project_root 也一并带下去。
-    let agent_cfg = config.agent.clone();
+    let mut agent_cfg = config.agent.clone();
+    // 会话级 plan_mode 优先：create_session 把 req.plan_mode 存进 SessionConfig，
+    // 全局 config.agent.plan_mode 只是进程默认值。装配时以会话级为准，
+    // 让该会话的提示词注入 / 批次拦截 / 计划写盘真实生效（此前是死字段）。
+    agent_cfg.plan_mode = session_data.config.plan_mode;
     let project_root = config
         .general
         .project_root
@@ -160,10 +164,18 @@ pub async fn chat(
                         sinocode_core::fork_router(&router_guard, Some(&model_clone))
                     };
 
+                    // 会话级 plan_mode 同步到工具执行层（C 机制）。每轮派生独立
+                    // executor 并替换 plan_mode 的整个 Arc：Server 的 state.executor
+                    // 为多会话共享，直接写全局 plan_mode 会让不同会话互相串扰。
+                    let mut per_turn_executor = executor.clone_shared_with_fresh_token();
+                    per_turn_executor.context_mut().plan_mode =
+                        std::sync::Arc::new(std::sync::RwLock::new(agent_cfg_clone.plan_mode));
+                    let per_turn_executor = std::sync::Arc::new(per_turn_executor);
+
                     let spec = sinocode_core::EngineSpec::new(
                         agent_cfg_clone,
                         provider,
-                        executor.clone(),
+                        per_turn_executor,
                         forked_router,
                         hook_manager,
                     )

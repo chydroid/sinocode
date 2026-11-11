@@ -1274,6 +1274,16 @@ pub(crate) async fn set_config(
                 "plan_mode" => {
                     config.agent.plan_mode =
                         value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                    // B/C 同源派生：这个开关既是引擎侧（提示词 / 批次拦截 /
+                    // 计划写盘）的真相源，也是工具执行层风险拦截的真相源。
+                    // 写入后同步 ToolContext.plan_mode，使正在运行与后续轮次
+                    // 的工具调用立即按同一计划开关判定（对齐 permission_mode）。
+                    *state
+                        .executor
+                        .context()
+                        .plan_mode
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner()) = config.agent.plan_mode;
                 }
                 "auto_approve_low_risk" => {
                     config.agent.auto_approve_low_risk =

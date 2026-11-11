@@ -287,7 +287,10 @@ impl AppState {
 
         let tool_context = ToolContext {
             working_dir: working_dir.clone(),
-            plan_mode: Arc::new(std::sync::RwLock::new(false)),
+            // C 机制（工具执行层风险拦截）与 B 机制（config.agent.plan_mode →
+            // 提示词注入 / 批次拦截 / 计划写盘）同源派生：启动初值跟随配置，
+            // 避免设置页勾上 Plan 后只有引擎侧生效、工具层却恒为 false 的分裂。
+            plan_mode: Arc::new(std::sync::RwLock::new(config.agent.plan_mode)),
             skip_approval: false,
             permission_mode: Arc::new(std::sync::RwLock::new(config.agent.permission_mode.clone())),
             timeout_ms: 30_000,

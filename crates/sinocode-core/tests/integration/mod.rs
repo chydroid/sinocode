@@ -7,4 +7,5 @@
 mod agent_test;
 mod bugfix_test;
 mod config_test;
+mod plan_mode_consistency;
 mod tools_test;

@@ -3397,6 +3397,11 @@ impl App {
             .plan_mode
             .write()
             .unwrap_or_else(|e| e.into_inner()) = self.plan_mode;
+        // 同一开关同步派生 B：submit_message 每轮用 self.config 装配引擎，
+        // engine_adapter 读 config.agent.plan_mode 决定提示词注入 / 批次拦截 /
+        // 计划写盘。此前只写上面的 C（工具层），切换后 B 仍是启动旧值，
+        // 与 REPL「一个开关同时派生 B+C」的口径不一致。
+        self.config.agent.plan_mode = self.plan_mode;
     }
 
     /// 切换 Diff 面板「全量/截断」视图（Ctrl+O）
@@ -4670,6 +4675,10 @@ pub async fn run_tui(
     // 权限设置互通：App 持有启动配置副本，`/permissions` 的修改经
     // `save_to_user_dir()` 落盘到 ~/.sinocode/config.toml，GUI 设置页读同一份
     app.config = config;
+    // 启动初值对齐：plan_mode 参数由 main 按 `--plan || config.agent.plan_mode`
+    // 解析，可能与 app.config.agent.plan_mode 不同（例如仅 --plan 为真）。
+    // 装配前统一到 app.plan_mode，保证首轮 B 与 C 同源。
+    app.config.agent.plan_mode = app.plan_mode;
     // 沙箱守卫（与 GUI/REPL 同一份语义）：挂到 App，send_message 时 clone 进
     // 后台循环做执行前沙箱检查。None = 未装配（测试），行为与旧版一致。
     app.sandbox_guard = sandbox_guard;

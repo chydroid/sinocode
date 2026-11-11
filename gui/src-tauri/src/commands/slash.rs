@@ -2057,9 +2057,12 @@ fn hotkeys_text() -> String {
 
 /// `/plan`：在 Plan（只读）与 Build 之间切换执行模式
 ///
-/// 唯一真相是 `state.mode_state`：每轮发消息时 `chat.rs` 把它同步给 AgentLoop，
-/// 工具能否执行由 `AgentMode::is_tool_allowed` 判定。`config.agent.plan_mode`
-/// 与 AppState 里那个同名布尔位执行链都不读，写它们只是让设置页的勾动一下。
+/// 切换的是 `state.mode_state`（机制 A：5 态 AgentMode 工具白名单），每轮发消息
+/// 时由 `chat.rs` 同步给 AgentLoop，工具能否执行按 `AgentMode::is_tool_allowed`
+/// 判定。它与 `config.agent.plan_mode`（机制 B：提示词注入 / 批次拦截 / 计划写盘，
+/// 并在装配点派生机制 C 的工具层风险拦截）是正交的两套开关：后者是设置页的
+/// 真相源，执行链确实读取它、不是空勾。这里刻意只切 A 不动 B/C——core 的 B 会
+/// 触发「写盘计划 → 等待批准」，而 GUI 没有计划批准出口，联动会把用户卡死。
 async fn plan_action(
     state: tauri::State<'_, Arc<AppState>>,
     app: &tauri::AppHandle,
@@ -2088,12 +2091,13 @@ async fn plan_action(
     Outcome::Handled
 }
 
-/// `/plan` 成功后的说明。措辞限定在 mode_state 真正改变了什么：
-/// 设置页那个「Plan 模式」勾选读的是 `config.agent.plan_mode`，执行链不看它，
-/// 说「设置页同步」就是骗用户去对一个不会动的勾。
+/// `/plan` 成功后的说明。措辞只描述 mode_state（机制 A）真正改变了什么，不提
+/// 设置页：设置页的「Plan 模式」勾是 `config.agent.plan_mode`（机制 B/C）的真相
+/// 源，执行链读取它、并非「不会动的勾」，只是与 `/plan` 正交、不会随之改变。
+/// 若说「已同步设置页」会让用户误以为两套开关联动。
 fn plan_notice(from: AgentMode, to: AgentMode) -> String {
     format!(
-        "🗺 执行模式：{} → {}（下一轮消息起生效）\nPlan = 只读：写文件与执行命令类工具会被拦下，读/搜索/诊断不受影响。\n配套：/showplan 看已写盘的步骤计划；生成中的审批卡片就是 /approve 与 /reject。",
+        "🗺 执行模式：{} → {}（下一轮消息起生效）\nPlan = 只读：写文件与执行命令类工具会被拦下，读/搜索/诊断不受影响。\n说明：/plan 只切换执行模式白名单，不触发计划写盘与审批；/approve 回应的是工具权限审批卡片，不是计划批准。",
         from.display_name(),
         to.display_name()
     )
@@ -2861,8 +2865,9 @@ mod tests {
         assert!(approval_notice(Ok(()), false).contains("已拒绝"));
     }
 
-    /// `/plan` 改的是 mode_state；设置页那个「Plan 模式」勾选读的是
-    /// `config.agent.plan_mode`，执行链不看它。文案提到设置页就是在让用户对空勾。
+    /// `/plan` 只切 `state.mode_state`（机制 A）；设置页的勾是 `config.agent.plan_mode`
+    /// （机制 B/C）的真相源，执行链确实读取它、不是空勾。两套开关正交且 `/plan`
+    /// 不联动 B/C，文案不该指向设置页，避免用户误以为勾选会跟着变。
     #[test]
     fn plan_notice_reports_modes_and_stays_off_the_settings_switch() {
         let text = plan_notice(AgentMode::Build, AgentMode::Plan);

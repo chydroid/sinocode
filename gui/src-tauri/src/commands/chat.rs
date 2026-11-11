@@ -337,6 +337,16 @@ pub(crate) async fn send_message(
     // 否则 executor 的 working_dir 仍是从旧项目快照克隆来的，工具相对路径解析、
     // Repository Map、项目扫描等都会落在旧目录（如"开心打气球"），agent 无法感知新项目。
     fresh_executor.context_mut().working_dir = project_root_str.clone();
+    // 统一派生点（装配口）：机制 B 与机制 C 同源。state.executor 的 plan_mode
+    // 是共享 Arc<RwLock<bool>>，每轮装配按本轮 agent_config 校准一次，覆盖
+    // 「config 不经设置页 set_config 修改」的路径，保证进引擎的 B（提示词注入
+    // / 批次拦截 / 计划写盘）与工具执行层的 C（高风险工具拦截）恒等，对齐
+    // REPL / Server 的 B+C 派生口径。
+    *fresh_executor
+        .context()
+        .plan_mode
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = agent_config.plan_mode;
     let fresh_executor = Arc::new(fresh_executor);
     let mut agent = AgentLoop::new(agent_config, provider, fresh_executor);
 
