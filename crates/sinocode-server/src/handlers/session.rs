@@ -37,6 +37,9 @@ pub async fn create_session(
     let root_path = req
         .root_path
         .or_else(|| config.general.project_root.clone());
+    // 会话级 plan_mode 缺省时回落到全局进程默认值（与 chat.rs 装配口径一致：
+    // 全局 config.agent.plan_mode 是默认值，会话显式指定才覆盖）。
+    let default_plan_mode = config.agent.plan_mode;
     drop(config);
 
     // R12-F3: 校验 root_path 必须是绝对路径且为有效目录
@@ -65,7 +68,7 @@ pub async fn create_session(
         updated_at: now,
         status: sinocode_core::session::SessionStatus::New,
         config: sinocode_core::session::SessionConfig {
-            plan_mode: req.plan_mode,
+            plan_mode: req.plan_mode.unwrap_or(default_plan_mode),
             root_path,
             ..Default::default()
         },

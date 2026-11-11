@@ -19,9 +19,12 @@ pub struct CreateSessionRequest {
     pub title: Option<String>,
     /// 项目根目录（可选）
     pub root_path: Option<String>,
-    /// 是否 Plan Mode
+    /// 是否 Plan Mode（可选）。缺省（None）时回落到全局 `config.agent.plan_mode`
+    /// 进程默认值；显式传 true/false 才覆盖默认值。用 Option 而非 bool 是为了
+    /// 区分「未指定」与「显式关闭」，否则全局默认开启 plan_mode 会被新建会话
+    /// 的 serde 默认 false 静默覆盖。
     #[serde(default)]
-    pub plan_mode: bool,
+    pub plan_mode: Option<bool>,
 }
 
 /// 会话信息响应

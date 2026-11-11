@@ -1013,4 +1013,53 @@ mod tests {
         assert_eq!(body["success"], true);
         assert_eq!(body["existed"], false);
     }
+
+    /// 回归：新建会话未指定 plan_mode 时须回落到全局 `config.agent.plan_mode` 默认值，
+    /// 显式传值才覆盖。e4c52dab 让 chat 装配以会话级 plan_mode 为准后，若 create_session
+    /// 仍用 bool 的 serde 默认 false，全局默认开启 plan_mode 会被新建会话静默覆盖。
+    #[tokio::test]
+    async fn test_create_session_plan_mode_falls_back_to_global_default() {
+        let state = make_test_state();
+        state.config.write().await.agent.plan_mode = true;
+        let app = create_app(state);
+
+        // 读取会话详情后立即删除（先清理再断言，断言失败也不残留测试会话）。
+        async fn detail_then_delete(app: &Router, id: &str) -> serde_json::Value {
+            let get = Request::builder()
+                .uri(format!("/api/sessions/{id}"))
+                .method("GET")
+                .body(Body::empty())
+                .unwrap();
+            let detail = read_json(app.clone().oneshot(get).await.unwrap()).await;
+            let del = Request::builder()
+                .uri(format!("/api/sessions/{id}"))
+                .method("DELETE")
+                .body(Body::empty())
+                .unwrap();
+            let _ = app.clone().oneshot(del).await;
+            detail
+        }
+
+        // 未指定 plan_mode → 继承全局默认 true
+        let resp = app
+            .clone()
+            .oneshot(json_request("/api/sessions", r#"{}"#, &[]))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let id = read_json(resp).await["id"].as_str().unwrap().to_string();
+        let detail = detail_then_delete(&app, &id).await;
+        assert_eq!(detail["plan_mode"], true, "缺省应继承全局 plan_mode=true");
+
+        // 显式 false → 覆盖全局默认
+        let resp = app
+            .clone()
+            .oneshot(json_request("/api/sessions", r#"{"plan_mode":false}"#, &[]))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let id = read_json(resp).await["id"].as_str().unwrap().to_string();
+        let detail = detail_then_delete(&app, &id).await;
+        assert_eq!(detail["plan_mode"], false, "显式 false 应覆盖全局默认");
+    }
 }
