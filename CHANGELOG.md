@@ -6,6 +6,46 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.569] — 2026-11-11（待发布）
+
+### 修复：计划模式三套机制真相源分裂，各入口装配点统一派生（§9.47）
+
+「构建模式 / 计划模式」此前被拆成三套互不相认的机制：**A** = `AgentMode` 5 态
+状态机（工具白名单）、**B** = `AgentLoopConfig.plan_mode`（引擎侧：提示词注入 /
+批次拦截 / 计划写盘）、**C** = `ToolContext.plan_mode`（工具执行层：按风险拦高风险
+工具）。三套内部实现各自正确，问题出在**各入口装配时没让 B、C 跟随当前模式**，
+导致「状态栏显示 Plan、工具层却放行写」这类自相矛盾的反馈。
+
+本次不改 core，只在装配点让 B/C 由同一个 plan 开关派生，A 保持正交（5 态白名单
+语义不变），是最小且可撤销的收敛：
+
+- **Server**（`handlers/chat.rs`）：装配时以会话级 `SessionConfig.plan_mode` 覆盖
+  全局默认值派生 B——此前全局 `config.agent.plan_mode` 直接覆盖会话值，会话级
+  设置是死字段；每轮用 `clone_shared_with_fresh_token()` 派生独立 executor 并替换
+  `plan_mode` 的整个 `Arc` 派生 C，避免多会话共享 `state.executor` 时互相串扰。
+- **Server 会话创建**（`handlers/session.rs`、`types.rs`）：`CreateSessionRequest.plan_mode`
+  改为 `Option<bool>`，区分「未指定」与「显式关闭」；缺省时回落全局
+  `config.agent.plan_mode`。否则全局默认开启 plan_mode 会被新建会话的 serde 默认
+  `false` 静默覆盖。新增回归测试 `test_create_session_plan_mode_falls_back_to_global_default`。
+- **TUI**（`tui.rs`）：`toggle_plan_mode` 同步写 B（`self.config.agent.plan_mode`），
+  `run_tui` 启动装配前把初值对齐到 `app.plan_mode`，保证首轮 B/C 同源——此前只写
+  C（工具层），切换后引擎仍按启动时的旧值跑。
+- **GUI**（`commands/chat.rs`、`config.rs`、`state.rs`）：`send_message` 装配口按本轮
+  `agent_config.plan_mode` 校准共享 `Arc<RwLock<bool>>`；设置页 `set_config` 的
+  `plan_mode` 分支写入后同步 C；`ToolContext.plan_mode` 启动初值改为跟随配置（此前
+  恒为 `false`）。
+- **注释与文案**（`commands/slash.rs`）：原注释称「`config.agent.plan_mode` 执行链
+  都不读，写它只是让设置页的勾动一下」——与事实相反（执行链确实读取）。改为说明
+  A 与 B/C 正交、`/plan` 刻意不联动 B/C 的原因（GUI 没有计划批准出口，联动会把
+  用户卡在「写盘计划 → 等待批准」）。`plan_notice` 文案不再指向设置页，对应测试
+  断言前提同步修正。
+- **回归测试**（`tests/integration/plan_mode_consistency.rs` 新增 3 项）：锁定
+  「同一 plan 开关下 A/B/C 对写工具的判定必须一致」，并验证 C 的开关是共享
+  `Arc<RwLock>`、支持运行时热切换（这是设置页与 TUI 切换能热同步、无需重建引擎的前提）。
+- **验证**：`cargo test -p sinocode-core --test integration` 62 通过；`cargo check`
+  CLI / Server / GUI 三 crate 通过；`cargo test -p sinocode-gui --lib plan_notice`
+  与 server 新增回归测试均通过。
+
 ## [1.0.568] — 2026-11-10（待发布）
 
 ### 新增：TUI `/todolist` 只读查看 todo_write 任务清单（§9.46）
