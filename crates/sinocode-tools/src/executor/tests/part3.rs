@@ -2912,6 +2912,96 @@ fn path_grant_target_stays_silent_when_a_path_cannot_unlock_it() {
 }
 
 // ══════════════════════════════════════════════════════════════════
+// 路径参数的数组形态：审批提取不能只认字符串
+//
+// MCP 工具的 schema 由远端服务器给，`path` 完全可能声明成 array，本地校验
+// 放行后参数原样转发给远端。此前提取一律 `as_str()`，数组直接落空——受保护
+// 文件、路径遍历、沙箱外三道门一起静默跳过。判定层与 path_grant_target
+// 必须同口径，否则审批框给出的按键兑现不了。
+// ══════════════════════════════════════════════════════════════════
+
+#[test]
+fn path_arg_values_reads_string_and_array_forms() {
+    assert_eq!(
+        ToolExecutor::path_arg_values(&serde_json::json!({"path": "a.rs"})),
+        vec!["a.rs"]
+    );
+    assert_eq!(
+        ToolExecutor::path_arg_values(&serde_json::json!({"path": ["a.rs", "b.rs"]})),
+        vec!["a.rs", "b.rs"]
+    );
+    // 键序按 PATH_ARG_KEYS 而非 JSON 书写序；数组里的非字符串元素跳过，
+    // 不能因为混进一个数字就让整个键落空
+    assert_eq!(
+        ToolExecutor::path_arg_values(&serde_json::json!({
+            "destination": ["d.rs"],
+            "file_path": "f.rs",
+            "path": [1, null, "p.rs", {"x": 1}]
+        })),
+        vec!["f.rs", "p.rs", "d.rs"]
+    );
+    assert!(ToolExecutor::path_arg_values(&serde_json::json!({"command": "ls"})).is_empty());
+    assert!(ToolExecutor::path_arg_values(&serde_json::json!({"path": []})).is_empty());
+    assert!(ToolExecutor::path_arg_values(&serde_json::json!({"path": 42})).is_empty());
+}
+
+#[test]
+fn array_form_path_is_not_exempt_from_protected_file_check() {
+    let temp = TempDir::new().unwrap();
+    let ex = protected_ex(&temp);
+    let args = serde_json::json!({"path": ["src/main.rs", ".env"]});
+
+    let reason = ex
+        .check_permission("read_file", &args)
+        .expect("数组里的受保护文件同样必须被拒");
+    assert!(reason.contains(".env"), "实际: {}", reason);
+
+    // 判定层与「可放行路径」层同口径：UI 拿到的 target 正是被拒的那个，
+    // 且按它授权后真的能解开
+    let target = ex
+        .path_grant_target(&args)
+        .expect("数组形态也要给出可放行路径");
+    ex.context().allow_path(&target);
+    assert!(
+        ex.check_permission("read_file", &args).is_none(),
+        "按点名的路径授权后必须真的放行"
+    );
+}
+
+#[test]
+fn array_form_path_is_not_exempt_from_traversal_or_sandbox_check() {
+    let temp = TempDir::new().unwrap();
+    let ex = protected_ex(&temp);
+
+    // 危险路径排在数组第二位也要被拦：只查首个元素等于没查
+    let reason = ex
+        .check_permission(
+            "read_file",
+            &serde_json::json!({"path": ["src/main.rs", "../secret"]}),
+        )
+        .expect("数组里的路径遍历同样必须被拒");
+    assert!(reason.contains("路径遍历"), "实际: {}", reason);
+
+    let outside = TempDir::new().unwrap();
+    let far = outside.path().join("data.txt");
+    let reason = ex
+        .check_permission(
+            "read_file",
+            &serde_json::json!({"file_path": ["src/main.rs", far.to_string_lossy()]}),
+        )
+        .expect("数组里的沙箱外绝对路径同样必须被拒");
+    assert!(reason.contains("沙箱外"), "实际: {}", reason);
+
+    // 全在根内的数组不受影响
+    assert!(ex
+        .check_permission(
+            "read_file",
+            &serde_json::json!({"path": ["src/a.rs", "src/b.rs"]})
+        )
+        .is_none());
+}
+
+// ══════════════════════════════════════════════════════════════════
 // 「始终允许」的可用性：一条 allow 规则到底解不解得开这次拒绝
 //
 // 与 `[p]` 同一套道理：前端亮按键之前必须先问执行器。allow 规则在门禁里排在

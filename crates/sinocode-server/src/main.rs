@@ -187,6 +187,8 @@ async fn main() -> anyhow::Result<()> {
         plan_mode: Arc::new(std::sync::RwLock::new(config.agent.plan_mode)),
         skip_approval: config.agent.auto_approve_low_risk,
         permission_mode: Arc::new(std::sync::RwLock::new(config.agent.permission_mode.clone())),
+        // 与 permission_mode 同源：脚本内嵌套调用按宿主同一阈值判定审批（S1）
+        auto_approve_low_risk: Arc::new(std::sync::RwLock::new(config.agent.auto_approve_low_risk)),
         timeout_ms: 30_000,
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 120,
@@ -211,8 +213,6 @@ async fn main() -> anyhow::Result<()> {
         permission_rules: Default::default(),
         protected_files: Default::default(),
         runtime_overrides: Default::default(),
-        // v1.0.437：调用方工具白名单（子代理隔离用，默认不限制）
-        caller_tool_allowlist: Default::default(),
         // v1.0.437：路径白名单（用户逐条确认，默认空）
         path_allowlist: Default::default(),
         current_tool_name: Default::default(),
@@ -220,7 +220,7 @@ async fn main() -> anyhow::Result<()> {
         stdin_request_tx: None,
         file_fingerprints: Default::default(),
     };
-    let executor = Arc::new(ToolExecutor::new_with_policy(
+    let mut executor = ToolExecutor::new_with_policy(
         registry,
         tool_context,
         if config.agent.strict_tool_param_validation {
@@ -228,7 +228,11 @@ async fn main() -> anyhow::Result<()> {
         } else {
             sinocode_tools::validation::AdditionalPropertiesPolicy::Lenient
         },
-    ));
+    );
+    // 与 CLI / GUI 同口径：script store 落盘到项目级文件，
+    // 否则 server 每次重启都丢掉脚本上一轮写入的中间结果。
+    executor.enable_script_store_persistence();
+    let executor = Arc::new(executor);
     tracing::info!("工具执行器已初始化");
 
     // ── 连接插件包声明的非按需 MCP 服务器 ──
@@ -367,6 +371,18 @@ async fn main() -> anyhow::Result<()> {
                             "配置热重载：permission_mode 已同步为 '{}'",
                             new_config.agent.permission_mode
                         );
+                    }
+
+                    // 4b. 审批阈值开关与 permission_mode 同源同步：脚本内嵌套调用
+                    // 按两者共同决定的阈值判定（S1），只同步一个会让口径分裂。
+                    {
+                        let mut auto = app_state_for_reload
+                            .executor
+                            .context()
+                            .auto_approve_low_risk
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *auto = new_config.agent.auto_approve_low_risk;
                     }
 
                     // R13-F16: 5. 重建 plugin_runtime（hooks/skills/commands 改动需热重载生效）
@@ -636,10 +652,9 @@ mod tests {
             permission_rules: Default::default(),
             protected_files: Default::default(),
             runtime_overrides: Default::default(),
-            // v1.0.437：调用方工具白名单（子代理隔离用，默认不限制）
-            caller_tool_allowlist: Default::default(),
             // v1.0.437：路径白名单（用户逐条确认，默认空）
             path_allowlist: Default::default(),
+            auto_approve_low_risk: Default::default(),
             current_tool_name: Default::default(),
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             stdin_request_tx: None,

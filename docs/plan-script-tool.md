@@ -101,6 +101,12 @@ pi codemode 依赖三个我们**没有**的前提：
 
 ### 4.2 注入的全局 API（rhai 白名单）
 
+> **落地更名（2026-11-12 审计 S8）**：下面是设计期草名。实际注册的是
+> `tools.invoke(name, args_json)` / `tools.result(i)` / `sink.text(v)` /
+> `store.set(k,v)` / `store.load(k)`，另有 `tools.grep_lines` / `tools.read_all`。
+> 设计期的 `tools.call` / 裸 `text()` / `ALL_TOOLS()` **均未实现**，
+> 读代码或写脚本请以 `host.rs::build_tool` 的 `code_desc` 为准。
+
 ```
 tools.call(name: &str, args: Document) -> Dynamic   // 唯一出口，等价 pi 的 tools.xxx()
 text(value: Dynamic)                                // 追加输出项
@@ -121,12 +127,15 @@ struct CallOutcome {
     full: String,
     /// 是否因超限被截断
     truncated: bool,
-    /// 完整结果落盘路径（超限时）
-    full_path: Option<PathBuf>,
 }
 ```
 
-`tools.call` 返回 `full`（脚本可继续处理）；**只有脚本最终 `text()`/返回值的内容**经过 `max_output_tokens` 封顶后进入模型上下文。
+> **更正（2026-11-12 审计 S6，已修）**：原设计还有 `full_path: Option<PathBuf>`
+> （「超限全文落盘仅回路径」），**从未实现** —— 全仓只有 `None` 赋值。
+> 该字段与 `ScriptOutcome.full_path` 已删除，截断文案也不再指向取不回内容的
+> `read_tool_result`。被省略的中间字节就地丢弃，要全量数据只能在脚本内聚合。
+
+`tools.invoke` 的结果在脚本内可见（`full`，可继续处理）；**只有脚本最终 `sink.text()`/返回值的内容**经过 `max_output_tokens` 封顶后进入模型上下文。
 
 > 这正是 pi 的 `bash.output` 1MiB / 模型 50KB 语义。
 
@@ -134,11 +143,11 @@ struct CallOutcome {
 
 | 威胁 | 防护 |
 |---|---|
-| 脚本调高危工具 | `tools.call` 内部走**与模型直调完全相同**的权限/审批链（`registry.permission_policy` + `requires_approval`） |
-| 脚本死循环 | `timeout_ms` 硬超时（经 `on_progress` 实现）+ rhai 指令数上限（`set_max_operations`） |
+| 脚本调高危工具 | `tools.invoke` 走**与模型直调相同**的权限判定入口。**更正（2026-11-12 审计 S1，已修）**：审批条在前端、于 `execute` **之前**弹出，脚本内嵌套调用不经它。原实现只按 `requires_approval`（仅 High/Dangerous 为 true）判定，于是 Medium 工具（`write_file`/`edit_file`）在 strict 或关掉「低风险自动放行」时**不审批直接执行**——真实审批绕过，已用红测试实证。现改为按宿主同一阈值（`sinocode_tools::executor::approval_threshold`，core 委托复用）判定，需审批则**直接拒绝**并提示改在主对话发起 |
+| 脚本死循环 | `timeout_ms` 硬超时（经 `on_progress` 实现）+ rhai 指令数上限（`set_max_operations`）。**更正（2026-11-12 审计 S4/S7，已修）**：① 看门狗超时只中止**等待**，线程无法强杀，故把整次调用的 deadline 注入 `ScriptTools::with_deadline`，`grep_lines` 的扫描回调逐行自查并提前退出（返回 `timed_out=true`，与行数上限的 `stopped_early` 分开报）；② `max_operations` 原是**每趟**额度，`MAX_PASSES = 33` 最坏 3300 万操作。现新增 `max_total_operations`（默认 800 万）+ `ScriptLimits.ops_used`（`Clone` 共享的 `Arc<AtomicU64>`），`on_progress` 按增量累计，跨趟封顶 |
 | 脚本内存爆炸 | `set_max_array_size` / `set_max_string_size` / `set_max_map_size` |
 | 脚本调用栈过深 | `set_max_call_levels` |
-| 输出撑爆上下文 | `max_output_tokens` 封顶 + 超限全文落盘仅回路径 |
+| 输出撑爆上下文 | `max_output_tokens` 封顶。**更正（审计 S6，已修）**：「超限全文落盘仅回路径」**从未实现**，`full_path` 字段已删除；截断文案改为「省略 N 字节；超出输出预算，中间内容已丢弃」，不再谎称可用 `read_tool_result` 取回（它暂存的是本函数的产物，即同一份截断文本） |
 | 副作用工具被意外并发 | 沿用现有 `file_mutation_queue` 串行化机制 |
 
 ### 4.5 `store` 的分支正确性
@@ -149,6 +158,21 @@ struct CallOutcome {
 
 本项目已有 `session_log` 事件流可挂载，无需新存储层。
 
+> **更正（2026-11-12 审计 S3）**：上面是**设计意图**，落地并未做到。
+> 「仅成功时提交」已实现且正确；但 store 挂在 ToolExecutor 上是**全局单文件**
+> `~/.sinocode/script_store.json`，既不会话级也不项目级，多进程 `commit` 整表
+> 写回互相清空，「分支隔离天然正确」不成立。
+> 现已改为**按项目隔离**（`~/.sinocode/script_store/<项目指纹>.json`，SHA-256
+> 前 8 字节，跨工具链稳定）。**同一项目内的会话级隔离仍未实现**——那需要把会话
+> 身份带进执行器并按会话选 store（GUI 全局只有一个 executor），或按 pi 的做法把
+> storeWrites 交回调用方写进会话事件流。
+>
+> **更正（2026-11-12 审计 S5，已修）**：持久化原先只在 CLI `runtime.rs` 与 GUI
+> `state.rs` 启用。现已补上 headless（`create_headless_executor`，rpc 经
+> `AgentCore::assemble` 复用同一函数）与 server（`main.rs`）。
+> **故意不接**的是 `provider_factory.rs` / `subagent_worker`：那是并行子代理的
+> 临时执行器，多个 worker 共享同一项目文件会整表写回互相清空。
+
 ---
 
 ## 五、实施计划（分 4 阶段，每阶段独立可验证）
@@ -158,10 +182,10 @@ struct CallOutcome {
 **新增** `crates/sinocode-tools/src/script/`：
 - `mod.rs` — `ScriptEngine` 封装、配置
 - `eval.rs` — rhai 引擎构建 + 资源上限
-- `output.rs` — `CallOutcome` + 输出封顶/落盘
+- `output.rs` — `CallOutcome` + 输出封顶（**不落盘**，见 §4.3 更正）
 
-**先只支持** `text()` / 纯计算（无 `tools.call`），验证：
-- 沙箱确实封闭（尝试 `import`/fs/网络 → 编译期即失败）
+**先只支持** `text()` / 纯计算（无 `tools.invoke`），验证：
+- 沙箱确实封闭（尝试 `import`/fs/网络 → **求值期**失败，非编译期；见 §六更正）
 - 超时生效（死循环脚本被截断）
 - 资源上限生效
 
@@ -591,7 +615,7 @@ error[E0277]: cannot add `&std::string::String` to `std::string::String`
 新增 `script/store.rs`。语义对齐 pi `packages/codemode` 的 **storeWrites 差量提交**：
 
 ```text
-ScriptStore（会话级，挂在 ToolExecutor 上，跨调用共享）
+ScriptStore（**项目级**，挂在 ToolExecutor 上，跨调用共享；会话级隔离未实现，见 §4.5 更正）
   ↑ 仅在脚本成功时提交
 ScriptStoreView（单次调用内的暂存区，脚本内可见）
 ```
@@ -711,7 +735,8 @@ Doom Loop 仍然生效（豁免范围不得扩散）。
 
 #### R13-DEP-009：store 跨进程持久化
 
-落盘到 `~/.sinocode/script_store.json`（沿用项目既有约定）。
+落盘到 `~/.sinocode/script_store/<项目指纹>.json`（**2026-11-12 更正**：原为全局
+单文件 `script_store.json`，跨项目互相覆盖，见 §4.5 更正块；会话级隔离仍未实现）。
 **不依赖 `sinocode-core`** —— 依赖方向必须保持 core → tools，反过来会循环。
 
 三个必须做对的点：
@@ -767,4 +792,36 @@ Doom Loop 仍然生效（豁免范围不得扩散）。
    的文档注释里固化了）：必须是 JSON 对象而非裸字符串、`"` 要转义、
    `{`/`}` **不要**转义（`format!` 的转义只对模板有效）。
    本轮在这上面绕了三轮才对。
+
+### 第十二轮（2026-11-12）：对标 pi 的深度审计 S1–S8 全部落地
+
+审计入口见 `docs/pi-benchmark-deep-dive-2026-10-24.md` 第五批。八项均已修，
+本节只记**代码层面的落点**与**审计自身的两处更正**。
+
+| 项 | 落点 | 验证 |
+|---|---|---|
+| S1 审批绕过 | `executor::approval_threshold` 成为唯一真相源，core 委托复用；`permission_decision` 在 `script_result_mode()` 下按宿主阈值 fail closed | 红测试先行实证（`script_nested_write_must_not_bypass_host_approval`） |
+| S2 白名单共享写入 | `bridge::with_caller_allowlist` task-local 作用域快照，取代对共享 `ToolContext` 的写入 | 并发不串味 + 作用域外不泄漏两条测试 |
+| S3 store 全局单文件 | `ScriptStore::with_project_persistence`，路径 `~/.sinocode/script_store/<项目指纹>.json` | 分隔符/大小写归一 + 项目隔离两条测试 |
+| S4 看门狗只停等待 | `ScriptTools::with_deadline` 注入总 deadline，`grep_lines` 扫描回调逐行自查，新增 `timed_out` 返回值 | **变异测试**：把 `expired()` 改成恒 `false`，用例确实变红 |
+| S5 持久化未接全入口 | headless（rpc 复用）+ server 补 `enable_script_store_persistence()` | 调用点核对；并行子代理入口**故意不接**（会互相清空） |
+| S6 假承诺 + 死字段 | 截断文案改为「中间内容已丢弃」，删除 `CallOutcome.full_path` / `ScriptOutcome.full_path` | `omission_marker_does_not_promise_recoverable_content` |
+| S7 额度被趟数放大 | `max_total_operations`（默认 800 万）+ `ops_used: Arc<AtomicU64>`（`Clone` 共享），`on_progress` 按增量累计 | 自校准用例：总预算设成「1.5 趟」，第一趟过、第二趟必挂 |
+| S8 文档矛盾 + 死 API | 「编译期拒绝」→ 求值期；`tools.call`/`read_lines` 旧名统一；删 `into_engine` / `duration_ms` / `bridge_error` | `cargo check --workspace --all-targets` 无 unused 告警 |
+
+**审计自身的两处更正（勿回退）**：
+
+1. **`eval` / `validate` 不是零调用者**。审计初稿把它们列进待删清单，
+   实测 `engine_tests.rs` 有 12 处 `.eval(` 与 2 处 `.validate(` ——
+   它们是**测试专用**入口，删掉等于削掉沙箱封闭性与资源上限的覆盖。
+   真正零调用者的只有 `into_engine` / `duration_ms` / `bridge_error` 三个。
+   **教训**：「删死代码」前必须把测试目标一起 grep，否则会把测试当死代码。
+2. **`ops_used` 不能设为私有字段**。Rust 的结构体更新语法
+   （`ScriptLimits { timeout_ms, ..limits.clone() }`）要求**所有**字段可见，
+   私有字段会让全仓 16 处字面量报 `E0451`。故该字段与其他字段一样 `pub`，
+   并在文档里写明它是记账状态而非旋钮。
+
+**S7 的一个实现细节**：rhai 每次求值把 ops 从 0 重新计数，故回调里用
+`last.swap(ops)` 求增量，并在 `ops < prev` 时判定为「换了新的一趟」。
+`on_progress` 要求 `Fn`（非 `FnMut`），所以 `last` 用 `AtomicU64` 而非 `Cell`。
 

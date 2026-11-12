@@ -54,6 +54,34 @@ impl Drop for ApprovalGrant {
     }
 }
 
+/// 宿主审批阈值：风险等级 **>=** 本值的工具需要用户确认
+///
+/// **单一事实源**：core `AgentLoop::approval_threshold` 委托到这里。前端审批条
+/// 与执行器（脚本内嵌套调用）必须用同一条规则——两套阈值一旦漂移，就会出现
+/// 「直调要审批、脚本内不审批直接执行」的绕过（S1，已实证）。
+///
+/// - `strict`：Medium 及以上
+/// - `recommended`（默认）：High 及以上
+/// - `relaxed`：仅 Dangerous
+/// - `auto_approve_low_risk = false`：一律收紧到 Medium（写入也要确认）
+///
+/// `full` 模式不在本函数表达：调用方先短路（用户显式全权优先于本开关）。
+///
+/// 收紧用 `min` 而非 `max`：所有 `mode_threshold` 均 ≥ Medium，`max` 会让开关
+/// 在任何模式下都变成 no-op（v1.0.459 初版曾因此失效，见 commit 5c4dd43 复盘）。
+pub fn approval_threshold(mode: &str, auto_approve_low_risk: bool) -> RiskLevel {
+    let mode_threshold = match mode {
+        "strict" => RiskLevel::Medium,
+        "relaxed" => RiskLevel::Dangerous,
+        _ => RiskLevel::High,
+    };
+    if auto_approve_low_risk {
+        mode_threshold
+    } else {
+        std::cmp::min(mode_threshold, RiskLevel::Medium)
+    }
+}
+
 impl ToolExecutor {
     /// 本次调用在执行器内部的准入结论
     ///
@@ -111,12 +139,36 @@ impl ToolExecutor {
             .check(tool_name, args);
         match rules {
             PermissionDecision::Default => {
-                let needs_approval = self
-                    .registry
-                    .get(tool_name)
-                    .map(|tool| tool.requires_approval && !self.context.skip_approval)
-                    .unwrap_or(false);
-                if needs_approval {
+                let Some(tool) = self.registry.get(tool_name) else {
+                    return PermissionDecision::Allow;
+                };
+                if self.context.skip_approval {
+                    return PermissionDecision::Allow;
+                }
+                // 脚本内的嵌套调用**不经宿主审批条**（审批是前端在 execute 之前
+                // 做的），故这里必须按宿主同一阈值判定：否则 Medium 工具
+                // （write_file / edit_file）在 strict 或关掉「低风险自动放行」时，
+                // 直调要审批、脚本内却直接执行 —— 真实审批绕过。
+                // 判据用 script_result_mode 而非 in_script_batch：后者只包住并发段
+                // （host.rs 的 Parallel 分支），串行段不在作用域内，会漏掉一半调用。
+                // 只在脚本嵌套作用域内收紧，直调与子代理的既有语义不变。
+                if super::script_result_mode() {
+                    let mode = self
+                        .context
+                        .permission_mode
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let auto_low_risk = *self
+                        .context
+                        .auto_approve_low_risk
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if tool.risk_level >= approval_threshold(&mode, auto_low_risk) {
+                        return PermissionDecision::Ask;
+                    }
+                }
+                if tool.requires_approval {
                     PermissionDecision::Ask
                 } else {
                     PermissionDecision::Allow
@@ -254,9 +306,8 @@ impl ToolExecutor {
     /// 返回值是归一化后的绝对路径，调用方直接把它作为白名单模式登记
     /// （精确文件，不是 `目录/**`）——最小权限，与 core `ApprovedWithPath` 分支一致。
     pub fn path_grant_target(&self, args: &serde_json::Value) -> Option<String> {
-        Self::PATH_ARG_KEYS
-            .iter()
-            .filter_map(|key| args.get(*key).and_then(|v| v.as_str()))
+        Self::path_arg_values(args)
+            .into_iter()
             .find_map(|file_path| self.protected_path_hit(file_path))
     }
 

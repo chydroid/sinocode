@@ -293,6 +293,10 @@ impl AppState {
             plan_mode: Arc::new(std::sync::RwLock::new(config.agent.plan_mode)),
             skip_approval: false,
             permission_mode: Arc::new(std::sync::RwLock::new(config.agent.permission_mode.clone())),
+            // 与 permission_mode 同源：脚本内嵌套调用按宿主同一阈值判定审批（S1）
+            auto_approve_low_risk: Arc::new(std::sync::RwLock::new(
+                config.agent.auto_approve_low_risk,
+            )),
             timeout_ms: 30_000,
             max_file_read_size: 10 * 1024 * 1024,
             command_timeout_secs: 120,
@@ -330,8 +334,6 @@ impl AppState {
             runtime_overrides: Default::default(),
             // v1.0.437：路径白名单（用户逐条确认，默认空）
             path_allowlist: Default::default(),
-            // v1.0.437：调用方工具白名单（子代理隔离用，默认不限制）
-            caller_tool_allowlist: Default::default(),
             current_tool_name: Default::default(),
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             stdin_request_tx: None,
@@ -611,6 +613,22 @@ impl AppState {
                     if *mode_guard != new_mode {
                         *mode_guard = new_mode;
                         tracing::info!("GUI 配置热重载：executor.permission_mode 已同步");
+                    }
+                }
+
+                // 4.0b 审批阈值开关与 permission_mode 同源同步：脚本内嵌套调用
+                // 按两者共同决定的阈值判定（S1），只同步一个会让热重载后口径分裂。
+                {
+                    let new_auto = new_config.agent.auto_approve_low_risk;
+                    let mut auto_guard = app_state
+                        .executor
+                        .context()
+                        .auto_approve_low_risk
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *auto_guard != new_auto {
+                        *auto_guard = new_auto;
+                        tracing::info!("GUI 配置热重载：executor.auto_approve_low_risk 已同步");
                     }
                 }
 

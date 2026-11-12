@@ -1,8 +1,8 @@
-//! `tools.call` 桥接层测试
+//! `tools.invoke` 桥接层测试
 //!
 //! 重点验证三件事：
 //! 1. **两阶段控制流真的工作** —— 首轮登记、次轮读结果
-//! 2. **`tools.call` 无副作用** —— 它只登记，不执行任何工具
+//! 2. **`tools.invoke` 无副作用** —— 它只登记，不执行任何工具
 //! 3. **工具名白名单** —— 隐藏工具与不存在的工具都必须被拒
 
 use std::sync::Arc;
@@ -10,7 +10,8 @@ use std::sync::Arc;
 use rhai::Scope;
 
 use super::bridge::{
-    is_tool_allowed, register_api, set_const, to_outcome_raw, OutputSink, ScriptTools,
+    is_tool_allowed, register_api, set_const, to_outcome_raw, with_caller_allowlist, OutputSink,
+    ScriptTools,
 };
 use crate::executor::ToolExecutor;
 use crate::registry::ToolRegistry;
@@ -407,11 +408,13 @@ fn nonexistent_tool_is_rejected() {
 // `tools.invoke("write_file", ...)` 越权写入 —— 绕过子代理隔离，
 // 属于权限提升漏洞。
 //
-// 现改为两道判据：全局可见 **且** 在 caller_tool_allowlist 内（若设置）。
+// 现改为两道判据：全局可见 **且** 在本次调用的白名单作用域内（若指定）。
+// 白名单由 `with_caller_allowlist` 随调用作用域传入，不再是共享 ToolContext
+// 上的字段——并行子代理共享同一个 Arc<ToolExecutor>，共享字段会互相覆盖。
 // ============================================================================
 
-#[test]
-fn caller_allowlist_blocks_tools_outside_subagent_scope() {
+#[tokio::test]
+async fn caller_allowlist_blocks_tools_outside_subagent_scope() {
     // 用生产注册表（ToolRegistry::default() 已内置全部内置工具），
     // 确保 write_file 等工具**确实存在于注册表** —— 否则「被拒」可能只是
     // 因为工具不存在，测不出白名单是否真的生效。
@@ -423,53 +426,130 @@ fn caller_allowlist_blocks_tools_outside_subagent_scope() {
     let ex = Arc::new(ToolExecutor::new(registry, Default::default()));
 
     // 模拟 explore 子代理：只给只读工具
-    *ex.context().caller_tool_allowlist.write().unwrap() =
-        Some(vec!["read_file".to_string(), "search_files".to_string()]);
-
-    assert!(
-        is_tool_allowed(&ex, "read_file"),
-        "白名单内的只读工具应放行"
-    );
-    assert!(
-        !is_tool_allowed(&ex, "write_file"),
-        "只读子代理不得借 script 调 write_file（v1.0.437 权限提升修复）"
-    );
-    assert!(
-        !is_tool_allowed(&ex, "run_command"),
-        "只读子代理不得借 script 调 run_command"
-    );
-    assert!(
-        !is_tool_allowed(&ex, "edit_file"),
-        "只读子代理不得借 script 调 edit_file"
-    );
+    with_caller_allowlist(
+        Some(vec!["read_file".to_string(), "search_files".to_string()]),
+        async {
+            assert!(
+                is_tool_allowed(&ex, "read_file"),
+                "白名单内的只读工具应放行"
+            );
+            assert!(
+                !is_tool_allowed(&ex, "write_file"),
+                "只读子代理不得借 script 调 write_file（v1.0.437 权限提升修复）"
+            );
+            assert!(
+                !is_tool_allowed(&ex, "run_command"),
+                "只读子代理不得借 script 调 run_command"
+            );
+            assert!(
+                !is_tool_allowed(&ex, "edit_file"),
+                "只读子代理不得借 script 调 edit_file"
+            );
+        },
+    )
+    .await;
 }
 
-#[test]
-fn caller_allowlist_none_means_unrestricted() {
-    // 主代理场景：caller_tool_allowlist = None → 仅按全局注册表判定，
-    // 不因本次改动而被误伤。
+#[tokio::test]
+async fn caller_allowlist_none_means_unrestricted() {
+    // 主代理场景：不在任何白名单作用域内 → 仅按全局注册表判定。
     // 注意本文件的 make_executor 只注册了 read_file / run_command / legacy_tool，
     // 故断言用这两个真实存在的工具。
     let ex = make_executor();
-    assert!(ex.context().caller_tool_allowlist.read().unwrap().is_none());
     assert!(is_tool_allowed(&ex, "read_file"));
     assert!(
         is_tool_allowed(&ex, "run_command"),
-        "caller_tool_allowlist=None 时不应额外收窄（原语义：主代理可用全部工具）"
+        "未指定白名单时不应额外收窄（原语义：主代理可用全部工具）"
+    );
+
+    // 通用子代理场景：allowed_tools = None → 显式传 None，同样不收窄。
+    // 旧实现在这里会错误地收窄成「只有黑板两个工具」（判空判的是追加后的列表）。
+    with_caller_allowlist(None, async {
+        assert!(is_tool_allowed(&ex, "read_file"));
+        assert!(
+            is_tool_allowed(&ex, "run_command"),
+            "allowed_tools=None 的通用子代理不得被收窄"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn caller_allowlist_still_respects_hidden_tools() {
+    // 双道判据是「与」关系：即便在调用方白名单里，hidden 工具仍必须被拒
+    let ex = make_executor();
+    with_caller_allowlist(
+        Some(vec!["legacy_tool".to_string(), "read_file".to_string()]),
+        async {
+            assert!(
+                !is_tool_allowed(&ex, "legacy_tool"),
+                "调用方白名单不能把 hidden 工具「洗白」"
+            );
+            assert!(is_tool_allowed(&ex, "read_file"));
+        },
+    )
+    .await;
+}
+
+/// 白名单必须随调用作用域生灭，**不得残留**
+///
+/// 旧实现写共享 `ToolContext` 且全仓无复位点：子代理跑完一次 script 之后，
+/// 主代理后续的脚本会被那份残留白名单静默收窄。
+#[tokio::test]
+async fn caller_allowlist_does_not_leak_out_of_its_scope() {
+    let ex = make_executor();
+    with_caller_allowlist(Some(vec!["read_file".to_string()]), async {
+        assert!(!is_tool_allowed(&ex, "run_command"));
+    })
+    .await;
+    assert!(
+        is_tool_allowed(&ex, "run_command"),
+        "作用域结束后白名单必须失效，否则主代理后续脚本被静默收窄"
     );
 }
 
-#[test]
-fn caller_allowlist_still_respects_hidden_tools() {
-    // 双道判据是「与」关系：即便在调用方白名单里，hidden 工具仍必须被拒
-    let ex = make_executor();
-    *ex.context().caller_tool_allowlist.write().unwrap() =
-        Some(vec!["legacy_tool".to_string(), "read_file".to_string()]);
-    assert!(
-        !is_tool_allowed(&ex, "legacy_tool"),
-        "调用方白名单不能把 hidden 工具「洗白」"
-    );
-    assert!(is_tool_allowed(&ex, "read_file"));
+/// 并行子代理各自持有白名单，互不覆盖
+///
+/// 旧实现：并行 worker 共享同一个 `Arc<ToolExecutor>`，白名单是 context 上的
+/// 一个 `Arc<RwLock<Option<Vec<String>>>>`。只读子代理写入 Some(list) 后，
+/// 通用子代理写入 None 会把它冲掉 —— v1.0.437 的隔离在并发下失效。
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_callers_do_not_share_one_allowlist() {
+    let ex = Arc::new(ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        Default::default(),
+    ));
+
+    let readonly_ex = ex.clone();
+    let readonly = tokio::spawn(async move {
+        with_caller_allowlist(Some(vec!["read_file".to_string()]), async {
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+                assert!(
+                    !is_tool_allowed(&readonly_ex, "write_file"),
+                    "只读子代理的隔离不得被兄弟代理覆盖"
+                );
+            }
+        })
+        .await;
+    });
+
+    let general_ex = ex.clone();
+    let general = tokio::spawn(async move {
+        with_caller_allowlist(None, async {
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+                assert!(
+                    is_tool_allowed(&general_ex, "write_file"),
+                    "通用子代理不该被兄弟代理的白名单收窄"
+                );
+            }
+        })
+        .await;
+    });
+
+    readonly.await.unwrap();
+    general.await.unwrap();
 }
 
 // ============================================================================

@@ -1,7 +1,25 @@
 // 会话标签右键导出：把 ChatDisplayItem[] 转换为 Markdown / HTML 文本。
 // 纯函数，便于单元测试；不依赖 React 与后端，仅读取内存中当前打开会话的显示项。
 
-import type { ChatDisplayItem } from "./chatTransformers";
+import type { ChatDisplayItem, ToolCallDisplayItem } from "./chatTransformers";
+import { toolArgsObject } from "./chatTransformers";
+
+/**
+ * 工具参数 → 导出文本。
+ *
+ * `tool_args` 可能是已解析对象，也可能是 JSON 字符串（后端两种形态都发）。
+ * 此前直接 `Object.keys(item.tool_args)` 判空：字符串会得到字符下标数组，
+ * 判空通过后 `JSON.stringify` 把字符串**二次编码**，导出里变成一行转义串。
+ * 这里与卡片渲染共用 `toolArgsObject` 同一口径；解析不出对象时保留原文，
+ * 不在导出里丢信息。
+ */
+function formatToolArgs(item: ToolCallDisplayItem): string {
+  const obj = toolArgsObject(item);
+  if (obj && Object.keys(obj).length > 0) {
+    return JSON.stringify(obj, null, 2);
+  }
+  return typeof item.tool_args === "string" ? item.tool_args : "";
+}
 
 /// HTML 转义（防止消息内容破坏导出页面结构）
 export function escapeHtml(s: string): string {
@@ -42,10 +60,7 @@ function itemToMarkdown(item: ChatDisplayItem): string[] {
     }
     case "tool_call": {
       const title = `🛠️ 工具调用：${item.tool_name}（${item.status}）`;
-      const args =
-        item.tool_args && Object.keys(item.tool_args).length > 0
-          ? JSON.stringify(item.tool_args, null, 2)
-          : "";
+      const args = formatToolArgs(item);
       return [title + mdBlock(args)];
     }
     case "ask_user":
@@ -117,9 +132,7 @@ function itemToHtml(item: ChatDisplayItem): string[] {
         `<section class="msg tool"><div class="who">🛠️ 工具调用：${escapeHtml(
           item.tool_name
         )}<span class="tag">${escapeHtml(item.status)}</span></div><pre class="args">${escapeHtml(
-          item.tool_args && Object.keys(item.tool_args).length > 0
-            ? JSON.stringify(item.tool_args, null, 2)
-            : ""
+          formatToolArgs(item)
         )}</pre></section>`,
       ];
     case "ask_user":

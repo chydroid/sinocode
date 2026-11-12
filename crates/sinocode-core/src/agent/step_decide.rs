@@ -214,26 +214,12 @@ impl AgentLoop {
 
     /// 根据权限模式与「自动审批低风险」开关计算工具执行的审批阈值。
     ///
-    /// - `strict`    → Medium（文件写入及以上需审批）
-    /// - `relaxed`   → Dangerous（仅破坏性操作需审批）
-    /// - 其它（含 `recommended` 默认）→ High
-    /// - `full` 由调用方提前短路，不进入本函数。
-    ///
-    /// `auto_approve_low_risk = false` 时，阈值收紧到 **Medium**：文件写入等
-    /// 中等风险操作也必须经用户确认。注意用 `min` 而非 `max` —— 所有
-    /// `mode_threshold` 均 ≥ Medium，`max` 会让开关在任何模式下都变成 no-op
-    /// （v1.0.459 初版曾因此失效，见 commit 5c4dd43 复盘）。
+    /// **委托到执行器**（`sinocode_tools::executor::approval_threshold`）：宿主
+    /// 审批条与 `script` 内嵌套调用必须用同一条规则——两套阈值一旦漂移，就会
+    /// 出现「直调要审批、脚本内不审批直接执行」的绕过（S1，已实证）。
+    /// 各档语义与「用 min 而非 max」的历史教训见该函数文档。
     pub fn approval_threshold(mode: &str, auto_approve_low_risk: bool) -> RiskLevel {
-        let mode_threshold = match mode {
-            "strict" => RiskLevel::Medium,
-            "relaxed" => RiskLevel::Dangerous,
-            _ => RiskLevel::High,
-        };
-        if auto_approve_low_risk {
-            mode_threshold
-        } else {
-            std::cmp::min(mode_threshold, RiskLevel::Medium)
-        }
+        sinocode_tools::executor::approval_threshold(mode, auto_approve_low_risk)
     }
 
     /// 计算一批工具的放行能力（判定权在执行器，界面只负责呈现）

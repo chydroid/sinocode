@@ -1288,6 +1288,17 @@ pub(crate) async fn set_config(
                 "auto_approve_low_risk" => {
                     config.agent.auto_approve_low_risk =
                         value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                    // 同步执行器上下文：脚本内嵌套调用按「权限模式 + 本开关」共同
+                    // 决定的阈值判定审批（S1），不同步会让设置改了但脚本仍按旧阈值放行。
+                    {
+                        let mut auto_guard = state
+                            .executor
+                            .context()
+                            .auto_approve_low_risk
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *auto_guard = config.agent.auto_approve_low_risk;
+                    }
                 }
                 "auto_review" => {
                     config.agent.auto_review =

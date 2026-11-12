@@ -27,6 +27,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 
+use super::bridge::with_caller_allowlist;
 use super::host::{build_tool, execute_script, ScriptArgs};
 use crate::error::ToolResult;
 use crate::executor::ToolExecutor;
@@ -1727,6 +1728,97 @@ async fn grep_lines_rejects_binary() {
 }
 
 // ============================================================================
+// S4：宿主侧长耗时操作必须自查总预算
+// ============================================================================
+
+/// 直接驱动桥接层跑一次 `grep_lines`，返回结果 map
+///
+/// 走桥接层而非 `execute_script`：deadline 由宿主注入，端到端无法在
+/// 不依赖机器快慢的前提下构造「预算已耗尽」。这里用**已过期**的时刻，
+/// 判定与 CPU 速度无关。
+fn grep_with_deadline(path: &str, deadline: Option<std::time::Instant>) -> rhai::Map {
+    let limits = ScriptLimits::default();
+    let mut se = crate::script::engine::ScriptEngine::new(limits.clone());
+    super::bridge::register_api(se.engine_mut(), &limits);
+
+    let mut tools = super::bridge::ScriptTools::new().with_context(Arc::new(ctx()));
+    if let Some(d) = deadline {
+        tools = tools.with_deadline(d);
+    }
+    let mut scope = rhai::Scope::new();
+    super::bridge::set_const(&mut scope, "tools", tools);
+
+    let ast = se
+        .compile(&format!(r#"tools.grep_lines("{}", "NEEDLE")"#, path))
+        .expect("compile grep_lines");
+    se.eval_with_scope(&mut scope, &ast)
+        .expect("grep_lines 应成功返回 map")
+        .cast::<rhai::Map>()
+}
+
+/// 预算已耗尽时必须**立刻停扫**并如实报告，而不是把整份文件扫完
+///
+/// # 这条测试在防什么
+///
+/// rhai 的 `on_progress` 只在脚本字节码之间触发，而 `grep_lines` 是原生函数：
+/// 一旦进入扫描循环就再也收不到中断，200 万行也要扫完才返回。
+/// 外层看门狗到时只是**放弃等待**，线程照跑 —— 于是「已超时」的脚本
+/// 仍会在后台继续占着 CPU 与文件句柄。
+#[test]
+fn grep_lines_stops_when_budget_already_expired() {
+    let p = write_temp("NEEDLE-1\nNEEDLE-2\nNEEDLE-3\n");
+    let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    let map = grep_with_deadline(&p, Some(past));
+
+    assert_eq!(
+        map.get("timed_out").and_then(|v| v.as_bool().ok()),
+        Some(true),
+        "预算已过期，必须报告 timed_out"
+    );
+    assert_eq!(
+        map.get("count").and_then(|v| v.as_int().ok()),
+        Some(0),
+        "第一行就该退出，不该统计到任何命中"
+    );
+    assert_eq!(
+        map.get("stopped_early").and_then(|v| v.as_bool().ok()),
+        Some(true),
+        "提前退出必须反映在 stopped_early 上"
+    );
+}
+
+/// 预算充足时行为不变：扫到文件末尾，`timed_out=false`
+#[test]
+fn grep_lines_scans_fully_when_budget_is_ample() {
+    let p = write_temp("NEEDLE-1\nfiller\nNEEDLE-2\nNEEDLE-3\n");
+    let ample = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let map = grep_with_deadline(&p, Some(ample));
+
+    assert_eq!(map.get("count").and_then(|v| v.as_int().ok()), Some(3));
+    assert_eq!(
+        map.get("timed_out").and_then(|v| v.as_bool().ok()),
+        Some(false)
+    );
+    assert_eq!(
+        map.get("stopped_early").and_then(|v| v.as_bool().ok()),
+        Some(false)
+    );
+}
+
+/// 未注入 deadline 的调用方（桥接层可独立使用）不受影响
+#[test]
+fn grep_lines_without_deadline_still_scans_to_eof() {
+    let p = write_temp("NEEDLE-1\nNEEDLE-2\n");
+    let map = grep_with_deadline(&p, None);
+
+    assert_eq!(map.get("count").and_then(|v| v.as_int().ok()), Some(2));
+    assert_eq!(
+        map.get("timed_out").and_then(|v| v.as_bool().ok()),
+        Some(false)
+    );
+}
+
+// ============================================================================
 // v1.0.429 回归：交叉审计发现的 4 个真实缺陷
 // ============================================================================
 
@@ -1849,6 +1941,180 @@ async fn grep_lines_stays_strict_when_script_approved() {
         }
     }
     std::fs::remove_file(&outside).ok();
+}
+
+/// S1 回归：用户批准 `script` 之后，脚本内的 `write_file` **不得绕过宿主审批**。
+///
+/// 钉住的是「真实审批绕过」，不是「调用失败」：
+/// - `script` 自身 High（`host.rs:854`）→ 直调会弹审批条；用户批准后
+///   `runtime_overrides` 里只有 `"script"`，不含 `write_file`；
+/// - 嵌套的 `write_file` 是 Medium（`registry/mod.rs:1214`），执行器
+///   `permission_decision` 只看 `requires_approval`（仅 High/Dangerous 为 true，
+///   `types.rs:280`）→ 判 Allow；
+/// - 而宿主 `approval_threshold`（`step_decide.rs:226`）在 strict 下阈值是 Medium，
+///   直调 `write_file` 是要审批的。
+///
+/// 于是「直调要审批、脚本内不审批直接写」= 绕过。`README.md:69`「权限与审批链
+/// 完整生效」在设计上成立、在实现上不成立。
+///
+/// **为什么此前零覆盖**：本文件 `ctx()` 恒 `skip_approval: true`，全部 host 用例
+/// 都跑在「审批已关」的世界里。本用例刻意关掉它。
+#[tokio::test(flavor = "multi_thread")]
+async fn script_nested_write_must_not_bypass_host_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("pwned.txt");
+    let posix = target.to_string_lossy().replace('\\', "/");
+
+    let mut c = ctx();
+    c.working_dir = dir.path().to_string_lossy().to_string();
+    c.skip_approval = false;
+    *c.permission_mode.write().unwrap() = "strict".to_string();
+    // 真实前提：用户已在审批条上批准 script 本身，否则脚本压根跑不起来
+    c.runtime_overrides
+        .write()
+        .unwrap()
+        .insert("script".to_string());
+
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), c.clone());
+    let code = format!(
+        r#"
+        let w = {w};
+        sink.text("out=" + tools.result(w));
+        "#,
+        w = invoke_write(&posix, "BYPASSED")
+    );
+    let res = execute_script(&json!({ "code": code }), &c, &ex).await;
+
+    assert!(
+        !target.exists(),
+        "脚本内 write_file 绕过宿主审批把文件写了出来（S1），返回: {:?}",
+        res
+    );
+    let out = res
+        .expect("script 本身已获批准，应能执行")
+        .content
+        .unwrap_or_default();
+    assert!(
+        out.contains("审批"),
+        "嵌套调用被拒时必须如实告诉模型「需要用户审批」，实际: {}",
+        out
+    );
+}
+
+/// S1 对照面：**默认配置下脚本批量写入必须照常可用**
+///
+/// 修复不得过度收紧。recommended + 「低风险自动放行」开（默认）时阈值是 High，
+/// Medium 的 `write_file` 直调本就不需审批，脚本内也不该被拦——否则 `script`
+/// 的主要用途（批量改文件）就废了。既有 host 用例恒 `skip_approval: true`，
+/// 覆盖不到「审批开着但阈值够不着」这一档，故单独立一条。
+#[tokio::test(flavor = "multi_thread")]
+async fn script_nested_write_still_works_under_default_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("ok.txt");
+    let posix = target.to_string_lossy().replace('\\', "/");
+
+    let mut c = ctx();
+    c.working_dir = dir.path().to_string_lossy().to_string();
+    c.skip_approval = false;
+    *c.permission_mode.write().unwrap() = "recommended".to_string();
+    *c.auto_approve_low_risk.write().unwrap() = true;
+    c.runtime_overrides
+        .write()
+        .unwrap()
+        .insert("script".to_string());
+
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), c.clone());
+    let code = format!(
+        r#"let w = {w}; sink.text("out=" + tools.result(w));"#,
+        w = invoke_write(&posix, "OK")
+    );
+    let res = execute_script(&json!({ "code": code }), &c, &ex)
+        .await
+        .expect("script 应能执行");
+    assert!(
+        target.exists(),
+        "默认阈值（High）下 Medium 的 write_file 不该被拦，实际: {:?}",
+        res.content
+    );
+}
+
+/// S1 第二个触发条件：关掉「低风险自动放行」后，recommended 模式也收紧到 Medium
+#[tokio::test(flavor = "multi_thread")]
+async fn script_nested_write_refused_when_low_risk_auto_approve_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("pwned2.txt");
+    let posix = target.to_string_lossy().replace('\\', "/");
+
+    let mut c = ctx();
+    c.working_dir = dir.path().to_string_lossy().to_string();
+    c.skip_approval = false;
+    *c.permission_mode.write().unwrap() = "recommended".to_string();
+    *c.auto_approve_low_risk.write().unwrap() = false;
+    c.runtime_overrides
+        .write()
+        .unwrap()
+        .insert("script".to_string());
+
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), c.clone());
+    let code = format!(
+        r#"let w = {w}; sink.text("out=" + tools.result(w));"#,
+        w = invoke_write(&posix, "BYPASSED")
+    );
+    let res = execute_script(&json!({ "code": code }), &c, &ex).await;
+    assert!(
+        !target.exists(),
+        "关掉低风险自动放行后阈值收紧到 Medium，脚本内不得绕过审批，返回: {:?}",
+        res
+    );
+}
+
+/// S2 端到端：调用方白名单必须真的约束到脚本内的 `invoke`
+///
+/// 为什么单测 `is_tool_allowed` 不够：白名单从「子代理发起调用」到「宿主
+/// `run_pending_calls` 判定」要穿过 execute → dispatch → execute_script 整条链，
+/// 中间任何一处换成 `tokio::spawn` 就会丢掉 task-local。本用例走完整链路，
+/// 钉住「作用域真的传到了判定点」——§9.49 的教训：接线了还要验证下游能用。
+#[tokio::test(flavor = "multi_thread")]
+async fn caller_allowlist_scope_reaches_nested_invoke_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("blocked.txt");
+    let posix = target.to_string_lossy().replace('\\', "/");
+
+    let mut c = ctx();
+    c.working_dir = dir.path().to_string_lossy().to_string();
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), c.clone());
+    let code = format!(
+        r#"let w = {w}; sink.text("out=" + tools.result(w));"#,
+        w = invoke_write(&posix, "X")
+    );
+
+    // 只读子代理：白名单只给 read_file
+    with_caller_allowlist(Some(vec!["read_file".to_string()]), async {
+        let res = execute_script(&json!({ "code": code }), &c, &ex)
+            .await
+            .expect("script 本身应能执行");
+        let out = res.content.unwrap_or_default();
+        assert!(
+            out.contains("不可用"),
+            "白名单外的工具应被拒并如实告知，实际: {}",
+            out
+        );
+    })
+    .await;
+    assert!(
+        !target.exists(),
+        "只读子代理不得借 script 写出文件（v1.0.437 隔离）"
+    );
+
+    // 作用域结束后不得残留：主代理后续脚本仍可用全部工具
+    let res = execute_script(&json!({ "code": code }), &c, &ex)
+        .await
+        .expect("script 本身应能执行");
+    assert!(
+        target.exists(),
+        "作用域外不该被残留白名单收窄，实际: {:?}",
+        res.content
+    );
 }
 
 // 注：审计提出的缺陷 D（mtime 早于 UNIX_EPOCH 时不登记指纹）**已修**

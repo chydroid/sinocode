@@ -221,12 +221,13 @@ async fn execute_script_inner(
     let total_budget = Duration::from_millis(parsed.limits.timeout_ms);
     let deadline = start + total_budget;
 
-    // v1.0.429：注入执行上下文，使 `tools.read_lines` 能复用
+    // v1.0.429：注入执行上下文，使 `tools.grep_lines` 能复用
     // 与 read_file 完全相同的路径校验（NUL / 路径遍历 / 受保护文件 / 项目根）。
     // 用 `executor.context` 而非本函数的 `_context` 参数：
     // 脚本内调用的工具走的是 executor 那一份，必须与它们口径一致。
-    let tools =
-        ScriptTools::new().with_context(std::sync::Arc::new(executor.tool_context().clone()));
+    let tools = ScriptTools::new()
+        .with_context(std::sync::Arc::new(executor.tool_context().clone()))
+        .with_deadline(deadline);
 
     // store 视图：读已提交的会话数据，写入只落在暂存区。
     // 两轮共用同一个 view —— 脚本在第二轮应能看到自己第一轮写的内容。
@@ -481,7 +482,12 @@ async fn run_pass(
             .map_err(|_| "脚本线程 panic".to_string())?
     });
 
-    // R13-DEP-003：看门狗 —— 不无限期等待 join()，避免占死 blocking 线程。
+    // R13-DEP-003：看门狗 —— 不无限期等待 join()，让调用方能按时拿到超时错误。
+    //
+    // 【它做不到什么】超时只是**放弃等待**：`spawn_blocking` 的线程与
+    // `sinocode-script` 线程都还在跑，Rust 无法强杀线程。所以宿主侧的长耗时
+    // 操作必须自己看 deadline（见 `ScriptTools::with_deadline` / `grep_lines`），
+    // 否则「已超时」的脚本仍会在后台把整份文件扫完。
     match tokio::time::timeout(watchdog, fut).await {
         Ok(res) => {
             // spawn_blocking 返回 Result<T, JoinError>，其中 T 是线程闭包的返回值：
@@ -817,15 +823,18 @@ pub fn build_tool() -> crate::types::Tool {
 
     let code_desc = concat!(
         "rhai 脚本源码。可用 API：",
-        "tools.grep_lines(path, needle) 流式扫描大文件，返回 {count, first, last, truncated}（**大文件首选**，内存与文件大小无关）；",
+        "tools.grep_lines(path, needle) 流式扫描大文件，返回 {count, first, last, truncated, stopped_early, timed_out}（**大文件首选**，内存与文件大小无关；",
+        "  timed_out=true 表示预算耗尽提前停扫，count 只是部分统计，不可当作总数）；",
         "tools.read_all(path, max_pages) 分页读全文，返回 {text, pages, complete, ok, clipped}（**仅小文件**；",
         "  clipped=true 表示 text 超出沙箱上限被截断、中间内容已丢失，须改用 grep_lines）；",
         "tools.page_has_more(text) / tools.page_next(text) 解析 read_file 的分页信号；",
         "tools.invoke(name, args_json) 登记调用并返回序号；tools.result(i) 读结果（等宿主执行完该轮，循环自动推进）；",
         "tools.ok(i) 判断成功；tools.count() 累计登记数；tools.result_count() 结果数；",
         "sink.text(v) / sink.text_line(v) 追加输出（必须写 sink. 前缀）；",
-        "store.set/k、store.load/k、store.remove/k、store.keys() 读写会话级存储。",
+        "输出超预算时只保留首尾，中间字节直接丢弃且事后取不回来——请在脚本内先聚合再输出。",
+        "store.set/k、store.load/k、store.remove/k、store.keys() 读写项目级存储（按工作目录隔离，仅脚本成功时提交）。",
         "args_json 须为合法 JSON 字符串。",
+        "需用户审批的工具（按当前权限模式判定）在脚本内会被直接拒绝——脚本内没有审批条，请改在主对话中直接发起该工具。",
         "相同 (工具名, 参数) 的 invoke 自动去重，只执行一次；",
         "脚本可反复重放求值：某轮读到结果后又登记新调用，会继续下一轮，直到没有新调用。"
     );

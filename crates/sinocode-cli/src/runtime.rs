@@ -84,6 +84,8 @@ pub(crate) fn create_executor(
         // R-FIX-2026-10-12（CLI 补齐）：与 GUI 对齐，读 config.agent.permission_mode
         // （此前硬编码 "recommended"，/permissions mode 运行时可经句柄热切换）
         permission_mode: Arc::new(StdRwLock::new(agent_cfg.permission_mode.clone())),
+        // 与 permission_mode 同源：脚本内嵌套调用按宿主同一阈值判定审批（S1）
+        auto_approve_low_risk: Arc::new(StdRwLock::new(agent_cfg.auto_approve_low_risk)),
         timeout_ms: 30_000,
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 120,
@@ -109,8 +111,6 @@ pub(crate) fn create_executor(
         permission_rules: load_permission_rules_with_settings(Path::new(project_dir)),
         protected_files: Default::default(),
         runtime_overrides: Default::default(),
-        // v1.0.437：调用方工具白名单（子代理隔离用，默认不限制）
-        caller_tool_allowlist: Default::default(),
         // v1.0.437：路径白名单（用户逐条确认，默认空）
         path_allowlist: Default::default(),
         current_tool_name: Default::default(),

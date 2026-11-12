@@ -1,4 +1,4 @@
-//! `tools.call` 桥接：让 rhai 脚本调用现有工具。
+//! `tools.invoke` 桥接：让 rhai 脚本调用现有工具。
 //!
 //! # 同步/异步桥接策略（本设计最关键的一处）
 //!
@@ -9,7 +9,7 @@
 //!
 //! 本模块采用**反向控制流**规避：
 //!
-//! 1. `tools.call(name, args_json)` **只登记请求并返回序号**，不执行任何工具；
+//! 1. `tools.invoke(name, args_json)` **只登记请求并返回序号**，不执行任何工具；
 //! 2. 首轮求值结束后，宿主按登记顺序 `await` 真实工具（可并发）；
 //! 3. 结果写入共享结果槽，脚本**再次**求值读取结果并产出最终输出。
 //!
@@ -17,7 +17,7 @@
 //! 但完全避开同步/异步互操作。
 //!
 //! 代价是脚本要跑两轮。这对模型是可解释的 —— 工具描述里明确告知：
-//! `tools.call` 返回序号，`tools.result(i)` 在**第二轮**才可用。
+//! `tools.invoke` 返回序号，`tools.result(i)` 在**第二轮**才可用。
 //!
 //! # 为什么 args 用 JSON 字符串而非自定义类型
 //!
@@ -32,7 +32,7 @@ use std::sync::Arc;
 use rhai::{Dynamic, Engine, Scope};
 use serde_json::Value;
 
-use super::engine::{CallOutcome, ScriptError, ScriptLimits};
+use super::engine::{CallOutcome, ScriptLimits};
 use crate::executor::ToolExecutor;
 use crate::types::ToolExecutionResult;
 
@@ -83,10 +83,17 @@ pub struct ScriptTools {
     ///
     /// # 为什么必须有
     ///
-    /// `read_lines` 直接读文件，若不校验路径就等于给沙箱开了一个
+    /// `grep_lines` 直接读文件，若不校验路径就等于给沙箱开了一个
     /// 「绕过项目根与受保护文件」的后门。复用 [`crate::executor::resolve_path`]
     /// 是唯一能保证「流式与普通工具权限语义一致」的做法。
     context: Option<Arc<crate::types::ToolContext>>,
+    /// 整次 script 调用的总 deadline，供**宿主侧**长耗时操作自查
+    ///
+    /// rhai 的 `on_progress` 只在脚本字节码之间触发，管不到原生函数内部：
+    /// `grep_lines` 一旦进入扫描循环，200 万行也要扫完才返回。
+    /// 外层看门狗到时只是**停止等待**，线程仍在跑。故把 deadline 传进来，
+    /// 让扫描回调自己按时间退出。
+    deadline: Option<std::time::Instant>,
 }
 
 impl ScriptTools {
@@ -99,6 +106,7 @@ impl ScriptTools {
             results: Arc::new(std::sync::Mutex::new(Vec::new())),
             paging_chains: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             context: None,
+            deadline: None,
         }
     }
 
@@ -108,6 +116,20 @@ impl ScriptTools {
     pub fn with_context(mut self, ctx: Arc<crate::types::ToolContext>) -> Self {
         self.context = Some(ctx);
         self
+    }
+
+    /// 注入整次调用的总 deadline（宿主在构造后调用）
+    ///
+    /// 不注入则宿主侧长耗时操作只受行数上限约束，不受时间约束。
+    pub fn with_deadline(mut self, deadline: std::time::Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    /// 是否已超出总预算
+    fn expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|d| std::time::Instant::now() >= d)
     }
 
     /// 锁中毒时的统一报错
@@ -127,7 +149,7 @@ impl ScriptTools {
         // 好过把解析失败推迟到宿主侧（那时模型已拿不到上下文）
         let args: Value = serde_json::from_str(args_json).map_err(|e| {
             Box::new(rhai::EvalAltResult::ErrorRuntime(
-                format!("tools.call 的 args 必须是合法 JSON 字符串：{}", e).into(),
+                format!("tools.invoke 的 args 必须是合法 JSON 字符串：{}", e).into(),
                 rhai::Position::NONE,
             ))
         })?;
@@ -331,6 +353,7 @@ impl ScriptTools {
         let mut count: i64 = 0;
         let mut first = String::new();
         let mut last = String::new();
+        let mut timed_out = false;
 
         // 内存 O(一行)：与文件大小无关，500MB 日志也只占一行
         let stats = crate::executor::scan_lines_blocking(
@@ -339,6 +362,12 @@ impl ScriptTools {
             crate::executor::SCRIPT_SCAN_MAX_LINES,
             crate::executor::MAX_READ_LINE_LEN,
             |_idx, line| {
+                // 时间预算自查：rhai 的 on_progress 进不到这里，
+                // 不主动退出就会把 200 万行扫完，远超脚本声明的 timeout_ms。
+                if self.expired() {
+                    timed_out = true;
+                    return false;
+                }
                 if line.contains(needle) {
                     count += 1;
                     if first.is_empty() {
@@ -346,7 +375,7 @@ impl ScriptTools {
                     }
                     last = line.to_string();
                 }
-                true // 扫完全部；命中即停可改成 false
+                true
             },
         )
         .map_err(|e| {
@@ -365,6 +394,9 @@ impl ScriptTools {
             Dynamic::from(stats.truncated_lines as i64),
         );
         map.insert("stopped_early".into(), Dynamic::from(stats.stopped_early));
+        // 与 stopped_early 分开报：后者也可能是触到行数上限，
+        // 只有 timed_out 才说明「count 是预算内的部分统计」。
+        map.insert("timed_out".into(), Dynamic::from(timed_out));
         Ok(Dynamic::from(map))
     }
 
@@ -782,7 +814,7 @@ impl Default for OutputSink {
 
 /// 注册脚本 API 到引擎
 ///
-/// 注册的函数**全部无副作用**（`tools.call` 只登记，不执行工具），
+/// 注册的函数**全部无副作用**（`tools.invoke` 只登记，不执行工具），
 /// 因此不存在「脚本中途部分执行」的中间态 —— 要么全部登记后由宿主执行，
 /// 要么宿主不执行。这让失败可回滚，也让副作用语义清晰。
 ///
@@ -920,7 +952,7 @@ pub fn register_store_api(engine: &mut Engine) {
 /// text("hello");           // ❌ Function not found
 /// ```
 ///
-/// 这与 `tools.call(...)` 的写法差异（前者带 `sink.` 前缀）已在
+/// 这与 `tools.invoke(...)` 的写法差异（前者带 `sink.` 前缀）已在
 /// `docs/plan-script-tool.md` 的工具描述中明确告知模型。
 ///
 /// 若未来希望脚本写裸 `text(...)`，需改用 `rhai::module` 或
@@ -957,7 +989,6 @@ pub fn to_outcome_raw(raw: &str, limits: &ScriptLimits) -> CallOutcome {
         return CallOutcome {
             full: raw.to_string(),
             truncated: false,
-            full_path: None,
         };
     }
 
@@ -975,7 +1006,6 @@ pub fn to_outcome_raw(raw: &str, limits: &ScriptLimits) -> CallOutcome {
     CallOutcome {
         full: out,
         truncated: true,
-        full_path: None,
     }
 }
 
@@ -1001,6 +1031,34 @@ fn ceil_boundary(s: &str, idx: usize) -> &str {
     &s[i..]
 }
 
+tokio::task_local! {
+    /// 本次 `script` 调用的**调用方工具白名单**（`None` = 不额外限制）
+    ///
+    /// 为什么是 task-local 而不是 `ToolContext` 上的共享字段：并行子代理共享
+    /// 同一个 `Arc<ToolExecutor>`（`impl_execute.rs` 明确克隆 Arc），写共享字段
+    /// 会让只读子代理的 `Some(list)` 被兄弟代理的 `None` 覆盖 —— v1.0.437 的
+    /// 隔离在并发下失效；且该字段写完从不复位，残留值还会静默收窄主代理后续
+    /// 的脚本。task-local 随调用作用域生灭，两个问题一起消失。
+    static CALLER_ALLOWLIST: Option<Vec<String>>;
+}
+
+/// 在「调用方工具白名单」作用域内执行 future（子代理发起 `script` 时用）
+///
+/// 作用域覆盖整次脚本执行：白名单的唯一消费点 `is_tool_allowed` 由宿主在
+/// `run_pending_calls` 里调用，与调用方在**同一个 task**（rhai 求值在
+/// `spawn_blocking` 里，但白名单判定不在其中），故 task-local 可见。
+pub async fn with_caller_allowlist<F, T>(allowlist: Option<Vec<String>>, f: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    CALLER_ALLOWLIST.scope(allowlist, f).await
+}
+
+/// 当前作用域的调用方白名单；不在作用域内时返回 `None`（表示「未指定」）
+fn caller_allowlist() -> Option<Option<Vec<String>>> {
+    CALLER_ALLOWLIST.try_with(|v| v.clone()).ok()
+}
+
 /// 校验工具是否可被脚本调用
 ///
 /// 两个理由必须校验：
@@ -1016,7 +1074,7 @@ fn ceil_boundary(s: &str, idx: usize) -> &str {
 ///
 /// 现改为两道判据（须同时满足）：
 /// 1. 全局注册表里存在，且未对模型隐藏（原有语义）；
-/// 2. 若 `context.caller_tool_allowlist` 有值（子代理场景），该工具必须在其中。
+/// 2. 若本次调用带调用方白名单（子代理场景），该工具必须在其中。
 ///
 /// 第 2 条对主代理不生效（`None`）——主代理本就该看到全部工具。
 pub fn is_tool_allowed(executor: &ToolExecutor, name: &str) -> bool {
@@ -1027,14 +1085,9 @@ pub fn is_tool_allowed(executor: &ToolExecutor, name: &str) -> bool {
         .unwrap_or(false)
     {
         // v1.0.437：叠加调用方白名单（子代理隔离的关键）
-        let ctx = executor.context();
-        let allow = match ctx.caller_tool_allowlist.read() {
-            Ok(g) => g.clone(),
-            Err(p) => p.into_inner().clone(),
-        };
-        match allow {
-            None => true,
-            Some(list) => list.iter().any(|t| t == name),
+        match caller_allowlist() {
+            Some(None) | None => true,
+            Some(Some(list)) => list.iter().any(|t| t == name),
         }
     } else {
         false
@@ -1056,9 +1109,4 @@ pub fn dynamic_to_string(v: &Dynamic) -> String {
 /// 在 scope 中注入只读常量
 pub fn set_const<T: Clone + Send + Sync + 'static>(scope: &mut Scope<'_>, name: &str, value: T) {
     scope.push_constant(name, value);
-}
-
-/// 桥接层错误
-pub fn bridge_error(msg: impl Into<String>) -> ScriptError {
-    ScriptError::Internal(msg.into())
 }

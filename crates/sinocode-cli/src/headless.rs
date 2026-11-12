@@ -568,6 +568,8 @@ fn create_headless_executor(
         plan_mode: Arc::new(RwLock::new(plan_mode)),
         skip_approval,
         permission_mode: Arc::new(RwLock::new("recommended".to_string())),
+        // 本入口的权限模式是硬编码 recommended（见上方注释），阈值开关取同口径默认值
+        auto_approve_low_risk: Arc::new(RwLock::new(true)),
         timeout_ms: 30_000,
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 120,
@@ -593,8 +595,6 @@ fn create_headless_executor(
         )),
         protected_files: Default::default(),
         runtime_overrides: Default::default(),
-        // v1.0.437：调用方工具白名单（子代理隔离用，默认不限制）
-        caller_tool_allowlist: Default::default(),
         // v1.0.437：路径白名单（用户逐条确认，默认空）
         path_allowlist: Default::default(),
         current_tool_name: Default::default(),
@@ -602,7 +602,7 @@ fn create_headless_executor(
         stdin_request_tx: None,
         file_fingerprints: Default::default(),
     };
-    Arc::new(ToolExecutor::new_with_policy(
+    let mut executor = ToolExecutor::new_with_policy(
         registry,
         context,
         if strict_param_validation {
@@ -610,7 +610,11 @@ fn create_headless_executor(
         } else {
             sinocode_tools::validation::AdditionalPropertiesPolicy::Lenient
         },
-    ))
+    );
+    // 与交互模式（runtime.rs）同口径：script store 落盘到项目级文件。
+    // 本函数也是 rpc 模式的执行器来源（`AgentCore::assemble`），故一处接线两处生效。
+    executor.enable_script_store_persistence();
+    Arc::new(executor)
 }
 
 /// 发射流式事件（用于 JsonStream 输出格式）

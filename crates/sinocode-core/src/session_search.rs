@@ -19,7 +19,8 @@
 // =============================================================================
 // 写入侧：`session_store::save_data_locked` 每次落盘调 `index_session_incremental`
 //         （只嵌入新增尾部）；`warm_from_store` 在检索前按更新时间补齐最近
-//         DEFAULT_WARM_SESSIONS 个历史会话。
+//         DEFAULT_WARM_SESSIONS 个历史会话。索引会话数有上限
+//         MAX_INDEXED_SESSIONS，超出按「最久未写入」淘汰。
 // 读取侧：CLI `sinocode session search`、TUI `/recall`、GUI `search_sessions`
 //         经 `recall` 查询。索引是**进程内内存态**，不落盘、不跨进程共享。
 // 嵌入后端是本地 TF-IDF + 特征哈希（sinocode_models::embedding），无需网络/模型。
@@ -29,7 +30,7 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sinocode_models::embedding::{embed, EmbeddingEntry, EmbeddingIndex};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 use tracing::debug;
 
@@ -102,6 +103,17 @@ fn lock_index() -> std::sync::MutexGuard<'static, SessionSearchIndex> {
     global_index().lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 索引最多保留多少个会话（超出按「最久未写入」淘汰）。
+///
+/// 落盘钩子对**每个**被保存的会话都建索引，长驻进程（GUI）里会话数只增不减；
+/// 启动期的一次性维护（标题回填、超大历史压缩）还会批量走同一个落盘入口，
+/// 绕过 `DEFAULT_WARM_SESSIONS` 的预热门槛。没有上限就是内存无界增长。
+///
+/// 取 150 而非 100：给预热留出余量，避免「预热刚补齐最近 100 个，写入钩子
+/// 立刻把它们挤掉」的抖动。淘汰按写入顺序而非纯插入顺序（见 `mark_indexed`），
+/// 预热补齐的会话会被移到队尾，下一次检索因此命中缓存而不是重新嵌入。
+pub const MAX_INDEXED_SESSIONS: usize = 150;
+
 /// 会话搜索索引
 pub struct SessionSearchIndex {
     /// 嵌入索引
@@ -110,6 +122,8 @@ pub struct SessionSearchIndex {
     indexed_sessions: std::collections::HashSet<String>,
     /// 每个会话已索引的**原始消息条数**（增量索引用：只嵌入新增尾部）
     indexed_len: HashMap<String, usize>,
+    /// 会话写入顺序（队首最久未写入），容量淘汰用
+    index_order: VecDeque<String>,
     /// 总消息数
     total_messages: usize,
 }
@@ -126,6 +140,7 @@ impl SessionSearchIndex {
             index: EmbeddingIndex::new(),
             indexed_sessions: std::collections::HashSet::new(),
             indexed_len: HashMap::new(),
+            index_order: VecDeque::new(),
             total_messages: 0,
         }
     }
@@ -148,8 +163,33 @@ impl SessionSearchIndex {
             embedding,
             metadata,
         });
-        self.indexed_sessions.insert(msg.session_id);
-        self.total_messages += 1;
+        self.mark_indexed(&msg.session_id);
+        // 计数取实际条目数而非 +=1：mark_indexed 可能淘汰会话，clear_session
+        // 已按剩余条目重算过总数，再自增就把刚加的那条重复计一次。
+        self.total_messages = self.index.entries.len();
+    }
+
+    /// 登记会话已进索引，并把它移到写入队尾；超出容量时淘汰最久未写入的会话
+    ///
+    /// 「移到队尾」是防抖动的关键：`warm_from_store` 每次检索前补齐最近 100 个
+    /// 会话，若按纯插入顺序淘汰，刚补齐的会话会被随后的写入挤掉，下一次检索
+    /// 又得重新读盘嵌入。按写入顺序淘汰后，预热过的会话留在队尾，重复检索命中缓存。
+    fn mark_indexed(&mut self, session_id: &str) {
+        if self.indexed_sessions.insert(session_id.to_string()) {
+            self.index_order.push_back(session_id.to_string());
+        } else if self.index_order.back().map(|s| s.as_str()) != Some(session_id) {
+            self.index_order.retain(|s| s != session_id);
+            self.index_order.push_back(session_id.to_string());
+        }
+        while self.indexed_sessions.len() > MAX_INDEXED_SESSIONS {
+            match self.index_order.pop_front() {
+                Some(oldest) => {
+                    debug!("跨会话索引超出容量，淘汰会话 {}", oldest);
+                    self.clear_session(&oldest);
+                }
+                None => break,
+            }
+        }
     }
 
     /// 批量索引消息
@@ -259,6 +299,7 @@ impl SessionSearchIndex {
         self.index.clear();
         self.indexed_sessions.clear();
         self.indexed_len.clear();
+        self.index_order.clear();
         self.total_messages = 0;
     }
 
@@ -269,6 +310,7 @@ impl SessionSearchIndex {
             .retain(|e| e.metadata.get("session_id") != Some(&session_id.to_string()));
         self.indexed_sessions.remove(session_id);
         self.indexed_len.remove(session_id);
+        self.index_order.retain(|s| s != session_id);
         self.total_messages = self.index.entries.len();
     }
 
@@ -296,7 +338,7 @@ impl SessionSearchIndex {
         let start = if shrank { 0 } else { prev };
         let tail = chat_messages_to_indexable(session_id, &messages[start..]);
         self.add_messages(tail);
-        self.indexed_sessions.insert(session_id.to_string());
+        self.mark_indexed(session_id);
         self.indexed_len
             .insert(session_id.to_string(), messages.len());
     }
@@ -323,12 +365,17 @@ impl SessionSearchIndex {
     pub fn load_from_json(&mut self, json: &str) -> Result<(), serde_json::Error> {
         let restored = EmbeddingIndex::from_json(json)?;
         self.index = restored;
-        // 重建 indexed_sessions
+        // 重建 indexed_sessions 与写入顺序（条目顺序即写入顺序）
+        let sids: Vec<String> = self
+            .index
+            .entries
+            .iter()
+            .filter_map(|e| e.metadata.get("session_id").cloned())
+            .collect();
         self.indexed_sessions.clear();
-        for entry in &self.index.entries {
-            if let Some(sid) = entry.metadata.get("session_id") {
-                self.indexed_sessions.insert(sid.clone());
-            }
+        self.index_order.clear();
+        for sid in sids {
+            self.mark_indexed(&sid);
         }
         self.total_messages = self.index.entries.len();
         Ok(())
@@ -507,7 +554,7 @@ pub async fn warm_from_store(
             return index_stats();
         }
     };
-    metas.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    metas.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
     for meta in metas.into_iter().take(limit) {
         if is_session_indexed(&meta.id) {
             continue;
@@ -929,5 +976,69 @@ mod tests {
         let store = crate::session_store::SessionStore::new(dir.path().to_path_buf());
         let opts = SearchOptions::default();
         assert!(recall(&store, "   ", &opts).await.is_empty());
+    }
+
+    // ── 容量上限：落盘钩子对每个被保存的会话都建索引，没有上限就是内存无界增长 ──
+
+    #[test]
+    fn index_evicts_oldest_session_over_capacity() {
+        let mut idx = SessionSearchIndex::new();
+        for i in 0..=MAX_INDEXED_SESSIONS {
+            idx.add_message(make_msg(
+                &format!("cap-s{i}"),
+                "user",
+                "足够长的消息正文内容",
+            ));
+        }
+        assert_eq!(idx.stats().total_sessions, MAX_INDEXED_SESSIONS);
+        assert!(!idx.is_indexed("cap-s0"), "最久未写入的会话应被淘汰");
+        assert!(idx.is_indexed(&format!("cap-s{}", MAX_INDEXED_SESSIONS)));
+        assert_eq!(
+            idx.stats().total_messages,
+            MAX_INDEXED_SESSIONS,
+            "淘汰必须连嵌入条目一起清掉，否则内存照样涨"
+        );
+        assert_eq!(idx.index_order.len(), idx.stats().total_sessions);
+    }
+
+    #[test]
+    fn writing_again_moves_session_out_of_eviction_order() {
+        let mut idx = SessionSearchIndex::new();
+        for i in 0..MAX_INDEXED_SESSIONS {
+            idx.add_message(make_msg(
+                &format!("lru-s{i}"),
+                "user",
+                "足够长的消息正文内容",
+            ));
+        }
+        // 重新写入最旧的那个：它应被移到队尾。否则每次检索前的预热补齐都会
+        // 被随后的写入挤掉，下一次检索又得重新读盘嵌入（抖动）。
+        idx.add_message(make_msg("lru-s0", "user", "追加的一条新消息内容"));
+        idx.add_message(make_msg("lru-new", "user", "足够长的消息正文内容"));
+        assert!(idx.is_indexed("lru-s0"), "刚写入过的会话不该被淘汰");
+        assert!(!idx.is_indexed("lru-s1"), "应淘汰最久未写入的那个");
+        assert_eq!(idx.stats().total_sessions, MAX_INDEXED_SESSIONS);
+    }
+
+    #[test]
+    fn upsert_and_clear_keep_eviction_order_consistent() {
+        let mut idx = SessionSearchIndex::new();
+        let msg = ChatMessage::user("足够长的消息正文内容");
+        for i in 0..MAX_INDEXED_SESSIONS {
+            idx.upsert_session_messages(&format!("up-s{i}"), std::slice::from_ref(&msg));
+        }
+        assert_eq!(idx.stats().total_sessions, MAX_INDEXED_SESSIONS);
+
+        // 清掉中间一个：写入队列必须同步收缩，否则淘汰会拿到已不存在的会话 id，
+        // 名额白占、容量收敛不到上限
+        idx.clear_session("up-s5");
+        assert_eq!(idx.index_order.len(), MAX_INDEXED_SESSIONS - 1);
+
+        idx.upsert_session_messages("up-new1", std::slice::from_ref(&msg));
+        idx.upsert_session_messages("up-new2", std::slice::from_ref(&msg));
+        assert_eq!(idx.stats().total_sessions, MAX_INDEXED_SESSIONS);
+        assert!(!idx.is_indexed("up-s0"));
+        assert!(idx.is_indexed("up-new2"));
+        assert_eq!(idx.index_order.len(), idx.stats().total_sessions);
     }
 }

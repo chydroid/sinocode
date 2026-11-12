@@ -937,36 +937,36 @@ impl SubagentManager {
                 // 工具过滤：检查是否在允许列表中
                 self.check_tool_allowed(config, &tool_name)?;
 
-                // v1.0.437 安全：执行 `script` 前把本子代理的工具白名单写入共享
-                // ToolContext，使脚本内部的 `tools.invoke(name, ...)` 也受同一
-                // 白名单约束。
+                // v1.0.437 安全：执行 `script` 时把本子代理的工具白名单带进**调用
+                // 作用域**，使脚本内部的 `tools.invoke(name, ...)` 也受同一白名单约束。
                 //
                 // 为什么必须做：脚本内部调用原先只查全局注册表 + hidden_from_llm，
                 // **不查** config.allowed_tools —— 只读（explore）子代理能借
                 // `tools.invoke("write_file", ...)` 越权写入，绕过子代理隔离。
                 // 这是权限提升漏洞，不是「顺手收紧」。
-                if tool_name == sinocode_tools::script::host::SCRIPT_TOOL_NAME {
-                    // 允许列表 + 黑板工具（黑板是子代理专有、不受 allowed_tools 限制）
-                    let mut effective = config.allowed_tools.clone().unwrap_or_default();
-                    effective.push("blackboard_read".to_string());
-                    effective.push("blackboard_write".to_string());
-                    if effective.is_empty() {
-                        // allowed_tools = None 意为「不限制」，此时传 None 保持原语义
-                        *self
-                            .executor
-                            .context()
-                            .caller_tool_allowlist
-                            .write()
-                            .unwrap_or_else(|e| e.into_inner()) = None;
+                //
+                // 为什么用作用域而不是写共享 ToolContext：并行 worker 共享同一个
+                // `Arc<ToolExecutor>`，写共享字段会被兄弟代理覆盖（只读子代理的
+                // Some(list) 被通用代理的 None 冲掉），且写完从不复位，残留值还会
+                // 静默收窄主代理后续的脚本。
+                let caller_allowlist =
+                    if tool_name == sinocode_tools::script::host::SCRIPT_TOOL_NAME {
+                        match &config.allowed_tools {
+                            // None = 不限制，保持原语义。旧实现判空判的是**追加黑板
+                            // 工具之后**的 effective（恒非空），None 分支永远走不到，
+                            // 于是通用子代理的脚本被收窄成「只能用黑板两个工具」。
+                            None => None,
+                            Some(allowed) => {
+                                let mut effective = allowed.clone();
+                                // 黑板是子代理专有、不受 allowed_tools 限制
+                                effective.push("blackboard_read".to_string());
+                                effective.push("blackboard_write".to_string());
+                                Some(effective)
+                            }
+                        }
                     } else {
-                        *self
-                            .executor
-                            .context()
-                            .caller_tool_allowlist
-                            .write()
-                            .unwrap_or_else(|e| e.into_inner()) = Some(effective);
-                    }
-                }
+                        None
+                    };
 
                 debug!("子代理 [{}] 执行工具: {}", id, tool_name);
 
@@ -995,7 +995,10 @@ impl SubagentManager {
                 // worker 只能烧到自身 900s 总超时；超时只判该工具失败，worker 继续。
                 let result = match tokio::time::timeout(
                     std::time::Duration::from_secs(SUBAGENT_TOOL_TIMEOUT_SECS),
-                    self.executor.execute(&tool_name, &args),
+                    sinocode_tools::script::bridge::with_caller_allowlist(
+                        caller_allowlist,
+                        self.executor.execute(&tool_name, &args),
+                    ),
                 )
                 .await
                 {

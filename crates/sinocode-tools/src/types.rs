@@ -1235,6 +1235,19 @@ pub struct ToolContext {
     #[serde(skip)]
     pub permission_mode: Arc<RwLock<String>>,
 
+    /// 「低风险自动放行」开关（对应 `agent.auto_approve_low_risk`）。
+    ///
+    /// 与 `permission_mode` 共同决定宿主的审批阈值（见
+    /// [`crate::executor::approval_threshold`]）：关掉时阈值收紧到 Medium，
+    /// `write_file` / `edit_file` 这类写入也要用户确认。
+    ///
+    /// 为什么执行器需要知道它：`script` 内的嵌套调用**不经宿主审批条**，
+    /// 若执行器只按 `requires_approval`（仅 High/Dangerous 为 true）判定，
+    /// Medium 工具就会在脚本里不审批直接执行 —— 真实审批绕过。
+    /// 同样用 `Arc<RwLock<_>>` 支持设置面板热更新。
+    #[serde(skip)]
+    pub auto_approve_low_risk: Arc<RwLock<bool>>,
+
     /// 超时时间（毫秒）
     pub timeout_ms: u64,
 
@@ -1334,17 +1347,6 @@ pub struct ToolContext {
     #[serde(skip)]
     pub path_allowlist: Arc<RwLock<Vec<String>>>,
 
-    /// v1.0.437：**调用方**的工具白名单（`None` = 不额外限制）。
-    ///
-    /// 用途：子代理的可用工具集是收窄的（如 explore 只有 read_file / search_files），
-    /// 但 `script` 工具内部的 `tools.invoke(name, args)` 原先只查全局注册表，
-    /// 导致只读子代理能借 `script` 调 `write_file` —— **权限提升漏洞**。
-    ///
-    /// 子代理执行前会把自己的工具集写入此字段；`is_tool_allowed` 改为
-    /// 「全局注册表可见 **且** 在本白名单内」，从而封住该越权路径。
-    #[serde(skip)]
-    pub caller_tool_allowlist: Arc<RwLock<Option<Vec<String>>>>,
-
     /// 当前正在执行的工具名（在 execute() 入口设置，供 resolve_path 等
     /// 内部函数检查"当前工具是否被用户授权"，避免非空集合全局绕过的安全隐患）
     #[serde(skip)]
@@ -1421,6 +1423,7 @@ impl Default for ToolContext {
             plan_mode: Arc::new(RwLock::new(false)),
             skip_approval: false,
             permission_mode: Arc::new(RwLock::new("recommended".to_string())),
+            auto_approve_low_risk: Arc::new(RwLock::new(true)),
             timeout_ms: 30_000,
             max_file_read_size: 10 * 1024 * 1024, // 10MB
             command_timeout_secs: 120,
@@ -1444,7 +1447,6 @@ impl Default for ToolContext {
             ],
             runtime_overrides: Arc::new(RwLock::new(HashSet::new())),
             path_allowlist: Arc::new(RwLock::new(Vec::new())),
-            caller_tool_allowlist: Arc::new(RwLock::new(None)),
             current_tool_name: Arc::new(RwLock::new(None)),
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             stdin_request_tx: None,

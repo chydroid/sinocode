@@ -20,6 +20,7 @@ fn create_executor(working_dir: &std::path::Path) -> ToolExecutor {
         plan_mode: Arc::new(RwLock::new(false)),
         skip_approval: true,
         permission_mode: Arc::new(RwLock::new("recommended".to_string())),
+        auto_approve_low_risk: Arc::new(RwLock::new(true)),
         timeout_ms: 5000,
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 0,
@@ -35,9 +36,8 @@ fn create_executor(working_dir: &std::path::Path) -> ToolExecutor {
         tool_timeouts: Default::default(),
         permission_rules: Default::default(),
         protected_files: Default::default(),
-        // v1.0.437：路径白名单与调用方工具白名单
+        // v1.0.437：路径白名单
         path_allowlist: Default::default(),
-        caller_tool_allowlist: Default::default(),
         runtime_overrides: Default::default(),
         current_tool_name: Default::default(),
         cancellation_token: tokio_util::sync::CancellationToken::new(),

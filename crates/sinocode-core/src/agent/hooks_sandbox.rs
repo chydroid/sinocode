@@ -594,13 +594,15 @@ impl AgentLoop {
         tool_name: &str,
         args: &serde_json::Value,
     ) -> Option<OperationRequest> {
-        // 路径参数别名与执行器同一份表（PATH_ARG_KEYS）：模型可能传 `path` /
-        // `file` 别名，只认 `file_path` 会让这类调用以空目标溜过沙箱检查
-        //（执行器的 check_permission 认全部别名，两层清单漂移就是检查缺口）。
+        // 路径参数别名与形态都走执行器同一份提取器（path_arg_values）：模型可能传
+        // `path` / `file` 别名，只认 `file_path` 会让这类调用以空目标溜过沙箱检查；
+        // 数组形态同理（MCP 的 schema 可以把 path 声明成 array）。
+        // OperationRequest 只带一个 target 字符串，故取首个路径作代表；数组里其余
+        // 路径由执行器的路径门逐个检查，两层合起来才没有盲区。
         let path_arg = || {
-            sinocode_tools::executor::ToolExecutor::PATH_ARG_KEYS
-                .iter()
-                .find_map(|key| args.get(*key).and_then(|v| v.as_str()))
+            sinocode_tools::executor::ToolExecutor::path_arg_values(args)
+                .first()
+                .copied()
                 .unwrap_or("")
                 .to_string()
         };

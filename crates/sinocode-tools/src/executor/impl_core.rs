@@ -397,7 +397,7 @@ impl ToolExecutor {
 
     /// 获取执行上下文（供 `script` 的流式接口做路径校验）
     ///
-    /// v1.0.429：`tools.read_lines` 需要与 `read_file` **完全相同**的路径校验，
+    /// v1.0.429：`tools.grep_lines` 需要与 `read_file` **完全相同**的路径校验，
     /// 否则等于给沙箱开了个绕过项目根与受保护文件的后门。
     /// 暴露的是**内部工具用的那一份**，保证口径一致。
     pub fn tool_context(&self) -> &ToolContext {
@@ -406,8 +406,9 @@ impl ToolExecutor {
 
     /// 启用 `script` store 的**跨进程持久化**（R13-DEP-009）
     ///
-    /// 开启后 store 落盘到 `~/.sinocode/script_store.json`，
-    /// 进程重启后仍可继续「分批处理」这类跨轮次的用法。
+    /// 开启后 store 落盘到 `~/.sinocode/script_store/<项目指纹>.json`（按项目
+    /// 隔离，见 `ScriptStore::with_project_persistence`），进程重启后仍可继续
+    /// 「分批处理」这类跨轮次的用法。**同一项目内的会话级隔离尚未实现**。
     ///
     /// # 为什么必须显式调用
     ///
@@ -420,7 +421,9 @@ impl ToolExecutor {
     ///
     /// 取不到 home 目录时内部降级为内存模式并打 `warn!`，不 panic。
     pub fn enable_script_store_persistence(&mut self) {
-        self.script_store = Arc::new(crate::script::store::ScriptStore::with_default_persistence());
+        self.script_store = Arc::new(crate::script::store::ScriptStore::with_project_persistence(
+            &self.context.working_dir,
+        ));
     }
 
     /// 设置 MCP 客户端列表
@@ -462,10 +465,34 @@ impl ToolExecutor {
     /// `check_permission`（做拒绝判定）与 `path_grant_target`（给 UI 找可放行路径）
     /// 必须用同一份列表：两套列表一旦漂移，就会出现「审批框上给了路径授权按键，
     /// 但那个参数其实不是本次拒绝的原因」——用户按了却仍被拒。
-    /// `pub` 供 core 的沙箱映射（`build_operation_request`）复用：沙箱层若只认
-    /// `file_path` 一个键名，模型传 `path` 别名的调用会以空目标溜过沙箱检查。
+    /// 提取一律经 [`Self::path_arg_values`]（含 core 的沙箱映射
+    /// `build_operation_request`）：沙箱层若只认 `file_path` 一个键名，模型传
+    /// `path` 别名的调用会以空目标溜过沙箱检查。`pub` 另供 coerce 的路径护栏复用。
     pub const PATH_ARG_KEYS: &'static [&'static str] =
         &["file_path", "path", "file", "source", "destination"];
+
+    /// 取出参数里的**全部**路径目标，字符串与字符串数组两种形态都认
+    ///
+    /// 数组形态不是假想：MCP 工具的 schema 由远端服务器给，`path` 完全可能声明成
+    /// `array`，本地校验放行后参数原样转发给远端。此前提取一律 `as_str()`，数组
+    /// 直接落空——受保护文件、路径遍历、沙箱外三道门一起静默跳过。
+    ///
+    /// 判定层（`permission_rejection`）与「给 UI 找可放行路径」层
+    /// （`path_grant_target`）必须共用本函数：形态口径一旦漂移，审批框就会给出
+    /// 一个兑现不了的授权按键。
+    pub fn path_arg_values(args: &serde_json::Value) -> Vec<&str> {
+        let mut out = Vec::new();
+        for key in Self::PATH_ARG_KEYS {
+            match args.get(*key) {
+                Some(serde_json::Value::String(s)) => out.push(s.as_str()),
+                Some(serde_json::Value::Array(items)) => {
+                    out.extend(items.iter().filter_map(|v| v.as_str()));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
 
     /// 预检查工具是否会因权限被拒绝（不实际执行工具）
     ///
@@ -522,11 +549,9 @@ impl ToolExecutor {
 
         // 路径安全检查（对带路径参数的文件操作工具）——即使用户已授权也必须通过
         // 覆盖所有常见路径参数名：file_path/path/file、source/destination（move_file 等）
-        for key in Self::PATH_ARG_KEYS {
-            if let Some(file_path) = args.get(*key).and_then(|v| v.as_str()) {
-                if let Some(reason) = self.check_path_permission(file_path) {
-                    return Some(reason);
-                }
+        for file_path in Self::path_arg_values(args) {
+            if let Some(reason) = self.check_path_permission(file_path) {
+                return Some(reason);
             }
         }
 
@@ -567,24 +592,22 @@ impl ToolExecutor {
         if !is_full_permission_mode {
             let working_dir = PathBuf::from(&self.context.working_dir);
             let normalized_working = strip_verbatim_prefix(&normalize_path(&working_dir));
-            for key in Self::PATH_ARG_KEYS {
-                if let Some(file_path) = args.get(*key).and_then(|v| v.as_str()) {
-                    let path = Path::new(file_path);
-                    if path.is_absolute() {
-                        let normalized_path = strip_verbatim_prefix(&normalize_path(path));
-                        // 与 resolve_path 同口径（Windows 忽略大小写），否则小写盘符/
-                        // 目录名差异会让真正可访问的路径被误判为沙箱外而反复弹审批框。
-                        if !super::format_helpers::path_lexically_within(
-                            &normalized_path,
-                            &normalized_working,
-                        ) {
-                            return Some(format!(
-                                "目标路径在项目根目录之外（沙箱外）: {}（项目根目录: {}）。\
-                                 请在权限对话框中选择「本次允许」或「加入白名单」后继续。",
-                                file_path,
-                                working_dir.display()
-                            ));
-                        }
+            for file_path in Self::path_arg_values(args) {
+                let path = Path::new(file_path);
+                if path.is_absolute() {
+                    let normalized_path = strip_verbatim_prefix(&normalize_path(path));
+                    // 与 resolve_path 同口径（Windows 忽略大小写），否则小写盘符/
+                    // 目录名差异会让真正可访问的路径被误判为沙箱外而反复弹审批框。
+                    if !super::format_helpers::path_lexically_within(
+                        &normalized_path,
+                        &normalized_working,
+                    ) {
+                        return Some(format!(
+                            "目标路径在项目根目录之外（沙箱外）: {}（项目根目录: {}）。\
+                             请在权限对话框中选择「本次允许」或「加入白名单」后继续。",
+                            file_path,
+                            working_dir.display()
+                        ));
                     }
                 }
             }
@@ -1163,12 +1186,17 @@ impl ToolExecutor {
                 crate::types::PermissionDecision::Ask => {
                     // 有审批界面的宿主（GUI/REPL/TUI 主循环）都会在 execute 之前
                     // 弹审批，走不到这里；能拿到这个错误的只有**没有审批通道**的
-                    // 上下文（并行子代理、后台执行路径）。文案必须告诉模型「别重试」，
-                    // 否则子代理会拿同一个错误反复撞墙（v1.0.533 会话实测）。
+                    // 上下文：脚本内嵌套调用、并行子代理、后台执行路径。文案必须
+                    // 告诉模型「别重试」，否则会拿同一个错误反复撞墙（v1.0.533 实测）。
+                    let context_hint = if super::script_result_mode() {
+                        "脚本内的嵌套调用不经审批条，无法在此获得用户确认"
+                    } else {
+                        "当前上下文没有审批界面（子代理/后台路径）"
+                    };
                     return Err(ToolError::RequiresApproval(format!(
-                        "工具 '{}' 需要用户审批才能执行，而当前上下文没有审批界面（子代理/后台路径）。\
+                        "工具 '{}' 需要用户审批才能执行，而{}。\
                          请勿重复同一调用：请在主对话中直接发起该工具（会弹出审批条），或改用无需审批的方式完成任务。",
-                        tool_name
+                        tool_name, context_hint
                     )));
                 }
                 // Allow：可继续执行（Default 已在 permission_decision 内折算掉）

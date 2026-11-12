@@ -161,6 +161,12 @@ pub const SCRIPT_VISIBLE_MAX_LINES: usize = 20_000;
 const SCRIPT_RELAX_FLOOR_BYTES: usize = 8 * 1024;
 
 /// 当前调用是否服务于脚本（不在 task-local 作用域内时返回 false）
+///
+/// 两个消费方：①截断额度放宽（`script_max_bytes` / `script_max_lines`）；
+/// ②审批准入——脚本内嵌套调用不经宿主审批条，`permission_decision` 据此
+/// 改按宿主阈值判定（见 `approval.rs`）。两者都依赖「这次执行是脚本的嵌套
+/// 调用」这一事实，故共用同一标记；`execute_for_script` 是唯一置位点，
+/// 串行段与并发段都经它，覆盖面比 `in_script_batch` 完整。
 pub(crate) fn script_result_mode() -> bool {
     SCRIPT_FULL_RESULT.try_with(|v| *v).unwrap_or(false)
 }
@@ -865,7 +871,7 @@ use web::*;
 use write_edit::*;
 
 // 以下重导出保持原 `crate::executor::*` 公开路径不变。
-pub use approval::ApprovalGrant;
+pub use approval::{approval_threshold, ApprovalGrant};
 pub use args_truncate::{
     extract_diagnostic_lines, format_tool_suggestion, suggest_tool_names, truncate_output_smart,
     truncate_output_smart_v2, TruncationResult, TRUNCATE_BODY_BYTES, TRUNCATE_DEFAULT_MAX_BYTES,

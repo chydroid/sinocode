@@ -1776,7 +1776,9 @@ v1.0.566 发布后用户报告 TUI 启动按 `Y` 后异常退出（`Keyboard pro
   （含 2 处**产品类型比实现窄**、1 处事件名拼错导致断言从未命中），本轮全部修掉。
 
 **本轮明确不做（如实登记，非遗漏）**：
-- Pi `codemode`：本项目 `script` 沙箱已是等价能力，不重复造。
+- Pi `codemode`：本项目 `script` 沙箱已是等价能力，不重复造。**（此条登记口径有误，
+  见下方第五批审计：能力确实早已落地，但「等价」只成立于机制层面，审批链/store 语义
+  有真差距，且当时未做落地质量核查。）**
 - Pi `durable` suspendable work（signals / parked tools / gates）：依赖 Chord 事件溯源
   存储与 Durable Object 休眠底座，Rust CLI 无此底座，照搬是范畴错误。
 - Pi 自建 `pi-schema`：那是 JS/CSP/TypeBox 依赖问题，本项目用 `jsonschema` crate 即可，
@@ -1790,16 +1792,226 @@ v1.0.566 发布后用户报告 TUI 启动按 `Y` 后异常退出（`Keyboard pro
 - `cargo deny`/`--locked`、前端 eslint、evals JSON 的 CI 基线自动比对。
 - 会话按消息分叉（fork-at-message）、`Session::branch()` 分支摘要接线（仍只有测试在调）。
 
-**本轮顺带发现、未修（超出已授权范围，待请示）**：
-- `gui/src/utils/sessionExport.ts:46,120` 用 `Object.keys(item.tool_args)` 判空后
+**本轮顺带发现（两项已于同批 §9.53 修掉，第三项是本批自己引入的）**：
+- `gui/src/utils/sessionExport.ts` 用 `Object.keys(item.tool_args)` 判空后
   `JSON.stringify`。`tool_args` 为 JSON 字符串时（运行时早已支持该形态，本轮把类型
   放宽后在类型系统里也可见），`Object.keys("...")` 返回字符下标数组 → 判空通过 →
-  `JSON.stringify` 把字符串**二次编码**，导出的 Markdown/JSON 里工具参数变成一行
-  转义串而非格式化对象。属存量缺陷，修法是把 `chatTransformers.ts` 的私有
-  `toolArgsObject` 导出后在导出路径复用（与卡片渲染同一口径）。
+  `JSON.stringify` 把字符串**二次编码**，导出的 Markdown/HTML 里工具参数变成一行
+  转义串而非格式化对象。**已修**：导出 `chatTransformers.ts` 的 `toolArgsObject`，
+  导出路径新增 `formatToolArgs` 复用（与卡片渲染同一口径），+5 测试。
 - 路径审批提取只认字符串（`PATH_ARG_KEYS` + `as_str`），**数组形态的路径参数从来
-  不被检查**——这是本轮 coerce 护栏绕开的存量缺口，不是本轮引入。要根治应让提取
-  侧遍历数组元素，属安全层改动，单独立项。
+  不被检查**——这是本轮 coerce 护栏绕开的存量缺口，不是本轮引入。**已修**：新增唯一
+  提取器 `ToolExecutor::path_arg_values`（两形态都认），四个提取点全部改走它
+  （`permission_rejection` 的路径安全循环与沙箱外循环、`approval.rs::path_grant_target`、
+  core `hooks_sandbox.rs::build_operation_request`），+4 测试。详见 §9.53。
+- **跨会话索引无容量上限（§9.51 自己引入）**：落盘钩子对每个被保存的会话都建索引，
+  长驻进程只增不减；启动期一次性维护（§9.48 标题回填、超大历史压缩）走同一个
+  `save_data` 入口，批量绕过 `DEFAULT_WARM_SESSIONS = 100` 的预热门槛。**已修**：
+  `MAX_INDEXED_SESSIONS = 150` + 按写入顺序淘汰，+3 测试（其中一项当场抓出实现的
+  重复计数 bug）。详见 §9.53。
 
 **验证**：见 `CHANGELOG.md` [1.0.570] 验证段（全 workspace 测试全绿、clippy 新增为零、
 前端 typecheck 42→0、vitest 463 通过、体积棘轮 653 文件 0 超限、evals 12 例全绿）。
+
+---
+
+### 第五批：`script`（Pi codemode 等价能力）落地质量审计（2026-11-12）
+
+**缘起**：第四批把 Pi `codemode` 登记为「明确不做——本项目 `script` 沙箱已是等价能力」。
+用户指出该能力**早已实现**、只是后来失去跟踪，要求认真核查当时做得如何。本节是只读
+审计（未改代码），尺子仍是「生产路径有没有调用点」，并额外追问**接线之后语义对不对**
+——这正是 §9.49 幽灵工具事故的教训方向。
+
+**一句话结论**：**已真实接线、可用，但不是 production-quality**。核心机制（两阶段/
+多趟求值、双额度、总预算、递归防护、store 提交语义）都有生产调用路径且实现正确；
+但**审批链在脚本内是断的**、**子代理白名单在并发下失效**、**store 是全局单文件而非
+会话级**。三条都可举证，不是后置项。
+
+> **处置状态（2026-11-12 同批）**：S1 / S2 / S3 **已修**，见 `CHANGELOG.md` §9.54。
+> S1 先补红测试实证（修复前实测把文件写了出来）再修；S2 另查出一处活的功能缺陷
+> （`None` 分支不可达 → General 子代理的脚本被误收窄成「只能用黑板」）；
+> S3 只做到**项目级**隔离，**会话级仍未实现**（需把会话身份带进执行器）。
+>
+> **S4–S8 亦已修**（同日后续批次，见 `CHANGELOG.md` §9.55）：S4 把总 deadline 注入
+> `ScriptTools`，`grep_lines` 逐行自查并回报 `timed_out`（做了变异测试确认用例真红）；
+> S5 补上 headless（含 rpc）与 server 两处入口；S6 删掉 `full_path` 死字段并把截断
+> 文案改成如实描述；S7 新增跨趟累计额度 `max_total_operations`；S8 更正文档矛盾并
+> 删除 3 个零调用者函数。**仍未修**的是下面「与 pi 的实质差距」四项（声明生成、
+> Did-you-mean 守卫、store 写回会话事件流、嵌套走完整 agent 管线）。
+> 下文保留审计当时的原始描述与锚点，作为缺陷记录；已修项的锚点可能已位移。
+
+#### 已交付且接线（写入侧 → 消费侧）
+
+| 能力 | 写入侧 | 消费侧（关键） |
+|---|---|---|
+| 注册 | `registry/mod.rs:1486` `register(build_tool().with_deferred())` | `impl_core.rs` 的 `take_deferred` 按名自动装载 |
+| 模型可见 | `registry/mod.rs` 的 `deferred_tools_section` | `agent/mcp_tools.rs` → Tier1；`agent/construct.rs` 并入 available_tools |
+| dispatch | `executor/format_helpers.rs:352` `"script" => host::execute_script` | 五前端全经 `build_engine`（GUI/REPL/TUI/headless/server） |
+| Pi 式双额度 | `impl_core.rs:859` `execute_for_script` → `SCRIPT_FULL_RESULT.scope(true, …)` | `executor/mod.rs:165` 读该标记；`read_file.rs` 真读 |
+| 同一执行入口 | `host.rs:645/688` | `execute_inner` 内 Plan Mode / deny / 路径沙箱 / 命令白名单全走 |
+| Doom Loop 豁免 | `host.rs:634` `in_script_batch_scope` | `impl_core.rs:1012` `!is_user_approved && !in_script_batch()` |
+| 递归双防护 | `host.rs:182-196`（task-local，构造 future 前判定）+ 白名单 | 同处即消费 |
+| 总时间预算 | `host.rs:221` deadline | `run_pass(window)`、`run_pending_calls` 各调用点 |
+| 资源上限 | `engine.rs:156` `set_max_operations` + `on_progress` | 每次 `ScriptEngine::new` 生效 |
+| store 仅成功提交 | `host.rs:332-347`（排在所有失败 return 之后） | `store.rs:217` `commit` 先试算再落地；原子写；损坏降级 |
+| 持久化接线 | — | CLI `runtime.rs:134`、GUI `state.rs:358`、headless `headless.rs:616`（rpc 复用）、server `main.rs:234`（S5 已补齐；并行子代理入口故意不接） |
+
+测试实测 **123 个通过 / 0 失败**（`cargo test -p sinocode-tools --lib -- script::`）：
+host 54 / bridge 24 / store 23 / engine 22。`host_tests.rs` 有真跑
+`ex.execute("script", …)` 并断言成功的端到端用例，不是「字段填了就算」。
+
+#### 真实缺陷（按严重度，逐条读码核实）
+
+**S1 审批链在脚本内断裂（`README.md:17/69`、`docs/plan-script-tool.md:137`（§4.4）
+声称「与模型直调完全相同的权限/审批链」不成立）——已修，§9.54**
+
+审批是**前端在 execute 之前**做的：`step_decide.rs:1266-1271` 按权限模式阈值
+（`approval_threshold`）决定是否发 `ApprovalRequired`。执行器内对 `Ask` 只能返回错误
+（`impl_core.rs:1182-1192`），而 `host.rs:654-658 / 694-696` 把该 `Err` **吞成字符串**
+塞进脚本结果。双向后果：
+
+- `run_command`（High → `types.rs:280` `requires_approval = true`）在默认模式下脚本内
+  **必然失败**，且错误文案谎称「子代理/后台路径」——真实原因是脚本内没有审批通道。
+- `write_file`/`edit_file`（Medium → `requires_approval = false`）在 `strict` 或
+  `auto_approve_low_risk = false`（阈值收紧到 Medium）下，直调要审批、**脚本内不审批
+  直接执行**：执行器 `approval.rs:114-123` 只看 `requires_approval`，不看前端阈值，
+  于是返回 Allow。这是**真实审批绕过**，不是「失败」。
+- **零覆盖**：`host_tests.rs:88` 的 `ctx()` 恒 `skip_approval: true`，所有 host 用例都
+  跑在「审批已关」的世界里，S1 不可能被现有测试发现。
+- pi 对照：`extensions/codemode` 的嵌套调用走 `ctx.executeTool`，审批/hook 全在。
+
+**S2 `caller_tool_allowlist` 只写不清 + 并行共享 Arc——已修，§9.54**
+
+`subagent/impl_loop.rs:948-969` 在执行 `script` 前把本子代理白名单写进共享
+`ToolContext`；**全仓无任何复位点**（其余出现处都是 `Default::default()` 初始化）。
+`impl_execute.rs:557` 并行 worker 是 `Arc` 克隆（注释明写「共享同一个 executor」）。
+于是只读子代理的 `Some(list)` 可被兄弟代理的 `None` 覆盖 → v1.0.437 的隔离在并发下
+失效；反之主代理后续 `script` 会被残留白名单静默收窄。
+
+**修复时另查出一处活的功能缺陷（审计当时未发现）**：旧代码判空判的是**追加黑板
+工具之后**的 `effective`（恒非空），`None` 分支永远不可达。于是 `allowed_tools: None`
+的 **General 子代理**（`impl_status.rs:139`「通用子代理，可以读取文件、修改代码、
+执行命令」）其脚本被收窄成「只能用 `blackboard_read`/`blackboard_write`」——与注释
+声称的「None 意为不限制」正好相反。这是 S2 的镜像：一边隔离失效，一边过度收窄。
+
+**S3 store 是全局单文件，不是会话级——部分已修（项目级），§9.54**
+
+`store.rs:55/123` → `~/.sinocode/script_store.json`，无 session/project 维度；GUI 只有
+一个 `AppState.executor`。`README.md:81-83` 与 `docs/plan-script-tool.md:49/144`（§4.5）
+承诺「会话级 + 分支隔离」，实际跨会话跨项目共享，多进程 `commit` 整表覆盖互相清空。
+pi 把 `storeWrites` 交回调用方写会话事件流。
+
+**S4 看门狗只停等待、不停线程——已修，§9.55**
+
+`host.rs:485` 超时后 `JoinHandle` 被 drop，`spawn_blocking` 任务与内层 16MiB 线程
+（`host.rs:446-481`）继续跑。`host.rs:484` 注释「避免占死 blocking 线程」与事实不符
+（错误文案「已中止等待」倒是如实）。放大因素：`grep_lines` 的 `scan_lines_blocking`
+（`write_edit.rs:925-984`）**只有 `max_lines` 上限、无时间预算**，宿主 IO 期间
+`on_progress` 不触发 → 可远超总预算，反复超时则线程堆积。
+
+> **修法**：线程无法强杀，故让宿主侧长耗时操作**自己看表**。新增
+> `ScriptTools::with_deadline`，宿主把整次调用的 deadline 传进去；`grep_lines`
+> 的扫描回调逐行 `expired()` 自查，超时即 `return false` 提前退出，并在返回 map
+> 里新增 `timed_out`（与行数上限导致的 `stopped_early` 分开报，否则模型会把部分
+> 统计当总数）。`host.rs:484` 的注释改为如实说明「只放弃等待」。
+> **验证**：用**已过期**的 deadline 构造确定性用例（不依赖机器快慢），并做变异
+> 测试——把 `expired()` 改成恒 `false`，用例确实变红。
+
+**S5 持久化只接了 2/5 入口——已修，§9.55**
+
+headless 自建 executor、server、`rpc_mode`、`provider_factory` 均未调
+`enable_script_store_persistence`（全仓只有 `runtime.rs:134` 与 `state.rs:356`）→
+这些入口纯内存，`README.md:83`「进程重启后仍可继续」不成立。
+
+> **修复时更正（审计当时的入口清单有误）**：逐个核对后，`rpc_mode.rs:447` 与
+> `server/main.rs:659` 都在 `#[cfg(test)]` 里，是**测试夹具不是应用入口**；
+> rpc 的真实入口是 `AgentCore::assemble`（`headless.rs`），与 headless 共用
+> executor 构造。`provider_factory` 只服务 `subagent_worker`（短命并行 worker）。
+> 故真正未接线的应用入口是 **headless（含 rpc）与 server 两处**，不是「3/5 未接」。
+>
+> **修法**：这两处补调 `enable_script_store_persistence()`。`provider_factory` /
+> `subagent_worker` **故意不接**——多个并行 worker 共享同一项目文件会整表写回互相
+> 清空，比纯内存更糟。测试夹具同样不接（会污染开发者真实 store）。
+
+**S6 「超限落盘回路径」从未实现，且给模型假承诺——已修，§9.55**
+
+`engine.rs:122/133` 的 `full_path` 全仓只有 `None` 赋值（`bridge.rs:960/978`，
+`engine_tests.rs:246` 还钉住了 `is_none()`）；`engine.rs:333` 的截断文案却输出
+「完整内容可用 read_tool_result 读取」，而 agent 存进 store 的就是已截断的 `content`
+→ 读回来还是同一份截断文本。
+
+> **修法**：删掉两个 `full_path` 字段与两处 `None` 赋值、去掉那条 `is_none()` 断言；
+> 文案改为「省略 N 字节；超出输出预算，中间内容已丢弃」；`finalize_output` 的文档
+> 写明与 pi 的差异（pi 落盘、本实现不落盘）；工具描述补一句「请在脚本内先聚合再输出」。
+> 保留 `MARKER_OVERHEAD = 32` 不动——调大会让小额度场景退化成纯截断，
+> 破坏既有 head/tail 用例（`max_output_bytes: 200` 要求首尾都保留）。
+
+**S7 资源预算每趟重置——已修，§9.55**
+
+`host.rs:452` 每趟新建 Engine，`max_operations = 1_000_000`（`engine.rs:89`）是**每趟**
+额度，`MAX_PASSES = READ_ALL_MAX_PAGES + 1 = 33`（`host.rs:97`、`bridge.rs:647`）→
+最坏 3300 万操作，只有总时间兜底。
+
+> **修法**：`ScriptLimits` 新增 `max_total_operations`（默认 800 万 = 8 趟量）与
+> `ops_used: Arc<AtomicU64>`。`Clone` 共享计数器，宿主每趟 `limits.clone()` 即自动
+> 累计；`on_progress` 用 `last.swap(ops)` 求增量（rhai 每趟从 0 重计数，故
+> `ops < prev` 时增量取 `ops`），超总量返回新 token，映射成
+> `ScriptError::OperationLimit(总量)`。顺带把 `Timeout(0)` / `OperationLimit(0)`
+> 这两个「上限 0」的误导文案改成真实上限。
+> **验证**：自校准用例——先实测单趟用量，再把总预算设成「1.5 趟」，
+> 第一趟必过、第二趟必挂；若额度仍是每趟独立，第二趟不会被拦。
+
+**S8 文档/代码矛盾 + 零调用者 API（低）——已修，§9.55**
+
+`engine.rs:12` 仍写「编译期错误」（求值期才失败）；`bridge.rs` 模块头仍写 `tools.call`。
+死 API：`engine.rs` 的 `into_engine`/`eval`/`validate`/`duration_ms`、`bridge.rs` 的
+`bridge_error`。
+
+> **修复时更正（死 API 清单有误）**：`eval` 有 **12 处**测试调用、`validate` 有
+> **2 处**（`engine_tests.rs`），它们是测试专用入口，删掉等于削掉沙箱封闭性与
+> 资源上限的覆盖。真正零调用者的只有 `into_engine` / `duration_ms` / `bridge_error`
+> 三个，已删除（含 `script/mod.rs` 对 `duration_ms` 的再导出）。
+> 另更正：`tools.call` → `tools.invoke`（含一条**模型可见**的错误文案）、
+> `tools.read_lines` → `tools.grep_lines`（该 API 从未存在）。
+
+#### 与 pi codemode 的实质差距（与语言无关，Rust 同样该做）
+
+1. 嵌套调用走完整 agent 管线（S1）。
+2. store 写回会话事件流（S3）。
+3. **声明生成**：pi `declarations.ts` 从 JSON Schema 渲染类型化签名 + 样例；SinoCode
+   只有一段手写 `code_desc`，脚本作者不知道各工具参数名/返回形状——这是 args 写错的主因。
+4. **「Did you mean」守卫**：pi `prelude-source.ts` 有近似名建议；SinoCode `host.rs:574`
+   只回「不可用（不存在，或未对模型公开）」，而 executor 侧本就有
+   `format_tool_suggestion`（`args_truncate.rs:1135`，`impl_core.rs:1153/1346` 与
+   `step_decide.rs:1023` 都在用）却没在脚本路径复用。
+
+**架构差异，不算缺陷**：结构化返回（pi `structuredContent` vs SinoCode 一律 `String`）
+——Rust 侧 `ToolExecutionResult` 无该字段。**不重要**：ToolExposure
+（`direct`/`deferred`/`model-only`）——SinoCode 的 `deferred` + `hidden_from_llm` +
+硬禁自递归已覆盖同等语义。QuickJS/worker/remote、`image()`、`models.*`、grammar 采样
+属 JS 架构或产品范围外。
+
+#### 明确后置项（文档已记录，非缺陷）
+
+- `read_all` 对 ≫1MiB 文件丢中间内容：已用 `clipped` 显式暴露并指引 `grep_lines`。
+- 性能断言删除、改确定性顺序验证。
+- 裸 `text(...)` 不支持，理由已固化在 `bridge.rs`。
+- **漏项**：`docs/plan-script-tool.md:109`（§4.2）列的 `ALL_TOOLS()` 未实现——脚本
+  无法自省可用工具（该条当时未标为后置，全仓零实现）。
+
+#### 审计未核实（不写成结论）
+
+- S2 的并发覆盖只做了静态路径确认（共享 Arc + 无复位点），**未运行时复现**。
+- 真实模型端到端调用成功率与 token 收益**无实测数据**。
+- 未逐行核对 host 全部 54 个用例的断言强度；`docs/plan-script-tool.md` 自述曾有 3 个
+  「无效测试」，是否还有同类残留未做变异验证。
+- S1 的「绕过」在审计当时是读码推断（`requires_approval` 与前端阈值两套判据）；
+  **修复时已按 §9.49 的教训先补红测试实证**——`skip_approval: false` + `strict` +
+  已批准 script，修复前实测输出 `success: true` 且文件真被写出（证据留档 §9.54）。
+
+#### 教训
+
+第四批把「等价能力已存在」当成「无需再看」，是**登记口径**的错误：能力存在 ≠ 语义
+等价 ≠ 落地质量合格。凡对标结论写「已有等价能力，不做」，必须附**当时的质量核查
+证据**（尤其是审批/隔离这类安全语义），否则就是把一个未审计的模块当成已完成的结论
+写进报告——用户失去跟踪的正是这一段。

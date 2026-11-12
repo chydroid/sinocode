@@ -112,6 +112,8 @@ fn create_executor(
         plan_mode: Arc::new(StdRwLock::new(plan_mode)),
         skip_approval: true,
         permission_mode: Arc::new(StdRwLock::new("recommended".to_string())),
+        // 与硬编码的 recommended 同口径：阈值开关取默认值
+        auto_approve_low_risk: Arc::new(StdRwLock::new(true)),
         timeout_ms: 30_000,
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 120,
@@ -130,8 +132,6 @@ fn create_executor(
         permission_rules: load_permission_rules_with_settings(Path::new(project_dir)),
         protected_files: Default::default(),
         runtime_overrides: Default::default(),
-        // v1.0.437：调用方工具白名单（子代理隔离用，默认不限制）
-        caller_tool_allowlist: Default::default(),
         // v1.0.437：路径白名单（用户逐条确认，默认空）
         path_allowlist: Default::default(),
         current_tool_name: Default::default(),

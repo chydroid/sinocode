@@ -654,7 +654,7 @@ function markRunningToolsInterrupted(items: ChatDisplayItem[]): void {
 /// 后端工具调用可能因事件丢失/执行挂起而永不发送 tool_call_finished，导致卡片永久"运行中"。
 /// 无变化时返回原数组引用，避免触发不必要的重渲染。
 /** 读取工具调用参数（tool_args 可能是 JSON 字符串或已解析对象）。 */
-function toolArgsObject(item: ToolCallDisplayItem): Record<string, unknown> | null {
+export function toolArgsObject(item: ToolCallDisplayItem): Record<string, unknown> | null {
   if (typeof item.tool_args === "string") {
     try {
       const parsed = JSON.parse(item.tool_args);

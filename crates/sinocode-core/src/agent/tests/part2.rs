@@ -4771,6 +4771,24 @@ fn english_denial_wording_is_recognized() {
     assert!(requires_user_grant("打开文件失败: 拒绝访问"));
 }
 
+#[test]
+fn sandbox_target_covers_alias_and_array_path_forms() {
+    // 沙箱映射与执行器共用 path_arg_values：别名（path/file）与数组形态都不能让
+    // target 落空——空目标等于沙箱没看见这次操作要动哪个文件。
+    // OperationRequest 只带一个 target，数组取首个作代表，其余路径由执行器的
+    // 路径门逐个检查。
+    for args in [
+        serde_json::json!({"file_path": "src/a.rs"}),
+        serde_json::json!({"path": "src/a.rs"}),
+        serde_json::json!({"file": ["src/a.rs", "src/b.rs"]}),
+    ] {
+        let req = AgentLoop::build_operation_request("write_file", &args)
+            .expect("write_file 必须映射为沙箱写操作");
+        assert!(matches!(req.operation, OperationType::FileWrite));
+        assert_eq!(req.target, "src/a.rs", "实际: {}", req.target);
+    }
+}
+
 // =========================================================================
 // 异步 tool result（占位 + 回填）回归测试
 // =========================================================================

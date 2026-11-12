@@ -1016,6 +1016,7 @@ pub(super) fn test_context(temp_dir: &std::path::Path) -> ToolContext {
         plan_mode: Arc::new(RwLock::new(false)),
         skip_approval: true,
         permission_mode: Arc::new(RwLock::new("recommended".to_string())),
+        auto_approve_low_risk: Arc::new(RwLock::new(true)),
         timeout_ms: 5000,
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 0,
@@ -1033,8 +1034,6 @@ pub(super) fn test_context(temp_dir: &std::path::Path) -> ToolContext {
         protected_files: Default::default(),
         // v1.0.437：路径白名单（用户逐条确认，默认空）
         path_allowlist: Default::default(),
-        // v1.0.437：调用方工具白名单（测试上下文不限制）
-        caller_tool_allowlist: Default::default(),
         runtime_overrides: Default::default(),
         current_tool_name: Default::default(),
         cancellation_token: tokio_util::sync::CancellationToken::new(),

@@ -51,8 +51,8 @@ use std::sync::Mutex;
 use rhai::Dynamic;
 use serde_json::Value;
 
-/// 落盘文件名（位于 `~/.sinocode/` 下）
-const STORE_FILE_NAME: &str = "script_store.json";
+/// 落盘目录名（位于 `~/.sinocode/` 下），目录内**按项目分文件**
+const STORE_DIR_NAME: &str = "script_store";
 
 /// 落盘格式版本
 ///
@@ -69,6 +69,45 @@ fn sinocode_home() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".sinocode"))
 }
 
+/// 项目维度的 store 落盘路径：`~/.sinocode/script_store/<项目指纹>.json`
+///
+/// 为什么按项目分文件：旧实现是全局单文件 `script_store.json`，跨项目共享同一
+/// 张表 —— 两个项目的脚本用同名键会互相覆盖，而 `commit` 是整表写回，多进程
+/// 并发时后写的会把先写的清掉。
+///
+/// **仍未做到的（如实登记）**：同一项目内的**会话级**隔离。那需要把会话身份带进
+/// 执行器并按会话选 store（GUI 全局只有一个 executor），属独立设计项；pi 的做法
+/// 是把 storeWrites 交回调用方写进会话事件流。README 的「会话级」措辞已据此更正。
+/// 旧的全局文件不再被读取（store 存的是可再生的脚本中间产物，不做迁移）。
+pub(super) fn project_store_path(working_dir: &str) -> Option<PathBuf> {
+    let home = sinocode_home()?;
+    Some(
+        home.join(STORE_DIR_NAME)
+            .join(format!("{}.json", project_key(working_dir))),
+    )
+}
+
+/// 项目指纹：路径归一后取 SHA-256 前 8 字节（16 个十六进制字符）
+///
+/// 用 SHA-256 而非 `DefaultHasher`：文件名必须跨工具链版本稳定，
+/// `DefaultHasher` 的算法不保证跨版本一致（换了就找不回旧 store）。
+pub(super) fn project_key(working_dir: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut normalized = working_dir.replace('\\', "/");
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    // Windows 路径大小写不敏感：同一项目的不同大小写写法必须落到同一个文件
+    if cfg!(target_os = "windows") {
+        normalized = normalized.to_lowercase();
+    }
+    Sha256::digest(normalized.as_bytes())
+        .iter()
+        .take(8)
+        .map(|b| format!("{:02x}", b))
+        .collect()
+}
+
 /// 单个值的上限（字节），对齐 pi 的 `MAX_STORE_VALUE_CHARS`
 pub const MAX_STORE_VALUE_BYTES: usize = 256 * 1024;
 
@@ -81,7 +120,7 @@ pub const MAX_STORE_KEYS: usize = 256;
 /// 键名长度上限
 pub const MAX_STORE_KEY_BYTES: usize = 256;
 
-/// 会话级存储：跨 script 调用共享，**仅在脚本成功时**被写入
+/// 项目级存储：跨 script 调用共享，**仅在脚本成功时**被写入
 ///
 /// R13-DEP-009：`persist_path` 为 `Some` 时，每次 `commit` 成功后落盘；
 /// 构造时自动从该路径加载。`None` 即纯内存模式。
@@ -120,12 +159,12 @@ impl ScriptStore {
         }
     }
 
-    /// 创建持久化 store，路径取默认约定 `~/.sinocode/script_store.json`
+    /// 创建**按项目隔离**的持久化 store，路径见 [`project_store_path`]
     ///
     /// 取不到 home 目录时自动降级为纯内存（不 panic、不影响功能）。
-    pub fn with_default_persistence() -> Self {
-        match sinocode_home() {
-            Some(home) => Self::with_persistence(home.join(STORE_FILE_NAME)),
+    pub fn with_project_persistence(working_dir: &str) -> Self {
+        match project_store_path(working_dir) {
+            Some(path) => Self::with_persistence(path),
             None => {
                 tracing::warn!("[script] 无法定位 home 目录，store 降级为内存模式");
                 Self::new()

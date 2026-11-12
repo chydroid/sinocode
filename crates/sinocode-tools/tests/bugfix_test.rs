@@ -18,6 +18,7 @@ fn create_executor(working_dir: &std::path::Path) -> ToolExecutor {
         plan_mode: Arc::new(RwLock::new(false)),
         skip_approval: true,
         permission_mode: Arc::new(RwLock::new("recommended".to_string())),
+        auto_approve_low_risk: Arc::new(RwLock::new(true)),
         timeout_ms: 5000,
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 0,
@@ -42,7 +43,6 @@ fn create_executor(working_dir: &std::path::Path) -> ToolExecutor {
         // 用 `..Default::default()` 收尾而非逐个显式赋值 —— 结构体以后再加字段时
         // 这里不会再编译失败（本次全量测试就是被这种「字面量漏字段」卡住的）。
         path_allowlist: Default::default(),
-        caller_tool_allowlist: Default::default(),
     };
     ToolExecutor::new(registry, context)
 }
@@ -55,6 +55,7 @@ fn create_plan_mode_executor(working_dir: &std::path::Path) -> ToolExecutor {
         plan_mode: Arc::new(RwLock::new(true)),
         skip_approval: false,
         permission_mode: Arc::new(RwLock::new("recommended".to_string())),
+        auto_approve_low_risk: Arc::new(RwLock::new(true)),
         timeout_ms: 5000,
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 0,
@@ -79,7 +80,6 @@ fn create_plan_mode_executor(working_dir: &std::path::Path) -> ToolExecutor {
         // 用 `..Default::default()` 收尾而非逐个显式赋值 —— 结构体以后再加字段时
         // 这里不会再编译失败（本次全量测试就是被这种「字面量漏字段」卡住的）。
         path_allowlist: Default::default(),
-        caller_tool_allowlist: Default::default(),
     };
     ToolExecutor::new(registry, context)
 }

@@ -15,8 +15,7 @@ pub mod store;
 
 pub use bridge::{OutputSink, ScriptTools};
 pub use engine::{
-    duration_ms, finalize_output, CallOutcome, ScriptEngine, ScriptError, ScriptLimits,
-    ScriptOutcome,
+    finalize_output, CallOutcome, ScriptEngine, ScriptError, ScriptLimits, ScriptOutcome,
 };
 pub use host::{execute_script, ScriptArgs};
 pub use store::{ScriptStore, ScriptStoreView};

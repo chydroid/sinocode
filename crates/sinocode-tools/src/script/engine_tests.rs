@@ -159,6 +159,84 @@ fn infinite_loop_is_broken_by_operation_limit() {
     );
 }
 
+/// S7：累计上限独立于单趟上限生效
+///
+/// 单趟上限放到 `u64::MAX`，只有累计上限能拦住这段脚本。
+#[test]
+fn total_operation_cap_applies_even_when_per_pass_cap_is_huge() {
+    let e = ScriptEngine::new(ScriptLimits {
+        max_operations: u64::MAX,
+        max_total_operations: 5_000,
+        timeout_ms: 10_000,
+        ..Default::default()
+    });
+    let r = e.eval("let s = 0; for i in 0..100000 { s += i; } s");
+    assert!(
+        matches!(r, Err(ScriptError::OperationLimit(5_000))),
+        "应被累计上限拦下并回报该上限，实际: {:?}",
+        r
+    );
+}
+
+/// S7：同一份 limits 的多趟求值必须**继续累计**，而不是每趟从 0 重算
+#[test]
+fn operation_counter_accumulates_across_passes() {
+    let limits = ScriptLimits::default();
+    let code = "let s = 0; for i in 0..200 { s += i; } s";
+
+    let _ = ScriptEngine::new(limits.clone())
+        .eval(code)
+        .expect("第一趟应成功");
+    let after_first = limits.total_operations_used();
+    assert!(after_first > 0, "第一趟必须计入操作数");
+
+    let _ = ScriptEngine::new(limits.clone())
+        .eval(code)
+        .expect("第二趟应成功");
+    assert!(
+        limits.total_operations_used() > after_first,
+        "第二趟应在第一趟基础上继续累计（{} → {}）",
+        after_first,
+        limits.total_operations_used()
+    );
+}
+
+/// S7：总预算只够一趟时，第二趟必须被拦下
+///
+/// # 这条测试在防什么
+///
+/// 宿主每趟 `limits.clone()` 后**新建引擎**，`set_max_operations` 随之重置 ——
+/// 于是声明的 100 万操作上限实际被放大到 `趟数 × 100 万`（最多 33 趟）。
+/// 模型只看到一次 `script` 调用，却在外面跑了几千万操作。
+///
+/// 用实测的单趟用量构造「1.5 趟」的总预算：若额度仍是每趟独立，
+/// 第二趟同样只花 `per_pass`，就不会被拦 —— 断言因此能区分两种实现。
+#[test]
+fn second_pass_fails_when_total_budget_only_covers_one_pass() {
+    let code = "let s = 0; for i in 0..200 { s += i; } s";
+
+    let probe = ScriptLimits {
+        max_total_operations: u64::MAX,
+        ..Default::default()
+    };
+    let _ = ScriptEngine::new(probe.clone())
+        .eval(code)
+        .expect("探针趟应成功");
+    let per_pass = probe.total_operations_used();
+    assert!(per_pass > 0, "探针趟必须消耗操作数");
+
+    let shared = ScriptLimits::default().with_total_operations(per_pass + per_pass / 2);
+    let _ = ScriptEngine::new(shared.clone())
+        .eval(code)
+        .expect("第一趟应在预算内");
+    let r = ScriptEngine::new(shared.clone()).eval(code);
+    assert!(
+        matches!(r, Err(ScriptError::OperationLimit(_))),
+        "第二趟应被累计上限拦下，实际: {:?}",
+        r
+    );
+}
+
 #[test]
 fn timeout_is_enforced() {
     // 极短超时 + 长时间循环 → 走 on_progress 终止路径
@@ -243,7 +321,6 @@ fn output_within_budget_passes_through() {
     let out = finalize_output("短输出".to_string(), &limits);
     assert_eq!(out.output, "短输出");
     assert!(!out.truncated);
-    assert!(out.full_path.is_none());
 }
 
 #[test]
@@ -268,6 +345,32 @@ fn oversized_output_is_truncated_with_head_and_tail() {
     assert!(out.output.contains("HEAD_MARKER"), "应保留输出开头");
     assert!(out.output.contains("TAIL_MARKER"), "应保留输出结尾");
     assert!(out.output.contains("省略"), "应包含省略标记");
+}
+
+/// S6：省略标记不得承诺「完整内容可取回」—— 本实现不落盘，中间字节就地丢弃
+///
+/// `read_tool_result` 暂存的是 `finalize_output` 的**产物**（已截断文本），
+/// 被省略的中间内容从未进入任何存储。旧标记让模型以为还能捞回来，
+/// 于是它会去调一个注定拿不到数据的工具，白烧一轮往返。
+#[test]
+fn omission_marker_does_not_promise_recoverable_content() {
+    let limits = ScriptLimits {
+        max_output_bytes: 200,
+        ..Default::default()
+    };
+    let out = finalize_output("中".repeat(500), &limits);
+
+    assert!(out.truncated);
+    assert!(
+        !out.output.contains("read_tool_result"),
+        "不得指向取不回内容的工具，实际: {}",
+        out.output
+    );
+    assert!(
+        out.output.contains("已丢弃"),
+        "必须如实说明中间内容不可恢复，实际: {}",
+        out.output
+    );
 }
 
 #[test]

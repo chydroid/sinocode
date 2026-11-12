@@ -56,6 +56,7 @@ impl Default for McpServerRunConfig {
                 plan_mode: Arc::new(RwLock::new(false)),
                 skip_approval: false, // 安全默认：不自动批准，要求用户确认
                 permission_mode: Arc::new(RwLock::new("recommended".to_string())),
+                auto_approve_low_risk: Arc::new(RwLock::new(true)),
                 timeout_ms: 30_000,
                 max_file_read_size: 10 * 1024 * 1024,
                 command_timeout_secs: 120,
@@ -74,7 +75,6 @@ impl Default for McpServerRunConfig {
                 runtime_overrides: Default::default(),
                 // v1.0.437：MCP server 入口不提供交互式授权，留空
                 path_allowlist: Default::default(),
-                caller_tool_allowlist: Default::default(),
                 current_tool_name: Default::default(),
                 cancellation_token: tokio_util::sync::CancellationToken::new(),
                 stdin_request_tx: None,

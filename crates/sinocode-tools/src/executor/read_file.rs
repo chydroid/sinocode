@@ -711,9 +711,10 @@ pub(crate) const SCRIPT_READ_PAGE_MAX_BYTES: usize = 512 * 1024;
 /// 8MB 是个合理的折中点，但它现在是**性能**阈值，不是**能力**阈值。
 pub(super) const READ_STREAM_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 
-/// `read_lines` 单次扫描的行数上限
+/// `grep_lines` 单次扫描的行数上限
 ///
-/// 【为什么不设成"无上限"】脚本有总预算兜底，但流式扫描的**单趟**必须有上界：
+/// 【为什么不设成"无上限"】脚本有总预算兜底（`ScriptTools::with_deadline`
+/// 让扫描回调按时间提前退出），但流式扫描的**单趟**仍必须有行数上界：
 /// 一个 10 亿行的文件即使只跑 1ms，也可能让 UI 线程感到卡顿。
 /// 超限时 `stopped_early=true`，脚本可据此判断「没扫完」。
 ///

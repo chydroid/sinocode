@@ -453,3 +453,60 @@ fn oversized_loaded_file_is_rejected() {
     let s = ScriptStore::with_persistence(path);
     assert!(s.is_empty(), "超容量文件应被拒（降级为空）");
 }
+
+// ============================================================================
+// 项目隔离：store 不再是全局单文件
+//
+// 旧实现落盘到 `~/.sinocode/script_store.json`，跨项目共享同一张表：同名键互相
+// 覆盖，且 commit 是整表写回，多进程并发时后写的把先写的清掉。
+// ============================================================================
+
+#[test]
+fn project_key_normalizes_separator_and_case() {
+    let base = super::store::project_key("D:/develop/sinocode");
+    assert_eq!(base.len(), 16, "指纹取 SHA-256 前 8 字节");
+    assert_eq!(
+        base,
+        super::store::project_key("D:\\develop\\sinocode"),
+        "分隔符写法不同必须是同一个项目"
+    );
+    assert_eq!(
+        base,
+        super::store::project_key("D:/develop/sinocode/"),
+        "尾部斜杠不应产生第二个 store"
+    );
+    if cfg!(target_os = "windows") {
+        assert_eq!(
+            base,
+            super::store::project_key("d:/Develop/SinoCode"),
+            "Windows 路径大小写不敏感"
+        );
+    }
+    assert_ne!(
+        base,
+        super::store::project_key("D:/develop/other"),
+        "不同项目必须得到不同指纹"
+    );
+}
+
+#[test]
+fn store_path_is_project_scoped_not_a_single_global_file() {
+    let p1 = super::store::project_store_path("D:/proj/a").expect("应能定位 home 目录");
+    let p2 = super::store::project_store_path("D:/proj/b").expect("应能定位 home 目录");
+    assert_ne!(p1, p2, "不同项目必须落到不同文件，否则同名键互相覆盖");
+    assert_eq!(
+        p1.parent().unwrap().file_name().unwrap(),
+        "script_store",
+        "按项目分文件放在 script_store/ 目录下"
+    );
+    assert_ne!(
+        p1.file_name().unwrap(),
+        "script_store.json",
+        "不得退回旧的全局单文件"
+    );
+    assert_eq!(
+        p1,
+        super::store::project_store_path("D:/proj/a").unwrap(),
+        "同一项目必须稳定落到同一路径"
+    );
+}

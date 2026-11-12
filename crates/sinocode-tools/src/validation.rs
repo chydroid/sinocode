@@ -260,11 +260,13 @@ pub fn coerce_args(schema: &Value, args: &Value) -> Option<Value> {
     let dropped = drop_optional_nulls(schema, args, 0);
     let mut converted = convert_types(schema, &dropped, 0);
 
-    // 路径类参数不做「单值 → 数组」包装：审批与沙箱的路径提取只认字符串
-    // （`ToolExecutor::PATH_ARG_KEYS` + `as_str`），包装后受保护路径 / 沙箱外
-    // 绝对路径检查就看不到目标了。内置工具的路径键都声明为 string 走不到这里，
-    // 但 MCP 工具的 schema 来自外部进程，可能把 path 声明成 array。
-    // 宁可让 schema 校验失败（fail closed），也不改变安全层看到的形态。
+    // 路径类参数不做「单值 → 数组」包装：对外部进程声明的 schema，本地不改写
+    // 路径形态（fail closed）。内置工具的路径键都声明为 string，走不到这里；
+    // 能走到的只有 MCP 工具。
+    // 注：原理由「审批/沙箱的路径提取只认字符串」已修掉——提取统一走
+    // `ToolExecutor::path_arg_values`，字符串与数组两形态都认。护栏因此不再是
+    // 安全必需，保留为保守默认；放开它可让「远端把 path 声明成 array、模型给了
+    // 单值」这类合法调用通过校验，属产品决策，未擅自放开。
     if let (Some(orig), Some(out)) = (args.as_object(), converted.as_object_mut()) {
         for key in crate::executor::ToolExecutor::PATH_ARG_KEYS {
             let was_string = orig.get(*key).is_some_and(|v| v.is_string());
@@ -893,11 +895,12 @@ mod tests {
             .is_ok());
     }
 
-    /// 安全护栏：路径类参数不得被包成数组。
+    /// 保守护栏：路径类参数的形态不被本地改写。
     ///
-    /// 审批/沙箱按 `PATH_ARG_KEYS` + `as_str` 提取路径目标；包成数组后受保护
-    /// 路径与沙箱外绝对路径检查就看不到目标。MCP 工具的 schema 来自外部进程，
-    /// 可能把 path 声明成 array —— 此时宁可校验失败（fail closed）。
+    /// MCP 工具的 schema 来自外部进程，可能把 path 声明成 array；模型给单值时
+    /// 宁可校验失败（fail closed），也不由本地改写成数组再发给远端。
+    /// 注：审批/沙箱的提取已两形态都认（`path_arg_values`），本护栏不再是安全
+    /// 必需，钉住的是「不改写外部声明的路径形态」这条保守默认。
     #[test]
     fn coerce_never_wraps_path_args_into_array() {
         let schema = serde_json::json!({
@@ -912,7 +915,7 @@ mod tests {
         assert_eq!(
             out["path"],
             serde_json::json!(".env"),
-            "路径参数必须保持字符串形态，供安全层提取"
+            "路径参数形态不被本地改写（保守默认）"
         );
         assert_eq!(out["count"], serde_json::json!(3));
 
