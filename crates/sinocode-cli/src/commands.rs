@@ -1355,6 +1355,59 @@ pub(crate) async fn handle_session(action: SessionAction) -> anyhow::Result<()> 
                 None => verify_all_mirrors(&store).await,
             }
         }
+        SessionAction::Search { query, top } => {
+            let store = match SessionStore::default_path() {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("[错误] 无法初始化会话存储: {}", e);
+                    return Ok(());
+                }
+            };
+            let opts = sinocode_core::session_search::SearchOptions {
+                top_n: top.max(1),
+                ..Default::default()
+            };
+            let results = sinocode_core::session_search::recall(&store, &query, &opts).await;
+            let stats = sinocode_core::session_search::index_stats();
+            if results.is_empty() {
+                println!(
+                    "未命中「{}」（已索引 {} 个会话 / {} 条消息）",
+                    query, stats.total_sessions, stats.total_messages
+                );
+                return Ok(());
+            }
+            let titles: std::collections::HashMap<String, String> = store
+                .list()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| (m.id, m.title.unwrap_or_else(|| "(无标题)".to_string())))
+                .collect();
+            println!(
+                "跨会话检索「{}」：{} 条命中（索引 {} 个会话 / {} 条消息）\n",
+                query,
+                results.len(),
+                stats.total_sessions,
+                stats.total_messages
+            );
+            for (i, r) in results.iter().enumerate() {
+                let title = titles
+                    .get(&r.session_id)
+                    .cloned()
+                    .unwrap_or_else(|| "(无标题)".to_string());
+                let snippet: String = r
+                    .text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(160)
+                    .collect();
+                println!("{}. [{:.3}] {} — {}", i + 1, r.score, r.session_id, title);
+                println!("   {}（{}）", snippet, r.role);
+                println!("   恢复：sinocode --resume {}", r.session_id);
+            }
+        }
     }
     Ok(())
 }

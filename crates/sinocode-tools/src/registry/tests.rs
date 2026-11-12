@@ -290,6 +290,77 @@ fn get_falls_back_to_mcp_catalog() {
     assert_eq!(t.name, "mcp__Srv__deep");
 }
 
+/// MCP 刷新（reload / 重连 / 健康检查重启）不得造出「幽灵工具」。
+///
+/// 已展开的服务器再次注册时，整批工具逐个命中重名分支。重名分支若加 hash
+/// 后缀，模型清单里就会多出 `mcp__srv__tool__{hash}` —— 而执行器按
+/// `mcp__{server}__{tool}` 三段切分，会把 `tool__{hash}` 当远端工具名发出去，
+/// 远端无此工具，调用必失败；同时 schema 翻倍白占输入 token。
+#[test]
+fn mcp_refresh_does_not_create_ghost_tools() {
+    let registry = ToolRegistry::new();
+    let mk = |n: &str| crate::mcp::McpTool {
+        name: n.to_string(),
+        description: "工具".to_string(),
+        input_schema: serde_json::json!({"type": "object"}),
+    };
+    registry.register_mcp_tools_deferred(vec![mk("search"), mk("extract")], "srv");
+    registry.expand_mcp_server("srv");
+    let before = names_in_order(&registry);
+
+    // 刷新：同一服务器、同一批工具再注册一次
+    registry.register_mcp_tools_deferred(vec![mk("search"), mk("extract")], "srv");
+
+    assert_eq!(
+        names_in_order(&registry),
+        before,
+        "刷新后清单必须逐字不变，不得多出 hash 后缀的幽灵副本"
+    );
+}
+
+/// 真冲突（清洗后同名、远端是两个不同工具）必须两个都保留，且各自可路由。
+///
+/// `get.data` 与 `get data` 都被 sanitize 成 `get_data`。后缀哈希必须让远端名
+/// 参与，否则两个工具撞到同一个后缀、后者覆盖前者；且每个条目都要保留自己的
+/// 远端原始名，执行器才能调对工具。
+#[test]
+fn mcp_name_collision_keeps_both_tools_routable() {
+    let registry = ToolRegistry::new();
+    let mk = |n: &str| crate::mcp::McpTool {
+        name: n.to_string(),
+        description: "工具".to_string(),
+        input_schema: serde_json::json!({"type": "object"}),
+    };
+    registry.register_mcp_tool(mk("get.data"), "srv".to_string());
+    registry.register_mcp_tool(mk("get data"), "srv".to_string());
+
+    let visible = names_in_order(&registry);
+    assert_eq!(visible.len(), 2, "两个冲突工具都要保留: {:?}", visible);
+    let suffixed = visible
+        .iter()
+        .find(|n| n.starts_with("mcp__srv__get_data__"))
+        .expect("第二个工具应带 hash 后缀")
+        .clone();
+
+    assert_eq!(
+        registry
+            .get("mcp__srv__get_data")
+            .and_then(|t| t.mcp_remote_name),
+        Some("get.data".to_string()),
+        "先注册者保留自己的远端名"
+    );
+    assert_eq!(
+        registry.get(&suffixed).and_then(|t| t.mcp_remote_name),
+        Some("get data".to_string()),
+        "后缀变体必须保留自己的远端名，否则调用会打到不存在的工具"
+    );
+
+    // 刷新幂等：真冲突场景重复注册也不得继续堆后缀
+    registry.register_mcp_tool(mk("get.data"), "srv".to_string());
+    registry.register_mcp_tool(mk("get data"), "srv".to_string());
+    assert_eq!(names_in_order(&registry), visible, "刷新不得堆叠后缀");
+}
+
 /// v1.0.440：模型可见的**核心工具清单**护栏（每轮都占输入 token 的那一份）。
 ///
 /// 背景：工具数量历史上从 14 → 99 → 13 → 17 → 14，**每次变动都没有显式确认**，

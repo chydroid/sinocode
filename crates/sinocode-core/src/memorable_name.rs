@@ -118,6 +118,32 @@ pub fn generate_memorable_name_avoiding(session_id: &str, used_names: &[String])
     format!("{}-{:04x}", base_seed, used_names.len())
 }
 
+/// 判断标题是否仍是自动生成的可记忆名称（而非用户自己命名的）。
+///
+/// 落盘时用它区分「随机会话名」与「用户 /name、/save <标题> 设的标题」：
+/// 前者在会话有正文后应被首条用户请求的摘要替换，后者绝不能覆盖。
+/// 同时识别 `generate_memorable_name_avoiding` 的冲突变体
+/// `{形容词}-{动物}-{6hex}-{4hex}`。
+pub fn is_memorable_name(name: &str) -> bool {
+    let mut parts = name.split('-');
+    let (Some(adj), Some(animal), Some(hex)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if !ADJECTIVES.contains(&adj) || !ANIMALS.contains(&animal) {
+        return false;
+    }
+    fn is_hex(s: &str, len: usize) -> bool {
+        s.len() == len && s.chars().all(|c| c.is_ascii_hexdigit())
+    }
+    if !is_hex(hex, 6) {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(extra) => is_hex(extra, 4) && parts.next().is_none(),
+    }
+}
+
 // =============================================================================
 // 单元测试
 // =============================================================================
@@ -202,5 +228,30 @@ mod tests {
         let name = generate_memorable_name(42);
         // 至少包含一个形容词和一个动物
         assert!(ADJECTIVES.iter().any(|adj| name.contains(adj)) || name.split('-').count() >= 3);
+    }
+
+    #[test]
+    fn recognizes_generated_names_including_conflict_variant() {
+        for seed in [0u64, 42, 999999, u64::MAX] {
+            assert!(is_memorable_name(&generate_memorable_name(seed)));
+        }
+        let base = memorable_name_from_session_id("550e8400-e29b-41d4-a716-446655440000");
+        assert!(is_memorable_name(&format!("{base}-0007")));
+    }
+
+    #[test]
+    fn user_titles_are_not_memorable_names() {
+        for title in [
+            "修复 GUI 斜杠命令进队列",
+            "热情-海豚-82f868 的排查记录",
+            "热情-海豚",
+            "热情-海豚-82f86",
+            "热情-海豚-82f86g",
+            "热情-河马-82f868",
+            "clever-otter-abc123-extra-bit",
+            "",
+        ] {
+            assert!(!is_memorable_name(title), "不应被当成随机名：{title}");
+        }
     }
 }

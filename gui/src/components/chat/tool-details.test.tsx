@@ -1,6 +1,5 @@
 import { describe, it, expect } from "vitest";
 import { render, screen } from "@testing-library/react";
-import React from "react";
 import { I18nProvider } from "../../i18n";
 import { ToolDetailSlotView, registerToolDetailRenderer } from "./tool-details";
 import type { ToolCallDisplayItem } from "../../utils/chatTransformers";

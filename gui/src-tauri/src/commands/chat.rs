@@ -26,6 +26,15 @@ use crate::persistence::{
 };
 use crate::AppState;
 
+/// 本地执行完毕的斜杠命令的返回值。
+///
+/// 这类命令在后端同步处理完就 return，没有 Agent 轮次、也不会有 `done` 事件。
+/// 前端必须据此立刻复位运行态：否则 `isRunning` 永远停在 true，下一条输入
+/// （含另一个 / 命令）会被当成「运行中的新指令」塞进排队队列。
+fn slash_handled(session_id: &str) -> String {
+    format!("slash:{session_id}")
+}
+
 #[tauri::command]
 pub(crate) async fn send_message(
     state: tauri::State<'_, Arc<AppState>>,
@@ -753,12 +762,12 @@ pub(crate) async fn send_message(
                          （界面中的历史消息保留供回看；如需视觉上全新的对话，请用「新对话」按钮。）"
                             .to_string(),
                     );
-                    return Ok(session_id);
+                    return Ok(slash_handled(&session_id));
                 }
                 SlashCommand::Save => {
                     persist_messages_now(state.clone(), &session_id).await;
                     emit_system_event(&app_handle, &session_id, "✅ 会话已保存。".to_string());
-                    return Ok(session_id);
+                    return Ok(slash_handled(&session_id));
                 }
                 SlashCommand::Export => {
                     match export_session_to_file(state.clone(), &session_id, &args).await {
@@ -775,7 +784,7 @@ pub(crate) async fn send_message(
                     }
                     // v1.0.460 清理漏网：真实导出后必须 return，否则控制流落到
                     // build_slash_prompt，把「请将当前会话导出为…」的假提示词发给模型
-                    return Ok(session_id);
+                    return Ok(slash_handled(&session_id));
                 }
                 SlashCommand::Rewind => {
                     let arg = args.trim().to_lowercase();
@@ -811,7 +820,7 @@ pub(crate) async fn send_message(
                             ),
                         }
                     }
-                    return Ok(session_id);
+                    return Ok(slash_handled(&session_id));
                 }
                 SlashCommand::Undo => {
                     let text = match state.executor.undo_last().await {
@@ -819,7 +828,7 @@ pub(crate) async fn send_message(
                         Err(e) => format!("❌ 撤销失败：{}", e),
                     };
                     emit_system_event(&app_handle, &session_id, text);
-                    return Ok(session_id);
+                    return Ok(slash_handled(&session_id));
                 }
                 SlashCommand::Redo => {
                     let text = match state.executor.redo_last().await {
@@ -827,7 +836,7 @@ pub(crate) async fn send_message(
                         Err(e) => format!("❌ 重做失败：{}", e),
                     };
                     emit_system_event(&app_handle, &session_id, text);
-                    return Ok(session_id);
+                    return Ok(slash_handled(&session_id));
                 }
                 SlashCommand::Compact => {
                     // 复用 compress_context 同一路径：运行中入队软中断，空闲直接压缩
@@ -849,7 +858,7 @@ pub(crate) async fn send_message(
                         Err(e) => format!("❌ 压缩失败：{}", e),
                     };
                     emit_system_event(&app_handle, &session_id, text);
-                    return Ok(session_id);
+                    return Ok(slash_handled(&session_id));
                 }
                 SlashCommand::Goal => {
                     // 目标条件注册到 AppState（构造 AgentLoop 时应用，见上方
@@ -884,7 +893,7 @@ pub(crate) async fn send_message(
                         },
                     };
                     emit_system_event(&app_handle, &session_id, text);
-                    return Ok(session_id);
+                    return Ok(slash_handled(&session_id));
                 }
                 SlashCommand::Cost => {
                     // 消费账本是本地数据，直接回显——此前走提示词增强把账本
@@ -910,7 +919,7 @@ pub(crate) async fn send_message(
                         sinocode_models::provider_activity::summary_text()
                     };
                     emit_system_event(&app_handle, &session_id, format!("💰 {}", text));
-                    return Ok(session_id);
+                    return Ok(slash_handled(&session_id));
                 }
                 SlashCommand::Progress if slash_local_name(&message) == "status" => {
                     // 用户打的是 `/status`：目录里它是本地读取（TUI/REPL 也直接展示状态），
@@ -918,7 +927,7 @@ pub(crate) async fn send_message(
                     // `/progress` 仍走提示词那条路——它是 GUI 的进度仪表盘提示，不是同一个东西。
                     let text = crate::commands::slash::status_text(&state).await;
                     emit_system_event(&app_handle, &session_id, text);
-                    return Ok(session_id);
+                    return Ok(slash_handled(&session_id));
                 }
                 SlashCommand::Custom(name) => {
                     // 命令目录里的名字（TUI/REPL 同名）先走 GUI 分发；GUI 还没接入
@@ -935,7 +944,7 @@ pub(crate) async fn send_message(
                         .await,
                         crate::commands::slash::Outcome::Handled
                     ) {
-                        return Ok(session_id);
+                        return Ok(slash_handled(&session_id));
                     }
                     // GUI 侧加载与 CLI 同源的自定义命令（.sinocode/commands、
                     // .claude/commands 等）。此前 GUI 把「执行自定义命令 /xxx」
@@ -964,7 +973,7 @@ pub(crate) async fn send_message(
                                 &session_id,
                                 crate::commands::slash::unknown_command_notice(name),
                             );
-                            return Ok(session_id);
+                            return Ok(slash_handled(&session_id));
                         }
                     }
                 }

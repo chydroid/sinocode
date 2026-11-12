@@ -637,6 +637,7 @@ impl ToolRegistry {
             risk,
         )
         .with_parameters(tool.input_schema.clone())
+        .with_mcp_remote_name(tool.name.clone())
         .with_parallelizable(true) // MCP 工具默认可并发
     }
 
@@ -663,67 +664,82 @@ impl ToolRegistry {
             .any(|s| s == &key)
     }
 
-    /// 把一组工具放进活跃表（重复名跳过），并登记「中途上线」尾部追加
-    ///
-    /// 返回本次真正进入可见清单的工具。`deferred_generation` 变化时 +1，
-    /// agent 侧 `sync_deferred_tools` 据此把新工具补进模型清单。
-    /// 生成 8 位 hash 后缀（与 Pi 一致）：用 DefaultHasher 对 tool.name + server_name 取 8 hex 字符
-    fn mcp_name_hash(tool_name: &str, server_name: &str) -> String {
+    /// 生成 8 位 hash 后缀（与 Pi 一致）：DefaultHasher 对注册名 + 远端原始工具名取 8 hex。
+    /// 远端名必须参与哈希，否则清洗后同名的两个工具会撞到同一个后缀、后者覆盖前者。
+    fn mcp_name_hash(registered_name: &str, remote_name: &str) -> String {
         let mut hasher = DefaultHasher::new();
-        server_name.hash(&mut hasher);
-        tool_name.hash(&mut hasher);
+        remote_name.hash(&mut hasher);
+        registered_name.hash(&mut hasher);
         let h = hasher.finish();
         format!("{:08x}", h as u32)
     }
 
+    /// 把一组工具放进活跃表（同一工具重复注册跳过），并登记「中途上线」尾部追加
+    ///
+    /// 返回本次真正进入可见清单的工具。`deferred_generation` 变化时 +1，
+    /// agent 侧 `sync_deferred_tools` 据此把新工具补进模型清单。
     fn activate_mcp_tools(&self, tools: Vec<Tool>) -> Vec<Tool> {
         let mut activated = Vec::new();
         for tool in tools {
             let name = tool.name.clone();
             let category = tool.category.clone();
-            if self.contains(&name) {
-                // §9-6：重名不再静默跳过，加 8 位 hash 后缀保留两个冲突工具
-                let suffix = Self::mcp_name_hash(&name, &name);
-                let disambiguated = format!("{}__{}", name, suffix);
-                let mut dedup = tool.clone();
-                dedup.name = disambiguated.clone();
-                self.tools
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(disambiguated.clone(), dedup.clone());
-                self.category_index
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .entry(category)
-                    .or_default()
-                    .push(disambiguated.clone());
-                self.mark_late_arrival(&disambiguated);
+
+            // 身份 = 注册名 + 远端工具名。注册名相同且远端名相同 = 同一工具重复
+            // 注册（刷新 / 重连 / 健康检查重启），跳过即可 —— 加后缀会造出模型
+            // 可见但调用必失败的幽灵副本，还白占一份 schema 的输入 token。
+            let registered_name = if self.contains(&name) {
+                if self.mcp_remote_name_of(&name) == tool.mcp_remote_name {
+                    continue;
+                }
+                // §9-6：真冲突（清洗后同名但远端是两个不同工具）才加 8 位 hash
+                // 后缀。后缀取远端名参与哈希，两个冲突工具才不会撞到同一个后缀。
+                let remote = tool.mcp_remote_name.as_deref().unwrap_or(&name);
+                let disambiguated = format!("{}__{}", name, Self::mcp_name_hash(&name, remote));
+                if self.contains(&disambiguated)
+                    && self.mcp_remote_name_of(&disambiguated) == tool.mcp_remote_name
+                {
+                    continue;
+                }
                 tracing::warn!(
-                    "MCP 工具 '{}' 重名，已加 hash 后缀 '{}' 注册",
+                    "MCP 工具 '{}' 重名（远端 '{}'），已加 hash 后缀 '{}' 注册",
                     name,
+                    remote,
                     disambiguated
                 );
-                activated.push(dedup);
+                disambiguated
             } else {
-                self.tools
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(name.clone(), tool.clone());
-                self.category_index
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .entry(category)
-                    .or_default()
-                    .push(name.clone());
-                // v1.0.454：MCP 工具（含懒连接上线）视为「中途上线」，追加在可见清单尾部。
-                self.mark_late_arrival(&name);
-                activated.push(tool);
-            }
+                name
+            };
+
+            let mut registered = tool;
+            registered.name = registered_name.clone();
+            self.tools
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(registered_name.clone(), registered.clone());
+            self.category_index
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(category)
+                .or_default()
+                .push(registered_name.clone());
+            // v1.0.454：MCP 工具（含懒连接上线）视为「中途上线」，追加在可见清单尾部。
+            self.mark_late_arrival(&registered_name);
+            activated.push(registered);
         }
         if !activated.is_empty() {
             self.deferred_generation.fetch_add(1, Ordering::SeqCst);
         }
         activated
+    }
+
+    /// 取已注册工具登记的 MCP 远端原始名（非 MCP 工具为 None）
+    fn mcp_remote_name_of(&self, name: &str) -> Option<String> {
+        self.tools
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .and_then(|t| t.mcp_remote_name.clone())
     }
 
     /// 把 MCP 工具登记进按需目录（目录是完整索引，含已展开服务器）
@@ -735,7 +751,11 @@ impl ToolRegistry {
                 raw_name: raw_name.to_string(),
                 tools: Vec::new(),
             });
-        if !entry.tools.iter().any(|t| t.name == tool.name) {
+        if !entry
+            .tools
+            .iter()
+            .any(|t| t.name == tool.name && t.mcp_remote_name == tool.mcp_remote_name)
+        {
             entry.tools.push(tool);
         }
     }
@@ -753,15 +773,10 @@ impl ToolRegistry {
     pub fn register_mcp_tool(&self, tool: McpTool, server_name: String) {
         let registered = Self::build_mcp_tool(&tool, &server_name);
         let key = crate::types::sanitize_tool_name(&server_name);
-
-        // 忽略名称冲突（MCP 工具可能重复注册）
-        if self.contains(&registered.name) {
-            tracing::debug!("MCP 工具 '{}' 已注册，跳过重复注册", registered.name);
-            self.mark_mcp_expanded(&key);
-            return;
-        }
-
         let name = registered.name.clone();
+
+        // 重复注册与真冲突都由 activate_mcp_tools 按「注册名 + 远端名」统一判定，
+        // 这里不再提前跳过 —— 提前跳过会把真冲突也一并吞掉。
         self.catalog_merge(&key, &server_name, registered.clone());
         self.activate_mcp_tools(vec![registered]);
         // eager 注册 = 该服务器在用 → 展开态登记（refresh 后保持可见）

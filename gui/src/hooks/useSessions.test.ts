@@ -27,13 +27,13 @@ const mockSessions: SessionMetadata[] = [
 
 describe("useSessions", () => {
   beforeEach(() => {
-    mockInvoke((cmd: string, args?: Record<string, unknown>) => {
+    mockInvoke((cmd: string, args?: unknown) => {
       if (cmd === "list_sessions") return Promise.resolve(mockSessions);
       if (cmd === "delete_session") return Promise.resolve(undefined);
       if (cmd === "search_sessions") return Promise.resolve([mockSessions[0]]);
       if (cmd === "get_session") {
         // branchSession 内部会先调用 branch_session 再调用 get_session 与 loadSessions
-        const id = (args?.id as string) || "session-1";
+        const id = ((args as Record<string, unknown> | undefined)?.id as string) || "session-1";
         return Promise.resolve({ id, messages: [] });
       }
       if (cmd === "export_session") return Promise.resolve("exported content");

@@ -246,6 +246,14 @@ pub struct Tool {
     /// web_fetch / run_subagents_parallel / 会话历史工具）。
     #[serde(default)]
     pub deferred: bool,
+
+    /// MCP 工具的**远端原始工具名**（仅 MCP 类别有值）。
+    ///
+    /// 注册名是 `mcp__{清洗后服务器名}__{清洗后工具名}`，清洗会把不同远端名压成
+    /// 同一个注册名，重名时还会追加 hash 后缀。执行器必须按本字段回远端调用：
+    /// 从注册名反推会把清洗结果/后缀当成远端工具名，远端无此工具，调用必失败。
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub mcp_remote_name: Option<String>,
 }
 
 /// 默认工具超时时间（秒）
@@ -281,7 +289,14 @@ impl Tool {
             usage_guidelines: Vec::new(),
             hidden_from_llm: false,
             deferred: false,
+            mcp_remote_name: None,
         }
+    }
+
+    /// 登记 MCP 远端原始工具名（执行器回远端调用时的唯一权威）
+    pub fn with_mcp_remote_name(mut self, remote_name: impl Into<String>) -> Self {
+        self.mcp_remote_name = Some(remote_name.into());
+        self
     }
 
     /// 对 LLM 隐藏此工具（渐进式废弃场景：executor 保留兼容但 LLM 看不到）

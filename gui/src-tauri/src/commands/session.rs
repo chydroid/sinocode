@@ -307,7 +307,10 @@ pub(crate) async fn delete_session(
         .map_err(|e| e.to_string())
 }
 
-/// 搜索会话
+/// 搜索会话：标题/ID 精确匹配 + 消息正文语义召回
+///
+/// 只匹配标题时，用户搜「上次那个压缩 bug」往往搜不到——标题里根本没有这些词。
+/// 语义命中排在精确匹配之后、按 id 去重、封顶 10 条，避免低相关结果刷屏。
 #[tauri::command]
 pub(crate) async fn search_sessions(
     state: tauri::State<'_, Arc<AppState>>,
@@ -319,8 +322,20 @@ pub(crate) async fn search_sessions(
         .await
         .map_err(|e| e.to_string())?;
 
+    let to_front = |m: &sinocode_core::session_store::SessionMetadata| SessionMetadataFront {
+        id: m.id.clone(),
+        title: m.title.clone(),
+        created_at: m.created_at.to_rfc3339(),
+        updated_at: m.updated_at.to_rfc3339(),
+        status: format!("{:?}", m.status),
+        message_count: m.message_count,
+        model: m.model.clone(),
+        parent_session_id: m.parent_session_id.clone(),
+        project_folder: project_folder_of(m),
+    };
+
     let query_lower = query.to_lowercase();
-    let filtered: Vec<SessionMetadataFront> = metadata_list
+    let mut filtered: Vec<SessionMetadataFront> = metadata_list
         .iter()
         .filter(|m| {
             m.title
@@ -329,18 +344,29 @@ pub(crate) async fn search_sessions(
                 .unwrap_or(false)
                 || m.id.to_lowercase().contains(&query_lower)
         })
-        .map(|m| SessionMetadataFront {
-            id: m.id.clone(),
-            title: m.title.clone(),
-            created_at: m.created_at.to_rfc3339(),
-            updated_at: m.updated_at.to_rfc3339(),
-            status: format!("{:?}", m.status),
-            message_count: m.message_count,
-            model: m.model.clone(),
-            parent_session_id: m.parent_session_id.clone(),
-            project_folder: project_folder_of(m),
-        })
+        .map(&to_front)
         .collect();
+
+    if !query.trim().is_empty() {
+        let opts = sinocode_core::session_search::SearchOptions {
+            top_n: 20,
+            ..Default::default()
+        };
+        let hits = sinocode_core::session_search::recall(&state.session_store, &query, &opts).await;
+        let mut known: std::collections::HashSet<String> =
+            filtered.iter().map(|m| m.id.clone()).collect();
+        let mut added = 0usize;
+        for hit in hits {
+            if added >= 10 || known.contains(&hit.session_id) {
+                continue;
+            }
+            if let Some(m) = metadata_list.iter().find(|m| m.id == hit.session_id) {
+                known.insert(m.id.clone());
+                filtered.push(to_front(m));
+                added += 1;
+            }
+        }
+    }
 
     Ok(filtered)
 }

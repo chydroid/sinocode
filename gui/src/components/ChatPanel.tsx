@@ -4202,9 +4202,13 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                         <button
                           type="button"
                           onClick={() => handleInterject(s)}
-                          disabled={!agent.isRunning}
+                          disabled={!agent.isRunning || s.text.trimStart().startsWith("/")}
                           className="px-1.5 py-0.5 rounded text-2xs text-accent hover:bg-accent/15 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-                          title="插话：立即发送给正在执行的任务"
+                          title={
+                            s.text.trimStart().startsWith("/")
+                              ? "斜杠命令是端上操作，不能插话给模型；本轮结束后按命令执行"
+                              : "插话：立即发送给正在执行的任务"
+                          }
                         >
                           插话
                         </button>

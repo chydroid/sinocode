@@ -1,8 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, cleanup } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { ErrorBoundary } from "./ErrorBoundary";
 
-function ThrowOnRender({ error }: { error: Error }) {
+// 只抛不返回的组件：推断出的 never 不被 JSX 接受，显式标注返回类型
+function ThrowOnRender({ error }: { error: Error }): ReactNode {
   throw error;
 }
 

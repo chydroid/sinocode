@@ -6,7 +6,182 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.570] — 2026-11-12（待发布）
+
+> 本轮为「对照 `D:\develop\pi` 找差距并执行」批次。范围由用户选定四档全做：
+> P0 缺陷 + 参数容错 + 工程门禁 + 跨会话检索；验证走完整质量门。
+> 对标结论与剩余缺口见 `docs/pi-benchmark-deep-dive-2026-10-24.md` 本批小节。
+
+### 修复：MCP 刷新造出「幽灵工具」——上一轮对标 Pi 的去重特性反噬（§9.49）
+
+**这是上一轮 §9-6「MCP 工具名注册期去歧义」引入的回归**。本轮先写红测试实证、再修：
+
+- **现象**：已展开的 MCP 服务器每次刷新（reload / 重连 / 健康检查重启）后，模型可见
+  清单里每个工具都多出一个带 hash 后缀的副本。红测试实测输出：
+  `["search_tools","mcp__srv__search","mcp__srv__extract","mcp__srv__search__68e110ac","mcp__srv__extract__87542ccb"]`
+  —— schema 翻倍白占输入 token，且调用必失败。
+- **根因一（身份判定错）**：`registry/mod.rs::activate_mcp_tools` 把「注册名已存在」
+  一律当冲突。刷新时同名同工具是**重复注册**而非冲突，于是整批工具逐个被加后缀。
+  eager 路径 `register_mcp_tool` 另有一道 `contains()` 提前跳过，两条路径口径不一致。
+- **根因二（后缀不可路由）**：执行器 `execute_mcp_tool` 按 `mcp__{server}__{tool}`
+  三段切分（`splitn(3,"__")`），把 `tool__{hash}` 原样当远端工具名发出去——远端无此
+  工具。后缀哈希还只拿注册名做输入（`mcp_name_hash(&name,&name)`），两个真冲突工具
+  会撞到同一个后缀、后者覆盖前者。该特性此前**零测试**。
+- **修法**：
+  1. `Tool` 新增 `mcp_remote_name`（远端原始工具名，`build_mcp_tool` 登记），成为
+     执行器回远端调用的**唯一权威**；执行器不再从注册名反推。
+  2. 身份改为「注册名 + 远端名」：相同即重复注册 → 跳过（刷新幂等）；不同才是真
+     冲突 → 加后缀，且哈希纳入远端名，两个冲突工具各得其所。两条注册路径统一走
+     这一处判定，eager 的提前跳过删除。
+  3. `catalog_merge` 去重同口径改为比「注册名 + 远端名」。
+- **回归测试**：`mcp_refresh_does_not_create_ghost_tools`（刷新后清单逐字不变）、
+  `mcp_name_collision_keeps_both_tools_routable`（`get.data` / `get data` 清洗后同名，
+  两个都保留、各自远端名不丢、刷新不堆后缀）、
+  `test_mcp_suffixed_name_routes_to_remote_tool_name`（执行器边界：后缀名的错误文案
+  里是远端原名，不含后缀）。
+
+### 新增：工具参数类型强制转换（coerce），少一轮「校验失败 → 模型重发」（§9.50）
+
+对标 Pi `packages/schema/src/coerce.ts`（两趟：先丢可选 null，再按类型还原）。
+此前 `validation.rs` 已有编译缓存 + 严格/宽松策略 + 结构化错误，但**没有任何类型
+容错**——国内模型常把数字/布尔写成字符串、把数组写成单值，一律判校验失败。
+
+- **规则**：字符串 → integer/number（trim、整值浮点串 `"7.0"` 也算整数）、字符串/数字
+  → boolean（`true/false/1/0`）、数字/布尔 → string、单值 → 数组（按 items schema
+  递归还原成员）、可选且 schema 不接受 null 的属性 → 丢弃。递归进对象属性与数组
+  成员，深度上限 32；`$ref` 子树不在本地解析，原样保留交校验判定。
+- **与 Pi 的有意偏差**：required 字段的 null **不**静默转成 `0`/`""`/`false`——那会把
+  「模型没给值」变成「给了个 0」，属静默改语义；这里保留 null 交校验报错。
+- **接线位置**：`execute_inner` 的参数归一阶段（与 `todo_write`/`write_file`/`edit_file`
+  既有归一同口径），在 schema 校验与权限判定**之前**；无改动时返回 `None`，沿用原
+  参数，校验失败文案仍反映模型真实发送的内容。`tool_def` 查询上移复用，不新增一次
+  注册表读。
+- **安全护栏**：路径类参数（`PATH_ARG_KEYS`）**不做单值→数组包装**。审批与沙箱按
+  `as_str` 提取路径目标，包装后受保护路径 / 沙箱外绝对路径检查就看不到目标。内置
+  工具的路径键都声明为 string 走不到这里，但 MCP 工具的 schema 来自外部进程，可能
+  把 path 声明成 array——此时宁可校验失败（fail closed）。
+- **既有护栏的口径更新**：`todo_write_validates_args_at_the_right_layer` 原断言
+  `{"todos":"abc"}` 报「/todos 不是 array」；coerce 后先包成 `["abc"]`，改报
+  「/todos/0 不是 object」——**仍是 schema 层拦下**，分层契约不变，断言据此更新，
+  并补一条正向用例（单个任务对象漏了数组括号 → 包装后直接执行成功）。
+- **测试**：`validation` 新增 14 项（各类型还原、不可还原时原样保留、元组不包装、
+  可选/必填 null 区别、schema 接受 null 时不丢、嵌套递归、no-op 返回 None、`$ref`
+  跳过、端到端还原后通过校验、路径护栏逐键覆盖）。
+
+### 新增：跨会话语义检索接线——704 行模块从「只有清理钩子」到三端可用（§9.51）
+
+`session_search.rs` 自述「部分接入（仅清理钩子，核心检索未启用）」，全仓只有
+`delete_session` 调过 `clear_session_index`。本轮把写入侧与读取侧都接上：
+
+- **写入侧**：`session_store::save_data_locked`（GUI/TUI/REPL 共用落盘入口）每次保存
+  调 `index_session_incremental`，**只嵌入新增尾部**（每轮全量重嵌是 O(n²)）；消息数
+  变少（压缩/回退/分支）时整体重建，不留孤儿条目。`warm_from_store` 在检索前按更新
+  时间补齐最近 `DEFAULT_WARM_SESSIONS = 100` 个历史会话，已索引的跳过（幂等）。
+- **读取侧**：CLI 新增 `sinocode session search <检索词> [--top N]`；TUI 新增
+  `/recall <检索词>`（进 `slash_catalog` 单一事实源，help/补全/分发同源）；GUI
+  `search_sessions` 在标题/ID 精确匹配之外**并集**语义召回（排在精确匹配之后、按 id
+  去重、封顶 10 条），前端无需改动即可搜到「标题里没有那些词」的会话。
+- **口径如实**：嵌入后端是本地 TF-IDF + 特征哈希（`sinocode_models::embedding`，
+  512 维），**无需网络与外部模型**；索引是**进程内内存态**，不落盘、不跨进程共享。
+  模块头部的「未启用」警示改为如实描述接线状态与这两条边界。
+- **测试**：新增 5 项（增量只嵌尾部 + 重复落盘幂等、历史变短整体重建、权威消息转换
+  跳过 system/空白、**端到端**：临时目录真实 `SessionStore` 落盘 → 标题刻意不含检索
+  词 → `recall` 按正文命中、空查询不触发预热）。
+
+### 工程门禁补齐：前端类型/测试进 CI 与发布预检、产物 SHA256、棘轮接线、evals JSON（§9.52）
+
+对照 Pi 的 `check-*` 脚本纪律，补本项目真正缺的门禁（不照抄清单）：
+
+- **前端 typecheck 门禁**：新增 `gui/tsconfig.typecheck.json` 与 `npm run typecheck`。
+  此前 `tsconfig.json` 把 `*.test.ts(x)` 排除在 build 的 tsc 之外，**37 个测试文件的
+  类型错从来无人检查**。接上门禁后实测暴露 42 个错误，本轮全部修掉：
+  - **产品类型缺口 2 处**：`ToolCallDisplayItem.tool_args` 与 `AgentStreamEvent.tool_args`
+    声明为 `Record<string, unknown>`，但运行时早就处理 JSON 字符串形态
+    （`chatTransformers.ts` 的 `toolArgsObject` / `parseToolArgs`）——类型比实现窄，
+    放宽为 `Record<string, unknown> | string`；`has_tool_calls` 后端
+    `InferenceComplete` 一直在发、前端类型缺失，补上并让测试的 `makeEvent` 透传。
+  - **测试缺陷**：`tool_call_start` 拼错（真实事件名是 `tool_call_started`，该断言
+    从未命中真实事件）、`timestamp: 1` 数字赋给 string 字段、联合类型未收窄即读
+    `.status`/`.timestamp`/`.content`、`mockInvoke` 处理器参数逆变不匹配、
+    只抛不返回的组件未标注返回类型、3 处未使用变量/导入。
+  - 新增 `@types/node` devDependency（测试用 `node:fs`/`__dirname`/`process`）。
+- **CI**：新增 `gui-checks` job（`npm ci` + typecheck + vitest，Ubuntu 快反馈，与只在
+  Windows 跑 `tauri build` 的 `gui-build` 分开）；新增 `file-size` job（pwsh 跑体积
+  棘轮）；`gui-build` 与 `release.yml` 的 `npm install` 改 `npm ci`（锁文件精确复现）；
+  evals job 上传 JSON 报告 artifact。
+- **发布预检**（`scripts/publish.ps1`）：新增前端 `npm run typecheck` + `npm run test`、
+  源码体积棘轮（脚本本体早已存在但**未接任何门禁**）；产物生成 **SHA256SUMS.txt**
+  并作为第三个附件上传（`verify_release.py` 早有 sha256 比对能力，发布侧却从不产出
+  校验和）。校验和落在 bundle 目录而非 CLI zip 的打包源目录，避免被打进 zip 且让
+  zip 自身哈希失效；幂等续传与传后复核同步纳入第三个附件。
+- **evals JSON 落盘**：`EvalReport::to_json()` 此前**零调用方**。`run_offline` 现在
+  同时写 `target/evals-report.json`（可用 `SINOCODE_EVAL_REPORT_JSON` 覆盖），供 CI
+  artifact 与跨提交基线比对；写盘失败只告警，不改变由断言决定的退出码。
+- **未做（如实登记）**：`cargo deny`/`deny.toml`、cargo `--locked`、前端 eslint
+  （引入新 linter 会产生大量存量噪音，本轮只做类型与测试门禁）、evals JSON 的 CI
+  基线自动比对（报告已落盘，比对逻辑另立项）。
+
+### 验证
+
+- `cargo test -p sinocode-tools --lib` **681 通过 / 0 失败**（1 ignored）。
+- `cargo test --workspace --lib --bins` **4378 通过 / 0 失败**（1 ignored）：
+  cli 460 / core 2391 / gui 72 / models 381 / plugins 256 / sandbox 92 / server 42 /
+  tools 681 / watchdog 3（evals 的 harness 测试在 `tests/` 集成目标，另跑见下）。
+- `cargo clippy --workspace --all-targets`：**无 error，本轮新增告警为零**（存量
+  warning 未动，其中 `sinocode-tools` 那条在 `mcp/mod.rs:978`，非本轮文件）。
+- `cargo fmt --all -- --check`：本轮改动文件全部合规；仓库仅剩
+  `crates/sinocode-core/tests/integration/plan_mode_consistency.rs` 一处**非本轮改动**
+  的存量差异，未顺手改（工作树有其他会话在途改动）。
+- 前端 `npm run typecheck` **0 错误**（42 → 0）；`npm run test` **463 通过 / 1 跳过**
+  （36 文件通过 / 1 跳过）；`npx tsc --noEmit`（src）通过。
+- `pwsh scripts/check-file-sizes.ps1`：653 文件 / 14 预警 / **0 超限**。
+- `cargo run -p sinocode-evals --example run_offline`：12 例全绿，JSON 报告落盘
+  （`target/evals-report.json`）；`cargo test -p sinocode-evals` harness **5 通过 / 0 失败**。
+- `npm ci --dry-run` 通过（锁文件与 package.json 同步，CI 的 `npm ci` 可复现）；
+  锁文件已含 Linux 原生可选依赖（`@rollup/rollup-linux-x64-gnu`、`@esbuild/linux-x64`），
+  新增的 Ubuntu `gui-checks` job 不会因跨平台锁文件缺项而红。
+- CLI 真实数据冒烟：`sinocode session search "MCP 工具" --top 3` 索引 95 个会话 /
+  5631 条消息，返回 3 条相关命中（带 score、标题、正文片段与 `--resume` 命令）。
+- `scripts/publish.ps1` 经 PowerShell AST 解析校验语法通过（未执行真实发布）。
+
 ## [1.0.569] — 2026-11-11（待发布）
+
+### 修复：GUI 斜杠命令被当成普通指令排队；会话随机名认不出任务（§9.48）
+
+三个用户实测问题，根因各不相同：
+
+- **GUI 输入 `/命令` 回车后进入「指令排队」而不是执行**（`commands/chat.rs`、
+  `hooks/useAgent.ts`）：本地执行的斜杠命令在后端同步处理完就 `return`，**不发
+  `done` 事件**，而前端 `system` 事件分支只 push 不复位运行态——于是第一条命令
+  执行完后 `isRunning` 永远停在 `true`，下一条输入（含另一个 `/` 命令）撞上
+  `handleSend` 的「运行中 → 进排队队列」分支。修法：12 处本地命令返回统一带
+  `slash:<id>` 标记，前端据此立刻复位 `isRunning`（与既有 `queued:N` 标记同构）。
+  另外排队条上的「插话」对 `/` 开头的条目禁用——插话走 `queue_user_steer`，会把
+  `/resume` 当纯文本注入运行中的 Agent，模型只能照字面回应。Agent 真在推理时
+  命令仍等本轮结束，但保证按命令执行、不会被当文本插话。
+- **TUI `/resume` 会话列表标题只显示 14 个中文字符**（`tui/render.rs`）：截断按
+  显示宽度算，旧值 28 列 = 14 个中文，认不出要恢复哪个会话。改为 40 列（20 个
+  中文 / 40 个英文，即 +6 中文 +12 英文）；整行 81 列仍在 90 列模态框内，无需
+  加宽框体。REPL 内联选择器按**字符**截断（34 字），本来就不缺字，未改。
+- **会话名是「热情-海豚-82f868」这类随机名，看不出是哪个任务**
+  （`memorable_name.rs`、`session_store/mod.rs`、`gui/src-tauri/src/lib.rs`）：
+  随机名此前只在 `title` 为 `None` 时生成，之后永不更新。现在落盘入口
+  （`save_data_locked`，GUI/TUI/REPL 共用）在标题仍是随机名或为空时，改用
+  **首条真实用户请求**的摘要（单行化、48 字符上限）。新增 `is_memorable_name`
+  识别随机名（含冲突变体 `{形容词}-{动物}-{6hex}-{4hex}`），用户 `/name`、
+  `/save <标题>` 命名过的标题一律不覆盖。派生时跳过三类不算用户请求的消息：
+  只承载注入上下文的空消息、一句「继续」的续跑提示（否则会被
+  `is_continuation_session_title` 从列表里过滤掉）、以及本地执行的斜杠命令
+  （`/resume`、`/save`；提示词类如 `/review xxx` 仍算请求，保留）。
+  存量会话由新增的 `SessionStore::backfill_auto_titles()` 在 GUI 启动后台维护
+  任务里补齐（排在超大文件压缩之后，只挑标题仍是随机名且有正文的会话）。
+- **回归测试**：`memorable_name` 新增 2 项（随机名/冲突变体识别、用户标题不误判）；
+  `session_store` 新增 4 项（首条请求派生跳过非请求、落盘改名且不覆盖用户命名、
+  空会话仍回落随机名、启动回填只改随机名且幂等）。
+- **验证**：`cargo test -p sinocode-core --lib` 2386 通过、`cargo test
+  -p sinocode-cli --bins` 459 通过；`cargo check -p sinocode-cli -p sinocode-gui
+  --all-targets` 通过；GUI 前端 `npm run build`（tsc + vite）通过。GUI 交互需人工
+  验收（本机 WebView2 外部参数导致 CDP/UIA 不可用）。
 
 ### 修复：计划模式三套机制真相源分裂，各入口装配点统一派生（§9.47）
 

@@ -1298,8 +1298,10 @@ fn render_session_picker(f: &mut Frame, area: Rect, app: &App) {
         let count = m.message_count;
         let marker = if i == cursor { "▸ " } else { "  " };
         let idx = format!("{:>4}", i + 1);
-        // 标题截断按显示宽度（CJK 占 2 列），给时间/条数留出固定位
-        let title_clip: String = clip_display_width(title, 28);
+        // 标题截断按显示宽度（CJK 占 2 列），给时间/条数留出固定位。
+        // 40 列 = 20 个中文字符，比旧值多 6 个中文（12 个英文）——28 列时
+        // 中文标题只剩 14 字，用户认不出要恢复的是哪个会话。
+        let title_clip: String = clip_display_width(title, 40);
         let row_text = format!(
             "{marker}{idx}  {}  {}  [{:>3} 条]  {}",
             id, time, count, title_clip

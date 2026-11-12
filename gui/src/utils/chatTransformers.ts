@@ -61,7 +61,8 @@ export type ToolCallDisplayItem = {
   type: "tool_call";
   call_id: string;
   tool_name: string;
-  tool_args?: Record<string, unknown>;
+  /** 后端可能发已解析对象，也可能发 JSON 字符串（见 toolArgsObject / parseToolArgs） */
+  tool_args?: Record<string, unknown> | string;
   status: "running" | "success" | "error" | "interrupted";
   /** 工具调用失败时的具体失败原因（后端 ToolCallFinished.error_message 透传）；
    *  为空时表示无法提供原因，前端固定展示"原因未知"（不用路径兜底，R-v1.0.308）。 */

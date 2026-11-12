@@ -289,9 +289,12 @@ export interface AgentStreamEvent {
   session_id?: string;
   content?: string;
   tool_name?: string;
-  tool_args?: Record<string, unknown>;
+  /** 后端可能发已解析对象，也可能发 JSON 字符串 */
+  tool_args?: Record<string, unknown> | string;
   call_id?: string;
   success?: boolean;
+  /** InferenceComplete：本轮是否带工具调用（后端同名事件字段） */
+  has_tool_calls?: boolean;
   duration_ms?: number;
   /** 工具调用失败时后端返回的具体失败原因（来自 ToolCallFinished.error_message） */
   error_message?: string;

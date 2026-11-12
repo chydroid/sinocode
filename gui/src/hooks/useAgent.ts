@@ -600,11 +600,19 @@ export function useAgent() {
     // isRunning 硬兜底。
 
     try {
-      await invoke<string>("send_message", {
+      const result = await invoke<string>("send_message", {
         message,
         model: model || null,
         images: images || null,
       });
+      // 本地执行的斜杠命令：后端同步处理完就返回，没有 Agent 轮次也没有 done
+      // 事件。不复位的话 isRunning 会一直停在 true，下一条输入（含 / 命令）
+      // 被 handleSend 当成「运行中的新指令」塞进排队队列。
+      if (result.startsWith("slash:")) {
+        isRunningRef.current = false;
+        setIsRunning(false);
+        return;
+      }
       // invoke 成功后启动"无事件超时"检测
       // 如果 30 秒内没有收到任何 agent-event，说明后端事件流可能异常
       if (noEventTimerRef.current) clearTimeout(noEventTimerRef.current);

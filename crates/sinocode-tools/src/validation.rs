@@ -239,6 +239,282 @@ impl SchemaValidator {
 }
 
 // =============================================================================
+// 参数类型强制转换（coerce）
+// =============================================================================
+// 对标 Pi `packages/schema/src/coerce.ts`：校验之前先按 schema 做确定性类型还原。
+// 模型（尤其国内 provider）常把数字/布尔写成字符串、把数组写成单值、给可选字段
+// 塞 null —— 这些都能按 schema 无损还原，不该浪费一轮「校验失败 → 模型重发」。
+//
+// 与 Pi 的有意偏差：required 字段的 null **不**静默转成 0 / "" / false。那会把
+// 「模型没给值」变成「给了个 0」，属于静默改语义；这里保留 null 交校验报错。
+// =============================================================================
+
+/// 递归深度上限：防御病态 schema（自引用 / 超深嵌套）把调用栈打爆
+const MAX_COERCE_DEPTH: usize = 32;
+
+/// 按 schema 强制转换参数类型。
+///
+/// 返回 `None` 表示无需改动 —— 调用方沿用原参数，校验失败文案仍反映模型真实
+/// 发送的内容（不把「我们改过的值」当成「模型给的值」回灌）。
+pub fn coerce_args(schema: &Value, args: &Value) -> Option<Value> {
+    let dropped = drop_optional_nulls(schema, args, 0);
+    let mut converted = convert_types(schema, &dropped, 0);
+
+    // 路径类参数不做「单值 → 数组」包装：审批与沙箱的路径提取只认字符串
+    // （`ToolExecutor::PATH_ARG_KEYS` + `as_str`），包装后受保护路径 / 沙箱外
+    // 绝对路径检查就看不到目标了。内置工具的路径键都声明为 string 走不到这里，
+    // 但 MCP 工具的 schema 来自外部进程，可能把 path 声明成 array。
+    // 宁可让 schema 校验失败（fail closed），也不改变安全层看到的形态。
+    if let (Some(orig), Some(out)) = (args.as_object(), converted.as_object_mut()) {
+        for key in crate::executor::ToolExecutor::PATH_ARG_KEYS {
+            let was_string = orig.get(*key).is_some_and(|v| v.is_string());
+            let now_array = out.get(*key).is_some_and(|v| v.is_array());
+            if was_string && now_array {
+                out.insert((*key).to_string(), orig[*key].clone());
+            }
+        }
+    }
+
+    if &converted == args {
+        None
+    } else {
+        Some(converted)
+    }
+}
+
+/// schema 声明的类型列表（`type` 可以是字符串或字符串数组）
+fn declared_types(schema: &serde_json::Map<String, Value>) -> Vec<&str> {
+    match schema.get("type") {
+        Some(Value::String(s)) => vec![s.as_str()],
+        Some(Value::Array(arr)) => arr.iter().filter_map(|v| v.as_str()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn matches_type(value: &Value, ty: &str) -> bool {
+    match ty {
+        "string" => value.is_string(),
+        "number" => value.is_number(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "boolean" => value.is_boolean(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        "null" => value.is_null(),
+        _ => false,
+    }
+}
+
+fn accepts_null(schema: &Value) -> bool {
+    schema
+        .as_object()
+        .map(|o| declared_types(o).contains(&"null"))
+        .unwrap_or(false)
+}
+
+/// `$ref` 子树不在本地解析（缺少根 schema 的 `$defs`），原样保留交校验判定
+fn is_unresolved_ref(schema: &serde_json::Map<String, Value>) -> bool {
+    schema.contains_key("$ref")
+}
+
+/// Pi pass 1：丢弃「可选且 schema 不接受 null」的 null 属性
+fn drop_optional_nulls(schema: &Value, value: &Value, depth: usize) -> Value {
+    if depth >= MAX_COERCE_DEPTH {
+        return value.clone();
+    }
+    let Some(obj) = schema.as_object() else {
+        return value.clone();
+    };
+    if is_unresolved_ref(obj) {
+        return value.clone();
+    }
+
+    if let Some(arr) = value.as_array() {
+        if let Some(items) = obj.get("items").filter(|i| !i.is_array()) {
+            return Value::Array(
+                arr.iter()
+                    .map(|v| drop_optional_nulls(items, v, depth + 1))
+                    .collect(),
+            );
+        }
+        return value.clone();
+    }
+
+    let Some(map) = value.as_object() else {
+        return value.clone();
+    };
+    let Some(props) = obj.get("properties").and_then(|p| p.as_object()) else {
+        return value.clone();
+    };
+    let required: std::collections::HashSet<&str> = obj
+        .get("required")
+        .and_then(|r| r.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+
+    let mut out = map.clone();
+    let mut changed = false;
+    for (key, val) in map {
+        let Some(prop_schema) = props.get(key) else {
+            continue;
+        };
+        if val.is_null() && !required.contains(key.as_str()) && !accepts_null(prop_schema) {
+            out.remove(key);
+            changed = true;
+            continue;
+        }
+        let next = drop_optional_nulls(prop_schema, val, depth + 1);
+        if &next != val {
+            out.insert(key.clone(), next);
+            changed = true;
+        }
+    }
+    if changed {
+        Value::Object(out)
+    } else {
+        value.clone()
+    }
+}
+
+/// Pi pass 2：按声明类型还原标量、单值包成数组、递归进对象/数组成员
+fn convert_types(schema: &Value, value: &Value, depth: usize) -> Value {
+    if depth >= MAX_COERCE_DEPTH {
+        return value.clone();
+    }
+    let Some(obj) = schema.as_object() else {
+        return value.clone();
+    };
+    if is_unresolved_ref(obj) {
+        return value.clone();
+    }
+
+    let types = declared_types(obj);
+    // 已符合声明类型（或未声明类型）：只做结构递归，不动标量
+    if types.is_empty() || types.iter().any(|t| matches_type(value, t)) {
+        return convert_structural(obj, value, depth);
+    }
+
+    // 数组：单值包一层。tuple（`prefixItems` / 数组式 `items`）语义是定长元组，
+    // 包装会改变元数，Pi 同样不包。
+    if types.contains(&"array") && !value.is_array() {
+        let is_tuple = obj.contains_key("prefixItems")
+            || obj.get("items").map(|i| i.is_array()).unwrap_or(false);
+        if !is_tuple {
+            let inner = match obj.get("items") {
+                Some(item_schema) => convert_types(item_schema, value, depth + 1),
+                None => value.clone(),
+            };
+            return Value::Array(vec![inner]);
+        }
+    }
+
+    for ty in &types {
+        if let Some(converted) = coerce_scalar(value, ty) {
+            return converted;
+        }
+    }
+    value.clone()
+}
+
+/// 递归进已声明的对象属性与数组成员（值本身类型已正确时走这里）
+fn convert_structural(
+    schema: &serde_json::Map<String, Value>,
+    value: &Value,
+    depth: usize,
+) -> Value {
+    if let (Some(props), Some(map)) = (
+        schema.get("properties").and_then(|p| p.as_object()),
+        value.as_object(),
+    ) {
+        let mut out = map.clone();
+        let mut changed = false;
+        for (key, val) in map {
+            if let Some(prop_schema) = props.get(key) {
+                let next = convert_types(prop_schema, val, depth + 1);
+                if &next != val {
+                    out.insert(key.clone(), next);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            return Value::Object(out);
+        }
+    }
+
+    if let (Some(items), Some(arr)) = (
+        schema.get("items").filter(|i| !i.is_array()),
+        value.as_array(),
+    ) {
+        let mut out = Vec::with_capacity(arr.len());
+        let mut changed = false;
+        for val in arr {
+            let next = convert_types(items, val, depth + 1);
+            if &next != val {
+                changed = true;
+            }
+            out.push(next);
+        }
+        if changed {
+            return Value::Array(out);
+        }
+    }
+
+    value.clone()
+}
+
+/// 标量还原：只在能无损表达目标类型时返回 Some
+fn coerce_scalar(value: &Value, target: &str) -> Option<Value> {
+    match target {
+        "integer" | "number" => {
+            if let Some(b) = value.as_bool() {
+                return Some(Value::from(if b { 1 } else { 0 }));
+            }
+            let text = value.as_str()?.trim();
+            if text.is_empty() {
+                return None;
+            }
+            if target == "integer" {
+                if let Ok(i) = text.parse::<i64>() {
+                    return Some(Value::from(i));
+                }
+                // "5.0" 这类整值浮点串也算整数
+                let f = text.parse::<f64>().ok()?;
+                if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64
+                {
+                    return Some(Value::from(f as i64));
+                }
+                return None;
+            }
+            let f = text.parse::<f64>().ok()?;
+            if f.is_finite() {
+                serde_json::Number::from_f64(f).map(Value::Number)
+            } else {
+                None
+            }
+        }
+        "boolean" => match value {
+            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => Some(Value::Bool(true)),
+                "false" | "0" => Some(Value::Bool(false)),
+                _ => None,
+            },
+            Value::Number(n) => match n.as_i64() {
+                Some(1) => Some(Value::Bool(true)),
+                Some(0) => Some(Value::Bool(false)),
+                _ => None,
+            },
+            _ => None,
+        },
+        "string" => match value {
+            Value::Number(n) => Some(Value::String(n.to_string())),
+            Value::Bool(b) => Some(Value::String(b.to_string())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// =============================================================================
 // 单元测试
 // =============================================================================
 
@@ -439,5 +715,215 @@ mod tests {
         let text = SchemaValidator::format_errors("todo_write", &result).unwrap();
         assert!(!text.contains(": :"), "不得出现孤立冒号，实际: {text}");
         assert!(text.contains("\"todos\" is a required property"));
+    }
+
+    // ── 参数类型强制转换（coerce）──
+
+    fn coerce_schema() -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "count": { "type": "integer" },
+                "ratio": { "type": "number" },
+                "recursive": { "type": "boolean" },
+                "paths": { "type": "array", "items": { "type": "string" } }
+            },
+            "required": ["path"]
+        })
+    }
+
+    #[test]
+    fn coerce_string_to_integer_and_number() {
+        let out = coerce_args(
+            &coerce_schema(),
+            &serde_json::json!({"path": "a.txt", "count": "42", "ratio": "1.5"}),
+        )
+        .expect("应发生转换");
+        assert_eq!(out["count"], serde_json::json!(42));
+        assert_eq!(out["ratio"], serde_json::json!(1.5));
+    }
+
+    #[test]
+    fn coerce_integral_float_string_to_integer() {
+        let out = coerce_args(
+            &coerce_schema(),
+            &serde_json::json!({"path": "a.txt", "count": " 7.0 "}),
+        )
+        .expect("整值浮点串应还原为整数");
+        assert_eq!(out["count"], serde_json::json!(7));
+    }
+
+    #[test]
+    fn coerce_leaves_non_numeric_string_alone() {
+        // 还原不了就原样保留，让校验给出精确错误，不静默改成 0
+        let args = serde_json::json!({"path": "a.txt", "count": "not-a-number"});
+        assert!(coerce_args(&coerce_schema(), &args).is_none());
+        let v = SchemaValidator::new();
+        assert!(!v
+            .validate_params("read_file", &coerce_schema(), &args)
+            .is_ok());
+    }
+
+    #[test]
+    fn coerce_string_to_boolean() {
+        for (text, expected) in [("true", true), ("FALSE", false), ("1", true), ("0", false)] {
+            let out = coerce_args(
+                &coerce_schema(),
+                &serde_json::json!({"path": "a.txt", "recursive": text}),
+            )
+            .unwrap_or_else(|| panic!("{text} 应被还原"));
+            assert_eq!(out["recursive"], serde_json::json!(expected));
+        }
+    }
+
+    #[test]
+    fn coerce_number_to_string() {
+        let out = coerce_args(
+            &coerce_schema(),
+            &serde_json::json!({"path": 123, "count": 5}),
+        )
+        .expect("数字路径应还原为字符串");
+        assert_eq!(out["path"], serde_json::json!("123"));
+    }
+
+    #[test]
+    fn coerce_wraps_single_value_into_array() {
+        let out = coerce_args(
+            &coerce_schema(),
+            &serde_json::json!({"path": "a.txt", "paths": "b.txt"}),
+        )
+        .expect("单值应包成数组");
+        assert_eq!(out["paths"], serde_json::json!(["b.txt"]));
+    }
+
+    #[test]
+    fn coerce_does_not_wrap_tuple_schema() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "pair": { "type": "array", "prefixItems": [{"type": "string"}, {"type": "integer"}] }
+            }
+        });
+        let args = serde_json::json!({"pair": "x"});
+        assert!(coerce_args(&schema, &args).is_none(), "元组不得被包装");
+    }
+
+    #[test]
+    fn coerce_drops_optional_null_but_keeps_required_null() {
+        let out = coerce_args(
+            &coerce_schema(),
+            &serde_json::json!({"path": "a.txt", "count": null}),
+        )
+        .expect("可选 null 应被丢弃");
+        assert!(out.get("count").is_none(), "可选 null 属性应消失");
+
+        // required 的 null 保留：不静默转成 0/""，交校验报错
+        let args = serde_json::json!({"path": null});
+        assert!(coerce_args(&coerce_schema(), &args).is_none());
+    }
+
+    #[test]
+    fn coerce_keeps_null_when_schema_accepts_null() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "note": { "type": ["string", "null"] } }
+        });
+        let args = serde_json::json!({"note": null});
+        assert!(
+            coerce_args(&schema, &args).is_none(),
+            "schema 接受 null 时不得丢弃"
+        );
+    }
+
+    #[test]
+    fn coerce_recurses_into_nested_objects_and_array_items() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "edits": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "line": { "type": "integer" },
+                            "flags": { "type": "array", "items": { "type": "boolean" } }
+                        }
+                    }
+                }
+            }
+        });
+        let out = coerce_args(
+            &schema,
+            &serde_json::json!({"edits": [{"line": "12", "flags": ["true", "false"]}]}),
+        )
+        .expect("嵌套成员应被还原");
+        assert_eq!(out["edits"][0]["line"], serde_json::json!(12));
+        assert_eq!(out["edits"][0]["flags"], serde_json::json!([true, false]));
+    }
+
+    #[test]
+    fn coerce_is_noop_for_correct_args() {
+        let args = serde_json::json!({"path": "a.txt", "count": 3, "paths": ["b.txt"]});
+        assert!(coerce_args(&coerce_schema(), &args).is_none());
+    }
+
+    #[test]
+    fn coerce_skips_unresolved_ref_subtree() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "node": { "$ref": "#/$defs/Node" } }
+        });
+        let args = serde_json::json!({"node": {"count": "5"}});
+        assert!(coerce_args(&schema, &args).is_none(), "$ref 子树原样保留");
+    }
+
+    #[test]
+    fn coerced_args_pass_validation() {
+        // 端到端：模型把 count 写成字符串、recursive 写成 "true"，
+        // 还原后应直接通过校验（这就是省下的那一轮）
+        let v = SchemaValidator::new();
+        let raw = serde_json::json!({"path": "a.txt", "count": "5", "recursive": "true"});
+        assert!(!v
+            .validate_params("read_file", &coerce_schema(), &raw)
+            .is_ok());
+        let coerced = coerce_args(&coerce_schema(), &raw).expect("应发生转换");
+        assert!(v
+            .validate_params("read_file", &coerce_schema(), &coerced)
+            .is_ok());
+    }
+
+    /// 安全护栏：路径类参数不得被包成数组。
+    ///
+    /// 审批/沙箱按 `PATH_ARG_KEYS` + `as_str` 提取路径目标；包成数组后受保护
+    /// 路径与沙箱外绝对路径检查就看不到目标。MCP 工具的 schema 来自外部进程，
+    /// 可能把 path 声明成 array —— 此时宁可校验失败（fail closed）。
+    #[test]
+    fn coerce_never_wraps_path_args_into_array() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "array", "items": { "type": "string" } },
+                "count": { "type": "integer" }
+            }
+        });
+        let raw = serde_json::json!({"path": ".env", "count": "3"});
+        let out = coerce_args(&schema, &raw).expect("count 仍应被还原");
+        assert_eq!(
+            out["path"],
+            serde_json::json!(".env"),
+            "路径参数必须保持字符串形态，供安全层提取"
+        );
+        assert_eq!(out["count"], serde_json::json!(3));
+
+        // 全部路径键都受护栏保护
+        for key in crate::executor::ToolExecutor::PATH_ARG_KEYS {
+            let schema = serde_json::json!({
+                "type": "object",
+                "properties": { *key: { "type": "array", "items": { "type": "string" } } }
+            });
+            let raw = serde_json::json!({ *key: "secret.txt" });
+            assert!(coerce_args(&schema, &raw).is_none(), "{key} 不得被包成数组");
+        }
     }
 }

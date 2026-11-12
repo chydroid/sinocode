@@ -26,7 +26,13 @@ impl ToolExecutor {
             });
         }
         let server_name = parts[1];
-        let actual_tool_name = parts[2];
+        // 远端工具名以注册表登记的 mcp_remote_name 为唯一权威：注册名经过清洗，
+        // 真冲突时还带 hash 后缀，按 `__` 反推会把清洗结果/后缀当成远端工具名。
+        let actual_tool_name = self
+            .registry
+            .get(tool_name)
+            .and_then(|t| t.mcp_remote_name.clone())
+            .unwrap_or_else(|| parts[2].to_string());
 
         // v1.0.477（方案 A）：盲调自动展开 —— 模型跳过 search_tools 直接按名
         // 调 MCP 工具时（如上个会话记住的工具名、或从服务器清单推断），
@@ -289,7 +295,7 @@ impl ToolExecutor {
                     _ = self.context.cancellation_token.cancelled() => CallOutcome::Cancelled,
                     _ = tokio::time::sleep(mcp_timeout) => CallOutcome::Timeout,
                     r = client.call_tool_with_cancel(
-                        actual_tool_name,
+                        &actual_tool_name,
                         args.clone(),
                         Some(&self.context.cancellation_token),
                     ) => CallOutcome::Done(Box::new(r)),

@@ -97,6 +97,9 @@ $zipName = "SinoCode_CLI_${Version}_win64.zip"
 $exeName = "SinoCode_${Version}_x64-setup.exe"
 $workDir = Join-Path $env:TEMP "sinocode_pub_$Version"
 $zipPath = Join-Path $workDir $zipName
+# 校验和落在 bundle 目录（构建产物区，已被 gitignore）而不是 $workDir ——
+# $workDir 是 CLI zip 的打包源，放进去会被打进 zip 且让 zip 自身的哈希失效。
+$sumsPath = Join-Path $nsisDir "SHA256SUMS.txt"
 
 $api = "https://gitee.com/api/v5/repos/$owner/$repo/releases"
 $ua  = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
@@ -145,6 +148,8 @@ if ($SkipChecks) {
   Warn "WhatIf：将检查本次改动 .rs 文件的 rustfmt 格式"
   Warn "WhatIf：将执行 cargo clippy --workspace --all-targets（出现 error 即中止）"
   Warn "WhatIf：将执行 cargo test --workspace --lib --bins"
+  Warn "WhatIf：将执行前端 npm run typecheck / npm run test"
+  Warn "WhatIf：将执行源码体积棘轮 check-file-sizes.ps1"
 } else {
   # 1) rustfmt：只卡本次改动/新增的行
   #    仓库存量格式噪音（cargo fmt --all --check 当前约 65 处，分布在未改动文件里）
@@ -206,6 +211,27 @@ if ($SkipChecks) {
   & cargo test --workspace --lib --bins
   if ($LASTEXITCODE -ne 0) { Die "测试失败，禁止发布" }
   Ok "测试通过"
+
+  # 4) 前端门禁：类型检查（含测试文件）+ 单元测试
+  #    build 里的 tsc 排除了 *.test.ts(x)，且 CI 的 gui-build 只跑 tauri build，
+  #    所以前端测试与测试文件的类型错此前没有任何发布前置检查。
+  Push-Location (Join-Path $repoRoot 'gui')
+  try {
+    & npm run typecheck
+    if ($LASTEXITCODE -ne 0) { Die "前端类型检查失败，禁止发布" }
+    Ok "前端类型检查通过（src + 测试）"
+
+    & npm run test
+    if ($LASTEXITCODE -ne 0) { Die "前端单元测试失败，禁止发布" }
+    Ok "前端单元测试通过"
+  } finally {
+    Pop-Location
+  }
+
+  # 5) 源码体积棘轮：防止大文件回潮（脚本本体早已存在，此前未接任何门禁）
+  & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'check-file-sizes.ps1')
+  if ($LASTEXITCODE -ne 0) { Die "源码体积棘轮未通过，禁止发布（拆分后跑 -Update 固化新基线）" }
+  Ok "源码体积棘轮通过"
 }
 
 # ── 2/3. 版本同步（坑 A：Cargo.toml 唯一事实源，自动 bump + sync + package-lock） ──
@@ -325,8 +351,20 @@ if (-not $WhatIf) {
   Compress-Archive -Path (Join-Path $workDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
   Ok "CLI zip：$zipPath（$([math]::Round((Get-Item $zipPath).Length/1MB,1)) MB）"
   Ok "NSIS 安装包：$nsisExe（$([math]::Round((Get-Item $nsisExe).Length/1MB,1)) MB）"
+
+  # 产物校验和：随发布上传 SHA256SUMS.txt，用户可核对下载完整性。
+  # 必须在 zip 生成之后算（zip 自身也要入表）。
+  $sumLines = @()
+  foreach ($p in @($nsisExe, $zipPath)) {
+    $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLower()
+    $sumLines += "$h  $(Split-Path -Leaf $p)"
+  }
+  Set-Content -LiteralPath $sumsPath -Value $sumLines -Encoding utf8
+  Ok "SHA256SUMS：$sumsPath"
+  foreach ($l in $sumLines) { Write-Host "    $l" }
 } else {
   Warn "WhatIf：将生成 CLI zip $zipName（sinocode.exe + bin\rg.exe）"
+  Warn "WhatIf：将生成并上传 SHA256SUMS.txt（两个产物的 SHA256）"
   Warn "WhatIf：将上传附件：$exeName（NSIS 安装包）、$zipName（CLI 便携包）"
 }
 
@@ -526,7 +564,7 @@ if ($Note) { $body += "`n`n$Note" }
 
 if ($WhatIf) {
   Warn "WhatIf：将创建/复用 release `SinoCode v$Version`（tag=$tag，正文取 CHANGELOG [$Version] 段）"
-  Warn "WhatIf：将上传附件：$exeName（NSIS 安装包）、$zipName（CLI 便携包）；同名已存在则跳过重传（Gitee 无附件删除 API，幂等）"
+  Warn "WhatIf：将上传附件：$exeName（NSIS 安装包）、$zipName（CLI 便携包）、SHA256SUMS.txt（校验和）；同名已存在则跳过重传（Gitee 无附件删除 API，幂等）"
 } else {
   if (-not $token) { Die "缺少 Gitee token（GITEE_PAT），无法发布" }
   # 幂等：已存在同名 tag 的 release 则走更新/续传，不重复创建
@@ -986,16 +1024,18 @@ public sealed class ThrottledStream : Stream {
   # 幂等：Gitee 附件删除接口不支持（405），重传同名会追加重复附件 ——
   # 同名附件已存在则跳过，只补缺失的
   $existAssets = @($rel.assets | ForEach-Object { $_.name })
-  if ($existAssets -contains $exeName -and $existAssets -contains $zipName) {
-    Ok "附件均已存在（$exeName、$zipName），跳过重传（幂等）"
+  $sumsName = "SHA256SUMS.txt"
+  if ($existAssets -contains $exeName -and $existAssets -contains $zipName -and $existAssets -contains $sumsName) {
+    Ok "附件均已存在（$exeName、$zipName、$sumsName），跳过重传（幂等）"
   } else {
     if ($existAssets -notcontains $exeName) { Send-Asset $nsisExe $exeName }
     if ($existAssets -notcontains $zipName) { Send-Asset $zipPath $zipName }
+    if ($existAssets -notcontains $sumsName) { Send-Asset $sumsPath $sumsName }
   }
   # 传后复核附件
   $verify = Get-GiteeJson "$api/tags/$tag"
   $names = @($verify.assets | ForEach-Object { $_.name })
-  if ($names -contains $exeName -and $names -contains $zipName) { Ok "附件复核通过：$($names -join ', ')" }
+  if ($names -contains $exeName -and $names -contains $zipName -and $names -contains $sumsName) { Ok "附件复核通过：$($names -join ', ')" }
   else { Warn "附件复核：远端资产 = $($names -join ', ')；缺附件请重跑脚本（幂等续传）" }
   $releaseUrl = $verify.html_url
 }

@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   type ChatDisplayItem,
+  type ToolCallDisplayItem,
   getItemId,
   hashString,
   getMessageAnchorId,
@@ -67,7 +68,11 @@ const makeEvent = (partial: Partial<AgentStreamEvent> & { type: string }): Agent
     duration_ms: partial.duration_ms,
     // R-插话-004：透传 created_at，用于验证 User 事件回执就地合并的时间戳回填
     created_at: partial.created_at,
+    has_tool_calls: partial.has_tool_calls,
   }) as AgentStreamEvent;
+
+/** ChatDisplayItem 是判别联合：用例自己构造了 tool_call 形态，读取其字段前显式收窄 */
+const asToolCall = (item: ChatDisplayItem): ToolCallDisplayItem => item as ToolCallDisplayItem;
 
 // ============================================================================
 // getItemId
@@ -164,7 +169,11 @@ describe("getMessageAnchorId", () => {
 });
 
 describe("computeFileEditWarnings", () => {
-  const editCall = (callId: string, tool_name: string, args: unknown): ChatDisplayItem => ({
+  const editCall = (
+    callId: string,
+    tool_name: string,
+    args: Record<string, unknown> | string
+  ): ChatDisplayItem => ({
     type: "tool_call",
     call_id: callId,
     tool_name,
@@ -683,8 +692,9 @@ describe("appendEvents", () => {
     ]);
     expect(result.items).toHaveLength(2);
     expect(result.items.every((i) => i.type === "user")).toBe(true);
-    expect(result.items[0].timestamp).toBe("2026-10-16T03:50:00Z");
-    expect(result.items[1].timestamp).toBeTruthy();
+    const [first, second] = result.items as Array<Extract<ChatDisplayItem, { type: "user" }>>;
+    expect(first.timestamp).toBe("2026-10-16T03:50:00Z");
+    expect(second.timestamp).toBeTruthy();
   });
 
   // 正文不同不合并（防误吞两条不同插话）
@@ -831,7 +841,9 @@ describe("appendEvents", () => {
     // session_stats 生成的统计行应保留
     const stats = result.items.filter((i) => i.type === "system" && i.content.startsWith("📊"));
     expect(stats).toHaveLength(1);
-    expect(stats[0].content).toContain("1 次工具调用");
+    expect((stats[0] as Extract<ChatDisplayItem, { type: "system" }>).content).toContain(
+      "1 次工具调用"
+    );
   });
 
   it("竞态回归：总结跨多批次累积时，done 批次保留完整总结而非截断", () => {
@@ -1616,8 +1628,8 @@ describe("appendEvents", () => {
     );
 
     expect(result[0]).toBe(fresh); // 未超时：引用不变
-    expect(result[0].status).toBe("running");
-    expect(result[1].status).toBe("interrupted"); // 超时：标记 interrupted
+    expect(asToolCall(result[0]).status).toBe("running");
+    expect(asToolCall(result[1]).status).toBe("interrupted"); // 超时：标记 interrupted
     expect(result[2]).toBe(finished); // 已完成：不变
   });
 
@@ -1637,7 +1649,7 @@ describe("appendEvents", () => {
 
     const result = markStaleRunningTools([running400s], 150_000);
 
-    expect(result[0].status).toBe("running");
+    expect(asToolCall(result[0]).status).toBe("running");
     // 引用不变 → 不触发无谓重渲染
     expect(result[0]).toBe(running400s);
   });
@@ -1651,7 +1663,7 @@ describe("appendEvents", () => {
       startedAt: Date.now() - 200_000,
     };
     const result = markStaleRunningTools([running200s], 150_000);
-    expect(result[0].status).toBe("running");
+    expect(asToolCall(result[0]).status).toBe("running");
   });
 
   it("markStaleRunningTools：子代理超过 1500s 硬上限才判定中断（兜底仍生效）", () => {
@@ -1663,7 +1675,7 @@ describe("appendEvents", () => {
       startedAt: Date.now() - 1_600_000, // 超过 1500s 硬上限
     };
     const result = markStaleRunningTools([absurd], 150_000);
-    expect(result[0].status).toBe("interrupted");
+    expect(asToolCall(result[0]).status).toBe("interrupted");
   });
 
   it("markStaleRunningTools：普通短工具的 150s 阈值行为不变（不回归）", () => {
@@ -1675,7 +1687,7 @@ describe("appendEvents", () => {
       startedAt: Date.now() - 200_000,
     };
     const result = markStaleRunningTools([staleNormal], 150_000);
-    expect(result[0].status).toBe("interrupted");
+    expect(asToolCall(result[0]).status).toBe("interrupted");
   });
 
   // ── 回归：run_command 声明了 timeout_ms 时，150s 兜底不得提前标「已中断」 ──
@@ -1694,7 +1706,7 @@ describe("appendEvents", () => {
       startedAt: Date.now() - 400_000, // 400s < 600s + 余量
     };
     const result = markStaleRunningTools([longRun], 150_000);
-    expect(result[0].status).toBe("running");
+    expect(asToolCall(result[0]).status).toBe("running");
     expect(result[0]).toBe(longRun); // 引用不变
   });
 
@@ -1708,7 +1720,7 @@ describe("appendEvents", () => {
       startedAt: Date.now() - 700_000, // > 600s + 60s 余量
     };
     const result = markStaleRunningTools([overtime], 150_000);
-    expect(result[0].status).toBe("interrupted");
+    expect(asToolCall(result[0]).status).toBe("interrupted");
   });
 
   it("markStaleRunningTools：run_command 未声明 timeout_ms 时沿用默认阈值", () => {
@@ -1721,7 +1733,7 @@ describe("appendEvents", () => {
       startedAt: Date.now() - 200_000,
     };
     const result = markStaleRunningTools([noTimeout], 150_000);
-    expect(result[0].status).toBe("interrupted");
+    expect(asToolCall(result[0]).status).toBe("interrupted");
   });
 
   // ── v1.0.436：工具完成时回填 durationMs，供「已用 Ns」冻结 ──
@@ -2414,7 +2426,7 @@ describe("stampStableIds / 虚拟化稳定身份", () => {
   it("rebuildDisplayItemsFromEvents：同一事件序列重放两次，_id 序列逐项一致（跨重载稳定）", () => {
     const events: AgentStreamEvent[] = [
       makeEvent({ type: "user", content: "任务A" }),
-      makeEvent({ type: "tool_call_start", call_id: "c1", tool_name: "read_file", tool_args: "{}" }),
+      makeEvent({ type: "tool_call_started", call_id: "c1", tool_name: "read_file", tool_args: "{}" }),
       makeEvent({ type: "tool_call_finished", call_id: "c1", tool_name: "read_file", success: true }),
       makeEvent({ type: "token", content: "<summary-start>\n## 任务完成\nA 已完成\n<summary-end>" }),
       makeEvent({ type: "inference_complete", content: "<summary-start>\n## 任务完成\nA 已完成\n<summary-end>" }),
@@ -2490,7 +2502,7 @@ describe("stampStableIds / 虚拟化稳定身份", () => {
     // Virtuoso 滚动时同一条消息无限重复、圆点定位失效。
     const out = stampStableIds([
       { type: "user", content: "上一轮", _id: "m0" },
-      { type: "assistant", content: "完成", timestamp: 1, _id: "m1" },
+      { type: "assistant", content: "完成", timestamp: "1", _id: "m1" },
       { type: "user", content: "新一轮任务" }, // 填入卡片腾空的下标 2
       { type: "task_summary", id: 0, _id: "m2" }, // 从下标 2 搬到末尾、保留旧戳的卡片
     ]);
@@ -2726,7 +2738,7 @@ describe("v1.0.433 子代理进度挂载到运行中的 run_subagents_parallel �
     };
     // 模拟 ChatPanel 每 10s 一次的兜底扫描
     const afterScan = markStaleRunningTools([running400s], 150_000);
-    expect(afterScan[0].status).toBe("running");
+    expect(asToolCall(afterScan[0]).status).toBe("running");
     // 引用不变 → 不产生无谓重渲染
     expect(afterScan[0]).toBe(running400s);
   });

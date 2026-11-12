@@ -103,6 +103,47 @@ pub fn is_continuation_prompt(text: &str) -> bool {
     t.contains("用户回复【继续】") || t.contains("用户回复[继续]")
 }
 
+/// 从首条真实用户消息派生会话标题。
+///
+/// 随机会话名（「热情-海豚-82f868」）在 `/resume` 列表里认不出是哪个任务，
+/// 会话一旦有正文就应当用用户自己的第一句话当标题。跳过三类不算「用户请求」
+/// 的消息：只承载注入上下文的空消息、一句「继续」的续跑提示、以及本地执行的
+/// 斜杠命令（`/resume`、`/save` 这类命令文本不是任务描述；提示词类命令如
+/// `/review xxx` 仍算请求，保留）。
+pub fn title_from_messages(messages: &[ChatMessage]) -> Option<String> {
+    const MAX_CHARS: usize = 48;
+    for message in messages.iter().filter(|m| m.role == "user") {
+        let text = strip_retrieved_context_blocks(&message.content.as_text());
+        let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if one_line.is_empty() || is_continuation_prompt(&one_line) || is_local_slash(&one_line) {
+            continue;
+        }
+        let mut title: String = one_line.chars().take(MAX_CHARS).collect();
+        if one_line.chars().count() > MAX_CHARS {
+            title.push('…');
+        }
+        return Some(title);
+    }
+    None
+}
+
+/// 是否为「端上本地执行/只给指引」的斜杠命令（这类命令文本不构成任务描述）
+fn is_local_slash(text: &str) -> bool {
+    use crate::slash_catalog::{canonical, CommandKind};
+    let Some(rest) = text.strip_prefix('/') else {
+        return false;
+    };
+    let name = rest
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        canonical(&name).map(|spec| spec.kind),
+        Some(CommandKind::Local) | Some(CommandKind::Guidance)
+    )
+}
+
 /// 消息指纹：判断续跑片段是否已经并入会话（避免重复拼接）。
 fn message_fingerprint(message: &ChatMessage) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -676,19 +717,27 @@ impl SessionStore {
     async fn save_data_locked(&self, data: &SessionData) -> CoreResult<()> {
         self.ensure_dir().await?;
 
-        // 当 title 为 None 时自动生成可记忆名称
-        // 让用户在 /resume 选择会话时看到 "clever-otter-abc123" 而非空白
-        let mut data = if data.title.is_none() {
-            let memorable = crate::memorable_name::memorable_name_from_session_id(&data.id);
-            let mut data = data.clone();
-            data.title = Some(memorable);
-            data
-        } else {
-            data.clone()
-        };
+        let mut data = data.clone();
         // 注入的检索上下文不属于用户指令：落盘前统一剥离，避免恢复后被
         // 当成用户说过的话回显、被后续轮次误读为指令。
         sanitize_messages(&mut data.messages);
+
+        // 标题：用户命名（/name、/save <标题>）一律保留。仍是自动生成的随机名
+        // （或根本没有标题）时，一旦会话有真实正文就改用首条用户请求的摘要——
+        // 「热情-海豚-82f868」在 /resume 列表里认不出是哪个任务。
+        let auto_titled = data
+            .title
+            .as_deref()
+            .is_none_or(crate::memorable_name::is_memorable_name);
+        if auto_titled {
+            if let Some(title) = title_from_messages(&data.messages) {
+                data.title = Some(title);
+            } else if data.title.is_none() {
+                data.title = Some(crate::memorable_name::memorable_name_from_session_id(
+                    &data.id,
+                ));
+            }
+        }
 
         let json = serde_json::to_string(&data)
             .map_err(|e| CoreError::Internal(format!("序列化会话 {} 失败: {}", data.id, e)))?;
@@ -702,6 +751,9 @@ impl SessionStore {
 
         // 会话 v2 阶段 A：JSONL 镜像双写（best-effort，失败不影响 JSON 主存储）
         self.mirror_sync(&data).await;
+
+        // 跨会话检索索引：只嵌入新增尾部，让长驻进程（GUI）也能检索到本轮新内容
+        crate::session_search::index_session_incremental(&data.id, &data.messages);
 
         Ok(())
     }
@@ -833,6 +885,42 @@ impl SessionStore {
             }
         }
         Ok(result)
+    }
+
+    /// 把存量会话里仍是随机名的标题回填为首条用户请求的摘要，返回改名条数。
+    ///
+    /// 改名钩子在落盘入口（`save_data_locked`），只对「之后被保存」的会话生效；
+    /// 历史会话可能再也不被打开，`/resume` 列表里会一直挂着「热情-海豚-82f868」。
+    /// 启动时后台扫一遍补齐。只挑标题仍是随机名且有正文的会话，用户命名过的不碰。
+    pub async fn backfill_auto_titles(&self) -> CoreResult<usize> {
+        let candidates: Vec<String> = self
+            .list()
+            .await?
+            .into_iter()
+            .filter(|m| {
+                m.message_count > 0
+                    && m.title
+                        .as_deref()
+                        .is_some_and(crate::memorable_name::is_memorable_name)
+            })
+            .map(|m| m.id)
+            .collect();
+
+        let mut renamed = 0;
+        for id in candidates {
+            let Ok(Some(mut data)) = self.load_existing(&id).await else {
+                continue;
+            };
+            let Some(title) = title_from_messages(&data.messages) else {
+                continue;
+            };
+            data.title = Some(title);
+            match self.save_data(&data).await {
+                Ok(()) => renamed += 1,
+                Err(e) => warn!("回填会话 {} 标题失败: {}", id, e),
+            }
+        }
+        Ok(renamed)
     }
 
     /// 原子写入文件：先写入同目录临时文件，再 rename 替换目标文件

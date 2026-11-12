@@ -336,4 +336,19 @@ pub enum SessionAction {
         /// 会话 ID（缺省：汇总全部会话）
         id: Option<String>,
     },
+    /// 跨会话语义检索（按消息正文召回，不只是标题/ID）
+    ///
+    /// 本地 TF-IDF 嵌入，无需网络与外部模型。首次检索会预热最近 100 个会话，
+    /// 之后同一进程内增量复用。命中按相似度排序，并给出会话 ID 便于 --resume。
+    ///
+    /// 示例：
+    ///   sinocode session search "压缩后任务中断"
+    ///   sinocode session search "MCP 超时" --top 5
+    Search {
+        /// 检索词（自然语言）
+        query: String,
+        /// 返回条数上限
+        #[arg(long, default_value = "10")]
+        top: usize,
+    },
 }

@@ -1509,3 +1509,117 @@ async fn test_load_with_continuations_merges_fragment_once() {
     let again = store.load_with_continuations("root-task").await.unwrap();
     assert_eq!(again.messages.len(), 3, "重复载入必须幂等");
 }
+
+/// 标题取首条「真实用户请求」：注入上下文、续跑提示、本地斜杠命令都不算。
+#[test]
+fn title_from_messages_skips_non_requests() {
+    let messages = vec![
+        ChatMessage::system("系统提示"),
+        ChatMessage::user("<retrieved_context>只有注入上下文</retrieved_context>"),
+        ChatMessage::user("继续"),
+        ChatMessage::user("/resume 3"),
+        ChatMessage::assistant("好的"),
+        ChatMessage::user("  把   登录接口\n补上  "),
+    ];
+    assert_eq!(
+        title_from_messages(&messages).as_deref(),
+        Some("把 登录接口 补上")
+    );
+    // 提示词类斜杠命令本身就是用户请求，保留
+    assert_eq!(
+        title_from_messages(&[ChatMessage::user("/review 这段代码")]).as_deref(),
+        Some("/review 这段代码")
+    );
+    assert_eq!(title_from_messages(&[]), None);
+}
+
+/// 随机会话名认不出是哪个任务：有正文后落盘即改用首条用户请求，用户命名不覆盖。
+#[tokio::test]
+async fn save_replaces_memorable_title_with_first_user_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+
+    let mut data = SessionData::empty("auto-title-1");
+    data.title = Some(crate::memorable_name::memorable_name_from_session_id(
+        "auto-title-1",
+    ));
+    data.messages = vec![
+        ChatMessage::system("系统提示"),
+        ChatMessage::user("修复 GUI 斜杠命令进队列"),
+        ChatMessage::assistant("好的"),
+    ];
+    store.save_data(&data).await.unwrap();
+    let saved = store.load("auto-title-1").await.unwrap();
+    assert_eq!(saved.title.as_deref(), Some("修复 GUI 斜杠命令进队列"));
+
+    let mut named = saved;
+    named.title = Some("我起的名字".to_string());
+    store.save_data(&named).await.unwrap();
+    assert_eq!(
+        store.load("auto-title-1").await.unwrap().title.as_deref(),
+        Some("我起的名字"),
+        "用户命名过的标题不得被自动改名覆盖"
+    );
+}
+
+/// 没有正文时仍回落随机名，不能留下空标题。
+#[tokio::test]
+async fn empty_session_keeps_memorable_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+    store
+        .save_data(&SessionData::empty("auto-title-empty"))
+        .await
+        .unwrap();
+    let title = store
+        .load("auto-title-empty")
+        .await
+        .unwrap()
+        .title
+        .unwrap_or_default();
+    assert!(crate::memorable_name::is_memorable_name(&title));
+}
+
+/// 启动回填：只改标题仍是随机名且有正文的会话，且可重复执行。
+#[tokio::test]
+async fn backfill_auto_titles_renames_only_random_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+
+    let mut random = SessionData::empty("backfill-random");
+    random.title = Some(crate::memorable_name::memorable_name_from_session_id(
+        "backfill-random",
+    ));
+    random.messages = vec![ChatMessage::user("排查发布脚本失败")];
+    let mut named = SessionData::empty("backfill-named");
+    named.title = Some("用户命名".to_string());
+    named.messages = vec![ChatMessage::user("另一个任务")];
+    // 直接写 JSON 模拟存量数据：走 save_data 会被落盘钩子先改好名，就测不到回填了。
+    // 索引为空时 list() 回退 JSON 扫描，正好覆盖这条路径。
+    for data in [&random, &named, &SessionData::empty("backfill-empty")] {
+        let path = dir.path().join(format!("{}.json", data.id));
+        tokio::fs::write(path, serde_json::to_string(data).unwrap())
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(store.backfill_auto_titles().await.unwrap(), 1);
+    assert_eq!(
+        store
+            .load("backfill-random")
+            .await
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("排查发布脚本失败")
+    );
+    assert_eq!(
+        store.load("backfill-named").await.unwrap().title.as_deref(),
+        Some("用户命名")
+    );
+    assert_eq!(
+        store.backfill_auto_titles().await.unwrap(),
+        0,
+        "回填必须幂等"
+    );
+}

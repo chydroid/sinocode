@@ -895,17 +895,23 @@ Start-Sleep -Milliseconds 300
                     tracing::debug!("会话备份清理任务已启动（每小时一次）");
                 }
 
-                // 后台压缩超大历史会话文件（消除历史的 StateChanged 事件膨胀导致的 258MB 级文件，
-                // 使启动时 get_session/get_dashboard_stats 不再全量反序列化海量事件）
+                // 后台会话维护：压缩超大历史会话文件（消除历史的 StateChanged 事件膨胀
+                // 导致的 258MB 级文件，使启动时 get_session/get_dashboard_stats 不再全量
+                // 反序列化海量事件），并把存量的随机会话名回填为首条用户请求的摘要。
                 if sessions_dir_for_setup.exists() {
                     let compact_store = app_state_for_setup.session_store.clone();
                     let compact_dir = sessions_dir_for_setup.clone();
                     tauri::async_runtime::spawn(async move {
                         // 延迟 1.5s，让窗口/UI 先完成首帧渲染，避免与启动抢 CPU
                         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                        compact_large_session_files(compact_store, &compact_dir).await;
+                        compact_large_session_files(compact_store.clone(), &compact_dir).await;
+                        match compact_store.backfill_auto_titles().await {
+                            Ok(0) => {}
+                            Ok(n) => tracing::info!("已回填 {} 个随机会话名为首条用户请求摘要", n),
+                            Err(e) => tracing::warn!("回填会话标题失败: {}", e),
+                        }
                     });
-                    tracing::debug!("后台会话压缩任务已启动");
+                    tracing::debug!("后台会话维护任务已启动（压缩超大文件 + 回填随机名）");
                 }
 
                 // 原生窗口标题：SinoCode - AI编码助手-v版本号

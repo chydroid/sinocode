@@ -3494,6 +3494,26 @@ async fn report_and_bug_keep_distinct_meanings_across_interfaces() {
     }
 }
 
+/// `/recall` 接线护栏：无参给用法提示（同步路径），且进目录单一事实源
+/// （help / 补全 / 分发同源）。有参的异步检索路径由 core 的
+/// `recall_finds_session_by_message_body` 端到端覆盖。
+#[test]
+fn recall_command_is_wired_into_catalog_and_dispatch() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    assert!(app.handle_tui_slash("/recall", &tx));
+    let text = app.messages.last().unwrap().content.as_text().to_string();
+    assert!(text.contains("/recall"), "无参应给用法提示，实际: {text}");
+
+    let spec = sinocode_core::slash_catalog::canonical("recall").expect("目录应含 recall");
+    assert_eq!(spec.name, "recall");
+    assert_eq!(
+        sinocode_core::slash_catalog::canonical("recall-search").map(|s| s.name),
+        Some("recall"),
+        "别名应归一到同一命令"
+    );
+}
+
 #[test]
 fn help_overview_covers_the_full_command_surface() {
     let mut app = test_app();

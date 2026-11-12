@@ -957,6 +957,20 @@ impl ToolExecutor {
             None => args,
         };
 
+        let tool_def = self.registry.get(tool_name);
+
+        // 参数类型强制转换（对标 Pi `schema/src/coerce.ts`）：模型把数字/布尔写成
+        // 字符串、把数组写成单值、给可选字段塞 null 时按 schema 确定性还原，省一轮
+        // 「校验失败 → 模型重发」。与上面几处归一同口径：必须在 schema 校验与权限
+        // 判定【之前】生效，否则 required/type 会先把调用拦下。
+        let coerced_args: Option<serde_json::Value> = tool_def
+            .as_ref()
+            .and_then(|tool| crate::validation::coerce_args(&tool.parameters, args));
+        let args: &serde_json::Value = match &coerced_args {
+            Some(v) => v,
+            None => args,
+        };
+
         // 在调用任何工具前检查 cancellation_token
         // 避免每个工具重复实现入口检查。取消语义：返回 Ok(failure) 而非 Err，
         // 让 Agent 层能继续处理（与现有 run_command/run_python 等入口检查保持一致）
@@ -1167,9 +1181,6 @@ impl ToolExecutor {
         // 用 with_parameters(input_schema) 注册）携带 JSON Schema，把缺参/类型错误（如
         // hash_edit 缺 hash、apply_patch 缺 type、write_file 缺 content）提前在本地拦截，
         // 省一次无效 MCP 往返并让模型拿到精确的错误位置信息。
-        let tool_def = self.registry.get(tool_name);
-
-        // 3.6. JSON Schema 参数验证
         // JSONSchema 编译结果按工具缓存，避免每次调用重新编译。
         if let Some(tool) = &tool_def {
             let validation_result =

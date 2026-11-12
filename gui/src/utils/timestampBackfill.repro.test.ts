@@ -4,7 +4,6 @@
 import { readFileSync, existsSync } from "fs";
 import { join } from "path";
 import { rebuildDisplayItemsFromEvents, backfillOriginalTimestamps } from "./chatTransformers";
-import type { ChatDisplayItem } from "./chatTransformers";
 
 const SESSION_PATH = join(
   (process.env.USERPROFILE as string) || "",
@@ -111,7 +110,6 @@ describe("真实会话恢复时间稳定性（决定性复现）", () => {
     const msgAssts = messages.filter((m) => m.role === "assistant").length;
     const dispUsers = items.filter((it) => it.type === "user").length;
     const dispAssts = items.filter((it) => it.type === "assistant").length;
-    const totalDisp = dispUsers + dispAssts;
     // 原始（回填前）时间是否就来自 new Date()/事件重建
     const asstHasReasoning = items.filter(
       (it) => it.type === "assistant" && (it as any).reasoning

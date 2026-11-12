@@ -33,6 +33,41 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
 
+  # ── 源码体积棘轮（防大文件回潮）──
+  # 脚本只统计 git 已跟踪文件；pwsh 7 必须（WinPS 5.1 解析无 BOM 的中文串会报错）
+  file-size:
+    name: File Size Ratchet
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 检查源码文件行数
+        shell: pwsh
+        run: ./scripts/check-file-sizes.ps1
+
+  # ── 前端门禁：类型检查（含测试文件）+ 单元测试 ──
+  # gui-build 只在 Windows 上跑 tauri build，既慢又不跑测试；这里独立快反馈。
+  # tsconfig.json 把 *.test.ts(x) 排除在 build 的 tsc 之外，故 typecheck 用
+  # tsconfig.typecheck.json（包含测试文件），否则测试里的类型错永远无人发现。
+  gui-checks:
+    name: GUI Typecheck + Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: gui/package-lock.json
+      - name: 安装依赖（锁文件精确复现）
+        run: npm ci
+        working-directory: gui
+      - name: 类型检查（src + 测试）
+        run: npm run typecheck
+        working-directory: gui
+      - name: 单元测试
+        run: npm run test
+        working-directory: gui
+
   # ── Clippy 静态分析 ──
   clippy:
     name: Clippy
@@ -131,6 +166,14 @@ jobs:
       # run_offline 任一断言失败时退出码非零，job 失败（CI 门禁语义）
       - name: 运行离线评估任务集
         run: cargo run -p sinocode-evals --example run_offline
+      # JSON 报告供跨提交比对基线（Markdown 只给人看，机器读 JSON）
+      - name: 上传评估 JSON 报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evals-report
+          path: target/evals-report.json
+          if-no-files-found: warn
 
   # ── live 评估冒烟（仅手动触发，需配置仓库 secrets）──
   evals-live:
@@ -197,7 +240,7 @@ jobs:
         with:
           node-version: 20
       - name: 安装 GUI 依赖
-        run: cd gui && npm install
+        run: cd gui && npm ci
       - name: 构建 Tauri 应用
         run: cd gui && npm run tauri build
         env:

@@ -1742,3 +1742,64 @@ grep -n "Inv-Git add -A\|NoPrune" scripts/publish.ps1
 ### TUI 旧版 Windows 启动崩溃热修（2026-11-10，v1.0.567）
 
 v1.0.566 发布后用户报告 TUI 启动按 `Y` 后异常退出（`Keyboard progressive enhancement not implemented for the legacy Windows API.`）。本机 probe 复现确认：crossterm 0.28 的 `Push/PopKeyboardEnhancementFlags` 在 Windows `execute_winapi()` 恒返回 `Unsupported`，`TerminalGuard::init()` 的 `execute!(...)?` 让可选增强拖垮启动（缺陷源自 v1.0.565 的 Shift+Enter kitty 协议协商，与引擎归一无关）。修复：原生 ANSI 序列 + best-effort 写入，五处站点拆出必需 `execute!?`；3 项回归测试、CLI 456 通过、全 workspace 全绿。详见 §9.45 与 `CHANGELOG.md` [1.0.567]。
+
+### 第四批：对照 pi 找差距并执行（2026-11-12，§9.49–§9.52）
+
+**方法**：先读本项目既有三份对标文档（`pi-gap-analysis-2026-10.md`、本报告、
+`tui-pi-improvement-plan.md`）确认已落地项，避免重复提议；再三路并行核查
+（pi 侧 2026-10-20→HEAD 增量 / 本项目工程门禁现状 / 会话与 MCP 能力现状），
+判定仍只认一条尺子——**生产路径有没有调用点**。用户选定四档全做 + 完整质量门。
+
+**最重要发现：上一轮对标引入的回归（§9.49）**。§9-6「MCP 工具名注册期去歧义」
+落地时只验证了「重名会加后缀」，没验证「加了后缀还能调用」，也没覆盖刷新路径：
+
+- 已展开服务器每次刷新，整批工具逐个命中重名分支 → 每个工具多一个
+  `mcp__srv__tool__{hash}` 幽灵副本（红测试实测输出已留档 CHANGELOG）。
+- 执行器按 `splitn(3,"__")` 取 `parts[2]`，把 `tool__{hash}` 当远端工具名发出去 →
+  远端无此工具，调用必失败；后缀哈希只用注册名做输入，真冲突时两个工具还会撞同一后缀。
+- 该特性此前**零测试**。修法：`Tool.mcp_remote_name` 成为远端调用唯一权威，
+  身份判定改为「注册名 + 远端名」，两条注册路径统一走一处判定。
+
+**教训（与 §2「移植未接线」同源，但方向相反）**：这次不是「写了没接线」，而是
+**「接线了但没验证下游能不能用」**。去重发生在注册侧，路由发生在执行侧，两侧对
+「工具名」的契约不一致。凡是改标识符编码的特性，必须同时钉住**解码侧**的测试。
+
+**其余三档**：
+- §9.50 参数 coerce（对标 Pi `schema/src/coerce.ts`）：补齐类型容错，含一条安全护栏
+  ——路径类参数不做单值→数组包装，否则审批/沙箱的 `as_str` 提取看不到目标。
+- §9.51 跨会话检索接线：`session_search.rs` 从「只有清理钩子」到三端可用
+  （CLI `session search` / TUI `/recall` / GUI `search_sessions` 并集语义召回）。
+  嵌入是本地 TF-IDF+哈希，索引是进程内内存态——这两条边界写进模块头部，不夸大成
+  「持久化 RAG」。真实数据冒烟：索引 95 个会话 / 5631 条消息，命中相关。
+- §9.52 工程门禁：前端 typecheck（含测试文件）+ vitest 进 CI 与发布预检、`npm ci`、
+  产物 SHA256、体积棘轮接线、evals JSON 落盘。接上 typecheck 后暴露 42 个存量类型错
+  （含 2 处**产品类型比实现窄**、1 处事件名拼错导致断言从未命中），本轮全部修掉。
+
+**本轮明确不做（如实登记，非遗漏）**：
+- Pi `codemode`：本项目 `script` 沙箱已是等价能力，不重复造。
+- Pi `durable` suspendable work（signals / parked tools / gates）：依赖 Chord 事件溯源
+  存储与 Durable Object 休眠底座，Rust CLI 无此底座，照搬是范畴错误。
+- Pi 自建 `pi-schema`：那是 JS/CSP/TypeBox 依赖问题，本项目用 `jsonschema` crate 即可，
+  只借它的 coerce 规则集与错误文本形态。
+- Pi prompt cache warming（idle 档 + 经济性阈值）：真实差距，但会主动花 token 续缓存，
+  属产品与成本决策，需用户确认后再立项。
+- Pi Anthropic message threads（服务端续话只发增量）、`additional_tools` 增量声明保缓存：
+  真实差距，涉及 provider 协议层，单独立项。
+- MCP OAuth：Pi 已抽成共享包（OAuth 11 文件 2172 行，两半式 sign-in + CIMD）。
+  本项目仍缺，维持「先确认真实用户需求」的挂起判定（`docs/mcp-oauth-assessment.md`）。
+- `cargo deny`/`--locked`、前端 eslint、evals JSON 的 CI 基线自动比对。
+- 会话按消息分叉（fork-at-message）、`Session::branch()` 分支摘要接线（仍只有测试在调）。
+
+**本轮顺带发现、未修（超出已授权范围，待请示）**：
+- `gui/src/utils/sessionExport.ts:46,120` 用 `Object.keys(item.tool_args)` 判空后
+  `JSON.stringify`。`tool_args` 为 JSON 字符串时（运行时早已支持该形态，本轮把类型
+  放宽后在类型系统里也可见），`Object.keys("...")` 返回字符下标数组 → 判空通过 →
+  `JSON.stringify` 把字符串**二次编码**，导出的 Markdown/JSON 里工具参数变成一行
+  转义串而非格式化对象。属存量缺陷，修法是把 `chatTransformers.ts` 的私有
+  `toolArgsObject` 导出后在导出路径复用（与卡片渲染同一口径）。
+- 路径审批提取只认字符串（`PATH_ARG_KEYS` + `as_str`），**数组形态的路径参数从来
+  不被检查**——这是本轮 coerce 护栏绕开的存量缺口，不是本轮引入。要根治应让提取
+  侧遍历数组元素，属安全层改动，单独立项。
+
+**验证**：见 `CHANGELOG.md` [1.0.570] 验证段（全 workspace 测试全绿、clippy 新增为零、
+前端 typecheck 42→0、vitest 463 通过、体积棘轮 653 文件 0 超限、evals 12 例全绿）。

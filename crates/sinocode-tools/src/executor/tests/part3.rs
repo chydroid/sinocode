@@ -2216,10 +2216,17 @@ fn cacheable_whitelist_matches_registered_tools() {
 /// 并报出标准信息。
 ///
 /// 这条测试因此锁定**分层契约**：
-/// - 类型错 → schema 层拦，报 `/todos: "abc" is not of type "array"`；
+/// - 类型错 → schema 层拦，报带 JSON Pointer 的标准信息；
 /// - 参数缺失 → schema 放过（`required` 未含 todos 时），由 executor 兜底；
 ///
 /// 若将来有人在 executor 里再加一层类型校验，这条会提醒他那是死代码。
+///
+/// # coerce 上线后的口径更新
+///
+/// 参数在校验前先按 schema 做类型还原（`validation::coerce_args`，对标 Pi），
+/// 单值会被包成数组。所以 `{"todos": "abc"}` 不再报「/todos 不是 array」，
+/// 而是包成 `["abc"]` 后报「/todos/0 不是 object」——**仍是 schema 层拦下**，
+/// 分层契约不变，只是指针落在元素上。断言据此改为「带 /todos 指针 + 期望类型」。
 #[tokio::test]
 async fn todo_write_validates_args_at_the_right_layer() {
     let ex = ToolExecutor::new(
@@ -2235,8 +2242,8 @@ async fn todo_write_validates_args_at_the_right_layer() {
     assert!(!r.success, "类型错必须失败");
     let err = r.error.unwrap_or_default();
     assert!(
-        err.contains("/todos") && err.contains("array"),
-        "类型错应由 schema 层报出「/todos 不是 array」，实际: {}",
+        err.contains("/todos") && err.contains("object"),
+        "类型错应由 schema 层报出带 /todos 指针的期望类型，实际: {}",
         err
     );
 
@@ -2250,6 +2257,25 @@ async fn todo_write_validates_args_at_the_right_layer() {
             e
         ),
     }
+
+    // ③ coerce 的正向价值：模型漏了数组括号（单个任务对象直接当 todos），
+    //    按 schema 包成数组后应直接成功，不再浪费一轮「校验失败 → 重发」。
+    let r3 = ex
+        .execute(
+            "todo_write",
+            &serde_json::json!({"todos": {"content": "任务C", "status": "pending"}}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        r3.success,
+        "单任务对象应被包成数组后执行成功，实际: {:?}",
+        r3.error
+    );
+    assert!(
+        r3.content.unwrap_or_default().contains("任务C"),
+        "包装后任务内容应保留"
+    );
 }
 
 /// `todo_write` 正常路径：兼容 content/description 两种字段名

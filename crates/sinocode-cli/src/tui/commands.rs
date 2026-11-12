@@ -130,6 +130,7 @@ impl App {
             "name" => self.cmd_name(args),
             "fork" => self.cmd_fork(args, tx),
             "tree" => self.cmd_tree(args, tx),
+            "recall" => self.cmd_recall(args, tx),
             "undo" => self.cmd_undo(tx, false),
             "redo" => self.cmd_undo(tx, true),
             "checkpoints" => self.cmd_checkpoints(tx),
@@ -402,6 +403,70 @@ impl App {
                 ));
             }
             s.push_str("恢复：/resume <ID|last>");
+            s
+        });
+    }
+
+    /// `/recall <检索词>`：跨会话语义检索（本地嵌入，按消息正文召回）
+    fn cmd_recall(&mut self, args: &str, tx: &mpsc::UnboundedSender<AppEvent>) {
+        let query = args.trim().to_string();
+        if query.is_empty() {
+            self.push_notice("用法：/recall <检索词>（例：/recall 压缩后任务中断）");
+            return;
+        }
+        spawn_notice(tx, async move {
+            let store = match SessionStore::default_path() {
+                Ok(store) => store,
+                Err(e) => return format!("无法初始化会话存储：{e}"),
+            };
+            let opts = sinocode_core::session_search::SearchOptions {
+                top_n: 8,
+                ..Default::default()
+            };
+            let results = sinocode_core::session_search::recall(&store, &query, &opts).await;
+            let stats = sinocode_core::session_search::index_stats();
+            if results.is_empty() {
+                return format!(
+                    "未命中「{query}」（已索引 {} 个会话 / {} 条消息）",
+                    stats.total_sessions, stats.total_messages
+                );
+            }
+            let titles: std::collections::HashMap<String, String> = store
+                .list()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| (m.id, m.title.unwrap_or_else(|| "(无标题)".to_string())))
+                .collect();
+            let mut s = format!(
+                "跨会话检索「{query}」：{} 条命中（索引 {} 个会话 / {} 条消息）\n",
+                results.len(),
+                stats.total_sessions,
+                stats.total_messages
+            );
+            for (i, r) in results.iter().enumerate() {
+                let title = titles
+                    .get(&r.session_id)
+                    .cloned()
+                    .unwrap_or_else(|| "(无标题)".to_string());
+                let snippet: String = r
+                    .text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(120)
+                    .collect();
+                s.push_str(&format!(
+                    "  {}. [{:.3}] {}  {}\n     {}\n",
+                    i + 1,
+                    r.score,
+                    short_id(&r.session_id),
+                    title,
+                    snippet
+                ));
+            }
+            s.push_str("恢复：/resume <ID>");
             s
         });
     }

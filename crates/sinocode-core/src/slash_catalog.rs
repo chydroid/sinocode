@@ -226,6 +226,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         CommandKind::Local,
     ),
     cmd(
+        "recall",
+        &["recall-search"],
+        Category::Session,
+        "跨会话语义检索历史消息正文（本地嵌入，不只是标题匹配）",
+        "recall <检索词>",
+        CommandKind::Local,
+    ),
+    cmd(
         "undo",
         &[],
         Category::Session,

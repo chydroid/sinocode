@@ -153,7 +153,7 @@ cd gui && npx tsc --noEmit
 |--------|------|
 | `config` | 配置管理（模型、API Key、权限等） |
 | `plugin` | 插件管理（Skills / MCP / Commands） |
-| `session` | 会话管理（list / preview / delete / export） |
+| `session` | 会话管理（list / search 跨会话语义检索 / delete / export / import / tree / verify） |
 | `doctor` | 环境诊断 |
 | `models` | 列出可用模型 |
 | `tools` | 列出已注册工具 |

@@ -15,14 +15,14 @@
 // - session_search：跨所有会话语义检索，返回最相关的片段
 //
 // =============================================================================
-// ⚠️ 状态：部分接入（仅清理钩子，核心检索功能未启用）
+// 接线状态：已启用
 // =============================================================================
-// R9-IMPROVE-029: 本模块已在 lib.rs 注册为 pub mod，但仅 session_store/ 的
-// delete_session 路径调用了 session_search::clear_session_index（会话删除时清理索引）。
-// 核心跨会话 RAG 检索功能（index_session/search_sessions）未启用。
-//
-// 当前仅作为基础设施储备，供未来跨会话语义检索场景接入。
-// 接入前不应在 UI 或文档中宣称"支持跨会话 RAG 检索"。
+// 写入侧：`session_store::save_data_locked` 每次落盘调 `index_session_incremental`
+//         （只嵌入新增尾部）；`warm_from_store` 在检索前按更新时间补齐最近
+//         DEFAULT_WARM_SESSIONS 个历史会话。
+// 读取侧：CLI `sinocode session search`、TUI `/recall`、GUI `search_sessions`
+//         经 `recall` 查询。索引是**进程内内存态**，不落盘、不跨进程共享。
+// 嵌入后端是本地 TF-IDF + 特征哈希（sinocode_models::embedding），无需网络/模型。
 // =============================================================================
 
 #[cfg(test)]
@@ -108,6 +108,8 @@ pub struct SessionSearchIndex {
     index: EmbeddingIndex,
     /// 已索引的会话 ID 集合（避免重复索引）
     indexed_sessions: std::collections::HashSet<String>,
+    /// 每个会话已索引的**原始消息条数**（增量索引用：只嵌入新增尾部）
+    indexed_len: HashMap<String, usize>,
     /// 总消息数
     total_messages: usize,
 }
@@ -123,6 +125,7 @@ impl SessionSearchIndex {
         Self {
             index: EmbeddingIndex::new(),
             indexed_sessions: std::collections::HashSet::new(),
+            indexed_len: HashMap::new(),
             total_messages: 0,
         }
     }
@@ -255,6 +258,7 @@ impl SessionSearchIndex {
     pub fn clear(&mut self) {
         self.index.clear();
         self.indexed_sessions.clear();
+        self.indexed_len.clear();
         self.total_messages = 0;
     }
 
@@ -264,7 +268,42 @@ impl SessionSearchIndex {
             .entries
             .retain(|e| e.metadata.get("session_id") != Some(&session_id.to_string()));
         self.indexed_sessions.remove(session_id);
+        self.indexed_len.remove(session_id);
         self.total_messages = self.index.entries.len();
+    }
+
+    /// 增量索引一个会话：只嵌入新增的消息尾部。
+    ///
+    /// 会话每轮都会落盘，全量重嵌是 O(n²)；这里按「已索引原始条数」取尾部。
+    /// 消息数变少（压缩 / 回退 / 分支）时整体重建，避免索引与权威历史错位。
+    ///
+    /// 已知边界：条数不变但正文被改写（如撤销后重写同样条数）不会重新嵌入，
+    /// 召回可能命中旧文本。对话是追加式的，这种情形少；要消除得按内容指纹比对，
+    /// 代价是每次落盘全量哈希，本轮不做。
+    pub fn upsert_session_messages(
+        &mut self,
+        session_id: &str,
+        messages: &[sinocode_models::types::ChatMessage],
+    ) {
+        let prev = self.indexed_len.get(session_id).copied().unwrap_or(0);
+        let shrank = messages.len() < prev;
+        if !shrank && messages.len() == prev && self.indexed_sessions.contains(session_id) {
+            return;
+        }
+        if shrank {
+            self.clear_session(session_id);
+        }
+        let start = if shrank { 0 } else { prev };
+        let tail = chat_messages_to_indexable(session_id, &messages[start..]);
+        self.add_messages(tail);
+        self.indexed_sessions.insert(session_id.to_string());
+        self.indexed_len
+            .insert(session_id.to_string(), messages.len());
+    }
+
+    /// 该会话是否已进索引
+    pub fn is_indexed(&self, session_id: &str) -> bool {
+        self.indexed_sessions.contains(session_id)
     }
 
     /// 获取统计信息
@@ -414,6 +453,84 @@ pub fn messages_to_indexable(
             timestamp: ts.clone(),
         })
         .collect()
+}
+
+/// 权威会话消息 → 可索引消息（时间戳取消息自带的 Unix 秒，缺失则留空）
+pub fn chat_messages_to_indexable(
+    session_id: &str,
+    messages: &[sinocode_models::types::ChatMessage],
+) -> Vec<IndexableMessage> {
+    let tuples: Vec<(String, String, String)> = messages
+        .iter()
+        .map(|m| {
+            let ts = m
+                .timestamp_secs
+                .and_then(|s| chrono::DateTime::from_timestamp(s as i64, 0))
+                .map(|d| d.to_rfc3339())
+                .unwrap_or_default();
+            (m.role.clone(), m.content.as_text(), ts)
+        })
+        .collect();
+    messages_to_indexable(session_id, &tuples)
+}
+
+/// 增量索引一个会话（落盘入口调用，只嵌入新增尾部）
+pub fn index_session_incremental(
+    session_id: &str,
+    messages: &[sinocode_models::types::ChatMessage],
+) {
+    lock_index().upsert_session_messages(session_id, messages);
+}
+
+/// 该会话是否已进索引
+pub fn is_session_indexed(session_id: &str) -> bool {
+    lock_index().is_indexed(session_id)
+}
+
+/// 预热时最多加载多少个会话（按更新时间倒序取最近的）。
+///
+/// 索引是进程内内存态：每个会话要读一份 JSON 并逐条嵌入，无上限会让首次检索
+/// 卡住并吃满内存。取最近 100 个覆盖绝大多数「上次那个问题」场景。
+pub const DEFAULT_WARM_SESSIONS: usize = 100;
+
+/// 从会话存储预热索引：按更新时间取最近 `limit` 个，已索引的跳过。
+///
+/// 每次检索前调用是幂等的——只有新出现/未索引的会话才会真正读盘。
+pub async fn warm_from_store(
+    store: &crate::session_store::SessionStore,
+    limit: usize,
+) -> IndexStats {
+    let mut metas = match store.list().await {
+        Ok(m) => m,
+        Err(e) => {
+            debug!("跨会话检索预热：列出会话失败 {e}");
+            return index_stats();
+        }
+    };
+    metas.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    for meta in metas.into_iter().take(limit) {
+        if is_session_indexed(&meta.id) {
+            continue;
+        }
+        match store.load(&meta.id).await {
+            Ok(data) => index_session_incremental(&data.id, &data.messages),
+            Err(e) => debug!("跨会话检索预热：加载会话 {} 失败 {e}", meta.id),
+        }
+    }
+    index_stats()
+}
+
+/// 跨会话检索：按需预热 + 语义检索。空查询直接返回空，不触发预热。
+pub async fn recall(
+    store: &crate::session_store::SessionStore,
+    query: &str,
+    opts: &SearchOptions,
+) -> Vec<SearchResult> {
+    if query.trim().is_empty() {
+        return Vec::new();
+    }
+    warm_from_store(store, DEFAULT_WARM_SESSIONS).await;
+    search(query, opts)
 }
 
 // =============================================================================
@@ -700,5 +817,117 @@ mod tests {
         let stats = index_stats();
         // 验证函数可用
         let _ = stats.total_messages;
+    }
+
+    // ── 接线：增量索引 / 权威消息转换 / 端到端召回 ──
+
+    use sinocode_models::types::ChatMessage;
+
+    #[test]
+    fn upsert_indexes_only_new_tail() {
+        let mut idx = SessionSearchIndex::new();
+        let first = ChatMessage::user("第一条消息内容足够长");
+        idx.upsert_session_messages("tail-s1", std::slice::from_ref(&first));
+        assert_eq!(idx.stats().total_messages, 1);
+
+        // 同一批重复落盘：不得重复嵌入
+        idx.upsert_session_messages("tail-s1", std::slice::from_ref(&first));
+        assert_eq!(idx.stats().total_messages, 1, "重复落盘应幂等");
+
+        // 追加一条：只嵌入尾部
+        let second = ChatMessage::assistant("第二条消息内容足够长");
+        idx.upsert_session_messages("tail-s1", &[first, second]);
+        assert_eq!(idx.stats().total_messages, 2, "只应新增尾部一条");
+    }
+
+    #[test]
+    fn upsert_rebuilds_when_history_shrinks() {
+        let mut idx = SessionSearchIndex::new();
+        let msgs = vec![
+            ChatMessage::user("第一条消息内容足够长"),
+            ChatMessage::assistant("第二条消息内容足够长"),
+        ];
+        idx.upsert_session_messages("shrink-s1", &msgs);
+        assert_eq!(idx.stats().total_messages, 2);
+
+        // 压缩 / 回退后消息变少：整体重建，不留孤儿条目
+        idx.upsert_session_messages("shrink-s1", &msgs[..1]);
+        assert_eq!(idx.stats().total_messages, 1);
+        assert_eq!(idx.stats().total_sessions, 1);
+    }
+
+    #[test]
+    fn chat_messages_to_indexable_skips_system_and_empty() {
+        let msgs = vec![
+            ChatMessage::system("系统提示词不进检索索引"),
+            ChatMessage::user("   "),
+            ChatMessage::user("真实用户问题内容"),
+        ];
+        let out = chat_messages_to_indexable("conv-s1", &msgs);
+        assert_eq!(out.len(), 1, "system 与空白消息应被跳过");
+        assert_eq!(out[0].role, "user");
+        assert_eq!(out[0].session_id, "conv-s1");
+    }
+
+    /// 端到端：落盘钩子建索引 → recall 按正文召回（不只是标题匹配）。
+    /// 阈值放到 0 是为了钉住「接线通不通」，不依赖本地嵌入的相关性调参。
+    #[tokio::test]
+    async fn recall_finds_session_by_message_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session_store::SessionStore::new(dir.path().to_path_buf());
+        let sid = format!("recall_e2e_{}", std::process::id());
+        let now = chrono::Utc::now();
+        let data = crate::session_store::SessionData {
+            id: sid.clone(),
+            // 标题刻意不含检索词：只有正文召回才能命中
+            title: Some(" unrelated-title ".to_string()),
+            created_at: now,
+            updated_at: now,
+            status: crate::session::SessionStatus::Completed,
+            config: crate::session::SessionConfig::default(),
+            messages: vec![
+                ChatMessage::user("修复 MCP 工具重名导致的幽灵调用"),
+                ChatMessage::assistant("已定位到注册表 hash 后缀未剥离"),
+            ],
+            snapshots: Vec::new(),
+            snapshot_index: 0,
+            events: None,
+            parent_session_id: None,
+            project_root: None,
+            agent_loop_state: None,
+            model: Some("test-model".to_string()),
+            interrupt_reason: None,
+            context_snapshot: None,
+            iteration_count: 1,
+            tool_call_decisions: HashMap::new(),
+            rewind_undo_snapshot: None,
+            task_events: Vec::new(),
+        };
+        store.save_data(&data).await.unwrap();
+
+        // 落盘入口应已把该会话纳入索引（无需显式预热）
+        assert!(is_session_indexed(&sid), "save_data 应触发增量索引");
+
+        let opts = SearchOptions {
+            top_n: 5,
+            min_score: 0.0,
+            ..Default::default()
+        };
+        let results = recall(&store, "MCP 工具 重名 幽灵", &opts).await;
+        assert!(
+            results.iter().any(|r| r.session_id == sid),
+            "应按正文召回该会话，实际: {:?}",
+            results
+        );
+
+        clear_session_index(&sid);
+    }
+
+    #[tokio::test]
+    async fn recall_empty_query_does_not_warm() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session_store::SessionStore::new(dir.path().to_path_buf());
+        let opts = SearchOptions::default();
+        assert!(recall(&store, "   ", &opts).await.is_empty());
     }
 }

@@ -1979,6 +1979,46 @@ async fn test_search_tools_query_expands_once() {
 }
 
 #[tokio::test]
+async fn test_mcp_suffixed_name_routes_to_remote_tool_name() {
+    // 注册名带 hash 后缀时，回远端调用的必须是登记的远端原始名。
+    // 未连接 MCP 客户端时执行器以 ToolNotFound 收尾，错误文案里的工具名
+    // 就是它实际要发给远端的名字 —— 用它钉住路由口径。
+    let registry = Arc::new(ToolRegistry::default());
+    let mk = |n: &str| crate::mcp::McpTool {
+        name: n.to_string(),
+        description: "工具".to_string(),
+        input_schema: serde_json::json!({"type": "object"}),
+    };
+    registry.register_mcp_tool(mk("get.data"), "srv".to_string());
+    registry.register_mcp_tool(mk("get data"), "srv".to_string());
+    let suffixed = registry
+        .all()
+        .iter()
+        .map(|t| t.name.clone())
+        .find(|n| n.starts_with("mcp__srv__get_data__"))
+        .expect("真冲突应产生后缀变体");
+
+    let context = ToolContext {
+        skip_approval: true,
+        ..Default::default()
+    };
+    let executor = ToolExecutor::new(registry.clone(), context);
+    let err = executor
+        .execute(&suffixed, &serde_json::json!({}))
+        .await
+        .expect_err("未连接客户端应报未找到");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("get data"),
+        "远端名必须原样路由，不能带后缀: {msg}"
+    );
+    assert!(
+        !msg.contains("get_data__"),
+        "hash 后缀不得泄漏进远端工具名: {msg}"
+    );
+}
+
+#[tokio::test]
 async fn test_search_tools_server_arg() {
     // server 参数直接展开；未知服务器返回 failure 并列出可用服务器
     let registry = Arc::new(ToolRegistry::default());
