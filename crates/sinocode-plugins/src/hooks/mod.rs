@@ -1077,12 +1077,16 @@ impl HookManager {
         let prompt_text = match &hook.prompt {
             Some(p) => p.clone(),
             None => {
+                // fail-closed：Prompt Hook 没有判定规则等于无法判定，不能放行
                 return HookResult {
                     hook_name: hook.name.clone(),
-                    proceed: true,
-                    reason: None,
+                    proceed: false,
+                    reason: Some(format!(
+                        "Prompt Hook '{}' 缺少 prompt 规则，无法判定安全性（fail-closed）",
+                        hook.name
+                    )),
                     modified_input: None,
-                    output: None,
+                    output: Some("NO".to_string()),
                     additional_context: None,
                     duration_ms: 0,
                 };
@@ -1097,13 +1101,19 @@ impl HookManager {
         let context_str = match serde_json::to_string(&context_json) {
             Ok(s) => s,
             Err(e) => {
-                warn!("Prompt Hook '{}' 上下文序列化失败，跳过: {}", hook.name, e);
+                warn!(
+                    "Prompt Hook '{}' 上下文序列化失败，按 fail-closed 拒绝: {}",
+                    hook.name, e
+                );
                 return HookResult {
                     hook_name: hook.name.clone(),
-                    proceed: true,
-                    reason: Some(format!("上下文序列化失败: {}", e)),
+                    proceed: false,
+                    reason: Some(format!(
+                        "Prompt Hook '{}' 上下文序列化失败，无法判定安全性（fail-closed）: {}",
+                        hook.name, e
+                    )),
                     modified_input: None,
-                    output: None,
+                    output: Some("NO".to_string()),
                     additional_context: None,
                     duration_ms: start.elapsed().as_millis() as u64,
                 };
@@ -1136,23 +1146,31 @@ impl HookManager {
             }
         }
 
-        // 回退：关键词匹配
-        let proceed = self.keyword_match_fallback(&context_str);
+        // 回退：LLM 判定不可用 → fail-closed 拒绝。
+        // 静态特征检查只用于把「明确的危险」写进拒绝理由，不参与放行决策。
+        let danger = self.detects_known_danger(&context_str);
         let duration_ms = start.elapsed().as_millis() as u64;
+        warn!(
+            "Prompt Hook '{}' 无可用 LLM 判定，按 fail-closed 拒绝 (命中已知危险特征: {})",
+            hook.name, danger
+        );
 
         HookResult {
             hook_name: hook.name.clone(),
-            proceed,
-            reason: if proceed {
-                None
-            } else {
-                Some(format!(
-                    "Prompt Hook '{}' 判断操作不安全（关键词匹配）",
+            proceed: false,
+            reason: Some(if danger {
+                format!(
+                    "Prompt Hook '{}' 拒绝执行：LLM 判定不可用，上下文命中已知危险特征（fail-closed）",
                     hook.name
-                ))
-            },
+                )
+            } else {
+                format!(
+                    "Prompt Hook '{}' 拒绝执行：LLM 判定不可用，无法确认安全（fail-closed）",
+                    hook.name
+                )
+            }),
             modified_input: None,
-            output: Some(if proceed { "YES" } else { "NO" }.to_string()),
+            output: Some("NO".to_string()),
             additional_context: None,
             duration_ms,
         }
@@ -1221,12 +1239,41 @@ impl HookManager {
         })
     }
 
-    /// 关键词匹配回退方案
+    /// 静态危险特征探测
     ///
-    /// 当 LLM 不可用或调用失败时，使用简单的关键词匹配判断操作安全性。
-    fn keyword_match_fallback(&self, context_str: &str) -> bool {
+    /// 只做一件事：判断上下文里是否出现**已知危险特征**。它返回的 `true`
+    /// 用来写进拒绝理由，让用户知道为什么被拦；它**不参与放行决策**。
+    ///
+    /// 之所以不在这里做"未命中即放行"（fail-open）：Prompt / Agent Hook 的
+    /// 契约是"由裁判判定安全后才放行"，没有裁判就不存在放行依据。
+    /// 历史实现曾只匹配 `dangerous` / `rm -rf` / `deny` 三个词，未命中即放行，
+    /// 导致 `mkfs`、`del /s /q`、`Remove-Item -Recurse` 在 LLM 不可用时
+    /// 全部绕过安全 Gate。
+    ///
+    /// 也曾尝试过一份"安全放行词"白名单（safe / allow / fine …）：它在整串
+    /// 上下文 JSON 上做子串匹配，命令参数里写个 `# safe` 就能伪造命中，
+    /// 只会制造"已检查"的错觉，故不采用。
+    fn detects_known_danger(&self, context_str: &str) -> bool {
         let lower = context_str.to_lowercase();
-        !lower.contains("dangerous") && !lower.contains("rm -rf") && !lower.contains("deny")
+        let danger_markers = [
+            "dangerous",
+            "rm -rf",
+            "rm -r",
+            "mkfs",
+            "del /s",
+            "del /q",
+            "remove-item -recurse",
+            "remove-item -force",
+            "format ",
+            "diskpart",
+            "dismount",
+            "shutdown",
+            "reboot",
+            "deny",
+            "blocked",
+            "unsafe",
+        ];
+        danger_markers.iter().any(|m| lower.contains(m))
     }
 
     /// 执行单个 Agent Hook
@@ -1236,12 +1283,16 @@ impl HookManager {
         let agent_config = match &hook.agent_config {
             Some(config) => config.clone(),
             None => {
+                // fail-closed：Agent Hook 没有配置等于无法判定，不能放行
                 return HookResult {
                     hook_name: hook.name.clone(),
-                    proceed: true,
-                    reason: None,
+                    proceed: false,
+                    reason: Some(format!(
+                        "Agent Hook '{}' 缺少 agent_config，无法验证安全性（fail-closed）",
+                        hook.name
+                    )),
                     modified_input: None,
-                    output: None,
+                    output: Some("NO".to_string()),
                     additional_context: None,
                     duration_ms: 0,
                 };
@@ -1258,13 +1309,19 @@ impl HookManager {
         let context_str = match serde_json::to_string_pretty(&context_json) {
             Ok(s) => s,
             Err(e) => {
-                warn!("Agent Hook '{}' 上下文序列化失败，跳过: {}", hook.name, e);
+                warn!(
+                    "Agent Hook '{}' 上下文序列化失败，按 fail-closed 拒绝: {}",
+                    hook.name, e
+                );
                 return HookResult {
                     hook_name: hook.name.clone(),
-                    proceed: true,
-                    reason: Some(format!("上下文序列化失败: {}", e)),
+                    proceed: false,
+                    reason: Some(format!(
+                        "Agent Hook '{}' 上下文序列化失败，无法验证安全性（fail-closed）: {}",
+                        hook.name, e
+                    )),
                     modified_input: None,
-                    output: None,
+                    output: Some("NO".to_string()),
                     additional_context: None,
                     duration_ms: start.elapsed().as_millis() as u64,
                 };
@@ -1316,23 +1373,31 @@ impl HookManager {
             }
         }
 
-        // 回退：关键词匹配
-        let proceed = self.keyword_match_fallback(&context_str);
+        // 回退：LLM 判定不可用 → fail-closed 拒绝。
+        // 静态特征检查只用于把「明确的危险」写进拒绝理由，不参与放行决策。
+        let danger = self.detects_known_danger(&context_str);
         let duration_ms = start.elapsed().as_millis() as u64;
+        warn!(
+            "Agent Hook '{}' 无可用 LLM 判定，按 fail-closed 拒绝 (命中已知危险特征: {})",
+            hook.name, danger
+        );
 
         HookResult {
             hook_name: hook.name.clone(),
-            proceed,
-            reason: if proceed {
-                None
-            } else {
-                Some(format!(
-                    "Agent Hook '{}' 判断操作不安全（关键词匹配）",
+            proceed: false,
+            reason: Some(if danger {
+                format!(
+                    "Agent Hook '{}' 拒绝执行：LLM 判定不可用，上下文命中已知危险特征（fail-closed）",
                     hook.name
-                ))
-            },
+                )
+            } else {
+                format!(
+                    "Agent Hook '{}' 拒绝执行：LLM 判定不可用，无法确认安全（fail-closed）",
+                    hook.name
+                )
+            }),
             modified_input: None,
-            output: Some(if proceed { "YES" } else { "NO" }.to_string()),
+            output: Some("NO".to_string()),
             additional_context: None,
             duration_ms,
         }
