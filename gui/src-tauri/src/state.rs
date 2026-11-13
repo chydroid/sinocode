@@ -1091,7 +1091,7 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_working_dir;
+    use super::{resolve_working_dir, SinoCodeConfig};
 
     /// 回归护栏（v1.0.571）：第二实例不得改动持久化项目根。
     ///
@@ -1124,5 +1124,35 @@ mod tests {
     #[test]
     fn first_instance_falls_back_to_placeholder() {
         assert_eq!(resolve_working_dir(false, None), ".");
+    }
+
+    /// 端到端复现历史 bug：第二实例启动后任意一次配置保存，整份 config 落盘，
+    /// 项目根必须原样保留。
+    ///
+    /// 这正是用户报的「聊天记录在、项目根目录丢了」：旧实现在第二实例分支把
+    /// `project_root` 置 None，随后 `set_config` / 状态栏切思考级别触发
+    /// `config.save()`，把 None 写进 config.toml，下次启动就再也读不回项目。
+    #[test]
+    fn saving_config_after_second_instance_start_keeps_project_root() {
+        let mut config = SinoCodeConfig::default();
+        config.general.project_root = Some("D:/proj/kept".to_string());
+
+        // 第二实例启动：只决定本窗口工作目录
+        let working = resolve_working_dir(true, config.general.project_root.as_deref());
+        assert!(working.contains("sinocode_second_instance"));
+
+        // 模拟 set_config / set_effort_level 的落盘路径：整份 config 写文件再读回
+        let dir = std::env::temp_dir().join("sinocode_cfg_roundtrip_test");
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let path = dir.join("config.toml");
+        config.save_to_file(&path).expect("保存配置");
+        let reloaded = SinoCodeConfig::load_from_file(&path).expect("读回配置");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            reloaded.general.project_root.as_deref(),
+            Some("D:/proj/kept"),
+            "第二实例保存配置后项目根丢失（历史 bug 复现）"
+        );
     }
 }
