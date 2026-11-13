@@ -28,7 +28,7 @@ def _read_version() -> str:
 
 VER = _read_version()
 TMP = os.path.join(ROOT, "cli_pkg_tmp")
-ZIP = os.path.join(ROOT, f"SinoCode_CLI_{VER}_x64.zip")
+ZIP = os.path.join(ROOT, f"SinoCode_CLI_{VER}_win64.zip")
 
 
 def _build_triple() -> str:

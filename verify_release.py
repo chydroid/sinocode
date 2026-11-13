@@ -5,6 +5,10 @@
 2. **不要在此处硬编码版本号** —— 那是第 4 类「随版本变化的值」，
    写死过一次就必然在下一版失配。统一从根 Cargo.toml（单一版本源）读取，
    并允许 argv[1] 覆盖。
+3. **附件名也要与发布脚本同源**：`publish.ps1` 把 CLI 便携包命名为
+   `SinoCode_CLI_<版本>_win64.zip` 且生成在 `$TEMP/sinocode_pub_<版本>/`，
+   此处曾写死 `_x64.zip` + 仓库根，导致 1.0.570 明明发布成功却报
+   `MISSING on remote` / `VERIFY: MISMATCH` 的假警报。
 """
 import hashlib
 import io
@@ -91,13 +95,26 @@ def sha256(path):
     return h.hexdigest()
 
 
+def find_local_zip(name: str):
+    """CLI zip 由 publish.ps1 生成在 $TEMP/sinocode_pub_<版本>/；历史版本曾放仓库根。"""
+    work_dir = f"sinocode_pub_{TAG.lstrip('v')}"
+    dirs = [ROOT] + [d for d in (os.environ.get("TEMP", ""), os.environ.get("TMP", "")) if d]
+    seen = set()
+    for d in dirs:
+        p = os.path.join(d, work_dir, name) if d != ROOT else os.path.join(d, name)
+        if p not in seen and os.path.isfile(p):
+            return p
+        seen.add(p)
+    return None
+
+
 rel = api(f"{API}/releases/tags/{TAG}")
 print(f"release: id={rel['id']} tag={rel['tag_name']} name={rel.get('name')}")
 
 assets = {a["name"]: a for a in rel.get("assets", [])}
 expected = [
     f"SinoCode_{TAG.lstrip('v')}_x64-setup.exe",
-    f"SinoCode_CLI_{TAG.lstrip('v')}_x64.zip",
+    f"SinoCode_CLI_{TAG.lstrip('v')}_win64.zip",
 ]
 
 all_ok = True
@@ -109,7 +126,7 @@ for name in expected:
     local = (
         find_artifact(os.path.join("bundle", "nsis", name))
         if name.endswith(".exe")
-        else os.path.join(ROOT, name)
+        else find_local_zip(name)
     )
     if not local or not os.path.isfile(local):
         print(f"  MISSING locally: {name}")

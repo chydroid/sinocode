@@ -97,7 +97,7 @@ def find_artifact(rel: str):
 
 # 附件：<本地路径, 上传文件名>
 SETUP_NAME = f"SinoCode_{TAG.lstrip('v')}_x64-setup.exe"
-CLI_NAME = f"SinoCode_CLI_{TAG.lstrip('v')}_x64.zip"
+CLI_NAME = f"SinoCode_CLI_{TAG.lstrip('v')}_win64.zip"
 ASSETS = [
     (find_artifact(os.path.join("bundle", "nsis", SETUP_NAME)) or
      os.path.join(ROOT, "target", "release", "bundle", "nsis", SETUP_NAME),
