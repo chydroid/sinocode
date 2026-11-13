@@ -821,12 +821,6 @@ impl PermissionManager {
         // 由上方 DANGEROUS_PATTERNS 与执行层 is_dangerous_command 精确拦截，
         // 后者无论权限审批结果如何都会执行，因此移除 blanket 禁止不降低安全性。
 
-        // 1.6. 检查持久化审批规则（用户之前选过"始终允许"的命令）
-        // 注意：危险模式检查优先，即使有持久化规则也不允许危险/注入命令
-        if self.matches_persistent_rule(command_trimmed, "CommandExecute") {
-            return ApprovalResult::AutoApproved;
-        }
-
         // 2. 检查 Windows 危险命令
         // R10-DEEP-022: 改用 token 边界匹配
         for pattern in WINDOWS_DANGEROUS_COMMANDS {
@@ -845,6 +839,16 @@ impl PermissionManager {
                     reason: format!("命令在黑名单中: {}", forbidden),
                 };
             }
+        }
+
+        // 3.5. 检查持久化审批规则（用户之前选过"始终允许"的命令）
+        // 安全修正：持久化规则必须在危险模式/Windows 危险命令/黑名单检查之后
+        // 才能返回。此前的实现把本段放在 Windows 危险命令与黑名单之前，导致
+        // `git status` 被「始终允许」后，`git status; <任意命令>` 因 starts_with
+        // 前缀匹配整条命令串而被 AutoApproved 放行，绕过全部拦截。
+        // 现在的顺序：危险模式 → Windows 危险命令 → 黑名单 → 持久化规则 → 白名单。
+        if self.matches_persistent_rule(command_trimmed, "CommandExecute") {
+            return ApprovalResult::AutoApproved;
         }
 
         // 4. 提取命令基础名称
