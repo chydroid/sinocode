@@ -123,12 +123,11 @@ pub struct AppState {
     /// 可以 emit 事件到前端。
     pub app_handle: Arc<std::sync::RwLock<Option<tauri::AppHandle>>>,
 
-    /// 配置保存串行化互斥锁
+    /// 配置保存串行化互斥锁（**进程内**）
     ///
     /// 前端「保存模型」时通过 Promise.allSettled 并发发出多个 set_config 命令，
-    /// 每个命令都会写入同一个临时文件 config.toml.tmp 再改名。Windows 下并发
-    /// 写同一临时文件会导致后续 rename 找不到源文件而保存失败。此锁串行化
-    /// 「读-改-写-保存」流程，保证配置文件不被并发写坏。
+    /// 每个命令都要「重读 → 改 → 落盘」。此锁把它们在进程内串起来，避免同一窗口的
+    /// 两个保存交错推进（跨进程串行由 `config_store` 的文件锁负责）。
     pub config_save_mutex: Arc<tokio::sync::Mutex<()>>,
     /// R21: HTML 文件预览临时 http 服务器句柄（关闭预览时 abort，切换/关 tab 时清理）
     pub(crate) preview_server: Arc<tokio::sync::Mutex<Option<PreviewServerHandle>>>,
@@ -216,11 +215,13 @@ pub(crate) fn build_sandbox_config(
 /// 递归扫描会栈溢出 / OOM（v1.0.368 加固）。
 ///
 /// 历史 bug（v1.0.571 修复）：旧实现在第二实例分支里写
-/// `config.general.project_root = None`。该 config 随后成为 `state.config`，而
-/// `set_config` / `set_effort_level` / 任何 `config.save()` 都会 clone 整个 config
-/// 落盘 —— 于是磁盘上的项目根被永久抹掉，下次正常启动读回 None，表现为
-/// 「聊天记录还在（会话按 session 落盘、list_all_sessions 跨项目），
-///  但项目根目录丢了」。本函数把「本窗口工作目录」与「持久化字段」彻底解耦。
+/// `config.general.project_root = None`。该 config 随后成为 `state.config`，而当时的
+/// 每次保存都会把整份 config clone 落盘 —— 于是磁盘上的项目根被永久抹掉，下次正常
+/// 启动读回 None，表现为「聊天记录还在（会话按 session 落盘、list_all_sessions
+/// 跨项目），但项目根目录丢了」。本函数把「本窗口工作目录」与「持久化字段」彻底解耦。
+///
+/// v1.0.572 起保存改走 `AppState::mutate_config`（只写 delta），这类「内存里有脏值
+/// 就会被顺手落盘」的隐患在机制上被堵死，本函数的第一道防线仍然保留。
 pub(crate) fn resolve_working_dir(
     is_second_instance: bool,
     configured_root: Option<&str>,
@@ -746,6 +747,62 @@ impl AppState {
         tracing::debug!("GUI AppHandle 已注入 AppState");
     }
 
+    /// 取一份「磁盘最新」的配置副本（用户级 → 项目级 → 环境变量覆盖）
+    ///
+    /// 供需要先做异步准备、再改配置的命令使用（典型：`set_config` 里路径
+    /// canonicalize、重建沙箱守卫、重置会话状态都得 await）。普通同步改字段请直接用
+    /// [`Self::mutate_config`]。
+    pub(crate) async fn fresh_config(&self) -> SinoCodeConfig {
+        let snapshot = self.config.read().await.clone();
+        crate::config_store::load_latest(&snapshot)
+    }
+
+    /// 提交 `before → after` 的配置改动（**GUI 侧唯一的配置落盘出口**）
+    ///
+    /// `before` 必须是本次修改开始前 [`Self::fresh_config`] 取到的基线：落盘走三方
+    /// 合并，只把「基线 → 目标」这一份差异叠到锁内重读到的最新配置上，别人的改动
+    /// 不在差异里，因而不会被覆盖（详见 `config_store` 模块头）。
+    ///
+    /// 成功后 `state.config` 更新为「磁盘最新 + 本次改动」，调用方随后
+    /// `rebuild_router()` 即可生效。
+    pub(crate) async fn commit_config(
+        &self,
+        before: &SinoCodeConfig,
+        after: SinoCodeConfig,
+    ) -> Result<(), String> {
+        // 进程内串行：同一窗口的两个命令并发保存时不至于各读各写（跨进程由文件锁负责）
+        let _inproc = self.config_save_mutex.lock().await;
+        let merged = crate::config_store::commit_delta(before, &after)?;
+        // 内存对齐磁盘：merged 已经把别的窗口刚写的字段一并吸收进来
+        *self.config.write().await = merged;
+        Ok(())
+    }
+
+    /// 同步改字段 + 落盘（一步到位版 `fresh_config` + `commit_config`）
+    ///
+    /// 不要再用「`config.write()` 改字段 → `config.save()`」：那样写的是本进程的内存
+    /// 快照，多窗口（多进程）并存时后写者会覆盖先写者刚写下的字段。
+    ///
+    /// 语义要点：
+    /// - `mutate` 里的 `config` 是**本次保存开始时从磁盘重读的最新配置**，不是调用方
+    ///   内存快照；因此「基于当前值做判断」（如 default_model 归属提供商切换）看到的是
+    ///   最新事实。
+    /// - `mutate` 返回 `Err` 时文件一个字节都不改，内存配置同样不动。
+    pub(crate) async fn mutate_config<F, T>(&self, mutate: F) -> Result<T, String>
+    where
+        F: FnOnce(&mut SinoCodeConfig) -> Result<T, String>,
+    {
+        let _inproc = self.config_save_mutex.lock().await;
+        let before = crate::config_store::load_latest(&self.config.read().await.clone());
+
+        let mut after = before.clone();
+        let result = mutate(&mut after)?;
+
+        let merged = crate::config_store::commit_delta(&before, &after)?;
+        *self.config.write().await = merged;
+        Ok(result)
+    }
+
     /// 从路由器获取默认提供商
     pub(crate) async fn get_default_provider(&self) -> Option<Arc<dyn ModelProvider>> {
         let router = self.router.read().await;
@@ -1126,26 +1183,44 @@ mod tests {
         assert_eq!(resolve_working_dir(false, None), ".");
     }
 
-    /// 端到端复现历史 bug：第二实例启动后任意一次配置保存，整份 config 落盘，
-    /// 项目根必须原样保留。
+    /// 端到端复现历史 bug：第二实例启动后任意一次配置保存，项目根必须原样保留。
     ///
     /// 这正是用户报的「聊天记录在、项目根目录丢了」：旧实现在第二实例分支把
-    /// `project_root` 置 None，随后 `set_config` / 状态栏切思考级别触发
-    /// `config.save()`，把 None 写进 config.toml，下次启动就再也读不回项目。
+    /// `project_root` 置 None，随后 `set_config` / 状态栏切思考级别触发保存，把 None
+    /// 写进 config.toml，下次启动就再也读不回项目。
+    ///
+    /// 现在走真实落盘通道（`config_store::commit_to_path`：锁内重读 + 只写 delta）。
     #[test]
     fn saving_config_after_second_instance_start_keeps_project_root() {
-        let mut config = SinoCodeConfig::default();
-        config.general.project_root = Some("D:/proj/kept".to_string());
-
-        // 第二实例启动：只决定本窗口工作目录
-        let working = resolve_working_dir(true, config.general.project_root.as_deref());
-        assert!(working.contains("sinocode_second_instance"));
-
-        // 模拟 set_config / set_effort_level 的落盘路径：整份 config 写文件再读回
-        let dir = std::env::temp_dir().join("sinocode_cfg_roundtrip_test");
+        let dir = std::env::temp_dir().join(format!(
+            "sinocode_cfg_second_instance_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
         let path = dir.join("config.toml");
-        config.save_to_file(&path).expect("保存配置");
+
+        // 第一实例：项目根已持久化
+        crate::config_store::commit_to_path(&path, |config| {
+            config.general.project_root = Some("D:/proj/kept".to_string());
+            Ok::<(), String>(())
+        })
+        .expect("首次保存");
+
+        // 第二实例启动：只决定本窗口工作目录，不碰持久化字段
+        let working = resolve_working_dir(true, Some("D:/proj/kept"));
+        assert!(working.contains("sinocode_second_instance"));
+
+        // 第二实例随后保存一个完全无关的字段（等同状态栏切换思考级别）
+        crate::config_store::commit_to_path(&path, |config| {
+            config.general.default_provider = "touched".to_string();
+            Ok::<(), String>(())
+        })
+        .expect("第二实例保存");
+
         let reloaded = SinoCodeConfig::load_from_file(&path).expect("读回配置");
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -1153,6 +1228,10 @@ mod tests {
             reloaded.general.project_root.as_deref(),
             Some("D:/proj/kept"),
             "第二实例保存配置后项目根丢失（历史 bug 复现）"
+        );
+        assert_eq!(
+            reloaded.general.default_provider, "touched",
+            "第二实例自己的修改必须落地"
         );
     }
 }

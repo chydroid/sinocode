@@ -5,8 +5,8 @@
 //! 与 CLI 的 `sinocode provider magpie ...` 共用 `sinocode_core::magpie` 的
 //! 纯编排逻辑，避免两边行为漂移。
 //!
-//! 每个命令的落盘流程统一为：`config_save_mutex` 串行化 → 改内存配置 →
-//! save → 释放锁 → rebuild_router。与既有 provider 命令保持一致。
+//! 每个命令的落盘流程统一为：`AppState::mutate_config`（进程内互斥 + 跨进程文件锁 +
+//! 锁内重读 + 只写 delta）→ rebuild_router。与既有 provider 命令保持一致。
 
 use std::sync::Arc;
 
@@ -44,12 +44,13 @@ pub(crate) async fn magpie_connect(
         None => magpie::fetch_models(&detection.base_url).await?,
     };
 
-    {
-        let _save_guard = state.config_save_mutex.lock().await;
-        let mut config = state.config.write().await;
-        magpie::configure(&mut config, &detection.base_url, models)?;
-        config.save().map_err(|e| format!("保存配置失败: {}", e))?;
-    }
+    let base_url = detection.base_url.clone();
+    state
+        .mutate_config(move |config| {
+            magpie::configure(config, &base_url, models)?;
+            Ok(())
+        })
+        .await?;
 
     state.rebuild_router().await;
     let snapshot = state.config.read().await.clone();
@@ -61,13 +62,10 @@ pub(crate) async fn magpie_connect(
 pub(crate) async fn magpie_disconnect(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<MagpieStatus, String> {
-    let changed = {
-        let _save_guard = state.config_save_mutex.lock().await;
-        let mut config = state.config.write().await;
-        let changed = magpie::disconnect(&mut config)?;
-        config.save().map_err(|e| format!("保存配置失败: {}", e))?;
-        changed
-    };
+    // `disconnect` 的返回值决定「是否真的断开了」，落盘与判定必须在同一临界区里
+    let changed = state
+        .mutate_config(|config| magpie::disconnect(config))
+        .await?;
     if !changed {
         return Err("当前未接入 Magpie".to_string());
     }
@@ -110,13 +108,9 @@ pub(crate) async fn magpie_refresh_models(
 
     let models = magpie::fetch_models(&base_url).await?;
 
-    let applied = {
-        let _save_guard = state.config_save_mutex.lock().await;
-        let mut config = state.config.write().await;
-        let applied = magpie::apply_models(&mut config, models)?;
-        config.save().map_err(|e| format!("保存配置失败: {}", e))?;
-        applied
-    };
+    let applied = state
+        .mutate_config(move |config| magpie::apply_models(config, models))
+        .await?;
 
     state.rebuild_router().await;
     Ok(applied)
@@ -128,15 +122,15 @@ pub(crate) async fn magpie_select_model(
     state: tauri::State<'_, Arc<AppState>>,
     model: String,
 ) -> Result<(), String> {
-    {
-        let _save_guard = state.config_save_mutex.lock().await;
-        let mut config = state.config.write().await;
-        magpie::select_model(&mut config, &model)?;
-        // 用户在 Magpie 卡片里选模型，语义就是「用 Magpie 这个 provider」
-        config.general.default_provider = magpie::MAGPIE_PROVIDER_NAME.to_string();
-        config.general.default_model = model.clone();
-        config.save().map_err(|e| format!("保存配置失败: {}", e))?;
-    }
+    state
+        .mutate_config(|config| {
+            magpie::select_model(config, &model)?;
+            // 用户在 Magpie 卡片里选模型，语义就是「用 Magpie 这个 provider」
+            config.general.default_provider = magpie::MAGPIE_PROVIDER_NAME.to_string();
+            config.general.default_model = model.clone();
+            Ok(())
+        })
+        .await?;
 
     state.rebuild_router().await;
     Ok(())

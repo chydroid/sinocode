@@ -329,51 +329,50 @@ pub(crate) async fn reorder_providers(
     state: tauri::State<'_, Arc<AppState>>,
     ordered_names: Vec<String>,
 ) -> Result<(), String> {
-    let mut config = state.config.write().await;
+    state
+        .mutate_config(move |config| {
+            // 按 ordered_names 的顺序重排 providers 列表
+            let mut new_providers: Vec<ProviderEntry> = Vec::new();
+            for name in &ordered_names {
+                if let Some(pos) = config
+                    .general
+                    .providers
+                    .iter()
+                    .position(|p| &p.name == name)
+                {
+                    new_providers.push(config.general.providers[pos].clone());
+                }
+            }
+            // 追加未在 ordered_names 中的条目
+            for entry in &config.general.providers {
+                if !ordered_names.contains(&entry.name) {
+                    new_providers.push(entry.clone());
+                }
+            }
+            config.general.providers = new_providers;
 
-    // 按 ordered_names 的顺序重排 providers 列表
-    let mut new_providers: Vec<ProviderEntry> = Vec::new();
-    for name in &ordered_names {
-        if let Some(pos) = config
-            .general
-            .providers
-            .iter()
-            .position(|p| &p.name == name)
-        {
-            new_providers.push(config.general.providers[pos].clone());
-        }
-    }
-    // 追加未在 ordered_names 中的条目
-    for entry in &config.general.providers {
-        if !ordered_names.contains(&entry.name) {
-            new_providers.push(entry.clone());
-        }
-    }
-    config.general.providers = new_providers;
+            // 第一个提供商设为 default_provider
+            if let Some(first) = ordered_names.first() {
+                config.general.default_provider = first.clone();
+            }
 
-    // 第一个提供商设为 default_provider
-    if let Some(first) = ordered_names.first() {
-        config.general.default_provider = first.clone();
-    }
-
-    // 设置 fallback_models 为后续提供商的模型
-    let fallback: Vec<String> = ordered_names
-        .iter()
-        .skip(1)
-        .filter_map(|name| {
-            config
-                .general
-                .providers
+            // 设置 fallback_models 为后续提供商的模型
+            let fallback: Vec<String> = ordered_names
                 .iter()
-                .find(|p| &p.name == name)
-                .map(|p| p.model.clone())
+                .skip(1)
+                .filter_map(|name| {
+                    config
+                        .general
+                        .providers
+                        .iter()
+                        .find(|p| &p.name == name)
+                        .map(|p| p.model.clone())
+                })
+                .collect();
+            config.general.fallback_models = fallback;
+            Ok(())
         })
-        .collect();
-    config.general.fallback_models = fallback;
-
-    // 保存配置
-    config.save().map_err(|e| format!("保存配置失败: {}", e))?;
-    drop(config);
+        .await?;
 
     // 重建路由器使新顺序生效
     state.rebuild_router().await;
@@ -401,46 +400,45 @@ pub(crate) async fn add_custom_provider(
         return Err("提供商名称包含非法字符".to_string());
     }
 
-    let mut config = state.config.write().await;
+    state
+        .mutate_config(move |config| {
+            // 检查是否已存在同名提供商
+            if config.general.providers.iter().any(|p| p.name == name) {
+                return Err(format!("提供商 '{}' 已存在", name));
+            }
 
-    // 检查是否已存在同名提供商
-    if config.general.providers.iter().any(|p| p.name == name) {
-        return Err(format!("提供商 '{}' 已存在", name));
-    }
+            // 确定默认模型（第一个模型或空字符串）
+            let default_model = models.first().cloned().unwrap_or_default();
 
-    // 确定默认模型（第一个模型或空字符串）
-    let default_model = models.first().cloned().unwrap_or_default();
+            // 添加到 providers 列表
+            config.general.providers.push(ProviderEntry {
+                name: name.clone(),
+                provider_type: "openai".to_string(),
+                // GUI 向导建的都是 OpenAI 兼容端点；显式协议声明目前只在 config.toml 手写
+                api: None,
+                model: default_model,
+                available_models: models,
+                api_key_env: None,
+                api_key_envs: Vec::new(),
+                base_url: Some(base_url),
+                secret_key_env: None,
+                send_stream_options: false,
+                cache_ttl: None,
+                cache_routing_key: None,
+                compat: Default::default(),
+            });
 
-    // 添加到 providers 列表
-    config.general.providers.push(ProviderEntry {
-        name: name.clone(),
-        provider_type: "openai".to_string(),
-        // GUI 向导建的都是 OpenAI 兼容端点；显式协议声明目前只在 config.toml 手写
-        api: None,
-        model: default_model,
-        available_models: models,
-        api_key_env: None,
-        api_key_envs: Vec::new(),
-        base_url: Some(base_url),
-        secret_key_env: None,
-        send_stream_options: false,
-        cache_ttl: None,
-        cache_routing_key: None,
-        compat: Default::default(),
-    });
-
-    // 保存 API Key（如果提供）
-    if let Some(key) = api_key {
-        if !key.is_empty() {
-            config
-                .api_keys
-                .insert(name.clone(), ApiKeyValues::Single(key));
-        }
-    }
-
-    // 保存配置
-    config.save().map_err(|e| format!("保存配置失败: {}", e))?;
-    drop(config);
+            // 保存 API Key（如果提供）
+            if let Some(key) = api_key {
+                if !key.is_empty() {
+                    config
+                        .api_keys
+                        .insert(name.clone(), ApiKeyValues::Single(key));
+                }
+            }
+            Ok(())
+        })
+        .await?;
 
     // 重建路由器使新提供商生效
     state.rebuild_router().await;
@@ -472,56 +470,53 @@ pub(crate) async fn save_provider(
     api_keys: Option<Vec<String>>,
     api_key_envs: Option<Vec<String>>,
 ) -> Result<(), String> {
-    let mut config = state.config.write().await;
+    state
+        .mutate_config(move |config| {
+            // v1.0.442：编排逻辑已抽到 `sinocode_core::provider_config`，与 CLI 的
+            // `sinocode provider add/remove/reorder` 共用**同一份**实现。
+            //
+            // 【为什么抽】GUI 这 160 行编码了 6 处历史修复（模型列表清洗、AUTO_MODEL_SELECT
+            // 过滤、api_keys 键小写化、重命名时迁移 key、设 env 时清明文、三段式定位）。
+            // CLI 侧要独立完成同样的配置，若各写一份必然漂移 —— 典型症状就是
+            // 「GUI 能用、CLI 说没配密钥」。共用一份后修一次两边都生效。
+            //
+            // 行为等价性由 core 的 24 个单元测试钉死（含重命名迁移、大小写兜底、
+            // 空模型拒绝、env 清明文等分支）。名称校验也已包含在 core 内
+            // （validate_provider_name），故此处不再重复。
+            //
+            // 字段拆分借用：`config` 已是 `&mut SinoCodeConfig`，`general.providers`
+            // 与 `api_keys` 是互不重叠的字段，一次性拆开借用合法。
+            let cfg = &mut *config;
+            let providers = &mut cfg.general.providers;
+            // 叫 key_store 而非 api_keys：后者已是本命令的入参名（多把 key 池），
+            // 同名会让下面的结构体字面量把 &mut HashMap 填进 Option<Vec<String>> 字段。
+            let key_store = &mut cfg.api_keys;
+            let default_provider = &mut cfg.general.default_provider;
+            let default_model = &mut cfg.general.default_model;
 
-    // v1.0.442：编排逻辑已抽到 `sinocode_core::provider_config`，与 CLI 的
-    // `sinocode provider add/remove/reorder` 共用**同一份**实现。
-    //
-    // 【为什么抽】GUI 这 160 行编码了 6 处历史修复（模型列表清洗、AUTO_MODEL_SELECT
-    // 过滤、api_keys 键小写化、重命名时迁移 key、设 env 时清明文、三段式定位）。
-    // CLI 侧要独立完成同样的配置，若各写一份必然漂移 —— 典型症状就是
-    // 「GUI 能用、CLI 说没配密钥」。共用一份后修一次两边都生效。
-    //
-    // 行为等价性由 core 的 24 个单元测试钉死（含重命名迁移、大小写兜底、
-    // 空模型拒绝、env 清明文等分支）。名称校验也已包含在 core 内
-    // （validate_provider_name），故此处不再重复。
-    // 先解引用 guard 再按字段拆分借用。
-    //
-    // 【为什么不能直接内联】`config` 是 RwLockWriteGuard，经 Deref 访问字段时
-    // 编译器无法判定 `config.general.providers` 与 `config.api_keys` 不重叠，
-    // 直接传 `&mut config.a, &mut config.b` 会报 E0499。写成 `&mut *config`
-    // 先拿到内层 `&mut SinoCodeConfig`，之后的字段拆分就合法了。
-    let cfg = &mut *config;
-    let providers = &mut cfg.general.providers;
-    // 叫 key_store 而非 api_keys：后者已是本命令的入参名（多把 key 池），
-    // 同名会让下面的结构体字面量把 &mut HashMap 填进 Option<Vec<String>> 字段。
-    let key_store = &mut cfg.api_keys;
-    let default_provider = &mut cfg.general.default_provider;
-    let default_model = &mut cfg.general.default_model;
-
-    sinocode_core::provider_config::upsert_provider(
-        providers,
-        key_store,
-        default_provider,
-        default_model,
-        sinocode_core::provider_config::ProviderUpsertRequest {
-            name,
-            original_name,
-            provider_type,
-            model,
-            available_models,
-            base_url,
-            api_key,
-            api_key_env,
-            // 多把 key 池：前端在编辑对话框里维护整组，None 表示这次没碰凭据
-            api_keys,
-            api_key_envs,
-            // GUI 保存提供商时恒设为默认（与原实现一致）
-            set_as_default: true,
-        },
-    )?;
-    config.save().map_err(|e| format!("保存配置失败: {}", e))?;
-    drop(config);
+            sinocode_core::provider_config::upsert_provider(
+                providers,
+                key_store,
+                default_provider,
+                default_model,
+                sinocode_core::provider_config::ProviderUpsertRequest {
+                    name,
+                    original_name,
+                    provider_type,
+                    model,
+                    available_models,
+                    base_url,
+                    api_key,
+                    api_key_env,
+                    // 多把 key 池：前端在编辑对话框里维护整组，None 表示这次没碰凭据
+                    api_keys,
+                    api_key_envs,
+                    // GUI 保存提供商时恒设为默认（与原实现一致）
+                    set_as_default: true,
+                },
+            )
+        })
+        .await?;
 
     state.rebuild_router().await;
     Ok(())
@@ -533,32 +528,31 @@ pub(crate) async fn remove_custom_provider(
     state: tauri::State<'_, Arc<AppState>>,
     name: String,
 ) -> Result<(), String> {
-    let mut config = state.config.write().await;
+    state
+        .mutate_config(move |config| {
+            // 从 providers 列表中移除
+            let before = config.general.providers.len();
+            config.general.providers.retain(|p| p.name != name);
+            if config.general.providers.len() == before {
+                return Err(format!("提供商 '{}' 不存在", name));
+            }
 
-    // 从 providers 列表中移除
-    let before = config.general.providers.len();
-    config.general.providers.retain(|p| p.name != name);
-    if config.general.providers.len() == before {
-        return Err(format!("提供商 '{}' 不存在", name));
-    }
+            // 从 api_keys 中移除（v1.0.375: api_keys 键统一用小写，兼容历史数据先查小写再查原始）
+            config.api_keys.remove(&name.to_lowercase());
+            config.api_keys.remove(&name);
 
-    // 从 api_keys 中移除（v1.0.375: api_keys 键统一用小写，兼容历史数据先查小写再查原始）
-    config.api_keys.remove(&name.to_lowercase());
-    config.api_keys.remove(&name);
-
-    // 如果删除的是 default_provider，则重置为第一个
-    if config.general.default_provider == name {
-        config.general.default_provider = config
-            .general
-            .providers
-            .first()
-            .map(|p| p.name.clone())
-            .unwrap_or_default();
-    }
-
-    // 保存配置
-    config.save().map_err(|e| format!("保存配置失败: {}", e))?;
-    drop(config);
+            // 如果删除的是 default_provider，则重置为第一个
+            if config.general.default_provider == name {
+                config.general.default_provider = config
+                    .general
+                    .providers
+                    .first()
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
+            }
+            Ok(())
+        })
+        .await?;
 
     // 重建路由器
     state.rebuild_router().await;
@@ -1017,649 +1011,642 @@ pub(crate) async fn set_config(
     key: String,
     value: String,
 ) -> Result<(), String> {
-    // 串行化「读-改-写-保存」，避免前端并发 set_config 写同一临时文件导致保存失败
-    let save_result = {
-        let _save_guard = state.config_save_mutex.lock().await;
-        let config_to_save = {
-            let mut config = state.config.write().await;
-            match key.as_str() {
-                "default_model" => {
-                    config.general.default_model = value.clone();
-                    // 同步更新 providers 列表中对应提供商的 model 字段和 available_models
-                    // 避免 ProviderEntry.model 与 default_model 不一致导致 rebuild_router 使用过期模型
-                    // （default_model 自身已独立持久化，list_available_models 会从内置/自定义模型列表返回）
-                    //
-                    // 关键修复：AUTO_MODEL_SELECT（__sinocode_auto__）是"让AI自行选择"的内部路由标记，
-                    // 绝不是真实模型名。当聊天框选择"让AI自行选择"时前端会以 default_model 持久化该标记
-                    // 用于重启后恢复选择状态，但绝不能把它写进提供商的 model / available_models，
-                    // 否则 rebuild_router 会把它当成真实模型，导致 API 请求 model 字段变成 __sinocode_auto__。
-                    //
-                    // 跨提供商污染修复：若所选模型属于其他提供商（如 minimax-m2.5 属于 Ecloud），
-                    // 绝不能把它写入当前默认提供商（如 mimo）的 model/available_models——
-                    // 否则路由会随机把该模型发给不支持它的 API（HashMap 遍历顺序不定），
-                    // 触发 HTTP 400 "Unsupported model"。此时应切换默认提供商到模型归属方。
-                    let provider_name = config.general.default_provider.clone();
-                    if !provider_name.is_empty() && value != AUTO_MODEL_SELECT {
-                        // 当前默认提供商是否声明支持该模型（model 字段或 available_models）
-                        let current_claims = config.general.providers.iter().any(|p| {
-                            p.name == provider_name
-                                && (p.model == value || p.available_models.contains(&value))
-                        });
-                        if current_claims {
-                            if let Some(entry) = config
-                                .general
-                                .providers
-                                .iter_mut()
-                                .find(|p| p.name == provider_name)
+    // 落盘走「跨进程读-改-写」：先取磁盘最新基线 → 应用本次修改 → 只提交差异。
+    // 这样前端并发 set_config（Promise.allSettled）与「另一个窗口刚保存过」都不会
+    // 互相覆盖，实现见 `crate::config_store` 模块头。
+    //
+    // 这里不用闭包版 `mutate_config`：本函数的匹配分支要做异步的路径解析、重建沙箱
+    // 守卫、重置会话状态，闭包版只接受同步修改。
+    let before = state.fresh_config().await;
+    let committed = {
+        let mut config = before.clone();
+        match key.as_str() {
+            "default_model" => {
+                config.general.default_model = value.clone();
+                // 同步更新 providers 列表中对应提供商的 model 字段和 available_models
+                // 避免 ProviderEntry.model 与 default_model 不一致导致 rebuild_router 使用过期模型
+                // （default_model 自身已独立持久化，list_available_models 会从内置/自定义模型列表返回）
+                //
+                // 关键修复：AUTO_MODEL_SELECT（__sinocode_auto__）是"让AI自行选择"的内部路由标记，
+                // 绝不是真实模型名。当聊天框选择"让AI自行选择"时前端会以 default_model 持久化该标记
+                // 用于重启后恢复选择状态，但绝不能把它写进提供商的 model / available_models，
+                // 否则 rebuild_router 会把它当成真实模型，导致 API 请求 model 字段变成 __sinocode_auto__。
+                //
+                // 跨提供商污染修复：若所选模型属于其他提供商（如 minimax-m2.5 属于 Ecloud），
+                // 绝不能把它写入当前默认提供商（如 mimo）的 model/available_models——
+                // 否则路由会随机把该模型发给不支持它的 API（HashMap 遍历顺序不定），
+                // 触发 HTTP 400 "Unsupported model"。此时应切换默认提供商到模型归属方。
+                let provider_name = config.general.default_provider.clone();
+                if !provider_name.is_empty() && value != AUTO_MODEL_SELECT {
+                    // 当前默认提供商是否声明支持该模型（model 字段或 available_models）
+                    let current_claims = config.general.providers.iter().any(|p| {
+                        p.name == provider_name
+                            && (p.model == value || p.available_models.contains(&value))
+                    });
+                    if current_claims {
+                        if let Some(entry) = config
+                            .general
+                            .providers
+                            .iter_mut()
+                            .find(|p| p.name == provider_name)
+                        {
+                            entry.model = value.clone();
+                            // 仅当 available_models 非空时才追加默认模型。
+                            // 内置提供商（deepseek/qwen 等）的 available_models 初始为空，
+                            // 依赖 build_provider_config 的内置默认模型列表；若在此往空列表压入单个模型，
+                            // 会把它变成单元素列表，历史版本会误当作自定义模型覆盖掉完整内置列表，
+                            // 导致聊天框只显示一个模型（如只剩 deepseek-v4-pro）。
+                            // 自定义提供商创建时已显式写入模型列表（非空），此处追加仍能保证选中模型在列表中。
+                            if !entry.available_models.is_empty()
+                                && !entry.available_models.contains(&value)
                             {
-                                entry.model = value.clone();
-                                // 仅当 available_models 非空时才追加默认模型。
-                                // 内置提供商（deepseek/qwen 等）的 available_models 初始为空，
-                                // 依赖 build_provider_config 的内置默认模型列表；若在此往空列表压入单个模型，
-                                // 会把它变成单元素列表，历史版本会误当作自定义模型覆盖掉完整内置列表，
-                                // 导致聊天框只显示一个模型（如只剩 deepseek-v4-pro）。
-                                // 自定义提供商创建时已显式写入模型列表（非空），此处追加仍能保证选中模型在列表中。
-                                if !entry.available_models.is_empty()
-                                    && !entry.available_models.contains(&value)
-                                {
-                                    entry.available_models.push(value);
-                                }
+                                entry.available_models.push(value);
                             }
-                        } else {
-                            // 当前默认提供商不支持该模型：查找模型归属的其他提供商
-                            let owner = config
-                                .general
-                                .providers
-                                .iter()
-                                .find(|p| {
-                                    p.name != provider_name
-                                        && (p.model == value || p.available_models.contains(&value))
-                                })
-                                .map(|p| p.name.clone());
-                            if let Some(owner_name) = owner {
-                                // 模型属于其他提供商：切换默认提供商到归属方，
-                                // 保证请求路由到真正支持该模型的 API
-                                config.general.default_provider = owner_name.clone();
-                            } else if let Some(entry) = config
-                                .general
-                                .providers
-                                .iter_mut()
-                                .find(|p| p.name == provider_name)
+                        }
+                    } else {
+                        // 当前默认提供商不支持该模型：查找模型归属的其他提供商
+                        let owner = config
+                            .general
+                            .providers
+                            .iter()
+                            .find(|p| {
+                                p.name != provider_name
+                                    && (p.model == value || p.available_models.contains(&value))
+                            })
+                            .map(|p| p.name.clone());
+                        if let Some(owner_name) = owner {
+                            // 模型属于其他提供商：切换默认提供商到归属方，
+                            // 保证请求路由到真正支持该模型的 API
+                            config.general.default_provider = owner_name.clone();
+                        } else if let Some(entry) = config
+                            .general
+                            .providers
+                            .iter_mut()
+                            .find(|p| p.name == provider_name)
+                        {
+                            // 无人声明该模型：视为默认提供商的自定义模型（保持原有行为）
+                            entry.model = value.clone();
+                            if !entry.available_models.is_empty()
+                                && !entry.available_models.contains(&value)
                             {
-                                // 无人声明该模型：视为默认提供商的自定义模型（保持原有行为）
-                                entry.model = value.clone();
-                                if !entry.available_models.is_empty()
-                                    && !entry.available_models.contains(&value)
-                                {
-                                    entry.available_models.push(value);
-                                }
+                                entry.available_models.push(value);
                             }
                         }
                     }
                 }
-                "default_provider" => {
-                    config.general.default_provider = value;
+            }
+            "default_provider" => {
+                config.general.default_provider = value;
+            }
+            "context_window" => {
+                config.general.context_window = value
+                    .parse()
+                    .map_err(|e| format!("无效的上下文窗口大小: {}", e))?;
+            }
+            "inference_timeout_secs" => {
+                config.agent.inference_timeout_secs = value
+                    .parse()
+                    .map_err(|e| format!("无效的超时时间: {}", e))?;
+            }
+            "agent_timeout_secs" => {
+                config.agent.agent_timeout_secs = value
+                    .parse()
+                    .map_err(|e| format!("无效的 Agent 总超时时间: {}", e))?;
+            }
+            "compaction_threshold" => {
+                config.agent.compaction_threshold = value
+                    .parse()
+                    .map_err(|e| format!("无效的压缩阈值: {}", e))?;
+            }
+            "stream_idle_timeout_secs" => {
+                config.agent.stream_idle_timeout_secs = value
+                    .parse()
+                    .map_err(|e| format!("无效的流式空闲超时: {}", e))?;
+            }
+            "thinking_only_timeout_secs" => {
+                config.agent.thinking_only_timeout_secs = value
+                    .parse()
+                    .map_err(|e| format!("无效的思考超时: {}", e))?;
+            }
+            "no_content_wall_clock_timeout_secs" => {
+                config.agent.no_content_wall_clock_timeout_secs = value
+                    .parse()
+                    .map_err(|e| format!("无效的全程无正文超时: {}", e))?;
+            }
+            "project_root" => {
+                let root_path = std::path::Path::new(&value);
+                if !root_path.is_absolute() {
+                    return Err("project_root 必须为绝对路径".to_string());
                 }
-                "context_window" => {
-                    config.general.context_window = value
-                        .parse()
-                        .map_err(|e| format!("无效的上下文窗口大小: {}", e))?;
+                let canonical = tokio::fs::canonicalize(root_path)
+                    .await
+                    .map_err(|e| format!("project_root 无法解析: {}", e))?;
+                if !canonical.is_dir() {
+                    return Err("project_root 必须是目录".to_string());
                 }
-                "inference_timeout_secs" => {
-                    config.agent.inference_timeout_secs = value
-                        .parse()
-                        .map_err(|e| format!("无效的超时时间: {}", e))?;
-                }
-                "agent_timeout_secs" => {
-                    config.agent.agent_timeout_secs = value
-                        .parse()
-                        .map_err(|e| format!("无效的 Agent 总超时时间: {}", e))?;
-                }
-                "compaction_threshold" => {
-                    config.agent.compaction_threshold = value
-                        .parse()
-                        .map_err(|e| format!("无效的压缩阈值: {}", e))?;
-                }
-                "stream_idle_timeout_secs" => {
-                    config.agent.stream_idle_timeout_secs = value
-                        .parse()
-                        .map_err(|e| format!("无效的流式空闲超时: {}", e))?;
-                }
-                "thinking_only_timeout_secs" => {
-                    config.agent.thinking_only_timeout_secs = value
-                        .parse()
-                        .map_err(|e| format!("无效的思考超时: {}", e))?;
-                }
-                "no_content_wall_clock_timeout_secs" => {
-                    config.agent.no_content_wall_clock_timeout_secs = value
-                        .parse()
-                        .map_err(|e| format!("无效的全程无正文超时: {}", e))?;
-                }
-                "project_root" => {
-                    let root_path = std::path::Path::new(&value);
-                    if !root_path.is_absolute() {
-                        return Err("project_root 必须为绝对路径".to_string());
+                // 去除 Windows canonicalize 产生的 \\?\ 前缀，避免路径比较时与
+                // 模型提供的普通绝对路径不匹配，导致所有文件操作都返回 PermissionDenied
+                let canonical_str = canonical.to_string_lossy().to_string();
+                let canonical_str = canonical_str
+                    .strip_prefix(r"\\?\")
+                    .unwrap_or(&canonical_str)
+                    .to_string();
+                config.general.project_root = Some(canonical_str.clone());
+                // 记录到最近打开项目列表（用于「从历史项目中打开」下拉菜单）
+                {
+                    let mut recent = config.general.recent_projects.clone();
+                    // 去重：移除同路径项后前置，保持最近打开在前
+                    recent.retain(|p| p != &canonical_str);
+                    recent.insert(0, canonical_str.clone());
+                    // 最多保留 20 条，避免配置文件无限膨胀
+                    if recent.len() > 20 {
+                        recent.truncate(20);
                     }
-                    let canonical = tokio::fs::canonicalize(root_path)
-                        .await
-                        .map_err(|e| format!("project_root 无法解析: {}", e))?;
-                    if !canonical.is_dir() {
-                        return Err("project_root 必须是目录".to_string());
+                    config.general.recent_projects = recent;
+                }
+
+                // 打开目录后立即授予该文件夹的默认沙箱权限（类似 VS Code 信任当前文件夹）
+                // 将项目根目录加入 sandbox_guard 的 allowed_paths，使项目内文件操作自动放行，
+                // 并加载该项目已有的持久化审批规则，避免每次会话重复审批。
+                {
+                    let root = canonical_str.clone();
+                    let new_sandbox_config = build_sandbox_config(
+                        config.sandbox.network_enabled,
+                        config.sandbox.strict_mode,
+                        &root,
+                    );
+                    let mut guard = state.sandbox_guard.write().await;
+                    // 审计日志：替换守卫前先把旧 logger 的待写条目落盘。
+                    if let Err(e) = guard.flush_audit().await {
+                        tracing::warn!("GUI 打开目录：旧沙箱审计日志落盘失败: {}", e);
                     }
-                    // 去除 Windows canonicalize 产生的 \\?\ 前缀，避免路径比较时与
-                    // 模型提供的普通绝对路径不匹配，导致所有文件操作都返回 PermissionDenied
-                    let canonical_str = canonical.to_string_lossy().to_string();
-                    let canonical_str = canonical_str
-                        .strip_prefix(r"\\?\")
-                        .unwrap_or(&canonical_str)
+                    *guard = SandboxGuard::new(new_sandbox_config);
+                    guard.permissions_mut().load_persistent_rules(&root);
+                    tracing::info!("GUI 打开目录后已授予默认沙箱权限: {}", root);
+                }
+
+                // 关键修复：项目根目录变更后，立即重置会话状态
+                // 防止旧会话的消息历史/session_id 在新项目中被错误沿用
+                {
+                    // 清空消息历史
+                    let mut messages = state.current_messages.write().await;
+                    messages.clear();
+                    drop(messages);
+
+                    // 清空当前事件缓存
+                    state.current_events.write().await.clear();
+                    // 项目根目录已切换，旧会话的实时历史镜像必须丢弃
+                    crate::persistence::discard_messages_mirror(&state.agent_messages_mirror).await;
+
+                    // 生成新的会话 ID
+                    let new_session_id = sinocode_core::generate_session_id(None);
+                    {
+                        let mut sid = state.current_session_id.write().await;
+                        *sid = Some(new_session_id.clone());
+                    }
+                    save_last_session_id(&new_session_id).await;
+
+                    // 清空会话元数据
+                    {
+                        let mut meta = state.current_session_meta.write().await;
+                        *meta = None;
+                    }
+
+                    // 清空审批通道
+                    {
+                        let mut tx = state.approval_tx.write().await;
+                        *tx = None;
+                    }
+
+                    // 清空 checkpoing 回调的会话变更记录
+                    if let Some(callback) = state.checkpoint_callback.read().await.as_ref() {
+                        callback.clear_session_changes();
+                        callback.clear_round_checkpoints();
+                    }
+
+                    // 清空取消令牌
+                    *state.cancel_token.write().await = None;
+
+                    // 同步更新 AppState.project_root 供工具和 executor 使用
+                    {
+                        let mut root = state.project_root.write().await;
+                        *root = canonical_str.clone();
+                    }
+
+                    // 记忆库按项目隔离（<project>/.sinocode/memory）。
+                    // 项目切换后必须重新打开，否则记忆面板/检索/写入仍指向旧项目，
+                    // 既看不到新项目记忆，也会把旧项目记忆注入新项目上下文。
+                    if let Err(e) =
+                        crate::commands::memory::reopen_memory_store(state.inner(), &canonical_str)
+                            .await
+                    {
+                        tracing::warn!("项目根目录变更后切换记忆存储失败: {}", e);
+                    }
+
+                    // 关键：项目根目录变更后，立即重建 PluginRuntime。
+                    // 此前遗漏此步骤，导致用户在第二窗口选择新项目后，PluginRuntime 仍指向
+                    // 初始临时目录（%TEMP%\sinocode_second_instance），项目级插件/Skills/
+                    // Subagents 全部丢失。reload_plugin_runtime 内部会从 state 读取新的
+                    // project_root 并重新 PluginRuntime::new()。
+                    // 显式传入新根目录：此时 state.config 写锁仍在持有，
+                    // 绝不能让 reload 内部再去读 state.config（tokio RwLock 自锁）。
+                    if let Err(e) = reload_plugin_runtime(&state, &canonical_str).await {
+                        tracing::warn!("项目根目录变更后重建 PluginRuntime 失败: {}", e);
+                    }
+
+                    tracing::info!("项目根目录变更，已重置会话状态: {}", canonical_str);
+
+                    // v1.0.371: 同步更新跨进程窗口注册表
+                    crate::window_registry::update_project_root(canonical_str.clone());
+
+                    // v1.0.371: 动态更新窗口标题 → 项目文件夹名-SinoCode
+                    let folder_name = std::path::Path::new(&canonical_str)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("项目")
                         .to_string();
-                    config.general.project_root = Some(canonical_str.clone());
-                    // 记录到最近打开项目列表（用于「从历史项目中打开」下拉菜单）
-                    {
-                        let mut recent = config.general.recent_projects.clone();
-                        // 去重：移除同路径项后前置，保持最近打开在前
-                        recent.retain(|p| p != &canonical_str);
-                        recent.insert(0, canonical_str.clone());
-                        // 最多保留 20 条，避免配置文件无限膨胀
-                        if recent.len() > 20 {
-                            recent.truncate(20);
-                        }
-                        config.general.recent_projects = recent;
-                    }
-
-                    // 打开目录后立即授予该文件夹的默认沙箱权限（类似 VS Code 信任当前文件夹）
-                    // 将项目根目录加入 sandbox_guard 的 allowed_paths，使项目内文件操作自动放行，
-                    // 并加载该项目已有的持久化审批规则，避免每次会话重复审批。
-                    {
-                        let root = canonical_str.clone();
-                        let new_sandbox_config = build_sandbox_config(
-                            config.sandbox.network_enabled,
-                            config.sandbox.strict_mode,
-                            &root,
-                        );
-                        let mut guard = state.sandbox_guard.write().await;
-                        // 审计日志：替换守卫前先把旧 logger 的待写条目落盘。
-                        if let Err(e) = guard.flush_audit().await {
-                            tracing::warn!("GUI 打开目录：旧沙箱审计日志落盘失败: {}", e);
-                        }
-                        *guard = SandboxGuard::new(new_sandbox_config);
-                        guard.permissions_mut().load_persistent_rules(&root);
-                        tracing::info!("GUI 打开目录后已授予默认沙箱权限: {}", root);
-                    }
-
-                    // 关键修复：项目根目录变更后，立即重置会话状态
-                    // 防止旧会话的消息历史/session_id 在新项目中被错误沿用
-                    {
-                        // 清空消息历史
-                        let mut messages = state.current_messages.write().await;
-                        messages.clear();
-                        drop(messages);
-
-                        // 清空当前事件缓存
-                        state.current_events.write().await.clear();
-                        // 项目根目录已切换，旧会话的实时历史镜像必须丢弃
-                        crate::persistence::discard_messages_mirror(&state.agent_messages_mirror)
-                            .await;
-
-                        // 生成新的会话 ID
-                        let new_session_id = sinocode_core::generate_session_id(None);
-                        {
-                            let mut sid = state.current_session_id.write().await;
-                            *sid = Some(new_session_id.clone());
-                        }
-                        save_last_session_id(&new_session_id).await;
-
-                        // 清空会话元数据
-                        {
-                            let mut meta = state.current_session_meta.write().await;
-                            *meta = None;
-                        }
-
-                        // 清空审批通道
-                        {
-                            let mut tx = state.approval_tx.write().await;
-                            *tx = None;
-                        }
-
-                        // 清空 checkpoing 回调的会话变更记录
-                        if let Some(callback) = state.checkpoint_callback.read().await.as_ref() {
-                            callback.clear_session_changes();
-                            callback.clear_round_checkpoints();
-                        }
-
-                        // 清空取消令牌
-                        *state.cancel_token.write().await = None;
-
-                        // 同步更新 AppState.project_root 供工具和 executor 使用
-                        {
-                            let mut root = state.project_root.write().await;
-                            *root = canonical_str.clone();
-                        }
-
-                        // 记忆库按项目隔离（<project>/.sinocode/memory）。
-                        // 项目切换后必须重新打开，否则记忆面板/检索/写入仍指向旧项目，
-                        // 既看不到新项目记忆，也会把旧项目记忆注入新项目上下文。
-                        if let Err(e) = crate::commands::memory::reopen_memory_store(
-                            state.inner(),
-                            &canonical_str,
-                        )
-                        .await
-                        {
-                            tracing::warn!("项目根目录变更后切换记忆存储失败: {}", e);
-                        }
-
-                        // 关键：项目根目录变更后，立即重建 PluginRuntime。
-                        // 此前遗漏此步骤，导致用户在第二窗口选择新项目后，PluginRuntime 仍指向
-                        // 初始临时目录（%TEMP%\sinocode_second_instance），项目级插件/Skills/
-                        // Subagents 全部丢失。reload_plugin_runtime 内部会从 state 读取新的
-                        // project_root 并重新 PluginRuntime::new()。
-                        // 显式传入新根目录：此时 state.config 写锁仍在持有，
-                        // 绝不能让 reload 内部再去读 state.config（tokio RwLock 自锁）。
-                        if let Err(e) = reload_plugin_runtime(&state, &canonical_str).await {
-                            tracing::warn!("项目根目录变更后重建 PluginRuntime 失败: {}", e);
-                        }
-
-                        tracing::info!("项目根目录变更，已重置会话状态: {}", canonical_str);
-
-                        // v1.0.371: 同步更新跨进程窗口注册表
-                        crate::window_registry::update_project_root(canonical_str.clone());
-
-                        // v1.0.371: 动态更新窗口标题 → 项目文件夹名-SinoCode
-                        let folder_name = std::path::Path::new(&canonical_str)
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("项目")
-                            .to_string();
-                        let new_title = format!("{}-SinoCode", folder_name);
-                        if let Some(handle) = state.app_handle.read().unwrap().clone() {
-                            if let Some(win) = handle.get_webview_window("main") {
-                                let _ = win.set_title(&new_title);
-                                tracing::info!("窗口标题已更新: {}", new_title);
-                            }
+                    let new_title = format!("{}-SinoCode", folder_name);
+                    if let Some(handle) = state.app_handle.read().unwrap().clone() {
+                        if let Some(win) = handle.get_webview_window("main") {
+                            let _ = win.set_title(&new_title);
+                            tracing::info!("窗口标题已更新: {}", new_title);
                         }
                     }
                 }
-                "plan_mode" => {
-                    config.agent.plan_mode =
-                        value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
-                    // B/C 同源派生：这个开关既是引擎侧（提示词 / 批次拦截 /
-                    // 计划写盘）的真相源，也是工具执行层风险拦截的真相源。
-                    // 写入后同步 ToolContext.plan_mode，使正在运行与后续轮次
-                    // 的工具调用立即按同一计划开关判定（对齐 permission_mode）。
-                    *state
+            }
+            "plan_mode" => {
+                config.agent.plan_mode =
+                    value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                // B/C 同源派生：这个开关既是引擎侧（提示词 / 批次拦截 /
+                // 计划写盘）的真相源，也是工具执行层风险拦截的真相源。
+                // 写入后同步 ToolContext.plan_mode，使正在运行与后续轮次
+                // 的工具调用立即按同一计划开关判定（对齐 permission_mode）。
+                *state
+                    .executor
+                    .context()
+                    .plan_mode
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = config.agent.plan_mode;
+            }
+            "auto_approve_low_risk" => {
+                config.agent.auto_approve_low_risk =
+                    value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                // 同步执行器上下文：脚本内嵌套调用按「权限模式 + 本开关」共同
+                // 决定的阈值判定审批（S1），不同步会让设置改了但脚本仍按旧阈值放行。
+                {
+                    let mut auto_guard = state
                         .executor
                         .context()
-                        .plan_mode
+                        .auto_approve_low_risk
                         .write()
-                        .unwrap_or_else(|e| e.into_inner()) = config.agent.plan_mode;
+                        .unwrap_or_else(|e| e.into_inner());
+                    *auto_guard = config.agent.auto_approve_low_risk;
                 }
-                "auto_approve_low_risk" => {
-                    config.agent.auto_approve_low_risk =
-                        value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
-                    // 同步执行器上下文：脚本内嵌套调用按「权限模式 + 本开关」共同
-                    // 决定的阈值判定审批（S1），不同步会让设置改了但脚本仍按旧阈值放行。
-                    {
-                        let mut auto_guard = state
-                            .executor
-                            .context()
-                            .auto_approve_low_risk
-                            .write()
-                            .unwrap_or_else(|e| e.into_inner());
-                        *auto_guard = config.agent.auto_approve_low_risk;
-                    }
+            }
+            "auto_review" => {
+                config.agent.auto_review =
+                    value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+            }
+            "permission_mode" => {
+                config.agent.permission_mode = value.clone();
+                // 同步更新执行器上下文中的权限模式，使正在运行/后续的工具调用立即感知
+                {
+                    let mut mode_guard = state
+                        .executor
+                        .context()
+                        .permission_mode
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *mode_guard = value;
                 }
-                "auto_review" => {
-                    config.agent.auto_review =
-                        value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
-                }
-                "permission_mode" => {
-                    config.agent.permission_mode = value.clone();
-                    // 同步更新执行器上下文中的权限模式，使正在运行/后续的工具调用立即感知
-                    {
-                        let mut mode_guard = state
-                            .executor
-                            .context()
-                            .permission_mode
-                            .write()
-                            .unwrap_or_else(|e| e.into_inner());
-                        *mode_guard = value;
-                    }
-                }
-                "show_international_models" => {
-                    config.agent.show_international_models = value == "true";
-                }
-                "max_iterations" => {
-                    config.agent.max_iterations = value
-                        .parse()
-                        .map_err(|e| format!("无效的迭代次数: {}", e))?;
-                }
-                "output_style" => {
-                    config.agent.output_style = match value.to_lowercase().as_str() {
-                        "default" => sinocode_core::config::OutputStyle::Default,
-                        "explanatory" => sinocode_core::config::OutputStyle::Explanatory,
-                        "learning" => sinocode_core::config::OutputStyle::Learning,
-                        _ => sinocode_core::config::OutputStyle::Custom {
-                            instructions: value.to_string(),
-                        },
-                    };
-                }
-                "agent_effort_level" => {
-                    config.agent.agent_effort_level = match value.to_lowercase().as_str() {
-                        "fast" => sinocode_models::effort::EffortLevel::Fast,
-                        "normal" => sinocode_models::effort::EffortLevel::Normal,
-                        "high" => sinocode_models::effort::EffortLevel::High,
-                        "ultra" => sinocode_models::effort::EffortLevel::Ultra,
-                        _ => return Err(format!("无效努力级别: {}", value)),
-                    };
-                }
-                "trusted_tools" => {
-                    config.agent.trusted_tools = value
-                        .split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                }
-                "tool_permissions" => {
-                    let map: HashMap<String, String> = serde_json::from_str(&value)
-                        .map_err(|e| format!("无效的工具权限策略: {}", e))?;
-                    config.agent.tool_permissions = map
-                        .into_iter()
-                        .filter_map(|(k, v)| {
-                            let policy = match v.to_lowercase().as_str() {
-                                "auto" => sinocode_tools::types::PermissionPolicy::Auto,
-                                "confirm" => sinocode_tools::types::PermissionPolicy::Confirm,
-                                "deny" => sinocode_tools::types::PermissionPolicy::Deny,
-                                _ => return None,
-                            };
-                            Some((k, policy))
-                        })
-                        .collect();
-                }
-                "allowed_commands" => {
-                    let commands: Vec<String> = serde_json::from_str(&value)
-                        .map_err(|e| format!("无效的命令白名单: {}", e))?;
-                    config.general.allowed_commands = commands.clone();
-                    // v1.0.410：白名单热同步到执行器（旧实现仅启动时读取，需重启才生效）
-                    let effective = if commands.is_empty() {
-                        None
-                    } else {
-                        Some(commands)
-                    };
-                    match state.executor.allowed_commands_override_handle().write() {
-                        Ok(mut g) => *g = effective,
-                        Err(e) => *e.into_inner() = effective,
-                    }
-                }
-                "network_enabled" => {
-                    config.sandbox.network_enabled =
-                        value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
-                    // M14 加固：网络开关必须即时重建并共享 sandbox_guard，
-                    // 使正在运行/后续的任务都能立刻读到最新值。此前仅写 config 并依赖
-                    // 配置文件 watcher 重建，局部不稳定且运行中的 agent 读不到新值，
-                    // 导致用户在「安全与沙箱」勾选"网络访问"后任务仍报"沙箱无外网访问权限"。
-                    let root = config.general.project_root.clone().unwrap_or_default();
-                    let new_sandbox_config = build_sandbox_config(
-                        config.sandbox.network_enabled,
-                        config.sandbox.strict_mode,
-                        &root,
-                    );
-                    let mut guard = state.sandbox_guard.write().await;
-                    // 审计日志：替换守卫前先把旧 logger 的待写条目落盘。
-                    if let Err(e) = guard.flush_audit().await {
-                        tracing::warn!("GUI set_config：旧沙箱审计日志落盘失败: {}", e);
-                    }
-                    *guard = SandboxGuard::new(new_sandbox_config);
-                    guard.permissions_mut().load_persistent_rules(&root);
-                    tracing::info!(
-                        "GUI set_config：network_enabled={} 已即时重建 sandbox_guard",
-                        config.sandbox.network_enabled
-                    );
-                }
-                "strict_mode" => {
-                    config.sandbox.strict_mode =
-                        value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
-                    // M14 加固：严格模式开关同样即时重建共享 sandbox_guard（理由同上）。
-                    let root = config.general.project_root.clone().unwrap_or_default();
-                    let new_sandbox_config = build_sandbox_config(
-                        config.sandbox.network_enabled,
-                        config.sandbox.strict_mode,
-                        &root,
-                    );
-                    let mut guard = state.sandbox_guard.write().await;
-                    // 审计日志：替换守卫前先把旧 logger 的待写条目落盘。
-                    if let Err(e) = guard.flush_audit().await {
-                        tracing::warn!("GUI set_config：旧沙箱审计日志落盘失败: {}", e);
-                    }
-                    *guard = SandboxGuard::new(new_sandbox_config);
-                    guard.permissions_mut().load_persistent_rules(&root);
-                    tracing::info!(
-                        "GUI set_config：strict_mode={} 已即时重建 sandbox_guard",
-                        config.sandbox.strict_mode
-                    );
-                }
-                "command_idle_timeout_secs" => {
-                    let n: u64 = value.parse().map_err(|e| format!("无效的数字: {}", e))?;
-                    // 钳制到合法区间 60..=900
-                    let clamped = n.clamp(60, 900);
-                    config.agent.command_idle_timeout_secs = clamped;
-                    // 热更新：立即写入 executor 的 ToolContext，使运行中/后续命令即时生效，无需重启
-                    if let Ok(mut lock) = state.executor.context().command_idle_timeout_secs.write()
-                    {
-                        *lock = clamped;
-                    }
-                    tracing::info!(
-                        "GUI set_config：command_idle_timeout_secs={} 已热更新",
-                        clamped
-                    );
-                }
-                "server_host" => {
-                    config.server.host = value;
-                }
-                "server_port" => {
-                    config.server.port =
-                        value.parse().map_err(|e| format!("无效的端口号: {}", e))?;
-                }
-                "theme" => {
-                    config.general.theme = value;
-                }
-                "language" => {
-                    config.general.language = value;
-                }
-                "custom_instructions" => {
-                    // 前端展示字段，后端暂不持久化
-                }
-                "extended_thinking_enabled" => {
-                    config.agent.extended_thinking.enabled =
-                        value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
-                    // 启用时自动设置默认 budget
-                    if config.agent.extended_thinking.enabled
-                        && config.agent.extended_thinking.budget_tokens.is_none()
-                    {
-                        config.agent.extended_thinking.budget_tokens = Some(
-                            sinocode_models::types::ExtendedThinkingConfig::default_budget_for_level(
-                                &config.agent.extended_thinking.effort_level,
-                            ),
-                        );
-                    }
-                    // v1.0.410：同步状态栏运行时级别，避免下一轮发消息被旧值覆盖
-                    let synced = if config.agent.extended_thinking.enabled {
-                        config.agent.extended_thinking.effort_level.clone()
-                    } else {
-                        sinocode_models::types::EffortLevel::None
-                    };
-                    *state.effort_level.write().await = synced;
-                }
-                "thinking_effort_level" => {
-                    config.agent.extended_thinking.effort_level =
-                        match value.to_lowercase().as_str() {
-                            "none" => sinocode_models::types::EffortLevel::None,
-                            "low" => sinocode_models::types::EffortLevel::Low,
-                            "medium" => sinocode_models::types::EffortLevel::Medium,
-                            "high" => sinocode_models::types::EffortLevel::High,
-                            "xhigh" => sinocode_models::types::EffortLevel::XHigh,
-                            _ => return Err(format!("无效的思考级别: {}", value)),
+            }
+            "show_international_models" => {
+                config.agent.show_international_models = value == "true";
+            }
+            "max_iterations" => {
+                config.agent.max_iterations = value
+                    .parse()
+                    .map_err(|e| format!("无效的迭代次数: {}", e))?;
+            }
+            "output_style" => {
+                config.agent.output_style = match value.to_lowercase().as_str() {
+                    "default" => sinocode_core::config::OutputStyle::Default,
+                    "explanatory" => sinocode_core::config::OutputStyle::Explanatory,
+                    "learning" => sinocode_core::config::OutputStyle::Learning,
+                    _ => sinocode_core::config::OutputStyle::Custom {
+                        instructions: value.to_string(),
+                    },
+                };
+            }
+            "agent_effort_level" => {
+                config.agent.agent_effort_level = match value.to_lowercase().as_str() {
+                    "fast" => sinocode_models::effort::EffortLevel::Fast,
+                    "normal" => sinocode_models::effort::EffortLevel::Normal,
+                    "high" => sinocode_models::effort::EffortLevel::High,
+                    "ultra" => sinocode_models::effort::EffortLevel::Ultra,
+                    _ => return Err(format!("无效努力级别: {}", value)),
+                };
+            }
+            "trusted_tools" => {
+                config.agent.trusted_tools = value
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            "tool_permissions" => {
+                let map: HashMap<String, String> = serde_json::from_str(&value)
+                    .map_err(|e| format!("无效的工具权限策略: {}", e))?;
+                config.agent.tool_permissions = map
+                    .into_iter()
+                    .filter_map(|(k, v)| {
+                        let policy = match v.to_lowercase().as_str() {
+                            "auto" => sinocode_tools::types::PermissionPolicy::Auto,
+                            "confirm" => sinocode_tools::types::PermissionPolicy::Confirm,
+                            "deny" => sinocode_tools::types::PermissionPolicy::Deny,
+                            _ => return None,
                         };
-                    // 同步更新 budget_tokens 为该级别的默认值
+                        Some((k, policy))
+                    })
+                    .collect();
+            }
+            "allowed_commands" => {
+                let commands: Vec<String> =
+                    serde_json::from_str(&value).map_err(|e| format!("无效的命令白名单: {}", e))?;
+                config.general.allowed_commands = commands.clone();
+                // v1.0.410：白名单热同步到执行器（旧实现仅启动时读取，需重启才生效）
+                let effective = if commands.is_empty() {
+                    None
+                } else {
+                    Some(commands)
+                };
+                match state.executor.allowed_commands_override_handle().write() {
+                    Ok(mut g) => *g = effective,
+                    Err(e) => *e.into_inner() = effective,
+                }
+            }
+            "network_enabled" => {
+                config.sandbox.network_enabled =
+                    value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                // M14 加固：网络开关必须即时重建并共享 sandbox_guard，
+                // 使正在运行/后续的任务都能立刻读到最新值。此前仅写 config 并依赖
+                // 配置文件 watcher 重建，局部不稳定且运行中的 agent 读不到新值，
+                // 导致用户在「安全与沙箱」勾选"网络访问"后任务仍报"沙箱无外网访问权限"。
+                let root = config.general.project_root.clone().unwrap_or_default();
+                let new_sandbox_config = build_sandbox_config(
+                    config.sandbox.network_enabled,
+                    config.sandbox.strict_mode,
+                    &root,
+                );
+                let mut guard = state.sandbox_guard.write().await;
+                // 审计日志：替换守卫前先把旧 logger 的待写条目落盘。
+                if let Err(e) = guard.flush_audit().await {
+                    tracing::warn!("GUI set_config：旧沙箱审计日志落盘失败: {}", e);
+                }
+                *guard = SandboxGuard::new(new_sandbox_config);
+                guard.permissions_mut().load_persistent_rules(&root);
+                tracing::info!(
+                    "GUI set_config：network_enabled={} 已即时重建 sandbox_guard",
+                    config.sandbox.network_enabled
+                );
+            }
+            "strict_mode" => {
+                config.sandbox.strict_mode =
+                    value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                // M14 加固：严格模式开关同样即时重建共享 sandbox_guard（理由同上）。
+                let root = config.general.project_root.clone().unwrap_or_default();
+                let new_sandbox_config = build_sandbox_config(
+                    config.sandbox.network_enabled,
+                    config.sandbox.strict_mode,
+                    &root,
+                );
+                let mut guard = state.sandbox_guard.write().await;
+                // 审计日志：替换守卫前先把旧 logger 的待写条目落盘。
+                if let Err(e) = guard.flush_audit().await {
+                    tracing::warn!("GUI set_config：旧沙箱审计日志落盘失败: {}", e);
+                }
+                *guard = SandboxGuard::new(new_sandbox_config);
+                guard.permissions_mut().load_persistent_rules(&root);
+                tracing::info!(
+                    "GUI set_config：strict_mode={} 已即时重建 sandbox_guard",
+                    config.sandbox.strict_mode
+                );
+            }
+            "command_idle_timeout_secs" => {
+                let n: u64 = value.parse().map_err(|e| format!("无效的数字: {}", e))?;
+                // 钳制到合法区间 60..=900
+                let clamped = n.clamp(60, 900);
+                config.agent.command_idle_timeout_secs = clamped;
+                // 热更新：立即写入 executor 的 ToolContext，使运行中/后续命令即时生效，无需重启
+                if let Ok(mut lock) = state.executor.context().command_idle_timeout_secs.write() {
+                    *lock = clamped;
+                }
+                tracing::info!(
+                    "GUI set_config：command_idle_timeout_secs={} 已热更新",
+                    clamped
+                );
+            }
+            "server_host" => {
+                config.server.host = value;
+            }
+            "server_port" => {
+                config.server.port = value.parse().map_err(|e| format!("无效的端口号: {}", e))?;
+            }
+            "theme" => {
+                config.general.theme = value;
+            }
+            "language" => {
+                config.general.language = value;
+            }
+            "custom_instructions" => {
+                // 前端展示字段，后端暂不持久化
+            }
+            "extended_thinking_enabled" => {
+                config.agent.extended_thinking.enabled =
+                    value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                // 启用时自动设置默认 budget
+                if config.agent.extended_thinking.enabled
+                    && config.agent.extended_thinking.budget_tokens.is_none()
+                {
                     config.agent.extended_thinking.budget_tokens = Some(
                         sinocode_models::types::ExtendedThinkingConfig::default_budget_for_level(
                             &config.agent.extended_thinking.effort_level,
                         ),
                     );
-                    // v1.0.410：显式选择具体深度即视为开启思考（None 关闭）
-                    config.agent.extended_thinking.enabled =
-                        config.agent.extended_thinking.effort_level
-                            != sinocode_models::types::EffortLevel::None;
-                    *state.effort_level.write().await =
-                        config.agent.extended_thinking.effort_level.clone();
                 }
-                "auto_lint_after_edit" => {
-                    config.agent.auto_lint_after_edit =
-                        value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
-                }
-                "auto_test_after_edit" => {
-                    config.agent.auto_test_after_edit =
-                        value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
-                }
-                "auto_commit_after_task" => {
-                    config.agent.auto_commit_after_task =
-                        value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
-                }
-                "auto_fix_after_edit" => {
-                    config.agent.auto_fix_after_edit =
-                        value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
-                }
-                "base_url" => {
-                    // 查找或创建 default_provider 对应的 ProviderEntry，写入 base_url
-                    // 这样 create_router 会走 providers 列表路径，正确应用自定义端点
-                    let provider_name = config.general.default_provider.clone();
-                    let provider_type = match provider_name.as_str() {
-                        "custom_openai" => "openai".to_string(),
-                        "custom_anthropic" => "anthropic".to_string(),
-                        "lmstudio" => "openai".to_string(),
-                        other => other.to_string(),
+                // v1.0.410：同步状态栏运行时级别，避免下一轮发消息被旧值覆盖
+                let synced = if config.agent.extended_thinking.enabled {
+                    config.agent.extended_thinking.effort_level.clone()
+                } else {
+                    sinocode_models::types::EffortLevel::None
+                };
+                *state.effort_level.write().await = synced;
+            }
+            "thinking_effort_level" => {
+                config.agent.extended_thinking.effort_level = match value.to_lowercase().as_str() {
+                    "none" => sinocode_models::types::EffortLevel::None,
+                    "low" => sinocode_models::types::EffortLevel::Low,
+                    "medium" => sinocode_models::types::EffortLevel::Medium,
+                    "high" => sinocode_models::types::EffortLevel::High,
+                    "xhigh" => sinocode_models::types::EffortLevel::XHigh,
+                    _ => return Err(format!("无效的思考级别: {}", value)),
+                };
+                // 同步更新 budget_tokens 为该级别的默认值
+                config.agent.extended_thinking.budget_tokens = Some(
+                    sinocode_models::types::ExtendedThinkingConfig::default_budget_for_level(
+                        &config.agent.extended_thinking.effort_level,
+                    ),
+                );
+                // v1.0.410：显式选择具体深度即视为开启思考（None 关闭）
+                config.agent.extended_thinking.enabled =
+                    config.agent.extended_thinking.effort_level
+                        != sinocode_models::types::EffortLevel::None;
+                *state.effort_level.write().await =
+                    config.agent.extended_thinking.effort_level.clone();
+            }
+            "auto_lint_after_edit" => {
+                config.agent.auto_lint_after_edit =
+                    value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+            }
+            "auto_test_after_edit" => {
+                config.agent.auto_test_after_edit =
+                    value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+            }
+            "auto_commit_after_task" => {
+                config.agent.auto_commit_after_task =
+                    value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+            }
+            "auto_fix_after_edit" => {
+                config.agent.auto_fix_after_edit =
+                    value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+            }
+            "base_url" => {
+                // 查找或创建 default_provider 对应的 ProviderEntry，写入 base_url
+                // 这样 create_router 会走 providers 列表路径，正确应用自定义端点
+                let provider_name = config.general.default_provider.clone();
+                let provider_type = match provider_name.as_str() {
+                    "custom_openai" => "openai".to_string(),
+                    "custom_anthropic" => "anthropic".to_string(),
+                    "lmstudio" => "openai".to_string(),
+                    other => other.to_string(),
+                };
+                let entry = config
+                    .general
+                    .providers
+                    .iter_mut()
+                    .find(|p| p.name == provider_name);
+                if let Some(entry) = entry {
+                    entry.base_url = if value.is_empty() { None } else { Some(value) };
+                } else {
+                    // 避免把 __sinocode_auto__ 内部标记当作真实模型写入提供商条目
+                    let model = if config.general.default_model == AUTO_MODEL_SELECT {
+                        String::new()
+                    } else {
+                        config.general.default_model.clone()
                     };
-                    let entry = config
-                        .general
-                        .providers
-                        .iter_mut()
-                        .find(|p| p.name == provider_name);
-                    if let Some(entry) = entry {
-                        entry.base_url = if value.is_empty() { None } else { Some(value) };
-                    } else {
-                        // 避免把 __sinocode_auto__ 内部标记当作真实模型写入提供商条目
-                        let model = if config.general.default_model == AUTO_MODEL_SELECT {
-                            String::new()
-                        } else {
-                            config.general.default_model.clone()
-                        };
-                        config.general.providers.push(ProviderEntry {
-                            name: provider_name,
-                            provider_type,
-                            api: None,
-                            model,
-                            available_models: Vec::new(),
-                            api_key_env: None,
-                            api_key_envs: Vec::new(),
-                            base_url: if value.is_empty() { None } else { Some(value) },
-                            secret_key_env: None,
-                            send_stream_options: false,
-                            cache_ttl: None,
-                            cache_routing_key: None,
-                            compat: Default::default(),
-                        });
-                    }
-                }
-                _ if key.starts_with("api_key.") => {
-                    let provider_name = key.strip_prefix("api_key.").unwrap();
-                    let slot = provider_name.to_lowercase();
-                    if value.is_empty() {
-                        config.api_keys.remove(&slot);
-                    } else {
-                        // 替换**首把**并保留 2..N：这个入口一次只写一把（GUI 的
-                        // 「API 密钥管理」每行就是一个提供商的首把密钥）。直接写成
-                        // Single 会把已配好的多把池压成一把 —— 用户只是改了密钥，
-                        // 却悄悄丢掉了 429 轮换能力。整池编辑走 save_provider。
-                        let mut pool: Vec<String> = vec![value];
-                        pool.extend(
-                            config
-                                .api_keys
-                                .get(&slot)
-                                .map(|values| values.keys())
-                                .unwrap_or_default()
-                                .into_iter()
-                                .skip(1),
-                        );
-                        if let Some(values) = ApiKeyValues::from_keys(&pool) {
-                            config.api_keys.insert(slot, values);
-                        }
-                    }
-                }
-                "simple_model" => {
-                    config.general.simple_model = value;
-                }
-                "complex_model" => {
-                    config.general.complex_model = value;
-                }
-                "reasoning_preview_len" => {
-                    let len: usize = value
-                        .parse()
-                        .map_err(|e| format!("无效的思考预览字符数: {}", e))?;
-                    if len > 1000 {
-                        return Err("思考预览字符数最大为 1000".to_string());
-                    }
-                    config.general.reasoning_preview_len = len;
-                }
-                "collapse_completed_process" => {
-                    let v: bool = value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
-                    config.general.collapse_completed_process = v;
-                }
-                // ── R-v1.0.334: 飞书双向通知配置项 ──
-                // 这些 key 自 v1.0.309 飞书功能上线起就在 GeneralConfig 中存在，
-                // 但 set_config 的 match 此前遗漏了处理，所有 feishu_* 修改被静默拒绝（前端
-                // void invoke() 吞掉 Err，用户看不到错误），导致配置从未真正持久化，
-                // ConfigWatcher 热重载也读不到 feishu_enabled=true，WS 长连接永远不会启动。
-                // 补上后，前端设置页的飞书配置修改才能真正生效。
-                "feishu_enabled" => {
-                    let v: bool = value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
-                    config.general.feishu_enabled = v;
-                }
-                "feishu_app_id" => {
-                    config.general.feishu_app_id = value;
-                }
-                "feishu_app_secret" => {
-                    config.general.feishu_app_secret = value;
-                }
-                "feishu_target_open_id" => {
-                    config.general.feishu_target_open_id = value;
-                }
-                "feishu_timeout_minutes" => {
-                    let n: u64 = value.parse().map_err(|e| format!("无效的分钟数: {}", e))?;
-                    let clamped = n.clamp(5, 1440);
-                    config.general.feishu_timeout_minutes = clamped;
-                }
-                // ── [memory] 持久记忆配置 ──
-                "memory.auto_capture" => {
-                    let v: bool = value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
-                    config.memory.auto_capture = v;
-                }
-                "memory.recall_budget_chars" => {
-                    let n: usize = value
-                        .parse()
-                        .map_err(|e| format!("无效的字符预算: {}", e))?;
-                    config.memory.recall_budget_chars = n.clamp(100, 20_000);
-                }
-                _ => {
-                    return Err(format!("未知的配置项: {}", key));
+                    config.general.providers.push(ProviderEntry {
+                        name: provider_name,
+                        provider_type,
+                        api: None,
+                        model,
+                        available_models: Vec::new(),
+                        api_key_env: None,
+                        api_key_envs: Vec::new(),
+                        base_url: if value.is_empty() { None } else { Some(value) },
+                        secret_key_env: None,
+                        send_stream_options: false,
+                        cache_ttl: None,
+                        cache_routing_key: None,
+                        compat: Default::default(),
+                    });
                 }
             }
-            config.clone()
-        }; // 释放写锁
-           // 保存仍在配置保存互斥锁内执行，确保并发 set_config 不会同时写同一临时文件
-        config_to_save.save()
+            _ if key.starts_with("api_key.") => {
+                let provider_name = key.strip_prefix("api_key.").unwrap();
+                let slot = provider_name.to_lowercase();
+                if value.is_empty() {
+                    config.api_keys.remove(&slot);
+                } else {
+                    // 替换**首把**并保留 2..N：这个入口一次只写一把（GUI 的
+                    // 「API 密钥管理」每行就是一个提供商的首把密钥）。直接写成
+                    // Single 会把已配好的多把池压成一把 —— 用户只是改了密钥，
+                    // 却悄悄丢掉了 429 轮换能力。整池编辑走 save_provider。
+                    let mut pool: Vec<String> = vec![value];
+                    pool.extend(
+                        config
+                            .api_keys
+                            .get(&slot)
+                            .map(|values| values.keys())
+                            .unwrap_or_default()
+                            .into_iter()
+                            .skip(1),
+                    );
+                    if let Some(values) = ApiKeyValues::from_keys(&pool) {
+                        config.api_keys.insert(slot, values);
+                    }
+                }
+            }
+            "simple_model" => {
+                config.general.simple_model = value;
+            }
+            "complex_model" => {
+                config.general.complex_model = value;
+            }
+            "reasoning_preview_len" => {
+                let len: usize = value
+                    .parse()
+                    .map_err(|e| format!("无效的思考预览字符数: {}", e))?;
+                if len > 1000 {
+                    return Err("思考预览字符数最大为 1000".to_string());
+                }
+                config.general.reasoning_preview_len = len;
+            }
+            "collapse_completed_process" => {
+                let v: bool = value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                config.general.collapse_completed_process = v;
+            }
+            // ── R-v1.0.334: 飞书双向通知配置项 ──
+            // 这些 key 自 v1.0.309 飞书功能上线起就在 GeneralConfig 中存在，
+            // 但 set_config 的 match 此前遗漏了处理，所有 feishu_* 修改被静默拒绝（前端
+            // void invoke() 吞掉 Err，用户看不到错误），导致配置从未真正持久化，
+            // ConfigWatcher 热重载也读不到 feishu_enabled=true，WS 长连接永远不会启动。
+            // 补上后，前端设置页的飞书配置修改才能真正生效。
+            "feishu_enabled" => {
+                let v: bool = value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                config.general.feishu_enabled = v;
+            }
+            "feishu_app_id" => {
+                config.general.feishu_app_id = value;
+            }
+            "feishu_app_secret" => {
+                config.general.feishu_app_secret = value;
+            }
+            "feishu_target_open_id" => {
+                config.general.feishu_target_open_id = value;
+            }
+            "feishu_timeout_minutes" => {
+                let n: u64 = value.parse().map_err(|e| format!("无效的分钟数: {}", e))?;
+                let clamped = n.clamp(5, 1440);
+                config.general.feishu_timeout_minutes = clamped;
+            }
+            // ── [memory] 持久记忆配置 ──
+            "memory.auto_capture" => {
+                let v: bool = value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                config.memory.auto_capture = v;
+            }
+            "memory.recall_budget_chars" => {
+                let n: usize = value
+                    .parse()
+                    .map_err(|e| format!("无效的字符预算: {}", e))?;
+                config.memory.recall_budget_chars = n.clamp(100, 20_000);
+            }
+            _ => {
+                return Err(format!("未知的配置项: {}", key));
+            }
+        }
+        config
     };
-    if let Err(e) = save_result {
-        return Err(format!("保存配置到文件失败: {}", e));
-    }
+    state.commit_config(&before, committed).await?;
 
     // 模型相关配置变更后，无需重启即可重建路由器使新配置生效
     let needs_router_rebuild = matches!(
@@ -1689,11 +1676,8 @@ pub(crate) async fn set_auto_select_models(
     models: Vec<String>,
     fallback_model: String,
 ) -> Result<(), String> {
-    let save_result = {
-        let _save_guard = state.config_save_mutex.lock().await;
-        let config_to_save = {
-            let mut config = state.config.write().await;
-
+    state
+        .mutate_config(|config| {
             let mut cleaned: Vec<String> = Vec::new();
             for model in models.iter().map(|m| m.trim()) {
                 if model.is_empty() || model == sinocode_models::router::AUTO_MODEL_SELECT {
@@ -1713,14 +1697,9 @@ pub(crate) async fn set_auto_select_models(
                 } else {
                     fallback
                 };
-
-            config.clone()
-        };
-        config_to_save.save()
-    };
-    if let Err(e) = save_result {
-        return Err(format!("保存配置到文件失败: {}", e));
-    }
+            Ok(())
+        })
+        .await?;
 
     state.rebuild_router().await;
     Ok(())

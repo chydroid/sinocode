@@ -33,16 +33,20 @@ pub(crate) async fn set_effort_level(
     drop(current);
 
     // v1.0.410：状态栏切换同步落盘到设置，避免重启丢失、与设置页分叉。
-    // 锁顺序 config → effort 在 set_config 中存在，故此处先释放 effort 锁再取 config。
+    // v1.0.572：落盘走 mutate_config —— 锁内重读 + 只写 delta，别的窗口同时保存
+    // 不会把这里的修改带走（反之亦然）。
+    if let Err(e) = state
+        .mutate_config(|config| {
+            config.agent.extended_thinking.effort_level = effort.clone();
+            config.agent.extended_thinking.enabled = effort != EffortLevel::None;
+            config.agent.extended_thinking.budget_tokens = Some(
+                sinocode_models::types::ExtendedThinkingConfig::default_budget_for_level(&effort),
+            );
+            Ok(())
+        })
+        .await
     {
-        let mut config = state.config.write().await;
-        config.agent.extended_thinking.effort_level = effort.clone();
-        config.agent.extended_thinking.enabled = effort != EffortLevel::None;
-        config.agent.extended_thinking.budget_tokens =
-            Some(sinocode_models::types::ExtendedThinkingConfig::default_budget_for_level(&effort));
-        if let Err(e) = config.save() {
-            tracing::warn!("状态栏思考级别持久化失败: {}", e);
-        }
+        tracing::warn!("状态栏思考级别持久化失败: {}", e);
     }
 
     Ok(format!("{:?}", effort))

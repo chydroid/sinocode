@@ -16,6 +16,7 @@ use tracing_subscriber::prelude::*;
 // 自动更新模块（单一状态源 + 原子 rename 下载落盘 + PowerShell 外部安装脚本）
 mod alloc_guard;
 mod commands;
+mod config_store;
 mod crash_log;
 mod dto;
 mod events;
