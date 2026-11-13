@@ -747,62 +747,31 @@ export default function FileTree() {
     }
   };
 
-  // v1.0.370: 双重保险自动加载 --project-root
-  // 保险 A：setup 延迟 1.5s/2.5s emit 事件，React useEffect 监听
-  // 保险 B：mount 后主动 query get_pending_project_root（兜底）
-  // 启动期同一路径会有三路自动加载触发（800ms 兜底查询 / 1.5s 事件 / 2.5s 重发事件），
-  // 用 ref 做幂等去重：同一项目只真正加载并提示一次，避免连弹三条
-  // 「已加载项目」以及重复 set_config 反复重置会话。
-  const autoLoadHandledRef = useRef<string | null>(null);
-  const autoLoadCliProject = async (path: string) => {
-    if (autoLoadHandledRef.current === path) {
-      console.log("[autoLoadCliProject] 该项目已处理过，跳过重复触发:", path);
-      return;
-    }
-    // 同步占位，防并发触发（兜底查询与事件时间接近）双跑
-    autoLoadHandledRef.current = path;
-    console.log("[autoLoadCliProject] loading:", path);
-    try {
-      // 先让后端 project_root 落盘，再切换前端根路径触发文件树加载，
-      // 避免列表校验读到旧根而显示"空目录"。
-      await invoke("set_config", { key: "project_root", value: path });
-      setRootPath(path);
-      toast("success", `已加载项目: ${path.split(/[/\\]/).pop() || path}`, 3000);
-    } catch (err) {
-      // 加载失败时放行，允许后续事件/兜底重试
-      autoLoadHandledRef.current = null;
-      console.error("[autoLoadCliProject] failed:", err);
-      toast("error", `自动加载项目失败: ${err}`, 5000);
-    }
-  };
-
-  // 保险 A：事件监听
+  // v1.0.571：启动期项目根恢复（`app-start-open-project` 事件 + pending 兜底查询）
+  // 已上移到常驻的 `useStartupProjectRoot`（挂在 Layout 上）。原因是 FileTree 在
+  // 「隐藏文件树 / 仪表盘 / 专注模式」下会被整体卸载，恢复逻辑留在组件内会随之中断
+  // —— 这正是「重开 App 后聊天记录在、项目根目录丢了」的直接成因。
+  //
+  // 这里只保留一件事：跟随 `config-changed` 事件同步本地 rootPath。
+  // 项目根可能由启动恢复 hook 或设置页改写，FileTree 若已挂载必须跟着变，
+  // 否则会继续显示旧根下的文件列表。
   useEffect(() => {
-    let unlisten: UnlistenFn | null = null;
-    (async () => {
-      unlisten = await listen<string>("app-start-open-project", (event) => {
-        autoLoadCliProject(event.payload);
-      });
-    })();
-    return () => { unlisten?.(); };
-  }, []);
-
-  // 保险 B：mount 后主动 query（兜底，setup emit 可能早于 useEffect 注册）
-  useEffect(() => {
-    const t = setTimeout(async () => {
+    let mounted = true;
+    const syncRootPath = async () => {
       try {
-        const pending = await invoke<string | null>("get_pending_project_root");
-        if (pending) {
-          console.log("[mount] get_pending_project_root 命中:", pending, "(兜底加载)");
-          await autoLoadCliProject(pending);
-        } else {
-          console.log("[mount] 无 pending 项目");
-        }
+        const cfg = await invoke<AppConfig>("get_config");
+        if (!mounted) return;
+        const root = cfg.project_root || "";
+        setRootPath(prev => (prev === root ? prev : root));
       } catch (e) {
-        console.warn("[mount] get_pending_project_root 异常:", e);
+        console.error("同步项目根目录失败:", e);
       }
-    }, 800);
-    return () => clearTimeout(t);
+    };
+    window.addEventListener("config-changed", syncRootPath);
+    return () => {
+      mounted = false;
+      window.removeEventListener("config-changed", syncRootPath);
+    };
   }, []);
 
   /// 截断项目显示名：

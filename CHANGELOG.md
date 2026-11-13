@@ -6,7 +6,7 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
-## [Unreleased]
+## [1.0.571] — 2026-11-13
 
 ### 改进：品牌标记改为机器人头（替代 1.0.570 的八向星芒）
 
@@ -44,6 +44,30 @@
 - `git status` 被「始终允许」后，`git status; <任意命令>` 因前缀匹配整条命令串被
   `AutoApproved` 放行，绕过危险模式 / Windows 危险命令 / 黑名单三道检查。
 - 调整顺序为：危险模式 → Windows 危险命令 → 黑名单 → 持久化规则 → 白名单。
+
+### 修复：重开 App 后「聊天记录在，项目根目录却丢了」
+
+三个独立缺陷叠加，表现为偶发丢项目根：
+
+- **持久化字段被第二实例抹掉（主因）**：`AppState::new` 在第二实例分支里写
+  `config.general.project_root = None`，而该 config 就是 `state.config`；
+  `set_config` / `set_effort_level` / `set_auto_select_models` 任何一次 `save()`
+  都会 clone 整个 config 落盘，于是磁盘上的项目根被永久清空。下次正常启动读回
+  `None`，会话仍在（按 session 落盘、`list_all_sessions` 跨项目）但项目根没了。
+  现改为纯函数 `resolve_working_dir()`：第二实例只把**本窗口工作目录**切到临时目录，
+  持久化字段只读不写；`get_config` 对第二实例返回空根以维持「空项目」显示语义。
+- **启动恢复逻辑挂在可卸载组件上**：`app-start-open-project` 事件监听、
+  `get_pending_project_root` 兜底查询（读后清空）此前都在 `FileTree` 里，而
+  「隐藏文件树 / 仪表盘 / 专注模式」会直接卸载该组件 —— 三条恢复路径同时失效，
+  pending 无人消费即永久丢失。现上移为常驻 hook `useStartupProjectRoot`（挂在
+  Layout），FileTree 只跟随 `config-changed` 同步 rootPath。
+- **`state.project_root` 初始化为占位值 `.`**：导致 `list_sessions`、fs 监听、
+  MCP 插件根在启动瞬间都指向 GUI 进程 cwd（安装目录）。现初始化为真实工作目录，
+  沙箱授权也统一按 `working_dir` 而非持久化字段（顺带修掉第二实例把上个项目根
+  放进自己白名单的多窗口隔离漏洞）。
+- 回归测试：`state::tests` 3 条（第二实例不继承上个项目 / 第一实例沿用配置根 /
+  无配置时保持占位语义）；`useStartupProjectRoot.test.ts` 4 条（pending 命中写入、
+  事件与兜底幂等只写一次、无 pending 不重置会话、失败后允许重试）。
 
 ## [1.0.570] — 2026-11-13
 

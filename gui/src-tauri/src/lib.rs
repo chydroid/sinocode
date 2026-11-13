@@ -678,7 +678,8 @@ Start-Sleep -Milliseconds 300
                 app_state_for_setup.set_app_handle(app.handle().clone());
 
                 // v1.0.371: 注册本窗口到跨进程注册表
-                // 初始 project_root 从 AppState 读（可能是 "." 占位），set_config("project_root") 时会 update
+                // 初始 project_root 从 AppState 读（第一实例为上次打开的项目，
+                // 第二实例为占位临时目录），set_config("project_root") 时会 update
                 {
                     let current_root = app_state_for_setup.project_root.blocking_read().clone();
                     if let Some(win) = app.get_webview_window("main") {

@@ -207,6 +207,36 @@ pub(crate) fn build_sandbox_config(
     base
 }
 
+/// 解析本窗口的实际工作目录。
+///
+/// **纯函数，只读 `configured_root`，绝不修改持久化配置。**
+///
+/// 第二实例（已有窗口在跑）不恢复项目，用系统临时目录承载本窗口：
+/// 不用 "." —— 那可能是 C:\ 或含巨型 target 目录的项目根，`PluginRuntime::new`
+/// 递归扫描会栈溢出 / OOM（v1.0.368 加固）。
+///
+/// 历史 bug（v1.0.571 修复）：旧实现在第二实例分支里写
+/// `config.general.project_root = None`。该 config 随后成为 `state.config`，而
+/// `set_config` / `set_effort_level` / 任何 `config.save()` 都会 clone 整个 config
+/// 落盘 —— 于是磁盘上的项目根被永久抹掉，下次正常启动读回 None，表现为
+/// 「聊天记录还在（会话按 session 落盘、list_all_sessions 跨项目），
+///  但项目根目录丢了」。本函数把「本窗口工作目录」与「持久化字段」彻底解耦。
+pub(crate) fn resolve_working_dir(
+    is_second_instance: bool,
+    configured_root: Option<&str>,
+) -> String {
+    if is_second_instance {
+        let temp = std::env::temp_dir().join("sinocode_second_instance");
+        // 确保目录存在——PluginRuntime::new 需要它（虽内部会 gracefully fallback，
+        // 但提前创建能避免多余的 "目录不存在" warn 日志）
+        let _ = std::fs::create_dir_all(&temp);
+        return temp.to_string_lossy().to_string();
+    }
+    configured_root
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| ".".to_string())
+}
+
 impl AppState {
     /// 初始化应用状态
     ///
@@ -216,24 +246,12 @@ impl AppState {
         // 工作区信任管理器先于配置加载初始化：未信任工作区的项目配置不参与加载
         sinocode_core::init_default_workspace_trust_manager();
         // 加载配置
-        let mut config = SinoCodeConfig::load();
-        // 第二个窗口实例：不恢复上一个窗口正在使用的项目，显示空项目状态
-        // v1.0.368 加固：不用 "."（可能是 C:\ 或含巨型 target 目录的项目根），
-        // 用系统临时目录确保 PluginRuntime::new 不会递归扫描大目录导致栈溢出 / OOM
-        let working_dir: String = if is_second_instance {
-            config.general.project_root = None;
-            let temp = std::env::temp_dir().join("sinocode_second_instance");
-            // 确保目录存在——PluginRuntime::new 需要它（虽内部会 gracefully fallback，
-            // 但提前创建能避免多余的 "目录不存在" warn 日志）
-            let _ = std::fs::create_dir_all(&temp);
-            temp.to_string_lossy().to_string()
-        } else {
-            config
-                .general
-                .project_root
-                .clone()
-                .unwrap_or_else(|| ".".to_string())
-        };
+        let config = SinoCodeConfig::load();
+        // 第二个窗口实例：不恢复上一个窗口正在使用的项目，显示空项目状态。
+        // 注意：只影响**本窗口的工作目录**，绝不修改 `config.general.project_root`
+        // （该字段是持久化值，见 `resolve_working_dir` 的注释）。
+        let working_dir =
+            resolve_working_dir(is_second_instance, config.general.project_root.as_deref());
 
         // 创建模型路由器（空，后续通过 rebuild_router 填充）
         // 遗留代码仅注册 openai/custom 类型，已移除；rebuild_router 支持全量提供商类型
@@ -404,8 +422,11 @@ impl AppState {
         // 创建会话存储
         //
         // 创建沙箱守卫
-        // 启动时若已配置项目根目录，将其加入 allowed_paths，授予默认沙箱权限
-        let startup_root = config.general.project_root.clone().unwrap_or_default();
+        // 启动时把**本窗口实际工作目录**加入 allowed_paths，授予默认沙箱权限。
+        // 注意用 `working_dir` 而不是 `config.general.project_root`：第二实例的
+        // working_dir 是临时目录，若按持久化字段授权，等于把上一个窗口的项目根
+        // 也放进了新窗口的沙箱白名单（多窗口隔离失效）。
+        let startup_root = working_dir.clone();
         let sandbox_config = build_sandbox_config(
             config.sandbox.network_enabled,
             config.sandbox.strict_mode,
@@ -496,7 +517,12 @@ impl AppState {
             send_lock: Arc::new(tokio::sync::Mutex::new(())),
             pending_messages: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
             checkpoint_callback: Arc::new(RwLock::new(None)),
-            project_root: Arc::new(RwLock::new(".".to_string())),
+            // 与 config 里的项目根保持一致（非第二实例即上次打开的项目）。
+            // 旧实现固定写占位值 "."，导致 `get_project_root` 必须依赖「回退到
+            // config」才拿得到真实根，而任何直接读 state.project_root 的代码
+            // （session 过滤、fs 监听、MCP 插件根）都会拿到 GUI 进程 cwd（安装目录），
+            // 表现为「项目根明明在，却查不到本项目会话 / 监听了错误的目录」。
+            project_root: Arc::new(RwLock::new(working_dir.clone())),
             cli_pending_project_root: Arc::new(RwLock::new(None)),
             is_second_instance,
             memory_store: Arc::new(RwLock::new(memory_store)),
@@ -1060,5 +1086,43 @@ impl AppState {
             let mut mgr_guard = self.subagent_manager.write().await;
             *mgr_guard = new_manager;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_working_dir;
+
+    /// 回归护栏（v1.0.571）：第二实例不得改动持久化项目根。
+    ///
+    /// 旧实现把 `config.general.project_root` 置 None 来表达「本窗口不恢复项目」，
+    /// 而该 config 就是 state.config，任何一次 save 都会把 None 写盘，导致用户
+    /// 下次正常启动时项目根目录凭空消失（会话仍在，因为会话按 session 落盘）。
+    #[test]
+    fn second_instance_does_not_inherit_previous_project() {
+        let configured = "D:/develop/sinocode";
+        let working = resolve_working_dir(true, Some(configured));
+        // 工作目录切到临时目录（多窗口隔离），不继承上个窗口的项目根；
+        // 持久化字段由调用方原样保留，任何 save 都不会把它写没。
+        assert!(
+            working.contains("sinocode_second_instance"),
+            "第二实例应使用独立临时目录，实际: {working}"
+        );
+        assert_ne!(working, configured, "第二实例不应沿用上个窗口的项目根");
+    }
+
+    /// 第一实例必须沿用配置里的项目根，否则启动即丢项目。
+    #[test]
+    fn first_instance_uses_configured_root() {
+        assert_eq!(
+            resolve_working_dir(false, Some(r"D:/develop/sinocode")),
+            r"D:/develop/sinocode"
+        );
+    }
+
+    /// 从未打开过项目时保持既有占位语义（"."），供 get_project_root 回退。
+    #[test]
+    fn first_instance_falls_back_to_placeholder() {
+        assert_eq!(resolve_working_dir(false, None), ".");
     }
 }

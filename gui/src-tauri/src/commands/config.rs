@@ -74,7 +74,15 @@ pub(crate) async fn get_config(
         server_host: config.server.host.clone(),
         is_second_instance: state.is_second_instance,
         server_port: config.server.port,
-        project_root: config.general.project_root.clone().unwrap_or_default(),
+        // 第二实例不恢复项目：**持久化字段保持原值**（由 `state.project_root` 承担
+        // 本窗口的工作目录），这里只对前端暴露空根，让标题栏与文件树按「空项目」
+        // 渲染。旧实现在 AppState::new 里直接把 config 字段置 None，任何后续
+        // save 都会把它写盘，导致项目根永久丢失。
+        project_root: if state.is_second_instance {
+            String::new()
+        } else {
+            config.general.project_root.clone().unwrap_or_default()
+        },
         recent_projects: config.general.recent_projects.clone(),
         context_window: config.general.context_window,
         inference_timeout_secs: config.agent.inference_timeout_secs,
