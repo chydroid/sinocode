@@ -1246,10 +1246,10 @@ pub(crate) async fn set_config(
                     // 关键：项目根目录变更后，立即重建 PluginRuntime。
                     // 此前遗漏此步骤，导致用户在第二窗口选择新项目后，PluginRuntime 仍指向
                     // 初始临时目录（%TEMP%\sinocode_second_instance），项目级插件/Skills/
-                    // Subagents 全部丢失。reload_plugin_runtime 内部会从 state 读取新的
-                    // project_root 并重新 PluginRuntime::new()。
-                    // 显式传入新根目录：此时 state.config 写锁仍在持有，
-                    // 绝不能让 reload 内部再去读 state.config（tokio RwLock 自锁）。
+                    // Subagents 全部丢失。
+                    // 显式传新根目录，而不是让 reload 去读配置/状态：此刻本次修改还只存在于
+                    // 局部副本里（尚未 commit_config），任何「按 state 现读」的路径都会拿到
+                    // 旧项目根，重建出来的运行时又指回上一个项目。
                     if let Err(e) = reload_plugin_runtime(&state, &canonical_str).await {
                         tracing::warn!("项目根目录变更后重建 PluginRuntime 失败: {}", e);
                     }
