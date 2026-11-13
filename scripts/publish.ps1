@@ -578,7 +578,7 @@ if ($WhatIf) {
   } else {
     $create = Invoke-GiteeJson -Method "Post" -Uri "$api" -Payload $payload
     if (-not $create.Success) {
-      # 幽灵 release 复查 + 最小 ASCII body 兜底（与 publish_gitee.ps1 实测方案一致）
+      # 幽灵 release 复查 + 最小 ASCII body 兜底（早期发布脚本实测方案，本脚本已自包含）
       $phantom = Get-GiteeJson "$api/tags/$tag"
       if (-not ($phantom -and $phantom.id)) {
         $mini = @{ tag_name = $tag; name = "SinoCode v$Version"; body = "SinoCode v$Version"; target_commitish = $Branch; draft = $false; prerelease = $false }

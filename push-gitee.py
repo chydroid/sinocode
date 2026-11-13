@@ -15,7 +15,7 @@
 - 临时文件用完即删
 
 用法：
-    python push-gitee.py            # 推 master + tag v1.0.423
+    python push-gitee.py            # 推 master + 本地最新版本 tag（动态取，勿写死版本号）
     python push-gitee.py --no-tags  # 只推 master
 """
 import base64
