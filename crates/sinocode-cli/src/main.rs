@@ -454,7 +454,7 @@ async fn main_inner() -> anyhow::Result<()> {
         let tagline_c = cli_color(&cli_center("中国人的编码神器", inner), "\x1b[33m");
         let sub_c = cli_color(&cli_center("快 · 稳 · 懂你的编码伙伴", inner), "\x1b[2m");
 
-        // 像素徽标「代码星芒」：8 行半块字符，居中在横幅宽度内。
+        // 像素徽标「机器人头」：8 行半块字符，居中在横幅宽度内。
         // NO_COLOR / TERM=dumb 时退化为单色半块剪影；行宽与彩色模式一致，
         // 居中口径不变。颜色开关与横幅文字共用 terminal::cli_colors_enabled()。
         let logo = pixel_logo::ansi_lines(pixel_logo::cli_colors_enabled());

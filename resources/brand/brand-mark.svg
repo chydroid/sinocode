@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120">
+  <g id="sc-head">
+    <rect x="1.80" y="1.80" width="116.40" height="116.40" rx="14.40" fill="#0d1421"/>
+  </g>
+  <g id="sc-visor">
+    <rect x="24.00" y="34.80" width="72.00" height="34.80" rx="12.60" fill="#1e2d44"/>
+  </g>
+  <g id="sc-eye-1">
+    <rect x="35.10" y="44.40" width="15.60" height="15.60" rx="2.70" fill="#14b8a6"/>
+  </g>
+  <g id="sc-eye-2">
+    <rect x="69.30" y="44.40" width="15.60" height="15.60" rx="2.70" fill="#14b8a6"/>
+  </g>
+  <g id="sc-mouth-1">
+    <rect x="42.00" y="75.60" width="10.20" height="8.40" rx="3.00" fill="#f2c078"/>
+  </g>
+  <g id="sc-mouth-2">
+    <rect x="54.90" y="75.60" width="10.20" height="8.40" rx="3.00" fill="#f2c078"/>
+  </g>
+  <g id="sc-mouth-3">
+    <rect x="67.80" y="75.60" width="10.20" height="8.40" rx="3.00" fill="#f2c078"/>
+  </g>
+</svg>

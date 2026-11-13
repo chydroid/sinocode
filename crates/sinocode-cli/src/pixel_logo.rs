@@ -1,23 +1,26 @@
 // =============================================================================
-// SinoCode CLI - 像素徽标「代码星芒」（Sino Spark）
+// SinoCode CLI - 像素徽标「机器人头」（Robot Face）
 // =============================================================================
-// 一份 20×16 的像素网格 + 三套调色板，两处消费：
+// 一份 20×16 的像素网格 + 两套调色板，两处消费：
 //   1. CLI 启动横幅（`main.rs`）：`ansi_lines()` 输出 20 列 × 8 行 ANSI 文本；
 //   2. TUI 空态欢迎页（`tui/render.rs`）：`tui_lines()` 输出 ratatui `Line`。
 //
-// 图形：八向收尖星芒（暖珊瑚五阶渐变）+ 中心 Teal 方核 + 奶油高光环。
-//   - 星芒沿用 Claude 系「放射暖色」的神韵，但用中心方核做自有记忆点：
-//     方核既是「中」字框，也是代码框 / 芯片，同时对齐 GUI 的 --accent
-//     `#0d9488`，让 CLI / TUI / GUI 三端共用同一套品牌语言。
-//   - 与 `.workbuddy/brand/gen_brand.py` 的 `GRID` 同源；改图请同步改那里，
-//     再由脚本生成应用图标，避免终端与图标各画一套。
+// 图形：深色圆角头 + 面罩 + 两枚青眼 + 琥珀嘴栅。终端里深色实心头不可见，
+// 所以网格版把头部画成轮廓线，眼睛与嘴不变 —— 同一份几何，两种渲染。
+//   - 青对齐 GUI 的 --accent 家族，CLI / TUI / GUI 三端同一套品牌语言。
+//   - 与 `resources/brand/gen_brand.py` 的归一化几何同源；改图请改生成器，
+//     它会同时产出终端网格、应用图标 PNG 和可编辑 SVG 矢量源。
+//
+// 为什么图标级只留「轮廓 + 两眼 + 一嘴」：这一格只有 20×16。历史三版都栽在
+// 细节过多 —— 八向星芒读成米字、折角配三火花在 32px 退回放射状星标。
+// 识别靠的是「两亮点 + 一横条」这套最小面部结构，不是细节。
 //
 // 渲染用半块字符 `▀` / `▄`：一个字符格纵向承载 2 个像素，像素近似正方形
 // （终端字符通常 1:2），比整块 `██` 省一半宽高，也比纯 ASCII 更有像素感。
 //
 // 颜色刻意不用 24 位真彩做 CLI：256 色（xterm）在 Windows Terminal / conhost /
 // 各类 SSH 终端上都稳定。TUI 走 `Color::Rgb`（ratatui 直接支持），并针对
-// `SINOCODE_THEME=light` 提供压深调色板，避免浅色在白底上糊成一片。
+// `SINOCODE_THEME=light` 提供压深调色板，避免琥珀色在白底上糊成一片。
 // =============================================================================
 
 use ratatui::style::{Color, Style};
@@ -30,60 +33,43 @@ pub(crate) const WIDTH: usize = 20;
 const HEIGHT: usize = 16;
 
 /// 像素网格：`.` 透明，其余字符为调色板下标：
-/// `1` 深珊瑚（芒尖）· `2` 珊瑚 · `3` 蜜桃 · `4` 琥珀 ·
-/// `5` 奶油高光环 · `T` Teal 方核
+/// `E` 青（头部轮廓与眼睛）· `M` 琥珀（嘴栅）
 const GRID: [&str; HEIGHT] = [
-    ".........11.........",
-    "...1.....11.....1...",
-    "....2....22....2....",
-    ".....3..3333..3.....",
-    "......3.3333.3......",
-    ".......555555.......",
-    "....3345TTTT5433....",
-    "11223345TTTT54332211",
-    "11223345TTTT54332211",
-    "....3345TTTT5433....",
-    ".......555555.......",
-    "......3.3333.3......",
-    ".....3..3333..3.....",
-    "....2....22....2....",
-    "...1.....11.....1...",
-    ".........11.........",
+    "....................",
+    "....................",
+    "...EEEEEEEEEEEEEE...",
+    "...E............E...",
+    "...E............E...",
+    "...E............E...",
+    "...E...EE..EE...E...",
+    "...E...EE..EE...E...",
+    "...E............E...",
+    "...E....MMMM....E...",
+    "...E............E...",
+    "...E............E...",
+    "...E............E...",
+    "...EEEEEEEEEEEEEE...",
+    "....................",
+    "....................",
 ];
-
-/// 深色终端调色板（RGB）：暖珊瑚五阶渐变 + Teal 方核
-const PALETTE: [(u8, u8, u8); 6] = [
-    (184, 74, 58),   // 1 深珊瑚（芒尖）
-    (217, 119, 87),  // 2 珊瑚
-    (233, 161, 120), // 3 蜜桃
-    (242, 192, 120), // 4 琥珀
-    (255, 241, 220), // 5 奶油高光环
-    (13, 148, 136),  // T Teal 方核（GUI --accent #0d9488）
+/// 深色终端调色板（RGB）：两色，与 `gen_brand.py` 的 PAL 槽位一一对应
+const PALETTE: [(u8, u8, u8); 2] = [
+    (20, 184, 166),  // E 青：头部轮廓与眼睛（比 --accent 提亮，保证深底对比）
+    (242, 192, 120), // M 琥珀：嘴栅
 ];
 
 /// 同一调色板的 xterm-256 最近色（CLI 用，由 RGB 欧氏距离计算得出）
-const PALETTE_256: [u8; 6] = [131, 173, 180, 216, 230, 30];
+const PALETTE_256: [u8; 2] = [37, 216];
 
-/// 浅色终端调色板：整体压深，避免浅色在白底上消失
-const PALETTE_LIGHT: [(u8, u8, u8); 6] = [
-    (160, 58, 44),   // 1
-    (193, 90, 62),   // 2
-    (211, 128, 86),  // 3
-    (196, 142, 62),  // 4
-    (224, 186, 116), // 5
-    (10, 112, 104),  // T
-];
+/// 浅色终端调色板：青压回品牌 --accent 本值，琥珀压深，避免白底上发飘
+const PALETTE_LIGHT: [(u8, u8, u8); 2] = [(13, 148, 136), (196, 142, 62)];
 
 /// 像素字符 → 调色板下标（`.` 及其它 = 透明）
 #[inline]
 fn pixel_index(ch: u8) -> Option<usize> {
     match ch {
-        b'1' => Some(0),
-        b'2' => Some(1),
-        b'3' => Some(2),
-        b'4' => Some(3),
-        b'5' => Some(4),
-        b'T' => Some(5),
+        b'E' => Some(0),
+        b'M' => Some(1),
         _ => None,
     }
 }
@@ -101,7 +87,7 @@ pub(crate) fn cli_colors_enabled() -> bool {
 /// CLI 横幅用：输出 20 列 × 8 行的 ANSI 文本（每行 20 个显示列）。
 ///
 /// `colored = false` 时退化为单色半块剪影（`▀`/`▄`/`█`），不混入任何转义
-/// 序列；三态字符仍能完整表达上下两个像素的有无，星芒轮廓不会糊成实心方块。
+/// 序列；三态字符仍能完整表达上下两个像素的有无，图形轮廓不会糊成实心方块。
 /// 两种模式行数与可见宽度完全一致，调用方可以无差别居中。
 pub(crate) fn ansi_lines(colored: bool) -> Vec<String> {
     let mut out = Vec::with_capacity(HEIGHT.div_ceil(2));
@@ -147,7 +133,7 @@ fn cell_ansi(top: Option<usize>, bottom: Option<usize>, colored: bool) -> String
 ///
 /// `light = true` 时换用压深的调色板（浅色主题下奶油色会看不见）。
 pub(crate) fn tui_lines(light: bool) -> Vec<Line<'static>> {
-    let palette: &[(u8, u8, u8); 6] = if light { &PALETTE_LIGHT } else { &PALETTE };
+    let palette: &[(u8, u8, u8); 2] = if light { &PALETTE_LIGHT } else { &PALETTE };
     let mut out = Vec::with_capacity(HEIGHT.div_ceil(2));
     let mut y = 0;
     while y < HEIGHT {
@@ -193,23 +179,82 @@ mod tests {
         }
     }
 
-    #[test]
-    fn grid_is_four_way_symmetric() {
-        // 星芒必须四向对称：上下翻转、左右翻转后网格不变
-        for y in 0..HEIGHT {
-            for x in 0..WIDTH {
-                assert_eq!(
-                    GRID[y].as_bytes()[x],
-                    GRID[HEIGHT - 1 - y].as_bytes()[x],
-                    "上下不对称 @({x},{y})"
-                );
-                assert_eq!(
-                    GRID[y].as_bytes()[x],
-                    GRID[y].as_bytes()[WIDTH - 1 - x],
-                    "左右不对称 @({x},{y})"
-                );
+    /// 网格中某字符的全部坐标
+    fn cells_of(ch: u8) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for (y, row) in GRID.iter().enumerate() {
+            for (x, c) in row.bytes().enumerate() {
+                if c == ch {
+                    out.push((x, y));
+                }
             }
         }
+        out
+    }
+
+    /// 面部内部（排除头部轮廓那一圈）的青色格
+    fn interior_eye_cells() -> Vec<(usize, usize)> {
+        cells_of(b'E')
+            .into_iter()
+            .filter(|&(x, y)| x > 3 && x < WIDTH - 4 && y > 2 && y < HEIGHT - 3)
+            .collect()
+    }
+
+    #[test]
+    fn face_has_two_eyes_and_one_mouth() {
+        // 识别核心是「两眼 + 一嘴」，不是细节。眼睛必须是左右两组、嘴必须
+        // 是一条不断裂的横条并位于眼睛下方 —— 任一不满足就不再读作脸。
+        let eyes = interior_eye_cells();
+        assert_eq!(eyes.len(), 8, "两只眼各 2×2 格，实际: {eyes:?}");
+
+        let mut cols: Vec<usize> = eyes.iter().map(|c| c.0).collect();
+        cols.sort_unstable();
+        cols.dedup();
+        let mut groups = 1;
+        for w in cols.windows(2) {
+            if w[1] - w[0] > 1 {
+                groups += 1;
+            }
+        }
+        assert_eq!(groups, 2, "应正好两只眼睛，列分布: {cols:?}");
+
+        let mouth = cells_of(b'M');
+        assert!(!mouth.is_empty(), "缺少嘴栅");
+        let mouth_row = mouth[0].1;
+        assert!(mouth.iter().all(|c| c.1 == mouth_row), "嘴必须是一条横条");
+        let mut mx: Vec<usize> = mouth.iter().map(|c| c.0).collect();
+        mx.sort_unstable();
+        assert_eq!(
+            mx.last().unwrap() - mx.first().unwrap() + 1,
+            mx.len(),
+            "嘴条不应断裂"
+        );
+
+        let eye_bottom = eyes.iter().map(|c| c.1).max().unwrap();
+        assert!(mouth_row > eye_bottom, "嘴应在眼睛下方");
+    }
+
+    #[test]
+    fn face_is_centred_within_the_grid() {
+        // 脸是对称的（对称本身不是问题，问题是「无意义的放射对称」），
+        // 但必须居中：眼睛中点落在网格中线上，头部轮廓上下留白相等。
+        let eyes = interior_eye_cells();
+        let left = eyes.iter().map(|c| c.0).min().unwrap();
+        let right = eyes.iter().map(|c| c.0).max().unwrap();
+        let eye_mid = (left + right + 1) as f32 / 2.0;
+        assert!(
+            (eye_mid - WIDTH as f32 / 2.0).abs() <= 0.5,
+            "眼睛应居中：中点 {eye_mid} vs 网格中线 {}",
+            WIDTH as f32 / 2.0
+        );
+
+        let first = GRID.iter().position(|r| r.contains('E')).unwrap();
+        let last = GRID.iter().rposition(|r| r.contains('E')).unwrap();
+        assert_eq!(
+            first,
+            HEIGHT - 1 - last,
+            "头部应上下居中：首行 {first} / 末行 {last}"
+        );
     }
 
     #[test]
@@ -225,9 +270,10 @@ mod tests {
     }
 
     #[test]
-    fn teal_core_matches_gui_accent() {
-        // 中心方核必须对齐 GUI 的 --accent #0d9488，避免三端品牌色漂移
-        assert_eq!(PALETTE[5], (13, 148, 136));
+    fn teal_matches_gui_accent() {
+        // 浅色主题直接用品牌 --accent #0d9488；深色主题提亮一档保证深底对比，
+        // 两者必须同源，避免三端品牌色漂移。
+        assert_eq!(PALETTE_LIGHT[0], (13, 148, 136));
     }
 
     #[test]
@@ -294,15 +340,15 @@ mod tests {
     }
 
     #[test]
-    fn plain_mode_keeps_star_outline_not_a_solid_block() {
-        // 单色降级要保留星芒轮廓（▀/▄/█ 三态），不能糊成一个实心矩形
+    fn plain_mode_keeps_mark_outline_not_a_solid_block() {
+        // 单色降级要保留图形轮廓（▀/▄/█ 三态），不能糊成一个实心矩形
         let plain = ansi_lines(false).concat();
         assert!(plain.contains('▀'), "应保留上半块像素");
         assert!(plain.contains('▄'), "应保留下半块像素");
         assert!(plain.contains('█'), "应保留满块像素");
         assert!(
             plain.chars().filter(|&c| c == ' ').count() > 20,
-            "星芒之间必须留有负空间，不能是实心块"
+            "头部内部必须留有负空间，不能是实心块"
         );
     }
 
