@@ -12,6 +12,62 @@
 > P0 缺陷 + 参数容错 + 工程门禁 + 跨会话检索；验证走完整质量门。
 > 对标结论与剩余缺口见 `docs/pi-benchmark-deep-dive-2026-10-24.md` 本批小节。
 
+> **11-13 增补**：下列三节（品牌视觉 / 多 Key 集成测试 mock / clippy 清零）为本待发布
+> 版本收尾时合入，不属于「对照 Pi 找差距」批次，单列以便审阅。
+
+### 改进：TUI / CLI 彩色像素徽标与应用图标重做（品牌视觉统一）
+
+- 新增 `crates/sinocode-cli/src/pixel_logo.rs`：20×16 半块字符网格，8 向收尖星芒 +
+  暖珊瑚五阶渐变 + 4×4 Teal 方核（对齐 GUI `--accent #0d9488`）+ 奶油高光环。
+  6 槽位色板取代原先 10 色小机器人；CLI 走 xterm-256、TUI 走 `Color::Rgb`，
+  两端共用同一份网格，256 色号由生成器按最近色精确算出。
+- CLI / TUI 双端接入；`NO_COLOR` / `TERM=dumb` / 非 TTY 降级为 `▀/▄/█` 三态单色
+  剪影（零转义序列且保留星芒轮廓，不再是实心方块），light 主题用压深色板。
+- **横幅收敛到「纯交互 REPL + stdout 是 TTY」**：新增 `should_show_banner()`，
+  `terminal::cli_colors_enabled()` 成为唯一上色判据；`version` / `doctor` /
+  `completions` / `--version` / headless / rpc / mcp-server 等机器可读路径 stdout
+  保持纯净，实测无横幅、无 ANSI。TUI 由自己的欢迎页展示徽标，窄终端按宽度选短标语。
+- 图标全套重做：`tauri icon` 从 `resources/brand/app-icon.png` 生成 52 个文件
+  （ico/icns/png/Windows 磁贴/Android/iOS），同步 `gui/public/logo.png` / `logo.ico`；
+  与终端徽标共用同一套几何。源生成器 `resources/brand/gen_brand.py`（纯标准库，
+  无 Pillow 依赖）与终端渲染模拟 `sim_terminal.py` 一并纳入版本库，图标可复现。
+- 单测：徽标四向对称、色板全覆盖、彩色/单色像素占据一致、256 色号合法、
+  单色保留轮廓 + 横幅判定；`cargo test -p sinocode-cli --bin sinocode` 470 passed。
+
+### 修复：多 Key 轮换集成测试的裸 TCP mock 提前关连接（真实 RST）
+
+- **现象**：`rotates_to_next_key_on_real_http_429` 间歇失败（第二次请求读不到
+  `Authorization`），`gives_up_..._after_two_passes` 长跑十余分钟，`cargo test
+  --workspace` 全量卡住。此前误判为「mock 时序不稳定」，实测抓包推翻该结论。
+- **根因**：mock 的 `read_request_head` 只读到请求头就 `drop(socket)`，请求体留在
+  内核接收缓冲区 → TCP 发 **RST 而非 FIN** → reqwest 判为 transport fault 触发
+  自动重试；重试走 `fresh_transport_client()`（无 default headers），于是第二条
+  请求头里没有 `Authorization`，mock 误判为「第二把 key 成功」。
+- **修法**：改为 `read_request`，按 `Content-Length` 把请求体读干净；响应后
+  `AsyncWriteExt::shutdown()` 半关闭写端，让客户端看到干净 EOF。两个用例各加
+  「所有请求必须带 Authorization」回归断言。
+- **实测**：2 个用例连续 5 轮全绿、耗时稳定 2.02s（原 14 分钟）；
+  `cargo test --workspace --no-fail-fast` 全量 39 个目标、4593 passed / 0 failed，
+  1m15s 完成，不再卡住。
+- **顺带发现、本轮未改**：`transport.rs::request_with_retry` 在重试时换用
+  `fresh_transport_client()`，而 `RequestBuilder::build()` 产出的 Request 不含原
+  client 的 default headers（reqwest 在 `execute` 阶段才合并），因此线上 5xx /
+  网络抖动重试会丢 `Authorization` 等认证头。涉及 6 个 provider、14 处调用点，
+  且 Bedrock 的 SigV4 为动态签名，需独立评估后再改，不在本次收尾范围内。
+
+### 工程：全 workspace `clippy -D warnings` 清零（Rust 1.99 新 lint）
+
+- `cargo clippy --workspace --keep-going -- -D warnings` 从 25 处报错清到 0 error：
+  `sinocode-cli`（悬空 doc comment / `sort_by_cached_key` / `clamp` / range loop）、
+  `sinocode-models`（`is_none_or` / `then_some`）、`sinocode-tools`（`is_some_and`）、
+  `sinocode-plugins`（`push`）、`sinocode-core`（16 处，含 DP 初始化改迭代器）、
+  `gui/src-tauri`（2 处）。改法均为逻辑等价替换。
+- `AgentStreamEvent::Done { output: AgentOutput }` 保留值语义，加
+  `#[allow(clippy::large_enum_variant)]` 并写明理由：`Done` 在事件流只出现一次，
+  Box 化要改 GUI / SSE / CLI / evals 共 20+ 处模式匹配与构造，收益与破坏性不匹配。
+- **验证**：`cargo test --workspace --lib --bins` 4410 passed / 0 failed（11 个目标全绿）；
+  `npx tsc --noEmit` 通过。残留的 incremental lock 文件警告是 Windows 环境噪声，非代码 lint。
+
 ### 修复：MCP 刷新造出「幽灵工具」——上一轮对标 Pi 的去重特性反噬（§9.49）
 
 **这是上一轮 §9-6「MCP 工具名注册期去歧义」引入的回归**。本轮先写红测试实证、再修：

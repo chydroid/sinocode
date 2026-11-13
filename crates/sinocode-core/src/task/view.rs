@@ -20,13 +20,13 @@ use super::graph::{GraphError, ReplayOutcome, TaskGraph};
 use super::ids::{ConversationId, TaskId};
 use super::types::{TaskEventLine, TaskRecord, TASK_EVENT_TYP};
 
-/// 增量流订阅接收端（规划 §M3 验收第 3 条：`watch() -> 增量流`）。
-///
-/// - 初始值 = 订阅时刻的当前快照；
-/// - 每次成功 `advance` / `try_advance` 推送一个新快照（单槽通道，旧快照被覆盖，
-///   消费者永远读到最新投影，无背压——与 pull 模型一致的设计取舍）；
-/// - 视图卸载（所有 `TaskGraphWatch` 句柄 drop）后 sender 被丢弃，
-///   `Receiver::changed()` 立即返回 `Err(Closed)`，消费者据此优雅退出循环。
+// 增量流订阅接收端（规划 §M3 验收第 3 条：`watch() -> 增量流`）：
+//
+// - 初始值 = 订阅时刻的当前快照；
+// - 每次成功 `advance` / `try_advance` 推送一个新快照（单槽通道，旧快照被覆盖，
+//   消费者永远读到最新投影，无背压——与 pull 模型一致的设计取舍）；
+// - 视图卸载（所有 `TaskGraphWatch` 句柄 drop）后 sender 被丢弃，
+//   `Receiver::changed()` 立即返回 `Err(Closed)`，消费者据此优雅退出循环。
 
 /// 视图状态：图 + 已接受事件流的尾部信息。
 ///

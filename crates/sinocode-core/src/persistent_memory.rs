@@ -1021,7 +1021,7 @@ impl PersistentMemoryStore {
             .map_err(|e| CoreError::Internal(format!("查询准备失败: {}", e)))?;
 
         let entries = stmt
-            .query_map(params![limit as i64], |row| Self::row_to_entry(row))
+            .query_map(params![limit as i64], Self::row_to_entry)
             .map_err(|e| CoreError::Internal(format!("查询执行失败: {}", e)))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| CoreError::Internal(format!("结果收集失败: {}", e)))?;
@@ -1046,7 +1046,7 @@ impl PersistentMemoryStore {
             .map_err(|e| CoreError::Internal(format!("查询准备失败: {}", e)))?;
 
         let entries = stmt
-            .query_map(params![task_id], |row| Self::row_to_entry(row))
+            .query_map(params![task_id], Self::row_to_entry)
             .map_err(|e| CoreError::Internal(format!("查询执行失败: {}", e)))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| CoreError::Internal(format!("结果收集失败: {}", e)))?;

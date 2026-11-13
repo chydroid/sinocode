@@ -19,24 +19,42 @@ use sinocode_models::ProviderConfig;
 const QUOTA_BODY: &str = r#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota"}}"#;
 const OK_BODY: &str = r#"{"id":"chatcmpl-mock","object":"chat.completion","created":1700000000,"model":"mock-model","choices":[{"index":0,"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
 
-/// 只读到请求头就返回；请求体留在缓冲区里不管 —— 我们紧接着就关连接。
-async fn read_request_head(socket: &mut TcpStream) -> Option<String> {
+/// 读**完整**一条 HTTP/1.1 请求：先读到头部结束（`\r\n\r\n`），再按
+/// `Content-Length` 把请求体也读干净。
+///
+/// 请求体必须读干净：只读头部就 `drop(socket)` 时，内核接收缓冲区里还有
+/// 未读数据，TCP 会发 RST 而不是 FIN；reqwest 把这当成 transport fault 并
+/// 触发自动重试，测试就会看到一条「多出来的、没有 Authorization 头」的请求。
+/// 这是本 mock 之前间歇性失败的根因，不是轮换算法的问题。
+async fn read_request(socket: &mut TcpStream) -> Option<String> {
     let mut buf: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 1024];
-    loop {
+    let mut chunk = [0u8; 4096];
+    // `buf` 累积所有已读字节，因此 `\r\n\r\n` 跨 TCP 分包也能正确识别。
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
         let n = socket.read(&mut chunk).await.ok()?;
-        if n == 0 {
-            return (!buf.is_empty()).then(|| String::from_utf8_lossy(&buf).to_string());
+        if n == 0 || buf.len() > 64 * 1024 {
+            return None;
         }
         buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            buf.truncate(pos);
-            return Some(String::from_utf8_lossy(&buf).to_string());
+    };
+
+    let head = String::from_utf8_lossy(&buf[..head_end - 4]).to_string();
+    let body_len: usize = header_value(&head, "content-length")
+        .parse()
+        .unwrap_or(0);
+    // 头部之后可能已经顺带读到了一部分/全部 body。
+    let mut remaining = body_len.saturating_sub(buf.len() - head_end);
+    while remaining > 0 {
+        let n = socket.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            break;
         }
-        if buf.len() > 64 * 1024 {
-            return Some(String::from_utf8_lossy(&buf).to_string());
-        }
+        remaining = remaining.saturating_sub(n);
     }
+    Some(head)
 }
 
 fn header_value(head: &str, name: &str) -> String {
@@ -55,7 +73,7 @@ async fn serve(listener: TcpListener, requests: Arc<Mutex<Vec<String>>>, keys_ex
         };
         let requests = requests.clone();
         tokio::spawn(async move {
-            let Some(head) = read_request_head(&mut socket).await else {
+            let Some(head) = read_request(&mut socket).await else {
                 return;
             };
             let auth = header_value(&head, "authorization");
@@ -73,8 +91,13 @@ async fn serve(listener: TcpListener, requests: Arc<Mutex<Vec<String>>>, keys_ex
                 body.len(),
                 body
             );
-            let _ = socket.write_all(response.as_bytes()).await;
+            if socket.write_all(response.as_bytes()).await.is_err() {
+                return;
+            }
             let _ = socket.flush().await;
+            // 半关闭写端：接收缓冲区已读空，客户端读完响应体后看到干净的 EOF，
+            // 不会收到 RST，也就不会触发 reqwest 的 transport 重试。
+            let _ = AsyncWriteExt::shutdown(&mut socket).await;
         });
     }
 }
@@ -119,10 +142,16 @@ async fn rotates_to_next_key_on_real_http_429() {
         "pong",
         "换 key 后应拿到第二把的真实响应"
     );
+    let seen = requests.lock().unwrap().clone();
     assert_eq!(
-        requests.lock().unwrap().as_slice(),
+        seen.as_slice(),
         &["Bearer key-1".to_string(), "Bearer key-2".to_string()],
         "应恰好两次请求：第一把 429 后立刻换第二把，不在同一把上退避重试"
+    );
+    assert!(
+        seen.iter().all(|a| a.starts_with("Bearer key-")),
+        "每条请求都必须带 Authorization；空头说明请求体没读干净导致 RST，\
+         并触发了不带 default_headers 的重试: {seen:?}"
     );
 }
 
@@ -139,11 +168,15 @@ async fn gives_up_to_the_provider_failover_chain_after_two_passes() {
         .expect_err("两把 key 均超额时应报错");
     let message = format!("{}", error);
 
+    let seen = requests.lock().unwrap().clone();
     assert_eq!(
-        requests.lock().unwrap().len(),
+        seen.len(),
         4,
-        "2 把 key 来回两轮共 4 次请求，实际: {:?}",
-        requests.lock().unwrap()
+        "2 把 key 来回两轮共 4 次请求，实际: {seen:?}"
+    );
+    assert!(
+        seen.iter().all(|a| a.starts_with("Bearer key-")),
+        "4 次请求都必须带 Authorization；空头说明 mock 提前关连接触发了额外重试: {seen:?}"
     );
     assert!(
         classify_failover_error_message(&message).should_mark_unavailable(),

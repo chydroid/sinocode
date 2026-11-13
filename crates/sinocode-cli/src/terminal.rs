@@ -26,6 +26,27 @@ pub(crate) fn tty_enabled() -> bool {
     std::io::stdout().is_terminal()
 }
 
+/// CLI 是否该上色：stdout 必须是终端，且尊重 `NO_COLOR` / `TERM=dumb` 惯例。
+///
+/// 横幅文字、像素徽标、状态提示统一走这里，避免「文字有色但徽标是单色剪影」
+/// 这类半生效状态；所有需要纯净 stdout 的路径（headless / rpc / 管道）也依赖它。
+#[inline]
+pub(crate) fn cli_colors_enabled() -> bool {
+    if !tty_enabled() {
+        return false;
+    }
+    if std::env::var_os("NO_COLOR").is_some() {
+        return false;
+    }
+    if std::env::var("TERM")
+        .map(|t| t.eq_ignore_ascii_case("dumb"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    true
+}
+
 /// stdin 是否交互终端（`/resume` 选择器等需要读按键的场景）
 ///
 /// 与 `tty_enabled()` 分开判断：`sinocode` 的 stdout 可以是终端而 stdin 被
@@ -56,7 +77,7 @@ pub(crate) fn cli_center(s: &str, width: usize) -> String {
 
 /// 将字符串按指定显示宽度整体着色（转义序列不计入宽度，先定位后上色）
 pub(crate) fn cli_color(s: &str, code: &str) -> String {
-    if tty_enabled() && !code.is_empty() {
+    if cli_colors_enabled() && !code.is_empty() {
         format!("{code}{s}\x1b[0m")
     } else {
         s.to_string()

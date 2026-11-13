@@ -73,8 +73,8 @@ pub fn is_continuation_session_title(title: &str) -> bool {
         return false;
     }
     let core = t
-        .trim_start_matches(|c: char| matches!(c, '【' | '[' | '（' | '('))
-        .trim_end_matches(|c: char| matches!(c, '】' | ']' | '）' | ')' | '。' | '.' | '！' | '!'))
+        .trim_start_matches(['【', '[', '（', '('])
+        .trim_end_matches(['】', ']', '）', ')', '。', '.', '！', '!'])
         .trim();
     if matches!(core, "继续" | "continue" | "Continue" | "go on") {
         return true;
@@ -94,8 +94,8 @@ pub fn is_continuation_prompt(text: &str) -> bool {
         return false;
     }
     let core = t
-        .trim_start_matches(|c: char| matches!(c, '【' | '[' | '（' | '('))
-        .trim_end_matches(|c: char| matches!(c, '】' | ']' | '）' | ')' | '。' | '.' | '！' | '!'))
+        .trim_start_matches(['【', '[', '（', '('])
+        .trim_end_matches(['】', ']', '）', ')', '。', '.', '！', '!'])
         .trim();
     if matches!(core, "继续" | "continue" | "Continue" | "go on") {
         return true;

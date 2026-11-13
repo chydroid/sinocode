@@ -993,7 +993,7 @@ pub fn chat_message_from_value(value: &Value) -> Option<ChatMessage> {
         .or_else(|| {
             obj.get("timestamp")
                 .and_then(Value::as_str)
-                .and_then(|s| parse_rfc3339(s))
+                .and_then(parse_rfc3339)
                 .map(|t| t.timestamp() as u64)
         });
 

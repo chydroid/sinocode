@@ -372,7 +372,7 @@ impl AgentLoop {
                 "无进展空转：'{}' 同参数同报错连续失败 {} 次",
                 tool_name, identical_streak
             );
-            self.messages.push(ChatMessage::system(&format!(
+            self.messages.push(ChatMessage::system(format!(
                 "（系统提示）你已经连续 {identical_streak} 次用**完全相同的参数**调用 {tool_name}，\
                  每次都得到同一个报错：{head}\n\
                  原样重发不会产生不同结果，也不会自己补回缺失的参数。请改变这次调用本身：\

@@ -911,6 +911,10 @@ pub struct CompactionSourceMsg {
     pub content: String,
 }
 
+// `Done` 变体携带完整 `AgentOutput`（约 368 B），远大于其余变体。这里刻意保留
+// 值语义：事件流中 `Done` 只出现一次，Box 化省下的栈空间可忽略，却会改动 20+ 处
+// 跨 crate 的模式匹配与构造（GUI / SSE / CLI / evals），属于破坏性 API 变更。
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AgentStreamEvent {
     /// 用户消息（用于 UI 恢复）。`images` 携带用户附带的图片，供聊天 UI 展示缩略图。

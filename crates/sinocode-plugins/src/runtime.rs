@@ -1029,7 +1029,7 @@ impl PluginRuntime {
                 break;
             }
             if listed > 0 {
-                names.push_str("、");
+                names.push('、');
             }
             names.push_str(name);
             listed += 1;

@@ -60,6 +60,7 @@ mod diff_preview;
 mod headless;
 mod headless_adapter;
 mod input_reader;
+mod pixel_logo;
 mod provider_cmd;
 mod provider_factory;
 mod rpc_mode;
@@ -188,6 +189,30 @@ fn enters_tui(cli: &Cli) -> bool {
         && !cli.auto_update
         && !cli.mcp_server
         && cli.mode.is_none()
+}
+
+/// 是否打印欢迎横幅（含像素徽标）。
+///
+/// 横幅是「给人看的品牌展示」，只在纯交互式 REPL 启动且 stdout 是终端时打印。
+/// 子命令 / headless（-p、--headless、--stdin、-m）/ `--mode rpc` / MCP Server /
+/// `--output` / JSON 输出 / 管道重定向 都必须保持 stdout 纯净——这些路径的输出
+/// 会被脚本或 GUI 侧解析，混入 8 行徽标与边框会直接破坏 JSONL / JSON 协议。
+/// TUI 有自己的空态欢迎页，主屏不必再打一次横幅（否则进 alternate screen 前
+/// 会闪一屏，退出后还留在回滚缓冲区里）。
+fn should_show_banner(cli: &Cli) -> bool {
+    tty_enabled()
+        && cli.command.is_none()
+        && cli.prompt.is_none()
+        && cli.headless.is_none()
+        && cli.message.is_none()
+        && !cli.stdin
+        && !cli.tui
+        && cli.mode.is_none()
+        && !cli.mcp_server
+        && !cli.check_update
+        && !cli.auto_update
+        && cli.output.is_none()
+        && cli.output_format.eq_ignore_ascii_case("text")
 }
 
 async fn main_inner() -> anyhow::Result<()> {
@@ -414,7 +439,9 @@ async fn main_inner() -> anyhow::Result<()> {
     }
 
     // ── 打印欢迎信息（美化彩色横幅：仅保留上下边框，避免左右框线在终端字体下对不齐） ──
-    {
+    // 只在纯交互式 REPL 启动 + stdout 是终端时展示；headless / rpc / 子命令 /
+    // 管道等路径一律不打，保证机器可读输出不被品牌横幅污染。
+    if should_show_banner(&cli) {
         let inner = 48usize; // 边框显示宽度
         let border = cli_color(&"═".repeat(inner), "\x1b[1;36m");
         let title_c = cli_color(
@@ -426,6 +453,16 @@ async fn main_inner() -> anyhow::Result<()> {
         );
         let tagline_c = cli_color(&cli_center("中国人的编码神器", inner), "\x1b[33m");
         let sub_c = cli_color(&cli_center("快 · 稳 · 懂你的编码伙伴", inner), "\x1b[2m");
+
+        // 像素徽标「代码星芒」：8 行半块字符，居中在横幅宽度内。
+        // NO_COLOR / TERM=dumb 时退化为单色半块剪影；行宽与彩色模式一致，
+        // 居中口径不变。颜色开关与横幅文字共用 terminal::cli_colors_enabled()。
+        let logo = pixel_logo::ansi_lines(pixel_logo::cli_colors_enabled());
+        let logo_pad = " ".repeat(inner.saturating_sub(pixel_logo::WIDTH) / 2);
+        for line in &logo {
+            println!("{logo_pad}{line}");
+        }
+        println!();
 
         println!("{border}");
         println!("{title_c}");
@@ -1206,6 +1243,37 @@ mod tests {
     #[test]
     fn enters_tui_is_false_without_the_tui_flag() {
         assert!(!enters_tui(&parse_cli(&[])));
+    }
+
+    #[test]
+    fn banner_is_hidden_on_every_machine_readable_path() {
+        // 这些路径的 stdout 会被脚本 / GUI 侧解析，混入横幅会直接破坏输出。
+        // 注意 should_show_banner() 还要求 stdout 是 TTY；测试进程里不是 TTY，
+        // 因此断言恒为 false——这里同时守住「纯交互启动也不该在这些参数下打」。
+        for args in [
+            &["-p", "hi"][..],
+            &["--headless", "hi"],
+            &["--stdin"],
+            &["-m", "hi"],
+            &["--mode", "rpc"],
+            &["--mcp-server"],
+            &["--output", "out.json"],
+            &["-o", "json"],
+            &["--tui"],
+            &["version"],
+            &["doctor"],
+            &["config"],
+            &["--check-update"],
+            &["--auto-update"],
+        ] {
+            let cli = parse_cli(args);
+            assert!(
+                !should_show_banner(&cli),
+                "{args:?} 不应打印欢迎横幅（会污染 stdout）"
+            );
+        }
+        // 纯交互启动：非 TTY 环境下同样不打印（管道重定向保持纯净）
+        assert!(!should_show_banner(&parse_cli(&[])));
     }
 
     #[test]

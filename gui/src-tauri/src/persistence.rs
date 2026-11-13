@@ -560,7 +560,7 @@ pub(crate) async fn export_session_to_file(
     args: &str,
 ) -> Result<String, String> {
     let (as_json, fname_arg) = match args.split_whitespace().next() {
-        Some(first) if first == "--json" => (
+        Some("--json") => (
             true,
             args.split_whitespace()
                 .skip(1)

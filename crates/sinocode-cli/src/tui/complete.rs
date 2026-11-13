@@ -93,8 +93,8 @@ fn rank(candidate: &str, query: &str) -> (u8, usize, String) {
     (1 - prefix, candidate.len(), candidate.to_lowercase())
 }
 
-/// 从候选池筛选（fuzzy）并排序的旧入口已并入 [`slash_candidates`] /
-/// [`path_candidates`] / [`at_candidates`]：三者的排序键同为 [`rank`]。
+// 从候选池筛选（fuzzy）并排序的旧入口已并入 slash_candidates /
+// path_candidates / at_candidates：三者的排序键同为 rank。
 
 /// 文件路径补全：把 `token` 的目录前缀与文件名前缀拆开，列目录后 fuzzy 匹配
 ///
@@ -159,7 +159,7 @@ pub fn slash_candidates(token: &str) -> Vec<Candidate> {
             out.push((spec.name.to_string(), spec.description));
         }
     }
-    out.sort_by(|a, b| rank(&a.0, query).cmp(&rank(&b.0, query)));
+    out.sort_by_cached_key(|a| rank(&a.0, query));
     out.dedup();
     out.into_iter()
         .map(|(name, desc)| Candidate {

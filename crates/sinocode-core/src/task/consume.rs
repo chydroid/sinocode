@@ -96,8 +96,10 @@ impl TaskConsumeView {
     pub fn summary(&self) -> TaskGraphSummary {
         let graph = self.graph();
         let sched = self.scheduler();
-        let mut s = TaskGraphSummary::default();
-        s.total = graph.len();
+        let mut s = TaskGraphSummary {
+            total: graph.len(),
+            ..Default::default()
+        };
         for record in graph.tasks() {
             s.state_of(&record.state);
             if sched.evaluate(&graph, &record.id).blocked.is_some() {

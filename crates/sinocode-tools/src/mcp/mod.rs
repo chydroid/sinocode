@@ -975,7 +975,7 @@ impl StdioMcpClient {
                 // 让那个请求再也等不到自己的响应（空耗到 300s 超时）。
                 // 按 id 暂存到 early_responses，对方拿锁后即可取回。
                 let resp_id = response.get("id");
-                if !resp_id.map_or(false, |v| jsonrpc_id_matches(v, id)) {
+                if !resp_id.is_some_and(|v| jsonrpc_id_matches(v, id)) {
                     if let Some(other_id) = resp_id.and_then(|v| {
                         v.as_u64()
                             .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))

@@ -588,7 +588,7 @@ impl ModelRouter {
             if bare.is_empty() {
                 continue;
             }
-            if best.map_or(true, |(prev, _)| name.len() > prev.len()) {
+            if best.is_none_or(|(prev, _)| name.len() > prev.len()) {
                 best = Some((name.as_str(), bare));
             }
         }
@@ -706,7 +706,7 @@ impl ModelRouter {
     /// 发送，保持 v1.0.536「不做二次前缀解释，否则会被同名提供商劫持」的口径。
     fn resolve_direct_call_target(&self, model: &str) -> Option<(String, String)> {
         let (provider, wire) = self.find_provider_for_model(model).ok()?;
-        (wire != model).then(|| (provider, wire))
+        (wire != model).then_some((provider, wire))
     }
 
     /// 直接调用入口实际会发给 API 的模型名，与上面两个入口内部同一判定。

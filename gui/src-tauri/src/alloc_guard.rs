@@ -92,7 +92,7 @@ pub fn peak_bytes() -> usize {
 #[inline]
 fn freed_slot(ptr: usize) -> &'static AtomicUsize {
     let h = ((ptr >> 4) ^ (ptr >> 20)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52;
-    &FREED[h as usize % FREED_SLOTS]
+    &FREED[h % FREED_SLOTS]
 }
 
 #[inline]

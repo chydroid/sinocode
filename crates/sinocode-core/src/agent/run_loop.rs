@@ -1677,7 +1677,7 @@ impl AgentLoop {
                     // 计算任务耗时（需在 final_text 移动前计算）
                     let elapsed_ms = run_start.elapsed().as_millis() as u64;
                     // 发送任务完成通知，需在 final_text 移动前调用
-                    Self::notify_task_completed(&self, &final_text, elapsed_ms).await;
+                    Self::notify_task_completed(self, &final_text, elapsed_ms).await;
 
                     // 任务正常完成：把现成最终回复沉淀为决策记忆（无额外 LLM 调用，失败不阻断）
                     self.auto_capture_if_enabled(&final_text, self.turn_had_tool_call)
@@ -1781,7 +1781,7 @@ impl AgentLoop {
                         );
                     }
                     // 发送任务失败通知
-                    Self::notify_task_failed(&self, &err_msg, elapsed_ms).await;
+                    Self::notify_task_failed(self, &err_msg, elapsed_ms).await;
 
                     // A1 任务图：终态由 `run` 外层统一收口（见 `run` 注释）。
 

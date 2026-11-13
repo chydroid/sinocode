@@ -7,6 +7,7 @@
 
 use super::component::Component;
 use super::*;
+use ratatui::layout::Alignment;
 use unicode_width::UnicodeWidthStr;
 
 /// 右侧面板（Token/Diff）的固定宽度（布局与折行宽度共用，单一来源）
@@ -398,6 +399,16 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
 
     f.render_widget(paragraph, area);
 
+    // 空态欢迎页：对话区没有任何物理行（启动 / `/clear` 之后）才画。
+    // 生成中、有流式输出或思考时 total_lines 必然非 0，天然不会盖住内容。
+    if total_lines == 0
+        && !app.is_generating
+        && app.current_output.is_empty()
+        && app.current_thinking.is_empty()
+    {
+        render_welcome_splash(f, area, app);
+    }
+
     // 滚动条 + 「回到底部」提示（借鉴 Pi ScrollView：auto 滚动条 + Jump to latest）
     // 只在内容溢出视口时画；提示只在脱离跟随（用户在翻历史）时出现，
     // 不遮挡「正在跟随最新输出」的常规视野。
@@ -452,6 +463,70 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
             }
         }
     }
+}
+
+/// 空态欢迎页：像素徽标 + 名称/标语/一行引导。
+///
+/// 只在对话区零物理行时由 [`render_chat_area`] 调用。纯展示、不改 `App`；
+/// 小终端按高度退化（放不下徽标就只画文字，再小直接不画），绝不挤压布局。
+fn render_welcome_splash(f: &mut Frame, area: Rect, app: &App) {
+    // 对话区只有上边框：内容从下一行开始
+    let inner = Rect {
+        x: area.x,
+        y: area.y.saturating_add(1),
+        width: area.width,
+        height: area.height.saturating_sub(1),
+    };
+    if inner.width < 24 || inner.height < 4 {
+        return;
+    }
+
+    let light = app.theme == theme::Theme::light();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    // 徽标 8 行；高度不够时只留文字（窄/矮窗口优先保证可用性）
+    if inner.height >= 13 {
+        lines.extend(crate::pixel_logo::tui_lines(light));
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(vec![
+        Span::styled(
+            "SinoCode",
+            Style::default()
+                .fg(app.theme.text)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  v{}", env!("CARGO_PKG_VERSION")),
+            Style::default().fg(app.theme.muted),
+        ),
+    ]));
+    lines.push(Line::from(Span::styled(
+        // 长标语约 46 显示列：窄终端改用短版，避免 Paragraph 折行后
+        // 实际高度超过 content_h 而被裁切（content_h 按逻辑行数计算）。
+        if inner.width >= 48 {
+            "中国人的编码神器 · 快 / 稳 / 懂你的编码伙伴"
+        } else if inner.width >= 30 {
+            "快 · 稳 · 懂你的编码伙伴"
+        } else {
+            "中国人的编码神器"
+        },
+        Style::default().fg(app.theme.muted),
+    )));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "输入消息开始，或 /help 查看命令",
+        Style::default().fg(app.theme.muted),
+    )));
+
+    let content_h = lines.len() as u16;
+    let top = inner.y + inner.height.saturating_sub(content_h) / 2;
+    let rect = Rect {
+        x: inner.x,
+        y: top,
+        width: inner.width,
+        height: content_h.min(inner.height),
+    };
+    f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), rect);
 }
 
 // ── 审批条内容（布局与渲染共用同一份：先定行数再定高度）──
@@ -1692,9 +1767,9 @@ fn render_model_picker(f: &mut Frame, area: Rect, app: &App) {
     }
 
     // 盒高 = 可见行数 + 标题 1 + 提示 1 + 边框 2；至多 16 行候选
-    let max_rows = area.height.saturating_sub(6).min(16).max(1) as usize;
+    let max_rows = area.height.saturating_sub(6).clamp(1, 16) as usize;
     let rows = total.min(max_rows) as u16;
-    let box_w = area.width.saturating_sub(4).min(72).max(24);
+    let box_w = area.width.saturating_sub(4).clamp(24, 72);
     let box_h = rows + 4;
     let x = area.x + (area.width.saturating_sub(box_w)) / 2;
     let y = area.y + (area.height.saturating_sub(box_h)) / 2;
@@ -1708,9 +1783,9 @@ fn render_model_picker(f: &mut Frame, area: Rect, app: &App) {
         0
     };
 
-    let mut lines: Vec<Line> = Vec::with_capacity(total);
-    for i in scroll_top..total {
-        let marker = if models[i] == picker.current {
+    let mut lines: Vec<Line> = Vec::with_capacity(total.saturating_sub(scroll_top));
+    for (i, model) in models.iter().enumerate().skip(scroll_top) {
+        let marker = if model == &picker.current {
             " ✔"
         } else {
             ""
@@ -1726,7 +1801,7 @@ fn render_model_picker(f: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(Color::White)
         };
         lines.push(Line::from(Span::styled(
-            format!("{}{}{}", num_label, models[i], marker),
+            format!("{}{}{}", num_label, model, marker),
             style,
         )));
     }
