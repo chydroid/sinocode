@@ -12,8 +12,9 @@
 > P0 缺陷 + 参数容错 + 工程门禁 + 跨会话检索；验证走完整质量门。
 > 对标结论与剩余缺口见 `docs/pi-benchmark-deep-dive-2026-10-24.md` 本批小节。
 
-> **11-13 增补**：下列三节（品牌视觉 / 多 Key 集成测试 mock / clippy 清零）为本待发布
-> 版本收尾时合入，不属于「对照 Pi 找差距」批次，单列以便审阅。
+> **11-13 增补**：下列五节（品牌视觉 / 多 Key 集成测试 mock / 重试丢认证头修复 /
+> 测试结果双锁修复 / clippy 清零）为本待发布版本收尾时合入，不属于「对照 Pi 找差距」
+> 批次，单列以便审阅。
 
 ### 改进：TUI / CLI 彩色像素徽标与应用图标重做（品牌视觉统一）
 
@@ -49,11 +50,44 @@
 - **实测**：2 个用例连续 5 轮全绿、耗时稳定 2.02s（原 14 分钟）；
   `cargo test --workspace --no-fail-fast` 全量 39 个目标、4593 passed / 0 failed，
   1m15s 完成，不再卡住。
-- **顺带发现、本轮未改**：`transport.rs::request_with_retry` 在重试时换用
-  `fresh_transport_client()`，而 `RequestBuilder::build()` 产出的 Request 不含原
-  client 的 default headers（reqwest 在 `execute` 阶段才合并），因此线上 5xx /
-  网络抖动重试会丢 `Authorization` 等认证头。涉及 6 个 provider、14 处调用点，
-  且 Bedrock 的 SigV4 为动态签名，需独立评估后再改，不在本次收尾范围内。
+- **顺带挖出的线上真 bug**：抓包可见第二条请求头里压根没有 `authorization`，
+  并非时序抖动。根因与修法见下一节。
+
+### 修复：HTTP 重试丢失 default_headers（线上 429/5xx 重试变 401、SigV4 校验失败）
+
+- **根因**：`request_with_retry` 重试时切到 `fresh_transport_client()` 强制开新连接，
+  而这个 client 没有 default headers。reqwest 0.12 只在 `Client::execute()` 内部按
+  `Entry::Vacant` 语义合并 default headers，`RequestBuilder::build()` 产出的 Request
+  **不含**它们 —— 于是每一次重试都丢掉绑在 client 上的认证头。影响：OpenAI 兼容系
+  （含 DeepSeek / 多 Key 池）丢 `Authorization`、Anthropic 丢 `x-api-key` /
+  `anthropic-version`；Bedrock 用 `.body()` 而非 `.json()`，会丢 SigV4 参与签名的
+  `Content-Type`；Gemini / 文心凭据不走 header，但同样受益于补齐。
+- **修法**：各 provider 在 `new()` 里保留一份 `default_headers: HeaderMap` 快照，作为
+  `request_with_retry` 的新参数传入（编译器强制 6 个 provider / 14 处调用点全部更新）。
+  每次 `build()` 后调 `merge_default_headers` 把这份头烘焙进 Request，语义与 reqwest
+  一致：只补缺失头、**不覆盖**请求级显式头（Bedrock 的动态 SigV4 签名原样透传）。
+  `fresh_transport_client` 强制新连接的设计意图保持不变。
+- **回归测试**：新增 `tests/retry_default_headers.rs`，裸 TCP mock 起真实 HTTP 往返，
+  走完整 `OpenAiProvider::chat()` 链路，分别验证「首次 503 → 重试成功」与「连续两次
+  503 → 第三次成功」，逐条断言每次请求都带 `Authorization` / `Content-Type`；
+  `transport.rs` 另加 2 个单测钉死「不覆盖显式头 / 大小写规范化 / 空默认头 no-op」。
+- **A/B 对照**：把 6 个文件临时还原到上一版跑同一测试，第 2、3 次请求实测为
+  `authorization: ""`（`content-type` 仍在，它由 `.json()` 设置），测试失败；恢复修复版
+  后三次均为 `Bearer retry-key`。证明是产品代码缺陷而非测试不稳。
+
+### 修复：`tool_result_store` 测试双锁导致全量测试偶发红灯
+
+全量 `cargo test --workspace` 时 `test_complete_batch_caps_result` 偶发在
+`get_batch(..).unwrap()` panic，单跑却稳定通过。这是与本次改动无关的既有测试隔离缺陷，
+既然撞上就一并修掉：
+
+- **根因**：`clear_results_and_history()` 会联动 `clear_batches()`，即结果用例会清空
+  批次用例正在用的数据；而 `mod tests` 里的 `TEST_LOCK` 与跨模块 `test_batch_lock()`
+  是**两把不同的锁**，源码注释要求「必须共用同一把锁」却没做到，并行时互不互斥。
+- **修法**：删掉 `TEST_LOCK`，该文件 9 处用例统一改调 `test_batch_lock()`，与
+  `executor/tests/part3.rs` 的批次用例共用同一把锁。
+- **验证**：单跑该用例连续 3 次全绿；全量 workspace 测试连续复跑稳定为
+  **40 个目标 / 4597 passed / 0 failed / 20 ignored**。
 
 ### 工程：全 workspace `clippy -D warnings` 清零（Rust 1.99 新 lint）
 

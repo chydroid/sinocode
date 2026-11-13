@@ -22,6 +22,12 @@ pub struct AnthropicProvider {
     /// HTTP 客户端
     client: reqwest::Client,
 
+    /// 构造 client 时设置的 default_headers 快照。
+    ///
+    /// `request_with_retry` 重试会切到不带 default_headers 的 fresh client，
+    /// 必须把这份头显式烘焙进每次 Request，否则重试请求会丢失认证信息。
+    default_headers: reqwest::header::HeaderMap,
+
     /// 1 小时缓存 TTL 是否仍然可用。
     ///
     /// `cache_control.ttl = "1h"` 需要账号具备 `extended-cache-ttl` beta 权限，
@@ -56,7 +62,7 @@ impl AnthropicProvider {
 
         // 使用共享 HTTP 客户端配置（HTTP/2 keepalive + 连接池）
         let client = build_shared_client_builder()
-            .default_headers(headers)
+            .default_headers(headers.clone())
             // 不设 client 级全局 timeout：全局 timeout 覆盖整个请求生命周期（含流式响应体读取），
             // 会让超过 120s 的流式响应被 reqwest 以 "error decoding response body: operation timed out"
             // 强制中断。流式读取由 agent 的 idle 超时保护，非流式读取由 BODY_READ_TIMEOUT_SECS 包裹保护。
@@ -66,6 +72,7 @@ impl AnthropicProvider {
         Ok(Self {
             config,
             client,
+            default_headers: headers,
             cache_ttl_1h_ok: AtomicBool::new(true),
         })
     }
@@ -195,6 +202,7 @@ impl AnthropicProvider {
     ) -> ModelResult<reqwest::Response> {
         let response = request_with_retry(
             &self.client,
+            &self.default_headers,
             self.build_request(url, body, cache_ttl),
             DEFAULT_MAX_RETRIES,
             self.config.retry_on_rate_limit,
@@ -219,6 +227,7 @@ impl AnthropicProvider {
 
         request_with_retry(
             &self.client,
+            &self.default_headers,
             self.build_request(url, body, None),
             DEFAULT_MAX_RETRIES,
             self.config.retry_on_rate_limit,

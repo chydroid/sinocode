@@ -529,11 +529,13 @@ pub fn clear_batches() {
     inner.latest = None;
 }
 
-/// 仅供测试：批次全局登记的跨模块串行锁。
+/// 仅供测试：全局簿记（结果 + 批次）的**唯一**跨模块串行锁。
 ///
-/// 批次登记是进程级全局，而本 crate 的单元测试（tool_result_store / executor
-/// 两个测试模块）编进**同一个测试二进制**并行执行，任何一方 clear_batches()
-/// 都会清掉另一方在用的批次 —— 必须共用同一把锁，仅在 cfg(test) 下暴露。
+/// 结果与批次都是进程级全局，且 `clear_results_and_history()` 会联动
+/// `clear_batches()` —— 两组用例会互相清空对方正在用的数据。本 crate 的
+/// `tool_result_store` / `executor` 两个测试模块编进同一个测试二进制并行
+/// 执行，因此**所有**读写全局簿记的用例都必须共用这一把锁；曾经这里另有一把
+/// `TEST_LOCK` 只保护结果存储，导致 batch 用例偶发 `get_batch(..).unwrap()` panic。
 #[cfg(test)]
 pub(crate) fn test_batch_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -544,13 +546,10 @@ pub(crate) fn test_batch_lock() -> std::sync::MutexGuard<'static, ()> {
 mod tests {
     use super::*;
 
-    /// 本模块的存储在进程内全局共享，而 cargo test 默认多线程并行，
-    /// 用例之间的 clear_results() 会互相清空数据导致断言随机失败，故串行执行。
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_store_and_get_roundtrip() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = test_batch_lock();
         clear_results();
         store_result("call_1", "完整内容");
         assert_eq!(get_result("call_1").as_deref(), Some("完整内容"));
@@ -567,7 +566,7 @@ mod tests {
     /// 已花的 token 凭空蒸发且无任何报错。
     #[test]
     fn test_protected_ids_survive_retain_only() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = test_batch_lock();
         clear_results();
 
         // 模拟一次并行批次：3 个子代理各自落盘 + 登记保护
@@ -601,7 +600,7 @@ mod tests {
     /// 未登记保护的条目仍应被正常清理（确认保护机制没有破坏原语义）
     #[test]
     fn test_unprotected_still_retained_only_by_live_ids() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = test_batch_lock();
         clear_results();
 
         store_result("keep_me", "x");
@@ -623,7 +622,7 @@ mod tests {
     /// clear_results 必须同步清空保护集，避免测试/会话间污染
     #[test]
     fn test_clear_results_clears_protection() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = test_batch_lock();
         clear_results();
         store_result("id1", "内容");
         protect_ids(&["id1".to_string()]);
@@ -641,7 +640,7 @@ mod tests {
     /// （protect_ids 只豁免 retain_only 的显式清理，不豁免容量淘汰）。
     #[test]
     fn test_capacity_eviction_prefers_unprotected() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = test_batch_lock();
         clear_results();
 
         // 先落盘并保护 3 个"子代理结论"
@@ -674,7 +673,7 @@ mod tests {
     /// 模型被引向无关处置。没有这层簿记，就给不出符合事实的建议。
     #[test]
     fn test_miss_reason_distinguishes_never_stored_from_cleared() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = test_batch_lock();
         clear_results_and_history();
 
         // ① 从未写入过的键（用唯一键，避免与其它并行用例撞名）
@@ -703,7 +702,7 @@ mod tests {
     /// v1.0.457：seen 簿记必须有界（长会话每次工具调用都会登记一个键）
     #[test]
     fn test_seen_history_is_bounded() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = test_batch_lock();
         // 同样只用簿记登记，不写入/consuming 任何真实条目（理由同上）
         for i in 0..MAX_SEEN_KEYS + 32 {
             mark_seen_for_test(&format!("cn-store-bounded-{i}"));
@@ -720,7 +719,7 @@ mod tests {
 
     #[test]
     fn test_single_size_cap_skips_huge() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = test_batch_lock();
         clear_results();
         let huge = "x".repeat(MAX_SINGLE_BYTES + 1);
         store_result("call_huge", &huge);
@@ -730,7 +729,7 @@ mod tests {
 
     #[test]
     fn test_entry_cap_evicts_oldest() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = test_batch_lock();
         clear_results();
         for i in 0..MAX_ENTRIES + 10 {
             store_result(&format!("call_{}", i), &format!("content_{}", i));

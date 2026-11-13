@@ -13,6 +13,12 @@ pub struct WenxinProvider {
     config: ProviderConfig,
     /// HTTP 客户端
     client: reqwest::Client,
+
+    /// 构造 client 时设置的 default_headers 快照。
+    ///
+    /// `request_with_retry` 重试会切到不带 default_headers 的 fresh client，
+    /// 必须把这份头显式烘焙进每次 Request，否则重试请求会丢失认证信息。
+    default_headers: reqwest::header::HeaderMap,
     /// 内存缓存的 OAuth 令牌（合并为单锁，避免双锁死锁风险）
     token_cache: tokio::sync::RwLock<Option<crate::auth::OAuthToken>>,
     /// 令牌管理器：磁盘持久化 + 跨进程锁内双检（多进程不再各换一份令牌）
@@ -38,6 +44,7 @@ impl WenxinProvider {
         Ok(Self {
             config,
             client,
+            default_headers: reqwest::header::HeaderMap::new(),
             token_cache: tokio::sync::RwLock::new(None),
             token_manager: crate::auth::OAuthTokenManager::new(
                 crate::auth::AuthTokenStore::default(),
@@ -257,6 +264,7 @@ impl ModelProvider for WenxinProvider {
         // 使用 request_with_retry 进行重试（对标其他 Provider，修复无重试盲区）
         let response = request_with_retry(
             &self.client,
+            &self.default_headers,
             self.client.post(&url).json(&body),
             DEFAULT_MAX_RETRIES,
             self.config.retry_on_rate_limit,
@@ -358,6 +366,7 @@ impl ModelProvider for WenxinProvider {
             std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
             request_with_retry(
                 &self.client,
+                &self.default_headers,
                 self.client.post(&url).json(&body),
                 DEFAULT_MAX_RETRIES,
                 self.config.retry_on_rate_limit,

@@ -415,6 +415,29 @@ pub fn fresh_transport_client() -> reqwest::Client {
         .unwrap_or_else(|_| shared_http_client().clone())
 }
 
+/// 把 client 的 default_headers 补齐到已 `build()` 的 Request 上。
+///
+/// reqwest 只在 `Client::execute()` 内部合并 default headers，且用的是
+/// `Entry::Vacant` 语义（请求里已有的头优先、绝不覆盖）；`RequestBuilder::build()`
+/// 产出的 Request **不含** client 的 default headers。
+///
+/// `request_with_retry` 在重试时会切到 [`fresh_transport_client`]（它没有
+/// default_headers）来强制开新 TCP+TLS 连接，若不显式补齐，重试请求就会丢掉
+/// `Authorization` / `x-api-key` / `Content-Type` —— 线上表现为「首次 429
+/// 后的重试返回 401」，或 SigV4 请求缺 content-type 导致签名校验失败。
+///
+/// 这里复刻 reqwest 的合并语义：只补缺失的头，保留请求级显式头原值
+/// （Bedrock 的 SigV4 `Authorization` / `x-amz-date` 等动态签名必须原样透传）。
+fn merge_default_headers(request: &mut reqwest::Request, defaults: &reqwest::header::HeaderMap) {
+    for (name, value) in defaults {
+        if !request.headers().contains_key(name) {
+            request
+                .headers_mut()
+                .insert(name.clone(), value.clone());
+        }
+    }
+}
+
 /// 带重试的 HTTP 请求
 ///
 /// 对 429 限流和 5xx 服务器错误使用指数退避重试，
@@ -425,8 +448,14 @@ pub fn fresh_transport_client() -> reqwest::Client {
 /// 支持两种格式：
 /// - 整数秒：`Retry-After: 120`
 /// - HTTP 日期：`Retry-After: Fri, 31 Dec 2023 23:59:59 GMT`
+///
+/// `default_headers` 必须是构造 `client` 时传给 `ClientBuilder::default_headers`
+/// 的那一份快照（由各 provider 持有）。原因见 [`merge_default_headers`]：
+/// 重试会换 client，而 reqwest 的 default headers 绑在 client 上、不跟着 Request 走。
+/// 每个 provider 都要显式传入，编译器会保证新增调用点不会被漏掉。
 pub(super) async fn request_with_retry(
     client: &reqwest::Client,
+    default_headers: &reqwest::header::HeaderMap,
     request_builder: reqwest::RequestBuilder,
     max_retries: u32,
     retry_on_rate_limit: bool,
@@ -446,11 +475,15 @@ pub(super) async fn request_with_retry(
 
         // 克隆 RequestBuilder 并 build() 得到 Request，用 attempt_client.execute() 执行
         // 这样可以在 attempt 之间切换 client（RequestBuilder 绑定到原 client 无法直接切换）
-        let request = request_builder
+        let mut request = request_builder
             .try_clone()
             .ok_or_else(|| ModelError::RequestError("无法克隆请求".to_string()))?
             .build()
             .map_err(|e| ModelError::RequestError(format!("构建请求失败: {}", e)))?;
+        // build() 出来的 Request 不带 client 的 default_headers，而重试用的
+        // fresh_transport_client 也没有 default_headers —— 必须在这里把认证头
+        // 烘焙进 Request，才能保证每一次尝试（含重试）都携带完整凭据。
+        merge_default_headers(&mut request, default_headers);
 
         // R14-DEEP-020: 为 execute 添加超时保护。
         // fresh_transport_client()（重试路径）未设置 client 级 timeout，
@@ -928,6 +961,73 @@ mod sse_buffer_tests {
             ev.contains('\u{fffd}'),
             "非法字节按 lossy 处理，不得卡住缓冲区"
         );
+    }
+}
+
+#[cfg(test)]
+mod default_headers_tests {
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+
+    #[test]
+    fn merge_fills_missing_but_never_overwrites_explicit_headers() {
+        // 复刻 reqwest::Client::execute 的 Entry::Vacant 语义：请求级显式头优先。
+        // Bedrock 的 SigV4 Authorization / x-amz-date 是每次请求动态算出来的，
+        // 一旦被 default_headers 覆盖，签名就会对不上。
+        let mut defaults = HeaderMap::new();
+        defaults.insert(AUTHORIZATION, HeaderValue::from_static("Bearer default"));
+        defaults.insert(
+            HeaderName::from_static("x-api-key"),
+            HeaderValue::from_static("default-key"),
+        );
+        defaults.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        let mut request = reqwest::Client::new()
+            .post("http://127.0.0.1:1/v1/chat")
+            .header("authorization", "AWS4-HMAC-SHA256 Credential=sig-xyz")
+            .build()
+            .expect("构建请求");
+
+        merge_default_headers(&mut request, &defaults);
+
+        let got = request.headers();
+        assert_eq!(
+            got.get(AUTHORIZATION).unwrap(),
+            "AWS4-HMAC-SHA256 Credential=sig-xyz",
+            "动态签名绝不能被 default_headers 覆盖"
+        );
+        assert_eq!(got.get("x-api-key").unwrap(), "default-key");
+        assert_eq!(got.get(CONTENT_TYPE).unwrap(), "application/json");
+    }
+
+    #[test]
+    fn merge_is_case_insensitive_and_empty_defaults_are_noop() {
+        // HeaderName 会规范化大小写：DEFAULT 里的 Authorization 与请求里显式
+        // 设置的 authorization 是同一个键，不能出现两个同名头。
+        let mut defaults = HeaderMap::new();
+        defaults.insert(AUTHORIZATION, HeaderValue::from_static("Bearer default"));
+        let mut explicit = reqwest::Client::new()
+            .post("http://127.0.0.1:1/v1/chat")
+            .header("AUTHORIZATION", "Bearer explicit")
+            .build()
+            .unwrap();
+        merge_default_headers(&mut explicit, &defaults);
+        assert_eq!(
+            explicit.headers().get(AUTHORIZATION).unwrap(),
+            "Bearer explicit"
+        );
+        assert_eq!(explicit.headers().len(), 1, "不应出现重复的同名头");
+
+        let mut untouched = reqwest::Client::new()
+            .post("http://127.0.0.1:1/v1/chat")
+            .header("x-custom", "keep")
+            .build()
+            .unwrap();
+        merge_default_headers(&mut untouched, &HeaderMap::new());
+        assert_eq!(untouched.headers().len(), 1);
+        assert_eq!(untouched.headers().get("x-custom").unwrap(), "keep");
     }
 }
 

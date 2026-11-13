@@ -97,6 +97,12 @@ pub struct BedrockProvider {
 
     /// HTTP 客户端
     client: reqwest::Client,
+
+    /// 构造 client 时设置的 default_headers 快照。
+    ///
+    /// `request_with_retry` 重试会切到不带 default_headers 的 fresh client，
+    /// 必须把这份头显式烘焙进每次 Request，否则重试请求会丢失认证信息。
+    default_headers: reqwest::header::HeaderMap,
 }
 
 impl BedrockProvider {
@@ -119,14 +125,14 @@ impl BedrockProvider {
         );
 
         let client = build_shared_client_builder()
-            .default_headers(headers)
+            .default_headers(headers.clone())
             // 不设 client 级全局 timeout：全局 timeout 覆盖整个请求生命周期（含流式响应体读取），
             // 会让超过 120s 的流式响应被 reqwest 以 "error decoding response body: operation timed out"
             // 强制中断。流式读取由 agent 的 idle 超时保护，非流式读取由 BODY_READ_TIMEOUT_SECS 包裹保护。
             .build()
             .map_err(ModelError::HttpError)?;
 
-        Ok(Self { config, client })
+        Ok(Self { config, client, default_headers: headers })
     }
 
     /// 从 base_url 提取 AWS 区域
@@ -300,6 +306,7 @@ impl BedrockProvider {
 
         let response = request_with_retry(
             &self.client,
+            &self.default_headers,
             self.client
                 .get(&url)
                 .header("Authorization", &sig.authorization)
@@ -405,6 +412,7 @@ impl ModelProvider for BedrockProvider {
 
         let response = request_with_retry(
             &self.client,
+            &self.default_headers,
             self.client
                 .post(&url)
                 .header("Authorization", &sig.authorization)
@@ -567,6 +575,7 @@ impl ModelProvider for BedrockProvider {
             std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
             request_with_retry(
                 &self.client,
+                &self.default_headers,
                 self.client
                     .post(&url)
                     .header("Authorization", &sig.authorization)
