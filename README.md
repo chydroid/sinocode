@@ -1,8 +1,13 @@
-# SinoCode
+<p align="center">
+  <img src="resources/brand/app-icon.png" alt="SinoCode 机器人图标：圆顶头、两侧耳罩、两枚青色眼睛与琥珀色嘴，下方两条短腿" width="150" />
+</p>
 
-> 🚀 **SinoCode** — 中国人的编码神器
->
-> AI 开发框架，支持 GUI 与 CLI 双界面，兼容 Claude Code 插件生态与 MCP 协议。
+<h1 align="center">SinoCode</h1>
+
+<p align="center">
+  <strong>🚀 中国人的编码神器</strong><br />
+  AI 开发框架，支持 GUI 与 CLI 双界面，兼容 Claude Code 插件生态与 MCP 协议
+</p>
 
 🟢 **Stable** | 当前版本 `1.0.573`
 
@@ -202,6 +207,7 @@ Tauri identifier 保留为 `com.cncoder.app`，因此 WebView2 用户数据（`%
 ## 文档
 
 - [变更历史](CHANGELOG.md) — 各版本更新记录
+- [品牌资产](resources/brand/brand-mark.svg) — 机器人图标的矢量源；[gen_brand.py](resources/brand/gen_brand.py) 是唯一几何源，改图标请改它再重新生成全套产物（终端网格 / PNG / SVG / 桌面图标）
 - [script 工具设计方案](docs/plan-script-tool.md) — 设计取舍、两阶段反向控制流、踩坑与归因更正记录
 
 ## 许可证
