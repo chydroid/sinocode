@@ -132,7 +132,11 @@ impl BedrockProvider {
             .build()
             .map_err(ModelError::HttpError)?;
 
-        Ok(Self { config, client, default_headers: headers })
+        Ok(Self {
+            config,
+            client,
+            default_headers: headers,
+        })
     }
 
     /// 从 base_url 提取 AWS 区域

@@ -2690,6 +2690,12 @@ pub struct AgentLoop {
     /// MCP 客户端列表（可选，用于调用 MCP 服务器提供的工具）
     mcp_clients: Option<sinocode_tools::mcp::SharedMcpClients>,
 
+    /// 上次观察到的 MCP 工具表变更代次总和（所有客户端求和）。
+    ///
+    /// 服务器推送 `notifications/tools/list_changed` 时客户端只记代次，
+    /// 由 `poll_mcp_tool_changes` 在轮次边界比对并触发 `refresh_mcp_tools`。
+    mcp_tool_generation: u64,
+
     /// 提示缓存（可选，用于缓存系统提示词前缀，减少重复传输）
     prompt_cache: Option<PromptCache>,
 

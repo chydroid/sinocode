@@ -225,9 +225,13 @@ async fn execute_script_inner(
     // 与 read_file 完全相同的路径校验（NUL / 路径遍历 / 受保护文件 / 项目根）。
     // 用 `executor.context` 而非本函数的 `_context` 参数：
     // 脚本内调用的工具走的是 executor 那一份，必须与它们口径一致。
+    // v1.0.574：注入工具目录快照，让脚本内可 `tools.search` / `tools.describe`。
+    // 用值快照而非 registry 引用：多趟求值重放同一段脚本时，若中途 MCP 工具
+    // 上线导致检索结果变化，脚本会在不同轮次登记出不同的调用，破坏确定性。
     let tools = ScriptTools::new()
         .with_context(std::sync::Arc::new(executor.tool_context().clone()))
-        .with_deadline(deadline);
+        .with_deadline(deadline)
+        .with_tool_catalog(super::bridge::build_tool_catalog(executor));
 
     // store 视图：读已提交的会话数据，写入只落在暂存区。
     // 两轮共用同一个 view —— 脚本在第二轮应能看到自己第一轮写的内容。
@@ -829,6 +833,8 @@ pub fn build_tool() -> crate::types::Tool {
         "  clipped=true 表示 text 超出沙箱上限被截断、中间内容已丢失，须改用 grep_lines）；",
         "tools.page_has_more(text) / tools.page_next(text) 解析 read_file 的分页信号；",
         "tools.invoke(name, args_json) 登记调用并返回序号；tools.result(i) 读结果（等宿主执行完该轮，循环自动推进）；",
+        "tools.result_json(i) 把 JSON 结果还原成对象/数组，可直接 r.total、r.items[0].name；非 JSON 结果会报错（改用 tools.result(i)），未就绪时为空对象，先用 tools.result_count() > i 守卫；",
+        "tools.search(\"关键词\", 5) 检索可调用工具，返回 [{name, description, score}]；tools.describe(name) 返回 {name, description, parameters} 看参数 schema；",
         "tools.ok(i) 判断成功；tools.count() 累计登记数；tools.result_count() 结果数；",
         "sink.text(v) / sink.text_line(v) 追加输出（必须写 sink. 前缀）；",
         "输出超预算时只保留首尾，中间字节直接丢弃且事后取不回来——请在脚本内先聚合再输出。",
@@ -894,6 +900,9 @@ pub fn build_tool() -> crate::types::Tool {
 
     tool.usage_guidelines = vec![
         "tools.invoke 只登记不执行；结果等该轮工具执行完才可读，脚本会自动进入下一轮".to_string(),
+        "工具返回 JSON 时用 tools.result_json(i) 直接按字段取值，别对 tools.result(i) 做字符串切割；\
+         不确定工具名时先 tools.search(\"关键词\", 5)，再用 tools.describe(name) 查参数"
+            .to_string(),
         "统计/检索大文件用 tools.grep_lines(path, needle)：流式扫描，内存与文件大小无关，\
          适合日志排查、统计命中、定位首末条；确需全文才用 read_all"
             .to_string(),

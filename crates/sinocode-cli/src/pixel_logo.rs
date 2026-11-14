@@ -227,7 +227,7 @@ mod tests {
             }
             comps.push(comp);
         }
-        comps.sort_by(|a, b| b.len().cmp(&a.len()));
+        comps.sort_by_key(|a| std::cmp::Reverse(a.len()));
         comps
     }
 

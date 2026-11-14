@@ -79,7 +79,7 @@ pub struct Cli {
     #[arg(long = "permission-mode", default_value = "auto-edit")]
     pub permission_mode: String,
 
-    /// 输出格式：text, json, quiet
+    /// 输出格式：text, json, json-stream（逐事件 JSONL）, quiet
     #[arg(short = 'o', long = "output-format", default_value = "text")]
     pub output_format: String,
 

@@ -233,6 +233,25 @@ pub trait Extension: Send + Sync {
     }
 }
 
+/// 一等扩展工具接线报告（[`ExtensionRegistry::register_tools_into`] 的结果）
+///
+/// 接线失败**不阻断**启动：单个扩展的工具注册失败不影响其它扩展，也不影响
+/// 该扩展的 hook 分发。装配方负责把 `failures` 写进日志，避免静默丢能力。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ExtensionToolWiring {
+    /// 已注册的工具全名（含 `ext_<id>_` 前缀）
+    pub registered: Vec<String>,
+    /// 失败项：`(扩展 id, 工具全名, 原因)`；`tools()` panic 时工具全名为空串
+    pub failures: Vec<(String, String, String)>,
+}
+
+impl ExtensionToolWiring {
+    /// 是否全部成功（无扩展时也为 true）
+    pub fn is_ok(&self) -> bool {
+        self.failures.is_empty()
+    }
+}
+
 /// 一等扩展注册表：id 去重 + 分发（panic 隔离 + HookResult 折叠）
 #[derive(Default)]
 pub struct ExtensionRegistry {
@@ -261,6 +280,66 @@ impl ExtensionRegistry {
     /// 空表判断（`HookManager::execute_hooks` 的零开销快路径）
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// 把全部扩展的 [`Extension::tools`] 注册进 `ToolRegistry`（唯一接线入口）
+    ///
+    /// `sdk.rs` 自 §7.8 M1 起就在文档里承诺「工具由装配方写入 ToolRegistry」，
+    /// 但一直没有任何装配方实现这一步——`tools()` 全仓零调用点，扩展能拦 hook
+    /// 却不能提供工具。此方法补上闭环：装配方在 `ToolRegistry` 建好后调用一次。
+    ///
+    /// - **命名**：统一加 `ext_<id>_` 前缀，与 builtin / `mcp__*` 命名空间隔离；
+    ///   撞名由 registry 拒绝并记入 [`ExtensionToolWiring::failures`]，绝不覆盖 builtin。
+    /// - **幂等 / reload**：同名工具已存在时先注销再注册，重复装配或插件热重载
+    ///   会换成最新 handler，不会因 `NameConflict` 让整个装配失败。
+    /// - **失败隔离**：单个扩展 `tools()` panic 只跳过它自己，与 [`Self::dispatch`]
+    ///   的 panic 隔离同口径；错误不返回 `Result`，避免一处坏插件拖垮启动。
+    pub fn register_tools_into(
+        &self,
+        registry: &sinocode_tools::registry::ToolRegistry,
+    ) -> ExtensionToolWiring {
+        use sinocode_tools::registry::ToolHandlerRegistration;
+
+        let extensions = self
+            .extensions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut wiring = ExtensionToolWiring::default();
+        for ext in extensions {
+            let id = ext.id().to_string();
+            let tools = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ext.tools()))
+            {
+                Ok(tools) => tools,
+                Err(_) => {
+                    let reason = format!("扩展 '{id}' 的 tools() panic，已跳过其工具注册");
+                    tracing::error!("{reason}");
+                    wiring.failures.push((id.clone(), String::new(), reason));
+                    continue;
+                }
+            };
+            for registration in tools {
+                let raw_name = registration.tool.name.clone();
+                let name = format!("ext_{}_{}", sanitize_extension_id(&id), raw_name);
+                if registry.handler_for(&name).is_some() {
+                    registry.unregister_handler_tool(&name);
+                }
+                let ToolHandlerRegistration { tool, handler } = registration;
+                let tool = sinocode_tools::types::Tool {
+                    name: name.clone(),
+                    ..tool
+                };
+                match registry.register_handler_tool(ToolHandlerRegistration { tool, handler }) {
+                    Ok(()) => wiring.registered.push(name),
+                    Err(e) => {
+                        let reason = e.to_string();
+                        tracing::warn!("注册扩展 '{id}' 的工具 '{name}' 失败: {reason}");
+                        wiring.failures.push((id.clone(), name, reason));
+                    }
+                }
+            }
+        }
+        wiring
     }
 
     /// 把一次 Hook 事件分发给全部扩展，产出与子进程 Hook 同形的结果列表
@@ -320,6 +399,25 @@ impl ExtensionRegistry {
             }
         }
         results
+    }
+}
+
+/// 把扩展 id 规整成工具名前缀可用的片段（只留 ASCII 字母数字与下划线）
+fn sanitize_extension_id(id: &str) -> String {
+    let cleaned: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "anon".to_string()
+    } else {
+        cleaned
     }
 }
 
@@ -663,5 +761,126 @@ mod tests {
         let results = rt.block_on(registry.dispatch(HookEvent::Stop, &ctx(HookEvent::Stop)));
         assert!(results.is_empty());
         assert!(registry.is_empty());
+    }
+
+    // ── 一等扩展工具接线（补 §7.8 M1 缺失的装配步骤）─────────────────────
+
+    struct EchoHandler;
+
+    #[async_trait::async_trait]
+    impl sinocode_tools::registry::ToolHandler for EchoHandler {
+        async fn execute(
+            &self,
+            tool_name: &str,
+            _args: &serde_json::Value,
+            _context: &sinocode_tools::types::ToolContext,
+        ) -> sinocode_tools::error::ToolResult<sinocode_tools::types::ToolExecutionResult> {
+            Err(sinocode_tools::error::ToolError::ToolNotFound(
+                tool_name.to_string(),
+            ))
+        }
+    }
+
+    struct ToolExt {
+        id: &'static str,
+        raw: &'static str,
+        panic_on_tools: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Extension for ToolExt {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn tools(&self) -> Vec<sinocode_tools::registry::ToolHandlerRegistration> {
+            if self.panic_on_tools {
+                panic!("模拟 tools() panic");
+            }
+            vec![sinocode_tools::registry::ToolHandlerRegistration {
+                tool: sinocode_tools::types::Tool::new(
+                    self.raw,
+                    "测试扩展工具",
+                    sinocode_tools::types::ToolCategory::Custom("ext".to_string()),
+                    sinocode_tools::types::RiskLevel::Low,
+                ),
+                handler: Arc::new(EchoHandler),
+            }]
+        }
+    }
+
+    #[test]
+    fn extension_tools_are_wired_into_registry_with_prefix() {
+        let ext_reg = ExtensionRegistry::default();
+        ext_reg.register(Arc::new(ToolExt {
+            id: "my.ext",
+            raw: "ping",
+            panic_on_tools: false,
+        }));
+        let tool_reg = sinocode_tools::registry::ToolRegistry::default();
+        // builtin 同名工具：验证扩展前缀不会把内建工具顶掉
+        tool_reg
+            .register(sinocode_tools::types::Tool::new(
+                "ping",
+                "内建 ping",
+                sinocode_tools::types::ToolCategory::Custom("builtin".to_string()),
+                sinocode_tools::types::RiskLevel::Low,
+            ))
+            .unwrap();
+
+        let wiring = ext_reg.register_tools_into(&tool_reg);
+        assert!(wiring.is_ok(), "接线报告不应有失败项: {wiring:?}");
+        assert_eq!(wiring.registered, vec!["ext_my_ext_ping".to_string()]);
+        assert!(
+            tool_reg.get("ext_my_ext_ping").is_some(),
+            "工具定义要进活跃表（模型可见）"
+        );
+        assert!(
+            tool_reg.handler_for("ext_my_ext_ping").is_some(),
+            "执行体要进 handler 槽（可被调用）"
+        );
+        assert!(tool_reg.get("ping").is_some(), "内建工具仍在");
+        assert!(
+            tool_reg.handler_for("ping").is_none(),
+            "扩展绝不能覆盖内建工具的执行体"
+        );
+
+        // 重复装配 / reload 幂等：替换而非 NameConflict
+        let second = ext_reg.register_tools_into(&tool_reg);
+        assert!(second.is_ok(), "重复接线不得失败: {second:?}");
+        assert_eq!(second.registered, wiring.registered);
+        assert_eq!(tool_reg.handler_tool_count(), 1);
+    }
+
+    #[test]
+    fn panicking_extension_does_not_block_other_extensions() {
+        let ext_reg = ExtensionRegistry::default();
+        ext_reg.register(Arc::new(ToolExt {
+            id: "broken",
+            raw: "x",
+            panic_on_tools: true,
+        }));
+        ext_reg.register(Arc::new(ToolExt {
+            id: "good",
+            raw: "ping",
+            panic_on_tools: false,
+        }));
+        let tool_reg = sinocode_tools::registry::ToolRegistry::default();
+
+        let wiring = ext_reg.register_tools_into(&tool_reg);
+        assert_eq!(wiring.registered, vec!["ext_good_ping".to_string()]);
+        assert_eq!(wiring.failures.len(), 1, "坏扩展只影响自己: {wiring:?}");
+        assert_eq!(wiring.failures[0].0, "broken");
+        assert!(tool_reg.handler_for("ext_good_ping").is_some());
+    }
+
+    #[test]
+    fn empty_extension_registry_wiring_is_noop() {
+        let ext_reg = ExtensionRegistry::default();
+        let tool_reg = sinocode_tools::registry::ToolRegistry::default();
+        let wiring = ext_reg.register_tools_into(&tool_reg);
+        assert!(wiring.is_ok());
+        assert!(wiring.registered.is_empty());
+        assert_eq!(tool_reg.handler_tool_count(), 0);
     }
 }

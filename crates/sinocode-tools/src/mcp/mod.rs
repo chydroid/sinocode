@@ -29,6 +29,75 @@ use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 // =============================================================================
+// 工具表变更代次（notifications/tools/list_changed）
+// =============================================================================
+
+/// MCP 服务器通知「工具表变了」的代次计数器。
+///
+/// MCP 规范允许服务端在声明 `capabilities.tools.listChanged=true` 后主动推送
+/// `notifications/tools/list_changed`。此前 stdio 侧该通知落进通知 match 的
+/// `_ => {}`、HTTP SSE 侧只解析 `result` / `error`，两条路径都把通知吞掉；
+/// 上层要等用户手动刷新或进程重启才会重新 `tools/list`。
+///
+/// 本类型由 stdio / HTTP 两侧共用：读到通知时递增，上层（AgentLoop）在轮次
+/// 边界比对 [`ToolListGeneration::get`]，变化即触发 `refresh_mcp_tools()`。
+#[derive(Debug, Default, Clone)]
+pub struct ToolListGeneration(Arc<AtomicU64>);
+
+impl ToolListGeneration {
+    /// 当前代次（0 = 自连接以来没收到过变更通知）
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// 观察一条 JSON-RPC 通知；是工具表变更通知则递增并返回 `true`。
+    ///
+    /// 抽成共享方法是为了让「stdio 通知 match」与「HTTP SSE 事件解析」两条
+    /// 路径不可能对同一通知产生不同判定，也让该行为可被单测直接覆盖。
+    pub fn observe_notification(&self, method: &str) -> bool {
+        if method != "notifications/tools/list_changed" {
+            return false;
+        }
+        self.0.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+}
+
+// =============================================================================
+// 协议版本协商
+// =============================================================================
+
+/// 客户端在 `initialize` 中请求的版本。
+///
+/// MCP 规范要求客户端只发它希望使用的**单个**版本；服务端若不支持，
+/// 应回自己支持的版本，客户端再用 [`SUPPORTED_PROTOCOL_VERSIONS`] 校验。
+/// 选 `2025-06-18`：主流 SDK 已实现，且不需要 2025-11-25 才引入的
+/// elicitation / tasks 能力（本项目未实现，贸然声明等于能力虚报）。
+///
+/// 历史：此前硬编码 `2024-11-05`，且把 initialize 响应赋给 `_init_result`
+/// 直接丢弃 —— 既不知道服务端实际用了哪个版本，也无法发送
+/// `MCP-Protocol-Version` 请求头，连接只接受新版本的服务端时行为不可预期。
+pub const CLIENT_PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// 本客户端可接受的服务端版本（按优先级降序）
+///
+/// 保留 `2024-11-05` 是为了兼容大量只实现历史版本的服务端。
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// 把服务端在 initialize 响应里返回的版本归一到本客户端支持的版本。
+///
+/// 返回 `None` 表示「服务端没回或回了不认识的版本」：调用方按最保守的
+/// 兼容模式继续（记 warn、不发送版本头、不断连）。老实现常不严格回
+/// `protocolVersion`，为可用性宁可少发一个头，也不能让整个服务器不可用。
+pub fn accept_server_protocol_version(result: &serde_json::Value) -> Option<&'static str> {
+    let returned = result.get("protocolVersion").and_then(|v| v.as_str())?;
+    SUPPORTED_PROTOCOL_VERSIONS
+        .iter()
+        .copied()
+        .find(|supported| *supported == returned)
+}
+
+// =============================================================================
 // MCP 传输配置
 // =============================================================================
 
@@ -297,6 +366,8 @@ struct StdioMcpClient {
     early_responses: Arc<Mutex<HashMap<u64, serde_json::Value>>>,
     /// 进度通知发送端（可选，用于转发 notifications/progress 到前端）
     progress_tx: Option<mpsc::UnboundedSender<ProgressNotification>>,
+    /// 工具表变更通知代次（上层据此决定是否重新拉 tools/list）
+    tool_list_generation: ToolListGeneration,
 }
 
 /// 校验 MCP stdio 启动命令与参数，防止恶意配置启动任意进程。
@@ -340,6 +411,7 @@ impl StdioMcpClient {
             pending_requests: Arc::new(RwLock::new(HashMap::new())),
             early_responses: Arc::new(Mutex::new(HashMap::new())),
             progress_tx: None,
+            tool_list_generation: ToolListGeneration::default(),
         }
     }
 
@@ -481,7 +553,7 @@ impl StdioMcpClient {
 
         // 2. 发送 initialize 请求
         let init_params = serde_json::json!({
-            "protocolVersion": "2024-11-05",
+            "protocolVersion": CLIENT_PROTOCOL_VERSION,
             "capabilities": {
                 "sampling": {},
                 "roots": {
@@ -495,7 +567,15 @@ impl StdioMcpClient {
             }
         });
 
-        let _init_result = self.send_request("initialize", init_params).await?;
+        let init_result = self.send_request("initialize", init_params).await?;
+        // 不再丢弃握手响应：服务端可能降级到老版本，记录下来便于诊断。
+        match accept_server_protocol_version(&init_result) {
+            Some(v) => tracing::debug!("MCP 服务器 '{}' 协议版本协商结果: {}", self.config.name, v),
+            None => tracing::warn!(
+                "MCP 服务器 '{}' 未返回可识别的 protocolVersion，按兼容模式继续",
+                self.config.name
+            ),
+        }
         tracing::debug!("MCP initialize 响应已收到");
 
         // 3. 发送 initialized 通知
@@ -961,6 +1041,18 @@ impl StdioMcpClient {
                                     }
                                 }
                             }
+                            // 工具表变更：只记代次，不在此处重拉 tools/list。
+                            // 本循环处于「等待某个请求响应」的临界区，重入
+                            // send_request 会与当前请求争抢 stdout；由上层在
+                            // 轮次边界统一刷新（见 AgentLoop::poll_mcp_tool_changes）。
+                            "notifications/tools/list_changed" => {
+                                self.tool_list_generation.observe_notification(notif_method);
+                                tracing::info!(
+                                    "MCP 服务器 [{}] 工具表已变更，代次 -> {}",
+                                    self.config.name,
+                                    self.tool_list_generation.get()
+                                );
+                            }
                             _ => {}
                         }
                     }
@@ -1259,6 +1351,13 @@ pub struct McpHttpClient {
     next_id: u64,
     /// 会话 ID（服务器返回）
     session_id: Option<String>,
+    /// initialize 协商后确认的协议版本（HTTP 请求头需要）
+    ///
+    /// `None` 表示服务端未返回可识别版本 —— 此时不发 `MCP-Protocol-Version`，
+    /// 以兼容不严格实现协商的老服务器。
+    protocol_version: Option<String>,
+    /// 工具表变更通知代次（SSE 事件流里推送的 notifications/tools/list_changed）
+    tool_list_generation: ToolListGeneration,
 }
 
 /// 校验 MCP HTTP 服务器 URL
@@ -1314,7 +1413,14 @@ impl McpHttpClient {
             client,
             next_id: 1,
             session_id: None,
+            protocol_version: None,
+            tool_list_generation: ToolListGeneration::default(),
         })
+    }
+
+    /// 当前工具表变更代次（供宿主与协议一致性套件读取）
+    pub fn tool_list_generation(&self) -> u64 {
+        self.tool_list_generation.get()
     }
 
     /// 创建新的 HTTP MCP 客户端（启用 SSRF 内网拦截）
@@ -1344,7 +1450,7 @@ impl McpHttpClient {
             .send_request(
                 "initialize",
                 serde_json::json!({
-                    "protocolVersion": "2024-11-05",
+                    "protocolVersion": CLIENT_PROTOCOL_VERSION,
                     "capabilities": {
                         "sampling": {},
                         "roots": {
@@ -1362,12 +1468,31 @@ impl McpHttpClient {
 
         tracing::debug!("MCP HTTP initialize 响应: {:?}", result);
 
+        // 握手响应必须消费：协商后的版本决定后续请求要不要带
+        // `MCP-Protocol-Version`（2025-06-18 起为 HTTP 传输的必需头）。
+        match accept_server_protocol_version(&result) {
+            Some(v) => {
+                tracing::debug!("MCP HTTP 协议版本协商结果: {}", v);
+                self.protocol_version = Some(v.to_string());
+            }
+            None => tracing::warn!(
+                "MCP HTTP 服务器未返回可识别的 protocolVersion（响应: {:?}），\
+                 后续请求不带版本头，按兼容模式继续",
+                result.get("protocolVersion")
+            ),
+        }
+
         // 发送 initialized 通知
         self.send_notification("notifications/initialized", serde_json::json!({}))
             .await?;
 
         tracing::info!("MCP HTTP 客户端已初始化，连接到: {}", self.server_url);
         Ok(())
+    }
+
+    /// 协商确认的协议版本（未协商成功时为 `None`）
+    pub fn negotiated_protocol_version(&self) -> Option<&str> {
+        self.protocol_version.as_deref()
     }
 
     /// 发送 JSON-RPC 请求
@@ -1396,6 +1521,12 @@ impl McpHttpClient {
         // 添加会话 ID
         if let Some(ref session_id) = self.session_id {
             builder = builder.header("mcp-session-id", session_id);
+        }
+
+        // 协议版本头（2025-06-18 起 HTTP 传输必需）：initialize 期间尚未协商，
+        // 字段为 None，故握手请求本身不会带这个头。
+        if let Some(ref version) = self.protocol_version {
+            builder = builder.header("MCP-Protocol-Version", version);
         }
 
         // 添加自定义请求头
@@ -1448,6 +1579,11 @@ impl McpHttpClient {
                 .await
                 .map_err(|e| ToolError::Internal(format!("解析 HTTP 响应失败: {}", e)))?;
 
+            // 少数实现会把通知塞进 POST 响应体；与 SSE 路径共用判定，避免吞掉。
+            if let Some(notif_method) = data.get("method").and_then(|m| m.as_str()) {
+                self.tool_list_generation.observe_notification(notif_method);
+            }
+
             if let Some(error) = data.get("error") {
                 let msg = error
                     .get("message")
@@ -1491,6 +1627,21 @@ impl McpHttpClient {
                         .map(|s| s.strip_prefix(' ').unwrap_or(s))
                     {
                         if let Ok(data_value) = serde_json::from_str::<serde_json::Value>(data) {
+                            // SSE 事件流里的服务端通知：此前只认 result/error，
+                            // method 类消息被静默丢弃。工具表变更通知记入代次，
+                            // 由上层在轮次边界统一刷新。
+                            if let Some(notif_method) =
+                                data_value.get("method").and_then(|m| m.as_str())
+                            {
+                                if self.tool_list_generation.observe_notification(notif_method) {
+                                    tracing::info!(
+                                        "MCP HTTP [{}] 工具表已变更，代次 -> {}",
+                                        self.server_url,
+                                        self.tool_list_generation.get()
+                                    );
+                                }
+                                continue;
+                            }
                             // 检查是否有错误
                             if let Some(error) = data_value.get("error") {
                                 let msg = error
@@ -1530,6 +1681,12 @@ impl McpHttpClient {
 
         if let Some(ref session_id) = self.session_id {
             builder = builder.header("mcp-session-id", session_id);
+        }
+
+        // 协议版本头（2025-06-18 起 HTTP 传输必需）：initialize 期间尚未协商，
+        // 字段为 None，故握手请求本身不会带这个头。
+        if let Some(ref version) = self.protocol_version {
+            builder = builder.header("MCP-Protocol-Version", version);
         }
 
         // 添加自定义请求头
@@ -1782,6 +1939,31 @@ impl McpClient {
     /// 设置服务器名称
     pub fn set_server_name(&mut self, name: String) {
         self.server_name = name;
+    }
+
+    /// 两种传输共用的代次句柄
+    fn tool_list_generation_handle(&self) -> &ToolListGeneration {
+        match &self.inner {
+            McpClientInner::Stdio(client) => &client.tool_list_generation,
+            McpClientInner::Http(client) => &client.tool_list_generation,
+        }
+    }
+
+    /// 当前工具表变更代次（stdio / HTTP 两种传输统一口径）。
+    ///
+    /// 上层 `AgentLoop::poll_mcp_tool_changes` 在轮次边界比对所有客户端的
+    /// 代次之和；变化即重新 `tools/list` 并重建工具表。
+    pub fn tool_list_generation(&self) -> u64 {
+        self.tool_list_generation_handle().get()
+    }
+
+    /// 宿主主动标记「工具表可能已变」，下个轮次边界会重新拉取。
+    ///
+    /// 用于配置热重载 / 用户手动刷新等没有服务端通知、但确实该重查的场景；
+    /// 与服务端推送的 `notifications/tools/list_changed` 共用同一代次。
+    pub fn mark_tool_list_changed(&self) {
+        self.tool_list_generation_handle()
+            .observe_notification("notifications/tools/list_changed");
     }
 
     /// 启动 MCP 客户端并初始化

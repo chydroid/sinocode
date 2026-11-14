@@ -273,7 +273,7 @@ fn blocked_reason_changes_do_not_write_task_events() {
         on: vec![tid("dep")],
         policy: JoinPolicy::FailFast,
     };
-    let lines = vec![
+    let lines = [
         TaskEventLine::new(
             0,
             0,

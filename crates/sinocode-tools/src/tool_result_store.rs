@@ -546,7 +546,6 @@ pub(crate) fn test_batch_lock() -> std::sync::MutexGuard<'static, ()> {
 mod tests {
     use super::*;
 
-
     #[test]
     fn test_store_and_get_roundtrip() {
         let _guard = test_batch_lock();

@@ -736,6 +736,11 @@ impl AgentLoop {
         // 首轮（尚无工具结果）不触发，避免把"用户首次请求"误当轮次边界。
         let mut pnt_turn_pending = false;
         loop {
+            // MCP 服务器推送 notifications/tools/list_changed 后，在轮次边界
+            // 重新拉 tools/list 并重建工具表。不在通知到达瞬间重入（会与在途
+            // 请求争抢 stdio/SSE 流）；代次未变时只做几次非阻塞 try_lock。
+            self.poll_mcp_tool_changes().await;
+
             info!(
                 "Agent 迭代 #{} 开始，状态: {:?}",
                 self.state.iteration, self.state.state

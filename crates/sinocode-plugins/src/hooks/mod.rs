@@ -520,15 +520,36 @@ impl HookManager {
     /// 注册进程内一等扩展（§7.8 M1）
     ///
     /// 同 id 重复注册返回 false（幂等，装配重跑安全）；注册后扩展的 hook
-    /// 在**所有** `execute_hooks` 调用中生效，工具经 `Extension::tools()`
-    /// 由装配方写入 `ToolRegistry`（不在此处，HookManager 不持有 registry）。
+    /// 在**所有** `execute_hooks` 调用中生效。扩展声明的工具需由装配方在
+    /// `ToolRegistry` 建好后调用 [`Self::register_extension_tools`] 接线
+    /// （HookManager 不持有 registry，无法在注册时自动完成）。
     pub fn register_extension(&self, extension: Arc<dyn sdk::Extension>) -> bool {
         self.extensions.register(extension)
+    }
+
+    /// 把已注册扩展的工具写进 `ToolRegistry`（§7.8 M1 装配步骤）
+    ///
+    /// 直接委托 [`sdk::ExtensionRegistry::register_tools_into`]。装配方在
+    /// `ToolRegistry` 创建后调用一次；重复调用幂等，插件 reload 后可再次
+    /// 调用以替换成最新 handler。
+    pub fn register_extension_tools(
+        &self,
+        registry: &sinocode_tools::registry::ToolRegistry,
+    ) -> sdk::ExtensionToolWiring {
+        self.extensions.register_tools_into(registry)
     }
 
     /// 扩展注册表（装配方用它批量注册 / 读取状态）
     pub fn extensions(&self) -> &sdk::ExtensionRegistry {
         &self.extensions
+    }
+
+    /// 扩展注册表的 `Arc` 句柄
+    ///
+    /// 给 `PluginRuntime` 缓存用：装配方在同步函数里注册扩展工具时不需要
+    /// 持有整个 `HookManager`，也不必在 async 运行时内取 tokio 读锁。
+    pub fn extensions_arc(&self) -> std::sync::Arc<sdk::ExtensionRegistry> {
+        std::sync::Arc::clone(&self.extensions)
     }
 
     /// 设置项目根目录

@@ -825,3 +825,50 @@ Doom Loop 仍然生效（豁免范围不得扩散）。
 `last.swap(ops)` 求增量，并在 `ops < prev` 时判定为「换了新的一趟」。
 `on_progress` 要求 `Fn`（非 `FnMut`），所以 `last` 用 `AtomicU64` 而非 `Cell`。
 
+## 十二、v1.0.574：结构化结果与脚本内工具检索
+
+对标 Pi codemode 时剩下的两处编程模型差距（不是额度差距 —— `SCRIPT_FULL_RESULT`
+早已让脚本可见 1MiB / 模型 50KB）。
+
+### 交付
+
+| API | 语义 | 实现 |
+|---|---|---|
+| `tools.result_json(i)` | 把第 `i` 个结果按 JSON 还原成 rhai Map/Array/标量，可 `r.total`、`r.items[0].name` | `bridge.rs::result_json` 复用 `store.rs::value_to_dynamic` |
+| `tools.search(query, limit)` | 返回 `[{name, description, score}]`，按「名精确/包含 + 描述包含」加权排序，上限 50 | `bridge.rs::search` + `build_tool_catalog` |
+| `tools.describe(name)` | 返回 `{name, description, parameters}`，可按字段点取参数 schema | `bridge.rs::describe` |
+
+`tools.result(i)` **保留**：绝大多数内置工具返回纯文本，强行 JSON 化只会让
+第一轮重放报错。非 JSON 结果传给 `result_json` 会明确报错并提示改用
+`result(i)`；结果未就绪（第一轮重放）返回空 Map，脚本可用
+`tools.result_count() > i` 守卫。
+
+### 三个设计取舍
+
+1. **不改动两阶段执行引擎**。Pi 是真实 JS `async/await`，本项目是「登记 →
+   宿主执行 → 重放」的反向控制流。让 `result_json` 也守「未就绪软失败」语义，
+   比为了对齐 API 而重写执行器安全得多。
+2. **目录是值快照而非 registry 引用**。`ScriptTools::with_tool_catalog` 在
+   `execute_script` 装配时拍一次快照；否则多趟重放期间若有 MCP 工具上线，
+   同一段脚本在不同轮次会检索出不同结果，破坏确定性。
+3. **检索口径与 `is_tool_allowed` 一致**。`build_tool_catalog` 复用
+   `visible_to_llm()` + 调用方白名单过滤 —— 能查到却不能调，比查不到更糟。
+
+### 接线与验证
+
+- 接线点：`host.rs::execute_script_inner` 的 `ScriptTools::new()` 链，
+  `host_tests::production_path_injects_tool_catalog` 钉死它（删注入会输出
+  `NO_CATALOG` 并失败）。
+- 工具描述（`build_tool()` 的 `code_desc` / `usage_guidelines`）同步补了新 API，
+  否则模型不知道有这些能力 —— 这属于「接线」的一部分。
+- `bridge_tests.rs` 新增 9 条用例覆盖：未就绪可安全取字段、嵌套对象/顶层数组、
+  纯文本报错且给出替代 API、越界、检索排序/limit/空查询、未装配时明确报错、
+  describe schema 点取。script 模块共 148 测试全绿。
+
+### 与 §8 对照表的口径更正
+
+§8 里「脚本内不能检索工具、结果只能当字符串切」已不成立；仍存在的差距是
+**执行模型本身**（两阶段重放 vs `Promise.allSettled`）与脚本内**工具动态装载**
+（deferred tools 仍是静态索引段，不是运行时检索后即时装载）。后者需要动
+`ToolRegistry` 的装载路径，属下一轮。
+

@@ -236,7 +236,7 @@ mod tests {
                 TaskEventLine::new(
                     i,
                     0,
-                    tid(&["p", "c1", "c2"][i as usize]),
+                    tid(["p", "c1", "c2"][i as usize]),
                     TaskEvent::Created {
                         record: Box::new(match i {
                             0 => {

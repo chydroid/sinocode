@@ -69,6 +69,12 @@ pub async fn build_provider_and_executor(
         config.agent.strict_tool_param_validation,
     );
 
+    // 与主入口一致：一等扩展（SDK / WASM）工具接线
+    let _ = plugin_runtime
+        .read()
+        .await
+        .register_sdk_extension_tools(executor.registry());
+
     Ok(BuiltRuntime { provider, executor })
 }
 

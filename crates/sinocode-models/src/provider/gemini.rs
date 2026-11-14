@@ -45,7 +45,11 @@ impl GeminiProvider {
             .build()
             .map_err(ModelError::HttpError)?;
 
-        Ok(Self { config, client, default_headers: headers })
+        Ok(Self {
+            config,
+            client,
+            default_headers: headers,
+        })
     }
 
     /// 构建请求 URL，将 API Key 作为 query parameter 附加

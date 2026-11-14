@@ -1,17 +1,42 @@
 import type { Page } from "@playwright/test";
 
+/**
+ * 在浏览器上下文里注入 Tauri v2 的最小运行时替身。
+ *
+ * 为什么需要 `metadata` / `transformCallback`：
+ * Tauri v2 的 `getCurrentWindow()` 会读
+ * `window.__TAURI_INTERNALS__.metadata.currentWindow.label`（见
+ * `@tauri-apps/api/window.js`），`listen()` 会经 `transformCallback` 注册回调。
+ * 早期版本只 mock 了 `invoke`，`WindowControls` 在渲染期调用
+ * `getCurrentWindow()` 直接抛
+ * `Cannot read properties of undefined (reading 'currentWindow')`，
+ * 整个应用落到错误边界，4 个 e2e 用例全部超时失败。
+ * 下面的字段形状对齐官方 `@tauri-apps/api/mocks` 的 `mockIPC` + `mockWindows`。
+ */
 export async function mockTauriAPI(page: Page) {
   await page.addInitScript(() => {
     const mocks: Record<string, unknown> = {
       list_sessions: [],
       get_dashboard_stats: {
+        // 形状对齐 gui/src/types/index.ts::TokenUsageStats。
+        // Dashboard.tsx 直接 Object.entries(today_models/week_models/month_models)，
+        // 少一个字段就是 `Cannot convert undefined or null to object` 整页崩溃。
         token_usage: {
           today: 1500,
           week: 10500,
           month: 45000,
-          by_model: {},
-          input_tokens: 0,
-          output_tokens: 0,
+          today_input: 1000,
+          today_output: 500,
+          today_cache_read: 200,
+          week_input: 7000,
+          week_output: 3500,
+          week_cache_read: 1000,
+          month_input: 30000,
+          month_output: 15000,
+          month_cache_read: 6000,
+          today_models: { "deepseek-chat": 1500 },
+          week_models: { "deepseek-chat": 7000 },
+          month_models: { "deepseek-chat": 30000 },
         },
         tasks: [],
         cost: {
@@ -47,13 +72,63 @@ export async function mockTauriAPI(page: Page) {
       health_check: true,
       list_plugins: [],
       list_skills: [],
+      "plugin:window|is_maximized": false,
+      // 启动期同步调用的命令：返回 null 会让前端直接对 null 取 .length / .map
+      // 而落到错误边界（实测 FileTree.tsx 的 files.length）。逐项给真实形状。
+      list_files: [],
+      list_available_models: [],
+      list_configured_providers: [],
+      get_pending_messages: [],
+      get_effort_level: "medium",
+      get_version: "1.0.573-e2e",
+      get_workspace_trust: true,
+      mode_get: "normal",
+      "plugin:notification|is_permission_granted": false,
+      "plugin:notification|request_permission": "denied",
+      stop_preview_server: null,
+      update_check: null,
+      update_pending_status: null,
+      update_success_status: null,
+      update_failed_status: null,
     };
-    // @ts-ignore — Tauri v2 通过 __TAURI_INTERNALS__.invoke 调用后端
-    window.__TAURI_INTERNALS__ = {
-      invoke: (cmd: string) => Promise.resolve(mocks[cmd] ?? null),
-      // @ts-ignore — event.listen mock
-      listeners: {},
+
+    const callbacks = new Map<number, (data: unknown) => void>();
+    let nextCallbackId = 1;
+
+    const internals = {
+      metadata: {
+        currentWindow: { label: "main" },
+        currentWebview: { windowLabel: "main", label: "main" },
+      },
       convertFileSrc: (path: string) => path,
+      transformCallback: (callback?: (data: unknown) => void) => {
+        const id = nextCallbackId++;
+        callbacks.set(id, (data) => callback?.(data));
+        return id;
+      },
+      unregisterCallback: (id: number) => callbacks.delete(id),
+      runCallback: (id: number, data: unknown) => callbacks.get(id)?.(data),
+      callbacks,
+      invoke: (cmd: string) => {
+        if (cmd === "plugin:event|listen" || cmd === "plugin:event|once") {
+          return Promise.resolve(nextCallbackId++);
+        }
+        if (!(cmd in mocks)) {
+          // 不静默吞掉：前端新增命令时 e2e 控制台会留下线索，
+          // 「页面无运行时错误」用例也会把由此引发的崩溃拦下。
+          console.warn(`[e2e] 未 mock 的 Tauri 命令: ${cmd}`);
+        }
+        return Promise.resolve(mocks[cmd] ?? null);
+      },
     };
+
+    Object.assign(window, {
+      __TAURI_INTERNALS__: internals,
+      // `event.js::_unlisten` 直接调这里的 unregisterListener；
+      // 缺了它，每个 useEffect 清理都会抛 TypeError（官方 mocks.js 同名设置）。
+      __TAURI_EVENT_PLUGIN_INTERNALS__: {
+        unregisterListener: () => {},
+      },
+    });
   });
 }

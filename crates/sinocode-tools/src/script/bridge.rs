@@ -48,6 +48,35 @@ pub struct PendingCall {
     pub args: Value,
 }
 
+/// 脚本内工具检索用的目录条目（宿主装配时从 `ToolRegistry` 拍下的不可变快照）
+///
+/// 只保留模型需要的三个字段，避免把整个 `Tool`（含 `Arc`、权限策略、usage 计数）
+/// 拖进脚本桥接层；`parameters` 保留原始 JSON Schema，供 `tools.describe` 按字段点取。
+#[derive(Debug, Clone)]
+pub struct ToolCatalogEntry {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+/// 从注册表构造脚本可见的工具目录
+///
+/// 过滤口径必须与 [`is_tool_allowed`] 一致 —— 隐藏工具、调用方白名单之外的工具
+/// 都不该被脚本「检索到」：能查到却不能调，比查不到更容易让模型写错脚本。
+pub fn build_tool_catalog(executor: &ToolExecutor) -> Vec<ToolCatalogEntry> {
+    executor
+        .registry()
+        .visible_to_llm()
+        .into_iter()
+        .filter(|t| is_tool_allowed(executor, &t.name))
+        .map(|t| ToolCatalogEntry {
+            name: t.name,
+            description: t.description,
+            parameters: t.parameters,
+        })
+        .collect()
+}
+
 /// 脚本可访问的桥接对象（以 `tools` 常量注入 scope）
 ///
 /// 注册为自定义类型而非闭包，因为 rhai 的 `register_fn` 要求
@@ -94,6 +123,11 @@ pub struct ScriptTools {
     /// 外层看门狗到时只是**停止等待**，线程仍在跑。故把 deadline 传进来，
     /// 让扫描回调自己按时间退出。
     deadline: Option<std::time::Instant>,
+    /// 工具目录快照，支撑 `tools.search` / `tools.describe`
+    ///
+    /// 不注入时这两个 API 明确报错（而不是返回空结果） —— 静默返回空目录
+    /// 会让模型以为「没有匹配工具」，比直接报错更难排查。
+    tool_catalog: Option<Arc<Vec<ToolCatalogEntry>>>,
 }
 
 impl ScriptTools {
@@ -107,6 +141,7 @@ impl ScriptTools {
             paging_chains: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             context: None,
             deadline: None,
+            tool_catalog: None,
         }
     }
 
@@ -123,6 +158,16 @@ impl ScriptTools {
     /// 不注入则宿主侧长耗时操作只受行数上限约束，不受时间约束。
     pub fn with_deadline(mut self, deadline: std::time::Instant) -> Self {
         self.deadline = Some(deadline);
+        self
+    }
+
+    /// 注入工具目录快照，启用 `tools.search` / `tools.describe`
+    ///
+    /// 目录是**值快照**而非 registry 引用：脚本执行过程中 MCP 工具可能上线、
+    /// deferred 工具可能被激活，若实时读 registry 会让「同一段脚本重放」在
+    /// 不同轮次看到不同的检索结果，破坏多趟求值的确定性。
+    pub fn with_tool_catalog(mut self, catalog: Vec<ToolCatalogEntry>) -> Self {
+        self.tool_catalog = Some(Arc::new(catalog));
         self
     }
 
@@ -632,6 +677,136 @@ impl ScriptTools {
         Ok(g.get(i.max(0) as usize).map(|(ok, _)| *ok).unwrap_or(false))
     }
 
+    /// 脚本内读取第 i 个结果的**结构化视图**
+    ///
+    /// 与 `result(i)` 同样守两阶段语义：结果未就绪（第一轮重放）时返回空 Map，
+    /// 让脚本能安全跑完；就绪后按 JSON 原样还原为 rhai Map / Array / 标量，
+    /// 脚本可直接 `r.total`、`r.items[0].name`，不必再手工切字符串。
+    ///
+    /// 非 JSON 结果会**明确报错**并提示改用 `result(i)` —— 静默给空值会让模型
+    /// 误判「工具没有数据」。对齐 Pi codemode 按 `outputSchema` 取字段的能力。
+    fn result_json(&self, i: i64) -> ToolBridgeResult<Dynamic> {
+        let g = self.results.lock().map_err(|_| {
+            Box::new(rhai::EvalAltResult::ErrorRuntime(
+                "tools 内部锁已中毒".into(),
+                rhai::Position::NONE,
+            ))
+        })?;
+        if g.is_empty() {
+            return Ok(Dynamic::from_map(rhai::Map::new()));
+        }
+        let Some((_, text)) = g.get(i.max(0) as usize) else {
+            return Err(Box::new(rhai::EvalAltResult::ErrorRuntime(
+                format!(
+                    "tools.result_json({}) 索引越界（共 {} 个结果）。\
+                     提示：tools.invoke 返回的序号才可用于 result_json。",
+                    i,
+                    g.len()
+                )
+                .into(),
+                rhai::Position::NONE,
+            )));
+        };
+        if text.trim().is_empty() {
+            return Ok(Dynamic::from_map(rhai::Map::new()));
+        }
+        let value: Value = serde_json::from_str(text).map_err(|e| {
+            Box::new(rhai::EvalAltResult::ErrorRuntime(
+                format!(
+                    "tools.result_json({i}) 的结果不是合法 JSON（{e}）；\
+                     请改用 tools.result({i}) 取文本。若结果本应是 JSON，\
+                     可能是超出沙箱可见额度被截断。"
+                )
+                .into(),
+                rhai::Position::NONE,
+            ))
+        })?;
+        super::store::value_to_dynamic(&value)
+    }
+
+    /// 脚本内按关键词检索可调用的工具（纯查询，不登记调用、无副作用）
+    ///
+    /// 打分是「工具名精确/包含 + 描述包含」的加权命中数，排序稳定（同分按名），
+    /// 与 MCP 目录 `search_tools` 元工具的口径一致。返回
+    /// `[{ name, description, score }, ...]`，脚本可据此拼出 `tools.invoke` 的名字。
+    fn search(&self, query: &str, limit: i64) -> ToolBridgeResult<Dynamic> {
+        let Some(catalog) = self.tool_catalog.as_deref() else {
+            return Err(Box::new(rhai::EvalAltResult::ErrorRuntime(
+                "工具目录未装配：tools.search 不可用（宿主未注入 catalog）".into(),
+                rhai::Position::NONE,
+            )));
+        };
+        let cap = limit.clamp(1, 50) as usize;
+        // 中文没有词边界，故只按非字母数字切分；少于 2 字符的 token 噪音太大，丢弃。
+        let tokens: Vec<String> = query
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+            .filter(|s| s.len() >= 2)
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        if tokens.is_empty() {
+            return Ok(Dynamic::from_array(Vec::new()));
+        }
+        let mut scored: Vec<(i64, &ToolCatalogEntry)> = catalog
+            .iter()
+            .filter_map(|entry| {
+                let name = entry.name.to_ascii_lowercase();
+                let desc = entry.description.to_ascii_lowercase();
+                let mut score = 0i64;
+                for token in &tokens {
+                    if name == *token {
+                        score += 100;
+                    } else if name.contains(token) {
+                        score += 10;
+                    }
+                    if desc.contains(token) {
+                        score += 2;
+                    }
+                }
+                (score > 0).then_some((score, entry))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        let rows: Vec<Dynamic> = scored
+            .into_iter()
+            .take(cap)
+            .map(|(score, entry)| {
+                let mut row = rhai::Map::new();
+                row.insert("name".into(), Dynamic::from(entry.name.clone()));
+                row.insert(
+                    "description".into(),
+                    Dynamic::from(entry.description.clone()),
+                );
+                row.insert("score".into(), Dynamic::from(score));
+                Dynamic::from_map(row)
+            })
+            .collect();
+        Ok(Dynamic::from_array(rows))
+    }
+
+    /// 脚本内查询单个工具的完整定义（纯查询）
+    ///
+    /// 未注入 catalog、或名字不在可见目录里时返回空 Map，不报错 —— 脚本常在
+    /// 循环里探测工具是否存在，报错会打断整段重放。
+    fn describe(&self, name: &str) -> ToolBridgeResult<Dynamic> {
+        let Some(catalog) = self.tool_catalog.as_deref() else {
+            return Ok(Dynamic::from_map(rhai::Map::new()));
+        };
+        let Some(entry) = catalog.iter().find(|e| e.name == name) else {
+            return Ok(Dynamic::from_map(rhai::Map::new()));
+        };
+        let mut row = rhai::Map::new();
+        row.insert("name".into(), Dynamic::from(entry.name.clone()));
+        row.insert(
+            "description".into(),
+            Dynamic::from(entry.description.clone()),
+        );
+        row.insert(
+            "parameters".into(),
+            super::store::value_to_dynamic(&entry.parameters)?,
+        );
+        Ok(Dynamic::from_map(row))
+    }
+
     /// 已登记的调用数
     ///
     /// # v1.0.429 修：读 `all_calls` 而非 `calls`
@@ -837,6 +1012,23 @@ pub fn register_api(engine: &mut Engine, _limits: &ScriptLimits) {
 
     // ── tools.result(i) -> String：读第 i 个结果 ──
     engine.register_fn("result", |tools: &mut ScriptTools, i: i64| tools.result(i));
+
+    // ── tools.result_json(i) -> map/array/标量：结构化读第 i 个结果 ──
+    //
+    // 与 result(i) 并存而非替换：绝大多数内置工具返回的是纯文本，
+    // 强行 JSON 化只会让脚本在第一轮重放时报错。
+    engine.register_fn("result_json", |tools: &mut ScriptTools, i: i64| {
+        tools.result_json(i)
+    });
+
+    // ── 脚本内工具检索（纯查询，不进 invoke 队列）──
+    engine.register_fn(
+        "search",
+        |tools: &mut ScriptTools, query: &str, limit: i64| tools.search(query, limit),
+    );
+    engine.register_fn("describe", |tools: &mut ScriptTools, name: &str| {
+        tools.describe(name)
+    });
 
     // ── tools.ok(i) -> bool：第 i 个调用是否成功 ──
     engine.register_fn("ok", |tools: &mut ScriptTools, i: i64| tools.ok(i));

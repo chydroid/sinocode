@@ -2,6 +2,11 @@
 // SinoCode Models - 提供商：单元测试
 // =============================================================================
 
+// SSE 测试共享全局丢弃计数器，必须靠 SSE_PAYLOAD_TEST_LOCK 把整段异步断言
+// 串行化。这把 std::sync::Mutex 的 guard **故意**跨 await 持有（提前 drop 就
+// 失去串行语义），不是误用同步锁；clippy 1.99 的 await_holding_lock 在此豁免。
+#![allow(clippy::await_holding_lock)]
+
 use super::*;
 
 // ----- 1.0.77 回归测试 -----
@@ -1663,8 +1668,7 @@ async fn test_gemini_sse_joins_multiline_data_payload() {
 
 #[tokio::test]
 async fn test_gemini_sse_accepts_bare_data_prefix() {
-    let sse =
-        concat!("data:{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"裸前缀\"}]}}]}\n\n",);
+    let sse = "data:{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"裸前缀\"}]}}]}\n\n";
     let chunks = collect_sse_chunks(GeminiSseStream::new(
         mock_byte_stream(sse),
         "gemini-test".to_string(),
@@ -1751,7 +1755,7 @@ async fn test_anthropic_sse_multiple_blocks_in_one_read_still_ordered() {
 
 #[tokio::test]
 async fn test_wenxin_sse_accepts_bare_data_prefix() {
-    let sse = concat!("data:{\"id\":\"w1\",\"result\":\"裸前缀\",\"is_end\":false}\n\n",);
+    let sse = "data:{\"id\":\"w1\",\"result\":\"裸前缀\",\"is_end\":false}\n\n";
     let chunks = collect_sse_chunks(WenxinSseStream::new(
         mock_byte_stream(sse),
         "wenxin-test".to_string(),

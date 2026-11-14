@@ -431,9 +431,7 @@ pub fn fresh_transport_client() -> reqwest::Client {
 fn merge_default_headers(request: &mut reqwest::Request, defaults: &reqwest::header::HeaderMap) {
     for (name, value) in defaults {
         if !request.headers().contains_key(name) {
-            request
-                .headers_mut()
-                .insert(name.clone(), value.clone());
+            request.headers_mut().insert(name.clone(), value.clone());
         }
     }
 }
@@ -980,10 +978,7 @@ mod default_headers_tests {
             HeaderName::from_static("x-api-key"),
             HeaderValue::from_static("default-key"),
         );
-        defaults.insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
+        defaults.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         let mut request = reqwest::Client::new()
             .post("http://127.0.0.1:1/v1/chat")
             .header("authorization", "AWS4-HMAC-SHA256 Credential=sig-xyz")

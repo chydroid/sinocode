@@ -63,9 +63,7 @@ pub(crate) async fn magpie_disconnect(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<MagpieStatus, String> {
     // `disconnect` 的返回值决定「是否真的断开了」，落盘与判定必须在同一临界区里
-    let changed = state
-        .mutate_config(|config| magpie::disconnect(config))
-        .await?;
+    let changed = state.mutate_config(magpie::disconnect).await?;
     if !changed {
         return Err("当前未接入 Magpie".to_string());
     }

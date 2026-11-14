@@ -275,6 +275,13 @@ impl AppState {
         // Skill 元数据提示可用）
         let registry = Arc::new(ToolRegistry::default());
 
+        // 一等扩展（SDK / WASM）工具接线：与 CLI / server 同一入口，
+        // 避免 GUI 里扩展只拦 hook、却拿不到自己声明的工具。
+        let _ = plugin_runtime
+            .read()
+            .await
+            .register_sdk_extension_tools(&registry);
+
         // v1.0.405：按需注册会话历史工具。GUI 入口下方会注入
         // SessionStoreSearcher（session_history_searcher: Some），
         // list_sessions / read_session_history 在 GUI 中真实可用，故在此注册；

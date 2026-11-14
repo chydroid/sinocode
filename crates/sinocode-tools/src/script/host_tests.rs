@@ -2172,3 +2172,29 @@ async fn script_is_discoverable_and_runnable_in_production_registry() {
         r.content
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn production_path_injects_tool_catalog() {
+    // 接线验证：证明 `execute_script` 真的把 registry 快照注入了 ScriptTools，
+    // 而不是只有单测手工 `.with_tool_catalog(...)` 时才能检索。
+    // 若哪天有人删掉 host.rs 的注入，这条会输出 NO_CATALOG 并失败。
+    let code = r#"
+        let hits = tools.search("read_file", 5);
+        if hits.len() > 0 {
+            sink.text(hits[0].name);
+        } else {
+            sink.text("NO_CATALOG");
+        }
+    "#;
+    let r = run(code).await.unwrap();
+    assert!(r.success, "实际错误: {:?}", r.error);
+    let out = r.content.unwrap_or_default();
+    assert!(
+        out.contains("read_file"),
+        "生产路径应有工具目录，实际输出: {out}"
+    );
+    assert!(
+        !out.contains("NO_CATALOG"),
+        "工具目录未接线到 execute_script: {out}"
+    );
+}

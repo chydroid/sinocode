@@ -726,6 +726,13 @@ async fn main_inner() -> anyhow::Result<()> {
         config.general.allowed_commands.clone(),
     );
 
+    // 一等扩展（SDK / WASM）工具接线：create_executor 内已建好 registry，
+    // 这里在 async 上下文拿到 PluginRuntime 读锁后同步注册，无需改函数签名。
+    let _ = plugin_runtime
+        .read()
+        .await
+        .register_sdk_extension_tools(executor.registry());
+
     // ── 沙箱守卫装配（与 GUI 同一份语义）──
     // 设置页的「网络访问 / 沙箱严格模式」在此对 CLI/TUI 生效；REPL 挂到每次
     // 创建/重建的 AgentLoop，TUI 在 run_tui 内接到自己的审批门。TUI 分支在下方

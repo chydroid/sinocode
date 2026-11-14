@@ -352,7 +352,7 @@ mod tests {
 
     #[test]
     fn observe_builds_from_replay_result() {
-        let lines = vec![
+        let lines = [
             created(0, record("a", None, "chat-a")),
             created(1, record("b", Some("a"), "chat-b")),
         ];
@@ -443,7 +443,7 @@ mod tests {
 
     #[test]
     fn view_unloads_when_last_observer_leaves() {
-        let events = vec![created(0, record("a", None, "chat-a"))];
+        let events = [created(0, record("a", None, "chat-a"))];
         let weak = {
             let watch = TaskGraphWatch::from_events(events.iter());
             let holder = watch.clone();
@@ -511,7 +511,7 @@ mod tests {
 
     #[tokio::test]
     async fn subscribe_initial_value_is_current_snapshot() {
-        let lines = vec![
+        let lines = [
             created(0, record("a", None, "chat-a")),
             created(1, record("b", Some("a"), "chat-b")),
         ];
@@ -526,8 +526,8 @@ mod tests {
     async fn subscribe_stops_after_view_unloads() {
         let mut rx = {
             let watch = TaskGraphWatch::from_events(std::iter::empty());
-            let rx = watch.subscribe();
-            rx
+
+            watch.subscribe()
             // watch drop → 视图卸载，sender 被丢弃
         };
         // 所有 sender 已 drop：`changed()` 立即返回 `Err(Closed)`，消费者据此退出循环

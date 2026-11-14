@@ -196,6 +196,7 @@ impl AgentLoop {
             checkpoint_callback: None,
             subagent_manager: None,
             mcp_clients: None,
+            mcp_tool_generation: 0,
             prompt_cache: Some(PromptCache::with_default_dir(100)),
             event_tx,
             event_rx: Some(event_rx),

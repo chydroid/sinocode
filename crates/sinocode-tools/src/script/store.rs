@@ -559,7 +559,10 @@ pub fn json_to_dynamic(json: &str) -> Result<Dynamic, Box<rhai::EvalAltResult>> 
 }
 
 /// `serde_json::Value` → `Dynamic`
-fn value_to_dynamic(v: &Value) -> Result<Dynamic, Box<rhai::EvalAltResult>> {
+///
+/// `pub(crate)`：除 store 回读外，`tools.result_json` / `tools.describe` 也复用
+/// 同一份转换，避免「JSON 对象在两处被翻成不同 rhai 形状」。
+pub(crate) fn value_to_dynamic(v: &Value) -> Result<Dynamic, Box<rhai::EvalAltResult>> {
     Ok(match v {
         Value::Null => Dynamic::from(()),
         Value::Bool(b) => Dynamic::from(*b),

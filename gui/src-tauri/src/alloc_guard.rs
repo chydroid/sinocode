@@ -624,7 +624,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         rawlog::init(&dir.join("crash.log"));
 
-        assert!(arm_reserve_bytes(1 * MB));
+        assert!(arm_reserve_bytes(MB));
         assert!(reserve_armed());
         // 重复武装不叠加：第二段预留应被立刻还回去
         assert!(arm_reserve_bytes(2 * MB));
@@ -649,7 +649,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         rawlog::init(&dir.join("crash.log"));
 
-        assert!(arm_reserve_bytes(1 * MB));
+        assert!(arm_reserve_bytes(MB));
         let policy = RetryPolicy {
             attempts: 5,
             initial: Duration::from_millis(1),
@@ -694,7 +694,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         rawlog::init(&dir.join("crash.log"));
 
-        assert!(arm_reserve_bytes(1 * MB));
+        assert!(arm_reserve_bytes(MB));
         let policy = RetryPolicy {
             attempts: 2,
             initial: Duration::from_millis(1),

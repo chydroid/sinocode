@@ -184,6 +184,12 @@ impl AgentCore {
             app_config.agent.strict_tool_param_validation,
         );
 
+        // 与其他入口一致：一等扩展（SDK / WASM）工具接线
+        let _ = plugin_runtime
+            .read()
+            .await
+            .register_sdk_extension_tools(executor.registry());
+
         // headless 直接经 ToolExecutor 跑自实现循环（无 AgentLoop），按需懒连接
         // 不参与；仅连接插件包声明的非按需 MCP 服务器并注册其 mcp__* 工具。
         {
@@ -723,5 +729,97 @@ mod tests {
     fn test_truncate_str() {
         assert_eq!(truncate_str("hello", 10), "hello");
         assert_eq!(truncate_str("hello world", 5), "hello...");
+    }
+
+    /// 对外契约快照：字段增删改必须同步 `docs/json.md` 并显式修改本用例。
+    /// 与 `test_headless_result_serialization`（只测包含字符串）不同，这里锁定
+    /// 每个事件的**完整** JSON 形状，防止悄悄加字段破坏下游解析器。
+    #[test]
+    fn headless_event_jsonl_contract_snapshot() {
+        use serde_json::json;
+
+        let cases: Vec<(HeadlessEvent, serde_json::Value)> = vec![
+            (
+                HeadlessEvent::InferenceStart { iteration: 1 },
+                json!({"type": "inference_start", "iteration": 1}),
+            ),
+            (
+                HeadlessEvent::InferenceComplete {
+                    iteration: 1,
+                    content: "思考完毕".to_string(),
+                    tool_call_count: 2,
+                },
+                json!({"type": "inference_complete", "iteration": 1, "content": "思考完毕", "tool_call_count": 2}),
+            ),
+            (
+                HeadlessEvent::ToolCallStart {
+                    iteration: 2,
+                    tool: "read_file".to_string(),
+                    arguments: "{\"path\":\"a.rs\"}".to_string(),
+                },
+                json!({"type": "tool_call_start", "iteration": 2, "tool": "read_file", "arguments": "{\"path\":\"a.rs\"}"}),
+            ),
+            (
+                HeadlessEvent::ToolCallComplete {
+                    iteration: 2,
+                    tool: "read_file".to_string(),
+                    success: true,
+                    duration_ms: 12,
+                    output: "fn main() {}".to_string(),
+                },
+                json!({"type": "tool_call_complete", "iteration": 2, "tool": "read_file", "success": true, "duration_ms": 12, "output": "fn main() {}"}),
+            ),
+            (
+                HeadlessEvent::Done {
+                    output: "完成".to_string(),
+                    tokens_used: 42,
+                    iterations: 3,
+                    success: true,
+                    duration_ms: 99,
+                },
+                json!({"type": "done", "output": "完成", "tokens_used": 42, "iterations": 3, "success": true, "duration_ms": 99}),
+            ),
+        ];
+
+        for (event, expected) in cases {
+            let line = event.to_jsonl().unwrap();
+            assert!(!line.contains('\n'), "JSONL 必须单行: {line}");
+            let actual: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(actual, expected, "事件形状变更需同步更新 docs/json.md");
+        }
+    }
+
+    #[test]
+    fn headless_result_json_contract_snapshot() {
+        let result = HeadlessResult {
+            output: "ok".to_string(),
+            tokens_used: 15,
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            iterations: 1,
+            success: true,
+            duration_ms: 7,
+        };
+        let value = serde_json::to_value(&result).unwrap();
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "completion_tokens",
+                "duration_ms",
+                "iterations",
+                "output",
+                "prompt_tokens",
+                "success",
+                "tokens_used",
+            ]
+        );
+        assert_eq!(value["tokens_used"], 15);
     }
 }

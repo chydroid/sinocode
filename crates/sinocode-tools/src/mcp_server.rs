@@ -3,7 +3,7 @@
 // =============================================================================
 // 将 SinoCode 的内置工具通过 MCP 协议暴露给外部 AI Agent 客户端。
 //
-// 协议版本: 2024-11-05
+// 协议版本: 默认 2024-11-05；initialize 按客户端请求回显受支持的版本
 // 传输方式: stdio（NDJSON，每行一条 JSON-RPC 消息）
 //
 // 支持的 MCP 方法:
@@ -324,8 +324,22 @@ impl McpServer {
     ) -> JsonRpcResponse {
         debug!("initialize 参数: {}", params);
 
+        // 按规范回显客户端请求的版本：此前无条件回 2024-11-05 且完全忽略
+        // params，会让按新版协议握手的客户端误判协商结果。
+        // 只回显本客户端同样支持的版本，未知请求退回自己的默认版本。
+        let version = params
+            .get("protocolVersion")
+            .and_then(|v| v.as_str())
+            .and_then(|v| {
+                crate::mcp::SUPPORTED_PROTOCOL_VERSIONS
+                    .iter()
+                    .copied()
+                    .find(|supported| *supported == v)
+            })
+            .unwrap_or(PROTOCOL_VERSION);
+
         let result = serde_json::json!({
-            "protocolVersion": PROTOCOL_VERSION,
+            "protocolVersion": version,
             "capabilities": {
                 "tools": {
                     "listChanged": false
@@ -522,6 +536,41 @@ mod tests {
         };
         let json = serde_json::to_string(&result).unwrap();
         assert!(json.contains("\"isError\":true"));
+    }
+
+    #[tokio::test]
+    async fn test_initialize_echoes_supported_client_version() {
+        let mut server = McpServer::new(McpServerRunConfig::default());
+        for requested in ["2025-06-18", "2025-03-26", "2024-11-05"] {
+            let request = JsonRpcRequest {
+                id: Some(serde_json::json!(1)),
+                method: "initialize".to_string(),
+                params: serde_json::json!({ "protocolVersion": requested }),
+            };
+            let response = server.handle_request(&request).await;
+            assert_eq!(
+                response.result.unwrap()["protocolVersion"],
+                requested,
+                "客户端请求受支持的版本时应回显，而不是钉死 2024-11-05"
+            );
+        }
+
+        // 未知 / 缺失版本退回服务器自己的默认版本，且不得报错
+        for params in [
+            serde_json::json!({}),
+            serde_json::json!({"protocolVersion": "1999-01-01"}),
+        ] {
+            let request = JsonRpcRequest {
+                id: Some(serde_json::json!(1)),
+                method: "initialize".to_string(),
+                params,
+            };
+            let response = server.handle_request(&request).await;
+            assert_eq!(
+                response.result.unwrap()["protocolVersion"],
+                PROTOCOL_VERSION
+            );
+        }
     }
 
     #[tokio::test]

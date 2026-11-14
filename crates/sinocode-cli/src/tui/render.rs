@@ -1785,11 +1785,7 @@ fn render_model_picker(f: &mut Frame, area: Rect, app: &App) {
 
     let mut lines: Vec<Line> = Vec::with_capacity(total.saturating_sub(scroll_top));
     for (i, model) in models.iter().enumerate().skip(scroll_top) {
-        let marker = if model == &picker.current {
-            " ✔"
-        } else {
-            ""
-        };
+        let marker = if model == &picker.current { " ✔" } else { "" };
         let num_label = format!("{:>3}. ", i + 1);
         let selected = i == cursor;
         let style = if selected {

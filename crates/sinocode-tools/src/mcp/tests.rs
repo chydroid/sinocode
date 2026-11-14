@@ -601,3 +601,95 @@ fn test_resolve_program_npm_shim_to_cmd() {
         );
     }
 }
+
+// ============================================================================
+// 协议版本协商（v1.0.574）
+// ============================================================================
+
+#[test]
+fn accept_server_protocol_version_accepts_supported_versions() {
+    for v in ["2025-06-18", "2025-03-26", "2024-11-05"] {
+        assert_eq!(
+            super::accept_server_protocol_version(&serde_json::json!({
+                "protocolVersion": v
+            })),
+            Some(v)
+        );
+    }
+}
+
+#[test]
+fn accept_server_protocol_version_rejects_unknown_or_missing() {
+    for value in [
+        serde_json::json!({}),
+        serde_json::json!({"protocolVersion": null}),
+        serde_json::json!({"protocolVersion": 42}),
+        serde_json::json!({"protocolVersion": "2026-07-28"}),
+        serde_json::json!({"protocolVersion": "2025-11-25"}),
+    ] {
+        assert_eq!(
+            super::accept_server_protocol_version(&value),
+            None,
+            "不应把 {value} 当成协商成功"
+        );
+    }
+}
+
+#[test]
+fn client_requests_a_version_it_supports() {
+    assert!(
+        super::SUPPORTED_PROTOCOL_VERSIONS.contains(&super::CLIENT_PROTOCOL_VERSION),
+        "客户端请求的版本必须自己支持，否则协商永远失败"
+    );
+}
+
+// ── notifications/tools/list_changed 代次 ──────────────────────────────────
+
+#[test]
+fn tool_list_generation_only_counts_list_changed() {
+    let gen = ToolListGeneration::default();
+    assert_eq!(gen.get(), 0);
+
+    for method in [
+        "notifications/initialized",
+        "notifications/progress",
+        "notifications/message",
+        "notifications/resources/list_changed",
+        "notifications/prompts/list_changed",
+    ] {
+        assert!(!gen.observe_notification(method), "{method} 不应触发刷新");
+    }
+    assert_eq!(gen.get(), 0, "无关通知不得推进代次");
+
+    assert!(gen.observe_notification("notifications/tools/list_changed"));
+    assert_eq!(gen.get(), 1);
+    assert!(gen.observe_notification("notifications/tools/list_changed"));
+    assert_eq!(gen.get(), 2, "连续两次变更都要被计入");
+}
+
+#[test]
+fn tool_list_generation_clone_shares_counter() {
+    let gen = ToolListGeneration::default();
+    let shared = gen.clone();
+    assert!(shared.observe_notification("notifications/tools/list_changed"));
+    assert_eq!(gen.get(), 1, "clone 必须指向同一计数器");
+}
+
+#[test]
+fn mcp_client_exposes_generation_for_both_transports() {
+    let stdio = McpClient::new(McpServerConfig {
+        name: "stdio".to_string(),
+        command: "npx".to_string(),
+        args: vec![],
+        env: std::collections::HashMap::new(),
+        auto_connect: false,
+    });
+    assert_eq!(stdio.tool_list_generation(), 0);
+
+    let http = McpClient::from_transport_config(&McpTransportConfig::Http {
+        url: "https://example.com/mcp".to_string(),
+        headers: std::collections::HashMap::new(),
+    })
+    .expect("外部 HTTPS 地址应通过 SSRF 校验");
+    assert_eq!(http.tool_list_generation(), 0);
+}

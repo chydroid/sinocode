@@ -11,7 +11,7 @@ use rhai::Scope;
 
 use super::bridge::{
     is_tool_allowed, register_api, set_const, to_outcome_raw, with_caller_allowlist, OutputSink,
-    ScriptTools,
+    ScriptTools, ToolCatalogEntry,
 };
 use crate::executor::ToolExecutor;
 use crate::registry::ToolRegistry;
@@ -649,4 +649,175 @@ fn script_without_tool_calls_needs_only_one_pass() {
 
     assert_eq!(sink.snapshot(), "45");
     assert!(tools.take_calls().is_empty(), "纯计算不应登记任何调用");
+}
+
+// ============================================================================
+// 结构化结果 + 脚本内工具检索（v1.0.574）
+// ============================================================================
+
+fn sample_catalog() -> Vec<ToolCatalogEntry> {
+    vec![
+        ToolCatalogEntry {
+            name: "file_read".to_string(),
+            description: "读取项目内文件内容".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } }
+            }),
+        },
+        ToolCatalogEntry {
+            name: "file_write".to_string(),
+            description: "写入文件内容".to_string(),
+            parameters: serde_json::json!({ "type": "object" }),
+        },
+        ToolCatalogEntry {
+            name: "run_command".to_string(),
+            description: "执行 shell 命令".to_string(),
+            parameters: serde_json::json!({ "type": "object" }),
+        },
+    ]
+}
+
+fn engine_with_catalog() -> (ScriptEngine, ScriptTools, OutputSink) {
+    let (se, tools, sink) = engine_with_bridge();
+    (se, tools.with_tool_catalog(sample_catalog()), sink)
+}
+
+#[test]
+fn result_json_pending_is_safe_to_read() {
+    let (engine, tools, sink) = engine_with_bridge();
+    let mut scope = scope_with(&tools, &sink);
+
+    // 第一轮重放时结果必然未就绪；整段脚本要能跑完，字段访问不得让它中断。
+    let v = run_raw(
+        &engine,
+        &mut scope,
+        r#"let r = tools.result_json(0); sink.text(r.total);"#,
+    );
+    assert!(v.is_ok(), "未就绪时应返回可安全取字段的空对象: {v:?}");
+}
+
+#[test]
+fn result_json_exposes_nested_json_fields() {
+    let (engine, tools, sink) = engine_with_bridge();
+    tools.set_results(vec![(
+        true,
+        r#"{"total":3,"items":[{"name":"alpha"},{"name":"beta"}]}"#.to_string(),
+    )]);
+    let mut scope = scope_with(&tools, &sink);
+
+    let _ = run_raw(
+        &engine,
+        &mut scope,
+        r#"let r = tools.result_json(0); sink.text(r.total); sink.text("|"); sink.text(r.items[1].name);"#,
+    )
+    .expect("JSON 结果应能按字段点取");
+
+    assert_eq!(sink.snapshot(), "3|beta");
+}
+
+#[test]
+fn result_json_accepts_top_level_array_and_scalars() {
+    let (engine, tools, sink) = engine_with_bridge();
+    tools.set_results(vec![(true, r#"[10, 20, 30]"#.to_string())]);
+    let mut scope = scope_with(&tools, &sink);
+
+    let _ = run_raw(
+        &engine,
+        &mut scope,
+        r#"let r = tools.result_json(0); sink.text(r[2]);"#,
+    )
+    .expect("顶层数组也应还原为 rhai Array");
+    assert_eq!(sink.snapshot(), "30");
+}
+
+#[test]
+fn result_json_rejects_plain_text_with_actionable_hint() {
+    let (engine, tools, sink) = engine_with_bridge();
+    tools.set_results(vec![(true, "就是一段纯文本".to_string())]);
+    let mut scope = scope_with(&tools, &sink);
+
+    let err = run_raw(&engine, &mut scope, "tools.result_json(0)")
+        .expect_err("非 JSON 结果不得静默变成空值");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("tools.result(0)"),
+        "错误信息要给出替代 API: {msg}"
+    );
+}
+
+#[test]
+fn result_json_out_of_range_is_rejected() {
+    let (engine, tools, sink) = engine_with_bridge();
+    tools.set_results(vec![(true, "{}".to_string())]);
+    let mut scope = scope_with(&tools, &sink);
+    let err = run_raw(&engine, &mut scope, "tools.result_json(7)").unwrap_err();
+    assert!(err.to_string().contains("索引越界"), "实际: {err}");
+}
+
+#[test]
+fn search_ranks_name_matches_and_honors_limit() {
+    let (engine, tools, sink) = engine_with_catalog();
+    let mut scope = scope_with(&tools, &sink);
+
+    let _ = run_raw(
+        &engine,
+        &mut scope,
+        r#"
+            let hits = tools.search("file", 2);
+            sink.text(hits.len()); sink.text("|");
+            sink.text(hits[0].name); sink.text("|"); sink.text(hits[1].name);
+        "#,
+    )
+    .expect("检索应可执行");
+
+    assert_eq!(sink.snapshot(), "2|file_read|file_write");
+    assert!(
+        tools.take_calls().is_empty(),
+        "search 是纯查询，不得登记任何工具调用"
+    );
+}
+
+#[test]
+fn search_without_catalog_fails_loudly() {
+    let (engine, tools, sink) = engine_with_bridge();
+    let mut scope = scope_with(&tools, &sink);
+    let err = run_raw(&engine, &mut scope, r#"tools.search("file", 3)"#).unwrap_err();
+    assert!(
+        err.to_string().contains("工具目录未装配"),
+        "静默返回空目录会让模型误判: {err}"
+    );
+}
+
+#[test]
+fn search_empty_query_returns_empty_without_error() {
+    let (engine, tools, sink) = engine_with_catalog();
+    let mut scope = scope_with(&tools, &sink);
+    let _ = run_raw(
+        &engine,
+        &mut scope,
+        r#"sink.text(tools.search("  ", 5).len());"#,
+    )
+    .unwrap();
+    assert_eq!(sink.snapshot(), "0");
+}
+
+#[test]
+fn describe_returns_schema_and_unknown_is_empty() {
+    let (engine, tools, sink) = engine_with_catalog();
+    let mut scope = scope_with(&tools, &sink);
+
+    let _ = run_raw(
+        &engine,
+        &mut scope,
+        r#"
+            let d = tools.describe("file_read");
+            sink.text(d.parameters["type"]); sink.text("|");
+            sink.text(d.parameters["properties"]["path"]["type"]); sink.text("|");
+            sink.text(tools.describe("does_not_exist").len());
+        "#,
+    )
+    .expect("describe 应返回可点取的参数 schema");
+
+    assert_eq!(sink.snapshot(), "object|string|0");
 }

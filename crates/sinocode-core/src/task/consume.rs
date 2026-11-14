@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn summary_counts_each_state() {
-        let lines = vec![
+        let lines = [
             line(0, "task-1", running("task-1"), 0),
             line(1, "task-2", waiting_on("task-2", &["task-1"]), 0),
             line(
@@ -329,7 +329,7 @@ mod tests {
     #[test]
     fn waiting_on_missing_task_derives_missing_task_block() {
         // task-2 等待 task-9（图中不存在）→ 派生 MissingTask，且不写事件
-        let lines = vec![line(0, "task-2", waiting_on("task-2", &["task-9"]), 0)];
+        let lines = [line(0, "task-2", waiting_on("task-2", &["task-9"]), 0)];
         let watch = TaskGraphWatch::from_events(lines.iter());
         let view = TaskConsumeView::from_watch(watch.clone());
         let ls = view.lines();
@@ -347,7 +347,7 @@ mod tests {
 
     #[test]
     fn restarts_over_limit_derives_restart_limit_block() {
-        let lines = vec![line(
+        let lines = [line(
             0,
             "task-1",
             running("task-1"),
@@ -364,7 +364,7 @@ mod tests {
 
     #[tokio::test]
     async fn consume_view_subscribe_forwards_snapshots() {
-        let lines = vec![line(0, "task-1", running("task-1"), 0)];
+        let lines = [line(0, "task-1", running("task-1"), 0)];
         let watch = TaskGraphWatch::from_events(lines.iter());
         let view = TaskConsumeView::from_watch(watch.clone());
         let mut rx = view.subscribe();
@@ -385,7 +385,7 @@ mod tests {
 
     #[test]
     fn render_is_deterministic() {
-        let lines = vec![
+        let lines = [
             line(0, "task-1", running("task-1"), 0),
             line(1, "task-2", waiting_on("task-2", &["task-1"]), 0),
         ];

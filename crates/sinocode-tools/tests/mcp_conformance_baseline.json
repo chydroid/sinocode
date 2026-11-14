@@ -1,0 +1,101 @@
+{
+  "conformance": "sinocode-inhouse/1",
+  "scenarios": {
+    "downgrade": {
+      "passing": [
+        "downgrade-accepted",
+        "downgraded-version-exposed",
+        "header-uses-downgraded-version",
+        "tools-still-usable-after-downgrade"
+      ],
+      "failing": []
+    },
+    "initialize": {
+      "passing": [
+        "handshake-succeeds",
+        "requests-supported-version",
+        "sends-initialized-notification",
+        "declares-client-info"
+      ],
+      "failing": []
+    },
+    "jsonrpc-error": {
+      "passing": [
+        "handshake-succeeds",
+        "jsonrpc-error-marks-failure",
+        "server-message-preserved"
+      ],
+      "failing": []
+    },
+    "missing-version": {
+      "passing": [
+        "handshake-still-succeeds",
+        "no-header-when-missing",
+        "tools-still-usable"
+      ],
+      "failing": []
+    },
+    "no-session-id": {
+      "passing": [
+        "handshake-without-session-succeeds",
+        "no-fabricated-session-header",
+        "tools-usable-without-session"
+      ],
+      "failing": []
+    },
+    "session-id": {
+      "passing": [
+        "handshake-succeeds",
+        "no-session-on-first-request",
+        "session-id-propagated"
+      ],
+      "failing": []
+    },
+    "sse": {
+      "passing": [
+        "handshake-succeeds",
+        "sse-tools-list-parsed"
+      ],
+      "failing": []
+    },
+    "sse-tool-list-changed": {
+      "passing": [
+        "handshake-succeeds",
+        "generation-starts-at-zero",
+        "list-changed-notification-recorded",
+        "result-still-parsed-after-notification"
+      ],
+      "failing": []
+    },
+    "tools": {
+      "passing": [
+        "handshake-succeeds",
+        "lists-all-tools",
+        "sends-call-with-remote-name",
+        "call-succeeds",
+        "call-extracts-text-content"
+      ],
+      "failing": []
+    },
+    "unknown-version": {
+      "passing": [
+        "handshake-still-succeeds",
+        "unknown-version-not-adopted",
+        "no-header-when-unknown",
+        "tools-still-usable"
+      ],
+      "failing": []
+    },
+    "version-header": {
+      "passing": [
+        "handshake-succeeds",
+        "negotiated-version-exposed",
+        "no-header-on-initialize",
+        "header-on-tools-list",
+        "header-on-notification",
+        "post-handshake-request-still-works"
+      ],
+      "failing": []
+    }
+  }
+}

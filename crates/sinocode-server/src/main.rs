@@ -172,6 +172,13 @@ async fn main() -> anyhow::Result<()> {
     // ── 初始化工具执行器（注入 skill_loader 使 load_skill 工具和 skill:// URI 可用） ──
     let registry = Arc::new(ToolRegistry::default());
 
+    // 一等扩展（SDK / WASM）工具接线：Extension::tools() 的生产入口。
+    // 此前声明式 HostExtension 工具有接线，而一等扩展的 tools() 全仓零调用点。
+    let _ = plugin_runtime
+        .read()
+        .await
+        .register_sdk_extension_tools(&registry);
+
     // 注册运行时宿主扩展声明的自定义工具（差距 F：registerTool 落地）
     let extension_tools = plugin_runtime.read().await.extension_tools();
     if !extension_tools.is_empty() {

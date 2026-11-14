@@ -46,9 +46,7 @@ async fn read_request(socket: &mut TcpStream) -> Option<String> {
     };
 
     let head = String::from_utf8_lossy(&buf[..head_end - 4]).to_string();
-    let body_len: usize = header_value(&head, "content-length")
-        .parse()
-        .unwrap_or(0);
+    let body_len: usize = header_value(&head, "content-length").parse().unwrap_or(0);
     let mut remaining = body_len.saturating_sub(buf.len() - head_end);
     while remaining > 0 {
         let n = socket.read(&mut chunk).await.ok()?;

@@ -126,11 +126,6 @@ async fn c_switch_is_live_on_shared_arc() {
     assert!(first.success, "初始 plan=false 应放行写");
 
     *shared.write().unwrap() = true; // 模拟设置页写入 / TUI 切换
-    let second = executor
-        .execute("write_file", &write_args("b.txt"))
-        .await;
-    assert!(
-        second.is_err(),
-        "热切换到 plan=true 后 C 应立即按新值拦写"
-    );
+    let second = executor.execute("write_file", &write_args("b.txt")).await;
+    assert!(second.is_err(), "热切换到 plan=true 后 C 应立即按新值拦写");
 }

@@ -725,6 +725,49 @@ mod tests {
         assert!(serde_json::from_str::<serde_json::Value>(&line).is_ok());
     }
 
+    /// 对外契约快照：出站行的字段形状变更必须同步 `docs/rpc.md`。
+    #[test]
+    fn rpc_outbound_jsonl_contract_snapshot() {
+        use serde_json::json;
+
+        let with_id = response(
+            Some("req-1"),
+            "prompt",
+            true,
+            Some(json!({ "output": "ok" })),
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&with_id.to_jsonl().unwrap()).unwrap(),
+            json!({"type": "response", "id": "req-1", "command": "prompt", "success": true, "data": {"output": "ok"}})
+        );
+
+        // 无 id / 无 data 时两个可选字段必须省略，而不是输出 null
+        let no_id = response(None, "get_state", false, None);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&no_id.to_jsonl().unwrap()).unwrap(),
+            json!({"type": "response", "command": "get_state", "success": false})
+        );
+
+        let event = RpcOutbound::Event {
+            event: HeadlessEvent::InferenceStart { iteration: 2 },
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&event.to_jsonl().unwrap()).unwrap(),
+            json!({"type": "event", "event": {"type": "inference_start", "iteration": 2}})
+        );
+    }
+
+    #[test]
+    fn rpc_request_id_is_top_level() {
+        let req: RpcRequest =
+            serde_json::from_str(r#"{"id":"7","type":"prompt","message":"hi"}"#).unwrap();
+        assert_eq!(req.id.as_deref(), Some("7"));
+        match req.body {
+            RpcRequestBody::Prompt { message } => assert_eq!(message, "hi"),
+            other => panic!("意外的请求体: {other:?}"),
+        }
+    }
+
     #[allow(dead_code)]
     fn _config_shape_check(_c: &HeadlessConfig) {}
 }

@@ -36,6 +36,12 @@ pub struct PluginRuntime {
     project_root: PathBuf,
     /// Hook 管理器（增强版，支持 3 种 Hook 类型）
     hook_manager: Arc<RwLock<HookManager>>,
+    /// 一等扩展注册表的同步句柄
+    ///
+    /// 与 `hook_manager` 内的 `ExtensionRegistry` 是同一个 `Arc`。单独缓存一份
+    /// 让装配方在同步函数里也能完成扩展工具接线，不必在 tokio 运行时内对
+    /// `RwLock<PluginRuntime>` 调 `blocking_read()`（会 panic）。
+    sdk_extensions: Arc<crate::sdk::ExtensionRegistry>,
     /// Hook 执行结果缓存
     hook_results: Arc<RwLock<HashMap<String, HookResult>>>,
     /// 运行时宿主扩展（差距 F：registerTool + 动态上下文资源）
@@ -249,6 +255,7 @@ impl PluginRuntime {
 
         // 创建 Hook 管理器并从插件加载 Hook
         let mut hook_manager = HookManager::new();
+        let sdk_extensions = hook_manager.extensions_arc();
         hook_manager.set_project_root(project_root.clone());
         for hook in &plugin.hooks {
             hook_manager.register(hook.clone());
@@ -306,6 +313,7 @@ impl PluginRuntime {
             project_root,
             trusted,
             hook_manager: Arc::new(RwLock::new(hook_manager)),
+            sdk_extensions,
             hook_results: Arc::new(RwLock::new(HashMap::new())),
             extensions,
             resolution_report: report,
@@ -315,16 +323,42 @@ impl PluginRuntime {
 
     /// 创建空的插件运行时（作为初始化失败的回退）
     pub fn empty(project_root: PathBuf) -> Self {
+        let hook_manager = HookManager::new();
+        let sdk_extensions = hook_manager.extensions_arc();
         Self {
             plugin: ClaudeCodePlugin::empty(),
             project_root,
             trusted: false,
-            hook_manager: Arc::new(RwLock::new(HookManager::new())),
+            hook_manager: Arc::new(RwLock::new(hook_manager)),
+            sdk_extensions,
             hook_results: Arc::new(RwLock::new(HashMap::new())),
             extensions: Vec::new(),
             resolution_report: ResolutionReport::default(),
             wasm_extensions: Vec::new(),
         }
+    }
+
+    /// 把已注册一等扩展的工具写进 `ToolRegistry`（**同步**，装配方专用）
+    ///
+    /// 这是 `Extension::tools()` 的接线点。装配方在 `ToolRegistry` 建好后调用
+    /// 一次即可；重复调用幂等，插件热重载后再次调用会替换成最新 handler。
+    /// 返回接线报告，`failures` 需由调用方写日志（不阻断启动）。
+    pub fn register_sdk_extension_tools(
+        &self,
+        registry: &sinocode_tools::registry::ToolRegistry,
+    ) -> crate::sdk::ExtensionToolWiring {
+        let wiring = self.sdk_extensions.register_tools_into(registry);
+        if !wiring.registered.is_empty() {
+            info!(
+                "已注册 {} 个一等扩展工具: {:?}",
+                wiring.registered.len(),
+                wiring.registered
+            );
+        }
+        for (id, name, reason) in &wiring.failures {
+            warn!("扩展 '{id}' 工具 '{name}' 注册失败: {reason}");
+        }
+        wiring
     }
 
     /// 重新加载插件
@@ -361,6 +395,9 @@ impl PluginRuntime {
             }
         }
 
+        // reload 会整个换掉 HookManager，扩展注册表句柄必须同步换掉，
+        // 否则装配方再调 register_sdk_extension_tools 仍指向旧扩展集合。
+        self.sdk_extensions = hook_manager.extensions_arc();
         *self.hook_manager.write().await = hook_manager;
 
         // 重新扫描宿主扩展（工具/资源的增删随热重载生效）；冲突并进同一份报告
@@ -1560,11 +1597,13 @@ mod tests {
         for hook in &plugin.hooks {
             hook_manager.register(hook.clone());
         }
+        let sdk_extensions = hook_manager.extensions_arc();
 
         PluginRuntime {
             plugin,
             project_root: PathBuf::from("/tmp/test-project"),
             hook_manager: Arc::new(RwLock::new(hook_manager)),
+            sdk_extensions,
             hook_results: Arc::new(RwLock::new(HashMap::new())),
             extensions: Vec::new(),
             trusted: true,

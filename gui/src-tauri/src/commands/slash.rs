@@ -2706,7 +2706,7 @@ mod tests {
             if !matches!(*target, Route::Guide) {
                 continue;
             }
-            let text = gui_guidance_text(*name, "");
+            let text = gui_guidance_text(name, "");
             checked += 1;
             assert!(!text.trim().is_empty(), "/{name} 的指引是空的");
             assert_ne!(text, fallback, "/{name} 只有兜底文案，没写 GUI 的实际去处");
@@ -2732,7 +2732,7 @@ mod tests {
             if !matches!(*target, Route::Guide) {
                 continue;
             }
-            let text = gui_guidance_text(*name, "示例参数");
+            let text = gui_guidance_text(name, "示例参数");
             checked += 1;
             for bad in FABRICATED {
                 assert!(

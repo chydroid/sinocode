@@ -5,6 +5,48 @@
 use super::*;
 
 impl AgentLoop {
+    /// 汇总所有 MCP 客户端的工具表变更代次。
+    ///
+    /// `try_lock` 同步且非阻塞：轮次边界不应因某个客户端正在执行工具而卡住
+    /// 主循环；本轮拿不到锁的客户端，其变化会在下一轮被计入。
+    fn observed_mcp_generation(clients: &[sinocode_tools::mcp::SharedMcpClient]) -> u64 {
+        clients
+            .iter()
+            .filter_map(|c| c.try_lock().ok().map(|guard| guard.tool_list_generation()))
+            .fold(0u64, u64::wrapping_add)
+    }
+
+    /// 轮次边界检查 MCP 工具表变更通知，变化时重建工具表与 Tier1 目录段。
+    ///
+    /// 不在通知到达的瞬间刷新：stdio 的通知是在「等待某请求响应」的读循环里
+    /// 顺带解析的，此刻重入 `tools/list` 会与当前请求争抢 stdout；HTTP SSE
+    /// 同理仍在事件流中。延后到轮次边界是唯一不会破坏在途请求的位置。
+    ///
+    /// 代价：stdio 没有常驻 reader，服务器在完全空闲时推送的通知要等下一次
+    /// 请求才会被读到。健康 watchdog 与用户手动 `/mcp refresh` 仍是兜底路径，
+    /// 本机制不宣称「实时」。
+    pub(super) async fn poll_mcp_tool_changes(&mut self) {
+        let arcs: Vec<sinocode_tools::mcp::SharedMcpClient> = match &self.mcp_clients {
+            Some(clients) => match clients.try_lock() {
+                Ok(guard) => guard.iter().cloned().collect(),
+                Err(_) => return,
+            },
+            None => return,
+        };
+
+        let observed = Self::observed_mcp_generation(&arcs);
+        if observed == self.mcp_tool_generation {
+            return;
+        }
+        tracing::info!(
+            "MCP 工具表变更通知：代次 {} -> {}，重新拉取 tools/list",
+            self.mcp_tool_generation,
+            observed
+        );
+        self.mcp_tool_generation = observed;
+        self.refresh_mcp_tools().await;
+    }
+
     /// 设置 MCP 客户端列表
     ///
     /// 设置后，Agent Loop 可以调用 MCP 服务器提供的工具。
@@ -641,5 +683,55 @@ impl AgentLoop {
 
         // v1.0.477：MCP 服务器清单/延迟索引可能已随本次刷新变化，重建 Tier1 工具段
         self.refresh_tools_prompt_section();
+    }
+}
+
+#[cfg(test)]
+mod wiring_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    fn mcp_client(name: &str) -> sinocode_tools::mcp::SharedMcpClient {
+        Arc::new(tokio::sync::Mutex::new(
+            sinocode_tools::mcp::McpClient::new(sinocode_tools::mcp::McpServerConfig {
+                name: name.to_string(),
+                command: "npx".to_string(),
+                args: vec![],
+                env: HashMap::new(),
+                auto_connect: false,
+            }),
+        ))
+    }
+
+    #[test]
+    fn observed_generation_sums_changes_and_skips_busy_client() {
+        let a = mcp_client("a");
+        let b = mcp_client("b");
+        let busy = mcp_client("busy");
+
+        for c in [&a, &b, &busy] {
+            c.try_lock().unwrap().mark_tool_list_changed();
+        }
+
+        // 正被工具调用占用的客户端本轮跳过，不阻塞主循环；其变化下一轮补上。
+        let guard = busy.try_lock().unwrap();
+        let clients = vec![a, b, busy.clone()];
+        assert_eq!(
+            AgentLoop::observed_mcp_generation(&clients),
+            2,
+            "忙客户端不应被计入本轮代次"
+        );
+        drop(guard);
+        assert_eq!(
+            AgentLoop::observed_mcp_generation(&clients),
+            3,
+            "解锁后变化必须被计入，否则刷新永远不会发生"
+        );
+    }
+
+    #[test]
+    fn observed_generation_without_clients_is_zero() {
+        assert_eq!(AgentLoop::observed_mcp_generation(&[]), 0);
     }
 }
