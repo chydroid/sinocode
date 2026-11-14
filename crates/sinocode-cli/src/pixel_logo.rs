@@ -1,19 +1,21 @@
 // =============================================================================
-// SinoCode CLI - 像素徽标「机器人头」（Robot Face）
+// SinoCode CLI - 像素徽标「小机器人」（Robot Buddy, v5）
 // =============================================================================
 // 一份 20×16 的像素网格 + 两套调色板，两处消费：
 //   1. CLI 启动横幅（`main.rs`）：`ansi_lines()` 输出 20 列 × 8 行 ANSI 文本；
 //   2. TUI 空态欢迎页（`tui/render.rs`）：`tui_lines()` 输出 ratatui `Line`。
 //
-// 图形：深色圆角头 + 面罩 + 两枚青眼 + 琥珀嘴栅。终端里深色实心头不可见，
-// 所以网格版把头部画成轮廓线，眼睛与嘴不变 —— 同一份几何，两种渲染。
+// 图形：上圆下方的头 + 两侧耳罩 + 两条短腿 + 两枚青眼 + 琥珀嘴栅。终端里深色
+// 实心身体不可见，所以网格版把头部画成轮廓线，耳朵与腿这两个小部件画实心
+// （只有 2~3 格，画成空心环会读成「螃蟹」），眼睛与嘴不变。
 //   - 青对齐 GUI 的 --accent 家族，CLI / TUI / GUI 三端同一套品牌语言。
 //   - 与 `resources/brand/gen_brand.py` 的归一化几何同源；改图请改生成器，
 //     它会同时产出终端网格、应用图标 PNG 和可编辑 SVG 矢量源。
 //
-// 为什么图标级只留「轮廓 + 两眼 + 一嘴」：这一格只有 20×16。历史三版都栽在
+// 为什么图标级只留「轮廓 + 两眼 + 一嘴」：这一格只有 20×16。历史几版都栽在
 // 细节过多 —— 八向星芒读成米字、折角配三火花在 32px 退回放射状星标。
-// 识别靠的是「两亮点 + 一横条」这套最小面部结构，不是细节。
+// 识别靠的是「两亮点 + 一横条」这套最小面部结构；v5 新增的耳朵/腿都是
+// 2~3 格的大块外凸，属于外形而非细节，16px 降采样后仍保得住。
 //
 // 渲染用半块字符 `▀` / `▄`：一个字符格纵向承载 2 个像素，像素近似正方形
 // （终端字符通常 1:2），比整块 `██` 省一半宽高，也比纯 ASCII 更有像素感。
@@ -33,22 +35,27 @@ pub(crate) const WIDTH: usize = 20;
 const HEIGHT: usize = 16;
 
 /// 像素网格：`.` 透明，其余字符为调色板下标：
-/// `E` 青（头部轮廓与眼睛）· `M` 琥珀（嘴栅）
+/// `E` 青（身体轮廓、耳罩、短腿、眼睛）· `M` 琥珀（嘴栅）
+///
+/// 结构（由 `gen_brand.py` 的归一化几何超采样生成，勿手改）：
+/// - 一个大连通块 = 头部轮廓 ∪ 两侧耳罩 ∪ 两条短腿；
+/// - 两个 2×2 独立小块 = 眼睛；
+/// - 一条 4 格横条 = 嘴。
 const GRID: [&str; HEIGHT] = [
     "....................",
     "....................",
-    "...EEEEEEEEEEEEEE...",
-    "...E............E...",
-    "...E............E...",
-    "...E............E...",
-    "...E...EE..EE...E...",
-    "...E...EE..EE...E...",
-    "...E............E...",
-    "...E....MMMM....E...",
-    "...E............E...",
-    "...E............E...",
-    "...E............E...",
-    "...EEEEEEEEEEEEEE...",
+    "....................",
+    ".....EEEEEEEEEE.....",
+    "....E..........E....",
+    "....E..........E....",
+    "..EEE..EE..EE..EEE..",
+    ".EEEE..EE..EE..EEEE.",
+    "..EEE..........EEE..",
+    "....E...MMMM...E....",
+    "....EEEEEEEEEEEE....",
+    "......EEE..EEE......",
+    "......EEE..EEE......",
+    "....................",
     "....................",
     "....................",
 ];
@@ -192,31 +199,65 @@ mod tests {
         out
     }
 
-    /// 面部内部（排除头部轮廓那一圈）的青色格
-    fn interior_eye_cells() -> Vec<(usize, usize)> {
-        cells_of(b'E')
-            .into_iter()
-            .filter(|&(x, y)| x > 3 && x < WIDTH - 4 && y > 2 && y < HEIGHT - 3)
+    /// 4 邻域连通分量，按格数降序。
+    ///
+    /// v5 加了耳罩与短腿后，青色格不再只有「一圈轮廓 + 两枚眼」；用连通性
+    /// 才能稳定地区分「身体这一大块」与「两只孤立的 2×2 眼睛」。
+    fn components_of(ch: u8) -> Vec<Vec<(usize, usize)>> {
+        let mut remaining: std::collections::HashSet<(usize, usize)> =
+            cells_of(ch).into_iter().collect();
+        let mut comps = Vec::new();
+        while let Some(&seed) = remaining.iter().next() {
+            remaining.remove(&seed);
+            let mut stack = vec![seed];
+            let mut comp = Vec::new();
+            while let Some((x, y)) = stack.pop() {
+                comp.push((x, y));
+                let neighbours = [
+                    (x.wrapping_sub(1), y),
+                    (x + 1, y),
+                    (x, y.wrapping_sub(1)),
+                    (x, y + 1),
+                ];
+                for n in neighbours {
+                    if n.0 < WIDTH && n.1 < HEIGHT && remaining.remove(&n) {
+                        stack.push(n);
+                    }
+                }
+            }
+            comps.push(comp);
+        }
+        comps.sort_by(|a, b| b.len().cmp(&a.len()));
+        comps
+    }
+
+    /// 两只孤立的 2×2 眼睛（身体是最大的那一块，不在这里）
+    fn eye_components(comps: &[Vec<(usize, usize)>]) -> Vec<&Vec<(usize, usize)>> {
+        comps
+            .iter()
+            .filter(|c| {
+                if c.len() != 4 {
+                    return false;
+                }
+                let xs: Vec<usize> = c.iter().map(|p| p.0).collect();
+                let ys: Vec<usize> = c.iter().map(|p| p.1).collect();
+                xs.iter().max().unwrap() - xs.iter().min().unwrap() + 1 == 2
+                    && ys.iter().max().unwrap() - ys.iter().min().unwrap() + 1 == 2
+            })
             .collect()
     }
 
     #[test]
-    fn face_has_two_eyes_and_one_mouth() {
-        // 识别核心是「两眼 + 一嘴」，不是细节。眼睛必须是左右两组、嘴必须
-        // 是一条不断裂的横条并位于眼睛下方 —— 任一不满足就不再读作脸。
-        let eyes = interior_eye_cells();
-        assert_eq!(eyes.len(), 8, "两只眼各 2×2 格，实际: {eyes:?}");
-
-        let mut cols: Vec<usize> = eyes.iter().map(|c| c.0).collect();
-        cols.sort_unstable();
-        cols.dedup();
-        let mut groups = 1;
-        for w in cols.windows(2) {
-            if w[1] - w[0] > 1 {
-                groups += 1;
-            }
-        }
-        assert_eq!(groups, 2, "应正好两只眼睛，列分布: {cols:?}");
+    fn robot_has_two_eyes_one_mouth_two_ears_and_two_legs() {
+        // 识别核心仍是「两眼 + 一嘴」；v5 额外钉住耳罩与短腿，防止改图时
+        // 把小部件糊掉又退回 v4 的「大方块」。
+        let comps = components_of(b'E');
+        let eyes = eye_components(&comps);
+        assert_eq!(
+            eyes.len(),
+            2,
+            "应有两只独立的 2×2 眼睛，实际分量: {comps:?}"
+        );
 
         let mouth = cells_of(b'M');
         assert!(!mouth.is_empty(), "缺少嘴栅");
@@ -229,19 +270,53 @@ mod tests {
             mx.len(),
             "嘴条不应断裂"
         );
-
-        let eye_bottom = eyes.iter().map(|c| c.1).max().unwrap();
+        let eye_bottom = eyes
+            .iter()
+            .flat_map(|e| e.iter().map(|c| c.1))
+            .max()
+            .unwrap();
         assert!(mouth_row > eye_bottom, "嘴应在眼睛下方");
+
+        // 身体块 = 头轮廓 ∪ 耳罩 ∪ 腿（三者相连，故是最大的一个连通分量）
+        let body = &comps[0];
+        assert!(body.len() > 20, "身体轮廓不应碎成小块: {}", body.len());
+        let left_ear = body
+            .iter()
+            .filter(|&&(x, y)| x <= 3 && (5..=9).contains(&y))
+            .count();
+        let right_ear = body
+            .iter()
+            .filter(|&&(x, y)| x >= WIDTH - 4 && (5..=9).contains(&y))
+            .count();
+        assert!(left_ear > 0 && right_ear > 0, "两侧耳罩应凸出头部轮廓");
+        assert_eq!(left_ear, right_ear, "耳罩应左右对称");
+
+        let left_leg = body
+            .iter()
+            .filter(|&&(x, y)| y >= 11 && x < WIDTH / 2)
+            .count();
+        let right_leg = body
+            .iter()
+            .filter(|&&(x, y)| y >= 11 && x >= WIDTH / 2)
+            .count();
+        assert!(left_leg >= 4 && right_leg >= 4, "应有两条可辨的短腿");
+        assert_eq!(left_leg, right_leg, "短腿应左右对称");
     }
 
     #[test]
-    fn face_is_centred_within_the_grid() {
-        // 脸是对称的（对称本身不是问题，问题是「无意义的放射对称」），
-        // 但必须居中：眼睛中点落在网格中线上，头部轮廓上下留白相等。
-        let eyes = interior_eye_cells();
-        let left = eyes.iter().map(|c| c.0).min().unwrap();
-        let right = eyes.iter().map(|c| c.0).max().unwrap();
-        let eye_mid = (left + right + 1) as f32 / 2.0;
+    fn robot_is_symmetric_and_centred() {
+        // 左右镜像对称是「一张正脸」的前提；上下留白相等保证居中不飘。
+        for (y, row) in GRID.iter().enumerate() {
+            let b = row.as_bytes();
+            for x in 0..WIDTH {
+                assert_eq!(b[x], b[WIDTH - 1 - x], "第 {y} 行第 {x} 列不左右对称");
+            }
+        }
+
+        let comps = components_of(b'E');
+        let eyes = eye_components(&comps);
+        let xs: Vec<usize> = eyes.iter().flat_map(|e| e.iter().map(|c| c.0)).collect();
+        let eye_mid = (xs.iter().min().unwrap() + xs.iter().max().unwrap() + 1) as f32 / 2.0;
         assert!(
             (eye_mid - WIDTH as f32 / 2.0).abs() <= 0.5,
             "眼睛应居中：中点 {eye_mid} vs 网格中线 {}",
@@ -253,7 +328,7 @@ mod tests {
         assert_eq!(
             first,
             HEIGHT - 1 - last,
-            "头部应上下居中：首行 {first} / 末行 {last}"
+            "身体应上下居中：首行 {first} / 末行 {last}"
         );
     }
 
