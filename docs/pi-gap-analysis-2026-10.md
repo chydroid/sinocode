@@ -503,7 +503,7 @@ cap_tool_output_for_history（512KB）
 | **P2** | 输出提交节流（§9-1） | 防 GUI 反压推理；有真实事故记录 | ✅ **已完成**（主路径 `stream_inference.rs` 100ms/512 字符缓冲 + `run_single.rs` infer_stream/子代理路径同款补齐，消除最后一处逐 token 发送） |
 | **P2** | MCP 工具名注册期去歧义（§9-6） | 避免清洗后重名导致静默调用错误工具 | ✅ **已完成**（注册时检测重名并追加稳定 8 位 hash 后缀；拒绝仅 `-`/`_` 之差的服务器名） |
 | **P2** | 合并 `safe_compaction_cutoff` 双实现（§8-3） | 纯机械合并；**但两处失败语义相反（返回原 cutoff vs 返回 0），须分别保留，勿盲改** | ✅ **已完成**（统一核心 `compaction_safety::safe_compaction_cutoff_with_policy` + `Unresolvable` 策略枚举；`context/compaction.rs` 委托 Abort 语义，原调用点签名与行为不变） |
-| **P3** | 死代码处置：确认 `file_mutation_queue` / `prompt_templates` 设计意图后接线或删除（§2） | 需先确认意图 | ✅ **已完成**（v1.0.416~419：8 个删除、2 个接线，全仓零引用模块归零） |
+| **P3** | 死代码处置：确认 `file_mutation_queue` / `prompt_templates` 设计意图后接线或删除（§2） | 需先确认意图 | ✅ 当时已完成（v1.0.416~419：8 删 2 接线）。⚠️ **2026-11-14 复核更正**：「全仓零引用模块归零」不成立——同类问题复发（`extension-wasm` 门控、`Extension::tools()`、`context_selector.rs`、`swarm.rs`）。现由 `scripts/check-wiring.ps1` 的接线契约 + 零引用棘轮在 CI 强制检查，基线仍有 30 个候选（含假阳性，禁止仅凭台账删代码）；两个自述死岛经全仓核实已删除 |
 | **P3** | 清理压缩阈值死代码 `should_auto_compact`（§8-4） | 维护陷阱 | ✅ **已完成**（方法、`with_` 构造器、`set_`/getter 全部删除；保留 `ContextSnapshot.auto_compact_threshold` 快照持久化字段——有意的序列化语义，非死代码） |
 | ~~P1~~ → **P3** | ~~接通 `suggested_keep_recent`~~ | ⬇️ **实施阶段核查后降级**：`enforce_context_ceiling`（4 级确定性加力、每次压缩后强制达标）已兜底同一场景，接线会引入竞争机制。详见 §8.1 | ⬇️ 已降级 · 不建议做 |
 | **P3** | followUp 队列（§9-4） | 对齐 Pi 外层循环收尾语义；影响面仅 `run_loop.rs` 收尾分支，不改 `agent.rs` | ✅ **v1.0.501 已实施**（`run_loop.rs` 正常收尾分支退出前消费 `queue_user_steer` 中的 `UserMessage` 插话，非 `UserMessage` 保留待下次进入；仅 1 处接线 + 日志，无行为回归） |

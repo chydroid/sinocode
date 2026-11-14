@@ -46,15 +46,43 @@ jobs:
 
   # ── 接线门禁：关键能力的生产调用点不得被删/被绕过 ──
   # docs/pi-gap-analysis-2026-10.md §2 记录过「移植了但没接线」的 7,724 行
-  # 死代码；此 job 用显式契约断言防回退，并输出零引用模块候选台账。
+  # 死代码；此 job 有两层硬门禁：11 条接线契约 + 零引用模块棘轮
+  # （新增未接线模块直接失败，必须接线或人工核实后显式登记基线）。
   wiring:
     name: Wiring Contracts
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: 检查接线契约与零引用模块台账
+      - name: 检查接线契约与零引用棘轮
         shell: pwsh
         run: ./scripts/check-wiring.ps1
+
+  # ── 依赖可复现性：锁文件入库 + 禁止构建期隐式更新 ──
+  # 根 Cargo.toml 用 caret 版本（便于接收安全补丁），可复现性由入库的
+  # Cargo.lock / gui/package-lock.json 保证。cargo metadata --locked 必须
+  # **不带 --no-deps**：实测 --no-deps 会跳过锁文件校验，工作区版本漂移时
+  # 仍返回 0。npm 侧由 gui-checks 的 `npm ci` 覆盖（manifest/lock 不一致即失败）。
+  deps:
+    name: Reproducible Dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: deps-locked
+      - name: 锁文件必须纳入版本库
+        run: |
+          for f in Cargo.lock gui/package-lock.json; do
+            git ls-files --error-unmatch "$f" > /dev/null || {
+              echo "::error::$f 未纳入版本库，构建不可复现"
+              exit 1
+            }
+          done
+      - name: Cargo.lock 与 manifests 一致（禁止 --no-deps）
+        run: cargo metadata --locked --format-version 1 > /dev/null
+      - name: 编译期不得改写锁文件
+        run: cargo check --locked --workspace --lib
 
   # ── 前端门禁：类型检查（含测试文件）+ 单元测试 ──
   # gui-build 只在 Windows 上跑 tauri build，既慢又不跑测试；这里独立快反馈。

@@ -8,15 +8,22 @@
     标注「借鉴 Pi」）。这类模块能通过编译和测试，却让读代码的人误以为能力已
     启用，是最隐蔽的一类维护陷阱。
 
-    两层机制，刻意分开：
-    1. 硬门禁（接线契约）：关键能力必须有真实生产调用点，写在下方 $contracts。
-       这是可靠的一层——docs/pi-gap-analysis-2026-10.md §12-3 的教训是
-       「模块存在 ≠ 能力已具备，必须确认生产调用点」。契约断言防的是接线
-       被误删、或被重构绕开。
-    2. 信息台账（零引用候选）：扫 `pub mod X;` 声明后全仓无 `<X>::` 路径引用
-       的模块，与 wiring-baseline.json 比较，新增候选只给警告、不阻断。
-       纯文本扫描无法区分 re-export 型假阳性（如 `pub use runner::{..}`），
-       所以**台账项只是待核实候选，不等于确认死代码**，绝不能据此删代码。
+    两层机制，都是硬门禁：
+    1. 接线契约：关键能力必须有真实生产调用点，写在下方 $contracts。
+       docs/pi-gap-analysis-2026-10.md §12-3 的教训是「模块存在 ≠ 能力已具备，
+       必须确认生产调用点」。契约断言防的是接线被误删、或被重构绕开。
+    2. 零引用棘轮：扫 `pub mod X;` 声明后全仓无 `<X>::` 路径引用的模块，与
+       wiring-baseline.json 比较，**新增候选直接失败**。基线里的历史项不阻断，
+       但任何新模块必须先证明自己接了线，或由人工核实后显式 -UpdateBaseline
+       登记为「有意暂存」。这挡的正是历史上反复出现的「移植→不接线」。
+
+    纯文本扫描有两类已知假阳性，处理办法：
+    - `pub use` 重导出不算使用（已排除该行）；
+    - 注释里的自指字符串不算引用。`swarm.rs` 文件头写着「均未调用任何
+      swarm:: API」，旧版扫描把它当成了引用，于是这个 957 行的孤岛模块
+      根本没进台账。现在构建引用文本时排除整行注释。
+    行尾注释里的 `X::` 仍可能误判，故**台账项只是待核实候选，不等于确认死代码**，
+    绝不能仅凭台账删代码，必须 grep 真实调用点。
 
     只扫 `pub mod X;` 声明：私有 `mod tests;` 一类测试模块天然没有外部引用，
     纳入只会制造噪音。
@@ -52,9 +59,13 @@ foreach ($file in $sourceFiles) {
     $fileLines[$file] = @(Get-Content -LiteralPath $file)
 }
 
-# 引用判定时排除的行：模块声明本身、pub use 重导出（对外暴露类型不算"被使用"）
+# 模块声明本身要抓出模块名，单独保留带捕获组的版本。
 $declPattern = '^\s*pub(\([^)]*\))?\s+mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;'
-$reexportPattern = '^\s*pub\s+use\s+'
+# 构建「可算引用的行」时一次性跳过的行：模块声明、pub use 重导出、
+# 整行注释（//、///、//!、/*、*、*/）。注释里的 `swarm:: API` 一类自指
+# 字符串不是真实调用点，旧版因此漏掉了 957 行的 swarm.rs 孤岛模块。
+# 合并成一条正则，避免每个源文件每行做多次匹配。
+$skipPattern = '^\s*(pub(\([^)]*\))?\s+mod\s+[A-Za-z_][A-Za-z0-9_]*\s*;|pub\s+use\s+|//|/\*|\*)'
 
 # 性能修复（v1.0.574）：原实现是「每个 pub mod 声明 × 全库每个文件 × 每一行」
 # 的 PowerShell 三重循环，500+ 文件时要跑几分钟，与 cargo test 并行时极易超时
@@ -64,7 +75,7 @@ $reexportPattern = '^\s*pub\s+use\s+'
 $referenceLines = [System.Collections.Generic.List[string]]::new()
 foreach ($file in $sourceFiles) {
     foreach ($line in $fileLines[$file]) {
-        if ($line -match $declPattern -or $line -match $reexportPattern) { continue }
+        if ($line -match $skipPattern) { continue }
         $referenceLines.Add($line)
     }
 }
@@ -191,20 +202,20 @@ if ($fixed.Count -gt 0) {
 }
 
 if ($added.Count -gt 0) {
-    Write-Output ''
     Write-Output @"
-新增 $($added.Count) 个「零引用模块候选」（仅信息，不阻断 CI）：
+
+门禁失败：新增 $($added.Count) 个「零引用模块候选」（实现未接线，或需人工登记）：
 $(($added | ForEach-Object { "  - $_" }) -join "`n")
 
-注意：其中可能有 re-export 型假阳性，请人工核实再下结论。
-处理顺序：
-  1. 先确认是否真的没有生产调用点（grep 实际调用，不要只看 `pub use`）；
+注意：纯文本扫描有误判可能，必须人工核实再下结论。处理顺序：
+  1. 先确认是否真的没有生产调用点（grep 实际调用，不要只看 `pub use` 或注释）；
   2. 若确属「实现未接线」：在真实装配点接线并补一条证明调用发生的测试；
-  3. 若有意暂存：在模块文件头写明状态与原因，再运行
-     `pwsh ./scripts/check-wiring.ps1 -UpdateBaseline` 显式登记进台账；
-  4. 禁止用空调用、假调用或仅供测试调用的方式"骗过"检查。
+  3. 若确属假阳性或有意暂存：在模块文件头写明状态与原因，再运行
+     `pwsh ./scripts/check-wiring.ps1 -UpdateBaseline` 显式登记进台账并 review diff；
+  4. 禁止用空调用、假调用、仅供测试调用，或在注释里写 `X::` 的方式"骗过"检查。
 "@
+    exit 1
 }
 
-Write-Output '门禁通过：接线契约全部满足；零引用候选已与台账核对。'
+Write-Output '门禁通过：接线契约全部满足；无新增零引用模块。'
 exit 0

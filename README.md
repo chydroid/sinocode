@@ -213,6 +213,7 @@ Tauri identifier 保留为 `com.cncoder.app`，因此 WebView2 用户数据（`%
 - [RPC 协议](docs/rpc.md) — `--mode rpc` 双向协议、请求/响应与事件约定
 - [SDK 与嵌入边界](docs/sdk.md) — HTTP/SSE 接口、库嵌入现状与未提供的稳定 SDK
 - [MCP 协议一致性门禁](docs/mcp-conformance.md) — 离线 conformance 套件、基线判定与官方套件接入条件
+- [安全政策](SECURITY.md) — 漏洞报告渠道、数据/权限边界与依赖可复现性约束
 
 ## 许可证
 

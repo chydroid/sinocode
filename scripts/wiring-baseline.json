@@ -6,7 +6,6 @@
   "crates/sinocode-core/src/lib.rs::clarify",
   "crates/sinocode-core/src/lib.rs::compose_mode",
   "crates/sinocode-core/src/lib.rs::context_rebuilder",
-  "crates/sinocode-core/src/lib.rs::context_selector",
   "crates/sinocode-core/src/lib.rs::conversation_export",
   "crates/sinocode-core/src/lib.rs::dev_data",
   "crates/sinocode-core/src/lib.rs::distill",

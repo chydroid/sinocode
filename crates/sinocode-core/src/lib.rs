@@ -33,7 +33,6 @@ pub mod config_watcher;
 pub mod context;
 pub mod context_rebuilder;
 pub mod context_reference;
-pub mod context_selector;
 pub mod conversation_export;
 pub mod crash_recovery;
 pub mod decision_journal;
@@ -101,7 +100,6 @@ pub mod storage;
 pub mod stream_rules;
 pub mod structured_edit;
 pub mod subagent;
-pub mod swarm;
 pub mod task;
 pub mod task_tree;
 pub mod token_counter;
@@ -191,7 +189,6 @@ pub use context_reference::{
     expand_reference, expand_references_in_text, parse_references, ContextReference,
     ExpandedReference, ReferenceType,
 };
-pub use context_selector::{CandidateType, ContextCandidate, ContextSelector};
 pub use conversation_export::{
     export_to_html, export_to_json, export_to_markdown, ConversationExporter,
     ExportConfig as ConversationExportConfig, ExportFormat as ConversationExportFormat,

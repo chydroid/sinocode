@@ -5,6 +5,11 @@
 > 最近更新：2026-10-26（M3 图投影/watch、M4 调度与阻塞原因、M5 重启恢复 + 主循环接线/宿主落盘 + 订阅增量流 + CLI `/task-graph` / TUI 面板 / GUI `TaskGraphPanel` 消费入口）
 > 对应差距项：`docs/pi-gap-analysis-2026-10.md` §9-7（P4，此前标记「立项挂起」）
 > Pi 参考实现：`D:\develop\pi\packages\durable\src\harness\task-graph.ts`、`scheduler.ts`、`../types.ts`
+>
+> **2026-11-14 补记**：本文写作时引用的 `swarm.rs` 孤岛模块，经全仓核实为零生产引用后
+> 已删除（`lib.rs` 的 `pub mod` 声明一并移除），并在 `AGENTS.md` §1 加了零引用棘轮防复发。
+> 下文所有 `swarm.rs` 引用都是**当时的核实证据**，不再指向现存文件；「不得复用为
+> task graph 底座」的结论仍然成立。
 
 ---
 
@@ -182,7 +187,7 @@ Session（= 现有 SessionStore 的一个会话目录）
 | 通信 | tokio broadcast 通道 | 与本能力正交（任务可无通信） |
 | 接线状态 | 自述孤岛，零业务调用 | 必须接入主循环 |
 
-`swarm.rs` 可保留为「多智能体通信」储备，但**不得**作为 task graph 的底座；两者共享的只有 `SubagentConfig` 一类配置结构。
+当时的结论是「`swarm.rs` 可保留为多智能体通信储备，但**不得**作为 task graph 底座」；该文件现已删除（见文首补记），不复用为底座的结论仍成立。两者共享的只有 `SubagentConfig` 一类配置结构。
 
 ---
 
@@ -256,7 +261,9 @@ pub struct TaskEventLine {
 1. 决定 `CommSeedGraph` / `CommExpandNode` / `CommCompleteNode` / `CommInjectGap` 的去留：
    - 若保留 → 明确其归属模块并在 `protocol.rs` 加注释「未接线，M3 前不得对外宣称可用」；
    - 若删除 → 一并删掉 `TaskGraphNodeSpec`，避免两套模型并存。
-2. 在 `swarm.rs:18` 的孤岛声明旁补一行指向本文件，防止后人误当底座复用。
+2. ~~在 `swarm.rs:18` 的孤岛声明旁补一行指向本文件，防止后人误当底座复用。~~
+   **已作废**（文件已删除）。替代做法：防「移植不接线」的规则写入 `AGENTS.md` §1，
+   由 `scripts/check-wiring.ps1` 的零引用棘轮在 CI 强制检查。
 
 **验收**：`cargo check` 通过；`rg "CommSeedGraph"` 结果中不再出现「无处理端但对外可见」的歧义；文档引用链闭合。
 

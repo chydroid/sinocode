@@ -7,13 +7,16 @@
 
 `docs/pi-gap-analysis-2026-10.md` §2 曾查出 7,724 行「实现了但全仓零调用」的死代码，
 其中两个模块明确标注「借鉴 Pi」。此后同类问题又出现过（一等扩展 `Extension::tools()`、
-`context_selector.rs`、`swarm.rs`）。因此：
+`context_selector.rs`、`swarm.rs`；前者已接线，后两者于 2026-11-14 核实零引用后删除）。因此：
 
 - 新增模块**不算完成**，必须有**真实生产调用点**（不是 `pub use` 重导出、不是只有测试调用）。
 - 声明「能力已具备」之前，先 grep 调用点并在回复里给出 `文件:行号`。
 - 每个接线点补一条能证明调用发生的测试；`scripts/check-wiring.ps1` 用契约断言防接线被删。
-- CI 的 `Wiring Contracts` job 硬门禁是接线契约；零引用模块台账**只是候选**（含 re-export
-  假阳性），**不得**仅凭台账删除代码，必须人工核实。
+- 新增 `pub mod` 还会进入**零引用棘轮**：没有真实装配点，CI 直接失败；确属假阳性或
+  有意暂存，须人工核实后 `-UpdateBaseline` 登记并 review diff。扫描会排除整行注释
+  （旧版曾被 `swarm.rs` 文件头「均未调用任何 `swarm::` API」这句自述骗过），禁止靠
+  注释、空调用或仅供测试调用伪造引用。
+- 台账项**只是候选**（含 re-export 假阳性），**不得**仅凭台账删除代码，必须人工核实。
 
 ## 2. 验证顺序（改代码后，按序跑完再汇报）
 
@@ -23,12 +26,17 @@ cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo test -p sinocode-tools --test mcp_conformance   # MCP 协议基线回归判定
-pwsh ./scripts/check-wiring.ps1
+pwsh ./scripts/check-wiring.ps1                      # 接线契约 + 零引用棘轮
+cargo metadata --locked --format-version 1 > /dev/null  # 锁文件与 manifests 一致
 cd gui && npm run typecheck && npm run test
 cd gui && npx playwright install chromium && npm run test:e2e
 ```
 
 - 只改文档时跳过 Rust/前端编译，但仍要跑 `check-wiring.ps1`（文档可能改了契约说明）。
+- `cargo metadata --locked` **不要加 `--no-deps`**：实测它会跳过锁文件校验，
+  把工作区版本从 `1.0.573` 改成 `1.0.574` 后，`--no-deps` 仍返回 0，完整解析才报
+  exit 101「cannot update the lock file ... --locked was passed」。CI 的
+  `Reproducible Dependencies` job 用完整解析口径。
 - 门禁口径：前端 vitest 在 Windows 上默认并发会抢写模块缓存报 `EPERM`，且会**少跑文件**。
   正解：`$env:TEMP/$env:TMP` 指向项目内临时目录 + `npx vitest run --no-file-parallelism`
   （37 文件 / 472 passed / 1 skipped），跑完删临时目录。
@@ -58,6 +66,10 @@ cd gui && npx playwright install chromium && npm run test:e2e
   force push。`publish.ps1` 会自行提交并打 tag。
 - 删除自己写出的源码/项目文件必须走 Windows 回收站（`Remove-ToRecycleBin`），
   只有 `target*/`、`node_modules`、构建缓存等可再生文件可永久删除。
+  **本机例外（2026-11-14 实测）**：安全策略禁止 `Add-Type` 编译 .NET 与 COM
+  实例化，两条常见回收站 API 路径都被拦。此时对 **git 已跟踪且已提交** 的源码
+  用 `git rm`，靠 `git restore --source=<commit> -- <path>` 完整恢复，可逆性
+  不低于回收站；禁止改用 `rm` / `Remove-Item` 直接删源码来绕过。
 
 ## 5. 代码约定
 
@@ -82,7 +94,7 @@ cd gui && npx playwright install chromium && npm run test:e2e
 
 | 项 | 状态 | 依据 |
 |---|---|---|
-| `context_selector.rs` / `swarm.rs` | 文件头自述从未生产构造，待接线或删除 | 两文件头部注释 |
+| ~~`context_selector.rs` / `swarm.rs`~~ | **已删除**（2026-11-14，共 1,549 行）：全仓核实除 `pub use` 重导出外零生产引用；`swarm` 曾被注释里的 `swarm:: API` 自述骗过扫描。防复发改由 §1 零引用棘轮承担 | `git show df380b98:<path>` 可完整恢复 |
 | MCP OAuth | 挂起，评估结论「现在不做」 | `docs/mcp-oauth-assessment.md:116` |
 | task graph 阻塞变化回调 | 未做，不宣称完整调度可用 | `docs/pi-gap-analysis-2026-10.md:511` |
 | `script` 会话级隔离 | 未实现；`tools.result_json` / `tools.search` / `tools.describe` 已落地 | `docs/plan-script-tool.md` §12 |
@@ -92,6 +104,7 @@ cd gui && npx playwright install chromium && npm run test:e2e
 | Playwright e2e | **已进 CI**（`gui-e2e` job），5 个用例 / 本机与 Linux 均实测通过 | `gui/e2e/`、`ci.yml` |
 | 模型能力元数据双源 | `model_catalog`（按模型精确值）与 `ProviderConfig::max_context_window`（provider 保守预算）**语义不同、有意并存**。强行统一会让 `gpt-4` 的压缩预算从 200k 掉到 8k，属行为变更，需独立实测 | `model_catalog.rs`、`provider/types.rs` |
 | `<deferred_tools>` 静态索引 / `search_tools` 只在有 MCP 时注册 | 均为**有意设计**：前者保 Tier1 前缀字节稳定，后者不给基线会话增加工具负担。改成动态检索会动到所有会话的 prompt cache，需独立立项 | `registry/mod.rs:283, 826` |
+| 依赖逐项 exact-pin | **有意不做**：caret 范围便于接收兼容安全补丁，精确版本由入库的 `Cargo.lock` / `package-lock.json` 固定；CI 用 `--locked`（禁 `--no-deps`）+ `npm ci` + rustsec audit 保证可复现 | `SECURITY.md` §4、`ci.yml` 的 deps job |
 
 ## 7. 对照 Pi 的口径
 
