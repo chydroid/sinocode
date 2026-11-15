@@ -60,6 +60,20 @@ pub enum HookEvent {
     /// 看到前一个改写后的结果（Pi middleware 语义）。
     ToolResult,
 
+    // === provider 请求/响应观测（只读 Observer）===
+    /// provider 请求发出前（只读）
+    ///
+    /// 对标 Pi `before_provider_request` 的**观测面**，但刻意不下放改写能力：
+    /// 本项目 `ModelProvider` 在 core 层不暴露 HTTP headers / status，且开放
+    /// header 改写会让插件篡改鉴权头，削弱沙箱与审计。载荷见
+    /// [`HookContext::provider_observation`]；派发结果一律丢弃，不参与 proceed。
+    ProviderRequest,
+    /// provider 响应返回后、流被消费前（只读）
+    ///
+    /// 流式路径在 `chat_stream` 返回 `Ok(stream)` 时触发（与 Pi
+    /// `after_provider_response` 同一时点），失败/非流式路径在对应分支触发。
+    ProviderResponse,
+
     // === 对话生命周期 ===
     /// 用户提交提示词前（可修改）
     UserPromptSubmit,
@@ -332,8 +346,21 @@ impl HookEvent {
             | HookEvent::PostCompact
             | HookEvent::PermissionRequest
             | HookEvent::PermissionDenied
-            | HookEvent::FinishTurn => HookMode::Observer,
+            | HookEvent::FinishTurn
+            | HookEvent::ProviderRequest
+            | HookEvent::ProviderResponse => HookMode::Observer,
         }
+    }
+
+    /// 是否为**只读观测事件**：结果一律不回传宿主，不得参与 proceed / 改写判定。
+    ///
+    /// 这是 SDK 净化与 `HookManager::observe` 的共同权威源，新增只读事件时
+    /// 只需在此登记一处，避免「文档说只读、实现却能 deny」的双源漂移。
+    pub fn is_read_only_observer(&self) -> bool {
+        matches!(
+            self,
+            HookEvent::ProviderRequest | HookEvent::ProviderResponse
+        )
     }
 }
 
@@ -360,6 +387,14 @@ pub struct HookContext {
     /// P0-1：轮次统计（FinishTurn 事件，携带本轮 token/工具调用等统计）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_stats: Option<serde_json::Value>,
+    /// provider 级观测载荷（ProviderRequest / ProviderResponse 事件）
+    ///
+    /// 只含**元数据**（模型、传输方式、消息/工具计数、耗时、成功与否等），
+    /// 刻意不含消息正文、工具参数与 HTTP headers——既避免每轮序列化数十 KB
+    /// 上下文，也不把 API key 之类的传输层凭据暴露给插件。字段表见
+    /// `docs/sdk.md` §4。None 时不出现在 command hook 的 stdin JSON 里。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_observation: Option<serde_json::Value>,
 }
 
 impl HookContext {
@@ -375,6 +410,7 @@ impl HookContext {
             file_path: None,
             turn_iteration: None,
             turn_stats: None,
+            provider_observation: None,
         }
     }
 
@@ -387,6 +423,12 @@ impl HookContext {
     /// 设置轮次统计（P0-1 FinishTurn）
     pub fn with_turn_stats(mut self, stats: serde_json::Value) -> Self {
         self.turn_stats = Some(stats);
+        self
+    }
+
+    /// 设置 provider 观测载荷（ProviderRequest / ProviderResponse）
+    pub fn with_provider_observation(mut self, observation: serde_json::Value) -> Self {
+        self.provider_observation = Some(observation);
         self
     }
 
@@ -700,40 +742,44 @@ impl HookManager {
         Ok(())
     }
 
-    /// 解析事件名称
+    /// 解析事件名称（编译期穷尽棘轮）
     ///
-    /// 表驱动而非逐变体 match：事件名集中在一张表里，新增 `HookEvent` 时只需要加一行，
-    /// 不会再出现「枚举里有、解析里没有」的静默失配（`PrepareNextTurn` 曾就是这样）。
-    /// 别名用于生态脚本迁移：Claude Code 的 `SessionEnd` 对应本项目的 `SessionStop`。
-    fn parse_event_name(name: &str) -> Option<HookEvent> {
-        const NAMES: &[(&str, HookEvent)] = &[
-            ("PreToolUse", HookEvent::PreToolUse),
-            ("PostToolUse", HookEvent::PostToolUse),
-            ("PostToolUseFailure", HookEvent::PostToolUseFailure),
-            ("ToolResult", HookEvent::ToolResult),
-            ("UserPromptSubmit", HookEvent::UserPromptSubmit),
-            ("PrepareRequest", HookEvent::PrepareRequest),
-            ("PrepareNextTurn", HookEvent::PrepareNextTurn),
-            ("FinishTurn", HookEvent::FinishTurn),
-            ("Stop", HookEvent::Stop),
-            ("SessionStart", HookEvent::SessionStart),
-            ("SessionStop", HookEvent::SessionStop),
-            ("SessionEnd", HookEvent::SessionStop),
-            ("Notification", HookEvent::Notification),
-            ("SubagentStart", HookEvent::SubagentStart),
-            ("SubagentStop", HookEvent::SubagentStop),
-            ("TaskCompleted", HookEvent::TaskCompleted),
-            ("PreCompact", HookEvent::PreCompact),
-            ("PostCompact", HookEvent::PostCompact),
-            ("PreCheckpoint", HookEvent::PreCheckpoint),
-            ("PostRewind", HookEvent::PostRewind),
-            ("PermissionRequest", HookEvent::PermissionRequest),
-            ("PermissionDenied", HookEvent::PermissionDenied),
-        ];
-        NAMES
-            .iter()
-            .find(|(event_name, _)| *event_name == name)
-            .map(|(_, event)| event.clone())
+    /// 刻意用**穷尽 match**而不是字符串表：表驱动时新增 `HookEvent` 变体只需
+    /// 「在表里加一行」，忘了就静默漏掉——历史上 `PrepareNextTurn` 是这样，
+    /// 而 `every_hook_event_round_trips_through_parse_event_name` 的守卫数组
+    /// 后来也漏了 `ToolResult` / `PostCompact` 等变体，守卫形同虚设。
+    /// match 由编译器强制每个变体都有解析分支，把「枚举里有、解析里没有」
+    /// 从「靠测试发现」升级为编译错误。别名单独列在最后。
+    pub(crate) fn parse_event_name(name: &str) -> Option<HookEvent> {
+        let event = match name {
+            "PreToolUse" => HookEvent::PreToolUse,
+            "PostToolUse" => HookEvent::PostToolUse,
+            "PostToolUseFailure" => HookEvent::PostToolUseFailure,
+            "ToolResult" => HookEvent::ToolResult,
+            "UserPromptSubmit" => HookEvent::UserPromptSubmit,
+            "PrepareRequest" => HookEvent::PrepareRequest,
+            "PrepareNextTurn" => HookEvent::PrepareNextTurn,
+            "FinishTurn" => HookEvent::FinishTurn,
+            "Stop" => HookEvent::Stop,
+            "SessionStart" => HookEvent::SessionStart,
+            "SessionStop" => HookEvent::SessionStop,
+            "Notification" => HookEvent::Notification,
+            "SubagentStart" => HookEvent::SubagentStart,
+            "SubagentStop" => HookEvent::SubagentStop,
+            "TaskCompleted" => HookEvent::TaskCompleted,
+            "PreCompact" => HookEvent::PreCompact,
+            "PostCompact" => HookEvent::PostCompact,
+            "PreCheckpoint" => HookEvent::PreCheckpoint,
+            "PostRewind" => HookEvent::PostRewind,
+            "PermissionRequest" => HookEvent::PermissionRequest,
+            "PermissionDenied" => HookEvent::PermissionDenied,
+            "ProviderRequest" => HookEvent::ProviderRequest,
+            "ProviderResponse" => HookEvent::ProviderResponse,
+            // 生态别名：Claude Code 的 SessionEnd 对应本项目的 SessionStop
+            "SessionEnd" => HookEvent::SessionStop,
+            _ => return None,
+        };
+        Some(event)
     }
 
     /// 解析单个 Hook 配置
@@ -1102,6 +1148,42 @@ impl HookManager {
             .iter()
             .any(|h| h.event == HookEvent::ToolResult && h.enabled && !h.async_run)
             || !self.extensions.is_empty()
+    }
+
+    /// 派发**只读观测事件**（provider 请求/响应）到全部 hook 源，返回 `()`。
+    ///
+    /// 只读是类型级保证：没有返回值，宿主无从消费 `proceed` / `modified_input`
+    /// / `additional_context`，因此插件无法拒绝推理、改写请求或注入上下文。
+    /// 一等扩展侧另有一层净化（见 `ExtensionRegistry::dispatch`），共同防止
+    /// 「只读事件却产出可改写结果」。
+    ///
+    /// 复用 `execute_hooks` 的派发（一等扩展 → 同步 hook → async hook
+    /// fire-and-forget），但整体丢弃结果；热路径先做配置预检，无 handler 时
+    /// 零序列化开销。Gate 事件误用本方法会被拒绝派发（fail-closed）——否则
+    /// 「调用后丢结果」会让审批静默失效。
+    pub async fn observe(&self, event: HookEvent, context: &HookContext) {
+        if !event.is_read_only_observer() {
+            warn!(
+                "HookManager::observe 被误用于非只读事件 {:?}，已拒绝派发",
+                event
+            );
+            return;
+        }
+        if std::env::var("SINOCODE_HOOK_EVENT").is_ok() {
+            return;
+        }
+        if !self.hook_configured(&event) && self.extensions.is_empty() {
+            return;
+        }
+        let results = self.execute_hooks(event.clone(), context).await;
+        for r in &results {
+            if !r.proceed || r.modified_input.is_some() || r.additional_context.is_some() {
+                debug!(
+                    "只读观测事件 {:?} 的 handler '{}' 返回拒绝/改写结果，已忽略",
+                    event, r.hook_name
+                );
+            }
+        }
     }
 
     /// 派发 Observer 事件（fire-and-forget）

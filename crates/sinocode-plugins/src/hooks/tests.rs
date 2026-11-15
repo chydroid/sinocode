@@ -446,13 +446,21 @@ fn test_parse_event_name() {
     );
 }
 
-/// 表驱动后的守卫：每个事件都能按自己的 serde 名解析回来
+/// 每个事件都能按自己的 serde 名解析回来。
+///
+/// 主守卫已升级为 `parse_event_name` 的**穷尽 match**（编译器强制新增变体
+/// 必须有解析分支）；这里保留一份全集数组，防止有人把 match 换回字符串表后
+/// 又出现「枚举里有、解析里没有」。此前这个数组漏过 `ToolResult` /
+/// `PostCompact` / `PermissionRequest` / `PermissionDenied`，守卫形同虚设。
 #[test]
 fn every_hook_event_round_trips_through_parse_event_name() {
     let all = [
         HookEvent::PreToolUse,
         HookEvent::PostToolUse,
         HookEvent::PostToolUseFailure,
+        HookEvent::ToolResult,
+        HookEvent::ProviderRequest,
+        HookEvent::ProviderResponse,
         HookEvent::UserPromptSubmit,
         HookEvent::PrepareRequest,
         HookEvent::PrepareNextTurn,
@@ -464,10 +472,14 @@ fn every_hook_event_round_trips_through_parse_event_name() {
         HookEvent::SubagentStop,
         HookEvent::TaskCompleted,
         HookEvent::PreCompact,
+        HookEvent::PostCompact,
         HookEvent::PreCheckpoint,
         HookEvent::PostRewind,
+        HookEvent::PermissionRequest,
+        HookEvent::PermissionDenied,
         HookEvent::FinishTurn,
     ];
+    assert_eq!(all.len(), 23, "新增 HookEvent 变体时请同步补进本数组");
     for event in all {
         let name = serde_json::to_value(&event)
             .unwrap()
@@ -1896,4 +1908,134 @@ async fn fold_tool_result_without_handlers_is_identity() {
     // 无 handler 时仍会补派生键，但不得改动任何语义字段
     assert_eq!(folded["content"], view["content"]);
     assert_eq!(folded["success"], view["success"]);
+}
+
+// =========================================================================
+// provider 级只读观测（对标 Pi before_provider_request / after_provider_response）
+// =========================================================================
+
+#[test]
+fn provider_events_parse_and_are_read_only_observers() {
+    assert_eq!(
+        HookManager::parse_event_name("ProviderRequest"),
+        Some(HookEvent::ProviderRequest)
+    );
+    assert_eq!(
+        HookManager::parse_event_name("ProviderResponse"),
+        Some(HookEvent::ProviderResponse)
+    );
+    for event in [HookEvent::ProviderRequest, HookEvent::ProviderResponse] {
+        assert_eq!(event.default_mode(), HookMode::Observer);
+        assert!(event.is_read_only_observer());
+    }
+    assert!(!HookEvent::PreToolUse.is_read_only_observer());
+    assert!(!HookEvent::PrepareRequest.is_read_only_observer());
+}
+
+#[test]
+fn provider_observation_field_is_absent_unless_set() {
+    let plain = HookContext::new(HookEvent::FinishTurn).to_json();
+    assert!(
+        plain.get("provider_observation").is_none(),
+        "旧事件的 command hook stdin 形状不能被新字段污染"
+    );
+    let with = HookContext::new(HookEvent::ProviderRequest)
+        .with_provider_observation(serde_json::json!({"phase": "request", "model": "m"}))
+        .to_json();
+    assert_eq!(with["provider_observation"]["phase"], "request");
+    assert_eq!(with["provider_observation"]["model"], "m");
+    assert_eq!(with["event"], "ProviderRequest");
+}
+
+/// 观测探针：typed 方法被调用即计数，并刻意返回「只读事件本不该接受」的结果。
+struct ProviderProbeExt {
+    observations: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    gate_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl sdk::Extension for ProviderProbeExt {
+    fn id(&self) -> &str {
+        "provider-probe"
+    }
+    async fn provider_request(
+        &self,
+        observation: &serde_json::Value,
+        _session_id: Option<&str>,
+    ) -> sdk::ExtensionHookOutcome {
+        assert_eq!(observation["phase"], "request");
+        self.observations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        sdk::ExtensionHookOutcome::Deny {
+            reason: "must-be-ignored".to_string(),
+        }
+    }
+    async fn provider_response(
+        &self,
+        observation: &serde_json::Value,
+        _session_id: Option<&str>,
+    ) -> sdk::ExtensionHookOutcome {
+        assert_eq!(observation["phase"], "response");
+        self.observations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        sdk::ExtensionHookOutcome::ModifiedInput {
+            input: serde_json::json!({"model": "must-not-apply"}),
+        }
+    }
+    async fn pre_tool_use(
+        &self,
+        _tool_name: &str,
+        _args: &serde_json::Value,
+        _session_id: Option<&str>,
+    ) -> sdk::ExtensionHookOutcome {
+        self.gate_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        sdk::ExtensionHookOutcome::Silent
+    }
+}
+
+#[tokio::test]
+async fn observe_dispatches_read_only_events_and_ignores_every_outcome() {
+    let observations = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let gate_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hm = HookManager::new();
+    assert!(hm.register_extension(std::sync::Arc::new(ProviderProbeExt {
+        observations: observations.clone(),
+        gate_calls: gate_calls.clone(),
+    })));
+
+    for (event, phase) in [
+        (HookEvent::ProviderRequest, "request"),
+        (HookEvent::ProviderResponse, "response"),
+    ] {
+        let ctx = HookContext::new(event.clone())
+            .with_provider_observation(serde_json::json!({"phase": phase, "model": "m"}));
+        // 返回类型是 ()：宿主拿不到 proceed / modified_input / additional_context。
+        let _: () = hm.observe(event.clone(), &ctx).await;
+    }
+    assert_eq!(
+        observations.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "两个只读观测事件都必须真实派发到一等扩展（不是空调用）"
+    );
+
+    // 扩展侧净化：即使绕开 observe 直接 dispatch，也不产出可改写的 HookResult。
+    let ctx = HookContext::new(HookEvent::ProviderRequest)
+        .with_provider_observation(serde_json::json!({"phase": "request"}));
+    let results = hm
+        .extensions()
+        .dispatch(HookEvent::ProviderRequest, &ctx)
+        .await;
+    assert!(
+        results.is_empty(),
+        "只读观测事件的 Deny/ModifiedInput 必须在分发层被净化"
+    );
+
+    // Gate 事件误用 observe 必须 fail-closed 拒绝派发，否则审批会静默失效。
+    hm.observe(
+        HookEvent::PreToolUse,
+        &HookContext::new(HookEvent::PreToolUse).with_tool_name("run_command"),
+    )
+    .await;
+    assert_eq!(gate_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }

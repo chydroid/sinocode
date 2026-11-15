@@ -833,11 +833,38 @@ impl AgentLoop {
                 }
             };
 
-            let stream = self
-                .provider
-                .chat_stream(attempt_request)
-                .await
-                .map_err(|e| CoreError::ModelError(e.to_string()))?;
+            // 子代理单轮是**独立于主循环的第二条推理路径**（不走
+            // stream_inference.rs），请求/响应观测必须同样成对。mid-stream
+            // retry 每次尝试都是一次新请求，attempt 用当前重试序号区分。
+            let attempt_started = std::time::Instant::now();
+            self.observe_provider_request("chat_stream", &attempt_request, attempts)
+                .await;
+            let stream = match self.provider.chat_stream(attempt_request.clone()).await {
+                Ok(s) => {
+                    self.observe_provider_response(
+                        "chat_stream",
+                        &attempt_request,
+                        attempts,
+                        true,
+                        attempt_started,
+                        serde_json::json!({ "status": "stream_started" }),
+                    )
+                    .await;
+                    s
+                }
+                Err(e) => {
+                    self.observe_provider_response(
+                        "chat_stream",
+                        &attempt_request,
+                        attempts,
+                        false,
+                        attempt_started,
+                        serde_json::json!({ "status": "error", "error": e.to_string() }),
+                    )
+                    .await;
+                    return Err(CoreError::ModelError(e.to_string()));
+                }
+            };
 
             // 流式"静默等待"友好提示：30 秒内若未收到任何 chunk，输出 ⏳ 让用户
             // 知道是网络/网关慢而非卡死。收到第一个 chunk 即自动取消。

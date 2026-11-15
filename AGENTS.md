@@ -104,6 +104,14 @@ cd gui && npx playwright install chromium && npm run test:e2e
   把新 `hook_manager` 句柄注入 `AgentLoop`、按 `SessionStop → 重建 →
   SessionStart` 通知扩展并带 `reason=reload`。只换 runtime 会让工具与 hook
   仍指向旧句柄。
+- provider 级观测只走 `HookEvent::ProviderRequest` / `ProviderResponse` +
+  `HookManager::observe`（返回 `()`，结果不可消费）。**两条**推理路径都必须接：
+  `stream_inference.rs` 的 `try_stream_inference` / `try_route_stream_inference` /
+  `try_route_non_stream_inference`（含流式、非流式回退、路由四分支），以及
+  `run_single.rs::infer_stream`（子代理单轮，含 mid-stream retry）；缺一路会让
+  插件只看到半截请求链。两个事件与 `PostToolUse` 一样保持只读，**不得**下放
+  header / payload 改写（core 层拿不到 HTTP headers/status，且开放改写等于允许
+  插件篡改鉴权头）。契约见 `docs/sdk.md` §4。
 
 ## 6. 已知技术债（动之前先读，别重复立项）
 
@@ -124,7 +132,9 @@ cd gui && npx playwright install chromium && npm run test:e2e
 | `ProtocolEvent::ToolProgress` 零生产调用 | **不是死代码，不要接线到 `run_command`**：整套 `ProtocolEvent` 是 SDK 开放交换格式（仅 `lib.rs` 导出 + 协议单测），运行时流是 `AgentStreamEvent`，已有 `CommandOutput` 逐行流式输出，等价于 Pi `tool_execution_update`。headless 忽略它是「刻意保持 wire 稳定」的显式决定。把两套协议混接会造假接线 | `protocol.rs:499`、`agent/mod.rs:1225`、`headless_adapter.rs:195` |
 | `context_edit` 运行时化 | **结构性障碍，勿当低成本接线**：`ContextEditEntry` 的投影只在 `export_jsonl`/`import_jsonl` 生效；运行时 `SessionData.messages` 是线性 `Vec<ChatMessage>`，而 `ChatMessage` **无稳定 id**（只有 tool 消息有 `tool_call_id`）。Pi 的条目树 id 模型不适用；真要做须先做「消息加稳定 id + 自定义 Serialize/Deserialize + 全仓构造点」的存储格式迁移，独立立项 | `session_entry_log.rs:118,519`、`types.rs:350`、`session_store/mod.rs:359` |
 | `Scheduler::evaluate_all` / `should_wake` / `sleep_remaining_ms` / `failed_dependencies` 零外部调用 | **不是「未接线的调度循环」，禁止为接线而接线**：规划 M4 明确定义 `Scheduler` 是只读派生视图 API；`run_loop.rs` 的 task 接线只 emit `AgentRun` 事件，项目**没有可执行任务队列**。硬接进轮次边界只会变成「调用后丢结果」的空调用（§1 明令禁止）。`evaluate` 已被 `consume.rs` 生产消费 | `task/sched.rs:10-14,118`、`agent/run_loop.rs:325`、`task/consume.rs:105` |
-| Virtual Models / provider 级观测钩子 / per-model compaction overrides / 会话内条目树 | 真实未覆盖，但均需独立立项：Virtual Models 要逐请求路由 + sticky cache + 分支状态；provider 钩子要动两条推理调用点；compaction overrides 触碰事故驱动的阈值；条目树要改会话存储模型。本轮刻意不与其它改动混做 | `docs/pi-gap-analysis-2026-10.md` §12、`D:\develop\pi\packages\coding-agent\docs\virtual-models.md` |
+| ~~provider 级观测钩子~~ | **已接线**（2026-11-15，v1.0.575 后）：`HookEvent::ProviderRequest/Response` 只读 Observer，两条推理路径各接一对请求/响应，24 条接线契约中 4 条专属且经三条负向实证。**边界**：core 拿不到 HTTP headers/status，刻意不开放 header 改写；goal_gate / review / digest / 连通性探测等辅助调用未覆盖，不宣称完整；stdout wire 未变 | `docs/sdk.md` §4、`agent/hooks_sandbox.rs`、`scripts/check-wiring.ps1` |
+| Virtual Models / per-model compaction overrides / 会话内条目树 | 真实未覆盖，仍需独立立项：Virtual Models 要逐请求路由 + sticky cache + 分支状态；compaction overrides 触碰事故驱动的阈值；条目树要改会话存储模型。勿与传输层/存储迁移外的改动混做 | `docs/pi-gap-analysis-2026-10.md` §12、`D:\develop\pi\packages\coding-agent\docs\virtual-models.md` |
+| `HookEvent::default_mode()` 零生产调用 | **本轮新发现，未接线、勿当已生效**：全仓仅 `hooks/tests.rs` 调用；`parse_single_hook` 未指定 `mode` 时写死 `async_run: false`，`execute_hooks` 也只看 `async_run`，实际默认恒为 Gate。把 `effective_mode()` 最后一档改成 `event.default_mode()` 会改变 Observer 类 hook 的执行语义（可能让某些 deny 不再生效），属**行为变更**，须独立实测后再立；本轮只读性改由 `HookManager::observe` + SDK 净化保证，不依赖它 | `hooks/mod.rs:276,324`（`effective_mode` / `default_mode`）、`hooks/tests.rs` |
 
 ## 7. 对照 Pi 的口径
 

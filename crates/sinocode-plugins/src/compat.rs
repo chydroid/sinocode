@@ -7,7 +7,7 @@
 
 use crate::commands::SlashCommand;
 use crate::error::{PluginError, PluginResult};
-use crate::hooks::{Hook, HookEvent, HookType};
+use crate::hooks::{Hook, HookEvent, HookManager, HookType};
 use crate::resolution::{
     resolve_sourced, DotDir, ResolutionReport, ResourceKind, ResourceSource, Sourced,
 };
@@ -924,55 +924,24 @@ impl PluginCompatLayer {
         hooks
     }
 
-    /// 解析事件名（与 HookManager::parse_event_name 保持一致）
+    /// 解析事件名——**唯一权威源**是 `HookManager::parse_event_name`。
+    ///
+    /// 此处曾维护第二张硬编码表，新增 `HookEvent` 变体时两张表会各自漂移
+    /// （曾漏 `PostToolUseFailure` / `PostCompact` / `PermissionRequest` /
+    /// `PermissionDenied` / `PrepareNextTurn`），与 §1「新增符号要有真实接线」
+    /// 同类。兼容层只做配置格式适配，事件名解析统一委托。
     fn parse_event_name(&self, name: &str) -> Option<HookEvent> {
-        Some(match name {
-            "PreToolUse" => HookEvent::PreToolUse,
-            "PostToolUse" => HookEvent::PostToolUse,
-            "PostToolUseFailure" => HookEvent::PostToolUseFailure,
-            "ToolResult" => HookEvent::ToolResult,
-            "UserPromptSubmit" => HookEvent::UserPromptSubmit,
-            "PrepareRequest" => HookEvent::PrepareRequest,
-            "FinishTurn" => HookEvent::FinishTurn,
-            "Stop" => HookEvent::Stop,
-            "SessionStart" => HookEvent::SessionStart,
-            "SessionStop" => HookEvent::SessionStop,
-            "Notification" => HookEvent::Notification,
-            "SubagentStart" => HookEvent::SubagentStart,
-            "SubagentStop" => HookEvent::SubagentStop,
-            "TaskCompleted" => HookEvent::TaskCompleted,
-            "PreCompact" => HookEvent::PreCompact,
-            "PreCheckpoint" => HookEvent::PreCheckpoint,
-            "PostRewind" => HookEvent::PostRewind,
-            _ => return None,
-        })
+        HookManager::parse_event_name(name)
     }
 
     /// 解析单个 Hook 条目
     fn parse_hook_entry(&self, entry: HookEntry) -> PluginResult<Hook> {
-        let event = match entry.event.as_str() {
-            "PreToolUse" => HookEvent::PreToolUse,
-            "PostToolUse" => HookEvent::PostToolUse,
-            "ToolResult" => HookEvent::ToolResult,
-            "UserPromptSubmit" => HookEvent::UserPromptSubmit,
-            "Stop" => HookEvent::Stop,
-            "SessionStart" => HookEvent::SessionStart,
-            "SessionStop" => HookEvent::SessionStop,
-            "Notification" => HookEvent::Notification,
-            "SubagentStart" => HookEvent::SubagentStart,
-            "SubagentStop" => HookEvent::SubagentStop,
-            "TaskCompleted" => HookEvent::TaskCompleted,
-            "PreCompact" => HookEvent::PreCompact,
-            "PreCheckpoint" => HookEvent::PreCheckpoint,
-            "PostRewind" => HookEvent::PostRewind,
-            "PrepareRequest" => HookEvent::PrepareRequest,
-            "FinishTurn" => HookEvent::FinishTurn,
-            _ => {
-                return Err(PluginError::HookParseFailed {
-                    reason: format!("未知的 Hook 事件类型: {}", entry.event),
-                });
+        // 与 parse_event_name 共用唯一权威源，避免第三张事件名表。
+        let event = HookManager::parse_event_name(&entry.event).ok_or_else(|| {
+            PluginError::HookParseFailed {
+                reason: format!("未知的 Hook 事件类型: {}", entry.event),
             }
-        };
+        })?;
 
         // 兼容旧格式：command/script → 新格式 HookType::Command
         // 先计算 name，避免部分移动问题
@@ -2200,6 +2169,40 @@ mod tests {
             status_message: None,
         };
         assert!(layer.parse_hook_entry(entry).is_err());
+    }
+
+    /// 兼容层事件名解析必须委托唯一权威源：此前这里另有一张硬编码表，
+    /// 新增变体时两处各自漂移（曾漏 5 个事件）。两个解析入口都要覆盖。
+    #[test]
+    fn compat_hook_event_names_delegate_to_single_authority() {
+        let layer = PluginCompatLayer::new(PathBuf::from("/tmp"));
+        for (name, expected) in [
+            ("ProviderRequest", HookEvent::ProviderRequest),
+            ("ProviderResponse", HookEvent::ProviderResponse),
+            ("PostToolUseFailure", HookEvent::PostToolUseFailure),
+            ("PostCompact", HookEvent::PostCompact),
+            ("PermissionRequest", HookEvent::PermissionRequest),
+            ("PermissionDenied", HookEvent::PermissionDenied),
+            ("PrepareNextTurn", HookEvent::PrepareNextTurn),
+            ("SessionEnd", HookEvent::SessionStop),
+        ] {
+            assert_eq!(
+                layer.parse_event_name(name),
+                Some(expected.clone()),
+                "{name} 的兼容层解析结果应与 HookManager 一致"
+            );
+            let entry = HookEntry {
+                event: name.to_string(),
+                command: Some("echo ok".to_string()),
+                script: None,
+                matcher: None,
+                status_message: None,
+            };
+            assert!(
+                layer.parse_hook_entry(entry).is_ok(),
+                "{name} 应能被 parse_hook_entry 接受"
+            );
+        }
     }
 
     #[test]

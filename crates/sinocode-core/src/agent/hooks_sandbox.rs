@@ -17,6 +17,92 @@ pub enum SandboxVerdict {
 }
 
 impl AgentLoop {
+    // ── provider 级只读观测（对标 Pi before_provider_request / after_provider_response）──
+    //
+    // 边界（docs/sdk.md §4）：本项目 `ModelProvider` 在 core 层不暴露 HTTP
+    // headers / status，且下放 header 改写会允许插件篡改鉴权头，削弱沙箱与
+    // 审计。因此这里只观测**请求/响应元数据**，且派发走
+    // `HookManager::observe`（返回 ()，结果不可消费），插件无法拒绝推理、
+    // 改写请求、注入上下文。载荷刻意不含消息正文/工具参数/凭据。
+
+    /// provider 请求发出前触发 `HookEvent::ProviderRequest`（只读）
+    ///
+    /// `transport` 取 Models 层调用名（`chat_stream` / `chat` /
+    /// `route_and_chat_stream` / `route_and_chat`），`attempt` 区分流式回退与
+    /// mid-stream 重试产生的额外请求（Pi 的 retries 不重发 hook，这里如实
+    /// 逐次观测，便于定位重试风暴）。
+    pub(super) async fn observe_provider_request(
+        &self,
+        transport: &str,
+        request: &ChatRequest,
+        attempt: u32,
+    ) {
+        let Some(hook_manager) = self.state.hook_manager.as_ref() else {
+            return;
+        };
+        let observation = serde_json::json!({
+            "phase": "request",
+            "transport": transport,
+            "model": request.model.as_str(),
+            "stream": request.stream.unwrap_or(false),
+            "message_count": request.messages.len(),
+            "tool_count": request.tools.as_ref().map(|t| t.len()).unwrap_or(0),
+            "max_tokens": request.max_tokens,
+            "temperature": request.temperature,
+            "has_extended_thinking": request.extended_thinking.is_some(),
+            "attempt": attempt,
+            "turn_iteration": self.state.iteration,
+            "session_id": self.session_id.as_deref(),
+        });
+        let context = HookContext::new(HookEvent::ProviderRequest)
+            .with_turn_iteration(self.state.iteration as u32)
+            .with_session_id_opt(self.session_id.as_deref())
+            .with_provider_observation(observation);
+        let hm = hook_manager.read().await;
+        hm.observe(HookEvent::ProviderRequest, &context).await;
+    }
+
+    /// provider 响应返回后触发 `HookEvent::ProviderResponse`（只读）
+    ///
+    /// 流式路径在 `chat_stream` 拿到 stream 时触发（body 尚未消费，与 Pi
+    /// `after_provider_response` 同一时点）；失败分支同样触发，`ok=false` +
+    /// `error` 文本。`detail` 合并进载荷，由调用方按路径补充
+    /// `status` / `content_len` / `tool_call_count` / `finish_reason` 等。
+    pub(super) async fn observe_provider_response(
+        &self,
+        transport: &str,
+        request: &ChatRequest,
+        attempt: u32,
+        ok: bool,
+        started: std::time::Instant,
+        detail: serde_json::Value,
+    ) {
+        let Some(hook_manager) = self.state.hook_manager.as_ref() else {
+            return;
+        };
+        let mut observation = serde_json::json!({
+            "phase": "response",
+            "transport": transport,
+            "model": request.model.as_str(),
+            "ok": ok,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+            "attempt": attempt,
+            "turn_iteration": self.state.iteration,
+            "session_id": self.session_id.as_deref(),
+        });
+        if let (Some(obj), Some(extra)) = (observation.as_object_mut(), detail.as_object()) {
+            for (key, value) in extra {
+                obj.insert(key.clone(), value.clone());
+            }
+        }
+        let context = HookContext::new(HookEvent::ProviderResponse)
+            .with_turn_iteration(self.state.iteration as u32)
+            .with_session_id_opt(self.session_id.as_deref())
+            .with_provider_observation(observation);
+        let hm = hook_manager.read().await;
+        hm.observe(HookEvent::ProviderResponse, &context).await;
+    }
+
     /// P0-1：请求发送前触发 PrepareRequest 钩子
     ///
     /// Gate 模式钩子可：
@@ -301,6 +387,7 @@ impl AgentLoop {
                 file_path: None,
                 turn_iteration: None,
                 turn_stats: None,
+                provider_observation: None,
             };
             // R12-DEEP-008: 限制读锁作用域到 execute_hooks 调用块。
             // 注意：execute_hooks 是 &self 方法，调用期间读锁会跨 await 持有
@@ -934,6 +1021,7 @@ impl AgentLoop {
                 file_path: None,
                 turn_iteration: None,
                 turn_stats: None,
+                provider_observation: None,
             };
             // R12-DEEP-008: 限制读锁作用域到 execute_hooks 调用块。
             // 注意：execute_hooks 是 &self 方法，调用期间读锁会跨 await 持有
@@ -966,6 +1054,7 @@ impl AgentLoop {
                 file_path: None,
                 turn_iteration: None,
                 turn_stats: None,
+                provider_observation: None,
             };
             // R12-DEEP-008: 限制读锁作用域到 execute_hooks 调用块。
             // 注意：execute_hooks 是 &self 方法，调用期间读锁会跨 await 持有
@@ -999,6 +1088,7 @@ impl AgentLoop {
             file_path: None,
             turn_iteration: None,
             turn_stats: None,
+            provider_observation: None,
         };
         let results = {
             let hm = hook_manager.read().await;

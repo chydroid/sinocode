@@ -176,7 +176,12 @@ impl WasmExtension {
                 }
             };
 
-        let wit_event = to_wit_event(event.clone());
+        // WIT 未定义 provider 观测事件。折叠到任何现有变体都会让 guest 把
+        // 只读观测误认成可改写的 PrepareRequest / FinishTurn，因此直接不派发
+        //（边界见 docs/sdk.md §4）；进程内 Rust 扩展不受此限制。
+        let Some(wit_event) = to_wit_event(event.clone()) else {
+            return ExtensionHookOutcome::Silent;
+        };
         let wit_ctx = to_wit_context(&context);
         match bindings
             .sinocode_extension_hooks()
@@ -436,8 +441,8 @@ fn ctx_turn(event: HookEvent, turn: Option<u32>, session_id: Option<&str>) -> Ho
     context
 }
 
-fn to_wit_event(event: HookEvent) -> WasmHookEvent {
-    match event {
+fn to_wit_event(event: HookEvent) -> Option<WasmHookEvent> {
+    let wit = match event {
         HookEvent::PreToolUse => WasmHookEvent::PreToolUse,
         HookEvent::PostToolUse => WasmHookEvent::PostToolUse,
         // WIT 尚无 ToolResult 变体：折叠到 post_tool_use 通道，与
@@ -462,7 +467,10 @@ fn to_wit_event(event: HookEvent) -> WasmHookEvent {
         HookEvent::PostRewind => WasmHookEvent::PostRewind,
         HookEvent::PermissionRequest => WasmHookEvent::PermissionRequest,
         HookEvent::PermissionDenied => WasmHookEvent::PermissionDenied,
-    }
+        // 只读观测事件没有 WIT 变体；不折叠、不派发（run 里提前返回 Silent）。
+        HookEvent::ProviderRequest | HookEvent::ProviderResponse => return None,
+    };
+    Some(wit)
 }
 
 fn opt_json(v: Option<&serde_json::Value>) -> Option<String> {

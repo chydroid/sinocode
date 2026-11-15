@@ -1865,6 +1865,7 @@ impl AgentLoop {
                 file_path: None,
                 turn_iteration: None,
                 turn_stats: None,
+                provider_observation: None,
             };
             // R12-DEEP-008: 限制读锁作用域到 execute_hooks 调用块。
             // 注意：execute_hooks 是 &self 方法，调用期间读锁会跨 await 持有
@@ -2243,6 +2244,7 @@ impl AgentLoop {
                 file_path: None,
                 turn_iteration: None,
                 turn_stats: None,
+                provider_observation: None,
             };
             let hm = hook_manager.read().await;
             hm.execute_hooks(HookEvent::PostCompact, &context).await;

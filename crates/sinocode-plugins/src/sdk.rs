@@ -123,6 +123,29 @@ pub trait Extension: Send + Sync {
         ExtensionHookOutcome::Silent
     }
 
+    // === provider 请求/响应观测（只读）===
+
+    /// provider 请求发出前（只读观测）
+    ///
+    /// `observation` 只含元数据，字段表见 `docs/sdk.md` §4。返回值一律被
+    /// 分发层净化丢弃：观测事件不能拒绝推理、改写请求或注入上下文。
+    async fn provider_request(
+        &self,
+        _observation: &serde_json::Value,
+        _session_id: Option<&str>,
+    ) -> ExtensionHookOutcome {
+        ExtensionHookOutcome::Silent
+    }
+
+    /// provider 响应返回后、流被消费前（只读观测）
+    async fn provider_response(
+        &self,
+        _observation: &serde_json::Value,
+        _session_id: Option<&str>,
+    ) -> ExtensionHookOutcome {
+        ExtensionHookOutcome::Silent
+    }
+
     // === 会话与轮次 ===
 
     /// 会话启动（`source`：startup / resume 等，与 `HookContext` 现有语义一致）
@@ -277,7 +300,7 @@ impl ExtensionRegistry {
             .len()
     }
 
-    /// 空表判断（`HookManager::execute_hooks` 的零开销快路径）
+    /// 空表判断（`execute_hooks` / `observe` 热路径的零开销预检）
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -352,6 +375,10 @@ impl ExtensionRegistry {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        // 只读观测事件：typed 方法仍会被调用（观测发生），但任何非 Silent
+        // outcome 都在此净化丢弃，不再折叠成 HookResult。加上 HookManager::observe
+        // 的类型级「返回 ()」，只读是两层保证，不依赖宿主"记得忽略结果"。
+        let read_only = event.is_read_only_observer();
         let mut results = Vec::new();
         for ext in extensions {
             let id = ext.id().to_string();
@@ -362,9 +389,18 @@ impl ExtensionRegistry {
                 Ok(outcome) => match outcome {
                     ExtensionHookOutcome::Silent => {}
                     other => {
-                        let mut r = other.into_hook_result();
-                        r.hook_name = format!("ext:{}", id);
-                        results.push(r);
+                        if read_only {
+                            tracing::debug!(
+                                "扩展 '{}' 在只读观测事件 {:?} 返回 {:?}，已净化丢弃",
+                                id,
+                                event,
+                                other
+                            );
+                        } else {
+                            let mut r = other.into_hook_result();
+                            r.hook_name = format!("ext:{}", id);
+                            results.push(r);
+                        }
                     }
                 },
                 Err(panic_payload) => {
@@ -558,6 +594,26 @@ async fn dispatch_one(
                     .tool_result
                     .as_ref()
                     .unwrap_or(&serde_json::Value::Null),
+            )
+            .await
+        }
+        HookEvent::ProviderRequest => {
+            ext.provider_request(
+                context
+                    .provider_observation
+                    .as_ref()
+                    .unwrap_or(&serde_json::Value::Null),
+                session_id,
+            )
+            .await
+        }
+        HookEvent::ProviderResponse => {
+            ext.provider_response(
+                context
+                    .provider_observation
+                    .as_ref()
+                    .unwrap_or(&serde_json::Value::Null),
+                session_id,
             )
             .await
         }

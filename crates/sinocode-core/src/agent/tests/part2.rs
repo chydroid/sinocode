@@ -5695,3 +5695,115 @@ async fn test_tool_result_hooks_no_manager_is_identity() {
         .await;
     assert_eq!(out.content.as_deref(), Some("keep"));
 }
+
+// =========================================================================
+// provider 级只读观测：两条推理路径的真实接线实证
+//   §1 要求「每个接线点补一条能证明调用发生的测试」。主循环
+//   (stream_inference.rs) 与子代理单轮 (run_single.rs::infer_stream) 是两条
+//   独立路径，各一条。接线门禁再从脚本侧防这两处被误删。
+// =========================================================================
+
+type Counter = Arc<std::sync::atomic::AtomicUsize>;
+type TransportLog = Arc<std::sync::Mutex<Vec<String>>>;
+
+struct ProviderObservationRecorder {
+    requests: Counter,
+    responses: Counter,
+    transports: TransportLog,
+}
+
+#[async_trait::async_trait]
+impl sinocode_plugins::sdk::Extension for ProviderObservationRecorder {
+    fn id(&self) -> &str {
+        "provider-observation-recorder"
+    }
+    async fn provider_request(
+        &self,
+        observation: &serde_json::Value,
+        _session_id: Option<&str>,
+    ) -> sinocode_plugins::sdk::ExtensionHookOutcome {
+        assert_eq!(observation["phase"], "request");
+        assert!(observation.get("message_count").is_some());
+        assert!(
+            observation.get("messages").is_none(),
+            "观测载荷不得携带消息正文"
+        );
+        if let Some(t) = observation["transport"].as_str() {
+            self.transports.lock().unwrap().push(t.to_string());
+        }
+        self.requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        sinocode_plugins::sdk::ExtensionHookOutcome::Silent
+    }
+    async fn provider_response(
+        &self,
+        observation: &serde_json::Value,
+        _session_id: Option<&str>,
+    ) -> sinocode_plugins::sdk::ExtensionHookOutcome {
+        assert_eq!(observation["phase"], "response");
+        assert!(observation.get("elapsed_ms").is_some());
+        assert!(
+            observation.get("messages").is_none(),
+            "观测载荷不得携带消息正文"
+        );
+        self.responses
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        sinocode_plugins::sdk::ExtensionHookOutcome::Silent
+    }
+}
+
+/// 装好记录型扩展的 AgentLoop（MockProvider 只实现 `chat`，未实现 `chat_stream`）
+fn provider_observed_agent() -> (AgentLoop, Counter, Counter, TransportLog) {
+    let requests: Counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let responses: Counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let transports: TransportLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hm = sinocode_plugins::hooks::HookManager::new();
+    assert!(hm.register_extension(Arc::new(ProviderObservationRecorder {
+        requests: requests.clone(),
+        responses: responses.clone(),
+        transports: transports.clone(),
+    })));
+    let mut agent = create_test_agent(MockProvider::new_with_text_response("好"));
+    agent.set_hook_manager(Arc::new(tokio::sync::RwLock::new(hm)));
+    (agent, requests, responses, transports)
+}
+
+#[tokio::test]
+async fn main_inference_path_emits_paired_provider_observations() {
+    let (mut agent, requests, responses, transports) = provider_observed_agent();
+    let request = ChatRequest::new("mock-model", vec![ChatMessage::user("你好")]);
+    let result = agent.try_stream_inference(request).await;
+    assert!(
+        result.is_ok(),
+        "MockProvider 不支持流式时应回退非流式并成功: {:?}",
+        result.err()
+    );
+    // 一次 chat_stream（UnsupportedFeature）+ 一次 chat 回退：两次独立请求，
+    // 每次都要有配对的响应观测，缺一路都会让插件看到半截请求链。
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(responses.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let log = transports.lock().unwrap().clone();
+    assert!(log.iter().any(|t| t == "chat_stream"));
+    assert!(log.iter().any(|t| t == "chat"));
+}
+
+#[tokio::test]
+async fn single_turn_inference_path_emits_paired_provider_observations() {
+    let (mut agent, requests, responses, transports) = provider_observed_agent();
+    let request = ChatRequest::new("mock-model", vec![ChatMessage::user("你好")]);
+    // 子代理单轮不走 stream_inference.rs；MockProvider 无流式支持会返回 Err，
+    // 但失败分支同样必须发出响应观测（否则运维看不到失败）。
+    let _ = agent.infer_stream(request).await;
+    assert_eq!(
+        requests.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "第二条推理路径必须独立发出请求观测"
+    );
+    assert_eq!(
+        responses.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "失败路径也必须发出响应观测"
+    );
+    let log = transports.lock().unwrap().clone();
+    assert!(log.iter().any(|t| t == "chat_stream"));
+}

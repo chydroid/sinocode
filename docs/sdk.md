@@ -103,6 +103,37 @@ WIT 接口并独立立项；`extension-wasm` 默认关闭，进程内 Rust 扩�
 > `extension-wasm` feature 默认关闭是**有意决策**（wasmtime 编译增量约 20MB）。
 > 发布二进制默认不含 WASM 扩展；编译期 Rust 扩展不受此限制。
 
+### provider 级只读观测（`HookEvent::ProviderRequest` / `ProviderResponse`）
+
+对标 Pi `before_provider_headers` / `before_provider_request` / `after_provider_response`
+（`packages/coding-agent/docs/extensions.md:846-897`）的**观测面**，但刻意**不照搬其
+改写能力**：Pi 允许 handler 原地改 `event.headers`、替换 payload；本项目
+`ModelProvider::chat_stream` 在 core 层只返回 `ModelResult<Box<dyn Stream<...>>>`
+（`crates/sinocode-models/src/provider/transport.rs:780`），不暴露 HTTP headers / status，
+而下放 header 改写会让插件删改鉴权头、绕过沙箱与审计。因此本事件**只读**，
+载荷只含元数据，不含消息正文、工具参数与任何凭据。
+
+| 项 | 约定 |
+|---|---|
+| 事件 | `ProviderRequest`（请求发出前）、`ProviderResponse`（响应到达、流被消费前；失败分支同样触发，`ok=false`）。默认 `HookMode::Observer` |
+| 触发点 | **两条**独立推理路径：`stream_inference.rs` 的 `try_stream_inference`（`chat_stream` + 非流式回退 `chat`）、`try_route_stream_inference`（`route_and_chat_stream`）、`try_route_non_stream_inference`（`route_and_chat`）；以及 `run_single.rs::infer_stream`（子代理单轮，含 mid-stream retry）。每处请求/响应成对，接线门禁 24 条中有 4 条专属契约 |
+| 载荷 | `HookContext.provider_observation`（None 时不出现在 command hook stdin JSON 里）：`phase` / `transport` / `model` / `stream` / `message_count` / `tool_count` / `max_tokens` / `temperature` / `has_extended_thinking` / `attempt` / `turn_iteration` / `session_id`；响应另带 `ok` / `elapsed_ms`，并按路径附加 `status`（`stream_started` / `completed` / `error`）、`error` / `content_len` / `tool_call_count` / `finish_reason` |
+| 一等扩展 | typed 方法 `provider_request(observation, session_id)` / `provider_response(observation, session_id)`，默认 `Silent` |
+| 只读保证 | ① `HookManager::observe` 返回 `()`（宿主无从消费 `proceed` / `modified_input` / `additional_context`）；② `ExtensionRegistry::dispatch` 对只读事件的非 `Silent` outcome 直接净化丢弃。Gate 事件误用 `observe` 会 **fail-closed 拒绝派发**，避免「调用后丢结果」让审批静默失效 |
+| 开销 | 无配置且无扩展时，`observe` 热路径预检直接返回，零载荷序列化 |
+| 配置 | 事件名 `ProviderRequest` / `ProviderResponse` 可在 `hooks.json` 与 `.claude`/`.sinocode` settings.json 中使用；兼容层与 `HookManager` 共用**唯一**事件名解析源 |
+| WASM 边界 | WIT 未定义这两个事件，`to_wit_event` 返回 `None` 并**不派发**给 WASM 扩展。刻意不折叠到 `PrepareRequest`（会让 guest 把只读观测误认成可改写请求）。要支持需扩 WIT 并独立立项；进程内 Rust 扩展不受此限制 |
+
+**未覆盖范围（不宣称完整）**：`goal_gate.rs` / `review.rs` / `context/digest.rs` /
+`subagent/impl_loop.rs` / `builder.rs` 的连通性探测等辅助 provider 调用是独立组件、
+不属于每轮推理主循环，本轮未接观测。想全覆盖需逐一评估是否携带 `hook_manager`
+并独立立项。
+
+**wire 未变**：本轮只加插件侧 hook 事件，未新增 `AgentStreamEvent` /
+`HeadlessEvent` / `RpcOutbound` 变体，故 [rpc.md](rpc.md) 与 [json.md](json.md)
+的 stdout 契约无变更（`HookContext` 是 command hook 的 stdin 契约，不是 RPC/JSONL
+行协议）。这也是 §6「刻意保持 wire 稳定」的延续。
+
 ## 5. 与 Pi SDK 的差距（留档）
 
 Pi 提供 `createAgentSession()` / `AgentSession` / `RpcClient` 的 TS SDK、

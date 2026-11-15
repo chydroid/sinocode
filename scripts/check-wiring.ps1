@@ -184,6 +184,22 @@ $contracts = @(
     @{
         id = 'reload-lifecycle-reason'; needle = 'reason=reload'; minFiles = 1
         note = '热重载必须按 SessionStop → 重建 → SessionStart 通知扩展，并带上与 startup/resume 可区分的 reason'
+    },
+    @{
+        id = 'provider-observation-request'; needle = '.observe_provider_request('; minFiles = 2
+        note = 'provider 请求观测必须同时接在 stream_inference.rs（主循环）与 run_single.rs::infer_stream（子代理单轮），缺一路即插件只看到半截请求链'
+    },
+    @{
+        id = 'provider-observation-response'; needle = '.observe_provider_response('; minFiles = 2
+        note = 'provider 响应观测与请求观测成对；两条推理路径的成功/失败/流式回退分支都要接，缺一路会漏掉失败观测'
+    },
+    @{
+        id = 'provider-observation-readonly-dispatch'; needle = 'hm.observe('; minFiles = 1
+        note = '观测派发必须走 HookManager::observe（返回 ()），退回 execute_hooks 会让宿主拿到可改写的 HookResult'
+    },
+    @{
+        id = 'provider-observation-readonly-guard'; needle = 'is_read_only_observer('; minFiles = 2
+        note = '只读判定要有唯一权威源且被 SDK 分发层消费（hooks/mod.rs 定义 + sdk.rs 净化），避免「文档说只读、实现却能 deny」'
     }
 )
 

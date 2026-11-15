@@ -33,8 +33,20 @@ impl AgentLoop {
         );
 
         // 尝试流式推理
+        self.observe_provider_request("chat_stream", &request, 0)
+            .await;
         match self.provider.chat_stream(request.clone()).await {
             Ok(stream) => {
+                // 与 Pi `after_provider_response` 同一时点：响应已到、body 未消费。
+                self.observe_provider_response(
+                    "chat_stream",
+                    &request,
+                    0,
+                    true,
+                    lifecycle_start,
+                    serde_json::json!({ "status": "stream_started" }),
+                )
+                .await;
                 let connect_elapsed = lifecycle_start.elapsed();
                 info!(
                     "[stream_lifecycle] https_connected elapsed_ms={} model={}",
@@ -60,12 +72,41 @@ impl AgentLoop {
                     stream_err
                 );
                 debug!("流式推理不可用（{}），回退到非流式", stream_err);
-                let response = self.provider.chat(request).await.map_err(|e| {
-                    CoreError::ModelError(format!(
-                        "流式推理失败: {}; 非流式回退也失败: {}",
-                        stream_err, e
-                    ))
-                })?;
+                self.observe_provider_response(
+                    "chat_stream",
+                    &request,
+                    0,
+                    false,
+                    lifecycle_start,
+                    serde_json::json!({
+                        "status": "error",
+                        "error": stream_err.to_string(),
+                    }),
+                )
+                .await;
+                // 非流式回退是**另一次** provider 请求，观测必须成对再发一次。
+                self.observe_provider_request("chat", &request, 1).await;
+                let response = match self.provider.chat(request.clone()).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.observe_provider_response(
+                            "chat",
+                            &request,
+                            1,
+                            false,
+                            lifecycle_start,
+                            serde_json::json!({
+                                "status": "error",
+                                "error": e.to_string(),
+                            }),
+                        )
+                        .await;
+                        return Err(CoreError::ModelError(format!(
+                            "流式推理失败: {}; 非流式回退也失败: {}",
+                            stream_err, e
+                        )));
+                    }
+                };
 
                 let choice = response
                     .choices
@@ -77,6 +118,20 @@ impl AgentLoop {
                 let tool_calls = choice.message.tool_calls.unwrap_or_default();
                 let usage = Some(response.usage);
                 let finish_reason = Some(choice.finish_reason);
+                self.observe_provider_response(
+                    "chat",
+                    &request,
+                    1,
+                    true,
+                    lifecycle_start,
+                    serde_json::json!({
+                        "status": "completed",
+                        "content_len": content.len(),
+                        "tool_call_count": tool_calls.len(),
+                        "finish_reason": &finish_reason,
+                    }),
+                )
+                .await;
 
                 // v1.0.557：非流式回退同样要透出思考——此前 thinking 既不发
                 // Thinking 事件也不随助手消息持久化，推理模型走这条回退时整轮
@@ -149,15 +204,39 @@ impl AgentLoop {
             .as_ref()
             .ok_or_else(|| CoreError::Internal("路由器未设置".to_string()))?;
 
+        let started = std::time::Instant::now();
+        self.observe_provider_request("route_and_chat_stream", &request, 0)
+            .await;
         match router
             .route_and_chat_stream(user_input, request.clone())
             .await
         {
             Ok(stream) => {
+                self.observe_provider_response(
+                    "route_and_chat_stream",
+                    &request,
+                    0,
+                    true,
+                    started,
+                    serde_json::json!({ "status": "stream_started" }),
+                )
+                .await;
                 debug!("使用路由流式推理");
                 self.collect_stream(stream).await
             }
             Err(stream_err) => {
+                self.observe_provider_response(
+                    "route_and_chat_stream",
+                    &request,
+                    0,
+                    false,
+                    started,
+                    serde_json::json!({
+                        "status": "error",
+                        "error": stream_err.to_string(),
+                    }),
+                )
+                .await;
                 // R12-F17: 保留原始流式错误，避免丢失诊断信息
                 debug!("路由流式推理不可用（{}），回退到路由非流式", stream_err);
                 self.try_route_non_stream_inference(user_input, request)
@@ -191,10 +270,33 @@ impl AgentLoop {
             .as_ref()
             .ok_or_else(|| CoreError::Internal("路由器未设置".to_string()))?;
 
-        let response = router
-            .route_and_chat(user_input, request)
-            .await
-            .map_err(|e| CoreError::ModelError(format!("{}", e)))?;
+        let started = std::time::Instant::now();
+        self.observe_provider_request("route_and_chat", &request, 0)
+            .await;
+        let response = match router.route_and_chat(user_input, request.clone()).await {
+            Ok(r) => r,
+            Err(e) => {
+                self.observe_provider_response(
+                    "route_and_chat",
+                    &request,
+                    0,
+                    false,
+                    started,
+                    serde_json::json!({ "status": "error", "error": e.to_string() }),
+                )
+                .await;
+                return Err(CoreError::ModelError(format!("{}", e)));
+            }
+        };
+        self.observe_provider_response(
+            "route_and_chat",
+            &request,
+            0,
+            true,
+            started,
+            serde_json::json!({ "status": "completed" }),
+        )
+        .await;
 
         let thinking = response.thinking;
         let usage = Some(response.usage);
