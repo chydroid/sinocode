@@ -6,6 +6,84 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.574] — 2026-11-15
+
+### MCP Server 侧：声明并下发工具表变更通知
+
+- **能力声明**：`--mcp-server` 处理 `initialize` 时 `capabilities.tools.listChanged`
+  由 `false` 改为 `true`。此前它持有动态 registry 却声明不支持变更通知，客户端只能
+  重启连接才会重新 `tools/list`。
+- **代次来源**：`ToolRegistry` 新增 `tool_list_generation()`，只在**会改变 `all()`
+  结果**的写路径递增（注册、注销活跃工具、延迟工具装载、清空、MCP 工具展开/注销）。
+  只改延迟池或只改按需目录不计——它们不改变 `tools/list` 的输出，递增只会制造虚假
+  通知。3 条单测逐点覆盖，含「失败的同名注册」与「重复刷新同一 MCP 服务器」必须
+  不递增。
+- **下发时机**：`run()` 拆出可注入 I/O 的 `pub serve(reader, writer)`，stdio 单流下
+  只在**每条响应写完之后**比对代次并补发一条
+  `notifications/tools/list_changed`。四个约束：握手完成前不发、代次没变不重复发、
+  多次连续变更合并为一条、通知不带 `id`（否则客户端会当响应匹配）。构造时以当时
+  代次为基线，避免 `ToolRegistry::default()` 注册内置工具后握手即误报。
+- **已知限制**（不宣称实时）：stdio 仍无独立读取任务，服务**空闲**时自身工具表变化
+  要等下一条请求才会被观察并下发。严格实时需「常驻 reader + 请求/响应分发器」，
+  属传输层重构，已记入 `AGENTS.md` §6 待办。
+
+### 补齐 `--mcp-server` 漏掉的扩展工具装配点
+
+- 此前该分支用 `McpServer::new()` 自建一个只有 builtin 的 registry，是 SDK/WASM
+  一等扩展工具接线漏掉的第 6 个入口：外部 Agent 看到的能力集与 REPL / headless /
+  RPC / server / GUI 不一致。现改为装配 `PluginRuntime` + 共享 registry/executor，
+  经 `McpServer::with_executor` 构造，并同时注册宿主扩展声明的自定义工具。
+- 接线门禁 11 → 15 条。新增 `mcp-server-assembled-registry`：把构造方式退回
+  `McpServer::new()` 会直接 exit 1（已实证）。其余三条钉住代次读取、能力声明与
+  trajectory 读取入口。
+
+### 新增 MCP Server 协议门禁（离线、真实 NDJSON）
+
+- `crates/sinocode-tools/tests/mcp_server_protocol.rs`：用 `tokio::io::duplex` 驱动
+  生产 `serve()`，3 个用例在真实逐行流上断言能力声明、握手前不发、响应之后发、
+  不重复、多次变更合并、以及重拉 `tools/list` 能看到新工具。
+- 断言刻意不用「超时即无输出」（取消 `read_line` 有 cancel-safety 隐患），改为
+  「再发一条请求，下一行必须是它的响应」——多推或提前推都会让断言变红。`recv`
+  另有 5s 保护：错误实现快速失败，不会把套件挂死（负向实证实测 5.01s 内 3/3 失败）。
+- CI 的 Test job 增加显式 step，日志里可直接看到判定结果。
+
+### trajectory 补只读导出
+
+- `trajectory.rs` 此前**只写不读**：审计流只落盘，没有任何导出入口，只能手工 `cat`。
+  新增 `session_path()` 与 `read_session()`：坏行（崩溃截断的半行 JSON）跳过并 warn，
+  不让一行坏数据废掉整个文件；文件不存在返回空表而非错误。
+- CLI 新增 `sinocode session trajectory <会话ID>`，支持 `--kind` 过滤、
+  `--limit`（默认最近 100 条，0 = 全部）、`--json`（原始 JSONL，便于 `jq`）。
+  只读视图，不改动轨迹文件。
+
+### 清理与工程治理
+
+- 删除两个自述孤岛模块：`context_selector.rs`（592 行）与 `swarm.rs`（957 行）。
+  全仓核实除 `lib.rs` 的 `pub mod` 与一条 `pub use` 重导出外零生产引用；
+  `protocol.rs::SwarmMemberStatus` 是独立枚举；`regex` / `chrono` 等依赖仍被其它
+  模块使用，无孤儿依赖。
+- 接线门禁升级为**零引用棘轮**：新增未接线的 `pub mod` 由「仅警告」改为 exit 1，
+  必须接线或人工核实后 `-UpdateBaseline` 显式登记。构建引用文本时排除整行注释
+  ——旧版曾被 `swarm.rs` 文件头「均未调用任何 `swarm::` API」这句自述骗过，957 行
+  孤岛因此没进台账。负向实证：临时新增只有注释自指的模块，门禁 exit 1 并精确列出；
+  撤销后恢复通过。基线 31 → 30 项。
+- CI 新增 `Reproducible Dependencies` job：锁文件入库校验、
+  `cargo metadata --locked`（完整解析）、`cargo check --locked --workspace --lib`。
+  实证发现 `--no-deps` 会跳过锁文件校验、未被引用的 workspace 依赖声明也不触发，
+  故固定用完整解析口径。
+- 新增 `SECURITY.md`：漏洞报告渠道、数据/权限/MCP/扩展边界、依赖策略与已知限制。
+
+### 验证
+
+- `cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、
+  `cargo clippy --workspace --all-targets -- -D warnings` 全 0。
+- `cargo test --workspace`：**42 套件 / 4615 passed / 0 failed**。
+- MCP conformance 11 scenario·41 checks 通过；server 协议门禁 3 passed；
+  `extension-wasm` feature 10 passed；offline evals 通过；`cargo metadata --locked`
+  通过。
+- 接线门禁 15 条契约 + 零引用棘轮 30/30 通过。
+- 前端：`typecheck` 0、`vitest` 37 文件 / **472 passed + 1 skipped**。
+
 ## [1.0.573] — 2026-11-14
 
 ### 品牌：屏幕脸重做为「站着的小机器人」（可爱化）
