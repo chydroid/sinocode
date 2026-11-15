@@ -877,3 +877,81 @@ async fn handler_tool_timeout_terminates_like_subprocess_path() {
     assert!(!result.success, "超时应转为失败");
     assert!(result.error.as_deref().unwrap_or("").contains("超时"));
 }
+
+// =============================================================================
+// 活跃工具表变更代次（MCP server 下发 tools/list_changed 的依据）
+// =============================================================================
+
+#[test]
+fn tool_list_generation_tracks_register_unregister_and_clear() {
+    let registry = ToolRegistry::new();
+    assert_eq!(registry.tool_list_generation(), 0, "空表起始代次为 0");
+
+    registry.register(simple_tool("alpha", false)).unwrap();
+    assert_eq!(registry.tool_list_generation(), 1, "register 必须递增");
+
+    // 失败的注册没有改变工具表，不得制造虚假通知
+    assert!(registry.register(simple_tool("alpha", false)).is_err());
+    assert_eq!(registry.tool_list_generation(), 1);
+
+    registry.unregister("alpha").unwrap();
+    assert_eq!(registry.tool_list_generation(), 2, "unregister 必须递增");
+
+    registry.clear();
+    assert_eq!(registry.tool_list_generation(), 3, "clear 必须递增");
+}
+
+#[test]
+fn tool_list_generation_ignores_deferred_pool_only_changes() {
+    let registry = ToolRegistry::new();
+    registry.register(simple_tool("lazy", true)).unwrap();
+    assert_eq!(
+        registry.tool_list_generation(),
+        0,
+        "延迟池不进 all()，tools/list 结果没变，不应通知"
+    );
+
+    assert!(registry.take_deferred("lazy").is_some());
+    assert_eq!(registry.tool_list_generation(), 1, "装载进活跃表才递增");
+
+    registry.register(simple_tool("lazy2", true)).unwrap();
+    let before = registry.tool_list_generation();
+    registry.unregister("lazy2").unwrap();
+    assert_eq!(
+        registry.tool_list_generation(),
+        before,
+        "只注销延迟工具不改变 tools/list，也不应通知"
+    );
+}
+
+#[test]
+fn tool_list_generation_tracks_mcp_lifecycle() {
+    let mk = |n: &str| crate::mcp::McpTool {
+        name: n.to_string(),
+        description: "MCP 测试工具".to_string(),
+        input_schema: serde_json::json!({"type": "object"}),
+    };
+    let registry = ToolRegistry::new();
+
+    // 首次进按需目录会顺带注册 search_tools（活跃表变更），之后再进目录是 no-op
+    registry.register_mcp_tools_deferred(vec![mk("remote")], "srv");
+    let after_catalog = registry.tool_list_generation();
+    assert!(after_catalog > 0, "search_tools 进活跃表应被计入");
+
+    // 重复刷新同一服务器：目录替换但不改活跃表，代次不动（避免虚假通知）
+    registry.register_mcp_tools_deferred(vec![mk("remote")], "srv");
+    assert_eq!(registry.tool_list_generation(), after_catalog);
+
+    // 展开服务器 → 工具进活跃表
+    assert!(registry.expand_mcp_server("srv").is_some());
+    assert_eq!(registry.tool_list_generation(), after_catalog + 1);
+
+    // 注销服务器 → 工具离开活跃表
+    registry.unregister_mcp_tools("srv");
+    assert_eq!(registry.tool_list_generation(), after_catalog + 2);
+
+    // 注销不存在的服务器不得递增
+    let before = registry.tool_list_generation();
+    registry.unregister_mcp_tools("ghost");
+    assert_eq!(registry.tool_list_generation(), before);
+}

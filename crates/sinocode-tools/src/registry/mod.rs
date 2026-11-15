@@ -61,6 +61,14 @@ pub struct ToolRegistry {
     /// （接受一次有意识的 prompt-cache miss）。
     deferred_generation: AtomicU64,
 
+    /// 活跃工具表（`all()`，即 MCP `tools/list` 的结果）的变更代次。
+    ///
+    /// 与 `deferred_generation` 语义不同：后者只表示「延迟工具被装载」，
+    /// 本计数器表示**对外可见的工具列表内容变了**，MCP server 据此下发
+    /// `notifications/tools/list_changed`。只改延迟池、只改按需目录的操作
+    /// 不递增（它们不改变 `tools/list` 的结果），避免虚假通知。
+    tools_generation: AtomicU64,
+
     /// 会话中途上线的工具名（按上线顺序，去重）
     ///
     /// v1.0.454（输入缓存优化）：延迟工具装载、MCP 工具（含懒连接）注册时登记。
@@ -110,6 +118,7 @@ impl ToolRegistry {
             tools: RwLock::new(HashMap::new()),
             deferred: RwLock::new(HashMap::new()),
             deferred_generation: AtomicU64::new(0),
+            tools_generation: AtomicU64::new(0),
             late_arrivals: RwLock::new(Vec::new()),
             activated_deferred: RwLock::new(Vec::new()),
             category_index: RwLock::new(HashMap::new()),
@@ -117,6 +126,21 @@ impl ToolRegistry {
             mcp_expanded: RwLock::new(Vec::new()),
             handlers: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// 活跃工具表当前代次。
+    ///
+    /// 消费者（MCP server）记下自己上次下发通知时的代次，只要当前值更大，
+    /// 就说明 `tools/list` 的结果与客户端缓存不一致，需要发
+    /// `notifications/tools/list_changed`。用代次而非列表指纹，是为了让
+    /// 「重复注册同一工具后内容没变」这类 no-op 不触发虚假通知。
+    pub fn tool_list_generation(&self) -> u64 {
+        self.tools_generation.load(Ordering::SeqCst)
+    }
+
+    /// 标记活跃工具表已变更。所有会改变 `all()` 结果的写路径都必须调用。
+    fn bump_tool_list_generation(&self) {
+        self.tools_generation.fetch_add(1, Ordering::SeqCst);
     }
 
     /// 登记会话中途上线的工具名（已登记则保持原位置不动）
@@ -212,6 +236,7 @@ impl ToolRegistry {
             .push(name.clone());
 
         self.deferred_generation.fetch_add(1, Ordering::SeqCst);
+        self.bump_tool_list_generation();
         // v1.0.454：登记为「中途上线」，visible_to_llm 会把它追加在尾部，
         // 不扰动既有工具的相对顺序（保前缀缓存）。
         self.mark_late_arrival(&name);
@@ -322,6 +347,7 @@ impl ToolRegistry {
 
         tools.insert(name.clone(), tool);
         drop(tools); // 释放写锁，避免同时持有两把写锁
+        self.bump_tool_list_generation();
 
         self.category_index
             .write()
@@ -359,6 +385,7 @@ impl ToolRegistry {
             .unwrap_or_else(|e| e.into_inner())
             .remove(name)
         {
+            // 延迟池不进 `all()`，工具表对外结果不变，只递增 deferred 代次。
             self.deferred_generation.fetch_add(1, Ordering::SeqCst);
             tracing::debug!("注销延迟工具: {}", name);
             return Ok(tool);
@@ -370,6 +397,7 @@ impl ToolRegistry {
                 .remove(name)
                 .ok_or_else(|| ToolError::ToolNotFound(name.to_string()))?
         };
+        self.bump_tool_list_generation();
 
         // 从分类索引中移除
         if let Some(names) = self
@@ -607,6 +635,7 @@ impl ToolRegistry {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.deferred_generation.fetch_add(1, Ordering::SeqCst);
+        self.bump_tool_list_generation();
         self.category_index
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -729,6 +758,7 @@ impl ToolRegistry {
         }
         if !activated.is_empty() {
             self.deferred_generation.fetch_add(1, Ordering::SeqCst);
+            self.bump_tool_list_generation();
         }
         activated
     }
@@ -1012,10 +1042,12 @@ impl ToolRegistry {
                 .collect()
         };
 
+        let mut removed = 0usize;
         for name in to_remove {
             let category = {
                 let mut tools = self.tools.write().unwrap_or_else(|e| e.into_inner());
                 if let Some(tool) = tools.remove(&name) {
+                    removed += 1;
                     tracing::debug!("注销 MCP 工具: {}", name);
                     Some(tool.category)
                 } else {
@@ -1034,6 +1066,9 @@ impl ToolRegistry {
             }
             // v1.0.454：同步清理「中途上线」登记，避免陈旧名残留
             self.unmark_late_arrival(&name);
+        }
+        if removed > 0 {
+            self.bump_tool_list_generation();
         }
     }
 

@@ -79,5 +79,8 @@ sinocode --mode rpc
 由 `types.rs::sse_event_type_name` 统一映射：`token`、`tool_call`、`tool_result`、
 `done`、`error`、`command_output`；载荷为 `SseEvent`（`#[serde(tag = "type")]`）。
 
-> 边界：HTTP 服务当前不含用量/成本/trajectory 端点；`trajectory.rs` 是本地
-> JSONL 审计流，未对外暴露读取 API。
+> 边界：HTTP 服务当前不含用量/成本/trajectory 端点。`trajectory.rs` 是本地
+> JSONL 审计流，**读取入口只有 CLI**（`sinocode session trajectory <会话ID>`，
+> 支持 `--kind` / `--limit` / `--json`），不属 RPC / HTTP 契约；需要程序化消费时
+> 直接读 `<SINOCODE_HOME>/trajectory/<会话ID>.jsonl`，schema 见
+> `TrajectoryRecord`（`schema_version` / `seq` / `ts` / `kind`）。

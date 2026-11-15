@@ -112,6 +112,29 @@ Pi（`D:\develop\pi`）在 CI 里跑 pinned `@modelcontextprotocol/conformance@0
 `/mcp refresh` 仍是兜底路径。要做到严格实时需把 stdio 改成独立读取任务 +
 请求/响应分发器，属传输层重构，另行立项。
 
-`mcp_server.rs` 自身仍声明 `capabilities.tools.listChanged = false`：它虽然持有
-动态 registry，但没有「工具表变化」的下发通道。给自己的 MCP server 加通知
-需要引入 registry 变更订阅，同样不在本轮范围。
+### Server 侧（2026-11-15 补齐）
+
+`mcp_server.rs` 现在声明 `capabilities.tools.listChanged = true`，并在 `serve()`
+的每条响应之后比对 `ToolRegistry::tool_list_generation()`，有变化就补发一条
+`notifications/tools/list_changed`。四条约束：
+
+- **握手完成前不发**：客户端还没声明自己能处理通知；
+- **代次没变不重复发**，一次变更只发一条；
+- **多次连续变更合并**：三次注册只在下一次请求时发一条，客户端重拉一次即可；
+- **只在响应之后发**：stdio 只有一条输出流，在请求处理中途插一行会与在途
+  响应交错，客户端的逐行解析会错位。
+
+代次由 `ToolRegistry` 维护，只在改变 `all()` 结果的写路径递增（注册、注销、
+清空、延迟工具装载、MCP 工具展开/注销）；只改延迟池或只改按需目录不算变更，
+避免虚假通知。构造 `McpServer` 时以当时代次为基线，否则握手后第一条请求就会
+误报「工具表变了」。
+
+Server 侧契约由 `crates/sinocode-tools/tests/mcp_server_protocol.rs` 守：
+3 个用例，用 `tokio::io::duplex` 驱动**生产 `serve()`**，断言能力声明、握手前
+不发、响应之后发、不重复、多次变更合并、以及重拉 `tools/list` 能看到新工具。
+断言不用「超时即无输出」（取消 `read_line` 有 cancel-safety 隐患），而是
+「再发一条请求，下一行必须是它的响应」——多推或提前推都会让断言变红。
+
+两侧都有同一个固有限制：stdio 是串行单流，服务**空闲**时的变更要等下一条
+请求才会被读到并下发。要做到严格实时需改成独立读取任务 + 请求/响应分发器，
+属传输层重构，见 `AGENTS.md` §6 待办。

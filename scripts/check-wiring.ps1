@@ -105,7 +105,7 @@ $current = @($unwired | Sort-Object -Unique)
 $contracts = @(
     @{
         id = 'extension-sdk-tools'; needle = '.register_sdk_extension_tools('; minFiles = 5
-        note = 'Extension::tools() 必须在 CLI 主/headless/provider_factory/server/GUI 五个装配点接线'
+        note = 'Extension::tools() 必须在 CLI 主/headless/provider_factory/server/GUI 接线；--mcp-server 同在 main.rs 内，由 mcp-server-assembled-registry 单独守'
     },
     @{
         id = 'shared-tool-finalize'; needle = 'finalize_tool_call('; minFiles = 2
@@ -148,6 +148,22 @@ $contracts = @(
     @{
         id = 'mcp-generation-observer'; needle = 'observe_notification('; minFiles = 1
         note = 'stdio 通知 match 与 HTTP SSE/JSON 路径必须共用同一个通知判定，不得各自实现'
+    },
+    @{
+        id = 'mcp-server-assembled-registry'; needle = 'McpServer::with_executor('; minFiles = 1
+        note = '--mcp-server 必须用装配好的 registry/executor 构造；退回 McpServer::new() 会让扩展工具不对外暴露'
+    },
+    @{
+        id = 'mcp-server-tool-generation'; needle = 'tool_list_generation'; minFiles = 2
+        note = 'registry 必须提供活跃工具表代次 (mod.rs)，且 MCP server 真实读取它 (mcp_server.rs)'
+    },
+    @{
+        id = 'mcp-server-list-changed-decl'; needle = '"listChanged": true'; minFiles = 1
+        note = 'MCP server 必须声明 tools.listChanged，否则客户端不会按通知重新 tools/list'
+    },
+    @{
+        id = 'trajectory-read-export'; needle = 'trajectory::read_session('; minFiles = 1
+        note = 'trajectory 必须有真实读取入口（CLI session trajectory）；只写不读等于审计流不可消费'
     }
 )
 

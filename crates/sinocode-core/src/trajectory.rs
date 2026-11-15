@@ -253,6 +253,51 @@ pub fn reset_writers() {
     *reg = None;
 }
 
+/// 某会话的轨迹文件路径（文件可能尚不存在）。
+///
+/// 抽成公开函数是为了让 CLI / 诊断能显示「到底该看哪个文件」，
+/// 而不是各自再拼一遍目录规则（`SINOCODE_HOME` 与 `~/.sinocode` 两种基址）。
+pub fn session_path(session_id: &str) -> PathBuf {
+    trajectory_dir().join(format!("{}.jsonl", sanitize(session_id)))
+}
+
+/// 读取某会话的轨迹记录（只读）。
+///
+/// 此前本模块**只写不读**：轨迹只落盘、没有任何导出入口，等于审计流只能靠
+/// 手工 `cat`。这里补只读侧，由 `sinocode session trajectory <id>` 消费。
+///
+/// 容错约定：轨迹是 append-only，进程被杀可能留下半行 JSON。解析失败的行
+/// 跳过并 warn（附行数），不让一行坏数据废掉整个文件；文件不存在返回空表，
+/// 不算错误（新会话还没产生轨迹是正常状态）。
+pub fn read_session(session_id: &str) -> std::io::Result<Vec<TrajectoryRecord>> {
+    let path = session_path(session_id);
+    let content = match std::fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+
+    let mut records = Vec::new();
+    let mut skipped = 0usize;
+    for line in content.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<TrajectoryRecord>(line) {
+            Ok(record) => records.push(record),
+            Err(_) => skipped += 1,
+        }
+    }
+    if skipped > 0 {
+        warn!(
+            "Trajectory 文件 {} 有 {} 行无法解析（可能是崩溃截断），已跳过",
+            path.display(),
+            skipped
+        );
+    }
+    Ok(records)
+}
+
 // =============================================================================
 // 单元测试
 // =============================================================================
@@ -313,6 +358,30 @@ mod tests {
         // 新进程会打开现有文件追加，seq 重新从 1 计数（进程内序列）
         let content = std::fs::read_to_string(trajectory_dir().join("s-append.jsonl")).unwrap();
         assert_eq!(content.lines().count(), 2);
+        teardown();
+    }
+
+    #[test]
+    fn test_read_session_roundtrips_and_skips_bad_lines() {
+        let _lock = setup().0;
+        record_run_start("s-read", "deepseek-chat", "看轨迹");
+        record_tool_call("s-read", "read_file", 7, true, "");
+        record_run_end("s-read", "done");
+
+        // 模拟进程被杀留下的半行：只这一行坏，前面三行必须仍可读。
+        let path = session_path("s-read");
+        let mut content = std::fs::read_to_string(&path).unwrap();
+        content.push_str("{\"schema_version\":1,\"seq\":4,\"ts\":0,\"kind\":\"tool_ca");
+        std::fs::write(&path, content).unwrap();
+
+        let records = read_session("s-read").expect("读取轨迹");
+        assert_eq!(records.len(), 3, "坏行应跳过，而不是丢掉整个文件");
+        assert_eq!(records[0].seq, 1);
+        assert!(matches!(records[0].event, TrajectoryEvent::RunStart { .. }));
+        assert!(matches!(records[2].event, TrajectoryEvent::RunEnd { .. }));
+
+        // 没有轨迹文件是正常状态（新会话），不是错误
+        assert!(read_session("never-existed").unwrap().is_empty());
         teardown();
     }
 

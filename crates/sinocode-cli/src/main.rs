@@ -547,8 +547,35 @@ async fn main_inner() -> anyhow::Result<()> {
     // ── MCP Server 模式 ──
     if cli.mcp_server {
         tracing::info!("启动 MCP Server 模式");
+        // 与其它装配点同口径：对外暴露的工具表也必须包含一等扩展工具。
+        // 此前这里用 McpServer::new() 自建一个只有 builtin 的 registry，
+        // 是 SDK/WASM 扩展工具接线漏掉的第 6 个入口 —— 外部 Agent 看到的
+        // 能力集与 REPL / headless / RPC / server / GUI 不一致。
+        let plugin_root = std::path::PathBuf::from(&project_dir);
+        let workspace_trusted = sinocode_core::is_workspace_trusted(&plugin_root);
+        let plugin_runtime = PluginRuntime::new(plugin_root.clone(), workspace_trusted)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!("插件运行时初始化失败，使用空实例: {}", e);
+                PluginRuntime::empty(plugin_root)
+            });
+
+        let registry = Arc::new(ToolRegistry::default());
+        let _ = plugin_runtime.register_sdk_extension_tools(&registry);
+        let extension_tools = plugin_runtime.extension_tools();
+        if !extension_tools.is_empty() {
+            if let Err(e) = registry.register_custom_tools(&extension_tools) {
+                tracing::warn!("注册宿主扩展自定义工具失败: {}", e);
+            }
+        }
+
         let config = sinocode_tools::mcp_server::McpServerRunConfig::default();
-        let mut server = sinocode_tools::mcp_server::McpServer::new(config);
+        let executor = Arc::new(ToolExecutor::new(
+            registry.clone(),
+            config.tool_context.clone(),
+        ));
+        let mut server =
+            sinocode_tools::mcp_server::McpServer::with_executor(config, registry, executor);
         server
             .run()
             .await

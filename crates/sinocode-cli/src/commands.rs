@@ -1408,8 +1408,150 @@ pub(crate) async fn handle_session(action: SessionAction) -> anyhow::Result<()> 
                 println!("   恢复：sinocode --resume {}", r.session_id);
             }
         }
+        SessionAction::Trajectory {
+            id,
+            kind,
+            limit,
+            json,
+        } => {
+            let path = sinocode_core::trajectory::session_path(&id);
+            let records = match sinocode_core::trajectory::read_session(&id) {
+                Ok(records) => records,
+                Err(e) => {
+                    println!("[错误] 读取轨迹失败（{}）: {}", path.display(), e);
+                    return Ok(());
+                }
+            };
+            if records.is_empty() {
+                println!("📋 会话 {} 无轨迹记录（{}）", id, path.display());
+                return Ok(());
+            }
+
+            let wanted: Vec<_> = records
+                .iter()
+                .filter(|r| match &kind {
+                    Some(k) => trajectory_kind(&r.event) == k.as_str(),
+                    None => true,
+                })
+                .collect();
+            let total = wanted.len();
+            if total == 0 {
+                println!(
+                    "📋 会话 {} 有 {} 条轨迹，但没有 kind = {} 的记录",
+                    id,
+                    records.len(),
+                    kind.as_deref().unwrap_or("")
+                );
+                return Ok(());
+            }
+
+            // --json：原样输出 JSONL，供 jq / 脚本消费（保持 disk 上的字段布局）
+            if json {
+                for record in &wanted {
+                    match serde_json::to_string(record) {
+                        Ok(line) => println!("{}", line),
+                        Err(e) => println!("[错误] 序列化轨迹失败: {}", e),
+                    }
+                }
+                return Ok(());
+            }
+
+            let shown = if limit == 0 { total } else { total.min(limit) };
+            println!("📋 会话 {} 轨迹：{} 条（显示最近 {} 条）", id, total, shown);
+            println!("{:<5} {:<21} {:<14} 摘要", "SEQ", "时间", "KIND");
+            println!("{}", "─".repeat(100));
+            for record in wanted.iter().skip(total - shown) {
+                println!(
+                    "{:<5} {:<21} {:<14} {}",
+                    record.seq,
+                    format_epoch_ms(record.ts),
+                    trajectory_kind(&record.event),
+                    trajectory_summary(&record.event)
+                );
+            }
+            println!("\n文件：{}", path.display());
+            if total > shown {
+                println!(
+                    "（还有 {} 条更早的记录；--limit 0 看全部，--json 输出原始 JSONL）",
+                    total - shown
+                );
+            }
+        }
     }
     Ok(())
+}
+
+/// 轨迹事件的稳定短名（与落盘 JSON 的 `kind` 字段一致，便于 `--kind` 过滤）
+fn trajectory_kind(event: &sinocode_core::trajectory::TrajectoryEvent) -> &'static str {
+    use sinocode_core::trajectory::TrajectoryEvent as E;
+    match event {
+        E::RunStart { .. } => "run_start",
+        E::ModelUsage { .. } => "model_usage",
+        E::ToolCall { .. } => "tool_call",
+        E::TurnComplete { .. } => "turn_complete",
+        E::RunEnd { .. } => "run_end",
+    }
+}
+
+/// 一行摘要：只放诊断时最想扫一眼的字段，全文用 `--json` 取
+fn trajectory_summary(event: &sinocode_core::trajectory::TrajectoryEvent) -> String {
+    use sinocode_core::trajectory::TrajectoryEvent as E;
+    match event {
+        E::RunStart { model, task, .. } => {
+            format!("model={} task={}", model, truncate_chars(task, 60))
+        }
+        E::ModelUsage {
+            model,
+            prompt,
+            completion,
+            cache_hit,
+            cost_usd,
+            ..
+        } => format!(
+            "{} in={} out={} cache_hit={} ${:.6}",
+            model, prompt, completion, cache_hit, cost_usd
+        ),
+        E::ToolCall {
+            name,
+            duration_ms,
+            success,
+            error,
+        } => {
+            if *success {
+                format!("{} {}ms ok", name, duration_ms)
+            } else {
+                format!(
+                    "{} {}ms FAILED {}",
+                    name,
+                    duration_ms,
+                    truncate_chars(error, 60)
+                )
+            }
+        }
+        E::TurnComplete { no_content } => format!("no_content={}", no_content),
+        E::RunEnd { reason } => format!("reason={}", reason),
+    }
+}
+
+/// 按字符（不是字节）截断，避免把中文切坏
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+/// 毫秒时间戳 → 本地时间（`%Y-%m-%d %H:%M:%S`）；越界时退回原始数字
+fn format_epoch_ms(ts: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ts)
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|| ts.to_string())
 }
 
 /// JSONL 镜像审计中的「异常」判定（缺失 / 截断 / 不留 meta）

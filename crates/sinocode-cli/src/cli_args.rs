@@ -351,4 +351,27 @@ pub enum SessionAction {
         #[arg(long, default_value = "10")]
         top: usize,
     },
+    /// 查看会话的执行轨迹（本地 JSONL 审计流）
+    ///
+    /// 轨迹按会话 ID 存在 `~/.sinocode/trajectory/<会话ID>.jsonl`，记录运行
+    /// 开始/结束、模型用量、工具调用与每轮收尾。此前只写不读、没有任何导出
+    /// 入口；该命令是只读视图，不改动轨迹文件。
+    ///
+    /// 示例：
+    ///   sinocode session trajectory <会话ID>
+    ///   sinocode session trajectory <会话ID> --kind tool_call --limit 20
+    ///   sinocode session trajectory <会话ID> --json | jq .
+    Trajectory {
+        /// 会话 ID
+        id: String,
+        /// 只看某类事件（run_start / model_usage / tool_call / turn_complete / run_end）
+        #[arg(long = "kind")]
+        kind: Option<String>,
+        /// 最多显示多少条（按时间序取最近 N 条；0 = 全部）
+        #[arg(long, default_value = "100")]
+        limit: usize,
+        /// 输出原始 JSONL（每行一条），便于脚本消费
+        #[arg(long)]
+        json: bool,
+    },
 }

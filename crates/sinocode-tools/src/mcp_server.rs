@@ -13,6 +13,10 @@
 // - tools/call: 调用指定工具
 // - resources/list: 列出资源（当前返回空）
 // - prompts/list: 列出提示词（当前返回空）
+//
+// 主动通知：
+// - notifications/tools/list_changed: ToolRegistry 活跃工具表变化时，
+//   在最近一次响应之后下发（capabilities.tools.listChanged = true）
 // =============================================================================
 
 use crate::executor::ToolExecutor;
@@ -20,7 +24,7 @@ use crate::registry::ToolRegistry;
 use crate::types::ToolContext;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, RwLock};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tracing::{debug, info, warn};
 
 /// MCP 协议版本
@@ -182,6 +186,11 @@ pub struct McpServer {
     registry: Arc<ToolRegistry>,
     executor: Arc<ToolExecutor>,
     initialized: bool,
+    /// 上次已向客户端下发 `tools/list_changed` 时的工具表代次。
+    ///
+    /// 构造时取**当时**的代次作基线：`ToolRegistry::default()` 会在构造期间
+    /// 注册全部内置工具，若从 0 开始，握手后第一条请求就会误报「工具表变了」。
+    last_notified_generation: u64,
 }
 
 impl McpServer {
@@ -192,11 +201,13 @@ impl McpServer {
             registry.clone(),
             config.tool_context.clone(),
         ));
+        let generation = registry.tool_list_generation();
         Self {
             config,
             registry,
             executor,
             initialized: false,
+            last_notified_generation: generation,
         }
     }
 
@@ -206,26 +217,45 @@ impl McpServer {
         registry: Arc<ToolRegistry>,
         executor: Arc<ToolExecutor>,
     ) -> Self {
+        let generation = registry.tool_list_generation();
         Self {
             config,
             registry,
             executor,
             initialized: false,
+            last_notified_generation: generation,
         }
     }
 
     /// 运行 MCP Server，从 stdin 读取请求，向 stdout 写入响应
     ///
     /// 异步读取 stdin，不会阻塞 tokio worker 线程。
-    pub async fn run(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+    pub async fn run(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         info!(
             "MCP Server 启动: {} v{}",
             self.config.name, self.config.version
         );
+        let result = self
+            .serve(BufReader::new(tokio::io::stdin()), tokio::io::stdout())
+            .await;
+        info!("MCP Server 退出");
+        result
+    }
 
-        let stdin = tokio::io::stdin();
-        let mut stdout = tokio::io::stdout();
-        let mut reader = BufReader::new(stdin);
+    /// 协议主循环，读写端可注入。
+    ///
+    /// `run()` 用 stdio，`tests/mcp_server_protocol.rs` 用内存 duplex 驱动
+    /// **同一条路径**——不是另写一份协议实现来「自证」。抽出来是为了让
+    /// 通知的时序（响应之后、下一次请求之前）能在真实 NDJSON 流上被断言。
+    pub async fn serve<R, W>(
+        &mut self,
+        mut reader: R,
+        mut writer: W,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+    where
+        R: AsyncBufRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
         let mut line = String::new();
 
         loop {
@@ -248,10 +278,7 @@ impl McpServer {
                 Ok(r) => r,
                 Err(e) => {
                     let resp = JsonRpcResponse::error(None, -32700, format!("Parse error: {}", e));
-                    let resp_json = serde_json::to_string(&resp)?;
-                    stdout.write_all(resp_json.as_bytes()).await?;
-                    stdout.write_all(b"\n").await?;
-                    stdout.flush().await?;
+                    Self::write_line(&mut writer, &serde_json::to_string(&resp)?).await?;
                     continue;
                 }
             };
@@ -263,13 +290,52 @@ impl McpServer {
             if request.id.is_some() {
                 let resp_json = serde_json::to_string(&response)?;
                 debug!("发送响应: {}", resp_json);
-                stdout.write_all(resp_json.as_bytes()).await?;
-                stdout.write_all(b"\n").await?;
-                stdout.flush().await?;
+                Self::write_line(&mut writer, &resp_json).await?;
             }
+
+            // 响应写完才是安全的通知点：stdio 只有一条输出流，在请求处理
+            // 过程中插一行会与在途响应交错，客户端的逐行解析会错位。
+            self.emit_tool_list_changed_if_needed(&mut writer).await?;
         }
 
-        info!("MCP Server 退出");
+        Ok(())
+    }
+
+    /// 写一条 NDJSON 消息并 flush（stdio 不 flush 客户端会一直等）。
+    async fn write_line<W: AsyncWrite + Unpin>(
+        writer: &mut W,
+        payload: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        writer.write_all(payload.as_bytes()).await?;
+        writer.write_all(b"\n").await?;
+        writer.flush().await?;
+        Ok(())
+    }
+
+    /// 工具表变了就在响应之后补发 `notifications/tools/list_changed`。
+    ///
+    /// 三个约束：握手完成前不发（客户端还没声明能力）；代次没变不重复发；
+    /// 一次变更只发一条。stdio 是串行单流，服务空闲时的变更要等下一条请求
+    /// 才会被观察到，这个限制写在 `docs/mcp-conformance.md` §6，不宣称实时。
+    async fn emit_tool_list_changed_if_needed<W: AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if !self.initialized {
+            return Ok(());
+        }
+        let current = self.registry.tool_list_generation();
+        if current <= self.last_notified_generation {
+            return Ok(());
+        }
+        let notification = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/tools/list_changed",
+            "params": {}
+        });
+        Self::write_line(writer, &serde_json::to_string(&notification)?).await?;
+        self.last_notified_generation = current;
+        info!("工具表变更，已下发 notifications/tools/list_changed (代次 {current})");
         Ok(())
     }
 
@@ -342,7 +408,10 @@ impl McpServer {
             "protocolVersion": version,
             "capabilities": {
                 "tools": {
-                    "listChanged": false
+                    // 动态 ToolRegistry 支持会话中途增减工具；serve() 会在每次
+                    // 响应之后比对 tool_list_generation 并下发变更通知。
+                    // 客户端据此重新 tools/list，不必重启连接。
+                    "listChanged": true
                 },
                 "resources": {
                     "listChanged": false
@@ -683,5 +752,35 @@ mod tests {
         let result = response.result.unwrap();
         assert!(result["resources"].is_array());
         assert_eq!(result["resources"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_initialize_declares_tool_list_changed() {
+        let mut server = McpServer::new(McpServerRunConfig::default());
+        let request = JsonRpcRequest {
+            id: Some(serde_json::json!(1)),
+            method: "initialize".to_string(),
+            params: serde_json::json!({ "protocolVersion": "2025-06-18" }),
+        };
+        let result = server.handle_request(&request).await.result.unwrap();
+        assert_eq!(
+            result["capabilities"]["tools"]["listChanged"], true,
+            "动态 registry 已能下发变更通知，必须声明该能力"
+        );
+        // 没有下发通道的能力仍为 false，不得一起虚报
+        assert_eq!(result["capabilities"]["resources"]["listChanged"], false);
+        assert_eq!(result["capabilities"]["prompts"]["listChanged"], false);
+    }
+
+    #[test]
+    fn test_server_baselines_generation_at_construction() {
+        // ToolRegistry::default() 会在构造期间注册全部内置工具；若基线从 0
+        // 起算，握手后第一条请求就会误报「工具表变了」。
+        let server = McpServer::new(McpServerRunConfig::default());
+        assert_eq!(
+            server.last_notified_generation,
+            server.registry.tool_list_generation()
+        );
+        assert!(!server.initialized, "握手完成前不得下发通知");
     }
 }

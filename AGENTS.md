@@ -89,6 +89,10 @@ cd gui && npx playwright install chromium && npm run test:e2e
 - 改 MCP 握手/版本/请求头/通知/结果解析时，必须同步更新
   `crates/sinocode-tools/tests/mcp_conformance.rs` 的 scenario 并复核基线，
   规则见 `docs/mcp-conformance.md` §5。禁止把真实失败直接登记进 `failing`。
+- 改 MCP **server** 侧（`mcp_server.rs` 的能力声明 / 通知 / `serve` 循环）时，
+  同步跑 `cargo test -p sinocode-tools --test mcp_server_protocol`。它用内存
+  duplex 驱动生产 `serve()`，断言的**时序**（握手前不发、响应之后发、不重复、
+  多次变更合并）无法靠单测内部函数替代；不要把它改成只测 `handle_request`。
 
 ## 6. 已知技术债（动之前先读，别重复立项）
 
@@ -99,8 +103,9 @@ cd gui && npx playwright install chromium && npm run test:e2e
 | task graph 阻塞变化回调 | 未做，不宣称完整调度可用 | `docs/pi-gap-analysis-2026-10.md:511` |
 | `script` 会话级隔离 | 未实现；`tools.result_json` / `tools.search` / `tools.describe` 已落地 | `docs/plan-script-tool.md` §12 |
 | 官方 `@modelcontextprotocol/conformance` 未接入 | 需先协议升级 + OAuth 决策 + HTTP server 或 adapter；离线自建套件已进 CI | `docs/mcp-conformance.md` §3-4 |
-| `notifications/tools/list_changed` 刷新链路 | **已接线**（通知代次 → 轮次边界刷新），但 stdio 无常驻 reader，空闲时推送不实时 | `docs/mcp-conformance.md` §6 |
-| `trajectory.rs` 只写不读、无对外导出 | 本地 JSONL 审计流，非遥测契约 | `docs/rpc.md` |
+| `notifications/tools/list_changed` | **client 侧已接线**（代次 → 轮次边界刷新）；**server 侧已声明并下发**（响应后按代次补发、多次变更合并）。两侧同受 stdio 单流限制：空闲时推送要等下一条请求 | `docs/mcp-conformance.md` §6 |
+| stdio 常驻 reader | 未做：通知与响应共用同一个读循环，空闲期推送不实时。改造需「独立读取任务 + 请求/响应分发器」，会动 `early_responses` / `pending_requests` / cancel 与 `Drop` 语义，属传输层重构，不与其他改动混做 | `docs/mcp-conformance.md` §6、`mcp/mod.rs:829` |
+| `trajectory.rs` | **已补只读导出**：`sinocode session trajectory <ID>`（`--kind` / `--limit` / `--json`），坏行跳过不废文件；只读视图，仍是本地审计流、非遥测契约 | `trajectory.rs::read_session`、`commands.rs`、`docs/rpc.md` |
 | Playwright e2e | **已进 CI**（`gui-e2e` job），5 个用例 / 本机与 Linux 均实测通过 | `gui/e2e/`、`ci.yml` |
 | 模型能力元数据双源 | `model_catalog`（按模型精确值）与 `ProviderConfig::max_context_window`（provider 保守预算）**语义不同、有意并存**。强行统一会让 `gpt-4` 的压缩预算从 200k 掉到 8k，属行为变更，需独立实测 | `model_catalog.rs`、`provider/types.rs` |
 | `<deferred_tools>` 静态索引 / `search_tools` 只在有 MCP 时注册 | 均为**有意设计**：前者保 Tier1 前缀字节稳定，后者不给基线会话增加工具负担。改成动态检索会动到所有会话的 prompt cache，需独立立项 | `registry/mod.rs:283, 826` |

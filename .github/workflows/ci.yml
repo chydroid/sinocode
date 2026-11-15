@@ -46,7 +46,7 @@ jobs:
 
   # ── 接线门禁：关键能力的生产调用点不得被删/被绕过 ──
   # docs/pi-gap-analysis-2026-10.md §2 记录过「移植了但没接线」的 7,724 行
-  # 死代码；此 job 有两层硬门禁：11 条接线契约 + 零引用模块棘轮
+  # 死代码；此 job 有两层硬门禁：15 条接线契约 + 零引用模块棘轮
   # （新增未接线模块直接失败，必须接线或人工核实后显式登记基线）。
   wiring:
     name: Wiring Contracts
@@ -204,6 +204,9 @@ jobs:
       # 「协议一致性回归」在 CI 日志里有独立、可读的判定结果与报告产物。
       - name: MCP 协议一致性门禁（基线回归判定）
         run: cargo test -p sinocode-tools --test mcp_conformance -- --nocapture
+      # Server 侧：真实 NDJSON 流上的能力声明与 tools/list_changed 时序
+      - name: MCP Server 协议门禁（NDJSON 通知时序）
+        run: cargo test -p sinocode-tools --test mcp_server_protocol -- --nocapture
       - name: 上传一致性检查结果
         if: always()
         uses: actions/upload-artifact@v4
