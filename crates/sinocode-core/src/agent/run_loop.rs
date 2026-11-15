@@ -178,9 +178,17 @@ impl AgentLoop {
     }
 
     /// 判断一段文本是否为系统注入的提示（非用户真实指令）。
+    ///
+    /// v1.0.577：补齐两类注入前缀——`[系统提示：...]`（auto_continue_output 的
+    /// 截断续写消息）与 `进度检查：`（旧版本以 user 角色入史的自适应守护提示，
+    /// 存量会话恢复后仍会以 user 角色出现）。否则「继续」的目标回溯会把它们
+    /// 当作最近一条用户指令注入「真正的用户目标任务」段。
     pub(super) fn is_agent_hint(text: &str) -> bool {
         let t = text.trim();
-        t.starts_with("（系统提示）") || t.starts_with("(系统提示)")
+        t.starts_with("（系统提示）")
+            || t.starts_with("(系统提示)")
+            || t.starts_with("[系统提示")
+            || t.starts_with("进度检查：")
     }
 
     /// 向上回溯，找出"继续"背后真正的用户目标任务。
@@ -191,7 +199,7 @@ impl AgentLoop {
     /// 优先级：消息历史中最近一条【非"继续"、非系统提示】的用户消息 > 会话使命记录的
     /// 原始目标 > 已捕获的非"继续" task_goal。
     pub(super) fn resolve_root_task_goal(&self) -> Option<String> {
-        // 1. 向上扫描消息历史：跳过连续的"继续"式用户消息与系统注入提示，
+        // 1. 向上扫描消息历史：跳过连续的"继续"式用户消息与系统提示，
         //    取最近一条带具体要求的用户指令作为真正目标。
         for m in self.messages.iter().rev() {
             if m.role == "user" {
@@ -199,8 +207,21 @@ impl AgentLoop {
                 if Self::is_agent_hint(&t) {
                     continue;
                 }
+                // v1.0.577：会话存储口径的"续跑提示"（含标点/括号变体与
+                // （系统提示）包装文本）同样不算目标——is_bare_continue_message
+                // 只认 16 字以内的原文开头，拦不住被注入层加工过的消息。
+                if crate::session_store::is_continuation_prompt(&t) {
+                    continue;
+                }
                 if !Self::is_bare_continue_message(&t) {
-                    return Some(t.to_string());
+                    // 返回值必须 trim：目标文本将嵌入「真正的用户目标任务」段，
+                    // 带着前后空白注入会让模型看到歧义的段落边界
+                    // （实测曾注入过 "\n\n继续"）。
+                    let trimmed = t.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                    continue;
                 }
                 // 是"继续"→ 继续往上
             }
@@ -1140,10 +1161,16 @@ impl AgentLoop {
                                     && tcs.iter().all(|tc| is_wait_polling_tool(&tc.function.name))
                             })
                             .unwrap_or(false);
+                        // v1.0.577：有后台/异步任务在飞时同样豁免——发布/编译类长任务
+                        // 期间模型用 Get-Content/tail 反复查看日志属于合法等待
+                        // （2026-11-16 01:26 会话实测：publish 后台跑 16 分钟，模型每
+                        // 15s 轮询一次 build log，命令族签名相同，若计入停滞会在
+                        // 180s 触发无意义的模型切换）。收敛压力由 churn 提示承担。
+                        let background_pending = !self.async_tools.is_empty();
                         let is_pathological;
                         match current_signature {
                             Some(sig) => {
-                                if polling_only {
+                                if polling_only || background_pending {
                                     // 正常等待：不计入停滞，保留墙钟/总超时兜底
                                     consecutive_no_content_iterations = 0;
                                     adaptive_nudge_done = false;
@@ -1193,14 +1220,19 @@ impl AgentLoop {
                             consecutive_no_content_iterations = 0;
                             last_no_content_tool_signature = None;
                             let nudge = format!(
-                                "进度检查：已连续 {} 轮未向用户输出实际内容（仅思考或重复工具调用）。\
+                                "（系统提示）进度检查：已连续 {} 轮未向用户输出实际内容\
+                                 （仅思考或重复工具调用）。\
                                  请重新评估进展：若当前事项已完成就收尾汇报；\
                                  若需在方案或工具上改变思路，就换一种更有效的方式继续推进；\
                                  若遇到真正的阻碍或需要用户决策，请在最终答复中说明原因和后续选项。\
                                  不要仅为重置本检查而重复读取、运行命令或写文件。",
                                 nudge_at
                             );
-                            self.messages.push(ChatMessage::user(&nudge));
+                            // 以 system 角色注入（与 step_decide 的 churn 收敛提示同款）：
+                            // user 角色会被 resolve_root_task_goal 当作"最近一条用户指令"
+                            // 回溯成「继续」包装器的目标——实测 2026-11-16 01:08 会话，
+                            // nudge 以 user 入史后目标回溯被污染。
+                            self.messages.push(ChatMessage::system(&nudge));
                             let _ = self
                                 .event_tx
                                 .send(AgentStreamEvent::Warning("识别到模型可能陷入无实质进展循环，已注入进度检查提示请其重评估并继续（第 1 次）。".to_string()))

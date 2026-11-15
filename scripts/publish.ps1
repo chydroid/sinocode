@@ -419,7 +419,17 @@ if ($WhatIf) {
   Warn "WhatIf：将执行 git push origin $Branch 与 git push origin $tag"
 } else {
   # 精确暂存：只提交发布涉及的文件，避免把其他人的未提交改动/临时文件带进 release。
-  $stagePaths = @(Get-ChangedPaths)
+  # v1.0.577：复用步骤 3 在版本 bump 之后采集的 $changed，不再在提交时重新采集。
+  # 实测（2026-11-16 01:39，release v1.0.576）：发布构建耗时 25 分钟，期间另一个
+  # 并发会话在同一工作树改了 8 个源文件，提交时重新采集把它们全部卷进了 release
+  # 提交与 tag——这些改动从未跑过质量门。多 Agent 共享工作树是常态（AGENTS.md §4），
+  # 构建「开始后」才出现的改动一律留给下一个版本。
+  $stagePaths = @($changed)
+  $nowChanged = @(Get-ChangedPaths)
+  $lateArrivals = @($nowChanged | Where-Object { $changed -notcontains $_ })
+  if ($lateArrivals.Count -gt 0) {
+    Warn "构建期间出现的新改动（本次不提交，留待下个版本）：$($lateArrivals -join ', ')"
+  }
 
   # 敏感文件闸门：宁可中止，也不要把密钥类文件提交进仓库
   $sensitive = @($stagePaths | Where-Object {

@@ -38,6 +38,55 @@ async fn test_continue_directive_allows_continuing_work() {
     );
 }
 
+/// v1.0.577 回归（2026-11-16 01:08 会话）：「继续」的目标回溯被注入消息污染。
+///
+/// 事故：自适应守护的进度检查提示以 user 角色入史，紧随其后的「继续」回溯
+/// 没能取到最初目标「打包发布新版本」，包装器把"\n\n继续"当目标注入，模型
+/// 只能靠自行重查仓库状态恢复上下文。回溯必须跳过一切注入形态的提示，并
+/// 返回 trim 后的目标文本。
+#[test]
+fn test_resolve_root_goal_skips_injected_nudge_and_variants() {
+    let provider = MockQueueProvider::new(vec![]);
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+    agent.messages.push(ChatMessage::user("打包发布新版本"));
+    agent
+        .messages
+        .push(ChatMessage::assistant("好的，先检查工作区状态。"));
+    // 旧版本会话里进度检查提示以 user 角色持久化，恢复后仍是 user
+    agent.messages.push(ChatMessage::user(
+        "进度检查：已连续 4 轮未向用户输出实际内容（仅思考或重复工具调用）。请重新评估进展。",
+    ));
+    // （系统提示）包装与截断续写消息同样不算用户指令
+    agent.messages.push(ChatMessage::user(
+        "（系统提示）用户回复【继续】不是新指令，而是要求你继续推进最初的目标任务。",
+    ));
+    agent.messages.push(ChatMessage::user(
+        "[系统提示：你的上一次响应在完成前被截断。请从中断处继续输出。]",
+    ));
+    agent.messages.push(ChatMessage::user("继续"));
+
+    let goal = agent.resolve_root_task_goal().expect("必须回溯到最初目标");
+    assert_eq!(goal, "打包发布新版本");
+}
+
+/// v1.0.577：回溯返回值必须 trim——目标文本直接嵌入「真正的用户目标任务」段。
+#[test]
+fn test_resolve_root_goal_trims_whitespace() {
+    let provider = MockQueueProvider::new(vec![]);
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+    agent
+        .messages
+        .push(ChatMessage::user("\n\n打包发布新版本\n"));
+    agent.messages.push(ChatMessage::user("继续"));
+
+    let goal = agent.resolve_root_task_goal().expect("必须回溯到目标");
+    assert_eq!(goal, "打包发布新版本");
+}
+
 // ===================================================================
 // Text Loop / N-gram 主动恢复测试（对标 MiMo-Code text-loop-recovery + text-ngram-detection）
 // ===================================================================

@@ -104,14 +104,64 @@ pub(super) fn is_wait_polling_tool(name: &str) -> bool {
 ///
 /// 用于区分"正常探索进展"（工具调用发生变化 → 重置无正文计数）与
 /// "病态工具调用循环"（重复相同工具调用 → 递增计数）。
+///
+/// v1.0.577：三处收敛，对抗同一调查动作的形态变体——
+/// ① `run_command` 收敛到「命令族」（[`command_family`]）而非完整参数：实测
+///    （2026-11-16 01:01 会话）模型在 `git diff --stat` / `--stat -- <path>` /
+///    `--name-only` 之间轮换空转 48 轮，每轮哈希都不同 → 无正文停滞计数每轮被当
+///    "正常进展"清零，自适应 nudge、无正文超时、低产出计数全部失效；
+/// ② 批内调用去重：同一命令在一批里重复 N 次（[diff ×3]）与 [diff ×1] 同签；
+/// ③ 批间顺序无关：调用排序不影响签名。
 pub(super) fn tool_calls_signature(tcs: &[ToolCall]) -> String {
     use std::hash::{Hash, Hasher};
+    let mut parts: Vec<String> = tcs
+        .iter()
+        .map(
+            |tc| match run_command_family_arg(&tc.function.name, &tc.function.arguments) {
+                Some(family) => format!("{}:{}", tc.function.name, family),
+                None => format!("{}:{}", tc.function.name, tc.function.arguments),
+            },
+        )
+        .collect();
+    parts.sort();
+    parts.dedup();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for tc in tcs {
-        tc.function.name.hash(&mut hasher);
-        tc.function.arguments.hash(&mut hasher);
+    for p in &parts {
+        p.hash(&mut hasher);
     }
     format!("{:x}", hasher.finish())
+}
+
+/// 从 run_command 的参数 JSON 中提取「命令族」；非 run_command 或解析失败返回
+/// `None`（回退到完整参数哈希）。
+fn run_command_family_arg(tool_name: &str, args_json: &str) -> Option<String> {
+    if tool_name != "run_command" {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(args_json).ok()?;
+    let cmd = v.get("command")?.as_str()?;
+    Some(command_family(cmd))
+}
+
+/// 提取 shell 命令的「命令族」：首词 + 首个非旗标参数。
+///
+/// 变体轮换的来源是旗标与路径参数（`--stat` / `-- <path>` / `-Tail 4`），
+/// 丢弃它们才能把同一调查动作聚合到一起：
+/// - `git diff --stat` / `git diff --stat -- a.rs` / `git diff --name-only` → `git diff`
+/// - `cargo test` / `cargo test --release foo::bar` → `cargo test`
+/// - `Get-Content a.log -Tail 4` → `Get-Content a.log`（按目标文件区分，不同文件不同族）
+/// - `rg foo src` / `Select-String -Path a.rs pattern` → 按首个非旗标实参区分
+pub(super) fn command_family(cmd: &str) -> String {
+    let mut tokens = cmd.split_whitespace();
+    let Some(first) = tokens.next() else {
+        return String::new();
+    };
+    let second = tokens.find(|t| !t.starts_with('-')).unwrap_or_default();
+    if second.is_empty() {
+        first.to_string()
+    } else {
+        format!("{first} {second}")
+    }
 }
 
 /// 会实际改变工作区状态的工具名单。
@@ -592,6 +642,9 @@ pub(super) fn is_low_output_iteration(tools: &[(&str, bool)], content_chars: usi
 /// [`MUTATING_TOOL_NAMES`] 中的工具即清零重算——只惩罚"自最近一次改动之后的重复
 /// 只读"，既不放过打转，也不会把"改一点、读一点"的正常交替误判成打转。
 ///
+/// v1.0.577：`run_command` 按「命令族」（[`command_family`]）聚合计入，不再要求
+/// registry 只读——否则 `git diff --stat` 的旗标/路径变体轮换永远凑不满阈值。
+///
 /// - `signatures`：按时间先后排列的工具签名。
 /// - `is_readonly`：判定工具名是否为只读工具的谓词（调用方传
 ///   `AgentLoop::is_readonly_tool`）。
@@ -618,7 +671,7 @@ pub(super) fn find_readonly_churn(
     signatures: &[String],
     is_readonly: impl Fn(&str) -> bool,
 ) -> Option<(String, usize)> {
-    let mut counts: HashMap<&str, usize> = HashMap::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
     for s in signatures {
         if let Some(pos) = s.find(':') {
             let (name, rest) = (&s[..pos], &s[pos + 1..]);
@@ -627,15 +680,25 @@ pub(super) fn find_readonly_churn(
             let target = identity_without_fingerprint(rest);
             if MUTATING_TOOL_NAMES.contains(&name) {
                 counts.clear();
+            } else if name == "run_command" {
+                // v1.0.577：run_command 按命令族聚合计入 churn（registry 风险是
+                // High，不走 is_readonly 门）。实测 2026-11-16 01:01 会话：模型
+                // 以 git diff --stat 的旗标/路径变体轮换 48 轮，完整命令各自为
+                // 目标、计数永远到不了阈值，churn 检测全程沉默。命中只注入收敛
+                // 提示（不强停），对"改一点跑一次"的正常交替无害。
+                let family = command_family(target);
+                if !family.is_empty() {
+                    *counts.entry(family).or_insert(0) += 1;
+                }
             } else if !target.is_empty() && is_readonly(name) {
-                *counts.entry(target).or_insert(0) += 1;
+                *counts.entry(target.to_string()).or_insert(0) += 1;
             }
         }
     }
     counts
         .iter()
         .find(|(_, c)| **c >= READ_ONLY_CHURN_THRESHOLD)
-        .map(|(target, cnt)| (target.to_string(), *cnt))
+        .map(|(target, cnt)| (target.clone(), *cnt))
 }
 
 /// 自适应推进守护的"是否触发 nudge"决策（纯函数，便于单元测试）。

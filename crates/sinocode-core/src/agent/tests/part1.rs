@@ -669,6 +669,111 @@ fn test_tool_calls_signature() {
     );
 }
 
+/// 回归测试：run_command 命令族签名收敛（2026-11-16 01:01 会话回归）。
+///
+/// 事故：模型以 `git diff --stat` / `--stat -- <path>` / `--name-only` 三个变体
+/// 轮换空转 48 轮，每轮完整参数哈希都不同 → 无正文停滞计数每轮被当"正常进展"
+/// 清零，自适应 nudge / 无正文超时全部失效，只能靠用户手工终止。
+#[test]
+fn test_tool_calls_signature_run_command_family_convergence() {
+    let rc = |args: &str| ToolCall {
+        id: "1".into(),
+        call_type: "function".into(),
+        function: FunctionCall {
+            name: "run_command".into(),
+            arguments: args.into(),
+        },
+    };
+    let diff_stat = rc(r#"{"command":"git diff --stat","intent":"查看改动统计"}"#);
+    let diff_path =
+        rc(r#"{"command":"git diff --stat -- crates/x/render.rs","intent":"查看 render.rs 改动"}"#);
+    let diff_name_only = rc(r#"{"command":"git diff --stat --name-only","intent":"列出改动文件"}"#);
+
+    // 同一命令族的旗标/路径/意图变体 → 同一签名（停滞计数不再被清零）
+    assert_eq!(
+        tool_calls_signature(std::slice::from_ref(&diff_stat)),
+        tool_calls_signature(std::slice::from_ref(&diff_path))
+    );
+    assert_eq!(
+        tool_calls_signature(std::slice::from_ref(&diff_stat)),
+        tool_calls_signature(std::slice::from_ref(&diff_name_only))
+    );
+
+    // 不同命令族仍可区分：git status / git diff / cargo test
+    let git_status = rc(r#"{"command":"git status"}"#);
+    let cargo_test = rc(r#"{"command":"cargo test -p sinocode-core"}"#);
+    let sigs = [
+        tool_calls_signature(std::slice::from_ref(&diff_stat)),
+        tool_calls_signature(std::slice::from_ref(&git_status)),
+        tool_calls_signature(std::slice::from_ref(&cargo_test)),
+    ];
+    assert_ne!(sigs[0], sigs[1]);
+    assert_ne!(sigs[0], sigs[2]);
+    assert_ne!(sigs[1], sigs[2]);
+
+    // 批内去重 + 批间顺序无关：[diff×3] 与 [diff×1] 同签；[diff,status] 与
+    // [status,diff] 同签——否则 1/3 调用批次交替照样重置计数
+    let batch3 =
+        tool_calls_signature(&[diff_stat.clone(), diff_path.clone(), diff_name_only.clone()]);
+    let batch1 = tool_calls_signature(std::slice::from_ref(&diff_stat));
+    assert_eq!(batch3, batch1);
+
+    let a = rc(r#"{"command":"git status"}"#);
+    let b = rc(r#"{"command":"git log --oneline -5"}"#);
+    assert_eq!(
+        tool_calls_signature(&[a.clone(), b.clone()]),
+        tool_calls_signature(&[b.clone(), a.clone()])
+    );
+    // 批内去重：[status×2] 与 [status×1] 同签
+    assert_eq!(
+        tool_calls_signature(&[a.clone(), a.clone()]),
+        tool_calls_signature(std::slice::from_ref(&a))
+    );
+
+    // read_file 等非命令工具保持完整参数签名（不同文件 = 不同调查，不算循环）
+    let rf_a = ToolCall {
+        id: "2".into(),
+        call_type: "function".into(),
+        function: FunctionCall {
+            name: "read_file".into(),
+            arguments: r#"{"file_path":"a.rs"}"#.into(),
+        },
+    };
+    let rf_b = ToolCall {
+        id: "3".into(),
+        call_type: "function".into(),
+        function: FunctionCall {
+            name: "read_file".into(),
+            arguments: r#"{"file_path":"b.rs"}"#.into(),
+        },
+    };
+    assert_ne!(
+        tool_calls_signature(std::slice::from_ref(&rf_a)),
+        tool_calls_signature(std::slice::from_ref(&rf_b))
+    );
+}
+
+/// 回归测试：命令族提取口径
+#[test]
+fn test_command_family() {
+    assert_eq!(command_family("git diff --stat"), "git diff");
+    assert_eq!(command_family("git diff --stat -- crates/x.rs"), "git diff");
+    assert_eq!(command_family("git status"), "git status");
+    assert_eq!(command_family("cargo test -p sinocode-core"), "cargo test");
+    // 首个非旗标参数保留：不同目标文件/模式仍可区分
+    assert_eq!(
+        command_family("Get-Content .sinocode/nsis_build.log -Tail 4"),
+        "Get-Content .sinocode/nsis_build.log"
+    );
+    assert_eq!(
+        command_family("Get-Content .sinocode/other.log -Tail 4"),
+        "Get-Content .sinocode/other.log"
+    );
+    assert_eq!(command_family("rg pattern src/"), "rg pattern");
+    assert_eq!(command_family("ls -la"), "ls");
+    assert_eq!(command_family(""), "");
+}
+
 /// 回归测试：低产出（只读空转）判定——与工具调用参数签名无关。
 ///
 /// 现场事故：模型靠"换文件/换行范围"让 `consecutive_no_content_iterations`
@@ -760,6 +865,42 @@ fn test_find_readonly_churn() {
         find_readonly_churn(&sigs, readonly),
         Some(("e:/a/App.rs".to_string(), READ_ONLY_CHURN_THRESHOLD))
     );
+}
+
+/// 回归测试：run_command 旗标/路径变体轮换必须聚合到命令族（2026-11-16 01:01
+/// 会话回归）。run_command 在 registry 里是 High 风险（is_readonly=false），
+/// 此前被 churn 的只读门整体排除，git diff 变体轮换 48 轮全程零告警。
+#[test]
+fn test_find_readonly_churn_run_command_variant_rotation() {
+    let readonly = |name: &str| name == "read_file" || name == "read_file_lines";
+    // normalize_tool_identity 口径：run_command:<空白折叠命令>[:<其余参数指纹>]
+    // intent 不同 → 指纹不同，但命令族聚合必须无视它。
+    let sigs: Vec<String> = [
+        "run_command:git diff --stat:00000000c3f1a1b2",
+        "run_command:git diff --stat -- crates/x/render.rs:00000000a1b2c3d4",
+        "run_command:git diff --stat --name-only:000000009d8e7f6a",
+        "run_command:git diff --stat",
+        "run_command:git diff --stat -- crates/x/tui.rs:0000000077aa66bb",
+        "run_command:git diff --stat --name-only",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let (target, cnt) = find_readonly_churn(&sigs, readonly).expect("变体轮换必须命中 churn");
+    assert_eq!(target, "git diff");
+    assert_eq!(cnt, 6);
+
+    // 不同命令族分散计数时不命中（正常探索：status/log/diff 各一次）
+    let sigs: Vec<String> = [
+        "run_command:git status",
+        "run_command:git log --oneline -5",
+        "run_command:git diff --stat",
+        "run_command:cargo test -p sinocode-core",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert_eq!(find_readonly_churn(&sigs, readonly), None);
 }
 
 /// 回归测试：宽泛可切分任务识别（驱动并行子代理的强提醒）
