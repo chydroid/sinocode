@@ -197,6 +197,7 @@ mod tests {
 
     fn user_msg(content: &str) -> ChatMessage {
         ChatMessage {
+            id: None,
             role: "user".to_string(),
             content: MessageContent::Text(content.to_string()),
             tool_calls: None,
@@ -210,6 +211,7 @@ mod tests {
 
     fn assistant_msg(content: &str) -> ChatMessage {
         ChatMessage {
+            id: None,
             role: "assistant".to_string(),
             content: MessageContent::Text(content.to_string()),
             tool_calls: None,
@@ -223,6 +225,7 @@ mod tests {
 
     fn assistant_with_tools(content: &str, tool_calls: Vec<ToolCall>) -> ChatMessage {
         ChatMessage {
+            id: None,
             role: "assistant".to_string(),
             content: MessageContent::Text(content.to_string()),
             tool_calls: Some(tool_calls),
@@ -236,6 +239,7 @@ mod tests {
 
     fn tool_result(tool_call_id: &str, content: &str) -> ChatMessage {
         ChatMessage {
+            id: None,
             role: "tool".to_string(),
             content: MessageContent::Text(content.to_string()),
             tool_calls: None,
@@ -249,6 +253,7 @@ mod tests {
 
     fn system_msg(content: &str) -> ChatMessage {
         ChatMessage {
+            id: None,
             role: "system".to_string(),
             content: MessageContent::Text(content.to_string()),
             tool_calls: None,

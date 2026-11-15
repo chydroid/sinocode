@@ -206,12 +206,24 @@ $contracts = @(
         note = 'stdio 必须在 start() 装配常驻 reader；退回「每个请求自己读 stdout」会让空闲期推送要等下一条请求才被读到'
     },
     @{
-        id = 'mcp-stdio-response-router'; needle = '.router.register('; minFiles = 1
-        note = '请求侧必须向分发器注册 oneshot 再写 stdin；退回直读 stdout 会让并发响应重新需要「代读暂存表」'
+        id = 'mcp-stdio-response-router'; needle = 'router.register(id)'; minFiles = 1
+        note = '请求侧必须向分发器注册 oneshot 再写 stdin；退回直读 stdout 会让并发响应重新需要「代读暂存表」。注意 needle 不能含会被 rustfmt 折行的 `self.router.register(`'
     },
     @{
         id = 'mcp-stdio-notification-handler'; needle = 'handle_stdio_notification(&value,'; minFiles = 1
         note = '常驻 reader 读到的通知必须交给宿主处理器（取消 / 进度 / 日志 / 工具表变更），空回调等于空闲期推送被吞'
+    },
+    @{
+        id = 'session-message-id-migration'; needle = 'ensure_message_ids(&data.id,'; minFiles = 3
+        note = '旧会话确定性回填必须在 save / save_data / load / from_data / 镜像读取都生效，缺一路就会出现同一消息在不同入口拿到不同 id'
+    },
+    @{
+        id = 'session-message-id-persistence'; needle = 'serialize_with = "serialize_messages_with_ids"'; minFiles = 2
+        note = 'SessionData 与 SessionSnapshot 的 messages 都必须走带 id 的持久化钩子；协议 Serialize 本身不输出 id'
+    },
+    @{
+        id = 'session-entry-id-from-message'; needle = 'let msg_id = entry_ids[i].clone();'; minFiles = 1
+        note = '导出条目 id 必须取消息稳定 id；退回位置式 m{i} 会让 context_edit / 分支摘要与运行时消息脱钩'
     }
 )
 

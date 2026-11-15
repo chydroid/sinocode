@@ -287,10 +287,12 @@ impl SessionStore {
         self.ensure_dir().await?;
 
         let state = self.mirror_state(&data.id, &path).await?;
+        // 镜像与 JSON 权威存储共用同一份「带稳定 id」的持久化形状，
+        // 否则从镜像重建的会话会丢掉消息 id。
         let values: Vec<Value> = data
             .messages
             .iter()
-            .map(serde_json::to_value)
+            .map(super::persisted_message_value)
             .collect::<Result<_, _>>()
             .map_err(CoreError::SerializationError)?;
         let last_hash = values.last().map(hash_value);
@@ -497,8 +499,10 @@ impl SessionStore {
         let mut data: SessionData = serde_json::from_value(meta)
             .map_err(|e| CoreError::SessionError(format!("会话镜像 meta 解析失败: {}", e)))?;
         data.id = id.to_string();
-        data.messages = serde_json::from_value(Value::Array(scan.messages))
+        data.messages = super::messages_from_persisted_values(scan.messages)
             .map_err(|e| CoreError::SessionError(format!("会话镜像消息解析失败: {}", e)))?;
+        // 旧镜像记录没有 id：与 JSON 主存储同一套确定性回填。
+        super::ensure_message_ids(&data.id, &mut data.messages);
         Ok(data)
     }
 

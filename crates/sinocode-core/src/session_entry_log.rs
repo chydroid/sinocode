@@ -532,6 +532,11 @@ impl SessionEntryLog {
                     let Some(mut msg) = chat_message_from_value(&msg_entry.message) else {
                         continue;
                     };
+                    // 条目 id 即消息稳定 id：Pi 形状 / 老 JSONL 里 message 对象
+                    // 没有 id 时，用条目 id 回填，导入后仍可被 context_edit 定位。
+                    if msg.id.is_none() && !msg_entry.base.id.is_empty() {
+                        msg.id = Some(msg_entry.base.id.clone());
+                    }
                     if let Some(edit) = edits.get(msg_entry.base.id.as_str()) {
                         if edit.replacement.is_none() {
                             continue; // 移除：不进入模型上下文
@@ -731,6 +736,21 @@ impl SessionEntryLog {
             .map(|snapshot| snapshot.compactions.iter().collect())
             .unwrap_or_default();
 
+        // 条目 id 优先用运行时消息的稳定 id（会话存储迁移后必有），旧数据
+        // 回退到位置式 `m{i}`。这样导出的条目树与 JSON 主存储指向同一条消息，
+        // `context_edit` / 分支摘要才能跨导出、导入稳定定位。
+        let entry_ids: Vec<String> = data
+            .messages
+            .iter()
+            .enumerate()
+            .map(|(i, msg)| {
+                msg.id
+                    .clone()
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or_else(|| format!("m{i}"))
+            })
+            .collect();
+
         // 非 system 消息的原始下标序列：`first_kept_index` 按此序列寻址
         let non_system_indices: Vec<usize> = data
             .messages
@@ -752,7 +772,7 @@ impl SessionEntryLog {
                     .copied()
                     .or_else(|| non_system_indices.last().copied());
                 let first_kept_entry_id = first_kept_msg
-                    .map(|i| format!("m{}", i))
+                    .map(|i| entry_ids[i].clone())
                     .unwrap_or_default();
                 let insert_after = record
                     .messages_before
@@ -793,7 +813,7 @@ impl SessionEntryLog {
         }
 
         for (i, msg) in data.messages.iter().enumerate() {
-            let msg_id = format!("m{}", i);
+            let msg_id = entry_ids[i].clone();
             entries.push(SessionEntry::Message(MessageEntry {
                 base: EntryBase {
                     id: msg_id.clone(),
@@ -803,7 +823,9 @@ impl SessionEntryLog {
                         .map(|secs| millis_to_rfc3339(secs as i64 * 1000))
                         .unwrap_or_default(),
                 },
-                message: serde_json::to_value(msg).unwrap_or(Value::Null),
+                // 与会话 JSON 共用「协议 JSON + 显式 id」的持久化形状；
+                // 协议 Serialize 本身不输出 id，避免污染模型请求 / RPC wire。
+                message: crate::session_store::persisted_message_value(msg).unwrap_or(Value::Null),
             }));
             prev = Some(msg_id);
 
@@ -997,7 +1019,16 @@ pub fn chat_message_from_value(value: &Value) -> Option<ChatMessage> {
                 .map(|t| t.timestamp() as u64)
         });
 
+    // Pi 形状的消息对象通常不带 id（id 在条目层）；若有则沿用，
+    // 没有时由 `projected_messages` 用条目 id 兜底。
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|s| !s.is_empty());
+
     Some(ChatMessage {
+        id,
         role,
         content,
         tool_calls: if tool_calls.is_empty() {
@@ -1281,6 +1312,45 @@ mod tests {
         assert!(log.entry("u1").is_some());
     }
 
+    /// 稳定 id 的真实消费点：导出/导入后消息带 id，`context_edit` 能按 id
+    /// 精确指向一条消息（这正是 Pi 条目树能原位分支的前提）。
+    #[test]
+    fn stable_id_survives_export_import_and_is_targetable_by_context_edit() {
+        let mut first = message_entry("stable-1", Some("s1"), "user", "A");
+        if let SessionEntry::Message(m) = &mut first {
+            m.message = json!({ "role": "user", "content": "A", "id": "stable-1" });
+        }
+        let mut second = message_entry("stable-2", Some("stable-1"), "assistant", "B");
+        if let SessionEntry::Message(m) = &mut second {
+            m.message = json!({ "role": "assistant", "content": "B", "id": "stable-2" });
+        }
+        let log = SessionEntryLog::from_entries(header(), vec![first, second]);
+        let jsonl = log.to_jsonl().unwrap();
+        assert!(jsonl.contains("stable-1"), "导出 JSONL 必须携带稳定 id");
+
+        let (parsed, _) = SessionEntryLog::parse(&jsonl).unwrap();
+        let projected = parsed.projected_messages();
+        assert_eq!(projected.len(), 2);
+        assert_eq!(projected[0].id.as_deref(), Some("stable-1"));
+        assert_eq!(projected[1].id.as_deref(), Some("stable-2"));
+
+        let mut entries = parsed.entries.clone();
+        entries.push(SessionEntry::ContextEdit(ContextEditEntry {
+            base: EntryBase {
+                id: "e1".into(),
+                parent_id: Some("stable-2".into()),
+                timestamp: String::new(),
+            },
+            target_id: "stable-1".into(),
+            replacement: None,
+        }));
+        let edited = SessionEntryLog::from_entries(header(), entries);
+        let after = edited.projected_messages();
+        assert_eq!(after.len(), 1, "按稳定 id 的删除必须生效");
+        assert_eq!(after[0].id.as_deref(), Some("stable-2"));
+        assert_eq!(after[0].content.as_text(), "B");
+    }
+
     #[test]
     fn parses_pi_v3_session() {
         let text = r#"{"type":"session","version":3,"id":"pi-1","timestamp":"2026-01-01T00:00:00Z","cwd":"/work"}
@@ -1351,6 +1421,10 @@ mod tests {
             task_events: Vec::new(),
         };
         data.config.working_dir = Some("/work".into());
+        // 固定稳定 id：导出后条目 id 应直接等于消息 id（m0/m1/m2）。
+        for (i, msg) in data.messages.iter_mut().enumerate() {
+            msg.id = Some(format!("m{i}"));
+        }
 
         let log = SessionEntryLog::from_session_data(&data);
         let jsonl = log.to_jsonl().unwrap();
@@ -1370,11 +1444,29 @@ mod tests {
             })
             .unwrap();
         assert_eq!(compaction.first_kept_entry_id, "m2");
+        let msg_entry_ids: Vec<&str> = log
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                SessionEntry::Message(m) => Some(m.base.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            msg_entry_ids,
+            vec!["m0", "m1", "m2"],
+            "导出条目 id 必须等于消息稳定 id，不能再用位置式另起一套"
+        );
 
         // meta 缺失时按投影导入：摘要进 ContextSnapshot，消息仅保留段 m2
         let (parsed, _) = SessionEntryLog::parse(&jsonl).unwrap();
         let imported = parsed.to_session_data(None).unwrap();
         assert_eq!(imported.messages.len(), 1, "只保留未被压缩的 m2");
+        assert_eq!(
+            imported.messages[0].id.as_deref(),
+            Some("m2"),
+            "导入后消息仍带稳定 id"
+        );
         assert_eq!(imported.id, "roundtrip");
         let snapshot = imported.context_snapshot.expect("压缩应映射为快照");
         assert_eq!(snapshot.compacted_summary.as_deref(), Some("摘要"));

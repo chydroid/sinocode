@@ -37,6 +37,9 @@ tracing = { workspace = true }
 # 时间
 chrono = { workspace = true }
 
+# 消息稳定 id（会话条目树 / 分支摘要的定位键）
+uuid = { workspace = true }
+
 # 哈希计算（AWS SigV4 签名）
 sha2 = { workspace = true }
 hmac = "0.12"

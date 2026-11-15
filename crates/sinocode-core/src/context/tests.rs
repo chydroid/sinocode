@@ -15,6 +15,7 @@ fn test_serialize_conversation_basic_roles() {
     let messages = [
         ChatMessage::user("请帮我修复登录 bug"),
         ChatMessage {
+            id: None,
             role: "assistant".to_string(),
             content: sinocode_models::types::MessageContent::text("我先查看相关文件"),
             tool_calls: Some(vec![sinocode_models::types::ToolCall {
@@ -32,6 +33,7 @@ fn test_serialize_conversation_basic_roles() {
             timestamp_secs: None,
         },
         ChatMessage {
+            id: None,
             role: "tool".to_string(),
             content: sinocode_models::types::MessageContent::text("fn login() -> Result"),
             tool_calls: None,
@@ -73,6 +75,7 @@ fn test_serialize_conversation_truncation_budgets() {
     let messages = [
         ChatMessage::user(&long_user),
         ChatMessage {
+            id: None,
             role: "tool".to_string(),
             content: sinocode_models::types::MessageContent::text(long_tool),
             tool_calls: None,
@@ -114,6 +117,7 @@ fn test_serialize_conversation_critical_state_kept_full() {
 fn test_serialize_conversation_skips_fewshot() {
     let messages = [
         ChatMessage {
+            id: None,
             role: "user".to_string(),
             content: sinocode_models::types::MessageContent::text("fewshot 示例内容"),
             tool_calls: None,
@@ -1048,6 +1052,7 @@ fn test_generate_summary_fallback_when_sections_empty() {
     let ctx = ContextManager::new(budget, 150_000);
 
     let messages = vec![ChatMessage {
+        id: None,
         role: "unknown".to_string(),
         content: MessageContent::text("系统进入压缩空转，但这里有必须保留的关键上下文XYZ123"),
         tool_calls: None,

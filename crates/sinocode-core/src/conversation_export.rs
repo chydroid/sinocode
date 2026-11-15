@@ -821,6 +821,7 @@ mod tests {
             model: Some("gpt-4".to_string()),
             messages: vec![
                 ChatMessage {
+                    id: None,
                     role: "user".to_string(),
                     content: MessageContent::Text(
                         "你好，请帮我写一个 Rust 函数".to_string(),
@@ -833,6 +834,7 @@ mod tests {
                         timestamp_secs: None,
                 },
                 ChatMessage {
+                    id: None,
                     role: "assistant".to_string(),
                     content: MessageContent::Text(
                         "好的，这是一个简单的 Rust 函数：\n\n```rust\nfn hello() {\n    println!(\"Hello, World!\");\n}\n```"

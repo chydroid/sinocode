@@ -154,6 +154,111 @@ fn message_fingerprint(message: &ChatMessage) -> u64 {
     hasher.finish()
 }
 
+// =============================================================================
+// 消息稳定 id：会话文件迁移
+// =============================================================================
+// `ChatMessage::Serialize` 有意不输出 `id`（provider 请求体 / RPC / 导出
+// JSONL 的字节保持不变），所以只有会话持久化这一层显式注入：
+// - 写：`serialize_messages_with_ids` 在每条消息 JSON 上补 `id`；
+// - 读：`deserialize_messages_with_ids` 把 `id` 读回消息对象；
+// - 旧文件没有 `id`：`ensure_message_ids` 按「会话 id + 位置 + 内容」派生
+//   确定性 id，同一会话每次加载都得到相同的键，分支摘要 / `context_edit`
+//   才能稳定指向一条消息。读（load / mirror）与写（save / save_data）两侧
+//   都调用，旧文件在第一次加载时即完成迁移。
+
+/// 单条消息的持久化 JSON（协议 JSON + 显式 id）。
+pub fn persisted_message_value(msg: &ChatMessage) -> Result<serde_json::Value, serde_json::Error> {
+    let mut value = serde_json::to_value(msg)?;
+    if let (Some(id), Some(map)) = (msg.id.as_ref(), value.as_object_mut()) {
+        map.insert("id".to_string(), serde_json::Value::String(id.clone()));
+    }
+    Ok(value)
+}
+
+/// 从持久化 JSON 数组还原消息（把 `id` 读回消息对象）。
+pub fn messages_from_persisted_values(
+    values: Vec<serde_json::Value>,
+) -> Result<Vec<ChatMessage>, serde_json::Error> {
+    values
+        .into_iter()
+        .map(|value| {
+            let id = value
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty());
+            let mut msg: ChatMessage = serde_json::from_value(value)?;
+            msg.id = id;
+            Ok(msg)
+        })
+        .collect()
+}
+
+/// `SessionData.messages` / `SessionSnapshot.messages` 的序列化钩子。
+pub fn serialize_messages_with_ids<S>(
+    messages: &[ChatMessage],
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeSeq;
+    let mut seq = serializer.serialize_seq(Some(messages.len()))?;
+    for msg in messages {
+        let value = persisted_message_value(msg).map_err(serde::ser::Error::custom)?;
+        seq.serialize_element(&value)?;
+    }
+    seq.end()
+}
+
+/// `SessionData.messages` / `SessionSnapshot.messages` 的反序列化钩子。
+pub fn deserialize_messages_with_ids<'de, D>(deserializer: D) -> Result<Vec<ChatMessage>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let values = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    messages_from_persisted_values(values).map_err(serde::de::Error::custom)
+}
+
+/// 旧会话的确定性 id：FNV-1a 64 over `session_id|index|role|tool_call_id|content`。
+fn derived_message_id(session_id: &str, index: usize, msg: &ChatMessage) -> String {
+    let material = format!(
+        "{}|{}|{}|{}|{}",
+        session_id,
+        index,
+        msg.role,
+        msg.tool_call_id.as_deref().unwrap_or(""),
+        msg.content.as_text()
+    );
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in material.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("m-{hash:016x}")
+}
+
+/// 保证每条消息都有唯一、稳定的 id：已有且未重复的保留，其余确定性回填。
+pub fn ensure_message_ids(session_id: &str, messages: &mut [ChatMessage]) {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (index, msg) in messages.iter_mut().enumerate() {
+        let keep = msg
+            .id
+            .as_ref()
+            .is_some_and(|id| !id.is_empty() && !seen.contains(id));
+        if !keep {
+            let mut id = derived_message_id(session_id, index, msg);
+            while seen.contains(&id) {
+                id = format!("{id}-{index}");
+            }
+            msg.id = Some(id);
+        }
+        if let Some(id) = msg.id.as_ref() {
+            seen.insert(id.clone());
+        }
+    }
+}
+
 /// 会话读/写两侧的正文清洗：剥离注入的检索上下文块；清洗后为空的
 /// 用户消息整条丢弃（它只是上下文载体，不含用户说的话）。
 pub fn sanitize_messages(messages: &mut Vec<ChatMessage>) {
@@ -369,8 +474,12 @@ pub struct SessionData {
     pub status: SessionStatus,
     /// 会话配置
     pub config: SessionConfig,
-    /// 对话消息列表
-    #[serde(default)]
+    /// 对话消息列表（持久化时注入稳定 id，旧文件缺 id 时按 default 读成 None）
+    #[serde(
+        default,
+        serialize_with = "serialize_messages_with_ids",
+        deserialize_with = "deserialize_messages_with_ids"
+    )]
     pub messages: Vec<ChatMessage>,
     /// 快照历史（用于 undo/redo）
     #[serde(default)]
@@ -644,6 +753,7 @@ impl SessionStore {
         data.messages = messages.to_vec();
         // 与 save_data 一致：注入的检索上下文不属于用户指令，落盘前剥离
         sanitize_messages(&mut data.messages);
+        ensure_message_ids(&data.id, &mut data.messages);
 
         let json = serde_json::to_string(&data)
             .map_err(|e| CoreError::Internal(format!("序列化会话 {} 失败: {}", session.id(), e)))?;
@@ -721,6 +831,7 @@ impl SessionStore {
         // 注入的检索上下文不属于用户指令：落盘前统一剥离，避免恢复后被
         // 当成用户说过的话回显、被后续轮次误读为指令。
         sanitize_messages(&mut data.messages);
+        ensure_message_ids(&data.id, &mut data.messages);
 
         // 标题：用户命名（/name、/save <标题>）一律保留。仍是自动生成的随机名
         // （或根本没有标题）时，一旦会话有真实正文就改用首条用户请求的摘要——
@@ -1104,6 +1215,7 @@ impl SessionStore {
             Ok(mut data) => {
                 debug!("会话已加载: {:?}", path);
                 sanitize_messages(&mut data.messages);
+                ensure_message_ids(&data.id, &mut data.messages);
                 Ok(data)
             }
             Err(parse_err) => {
@@ -1121,6 +1233,7 @@ impl SessionStore {
                                 Ok(mut bak_data) => {
                                     warn!("从 .bak 备份恢复会话成功: {:?}", bak_path);
                                     sanitize_messages(&mut bak_data.messages);
+                                    ensure_message_ids(&bak_data.id, &mut bak_data.messages);
                                     // best-effort：用备份覆盖损坏的主文件
                                     // R11-DEEP-006: 不再静默丢弃 copy 错误。覆盖失败时
                                     // 主文件仍为损坏状态，下次加载还会触发 .bak 恢复流程，

@@ -11,7 +11,9 @@
 use crate::agent::{AgentLoop, AgentLoopConfig, AgentState};
 use crate::context::{ContextManager, TokenBudget};
 use crate::error::{CoreError, CoreResult};
-use crate::session_store::SessionData;
+use crate::session_store::{
+    deserialize_messages_with_ids, ensure_message_ids, serialize_messages_with_ids, SessionData,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sinocode_models::provider::ModelProvider;
@@ -283,8 +285,12 @@ pub struct SessionSnapshot {
     /// 最后用户输入
     pub last_user_input: Option<String>,
 
-    /// 对话消息列表（用于 undo/redo 恢复）
-    #[serde(default)]
+    /// 对话消息列表（用于 undo/redo 恢复；与 SessionData 共用稳定 id 注入）
+    #[serde(
+        default,
+        serialize_with = "serialize_messages_with_ids",
+        deserialize_with = "deserialize_messages_with_ids"
+    )]
     pub messages: Vec<ChatMessage>,
 }
 
@@ -780,10 +786,21 @@ impl Session {
     ///
     /// 需要提供 provider 和 executor 来重建 AgentLoop。
     pub fn from_data(
-        data: SessionData,
+        mut data: SessionData,
         provider: Arc<dyn ModelProvider>,
         executor: Arc<ToolExecutor>,
     ) -> Self {
+        // 旧会话 / 直接构造的 SessionData 可能没有稳定 id：恢复进内存前按
+        // 会话 id 确定性回填，保证运行时消息与条目日志可互相定位。
+        ensure_message_ids(&data.id, &mut data.messages);
+        // undo/redo 快照里的消息同样是运行时消息：按「会话 id + 快照序号」
+        // 派生，保证从快照恢复后每条消息仍有稳定且可复现的 id。
+        for (snapshot_index, snapshot) in data.snapshots.iter_mut().enumerate() {
+            ensure_message_ids(
+                &format!("{}/snapshot/{snapshot_index}", data.id),
+                &mut snapshot.messages,
+            );
+        }
         let mut config = SessionConfig::default();
         config.agent_config = data.config.agent_config.clone();
         config.context_window = data.config.context_window;

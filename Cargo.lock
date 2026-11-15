@@ -6026,6 +6026,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tract-onnx",
+ "uuid",
 ]
 
 [[package]]

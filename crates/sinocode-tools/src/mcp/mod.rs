@@ -1010,11 +1010,10 @@ impl StdioMcpClient {
         request_line.push('\n');
 
         // 先注册再写 stdin：常驻 reader 随时可能读到响应，注册晚一拍就会丢。
-        let rx = self
-            .router
-            .register(id)
-            .await
-            .map_err(ToolError::Internal)?;
+        // 局部绑定让注册调用保持单行：接线契约靠这行守注册点，
+        // rustfmt 若把它折成 `.router` / `.register(id)` 两行会令门禁静默失效。
+        let router = self.router.clone();
+        let rx = router.register(id).await.map_err(ToolError::Internal)?;
 
         {
             let mut stdin_guard = stdin.lock().await;

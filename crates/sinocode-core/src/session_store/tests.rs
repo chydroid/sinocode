@@ -886,13 +886,20 @@ fn test_export_jsonl_structure() {
     assert_eq!(head.parent_session_id.as_deref(), Some("parent-session"));
     assert_eq!(head.cwd.as_deref(), Some("./test-cwd"));
 
+    // 条目 id 与 parent 链必须跟随消息的**稳定 id**（存储迁移后不再是
+    // 位置式 m0/m1），这是 context_edit / 分支摘要能跨导出定位的前提。
+    let first_id = data.messages[0]
+        .id
+        .as_deref()
+        .expect("会话消息必须带稳定 id");
     let mid: SessionJsonlMessage = serde_json::from_str(lines[1]).unwrap();
     assert_eq!(mid.typ, "message");
-    assert_eq!(mid.id, "m0");
+    assert_eq!(mid.id, first_id, "条目 id 必须等于消息稳定 id");
     assert!(mid.parent_id.is_none());
 
     let mid2: SessionJsonlMessage = serde_json::from_str(lines[2]).unwrap();
-    assert_eq!(mid2.parent_id.as_deref(), Some("m0"));
+    assert_eq!(mid2.parent_id.as_deref(), Some(first_id));
+    assert_eq!(mid2.id, data.messages[1].id.as_deref().unwrap());
 
     let tail: SessionJsonlMeta = serde_json::from_str(lines.last().unwrap()).unwrap();
     assert_eq!(tail.typ, "meta");
@@ -1622,4 +1629,145 @@ async fn backfill_auto_titles_renames_only_random_names() {
         0,
         "回填必须幂等"
     );
+}
+
+// ── 消息稳定 id / 旧会话兼容回放 ────────────────────────────────────────────
+
+#[test]
+fn ensure_message_ids_is_deterministic_unique_and_idempotent() {
+    let mut messages = vec![
+        ChatMessage::user("same"),
+        ChatMessage::assistant("same"),
+        ChatMessage::user("same"),
+    ];
+    for m in &mut messages {
+        m.id = None; // 模拟完全没有 id 的旧会话
+    }
+
+    ensure_message_ids("s-legacy", &mut messages);
+    let ids: Vec<String> = messages.iter().map(|m| m.id.clone().unwrap()).collect();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(
+        ids.iter().collect::<std::collections::HashSet<_>>().len(),
+        3,
+        "位置不同但内容相同的消息也必须拿到不同 id"
+    );
+
+    // 已有 id 的调用是幂等的
+    let mut again = messages.clone();
+    ensure_message_ids("s-legacy", &mut again);
+    assert_eq!(
+        again.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+        messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>()
+    );
+
+    // 另一个进程加载同一旧文件，必须派生出完全相同的 id
+    let mut fresh = messages.clone();
+    for m in &mut fresh {
+        m.id = None;
+    }
+    ensure_message_ids("s-legacy", &mut fresh);
+    assert_eq!(
+        fresh
+            .iter()
+            .map(|m| m.id.clone().unwrap())
+            .collect::<Vec<_>>(),
+        ids,
+        "同一旧文件跨进程必须得到相同 id"
+    );
+
+    // 不同会话的派生 id 不应相同
+    let mut other = messages.clone();
+    for m in &mut other {
+        m.id = None;
+    }
+    ensure_message_ids("s-other", &mut other);
+    assert_ne!(other[0].id, messages[0].id);
+}
+
+#[test]
+fn legacy_session_json_without_ids_round_trips_with_stable_ids() {
+    let mut data = create_test_session().to_data();
+    data.messages = vec![
+        ChatMessage::user("旧消息"),
+        ChatMessage::assistant("旧回答"),
+    ];
+
+    // 构造真正的旧文件：序列化后剥掉每条消息的 id（会话自身的 id 字段不动）
+    let mut root = serde_json::to_value(&data).unwrap();
+    let messages = root["messages"].as_array_mut().unwrap();
+    assert!(messages[0].get("id").is_some(), "新格式默认写 id");
+    for m in messages.iter_mut() {
+        m.as_object_mut().unwrap().remove("id");
+    }
+    let legacy_json = serde_json::to_string(&root).unwrap();
+
+    let mut loaded: SessionData = serde_json::from_str(&legacy_json).unwrap();
+    assert!(
+        loaded.messages.iter().all(|m| m.id.is_none()),
+        "旧格式必须可读，且 id 为 None"
+    );
+    ensure_message_ids(&loaded.id, &mut loaded.messages);
+    let ids: Vec<String> = loaded
+        .messages
+        .iter()
+        .map(|m| m.id.clone().unwrap())
+        .collect();
+
+    // 写出后 JSON 带 id；再读回来 id 与内容都不变
+    let saved = serde_json::to_string(&loaded).unwrap();
+    let saved_value: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert!(saved_value["messages"][0].get("id").is_some());
+    let reloaded: SessionData = serde_json::from_str(&saved).unwrap();
+    assert_eq!(
+        reloaded
+            .messages
+            .iter()
+            .map(|m| m.id.clone().unwrap())
+            .collect::<Vec<_>>(),
+        ids
+    );
+    assert_eq!(reloaded.messages.len(), 2);
+    assert_eq!(reloaded.messages[0].content.as_text(), "旧消息");
+    assert_eq!(reloaded.messages[1].content.as_text(), "旧回答");
+}
+
+#[tokio::test]
+async fn store_load_migrates_legacy_file_and_preserves_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+    let mut data = create_test_session().to_data();
+    data.messages = vec![ChatMessage::user("A"), ChatMessage::assistant("B")];
+
+    // 用 store 自己生成文件，再把消息里的 id 抹掉，模拟磁盘上的历史会话
+    store.save_data(&data).await.unwrap();
+    let path = store.session_file_path(&data.id).unwrap();
+    let mut root: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    for m in root["messages"].as_array_mut().unwrap().iter_mut() {
+        m.as_object_mut().unwrap().remove("id");
+    }
+    std::fs::write(&path, serde_json::to_string(&root).unwrap()).unwrap();
+
+    let loaded = store.load(&data.id).await.unwrap();
+    let ids: Vec<String> = loaded
+        .messages
+        .iter()
+        .map(|m| m.id.clone().expect("load 必须完成旧文件迁移"))
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+
+    // 保存 → 再加载：稳定 id 不变，正文不变
+    store.save_data(&loaded).await.unwrap();
+    let reloaded = store.load(&data.id).await.unwrap();
+    assert_eq!(
+        reloaded
+            .messages
+            .iter()
+            .map(|m| m.id.clone().unwrap())
+            .collect::<Vec<_>>(),
+        ids
+    );
+    assert_eq!(reloaded.messages[1].content.as_text(), "B");
 }

@@ -16,6 +16,15 @@ fn now_timestamp_secs() -> Option<u64> {
     Some(chrono::Utc::now().timestamp() as u64)
 }
 
+/// 生成新消息的稳定 id（UUID v4，32 位 simple hex）。
+///
+/// 只在真实消息构造器里调用；`Default` 与显式 struct literal 保持 `None`，
+/// 由 `SessionStore::ensure_message_ids` 在落盘前确定性回填。这是「消息加
+/// 稳定 id」存储迁移的一半：新消息自带、旧消息按会话内容回放补齐。
+fn new_message_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
 // =============================================================================
 // 多模态内容块
 // =============================================================================
@@ -391,6 +400,16 @@ pub struct ChatMessage {
     /// 事件 created_at / 会话创建时间稳定兜底。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp_secs: Option<u64>,
+
+    /// 消息稳定 id：会话条目树 / 分支摘要 / `context_edit` 的定位键。
+    ///
+    /// **不进入任何协议序列化**：下面手写的 `Serialize` 有意不输出该字段，
+    /// 因此 provider 请求体、RPC `get_messages`、导出 JSONL 的字节保持原样，
+    /// prompt 前缀缓存不受影响。会话文件由 `SessionData` 的
+    /// `serialize_messages_with_ids` 显式注入；旧文件缺字段时按
+    /// `#[serde(default)]` 读成 `None`，再由 `SessionStore` 确定性回填。
+    #[serde(default)]
+    pub id: Option<String>,
 }
 
 // 自定义 Serialize：修复空 content 序列化问题
@@ -416,7 +435,10 @@ impl Serialize for ChatMessage {
             self.role == "assistant" && has_tool_calls && self.content.is_empty();
 
         // R30：字段数从 6 增至 7（加 timestamp_secs）；v1.0.505 增至 8（thinking_signature）；
-        // 保持为 None 时都不输出
+        // 保持为 None 时都不输出。
+        // v1.0.576：`id` 是**有意不输出**的第 9 个成员——它只经会话持久化的
+        // `serialize_messages_with_ids` 注入。这里输出它就会把内部 id 发给模型 /
+        // RPC / 导出 JSONL，改变协议字节并可能打断 prompt 前缀缓存。
         let mut state = serializer.serialize_struct("ChatMessage", 8)?;
         state.serialize_field("role", &self.role)?;
 
@@ -459,9 +481,11 @@ impl Default for ChatMessage {
             name: None,
             reasoning_content: None,
             thinking_signature: None,
-            // Default 是空模板而非真实消息，不写创建时间；真实消息请用各构造器
-            // （它们会写入 now_timestamp_secs）。该字段从不进入 API 请求 JSON。
+            // Default 是空模板而非真实消息，不写创建时间、也不分配稳定 id；
+            // 真实消息请用各构造器（它们会写入 now_timestamp_secs 与 new_message_id）。
+            // 这两个字段从不进入 API 请求 JSON。
             timestamp_secs: None,
+            id: None,
         }
     }
 }
@@ -478,6 +502,7 @@ impl ChatMessage {
             reasoning_content: None,
             thinking_signature: None,
             timestamp_secs: now_timestamp_secs(),
+            id: Some(new_message_id()),
         }
     }
 
@@ -492,6 +517,7 @@ impl ChatMessage {
             reasoning_content: None,
             thinking_signature: None,
             timestamp_secs: now_timestamp_secs(),
+            id: Some(new_message_id()),
         }
     }
 
@@ -506,6 +532,7 @@ impl ChatMessage {
             reasoning_content: None,
             thinking_signature: None,
             timestamp_secs: now_timestamp_secs(),
+            id: Some(new_message_id()),
         }
     }
 
@@ -520,6 +547,7 @@ impl ChatMessage {
             reasoning_content: None,
             thinking_signature: None,
             timestamp_secs: now_timestamp_secs(),
+            id: Some(new_message_id()),
         }
     }
 
@@ -534,6 +562,7 @@ impl ChatMessage {
             reasoning_content: None,
             thinking_signature: None,
             timestamp_secs: now_timestamp_secs(),
+            id: Some(new_message_id()),
         }
     }
 
@@ -566,6 +595,7 @@ impl ChatMessage {
             reasoning_content: None,
             thinking_signature: None,
             timestamp_secs: now_timestamp_secs(),
+            id: Some(new_message_id()),
         }
     }
 
@@ -1700,6 +1730,35 @@ mod tests {
             .unwrap()
             .get("reasoning_effort")
             .is_none());
+    }
+
+    #[test]
+    fn chat_message_id_is_stable_but_never_enters_protocol_json() {
+        let msg = ChatMessage::user("hello");
+        let id = msg.id.clone().expect("真实消息构造器必须分配稳定 id");
+        assert_eq!(id.len(), 32, "UUID v4 simple hex");
+
+        // 协议 / API 请求字节不能带 id（prompt 前缀缓存硬约束）
+        let protocol_json = serde_json::to_value(&msg).unwrap();
+        assert!(
+            protocol_json.get("id").is_none(),
+            "id 不得进入协议 JSON: {protocol_json}"
+        );
+        let back: ChatMessage = serde_json::from_value(protocol_json).unwrap();
+        assert!(back.id.is_none(), "协议 JSON 反序列化为无 id 的等价消息");
+        assert_eq!(back.content.as_text(), "hello");
+
+        // 会话持久化形状由 session_store 显式注入，模型层不越界
+        let mut persisted = serde_json::to_value(&msg).unwrap();
+        persisted
+            .as_object_mut()
+            .unwrap()
+            .insert("id".into(), serde_json::Value::String(id.clone()));
+        let restored: ChatMessage = serde_json::from_value(persisted).unwrap();
+        assert_eq!(restored.id.as_deref(), Some(id.as_str()));
+
+        // 不同实例必须拿到不同 id
+        assert_ne!(msg.id, ChatMessage::user("hello").id);
     }
 
     #[test]

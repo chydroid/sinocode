@@ -74,3 +74,19 @@ for line in p.stdout:
     if event["type"] == "done":
         print(event["output"], "success=", event["success"])
 ```
+
+## 6. 会话导出 JSONL（与 stdout wire 区分，勿混淆）
+
+`SessionStore::export_jsonl` 产出的是**文件交换格式**（`sinocode-session-jsonl
+v2` 条目日志），不是上文的 `HeadlessEvent` stdout 流。消息稳定 id 迁移后：
+
+- 每条 `message` 条目的 `id` 直接取 `ChatMessage.id`；其 `message` 对象也带
+  同一个 `id`。旧文件可能两者都缺、或条目仍是位置式 `m{i}`，导入时按条目
+  id 回填，`context_edit.target_id` 因此能跨导出/导入稳定定位。
+- **stdout wire 零变化**：`ChatMessage` 的自定义 `Serialize` 有意不输出
+  `id`，发给模型的请求体、RPC `get_messages` 与 `--output-format jsonl` 的
+  字节与迁移前完全一致（prompt 前缀缓存不受影响）。稳定 id 只经
+  `serialize_messages_with_ids` 注入会话 JSON / JSONL 镜像 / 快照。
+- 兼容回放：旧会话 JSON 缺 `id` 时按 `#[serde(default)]` 读成 `None`，由
+  `ensure_message_ids` 按「会话 id + 位置 + 内容」确定性派生，同一文件
+  跨进程加载得到相同 id。

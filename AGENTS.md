@@ -116,6 +116,14 @@ cd gui && npx playwright install chromium && npm run test:e2e
   `ResponseRouter` 注册 oneshot 再写 stdin，通知统一交 `handle_stdio_notification`。
   不要退回「每个请求自己持 stdout 锁读行」——那会让空闲期下行无人读，并需要
   `early_responses` 暂存表给并发请求擦屁股。契约见 `docs/mcp-conformance.md` §6。
+- 消息稳定 id **只在会话持久化里出现**：`ChatMessage` 的自定义 `Serialize`
+  有意不输出 `id`（provider 请求体 / RPC / headless JSONL 字节保持不变，
+  不影响 prompt 前缀缓存）；`SessionData` 与 `SessionSnapshot` 的 `messages`
+  走 `serialize_messages_with_ids` 注入，旧文件由 `ensure_message_ids` 按
+  「会话 id + 位置 + 内容」确定性回填。导出条目日志的条目 id 必须取 `msg.id`，
+  不要退回位置式 `m{i}`，否则 `context_edit` / 分支摘要无法跨导出定位。
+  **新增/修改接线契约 needle 后必须跑一次 `cargo fmt --all` 再跑门禁**：
+  rustfmt 折行会让含 `.router.register(` 这类 needle 静默失效（本轮实测）。
 
 ## 6. 已知技术债（动之前先读，别重复立项）
 
@@ -134,10 +142,11 @@ cd gui && npx playwright install chromium && npm run test:e2e
 | `<deferred_tools>` 静态索引 / `search_tools` 只在有 MCP 时注册 | 均为**有意设计**：前者保 Tier1 前缀字节稳定，后者不给基线会话增加工具负担。改成动态检索会动到所有会话的 prompt cache，需独立立项 | `registry/mod.rs:283, 826` |
 | 依赖逐项 exact-pin | **有意不做**：caret 范围便于接收兼容安全补丁，精确版本由入库的 `Cargo.lock` / `package-lock.json` 固定；CI 用 `--locked`（禁 `--no-deps`）+ `npm ci` + rustsec audit 保证可复现 | `SECURITY.md` §4、`ci.yml` 的 deps job |
 | `ProtocolEvent::ToolProgress` 零生产调用 | **不是死代码，不要接线到 `run_command`**：整套 `ProtocolEvent` 是 SDK 开放交换格式（仅 `lib.rs` 导出 + 协议单测），运行时流是 `AgentStreamEvent`，已有 `CommandOutput` 逐行流式输出，等价于 Pi `tool_execution_update`。headless 忽略它是「刻意保持 wire 稳定」的显式决定。把两套协议混接会造假接线 | `protocol.rs:499`、`agent/mod.rs:1225`、`headless_adapter.rs:195` |
-| `context_edit` 运行时化 | **结构性障碍，勿当低成本接线**：`ContextEditEntry` 的投影只在 `export_jsonl`/`import_jsonl` 生效；运行时 `SessionData.messages` 是线性 `Vec<ChatMessage>`，而 `ChatMessage` **无稳定 id**（只有 tool 消息有 `tool_call_id`）。Pi 的条目树 id 模型不适用；真要做须先做「消息加稳定 id + 自定义 Serialize/Deserialize + 全仓构造点」的存储格式迁移，独立立项 | `session_entry_log.rs:118,519`、`types.rs:350`、`session_store/mod.rs:359` |
+| `context_edit` 运行时化 | **前置已完成，运行时仍未做**：2026-11-15 起 `ChatMessage` 有稳定 id，导出/导入的条目 id 与消息 id 打通，`ContextEditEntry` 在条目日志投影中可按稳定 id 生效。但运行时 `SessionData.messages` 仍是线性 `Vec<ChatMessage>`，没有 active leaf / 分支状态，条目树运行时化、`context_edit` 进主循环仍须独立立项，勿当低成本接线 | `session_entry_log.rs`、`session_store/mod.rs`、`types.rs` |
+| ~~消息稳定 id / 会话存储迁移~~ | **已接线**（2026-11-15，v1.0.575 后）：新构造器发 uuid、旧会话确定性回填（`ensure_message_ids`），协议 Serialize 不输出 id（wire 零变化），会话 JSON / 镜像 / 快照经 `serialize_messages_with_ids` 注入，导出条目 id 取 `msg.id`。30 条接线契约中 3 条专属且经三条负向实证；旧会话兼容回放、跨进程稳定、provider wire 不含 id 均有测试 | `types.rs`、`session_store/mod.rs`、`session.rs`、`jsonl_mirror.rs`、`session_entry_log.rs` |
 | `Scheduler::evaluate_all` / `should_wake` / `sleep_remaining_ms` / `failed_dependencies` 零外部调用 | **不是「未接线的调度循环」，禁止为接线而接线**：规划 M4 明确定义 `Scheduler` 是只读派生视图 API；`run_loop.rs` 的 task 接线只 emit `AgentRun` 事件，项目**没有可执行任务队列**。硬接进轮次边界只会变成「调用后丢结果」的空调用（§1 明令禁止）。`evaluate` 已被 `consume.rs` 生产消费 | `task/sched.rs:10-14,118`、`agent/run_loop.rs:325`、`task/consume.rs:105` |
 | ~~provider 级观测钩子~~ | **已接线**（2026-11-15，v1.0.575 后）：`HookEvent::ProviderRequest/Response` 只读 Observer，两条推理路径各接一对请求/响应，24 条接线契约中 4 条专属且经三条负向实证。**边界**：core 拿不到 HTTP headers/status，刻意不开放 header 改写；goal_gate / review / digest / 连通性探测等辅助调用未覆盖，不宣称完整；stdout wire 未变 | `docs/sdk.md` §4、`agent/hooks_sandbox.rs`、`scripts/check-wiring.ps1` |
-| Virtual Models / per-model compaction overrides / 会话内条目树 | 真实未覆盖，仍需独立立项：Virtual Models 要逐请求路由 + sticky cache + 分支状态；compaction overrides 触碰事故驱动的阈值；条目树要改会话存储模型。勿与传输层/存储迁移外的改动混做 | `docs/pi-gap-analysis-2026-10.md` §12、`D:\develop\pi\packages\coding-agent\docs\virtual-models.md` |
+| Virtual Models / per-model compaction overrides / 会话内条目树 | 真实未覆盖，仍需独立立项：Virtual Models 要逐请求路由 + sticky cache + 分支状态；compaction overrides 触碰事故驱动的阈值；条目树的**存储前置**（稳定 id）已完成，但运行时 active leaf / 分支状态 / 分支摘要仍要改会话模型。勿与传输层/存储迁移外的改动混做 | `docs/pi-gap-analysis-2026-10.md` §12、`D:\develop\pi\packages\coding-agent\docs\virtual-models.md`、`D:\develop\pi\packages\coding-agent\docs\session-format.md` |
 | `HookEvent::default_mode()` 零生产调用 | **本轮新发现，未接线、勿当已生效**：全仓仅 `hooks/tests.rs` 调用；`parse_single_hook` 未指定 `mode` 时写死 `async_run: false`，`execute_hooks` 也只看 `async_run`，实际默认恒为 Gate。把 `effective_mode()` 最后一档改成 `event.default_mode()` 会改变 Observer 类 hook 的执行语义（可能让某些 deny 不再生效），属**行为变更**，须独立实测后再立；本轮只读性改由 `HookManager::observe` + SDK 净化保证，不依赖它 | `hooks/mod.rs:276,324`（`effective_mode` / `default_mode`）、`hooks/tests.rs` |
 
 ## 7. 对照 Pi 的口径

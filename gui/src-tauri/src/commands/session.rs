@@ -971,6 +971,7 @@ mod session_field_tests {
 
     fn make_user_message(content: &str) -> ChatMessage {
         ChatMessage {
+            id: None,
             role: "user".to_string(),
             content: MessageContent::Text(content.to_string()),
             tool_calls: None,

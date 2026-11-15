@@ -3015,6 +3015,7 @@ impl ContextManager {
             .map(|pm| {
                 if pm.role == "tool" {
                     ChatMessage {
+                        id: None,
                         role: "user".to_string(),
                         content: MessageContent::text(format!("[工具结果] {}", pm.content)),
                         tool_calls: None,
@@ -3034,6 +3035,7 @@ impl ContextManager {
     /// PromptMessage → ChatMessage（文本消息，无工具字段）
     fn prompt_message_to_chat(pm: &PromptMessage) -> ChatMessage {
         ChatMessage {
+            id: None,
             role: pm.role.clone(),
             content: MessageContent::text(pm.content.clone()),
             tool_calls: None,
