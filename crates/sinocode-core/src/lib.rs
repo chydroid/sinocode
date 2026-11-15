@@ -91,6 +91,7 @@ pub mod session_metrics;
 pub mod session_search;
 pub mod session_store;
 mod session_store_sqlite;
+pub mod session_tree;
 pub mod skills;
 pub mod slash_catalog;
 pub mod slash_commands;

@@ -1082,6 +1082,10 @@ Start-Sleep -Milliseconds 300
                                                     .as_ref()
                                                     .map(|d| d.task_events.clone())
                                                     .unwrap_or_default(),
+                                                // P4：保留已有条目树（GUI UI 未接线先透传保真）
+                                                entry_tree: existing
+                                                    .as_ref()
+                                                    .and_then(|d| d.entry_tree.clone()),
                                                 // v1.0.438：已有会话沿用原项目；
                                                 // 新会话记录当前项目（窗口关闭时保存）。
                                                 // 注意 `or_else` 闭包里不能 await，

@@ -86,6 +86,7 @@ pub async fn create_session(
         rewind_undo_snapshot: None,
         // 新建会话：尚无任务事件流
         task_events: Vec::new(),
+        entry_tree: None,
         project_root: None,
     };
 

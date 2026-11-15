@@ -232,6 +232,38 @@ $contracts = @(
     @{
         id = 'checkpoint-conversation-ids'; needle = 'conversation_snapshot_json(&self.messages)'; minFiles = 2
         note = '自动写前检查点与轮次检查点都必须走共用快照形状（含稳定 id）；各自 to_value(m) 会让 /rewind 恢复出的历史丢光 id'
+    },
+    @{
+        # P4：三个请求构造点（step_infer 路由/直连 + tool_execution 续写）都必须挂投影；
+        # 缺任一路该路径上的请求就带着被用户移除的消息，与其它路径看到不同上下文
+        id = 'context-edit-projection'; needle = 'project_context_edits('; minFiles = 3
+        note = 'agent/entry_tree.rs 定义 + step_infer.rs 两路 + tool_execution.rs 续写；任意一路漏挂，context_edit 在该路径静默失效'
+    },
+    @{
+        id = 'entry-tree-branch-op'; needle = 'switch_branch('; minFiles = 3
+        note = 'agent/entry_tree.rs 定义 + CLI /checkout 调用 + Session 侧回放测试；缺任一处分支切换即不可达'
+    },
+    @{
+        # 恢复专属 needle：Session::branch 的继承点也调 set_entry_tree，通用 needle
+        # 会在 from_data 漏恢复时被继承点灌水假通过
+        id = 'entry-tree-restore'; needle = 'if let Some(tree) = data.entry_tree.clone()'; minFiles = 1
+        note = 'from_data 必须把持久化的条目树恢复进 AgentLoop（Session::branch 继承走 set_entry_tree 另计）；漏恢复则重开应用后分支/编辑全丢'
+    },
+    @{
+        id = 'entry-tree-persisted'; needle = '.entry_tree().clone()'; minFiles = 1
+        note = 'to_data 必须携带非空条目树；漏携带则分支与 context_edit 永不落盘'
+    },
+    @{
+        id = 'entry-tree-cli-branch'; needle = 'branch_at_entry('; minFiles = 2
+        note = '/branch 分发臂 (slash/mod.rs) 与处理方法 (repl/status.rs) 必须成对存在'
+    },
+    @{
+        id = 'entry-tree-cli-checkout'; needle = 'checkout_branch('; minFiles = 2
+        note = '/checkout 分发臂与处理方法必须成对存在'
+    },
+    @{
+        id = 'entry-tree-cli-context-edit'; needle = 'context_edit_command('; minFiles = 2
+        note = '/context-edit 分发臂与处理方法必须成对存在'
     }
 )
 

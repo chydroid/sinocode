@@ -269,6 +269,259 @@ impl ReplSession {
         Ok(())
     }
 
+    // =========================================================================
+    // P4：运行时条目树（/branch /tree /checkout /context-edit）
+    // =========================================================================
+
+    /// `/tree`：查看非活动分支与 context_edit 列表
+    pub(crate) fn list_entry_tree(&self) {
+        if let Some(ref al) = self.agent_loop {
+            let tree = al.entry_tree();
+            if tree.is_empty() {
+                println!("当前会话没有分支或上下文编辑（纯线性会话）");
+                return;
+            }
+            if tree.branches.is_empty() {
+                println!("分支：无");
+            } else {
+                println!("分支（/checkout <ID> 切换）：");
+                for b in &tree.branches {
+                    let anchor = if b.root_parent.is_empty() {
+                        "会话开头".to_string()
+                    } else {
+                        format!("分支点 {}", b.root_parent)
+                    };
+                    let summary = b
+                        .summary
+                        .as_deref()
+                        .map(|s| {
+                            let preview: String = s.chars().take(60).collect();
+                            format!(
+                                "  摘要: {}{}",
+                                preview,
+                                if s.chars().count() > 60 { "…" } else { "" }
+                            )
+                        })
+                        .unwrap_or_default();
+                    println!(
+                        "  {}  {}条消息  {}{}",
+                        b.id,
+                        b.messages.len(),
+                        anchor,
+                        summary
+                    );
+                }
+            }
+            if tree.edits.is_empty() {
+                println!("上下文编辑：无");
+            } else {
+                println!("上下文编辑（/context-edit --undo <编辑ID> 撤销）：");
+                for e in &tree.edits {
+                    let mode = if e.replacement.is_some() {
+                        "替换"
+                    } else {
+                        "移除"
+                    };
+                    let anchored = if e.created_at_leaf.is_empty() {
+                        "任意路径".to_string()
+                    } else {
+                        format!("锚点 {}", e.created_at_leaf)
+                    };
+                    println!("  {}  目标 {}（{}）  {}", e.id, e.target_id, mode, anchored);
+                }
+            }
+            println!(
+                "消息 ID 对照（最新 5 条）：{}",
+                al.messages()
+                    .iter()
+                    .rev()
+                    .take(5)
+                    .rev()
+                    .filter_map(|m| m.id.as_deref().map(|id| format!("{}({})", id, m.role)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        } else {
+            println!("简化循环模式下不支持条目树操作");
+        }
+    }
+
+    /// `/branch <n>`：在第 n 条可见消息（1-based，user/assistant）处开分支
+    pub(crate) fn branch_at_entry(&mut self, index_str: &str) -> anyhow::Result<()> {
+        let Some(ref mut al) = self.agent_loop else {
+            println!("简化循环模式下不支持分支操作");
+            return Ok(());
+        };
+        let index = if index_str == "last" {
+            sinocode_core::rewind_target_count(al.messages())
+        } else {
+            match index_str.parse::<usize>() {
+                Ok(n) => n,
+                Err(_) => {
+                    println!("用法：/branch <可见消息编号|last>（/rewind 同一套编号，无参数时用 /tree 查看）");
+                    return Ok(());
+                }
+            }
+        };
+        match al.branch_at(index, None) {
+            Ok(outcome) => {
+                println!(
+                    "✅ 分支 {} 已创建：{} 条消息移入分支（分支点 #{}）",
+                    outcome.branch_id, outcome.moved_count, outcome.actual_target
+                );
+                println!(
+                    "   用 /checkout {} 可切回；/tree 查看全部分支",
+                    outcome.branch_id
+                );
+                self.messages = al.messages().to_vec();
+            }
+            Err(e) => println!("❌ 开分支失败: {}", e),
+        }
+        Ok(())
+    }
+
+    /// `/checkout <分支ID>`：切换到指定分支（支持前缀匹配）
+    pub(crate) fn checkout_branch(&mut self, branch_id: &str) -> anyhow::Result<()> {
+        let Some(ref mut al) = self.agent_loop else {
+            println!("简化循环模式下不支持分支操作");
+            return Ok(());
+        };
+        if branch_id.is_empty() {
+            self.list_entry_tree();
+            return Ok(());
+        }
+        match al.switch_branch(branch_id) {
+            Ok(outcome) => {
+                println!(
+                    "✅ 已切换到分支 {}：恢复 {} 条消息",
+                    outcome.activated_branch_id, outcome.restored_count
+                );
+                if outcome.abandoned_count > 0 {
+                    println!(
+                        "   当前路径 {} 条消息已保存为新分支 {}（可 /checkout 切回）",
+                        outcome.abandoned_count,
+                        outcome.saved_branch_id.as_deref().unwrap_or("?")
+                    );
+                }
+                if outcome.summary_injected {
+                    println!("   已注入被放弃路径的确定性分支摘要");
+                }
+                self.messages = al.messages().to_vec();
+            }
+            Err(e) => println!("❌ 切换分支失败: {}", e),
+        }
+        Ok(())
+    }
+
+    /// `/context-edit <目标> [--clear|<新内容>]` / `--undo <编辑ID>`
+    ///
+    /// 目标：消息稳定 id（或唯一前缀）或 `#N`（1-based 全量消息序号）。
+    /// 编辑只影响未来模型请求；原始历史、UI 与导出不变。
+    pub(crate) fn context_edit_command(&mut self, args: &str) -> anyhow::Result<()> {
+        let args = args.trim();
+        if args.is_empty() {
+            if let Some(ref al) = self.agent_loop {
+                let edits = al.list_context_edits();
+                if edits.is_empty() {
+                    println!("没有 context_edit。用法：/context-edit <消息ID|#序号> [--clear|<新内容>]，--undo <编辑ID> 撤销");
+                } else {
+                    for e in edits {
+                        println!(
+                            "  {}  目标 {}（{}）",
+                            e.id,
+                            e.target_id,
+                            if e.replacement.is_some() {
+                                "替换"
+                            } else {
+                                "移除"
+                            }
+                        );
+                    }
+                }
+            } else {
+                println!("简化循环模式下不支持上下文编辑");
+            }
+            return Ok(());
+        }
+        if let Some(rest) = args.strip_prefix("--undo") {
+            let edit_id = rest.trim();
+            if let Some(ref mut al) = self.agent_loop {
+                match al.remove_context_edit(edit_id) {
+                    Ok(id) => println!("✅ 已撤销编辑 {}（投影恢复原样）", id),
+                    Err(e) => println!("❌ 撤销失败: {}", e),
+                }
+            } else {
+                println!("简化循环模式下不支持上下文编辑");
+            }
+            return Ok(());
+        }
+
+        // 解析目标与内容：<target> [--clear | <text...>]
+        let (target, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+        let target_id = self.resolve_message_id(target);
+        let Some(target_id) = target_id else {
+            println!(
+                "❌ 目标不存在: {}（消息 ID 可用 /tree 查看，或用 #N 全量序号）",
+                target
+            );
+            return Ok(());
+        };
+        let rest = rest.trim();
+        let Some(ref mut al) = self.agent_loop else {
+            println!("简化循环模式下不支持上下文编辑");
+            return Ok(());
+        };
+        let result = if rest == "--clear" || rest.is_empty() {
+            al.context_edit(&target_id, None)
+        } else {
+            al.context_edit(
+                &target_id,
+                Some(sinocode_models::types::MessageContent::text(rest)),
+            )
+        };
+        match result {
+            Ok(edit_id) => {
+                println!(
+                    "✅ 编辑 {} 已追加：目标 {} 将在未来请求中{}（原始历史不变）",
+                    edit_id,
+                    target_id,
+                    if rest == "--clear" || rest.is_empty() {
+                        "被移除"
+                    } else {
+                        "被替换"
+                    }
+                );
+            }
+            Err(e) => println!("❌ 编辑失败: {}", e),
+        }
+        Ok(())
+    }
+
+    /// 解析消息目标：精确 id → 唯一前缀 → `#N`（1-based 全量消息序号）
+    fn resolve_message_id(&self, target: &str) -> Option<String> {
+        let al = self.agent_loop.as_ref()?;
+        let messages = al.messages();
+        if let Some(rest) = target.strip_prefix('#') {
+            let n: usize = rest.parse().ok()?;
+            return messages.get(n.checked_sub(1)?).and_then(|m| m.id.clone());
+        }
+        // 精确 id 优先
+        if messages.iter().any(|m| m.id.as_deref() == Some(target)) {
+            return Some(target.to_string());
+        }
+        // 唯一前缀
+        let matches: Vec<String> = messages
+            .iter()
+            .filter_map(|m| m.id.clone())
+            .filter(|id| id.starts_with(target))
+            .collect();
+        if matches.len() == 1 {
+            Some(matches[0].clone())
+        } else {
+            None
+        }
+    }
+
     /// 并行执行批量任务
     ///
     /// 为每个任务创建独立的 git worktree，使用 tokio 并行执行。

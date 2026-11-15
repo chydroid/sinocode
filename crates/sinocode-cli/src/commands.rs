@@ -1804,6 +1804,10 @@ pub(crate) fn handle_help() -> anyhow::Result<()> {
     println!("  /status          显示状态");
     println!("  /clear           清空对话");
     println!("  /rewind [n|last] 回滚到指定检查点");
+    println!("  /branch <n|last> 在指定消息处开分支（保留后缀可切换）");
+    println!("  /tree            查看分支与上下文编辑");
+    println!("  /checkout <ID>   切换到指定分支");
+    println!("  /context-edit <消息ID|#N> [--clear|<内容>] 编辑未来上下文（原始历史不变）");
     println!("  /undo            撤销最近一次写操作");
     println!("  /redo            重做最近一次被撤销的操作");
     println!("  /batch t1 | t2   并行执行多个任务");

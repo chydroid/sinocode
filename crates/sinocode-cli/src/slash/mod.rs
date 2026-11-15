@@ -48,6 +48,9 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
             SlashCommand::Cost => Some("/cost"),
             SlashCommand::Progress => Some("/progress"),
             SlashCommand::Rewind => Some("/rewind"),
+            SlashCommand::Tree => Some("/tree"),
+            SlashCommand::Checkout => Some("/checkout"),
+            SlashCommand::ContextEdit => Some("/context-edit"),
             SlashCommand::Review => Some("/review"),
             SlashCommand::Test => Some("/test"),
             SlashCommand::Memory => Some("/memory"),
@@ -69,6 +72,8 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 session.messages.clear();
                 if let Some(agent_loop) = session.agent_loop.as_mut() {
                     agent_loop.set_messages(Vec::new());
+                    // P4：整体重置语义——分支与 context_edit 一并清空
+                    agent_loop.reset_entry_tree();
                 }
                 *session.context_snapshot.write().await = None;
                 session.planned_steps.clear();
@@ -851,6 +856,25 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
             let target = if args.is_empty() { "last" } else { args };
             if let Err(e) = session.rewind_checkpoint(target).await {
                 println!("[错误] 回滚失败: {}", e);
+            }
+        }
+        // P4：运行时条目树（branch_at / switch_branch / context_edit）
+        "/tree" | "/branches" => {
+            session.list_entry_tree();
+        }
+        "/branch" => {
+            if let Err(e) = session.branch_at_entry(args.trim()) {
+                println!("[错误] 开分支失败: {}", e);
+            }
+        }
+        "/checkout" => {
+            if let Err(e) = session.checkout_branch(args.trim()) {
+                println!("[错误] 切换分支失败: {}", e);
+            }
+        }
+        "/context-edit" => {
+            if let Err(e) = session.context_edit_command(args) {
+                println!("[错误] 上下文编辑失败: {}", e);
             }
         }
         "/undo" => match session.executor.undo_last().await {

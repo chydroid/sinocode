@@ -220,6 +220,7 @@ fn test_export_markdown() {
         tool_call_decisions: HashMap::new(),
         rewind_undo_snapshot: None,
         task_events: Vec::new(),
+        entry_tree: None,
         project_root: None,
     };
 
@@ -256,6 +257,7 @@ fn test_export_markdown_no_title() {
         tool_call_decisions: HashMap::new(),
         rewind_undo_snapshot: None,
         task_events: Vec::new(),
+        entry_tree: None,
         project_root: None,
     };
 
@@ -296,6 +298,7 @@ fn test_export_markdown_with_tool_calls() {
         tool_call_decisions: HashMap::new(),
         rewind_undo_snapshot: None,
         task_events: Vec::new(),
+        entry_tree: None,
         project_root: None,
     };
 
@@ -327,6 +330,7 @@ fn test_export_json() {
         tool_call_decisions: HashMap::new(),
         rewind_undo_snapshot: None,
         task_events: Vec::new(),
+        entry_tree: None,
         project_root: None,
     };
 
@@ -365,6 +369,7 @@ fn test_session_data_roundtrip() {
         tool_call_decisions: HashMap::new(),
         rewind_undo_snapshot: None,
         task_events: Vec::new(),
+        entry_tree: None,
         project_root: None,
     };
 
@@ -404,6 +409,7 @@ fn test_extract_metadata() {
         tool_call_decisions: HashMap::new(),
         rewind_undo_snapshot: None,
         task_events: Vec::new(),
+        entry_tree: None,
         project_root: None,
     };
 
@@ -620,6 +626,7 @@ async fn test_concurrent_save_same_session() {
             tool_call_decisions: HashMap::new(),
             rewind_undo_snapshot: None,
             task_events: Vec::new(),
+            entry_tree: None,
             project_root: None,
         };
         handles.push(tokio::spawn(async move {
@@ -707,6 +714,7 @@ async fn test_concurrent_save_different_sessions() {
             tool_call_decisions: HashMap::new(),
             rewind_undo_snapshot: None,
             task_events: Vec::new(),
+            entry_tree: None,
             project_root: None,
         };
         handles.push(tokio::spawn(async move {
@@ -755,6 +763,7 @@ async fn test_bak_backup_created_on_save() {
         tool_call_decisions: HashMap::new(),
         rewind_undo_snapshot: None,
         task_events: Vec::new(),
+        entry_tree: None,
         project_root: None,
     };
 
@@ -862,6 +871,7 @@ fn build_jsonl_test_data() -> SessionData {
         tool_call_decisions: std::collections::HashMap::new(),
         rewind_undo_snapshot: None,
         task_events: Vec::new(),
+        entry_tree: None,
     };
     data.config.working_dir = Some("./test-cwd".to_string());
     data.messages = create_test_messages();
@@ -1123,6 +1133,7 @@ fn session_data_with_task_events(events: Vec<crate::task::TaskEventLine>) -> Ses
         tool_call_decisions: std::collections::HashMap::new(),
         rewind_undo_snapshot: None,
         task_events: events,
+        entry_tree: None,
         project_root: None,
     }
 }
@@ -1855,4 +1866,130 @@ fn rewind_undo_snapshot_keeps_message_ids_across_persistence() {
         .collect();
     assert_eq!(restored, ids);
     assert_eq!(snapshot.messages[0].content.as_text(), "回滚前的问题");
+}
+
+// =============================================================================
+// P4：运行时条目树（分支 + context_edit）持久化与 JSONL 导出往返
+// =============================================================================
+
+/// 构造带条目树的 SessionData：活动路径 2 条消息 + 1 个分支（2 条消息）+
+/// 1 条 context_edit（移除活动路径第 1 条）。
+fn p4_session_data() -> SessionData {
+    let mut m1 = ChatMessage::user("主线问题");
+    m1.id = Some("pm1".into());
+    let mut m2 = ChatMessage::assistant("主线回答");
+    m2.id = Some("pm2".into());
+    let mut b1 = ChatMessage::user("分支问题");
+    b1.id = Some("pb1".into());
+    let mut b2 = ChatMessage::assistant("分支回答");
+    b2.id = Some("pb2".into());
+
+    SessionData {
+        id: "p4-tree".into(),
+        title: Some("P4 条目树".into()),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+        status: crate::session::SessionStatus::Completed,
+        config: SessionConfig::default(),
+        messages: vec![m1, m2],
+        snapshots: Vec::new(),
+        snapshot_index: 0,
+        events: None,
+        parent_session_id: None,
+        agent_loop_state: None,
+        model: None,
+        interrupt_reason: None,
+        context_snapshot: None,
+        iteration_count: 0,
+        tool_call_decisions: std::collections::HashMap::new(),
+        rewind_undo_snapshot: None,
+        task_events: Vec::new(),
+        entry_tree: Some(crate::session_tree::RuntimeEntryTree {
+            branches: vec![crate::session_tree::OffPathBranch {
+                id: "branch-1".into(),
+                root_parent: "pm1".into(),
+                messages: vec![b1, b2],
+                summary: Some("分支路径摘要".into()),
+                created_at_ms: 1_700_000_000_000,
+            }],
+            edits: vec![crate::session_tree::ContextEditState {
+                id: "edit-1".into(),
+                target_id: "pm1".into(),
+                replacement: None,
+                created_at_leaf: "pm2".into(),
+                created_at_ms: 1_700_000_000_001,
+            }],
+        }),
+        project_root: None,
+    }
+}
+
+#[tokio::test]
+async fn test_p4_entry_tree_persists_with_session_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+    let data = p4_session_data();
+    store.save_data(&data).await.unwrap();
+
+    let loaded = store.load("p4-tree").await.unwrap();
+    let tree = loaded.entry_tree.expect("条目树必须随会话 JSON 落盘");
+    assert_eq!(tree.branches.len(), 1);
+    assert_eq!(tree.branches[0].messages.len(), 2);
+    assert_eq!(tree.branches[0].messages[0].id.as_deref(), Some("pb1"));
+    assert_eq!(tree.branches[0].summary.as_deref(), Some("分支路径摘要"));
+    assert_eq!(tree.edits.len(), 1);
+    assert_eq!(tree.edits[0].target_id, "pm1");
+}
+
+#[tokio::test]
+async fn test_p4_jsonl_export_roundtrip_keeps_tree_and_active_leaf() {
+    let data = p4_session_data();
+    let jsonl = SessionStore::export_jsonl(&data).unwrap();
+
+    // 导出条目：分支消息 + 分支摘要 + context_edit + 活动链（活动链在最后）
+    assert!(jsonl.contains("\"pb1\""), "分支消息应导出为条目");
+    assert!(jsonl.contains("branch_summary"), "分支摘要应导出");
+    assert!(jsonl.contains("context_edit"), "context_edit 应导出");
+    // 分支消息带唯一稳定 id 时直接采用；命名空间 id 仅在缺 id/碰撞时派生
+    assert!(jsonl.contains("\"pb1\""));
+
+    // 带 meta 导入：活动路径 = messages（不受分支影响），条目树原样恢复
+    let imported = SessionStore::import_jsonl(&jsonl).unwrap();
+    assert_eq!(
+        imported
+            .messages
+            .iter()
+            .map(|m| m.id.as_deref().expect("导入消息必须带 id"))
+            .collect::<Vec<_>>(),
+        vec!["pm1", "pm2"],
+        "导入后活动路径必须是原活动链"
+    );
+    let tree = imported.entry_tree.expect("meta.data 应携带条目树");
+    assert_eq!(tree.branches.len(), 1);
+    assert_eq!(tree.branches[0].root_parent, "pm1");
+    assert_eq!(tree.edits.len(), 1);
+}
+
+#[tokio::test]
+async fn test_p4_jsonl_import_without_meta_projects_active_path_only() {
+    let data = p4_session_data();
+    let jsonl = SessionStore::export_jsonl(&data).unwrap();
+    // 去掉 meta 行，模拟外部工具只消费条目
+    let entries_only: String = jsonl
+        .lines()
+        .filter(|l| !l.contains("\"typ\":\"meta\""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let imported = SessionStore::import_jsonl(&entries_only).unwrap();
+    // 非 meta 导入走压缩/编辑投影：pm1 被编辑移除 → 只剩 pm2
+    let texts: Vec<String> = imported
+        .messages
+        .iter()
+        .map(|m| m.content.as_text())
+        .collect();
+    assert_eq!(texts, vec!["主线回答"], "投影应应用 context_edit 移除 pm1");
+    assert!(
+        imported.entry_tree.is_none(),
+        "非 meta 导入不恢复条目树（活动路径线性导入）"
+    );
 }

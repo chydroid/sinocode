@@ -721,6 +721,11 @@ impl Session {
         let context_window = self.config.context_window;
 
         let mut agent_loop = AgentLoop::new(agent_config, provider, executor);
+        // P4：分支会话继承父会话的条目树（分支与 context_edit 随历史副本一起带走；
+        // 编辑锚点仍指向复制后的同 id 消息，语义不变）
+        if !self.agent_loop.entry_tree().is_empty() {
+            agent_loop.set_entry_tree(self.agent_loop.entry_tree().clone());
+        }
         // R13-CORE-001 修复：分支共享父会话的完整消息历史，必须重建 ContextManager 的
         // token 使用量估算。此前分支的 context 初始 token_usage=0，而 messages 和 agent_loop
         // 已含全部历史，导致 needs_compaction()/token_usage() 严重低估余量，
@@ -793,6 +798,28 @@ impl Session {
         // 旧会话 / 直接构造的 SessionData 可能没有稳定 id：恢复进内存前按
         // 会话 id 确定性回填，保证运行时消息与条目日志可互相定位。
         ensure_message_ids(&data.id, &mut data.messages);
+        // P4：条目树分支消息的 id 防碰撞修正——分支消息此前在活动路径上时
+        // 派生的 `m{i}` 与恢复后重新派生的活动路径 id 可能撞车；缺 id 或撞 id
+        // 的分支消息按确定性命名空间重派生（跨进程稳定，仍可被 context_edit
+        // 定位）。
+        if let Some(tree) = &mut data.entry_tree {
+            let mut seen: std::collections::HashSet<String> =
+                data.messages.iter().filter_map(|m| m.id.clone()).collect();
+            for (bi, branch) in tree.branches.iter_mut().enumerate() {
+                for (j, m) in branch.messages.iter_mut().enumerate() {
+                    let needs_fix =
+                        m.id.as_ref()
+                            .map(|id| id.is_empty() || seen.contains(id))
+                            .unwrap_or(true);
+                    if needs_fix {
+                        m.id = Some(format!("{}/branch/{}/{}", data.id, bi, j));
+                    }
+                    if let Some(id) = &m.id {
+                        seen.insert(id.clone());
+                    }
+                }
+            }
+        }
         // undo/redo 快照里的消息同样是运行时消息：按「会话 id + 快照序号」
         // 派生，保证从快照恢复后每条消息仍有稳定且可复现的 id。
         for (snapshot_index, snapshot) in data.snapshots.iter_mut().enumerate() {
@@ -844,6 +871,10 @@ impl Session {
                 let mut loop_ = AgentLoop::new(agent_config, provider, executor);
                 // 同步消息到 AgentLoop，否则恢复的 AgentLoop 消息为空
                 loop_.set_messages(data.messages.clone());
+                // P4：恢复运行时条目树（分支 + context_edit 投影）
+                if let Some(tree) = data.entry_tree.clone() {
+                    loop_.set_entry_tree(tree);
+                }
                 // 恢复压缩历史（摘要 / 分层摘要树 / 压缩次数）。
                 // 此前 from_data 忽略 context_snapshot，只有 CLI/GUI 各自手工兜底，
                 // 通过公开 API 恢复的调用方会静默丢失压缩状态。
@@ -918,6 +949,9 @@ impl Session {
             // M1：Session 内存态当前不持有任务事件流（图只在回放侧由事件流构建），
             // 故 from_data/to_data 往返时置空流；事件流的权威写入走 session_store。
             task_events: Vec::new(),
+            // P4：携带运行时条目树（空树省略，旧会话零迁移）
+            entry_tree: (!self.agent_loop.entry_tree().is_empty())
+                .then(|| self.agent_loop.entry_tree().clone()),
         }
     }
 }
@@ -1393,5 +1427,60 @@ mod tests {
         assert_eq!(restored.parent_session_id(), Some(session.id()));
         assert_eq!(restored.title(), Some("原始会话"));
         assert_eq!(restored.messages().len(), branched.messages().len());
+    }
+
+    // =========================================================================
+    // P4：运行时条目树（branch_at / switch_branch / context_edit）经
+    // SessionData 往返后语义不变
+    // =========================================================================
+
+    #[test]
+    fn test_p4_branch_context_edit_roundtrip_and_projection() {
+        let mut session = create_test_session();
+        let messages = vec![
+            ChatMessage::user("问题1"),
+            ChatMessage::assistant("回答1"),
+            ChatMessage::user("问题2"),
+        ];
+        session.set_messages(messages);
+
+        // 开分支：问题2 进分支；主线追加编辑（移除 问题1）
+        let outcome = session
+            .agent_loop_mut()
+            .branch_at(2, Some("另一条路".into()))
+            .unwrap();
+        assert_eq!(outcome.moved_count, 1);
+        let target_id = session.messages()[0].id.clone().unwrap();
+        let edit_id = session
+            .agent_loop_mut()
+            .context_edit(&target_id, None)
+            .unwrap();
+
+        // to_data → from_data 往返：条目树保真
+        let data = session.to_data();
+        let tree = data.entry_tree.as_ref().expect("to_data 必须携带条目树");
+        assert_eq!(tree.branches.len(), 1);
+        assert_eq!(tree.branches[0].messages.len(), 1);
+        assert_eq!(tree.edits.len(), 1);
+
+        let (provider, executor) = fresh_runtime();
+        let mut restored = Session::from_data(data, provider, executor);
+        let tree = restored.agent_loop().entry_tree();
+        assert_eq!(tree.branches.len(), 1);
+        assert_eq!(tree.branches[0].messages.len(), 1);
+        // 分支消息带稳定 id（恢复时防碰撞派生，与活动路径不冲突）
+        assert!(tree.branches[0].messages[0].id.is_some());
+        // 撤销编辑仍可用（编辑 id 跨持久化稳定）
+        assert!(restored
+            .agent_loop_mut()
+            .remove_context_edit(&edit_id)
+            .is_ok());
+        // 切回分支仍可用
+        let sw = restored
+            .agent_loop_mut()
+            .switch_branch(&outcome.branch_id)
+            .unwrap();
+        assert_eq!(sw.restored_count, 1);
+        assert_eq!(restored.messages().len(), 3);
     }
 }

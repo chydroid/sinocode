@@ -2215,6 +2215,7 @@ fn make_session_data(
         tool_call_decisions: std::collections::HashMap::new(),
         rewind_undo_snapshot: None,
         task_events: Vec::new(),
+        entry_tree: None,
         project_root: Some(project_root.to_string()),
     }
 }

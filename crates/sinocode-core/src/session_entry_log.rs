@@ -630,6 +630,7 @@ impl SessionEntryLog {
                     tool_call_decisions: HashMap::new(),
                     rewind_undo_snapshot: None,
                     task_events: Vec::new(),
+                    entry_tree: None,
                 }
             }
         };
@@ -812,6 +813,81 @@ impl SessionEntryLog {
             next_compaction += 1;
         }
 
+        // ── P4：导出非活动分支与 context_edit（Pi v2 树形）──────────────────
+        // 这些条目挂在活动链**之前**：解析侧 leaf 取「最后一条条目」，把
+        // 分支/编辑放后面会让 leaf 落到非活动条目上，活动路径投影随之走偏。
+        // parent 指向活动链条目属于前向引用，JSONL 解析按 id 索引，无碍。
+        let active_last_id = entry_ids.last().cloned();
+        if let Some(tree) = &data.entry_tree {
+            // 分支消息 id 防碰撞：旧数据的位置式 id（m{i}）可能已在活动链占用；
+            // 缺 id 或撞 id 一律按确定性命名空间重派生（导出→导入幂等）
+            let mut used_ids: std::collections::HashSet<String> =
+                entry_ids.iter().cloned().collect();
+            let mut branch_entry_ids: Vec<Vec<String>> = Vec::with_capacity(tree.branches.len());
+            for (bi, branch) in tree.branches.iter().enumerate() {
+                let mut ids = Vec::with_capacity(branch.messages.len());
+                for (j, m) in branch.messages.iter().enumerate() {
+                    let mut id = match m
+                        .id
+                        .clone()
+                        .filter(|id| !id.is_empty() && !used_ids.contains(id))
+                    {
+                        Some(id) => id,
+                        None => format!("{}/branch/{}/{}", data.id, bi, j),
+                    };
+                    let mut k = 0u32;
+                    while used_ids.contains(&id) {
+                        k += 1;
+                        id = format!("{}/branch/{}/{}#{}", data.id, bi, j, k);
+                    }
+                    used_ids.insert(id.clone());
+                    ids.push(id);
+                }
+                branch_entry_ids.push(ids);
+            }
+
+            // 分支消息条目 + 分支摘要条目（Pi BranchSummaryEntry 形状）
+            for (bi, branch) in tree.branches.iter().enumerate() {
+                let ids = &branch_entry_ids[bi];
+                let mut prev_branch: Option<String> = if branch.root_parent.is_empty() {
+                    None
+                } else if used_ids.contains(&branch.root_parent) {
+                    Some(branch.root_parent.clone())
+                } else {
+                    // 防御：分支点已被压缩/重写吞掉 → 挂到活动链尾（仍可审计）
+                    active_last_id.clone()
+                };
+                for (j, m) in branch.messages.iter().enumerate() {
+                    entries.push(SessionEntry::Message(MessageEntry {
+                        base: EntryBase {
+                            id: ids[j].clone(),
+                            parent_id: prev_branch.clone(),
+                            timestamp: m
+                                .timestamp_secs
+                                .map(|secs| millis_to_rfc3339(secs as i64 * 1000))
+                                .unwrap_or_default(),
+                        },
+                        message: crate::session_store::persisted_message_value(m)
+                            .unwrap_or(Value::Null),
+                    }));
+                    prev_branch = Some(ids[j].clone());
+                }
+                if let Some(summary) = &branch.summary {
+                    if !summary.is_empty() {
+                        entries.push(SessionEntry::BranchSummary(BranchSummaryEntry {
+                            base: EntryBase {
+                                id: format!("bs{}", bi),
+                                parent_id: prev_branch.clone(),
+                                timestamp: String::new(),
+                            },
+                            from_id: prev_branch.unwrap_or_default(),
+                            summary: summary.clone(),
+                        }));
+                    }
+                }
+            }
+        }
+
         for (i, msg) in data.messages.iter().enumerate() {
             let msg_id = entry_ids[i].clone();
             entries.push(SessionEntry::Message(MessageEntry {
@@ -864,6 +940,29 @@ impl SessionEntryLog {
             }));
             prev = Some(entry_id.clone());
             next_compaction += 1;
+        }
+
+        // ── P4：context_edit 条目（追加式）────────────────────────────────
+        // 放在活动链**之后**且 parent = 当前活动叶子：解析侧 leaf 取最后一条
+        // 条目、从 parent 回溯活动路径，这样 (a) 编辑条目落在活动路径上，
+        // 投影才能生效；(b) leaf 回溯仍经过完整活动链。编辑的分支相对锚点
+        // （created_at_leaf）由 meta.data.entry_tree 全量保真，条目层只保证
+        // 「最新编辑生效」的投影语义。
+        if let Some(tree) = &data.entry_tree {
+            for (n, edit) in tree.edits.iter().enumerate() {
+                entries.push(SessionEntry::ContextEdit(ContextEditEntry {
+                    base: EntryBase {
+                        id: format!("e{}", n),
+                        parent_id: prev.clone(),
+                        timestamp: millis_to_rfc3339(edit.created_at_ms),
+                    },
+                    target_id: edit.target_id.clone(),
+                    replacement: edit
+                        .replacement
+                        .as_ref()
+                        .map(|content| serde_json::json!({ "content": content })),
+                }));
+            }
         }
 
         Self::from_entries(header, entries)
@@ -1419,6 +1518,7 @@ mod tests {
             tool_call_decisions: HashMap::new(),
             rewind_undo_snapshot: None,
             task_events: Vec::new(),
+            entry_tree: None,
         };
         data.config.working_dir = Some("/work".into());
         // 固定稳定 id：导出后条目 id 应直接等于消息 id（m0/m1/m2）。

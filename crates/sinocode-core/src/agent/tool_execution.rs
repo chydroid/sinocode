@@ -45,8 +45,9 @@ impl AgentLoop {
             ));
 
             // 构建续写请求（clone messages，避免后续借用冲突）
+            // P4：context_edit 投影——续写请求与主推理同一投影语义
             let model = self.model_name().to_string();
-            let messages_snapshot = self.messages.clone();
+            let messages_snapshot = self.project_context_edits(self.messages.clone());
             let mut request = ChatRequest::new(model, messages_snapshot);
             // 使用锁定的工具快照以保持 prompt cache 命中率
             let tools_snapshot = self.tool_definitions().await;

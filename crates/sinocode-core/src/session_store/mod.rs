@@ -566,6 +566,14 @@ pub struct SessionData {
     /// 内存中的图只能由 `crate::task::TaskGraph::replay` 回放得到，不得独立维护。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_events: Vec<crate::task::TaskEventLine>,
+    /// P4：运行时条目树（非活动分支 + 追加式 context_edit）。
+    ///
+    /// 活动路径即 `messages` 的线性顺序，本字段只保存非活动分支与编辑；
+    /// 空树（纯线性会话）序列化时省略，旧会话文件无此字段 → 默认空树，
+    /// 零迁移成本。恢复时分支消息 id 若与活动路径冲突按确定性命名空间
+    /// 重派生（`{session_id}/branch/{n}/{j}`），保证跨进程稳定可定位。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_tree: Option<crate::session_tree::RuntimeEntryTree>,
 }
 
 impl SessionData {
@@ -608,6 +616,7 @@ impl SessionData {
             tool_call_decisions: std::collections::HashMap::new(),
             rewind_undo_snapshot: None,
             task_events: Vec::new(),
+            entry_tree: None,
             project_root: None,
         }
     }
@@ -2093,6 +2102,7 @@ impl SessionStore {
                 tool_call_decisions: std::collections::HashMap::new(),
                 rewind_undo_snapshot: None,
                 task_events: Vec::new(),
+                entry_tree: None,
             }
         };
         // 头字段覆盖（id/title/parent_session 以头为准，保证一致性）

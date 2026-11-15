@@ -949,6 +949,7 @@ mod tests {
             tool_call_decisions: HashMap::new(),
             rewind_undo_snapshot: None,
             task_events: Vec::new(),
+            entry_tree: None,
         };
         store.save_data(&data).await.unwrap();
 

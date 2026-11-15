@@ -132,7 +132,24 @@ cd gui && npx playwright install chromium && npm run test:e2e
   rustfmt 折行会让含 `.router.register(` 这类 needle 静默失效（本轮实测）。
   needle 也不能出现在注释或测试里——那会让 `minFiles` 计数虚高、门禁假通过
   （本轮两次踩到：`serialize_messages_with_ids` 被文档注释计数、
-  `persisted_message_value(m)` 命中同文件的 `mod tests`）。
+  `persisted_message_value(m)` 命中同文件的 `mod tests`）。负向实证同理：
+  **注释掉的代码行仍含 needle**，摘接线做负向验证时必须整行删除。
+  新增门禁只扫 `git ls-files` 已跟踪文件——新文件必须先 `git add` 再跑门禁，
+  否则计数缺文件、minFiles 假失败/假通过（本轮实测）。
+
+- 运行时条目树（P4）**投影只在请求构建时生效，`messages` 永远保存原始历史**：
+  `AgentLoop.entry_tree`（`session_tree.rs`）持有非活动分支（`OffPathBranch`）
+  与追加式编辑（`ContextEditState`）；`project_context_edits` 在三个请求构造点
+  （step_infer 路由/直连 + tool_execution 续写）应用删除/替换，tool 结果与
+  带 tool_calls 的 assistant 移除时降级为占位符保 API 配对。压缩/rewind/
+  checkpoint/UI/导出全部看原始数据，不要把投影结果写回 `self.messages`。
+  切换分支的确定性摘要走 `ContextManager::generate_branch_summary`（无 LLM）；
+  分支/编辑随 `SessionData.entry_tree` 持久化（`OffPathBranch.messages` 也走
+  `serialize_messages_with_ids` 钩子——默认 serde 会丢 id），恢复时分支消息 id
+  与活动路径碰撞则按 `{session_id}/branch/{n}/{j}` 确定性重派生。条目日志导出
+  顺序**分支/摘要在前、活动链在后、context_edit 最后**（parent=活动叶子）——
+  解析侧 leaf 取最后一条条目，顺序错了活动路径投影就走偏。子代理
+  （run_single）与 goal_gate/review 等辅助调用不挂投影（无编辑来源，刻意边界）。
 
 ## 6. 已知技术债（动之前先读，别重复立项）
 
@@ -151,11 +168,11 @@ cd gui && npx playwright install chromium && npm run test:e2e
 | `<deferred_tools>` 静态索引 / `search_tools` 只在有 MCP 时注册 | 均为**有意设计**：前者保 Tier1 前缀字节稳定，后者不给基线会话增加工具负担。改成动态检索会动到所有会话的 prompt cache，需独立立项 | `registry/mod.rs:283, 826` |
 | 依赖逐项 exact-pin | **有意不做**：caret 范围便于接收兼容安全补丁，精确版本由入库的 `Cargo.lock` / `package-lock.json` 固定；CI 用 `--locked`（禁 `--no-deps`）+ `npm ci` + rustsec audit 保证可复现 | `SECURITY.md` §4、`ci.yml` 的 deps job |
 | `ProtocolEvent::ToolProgress` 零生产调用 | **不是死代码，不要接线到 `run_command`**：整套 `ProtocolEvent` 是 SDK 开放交换格式（仅 `lib.rs` 导出 + 协议单测），运行时流是 `AgentStreamEvent`，已有 `CommandOutput` 逐行流式输出，等价于 Pi `tool_execution_update`。headless 忽略它是「刻意保持 wire 稳定」的显式决定。把两套协议混接会造假接线 | `protocol.rs:499`、`agent/mod.rs:1225`、`headless_adapter.rs:195` |
-| `context_edit` 运行时化 | **前置已完成，运行时仍未做**：2026-11-15 起 `ChatMessage` 有稳定 id，导出/导入的条目 id 与消息 id 打通，`ContextEditEntry` 在条目日志投影中可按稳定 id 生效。但运行时 `SessionData.messages` 仍是线性 `Vec<ChatMessage>`，没有 active leaf / 分支状态，条目树运行时化、`context_edit` 进主循环仍须独立立项，勿当低成本接线 | `session_entry_log.rs`、`session_store/mod.rs`、`types.rs` |
+| ~~`context_edit` 运行时化~~ | **已接线**（2026-11-15，P4）：运行时条目树落地——`AgentLoop.entry_tree`（`session_tree.rs`）持非活动分支与追加式编辑；`branch_at`（原位分支，配对安全复用 rewind 语义）/`switch_branch`（切换 + 确定性分支摘要注入）/`context_edit`（按稳定 id 删除/替换，分支相对锚点）；投影在 3 个请求构造点生效，tool 配对目标降级占位符。随 `SessionData.entry_tree` 持久化（id 防碰撞重派生），JSONL 导出树形（Pi v2 兼容）+ meta 保真往返。CLI `/branch` `/tree` `/checkout` `/context-edit`（别名 `/branches` `/co` `/edit-ctx`）。39 条契约中 8 条专属、2 条负向实证（投影摘除 + 恢复摘除）。**边界**：`/rewind` 仍是销毁式截断（保留一步 undo），未改为树语义；GUI 无条目树 UI（core API 已就绪）；子代理/辅助调用不挂投影；目标被压缩摘要掉后编辑自然失活 | `session_tree.rs`、`agent/entry_tree.rs`、`session.rs`、`session_entry_log.rs`、`repl/status.rs` |
 | ~~消息稳定 id / 会话存储迁移~~ | **已接线并补齐运行时重写路径**（2026-11-15，v1.0.575 后）：新构造器发 uuid、旧会话确定性回填（`ensure_message_ids`），协议 Serialize 不输出 id（wire 零变化），会话 JSON / 镜像 / 快照 / rewind 快照经持久化钩子注入，导出条目 id 取 `msg.id`。**整段重写也不丢 id**：压缩三路走 `carry_over_message_ids`（尾部未改动消息继承原 id、新消息即时 uuid），检查点快照走共用 `conversation_snapshot_json`。32 条接线契约中 5 条专属且逐条负向实证；旧会话兼容回放、跨进程稳定、provider wire 不含 id、压缩/rewind/checkpoint 保 id 均有测试 | `types.rs`、`session_store/mod.rs`、`session.rs`、`jsonl_mirror.rs`、`session_entry_log.rs`、`message_rewind.rs`、`agent/mod.rs` |
 | `Scheduler::evaluate_all` / `should_wake` / `sleep_remaining_ms` / `failed_dependencies` 零外部调用 | **不是「未接线的调度循环」，禁止为接线而接线**：规划 M4 明确定义 `Scheduler` 是只读派生视图 API；`run_loop.rs` 的 task 接线只 emit `AgentRun` 事件，项目**没有可执行任务队列**。硬接进轮次边界只会变成「调用后丢结果」的空调用（§1 明令禁止）。`evaluate` 已被 `consume.rs` 生产消费 | `task/sched.rs:10-14,118`、`agent/run_loop.rs:325`、`task/consume.rs:105` |
 | ~~provider 级观测钩子~~ | **已接线**（2026-11-15，v1.0.575 后）：`HookEvent::ProviderRequest/Response` 只读 Observer，两条推理路径各接一对请求/响应，24 条接线契约中 4 条专属且经三条负向实证。**边界**：core 拿不到 HTTP headers/status，刻意不开放 header 改写；goal_gate / review / digest / 连通性探测等辅助调用未覆盖，不宣称完整；stdout wire 未变 | `docs/sdk.md` §4、`agent/hooks_sandbox.rs`、`scripts/check-wiring.ps1` |
-| Virtual Models / per-model compaction overrides / 会话内条目树 | 真实未覆盖，仍需独立立项：Virtual Models 要逐请求路由 + sticky cache + 分支状态；compaction overrides 触碰事故驱动的阈值；条目树的**存储前置**（稳定 id）已完成，但运行时 active leaf / 分支状态 / 分支摘要仍要改会话模型。勿与传输层/存储迁移外的改动混做 | `docs/pi-gap-analysis-2026-10.md` §12、`D:\develop\pi\packages\coding-agent\docs\virtual-models.md`、`D:\develop\pi\packages\coding-agent\docs\session-format.md` |
+| Virtual Models / per-model compaction overrides | 真实未覆盖，仍需独立立项：Virtual Models 要逐请求路由 + sticky cache + 分支状态（P4 条目树已提供分支状态基座，但模型路由切换条目 `model_change` 仍未进运行时）；compaction overrides 触碰事故驱动的阈值。会话内条目树**运行时已落地**（见上「context_edit 运行时化」行）。勿与传输层/存储迁移外的改动混做 | `docs/pi-gap-analysis-2026-10.md` §12、`D:\develop\pi\packages\coding-agent\docs\virtual-models.md` |
 | `HookEvent::default_mode()` 零生产调用 | **本轮新发现，未接线、勿当已生效**：全仓仅 `hooks/tests.rs` 调用；`parse_single_hook` 未指定 `mode` 时写死 `async_run: false`，`execute_hooks` 也只看 `async_run`，实际默认恒为 Gate。把 `effective_mode()` 最后一档改成 `event.default_mode()` 会改变 Observer 类 hook 的执行语义（可能让某些 deny 不再生效），属**行为变更**，须独立实测后再立；本轮只读性改由 `HookManager::observe` + SDK 净化保证，不依赖它 | `hooks/mod.rs:276,324`（`effective_mode` / `default_mode`）、`hooks/tests.rs` |
 
 ## 7. 对照 Pi 的口径

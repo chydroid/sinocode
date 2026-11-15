@@ -202,6 +202,7 @@ impl AgentLoop {
             event_rx: Some(event_rx),
             messages: Vec::new(),
             messages_mirror: None,
+            entry_tree: crate::session_tree::RuntimeEntryTree::default(),
             task_event_sink: None,
             current_task_id: None,
             last_emitted_task_phase: std::sync::Mutex::new(None),

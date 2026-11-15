@@ -93,6 +93,14 @@ pub enum SlashCommand {
     /// `SessionStop(reason=reload) → 重建运行时 → SessionStart(reason=reload)`
     /// 顺序通知扩展清理并重建进程内状态；无需重启长会话。
     Reload,
+    /// 在指定可见消息处开分支（P4 运行时条目树；/branch <n|last>）
+    Branch,
+    /// 查看分支与上下文编辑列表（P4 运行时条目树）
+    Tree,
+    /// 切换到指定分支（P4 运行时条目树；/checkout <分支ID>）
+    Checkout,
+    /// 追加式上下文编辑（P4 context_edit；/context-edit <目标> [--clear|<内容>|--undo <编辑ID>]）
+    ContextEdit,
     /// 自定义命令
     Custom(String),
 }
@@ -145,6 +153,10 @@ impl SlashCommand {
             "compact" | "compress" | "distill_context" => Self::Compact,
             "init" | "initialize" => Self::Init,
             "reload" | "refresh" => Self::Reload,
+            "branch" => Self::Branch,
+            "tree" | "branches" => Self::Tree,
+            "checkout" | "co" | "switch-branch" => Self::Checkout,
+            "context-edit" | "edit-ctx" | "ctx-edit" => Self::ContextEdit,
             other => Self::Custom(other.to_string()),
         };
 
@@ -184,6 +196,10 @@ impl SlashCommand {
             Self::Compact => "compact",
             Self::Init => "init",
             Self::Reload => "reload",
+            Self::Branch => "branch",
+            Self::Tree => "tree",
+            Self::Checkout => "checkout",
+            Self::ContextEdit => "context-edit",
             Self::Custom(name) => name,
         }
     }
@@ -221,6 +237,10 @@ impl SlashCommand {
             Self::Compact => "手动压缩当前会话上下文",
             Self::Init => "分析项目结构并生成 AGENTS.md 项目指令文件",
             Self::Reload => "热重载 hooks/扩展/skills/提示词与项目配置（无需重启会话）",
+            Self::Branch => "在指定可见消息处开分支，保留后缀为可切换分支（/branch <n|last>）",
+            Self::Tree => "查看分支与上下文编辑列表（运行时条目树）",
+            Self::Checkout => "切换到指定分支（/checkout <分支ID>，支持前缀匹配）",
+            Self::ContextEdit => "追加式上下文编辑：/context-edit <消息ID|#N> [--clear|<新内容>]，--undo <编辑ID> 撤销",
             Self::Custom(_) => "自定义命令",
         }
     }
@@ -258,6 +278,10 @@ impl SlashCommand {
             Self::Compact,
             Self::Init,
             Self::Reload,
+            Self::Branch,
+            Self::Tree,
+            Self::Checkout,
+            Self::ContextEdit,
         ]
     }
 }
@@ -341,6 +365,23 @@ pub fn build_prompt(
         // 保证 GUI 等其它命令源引用公共 API 时不会缺分支。
         SlashCommand::Reload => (
             "重新加载 hooks/扩展/skills/提示词与项目配置（无需重启会话）。".to_string(),
+            vec![],
+        ),
+        // P4 运行时条目树：CLI 直接执行并 return，这里给 GUI 等其它命令源兜底文案
+        SlashCommand::Branch => (
+            "在指定可见消息处开分支，保留后缀为可切换分支（/branch <n|last>）。".to_string(),
+            vec![],
+        ),
+        SlashCommand::Tree => (
+            "查看分支与上下文编辑列表（运行时条目树）。".to_string(),
+            vec![],
+        ),
+        SlashCommand::Checkout => (
+            "切换到指定分支（/checkout <分支ID>，支持前缀匹配）。".to_string(),
+            vec![],
+        ),
+        SlashCommand::ContextEdit => (
+            "追加式上下文编辑：目标在未来请求中被移除或替换，原始历史不变。".to_string(),
             vec![],
         ),
         SlashCommand::Custom(name) => (
@@ -1109,6 +1150,10 @@ pub fn list_commands() -> Vec<(SlashCommand, &'static str)> {
                     "初始化项目（CLI：本地生成 SINOCODE.md；GUI：由模型生成 AGENTS.md）"
                 }
                 SlashCommand::Reload => "热重载 hooks/扩展/skills/提示词与项目配置（CLI）",
+                SlashCommand::Branch => "在指定可见消息处开分支（保留后缀可切换）",
+                SlashCommand::Tree => "查看分支与上下文编辑列表",
+                SlashCommand::Checkout => "切换到指定分支（支持前缀匹配）",
+                SlashCommand::ContextEdit => "追加式上下文编辑（未来请求生效，原始历史不变）",
                 SlashCommand::Custom(_) => "",
             };
             (cmd, desc)
@@ -1164,6 +1209,10 @@ pub fn list_commands_with_category() -> Vec<CommandInfo> {
                 SlashCommand::Compact => "utility",
                 SlashCommand::Init => "utility",
                 SlashCommand::Reload => "utility",
+                SlashCommand::Branch
+                | SlashCommand::Tree
+                | SlashCommand::Checkout
+                | SlashCommand::ContextEdit => "utility",
                 SlashCommand::Custom(_) => return None,
             };
             Some(CommandInfo {
@@ -1515,7 +1564,8 @@ mod tests {
     #[test]
     fn test_builtin_commands() {
         let cmds = SlashCommand::builtin_commands();
-        assert_eq!(cmds.len(), 30);
+        // 30 个既有命令 + P4 的 branch/tree/checkout/context-edit
+        assert_eq!(cmds.len(), 34);
         assert!(cmds.contains(&SlashCommand::Tests));
         assert!(cmds.contains(&SlashCommand::Docs));
         assert!(cmds.contains(&SlashCommand::Fix));
@@ -1528,6 +1578,10 @@ mod tests {
         assert!(cmds.contains(&SlashCommand::Export));
         assert!(cmds.contains(&SlashCommand::Diagnostics));
         assert!(cmds.contains(&SlashCommand::Compact));
+        assert!(cmds.contains(&SlashCommand::Branch));
+        assert!(cmds.contains(&SlashCommand::Tree));
+        assert!(cmds.contains(&SlashCommand::Checkout));
+        assert!(cmds.contains(&SlashCommand::ContextEdit));
     }
 
     #[test]
@@ -1620,7 +1674,8 @@ mod tests {
     #[test]
     fn test_list_commands() {
         let cmds = list_commands();
-        assert_eq!(cmds.len(), 30);
+        // 30 个既有命令 + P4 的 branch/tree/checkout/context-edit
+        assert_eq!(cmds.len(), 34);
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Tests));
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Clear));
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Save));
@@ -1741,7 +1796,12 @@ mod tests {
         assert!(cmds.contains(&SlashCommand::Export));
         assert!(cmds.contains(&SlashCommand::Diagnostics));
         assert!(cmds.contains(&SlashCommand::Compact));
-        assert_eq!(cmds.len(), 30);
+        // P4 运行时条目树
+        assert!(cmds.contains(&SlashCommand::Branch));
+        assert!(cmds.contains(&SlashCommand::Tree));
+        assert!(cmds.contains(&SlashCommand::Checkout));
+        assert!(cmds.contains(&SlashCommand::ContextEdit));
+        assert_eq!(cmds.len(), 34);
     }
 
     #[test]

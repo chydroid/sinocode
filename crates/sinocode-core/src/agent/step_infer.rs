@@ -284,8 +284,10 @@ impl AgentLoop {
             // v1.0.535 会话 50 秒刷 4 条，实际每轮都在用 dots）。通知统一挪到
             // 响应后按**实际模型**发（见下方 late_route_info 同步处）。
             self.last_inference_model = Some(model.clone());
-            let mut request = ChatRequest::new(model, self.messages.clone());
-            request = request.with_prompt_cache_key(self.prompt_cache_key());
+            // P4：context_edit 投影——请求侧按稳定 id 删除/替换目标消息，
+            // self.messages 保持原始历史（压缩/rewind/导出不受影响）
+            let mut request =
+                ChatRequest::new(model, self.project_context_edits(self.messages.clone()));
             request = request.with_prompt_cache_key(self.prompt_cache_key());
 
             // 如果有可用工具且默认 provider 支持工具调用，则附加工具定义
@@ -660,7 +662,9 @@ impl AgentLoop {
         // v1.0.325：任务执行中途模型发生变化时，明确告知用户 from→to + 当前时间
         self.notify_model_switch(&model).await;
         self.last_inference_model = Some(model.clone());
-        let mut request = ChatRequest::new(model, self.messages.clone());
+        // P4：context_edit 投影（直连分支，语义与上方路由分支一致）
+        let mut request =
+            ChatRequest::new(model, self.project_context_edits(self.messages.clone()));
 
         // 如果有可用工具且模型支持工具调用，则附加工具定义
         // 使用锁定的工具快照以保持 prompt cache 命中率

@@ -46,6 +46,7 @@ pub(crate) fn build_session_data(
             tool_call_decisions: std::collections::HashMap::new(),
             rewind_undo_snapshot: None,
             task_events: Vec::new(),
+            entry_tree: None,
             project_root: None,
         },
     }
@@ -218,6 +219,7 @@ pub(crate) async fn handle_export_session(session: &ReplSession, args: &str) {
         rewind_undo_snapshot: None,
         // 新导出/保存的会话：尚无任务事件流
         task_events: Vec::new(),
+        entry_tree: None,
         project_root: None,
     };
 

@@ -2732,6 +2732,14 @@ pub struct AgentLoop {
     /// 而不是回退到「本轮开始前」的旧历史。未安装时为 None，零开销。
     messages_mirror: Option<Arc<tokio::sync::RwLock<Vec<ChatMessage>>>>,
 
+    /// 运行时条目树（P4：非活动分支 + 追加式 context_edit）。
+    ///
+    /// 活动路径就是 `messages` 的线性顺序；本结构只保存非活动分支与编辑。
+    /// context_edit 投影在构建 provider 请求时应用
+    /// （`project_context_edits`），`messages` 本身永远保存原始历史。
+    /// 随 `SessionData.entry_tree` 持久化（`entry_tree()` / `set_entry_tree`）。
+    entry_tree: crate::session_tree::RuntimeEntryTree,
+
     /// 任务事件 sink（可选，规划 M5「对外暴露」）。
     ///
     /// 宿主经 `install_task_event_sink()` 注入 `Arc<dyn TaskEventSink>`
@@ -3303,6 +3311,7 @@ use heuristics::*;
 mod async_tools;
 pub mod builder;
 mod construct;
+mod entry_tree;
 mod failure_guard;
 mod git_snapshot;
 mod goal_gate;

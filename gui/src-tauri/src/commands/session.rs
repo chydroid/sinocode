@@ -877,6 +877,8 @@ pub(crate) fn branch_session_data(
         rewind_undo_snapshot: source.rewind_undo_snapshot.clone(),
         // 分支继承源会话的任务事件流（任务归属随会话派生）
         task_events: source.task_events.clone(),
+        // P4：分支继承源会话的条目树（与 core Session::branch 同语义）
+        entry_tree: source.entry_tree.clone(),
         // v1.0.438：分支会话继承源会话的项目归属（分支必在同一项目下产生）
         project_root: source.project_root.clone(),
     }
@@ -966,6 +968,7 @@ mod session_field_tests {
             rewind_undo_snapshot: None,
             // 测试用最小会话：无任务事件流
             task_events: Vec::new(),
+            entry_tree: None,
         }
     }
 
