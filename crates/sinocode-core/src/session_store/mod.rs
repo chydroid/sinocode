@@ -796,6 +796,15 @@ impl SessionStore {
         sanitize_messages(&mut data.messages);
         ensure_message_ids(&data.id, &mut data.messages);
 
+        // P4（条目树）：空会话没有可锚定的活动路径——分支点与 context_edit
+        // 锚点全部指向不存在的消息，保留只会让 `/tree` 列出不可达分支
+        // （TUI 的 `/clear` 后退出保存即触发：TUI 无引擎树，只能透传旧值）。
+        // 非空会话**不做任何修剪**：孤立分支由 `/tree` 标注提示，绝不静默
+        // 删除用户数据（用户可能随时 rewind 回到锚点）。
+        if data.messages.is_empty() {
+            data.entry_tree = None;
+        }
+
         let json = serde_json::to_string(&data)
             .map_err(|e| CoreError::Internal(format!("序列化会话 {} 失败: {}", session.id(), e)))?;
         let session_id = session.id().to_string();
@@ -873,6 +882,15 @@ impl SessionStore {
         // 当成用户说过的话回显、被后续轮次误读为指令。
         sanitize_messages(&mut data.messages);
         ensure_message_ids(&data.id, &mut data.messages);
+
+        // P4（条目树）：空会话没有可锚定的活动路径——分支点与 context_edit
+        // 锚点全部指向不存在的消息，保留只会让 `/tree` 列出不可达分支
+        // （TUI 的 `/clear` 后退出保存即触发：TUI 无引擎树，只能透传旧值）。
+        // 非空会话**不做任何修剪**：孤立分支由 `/tree` 标注提示，绝不静默
+        // 删除用户数据（用户可能随时 rewind 回到锚点）。
+        if data.messages.is_empty() {
+            data.entry_tree = None;
+        }
 
         // 标题：用户命名（/name、/save <标题>）一律保留。仍是自动生成的随机名
         // （或根本没有标题）时，一旦会话有真实正文就改用首条用户请求的摘要——

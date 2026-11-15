@@ -303,12 +303,19 @@ impl ReplSession {
                             )
                         })
                         .unwrap_or_default();
+                    // 压缩可能摘要掉分支点：失效必须可见，不能等 /checkout 才报错
+                    let reachable = if al.is_branch_reachable(b) {
+                        ""
+                    } else {
+                        "  ⚠ 分支点已不在当前路径（压缩后失效）"
+                    };
                     println!(
-                        "  {}  {}条消息  {}{}",
+                        "  {}  {}条消息  {}{}{}",
                         b.id,
                         b.messages.len(),
                         anchor,
-                        summary
+                        summary,
+                        reachable
                     );
                 }
             }

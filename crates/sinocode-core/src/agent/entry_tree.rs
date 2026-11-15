@@ -40,6 +40,42 @@ impl AgentLoop {
         &self.entry_tree.branches
     }
 
+    /// 分支是否可达：分支点为会话开头，或仍在当前活动路径上。
+    ///
+    /// 压缩会重写消息链（`carry_over_message_ids` 只保留没被摘要掉的消息），
+    /// 分支点若被摘要掉，该分支就再也切不回去——必须让宿主能**显示**这一点，
+    /// 而不是等用户 `/checkout` 时才报错。分支本身绝不自动删除：用户可能
+    /// rewind 或加载旧快照回到锚点。
+    pub fn is_branch_reachable(&self, branch: &crate::session_tree::OffPathBranch) -> bool {
+        branch.root_parent.is_empty()
+            || self
+                .messages
+                .iter()
+                .any(|m| m.id.as_deref() == Some(branch.root_parent.as_str()))
+    }
+
+    /// 有分支因重写（压缩 / 外部消息替换）失去锚点时打点日志。
+    ///
+    /// 宿主 UI 用 `is_branch_reachable` 显示「⚠ 分支点已不在当前路径」，
+    /// 这里只补一条可观测性记录，便于事后排障（`/tree` 是用户可见入口）。
+    pub(crate) fn log_unreachable_branches(&self, trigger: &str) {
+        let lost: Vec<&str> = self
+            .entry_tree
+            .branches
+            .iter()
+            .filter(|b| !self.is_branch_reachable(b))
+            .map(|b| b.id.as_str())
+            .collect();
+        if !lost.is_empty() {
+            warn!(
+                "{} 后 {} 个分支的分支点已不在活动路径，切回会失败（/tree 标注可见）: {:?}",
+                trigger,
+                lost.len(),
+                lost
+            );
+        }
+    }
+
     /// 追加式上下文编辑列表
     pub fn list_context_edits(&self) -> &[crate::session_tree::ContextEditState] {
         &self.entry_tree.edits
@@ -330,6 +366,55 @@ impl AgentLoop {
             summary_injected,
         })
     }
+
+    /// `/rewind` 树化：把回滚丢弃的尾部保存为可切换分支。
+    ///
+    /// `/rewind` 的语义是「回到某个检查点」（按步数而非可见消息下标，且会恢复
+    /// 工作区文件），无法事先知道切点。这里按**消息身份公共前缀**判断：回滚后
+    /// `messages` 与回滚前快照的共同前缀是仍存活的路径，其余旧消息进入非活动
+    /// 分支。这样 rewind 走错一步不再永久丢历史（Pi 的 rewind 同样是「移动
+    /// 叶子」而不是销毁），且与 `rewind_undo_snapshot` 的「只保一步」语义共存：
+    /// 撤销快照仍负责文件回退，条目树负责对话路径。
+    ///
+    /// `before` 必须是回滚**之前**的完整历史快照。分支摘要走确定性管线
+    /// （`generate_branch_summary`，无 LLM 调用）。
+    pub(crate) fn preserve_rewound_tail(&mut self, before: &[ChatMessage]) {
+        let common = crate::session_tree::common_prefix_len(before, &self.messages);
+        if common >= before.len() {
+            return; // 回滚到同一状态，没有丢弃任何消息
+        }
+        let tail: Vec<ChatMessage> = before[common..].to_vec();
+        let root_parent = if common == 0 {
+            String::new()
+        } else {
+            before[common - 1].id.clone().unwrap_or_default()
+        };
+        // 去重：连续 rewind 到同一位置会得到「相同分支点 + 相同尾部首条」，
+        // 重复保存只会在 `/tree` 里堆同样的条目。
+        let dup = self.entry_tree.branches.iter().any(|b| {
+            b.root_parent == root_parent
+                && b.messages.first().and_then(|m| m.id.as_deref())
+                    == tail.first().and_then(|m| m.id.as_deref())
+        });
+        if dup {
+            return;
+        }
+        let parent_label = if root_parent.is_empty() {
+            "session-start".to_string()
+        } else {
+            root_parent.clone()
+        };
+        let summary = self.context.generate_branch_summary(&parent_label, &tail);
+        let mut branch = crate::session_tree::new_branch(root_parent, tail);
+        branch.summary = Some(summary);
+        info!(
+            "rewind 树化: 被丢弃的 {} 条消息保存为分支 {}（分支点 {}）",
+            branch.messages.len(),
+            branch.id,
+            parent_label
+        );
+        self.entry_tree.branches.push(branch);
+    }
 }
 
 /// 精确 id 优先、唯一前缀兜底的 id 解析（CLI 手感）
@@ -615,5 +700,111 @@ mod tests {
         assert!(!l.entry_tree().is_empty());
         l.reset_entry_tree();
         assert!(l.entry_tree().is_empty());
+    }
+
+    // =========================================================================
+    // /rewind 树化（preserve_rewound_tail）
+    // =========================================================================
+
+    #[test]
+    fn rewind_tail_becomes_switchable_branch() {
+        let before = vec![
+            msg("u1", "user", "q1"),
+            msg("a1", "assistant", "r1"),
+            msg("u2", "user", "q2"),
+            msg("a2", "assistant", "r2"),
+        ];
+        let mut l = loop_with(before[..2].to_vec());
+        // 模拟 rewind：messages 被截断到前 2 条，被丢弃的是 u2/a2
+        l.preserve_rewound_tail(&before);
+
+        let branches = l.list_branches();
+        assert_eq!(branches.len(), 1, "被丢弃的尾部必须进条目树");
+        assert_eq!(branches[0].root_parent, "a1", "分支点是仍存活路径的末条");
+        assert_eq!(branches[0].messages.len(), 2);
+        assert_eq!(branches[0].messages[0].id.as_deref(), Some("u2"));
+        assert!(
+            branches[0].summary.as_deref().is_some_and(|s| !s.is_empty()),
+            "分支应带确定性摘要"
+        );
+
+        // 可切回：尾部消息回到活动路径，当前 2 条被保存为对立分支
+        let id = l.list_branches()[0].id.clone();
+        let sw = l.switch_branch(&id).unwrap();
+        assert_eq!(sw.restored_count, 2);
+        assert_eq!(l.messages().last().unwrap().id.as_deref(), Some("a2"));
+    }
+
+    #[test]
+    fn rewind_to_start_keeps_whole_history_in_branch() {
+        let before = vec![msg("u1", "user", "q1"), msg("a1", "assistant", "r1")];
+        let mut l = loop_with(Vec::new());
+        l.preserve_rewound_tail(&before);
+        let branches = l.list_branches();
+        assert_eq!(branches.len(), 1);
+        assert_eq!(branches[0].root_parent, "", "回滚到会话开头 = 分支点为空");
+        assert_eq!(branches[0].messages.len(), 2);
+    }
+
+    #[test]
+    fn rewind_without_discard_adds_nothing() {
+        let same = vec![msg("u1", "user", "q1"), msg("a1", "assistant", "r1")];
+        let mut l = loop_with(same.clone());
+        l.preserve_rewound_tail(&same);
+        assert!(l.entry_tree().is_empty(), "没丢消息就不该产生分支");
+    }
+
+    #[test]
+    fn rewind_tail_dedup_same_position() {
+        let before = vec![msg("u1", "user", "q1"), msg("a1", "assistant", "r1")];
+        let mut l = loop_with(before[..1].to_vec());
+        l.preserve_rewound_tail(&before);
+        l.preserve_rewound_tail(&before);
+        assert_eq!(
+            l.list_branches().len(),
+            1,
+            "同一回滚位置重复保存应去重，不在 /tree 里堆同样条目"
+        );
+    }
+
+    // =========================================================================
+    // 分支可达性（压缩重写消息链后分支可能失去锚点）
+    // =========================================================================
+
+    #[test]
+    fn branch_reachability_follows_anchor_on_path() {
+        // 空分支点（回滚到会话开头）永远可达
+        let mut l = loop_with(Vec::new());
+        l.preserve_rewound_tail(&[msg("u1", "user", "q1"), msg("a1", "assistant", "r1")]);
+        let rootless = l.list_branches()[0].clone();
+        assert_eq!(rootless.root_parent, "");
+        assert!(l.is_branch_reachable(&rootless), "空分支点永远可达");
+
+        // 锚在 a1 的分支：活动路径 [u1,a1,a2] 在可见消息 #2 处分支 → 保留 [u1,a1]
+        l.set_messages(vec![
+            msg("u1", "user", "q1"),
+            msg("a1", "assistant", "r1"),
+            msg("a2", "assistant", "r2"),
+        ]);
+        l.branch_at(2, None).unwrap();
+        let anchored = l
+            .list_branches()
+            .iter()
+            .find(|b| b.root_parent == "a1")
+            .expect("应有锚在 a1 的分支")
+            .clone();
+        assert!(l.is_branch_reachable(&anchored));
+
+        // 压缩把 a1 摘要掉：锚点消失 → 不可达（但分支本身保留）
+        l.set_messages(vec![msg("u1", "user", "q1"), msg("s1", "user", "摘要")]);
+        assert!(
+            !l.is_branch_reachable(&anchored),
+            "分支点被压缩摘要掉后必须判为不可达"
+        );
+        assert_eq!(
+            l.list_branches().len(),
+            2,
+            "不可达只是标注，绝不自动删除用户分支"
+        );
     }
 }

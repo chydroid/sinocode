@@ -1283,6 +1283,9 @@ impl AgentLoop {
     ) -> Result<crate::checkpoint::RewindResult, String> {
         if let Some(callback) = &self.checkpoint_callback {
             let manager = callback.manager();
+            // P4：回滚前的历史快照——回滚会整体替换/截断 messages，被丢弃的
+            // 尾部必须在替换前留下，之后按公共前缀切出来存为可切换分支。
+            let before_messages = self.messages.clone();
             // 查找目标检查点（同步操作，不持锁跨 await）
             let checkpoints = manager.list_checkpoints();
             if checkpoints.is_empty() {
@@ -1356,6 +1359,10 @@ impl AgentLoop {
             // v1.0.414：rewind 整体恢复或截断了历史，usage 锚点一并失效
             self.invalidate_token_anchor();
             info!("回滚后已重置瞬态计数器（doom_loop/circuit_breaker/failed_approaches 等）");
+
+            // P4：被丢弃的对话尾部进入条目树（`/checkout` 可切回），
+            // 避免 rewind 一步走错就永久丢历史。
+            self.preserve_rewound_tail(&before_messages);
 
             Ok(result)
         } else {

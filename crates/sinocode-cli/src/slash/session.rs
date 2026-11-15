@@ -1,16 +1,37 @@
 use super::*;
 
+/// 当前运行时的条目树（空树 → `None`，落盘时省略字段以实现旧会话零迁移）。
+///
+/// `/save`、退出自动保存与 TUI 退出保存共用：漏传会让 `/branch` `/checkout`
+/// `/context-edit` 的结果只在内存里，重启后全丢。
+pub(crate) fn runtime_entry_tree(
+    session: &ReplSession,
+) -> Option<sinocode_core::session_tree::RuntimeEntryTree> {
+    session
+        .agent_loop
+        .as_ref()
+        .map(|al| al.entry_tree())
+        .filter(|tree| !tree.is_empty())
+        .cloned()
+}
+
 /// 构造待落盘的会话数据：若已有同 ID 会话，则保留其创建时间、配置、快照栈、
-/// 任务事件流等运行态，只覆盖消息/上下文快照/更新时间。
+/// 任务事件流等运行态，只覆盖消息/上下文快照/条目树/更新时间。
 ///
 /// 此前 `/save` 与 REPL 退出保存都按“新会话”构造并整份覆盖，
 /// `--resume` 后退出会把旧会话的任务事件流、创建时间、撤销快照与配置全部清空。
+///
+/// `entry_tree` 必须由调用方从**当前运行时**传入（`AgentLoop::entry_tree()`），
+/// 不能沿用 `existing` 里的旧值：`/branch`、`/checkout`、`/context-edit` 只改
+/// 内存树，旧值会让重启后的分支停留在上次保存的时刻；`/clear` 后运行时树为空，
+/// 传 `None` 覆盖才能让清空真正落盘（否则旧分支会被“复活”）。
 pub(crate) fn build_session_data(
     existing: Option<sinocode_core::session_store::SessionData>,
     id: String,
     title: Option<String>,
     messages: Vec<sinocode_models::types::ChatMessage>,
     context_snapshot: Option<sinocode_core::context::ContextSnapshot>,
+    entry_tree: Option<sinocode_core::session_tree::RuntimeEntryTree>,
     status: sinocode_core::session::SessionStatus,
 ) -> sinocode_core::session_store::SessionData {
     let now = chrono::Utc::now();
@@ -21,6 +42,7 @@ pub(crate) fn build_session_data(
             data.status = status;
             data.messages = messages;
             data.context_snapshot = context_snapshot;
+            data.entry_tree = entry_tree;
             if data.title.is_none() {
                 data.title = title;
             }
@@ -46,7 +68,7 @@ pub(crate) fn build_session_data(
             tool_call_decisions: std::collections::HashMap::new(),
             rewind_undo_snapshot: None,
             task_events: Vec::new(),
-            entry_tree: None,
+            entry_tree,
             project_root: None,
         },
     }
@@ -75,6 +97,11 @@ pub(crate) async fn resume_session_into(
     session.rebuild_agent_loop();
     if let Some(ref mut al) = session.agent_loop {
         al.set_messages(session.messages.clone());
+        // P4：恢复运行时条目树——否则 `/branch` 与 `/context-edit` 的结果在
+        // `/resume` 后消失（消息还在，但分支不可切换、编辑不再投影）。
+        if let Some(tree) = data.entry_tree.clone() {
+            al.set_entry_tree(tree);
+        }
         if let Some(ref snapshot) = data.context_snapshot {
             al.restore_from_context_snapshot(snapshot);
         }
@@ -137,6 +164,7 @@ pub(crate) async fn handle_save_session(session: &mut ReplSession) {
                 title,
                 session.messages.clone(),
                 session.current_context_snapshot().await,
+                runtime_entry_tree(session),
                 sinocode_core::session::SessionStatus::WaitingForUser,
             );
             match store.save_data(&data).await {

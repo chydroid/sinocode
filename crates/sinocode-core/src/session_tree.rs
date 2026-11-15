@@ -234,6 +234,26 @@ pub(crate) fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
 }
 
+/// 两条消息是否同一条（稳定 id 优先；都缺 id 时退化为角色 + 正文比较）
+fn same_message(a: &ChatMessage, b: &ChatMessage) -> bool {
+    match (a.id.as_deref(), b.id.as_deref()) {
+        (Some(x), Some(y)) => x == y,
+        _ => a.role == b.role && a.content.as_text() == b.content.as_text(),
+    }
+}
+
+/// 两条消息链的公共前缀长度（按消息身份比较）。
+///
+/// `/rewind` 树化用它判断回滚到底丢弃了哪一段：回滚前的历史与回滚后的
+/// 历史共同的前缀是仍然存活的路径，其余进入非活动分支。检查点快照带稳定
+/// id（P3），因此正常路径上这一步就是 id 集合比较。
+pub fn common_prefix_len(a: &[ChatMessage], b: &[ChatMessage]) -> usize {
+    a.iter()
+        .zip(b.iter())
+        .take_while(|(x, y)| same_message(x, y))
+        .count()
+}
+
 pub(crate) fn new_branch(
     root_parent: impl Into<String>,
     messages: Vec<ChatMessage>,
@@ -418,5 +438,38 @@ mod tests {
         assert_eq!(out.len(), 2, "a2 是普通 assistant，可真删除");
         assert_eq!(out[0].role, "assistant");
         assert_eq!(out[1].content.as_text(), CONTEXT_EDIT_PLACEHOLDER);
+    }
+
+    // =========================================================================
+    // common_prefix_len（/rewind 树化的切点判断）
+    // =========================================================================
+
+    #[test]
+    fn common_prefix_by_stable_id() {
+        let a = vec![msg("m1", "user", "q1"), msg("m2", "assistant", "r1")];
+        let b = vec![msg("m1", "user", "q1")];
+        assert_eq!(common_prefix_len(&a, &b), 1);
+        assert_eq!(common_prefix_len(&b, &a), 1, "短链整体是长链前缀");
+        assert_eq!(common_prefix_len(&a, &a), 2);
+    }
+
+    #[test]
+    fn common_prefix_differs_when_id_differs_even_if_text_same() {
+        // 同文本不同 id = 不同消息（压缩重写/分支复制后 id 才是身份）
+        let a = vec![msg("m1", "user", "同一句话")];
+        let b = vec![msg("m9", "user", "同一句话")];
+        assert_eq!(common_prefix_len(&a, &b), 0);
+    }
+
+    #[test]
+    fn common_prefix_falls_back_to_role_and_text_without_ids() {
+        let mut a = msg("x", "user", "q1");
+        a.id = None;
+        let mut b = msg("y", "user", "q1");
+        b.id = None;
+        assert_eq!(common_prefix_len(&[a.clone()], &[b]), 1, "都缺 id 时按正文判等");
+        let mut c = msg("z", "user", "q2");
+        c.id = None;
+        assert_eq!(common_prefix_len(&[a], &[c]), 0);
     }
 }

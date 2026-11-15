@@ -2107,6 +2107,9 @@ impl AgentLoop {
 
         // v1.0.414：LLM 摘要 / 规则压缩 / 降级路径均已重建消息前缀，锚点统一失效
         self.invalidate_token_anchor();
+        // P4：压缩重写消息链可能摘要掉分支点，此时分支不可再切回——
+        // 打点日志（用户可见提示在 `/tree` 的「⚠ 分支点已不在当前路径」）。
+        self.log_unreachable_branches("上下文压缩");
 
         let messages_after = self.messages.len();
 
