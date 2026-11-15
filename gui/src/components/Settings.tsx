@@ -2322,6 +2322,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
               description="国外提供商（OpenAI/Anthropic/Groq等）在国内默认隐藏，需要时打开此开关"
               saving={savingKey === "show_international_models"}
               saved={savedKey === "show_international_models"}
+              inline
             >
               <ToggleSwitch
                 checked={showInternationalModels}
@@ -5009,25 +5010,43 @@ function SettingField({
   description,
   saving,
   saved,
+  inline,
   children,
 }: {
   label: string;
   description: React.ReactNode;
   saving?: boolean;
   saved?: boolean;
+  inline?: boolean;
   children?: React.ReactNode;
 }) {
+  const labelRow = (
+    <div className={`flex items-center gap-2 ${inline ? "" : "mb-1"}`}>
+      <label className="text-sm font-medium text-text" htmlFor={`setting-${label}`}>{label}</label>
+      {saving && (
+        <FiLoader className="w-3 h-3 text-text-tertiary animate-spin" />
+      )}
+      {saved && !saving && (
+        <FiCheck className="w-3 h-3 text-success" />
+      )}
+    </div>
+  );
+
+  if (inline) {
+    return (
+      <div>
+        <div className="flex items-center justify-between gap-4 mb-1">
+          {labelRow}
+          {children && <div className="shrink-0">{children}</div>}
+        </div>
+        <p className="text-xs text-text-tertiary">{description}</p>
+      </div>
+    );
+  }
+
   return (
     <div>
-      <div className="flex items-center gap-2 mb-1">
-        <label className="text-sm font-medium text-text" htmlFor={`setting-${label}`}>{label}</label>
-        {saving && (
-          <FiLoader className="w-3 h-3 text-text-tertiary animate-spin" />
-        )}
-        {saved && !saving && (
-          <FiCheck className="w-3 h-3 text-success" />
-        )}
-      </div>
+      {labelRow}
       <p className="text-xs text-text-tertiary mb-2">{description}</p>
       {children}
     </div>
