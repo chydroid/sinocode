@@ -5,6 +5,9 @@
 // 这一层不写规则、不改状态。拆成子模块而不是新 crate：渲染函数要读 `App` 的
 // 私有字段，子模块天然看得见，不必为此把字段改成 pub(crate) 而对全 crate 开放。
 
+use crate::syntax_highlight::{highlight_line, lang_from_path, HlState, Tok};
+use sinocode_tools::diff_view::parse_target_path;
+
 use super::component::Component;
 use super::*;
 use ratatui::layout::Alignment;
@@ -801,6 +804,9 @@ fn approval_keys_lines(pending: &PendingApproval, inner_width: usize) -> Vec<Lin
 /// 输入框高度上限（含边框）：再多就走内部视口滚动
 const INPUT_MAX_HEIGHT: u16 = 8;
 
+/// 编辑态空输入时的框内占位提示（有内容即消失）
+const INPUT_PLACEHOLDER: &str = "输入消息，/help 查看命令";
+
 /// 输入内容的逻辑行（按 `\n` 切分；空输入是一行空串）
 ///
 /// 折叠的粘贴（§9.23）在缓冲里是私用区标记，这里走显示投影换成
@@ -808,12 +814,25 @@ const INPUT_MAX_HEIGHT: u16 = 8;
 /// 输入选区（`App::input_selection_range`）在投影后的文本上按原文下标
 /// 着背景：占位符整体按标记起点归属，与复制/剪切取到的区间一致。
 fn input_logical_rows(app: &App) -> Vec<rows::CachedRow> {
+    // 投影缓存：流式期间 `input` 完全不变，但每帧 `input_height` 与
+    // `render_input_box` 各调一次、主循环还持续重画——命中时直接复用缓存行，
+    // 跳过每键全量折叠投影与选区着色（方案 3）。
+    let selection = app.input_selection_range().map(|r| (r.start, r.end));
+    {
+        let memo = app.input_rows_memo.borrow();
+        if let Some(c) = memo.as_ref() {
+            if c.input == app.input && c.mode == app.input_mode && c.selection == selection {
+                return c.rows.clone();
+            }
+        }
+    }
+
     let style = match app.input_mode {
         InputMode::Normal => Style::default().fg(Color::DarkGray),
         InputMode::Editing => Style::default().fg(Color::White),
     };
     let label_style = Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM);
-    let selection = app.input_selection_range();
+    let selection_owned = selection.map(|(s, e)| s..e);
 
     let mut out = Vec::new();
     let mut line_base = 0usize;
@@ -824,9 +843,19 @@ fn input_logical_rows(app: &App) -> Vec<rows::CachedRow> {
             line_base,
             style,
             label_style,
-            selection.as_ref(),
+            selection_owned.as_ref(),
         ));
         line_base += line.len() + 1;
+    }
+
+    {
+        let mut memo = app.input_rows_memo.borrow_mut();
+        *memo = Some(super::InputRowsMemo {
+            input: app.input.clone(),
+            mode: app.input_mode,
+            selection,
+            rows: out.clone(),
+        });
     }
     out
 }
@@ -910,15 +939,20 @@ fn input_cursor_phys(app: &App, width: usize, mapping: &[usize]) -> (usize, usiz
 
 /// 画输入框；返回文本区几何（鼠标命中/选区拖拽要用与渲染同源的坐标）
 fn render_input_box(f: &mut Frame, area: Rect, app: &App) -> InputView {
+    // 边框不再写键位串（完整键位表在 `/hotkeys`，底栏只报权限模式与切换键）。
+    // 普通态保留「按 i 编辑」：vim 式双模式的唯一入口提示，删了新用户不知道
+    // 怎么开始打字。键名取自生效键位表，重绑后不写假提示。
     let mut title = match app.input_mode {
-        InputMode::Normal => String::from(" 按 i 进入编辑模式 "),
-        InputMode::Editing => {
-            String::from(" 输入消息 (Enter 发送，生成中则排队; Alt+Enter 换行; Esc 退出编辑) ")
-        }
+        InputMode::Normal => format!(
+            " 按 {} 编辑 ",
+            primary_label(app, keymap::TuiAction::EnterEdit).unwrap_or_else(|| "i".to_string())
+        ),
+        InputMode::Editing => String::new(),
     };
     if !app.queue_is_empty() {
+        let sep = if title.is_empty() { " " } else { "· " };
         title.push_str(&format!(
-            "· 排队 {} 条，空输入时 Esc 取回 ",
+            "{sep}排队 {} 条，空输入时 Esc 取回 ",
             app.queue_len()
         ));
     }
@@ -967,6 +1001,24 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) -> InputView {
 
     f.render_widget(input, area);
 
+    // 空输入时的框内占位提示：有内容即消失，不占边框也不与底栏重复。
+    // 只在编辑态画——普通态不能打字，写「输入消息」会误导。
+    if app.input_mode == InputMode::Editing && app.input.is_empty() && input_area.height > 2 {
+        f.render_widget(
+            Paragraph::new(INPUT_PLACEHOLDER).style(
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::DIM),
+            ),
+            Rect {
+                x: input_area.x,
+                y: input_area.y + 1,
+                width: input_area.width,
+                height: 1,
+            },
+        );
+    }
+
     // 显示光标（仅编辑模式）。y 基准 = 上边框之内（输入框顶 + 1 + 视口内
     // 行）——旧单行实现的基准没扣上边框（§9.13 只钉了 x，y 从未断言），
     // 多行起修正。
@@ -987,16 +1039,13 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) -> InputView {
 }
 
 // ═══ 快捷键提示条（§9.17 边界①收口：条上写的必须就是按了生效的）═══
-// 默认键位下三段文案逐字节等于历史硬编码（零视觉变化）；提示条涉及的
-// 任一动作被 JSON 覆盖重绑、或因冲突检测被摘除绑定时，才改由键位表
-// 重排——否则用户把 q 改绑成 Ctrl+Q 后，底部还写着「q:退出」就是假提示。
+// 普通/编辑态只报「权限模式 + 切换键 + 键位表入口」——完整键位表在
+// `/hotkeys`（与 CLI `sinocode hotkeys` 同源），不再在输入框上下各写一遍
+// 造成 Enter/Esc 重复提示。聚焦卡片态是临时模态，键位别处看不到，整条保留：
+// 默认键位下逐字节等于历史硬编码，涉及动作被重绑/摘键时才按生效表重排。
 
 const BAR_FOCUSED_DEFAULT: &str =
     " ❯卡片  Enter/Space:展开/收起  o/O:切卡片  Esc:取消聚焦  ↑↓:滚动";
-const BAR_NORMAL_DEFAULT: &str =
-    " ↑↓:滚动  PgUp/Dn:翻页  Ctrl+Home/End:首尾  o/O:卡片  Tab:面板  Ctrl+L:清屏  i:编辑  q:退出";
-const BAR_EDITING_DEFAULT: &str =
-    " Enter:发送  Ctrl+G:外部编辑  Tab:补全/面板  ↑↓:移行/历史  Ctrl+W/K/U/Y/Z:编辑  Esc:退";
 
 /// 绑定的展示名（提示条口径）：方向键用箭头字形，命名键首写大写；
 /// 带修饰键的字符按「Ctrl+S」惯例大写——裸字符保持原样（o 与 O 是
@@ -1016,6 +1065,7 @@ fn display_label(b: &keymap::KeyBinding) -> String {
         keymap::BindingCode::End => "End".to_string(),
         keymap::BindingCode::Enter => "Enter".to_string(),
         keymap::BindingCode::Tab => "Tab".to_string(),
+        keymap::BindingCode::BackTab => "Shift+Tab".to_string(),
         keymap::BindingCode::Space => "Space".to_string(),
         keymap::BindingCode::Backspace => "Backspace".to_string(),
     };
@@ -1099,220 +1149,68 @@ fn dense_pair_seg(
     segs.push(format!("{joined}{tail}"));
 }
 
-/// 编辑组五键（Ctrl+W/K/U/Y/Z）：共用同一修饰前缀时前缀只写一次
-fn edit_group_seg(app: &App, segs: &mut Vec<String>) {
-    use keymap::TuiAction;
-    let actions = [
-        TuiAction::DeleteWord,
-        TuiAction::KillToEnd,
-        TuiAction::KillToStart,
-        TuiAction::Yank,
-        TuiAction::Undo,
-    ];
-    let labels: Vec<String> = actions
-        .iter()
-        .filter_map(|a| primary_label(app, *a))
-        .collect();
-    if labels.is_empty() {
-        return;
-    }
-    // 公共修饰前缀：只认「到 + 为止且每个 label 都有」的前缀（Ctrl+）；
-    // 重绑成混合修饰时退化为全量展示
-    let mut prefix = String::new();
-    for (i, ch) in labels[0].char_indices() {
-        if ch == '+' {
-            let cand = &labels[0][..=i];
-            if labels.iter().all(|l| l.starts_with(cand)) {
-                prefix = cand.to_string();
-            }
-        }
-    }
-    let body: Vec<String> = labels
-        .iter()
-        .map(|l| l[prefix.len()..].to_string())
-        .collect();
-    segs.push(format!("{}{}:编辑", prefix, body.join("/")));
-}
-
-/// 提示条文案：默认键位走历史常量（逐字节不变），键位被自定义后按生效表重排
+/// 提示条文案
+///
+/// 普通/编辑态只报权限模式与切换键（完整键位表在 `/hotkeys`）；聚焦卡片态
+/// 是临时模态、键位别处看不到，整条保留：默认键位走历史常量（逐字节不变），
+/// 涉及动作被重绑或摘键后才按生效表重排。
 pub(super) fn shortcut_bar_text(app: &App) -> String {
     use keymap::TuiAction;
 
     let focused = app.input_mode == InputMode::Normal && app.focused_card.is_some();
-    let involved: &[TuiAction] = if focused {
-        &[
-            TuiAction::ToggleCardExpand,
-            TuiAction::FocusNextCard,
-            TuiAction::FocusPrevCard,
-            TuiAction::ScrollUp,
-            TuiAction::ScrollDown,
-        ]
-    } else {
-        match app.input_mode {
-            InputMode::Normal => &[
-                TuiAction::ScrollUp,
-                TuiAction::ScrollDown,
-                TuiAction::PageUp,
-                TuiAction::PageDown,
-                TuiAction::HalfPageUp,
-                TuiAction::HalfPageDown,
-                TuiAction::ScrollToTop,
-                TuiAction::ScrollToBottom,
-                TuiAction::FocusNextCard,
-                TuiAction::FocusPrevCard,
-                TuiAction::CyclePanel,
-                TuiAction::TogglePlan,
-                TuiAction::ClearScreen,
-                TuiAction::EnterEdit,
-                TuiAction::Quit,
-            ],
-            InputMode::Editing => &[
-                TuiAction::Send,
-                TuiAction::WordLeft,
-                TuiAction::WordRight,
-                TuiAction::MoveLineUp,
-                TuiAction::MoveLineDown,
-                TuiAction::PageUp,
-                TuiAction::PageDown,
-                TuiAction::DeleteWord,
-                TuiAction::KillToEnd,
-                TuiAction::KillToStart,
-                TuiAction::Yank,
-                TuiAction::Undo,
-                TuiAction::ExternalEditor,
-                TuiAction::CyclePanel,
-                TuiAction::TogglePlan,
-                TuiAction::ClearScreen,
-                TuiAction::QuitEditing,
-            ],
-        }
-    };
-    if !app.keymap.any_binding_differs(involved) {
-        return if focused {
-            BAR_FOCUSED_DEFAULT
-        } else {
-            match app.input_mode {
-                InputMode::Normal => BAR_NORMAL_DEFAULT,
-                InputMode::Editing => BAR_EDITING_DEFAULT,
-            }
-        }
-        .to_string();
+    if !focused {
+        return permission_bar_text(app);
     }
 
-    // 重排：无绑定的动作整段省略；普通态退出键空缺时报语义锚 Esc
-    // （编辑态的 Esc 是取回/退普通，不是退出，不能拿它冒充退出键）
-    let mut segs: Vec<String> = Vec::new();
-    if focused {
-        segs.push("❯卡片".to_string());
-        if let Some(k) = joined_labels(app, TuiAction::ToggleCardExpand, "/") {
-            segs.push(format!("{k}:展开/收起"));
-        }
-        pair_seg(
-            app,
-            TuiAction::FocusNextCard,
-            TuiAction::FocusPrevCard,
-            ":切卡片",
-            &mut segs,
-        );
-        segs.push("Esc:取消聚焦".to_string());
-        dense_pair_seg(
-            app,
-            TuiAction::ScrollUp,
-            TuiAction::ScrollDown,
-            ":滚动",
-            &mut segs,
-        );
-    } else {
-        match app.input_mode {
-            InputMode::Normal => {
-                dense_pair_seg(
-                    app,
-                    TuiAction::ScrollUp,
-                    TuiAction::ScrollDown,
-                    ":滚动",
-                    &mut segs,
-                );
-                dense_pair_seg(
-                    app,
-                    TuiAction::PageUp,
-                    TuiAction::PageDown,
-                    ":翻页",
-                    &mut segs,
-                );
-                dense_pair_seg(
-                    app,
-                    TuiAction::HalfPageUp,
-                    TuiAction::HalfPageDown,
-                    ":半页",
-                    &mut segs,
-                );
-                if let (Some(top), Some(bottom)) = (
-                    primary_label(app, TuiAction::ScrollToTop),
-                    primary_label(app, TuiAction::ScrollToBottom),
-                ) {
-                    segs.push(format!("{top}/{bottom}:首尾"));
-                }
-                pair_seg(
-                    app,
-                    TuiAction::FocusNextCard,
-                    TuiAction::FocusPrevCard,
-                    ":工具卡片",
-                    &mut segs,
-                );
-                if let Some(k) = primary_label(app, TuiAction::CyclePanel) {
-                    segs.push(format!("{k}:面板"));
-                }
-                if let Some(k) = primary_label(app, TuiAction::TogglePlan) {
-                    segs.push(format!("{k}:Plan"));
-                }
-                if let Some(k) = primary_label(app, TuiAction::ClearScreen) {
-                    segs.push(format!("{k}:清屏"));
-                }
-                if let Some(k) = primary_label(app, TuiAction::EnterEdit) {
-                    segs.push(format!("{k}:编辑"));
-                }
-                match primary_label(app, TuiAction::Quit) {
-                    Some(k) => segs.push(format!("{k}:退出")),
-                    None => segs.push("Esc:退出".to_string()),
-                }
-            }
-            InputMode::Editing => {
-                if let Some(k) = joined_labels(app, TuiAction::Send, "/") {
-                    segs.push(format!("{k}:发送"));
-                }
-                pair_seg(
-                    app,
-                    TuiAction::WordLeft,
-                    TuiAction::WordRight,
-                    ":按词",
-                    &mut segs,
-                );
-                dense_pair_seg(
-                    app,
-                    TuiAction::MoveLineUp,
-                    TuiAction::MoveLineDown,
-                    ":移行",
-                    &mut segs,
-                );
-                edit_group_seg(app, &mut segs);
-                if let Some(k) = primary_label(app, TuiAction::ExternalEditor) {
-                    segs.push(format!("{k}:外部编辑"));
-                }
-                if let Some(k) = primary_label(app, TuiAction::CyclePanel) {
-                    segs.push(format!("{k}:面板"));
-                }
-                if let Some(k) = primary_label(app, TuiAction::TogglePlan) {
-                    segs.push(format!("{k}:Plan"));
-                }
-                if let Some(k) = primary_label(app, TuiAction::ClearScreen) {
-                    segs.push(format!("{k}:清屏"));
-                }
-                if let Some(k) = primary_label(app, TuiAction::QuitEditing) {
-                    segs.push(format!("{k}:退出"));
-                }
-            }
-        }
+    let involved = [
+        TuiAction::ToggleCardExpand,
+        TuiAction::FocusNextCard,
+        TuiAction::FocusPrevCard,
+        TuiAction::ScrollUp,
+        TuiAction::ScrollDown,
+    ];
+    if !app.keymap.any_binding_differs(&involved) {
+        return BAR_FOCUSED_DEFAULT.to_string();
     }
+
+    // 重排：无绑定的动作整段省略
+    let mut segs: Vec<String> = vec!["❯卡片".to_string()];
+    if let Some(k) = joined_labels(app, TuiAction::ToggleCardExpand, "/") {
+        segs.push(format!("{k}:展开/收起"));
+    }
+    pair_seg(
+        app,
+        TuiAction::FocusNextCard,
+        TuiAction::FocusPrevCard,
+        ":切卡片",
+        &mut segs,
+    );
+    segs.push("Esc:取消聚焦".to_string());
+    dense_pair_seg(
+        app,
+        TuiAction::ScrollUp,
+        TuiAction::ScrollDown,
+        ":滚动",
+        &mut segs,
+    );
+    format!(" {}", segs.join("  "))
+}
+
+/// 普通/编辑态底栏：权限模式 + 切换键 + 键位表入口
+///
+/// 键名一律取自生效键位表（重绑/摘键后不写假提示），无绑定的动作整段省略。
+/// Plan 的**状态**在标题栏，这里只报切换键，同一事实不写两遍。
+fn permission_bar_text(app: &App) -> String {
+    use keymap::TuiAction;
+
+    let mut segs = vec![format!("权限:{}", app.config.agent.permission_mode)];
+    if let Some(k) = primary_label(app, TuiAction::CyclePermission) {
+        segs.push(format!("{k}:切换"));
+    }
+    if let Some(k) = primary_label(app, TuiAction::TogglePlan) {
+        segs.push(format!("{k}:Plan"));
+    }
+    segs.push("/hotkeys 键位".to_string());
     format!(" {}", segs.join("  "))
 }
 
@@ -1637,31 +1535,84 @@ fn render_diff_panel(f: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
+    // 高亮语言：聚焦卡片用目标文件路径（与卡片内联 diff 同一来源）；全局面板
+    // 从 `+++ b/…` 头行抠——`try_parse_diff` 塞进来的是标准 unified diff 文本。
+    // 都没有时退化为 Generic（仍做注释/字符串/数字/常量着色）。
+    let target = app
+        .focused_card
+        .as_deref()
+        .and_then(|id| app.tool_calls.iter().find(|c| c.call_id == id))
+        .filter(|c| !c.diff.is_empty())
+        .and_then(|card| {
+            card.file_path
+                .clone()
+                .or_else(|| parse_target_path(&card.result_full))
+        })
+        .or_else(|| {
+            lines.iter().find_map(|dl| {
+                if dl.line_type != DiffLineType::Header {
+                    return None;
+                }
+                let rest = dl.content.strip_prefix("+++")?.trim();
+                Some(rest.strip_prefix("b/").unwrap_or(rest).to_string())
+            })
+        })
+        .unwrap_or_default();
+    let lang = lang_from_path(&target);
+    let mut hl_state = HlState::default();
+
     let lines: Vec<Line> = lines
         .iter()
-        .map(|dl| {
-            let style = match dl.line_type {
-                DiffLineType::Added => super::render_card::change_bar_style(true),
-                DiffLineType::Removed => super::render_card::change_bar_style(false),
-                DiffLineType::Header => Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-                DiffLineType::Context => Style::default().fg(Color::White),
-                DiffLineType::Notice => Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::ITALIC),
-            };
-            // 色条补齐到面板内宽，收成矩形——与卡片色条同一视觉；超宽内容
-            // 折行后仍带底色（折行继承 span 样式）
-            let text = match dl.line_type {
-                DiffLineType::Added | DiffLineType::Removed => {
+        .map(|dl| match dl.line_type {
+            DiffLineType::Added | DiffLineType::Removed => {
+                let added = dl.line_type == DiffLineType::Added;
+                let bar = super::render_card::change_bar_style(added);
+                // 内容按目标文件语言高亮：前景跟 token 走，底色仍是绿/红色条
+                let mut toks: Vec<(Tok, String)> = Vec::new();
+                highlight_line(lang, &dl.content, &mut hl_state, &mut toks);
+                let mut spans: Vec<Span> = Vec::with_capacity(toks.len() + 1);
+                if toks.is_empty() {
+                    // 空行/纯空白：内容与补齐并成一段，底色兜底不断条
                     let pad = (inner.width as usize)
                         .saturating_sub(UnicodeWidthStr::width(dl.content.as_str()));
-                    format!("{}{}", dl.content, " ".repeat(pad))
+                    spans.push(Span::styled(
+                        format!("{}{}", dl.content, " ".repeat(pad)),
+                        bar,
+                    ));
+                } else {
+                    for (tok, text) in toks {
+                        spans.push(Span::styled(
+                            text,
+                            super::render_card::bar_token_style(added, tok),
+                        ));
+                    }
+                    // 色条补齐到面板内宽，收成矩形——与卡片色条同一视觉；
+                    // 补齐必须落在带底色的 span 上，否则条形在内容末尾断掉
+                    let pad = (inner.width as usize)
+                        .saturating_sub(UnicodeWidthStr::width(dl.content.as_str()));
+                    if pad > 0 {
+                        spans.push(Span::styled(" ".repeat(pad), bar));
+                    }
                 }
-                _ => dl.content.clone(),
-            };
-            Line::from(Span::styled(text, style))
+                Line::from(spans)
+            }
+            _ => {
+                // 上下文行不上色，但要喂分词器：跨行高亮状态跟上文件实际
+                // 内容，上下文里的 `*/` 才能收掉相邻增删行的注释状态
+                if dl.line_type == DiffLineType::Context {
+                    highlight_line(lang, &dl.content, &mut hl_state, &mut Vec::new());
+                }
+                let style = match dl.line_type {
+                    DiffLineType::Header => Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                    DiffLineType::Context => Style::default().fg(Color::White),
+                    _ => Style::default()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::ITALIC),
+                };
+                Line::from(Span::styled(dl.content.clone(), style))
+            }
         })
         .collect();
 

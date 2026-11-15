@@ -25,6 +25,10 @@
 // ghostty）能把 Shift+Enter 与 Enter 区分开，`InsertNewline` 的默认
 // `shift+enter` 绑定随之生效；不支持的终端仍投递裸 Enter → Send，
 // 行为不变（Alt+Enter / Ctrl+J 是全平台换行键）。
+// 例外：`BackTab`（Shift+Tab）的 SHIFT 已编码进键码本身——crossterm 在
+// Unix（`ESC [ Z`，标准 xterm 序列，不依赖 kitty 协议）与 Windows
+// （VK_TAB + SHIFT）都投递成独立键码且必带 SHIFT，故匹配时不再按 shift
+// 字段二次校验；`shift+tab` 与 `backtab` 两种写法归一到同一绑定。
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -39,6 +43,8 @@ pub(crate) enum TuiAction {
     PageDown,
     CyclePanel,
     TogglePlan,
+    /// 循环切换权限模式（strict → recommended → relaxed → full）
+    CyclePermission,
     ClearScreen,
     // ── Normal ──
     /// 切换 Diff 面板「全量/截断」视图（长 diff 被折叠时看全部）
@@ -98,6 +104,7 @@ impl TuiAction {
             PageDown => "page_down",
             CyclePanel => "cycle_panel",
             TogglePlan => "toggle_plan",
+            CyclePermission => "cycle_permission",
             ClearScreen => "clear_screen",
             Quit => "quit",
             EnterEdit => "enter_edit",
@@ -128,8 +135,8 @@ impl TuiAction {
         use TuiAction::*;
         match self {
             // Ctrl+Home / Ctrl+End 在普通态与编辑态都要能回到对话首尾
-            PageUp | PageDown | CyclePanel | TogglePlan | ClearScreen | ScrollToTop
-            | ScrollToBottom => ModeSet::Both,
+            PageUp | PageDown | CyclePanel | TogglePlan | CyclePermission | ClearScreen
+            | ScrollToTop | ScrollToBottom => ModeSet::Both,
             // ↑↓ 在编辑态归移行（`MoveLineUp/Down`），滚动只属于普通态；
             // 移行到首/末行时的滚动回退是那两个动作自身的行为，不是
             // `scroll_up` 的绑定，故不把 ↑↓ 记在两模式共有上。
@@ -150,6 +157,7 @@ impl TuiAction {
             PageDown,
             CyclePanel,
             TogglePlan,
+            CyclePermission,
             ClearScreen,
             ToggleDiffFull,
             ScrollUp,
@@ -203,6 +211,7 @@ impl TuiAction {
             PageDown => "下翻一页",
             CyclePanel => "切换右侧面板",
             TogglePlan => "切换 Plan 模式",
+            CyclePermission => "循环切换权限模式（本会话生效，落盘用 /permissions mode）",
             ClearScreen => "清屏",
             Quit => "退出",
             EnterEdit => "进入编辑模式",
@@ -288,6 +297,10 @@ pub(crate) enum BindingCode {
     End,
     Enter,
     Tab,
+    /// Shift+Tab：crossterm 在 Unix（`ESC [ Z` / kitty 协议）与 Windows
+    /// （VK_TAB + SHIFT）都投递成独立的 `KeyCode::BackTab`，裸 Tab 绑定
+    /// 匹配不到它，故单列一个键码而不是给 Tab 加 shift 修饰。
+    BackTab,
     Space,
     Backspace,
 }
@@ -307,6 +320,7 @@ impl BindingCode {
             BindingCode::End => "end".into(),
             BindingCode::Enter => "enter".into(),
             BindingCode::Tab => "tab".into(),
+            BindingCode::BackTab => "shift+tab".into(),
             BindingCode::Space => "space".into(),
             BindingCode::Backspace => "backspace".into(),
         }
@@ -355,6 +369,7 @@ impl KeyBinding {
             (BindingCode::End, KeyCode::End) => true,
             (BindingCode::Enter, KeyCode::Enter) => true,
             (BindingCode::Tab, KeyCode::Tab) => true,
+            (BindingCode::BackTab, KeyCode::BackTab) => true,
             (BindingCode::Space, KeyCode::Char(' ')) => true,
             (BindingCode::Backspace, KeyCode::Backspace) => true,
             _ => false,
@@ -362,6 +377,9 @@ impl KeyBinding {
         // 字符键：SHIFT 是大小写的物理副产品，不参与匹配；非字符键：精确匹配
         let shift_ok = match (&self.code, key.code) {
             (BindingCode::Char(_), KeyCode::Char(_)) => true,
+            // BackTab 的 SHIFT 已编码进键码本身（投递时必带 SHIFT），
+            // 再按 shift 字段校验一次会把同一物理事实数两遍
+            (BindingCode::BackTab, KeyCode::BackTab) => true,
             _ => self.shift == key.modifiers.contains(KeyModifiers::SHIFT),
         };
         code_ok
@@ -401,11 +419,15 @@ impl KeyBinding {
             "end" => BindingCode::End,
             "backspace" => BindingCode::Backspace,
             "enter" => BindingCode::Enter,
+            "tab" if shift => BindingCode::BackTab,
             "tab" => BindingCode::Tab,
+            "backtab" => BindingCode::BackTab,
             "space" => BindingCode::Space,
             single if single.chars().count() == 1 => BindingCode::Char(single.chars().next()?),
             _ => return None,
         };
+        // `shift+tab` 与 `backtab` 归一到同一绑定：SHIFT 已在键码里
+        let shift = shift && code != BindingCode::BackTab;
         Some(Self {
             code,
             ctrl,
@@ -504,6 +526,7 @@ impl Keymap {
         set(TuiAction::PageDown, vec![solo(PgDn)]);
         set(TuiAction::CyclePanel, vec![solo(Tab)]);
         set(TuiAction::TogglePlan, vec![ctrl('p')]);
+        set(TuiAction::CyclePermission, vec![solo(BindingCode::BackTab)]);
         set(TuiAction::ClearScreen, vec![ctrl('l')]);
         set(TuiAction::FocusNextCard, vec![plain('o')]);
         set(TuiAction::FocusPrevCard, vec![plain('O')]);
@@ -693,6 +716,14 @@ impl Keymap {
                 ));
             }
         }
+        // Esc 是刻意不进键位表的语义锚（见模块头），但底栏不再常驻提示它，
+        // 键位表就必须如实列出全部分支，否则「怎么退出/怎么停止」无处可查。
+        out.push_str("[语义锚（不可改键）]\n");
+        out.push_str(
+            "  普通态 Esc：有选区清选区 → 生成中停止本轮 → 空闲退出 TUI；聚焦卡片时取消聚焦\n",
+        );
+        out.push_str("  编辑态 Esc：有输入选区清选区 → 空输入取回排队消息 → 回普通态\n");
+        out.push_str("  审批条 Esc：拒绝本次调用（等同 n）；会话/模型选择器 Esc：取消\n");
         out
     }
 
@@ -915,6 +946,7 @@ mod tests {
             "ctrl+alt+enter",
             "home",
             "end",
+            "shift+tab",
         ] {
             let b = KeyBinding::parse(spec).unwrap_or_else(|| panic!("{spec} 应可解析"));
             assert_eq!(b.label(), spec);
@@ -922,6 +954,31 @@ mod tests {
         assert!(KeyBinding::parse("not a key").is_none());
         assert!(KeyBinding::parse("").is_none());
         assert!(KeyBinding::parse("ctrl+").is_none());
+    }
+
+    #[test]
+    fn backtab_is_shift_tab_and_does_not_collide_with_tab() {
+        let map = Keymap::default_map();
+        // crossterm 的真实投递：Unix `ESC [ Z` 与 Windows VK_TAB+SHIFT 都带 SHIFT
+        let backtab = crossterm::event::KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert!(map.is(&backtab, TuiAction::CyclePermission));
+        // 裸 Tab 仍归面板切换，不被 Shift+Tab 抢走
+        assert!(map.is(&key(KeyCode::Tab, false, false), TuiAction::CyclePanel));
+        assert!(!map.is(&key(KeyCode::Tab, false, false), TuiAction::CyclePermission));
+        assert!(!map.is(&backtab, TuiAction::CyclePanel));
+        // 两模式共有：普通态与编辑态都能切权限
+        assert_eq!(TuiAction::CyclePermission.modes(), ModeSet::Both);
+        // `backtab` 与 `shift+tab` 归一到同一绑定，默认表不因写法不同而漂移
+        assert_eq!(KeyBinding::parse("backtab"), KeyBinding::parse("shift+tab"));
+        assert_eq!(
+            map.bindings_of(TuiAction::CyclePermission),
+            &[KeyBinding::parse("shift+tab").unwrap()]
+        );
+        // 默认表自身无冲突：BackTab 与 Tab 是不同键码
+        let mut clean = Keymap::default_map();
+        clean.detect_conflicts();
+        assert!(clean.diagnostics.is_empty(), "{:?}", clean.diagnostics);
+        assert!(clean.is(&backtab, TuiAction::CyclePermission));
     }
 
     #[test]

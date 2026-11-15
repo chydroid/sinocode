@@ -121,12 +121,16 @@ pub(super) fn build_archived(app: &App, width: usize) -> ChatDocument {
     finish_document(lines, card_rows, prompt_rows, width)
 }
 
-/// 构建实时历史 + 流式/排队/错误状态的文档（每个流式 token 都会变）
+/// 构建实时段的**历史部分**（权威历史消息 + 其下挂的工具卡片）
+///
+/// 每个流式 token 都会让 `current_output` 变长，若整段实时历史跟着重建，
+/// 长会话里每个 token 都要把所有历史消息的 markdown 与语法高亮重跑一遍
+/// （输入延迟的主因）。拆出这一段后，流式期间只有尾部重建，历史部分按
+/// [`LiveHistoryKey`] 命中缓存（见 `App::sync_chat_cache`）。
 ///
 /// `msg_index_base` 是实时段首条展示消息在整份展示序列里的下标（= 归档段
 /// 条数）：工具卡片按它换算挂靠位置。
-pub(super) fn build_live(app: &App, width: usize, msg_index_base: usize) -> ChatDocument {
-    let t = app.theme;
+pub(super) fn build_live_history(app: &App, width: usize, msg_index_base: usize) -> ChatDocument {
     let mut lines: Vec<CachedRow> = Vec::new();
     let mut card_rows: Vec<(String, usize)> = Vec::new();
     let mut prompt_rows: Vec<usize> = Vec::new();
@@ -148,6 +152,18 @@ pub(super) fn build_live(app: &App, width: usize, msg_index_base: usize) -> Chat
         );
         display_idx += 1;
     }
+
+    finish_document(lines, card_rows, prompt_rows, width)
+}
+
+/// 构建实时段的**流式尾部**（工具调用预览 / 思考 / 当前输出 / 轮次摘要 /
+/// 排队消息 / 错误状态），返回已按 `width` 折好的物理行
+///
+/// 这一段每个 token 都在变，必须与历史部分分开：历史部分命中缓存时这里
+/// 仍要重建，但代价只跟本轮增量有关，不随历史长度增长。
+pub(super) fn build_live_tail(app: &App, width: usize) -> Vec<CachedRow> {
+    let t = app.theme;
+    let mut lines: Vec<CachedRow> = Vec::new();
 
     // 流式增量阶段的工具调用预览：参数还在拼装，正式卡片要等 StreamDone
     // 之后由 ToolCallStart 创建，这里先给出「正在生成工具调用」的形态。
@@ -216,7 +232,15 @@ pub(super) fn build_live(app: &App, width: usize, msg_index_base: usize) -> Chat
         ));
     }
 
-    finish_document(lines, card_rows, prompt_rows, width)
+    wrap::wrap_rows(&lines, width).0
+}
+
+/// 实时段完整文档 = 历史部分 + 流式尾部（测试与一次性构建用）
+#[cfg(test)]
+pub(super) fn build_live(app: &App, width: usize, msg_index_base: usize) -> ChatDocument {
+    let mut doc = build_live_history(app, width, msg_index_base);
+    doc.rows.extend(build_live_tail(app, width));
+    doc
 }
 
 /// 生成中的实时状态行：` 🧠 思考中  ⠋ (1m 05s · ↑12.3k ↓856 · 深度思考中) `
@@ -345,6 +369,10 @@ pub(super) fn format_tokens_k(n: u64) -> String {
 }
 
 /// 拼合归档段与实时段：实时段的物理行号统一加上归档前缀长度
+///
+/// 生产路径（`App::sync_chat_cache`）把两段分开缓存、分别挂在 `doc` 上；
+/// 完整拼装只在测试与一次性构建时用，故 `cfg(test)`。
+#[cfg(test)]
 pub(super) fn combine(archived: &ChatDocument, live: ChatDocument) -> ChatDocument {
     let row_offset = archived.rows.len();
 
@@ -752,6 +780,10 @@ fn inline_spans(text: &str, base: Style, t: &Theme) -> Vec<(Style, String)> {
 ///
 /// 性能口径：签名使用 `text_len()` 零分配读取，数值必须与改造前的
 /// `as_text().len()` 完全一致，见下方 `signature_matches_as_text_len` 门禁。
+///
+/// 生产路径由 `App::message_sig`（增量备忘录命中 O(1)）替代；本函数只供
+/// `signature_tests` 做等价性门禁，故 `cfg(test)`。
+#[cfg(test)]
 pub(super) fn messages_signature(
     archived: &[ChatMessage],
     messages: &[ChatMessage],

@@ -6,6 +6,87 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.576] — 2026-11-15
+
+### 运行时条目树（P4）：原位分支、确定性分支摘要与 `context_edit` 进主循环
+
+- **根因**：`context_edit` 此前只有静态配置与 SDK 文档，运行时没有条目树，回溯/编辑只能靠销毁式 `/rewind`。
+- **实现**：`AgentLoop.entry_tree`（`session_tree.rs`）持非活动分支（`OffPathBranch`）与追加式
+  编辑（`ContextEditState`）；`project_context_edits` 只在三个请求构造点（step_infer 路由/直连
+  + tool_execution 续写）生效，`messages` 永远保存原始历史。`branch_at`（原位分支，配对安全
+  复用 rewind 语义）/`switch_branch`（切换 + `ContextManager::generate_branch_summary`
+  确定性摘要，无 LLM）/`context_edit`（按稳定 id 删除/替换，分支相对锚点）；tool 结果与带
+  tool_calls 的 assistant 被移除时降级为占位符保 API 配对。
+- **持久化与导出**：随 `SessionData.entry_tree` 落盘（分支消息 id 与活动路径碰撞按
+  `{session_id}/branch/{n}/{j}` 确定性重派生）；JSONL 条目日志树形导出（Pi v2 兼容）+ meta
+  保真往返，顺序为分支/摘要 → 活动链 → context_edit（parent=活动叶子），顺序错了活动路径
+  投影就走偏。
+- **CLI**：`/branch` `/tree` `/checkout` `/context-edit`（别名 `/branches` `/co` `/edit-ctx`）。
+- **边界**：`/rewind` 仍是销毁式截断（保留一步 undo），未改为树语义；GUI 无条目树 UI（core
+  API 已就绪）；子代理（run_single）与 goal_gate/review 等辅助调用不挂投影；目标被压缩摘要
+  掉后编辑自然失活。
+
+### 消息稳定 id 与会话存储迁移
+
+- 新构造器发 uuid；旧会话由 `ensure_message_ids` 按「会话 id + 位置 + 内容」确定性回填。
+  `ChatMessage` 自定义 `Serialize` 有意不输出 `id`（provider 请求体 / RPC / headless JSONL
+  字节保持不变，不影响 prompt 前缀缓存）。
+- 会话 JSON / 镜像 / 快照 / rewind 快照经持久化钩子 `serialize_messages_with_ids` 注入；导出
+  条目 id 取 `msg.id`（`context_edit` / 分支摘要可跨导出定位），不再退回位置式 `m{i}`。
+- **整段重写不丢 id**：压缩三路（LLM 摘要 / 规则压缩 / 降级）统一 `carry_over_message_ids`
+  （尾部未改动消息继承原 id、新消息即时 uuid）；检查点快照统一
+  `AgentLoop::conversation_snapshot_json`。压缩 / rewind / checkpoint 保 id 均有测试。
+
+### stdio 常驻 reader 与请求响应分发器
+
+- **根因**：此前每个请求自行持 stdout 锁读行，空闲期下行无人读，只能靠 `early_responses`
+  暂存表给并发请求擦屁股。
+- **修复**：`stdio_reader::drive_stdio_reader` 独占 stdout，请求侧先向 `ResponseRouter` 注册
+  oneshot 再写 stdin，通知统一交 `handle_stdio_notification`；`early_responses` /
+  `MAX_MISMATCH` 已删。cancel / Drop / 300s 超时 / EOF 诊断语义保持，restart 换 router。
+- **边界**：本项目自带 MCP server 仍只在响应后补发 `tools/list_changed`；client 不重入
+  `tools/list`，刷新仍在轮次边界。
+
+### provider 级只读观测钩子
+
+- 新增 `HookEvent::ProviderRequest` / `ProviderResponse` + `HookManager::observe`（返回 `()`，
+  结果不可消费）。两条推理路径各接一对：`stream_inference.rs` 的流式 / 非流式回退 / 路由四
+  分支，以及 `run_single.rs::infer_stream`（子代理单轮，含 mid-stream retry）。
+- 与 `PostToolUse` 同为只读 Observer，刻意不开放 header / payload 改写（core 层拿不到 HTTP
+  headers/status，开放改写等于允许插件篡改鉴权头）。契约写入 `docs/sdk.md` §4。
+- 附带修复：事件名解析棘轮、兼容层静默丢配置。
+
+### TUI 渲染性能与底栏重构
+
+- **实时段历史缓存**：新增 `LiveHistoryKey`，只缓存「历史部分」（`build_live_history`）；
+  流式尾部（输出长度、思考长度、动画帧、轮次摘要、排队）变化不再重跑整段历史的 markdown
+  与语法高亮——那正是「每个 token 重建整段历史」的根因。
+- **增量签名备忘**：`MsgSigMemo` 把流式每帧 O(n) 的消息签名求和降为 O(1) 命中（只在条数/
+  末条变化时重算）；`InputRowsMemo` 命中同一帧的重复输入框投影。
+- **`@` 补全池化**：`at_scan` 一次性扫描产出 `AtPool`，`at_candidates_from_pool` 纯内存过滤；
+  菜单实时过滤不再每次击键重扫目录树，扫描在 `spawn_blocking` 完成后经
+  `CompletionPoolReady` 事件回填。
+- **底栏重构 + Shift+Tab 权限循环**：底栏改为「权限模式 + Shift+Tab 切换 + `/hotkeys`
+  入口」，边框不再写键位串；完整键位表（含语义锚段：Esc 各态语义）收进 `/hotkeys`，`/help`
+  指向它。`Shift+Tab`（`BackTab`）循环 strict → recommended → relaxed → full，仅本会话
+  生效、**不落盘**（持久化仍走 `/permissions mode`）；`/permissions` 帮助的循环键取自生效
+  键位表，重绑/摘键后不写假提示。输入框空态 placeholder 与排队提示。
+- **diff 语法着色**：`render_card.rs` 的变更行在条形背景上叠加语法 token 颜色；
+  `syntax_highlight.rs` 补按扩展名映射语言（新增 `paths_map_to_languages_by_extension`）。
+
+### 验证（本机，2026-11-15）
+
+| 门禁 | 结果 |
+|---|---|
+| `cargo fmt --all -- --check` | 0 |
+| `cargo check --workspace --all-targets` | 0 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 0 |
+| `cargo test --workspace` | 全部套件 0 failed |
+| `cargo test -p sinocode-tools --test mcp_conformance` | 1 passed（基线不退化） |
+| `cargo metadata --locked --format-version 1`（完整解析，未加 `--no-deps`） | 0 |
+| `pwsh scripts/check-wiring.ps1` | 39 契约 0 失败 / 30 项零引用棘轮无新增 |
+| `pwsh scripts/check-file-sizes.ps1` | 661 文件 / 14 预警 / exit 0 |
+
 ## [1.0.575] — 2026-11-15
 
 ### 工具结果链式改写（`HookEvent::ToolResult`，对标 Pi `tool_result`）

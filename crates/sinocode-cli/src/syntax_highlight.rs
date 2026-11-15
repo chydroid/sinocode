@@ -49,8 +49,22 @@ pub(crate) fn lang_from_fence(info: &str) -> Lang {
         .split([',', ' ', '\t', ':'])
         .next()
         .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+        .trim();
+    lang_from_alias(first)
+}
+
+/// 目标文件路径 → 语言（diff 卡片按目标文件扩展名高亮；未识别退化为
+/// [`Lang::Generic`]）。取最后一段路径的扩展名，目录名含点不影响。
+pub(crate) fn lang_from_path(path: &str) -> Lang {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    lang_from_alias(ext)
+}
+
+/// fence 别名与文件扩展名共用一张表：两批别名高度重叠（`rs`/`py`/`ts`/`hpp`…），
+/// 表里同时收录 fence 全名（`rust`/`python`…）与扩展名，两种入口各取所需。
+fn lang_from_alias(first: &str) -> Lang {
+    let first = first.trim().to_ascii_lowercase();
     match first.as_str() {
         "rust" | "rs" => Lang::Rust,
         "js" | "javascript" | "jsx" | "mjs" | "cjs" | "node" => Lang::Js,
@@ -1153,6 +1167,28 @@ mod tests {
         assert_eq!(lang_from_fence("python3"), Lang::Python);
         assert_eq!(lang_from_fence(" totally-unknown "), Lang::Generic);
         assert_eq!(lang_from_fence(""), Lang::Generic);
+    }
+
+    #[test]
+    fn paths_map_to_languages_by_extension() {
+        // Windows/Unix 分隔符、目录名含点都不影响扩展名判定
+        assert_eq!(lang_from_path("src/main.rs"), Lang::Rust);
+        assert_eq!(
+            lang_from_path("D:\\proj.v2\\tui\\render_card.rs"),
+            Lang::Rust
+        );
+        assert_eq!(lang_from_path("/tmp/app/components/App.tsx"), Lang::Ts);
+        assert_eq!(lang_from_path("gui/package.json"), Lang::Json);
+        assert_eq!(lang_from_path("Cargo.toml"), Lang::Toml);
+        assert_eq!(lang_from_path(".github/workflows/ci.yml"), Lang::Yaml);
+        assert_eq!(lang_from_path("scripts/build.sh"), Lang::Shell);
+        assert_eq!(lang_from_path("schema.sql"), Lang::Sql);
+        assert_eq!(lang_from_path("lib/rb/helper.rb"), Lang::Ruby);
+        // 无扩展名 / 未识别扩展名退化为 Generic
+        assert_eq!(lang_from_path("Makefile"), Lang::Generic);
+        assert_eq!(lang_from_path(".gitignore"), Lang::Generic);
+        assert_eq!(lang_from_path("foo.xyz"), Lang::Generic);
+        assert_eq!(lang_from_path(""), Lang::Generic);
     }
 
     #[rustfmt::skip]

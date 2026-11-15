@@ -29,7 +29,7 @@
 | 复制/选区 | 应用自管选区 + 系统剪贴板（native clipboard）、copy-on-select | 鼠标捕获后原生选择需按住 Shift；无应用选区 | 应用级选区/复制 | P2 |
 | 主题/配色 | theme schema + light/dark + 动态切换 | 硬编码 Color 常量 | 主题抽象 | P4 |
 | 图片/富文本 | 终端图片（kitty/sixel）、LaTeX、mermaid | 无（LaTeX/图片按 §9.3 刻意不做） | 不做 | — |
-| 状态/提示 | status-indicator、footer 键位提示、loader、queued-messages 面板 | 标题栏 + 快捷键栏 + 输入框标题排队提示 | 加载动画、队列面板独立化 | P3 |
+| 状态/提示 | status-indicator、footer 键位提示、loader、queued-messages 面板 | 标题栏 + 底栏「权限模式 + Shift+Tab 切换 + /hotkeys 入口」+ 输入框空态 placeholder + 排队提示（完整键位表收进 `/hotkeys`，边框不再写键位串） | 加载动画、队列面板独立化 | P3 |
 | 测试 | 44 个测试文件（wheel-scroll、scroll-view、editor、keybindings、wrap…） | `tui::` 201 项（tests/render_tests/wrap/keymap/render_card/rows/tui_edit） | 鼠标事件端到端、真机投递 | P2 |
 
 ---

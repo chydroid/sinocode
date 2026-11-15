@@ -1709,6 +1709,20 @@ fn slash_hotkeys_lists_effective_bindings() {
     assert!(text.contains("scroll_up"), "应列出动作名: {text}");
     assert!(text.contains("scroll_bottom"), "新滚动动作也应出现: {text}");
     assert!(text.contains("half_page_up"), "应列出半页滚动: {text}");
+    // 底栏不再常驻的键位必须能在这里查到——「提示搬进 /hotkeys」才算真落地
+    assert!(
+        text.contains("cycle_permission") && text.contains("shift+tab"),
+        "权限循环键应在键位表里: {text}"
+    );
+    for moved in ["delete_word", "kill_to_end", "external_editor", "quit"] {
+        assert!(text.contains(moved), "底栏撤下的 {moved} 应可查: {text}");
+    }
+    // Esc 刻意不进键位表，但底栏也不再提示它——语义锚必须在这里查得到，
+    // 否则「怎么退出 / 怎么停止本轮」在界面上彻底失踪
+    assert!(text.contains("语义锚"), "应列出不可改键的语义锚: {text}");
+    assert!(text.contains("空闲退出 TUI"), "普通态 Esc 退出语义: {text}");
+    assert!(text.contains("停止本轮"), "普通态 Esc 停止语义: {text}");
+    assert!(text.contains("回普通态"), "编辑态 Esc 语义: {text}");
 }
 
 #[test]
@@ -3095,6 +3109,8 @@ async fn tui_slash_commands_handled_locally_without_llm() {
     let last = app.messages.last().unwrap().content.as_text().to_string();
     assert!(last.contains("命令一览"), "实有: {last}");
     assert!(last.contains("/review"), "任务命令应列出: {last}");
+    // 底栏撤下键位串后，/help 必须指得到完整键位表
+    assert!(last.contains("/hotkeys"), "应指向键位表: {last}");
 
     // /clear：历史清空 + 提示（旧的 user 消息不进模型上下文）
     app.messages.push(ChatMessage::user("旧消息"));
@@ -3746,6 +3762,60 @@ fn permissions_mode_switch_updates_executor_handle_and_config() {
         app.config.agent.permission_mode, "relaxed",
         "会话配置副本应同步，/permissions mode 落盘写的就是它"
     );
+}
+
+#[test]
+fn shift_tab_cycles_permission_mode_in_both_modes() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    let backtab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+
+    // 编辑态：strict → recommended → relaxed → full → strict（绕回最严档）
+    app.input_mode = InputMode::Editing;
+    app.set_permission_mode("strict");
+    for expected in ["recommended", "relaxed", "full", "strict"] {
+        app.handle_editing_mode(backtab, &tx);
+        assert_eq!(app.config.agent.permission_mode, expected, "编辑态循环");
+        assert_eq!(
+            app.executor
+                .permission_mode_handle()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            expected,
+            "审批门现读的 executor 句柄必须同步，否则底栏与实际放行不一致"
+        );
+    }
+
+    // 普通态同一动作（ModeSet::Both）：两条分发路径都要接，缺一路就按不响
+    app.input_mode = InputMode::Normal;
+    app.set_permission_mode("relaxed");
+    app.handle_normal_mode(backtab, &tx);
+    assert_eq!(app.config.agent.permission_mode, "full", "普通态循环");
+}
+
+#[test]
+fn shift_tab_is_not_plain_tab() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.input_mode = InputMode::Editing;
+    set_input(&mut app, "/he", 3);
+    let panel_before = app.side_panel;
+    let mode_before = app.config.agent.permission_mode.clone();
+
+    app.handle_editing_mode(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), &tx);
+    assert_eq!(app.input, "/he", "Shift+Tab 不该触发 Tab 补全");
+    assert_eq!(app.side_panel, panel_before, "Shift+Tab 不该切面板");
+    assert_ne!(
+        app.config.agent.permission_mode, mode_before,
+        "Shift+Tab 切的是权限模式"
+    );
+
+    // 裸 Tab 仍走补全，且不碰权限模式
+    let mode_after = app.config.agent.permission_mode.clone();
+    app.handle_editing_mode(key(KeyCode::Tab), &tx);
+    assert_eq!(app.input, "/help", "裸 Tab 仍走补全");
+    assert_eq!(app.config.agent.permission_mode, mode_after);
 }
 
 #[test]

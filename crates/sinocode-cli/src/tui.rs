@@ -42,6 +42,7 @@ use sinocode_models::reasoning_effort::ReasoningEffort;
 use sinocode_models::types::{ChatMessage, ChatRequest, ToolCall, ToolDefinition};
 use sinocode_tools::diff_view::ChangeKind;
 use sinocode_tools::executor::ToolExecutor;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -167,6 +168,12 @@ pub(crate) enum AppEvent {
     /// `/tree` 会话列表读取完毕：打开全屏会话树浏览器（异步 IO 不阻塞渲染）
     SessionTreeReady {
         sessions: Vec<sinocode_core::session_store::SessionMetadata>,
+    },
+    /// `@` 补全的目录扫描池就绪：后台 `spawn_blocking` 完成，主线程回填缓存
+    /// 并按当前 token 补开/刷新补全菜单（见 `App::at_candidates_cached`）
+    CompletionPoolReady {
+        root: std::path::PathBuf,
+        pool: complete::AtPool,
     },
     /// `/rewind` 从检查点恢复了对话快照（文件回滚已在任务内完成）
     ConversationRestored { messages: Vec<ChatMessage> },
@@ -331,6 +338,24 @@ struct ChatCacheKey {
     width: u16,
 }
 
+/// 实时段**历史部分**的缓存键（`chat_doc::build_live_history` 读到的状态快照）
+///
+/// 与 `ChatCacheKey` 分开：流式尾部的字段（输出长度、思考长度、动画帧、
+/// 轮次摘要、排队）变化不该让历史段重跑 markdown 与语法高亮——那正是
+/// 「每个 token 重建整段历史」的根因。
+#[derive(Debug, Clone, PartialEq, Default)]
+struct LiveHistoryKey {
+    messages: (usize, usize, Option<(String, usize)>),
+    cards: CardSignature,
+    expanded: (usize, usize),
+    focused: Option<String>,
+    theme_light: bool,
+    diff_full: bool,
+    width: u16,
+    /// 实时段首条展示消息的下标（= 归档段条数）：卡片挂靠位置由它换算
+    msg_index_base: usize,
+}
+
 /// 对话区内容缓存：签名 + 上次构建的文档
 struct ChatCache {
     key: ChatCacheKey,
@@ -343,6 +368,10 @@ struct ChatCache {
     archived_key: (usize, usize, u16),
     /// 归档段展示消息条数（只数 user/assistant；实时段卡片下标基准）
     archived_count: usize,
+    /// 实时段历史部分的构建缓存（新消息 / 卡片更新 / 换宽度才重建）
+    live_history: chat_doc::ChatDocument,
+    /// 实时段历史部分的签名
+    live_history_key: LiveHistoryKey,
 }
 
 /// 工具卡片的摘要 fold（`ChatCacheKey.cards` / `.preview` 的口径）
@@ -444,6 +473,35 @@ fn preview_signature(cards: &[ToolCallStatus]) -> (usize, usize, usize) {
     sig
 }
 
+/// 增量消息签名备忘（方案 1：流式/击键每帧把 O(n) 求和降为 O(1) 命中）
+///
+/// 缓存 `messages` 各条 `text_len()` 之和，以「条数 + 末条（角色/长度）」为
+/// 命中键：`messages` 只追加或整体替换、中间元素从不就地改（见
+/// `handle_app_event` 全部写点），追加会让条数或末条变化而命中失效重算（每轮
+/// 一次），流式 token 期间条数与末条不变 → 直接复用求和值，不再每帧 O(n) 遍历。
+#[derive(Debug, Default)]
+struct MsgSigMemo {
+    /// 缓存是否可信：整体替换 `messages` 的调用点会置 false 强制重扫
+    /// （push/追加会让 count/last 变化而自然失效，无需置位）
+    valid: bool,
+    count: usize,
+    live_bytes: usize,
+    last_role: Option<String>,
+    last_len: usize,
+}
+
+/// 输入框投影缓存：兜住所有影响 [`input_logical_rows`] 的输入侧状态。
+///
+/// key 全部内联（`input` 用 String 持有），命中路径只做等值比较不 clone；
+/// 流式期间 `input` 完全不变却每帧重投影，此 memo 把同一帧的第二次调用与
+/// 后续不变帧都命中为直接返回缓存行。
+struct InputRowsMemo {
+    input: String,
+    mode: InputMode,
+    selection: Option<(usize, usize)>,
+    rows: Vec<rows::CachedRow>,
+}
+
 /// 应用状态
 pub struct App {
     // ── 输入状态 ──
@@ -467,6 +525,10 @@ pub struct App {
     /// 裁掉的是 `messages` 的前缀，归档追加在展示序列之前，保留段的行号
     /// 与工具卡片下标因此完全不变（滚动位置也不会跳）。
     archived_messages: Vec<ChatMessage>,
+    /// 增量消息签名备忘（方案 1）：缓存 `live_bytes` 求和，流式每帧 O(1) 命中。
+    /// `RefCell` 内部可变：`render_chat_area` 只持 `&App` 的 debug_assert 核对
+    /// 也走同一份缓存（只读路径无互斥，受 RefCell 借用检查保护）。
+    sig_memo: RefCell<MsgSigMemo>,
     /// 系统提示：不进入对话区渲染，每轮请求时置于 messages 最前
     system_prompt: Option<String>,
     /// 模型当前流式输出
@@ -617,6 +679,20 @@ pub struct App {
     // ── Tab 补全 ──
     /// 当前补全会话（Tab 循环切换；输入变化即失效）
     completion: Option<complete::Completion>,
+    /// `@` 递归附件扫描池缓存（root + 一次 `read_dir` 遍历产物）
+    ///
+    /// 同一工作目录内菜单实时过滤时复用内存池、跳过每键全扫目录树（大仓库下
+    /// 主线程 `read_dir` 递归是输入卡顿源）。root 变化或无缓存时重扫。
+    at_pool_cache: std::cell::RefCell<Option<(std::path::PathBuf, complete::AtPool)>>,
+    /// `input_logical_rows` 的投影缓存（见 [`InputRowsMemo`]）；渲染子模块
+    /// 只读 borrow，命中时跳过每帧重投影/折行。
+    input_rows_memo: std::cell::RefCell<Option<InputRowsMemo>>,
+    /// `@` 目录扫描在途标记：避免同一时刻重复 `spawn_blocking`；
+    /// 由 `AppEvent::CompletionPoolReady` 收回时清零
+    at_pool_scan_inflight: std::cell::Cell<bool>,
+    /// 事件发送端（`run_tui` 建好 channel 后注入）；`None` = 测试/无后台能力，
+    /// 补全回退同步扫描，保持原有同步语义
+    event_tx: Option<mpsc::UnboundedSender<AppEvent>>,
 
     // ── 全文搜索 ──
     /// 当前搜索词（None = 未搜索）
@@ -922,6 +998,7 @@ impl App {
             cursor_position: 0,
             messages: Vec::new(),
             archived_messages: Vec::new(),
+            sig_memo: RefCell::new(MsgSigMemo::default()),
             // 引擎归一 B4：缓存路由键由 core `AgentLoop::prompt_cache_key()`
             // 按 session_id 生成（同会话稳定），不再由 TUI 自己生成。
             system_prompt: None,
@@ -978,6 +1055,10 @@ impl App {
             history_draft: String::new(),
             history_persist: true,
             completion: None,
+            at_pool_cache: std::cell::RefCell::new(None),
+            input_rows_memo: std::cell::RefCell::new(None),
+            at_pool_scan_inflight: std::cell::Cell::new(false),
+            event_tx: None,
             search_query: None,
             search_matches: Vec::new(),
             search_current: 0,
@@ -1029,6 +1110,12 @@ impl App {
                 },
                 archived_key: (0, 0, 0),
                 archived_count: 0,
+                live_history: chat_doc::ChatDocument {
+                    rows: Vec::new(),
+                    card_rows: Vec::new(),
+                    prompt_rows: Vec::new(),
+                },
+                live_history_key: LiveHistoryKey::default(),
             },
             provider,
             executor,
@@ -1158,6 +1245,7 @@ impl App {
         {
             if let Some((id, title, messages)) = self.continuation_candidate.take() {
                 self.messages = messages;
+                self.sig_memo.borrow_mut().valid = false;
                 self.session_id = Some(id);
                 self.session_title = title;
                 self.rebuild_tool_cards_from_messages();
@@ -1944,10 +2032,53 @@ impl App {
     fn build_candidates(&self, token: &str) -> Vec<complete::Candidate> {
         if token.starts_with('/') {
             complete::slash_candidates(token)
+        } else if let Some(query) = token.strip_prefix('@') {
+            // `@` 递归附件：走缓存扫描池，root 未变则跳过目录树重扫
+            self.at_candidates_cached(query)
         } else {
             let cwd = std::path::PathBuf::from(&self.executor.context().working_dir);
             complete::token_candidates(token, &cwd)
         }
+    }
+
+    /// `@` 递归附件的候选：命中扫描池缓存时纯内存过滤；未命中时把目录扫描
+    /// 丢到 `spawn_blocking` 后台（主线程立即返回空候选，完成后经
+    /// `AppEvent::CompletionPoolReady` 回填并补开菜单），避免大仓库首扫卡住输入。
+    ///
+    /// 测试 / 无事件通道（`event_tx == None`）或不在 tokio runtime 内时回退
+    /// 同步扫描——那些场景没有主循环可推送，保持原有同步语义。
+    fn at_candidates_cached(&self, query: &str) -> Vec<complete::Candidate> {
+        let cwd = std::path::PathBuf::from(&self.executor.context().working_dir);
+        // 命中缓存：纯内存过滤，零 IO
+        {
+            let cache = self.at_pool_cache.borrow();
+            if let Some((root, pool)) = cache.as_ref() {
+                if root == &cwd {
+                    return complete::at_candidates_from_pool(query, pool);
+                }
+            }
+        }
+        // 未命中：生产环境走后台扫描，主线程不阻塞
+        if let Some(tx) = &self.event_tx {
+            if self.at_pool_scan_inflight.get() {
+                return Vec::new(); // 已有扫描在途，等 CompletionPoolReady 回填
+            }
+            if tokio::runtime::Handle::try_current().is_ok() {
+                self.at_pool_scan_inflight.set(true);
+                let root = cwd;
+                let tx = tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let pool = complete::at_scan(&root);
+                    let _ = tx.send(AppEvent::CompletionPoolReady { root, pool });
+                });
+                return Vec::new();
+            }
+        }
+        // 同步兜底（测试 / 无 runtime）
+        let pool = complete::at_scan(&cwd);
+        let cands = complete::at_candidates_from_pool(query, &pool);
+        *self.at_pool_cache.borrow_mut() = Some((cwd, pool));
+        cands
     }
 
     /// Tab：补全光标前 token；有候选时消费事件并返回 true
@@ -2327,11 +2458,15 @@ impl App {
 
     /// 刷新对话区内容缓存（每帧 `draw` 之前由主循环调用一次）
     ///
-    /// 签名未变时零成本复用；内容变化时也只重建**实时段**——压缩归档段
-    /// 只在压缩/换宽度时重建，长会话流式输出的每帧成本不再随历史归档增长
-    /// （「每帧全量重建 `Vec<Line>`」的根因见 §9.9 边界 1）。渲染层只读
-    /// `chat_cache`，不改状态——缓存归属状态侧，分层约定不破。
+    /// 签名未变时零成本复用；内容变化时只重建**变化的那一段**：
+    /// - 归档段（压缩 / 换宽度）——低频；
+    /// - 实时历史段（新消息 / 卡片更新 / 换宽度）——中频；
+    /// - 流式尾部（每个 token）——每帧，但代价只跟本轮增量有关。
+    ///
+    /// 渲染层只读 `chat_cache`，不改状态——缓存归属状态侧，分层约定不破。
     fn sync_chat_cache(&mut self, width: u16) {
+        // 签名内部走增量备忘录（`message_sig` 的 RefCell 缓存），流式/击键 O(1)
+        // 命中；注释见方法定义。
         let key = self.chat_cache_key(width);
         if self.chat_cache.key == key {
             return;
@@ -2345,39 +2480,140 @@ impl App {
                 .unwrap_or(0),
             width,
         );
-        if self.chat_cache.archived_key != archived_key {
-            // 归档变了（上下文压缩 / 换宽度）：重建归档段，再整体拼一次。
+        let archived_changed = self.chat_cache.archived_key != archived_key;
+        if archived_changed {
+            // 归档变了（上下文压缩 / 换宽度）：重建归档段。
             // 这是低频路径——流式 token 不会进这里。
             let archived_count = chat_doc::display_message_count_in(&self.archived_messages);
-            let archived = chat_doc::build_archived(self, width as usize);
-            let live = chat_doc::build_live(self, width as usize, archived_count);
-            self.chat_cache.doc = chat_doc::combine(&archived, live);
-            self.chat_cache.archived = archived;
+            self.chat_cache.archived = chat_doc::build_archived(self, width as usize);
             self.chat_cache.archived_key = archived_key;
             self.chat_cache.archived_count = archived_count;
-        } else {
-            // 只重建实时段：保留归档前缀，truncate + extend 不重扫历史归档
-            // （长会话流式输出的每帧成本只跟当前 `messages` 有关）。
-            let archived_count = self.chat_cache.archived_count;
-            let live = chat_doc::build_live(self, width as usize, archived_count);
-            let archived_rows = self.chat_cache.archived.rows.len();
-            let archived_cards = self.chat_cache.archived.card_rows.len();
-            let archived_prompts = self.chat_cache.archived.prompt_rows.len();
+        }
+        let archived_count = self.chat_cache.archived_count;
+        let archived_rows = self.chat_cache.archived.rows.len();
+        let archived_cards = self.chat_cache.archived.card_rows.len();
+        let archived_prompts = self.chat_cache.archived.prompt_rows.len();
 
-            let doc = &mut self.chat_cache.doc;
+        // 实时历史段：只有历史消息 / 工具卡片 / 宽度变化时才重跑 markdown 与
+        // 语法高亮。流式 token 只改尾部，不该让整段历史每帧重解析。
+        let live_key = self.live_history_key(width, archived_count);
+        let history_changed = archived_changed || self.chat_cache.live_history_key != live_key;
+        if history_changed {
+            self.chat_cache.live_history =
+                chat_doc::build_live_history(self, width as usize, archived_count);
+            self.chat_cache.live_history_key = live_key;
+        }
+
+        // 流式尾部：每个 token 都重建（只跟本轮增量有关，不随历史长度增长）。
+        let tail = chat_doc::build_live_tail(self, width as usize);
+
+        let history_len = archived_rows + self.chat_cache.live_history.rows.len();
+        let history_cards = archived_cards + self.chat_cache.live_history.card_rows.len();
+        let history_prompts = archived_prompts + self.chat_cache.live_history.prompt_rows.len();
+
+        let doc = &mut self.chat_cache.doc;
+        if history_changed {
+            // 历史段整体换掉：归档前缀 clone（低频），历史段用新构建的行
             doc.rows.truncate(archived_rows);
-            doc.rows.extend(live.rows);
+            doc.rows
+                .extend(self.chat_cache.live_history.rows.iter().cloned());
             doc.card_rows.truncate(archived_cards);
             doc.card_rows.extend(
-                live.card_rows
-                    .into_iter()
+                self.chat_cache
+                    .live_history
+                    .card_rows
+                    .iter()
+                    .cloned()
                     .map(|(id, row)| (id, row + archived_rows)),
             );
             doc.prompt_rows.truncate(archived_prompts);
-            doc.prompt_rows
-                .extend(live.prompt_rows.into_iter().map(|row| row + archived_rows));
+            doc.prompt_rows.extend(
+                self.chat_cache
+                    .live_history
+                    .prompt_rows
+                    .iter()
+                    .cloned()
+                    .map(|row| row + archived_rows),
+            );
         }
+        // 尾部每帧替换：历史段原样保留，只截断旧尾部再追加新尾部。
+        doc.rows.truncate(history_len);
+        doc.rows.extend(tail);
+        debug_assert_eq!(doc.card_rows.len(), history_cards);
+        debug_assert_eq!(doc.prompt_rows.len(), history_prompts);
+
         self.chat_cache.key = key;
+    }
+
+    /// 增量 `messages` 签名，带计划备忘记（方案 1，最大收益项）
+    ///
+    /// 每帧（击键/流式 token/50ms dirty 帧）都会算一次签名，其中唯一 O(n)
+    /// 项是 live 段的 `text_len()` 求和。`messages` 只追加或整体替换、从不
+    /// 就地改中间元素，所以用「条数 + 末条（角色/长度）」做命中键：流式 token
+    /// 期间条数与末条都不变 → 每帧 O(1) 复用求和值，不再 O(n) 遍历。
+    ///
+    /// 用 `RefCell` 内部可变：`render_chat_area` 只持 `&App` 的 debug_assert
+    /// 核对也走这份缓存（只读路径无锁，受 RefCell 借用检查保护）。
+    #[allow(clippy::type_complexity)]
+    fn message_sig(&self) -> (usize, usize, Option<(String, usize)>) {
+        let count = self.messages.len();
+        let last_role = self.messages.last().map(|m| m.role.clone());
+        let last_len = self
+            .messages
+            .last()
+            .map(|m| m.content.text_len())
+            .unwrap_or(0);
+        let mut memo = self.sig_memo.borrow_mut();
+        if !memo.valid
+            || memo.count != count
+            || memo.last_role != last_role
+            || memo.last_len != last_len
+        {
+            memo.valid = true;
+            memo.count = count;
+            memo.live_bytes = self.messages.iter().map(|m| m.content.text_len()).sum();
+            memo.last_role = last_role;
+            memo.last_len = last_len;
+        }
+        let archived_last = self
+            .archived_messages
+            .last()
+            .map(|m| (m.role.clone(), m.content.text_len()));
+        let archived_bytes = self
+            .archived_messages
+            .last()
+            .map(|m| m.content.text_len())
+            .unwrap_or(0);
+        let last = self
+            .messages
+            .last()
+            .map(|m| (m.role.clone(), m.content.text_len()))
+            .or(archived_last);
+        (
+            self.archived_messages.len() + memo.count,
+            archived_bytes + memo.live_bytes,
+            last,
+        )
+    }
+
+    /// 实时历史段的缓存键（`chat_doc::build_live_history` 读到的状态快照）
+    ///
+    /// 与 [`Self::chat_cache_key`] 分开：流式尾部的字段（输出长度、思考长度、
+    /// 动画帧、轮次摘要、排队）变化不该让历史段重跑 markdown。
+    fn live_history_key(&self, width: u16, msg_index_base: usize) -> LiveHistoryKey {
+        LiveHistoryKey {
+            messages: self.message_sig(),
+            cards: card_signature(&self.tool_calls),
+            expanded: (
+                self.expanded_cards.len(),
+                self.expanded_cards.iter().map(|s| s.len()).sum(),
+            ),
+            focused: self.focused_card.clone(),
+            theme_light: self.theme == theme::Theme::light(),
+            diff_full: self.diff_full,
+            width,
+            msg_index_base,
+        }
     }
 
     /// 当前状态的内容签名（对照 `ChatCacheKey` 字段注释核对覆盖面）
@@ -2386,7 +2622,7 @@ impl App {
     /// 折行宽度变化本身就是重建信号（§9.2 #6 的 resize 语义）。
     fn chat_cache_key(&self, width: u16) -> ChatCacheKey {
         ChatCacheKey {
-            messages: chat_doc::messages_signature(&self.archived_messages, &self.messages),
+            messages: self.message_sig(),
             cards: card_signature(&self.tool_calls),
             preview: preview_signature(&self.stream_tool_preview),
             expanded: (
@@ -2949,6 +3185,8 @@ impl App {
             };
         } else if self.keymap.is(&key, TuiAction::TogglePlan) {
             self.toggle_plan_mode();
+        } else if self.keymap.is(&key, TuiAction::CyclePermission) {
+            self.cycle_permission_mode();
         } else if self.keymap.is(&key, TuiAction::ClearScreen) {
             self.clear_screen();
         } else if self.keymap.is(&key, TuiAction::ToggleDiffFull) {
@@ -3007,6 +3245,8 @@ impl App {
             self.clear_screen();
         } else if self.keymap.is(&key, TuiAction::TogglePlan) {
             self.toggle_plan_mode();
+        } else if self.keymap.is(&key, TuiAction::CyclePermission) {
+            self.cycle_permission_mode();
         } else if self.keymap.is(&key, TuiAction::CyclePanel) {
             self.side_panel = match self.side_panel {
                 SidePanel::Token => SidePanel::Diff,
@@ -3404,6 +3644,21 @@ impl App {
         self.config.agent.plan_mode = self.plan_mode;
     }
 
+    /// 循环切换权限模式（Shift+Tab）：strict → recommended → relaxed → full → strict
+    ///
+    /// 只热切换本会话（executor 句柄 + config 副本），**不落盘**：快速试一档
+    /// 放宽不该悄悄变成永久配置，尤其是 `full`（全自动放行）。要持久化仍走
+    /// `/permissions mode`，它写 config.toml 并与 GUI 设置页互通。
+    fn cycle_permission_mode(&mut self) {
+        let next = match self.config.agent.permission_mode.as_str() {
+            "strict" => "recommended",
+            "recommended" => "relaxed",
+            "relaxed" => "full",
+            _ => "strict",
+        };
+        self.set_permission_mode(next);
+    }
+
     /// 切换 Diff 面板「全量/截断」视图（Ctrl+O）
     ///
     /// 长 diff 被 `DIFF_CLIP`（24 行）折叠时，打开此开关让对话流与 Diff 面板
@@ -3421,6 +3676,7 @@ impl App {
     /// 清屏
     fn clear_screen(&mut self) {
         self.messages.clear();
+        self.sig_memo.borrow_mut().valid = false;
         self.archived_messages.clear();
         self.current_output.clear();
         self.tool_calls.clear();
@@ -3705,6 +3961,7 @@ impl App {
                 // `messages` 之前，所以保留段的下标天然不变，无需按 call_id
                 // 重新对齐。
                 self.messages = msgs;
+                self.sig_memo.borrow_mut().valid = false;
             }
             AppEvent::MessagesArchived(dropped) => {
                 // 压缩裁掉的旧消息只进展示归档：它们已经不在下一轮请求里，
@@ -3728,6 +3985,7 @@ impl App {
                 messages,
             } => {
                 self.messages = messages;
+                self.sig_memo.borrow_mut().valid = false;
                 // 换会话 = 换整套展示历史：上一个会话的压缩归档不能带进来
                 self.archived_messages.clear();
                 // 任务清单快照同样属于上一个会话；本会话下次 todo_write 会重灌
@@ -3774,8 +4032,27 @@ impl App {
                     self.input_mode = InputMode::Normal;
                 }
             }
+            AppEvent::CompletionPoolReady { root, pool } => {
+                self.at_pool_scan_inflight.set(false);
+                let cwd = std::path::PathBuf::from(&self.executor.context().working_dir);
+                // 工作目录已变：丢弃过时结果，下次触发时按新 root 重扫
+                if root == cwd {
+                    *self.at_pool_cache.borrow_mut() = Some((root, pool));
+                    // 用户仍停在 `@` token 上而菜单尚未打开 → 现在补开/刷新
+                    let cursor = self.cursor_position.min(self.input.len());
+                    let (start, end) = complete::token_span(&self.input, cursor);
+                    if self.input[start..end].starts_with('@') {
+                        if self.completion.is_some() {
+                            self.refresh_completion();
+                        } else {
+                            self.open_completion_menu();
+                        }
+                    }
+                }
+            }
             AppEvent::ConversationRestored { messages } => {
                 self.messages = messages;
+                self.sig_memo.borrow_mut().valid = false;
                 self.archived_messages.clear();
                 self.task_steps.clear();
                 self.task_current = 0;
@@ -4741,6 +5018,9 @@ pub async fn run_tui(
 
     // 创建事件 channel
     let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+    // `@` 补全的目录扫描走 `spawn_blocking` 后台，完成后经该通道回推
+    // `CompletionPoolReady`——注入后 `at_candidates_cached` 首扫不再阻塞主线程
+    app.event_tx = Some(tx.clone());
 
     // 引擎归一 B4：输出回调不再由 TUI 自己装。core `build_engine` 在构造
     // AgentLoop 时把 executor.context().output_callback 设为发

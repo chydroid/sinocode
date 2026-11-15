@@ -1233,27 +1233,27 @@ fn focus_scrolls_exactly_to_the_card_physical_row() {
 }
 
 // ═══ 提示条联动（§9.17 边界①收口）═══
+// 普通/编辑态只报「权限模式 + 切换键 + /hotkeys 入口」，完整键位表在
+// /hotkeys；聚焦卡片态是临时模态，整条保留并仍按生效键位表重排。
 
 #[test]
 fn shortcut_bar_default_text_under_default_keymap() {
     let mut a = app();
     // App 启动即 Editing（§9.14 的老坑）：三态逐个显式设置
     a.input_mode = InputMode::Normal;
-
-    // 普通态：准确反映默认键位（含滚动族 / 卡片 / 面板 / 编辑 / 退出）
     assert_eq!(
         render::shortcut_bar_text(&a),
-        " ↑↓:滚动  PgUp/Dn:翻页  Ctrl+Home/End:首尾  o/O:卡片  Tab:面板  Ctrl+L:清屏  i:编辑  q:退出"
+        " 权限:recommended  Shift+Tab:切换  Ctrl+P:Plan  /hotkeys 键位"
     );
 
-    // 编辑态：Tab 现在先补全、Ctrl+G 外部编辑、↑↓ 也翻历史
+    // 编辑态与普通态同一条：键位串不再上下各写一遍
     a.input_mode = InputMode::Editing;
     assert_eq!(
         render::shortcut_bar_text(&a),
-        " Enter:发送  Ctrl+G:外部编辑  Tab:补全/面板  ↑↓:移行/历史  Ctrl+W/K/U/Y/Z:编辑  Esc:退"
+        " 权限:recommended  Shift+Tab:切换  Ctrl+P:Plan  /hotkeys 键位"
     );
 
-    // 聚焦态
+    // 聚焦态：键位别处看不到，保持历史文案逐字节不变
     a.input_mode = InputMode::Normal;
     a.focused_card = Some("c1".to_string());
     assert_eq!(
@@ -1263,84 +1263,159 @@ fn shortcut_bar_default_text_under_default_keymap() {
 }
 
 #[test]
-fn shortcut_bar_rerenders_rebound_actions() {
-    let mut a = app();
-    a.input_mode = InputMode::Normal;
-    a.keymap
-        .apply_overrides(r#"{"quit": ["ctrl+q"], "scroll_up": ["k"]}"#, "测试");
-    a.keymap.detect_conflicts();
-
-    let bar = render::shortcut_bar_text(&a);
-    // 重绑后的退出键必须如实展示，旧的 q 提示必须消失
-    assert!(bar.contains("Ctrl+Q:退出"), "{bar}");
-    assert!(!bar.contains("q:退出"), "{bar}");
-    // scroll_up 被重绑成 k：滚动段跟着变（k 与 ↓ 都单字形，密排）
-    assert!(bar.contains("k↓:滚动"), "{bar}");
-}
-
-#[test]
-fn shortcut_bar_links_new_scroll_actions_when_rebound() {
-    let mut a = app();
-    a.input_mode = InputMode::Normal;
-    // 触发重排：改绑任一动作 → 新滚动动作也按当前绑定展示（联动）
-    a.keymap.apply_overrides(r#"{"quit": ["ctrl+q"]}"#, "测试");
-    a.keymap.detect_conflicts();
-
-    let bar = render::shortcut_bar_text(&a);
-    // 翻页/半页/首尾都进提示（默认绑定口径）
-    assert!(bar.contains(":翻页"), "{bar}");
-    assert!(bar.contains(":半页"), "{bar}");
-    assert!(bar.contains(":首尾"), "{bar}");
-
-    // 重绑 Home/End → 首尾段跟着变
-    a.keymap.apply_overrides(
-        r#"{"scroll_top": ["ctrl+home"], "scroll_bottom": ["ctrl+end"]}"#,
-        "测试",
-    );
-    a.keymap.detect_conflicts();
-    let bar = render::shortcut_bar_text(&a);
-    assert!(bar.contains("Ctrl+Home/Ctrl+End:首尾"), "{bar}");
-}
-
-#[test]
-fn shortcut_bar_shows_line_move_keys_in_editing() {
+fn shortcut_bar_reports_live_permission_mode() {
     let mut a = app();
     a.input_mode = InputMode::Editing;
-    // move_line_up 改绑 Ctrl+↑：不再是「两个单字形」，段内改用 / 分隔
-    a.keymap
-        .apply_overrides(r#"{"move_line_up": ["ctrl+up"]}"#, "测试");
-    a.keymap.detect_conflicts();
-
-    let bar = render::shortcut_bar_text(&a);
-    assert!(bar.contains("Ctrl+↑/↓:移行"), "{bar}");
-    assert!(!bar.contains("↑↓:移行"), "{bar}");
+    // 底栏读的是生效值：热切换后立刻反映，不是启动快照
+    for mode in ["strict", "recommended", "relaxed", "full"] {
+        a.set_permission_mode(mode);
+        let bar = render::shortcut_bar_text(&a);
+        assert!(bar.contains(&format!("权限:{mode}")), "{bar}");
+    }
 }
 
 #[test]
-fn shortcut_bar_reflects_conflict_removal() {
+fn shortcut_bar_rerenders_rebound_cycle_key() {
+    let mut a = app();
+    a.input_mode = InputMode::Editing;
+    a.keymap
+        .apply_overrides(r#"{"cycle_permission": ["ctrl+e"]}"#, "测试");
+    a.keymap.detect_conflicts();
+
+    let bar = render::shortcut_bar_text(&a);
+    assert!(bar.contains("Ctrl+E:切换"), "{bar}");
+    assert!(!bar.contains("Shift+Tab"), "{bar}");
+}
+
+#[test]
+fn shortcut_bar_omits_cycle_key_removed_by_conflict() {
     let mut a = app();
     a.input_mode = InputMode::Normal;
+    // clear_screen 被显式改绑到 Shift+Tab：覆盖动作优先登记，默认的
+    // cycle_permission 失去该键 → 底栏不得再写「Shift+Tab:切换」
+    a.keymap
+        .apply_overrides(r#"{"clear_screen": ["shift+tab"]}"#, "测试");
+    a.keymap.detect_conflicts();
+
+    let bar = render::shortcut_bar_text(&a);
+    assert!(!bar.contains("Shift+Tab"), "{bar}");
+    assert!(!bar.contains(":切换"), "{bar}");
+    assert!(bar.contains("权限:recommended"), "{bar}");
+    assert!(bar.contains("/hotkeys 键位"), "{bar}");
+}
+
+#[test]
+fn shortcut_bar_focused_reflects_conflict_removal() {
+    let mut a = app();
+    a.input_mode = InputMode::Normal;
+    a.focused_card = Some("c1".to_string());
     // 冲突裁决：quit 拿走 o，focus_next_card 的 o 被摘除（非覆盖动作也变了）
     a.keymap.apply_overrides(r#"{"quit": ["o"]}"#, "测试");
     a.keymap.detect_conflicts();
 
     let bar = render::shortcut_bar_text(&a);
-    assert!(bar.contains("o:退出"), "{bar}");
-    assert!(bar.contains("O:工具卡片"), "{bar}");
+    assert!(bar.contains("O:切卡片"), "{bar}");
     assert!(!bar.contains("o/O"), "{bar}");
 }
 
 #[test]
-fn shortcut_bar_editing_lists_all_send_bindings() {
+fn shortcut_bar_focused_lists_all_expand_bindings() {
     let mut a = app();
-    a.input_mode = InputMode::Editing;
-    // send 被整表替换成单键：编辑态提示不得再写 Enter（Enter 已不发送）
-    a.keymap.apply_overrides(r#"{"send": ["ctrl+s"]}"#, "测试");
+    a.input_mode = InputMode::Normal;
+    a.focused_card = Some("c1".to_string());
+    // 多键动作整表替换后，全部绑定都要如实展示
+    a.keymap
+        .apply_overrides(r#"{"toggle_card_expand": ["ctrl+e", "space"]}"#, "测试");
     a.keymap.detect_conflicts();
 
     let bar = render::shortcut_bar_text(&a);
-    assert!(bar.contains("Ctrl+S:发送"), "{bar}");
-    assert!(!bar.contains("Enter/Ctrl+S:发送"), "{bar}");
+    assert!(bar.contains("Ctrl+E/Space:展开/收起"), "{bar}");
+}
+
+#[test]
+fn shortcut_bar_focused_rerenders_rebound_scroll() {
+    let mut a = app();
+    a.input_mode = InputMode::Normal;
+    a.focused_card = Some("c1".to_string());
+    a.keymap.apply_overrides(r#"{"scroll_up": ["k"]}"#, "测试");
+    a.keymap.detect_conflicts();
+
+    let bar = render::shortcut_bar_text(&a);
+    // k 与 ↓ 都是单字形 → 密排；旧的 ↑↓ 提示必须消失
+    assert!(bar.contains("k↓:滚动"), "{bar}");
+    assert!(!bar.contains("↑↓:滚动"), "{bar}");
+}
+
+// ═══ 输入框：边框不写键位串，空输入走框内 placeholder ═══
+
+#[test]
+fn input_box_drops_duplicated_key_hint_wall() {
+    let mut a = app();
+    a.input_mode = InputMode::Editing;
+    let (lines, _) = render(&mut a, 80, 24);
+    let all = squeezed(&lines.join("\n"));
+    // 这些键位曾同时出现在边框标题与底栏（Enter/Esc 各写两遍）
+    for gone in [
+        "Enter发送",
+        "Alt+Enter换行",
+        "Esc退出编辑",
+        "Ctrl+G:外部编辑",
+        "Ctrl+W/K/U/Y/Z",
+        "Tab:补全/面板",
+    ] {
+        assert!(!all.contains(gone), "不该再常驻提示 {gone}: {lines:?}");
+    }
+    // 底栏仍报权限模式与键位表入口
+    assert!(all.contains("权限:recommended"), "{lines:?}");
+    assert!(all.contains("/hotkeys键位"), "{lines:?}");
+}
+
+#[test]
+fn input_placeholder_shows_only_when_empty_and_editing() {
+    const PLACEHOLDER: &str = "输入消息，/help查看命令";
+    let mut a = app();
+    a.input_mode = InputMode::Editing;
+    let (lines, _) = render(&mut a, 60, 20);
+    assert!(
+        lines.iter().any(|l| squeezed(l).contains(PLACEHOLDER)),
+        "空输入应显示框内 placeholder: {lines:?}"
+    );
+
+    a.input = "hi".to_string();
+    a.cursor_position = 2;
+    let (lines, _) = render(&mut a, 60, 20);
+    assert!(
+        !lines.iter().any(|l| squeezed(l).contains(PLACEHOLDER)),
+        "有内容后 placeholder 必须消失: {lines:?}"
+    );
+
+    // 普通态不能打字，不画 placeholder；入口提示留在边框
+    a.input.clear();
+    a.cursor_position = 0;
+    a.input_mode = InputMode::Normal;
+    let (lines, _) = render(&mut a, 60, 20);
+    assert!(
+        !lines.iter().any(|l| squeezed(l).contains(PLACEHOLDER)),
+        "普通态不该画 placeholder: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| squeezed(l).contains("按i编辑")),
+        "普通态保留入口提示: {lines:?}"
+    );
+}
+
+#[test]
+fn input_normal_title_follows_rebound_enter_edit() {
+    let mut a = app();
+    a.input_mode = InputMode::Normal;
+    a.keymap
+        .apply_overrides(r#"{"enter_edit": ["ctrl+i"]}"#, "测试");
+    a.keymap.detect_conflicts();
+
+    let (lines, _) = render(&mut a, 60, 20);
+    let all = squeezed(&lines.join("\n"));
+    assert!(all.contains("按Ctrl+I编辑"), "{lines:?}");
+    assert!(!all.contains("按i编辑"), "{lines:?}");
 }
 
 // ═══ 多行输入（§9.18）═══
@@ -1561,19 +1636,25 @@ fn diff_panel_shows_focused_card_diff() {
     );
 }
 
-/// 面板色条与卡片同款：新增深绿底、删除深红底，两者都是白字
+/// 面板色条与卡片同款：新增深绿底、删除深红底；内容按 `+++` 头行扩展名
+/// 高亮，前景跟 token 走——不再统一白字（回归门：不许退回 `fg(White)`）
 #[test]
 fn diff_panel_change_bars_use_card_style() {
     let mut a = app();
     a.side_panel = SidePanel::Diff;
     a.diff_content = vec![
         DiffLine {
-            content: "old line".to_string(),
+            content: "+++ b/src/a.rs".to_string(),
+            line_type: DiffLineType::Header,
+            line_no: None,
+        },
+        DiffLine {
+            content: "let old = 1;".to_string(),
             line_type: DiffLineType::Removed,
             line_no: None,
         },
         DiffLine {
-            content: "new line".to_string(),
+            content: "let new = true;".to_string(),
             line_type: DiffLineType::Added,
             line_no: None,
         },
@@ -1599,12 +1680,14 @@ fn diff_panel_change_bars_use_card_style() {
         None
     };
 
-    let added = cell_of("new line").expect("面板应显示新增行");
-    assert_eq!(added.bg, Color::Indexed(22));
-    assert_eq!(added.fg, Color::White);
-    let removed = cell_of("old line").expect("面板应显示删除行");
+    // 删除行：`let` 关键字 → 深色关键字色，底色仍是深红
+    let removed = cell_of("let old").expect("面板应显示删除行");
     assert_eq!(removed.bg, Color::Indexed(52));
-    assert_eq!(removed.fg, Color::White);
+    assert_eq!(removed.fg, theme::Theme::dark().code_keyword);
+    // 新增行：常量 `true` → 数字色，底色仍是深绿
+    let added = cell_of("true;").expect("面板应显示新增行");
+    assert_eq!(added.bg, Color::Indexed(22));
+    assert_eq!(added.fg, theme::Theme::dark().code_number);
 }
 
 /// 无聚焦卡片：回落全局面板（§9.12 旧行为不变）

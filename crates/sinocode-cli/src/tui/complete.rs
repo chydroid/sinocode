@@ -169,19 +169,24 @@ pub fn slash_candidates(token: &str) -> Vec<Candidate> {
         .collect()
 }
 
-/// `@` 触发的递归文件候选（对标 Pi 用 `fd` 枚举 + gitignore 过滤的形态）
+/// `@` 递归搜索收集的相对路径池（一次性 `read_dir` 遍历产物）
 ///
-/// 从 `root` 递归收集相对路径（目录带尾分隔符），`query` 对「相对路径整体」
-/// 做子序列匹配——`@src/ma` 能命中 `src/main.rs`。跳过 [.git] 与常见构建产物
-/// 目录、隐藏项，候选数与遍历节点数双重封顶：大仓库不扫穿。
-pub fn at_candidates(query: &str, root: &Path) -> Vec<Candidate> {
+/// 元素是「相对路径（目录带尾分隔符）, 是否目录」。同一工作目录下可复用该
+/// 池做任意 query 的内存过滤——避免菜单实时过滤时每次击键都重扫目录树
+/// （大仓库下 `read_dir` 递归是主线程卡顿源，见方案 2）。
+pub type AtPool = Vec<(String, bool)>;
+
+/// 扫描 `root` 递归收集相对路径池（IO 一次性，候选/节点双重封顶）
+///
+/// 对标 Pi 用 `fd` 枚举 + gitignore 过滤；跳过 [.git] 与常见构建产物目录、
+/// 隐藏项。目录带尾分隔符，`@src/` 能命中 `src/main.rs`。
+pub fn at_scan(root: &Path) -> AtPool {
     #[derive(Clone)]
     struct Pending {
         path: PathBuf,
         rel: String,
         depth: usize,
     }
-    let query_lower = query.to_lowercase();
     let mut out: Vec<(String, bool)> = Vec::new(); // (相对路径, 是否目录)
     let mut queue = vec![Pending {
         path: root.to_path_buf(),
@@ -217,9 +222,7 @@ pub fn at_candidates(query: &str, root: &Path) -> Vec<Candidate> {
             } else {
                 rel.clone()
             };
-            if fuzzy_match(&matchable, &query_lower) {
-                out.push((matchable, is_dir));
-            }
+            out.push((matchable, is_dir));
             if is_dir && item.depth + 1 < AT_MAX_DEPTH {
                 queue.push(Pending {
                     path: entry.path(),
@@ -229,6 +232,17 @@ pub fn at_candidates(query: &str, root: &Path) -> Vec<Candidate> {
             }
         }
     }
+    out
+}
+
+/// 从预扫的路径池里做 query 过滤（纯内存，无 IO）
+fn at_filter(query: &str, pool: &[(String, bool)]) -> Vec<Candidate> {
+    let query_lower = query.to_lowercase();
+    let mut out: Vec<(&str, bool)> = pool
+        .iter()
+        .filter(|(rel, _)| fuzzy_match(rel, &query_lower))
+        .map(|(rel, is_dir)| (rel.as_str(), *is_dir))
+        .collect();
     out.sort_by(|a, b| {
         let a_name = a.0.trim_end_matches('/');
         let b_name = b.0.trim_end_matches('/');
@@ -241,6 +255,23 @@ pub fn at_candidates(query: &str, root: &Path) -> Vec<Candidate> {
             desc: String::new(),
         })
         .collect()
+}
+
+/// `@` 触发的递归文件候选（对标 Pi 用 `fd` 枚举 + gitignore 过滤的形态）
+///
+/// 从 `root` 递归收集相对路径（目录带尾分隔符），`query` 对「相对路径整体」
+/// 做子序列匹配——`@src/ma` 能命中 `src/main.rs`。跳过 [.git] 与常见构建产物
+/// 目录、隐藏项，候选数与遍历节点数双重封顶：大仓库不扫穿。
+///
+/// 等价于 `at_scan(root)` 后对该池做一次过滤；调用方若在同一 root 反复补全，
+/// 应自行缓存扫描池再走 [`at_candidates_from_pool`] 跳过重复 IO。
+pub fn at_candidates(query: &str, root: &Path) -> Vec<Candidate> {
+    at_candidates_from_pool(query, &at_scan(root))
+}
+
+/// `@` 候选的池过滤入口：复用调用方缓存的扫描池，零文件系统 IO
+pub fn at_candidates_from_pool(query: &str, pool: &AtPool) -> Vec<Candidate> {
+    at_filter(query, pool)
 }
 
 /// `@` 递归搜索跳过的目录名（黑名单 + `.sinocode` 运行时目录）

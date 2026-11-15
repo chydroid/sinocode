@@ -21,14 +21,14 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 /// 缓存行的 span：样式 + 共享文本
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct CachedSpan {
     pub style: Style,
     pub text: Rc<str>,
 }
 
 /// 缓存行：span 序列（空 spans = 空行）
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub(super) struct CachedRow {
     pub spans: Vec<CachedSpan>,
 }

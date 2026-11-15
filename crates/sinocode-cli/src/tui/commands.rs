@@ -33,7 +33,11 @@ pub(super) use sinocode_core::slash_catalog::{canonical, CommandKind, CommandSpe
 
 /// TUI 视角的 /help 总表
 pub(super) fn help_text() -> String {
-    sinocode_core::slash_catalog::help_text(sinocode_core::slash_catalog::Surface::Tui)
+    let mut s = sinocode_core::slash_catalog::help_text(sinocode_core::slash_catalog::Surface::Tui);
+    // 底栏不再常驻键位串，完整键位表的入口必须在这里指得到。
+    // 不写死具体键名：重绑后 /hotkeys 才是唯一真相。
+    s.push_str("\n键位表见 /hotkeys（含权限模式循环键）。");
+    s
 }
 
 /// `/help <命令>`：单条详情（TUI 视角）
@@ -1137,6 +1141,17 @@ impl App {
             s.push_str(&format!("  ? {rule}\n"));
         }
         s.push_str("修改：/permissions mode <strict|recommended|relaxed|full>\n");
+        // 循环键取自生效键位表：被重绑或摘键后不写假提示（与底栏同一口径）
+        if let Some(k) = self
+            .keymap
+            .bindings_of(keymap::TuiAction::CyclePermission)
+            .first()
+        {
+            s.push_str(&format!(
+                "      {} 循环切换（仅本会话生效，不写盘）\n",
+                k.label()
+            ));
+        }
         s.push_str("      /permissions add|remove|clear <allow|deny|ask> [rule]\n");
         s.push_str("与 GUI 设置页共用同一份 config.toml 与 permissions.json；GUI 侧的修改在下次启动 TUI 时生效。");
         s

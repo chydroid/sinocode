@@ -12,6 +12,7 @@
 // 卡片不进 `App.messages`（那个列表会整个克隆发给模型），渲染时挂在
 // 发起它的 assistant 消息之下、按 `call_id` 与 `tool_calls` 表对齐。
 
+use crate::syntax_highlight::{highlight_line, lang_from_path, HlState, Tok};
 use ratatui::style::{Color, Modifier, Style};
 use sinocode_tools::diff_view::{
     parse_target_path, strip_change_diff_section, CHANGE_STATS_PREFIX,
@@ -20,6 +21,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::rows::CachedRow;
 use super::textutil;
+use super::theme::Theme;
 
 /// 展开态结果正文的字符上限（超长截尾加提示）。
 ///
@@ -51,19 +53,32 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
-/// 变更行的色条样式（§9.22：Claude Code 同款整行底色条）
+/// 变更行的色条底色（§9.22：Claude Code 同款整行底色条）
 ///
 /// 背景取 256 色盘的深绿/深红（22/52）而不是标准 16 色的 `Green`/`Red`：
 /// 标准盘的这两种底色在多数终端偏亮，整行铺开很刺眼，而 16 色里没有更暗
-/// 的红绿可选。前景统一白色——深底上黑字对比度不足，两种颜色也不统一。
+/// 的红绿可选。前景不在此限定——内容由 [`bar_token_style`] 按语法高亮
+/// token 取色，文字颜色服从高亮（此前统一白字把 token 色全盖掉了）。
 ///
 /// 卡片与右侧全量 Diff 面板共用，保证同一份变更在两处看起来一致。
 pub(super) fn change_bar_style(added: bool) -> Style {
+    Style::default().bg(bar_bg(added))
+}
+
+/// 色条底色：新增深绿 / 删除深红（256 色盘，不随明暗主题切换）
+fn bar_bg(added: bool) -> Color {
     if added {
-        Style::default().fg(Color::White).bg(Color::Indexed(22))
+        Color::Indexed(22)
     } else {
-        Style::default().fg(Color::White).bg(Color::Indexed(52))
+        Color::Indexed(52)
     }
+}
+
+/// 色条上的 token 前景色：底色固定为深绿/深红，token 色因此固定用深色
+/// 调色板（`Theme::dark()`）——浅色主题的深色文字在深底上不可读，与
+/// `change_bar_style` 不随主题切换的前提保持一致。
+pub(super) fn bar_token_style(added: bool, tok: Tok) -> Style {
+    Theme::dark().code_token_style(tok).bg(bar_bg(added))
 }
 
 /// 渲染一张工具卡片
@@ -205,7 +220,8 @@ pub(super) fn card_rows(
 /// 1. `⏺ Update(<path>)`——目标文件头
 /// 2. `⎿ 新增 N 行, 删除 M 行`——增删统计（取结果文本里的独立统计行，
 ///    不受 diff 段 30 行截断预算影响）
-/// 3. 带行号的 diff 行：删除红底、新增绿底，整行色条收成矩形
+/// 3. 带行号的 diff 行：删除红底、新增绿底，内容按目标文件语言做语法
+///    高亮（前景跟 token 走，底色不变）
 ///
 /// 没有变更（无 diff 段且无统计）时一行都不加，非写文件类工具零开销。
 ///
@@ -223,6 +239,9 @@ fn push_change_diff(rows: &mut Vec<CachedRow>, card: &super::ToolCallStatus, max
         .map(str::to_string)
         .or_else(|| parse_target_path(&card.result_full))
         .unwrap_or_default();
+    // 内容高亮按目标文件扩展名选语言；跨行状态（块注释/三引号）在段内延续
+    let lang = lang_from_path(&target);
+    let mut hl_state = HlState::default();
     let verb = if card.name == "write_file" {
         "Write"
     } else {
@@ -297,16 +316,30 @@ fn push_change_diff(rows: &mut Vec<CachedRow>, card: &super::ToolCallStatus, max
                     .map(|n| format!("{n:>DIFF_NO_WIDTH$} "))
                     .unwrap_or_else(|| " ".repeat(DIFF_NO_WIDTH + 1));
                 let marker = if added { " + " } else { " - " };
-                // 补空格让色条铺满统一宽度：多 span 行里补齐必须落在同一个
+                // 补空格让色条铺满统一宽度：多 span 行里补齐必须落在
                 // 带底色的 span 上，否则条形会在内容末尾断掉
                 let pad = bar_width.saturating_sub(
                     DIFF_NO_WIDTH + 1 + 2 + UnicodeWidthStr::width(content.as_str()),
                 );
-                rows.push(CachedRow::of(vec![
+                // 内容按目标文件语言高亮：前景跟 token 走，底色仍是绿/红色条
+                let mut toks: Vec<(Tok, String)> = Vec::new();
+                highlight_line(lang, &content, &mut hl_state, &mut toks);
+                let mut spans: Vec<(Style, String)> = vec![
                     (bar.add_modifier(Modifier::DIM), no),
                     (bar.add_modifier(Modifier::BOLD), marker.to_string()),
-                    (bar, format!("{}{}", content, " ".repeat(pad))),
-                ]));
+                ];
+                if toks.is_empty() {
+                    // 空行/纯空白：内容与补齐并成一段，底色兜底不断条
+                    spans.push((bar, format!("{content}{}", " ".repeat(pad))));
+                } else {
+                    for (tok, text) in toks {
+                        spans.push((bar_token_style(added, tok), text));
+                    }
+                    if pad > 0 {
+                        spans.push((bar, " ".repeat(pad)));
+                    }
+                }
+                rows.push(CachedRow::of(spans));
             }
             super::DiffLineType::Header => {
                 let no = dl
@@ -324,6 +357,12 @@ fn push_change_diff(rows: &mut Vec<CachedRow>, card: &super::ToolCallStatus, max
                 ]));
             }
             super::DiffLineType::Context | super::DiffLineType::Notice => {
+                // 上下文行不上底色也不着 token 色，但要喂给分词器：块注释/
+                // 三引号等跨行状态要跟上文件实际内容，上下文里的 `*/` 才能把
+                // 相邻增删行的高亮状态正确收掉
+                if kind == super::DiffLineType::Context {
+                    highlight_line(lang, &content, &mut hl_state, &mut Vec::new());
+                }
                 let muted = kind == super::DiffLineType::Notice;
                 let no = dl
                     .line_no
@@ -454,6 +493,55 @@ mod tests {
         );
     }
 
+    /// Diff 内容按目标文件语言做语法高亮：前景跟 token 走、底色仍是绿/红色
+    /// 条——此前整段统一白字把高亮全盖掉了（回归门：不许退回 `fg(White)`）
+    #[test]
+    fn diff_lines_get_syntax_token_colors_over_bar_bgs() {
+        let mut c = card("edit_file", r#"{"file_path": "src/main.rs"}"#);
+        c.completed = true;
+        c.success = true;
+        c.result_full = "文件: src/main.rs".to_string();
+        c.file_path = Some("src/main.rs".to_string());
+        c.diff = vec![
+            diff_line(Some(1), super::super::DiffLineType::Removed, "let x = 1;"),
+            diff_line(Some(1), super::super::DiffLineType::Added, "let y = true;"),
+        ];
+        c.diff_stats = Some((1, 1));
+
+        let rows = card_rows(&c, true, false, false);
+        let dark = super::super::theme::Theme::dark();
+        use crate::tui::rows::CachedSpan;
+        fn find_span<'a>(row: &'a CachedRow, text: &str) -> &'a CachedSpan {
+            row.spans
+                .iter()
+                .find(|s| s.text.as_ref() == text)
+                .unwrap_or_else(|| panic!("span `{text}` 应存在: {row:?}"))
+        }
+        fn row_of<'a>(rows: &'a [CachedRow], needle: &str) -> &'a CachedRow {
+            rows.iter()
+                .find(|r| text_of(r).contains(needle))
+                .unwrap_or_else(|| panic!("diff 行 `{needle}` 应渲染: {rows:?}"))
+        }
+
+        // 删除行：关键字 `let` → 深色关键字色 + 深红底；数字 `1` → 数字色
+        let removed_row = row_of(&rows, "let x = 1;");
+        let removed = find_span(removed_row, "let");
+        assert_eq!(removed.style.fg, Some(dark.code_keyword), "关键字前景色");
+        assert_eq!(removed.style.bg, Some(Color::Indexed(52)), "删除行深红底");
+        let removed_num = find_span(removed_row, "1");
+        assert_eq!(removed_num.style.fg, Some(dark.code_number), "数字前景色");
+        assert_eq!(removed_num.style.bg, Some(Color::Indexed(52)));
+
+        // 新增行：关键字 `let` → 关键字色 + 深绿底；常量 `true` → 数字色
+        let added_row = row_of(&rows, "let y = true;");
+        let added = find_span(added_row, "let");
+        assert_eq!(added.style.fg, Some(dark.code_keyword), "关键字前景色");
+        assert_eq!(added.style.bg, Some(Color::Indexed(22)), "新增行深绿底");
+        let added_const = find_span(added_row, "true");
+        assert_eq!(added_const.style.fg, Some(dark.code_number), "常量前景色");
+        assert_eq!(added_const.style.bg, Some(Color::Indexed(22)));
+    }
+
     /// §9.20：写文件类工具的展开卡渲染 diff 段——红删绿增、目标文件入头行
     #[test]
     fn expanded_file_card_renders_diff_section() {
@@ -576,9 +664,23 @@ mod tests {
             .expect("删除行");
         assert_eq!(added_row.spans[1].style.bg, Some(Color::Indexed(22)));
         assert_eq!(removed_row.spans[1].style.bg, Some(Color::Indexed(52)));
-        // 两种底色统一白字
-        assert_eq!(added_row.spans[1].style.fg, Some(Color::White));
-        assert_eq!(removed_row.spans[1].style.fg, Some(Color::White));
+        // 两种底色保留；内容不再统一白字，前景跟语法高亮 token 走
+        // （`new1`/`old` 跟 `(` 是函数调用 token → `code_fn`，底色不变）
+        let dark = super::super::theme::Theme::dark();
+        let added_fn = added_row
+            .spans
+            .iter()
+            .find(|s| s.text.as_ref() == "new1")
+            .expect("新增行应有函数 token span");
+        assert_eq!(added_fn.style.fg, Some(dark.code_fn), "函数调用前景色");
+        assert_eq!(added_fn.style.bg, Some(Color::Indexed(22)), "底色不变");
+        let removed_fn = removed_row
+            .spans
+            .iter()
+            .find(|s| s.text.as_ref() == "old")
+            .expect("删除行应有函数 token span");
+        assert_eq!(removed_fn.style.fg, Some(dark.code_fn), "函数调用前景色");
+        assert_eq!(removed_fn.style.bg, Some(Color::Indexed(52)), "底色不变");
 
         // 色条收成矩形：同段里每行的总宽度一致
         let bar_width = |r: &CachedRow| -> usize { UnicodeWidthStr::width(text_of(r).as_str()) };
