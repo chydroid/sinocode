@@ -87,6 +87,12 @@ pub enum SlashCommand {
     Compact,
     /// 初始化项目（/init 分析项目结构并生成 AGENTS.md）
     Init,
+    /// 热重载资源（对标 Pi `/reload`）
+    ///
+    /// 重新加载 hooks / 扩展 / skills / 提示词 / 项目配置，并按
+    /// `SessionStop(reason=reload) → 重建运行时 → SessionStart(reason=reload)`
+    /// 顺序通知扩展清理并重建进程内状态；无需重启长会话。
+    Reload,
     /// 自定义命令
     Custom(String),
 }
@@ -138,6 +144,7 @@ impl SlashCommand {
             "diagnostics" | "diag" | "check_code" => Self::Diagnostics,
             "compact" | "compress" | "distill_context" => Self::Compact,
             "init" | "initialize" => Self::Init,
+            "reload" | "refresh" => Self::Reload,
             other => Self::Custom(other.to_string()),
         };
 
@@ -176,6 +183,7 @@ impl SlashCommand {
             Self::Diagnostics => "diagnostics",
             Self::Compact => "compact",
             Self::Init => "init",
+            Self::Reload => "reload",
             Self::Custom(name) => name,
         }
     }
@@ -212,6 +220,7 @@ impl SlashCommand {
             Self::Diagnostics => "运行代码诊断检查（check_code 工具）",
             Self::Compact => "手动压缩当前会话上下文",
             Self::Init => "分析项目结构并生成 AGENTS.md 项目指令文件",
+            Self::Reload => "热重载 hooks/扩展/skills/提示词与项目配置（无需重启会话）",
             Self::Custom(_) => "自定义命令",
         }
     }
@@ -248,6 +257,7 @@ impl SlashCommand {
             Self::Diagnostics,
             Self::Compact,
             Self::Init,
+            Self::Reload,
         ]
     }
 }
@@ -327,6 +337,12 @@ pub fn build_prompt(
         SlashCommand::Diagnostics => build_diagnostics_prompt(args),
         SlashCommand::Compact => build_compact_prompt(args),
         SlashCommand::Init => build_init_prompt(args),
+        // CLI 直接执行热重载并 return，不会走到 build_prompt；这里给出兜底文案，
+        // 保证 GUI 等其它命令源引用公共 API 时不会缺分支。
+        SlashCommand::Reload => (
+            "重新加载 hooks/扩展/skills/提示词与项目配置（无需重启会话）。".to_string(),
+            vec![],
+        ),
         SlashCommand::Custom(name) => (
             format!(
                 "执行自定义命令 /{}：\n{}\n{}",
@@ -1092,6 +1108,7 @@ pub fn list_commands() -> Vec<(SlashCommand, &'static str)> {
                 SlashCommand::Init => {
                     "初始化项目（CLI：本地生成 SINOCODE.md；GUI：由模型生成 AGENTS.md）"
                 }
+                SlashCommand::Reload => "热重载 hooks/扩展/skills/提示词与项目配置（CLI）",
                 SlashCommand::Custom(_) => "",
             };
             (cmd, desc)
@@ -1146,6 +1163,7 @@ pub fn list_commands_with_category() -> Vec<CommandInfo> {
                 | SlashCommand::Diagnostics => "workflow",
                 SlashCommand::Compact => "utility",
                 SlashCommand::Init => "utility",
+                SlashCommand::Reload => "utility",
                 SlashCommand::Custom(_) => return None,
             };
             Some(CommandInfo {
@@ -1445,6 +1463,21 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_reload_command() {
+        let (cmd, args) = SlashCommand::parse("/reload").unwrap();
+        assert_eq!(cmd, SlashCommand::Reload);
+        assert!(args.is_empty());
+        // 别名与大小写
+        let (cmd_alias, _) = SlashCommand::parse("/ReFrEsH").unwrap();
+        assert_eq!(cmd_alias, SlashCommand::Reload);
+        // 命令清单、纠错候选与 /help 必须同步可见
+        assert_eq!(cmd.name(), "reload");
+        assert!(cmd.description().contains("热重载"));
+        assert!(SlashCommand::builtin_commands().contains(&SlashCommand::Reload));
+        assert!(candidate_command_names().contains("reload"));
+    }
+
+    #[test]
     fn test_parse_aliases() {
         // D4: /test 现在指向 Test（测试驱动修复循环），不再是 Tests 的别名
         let (cmd, _) = SlashCommand::parse("/test").unwrap();
@@ -1482,7 +1515,7 @@ mod tests {
     #[test]
     fn test_builtin_commands() {
         let cmds = SlashCommand::builtin_commands();
-        assert_eq!(cmds.len(), 29);
+        assert_eq!(cmds.len(), 30);
         assert!(cmds.contains(&SlashCommand::Tests));
         assert!(cmds.contains(&SlashCommand::Docs));
         assert!(cmds.contains(&SlashCommand::Fix));
@@ -1587,7 +1620,7 @@ mod tests {
     #[test]
     fn test_list_commands() {
         let cmds = list_commands();
-        assert_eq!(cmds.len(), 29);
+        assert_eq!(cmds.len(), 30);
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Tests));
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Clear));
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Save));
@@ -1708,7 +1741,7 @@ mod tests {
         assert!(cmds.contains(&SlashCommand::Export));
         assert!(cmds.contains(&SlashCommand::Diagnostics));
         assert!(cmds.contains(&SlashCommand::Compact));
-        assert_eq!(cmds.len(), 29);
+        assert_eq!(cmds.len(), 30);
     }
 
     #[test]

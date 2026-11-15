@@ -400,6 +400,61 @@ impl ExtensionRegistry {
         }
         results
     }
+
+    /// 链式分发 `ToolResult`：逐个扩展执行，后一个看到前一个的改写结果。
+    ///
+    /// 与批处理 [`Self::dispatch`] 的区别：后者一次性构造 context、所有扩展
+    /// 看到同一份快照，无法实现 Pi `tool_result` 的 middleware 链式语义。
+    /// 这里每轮都按当前 `result` 重建 context，`ModifiedInput` 解释为结果
+    /// patch 并经白名单合并。
+    ///
+    /// panic 只记日志并跳过该扩展：结果已由工具真实产生，Observer 语义下
+    /// 不允许扩展 panic 抹掉或伪造工具身份（与 `is_tool_event` 的 fail-closed
+    /// 「拒绝操作」不同，本事件没有可拒绝的操作）。
+    pub async fn dispatch_tool_result_folded(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        result: &mut serde_json::Value,
+    ) {
+        let extensions = self
+            .extensions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for ext in extensions {
+            let id = ext.id().to_string();
+            let mut context = HookContext::new(HookEvent::ToolResult)
+                .with_tool_name(tool_name)
+                .with_tool_args(args.clone());
+            context.tool_result = Some(result.clone());
+
+            let fut = dispatch_one(ext.as_ref(), HookEvent::ToolResult, &context);
+            match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(fut)).await {
+                Ok(ExtensionHookOutcome::ModifiedInput { input }) => {
+                    let applied = crate::hooks::apply_tool_result_patch(result, &input);
+                    if !applied.is_empty() {
+                        tracing::debug!("扩展 '{}' 改写工具结果字段: {:?}", id, applied);
+                    }
+                }
+                Ok(ExtensionHookOutcome::Deny { reason }) => {
+                    tracing::debug!(
+                        "扩展 '{}' 在 ToolResult 返回 deny（按 Observer 语义忽略）: {}",
+                        id,
+                        reason
+                    );
+                }
+                Ok(_) => {}
+                Err(panic_payload) => {
+                    tracing::error!(
+                        "扩展 '{}' 在 ToolResult 中 panic，已跳过: {}",
+                        id,
+                        panic_message(panic_payload)
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// 把扩展 id 规整成工具名前缀可用的片段（只留 ASCII 字母数字与下划线）
@@ -425,7 +480,10 @@ fn sanitize_extension_id(id: &str) -> String {
 fn is_tool_event(event: HookEvent) -> bool {
     matches!(
         event,
-        HookEvent::PreToolUse | HookEvent::PostToolUse | HookEvent::PostToolUseFailure
+        HookEvent::PreToolUse
+            | HookEvent::PostToolUse
+            | HookEvent::PostToolUseFailure
+            | HookEvent::ToolResult
     )
 }
 
@@ -474,6 +532,23 @@ async fn dispatch_one(
         }
         HookEvent::PostToolUseFailure => {
             ext.post_tool_use_failure(
+                context.tool_name.as_deref().unwrap_or(""),
+                context
+                    .tool_args
+                    .as_ref()
+                    .unwrap_or(&serde_json::Value::Null),
+                context
+                    .tool_result
+                    .as_ref()
+                    .unwrap_or(&serde_json::Value::Null),
+            )
+            .await
+        }
+        // ToolResult 复用 typed 的 post_tool_use（同为「工具执行后看到结果」）；
+        // 返回的 ModifiedInput 在此事件下解释为结果 patch，见
+        // ExtensionRegistry::dispatch_tool_result_folded。
+        HookEvent::ToolResult => {
+            ext.post_tool_use(
                 context.tool_name.as_deref().unwrap_or(""),
                 context
                     .tool_args

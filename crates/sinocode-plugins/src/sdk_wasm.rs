@@ -192,7 +192,10 @@ impl WasmExtension {
     fn outcome_for_trap(&self, event: HookEvent, message: String) -> ExtensionHookOutcome {
         if matches!(
             event,
-            HookEvent::PreToolUse | HookEvent::PostToolUse | HookEvent::PostToolUseFailure
+            HookEvent::PreToolUse
+                | HookEvent::PostToolUse
+                | HookEvent::PostToolUseFailure
+                | HookEvent::ToolResult
         ) {
             tracing::error!(
                 "WASM 扩展 '{}' 在 {:?} 中 trap，按拒绝处理: {}",
@@ -437,6 +440,10 @@ fn to_wit_event(event: HookEvent) -> WasmHookEvent {
     match event {
         HookEvent::PreToolUse => WasmHookEvent::PreToolUse,
         HookEvent::PostToolUse => WasmHookEvent::PostToolUse,
+        // WIT 尚无 ToolResult 变体：折叠到 post_tool_use 通道，与
+        // `dispatch_one` 对 WASM 扩展的实际调用一致（WasmExtension::post_tool_use
+        // 内部也固定以 PostToolUse 调 run）。精确区分需扩 WIT，见 docs/sdk.md §4。
+        HookEvent::ToolResult => WasmHookEvent::PostToolUse,
         HookEvent::PostToolUseFailure => WasmHookEvent::PostToolUseFailure,
         HookEvent::UserPromptSubmit => WasmHookEvent::UserPromptSubmit,
         HookEvent::PrepareRequest => WasmHookEvent::PrepareRequest,

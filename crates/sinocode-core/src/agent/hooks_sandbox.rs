@@ -1014,4 +1014,61 @@ impl AgentLoop {
             }
         }
     }
+
+    /// 工具结果链式改写（对标 Pi `tool_result` middleware）
+    ///
+    /// 唯一调用点是 `finalize_tool_call` 的 `Ok(exec_result)` 分支开头：
+    /// 串/并行两条主循环共用该路径，且位于结果写入会话消息、token 审计、
+    /// 事件总线与会话日志**之前**，保证模型看到的内容与审计/UI 完全一致。
+    ///
+    /// - 无 handler 时零序列化开销（`tool_result_configured` 预检）。
+    /// - 改写按注册顺序链式生效，后一个 handler 看到前一个的结果。
+    /// - 只回写白名单字段（content / error / success / details），工具身份、
+    ///   耗时、结构化结果、图片与控制流标志不受钩子影响。
+    /// - 序列化/折叠失败一律保留原结果：钩子输出格式问题不得丢弃已产生的
+    ///   工具副作用。
+    pub(crate) async fn apply_tool_result_hooks(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        mut exec_result: sinocode_tools::types::ToolExecutionResult,
+    ) -> sinocode_tools::types::ToolExecutionResult {
+        let Some(ref hook_manager) = self.state.hook_manager else {
+            return exec_result;
+        };
+        {
+            let hm = hook_manager.read().await;
+            if !hm.tool_result_configured() {
+                return exec_result;
+            }
+        }
+        let Ok(view) = serde_json::to_value(&exec_result) else {
+            return exec_result;
+        };
+        let folded = {
+            let hm = hook_manager.read().await;
+            hm.fold_tool_result(tool_name, args, view).await
+        };
+
+        // 逐字段回写，避免整体反序列化让插件注入的未知键影响其它字段。
+        if let Some(v) = folded.get("content") {
+            if let Ok(content) = serde_json::from_value::<Option<String>>(v.clone()) {
+                exec_result.content = content;
+            }
+        }
+        if let Some(v) = folded.get("error") {
+            if let Ok(error) = serde_json::from_value::<Option<String>>(v.clone()) {
+                exec_result.error = error;
+            }
+        }
+        if let Some(success) = folded.get("success").and_then(|v| v.as_bool()) {
+            exec_result.success = success;
+        }
+        if let Some(v) = folded.get("details") {
+            if let Ok(details) = serde_json::from_value::<Option<serde_json::Value>>(v.clone()) {
+                exec_result.details = details;
+            }
+        }
+        exec_result
+    }
 }

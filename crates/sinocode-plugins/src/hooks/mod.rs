@@ -51,6 +51,14 @@ pub enum HookEvent {
     PostToolUse,
     /// 工具执行失败后（独立于 PostToolUse，用于失败时的自愈/记录）
     PostToolUseFailure,
+    /// 工具结果落地前（可链式改写结果；对标 Pi `tool_result`）
+    ///
+    /// 与 `PostToolUse` 的区别：后者是只读 Observer、结果已落地；
+    /// 本事件在 `finalize_tool_call` 的串/并行共用路径上、结果写入
+    /// 会话消息/审计/事件总线**之前**触发，handler 可返回局部 patch。
+    /// 多个 handler 按扩展 → command hook 注册顺序链式执行，后一个
+    /// 看到前一个改写后的结果（Pi middleware 语义）。
+    ToolResult,
 
     // === 对话生命周期 ===
     /// 用户提交提示词前（可修改）
@@ -313,6 +321,7 @@ impl HookEvent {
             // 通知/后置类：默认 Observer
             HookEvent::PostToolUse
             | HookEvent::PostToolUseFailure
+            | HookEvent::ToolResult
             | HookEvent::Stop
             | HookEvent::SessionStart
             | HookEvent::SessionStop
@@ -474,6 +483,80 @@ pub struct HookResult {
     pub duration_ms: u64,
 }
 
+/// 工具结果改写白名单（对标 Pi `tool_result` 的 partial patches）
+///
+/// 只允许改这 4 个字段；`tool_name` / `duration_ms` / `structured_content` /
+/// `terminate` 等身份、计时与控制流字段禁止被插件改动，否则插件能伪造工具
+/// 身份、绕过终止判定或让审计与模型看到不一致的结果。
+pub const TOOL_RESULT_PATCH_KEYS: [&str; 4] = ["content", "error", "is_error", "details"];
+
+/// 把单个 handler 返回的 patch 合并进工具结果视图。
+///
+/// 视图是 `ToolExecutionResult` 的 JSON 形态，另附一个派生的 `is_error`
+/// 便捷键（`= !success`）供 handler 阅读。patch 为局部对象，未提供的字段
+/// 保持当前值（Pi middleware 的 omitted-fields-keep-current 语义）。
+/// 未知键或类型不符一律静默忽略——钩子输出格式问题不得阻断工具主流程。
+///
+/// 返回实际生效的键名，供诊断与测试断言。
+pub fn apply_tool_result_patch(
+    result: &mut serde_json::Value,
+    patch: &serde_json::Value,
+) -> Vec<&'static str> {
+    let Some(patch_map) = patch.as_object() else {
+        return Vec::new();
+    };
+    let Some(obj) = result.as_object_mut() else {
+        return Vec::new();
+    };
+    let mut applied = Vec::new();
+
+    // 白名单以 TOOL_RESULT_PATCH_KEYS 为唯一权威源：新增可改写字段必须同时
+    // 登记进常量并在此补分支。若让实现自己硬编码一份清单，改常量不会改变
+    // 行为，SDK 文档（§4）声称的「白名单见常量」就会变成第二个失真的源。
+    for &key in TOOL_RESULT_PATCH_KEYS.iter() {
+        let Some(v) = patch_map.get(key) else {
+            continue;
+        };
+        match key {
+            "content" | "error" => {
+                if let Some(s) = v.as_str() {
+                    obj.insert(key.to_string(), serde_json::Value::String(s.to_string()));
+                    applied.push(key);
+                }
+            }
+            "details" => {
+                obj.insert(key.to_string(), v.clone());
+                applied.push(key);
+            }
+            "is_error" => {
+                if let Some(flag) = v.as_bool() {
+                    obj.insert("success".to_string(), serde_json::Value::Bool(!flag));
+                    obj.insert("is_error".to_string(), serde_json::Value::Bool(flag));
+                    applied.push(key);
+                }
+            }
+            // 常量是编译期固定的 [&str; 4]；此分支只在常量扩展却漏补处理时
+            // 命中，静默忽略（钩子输出格式问题不得抛错阻断工具主流程）。
+            _ => {}
+        }
+    }
+    applied
+}
+
+/// 构造工具结果事件的上下文（结果视图随链式改写更新）
+fn tool_result_context(
+    event: HookEvent,
+    tool_name: &str,
+    args: &serde_json::Value,
+    result: &serde_json::Value,
+) -> HookContext {
+    let mut context = HookContext::new(event)
+        .with_tool_name(tool_name)
+        .with_tool_args(args.clone());
+    context.tool_result = Some(result.clone());
+    context
+}
+
 /// Hook 管理器
 pub struct HookManager {
     /// 已注册的 Hook
@@ -627,6 +710,7 @@ impl HookManager {
             ("PreToolUse", HookEvent::PreToolUse),
             ("PostToolUse", HookEvent::PostToolUse),
             ("PostToolUseFailure", HookEvent::PostToolUseFailure),
+            ("ToolResult", HookEvent::ToolResult),
             ("UserPromptSubmit", HookEvent::UserPromptSubmit),
             ("PrepareRequest", HookEvent::PrepareRequest),
             ("PrepareNextTurn", HookEvent::PrepareNextTurn),
@@ -895,6 +979,71 @@ impl HookManager {
         results
     }
 
+    /// 工具结果链式改写（对标 Pi `tool_result` middleware）
+    ///
+    /// 执行顺序：一等扩展（按注册序）→ 同步 command/prompt/agent hook（按注册序）。
+    /// 每个 handler 的 `HookContext.tool_result` 都是**前一个 handler 改写后**
+    /// 的结果视图；`HookResult.modified_input` 在本事件下解释为结果 patch，
+    /// 经 [`apply_tool_result_patch`] 按白名单合并。`proceed=false` 只记日志、
+    /// 不丢弃结果——Observer 语义下不允许钩子抹掉已执行工具的副作用。
+    ///
+    /// 刻意不复用 `execute_hooks` 的「全跑再判」批处理：批处理只构造一次
+    /// context，无法让后一个 handler 看到前一个的改写。这里独立做顺序折叠；
+    /// async hook 是 fire-and-forget、拿不到返回值，因此不参与改写。
+    pub async fn fold_tool_result(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        mut result: serde_json::Value,
+    ) -> serde_json::Value {
+        // 与 execute_hooks 一致的递归保护：hook 子进程内不再触发 hook
+        if std::env::var("SINOCODE_HOOK_EVENT").is_ok() {
+            return result;
+        }
+        // 派生便捷键，让 handler 能用 Pi 风格的 is_error 阅读结果
+        if let Some(obj) = result.as_object_mut() {
+            let success = obj.get("success").and_then(|v| v.as_bool()).unwrap_or(true);
+            obj.insert("is_error".to_string(), serde_json::Value::Bool(!success));
+        }
+
+        // 一等扩展优先（panic 隔离见 ExtensionRegistry::dispatch_tool_result_folded）
+        self.extensions
+            .dispatch_tool_result_folded(tool_name, args, &mut result)
+            .await;
+
+        for hook in self
+            .hooks
+            .iter()
+            .filter(|h| h.event == HookEvent::ToolResult && h.enabled && !h.async_run)
+        {
+            if let Some(ref matcher) = hook.matcher {
+                if !self.match_tool_name(matcher, tool_name) {
+                    continue;
+                }
+            }
+            let context = tool_result_context(HookEvent::ToolResult, tool_name, args, &result);
+            if let Some(ref condition) = hook.if_condition {
+                if !hook_passes_if_condition(condition, &context) {
+                    continue;
+                }
+            }
+            let r = self.execute_single_hook(hook, &context).await;
+            if !r.proceed {
+                debug!(
+                    "ToolResult hook '{}' 返回 deny，按 Observer 语义忽略（结果已产生）",
+                    r.hook_name
+                );
+            }
+            if let Some(patch) = r.modified_input.as_ref() {
+                let applied = apply_tool_result_patch(&mut result, patch);
+                if !applied.is_empty() {
+                    debug!("ToolResult hook '{}' 改写字段: {:?}", r.hook_name, applied);
+                }
+            }
+        }
+        result
+    }
+
     /// 检查是否应该继续（所有 Hook 都允许）
     pub fn should_proceed(&self, results: &[HookResult]) -> bool {
         results_should_proceed(results)
@@ -938,6 +1087,21 @@ impl HookManager {
             return false;
         }
         self.hooks.iter().any(|h| &h.event == event && h.enabled)
+    }
+
+    /// 热路径预检：是否有任何能改写 `ToolResult` 的 handler
+    ///
+    /// 无配置时宿主可跳过「序列化整个工具结果 → 折叠 → 回写」，避免为
+    /// 50KB 级工具输出每轮做一次无意义的 JSON 往返。一等扩展即便只实现了
+    /// default no-op 也计入（dispatch 本身空表零开销，见 `fold_tool_result`）。
+    pub fn tool_result_configured(&self) -> bool {
+        if std::env::var("SINOCODE_HOOK_EVENT").is_ok() {
+            return false;
+        }
+        self.hooks
+            .iter()
+            .any(|h| h.event == HookEvent::ToolResult && h.enabled && !h.async_run)
+            || !self.extensions.is_empty()
     }
 
     /// 派发 Observer 事件（fire-and-forget）
@@ -1848,6 +2012,10 @@ pub fn stdout_text_denies(text: &str) -> bool {
 ///    - `{"modified_request": {...}}`（别名 `modified_input` / `updated_request` /
 ///      `updatedInput`）→ 本轮请求参数改写（由调用方按白名单应用）。
 ///
+/// 4. **`modified_input` 是「本事件的可改写载荷」**：`ToolResult` 事件下用
+///    `{"modified_result": {...}}`（别名 `result_patch` / `partialResult`）携带
+///    **结果 patch**，由 `fold_tool_result` 按白名单链式合并（契约见 `docs/sdk.md` §4）。
+///
 /// JSON 解析失败（例如 `{` 开头的普通文本）时回退到纯文本协议，绝不因钩子
 /// 输出格式问题阻断主流程。
 pub(crate) fn parse_command_hook_payload(
@@ -1917,12 +2085,19 @@ pub(crate) fn parse_command_hook_payload(
                 .filter(|s| !s.is_empty());
 
             // ── 本轮请求改写（含生态形态的 updatedInput）──
+            //
+            // `ToolResult` 事件复用同一通道：下面 3 个别名是**结果 patch**
+            // （白名单见 `TOOL_RESULT_PATCH_KEYS`），由 `fold_tool_result`
+            // 按链式合并；其它事件仍是请求/入参改写。
             let modified_input = [
                 "modified_request",
                 "modified_input",
                 "updated_request",
                 "updatedInput",
                 "updated_input",
+                "modified_result",
+                "result_patch",
+                "partialResult",
             ]
             .iter()
             .find_map(|k| map.get(*k))

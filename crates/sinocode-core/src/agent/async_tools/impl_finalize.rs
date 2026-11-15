@@ -54,6 +54,13 @@ impl AgentLoop {
                     return FinalizeOutcome::Continue;
                 }
 
+                // 工具结果链式改写必须在任何下游（会话消息、审计、事件总线、
+                // 会话日志）看到结果之前完成；异步占位路径由
+                // apply_async_completion 单独处理，不在这里 double-apply。
+                let exec_result = self
+                    .apply_tool_result_hooks(tool_name, args, exec_result)
+                    .await;
+
                 let success = exec_result.success;
                 let error_msg = exec_result.error.clone();
                 self.record_tool_outcome(&tc.id, tool_name, args, success, error_msg.as_deref())

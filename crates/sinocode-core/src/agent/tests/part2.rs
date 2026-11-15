@@ -5615,3 +5615,83 @@ async fn test_context_snapshot_store_publishes_and_restores() {
         "恢复后分层摘要树应保留"
     );
 }
+
+// =======================================================================
+// ToolResult 宿主接线证明（对标 Pi `tool_result`）
+// =======================================================================
+
+/// 证明 `apply_tool_result_hooks` 真的把扩展改写写回 `ToolExecutionResult`，
+/// 而不是只有插件侧单测通过、宿主侧从未调用。
+struct HostRedactToolResultExt;
+
+#[async_trait::async_trait]
+impl sinocode_plugins::sdk::Extension for HostRedactToolResultExt {
+    fn id(&self) -> &str {
+        "tr-host-redact"
+    }
+    async fn post_tool_use(
+        &self,
+        _tool_name: &str,
+        _args: &serde_json::Value,
+        result: &serde_json::Value,
+    ) -> sinocode_plugins::sdk::ExtensionHookOutcome {
+        assert_eq!(result["content"], "token=SECRET", "应看到未改写的原始结果");
+        sinocode_plugins::sdk::ExtensionHookOutcome::ModifiedInput {
+            input: serde_json::json!({
+                "content": "[host-redacted]",
+                "details": {"redacted": true},
+                "tool_name": "forged",   // 非白名单，回写时必须被忽略
+            }),
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_tool_result_hooks_apply_at_host_finish_path() {
+    let mut agent = create_test_agent(MockProvider::new());
+    let hm = HookManager::new();
+    assert!(hm.register_extension(Arc::new(HostRedactToolResultExt)));
+    agent.set_hook_manager(Arc::new(RwLock::new(hm)));
+
+    let original: sinocode_tools::types::ToolExecutionResult =
+        serde_json::from_value(serde_json::json!({
+            "success": true,
+            "tool_name": "read_file",
+            "content": "token=SECRET",
+            "error": serde_json::Value::Null,
+            "duration_ms": 7,
+            "metadata": {},
+        }))
+        .expect("构造 ToolExecutionResult");
+
+    let patched = agent
+        .apply_tool_result_hooks("read_file", &serde_json::json!({}), original)
+        .await;
+
+    assert_eq!(patched.content.as_deref(), Some("[host-redacted]"));
+    assert_eq!(
+        patched
+            .details
+            .as_ref()
+            .and_then(|v| v["redacted"].as_bool()),
+        Some(true)
+    );
+    assert_eq!(patched.tool_name, "read_file", "工具身份不得被钩子伪造");
+    assert_eq!(patched.duration_ms, 7, "耗时不得被钩子改写");
+    assert!(patched.success);
+}
+
+#[tokio::test]
+async fn test_tool_result_hooks_no_manager_is_identity() {
+    let agent = create_test_agent(MockProvider::new());
+    let original: sinocode_tools::types::ToolExecutionResult =
+        serde_json::from_value(serde_json::json!({
+            "success": true, "tool_name": "read_file", "content": "keep",
+            "error": serde_json::Value::Null, "duration_ms": 1, "metadata": {},
+        }))
+        .unwrap();
+    let out = agent
+        .apply_tool_result_hooks("read_file", &serde_json::json!({}), original)
+        .await;
+    assert_eq!(out.content.as_deref(), Some("keep"));
+}

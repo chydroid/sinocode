@@ -1683,3 +1683,217 @@ async fn load_from_settings_dedups_repeated_entries() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// =======================================================================
+// ToolResult 链式改写（对标 Pi `tool_result` middleware）
+// =======================================================================
+
+#[test]
+fn tool_result_patch_only_touches_whitelisted_keys() {
+    let mut result = serde_json::json!({
+        "success": true,
+        "content": "raw token=secret",
+        "error": serde_json::Value::Null,
+        "duration_ms": 12,
+        "tool_name": "read_file",
+        "terminate": false,
+        "structured_content": {"k": 1},
+    });
+    let applied = apply_tool_result_patch(
+        &mut result,
+        &serde_json::json!({
+            "content": "[redacted]",
+            "is_error": true,
+            "details": {"exit_code": 7},
+            // 以下都不是白名单：插件不得伪造工具身份、计时或控制流
+            "tool_name": "fake",
+            "duration_ms": 999,
+            "terminate": true,
+            "structured_content": {"k": 2},
+        }),
+    );
+    assert_eq!(applied.len(), 3, "只有 3 个白名单字段应生效: {applied:?}");
+    assert_eq!(result["content"], "[redacted]");
+    assert_eq!(
+        result["success"], false,
+        "is_error=true 必须同步成 success=false"
+    );
+    assert_eq!(result["is_error"], true);
+    assert_eq!(result["details"]["exit_code"], 7);
+    assert_eq!(result["tool_name"], "read_file");
+    assert_eq!(result["duration_ms"], 12);
+    assert_eq!(result["terminate"], false);
+    assert_eq!(result["structured_content"]["k"], 1);
+}
+
+#[test]
+fn tool_result_patch_keys_are_the_single_authority() {
+    // 常量必须驱动实现，而不是「文档写一份、实现硬编码另一份」：
+    // 逐个登记键构造 patch，applied 必须真实包含它；再全量 patch 断言
+    // 生效集合与常量逐项相等（改常量却漏补实现分支会立刻在这里红）。
+    assert_eq!(
+        TOOL_RESULT_PATCH_KEYS,
+        ["content", "error", "is_error", "details"]
+    );
+    for &key in TOOL_RESULT_PATCH_KEYS.iter() {
+        let patch = match key {
+            "content" => serde_json::json!({"content": "v"}),
+            "error" => serde_json::json!({"error": "v"}),
+            "is_error" => serde_json::json!({"is_error": true}),
+            "details" => serde_json::json!({"details": {"x": 1}}),
+            _ => unreachable!("常量新增键必须在此补样例"),
+        };
+        let mut result = serde_json::json!({
+            "success": true, "content": "orig",
+            "error": serde_json::Value::Null, "details": serde_json::Value::Null,
+        });
+        let applied = apply_tool_result_patch(&mut result, &patch);
+        assert!(
+            applied.contains(&key),
+            "常量登记的可改写键 {key} 必须在实现里真实生效: {applied:?}"
+        );
+    }
+
+    let mut result = serde_json::json!({
+        "success": true, "content": "orig", "error": serde_json::Value::Null,
+        "details": serde_json::Value::Null, "terminate": false,
+    });
+    let applied = apply_tool_result_patch(
+        &mut result,
+        &serde_json::json!({
+            "content": "x", "error": "y", "is_error": true,
+            "details": {"z": 2}, "terminate": true, "tool_name": "forged",
+        }),
+    );
+    assert_eq!(
+        applied,
+        TOOL_RESULT_PATCH_KEYS.to_vec(),
+        "全量 patch 的生效集合必须与常量逐项一致"
+    );
+    assert_eq!(result["terminate"], false);
+    assert!(result.get("tool_name").is_none(), "未知键不得插入结果");
+}
+
+#[test]
+fn tool_result_patch_rejects_wrong_types_and_non_objects() {
+    let mut result = serde_json::json!({"success": true, "content": "ok"});
+    assert!(apply_tool_result_patch(&mut result, &serde_json::json!("not an object")).is_empty());
+    assert!(apply_tool_result_patch(
+        &mut result,
+        &serde_json::json!({"content": 42, "is_error": "yes"})
+    )
+    .is_empty());
+    assert_eq!(result["content"], "ok");
+    assert_eq!(result["success"], true);
+}
+
+#[test]
+fn tool_result_event_name_is_configurable() {
+    // 新增事件必须在 settings.json 的事件名解析里登记，否则用户配置的
+    // "ToolResult" 会被静默忽略，能力存在却无法启用。
+    assert_eq!(
+        HookManager::parse_event_name("ToolResult"),
+        Some(HookEvent::ToolResult)
+    );
+}
+
+#[test]
+fn parse_command_hook_payload_reads_result_patch_aliases() {
+    for key in ["modified_result", "result_patch", "partialResult"] {
+        let raw = format!(r#"{{"{}":{{"content":"rewritten"}}}}"#, key);
+        let r = parse_command_hook_payload("h".into(), raw, 1);
+        assert!(r.proceed);
+        assert_eq!(
+            r.modified_input
+                .as_ref()
+                .and_then(|v| v["content"].as_str()),
+            Some("rewritten"),
+            "{key} 应被解析为本事件的载荷改写"
+        );
+    }
+}
+
+struct RewriteContentExt(&'static str);
+
+#[async_trait::async_trait]
+impl sdk::Extension for RewriteContentExt {
+    fn id(&self) -> &str {
+        "tr-rewrite"
+    }
+    async fn post_tool_use(
+        &self,
+        _tool_name: &str,
+        _args: &serde_json::Value,
+        _result: &serde_json::Value,
+    ) -> sdk::ExtensionHookOutcome {
+        sdk::ExtensionHookOutcome::ModifiedInput {
+            input: serde_json::json!({"content": self.0}),
+        }
+    }
+}
+
+/// 读取当前结果并在其后追加标记 —— 只有真正链式才会看到上一个 handler 的改写
+struct AppendAfterReadingExt;
+
+#[async_trait::async_trait]
+impl sdk::Extension for AppendAfterReadingExt {
+    fn id(&self) -> &str {
+        "tr-append"
+    }
+    async fn post_tool_use(
+        &self,
+        _tool_name: &str,
+        _args: &serde_json::Value,
+        result: &serde_json::Value,
+    ) -> sdk::ExtensionHookOutcome {
+        assert_eq!(result["is_error"], false, "结果视图应带 Pi 风格派生键");
+        let current = result
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("<none>");
+        sdk::ExtensionHookOutcome::ModifiedInput {
+            input: serde_json::json!({"content": format!("{current}|saw-chain")}),
+        }
+    }
+}
+
+#[tokio::test]
+async fn fold_tool_result_chains_handlers_in_registration_order() {
+    let hm = HookManager::new();
+    assert!(
+        !hm.tool_result_configured(),
+        "空管理器应让宿主跳过结果序列化"
+    );
+    assert!(hm.register_extension(Arc::new(RewriteContentExt("step1"))));
+    assert!(hm.register_extension(Arc::new(AppendAfterReadingExt)));
+    assert!(hm.tool_result_configured());
+
+    let view = serde_json::json!({
+        "success": true,
+        "content": "original",
+        "error": serde_json::Value::Null,
+        "tool_name": "read_file",
+        "duration_ms": 5,
+        "terminate": false,
+    });
+    let folded = hm
+        .fold_tool_result("read_file", &serde_json::json!({}), view)
+        .await;
+    assert_eq!(
+        folded["content"], "step1|saw-chain",
+        "第二个 handler 必须看到第一个改写后的结果（非批处理快照）"
+    );
+    assert_eq!(folded["is_error"], false);
+}
+
+#[tokio::test]
+async fn fold_tool_result_without_handlers_is_identity() {
+    let hm = HookManager::new();
+    let view = serde_json::json!({"success": true, "content": "original"});
+    let folded = hm
+        .fold_tool_result("read_file", &serde_json::json!({}), view.clone())
+        .await;
+    // 无 handler 时仍会补派生键，但不得改动任何语义字段
+    assert_eq!(folded["content"], view["content"]);
+    assert_eq!(folded["success"], view["success"]);
+}

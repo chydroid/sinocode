@@ -930,6 +930,7 @@ impl PluginCompatLayer {
             "PreToolUse" => HookEvent::PreToolUse,
             "PostToolUse" => HookEvent::PostToolUse,
             "PostToolUseFailure" => HookEvent::PostToolUseFailure,
+            "ToolResult" => HookEvent::ToolResult,
             "UserPromptSubmit" => HookEvent::UserPromptSubmit,
             "PrepareRequest" => HookEvent::PrepareRequest,
             "FinishTurn" => HookEvent::FinishTurn,
@@ -952,6 +953,7 @@ impl PluginCompatLayer {
         let event = match entry.event.as_str() {
             "PreToolUse" => HookEvent::PreToolUse,
             "PostToolUse" => HookEvent::PostToolUse,
+            "ToolResult" => HookEvent::ToolResult,
             "UserPromptSubmit" => HookEvent::UserPromptSubmit,
             "Stop" => HookEvent::Stop,
             "SessionStart" => HookEvent::SessionStart,

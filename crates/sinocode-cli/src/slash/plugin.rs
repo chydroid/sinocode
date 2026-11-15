@@ -1,11 +1,44 @@
 use super::*;
+use sinocode_plugins::hooks::{HookContext, HookEvent};
 
 /// 重新加载 PluginRuntime 并刷新 AgentLoop 的 Skills 元数据
 ///
-/// 在 REPL 内安装/卸载/启用/禁用插件后调用，使变更立即生效而无需重启。
+/// 在 REPL 内安装/卸载/启用/禁用插件、切换工作区信任或执行 `/reload` 后调用，
+/// 使变更立即生效而无需重启。对标 Pi `/reload` 的生命周期：
+///
+/// ```text
+/// 旧运行时 SessionStop(reason=reload)   → 扩展清理进程内状态
+/// 重建 PluginRuntime
+/// 重新注册 ext_<id>_ 工具 + 换 HookManager 句柄
+/// 新运行时 SessionStart(reason=reload) → 扩展重建进程内状态
+/// ```
+///
+/// `reason=reload` 经 `HookContext::user_input` 传递（`session_start` 的 typed
+/// 参数就是这个字段），扩展据此与 startup/resume/new 区分。
 pub(crate) async fn reload_plugin_runtime(session: &mut ReplSession) -> anyhow::Result<()> {
     let project_root = session.project_dir.clone();
     let trusted = sinocode_core::is_workspace_trusted(&project_root);
+
+    let lifecycle_ctx = |event: HookEvent| {
+        let mut ctx = HookContext::new(event).with_user_input("reason=reload");
+        if let Some(sid) = session.session_id.as_deref() {
+            ctx = ctx.with_session_id(sid.to_string());
+        }
+        ctx
+    };
+
+    // 1) 旧运行时：先给扩展一次清理机会（Pi `session_shutdown`）
+    {
+        let old = session.plugin_runtime.read().await;
+        let _ = old
+            .execute_hooks(
+                HookEvent::SessionStop,
+                &lifecycle_ctx(HookEvent::SessionStop),
+            )
+            .await;
+    }
+
+    // 2) 重建运行时
     let new_runtime = PluginRuntime::new(project_root, trusted)
         .await
         .map_err(|e| anyhow::anyhow!("重新加载插件运行时失败: {}", e))?;
@@ -13,15 +46,37 @@ pub(crate) async fn reload_plugin_runtime(session: &mut ReplSession) -> anyhow::
         let mut guard = session.plugin_runtime.write().await;
         *guard = new_runtime;
     }
-    // 重新注入 Skills 元数据到 AgentLoop（含「怎么用」的加载说明，见上）
-    if let Some(ref mut agent) = session.agent_loop {
-        if let Ok(runtime) = session.plugin_runtime.try_read() {
+
+    {
+        let runtime = session.plugin_runtime.read().await;
+
+        // 3) reload 会换掉 ExtensionRegistry：registry 中的 ext_<id>_ handler
+        //    仍指向旧扩展，必须重新接线，否则新装/启用的扩展工具不可调用。
+        //    这也是接线契约 `extension-sdk-tools` 在热重载后的延续。
+        let wiring = runtime.register_sdk_extension_tools(session.executor.registry());
+        for (id, name, reason) in &wiring.failures {
+            eprintln!("热重载：扩展 '{id}' 工具 '{name}' 注册失败: {reason}");
+        }
+
+        if let Some(ref mut agent) = session.agent_loop {
+            // Skills 元数据（含「怎么用」的加载说明）
             if !runtime.list_skill_metadata().is_empty() {
                 agent.set_skills_metadata(runtime.skill_metadata_summary());
             } else {
                 agent.set_skills_metadata(String::new());
             }
+            // 4) AgentLoop 持有的是独立的 HookManager 句柄；不换句柄的话
+            //    reload 之后所有 hook 仍跑在旧配置上（与工具同理）。
+            agent.set_hook_manager(runtime.hook_manager().clone());
         }
+
+        // 5) 新运行时：允许扩展重建进程内状态（Pi `session_start(reason=reload)`）
+        let _ = runtime
+            .execute_hooks(
+                HookEvent::SessionStart,
+                &lifecycle_ctx(HookEvent::SessionStart),
+            )
+            .await;
     }
     Ok(())
 }

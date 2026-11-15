@@ -85,6 +85,17 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 handle_export_session(session, &slash_args).await;
                 return true;
             }
+            SlashCommand::Reload => {
+                // 对标 Pi `/reload`：hooks / 扩展 / skills / 提示词 / 项目配置
+                // 一次热重载，并按 SessionStop → 重建 → SessionStart 通知扩展。
+                match reload_plugin_runtime(session).await {
+                    Ok(()) => {
+                        println!("✓ 资源已热重载（hooks / 扩展 / skills / 提示词 / 项目配置）")
+                    }
+                    Err(e) => println!("✗ 热重载失败: {}", e),
+                }
+                return true;
+            }
             _ => {}
         }
     }
@@ -1812,7 +1823,8 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                         | SlashCommand::Save
                         | SlashCommand::Rewind
                         | SlashCommand::Undo
-                        | SlashCommand::Redo => {
+                        | SlashCommand::Redo
+                        | SlashCommand::Reload => {
                             println!("未知命令: {}。输入 /help 查看可用命令", command);
                             if let Some(s) = sinocode_core::slash_commands::suggest_command(command)
                             {

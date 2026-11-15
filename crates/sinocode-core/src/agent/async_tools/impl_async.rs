@@ -120,8 +120,39 @@ impl AgentLoop {
     ) {
         use crate::async_tool::AsyncToolOutcome;
 
-        let text = c.outcome.model_text();
+        let mut text = c.outcome.model_text();
         let duration_ms = c.outcome.elapsed_ms;
+
+        // 异步工具没有 ToolExecutionResult，但结果回填同样要过 ToolResult
+        // 钩子链：构造等价的精简视图，改写后的 content 用于消息回填、
+        // store_result 与所有完成事件。
+        //
+        // 边界（见 docs/sdk.md §4）：这里只落地 content。success / error 是
+        // 后台任务的运行时事实，驱动 complete_batch 批次收口、完成提醒文案
+        // 与连续失败判断；异步结果也没有 details 落点（ToolExecuted.details
+        // 恒为 None）。刻意不让插件把失败的后台任务改写成「成功」而误导
+        // 模型的重派决策与审计记录——同步两条主循环则按完整白名单回写
+        // exec_result。后台任务没有原始入参，args 传空对象（matcher 仍按
+        // tool_name 生效）。
+        if let Some(ref hook_manager) = self.state.hook_manager {
+            let configured = hook_manager.read().await.tool_result_configured();
+            if configured {
+                let view = serde_json::json!({
+                    "success": c.outcome.success,
+                    "content": text.clone(),
+                    "error": c.outcome.error.clone(),
+                    "details": serde_json::Value::Null,
+                });
+                let folded = {
+                    let hm = hook_manager.read().await;
+                    hm.fold_tool_result(&c.tool_name, &serde_json::json!({}), view)
+                        .await
+                };
+                if let Some(rewritten) = folded.get("content").and_then(|v| v.as_str()) {
+                    text = rewritten.to_string();
+                }
+            }
+        }
 
         // 1) 就地改写该 tool_call 对应的 tool_result 内容（占位 → 真实结果）
         let mut replaced = false;

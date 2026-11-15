@@ -104,8 +104,8 @@ $current = @($unwired | Sort-Object -Unique)
 # 若干装配点，重构时若某个入口漏接或接线被删，数字会掉下来。
 $contracts = @(
     @{
-        id = 'extension-sdk-tools'; needle = '.register_sdk_extension_tools('; minFiles = 5
-        note = 'Extension::tools() 必须在 CLI 主/headless/provider_factory/server/GUI 接线；--mcp-server 同在 main.rs 内，由 mcp-server-assembled-registry 单独守'
+        id = 'extension-sdk-tools'; needle = '.register_sdk_extension_tools('; minFiles = 6
+        note = 'Extension::tools() 必须在 CLI 主/headless/provider_factory/server/GUI 接线，且 /reload 重建运行时后必须重新注册（slash/plugin.rs）；--mcp-server 同在 main.rs 内，由 mcp-server-assembled-registry 单独守'
     },
     @{
         id = 'shared-tool-finalize'; needle = 'finalize_tool_call('; minFiles = 2
@@ -164,6 +164,26 @@ $contracts = @(
     @{
         id = 'trajectory-read-export'; needle = 'trajectory::read_session('; minFiles = 1
         note = 'trajectory 必须有真实读取入口（CLI session trajectory）；只写不读等于审计流不可消费'
+    },
+    @{
+        id = 'tool-result-chain'; needle = 'dispatch_tool_result_folded'; minFiles = 2
+        note = 'ToolResult 必须有定义 (sdk.rs) 与链式折叠调用 (hooks/mod.rs)；退回批处理 execute_hooks 会让后一个 handler 看不到前一个的改写'
+    },
+    @{
+        id = 'tool-result-fold'; needle = '.fold_tool_result('; minFiles = 2
+        note = '工具结果折叠必须在同步宿主 (hooks_sandbox.rs) 与异步回填 (impl_async.rs) 两处生效，缺一路会出现改写不一致'
+    },
+    @{
+        id = 'tool-result-host-wiring'; needle = '.apply_tool_result_hooks('; minFiles = 2
+        note = 'GUI finalize_tool_call 与 CLI process_tool_calls 是两条独立主循环，结果改写必须都接在结果落地之前'
+    },
+    @{
+        id = 'reload-command'; needle = 'SlashCommand::Reload'; minFiles = 2
+        note = '/reload 需要在核心命令枚举 (slash_commands.rs) 与 CLI 分发 (slash/mod.rs) 同时存在'
+    },
+    @{
+        id = 'reload-lifecycle-reason'; needle = 'reason=reload'; minFiles = 1
+        note = '热重载必须按 SessionStop → 重建 → SessionStart 通知扩展，并带上与 startup/resume 可区分的 reason'
     }
 )
 

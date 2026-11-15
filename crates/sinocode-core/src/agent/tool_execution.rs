@@ -1938,6 +1938,12 @@ impl AgentLoop {
                                 continue;
                             }
 
+                            // 与 GUI finalize_tool_call 同一接线点：结果改写必须
+                            // 先于消息/审计/事件/日志，两条主循环口径一致。
+                            let exec_result = self
+                                .apply_tool_result_hooks(&tool_name, &args, exec_result)
+                                .await;
+
                             let success = exec_result.success;
                             let error_msg = exec_result.error.clone();
                             // 记账与 GUI 共用：断路器 / 连续失败 / 冷却 / 写熔断 / 复用表

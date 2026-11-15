@@ -67,6 +67,39 @@ let _ = plugin_runtime.register_sdk_extension_tools(&registry);
 注册名统一为 `ext_<id>_<裸名>`，重复装配幂等并替换旧 handler；撞 builtin 名
 由 registry 拒绝并记入 `ExtensionToolWiring::failures`（绝不覆盖内建工具）。
 
+### 工具结果链式改写（`HookEvent::ToolResult`）
+
+对标 Pi `tool_result` middleware：`PostToolUse` 是**只读** Observer（结果已落地），
+`ToolResult` 则在结果写入会话消息、token 审计、事件总线与会话日志**之前**触发，
+因此改写后的内容对模型、UI 与审计完全一致。
+
+| 项 | 约定 |
+|---|---|
+| 触发点 | `finalize_tool_call`（GUI 主循环）、`process_tool_calls`（CLI 主循环）、`apply_async_completion`（后台回填），三处共用 `HookManager::fold_tool_result` |
+| 顺序 | 一等扩展按注册序 → 同步 command/prompt/agent hook 按注册序；**后一个看到前一个改写后的结果** |
+| 载荷 | `HookContext.tool_result` 是 `ToolExecutionResult` 的 JSON 视图，另附派生键 `is_error = !success` |
+| 返回 | Command hook 输出 JSON `{"modified_result": {...}}`（别名 `result_patch` / `partialResult`）；一等扩展返回 `ExtensionHookOutcome::ModifiedInput`。两者都映射到 `HookResult::modified_input`，即「本事件的可改写载荷」 |
+| 白名单 | 唯一权威源是 `hooks::TOOL_RESULT_PATCH_KEYS`，当前仅 `content` / `error` / `is_error`（同步改 `success`）/ `details`；工具身份、耗时、`structured_content`、图片、`terminate` 等一律不可改。实现与文档不得再维护第二份清单 |
+| 拒绝语义 | `proceed=false` 只记日志不丢弃结果——工具副作用已经发生，Observer 事件无可拒绝的操作 |
+| 开销 | `HookManager::tool_result_configured()` 预检，无 handler 时不做结果序列化 |
+
+`HookEvent::ToolResult` 在一等扩展侧复用 `post_tool_use` typed 方法（同为「工具执行后
+看到结果」）；扩展 panic 只记日志并跳过，不抹掉已产生的结果。异步后台任务没有原始
+入参，`args` 传空对象，`matcher` 仍按 `tool_name` 生效。
+
+**异步路径边界**：`apply_async_completion` 只对 `content` 生效。`success` / `error`
+是后台任务的运行时事实，驱动 `complete_batch` 批次收口、完成提醒文案与连续失败
+判断；异步结果也没有 `details` 落点（`ToolExecuted.details` 恒为 `None`），因此
+`is_error` / `error` / `details` 的改写在这条路径不落地。这是**刻意收窄**而非漏接：
+插件不得把失败的后台任务改写成「成功」而误导模型的重派决策与审计记录。同步两条
+主循环仍按完整白名单回写 `exec_result`。若将来要让异步路径也支持状态改写，需先
+定义「运行时事实 vs 可改写视图」的边界并独立立项。
+
+**WASM 边界**：`WasmExtension::post_tool_use` 内部固定以 `HookEvent::PostToolUse`
+调用 WIT，因此 WASM 扩展目前无法区分 `ToolResult` 与 `PostToolUse`，其返回的
+`ModifiedInput` 也只会在 `ToolResult` 链上被解释为结果 patch。要精确区分需扩
+WIT 接口并独立立项；`extension-wasm` 默认关闭，进程内 Rust 扩展不受此限制。
+
 > `extension-wasm` feature 默认关闭是**有意决策**（wasmtime 编译增量约 20MB）。
 > 发布二进制默认不含 WASM 扩展；编译期 Rust 扩展不受此限制。
 

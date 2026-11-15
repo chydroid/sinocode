@@ -95,6 +95,15 @@ cd gui && npx playwright install chromium && npm run test:e2e
   同步跑 `cargo test -p sinocode-tools --test mcp_server_protocol`。它用内存
   duplex 驱动生产 `serve()`，断言的**时序**（握手前不发、响应之后发、不重复、
   多次变更合并）无法靠单测内部函数替代；不要把它改成只测 `handle_request`。
+- 工具结果改写只走 `HookEvent::ToolResult` + `HookManager::fold_tool_result`，
+  契约见 `docs/sdk.md` §4。**三条**生产路径都必须接：GUI `finalize_tool_call`、
+  CLI `process_tool_calls`、异步 `apply_async_completion`；缺一路会出现模型与
+  UI/审计看到不同内容。`PostToolUse` 保持只读 Observer，不要给它加改写能力。
+- `/reload`（以及 `/trust`、插件安装等复用 `reload_plugin_runtime` 的路径）
+  重建 `PluginRuntime` 后必须做三件事：重新 `register_sdk_extension_tools`、
+  把新 `hook_manager` 句柄注入 `AgentLoop`、按 `SessionStop → 重建 →
+  SessionStart` 通知扩展并带 `reason=reload`。只换 runtime 会让工具与 hook
+  仍指向旧句柄。
 
 ## 6. 已知技术债（动之前先读，别重复立项）
 
@@ -112,6 +121,10 @@ cd gui && npx playwright install chromium && npm run test:e2e
 | 模型能力元数据双源 | `model_catalog`（按模型精确值）与 `ProviderConfig::max_context_window`（provider 保守预算）**语义不同、有意并存**。强行统一会让 `gpt-4` 的压缩预算从 200k 掉到 8k，属行为变更，需独立实测 | `model_catalog.rs`、`provider/types.rs` |
 | `<deferred_tools>` 静态索引 / `search_tools` 只在有 MCP 时注册 | 均为**有意设计**：前者保 Tier1 前缀字节稳定，后者不给基线会话增加工具负担。改成动态检索会动到所有会话的 prompt cache，需独立立项 | `registry/mod.rs:283, 826` |
 | 依赖逐项 exact-pin | **有意不做**：caret 范围便于接收兼容安全补丁，精确版本由入库的 `Cargo.lock` / `package-lock.json` 固定；CI 用 `--locked`（禁 `--no-deps`）+ `npm ci` + rustsec audit 保证可复现 | `SECURITY.md` §4、`ci.yml` 的 deps job |
+| `ProtocolEvent::ToolProgress` 零生产调用 | **不是死代码，不要接线到 `run_command`**：整套 `ProtocolEvent` 是 SDK 开放交换格式（仅 `lib.rs` 导出 + 协议单测），运行时流是 `AgentStreamEvent`，已有 `CommandOutput` 逐行流式输出，等价于 Pi `tool_execution_update`。headless 忽略它是「刻意保持 wire 稳定」的显式决定。把两套协议混接会造假接线 | `protocol.rs:499`、`agent/mod.rs:1225`、`headless_adapter.rs:195` |
+| `context_edit` 运行时化 | **结构性障碍，勿当低成本接线**：`ContextEditEntry` 的投影只在 `export_jsonl`/`import_jsonl` 生效；运行时 `SessionData.messages` 是线性 `Vec<ChatMessage>`，而 `ChatMessage` **无稳定 id**（只有 tool 消息有 `tool_call_id`）。Pi 的条目树 id 模型不适用；真要做须先做「消息加稳定 id + 自定义 Serialize/Deserialize + 全仓构造点」的存储格式迁移，独立立项 | `session_entry_log.rs:118,519`、`types.rs:350`、`session_store/mod.rs:359` |
+| `Scheduler::evaluate_all` / `should_wake` / `sleep_remaining_ms` / `failed_dependencies` 零外部调用 | **不是「未接线的调度循环」，禁止为接线而接线**：规划 M4 明确定义 `Scheduler` 是只读派生视图 API；`run_loop.rs` 的 task 接线只 emit `AgentRun` 事件，项目**没有可执行任务队列**。硬接进轮次边界只会变成「调用后丢结果」的空调用（§1 明令禁止）。`evaluate` 已被 `consume.rs` 生产消费 | `task/sched.rs:10-14,118`、`agent/run_loop.rs:325`、`task/consume.rs:105` |
+| Virtual Models / provider 级观测钩子 / per-model compaction overrides / 会话内条目树 | 真实未覆盖，但均需独立立项：Virtual Models 要逐请求路由 + sticky cache + 分支状态；provider 钩子要动两条推理调用点；compaction overrides 触碰事故驱动的阈值；条目树要改会话存储模型。本轮刻意不与其它改动混做 | `docs/pi-gap-analysis-2026-10.md` §12、`D:\develop\pi\packages\coding-agent\docs\virtual-models.md` |
 
 ## 7. 对照 Pi 的口径
 
