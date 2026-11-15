@@ -129,6 +129,20 @@ pub fn try_fix_truncated_json(input: &str) -> Option<String> {
     None
 }
 
+/// 判断一条消息是否为引擎注入的 user 消息（不是用户真实输入）。
+///
+/// 供前端展示层过滤：注入消息不渲染成用户气泡、不计入展示下标。否则
+/// MessagesSynced / 会话恢复把带注入消息的权威历史换入展示装配后，工具卡片
+/// 的 `msg_index` 会整体漂移——历史区成片显示「工具调用准备中…」
+/// （实测 2026-11-16：任务完成后向前翻聊天记录即此症状）。
+///
+/// 判定按新旧双轨：新数据带 [`ChatMessage::INJECTED_MARKER`] 标记
+/// （[`ChatMessage::user_injected`] 写入，随会话持久化）；旧会话存量消息
+/// 没有标记，退回按已知注入文本前缀识别（与 [`AgentLoop::is_agent_hint`] 同源）。
+pub fn is_agent_injected_user_message(m: &sinocode_models::types::ChatMessage) -> bool {
+    m.is_user_injected() || (m.role == "user" && AgentLoop::is_agent_hint(&m.content.as_text()))
+}
+
 /// 工具参数在流式传输中被截断/损坏、且无法安全修复时，回给模型的统一提示。
 ///
 /// 与 Pi `argumentsError` 同口径：明确告诉模型「是数据没传完，不是你漏传参数」，

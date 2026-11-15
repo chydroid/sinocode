@@ -338,9 +338,11 @@ impl AgentLoop {
             let mut saved = crate::session_tree::new_branch(branch.root_parent.clone(), tail);
             saved.summary = summary_text.clone();
             if let Some(text) = summary_text {
-                // Pi 语义：被放弃路径的摘要在新路径上可见（作为用户消息进入上下文）
+                // Pi 语义：被放弃路径的摘要在新路径上可见（作为用户消息进入上下文）。
+                // user_injected：前端展示层按标记过滤，不渲染成用户气泡、
+                // 不计入展示下标（否则卡片 msg_index 漂移）
                 self.messages
-                    .push(ChatMessage::user(format!("[分支摘要]\n{}", text)));
+                    .push(ChatMessage::user_injected(format!("[分支摘要]\n{}", text)));
                 summary_injected = true;
             }
             saved_branch_id = Some(saved.id.clone());

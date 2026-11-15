@@ -4595,6 +4595,86 @@ async fn restore_rebuilds_tool_cards_for_persisted_calls() {
     assert!(card.success);
     assert_eq!(card.result_full, "文件内容");
 }
+
+/// 2026-11-16 用户反馈回归：任务完成后向前翻历史出现成片「工具调用准备中…」。
+///
+/// 根因：core 注入的 user 消息（（系统提示）续跑包装 / Task Gate / 分支摘要等）
+/// 只存在于权威历史、实时装配里没有——MessagesSynced 整体替换后它们把
+/// `msg_index` 推后，工具卡片全部错位挂不上助手消息。展示口径必须跳过注入
+/// 消息（按 name 标记 + 存量文本前缀双轨识别）。
+#[test]
+fn rebuild_and_display_skip_agent_injected_users() {
+    let call_of = |id: &str| sinocode_models::types::ToolCall {
+        id: id.to_string(),
+        call_type: "function".to_string(),
+        function: sinocode_models::types::FunctionCall {
+            name: "read_file".to_string(),
+            arguments: "{\"path\":\"a.txt\"}".to_string(),
+        },
+    };
+    let mut app = test_app();
+    app.messages = vec![
+        sinocode_models::types::ChatMessage::user("读一下 a.txt"),
+        sinocode_models::types::ChatMessage::assistant_with_tools("", vec![call_of("call_1")]),
+        sinocode_models::types::ChatMessage::tool_result("call_1", "文件内容"),
+        // 引擎注入（新数据带 name 标记）：不得占展示下标
+        sinocode_models::types::ChatMessage::user_injected(
+            "（系统提示）用户回复【继续】不是新指令，而是要求你继续推进最初的目标任务。",
+        ),
+        sinocode_models::types::ChatMessage::user("继续"),
+        sinocode_models::types::ChatMessage::assistant_with_tools("", vec![call_of("call_2")]),
+        sinocode_models::types::ChatMessage::tool_result("call_2", "文件内容2"),
+        // 引擎注入（存量会话无标记，按文本前缀识别）
+        sinocode_models::types::ChatMessage::user(
+            "\n【Task Gate】仍有 1 个未完成任务（已完成 1/2）。",
+        ),
+    ];
+
+    // 展示下标：user=0, assistant=1, user继续=2, assistant=3（注入的两条不占位）
+    assert_eq!(app.display_message_count(), 4, "注入消息不得计入展示下标");
+    let texts: Vec<String> = app
+        .display_messages()
+        .map(|m| m.content.as_text())
+        .collect();
+    assert!(
+        !texts.iter().any(|t| t.contains("【Task Gate】")),
+        "注入消息不得渲染成用户气泡"
+    );
+
+    app.rebuild_tool_cards_from_messages();
+    let idx_of = |id: &str| {
+        app.tool_calls
+            .iter()
+            .find(|c| c.call_id == id)
+            .unwrap_or_else(|| panic!("卡片 {id} 应存在"))
+            .msg_index
+    };
+    assert_eq!(idx_of("call_1"), 1, "第一张卡挂在其 assistant 消息下");
+    assert_eq!(
+        idx_of("call_2"),
+        3,
+        "注入消息跳过后第二张卡必须仍与其 assistant 对齐（漂移即 4）"
+    );
+}
+
+/// 启动期版本检查结果只写入底栏提示；与当前版本同号视为无更新
+#[test]
+fn update_notice_sets_and_guards_same_version() {
+    let mut app = test_app();
+    app.handle_app_event(AppEvent::UpdateNotice {
+        version: "9.9.9".to_string(),
+    });
+    assert!(app.update_notice.is_some(), "新版本应写入底栏提示");
+
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    app.handle_app_event(AppEvent::UpdateNotice { version: current });
+    assert_eq!(
+        app.update_notice.as_deref(),
+        Some("9.9.9"),
+        "与当前版本同号不覆盖（竞态下可能拿到当前版本的 tag）"
+    );
+}
+
 /// 空正文增量（GLM 伴随工具调用发的 `content: ""`）不清空思考区；
 /// 非空正文 token 才表示思考阶段结束（2026-11-08 用户实测：一上来全是
 /// 工具调用、思考内容一闪即逝——空增量触发清空的根因）。

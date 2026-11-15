@@ -149,6 +149,10 @@ pub(crate) enum AppEvent {
     MessagesArchived(Vec<ChatMessage>),
     /// 本地斜杠命令的异步结果（保存/列表/撤销/诊断等），以系统通知入对话
     CommandNotice(String),
+    /// 启动期后台版本检查的结果：发现新版本。
+    ///
+    /// 只更新底栏最右端的常驻提示（「重启升级」），不弹窗、不打断输入。
+    UpdateNotice { version: String },
     /// `todo_write` 维护的任务清单快照（引擎归一后 core 会发 TaskSteps 事件）。
     ///
     /// 只更新 App 里的展示快照，供只读 `/todolist`（别名 `/todo`）查阅：
@@ -709,6 +713,11 @@ pub struct App {
     /// **不进对话历史**——复制/选区这类 UI 反馈不该污染发给模型的上下文。
     status_flash: Option<String>,
 
+    // ── 版本检查 ──
+    /// 启动期后台检查发现的最新版本号：底栏最右端常驻提示「重启升级」。
+    /// None = 已是最新 / 检查未完成 / 检查失败（静默，不打扰用户）。
+    update_notice: Option<String>,
+
     // ── 任务清单（todo_write）展示快照 ──
     /// 由 core 的 `AgentStreamEvent::TaskSteps` 回灌的只读快照：
     /// `steps` 是有序步骤描述，`current` 是已完成/进行中的步骤数（前 N 项）。
@@ -1064,6 +1073,7 @@ impl App {
             search_current: 0,
             search_overlay: None,
             status_flash: None,
+            update_notice: None,
             task_steps: Vec::new(),
             task_current: 0,
             last_osc_state: None,
@@ -1148,13 +1158,21 @@ impl App {
     /// 对话区可显示的消息迭代器：压缩归档在前，权威历史在后
     ///
     /// 只放 user/assistant：tool 结果由工具卡片承担，system（含压缩摘要）
-    /// 不进对话区。工具卡片的 `msg_index` 与这里 enumerate 出的下标同源，
-    /// 因此归档前缀追加在 `messages` 之前不会移动保留段的卡片位置。
+    /// 不进对话区；引擎注入的 user 消息（守卫提示/自动续跑/分支摘要等，
+    /// 见 [`sinocode_core::agent::is_agent_injected_user_message`]）同样不进——
+    /// 它们在权威历史里存在而实时装配里没有，若计入展示下标，MessagesSynced
+    /// 整体替换后所有卡片的 `msg_index` 都会漂移，历史区成片显示
+    /// 「工具调用准备中…」（实测 2026-11-16）。工具卡片的 `msg_index` 与这里
+    /// enumerate 出的下标同源，因此归档前缀追加在 `messages` 之前不会移动
+    /// 保留段的卡片位置。
     fn display_messages(&self) -> impl Iterator<Item = &ChatMessage> {
         self.archived_messages
             .iter()
             .chain(self.messages.iter())
-            .filter(|m| m.role == "user" || m.role == "assistant")
+            .filter(|m| {
+                matches!(m.role.as_str(), "user" | "assistant")
+                    && !sinocode_core::agent::is_agent_injected_user_message(m)
+            })
     }
 
     /// 展示用消息条数（`ToolCallStart` 给卡片算挂靠下标）
@@ -3972,6 +3990,13 @@ impl App {
             AppEvent::CommandNotice(text) => {
                 self.push_notice(&text);
             }
+            AppEvent::UpdateNotice { version } => {
+                // 与当前版本同号视为无更新（updater 比较过的才会发事件，这里
+                // 再防一道：检查请求与发布竞态时可能拿到等于当前版本的 tag）
+                if version.trim_start_matches('v') != env!("CARGO_PKG_VERSION") {
+                    self.update_notice = Some(version);
+                }
+            }
             AppEvent::TaskSteps { steps, current } => {
                 // 只回灌展示快照：todo_write 的状态权威在 core AgentLoop，
                 // 这里的赋值不触碰 messages/推理任务，查看动作零副作用。
@@ -4109,6 +4134,10 @@ impl App {
         let mut display_idx = 0usize;
         for m in &self.messages {
             if m.role != "user" && m.role != "assistant" {
+                continue;
+            }
+            // 与 display_messages 同口径：引擎注入的 user 消息不占展示下标
+            if sinocode_core::agent::is_agent_injected_user_message(m) {
                 continue;
             }
             let idx = display_idx;
@@ -5021,6 +5050,24 @@ pub async fn run_tui(
     // `@` 补全的目录扫描走 `spawn_blocking` 后台，完成后经该通道回推
     // `CompletionPoolReady`——注入后 `at_candidates_cached` 首扫不再阻塞主线程
     app.event_tx = Some(tx.clone());
+
+    // 启动期后台版本检查（一次性、5s 超时、静默失败）：发现新版本经
+    // UpdateNotice 回灌，底栏最右端常驻提示「重启升级」。不阻塞首帧。
+    {
+        let update_tx = tx.clone();
+        let current_version = env!("CARGO_PKG_VERSION").to_string();
+        tokio::spawn(async move {
+            let check = crate::updater::check_for_updates(&current_version);
+            // 双层 Result：外层是 5s 超时，内层是 anyhow 检查结果（失败静默）
+            if let Ok(Ok(Some(release))) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), check).await
+            {
+                let _ = update_tx.send(AppEvent::UpdateNotice {
+                    version: release.version,
+                });
+            }
+        });
+    }
 
     // 引擎归一 B4：输出回调不再由 TUI 自己装。core `build_engine` 在构造
     // AgentLoop 时把 executor.context().output_callback 设为发

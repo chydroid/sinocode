@@ -87,11 +87,17 @@ pub(super) fn build(app: &App, width: usize) -> ChatDocument {
     combine(&archived, live)
 }
 
-/// 展示消息条数（只数 user/assistant；与工具卡片 `msg_index` 同口径）
+/// 展示消息条数（只数 user/assistant；与工具卡片 `msg_index` 同口径）。
+///
+/// 引擎注入的 user 消息（守卫提示/自动续跑/分支摘要等）不占位：它们只存在于
+/// 权威历史，实时装配里没有，计入会让 MessagesSynced 替换后卡片下标漂移。
 pub(super) fn display_message_count_in(messages: &[ChatMessage]) -> usize {
     messages
         .iter()
-        .filter(|m| m.role == "user" || m.role == "assistant")
+        .filter(|m| {
+            matches!(m.role.as_str(), "user" | "assistant")
+                && !sinocode_core::agent::is_agent_injected_user_message(m)
+        })
         .count()
 }
 
@@ -104,6 +110,10 @@ pub(super) fn build_archived(app: &App, width: usize) -> ChatDocument {
     let mut display_idx = 0usize;
     for msg in &app.archived_messages {
         if msg.role != "user" && msg.role != "assistant" {
+            continue;
+        }
+        // 注入的 user 消息不占展示下标也不渲染（与 display_messages 同口径）
+        if sinocode_core::agent::is_agent_injected_user_message(msg) {
             continue;
         }
         push_message_rows(
@@ -138,6 +148,10 @@ pub(super) fn build_live_history(app: &App, width: usize, msg_index_base: usize)
     let mut display_idx = 0usize;
     for msg in &app.messages {
         if msg.role != "user" && msg.role != "assistant" {
+            continue;
+        }
+        // 注入的 user 消息不占展示下标也不渲染（与 display_messages 同口径）
+        if sinocode_core::agent::is_agent_injected_user_message(msg) {
             continue;
         }
         push_message_rows(

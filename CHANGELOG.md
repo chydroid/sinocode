@@ -6,6 +6,54 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.577] — 2026-11-16
+
+### 死循环护栏：命令族签名收敛，变体轮换不再隐身
+
+- **根因**（session_202611160101277690005 实测，01:01–01:08）：弱模型（dots3-note-prev）在
+  `git diff --stat` / `--stat -- <path>` / `--name-only` 三个变体间轮换空转 ~48 轮（45 次推理、
+  prompt 13.7k→56.3k），四套护栏全被绕过——executor Doom Loop 只认完全同参；churn 检测把
+  `run_command`（registry High 风险）整体排除且按完整命令聚合；run_loop 停滞计数签名一变即清零
+  （含 1/3 调用批次交替）；180s 无正文超时依赖的 is_pathological 从未为真。仅触发 1 次迟到 nudge，
+  靠用户手工终止。
+- **修复**：`tool_calls_signature` 收敛到命令族（首词+首个非旗标参数），批内去重、批间顺序无关；
+  `find_readonly_churn` 纳入 run_command 命令族计数；run_loop 停滞计数对「有后台任务在飞」豁免
+  （发布监控期合法轮询不再误触 180s 模型切换）；进度检查 nudge 改 system 角色。
+- **「继续」目标回溯加固**：同一会话 01:08 实测「继续」包装器注入的目标是 `"\n\n继续"` 而非最初
+  目标。`resolve_root_task_goal` 现跳过 `is_continuation_prompt` 口径消息、返回值 trim、
+  `is_agent_hint` 前缀扩充（`[系统提示` / `进度检查：` / `【Task Gate】` / `[分支摘要]` /
+  `请继续当前任务` / `你已达到最大迭代次数` 等）。
+- **验证**：7 个新单测（签名收敛/命令族/churn 聚合/回溯加固）+ workspace 全量门禁。
+
+### TUI：任务完成后翻历史不再出现成片「工具调用准备中…」
+
+- **根因**：core 注入的 user 消息（（系统提示）续跑包装 / Task Gate nudge / 分支摘要 /
+  `<prepare-next-turn-context>` / 自动续跑等）只存在于权威历史、实时装配里没有——
+  `MessagesSynced` 整体替换后它们把工具卡片的 `msg_index` 整体推后，历史区卡片全部错位，
+  助手消息找不到卡片即渲染占位行。
+- **修复**：注入消息带 `name="agent-injected"` 标记（`ChatMessage::user_injected`，7 个注入
+  站点全部改写，随会话持久化；存量旧会话回退按文本前缀识别
+  `is_agent_injected_user_message`）；TUI 五处展示下标口径（`display_messages` /
+  `rebuild_tool_cards_from_messages` / `display_message_count_in` / `build_archived` /
+  `build_live_history`）统一跳过注入消息——不再渲染成用户气泡，卡片下标稳定。
+- **验证**：`rebuild_and_display_skip_agent_injected_users` 回归（漂移即 4 的断言）。
+
+### TUI 交互微调
+
+- diff 卡片：`+`/`-` 号与代码之间留 4 个空格（原 1 个空格符号太贴内容易被看成代码）；
+  上下文行同步加宽到 6 空格保持代码列对齐，色条基准宽度同步；diff 块结束后补一个空行与
+  后续内容隔开。
+- 输入框：改为上下两条边框（不封闭），最左列固定「>」输入引导符；内容区几何经 Block padding
+  保持与旧版一致（光标/鼠标/占位提示坐标零改动）。
+- 底栏最右端：启动期后台版本检查（一次性、5s 超时、静默失败）发现新版本时常驻显示
+  「↑ 新版本 vX.Y.Z 可用 · 重启升级」。
+
+### 发布脚本
+
+- `publish.ps1` 提交步骤复用版本 bump 后采集的改动清单，不再提交时重新采集——防把并发会话
+  在构建期间落盘的未过门禁改动卷进 release 提交（v1.0.576 实测事故：8 个源文件被卷入 tag）；
+  迟到改动仅告警。
+
 ## [1.0.576] — 2026-11-15
 
 ### 运行时条目树（P4）：原位分支、确定性分支摘要与 `context_edit` 进主循环

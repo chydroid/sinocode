@@ -39,7 +39,9 @@ impl AgentLoop {
                     "你已达到最大迭代次数（{}轮），请立即收尾。{} 不要再调用工具。",
                     self.config.max_iterations, TASK_SUMMARY_INSTRUCTION
                 );
-                self.messages.push(ChatMessage::user(&nudge));
+                // user_injected：收尾提示是引擎注入，前端展示层按标记过滤，
+                // 不渲染成用户气泡、不计入展示下标
+                self.messages.push(ChatMessage::user_injected(&nudge));
                 // 回到 BuildingPrompt 让模型生成最终回复
                 self.transition_to(AgentState::BuildingPrompt, None);
                 return Ok(AgentState::BuildingPrompt);

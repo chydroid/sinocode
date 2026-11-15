@@ -965,8 +965,13 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) -> InputView {
             .add_modifier(Modifier::DIM),
         InputMode::Editing => Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM),
     };
+    // 上下两条边框、不封闭（2026-11-16 用户反馈）：左右边框去掉后，
+    // 最左列改放固定的「>」输入引导符（见下方 glyph 渲染）。
+    // padding(h:1) 代替原左右边框占位：内容区几何与旧版完全一致
+    // （文本从 area.x+1 起、折行宽度不变），光标/鼠标/占位提示坐标零改动。
     let input_block = Block::default()
-        .borders(Borders::ALL)
+        .borders(Borders::TOP | Borders::BOTTOM)
+        .padding(ratatui::widgets::Padding::horizontal(1))
         .border_style(match app.input_mode {
             InputMode::Normal => Style::default().fg(Color::DarkGray),
             InputMode::Editing => Style::default().fg(Color::Cyan),
@@ -1000,6 +1005,22 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) -> InputView {
         Paragraph::new(ratatui::text::Text::from(rows::borrow_rows(&viewport))).block(input_block);
 
     f.render_widget(input, area);
+
+    // 输入引导符：最左列固定的「>」（后画，盖住该列的任何残留）。
+    // 编辑态亮青色、普通态压暗；仅画内容首行——多行输入延续行留空即可。
+    let glyph_style = match app.input_mode {
+        InputMode::Editing => Style::default().fg(Color::Cyan),
+        InputMode::Normal => Style::default().fg(Color::DarkGray),
+    };
+    f.render_widget(
+        Paragraph::new(">").style(glyph_style),
+        Rect {
+            x: area.x,
+            y: input_area.y + 1,
+            width: 1,
+            height: 1,
+        },
+    );
 
     // 空输入时的框内占位提示：有内容即消失，不占边框也不与底栏重复。
     // 只在编辑态画——普通态不能打字，写「输入消息」会误导。
@@ -1214,7 +1235,7 @@ fn permission_bar_text(app: &App) -> String {
     format!(" {}", segs.join("  "))
 }
 
-/// 渲染快捷键提示栏
+/// 渲染快捷键提示栏（屏幕最后一行）
 fn render_shortcut_bar(f: &mut Frame, area: Rect, app: &App) {
     // 瞬时反馈（如「已复制」）优先占用提示栏；下次输入即被清除
     let shortcuts = match &app.status_flash {
@@ -1222,12 +1243,29 @@ fn render_shortcut_bar(f: &mut Frame, area: Rect, app: &App) {
         None => shortcut_bar_text(app),
     };
 
-    let paragraph = Paragraph::new(shortcuts).style(
-        Style::default()
-            .fg(Color::DarkGray)
-            .add_modifier(Modifier::DIM),
-    );
-    f.render_widget(paragraph, area);
+    let dim = Style::default()
+        .fg(Color::DarkGray)
+        .add_modifier(Modifier::DIM);
+    // 新版本提示固定在本行最右端：启动期后台检查发现新版本时显示，
+    // 提示用户重启升级（2026-11-16 用户反馈）。放不下（窄终端）时整段让位。
+    let notice = app
+        .update_notice
+        .as_deref()
+        .map(|v| format!("↑ 新版本 v{v} 可用 · 重启升级 "));
+    let line = match notice {
+        Some(right) if UnicodeWidthStr::width(right.as_str()) + 8 <= area.width as usize => {
+            let left_w = UnicodeWidthStr::width(shortcuts.as_str());
+            let right_w = UnicodeWidthStr::width(right.as_str());
+            let pad = (area.width as usize).saturating_sub(left_w + right_w);
+            Line::from(vec![
+                Span::styled(shortcuts, dim),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(right, Style::default().fg(Color::Cyan)),
+            ])
+        }
+        _ => Line::from(Span::styled(shortcuts, dim)),
+    };
+    f.render_widget(Paragraph::new(line), area);
 }
 
 /// 渲染 `/resume`（无参）会话选择器——居中模态覆盖层（Claude 同款）。

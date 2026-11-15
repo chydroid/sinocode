@@ -315,7 +315,8 @@ impl AgentLoop {
             if let Some(injected_context) =
                 result.additional_context.filter(|s| !s.trim().is_empty())
             {
-                self.messages.push(ChatMessage::user(format!(
+                // user_injected：hook 注入的上下文不是用户输入，前端展示层按标记过滤
+                self.messages.push(ChatMessage::user_injected(format!(
                     "<prepare-next-turn-context>\n{injected_context}\n</prepare-next-turn-context>"
                 )));
             }

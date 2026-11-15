@@ -163,7 +163,7 @@ pub(super) fn card_rows(
     // 折叠态受 DIFF_CLIP 预算限制；展开态 / `diff_full` 开关都放开到全部行。
     // `diff_full` 是 Diff 面板的全局开关（Ctrl+O 切换），与单卡展开态正交：
     // 它专门解的是「长 diff 被 DIFF_CLIP 折叠」，不影响非写文件类卡片。
-    push_change_diff(
+    let has_diff = push_change_diff(
         &mut rows,
         card,
         if expanded || diff_full {
@@ -172,6 +172,10 @@ pub(super) fn card_rows(
             DIFF_CLIP
         },
     );
+    if has_diff {
+        // diff 结束后空一行：+/- 内容与后续的参数行/结果正文/下一张卡片隔开
+        rows.push(CachedRow::empty());
+    }
 
     if !expanded {
         return rows;
@@ -226,9 +230,16 @@ pub(super) fn card_rows(
 /// 没有变更（无 diff 段且无统计）时一行都不加，非写文件类工具零开销。
 ///
 /// `max_lines`：折叠态用 `DIFF_CLIP` 控预算，展开态传 `usize::MAX` 显示全量。
-fn push_change_diff(rows: &mut Vec<CachedRow>, card: &super::ToolCallStatus, max_lines: usize) {
+///
+/// 返回是否实际渲染了 diff 段：调用方据此在块尾补一个空行，让 diff 与
+/// 后续内容（参数行/结果正文/下一张卡片）隔开（2026-11-16 用户反馈）。
+fn push_change_diff(
+    rows: &mut Vec<CachedRow>,
+    card: &super::ToolCallStatus,
+    max_lines: usize,
+) -> bool {
     if card.diff.is_empty() && card.diff_stats.is_none() {
-        return;
+        return false;
     }
 
     // 目标文件：优先参数里的 file_path（准确），回退到结果文本里的
@@ -288,7 +299,9 @@ fn push_change_diff(rows: &mut Vec<CachedRow>, card: &super::ToolCallStatus, max
         ),
     ]));
 
-    // 色条宽度：本段可见行里最宽的一行（含行号与符号列），封顶
+    // 色条宽度：本段可见行里最宽的一行（含行号与符号列），封顶。
+    // 基准里的 `+ 5` 是增删行标记列的贡献：标记串 " +    "/" -    " 共 6 字符，
+    // 行号段自带 1 个尾随空格，故基准按 prefix-1 记（旧 3 字符标记对应 + 2）。
     let shown = card.diff.len().min(max_lines);
     let bar_width = card
         .diff
@@ -297,7 +310,7 @@ fn push_change_diff(rows: &mut Vec<CachedRow>, card: &super::ToolCallStatus, max
         .map(|dl| {
             DIFF_NO_WIDTH
                 + 1
-                + 2
+                + 5
                 + UnicodeWidthStr::width(textutil::strip_ansi(&dl.content).as_str())
         })
         .max()
@@ -315,11 +328,13 @@ fn push_change_diff(rows: &mut Vec<CachedRow>, card: &super::ToolCallStatus, max
                     .line_no
                     .map(|n| format!("{n:>DIFF_NO_WIDTH$} "))
                     .unwrap_or_else(|| " ".repeat(DIFF_NO_WIDTH + 1));
-                let marker = if added { " + " } else { " - " };
+                // +/- 号与代码之间留 4 个空格：单空格时符号太贴内容，
+                // 容易被看成代码的一部分（2026-11-16 用户反馈）
+                let marker = if added { " +    " } else { " -    " };
                 // 补空格让色条铺满统一宽度：多 span 行里补齐必须落在
                 // 带底色的 span 上，否则条形会在内容末尾断掉
                 let pad = bar_width.saturating_sub(
-                    DIFF_NO_WIDTH + 1 + 2 + UnicodeWidthStr::width(content.as_str()),
+                    DIFF_NO_WIDTH + 1 + 5 + UnicodeWidthStr::width(content.as_str()),
                 );
                 // 内容按目标文件语言高亮：前景跟 token 走，底色仍是绿/红色条
                 let mut toks: Vec<(Tok, String)> = Vec::new();
@@ -377,7 +392,8 @@ fn push_change_diff(rows: &mut Vec<CachedRow>, card: &super::ToolCallStatus, max
                 };
                 rows.push(CachedRow::of(vec![
                     (Style::default().fg(Color::DarkGray), no),
-                    (style, format!("   {content}")),
+                    // 6 空格与增删行标记列（" +    "）对齐，代码列上下不错位
+                    (style, format!("      {content}")),
                 ]));
             }
         }
@@ -395,12 +411,13 @@ fn push_change_diff(rows: &mut Vec<CachedRow>, card: &super::ToolCallStatus, max
                     .fg(Color::DarkGray)
                     .add_modifier(Modifier::ITALIC),
                 format!(
-                    "   …（diff 共 {} 行，已截断显示前 {shown} 行，展开卡片看完整结果）",
+                    "      …（diff 共 {} 行，已截断显示前 {shown} 行，展开卡片看完整结果）",
                     card.diff.len()
                 ),
             ),
         ]));
     }
+    true
 }
 
 #[cfg(test)]
@@ -564,6 +581,100 @@ mod tests {
         );
         assert!(joined.contains("let x = 1;"), "删除行入 diff 段: {joined}");
         assert!(joined.contains("let y = 1;"), "新增行入 diff 段: {joined}");
+    }
+
+    /// 2026-11-16 用户反馈：+/- 号与代码之间必须留 4 个空格——单空格时符号
+    /// 太贴内容，容易被看成代码本身。上下文行同样加宽到 6 空格保持列对齐。
+    #[test]
+    fn diff_marker_has_four_spaces_and_context_aligns() {
+        let mut c = card("edit_file", r#"{"file_path": "/tmp/a.rs"}"#);
+        c.completed = true;
+        c.success = true;
+        c.result_full = "文件: /tmp/a.rs".to_string();
+        c.file_path = Some("/tmp/a.rs".to_string());
+        c.diff = vec![
+            diff_line(Some(3), super::super::DiffLineType::Context, "fn main() {}"),
+            diff_line(Some(4), super::super::DiffLineType::Added, "let y = 1;"),
+            diff_line(Some(3), super::super::DiffLineType::Removed, "let x = 1;"),
+        ];
+        c.diff_stats = Some((1, 1));
+
+        let rows = card_rows(&c, true, false, false);
+        let added_row = rows
+            .iter()
+            .find(|r| text_of(r).contains("let y = 1;"))
+            .expect("新增行应渲染");
+        let added_text = text_of(added_row);
+        assert!(
+            added_text.contains(" +    let y = 1;"),
+            "+/‑ 号后必须跟 4 个空格: {added_text:?}"
+        );
+        let removed_row = rows
+            .iter()
+            .find(|r| text_of(r).contains("let x = 1;"))
+            .expect("删除行应渲染");
+        assert!(
+            text_of(removed_row).contains(" -    let x = 1;"),
+            "- 号后必须跟 4 个空格: {:?}",
+            text_of(removed_row)
+        );
+        // 上下文行：6 空格 = 标记列宽度，代码列与增删行对齐
+        let ctx_row = rows
+            .iter()
+            .find(|r| text_of(r).contains("fn main() {}"))
+            .expect("上下文行应渲染");
+        assert!(
+            text_of(ctx_row).contains("      fn main() {}"),
+            "上下文行代码列须与增删行对齐: {:?}",
+            text_of(ctx_row)
+        );
+    }
+
+    /// 2026-11-16 用户反馈：diff 块结束后要有一个空行与后续内容隔开
+    #[test]
+    fn diff_block_ends_with_blank_row() {
+        let mut c = card("write_file", r#"{"file_path": "/tmp/a.rs"}"#);
+        c.completed = true;
+        c.success = true;
+        c.result_full = "成功写入文件: /tmp/a.rs".to_string();
+        c.file_path = Some("/tmp/a.rs".to_string());
+        c.diff = vec![diff_line(
+            Some(1),
+            super::super::DiffLineType::Added,
+            "hello",
+        )];
+        c.diff_stats = Some((1, 0));
+
+        // 折叠态：diff 是卡片最后一段，末行必须是空行
+        let collapsed = card_rows(&c, false, false, false);
+        assert!(
+            text_of(collapsed.last().unwrap()).trim().is_empty(),
+            "折叠态 diff 末尾应有空行: {:?}",
+            collapsed.last().unwrap()
+        );
+
+        // 展开态：diff 与参数行之间也要隔开
+        let expanded = card_rows(&c, true, false, false);
+        let diff_end = expanded
+            .iter()
+            .position(|r| text_of(r).contains("hello"))
+            .expect("diff 行应渲染");
+        assert!(
+            text_of(&expanded[diff_end + 1]).trim().is_empty(),
+            "diff 块结束后应紧跟空行: {:?}",
+            expanded.get(diff_end + 1)
+        );
+
+        // 非 diff 卡片不受影响：末尾不额外加空行（read_file 无 diff 段）
+        let mut plain = card("read_file", r#"{"path":"a.txt"}"#);
+        plain.completed = true;
+        plain.success = true;
+        let collapsed_plain = card_rows(&plain, false, false, false);
+        assert_eq!(
+            collapsed_plain.len(),
+            1,
+            "无 diff 的折叠卡仍只有一行（头行）"
+        );
     }
 
     /// §9.20：diff 段超 DIFF_CLIP 行截断 + 提示

@@ -1956,7 +1956,8 @@ impl AgentLoop {
             .send(AgentStreamEvent::Warning(warning_text))
             .await;
 
-        self.messages.push(ChatMessage::user(&prompt));
+        // user_injected：输出异常恢复提示是引擎注入，前端展示层按标记过滤
+        self.messages.push(ChatMessage::user_injected(&prompt));
         Ok(true)
     }
 }

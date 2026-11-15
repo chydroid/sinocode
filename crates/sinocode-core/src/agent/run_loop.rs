@@ -189,6 +189,15 @@ impl AgentLoop {
             || t.starts_with("(系统提示)")
             || t.starts_with("[系统提示")
             || t.starts_with("进度检查：")
+            // v1.0.577：其余引擎注入类 user 消息的文本特征——新数据由
+            // ChatMessage::user_injected 的 name 标记承载，这里只兜历史存量
+            // （标记上线之前的旧会话恢复后仍按文本识别）
+            || t.starts_with("请继续当前任务")
+            || t.starts_with("你已达到最大迭代次数")
+            || t.starts_with("【Task Gate】")
+            || t.starts_with("[分支摘要]")
+            || t.starts_with("<prepare-next-turn-context>")
+            || t.starts_with("[Text Loop Recovery]")
     }
 
     /// 向上回溯，找出"继续"背后真正的用户目标任务。
@@ -669,7 +678,9 @@ impl AgentLoop {
             // 向上回溯"继续"背后的真正目标任务（跳过连续的"继续"与系统提示）。
             if let Some(real_goal) = self.resolve_root_task_goal() {
                 if let Some(hint) = self.continue_goal_directive(&real_goal) {
-                    self.messages.push(ChatMessage::user(hint));
+                    // user_injected：前端展示层跳过注入消息——否则 MessagesSynced
+                    // 换入权威历史后，它会把工具卡片 msg_index 整体后移一格
+                    self.messages.push(ChatMessage::user_injected(hint));
                 }
             }
         }
@@ -833,7 +844,8 @@ impl AgentLoop {
                         "[auto-continue] Agent 连续 {}s 无正文输出且无工具活动，自动注入「继续」续跑（第 {}/{} 次）",
                         inactivity_secs, auto_continue_nudges, MAX_AUTO_CONTINUE_NUDGES
                     );
-                    self.messages.push(ChatMessage::user("请继续当前任务。"));
+                    self.messages
+                        .push(ChatMessage::user_injected("请继续当前任务。"));
                     last_activity_instant = std::time::Instant::now();
                     continue;
                 }

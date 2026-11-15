@@ -75,7 +75,8 @@ impl AgentLoop {
             self.state.task_gate_react_count, MAX_TASK_GATE_REACT, incomplete_count, total
         );
 
-        self.messages.push(ChatMessage::user(&nudge));
+        // user_injected：Task Gate nudge 是引擎注入，前端展示层按标记过滤
+        self.messages.push(ChatMessage::user_injected(&nudge));
         true
     }
 

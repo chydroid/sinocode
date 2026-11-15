@@ -519,6 +519,31 @@ impl ChatMessage {
         }
     }
 
+    /// `agent-injected` 标记的取值：引擎注入的 user 消息（守卫提示/自动续跑/
+    /// 分支摘要等），不是用户真实输入。
+    ///
+    /// 前端展示层据此过滤：注入消息不渲染成用户气泡，也不计入展示下标——
+    /// 否则 MessagesSynced 用权威历史整体替换展示装配后，工具卡片的
+    /// `msg_index` 会整体漂移（实测 2026-11-16：任务结束后翻历史出现大量
+    /// 「工具调用准备中…」占位）。
+    pub const INJECTED_MARKER: &str = "agent-injected";
+
+    /// 创建引擎注入的 user 消息（标记 [`Self::INJECTED_MARKER`]）。
+    ///
+    /// 仅用于 core 写入 `self.messages` 的注入类提示；用户真实输入一律走
+    /// [`Self::user`]。
+    pub fn user_injected(content: impl Into<String>) -> Self {
+        Self {
+            name: Some(Self::INJECTED_MARKER.to_string()),
+            ..Self::user(content)
+        }
+    }
+
+    /// 该消息是否为引擎注入的 user 消息（按 `name` 标记判定）
+    pub fn is_user_injected(&self) -> bool {
+        self.role == "user" && self.name.as_deref() == Some(Self::INJECTED_MARKER)
+    }
+
     /// 创建系统消息
     pub fn system(content: impl Into<String>) -> Self {
         Self {
