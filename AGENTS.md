@@ -136,6 +136,12 @@ cd gui && npx playwright install chromium && npm run test:e2e
   **注释掉的代码行仍含 needle**，摘接线做负向验证时必须整行删除。
   新增门禁只扫 `git ls-files` 已跟踪文件——新文件必须先 `git add` 再跑门禁，
   否则计数缺文件、minFiles 假失败/假通过（本轮实测）。
+  **needle 必须与实际调用点的书写一致**：`runtime_entry_tree(&session)` 与
+  `runtime_entry_tree(session)` 因一个 `&` 就差一个文件（本轮实测）；
+  needle 取值时宁可短到只含函数名，也不要盯着某一处的实参写法。
+  **同一文件内的多处调用点用 `minHits` 而非 `minFiles`**：`minFiles` 按文件
+  计数，两条落盘路径都在 `session_store/mod.rs` 时永远无法表达「两处都要有」
+  （本轮 `empty-session-tree-guard` 实测）。
 
 - 运行时条目树（P4）**投影只在请求构建时生效，`messages` 永远保存原始历史**：
   `AgentLoop.entry_tree`（`session_tree.rs`）持有非活动分支（`OffPathBranch`）
@@ -143,6 +149,12 @@ cd gui && npx playwright install chromium && npm run test:e2e
   （step_infer 路由/直连 + tool_execution 续写）应用删除/替换，tool 结果与
   带 tool_calls 的 assistant 移除时降级为占位符保 API 配对。压缩/rewind/
   checkpoint/UI/导出全部看原始数据，不要把投影结果写回 `self.messages`。
+  **宿主保存/恢复必须成对**：`/save`、退出自动保存统一经 `runtime_entry_tree()`
+  取树（不能沿用 existing 的旧值，`/clear` 后必须写 `None` 覆盖），`/resume`
+  重建引擎后必须 `set_entry_tree`。只做一半的结果是「保存了但读不回」或
+  「读回了但是旧树」，两种都表现为重启后分支消失。
+  **分支绝不自动删除**：压缩重写消息链可能摘要掉分支点，此时分支不可切回，
+  由 `/tree` 标注「⚠ 分支点已不在当前路径」+ 压缩后 warn 日志暴露，不做修剪。
   切换分支的确定性摘要走 `ContextManager::generate_branch_summary`（无 LLM）；
   分支/编辑随 `SessionData.entry_tree` 持久化（`OffPathBranch.messages` 也走
   `serialize_messages_with_ids` 钩子——默认 serde 会丢 id），恢复时分支消息 id
@@ -168,7 +180,7 @@ cd gui && npx playwright install chromium && npm run test:e2e
 | `<deferred_tools>` 静态索引 / `search_tools` 只在有 MCP 时注册 | 均为**有意设计**：前者保 Tier1 前缀字节稳定，后者不给基线会话增加工具负担。改成动态检索会动到所有会话的 prompt cache，需独立立项 | `registry/mod.rs:283, 826` |
 | 依赖逐项 exact-pin | **有意不做**：caret 范围便于接收兼容安全补丁，精确版本由入库的 `Cargo.lock` / `package-lock.json` 固定；CI 用 `--locked`（禁 `--no-deps`）+ `npm ci` + rustsec audit 保证可复现 | `SECURITY.md` §4、`ci.yml` 的 deps job |
 | `ProtocolEvent::ToolProgress` 零生产调用 | **不是死代码，不要接线到 `run_command`**：整套 `ProtocolEvent` 是 SDK 开放交换格式（仅 `lib.rs` 导出 + 协议单测），运行时流是 `AgentStreamEvent`，已有 `CommandOutput` 逐行流式输出，等价于 Pi `tool_execution_update`。headless 忽略它是「刻意保持 wire 稳定」的显式决定。把两套协议混接会造假接线 | `protocol.rs:499`、`agent/mod.rs:1225`、`headless_adapter.rs:195` |
-| ~~`context_edit` 运行时化~~ | **已接线**（2026-11-15，P4）：运行时条目树落地——`AgentLoop.entry_tree`（`session_tree.rs`）持非活动分支与追加式编辑；`branch_at`（原位分支，配对安全复用 rewind 语义）/`switch_branch`（切换 + 确定性分支摘要注入）/`context_edit`（按稳定 id 删除/替换，分支相对锚点）；投影在 3 个请求构造点生效，tool 配对目标降级占位符。随 `SessionData.entry_tree` 持久化（id 防碰撞重派生），JSONL 导出树形（Pi v2 兼容）+ meta 保真往返。CLI `/branch` `/tree` `/checkout` `/context-edit`（别名 `/branches` `/co` `/edit-ctx`）。39 条契约中 8 条专属、2 条负向实证（投影摘除 + 恢复摘除）。**边界**：`/rewind` 仍是销毁式截断（保留一步 undo），未改为树语义；GUI 无条目树 UI（core API 已就绪）；子代理/辅助调用不挂投影；目标被压缩摘要掉后编辑自然失活 | `session_tree.rs`、`agent/entry_tree.rs`、`session.rs`、`session_entry_log.rs`、`repl/status.rs` |
+| ~~`context_edit` 运行时化~~ | **已接线**（2026-11-15，P4）：运行时条目树落地——`AgentLoop.entry_tree`（`session_tree.rs`）持非活动分支与追加式编辑；`branch_at`（原位分支，配对安全复用 rewind 语义）/`switch_branch`（切换 + 确定性分支摘要注入）/`context_edit`（按稳定 id 删除/替换，分支相对锚点）；投影在 3 个请求构造点生效，tool 配对目标降级占位符。随 `SessionData.entry_tree` 持久化（id 防碰撞重派生），JSONL 导出树形（Pi v2 兼容）+ meta 保真往返。CLI `/branch` `/tree` `/checkout` `/context-edit`（别名 `/branches` `/co` `/edit-ctx`）。44 条契约中 14 条专属、5 条负向实证。**宿主持久化闭环（同日补齐）**：`runtime_entry_tree()` 统一供 `/save` 与退出自动保存取树，`resume_session_into` 恢复树（此前只恢复 messages，重启后分支全丢）；空会话保存时清树（TUI `/clear` 后保存不再留不可达分支）。**`/rewind` 已树化**：回滚前留快照，回滚后按消息身份公共前缀把被丢弃的尾部存为可切换分支（同一位置去重），文件回退仍由 `rewind_undo_snapshot` 负责。**剩余边界**：GUI 无条目树 UI（core API 与持久化已就绪）；子代理是独立会话（system + 任务描述，不继承父历史），**不挂投影是刻意边界**；压缩重写消息链可能摘要掉分支点 → 分支不可切回，`/tree` 标注「⚠ 分支点已不在当前路径」且压缩后打 warn，分支**绝不自动删除**；TUI 不持有 `AgentLoop`，无分支命令 | `session_tree.rs`、`agent/entry_tree.rs`、`session.rs`、`session_entry_log.rs`、`slash/session.rs`、`repl/status.rs` |
 | ~~消息稳定 id / 会话存储迁移~~ | **已接线并补齐运行时重写路径**（2026-11-15，v1.0.575 后）：新构造器发 uuid、旧会话确定性回填（`ensure_message_ids`），协议 Serialize 不输出 id（wire 零变化），会话 JSON / 镜像 / 快照 / rewind 快照经持久化钩子注入，导出条目 id 取 `msg.id`。**整段重写也不丢 id**：压缩三路走 `carry_over_message_ids`（尾部未改动消息继承原 id、新消息即时 uuid），检查点快照走共用 `conversation_snapshot_json`。32 条接线契约中 5 条专属且逐条负向实证；旧会话兼容回放、跨进程稳定、provider wire 不含 id、压缩/rewind/checkpoint 保 id 均有测试 | `types.rs`、`session_store/mod.rs`、`session.rs`、`jsonl_mirror.rs`、`session_entry_log.rs`、`message_rewind.rs`、`agent/mod.rs` |
 | `Scheduler::evaluate_all` / `should_wake` / `sleep_remaining_ms` / `failed_dependencies` 零外部调用 | **不是「未接线的调度循环」，禁止为接线而接线**：规划 M4 明确定义 `Scheduler` 是只读派生视图 API；`run_loop.rs` 的 task 接线只 emit `AgentRun` 事件，项目**没有可执行任务队列**。硬接进轮次边界只会变成「调用后丢结果」的空调用（§1 明令禁止）。`evaluate` 已被 `consume.rs` 生产消费 | `task/sched.rs:10-14,118`、`agent/run_loop.rs:325`、`task/consume.rs:105` |
 | ~~provider 级观测钩子~~ | **已接线**（2026-11-15，v1.0.575 后）：`HookEvent::ProviderRequest/Response` 只读 Observer，两条推理路径各接一对请求/响应，24 条接线契约中 4 条专属且经三条负向实证。**边界**：core 拿不到 HTTP headers/status，刻意不开放 header 改写；goal_gate / review / digest / 连通性探测等辅助调用未覆盖，不宣称完整；stdout wire 未变 | `docs/sdk.md` §4、`agent/hooks_sandbox.rs`、`scripts/check-wiring.ps1` |

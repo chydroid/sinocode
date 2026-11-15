@@ -22,9 +22,16 @@
   保真往返，顺序为分支/摘要 → 活动链 → context_edit（parent=活动叶子），顺序错了活动路径
   投影就走偏。
 - **CLI**：`/branch` `/tree` `/checkout` `/context-edit`（别名 `/branches` `/co` `/edit-ctx`）。
-- **边界**：`/rewind` 仍是销毁式截断（保留一步 undo），未改为树语义；GUI 无条目树 UI（core
-  API 已就绪）；子代理（run_single）与 goal_gate/review 等辅助调用不挂投影；目标被压缩摘要
-  掉后编辑自然失活。
+- **`/rewind` 树化**：回滚前留对话快照，回滚后按消息身份公共前缀把被丢弃的尾部存为可切换
+  分支（同一位置去重）；文件回退仍由 `rewind_undo_snapshot` 负责——回滚走错一步不再永久
+  丢历史。
+- **宿主持久化闭环**：`runtime_entry_tree()` 统一供 `/save` 与退出自动保存取树，
+  `resume_session_into` 在重建引擎后恢复树（此前只恢复 messages，重启后分支全丢）；空会话
+  保存时清树（TUI `/clear` 后不再留下不可达分支）。
+- **边界**：GUI 无条目树 UI（core API 与持久化已就绪）；子代理是独立会话（system + 任务
+  描述，不继承父历史），不挂投影是刻意边界；压缩重写消息链可能摘要掉分支点 → 分支不可切
+  回，`/tree` 标注「⚠ 分支点已不在当前路径」并打 warn，分支绝不自动删除；TUI 不持有
+  `AgentLoop`，无分支命令。
 
 ### 消息稳定 id 与会话存储迁移
 

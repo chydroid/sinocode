@@ -493,7 +493,7 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
                     title,
                     session.messages.clone(),
                     session.current_context_snapshot().await,
-                    crate::slash::session::runtime_entry_tree(&session),
+                    crate::slash::session::runtime_entry_tree(session),
                     sinocode_core::session::SessionStatus::Completed,
                 );
                 match store.save_data(&session_data).await {

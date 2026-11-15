@@ -239,6 +239,7 @@ impl ReplSession {
                 }
             };
 
+            let branches_before = al.list_branches().len();
             match al.rewind_checkpoint(steps).await {
                 Ok(result) => {
                     println!("✅ 回滚成功!");
@@ -255,6 +256,18 @@ impl ReplSession {
                         }
                     }
                     println!("  对话历史恢复到 {} 条消息", result.restored_message_count);
+                    // P4：被回滚的对话尾部已存入条目树（不再永久丢弃）
+                    if al.list_branches().len() > branches_before {
+                        if let Some(b) = al.list_branches().last() {
+                            let short = &b.id[..b.id.len().min(8)];
+                            println!(
+                                "  被回滚的 {} 条消息已存入分支 {}（/checkout {} 可切回）",
+                                b.messages.len(),
+                                short,
+                                short
+                            );
+                        }
+                    }
 
                     // 同步 AgentLoop 的对话历史到 ReplSession
                     self.messages = al.messages().to_vec();

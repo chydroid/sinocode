@@ -223,6 +223,7 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 println!("  /init             生成 SINOCODE.md 项目指令初稿");
                 println!("  /status           显示当前状态");
                 println!("  /rewind [n|last]  回滚到指定检查点（默认回滚上一个）");
+                println!("                   被回滚的对话不会丢：存入分支，用 /checkout 切回");
                 println!("  /undo             撤销最近一次写操作（细粒度）");
                 println!("  /redo             重做最近一次被撤销的操作");
                 println!("  /checkpoints      列出所有检查点");

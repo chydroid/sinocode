@@ -467,7 +467,11 @@ mod tests {
         a.id = None;
         let mut b = msg("y", "user", "q1");
         b.id = None;
-        assert_eq!(common_prefix_len(&[a.clone()], &[b]), 1, "都缺 id 时按正文判等");
+        assert_eq!(
+            common_prefix_len(&[a.clone()], &[b]),
+            1,
+            "都缺 id 时按正文判等"
+        );
         let mut c = msg("z", "user", "q2");
         c.id = None;
         assert_eq!(common_prefix_len(&[a], &[c]), 0);

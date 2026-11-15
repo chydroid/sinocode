@@ -1803,7 +1803,7 @@ pub(crate) fn handle_help() -> anyhow::Result<()> {
     println!("  /recap           生成会话回顾摘要");
     println!("  /status          显示状态");
     println!("  /clear           清空对话");
-    println!("  /rewind [n|last] 回滚到指定检查点");
+    println!("  /rewind [n|last] 回滚到指定检查点（被回滚的对话会存入分支，可 /checkout 切回）");
     println!("  /branch <n|last> 在指定消息处开分支（保留后缀可切换）");
     println!("  /tree            查看分支与上下文编辑");
     println!("  /checkout <ID>   切换到指定分支");

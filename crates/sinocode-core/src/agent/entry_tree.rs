@@ -724,7 +724,10 @@ mod tests {
         assert_eq!(branches[0].messages.len(), 2);
         assert_eq!(branches[0].messages[0].id.as_deref(), Some("u2"));
         assert!(
-            branches[0].summary.as_deref().is_some_and(|s| !s.is_empty()),
+            branches[0]
+                .summary
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()),
             "分支应带确定性摘要"
         );
 

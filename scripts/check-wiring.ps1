@@ -264,6 +264,33 @@ $contracts = @(
     @{
         id = 'entry-tree-cli-context-edit'; needle = 'context_edit_command('; minFiles = 2
         note = '/context-edit 分发臂与处理方法必须成对存在'
+    },
+    @{
+        # 宿主落盘：`/save` 与退出自动保存都必须带运行时树，否则 `/branch`
+        # `/context-edit` 只在内存里，重启即丢
+        id = 'host-session-tree-persist'; needle = 'runtime_entry_tree('; minFiles = 2
+        note = 'build_session_data 的树参数由 slash/session.rs 的 runtime_entry_tree() 提供，/save 与退出自动保存两处都须传（调用点写法略有差异，按函数名计文件数）；漏一处则该路径保存后分支消失'
+    },
+    @{
+        # 宿主恢复：`/resume` 重建引擎后必须把树装回去
+        id = 'host-session-tree-restore'; needle = 'al.set_entry_tree(tree)'; minFiles = 1
+        note = 'resume_session_into 重建 AgentLoop 后必须 set_entry_tree；只恢复 messages 会让分支不可切换、编辑不再投影'
+    },
+    @{
+        # 保存守卫：空活动路径不得保留条目树（TUI /clear 后保存会留下不可达分支）。
+        # 两处都在 session_store/mod.rs，按命中行数计。
+        id = 'empty-session-tree-guard'; needle = 'data.entry_tree = None;'; minHits = 2
+        note = 'save_data_locked 与 save_with_messages 两条落盘路径都要清空空会话的树；只清一条会让另一条写出不可达分支'
+    },
+    @{
+        # /rewind 树化：回滚丢弃的尾部必须进条目树
+        id = 'rewind-tail-to-branch'; needle = 'preserve_rewound_tail(&before_messages)'; minFiles = 1
+        note = 'rewind_checkpoint 在替换/截断 messages 前 clone 快照，回滚后按公共前缀把尾部存为分支；漏了则回滚仍永久丢历史'
+    },
+    @{
+        # 孤立分支必须对用户可见（压缩摘要掉分支点后 /checkout 才报错太晚）
+        id = 'branch-reachability-visible'; needle = 'is_branch_reachable(b)'; minFiles = 1
+        note = 'CLI /tree 用 is_branch_reachable 标注「分支点已不在当前路径」；只报错不标注会让用户以为分支还在'
     }
 )
 
@@ -274,16 +301,23 @@ $productionFiles = @($sourceFiles | Where-Object {
 $contractFailures = [System.Collections.Generic.List[string]]::new()
 foreach ($contract in $contracts) {
     $needle = $contract.needle
+    $hits = 0
     $hitFiles = @($productionFiles | Where-Object {
-            $hit = $false
+            $fileHit = $false
             foreach ($line in $fileLines[$_]) {
-                if ($line.Contains($needle)) { $hit = $true; break }
+                if ($line.Contains($needle)) { $hits++; $fileHit = $true }
             }
-            $hit
+            $fileHit
         })
-    if ($hitFiles.Count -lt $contract.minFiles) {
+    # minHits：同一文件内的多处调用点（例如两条落盘路径都在 session_store/mod.rs），
+    # 按文件计数的 minFiles 无法表达「两处都要有」；显式声明时按命中行数计。
+    $byHits = $contract.ContainsKey('minHits')
+    $required = if ($byHits) { $contract.minHits } else { $contract.minFiles }
+    $actual = if ($byHits) { $hits } else { $hitFiles.Count }
+    if ($actual -lt $required) {
+        $unit = if ($byHits) { '处命中' } else { '个生产文件含' }
         $contractFailures.Add(
-            "  - $($contract.id): 期望 >= $($contract.minFiles) 个生产文件含 '$needle'，实测 $($hitFiles.Count)。$($contract.note)"
+            "  - $($contract.id): 期望 >= $required $unit '$needle'，实测 $actual。$($contract.note)"
         )
     }
 }

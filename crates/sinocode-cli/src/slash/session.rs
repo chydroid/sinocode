@@ -267,3 +267,105 @@ pub(crate) async fn handle_export_session(session: &ReplSession, args: &str) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sinocode_core::session_tree::{OffPathBranch, RuntimeEntryTree};
+    use sinocode_models::types::ChatMessage;
+
+    fn tree_with_branch(anchor: &str) -> RuntimeEntryTree {
+        RuntimeEntryTree {
+            branches: vec![OffPathBranch {
+                id: "b1".into(),
+                root_parent: anchor.into(),
+                messages: vec![ChatMessage::user("分支消息")],
+                summary: Some("摘要".into()),
+                created_at_ms: 1,
+            }],
+            edits: Vec::new(),
+        }
+    }
+
+    fn data_with(tree: Option<RuntimeEntryTree>) -> sinocode_core::session_store::SessionData {
+        sinocode_core::session_store::SessionData {
+            id: "s1".into(),
+            title: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            status: sinocode_core::session::SessionStatus::Completed,
+            config: sinocode_core::session::SessionConfig::default(),
+            messages: vec![ChatMessage::user("q")],
+            snapshots: Vec::new(),
+            snapshot_index: 0,
+            events: None,
+            parent_session_id: None,
+            agent_loop_state: None,
+            model: None,
+            interrupt_reason: None,
+            context_snapshot: None,
+            iteration_count: 0,
+            tool_call_decisions: std::collections::HashMap::new(),
+            rewind_undo_snapshot: None,
+            task_events: Vec::new(),
+            entry_tree: tree,
+            project_root: None,
+        }
+    }
+
+    /// 新建会话：运行时树必须写进 SessionData（否则 `/branch` 重启即丢）
+    #[test]
+    fn build_session_data_carries_runtime_tree_for_new_session() {
+        let data = build_session_data(
+            None,
+            "s1".into(),
+            Some("标题".into()),
+            vec![ChatMessage::user("q")],
+            None,
+            Some(tree_with_branch("u1")),
+            sinocode_core::session::SessionStatus::WaitingForUser,
+        );
+        let tree = data.entry_tree.expect("新建会话也必须携带条目树");
+        assert_eq!(tree.branches.len(), 1);
+        assert_eq!(tree.branches[0].root_parent, "u1");
+    }
+
+    /// 已有会话：运行时树必须**覆盖**旧值，不能沿用 existing 里的树
+    #[test]
+    fn build_session_data_overwrites_existing_tree() {
+        let existing = data_with(Some(tree_with_branch("old-anchor")));
+        let data = build_session_data(
+            Some(existing),
+            "s1".into(),
+            None,
+            vec![ChatMessage::user("q")],
+            None,
+            Some(tree_with_branch("new-anchor")),
+            sinocode_core::session::SessionStatus::WaitingForUser,
+        );
+        assert_eq!(
+            data.entry_tree.unwrap().branches[0].root_parent,
+            "new-anchor",
+            "新树必须覆盖 existing 的旧树"
+        );
+    }
+
+    /// `/clear` 后运行时树为空：传 None 必须清掉落盘的旧树（不能“复活”）
+    #[test]
+    fn build_session_data_none_clears_existing_tree() {
+        let existing = data_with(Some(tree_with_branch("u1")));
+        let data = build_session_data(
+            Some(existing),
+            "s1".into(),
+            None,
+            vec![ChatMessage::user("q")],
+            None,
+            None,
+            sinocode_core::session::SessionStatus::WaitingForUser,
+        );
+        assert!(
+            data.entry_tree.is_none(),
+            "运行时树为空时必须清空落盘旧树（/clear 语义）"
+        );
+    }
+}
