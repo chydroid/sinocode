@@ -425,8 +425,19 @@ if ($WhatIf) {
   # 提交与 tag——这些改动从未跑过质量门。多 Agent 共享工作树是常态（AGENTS.md §4），
   # 构建「开始后」才出现的改动一律留给下一个版本。
   $stagePaths = @($changed)
+  # Cargo.lock 是版本 bump 的确定性产物（workspace 成员版本号在质量门/构建的
+  # 第一次 cargo 调用时被重解析，必然晚于步骤 3 的清单采集）——必须随 release
+  # 提交，否则 tag 上的 tree 里 Cargo.toml=新版本、Cargo.lock=旧版本，
+  # CI 的 cargo metadata --locked 直接 101（v1.0.577 实测）。加进去若 lock 未变
+  # 则 git add 是 no-op，无害。GUI 的 package-lock.json 同理由 sync 阶段产生，
+  # 若出现也一并纳入。
+  foreach ($generated in @("Cargo.lock", "gui/package-lock.json")) {
+    if (($nowChanged -contains $generated) -and ($stagePaths -notcontains $generated)) {
+      $stagePaths += $generated
+    }
+  }
   $nowChanged = @(Get-ChangedPaths)
-  $lateArrivals = @($nowChanged | Where-Object { $changed -notcontains $_ })
+  $lateArrivals = @($nowChanged | Where-Object { $stagePaths -notcontains $_ })
   if ($lateArrivals.Count -gt 0) {
     Warn "构建期间出现的新改动（本次不提交，留待下个版本）：$($lateArrivals -join ', ')"
   }
