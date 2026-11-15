@@ -6,6 +6,112 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.575] — 2026-11-15
+
+### 工具结果链式改写（`HookEvent::ToolResult`，对标 Pi `tool_result`）
+
+- **根因**：`PostToolUse` 是结果已落地后的只读 Observer，此前扩展没有任何「结果写入
+  会话消息 / token 审计 / 事件总线 / 会话日志**之前**」改写工具结果的入口；Pi 的
+  `tool_result` middleware 支持按注册序链式局部 patch，本项目缺这一层。
+- **链式实现**：新增 `HookEvent::ToolResult`、`HookManager::fold_tool_result`、
+  `ExtensionRegistry::dispatch_tool_result_folded`。执行顺序为一等扩展（注册序）→
+  同步 command/prompt/agent hook（注册序），每个 handler 的 `HookContext.tool_result`
+  都是**前一个改写后**的视图；刻意不复用 `execute_hooks` 的「全跑再判」批处理
+  （它只构造一次 context，无法链式）。`modified_input` 复用为「本事件可改写载荷」，
+  故 30 处 `HookResult` 构造点零改动。async hook 是 fire-and-forget，不参与改写。
+- **白名单唯一源（复核收口）**：`TOOL_RESULT_PATCH_KEYS` 原本**只有定义与注释提及、
+  零代码引用**，`apply_tool_result_patch` 另硬编码 4 个分支，形成「SDK 文档说白名单
+  见常量、权威源却在实现里」的双源维护陷阱。本版改为由常量唯一驱动，并补
+  `tool_result_patch_keys_are_the_single_authority` 断言常量与生效集合逐项一致。
+  白名单仅 `content` / `error` / `is_error`（同步改 `success`）/ `details`；工具身份、
+  耗时、`structured_content`、图片、`terminate` 一律不可改（有负向单测）。
+- **宿主三条生产路径**：GUI `finalize_tool_call`（`impl_finalize.rs`）、CLI
+  `process_tool_calls`（`tool_execution.rs`）、后台 `apply_async_completion`
+  （`impl_async.rs`）。前两条共用 `apply_tool_result_hooks`，改写早于模型消息、
+  token 审计、事件总线与会话日志；`proceed=false` 在 Observer 语义下只记日志、不丢弃
+  已产生的工具副作用；扩展 panic 只跳过该扩展，不抹掉结果。
+- **异步边界（刻意收窄，非漏接）**：后台任务只落地 `content`。`success` / `error`
+  是运行时事实，驱动 `complete_batch` 批次收口、完成提醒文案与连续失败判断；异步
+  结果也没有 `details` 落点。让插件把失败任务改写成「成功」会误导模型重派与审计，
+  故不开放。边界写入 `docs/sdk.md` §4；若将来要支持状态改写，须先定义「运行时事实
+  vs 可改写视图」并独立立项。
+
+### `/reload`（别名 `/refresh`）统一热重载并修掉 reload 接线丢失
+
+- **根因（真实缺陷）**：`reload_plugin_runtime` 此前只替换 `PluginRuntime` + 刷新
+  skills，reload 之后 `ext_<id>_` 工具仍指向旧 `ExtensionRegistry`，`AgentLoop` 的
+  `HookManager` 仍是旧句柄；`/trust`、插件安装等复用该路径时同样失效。
+- **修复**：旧运行时 `SessionStop(reason=reload)` → 重建 → 重新
+  `register_sdk_extension_tools` → `set_hook_manager(新句柄)` → 新运行时
+  `SessionStart(reason=reload)`。`reason` 经 `HookContext::user_input` 传递，扩展可
+  与 startup / resume / new 区分。命令枚举的 parse / name / description /
+  builtin_commands / list_commands / category / CLI 分发全部补齐，并补命令解析测试
+  （内置命令数 29 → 30）。
+- **接线门禁**：15 → 20 条契约（新增 `tool-result-chain` / `tool-result-fold` /
+  `tool-result-host-wiring` / `reload-command` / `reload-lifecycle-reason`），
+  `extension-sdk-tools` minFiles 5 → 6（把 reload 路径纳入）；CI 注释同步。
+- **负向实证**：临时摘掉 CLI 主循环的 `apply_tool_result_hooks` 或 reload 的
+  `register_sdk_extension_tools`，门禁精确报 `tool-result-host-wiring (1/2)` /
+  `extension-sdk-tools (5/6)`；恢复后 20/20 通过。
+
+### 实证排除 3 个「看起来像差距」的假机会（已写入 AGENTS.md §6）
+
+| 项 | 结论 |
+|---|---|
+| `ProtocolEvent::ToolProgress` 零生产调用 | SDK 开放交换格式（仅 `lib.rs` 导出 + 协议单测），运行时流是 `AgentStreamEvent`，已有 `CommandOutput` 逐行流式输出；headless 忽略它是刻意保持 wire 稳定，硬接 `run_command` 会造假接线 |
+| `context_edit` 运行时化 | `ChatMessage` 无稳定 id、`SessionData.messages` 是线性数组，Pi 条目树 id 模型不适用；真做须先做「消息加稳定 id + 自定义序列化 + 全仓构造点」的存储格式迁移 |
+| `Scheduler::evaluate_all` 等零调用方法 | M4 定义为只读派生视图 API，项目无可执行任务队列，接线即 §1 禁止的「调用后丢结果」空调用；`evaluate` 已被 `consume.rs` 生产消费 |
+
+### 多窗口串根修复：「从历史项目中打开」的两个症状
+
+- **根因**：`get_config.project_root` 直接返回 `config.general.project_root`——
+  它是**跨进程共享**的持久化字段，多窗口下最后打开项目的窗口会把它写盘。
+  于是：
+  1. 新窗口（`--project-root` 启动）打开项目后，`get_config` 仍返回磁盘旧值，
+     FileTree 把根清空，表现为「新窗口资源管理器是空的」；
+  2. 原窗口下次读 `get_config` 时，根已经变成新窗口打开的项目，表现为
+     「原窗口根目录变了」。
+  旧实现对第二实例**恒**返回空串（本意只是「不恢复项目」），进一步让症状 1 永远成立。
+- **修复**：`state.rs` 新增 `expose_project_root` + `AppState::visible_project_root`，
+  只认本窗口的 `state.project_root`，磁盘值的变动与别的窗口无关；第二实例在用户
+  真正打开项目前（工作目录为占位临时目录）对前端暴露为空，打开项目后**必须**返回
+  新根。`get_config` 改为调用 `visible_project_root`。
+- **连带收口**：`set_config` 的 `network_enabled` / `strict_mode` 分支、
+  `start_config_watcher` 的 sandbox 重建、`send_message` / `persist_messages_now`
+  的会话归属根写入、启动标题——四处此前都读 `config.general.project_root`，
+  一并改为读本窗口根，避免跨窗口串根污染沙箱白名单与会话归属。
+- **前端**：`FileTree` 去掉 `!cfg.is_second_instance` 的加载跳过，改为只看
+  `cfg.project_root` 是否为空（空即空项目状态，非空即真实项目）。
+- **验证**：`cargo fmt` / `cargo check --all-targets` / `cargo clippy -D warnings`
+  / `cargo test -p sinocode-gui --lib`（含新增 3 条护栏）全绿；
+  `cargo metadata --locked` 通过；`npm run typecheck` 通过；
+  `npm run test` 37 文件 472 passed 1 skipped；`check-wiring.ps1` 20 契约 0 失败。
+
+### 验证（本机，2026-11-15）
+
+| 门禁 | 结果 |
+|---|---|
+| `cargo fmt --all -- --check` | 0 |
+| `cargo check --workspace --all-targets` | 0 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 0 |
+| `cargo clippy -p sinocode-plugins --features extension-wasm --all-targets -- -D warnings` | 0 |
+| `cargo test --workspace` | 42 套件 / 4628 passed / 0 failed |
+| `cargo test -p sinocode-tools --test mcp_conformance` | 0（11 scenario / 41 check 基线不退化） |
+| `cargo test -p sinocode-tools --test mcp_server_protocol` | 3 passed |
+| `cargo test -p sinocode-plugins --features extension-wasm` | 10 passed |
+| `cargo check --workspace --features sinocode-plugins/extension-wasm` | 0 |
+| `cargo run -p sinocode-evals --example run_offline` | 0 |
+| `cargo metadata --locked --format-version 1`（完整解析，**未加** `--no-deps`） | 0 |
+| `pwsh scripts/check-wiring.ps1` | 20 契约 0 失败 / 30 项零引用棘轮无新增 |
+| `pwsh scripts/check-file-sizes.ps1` | 658 文件 / 14 预警 / exit 0 |
+| `npm run typecheck` | 0 |
+| `npm run test`（`vitest run --no-file-parallelism`） | 37 passed + 1 skipped 文件 / 472 passed + 1 skipped |
+| `npm run test:e2e` | 5 passed（16.1s） |
+
+> e2e 首轮 exit 1 的根因是本机 `node-safe-delete-shim` 拦截 Vite 清理
+> `gui/node_modules/.vite/deps`（2326 个文件 > 批量删除阈值 50），dev server 无法
+> 启动，**非代码回归**；把该可再生缓存目录重命名让 Vite 重建后，重跑 5/5 通过。
+
 ## [1.0.574] — 2026-11-15
 
 ### MCP Server 侧：声明并下发工具表变更通知

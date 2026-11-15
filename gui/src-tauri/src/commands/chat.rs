@@ -135,10 +135,17 @@ pub(crate) async fn send_message(
             .as_ref()
             .map(|d| d.config.clone())
             .unwrap_or_default();
-        // 关键修复：同步 config.root_path 为当前全局 project_root
-        // 之前的代码完全保留旧会话的 config，导致项目切换后会话仍指向旧项目目录
-        let global_root = state.config.read().await.general.project_root.clone();
-        session_config.root_path = global_root;
+        // 关键修复：同步 config.root_path 为**本窗口**的项目根
+        // 之前的代码完全保留旧会话的 config，导致项目切换后会话仍指向旧项目目录。
+        // 这里不能读 `config.general.project_root`：它是多窗口共享的持久化字段，
+        // 另一个窗口打开项目时会把它写盘，读它会把本窗口的会话标注到别人的项目下。
+        let window_root = state.project_root.read().await.clone();
+        session_config.root_path =
+            if window_root.is_empty() || window_root == "." || window_root == "./" {
+                None
+            } else {
+                Some(window_root)
+            };
         // v1.0.438：当前项目（规范化后），供下方 SessionData 记录归属。
         // 必须在闭包外算好 —— `or_else` 闭包里不能 await。
         let current_project_root = {

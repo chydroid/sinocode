@@ -74,15 +74,11 @@ pub(crate) async fn get_config(
         server_host: config.server.host.clone(),
         is_second_instance: state.is_second_instance,
         server_port: config.server.port,
-        // 第二实例不恢复项目：**持久化字段保持原值**（由 `state.project_root` 承担
-        // 本窗口的工作目录），这里只对前端暴露空根，让标题栏与文件树按「空项目」
-        // 渲染。旧实现在 AppState::new 里直接把 config 字段置 None，任何后续
-        // save 都会把它写盘，导致项目根永久丢失。
-        project_root: if state.is_second_instance {
-            String::new()
-        } else {
-            config.general.project_root.clone().unwrap_or_default()
-        },
+        // 暴露**本窗口**的根，而不是磁盘上的 `config.general.project_root`：
+        // 后者是跨进程共享的持久化字段，另一个窗口打开项目会把它写盘，读它会
+        // 让本窗口跟着变根；第二实例打开项目后也必须返回新根，否则新窗口
+        // 文件树永远是空的。规则见 `crate::state::expose_project_root`。
+        project_root: state.visible_project_root().await,
         recent_projects: config.general.recent_projects.clone(),
         context_window: config.general.context_window,
         inference_timeout_secs: config.agent.inference_timeout_secs,
@@ -1392,7 +1388,17 @@ pub(crate) async fn set_config(
                 // 使正在运行/后续的任务都能立刻读到最新值。此前仅写 config 并依赖
                 // 配置文件 watcher 重建，局部不稳定且运行中的 agent 读不到新值，
                 // 导致用户在「安全与沙箱」勾选"网络访问"后任务仍报"沙箱无外网访问权限"。
-                let root = config.general.project_root.clone().unwrap_or_default();
+                // 根必须取**本窗口**的根，不能读 `config.general.project_root`：
+                // 它是多窗口共享的持久化字段，另一个窗口打开项目会把它写盘，
+                // 跟随磁盘值会把本窗口的沙箱白名单换成别的窗口的项目（跨窗口串根）。
+                let root = {
+                    let r = state.project_root.read().await.clone();
+                    if r.is_empty() || r == "." || r == "./" {
+                        String::new()
+                    } else {
+                        r
+                    }
+                };
                 let new_sandbox_config = build_sandbox_config(
                     config.sandbox.network_enabled,
                     config.sandbox.strict_mode,
@@ -1414,7 +1420,14 @@ pub(crate) async fn set_config(
                 config.sandbox.strict_mode =
                     value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
                 // M14 加固：严格模式开关同样即时重建共享 sandbox_guard（理由同上）。
-                let root = config.general.project_root.clone().unwrap_or_default();
+                let root = {
+                    let r = state.project_root.read().await.clone();
+                    if r.is_empty() || r == "." || r == "./" {
+                        String::new()
+                    } else {
+                        r
+                    }
+                };
                 let new_sandbox_config = build_sandbox_config(
                     config.sandbox.network_enabled,
                     config.sandbox.strict_mode,

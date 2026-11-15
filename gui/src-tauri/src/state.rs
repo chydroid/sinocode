@@ -222,12 +222,21 @@ pub(crate) fn build_sandbox_config(
 ///
 /// v1.0.572 起保存改走 `AppState::mutate_config`（只写 delta），这类「内存里有脏值
 /// 就会被顺手落盘」的隐患在机制上被堵死，本函数的第一道防线仍然保留。
+/// 第二实例在用户打开项目前占用的临时工作目录。
+///
+/// 两处判定必须同源，否则字符串一漂移判断就失效：
+/// - `resolve_working_dir` 用它作为本窗口工作目录；
+/// - `expose_project_root` 用它判断「本窗口还没打开真正的项目」。
+pub(crate) fn second_instance_placeholder_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("sinocode_second_instance")
+}
+
 pub(crate) fn resolve_working_dir(
     is_second_instance: bool,
     configured_root: Option<&str>,
 ) -> String {
     if is_second_instance {
-        let temp = std::env::temp_dir().join("sinocode_second_instance");
+        let temp = second_instance_placeholder_dir();
         // 确保目录存在——PluginRuntime::new 需要它（虽内部会 gracefully fallback，
         // 但提前创建能避免多余的 "目录不存在" warn 日志）
         let _ = std::fs::create_dir_all(&temp);
@@ -238,7 +247,41 @@ pub(crate) fn resolve_working_dir(
         .unwrap_or_else(|| ".".to_string())
 }
 
+/// 本窗口项目根对前端暴露的口径（`get_config.project_root` 的唯一来源）。
+///
+/// # 为什么不能直接返回 `config.general.project_root`
+///
+/// 该字段是**跨进程共享**的持久化值：多窗口下最后打开项目的窗口会把它写盘。
+/// 若各窗口都读它，原窗口就会跟随新窗口打开的项目，表现为「原窗口根目录变了」
+/// —— 这正是「从历史项目中打开」的第二个症状。
+/// 本函数只认本窗口的 `state.project_root`，磁盘值的变动与别的窗口无关。
+///
+/// # 第二实例的占位目录
+///
+/// 第二实例在用户真正打开项目前，工作目录是占位临时目录
+/// （见 `second_instance_placeholder_dir`）——它不是用户项目，对前端暴露为空，
+/// 让标题栏/文件树按「空项目」渲染。用户通过「从历史项目中打开」或「打开文件夹」
+/// 之后 `state.project_root` 变成真实项目，这里**必须返回它**，否则新窗口文件树
+/// 永远是空的（历史 bug：旧实现对第二实例恒返回空串）。
+pub(crate) fn expose_project_root(is_second_instance: bool, project_root: &str) -> String {
+    if project_root.is_empty() || project_root == "." || project_root == "./" {
+        return String::new();
+    }
+    if is_second_instance
+        && std::path::Path::new(project_root) == second_instance_placeholder_dir().as_path()
+    {
+        return String::new();
+    }
+    project_root.to_string()
+}
+
 impl AppState {
+    /// 本窗口项目根（对前端暴露的口径，规则见 `expose_project_root`）
+    pub(crate) async fn visible_project_root(&self) -> String {
+        let root = self.project_root.read().await.clone();
+        expose_project_root(self.is_second_instance, &root)
+    }
+
     /// 初始化应用状态
     ///
     /// 加载配置、创建各核心组件。如果部分组件初始化失败，
@@ -613,7 +656,18 @@ impl AppState {
                 // 后 GUI 的 sandbox_guard 仍是旧配置，热重载对沙箱行为无效。
                 // 与 server main.rs 的 reload 逻辑对齐。
                 // 同时将项目根目录纳入 allowed_paths，授予默认沙箱权限。
-                let reload_root = new_config.general.project_root.clone().unwrap_or_default();
+                //
+                // 根必须取**本窗口**的根，不能读 `new_config.general.project_root`：
+                // 多窗口共享同一份 config.toml，另一个窗口打开项目会把它写盘，
+                // 跟随磁盘值会把本窗口的沙箱白名单换成别的窗口的项目（跨窗口串根）。
+                let reload_root = {
+                    let root = app_state.project_root.read().await.clone();
+                    if root == "." || root == "./" {
+                        String::new()
+                    } else {
+                        root
+                    }
+                };
                 let new_sandbox_config = build_sandbox_config(
                     new_config.sandbox.network_enabled,
                     new_config.sandbox.strict_mode,
@@ -1155,7 +1209,9 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_working_dir, SinoCodeConfig};
+    use super::{
+        expose_project_root, resolve_working_dir, second_instance_placeholder_dir, SinoCodeConfig,
+    };
 
     /// 回归护栏（v1.0.571）：第二实例不得改动持久化项目根。
     ///
@@ -1188,6 +1244,42 @@ mod tests {
     #[test]
     fn first_instance_falls_back_to_placeholder() {
         assert_eq!(resolve_working_dir(false, None), ".");
+    }
+
+    /// 回归护栏：「从历史项目中打开」的新窗口必须能显示项目文件树。
+    ///
+    /// 旧实现 `get_config` 对第二实例恒返回空 `project_root`（本意只是「不恢复项目」），
+    /// 于是新窗口用 `--project-root` 成功打开项目后，前端收到 `config-changed`
+    /// 再读 `get_config` 仍拿到空串，FileTree 把根清空 —— 用户看到的就是
+    /// 「新窗口资源管理器是空的」。
+    #[test]
+    fn second_instance_exposes_root_once_project_is_opened() {
+        let opened = r"D:\develop\sinocode";
+        assert_eq!(
+            expose_project_root(true, opened),
+            opened,
+            "第二实例打开项目后必须对前端暴露该根"
+        );
+    }
+
+    /// 第二实例尚未打开项目时，占位临时目录不得当成用户项目暴露。
+    #[test]
+    fn second_instance_hides_placeholder_root() {
+        let placeholder = second_instance_placeholder_dir()
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(expose_project_root(true, &placeholder), "");
+    }
+
+    /// 第一实例的项目根照原样暴露；空值/占位值仍按「未打开项目」处理。
+    #[test]
+    fn first_instance_exposes_window_root() {
+        assert_eq!(
+            expose_project_root(false, r"D:\develop\sinocode"),
+            r"D:\develop\sinocode"
+        );
+        assert_eq!(expose_project_root(false, "."), "");
+        assert_eq!(expose_project_root(false, ""), "");
     }
 
     /// 端到端复现历史 bug：第二实例启动后任意一次配置保存，项目根必须原样保留。

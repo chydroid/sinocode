@@ -504,7 +504,16 @@ pub(crate) async fn persist_messages_now(state: tauri::State<'_, Arc<AppState>>,
         .as_ref()
         .map(|d| d.config.clone())
         .unwrap_or_default();
-    session_config.root_path = state.config.read().await.general.project_root.clone();
+    // 会话归属根取本窗口的根：`config.general.project_root` 是多窗口共享的
+    // 持久化字段，别的窗口打开项目会把它写盘，读它会把本窗口的会话标注到
+    // 别人的项目下。
+    let window_root = state.project_root.read().await.clone();
+    session_config.root_path =
+        if window_root.is_empty() || window_root == "." || window_root == "./" {
+            None
+        } else {
+            Some(window_root)
+        };
     let session_data = sinocode_core::session_store::SessionData {
         id: session_id.to_string(),
         title: existing_data.as_ref().and_then(|d| d.title.clone()),

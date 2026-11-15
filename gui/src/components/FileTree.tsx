@@ -416,9 +416,11 @@ export default function FileTree() {
         if (!cancelled) {
           setRecentProjects(cfg.recent_projects || []);
         }
-        // 仅第一个窗口实例恢复上一次的项目；第二个实例（已在运行的窗口）
-        // 不自动加载项目，显示空项目状态
-        if (!cancelled && !cfg.is_second_instance && cfg.project_root) {
+        // 新窗口（第二个实例）在打开项目前 `project_root` 为空，后端按本窗口根
+        // 的口径暴露（见 state::expose_project_root），这里自然就是空项目状态；
+        // 一旦通过「从历史项目中打开」拿到项目，必须照常加载。旧实现用
+        // `!cfg.is_second_instance` 一律跳过，导致新窗口文件树永远为空。
+        if (!cancelled && cfg.project_root) {
           setRootPath(cfg.project_root);
         }
       } catch (e) {

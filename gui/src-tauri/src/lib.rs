@@ -702,13 +702,16 @@ Start-Sleep -Milliseconds 300
 
                         // v1.0.371: 启动时设置初始窗口标题
                         // 有有效项目路径 → 文件夹名-SinoCode；没有 → 请打开项目或文件夹-SinoCode
-                        let initial_title = if current_root.is_empty()
-                            || current_root == "."
-                            || current_root == "./"
-                        {
+                        // 标题与 get_config 的暴露口径保持一致：第二实例打开项目前
+                        // 根是占位临时目录，不能拿它当项目名显示。
+                        let display_root = crate::state::expose_project_root(
+                            app_state_for_setup.is_second_instance,
+                            &current_root,
+                        );
+                        let initial_title = if display_root.is_empty() {
                             "请打开项目或文件夹-SinoCode".to_string()
                         } else {
-                            let folder = std::path::Path::new(&current_root)
+                            let folder = std::path::Path::new(&display_root)
                                 .file_name()
                                 .and_then(|s| s.to_str())
                                 .unwrap_or("项目");
