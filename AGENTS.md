@@ -118,12 +118,21 @@ cd gui && npx playwright install chromium && npm run test:e2e
   `early_responses` 暂存表给并发请求擦屁股。契约见 `docs/mcp-conformance.md` §6。
 - 消息稳定 id **只在会话持久化里出现**：`ChatMessage` 的自定义 `Serialize`
   有意不输出 `id`（provider 请求体 / RPC / headless JSONL 字节保持不变，
-  不影响 prompt 前缀缓存）；`SessionData` 与 `SessionSnapshot` 的 `messages`
-  走 `serialize_messages_with_ids` 注入，旧文件由 `ensure_message_ids` 按
-  「会话 id + 位置 + 内容」确定性回填。导出条目日志的条目 id 必须取 `msg.id`，
-  不要退回位置式 `m{i}`，否则 `context_edit` / 分支摘要无法跨导出定位。
+  不影响 prompt 前缀缓存）；`SessionData` / `SessionSnapshot` /
+  `MessageRewindSnapshot` 的 `messages` 走 `serialize_messages_with_ids` 注入，
+  旧文件由 `ensure_message_ids` 按「会话 id + 位置 + 内容」确定性回填。导出条目
+  日志的条目 id 必须取 `msg.id`，不要退回位置式 `m{i}`，否则 `context_edit` /
+  分支摘要无法跨导出定位。
+  **整段重写消息的路径必须继承 id**：上下文压缩三路（LLM 摘要 / 规则压缩 /
+  降级）统一调 `carry_over_message_ids`；检查点对话快照统一用
+  `AgentLoop::conversation_snapshot_json`（内部走 `persisted_message_value`）。
+  新写的「重建后直接赋值 `self.messages`」路径若绕过这两者，压缩/回滚后 id
+  会整体漂移（落盘时才按内容派生）。
   **新增/修改接线契约 needle 后必须跑一次 `cargo fmt --all` 再跑门禁**：
   rustfmt 折行会让含 `.router.register(` 这类 needle 静默失效（本轮实测）。
+  needle 也不能出现在注释或测试里——那会让 `minFiles` 计数虚高、门禁假通过
+  （本轮两次踩到：`serialize_messages_with_ids` 被文档注释计数、
+  `persisted_message_value(m)` 命中同文件的 `mod tests`）。
 
 ## 6. 已知技术债（动之前先读，别重复立项）
 
@@ -143,7 +152,7 @@ cd gui && npx playwright install chromium && npm run test:e2e
 | 依赖逐项 exact-pin | **有意不做**：caret 范围便于接收兼容安全补丁，精确版本由入库的 `Cargo.lock` / `package-lock.json` 固定；CI 用 `--locked`（禁 `--no-deps`）+ `npm ci` + rustsec audit 保证可复现 | `SECURITY.md` §4、`ci.yml` 的 deps job |
 | `ProtocolEvent::ToolProgress` 零生产调用 | **不是死代码，不要接线到 `run_command`**：整套 `ProtocolEvent` 是 SDK 开放交换格式（仅 `lib.rs` 导出 + 协议单测），运行时流是 `AgentStreamEvent`，已有 `CommandOutput` 逐行流式输出，等价于 Pi `tool_execution_update`。headless 忽略它是「刻意保持 wire 稳定」的显式决定。把两套协议混接会造假接线 | `protocol.rs:499`、`agent/mod.rs:1225`、`headless_adapter.rs:195` |
 | `context_edit` 运行时化 | **前置已完成，运行时仍未做**：2026-11-15 起 `ChatMessage` 有稳定 id，导出/导入的条目 id 与消息 id 打通，`ContextEditEntry` 在条目日志投影中可按稳定 id 生效。但运行时 `SessionData.messages` 仍是线性 `Vec<ChatMessage>`，没有 active leaf / 分支状态，条目树运行时化、`context_edit` 进主循环仍须独立立项，勿当低成本接线 | `session_entry_log.rs`、`session_store/mod.rs`、`types.rs` |
-| ~~消息稳定 id / 会话存储迁移~~ | **已接线**（2026-11-15，v1.0.575 后）：新构造器发 uuid、旧会话确定性回填（`ensure_message_ids`），协议 Serialize 不输出 id（wire 零变化），会话 JSON / 镜像 / 快照经 `serialize_messages_with_ids` 注入，导出条目 id 取 `msg.id`。30 条接线契约中 3 条专属且经三条负向实证；旧会话兼容回放、跨进程稳定、provider wire 不含 id 均有测试 | `types.rs`、`session_store/mod.rs`、`session.rs`、`jsonl_mirror.rs`、`session_entry_log.rs` |
+| ~~消息稳定 id / 会话存储迁移~~ | **已接线并补齐运行时重写路径**（2026-11-15，v1.0.575 后）：新构造器发 uuid、旧会话确定性回填（`ensure_message_ids`），协议 Serialize 不输出 id（wire 零变化），会话 JSON / 镜像 / 快照 / rewind 快照经持久化钩子注入，导出条目 id 取 `msg.id`。**整段重写也不丢 id**：压缩三路走 `carry_over_message_ids`（尾部未改动消息继承原 id、新消息即时 uuid），检查点快照走共用 `conversation_snapshot_json`。32 条接线契约中 5 条专属且逐条负向实证；旧会话兼容回放、跨进程稳定、provider wire 不含 id、压缩/rewind/checkpoint 保 id 均有测试 | `types.rs`、`session_store/mod.rs`、`session.rs`、`jsonl_mirror.rs`、`session_entry_log.rs`、`message_rewind.rs`、`agent/mod.rs` |
 | `Scheduler::evaluate_all` / `should_wake` / `sleep_remaining_ms` / `failed_dependencies` 零外部调用 | **不是「未接线的调度循环」，禁止为接线而接线**：规划 M4 明确定义 `Scheduler` 是只读派生视图 API；`run_loop.rs` 的 task 接线只 emit `AgentRun` 事件，项目**没有可执行任务队列**。硬接进轮次边界只会变成「调用后丢结果」的空调用（§1 明令禁止）。`evaluate` 已被 `consume.rs` 生产消费 | `task/sched.rs:10-14,118`、`agent/run_loop.rs:325`、`task/consume.rs:105` |
 | ~~provider 级观测钩子~~ | **已接线**（2026-11-15，v1.0.575 后）：`HookEvent::ProviderRequest/Response` 只读 Observer，两条推理路径各接一对请求/响应，24 条接线契约中 4 条专属且经三条负向实证。**边界**：core 拿不到 HTTP headers/status，刻意不开放 header 改写；goal_gate / review / digest / 连通性探测等辅助调用未覆盖，不宣称完整；stdout wire 未变 | `docs/sdk.md` §4、`agent/hooks_sandbox.rs`、`scripts/check-wiring.ps1` |
 | Virtual Models / per-model compaction overrides / 会话内条目树 | 真实未覆盖，仍需独立立项：Virtual Models 要逐请求路由 + sticky cache + 分支状态；compaction overrides 触碰事故驱动的阈值；条目树的**存储前置**（稳定 id）已完成，但运行时 active leaf / 分支状态 / 分支摘要仍要改会话模型。勿与传输层/存储迁移外的改动混做 | `docs/pi-gap-analysis-2026-10.md` §12、`D:\develop\pi\packages\coding-agent\docs\virtual-models.md`、`D:\develop\pi\packages\coding-agent\docs\session-format.md` |

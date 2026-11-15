@@ -755,11 +755,10 @@ impl AgentLoop {
                         if !affected_files.is_empty() {
                             let manager = callback.manager();
                             let description = format!("写操作前自动检查点: {}", tool_name);
-                            let conversation_json: Vec<serde_json::Value> = self
-                                .messages
-                                .iter()
-                                .map(|m| serde_json::to_value(m).unwrap_or(serde_json::Value::Null))
-                                .collect();
+                            // 检查点回滚要恢复出同一条消息：共用带稳定 id 的
+                            // 快照形状，否则 /rewind 后历史消息 id 全丢。
+                            let conversation_json =
+                                Self::conversation_snapshot_json(&self.messages);
                             let checkpoint_id = manager.create_checkpoint_background(
                                 crate::checkpoint::CheckpointTrigger::AutoBeforeWrite,
                                 description,
@@ -2049,6 +2048,10 @@ impl AgentLoop {
                 // LLM 压缩成功，从 builder 中同步压缩后的消息
                 let compacted = self.context.compacted_messages();
                 if !compacted.is_empty() {
+                    // 压缩只换掉历史头部：尾部未改动的消息必须继承原 id，否则
+                    // 同一条消息在压缩前后会拿到不同 id（P3 稳定 id 迁移）。
+                    let mut compacted = compacted;
+                    crate::session_store::carry_over_message_ids(&self.messages, &mut compacted);
                     self.messages = compacted;
                 }
 
@@ -2079,6 +2082,10 @@ impl AgentLoop {
                 warn!("LLM 摘要压缩未执行（降级为规则关键词压缩），同步其压缩结果");
                 let compacted = self.context.compacted_messages();
                 if !compacted.is_empty() {
+                    // 压缩只换掉历史头部：尾部未改动的消息必须继承原 id，否则
+                    // 同一条消息在压缩前后会拿到不同 id（P3 稳定 id 迁移）。
+                    let mut compacted = compacted;
+                    crate::session_store::carry_over_message_ids(&self.messages, &mut compacted);
                     self.messages = compacted;
                 }
                 false
@@ -2091,7 +2098,9 @@ impl AgentLoop {
 
         if !llm_compact_success {
             // 降级到规则压缩
-            let (compressed, compaction_result) = self.context.auto_compact(&self.messages);
+            let (mut compressed, compaction_result) = self.context.auto_compact(&self.messages);
+            // 与 LLM 路径同口径：尾部未改动的消息继承原 id，新消息即时发 uuid。
+            crate::session_store::carry_over_message_ids(&self.messages, &mut compressed);
             self.messages = compressed;
             saved_to_memory = compaction_result.saved_to_memory;
         }

@@ -1914,6 +1914,21 @@ pub struct AgentLoopConfig {
 }
 
 impl AgentLoop {
+    /// 检查点对话快照的消息形状（含消息稳定 id）。
+    ///
+    /// 自动写前检查点（`impl_step`）与轮次检查点（`run_loop`）共用一份实现：
+    /// `ChatMessage` 的自定义 `Serialize` 有意不输出 `id`，若各自直接
+    /// `serde_json::to_value(m)`，`/rewind` 恢复出的历史会丢掉全部稳定 id，
+    /// 落盘时再按内容派生 → 导出条目与 `context_edit.target_id` 指向不存在的历史。
+    pub(crate) fn conversation_snapshot_json(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+        messages
+            .iter()
+            .map(|m| {
+                crate::session_store::persisted_message_value(m).unwrap_or(serde_json::Value::Null)
+            })
+            .collect()
+    }
+
     /// 工具执行失败时，对"同一归一化目标"跨轮累计连续失败次数，
     /// 并在达到阈值（3、6、9…）时注入换策略强提示。
     ///

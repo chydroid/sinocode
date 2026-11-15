@@ -662,11 +662,9 @@ impl AgentLoop {
         // 轮次回退：在 Agent 处理前创建"轮次检查点"，保存当前对话与文件状态，
         // 供前端"回退到本轮聊天之前的状态"按钮使用（对标 Claude Code /rewind）。
         if let Some(callback) = &self.checkpoint_callback {
-            let conversation_json: Vec<serde_json::Value> = self
-                .messages
-                .iter()
-                .map(|m| serde_json::to_value(m).unwrap_or(serde_json::Value::Null))
-                .collect();
+            // 轮次检查点与自动检查点共用同一快照形状（含稳定 id），
+            // 避免两条路径恢复出的历史不一致。
+            let conversation_json = Self::conversation_snapshot_json(&self.messages);
             callback
                 .create_round_checkpoint(&user_message, &conversation_json)
                 .await;

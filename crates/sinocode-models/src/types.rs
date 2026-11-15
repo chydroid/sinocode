@@ -405,8 +405,8 @@ pub struct ChatMessage {
     ///
     /// **不进入任何协议序列化**：下面手写的 `Serialize` 有意不输出该字段，
     /// 因此 provider 请求体、RPC `get_messages`、导出 JSONL 的字节保持原样，
-    /// prompt 前缀缓存不受影响。会话文件由 `SessionData` 的
-    /// `serialize_messages_with_ids` 显式注入；旧文件缺字段时按
+    /// prompt 前缀缓存不受影响。会话文件由 `SessionData` 的持久化钩子显式注入；
+    /// 旧文件缺字段时按
     /// `#[serde(default)]` 读成 `None`，再由 `SessionStore` 确定性回填。
     #[serde(default)]
     pub id: Option<String>,
@@ -437,7 +437,7 @@ impl Serialize for ChatMessage {
         // R30：字段数从 6 增至 7（加 timestamp_secs）；v1.0.505 增至 8（thinking_signature）；
         // 保持为 None 时都不输出。
         // v1.0.576：`id` 是**有意不输出**的第 9 个成员——它只经会话持久化的
-        // `serialize_messages_with_ids` 注入。这里输出它就会把内部 id 发给模型 /
+        // 注入钩子写入。这里输出它就会把内部 id 发给模型 /
         // RPC / 导出 JSONL，改变协议字节并可能打断 prompt 前缀缓存。
         let mut state = serializer.serialize_struct("ChatMessage", 8)?;
         state.serialize_field("role", &self.role)?;
@@ -491,6 +491,19 @@ impl Default for ChatMessage {
 }
 
 impl ChatMessage {
+    /// 补齐稳定 id（幂等）：已有非空 id 时原样保留。
+    ///
+    /// 供**运行时整段重写**路径使用——上下文压缩、检查点还原、从 `PromptMessage`
+    /// 重建等场景产出的消息不带 id，若拖到落盘时才由 `ensure_message_ids` 按内容
+    /// 派生，同一条消息在压缩前后会拿到不同 id，导出条目 / `context_edit.target_id`
+    /// 就指向了不存在的历史。这些路径必须先继承旧 id，剩余的新消息在此即时补发。
+    pub fn ensure_stable_id(&mut self) {
+        match self.id.as_deref() {
+            Some(id) if !id.is_empty() => {}
+            _ => self.id = Some(new_message_id()),
+        }
+    }
+
     /// 创建用户消息
     pub fn user(content: impl Into<String>) -> Self {
         Self {

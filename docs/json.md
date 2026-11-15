@@ -90,3 +90,8 @@ v2` 条目日志），不是上文的 `HeadlessEvent` stdout 流。消息稳定 
 - 兼容回放：旧会话 JSON 缺 `id` 时按 `#[serde(default)]` 读成 `None`，由
   `ensure_message_ids` 按「会话 id + 位置 + 内容」确定性派生，同一文件
   跨进程加载得到相同 id。
+- 运行时会话内的三处「整段换消息」路径同样保 id：上下文压缩三路
+  （LLM 摘要 / 规则压缩 / 降级）用 `carry_over_message_ids` 继承尾部未改动
+  消息的 id 并给新摘要发 uuid；`/rewind` 的 undo 快照（`MessageRewindSnapshot`）
+  与检查点对话快照（`conversation_snapshot_json`）都复用同一持久化形状。
+  因此导出条目 id 在压缩、回滚、重开应用之间保持稳定。

@@ -259,6 +259,38 @@ pub fn ensure_message_ids(session_id: &str, messages: &mut [ChatMessage]) {
     }
 }
 
+/// 整段重写（上下文压缩 / 规则降级压缩）时的 id 继承。
+///
+/// 压缩只替换历史头部、尾部消息通常原样保留；但 `compacted_messages()` 与
+/// `auto_compact()` 都从 `PromptMessage` 重建（`id: None`），直接赋值会让所有
+/// 消息丢掉 id，落盘时再由 [`ensure_message_ids`] 按内容派生 —— 同一条消息在
+/// 压缩前后拿到不同 id，导出条目与 `context_edit.target_id` 立刻失效。
+///
+/// 因此先**从尾部对齐**找出未改动的消息、把原 id 带回来，再给剩余的新消息
+/// （摘要、提示语等）即时发 uuid。best-effort：尾部一旦被改写就停止对齐，
+/// 宁可让这些消息拿新 id，也不做内容模糊匹配（那会把 id 挂到别的消息上）。
+pub fn carry_over_message_ids(old: &[ChatMessage], new: &mut [ChatMessage]) {
+    let mut old_idx = old.len();
+    let mut new_idx = new.len();
+    while old_idx > 0 && new_idx > 0 {
+        let (prev, next) = (&old[old_idx - 1], &new[new_idx - 1]);
+        let unchanged = prev.role == next.role
+            && prev.tool_call_id == next.tool_call_id
+            && prev.content.as_text() == next.content.as_text();
+        if !unchanged {
+            break;
+        }
+        if new[new_idx - 1].id.is_none() {
+            new[new_idx - 1].id = prev.id.clone();
+        }
+        old_idx -= 1;
+        new_idx -= 1;
+    }
+    for msg in new.iter_mut() {
+        msg.ensure_stable_id();
+    }
+}
+
 /// 会话读/写两侧的正文清洗：剥离注入的检索上下文块；清洗后为空的
 /// 用户消息整条丢弃（它只是上下文载体，不含用户说的话）。
 pub fn sanitize_messages(messages: &mut Vec<ChatMessage>) {

@@ -28,6 +28,15 @@ use sinocode_models::types::ChatMessage;
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MessageRewindSnapshot {
     /// 回滚前的完整消息列表（深拷贝）
+    ///
+    /// 与 `SessionData.messages` 共用带稳定 id 的持久化钩子：`ChatMessage` 的
+    /// 自定义 `Serialize` 有意不输出 `id`，若这里走默认 serde，快照存盘后
+    /// `undo_rewind` 会把历史恢复成一串无 id 消息（落盘时又按内容重新派生，
+    /// id 全变），跨重开应用的一步 undo 就指向了不存在的条目。
+    #[serde(
+        serialize_with = "crate::session_store::serialize_messages_with_ids",
+        deserialize_with = "crate::session_store::deserialize_messages_with_ids"
+    )]
     pub messages: Vec<ChatMessage>,
     /// 回滚前的可见消息数（user/assistant 消息数）
     pub visible_message_count: usize,

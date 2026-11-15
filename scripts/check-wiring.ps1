@@ -218,12 +218,20 @@ $contracts = @(
         note = '旧会话确定性回填必须在 save / save_data / load / from_data / 镜像读取都生效，缺一路就会出现同一消息在不同入口拿到不同 id'
     },
     @{
-        id = 'session-message-id-persistence'; needle = 'serialize_with = "serialize_messages_with_ids"'; minFiles = 2
-        note = 'SessionData 与 SessionSnapshot 的 messages 都必须走带 id 的持久化钩子；协议 Serialize 本身不输出 id'
+        id = 'session-message-id-persistence'; needle = 'serialize_messages_with_ids'; minFiles = 3
+        note = 'SessionData / SessionSnapshot / MessageRewindSnapshot 的 messages 都必须走带 id 的持久化钩子；协议 Serialize 本身不输出 id'
     },
     @{
         id = 'session-entry-id-from-message'; needle = 'let msg_id = entry_ids[i].clone();'; minFiles = 1
         note = '导出条目 id 必须取消息稳定 id；退回位置式 m{i} 会让 context_edit / 分支摘要与运行时消息脱钩'
+    },
+    @{
+        id = 'compaction-carries-message-ids'; needle = 'carry_over_message_ids(&self.messages,'; minFiles = 1
+        note = '上下文压缩整段换消息时（LLM 摘要 / 规则压缩 / 降级三路）必须继承尾部消息的 id，否则同一条消息压缩前后拿到不同 id'
+    },
+    @{
+        id = 'checkpoint-conversation-ids'; needle = 'conversation_snapshot_json(&self.messages)'; minFiles = 2
+        note = '自动写前检查点与轮次检查点都必须走共用快照形状（含稳定 id）；各自 to_value(m) 会让 /rewind 恢复出的历史丢光 id'
     }
 )
 

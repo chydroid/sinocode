@@ -1771,3 +1771,88 @@ async fn store_load_migrates_legacy_file_and_preserves_ids() {
     );
     assert_eq!(reloaded.messages[1].content.as_text(), "B");
 }
+
+// ── 整段重写 / 快照持久化的 id 继承 ──────────────────────────────────────────
+
+#[test]
+fn compaction_carry_over_keeps_tail_ids_and_fills_new_messages() {
+    let mut old = vec![
+        ChatMessage::user("第一问"),
+        ChatMessage::assistant("第一答"),
+        ChatMessage::user("第二问"),
+    ];
+    ensure_message_ids("s-compact", &mut old);
+    let old_ids: Vec<String> = old.iter().map(|m| m.id.clone().unwrap()).collect();
+
+    // 压缩后：头部替换为摘要（新消息，无 id），尾部两条原样保留但重建时丢了 id
+    // （`compacted_messages()` 从 PromptMessage 转换，`id: None`）
+    let mut new = vec![
+        ChatMessage::system("【历史摘要】前两条已压缩"),
+        ChatMessage {
+            id: None,
+            ..old[1].clone()
+        },
+        ChatMessage {
+            id: None,
+            ..old[2].clone()
+        },
+    ];
+    carry_over_message_ids(&old, &mut new);
+
+    assert_eq!(
+        new[1].id.as_deref(),
+        Some(old_ids[1].as_str()),
+        "压缩后未改动的尾部消息必须继承原 id"
+    );
+    assert_eq!(new[2].id.as_deref(), Some(old_ids[2].as_str()));
+    assert!(
+        new.iter().all(|m| m.id.is_some()),
+        "压缩后不得留下无 id 消息（否则落盘按内容派生，id 会整体漂移）"
+    );
+    assert_eq!(
+        new[0].id.as_deref().map(str::len),
+        Some(32),
+        "摘要等新消息应立即拿到 uuid，而不是留到落盘时派生"
+    );
+    // 幂等：再跑一次不改任何 id
+    let before: Vec<_> = new.iter().map(|m| m.id.clone()).collect();
+    carry_over_message_ids(&old, &mut new);
+    assert_eq!(before, new.iter().map(|m| m.id.clone()).collect::<Vec<_>>());
+}
+
+#[test]
+fn rewind_undo_snapshot_keeps_message_ids_across_persistence() {
+    let mut data = create_test_session().to_data();
+    data.messages = vec![
+        ChatMessage::user("回滚前的问题"),
+        ChatMessage::assistant("回滚前的回答"),
+    ];
+    ensure_message_ids(&data.id, &mut data.messages);
+    let ids: Vec<String> = data
+        .messages
+        .iter()
+        .map(|m| m.id.clone().unwrap())
+        .collect();
+
+    data.rewind_undo_snapshot = Some(crate::message_rewind::MessageRewindSnapshot {
+        messages: data.messages.clone(),
+        visible_message_count: 2,
+        created_at: chrono::Utc::now(),
+    });
+
+    // 存盘再读：快照里的消息必须带着同一批 id（否则 undo_rewind 恢复出无 id 历史）
+    let json = serde_json::to_string(&data).unwrap();
+    let back: SessionData = serde_json::from_str(&json).unwrap();
+    assert!(
+        back.rewind_undo_snapshot.as_ref().unwrap().is_consistent(),
+        "带 id 的快照仍应通过一致性校验"
+    );
+    let snapshot = back.rewind_undo_snapshot.unwrap();
+    let restored: Vec<String> = snapshot
+        .messages
+        .iter()
+        .map(|m| m.id.clone().expect("快照消息必须持久化 id"))
+        .collect();
+    assert_eq!(restored, ids);
+    assert_eq!(snapshot.messages[0].content.as_text(), "回滚前的问题");
+}

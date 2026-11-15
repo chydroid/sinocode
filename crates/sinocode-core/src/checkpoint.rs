@@ -2337,6 +2337,49 @@ mod tests {
         assert_eq!(checkpoints[0].message_count, 1);
     }
 
+    /// 检查点回滚的对话快照必须保住消息稳定 id。
+    ///
+    /// 生产端（`impl_step` / `run_loop`）用 `persisted_message_value` 写入带 id 的
+    /// 形状，消费端（`review.rs` 的 /rewind、TUI 的 ConversationRestored）直接按
+    /// `ChatMessage` 反序列化读回。此前生产端用 `to_value(m)`，而 `ChatMessage`
+    /// 的自定义 Serialize 有意不输出 id —— 回滚后的历史 id 全丢，落盘再按内容
+    /// 派生，导出条目与 `context_edit.target_id` 立刻指向不存在的历史。
+    #[tokio::test]
+    async fn test_checkpoint_conversation_snapshot_preserves_message_ids() {
+        let (project_dir, _storage_dir, manager) = create_test_manager();
+        let test_file = project_dir.path().join("ids.txt");
+        tokio::fs::write(&test_file, "x").await.unwrap();
+
+        let messages = [
+            sinocode_models::types::ChatMessage::user("用户问题"),
+            sinocode_models::types::ChatMessage::assistant("助手回答"),
+        ];
+        let ids: Vec<String> = messages.iter().map(|m| m.id.clone().unwrap()).collect();
+        let conversation: Vec<serde_json::Value> = messages
+            .iter()
+            .map(|m| crate::session_store::persisted_message_value(m).unwrap())
+            .collect();
+
+        let checkpoint_id = manager
+            .create_checkpoint(
+                CheckpointTrigger::FileModified,
+                "修改了 ids.txt".to_string(),
+                vec!["ids.txt".to_string()],
+                &conversation,
+            )
+            .await
+            .unwrap();
+
+        let full = manager.get_checkpoint(&checkpoint_id).await.unwrap();
+        let restored: Vec<sinocode_models::types::ChatMessage> = full
+            .conversation_snapshot
+            .iter()
+            .map(|v| serde_json::from_value(v.clone()).unwrap())
+            .collect();
+        let restored_ids: Vec<String> = restored.iter().map(|m| m.id.clone().unwrap()).collect();
+        assert_eq!(restored_ids, ids, "检查点快照必须原样带回消息 id");
+    }
+
     /// 回归测试：git 仓库中 create_checkpoint_background 也必须保存 file_snapshots
     ///
     /// 此前仅当 git_tree_hash.is_none()（git 快照失败/非 git 仓库）才保存文件快照，

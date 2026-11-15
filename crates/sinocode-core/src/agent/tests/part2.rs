@@ -3757,6 +3757,50 @@ async fn test_pre_compact_denying_gate_skips_compaction_and_exits_state() {
     );
 }
 
+/// P3 补充：上下文压缩整段换消息后，历史里不得出现无 id 消息。
+///
+/// `compacted_messages()` 存在一条「`compacted_keep` 为空 → 从 `PromptMessage`
+/// 重建」的回退路径（会话恢复后 / `clear_compaction_state` 之后），重建出来的
+/// 消息 `id` 为 None。该路径下 id 继承由 `carry_over_message_ids` 完成，其正确性
+/// 由 `session_store::tests::compaction_carry_over_*` 直接断言；本用例守的是上层
+/// 不变量：**任何压缩路径跑完，`agent.messages` 里都不该有 `id: None`** ——
+/// 一旦有人新写一条「重建后直接赋值」的路径，这里会先炸。
+#[tokio::test]
+async fn test_compaction_preserves_surviving_message_ids() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.set_session_id("p3-compact-ids");
+    agent.transition_to(AgentState::Compacting, None);
+    for text in ["第一问", "第一答", "第二问", "第二答", "第三问"] {
+        agent.messages.push(ChatMessage::user(text));
+    }
+    let before: std::collections::HashMap<String, String> = agent
+        .messages
+        .iter()
+        .filter_map(|m| {
+            let id = m.id.clone()?;
+            Some((format!("{}|{}", m.role, m.content.as_text()), id))
+        })
+        .collect();
+
+    agent.step_compact_with("").await.expect("压缩应完成");
+
+    assert!(!agent.messages.is_empty(), "压缩后不得清空历史");
+    assert!(
+        agent.messages.iter().all(|m| m.id.is_some()),
+        "压缩后不得留下无 id 消息（否则落盘按内容派生，id 整体漂移）"
+    );
+    for msg in &agent.messages {
+        let key = format!("{}|{}", msg.role, msg.content.as_text());
+        if let Some(prev_id) = before.get(&key) {
+            assert_eq!(
+                msg.id.as_deref(),
+                Some(prev_id.as_str()),
+                "压缩后仍存活的 `{key}` 必须保留原 id，实际被换成了新 id"
+            );
+        }
+    }
+}
+
 /// P0-1：FinishTurn 钩子未设置 HookManager 时应静默无副作用
 #[tokio::test]
 async fn test_p01_finish_turn_no_hook_manager() {
