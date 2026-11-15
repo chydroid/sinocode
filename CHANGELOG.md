@@ -72,6 +72,9 @@
   实证发现 `--no-deps` 会跳过锁文件校验、未被引用的 workspace 依赖声明也不触发，
   故固定用完整解析口径。
 - 新增 `SECURITY.md`：漏洞报告渠道、数据/权限/MCP/扩展边界、依赖策略与已知限制。
+- `gui/package.json` 的 `test` 固化为 `vitest run --no-file-parallelism`：Windows 上默认
+  并发会抢写模块缓存报 `EPERM`，且**静默少跑 3 个文件**（实测 35/38 文件、286/473 用例、
+  3 errors、exit 1）。发布质量门与 CI 都可能被这个假失败挡住，且「少跑」比失败更危险。
 
 ### 验证
 

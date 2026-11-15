@@ -37,9 +37,11 @@ cd gui && npx playwright install chromium && npm run test:e2e
   把工作区版本从 `1.0.573` 改成 `1.0.574` 后，`--no-deps` 仍返回 0，完整解析才报
   exit 101「cannot update the lock file ... --locked was passed」。CI 的
   `Reproducible Dependencies` job 用完整解析口径。
-- 门禁口径：前端 vitest 在 Windows 上默认并发会抢写模块缓存报 `EPERM`，且会**少跑文件**。
-  正解：`$env:TEMP/$env:TMP` 指向项目内临时目录 + `npx vitest run --no-file-parallelism`
-  （37 文件 / 472 passed / 1 skipped），跑完删临时目录。
+- 门禁口径：前端 vitest 在 Windows 上默认并发会抢写模块缓存报 `EPERM`，且会**静默少跑文件**
+  （2026-11-15 实测：35/38 文件、286/473 用例、3 errors、exit 1）。`gui/package.json` 的
+  `test` 已固化为 `vitest run --no-file-parallelism`（37 文件 / 472 passed / 1 skipped）；
+  发布质量门与 CI 都走 `npm run test`，**不要退回裸 `vitest run`**。手动跑时如需进一步
+  隔离缓存，可再把 `$env:TEMP/$env:TMP` 指向项目内临时目录。
 - e2e 由 `playwright.config.ts` 的 `webServer` 自己起 Vite（端口 1420），**不需要**
   构建 Tauri GUI / 显示服务。CI 的 `gui-e2e` job 负责 `playwright install --with-deps chromium`。
   首次在本机跑需先执行一次 `cd gui && npx playwright install chromium`。
