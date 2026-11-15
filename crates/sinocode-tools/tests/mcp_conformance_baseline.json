@@ -67,6 +67,15 @@
       ],
       "failing": []
     },
+    "stdio-idle-notifications": {
+      "passing": [
+        "idle-notification-observed",
+        "idle-notification-needs-no-request",
+        "out-of-order-responses-routed",
+        "eof-closes-future-requests"
+      ],
+      "failing": []
+    },
     "tools": {
       "passing": [
         "handshake-succeeds",

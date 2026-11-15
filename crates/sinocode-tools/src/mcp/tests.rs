@@ -693,3 +693,224 @@ fn mcp_client_exposes_generation_for_both_transports() {
     .expect("外部 HTTPS 地址应通过 SSRF 校验");
     assert_eq!(http.tool_list_generation(), 0);
 }
+
+// ── stdio 常驻 reader（空闲期通知 / 乱序响应 / EOF / 坏行隔离） ──────────────
+
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use tokio::io::AsyncWriteExt;
+
+/// 旧实现的负向基线：没有任何在途请求时，没人读 stdout，空闲期推送要等
+/// 下一次请求才会被解析。常驻 reader 必须在「不发任何请求」的前提下处理掉它。
+#[tokio::test]
+async fn stdio_reader_handles_idle_notification_without_any_request() {
+    let (writer, reader) = tokio::io::duplex(4096);
+    let router = super::stdio_reader::ResponseRouter::new();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_in_task = seen.clone();
+
+    let handle = tokio::spawn(super::stdio_reader::drive_stdio_reader(
+        BufReader::new(reader),
+        router.clone(),
+        move |value| {
+            let seen = seen_in_task.clone();
+            async move {
+                if value.get("method").and_then(|m| m.as_str())
+                    == Some("notifications/tools/list_changed")
+                {
+                    seen.fetch_add(1, AtomicOrdering::SeqCst);
+                }
+            }
+        },
+        || "EOF".to_string(),
+    ));
+
+    let mut writer = writer;
+    writer
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n")
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while seen.load(AtomicOrdering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("空闲期通知必须实时到达（不能等下一条请求）");
+
+    assert_eq!(seen.load(AtomicOrdering::SeqCst), 1);
+    assert_eq!(
+        router.pending_count().await,
+        0,
+        "常驻 reader 不需要任何在途请求"
+    );
+    handle.abort();
+}
+
+/// 两个并发请求，服务器先回 id=2（数字）再回 id=1（字符串）：各自只收到自己
+/// 的响应，且 router 表被清空。旧实现靠「读错行暂存」也能做到，这里证明
+/// 分发器没有把它做回退。
+#[tokio::test]
+async fn stdio_reader_routes_out_of_order_responses_by_id() {
+    let (writer, reader) = tokio::io::duplex(4096);
+    let router = super::stdio_reader::ResponseRouter::new();
+    let rx1 = router.register(1).await.unwrap();
+    let rx2 = router.register(2).await.unwrap();
+
+    let handle = tokio::spawn(super::stdio_reader::drive_stdio_reader(
+        BufReader::new(reader),
+        router.clone(),
+        |_| async {},
+        || "EOF".to_string(),
+    ));
+
+    let mut writer = writer;
+    writer
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"v\":\"two\"}}\n\
+              {\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"v\":\"one\"}}\n",
+        )
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+
+    let got2 = tokio::time::timeout(std::time::Duration::from_secs(2), rx2)
+        .await
+        .unwrap()
+        .unwrap();
+    let got1 = tokio::time::timeout(std::time::Duration::from_secs(2), rx1)
+        .await
+        .unwrap()
+        .unwrap();
+    match got2 {
+        super::stdio_reader::ReaderMessage::Response(v) => {
+            assert_eq!(v["result"]["v"], "two")
+        }
+        other => panic!("id=2 应收到响应，实际 {:?}", other),
+    }
+    match got1 {
+        super::stdio_reader::ReaderMessage::Response(v) => {
+            assert_eq!(v["result"]["v"], "one", "字符串 id 必须映射到数字 1")
+        }
+        other => panic!("id=1 应收到响应，实际 {:?}", other),
+    }
+    assert_eq!(router.pending_count().await, 0);
+    handle.abort();
+}
+
+/// stdout EOF：在途请求立即收到带 stderr 诊断的 Closed，之后新请求立即失败
+/// （不能空等 300s 超时）。
+#[tokio::test]
+async fn stdio_reader_eof_closes_pending_and_future_requests() {
+    let (writer, reader) = tokio::io::duplex(4096);
+    let router = super::stdio_reader::ResponseRouter::new();
+    let rx = router.register(7).await.unwrap();
+
+    let handle = tokio::spawn(super::stdio_reader::drive_stdio_reader(
+        BufReader::new(reader),
+        router.clone(),
+        |_| async {},
+        || "MCP 服务器关闭了 stdout\nstderr 输出:\nboom".to_string(),
+    ));
+
+    drop(writer); // 触发 EOF
+
+    let got = tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+        .await
+        .unwrap()
+        .unwrap();
+    match got {
+        super::stdio_reader::ReaderMessage::Closed(reason) => {
+            assert!(
+                reason.contains("boom"),
+                "Closed 必须带 stderr 诊断: {reason}"
+            );
+        }
+        other => panic!("EOF 应让在途请求立即失败，实际 {:?}", other),
+    }
+    assert!(router.is_closed().await);
+    assert!(
+        router.register(8).await.is_err(),
+        "EOF 后新请求必须立即拿到错误"
+    );
+    let exit = handle.await.unwrap();
+    assert!(matches!(exit, super::stdio_reader::ReaderExit::Eof));
+}
+
+/// 一行非 JSON 只让最早注册的那个请求失败，其余在途请求仍能收到自己的响应。
+#[tokio::test]
+async fn stdio_reader_parse_error_only_fails_oldest_request() {
+    let (writer, reader) = tokio::io::duplex(4096);
+    let router = super::stdio_reader::ResponseRouter::new();
+    let rx1 = router.register(1).await.unwrap();
+    let rx2 = router.register(2).await.unwrap();
+
+    let handle = tokio::spawn(super::stdio_reader::drive_stdio_reader(
+        BufReader::new(reader),
+        router.clone(),
+        |_| async {},
+        || "EOF".to_string(),
+    ));
+
+    let mut writer = writer;
+    writer
+        .write_all(b"not-json\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n")
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+
+    let got1 = tokio::time::timeout(std::time::Duration::from_secs(2), rx1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(got1, super::stdio_reader::ReaderMessage::ParseError(_)),
+        "坏行应投递给最老请求，实际 {:?}",
+        got1
+    );
+    let got2 = tokio::time::timeout(std::time::Duration::from_secs(2), rx2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(got2, super::stdio_reader::ReaderMessage::Response(_)),
+        "其它请求不能被坏行连坐，实际 {:?}",
+        got2
+    );
+    handle.abort();
+}
+
+/// 生产通知处理器：服务器取消通知要真的 cancel 对应 token；工具表变更要真的
+/// 推进代次。防止 reader 把通知接进来却调了个空实现。
+#[tokio::test]
+async fn stdio_notification_handler_cancels_token_and_advances_generation() {
+    let pending: Arc<RwLock<HashMap<u64, CancellationToken>>> =
+        Arc::new(RwLock::new(HashMap::new()));
+    let token = CancellationToken::new();
+    pending.write().await.insert(42, token.clone());
+    let generation = ToolListGeneration::default();
+
+    super::handle_stdio_notification(
+        &serde_json::json!({
+            "method": "notifications/cancelled",
+            "params": { "requestId": 42 }
+        }),
+        &pending,
+        &generation,
+        None,
+        "diag-probe",
+    )
+    .await;
+    assert!(token.is_cancelled(), "取消通知必须触发 CancellationToken");
+
+    super::handle_stdio_notification(
+        &serde_json::json!({ "method": "notifications/tools/list_changed" }),
+        &pending,
+        &generation,
+        None,
+        "diag-probe",
+    )
+    .await;
+    assert_eq!(generation.get(), 1, "工具表变更通知必须推进代次");
+}

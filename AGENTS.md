@@ -112,6 +112,10 @@ cd gui && npx playwright install chromium && npm run test:e2e
   插件只看到半截请求链。两个事件与 `PostToolUse` 一样保持只读，**不得**下放
   header / payload 改写（core 层拿不到 HTTP headers/status，且开放改写等于允许
   插件篡改鉴权头）。契约见 `docs/sdk.md` §4。
+- stdio 传输只允许**一个常驻 reader 独占 stdout**：请求侧必须先向
+  `ResponseRouter` 注册 oneshot 再写 stdin，通知统一交 `handle_stdio_notification`。
+  不要退回「每个请求自己持 stdout 锁读行」——那会让空闲期下行无人读，并需要
+  `early_responses` 暂存表给并发请求擦屁股。契约见 `docs/mcp-conformance.md` §6。
 
 ## 6. 已知技术债（动之前先读，别重复立项）
 
@@ -123,7 +127,7 @@ cd gui && npx playwright install chromium && npm run test:e2e
 | `script` 会话级隔离 | 未实现；`tools.result_json` / `tools.search` / `tools.describe` 已落地 | `docs/plan-script-tool.md` §12 |
 | 官方 `@modelcontextprotocol/conformance` 未接入 | 需先协议升级 + OAuth 决策 + HTTP server 或 adapter；离线自建套件已进 CI | `docs/mcp-conformance.md` §3-4 |
 | `notifications/tools/list_changed` | **client 侧已接线**（代次 → 轮次边界刷新）；**server 侧已声明并下发**（响应后按代次补发、多次变更合并）。两侧同受 stdio 单流限制：空闲时推送要等下一条请求 | `docs/mcp-conformance.md` §6 |
-| stdio 常驻 reader | 未做：通知与响应共用同一个读循环，空闲期推送不实时。改造需「独立读取任务 + 请求/响应分发器」，会动 `early_responses` / `pending_requests` / cancel 与 `Drop` 语义，属传输层重构，不与其他改动混做 | `docs/mcp-conformance.md` §6、`mcp/mod.rs:829` |
+| ~~stdio 常驻 reader~~ | **已接线**（2026-11-15，v1.0.575 后）：`stdio_reader::drive_stdio_reader` 独占 stdout + `ResponseRouter` 按 id 投递 oneshot；空闲期下行可实时读到，`early_responses` / `MAX_MISMATCH` 已删。cancel / Drop / 300s 超时 / EOF 诊断语义保持，restart 换 router。**边界**：本项目自带 MCP server 仍只在响应后补发 list_changed；client 不重入 `tools/list`，刷新仍在轮次边界。27 条接线契约中 3 条专属且经三条负向实证 | `docs/mcp-conformance.md` §6、`mcp/stdio_reader.rs`、`mcp/mod.rs` |
 | `trajectory.rs` | **已补只读导出**：`sinocode session trajectory <ID>`（`--kind` / `--limit` / `--json`），坏行跳过不废文件；只读视图，仍是本地审计流、非遥测契约 | `trajectory.rs::read_session`、`commands.rs`、`docs/rpc.md` |
 | Playwright e2e | **已进 CI**（`gui-e2e` job），5 个用例 / 本机与 Linux 均实测通过 | `gui/e2e/`、`ci.yml` |
 | 模型能力元数据双源 | `model_catalog`（按模型精确值）与 `ProviderConfig::max_context_window`（provider 保守预算）**语义不同、有意并存**。强行统一会让 `gpt-4` 的压缩预算从 200k 掉到 8k，属行为变更，需独立实测 | `model_catalog.rs`、`provider/types.rs` |

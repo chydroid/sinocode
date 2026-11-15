@@ -200,6 +200,18 @@ $contracts = @(
     @{
         id = 'provider-observation-readonly-guard'; needle = 'is_read_only_observer('; minFiles = 2
         note = '只读判定要有唯一权威源且被 SDK 分发层消费（hooks/mod.rs 定义 + sdk.rs 净化），避免「文档说只读、实现却能 deny」'
+    },
+    @{
+        id = 'mcp-stdio-reader-assembly'; needle = 'stdio_reader::spawn_stdio_reader('; minFiles = 1
+        note = 'stdio 必须在 start() 装配常驻 reader；退回「每个请求自己读 stdout」会让空闲期推送要等下一条请求才被读到'
+    },
+    @{
+        id = 'mcp-stdio-response-router'; needle = '.router.register('; minFiles = 1
+        note = '请求侧必须向分发器注册 oneshot 再写 stdin；退回直读 stdout 会让并发响应重新需要「代读暂存表」'
+    },
+    @{
+        id = 'mcp-stdio-notification-handler'; needle = 'handle_stdio_notification(&value,'; minFiles = 1
+        note = '常驻 reader 读到的通知必须交给宿主处理器（取消 / 进度 / 日志 / 工具表变更），空回调等于空闲期推送被吞'
     }
 )
 

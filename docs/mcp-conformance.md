@@ -103,14 +103,39 @@ Pi（`D:\develop\pi`）在 CI 里跑 pinned `@modelcontextprotocol/conformance@0
 | 客户端 | `McpClient::tool_list_generation()` / `mark_tool_list_changed()` | 两种传输统一读代次；宿主也可主动标记「工具表可能已变」 |
 | 上层 | `AgentLoop::poll_mcp_tool_changes()`（`agent/mcp_tools.rs`） | `run_turn` 主循环每轮开头比对所有客户端代次之和，变化才 `refresh_mcp_tools()` |
 
-**为何不在收到通知的瞬间刷新**：stdio 的通知是在「等待某个请求响应」的读循环里
-顺带解析的，此刻重入 `tools/list` 会与在途请求争抢 stdout；HTTP SSE 同理仍在
-事件流中。延后到轮次边界才不会破坏在途请求。
+**为何不在收到通知的瞬间刷新**：stdio 只有一条 stdin 写端，此刻重入
+`tools/list` 会与在途请求争抢；HTTP SSE 同理仍在事件流中。延后到轮次边界
+才不会破坏在途请求。
 
-**已知限制（不宣称实时）**：stdio 没有常驻 reader，服务器在完全空闲时推送的
-通知要等下一次请求才会被读到。健康 watchdog（每 60s）与用户手动
-`/mcp refresh` 仍是兜底路径。要做到严格实时需把 stdio 改成独立读取任务 +
-请求/响应分发器，属传输层重构，另行立项。
+### 客户端 stdio 常驻 reader（2026-11-15 补齐）
+
+旧实现的每个请求自己持 stdout 锁逐行读，因此**完全没有在途请求时没人在读
+stdout**：服务端空闲推送要等下一次请求才被解析，并发响应还得靠
+`early_responses` 暂存「代读」到的别人的响应。现改为：
+
+| 层 | 位置 | 职责 |
+|---|---|---|
+| 常驻读取任务 | `mcp/stdio_reader.rs::drive_stdio_reader`（由 `StdioMcpClient::start` 装配） | 独占 stdout，逐行解析；通知即时回调宿主，响应按 JSON-RPC id 投递 |
+| 分发器 | `ResponseRouter`（`register` / `deliver` / `mark_closed`） | 请求侧注册 oneshot 后写 stdin；EOF 广播 `Closed` 并让后续请求立即失败，不再空等 300s |
+| 通知处理 | `handle_stdio_notification` | 取消（cancel token）/ 进度 / 日志 / 工具表变更（推进代次），只读观测与转发，不重入 `tools/list` |
+
+`early_responses` 暂存表与 `MAX_MISMATCH` 兜底随之删除：响应从不「读错行」。
+`cancel`、`Drop`（终止进程树 + abort reader）、300s 超时、EOF 带 stderr 诊断
+的语义保持；`stop → start` 会换掉旧 router，避免上一次 EOF 的 closed 标记
+让新连接的请求立即失败。
+
+契约由 `scripts/check-wiring.ps1` 三条（`mcp-stdio-reader-assembly` /
+`mcp-stdio-response-router` / `mcp-stdio-notification-handler`）守住，
+`crates/sinocode-tools/src/mcp/tests.rs` 的 duplex 时序用例与
+`mcp_conformance.rs` 的 `stdio-idle-notifications` scenario（4 条 check，已登记
+基线）覆盖「空闲期零请求收到通知」「乱序响应（含字符串 id）各归其主」
+「EOF 立即关单」「坏行只让最老请求失败」。
+
+**边界（不宣称严格端到端实时）**：客户端侧任意空闲期下行现在都能被实时读到；
+本项目自带的 MCP server 仍按 §"Server 侧" 的节奏**只在每条响应之后**比对并
+补发 `notifications/tools/list_changed`（stdio 单流，不能插在在途响应中间），
+所以服务完全空闲时变更仍要等下一次请求由 server 下发。健康 watchdog
+（每 60s）与 `/mcp refresh` 继续作为兜底。
 
 ### Server 侧（2026-11-15 补齐）
 
@@ -135,6 +160,6 @@ Server 侧契约由 `crates/sinocode-tools/tests/mcp_server_protocol.rs` 守：
 断言不用「超时即无输出」（取消 `read_line` 有 cancel-safety 隐患），而是
 「再发一条请求，下一行必须是它的响应」——多推或提前推都会让断言变红。
 
-两侧都有同一个固有限制：stdio 是串行单流，服务**空闲**时的变更要等下一条
-请求才会被读到并下发。要做到严格实时需改成独立读取任务 + 请求/响应分发器，
-属传输层重构，见 `AGENTS.md` §6 待办。
+两侧的分工仍是：server 只在响应之后补发，client 在轮次边界比对代次后重拉。
+客户端自 2026-11-15 起有常驻 reader（见上），空闲期到达的下行会被实时读取；
+server 侧的「空闲不发」是 stdio 单流的有意节奏，不是客户端读不到。

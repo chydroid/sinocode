@@ -826,6 +826,123 @@ async fn scenario_jsonrpc_error() -> Vec<Check> {
 }
 
 // =============================================================================
+// stdio 常驻 reader 时序契约
+// =============================================================================
+
+/// 用 `tokio::io::duplex` 驱动**生产** `drive_stdio_reader`：不联网、不依赖
+/// 子进程或 POSIX shell，Windows / CI 都能跑。守住传输层重构后容易退化的
+/// 三件事：空闲期推送实时可达、乱序响应按 id 各归其主、EOF 后立即关单。
+async fn scenario_stdio_idle_notifications() -> Vec<Check> {
+    use sinocode_tools::mcp::stdio_reader::{drive_stdio_reader, ReaderMessage, ResponseRouter};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::BufReader;
+
+    let router = ResponseRouter::new();
+    let (writer, reader) = tokio::io::duplex(8192);
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_in_task = seen.clone();
+    let router_in_task = router.clone();
+
+    let handle = tokio::spawn(async move {
+        drive_stdio_reader(
+            BufReader::new(reader),
+            router_in_task,
+            move |value| {
+                let seen = seen_in_task.clone();
+                async move {
+                    if value.get("method").and_then(|m| m.as_str())
+                        == Some("notifications/tools/list_changed")
+                    {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            },
+            || "MCP 服务器关闭了 stdout".to_string(),
+        )
+        .await
+    });
+
+    let mut writer = writer;
+    // 1) 完全没有在途请求时推送：旧实现要等下一条请求才会读到
+    let idle_write_ok = writer
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n")
+        .await
+        .is_ok()
+        && writer.flush().await.is_ok();
+    let idle_observed = tokio::time::timeout(Duration::from_secs(2), async {
+        while seen.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    let pending_after_idle = router.pending_count().await;
+
+    // 2) 两个并发请求，先回 id=12，再回字符串 id="11"
+    let rx11 = router.register(11).await;
+    let rx12 = router.register(12).await;
+    let responses_write_ok = writer
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":12,\"result\":{\"v\":\"twelve\"}}\n\
+              {\"jsonrpc\":\"2.0\",\"id\":\"11\",\"result\":{\"v\":\"eleven\"}}\n",
+        )
+        .await
+        .is_ok()
+        && writer.flush().await.is_ok();
+
+    let mut routed_ok = rx11.is_ok() && rx12.is_ok();
+    if let (Ok(rx11), Ok(rx12)) = (rx11, rx12) {
+        let got12 = tokio::time::timeout(Duration::from_secs(2), rx12).await;
+        let got11 = tokio::time::timeout(Duration::from_secs(2), rx11).await;
+        routed_ok &= matches!(
+            got12,
+            Ok(Ok(ReaderMessage::Response(ref v))) if v["result"]["v"] == "twelve"
+        );
+        routed_ok &= matches!(
+            got11,
+            Ok(Ok(ReaderMessage::Response(ref v))) if v["result"]["v"] == "eleven"
+        );
+    }
+    let pending_after_responses = router.pending_count().await;
+
+    // 3) EOF：在途/后续请求立即失败，不等 300s
+    drop(writer);
+    let eof_closed = tokio::time::timeout(Duration::from_secs(2), async {
+        while !router.is_closed().await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    let register_after_eof_fails = router.register(13).await.is_err();
+    handle.abort();
+
+    vec![
+        check(
+            "idle-notification-observed",
+            idle_write_ok && idle_observed && seen.load(Ordering::SeqCst) == 1,
+            format!("空闲期 list_changed 观测数={}", seen.load(Ordering::SeqCst)),
+        ),
+        check(
+            "idle-notification-needs-no-request",
+            pending_after_idle == 0,
+            format!("空闲期在途请求数={pending_after_idle}（必须为 0）"),
+        ),
+        check(
+            "out-of-order-responses-routed",
+            responses_write_ok && routed_ok && pending_after_responses == 0,
+            format!("乱序响应分发={routed_ok}，剩余在途={pending_after_responses}"),
+        ),
+        check(
+            "eof-closes-future-requests",
+            eof_closed && register_after_eof_fails,
+            format!("EOF 关单={eof_closed}，EOF 后新请求立即失败={register_after_eof_fails}"),
+        ),
+    ]
+}
+
+// =============================================================================
 // 门禁入口
 // =============================================================================
 
@@ -846,6 +963,10 @@ async fn mcp_client_conformance_regression_gate() {
         scenario_sse_tool_list_changed().await,
     );
     results.insert("jsonrpc-error".into(), scenario_jsonrpc_error().await);
+    results.insert(
+        "stdio-idle-notifications".into(),
+        scenario_stdio_idle_notifications().await,
+    );
 
     // 把本次结果写到 target/，便于失败时逐条查看（不进版本库）。
     let checks_path =

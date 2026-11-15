@@ -23,10 +23,12 @@ use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
+
+pub mod stdio_reader;
 
 // =============================================================================
 // 工具表变更代次（notifications/tools/list_changed）
@@ -348,26 +350,148 @@ struct StdioMcpClient {
     child: Option<ProcessTreeChild>,
     /// 子进程的 stdin 写入端
     stdin: Option<Arc<Mutex<tokio::process::ChildStdin>>>,
-    /// 子进程的 stdout 读取端
-    stdout: Option<Arc<Mutex<BufReader<tokio::process::ChildStdout>>>>,
     /// 子进程的 stderr 输出缓冲区（后台任务持续读取，防止管道缓冲区满阻塞进程）
     stderr_output: Option<Arc<Mutex<String>>>,
+    /// stdio 常驻读取任务（独占 stdout，按 id 分发响应、实时处理空闲期通知）
+    reader_handle: Option<tokio::task::JoinHandle<stdio_reader::ReaderExit>>,
+    /// 请求/响应分发器：请求侧注册 oneshot，reader 按 JSON-RPC id 投递
+    router: stdio_reader::ResponseRouter,
     /// 可用工具列表
     tools: Vec<McpTool>,
     /// JSON-RPC 请求 ID 计数器
     next_id: Arc<AtomicU64>,
     /// 正在等待响应的请求的取消令牌
     pending_requests: Arc<RwLock<HashMap<u64, CancellationToken>>>,
-    /// 已被某个并发请求「代读」下来、尚未被对应请求取走的 JSON-RPC 响应。
-    ///
-    /// 并发调用共享同一个 stdout：持锁读到的是别人的响应时若直接丢弃，
-    /// 对应请求会一直等它的行（最长 300s 超时）——响应永远不再出现。
-    /// 按 id 暂存即可在对方拿锁后立即取回。
-    early_responses: Arc<Mutex<HashMap<u64, serde_json::Value>>>,
     /// 进度通知发送端（可选，用于转发 notifications/progress 到前端）
     progress_tx: Option<mpsc::UnboundedSender<ProgressNotification>>,
     /// 工具表变更通知代次（上层据此决定是否重新拉 tools/list）
     tool_list_generation: ToolListGeneration,
+}
+
+/// 处理 stdio 服务器推送的 JSON-RPC 通知。
+///
+/// 由常驻 reader 调用（不再嵌在「等待某个请求响应」的读循环里），因此服务器
+/// 在**完全没有在途请求**时推送的通知也会被实时处理。只做观测与转发：
+/// 工具表变更只推进代次，不在此处重入 `tools/list`（会与在途请求争抢 stdin），
+/// 刷新仍由上层在轮次边界统一做。
+async fn handle_stdio_notification(
+    response: &serde_json::Value,
+    pending_requests: &Arc<RwLock<HashMap<u64, CancellationToken>>>,
+    generation: &ToolListGeneration,
+    progress_tx: Option<&mpsc::UnboundedSender<ProgressNotification>>,
+    server_name: &str,
+) {
+    let Some(notif_method) = response.get("method").and_then(|m| m.as_str()) else {
+        return;
+    };
+    let notif_params = response
+        .get("params")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+
+    match notif_method {
+        // 服务器取消通知
+        "notifications/cancelled" => {
+            if let Some(request_id) = notif_params.get("requestId").and_then(|v| v.as_u64()) {
+                if let Some(token) = pending_requests.read().await.get(&request_id) {
+                    token.cancel();
+                    tracing::debug!("收到服务器取消通知: request_id={}", request_id);
+                }
+            }
+        }
+        // 进度通知
+        "notifications/progress" => {
+            let progress = notif_params
+                .get("progress")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let total = notif_params.get("total").and_then(|v| v.as_f64());
+            let message = notif_params
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            tracing::debug!(
+                "MCP 进度通知 [{}]: {}/{}",
+                server_name,
+                progress,
+                total.unwrap_or(0.0)
+            );
+            if let Some(tx) = progress_tx {
+                // R14-DEEP-017: broadcast send 失败（所有接收端关闭）
+                // 不影响工具执行，但记录 debug 日志便于诊断订阅者生命周期
+                if let Err(e) = tx.send(ProgressNotification {
+                    server_name: server_name.to_string(),
+                    tool_name: String::new(),
+                    progress,
+                    total,
+                    message,
+                }) {
+                    tracing::debug!(
+                        "MCP 进度通知广播失败（无活跃订阅者）[{}]: {}",
+                        server_name,
+                        e
+                    );
+                }
+            }
+        }
+        // 日志通知
+        "notifications/message" => {
+            let level = notif_params
+                .get("level")
+                .and_then(|v| v.as_str())
+                .unwrap_or("info");
+            let data = notif_params
+                .get("data")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            match level {
+                "debug" => tracing::debug!("MCP 日志 [{}]: {}", server_name, data),
+                "info" => tracing::info!("MCP 日志 [{}]: {}", server_name, data),
+                "warning" => tracing::warn!("MCP 日志 [{}]: {}", server_name, data),
+                "error" => tracing::error!("MCP 日志 [{}]: {}", server_name, data),
+                _ => tracing::info!("MCP 日志 [{}]: {}", server_name, data),
+            }
+        }
+        // 工具表变更：只记代次，刷新交给轮次边界
+        "notifications/tools/list_changed" => {
+            generation.observe_notification(notif_method);
+            tracing::info!(
+                "MCP 服务器 [{}] 工具表已变更，代次 -> {}",
+                server_name,
+                generation.get()
+            );
+        }
+        _ => {}
+    }
+    tracing::debug!("跳过 MCP 通知: {:?}", response);
+}
+
+/// stdout EOF 时构造诊断文本（保留 stderr 尾部，与旧读循环口径一致）。
+///
+/// 由 reader 在 EOF 时同步调用：用 `try_lock` 读 stderr 缓冲，拿不到锁也不
+/// 阻塞读取任务（此时进程已关闭 stdout，锁只可能被 stderr 任务短暂持有）。
+fn build_stdio_eof_reason(stderr_output: &Arc<Mutex<String>>) -> String {
+    let mut reason = "MCP 服务器关闭了 stdout".to_string();
+    if let Ok(buf) = stderr_output.try_lock() {
+        let trimmed = buf.trim();
+        if !trimmed.is_empty() {
+            let tail: String = trimmed
+                .chars()
+                .rev()
+                .take(2000)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            let excerpt = if trimmed.len() > 2000 {
+                format!("...（省略 {} 字符）", trimmed.len() - 2000)
+            } else {
+                String::new()
+            };
+            reason.push_str(&format!("\nstderr 输出:\n{}{}", excerpt, tail));
+        }
+    }
+    reason
 }
 
 /// 校验 MCP stdio 启动命令与参数，防止恶意配置启动任意进程。
@@ -404,12 +528,12 @@ impl StdioMcpClient {
             config,
             child: None,
             stdin: None,
-            stdout: None,
             stderr_output: None,
+            reader_handle: None,
+            router: stdio_reader::ResponseRouter::new(),
             tools: Vec::new(),
             next_id: Arc::new(AtomicU64::new(1)),
             pending_requests: Arc::new(RwLock::new(HashMap::new())),
-            early_responses: Arc::new(Mutex::new(HashMap::new())),
             progress_tx: None,
             tool_list_generation: ToolListGeneration::default(),
         }
@@ -420,6 +544,16 @@ impl StdioMcpClient {
     /// 设置后，服务器发送的 `notifications/progress` 将通过此通道转发给前端。
     pub fn set_progress_sender(&mut self, tx: mpsc::UnboundedSender<ProgressNotification>) {
         self.progress_tx = Some(tx);
+    }
+
+    /// 停止常驻 reader（stop / Drop / 重启共用）。
+    ///
+    /// 进程树终止后 stdout 会 EOF，reader 通常自行退出；显式 abort 是为了让
+    /// 句柄立即释放，不依赖子进程是否配合关闭管道。
+    fn abort_reader(&mut self) {
+        if let Some(handle) = self.reader_handle.take() {
+            handle.abort();
+        }
     }
 
     /// 检查子进程是否仍在运行
@@ -546,8 +680,35 @@ impl StdioMcpClient {
 
         self.child = Some(process_tree_child);
         self.stdin = Some(Arc::new(Mutex::new(stdin)));
-        self.stdout = Some(Arc::new(Mutex::new(BufReader::new(stdout))));
-        self.stderr_output = Some(stderr_output);
+        self.stderr_output = Some(stderr_output.clone());
+
+        // 常驻 reader 独占 stdout：空闲期推送也能被实时读到，响应按 JSON-RPC id
+        // 分发给各自的 oneshot。请求侧不再持有 stdout 锁，也就不再需要
+        // 「代读响应暂存表」。
+        // 重启（stop → start）时必须换掉旧 router：旧 reader 若在进程退出时
+        // 已把它标记为 closed，新连接的请求会立即拿到「stdout 已关闭」。
+        self.abort_reader();
+        self.router = stdio_reader::ResponseRouter::new();
+        let router = self.router.clone();
+        let pending_requests = self.pending_requests.clone();
+        let generation = self.tool_list_generation.clone();
+        let progress_tx = self.progress_tx.clone();
+        let server_name = self.config.name.clone();
+        let stderr_for_eof = stderr_output.clone();
+        self.reader_handle = Some(stdio_reader::spawn_stdio_reader(
+            BufReader::new(stdout),
+            router,
+            move |value| {
+                let pending = pending_requests.clone();
+                let gen = generation.clone();
+                let tx = progress_tx.clone();
+                let name = server_name.clone();
+                async move {
+                    handle_stdio_notification(&value, &pending, &gen, tx.as_ref(), &name).await;
+                }
+            },
+            move || build_stdio_eof_reason(&stderr_for_eof),
+        ));
 
         tracing::info!("MCP 服务器 '{}' 已启动 (stdio)", self.config.name);
 
@@ -618,7 +779,7 @@ impl StdioMcpClient {
             tracing::info!("MCP 服务器 '{}' 已停止", self.config.name);
         }
         self.stdin = None;
-        self.stdout = None;
+        self.abort_reader();
         self.tools.clear();
         Ok(())
     }
@@ -836,10 +997,6 @@ impl StdioMcpClient {
             .stdin
             .as_ref()
             .ok_or_else(|| ToolError::Internal("MCP 服务器未启动（stdin 不可用）".to_string()))?;
-        let stdout = self
-            .stdout
-            .as_ref()
-            .ok_or_else(|| ToolError::Internal("MCP 服务器未启动（stdout 不可用）".to_string()))?;
 
         let request = JsonRpcRequest {
             jsonrpc: "2.0",
@@ -852,283 +1009,71 @@ impl StdioMcpClient {
             .map_err(|e| ToolError::Internal(format!("序列化 JSON-RPC 请求失败: {}", e)))?;
         request_line.push('\n');
 
-        // 发送请求
+        // 先注册再写 stdin：常驻 reader 随时可能读到响应，注册晚一拍就会丢。
+        let rx = self
+            .router
+            .register(id)
+            .await
+            .map_err(ToolError::Internal)?;
+
         {
             let mut stdin_guard = stdin.lock().await;
-            stdin_guard
-                .write_all(request_line.as_bytes())
-                .await
-                .map_err(|e| ToolError::Internal(format!("写入 MCP 服务器 stdin 失败: {}", e)))?;
-            stdin_guard
-                .flush()
-                .await
-                .map_err(|e| ToolError::Internal(format!("flush MCP 服务器 stdin 失败: {}", e)))?;
+            if let Err(e) = stdin_guard.write_all(request_line.as_bytes()).await {
+                self.router.unregister(id).await;
+                return Err(ToolError::Internal(format!(
+                    "写入 MCP 服务器 stdin 失败: {}",
+                    e
+                )));
+            }
+            if let Err(e) = stdin_guard.flush().await {
+                self.router.unregister(id).await;
+                return Err(ToolError::Internal(format!(
+                    "flush MCP 服务器 stdin 失败: {}",
+                    e
+                )));
+            }
         }
 
         tracing::debug!("MCP 发送请求: method={}, id={}", method, id);
 
-        let pending_requests = self.pending_requests.clone();
+        // 通知由常驻 reader 实时处理，这里只等属于自己的那条响应。
+        // 300s 兜底口径不变（真正的总预算由 executor 侧超时截断）。
+        let received = tokio::time::timeout(std::time::Duration::from_secs(300), rx).await;
+        // 成功 / 超时 / 取消都要摘掉注册，避免 router 表随会话常驻。
+        self.router.unregister(id).await;
 
-        // 读取响应，跳过通知消息
-        let response = 'resp: {
-            let mut stdout_guard = stdout.lock().await;
-            // 先取回被并发请求「代读」并暂存的响应（见 early_responses 字段注释）。
-            // 必须在持 stdout 锁后取：暂存操作总是在持该锁期间发生。
-            if let Some(cached) = self.early_responses.lock().await.remove(&id) {
-                match serde_json::from_value::<JsonRpcResponse>(cached) {
-                    Ok(r) => break 'resp r,
-                    Err(e) => {
-                        return Err(ToolError::Internal(format!(
-                            "解析 MCP 服务器响应失败: {}",
-                            e
-                        )))
-                    }
-                }
-            }
-            // R4.3c: 连续 ID 不匹配计数器，防止高频通知/异常服务器导致无限循环
-            let mut mismatch_count = 0u32;
-            const MAX_MISMATCH: u32 = 50;
+        let message = received
+            .map_err(|_| {
+                ToolError::TimeoutError(format!("等待 MCP 服务器响应超时 (method={})", method))
+            })?
+            .map_err(|_| {
+                ToolError::Internal(format!("MCP stdio reader 已退出 (method={})", method))
+            })?;
 
-            loop {
-                let mut line = String::new();
-
-                // 设置读取超时
-                //
-                // 该超时只用于兜底：服务器若为真死/挂起，最终由 executor 侧的总超时
-                // （tool_timeouts["mcp_timeout_secs"]/["mcp"]，默认 120s）截断并重启，
-                // 本层无需过早打断。故这里放宽到 300s，避免把一个"仍在正常处理但较慢"
-                // 的 MCP 服务器（如 Playwright 冷启动 + 加载慢页面，browser_navigate
-                // 曾因 30s 内未返回首行响应被误杀，报 `等待 MCP 服务器响应超时`）判为失败。
-                // 外层 executor 的 select! sleep 会在总预算到期时主动丢弃本 future。
-                let read_result = tokio::time::timeout(
-                    std::time::Duration::from_secs(300),
-                    stdout_guard.read_line(&mut line),
-                )
-                .await
-                .map_err(|_| {
-                    ToolError::TimeoutError(format!("等待 MCP 服务器响应超时 (method={})", method))
-                })?
-                .map_err(|e| ToolError::Internal(format!("读取 MCP 服务器 stdout 失败: {}", e)))?;
-
-                if read_result == 0 {
-                    // 进程关闭了 stdout，捕获 stderr 输出以提供更完整的错误信息
-                    let stderr_hint = if let Some(stderr_buf) = &self.stderr_output {
-                        let buf = stderr_buf.lock().await;
-                        let trimmed = buf.trim();
-                        if !trimmed.is_empty() {
-                            // 只取最后 2000 字符，避免错误信息过长
-                            let excerpt = if trimmed.len() > 2000 {
-                                format!("...（省略 {} 字符）", trimmed.len() - 2000)
-                            } else {
-                                String::new()
-                            };
-                            let tail = trimmed
-                                .chars()
-                                .rev()
-                                .take(2000)
-                                .collect::<String>()
-                                .chars()
-                                .rev()
-                                .collect::<String>();
-                            format!("\nstderr 输出:\n{}{}", excerpt, tail)
-                        } else {
-                            String::new()
-                        }
-                    } else {
-                        String::new()
-                    };
-                    return Err(ToolError::Internal(format!(
-                        "MCP 服务器关闭了 stdout{}",
-                        stderr_hint
-                    )));
-                }
-
-                // 解析 JSON-RPC 响应
-                let response: serde_json::Value =
-                    serde_json::from_str(line.trim()).map_err(|e| {
-                        ToolError::Internal(format!(
-                            "解析 MCP 服务器响应失败: {} (原始内容: {:?})",
-                            e,
-                            line.trim()
-                        ))
-                    })?;
-
-                // 检查是否为通知（没有 id 字段或有 method 字段）
-                if response.get("id").is_none() || response.get("method").is_some() {
-                    // 处理服务器通知
-                    if let Some(notif_method) = response.get("method").and_then(|m| m.as_str()) {
-                        let notif_params = response
-                            .get("params")
-                            .cloned()
-                            .unwrap_or(serde_json::Value::Null);
-                        match notif_method {
-                            // 服务器取消通知
-                            "notifications/cancelled" => {
-                                if let Some(request_id) =
-                                    notif_params.get("requestId").and_then(|v| v.as_u64())
-                                {
-                                    if let Some(token) =
-                                        pending_requests.read().await.get(&request_id)
-                                    {
-                                        token.cancel();
-                                        tracing::debug!(
-                                            "收到服务器取消通知: request_id={}",
-                                            request_id
-                                        );
-                                    }
-                                }
-                            }
-                            // 进度通知
-                            "notifications/progress" => {
-                                let progress = notif_params
-                                    .get("progress")
-                                    .and_then(|v| v.as_f64())
-                                    .unwrap_or(0.0);
-                                let total = notif_params.get("total").and_then(|v| v.as_f64());
-                                let message = notif_params
-                                    .get("message")
-                                    .and_then(|v| v.as_str())
-                                    .map(|s| s.to_string());
-                                tracing::debug!(
-                                    "MCP 进度通知 [{}]: {}/{}",
-                                    self.config.name,
-                                    progress,
-                                    total.unwrap_or(0.0)
-                                );
-                                if let Some(tx) = &self.progress_tx {
-                                    // R14-DEEP-017: broadcast send 失败（所有接收端关闭）
-                                    // 不影响工具执行，但记录 debug 日志便于诊断订阅者生命周期
-                                    if let Err(e) = tx.send(ProgressNotification {
-                                        server_name: self.config.name.clone(),
-                                        tool_name: String::new(),
-                                        progress,
-                                        total,
-                                        message,
-                                    }) {
-                                        tracing::debug!(
-                                            "MCP 进度通知广播失败（无活跃订阅者）[{}]: {}",
-                                            self.config.name,
-                                            e
-                                        );
-                                    }
-                                }
-                            }
-                            // 日志通知
-                            "notifications/message" => {
-                                let level = notif_params
-                                    .get("level")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("info");
-                                let data = notif_params
-                                    .get("data")
-                                    .cloned()
-                                    .unwrap_or(serde_json::Value::Null);
-                                match level {
-                                    "debug" => {
-                                        tracing::debug!("MCP 日志 [{}]: {}", self.config.name, data)
-                                    }
-                                    "info" => {
-                                        tracing::info!("MCP 日志 [{}]: {}", self.config.name, data)
-                                    }
-                                    "warning" => {
-                                        tracing::warn!("MCP 日志 [{}]: {}", self.config.name, data)
-                                    }
-                                    "error" => {
-                                        tracing::error!("MCP 日志 [{}]: {}", self.config.name, data)
-                                    }
-                                    _ => {
-                                        tracing::info!("MCP 日志 [{}]: {}", self.config.name, data)
-                                    }
-                                }
-                            }
-                            // 工具表变更：只记代次，不在此处重拉 tools/list。
-                            // 本循环处于「等待某个请求响应」的临界区，重入
-                            // send_request 会与当前请求争抢 stdout；由上层在
-                            // 轮次边界统一刷新（见 AgentLoop::poll_mcp_tool_changes）。
-                            "notifications/tools/list_changed" => {
-                                self.tool_list_generation.observe_notification(notif_method);
-                                tracing::info!(
-                                    "MCP 服务器 [{}] 工具表已变更，代次 -> {}",
-                                    self.config.name,
-                                    self.tool_list_generation.get()
-                                );
-                            }
-                            _ => {}
-                        }
-                    }
-                    tracing::debug!("跳过 MCP 通知: {:?}", response);
-                    continue;
-                }
-
-                // 验证响应 ID 匹配请求 ID，防止乱序响应导致错误结果。
-                //
-                // 注意必须在解析成 JsonRpcResponse **之前**判断：并发调用共用
-                // 同一个 stdout 锁，本请求可能先读到「别人的」响应。直接丢弃会
-                // 让那个请求再也等不到自己的响应（空耗到 300s 超时）。
-                // 按 id 暂存到 early_responses，对方拿锁后即可取回。
-                let resp_id = response.get("id");
-                if !resp_id.is_some_and(|v| jsonrpc_id_matches(v, id)) {
-                    if let Some(other_id) = resp_id.and_then(|v| {
-                        v.as_u64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-                    }) {
-                        let mut stash = self.early_responses.lock().await;
-                        // 已超时/被丢弃的请求不会再来取回响应，若不加约束这些条目会
-                        // 随 McpServer 生命周期常驻内存（单条可能是大体积工具结果）。
-                        // 只回收「已不在 pending_requests 中」的旧条目，
-                        // 避免误删仍在等待中的响应。
-                        const MAX_EARLY_RESPONSES: usize = 64;
-                        if stash.len() >= MAX_EARLY_RESPONSES {
-                            let pending = self.pending_requests.read().await;
-                            let orphans: Vec<u64> = stash
-                                .keys()
-                                .copied()
-                                .filter(|k| !pending.contains_key(k))
-                                .collect();
-                            drop(pending);
-                            for k in orphans {
-                                stash.remove(&k);
-                            }
-                        }
-                        stash.insert(other_id, response.clone());
-                    }
-                    mismatch_count += 1;
-                    if mismatch_count >= MAX_MISMATCH {
-                        return Err(ToolError::Internal(format!(
-                            "MCP 响应 ID 连续 {} 次不匹配 (期望 {}), 服务器可能异常",
-                            mismatch_count, id
-                        )));
-                    }
-                    tracing::warn!(
-                        "MCP 响应 ID 不匹配: 期望 {}, 实际 {:?}, 暂存给对应请求 ({}/{})",
-                        id,
-                        resp_id,
-                        mismatch_count,
-                        MAX_MISMATCH
-                    );
-                    continue;
-                }
-
-                // 这是本请求的正常响应，解析为 JsonRpcResponse
-                let response: JsonRpcResponse = serde_json::from_value(response).map_err(|e| {
-                    ToolError::Internal(format!(
-                        "解析 MCP 服务器响应失败: {} (原始内容: {:?})",
-                        e,
-                        line.trim()
-                    ))
-                })?;
-
-                // 验证 JSON-RPC 版本
-                if response.jsonrpc != "2.0" {
-                    tracing::warn!(
-                        "MCP 服务器返回非 2.0 版本的 JSON-RPC 响应: {}",
-                        response.jsonrpc
-                    );
-                }
-
-                break response;
-            }
+        let value = match message {
+            stdio_reader::ReaderMessage::Response(v) => v,
+            stdio_reader::ReaderMessage::Closed(reason) => return Err(ToolError::Internal(reason)),
+            stdio_reader::ReaderMessage::ParseError(e) => return Err(ToolError::Internal(e)),
         };
+
+        // 防御乱序/异常服务器：投递过来的响应仍要核对 id。
+        let resp_id = value.get("id").cloned();
+        if !resp_id.as_ref().is_some_and(|v| jsonrpc_id_matches(v, id)) {
+            return Err(ToolError::Internal(format!(
+                "MCP 响应 ID 不匹配: 请求 id={}, 响应 id={:?}",
+                id, resp_id
+            )));
+        }
+
+        let response: JsonRpcResponse = serde_json::from_value(value)
+            .map_err(|e| ToolError::Internal(format!("解析 MCP 服务器响应失败: {}", e)))?;
+
+        if response.jsonrpc != "2.0" {
+            tracing::warn!(
+                "MCP 服务器返回非 2.0 版本的 JSON-RPC 响应: {}",
+                response.jsonrpc
+            );
+        }
 
         // 检查是否有错误
         if let Some(error) = response.error {
@@ -1308,6 +1253,9 @@ impl StdioMcpClient {
 
 impl Drop for StdioMcpClient {
     fn drop(&mut self) {
+        // reader 任务只持有 router / 通道 / stderr 缓冲，不持有 client 本身，
+        // 因此不会阻止 Drop；先 abort 再终止进程树，顺序不影响进程回收。
+        self.abort_reader();
         if let Some(mut child) = self.child.take() {
             // 终止整棵进程树，防止只 kill 直接子进程而留下孙子进程
             child.terminate_tree();
