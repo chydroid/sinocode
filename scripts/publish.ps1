@@ -268,10 +268,21 @@ if ($WhatIf) {
   # sync-version.ps1：Cargo.toml -> tauri.conf.json / package.json / README 徽章
   & pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\sync-version.ps1
   if ($LASTEXITCODE -ne 0) { Die "sync-version.ps1 失败" }
-  # gui\package-lock.json：sync-version.ps1 不覆盖，单独同步（只替换等于旧版本号的字段，安全）
+  # gui\package-lock.json：sync-version.ps1 不覆盖，单独同步。
+  # 旧实现只替换「恰好等于上一版版本号」的字段：一旦 lock 落后不止一版就替换不到
+  # 任何东西，lock 永久停在旧版本（2026-11-16 实测：Cargo=1.0.577、lock=1.0.573，
+  # 发布时静默跳过）。现在只改根包的两个 version 字段——首个 `"version"`（顶层）
+  # 与 `packages[""]` 根块内的首个 `"version"`——依赖树一个字节都不动。
   $lockPath = Join-Path $repoRoot "gui\package-lock.json"
   $lock = [System.IO.File]::ReadAllText($lockPath, [System.Text.Encoding]::UTF8)
-  $newLock = [regex]::Replace($lock, ('"version":\s*"' + [regex]::Escape($cargoVer) + '"'), ('"version": "' + $Version + '"'))
+  $verRx = [regex]('"version":\s*"[^"]+"')
+  $newLock = $verRx.Replace($lock, ('"version": "' + $Version + '"'), 1)
+  $rootAnchor = $newLock.IndexOf('"": {')
+  if ($rootAnchor -ge 0) {
+    $head = $newLock.Substring(0, $rootAnchor)
+    $tail = $newLock.Substring($rootAnchor)
+    $newLock = $head + $verRx.Replace($tail, ('"version": "' + $Version + '"'), 1)
+  }
   if ($newLock -ne $lock) {
     [System.IO.File]::WriteAllText($lockPath, $newLock, (New-Object System.Text.UTF8Encoding($false)))
     Ok "gui\package-lock.json 已同步为 $Version"
@@ -428,15 +439,18 @@ if ($WhatIf) {
   # Cargo.lock 是版本 bump 的确定性产物（workspace 成员版本号在质量门/构建的
   # 第一次 cargo 调用时被重解析，必然晚于步骤 3 的清单采集）——必须随 release
   # 提交，否则 tag 上的 tree 里 Cargo.toml=新版本、Cargo.lock=旧版本，
-  # CI 的 cargo metadata --locked 直接 101（v1.0.577 实测）。加进去若 lock 未变
-  # 则 git add 是 no-op，无害。GUI 的 package-lock.json 同理由 sync 阶段产生，
-  # 若出现也一并纳入。
+  # CI 的 cargo metadata --locked 直接 101。GUI 的 package-lock.json 同理由
+  # sync 阶段产生，若出现也一并纳入。
+  #
+  # 顺序不能反：必须**先**重新采集提交时的改动，再挑版本锁文件。旧实现先 foreach
+  # （读的是上一步遗留的 $nowChanged，通常为空）后重新采集，于是 lock 永远漏提交
+  # ——v1.0.577 首跑与 v1.0.578 首跑各实测一次（后者靠事后补提交 + 前移 tag 修复）。
+  $nowChanged = @(Get-ChangedPaths)
   foreach ($generated in @("Cargo.lock", "gui/package-lock.json")) {
     if (($nowChanged -contains $generated) -and ($stagePaths -notcontains $generated)) {
       $stagePaths += $generated
     }
   }
-  $nowChanged = @(Get-ChangedPaths)
   $lateArrivals = @($nowChanged | Where-Object { $stagePaths -notcontains $_ })
   if ($lateArrivals.Count -gt 0) {
     Warn "构建期间出现的新改动（本次不提交，留待下个版本）：$($lateArrivals -join ', ')"
