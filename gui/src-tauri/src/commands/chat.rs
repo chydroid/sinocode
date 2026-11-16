@@ -135,6 +135,18 @@ pub(crate) async fn send_message(
             .as_ref()
             .map(|d| d.config.clone())
             .unwrap_or_default();
+        // 新会话（无已有数据）：meta 的 agent_config 必须写引擎将要使用的真实
+        // 配置，而不是 SessionConfig::default() 的假值——否则会话文件记录的
+        // max_iterations/effort_level 与实际运行脱节（2026-11-16 21:02 会话
+        // 实证：meta 记 200/normal，引擎实际跑 500/ultra，误导排查与 resume
+        // 重建）。与下方引擎装配（agent_config 构建处）同一来源与同一覆盖。
+        if existing_data.is_none() {
+            let live_cfg = state.config.read().await;
+            session_config.agent_config = live_cfg.agent.clone();
+            session_config.agent_config.gui_surface = true;
+            session_config.agent_config.context_window_override =
+                Some(live_cfg.general.context_window);
+        }
         // 关键修复：同步 config.root_path 为**本窗口**的项目根
         // 之前的代码完全保留旧会话的 config，导致项目切换后会话仍指向旧项目目录。
         // 这里不能读 `config.general.project_root`：它是多窗口共享的持久化字段，

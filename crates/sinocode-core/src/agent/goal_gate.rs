@@ -45,6 +45,15 @@ impl AgentLoop {
             return false;
         }
 
+        // 2.5 后台阻塞任务（并行子代理批次）在飞 → 放行停止。
+        // 与 Goal Gate 的批次豁免同一口径：收尾正是批次协议要求的行为
+        // （"请立即结束本轮回复"），Responding 分支会阻塞等待批次完成并
+        // 带着「后台任务已有结果返回」重入主循环，届时任务自然收尾。
+        // 此前此处会先注入 3 次 nudge 拉回循环，与批次协议互相矛盾。
+        if self.has_blocking_async_tools() {
+            return false;
+        }
+
         // 3. 检查 task_tree 是否有未完成任务
         let total = self.task_tree.total_count();
         let completed = self.task_tree.completed_count();
@@ -80,23 +89,28 @@ impl AgentLoop {
         true
     }
 
-    /// 上次 Goal Gate 拦截后模型是否没有产生任何新工具调用。
+    /// 上次 Goal Gate 拦截后模型是否没有产生任何新**有效工作**调用。
     ///
     /// v1.0.478 的「同一轮最多拦截一次」是为了防止模型反复复读同一份总结；
     /// 但一次性闩锁在整个用户轮次内有效，长任务（500 轮上限）中早被耗尽后，
     /// 后续即使 todo 仍 pending/in_progress，总结也会被直接放行。2026-10-23
     /// 12:42 实证：发布任务未完成（todo 仍 in_progress/pending）却放行最终总结。
     ///
-    /// 现改为按「是否推进」判断：拦截后模型又调用了工具（tool_call_count 增长），
-    /// 说明它在继续工作而非复读，允许再次拦截；无新工具调用才抑制拦截，避免复读。
-    fn gate_block_repeat_without_progress(&self) -> bool {
+    /// 现改为按「是否推进」判断：拦截后模型又调用了**有效工作**工具
+    /// （work_tool_call_count 增长），说明它在继续工作而非复读，允许再次拦截；
+    /// 无新有效工作才抑制拦截，避免复读。v1.0.579 口径修正：记账/轮询类调用
+    /// （todo_write / read_tool_result 等，见 [`is_bookkeeping_tool`]）不算新
+    /// 工作——续写提示教模型「先调 todo_write 同步」，模型照做后全量
+    /// tool_call_count 增长会重开闩锁，拦截与应答互相喂养形成死循环
+    /// （2026-11-16 21:02 会话实证：13 次拦截、58 轮空转）。
+    pub(super) fn gate_block_repeat_without_progress(&self) -> bool {
         self.strong_summary_gate_blocks > 0
-            && self.state.tool_call_count <= self.strong_summary_gate_tool_count
+            && self.state.work_tool_call_count <= self.strong_summary_gate_tool_count
     }
 
-    fn record_summary_gate_block(&mut self) {
+    pub(super) fn record_summary_gate_block(&mut self) {
         self.strong_summary_gate_blocks += 1;
-        self.strong_summary_gate_tool_count = self.state.tool_call_count;
+        self.strong_summary_gate_tool_count = self.state.work_tool_call_count;
         self.state.goal_gate_react_count += 1;
     }
 
@@ -274,6 +288,24 @@ impl AgentLoop {
                     MAX_GOAL_REACT
                 )))
                 .await;
+            return GoalGateVerdict::Completed;
+        }
+
+        // 1.5 后台阻塞任务（并行子代理批次）在飞 → 放行收尾。
+        //
+        // 2026-11-16 21:02 会话实证：模型派出并行子代理批次后，按批次协议
+        // （run_subagents_parallel 结果文案「请立即结束本轮回复，不要马上轮询」）
+        // 输出「等待批次完成」的收尾；但 todo 清单里的批次项未清零，规则 7.8
+        // 把它判成「回复不是最终总结」反复拦截——而批次项在批次完成前**不可能**
+        // 标成 completed，于是形成死锁：模型被迫空轮询同一批次 27+11 次
+        // （22:39–23:01，58 轮迭代），直到 12 次反应上限才放行。
+        //
+        // 此时收尾是正确行为：Responding 分支对阻塞任务有界等待（wait_settle），
+        // 拿到结果即回填并以「后台任务已有结果返回，请继续」重入主循环，模型
+        // 基于真实结果继续、todo 随之清零。放行不会丢失门禁——批次结果回来后
+        // 模型的下一次收尾仍会完整经过本 Gate。
+        if self.has_blocking_async_tools() {
+            info!("Goal Gate：后台阻塞任务（子代理批次等）在飞，放行收尾（Responding 将等待并自动续跑）");
             return GoalGateVerdict::Completed;
         }
 

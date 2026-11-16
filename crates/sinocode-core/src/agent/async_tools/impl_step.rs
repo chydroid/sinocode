@@ -210,6 +210,12 @@ impl AgentLoop {
 
         // 累计工具调用次数
         self.state.tool_call_count += tool_calls_vec.len() as u64;
+        // 有效工作调用次数（排除记账/轮询类，供 Goal Gate「拦截后无新工作」
+        // 闩锁使用，口径见 `heuristics::is_bookkeeping_tool`）
+        self.state.work_tool_call_count += tool_calls_vec
+            .iter()
+            .filter(|(name, _)| !is_bookkeeping_tool(name))
+            .count() as u64;
 
         // 按层执行，层内并发，层间顺序执行
         // Bug 修复：原 break 仅退出内层 for 循环，外层 for layer 循环会继续执行后续层。

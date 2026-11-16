@@ -2313,6 +2313,16 @@ pub struct AgentLoopState {
     #[serde(default)]
     pub tool_call_count: u64,
 
+    /// 累计**有效工作**工具调用次数（排除记账/轮询类工具）。
+    ///
+    /// Goal Gate 的「拦截后无新工作才放行」闩锁以此计数为准：todo_write /
+    /// read_tool_result 等调用是模型对续写提示的机械应答或对后台批次的
+    /// 空轮询，不代表任务推进（见 [`heuristics::is_bookkeeping_tool`]）。
+    /// 2026-11-16 21:02 会话实证：以全量 tool_call_count 为口径时，模型
+    /// 每轮 todo_write + 轮询都会重开闩锁，死循环 58 轮才到反应上限。
+    #[serde(default)]
+    pub work_tool_call_count: u64,
+
     /// E3: 按工具名聚合的 Token 成本统计（用于 /tools-audit 审计）
     ///
     /// 对标 `/tools-audit`：每次工具执行后
@@ -2589,6 +2599,7 @@ impl Default for AgentLoopState {
             cache_read_input_tokens: 0,
             total_cost_usd: 0.0,
             tool_call_count: 0,
+            work_tool_call_count: 0,
             per_tool_token_stats: HashMap::new(),
             think_only_retries: 0,
             invalid_retries: 0,
@@ -3039,12 +3050,15 @@ pub struct AgentLoop {
     /// 编号），第二次起直接放行，杜绝重复产出。每轮用户消息开始时复位。
     strong_summary_gate_blocks: u32,
 
-    /// 上一次 Goal Gate 拦截时的 `tool_call_count`。
+    /// 上一次 Goal Gate 拦截时的 `work_tool_call_count`（有效工作调用数）。
     ///
     /// 用于区分「模型反复复读同一份总结」与「模型做了新工作后再次收尾」：
-    /// 只有拦截后仍无新工具调用时，才抑制再次拦截（v1.0.478 防复读）。
+    /// 只有拦截后仍无新**有效工作**调用时，才抑制再次拦截（v1.0.478 防复读）。
     /// 2026-10-23 实证：长用户轮次中一次性闩锁早已耗尽，模型在 todo 仍
     /// pending/in_progress 时输出总结被直接放行，发布任务未完成就结束。
+    /// v1.0.579 口径修正：改用有效工作计数——todo_write / read_tool_result
+    /// 等记账轮询调用不算新工作，否则续写提示教模型调 todo_write、模型照做
+    /// 后闩锁被重开，拦截与应答互相喂养形成死循环（2026-11-16 21:02 实证）。
     strong_summary_gate_tool_count: u64,
 
     /// 上下文记忆 Checkpoint 管理器（可选，用于上下文压缩时保存/恢复关键信息）

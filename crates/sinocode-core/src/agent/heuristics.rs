@@ -100,6 +100,19 @@ pub(super) fn is_wait_polling_tool(name: &str) -> bool {
     )
 }
 
+/// 是否为「记账/等待类」工具：调用它们不代表任务有实质进展。
+///
+/// Goal Gate 的「拦截后无新工作才放行」闩锁
+/// （`gate_block_repeat_without_progress`）必须用**有效工作调用**计数，
+/// 不能把 todo 同步与后台批次轮询算作进展——2026-11-16 21:02 会话实证：
+/// todo 未清零 + 后台批次在飞时，模型每轮按续写提示调 todo_write、轮询
+/// read_tool_result，工具计数持续增长把闩锁永久重开，13 次拦截、58 轮
+/// 空转才等到批次完成。注意 `run_subagents_parallel` 不在此列：派发新
+/// 批次是真实的新工作，应重开闩锁。
+pub(super) fn is_bookkeeping_tool(name: &str) -> bool {
+    is_wait_polling_tool(name) || name == "todo_write"
+}
+
 /// 生成工具调用的唯一签名（基于工具名和参数的哈希）
 ///
 /// 用于区分"正常探索进展"（工具调用发生变化 → 重置无正文计数）与

@@ -803,6 +803,15 @@ pub(crate) async fn new_session(state: tauri::State<'_, Arc<AppState>>) -> Resul
         messages.clear();
     }
 
+    // 重置运行时账本状态：iteration_count / tool_call_decisions 是**窗口级**
+    // 共享状态，新会话必须归零。此前只在 load_session 恢复时写入、new_session
+    // 不清空——上一会话最后一轮的迭代数会泄漏进新会话的首条 meta
+    // （2026-11-16 实证：新会话 meta 带上一会话的 iteration_count=468）。
+    {
+        *state.current_iteration_count.write().await = 0;
+        state.current_tool_call_decisions.write().await.clear();
+    }
+
     // 生成新会话 ID
     let session_id = sinocode_core::generate_session_id(None);
     {

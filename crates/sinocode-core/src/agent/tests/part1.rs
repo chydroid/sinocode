@@ -3874,7 +3874,10 @@ async fn test_goal_gate_reblocks_pending_todos_after_new_tool_work() {
     let mut agent = create_test_agent(provider);
     agent.config.max_iterations = 500;
     agent.state.iteration = 95;
+    // v1.0.579 口径：闩锁以「有效工作调用」计数为准（记账/轮询不算进展），
+    // 因此测试里同步设置 work_tool_call_count 模拟"新工具工作"。
     agent.state.tool_call_count = 100;
+    agent.state.work_tool_call_count = 100;
     agent.state.task_step_statuses = vec!["completed".to_string(), "in_progress".to_string()];
 
     // 模拟本用户轮次早些时候已经拦截过一次（一次性闩锁已耗尽）
@@ -3896,7 +3899,8 @@ async fn test_goal_gate_reblocks_pending_todos_after_new_tool_work() {
     let verdict = agent.goal_gate_check(summary).await;
     assert_eq!(verdict, GoalGateVerdict::Completed);
 
-    // 模型又做了新工作（tool_call_count 增长）→ 仍应拦截
+    // 模型又做了新工作（有效工作计数增长）→ 仍应拦截
+    agent.state.work_tool_call_count = 101;
     agent.state.tool_call_count = 101;
     let verdict = agent.goal_gate_check(summary).await;
     assert!(
@@ -4821,5 +4825,193 @@ fn set_project_root_is_idempotent_on_same_agent_loop() {
         agent.project_root,
         temp.path().to_path_buf(),
         "project_root 仍应更新为最后一次传入值"
+    );
+}
+
+/// 测试 Goal Gate 批次豁免：后台阻塞任务（子代理批次）在飞时放行收尾。
+///
+/// 2026-11-16 21:02 会话实证：模型派出并行子代理批次后按批次协议输出
+/// 「等待批次完成」的收尾，但 todo 清单里的批次项未清零被规则 7.8 反复
+/// 拦截（13 次、58 轮空转）。批次在飞时收尾是正确行为——Responding 分支
+/// 会阻塞等待批次完成并自动续跑，届时 todo 自然清零。
+#[tokio::test]
+async fn test_goal_gate_allows_stop_while_blocking_batch_in_flight() {
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 50;
+    agent.state.iteration = 2;
+    agent.state.tool_call_count = 3;
+    // todo 清单未清零：修复前规则 7.8 会在此拦截
+    agent.state.task_step_statuses = vec!["pending".to_string(), "in_progress".to_string()];
+    // 登记一个在飞的阻塞任务（未来 60s 才完成，测试期间保持 in-flight）
+    agent.register_async_tool(
+        crate::async_tool::AsyncTaskMeta {
+            call_id: "call_batch_1".to_string(),
+            tool_name: "run_subagents_parallel".to_string(),
+            label: "4 个子代理并行执行".to_string(),
+            max_wait_secs: 1800,
+            total: 4,
+            blocking: true,
+        },
+        async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            crate::async_tool::AsyncToolOutcome::success("全部完成")
+        },
+    );
+    assert!(agent.has_blocking_async_tools(), "前置：阻塞任务应在飞");
+
+    let verdict = agent
+        .goal_gate_check(
+            "第 1 批子代理仍在后台运行，按系统规定不再轮询，直接结束本轮，等待批次完成后自动回填。",
+        )
+        .await;
+    assert_eq!(
+        verdict,
+        GoalGateVerdict::Completed,
+        "后台阻塞任务在飞时应放行收尾，不应注入续写提示"
+    );
+    assert_eq!(agent.state.goal_gate_react_count, 0, "不应增加续写反应计数");
+}
+
+/// 测试 Task Gate 批次豁免：后台阻塞任务在飞时不注入 nudge（与 Goal Gate 同口径）。
+#[tokio::test]
+async fn test_task_gate_allows_stop_while_blocking_batch_in_flight() {
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent.state.iteration = 2;
+    agent
+        .task_tree
+        .add_root(crate::task_tree::TaskNode::new("task-1", "测试任务"));
+    agent.register_async_tool(
+        crate::async_tool::AsyncTaskMeta {
+            call_id: "call_batch_1".to_string(),
+            tool_name: "run_subagents_parallel".to_string(),
+            label: "4 个子代理并行执行".to_string(),
+            max_wait_secs: 1800,
+            total: 4,
+            blocking: true,
+        },
+        async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            crate::async_tool::AsyncToolOutcome::success("全部完成")
+        },
+    );
+
+    let result = agent.task_gate_check().await;
+    assert!(!result, "后台阻塞任务在飞时应允许停止，不应注入 nudge");
+    assert_eq!(agent.state.task_gate_react_count, 0, "不应消耗反应次数");
+}
+
+/// 测试「拦截后无进展」闩锁的口径：todo_write / read_tool_result 等记账
+/// 轮询调用不算新工作，只有有效工作调用才重开闩锁。
+///
+/// 2026-11-16 21:02 会话实证：旧口径用全量 tool_call_count，续写提示教模型
+/// 调 todo_write、模型照做后闩锁被重开，拦截与应答互相喂养形成死循环。
+#[tokio::test]
+async fn test_gate_latch_ignores_bookkeeping_only_progress() {
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    // 第一次拦截：快照当时的工作计数（3）
+    agent.state.tool_call_count = 3;
+    agent.state.work_tool_call_count = 3;
+    agent.record_summary_gate_block();
+    assert_eq!(agent.strong_summary_gate_blocks, 1);
+
+    // 此后模型只做记账/轮询（tool_call_count 增长、work 计数不变）→ 无进展，应放行
+    agent.state.tool_call_count = 10;
+    agent.state.work_tool_call_count = 3;
+    assert!(
+        agent.gate_block_repeat_without_progress(),
+        "只有记账/轮询调用不算进展，闩锁应放行"
+    );
+
+    // 模型做了新工作（edit_file 等，work 计数增长）→ 有进展，允许再次拦截
+    agent.state.work_tool_call_count = 4;
+    assert!(
+        !agent.gate_block_repeat_without_progress(),
+        "有效工作调用应重开拦截"
+    );
+}
+
+/// 端到端回归：同一目标的重复只读轮询（与 todo_write 交错，绕开 doom_loop
+/// 的连续相同签名判定）在真实 run_turn 流程中必须产出「收敛提示」并送达模型。
+///
+/// 2026-11-16 21:02 GUI 会话中模型对同一批次空轮询 27 次，churn 收敛提示
+/// 全程未触发。本测试钉住机制本身：签名记录（finalize_tool_call）→
+/// step_decide 的 find_readonly_churn → system 消息进入模型可见历史。
+#[tokio::test]
+async fn test_churn_convergence_hint_reaches_model_through_run_turn() {
+    use sinocode_models::types::{ChatResponse, Choice, Usage};
+
+    fn tool_resp(name: &str, args: &str) -> ChatResponse {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        ChatResponse {
+            id: "m".into(),
+            model: "mm".into(),
+            choices: vec![Choice {
+                index: 0,
+                message: ChatMessage::assistant_with_tools(
+                    "",
+                    vec![sinocode_models::types::ToolCall {
+                        id: format!(
+                            "call_{}",
+                            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        ),
+                        call_type: "function".into(),
+                        function: sinocode_models::types::FunctionCall {
+                            name: name.into(),
+                            arguments: args.into(),
+                        },
+                    }],
+                ),
+                finish_reason: "tool_calls".into(),
+            }],
+            usage: Usage {
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                total_tokens: 2,
+                ..Default::default()
+            },
+            thinking: None,
+        }
+    }
+
+    let args = r#"{"tool_call_id":"nonexistent-batch","page_size":20000}"#;
+    // 与真实死循环会话一致的交替形态：轮询与 todo 记账交错，避免触发
+    // doom_loop（连续相同签名会弹审批等待，测试进程无审批通道会挂起）。
+    let todo_args =
+        r#"{"todos":[{"content":"等待批次","status":"in_progress","priority":"high"}]}"#;
+    let mut responses = Vec::new();
+    for _ in 0..8 {
+        responses.push(tool_resp("read_tool_result", args));
+        responses.push(tool_resp("todo_write", todo_args));
+    }
+    responses.push(ChatResponse {
+        id: "m".into(),
+        model: "mm".into(),
+        choices: vec![Choice {
+            index: 0,
+            message: ChatMessage::assistant("任务完成，总结。"),
+            finish_reason: "stop".into(),
+        }],
+        usage: Usage {
+            prompt_tokens: 1,
+            completion_tokens: 1,
+            total_tokens: 2,
+            ..Default::default()
+        },
+        thinking: None,
+    });
+    let provider = MockQueueProvider::new(responses);
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 60;
+    let _ = agent.run_turn("审计一下".to_string()).await;
+
+    assert!(
+        agent
+            .messages
+            .iter()
+            .any(|m| m.role == "system" && m.content.as_text().contains("你已连续多次只读")),
+        "churn 收敛提示必须进入消息历史（模型可见）"
     );
 }

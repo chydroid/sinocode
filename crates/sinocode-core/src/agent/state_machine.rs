@@ -333,6 +333,7 @@ impl AgentLoop {
             cache_read_input_tokens: self.state.cache_read_input_tokens,
             total_cost_usd: self.state.total_cost_usd,
             tool_call_count: self.state.tool_call_count,
+            work_tool_call_count: self.state.work_tool_call_count,
             per_tool_token_stats: self.state.per_tool_token_stats.clone(),
             think_only_retries: self.state.think_only_retries,
             invalid_retries: self.state.invalid_retries,
