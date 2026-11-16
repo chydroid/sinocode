@@ -6,6 +6,66 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.578] — 2026-11-16
+
+### 输入缓存（prompt cache）命中率专项
+
+- **根因 1：会话稳定缓存路由键在流式主路径上从未到达 wire**。`OpenAiProvider::chat_stream`
+  只读配置级 `prompt_cache_key`、忽略请求级 `ChatRequest.prompt_cache_key`；
+  `AnthropicProvider::chat_stream` 同样只读配置级 `cache_routing_key`。生产推理几乎全走
+  流式，于是 v1.0.561 接好的「每会话稳定键」在两类协议上都没有真正发出——同会话请求可能
+  被网关散列到不同缓存区。修复：OpenAI 抽出 `build_request_body(request, stream)` 供
+  `chat()` / `chat_stream()` 共用（含 `stream_options` 三态与 400 探测降级），Anthropic
+  抽出 `cache_routing_key_for`（请求级 > 配置级）。另补两处 core 漏设键的请求构造：直连
+  provider 分支（`step_infer_with_provider`）与截断续写（`auto_continue_output`）。
+- **根因 2：REPL 引擎从未收到会话 id**。`AgentLoop::prompt_cache_key()` 在
+  `session_id = None` 时退回「每实例随机键」：REPL 复用同一 AgentLoop 时同会话稳定，但
+  `/model`、`/reload` 等重建后键即变化。修复：REPL 每轮 run 前把 App 的 session_id 同步
+  进 AgentLoop，与 GUI / TUI / `build_engine` 的口径一致。
+- **根因 3：同模型多提供商认领时解析非确定**。`find_provider_for_model` 按 `HashMap`
+  遍历顺序取第一个认领者，`RandomState` 让顺序跨进程 / 跨 Router 实例漂移；同一会话可能
+  在两次启动间落到不同网关，而**不同网关的 prompt cache 命名空间彼此独立** → 每次切换都
+  整段冷启动。修复：显式 `provider/model` 前缀 > 显式登记（层内按提供商名排序）> 动态目录
+  > 来者不拒 > 冷却兜底；`available_models` 为空的「来者不拒」provider 不再劫持显式登记了
+  该模型的 provider。
+- **根因 4：缓存违背诊断假阳性 + 路由分支盲区**。`CacheTracker` 把 Tier3 动态系统消息
+  （`name = sinocode_dynamic`，发送层整条移走、逐轮变化）算进前缀哈希，每轮必报
+  divergence；而装了 router 的生产分支从未调用追踪器。修复：新增
+  `prefix_hashes_for_cache_visible`（按线上真实前缀，跳过动态系统消息），两条推理分支共用
+  `track_prompt_cache_prefix`，真实中段改写时 info 日志带归因。
+- **实测证据**（`~/.sinocode/usage` 逐请求账本 + Magpie routing 日志）：近 7 天整体命中率
+  67.0%，其中 **44.7% 的输入落在命中率 <70% 的模型上**（`auto/*` 路由组、账号池代理
+  17–49%），直连/官方模型 87–96%；一次 0 命中后，下一次同模型请求 95% 仍为 0 命中（成片
+  聚类），指向网关/上游实例切换而非提示词前缀抖动。对本地 Magpie 用 byte-identical 前缀
+  连发三次，`cached_tokens` 0 → 3072 → 0，同一结论。Magpie 侧 `agent=sinocode` 的 affinity
+  记录 `why=cache` 104 次、整体 cache_read 90%，说明网关亲和本身在工作，缺口在上游轮换。
+- **边界**：OpenAI 兼容自建网关仍受 `prompt_cache_key_mode` 三档门控（默认 `auto` 只发
+  官方 openai.com 域，需要时配 `enabled`）；`auto/*` 路由组 / 账号池的上游轮换、中途切
+  模型（缓存命名空间独立）、压缩 / rewind 的冷启动，代码侧无法消除。
+- **验证**：新增 6 条回归（流式体携带请求级键、流式门控、Anthropic 请求键优先、重复认领
+  确定性、显式登记优先于来者不拒、动态系统消息不参与前缀哈希）；fmt / check / clippy /
+  workspace test（0 failed）/ mcp_conformance / check-wiring / metadata --locked /
+  gui typecheck + vitest(472) / e2e(5) 全绿。
+
+### Bug 审计（2026-11-16，B-1~B-6）
+
+同一工作树内另一会话的审计批次一并纳入本版，逐条根因与证据见
+`docs/bug_audit_20261116.md`：
+
+- **B-1** `tui/render.rs::clip_display_width` 在 `max=0` 时 `usize` 下溢（debug panic /
+  release 回绕）。
+- **B-2** `cli --config` 加载失败静默回退默认配置——路径拼错/文件损坏时用户以为用了自定义
+  配置；改为区分 Io/解析错误并可见警告，保留默认值兜底语义。
+- **B-3** Windows 白名单 / 受保护路径比较大小写敏感（`D:\PROJ\` vs `d:\proj`）：严格模式
+  误拒、非严格模式白名单静默失效；改为组件级大小写无关前缀比较。
+- **B-4** server 写路径中间目录为 symlink 时可逃逸根目录：对不存在的目标补做「最深存在
+  祖先」canonicalize，与 executor `resolve_path` 对齐。
+- **B-5** `list_grep` content 搜索对绝对路径 glob 未校验 `search_dir` 根（`/etc/**` 可越界
+  读取）：越界时回退相对 `**/*` 并告警，与文件名分支对称。
+- **B-6** `lazy_user_mcp` 冷启动缓存写入不带指纹，下次 `get_with_fingerprint` 必 miss、
+  每次冷启动重写盘：改 `set_with_fingerprint` 写入实际指纹。
+- **验证**：6 处修复各配回归测试；全量门禁 exit 0（明细见审计文档 §5）。
+
 ## [1.0.577] — 2026-11-16
 
 ### 死循环护栏：命令族签名收敛，变体轮换不再隐身

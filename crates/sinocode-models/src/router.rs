@@ -597,7 +597,10 @@ impl ModelRouter {
 
     /// 查找支持指定模型的提供商
     ///
-    /// 优先返回非冷却期的提供商。
+    /// 优先返回非冷却期的提供商。多个 provider 同时认领同一模型时，结果
+    /// **必须是确定性的**（显式登记 > 动态目录 > 来者不拒，同层按名称排序）：
+    /// `providers` 是 HashMap，随机顺序会让同会话请求在两次启动间落到不同
+    /// 网关，而不同网关的 prompt cache 命名空间彼此独立 → 整段缓存反复重建。
     ///
     /// 设置页的自动选择链/兜底下拉为区分不同提供商的同名模型，保存值形如
     /// `provider/model`。前两轮按完整字符串匹配（兼容裸模型名与 magpie 这类
@@ -624,24 +627,56 @@ impl ModelRouter {
                 }
             }
         }
-        // 第一轮：跳过冷却期的 provider
+        // 第一轮：按「显式登记 → 动态目录 → 来者不拒」分层，层内按提供商名排序。
+        //
+        // 为什么必须排序：`providers` 是 HashMap，遍历顺序由 RandomState 决定，
+        // 跨进程/跨 Router 实例都不同。同一模型被多个 provider 认领时（配置污染、
+        // Magpie 等聚合网关与直连 provider 共用模型名），随机顺序会让同一会话的
+        // 请求在两次启动间落到不同网关 —— **不同网关的 prompt cache 命名空间
+        // 彼此独立**，每次切换都要整段冷启动（2026-11-16 缓存命中率审计）。
+        // 分层则保证「用户显式把模型登记进 available_models 的 provider」优先于
+        // 「available_models 为空、来者不拒」的 provider，避免后者劫持任意模型。
+        let mut listed: Vec<&String> = Vec::new();
+        let mut dynamic_only: Vec<&String> = Vec::new();
+        let mut accept_all: Vec<&String> = Vec::new();
         for (name, provider) in &self.providers {
-            if self.provider_claims_model(name, provider, model)
-                && !crate::provider_health::should_skip_provider(name)
-            {
-                return Ok((name.clone(), model.to_string()));
+            if crate::provider_health::should_skip_provider(name) {
+                continue;
+            }
+            if provider.is_model_available(model) {
+                let cfg = provider.config();
+                if cfg.available_models.is_empty() && cfg.default_model != model {
+                    accept_all.push(name);
+                } else {
+                    listed.push(name);
+                }
+            } else if self.is_model_known_for(name, model) {
+                // is_model_available 为 false 还能命中 = 仅动态目录（/v1/models）认领
+                dynamic_only.push(name);
             }
         }
-        // 第二轮：所有支持该模型的 provider 都在冷却期，降级返回第一个支持的
-        for (name, provider) in &self.providers {
-            if self.provider_claims_model(name, provider, model) {
-                tracing::warn!(
-                    "所有支持模型 '{}' 的 provider 都在冷却期，降级使用 {}",
-                    model,
-                    name
-                );
-                return Ok((name.clone(), model.to_string()));
+        for mut bucket in [listed, dynamic_only, accept_all] {
+            bucket.sort();
+            if let Some(name) = bucket.first() {
+                return Ok(((*name).clone(), model.to_string()));
             }
+        }
+        // 第二轮：所有支持该模型的 provider 都在冷却期，降级返回按名称排序的第一个
+        // （同样排序，保证降级路径也不会因 HashMap 顺序漂移）。
+        let mut cooling: Vec<&String> = self
+            .providers
+            .iter()
+            .filter(|(n, p)| self.provider_claims_model(n, p, model))
+            .map(|(n, _)| n)
+            .collect();
+        cooling.sort();
+        if let Some(name) = cooling.first() {
+            tracing::warn!(
+                "所有支持模型 '{}' 的 provider 都在冷却期，降级使用 {}",
+                model,
+                name
+            );
+            return Ok(((*name).clone(), model.to_string()));
         }
         // 第三轮：显式 `provider/model` 形式按前缀精确路由（同轮 1 口径：
         // 提供商在冷却期视为本轮不可用，由顺序链换下一个候选）。
@@ -3134,6 +3169,69 @@ mod tests {
             .expect("整串认领者应接手");
         assert_eq!(provider, "justworker1");
         assert_eq!(wire, "AGNES/agnes-3.0-flash", "整串认领按原样发送");
+    }
+
+    /// 回归（11-16 缓存审计）：同一模型被多个 provider 认领时，解析结果必须
+    /// 确定性（按名称排序），不能随 HashMap 的 RandomState 遍历顺序漂移。
+    /// 漂移会让同一会话的请求在两次启动间落到不同网关，而不同网关的
+    /// prompt cache 命名空间彼此独立 → 每次切换都整段冷启动。
+    #[test]
+    fn find_provider_for_model_is_deterministic_for_duplicate_claims() {
+        fn build(order: [(&str, &str); 2]) -> ModelRouter {
+            let mut router = ModelRouter::new();
+            for (name, model) in order {
+                let mut cfg = ProviderConfig::openai("mock-key");
+                cfg.default_model = model.to_string();
+                cfg.available_models = vec![model.to_string()];
+                router.add_provider(
+                    name.to_string(),
+                    Arc::new(MockProvider::with_config(cfg, model, "ok")),
+                    None,
+                );
+            }
+            router
+        }
+
+        // 两种插入顺序都必须解析到同一个（按名称排序后的第一个）提供商
+        let forward = build([("zeta", "shared-model"), ("alpha", "shared-model")]);
+        let reverse = build([("alpha", "shared-model"), ("zeta", "shared-model")]);
+        for router in [&forward, &reverse] {
+            let (provider, wire) = router
+                .find_provider_for_model("shared-model")
+                .expect("至少一个 provider 认领，解析应成功");
+            assert_eq!(provider, "alpha", "重复认领必须确定性选择（名称序）");
+            assert_eq!(wire, "shared-model", "wire 名保持模型身份不变");
+        }
+    }
+
+    /// 回归（11-16 缓存审计）：`available_models` 为空 = 来者不拒的 provider
+    /// 不得劫持「显式登记了该模型」的 provider（旧实现按 HashMap 顺序可能
+    /// 由来者不拒者先命中，请求被送到错误的 base_url）。
+    #[test]
+    fn find_provider_for_model_prefers_explicit_list_over_accept_all() {
+        let mut wild_cfg = ProviderConfig::openai("mock-key");
+        wild_cfg.default_model = "wild-default".to_string();
+        // available_models 为空 → is_model_available 对任何模型都为 true
+
+        let mut listed_cfg = ProviderConfig::openai("mock-key");
+        listed_cfg.default_model = "m1".to_string();
+        listed_cfg.available_models = vec!["m1".to_string()];
+
+        let mut router = ModelRouter::new();
+        router.add_provider(
+            "a-wild".to_string(),
+            Arc::new(MockProvider::with_config(wild_cfg, "wild-default", "ok")),
+            None,
+        );
+        router.add_provider(
+            "z-listed".to_string(),
+            Arc::new(MockProvider::with_config(listed_cfg, "m1", "ok")),
+            None,
+        );
+
+        let (provider, wire) = router.find_provider_for_model("m1").expect("解析应成功");
+        assert_eq!(provider, "z-listed", "显式登记优先于来者不拒");
+        assert_eq!(wire, "m1");
     }
 }
 

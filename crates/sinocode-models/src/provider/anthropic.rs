@@ -115,6 +115,20 @@ impl AnthropicProvider {
             .filter(|s| !s.is_empty())
     }
 
+    /// 本次请求实际使用的缓存路由键：请求级（会话稳定键）> 配置级。
+    ///
+    /// `chat()` 与 `chat_stream()` 必须共用本函数——此前流式路径只读配置级，
+    /// 请求级 `prompt_cache_key` 被静默丢弃，而生产主路径几乎全是流式，
+    /// 导致同一会话的请求可能落到不同缓存区（`metadata.user_id` 是 Anthropic
+    /// 侧的路由提示，缺失时缓存复用率下降）。
+    pub(super) fn cache_routing_key_for(&self, request_key: Option<&str>) -> Option<String> {
+        request_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.cache_routing_key().map(str::to_string))
+    }
+
     /// 构造 Anthropic 缓存断点标记
     ///
     /// `cache_ttl` 为 `Some("1h")` 时使用 1 小时 TTL，其余情况保持 Anthropic
@@ -590,14 +604,7 @@ impl ModelProvider for AnthropicProvider {
 
         // 缓存路由键（metadata.user_id）：相同 user_id 的请求会被路由到同一缓存
         // 区域，提升前缀缓存命中率。键优先级：请求级（会话稳定键）> 配置级。
-        let routing_key = request
-            .prompt_cache_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .or_else(|| self.cache_routing_key().map(|s| s.to_string()));
-        if let Some(routing_key) = routing_key {
+        if let Some(routing_key) = self.cache_routing_key_for(request.prompt_cache_key.as_deref()) {
             body["metadata"] = serde_json::json!({"user_id": routing_key});
         }
 
@@ -812,8 +819,8 @@ impl ModelProvider for AnthropicProvider {
             body["system"] = serde_json::json!(system_blocks);
         }
 
-        // 缓存路由键（metadata.user_id）：同 chat()，相同 user_id 路由到同一缓存区域。
-        if let Some(routing_key) = self.cache_routing_key() {
+        // 缓存路由键（metadata.user_id）：同 chat()，请求级（会话稳定键）> 配置级。
+        if let Some(routing_key) = self.cache_routing_key_for(request.prompt_cache_key.as_deref()) {
             body["metadata"] = serde_json::json!({"user_id": routing_key});
         }
 

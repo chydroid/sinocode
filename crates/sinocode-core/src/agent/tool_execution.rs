@@ -49,6 +49,9 @@ impl AgentLoop {
             let model = self.model_name().to_string();
             let messages_snapshot = self.project_context_edits(self.messages.clone());
             let mut request = ChatRequest::new(model, messages_snapshot);
+            // 续写请求同样是「同会话的下一段前缀」，必须携带会话稳定缓存路由键
+            // （否则截断续写这一跳落在另一个缓存区，白付一次整段 prefill）。
+            request = request.with_prompt_cache_key(self.prompt_cache_key());
             // 使用锁定的工具快照以保持 prompt cache 命中率
             let tools_snapshot = self.tool_definitions().await;
             if !tools_snapshot.is_empty() && self.provider.supports_tools() {

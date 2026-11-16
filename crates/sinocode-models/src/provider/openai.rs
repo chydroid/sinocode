@@ -75,6 +75,104 @@ impl OpenAiProvider {
         (!key.is_empty()).then(|| key.to_string())
     }
 
+    /// 构造一次 Chat Completions 请求体（`chat` / `chat_stream` 共用）
+    ///
+    /// 抽成共用函数的唯一目的：**影响前缀缓存命中的字段必须在两条发送路径上
+    /// 完全同口径**。此前 `chat_stream` 只读配置级键、忽略请求级
+    /// `prompt_cache_key`，而生产主路径几乎全是流式——v1.0.561 新增的
+    /// 「会话稳定缓存路由键」在 OpenAI 协议上实际从未上线，同会话请求可能被
+    /// 网关散列到不同缓存区，输入缓存命中率因此偏低。
+    ///
+    /// `stream = true` 时额外处理 `stream_options`（三态配置 > 显式配置 >
+    /// 域名白名单 > 400 探测降级），其余字段与 `stream = false` 完全一致。
+    fn build_request_body(&self, request: &ChatRequest, stream: bool) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "model": request.model,
+            "messages": self.openai_messages(&request.messages),
+            "stream": stream,
+        });
+
+        // 缓存路由键（prompt_cache_key）：相同 key 的请求被路由到同一缓存区域，
+        // 提升前缀缓存命中率。三档门控见 `resolve_prompt_cache_key`。
+        if let Some(cache_key) = self.resolve_prompt_cache_key(request.prompt_cache_key.as_deref())
+        {
+            body["prompt_cache_key"] = serde_json::json!(cache_key);
+        }
+
+        // 只有当 tools 非空时才添加 tools 和 tool_choice
+        let has_tools = request
+            .tools
+            .as_ref()
+            .map(|t| !t.is_empty())
+            .unwrap_or(false);
+        if has_tools {
+            if let Some(ref tools) = request.tools {
+                body["tools"] = serde_json::json!(tools);
+            }
+            if let Some(ref tc) = request.tool_choice {
+                body["tool_choice"] = tc.to_api_value();
+            }
+        }
+        if let Some(max_tokens) = request.max_tokens {
+            body["max_tokens"] = serde_json::json!(max_tokens);
+        }
+        if let Some(temperature) = request.temperature {
+            body["temperature"] = serde_json::json!(round_temperature(temperature));
+        }
+        // 推理强度（reasoning_effort）：调用方已在模型能力目录确认支持后才会设置；
+        // 未设置的请求字节保持与旧版完全一致，不影响前缀缓存。
+        if let Some(effort) = request.reasoning_effort {
+            body["reasoning_effort"] = serde_json::json!(effort.as_str());
+        }
+
+        // v1.0.392：默认不发送 stream_options（国内聚合网关普遍不识别此参数，会返回
+        // 误导性 400）；但对已知兼容的官方/主流端点默认开启，以拿到精确的末帧 usage，
+        // 否则这些协议下流式轮次的 token 统计整轮归零（只能靠上层粗估兜底）。
+        // 优先级：Provider 显式配置 send_stream_options > host 白名单；
+        // 自动探测（stream_options_ok）对任意来源的开启都生效，遇 400 即永久降级。
+        const STREAM_USAGE_HOST_ALLOWLIST: &[&str] = &[
+            "api.openai.com",
+            "api.deepseek.com",
+            "api.siliconflow.cn",
+            "api.siliconflow.com",
+            "openrouter.ai",
+            "api.together.xyz",
+            "api.fireworks.ai",
+            "api.groq.com",
+            "api.mistral.ai",
+            "api.x.ai",
+            "dashscope.aliyuncs.com",
+            "open.bigmodel.cn",
+            "ark.cn-beijing.volces.com",
+            "ark.volces.com",
+            "api.moonshot.cn",
+            "api.moonshot.ai",
+        ];
+        if stream {
+            let host_allows_stream_usage = STREAM_USAGE_HOST_ALLOWLIST
+                .iter()
+                .any(|h| self.config.base_url.to_lowercase().contains(h));
+            // §8.7 compat.stream_options 三态：on 强制发送（压过 host 白名单）、
+            // off 强制关闭（压过 send_stream_options 与白名单）、未配置走既有逻辑
+            // （探测降级 stream_options_ok 仍生效——网关拒绝后三个分支都不再发）。
+            let compat_stream = self
+                .config
+                .extra
+                .get("compat_stream_options")
+                .map(String::as_str);
+            let send_stream_options = match compat_stream {
+                Some("on") => true,
+                Some("off") => false,
+                _ => self.config.send_stream_options || host_allows_stream_usage,
+            };
+            if self.stream_options_ok.load(Ordering::Relaxed) && send_stream_options {
+                body["stream_options"] = serde_json::json!({"include_usage": true});
+            }
+        }
+
+        body
+    }
+
     /// 将多模态用户消息中的图片块转换为 OpenAI 兼容的 image_url 格式
     ///
     /// OpenAiProvider 的 chat()/chat_stream() 直接以 serde_json::json!(request.messages)
@@ -242,45 +340,8 @@ impl ModelProvider for OpenAiProvider {
             self.config.base_url.trim_end_matches('/')
         );
 
-        // 条件性构建请求体，避免包含 null 字段
-        let mut body = serde_json::json!({
-            "model": request.model,
-            "messages": self.openai_messages(&request.messages),
-            "stream": false,
-        });
-
-        // 缓存路由键（prompt_cache_key）：相同 key 的请求被路由到同一缓存区域，
-        // 提升前缀缓存命中率。三档门控见 `resolve_prompt_cache_key`。
-        if let Some(cache_key) = self.resolve_prompt_cache_key(request.prompt_cache_key.as_deref())
-        {
-            body["prompt_cache_key"] = serde_json::json!(cache_key);
-        }
-
-        // 只有当 tools 非空时才添加 tools 和 tool_choice
-        let has_tools = request
-            .tools
-            .as_ref()
-            .map(|t| !t.is_empty())
-            .unwrap_or(false);
-        if has_tools {
-            if let Some(ref tools) = request.tools {
-                body["tools"] = serde_json::json!(tools);
-            }
-            if let Some(ref tc) = request.tool_choice {
-                body["tool_choice"] = tc.to_api_value();
-            }
-        }
-        if let Some(max_tokens) = request.max_tokens {
-            body["max_tokens"] = serde_json::json!(max_tokens);
-        }
-        if let Some(temperature) = request.temperature {
-            body["temperature"] = serde_json::json!(round_temperature(temperature));
-        }
-        // 推理强度（reasoning_effort）：调用方已在模型能力目录确认支持后才会设置；
-        // 未设置的请求字节保持与旧版完全一致，不影响前缀缓存。
-        if let Some(effort) = request.reasoning_effort {
-            body["reasoning_effort"] = serde_json::json!(effort.as_str());
-        }
+        // 条件性构建请求体，避免包含 null 字段（与流式路径共用同一构造器）
+        let body = self.build_request_body(&request, false);
 
         tracing::debug!(
             "OpenAI API 请求: {} ({} 条消息) URL={} base={}",
@@ -327,91 +388,15 @@ impl ModelProvider for OpenAiProvider {
             self.config.base_url.trim_end_matches('/')
         );
 
-        // 条件性构建请求体，避免包含 null 字段
-        let mut body = serde_json::json!({
-            "model": request.model,
-            "messages": self.openai_messages(&request.messages),
-            "stream": true,
-        });
-
-        // 缓存路由键（prompt_cache_key）：同 chat()，相同 key 路由到同一缓存区域。
-        if let Some(cache_key) = self.prompt_cache_key() {
-            body["prompt_cache_key"] = serde_json::json!(cache_key);
-        }
-
-        // 只有当 tools 非空时才添加 tools 和 tool_choice
-        let has_tools = request
-            .tools
-            .as_ref()
-            .map(|t| !t.is_empty())
-            .unwrap_or(false);
-        if has_tools {
-            if let Some(ref tools) = request.tools {
-                body["tools"] = serde_json::json!(tools);
-            }
-            if let Some(ref tc) = request.tool_choice {
-                body["tool_choice"] = tc.to_api_value();
-            }
-        }
-        if let Some(max_tokens) = request.max_tokens {
-            body["max_tokens"] = serde_json::json!(max_tokens);
-        }
-        if let Some(temperature) = request.temperature {
-            body["temperature"] = serde_json::json!(round_temperature(temperature));
-        }
-        // 推理强度：同 chat()，仅在调用方确认模型支持后发送。
-        if let Some(effort) = request.reasoning_effort {
-            body["reasoning_effort"] = serde_json::json!(effort.as_str());
-        }
-
-        // v1.0.392：默认不发送 stream_options（国内聚合网关普遍不识别此参数，会返回
-        // 误导性 400）；但对已知兼容的官方/主流端点默认开启，以拿到精确的末帧 usage，
-        // 否则这些协议下流式轮次的 token 统计整轮归零（只能靠上层粗估兜底）。
-        // 优先级：Provider 显式配置 send_stream_options > host 白名单；
-        // 自动探测（stream_options_ok）对任意来源的开启都生效，遇 400 即永久降级。
-        const STREAM_USAGE_HOST_ALLOWLIST: &[&str] = &[
-            "api.openai.com",
-            "api.deepseek.com",
-            "api.siliconflow.cn",
-            "api.siliconflow.com",
-            "openrouter.ai",
-            "api.together.xyz",
-            "api.fireworks.ai",
-            "api.groq.com",
-            "api.mistral.ai",
-            "api.x.ai",
-            "dashscope.aliyuncs.com",
-            "open.bigmodel.cn",
-            "ark.cn-beijing.volces.com",
-            "ark.volces.com",
-            "api.moonshot.cn",
-            "api.moonshot.ai",
-        ];
-        let host_allows_stream_usage = STREAM_USAGE_HOST_ALLOWLIST
-            .iter()
-            .any(|h| self.config.base_url.to_lowercase().contains(h));
-        // §8.7 compat.stream_options 三态：on 强制发送（压过 host 白名单）、
-        // off 强制关闭（压过 send_stream_options 与白名单）、未配置走既有逻辑
-        // （探测降级 stream_options_ok 仍生效——网关拒绝后三个分支都不再发）。
-        let compat_stream = self
-            .config
-            .extra
-            .get("compat_stream_options")
-            .map(String::as_str);
-        let send_stream_options = match compat_stream {
-            Some("on") => true,
-            Some("off") => false,
-            _ => self.config.send_stream_options || host_allows_stream_usage,
-        };
-        if self.stream_options_ok.load(Ordering::Relaxed) && send_stream_options {
-            body["stream_options"] = serde_json::json!({"include_usage": true});
-        }
+        // 条件性构建请求体（与 chat() 共用同一构造器：缓存路由键等字段不会
+        // 因流式/非流式而分叉）。
+        let mut body = self.build_request_body(&request, true);
 
         tracing::debug!(
             "OpenAI API 流式请求 URL={} base={} tools={}",
             url,
             self.config.base_url,
-            has_tools
+            body.get("tools").is_some()
         );
 
         let response_result = tokio::time::timeout(
@@ -1345,5 +1330,61 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(p.resolve_prompt_cache_key(None).as_deref(), Some("cfg-key"));
+    }
+
+    /// 回归（11-16 审计）：流式请求体必须与 `chat()` 同口径携带会话缓存路由键。
+    /// 旧实现 chat_stream 只读配置级键，这条断言在旧代码上会失败。
+    #[test]
+    fn streaming_body_carries_session_prompt_cache_key() {
+        let p = OpenAiProvider::new(cfg(
+            "https://open.bigmodel.cn/api/paas/v4",
+            &[("prompt_cache_key_mode", "enabled")],
+        ))
+        .unwrap();
+        let req = ChatRequest::new("m1", vec![ChatMessage::user("hi")])
+            .with_prompt_cache_key("sinocode-session-abc");
+
+        let stream_body = p.build_request_body(&req, true);
+        assert_eq!(stream_body["stream"], true);
+        assert_eq!(
+            stream_body["prompt_cache_key"], "sinocode-session-abc",
+            "流式路径必须携带请求级会话缓存路由键"
+        );
+
+        let plain_body = p.build_request_body(&req, false);
+        assert_eq!(plain_body["stream"], false);
+        assert_eq!(plain_body["prompt_cache_key"], "sinocode-session-abc");
+    }
+
+    /// 流式路径必须沿用同一套三档门控：auto + 非官方域不盲发、disabled 从不发。
+    #[test]
+    fn streaming_body_respects_prompt_cache_key_gating() {
+        let req = ChatRequest::new("m1", vec![ChatMessage::user("hi")])
+            .with_prompt_cache_key("session-key");
+
+        // auto（缺省）+ 聚合网关：不认识该字段的网关可能 400，不盲发
+        let p = OpenAiProvider::new(cfg("https://open.bigmodel.cn/api/paas/v4", &[])).unwrap();
+        assert!(p
+            .build_request_body(&req, true)
+            .get("prompt_cache_key")
+            .is_none());
+
+        // disabled：连官方域也不发
+        let p = OpenAiProvider::new(cfg(
+            "https://api.openai.com/v1",
+            &[("prompt_cache_key_mode", "disabled")],
+        ))
+        .unwrap();
+        assert!(p
+            .build_request_body(&req, true)
+            .get("prompt_cache_key")
+            .is_none());
+
+        // auto + 官方域：发请求级键
+        let p = OpenAiProvider::new(cfg("https://api.openai.com/v1", &[])).unwrap();
+        assert_eq!(
+            p.build_request_body(&req, true)["prompt_cache_key"],
+            "session-key"
+        );
     }
 }

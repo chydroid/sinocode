@@ -352,6 +352,41 @@ fn absolute_against_cwd(path: &Path) -> PathBuf {
         .to_path_buf()
 }
 
+/// Windows 文件系统大小写不敏感：白名单前缀比较须按路径组件逐段大小写无关匹配，
+/// 否则模型给 `D:\PROJ\`（大写盘符变体）时白名单 `d:\proj` 永不命中——严格模式误拒、
+/// 非严格模式白名单限制静默失效。非 Windows 平台保持精确比较。
+fn path_starts_with_ci(candidate: &Path, prefix: &Path) -> bool {
+    if prefix.as_os_str().is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let cand: Vec<&std::ffi::OsStr> = candidate
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        let pre: Vec<&std::ffi::OsStr> = prefix
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        cand.len() >= pre.len()
+            && cand
+                .iter()
+                .zip(pre.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    }
+    #[cfg(not(windows))]
+    {
+        candidate.starts_with(prefix)
+    }
+}
+
 /// 「本次允许」一次性授权的匹配键
 ///
 /// 文件类目标与 `check_file_path` 用同一套归一（绝对化 + 去 `.` 组件），否则
@@ -915,7 +950,7 @@ impl PermissionManager {
             // 空条目不视为「放开一切」：绝对化失败（拿不到 cwd）时才会出现，
             // 此时宁可判为不匹配，也不能让严格模式的路径限制静默失效。
             !normalized_allowed.as_os_str().is_empty()
-                && normalized_path.starts_with(&normalized_allowed)
+                && path_starts_with_ci(&normalized_path, &normalized_allowed)
         });
 
         if !in_allowed && !self.config.allowed_paths.is_empty() {

@@ -1817,3 +1817,36 @@ async fn test_four_native_streams_multiple_blocks_in_one_read() {
     );
     assert_eq!(text, "AB");
 }
+
+/// 回归（11-16 审计）：Anthropic 流式请求的缓存路由键必须与 `chat()` 同口径，
+/// 请求级（会话稳定键）优先于配置级。旧实现 chat_stream 只读配置级键，
+/// 请求级 `prompt_cache_key` 在流式主路径上被静默丢弃。
+#[test]
+fn test_anthropic_cache_routing_key_prefers_request_key() {
+    let mut cfg = ProviderConfig::anthropic("test-key");
+    cfg.extra
+        .insert("cache_routing_key".to_string(), "cfg-key".to_string());
+    let provider = AnthropicProvider::new(cfg).expect("Anthropic provider 应能创建");
+
+    assert_eq!(
+        provider
+            .cache_routing_key_for(Some("sinocode-session-abc"))
+            .as_deref(),
+        Some("sinocode-session-abc"),
+        "请求级会话键优先"
+    );
+    assert_eq!(
+        provider.cache_routing_key_for(None).as_deref(),
+        Some("cfg-key"),
+        "请求未带键时回落配置级"
+    );
+    assert_eq!(
+        provider.cache_routing_key_for(Some("   ")),
+        Some("cfg-key".to_string()),
+        "空白请求键不算有效键，仍回落配置级"
+    );
+
+    let no_cfg = AnthropicProvider::new(ProviderConfig::anthropic("test-key"))
+        .expect("Anthropic provider 应能创建");
+    assert_eq!(no_cfg.cache_routing_key_for(None), None);
+}

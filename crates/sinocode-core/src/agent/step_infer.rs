@@ -303,6 +303,14 @@ impl AgentLoop {
                 }
             }
 
+            // 记录本次请求的线上前缀（工具指纹 + 消息前缀）。
+            // 路由分支是生产主路径（GUI/TUI 都装 router），此前完全没有记录，
+            // 缓存违背诊断长期是盲区；只接直连分支等于没接。
+            self.track_prompt_cache_prefix(
+                &request.messages,
+                request.tools.as_ref().map(|t| t.as_slice()),
+            );
+
             // 设置最大输出 Token
             request = request.with_max_tokens(self.effective_max_output_tokens());
 
@@ -633,6 +641,33 @@ impl AgentLoop {
         }
     }
 
+    /// 记录本次请求的**线上前缀**哈希并归因（两条推理分支共用）。
+    ///
+    /// 传 `request.messages`（投影后的真实请求体）而非 `self.messages`：
+    /// provider 发送层会移除 Tier3 动态系统消息，`CacheTracker` 内部按
+    /// `prefix_hashes_for_cache_visible` 同样跳过它，否则每轮都会在动态
+    /// 后缀处误报 divergence。
+    fn track_prompt_cache_prefix(
+        &mut self,
+        messages: &[ChatMessage],
+        tools: Option<&[ToolDefinition]>,
+    ) {
+        let Some(violation) = self
+            .cache_tracker
+            .record_request_with_tools(messages, tools)
+        else {
+            return;
+        };
+        let invalidations = crate::prompt_cache::cache_invalidation_since(
+            chrono::Utc::now() - chrono::Duration::minutes(5),
+        );
+        let attribution =
+            crate::cache_tracker::attribute_violation(&violation.reason, &invalidations);
+        // 用 info 而非 debug：压缩/rewind 走「前缀变短」分支不会进入这里；
+        // 能走到这里说明会话中途有非预期历史改写 —— 这是一次整段前缀失效。
+        info!("CacheTracker: {}", attribution);
+    }
+
     /// 发送一次「模型/提供商回退」用户提示。
     ///
     /// v1.0.536（用户明确要求）：**每次实际发生的替换都要提示，不许静默兜底**。
@@ -665,6 +700,10 @@ impl AgentLoop {
         // P4：context_edit 投影（直连分支，语义与上方路由分支一致）
         let mut request =
             ChatRequest::new(model, self.project_context_edits(self.messages.clone()));
+        // 缓存路由键与路由分支同口径：本分支（无 router / 无可用路由时的直连）
+        // 此前漏设，OpenAI `prompt_cache_key` / Anthropic `metadata.user_id` 缺省，
+        // 同一会话的请求可能散列到不同缓存区。
+        request = request.with_prompt_cache_key(self.prompt_cache_key());
 
         // 如果有可用工具且模型支持工具调用，则附加工具定义
         // 使用锁定的工具快照以保持 prompt cache 命中率
@@ -682,21 +721,10 @@ impl AgentLoop {
             request = request.with_tool_choice(sinocode_models::types::ToolChoice::Auto);
         }
 
-        // 记录前缀哈希以检测 cache 违背。
+        // 记录线上前缀哈希以检测 cache 违背。
         // C2：同时记录工具 schema 指纹（消息前缀哈希不含工具，两者互补，
         // 对齐 Reasonix `CaptureShape` 对 system/tools/messages 的分部哈希诊断）。
-        if let Some(violation) = self
-            .cache_tracker
-            .record_request_with_tools(&self.messages, tools_for_tracker)
-        {
-            // 检查是否有已知失效记录可以解释这次违背
-            let invalidations = crate::prompt_cache::cache_invalidation_since(
-                chrono::Utc::now() - chrono::Duration::minutes(5),
-            );
-            let attribution =
-                crate::cache_tracker::attribute_violation(&violation.reason, &invalidations);
-            debug!("CacheTracker: {}", attribution);
-        }
+        self.track_prompt_cache_prefix(&request.messages, tools_for_tracker);
 
         // 设置最大输出 Token
         request = request.with_max_tokens(self.effective_max_output_tokens());

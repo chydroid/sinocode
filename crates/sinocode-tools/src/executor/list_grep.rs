@@ -498,7 +498,28 @@ pub(super) async fn execute_grep_fallback(
         .unwrap_or("**/*");
 
     // 构建 glob 模式
-    let full_glob = if Path::new(file_glob).is_absolute() {
+    // B-5 修复：绝对路径 file_pattern 若不在 search_dir 下，直接逐文件读取会越过
+    // search_dir 边界（文件名分支 search_shell.rs 已拒绝绝对路径，内容分支漏了对称校验）。
+    // 回退为相对 **/* 并告警，与文件名分支行为对齐。
+    let file_glob = if Path::new(file_glob).is_absolute() {
+        let canonical_search_dir =
+            std::fs::canonicalize(search_dir).unwrap_or_else(|_| search_dir.to_path_buf());
+        let canonical_pattern = std::fs::canonicalize(Path::new(file_glob))
+            .unwrap_or_else(|_| Path::new(file_glob).to_path_buf());
+        if !canonical_pattern.starts_with(&canonical_search_dir) {
+            tracing::warn!(
+                "search_files: 绝对路径 file_pattern '{}' 不在 search_dir 下，已回退为相对 **/*",
+                file_glob
+            );
+            "**/*".to_string()
+        } else {
+            file_glob.to_string()
+        }
+    } else {
+        file_glob.to_string()
+    };
+
+    let full_glob = if Path::new(&file_glob).is_absolute() {
         file_glob.replace('\\', "/")
     } else {
         let dir_str = search_dir.to_string_lossy().replace('\\', "/");

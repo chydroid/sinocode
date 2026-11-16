@@ -305,6 +305,16 @@ impl ReplSession {
             // 失败时静默 no-op，不影响主流程；引擎重建时重新安装）
             self.attach_task_event_sink(&mut agent_loop).await;
 
+            // 缓存路由键与软中断/手动压缩的定位键：REPL 的 App 侧会话 id
+            // （attach_task_event_sink 生成）此前从未传给 AgentLoop，导致
+            // `AgentLoop::prompt_cache_key()` 只能退回「每实例随机键」——
+            // `/model`、`/reload` 等重建 AgentLoop 后键即变化，同会话请求
+            // 落到不同缓存区（输入缓存命中率审计 2026-11-16）。有会话 id 时
+            // 每轮 run 前同步，重建后也能立即恢复会话稳定键。
+            if let Some(sid) = self.session_id.clone() {
+                agent_loop.set_session_id(sid);
+            }
+
             // 在取出 AgentLoop 前获取审批 channel（用于事件处理）
             let approval_tx = agent_loop.approval_sender();
 

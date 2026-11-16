@@ -1356,11 +1356,16 @@ fn clip_display_width(s: &str, max: u16) -> String {
     if s.width() <= max as usize {
         return s.to_string();
     }
+    if max == 0 {
+        return "…".to_string();
+    }
     let mut out = String::new();
     let mut w: usize = 0;
     for ch in s.chars() {
         let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if w + cw > max as usize - 1 {
+        // B-1 修复：max=0 时 `max as usize - 1` 会 usize 下溢（debug panic / release 回绕）；
+        // 改为「剩余空间 >= 本字符宽 + 省略号宽」才保留，边界统一在 saturating_sub 口径。
+        if w + cw + 1 > max as usize {
             break;
         }
         out.push(ch);

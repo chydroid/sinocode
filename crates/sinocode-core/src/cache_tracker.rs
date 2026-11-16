@@ -97,10 +97,38 @@ fn stable_message_hash(msg: &ChatMessage) -> u64 {
 /// 返回一个 Vec<u64>
 /// 其中第 i 个元素是前 i+1 条消息的累积哈希。
 /// 这样可以精确定位前缀在哪一条消息处发生 divergence。
+///
+/// 注意：这是**未过滤的原始列表**哈希（含 Tier3 动态系统消息），仅供单测与
+/// 纯序列分析使用；生产请求诊断必须用 [`prefix_hashes_for_cache_visible`]。
 pub fn prefix_hashes_for_messages(messages: &[ChatMessage]) -> Vec<u64> {
+    prefix_hashes_filtered(messages, |_| true)
+}
+
+/// 该消息是否会进入 provider 的**线上前缀**。
+///
+/// Tier3 动态后缀（`name = sinocode_dynamic`）由 provider 发送层整条移除并
+/// 重定位到当轮最后一条 user/tool 消息——它逐轮变化，且永远不落在稳定前缀里。
+/// 追踪器若把它计入前缀哈希，每一轮都会在第 3 条消息处报 divergence（假阳性），
+/// 真正的中段改写反而被淹没（2026-11-16 审计实测）。
+fn is_cache_visible(m: &ChatMessage) -> bool {
+    m.name.as_deref() != Some(sinocode_models::types::DYNAMIC_SYSTEM_NAME)
+}
+
+/// 计算「线上真实前缀」的累积哈希序列：跳过 Tier3 动态系统消息。
+///
+/// 生产路径（`AgentLoop` 两条推理分支）统一用本函数记录请求前缀，
+/// 与 provider 发送层的实际字节对齐。
+pub fn prefix_hashes_for_cache_visible(messages: &[ChatMessage]) -> Vec<u64> {
+    prefix_hashes_filtered(messages, is_cache_visible)
+}
+
+fn prefix_hashes_filtered(
+    messages: &[ChatMessage],
+    keep: impl Fn(&ChatMessage) -> bool,
+) -> Vec<u64> {
     let mut hashes = Vec::with_capacity(messages.len());
     let mut accumulator: u64 = 0;
-    for msg in messages {
+    for msg in messages.iter().filter(|m| keep(m)) {
         let msg_hash = stable_message_hash(msg);
         // 累积哈希：rotate + xor，保证顺序敏感
         accumulator = accumulator.wrapping_mul(31).wrapping_add(msg_hash);
@@ -183,7 +211,8 @@ impl CacheTracker {
         tools: Option<&[ToolDefinition]>,
     ) -> Option<CacheViolation> {
         self.turn += 1;
-        let current_hashes = prefix_hashes_for_messages(messages);
+        // 按线上真实前缀计算（跳过 Tier3 动态系统消息，见 prefix_hashes_for_cache_visible）
+        let current_hashes = prefix_hashes_for_cache_visible(messages);
         let actual_hash = current_hashes.last().copied().unwrap_or(0);
 
         // 更新历史记录
@@ -667,6 +696,64 @@ mod tests {
         assert_eq!(hashes.len(), 2);
         // 第二个哈希应该包含第一个的信息（累积）
         assert_ne!(hashes[0], hashes[1]);
+    }
+
+    #[test]
+    fn prefix_hashes_ignore_dynamic_system_message() {
+        // Tier3 动态后缀由 provider 发送层移出前缀 → 追踪器必须同样跳过它。
+        let mut dynamic = ChatMessage::system("ITER-1 的 todo 进度");
+        dynamic.name = Some(sinocode_models::types::DYNAMIC_SYSTEM_NAME.to_string());
+        let base = vec![ChatMessage::system("static"), ChatMessage::user("问题")];
+        let with_dynamic = vec![
+            ChatMessage::system("static"),
+            dynamic.clone(),
+            ChatMessage::user("问题"),
+        ];
+        assert_eq!(
+            prefix_hashes_for_cache_visible(&base),
+            prefix_hashes_for_cache_visible(&with_dynamic),
+            "线上可见前缀必须排除动态系统消息"
+        );
+        // 对照：未过滤的原始列表哈希确实不同（旧口径会把它算进前缀）
+        assert_ne!(
+            prefix_hashes_for_messages(&base),
+            prefix_hashes_for_messages(&with_dynamic)
+        );
+    }
+
+    #[test]
+    fn cache_tracker_ignores_dynamic_system_changes() {
+        let mut tracker = CacheTracker::new();
+        let dynamic = |text: &str| {
+            let mut m = ChatMessage::system(text);
+            m.name = Some(sinocode_models::types::DYNAMIC_SYSTEM_NAME.to_string());
+            m
+        };
+        let msgs_iter1 = vec![
+            ChatMessage::system("static"),
+            dynamic("ITER-1"),
+            ChatMessage::user("问题"),
+        ];
+        let msgs_iter2 = vec![
+            ChatMessage::system("static"),
+            dynamic("ITER-2"),
+            ChatMessage::user("问题"),
+        ];
+        assert!(tracker.record_request(&msgs_iter1).is_none());
+        assert!(
+            tracker.record_request(&msgs_iter2).is_none(),
+            "动态后缀逐轮变化不得报前缀违背（假阳性会淹没真实改写）"
+        );
+        // 真实中段改写仍必须检出
+        let changed = vec![
+            ChatMessage::system("static"),
+            dynamic("ITER-2"),
+            ChatMessage::user("问题已改写"),
+        ];
+        assert!(
+            tracker.record_request(&changed).is_some(),
+            "线上历史真的变了就必须报违背"
+        );
     }
 
     #[test]

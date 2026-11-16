@@ -250,8 +250,15 @@ impl LazyUserMcpHub {
         let tool_count = tools.len();
 
         // 刷新磁盘 schema 缓存（best-effort，失败不影响本次调用）
+        // B-6 修复：冷启动成功后必须按当前配置指纹写入——`set()` 不带指纹，
+        // 下次 `get_with_fingerprint` 校验必然 miss，缓存形同虚设、每次冷启动重写盘。
+        let fingerprint = McpSchemaCache::fingerprint_config(
+            &entry.config.command,
+            &entry.config.args,
+            &entry.config.env,
+        );
         let mut cache = McpSchemaCache::load();
-        cache.set(&entry.raw_name, tools.clone());
+        cache.set_with_fingerprint(&entry.raw_name, tools.clone(), fingerprint);
         cache.save();
 
         // 注册工具（先清旧的，避免 schema 变更后残留）
@@ -567,5 +574,40 @@ mod tests {
         let (registry, clients) = registry_clients();
         hub.touch("Nobody").await; // 不 panic
         assert!(!hub.deactivate("Nobody", &registry, &clients).await);
+    }
+
+    // B-6 回归：冷启动路径写缓存必须带配置指纹，否则 `get_with_fingerprint`
+    // 校验必 miss（`set()` 写出的 config_fingerprint=None 与任何期望指纹都不等）。
+    #[test]
+    fn cache_fingerprint_write_read_consistency() {
+        let tools = vec![McpTool {
+            name: "tavily_search".to_string(),
+            description: "web".to_string(),
+            input_schema: serde_json::json!({}),
+        }];
+        let fp = McpSchemaCache::fingerprint_config("cmd", &["a".to_string()], &HashMap::new());
+
+        let mut cache = McpSchemaCache::default();
+        // 旧路径：不带指纹写入 → 带指纹读取必然 miss
+        cache.set("Srv", tools.clone());
+        assert!(
+            cache.get_with_fingerprint("Srv", fp).is_none(),
+            "set() 不带指纹，get_with_fingerprint 必须 miss"
+        );
+
+        // 修复路径：按指纹写入 → 同指纹命中、异指纹 miss
+        let mut cache = McpSchemaCache::default();
+        assert!(
+            cache.set_with_fingerprint("Srv", tools.clone(), fp),
+            "首次写入必须实际生效"
+        );
+        assert!(cache.get_with_fingerprint("Srv", fp).is_some());
+        let fp2 = McpSchemaCache::fingerprint_config(
+            "cmd",
+            &["a".to_string(), "b".to_string()],
+            &HashMap::new(),
+        );
+        assert!(fp != fp2, "配置变化必须产生不同指纹");
+        assert!(cache.get_with_fingerprint("Srv", fp2).is_none());
     }
 }

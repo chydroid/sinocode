@@ -368,8 +368,16 @@ async fn main_inner() -> anyhow::Result<()> {
 
     // ── 加载配置（支持 --config 自定义路径） ──
     let mut config = if let Some(ref config_path) = cli.config {
-        SinoCodeConfig::load_from_file(Path::new(config_path))
-            .unwrap_or_else(|_| SinoCodeConfig::load())
+        match SinoCodeConfig::load_from_file(Path::new(config_path)) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!(
+                    "⚠ 加载 --config {} 失败（{}），回退到默认配置",
+                    config_path, e
+                );
+                SinoCodeConfig::load()
+            }
+        }
     } else {
         SinoCodeConfig::load()
     };

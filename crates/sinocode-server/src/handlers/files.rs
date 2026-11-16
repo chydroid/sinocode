@@ -111,30 +111,34 @@ async fn validate_path_within_root(
 
     let full_path = project_root.join(&normalized);
 
-    // 符号链接逃逸防护：若路径已存在，解析真实物理路径后再次校验。
-    // canonicalize 会跟随所有符号链接，返回真实路径。
-    if tokio::fs::try_exists(&full_path).await.unwrap_or(false) {
-        match tokio::fs::canonicalize(&full_path).await {
-            Ok(canonical) => {
-                // project_root 自身也需 canonicalize 以保证比较基准一致
-                let canonical_root = tokio::fs::canonicalize(project_root)
-                    .await
-                    .unwrap_or_else(|_| project_root.to_path_buf());
-                if !canonical.starts_with(&canonical_root) {
-                    return Err(ApiError::bad_request(format!(
-                        "路径通过符号链接逃逸出项目根目录: {}",
-                        file_path
-                    )));
-                }
-                return Ok(canonical);
-            }
-            Err(e) => {
-                // canonicalize 失败（如权限不足），按安全策略拒绝
+    // 符号链接逃逸防护：解析最深存在祖先的真实物理路径后再次校验。
+    // 目标本身不存在时，逐层上溯到已存在的祖先做 canonicalize——中间目录
+    // 若是 symlink 且指向根外，此时即被拦下（与 executor resolve_path 对齐）。
+    let canonical_root = tokio::fs::canonicalize(project_root)
+        .await
+        .unwrap_or_else(|_| project_root.to_path_buf());
+
+    let mut probe = full_path.clone();
+    loop {
+        if let Ok(canonical_ancestor) = tokio::fs::canonicalize(&probe).await {
+            if !canonical_ancestor.starts_with(&canonical_root) {
                 return Err(ApiError::bad_request(format!(
-                    "无法解析路径（可能是无效的符号链接）: {} ({})",
-                    file_path, e
+                    "路径通过符号链接逃逸出项目根目录: {}",
+                    file_path
                 )));
             }
+            // 祖先合法：把不存在的剩余尾部拼回，得到最终路径
+            if probe == full_path {
+                return Ok(full_path);
+            }
+            let tail = full_path
+                .strip_prefix(&probe)
+                .unwrap_or_else(|_| Path::new(""));
+            return Ok(canonical_ancestor.join(tail));
+        }
+        match probe.parent() {
+            Some(p) if !p.as_os_str().is_empty() => probe = p.to_path_buf(),
+            _ => break,
         }
     }
 
