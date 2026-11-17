@@ -20,7 +20,7 @@
 
 **改动**：
 
-- `structured_output.rs` 重写（829 → 596 行）：自动修复只删除**字符串之外**的尾随
+- `structured_output.rs` 重写（829 → 584 行）：自动修复只删除**字符串之外**的尾随
   逗号且修复结果必须仍为合法 JSON，否则判失败；Schema 校验委托 `jsonschema` crate，
   删除手写子集；不注入 prompt、不改写响应、不重试（只读校验）。
 - `ChatRequest` 新增 `structured_output: Option<StructuredOutputConfig>`（默认
