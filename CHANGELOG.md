@@ -6,6 +6,41 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [未发布]
+
+### 自动更新链路修复：v1.0.580/581 的自动安装在真实发布附件下从未成功过
+
+对 v1.0.579–581 改动的复查发现 updater 三个叠加缺陷（goal gate 批次豁免、
+每轮完成总结、浅色主题、消息 id/条目树等其余改动复核无问题）：
+
+- **SHA256SUMS 多行清单解析错误（根因，自动更新必失败）**：publish.ps1 上传的
+  `SHA256SUMS.txt` 是两行（NSIS 安装包在前、CLI zip 在后），而
+  `verify_sha256_file` 拿整段文本的**第一个 token** 当期望哈希——CLI zip 永远
+  对上安装包的哈希，校验必失败；失败还会删掉已下载完整的临时文件，下个周期
+  重新全量下载再失败，无限循环。新增 `expected_sha256_for` 按附件名选行
+  （兼容单哈希 `.sha256`、`*filename` 二进制模式标记、路径前缀、大小写），
+  清单缺本附件行时跳过校验并告警，不拿别的文件哈希硬比。
+- **`find_platform_asset` 会选中 NSIS 安装包**：真实 Windows 附件是
+  「`SinoCode_<v>_x64-setup.exe` + `SinoCode_CLI_<v>_win64.zip`」两件套，
+  旧逻辑按平台关键词命中即返回，Gitee 附件序里 setup.exe 在前时 staging 会把
+  **安装器**当主程序落位（重启后弹安装向导而非运行 CLI）。改为三轮选择：
+  平台关键词+便携归档 → 平台关键词+裸二进制 → 通用兜底，全程排除
+  setup/installer/uninstall 与校验和/文本附件。
+- **`--auto-update` 旧 bat 路径会把 zip 字节写成 exe**：`install_update_windows`
+  的 .bat 把下载产物**原样** move 成 sinocode.exe——zip 形态下重启即「不是
+  有效的 Win32 应用程序」。`download_and_install` 改为委托 staging 体系
+  （与 TUI/REPL 周期任务同一路径），删除 `install_update` /
+  `install_update_windows` / `install_update_unix` 死路径（约 140 行，
+  `git show b52bd36b:crates/sinocode-cli/src/updater.rs` 可恢复）。
+- **pending 应用限定交互式入口**：`apply_pending_update` 原来在 headless /
+  rpc / mcp-server / `-m` 启动时也执行并往 stdout 打一行人类提示，污染
+  JSONL/MCP 协议流。现仅 REPL / `--tui` 入口应用（口径同欢迎横幅但不要求
+  tty），机器模式的 pending 保留到下次交互启动。
+- **回归**：新增 `test_verify_sha256_multiline_sums_picks_matching_line`
+  （复现两行清单首行是安装包哈希的真实布局）与
+  `test_find_platform_asset_prefers_portable_zip_over_nsis_setup`；
+  check-wiring 新增 `update-sha256-per-asset` 契约（minHits=2）。
+
 ## [1.0.581] — 2026-11-17
 
 ### 自动更新 staging 落盘不阻塞 async 执行器

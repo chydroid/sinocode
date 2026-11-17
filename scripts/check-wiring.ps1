@@ -312,6 +312,13 @@ $contracts = @(
         # REPL 安装提示必须在提示符边界排空打印（不打断输入/推理）
         id = 'update-repl-drain'; needle = 'drain_update_notes('; minFiles = 1
         note = 'REPL 周期任务的结果只进队列；drain 被删则「新版已装，重启可应用」提示永远不会出现'
+    },
+    @{
+        # SHA256SUMS 多行清单必须按附件名选行（2026-11-17 修复：旧口径拿首行
+        # token 当期望哈希，真实发布首行是 NSIS 安装包 → zip 校验必失败，
+        # v1.0.580/581 自动更新从未成功）。staging 与 --auto-update 共用此解析。
+        id = 'update-sha256-per-asset'; needle = 'expected_sha256_for('; minHits = 2
+        note = 'updater.rs 内定义 + stage_pending_update 取期望值两处；退回整段首 token 会让每次自动安装假失败'
     }
 )
 

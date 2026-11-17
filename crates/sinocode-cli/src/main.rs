@@ -506,9 +506,25 @@ async fn main_inner() -> anyhow::Result<()> {
 
     // ── 应用 pending 自动更新（打开期间由 TUI/REPL 周期检查装好的新版）──
     // 子命令（config/provider/session...）是工具动作，提前 return，不需要应用。
-    // 无 pending 时是 no-op（目录不存在直接返回 None），零开销。
-    if let Some(applied) = updater::apply_pending_update() {
-        println!("✅ SinoCode 已自动更新到 v{applied}（打开期间安装、本次启动应用）");
+    // 只在**交互式入口**（REPL / --tui）应用：headless / rpc / mcp-server / -m
+    // 的 stdout 是机器协议或脚本能解析的输出，一行人类提示会污染它；且这些
+    // 模式常被脚本并发拉起，运行中替换 exe 目录风险大。pending 保留到下次
+    // 交互启动再应用。无 pending 时是 no-op（目录不存在直接返回 None）。
+    // 口径与 should_show_banner 一致但不要求 tty：管道里的 REPL 也是交互会话。
+    let interactive_entry = cli.tui
+        || (cli.command.is_none()
+            && cli.prompt.is_none()
+            && cli.headless.is_none()
+            && cli.message.is_none()
+            && !cli.stdin
+            && cli.mode.is_none()
+            && !cli.mcp_server
+            && !cli.check_update
+            && !cli.auto_update);
+    if interactive_entry {
+        if let Some(applied) = updater::apply_pending_update() {
+            println!("✅ SinoCode 已自动更新到 v{applied}（打开期间安装、本次启动应用）");
+        }
     }
 
     // ── 检查更新 ──
@@ -523,7 +539,8 @@ async fn main_inner() -> anyhow::Result<()> {
                     println!("更新说明:\n{}", release.notes);
                 }
 
-                // 如果指定了 --auto-update，自动下载并安装
+                // 如果指定了 --auto-update，自动下载并暂存（staging 体系，
+                // 与 TUI/REPL 周期任务同一路径；下次启动 apply_pending_update 应用）
                 if cli.auto_update {
                     match std::env::current_exe() {
                         Ok(exe_path) => {
@@ -531,7 +548,7 @@ async fn main_inner() -> anyhow::Result<()> {
                             match updater::download_and_install(&release, &exe_path).await {
                                 Ok(()) => {
                                     println!(
-                                        "更新安装完成！请重启程序以使用新版本 v{}",
+                                        "更新已安装到暂存目录，重启程序即应用新版本 v{}",
                                         release.version
                                     );
                                 }

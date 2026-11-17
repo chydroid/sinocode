@@ -190,19 +190,13 @@ impl UpdateChecker {
                         }
 
                         if auto_download {
-                            match std::env::current_exe() {
-                                Ok(exe_path) => {
-                                    match download_and_install(&release, &exe_path).await {
-                                        Ok(()) => {
-                                            tracing::info!("自动更新完成");
-                                        }
-                                        Err(e) => {
-                                            tracing::error!("自动下载更新失败: {}", e);
-                                        }
-                                    }
+                            // staging 体系：落 exe 同目录 pending，重启时应用
+                            match stage_pending_update(&release).await {
+                                Ok(v) => {
+                                    tracing::info!("自动更新 v{v} 已暂存，重启应用");
                                 }
                                 Err(e) => {
-                                    tracing::error!("无法获取当前可执行文件路径: {}", e);
+                                    tracing::error!("自动下载更新失败: {}", e);
                                 }
                             }
                         }
@@ -569,49 +563,20 @@ pub async fn check_for_updates_with_url(
 // 下载与安装
 // =============================================================================
 
-/// 下载并安装更新
+/// `--auto-update` 的安装入口：与 TUI/REPL 周期任务同一套 staging 体系
+/// （下载 → SHA256 校验 → 解包到 exe 同目录 pending），下次启动由
+/// [`apply_pending_update`] 应用。
 ///
-/// 1. 从 GitHub Release 下载最新版本的可执行文件
-/// 2. 验证下载文件的 SHA256 校验和
-/// 3. 替换当前可执行文件（Windows 上使用 .bat 脚本延迟替换）
-/// 4. 在 Linux/macOS 上使用原子重命名
-pub async fn download_and_install(release: &ReleaseInfo, current_exe: &Path) -> anyhow::Result<()> {
-    // 1. 找到匹配当前平台的附件
-    let asset = find_platform_asset(release)?;
-
-    tracing::info!(
-        "开始下载更新: {} ({} bytes) 来自 {}",
-        asset.name,
-        asset.size,
-        asset.browser_download_url
-    );
-
-    // 2. 下载文件
-    let temp_file = download_asset_with_progress(asset, &release.version, None).await?;
-
-    tracing::info!("下载完成: {}", temp_file.display());
-
-    // 3. 验证 SHA256（如果存在对应的 .sha256 文件）
-    let sha256_asset = find_sha256_asset(release, &asset.name);
-    if let Some(sha_asset) = sha256_asset {
-        tracing::info!("正在验证 SHA256 校验和...");
-        let expected_sha256 = download_sha256_checksum(sha_asset).await?;
-        if let Err(e) = verify_sha256_file(&temp_file, &expected_sha256) {
-            // 校验失败必须清理临时文件：否则下次更新会命中“已完整下载”
-            // 早退分支，永远复用坏包并反复失败。
-            let _ = std::fs::remove_file(&temp_file);
-            return Err(e);
-        }
-        tracing::info!("SHA256 校验通过");
-    } else {
-        tracing::warn!("未找到 SHA256 校验和文件，跳过校验");
-    }
-
-    // 4. 安装更新
-    install_update(&temp_file, current_exe).await?;
-
-    tracing::info!("更新安装完成，请重启程序以使用新版本");
-
+/// 历史实现走 `install_update` 的 .bat 延迟替换：把**下载产物原样** move 成
+/// sinocode.exe——真实发布的 Windows 附件是 zip（staging 体系上线后更是唯一
+/// 形态），move 过去的是 zip 字节，重启即「不是有效的 Win32 应用程序」；
+/// 且 bat 需要驻留一个等待主进程退出的 cmd（孤儿风险）。该路径已删除。
+pub async fn download_and_install(
+    release: &ReleaseInfo,
+    _current_exe: &Path,
+) -> anyhow::Result<()> {
+    let version = stage_pending_update(release).await?;
+    tracing::info!("更新 v{version} 已暂存，请重启程序以应用新版本");
     Ok(())
 }
 
@@ -686,9 +651,20 @@ pub async fn stage_pending_update(release: &ReleaseInfo) -> anyhow::Result<Strin
     let version = release.version.clone();
     let is_zip = asset.name.to_lowercase().ends_with(".zip");
 
-    // 3. 预先取回期望 SHA256（网络），阻塞段只做盘 I/O 与解包
+    // 3. 预先取回期望 SHA256（网络），阻塞段只做盘 I/O 与解包。
+    //    多行 SHA256SUMS 里按附件名选行；找不到本附件的行则跳过校验并告警
+    //    （不能拿别的文件的哈希硬比，那会让每次安装都假失败）。
     let expected_sha = match find_sha256_asset(release, &asset.name) {
-        Some(sha_asset) => Some(download_sha256_checksum(sha_asset).await?),
+        Some(sha_asset) => {
+            let text = download_sha256_checksum(sha_asset).await?;
+            match expected_sha256_for(&text, &asset.name) {
+                Some(hash) => Some(hash),
+                None => {
+                    tracing::warn!("SHA256SUMS 中未找到 {} 的校验和行，跳过校验", asset.name);
+                    None
+                }
+            }
+        }
         None => {
             tracing::warn!("未找到 SHA256 校验和文件，跳过校验");
             None
@@ -698,8 +674,15 @@ pub async fn stage_pending_update(release: &ReleaseInfo) -> anyhow::Result<Strin
     // 4-6. 同步盘 I/O（建目录 / 解包 / 落位 / 写元数据）走 spawn_blocking：
     // 解包 15MB zip 约 1-3s，直接在 async 执行器上跑会阻塞其它任务
     // （AGENTS.md §5 忌 async 执行器做同步阻塞 I/O）。
+    let asset_name = asset.name.clone();
     tokio::task::spawn_blocking(move || {
-        stage_files_blocking(&version, is_zip, &payload, expected_sha.as_deref())
+        stage_files_blocking(
+            &version,
+            is_zip,
+            &payload,
+            &asset_name,
+            expected_sha.as_deref(),
+        )
     })
     .await
     .map_err(|e| anyhow::anyhow!("staging 阻塞任务 join 失败: {e}"))?
@@ -712,11 +695,12 @@ fn stage_files_blocking(
     version: &str,
     is_zip: bool,
     payload: &Path,
+    asset_name: &str,
     expected_sha: Option<&str>,
 ) -> anyhow::Result<String> {
     // SHA256 校验（发布侧 SHA256SUMS.txt 含 zip 自身哈希；失败即清临时文件）
     if let Some(expected) = expected_sha {
-        if let Err(e) = verify_sha256_file(payload, expected) {
+        if let Err(e) = verify_sha256_file(payload, expected, asset_name) {
             let _ = std::fs::remove_file(payload);
             return Err(e);
         }
@@ -1007,21 +991,51 @@ fn case_insensitive_eq(a: &Path, b: &Path) -> bool {
 fn find_platform_asset(release: &ReleaseInfo) -> anyhow::Result<&AssetInfo> {
     let platform_keywords = get_platform_keywords();
 
-    // 优先精确匹配
+    // 附件是否为「可直接落位的程序包」：便携 zip / 压缩包 / 裸二进制。
+    // NSIS 安装包（*setup*.exe）不能当更新 payload——它需要交互式安装向导，
+    // 静默替换成它会让下次启动弹安装界面而不是运行 CLI。
+    let is_payload = |name_lower: &str| -> bool {
+        if name_lower.ends_with(".sha256")
+            || name_lower.ends_with(".sha512")
+            || name_lower.ends_with(".md5")
+            || name_lower.ends_with(".asc")
+            || name_lower.ends_with(".txt")
+        {
+            return false;
+        }
+        // 排除安装器/卸载器（SinoCode_<v>_x64-setup.exe 等）
+        if name_lower.contains("setup")
+            || name_lower.contains("installer")
+            || name_lower.contains("uninstall")
+        {
+            return false;
+        }
+        true
+    };
+
+    // 第一轮：平台关键词 + 便携包（zip/tar 等归档）。真实发布的 Windows 附件是
+    // 「NSIS setup.exe + CLI win64.zip」两件套，旧实现按关键词命中即返回，
+    // Gitee 附件序里 setup.exe 在前时会被选中——staging 把安装器当主程序落位。
     for asset in &release.assets {
         let name_lower = asset.name.to_lowercase();
-        for keyword in &platform_keywords {
-            if name_lower.contains(keyword) {
-                // 排除 .sha256 等校验和文件
-                if name_lower.ends_with(".sha256")
-                    || name_lower.ends_with(".sha512")
-                    || name_lower.ends_with(".md5")
-                    || name_lower.ends_with(".asc")
-                {
-                    continue;
-                }
-                return Ok(asset);
-            }
+        if !is_payload(&name_lower) {
+            continue;
+        }
+        let is_archive = name_lower.ends_with(".zip")
+            || name_lower.ends_with(".tar.gz")
+            || name_lower.ends_with(".tgz")
+            || name_lower.ends_with(".tar.xz")
+            || name_lower.ends_with(".tar.bz2");
+        if is_archive && platform_keywords.iter().any(|k| name_lower.contains(k)) {
+            return Ok(asset);
+        }
+    }
+
+    // 第二轮：平台关键词 + 裸二进制（历史发布形态 sinocode-windows-x86_64.exe）
+    for asset in &release.assets {
+        let name_lower = asset.name.to_lowercase();
+        if is_payload(&name_lower) && platform_keywords.iter().any(|k| name_lower.contains(k)) {
+            return Ok(asset);
         }
     }
 
@@ -1029,9 +1043,7 @@ fn find_platform_asset(release: &ReleaseInfo) -> anyhow::Result<&AssetInfo> {
     for asset in &release.assets {
         let name_lower = asset.name.to_lowercase();
         if (name_lower.ends_with(".exe") || name_lower.contains("sinocode"))
-            && !name_lower.ends_with(".sha256")
-            && !name_lower.ends_with(".sha512")
-            && !name_lower.ends_with(".md5")
+            && is_payload(&name_lower)
         {
             return Ok(asset);
         }
@@ -1113,20 +1125,61 @@ async fn download_sha256_checksum(asset: &AssetInfo) -> anyhow::Result<String> {
     Ok(body.trim().to_string())
 }
 
-/// 验证文件的 SHA256 校验和
-fn verify_sha256_file(file_path: &Path, expected_checksum: &str) -> anyhow::Result<()> {
+/// 从校验和文本中取出 `file_name` 对应的期望 SHA256。
+///
+/// 兼容两种发布格式：
+/// - 单哈希 `.sha256` 文件：整个内容就是哈希（可带文件名后缀）；
+/// - 多行 `SHA256SUMS.txt`（publish.ps1 实际上传的格式，每行 `<hash>  <文件名>`，
+///   NSIS 安装包在前、CLI zip 在后）。必须按**本附件的文件名**选行——旧实现
+///   拿整段文本的第一个 token 当期望值，永远命中第一行（安装包）的哈希，
+///   CLI zip 的校验必然失败，v1.0.580/581 的自动更新因此从未成功过。
+///
+/// 多行清单里找不到本附件的行时返回 `None`（调用方跳过校验并告警），
+/// 不能拿别的文件的哈希硬比。
+fn expected_sha256_for(checksum_text: &str, file_name: &str) -> Option<String> {
+    let lines: Vec<&str> = checksum_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() <= 1 {
+        // 单哈希文件：首 token 即哈希（`<hash>` 或 `<hash>  <name>` 均可）
+        return lines
+            .first()
+            .and_then(|l| l.split_whitespace().next())
+            .map(|s| s.to_lowercase());
+    }
+    for line in lines {
+        let mut it = line.split_whitespace();
+        let (Some(hash), Some(name)) = (it.next(), it.next()) else {
+            continue;
+        };
+        // sha256sum 二进制模式会写 `*filename`；文件名可能带相对路径前缀
+        let name = name.trim_start_matches('*');
+        let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        if base.eq_ignore_ascii_case(file_name) {
+            return Some(hash.to_lowercase());
+        }
+    }
+    None
+}
+
+/// 验证文件的 SHA256 校验和（`expected_checksum` 为完整校验和文本，
+/// 按 [`expected_sha256_for`] 选出本文件的期望哈希）
+fn verify_sha256_file(
+    file_path: &Path,
+    expected_checksum: &str,
+    asset_name: &str,
+) -> anyhow::Result<()> {
+    let expected_clean = expected_sha256_for(expected_checksum, asset_name).ok_or_else(|| {
+        anyhow::anyhow!("SHA256SUMS 中未找到 {} 的校验和行，无法校验", asset_name)
+    })?;
+
     let data = std::fs::read(file_path)?;
     let mut hasher = Sha256::new();
     hasher.update(&data);
     let result = hasher.finalize();
     let actual = format!("{:x}", result);
-
-    // 支持多种校验和格式
-    let expected_clean = expected_checksum
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_lowercase();
 
     if actual != expected_clean {
         anyhow::bail!(
@@ -1322,146 +1375,6 @@ fn format_bytes(bytes: u64) -> String {
     }
 
     format!("{:.1} {}", size, UNITS[unit_idx])
-}
-
-/// 安装更新：将下载的文件替换当前可执行文件
-async fn install_update(new_file: &Path, current_exe: &Path) -> anyhow::Result<()> {
-    if cfg!(target_os = "windows") {
-        install_update_windows(new_file, current_exe)?;
-    } else {
-        install_update_unix(new_file, current_exe)?;
-    }
-
-    Ok(())
-}
-
-/// Windows 上使用批处理脚本延迟替换
-///
-/// 因为 exe 正在运行不能直接替换，需要创建一个 .bat 脚本，
-/// 在程序退出后运行脚本来替换文件。
-fn install_update_windows(new_file: &Path, current_exe: &Path) -> anyhow::Result<()> {
-    let bat_path = current_exe.with_extension("update.bat");
-    let new_exe = current_exe.to_path_buf();
-
-    // 确保目标路径存在
-    if let Some(parent) = new_exe.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let bat_content = format!(
-        r#"@echo off
-chcp 65001 > nul
-echo SinoCode 更新程序
-echo.
-echo 正在安装更新...
-
-:wait_loop
-timeout /t 2 /nobreak > nul
-del /f "{}" 2>nul
-if exist "{}" goto wait_loop
-
-move /y "{}" "{}" > nul 2>&1
-if errorlevel 1 (
-    echo 更新失败，请手动替换文件
-    echo 新文件: {}
-    echo 目标: {}
-    pause
-    exit /b 1
-)
-
-echo 更新完成！
-start "" "{}"
-del "%~f0" 2>nul
-exit /b 0
-"#,
-        new_exe.display(),
-        new_exe.display(),
-        new_file.display(),
-        new_exe.display(),
-        new_file.display(),
-        new_exe.display(),
-        new_exe.display(),
-    );
-
-    std::fs::write(&bat_path, bat_content)?;
-
-    tracing::info!(
-        "已创建更新脚本: {}。程序退出后将自动执行替换。",
-        bat_path.display()
-    );
-
-    // 启动批处理脚本（在后台运行，等待主程序退出）
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("cmd.exe")
-            .args([
-                "/C",
-                "start",
-                "",
-                "cmd.exe",
-                "/C",
-                &bat_path.to_string_lossy(),
-            ])
-            .creation_flags(0x08000000)
-            .spawn();
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = std::process::Command::new("cmd.exe")
-            .args([
-                "/C",
-                "start",
-                "",
-                "cmd.exe",
-                "/C",
-                &bat_path.to_string_lossy(),
-            ])
-            .spawn();
-    }
-
-    Ok(())
-}
-
-/// Linux/macOS 上使用原子重命名
-#[cfg(unix)]
-fn install_update_unix(new_file: &Path, current_exe: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    // 确保目标目录存在
-    if let Some(parent) = current_exe.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    // 保留原始文件权限
-    let permissions = if current_exe.exists() {
-        std::fs::metadata(current_exe)
-            .ok()
-            .map(|m| m.permissions().mode())
-            .unwrap_or(0o755)
-    } else {
-        0o755
-    };
-
-    // 设置新文件为可执行
-    let mut perms = std::fs::metadata(new_file)?.permissions();
-    perms.set_mode(permissions);
-    std::fs::set_permissions(new_file, perms)?;
-
-    // 原子重命名
-    std::fs::rename(new_file, current_exe)?;
-
-    tracing::info!("已更新: {}", current_exe.display());
-
-    Ok(())
-}
-
-/// 非 Unix 平台的占位实现（不应被调用）
-#[cfg(not(unix))]
-fn install_update_unix(_new_file: &Path, _current_exe: &Path) -> anyhow::Result<()> {
-    // Windows 上不应调用此函数，install_update 会走 install_update_windows
-    // R17-BUG-002: 改为返回错误而非 unreachable!，避免未来调用顺序变更时 panic
-    anyhow::bail!("install_update_unix 不应在非 Unix 平台上被调用")
 }
 
 // =============================================================================
@@ -1748,10 +1661,90 @@ mod tests {
         let expected = format!("{:x}", hasher.finalize());
 
         // 验证通过
-        assert!(verify_sha256_file(&file_path, &expected).is_ok());
+        assert!(verify_sha256_file(&file_path, &expected, "test.bin").is_ok());
 
         // 验证失败
-        assert!(verify_sha256_file(&file_path, "deadbeef").is_err());
+        assert!(verify_sha256_file(&file_path, "deadbeef", "test.bin").is_err());
+    }
+
+    /// 回归（v1.0.580/581 自动更新从未成功的根因）：publish.ps1 上传的
+    /// SHA256SUMS.txt 是**两行**（NSIS 安装包在前、CLI zip 在后）。旧实现拿
+    /// 整段文本的第一个 token 当期望哈希，zip 永远对上安装包的哈希 → 校验
+    /// 必失败。必须按附件名选行。
+    #[test]
+    fn test_verify_sha256_multiline_sums_picks_matching_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("SinoCode_CLI_1.0.999_win64.zip");
+        std::fs::write(&zip_path, b"zip bytes").unwrap();
+        let mut hasher = Sha256::new();
+        hasher.update(b"zip bytes");
+        let zip_hash = format!("{:x}", hasher.finalize());
+        // 第一行是别的文件（安装包）的哈希——旧实现会错拿这一行
+        let sums = format!(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  SinoCode_1.0.999_x64-setup.exe\n{zip_hash}  SinoCode_CLI_1.0.999_win64.zip\n"
+        );
+        assert!(
+            verify_sha256_file(&zip_path, &sums, "SinoCode_CLI_1.0.999_win64.zip").is_ok(),
+            "多行 SHA256SUMS 必须按附件名选行"
+        );
+        // 大小写不敏感 + sha256sum 二进制模式的 `*` 前缀 + 路径前缀
+        let sums_star = format!(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  setup.exe\n{}  *dist/SinoCode_CLI_1.0.999_win64.zip\n",
+            zip_hash.to_uppercase()
+        );
+        assert!(
+            verify_sha256_file(&zip_path, &sums_star, "SinoCode_CLI_1.0.999_win64.zip").is_ok()
+        );
+        // 清单里没有本附件的行 → 报错（不能拿别的文件的哈希硬比）
+        let sums_other = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  other.exe\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  another.bin\n";
+        assert!(
+            verify_sha256_file(&zip_path, sums_other, "SinoCode_CLI_1.0.999_win64.zip").is_err()
+        );
+        // 单哈希 .sha256 文件（带/不带文件名后缀）仍兼容
+        assert!(verify_sha256_file(&zip_path, &zip_hash, "SinoCode_CLI_1.0.999_win64.zip").is_ok());
+        assert!(verify_sha256_file(
+            &zip_path,
+            &format!("{zip_hash}  SinoCode_CLI_1.0.999_win64.zip"),
+            "SinoCode_CLI_1.0.999_win64.zip"
+        )
+        .is_ok());
+    }
+
+    /// 回归：真实发布的 Windows 附件是「NSIS setup.exe + CLI win64.zip」，
+    /// Gitee 附件序里 setup.exe 在前。旧实现按平台关键词命中即返回，会把
+    /// 安装器当更新 payload（staging 落位后下次启动弹安装向导而非运行 CLI）。
+    #[test]
+    fn test_find_platform_asset_prefers_portable_zip_over_nsis_setup() {
+        let release = ReleaseInfo {
+            version: "1.0.999".to_string(),
+            tag: "v1.0.999".to_string(),
+            url: "https://example.com".to_string(),
+            notes: "".to_string(),
+            assets: vec![
+                AssetInfo {
+                    name: "SinoCode_1.0.999_x64-setup.exe".to_string(),
+                    browser_download_url: "https://example.com/setup".to_string(),
+                    size: 20_000_000,
+                },
+                AssetInfo {
+                    name: "SinoCode_CLI_1.0.999_win64.zip".to_string(),
+                    browser_download_url: "https://example.com/zip".to_string(),
+                    size: 13_000_000,
+                },
+                AssetInfo {
+                    name: "SHA256SUMS.txt".to_string(),
+                    browser_download_url: "https://example.com/sums".to_string(),
+                    size: 200,
+                },
+            ],
+        };
+        let asset = find_platform_asset(&release).expect("应找到平台附件");
+        if cfg!(target_os = "windows") {
+            assert_eq!(asset.name, "SinoCode_CLI_1.0.999_win64.zip");
+        }
+        // 任何平台都绝不能选安装器/校验和
+        assert!(!asset.name.to_lowercase().contains("setup"));
+        assert!(!asset.name.ends_with(".txt"));
     }
 
     #[test]
