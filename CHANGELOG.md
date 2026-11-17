@@ -6,7 +6,7 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
-## [未发布]
+## [1.0.582] — 2026-11-18
 
 ### 结构化输出（JSON / JSON Schema）接线：从零引用死代码变为可用能力
 
