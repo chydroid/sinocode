@@ -180,7 +180,7 @@ cd gui && npx playwright install chromium && npm run test:e2e
 
 | 位置 | 内容 |
 |---|---|
-| `crates/sinocode-models/src/structured_output.rs` | 重写（829 → 596 行）：删除 `StructuredText` / `ToolUse` 与正则式 `fix_json_errors`（改为只删除字符串之外的尾随逗号，修复结果必须仍是合法 JSON）；Schema 校验委托 `jsonschema` crate；新增 `StructuredOutputSupport` / `ensure_supported` / `build_response_format` / `build_gemini_response_config` |
+| `crates/sinocode-models/src/structured_output.rs` | 重写（829 → 584 行）：删除 `StructuredText` / `ToolUse` 与正则式 `fix_json_errors`（改为只删除字符串之外的尾随逗号，修复结果必须仍是合法 JSON）；Schema 校验委托 `jsonschema` crate；新增 `StructuredOutputSupport` / `ensure_supported` / `build_response_format` / `build_gemini_response_config` |
 | `crates/sinocode-models/src/types.rs` | `ChatRequest.structured_output: Option<StructuredOutputConfig>`（默认 `None`，wire 字节不变）+ `with_structured_output` |
 | `crates/sinocode-models/src/provider/transport.rs` | trait 默认 `structured_output_support()`（`None`）与 `ensure_structured_output_supported()`（越档显式报 `UnsupportedFeature`） |
 | `provider/openai.rs` | 官方 `api.openai.com` → `JsonSchema`，其余兼容端点 → `Json`；`build_request_body`（chat / chat_stream 共用）按档位写 `response_format`；DeepSeek/Qwen/Zhipu/OpenRouter/Groq/Ollama 委托内部实现 |
