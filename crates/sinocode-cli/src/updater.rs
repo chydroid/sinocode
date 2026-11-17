@@ -615,6 +615,368 @@ pub async fn download_and_install(release: &ReleaseInfo, current_exe: &Path) -> 
     Ok(())
 }
 
+// =============================================================================
+// 自动安装（staging 模式）：TUI / REPL 打开期间周期检查 → 下载校验解包到
+// exe 同目录的 `.sinocode-update-pending/<version>/`，下次启动由
+// [`apply_pending_update`] 就地替换生效。
+//
+// 为什么不用 `install_update` 的 .bat 延迟替换：bat 需要驻留一个等待主进程
+// 退出的 cmd 进程（孤儿风险 + 退出即自动拉起新版的行为与「用户自行重启」
+// 语义冲突）。staging 模式无进程驻留：安装完成（解包落位）即提示「新版已装，
+// 重启可应用」，重启时 main.rs 第一步应用 pending，旧 exe 被 rename 挪开后
+// 写新文件，全程不需要在旧进程退出后补跑任何脚本。
+// =============================================================================
+
+/// 打开期间的更新检查间隔（秒）。10 分钟一次（2026-11-17 用户要求）：发布当天
+/// 打开的会话最迟 10 分钟感知到新版本；Gitee API 限速宽松，频率无压力。
+pub const UPDATE_CHECK_INTERVAL_SECS: u64 = 10 * 60;
+
+/// 相对 exe 所在目录的 pending 暂存根目录名。
+pub const PENDING_DIR_NAME: &str = ".sinocode-update-pending";
+
+/// 自动安装结果（检查无新版本时 `check_and_auto_install` 返回 `Ok(None)`）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoInstallOutcome {
+    /// 已下载、SHA256 校验通过并解包到 staging 目录；重启应用新版。
+    Installed { version: String },
+    /// 发现新版本但自动安装失败（下载/校验/解包/权限）。
+    InstallFailed { version: String, reason: String },
+}
+
+/// 检查并自动安装：发现更新即走完整安装流程，返回安装结果。
+///
+/// TUI / REPL 的周期检查任务每 [`UPDATE_CHECK_INTERVAL_SECS`] 调一次：
+/// - 无更新（或网络静默失败）→ `Ok(None)`，调用方保持沉默；
+/// - 安装成功 → `Installed`，宿主提示「新版已装，重启可应用」；
+/// - 安装失败 → `InstallFailed`，宿主提示失败原因 + 手动更新入口，
+///   下个周期自动重试。
+pub async fn check_and_auto_install(
+    current_version: &str,
+) -> anyhow::Result<Option<AutoInstallOutcome>> {
+    let Some(release) = check_for_updates(current_version).await? else {
+        return Ok(None);
+    };
+    match stage_pending_update(&release).await {
+        Ok(version) => Ok(Some(AutoInstallOutcome::Installed { version })),
+        Err(e) => Ok(Some(AutoInstallOutcome::InstallFailed {
+            version: release.version,
+            reason: e.to_string(),
+        })),
+    }
+}
+
+/// 下载 + 校验 + 解包到 staging（「安装完成」的定义即此函数成功返回）。
+///
+/// 产物布局（与 publish.ps1 的 CLI zip 结构一致）：
+/// ```text
+/// <exe_dir>/.sinocode-update-pending/<version>/
+/// ├── sinocode.exe      主程序
+/// ├── bin/rg.exe        附带走 rg（若 zip 内存在）
+/// ├── version.txt       版本号（apply 时回读）
+/// └── source_exe.txt    staging 时刻的 current_exe（canonical）
+/// ```
+/// `source_exe.txt` 用于防止「装了 A 目录的 CLI 却把 pending 应用到 B 目录」
+/// 的错配：exe 位置变化后旧 pending 直接清理。
+pub async fn stage_pending_update(release: &ReleaseInfo) -> anyhow::Result<String> {
+    // 1. 找平台附件（Windows → *_win64.zip）
+    let asset = find_platform_asset(release)?;
+
+    // 2. 下载（带断点缓存与文件名安全校验）
+    let temp_file = download_asset_with_progress(asset, &release.version, None).await?;
+
+    // 3. SHA256 校验（发布侧 SHA256SUMS.txt 含 zip 自身哈希；失败即清临时文件）
+    if let Some(sha_asset) = find_sha256_asset(release, &asset.name) {
+        let expected = download_sha256_checksum(sha_asset).await?;
+        if let Err(e) = verify_sha256_file(&temp_file, &expected) {
+            let _ = std::fs::remove_file(&temp_file);
+            return Err(e);
+        }
+    } else {
+        tracing::warn!("未找到 SHA256 校验和文件，跳过校验");
+    }
+
+    // 4. staging 目录（exe 同目录，保证 apply 时相对布局一致）
+    let current_exe = std::env::current_exe()
+        .map_err(|e| anyhow::anyhow!("无法定位当前可执行文件（staging 需要 exe 同目录）: {e}"))?;
+    let exe_dir = current_exe
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("无法解析 exe 所在目录"))?;
+    let staging_dir = exe_dir
+        .join(PENDING_DIR_NAME)
+        .join(sanitize_version_for_filename(&release.version));
+    let _ = std::fs::remove_dir_all(&staging_dir); // 重跑幂等
+    std::fs::create_dir_all(&staging_dir)?;
+
+    // 5. 解包 / 落位
+    if asset.name.to_lowercase().ends_with(".zip") {
+        extract_zip_to(&temp_file, &staging_dir).inspect_err(|_| {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+        })?;
+    } else {
+        // 裸二进制附件（非 zip）：直接落位为 payload，apply 按原样替换
+        std::fs::copy(&temp_file, staging_dir.join("payload.bin"))?;
+    }
+    if !staging_dir.join("sinocode.exe").exists() && !staging_dir.join("payload.bin").exists() {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        anyhow::bail!("解包结果缺少主程序（sinocode.exe / payload.bin），staging 失败");
+    }
+
+    // 6. 元数据
+    std::fs::write(staging_dir.join("version.txt"), &release.version)?;
+    let source = std::fs::canonicalize(&current_exe).unwrap_or(current_exe.clone());
+    std::fs::write(
+        staging_dir.join("source_exe.txt"),
+        source.to_string_lossy().as_ref(),
+    )?;
+
+    tracing::info!(
+        "v{} 已安装到暂存目录 {}（重启应用新版）",
+        release.version,
+        staging_dir.display()
+    );
+    Ok(release.version.clone())
+}
+
+/// 解包 zip 到目标目录。Windows 用系统自带 PowerShell `Expand-Archive`
+/// （Win10+ 必有，零新依赖）；非 Windows 退化 best-effort `unzip`，
+/// 失败则把 zip 原样落为 payload.bin（apply 按原样处理，仅提示）。
+fn extract_zip_to(zip: &Path, dest: &Path) -> anyhow::Result<()> {
+    if cfg!(target_os = "windows") {
+        use std::os::windows::process::CommandExt;
+        let q = |s: &Path| {
+            let t = s.to_string_lossy().replace('\'', "''");
+            format!("'{t}'")
+        };
+        let cmd = format!(
+            "Expand-Archive -LiteralPath {} -DestinationPath {} -Force",
+            q(zip),
+            q(dest)
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW：后台安装不闪窗口
+            .output()
+            .map_err(|e| anyhow::anyhow!("启动 powershell 解包失败: {e}"))?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "Expand-Archive 失败: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    } else {
+        match std::process::Command::new("unzip")
+            .args([
+                "-o",
+                zip.to_str().unwrap_or_default(),
+                "-d",
+                dest.to_str().unwrap_or_default(),
+            ])
+            .output()
+        {
+            Ok(out) if out.status.success() => Ok(()),
+            other => {
+                let code = match &other {
+                    Ok(o) => o.status.code(),
+                    Err(_) => None,
+                };
+                tracing::warn!("unzip 不可用/失败（{code:?}），退化把 zip 原样落位");
+                std::fs::copy(zip, dest.join("payload.bin"))
+                    .map_err(|e| anyhow::anyhow!("解包退化落位失败: {e}"))?;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// 启动应用 pending 安装（main.rs 在所有模式进入前调用）。
+///
+/// 返回 `Some(version)` 表示已替换生效（可提示用户）；`None` = 无 pending
+/// 或跳过/失败（日志说明）。进程自身的 exe 文件在 Windows 上被占用：
+/// rename 挪开旧文件 + 写入新文件是安全的（内核继续持有旧映像），
+/// 旧文件残留（`.old-*`）由下次启动顺手清理。
+pub fn apply_pending_update() -> Option<String> {
+    let current_exe = std::env::current_exe().ok()?;
+    apply_pending_update_at(&current_exe)
+}
+
+/// 可测试入口：在 `current_exe` 路径上应用 pending 安装（staging 位于其
+/// 同目录的 [`PENDING_DIR_NAME`]）。
+pub(crate) fn apply_pending_update_at(current_exe: &Path) -> Option<String> {
+    let exe_dir = current_exe.parent()?;
+    let staging_root = exe_dir.join(PENDING_DIR_NAME);
+    if !staging_root.is_dir() {
+        return None;
+    }
+
+    // 候选版本目录：version.txt 必须可读；source_exe.txt（若存在）必须与
+    // 当前 exe 匹配，错配的旧 staging 直接清理（exe 换过安装位置）。
+    let mut candidates: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let source_canon =
+        std::fs::canonicalize(current_exe).unwrap_or_else(|_| current_exe.to_path_buf());
+    for entry in std::fs::read_dir(&staging_root).ok()? {
+        let entry = match entry.ok() {
+            Some(e) => e,
+            None => continue,
+        };
+        let ver_dir = entry.path();
+        if !ver_dir.is_dir() {
+            continue;
+        }
+        let version = match std::fs::read_to_string(ver_dir.join("version.txt")).ok() {
+            Some(v) => v.trim().to_string(),
+            None => {
+                let _ = std::fs::remove_dir_all(&ver_dir); // 残缺 staging 清理
+                continue;
+            }
+        };
+        if let Ok(src) = std::fs::read_to_string(ver_dir.join("source_exe.txt")) {
+            let src_path = std::path::PathBuf::from(src.trim());
+            if src_path != source_canon
+                && (!cfg!(target_os = "windows") || !case_insensitive_eq(&src_path, &source_canon))
+            {
+                tracing::info!(
+                    "pending 安装 {} 属于其它安装位置（{}），跳过并清理",
+                    version,
+                    src_path.display()
+                );
+                let _ = std::fs::remove_dir_all(&ver_dir);
+                continue;
+            }
+        }
+        candidates.push((version, ver_dir));
+    }
+    if candidates.is_empty() {
+        let _ = std::fs::remove_dir_all(&staging_root); // 空根顺手清理
+        return None;
+    }
+
+    // 多版本并存时取最高（compare_versions_simple(b, a) = "b 比 a 新"）
+    let (_, ver_dir) = candidates
+        .iter()
+        .max_by(|(a, _), (b, _)| {
+            if compare_versions_simple(a, b) {
+                std::cmp::Ordering::Greater
+            } else if compare_versions_simple(b, a) {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .cloned()?;
+    let version = {
+        let v = ver_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let v = std::fs::read_to_string(ver_dir.join("version.txt"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or(v);
+        v
+    };
+
+    // 主 payload：优先 sinocode.exe，退化 payload.bin
+    let main_name = if ver_dir.join("sinocode.exe").exists() {
+        "sinocode.exe"
+    } else {
+        "payload.bin"
+    };
+    let staged_main = ver_dir.join(main_name);
+    if !staged_main.is_file() {
+        tracing::warn!("pending {} 缺少主程序文件，跳过", version);
+        let _ = std::fs::remove_dir_all(&ver_dir);
+        return None;
+    }
+
+    if cfg!(target_os = "windows") {
+        // 1) 挪开在跑的 exe（rename 在 Windows 上对被占用文件安全）
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let old_bak = current_exe.with_file_name(format!(
+            "{}.old-{ts}",
+            current_exe
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("sinocode")
+        ));
+        if let Err(e) = std::fs::rename(current_exe, &old_bak) {
+            tracing::error!(
+                "pending 应用失败：无法挪开在跑的 exe {}: {e}",
+                current_exe.display()
+            );
+            return None;
+        }
+        // 2) 写入新 exe
+        if let Err(e) = std::fs::copy(&staged_main, current_exe) {
+            tracing::error!(
+                "pending 应用失败：写入新 exe 失败 {e}；旧 exe 已挪至 {}，请手动恢复",
+                old_bak.display()
+            );
+            return None;
+        }
+        // 3) 附带 rg.exe（best-effort：被占用时下次再试）
+        let staged_rg = ver_dir.join("bin").join("rg.exe");
+        if staged_rg.is_file() {
+            let rg_dir = exe_dir.join("bin");
+            let _ = std::fs::create_dir_all(&rg_dir);
+            let rg_dest = rg_dir.join("rg.exe");
+            if let Err(e) = std::fs::copy(&staged_rg, &rg_dest) {
+                let rg_bak = rg_dest.with_file_name(format!("rg.exe.old-{ts}"));
+                if std::fs::rename(&rg_dest, &rg_bak).is_ok() {
+                    let _ = std::fs::copy(&staged_rg, &rg_dest);
+                } else {
+                    tracing::warn!("附带 rg.exe 替换失败（可能被占用，下次启动再试）: {e}");
+                }
+            }
+        }
+        // 4) 清理：pending 根 + 旧 .old-* 残留（在跑进程持有句柄的删不掉属正常）
+        let _ = std::fs::remove_dir_all(&staging_root);
+        for entry in std::fs::read_dir(exe_dir).into_iter().flatten().flatten() {
+            let n = entry.file_name();
+            let s = n.to_string_lossy();
+            if s.contains(".old-") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        let rg_dir = exe_dir.join("bin");
+        if rg_dir.is_dir() {
+            for entry in std::fs::read_dir(&rg_dir).into_iter().flatten().flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with("rg.exe.old-") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    } else {
+        // POSIX：运行中的二进制可被直接覆盖写。优先 rename 原子替换
+        // （copy 到 .new 再 rename 覆盖），任一步失败退化为直接覆盖写。
+        let tmp = current_exe.with_extension("new");
+        let atomic_ok =
+            std::fs::copy(&staged_main, &tmp).is_ok() && std::fs::rename(&tmp, current_exe).is_ok();
+        if !atomic_ok {
+            let _ = std::fs::copy(&staged_main, current_exe);
+        }
+        let _ = std::fs::remove_dir_all(&staging_root);
+    }
+
+    tracing::info!("已应用 pending 更新 v{version}，新版在下次启动时生效（当前进程仍是旧版）");
+    Some(version)
+}
+
+/// Windows 路径比较（大小写不敏感）；非 Windows 返回 false 走精确比较
+#[cfg(not(target_os = "windows"))]
+fn case_insensitive_eq(_a: &Path, _b: &Path) -> bool {
+    false
+}
+#[cfg(target_os = "windows")]
+fn case_insensitive_eq(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
 /// 在 Release 附件中查找匹配当前平台的二进制文件
 fn find_platform_asset(release: &ReleaseInfo) -> anyhow::Result<&AssetInfo> {
     let platform_keywords = get_platform_keywords();
@@ -1477,5 +1839,104 @@ mod tests {
     fn test_parse_semver_major_only() {
         assert_eq!(parse_semver("3"), Some((3, 0, 0, None)));
         assert_eq!(parse_semver("v2"), Some((2, 0, 0, None)));
+    }
+
+    // ── staging / apply 回归（2026-11-17 自动安装：TUI/REPL 打开期间安装、重启应用）──
+
+    fn make_fake_exe_dir() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = dir.path().join("sinocode.exe");
+        std::fs::write(&exe, "OLD-EXE-BYTES").expect("write old exe");
+        (dir, exe)
+    }
+
+    fn stage_version(
+        exe_dir: &std::path::Path,
+        version: &str,
+        source_exe: Option<&std::path::Path>,
+    ) {
+        let ver_dir = exe_dir.join(PENDING_DIR_NAME).join(version);
+        std::fs::create_dir_all(&ver_dir).expect("mkdir staging");
+        std::fs::write(ver_dir.join("sinocode.exe"), "NEW-EXE-BYTES").expect("write staged exe");
+        std::fs::write(ver_dir.join("version.txt"), version).expect("write version.txt");
+        if let Some(src) = source_exe {
+            std::fs::write(
+                ver_dir.join("source_exe.txt"),
+                src.to_string_lossy().as_ref(),
+            )
+            .expect("write source");
+        }
+    }
+
+    #[test]
+    fn test_apply_pending_update_at_replaces_exe() {
+        let (_dir, exe) = make_fake_exe_dir();
+        let exe_dir = exe.parent().unwrap();
+        let source = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
+        stage_version(exe_dir, "1.0.999", Some(&source));
+
+        let applied = apply_pending_update_at(&exe).expect("应应用 pending 安装");
+        assert_eq!(applied, "1.0.999");
+        assert_eq!(
+            std::fs::read_to_string(&exe).expect("read exe"),
+            "NEW-EXE-BYTES"
+        );
+        // staging 已清理
+        assert!(!exe_dir.join(PENDING_DIR_NAME).exists());
+        // 生产环境中旧 exe 被在跑进程持有句柄，.old-* 残留到进程退出（下次启动清理）；
+        // 测试里旧文件无句柄，清理循环会删净——两种形态都合法，不断言其存在与否。
+    }
+
+    #[test]
+    fn test_apply_pending_update_at_source_mismatch_skips_and_cleans() {
+        let (_dir, exe) = make_fake_exe_dir();
+        let exe_dir = exe.parent().unwrap();
+        // source_exe 指向别的安装位置 → 错配 pending，必须跳过并清理
+        stage_version(
+            exe_dir,
+            "1.0.998",
+            Some(std::path::Path::new("C:/elsewhere/sinocode.exe")),
+        );
+
+        assert_eq!(apply_pending_update_at(&exe), None);
+        assert!(
+            !exe_dir.join(PENDING_DIR_NAME).exists(),
+            "错配 staging 应被清理"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&exe).expect("read exe"),
+            "OLD-EXE-BYTES"
+        );
+    }
+
+    #[test]
+    fn test_apply_pending_update_no_staging_is_none() {
+        let (_dir, exe) = make_fake_exe_dir();
+        assert_eq!(apply_pending_update_at(&exe), None);
+    }
+
+    #[test]
+    fn test_apply_pending_update_picks_highest_version() {
+        let (_dir, exe) = make_fake_exe_dir();
+        let exe_dir = exe.parent().unwrap();
+        let source = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
+        stage_version(exe_dir, "1.0.579", Some(&source));
+        stage_version(exe_dir, "1.0.580", Some(&source));
+        // 高版本的主程序内容不同，验证取的是 1.0.580
+        std::fs::write(
+            exe_dir
+                .join(PENDING_DIR_NAME)
+                .join("1.0.580")
+                .join("sinocode.exe"),
+            "NEWEST-BYTES",
+        )
+        .expect("overwrite staged 580");
+
+        let applied = apply_pending_update_at(&exe).expect("应应用最高版本");
+        assert_eq!(applied, "1.0.580");
+        assert_eq!(
+            std::fs::read_to_string(&exe).expect("read exe"),
+            "NEWEST-BYTES"
+        );
     }
 }

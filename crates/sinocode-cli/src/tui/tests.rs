@@ -4657,22 +4657,54 @@ fn rebuild_and_display_skip_agent_injected_users() {
     );
 }
 
-/// 启动期版本检查结果只写入底栏提示；与当前版本同号视为无更新
+/// 打开期间自动安装事件：装好写入底栏「已装」并清「仅可用」；同号视为无更新
 #[test]
-fn update_notice_sets_and_guards_same_version() {
+fn update_installed_sets_and_guards_same_version() {
     let mut app = test_app();
-    app.handle_app_event(AppEvent::UpdateNotice {
+    // 先制造一个「仅可用」提示（模拟安装失败回退态）
+    app.handle_app_event(AppEvent::UpdateInstallFailed {
+        version: "9.9.9".to_string(),
+        reason: "网络中断".to_string(),
+    });
+    assert!(
+        app.update_notice.is_some(),
+        "安装失败应写入底栏「可用」提示"
+    );
+
+    app.handle_app_event(AppEvent::UpdateInstalled {
         version: "9.9.9".to_string(),
     });
-    assert!(app.update_notice.is_some(), "新版本应写入底栏提示");
+    assert_eq!(
+        app.update_installed.as_deref(),
+        Some("9.9.9"),
+        "已装好应写入底栏「已装·重启可应用」"
+    );
+    assert!(app.update_notice.is_none(), "已装好就不再提示「仅可用」");
 
+    // 与当前版本同号视为无更新（竞态下可能拿到等于当前版本的 tag）
     let current = env!("CARGO_PKG_VERSION").to_string();
-    app.handle_app_event(AppEvent::UpdateNotice { version: current });
+    app.handle_app_event(AppEvent::UpdateInstalled { version: current });
+    assert_eq!(
+        app.update_installed.as_deref(),
+        Some("9.9.9"),
+        "与当前版本同号不应覆盖已装的版本号"
+    );
+}
+
+/// 打开期间自动安装失败：写底栏「可用」提示，不置「已装」
+#[test]
+fn update_install_failed_sets_available_notice() {
+    let mut app = test_app();
+    app.handle_app_event(AppEvent::UpdateInstallFailed {
+        version: "9.9.9".to_string(),
+        reason: "无写权限".to_string(),
+    });
     assert_eq!(
         app.update_notice.as_deref(),
         Some("9.9.9"),
-        "与当前版本同号不覆盖（竞态下可能拿到当前版本的 tag）"
+        "安装失败回退到「可用」提示"
     );
+    assert!(app.update_installed.is_none(), "安装失败不应置「已装」");
 }
 
 /// 空正文增量（GLM 伴随工具调用发的 `content: ""`）不清空思考区；

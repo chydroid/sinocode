@@ -504,6 +504,13 @@ async fn main_inner() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // ── 应用 pending 自动更新（打开期间由 TUI/REPL 周期检查装好的新版）──
+    // 子命令（config/provider/session...）是工具动作，提前 return，不需要应用。
+    // 无 pending 时是 no-op（目录不存在直接返回 None），零开销。
+    if let Some(applied) = updater::apply_pending_update() {
+        println!("✅ SinoCode 已自动更新到 v{applied}（打开期间安装、本次启动应用）");
+    }
+
     // ── 检查更新 ──
     if cli.check_update || cli.auto_update {
         let current_version = env!("CARGO_PKG_VERSION");

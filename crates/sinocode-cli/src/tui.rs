@@ -149,10 +149,12 @@ pub(crate) enum AppEvent {
     MessagesArchived(Vec<ChatMessage>),
     /// 本地斜杠命令的异步结果（保存/列表/撤销/诊断等），以系统通知入对话
     CommandNotice(String),
-    /// 启动期后台版本检查的结果：发现新版本。
-    ///
-    /// 只更新底栏最右端的常驻提示（「重启升级」），不弹窗、不打断输入。
-    UpdateNotice { version: String },
+    /// 打开期间周期检查已自动安装（staging 完成）：底栏提示「已装·重启可应用」，
+    /// 同时推一条 toast（用户此刻在操作，必须有一次性可见确认）。
+    UpdateInstalled { version: String },
+    /// 打开期间周期检查发现新版本但自动安装失败（下载/校验/解包/权限）。
+    /// 底栏保留「可用」提示并推一条带手动更新入口的 toast；下个周期自动重试。
+    UpdateInstallFailed { version: String, reason: String },
     /// `todo_write` 维护的任务清单快照（引擎归一后 core 会发 TaskSteps 事件）。
     ///
     /// 只更新 App 里的展示快照，供只读 `/todolist`（别名 `/todo`）查阅：
@@ -717,6 +719,10 @@ pub struct App {
     /// 启动期后台检查发现的最新版本号：底栏最右端常驻提示「重启升级」。
     /// None = 已是最新 / 检查未完成 / 检查失败（静默，不打扰用户）。
     update_notice: Option<String>,
+    /// 打开期间周期检查已自动安装（staging 完成）的版本号：底栏常驻提示
+    /// 「已装 · 重启可应用」。优先级高于 `update_notice`（装好了就不再提示
+    /// 仅「可用」）。`UpdateInstalled` 事件置位，一次安装后常驻到重启。
+    update_installed: Option<String>,
 
     // ── 任务清单（todo_write）展示快照 ──
     /// 由 core 的 `AgentStreamEvent::TaskSteps` 回灌的只读快照：
@@ -1103,6 +1109,7 @@ impl App {
             search_overlay: None,
             status_flash: None,
             update_notice: None,
+            update_installed: None,
             task_steps: Vec::new(),
             task_current: 0,
             last_osc_state: None,
@@ -4062,11 +4069,24 @@ impl App {
             AppEvent::CommandNotice(text) => {
                 self.push_notice(&text);
             }
-            AppEvent::UpdateNotice { version } => {
-                // 与当前版本同号视为无更新（updater 比较过的才会发事件，这里
-                // 再防一道：检查请求与发布竞态时可能拿到等于当前版本的 tag）
+            AppEvent::UpdateInstalled { version } => {
+                // 打开期间周期检查已自动装好（staging 完成）。底栏常驻「已装·
+                // 重启可应用」，并推一次 toast——用户此刻在操作，必须有一次性
+                // 可见确认，不能只改底栏（底栏在窄终端可能让位不可见）。
                 if version.trim_start_matches('v') != env!("CARGO_PKG_VERSION") {
-                    self.update_notice = Some(version);
+                    self.update_installed = Some(version.clone());
+                    self.update_notice = None; // 已装就不再提示「仅可用」
+                    self.push_notice(&format!("SinoCode v{version} 已装，重启可应用"));
+                }
+            }
+            AppEvent::UpdateInstallFailed { version, reason } => {
+                // 自动安装失败：底栏保留「可用」提示，toast 给失败原因 + 手动更新入口。
+                // 下个周期（10 分钟）自动重试；用户也可自行从 release 页下载安装。
+                if version.trim_start_matches('v') != env!("CARGO_PKG_VERSION") {
+                    self.update_notice = Some(version.clone());
+                    self.push_notice(&format!(
+                        "SinoCode v{version} 自动安装失败（{reason}）。可手动更新：https://gitee.com/chydroid/sinocode/releases"
+                    ));
                 }
             }
             AppEvent::TaskSteps { steps, current } => {
@@ -5163,20 +5183,37 @@ pub async fn run_tui(
     // `CompletionPoolReady`——注入后 `at_candidates_cached` 首扫不再阻塞主线程
     app.event_tx = Some(tx.clone());
 
-    // 启动期后台版本检查（一次性、5s 超时、静默失败）：发现新版本经
-    // UpdateNotice 回灌，底栏最右端常驻提示「重启升级」。不阻塞首帧。
+    // 后台版本检查（2026-11-17 起：打开期间周期检查 + 自动安装，不再只查启动那一次）：
+    // 首次检查立即执行，之后每 10 分钟一次（UPDATE_CHECK_INTERVAL_SECS）。
+    // 发现更新即自动「下载 + SHA256 校验 + 解包到 exe 同目录 staging」，
+    // 装好经 UpdateInstalled 回灌（底栏「已装·重启可应用」+ toast），重启时
+    // main.rs 的 apply_pending_update 就地替换生效。安装失败回退 UpdateInstallFailed
+    // 提示，下个周期自动重试。全程不阻塞首帧、不弹窗打断输入。
     {
         let update_tx = tx.clone();
         let current_version = env!("CARGO_PKG_VERSION").to_string();
         tokio::spawn(async move {
-            let check = crate::updater::check_for_updates(&current_version);
-            // 双层 Result：外层是 5s 超时，内层是 anyhow 检查结果（失败静默）
-            if let Ok(Ok(Some(release))) =
-                tokio::time::timeout(std::time::Duration::from_secs(5), check).await
-            {
-                let _ = update_tx.send(AppEvent::UpdateNotice {
-                    version: release.version,
-                });
+            use crate::updater::{check_and_auto_install, UPDATE_CHECK_INTERVAL_SECS};
+            let mut interval =
+                tokio::time::interval(std::time::Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS));
+            // 首次 tick 立即返回 → 启动即检查一次（对齐旧启动检查时机）
+            interval.tick().await;
+            loop {
+                match check_and_auto_install(&current_version).await {
+                    Ok(Some(crate::updater::AutoInstallOutcome::Installed { version })) => {
+                        let _ = update_tx.send(AppEvent::UpdateInstalled { version });
+                        break; // 装好了，同版本不再重复 staging；重启应用新版
+                    }
+                    Ok(Some(crate::updater::AutoInstallOutcome::InstallFailed {
+                        version,
+                        reason,
+                    })) => {
+                        let _ = update_tx.send(AppEvent::UpdateInstallFailed { version, reason });
+                    }
+                    // 无更新 / 网络静默失败 → 保持沉默
+                    Ok(None) | Err(_) => {}
+                }
+                interval.tick().await;
             }
         });
     }

@@ -246,12 +246,64 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
     // readline 是否正握在读线程手里。true 时不再发起第二条（两条 readline 会从同一个
     // 控制台输入缓冲抢按键）：后台工作跑完就接着等同一条的结果。
     let mut awaiting_input = false;
+
+    // 打开期间周期检查 + 自动安装（与 TUI 同一套 staging 机制）：首次立即检查，
+    // 之后每 10 分钟一次。装好（staging 完成）或安装失败都会把一条提示写进
+    // `update_notes`，由下方提示符边界排空打印——不打断正在进行的输入/推理。
+    let update_notes: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let notes = update_notes.clone();
+        let current_version = env!("CARGO_PKG_VERSION").to_string();
+        tokio::spawn(async move {
+            use crate::updater::{
+                check_and_auto_install, AutoInstallOutcome, UPDATE_CHECK_INTERVAL_SECS,
+            };
+            let mut interval =
+                tokio::time::interval(std::time::Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS));
+            // 首次 tick 立即返回 → 启动即检查一次
+            interval.tick().await;
+            loop {
+                match check_and_auto_install(&current_version).await {
+                    Ok(Some(AutoInstallOutcome::Installed { version })) => {
+                        if let Ok(mut v) = notes.lock() {
+                            v.push(format!("✅ SinoCode v{version} 已装，重启可应用"));
+                        }
+                        break; // 装好了，同版本不再重复检查；重启应用新版
+                    }
+                    Ok(Some(AutoInstallOutcome::InstallFailed { version, reason })) => {
+                        if let Ok(mut v) = notes.lock() {
+                            v.push(format!(
+                                "⚠ SinoCode v{version} 自动安装失败（{reason}）。可手动更新：https://gitee.com/chydroid/sinocode/releases"
+                            ));
+                        }
+                        // 安装失败下个周期（10 分钟）自动重试
+                    }
+                    // 无更新 / 网络静默失败 → 不打扰
+                    Ok(None) | Err(_) => {}
+                }
+                interval.tick().await;
+            }
+        });
+    }
+
+    /// 排空自动安装提示（提示符边界独占控制台时打印，不抢正在进行的输入/推理）。
+    fn drain_update_notes(notes: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        if let Ok(mut v) = notes.lock() {
+            for line in v.drain(..) {
+                println!("{line}");
+            }
+        }
+    }
+
     loop {
         if !awaiting_input {
             // 提示符边界：终端此刻空闲，先把到点的定时任务与 ambient 轮次排空。
             // 默认会话里一轮推理的审批提示要走 stdin 读答案，只有在这里执行才不会
             // 和读线程持有的控制台互相抢字符（见 `pump::idle_wake_allowed`）。
             pump::pump_due_work(session, false).await;
+            // 自动安装提示同样在此独占控制台的时机打印（不打断输入/推理）
+            drain_update_notes(&update_notes);
             println!("{}", divider);
             reader.readline(colored_repl_prompt(in_multiline));
             awaiting_input = true;

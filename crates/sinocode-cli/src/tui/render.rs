@@ -1290,21 +1290,27 @@ fn render_shortcut_bar(f: &mut Frame, area: Rect, app: &App) {
     let dim = Style::default()
         .fg(Color::DarkGray)
         .add_modifier(Modifier::DIM);
-    // 新版本提示固定在本行最右端：启动期后台检查发现新版本时显示，
-    // 提示用户重启升级（2026-11-16 用户反馈）。放不下（窄终端）时整段让位。
-    let notice = app
-        .update_notice
-        .as_deref()
-        .map(|v| format!("↑ 新版本 v{v} 可用 · 重启升级 "));
+    // 新版本提示固定在本行最右端，放不下（窄终端）时整段让位。
+    // 2026-11-17：打开期间自动装好（staging 完成）优先显示「已装·重启可应用」
+    // （绿色）；仅「可用」提示（自动安装失败的回退态）保持旧样（青色）。
+    let notice = if let Some(v) = app.update_installed.clone() {
+        Some((format!("✓ v{v} 已装 · 重启可应用 "), Color::Green))
+    } else {
+        app.update_notice
+            .clone()
+            .map(|v| (format!("↑ 新版本 v{v} 可用 · 重启升级 "), Color::Cyan))
+    };
     let line = match notice {
-        Some(right) if UnicodeWidthStr::width(right.as_str()) + 8 <= area.width as usize => {
+        Some((right, color))
+            if UnicodeWidthStr::width(right.as_str()) + 8 <= area.width as usize =>
+        {
             let left_w = UnicodeWidthStr::width(shortcuts.as_str());
             let right_w = UnicodeWidthStr::width(right.as_str());
             let pad = (area.width as usize).saturating_sub(left_w + right_w);
             Line::from(vec![
                 Span::styled(shortcuts, dim),
                 Span::raw(" ".repeat(pad)),
-                Span::styled(right, Style::default().fg(Color::Cyan)),
+                Span::styled(right, Style::default().fg(color)),
             ])
         }
         _ => Line::from(Span::styled(shortcuts, dim)),

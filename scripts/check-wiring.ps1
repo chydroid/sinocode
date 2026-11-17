@@ -291,6 +291,27 @@ $contracts = @(
         # 孤立分支必须对用户可见（压缩摘要掉分支点后 /checkout 才报错太晚）
         id = 'branch-reachability-visible'; needle = 'is_branch_reachable(b)'; minFiles = 1
         note = 'CLI /tree 用 is_branch_reachable 标注「分支点已不在当前路径」；只报错不标注会让用户以为分支还在'
+    },
+    @{
+        # 打开期间周期检查 + 自动安装（2026-11-17）：TUI 与 REPL 各一个周期任务，
+        # 缺任一面该前端回到「只有启动查一次」的旧行为
+        id = 'update-auto-install-loop'; needle = 'check_and_auto_install('; minFiles = 3
+        note = 'updater.rs 定义 + TUI 周期任务 + REPL 周期任务；两侧接线任一被删，那个前端就不再自动发现/安装新版本'
+    },
+    @{
+        # 自动安装的落点：exe 同目录 staging + 启动时应用
+        id = 'update-stage-pending'; needle = 'stage_pending_update('; minFiles = 1
+        note = '下载/校验/解包必须落到 exe 同目录 .sinocode-update-pending（apply 依赖该相对布局）；退回写系统临时目录会让重启应用找不到 staging'
+    },
+    @{
+        # 启动应用 pending：main.rs 必须真实调用，否则自动装好的版本永不生效
+        id = 'update-pending-apply'; needle = 'apply_pending_update('; minFiles = 2
+        note = 'updater.rs 定义 + main.rs 启动期调用；删掉调用点 = 安装只写盘不生效，「重启可应用」变成假承诺'
+    },
+    @{
+        # REPL 安装提示必须在提示符边界排空打印（不打断输入/推理）
+        id = 'update-repl-drain'; needle = 'drain_update_notes('; minFiles = 1
+        note = 'REPL 周期任务的结果只进队列；drain 被删则「新版已装，重启可应用」提示永远不会出现'
     }
 )
 

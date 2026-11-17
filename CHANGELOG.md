@@ -6,6 +6,35 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.580] — 2026-11-17
+
+### TUI / REPL 打开期间自动更新（周期检查 + 自动安装 + 重启应用）
+
+- **背景**：此前版本检查只在启动时做一次，且仅提示「重启升级」、从不安装——
+  整天开着 TUI/REPL 的用户发版后全程无感知。本版改为：打开期间每 10 分钟
+  周期检查 Gitee 最新版本，发现更新即**自动完成「下载 → SHA256 校验 →
+  解包到 exe 同目录 `.sinocode-update-pending/<version>/` 暂存」**，安装完成
+  立即提示「新版已装，重启可应用」；下次启动 `main.rs` 第一步
+  `apply_pending_update` 就地替换生效（Windows 上 rename 挪开在跑 exe +
+  写入新 exe，无 bat/驻留进程；旧 exe 残留由下次启动清理）。
+- **TUI**（`tui.rs`）：启动一次性检查升级为周期任务（首查立即 + 每 10 分钟）；
+  新增 `UpdateInstalled` / `UpdateInstallFailed` 事件——装好：底栏常驻绿色
+  「✓ vX 已装 · 重启可应用」+ 一次性 toast；安装失败：底栏保留「可用」提示 +
+  toast 带失败原因与 Gitee 手动更新入口，下个周期自动重试。删除了失去发送方的
+  `UpdateNotice` 事件（同版号守卫逻辑并入两个新事件）。
+- **REPL**（`interactive.rs`）：同一套周期任务；结果进提示队列，**只在提示符
+  边界独占控制台时打印**（不打断正在进行的输入/推理）：「✅ SinoCode vX 已装，
+  重启可应用」。
+- **updater**（`updater.rs`）：新增 `check_and_auto_install` /
+  `stage_pending_update` / `apply_pending_update(_at)` +
+  `UPDATE_CHECK_INTERVAL_SECS=600`。staging 写 `version.txt` / `source_exe.txt`：
+  exe 换安装位置后错配的旧暂存自动清理（防把 A 目录的更新应用到 B 目录）；
+  多版本暂存并存时取最高。`--auto-update` 旧 CLI 路径保留不动。
+- **验证**：新增 4 条 staging/apply 回归（替换生效 / 错配跳过 / 无暂存 no-op /
+  取最高版本）+ 2 条 TUI 事件测试；check-wiring 新增 4 条契约（`check_and_auto_install`
+  minFiles=3、`stage_pending_update`、`apply_pending_update` minFiles=2、
+  `drain_update_notes`）防接线被删。
+
 ## [1.0.579] — 2026-11-17
 
 ### 「想结束结不了」死循环修复（2026-11-16 21:02 GUI 会话实证）
