@@ -66,11 +66,11 @@
 | MCP 异步工具目录缓存 | ZCode `mcp-async-tool-catalog-cache.md` | `<deferred_tools>` 静态索引 + 轮次边界代次刷新 | 有意设计，见技术债表 |
 | skills 加载 | Pi `skills.md` | `ProviderConfig.skill_loader` 在 `runtime.rs:99`、`headless.rs:586`、`provider_factory.rs:132` 装配 | 已接线 |
 | 后台命令（bash 转后台） | ZCode `background-bash-output-details.md` | `run_command(run_in_background)` 生产调用点 `executor/impl_core.rs:1459`；`CommandOutput` 逐行流式 | 已覆盖 |
-| 背景**子代理** join / 唤醒 | ZCode `agent-background-subagent-join.md`、`cli-background-subagent-wake-plan.md` | 现有 `run_subagents_parallel` 是**前台等待**整批结束；未找到子代理后台唤醒实现 | **可能为真实缺口**，需独立立项（涉及会话生命周期与恢复语义） |
+| 背景**子代理** join / 唤醒 | ZCode `agent-background-subagent-join.md`、`cli-background-subagent-wake-plan.md` | **已覆盖**：v1.0.446 起整批挂后台、工具立即返回占位（`agent/tool_execution.rs:1196-1294`），批完成由 `apply_async_completion` 就地回填（`agent/async_tools/impl_async.rs:117`），运行期可 `read_tool_result` 取 k/N 进度与已完成子代理结论 | 已覆盖，无需立项 |
 | 流式正文逐字 reveal | ZCode `streaming-markdown-reveal.md` | `grep -rn "reveal" gui/src` 无命中；现有 rAF 批量渲染已按帧平滑 | 不做（无证据显示当前体验更差） |
-| 流式 JSON schema 输出 | ZCode `todo-80-streaming-json-schema-output.md` | `crates/sinocode-models/src/structured_output.rs` 已实现，但**全仓无生产调用点**，且已在零引用基线 `scripts/wiring-baseline.json:28` | **已实现未接线**；按 §1 规则不得顺手接线，建议独立立项（接线或删除二选一，先人工核实） |
+| 流式 JSON schema 输出 | ZCode `todo-80-streaming-json-schema-output.md` | **已人工核实**：`structured_output.rs`（829 行）全仓仅 `crates/sinocode-models/src/lib.rs:35,73-75` 的 `pub mod` / `pub use` 与自身测试引用，**零生产调用**；已在零引用基线 `scripts/wiring-baseline.json:28`。仓内也没有重复的 JSON 提取实现可被它替换（`strip_prefix("```")` / `rfind('}')` 无命中） | **确认为死代码**。接线需要新增「会话级结构化输出配置」产品能力，属新功能而非接线，不顺手做；删除是 829 行公开 API 的破坏性变更，**待确认后再执行** |
 | Pi codemode | Pi `codemode.md` | 核心思想已移植进 `script` 工具（`crates/sinocode-tools/src/script/engine.rs:3` 注明移植自 pi codemode；`registry/mod.rs:1516` 摘要回传） | 已覆盖 |
-| Pi 提示词模板 | Pi `prompt-templates.md` | `crates/sinocode-core/src/pipeline.rs` 有 `prompt_template` 实现，但模块目前只有 `lib.rs` 重导出，**生产调用点待核实** | 待核实（若确无调用，属同 `structured_output` 类问题） |
+| Pi 提示词模板 | Pi `prompt-templates.md` | **已核实**：`pipeline.rs`（657 行）全仓仅 `crates/sinocode-core/src/lib.rs:239-242` 重导出与自身测试，**零生产调用**；Pi 提示词模板的**实际存活实现**是 `crates/sinocode-plugins/src/commands.rs`（自定义命令模板 + `$ARGUMENTS` 替换，已接入插件系统） | 能力已覆盖（由 commands.rs 承担）；`pipeline.rs` 属同 `structured_output` 类死代码，处理方式同上 |
 | Virtual Models | Pi `virtual-models.md` | 技术债表已记录，需独立立项 | 明确不做（本轮） |
 
 取证命令统一在仓库根执行，判定标准：**有生产调用点**才算已具备。
@@ -78,12 +78,24 @@
 ## 4. 建议顺序
 
 1. ~~GUI 流式工具参数预览~~（本轮完成）
-2. 背景子代理 join / 唤醒（若核实为缺口，价值最高：长任务可后台跑完再回收）
-3. 流式 JSON schema 输出（若核实为缺口：结构化产物场景）
-4. 其余按需；不做项以技术债表为准，不为对齐而削弱现有沙箱/审批。
+2. ~~背景子代理 join / 唤醒~~（已核实为已覆盖，无需实施）
+3. ~~流式 JSON schema 输出~~（已核实为死代码，接线属新功能，不顺手做）
+4. 死代码处置（需产品确认）：`structured_output.rs`（829 行）与 `pipeline.rs`（657 行）
+   均为零生产调用、仅 lib 重导出；删除需确认（破坏公开 API），保留则继续由零引用棘轮登记。
+5. 其余按需；不做项以技术债表为准，不为对齐而削弱现有沙箱/审批。
 
 ## 5. 不做的
 
 与 `SINOCODE.md` §6 技术债表一致：MCP OAuth、task graph 阻塞回调、`script` 会话级隔离、
 Virtual Models、per-model compaction overrides、依赖 exact-pin、`ProtocolEvent::ToolProgress`
 接线。Pi 无内置权限系统，本项目沙箱/审批/审计明显更强，不得为对齐而削弱。
+
+## 6. 候选核实记录（2026-11-17）
+
+| 候选 | 取证命令 | 结果 |
+|---|---|---|
+| 背景子代理 | `rg "apply_async_completion"`；读 `tool_execution.rs:1196-1294` | 后台批次 + 自动回填已存在（v1.0.446），非缺口 |
+| 流式 JSON schema | `rg "StructuredOutputParser\|extract_json_from_text\|build_response_format"` | 仅模块自身测试 + `lib.rs` 重导出；无生产调用 |
+| Pi 提示词模板 | `rg "software_development_pipeline\|pipeline::"`；`rg "prompt_template"` | `pipeline.rs` 仅 `lib.rs:239` 重导出；实际提示词模板在 `plugins/commands.rs` |
+
+判定标准未变：**有生产调用点**才算已具备；零引用模块不得仅凭台账删除，必须人工核实后处理。
