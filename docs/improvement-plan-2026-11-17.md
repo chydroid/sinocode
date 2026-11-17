@@ -68,7 +68,7 @@
 | 后台命令（bash 转后台） | ZCode `background-bash-output-details.md` | `run_command(run_in_background)` 生产调用点 `executor/impl_core.rs:1459`；`CommandOutput` 逐行流式 | 已覆盖 |
 | 背景**子代理** join / 唤醒 | ZCode `agent-background-subagent-join.md`、`cli-background-subagent-wake-plan.md` | **已覆盖**：v1.0.446 起整批挂后台、工具立即返回占位（`agent/tool_execution.rs:1196-1294`），批完成由 `apply_async_completion` 就地回填（`agent/async_tools/impl_async.rs:117`），运行期可 `read_tool_result` 取 k/N 进度与已完成子代理结论 | 已覆盖，无需立项 |
 | 流式正文逐字 reveal | ZCode `streaming-markdown-reveal.md` | `grep -rn "reveal" gui/src` 无命中；现有 rAF 批量渲染已按帧平滑 | 不做（无证据显示当前体验更差） |
-| 流式 JSON schema 输出 | ZCode `todo-80-streaming-json-schema-output.md` | **已人工核实**：`structured_output.rs`（829 行）全仓仅 `crates/sinocode-models/src/lib.rs:35,73-75` 的 `pub mod` / `pub use` 与自身测试引用，**零生产调用**；已在零引用基线 `scripts/wiring-baseline.json:28`。仓内也没有重复的 JSON 提取实现可被它替换（`strip_prefix("```")` / `rfind('}')` 无命中） | **确认为死代码**。接线需要新增「会话级结构化输出配置」产品能力，属新功能而非接线，不顺手做；删除是 829 行公开 API 的破坏性变更，**待确认后再执行** |
+| 流式 JSON schema 输出 | ZCode `todo-80-streaming-json-schema-output.md` | **2026-11-17 已接线**：`structured_output.rs` 重写后（596 行）接进 OpenAI 兼容族（`response_format`）/ Gemini（`generationConfig`）/ Anthropic（越档显式报错），真实消费方是 `agent/goal_gate.rs` 的 judge 调用；已从零引用基线移除，4 条接线契约守门 | 已接线（按 `docs/plan-structured-output-wiring.md` 第五节最小路径；未做 prompt 注入 / 响应改写 / 自动重试） |
 | Pi codemode | Pi `codemode.md` | 核心思想已移植进 `script` 工具（`crates/sinocode-tools/src/script/engine.rs:3` 注明移植自 pi codemode；`registry/mod.rs:1516` 摘要回传） | 已覆盖 |
 | Pi 提示词模板 | Pi `prompt-templates.md` | **已核实并补齐**：存活实现是 `crates/sinocode-plugins/src/commands.rs`（自定义命令模板 + YAML frontmatter，已接入插件系统；调用点 `cli/src/slash/mod.rs:1877`、`gui/src-tauri/src/commands/chat.rs:986`）。与 Pi 相比缺「引号分词」与 `${@:...}` 切片，**2026-11-17 已补齐**；`pipeline.rs`（657 行）是 SOP 流水线而非提示词模板，零生产调用另行处置 | 能力已覆盖且参数语义已对齐 Pi，不新建平行模块 |
 | Virtual Models | Pi `virtual-models.md` | 技术债表已记录，需独立立项 | 明确不做（本轮） |
@@ -79,12 +79,11 @@
 
 1. ~~GUI 流式工具参数预览~~（本轮完成）
 2. ~~背景子代理 join / 唤醒~~（已核实为已覆盖，无需实施）
-3. ~~流式 JSON schema 输出~~（已核实为死代码；**接线下个会话立项**，任务书见 `docs/plan-structured-output-wiring.md`）
+3. ~~流式 JSON schema 输出~~（2026-11-17 已按任务书第五节最小路径接线，见 `docs/plan-structured-output-wiring.md` 实施结论）
 4. ~~Pi 提示词模板参数语义~~（2026-11-17 已补齐引号分词与 `${@:...}`，不新建平行模块）
-5. 死代码处置（需产品确认）：`structured_output.rs`（829 行）与 `pipeline.rs`（657 行）
-   均为零生产调用、仅 lib 重导出；删除需确认（破坏公开 API），保留则继续由零引用棘轮登记。
-   `structured_output` 若按 `docs/plan-structured-output-wiring.md` 完成接线，应从基线移除；
-   `pipeline.rs` 是 SOP 流水线，不是提示词模板，与 Pi 模板无关。
+5. 死代码处置（需产品确认）：`pipeline.rs`（657 行）为零生产调用、仅 lib 重导出；删除需确认
+   （破坏公开 API），保留则继续由零引用棘轮登记。`structured_output` 已于 2026-11-17
+   完成接线并从基线移除；`pipeline.rs` 是 SOP 流水线，不是提示词模板，与 Pi 模板无关。
 6. 其余按需；不做项以技术债表为准，不为对齐而削弱现有沙箱/审批。
 
 ## 5. 不做的
