@@ -88,10 +88,10 @@
 - 浅色主题重做：自带 Solarized light 暖白底（#FDF6E3），前景全换浅底可读深色系；渲染层
   为深底写死的颜色字面量由 `light_fg_override` / `light_bg_override` 整帧落盘前集中兜底
   （旧版只改前景，深色终端里黑字+深底不可见）；深色主题 `bg: None` 历史行为零变化。
-- 修复 `/branch` 别名静默失败：`slash/mod.rs` 别名归一表缺
-  `SlashCommand::Branch => Some("/branch")`，别名落到 default 分支后被 `build_prompt`
-  兜底文案当自然语言发给 LLM（静默不执行 + 消耗 token），与 `slash_commands.rs:158-159`
-  的承诺及 CHANGELOG 文档不符。
+- 别名归一表补齐 `SlashCommand::Branch => Some("/branch")`（`slash/mod.rs`），与 Tree /
+  Checkout / ContextEdit 三项对齐，为将来 `Branch` 增加别名预留。当前
+  `slash_commands.rs:156` 中 `Branch` 仅有规范名 `branch`、没有任何别名，`/branch`
+  本身即可命中 `"/branch"` 执行臂，故此行对现有行为无影响，属防御性完备化而非缺陷修复。
 
 ## [1.0.578] — 2026-11-16
 
