@@ -4,6 +4,24 @@
 
 use super::*;
 
+/// 一轮事件流的产出：正文是否已实时输出 + 本轮工具失败数 / 是否出错。
+///
+/// 2026-11-16 用户反馈「完成任务的总结不到位、不全面」：REPL 原来只在
+/// `SessionStats` 事件里打一条「会话统计」（累计口径、且混进每轮耗时），
+/// 既看不出本轮做了什么，也容易被误读成总账。现在改由轮次收尾统一打印
+/// 「本轮完成总结」——`TurnEvents` 收集事件侧无法从累计统计推出的部分
+/// （失败次数、错误标记），其余（token/费用/工具数/迭代）由前后
+/// `SessionStats` 差值算出。
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct TurnEvents {
+    /// 正文是否已通过事件流实时输出（决定调用方是否兜底打印）
+    pub content_streamed: bool,
+    /// 本轮失败的工具调用次数（ToolCallFinished success=false 累计）
+    pub tool_failures: u32,
+    /// 本轮是否出现过 Error 事件
+    pub had_error: bool,
+}
+
 impl ReplSession {
     /// 检查 Agent 是否正在运行
     pub(crate) fn is_agent_running(&self) -> bool {
@@ -370,6 +388,10 @@ impl ReplSession {
             // 不需要每轮重建。done 信号在轮次结束时唤醒事件消费并退出。
             // 注意：event_tx 在 ToolExecutor 中有 clone，event channel 永远不会收到 None。
             let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+            // 本轮完成总结的基线：agent_loop 会被 move 进 spawn，必须先取；
+            // 轮次耗时从 run_turn 启动前开始算（与引擎内部 run_start 同量级）。
+            let before_stats = agent_loop.session_stats();
+            let turn_started = std::time::Instant::now();
             // 使用移除 @image: 标记后的文本（图片已走多模态块注入）
             let user_msg_owned = cleaned_message;
             let agent_handle = tokio::spawn(async move {
@@ -380,9 +402,9 @@ impl ReplSession {
             });
 
             // 实时处理事件流输出（与 run_single 并发）
-            let mut content_streamed = false; // 推理内容是否已通过事件流实时输出
+            let mut events = TurnEvents::default();
             if let Some(rx) = event_rx {
-                content_streamed = self
+                events = self
                     .process_agent_events(rx, approval_tx.as_ref(), done_rx)
                     .await;
             } else {
@@ -395,26 +417,33 @@ impl ReplSession {
                 .await
                 .map_err(|e| anyhow::anyhow!("Agent 执行异常: {}", e))?;
 
+            // 统计来自引擎累计值（session_stats），与 GUI 同源。成功/失败两条
+            // 路径都要同步：否则失败轮次的累计增量会在下一轮的差值总结里重复计入。
+            let after_stats = returned_agent_loop.session_stats();
+            self.total_prompt_tokens = after_stats.total_input_tokens;
+            self.total_completion_tokens = after_stats.total_output_tokens;
+
             // Bug C1 修复：推理结束（无论成功失败）后清理取消令牌，
             // 避免下一轮 Ctrl+C 误触发已结束任务的 token
             if let Ok(mut guard) = self.agent_cancel_token.lock() {
                 *guard = None;
             }
 
+            // run_turn 直接返回 Err 时不一定发过 Error 事件；完成总结不能把它
+            // 报成「✅ 本轮完成」。先把失败事实记进事件侧标记。
+            let turn_errored = inner_result.is_err();
             match inner_result {
                 Ok((output, messages)) => {
                     // run_turn 返回的是本轮结束时的历史克隆（不再抽空引擎内部），
                     // 同时同步进 ReplSession 供 /cost /save 等宿主视图使用。
                     self.messages = messages;
 
-                    // 统计来自引擎累计值（session_stats），与 GUI 同源。
-                    let stats = returned_agent_loop.session_stats();
-                    self.total_prompt_tokens = stats.total_input_tokens;
-                    self.total_completion_tokens = stats.total_output_tokens;
-
                     // 正文已由事件流（Token/InferenceComplete）实时输出；仅当
                     // 没流式输出时按 AgentOutput 兜底打印一次，避免重复。
-                    if !content_streamed {
+                    if matches!(&output, AgentOutput::Error(_)) {
+                        events.had_error = true;
+                    }
+                    if !events.content_streamed {
                         if let AgentOutput::Text(text) = &output {
                             let answer = text.trim();
                             if !answer.is_empty() {
@@ -445,6 +474,12 @@ impl ReplSession {
                     self.agent_loop = Some(returned_agent_loop);
                 }
             }
+
+            // 本轮完成总结：放在最终输出之后，避免「总结盖在答案前面」。
+            // 数据 = 一轮前后 session_stats 的差值（token/费用/工具数/迭代）
+            // + 事件侧计数（失败数/错误标记）。与 TUI 的 summary_rows 同源语义。
+            events.had_error |= turn_errored;
+            print_turn_summary(&events, &before_stats, &after_stats, turn_started.elapsed());
             Ok(())
         } else {
             // 引擎归一 B2：引擎未装配（配置缺失）时不再降级到第二套手写循环，
@@ -470,21 +505,21 @@ impl ReplSession {
         mut rx: tokio::sync::mpsc::Receiver<AgentStreamEvent>,
         approval_tx: Option<&tokio::sync::mpsc::Sender<ApprovalDecision>>,
         mut done_rx: tokio::sync::oneshot::Receiver<()>,
-    ) -> bool {
+    ) -> TurnEvents {
         use std::io::Write;
 
         // 推理进度指示器：在 token 流式输出间隙显示 spinner
         let mut spinner: Option<spinner::Spinner> = None;
         let mut last_token_time = std::time::Instant::now();
         const SPINNER_IDLE_MS: u64 = 2000; // 2秒无输出时显示 spinner
-        let mut has_output_content = false; // 跟踪是否已通过 Token 事件输出内容
+        let mut events = TurnEvents::default(); // 本轮产出（正文/失败数/是否出错）
         let mut md = MarkdownFormatter::new(); // 流式 markdown 渲染器（按行缓冲）
 
         'content_loop: loop {
             tokio::select! {
                     // Agent 已完成：进入排空模式，消费残余事件（2 秒超时）后退出
                     _ = &mut done_rx => {
-                        self.drain_events(&mut rx, &mut spinner, &mut has_output_content, &mut md).await;
+                        self.drain_events(&mut rx, &mut spinner, &mut events, &mut md).await;
                         break 'content_loop;
                     }
                     event = rx.recv() => {
@@ -518,7 +553,7 @@ impl ReplSession {
                             let _ = std::io::stdout().flush();
                         }
                         last_token_time = std::time::Instant::now();
-                        has_output_content = true;
+                        events.content_streamed = true;
                     }
                     AgentStreamEvent::Thinking { content } => {
                         // 收到 thinking 时停止 spinner
@@ -550,12 +585,12 @@ impl ReplSession {
                     }
                     AgentStreamEvent::InferenceComplete { content, has_tool_calls, prompt_tokens, completion_tokens, .. } => {
                         // 如果没有通过 Token 事件输出过内容，且 content 不为空，则显示内容
-                        if !has_output_content && !content.is_empty() {
+                        if !events.content_streamed && !content.is_empty() {
                             let mut rendered = md.feed(&content);
                             rendered.push_str(&md.flush());
                             print!("{}", rendered);
                             let _ = std::io::stdout().flush();
-                            has_output_content = true;
+                            events.content_streamed = true;
                         }
                         if has_tool_calls {
                             println!("\n[AgentLoop] 推理完成，检测到工具调用");
@@ -572,6 +607,8 @@ impl ReplSession {
                         if success {
                             println!("[工具结果] {} 成功 (耗时: {:.1}s)", tool_name, duration_ms as f64 / 1000.0);
                         } else {
+                            // 本轮完成总结用：失败次数只有事件侧能数（SessionStats 无此字段）
+                            events.tool_failures += 1;
                             // R-v1.0.308：失败时打印具体失败原因（不再只有"失败"二字）
                             let reason = error_message.as_deref().unwrap_or("原因未知");
                             println!("[工具结果] {} 失败 (耗时: {:.1}s): {}", tool_name, duration_ms as f64 / 1000.0, reason);
@@ -695,8 +732,12 @@ impl ReplSession {
                         }
                     }
                     AgentStreamEvent::Done { output } => {
+                        // 终态是 Error 时完成总结必须显示「本轮结束（有错误）」
+                        if matches!(output, AgentOutput::Error(_)) {
+                            events.had_error = true;
+                        }
                         // 如果之前没有通过 Token 或 InferenceComplete 输出内容，则显示最终输出
-                        if !has_output_content {
+                        if !events.content_streamed {
                             match &output {
                                 AgentOutput::Text(text) => {
                                     if !text.is_empty() {
@@ -727,6 +768,7 @@ impl ReplSession {
                         println!();
                     }
                     AgentStreamEvent::Error(msg) => {
+                        events.had_error = true;
                         println!("\n[AgentLoop] 错误: {}", msg);
                     }
                     AgentStreamEvent::Warning(msg) => {
@@ -852,17 +894,13 @@ impl ReplSession {
                         println!("\x1b[36m  提醒: {}\x1b[0m", reminder);
                         println!("\x1b[33m  正在注入规则并重试...\x1b[0m");
                     }
-                    AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, per_tool_token_stats: _, iteration_count, elapsed_duration_ms } => {
-                        let elapsed_str = if elapsed_duration_ms > 0 {
-                            let total_secs = elapsed_duration_ms / 1000;
-                            let mins = total_secs / 60;
-                            let secs = total_secs % 60;
-                            format!("，任务耗时：{}分{}秒", mins, secs)
-                        } else {
-                            String::new()
-                        };
-                        println!("\x1b[2m📊 会话统计: {} 入 / {} 出 tokens, ${:.4}, {} 次工具调用, {} 轮迭代{}\x1b[0m",
-                            total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count, elapsed_str);
+                    AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, per_tool_token_stats: _, iteration_count: _, elapsed_duration_ms: _ } => {
+                        // 会话**累计**口径（token / 费用 / 工具数跨轮累计）。每轮
+                        // 「做了什么」的完成总结由轮次收尾的 `print_turn_summary`
+                        // 单独打印——原来把本轮的 iteration/耗时混进这行累计值里，
+                        // 用户反馈「总结不到位、不全面」且容易误读成总账。
+                        println!("\x1b[2m📊 会话累计: {} 入 / {} 出 tokens, ${:.4}, {} 次工具调用\x1b[0m",
+                            total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count);
                     }
                     AgentStreamEvent::InferenceStart { model_name, iteration, .. } => {
                         if let Some(m) = model_name {
@@ -979,8 +1017,9 @@ impl ReplSession {
             print!("{}", tail);
             let _ = std::io::stdout().flush();
         }
-        // 返回推理内容是否已通过事件流实时输出，供调用方决定是否兜底打印
-        has_output_content
+        // 返回本轮产出（正文是否已实时输出 + 失败数/错误标记），供调用方
+        // 决定是否兜底打印，并据此打印「本轮完成总结」。
+        events
     }
 
     /// Agent 运行完成后排空残余事件。
@@ -992,7 +1031,7 @@ impl ReplSession {
         &self,
         rx: &mut tokio::sync::mpsc::Receiver<AgentStreamEvent>,
         spinner: &mut Option<spinner::Spinner>,
-        has_output_content: &mut bool,
+        events: &mut TurnEvents,
         md: &mut MarkdownFormatter,
     ) {
         use std::io::Write;
@@ -1009,13 +1048,22 @@ impl ReplSession {
                         print!("{}", rendered);
                         let _ = std::io::stdout().flush();
                     }
-                    *has_output_content = true;
+                    events.content_streamed = true;
                 }
                 AgentStreamEvent::Error(msg) => {
+                    events.had_error = true;
                     println!("\n[AgentLoop] 错误: {}", msg);
                 }
+                AgentStreamEvent::ToolCallFinished { success, .. } => {
+                    if !success {
+                        events.tool_failures += 1;
+                    }
+                }
                 AgentStreamEvent::Done { output } => {
-                    if !*has_output_content {
+                    if matches!(&output, AgentOutput::Error(_)) {
+                        events.had_error = true;
+                    }
+                    if !events.content_streamed {
                         match &output {
                             AgentOutput::Text(text) => {
                                 if !text.is_empty() {
@@ -1261,5 +1309,155 @@ impl ReplSession {
         }
 
         Ok((content, tool_calls))
+    }
+}
+
+/// 打印「本轮完成总结」：状态 · 耗时 · token 增量 · 费用增量 · 工具调用（失败）· 迭代轮数
+///
+/// 2026-11-16 用户反馈「完成任务的总结不到位、不全面」（REPL 同一问题）：
+/// 原实现只有一条混用累计口径的「会话统计」。这里用一轮前后 `session_stats`
+/// 的差值给出**本轮**做了什么，并在最终输出之后打印，不抢答案的位置。
+fn print_turn_summary(
+    events: &TurnEvents,
+    before: &sinocode_core::SessionStats,
+    after: &sinocode_core::SessionStats,
+    elapsed: std::time::Duration,
+) {
+    println!(
+        "\n\x1b[2m📊 {}\x1b[0m",
+        turn_summary_line(events, before, after, elapsed)
+    );
+}
+
+/// 拼出「本轮完成总结」正文（无 ANSI、无前缀），便于单测钉住口径。
+fn turn_summary_line(
+    events: &TurnEvents,
+    before: &sinocode_core::SessionStats,
+    after: &sinocode_core::SessionStats,
+    elapsed: std::time::Duration,
+) -> String {
+    let in_delta = after
+        .total_input_tokens
+        .saturating_sub(before.total_input_tokens);
+    let out_delta = after
+        .total_output_tokens
+        .saturating_sub(before.total_output_tokens);
+    let cost_delta = (after.total_cost_usd - before.total_cost_usd).max(0.0);
+    let tool_delta = after.tool_call_count.saturating_sub(before.tool_call_count);
+    // `iteration_count` 每轮在 core 归零（run_loop.rs 的 run_turn 重置），
+    // 直接就是本轮迭代轮数；不要拿它做差。
+    let iterations = after.iteration_count;
+
+    let mut parts: Vec<String> = vec![fmt_elapsed(elapsed)];
+    if in_delta > 0 || out_delta > 0 {
+        parts.push(format!("↑{} ↓{} tokens", fmt_k(in_delta), fmt_k(out_delta)));
+    }
+    if cost_delta > 0.0 {
+        parts.push(format!("${cost_delta:.4}"));
+    }
+    if tool_delta > 0 {
+        let mut s = format!("{tool_delta} 次工具调用");
+        if events.tool_failures > 0 {
+            s.push_str(&format!("（{} 次失败）", events.tool_failures));
+        }
+        parts.push(s);
+    }
+    if iterations > 0 {
+        parts.push(format!("{iterations} 轮迭代"));
+    }
+    let label = if events.had_error {
+        "⚠ 本轮结束（有错误）"
+    } else {
+        "✅ 本轮完成"
+    };
+    format!("{label}: {}", parts.join(" · "))
+}
+
+/// 时长：`43s` / `2m 05s` / `2h 33m`
+fn fmt_elapsed(d: std::time::Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+/// token 数：`856` / `12.3k` / `123k`
+fn fmt_k(n: u64) -> String {
+    if n < 1000 {
+        return n.to_string();
+    }
+    let k = n as f64 / 1000.0;
+    if k < 100.0 {
+        format!("{k:.1}k")
+    } else {
+        format!("{k:.0}k")
+    }
+}
+
+#[cfg(test)]
+mod turn_summary_tests {
+    use super::*;
+
+    fn stats(
+        input: u64,
+        output: u64,
+        cost: f64,
+        tools: u64,
+        iterations: usize,
+    ) -> sinocode_core::SessionStats {
+        sinocode_core::SessionStats {
+            total_input_tokens: input,
+            total_output_tokens: output,
+            total_cost_usd: cost,
+            tool_call_count: tools,
+            iteration_count: iterations,
+            ..Default::default()
+        }
+    }
+
+    /// 总结取「本轮」差值：token/费用/工具数都是 after-before，迭代直接用
+    /// after（core 每轮归零），不能把累计值当成这一轮的工作量。
+    #[test]
+    fn turn_summary_uses_per_turn_deltas() {
+        let before = stats(1_000, 200, 0.01, 4, 0);
+        let after = stats(2_200, 540, 0.0123, 9, 3);
+        let events = TurnEvents {
+            content_streamed: true,
+            tool_failures: 1,
+            had_error: false,
+        };
+        let line = turn_summary_line(&events, &before, &after, std::time::Duration::from_secs(12));
+        assert_eq!(
+            line,
+            "✅ 本轮完成: 12s · ↑1.2k ↓340 tokens · $0.0023 · 5 次工具调用（1 次失败） · 3 轮迭代"
+        );
+    }
+
+    /// 出错轮次换红色语义文案；没有任何增量时只留状态 + 耗时（不画空段）。
+    #[test]
+    fn turn_summary_reports_errors_and_omits_empty_segments() {
+        let s = stats(0, 0, 0.0, 0, 0);
+        let events = TurnEvents {
+            content_streamed: false,
+            tool_failures: 0,
+            had_error: true,
+        };
+        let line = turn_summary_line(&events, &s, &s, std::time::Duration::from_secs(125));
+        assert_eq!(line, "⚠ 本轮结束（有错误）: 2m 05s");
+    }
+
+    /// 时长与 token 数的格式化边界（与 TUI 的 format_elapsed/format_tokens_k 同口径）。
+    #[test]
+    fn elapsed_and_token_formatting() {
+        assert_eq!(fmt_elapsed(std::time::Duration::from_secs(43)), "43s");
+        assert_eq!(fmt_elapsed(std::time::Duration::from_secs(125)), "2m 05s");
+        assert_eq!(fmt_elapsed(std::time::Duration::from_secs(3_843)), "1h 04m");
+        assert_eq!(fmt_k(856), "856");
+        assert_eq!(fmt_k(12_345), "12.3k");
+        assert_eq!(fmt_k(123_456), "123k");
     }
 }

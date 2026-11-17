@@ -217,7 +217,7 @@ pub(super) fn build_live_tail(app: &App, width: usize) -> Vec<CachedRow> {
     // 本轮结束摘要：完成/停止/出错后定格一次（实时状态行已随 is_generating 消失）
     if !app.is_generating {
         if let Some(summary) = app.turn_summary.as_ref() {
-            lines.push(summary_row(summary, &t));
+            lines.extend(summary_rows(summary, &t));
         }
     }
 
@@ -317,10 +317,16 @@ fn live_status_meta(app: &App) -> Option<String> {
     Some(format!("({})", parts.join(" · ")))
 }
 
-/// 本轮结束摘要行：` 已完成 (1m 05s · ↑12.3k ↓856)`
+/// 本轮结束摘要：主行 ` 已完成 (1m 05s · ↑12.3k ↓856)`，
+/// 有「做了什么」数据时再补一行明细
+/// `    工具 5 次（1 次失败）· 改动 3 个文件 · 待办 4/5 步`
+///
+/// 2026-11-16 用户反馈「完成任务的总结不到位、不全面」：原来只有耗时与
+/// token，看不出本轮究竟做了什么。明细行补齐工具调用/失败数、写入文件数与
+/// 待办进度；没有任何这类数据时不画空行（保持历史单行观感）。
 ///
 /// 完成/停止/出错时定格一次，之后不再随帧变化；不写进消息历史（不喂模型）。
-fn summary_row(summary: &TurnSummary, t: &Theme) -> CachedRow {
+fn summary_rows(summary: &TurnSummary, t: &Theme) -> Vec<CachedRow> {
     let badge_style = if summary.ok {
         Style::default().fg(t.ok).add_modifier(Modifier::BOLD)
     } else {
@@ -333,13 +339,39 @@ fn summary_row(summary: &TurnSummary, t: &Theme) -> CachedRow {
             summary.completion_tokens,
         ));
     }
-    CachedRow::of(vec![
+    let mut rows = vec![CachedRow::of(vec![
         (badge_style, format!(" {} ", summary.label)),
         (
             Style::default().fg(t.muted),
             format!("({})", parts.join(" · ")),
         ),
-    ])
+    ])];
+
+    // 明细行只汇总「本轮真的发生了的事」：没有清单/工具/写入就整段省略
+    let mut detail: Vec<String> = Vec::new();
+    if summary.tool_calls > 0 {
+        let mut s = format!("{} 次工具调用", summary.tool_calls);
+        if summary.tool_failures > 0 {
+            s.push_str(&format!("（{} 次失败）", summary.tool_failures));
+        }
+        detail.push(s);
+    }
+    if summary.files_changed > 0 {
+        detail.push(format!("改动 {} 个文件", summary.files_changed));
+    }
+    if summary.task_total > 0 {
+        detail.push(format!(
+            "待办 {}/{} 步",
+            summary.task_done, summary.task_total
+        ));
+    }
+    if !detail.is_empty() {
+        rows.push(CachedRow::of(vec![(
+            Style::default().fg(t.muted).add_modifier(Modifier::DIM),
+            format!("    {}", detail.join(" · ")),
+        )]));
+    }
+    rows
 }
 
 /// 输入/输出 token 片段：`↑12.3k ↓856`（两数相邻成组，缺省的一侧省略）

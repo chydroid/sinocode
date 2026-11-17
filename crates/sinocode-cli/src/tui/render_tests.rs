@@ -394,6 +394,11 @@ fn completed_turn_shows_frozen_summary_row() {
         completion_tokens: 856,
         label: "已完成",
         ok: true,
+        tool_calls: 0,
+        tool_failures: 0,
+        files_changed: 0,
+        task_done: 0,
+        task_total: 0,
     });
     a.sync_chat_cache(width);
 
@@ -413,6 +418,43 @@ fn completed_turn_shows_frozen_summary_row() {
         .map(|s| s.text.as_ref())
         .collect();
     assert_ne!(last, " 已完成 (2m 05s · ↑12.3k ↓856)");
+}
+
+/// 「完成总结不全面」的回归：主行之外再给一行「本轮做了什么」，
+/// 工具调用/失败、改动文件数、待办进度全部可见。
+#[test]
+fn completed_turn_summary_detail_lists_tools_files_and_todos() {
+    let mut a = app();
+    let width = render::chat_area_width(80, a.side_panel);
+    a.messages.push(ChatMessage::assistant("答案"));
+    a.turn_summary = Some(TurnSummary {
+        elapsed: std::time::Duration::from_secs(5),
+        prompt_tokens: 1000,
+        completion_tokens: 200,
+        label: "已完成",
+        ok: true,
+        tool_calls: 5,
+        tool_failures: 1,
+        files_changed: 2,
+        task_done: 3,
+        task_total: 4,
+    });
+    a.sync_chat_cache(width);
+
+    let rows: Vec<String> = a
+        .chat_cache
+        .doc
+        .rows
+        .iter()
+        .map(|r| r.spans.iter().map(|s| s.text.as_ref()).collect())
+        .collect();
+    let n = rows.len();
+    assert_eq!(rows[n - 2], " 已完成 (5s · ↑1.0k ↓200)", "主行保持不变");
+    assert_eq!(
+        rows[n - 1],
+        "    5 次工具调用（1 次失败） · 改动 2 个文件 · 待办 3/4 步",
+        "明细行要覆盖工具/文件/待办三类信息"
+    );
 }
 
 #[test]
@@ -774,7 +816,57 @@ fn theme_light_dark_changes_assistant_text_color() {
     };
 
     assert_eq!(fg_for(theme::Theme::dark()), Some(Color::White));
-    assert_eq!(fg_for(theme::Theme::light()), Some(Color::Black));
+    // 浅色主题的正文是调色板里的深色（不是浅色终端假设下的 Black 字面量）
+    assert_eq!(
+        fg_for(theme::Theme::light()),
+        Some(theme::Theme::light().assistant)
+    );
+}
+
+/// 2026-11-16 回归：浅色主题必须自带浅色画布，并把为深底写死的白字/深 diff
+/// 底集中压深/提亮——否则深色终端上「黑字+深底」完全看不清（用户实测）。
+#[test]
+fn light_theme_paints_light_canvas_and_rescues_dark_palette() {
+    let mut a = app();
+    a.theme = theme::Theme::light();
+    a.messages.push(ChatMessage::assistant("正文"));
+    a.sync_chat_cache(render::chat_area_width(60, a.side_panel));
+
+    // 断言**绘制缓冲**本身（不是 TestBackend）：ratatui 的 diff 会跳过
+    // 双宽字符的第二个半边，后端缓冲里那格仍是初始 Reset，但真实终端由
+    // 宽字形覆盖，不代表画布没铺底。
+    let mut drawn: Vec<ratatui::buffer::Cell> = Vec::new();
+    let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
+    terminal
+        .draw(|f| {
+            render::ui(f, &a);
+            drawn = f.buffer_mut().content.clone();
+        })
+        .unwrap();
+    let light_bg = theme::Theme::light().bg.expect("浅色主题必须自带背景");
+
+    // 1) 整块画布都有底：不能有任何格子退回终端默认底（深色窟窿）
+    assert!(
+        drawn.iter().any(|c| c.bg == light_bg),
+        "浅色主题应铺出自己的浅色背景"
+    );
+    for cell in &drawn {
+        assert_ne!(
+            cell.bg,
+            Color::Reset,
+            "浅色模式不该留下未铺底/被 Reset 打洞的画布: {:?}",
+            cell.symbol()
+        );
+        // 2) 深底专用的颜色字面量必须已被映射掉
+        assert_ne!(
+            cell.fg,
+            Color::White,
+            "浅色模式不该残留白字: {:?}",
+            cell.symbol()
+        );
+        assert_ne!(cell.bg, Color::Indexed(22), "深绿 diff 底必须提亮");
+        assert_ne!(cell.bg, Color::Indexed(52), "深红 diff 底必须提亮");
+    }
 }
 
 #[test]
@@ -887,15 +979,15 @@ fn input_cursor_column_counts_cjk_as_two_columns() {
     a.input_mode = InputMode::Editing;
 
     // 40x12 无审批条的布局里输入框内容行的 y 由 Layout 求解决定，这里只
-    // 钉 x：文本起点 x=1（边框内缩 1 列），光标列 = 起点 + 已输入文本的
-    // 显示宽度（不是字符数）。
+    // 钉 x：文本起点 x=2（「>」占 1 列 + 一个半角空格 1 列），光标列 =
+    // 起点 + 已输入文本的显示宽度（不是字符数）。
     a.input = "你好世界".to_string();
     a.cursor_position = a.input.len();
     let (_, cursor) = render(&mut a, 40, 12);
     assert_eq!(
         cursor.map(|(x, _)| x),
-        Some(9),
-        "4 个汉字占 8 列，光标应在 x=9（按字符数算是 5——中文输入光标会向左飘）"
+        Some(10),
+        "4 个汉字占 8 列，光标应在 x=10（按字符数算是 6——中文输入光标会向左飘）"
     );
 
     a.input = "abcd".to_string();
@@ -903,7 +995,7 @@ fn input_cursor_column_counts_cjk_as_two_columns() {
     let (_, cursor) = render(&mut a, 40, 12);
     assert_eq!(
         cursor.map(|(x, _)| x),
-        Some(5),
+        Some(6),
         "ASCII 每字符 1 列，行为不变"
     );
 
@@ -912,7 +1004,7 @@ fn input_cursor_column_counts_cjk_as_two_columns() {
     let (_, cursor) = render(&mut a, 40, 12);
     assert_eq!(
         cursor.map(|(x, _)| x),
-        Some(7),
+        Some(8),
         "混合文本按显示宽度 2+4=6 列"
     );
 }
@@ -1440,7 +1532,7 @@ fn multiline_input_renders_both_lines_and_places_cursor_on_the_second() {
     a.cursor_position = a.input.len();
 
     // 60x20：输入框自适应 2 内容行 + 2 边框 = 4；y = 20 - 1(提示) - 4 = 15，
-    // 内容第一行 y=16，第二行 y=17；光标在 second 末尾 → x = 1(缩进) + 6
+    // 内容第一行 y=16，第二行 y=17；光标在 second 末尾 → x = 2(缩进) + 6
     let (lines, cursor) = render(&mut a, 60, 20);
     assert!(
         lines.iter().any(|l| squeezed(l).contains("第一行")),
@@ -1450,20 +1542,20 @@ fn multiline_input_renders_both_lines_and_places_cursor_on_the_second() {
         lines.iter().any(|l| squeezed(l).contains("second")),
         "second 应可见: {lines:?}"
     );
-    assert_eq!(cursor, Some((7, 17)), "光标应落在第二行行尾");
+    assert_eq!(cursor, Some((8, 17)), "光标应落在第二行行尾");
 }
 
 #[test]
 fn multiline_long_line_wraps_and_cursor_stays_visible_at_the_tail() {
     let mut a = app();
     a.input_mode = InputMode::Editing;
-    // 40 个汉字 = 80 显示列，内容区 58 列 → 折 2 物理行（29 字 + 11 字）
+    // 40 个汉字 = 80 显示列，内容区 57 列 → 折 2 物理行（28 字 + 12 字）
     a.input = "汉".repeat(40);
     a.cursor_position = a.input.len();
 
     let (_, cursor) = render(&mut a, 60, 20);
-    // 视口贴底：光标落在第二物理行，行内列 = 22，加文本起点缩进 1 → 23
-    assert_eq!(cursor, Some((23, 17)), "折行后光标应落在最后物理行行尾");
+    // 视口贴底：光标落在第二物理行，行内列 = 24，加文本起点缩进 2 → 26
+    assert_eq!(cursor, Some((26, 17)), "折行后光标应落在最后物理行行尾");
 }
 
 #[test]
@@ -1540,7 +1632,7 @@ fn cursor_column_after_placeholder_uses_label_width() {
     let (_, cursor) = render(&mut a, 60, 20);
     assert_eq!(
         cursor.map(|(x, _)| x),
-        Some(1 + 2 + 11),
+        Some(2 + 2 + 11),
         "光标列 = 缩进 + 前缀宽度 + 占位符显示宽度（不是标记字节数）"
     );
 }

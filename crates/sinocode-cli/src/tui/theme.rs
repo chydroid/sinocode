@@ -9,9 +9,31 @@
 
 use ratatui::style::{Color, Style};
 
+// ── 浅色主题调色板（2026-11-16 重做）──
+// 旧版浅色主题只把前景改成 Black，却把背景交给终端；在深色终端里就是
+// 「黑字+深底」完全看不见（用户实测反馈）。新版自带一层**暖白**背景
+// （Solarized light 的 #FDF6E3，不刺眼），前景全部换成在浅底上可读的
+// 深色系；渲染层还有大量为深底写死的颜色字面量，由
+// [`light_fg_override`] / [`light_bg_override`] 在整帧落盘前集中兜底。
+const LIGHT_BG: Color = Color::Rgb(253, 246, 227);
+const LIGHT_TEXT: Color = Color::Rgb(32, 34, 38);
+const LIGHT_MUTED: Color = Color::Rgb(110, 112, 116);
+const LIGHT_BLUE: Color = Color::Rgb(38, 90, 180);
+const LIGHT_CYAN: Color = Color::Rgb(0, 110, 120);
+const LIGHT_GREEN: Color = Color::Rgb(20, 110, 50);
+const LIGHT_RED: Color = Color::Rgb(175, 30, 30);
+const LIGHT_AMBER: Color = Color::Rgb(140, 100, 0);
+const LIGHT_MAGENTA: Color = Color::Rgb(150, 40, 140);
+const LIGHT_BORDER: Color = Color::Rgb(170, 170, 170);
+
 /// TUI 语义配色表
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Theme {
+    /// 整屏背景；`None` = 沿用终端自身背景（深色主题）
+    ///
+    /// 浅色主题必须自带背景：否则深色终端上黑字会完全看不见。
+    /// 深色主题保持 `None`，继续跟随用户终端配色（历史行为零变化）。
+    pub bg: Option<Color>,
     /// 正文文本
     pub text: Color,
     /// 次要/元信息（时间戳、参数、提示）
@@ -55,9 +77,10 @@ pub(super) struct Theme {
 }
 
 impl Theme {
-    /// 深色（默认，与历史硬编码一致）
+    /// 深色（默认，与历史硬编码一致；背景交给终端）
     pub fn dark() -> Self {
         Self {
+            bg: None,
             text: Color::White,
             muted: Color::DarkGray,
             user: Color::Green,
@@ -81,29 +104,31 @@ impl Theme {
         }
     }
 
-    /// 浅色（浅底终端：正文改深色，避免浅字看不见）
+    /// 浅色（自带暖白背景，任何终端下都清晰）
     pub fn light() -> Self {
         Self {
-            text: Color::Black,
-            muted: Color::Gray,
-            user: Color::Green,
-            assistant: Color::Black,
-            thinking: Color::Gray,
-            code: Color::Blue,
-            code_border: Color::Gray,
-            code_plain: Color::Black,
-            code_keyword: Color::Magenta,
-            code_string: Color::Green,
-            code_comment: Color::Gray,
-            code_number: Color::Cyan,
-            code_fn: Color::Blue,
-            code_type: Color::Magenta,
-            error: Color::Red,
-            warn: Color::Yellow,
-            ok: Color::Green,
-            border: Color::Gray,
-            search_current: Color::Blue,
-            search_other: Color::Gray,
+            bg: Some(LIGHT_BG),
+            text: LIGHT_TEXT,
+            muted: LIGHT_MUTED,
+            user: LIGHT_GREEN,
+            assistant: LIGHT_TEXT,
+            thinking: LIGHT_MUTED,
+            code: LIGHT_BLUE,
+            code_border: LIGHT_BORDER,
+            code_plain: LIGHT_TEXT,
+            code_keyword: LIGHT_MAGENTA,
+            code_string: LIGHT_GREEN,
+            code_comment: LIGHT_MUTED,
+            code_number: LIGHT_CYAN,
+            code_fn: LIGHT_BLUE,
+            code_type: LIGHT_MAGENTA,
+            error: LIGHT_RED,
+            warn: LIGHT_AMBER,
+            ok: LIGHT_GREEN,
+            border: LIGHT_BORDER,
+            // 搜索高亮是**行背景**：浅底上必须用浅色底 + 深字，Blue 底会糊成一片
+            search_current: Color::Rgb(255, 224, 130),
+            search_other: Color::Rgb(228, 228, 232),
         }
     }
 
@@ -140,6 +165,47 @@ impl Default for Theme {
     }
 }
 
+/// 浅色模式下的**前景**兜底重映射（`None` = 原色已可读、保持不变）。
+///
+/// 渲染层仍有一批为深底写死的颜色字面量（`Color::White` 标题/表格、`Gray`
+/// 元信息、`Yellow` 工具名、`Cyan` 焦点标…）。逐个把它们改走主题字段的
+/// 改动面过大且易漏，干脆在浅色模式整帧落盘前做一次集中映射：
+/// 亮色压到深色、深底专用的白色压到正文色。只改**颜色字面量**，
+/// 主题自带色（`Rgb`）与语义正确的彩色一律不动。
+pub(super) fn light_fg_override(c: Color) -> Option<Color> {
+    use Color::*;
+    Some(match c {
+        Reset | Black | White => LIGHT_TEXT,
+        Gray | DarkGray => LIGHT_MUTED,
+        Yellow | LightYellow => LIGHT_AMBER,
+        Cyan | LightCyan => LIGHT_CYAN,
+        Green | LightGreen => LIGHT_GREEN,
+        Red | LightRed => LIGHT_RED,
+        Blue | LightBlue => LIGHT_BLUE,
+        Magenta | LightMagenta => LIGHT_MAGENTA,
+        _ => return None,
+    })
+}
+
+/// 浅色模式下的**背景**兜底重映射（`None` = 保持不变）。
+///
+/// - `Reset`：模态层 `Block::style(bg(Reset))` / `Clear` 会打回终端默认底，
+///   在浅色画布上会留下深色窟窿 → 填回浅色底。
+/// - `DarkGray`：选中态/次要底色在浅底上太重 → 换成浅灰蓝。
+/// - diff 的深绿/深红底（`Indexed(22/52)`）→ 换成浅绿/浅红，
+///   配 `Theme::light` 的深色 token 前景正好可读（token 前景走同一张
+///   override 表）。
+pub(super) fn light_bg_override(c: Color) -> Option<Color> {
+    use Color::*;
+    Some(match c {
+        Reset => LIGHT_BG,
+        DarkGray => Color::Rgb(210, 216, 228),
+        Indexed(22) => Color::Rgb(214, 240, 214),
+        Indexed(52) => Color::Rgb(255, 222, 222),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,9 +214,14 @@ mod tests {
     fn dark_is_the_default_and_light_inverts_text() {
         assert_eq!(Theme::default(), Theme::dark());
         assert_eq!(Theme::dark().text, Color::White);
-        assert_eq!(Theme::light().text, Color::Black);
+        // 浅色主题自带背景，正文是深色（不是会被深底吞掉的浅色）
+        assert_eq!(Theme::light().bg, Some(LIGHT_BG));
+        assert!(Theme::light().text != Color::White);
+        assert_ne!(Theme::light().text, Theme::dark().text);
         // 两套在正文/次要色上必须区分开，否则切换无意义
         assert_ne!(Theme::dark().muted, Theme::light().muted);
+        // 深色主题不得自铺背景（继续跟随终端配色）
+        assert_eq!(Theme::dark().bg, None);
     }
 
     #[test]
@@ -160,5 +231,29 @@ mod tests {
         assert_ne!(t.error, t.ok);
         // 当前命中与其它命中必须可区分
         assert_ne!(t.search_current, t.search_other);
+    }
+
+    /// 浅色兜底映射：深底专用的白/灰必须被压深，深色 diff 底必须提亮；
+    /// 主题自带的 Rgb 色与 `Reset` 之外未知色保持原样。
+    #[test]
+    fn light_overrides_rescue_white_and_dark_diff_backgrounds() {
+        assert_eq!(light_fg_override(Color::White), Some(LIGHT_TEXT));
+        assert_eq!(light_fg_override(Color::Gray), Some(LIGHT_MUTED));
+        assert_eq!(light_fg_override(Color::Yellow), Some(LIGHT_AMBER));
+        assert_eq!(light_fg_override(Color::Cyan), Some(LIGHT_CYAN));
+        // 主题自己的 Rgb 色不该被二次改写
+        assert_eq!(light_fg_override(LIGHT_TEXT), None);
+
+        assert_eq!(light_bg_override(Color::Reset), Some(LIGHT_BG));
+        assert!(matches!(
+            light_bg_override(Color::Indexed(22)),
+            Some(Color::Rgb(..))
+        ));
+        assert!(matches!(
+            light_bg_override(Color::Indexed(52)),
+            Some(Color::Rgb(..))
+        ));
+        // 浅色底 + 深色文字的徽标（黄底黑字）不该被改
+        assert_eq!(light_bg_override(Color::Yellow), None);
     }
 }

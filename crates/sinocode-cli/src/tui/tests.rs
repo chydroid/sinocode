@@ -4958,6 +4958,65 @@ fn usage_events_accumulate_into_turn_summary() {
     assert_eq!(app.turn_summary.expect("摘要应保留").prompt_tokens, 1_200);
 }
 
+/// 「完成总结不全面」的运行时侧：本轮工具调用/失败/写入文件数要定格进摘要。
+///
+/// 卡片记录跨轮保留，所以计数必须在 ToolCallStart/Result 里增量累计，
+/// 不能靠扫 `tool_calls`；这里用一个失败 + 一次写入钉住三条计数。
+#[test]
+fn turn_summary_counts_tool_calls_failures_and_files() {
+    let mut app = test_app();
+    app.is_generating = true;
+    app.status = AppStatus::Generating;
+    app.turn_started_at = Some(std::time::Instant::now());
+    app.messages
+        .push(sinocode_models::types::ChatMessage::assistant(""));
+
+    // 1) 成功的写入（应计入 files_changed）
+    app.handle_app_event(AppEvent::ToolCallStart {
+        call_id: "c1".to_string(),
+        name: "edit_file".to_string(),
+        args: r#"{"file_path":"src/a.rs","old_str":"a","new_str":"b"}"#.to_string(),
+    });
+    app.handle_app_event(AppEvent::ToolCallResult {
+        call_id: "c1".to_string(),
+        success: true,
+        content: "已编辑 src/a.rs".to_string(),
+        duration_ms: 5,
+    });
+    // 2) 失败的命令（应计入 tool_failures，但不计入 files_changed）
+    app.handle_app_event(AppEvent::ToolCallStart {
+        call_id: "c2".to_string(),
+        name: "run_command".to_string(),
+        args: r#"{"command":"false"}"#.to_string(),
+    });
+    app.handle_app_event(AppEvent::ToolCallResult {
+        call_id: "c2".to_string(),
+        success: false,
+        content: "命令失败".to_string(),
+        duration_ms: 3,
+    });
+
+    // 3) 本轮收到 todo_write 快照：摘要应带上待办进度
+    app.handle_app_event(AppEvent::TaskSteps {
+        steps: vec!["第一步".to_string(), "第二步".to_string()],
+        current: 1,
+    });
+
+    app.handle_app_event(AppEvent::InferenceComplete {
+        content: String::new(),
+        tool_calls: Vec::new(),
+    });
+    let summary = app.turn_summary.expect("轮次结束后应定格摘要");
+    assert_eq!(summary.tool_calls, 2, "两次 ToolCallStart 都应计入");
+    assert_eq!(summary.tool_failures, 1, "失败结果只数成功=false 的那次");
+    assert_eq!(summary.files_changed, 1, "只有成功的写入算改动文件");
+    assert_eq!(
+        (summary.task_done, summary.task_total),
+        (1, 2),
+        "待办进度取本轮快照"
+    );
+}
+
 /// 代码块语法高亮（对标 Pi highlight.js）：token 着色、文本保真、
 /// 行前缀 `│ ` 与旧渲染逐字一致
 #[test]
@@ -5354,6 +5413,27 @@ fn keyboard_enhancement_ansi_bytes_match_crossterm() {
     assert_eq!(KBD_PUSH_ANSI.as_bytes(), b"\x1b[>1u");
     // crossterm: f.write_str(csi!("<1u")) -> "\x1b[<1u"
     assert_eq!(KBD_POP_ANSI.as_bytes(), b"\x1b[<1u");
+}
+
+// =============================================================================
+// 输入光标形状（DECSCUSR）：方块光标 best-effort，退出恢复默认
+// =============================================================================
+
+/// 光标形状序列失败同样必须吞掉：旧控制台不支持 DECSCUSR，
+/// 不能让「光标变宽」这条纯增强把启动/退出路径拖垮。
+#[test]
+fn block_cursor_write_is_best_effort_on_unsupported_terminal() {
+    let mut w = FailingWriter;
+    write_cursor_ansi(&mut w, CURSOR_BLOCK_ANSI.as_bytes());
+    write_cursor_ansi(&mut w, CURSOR_DEFAULT_ANSI.as_bytes());
+}
+
+/// 钉住 DECSCUSR 字节：`ESC [ 1 SP q` = 方块（宽度约为细竖线的 5 倍），
+/// `ESC [ 0 SP q` = 恢复用户默认形状。改常量等于改可见行为，必须留痕。
+#[test]
+fn block_cursor_ansi_bytes_are_decscusr_block_and_default() {
+    assert_eq!(CURSOR_BLOCK_ANSI.as_bytes(), b"\x1b[1 q");
+    assert_eq!(CURSOR_DEFAULT_ANSI.as_bytes(), b"\x1b[0 q");
 }
 
 /// 成功写入时字节原样送达（现代终端路径）。

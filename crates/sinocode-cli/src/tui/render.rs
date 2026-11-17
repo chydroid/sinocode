@@ -58,6 +58,15 @@ pub(super) struct InputView {
 /// 返回对话区几何（[`FrameInfo`]）：主循环存回 `App.chat_viewport` 与
 /// `App.chat_inner`，让键鼠滚动、滚动条拖拽、搜索定位与渲染用同一视口口径。
 pub(super) fn ui(f: &mut Frame, app: &App) -> FrameInfo {
+    // 浅色主题自带背景（2026-11-16 重做）：先整帧铺一层暖白底，再让各组件
+    // 在上面画。旧版把背景完全交给终端，深色终端上黑字直接不可见。
+    // 深色主题 `bg=None`，继续跟随用户终端配色（历史行为零变化）。
+    if let Some(bg) = app.theme.bg {
+        let frame_area = f.area();
+        f.buffer_mut()
+            .set_style(frame_area, Style::default().fg(app.theme.text).bg(bg));
+    }
+
     // 根据右侧面板状态决定布局
     let right_constraint = match app.side_panel {
         SidePanel::Hidden => Constraint::Min(0),
@@ -143,6 +152,21 @@ pub(super) fn ui(f: &mut Frame, app: &App) -> FrameInfo {
     // 全屏会话树浏览器（/tree）：覆盖整个 frame，最后画 = 最上层
     if app.session_tree.is_some() {
         render_session_tree(f, f.area(), app);
+    }
+
+    // 浅色模式收尾：渲染层还有大量为深底写死的颜色字面量（白字标题/表格、
+    // 黄工具名、青焦点标、深绿深红 diff 底…）。逐个改走主题字段的改动面
+    // 过大且容易漏，这里在所有组件（含模态覆盖层）画完之后做一次集中映射。
+    // 必须在最后一层之后执行，否则后画的层会绕过映射。
+    if app.theme.bg.is_some() {
+        for cell in f.buffer_mut().content.iter_mut() {
+            if let Some(fg) = theme::light_fg_override(cell.fg) {
+                cell.fg = fg;
+            }
+            if let Some(bg) = theme::light_bg_override(cell.bg) {
+                cell.bg = bg;
+            }
+        }
     }
 
     // 对话区几何：可见行数（render_chat_area 的同一口径：减掉边框）+ 内容矩形
@@ -900,14 +924,22 @@ fn input_row(
     rows::CachedRow::of(spans)
 }
 
+/// 输入引导符占用的列数：最左列固定的 `>`（1 列）+ 一个半角空格（1 列）。
+///
+/// 2026-11-16 用户反馈：第一输入位置要跟最左侧的「>」保持一个半角空格的距离。
+/// 内容区从 `area.x + INPUT_LEAD` 起，`>` 画在 `area.x`，中间空出 `area.x + 1`。
+const INPUT_LEAD: u16 = 2;
+/// 输入内容右侧内边距（与历史左右各 1 列的观感一致）
+const INPUT_RIGHT_PAD: u16 = 1;
+
 /// 输入框内容区宽度（与渲染共用同一口径）
 fn input_inner_width(area: Rect) -> usize {
-    (area.width.saturating_sub(2) as usize).max(1)
+    (area.width.saturating_sub(INPUT_LEAD + INPUT_RIGHT_PAD) as usize).max(1)
 }
 
 /// 输入框需要的总高度（内容物理行数 + 2 边框，下限 3，上限 [`INPUT_MAX_HEIGHT`]）
 pub(super) fn input_height(app: &App, area_width: u16) -> u16 {
-    let width = (area_width.saturating_sub(2) as usize).max(1);
+    let width = (area_width.saturating_sub(INPUT_LEAD + INPUT_RIGHT_PAD) as usize).max(1);
     let (physical, _) = wrap::wrap_rows(&input_logical_rows(app), width);
     (physical.len() as u16 + 2).clamp(3, INPUT_MAX_HEIGHT)
 }
@@ -967,21 +999,33 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) -> InputView {
     };
     // 上下两条边框、不封闭（2026-11-16 用户反馈）：左右边框去掉后，
     // 最左列改放固定的「>」输入引导符（见下方 glyph 渲染）。
-    // padding(h:1) 代替原左右边框占位：内容区几何与旧版完全一致
-    // （文本从 area.x+1 起、折行宽度不变），光标/鼠标/占位提示坐标零改动。
+    // 左侧留 [`INPUT_LEAD`] 列：`>` 占 1 列 + 一个半角空格，第一输入位置从
+    // 「>」右移一格（用户反馈）；右侧保留 1 列内边距。
+    // 内容区起点/折行宽度/光标/鼠标/占位提示全部由这里的 padding 与
+    // `input_area` 共同决定，改一处必须同步另一处（见 `input_inner_width`）。
     let input_block = Block::default()
         .borders(Borders::TOP | Borders::BOTTOM)
-        .padding(ratatui::widgets::Padding::horizontal(1))
+        .padding(ratatui::widgets::Padding {
+            left: INPUT_LEAD,
+            right: INPUT_RIGHT_PAD,
+            top: 0,
+            bottom: 0,
+        })
         .border_style(match app.input_mode {
             InputMode::Normal => Style::default().fg(Color::DarkGray),
             InputMode::Editing => Style::default().fg(Color::Cyan),
         })
         .title(Line::from(Span::styled(title, title_style)));
 
-    let input_area = area.inner(Margin {
-        vertical: 0,
-        horizontal: 1,
-    });
+    // 内容区几何：横向内缩 [`INPUT_LEAD`] 列（`>` + 半角空格），纵向与 area 等高
+    // （上下边框在 `visible` 里单独扣除）。不要退回对称的 `area.inner(Margin)`：
+    // 它无法表达「左 2 右 1」的非对称内边距。
+    let input_area = Rect::new(
+        area.x.saturating_add(INPUT_LEAD),
+        area.y,
+        area.width.saturating_sub(INPUT_LEAD + INPUT_RIGHT_PAD),
+        area.height,
+    );
     let width = input_inner_width(area);
     let (physical, mapping) = wrap::wrap_rows(&input_logical_rows(app), width);
 

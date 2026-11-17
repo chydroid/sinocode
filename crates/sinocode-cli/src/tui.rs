@@ -25,7 +25,7 @@ use crossterm::{
 use futures::StreamExt;
 use ratatui::{
     backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout, Margin, Rect},
+    layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
@@ -756,6 +756,20 @@ pub struct App {
     turn_completion_tokens: u64,
     /// 本轮结束后的定格摘要；新一轮开始时清空
     turn_summary: Option<TurnSummary>,
+    /// 本轮已发起的工具调用数（ToolCallStart 累计；新一轮清零）
+    turn_tool_calls: u32,
+    /// 本轮失败的工具调用数（ToolCallResult success=false 累计；新一轮清零）
+    turn_tool_failures: u32,
+    /// 本轮写入/编辑过的文件（write/edit 类工具按路径去重；新一轮清零）
+    ///
+    /// 只用来数「改了几个文件」——`ToolCallStatus.file_path` 已按参数提取，
+    /// 这里在结果回填时收集；不用它影响卡片渲染。
+    turn_files: HashSet<String>,
+    /// 本轮是否收到过 todo_write 快照（TaskSteps 事件）
+    ///
+    /// `task_steps` 跨轮保留，只能反映「当前清单」。若不区分本轮有没有动过
+    /// 清单，历史任务的待办进度会挂到之后每一轮的完成摘要上（假进度）。
+    turn_saw_task_steps: bool,
 
     /// `/resume`（无参）会话选择器：Some 时按键被选择器拦截，回车载入/ Esc 取消
     session_picker: Option<SessionPicker>,
@@ -868,7 +882,12 @@ pub enum AppStatus {
     Error,
 }
 
-/// 一轮运行结束后的定格度量（耗时 / 用量 / 结束原因）
+/// 一轮运行结束后的定格度量（耗时 / 用量 / 结束原因 / 本轮做了什么）
+///
+/// 2026-11-16 用户反馈「完成任务的总结不到位、不全面」：原来的摘要只有
+/// 耗时 + token，看不出这一轮究竟干了多少活。这里补齐本轮的工具调用数、
+/// 失败数、写入文件数与待办进度，由 [`chat_doc::summary_rows`] 渲染成
+/// 主行 + 明细行两段。字段全部是 Copy 的原始值，便于 `TurnSummary` 保持 Copy。
 #[derive(Debug, Clone, Copy)]
 pub(super) struct TurnSummary {
     pub elapsed: std::time::Duration,
@@ -878,6 +897,16 @@ pub(super) struct TurnSummary {
     pub label: &'static str,
     /// 成功路径着色用
     pub ok: bool,
+    /// 本轮发起的工具调用数
+    pub tool_calls: u32,
+    /// 本轮失败的工具调用数
+    pub tool_failures: u32,
+    /// 本轮写入/编辑过的文件数（按路径去重）
+    pub files_changed: u32,
+    /// 待办清单已完成步数（本轮没有 todo 清单时为 0）
+    pub task_done: u32,
+    /// 待办清单总步数（0 表示本轮无清单）
+    pub task_total: u32,
 }
 
 /// 输入框文本选区（`App.input` 的字节偏移，anchor = 按下点，focus = 当前点）
@@ -1084,6 +1113,10 @@ impl App {
             turn_prompt_tokens: 0,
             turn_completion_tokens: 0,
             turn_summary: None,
+            turn_tool_calls: 0,
+            turn_tool_failures: 0,
+            turn_files: HashSet::new(),
+            turn_saw_task_steps: false,
             session_picker: None,
             session_tree: None,
             model_picker: None,
@@ -1280,6 +1313,11 @@ impl App {
         self.turn_prompt_tokens = 0;
         self.turn_completion_tokens = 0;
         self.turn_summary = None;
+        // 本轮摘要的「做了什么」计数同样归零（card 记录本身跨轮保留，见下）
+        self.turn_tool_calls = 0;
+        self.turn_tool_failures = 0;
+        self.turn_files.clear();
+        self.turn_saw_task_steps = false;
         self.current_output.clear();
         self.current_thinking.clear();
         // 流式预览区是临时态：正常已被 StreamDone 转正/清空，这里防御残留
@@ -1501,12 +1539,25 @@ impl App {
             return;
         };
         let (prompt_tokens, completion_tokens) = self.live_turn_tokens();
+        // 待办进度只在**本轮**收到过 TaskSteps 时才报：`task_steps` 跨轮保留，
+        // 不设这个闸会把历史任务的清单挂到之后每一轮的摘要上。
+        // 没有清单时总步数为 0，摘要行不显示这一段（不写「待办 0/0」）。
+        let task_total = if self.turn_saw_task_steps {
+            self.task_steps.len() as u32
+        } else {
+            0
+        };
         self.turn_summary = Some(TurnSummary {
             elapsed: started.elapsed(),
             prompt_tokens,
             completion_tokens,
             label,
             ok,
+            tool_calls: self.turn_tool_calls,
+            tool_failures: self.turn_tool_failures,
+            files_changed: self.turn_files.len() as u32,
+            task_done: (self.task_current as u32).min(task_total),
+            task_total,
         });
     }
 
@@ -3708,6 +3759,10 @@ impl App {
         self.turn_prompt_tokens = 0;
         self.turn_completion_tokens = 0;
         self.turn_summary = None;
+        self.turn_tool_calls = 0;
+        self.turn_tool_failures = 0;
+        self.turn_files.clear();
+        self.turn_saw_task_steps = false;
         self.clear_search();
         self.selection = None;
         self.follow_to_bottom();
@@ -3837,6 +3892,7 @@ impl App {
                 args,
             } => {
                 self.status = AppStatus::ToolCalling;
+                self.turn_tool_calls += 1;
                 // 挂靠键：此刻最后一条**展示消息**就是刚入列的 assistant
                 //（StreamDone/InferenceComplete 先 push、ToolCallStart 后到）。
                 // 口径只数 user/assistant（见 `display_messages`）：权威历史里的
@@ -3879,6 +3935,14 @@ impl App {
                 // 尝试解析 Diff 内容（在移动 content 之前）
                 self.try_parse_diff(&content);
 
+                // 本轮摘要：失败计数与「改了几个文件」都按结果回填时收集。
+                // 卡片本身跨轮保留（见 submit_message 注释），所以不能靠扫
+                // `tool_calls` 反推本轮范围，必须在这里累计。
+                if !success {
+                    self.turn_tool_failures += 1;
+                }
+                let mut touched_file: Option<String> = None;
+
                 // 按 call_id 精确匹配（同名工具的多次调用各归各的卡片）
                 if let Some(tc) = self
                     .tool_calls
@@ -3893,6 +3957,11 @@ impl App {
                         tc.diff = extract_change_diff(&tc.name, &content);
                         // §9.22：卡片头的增删计数
                         tc.diff_stats = extract_change_stats(&tc.name, &content, &tc.diff);
+                        // 只有成功的写入才算「改动过这个文件」——失败的编辑
+                        // 没有落盘，不该出现在完成摘要里
+                        if success {
+                            touched_file = tc.file_path.clone();
+                        }
                     }
                     tc.result_summary = if content.chars().count() > 200 {
                         format!("{}...", content.chars().take(197).collect::<String>())
@@ -3901,6 +3970,9 @@ impl App {
                     };
                     tc.result_full = content;
                     tc.duration_ms = duration_ms;
+                }
+                if let Some(path) = touched_file {
+                    self.turn_files.insert(path);
                 }
             }
             AppEvent::ToolOutputDelta { stream_type, line } => {
@@ -4003,6 +4075,9 @@ impl App {
                 // 空 steps 是 core 在「新任务/清空」时发的重置事件，照单全收。
                 self.task_steps = steps;
                 self.task_current = current;
+                // 只有本轮真的收到过清单快照，完成摘要才报待办进度
+                // （否则会把历史任务的清单当成本轮成果）
+                self.turn_saw_task_steps = true;
             }
             AppEvent::SessionLoaded {
                 session_id,
@@ -4648,11 +4723,42 @@ fn pop_keyboard_enhancement() {
     write_keyboard_ansi(&mut io::stdout(), KBD_POP_ANSI.as_bytes());
 }
 
+// =============================================================================
+// 输入光标形状（DECSCUSR）：默认竖线光标太细，改成占满字符格的方块光标
+// =============================================================================
+// 2026-11-16 用户反馈：输入光标的竖线宽度太小，要设置成现在宽度约 5 倍。
+// 终端原生光标宽度不可调（DECSCUSR 只有竖线/方块/下划线三种形状），方块光标
+// 占满一个字符格，视觉宽度约为细竖线的 5 倍，且以反显方式盖住字符、不遮挡
+// 输入内容——这是终端里唯一能做到「更宽」的原生能力。
+//
+// 与 keyboard enhancement 同款 best-effort：现代终端（Windows Terminal /
+// iTerm2 / kitty / xterm）识别 DECSCUSR，老控制台忽略未知序列，两者都无副作用。
+// 退出 / 挂起 / panic 时恢复用户默认形状，避免污染 shell。
+const CURSOR_BLOCK_ANSI: &str = "\x1b[1 q"; // 闪烁方块（DECSCUSR Ps=1）
+const CURSOR_DEFAULT_ANSI: &str = "\x1b[0 q"; // 恢复默认用户形状
+
+/// 最佳努力地写光标形状序列（失败只记 debug，绝不 panic / 向上抛）
+fn write_cursor_ansi(writer: &mut impl std::io::Write, bytes: &[u8]) {
+    if let Err(e) = writer.write_all(bytes) {
+        tracing::debug!("光标形状序列写入失败（已忽略）: {}", e);
+    }
+}
+
+fn push_block_cursor() {
+    write_cursor_ansi(&mut io::stdout(), CURSOR_BLOCK_ANSI.as_bytes());
+}
+
+fn pop_block_cursor() {
+    write_cursor_ansi(&mut io::stdout(), CURSOR_DEFAULT_ANSI.as_bytes());
+}
+
 /// 挂起 TUI：还原终端给外部编辑器/子进程接管
 fn suspend_terminal() -> anyhow::Result<()> {
     // 交出终端前清掉进度环/标签状态，避免编辑器期间卡在「working」
     clear_program_status();
     pop_keyboard_enhancement();
+    // 外部编辑器接管终端：把光标形状还给用户默认值，避免编辑器里也出现方块
+    pop_block_cursor();
     execute!(
         io::stdout(),
         LeaveAlternateScreen,
@@ -4673,6 +4779,8 @@ fn resume_terminal() -> anyhow::Result<()> {
         EnableMouseCapture,
     )?;
     push_keyboard_enhancement();
+    // 编辑器可能改过光标形状；回到 TUI 重新设成方块
+    push_block_cursor();
     Ok(())
 }
 
@@ -4840,6 +4948,8 @@ impl TerminalGuard {
             EnableMouseCapture,
         )?;
         push_keyboard_enhancement();
+        // 输入光标：默认竖线太细，改方块（DECSCUSR best-effort，见上方常量注释）
+        push_block_cursor();
         Ok(Self)
     }
 }
@@ -4850,6 +4960,7 @@ impl Drop for TerminalGuard {
         // 退出备用屏后丢弃 OSC）；与 panic hook 的清理同源
         clear_program_status();
         pop_keyboard_enhancement();
+        pop_block_cursor();
         // 恢复终端状态（顺序与 init 相反，鼠标捕获最后关闭）
         execute!(
             io::stdout(),
@@ -4928,6 +5039,7 @@ pub async fn run_tui(
             // 崩溃时先把进度环/标签状态清掉，再恢复终端（否则卡在 working）
             clear_program_status();
             pop_keyboard_enhancement();
+            pop_block_cursor();
             let _ = crossterm::execute!(
                 std::io::stdout(),
                 crossterm::terminal::LeaveAlternateScreen,

@@ -6,6 +6,64 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.579] — 2026-11-17
+
+### 「想结束结不了」死循环修复（2026-11-16 21:02 GUI 会话实证）
+
+- **根因 1：Goal Gate 规则 7.8（todo 未清零拦截）与后台批次协议死锁**。模型派出
+  `run_subagents_parallel` 批次后按批次协议输出「等待批次完成」的收尾，但 todo 清单里的
+  批次项在批次完成前不可能标成 completed，规则 7.8 把每份总结判成「回复不是最终总结」
+  反复拦截（该会话 13 次、58 轮空转）；而引擎 Responding 分支（`run_loop.rs`）本就有
+  「收尾前有界等待后台批次并自动续跑」的机制，被 Goal Gate 堵死了入口。修复：`goal_gate.rs`
+  新增批次豁免——`has_blocking_async_tools()` 时直接放行收尾（批次结果回来自动重入主循环，
+  下一次收尾仍完整过 Gate，门禁不失效）；`task_gate_check` 同口径豁免。
+- **根因 2：拦截后的续写提示与「无进展放行」闩锁互相喂养**。提示教模型「先调 todo_write
+  同步」，模型照做后全量 `tool_call_count` 增长，把 `gate_block_repeat_without_progress`
+  的「拦截后无新工作才放行」闩锁永久重开。修复：新增 `state.work_tool_call_count`
+  （`heuristics::is_bookkeeping_tool` 排除 todo_write / read_tool_result 等记账轮询调用；
+  派发新批次仍算进展），闩锁改按有效工作计数判定。既有回归
+  `test_goal_gate_reblocks_pending_todos_after_new_tool_work` 对齐新口径（有效工作增长
+  仍拦截，防放水）。
+- **根因 3：`read_tool_result` 重复轮询抑制文案误导**。旧文案「该结果第 1 次读取时已
+  完整返回」描述的是去重口径，弱模型误读成「结果已生成且已读走」→ 进而误判「结果已丢失、
+  不可恢复」→ 重派任务又撞「并发槽位已满」（该会话 22:49，白耗约 10 轮）。修复：文案改写
+  为明确「批次仍在运行、结果尚未生成、此前读到的是占位进度并非丢失、请勿重派、立即结束
+  本轮」。重复轮询抑制维持建议语义、不改判失败——硬阻断会与连续失败熔断/UI 成功语义分叉，
+  且根因（1/2）修复后轮询自然收敛。
+- **证据链**：21:02 会话 22:39–23:01 对同一批次占位结果空轮询 27+11 次；22:49 误判丢失；
+  22:50 重派失败；12 次反应上限（MAX_GOAL_REACT）耗尽才放行。
+- **测试**：新增 4 条回归——goal gate 批次豁免（`test_goal_gate_allows_stop_while_blocking_batch_in_flight`）、
+  task gate 批次豁免、闩锁记账豁免（`test_gate_latch_ignores_bookkeeping_only_progress`）、
+  churn 收敛提示 e2e 送达（`test_churn_convergence_hint_reaches_model_through_run_turn`，
+  钉住「签名记录 → step_decide → system 消息进模型历史」链路）。
+
+### GUI 会话账本跨会话泄漏
+
+- **根因：`new_session` 不清窗口级运行时账本**。`current_iteration_count` /
+  `current_tool_call_decisions` 只在 load_session 恢复时写入，新会话不清空——上一会话
+  最后一轮的迭代数泄漏进新会话首条 meta（2026-11-16 实证：新会话 meta 带
+  `iteration_count=468`，来自当天 08:41 会话末轮）。修复：`new_session` 重置两项。
+- **同批修复：新会话 meta 的 `agent_config` 写引擎真实配置**。此前 GUI 新会话用
+  `SessionConfig::default()`（200/normal），与引擎实际运行值（本机 500/ultra）脱节，
+  误导取证与 `/resume` 重建；现与引擎装配同源同覆盖（gui/commands/chat.rs）。
+
+### TUI/REPL 每轮完成总结与浅色主题（前一会话产出，本轮审计后随版发布）
+
+- REPL `TurnEvents` 收集事件侧产出（正文是否已流式输出 / 工具失败数 / 是否出错），轮次
+  收尾统一打印「本轮完成总结」（token/费用/工具数/迭代取前后 `SessionStats` 差值，与
+  GUI/TUI 同源语义）；成功/失败两条路径都同步基线，失败轮不再被下一轮差值重复计入。
+- TUI 三处归零点 + `finish_turn` 收口（turn_tool_calls / turn_tool_failures / turn_files /
+  turn_saw_task_steps），`ChatDocument` 摘要行渲染「工具 N 次（M 失败）· 改动 K 个文件 ·
+  待办 n/N 步」；`tui/tests.rs::turn_summary_counts_tool_calls_failures_and_files` 走真实
+  事件路径驱动断言。
+- 浅色主题重做：自带 Solarized light 暖白底（#FDF6E3），前景全换浅底可读深色系；渲染层
+  为深底写死的颜色字面量由 `light_fg_override` / `light_bg_override` 整帧落盘前集中兜底
+  （旧版只改前景，深色终端里黑字+深底不可见）；深色主题 `bg: None` 历史行为零变化。
+- 修复 `/branch` 别名静默失败：`slash/mod.rs` 别名归一表缺
+  `SlashCommand::Branch => Some("/branch")`，别名落到 default 分支后被 `build_prompt`
+  兜底文案当自然语言发给 LLM（静默不执行 + 消耗 token），与 `slash_commands.rs:158-159`
+  的承诺及 CHANGELOG 文档不符。
+
 ## [1.0.578] — 2026-11-16
 
 ### 输入缓存（prompt cache）命中率专项

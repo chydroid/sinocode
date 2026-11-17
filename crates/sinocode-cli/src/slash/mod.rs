@@ -49,6 +49,7 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
             SlashCommand::Progress => Some("/progress"),
             SlashCommand::Rewind => Some("/rewind"),
             SlashCommand::Tree => Some("/tree"),
+            SlashCommand::Branch => Some("/branch"),
             SlashCommand::Checkout => Some("/checkout"),
             SlashCommand::ContextEdit => Some("/context-edit"),
             SlashCommand::Review => Some("/review"),
