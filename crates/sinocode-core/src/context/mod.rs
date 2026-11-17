@@ -3282,6 +3282,7 @@ impl ContextManager {
             extended_thinking: None,
             reasoning_effort: None,
             cancel_token: None,
+            structured_output: None,
         };
 
         let response = match provider.chat(request).await {

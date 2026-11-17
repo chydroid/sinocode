@@ -728,6 +728,8 @@ pub(crate) async fn test_connection(
         cancel_token: None,
         // 连通性探测是一次性调用，不复用会话级缓存路由键
         prompt_cache_key: None,
+        // 探活不要求结构化输出
+        structured_output: None,
     };
 
     // 探活改用流式，且只等「首个数据块」。

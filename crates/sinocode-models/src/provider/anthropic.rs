@@ -567,6 +567,10 @@ impl AnthropicProvider {
 #[async_trait]
 impl ModelProvider for AnthropicProvider {
     async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        // 结构化输出：Messages API 无 response_format 等价物，越档请求在发送前
+        // 显式报 UnsupportedFeature，不得静默丢弃约束。
+        self.ensure_structured_output_supported(&request)?;
+
         let url = format!("{}/messages", self.config.base_url.trim_end_matches('/'));
 
         // R1.3g: Anthropic 扩展思考启用时 temperature 必须为 1.0，否则 API 返回 400
@@ -782,6 +786,9 @@ impl ModelProvider for AnthropicProvider {
         request: ChatRequest,
     ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
     {
+        // 同 chat()：结构化输出越档请求在发送前显式报错。
+        self.ensure_structured_output_supported(&request)?;
+
         let url = format!("{}/messages", self.config.base_url.trim_end_matches('/'));
 
         // R3.3a: Anthropic 扩展思考启用时 temperature 必须为 1.0，否则 API 返回 400
@@ -1293,5 +1300,38 @@ mod signature_tests {
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":""}}"#,
         );
         assert!(result.is_none(), "空签名不应产生 chunk");
+    }
+}
+
+#[cfg(test)]
+mod structured_output_tests {
+    use super::*;
+
+    fn provider() -> AnthropicProvider {
+        AnthropicProvider::new(ProviderConfig::anthropic("test-key")).unwrap()
+    }
+
+    /// Anthropic Messages API 没有 `response_format`：越档请求必须显式报
+    /// `UnsupportedFeature`，绝不能静默丢约束后照常发送。
+    #[test]
+    fn json_mode_is_rejected_explicitly() {
+        let request = ChatRequest::new("claude-sonnet-4", vec![ChatMessage::user("hi")])
+            .with_structured_output(crate::structured_output::StructuredOutputConfig::json());
+        let err = provider()
+            .ensure_structured_output_supported(&request)
+            .expect_err("Anthropic 不支持结构化输出，必须报错");
+        assert!(
+            matches!(err, ModelError::UnsupportedFeature(_)),
+            "应为 UnsupportedFeature，实际: {err:?}"
+        );
+    }
+
+    /// 无约束请求必须放行（默认 `None` 时零行为变化）。
+    #[test]
+    fn unconstrained_request_passes() {
+        let request = ChatRequest::new("claude-sonnet-4", vec![ChatMessage::user("hi")]);
+        provider()
+            .ensure_structured_output_supported(&request)
+            .expect("无约束请求不应被拦截");
     }
 }

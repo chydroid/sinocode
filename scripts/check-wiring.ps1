@@ -325,6 +325,25 @@ $contracts = @(
         # v1.0.580/581 自动更新从未成功）。staging 与 --auto-update 共用此解析。
         id = 'update-sha256-per-asset'; needle = 'expected_sha256_for('; minHits = 2
         note = 'updater.rs 内定义 + stage_pending_update 取期望值两处；退回整段首 token 会让每次自动安装假失败'
+    },
+    @{
+        # 结构化输出：三家 provider 的两个入口（chat / chat_stream）都必须在发送前
+        # 校验档位，越档请求显式报 UnsupportedFeature（不得静默丢约束）
+        id = 'structured-output-gate'; needle = '.ensure_structured_output_supported(&request)?'; minFiles = 3
+        note = 'openai.rs / anthropic.rs / gemini.rs 的 chat 与 chat_stream 入口都要过能力校验；缺任一家会让越档请求静默丢约束'
+    },
+    @{
+        id = 'structured-output-openai-body'; needle = 'build_response_format('; minFiles = 2
+        note = 'structured_output.rs 定义 + openai.rs build_request_body 真正写入 response_format；只定义不写体等于没接'
+    },
+    @{
+        id = 'structured-output-gemini-body'; needle = 'build_gemini_response_config('; minFiles = 2
+        note = 'structured_output.rs 定义 + gemini.rs 写入 generationConfig；缺一处 Gemini 上的约束就不会下发'
+    },
+    @{
+        # 真实生产请求方：goal gate judge 按能力档位附约束并做只读校验
+        id = 'structured-output-production-request'; needle = 'request = request.with_structured_output('; minFiles = 1
+        note = 'goal_gate.rs 的 judge 调用点必须按 provider 档位附约束；只留测试调用视为未接线'
     }
 )
 

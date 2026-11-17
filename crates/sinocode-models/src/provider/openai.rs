@@ -24,6 +24,10 @@ pub struct OpenAiProvider {
     /// 缓存 stream_options 支持状态：一旦流式请求因 400 移除该参数重试成功，置 false，
     /// 此后该 provider 的所有流式请求不再发送 stream_options，避免每次都多一次 400 往返。
     stream_options_ok: AtomicBool,
+
+    /// 结构化输出能力档位（构造时按端点声明；`chat`/`chat_stream` 入口据此
+    /// 显式拒绝越档请求，`build_request_body` 只在档位覆盖时写 `response_format`）。
+    structured_output_support: crate::structured_output::StructuredOutputSupport,
 }
 
 impl OpenAiProvider {
@@ -123,6 +127,24 @@ impl OpenAiProvider {
         // 未设置的请求字节保持与旧版完全一致，不影响前缀缓存。
         if let Some(effort) = request.reasoning_effort {
             body["reasoning_effort"] = serde_json::json!(effort.as_str());
+        }
+
+        // 结构化输出：只在调用方显式设置、且 provider 档位覆盖该模式时写入。
+        // 默认 `None` 时请求体字节与旧版完全一致；越档请求已在入口显式报错，
+        // 这里再判一次是为了保证任何内部调用点都不会绕过能力位发出不支持的字段。
+        if let Some(config) = request.structured_output.as_ref() {
+            if crate::structured_output::ensure_supported(
+                self.structured_output_support,
+                Some(config),
+            )
+            .is_ok()
+            {
+                if let Some(response_format) =
+                    crate::structured_output::build_response_format(config)
+                {
+                    body["response_format"] = response_format;
+                }
+            }
         }
 
         // v1.0.392：默认不发送 stream_options（国内聚合网关普遍不识别此参数，会返回
@@ -324,17 +346,45 @@ impl OpenAiProvider {
             .map_err(ModelError::HttpError)?;
 
         Ok(Self {
+            structured_output_support: if config.base_url.to_lowercase().contains("api.openai.com")
+            {
+                crate::structured_output::StructuredOutputSupport::JsonSchema
+            } else {
+                crate::structured_output::StructuredOutputSupport::Json
+            },
             config,
             client,
             default_headers: headers,
             stream_options_ok: AtomicBool::new(true),
         })
     }
+
+    /// 覆盖结构化输出能力档位（OpenAI 兼容子类按自家端点能力设置）
+    pub fn with_structured_output_support(
+        mut self,
+        support: crate::structured_output::StructuredOutputSupport,
+    ) -> Self {
+        self.structured_output_support = support;
+        self
+    }
+
+    /// 入口处校验结构化输出档位
+    ///
+    /// 越档请求在**发送前**显式报 `UnsupportedFeature`：静默丢掉约束会让调用方
+    /// 以为拿到了受约束的输出，属于伪造能力。
+    fn ensure_structured_output_supported(&self, request: &ChatRequest) -> ModelResult<()> {
+        crate::structured_output::ensure_supported(
+            self.structured_output_support,
+            request.structured_output.as_ref(),
+        )
+        .map_err(ModelError::UnsupportedFeature)
+    }
 }
 
 #[async_trait]
 impl ModelProvider for OpenAiProvider {
     async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        self.ensure_structured_output_supported(&request)?;
         let url = format!(
             "{}/chat/completions",
             self.config.base_url.trim_end_matches('/')
@@ -383,6 +433,7 @@ impl ModelProvider for OpenAiProvider {
         request: ChatRequest,
     ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
     {
+        self.ensure_structured_output_supported(&request)?;
         let url = format!(
             "{}/chat/completions",
             self.config.base_url.trim_end_matches('/')
@@ -519,6 +570,12 @@ impl ModelProvider for OpenAiProvider {
                 .map(String::as_str),
             Some("off")
         )
+    }
+
+    /// 构造时声明的结构化输出档位：官方 OpenAI 支持严格 JSON Schema，
+    /// 其余 OpenAI 兼容端点保守按 `json_object` 声明。
+    fn structured_output_support(&self) -> crate::structured_output::StructuredOutputSupport {
+        self.structured_output_support
     }
 
     fn config(&self) -> &ProviderConfig {
@@ -993,6 +1050,11 @@ impl ModelProvider for DeepSeekProvider {
         ProviderType::DeepSeek
     }
 
+    /// 结构化输出能力跟着内部 OpenAiProvider 走（DeepSeek 官方支持 json_object）
+    fn structured_output_support(&self) -> crate::structured_output::StructuredOutputSupport {
+        self.inner.structured_output_support()
+    }
+
     /// P1-1：OpenAI 兼容端点动态模型目录刷新（委托内部 OpenAiProvider）
     async fn list_models(&self) -> ModelResult<Vec<String>> {
         self.inner.list_models().await
@@ -1041,6 +1103,11 @@ impl ModelProvider for QwenProvider {
 
     fn provider_type(&self) -> ProviderType {
         ProviderType::Qwen
+    }
+
+    /// 结构化输出能力跟着内部 OpenAiProvider 走
+    fn structured_output_support(&self) -> crate::structured_output::StructuredOutputSupport {
+        self.inner.structured_output_support()
     }
 
     /// P1-1：OpenAI 兼容端点动态模型目录刷新（委托内部 OpenAiProvider）
@@ -1093,6 +1160,11 @@ impl ModelProvider for ZhipuProvider {
         ProviderType::Zhipu
     }
 
+    /// 结构化输出能力跟着内部 OpenAiProvider 走
+    fn structured_output_support(&self) -> crate::structured_output::StructuredOutputSupport {
+        self.inner.structured_output_support()
+    }
+
     /// P1-1：OpenAI 兼容端点动态模型目录刷新（委托内部 OpenAiProvider）
     async fn list_models(&self) -> ModelResult<Vec<String>> {
         self.inner.list_models().await
@@ -1141,6 +1213,11 @@ impl ModelProvider for OpenRouterProvider {
 
     fn provider_type(&self) -> ProviderType {
         ProviderType::OpenRouter
+    }
+
+    /// 结构化输出能力跟着内部 OpenAiProvider 走（OpenRouter 透传 response_format）
+    fn structured_output_support(&self) -> crate::structured_output::StructuredOutputSupport {
+        self.inner.structured_output_support()
     }
 
     /// OpenRouter 统一接受 `reasoning_effort`（按模型能力透传）；
@@ -1199,6 +1276,11 @@ impl ModelProvider for GroqProvider {
         ProviderType::Groq
     }
 
+    /// 结构化输出能力跟着内部 OpenAiProvider 走（Groq 只接受 json_object）
+    fn structured_output_support(&self) -> crate::structured_output::StructuredOutputSupport {
+        self.inner.structured_output_support()
+    }
+
     /// P1-1：OpenAI 兼容端点动态模型目录刷新（委托内部 OpenAiProvider）
     async fn list_models(&self) -> ModelResult<Vec<String>> {
         self.inner.list_models().await
@@ -1247,6 +1329,11 @@ impl ModelProvider for OllamaProvider {
 
     fn provider_type(&self) -> ProviderType {
         ProviderType::Ollama
+    }
+
+    /// 结构化输出能力跟着内部 OpenAiProvider 走（Ollama 新版支持 json 格式）
+    fn structured_output_support(&self) -> crate::structured_output::StructuredOutputSupport {
+        self.inner.structured_output_support()
     }
 
     /// P1-1：Ollama 兼容端点动态模型目录刷新（委托内部 OpenAiProvider 的 /v1/models）
@@ -1385,6 +1472,110 @@ mod tests {
         assert_eq!(
             p.build_request_body(&req, true)["prompt_cache_key"],
             "session-key"
+        );
+    }
+
+    /// 默认路径（未设置 structured_output）请求体必须**不含** `response_format`：
+    /// 这是「默认行为保持现状、wire 字节不变」的硬约束。
+    #[test]
+    fn body_omits_response_format_when_structured_output_unset() {
+        let p = OpenAiProvider::new(cfg("https://api.openai.com/v1", &[])).unwrap();
+        let req = ChatRequest::new("m1", vec![ChatMessage::user("hi")]);
+        assert!(p
+            .build_request_body(&req, false)
+            .get("response_format")
+            .is_none());
+        assert!(p
+            .build_request_body(&req, true)
+            .get("response_format")
+            .is_none());
+    }
+
+    /// 开启 JSON 模式后，请求体必须带 `response_format`，且流式/非流式同口径。
+    #[test]
+    fn body_carries_response_format_when_json_mode_enabled() {
+        let p = OpenAiProvider::new(cfg("https://api.deepseek.com/v1", &[])).unwrap();
+        let req = ChatRequest::new("m1", vec![ChatMessage::user("hi")])
+            .with_structured_output(crate::structured_output::StructuredOutputConfig::json());
+
+        let plain = p.build_request_body(&req, false);
+        assert_eq!(plain["response_format"]["type"], "json_object");
+        let stream = p.build_request_body(&req, true);
+        assert_eq!(stream["response_format"]["type"], "json_object");
+    }
+
+    /// JSON Schema 模式：官方 OpenAI 档位支持，`json_schema` 字段原样透传。
+    #[test]
+    fn body_carries_json_schema_for_official_openai() {
+        let p = OpenAiProvider::new(cfg("https://api.openai.com/v1", &[])).unwrap();
+        let schema = crate::structured_output::StructuredOutputConfig::with_schema(
+            crate::structured_output::JsonSchemaDefinition {
+                name: "verdict".to_string(),
+                description: String::new(),
+                strict: true,
+                schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {"ok": {"type": "boolean"}},
+                    "required": ["ok"],
+                    "additionalProperties": false,
+                }),
+            },
+        );
+        let req =
+            ChatRequest::new("m1", vec![ChatMessage::user("hi")]).with_structured_output(schema);
+        let body = p.build_request_body(&req, false);
+        assert_eq!(body["response_format"]["type"], "json_schema");
+        assert_eq!(body["response_format"]["json_schema"]["name"], "verdict");
+        assert_eq!(body["response_format"]["json_schema"]["strict"], true);
+    }
+
+    /// 越档请求必须在**发送前**报 `UnsupportedFeature`，而不是静默丢掉约束。
+    #[test]
+    fn json_schema_on_non_schema_endpoint_is_rejected_before_send() {
+        let p = OpenAiProvider::new(cfg("https://api.deepseek.com/v1", &[])).unwrap();
+        let schema = crate::structured_output::StructuredOutputConfig::with_schema(
+            crate::structured_output::JsonSchemaDefinition {
+                name: "verdict".to_string(),
+                description: String::new(),
+                strict: true,
+                schema: serde_json::json!({"type": "object"}),
+            },
+        );
+        let req =
+            ChatRequest::new("m1", vec![ChatMessage::user("hi")]).with_structured_output(schema);
+        let err = p
+            .ensure_structured_output_supported(&req)
+            .expect_err("只支持 json_object 的端点必须拒绝 JSON Schema 约束");
+        assert!(
+            matches!(err, ModelError::UnsupportedFeature(_)),
+            "越档错误必须是 UnsupportedFeature，实际: {err:?}"
+        );
+        // 不越档（JSON 模式）时放行
+        let ok_req = ChatRequest::new("m1", vec![ChatMessage::user("hi")])
+            .with_structured_output(crate::structured_output::StructuredOutputConfig::json());
+        assert!(p.ensure_structured_output_supported(&ok_req).is_ok());
+    }
+
+    /// OpenAI 兼容子类必须把内部能力档位透出去，否则上层（如 Goal Gate）
+    /// 会在「provider 自报支持」这一步拿到默认的 `None` 而静默降级。
+    #[test]
+    fn openai_compatible_subclasses_delegate_structured_output_support() {
+        let c = cfg("https://api.deepseek.com/v1", &[]);
+        assert_eq!(
+            DeepSeekProvider::new(c.clone())
+                .unwrap()
+                .structured_output_support(),
+            crate::structured_output::StructuredOutputSupport::Json
+        );
+        assert_eq!(
+            QwenProvider::new(c.clone())
+                .unwrap()
+                .structured_output_support(),
+            crate::structured_output::StructuredOutputSupport::Json
+        );
+        assert_eq!(
+            OllamaProvider::new(c).unwrap().structured_output_support(),
+            crate::structured_output::StructuredOutputSupport::Json
         );
     }
 }

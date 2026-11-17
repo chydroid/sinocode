@@ -345,6 +345,20 @@ impl GeminiProvider {
             }
         }
 
+        // 结构化输出：Gemini 用 `generationConfig.responseMimeType` /
+        // `responseSchema` 表达约束。默认 `None` 时不写任何字段，请求体字节不变。
+        if let Some(structured) = request.structured_output.as_ref() {
+            if let Some(fragment) =
+                crate::structured_output::build_gemini_response_config(structured)
+            {
+                if let Some(map) = fragment.as_object() {
+                    for (key, value) in map {
+                        gen_config[key] = value.clone();
+                    }
+                }
+            }
+        }
+
         if gen_config.as_object().is_none_or(|o| o.is_empty()) {
             // 不发送空的 generationConfig
         } else {
@@ -532,6 +546,7 @@ impl GeminiProvider {
 #[async_trait]
 impl ModelProvider for GeminiProvider {
     async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        self.ensure_structured_output_supported(&request)?;
         let url = self.build_url(&request.model, false);
 
         let body = self.build_request_body(&request);
@@ -570,6 +585,7 @@ impl ModelProvider for GeminiProvider {
         request: ChatRequest,
     ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
     {
+        self.ensure_structured_output_supported(&request)?;
         let url = self.build_url(&request.model, true);
 
         let body = self.build_request_body(&request);
@@ -604,6 +620,13 @@ impl ModelProvider for GeminiProvider {
 
     fn provider_type(&self) -> ProviderType {
         ProviderType::Gemini
+    }
+
+    /// Gemini 原生支持 `generationConfig.responseMimeType` +
+    /// `responseSchema`（JSON Schema 子集，写入前由
+    /// `build_gemini_response_config` 剔除不识别关键字）。
+    fn structured_output_support(&self) -> crate::structured_output::StructuredOutputSupport {
+        crate::structured_output::StructuredOutputSupport::JsonSchema
     }
 
     fn config(&self) -> &ProviderConfig {
@@ -907,5 +930,80 @@ impl Stream for GeminiSseStream {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn provider() -> GeminiProvider {
+        GeminiProvider::new(ProviderConfig::gemini("test-key")).unwrap()
+    }
+
+    fn request() -> ChatRequest {
+        ChatRequest::new("gemini-2.5-pro", vec![ChatMessage::user("输出 JSON")])
+    }
+
+    /// 默认路径不得出现结构化输出字段：wire 字节与旧版一致。
+    #[test]
+    fn body_omits_structured_output_when_unset() {
+        let body = provider().build_request_body(&request());
+        assert!(
+            body.get("generationConfig")
+                .and_then(|g| g.get("responseMimeType"))
+                .is_none(),
+            "未设置约束时不应写 responseMimeType: {body}"
+        );
+    }
+
+    /// JSON 模式写入 `generationConfig.responseMimeType`。
+    #[test]
+    fn body_carries_response_mime_type_in_json_mode() {
+        let req = request()
+            .with_structured_output(crate::structured_output::StructuredOutputConfig::json());
+        let body = provider().build_request_body(&req);
+        assert_eq!(
+            body["generationConfig"]["responseMimeType"],
+            "application/json"
+        );
+    }
+
+    /// JSON Schema 模式写入 `responseSchema`，并剔除 Gemini 不识别的关键字。
+    #[test]
+    fn body_carries_sanitized_response_schema() {
+        let config = crate::structured_output::StructuredOutputConfig::with_schema(
+            crate::structured_output::JsonSchemaDefinition {
+                name: "verdict".to_string(),
+                description: String::new(),
+                strict: false,
+                schema: serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {"ok": {"type": "boolean"}},
+                    "additionalProperties": false,
+                }),
+            },
+        );
+        let body = provider().build_request_body(&request().with_structured_output(config));
+        let schema = &body["generationConfig"]["responseSchema"];
+        assert_eq!(schema["type"], "object");
+        assert!(
+            schema.get("$schema").is_none(),
+            "Gemini 不接受 $schema，必须剔除"
+        );
+        assert!(
+            schema.get("additionalProperties").is_none(),
+            "Gemini 不接受 additionalProperties，必须剔除"
+        );
+    }
+
+    /// Gemini 自报支持 JSON Schema 档位（否则上层不会附约束）。
+    #[test]
+    fn declares_json_schema_support() {
+        assert_eq!(
+            provider().structured_output_support(),
+            crate::structured_output::StructuredOutputSupport::JsonSchema
+        );
     }
 }

@@ -3,6 +3,9 @@
 // =============================================================================
 
 use super::*;
+use sinocode_models::structured_output::{
+    StructuredOutputConfig, StructuredOutputParser, StructuredOutputSupport,
+};
 
 /// 收尾仲裁的最大次数（每个用户轮次，与 Goal Gate 共用 react 计数器）
 ///
@@ -920,7 +923,19 @@ impl AgentLoop {
             .goal_judge_model
             .clone()
             .unwrap_or_else(|| self.provider.default_model().to_string());
-        let request = ChatRequest::new(model.clone(), vec![ChatMessage::user(prompt)]);
+        let mut request = ChatRequest::new(model.clone(), vec![ChatMessage::user(prompt)]);
+
+        // 结构化输出约束：judge 的 prompt 明确要求 JSON，因此这里请求 JSON 模式。
+        // 只有 provider 自报支持时才附带约束——不支持时保持原有请求字节（judge
+        // 不能因为一个可选约束而整体失败，那会让 Goal Gate 退化成纯启发式）。
+        let structured_config =
+            if self.provider.structured_output_support() >= StructuredOutputSupport::Json {
+                let config = StructuredOutputConfig::json();
+                request = request.with_structured_output(config.clone());
+                Some(config)
+            } else {
+                None
+            };
 
         debug!("Goal Gate Judge 调用模型: {}", model);
         match self.provider.chat(request).await {
@@ -933,6 +948,17 @@ impl AgentLoop {
                     .next()
                     .map(|c| c.message.content.as_text())
                     .unwrap_or_default();
+                // 只读校验：不改写 judge 文本、不重试；失败只做可观测记录，
+                // 判定仍走 `parse_judge_response`（保持既有降级语义）。
+                if let Some(config) = structured_config.as_ref() {
+                    let validation = StructuredOutputParser::new(config.clone()).parse(&judge_text);
+                    if !validation.valid {
+                        warn!(
+                            "Goal Gate Judge 输出不满足结构化约束（只读校验，不改写）: {:?}",
+                            validation.errors
+                        );
+                    }
+                }
                 let judged = GoalEvaluator::parse_judge_response(&judge_text);
                 if judged.is_none() {
                     warn!("Goal Gate Judge 响应解析失败，降级处理");

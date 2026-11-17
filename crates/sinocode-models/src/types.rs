@@ -717,6 +717,15 @@ pub struct ChatRequest {
     /// 不参与序列化。
     #[serde(skip)]
     pub prompt_cache_key: Option<String>,
+
+    /// 结构化输出约束（JSON / JSON Schema）
+    ///
+    /// 仅在调用方显式设置时才有值；provider 只有在
+    /// `structured_output_support()` 允许该档位时才会写进请求体，否则返回
+    /// `UnsupportedFeature`（显式降级，不静默忽略）。默认 `None` 时
+    /// 请求体字节与旧版完全一致。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<crate::structured_output::StructuredOutputConfig>,
 }
 
 impl ChatRequest {
@@ -767,7 +776,17 @@ impl ChatRequest {
             reasoning_effort: None,
             cancel_token: None,
             prompt_cache_key: None,
+            structured_output: None,
         }
+    }
+
+    /// 设置结构化输出约束（provider 不支持时会在发送前显式报错）
+    pub fn with_structured_output(
+        mut self,
+        config: crate::structured_output::StructuredOutputConfig,
+    ) -> Self {
+        self.structured_output = Some(config);
+        self
     }
 
     /// 设置缓存路由键（会话稳定键；provider 层按三档门控决定是否发送）

@@ -822,6 +822,26 @@ pub trait ModelProvider: Send + Sync {
         false
     }
 
+    /// provider 对结构化输出的支持档位（逐家声明，默认不支持）。
+    ///
+    /// 携带 `request.structured_output` 的请求只有在档位覆盖该模式时才会被写进
+    /// wire；否则 provider 必须在发送前返回 `UnsupportedFeature`，不得静默丢弃约束。
+    fn structured_output_support(&self) -> crate::structured_output::StructuredOutputSupport {
+        crate::structured_output::StructuredOutputSupport::None
+    }
+
+    /// 入口校验：请求携带的结构化输出约束必须落在本 provider 档位内。
+    ///
+    /// 越档时返回 `UnsupportedFeature`（发送前即失败），绝不静默丢弃约束——
+    /// 静默丢弃会让调用方以为拿到了受约束的输出。
+    fn ensure_structured_output_supported(&self, request: &ChatRequest) -> ModelResult<()> {
+        crate::structured_output::ensure_supported(
+            self.structured_output_support(),
+            request.structured_output.as_ref(),
+        )
+        .map_err(ModelError::UnsupportedFeature)
+    }
+
     /// 获取上下文窗口大小
     fn context_window(&self) -> usize {
         self.config().max_context_window

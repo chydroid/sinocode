@@ -830,6 +830,8 @@ impl AgentLoop {
                     cancel_token: Some(self.cancellation_token.clone()),
                     // 续传重建的请求同样携带会话稳定缓存路由键（沿用原请求的键）
                     prompt_cache_key: request.prompt_cache_key.clone(),
+                    // 续传是同一轮请求的重建，结构化输出约束必须一并沿用
+                    structured_output: request.structured_output.clone(),
                 }
             };
 

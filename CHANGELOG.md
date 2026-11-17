@@ -8,6 +8,44 @@
 
 ## [未发布]
 
+### 结构化输出（JSON / JSON Schema）接线：从零引用死代码变为可用能力
+
+**问题证据**：`crates/sinocode-models/src/structured_output.rs`（829 行）此前全仓只有
+`lib.rs` 的 `pub mod` / `pub use` 与自身测试引用，登记在
+`scripts/wiring-baseline.json`；`docs/pi-benchmark-deep-dive-2026-10-24.md:1622`
+记录「structured_output 无调用」。同时旧实现的 `fix_json_errors` 用全局正则
+`,\s*(\}|\])` 修尾随逗号，**不区分字符串内外**：`{"s": "a,}", "n": 1,}` 会被改成
+`{"s": "a}", "n": 1}`——仍是合法 JSON，`parse` 返回 `valid: true`，但数据已被
+静默破坏。
+
+**改动**：
+
+- `structured_output.rs` 重写（829 → 596 行）：自动修复只删除**字符串之外**的尾随
+  逗号且修复结果必须仍为合法 JSON，否则判失败；Schema 校验委托 `jsonschema` crate，
+  删除手写子集；不注入 prompt、不改写响应、不重试（只读校验）。
+- `ChatRequest` 新增 `structured_output: Option<StructuredOutputConfig>`（默认
+  `None`，协议 wire 字节不变）与 `with_structured_output` builder。
+- `ModelProvider` 新增 `structured_output_support()`（默认 `None`）与
+  `ensure_structured_output_supported()`：**越档请求在发送前显式报
+  `UnsupportedFeature`**，杜绝「静默丢约束后照常发送」。
+- OpenAI 兼容族：官方 `api.openai.com` 声明 `JsonSchema`，其余兼容端点保守声明
+  `Json`；`build_request_body`（`chat` / `chat_stream` 共用）只在档位覆盖时写
+  `response_format`。DeepSeek / Qwen / Zhipu / OpenRouter / Groq / Ollama 委托内部
+  `OpenAiProvider`。
+- Gemini：声明 `JsonSchema`，写入 `generationConfig.responseMimeType` /
+  `responseSchema`，写入前剔除 Gemini 不识别的关键字（`$schema` /
+  `additionalProperties`）；两个入口同样过能力校验。
+- Anthropic：Messages API 无 `response_format` 等价物，`chat` / `chat_stream`
+  对携带约束的请求显式报 `UnsupportedFeature`。
+- 真实生产调用点：`goal_gate.rs` 的 judge 调用按 provider 档位附 JSON 约束，并用
+  `StructuredOutputParser` 做只读校验（失败只 warn，判定仍走既有降级语义）。
+- 门禁：`scripts/check-wiring.ps1` 新增 4 条契约（三家入口能力校验 / OpenAI 与
+  Gemini 请求体注入 / goal gate 生产请求方），`structured_output` 已从零引用基线移除。
+
+**验证**：`cargo test -p sinocode-models --lib`（400 passed，含新增 OpenAI 8 例、
+Gemini 4 例、Anthropic 2 例）；`pwsh ./scripts/check-wiring.ps1`（54 条契约 0 失败，
+基线 29 项与实测 29 项一致）。
+
 ### 自定义命令模板参数语义对齐 Pi（不新建平行模块）
 
 **核实结论**：Pi `prompt-templates.md` 与存活实现 `crates/sinocode-plugins/src/commands.rs`

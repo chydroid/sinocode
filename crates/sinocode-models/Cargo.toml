@@ -27,6 +27,9 @@ serde_json = { workspace = true }
 # 正则表达式
 regex = { workspace = true }
 
+# JSON Schema 校验（结构化输出）
+jsonschema = "0.18"
+
 # 错误处理
 thiserror = { workspace = true }
 anyhow = { workspace = true }

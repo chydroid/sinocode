@@ -71,8 +71,8 @@ pub use embedding::{
 
 // 重新导出结构化输出相关类型
 pub use structured_output::{
-    build_format_instruction, build_response_format, extract_json_from_text, JsonSchemaDefinition,
-    StructuredOutputConfig, StructuredOutputMode, StructuredOutputParser, ValidationResult,
+    build_response_format, extract_json_from_text, JsonSchemaDefinition, StructuredOutputConfig,
+    StructuredOutputMode, StructuredOutputParser, ValidationResult,
 };
 
 // ONNX Embedder（仅在启用 onnx-embedding feature 时可用）

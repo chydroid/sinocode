@@ -25,7 +25,6 @@
   "crates/sinocode-core/src/task/mod.rs::sink",
   "crates/sinocode-evals/src/lib.rs::runner",
   "crates/sinocode-evals/src/lib.rs::tasks",
-  "crates/sinocode-models/src/lib.rs::structured_output",
   "crates/sinocode-plugins/src/lib.rs::dependency",
   "crates/sinocode-plugins/src/lib.rs::import_config",
   "crates/sinocode-sandbox/src/lib.rs::approval_queue"
