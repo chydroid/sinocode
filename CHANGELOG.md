@@ -8,6 +8,27 @@
 
 ## [未发布]
 
+### 自定义命令模板参数语义对齐 Pi（不新建平行模块）
+
+**核实结论**：Pi `prompt-templates.md` 与存活实现 `crates/sinocode-plugins/src/commands.rs`
+（已接入 CLI `cli/src/slash/mod.rs` 与 GUI `gui/src-tauri/src/commands/chat.rs`）基本重叠：
+目录加载、YAML frontmatter、`$ARGUMENTS` 展开都在。唯一真实差距是参数分词与切片。
+早期为对齐 Pi 建的平行模块 `prompt_templates.rs` 已于 v1.0.416 删除（重复实现），
+本次按旧结论「位置参数加到活的 `commands.rs`」补齐，**不复活第二个模块**。
+
+**改动**（`commands.rs`）：
+
+- `$1..$9` / `${N}` 改为 **shell 风格引号分词**：引号只在参数开头生效，词中撇号
+  保持文本（`doesn't` 不进入引用态）；引号内 `\"` / `\'` 保留对应引号；未闭合引号
+  按文本保留。
+- 新增 `${@:-默认}`（全部参数为空时取默认）、`${@:N}` / `${@:N:L}` 切片。
+- `$ARGUMENTS` / `$@` 仍原样展开（生态兼容，不重新分词）。
+- 未知 `$` 形态原样保留的既有语义不变。
+
+**验证**：`cargo fmt --all -- --check`；`cargo test -p sinocode-plugins`
+（276 单测含新增 `quoted_arguments_are_split_like_pi` / `at_slice_and_default_forms`，
+集成测试全过）。
+
 ### GUI 流式工具参数预览：大参数工具不再等整段 JSON 收完才出现卡片
 
 **缺口证据**：core 早就发 `AgentStreamEvent::ToolCallDelta`（`stream_inference.rs`），

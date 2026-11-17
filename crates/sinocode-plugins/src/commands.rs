@@ -132,11 +132,16 @@ impl CustomCommand {
 
     /// 渲染 prompt，展开参数占位符
     ///
-    /// 支持的形态（§7.5 补齐项；此前只有 `$ARGUMENTS`）：
-    /// - `$ARGUMENTS` / `$@`：整个参数串原样展开（生态兼容，保留）
-    /// - `$1`..`$9`：第 N 个参数（按空白分词），缺位展开为空串
+    /// 支持的形态（§7.5 补齐项；2026-11-17 对齐 Pi `prompt-templates.md`）：
+    /// - `$ARGUMENTS` / `$@`：整个参数串原样展开（Claude Code 生态兼容，保留空格）
+    /// - `$1`..`$9`：第 N 个参数，**按 shell 风格引号分词**，缺位展开为空串
     /// - `${N}`：同 `$N`
     /// - `${N:-默认}`：第 N 个参数缺位时用默认值
+    /// - `${@:-默认}`：全部参数（以空格连接），为空时用默认值
+    /// - `${@:N}` / `${@:N:L}`：从第 N 个参数起的全部 / L 个参数
+    ///
+    /// 引号规则同 Pi：引号只在参数开头生效，词中撇号保持文本；引号内的
+    /// `\` 后跟同种引号时保留该引号，其它反斜杠原样；未闭合引号按文本保留。
     ///
     /// 其余 `$` 开头的内容原样保留（不吞用户的字面美元符）。
     pub fn render_prompt(&self, args: &str) -> String {
@@ -208,8 +213,13 @@ fn tools_into_list(value: &serde_yaml::Value) -> Vec<String> {
 /// 手写单遍扫描（不用 regex）：模式集合小且互不歧义，扫描器比正则更可
 /// 审计。`$` 后不匹配任何已知模式时原样保留。
 fn expand_parameters(template: &str, args: &str) -> String {
-    let words: Vec<&str> = args.split_whitespace().collect();
-    let nth = |n: usize| words.get(n.wrapping_sub(1)).copied().unwrap_or("");
+    let words = split_args(args);
+    let nth = |n: usize| {
+        words
+            .get(n.wrapping_sub(1))
+            .map(String::as_str)
+            .unwrap_or("")
+    };
 
     let mut out = String::with_capacity(template.len() + args.len());
     let bytes = template.as_bytes();
@@ -231,6 +241,12 @@ fn expand_parameters(template: &str, args: &str) -> String {
             i += 2;
         } else if let Some(rel_end) = template[i..].find('}') {
             let inner = &template[i + 2..i + rel_end]; // 跳过 "${"
+                                                       // `${@...}`：Pi 语义的「全部参数 / 切片 / 默认值」
+            if let Some(expanded) = expand_at_forms(inner, &words) {
+                out.push_str(&expanded);
+                i += rel_end + 1;
+                continue;
+            }
             if let Some((num_part, default)) = inner.split_once(":-") {
                 if let Ok(n) = num_part.parse::<usize>() {
                     let word = nth(n);
@@ -275,6 +291,101 @@ fn utf8_char_len(first: u8) -> usize {
         0xE0..=0xEF => 3,
         _ => 4,
     }
+}
+
+/// 按 shell 风格切分参数（对齐 Pi `prompt-templates.md`）
+///
+/// - 空白分隔参数；
+/// - 引号只在**参数开头**生效，词中的撇号保持文本（`doesn't` 不进入引用态）；
+/// - 双引号内 `\"` / 单引号内 `\'` 保留对应引号，其它反斜杠原样；
+/// - 未闭合引号按文本保留（引号字符留在参数开头）。
+fn split_args(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_arg = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == '\\' {
+                    // 只吞咽「同种引号」前的反斜杠，其它反斜杠原样保留
+                    if chars.peek() == Some(&q) {
+                        current.push(q);
+                        chars.next();
+                    } else {
+                        current.push(c);
+                    }
+                } else if c == q {
+                    quote = None;
+                } else {
+                    current.push(c);
+                }
+            }
+            None => {
+                if c.is_whitespace() {
+                    if in_arg {
+                        args.push(std::mem::take(&mut current));
+                        in_arg = false;
+                    }
+                } else if (c == '"' || c == '\'') && !in_arg {
+                    quote = Some(c);
+                    in_arg = true;
+                } else {
+                    current.push(c);
+                    in_arg = true;
+                }
+            }
+        }
+    }
+
+    if let Some(q) = quote {
+        // 未闭合引号：把引号字符放回参数开头，按文本保留
+        current.insert(0, q);
+    }
+    if in_arg {
+        args.push(current);
+    }
+    args
+}
+
+/// `${@...}` 形态的展开（对齐 Pi：全部参数 / 默认值 / 切片）
+///
+/// 支持 `${@:-默认}`、`${@:N}`、`${@:N:L}`；其它形态返回 `None` 交给
+/// 调用方按「未知形态原样保留」处理。N 从 1 开始计数。
+fn expand_at_forms(inner: &str, words: &[String]) -> Option<String> {
+    let rest = inner.strip_prefix('@')?;
+    if let Some(default) = rest.strip_prefix(":-") {
+        return Some(if words.is_empty() {
+            default.to_string()
+        } else {
+            words.join(" ")
+        });
+    }
+    let spec = rest.strip_prefix(':')?;
+    let (start_part, len_part) = match spec.split_once(':') {
+        Some((s, l)) => (s, Some(l)),
+        None => (spec, None),
+    };
+    let start: usize = start_part.parse().ok()?;
+    if start == 0 {
+        return Some(String::new());
+    }
+    let from = start - 1;
+    let selected: Vec<&str> = match len_part {
+        Some(l) => {
+            let len: usize = l.parse().ok()?;
+            words
+                .iter()
+                .skip(from)
+                .take(len)
+                .map(String::as_str)
+                .collect()
+        }
+        None => words.iter().skip(from).map(String::as_str).collect(),
+    };
+    Some(selected.join(" "))
 }
 
 /// 解析 YAML frontmatter
@@ -499,6 +610,36 @@ mod tests {
         assert_eq!(expand("env ${PATH}", ""), "env ${PATH}");
         // 中文与 $ 混排不丢字符
         assert_eq!(expand("$1 与 $2 中文", "甲 乙"), "甲 与 乙 中文");
+    }
+
+    #[test]
+    fn quoted_arguments_are_split_like_pi() {
+        assert_eq!(
+            expand("$1|$2", "\"API compatibility\" fast"),
+            "API compatibility|fast"
+        );
+        // 引号内转义同种引号：保留引号、不结束引用
+        assert_eq!(
+            expand("$1", "\"the \\\"fast\\\" path\""),
+            "the \"fast\" path"
+        );
+        // 词中撇号保持文本（不在参数开头，不进入引用态）
+        assert_eq!(expand("$1|$2", "doesn't work"), "doesn't|work");
+        // 未闭合引号按文本保留（引号留在参数开头）
+        assert_eq!(expand("$1", "\"unclosed arg"), "\"unclosed arg");
+        assert_eq!(expand("$1|$2", "'a b' c"), "a b|c");
+    }
+
+    #[test]
+    fn at_slice_and_default_forms() {
+        assert_eq!(expand("${@:-默认}", ""), "默认");
+        assert_eq!(expand("${@:-默认}", "a b"), "a b");
+        assert_eq!(expand("${@:2}", "a b c"), "b c");
+        assert_eq!(expand("${@:2:2}", "a b c d"), "b c");
+        assert_eq!(expand("${@:2:0}", "a b"), "");
+        assert_eq!(expand("${@:9}", "a b"), "");
+        // 切片按引号分词后的参数计数
+        assert_eq!(expand("${@:2}", "\"a b\" c"), "c");
     }
 
     // ── §7.5 补齐项：frontmatter 真 YAML ──
