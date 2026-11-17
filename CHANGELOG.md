@@ -6,6 +6,26 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.581] — 2026-11-17
+
+### 自动更新 staging 落盘不阻塞 async 执行器
+
+- **背景**：v1.0.580 新增的「打开期间自动更新」在 `stage_pending_update` 里把下载、
+  SHA256 校验、zip 解包（15MB 约 1-3s）、写元数据全部串在 async 函数中同步执行；
+  解包与落盘这段同步盘 I/O 会阻塞 tokio 执行器上的其它任务（违反 `AGENTS.md` §5
+  「避免在 async 执行器上做同步阻塞 I/O」）。
+- **改法**：网络 I/O（下载 zip / 下载 SHA256 校验和）留在 async；抽出
+  `stage_files_blocking`（SHA256 校验 → 建 staging 目录 → 解包/落位 → 写
+  `version.txt` / `source_exe.txt`），经 `tokio::task::spawn_blocking` 调度并在
+  `.await` 处 join。清理语义（校验失败删临时文件、解包失败删目录、缺主程序报错）
+  与重跑幂等保持不变，纯执行模型优化、无行为变化。
+
+### 文档勘误
+
+- 更正 v1.0.579 段对 `/branch` 归一行的描述：原写「修复别名静默失败」，实为
+  防御性完备化——`Branch` 在当前 `slash_commands.rs` 中仅有规范名、无别名，
+  `/branch` 本就命中 `"/branch"` 执行臂，补该归一行对现有行为无影响。
+
 ## [1.0.580] — 2026-11-17
 
 ### TUI / REPL 打开期间自动更新（周期检查 + 自动安装 + 重启应用）
