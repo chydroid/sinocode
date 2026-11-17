@@ -67,6 +67,7 @@ const zhCN = {
   "chat.tool.retried": "已重试成功",
   "chat.tool.interrupted": "已中断",
   "chat.tool.input": "输入:",
+  "chat.tool.streaming_args": "参数生成中",
 
   // ask_user 交互卡片
   "chat.ask_user.title": "需要你确认",

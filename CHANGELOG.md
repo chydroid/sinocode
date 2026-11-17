@@ -8,6 +8,36 @@
 
 ## [未发布]
 
+### GUI 流式工具参数预览：大参数工具不再等整段 JSON 收完才出现卡片
+
+**缺口证据**：core 早就发 `AgentStreamEvent::ToolCallDelta`（`stream_inference.rs`），
+但该能力默认关闭（`agent/mod.rs:1915-1920`），全仓只有 TUI 打开
+（`tui/engine_adapter.rs:485`）。GUI 侧既没有开启，前端也没有对应事件类型——用户写
+`write_file` / `edit_file` 这类大参数工具时，模型还在吐参数，界面却一片空白，直到
+`tool_call_started` 才突然出现卡片。ZCode 对应设计见
+`docs/streaming-tool-input-preview.md` 与 `docs/performance/streaming-tool-input-backpressure.md`。
+
+**改动**：
+
+- `gui/src-tauri/src/commands/chat.rs`：`agent_config.emit_tool_call_delta = true`；
+  事件循环按 `index` 在 100ms 窗口内合并片段（拼接语义不变、零丢失），非增量事件到达前
+  先冲刷，通道关闭/排空模式也冲刷，避免尾片段丢失。
+- 前端 `tool_call_delta` 事件类型与映射（`useAgent.ts`、`types/index.ts`）；
+  `chatTransformers.appendEvents` 建「调用中」预览卡（`streamIndex`/`streamingArgs`），
+  **只拼接不解析**（逐 delta 重解析累计 JSON 是 O(n²)）；`tool_call_started` 就地升级为
+  权威参数（覆盖半截 JSON，不产生第二张卡，`ask_user` 复用同一位置）；
+  `finalizeFinishedTurn` 把断流遗留的预览卡标 `interrupted`。
+- 卡片显示「参数生成中 · 已生成字符数」+ 末尾 160 字符。
+- 接线契约新增 `gui-tool-call-delta`（needle `emit_tool_call_delta = true`）。
+- 方案与候选清单见 `docs/improvement-plan-2026-11-17.md`。
+
+**边界**：预览阶段不执行任何工具、不落盘（`should_persist=false`）、不进入压缩/重放；
+`tool_call_started` 仍携带权威完整参数，权限检查与执行时机不变。
+
+**验证**：`npm run typecheck`；`chatTransformers.test.ts` 160 用例（新增 4 条）；
+`cargo check` / `cargo clippy -D warnings`；`check-wiring.ps1`；全量 `cargo test` /
+`npm run test`。
+
 ### 自动更新链路修复：v1.0.580/581 的自动安装在真实发布附件下从未成功过
 
 对 v1.0.579–581 改动的复查发现 updater 三个叠加缺陷（goal gate 批次豁免、

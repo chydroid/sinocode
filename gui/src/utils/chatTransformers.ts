@@ -84,6 +84,11 @@ export type ToolCallDisplayItem = {
     total: number;
     action?: { name: string; action: string };
   };
+  /** 流式参数预览：ToolCallDelta 的 index（仅 tool_call_started 前存在）。
+   *  多个并行工具调用的片段可交错到达，靠它归属到各自卡片；started 后清除。 */
+  streamIndex?: number;
+  /** true = 参数仍在流式生成中（卡片显示"调用中"预览），tool_call_started 到达后清除。 */
+  streamingArgs?: boolean;
 };
 
 export type AskUserKind = "select" | "confirm" | "input" | "editor";
@@ -1307,27 +1312,123 @@ export function appendEvents(
         }
         break;
       }
+      // 流式工具参数预览（GUI 开启 emit_tool_call_delta）：模型还没吐完参数就先建
+      // 一张「调用中」卡片，参数按片段追加。**只拼接不解析**——ZCode 的事故记录
+      // （docs/performance/streaming-tool-input-backpressure.md）指出每个 delta 上
+      // 重解析累计 JSON 是 O(n²)；这里等 tool_call_started 的权威完整参数到达才解析。
+      case "tool_call_delta": {
+        const di = event.index;
+        if (typeof di !== "number") break;
+        const frag = event.arguments || "";
+        const deltaName = event.name || "";
+        let target = -1;
+        for (let i = newItems.length - 1; i >= 0; i--) {
+          const it = newItems[i];
+          if (it.type === "tool_call" && it.streamIndex === di && it.status === "running") {
+            target = i;
+            break;
+          }
+        }
+        if (target < 0) {
+          newItems.push({
+            type: "tool_call",
+            call_id: event.id || `delta-${di}`,
+            tool_name: deltaName,
+            tool_args: frag,
+            status: "running",
+            startedAt: Date.now(),
+            streamIndex: di,
+            streamingArgs: true,
+          });
+        } else {
+          const it = newItems[target] as ToolCallDisplayItem;
+          const prevArgs = typeof it.tool_args === "string" ? it.tool_args : "";
+          newItems[target] = {
+            ...it,
+            call_id: event.id || it.call_id,
+            tool_name: deltaName || it.tool_name,
+            tool_args: prevArgs + frag,
+            streamingArgs: true,
+          };
+        }
+        break;
+      }
       case "tool_call_started": {
         flushStreaming();
         sawToolCall = true;
         const toolName = event.tool_name || "";
         const callId = event.call_id || "";
+        // 流式预览卡已存在（tool_call_delta 比 started 先到）：就地升级为权威参数，
+        // 不新增第二张卡。先按 call_id 精确匹配（首片 delta 通常已带 id），
+        // 匹配不到再按 tool_name 兜底。
+        let previewIdx = -1;
+        for (let i = newItems.length - 1; i >= 0; i--) {
+          const it = newItems[i];
+          if (it.type !== "tool_call" || it.streamingArgs !== true) continue;
+          if (callId && it.call_id === callId) {
+            previewIdx = i;
+            break;
+          }
+        }
+        if (previewIdx < 0) {
+          for (let i = newItems.length - 1; i >= 0; i--) {
+            const it = newItems[i];
+            if (
+              it.type === "tool_call" &&
+              it.streamingArgs === true &&
+              (!it.tool_name || it.tool_name === toolName)
+            ) {
+              previewIdx = i;
+              break;
+            }
+          }
+        }
         if (toolName === "ask_user") {
           // ask_user 渲染为交互式提问卡片（含选项按钮），不再显示普通工具调用卡片
           const { question, options, kind, placeholder, submissionSchema } = parseAskUserArgs(
             (event as any).tool_args ?? (event as any).arguments
           );
-          toolIdx.set(callId, newItems.length);
-          newItems.push({
-            type: "ask_user",
-            call_id: callId,
-            question,
-            options,
-            kind,
-            placeholder,
-            submissionSchema,
+          if (previewIdx >= 0) {
+            // ask_user 也复用预览卡位置（避免 splice 打乱后续索引）
+            newItems[previewIdx] = {
+              type: "ask_user",
+              call_id: callId,
+              question,
+              options,
+              kind,
+              placeholder,
+              submissionSchema,
+              status: "running",
+            };
+            toolIdx.set(callId, previewIdx);
+          } else {
+            toolIdx.set(callId, newItems.length);
+            newItems.push({
+              type: "ask_user",
+              call_id: callId,
+              question,
+              options,
+              kind,
+              placeholder,
+              submissionSchema,
+              status: "running",
+            });
+          }
+          break;
+        }
+        if (previewIdx >= 0) {
+          const it = newItems[previewIdx] as ToolCallDisplayItem;
+          newItems[previewIdx] = {
+            ...it,
+            call_id: callId || it.call_id,
+            tool_name: toolName || it.tool_name,
+            // 权威完整参数覆盖流式拼接值（后者可能是半截 JSON）
+            tool_args: event.tool_args,
             status: "running",
-          });
+            streamingArgs: undefined,
+            streamIndex: undefined,
+          };
+          toolIdx.set(callId, previewIdx);
           break;
         }
         const hasRunningSameTool = newItems.some(
@@ -1846,6 +1947,21 @@ export function finalizeFinishedTurn(
         out = copy;
       }
     }
+  }
+
+  // 1.6) 流式参数预览兜底：本轮结束时仍停在「参数生成中」的卡片，说明
+  // tool_call_started / tool_call_finished 没送达（断流、异常终止、事件被限流丢弃）。
+  // 标成 interrupted 并清掉 streamingArgs，避免卡片永久显示「运行中」误导用户。
+  if (
+    out.some(
+      (it) => it.type === "tool_call" && it.streamingArgs === true && it.status === "running"
+    )
+  ) {
+    out = out.map((it) =>
+      it.type === "tool_call" && it.streamingArgs === true && it.status === "running"
+        ? { ...it, status: "interrupted" as const, streamingArgs: undefined }
+        : it
+    );
   }
 
   // 2) 任务完成卡片：只有真正确认为终态（非阶段性小结、非选择性完成、非中断）才添加

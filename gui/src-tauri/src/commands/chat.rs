@@ -336,6 +336,11 @@ pub(crate) async fn send_message(
     // 把设置中的「上下文窗口」(general.context_window) 传给 Agent；
     // 派发子代理时每个子代理的 token 预算 = 该值的 90%。
     agent_config.context_window_override = Some(config.general.context_window);
+    // 流式工具参数预览：模型还未吐完工具参数时就先渲染「调用中」卡片。
+    // 此前只有 TUI 开启（tui/engine_adapter.rs），GUI 侧既没开也没有对应事件类型，
+    // 大参数工具（write_file / edit_file）要等整段 JSON 收完才出现卡片。
+    // 高频噪声由下方事件循环按 100ms 窗口合并（零丢失），前端按片段追加不做 JSON 解析。
+    agent_config.emit_tool_call_delta = true;
     // 整个 agent.run() 的外层兜底总超时（绝对墙钟，仅防灾难性挂死）。
     // agent_timeout_secs（默认 1800s）语义已改为内部「产出感知」滚动超时：
     // 持续推进的长任务会自动重置，不再被固定墙钟误停。因此外层兜底需放得更宽，
@@ -1198,6 +1203,36 @@ pub(crate) async fn send_message(
                         }
                         *last = Some(std::time::Instant::now());
                     };
+                // 把按 index 累积的工具参数片段冲刷为逐条 ToolCallDelta 推送。
+                // 拼接语义与逐片 emit 完全一致（前端的追加逻辑不受影响），
+                // 只是把 100ms 窗口内的 N 条合并成 1 条，降低 IPC 与重渲染频率。
+                let emit_pending_tool_delta =
+                    |pending: &mut std::collections::BTreeMap<
+                        u32,
+                        (Option<String>, Option<String>, String),
+                    >,
+                     last: &mut Option<std::time::Instant>| {
+                        if pending.is_empty() {
+                            return;
+                        }
+                        for (index, (id, name, arguments)) in std::mem::take(pending) {
+                            let merged_event = AgentStreamEvent::ToolCallDelta {
+                                index,
+                                id,
+                                name,
+                                arguments: if arguments.is_empty() {
+                                    None
+                                } else {
+                                    Some(arguments)
+                                },
+                            };
+                            let data = build_agent_event_data(&session_id, &merged_event);
+                            if let Err(e) = event_app_handle.emit("agent-event", &data) {
+                                tracing::warn!("推送工具参数增量失败: {}", e);
+                            }
+                        }
+                        *last = Some(std::time::Instant::now());
+                    };
                 // 命令输出事件限流：run_command 可能瞬间产出海量行（目录递归/大文件/长日志），
                 // 逐条 emit 会洪泛 IPC 与前端渲染主线程（冻结根因）。100ms 内最多推送一条，
                 // 其余仅持久化，保证 UI 始终可响应。
@@ -1214,6 +1249,18 @@ pub(crate) async fn send_message(
                 // 丢弃，前端永远收不到完成通知，工具卡片一直显示"运行中"。
                 let mut last_tool_call_started_emit: Option<std::time::Instant> = None;
                 const TOOL_CALL_STARTED_EMIT_MIN_INTERVAL: std::time::Duration =
+                    std::time::Duration::from_millis(100);
+                // 工具参数增量（ToolCallDelta）与 token 同频，直接逐片 emit 会洪泛 IPC。
+                // 按 index 合并：100ms 窗口内的片段拼成一条推送，**内容零丢失**
+                // （前端按字符串追加，语义与逐片一致）。对齐 ZCode
+                // docs/performance/streaming-tool-input-backpressure.md 的做法：
+                // 不在每个 delta 上重解析累计 JSON（本实现前端只追加不解码）。
+                let mut pending_tool_delta: std::collections::BTreeMap<
+                    u32,
+                    (Option<String>, Option<String>, String),
+                > = std::collections::BTreeMap::new();
+                let mut last_tool_delta_emit: Option<std::time::Instant> = None;
+                const TOOL_CALL_DELTA_EMIT_MIN_INTERVAL: std::time::Duration =
                     std::time::Duration::from_millis(100);
                 loop {
                     tokio::select! {
@@ -1267,8 +1314,49 @@ pub(crate) async fn send_message(
                                         event,
                                         AgentStreamEvent::ToolCallStarted { .. }
                                     );
+                                    let is_tool_call_delta = matches!(
+                                        event,
+                                        AgentStreamEvent::ToolCallDelta { .. }
+                                    );
+                                    // 非增量事件到达前先冲刷待发参数片段，保证前端顺序：
+                                    // 预览片段 → tool_call_started（携带权威完整参数，会覆盖预览）。
+                                    if !is_tool_call_delta && !pending_tool_delta.is_empty() {
+                                        emit_pending_tool_delta(
+                                            &mut pending_tool_delta,
+                                            &mut last_tool_delta_emit,
+                                        );
+                                    }
                                     // tool_call_finished 永不限流（见上方注释），无需标记变量
-                                    if is_thinking {
+                                    if is_tool_call_delta {
+                                        if let AgentStreamEvent::ToolCallDelta {
+                                            index, id, name, arguments,
+                                        } = &event
+                                        {
+                                            let slot = pending_tool_delta
+                                                .entry(*index)
+                                                .or_insert((None, None, String::new()));
+                                            if slot.0.is_none() {
+                                                slot.0 = id.clone();
+                                            }
+                                            if slot.1.is_none() {
+                                                slot.1 = name.clone();
+                                            }
+                                            if let Some(a) = arguments {
+                                                slot.2.push_str(a);
+                                            }
+                                        }
+                                        let due = last_tool_delta_emit
+                                            .map(|t| {
+                                                t.elapsed() >= TOOL_CALL_DELTA_EMIT_MIN_INTERVAL
+                                            })
+                                            .unwrap_or(true);
+                                        if due {
+                                            emit_pending_tool_delta(
+                                                &mut pending_tool_delta,
+                                                &mut last_tool_delta_emit,
+                                            );
+                                        }
+                                    } else if is_thinking {
                                         // 并入待发缓冲；到达推送间隔才真正发一条合并后的 Thinking
                                         if let AgentStreamEvent::Thinking { content } = &event {
                                             pending_thinking.push_str(content);
@@ -1334,7 +1422,13 @@ pub(crate) async fn send_message(
                                     }
                                 }
                                 None => {
-                                    // 通道关闭前冲刷残留思考，避免最后一段丢片
+                                    // 通道关闭前冲刷残留思考/参数片段，避免最后一段丢片
+                                    if !pending_tool_delta.is_empty() {
+                                        emit_pending_tool_delta(
+                                            &mut pending_tool_delta,
+                                            &mut last_tool_delta_emit,
+                                        );
+                                    }
                                     if !pending_thinking.is_empty() {
                                         emit_pending_thinking(
                                             &mut pending_thinking,
@@ -1348,7 +1442,13 @@ pub(crate) async fn send_message(
                         // agent_run 完成，进入排空模式：继续消费残余事件，但 2 秒后强制退出
                         _ = &mut done_rx => {
                             tracing::info!("Agent 已完成，事件消费进入排空模式（2秒超时）");
-                            // 冲刷尚未推送的思考，避免进入排空时残留丢片
+                            // 冲刷尚未推送的思考/参数片段，避免进入排空时残留丢片
+                            if !pending_tool_delta.is_empty() {
+                                emit_pending_tool_delta(
+                                    &mut pending_tool_delta,
+                                    &mut last_tool_delta_emit,
+                                );
+                            }
                             if !pending_thinking.is_empty() {
                                 emit_pending_thinking(
                                     &mut pending_thinking,

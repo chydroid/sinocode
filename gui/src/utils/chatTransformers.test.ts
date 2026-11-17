@@ -69,6 +69,11 @@ const makeEvent = (partial: Partial<AgentStreamEvent> & { type: string }): Agent
     // R-插话-004：透传 created_at，用于验证 User 事件回执就地合并的时间戳回填
     created_at: partial.created_at,
     has_tool_calls: partial.has_tool_calls,
+    // ToolCallDelta：流式工具参数增量字段（index/id/name/arguments）
+    index: partial.index,
+    id: partial.id,
+    name: partial.name,
+    arguments: partial.arguments,
   }) as AgentStreamEvent;
 
 /** ChatDisplayItem 是判别联合：用例自己构造了 tool_call 形态，读取其字段前显式收窄 */
@@ -644,6 +649,81 @@ describe("appendEvents", () => {
     expect(result.items).toHaveLength(1);
     expect(result.items[0]).toEqual(expect.objectContaining({ type: "user", content: "hi" }));
     expect(result.streaming).toBeNull();
+  });
+
+  // v1.0.582：流式工具参数预览（ToolCallDelta）——片段先到时先建「调用中」卡片，
+  // 参数按 index 归属并逐片拼接，不做 JSON 解析（半截 JSON 解析必失败）。
+  it("tool_call_delta 先到 → 创建预览卡并逐片拼接参数", () => {
+    const toolIdx = new Map<string, number>();
+    const r1 = appendEvents([], null, toolIdx, [
+      makeEvent({
+        type: "tool_call_delta",
+        index: 0,
+        id: "call_1",
+        name: "write_file",
+        arguments: '{"path":',
+      }),
+    ]);
+    expect(r1.items).toHaveLength(1);
+    expect(r1.items[0]).toEqual(
+      expect.objectContaining({
+        type: "tool_call",
+        call_id: "call_1",
+        tool_name: "write_file",
+        tool_args: '{"path":',
+        status: "running",
+        streamingArgs: true,
+        streamIndex: 0,
+      })
+    );
+    const r2 = appendEvents(r1.items, r1.streaming, toolIdx, [
+      makeEvent({ type: "tool_call_delta", index: 0, arguments: '"a.txt"}' }),
+    ]);
+    expect(r2.items).toHaveLength(1);
+    expect((r2.items[0] as ToolCallDisplayItem).tool_args).toBe('{"path":"a.txt"}');
+  });
+
+  it("tool_call_started 就地升级预览卡（权威参数覆盖半截 JSON），不产生第二张卡", () => {
+    const toolIdx = new Map<string, number>();
+    const r1 = appendEvents([], null, toolIdx, [
+      makeEvent({
+        type: "tool_call_delta",
+        index: 0,
+        id: "call_1",
+        name: "write_file",
+        arguments: '{"path":',
+      }),
+    ]);
+    const r2 = appendEvents(r1.items, r1.streaming, toolIdx, [
+      makeEvent({
+        type: "tool_call_started",
+        call_id: "call_1",
+        tool_name: "write_file",
+        tool_args: { path: "a.txt", content: "hi" },
+      }),
+    ]);
+    expect(r2.items).toHaveLength(1);
+    const card = r2.items[0] as ToolCallDisplayItem;
+    expect(card.tool_args).toEqual({ path: "a.txt", content: "hi" });
+    expect(card.streamingArgs).toBeUndefined();
+    expect(toolIdx.get("call_1")).toBe(0);
+
+    const r3 = appendEvents(r2.items, r2.streaming, toolIdx, [
+      makeEvent({ type: "tool_call_finished", call_id: "call_1", tool_name: "write_file", success: true }),
+    ]);
+    expect((r3.items[0] as ToolCallDisplayItem).status).toBe("success");
+  });
+
+  it("多个并行工具调用的增量片段按 index 归属各自预览卡，不串味", () => {
+    const toolIdx = new Map<string, number>();
+    const r = appendEvents([], null, toolIdx, [
+      makeEvent({ type: "tool_call_delta", index: 0, id: "c0", name: "read_file", arguments: '{"p' }),
+      makeEvent({ type: "tool_call_delta", index: 1, id: "c1", name: "grep", arguments: '{"q' }),
+      makeEvent({ type: "tool_call_delta", index: 0, arguments: 'ath":"a"}' }),
+    ]);
+    expect(r.items).toHaveLength(2);
+    expect((r.items[0] as ToolCallDisplayItem).tool_args).toBe('{"path":"a"}');
+    expect((r.items[1] as ToolCallDisplayItem).tool_args).toBe('{"q');
   });
 
   // R-插话-004：插话乐观气泡（无 timestamp）+ 注入点 User 事件回执 → 就地合并为一条
@@ -2119,6 +2199,27 @@ describe("finalizeFinishedTurn 防误报（v1.0.313）", () => {
         i.type === "system" && i.content.startsWith("📊")
     );
     expect(stats).toHaveLength(1);
+  });
+
+  it("轮次结束时遗留的「参数生成中」预览卡标为 interrupted，不再显示运行中", () => {
+    const base: ChatDisplayItem[] = [
+      { type: "user", content: "写一个文件" },
+      {
+        type: "tool_call",
+        call_id: "delta-0",
+        tool_name: "write_file",
+        tool_args: '{"path":"a',
+        status: "running",
+        streamIndex: 0,
+        streamingArgs: true,
+      },
+    ];
+    const finalized = finalizeFinishedTurn(base, undefined);
+    const card = finalized.find(
+      (i): i is ToolCallDisplayItem => i.type === "tool_call"
+    );
+    expect(card?.status).toBe("interrupted");
+    expect(card?.streamingArgs).toBeUndefined();
   });
 
   it("手动终止（interrupted=true）的轮次不渲染任务完成，统计行仍补", () => {

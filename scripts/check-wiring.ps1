@@ -138,6 +138,12 @@ $contracts = @(
         note = 'host.rs 必须注入工具目录快照，否则 tools.search/describe 在生产路径静默不可用'
     },
     @{
+        # 只开启不消费等于没接：core 的 ToolCallDelta 默认关闭，TUI 已开，GUI 此前从未开启，
+        # 导致「流式工具参数预览」只存在于 TUI。这里守住 GUI 宿主的开关。
+        id = 'gui-tool-call-delta'; needle = 'emit_tool_call_delta = true'; minFiles = 1
+        note = 'GUI 必须开启 ToolCallDelta，否则写文件类大参数工具要等整段 JSON 收完才出现卡片'
+    },
+    @{
         id = 'mcp-version-negotiation'; needle = 'SUPPORTED_PROTOCOL_VERSIONS'; minFiles = 2
         note = 'client (mcp/mod.rs) 与 server (mcp_server.rs) 必须共用同一份受支持版本表'
     },

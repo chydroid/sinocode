@@ -69,6 +69,7 @@ const en: TranslationDict = {
   "chat.tool.retried": "Retried (succeeded)",
   "chat.tool.interrupted": "Interrupted",
   "chat.tool.input": "Input:",
+  "chat.tool.streaming_args": "Generating arguments",
 
   // ask_user interactive card
   "chat.ask_user.title": "Your input is needed",

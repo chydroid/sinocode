@@ -349,6 +349,13 @@ export interface AgentStreamEvent {
   subagent_success?: boolean;
   subagent_detail?: string;
   subagent_action?: string;
+  // ToolCallDelta：模型流式吐工具参数时的增量片段（仅 GUI 开启 emit_tool_call_delta）。
+  // index 为本轮内工具调用序号（多个并行调用可交错），arguments 是**片段**而非完整值，
+  // 需要按序拼接；完整参数随后由 tool_call_started 权威覆盖。
+  index?: number;
+  id?: string;
+  name?: string;
+  arguments?: string;
 }
 
 // 搜索会话请求

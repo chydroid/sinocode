@@ -570,6 +570,22 @@ export const MessageItem = memo(
                   </span>
                 )}
               </div>
+              {/* 流式工具参数预览：参数还在生成时先展示尾部片段（ToolCallDelta）。
+                  write_file / edit_file 这类大参数工具不必等整段 JSON 收完才有反馈。
+                  只显示末尾，避免长文件内容把卡片撑开。 */}
+              {item.streamingArgs &&
+                item.status === "running" &&
+                typeof item.tool_args === "string" &&
+                item.tool_args.length > 0 && (
+                  <div className="px-3 py-1.5 text-2xs border-t border-border font-mono flex items-baseline gap-1 overflow-hidden">
+                    <span className="text-text-tertiary shrink-0">
+                      {t("chat.tool.streaming_args")} · {item.tool_args.length.toLocaleString()}
+                    </span>
+                    <span className="text-text-secondary truncate" dir="ltr">
+                      {item.tool_args.slice(-160)}
+                    </span>
+                  </div>
+                )}
               {!!displayReason && (
                 <div className={`px-3 py-1.5 text-xs border-t whitespace-pre-wrap break-words ${softRecoverable ? "border-border text-text-secondary" : "border-error/20 text-error/90"}`}>
                   <span className="font-medium mr-1">{t("chat.tool.error_reason")}</span>

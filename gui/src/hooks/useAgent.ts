@@ -45,6 +45,8 @@ export interface AgentStreamEvent extends BaseAgentStreamEvent {
     // v1.0.433：并行子代理运行期进度（progress 报完成、step 报当前动作）
     | "subagent_progress"
     | "subagent_step"
+    // 流式工具参数增量：在 tool_call_started 之前先渲染「调用中」预览卡片
+    | "tool_call_delta"
     | "error"
     | "warning"
     | "done";
@@ -292,6 +294,11 @@ export function useAgent() {
           subagent_success: agentEvent.data?.success,
           subagent_detail: agentEvent.data?.detail,
           subagent_action: agentEvent.data?.action,
+          // ToolCallDelta：index/id/name 供前端把片段归属到对应「调用中」卡片
+          index: agentEvent.data?.index,
+          id: agentEvent.data?.id,
+          name: agentEvent.data?.name,
+          arguments: agentEvent.data?.arguments,
         };
 
         switch (agentEvent.event_type) {
@@ -370,6 +377,11 @@ export function useAgent() {
           case "command_output":
             // 命令输出不产生显示项（appendEvents 仅冲刷流式缓冲），无需即时 flush。
             // 走 rAF 批处理可避免命令输出洪泛时逐条触发 React 渲染（冻结根因）。
+            push(streamEvent);
+            break;
+          case "tool_call_delta":
+            // 流式工具参数片段：与 token 同频（后端已在 100ms 窗口内合并），
+            // 统一走 rAF 批处理，不在这里 setState。
             push(streamEvent);
             break;
           case "approval_required":
