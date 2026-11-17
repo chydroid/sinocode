@@ -681,21 +681,48 @@ pub async fn stage_pending_update(release: &ReleaseInfo) -> anyhow::Result<Strin
     // 1. 找平台附件（Windows → *_win64.zip）
     let asset = find_platform_asset(release)?;
 
-    // 2. 下载（带断点缓存与文件名安全校验）
-    let temp_file = download_asset_with_progress(asset, &release.version, None).await?;
+    // 2. 下载（带断点缓存与文件名安全校验）——网络 I/O，留在 async
+    let payload = download_asset_with_progress(asset, &release.version, None).await?;
+    let version = release.version.clone();
+    let is_zip = asset.name.to_lowercase().ends_with(".zip");
 
-    // 3. SHA256 校验（发布侧 SHA256SUMS.txt 含 zip 自身哈希；失败即清临时文件）
-    if let Some(sha_asset) = find_sha256_asset(release, &asset.name) {
-        let expected = download_sha256_checksum(sha_asset).await?;
-        if let Err(e) = verify_sha256_file(&temp_file, &expected) {
-            let _ = std::fs::remove_file(&temp_file);
+    // 3. 预先取回期望 SHA256（网络），阻塞段只做盘 I/O 与解包
+    let expected_sha = match find_sha256_asset(release, &asset.name) {
+        Some(sha_asset) => Some(download_sha256_checksum(sha_asset).await?),
+        None => {
+            tracing::warn!("未找到 SHA256 校验和文件，跳过校验");
+            None
+        }
+    };
+
+    // 4-6. 同步盘 I/O（建目录 / 解包 / 落位 / 写元数据）走 spawn_blocking：
+    // 解包 15MB zip 约 1-3s，直接在 async 执行器上跑会阻塞其它任务
+    // （AGENTS.md §5 忌 async 执行器做同步阻塞 I/O）。
+    tokio::task::spawn_blocking(move || {
+        stage_files_blocking(&version, is_zip, &payload, expected_sha.as_deref())
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("staging 阻塞任务 join 失败: {e}"))?
+}
+
+/// staging 的同步落盘段（由 `stage_pending_update` 经 spawn_blocking 调度）：
+/// SHA256 校验 → 建 staging 目录 → 解包/落位 → 写 version.txt / source_exe.txt。
+/// 成功后返回版本号。
+fn stage_files_blocking(
+    version: &str,
+    is_zip: bool,
+    payload: &Path,
+    expected_sha: Option<&str>,
+) -> anyhow::Result<String> {
+    // SHA256 校验（发布侧 SHA256SUMS.txt 含 zip 自身哈希；失败即清临时文件）
+    if let Some(expected) = expected_sha {
+        if let Err(e) = verify_sha256_file(payload, expected) {
+            let _ = std::fs::remove_file(payload);
             return Err(e);
         }
-    } else {
-        tracing::warn!("未找到 SHA256 校验和文件，跳过校验");
     }
 
-    // 4. staging 目录（exe 同目录，保证 apply 时相对布局一致）
+    // staging 目录（exe 同目录，保证 apply 时相对布局一致）
     let current_exe = std::env::current_exe()
         .map_err(|e| anyhow::anyhow!("无法定位当前可执行文件（staging 需要 exe 同目录）: {e}"))?;
     let exe_dir = current_exe
@@ -703,26 +730,26 @@ pub async fn stage_pending_update(release: &ReleaseInfo) -> anyhow::Result<Strin
         .ok_or_else(|| anyhow::anyhow!("无法解析 exe 所在目录"))?;
     let staging_dir = exe_dir
         .join(PENDING_DIR_NAME)
-        .join(sanitize_version_for_filename(&release.version));
+        .join(sanitize_version_for_filename(version));
     let _ = std::fs::remove_dir_all(&staging_dir); // 重跑幂等
     std::fs::create_dir_all(&staging_dir)?;
 
-    // 5. 解包 / 落位
-    if asset.name.to_lowercase().ends_with(".zip") {
-        extract_zip_to(&temp_file, &staging_dir).inspect_err(|_| {
+    // 解包 / 落位
+    if is_zip {
+        extract_zip_to(payload, &staging_dir).inspect_err(|_| {
             let _ = std::fs::remove_dir_all(&staging_dir);
         })?;
     } else {
         // 裸二进制附件（非 zip）：直接落位为 payload，apply 按原样替换
-        std::fs::copy(&temp_file, staging_dir.join("payload.bin"))?;
+        std::fs::copy(payload, staging_dir.join("payload.bin"))?;
     }
     if !staging_dir.join("sinocode.exe").exists() && !staging_dir.join("payload.bin").exists() {
         let _ = std::fs::remove_dir_all(&staging_dir);
         anyhow::bail!("解包结果缺少主程序（sinocode.exe / payload.bin），staging 失败");
     }
 
-    // 6. 元数据
-    std::fs::write(staging_dir.join("version.txt"), &release.version)?;
+    // 元数据
+    std::fs::write(staging_dir.join("version.txt"), version)?;
     let source = std::fs::canonicalize(&current_exe).unwrap_or(current_exe.clone());
     std::fs::write(
         staging_dir.join("source_exe.txt"),
@@ -730,11 +757,10 @@ pub async fn stage_pending_update(release: &ReleaseInfo) -> anyhow::Result<Strin
     )?;
 
     tracing::info!(
-        "v{} 已安装到暂存目录 {}（重启应用新版）",
-        release.version,
+        "v{version} 已安装到暂存目录 {}（重启应用新版）",
         staging_dir.display()
     );
-    Ok(release.version.clone())
+    Ok(version.to_string())
 }
 
 /// 解包 zip 到目标目录。Windows 用系统自带 PowerShell `Expand-Archive`
