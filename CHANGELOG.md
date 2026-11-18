@@ -6,6 +6,38 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.583] — 2026-11-18
+
+### 文档清理：删除已完成且路径全部失效的提升方案文档，修正失效源码引用
+
+**根因**：`docs/improvements-vs-pi.md` 的 10 个条目已全部标注「本轮已实施」，
+但其引用的源码路径**全部失效**——`crates/sinocode-core/src/agent.rs` 已拆为
+`agent/` 目录、`E:\develop\sinocode-ref\pi-app` 参考树在本机不存在、
+`ChatPanel.ts` / `SymbolSearch.ts` 实为 `.tsx`。这类「结论已过期、路径指不到」
+的文档会误导后续会话按错路径取证（本轮 `docs/improvement-plan-2026-11-17.md`
+的候选核实就踩到同类问题）。
+
+**改动**：
+
+- 删除 `docs/improvements-vs-pi.md`（98 行，`git rm`，可从 git 历史恢复）；
+  删除前确认全仓除 `CHANGELOG.md` 两处历史引用外零引用。
+- `CHANGELOG.md` 中该文档的两处历史引用改为不含文件名的表述（保留历史记录语义）。
+- `docs/improvement-plan-2026-11-17.md`：`crates/sinocode-tui/src/tui/engine_adapter.rs`
+  → `crates/sinocode-cli/src/tui/engine_adapter.rs`（TUI 自 v1.0.45x 起并入 cli crate）；
+  「流式 JSON schema」一行的取证结论标注为**接线前状态**，避免与同日已接线的事实矛盾。
+- `docs/mcp-oauth-assessment.md`：数据来源 `crates/sinocode-tools/src/mcp.rs`
+  → `crates/sinocode-tools/src/mcp/`（已拆为目录）。
+
+**保留判定**（不是所有文档都该删）：其余 16 份 docs 文件均有活跃引用——
+`json.md` / `rpc.md` / `sdk.md` / `mcp-conformance.md` / `system-prompt-contract.md`
+被源码或 CI 引用为契约；`pi-gap-analysis-2026-10.md` 被 `scripts/check-wiring.ps1`
+与 CI 引用；`plan-script-tool.md` / `plan-async-tool-result.md` /
+`plan-task-graph-conversation-mapping.md` 被生产源码注释引用；`tui-pi-improvement-plan.md`
+仍含未实施项（P2/P4 主题、选区复制等）。
+
+**验证**：`pwsh ./scripts/check-wiring.ps1` — 54 条契约 0 失败，零引用模块 29 项
+= 基线 29 项；删除后 `git grep improvements-vs-pi` 零命中。
+
 ## [1.0.582] — 2026-11-18
 
 ### 结构化输出（JSON / JSON Schema）接线：从零引用死代码变为可用能力
