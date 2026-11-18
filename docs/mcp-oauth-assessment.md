@@ -1,7 +1,7 @@
 # MCP OAuth 价值/成本评估（2026-10-02）
 
 > 结论先行：**当前不值得做。** 用户举的两个未来用例（浏览器测试、网络搜索）**都不需要 MCP OAuth**。
-> 数据来源：`crates/sinocode-tools/src/mcp.rs`、`registry.rs`、`on_demand_mcp.rs`、
+> 数据来源：`crates/sinocode-tools/src/mcp/`（原单文件 `mcp.rs`，已拆为目录）、`registry.rs`、`on_demand_mcp.rs`、
 > `gui/src-tauri/src/plugin_catalog.rs` 及 Pi `packages/coding-agent/src/extensions/mcp/`。
 
 ---

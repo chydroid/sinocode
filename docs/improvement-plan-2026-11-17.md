@@ -27,7 +27,7 @@
 |---|---|
 | core 有 `ToolCallDelta` 事件并已发 | `crates/sinocode-core/src/agent/stream_inference.rs` |
 | 默认关闭（避免给既有消费者造噪声） | `crates/sinocode-core/src/agent/mod.rs:1915-1920` |
-| 仅 TUI 开启 | `crates/sinocode-tui/src/tui/engine_adapter.rs:485` |
+| 仅 TUI 开启 | `crates/sinocode-cli/src/tui/engine_adapter.rs:485` |
 | GUI 事件映射已存在但无人消费 | `gui/src-tauri/src/events.rs:107` |
 | GUI 宿主未开启开关 | `gui/src-tauri/src/commands/chat.rs` |
 | 前端事件类型/渲染缺失 | `gui/src/hooks/useAgent.ts`、`gui/src/utils/chatTransformers.ts` |
