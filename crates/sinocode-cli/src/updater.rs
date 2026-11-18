@@ -1209,6 +1209,34 @@ fn sanitize_version_for_filename(version: &str) -> String {
     }
 }
 
+/// 下载缓存决策（纯函数，便于对 Gitee `size=null` 场景做回归测试）。
+///
+/// 只有拿到**可信的期望大小**（`asset_size > 0`）且本地临时文件大小与之吻合时，
+/// 才允许复用缓存 / 断点续传。Gitee 的 `GET /releases` 对附件返回的 `size` 为
+/// `null`（2026-11-18 实测 v1.0.583 全部附件均为 null → 反序列化为 0）：旧实现
+/// `downloaded_bytes >= asset.size` 在 `asset.size == 0` 时对**任何**残留临时文件
+/// 都成立，会把截断/损坏的包当成「已下载完整」直接 return，进而 staged 到 pending
+/// 目录、下次启动写进 sinocode.exe。校验行若恰好缺失还会跳过 SHA256，损坏无声落地。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DownloadCacheDecision {
+    /// 本地文件与期望大小一致，直接复用
+    UseComplete,
+    /// 已有部分文件，从第 local_len 字节续传
+    Resume(u64),
+    /// 期望大小不可信或本地无有效数据，全新下载
+    Restart,
+}
+
+fn decide_download_cache(local_len: u64, asset_size: u64) -> DownloadCacheDecision {
+    if asset_size == 0 || local_len == 0 {
+        DownloadCacheDecision::Restart
+    } else if local_len >= asset_size {
+        DownloadCacheDecision::UseComplete
+    } else {
+        DownloadCacheDecision::Resume(local_len)
+    }
+}
+
 /// 下载附件（带进度回调）
 async fn download_asset_with_progress(
     asset: &AssetInfo,
@@ -1246,22 +1274,36 @@ async fn download_asset_with_progress(
 
     if temp_path.exists() {
         if let Ok(meta) = std::fs::metadata(&temp_path) {
-            downloaded_bytes = meta.len();
-            if downloaded_bytes > 0 && downloaded_bytes < asset.size {
-                tracing::info!(
-                    "断点续传: 已下载 {}/{} bytes ({:.1}%)",
-                    downloaded_bytes,
-                    asset.size,
-                    (downloaded_bytes as f64 / asset.size as f64) * 100.0
-                );
-                request = request.header("Range", format!("bytes={}-", downloaded_bytes));
-            } else if downloaded_bytes >= asset.size {
-                // 文件已完整下载
-                tracing::info!("文件已完整下载，跳过下载");
-                return Ok(temp_path);
-            } else {
-                // 空文件，从头开始
-                downloaded_bytes = 0;
+            match decide_download_cache(meta.len(), asset.size) {
+                DownloadCacheDecision::UseComplete => {
+                    tracing::info!(
+                        "文件已完整下载（{}/{} bytes），跳过下载",
+                        meta.len(),
+                        asset.size
+                    );
+                    return Ok(temp_path);
+                }
+                DownloadCacheDecision::Resume(len) => {
+                    downloaded_bytes = len;
+                    tracing::info!(
+                        "断点续传: 已下载 {}/{} bytes ({:.1}%)",
+                        len,
+                        asset.size,
+                        (len as f64 / asset.size as f64) * 100.0
+                    );
+                    request = request.header("Range", format!("bytes={}-", len));
+                }
+                DownloadCacheDecision::Restart => {
+                    // size 不可信（Gitee 返回 null/0）或本地空文件：从头全新下载。
+                    // File::create 会截断旧文件，避免残留字节污染。
+                    if asset.size == 0 && meta.len() > 0 {
+                        tracing::info!(
+                            "Gitee 未提供附件大小（size=0），忽略 {} 字节的残留缓存，全新下载",
+                            meta.len()
+                        );
+                    }
+                    downloaded_bytes = 0;
+                }
             }
         }
     }
@@ -1646,6 +1688,45 @@ mod tests {
 
         let result = find_sha256_asset(&release, "sinocode.exe");
         assert!(result.is_none());
+    }
+
+    /// 回归（2026-11-18）：Gitee `GET /releases` 对附件返回 `size: null`
+    /// （反序列化为 0）。旧实现 `downloaded >= asset.size` 在 size==0 时对任何
+    /// 残留临时文件都成立，会把截断/损坏的包当成「已完整下载」直接复用；
+    /// SHA256 校验行若缺失还会跳过校验，损坏 payload 被 staged、重启写进 exe。
+    /// size 不可信时必须全新下载（File::create 截断），不得复用缓存。
+    #[test]
+    fn test_decide_download_cache_gitee_null_size_never_reuses() {
+        // size=0（Gitee null）：无论本地残留多少字节，一律 Restart
+        assert_eq!(
+            decide_download_cache(14_906_167, 0),
+            DownloadCacheDecision::Restart,
+            "size=0 时残留完整文件也不得复用（可能是上一次被掐断的坏包）"
+        );
+        assert_eq!(decide_download_cache(1, 0), DownloadCacheDecision::Restart);
+        assert_eq!(decide_download_cache(0, 0), DownloadCacheDecision::Restart);
+    }
+
+    #[test]
+    fn test_decide_download_cache_trusted_size() {
+        // 期望大小可信时：完整→复用、部分→续传、空→重下
+        assert_eq!(
+            decide_download_cache(14_906_167, 14_906_167),
+            DownloadCacheDecision::UseComplete
+        );
+        assert_eq!(
+            decide_download_cache(5_000_000, 14_906_167),
+            DownloadCacheDecision::Resume(5_000_000)
+        );
+        assert_eq!(
+            decide_download_cache(0, 14_906_167),
+            DownloadCacheDecision::Restart
+        );
+        // 本地超过期望（异常残留）也当完整复用，交给后续 SHA256 兜底
+        assert_eq!(
+            decide_download_cache(15_000_000, 14_906_167),
+            DownloadCacheDecision::UseComplete
+        );
     }
 
     #[test]

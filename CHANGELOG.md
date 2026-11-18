@@ -6,6 +6,36 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.584] — 2026-11-18
+
+### 自动更新：澄清旧版客户端 SHA256 假失败，加固 Gitee size=null 缓存复用
+
+**问题证据**：用户升级 v1.0.583 时报「自动安装失败，SHA256 校验和不匹配，期望
+`9a82da8...`、实际 `7ad3feb...`」。下载两个附件独立重算后确认：期望值是
+`SinoCode_1.0.583_x64-setup.exe`（SHA256SUMS 第 1 行），实际值是
+`SinoCode_CLI_1.0.583_win64.zip`（第 2 行）——发布侧校验和完全正确，zip 未损坏。
+根因是旧版客户端（≤ v1.0.581）的 `verify_sha256_file` 不按文件名选行、拿清单首行
+哈希去比 zip，必然失配；该缺陷已在 `74e12130`（随 v1.0.582/583 发布）修复，
+发布的 v1.0.583 exe 已只含修复后校验器。
+
+**改动**：
+
+- `scripts/publish.ps1`：SHA256SUMS.txt 改为 CLI zip 在前、NSIS 安装包在后。仍停留
+  旧版的客户端取「首行」时拿到的是 zip 哈希，可直接自更新到新版本（前向兼容），
+  无需手动升级；新版校验器按文件名选行，顺序无关。
+- `crates/sinocode-cli/src/updater.rs`：新增 `decide_download_cache` 纯函数。Gitee
+  `GET /releases` 对附件返回 `size: null`（2026-11-18 实测 v1.0.583 全部附件为 null →
+  反序列化为 0），旧逻辑 `downloaded >= size` 在 size=0 时对任何残留临时文件都成立，
+  会把截断/损坏的包当成「已完整下载」直接 staged；校验行缺失时还会跳过校验，
+  损坏 payload 会在重启时写进 sinocode.exe。现在 size 不可信时一律全新下载。
+- 新增 2 条回归测试（size=null 不复用缓存 / 可信 size 的复用-续传-重下三分支）。
+
+**验证**：`cargo fmt --check` / `cargo check --workspace --all-targets` /
+`cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace`
+（4743 passed）/ `mcp_conformance` / `check-wiring.ps1`（54 条契约 0 失败）/
+`cargo metadata --locked` / 前端 `typecheck` + `test`（476 passed）/
+`test:e2e`（5 passed）全绿。
+
 ## [1.0.583] — 2026-11-18
 
 ### 文档清理：删除已完成且路径全部失效的提升方案文档，修正失效源码引用

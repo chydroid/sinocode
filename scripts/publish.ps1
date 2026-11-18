@@ -365,8 +365,15 @@ if (-not $WhatIf) {
 
   # 产物校验和：随发布上传 SHA256SUMS.txt，用户可核对下载完整性。
   # 必须在 zip 生成之后算（zip 自身也要入表）。
+  #
+  # 顺序：CLI zip 必须在**第一行**。旧版自动更新器（≤ v1.0.581）的
+  # verify_sha256_file 直接取清单首个 token 当期望哈希，而 Windows 侧
+  # find_platform_asset 命中的是 win64.zip（setup.exe 无平台关键词）——
+  # 若安装包在前，旧客户端永远拿安装包的哈希去比 zip，校验必失败（v1.0.583
+  # 用户实测：期望 9a82da8...=setup.exe，实际 7ad3feb...=zip）。把 zip 放
+  # 首行使旧客户端也能自更新到新版；新版校验器按文件名选行，顺序无关。
   $sumLines = @()
-  foreach ($p in @($nsisExe, $zipPath)) {
+  foreach ($p in @($zipPath, $nsisExe)) {
     $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLower()
     $sumLines += "$h  $(Split-Path -Leaf $p)"
   }
