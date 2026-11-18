@@ -6,6 +6,47 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.585] — 2026-11-18
+
+### 更新检测按「平台 × 使用形态」过滤：只提示本机装得上的版本
+
+**问题证据**（用户 2026-11-18 指出）：CLI/TUI 的 `pick_latest_release` 与 GUI 的
+`decide_update` 都只比较版本号，不检查该 release 是否带本平台可安装附件。
+Windows 连发新版而 macOS 未跟随时，macOS 用户会被提示「可升级」到一个只有
+Windows 包的版本，直到安装阶段才失败；CLI 侧更危险：`find_platform_asset`
+第三轮回退用 `name.contains("sinocode")`，macOS/Linux 会把
+`SinoCode_CLI_<v>_win64.zip` 当「通用二进制」选中——装错平台。
+
+**改动**：
+
+- `crates/sinocode-cli/src/updater.rs`：
+  - `check_for_updates` 改为 `pick_latest_installable_release(releases, os, arch)`：
+    只在**带本平台 CLI 便携包**的 release 里选最高版本；找不到就 `Ok(None)`
+    （不提示），而不是提示一个装不上的版本。
+  - `find_platform_asset` 拆出平台参数化的 `find_platform_asset_for(os, arch)`：
+    明确排除 GUI 安装器形态（`.dmg` / `.pkg` / AppImage / `.deb` / `.rpm` / `.msi`）；
+    第三轮回退要求文件名不含**其它平台**标记（`mention_other_platform`），杜绝
+    macOS 选中 win64.zip。
+  - `/releases` 翻页拉全（per_page=100 × 最多 5 页）：分平台过滤后，本平台能装的
+    最新版可能落后 20 条之外；旧实现固定 20 条单页会漏检。
+  - `check_for_updates_with_url` 同步套用平台/形态过滤。
+- `gui/src-tauri/src/update.rs`：
+  - `decide_update` → `decide_update_for_os(current, releases, os)`：只在**带本平台
+    GUI 安装器**的 release 里选最高版本；全部不适配时返回
+    `update_available=false`（UI 显示「已是最新」，不是错误弹窗）。
+  - 安装器判定提取为 `is_gui_installer_for_os`；CLI zip 归属也按平台限制
+    （`is_cli_zip_for_os`），跨平台 zip 不再出现在下载 URL。
+  - 无更新时 `latest_version` 回报当前版本，避免 UI 显示比当前更旧的「最新版本」。
+- `scripts/check-wiring.ps1`：新增 2 条契约
+  （`update-cli-platform-filter` / `update-gui-platform-filter`），防止退回只看版本号。
+- 新增回归测试：CLI 4 条（三平台精确匹配 / 拒绝跨平台回退 / GUI 安装器不算 CLI 包 /
+  平台缺口选择），GUI 3 条（平台缺口选择 / 安装器形态判定 / 无适配版本返回 None）。
+
+**验证**：`cargo fmt --check` / `cargo check --workspace --all-targets` /
+`cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace`
+（4750 passed）/ `mcp_conformance` / `check-wiring.ps1`（56 条契约 0 失败）/
+`cargo metadata --locked` / 前端 `typecheck` + `test` 全绿。
+
 ## [1.0.584] — 2026-11-18
 
 ### 自动更新：澄清旧版客户端 SHA256 假失败，加固 Gitee size=null 缓存复用

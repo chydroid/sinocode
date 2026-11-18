@@ -327,6 +327,16 @@ $contracts = @(
         note = 'updater.rs 内定义 + stage_pending_update 取期望值两处；退回整段首 token 会让每次自动安装假失败'
     },
     @{
+        # 版本选择必须按「本平台可安装」过滤（2026-11-18 用户指出）：
+        # 只有 Windows 包的新版本不能提示给 macOS，反之亦然。
+        id = 'update-cli-platform-filter'; needle = 'pick_latest_installable_release(&releases, target_os(), target_arch())'; minFiles = 1
+        note = 'CLI/TUI 侧 check_for_updates 必须用平台过滤后的 release 选择；退回只按版本号挑最高会把装不上的版本提示给异平台用户'
+    },
+    @{
+        id = 'update-gui-platform-filter'; needle = 'decide_update_for_os(current_version, &releases, os)'; minFiles = 1
+        note = 'GUI 侧 check_update 必须按当前 OS 的 GUI 安装器过滤版本；否则设置页会提示没有 dmg/setup 的新版本'
+    },
+    @{
         # 结构化输出：三家 provider 的两个入口（chat / chat_stream）都必须在发送前
         # 校验档位，越档请求显式报 UnsupportedFeature（不得静默丢约束）
         id = 'structured-output-gate'; needle = '.ensure_structured_output_supported(&request)?'; minFiles = 3

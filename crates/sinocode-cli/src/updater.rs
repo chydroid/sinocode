@@ -378,108 +378,163 @@ fn compare_versions_simple(latest: &str, current: &str) -> bool {
 const GITEE_OWNER: &str = "chydroid";
 const GITEE_REPO: &str = "sinocode";
 
+/// 当前编译目标 OS/ARCH（收成函数便于跨平台单测与契约 needle 定位）。
+fn target_os() -> &'static str {
+    std::env::consts::OS
+}
+
+fn target_arch() -> &'static str {
+    std::env::consts::ARCH
+}
+
+/// Gitee `/releases` 单页大小。固定 20 且只取第 1 页时，仓库 release 总数
+/// 超过 20 后最新版本落在第 2 页——「检查更新」永远看到最旧的一批
+/// （v1.0.453 漏检 v1.0.455 的同款病灶，GUI 侧已修，CLI 侧同步）。
+///
+/// 分平台过滤后还需要**更多历史**：Windows 连发多版而 macOS 未跟随时，
+/// macOS 能装的最新版可能在 20 条之外。因此按页拉全。
+const RELEASES_PER_PAGE: usize = 100;
+const MAX_RELEASE_PAGES: usize = 5;
+
+/// 构造第 `page` 页的 /releases 请求 URL（拆出便于单测断言参数）。
+fn releases_page_url(token: &str, page: usize) -> String {
+    if token.is_empty() {
+        format!(
+            "https://gitee.com/api/v5/repos/{}/{}/releases?per_page={}&page={}",
+            GITEE_OWNER, GITEE_REPO, RELEASES_PER_PAGE, page
+        )
+    } else {
+        format!(
+            "https://gitee.com/api/v5/repos/{}/{}/releases?access_token={}&per_page={}&page={}",
+            GITEE_OWNER, GITEE_REPO, token, RELEASES_PER_PAGE, page
+        )
+    }
+}
+
+/// 拉取全部 release（页满才继续，尾页不满即停）。
+async fn fetch_all_releases(
+    client: &reqwest::Client,
+    token: &str,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    let mut all: Vec<serde_json::Value> = Vec::new();
+    for page in 1..=MAX_RELEASE_PAGES {
+        let resp = client.get(releases_page_url(token, page)).send().await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Gitee API returned HTTP {}", resp.status());
+        }
+        let items: Vec<serde_json::Value> = resp.json().await?;
+        let is_full_page = items.len() >= RELEASES_PER_PAGE;
+        all.extend(items);
+        if !is_full_page {
+            break;
+        }
+    }
+    Ok(all)
+}
+
 /// 我们的 release 只发在 Gitee（`chydroid/sinocode`）。此处曾指向
 /// `api.github.com/repos/sinocode-community/sinocode/releases/latest`，
 /// 该仓库 `releases/latest` 恒返回 404，而本函数遇到非 2xx 直接
 /// `Ok(None)`（静默）→ CLI 的 `--check-update` / `--auto-update`
 /// 从未真正工作过。改回 Gitee。
+///
+/// **平台/形态感知**：只在「带本平台可安装 CLI 便携包」的 release 里选最高
+/// 版本。Windows 连发新版而 macOS 还没跟上是常态；只看版本号会把装不上的
+/// 版本提示给 macOS，直到安装阶段才报错。CLI 便携包与 GUI 安装器
+/// （setup.exe / dmg / AppImage）互不通用，这里只认前者。
 pub async fn check_for_updates(current_version: &str) -> anyhow::Result<Option<ReleaseInfo>> {
     // access_token 可选，公开仓库不加也能查（但有限速）
     let token = std::env::var("GITEE_TOKEN").unwrap_or_default();
-    let url = if token.is_empty() {
-        format!(
-            "https://gitee.com/api/v5/repos/{}/{}/releases?per_page=20",
-            GITEE_OWNER, GITEE_REPO
-        )
-    } else {
-        format!(
-            "https://gitee.com/api/v5/repos/{}/{}/releases?access_token={}&per_page=20",
-            GITEE_OWNER, GITEE_REPO, token
-        )
-    };
     let client = reqwest::Client::builder()
         .user_agent("sinocode")
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
 
-    let resp = client.get(url).send().await;
-
-    match resp {
-        Ok(resp) => {
-            if !resp.status().is_success() {
-                return Ok(None);
-            }
-
-            let releases: Vec<serde_json::Value> = match resp.json().await {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::debug!("更新检查: Gitee API 响应 JSON 解析失败: {}", e);
-                    return Ok(None);
-                }
-            };
-
-            // Gitee /releases 不是按创建时间倒序（实测 v1.0.430 排在 v1.0.431 前面），
-            // 因此不取 first()，改为自己挑版本号最高的那个。
-            let Some(release) = pick_latest_release(&releases) else {
-                return Ok(None);
-            };
-
-            let latest_version = release["tag_name"]
-                .as_str()
-                .unwrap_or("")
-                .trim_start_matches('v');
-
-            if latest_version.is_empty() {
-                return Ok(None);
-            }
-
-            // 解析 assets
-            let assets: Vec<AssetInfo> = release["assets"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|a| {
-                            Some(AssetInfo {
-                                name: a["name"].as_str()?.to_string(),
-                                browser_download_url: a["browser_download_url"]
-                                    .as_str()?
-                                    .to_string(),
-                                size: a["size"].as_u64().unwrap_or(0),
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            if compare_versions_simple(latest_version, current_version) {
-                Ok(Some(ReleaseInfo {
-                    version: latest_version.to_string(),
-                    tag: release["tag_name"].as_str().unwrap_or("").to_string(),
-                    url: release["html_url"].as_str().unwrap_or("").to_string(),
-                    notes: release["body"].as_str().unwrap_or("").to_string(),
-                    assets,
-                }))
-            } else {
-                Ok(None)
-            }
+    let releases = match fetch_all_releases(&client, &token).await {
+        Ok(v) => v,
+        Err(e) => {
+            // 网络不可用 / 非 2xx / JSON 坏：静默（保持原有「静默失败」语义）
+            tracing::debug!("更新检查: 拉取 release 列表失败: {}", e);
+            return Ok(None);
         }
-        Err(_) => {
-            // 网络不可用，静默返回
-            Ok(None)
-        }
+    };
+
+    // Gitee /releases 不是按创建时间倒序（实测 v1.0.430 排在 v1.0.431 前面），
+    // 因此不取 first()，改为自己挑版本号最高的那个。
+    let Some(release) = pick_latest_installable_release(&releases, target_os(), target_arch())
+    else {
+        return Ok(None);
+    };
+
+    let latest_version = release["tag_name"]
+        .as_str()
+        .unwrap_or("")
+        .trim_start_matches('v');
+
+    if latest_version.is_empty() {
+        return Ok(None);
+    }
+
+    if compare_versions_simple(latest_version, current_version) {
+        Ok(Some(ReleaseInfo {
+            version: latest_version.to_string(),
+            tag: release["tag_name"].as_str().unwrap_or("").to_string(),
+            url: release["html_url"].as_str().unwrap_or("").to_string(),
+            notes: release["body"].as_str().unwrap_or("").to_string(),
+            assets: assets_of(release),
+        }))
+    } else {
+        Ok(None)
     }
 }
 
-/// 从 release 列表中挑出**版本号最高**的那个（纯函数，便于单测）。
+/// 解析 release JSON 的 assets 列表。
+fn assets_of(release: &serde_json::Value) -> Vec<AssetInfo> {
+    release["assets"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    Some(AssetInfo {
+                        name: a["name"].as_str()?.to_string(),
+                        browser_download_url: a["browser_download_url"].as_str()?.to_string(),
+                        size: a["size"].as_u64().unwrap_or(0),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 从 release 列表中挑出**版本号最高、且带本平台可安装 CLI 包**的那个。
 ///
 /// Gitee `GET /releases` 返回顺序是「旧版在前、新版在后」，直接取 `first()`
 /// 会拿到最旧的 release —— 见 `check_for_updates` 注释。这里不依赖接口排序。
-fn pick_latest_release(releases: &[serde_json::Value]) -> Option<&serde_json::Value> {
+///
+/// 关键：**没有本平台可安装附件的 release 直接跳过**（不是报错）。这样
+/// v1.0.600 只有 Windows 包时，macOS 用户仍能看到 v1.0.598（如果它有包），
+/// 而不是被提示到一个装不上的版本。
+fn pick_latest_installable_release<'a>(
+    releases: &'a [serde_json::Value],
+    os: &str,
+    arch: &str,
+) -> Option<&'a serde_json::Value> {
     let mut best: Option<&serde_json::Value> = None;
     for r in releases {
         let tag = r["tag_name"].as_str().unwrap_or("");
         // 非版本号占位 tag（如 "latest"）跳过
         if tag.trim_start_matches('v').split('.').count() < 2 {
+            continue;
+        }
+        // 平台/形态过滤：该 release 必须带本平台可安装的 CLI 便携包
+        let info = ReleaseInfo {
+            version: tag.trim_start_matches('v').to_string(),
+            tag: tag.to_string(),
+            url: String::new(),
+            notes: String::new(),
+            assets: assets_of(r),
+        };
+        if find_platform_asset_for(&info, os, arch).is_err() {
             continue;
         }
         // 注意参数顺序：compare_versions_simple(latest, current) 判断前者是否更新，
@@ -531,29 +586,21 @@ pub async fn check_for_updates_with_url(
         return Ok(None);
     }
 
-    let assets: Vec<AssetInfo> = release["assets"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|a| {
-                    Some(AssetInfo {
-                        name: a["name"].as_str()?.to_string(),
-                        browser_download_url: a["browser_download_url"].as_str()?.to_string(),
-                        size: a["size"].as_u64().unwrap_or(0),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // 自定义源同样要按平台/形态过滤：没有本平台可安装的 CLI 便携包就不提示
+    // （与官方源同一口径；GUI 安装器不能当 CLI 更新包）。
+    let info = ReleaseInfo {
+        version: latest_version.to_string(),
+        tag: release["tag_name"].as_str().unwrap_or("").to_string(),
+        url: release["html_url"].as_str().unwrap_or("").to_string(),
+        notes: release["body"].as_str().unwrap_or("").to_string(),
+        assets: assets_of(&release),
+    };
+    if find_platform_asset_for(&info, target_os(), target_arch()).is_err() {
+        return Ok(None);
+    }
 
     if compare_versions_simple(latest_version, current_version) {
-        Ok(Some(ReleaseInfo {
-            version: latest_version.to_string(),
-            tag: release["tag_name"].as_str().unwrap_or("").to_string(),
-            url: release["html_url"].as_str().unwrap_or("").to_string(),
-            notes: release["body"].as_str().unwrap_or("").to_string(),
-            assets,
-        }))
+        Ok(Some(info))
     } else {
         Ok(None)
     }
@@ -987,19 +1034,52 @@ fn case_insensitive_eq(a: &Path, b: &Path) -> bool {
         .eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
-/// 在 Release 附件中查找匹配当前平台的二进制文件
+/// 在 Release 附件中查找匹配**当前**平台的二进制文件（生产入口）。
 fn find_platform_asset(release: &ReleaseInfo) -> anyhow::Result<&AssetInfo> {
-    let platform_keywords = get_platform_keywords();
+    find_platform_asset_for(release, target_os(), target_arch())
+}
 
-    // 附件是否为「可直接落位的程序包」：便携 zip / 压缩包 / 裸二进制。
-    // NSIS 安装包（*setup*.exe）不能当更新 payload——它需要交互式安装向导，
-    // 静默替换成它会让下次启动弹安装界面而不是运行 CLI。
+/// 在 Release 附件中查找匹配指定平台的 CLI 便携包（纯函数，便于跨平台单测）。
+///
+/// 只认「CLI 便携包」形态：归档（zip/tar）或裸二进制。
+/// - 排除 NSIS 安装器（`*setup*.exe`）——它是 GUI 安装器，不能当 CLI payload；
+/// - 排除 macOS `.dmg` / Linux `.AppImage/.deb/.rpm`——那是 GUI 形态；
+/// - 排除校验和/文本。
+///
+/// 返回 Err 表示该 release **没有**本平台可安装的 CLI 包。`check_for_updates`
+/// 用它过滤版本（找不到就跳过该版本），安装阶段用它最终定位 payload。
+fn find_platform_asset_for<'a>(
+    release: &'a ReleaseInfo,
+    os: &str,
+    arch: &str,
+) -> anyhow::Result<&'a AssetInfo> {
+    let platform_keywords = get_platform_keywords_for(os, arch);
+    // 未知平台（`platform_keywords` 为空）必须显式拒绝，不能回退到「通用二进制」：
+    // 那会把 Windows zip 装到不认识的系统上。
+    if platform_keywords.is_empty() {
+        anyhow::bail!(
+            "不支持的平台 {os}/{arch}，无法判断 Release {} 中哪个附件可安装",
+            release.version
+        );
+    }
+
+    // 附件是否为「CLI 可直接落位的程序包」：便携 zip / 压缩包 / 裸二进制。
     let is_payload = |name_lower: &str| -> bool {
         if name_lower.ends_with(".sha256")
             || name_lower.ends_with(".sha512")
             || name_lower.ends_with(".md5")
             || name_lower.ends_with(".asc")
             || name_lower.ends_with(".txt")
+        {
+            return false;
+        }
+        // GUI 安装器形态：CLI 自动更新不能吃这些（安装方式完全不同）
+        if name_lower.ends_with(".dmg")
+            || name_lower.ends_with(".pkg")
+            || name_lower.ends_with(".appimage")
+            || name_lower.ends_with(".deb")
+            || name_lower.ends_with(".rpm")
+            || name_lower.ends_with(".msi")
         {
             return false;
         }
@@ -1039,19 +1119,28 @@ fn find_platform_asset(release: &ReleaseInfo) -> anyhow::Result<&AssetInfo> {
         }
     }
 
-    // 如果没有找到平台特定文件，尝试找通用二进制
+    // 第三轮（**仅无平台标记的通用文件名**）：`sinocode-cli.zip` 这类完全不带
+    // 平台词的附件。旧实现这里是 `name.contains("sinocode")`，macOS 上会把
+    // `SinoCode_CLI_<v>_win64.zip` 当成「通用二进制」选中（装错平台）。
+    // 现在要求：文件名不含任何**其它**平台的标记词。
     for asset in &release.assets {
         let name_lower = asset.name.to_lowercase();
-        if (name_lower.ends_with(".exe") || name_lower.contains("sinocode"))
-            && is_payload(&name_lower)
-        {
+        if !is_payload(&name_lower) {
+            continue;
+        }
+        if mentions_other_platform(&name_lower, os) {
+            continue;
+        }
+        if name_lower.ends_with(".exe") || name_lower.contains("sinocode") {
             return Ok(asset);
         }
     }
 
     anyhow::bail!(
-        "在 Release {} 中未找到适配当前平台的二进制文件。可用附件: {}",
+        "在 Release {} 中未找到适配 {}/{} 的 CLI 安装包。可用附件: {}",
         release.version,
+        os,
+        arch,
         release
             .assets
             .iter()
@@ -1061,29 +1150,56 @@ fn find_platform_asset(release: &ReleaseInfo) -> anyhow::Result<&AssetInfo> {
     )
 }
 
-/// 获取当前平台的关键词列表
-fn get_platform_keywords() -> Vec<&'static str> {
-    if cfg!(target_os = "windows") {
-        vec!["windows", "win64", "win32", "win-x86_64", "x86_64-windows"]
-    } else if cfg!(target_os = "macos") {
-        vec![
+/// 文件名是否带有**其它**平台的标记（用于「通用文件名」回退时排除跨平台误选）。
+///
+/// 只用于回退判定，正常路径按本平台关键词精确匹配。
+fn mentions_other_platform(name_lower: &str, os: &str) -> bool {
+    let markers: &[(&str, &[&str])] = &[
+        (
+            "windows",
+            &["windows", "win64", "win32", "win-x86_64", ".exe"],
+        ),
+        ("macos", &["macos", "darwin", "apple", ".dmg", ".pkg"]),
+        (
+            "linux",
+            &[
+                "linux",
+                "appimage",
+                ".deb",
+                ".rpm",
+                "x86_64-linux",
+                "aarch64-linux",
+            ],
+        ),
+    ];
+    markers
+        .iter()
+        .filter(|(marker_os, _)| *marker_os != os)
+        .any(|(_, words)| words.iter().any(|w| name_lower.contains(w)))
+}
+
+/// 获取指定平台的关键词列表（按 os/arch 参数化，便于跨平台单测）。
+fn get_platform_keywords_for(os: &str, arch: &str) -> Vec<&'static str> {
+    match os {
+        "windows" => vec!["windows", "win64", "win32", "win-x86_64", "x86_64-windows"],
+        "macos" => vec![
             "macos",
             "darwin",
             "mac",
             "apple",
             "x86_64-apple",
             "aarch64-apple",
-        ]
-    } else if cfg!(target_os = "linux") {
-        if cfg!(target_arch = "x86_64") {
-            vec!["linux", "x86_64-linux", "amd64", "linux-x86_64"]
-        } else if cfg!(target_arch = "aarch64") {
-            vec!["linux", "aarch64-linux", "arm64", "linux-aarch64"]
-        } else {
-            vec!["linux"]
+        ],
+        "linux" => {
+            if arch == "aarch64" {
+                vec!["linux", "aarch64-linux", "arm64", "linux-aarch64"]
+            } else if arch == "x86_64" {
+                vec!["linux", "x86_64-linux", "amd64", "linux-x86_64"]
+            } else {
+                vec!["linux"]
+            }
         }
-    } else {
-        vec![]
+        _ => vec![],
     }
 }
 
@@ -1607,7 +1723,7 @@ mod tests {
     }
 
     #[test]
-    fn test_find_platform_asset() {
+    fn test_find_platform_asset_for_each_os() {
         let release = ReleaseInfo {
             version: "1.0.0".to_string(),
             tag: "v1.0.0".to_string(),
@@ -1637,13 +1753,134 @@ mod tests {
             ],
         };
 
-        let result = find_platform_asset(&release);
-        // 在不同平台上会有不同结果，确保函数能正常执行
-        if cfg!(target_os = "windows") {
-            assert!(result.is_ok());
-            let asset = result.unwrap();
-            assert!(asset.name.contains("win"));
-        }
+        // 平台参数化后可在任意宿主上断言三家平台的精确结果（旧测试只在 Windows 上跑）
+        let win = find_platform_asset_for(&release, "windows", "x86_64").expect("Windows 应有包");
+        assert!(win.name.contains("windows"));
+        let mac = find_platform_asset_for(&release, "macos", "aarch64").expect("macOS 应有包");
+        assert!(mac.name.contains("macos"));
+        let linux = find_platform_asset_for(&release, "linux", "x86_64").expect("Linux 应有包");
+        assert!(linux.name.contains("linux"));
+    }
+
+    /// 回归（2026-11-18）：旧 `find_platform_asset` 第三轮回退用
+    /// `name.contains("sinocode")`，macOS/Linux 上遇到只有 Windows 包的 release
+    /// 会选中 `SinoCode_CLI_*_win64.zip`——装错平台。现在必须报错。
+    #[test]
+    fn test_find_platform_asset_rejects_other_platform_generic() {
+        let release = ReleaseInfo {
+            version: "1.0.600".to_string(),
+            tag: "v1.0.600".to_string(),
+            url: "https://example.com".to_string(),
+            notes: "".to_string(),
+            assets: vec![
+                AssetInfo {
+                    name: "SinoCode_CLI_1.0.600_win64.zip".to_string(),
+                    browser_download_url: "https://example.com/zip".to_string(),
+                    size: 1024,
+                },
+                AssetInfo {
+                    name: "SinoCode_1.0.600_x64-setup.exe".to_string(),
+                    browser_download_url: "https://example.com/setup".to_string(),
+                    size: 2048,
+                },
+            ],
+        };
+
+        assert!(
+            find_platform_asset_for(&release, "macos", "aarch64").is_err(),
+            "只有 Windows 包时 macOS 不得选中 win64.zip"
+        );
+        assert!(
+            find_platform_asset_for(&release, "linux", "x86_64").is_err(),
+            "只有 Windows 包时 Linux 不得选中 win64.zip"
+        );
+        assert!(
+            find_platform_asset_for(&release, "windows", "x86_64").is_ok(),
+            "Windows 本身必须能选中"
+        );
+    }
+
+    /// 回归：macOS 的 GUI 安装器（.dmg）不是 CLI 更新 payload；
+    /// 只有 dmg 时 CLI 必须判定「没有可安装包」。
+    #[test]
+    fn test_gui_installer_is_not_cli_payload() {
+        let release = ReleaseInfo {
+            version: "1.0.600".to_string(),
+            tag: "v1.0.600".to_string(),
+            url: "https://example.com".to_string(),
+            notes: "".to_string(),
+            assets: vec![
+                AssetInfo {
+                    name: "SinoCode_1.0.600_aarch64.dmg".to_string(),
+                    browser_download_url: "https://example.com/dmg".to_string(),
+                    size: 1024,
+                },
+                AssetInfo {
+                    name: "SinoCode_1.0.600_amd64.AppImage".to_string(),
+                    browser_download_url: "https://example.com/appimage".to_string(),
+                    size: 2048,
+                },
+            ],
+        };
+        assert!(find_platform_asset_for(&release, "macos", "aarch64").is_err());
+        assert!(find_platform_asset_for(&release, "linux", "x86_64").is_err());
+    }
+
+    /// 核心回归（用户 2026-11-18 指出）：新版本只发 Windows 包时，
+    /// macOS 用户必须看到**自己平台**能装的最高版本（这里是 1.0.598），
+    /// 而不是被提示 1.0.600（装不上）。Linux 完全没包时不提示。
+    #[test]
+    fn test_pick_latest_installable_release_filters_by_platform() {
+        let releases: Vec<serde_json::Value> = vec![
+            serde_json::json!({
+                "tag_name": "v1.0.598",
+                "assets": [
+                    {"name": "SinoCode_CLI_1.0.598_win64.zip", "browser_download_url": "https://x/w598"},
+                    {"name": "SinoCode_CLI_1.0.598_macos.tar.gz", "browser_download_url": "https://x/m598"}
+                ]
+            }),
+            serde_json::json!({
+                "tag_name": "v1.0.600",
+                "assets": [
+                    {"name": "SinoCode_CLI_1.0.600_win64.zip", "browser_download_url": "https://x/w600"},
+                    {"name": "SinoCode_1.0.600_x64-setup.exe", "browser_download_url": "https://x/s600"}
+                ]
+            }),
+        ];
+
+        let win = pick_latest_installable_release(&releases, "windows", "x86_64")
+            .expect("Windows 应看到 1.0.600");
+        assert_eq!(win["tag_name"].as_str().unwrap(), "v1.0.600");
+
+        let mac = pick_latest_installable_release(&releases, "macos", "aarch64")
+            .expect("macOS 应回退到 1.0.598");
+        assert_eq!(
+            mac["tag_name"].as_str().unwrap(),
+            "v1.0.598",
+            "只有 Windows 包的更高版本必须被跳过，不能提示装不上的版本"
+        );
+
+        assert!(
+            pick_latest_installable_release(&releases, "linux", "x86_64").is_none(),
+            "没有任何 Linux 包时不得提示可升级"
+        );
+    }
+
+    /// 全部 release 都带本平台包时，仍按版本号取最高（不被过滤逻辑打乱）。
+    #[test]
+    fn test_pick_latest_installable_release_keeps_max_version() {
+        let releases: Vec<serde_json::Value> = vec![
+            serde_json::json!({
+                "tag_name": "v1.0.600",
+                "assets": [{"name": "SinoCode_CLI_1.0.600_macos.tar.gz", "browser_download_url": "https://x/a"}]
+            }),
+            serde_json::json!({
+                "tag_name": "v1.0.598",
+                "assets": [{"name": "SinoCode_CLI_1.0.598_macos.tar.gz", "browser_download_url": "https://x/b"}]
+            }),
+        ];
+        let best = pick_latest_installable_release(&releases, "macos", "x86_64").unwrap();
+        assert_eq!(best["tag_name"].as_str().unwrap(), "v1.0.600");
     }
 
     #[test]
@@ -1819,10 +2056,9 @@ mod tests {
                 },
             ],
         };
-        let asset = find_platform_asset(&release).expect("应找到平台附件");
-        if cfg!(target_os = "windows") {
-            assert_eq!(asset.name, "SinoCode_CLI_1.0.999_win64.zip");
-        }
+        let asset =
+            find_platform_asset_for(&release, "windows", "x86_64").expect("Windows 应找到平台附件");
+        assert_eq!(asset.name, "SinoCode_CLI_1.0.999_win64.zip");
         // 任何平台都绝不能选安装器/校验和
         assert!(!asset.name.to_lowercase().contains("setup"));
         assert!(!asset.name.ends_with(".txt"));
@@ -1830,22 +2066,30 @@ mod tests {
 
     #[test]
     fn test_pick_latest_release_ignores_gitee_order() {
-        // 复现 Gitee /releases 的真实顺序：v1.0.430 排在 v1.0.431 前面
+        // 复现 Gitee /releases 的真实顺序：v1.0.430 排在 v1.0.431 前面。
+        // 两个版本都带 Windows CLI 包，确保过滤逻辑不打乱「取最高版本」。
+        let assets = |v: &str| {
+            vec![serde_json::json!({
+                "name": format!("SinoCode_CLI_{v}_win64.zip"),
+                "browser_download_url": "https://x/zip"
+            })]
+        };
         let releases: Vec<serde_json::Value> = vec![
-            serde_json::json!({"tag_name": "v1.0.430", "created_at": "2026-10-05T15:32:30+08:00"}),
-            serde_json::json!({"tag_name": "v1.0.431", "created_at": "2026-10-05T20:40:22+08:00"}),
+            serde_json::json!({"tag_name": "v1.0.430", "created_at": "2026-10-05T15:32:30+08:00", "assets": assets("1.0.430")}),
+            serde_json::json!({"tag_name": "v1.0.431", "created_at": "2026-10-05T20:40:22+08:00", "assets": assets("1.0.431")}),
         ];
-        let latest = pick_latest_release(&releases).expect("应有 release");
+        let latest =
+            pick_latest_installable_release(&releases, "windows", "x86_64").expect("应有 release");
         assert_eq!(latest["tag_name"].as_str().unwrap(), "v1.0.431");
 
         // 乱序 + 三版本
         let mixed: Vec<serde_json::Value> = vec![
-            serde_json::json!({"tag_name": "v1.0.429"}),
-            serde_json::json!({"tag_name": "v1.0.431"}),
-            serde_json::json!({"tag_name": "v1.0.430"}),
+            serde_json::json!({"tag_name": "v1.0.429", "assets": assets("1.0.429")}),
+            serde_json::json!({"tag_name": "v1.0.431", "assets": assets("1.0.431")}),
+            serde_json::json!({"tag_name": "v1.0.430", "assets": assets("1.0.430")}),
         ];
         assert_eq!(
-            pick_latest_release(&mixed).unwrap()["tag_name"]
+            pick_latest_installable_release(&mixed, "windows", "x86_64").unwrap()["tag_name"]
                 .as_str()
                 .unwrap(),
             "v1.0.431"
@@ -1860,15 +2104,29 @@ mod tests {
         // 占位 tag 跳过；空列表
         let with_placeholder: Vec<serde_json::Value> = vec![
             serde_json::json!({"tag_name": "latest"}),
-            serde_json::json!({"tag_name": "v1.0.432"}),
+            serde_json::json!({"tag_name": "v1.0.432", "assets": assets("1.0.432")}),
         ];
         assert_eq!(
-            pick_latest_release(&with_placeholder).unwrap()["tag_name"]
+            pick_latest_installable_release(&with_placeholder, "windows", "x86_64").unwrap()
+                ["tag_name"]
                 .as_str()
                 .unwrap(),
             "v1.0.432"
         );
-        assert!(pick_latest_release(&[]).is_none());
+        assert!(pick_latest_installable_release(&[], "windows", "x86_64").is_none());
+    }
+
+    /// 翻页 URL 必须显式携带 page 与 per_page=100（旧 CLI 固定 per_page=20
+    /// 只取一页，分平台过滤后可能看不到本平台的最新包）。
+    #[test]
+    fn test_releases_page_url_params() {
+        let url = releases_page_url("", 2);
+        assert!(url.contains("per_page=100"));
+        assert!(url.contains("page=2"));
+        assert!(!url.contains("access_token"));
+        let url = releases_page_url("tok", 1);
+        assert!(url.contains("access_token=tok"));
+        assert!(url.contains("per_page=100"));
     }
 
     #[test]

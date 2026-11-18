@@ -134,7 +134,10 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
     false
 }
 
-/// 从 release 列表中挑出**版本号最高**的那个。
+/// 更新决策（纯函数，供 `check_update` 复用且便于单测）。
+///
+/// 返回 `(选中 release, 最新 tag, 是否有更新)`；列表里没有可识别版本号、
+/// 或没有任何版本带本平台 GUI 安装器时返回 `None`（→ 不提示升级）。
 ///
 /// ## 为什么不能直接用 `releases.first()`
 ///
@@ -154,12 +157,63 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
 /// - 落后两个以上版本的同理，还可能"倒退"到比当前更旧的 release。
 ///
 /// 因此这里不依赖接口排序，自行比较版本号取最大者。
-pub fn pick_latest_release(releases: &[serde_json::Value]) -> Option<&serde_json::Value> {
+///
+/// **平台形态感知**：只在「带当前 OS 可安装 GUI 安装器」的 release 里选最高
+/// 版本。Windows 连续发版而 macOS/Linux 未跟上是常态；只看版本号会让
+/// macOS 用户看到「发现新版本、可升级」，点下载才报「未找到 GUI 安装包资源」。
+/// GUI 安装器与 CLI 便携包互不通用，这里只认前者。
+pub fn decide_update_for_os<'a>(
+    current_version: &str,
+    releases: &'a [serde_json::Value],
+    os: &str,
+) -> Option<(&'a serde_json::Value, String, bool)> {
+    let latest = pick_latest_installable_release(releases, os)?;
+    let tag = latest["tag_name"].as_str()?.to_string();
+    let update_available = is_newer(current_version, &tag);
+    Some((latest, tag, update_available))
+}
+
+/// 该文件名是否为指定 OS 的 **GUI 安装器**。
+///
+/// 与 CLI 便携包严格区分：NSIS setup.exe / dmg / AppImage·deb·rpm 是 GUI 形态，
+/// CLI 便携 zip 不是。自动更新在「检测」阶段就要用同一判定，否则会提示一个
+/// 本平台没有安装器的版本。
+pub fn is_gui_installer_for_os(name: &str, os: &str) -> bool {
+    match os {
+        "windows" => name.ends_with("setup.exe") && !name.contains("CLI"),
+        "macos" => name.ends_with(".dmg"),
+        "linux" => name.ends_with(".AppImage") || name.ends_with(".deb") || name.ends_with(".rpm"),
+        _ => false,
+    }
+}
+
+/// release 是否带指定 OS 的 GUI 安装器。
+fn release_has_gui_installer(release: &serde_json::Value, os: &str) -> bool {
+    release["assets"].as_array().is_some_and(|assets| {
+        assets.iter().any(|a| {
+            let name = a["name"].as_str().unwrap_or("");
+            is_gui_installer_for_os(name, os)
+        })
+    })
+}
+
+/// 从 release 列表里挑出**版本号最高、且带指定 OS GUI 安装器**的那个。
+///
+/// 没有本平台安装器的 release 直接跳过（不是报错）：这样 v1.0.600 只发
+/// Windows 安装包时，macOS 用户仍能看到 v1.0.598（若它有 dmg），而不是被
+/// 提示到一个装不上的版本。全部都不适配时返回 `None` → 不提示升级。
+pub fn pick_latest_installable_release<'a>(
+    releases: &'a [serde_json::Value],
+    os: &str,
+) -> Option<&'a serde_json::Value> {
     let mut best: Option<&serde_json::Value> = None;
     for r in releases {
         let tag = r["tag_name"].as_str().unwrap_or("");
         // 取不到 tag_name（或明显是 "latest" 之类非版本号的占位 tag）的跳过
         if tag.trim_start_matches('v').split('.').count() < 2 {
+            continue;
+        }
+        if !release_has_gui_installer(r, os) {
             continue;
         }
         let is_better = match best {
@@ -171,19 +225,6 @@ pub fn pick_latest_release(releases: &[serde_json::Value]) -> Option<&serde_json
         }
     }
     best
-}
-
-/// 更新决策（纯函数，供 `check_update` 复用且便于单测）。
-///
-/// 返回 `(最新 tag, 是否有更新)`；列表里没有可识别版本号的 release 时返回 `None`。
-pub fn decide_update<'a>(
-    current_version: &str,
-    releases: &'a [serde_json::Value],
-) -> Option<(&'a serde_json::Value, String, bool)> {
-    let latest = pick_latest_release(releases)?;
-    let tag = latest["tag_name"].as_str()?.to_string();
-    let update_available = is_newer(current_version, &tag);
-    Some((latest, tag, update_available))
 }
 
 // =============================================================================
@@ -238,11 +279,12 @@ fn releases_page_url(token: &str, page: u32) -> String {
 ///
 /// Gitee `GET /releases` 按**创建时间升序**返回（最新在列表尾部）。旧实现固定
 /// `per_page=20` 只请求第 1 页：仓库 release 总数达到 22 个后，第 1 页只有
-/// v1.0.430~v1.0.453，`pick_latest_release` 在其中选出的最高版本 ≤ 当前版本
-/// → 永远提示「已是最新」，新版本形同隐身。
+/// v1.0.430~v1.0.453，`pick_latest_installable_release` 在其中选出的最高版本
+/// ≤ 当前版本 → 永远提示「已是最新」，新版本形同隐身。
 ///
 /// 这里以 per_page=100 翻页拉全（页满才继续，尾页不满即停，最多
-/// [`MAX_RELEASE_PAGES`] 页防御性封顶），再交由 `pick_latest_release` 取最大版本号。
+/// [`MAX_RELEASE_PAGES`] 页防御性封顶），再交由
+/// `pick_latest_installable_release` 取「本平台可安装」的最大版本号。
 async fn fetch_all_releases(
     client: &reqwest::Client,
     token: &str,
@@ -281,12 +323,34 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
         .map_err(|e| format!("HTTP client init failed: {}", e))?;
 
     let releases = fetch_all_releases(&client, &token).await?;
+    if releases.is_empty() {
+        return Err("No valid releases found".to_string());
+    }
 
-    // 取版本号最高的 release，并判断它是否比当前版本新。
-    // 注意：Gitee /releases 列表并非按创建时间倒序（旧版在前，见 pick_latest_release 注释），
-    // 直接取 first() 会永远拿到最旧的版本 → 更新检查形同虚设。
-    let (latest, tag, update_available) = decide_update(current_version, &releases)
-        .ok_or_else(|| "No valid releases found".to_string())?;
+    // 取「版本号最高 + 带本平台 GUI 安装器」的 release，并判断它是否比当前版本新。
+    // 注意：Gitee /releases 列表并非按创建时间倒序（旧版在前，见
+    // pick_latest_installable_release 注释），直接取 first() 会永远拿到最旧版本。
+    // 平台过滤同时保证：只在 Windows 发版、macOS 没包时，macOS 用户看到的是
+    // 自己平台能装的最高版本，而不是一个没有 dmg 的版本。
+    let os = std::env::consts::OS;
+    let Some((latest, tag, update_available)) =
+        decide_update_for_os(current_version, &releases, os)
+    else {
+        // 有 release，但没有任何一个带本平台 GUI 安装器：这是「本平台暂时没有
+        // 可升级版本」，不是错误（macOS/Linux 尚未发首版时是常态）。返回
+        // update_available=false，让 UI 显示「已是最新」而不是错误弹窗。
+        return Ok(UpdateCheckResult {
+            current_version: current_version.to_string(),
+            latest_version: current_version.to_string(),
+            update_available: false,
+            release_url: format!("https://gitee.com/{}/{}/releases", GITEE_OWNER, GITEE_REPO),
+            body: String::new(),
+            exe_url: String::new(),
+            cli_zip_url: String::new(),
+            exe_size: 0,
+            cli_zip_size: 0,
+        });
+    };
 
     let release_url = latest["html_url"]
         .as_str()
@@ -298,15 +362,17 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
 
     let body = latest["body"].as_str().unwrap_or("").to_string();
 
-    // 找"当前平台"的 GUI 安装包资产 + CLI zip 资产。
+    // 没有更新时不要让 UI 显示一个比当前更旧的「最新版本」：
+    // 例：macOS 用户已装 1.0.599，但 macOS 侧最高可装是 1.0.598。
+    let display_latest = if update_available {
+        tag.clone()
+    } else {
+        current_version.to_string()
+    };
+
+    // 找当前平台的 GUI 安装包资产 + 同平台 CLI zip 资产。
     // exe_url/exe_size 语义=当前平台的安装包（Windows: setup.exe；macOS: .dmg；Linux: AppImage/deb/rpm）。
     let assets = latest["assets"].as_array().cloned().unwrap_or_default();
-    let is_target_pkg = |name: &str| match std::env::consts::OS {
-        "windows" => name.ends_with("setup.exe") && !name.contains("CLI"),
-        "macos" => name.ends_with(".dmg"),
-        "linux" => name.ends_with(".AppImage") || name.ends_with(".deb") || name.ends_with(".rpm"),
-        _ => false,
-    };
     let mut exe_url = String::new();
     let mut exe_size = 0u64;
     let mut cli_zip_url = String::new();
@@ -321,12 +387,12 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
         let size = asset["size"].as_u64().unwrap_or(0);
 
         // 当前平台的 GUI 安装包（注意结尾是 -setup.exe，此前用 ends_with("_setup.exe") 永不匹配）
-        if is_target_pkg(name) && exe_url.is_empty() {
+        if is_gui_installer_for_os(name, os) && exe_url.is_empty() {
             exe_url = dl.clone();
             exe_size = size;
         }
-        // CLI zip: 匹配 SinoCode_CLI_*.zip
-        if name.contains("CLI") && name.ends_with(".zip") && cli_zip_url.is_empty() {
+        // 同平台 CLI zip（GUI 也提供 CLI 便携包下载入口；跨平台 zip 不选）
+        if is_cli_zip_for_os(name, os) && cli_zip_url.is_empty() {
             cli_zip_url = dl.clone();
             cli_zip_size = size;
         }
@@ -334,7 +400,7 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
 
     Ok(UpdateCheckResult {
         current_version: current_version.to_string(),
-        latest_version: tag,
+        latest_version: display_latest,
         update_available,
         release_url,
         body,
@@ -343,6 +409,25 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
         exe_size,
         cli_zip_size,
     })
+}
+
+/// 该文件名是否为指定 OS 的 **CLI 便携 zip**（GUI 侧同时提供 CLI 下载入口）。
+fn is_cli_zip_for_os(name: &str, os: &str) -> bool {
+    if !(name.contains("CLI") && name.ends_with(".zip")) {
+        return false;
+    }
+    match os {
+        "windows" => {
+            let n = name.to_lowercase();
+            n.contains("win64") || n.contains("windows") || n.contains("win32")
+        }
+        "macos" => {
+            let n = name.to_lowercase();
+            n.contains("macos") || n.contains("darwin") || n.contains("apple")
+        }
+        "linux" => name.to_lowercase().contains("linux"),
+        _ => false,
+    }
 }
 
 // =============================================================================
@@ -1170,26 +1255,33 @@ mod tests {
 
     /// 回归（v1.0.453 检测不到 v1.0.455 的根因）：Gitee /releases 按创建时间**升序**
     /// 返回，仓库 release 总数达 22 个时，旧实现固定 per_page=20 的第 1 页只含
-    /// 最旧的 20 个（v1.0.430~v1.0.453）——pick_latest_release 在其中选出的最高
-    /// 版本恰为当前版本 → 永远提示「已是最新」，新版本形同隐身。
+    /// 最旧的 20 个（v1.0.430~v1.0.453）——挑版本时在其中得到的最高版本恰为
+    /// 当前版本 → 永远提示「已是最新」，新版本形同隐身。
     /// 修复后翻页拉全量列表，必须能选出 v1.0.455 并正确提示更新。
     #[test]
     fn test_per_page_truncation_hides_newest_release() {
-        // 复刻真实仓库形态：22 个 release，升序（430..455 区间跳 4 个号）
+        // 复刻真实仓库形态：22 个 release，升序（430..455 区间跳 4 个号）。
+        // 每个都带 Windows GUI 安装器，确保平台过滤不参与本次翻页回归的判定。
         let releases: Vec<serde_json::Value> = (430u32..=455)
             .filter(|n| !matches!(n, 432 | 436 | 437 | 438))
-            .map(|n| serde_json::json!({ "tag_name": format!("v1.0.{}", n) }))
+            .map(|n| {
+                serde_json::json!({
+                    "tag_name": format!("v1.0.{}", n),
+                    "assets": [{"name": format!("SinoCode_1.0.{}_x64-setup.exe", n)}]
+                })
+            })
             .collect();
         assert_eq!(releases.len(), 22);
 
         // 旧实现：只看第 1 页（前 20 个，即 v1.0.430~v1.0.453）→ 误判「已是最新」
         let old_first_page = &releases[..20];
-        let (_, tag, available) = decide_update("1.0.453", old_first_page).unwrap();
+        let (_, tag, available) =
+            decide_update_for_os("1.0.453", old_first_page, "windows").unwrap();
         assert_eq!(tag, "v1.0.453", "第 1 页最高版本恰为当前版本");
         assert!(!available, "旧实现必然漏检（本回归的病灶）");
 
         // 修复后：翻页拉全 22 个 → 选出 v1.0.455，正确提示更新
-        let (_, tag, available) = decide_update("1.0.453", &releases).unwrap();
+        let (_, tag, available) = decide_update_for_os("1.0.453", &releases, "windows").unwrap();
         assert_eq!(tag, "v1.0.455");
         assert!(available);
     }
@@ -1207,14 +1299,29 @@ mod tests {
     }
 
     #[test]
-    fn test_pick_latest_release_ignores_gitee_order() {
+    fn test_pick_latest_installable_release_ignores_gitee_order() {
         // 复现 Gitee /releases 的真实返回顺序：旧版在前、新版在后
-        // （v1.0.430 @15:32:30 排在 v1.0.431 @20:40:22 前面）
+        // （v1.0.430 @15:32:30 排在 v1.0.431 @20:40:22 前面）。
+        // 每个都带 Windows GUI 安装器，聚焦版本排序本身。
+        let win_setup = |v: &str| {
+            serde_json::json!({
+                "tag_name": format!("v1.0.{v}"),
+                "assets": [{"name": format!("SinoCode_1.0.{v}_x64-setup.exe")}]
+            })
+        };
         let releases: Vec<serde_json::Value> = vec![
-            serde_json::json!({"tag_name": "v1.0.430", "created_at": "2026-10-05T15:32:30+08:00"}),
-            serde_json::json!({"tag_name": "v1.0.431", "created_at": "2026-10-05T20:40:22+08:00"}),
+            serde_json::json!({
+                "tag_name": "v1.0.430",
+                "created_at": "2026-10-05T15:32:30+08:00",
+                "assets": [{"name": "SinoCode_1.0.430_x64-setup.exe"}]
+            }),
+            serde_json::json!({
+                "tag_name": "v1.0.431",
+                "created_at": "2026-10-05T20:40:22+08:00",
+                "assets": [{"name": "SinoCode_1.0.431_x64-setup.exe"}]
+            }),
         ];
-        let latest = pick_latest_release(&releases).expect("应有 release");
+        let latest = pick_latest_installable_release(&releases, "windows").expect("应有 release");
         assert_eq!(
             latest["tag_name"].as_str().unwrap(),
             "v1.0.431",
@@ -1222,13 +1329,10 @@ mod tests {
         );
 
         // 乱序 + 三版本：必须稳定选到最大号
-        let mixed: Vec<serde_json::Value> = vec![
-            serde_json::json!({"tag_name": "v1.0.429"}),
-            serde_json::json!({"tag_name": "v1.0.431"}),
-            serde_json::json!({"tag_name": "v1.0.430"}),
-        ];
+        let mixed: Vec<serde_json::Value> =
+            vec![win_setup("429"), win_setup("431"), win_setup("430")];
         assert_eq!(
-            pick_latest_release(&mixed).unwrap()["tag_name"]
+            pick_latest_installable_release(&mixed, "windows").unwrap()["tag_name"]
                 .as_str()
                 .unwrap(),
             "v1.0.431"
@@ -1236,18 +1340,88 @@ mod tests {
 
         // 非版本号的占位 tag 必须被跳过，不能把 "latest" 当版本号
         let with_placeholder: Vec<serde_json::Value> = vec![
-            serde_json::json!({"tag_name": "latest"}),
-            serde_json::json!({"tag_name": "v1.0.432"}),
+            serde_json::json!({"tag_name": "latest", "assets": [{"name": "SinoCode_latest_x64-setup.exe"}]}),
+            win_setup("432"),
         ];
         assert_eq!(
-            pick_latest_release(&with_placeholder).unwrap()["tag_name"]
+            pick_latest_installable_release(&with_placeholder, "windows").unwrap()["tag_name"]
                 .as_str()
                 .unwrap(),
             "v1.0.432"
         );
 
         // 空列表
-        assert!(pick_latest_release(&[]).is_none());
+        assert!(pick_latest_installable_release(&[], "windows").is_none());
+    }
+
+    /// 核心回归（用户 2026-11-18 指出）：新版本只发 Windows 安装包时，
+    /// macOS 用户必须看到自己平台能装的最高版本（1.0.598），而不是 1.0.600。
+    #[test]
+    fn test_decide_update_filters_by_platform() {
+        let releases: Vec<serde_json::Value> = vec![
+            serde_json::json!({
+                "tag_name": "v1.0.598",
+                "assets": [
+                    {"name": "SinoCode_1.0.598_x64-setup.exe"},
+                    {"name": "SinoCode_1.0.598_aarch64.dmg"}
+                ]
+            }),
+            serde_json::json!({
+                "tag_name": "v1.0.600",
+                "assets": [
+                    {"name": "SinoCode_1.0.600_x64-setup.exe"},
+                    {"name": "SinoCode_CLI_1.0.600_win64.zip"}
+                ]
+            }),
+        ];
+
+        let (_, tag, available) = decide_update_for_os("1.0.590", &releases, "windows").unwrap();
+        assert_eq!(tag, "v1.0.600");
+        assert!(available, "Windows 有 1.0.600 安装包，应提示");
+
+        let (_, tag, available) = decide_update_for_os("1.0.590", &releases, "macos").unwrap();
+        assert_eq!(
+            tag, "v1.0.598",
+            "只有 Windows 包时 macOS 不得被提示到 1.0.600"
+        );
+        assert!(available, "macOS 仍有可装的 1.0.598");
+
+        // 本平台已是最新的可安装版本 → 不提示（哪怕有更高版本的别家包）
+        let (_, tag, available) = decide_update_for_os("1.0.598", &releases, "macos").unwrap();
+        assert_eq!(tag, "v1.0.598");
+        assert!(!available);
+
+        // 完全没有本平台安装器 → None（不提示升级）
+        assert!(decide_update_for_os("1.0.590", &releases, "linux").is_none());
+    }
+
+    /// GUI 安装器形态判定：CLI 便携 zip 不是 GUI 安装器，反之亦然。
+    #[test]
+    fn test_is_gui_installer_for_os() {
+        assert!(is_gui_installer_for_os(
+            "SinoCode_1.0.600_x64-setup.exe",
+            "windows"
+        ));
+        assert!(!is_gui_installer_for_os(
+            "SinoCode_CLI_1.0.600_win64.zip",
+            "windows"
+        ));
+        assert!(is_gui_installer_for_os(
+            "SinoCode_1.0.600_aarch64.dmg",
+            "macos"
+        ));
+        assert!(!is_gui_installer_for_os(
+            "SinoCode_CLI_1.0.600_macos.tar.gz",
+            "macos"
+        ));
+        assert!(is_gui_installer_for_os(
+            "SinoCode_1.0.600_amd64.AppImage",
+            "linux"
+        ));
+        assert!(!is_gui_installer_for_os(
+            "SinoCode_1.0.600_x64-setup.exe",
+            "macos"
+        ));
     }
 
     #[test]
@@ -1270,17 +1444,17 @@ mod tests {
         ];
 
         let (_latest, tag, available) =
-            decide_update("1.0.430", &releases).expect("应有有效 release");
+            decide_update_for_os("1.0.430", &releases, "windows").expect("应有有效 release");
         assert_eq!(tag, "v1.0.431");
         assert!(available, "v1.0.430 用户必须能看到 v1.0.431 的更新");
 
         // 已是最新版 → 不提示
-        let (_l, tag2, available2) = decide_update("1.0.431", &releases).unwrap();
+        let (_l, tag2, available2) = decide_update_for_os("1.0.431", &releases, "windows").unwrap();
         assert_eq!(tag2, "v1.0.431");
         assert!(!available2);
 
         // 落后两版 → 依然只提示最新那版（不能"倒退"到中间的 430）
-        let (_l, tag3, available3) = decide_update("1.0.429", &releases).unwrap();
+        let (_l, tag3, available3) = decide_update_for_os("1.0.429", &releases, "windows").unwrap();
         assert_eq!(tag3, "v1.0.431");
         assert!(available3);
     }
