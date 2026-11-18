@@ -97,7 +97,7 @@ Virtual Models、per-model compaction overrides、依赖 exact-pin、`ProtocolEv
 | 候选 | 取证命令 | 结果 |
 |---|---|---|
 | 背景子代理 | `rg "apply_async_completion"`；读 `tool_execution.rs:1196-1294` | 后台批次 + 自动回填已存在（v1.0.446），非缺口 |
-| 流式 JSON schema | `rg "StructuredOutputParser\|extract_json_from_text\|build_response_format"` | 仅模块自身测试 + `lib.rs` 重导出；无生产调用 |
+| 流式 JSON schema | `rg "StructuredOutputParser\|extract_json_from_text\|build_response_format"` | **取证时（接线前）**仅模块自身测试 + `lib.rs` 重导出、无生产调用；同日已按最小路径接线（见 §3 表格与 `docs/plan-structured-output-wiring.md` 实施结论） |
 | Pi 提示词模板 | `rg "prompt_template"`；读 `commands.rs` 与 `pipeline.rs` | 存活实现是 `plugins/commands.rs`（已接入 CLI/GUI），本轮已补齐引号分词与 `${@:...}`；`pipeline.rs` 是 SOP 流水线，不是提示词模板 |
 
 判定标准未变：**有生产调用点**才算已具备；零引用模块不得仅凭台账删除，必须人工核实后处理。
