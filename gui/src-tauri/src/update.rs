@@ -312,8 +312,129 @@ async fn fetch_all_releases(
     Ok(all)
 }
 
+// =============================================================================
+// 匿名兜底：Gitee API 对未认证请求限流（2026-11-18 实测匿名 403
+// `Rate Limit Exceeded`，带 token 才 200）。而 `tags.atom` 与 release 附件
+// 下载路径（含 SHA256SUMS.txt）匿名可读 —— 两者足以还原「版本 + 附件清单」。
+// 没有 GITEE_TOKEN 的用户此前会静默地永远收不到更新提示，这里补上兜底。
+// =============================================================================
+
+/// `tags.atom` 地址：匿名可读的版本 tag 列表（XML）。
+fn tags_atom_url() -> String {
+    format!("https://gitee.com/{}/{}/tags.atom", GITEE_OWNER, GITEE_REPO)
+}
+
+/// 从 atom XML 中解析 `vX.Y.Z` 形式的 tag，按版本**降序**去重返回。
+fn parse_versions_from_atom(xml: &str) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    // `<entry>` 与 `<title>` 可能在同一行（`<entry><title>v1.0.590</title>`），
+    // 不能要求整行以 `<title>` 开头——按标签片段提取。
+    for piece in xml.split("<title>").skip(1) {
+        let Some(end) = piece.find("</title>") else {
+            continue;
+        };
+        let inner = piece[..end].trim();
+        let numeric = inner.trim_start_matches('v');
+        if !inner.starts_with('v')
+            || numeric.split('.').count() < 2
+            || !numeric.chars().all(|c| c.is_ascii_digit() || c == '.')
+        {
+            continue;
+        }
+        tags.push(inner.to_string());
+    }
+    tags.sort_by(|a, b| {
+        if is_newer(b, a) {
+            std::cmp::Ordering::Less
+        } else if is_newer(a, b) {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    });
+    tags.dedup();
+    tags
+}
+
+/// 把 SHA256SUMS.txt 的每一行转成资产 JSON（下载 URL 按 Gitee 附件路径约定拼接）。
+/// size 记 0（兜底路径拿不到 size；下载侧的完整性由 SHA256 校验兜底）。
+fn release_json_from_sums(tag: &str, sums: &str) -> serde_json::Value {
+    let assets: Vec<serde_json::Value> = sums
+        .lines()
+        .filter_map(|line| {
+            let mut it = line.split_whitespace();
+            let (_hash, name) = (it.next()?, it.next()?);
+            let name = name.trim_start_matches('*');
+            let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+            if name.is_empty() {
+                return None;
+            }
+            Some(serde_json::json!({
+                "name": name,
+                "browser_download_url": format!(
+                    "https://gitee.com/{}/{}/releases/download/{}/{}",
+                    GITEE_OWNER, GITEE_REPO, tag, name
+                ),
+                "size": 0,
+            }))
+        })
+        .collect();
+    serde_json::json!({
+        "tag_name": tag,
+        "html_url": format!(
+            "https://gitee.com/{}/{}/releases/tag/{}",
+            GITEE_OWNER, GITEE_REPO, tag
+        ),
+        "body": "",
+        "assets": assets,
+    })
+}
+
+/// 匿名兜底最多尝试的候选版本数（均为比当前版本新的 tag，降序）。
+const ANON_FALLBACK_MAX_TAGS: usize = 10;
+
+/// 匿名兜底：`tags.atom` 取候选版本 → 逐个拉 `SHA256SUMS.txt`（匿名 302→200）
+/// 还原附件清单，返回可参与既有版本选择/平台过滤的 release JSON 列表。
+async fn fetch_releases_via_atom(
+    client: &reqwest::Client,
+    current_version: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    let resp = client
+        .get(tags_atom_url())
+        .send()
+        .await
+        .map_err(|e| format!("tags.atom request failed: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("tags.atom returned HTTP {}", resp.status()));
+    }
+    let xml = resp.text().await.map_err(|e| e.to_string())?;
+
+    let mut out = Vec::new();
+    for tag in parse_versions_from_atom(&xml)
+        .into_iter()
+        .filter(|tag| is_newer(current_version, tag))
+        .take(ANON_FALLBACK_MAX_TAGS)
+    {
+        let sums_url = format!(
+            "https://gitee.com/{}/{}/releases/download/{}/SHA256SUMS.txt",
+            GITEE_OWNER, GITEE_REPO, tag
+        );
+        let sums = match client.get(&sums_url).send().await {
+            Ok(r) if r.status().is_success() => match r.text().await {
+                Ok(t) => t,
+                Err(_) => continue,
+            },
+            // 该 tag 没有 release 附件（只有 tag）→ 继续看下一个版本
+            _ => continue,
+        };
+        out.push(release_json_from_sums(&tag, &sums));
+    }
+    Ok(out)
+}
+
 pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, String> {
-    // access_token 从环境变量读取，未设置时省略（公开仓库可用，但有限速）
+    // access_token 从环境变量读取，未设置时省略（Gitee 对匿名请求限流，
+    // 2026-11-18 实测匿名 403 Rate Limit Exceeded → 走 tags.atom 兜底）
     let token = std::env::var("GITEE_TOKEN").unwrap_or_default();
 
     let client = reqwest::Client::builder()
@@ -322,7 +443,20 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
         .build()
         .map_err(|e| format!("HTTP client init failed: {}", e))?;
 
-    let releases = fetch_all_releases(&client, &token).await?;
+    let releases = match fetch_all_releases(&client, &token).await {
+        Ok(v) => v,
+        Err(e) => {
+            // API 不可用（匿名限流 / 网络故障）：改走 tags.atom + SHA256SUMS 兜底。
+            // 旧实现直接返回 Err → GUI 只在手动检查时弹「检查更新失败」，
+            // 自动更新流程静默跳过；没有 GITEE_TOKEN 的用户永远收不到更新。
+            fetch_releases_via_atom(&client, current_version)
+                .await
+                .map_err(|fallback_err| {
+                    // 不再把 "HTTP 403" 原文甩给用户：说明是限流 + 给出可操作建议
+                    format!("更新检查失败（Gitee 接口不可用：{e}；匿名兜底也失败：{fallback_err}）。可稍后重试，或设置 GITEE_TOKEN 环境变量后重启")
+                })?
+        }
+    };
     if releases.is_empty() {
         return Err("No valid releases found".to_string());
     }
@@ -1296,6 +1430,71 @@ mod tests {
         let url = releases_page_url("tok", 1);
         assert!(url.contains("access_token=tok"));
         assert!(url.contains("page=1"));
+    }
+
+    /// 回归（2026-11-18 用户实测）：Gitee API 匿名请求被限流（403 Rate Limit
+    /// Exceeded），旧实现直接 Err → 自动更新静默跳过。匿名兜底从 tags.atom
+    /// 取版本列表，必须能解析出降序版本号。
+    #[test]
+    fn test_parse_versions_from_atom() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Releases&amp;Tags from sinocode</title>
+  <entry><title>v1.0.583</title></entry>
+  <entry><title>v1.0.585</title></entry>
+  <entry><title>v1.0.584</title></entry>
+  <entry><title>latest</title></entry>
+</feed>"#;
+        assert_eq!(
+            parse_versions_from_atom(xml),
+            vec!["v1.0.585", "v1.0.584", "v1.0.583"],
+            "必须解析出版本号、按降序排列、忽略 feed 标题与占位 tag"
+        );
+        assert!(parse_versions_from_atom("").is_empty());
+    }
+
+    /// 匿名兜底从 SHA256SUMS.txt 还原 assets：文件名 + Gitee 附件路径拼 URL。
+    #[test]
+    fn test_release_json_from_sums() {
+        let sums = "aaaa  SinoCode_CLI_1.0.585_win64.zip\nbbbb  SinoCode_1.0.585_x64-setup.exe\n";
+        let rel = release_json_from_sums("v1.0.585", sums);
+        assert_eq!(rel["tag_name"].as_str().unwrap(), "v1.0.585");
+        let assets = rel["assets"].as_array().unwrap();
+        assert_eq!(assets.len(), 2);
+        assert_eq!(
+            assets[0]["name"].as_str().unwrap(),
+            "SinoCode_CLI_1.0.585_win64.zip"
+        );
+        assert_eq!(
+            assets[0]["browser_download_url"].as_str().unwrap(),
+            "https://gitee.com/chydroid/sinocode/releases/download/v1.0.585/SinoCode_CLI_1.0.585_win64.zip"
+        );
+
+        // 兜底构造的 release 必须能通过既有的平台过滤：Windows 可安装，
+        // macOS 不可（没有 dmg）
+        assert!(release_has_gui_installer(&rel, "windows"));
+        assert!(!release_has_gui_installer(&rel, "macos"));
+
+        let rels = [rel];
+        let info = pick_latest_installable_release(&rels, "windows").expect("Windows 应可选");
+        assert_eq!(info["tag_name"].as_str().unwrap(), "v1.0.585");
+    }
+
+    /// 兜底候选过滤：只保留比当前版本新的（降序 + 上限）。
+    #[test]
+    fn test_anon_fallback_candidate_filter() {
+        let xml = r#"<feed>
+  <title>Releases&amp;Tags from sinocode</title>
+  <entry><title>v1.0.590</title></entry>
+  <entry><title>v1.0.585</title></entry>
+  <entry><title>v1.0.583</title></entry>
+</feed>"#;
+        let candidates: Vec<String> = parse_versions_from_atom(xml)
+            .into_iter()
+            .filter(|tag| is_newer("1.0.583", tag))
+            .take(ANON_FALLBACK_MAX_TAGS)
+            .collect();
+        assert_eq!(candidates, vec!["v1.0.590", "v1.0.585"]);
     }
 
     #[test]

@@ -196,9 +196,6 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
         .collect();
     let mut reader = input_reader::InputReader::spawn(history_path.clone(), custom_names);
 
-    // 多行输入模式状态
-    let mut in_multiline = false;
-    let mut multiline_buffer = String::new();
     // 连续读取失败计数（非 Interrupted/Eof 的 rustyline 错误重试用）
     let mut consecutive_read_errors = 0u32;
 
@@ -214,15 +211,11 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
         }
     });
 
-    /// 渲染 REPL 提示符：`sinocode>`（或 `sinocode..`）着为青色，使输入区在运行期与输出区区分清晰。
+    /// 渲染 REPL 提示符：`sinocode>` 着为青色，使输入区在运行期与输出区区分清晰。
     /// 非 TTY 时退化为纯文本，避免在管道/重定向里混入转义序列。
-    fn colored_repl_prompt(multiline: bool) -> String {
-        let base = if multiline {
-            "sinocode.. "
-        } else {
-            "sinocode> "
-        };
-        cli_color(base, "\x1b[1;36m")
+    /// 多行块整块在同一 readline 缓冲里编辑（Validator 驱动），不再换提示符。
+    fn colored_repl_prompt() -> String {
+        cli_color("sinocode> ", "\x1b[1;36m")
     }
 
     /// 主循环一次等待的结果：用户的输入事件，或后台工作到点。
@@ -305,7 +298,7 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
             // 自动安装提示同样在此独占控制台的时机打印（不打断输入/推理）
             drain_update_notes(&update_notes);
             println!("{}", divider);
-            reader.readline(colored_repl_prompt(in_multiline));
+            reader.readline(colored_repl_prompt());
             awaiting_input = true;
         }
 
@@ -339,72 +332,55 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
         match ev {
             ReadEv::Line(line) => {
                 consecutive_read_errors = 0;
-                let trimmed = line.trim_end();
 
-                // 多行输入模式
-                if in_multiline {
-                    // 检测多行结束标记
-                    if trimmed == "```" || trimmed == "'''" || trimmed == "--" {
-                        in_multiline = false;
-                        let full_input = std::mem::take(&mut multiline_buffer);
-                        let full_input = full_input.trim().to_string();
-
-                        if full_input.is_empty() {
-                            continue;
-                        }
-
-                        // 整体添加到历史
-                        reader.add_history(&full_input);
-                        reader.save_history(&history_path);
-
-                        // 发送给 Agent：与普通消息相同的 pinned-future + 循环 select。
-                        // 此前这里把未固定的 future 直接放进 select——Ctrl+C 分支的
-                        // continue 会把 future 连同内部的 JoinHandle 一起 drop，
-                        // process_user_message 已取出的 agent_loop 永远放不回
-                        // session，之后所有消息都降级成简化循环（丢审批/压缩/检查点）。
-                        let cancel_slot = session.agent_cancel_token.clone();
-                        let agent_fut = session.process_user_message(&full_input);
-                        tokio::pin!(agent_fut);
-                        let msg_result = loop {
-                            tokio::select! {
-                                biased;
-                                _ = tokio::signal::ctrl_c() => {
-                                    let token = cancel_slot
-                                        .lock()
-                                        .ok()
-                                        .and_then(|mut guard| guard.take());
-                                    if let Some(token) = token {
-                                        token.cancel();
-                                        println!("\n[中断] 正在取消当前推理...");
-                                    } else {
-                                        println!("\n[中断] 推理正在收尾，请稍候...");
-                                    }
-                                }
-                                r = &mut agent_fut => break r,
-                            }
-                        };
-                        if let Err(e) = msg_result {
-                            println!("[错误] 处理消息失败: {}", e);
-                        }
+                // 多行输入块：Validator 让整块草稿留在同一可编辑缓冲里
+                // （块内 ↑↓ 移行、首/末行边界翻历史，与 TUI 同语义），
+                // Enter 遇闭标记行整块返回；这里剥掉开/闭标记行，正文作一条消息发送。
+                if let Some(body) = crate::completer::multiline_body(&line) {
+                    let full_input = body.trim().to_string();
+                    if full_input.is_empty() {
                         continue;
                     }
 
-                    // 累积多行内容
-                    multiline_buffer.push_str(trimmed);
-                    multiline_buffer.push('\n');
+                    // 整体添加到历史
+                    reader.add_history(&full_input);
+                    reader.save_history(&history_path);
+
+                    // 发送给 Agent：与普通消息相同的 pinned-future + 循环 select。
+                    // 此前这里把未固定的 future 直接放进 select——Ctrl+C 分支的
+                    // continue 会把 future 连同内部的 JoinHandle 一起 drop，
+                    // process_user_message 已取出的 agent_loop 永远放不回
+                    // session，之后所有消息都降级成简化循环（丢审批/压缩/检查点）。
+                    let cancel_slot = session.agent_cancel_token.clone();
+                    let agent_fut = session.process_user_message(&full_input);
+                    tokio::pin!(agent_fut);
+                    let msg_result = loop {
+                        tokio::select! {
+                            biased;
+                            _ = tokio::signal::ctrl_c() => {
+                                let token = cancel_slot
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut guard| guard.take());
+                                if let Some(token) = token {
+                                    token.cancel();
+                                    println!("\n[中断] 正在取消当前推理...");
+                                } else {
+                                    println!("\n[中断] 推理正在收尾，请稍候...");
+                                }
+                            }
+                            r = &mut agent_fut => break r,
+                        }
+                    };
+                    if let Err(e) = msg_result {
+                        println!("[错误] 处理消息失败: {}", e);
+                    }
                     continue;
                 }
 
+                let trimmed = line.trim_end();
                 // 空输入跳过
                 if trimmed.is_empty() {
-                    continue;
-                }
-
-                // 检测多行输入开始（以 ``` 或 ''' 开头）
-                if trimmed == "```" || trimmed == "'''" {
-                    in_multiline = true;
-                    multiline_buffer = String::new();
-                    println!("[多行输入模式] 输入 ``` 或 ''' 或 -- 结束多行输入");
                     continue;
                 }
 

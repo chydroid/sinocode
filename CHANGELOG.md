@@ -6,6 +6,56 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.586] — 2026-11-18
+
+### 更新检查：Gitee API 匿名限流时走 tags.atom 匿名兜底（不再静默/报 403）
+
+**问题证据**（用户 2026-11-18 实测）：本机无 `GITEE_TOKEN` 的 1.0.583 TUI 一直
+不提示可升级版本；手动检查则直接报 403。实测 Gitee `/releases` API 对匿名请求
+返回 `HTTP 403 Rate Limit Exceeded`（直连、浏览器 UA、其它公开仓库同样 403；
+带 token 返回 200）。旧实现把非 2xx 静默当「无更新」，GUI 则把 `HTTP 403` 原文
+弹给用户 —— 没有 token 的用户两条路径都不可用。
+
+**改动的兜底链路**（两个匿名可读端点，实测均 200）：
+- `tags.atom`：匿名 XML，含全部版本 tag（`parse_versions_from_atom` 解析、降序、去重）。
+- 每个 release 的 `SHA256SUMS.txt`：匿名 302→200，清单行即附件名
+  （`assets_from_sums` 按 Gitee 附件路径约定还原下载 URL；size 记 0）。
+
+具体：
+- `crates/sinocode-cli/src/updater.rs`：新增 `check_for_updates_via_atom`；
+  `check_for_updates` 在 API 失败时改走它（只试比当前版本新的 tag，最多
+  `ANON_FALLBACK_MAX_TAGS=10` 个），不再静默返回无更新。
+- `gui/src-tauri/src/update.rs`：新增 `fetch_releases_via_atom` +
+  `release_json_from_sums`；`check_update` 在 API 失败时用兜底结果参与既有
+  平台过滤。兜底也失败时的错误文案改为可操作提示（不再直接甩 `HTTP 403`）。
+- 两处 atom 解析都按标签片段提取（`<entry><title>v1.0.590</title>` 同行时
+  旧写法会漏解析，回归测试已覆盖）。
+- 新增单元测试 5 条（atom 解析 / 清单还原 / 平台过滤 / 候选裁剪 / GUI 兜底构造）
+  + 1 条 `#[ignore]` 真实网络冒烟（`live_check_update_fallback`，实测匿名 403
+  下发现 v1.0.585、附件 2 个）。
+
+### REPL 多行输入改为单缓冲编辑（Validator 驱动），与 TUI 键位语义对齐
+
+- `crates/sinocode-cli/src/completer.rs`：新增 `multiline_body` /
+  `multiline_incomplete`；`Validator` 实现改为「未闭合多行块返回
+  `ValidationResult::Incomplete`」——整块草稿留在同一 rustyline 缓冲里编辑：
+  未闭合时 Enter 换行继续输入，闭合标记（```` ``` ```` / `'''` / `--`）行出现后
+  Enter 提交整块；块内 ↑/↓ 移行、首/末行边界翻历史（rustyline 默认语义），
+  与 TUI 一致。未闭合时行内 hint 提示结束标记。
+- `crates/sinocode-cli/src/interactive.rs`：删除旧的逐行多行模式（`in_multiline`
+  / `multiline_buffer` 与 `sinocode..` 提示符切换）；收到闭合块后剥掉首尾标记行，
+  正文作为一条消息发送。保留发送路径的 pinned-future + Ctrl+C 取消语义。
+- `crates/sinocode-cli/src/tui/keymap.rs`：帮助文案与实际行为对齐（首行 ↑ /
+  末行 ↓ 翻历史，不再声称"总是滚动对话"）。
+- `crates/sinocode-cli/src/tui/tests.rs`：新增多行草稿的边界翻历史回归测试
+  （块内移行不翻历史 / 首行 ↑ 翻历史且草稿暂存 / 末行 ↓ 还原草稿 / 边界无历史
+  时回退滚动）。
+
+**验证**：`cargo fmt --check` / `cargo clippy --workspace --all-targets -- -D warnings` /
+`cargo test --workspace`（4761 passed）/ `mcp_conformance` / `check-wiring.ps1`
+（58 条契约 0 失败）/ `cargo metadata --locked` / 前端 `typecheck` + `test`
+（476 passed）/ `e2e`（5 passed）全绿。
+
 ## [1.0.585] — 2026-11-18
 
 ### 更新检测按「平台 × 使用形态」过滤：只提示本机装得上的版本

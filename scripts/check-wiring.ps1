@@ -337,6 +337,17 @@ $contracts = @(
         note = 'GUI 侧 check_update 必须按当前 OS 的 GUI 安装器过滤版本；否则设置页会提示没有 dmg/setup 的新版本'
     },
     @{
+        # Gitee API 匿名限流（2026-11-18 实测 403）时，两条检测路径都必须有匿名兜底：
+        # tags.atom（版本）+ 各 release 的 SHA256SUMS.txt（附件清单）。缺任一侧，
+        # 没有 GITEE_TOKEN 的用户就回到「永远提示已是最新」。
+        id = 'update-cli-anon-fallback'; needle = 'check_for_updates_via_atom(&client, current_version)'; minFiles = 1
+        note = 'CLI/TUI check_for_updates 在 API 失败时必须落到 tags.atom 匿名兜底；删掉它 = 无 token 用户永远收不到更新'
+    },
+    @{
+        id = 'update-gui-anon-fallback'; needle = 'fetch_releases_via_atom(&client, current_version)'; minFiles = 1
+        note = 'GUI check_update 在 API 失败时必须落到 tags.atom 匿名兜底；删掉它 = GUI 自动更新静默失效'
+    },
+    @{
         # 结构化输出：三家 provider 的两个入口（chat / chat_stream）都必须在发送前
         # 校验档位，越档请求显式报 UnsupportedFeature（不得静默丢约束）
         id = 'structured-output-gate'; needle = '.ensure_structured_output_supported(&request)?'; minFiles = 3

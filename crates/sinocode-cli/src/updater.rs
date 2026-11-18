@@ -432,6 +432,142 @@ async fn fetch_all_releases(
     Ok(all)
 }
 
+// =============================================================================
+// 匿名兜底：Gitee API 对未认证请求限流（2026-11-18 实测匿名 403
+// `Rate Limit Exceeded`，带 token 才 200）。而 `tags.atom` 与 release 附件
+// 下载路径（含 SHA256SUMS.txt）匿名可读 —— 两者足以还原「版本 + 附件清单」。
+// 没有 GITEE_TOKEN 的用户此前会静默地永远收不到更新提示，这里补上兜底。
+// =============================================================================
+
+/// `tags.atom` 地址：匿名可读的版本 tag 列表（XML）。
+fn tags_atom_url() -> String {
+    format!("https://gitee.com/{}/{}/tags.atom", GITEE_OWNER, GITEE_REPO)
+}
+
+/// 从 atom XML 中解析 `vX.Y.Z` 形式的 tag，按版本**降序**去重返回。
+///
+/// atom 里的 `<title>` 既有 feed 标题（"Releases&Tags from ..."）也有条目
+/// 版本号；只认以 `v` 开头且纯数字点号构成的。不依赖 feed 顺序（与 API
+/// 列表一样可能乱序），自行排序。
+///
+/// 注意：`<entry>` 与 `<title>` 可能在同一行（`<entry><title>v1.0.590</title>`），
+/// 不能要求整行以 `<title>` 开头——按标签片段提取。
+fn parse_versions_from_atom(xml: &str) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    for piece in xml.split("<title>").skip(1) {
+        let Some(end) = piece.find("</title>") else {
+            continue;
+        };
+        let inner = piece[..end].trim();
+        let numeric = inner.trim_start_matches('v');
+        if !inner.starts_with('v')
+            || numeric.split('.').count() < 2
+            || !numeric.chars().all(|c| c.is_ascii_digit() || c == '.')
+        {
+            continue;
+        }
+        tags.push(inner.to_string());
+    }
+    tags.sort_by(|a, b| {
+        if compare_versions_simple(a, b) {
+            std::cmp::Ordering::Less // a 更新 → 排前面
+        } else if compare_versions_simple(b, a) {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    });
+    tags.dedup();
+    tags
+}
+
+/// 把 SHA256SUMS.txt 的每一行转成 AssetInfo（下载 URL 按 Gitee 附件路径约定拼接）。
+///
+/// 清单行形如 `<hash>  <文件名>`；文件名可能带 `*` 前缀或相对路径。
+/// size 未知记 0（staging 已能处理 size=0：不做缓存复用，直接全量下载）。
+fn assets_from_sums(tag: &str, sums: &str) -> Vec<AssetInfo> {
+    sums.lines()
+        .filter_map(|line| {
+            let mut it = line.split_whitespace();
+            let (_hash, name) = (it.next()?, it.next()?);
+            let name = name.trim_start_matches('*');
+            let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+            if name.is_empty() {
+                return None;
+            }
+            Some(AssetInfo {
+                name: name.to_string(),
+                browser_download_url: format!(
+                    "https://gitee.com/{}/{}/releases/download/{}/{}",
+                    GITEE_OWNER, GITEE_REPO, tag, name
+                ),
+                size: 0,
+            })
+        })
+        .collect()
+}
+
+/// 从 SHA256SUMS.txt 文本构造 release 资产清单（供匿名兜底使用）。
+///
+/// 这里不复用 `assets_of`（它读 JSON），而是直接从清单行拼装 —— 兜底路径
+/// 拿不到 API 的 assets 数组，只能靠清单反推文件名与下载 URL。
+fn release_from_sums(tag: &str, sums: &str) -> ReleaseInfo {
+    ReleaseInfo {
+        version: tag.trim_start_matches('v').to_string(),
+        tag: tag.to_string(),
+        url: format!(
+            "https://gitee.com/{}/{}/releases/tag/{}",
+            GITEE_OWNER, GITEE_REPO, tag
+        ),
+        notes: String::new(),
+        assets: assets_from_sums(tag, sums),
+    }
+}
+
+/// 匿名兜底路径：`tags.atom` 取候选版本 → 逐个拉 `SHA256SUMS.txt`（匿名 302→200）
+/// 还原附件清单 → 平台/形态过滤后返回最高可安装版本。
+///
+/// 只尝试比当前版本新的 tag，最多 [`ANON_FALLBACK_MAX_TAGS`] 个：每次 check 最多
+/// 多发几个 ~200 字节的清单请求；正常路径（API 可用）不会走到这里。
+async fn check_for_updates_via_atom(
+    client: &reqwest::Client,
+    current_version: &str,
+) -> anyhow::Result<Option<ReleaseInfo>> {
+    let resp = client.get(tags_atom_url()).send().await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("tags.atom returned HTTP {}", resp.status());
+    }
+    let xml = resp.text().await?;
+    let candidates: Vec<String> = parse_versions_from_atom(&xml)
+        .into_iter()
+        .filter(|tag| compare_versions_simple(tag, current_version))
+        .take(ANON_FALLBACK_MAX_TAGS)
+        .collect();
+
+    for tag in candidates {
+        let sums_url = format!(
+            "https://gitee.com/{}/{}/releases/download/{}/SHA256SUMS.txt",
+            GITEE_OWNER, GITEE_REPO, tag
+        );
+        let sums = match client.get(&sums_url).send().await {
+            Ok(r) if r.status().is_success() => match r.text().await {
+                Ok(t) => t,
+                Err(_) => continue,
+            },
+            // 该 tag 没有 release 附件（只有 tag）→ 继续看下一个版本
+            _ => continue,
+        };
+        let info = release_from_sums(&tag, &sums);
+        if find_platform_asset_for(&info, target_os(), target_arch()).is_ok() {
+            return Ok(Some(info));
+        }
+    }
+    Ok(None)
+}
+
+/// 匿名兜底最多尝试的候选版本数（均为比当前版本新的 tag，降序）。
+const ANON_FALLBACK_MAX_TAGS: usize = 10;
+
 /// 我们的 release 只发在 Gitee（`chydroid/sinocode`）。此处曾指向
 /// `api.github.com/repos/sinocode-community/sinocode/releases/latest`，
 /// 该仓库 `releases/latest` 恒返回 404，而本函数遇到非 2xx 直接
@@ -443,7 +579,8 @@ async fn fetch_all_releases(
 /// 版本提示给 macOS，直到安装阶段才报错。CLI 便携包与 GUI 安装器
 /// （setup.exe / dmg / AppImage）互不通用，这里只认前者。
 pub async fn check_for_updates(current_version: &str) -> anyhow::Result<Option<ReleaseInfo>> {
-    // access_token 可选，公开仓库不加也能查（但有限速）
+    // access_token 可选；不加时 Gitee API 会限流（匿名 403 Rate Limit Exceeded，
+    // 2026-11-18 实测），此时走 tags.atom 匿名兜底。
     let token = std::env::var("GITEE_TOKEN").unwrap_or_default();
     let client = reqwest::Client::builder()
         .user_agent("sinocode")
@@ -453,9 +590,22 @@ pub async fn check_for_updates(current_version: &str) -> anyhow::Result<Option<R
     let releases = match fetch_all_releases(&client, &token).await {
         Ok(v) => v,
         Err(e) => {
-            // 网络不可用 / 非 2xx / JSON 坏：静默（保持原有「静默失败」语义）
-            tracing::debug!("更新检查: 拉取 release 列表失败: {}", e);
-            return Ok(None);
+            // API 不可用（匿名限流 / 网络故障）：改走 tags.atom + SHA256SUMS 兜底。
+            // 旧实现这里直接 Ok(None) → 没有 GITEE_TOKEN 的用户**永远**收不到
+            // 更新提示（2026-11-18 用户实测：1.0.583 的 TUI 一直不提示）。
+            tracing::debug!("更新检查: Gitee API 不可用（{}），尝试 tags.atom 兜底", e);
+            match check_for_updates_via_atom(&client, current_version).await {
+                Ok(v) => {
+                    if v.is_some() {
+                        tracing::info!("更新检查: API 限流，已通过 tags.atom 兜底发现新版本");
+                    }
+                    return Ok(v);
+                }
+                Err(fallback_err) => {
+                    tracing::debug!("更新检查: 匿名兜底也失败: {}", fallback_err);
+                    return Ok(None);
+                }
+            }
         }
     };
 
@@ -2127,6 +2277,135 @@ mod tests {
         let url = releases_page_url("tok", 1);
         assert!(url.contains("access_token=tok"));
         assert!(url.contains("per_page=100"));
+    }
+
+    /// 回归（2026-11-18 用户实测）：Gitee API 匿名请求被限流（403 Rate Limit
+    /// Exceeded），旧实现静默 `Ok(None)` → 没有 GITEE_TOKEN 的 TUI 永远收不到
+    /// 更新提示。匿名兜底改从 tags.atom 取版本列表，必须能解析出降序版本号。
+    #[test]
+    fn test_parse_versions_from_atom() {
+        // 真实 atom 形态：feed 标题 + 若干 entry 的 <title>vX.Y.Z</title>
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Releases&amp;Tags from sinocode</title>
+  <entry>
+    <title>v1.0.583</title>
+  </entry>
+  <entry>
+    <title>v1.0.585</title>
+  </entry>
+  <entry>
+    <title>v1.0.584</title>
+  </entry>
+  <entry>
+    <title>latest</title>
+  </entry>
+</feed>"#;
+        assert_eq!(
+            parse_versions_from_atom(xml),
+            vec!["v1.0.585", "v1.0.584", "v1.0.583"],
+            "必须解析出版本号、按降序排列、忽略 feed 标题与占位 tag"
+        );
+
+        // 空/畸形输入不 panic
+        assert!(parse_versions_from_atom("").is_empty());
+        assert!(parse_versions_from_atom("<title></title>").is_empty());
+        assert!(parse_versions_from_atom("<title>v1.x</title>").is_empty());
+    }
+
+    /// 匿名兜底从 SHA256SUMS.txt 反推附件清单：文件名 + 按 Gitee 附件路径
+    /// 拼出的下载 URL（清单本身不含 URL）。兼容 `*` 前缀与路径前缀。
+    #[test]
+    fn test_assets_from_sums() {
+        let sums = "aaaa  SinoCode_CLI_1.0.585_win64.zip\nbbbb  SinoCode_1.0.585_x64-setup.exe\ncccc  *dist/SinoCode_CLI_1.0.585_macos.tar.gz\n";
+        let assets = assets_from_sums("v1.0.585", sums);
+        assert_eq!(assets.len(), 3);
+        assert_eq!(assets[0].name, "SinoCode_CLI_1.0.585_win64.zip");
+        assert_eq!(
+            assets[0].browser_download_url,
+            "https://gitee.com/chydroid/sinocode/releases/download/v1.0.585/SinoCode_CLI_1.0.585_win64.zip"
+        );
+        assert_eq!(
+            assets[0].size, 0,
+            "兜底路径拿不到 size，保持 0（staging 会全量下载）"
+        );
+        // `*` 前缀 + 路径前缀都要去掉，只留文件名
+        assert_eq!(assets[2].name, "SinoCode_CLI_1.0.585_macos.tar.gz");
+        assert!(assets_from_sums("v1.0.585", "").is_empty());
+    }
+
+    /// 匿名兜底的选择语义必须与 API 路径一致：平台可安装才返回。
+    #[test]
+    fn test_release_from_sums_platform_filter() {
+        let sums = "aaaa  SinoCode_CLI_1.0.585_win64.zip\nbbbb  SinoCode_1.0.585_x64-setup.exe\n";
+        let info = release_from_sums("v1.0.585", sums);
+        assert_eq!(info.version, "1.0.585");
+        assert_eq!(info.tag, "v1.0.585");
+        assert!(
+            find_platform_asset_for(&info, "windows", "x86_64").is_ok(),
+            "Windows 必须能从兜底清单里选中 CLI zip"
+        );
+        assert!(
+            find_platform_asset_for(&info, "macos", "aarch64").is_err(),
+            "只有 Windows 包时 macOS 不得判定可安装"
+        );
+    }
+
+    /// 兜底候选过滤：只保留比当前版本新的（降序 + 上限），避免为老用户
+    /// 逐个拉取大量 SHA256SUMS。
+    #[test]
+    fn test_anon_fallback_candidate_filter() {
+        let xml = r#"<feed>
+  <title>Releases&amp;Tags from sinocode</title>
+  <entry><title>v1.0.590</title></entry>
+  <entry><title>v1.0.585</title></entry>
+  <entry><title>v1.0.583</title></entry>
+  <entry><title>v1.0.582</title></entry>
+</feed>"#;
+        let candidates: Vec<String> = parse_versions_from_atom(xml)
+            .into_iter()
+            .filter(|tag| compare_versions_simple(tag, "1.0.583"))
+            .take(ANON_FALLBACK_MAX_TAGS)
+            .collect();
+        assert_eq!(candidates, vec!["v1.0.590", "v1.0.585"]);
+    }
+
+    /// 真实网络冒烟（默认 `#[ignore]`，手动跑：
+    /// `cargo test -p sinocode-cli --bin sinocode live_check_update_fallback -- --ignored --nocapture`）。
+    ///
+    /// 验证匿名 API 被限流（403）时，兜底能从 tags.atom + SHA256SUMS 找到
+    /// 比 1.0.583 高的可安装版本。CI 不跑（依赖外网与 Gitee 限流状态）。
+    #[test]
+    #[ignore]
+    fn live_check_update_fallback() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let client = reqwest::Client::builder()
+            .user_agent("sinocode")
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("client");
+        // 显式不设 token：模拟普通用户（匿名限流）场景
+        let prev = std::env::var("GITEE_TOKEN").ok();
+        std::env::remove_var("GITEE_TOKEN");
+        let result = rt.block_on(check_for_updates_via_atom(&client, "1.0.583"));
+        if let Some(v) = prev {
+            std::env::set_var("GITEE_TOKEN", v);
+        }
+        let found = result.expect("兜底不应报错").expect("1.0.583 应能发现更新");
+        assert!(
+            compare_versions_simple(&found.version, "1.0.583"),
+            "兜底发现的版本必须高于当前版本，实际: {}",
+            found.version
+        );
+        assert!(
+            find_platform_asset_for(&found, "windows", "x86_64").is_ok(),
+            "兜底构造的资产清单必须能通过平台过滤"
+        );
+        println!(
+            "live fallback OK: 发现 v{}，附件 {} 个",
+            found.version,
+            found.assets.len()
+        );
     }
 
     #[test]

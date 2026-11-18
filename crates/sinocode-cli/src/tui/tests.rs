@@ -1697,6 +1697,44 @@ fn history_replaces_input_but_the_draft_survives() {
 }
 
 #[test]
+fn multiline_draft_walks_history_only_at_first_and_last_line() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.remember_history("旧消息");
+    set_input(&mut app, "aaa\nbbbb\ncc", 7); // 第二行第 3 列
+
+    // 不在首行：↑ 移行，不翻历史
+    app.handle_editing_mode(key(KeyCode::Up), &tx);
+    assert_eq!(app.cursor_position, 3, "↑ 上一行同列");
+    assert_eq!(app.input, "aaa\nbbbb\ncc");
+    assert!(app.history_index.is_none(), "移行不得翻历史");
+
+    // 首行 ↑：翻历史，多行草稿整体暂存
+    app.handle_editing_mode(key(KeyCode::Up), &tx);
+    assert_eq!(app.input, "旧消息");
+    assert_eq!(app.history_index, Some(0));
+
+    // 浏览中末行 ↓：还原草稿
+    app.handle_editing_mode(key(KeyCode::Down), &tx);
+    assert_eq!(app.input, "aaa\nbbbb\ncc", "↓ 到尽头还原多行草稿");
+    assert_eq!(app.cursor_position, app.input.len());
+    assert!(app.history_index.is_none());
+
+    // 不在末行：↓ 移行，不翻历史
+    set_input(&mut app, "aaa\nbbbb\ncc", 0);
+    app.handle_editing_mode(key(KeyCode::Down), &tx);
+    assert_eq!(app.cursor_position, 4, "↓ 下一行同列");
+    assert!(app.history_index.is_none());
+    app.handle_editing_mode(key(KeyCode::Down), &tx);
+    assert_eq!(app.cursor_position, 9);
+
+    // 末行 ↓ 且未浏览历史：没有更新一条，回退滚动，草稿不动
+    app.handle_editing_mode(key(KeyCode::Down), &tx);
+    assert_eq!(app.input, "aaa\nbbbb\ncc");
+    assert_eq!(app.cursor_position, 9);
+}
+
+#[test]
 fn slash_hotkeys_lists_effective_bindings() {
     let mut app = test_app();
     let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();

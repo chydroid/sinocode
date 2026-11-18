@@ -15,10 +15,40 @@
 use rustyline::completion::Completer;
 use rustyline::highlight::Highlighter;
 use rustyline::hint::Hinter;
-use rustyline::validate::Validator;
+use rustyline::validate::{ValidationContext, ValidationResult, Validator};
 use rustyline::Helper;
 use std::borrow::Cow;
 use std::cell::RefCell;
+
+/// 多行输入块的开标记（首行独占一行）
+fn is_multiline_open(line: &str) -> bool {
+    matches!(line.trim(), "```" | "'''")
+}
+
+/// 多行输入块的闭标记（末行独占一行）
+fn is_multiline_close(line: &str) -> bool {
+    matches!(line.trim(), "```" | "'''" | "--")
+}
+
+/// `line` 是「已闭合的多行块」时返回剥掉首尾标记行的正文，否则 `None`。
+///
+/// 只有开标记一行（还没开始写正文/闭标记）不算闭合——Validator 靠它区分
+/// 「Enter 继续输入」与「Enter 提交整块」。
+pub(crate) fn multiline_body(line: &str) -> Option<String> {
+    let mut lines = line.lines();
+    if !is_multiline_open(lines.next()?) {
+        return None;
+    }
+    if !is_multiline_close(lines.next_back()?) {
+        return None;
+    }
+    Some(lines.collect::<Vec<_>>().join("\n"))
+}
+
+/// 处于未闭合多行块中（Enter 应换行继续输入，而非提交）
+pub(crate) fn multiline_incomplete(line: &str) -> bool {
+    is_multiline_open(line.lines().next().unwrap_or("")) && multiline_body(line).is_none()
+}
 
 /// CLI 专属分发分支（不在核心 `SlashCommand` 枚举里的命令）
 ///
@@ -208,6 +238,11 @@ impl Hinter for SlashCommandCompleter {
         if pos != line.len() {
             return None;
         }
+        // 多行块未闭合：行内提示结束标记（旧逐行模式的入口提示移到这里，
+        // 整块在同一缓冲里编辑，主循环无法在模式入口插打印）
+        if multiline_incomplete(line) {
+            return Some("  （多行输入：Enter 换行，``` / ''' / -- 结束）".to_string());
+        }
         let query = self.slash_query(line)?;
         let first = self
             .all_candidates()
@@ -225,7 +260,18 @@ impl Highlighter for SlashCommandCompleter {
     }
 }
 
-impl Validator for SlashCommandCompleter {}
+impl Validator for SlashCommandCompleter {
+    /// 多行块整块留在同一编辑缓冲里：未闭合时 Enter 插换行继续输入，
+    /// 闭合后才提交。这样 rustyline 默认的 ↑↓（LineUpOrPreviousHistory /
+    /// LineDownOrNextHistory）在块内移行、首/末行边界翻历史，与 TUI 同语义。
+    fn validate(&self, ctx: &mut ValidationContext) -> rustyline::Result<ValidationResult> {
+        if multiline_incomplete(ctx.input()) {
+            Ok(ValidationResult::Incomplete)
+        } else {
+            Ok(ValidationResult::Valid(None))
+        }
+    }
+}
 
 impl Helper for SlashCommandCompleter {}
 
@@ -421,5 +467,65 @@ mod tests {
         assert!(candidates.contains(&"/exit".to_string()));
         assert!(candidates.contains(&"/model".to_string()));
         assert!(candidates.contains(&"/compact".to_string()));
+    }
+
+    #[test]
+    fn multiline_body_strips_open_and_close_lines() {
+        assert_eq!(
+            multiline_body("```\nhello\nworld\n```").as_deref(),
+            Some("hello\nworld")
+        );
+        assert_eq!(multiline_body("'''\na\n--").as_deref(), Some("a"));
+        assert_eq!(multiline_body("```\n```").as_deref(), Some(""));
+        assert_eq!(multiline_body("```"), None, "单独开标记行未闭合");
+        assert_eq!(multiline_body("```\nhello"), None, "未闭合");
+        assert_eq!(multiline_body("hello\n```"), None, "无开标记");
+        assert_eq!(
+            multiline_body("```rust\nhello\n```"),
+            None,
+            "开标记须独占一行"
+        );
+        assert_eq!(
+            multiline_body("```\n  indented\n```").as_deref(),
+            Some("  indented"),
+            "正文缩进保留"
+        );
+    }
+
+    #[test]
+    fn multiline_incomplete_drives_enter_newline_until_closed() {
+        // 普通输入永远一次 Enter 提交
+        assert!(!multiline_incomplete("hello"));
+        assert!(!multiline_incomplete("/model gpt"));
+        assert!(!multiline_incomplete(""));
+        // 开标记后 Enter 换行继续，整块留在同一缓冲
+        assert!(multiline_incomplete("```"));
+        assert!(multiline_incomplete("```\n"));
+        assert!(multiline_incomplete("```\nhello\nworld"));
+        assert!(multiline_incomplete("'''\nhello"));
+        // 闭标记行出现后 Enter 提交整块
+        assert!(!multiline_incomplete("```\nhello\n```"));
+        assert!(!multiline_incomplete("```\nhello\n--"));
+        assert!(!multiline_incomplete("'''\nhello\n'''"));
+        assert!(!multiline_incomplete("```\n```"));
+    }
+
+    #[test]
+    fn hint_guides_multiline_close_and_stays_out_of_slash_hints() {
+        let completer = SlashCommandCompleter::new();
+        let history = DefaultHistory::new();
+        let ctx = make_ctx(&history);
+        let hint = completer.hint("```", 3, &ctx).expect("开标记应给结束提示");
+        assert!(hint.contains("--"), "提示应含结束标记: {hint}");
+        assert!(completer.hint("```\nhello", 9, &ctx).is_some());
+        assert_eq!(
+            completer.hint("```\nhello\n```", 13, &ctx),
+            None,
+            "闭合后不提示"
+        );
+        // 光标不在缓冲尾（块中间行编辑）不提示
+        assert_eq!(completer.hint("```\nhello", 4, &ctx), None);
+        // 斜杠 hint 不受影响
+        assert!(completer.hint("/hel", 4, &ctx).is_some());
     }
 }
