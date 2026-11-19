@@ -572,6 +572,74 @@ fn deferred_tools_section_is_byte_stable_and_compact() {
     }
 }
 
+/// 回归测试（2026-11-19 12:32 GUI 会话）：延迟工具索引里带参数形状的工具
+/// （如 `run_subagents_parallel` 的 `tasks=[{prompt,...}]`）不得被 `short_hint`
+/// 在中文停顿符处截断——否则模型看不到 schema，不敢调用，进而在派发前空转
+/// 40+ 轮、反复触发「第 1 次」进度检查提示。
+#[test]
+fn deferred_index_keeps_parameter_shape_for_subagent_tool() {
+    let registry = ToolRegistry::new();
+    registry.register_builtin_tools().unwrap();
+    let section = registry.deferred_tools_section();
+    // 参数形状必须出现在索引里（而不仅仅是分号前的「何时用」）
+    assert!(
+        section.contains("tasks=[{prompt"),
+        "run_subagents_parallel 的参数形状被 short_hint 截断了：\n{}",
+        section
+    );
+    // 同时保留「何时用」的语义
+    assert!(
+        section.contains("并行派发"),
+        "索引丢失了子代理工具的用途说明"
+    );
+    // v1.0.588：短句里的「何时用」限定也不得被 18 字截断砍掉
+    for must_keep in [
+        "recursive=true 一次拿到项目结构骨架", // list_directory
+        "改局部优先 edit_file",                // write_file
+        "配合 web_search 用",                  // web_fetch
+        "按 tool_call_id（或别名 id）分页取回完整结果", // read_tool_result
+    ] {
+        assert!(
+            section.contains(must_keep),
+            "延迟索引丢失了关键「何时用」限定「{}」，短句应整句完整保留",
+            must_keep
+        );
+    }
+}
+
+/// v1.0.588：short_hint 边界行为——短句整句保留、超长句在完整边界收尾、UTF-8 安全。
+#[test]
+fn short_hint_preserves_whole_sentences_and_cuts_at_boundary() {
+    // 短句（远小于上限）：整句保留，包括原先会被 18 字砍掉的括号限定
+    let short = "读取文件内容；改文件前必须先读";
+    assert_eq!(short_hint(short), short);
+    // 参数形状完整保留（115 字，刚好在上限内——本轮事故的触发点）
+    let shaped =
+        "并行派发独立子代理；tasks=[{prompt, description, agent_type=explore/general/plan, depends_on=[序号]}]，depends_on 用同批 1-based 序号";
+    assert_eq!(short_hint(shaped), shaped);
+    assert!(shaped.chars().count() <= MAX_HINT_CHARS);
+
+    // 超长句：边界（逗号）落在上限内 → 在边界处收尾，不切半个词
+    let tail = "，这是边界后的内容";
+    let long = format!("{}{}", "X".repeat(MAX_HINT_CHARS - 8), tail);
+    let cut = short_hint(&long);
+    assert!(cut.chars().count() <= MAX_HINT_CHARS);
+    assert!(cut.ends_with('，'), "应在标点边界收尾，实际: {:?}", cut);
+    assert!(!cut.contains("边界后的内容"), "超长部分应被截掉");
+    // 边界在上限之外：兜底硬切在字符上限处，UTF-8 安全、不切半个汉字
+    let far_boundary = format!("{}，后面", "汉字".repeat(MAX_HINT_CHARS));
+    let cut2 = short_hint(&far_boundary);
+    assert_eq!(cut2.chars().count(), MAX_HINT_CHARS);
+    assert!(
+        !cut2.ends_with('，'),
+        "边界在上限外时走兜底硬切，实际: {:?}",
+        cut2
+    );
+    // 全无边界的超长 ASCII：硬切在字符上限处
+    let no_boundary = "a".repeat(MAX_HINT_CHARS * 2);
+    assert_eq!(short_hint(&no_boundary).chars().count(), MAX_HINT_CHARS);
+}
+
 /// v1.0.440：会话/子代理工具在**所有**入口都在延迟池里就位（不再只属于 GUI）。
 #[test]
 fn session_and_subagent_tools_available_everywhere() {

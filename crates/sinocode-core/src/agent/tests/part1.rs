@@ -994,6 +994,28 @@ fn test_adaptive_stall_nudge_should_fire() {
     assert_eq!(adaptive_stall_nudge_should_fire(true, 4, 8, false), Some(4));
 }
 
+/// 回归测试（2026-11-19 12:32 GUI 会话）：进度检查提示必须如实显示第几次，
+/// 且明确告知「计数不会归零、将继续升级」——旧实现文案硬编码「第 1 次」，
+/// 同一会话 5 次注入全是「第 1 次」，掩盖了空转持续升级的事实。
+#[test]
+fn test_progress_check_nudge_reports_real_count() {
+    let first = build_progress_check_nudge(1, 4);
+    let second = build_progress_check_nudge(2, 4);
+    let third = build_progress_check_nudge(3, 4);
+    assert!(first.contains("第 1 次"));
+    assert!(second.contains("第 2 次"));
+    assert!(third.contains("第 3 次"));
+    // 不再硬编码「第 1 次」：三份文案互不相同
+    assert_ne!(first, second);
+    assert_ne!(second, third);
+    // 明确告知计数不会归零，避免模型把 nudge 当作「重置检查」的机会
+    for nudge in [&first, &second, &third] {
+        assert!(nudge.contains("不会让停滞计数归零"));
+        assert!(nudge.contains("自动切换模型或停止"));
+        assert!(nudge.contains("已连续 4 轮"));
+    }
+}
+
 // =======================================================================
 // v1.0.417：step_execute 串/并行双路径补齐回归测试
 // =======================================================================

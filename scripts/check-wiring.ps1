@@ -383,6 +383,14 @@ $contracts = @(
         # 必须按 "步骤".len() 跳过整个词
         id = 'step-name-multibyte-slice'; needle = '"步骤".len()'; minFiles = 1
         note = 'review.rs is_generic_step_name 的字节偏移必须用词长而非硬编码 2；退回 pos + 2 会在含「步骤」的长步骤名上 panic'
+    },
+    @{
+        # v1.0.588（2026-11-19 12:35 GUI 会话）：直连分支拿到的是未经过 route() 的保存值，
+        # 必须和子代理的 chat_stream_for_model 同口径剥掉自己的 provider 前缀再发 API。
+        # needle 必须精确到本接线点：泛用 `effective_wire_model(` 会被 subagent/impl_loop.rs
+        # 的同名调用顶成假阳性（负向实证踩过），这里只认 step_infer 直连分支的实参写法。
+        id = 'direct-wire-model'; needle = 'r.effective_wire_model(&configured_model)'; minFiles = 1
+        note = 'step_infer.rs 直连分支必须用 router 剥掉保存值的 provider 前缀；退回裸用 configured_model 会让带前缀的坏值直达网关触发 400 模型不存在'
     }
 )
 

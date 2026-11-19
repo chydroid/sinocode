@@ -1775,24 +1775,57 @@ fn first_sentence(text: &str) -> String {
     }
 }
 
-/// 把延迟工具索引里的用途文案压到「足以判断何时该用」的最短形态。
+/// 延迟工具索引里用途文案的字数上限。
 ///
-/// 在首个中文停顿符（，（；、:）处截断，并限长 18 字；截断后为空则退回原句
-/// 前 18 字。仅用于 Tier1 索引段的显示，不影响任何执行逻辑。
+/// 取值依据（2026-11-19 实测）：13 个 snippet 中最长的是 `run_subagents_parallel`
+/// 的 115 字（含 `tasks=[{...}]` 参数形状），次长 79 字。取 128 = 2 的幂且留 13 字
+/// 余量，足以完整保留当前全部文案；不取 120 是因为那只对当前数据刚好够、无余量。
+pub(super) const MAX_HINT_CHARS: usize = 128;
+
+/// 把延迟工具索引里的用途文案压到「足以判断何时该用 / 怎么调」的形态。
+///
+/// v1.0.588（2026-11-19 12:32 GUI 会话实证）重写：旧实现「在首个中文停顿符处截断
+/// 再限长 18 字」是双重截断，13 个 snippet 全部丢失信息。被砍掉的恰是作者写的
+/// 「何时用」限定（`读取文件内容；改文件前必须先读` 只剩「读取文件内容」），以及
+/// 参数形状（`run_subagents_parallel` 的 `tasks=[{...}]` 整个消失）。模型在思考流里
+/// 明确写「tool list doesn't give me the schema ... Risky」，于是在派发子代理前
+/// 空转 40+ 轮、反复触发「第 1 次」进度检查提示。
+///
+/// 成本对比：全部 snippet 全文约 575 字符，18 字口径 146 字符，差约 430 token/轮，
+/// 相对本会话 20k–120k 的 prompt 占比小于 2.5%，且 Tier1 前缀命中缓存后是 cache_read；
+/// 截断导致的事故代价却是几十轮空转加强制模型切换，量级完全不对等。
+///
+/// 新规则用两条约束确保有用信息不被截断：
+///
+/// 1. 短于 [`MAX_HINT_CHARS`] 的文案整句完整保留，不再按标点截断；
+/// 2. 仅当确实超长时才截断，且必须在完整边界（标点或空白）处收尾，绝不切半个
+///    参数形状或半个语义单元；全无边界才在字符上限处硬切（兜底，现有数据不会触发）。
+///
+/// 文案仍是静态字节，不随展开状态变化，不破坏前缀缓存。
 fn short_hint(hint: &str) -> String {
-    const MAX: usize = 18;
-    let head = hint
-        .split(['（', '，', '；', '、', ':', '：'])
-        .next()
-        .unwrap_or("");
-    let head = head.trim();
-    let chosen = if head.is_empty() { hint.trim() } else { head };
-    let out: String = chosen.chars().take(MAX).collect();
-    if out.trim().is_empty() {
-        hint.trim().chars().take(MAX).collect()
-    } else {
-        out
+    let hint = hint.trim();
+    if hint.chars().count() <= MAX_HINT_CHARS {
+        return hint.to_string();
     }
+    // 超长：在不超过上限的前缀里找最后一个完整边界（标点或空白）收尾。
+    let boundary = [
+        '（', '）', '，', '；', '、', ':', '：', ' ', '\t', '\n', ']', '}',
+    ];
+    let prefix: String = hint.chars().take(MAX_HINT_CHARS).collect();
+    let cut = prefix
+        .char_indices()
+        .rev()
+        .find(|(_, c)| boundary.contains(c))
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or_else(|| {
+            // 兜底：取不超过上限的最后一个 char 边界（UTF-8 安全）
+            prefix
+                .char_indices()
+                .last()
+                .map(|(i, c)| i + c.len_utf8())
+                .unwrap_or(0)
+        });
+    prefix[..cut].trim_end().to_string()
 }
 
 impl Default for ToolRegistry {

@@ -743,6 +743,26 @@ pub(super) fn adaptive_stall_nudge_should_fire(
     }
 }
 
+/// 生成「进度检查」nudge 的正文（第 `nudge_no` 次注入，触发于连续 `rounds` 轮无正文）。
+///
+/// `nudge_no` 是本次 run 内该守护实际注入的次数，必须如实展示：
+/// 旧实现把文案硬编码成「第 1 次」，配合 nudge 分支清空工具签名造成的假「进展」，
+/// 同一会话里反复注入却始终显示「第 1 次」，既误导用户也掩盖了空转一直在升级
+/// （2026-11-19 12:32 GUI 会话实测 5 次 nudge 全为「第 1 次」）。
+pub(super) fn build_progress_check_nudge(nudge_no: u32, rounds: u64) -> String {
+    format!(
+        "（系统提示）进度检查：已连续 {rounds} 轮未向用户输出实际内容\
+         （仅思考或重复工具调用，本次为第 {nudge_no} 次进度检查）。\
+         请重新评估进展：若当前事项已完成就收尾汇报；\
+         若需在方案或工具上改变思路，就换一种更有效的方式继续推进；\
+         若遇到真正的阻碍或需要用户决策，请在最终答复中说明原因和后续选项。\
+         不要仅为重置本检查而重复读取、运行命令或写文件。\
+         进度检查不会让停滞计数归零：若继续无实质产出，任务将自动切换模型或停止。",
+        rounds = rounds,
+        nudge_no = nudge_no
+    )
+}
+
 /// 根据已失败的方案生成策略调整提示
 pub(super) fn generate_strategy_hint(failed_approaches: &[String]) -> String {
     let mut result = String::new();

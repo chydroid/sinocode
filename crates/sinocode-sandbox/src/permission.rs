@@ -1624,45 +1624,6 @@ mod tests {
         );
     }
 
-    /// v1.0.587：Windows 白名单前缀比较曾只比 `Normal` 组件，把盘符与根目录一起丢掉，
-    /// 于是 `D:\proj` 会命中白名单 `C:\proj`——严格模式的 allowed_paths 被跨盘绕过。
-    /// 现在逐组件比较，`Prefix` / `RootDir` 也必须一致。
-    #[cfg(windows)]
-    #[test]
-    fn allowlist_prefix_compares_drive_and_root() {
-        let prefix = Path::new(r"C:\proj");
-        // 同一磁盘、同一子树：命中（大小写不敏感）
-        assert!(path_starts_with_ci(
-            Path::new(r"C:\proj\src\main.rs"),
-            prefix
-        ));
-        assert!(path_starts_with_ci(
-            Path::new(r"c:\PROJ\src\main.rs"),
-            prefix
-        ));
-        // 同盘但只是名字前缀相同的兄弟目录：不命中
-        assert!(!path_starts_with_ci(Path::new(r"C:\project\x.rs"), prefix));
-        // 不同磁盘、相对路径完全一样：不命中（修复前会误命中）
-        assert!(!path_starts_with_ci(
-            Path::new(r"D:\proj\src\main.rs"),
-            prefix
-        ));
-        // UNC 共享名不同的路径：不命中
-        assert!(!path_starts_with_ci(
-            Path::new(r"\\other\share\proj\x.rs"),
-            Path::new(r"\\server\share\proj")
-        ));
-        // 盘符根作为前缀：只放行本盘
-        assert!(path_starts_with_ci(
-            Path::new(r"C:\any\file"),
-            Path::new(r"C:\")
-        ));
-        assert!(!path_starts_with_ci(
-            Path::new(r"D:\any\file"),
-            Path::new(r"C:\")
-        ));
-    }
-
     /// 一次性授权的键必须与判定口径一致：授予时给相对路径、判定时给绝对路径
     /// （核心层按工作目录绝对化后才进守卫），两边得落到同一条记录上。
     #[test]

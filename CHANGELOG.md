@@ -64,6 +64,35 @@
 `cargo metadata --locked` 通过；GUI typecheck + vitest 37 文件 476 passed /
 1 skipped；Playwright e2e 5 passed。
 
+### 进度检查提示反复触发（12:30 GUI 会话）：nudge 自造空转循环 + 子代理 schema 被截断 + 直连分支双前缀 400
+
+**根因一（nudge 自造循环）**：`run_loop.rs` 的自适应进度检查在注入提示时清空了
+`consecutive_no_content_iterations` 与 `last_no_content_tool_signature`，下一轮相同调用被当成
+「工具调用变化」重置计数、`adaptive_nudge_done` 复位——每累加到半阈值（4）就再提示一次，
+硬停阈值（8）永远够不到，文案还硬编码「第 1 次」。12:30 GUI 会话实测 iter 16/34/39/44/49
+共 5 次提示全是「第 1 次」。**修复**：不再清空计数/签名，让计数爬到阈值走既有切模型/停止
+升级路径；文案如实显示第 N 次并告知不会归零（`build_progress_check_nudge`）。
+
+**根因二（子代理 schema 被截断）**：`registry/mod.rs::short_hint` 在首个中文标点截断再取
+18 字，把 `run_subagents_parallel` 的 `；tasks=[{prompt,...}]` 参数形状整段砍掉。模型思考流
+明确写「tool list doesn't give me the schema ... Risky」，于是在派发前空转 40+ 轮。
+**修复**：上限提升 128（实测 13 个 snippet 最长 115 字 + 余量），短句整句保留、超长仅在
+完整标点边界截断，UTF-8 安全。
+
+**根因三（直连分支双前缀）**：路由推理失败回退到 `step_infer_with_provider` 时，把
+`default_model` 保存值 `magpie/raccoon/sn-qwen4-max-p` 原样发给 API（网关期望裸名
+`raccoon/sn-qwen4-max-p`），HTTP 400「模型不存在」引发 12:35 连锁模型切换。router 分支有
+剥前缀，直连分支漏了。**修复**：与子代理同口径用 `router.effective_wire_model()` 剥前缀。
+
+**回归测试**：`test_progress_check_nudge_reports_real_count`、
+`short_hint_preserves_whole_sentences_and_cuts_at_boundary`、
+`deferred_index_keeps_parameter_shape_for_subagent_tool`、
+`test_effective_wire_model_strips_prefix_even_when_prefixed_name_is_listed`。
+**接线契约 +1（共 62 条）**：`direct-wire-model`（精确 needle，负向实证：删线后 exit 1、恢复 exit 0）。
+
+**验证**：`cargo fmt --check` / `clippy -D warnings` / `cargo test --workspace` /
+`check-wiring.ps1` 62 契约 / `cargo metadata --locked` 全部通过；前端未改动按规则跳过。
+
 ## [1.0.586] — 2026-11-18
 
 ### 更新检查：Gitee API 匿名限流时走 tags.atom 匿名兜底（不再静默/报 403）

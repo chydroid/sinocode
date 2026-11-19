@@ -694,7 +694,21 @@ impl AgentLoop {
         self.clean_history_empty_link_refs();
 
         // 构建推理请求
-        let model = self.model_name().to_string();
+        //
+        // v1.0.588（2026-11-19 12:35 GUI 会话实证）：直连分支拿到的是**保存值**
+        // （`default_model`，形如 `magpie/raccoon/sn-qwen4-max-p`），从来没经过
+        // `route()`。router 分支由 `find_provider_for_model` 第零轮剥掉自己的
+        // provider 前缀，直连分支此前却把带前缀的原值直接发给 API，网关期望裸名
+        // `raccoon/sn-qwen4-max-p` → HTTP 400「模型不存在」→ 触发无意义的模型切换
+        // （实测事件：`模型已切换 raccoon/… → magpie/raccoon/…` 紧接「所选模型不可用」）。
+        // 与 `chat_stream_for_model` 的入口解析同口径：有 router 时先剥前缀，
+        // 且 notify / 账本一律用剥后的真名，避免 UI 显示带前缀的坏值。
+        let configured_model = self.model_name().to_string();
+        let model = self
+            .router
+            .as_ref()
+            .map(|r| r.effective_wire_model(&configured_model))
+            .unwrap_or(configured_model);
         // v1.0.325：任务执行中途模型发生变化时，明确告知用户 from→to + 当前时间
         self.notify_model_switch(&model).await;
         self.last_inference_model = Some(model.clone());

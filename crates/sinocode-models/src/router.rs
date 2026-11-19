@@ -2582,6 +2582,41 @@ mod tests {
         assert_eq!(model, "anthropic/claude", "上游前缀不应被剥掉");
     }
 
+    /// 回归（2026-11-19 12:35 GUI 会话）：`default_model` 存了 `provider/model` 形态，
+    /// 且 provider 的 available_models 里同时有裸名与带前缀名（历史写入坏数据）。
+    /// 直连分支拿到这个保存值时，`effective_wire_model` 必须剥掉**自己的** provider 前缀，
+    /// 返回 API 真正接受的裸名；否则带前缀直达网关 → HTTP 400「模型不存在」。
+    #[test]
+    fn test_effective_wire_model_strips_prefix_even_when_prefixed_name_is_listed() {
+        let mut router = ModelRouter::new();
+        let mut config = ProviderConfig::deepseek("test-key");
+        // 复刻 12:17 的 magpie provider：裸名与带前缀名同时在册
+        config.available_models = vec![
+            "raccoon/sn-qwen4-max-p".to_string(),
+            "magpie/raccoon/sn-qwen4-max-p".to_string(),
+        ];
+        router.add_provider(
+            "magpie",
+            Arc::new(MockProvider::with_config(
+                config,
+                "magpie/raccoon/sn-qwen4-max-p",
+                "回复",
+            )),
+            None,
+        );
+
+        assert_eq!(
+            router.effective_wire_model("magpie/raccoon/sn-qwen4-max-p"),
+            "raccoon/sn-qwen4-max-p",
+            "带自己 provider 前缀的保存值必须剥成裸名发给 API"
+        );
+        // 裸名幂等：已经是正确的 wire 名时不得改动
+        assert_eq!(
+            router.effective_wire_model("raccoon/sn-qwen4-max-p"),
+            "raccoon/sn-qwen4-max-p"
+        );
+    }
+
     /// 测试：提供商名本身含 `/` 时按最长 `name/` 前缀匹配，不会切错提供商
     #[test]
     fn test_route_auto_select_provider_name_with_slash() {
