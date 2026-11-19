@@ -854,8 +854,14 @@ impl App {
     /// 应用模型切换（`/model <名>` 与选择器 Enter 共用）：切换 + 推理强度提示
     pub(super) fn apply_model_choice(&mut self, name: &str) {
         self.model_name = name.to_string();
+        // v1.0.588：静态目录 ∪ 网关动态能力声明（与 core 的 effective_reasoning_effort 同口径）
+        let dynamic = self
+            .router
+            .resolve_agent_provider_name()
+            .map(|p| self.router.provider_supports_reasoning(&p, name))
+            .unwrap_or(false);
         let note = if self.provider.supports_reasoning_effort()
-            && sinocode_models::model_catalog::supports_reasoning(name)
+            && (sinocode_models::model_catalog::supports_reasoning(name) || dynamic)
         {
             "（该模型支持推理强度，可用 /think 调整）"
         } else {
@@ -914,8 +920,17 @@ impl App {
 
     fn set_effort(&mut self, effort: ReasoningEffort, label: &str) {
         self.reasoning_effort = Some(effort);
+        // v1.0.588：与 apply_model_choice 同口径（静态 ∪ 网关动态能力）
+        let dynamic = self
+            .router
+            .resolve_agent_provider_name()
+            .map(|p| {
+                self.router
+                    .provider_supports_reasoning(&p, &self.model_name)
+            })
+            .unwrap_or(false);
         let supported = self.provider.supports_reasoning_effort()
-            && sinocode_models::model_catalog::supports_reasoning(&self.model_name);
+            && (sinocode_models::model_catalog::supports_reasoning(&self.model_name) || dynamic);
         let note = if supported {
             "下一条消息生效。"
         } else {
@@ -1960,8 +1975,17 @@ impl App {
             .map(|p| p.exists())
             .unwrap_or(false);
         let git = root.join(".git").exists();
+        // v1.0.588：自检也纳入网关动态能力声明
+        let dynamic = self
+            .router
+            .resolve_agent_provider_name()
+            .map(|p| {
+                self.router
+                    .provider_supports_reasoning(&p, &self.model_name)
+            })
+            .unwrap_or(false);
         let reasoning = self.provider.supports_reasoning_effort()
-            && sinocode_models::model_catalog::supports_reasoning(&self.model_name);
+            && (sinocode_models::model_catalog::supports_reasoning(&self.model_name) || dynamic);
         let mut s = String::from("TUI 自检：\n");
         s.push_str(&format!("  {} 工作目录：{}\n", ok(git), root.display()));
         s.push_str(&format!(

@@ -256,6 +256,19 @@ impl AgentLoop {
 
         // 判断是否使用路由器
         if let Some(ref router) = self.router {
+            // v1.0.588：推理前懒刷新当前 provider 的动态模型目录（TTL 内零网络开销），
+            // 让网关 `/v1/models` 的 reasoning 能力声明进入缓存——下方的
+            // `effective_reasoning_effort` 据此判断"静态目录未登记但网关声明支持"的模型。
+            // 用 clone 避免与下方 `&self.router` 借用冲突；刷新失败按静态口径兜底。
+            {
+                let catalog_router = router.clone();
+                if let Some(provider_name) = catalog_router.resolve_agent_provider_name() {
+                    let _ = catalog_router
+                        .refresh_catalog(Some(&provider_name), false)
+                        .await;
+                }
+            }
+
             // 使用路由器推理
             // 先克隆用户输入，避免借用冲突
             let user_input_owned = self.last_user_input.clone().unwrap_or_default();

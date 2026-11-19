@@ -344,6 +344,29 @@ impl ModelProvider for MultiKeyProvider {
             ModelError::ApiError(format!("提供商 {} 无可用 API Key", self.name))
         }))
     }
+
+    /// v1.0.588：能力声明与模型列表同源拉取（同样按健康 Key 轮换）。
+    async fn list_models_with_capabilities(&self) -> ModelResult<(Vec<String>, Vec<String>)> {
+        let mut last_err: Option<ModelError> = None;
+        for index in self.healthy_indices() {
+            match self.members[index].list_models_with_capabilities().await {
+                Ok(pair) => {
+                    self.note_success(index);
+                    return Ok(pair);
+                }
+                Err(e) => {
+                    let message = format!("{}", e);
+                    if let Some(cooldown) = Self::rotation_cooldown(&message) {
+                        self.note_failure(index, cooldown);
+                    }
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            ModelError::ApiError(format!("提供商 {} 无可用 API Key", self.name))
+        }))
+    }
 }
 
 #[cfg(test)]

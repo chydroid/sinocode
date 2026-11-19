@@ -5429,6 +5429,78 @@ fn test_effective_reasoning_effort_none_for_non_openai_protocol() {
     assert_eq!(agent.effective_reasoning_effort(), None);
 }
 
+/// v1.0.588：网关动态目录声明推理能力后，静态目录未登记的模型也应能拿到
+/// reasoning_effort（端到端：mock provider 的 /v1/models 声明 → router 缓存 →
+/// effective_reasoning_effort）。这是"适应不同模型"的核心回归点。
+#[tokio::test]
+async fn test_effective_reasoning_effort_from_dynamic_catalog_capability() {
+    use sinocode_models::error::ModelResult;
+    use sinocode_models::provider::{ModelProvider, ProviderConfig, ProviderType};
+    use sinocode_models::types::{ChatMessage, ChatRequest, ChatResponse, Choice, Usage};
+
+    struct ReasoningCapableMock {
+        config: ProviderConfig,
+    }
+    #[async_trait::async_trait]
+    impl ModelProvider for ReasoningCapableMock {
+        async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
+            Ok(ChatResponse {
+                id: "mock".to_string(),
+                model: "raccoon/sn-qwen4-max-p".to_string(),
+                choices: vec![Choice {
+                    index: 0,
+                    message: ChatMessage::assistant("reply"),
+                    finish_reason: "stop".to_string(),
+                }],
+                usage: Usage::default(),
+                thinking: None,
+            })
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+        fn config(&self) -> &ProviderConfig {
+            &self.config
+        }
+        // 真实 OpenAI provider 会写 reasoning_effort 字段
+        fn supports_reasoning_effort(&self) -> bool {
+            true
+        }
+        // 关键：网关 /v1/models 声明 qwen4 支持 reasoning
+        async fn list_models_with_capabilities(&self) -> ModelResult<(Vec<String>, Vec<String>)> {
+            Ok((
+                vec!["raccoon/sn-qwen4-max-p".to_string()],
+                vec!["raccoon/sn-qwen4-max-p".to_string()],
+            ))
+        }
+    }
+
+    let mut config = ProviderConfig::openai("test-key");
+    config.default_model = "raccoon/sn-qwen4-max-p".to_string();
+    let mut agent = create_test_agent(ReasoningCapableMock { config });
+    agent.set_override_model(Some("raccoon/sn-qwen4-max-p".to_string()));
+
+    // 无 router / 未刷新目录时：静态目录未登记 → 不支持（改造前行为）
+    assert_eq!(agent.effective_reasoning_effort(), None);
+
+    // 装 router + 刷新目录（拿到动态能力声明）→ 应产生 reasoning_effort
+    let mut router = sinocode_models::router::ModelRouter::new();
+    router.add_provider(
+        "magpie",
+        Arc::new(ReasoningCapableMock {
+            config: ProviderConfig::openai("test-key"),
+        }),
+        None,
+    );
+    router.refresh_catalog(Some("magpie"), true).await;
+    agent.set_router(router);
+
+    assert!(
+        agent.effective_reasoning_effort().is_some(),
+        "动态目录声明 qwen4 支持推理后应产生 reasoning_effort（Ultra → Xhigh/High）"
+    );
+}
+
 /// v1.0.505：edit_file 的批量 edits[] 形态必须参与写失败熔断。
 ///
 /// 回归点：签名提取原先只看顶层 old_str，批量调用取不到锚点即 return None，

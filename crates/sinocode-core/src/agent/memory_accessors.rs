@@ -562,12 +562,37 @@ impl AgentLoop {
             return None;
         }
         let model = self.model_name();
-        if !sinocode_models::model_catalog::supports_reasoning(model) {
+        // v1.0.588：能力判定从「只看静态 model_catalog」升级为「静态 ∪ 网关动态声明」。
+        // 聚合网关（magpie）的 `/v1/models` 明确声明 `reasoning: true`，但静态目录
+        // 未登记这些模型，旧实现一律判不支持、永不发送 reasoning_effort。
+        // router 缓存了动态能力（UI 拉目录 / refresh_catalog 时写入），这里取并集。
+        let dynamic_supports = self
+            .router
+            .as_ref()
+            .and_then(|r| {
+                r.resolve_agent_provider_name()
+                    .map(|name| r.provider_supports_reasoning(&name, model))
+            })
+            .unwrap_or(false);
+        if !sinocode_models::model_catalog::supports_reasoning(model) && !dynamic_supports {
             return None;
         }
 
-        let provider_name = self.provider.provider_type().as_str().to_string();
-        let ladder = ReasoningEffort::ladder_for(Some(&provider_name), Some(model));
+        // 阶梯按 provider 类型推断（openai/deepseek/anthropic…），与缓存 key（注册名）不同。
+        let provider_type = self.provider.provider_type().as_str().to_string();
+        let mut ladder = ReasoningEffort::ladder_for(Some(&provider_type), Some(model));
+        if ladder.is_empty() && dynamic_supports {
+            // 动态能力声明支持推理，但模型名不在任何已知阶梯规则里（如 qwen4）→
+            // OpenAI 兼容 provider 会写 reasoning_effort，用**保守阶梯**兜底：
+            // 不含 xhigh/max——网关声明 reasoning 却给出空的 reasoning_levels 时，
+            // 极端档更易被拒（审查发现），Low..High 覆盖绝大多数网关的标准档位。
+            ladder = vec![
+                ReasoningEffort::None,
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+            ];
+        }
         if ladder.is_empty() {
             return None;
         }

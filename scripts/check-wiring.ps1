@@ -391,6 +391,17 @@ $contracts = @(
         # 的同名调用顶成假阳性（负向实证踩过），这里只认 step_infer 直连分支的实参写法。
         id = 'direct-wire-model'; needle = 'r.effective_wire_model(&configured_model)'; minFiles = 1
         note = 'step_infer.rs 直连分支必须用 router 剥掉保存值的 provider 前缀；退回裸用 configured_model 会让带前缀的坏值直达网关触发 400 模型不存在'
+    },
+    @{
+        # v1.0.588（2026-11-19 动态推理能力适配）：provider 层一次拉取同时解析模型名与
+        # reasoning 能力声明，router 层消费该能力写入缓存。
+        id = 'dynamic-reasoning-catalog'; needle = 'list_models_with_capabilities'; minFiles = 3
+        note = 'transport trait 默认实现 + openai/multi_key 解析与委托 + router 缓存写入必须同时在；退回只取 data[].id 会让网关声明的 reasoning 能力丢失'
+    },
+    @{
+        # 能力判定 = 静态目录 ∪ 网关动态声明，core 与 TUI 两处消费者都要接线
+        id = 'dynamic-reasoning-effort'; needle = 'provider_supports_reasoning('; minFiles = 3
+        note = 'router 提供查询，core effective_reasoning_effort 与 TUI 提示必须消费；退回只看静态 model_catalog 会让未登记但网关声明支持的模型永不收到 reasoning_effort'
     }
 )
 

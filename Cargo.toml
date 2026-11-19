@@ -30,7 +30,7 @@ resolver = "2"
 # 下次发版只改这里一行
 # =============================================================================
 [workspace.package]
-version = "1.0.587"
+version = "1.0.588"
 edition = "2021"
 authors = ["SinoCode Team"]
 license = "Apache-2.0"

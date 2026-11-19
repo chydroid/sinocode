@@ -41,6 +41,21 @@ struct CachedCatalog {
     fetched_at: Instant,
     /// provider 端点返回的动态模型目录
     dynamic_models: Vec<String>,
+    /// v1.0.588：动态目录里声明支持推理（reasoning）的模型名。
+    ///
+    /// 与 static `model_catalog` 取并集后供 `provider_supports_reasoning` 查询，
+    /// 让"网关声明支持但静态目录未登记"的模型也能收到 `reasoning_effort`。
+    reasoning_models: Vec<String>,
+}
+
+impl CachedCatalog {
+    fn new(dynamic_models: Vec<String>, reasoning_models: Vec<String>) -> Self {
+        Self {
+            fetched_at: Instant::now(),
+            dynamic_models,
+            reasoning_models,
+        }
+    }
 }
 
 /// 判断错误是否为"模型不被提供商支持"类错误
@@ -1113,8 +1128,8 @@ impl ModelRouter {
             }
         }
 
-        match provider.list_models().await {
-            Ok(dynamic) => {
+        match provider.list_models_with_capabilities().await {
+            Ok((dynamic, reasoning_models)) => {
                 let merged = Self::merge_catalog(dynamic.clone(), &static_models);
                 {
                     let mut cache = self
@@ -1123,10 +1138,7 @@ impl ModelRouter {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     cache.insert(
                         provider_name.to_string(),
-                        CachedCatalog {
-                            fetched_at: Instant::now(),
-                            dynamic_models: dynamic,
-                        },
+                        CachedCatalog::new(dynamic, reasoning_models),
                     );
                 }
                 Some(merged)
@@ -1242,6 +1254,41 @@ impl ModelRouter {
         cache
             .get(provider_name)
             .is_some_and(|entry| entry.dynamic_models.iter().any(|m| m == model))
+    }
+
+    /// v1.0.588：指定 provider 下的模型是否支持推理（reasoning / reasoning_effort）。
+    ///
+    /// 静态 `model_catalog` 优先（精确/前缀匹配），其次该 provider 的动态目录
+    /// 能力声明（`/v1/models` 的 `reasoning` / `supported_parameters`）。两者取并集：
+    /// - 静态目录覆盖了主流模型，行为与改造前一致；
+    /// - 聚合网关新增的模型（如 magpie 的 `raccoon/sn-qwen4-max-p`）即使未进静态
+    ///   目录，只要网关声明支持推理也能被识别，从而让 core 发送 `reasoning_effort`。
+    ///
+    /// 纯缓存查询，不发起网络请求：动态能力在 UI 拉取模型目录 / `refresh_catalog`
+    /// 时写入缓存（TTL [`MODEL_CATALOG_TTL_SECS`]），缓存未命中时退化为静态口径。
+    pub fn provider_supports_reasoning(&self, provider_name: &str, model: &str) -> bool {
+        if crate::model_catalog::supports_reasoning(model) {
+            return true;
+        }
+        // model 可能带 `provider/` 前缀（保存值），缓存里是网关裸名 → 剥掉该 provider
+        // 前缀再比对。不能用 `normalize_claimed_model`：它「认领优先」，而带前缀的
+        // 坏值本身可能被 available_models 认领（真实 magpie 配置就是如此）→ 不会剥。
+        let bare = self
+            .explicit_provider_prefix(model)
+            .map(|(_, bare)| bare)
+            .unwrap_or(model);
+        let cache = self
+            .catalog_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = cache.get(provider_name);
+        if entry
+            .is_some_and(|e| e.fetched_at.elapsed() < Duration::from_secs(MODEL_CATALOG_TTL_SECS))
+        {
+            entry.is_some_and(|e| e.reasoning_models.iter().any(|m| m == bare || m == model))
+        } else {
+            false
+        }
     }
 
     /// 路由并执行推理
@@ -1896,6 +1943,35 @@ mod tests {
     use crate::error::ModelResult;
     use crate::provider::{ModelProvider, ProviderConfig, ProviderType};
     use crate::types::{ChatMessage, ChatRequest, ChatResponse, Choice, Usage};
+
+    /// v1.0.588：推理能力判定 = 静态目录 ∪ provider 动态目录声明。
+    #[test]
+    fn provider_supports_reasoning_unions_static_and_dynamic_catalog() {
+        let mut router = ModelRouter::new();
+        router.add_provider(
+            "magpie",
+            Arc::new(MockProvider::new("raccoon/sn-qwen4-max-p", "reply")),
+            None,
+        );
+        // 动态目录声明 qwen4 支持推理（magpie 网关实测），静态目录未登记它
+        {
+            let mut cache = router.catalog_cache.lock().unwrap();
+            cache.insert(
+                "magpie".to_string(),
+                CachedCatalog::new(
+                    vec!["raccoon/sn-qwen4-max-p".to_string()],
+                    vec!["raccoon/sn-qwen4-max-p".to_string()],
+                ),
+            );
+        }
+        assert!(router.provider_supports_reasoning("magpie", "raccoon/sn-qwen4-max-p"));
+        // Q2 回归：保存值带 provider 前缀时归一后仍应命中缓存
+        assert!(router.provider_supports_reasoning("magpie", "magpie/raccoon/sn-qwen4-max-p"));
+        // 未声明的模型仍不支持
+        assert!(!router.provider_supports_reasoning("magpie", "plain-model"));
+        // 未知 provider 不支持
+        assert!(!router.provider_supports_reasoning("unknown", "raccoon/sn-qwen4-max-p"));
+    }
 
     /// 测试用的 Mock 模型提供商
     struct MockProvider {

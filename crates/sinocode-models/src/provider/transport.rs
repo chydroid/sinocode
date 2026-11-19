@@ -902,6 +902,31 @@ pub trait ModelProvider: Send + Sync {
             self.provider_type()
         )))
     }
+
+    /// 动态目录里声明支持推理（reasoning / extended thinking）的模型名。
+    ///
+    /// v1.0.588：静态 `model_catalog` 无法覆盖聚合网关不断新增的模型（实测
+    /// magpie 的 `raccoon/sn-qwen4-max-p` 在 `/v1/models` 里声明 `"reasoning": true`
+    /// 却未进静态目录），导致 `effective_reasoning_effort` 的静态门槛把这些模型
+    /// 一律判为不支持推理、永不发送 `reasoning_effort`。本方法让 provider 把
+    /// 动态目录里的能力声明一并带出来，供 router 与静态目录取并集。
+    ///
+    /// 默认实现返回空集：不支持动态目录的 provider、或目录未声明能力的网关，
+    /// 行为与改造前完全一致（静态目录口径）。OpenAI 兼容 provider 覆写本方法，
+    /// 从 `/v1/models` 原始 JSON 里提取 `reasoning` / `supported_parameters`。
+    async fn list_reasoning_models(&self) -> ModelResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// 一次动态目录拉取，同时返回「全部模型名」与「声明支持推理的模型名」。
+    ///
+    /// 默认实现组合 [`Self::list_models`] 与 [`Self::list_reasoning_models`]；
+    /// OpenAI 兼容 provider 覆写为一次 HTTP 请求解析两者，避免重复拉取。
+    async fn list_models_with_capabilities(&self) -> ModelResult<(Vec<String>, Vec<String>)> {
+        let models = self.list_models().await?;
+        let reasoning = self.list_reasoning_models().await.unwrap_or_default();
+        Ok((models, reasoning))
+    }
 }
 
 // =============================================================================

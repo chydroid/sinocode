@@ -6,6 +6,39 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.588] — 2026-11-19
+
+### 并发会话修复（已提交，随本版发布）
+
+- 修复命令模板 `$` 分支与 hook `if` 条件切片 panic、Context 策略 CRLF 偏移错位
+  （`structured_edit.rs` / `plugins::commands` / `plugins::hooks` + 回归测试）。
+- 修复 Distill 模式长度下界为 0 时 `windows(0)` panic（`distill.rs` + 回归测试）。
+
+### 动态推理能力适配：网关声明支持 reasoning 的模型不再被静态目录漏判
+
+**问题**：`effective_reasoning_effort` 用静态 `model_catalog::supports_reasoning` 作能力门槛，
+聚合网关（magpie）`/v1/models` 明确声明 `reasoning: true` 的模型（如
+`raccoon/sn-qwen4-max-p`）因未进静态目录被一律判为不支持，永不发送 `reasoning_effort`。
+此外 `ladder_for` 对这类"其他模型"返回空阶梯，第三道门槛也挡死。
+
+**修复**：
+- provider trait 新增 `list_models_with_capabilities`（默认组合旧方法，OpenAI 兼容
+  provider 一次 `GET /models` 同时解析模型名与能力声明，multi_key / 各变体委托）；
+- `CachedCatalog` 增加 `reasoning_models`，`router.provider_supports_reasoning` 提供
+  「静态目录 ∪ 网关动态声明」查询，带 provider 前缀的保存值先剥前缀再比对；
+- `effective_reasoning_effort` 与 TUI 三处能力提示改用并集判定；空阶梯时用保守阶梯
+  （None/Low/Medium/High，不含 xhigh/max）兜底；
+- 推理前 `refresh_catalog` 懒刷新（TTL 内零网络），失败维持既有静态回退/重试语义。
+
+**边界**：本次改造让项目能正确识别并向"网关声明支持"的模型发送思考参数；但当前
+magpie 的 qwen4 经实测对任何 reasoning 参数都返回 `reasoning_tokens: 0`——该模型
+此刻不产出思考，属网关侧行为，代码改造不能凭空生成思考内容。
+
+**回归测试**：`catalog_capabilities_extract_reasoning_from_gateway_declarations`、
+`provider_supports_reasoning_unions_static_and_dynamic_catalog`（含带前缀用例）、
+`test_effective_reasoning_effort_from_dynamic_catalog_capability`（端到端）。
+**接线契约 +2（共 64 条）**：`dynamic-reasoning-catalog`、`dynamic-reasoning-effort`。
+
 ## [1.0.587] — 2026-11-19
 
 ### 沙箱审批链路两处配对缺陷：Ask 项结果串位 + 子代理路径缺 tool_result（API 400）

@@ -589,6 +589,23 @@ impl ModelProvider for OpenAiProvider {
     /// 端点均支持此标准路径。`OllamaProvider` 内部复用 `OpenAiProvider`，
     /// 自动获得同一能力。
     async fn list_models(&self) -> ModelResult<Vec<String>> {
+        self.fetch_models_catalog().await.map(|(models, _)| models)
+    }
+
+    /// v1.0.588：一次 `GET /models` 同时解析模型名与推理能力声明。
+    ///
+    /// 网关（实测 magpie）在 `/v1/models` 里用 `reasoning: true` /
+    /// `supported_parameters: ["reasoning"]` 声明推理能力，但静态目录未登记这些
+    /// 模型；原实现只取 `data[].id`，能力字段在解析时被丢弃。这里一次拉取解析两者。
+    async fn list_models_with_capabilities(&self) -> ModelResult<(Vec<String>, Vec<String>)> {
+        self.fetch_models_catalog().await
+    }
+}
+
+impl OpenAiProvider {
+    /// 拉取 `GET /models`，一次解析出模型名与推理能力声明。
+    /// 解析规则见 [`parse_catalog_capabilities`]。
+    async fn fetch_models_catalog(&self) -> ModelResult<(Vec<String>, Vec<String>)> {
         let url = format!("{}/models", self.config.base_url.trim_end_matches('/'));
         let mut req = self.client.get(&url);
         if let Some(api_key) = &self.config.api_key {
@@ -639,21 +656,48 @@ impl ModelProvider for OpenAiProvider {
         })?
         .map_err(ModelError::HttpError)?;
 
-        let models: Vec<String> = json["data"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|m| m.get("id").and_then(|v| v.as_str()))
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-
+        let (models, reasoning_models) = parse_catalog_capabilities(&json);
         if models.is_empty() {
             tracing::warn!("GET {} 未返回任何模型", url);
         }
-        Ok(models)
+        Ok((models, reasoning_models))
     }
+}
+
+/// 动态目录 JSON → (全部模型名, 声明支持 reasoning 的模型名)（纯函数，便于测试）。
+///
+/// 能力判定采取「任一声明即算支持」：`reasoning: true` 或
+/// `supported_parameters` 含 `reasoning` / `reasoning_effort`。
+/// 网关可能只给其中一种（magpie 两者都给，`reasoning_levels` 却为空）。
+fn parse_catalog_capabilities(json: &serde_json::Value) -> (Vec<String>, Vec<String>) {
+    let mut models = Vec::new();
+    let mut reasoning_models = Vec::new();
+    let Some(arr) = json.get("data").and_then(|v| v.as_array()) else {
+        return (models, reasoning_models);
+    };
+    for entry in arr {
+        let Some(id) = entry.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        models.push(id.to_string());
+        let declared = entry
+            .get("reasoning")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || entry
+                .get("supported_parameters")
+                .and_then(|v| v.as_array())
+                .is_some_and(|params| {
+                    params
+                        .iter()
+                        .filter_map(|p| p.as_str())
+                        .any(|p| p == "reasoning" || p == "reasoning_effort")
+                });
+        if declared {
+            reasoning_models.push(id.to_string());
+        }
+    }
+    (models, reasoning_models)
 }
 
 // =============================================================================
@@ -1060,6 +1104,11 @@ impl ModelProvider for DeepSeekProvider {
         self.inner.list_models().await
     }
 
+    /// v1.0.588：能力声明同样委托内部 OpenAiProvider（一次请求解析）
+    async fn list_models_with_capabilities(&self) -> ModelResult<(Vec<String>, Vec<String>)> {
+        self.inner.list_models_with_capabilities().await
+    }
+
     fn config(&self) -> &ProviderConfig {
         self.inner.config()
     }
@@ -1115,6 +1164,11 @@ impl ModelProvider for QwenProvider {
         self.inner.list_models().await
     }
 
+    /// v1.0.588：能力声明同样委托内部 OpenAiProvider（一次请求解析）
+    async fn list_models_with_capabilities(&self) -> ModelResult<(Vec<String>, Vec<String>)> {
+        self.inner.list_models_with_capabilities().await
+    }
+
     fn config(&self) -> &ProviderConfig {
         self.inner.config()
     }
@@ -1168,6 +1222,11 @@ impl ModelProvider for ZhipuProvider {
     /// P1-1：OpenAI 兼容端点动态模型目录刷新（委托内部 OpenAiProvider）
     async fn list_models(&self) -> ModelResult<Vec<String>> {
         self.inner.list_models().await
+    }
+
+    /// v1.0.588：能力声明同样委托内部 OpenAiProvider（一次请求解析）
+    async fn list_models_with_capabilities(&self) -> ModelResult<(Vec<String>, Vec<String>)> {
+        self.inner.list_models_with_capabilities().await
     }
 
     fn config(&self) -> &ProviderConfig {
@@ -1231,6 +1290,11 @@ impl ModelProvider for OpenRouterProvider {
         self.inner.list_models().await
     }
 
+    /// v1.0.588：能力声明同样委托内部 OpenAiProvider（一次请求解析）
+    async fn list_models_with_capabilities(&self) -> ModelResult<(Vec<String>, Vec<String>)> {
+        self.inner.list_models_with_capabilities().await
+    }
+
     fn config(&self) -> &ProviderConfig {
         self.inner.config()
     }
@@ -1284,6 +1348,11 @@ impl ModelProvider for GroqProvider {
     /// P1-1：OpenAI 兼容端点动态模型目录刷新（委托内部 OpenAiProvider）
     async fn list_models(&self) -> ModelResult<Vec<String>> {
         self.inner.list_models().await
+    }
+
+    /// v1.0.588：能力声明同样委托内部 OpenAiProvider（一次请求解析）
+    async fn list_models_with_capabilities(&self) -> ModelResult<(Vec<String>, Vec<String>)> {
+        self.inner.list_models_with_capabilities().await
     }
 
     fn config(&self) -> &ProviderConfig {
@@ -1341,6 +1410,11 @@ impl ModelProvider for OllamaProvider {
         self.inner.list_models().await
     }
 
+    /// v1.0.588：能力声明同样委托内部 OpenAiProvider
+    async fn list_models_with_capabilities(&self) -> ModelResult<(Vec<String>, Vec<String>)> {
+        self.inner.list_models_with_capabilities().await
+    }
+
     fn config(&self) -> &ProviderConfig {
         self.inner.config()
     }
@@ -1350,6 +1424,27 @@ impl ModelProvider for OllamaProvider {
 mod tests {
     use super::*;
     use crate::provider::ProviderConfig;
+
+    /// v1.0.588：网关 `/v1/models` 的推理能力声明必须被保留（此前只取 id，能力被丢弃）。
+    #[test]
+    fn catalog_capabilities_extract_reasoning_from_gateway_declarations() {
+        let json: serde_json::Value = serde_json::from_str(
+            r#"{"data":[
+                {"id":"raccoon/sn-qwen4-max-p","reasoning":true,
+                 "supported_parameters":["tools","reasoning"],"reasoning_levels":[]},
+                {"id":"plain-model","reasoning":false},
+                {"id":"effort-style","supported_parameters":["reasoning_effort"]},
+                {"id":"no-capability"}
+            ]}"#,
+        )
+        .unwrap();
+        let (models, reasoning) = parse_catalog_capabilities(&json);
+        assert_eq!(models.len(), 4);
+        assert!(reasoning.contains(&"raccoon/sn-qwen4-max-p".to_string()));
+        assert!(reasoning.contains(&"effort-style".to_string()));
+        assert!(!reasoning.contains(&"plain-model".to_string()));
+        assert!(!reasoning.contains(&"no-capability".to_string()));
+    }
 
     fn cfg(base_url: &str, extra: &[(&str, &str)]) -> ProviderConfig {
         let mut c = ProviderConfig::openai("test");
