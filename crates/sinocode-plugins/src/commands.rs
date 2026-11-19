@@ -239,7 +239,15 @@ fn expand_parameters(template: &str, args: &str) -> String {
         } else if template[i..].starts_with("$@") {
             out.push_str(args);
             i += 2;
-        } else if let Some(rel_end) = template[i..].find('}') {
+        } else if bytes.get(i + 1) == Some(&b'{') {
+            // 必须先确认是 `${`：只判「后面有 `}`」会让 `$x}` / `$中}` 走到
+            // 下面的切片，起点越过终点或落在多字节字符内部直接 panic。
+            let Some(rel_end) = template[i..].find('}') else {
+                // `${` 未闭合：原样保留 '$'，下一轮从 '{' 继续
+                out.push('$');
+                i += 1;
+                continue;
+            };
             let inner = &template[i + 2..i + rel_end]; // 跳过 "${"
                                                        // `${@...}`：Pi 语义的「全部参数 / 切片 / 默认值」
             if let Some(expanded) = expand_at_forms(inner, &words) {
@@ -610,6 +618,23 @@ mod tests {
         assert_eq!(expand("env ${PATH}", ""), "env ${PATH}");
         // 中文与 $ 混排不丢字符
         assert_eq!(expand("$1 与 $2 中文", "甲 乙"), "甲 与 乙 中文");
+    }
+
+    /// `$` 后不是 `${` 但同段稍后出现 `}` 时，不得按 `${...}` 解析。
+    ///
+    /// 旧实现只判「后面有 `}`」就取 `&template[i + 2..i + rel_end]`，
+    /// 于是 `$x}` / `$}` 起点越过终点、`$中}` 起点落在多字节字符内部，
+    /// 两种都直接 panic。契约是「其余 `$` 开头的内容原样保留」，
+    /// 渲染是每条自定义命令的热路径，用户写的模板不可让它 panic。
+    #[test]
+    fn dollar_without_brace_is_preserved_even_with_later_brace() {
+        assert_eq!(expand("成本 $x} 元", ""), "成本 $x} 元");
+        assert_eq!(expand("$}", ""), "$}");
+        assert_eq!(expand("价格 $中} 尾", ""), "价格 $中} 尾");
+        //  shell/JS 模板常见形态：`${` 之外的 `$` 与后续 `}` 同段共存
+        assert_eq!(expand("echo $HOME} && ${1}", "甲"), "echo $HOME} && 甲");
+        // 真正的 ${N} 仍照常展开
+        assert_eq!(expand("${1}", "甲"), "甲");
     }
 
     #[test]

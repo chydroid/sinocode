@@ -2016,9 +2016,13 @@ fn hook_passes_if_condition(condition: &str, context: &HookContext) -> bool {
     let Some(open) = condition.find('(') else {
         return true;
     };
-    let Some(close) = condition.rfind(')') else {
+    // 必须取 open 之后的首个 `)`：`rfind` 会回退到 `(` 之前，
+    // 于是 `condition[open + 1..close]` 起点越过终点直接 panic。
+    // 来源是第三方插件的 hooks.json，用户可自由编写，畸形条件必须降级。
+    let Some(close) = condition[open + 1..].find(')') else {
         return true;
     };
+    let close = open + 1 + close;
     let condition_tool = condition[..open].trim();
     let pattern = condition[open + 1..close].trim();
 

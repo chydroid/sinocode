@@ -1600,6 +1600,49 @@ fn test_glob_match_claude_if_patterns() {
     assert!(!glob_match("py* *claude-security*scripts/*.py *", "ls -la"));
 }
 
+/// 多段通配的锚定语义（行为锁定，非缺陷回归）。
+///
+/// 2026-11-19 审计曾怀疑「中间段只取首个命中、无回溯」会漏匹配，
+/// 实测证伪：末段走 `ends_with`，只要文本以末段结尾，中间段取首个命中
+/// 即可成立；真正需要回溯的场景由末段锚定兜住。此处固化该语义防误改。
+#[test]
+fn glob_match_middle_segments_are_anchored_by_last_part() {
+    assert!(glob_match("*a*b*", "xayabz"));
+    assert!(glob_match("*ab*cd*", "ab-x-ab-cd"));
+    assert!(!glob_match("*a*b*", "xayz"), "真的没有 b 时仍须判否");
+    // 单段与纯字面行为不变
+    assert!(glob_match("abc", "abc"));
+    assert!(!glob_match("abc", "abd"));
+}
+
+/// 两段模式 `*suffix` / `prefix*` 的前后缀锚定（行为锁定，非缺陷回归）。
+///
+/// 同轮审计曾怀疑空首段被 `continue` 跳过后末段落进子串查找分支，
+/// 实测证伪：`index == parts.len() - 1` 先于 `else` 命中，仍走 `ends_with`。
+#[test]
+fn glob_match_two_segment_patterns_anchor_correctly() {
+    assert!(glob_match("*b", "xyzb"), "以 b 结尾应命中");
+    assert!(!glob_match("*b", "xybzz"), "b 在中间不算后缀");
+    assert!(glob_match("a*", "abbb"), "以 a 开头应命中");
+    assert!(!glob_match("a*", "bba"), "a 在末尾不算前缀");
+    // 空 pattern / 全星号
+    assert!(glob_match("*", ""));
+    assert!(glob_match("**", "anything"));
+    assert!(!glob_match("", "anything"));
+    assert!(glob_match("", ""));
+}
+
+/// `if` 条件的右括号必须在左括号之后：`)Bash(` 这类畸形条件不得 panic。
+#[test]
+fn malformed_if_condition_does_not_panic() {
+    let ctx = HookContext::new(HookEvent::PreToolUse)
+        .with_tool_name("run_command")
+        .with_tool_args(serde_json::json!({ "command": "ls" }));
+    // 不 panic 即可（返回值语义保持既有「畸形条件视为满足」）
+    let _ = hook_passes_if_condition(")Bash(", &ctx);
+    let _ = hook_passes_if_condition("Bash)git push(", &ctx);
+}
+
 #[test]
 fn test_hook_passes_if_condition() {
     let python_ctx = HookContext::new(HookEvent::PostToolUse)

@@ -421,6 +421,22 @@ impl StructuredEditor {
 
         // 找到所有包含首行的位置
         let content_lines: Vec<&str> = content.lines().collect();
+        // 每行在原始内容里的起始字节偏移。`lines()` 会把 `\r\n` 整体剥掉，
+        // 按 `line.len() + 1` 累加会在 CRLF 文件上每行少算 1 字节，第 n 行
+        // 起点前移 n 字节，替换区间切进上一行正文（Windows 源码普遍是 CRLF）。
+        // 这里按「行文本 + 其后实际换行符宽度」推进，LF/CRLF 都精确。
+        let mut line_starts: Vec<usize> = Vec::with_capacity(content_lines.len());
+        let mut cursor = 0usize;
+        for line in &content_lines {
+            line_starts.push(cursor);
+            cursor += line.len();
+            let after = &content[cursor..];
+            if after.starts_with("\r\n") {
+                cursor += 2;
+            } else if after.starts_with('\n') {
+                cursor += 1;
+            }
+        }
         let mut matches = Vec::new();
 
         for (i, line) in content_lines.iter().enumerate() {
@@ -436,17 +452,12 @@ impl StructuredEditor {
                         }
                     }
                     if all_match {
-                        // 找到起始位置
-                        let start = content_lines[..i]
-                            .iter()
-                            .map(|l| l.len() + 1)
-                            .sum::<usize>();
-                        let end = content_lines[..i + lines.len()]
-                            .iter()
-                            .map(|l| l.len() + 1)
-                            .sum::<usize>()
-                            - 1; // 移除最后一个换行符
-                        matches.push((start, end.min(content.len())));
+                        // 区间 = 首行起点 .. 末行文本末尾（不含其后的换行符）
+                        let last = i + lines.len() - 1;
+                        let start = line_starts[i];
+                        let end =
+                            (line_starts[last] + content_lines[last].len()).min(content.len());
+                        matches.push((start, end));
                     }
                 }
             }
@@ -932,6 +943,41 @@ mod tests {
         let search = "fn foo() {\n    let x = 1;\n    let y = 2;\n}";
         let matches = editor.find_matches_context(content, search);
         assert_eq!(matches.len(), 1);
+    }
+
+    /// Context 策略在 CRLF 文件上的字节偏移必须与真实换行宽度一致。
+    ///
+    /// `str::lines()` 会把 `\r\n` 整体剥掉，若按 `line.len() + 1` 累加偏移，
+    /// 每行少算 1 字节，第 n 行的起点就前移 n 字节——替换会切进上一行的正文。
+    #[test]
+    fn context_strategy_offsets_are_correct_on_crlf() {
+        let editor = StructuredEditor::new();
+        let content = "alpha\r\nbeta\r\ngamma\r\ndelta\r\n";
+        let search = "gamma\r\ndelta";
+        let matches = editor.find_matches_context(content, search);
+        assert_eq!(matches.len(), 1, "应命中一处");
+        let (start, end) = matches[0];
+        assert_eq!(
+            &content[start..end],
+            "gamma\r\ndelta",
+            "区间必须精确覆盖锚点文本"
+        );
+        let replaced = editor.apply_replacements(content, &matches, "OMEGA");
+        assert_eq!(replaced, "alpha\r\nbeta\r\nOMEGA\r\n");
+    }
+
+    /// 末行无换行符时，Context 策略的 end 不得越过内容长度。
+    #[test]
+    fn context_strategy_handles_missing_trailing_newline() {
+        let editor = StructuredEditor::new();
+        let content = "alpha\nbeta\ngamma";
+        let search = "beta\ngamma";
+        let matches = editor.find_matches_context(content, search);
+        assert_eq!(matches.len(), 1);
+        let (start, end) = matches[0];
+        assert_eq!(&content[start..end], "beta\ngamma");
+        let replaced = editor.apply_replacements(content, &matches, "OMEGA");
+        assert_eq!(replaced, "alpha\nOMEGA");
     }
 
     #[test]
