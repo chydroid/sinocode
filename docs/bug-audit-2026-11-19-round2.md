@@ -102,6 +102,22 @@
 - **影响**：Context 策略在 CRLF 文件上的替换会写坏文件（比 panic 更隐蔽，
   因为 `success = true` 照常返回）。附带修掉末行无换行时 `end` 多算 1 字节的偏差。
 
+### BUG-D Distill 模式长度下界为 0 时 `windows(0)` panic（守卫恒假）
+
+- **位置**：`crates/sinocode-core/src/distill.rs:210-217`（`DistillEngine::analyze`）
+- **根因**：循环 `for n in min_pattern_length..=max_pattern_length`，内部守卫是
+  `if tool_names.len() < n { continue; }`。当 `min_pattern_length == 0` 时，
+  `len() < 0` 对 `usize` **恒假**，守卫完全失效，随后 `tool_names.windows(0)` 直接 panic
+  （标准库明确要求 `size != 0`）。这是「用变量做阈值时 0 值反转守卫语义」的典型陷。
+- **可达性**：`DistillConfig` 带 `#[derive(Serialize, Deserialize)]` 且由
+  `lib.rs:200` 公开导出，`DistillEngine::new(config)` 也是 `pub`——字段无任何校验，
+  外部（配置反序列化 / SDK 调用方）传 0 即可触发；`Default` 的 2 只是默认值，不是不变量。
+- **复现**：`distill::tests::test_analyze_zero_min_pattern_length_does_not_panic`
+  —— 修复前实跑 panic（distill.rs:214:42，`windows` 的 size 断言）。
+- **修复**：循环下界取 `self.config.min_pattern_length.max(1)`。长度 0 的模式本身无意义
+  （空工具序列不构成工作流），按 1 生效既消除 panic 又不改变任何合法配置的行为。
+- **影响**：一份 `min_pattern_length: 0` 的配置就能让技能提炼流程崩溃。
+
 ---
 
 ## 3. 修复计划与执行顺序
@@ -111,9 +127,10 @@
 | 1 | BUG-A | 用户模板可控，REPL 热路径，直接 panic |
 | 2 | BUG-B | 第三方插件配置可控，每次工具调用都过，直接 panic |
 | 3 | BUG-C | Windows 默认 CRLF 即触发，静默写坏文件（数据错误比崩溃更难发现） |
+| 4 | BUG-D | 公开可反序列化配置传 0 即 panic，且守卫写法本身具误导性 |
 
 每项均为「改一处 + 一条修复前必失败的回归测试 + 定向 `cargo test`」，
-三项完成后统一跑全量门禁。**状态：三项均已实施并验证通过。**
+完成后统一跑全量门禁。**状态：四项均已实施并验证通过。**
 
 ---
 
@@ -219,6 +236,31 @@
 | `gui/utils/refAutocomplete.ts:39-89` | 无 bug | `atIdx` 由正则 `index` + ASCII `@` 判定得出，无越界 |
 | `gui/utils/toolRegistry.ts:91-99` | 无 bug | `Number.isFinite && > 0` 双校验后才参与运算，NaN/负值走默认 |
 
+### 7.1 第三批补审（server / tools 非 executor / core 剩余，均无 bug）
+
+| 位置 | 结论 | 关键复核点 |
+|---|---|---|
+| `server/main.rs:66,72,107` | 无 bug | Origin 主机/端口拆分均由 `find('/')`/`rfind(':')` 得出；`header[7..]` 由 ASCII `Bearer ` 前缀保证 |
+| `tools/html_utils.rs:159,215` | 无 bug | 实体切片两端由 `&`/`;` 字节定位；标题判定前有 `name.len() == 2` |
+| `tools/uri_resolver.rs:126,275,361` | 无 bug | `://`、`/` 分隔符均 ASCII，偏移由 `find`/`rfind` 得出 |
+| `tools/lazy_user_mcp.rs:434` | 无 bug | `to_lowercase()` 对 ASCII 保字节偏移，`idx + 7` 对应 `bearer ` |
+| `tools/types.rs:995` | 无 bug | `pos` 来自 `find('(')`，ASCII 边界 |
+| `tools/script/host.rs:645` | 无 bug | `MAX_CONCURRENT_CALLS = 8` 是编译期常量，不可能为 0 |
+| `core/on_demand_mcp.rs:475` | 无 bug | 尾部比较有 `header_buf.len() >= 4` 守卫 |
+| `core/secrets_scan.rs:231` | 无 bug | `chars.len() <= 12` 早退，且已统一用字符计数而非字节长度 |
+| `core/session_entry_log.rs:782` | 无 bug | `checked_sub(1)` + `filter(!messages.is_empty())` 双重守卫 |
+| `core/session.rs:541,585` | 无 bug | `push` 后 `len ≥ 1`；redo 前有 `is_empty()` 判定 |
+| `core/max_mode.rs:487,497,500` | 无 bug | `scored.is_empty()` 已早退（R13-OMN-001），方差另有 `len <= 1` 分支 |
+| `core/max_mode.rs:687,703,715` | 无 bug | 均值有 `non_empty.is_empty()` 分支；其余为 f64 除法（零除得 NaN 不 panic）且结果仅用于评分 |
+| `core/memory_graph.rs:557`、`dreaming.rs:322`、`agent_loop_improvements.rs:161` | 无 bug | 均有 `is_empty()` 早退或默认值分支 |
+| `core/ambient.rs:95`、`overnight.rs:601` | 无 bug | `powi` 结果经 `.min(max)` 夹紧，f64→u64 是饱和转换，不会 panic |
+| `core/parallelism_budget.rs:333` | 无 bug | `concurrent == 0` 已显式早退 |
+| `core/agent/task_completion.rs:22` | 无 bug | `find_tag_ci` 的 needle 全为非空常量或 `format!("<{tag}")` |
+| `core/session_store/mod.rs:1385` | 无 bug | `tail.is_empty()` 已 `continue`，`keys.len() ≥ 1` |
+| `core/checkpoint.rs:1460` | 无 bug | `step_by(2)` 是常量（全仓唯一 `step_by` 调用） |
+| `core/agent_loop_improvements.rs:117` | 无 bug | `pop_front()` 返回 `Option`，`max_history == 0` 也不 panic |
+| `core/session_context.rs:305-319` | 无 bug | `n == 0` 跳过、`len() < n` 早退、`is_char_boundary(n)` 显式校验 |
+
 **仍未覆盖（建议下轮）**：`plugins/sdk_wasm.rs` 的 WASM 宿主内存边界（`extension-wasm`
 默认关闭，需开 feature 才能实跑）；GUI 组件层（`ChatPanel`、会话树展示）需结合 e2e 断言。
 
@@ -253,6 +295,10 @@
 修复前：structured_edit::tests::context_strategy_offsets_are_correct_on_crlf
         → left: "\r\ngamma\r\nde" / right: "gamma\r\ndelta"
 修复后：cargo test -p sinocode-core --lib structured_edit → 全绿
+
+修复前：distill::tests::test_analyze_zero_min_pattern_length_does_not_panic
+        → panicked at distill.rs:214:42（windows 的 size 断言）
+修复后：cargo test -p sinocode-core --lib distill::   → 22 passed
 ```
 
 > 中途 workspace 编译两次因**他人并行改动**中断（`router.rs` 引用不存在的 `cfg`、
@@ -272,6 +318,7 @@
 | `crates/sinocode-plugins/src/hooks/mod.rs` | BUG-B 修复（右括号取 `open` 之后首个） |
 | `crates/sinocode-plugins/src/hooks/tests.rs` | 1 条 panic 回归测试 + 2 条 glob 行为锁定用例 |
 | `crates/sinocode-core/src/structured_edit.rs` | BUG-C 修复（按实际换行符宽度预计算 `line_starts`）+ 1 条 CRLF 回归测试 |
+| `crates/sinocode-core/src/distill.rs` | BUG-D 修复（循环下界 `.max(1)`）+ 1 条零长度回归测试 |
 
 本轮开始时工作树干净（HEAD `8dc1a1c4`）。收尾时工作树另有 **7 个非本轮改动**的文件
 （`cli/tui/commands.rs`、`agent/memory_accessors.rs`、`agent/step_infer.rs`、
@@ -283,9 +330,9 @@
 
 ## 10. 结论
 
-- 本轮独立确认并修复 **3 个 bug**：2 个 panic 类（BUG-A/B，由**用户/第三方可控文本**触发）
-  + 1 个静默数据损坏类（BUG-C，Windows 默认 CRLF 即触发）。
-  每个都有修复前实跑失败、修复后转绿的回归测试。
+- 本轮独立确认并修复 **4 个 bug**：3 个 panic 类（BUG-A/B 由**用户/第三方可控文本**触发，
+  BUG-D 由**公开可反序列化配置的 0 值**触发）+ 1 个静默数据损坏类
+  （BUG-C，Windows 默认 CRLF 即触发）。每个都有修复前实跑失败、修复后转绿的回归测试。
 - **2 个预判候选被实测证伪**，已撤销结论并把用例标注为行为锁定，未改动正确的生产代码。
 - 另复核 20+ 处高风险写法确认无 bug，记录 4 项观察项（均未达修复标准）。
 - 全量门禁（Rust + 前端 + e2e）全部通过。

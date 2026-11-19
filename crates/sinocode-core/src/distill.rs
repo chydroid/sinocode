@@ -207,7 +207,10 @@ impl DistillEngine {
         for session in sessions {
             let tool_names: Vec<&str> = session.calls.iter().map(|c| c.tool_signature()).collect();
 
-            for n in self.config.min_pattern_length..=self.config.max_pattern_length {
+            // n 从 1 起：`windows(0)` 会 panic，而 `len() < 0` 恒假挡不住它。
+            // 长度 0 的模式本身无意义，配置传 0 时按 1 生效。
+            let min_len = self.config.min_pattern_length.max(1);
+            for n in min_len..=self.config.max_pattern_length {
                 if tool_names.len() < n {
                     continue;
                 }
@@ -586,6 +589,27 @@ mod tests {
         let patterns = engine.analyze(&sessions);
         // 只出现 2 次，不满足 5 次阈值
         assert!(patterns.is_empty());
+    }
+
+    /// `min_pattern_length = 0` 时 `tool_names.len() < n` 恒假，守卫失效，
+    /// `windows(0)` 直接 panic。配置是 `Deserialize` 公开类型，外部可传 0。
+    #[test]
+    fn test_analyze_zero_min_pattern_length_does_not_panic() {
+        let config = DistillConfig {
+            min_pattern_length: 0,
+            max_pattern_length: 3,
+            min_occurrences: 2,
+            max_skills: 10,
+        };
+        let engine = DistillEngine::new(config);
+        let sessions = vec![
+            make_sequence("s1", &["read", "write"]),
+            make_sequence("s2", &["read", "write"]),
+        ];
+
+        let patterns = engine.analyze(&sessions);
+        // 长度 0 的模式无意义，不应出现在结果里
+        assert!(patterns.iter().all(|p| !p.tool_sequence.is_empty()));
     }
 
     #[test]
