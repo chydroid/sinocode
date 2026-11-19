@@ -365,6 +365,24 @@ $contracts = @(
         # 真实生产请求方：goal gate judge 按能力档位附约束并做只读校验
         id = 'structured-output-production-request'; needle = 'request = request.with_structured_output('; minFiles = 1
         note = 'goal_gate.rs 的 judge 调用点必须按 provider 档位附约束；只留测试调用视为未接线'
+    },
+    @{
+        # v1.0.587：run_single 无 WaitingApproval 分支，沙箱 Ask 项必须就地终结补
+        # tool_result，否则 assistant(tool_calls) 缺配对 → provider 400，且队列跨轮累积
+        id = 'single-run-approval-deny'; needle = '.deny_unapprovable_permission_requests()'; minFiles = 1
+        note = 'run_single.rs 在 process_tool_calls 后必须消费审批队列；摘掉这行子代理路径会重新出现缺配对 tool_result 的 400'
+    },
+    @{
+        # v1.0.587：Ask 分支曾直接 continue 不占 pending 下标，Phase 3 的 idx 与
+        # tool_calls 错位 → 同批后续结果串位。push（占位）与 match（消费）两处都要在
+        id = 'sandbox-ask-index-alignment'; needle = 'Pending::AwaitApproval'; minHits = 2
+        note = 'tool_execution.rs 的 Ask 分支必须 push 占位项且 Phase 3 必须消费它；少任一处即回到结果串位/缺配对'
+    },
+    @{
+        # v1.0.587：「步骤」是 3 字节汉字，pos + 2 切片落在字符中间直接 panic；
+        # 必须按 "步骤".len() 跳过整个词
+        id = 'step-name-multibyte-slice'; needle = '"步骤".len()'; minFiles = 1
+        note = 'review.rs is_generic_step_name 的字节偏移必须用词长而非硬编码 2；退回 pos + 2 会在含「步骤」的长步骤名上 panic'
     }
 )
 

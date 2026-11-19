@@ -524,6 +524,33 @@ impl AgentLoop {
         }
     }
 
+    /// 无审批通道的路径（`run_single`）：把沙箱要求审批的调用就地终结并反馈
+    ///
+    /// `run_single` 只调用 `process_tool_calls`，不经过 `run_loop` 的
+    /// `WaitingApproval` 分支——`approval_rx` 在那里才会被消费。若把
+    /// `pending_permission_denied` 留着不管，assistant(tool_calls) 会缺配对的
+    /// tool 消息，下一次请求直接被 provider 判 400；且该队列会跨轮累积。
+    /// 与 `run_loop`「未设置审批通道，自动拒绝」同口径：给模型明确反馈后清空。
+    pub(super) async fn deny_unapprovable_permission_requests(&mut self) {
+        if self.pending_permission_denied.is_empty() {
+            return;
+        }
+        let denied = std::mem::take(&mut self.pending_permission_denied);
+        for (tc, reason) in denied {
+            warn!(
+                "无审批通道，自动拒绝需授权工具 '{}': {}",
+                tc.function.name, reason
+            );
+            let feedback = format!(
+                "工具 '{}' 未执行：该操作需要用户授权（{}），当前执行路径无法请求审批。\
+                 请改用无需授权的操作，或在交互会话中批准后重试。",
+                tc.function.name, reason
+            );
+            self.messages
+                .push(ChatMessage::tool_result(&tc.id, &feedback));
+        }
+    }
+
     /// 沙箱守卫检查（pre_tool gate）
     ///
     /// 在工具执行前调用 `SandboxGuard::guard_operation`，统一执行：

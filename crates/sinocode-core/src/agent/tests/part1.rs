@@ -5015,3 +5015,93 @@ async fn test_churn_convergence_hint_reaches_model_through_run_turn() {
         "churn 收敛提示必须进入消息历史（模型可见）"
     );
 }
+
+/// 回归：「步骤」是 3 字节汉字。旧实现用 `pos + 2` 当字节偏移切 `&str`，
+/// 切点落在汉字内部 → 直接 panic。只要计划里的步骤名含「步骤」且总长 > 8
+/// 就必现（前一条 length<=8 的通用名判断兜不住）。
+#[test]
+fn test_generic_step_name_handles_multibyte_prefix_without_panic() {
+    // 能走到第三段判断（长度 > 8）的输入，旧代码在此 panic
+    assert!(!AgentLoop::is_generic_step_name("执行步骤一二三四五六"));
+    assert!(!AgentLoop::is_generic_step_name("按步骤完成全部模块改造"));
+    // 「步骤」后无数字：不得因空后缀被当成通用名而丢弃有效步骤
+    assert!(!AgentLoop::is_generic_step_name("执行数据库迁移全部步骤"));
+    // 真实的「步骤N」仍应判为通用名
+    assert!(AgentLoop::is_generic_step_name("重新整理并执行步骤3"));
+}
+
+/// 回归：沙箱把某一项拦成「待审批」时，Phase 3 必须按**原始下标**输出结果。
+/// 旧实现 Ask 分支直接 `continue`、不占 `pending` 下标 → 同批后续调用结果被
+/// 挂到前一个调用的 id 上（结果串位），而该调用自己缺配对 tool_result，
+/// 下一次请求直接被 provider 判 400。
+///
+/// 同时覆盖无审批通道路径（`run_single`）的就地终结：不补 tool_result 同样会 400。
+#[tokio::test]
+async fn test_process_tool_calls_keeps_index_alignment_when_sandbox_asks() {
+    // 进程级冷却注册表按工具名共享，避免其他用例留下的冷却把 Ask 变成 Skip
+    crate::tool_cooldown::force_reset("run_command");
+
+    let temp = tempfile::tempdir().unwrap();
+    let config = sinocode_sandbox::SandboxConfig {
+        strict_mode: true,
+        allowed_paths: vec![temp.path().to_path_buf()],
+        // 严格模式下任何命令都不在白名单 → 命令操作要求审批
+        allowed_commands: Vec::new(),
+        ..Default::default()
+    };
+    let guard = sinocode_sandbox::SandboxGuard::with_log_dir(config, temp.path().join("logs"));
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(
+        registry,
+        ToolContext {
+            working_dir: temp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        },
+    ));
+    let provider = Arc::new(MockQueueProvider::new(vec![]));
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), provider, executor);
+    agent.set_sandbox_guard(Arc::new(tokio::sync::RwLock::new(guard)));
+
+    let ask = ToolCall {
+        id: "call_ask_sandbox".to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: "run_command".to_string(),
+            arguments: "{\"command\":\"sinocode_not_whitelisted_cmd\"}".to_string(),
+        },
+    };
+    let read = read_file_call("call_after_ask", "missing_for_alignment.txt");
+
+    agent.process_tool_calls(&[ask, read]).await.unwrap();
+
+    assert_eq!(
+        agent.pending_permission_denied.len(),
+        1,
+        "前提：第一项确实被沙箱拦成待审批，实际: {:?}",
+        agent.pending_permission_denied
+    );
+    assert!(
+        tool_results_of(&agent, "call_ask_sandbox").is_empty(),
+        "待审批项此刻不得产出 tool_result（由审批流程补）"
+    );
+    assert_eq!(
+        tool_results_of(&agent, "call_after_ask").len(),
+        1,
+        "同批后续调用的结果必须挂在自己的 id 上，不得串位"
+    );
+
+    // 无审批通道的路径（run_single 只调 process_tool_calls）必须就地终结
+    agent.deny_unapprovable_permission_requests().await;
+    let paired = tool_results_of(&agent, "call_ask_sandbox");
+    assert_eq!(paired.len(), 1, "无审批通道时必须补一条拒绝反馈");
+    assert!(
+        paired[0].contains("需要用户授权"),
+        "反馈需说明原因，实际: {}",
+        paired[0]
+    );
+    assert!(
+        agent.pending_permission_denied.is_empty(),
+        "终结后必须清空队列，避免跨轮累积"
+    );
+}

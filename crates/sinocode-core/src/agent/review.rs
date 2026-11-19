@@ -909,11 +909,15 @@ impl AgentLoop {
             return true;
         }
         // "步骤" 后面跟数字或汉字数字
+        // 注意：必须按字节长度跳过整个「步骤」，`pos + 2` 会落在汉字中间导致 panic
         if let Some(pos) = lower.find("步骤") {
-            let after = &lower[pos + 2..];
-            if after
-                .chars()
-                .all(|c| c.is_ascii_digit() || "一二三四五六七八九十".contains(c))
+            let after = &lower[pos + "步骤".len()..];
+            // `all()` 对空串恒为真：名字以「步骤」结尾时旧实现会被误判为通用名，
+            // 把「执行数据库迁移全部步骤」这类有效步骤静默丢弃。
+            if !after.is_empty()
+                && after
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || "一二三四五六七八九十".contains(c))
                 && after.chars().count() <= 3
             {
                 return true;

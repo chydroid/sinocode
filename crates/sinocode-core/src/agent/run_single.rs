@@ -746,6 +746,9 @@ impl AgentLoop {
             // P3.3: 使用索引遍历，以便在 break 前为剩余 tool_calls 补占位 tool_result，
             // 避免 assistant(tool_calls) 后缺 tool 消息导致 API 400 错误
             self.process_tool_calls(&tool_calls).await?;
+            // run_single 没有 run_loop 的 WaitingApproval 分支可消费审批队列：
+            // 沙箱 Ask 的调用必须就地终结，否则缺配对 tool_result（API 400）。
+            self.deny_unapprovable_permission_requests().await;
         }
 
         // P5.2 Bug4: for 循环自然退出（max_iterations 耗尽）时 success 仍为 true，

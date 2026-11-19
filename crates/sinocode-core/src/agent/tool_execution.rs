@@ -1637,6 +1637,9 @@ impl AgentLoop {
                 tool_name: String,
                 args: serde_json::Value,
             },
+            /// 沙箱要求审批，本项不在此处输出（由审批流程补 tool_result），
+            /// 但必须占住下标，否则 Phase 3 的 idx 与 tool_calls 错位
+            AwaitApproval,
         }
 
         // ---- Phase 1：逐项守卫检查（保持原串行语义），收集待输出项与执行批 ----
@@ -1733,6 +1736,7 @@ impl AgentLoop {
                     SandboxDenial::Ask(reason) => {
                         warn!("沙箱守卫要求审批工具 '{}': {}", tool_name, reason);
                         self.pending_permission_denied.push(((*tc).clone(), reason));
+                        pending.push(Pending::AwaitApproval);
                     }
                     // 硬性拒绝（危险命令/路径越界等）→ 直接反馈，绝不弹窗
                     SandboxDenial::Hard(reason) => {
@@ -1886,6 +1890,9 @@ impl AgentLoop {
         // ---- Phase 3：按原始索引顺序输出，顺序与原串行循环一致 ----
         for (idx, item) in pending.into_iter().enumerate() {
             match item {
+                Pending::AwaitApproval => {
+                    // 待用户审批：结果由审批通过后的重执行路径补发，此处不占结果
+                }
                 Pending::Skip(text) => {
                     self.messages
                         .push(ChatMessage::tool_result(&tool_calls[idx].id, text));

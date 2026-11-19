@@ -6,6 +6,64 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.587] — 2026-11-19
+
+### 沙箱审批链路两处配对缺陷：Ask 项结果串位 + 子代理路径缺 tool_result（API 400）
+
+**根因一（结果串位）**：`process_tool_calls` Phase 1 的沙箱 `Ask` 分支把调用汇入
+`pending_permission_denied` 后直接 `continue`，**不占 `pending` 下标**；Phase 3 按
+`pending.into_iter().enumerate()` 的 idx 取 `tool_calls[idx].id`，于是同批 Ask 项之后
+的所有结果整体前移、挂到别人的 id 上，而 Ask 项自己缺配对 tool_result——下一次请求
+直接被 provider 判 400。修复：新增 `Pending::AwaitApproval` 占位变体，Ask 分支 push
+占位、Phase 3 消费但不输出（结果仍由审批通过后的重执行路径补发），索引对齐恢复。
+
+**根因二（无审批通道路径悬空）**：`run_single`（子代理单轮）只调
+`process_tool_calls`，没有 `run_loop` 的 `WaitingApproval` 分支消费审批队列；Ask 项
+的 tool_result 永远无人补，且队列跨轮累积。修复：新增
+`AgentLoop::deny_unapprovable_permission_requests`（`hooks_sandbox.rs`），与
+`run_loop`「未设置审批通道，自动拒绝」同口径——就地给模型明确的拒绝反馈
+（说明需授权原因、引导改用无需授权操作）并清空队列；`run_single.rs:751` 在
+`process_tool_calls` 后接线。
+
+**回归测试**：`test_process_tool_calls_keeps_index_alignment_when_sandbox_asks`
+（严格模式沙箱 + 真实 `process_tool_calls`：Ask 项不产出结果、后续 read_file 结果
+挂自己的 id、无审批通道时就地终结补拒绝反馈并清队列）。
+
+### Windows 白名单前缀比较丢盘符：`D:\proj` 命中 `C:\proj`（严格模式跨盘绕过）
+
+**根因**：`permission.rs::path_starts_with_ci` 的 Windows 分支只收集
+`Component::Normal` 段做大小写不敏感比较，`Prefix`（盘符/UNC）与 `RootDir` 被整体
+丢弃——不同磁盘同一相对路径互相命中，严格模式 `allowed_paths` 被跨盘绕过。
+**修复**：逐组件 zip 比较，`Prefix` / `RootDir` / `CurDir` 必须同型且相等
+（盘符/UNC 前缀大小写不敏感），候选更长（子路径）仍算命中。
+**回归测试**：`allowlist_prefix_compares_drive_and_root`（同盘子树命中、兄弟目录
+不命中、跨盘不命中、UNC 共享名不同不命中、盘符根只放行本盘）。
+
+### 计划步骤名判定两处缺陷：多字节切片 panic + 空后缀误杀有效步骤
+
+**根因**：`review.rs::is_generic_step_name` 用 `pos + 2` 当字节偏移切「步骤」后缀，
+但「步骤」是 3 字节汉字——切点落在字符中间直接 panic（步骤名含「步骤」且长度 > 8
+即必现，前一条 `chars().count() <= 8` 兜不住）；且 `all()` 对空串恒真，名字以
+「步骤」结尾（如「执行数据库迁移全部步骤」）被误判为通用名静默丢弃。
+**修复**：按 `"步骤".len()` 跳过整词 + 显式排除空后缀。
+**回归测试**：`test_generic_step_name_handles_multibyte_prefix_without_panic`。
+
+### 接线契约 +3（共 61 条），逐条负向实证
+
+- `single-run-approval-deny`：`run_single.rs` 必须消费审批队列（minFiles=1）。
+- `sandbox-ask-index-alignment`：`Pending::AwaitApproval` 的 push 与 match 两处
+  都要在（同文件 minHits=2）。
+- `step-name-multibyte-slice`：字节偏移必须用 `"步骤".len()`（minFiles=1）。
+
+三条均做过摘线负向验证（整行删除/改回 `+ 2` 后门禁分别报失败，恢复后通过）。
+
+**验证**（AGENTS.md §2 全序）：`cargo fmt --check` / `cargo check --workspace
+--all-targets` / `clippy -D warnings` 零告警；`cargo test --workspace` 全绿
+（core 2418 passed，sandbox 93 passed 等）；`mcp_conformance` 基线通过；
+`check-wiring.ps1` 61 条契约 0 失败、零引用棘轮 29/29 无新增；
+`cargo metadata --locked` 通过；GUI typecheck + vitest 37 文件 476 passed /
+1 skipped；Playwright e2e 5 passed。
+
 ## [1.0.586] — 2026-11-18
 
 ### 更新检查：Gitee API 匿名限流时走 tags.atom 匿名兜底（不再静默/报 403）

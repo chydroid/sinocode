@@ -361,25 +361,35 @@ fn path_starts_with_ci(candidate: &Path, prefix: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        let cand: Vec<&std::ffi::OsStr> = candidate
-            .components()
-            .filter_map(|c| match c {
-                std::path::Component::Normal(n) => Some(n),
-                _ => None,
-            })
-            .collect();
-        let pre: Vec<&std::ffi::OsStr> = prefix
-            .components()
-            .filter_map(|c| match c {
-                std::path::Component::Normal(n) => Some(n),
-                _ => None,
-            })
-            .collect();
-        cand.len() >= pre.len()
-            && cand
-                .iter()
-                .zip(pre.iter())
-                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        use std::path::Component;
+
+        // 逐组件比较，且**不能**跳过 Prefix / RootDir：只比 Normal 段会让
+        // `D:\proj` 命中 `C:\proj` 的白名单（不同磁盘同一相对路径），
+        // 严格模式的 allowed_paths 限制被跨盘绕过。
+        let mut cand = candidate.components();
+        let mut pre = prefix.components();
+        loop {
+            match (cand.next(), pre.next()) {
+                // 前缀已完整匹配；候选更长（子路径）仍算命中
+                (Some(_), None) | (None, None) => return true,
+                (None, Some(_)) => return false,
+                (Some(a), Some(b)) => {
+                    let same = match (a, b) {
+                        // 盘符 / UNC 前缀与根目录必须一致
+                        (Component::Prefix(a), Component::Prefix(b)) => {
+                            a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+                        }
+                        (Component::RootDir, Component::RootDir) => true,
+                        (Component::CurDir, Component::CurDir) => true,
+                        (Component::Normal(a), Component::Normal(b)) => a.eq_ignore_ascii_case(b),
+                        _ => false,
+                    };
+                    if !same {
+                        return false;
+                    }
+                }
+            }
+        }
     }
     #[cfg(not(windows))]
     {
@@ -1612,6 +1622,45 @@ mod tests {
                 .is_allowed(),
             "项目外的绝对路径不该被 \".\" 白名单放行"
         );
+    }
+
+    /// v1.0.587：Windows 白名单前缀比较曾只比 `Normal` 组件，把盘符与根目录一起丢掉，
+    /// 于是 `D:\proj` 会命中白名单 `C:\proj`——严格模式的 allowed_paths 被跨盘绕过。
+    /// 现在逐组件比较，`Prefix` / `RootDir` 也必须一致。
+    #[cfg(windows)]
+    #[test]
+    fn allowlist_prefix_compares_drive_and_root() {
+        let prefix = Path::new(r"C:\proj");
+        // 同一磁盘、同一子树：命中（大小写不敏感）
+        assert!(path_starts_with_ci(
+            Path::new(r"C:\proj\src\main.rs"),
+            prefix
+        ));
+        assert!(path_starts_with_ci(
+            Path::new(r"c:\PROJ\src\main.rs"),
+            prefix
+        ));
+        // 同盘但只是名字前缀相同的兄弟目录：不命中
+        assert!(!path_starts_with_ci(Path::new(r"C:\project\x.rs"), prefix));
+        // 不同磁盘、相对路径完全一样：不命中（修复前会误命中）
+        assert!(!path_starts_with_ci(
+            Path::new(r"D:\proj\src\main.rs"),
+            prefix
+        ));
+        // UNC 共享名不同的路径：不命中
+        assert!(!path_starts_with_ci(
+            Path::new(r"\\other\share\proj\x.rs"),
+            Path::new(r"\\server\share\proj")
+        ));
+        // 盘符根作为前缀：只放行本盘
+        assert!(path_starts_with_ci(
+            Path::new(r"C:\any\file"),
+            Path::new(r"C:\")
+        ));
+        assert!(!path_starts_with_ci(
+            Path::new(r"D:\any\file"),
+            Path::new(r"C:\")
+        ));
     }
 
     /// 一次性授权的键必须与判定口径一致：授予时给相对路径、判定时给绝对路径
