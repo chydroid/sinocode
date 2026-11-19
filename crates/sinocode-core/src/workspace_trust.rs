@@ -437,16 +437,38 @@ impl WorkspaceTrustManager {
         path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
     }
 
+    /// 信任记录的键。Windows 路径大小写不敏感，统一小写避免同一目录出现多条记录；
+    /// 大小写敏感的文件系统（Linux，以及 macOS 的大小写敏感卷）必须保留原样：
+    /// 否则 `/srv/app` 与 `/srv/App` 会共用一条记录——信任其中一个就等于信任另一个，
+    /// 用户从未确认过的目录会直接拿到 Trusted。
     fn path_key(&self, path: &Path) -> String {
-        path.to_string_lossy().to_lowercase()
+        let s = path.to_string_lossy();
+        #[cfg(windows)]
+        {
+            s.to_lowercase()
+        }
+        #[cfg(not(windows))]
+        {
+            s.into_owned()
+        }
     }
 
     fn is_home_workspace(&self, path: &Path) -> bool {
-        if let Some(home) = dirs::home_dir() {
-            path.starts_with(&home)
-        } else {
-            false
+        match dirs::home_dir() {
+            Some(home) => Self::home_contains(path, &home),
+            None => false,
         }
+    }
+
+    /// 判断（已规范化的）工作区路径是否位于家目录内。
+    ///
+    /// `path` 来自 `canonicalize()`：Windows 上带 `\\?\` 前缀、macOS 上 `/var`
+    /// 会变成 `/private/var`，而 `dirs::home_dir()` 返回未规范化形式。直接
+    /// `starts_with` 会让 `trust_home_workspaces` 静默失效（Windows 实测恒为 false），
+    /// 故先对齐家目录形式。
+    fn home_contains(path: &Path, home: &Path) -> bool {
+        let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+        path.starts_with(&home)
     }
 
     fn is_git_repo(&self, path: &Path) -> bool {
@@ -880,6 +902,33 @@ mod tests {
             resolve_workspace_root_from(&project.join("src"), Some(&home)),
             project,
             "项目自身的 .sinocode 仍是工作区标记"
+        );
+    }
+
+    #[test]
+    fn home_check_aligns_canonical_home() {
+        // `path` 已规范化（Windows 带 \\?\ 前缀），而 home_dir 未规范化。
+        // 修复前 starts_with 恒为 false，trust_home_workspaces 策略静默失效。
+        let dir = TempDir::new().unwrap();
+        let raw = dir.path().to_path_buf();
+        let canonical = raw.canonicalize().unwrap();
+        assert!(
+            WorkspaceTrustManager::home_contains(&canonical, &raw),
+            "规范化后的工作区路径必须仍被判定在家目录内"
+        );
+
+        let outside = TempDir::new().unwrap();
+        assert!(!WorkspaceTrustManager::home_contains(outside.path(), &raw));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_key_keeps_case_on_case_sensitive_fs() {
+        let (_dir, manager) = create_manager();
+        assert_ne!(
+            manager.path_key(Path::new("/srv/app")),
+            manager.path_key(Path::new("/srv/App")),
+            "大小写敏感文件系统上不同目录不能共用信任记录"
         );
     }
 

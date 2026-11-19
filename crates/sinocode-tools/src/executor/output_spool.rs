@@ -66,6 +66,10 @@ pub(super) struct OutputSpool {
     /// 否则首次滚动时已有内容既不在内存也不在文件里。
     spill_threshold: usize,
     spill_dir: Option<PathBuf>,
+    /// 落盘已不可用（未提供目录 / 建目录或开文件失败）。一旦置位就不再重试：
+    /// 这条判定在每个输出行都会跑，重试会变成每行一次 `create_dir_all` + 全目录
+    /// readdir，把「退化为纯内存模式」变成 O(行数 × 目录项) 的长命令卡顿。
+    spill_disabled: bool,
 }
 
 impl OutputSpool {
@@ -95,6 +99,7 @@ impl OutputSpool {
             tail_cap,
             spill_threshold,
             spill_dir,
+            spill_disabled: false,
         }
     }
 
@@ -106,7 +111,10 @@ impl OutputSpool {
 
         // 先决定是否需要开落盘文件：此刻内存里还留着**全部**历史（阈值保证未滚动过），
         // 因此把 head+tail 整体补写一次，之后的每一行都直接追写。
-        if self.file.is_none() && self.total_bytes as usize > self.spill_threshold {
+        if !self.spill_disabled
+            && self.file.is_none()
+            && self.total_bytes as usize > self.spill_threshold
+        {
             self.open_spill_file();
         }
         if let Some(f) = self.file.as_mut() {
@@ -174,10 +182,12 @@ impl OutputSpool {
     /// 建目录/开文件失败即退化为纯内存模式：宁可丢全量，不可让命令失败。
     fn open_spill_file(&mut self) {
         let Some(dir) = self.spill_dir.clone() else {
+            self.spill_disabled = true;
             return;
         };
         if let Err(e) = std::fs::create_dir_all(&dir) {
             tracing::debug!("命令输出落盘目录创建失败 {dir:?}: {e}");
+            self.spill_disabled = true;
             return;
         }
         prune_output_dir(&dir);
@@ -199,6 +209,7 @@ impl OutputSpool {
             }
             Err(e) => {
                 tracing::debug!("命令输出落盘文件创建失败 {path:?}: {e}");
+                self.spill_disabled = true;
             }
         }
     }
@@ -436,6 +447,30 @@ mod tests {
         s.finish();
         assert!(s.render().contains("落盘不可用"), "{}", s.render());
         assert!(s.spill_note().is_none());
+    }
+
+    #[test]
+    fn spill_failure_is_not_retried_per_line() {
+        // 落盘目录建不出来时必须一次失败后退化为纯内存：若每行都重试，
+        // 长命令会在每行触发一次 create_dir_all + prune_output_dir 的 readdir。
+        let d = dir("failspill");
+        std::fs::create_dir_all(&d).unwrap();
+        // 用普通文件占住目录名，令 create_dir_all 必然失败
+        let blocker = d.join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+
+        let mut s = OutputSpool::new(4, 4, 8, Some(blocker.join("sub")));
+        s.push_line("0123456789");
+        assert!(s.spill_disabled, "首次落盘失败后必须停止重试");
+        assert!(s.spill_note().is_none());
+        for _ in 0..200 {
+            s.push_line("0123456789");
+        }
+        assert!(s.spill_disabled);
+        let rendered = s.render();
+        assert!(rendered.contains("落盘不可用"), "{rendered}");
+
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]

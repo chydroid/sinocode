@@ -85,34 +85,13 @@ pub async fn update_config(
         None
     };
 
-    // 2. 获取写锁，仅修改内存（快速），随后 clone 释放锁
+    // 2. 获取写锁，应用变更后克隆供锁外保存
     let config_to_save = {
         let mut config = state.config.write().await;
-        if let Some(provider) = req.default_provider {
-            config.general.default_provider = provider;
-        }
-        if let Some(model) = req.default_model {
-            config.general.default_model = model;
-        }
-        if let Some(window) = req.context_window {
-            // R17-BUG-005: 校验 context_window 范围，防止 0 值触发除零 panic
-            if window < 1000 {
-                return Err(ApiError::bad_request(
-                    "context_window 最小为 1000，防止 TokenBudget 计算异常",
-                ));
-            }
-            config.general.context_window = window;
-        }
-        if let Some(canonical) = canonical_root {
-            config.general.project_root = Some(canonical);
-        }
-        if let Some(enabled) = req.network_enabled {
-            config.sandbox.network_enabled = enabled;
-        }
-        if let Some(strict) = req.strict_mode {
-            config.sandbox.strict_mode = strict;
-        }
-        config.clone()
+        let mut updated = config.clone();
+        apply_update(&mut updated, &req, canonical_root)?;
+        *config = updated.clone();
+        updated
     }; // 写锁释放
 
     // 3. 锁外执行 save（同步 IO，不阻塞读请求）
@@ -126,6 +105,45 @@ pub async fn update_config(
         "success": true,
         "message": "配置已更新"
     })))
+}
+
+/// 校验并应用配置变更。
+///
+/// 契约：返回 `Err` 时不得留下任何已应用的字段（调用方只在成功后写回 state）。
+fn apply_update(
+    config: &mut sinocode_core::SinoCodeConfig,
+    req: &UpdateConfigRequest,
+    canonical_root: Option<String>,
+) -> Result<(), ApiError> {
+    // 先完成全部校验：任何一项失败都不得留下已应用的字段。
+    // R17-BUG-005: context_window 下限防止 0 值触发 TokenBudget 除零 panic。
+    if let Some(window) = req.context_window {
+        if window < 1000 {
+            return Err(ApiError::bad_request(
+                "context_window 最小为 1000，防止 TokenBudget 计算异常",
+            ));
+        }
+    }
+
+    if let Some(provider) = &req.default_provider {
+        config.general.default_provider = provider.clone();
+    }
+    if let Some(model) = &req.default_model {
+        config.general.default_model = model.clone();
+    }
+    if let Some(window) = req.context_window {
+        config.general.context_window = window;
+    }
+    if let Some(canonical) = canonical_root {
+        config.general.project_root = Some(canonical);
+    }
+    if let Some(enabled) = req.network_enabled {
+        config.sandbox.network_enabled = enabled;
+    }
+    if let Some(strict) = req.strict_mode {
+        config.sandbox.strict_mode = strict;
+    }
+    Ok(())
 }
 
 /// 初始化配置
@@ -148,5 +166,60 @@ pub async fn init_config(State(_): State<AppState>) -> Result<Json<serde_json::V
             // 配置文件已存在
             Err(ApiError::config_already_exists())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_request(context_window: Option<usize>) -> UpdateConfigRequest {
+        UpdateConfigRequest {
+            default_provider: Some("probe-provider".to_string()),
+            default_model: Some("probe-model".to_string()),
+            context_window,
+            project_root: None,
+            network_enabled: Some(true),
+            strict_mode: Some(true),
+        }
+    }
+
+    /// 校验失败必须整体不生效。
+    ///
+    /// 曾经的问题：`context_window < 1000` 的检查夹在赋值中间，返回 400 时前面的
+    /// `default_provider` / `default_model` 已写进内存，导致“请求失败但配置变了”。
+    #[test]
+    fn invalid_context_window_leaves_config_untouched() {
+        let mut config = sinocode_core::SinoCodeConfig::default();
+        let before = config.clone();
+
+        let result = apply_update(&mut config, &sample_request(Some(10)), None);
+
+        assert!(result.is_err(), "超小 context_window 应被拒绝");
+        assert_eq!(
+            config.general.default_provider,
+            before.general.default_provider
+        );
+        assert_eq!(config.general.default_model, before.general.default_model);
+        assert_eq!(config.general.context_window, before.general.context_window);
+        assert_eq!(
+            config.sandbox.network_enabled,
+            before.sandbox.network_enabled
+        );
+        assert_eq!(config.sandbox.strict_mode, before.sandbox.strict_mode);
+    }
+
+    /// 合法请求正常应用全部字段
+    #[test]
+    fn valid_update_is_applied() {
+        let mut config = sinocode_core::SinoCodeConfig::default();
+
+        apply_update(&mut config, &sample_request(Some(8000)), None).unwrap();
+
+        assert_eq!(config.general.default_provider, "probe-provider");
+        assert_eq!(config.general.default_model, "probe-model");
+        assert_eq!(config.general.context_window, 8000);
+        assert!(config.sandbox.network_enabled);
+        assert!(config.sandbox.strict_mode);
     }
 }

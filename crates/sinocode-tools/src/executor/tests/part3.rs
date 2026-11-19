@@ -1447,6 +1447,31 @@ async fn test_read_tool_result_out_of_range_hints_valid_pages() {
     assert!(content.contains("最大页码"), "{}", content);
 }
 
+/// 回归：`page` 来自模型参数（u64），极大值不得在 `page * page_size`
+/// 处按 debug 溢出 panic（release 下会回绕出错误页码）。
+#[tokio::test]
+async fn test_read_tool_result_huge_page_does_not_overflow() {
+    let id = "cn-rtr-test-huge-page-004";
+    crate::tool_result_store::store_result(id, "12345");
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
+
+    let result = executor
+        .execute(
+            "read_tool_result",
+            &serde_json::json!({
+                "tool_call_id": id,
+                "page": u64::MAX / 2 + 1,
+                "page_size": 4000
+            }),
+        )
+        .await
+        .unwrap();
+    let content = result.content.unwrap();
+    assert!(result.success, "极大页码应走越界提示而非 panic");
+    assert!(content.contains("超出范围"), "{}", content);
+}
+
 #[tokio::test]
 async fn test_read_tool_result_missing_id_lists_recovery_paths() {
     let registry = Arc::new(ToolRegistry::default());

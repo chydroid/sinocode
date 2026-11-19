@@ -551,6 +551,22 @@ mod tests {
         assert!(result.is_ok(), "不存在的相对路径应通过词法校验");
     }
 
+    /// 盘符相对路径（Windows `C:foo`）既不是绝对路径、也不含 `..`，
+    /// 但 `Path::join` 遇到 prefix 会**整段替换**根目录，从而写出根外。
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_validate_path_within_root_rejects_drive_relative() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        let result = validate_path_within_root("C:nonexistent_sinocode_probe.txt", root).await;
+        assert!(
+            result.is_err(),
+            "盘符相对路径逃逸出项目根目录: {:?}",
+            result.ok()
+        );
+    }
+
     /// TC-2.5: 正常子目录路径应通过
     #[tokio::test]
     async fn test_validate_path_within_root_subdir() {

@@ -167,7 +167,7 @@ pub(super) fn render_tool_result_page(
     } else {
         total.div_ceil(page_size)
     };
-    let start_char = page * page_size;
+    let start_char = page.saturating_mul(page_size);
     if start_char >= total {
         return ToolExecutionResult::success(
             "read_tool_result",

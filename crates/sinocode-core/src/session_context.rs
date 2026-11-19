@@ -305,6 +305,12 @@ fn parse_sections(body: &str) -> Option<Sections> {
         if payload.len() < n {
             return None;
         }
+        // manifest 里的长度来自消息正文本身（模型或用户可写）。长度在字节上合法
+        // 不代表落在字符边界上：把 `n` 指向多字节 UTF-8 字符中间会让 `&payload[..n]`
+        // panic。此函数在 `step_prompt` 的 retain 里逐条消息调用，必须只返回 None。
+        if !payload.is_char_boundary(n) {
+            return None;
+        }
         let value = &payload[..n];
         if value.trim() != value {
             return None;
@@ -454,6 +460,29 @@ mod tests {
             .collect::<String>();
         assert!(plain.contains("prefix"));
         assert!(plain.contains("suffix"));
+    }
+
+    #[test]
+    fn parse_rejects_section_length_inside_multibyte_char() {
+        // 构造一条「清单长度指向多字节字符中间」的信封：字节长度合法（1 <= 2），
+        // 但不在 UTF-8 字符边界上。修复前 `&payload[..n]` 直接 panic。
+        let body = format!(
+            "{}\n\nSection lengths: Environment=1; Workspace=0; Background memory=0; Skills catalog=0\n\n## Environment\n\né",
+            PREAMBLE
+        );
+        let content = format!(
+            "{}\n{}\n\n{}{}\n{}",
+            OPEN_TAG,
+            body,
+            DIGEST_PREFIX,
+            digest_of(&body),
+            CLOSE_TAG
+        );
+        assert!(
+            parse(&content).is_none(),
+            "非字符边界的清单长度必须被拒绝而不是 panic"
+        );
+        assert!(!is_content(&content));
     }
 
     #[test]
