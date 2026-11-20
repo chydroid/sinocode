@@ -541,6 +541,7 @@ fn card_event_start(call_id: &str, name: &str, args: &str) -> AppEvent {
 fn card_event_result(call_id: &str, success: bool, content: &str) -> AppEvent {
     AppEvent::ToolCallResult {
         call_id: call_id.to_string(),
+        tool_name: String::new(),
         success,
         content: content.to_string(),
         duration_ms: 42,
@@ -2749,6 +2750,7 @@ fn tool_output_delta_appends_to_running_card_tail() {
     // 完成后再来输出不应再进已完成卡片
     app.handle_app_event(AppEvent::ToolCallResult {
         call_id: "t0:0".into(),
+        tool_name: "run_command".into(),
         success: true,
         content: "ok".into(),
         duration_ms: 1,
@@ -4906,6 +4908,28 @@ fn markdown_hides_summary_tag_dialect_variants() {
     assert!(joined.contains("══"), "start 变体应画分隔线: {joined}");
 }
 
+/// 裸 `<summary>` 退化标签（v1.0.476 实证）：与规范 start 同待遇——
+/// 画分隔线、标签本身隐藏；`</summary>` 闭标签同样隐藏。
+#[test]
+fn markdown_hides_bare_summary_tag_and_draws_separator() {
+    let mut app = test_app();
+    let md = "过程。\n<summary>\n## 任务完成\n- 答案一\n</summary>";
+    app.messages = vec![sinocode_models::types::ChatMessage::assistant(md)];
+    app.chat_cache.doc = super::chat_doc::build(&app, 60);
+    let joined: String = app
+        .chat_cache
+        .doc
+        .rows
+        .iter()
+        .map(|r| r.spans.iter().map(|s| s.text.as_ref()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!joined.contains("<summary>"), "裸标签不应渲染: {joined}");
+    assert!(!joined.contains("</summary>"), "闭标签不应渲染: {joined}");
+    assert!(joined.contains("══"), "裸 start 应画分隔线: {joined}");
+    assert!(joined.contains("答案一"), "正文保留: {joined}");
+}
+
 /// 结论块渲染：summary 标记不外显；结论前有「空行 + 绿色双线」；
 /// 标题/无序列表/加粗/行内代码要被解析成样式，不原样输出。
 #[test]
@@ -5041,7 +5065,7 @@ fn turn_summary_counts_tool_calls_failures_and_files() {
     app.messages
         .push(sinocode_models::types::ChatMessage::assistant(""));
 
-    // 1) 成功的写入（应计入 files_changed）
+    // 1) 成功的写入（应计入 files_changed 与增删行数）
     app.handle_app_event(AppEvent::ToolCallStart {
         call_id: "c1".to_string(),
         name: "edit_file".to_string(),
@@ -5049,8 +5073,9 @@ fn turn_summary_counts_tool_calls_failures_and_files() {
     });
     app.handle_app_event(AppEvent::ToolCallResult {
         call_id: "c1".to_string(),
+        tool_name: "edit_file".to_string(),
         success: true,
-        content: "已编辑 src/a.rs".to_string(),
+        content: "文件: src/a.rs\n变更统计: 新增 2 行, 删除 1 行".to_string(),
         duration_ms: 5,
     });
     // 2) 失败的命令（应计入 tool_failures，但不计入 files_changed）
@@ -5061,6 +5086,7 @@ fn turn_summary_counts_tool_calls_failures_and_files() {
     });
     app.handle_app_event(AppEvent::ToolCallResult {
         call_id: "c2".to_string(),
+        tool_name: "run_command".to_string(),
         success: false,
         content: "命令失败".to_string(),
         duration_ms: 3,
@@ -5080,6 +5106,11 @@ fn turn_summary_counts_tool_calls_failures_and_files() {
     assert_eq!(summary.tool_calls, 2, "两次 ToolCallStart 都应计入");
     assert_eq!(summary.tool_failures, 1, "失败结果只数成功=false 的那次");
     assert_eq!(summary.files_changed, 1, "只有成功的写入算改动文件");
+    assert_eq!(
+        (summary.lines_added, summary.lines_removed),
+        (2, 1),
+        "增删行数取结果统计行"
+    );
     assert_eq!(
         (summary.task_done, summary.task_total),
         (1, 2),

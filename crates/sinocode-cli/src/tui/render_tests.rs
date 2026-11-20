@@ -397,6 +397,8 @@ fn completed_turn_shows_frozen_summary_row() {
         tool_calls: 0,
         tool_failures: 0,
         files_changed: 0,
+        lines_added: 0,
+        lines_removed: 0,
         task_done: 0,
         task_total: 0,
     });
@@ -421,7 +423,7 @@ fn completed_turn_shows_frozen_summary_row() {
 }
 
 /// 「完成总结不全面」的回归：主行之外再给一行「本轮做了什么」，
-/// 工具调用/失败、改动文件数、待办进度全部可见。
+/// 工具调用/失败、改动文件数与增删行数、待办进度全部可见。
 #[test]
 fn completed_turn_summary_detail_lists_tools_files_and_todos() {
     let mut a = app();
@@ -436,6 +438,8 @@ fn completed_turn_summary_detail_lists_tools_files_and_todos() {
         tool_calls: 5,
         tool_failures: 1,
         files_changed: 2,
+        lines_added: 120,
+        lines_removed: 45,
         task_done: 3,
         task_total: 4,
     });
@@ -452,8 +456,8 @@ fn completed_turn_summary_detail_lists_tools_files_and_todos() {
     assert_eq!(rows[n - 2], " 已完成 (5s · ↑1.0k ↓200)", "主行保持不变");
     assert_eq!(
         rows[n - 1],
-        "    5 次工具调用（1 次失败） · 改动 2 个文件 · 待办 3/4 步",
-        "明细行要覆盖工具/文件/待办三类信息"
+        "    5 次工具调用（1 次失败） · 改动 2 个文件（+120 -45） · 待办 3/4 步",
+        "明细行要覆盖工具/文件（含增删行数）/待办三类信息"
     );
 }
 

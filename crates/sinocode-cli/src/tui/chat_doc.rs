@@ -319,11 +319,13 @@ fn live_status_meta(app: &App) -> Option<String> {
 
 /// 本轮结束摘要：主行 ` 已完成 (1m 05s · ↑12.3k ↓856)`，
 /// 有「做了什么」数据时再补一行明细
-/// `    工具 5 次（1 次失败）· 改动 3 个文件 · 待办 4/5 步`
+/// `    5 次工具调用（1 次失败） · 改动 3 个文件（+120 -45） · 待办 4/5 步`
 ///
 /// 2026-11-16 用户反馈「完成任务的总结不到位、不全面」：原来只有耗时与
 /// token，看不出本轮究竟做了什么。明细行补齐工具调用/失败数、写入文件数与
 /// 待办进度；没有任何这类数据时不画空行（保持历史单行观感）。
+/// 2026-11-20 完善：文件改动补增删行数（GUI 总结卡片有「文件变动条」，
+/// TUI 用一行带过同一信息，口径见 `turn_metrics`）。
 ///
 /// 完成/停止/出错时定格一次，之后不再随帧变化；不写进消息历史（不喂模型）。
 fn summary_rows(summary: &TurnSummary, t: &Theme) -> Vec<CachedRow> {
@@ -356,8 +358,13 @@ fn summary_rows(summary: &TurnSummary, t: &Theme) -> Vec<CachedRow> {
         }
         detail.push(s);
     }
-    if summary.files_changed > 0 {
-        detail.push(format!("改动 {} 个文件", summary.files_changed));
+    // 文件改动带增删行数（对齐 GUI 总结卡片的「文件变动条」精简版）
+    if let Some(seg) = crate::turn_metrics::fmt_file_change(
+        summary.files_changed,
+        summary.lines_added,
+        summary.lines_removed,
+    ) {
+        detail.push(seg);
     }
     if summary.task_total > 0 {
         detail.push(format!(
@@ -388,7 +395,7 @@ fn token_metrics(prompt: u64, completion: u64) -> String {
     }
 }
 
-/// 运行时长：`43s` / `2m 05s` / `2h 33m 43s`
+/// 运行时长：`43s` / `2m 05s` / `2h 33m 43s`（TUI 实时行粒度到秒）
 pub(super) fn format_elapsed(elapsed: std::time::Duration) -> String {
     let secs = elapsed.as_secs();
     let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
@@ -401,17 +408,9 @@ pub(super) fn format_elapsed(elapsed: std::time::Duration) -> String {
     }
 }
 
-/// token 数的 k 表示：`856` / `12.3k` / `123k`
+/// token 数的 k 表示（TUI/REPL 单一来源，见 `turn_metrics`）
 pub(super) fn format_tokens_k(n: u64) -> String {
-    if n < 1000 {
-        return n.to_string();
-    }
-    let k = n as f64 / 1000.0;
-    if k < 100.0 {
-        format!("{k:.1}k")
-    } else {
-        format!("{k:.0}k")
-    }
+    crate::turn_metrics::fmt_tokens_k(n)
 }
 
 /// 拼合归档段与实时段：实时段的物理行号统一加上归档前缀长度
@@ -641,7 +640,7 @@ fn push_markdown_lines(lines: &mut Vec<CachedRow>, text: &str, t: &Theme, width:
         // `<summary-end>` 裸显——归一化折成规范闭标签只救新会话，旧历史
         // 回放与流式半程仍会看到，渲染层必须自兜底）。
         let tline = line.trim();
-        if tline == "<summary-start>" || tline == "<summary_start>" {
+        if tline == "<summary-start>" || tline == "<summary_start>" || tline == "<summary>" {
             lines.push(CachedRow::empty());
             lines.push(CachedRow::styled(
                 Style::default().fg(t.ok),
@@ -659,6 +658,7 @@ fn push_markdown_lines(lines: &mut Vec<CachedRow>, text: &str, t: &Theme, width:
                 | "<summary_end>"
                 | "</summary-start>"
                 | "</summary_start>"
+                | "</summary>"
         ) {
             i += 1;
             continue;

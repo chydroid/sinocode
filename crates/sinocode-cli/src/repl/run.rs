@@ -4,15 +4,18 @@
 
 use super::*;
 
-/// 一轮事件流的产出：正文是否已实时输出 + 本轮工具失败数 / 是否出错。
+/// 一轮事件流的产出：正文是否已实时输出 + 本轮做了什么 / 是否出错。
 ///
 /// 2026-11-16 用户反馈「完成任务的总结不到位、不全面」：REPL 原来只在
 /// `SessionStats` 事件里打一条「会话统计」（累计口径、且混进每轮耗时），
 /// 既看不出本轮做了什么，也容易被误读成总账。现在改由轮次收尾统一打印
 /// 「本轮完成总结」——`TurnEvents` 收集事件侧无法从累计统计推出的部分
-/// （失败次数、错误标记），其余（token/费用/工具数/迭代）由前后
-/// `SessionStats` 差值算出。
-#[derive(Debug, Default, Clone, Copy)]
+/// （失败次数、错误标记、文件改动、待办进度），其余（token/费用/工具数/
+/// 迭代）由前后 `SessionStats` 差值算出。
+///
+/// 2026-11-20 完善：对齐 GUI 总结卡片的「文件变动条」与任务进度，
+/// 文件改动/待办快照与 TUI 共用 `turn_metrics` 口径（比 GUI 简洁：一行带过）。
+#[derive(Debug, Default, Clone)]
 pub(crate) struct TurnEvents {
     /// 正文是否已通过事件流实时输出（决定调用方是否兜底打印）
     pub content_streamed: bool,
@@ -20,6 +23,12 @@ pub(crate) struct TurnEvents {
     pub tool_failures: u32,
     /// 本轮是否出现过 Error 事件
     pub had_error: bool,
+    /// 本轮是否被用户主动中断（Ctrl+C）——总结文案不能报成「完成」
+    pub interrupted: bool,
+    /// 本轮文件改动（write/edit 成功结果，按路径去重 + 增删行数）
+    pub files: crate::turn_metrics::TurnFileChanges,
+    /// 本轮最近一次 TaskSteps 快照 (已完成步数, 总步数)；None = 本轮无清单
+    pub task_steps: Option<(u32, u32)>,
 }
 
 impl ReplSession {
@@ -533,6 +542,7 @@ impl ReplSession {
                     if let Some(s) = spinner.take() {
                         s.stop();
                     }
+                    events.interrupted = true;
                     println!("\n[中断] 推理已取消");
                     break 'content_loop;
                 }
@@ -600,7 +610,8 @@ impl ReplSession {
                             println!("[Token 使用: {} 输入 + {} 输出 = {} 总计]", p, c, p + c);
                         }
                     }
-                    AgentStreamEvent::ToolCallStarted { call_id: _, tool_name, arguments } => {
+                    AgentStreamEvent::ToolCallStarted { call_id, tool_name, arguments } => {
+                        events.files.on_call_started(&call_id, &tool_name, &arguments);
                         println!("\n[工具调用] {}({})", tool_name, truncate_str(&arguments, 100));
                     }
                     AgentStreamEvent::ToolCallFinished { call_id: _, tool_name, success, duration_ms, error_message, .. } => {
@@ -613,6 +624,16 @@ impl ReplSession {
                             let reason = error_message.as_deref().unwrap_or("原因未知");
                             println!("[工具结果] {} 失败 (耗时: {:.1}s): {}", tool_name, duration_ms as f64 / 1000.0, reason);
                         }
+                        // 注意：这里不消费 files 配对表——成功写入的正文由成对的
+                        // ToolCallResult（异步路径为 ToolExecuted）回填时消费，
+                        // 提前移除会让那条正文找不到工具名而漏计。
+                    }
+                    // 引擎归一 B4：结果正文事件（与 ToolCallFinished 成对）。
+                    // 完成总结的「改动 N 个文件（+A -R）」需要正文里的统计行/
+                    // diff 段，这里累计；不打印（正文展示走 ToolExecuted 分支）。
+                    AgentStreamEvent::ToolCallResult { call_id, success, content, .. } => {
+                        // Result 事件不带工具名：turn_metrics 按 Started 配对补齐
+                        events.files.on_call_finished(&call_id, "", success, &content);
                     }
                     AgentStreamEvent::CompactionPerformed { messages_before, messages_after, summary, .. } => {
                         println!("\n[AgentLoop] 上下文已压缩: {} → {} 条消息", messages_before, messages_after);
@@ -910,6 +931,9 @@ impl ReplSession {
                         }
                     }
                     AgentStreamEvent::TaskSteps { steps, current } => {
+                        // 完成总结用：只留本轮最近一次快照（不打印清单本体）
+                        events.task_steps =
+                            Some((current.min(steps.len()) as u32, steps.len() as u32));
                         // 任务进度步骤（verbose 模式下显示）
                         if self.verbose {
                             println!("\x1b[2m📋 任务进度: {}/{} 步\x1b[0m", current, steps.len());
@@ -954,6 +978,15 @@ impl ReplSession {
                         //
                         // v1.0.447：异步工具的**占位**结果不能报成「执行完成」——
                         // 它只是「已派出后台任务」，真正的结果会在完成时再发一条。
+                        //
+                        // 完成总结：异步完成路径没有 ToolCallResult，正文在这里
+                        // （占位不算改动）。同步路径的正文已由 ToolCallResult 消费
+                        // 过配对，这里再喂会因配对已移除而跳过，不会重复累计。
+                        if !async_pending {
+                            events
+                                .files
+                                .on_call_finished("", &tool_name, !is_error, &result);
+                        }
                         if async_pending {
                             let first_line: String = result
                                 .lines()
@@ -1058,6 +1091,47 @@ impl ReplSession {
                     if !success {
                         events.tool_failures += 1;
                     }
+                    // 这里**不动** files 配对表：成功写入的正文由成对的
+                    // ToolCallResult（异步路径为 ToolExecuted）回填时消费，
+                    // 提前移除配对会让那条正文找不到工具名而漏计。
+                }
+                // 排空阶段的成对事件同样要进本轮度量，否则收尾前最后几次
+                // 写入/清单更新会从完成总结里漏掉
+                AgentStreamEvent::ToolCallStarted {
+                    call_id,
+                    tool_name,
+                    arguments,
+                } => {
+                    events
+                        .files
+                        .on_call_started(&call_id, &tool_name, &arguments);
+                }
+                AgentStreamEvent::ToolCallResult {
+                    call_id,
+                    success,
+                    content,
+                    ..
+                } => {
+                    events
+                        .files
+                        .on_call_finished(&call_id, "", success, &content);
+                }
+                AgentStreamEvent::ToolExecuted {
+                    tool_name,
+                    result,
+                    is_error,
+                    async_pending,
+                    ..
+                } => {
+                    // 异步完成路径没有 ToolCallResult，正文在这里（占位不算）
+                    if !async_pending {
+                        events
+                            .files
+                            .on_call_finished("", &tool_name, !is_error, &result);
+                    }
+                }
+                AgentStreamEvent::TaskSteps { steps, current } => {
+                    events.task_steps = Some((current.min(steps.len()) as u32, steps.len() as u32));
                 }
                 AgentStreamEvent::Done { output } => {
                     if matches!(&output, AgentOutput::Error(_)) {
@@ -1312,11 +1386,14 @@ impl ReplSession {
     }
 }
 
-/// 打印「本轮完成总结」：状态 · 耗时 · token 增量 · 费用增量 · 工具调用（失败）· 迭代轮数
+/// 打印「本轮完成总结」：状态 · 耗时 · token 增量 · 费用增量 · 工具调用（失败）
+/// · 文件改动（+增 -删）· 待办进度 · 迭代轮数
 ///
 /// 2026-11-16 用户反馈「完成任务的总结不到位、不全面」（REPL 同一问题）：
 /// 原实现只有一条混用累计口径的「会话统计」。这里用一轮前后 `session_stats`
 /// 的差值给出**本轮**做了什么，并在最终输出之后打印，不抢答案的位置。
+/// 2026-11-20 完善：对齐 GUI 总结卡片的信息面（文件变动条 + 任务进度），
+/// 但保持单行精简——GUI 用卡片展开明细，REPL/TUI 一行带过。
 fn print_turn_summary(
     events: &TurnEvents,
     before: &sinocode_core::SessionStats,
@@ -1348,9 +1425,13 @@ fn turn_summary_line(
     // 直接就是本轮迭代轮数；不要拿它做差。
     let iterations = after.iteration_count;
 
-    let mut parts: Vec<String> = vec![fmt_elapsed(elapsed)];
+    let mut parts: Vec<String> = vec![crate::turn_metrics::fmt_elapsed(elapsed)];
     if in_delta > 0 || out_delta > 0 {
-        parts.push(format!("↑{} ↓{} tokens", fmt_k(in_delta), fmt_k(out_delta)));
+        parts.push(format!(
+            "↑{} ↓{} tokens",
+            crate::turn_metrics::fmt_tokens_k(in_delta),
+            crate::turn_metrics::fmt_tokens_k(out_delta)
+        ));
     }
     if cost_delta > 0.0 {
         parts.push(format!("${cost_delta:.4}"));
@@ -1362,40 +1443,30 @@ fn turn_summary_line(
         }
         parts.push(s);
     }
+    // 文件改动（GUI「文件变动条」的单行精简版；与 TUI 明细行同口径）
+    let (added, removed) = events.files.line_stats();
+    if let Some(seg) =
+        crate::turn_metrics::fmt_file_change(events.files.files_changed(), added, removed)
+    {
+        parts.push(seg);
+    }
+    // 待办进度：只报本轮真的收到过的清单快照（历史任务的清单不冒充本轮成果）
+    if let Some((done, total)) = events.task_steps {
+        if total > 0 {
+            parts.push(format!("待办 {done}/{total} 步"));
+        }
+    }
     if iterations > 0 {
         parts.push(format!("{iterations} 轮迭代"));
     }
-    let label = if events.had_error {
+    let label = if events.interrupted {
+        "⏹ 本轮已停止"
+    } else if events.had_error {
         "⚠ 本轮结束（有错误）"
     } else {
         "✅ 本轮完成"
     };
     format!("{label}: {}", parts.join(" · "))
-}
-
-/// 时长：`43s` / `2m 05s` / `2h 33m`
-fn fmt_elapsed(d: std::time::Duration) -> String {
-    let secs = d.as_secs();
-    if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3600 {
-        format!("{}m {:02}s", secs / 60, secs % 60)
-    } else {
-        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
-    }
-}
-
-/// token 数：`856` / `12.3k` / `123k`
-fn fmt_k(n: u64) -> String {
-    if n < 1000 {
-        return n.to_string();
-    }
-    let k = n as f64 / 1000.0;
-    if k < 100.0 {
-        format!("{k:.1}k")
-    } else {
-        format!("{k:.0}k")
-    }
 }
 
 #[cfg(test)]
@@ -1428,7 +1499,7 @@ mod turn_summary_tests {
         let events = TurnEvents {
             content_streamed: true,
             tool_failures: 1,
-            had_error: false,
+            ..Default::default()
         };
         let line = turn_summary_line(&events, &before, &after, std::time::Duration::from_secs(12));
         assert_eq!(
@@ -1442,22 +1513,94 @@ mod turn_summary_tests {
     fn turn_summary_reports_errors_and_omits_empty_segments() {
         let s = stats(0, 0, 0.0, 0, 0);
         let events = TurnEvents {
-            content_streamed: false,
-            tool_failures: 0,
             had_error: true,
+            ..Default::default()
         };
         let line = turn_summary_line(&events, &s, &s, std::time::Duration::from_secs(125));
         assert_eq!(line, "⚠ 本轮结束（有错误）: 2m 05s");
     }
 
-    /// 时长与 token 数的格式化边界（与 TUI 的 format_elapsed/format_tokens_k 同口径）。
+    /// 「总结参考 GUI 但更简洁」的回归：文件改动带增删行数、待办进度入行，
+    /// 与 TUI 明细行同口径（turn_metrics 单一来源）。
+    #[test]
+    fn turn_summary_includes_file_changes_and_todo_progress() {
+        let before = stats(0, 0, 0.0, 0, 0);
+        let after = stats(1_000, 100, 0.0, 3, 2);
+        let mut events = TurnEvents::default();
+        // 两个文件：a.rs 编辑两次（行数累计、文件数去重）+ b.rs 新建
+        events
+            .files
+            .on_call_started("c1", "edit_file", r#"{"file_path":"src/a.rs"}"#);
+        events.files.on_call_finished(
+            "c1",
+            "",
+            true,
+            "文件: src/a.rs\n变更统计: 新增 7 行, 删除 1 行",
+        );
+        events
+            .files
+            .on_call_started("c2", "edit_file", r#"{"file_path":"src/a.rs"}"#);
+        events.files.on_call_finished(
+            "c2",
+            "",
+            true,
+            "文件: src/a.rs\n变更统计: 新增 3 行, 删除 2 行",
+        );
+        events
+            .files
+            .on_call_started("c3", "write_file", r#"{"file_path":"src/b.rs"}"#);
+        events.files.on_call_finished(
+            "c3",
+            "",
+            true,
+            "成功写入文件: src/b.rs\n变更统计: 新增 10 行, 删除 0 行",
+        );
+        events.task_steps = Some((3, 4));
+        let line = turn_summary_line(&events, &before, &after, std::time::Duration::from_secs(5));
+        assert_eq!(
+            line,
+            "✅ 本轮完成: 5s · ↑1.0k ↓100 tokens · 3 次工具调用 · 改动 2 个文件（+20 -3） · 待办 3/4 步 · 2 轮迭代"
+        );
+    }
+
+    /// 用户 Ctrl+C 中断的轮次不能报成「完成」；中断优先于错误文案。
+    #[test]
+    fn turn_summary_reports_interruption() {
+        let s = stats(0, 0, 0.0, 0, 0);
+        let events = TurnEvents {
+            interrupted: true,
+            ..Default::default()
+        };
+        let line = turn_summary_line(&events, &s, &s, std::time::Duration::from_secs(8));
+        assert_eq!(line, "⏹ 本轮已停止: 8s");
+    }
+
+    /// 无文件改动/无清单时不画「改动 0 个文件」「待办 0/0」空段。
+    #[test]
+    fn turn_summary_omits_zero_file_and_todo_segments() {
+        let before = stats(0, 0, 0.0, 0, 0);
+        let after = stats(100, 10, 0.0, 1, 1);
+        let events = TurnEvents {
+            task_steps: Some((0, 0)),
+            ..Default::default()
+        };
+        let line = turn_summary_line(&events, &before, &after, std::time::Duration::from_secs(1));
+        assert_eq!(
+            line,
+            "✅ 本轮完成: 1s · ↑100 ↓10 tokens · 1 次工具调用 · 1 轮迭代"
+        );
+    }
+
+    /// 时长与 token 数的格式化已收敛到 turn_metrics（REPL 总结行口径：
+    /// 小时段省略秒；TUI 实时行保留秒是另一档粒度，见 chat_doc::format_elapsed）。
     #[test]
     fn elapsed_and_token_formatting() {
+        use crate::turn_metrics::{fmt_elapsed, fmt_tokens_k};
         assert_eq!(fmt_elapsed(std::time::Duration::from_secs(43)), "43s");
         assert_eq!(fmt_elapsed(std::time::Duration::from_secs(125)), "2m 05s");
         assert_eq!(fmt_elapsed(std::time::Duration::from_secs(3_843)), "1h 04m");
-        assert_eq!(fmt_k(856), "856");
-        assert_eq!(fmt_k(12_345), "12.3k");
-        assert_eq!(fmt_k(123_456), "123k");
+        assert_eq!(fmt_tokens_k(856), "856");
+        assert_eq!(fmt_tokens_k(12_345), "12.3k");
+        assert_eq!(fmt_tokens_k(123_456), "123k");
     }
 }

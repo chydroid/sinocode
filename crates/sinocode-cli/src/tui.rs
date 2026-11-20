@@ -110,9 +110,11 @@ pub(crate) enum AppEvent {
     },
     /// 工具调用结果
     ///
-    /// 只带 `call_id`：卡片按它精确匹配，工具名等元数据都在卡片记录上。
+    /// `call_id` 精确匹配卡片；`tool_name` 供轮次完成度量区分写文件类工具
+    /// （engine_adapter 按 Started 的 call_id→name 配对补齐）。
     ToolCallResult {
         call_id: String,
+        tool_name: String,
         success: bool,
         content: String,
         duration_ms: u64,
@@ -325,11 +327,28 @@ struct ChatCacheKey {
     output_len: usize,
     is_generating: bool,
     status: AppStatus,
-    /// 本轮定格摘要：(耗时秒, 输入, 输出, 是否成功, 文案)。
+    /// 本轮定格摘要：(耗时秒, 输入, 输出, 是否成功, 文案, 工具数, 失败数,
+    /// 改动文件数, 新增行, 删除行, 待办完成, 待办总数)。
     ///
     /// 摘要行只在轮次结束后出现，且不再随动画帧变化；漏进签名会让「清空
     /// 摘要」（开新一轮 / `/clear`）后对话区仍挂着上一轮的定格行。
-    turn_summary: Option<(u64, u64, u64, bool, &'static str)>,
+    /// 明细行读的字段（工具/文件/待办）也必须入签名——两轮耗时与 token
+    /// 恰好相同时，漏列会让明细行渲染上一轮的旧值。
+    #[allow(clippy::type_complexity)]
+    turn_summary: Option<(
+        u64,
+        u64,
+        u64,
+        bool,
+        &'static str,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+    )>,
     /// 排队 follow-up 摘要：(条数, 总长)——排队消息在对话区可见，变动要触发重建
     queued: (usize, usize),
     /// 主题（明暗）——换主题要重建行（着色在构建期固化进 CachedRow）
@@ -380,17 +399,9 @@ struct ChatCache {
     live_history_key: LiveHistoryKey,
 }
 
-/// 工具卡片的摘要 fold（`ChatCacheKey.cards` / `.preview` 的口径）
-/// 写文件类工具从参数提取目标文件路径（§9.20 diff 卡片头）
+/// 从工具参数提取目标文件路径（§9.20 diff 卡片头；与轮次度量共用同一解析）
 fn extract_file_path(name: &str, args: &str) -> Option<String> {
-    if !matches!(name, "write_file" | "edit_file") {
-        return None;
-    }
-    let json: serde_json::Value = serde_json::from_str(args).ok()?;
-    json.get("file_path")
-        .or_else(|| json.get("path"))?
-        .as_str()
-        .map(str::to_string)
+    crate::turn_metrics::write_target_path(name, args)
 }
 
 /// 结果文本里的 `--- 变更 diff ---` 段解析为着色行（§9.20 / §9.22）
@@ -766,11 +777,10 @@ pub struct App {
     turn_tool_calls: u32,
     /// 本轮失败的工具调用数（ToolCallResult success=false 累计；新一轮清零）
     turn_tool_failures: u32,
-    /// 本轮写入/编辑过的文件（write/edit 类工具按路径去重；新一轮清零）
-    ///
-    /// 只用来数「改了几个文件」——`ToolCallStatus.file_path` 已按参数提取，
-    /// 这里在结果回填时收集；不用它影响卡片渲染。
-    turn_files: HashSet<String>,
+    /// 本轮写入/编辑过的文件与增删行数（write/edit 类工具成功结果，按路径去重；
+    /// 新一轮清零）。与 REPL 共用 `turn_metrics::TurnFileChanges` 口径，
+    /// 对齐 GUI 总结卡片「文件变动条」的精简版。
+    turn_files: crate::turn_metrics::TurnFileChanges,
     /// 本轮是否收到过 todo_write 快照（TaskSteps 事件）
     ///
     /// `task_steps` 跨轮保留，只能反映「当前清单」。若不区分本轮有没有动过
@@ -892,8 +902,9 @@ pub enum AppStatus {
 ///
 /// 2026-11-16 用户反馈「完成任务的总结不到位、不全面」：原来的摘要只有
 /// 耗时 + token，看不出这一轮究竟干了多少活。这里补齐本轮的工具调用数、
-/// 失败数、写入文件数与待办进度，由 [`chat_doc::summary_rows`] 渲染成
-/// 主行 + 明细行两段。字段全部是 Copy 的原始值，便于 `TurnSummary` 保持 Copy。
+/// 失败数、写入文件数（含增删行数）与待办进度，由 [`chat_doc::summary_rows`]
+/// 渲染成主行 + 明细行两段。字段全部是 Copy 的原始值，便于 `TurnSummary`
+/// 保持 Copy。
 #[derive(Debug, Clone, Copy)]
 pub(super) struct TurnSummary {
     pub elapsed: std::time::Duration,
@@ -909,6 +920,10 @@ pub(super) struct TurnSummary {
     pub tool_failures: u32,
     /// 本轮写入/编辑过的文件数（按路径去重）
     pub files_changed: u32,
+    /// 本轮新增行数累计（结果统计行；旧结果按 diff 段计数兜底）
+    pub lines_added: u32,
+    /// 本轮删除行数累计
+    pub lines_removed: u32,
     /// 待办清单已完成步数（本轮没有 todo 清单时为 0）
     pub task_done: u32,
     /// 待办清单总步数（0 表示本轮无清单）
@@ -1122,7 +1137,7 @@ impl App {
             turn_summary: None,
             turn_tool_calls: 0,
             turn_tool_failures: 0,
-            turn_files: HashSet::new(),
+            turn_files: crate::turn_metrics::TurnFileChanges::default(),
             turn_saw_task_steps: false,
             session_picker: None,
             session_tree: None,
@@ -1562,7 +1577,9 @@ impl App {
             ok,
             tool_calls: self.turn_tool_calls,
             tool_failures: self.turn_tool_failures,
-            files_changed: self.turn_files.len() as u32,
+            files_changed: self.turn_files.files_changed(),
+            lines_added: self.turn_files.line_stats().0,
+            lines_removed: self.turn_files.line_stats().1,
             task_done: (self.task_current as u32).min(task_total),
             task_total,
         });
@@ -2717,6 +2734,13 @@ impl App {
                     s.completion_tokens,
                     s.ok,
                     s.label,
+                    s.tool_calls,
+                    s.tool_failures,
+                    s.files_changed,
+                    s.lines_added,
+                    s.lines_removed,
+                    s.task_done,
+                    s.task_total,
                 )
             }),
             queued: self.queue_signature(),
@@ -3900,6 +3924,7 @@ impl App {
             } => {
                 self.status = AppStatus::ToolCalling;
                 self.turn_tool_calls += 1;
+                self.turn_files.on_call_started(&call_id, &name, &args);
                 // 挂靠键：此刻最后一条**展示消息**就是刚入列的 assistant
                 //（StreamDone/InferenceComplete 先 push、ToolCallStart 后到）。
                 // 口径只数 user/assistant（见 `display_messages`）：权威历史里的
@@ -3935,6 +3960,7 @@ impl App {
             }
             AppEvent::ToolCallResult {
                 call_id,
+                tool_name,
                 success,
                 content,
                 duration_ms,
@@ -3942,13 +3968,14 @@ impl App {
                 // 尝试解析 Diff 内容（在移动 content 之前）
                 self.try_parse_diff(&content);
 
-                // 本轮摘要：失败计数与「改了几个文件」都按结果回填时收集。
+                // 本轮摘要：失败计数与「改了几个文件/多少行」都按结果回填时收集。
                 // 卡片本身跨轮保留（见 submit_message 注释），所以不能靠扫
-                // `tool_calls` 反推本轮范围，必须在这里累计。
+                // `tool_calls` 反推本轮范围，必须在这里累计（与 REPL 共用口径）。
                 if !success {
                     self.turn_tool_failures += 1;
                 }
-                let mut touched_file: Option<String> = None;
+                self.turn_files
+                    .on_call_finished(&call_id, &tool_name, success, &content);
 
                 // 按 call_id 精确匹配（同名工具的多次调用各归各的卡片）
                 if let Some(tc) = self
@@ -3964,11 +3991,6 @@ impl App {
                         tc.diff = extract_change_diff(&tc.name, &content);
                         // §9.22：卡片头的增删计数
                         tc.diff_stats = extract_change_stats(&tc.name, &content, &tc.diff);
-                        // 只有成功的写入才算「改动过这个文件」——失败的编辑
-                        // 没有落盘，不该出现在完成摘要里
-                        if success {
-                            touched_file = tc.file_path.clone();
-                        }
                     }
                     tc.result_summary = if content.chars().count() > 200 {
                         format!("{}...", content.chars().take(197).collect::<String>())
@@ -3977,9 +3999,6 @@ impl App {
                     };
                     tc.result_full = content;
                     tc.duration_ms = duration_ms;
-                }
-                if let Some(path) = touched_file {
-                    self.turn_files.insert(path);
                 }
             }
             AppEvent::ToolOutputDelta { stream_type, line } => {

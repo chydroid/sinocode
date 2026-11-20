@@ -187,6 +187,31 @@ fn test_system_prompt_requires_list_newline() {
     );
 }
 
+/// 总结内容契约（2026-11-20，TUI/REPL 完成总结完善）：
+/// ① 逐项对照用户原始请求、每个问题/子项都要作答（不得只报工作量）；
+/// ② 必要时给 1-3 条下一步建议；
+/// ③ 终端宿主保持精简。三处文案（默认提示词 / TASK_SUMMARY_INSTRUCTION /
+/// Goal Gate 7.6 续写提示）同口径，本用例钉住默认提示词这一份。
+#[test]
+fn test_system_prompt_summary_answers_questions_and_suggests_next_steps() {
+    assert!(
+        DEFAULT_SYSTEM_PROMPT.contains("总结三件事缺一不可"),
+        "系统提示词应包含总结内容三要素契约"
+    );
+    assert!(
+        DEFAULT_SYSTEM_PROMPT.contains("多问必须逐问作答"),
+        "总结应要求逐项回答用户提出的问题，不得只报工作量"
+    );
+    assert!(
+        DEFAULT_SYSTEM_PROMPT.contains("下一步建议"),
+        "总结应要求必要时给出下一步建议"
+    );
+    assert!(
+        DEFAULT_SYSTEM_PROMPT.contains("终端宿主（TUI/REPL）总结保持精简"),
+        "总结应要求终端宿主保持精简（参考 GUI 但更简洁）"
+    );
+}
+
 /// 系统提示词必须包含「调用工具前先备齐全部必填参数」硬约束（回归测试）
 #[test]
 fn test_system_prompt_requires_all_required_args_before_tool_call() {

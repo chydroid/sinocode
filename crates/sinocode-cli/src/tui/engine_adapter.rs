@@ -223,7 +223,7 @@ async fn handle_event(
     pump_cancel: &CancellationToken,
     compacted: &mut bool,
     approval_tx: &Option<mpsc::Sender<ApprovalDecision>>,
-    pending_call_ids: &mut Vec<String>,
+    pending_calls: &mut Vec<(String, String)>,
 ) -> bool {
     match ev {
         AgentStreamEvent::Token(t) => {
@@ -286,7 +286,7 @@ async fn handle_event(
             tool_name,
             arguments,
         } => {
-            pending_call_ids.push(call_id.clone());
+            pending_calls.push((call_id.clone(), tool_name.clone()));
             let _ = tx.send(AppEvent::ToolCallStart {
                 call_id,
                 name: tool_name,
@@ -300,27 +300,39 @@ async fn handle_event(
             duration_ms,
         } => {
             // 正常同步路径：ToolCallResult 带 call_id，配对后移出待完成队列。
-            pending_call_ids.retain(|id| id != &call_id);
+            // 工具名从 Started 配对取（core 的 Result 事件不带 name），供
+            // App 侧轮次完成度量区分写文件类工具。
+            let tool_name = pending_calls
+                .iter()
+                .find(|(id, _)| id == &call_id)
+                .map(|(_, name)| name.clone())
+                .unwrap_or_default();
+            pending_calls.retain(|(id, _)| id != &call_id);
             let _ = tx.send(AppEvent::ToolCallResult {
                 call_id,
+                tool_name,
                 success,
                 content,
                 duration_ms,
             });
         }
         AgentStreamEvent::ToolExecuted {
-            result, is_error, ..
+            tool_name,
+            result,
+            is_error,
+            ..
         } => {
             // B5 全量复查：异步/占位路径没有 ToolCallResult。旧实现用空
             // call_id 发结果，卡片按 id 匹配不到 → 永久转圈。这里取队列里
             // 最早一个未完成的 ToolCallStarted id（FIFO，与并发批次同序）。
-            let call_id = if pending_call_ids.is_empty() {
+            let call_id = if pending_calls.is_empty() {
                 String::new()
             } else {
-                pending_call_ids.remove(0)
+                pending_calls.remove(0).0
             };
             let _ = tx.send(AppEvent::ToolCallResult {
                 call_id,
+                tool_name,
                 success: !is_error,
                 content: result,
                 duration_ms: 0,
@@ -547,7 +559,7 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
         let mut draining = false;
         // 只有真正 CompactionPerformed 过才在 MessagesSynced 时算归档前缀。
         let mut compacted = false;
-        let mut pending_call_ids: Vec<String> = Vec::new();
+        let mut pending_calls: Vec<(String, String)> = Vec::new();
 
         loop {
             // 排空模式：主任务已结束，用短超时把 channel 里剩余尾事件收干净，
@@ -565,7 +577,7 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
                             &pump_cancel,
                             &mut compacted,
                             &approval_tx,
-                            &mut pending_call_ids,
+                            &mut pending_calls,
                         )
                         .await
                         {
@@ -625,7 +637,7 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
                 &pump_cancel,
                 &mut compacted,
                 &approval_tx,
-                &mut pending_call_ids,
+                &mut pending_calls,
             )
             .await
             {
@@ -873,8 +885,9 @@ mod tests {
         assert!(!same_message(&a, &c));
     }
 
-    /// ToolCallResult 事件必须转成带 call_id/正文的 AppEvent::ToolCallResult，
-    /// 否则 TUI 结果卡片（按 call_id 匹配 + diff 解析）拿不到内容。
+    /// ToolCallResult 事件必须转成带 call_id/正文/工具名的 AppEvent::ToolCallResult，
+    /// 否则 TUI 结果卡片（按 call_id 匹配 + diff 解析）拿不到内容、
+    /// 轮次完成度量分不清写文件类工具。工具名从 Started 的配对队列取。
     #[tokio::test]
     async fn handle_event_maps_tool_call_result() {
         let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
@@ -883,7 +896,7 @@ mod tests {
         let mut pending = None;
         let cancel = CancellationToken::new();
         let mut compacted = false;
-        let mut pending_call_ids: Vec<String> = Vec::new();
+        let mut pending_calls: Vec<(String, String)> = vec![("c1".into(), "edit_file".into())];
         let stop = handle_event(
             AgentStreamEvent::ToolCallResult {
                 call_id: "c1".into(),
@@ -898,18 +911,21 @@ mod tests {
             &cancel,
             &mut compacted,
             &None,
-            &mut pending_call_ids,
+            &mut pending_calls,
         )
         .await;
         assert!(!stop);
+        assert!(pending_calls.is_empty(), "配对后应移出待完成队列");
         match rx.recv().await.unwrap() {
             AppEvent::ToolCallResult {
                 call_id,
+                tool_name,
                 success,
                 content,
                 duration_ms,
             } => {
                 assert_eq!(call_id, "c1");
+                assert_eq!(tool_name, "edit_file", "工具名从 Started 配对补齐");
                 assert!(success);
                 assert_eq!(content, "文件内容");
                 assert_eq!(duration_ms, 7);
@@ -931,7 +947,7 @@ mod tests {
         let mut pending = None;
         let cancel = CancellationToken::new();
         let mut compacted = false;
-        let mut pending_call_ids: Vec<String> = Vec::new();
+        let mut pending_calls: Vec<(String, String)> = Vec::new();
         handle_event(
             AgentStreamEvent::PermissionRequired {
                 tools: vec![(
@@ -951,7 +967,7 @@ mod tests {
             &cancel,
             &mut compacted,
             &None,
-            &mut pending_call_ids,
+            &mut pending_calls,
         )
         .await;
         assert!(pending.is_some());
@@ -977,7 +993,7 @@ mod tests {
         let mut pending = None;
         let cancel = CancellationToken::new();
         let mut compacted = false;
-        let mut pending_call_ids: Vec<String> = Vec::new();
+        let mut pending_calls: Vec<(String, String)> = Vec::new();
         handle_event(
             AgentStreamEvent::ApprovalRequired {
                 tools: vec![(
@@ -993,7 +1009,7 @@ mod tests {
             &cancel,
             &mut compacted,
             &None,
-            &mut pending_call_ids,
+            &mut pending_calls,
         )
         .await;
         match rx.recv().await.unwrap() {
@@ -1020,7 +1036,7 @@ mod tests {
     async fn inference_complete_only_ends_turn_on_final_reply() {
         let cancel = CancellationToken::new();
         let mut compacted = false;
-        let mut pending_call_ids: Vec<String> = Vec::new();
+        let mut pending_calls: Vec<(String, String)> = Vec::new();
         let mut streamed = false;
         let mut history = Vec::new();
         let mut pending = None;
@@ -1047,7 +1063,7 @@ mod tests {
             &cancel,
             &mut compacted,
             &None,
-            &mut pending_call_ids,
+            &mut pending_calls,
         )
         .await;
         let mut events = Vec::new();
@@ -1082,7 +1098,7 @@ mod tests {
             &cancel,
             &mut compacted,
             &None,
-            &mut pending_call_ids,
+            &mut pending_calls,
         )
         .await;
         let mut events2 = Vec::new();

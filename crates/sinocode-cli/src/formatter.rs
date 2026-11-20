@@ -195,6 +195,26 @@ impl MarkdownFormatter {
         if trim.is_empty() {
             return String::new();
         }
+        // 总结块边界标记：模型按契约用 <summary-start>…</summary-end> 包裹
+        // 最终总结（TUI 渲染成绿色双线分隔）。REPL 此前原样打印标签——这里
+        // 与 TUI 同语义：开始标记画一条分隔线，结束/方言/残缺变体整行隐藏。
+        // 代码块内的标签是字面内容（上面 in_code 分支已返回），不会走到这里。
+        let t = trim.trim_end();
+        if t == "<summary-start>" || t == "<summary_start>" || t == "<summary>" {
+            return self.paint("\x1b[32m", "════════════════════════");
+        }
+        if matches!(
+            t,
+            "</summary-end>"
+                | "</summary_end>"
+                | "<summary-end>"
+                | "<summary_end>"
+                | "</summary-start>"
+                | "</summary_start>"
+                | "</summary>"
+        ) {
+            return String::new();
+        }
         // 表头候选：等下一行分隔行确认；不是表时 flush_table 按普通文本补输出
         if table_header_candidate(raw) {
             let cells = markdown_table::split_row(raw).unwrap_or_default();
@@ -552,6 +572,48 @@ mod tests {
             "表格每行显示宽度必须一致: {widths:?}\n{out}"
         );
         assert!(!out.contains('\x1b'), "plain 模式不应输出 ANSI: {out:?}");
+    }
+
+    /// 总结块标记（2026-11-20）：REPL 与 TUI 同语义——开始标记画分隔线，
+    /// 结束/方言/裸 <summary> 变体全部隐藏，正文原样保留。
+    #[test]
+    fn summary_markers_render_separator_and_hide_variants() {
+        let out = render(
+            60,
+            "任务过程。\n<summary-start>\n## 任务完成\n- 修好了 A\n</summary-end>\n",
+        );
+        assert!(out.contains("════"), "开始标记应画分隔线: {out:?}");
+        assert!(!out.contains("summary-start"), "标记不应外显: {out:?}");
+        assert!(!out.contains("summary-end"), "标记不应外显: {out:?}");
+        assert!(out.contains("任务完成"), "总结正文保留: {out:?}");
+        assert!(out.contains("修好了 A"), "总结正文保留: {out:?}");
+
+        // 方言与裸标签变体同样隐藏
+        let out2 = render(
+            60,
+            "<summary_start>\n结论。\n<summary-end>\n</summary_end>\n</summary-start>\n",
+        );
+        for bad in [
+            "<summary_start>",
+            "<summary-end>",
+            "</summary_end>",
+            "</summary-start>",
+        ] {
+            assert!(!out2.contains(bad), "变体 {bad} 不应外显: {out2:?}");
+        }
+        assert!(out2.contains("结论。"));
+        let out3 = render(60, "<summary>\n裸标签总结。\n</summary>\n");
+        assert!(!out3.contains("<summary>"), "{out3:?}");
+        assert!(!out3.contains("</summary>"), "{out3:?}");
+        assert!(out3.contains("裸标签总结。"));
+    }
+
+    /// 代码块里的总结标签是字面示例内容，不得被隐藏/替换
+    #[test]
+    fn summary_markers_inside_code_block_stay_literal() {
+        let out = render(60, "```text\n<summary-start>\n示例\n</summary-end>\n```\n");
+        assert!(out.contains("<summary-start>"), "围栏内应保留: {out:?}");
+        assert!(out.contains("</summary-end>"), "围栏内应保留: {out:?}");
     }
 
     #[test]

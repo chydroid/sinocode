@@ -402,6 +402,13 @@ $contracts = @(
         # 能力判定 = 静态目录 ∪ 网关动态声明，core 与 TUI 两处消费者都要接线
         id = 'dynamic-reasoning-effort'; needle = 'provider_supports_reasoning('; minFiles = 3
         note = 'router 提供查询，core effective_reasoning_effort 与 TUI 提示必须消费；退回只看静态 model_catalog 会让未登记但网关声明支持的模型永不收到 reasoning_effort'
+    },
+    @{
+        # 2026-11-20（TUI/REPL 完成总结完善）：轮次完成度量必须两端共用同一口径。
+        # TUI（tui.rs 事件回填 + chat_doc.rs 明细行）与 REPL（repl/run.rs 总结行）
+        # 都消费 turn_metrics；任何一端退回私有实现即口径漂移（GUI 对照信息面丢失）。
+        id = 'turn-metrics-shared'; needle = 'turn_metrics::'; minFiles = 3
+        note = 'TUI/REPL 完成总结的文件改动/耗时/token 格式化必须共用 turn_metrics；单端私有实现会让两端总结口径漂移'
     }
 )
 
