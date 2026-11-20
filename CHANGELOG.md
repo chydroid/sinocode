@@ -6,6 +6,44 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.589] — 2026-11-20
+
+### 修复：Windows 自动更新解包不再依赖 PowerShell 模块自动加载
+
+**问题**：TUI 自动更新安装新版时 `Expand-Archive` 报
+`CouldNotAutoloadMatchingModule`（`Microsoft.PowerShell.Archive` 模块无法自动加载），
+自动安装失败、只能手动更新。模块文件本身完好、普通 shell 里可正常运行——根因是
+sinocode 进程继承的 PowerShell 环境里模块自动加载不可用；且 PowerShell 5.1 的
+中文 stderr 按 OEM 码页写出、按 UTF-8 读是乱码，报错难以辨认。
+
+**修复**（`updater.rs::extract_zip_to`，零新依赖）：
+- 主路径：按系统全路径显式 `Import-Module` Archive 模块，不再依赖
+  PSModulePath/自动加载；输出编码设 UTF-8（报错不再乱码）；加 `-ErrorAction Stop`
+  （A/B 实测：非终止错误不会让 powershell 以非零码退出，会把失败伪装成成功、
+  跳过回退）。
+- 回退路径：PowerShell 整体不可用时退化 `%SystemRoot%\System32\tar.exe`
+  （Win10 1803+ 自带的 bsdtar，支持 zip 解包；走全路径避开 Git 自带的 GNU tar，
+  它不认 zip）。非 Windows 的 `unzip` 语义不变。
+
+**证据**：本机以禁用自动加载方式复现同类报错（含 GBK 乱码）；新命令在同样环境
+显式加载成功；极端环境模拟（连 `Test-Path` 等核心 cmdlet 都缺失）下 tar 回退
+独立解包成功。
+
+**回归测试 +4**：两条解包路径各一、含空格/单引号路径端到端、坏 zip 必须双路
+报错（防假成功）。updater 42 条测试全过，`clippy -p sinocode-cli --all-targets
+-- -D warnings` 零告警。
+
+### 质量门
+
+- `cargo fmt --all -- --check` / `cargo check --workspace --all-targets` /
+  `cargo clippy --workspace --all-targets -- -D warnings` 全过。
+- `cargo test --workspace`：**4,788 passed / 0 failed / 21 ignored**。
+- `cargo test -p sinocode-tools --test mcp_conformance` 基线通过；
+  `scripts/check-wiring.ps1` 64 条接线契约全满足、零引用棘轮通过；
+  `cargo metadata --locked` 锁文件一致。
+- GUI：`npm run typecheck` 通过；`npm run test` 37 文件 / 476 passed / 1 skipped；
+  Playwright e2e 5/5 通过。源码体积棘轮通过（661 文件）。
+
 ## [1.0.588] — 2026-11-19
 
 ### 并发会话修复（已提交，随本版发布）

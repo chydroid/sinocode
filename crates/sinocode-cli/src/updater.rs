@@ -944,56 +944,98 @@ fn stage_files_blocking(
     Ok(version.to_string())
 }
 
-/// 解包 zip 到目标目录。Windows 用系统自带 PowerShell `Expand-Archive`
-/// （Win10+ 必有，零新依赖）；非 Windows 退化 best-effort `unzip`，
-/// 失败则把 zip 原样落为 payload.bin（apply 按原样处理，仅提示）。
+/// 解包 zip 到目标目录。Windows 首选系统自带 PowerShell `Expand-Archive`
+/// （显式按全路径加载 Archive 模块，不依赖 PSModulePath/模块自动加载——
+/// 实测有进程环境会让自动加载报 CouldNotAutoloadMatchingModule），
+/// 失败退化 System32 的 bsdtar（Win10 1803+ 自带，支持 zip）；
+/// 非 Windows 退化 best-effort `unzip`，失败则把 zip 原样落为 payload.bin
+/// （apply 按原样处理，仅提示）。
+#[cfg(target_os = "windows")]
 fn extract_zip_to(zip: &Path, dest: &Path) -> anyhow::Result<()> {
-    if cfg!(target_os = "windows") {
-        use std::os::windows::process::CommandExt;
-        let q = |s: &Path| {
-            let t = s.to_string_lossy().replace('\'', "''");
-            format!("'{t}'")
-        };
-        let cmd = format!(
-            "Expand-Archive -LiteralPath {} -DestinationPath {} -Force",
-            q(zip),
-            q(dest)
-        );
-        let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW：后台安装不闪窗口
-            .output()
-            .map_err(|e| anyhow::anyhow!("启动 powershell 解包失败: {e}"))?;
-        if !out.status.success() {
-            anyhow::bail!(
-                "Expand-Archive 失败: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(())
-    } else {
-        match std::process::Command::new("unzip")
-            .args([
-                "-o",
-                zip.to_str().unwrap_or_default(),
-                "-d",
-                dest.to_str().unwrap_or_default(),
-            ])
-            .output()
-        {
-            Ok(out) if out.status.success() => Ok(()),
-            other => {
-                let code = match &other {
-                    Ok(o) => o.status.code(),
-                    Err(_) => None,
-                };
-                tracing::warn!("unzip 不可用/失败（{code:?}），退化把 zip 原样落位");
-                std::fs::copy(zip, dest.join("payload.bin"))
-                    .map_err(|e| anyhow::anyhow!("解包退化落位失败: {e}"))?;
-                Ok(())
-            }
+    let ps_err = match expand_archive_via_powershell(zip, dest) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    tracing::warn!("PowerShell 解包失败（{ps_err}），退化 System32 tar");
+    extract_zip_via_system_tar(zip, dest).map_err(|tar_err| {
+        anyhow::anyhow!("Expand-Archive 失败: {ps_err}；tar 回退亦失败: {tar_err}")
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn extract_zip_to(zip: &Path, dest: &Path) -> anyhow::Result<()> {
+    match std::process::Command::new("unzip")
+        .args([
+            "-o",
+            zip.to_str().unwrap_or_default(),
+            "-d",
+            dest.to_str().unwrap_or_default(),
+        ])
+        .output()
+    {
+        Ok(out) if out.status.success() => Ok(()),
+        other => {
+            let code = match &other {
+                Ok(o) => o.status.code(),
+                Err(_) => None,
+            };
+            tracing::warn!("unzip 不可用/失败（{code:?}），退化把 zip 原样落位");
+            std::fs::copy(zip, dest.join("payload.bin"))
+                .map_err(|e| anyhow::anyhow!("解包退化落位失败: {e}"))?;
+            Ok(())
         }
     }
+}
+
+/// Windows 主路径：PowerShell `Expand-Archive`。模块按系统全路径显式
+/// `Import-Module`（自动加载在部分进程环境下不可用）；输出编码设 UTF-8，
+/// 否则 5.1 的中文 stderr 按 OEM 码页写出、按 UTF-8 读是乱码。
+/// `-ErrorAction Stop` 不可省：非终止错误不会让 powershell 以非零码退出，
+/// 会把「解包失败」伪装成成功、跳过 tar 回退。
+#[cfg(target_os = "windows")]
+fn expand_archive_via_powershell(zip: &Path, dest: &Path) -> anyhow::Result<()> {
+    use std::os::windows::process::CommandExt;
+    let q = |s: &Path| {
+        let t = s.to_string_lossy().replace('\'', "''");
+        format!("'{t}'")
+    };
+    let cmd = format!(
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \
+         Import-Module \"$env:windir\\System32\\WindowsPowerShell\\v1.0\\Modules\\Microsoft.PowerShell.Archive\" -ErrorAction Stop; \
+         Expand-Archive -LiteralPath {} -DestinationPath {} -Force -ErrorAction Stop",
+        q(zip),
+        q(dest)
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW：后台安装不闪窗口
+        .output()
+        .map_err(|e| anyhow::anyhow!("启动 powershell 解包失败: {e}"))?;
+    if !out.status.success() {
+        anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
+/// Windows 回退路径：System32 的 bsdtar（libarchive，支持 zip 解包）。
+/// 必须走全路径——PATH 里可能有 GNU tar（如 Git 自带），它不认 zip。
+#[cfg(target_os = "windows")]
+fn extract_zip_via_system_tar(zip: &Path, dest: &Path) -> anyhow::Result<()> {
+    use std::os::windows::process::CommandExt;
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let tar = Path::new(&system_root).join("System32").join("tar.exe");
+    let out = std::process::Command::new(&tar)
+        .arg("-xf")
+        .arg(zip)
+        .arg("-C")
+        .arg(dest)
+        .creation_flags(0x08000000)
+        .output()
+        .map_err(|e| anyhow::anyhow!("启动 {} 失败: {e}", tar.display()))?;
+    if !out.status.success() {
+        anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
 }
 
 /// 启动应用 pending 安装（main.rs 在所有模式进入前调用）。
@@ -2575,5 +2617,93 @@ mod tests {
             std::fs::read_to_string(&exe).expect("read exe"),
             "NEWEST-BYTES"
         );
+    }
+
+    // ── zip 解包（Windows：PowerShell 主路径 + System32 tar 回退）──
+
+    /// 用 System32 bsdtar 造一个真 zip（`-a` 按后缀推断格式），
+    /// 内含 sinocode.exe，供解包测试断言字节一致。
+    #[cfg(target_os = "windows")]
+    fn make_test_zip(dir: &Path) -> std::path::PathBuf {
+        std::fs::write(dir.join("sinocode.exe"), b"FAKE-EXE-BYTES").unwrap();
+        let zip = dir.join("pkg.zip");
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let tar = Path::new(&system_root).join("System32").join("tar.exe");
+        let out = std::process::Command::new(&tar)
+            .args(["-a", "-cf"])
+            .arg(&zip)
+            .arg("-C")
+            .arg(dir)
+            .arg("sinocode.exe")
+            .output()
+            .expect("启动 tar 造 zip");
+        assert!(
+            out.status.success(),
+            "tar 造 zip 失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        zip
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn test_expand_archive_via_powershell_extracts_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = make_test_zip(dir.path());
+        let dest = dir.path().join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        expand_archive_via_powershell(&zip, &dest).expect("PowerShell 解包应成功");
+        assert_eq!(
+            std::fs::read(dest.join("sinocode.exe")).unwrap(),
+            b"FAKE-EXE-BYTES"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn test_extract_zip_via_system_tar_extracts_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = make_test_zip(dir.path());
+        let dest = dir.path().join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        extract_zip_via_system_tar(&zip, &dest).expect("System32 tar 解包应成功");
+        assert_eq!(
+            std::fs::read(dest.join("sinocode.exe")).unwrap(),
+            b"FAKE-EXE-BYTES"
+        );
+    }
+
+    /// 端到端走 extract_zip_to；目录名含空格与单引号，
+    /// 覆盖 PowerShell 单引号转义（q()）与 tar 参数传递。
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn test_extract_zip_to_with_space_and_quote_in_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("it's a dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        let zip = make_test_zip(&sub);
+        let dest = sub.join("out put");
+        std::fs::create_dir_all(&dest).unwrap();
+        extract_zip_to(&zip, &dest).expect("解包应成功");
+        assert_eq!(
+            std::fs::read(dest.join("sinocode.exe")).unwrap(),
+            b"FAKE-EXE-BYTES"
+        );
+    }
+
+    /// 坏 zip 必须报错而非假成功：Expand-Archive 的非终止错误若不升级为
+    /// 终止错误（-ErrorAction Stop），powershell 仍以 0 退出，会跳过 tar 回退。
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn test_extract_zip_to_invalid_zip_reports_both_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("bad.zip");
+        std::fs::write(&zip, b"not a zip").unwrap();
+        let dest = dir.path().join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        let err = extract_zip_to(&zip, &dest).expect_err("坏 zip 必须失败");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Expand-Archive 失败"), "缺主路径错误: {msg}");
+        assert!(msg.contains("tar 回退亦失败"), "缺回退错误: {msg}");
     }
 }
