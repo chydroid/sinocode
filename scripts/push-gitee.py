@@ -15,8 +15,8 @@
 - 临时文件用完即删
 
 用法：
-    python push-gitee.py            # 推 master + 本地最新版本 tag（动态取，勿写死版本号）
-    python push-gitee.py --no-tags  # 只推 master
+    python scripts/push-gitee.py            # 推 master + 本地最新版本 tag（动态取，勿写死版本号）
+    python scripts/push-gitee.py --no-tags  # 只推 master
 """
 import base64
 import os
@@ -28,8 +28,8 @@ REMOTE = "https://gitee.com/chydroid/sinocode.git"
 # 硬编码的后果：本轮仍推 v1.0.423，导致新建的 v1.0.424 没被推上去
 # —— 本地有、远端没有，且推送脚本报「成功」，很容易漏掉。
 def _latest_tag() -> str:
-    # 用脚本自身所在目录作 cwd，保证从任意位置调用都取到本仓库的 tag
-    repo = os.path.dirname(os.path.abspath(__file__))
+    # 用仓库根（scripts/ 的上一级）作 cwd，保证从任意位置调用都取到本仓库的 tag
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     out = subprocess.run(
         ["git", "tag", "--list", "v*", "--sort=-v:refname"],
         capture_output=True, text=True, cwd=repo,

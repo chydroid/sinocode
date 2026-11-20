@@ -31,8 +31,8 @@ import uuid
 
 REPO = "chydroid/sinocode"
 API = f"https://gitee.com/api/v5/repos/{REPO}"
-# 仓库根 = 本脚本所在目录（此前硬编码 E 盘路径，仓库迁到 D 盘后会全部 SKIP）。
-ROOT = os.path.dirname(os.path.abspath(__file__))
+# 仓库根 = 本脚本所在目录的上一级（scripts/ → 仓库根；此前硬编码 E 盘路径，仓库迁到 D 盘后会全部 SKIP）。
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _default_tag() -> str:

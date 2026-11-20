@@ -19,8 +19,8 @@ import urllib.request
 
 TOK = os.environ.get("GITEE_PAT", "").strip()
 API = "https://gitee.com/api/v5/repos/chydroid/sinocode"
-# 仓库根 = 本脚本所在目录（原先硬编码 D 盘路径，换机器即失效）
-ROOT = os.path.dirname(os.path.abspath(__file__))
+# 仓库根 = 本脚本所在目录的上一级（scripts/ → 仓库根；原先硬编码 D 盘路径，换机器即失效）
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _build_triple() -> str:
