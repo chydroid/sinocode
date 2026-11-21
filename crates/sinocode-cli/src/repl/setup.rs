@@ -4,6 +4,17 @@
 
 use super::*;
 
+/// 读取 MCP 配置文件：先读字节，再按多编码解码（UTF-8 / GBK / Big5 / Shift_JIS…）。
+///
+/// 配置里写中文备注后，中文 Windows 编辑器常把文件存成 GBK。直接 `read_to_string`
+/// 会整份失败，而各调用点普遍把「读失败」当作「文件不存在」，于是用户配好的 MCP
+/// 服务器被静默丢弃、且没有任何提示。这里统一走 `decode_output`，与 `read_file`
+/// 工具的解码口径保持一致。
+fn read_config_text(path: &std::path::Path) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(sinocode_tools::decode_output(&bytes))
+}
+
 impl ReplSession {
     /// 创建新的 REPL 会话
     ///
@@ -358,7 +369,7 @@ impl ReplSession {
             return;
         };
 
-        let content = match std::fs::read_to_string(&config_path) {
+        let content = match read_config_text(&config_path) {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!("读取 MCP 配置文件失败: {}", e);
@@ -502,7 +513,7 @@ impl ReplSession {
             Some(d) => d.join("sinocode").join("mcp_servers.json"),
             None => return,
         };
-        let content = match std::fs::read_to_string(&path) {
+        let content = match read_config_text(&path) {
             Ok(c) => c,
             Err(_) => return, // 文件不存在：用户未配置
         };
@@ -623,7 +634,7 @@ impl ReplSession {
             self.project_dir.join(".mcp.json"),
             self.project_dir.join(".sinocode").join("mcp.json"),
         ] {
-            let Ok(content) = std::fs::read_to_string(&path) else {
+            let Ok(content) = read_config_text(&path) else {
                 continue;
             };
             let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) else {
@@ -718,7 +729,7 @@ async fn load_project_mcp_into(executor: &Arc<ToolExecutor>, project_dir: &Path)
     } else {
         return;
     };
-    let content = match std::fs::read_to_string(&config_path) {
+    let content = match read_config_text(&config_path) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!("读取 MCP 配置文件失败: {}", e);
@@ -797,7 +808,7 @@ async fn load_user_mcp_into(
         Some(d) => d.join("sinocode").join("mcp_servers.json"),
         None => return None,
     };
-    let content = match std::fs::read_to_string(&path) {
+    let content = match read_config_text(&path) {
         Ok(c) => c,
         Err(_) => return None, // 文件不存在：用户未配置
     };
@@ -893,4 +904,40 @@ async fn load_user_mcp_into(
         configs.len()
     );
     Some(hub)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_config_text;
+
+    /// 用户级 MCP 配置被存成 GBK 时，读取不能失败。
+    ///
+    /// 2026-11-21 实测：`mcp_servers.json` 里写中文服务器名后，中文 Windows 编辑器
+    /// 常把文件存成 GBK。旧实现用 `read_to_string`，读取直接报
+    /// `stream did not contain valid UTF-8`，而调用点把「读失败」当作「用户未配置」，
+    /// 于是用户配好的 MCP 服务器**完全静默不加载**，界面上看不到任何提示。
+    #[test]
+    fn read_config_text_decodes_gbk_mcp_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp_servers.json");
+
+        // {"servers":[{"name":"本地服务","command":"npx"}]}，其中「本地服务」按 GBK 编码。
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(br#"{"servers":[{"name":""#);
+        bytes.extend_from_slice(&[0xB1, 0xBE, 0xB5, 0xD8, 0xB7, 0xFE, 0xCE, 0xF1]);
+        bytes.extend_from_slice(br#"","command":"npx"}]}"#);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let text = read_config_text(&path).expect("GBK 编码的 MCP 配置必须能读出");
+        let v: serde_json::Value = serde_json::from_str(&text).expect("解码后必须是合法 JSON");
+        assert_eq!(v["servers"][0]["name"], "本地服务");
+        assert_eq!(v["servers"][0]["command"], "npx");
+    }
+
+    /// 文件不存在时必须仍返回 `Err`——调用方靠它区分「未配置」与「配置损坏」。
+    #[test]
+    fn read_config_text_reports_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_config_text(&dir.path().join("absent.json")).is_err());
+    }
 }

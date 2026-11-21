@@ -8,6 +8,28 @@
 
 ## [Unreleased] — 2026-11-21
 
+### 修复：GBK 编码的 MCP 配置导致服务器被静默丢弃
+
+**现象**：`.mcp.json` / `.sinocode/mcp.json` / 用户级 `mcp_servers.json` 里写了中文
+服务器名或中文备注（中文 Windows 编辑器默认按 GBK 保存）后，CLI 启动时这些 MCP
+服务器**完全不加载**，且没有任何提示。项目级、用户级、插件包三处配置同时失效。
+
+**根因**：`repl/setup.rs` 的 5 处配置读取用 `fs::read_to_string`，非 UTF-8 直接返回
+`IoError("stream did not contain valid UTF-8")`；而调用点一律把「读失败」当作
+「用户未配置」并直接 `return`。与同批修复的 `config.toml` / `.gitignore` / `rule://`
+是同一类缺陷：**解码失败被当成「文件不存在」**。
+
+**修复**：5 处收敛到单一 `read_config_text()`（`fs::read` + `sinocode_tools::decode_output`，
+UTF-8 → GBK → Shift_JIS → Big5 同一阶梯，与 `read_file` 工具口径一致），失败时仍返回
+`Err` 以便调用方区分「未配置」与「配置损坏」。
+
+**验证**：
+- 新增 `read_config_text_decodes_gbk_mcp_config`：用真实 GBK 字节构造
+  `{"servers":[{"name":"本地服务",...}]}`，断言解码后是合法 JSON 且中文名完整。
+- 新增 `read_config_text_reports_missing_file`：文件不存在仍返回 `Err`，
+  锁住「未配置 / 配置损坏」的区分语义。
+- `cargo test -p sinocode-cli --bin sinocode repl::setup::tests`：2 passed / 0 failed。
+
 ### 修复：GBK 编码的 `config.toml` 导致整份配置来源被静默跳过
 
 **现象**：中文 Windows 编辑器常把带中文注释的 `config.toml` 存成 GBK。此时
