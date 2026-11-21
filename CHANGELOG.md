@@ -6,7 +6,40 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
-## [Unreleased] — 2026-11-21
+## [1.0.591] — 2026-11-21
+
+### 修复：GBK 编码的既有文件让检查点 diff 整份报错（变更面板打不开）
+
+**现象**：GUI「文件变动」列表（`diff_with_current`）与任务完成总结的单文件 diff
+（`diff_checkpoint_file_with_current`）读当前磁盘内容都用 `tokio::fs::read_to_string`。
+项目里只要有一个 GBK 编码的既有文件被检查点记录，整个 diff 请求直接报
+`stream did not contain valid UTF-8`——不是该文件缺一条 diff，而是**整个变更视图打不开**。
+
+**修复**（`crates/sinocode-core/src/checkpoint.rs`）：两条路径统一改为
+`tokio::fs::read` + `sinocode_tools::decode_output`（UTF-8 → GBK → Shift_JIS → Big5），
+与 `diff_with_session_baseline`、`read_file` 工具同口径。快照侧维持 R13-CKPT-002 语义：
+非 UTF-8 文件按十六进制 + `BINARY_CONTENT_PREFIX` 存储，rewind 时逐字节还原，不会误删。
+
+**验证**：
+- 新增 `test_checkpoint_diff_decodes_gbk_file`：真实 GBK 字节走「整体 diff」与
+  「单文件 diff」两条生产路径，断言不再报错且类型正确；hex 基线 → 解码文本的行数
+  统计按实际语义断言（+3 -1）。
+- `cargo test -p sinocode-core --lib`：2443 passed / 0 failed。
+- `cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  `cargo fmt --all -- --check`、`pwsh ./scripts/check-wiring.ps1`（65 条契约 0 失败）、
+  `cargo metadata --locked`、前端 `tsc --noEmit` 全部通过。
+
+### 改进：REPL 启动横幅与 TUI 空态欢迎页改为「徽标 + 文案」并排布局
+
+- REPL 启动横幅从「8 行徽标 + 边框 + 3 行文案上下堆叠（11+ 行）」改为左侧像素机器人、
+  右侧名称/版本 + 双标语垂直居中的 8 行并排布局（`pixel_logo::ansi_banner`）；
+  TUI 空态欢迎页同款排版（`tui_banner`），可信沙箱确认标题用 `compact_icon`。
+- **修复 REPL 提示符光标错位**：rustyline 14 Windows 控制台后端按裸 unicode-width
+  计算提示符宽度（不剥 ANSI），预烘焙青色转义会让光标右移 9 列出现删不掉的「幽灵空格」。
+  着色改由 `SlashCommandCompleter::highlight_prompt` 渲染时注入，传给 readline 的
+  提示符恒为纯文本；非 TTY / NO_COLOR 天然退化。
+- 新增 `welcome_splash_shows_pixel_logo_beside_brand_text` 等渲染回归；
+  `cargo test -p sinocode-cli`：548 passed / 0 failed。
 
 ### 修复：GBK 编码的 `SINOCODE.md` / `CLAUDE.md` 项目指令被静默丢弃
 
