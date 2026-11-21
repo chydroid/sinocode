@@ -791,10 +791,13 @@ impl CheckpointManager {
             // 中间文件可能被删除/创建导致 TOCTOU 竞态，使 new_content 与 new_exists 不一致。
             // 修复：只调用一次 try_exists，复用结果，保证一致性。
             let new_exists = tokio::fs::try_exists(&full_path).await.unwrap_or(false);
+            // 读字节再解码：GBK 等非 UTF-8 文件用 read_to_string 会整份报错，
+            // 导致整个变更面板拿不到任何 diff（与 diff_with_session_baseline 同口径）。
             let new_content = if new_exists {
-                tokio::fs::read_to_string(&full_path).await.map_err(|e| {
+                let bytes = tokio::fs::read(&full_path).await.map_err(|e| {
                     CoreError::Internal(format!("读取文件 {} 失败: {}", full_path.display(), e))
-                })?
+                })?;
+                sinocode_tools::decode_output(&bytes)
             } else {
                 String::new()
             };
@@ -880,10 +883,12 @@ impl CheckpointManager {
 
         // R6-BUG-002 同 diff_with_current：只调用一次 try_exists，避免 TOCTOU 竞态
         let new_exists = tokio::fs::try_exists(&full_path).await.unwrap_or(false);
+        // 同上：按字节读再解码，GBK 既有文件不能让单文件 diff 直接报错。
         let new_content = if new_exists {
-            tokio::fs::read_to_string(&full_path).await.map_err(|e| {
+            let bytes = tokio::fs::read(&full_path).await.map_err(|e| {
                 CoreError::Internal(format!("读取文件 {} 失败: {}", full_path.display(), e))
-            })?
+            })?;
+            sinocode_tools::decode_output(&bytes)
         } else {
             String::new()
         };
@@ -2674,6 +2679,66 @@ mod tests {
             .count();
         assert_eq!(added, 1, "GBK 文件新增行数应为 1");
         assert_eq!(removed, 0, "GBK 文件删除行数应为 0");
+    }
+
+    /// GBK 编码的既有文件：检查点 diff 的两条生产路径都不能报错。
+    ///
+    /// `diff_with_current`（GUI「文件变动」列表）与
+    /// `diff_checkpoint_file_with_current`（单文件 diff）此前都用
+    /// `read_to_string` 读当前内容，GBK 文件直接报
+    /// 「stream did not contain valid UTF-8」，整个变动视图打不开。
+    #[tokio::test]
+    async fn test_checkpoint_diff_decodes_gbk_file() {
+        let (project_dir, _storage_dir, manager) = create_test_manager();
+        let root = project_dir.path();
+        let file_path = "gbk_cp.txt";
+
+        // GBK 字节："你好\n世界\n"
+        let gbk_old: &[u8] = &[0xC4, 0xE3, 0xBA, 0xC3, 0x0A, 0xCA, 0xC0, 0xBD, 0xE7, 0x0A];
+        tokio::fs::write(root.join(file_path), gbk_old)
+            .await
+            .unwrap();
+
+        let conversation = vec![serde_json::json!({"role": "user", "content": "改一行"})];
+        let cp_id = manager
+            .create_checkpoint(
+                CheckpointTrigger::FileModified,
+                "GBK 基线".to_string(),
+                vec![file_path.to_string()],
+                &conversation,
+            )
+            .await
+            .unwrap();
+
+        // 再写入 GBK 的 "你好\n世界\n新增\n"，多一行
+        let gbk_new: &[u8] = &[
+            0xC4, 0xE3, 0xBA, 0xC3, 0x0A, 0xCA, 0xC0, 0xBD, 0xE7, 0x0A, 0xD0, 0xC2, 0xD4, 0xF6,
+            0x0A,
+        ];
+        tokio::fs::write(root.join(file_path), gbk_new)
+            .await
+            .unwrap();
+
+        let all = manager
+            .diff_with_current(&cp_id)
+            .await
+            .expect("GBK 文件的整体 diff 不应报错");
+        let entry = all
+            .file_diffs
+            .iter()
+            .find(|d| d.path == file_path)
+            .expect("变动列表应包含该文件");
+        // snapshot_file 对 GBK 字节按十六进制 BINARY 前缀存储（R13-CKPT-002），
+        // 与 decode_output 后的当前文本不可直接比较，故整体 diff 只校验类型。
+        assert_eq!(entry.diff_type, FileDiffType::Modified);
+
+        let one = manager
+            .diff_checkpoint_file_with_current(&cp_id, file_path)
+            .await
+            .expect("GBK 文件的单文件 diff 不应报错");
+        assert_eq!(one.diff_type, FileDiffType::Modified);
+        assert_eq!(one.lines_added, 1, "GBK 文件新增行数应为 1");
+        assert_eq!(one.lines_removed, 0, "GBK 文件删除行数应为 0");
     }
 
     /// 会话变更：新增文件标记 was_new，且记录持久化后新实例能恢复
