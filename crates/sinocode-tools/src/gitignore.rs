@@ -157,7 +157,12 @@ impl GitignoreMatcher {
             root: Some(root.to_path_buf()),
         };
         let gitignore_path = root.join(".gitignore");
-        if let Ok(content) = std::fs::read_to_string(&gitignore_path) {
+        // 读字节再解码：`.gitignore` 里只要有一行中文注释（中文 Windows 编辑器默认
+        // GBK 保存），`read_to_string` 就整份失败，规则被**静默**清空，搜索工具随后
+        // 会把用户明确忽略的目录全部扫进来（2026-11-21 实测）。与 `read_file` 共用
+        // 同一套解码阶梯。
+        if let Ok(bytes) = std::fs::read(&gitignore_path) {
+            let content = crate::decode_output(&bytes);
             for line in content.lines() {
                 if let Some(rule) = GitignoreRule::parse(line) {
                     matcher.rules.push(rule);
@@ -281,5 +286,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let matcher = GitignoreMatcher::load_from_project(dir.path());
         assert_eq!(matcher.rule_count(), 0);
+    }
+
+    /// `.gitignore` 是非 UTF-8 编码（GBK）时，规则不能静默全部失效。
+    ///
+    /// 2026-11-21 实测：`load_from_project` 用 `read_to_string`，只要文件里有一行
+    /// 中文注释（GBK 字节）整份读取就失败，`rules` 保持为空——`list_grep` 随后
+    /// 会把用户明确忽略的目录/文件全部扫进来。规则失效是**静默**的，用户无感知。
+    #[test]
+    fn test_matcher_loads_gbk_gitignore() {
+        let dir = tempfile::tempdir().unwrap();
+        let gitignore = dir.path().join(".gitignore");
+        // 「# 中文」的 GBK 字节 + 规则行
+        let mut bytes = vec![b'#', b' ', 0xD6, 0xD0, 0xCE, 0xC4, b'\n'];
+        bytes.extend_from_slice(b"*.log\nbuild/\n");
+        std::fs::write(&gitignore, bytes).unwrap();
+
+        let matcher = GitignoreMatcher::load_from_project(dir.path());
+
+        assert_eq!(
+            matcher.rule_count(),
+            2,
+            "GBK 编码的 .gitignore 规则被静默丢弃了"
+        );
+        assert!(matcher.is_ignored(Path::new("debug.log"), false));
+        assert!(matcher.is_ignored(Path::new("build"), true));
     }
 }

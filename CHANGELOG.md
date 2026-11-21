@@ -8,6 +8,26 @@
 
 ## [Unreleased] — 2026-11-21
 
+### 修复：GBK 编码的 `.gitignore` 导致忽略规则全部静默失效
+
+**现象**：项目 `.gitignore` 里只要出现一行中文注释（中文 Windows 编辑器默认按 GBK
+保存），`search_files` / `grep` / `list_directory` 就**完全不再尊重**该文件里的任何规则，
+用户明确忽略的 `node_modules`、构建产物、日志目录都会被重新扫进来。用户无从察觉。
+
+**根因**：`GitignoreMatcher::load_from_project` 用 `std::fs::read_to_string`，GBK 解码
+失败直接走 `if let Ok(...)` 的 else 分支——`rules` 保持为空，函数照常返回一个「零规则」
+匹配器。与同批的 `undo` / `rule://` / 权限配置 / diff 预览是同一类缺陷：
+**解码失败被当成「没有规则」**。
+
+**修复**：改为 `std::fs::read` + `crate::decode_output`，与 `read_file` 共用同一套解码
+阶梯（UTF-8 → GBK → Shift_JIS → Big5）。文件不存在时仍得到空匹配器，语义不变。
+
+**验证**：
+- 新增 `test_matcher_loads_gbk_gitignore`：`.gitignore` 含 GBK 中文注释行 + `*.log` +
+  `build/`，断言 `rule_count() == 2` 且两类路径都被正确忽略。
+- **修复前实测该用例失败**（`rule_count()` 为 0），确认是真实缺陷。
+- `cargo test -p sinocode-tools --lib gitignore`：9 passed / 0 failed。
+
 ### 修复：`write_file` 审批预览把 GBK 既有文件误显示为「新文件」
 
 **现象**：CLI 审批 `write_file` 时，若目标文件已存在且是 GBK 编码，预览显示
