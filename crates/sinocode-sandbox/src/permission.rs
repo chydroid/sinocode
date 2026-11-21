@@ -606,18 +606,50 @@ impl PermissionManager {
     }
 
     /// 获取持久化规则文件的路径
+    ///
+    /// 默认 `~/.sinocode/approval_rules.json`；可用 `SINOCODE_HOME` 覆盖数据
+    /// 目录（与 `approval_queue` 使用同一约定）。
     fn rules_file_path() -> std::path::PathBuf {
+        if let Ok(custom_home) = std::env::var("SINOCODE_HOME") {
+            return std::path::PathBuf::from(custom_home).join("approval_rules.json");
+        }
         dirs::home_dir()
             .unwrap_or_else(|| std::path::PathBuf::from("."))
             .join(".sinocode")
             .join("approval_rules.json")
     }
 
+    /// 读取 `approval_rules.json` 的文本内容
+    ///
+    /// `Ok(None)` 表示文件不存在；`Ok(Some(_))` 表示读出（UTF-8 或 GBK）；
+    /// `Err` 表示文件存在但读取失败。
+    ///
+    /// 中文 Windows 编辑器常把手工编辑的 JSON 存成 GBK，直接 `read_to_string`
+    /// 会整份失败，旧实现因此把「读不出」当成「没有规则」。
+    fn read_rules_text(path: &std::path::Path) -> std::io::Result<Option<String>> {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        // UTF-8 BOM 会让 serde_json 解析失败，先剥掉
+        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            return Ok(Some(s.to_string()));
+        }
+        let (decoded, _, _) = encoding_rs::GBK.decode(bytes);
+        Ok(Some(decoded.into_owned()))
+    }
+
     /// 加载持久化审批规则
     pub fn load_persistent_rules(&mut self, project_path: &str) {
-        let path = Self::rules_file_path();
-        match std::fs::read_to_string(&path) {
-            Ok(content) => {
+        self.load_persistent_rules_from(project_path, &Self::rules_file_path());
+    }
+
+    /// 从指定路径加载持久化审批规则（便于以显式路径测试真实读取路径）
+    fn load_persistent_rules_from(&mut self, project_path: &str, path: &std::path::Path) {
+        match Self::read_rules_text(path) {
+            Ok(Some(content)) => {
                 match serde_json::from_str::<Vec<PersistentApprovalRule>>(&content) {
                     Ok(rules) => {
                         // 仅加载当前项目的规则
@@ -636,9 +668,12 @@ impl PermissionManager {
                     }
                 }
             }
-            Err(_) => {
+            Ok(None) => {
                 // 文件不存在是正常情况，无需警告
                 tracing::debug!("approval_rules.json 不存在，使用空规则列表");
+            }
+            Err(e) => {
+                tracing::warn!("读取 approval_rules.json 失败: {}", e);
             }
         }
     }
@@ -664,13 +699,37 @@ impl PermissionManager {
 
     /// 保存所有项目的持久化规则到文件
     fn save_persistent_rules(&self) {
-        let path = Self::rules_file_path();
+        self.save_persistent_rules_to(&Self::rules_file_path());
+    }
 
-        // 先加载文件中已有的其他项目规则
+    /// 将全量规则写入指定路径（便于以显式路径测试真实写回路径）
+    fn save_persistent_rules_to(&self, path: &std::path::Path) {
+        // 先加载文件中已有的其他项目规则。
+        //
+        // 安全约束：文件存在但读不出（如 GBK 以外的未知编码）或解析失败时
+        // **绝不覆盖**。旧实现把失败当成空规则集，写回后其他项目的
+        // 「始终允许」规则被静默清空——这是数据丢失。
         let mut all_rules: Vec<PersistentApprovalRule> = Vec::new();
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            if let Ok(existing) = serde_json::from_str::<Vec<PersistentApprovalRule>>(&content) {
-                all_rules = existing;
+        match Self::read_rules_text(path) {
+            Ok(None) => {}
+            Ok(Some(content)) => {
+                match serde_json::from_str::<Vec<PersistentApprovalRule>>(&content) {
+                    Ok(existing) => all_rules = existing,
+                    Err(e) => {
+                        tracing::warn!(
+                            "解析 approval_rules.json 失败，为避免清空其他项目的规则，本次不写回: {}",
+                            e
+                        );
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "读取 approval_rules.json 失败，为避免清空其他项目的规则，本次不写回: {}",
+                    e
+                );
+                return;
             }
         }
 
@@ -692,12 +751,16 @@ impl PermissionManager {
         all_rules.retain(|r| !current_projects.contains(r.project_path.as_str()));
         all_rules.extend(self.persistent_rules.iter().cloned());
 
-        Self::write_rules_file(&all_rules);
+        Self::write_rules_file_to(path, &all_rules);
     }
 
     /// 将全量持久化规则写入 `~/.sinocode/approval_rules.json`
     fn write_rules_file(rules: &[PersistentApprovalRule]) {
-        let path = Self::rules_file_path();
+        Self::write_rules_file_to(&Self::rules_file_path(), rules);
+    }
+
+    /// 将全量持久化规则写入指定路径
+    fn write_rules_file_to(path: &std::path::Path, rules: &[PersistentApprovalRule]) {
         // 确保目录存在
         if let Some(parent) = path.parent() {
             // R14-F12: 记录目录创建失败，便于排查
@@ -710,7 +773,7 @@ impl PermissionManager {
 
         match serde_json::to_string_pretty(rules) {
             Ok(json) => {
-                if let Err(e) = std::fs::write(&path, json) {
+                if let Err(e) = std::fs::write(path, json) {
                     tracing::warn!("保存 approval_rules.json 失败: {}", e);
                 }
             }
@@ -763,11 +826,22 @@ impl PermissionManager {
 
     /// 读取全量持久化规则文件
     fn read_all_rules() -> Vec<PersistentApprovalRule> {
-        let path = Self::rules_file_path();
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|c| serde_json::from_str::<Vec<PersistentApprovalRule>>(&c).ok())
-            .unwrap_or_default()
+        Self::read_all_rules_from(&Self::rules_file_path())
+    }
+
+    /// 从指定路径读取全量持久化规则
+    fn read_all_rules_from(path: &std::path::Path) -> Vec<PersistentApprovalRule> {
+        match Self::read_rules_text(path) {
+            Ok(Some(content)) => serde_json::from_str(&content).unwrap_or_else(|e| {
+                tracing::warn!("解析 approval_rules.json 失败: {}", e);
+                Vec::new()
+            }),
+            Ok(None) => Vec::new(),
+            Err(e) => {
+                tracing::warn!("读取 approval_rules.json 失败: {}", e);
+                Vec::new()
+            }
+        }
     }
 
     /// 跨项目删除一条持久化"始终允许"规则（供设置页管理）
@@ -1756,5 +1830,103 @@ mod tests {
         config.network_enabled = false;
         let pm = PermissionManager::new(config);
         assert!(pm.check_network_access("github.com").is_err());
+    }
+
+    // ========== 持久化规则的编码与防覆盖回归 ==========
+
+    fn gbk_bytes(s: &str) -> Vec<u8> {
+        let (bytes, _, had_errors) = encoding_rs::GBK.encode(s);
+        assert!(!had_errors, "测试字符串必须能用 GBK 表示");
+        bytes.into_owned()
+    }
+
+    fn sample_rule(pattern: &str, project: &str) -> PersistentApprovalRule {
+        PersistentApprovalRule {
+            pattern: pattern.to_string(),
+            operation: "CommandExecute".to_string(),
+            project_path: project.to_string(),
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    fn write_rules_json(path: &std::path::Path, rules: &[PersistentApprovalRule], gbk: bool) {
+        let json = serde_json::to_string_pretty(rules).unwrap();
+        let bytes = if gbk {
+            gbk_bytes(&json)
+        } else {
+            json.into_bytes()
+        };
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// GBK 编码的 `approval_rules.json`（中文 Windows 编辑器手工编辑）必须仍能读出规则。
+    ///
+    /// 旧实现用 `read_to_string`，非 UTF-8 直接失败并按「文件不存在」处理，
+    /// 用户配置的「始终允许」规则静默失效。
+    #[test]
+    fn test_load_persistent_rules_decodes_gbk_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approval_rules.json");
+        write_rules_json(&path, &[sample_rule("cargo test 中文", "D:/项目")], true);
+
+        let mut pm = PermissionManager::new(test_config());
+        pm.load_persistent_rules_from("D:/项目", &path);
+
+        let rules = pm.list_persistent_rules();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].pattern, "cargo test 中文");
+    }
+
+    /// UTF-8 BOM 不应让整份规则文件解析失败（Windows 记事本另存可能带 BOM）。
+    #[test]
+    fn test_load_persistent_rules_tolerates_utf8_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approval_rules.json");
+        let json = serde_json::to_string(&vec![sample_rule("git status", "p")]).unwrap();
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(json.as_bytes());
+        std::fs::write(&path, bytes).unwrap();
+
+        let mut pm = PermissionManager::new(test_config());
+        pm.load_persistent_rules_from("p", &path);
+
+        assert_eq!(pm.list_persistent_rules().len(), 1);
+    }
+
+    /// 既有文件损坏时**绝不覆盖**——旧实现把它当空规则集，写回后其他项目规则被清空。
+    #[test]
+    fn test_save_persistent_rules_does_not_clobber_unparseable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approval_rules.json");
+        std::fs::write(&path, b"not json at all").unwrap();
+
+        let mut pm = PermissionManager::new(test_config());
+        pm.persistent_rules.push(sample_rule("cargo build", "mine"));
+        pm.save_persistent_rules_to(&path);
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"not json at all");
+    }
+
+    /// 既有文件是 GBK 时，写入本项目的规则**不能丢掉其他项目**的规则。
+    #[test]
+    fn test_save_persistent_rules_merges_over_gbk_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approval_rules.json");
+        write_rules_json(&path, &[sample_rule("npm test", "other")], true);
+
+        let mut pm = PermissionManager::new(test_config());
+        pm.persistent_rules.push(sample_rule("cargo test", "mine"));
+        pm.save_persistent_rules_to(&path);
+
+        let all = PermissionManager::read_all_rules_from(&path);
+        assert_eq!(all.len(), 2);
+        assert!(all
+            .iter()
+            .any(|r| r.project_path == "other" && r.pattern == "npm test"));
+        assert!(all.iter().any(|r| r.project_path == "mine"));
+
+        // 写回为 UTF-8，普通读取可直接解析
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(serde_json::from_str::<Vec<PersistentApprovalRule>>(&text).is_ok());
     }
 }

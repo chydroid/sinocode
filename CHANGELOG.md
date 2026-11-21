@@ -8,6 +8,32 @@
 
 ## [Unreleased] — 2026-11-21
 
+### 修复：GBK 编码的 `approval_rules.json` 让「始终允许」规则静默失效，保存时还会清空其他项目
+
+**现象**：`~/.sinocode/approval_rules.json` 由用户手工编辑（中文 Windows 编辑器常存成
+GBK）。`PermissionManager::load_persistent_rules` 用 `std::fs::read_to_string` 读取，
+GBK 时整份失败并只打一条 warn，用户之前批准的「始终允许」规则**全部失效**，每次都要
+重新审批。同一路径的 `save_persistent_rules` 也把「读失败」当空规则集，写回时把**其他
+项目**的规则静默清空（数据丢失）。
+
+**根因**：与 `config.toml` / `.gitignore` / `compat.rs` / `permission_io.rs` / CLI MCP
+配置同一类缺陷——解码失败被当成「文件不存在」。
+
+**修复**（`crates/sinocode-sandbox/src/permission.rs`）：
+- 新增 `read_rules_text`：`std::fs::read` 后剥 UTF-8 BOM，先试 UTF-8，再按 GBK 解码；
+  只有 `NotFound` 返回 `Ok(None)`，其余读取失败返回 `Err`，与「没有规则」区分开。
+- `save_persistent_rules_to` 在文件存在但**读不出或解析失败**时**直接不写回**并 warn，
+  避免清空其他项目的规则。
+- `rules_file_path` 支持 `SINOCODE_HOME` 覆盖，与 `approval_queue` 同一约定，便于测试
+  真实读写路径。
+- `Cargo.toml` 增加 `encoding_rs` 依赖（workspace 内已有，不新增第三方来源）。
+
+**验证**：
+- 新增 4 条回归：GBK 规则能被解码加载、UTF-8 BOM 规则能被读取、保存时能合并 GBK 文件中
+  其他项目规则、文件不可解析时保存不覆盖。
+- `cargo test -p sinocode-sandbox`：96 passed / 0 failed；`cargo fmt --check`、
+  `cargo clippy -p sinocode-sandbox --all-targets -- -D warnings` 均通过。
+
 ### 修复：重装内置插件时 GBK 编码的 `mcp/servers.json` 导致密钥丢失
 
 **现象**：`sinocode-plugins` 内置目录插件（Tavily / OpenViking 等）重装时会从旧的

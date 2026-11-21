@@ -6058,6 +6058,7 @@ version = "1.0.0"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
+ "encoding_rs",
  "pretty_assertions",
  "serde",
  "serde_json",
