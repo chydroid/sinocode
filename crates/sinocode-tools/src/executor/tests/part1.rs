@@ -1682,6 +1682,41 @@ async fn test_edit_file_preserves_mixed_eol_segment() {
     );
 }
 
+/// 混合换行的反方向：LF 占多数、目标段落是 CRLF 时，写回必须是 CRLF。
+///
+/// 这条锁的是 `span_prefers_crlf` 的「区间含 CRLF → CRLF」分支。若退回全文件
+/// 多数派（LF），CRLF 段落会被写成裸 LF，同段其余行同样被污染。
+#[tokio::test]
+async fn test_edit_file_preserves_mixed_eol_crlf_segment_under_lf_majority() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("mixed2.txt");
+    // LF 3 处 / CRLF 2 处 → 全文件多数派是 LF，而目标段落是 CRLF。
+    let original = "a\nb\nx1\r\nx2\r\nc\n";
+    tokio::fs::write(&file_path, original).await.unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "mixed2.txt",
+                "old_str": "x1\r\nx2",
+                "new_str": "y1\r\ny2"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(result.success, "CRLF 段落应能被匹配: {:?}", result.error);
+
+    let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+    assert_eq!(
+        content, "a\nb\ny1\r\ny2\r\nc\n",
+        "CRLF 段落必须保持 CRLF，LF 段落必须保持 LF"
+    );
+}
+
 #[tokio::test]
 async fn test_edit_file_fuzzy_multiple_start_line_disambiguation() {
     // 同一片段整行空白容忍命中 2 处（缩进 4 / 6 空格不同），old_str 为 2 空格缩进：
