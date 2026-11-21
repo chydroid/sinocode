@@ -29,7 +29,8 @@
   `start_line` 精确命中且只改目标行；等距并列时报错且不写盘。
 - 既有 `test_edit_file_fuzzy_multiple_start_line_disambiguation` 四条断言全部保持通过
   （窗口外消歧、窗口内 0 处提示文案未变）。
-- 压测集 12/12 通过（`cargo run -p sinocode-evals --example run_stress`），
+- 压测集全部通过（`cargo run -p sinocode-evals --example run_stress`；当时 12 个，
+  后续补充 D7 后为 13 个，见下条混合换行修复），
   `cargo test -p sinocode-evals --test harness` 6/6 通过。
 
 **顺带**：`stress_tasks.rs` 移除未使用导入；零引用基线经人工核实后移除
