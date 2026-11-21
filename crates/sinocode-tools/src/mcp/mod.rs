@@ -859,6 +859,11 @@ impl StdioMcpClient {
         };
 
         self.pending_requests.write().await.remove(&id);
+        // 取消路径（token.cancelled / ext.cancelled 分支）会让 select! 直接 drop
+        // send_request_with_id future，其内部的 router.unregister（等响应之后）不会
+        // 执行，导致 router.pending 残留死条目（除非 server 回包否则永不清）。
+        // unregister 是幂等的 HashMap::remove，这里统一兜底清理所有分支。
+        self.router.unregister(id).await;
 
         match result {
             Ok(result) => {

@@ -6,6 +6,38 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.590] — 2026-11-21
+
+### 修复：代码压测发现的 14 项正确性缺陷 + TUI/REPL 完成总结 + 压测集
+
+本版本合并两轮代码压力测试产出与并发会话改动，覆盖压缩/会话/路由/MCP/TUI 多个子系统。
+
+**压测修复（14 项，逐项附回归测试）**
+- **上下文压缩（CRITICAL）**：LLM 压缩失败 `Ok(false)` 时用未重建的 builder 结果覆盖
+  `self.messages`，导致自上次压缩以来全部对话与工具结果不可恢复丢失；改为不动历史、
+  走规则压缩降级（含负向实证）。多悬空 ToolResult 的 tool_use 分散在不同 assistant 时
+  cutoff 回退误判已修；2KB–3KB 工具输出软裁剪头尾重叠/内容重复/「0 字节省略」误报已修。
+- **会话与消息 id**：meta 导入丢条目 id 回填、分支消息 id 重派生撞车、压缩 id 继承忽略
+  tool_calls/图片块、删除 assistant 占位符清空 tool_calls 造成孤儿 tool 结果，均修复；
+  `promote_to_session_summary` 对畸形 XML 标签不再 panic。
+- **模型路由**：`supports_images` 改为与实际路由同口径，不再被「来者不拒」provider 劫持；
+  坏值自愈改为按名称排序取认领者，消除跨进程路由漂移。
+- **工具结果折叠**：CLI trajectory 审计改在钩子折叠后记录，杜绝脱敏后密钥残留审计流。
+- **MCP stdio**：修复取消请求时 router 中 oneshot 永久泄漏；修复 register 与 EOF
+  mark_closed 的 TOCTOU 竞态（曾可导致请求空等 300s）。
+- **LLM 摘要用户意图保真**：预算不足时改为优先保留最近消息，修正此前反而丢弃最新消息
+  却标注「更早消息」的反向错误。
+
+**并发会话改动（一起提交）**
+- TUI/REPL 任务完成总结：共享轮次度量、总结内容契约与标记渲染，补齐 `chat_doc`/
+  `engine_adapter` 展示与测试。
+- 新增 `sinocode-evals` 复杂代码任务压测集（`stress_tasks`，6 个确定性用例）与
+  `run_stress` 入口，harness 增对应回归；补全此前缺失的模块实现使全量编译通过。
+
+### 质量门
+- `cargo fmt --all -- --check` / `cargo clippy`（改动 5 crate，`-D warnings`）全过。
+- `cargo test`（core/models/tools/evals/cli）全绿，0 failed；`check-wiring.ps1` 接线契约通过。
+
 ## [1.0.589] — 2026-11-20
 
 ### 修复：Windows 自动更新解包不再依赖 PowerShell 模块自动加载

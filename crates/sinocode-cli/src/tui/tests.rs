@@ -4697,6 +4697,68 @@ fn rebuild_and_display_skip_agent_injected_users() {
     );
 }
 
+/// 压缩续行提醒（post_compaction_continue_reminder 生成的「原始用户任务目标」文案）
+/// 不得被渲染成用户输入。新数据带 agent-injected 标记，旧会话按文本前缀兜底。
+#[test]
+fn post_compaction_reminder_never_renders_as_user() {
+    let reminder = "=== 原始用户任务目标 ===\n全面检查本项目并修复 bug\n\n\
+                    <system-reminder>\n你的对话上下文刚被自动压缩…\n</system-reminder>";
+    let mut app = test_app();
+    app.messages = vec![
+        sinocode_models::types::ChatMessage::user("真实用户输入"),
+        // 新会话：引擎注入标记
+        sinocode_models::types::ChatMessage::user_injected(reminder),
+        // 旧会话存量：无标记，靠文本前缀兜底识别
+        sinocode_models::types::ChatMessage::user(reminder),
+        sinocode_models::types::ChatMessage::assistant("真实回答"),
+    ];
+    let texts: Vec<String> = app
+        .display_messages()
+        .map(|m| m.content.as_text())
+        .collect();
+    assert_eq!(texts.len(), 2, "两条压缩提醒都应被展示层过滤");
+    assert!(texts.iter().any(|t| t == "真实用户输入"));
+    assert!(texts.iter().any(|t| t == "真实回答"));
+    assert!(
+        !texts.iter().any(|t| t.contains("原始用户任务目标")),
+        "压缩续行提醒泄漏成用户输入: {texts:?}"
+    );
+}
+
+/// 压缩发生时插入对话流的系统提示：落进 compaction_notices、随 MessagesSynced
+/// 存活、并在渲染文档里可见（用户报告的「压缩时/后无任何记录」）。
+#[test]
+fn compaction_notice_survives_sync_and_renders() {
+    let mut app = test_app();
+    app.messages
+        .push(sinocode_models::types::ChatMessage::user("旧问题"));
+    app.handle_app_event(AppEvent::CompactionNotice(
+        "⟳ 上下文已压缩：42 → 12 条消息".to_string(),
+    ));
+    assert_eq!(app.compaction_notices.len(), 1);
+    // 权威历史整体替换（压缩收尾）不应冲掉提示
+    app.handle_app_event(AppEvent::MessagesSynced(vec![
+        sinocode_models::types::ChatMessage::user("压缩后的问题"),
+    ]));
+    assert_eq!(
+        app.compaction_notices.len(),
+        1,
+        "MessagesSynced 整体替换 messages，压缩提示必须独立存活"
+    );
+
+    let doc = super::chat_doc::build(&app, 60);
+    let text = doc
+        .rows
+        .iter()
+        .map(|r| r.spans.iter().map(|s| s.text.as_ref()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.contains("上下文已压缩：42 → 12 条消息"),
+        "压缩提示应出现在对话区渲染行里: {text}"
+    );
+}
+
 /// 打开期间自动安装事件：装好写入底栏「已装」并清「仅可用」；同号视为无更新
 #[test]
 fn update_installed_sets_and_guards_same_version() {

@@ -731,12 +731,23 @@ impl ModelRouter {
                     }
                 }
             }
-            if let Some((name, _)) = self.providers.iter().find(|(n, p)| {
-                self.provider_claims_model(n, p, &healed)
-                    && !crate::provider_health::should_skip_provider(n)
-            }) {
+            // 与第零/一轮同口径：providers 是 HashMap，裸 iter().find() 的顺序
+            // 由 RandomState 决定，多个 provider 同时认领 healed 名时会跨进程/跨
+            // Router 实例漂移，导致同一坏值路由到不同网关、prompt cache 命名空间
+            // 反复冷启动。收集认领者按名称排序后取第一个。
+            let mut claimers: Vec<&String> = self
+                .providers
+                .iter()
+                .filter(|(n, p)| {
+                    self.provider_claims_model(n, p, &healed)
+                        && !crate::provider_health::should_skip_provider(n)
+                })
+                .map(|(n, _)| n)
+                .collect();
+            claimers.sort();
+            if let Some(name) = claimers.first() {
                 tracing::warn!("模型值 '{}' 带冗余提供商前缀，已归一为 '{}'", model, healed);
-                return Ok((name.clone(), healed));
+                return Ok(((*name).clone(), healed));
             }
         }
         Err(crate::error::ModelError::ApiError(format!(
@@ -1795,20 +1806,15 @@ impl ModelRouter {
         if model == AUTO_MODEL_SELECT {
             return Some(true);
         }
-        for provider in self.providers.values() {
-            if provider.is_model_available(model) {
-                return Some(provider.supports_images());
-            }
-        }
-        // `provider/model` 形式：按前缀定位提供商后查其图像能力
-        if let Some((prefix, bare_model)) = self.explicit_provider_prefix(model) {
-            if let Some(provider) = self.providers.get(prefix) {
-                if self.provider_claims_model(prefix, provider, bare_model) {
-                    return Some(provider.supports_images());
-                }
-            }
-        }
-        None
+        // 必须与真实路由（chat_with_model）同口径：先解析出实际会承接该模型的
+        // provider，再取其能力。旧实现按 HashMap 随机顺序遍历 providers，取首个
+        // is_model_available 命中的——available_models 为空的「来者不拒」provider
+        // 会劫持任意模型的能力答案，返回与实际路由不同的 provider 的 supports_images
+        // （既可能错，也可能跨进程漂移）。
+        let (provider_name, _) = self.find_provider_for_model(model).ok()?;
+        self.providers
+            .get(&provider_name)
+            .map(|provider| provider.supports_images())
     }
 
     /// 按模型值解析提供商（供 GUI 健康检查等外部调用方与路由共用同一套判定）。
@@ -2753,6 +2759,49 @@ mod tests {
         // 图像能力由 provider 配置决定，这里只验证前缀形式能解析到提供商（Some）而非 None
         assert!(router.supports_images("zhipu/glm-4.7").is_some());
         assert!(router.supports_images("scnet/glm-4.7").is_none());
+    }
+
+    /// 回归：`supports_images` 必须与真实路由同口径。显式 `provider/model`
+    /// 前缀指定的 provider，其图像能力不得被另一个「来者不拒」(available_models
+    /// 为空) 的 provider 劫持。旧实现按 HashMap 顺序取首个 is_model_available
+    /// 命中者，accept-all provider 会把带前缀的模型抢走，返回错误能力且跨进程漂移。
+    #[test]
+    fn test_supports_images_respects_explicit_prefix_over_accept_all() {
+        let mut router = ModelRouter::new();
+
+        // zhipu 显式声明 glm-4.7，且不支持图像。
+        let mut zhipu_cfg = ProviderConfig::openai("k1");
+        zhipu_cfg.available_models = vec!["glm-4.7".to_string()];
+        zhipu_cfg.supports_images = false;
+        router.add_provider(
+            "zhipu",
+            Arc::new(MockProvider::with_config(zhipu_cfg, "glm-4.7", "ok")),
+            None,
+        );
+
+        // agg 来者不拒（available_models 为空），且支持图像。
+        let mut agg_cfg = ProviderConfig::openai("k2");
+        agg_cfg.available_models.clear();
+        agg_cfg.supports_images = true;
+        router.add_provider(
+            "agg",
+            Arc::new(MockProvider::with_config(agg_cfg, "any", "ok")),
+            None,
+        );
+
+        // 显式前缀必须路由到 zhipu，能力为 false；不得被 agg 的 true 劫持。
+        assert_eq!(
+            router.supports_images("zhipu/glm-4.7"),
+            Some(false),
+            "显式前缀的能力应取自实际路由的 provider，而非 accept-all provider"
+        );
+        // 真实路由也应落到 zhipu，证明两者同口径。
+        assert_eq!(
+            router
+                .resolve_provider_for_model("zhipu/glm-4.7")
+                .map(|(p, _)| p),
+            Some("zhipu".to_string())
+        );
     }
 
     /// 测试：裸模型名（旧配置）仍按全串匹配路由；前缀未注册、前缀提供商

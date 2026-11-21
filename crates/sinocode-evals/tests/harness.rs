@@ -3,6 +3,7 @@
 // =============================================================================
 
 use serde_json::json;
+use sinocode_evals::stress_tasks::stress_suite;
 use sinocode_evals::tasks::{create_then_read_case, offline_suite};
 use sinocode_evals::{run_case, run_suite, EvalCase, Expectations, ScriptedToolCall, ScriptedTurn};
 use std::io::Cursor;
@@ -171,4 +172,32 @@ async fn runner_error_is_isolated_to_single_case() {
         broken_outcome.error.is_some(),
         "失败原因应记录在 error 字段"
     );
+}
+
+/// 6) 复杂代码任务压测集全部跑通（多文件编排/冲突恢复/门禁/批量编辑/同批去重）
+#[tokio::test]
+async fn stress_suite_passes() {
+    let cases = stress_suite();
+    assert_eq!(cases.len(), 6, "压测集应含 6 个复杂用例");
+
+    let report = run_suite(&cases).await;
+    assert!(
+        report.all_passed(),
+        "复杂任务压测集应全部通过:\n{}",
+        report.to_markdown()
+    );
+    assert_eq!(report.success_rate, 1.0);
+
+    for outcome in &report.cases {
+        assert!(
+            outcome.metrics.steps >= 1,
+            "{} 应有推理步数",
+            outcome.case_id
+        );
+        assert!(
+            outcome.metrics.total_tokens > 0,
+            "{} 应有 token 统计",
+            outcome.case_id
+        );
+    }
 }

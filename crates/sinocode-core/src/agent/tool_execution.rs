@@ -1918,25 +1918,10 @@ impl AgentLoop {
                     }
 
                     // ---- 执行结果处理（tool_elapsed_ms 为 Phase 2 实测墙钟） ----
-                    let tool_success = result.as_ref().is_ok_and(|r| r.success);
-                    if let Some(sid) = &self.session_id {
-                        let tool_err = if tool_success {
-                            String::new()
-                        } else {
-                            result
-                                .as_ref()
-                                .ok()
-                                .and_then(|r| r.error.clone())
-                                .unwrap_or_else(|| "工具执行失败".to_string())
-                        };
-                        crate::trajectory::record_tool_call(
-                            sid,
-                            &tool_name,
-                            tool_elapsed_ms,
-                            tool_success,
-                            &tool_err,
-                        );
-                    }
+                    // 注意：trajectory 审计记录必须在 apply_tool_result_hooks 之后
+                    // 写入（见下方 Ok 分支），保证审计看到的 success/error 与模型、
+                    // UI 一致。钩子可改写 error（脱敏）或翻转 is_error，若在此处
+                    // 用折叠前的结果记账，会让密钥留在审计流 / 成功状态不一致。
                     match result {
                         Ok(mut exec_result) => {
                             // 异步工具占位：与 GUI `finalize_tool_call` 共用同一实现
@@ -1954,6 +1939,26 @@ impl AgentLoop {
                             let exec_result = self
                                 .apply_tool_result_hooks(&tool_name, &args, exec_result)
                                 .await;
+
+                            // 审计轨迹在折叠后写入：success/error 取钩子改写后的值，
+                            // 与下方消息 / ToolExecuted / 日志完全同口径。
+                            if let Some(sid) = &self.session_id {
+                                let tool_err = if exec_result.success {
+                                    String::new()
+                                } else {
+                                    exec_result
+                                        .error
+                                        .clone()
+                                        .unwrap_or_else(|| "工具执行失败".to_string())
+                                };
+                                crate::trajectory::record_tool_call(
+                                    sid,
+                                    &tool_name,
+                                    tool_elapsed_ms,
+                                    exec_result.success,
+                                    &tool_err,
+                                );
+                            }
 
                             let success = exec_result.success;
                             let error_msg = exec_result.error.clone();
@@ -2066,6 +2071,16 @@ impl AgentLoop {
                         }
                         Err(e) => {
                             let err_reason = format!("{}", e);
+                            // 执行器直接报错（无结果可折叠）：按失败记账，口径与折叠后一致。
+                            if let Some(sid) = &self.session_id {
+                                crate::trajectory::record_tool_call(
+                                    sid,
+                                    &tool_name,
+                                    tool_elapsed_ms,
+                                    false,
+                                    &err_reason,
+                                );
+                            }
                             // 记账与 GUI 共用：断路器 / 连续失败 / 冷却 / 写熔断 / 失败方案
                             self.record_tool_outcome(
                                 &tc.id,

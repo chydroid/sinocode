@@ -188,7 +188,11 @@ pub fn project_messages_with_edits(
                     if is_tool_result || has_tool_calls {
                         let mut msg = msg;
                         msg.content = MessageContent::text(CONTEXT_EDIT_PLACEHOLDER);
-                        msg.tool_calls = None;
+                        // 必须保留 assistant 的 tool_calls：紧随其后的 tool 结果
+                        // 仍以 tool_call_id 指向它，清掉会让该结果变成孤儿工具消息
+                        // → provider 校验失败（OpenAI/Anthropic 要求每个 tool 结果
+                        //   都有对应的 assistant tool_call）。请求历史里的 tool_calls
+                        //   只是历史记录，不会触发二次执行。
                         out.push(msg);
                     } else {
                         // 真删除：不进入模型上下文
@@ -379,10 +383,11 @@ mod tests {
         let out = project_messages_with_edits(messages, &edits);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].content.as_text(), CONTEXT_EDIT_PLACEHOLDER);
-        assert!(
-            out[0].tool_calls.is_none(),
-            "占位符消息不应再携带 tool_calls（避免 provider 二次解析）"
-        );
+        // 必须保留 tool_calls：其后的 tool 结果以 tool_call_id=c1 指向它，
+        // 清掉会让 tool 结果变成孤儿消息 → provider 拒绝整个请求。
+        let calls = out[0].tool_calls.as_ref().expect("占位符须保留 tool_calls");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "c1");
         assert_eq!(out[1].tool_call_id.as_deref(), Some("c1"));
     }
 

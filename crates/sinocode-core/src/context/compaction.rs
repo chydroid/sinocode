@@ -702,7 +702,14 @@ pub fn truncate_with_head_tail(
 pub(super) fn soft_trim_tool_output(content: &str) -> String {
     let head_bytes = content_char_boundary(content, MICROCOMPACT_SOFT_HEAD);
     let tail_slice = tail_str_boundary(content, MICROCOMPACT_SOFT_TAIL);
-    let truncated = content.len().saturating_sub(head_bytes + tail_slice.len());
+    // 入口阈值 2000 < head+tail(3072)：2KB-3KB 的输出若各自取满 1536 会头尾
+    // 重叠——中段被拼出两次（破坏 JSON/代码结构），且 truncated 被
+    // saturating_sub 压成 0，误报「中间 0 字节已省略」。此时没有可省略的中段，
+    // 直接原样返回；真正需要裁剪（>= 3072 字节）时行为与旧实现一致。
+    if head_bytes + tail_slice.len() >= content.len() {
+        return content.to_string();
+    }
+    let truncated = content.len() - head_bytes - tail_slice.len();
     format!(
         "{}\n\n... [中间 {} 字节已省略，保留头尾各 {} 字节] ...\n\n{}",
         &content[..head_bytes],

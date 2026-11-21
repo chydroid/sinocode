@@ -55,11 +55,18 @@ impl ResponseRouter {
 
     /// 注册一个在途请求；返回它专属的响应接收端。
     pub async fn register(&self, id: u64) -> Result<oneshot::Receiver<ReaderMessage>, String> {
-        if let Some(reason) = self.closed.lock().await.as_ref() {
+        // 全程持有 closed 锁，与 mark_closed 保持一致的锁顺序（closed → pending），
+        // 消除 TOCTOU：旧实现先释放 closed 锁再取 pending 锁，reader 可能恰好在
+        // 两者之间 mark_closed（设 closed + drain pending），使本次 insert 的 tx
+        // 错过 Closed 广播、调用方空等 300s。这里把 closed 检查与 pending 插入
+        // 放在同一临界区：若传输关闭则预先返回错误，绝不留下无主在途条目。
+        let closed = self.closed.lock().await;
+        if let Some(reason) = closed.as_ref() {
             return Err(reason.clone());
         }
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
+        drop(closed);
         Ok(rx)
     }
 

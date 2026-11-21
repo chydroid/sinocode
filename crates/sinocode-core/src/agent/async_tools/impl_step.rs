@@ -1215,7 +1215,9 @@ impl AgentLoop {
                          请基于摘要和最近的工具结果继续执行；摘要中若有挂起的工作项，请先完成。\n</system-reminder>",
                         progress_summary
                     );
-                    self.messages.push(ChatMessage::user(continue_msg));
+                    // 引擎注入的压缩续行提示：user 角色照常进入 provider prompt，
+                    // 但带 agent-injected 标记让前端展示层过滤（否则被渲染成用户气泡）。
+                    self.messages.push(ChatMessage::user_injected(continue_msg));
                 }
             }
 
@@ -1968,7 +1970,9 @@ impl AgentLoop {
                 &compacted_summary_text,
                 &progress_summary,
             );
-            self.messages.push(ChatMessage::user(forced_continue_msg));
+            // 引擎注入的压缩续行提示（user_injected：进 prompt 但不渲染成用户气泡）
+            self.messages
+                .push(ChatMessage::user_injected(forced_continue_msg));
             self.state.compaction_tolerance_remaining = if already_concluded { 0 } else { 3 };
             self.stop_reminder_injected = false;
 
@@ -2084,16 +2088,19 @@ impl AgentLoop {
                 true
             }
             Ok((false, _llm_usage)) => {
-                // LLM 未真正执行（无对话/调用失败降级），内部已重建为规则压缩结果
-                warn!("LLM 摘要压缩未执行（降级为规则关键词压缩），同步其压缩结果");
-                let compacted = self.context.compacted_messages();
-                if !compacted.is_empty() {
-                    // 压缩只换掉历史头部：尾部未改动的消息必须继承原 id，否则
-                    // 同一条消息在压缩前后会拿到不同 id（P3 稳定 id 迁移）。
-                    let mut compacted = compacted;
-                    crate::session_store::carry_over_message_ids(&self.messages, &mut compacted);
-                    self.messages = compacted;
-                }
+                // LLM 未真正执行（无对话/调用失败/空响应/length 截断降级）。
+                //
+                // 关键：compact_with_llm 的所有 Ok(false) 早返回都**没有**重建
+                // builder 或 compacted_keep（只有成功路径 3351 的
+                // finalize_llm_compaction 才重建）。此前的实现误信「内部已重建」
+                // 的注释，把 self.messages 赋成 compacted_messages()——那只是
+                // builder 里的配置消息 + 上次压缩残留，会把本次会话的真实对话
+                // 历史整体丢弃；随后 auto_compact 又基于被破坏的历史运行，无法恢复。
+                //
+                // 正确做法：此处不动 self.messages，直接返回 false，交由下方
+                // `if !llm_compact_success` 用**完好**的原始历史调用 auto_compact
+                // 做规则压缩降级（auto_compact 内部会重建 builder）。与 Err 分支同口径。
+                warn!("LLM 摘要压缩未执行（降级为规则关键词压缩），用原始历史做规则压缩");
                 false
             }
             Err(e) => {
@@ -2237,7 +2244,10 @@ impl AgentLoop {
             &compacted_summary_text,
             &progress_summary_before,
         );
-        self.messages.push(ChatMessage::user(forced_continue_msg));
+        // 引擎注入的压缩续行提示（user_injected：进 prompt 但不渲染成用户气泡；
+        // 用户实际报告的「压缩后『原始用户任务目标』被渲染成用户输入」即此处泄漏）。
+        self.messages
+            .push(ChatMessage::user_injected(forced_continue_msg));
 
         // R21-FIX-003: 压缩后增加 3 次"额外容忍次数"——在此期间 should_continue 的
         // stop_reminder 检查被豁免，给 LLM 足够机会回忆起挂起任务并继续工作。

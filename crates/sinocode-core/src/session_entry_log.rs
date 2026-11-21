@@ -585,7 +585,16 @@ impl SessionEntryLog {
         self.active_path()
             .iter()
             .filter_map(|entry| match entry {
-                SessionEntry::Message(msg) => chat_message_from_value(&msg.message),
+                SessionEntry::Message(msg_entry) => {
+                    let mut msg = chat_message_from_value(&msg_entry.message)?;
+                    // 与 project_messages 同口径：Pi 形状 / 老 JSONL 的 message
+                    // 对象可能没有 id，用条目 id 回填，避免 meta 导入路径
+                    // （to_session_data 的 has_meta 分支）把稳定 id 丢掉。
+                    if msg.id.is_none() && !msg_entry.base.id.is_empty() {
+                        msg.id = Some(msg_entry.base.id.clone());
+                    }
+                    Some(msg)
+                }
                 _ => None,
             })
             .collect()
@@ -1448,6 +1457,39 @@ mod tests {
         assert_eq!(after.len(), 1, "按稳定 id 的删除必须生效");
         assert_eq!(after[0].id.as_deref(), Some("stable-2"));
         assert_eq!(after[0].content.as_text(), "B");
+    }
+
+    /// 回归：meta 导入路径（to_session_data 的 has_meta 分支）用 raw_active_messages
+    /// 取原始历史。message 对象没有 id 时（Pi 形状 / 老 JSONL），必须用条目 id
+    /// 回填，否则导出→导入→导出不再幂等，context_edit 的稳定 id 锚点也随之丢失。
+    #[test]
+    fn meta_import_backfills_message_id_from_entry_id() {
+        // 两条 message 条目：message 对象均无 id，但条目 id 为 stable-1/stable-2。
+        let first = message_entry("stable-1", None, "user", "A");
+        let second = message_entry("stable-2", Some("stable-1"), "assistant", "B");
+        let log = SessionEntryLog::from_entries(header(), vec![first, second]);
+        let jsonl = log.to_jsonl().unwrap();
+        let (parsed, _meta) = SessionEntryLog::parse(&jsonl).unwrap();
+
+        // 无 meta 时走 project_messages，已有回填（基线）。
+        let projected = parsed.projected_messages();
+        assert_eq!(projected[0].id.as_deref(), Some("stable-1"));
+
+        // 有 meta 时走 raw_active_messages —— 旧实现在此丢掉条目 id。
+        // meta 参数是已解包的 meta.data（见 parse()），不是带 data 键的外壳。
+        let mut meta_data = serde_json::to_value(parsed.to_session_data(None).unwrap()).unwrap();
+        if let Some(obj) = meta_data.as_object_mut() {
+            obj.remove("messages");
+        }
+        let data = parsed.to_session_data(Some(meta_data)).unwrap();
+
+        assert_eq!(data.messages.len(), 2);
+        assert_eq!(
+            data.messages[0].id.as_deref(),
+            Some("stable-1"),
+            "meta 导入必须用条目 id 回填无 id 的 message"
+        );
+        assert_eq!(data.messages[1].id.as_deref(), Some("stable-2"));
     }
 
     #[test]

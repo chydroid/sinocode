@@ -341,11 +341,20 @@ async fn handle_event(
         AgentStreamEvent::CommandOutput { stream_type, line } => {
             let _ = tx.send(AppEvent::ToolOutputDelta { stream_type, line });
         }
-        AgentStreamEvent::CompactionPerformed { .. } => {
+        AgentStreamEvent::CompactionPerformed {
+            messages_before,
+            messages_after,
+            ..
+        } => {
             // B5 全量复查：core 的 source 是 600 字截断快照，且 MessagesSynced
-            // 到来时还会再做一次前缀比对会重复归档。改为只置一个标志，由
-            // MessagesSynced 统一发一次归档（避免双重 + 首轮误归档）。
+            // 到来时还会再做一次前缀比对会重复归档。归档标志仍由 MessagesSynced
+            // 统一处理（避免双重 + 首轮误归档）。
             *compacted = true;
+            // 压缩提示独立于归档：即使归档前缀为空，也要在对话流留下可见的一行。
+            // 落到 App.compaction_notices，不随 MessagesSynced 整体替换丢失。
+            let _ = tx.send(AppEvent::CompactionNotice(format!(
+                "⟳ 上下文已压缩：{messages_before} → {messages_after} 条消息"
+            )));
         }
         AgentStreamEvent::MessagesSynced {
             messages: new_history,

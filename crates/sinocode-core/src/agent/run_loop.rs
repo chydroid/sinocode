@@ -198,6 +198,10 @@ impl AgentLoop {
             || t.starts_with("[分支摘要]")
             || t.starts_with("<prepare-next-turn-context>")
             || t.starts_with("[Text Loop Recovery]")
+            // 压缩续行提醒（post_compaction_continue_reminder）：旧会话存量消息
+            // 没有 agent-injected 标记，按文本前缀兜底，避免被渲染成用户输入。
+            || t.starts_with("=== 原始用户任务目标 ===")
+            || t.starts_with("<system-reminder>")
     }
 
     /// 向上回溯，找出"继续"背后真正的用户目标任务。
@@ -762,11 +766,12 @@ impl AgentLoop {
         // consecutive_no_content_iterations 依赖"工具名+完整参数"签名，模型只要
         // 换文件/换行范围就被判为"正常进展"并清零计数；本守卫改判"本轮是否真的
         // 产生实质产出"，因此换参数的伪进展无法绕过。
-        // 达阈值一半时注入收敛提示（可恢复，nudge 后计数继续累积），达阈值硬停。
+        // 分两阶段注入收敛提示（half=先交付结论+决策，3/4=按决策行动），计数继续
+        // 累积不复位，达阈值硬停。阶段推进由 low_output_nudge_checkpoint 决定。
         let max_low_output_iterations = self.config.max_low_output_iterations;
         let max_low_output_enabled = max_low_output_iterations > 0;
         let mut low_output_iterations: u64 = 0;
-        let mut low_output_nudge_done = false;
+        let mut low_output_nudge_stage: u8 = 0;
         // §9-5：轮次边界触发标志。true 表示当前迭代的工具结果已落地，
         // 进入 BuildingPrompt 时须触发一次 PrepareNextTurn（对齐 Pi `lastCompletedTurn`
         // 语义：assistant+工具结果之后、下一次 provider 请求前），触发后清零。
@@ -816,7 +821,7 @@ impl AgentLoop {
                 adaptive_nudge_done = false;
                 adaptive_nudge_count = 0;
                 low_output_iterations = 0;
-                low_output_nudge_done = false;
+                low_output_nudge_stage = 0;
             }
 
             // QueuedMessages: 迭代边界消费用户补充消息（steering），
@@ -1343,12 +1348,12 @@ impl AgentLoop {
                                 .all(|(name, _)| is_wait_polling_tool(name));
                         if iter_polling_only {
                             low_output_iterations = 0;
-                            low_output_nudge_done = false;
+                            low_output_nudge_stage = 0;
                         } else if is_low_output_iteration(&iter_tools, content_chars) {
                             low_output_iterations += 1;
                         } else {
                             low_output_iterations = 0;
-                            low_output_nudge_done = false;
+                            low_output_nudge_stage = 0;
                         }
 
                         // 硬停：已给过一次收敛提示仍连续只读空转 → 判定为打转
@@ -1360,7 +1365,7 @@ impl AgentLoop {
                             // 先尝试切换备用模型（排障兜底），失败才真正止损
                             if self.try_model_recovery(&reason).await {
                                 low_output_iterations = 0;
-                                low_output_nudge_done = false;
+                                low_output_nudge_stage = 0;
                                 continue;
                             }
                             warn!(
@@ -1390,34 +1395,38 @@ impl AgentLoop {
                             ));
                         }
 
-                        // 自适应收敛提示：达阈值一半时给模型一次自纠机会
-                        if let Some(nudge_at) = adaptive_stall_nudge_should_fire(
-                            true,
-                            low_output_iterations,
+                        // 分阶段收敛提示（2026-11-20 18:01 GUI 会话立项）：
+                        // 旧文案把"列结论"和"直接改代码"并列，缺决策门，模型据此
+                        // 在 18:23 试修 B1、18:38 又回滚，多耗约 15 分钟。现在
+                        // stage 0 只要求交付结论 + 明确决策（本轮禁止改文件），
+                        // stage 1 才要求按决策行动或收尾，两者不混在一条提示里。
+                        if let Some(nudge_at) = low_output_nudge_checkpoint(
                             max_low_output_iterations,
-                            low_output_nudge_done,
+                            low_output_nudge_stage,
                         ) {
-                            low_output_nudge_done = true;
-                            let nudge = format!(
-                                "（系统提示）你已连续 {} 轮只做只读探索：既未修改任何文件，\
-                                 也未向用户输出实质内容。请立即停止重复读取和重复推导——\
-                                 先把已确认的问题、结论一次性完整列出交给用户；\
-                                 若确实需要动手改代码，就基于现有信息直接开始修改；\
-                                 若只需分析，就直接给出最终结论并结束。",
-                                nudge_at
-                            );
-                            self.messages.push(ChatMessage::user(&nudge));
-                            let _ = self
-                                .event_tx
-                                .send(AgentStreamEvent::Warning(format!(
-                                    "识别到模型连续 {} 轮只读探索且无实质产出，已注入收敛提示请其整理结论并推进。",
-                                    nudge_at
-                                )))
-                                .await;
-                            info!(
-                                "低产出空转守卫：连续低产出迭代达 {}，已注入收敛提示（累计 {}）",
-                                nudge_at, low_output_iterations
-                            );
+                            if low_output_iterations >= nudge_at {
+                                let stage = low_output_nudge_stage;
+                                let nudge = build_low_output_nudge(stage, nudge_at);
+                                // 以 system 角色注入：user 角色会被 resolve_root_task_goal
+                                // 当作"最近一条用户指令"回溯成继续包装器的目标（详见
+                                // 上方 adaptive 进度检查 nudge 的同款注释）。
+                                self.messages.push(ChatMessage::system(&nudge));
+                                low_output_nudge_stage = low_output_nudge_stage.saturating_add(1);
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentStreamEvent::Warning(format!(
+                                        "识别到模型连续 {} 轮只读探索且无实质产出，已注入第 {} 阶段收敛提示（先交付结论并决策，再按决策行动）。",
+                                        nudge_at,
+                                        stage + 1
+                                    )))
+                                    .await;
+                                info!(
+                                    "低产出空转守卫：连续低产出迭代达 {}，已注入第 {} 阶段收敛提示（累计 {}）",
+                                    nudge_at,
+                                    stage + 1,
+                                    low_output_iterations
+                                );
+                            }
                         }
                     }
                     info!("Inferring 步骤完成，当前状态={:?}", self.state.state);

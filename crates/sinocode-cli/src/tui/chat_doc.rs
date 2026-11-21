@@ -128,6 +128,19 @@ pub(super) fn build_archived(app: &App, width: usize) -> ChatDocument {
         );
         display_idx += 1;
     }
+    // 上下文压缩提示：排在归档旧消息之后、实时消息之前（压缩发生的时点）。
+    // 只渲染成暗色系统行，不带卡片/用户下标——不影响实时段 msg_index_base。
+    for notice in &app.compaction_notices {
+        if !lines.is_empty() {
+            lines.push(CachedRow::empty());
+        }
+        lines.push(CachedRow::styled(
+            Style::default()
+                .fg(app.theme.muted)
+                .add_modifier(Modifier::ITALIC),
+            format!("  {notice}"),
+        ));
+    }
     finish_document(lines, card_rows, prompt_rows, width)
 }
 

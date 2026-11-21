@@ -149,6 +149,12 @@ pub(crate) enum AppEvent {
     /// App 追加到 `archived_messages`，渲染层排在 `messages` 之前——压缩只让
     /// 模型忘掉旧上下文，用户在对话区仍能上滚看到完整聊天记录。
     MessagesArchived(Vec<ChatMessage>),
+    /// 上下文压缩发生的提示（消息数变化），以系统提示行插入对话流压缩点。
+    ///
+    /// 与 [`AppEvent::MessagesArchived`] 分开：后者只在归档前缀非空时才有内容，
+    /// 且归档排在对话最前；本事件保证每次压缩都在对话流里留下可见的一行，
+    /// 落进 `compaction_notices`（不随 `MessagesSynced` 整体替换而丢失）。
+    CompactionNotice(String),
     /// 本地斜杠命令的异步结果（保存/列表/撤销/诊断等），以系统通知入对话
     CommandNotice(String),
     /// 打开期间周期检查已自动安装（staging 完成）：底栏提示「已装·重启可应用」，
@@ -313,6 +319,10 @@ struct ChatCacheKey {
     /// 消息摘要：(条数, 字节摘要, 末条)。字节摘要 = 实时段全量 + 归档段末条
     /// （归档只增不改，见 `chat_doc::messages_signature`）。
     messages: (usize, usize, Option<(String, usize)>),
+    /// 压缩提示条数：提示只增不改，条数变化即需重建对话区（含归档段）。
+    /// 不并入 `messages`——后者同时喂给 `LiveHistoryKey`，提示不该让实时
+    /// 历史段重跑 markdown。
+    compaction_notices: usize,
     /// 卡片摘要：(条数, 完成数, 成功数, 参数总长, 结果总长, diff 总长, 耗时之和,
     /// 行号之和, 增删统计之和)
     ///
@@ -390,7 +400,7 @@ struct ChatCache {
     /// 归档段签名：(条数, 末条文本长度, 宽度)
     ///
     /// 归档只增不改，条数 + 末条长度足以检测追加；宽度变化要重折行。
-    archived_key: (usize, usize, u16),
+    archived_key: (usize, usize, usize, u16),
     /// 归档段展示消息条数（只数 user/assistant；实时段卡片下标基准）
     archived_count: usize,
     /// 实时段历史部分的构建缓存（新消息 / 卡片更新 / 换宽度才重建）
@@ -542,6 +552,13 @@ pub struct App {
     /// 裁掉的是 `messages` 的前缀，归档追加在展示序列之前，保留段的行号
     /// 与工具卡片下标因此完全不变（滚动位置也不会跳）。
     archived_messages: Vec<ChatMessage>,
+    /// 上下文压缩提示（只增不减，随会话存在）：每次压缩在对话流压缩点插入
+    /// 一行系统提示（如「⟳ 上下文已压缩：42 → 12 条消息」）。
+    ///
+    /// 独立于 `messages`：`MessagesSynced` 会用权威历史整体替换 `messages`，
+    /// 提示放那里会被冲掉；放进这里由渲染层合成，用户上滚时能看见压缩记录。
+    /// 换会话/清屏时清空，与 `archived_messages` 同步。
+    compaction_notices: Vec<String>,
     /// 增量消息签名备忘（方案 1）：缓存 `live_bytes` 求和，流式每帧 O(1) 命中。
     /// `RefCell` 内部可变：`render_chat_area` 只持 `&App` 的 debug_assert 核对
     /// 也走同一份缓存（只读路径无互斥，受 RefCell 借用检查保护）。
@@ -1057,6 +1074,7 @@ impl App {
             cursor_position: 0,
             messages: Vec::new(),
             archived_messages: Vec::new(),
+            compaction_notices: Vec::new(),
             sig_memo: RefCell::new(MsgSigMemo::default()),
             // 引擎归一 B4：缓存路由键由 core `AgentLoop::prompt_cache_key()`
             // 按 session_id 生成（同会话稳定），不再由 TUI 自己生成。
@@ -1146,6 +1164,7 @@ impl App {
             chat_cache: ChatCache {
                 key: ChatCacheKey {
                     messages: (0, 0, None),
+                    compaction_notices: 0,
                     cards: (0, 0, 0, 0, 0, 0, 0, 0, 0),
                     preview: (0, 0, 0),
                     expanded: (0, 0),
@@ -1173,7 +1192,7 @@ impl App {
                     card_rows: Vec::new(),
                     prompt_rows: Vec::new(),
                 },
-                archived_key: (0, 0, 0),
+                archived_key: (0, 0, 0, 0),
                 archived_count: 0,
                 live_history: chat_doc::ChatDocument {
                     rows: Vec::new(),
@@ -2571,6 +2590,9 @@ impl App {
                 .last()
                 .map(|m| m.content.text_len())
                 .unwrap_or(0),
+            // 压缩提示条数入键：即使归档前缀为空（首轮即压缩），新增提示也要
+            // 让归档段重建，否则那一行永远不出现（用户报告的「压缩无记录」）。
+            self.compaction_notices.len(),
             width,
         );
         let archived_changed = self.chat_cache.archived_key != archived_key;
@@ -2716,6 +2738,7 @@ impl App {
     fn chat_cache_key(&self, width: u16) -> ChatCacheKey {
         ChatCacheKey {
             messages: self.message_sig(),
+            compaction_notices: self.compaction_notices.len(),
             cards: card_signature(&self.tool_calls),
             preview: preview_signature(&self.stream_tool_preview),
             expanded: (
@@ -3778,6 +3801,7 @@ impl App {
         self.messages.clear();
         self.sig_memo.borrow_mut().valid = false;
         self.archived_messages.clear();
+        self.compaction_notices.clear();
         self.current_output.clear();
         self.tool_calls.clear();
         self.focused_card = None;
@@ -4085,6 +4109,11 @@ impl App {
                 // 展示下标与滚动位置都不动。
                 self.archived_messages.extend(dropped);
             }
+            AppEvent::CompactionNotice(text) => {
+                // 压缩提示独立保存：MessagesSynced 会整体替换 messages，放那里
+                // 会被冲掉。渲染层把它插在归档段与实时段之间（压缩发生的时点）。
+                self.compaction_notices.push(text);
+            }
             AppEvent::CommandNotice(text) => {
                 self.push_notice(&text);
             }
@@ -4125,8 +4154,9 @@ impl App {
             } => {
                 self.messages = messages;
                 self.sig_memo.borrow_mut().valid = false;
-                // 换会话 = 换整套展示历史：上一个会话的压缩归档不能带进来
+                // 换会话 = 换整套展示历史：上一个会话的压缩归档/提示不能带进来
                 self.archived_messages.clear();
+                self.compaction_notices.clear();
                 // 任务清单快照同样属于上一个会话；本会话下次 todo_write 会重灌
                 self.task_steps.clear();
                 self.task_current = 0;
@@ -4193,6 +4223,7 @@ impl App {
                 self.messages = messages;
                 self.sig_memo.borrow_mut().valid = false;
                 self.archived_messages.clear();
+                self.compaction_notices.clear();
                 self.task_steps.clear();
                 self.task_current = 0;
                 self.rebuild_tool_cards_from_messages();

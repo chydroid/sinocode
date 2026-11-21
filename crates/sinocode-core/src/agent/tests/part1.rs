@@ -867,6 +867,102 @@ fn test_find_readonly_churn() {
     );
 }
 
+/// 回归（2026-11-20 18:01 GUI 会话）：模型在 12+ 个文件间轮换，同一文件
+/// step_infer.rs 累计被读 15 次，但任意 24 条窗口内最多只有 5 次——旧窗口
+/// 下 churn 检测全程沉默，直到 32 轮低产出 nudge 才被拦住。窗口扩到 48 后，
+/// 跨度 36 条的 6 次重读必须能命中；仅取最后 24 条仍不命中（证明旧口径漏检）。
+#[test]
+fn test_find_readonly_churn_interleaved_rotation_wide_window() {
+    let sig = |name: &str, target: &str| format!("{}:{}", name, target);
+    let readonly = |name: &str| name == "read_file" || name == "read_file_lines";
+
+    let mut sigs: Vec<String> = Vec::new();
+    for i in 0..READ_ONLY_CHURN_THRESHOLD {
+        sigs.push(sig("read_file", "e:/a/step_infer.rs"));
+        for j in 0..5 {
+            sigs.push(sig("read_file", &format!("e:/a/other{}_{}.rs", i, j)));
+        }
+    }
+    assert_eq!(sigs.len(), READ_ONLY_CHURN_THRESHOLD * 6);
+    assert!(find_readonly_churn(&sigs, readonly).is_some());
+
+    let tail: Vec<String> = sigs[sigs.len() - 24..].to_vec();
+    assert_eq!(find_readonly_churn(&tail, readonly), None);
+}
+
+/// 回归（2026-11-20 GUI 会话 B2）：缓存观测口径必须用实际路由 provider。
+///
+/// 场景：默认 provider 是 OpenAI，路由实际选中 Anthropic provider。若观测沿用
+/// 默认 provider 的协议类型，`billable_input_tokens` 分母会少算 cache_read /
+/// cache_creation，命中率被系统性算低。验证优先级：
+/// 响应后实际 provider > 请求前预选 provider > 默认 provider。
+#[test]
+fn test_resolve_cache_observation_provider_uses_actual_route() {
+    use sinocode_models::router::ModelRouter;
+
+    struct AnthropicMock {
+        config: ProviderConfig,
+    }
+    #[async_trait::async_trait]
+    impl ModelProvider for AnthropicMock {
+        async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
+            unreachable!("本测试只解析 provider 引用，不发起推理")
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::Anthropic
+        }
+        fn config(&self) -> &ProviderConfig {
+            &self.config
+        }
+    }
+
+    let agent = create_test_agent(MockProvider::new()); // 默认 provider = OpenAI
+    let mut router = ModelRouter::new();
+    let anthropic: Arc<dyn ModelProvider> = Arc::new(AnthropicMock {
+        config: ProviderConfig::anthropic("k"),
+    });
+    router.add_provider("anthropic", anthropic, None);
+
+    // 响应后实际 provider（回退已写入 to_provider）优先
+    let p = agent.resolve_cache_observation_provider(&router, Some("anthropic"), None);
+    assert_eq!(p.provider_type(), ProviderType::Anthropic);
+
+    // 响应后为空 → 请求前预选 provider
+    let p = agent.resolve_cache_observation_provider(&router, None, Some("anthropic"));
+    assert_eq!(p.provider_type(), ProviderType::Anthropic);
+
+    // 两者都无 → 默认 provider（直连分支口径，OpenAI）
+    let p = agent.resolve_cache_observation_provider(&router, None, None);
+    assert_eq!(p.provider_type(), ProviderType::OpenAI);
+}
+
+/// 低产出空转的分阶段收敛提示检查点。
+#[test]
+fn test_low_output_nudge_checkpoint_stages() {
+    assert_eq!(low_output_nudge_checkpoint(64, 0), Some(32));
+    assert_eq!(low_output_nudge_checkpoint(64, 1), Some(48));
+    assert_eq!(low_output_nudge_checkpoint(64, 2), None);
+    assert_eq!(low_output_nudge_checkpoint(8, 0), Some(4));
+    assert_eq!(low_output_nudge_checkpoint(8, 1), Some(6));
+    assert_eq!(low_output_nudge_checkpoint(1, 0), None);
+}
+
+/// 决策门文案：stage 0 必须先交付结论+明确决策且本轮禁止改文件；
+/// stage 1 才要求兑现决策，不得再回到只读探查。
+#[test]
+fn test_build_low_output_nudge_has_decision_gate() {
+    let first = build_low_output_nudge(0, 32);
+    assert!(first.contains("本轮不要修改文件"));
+    assert!(first.contains("明确声明你的决定"));
+    assert!(first.contains("已确认") && first.contains("未确认"));
+    assert!(first.contains("file:line"));
+
+    let second = build_low_output_nudge(1, 48);
+    assert!(second.contains("立即动手") || second.contains("输出最终报告并停止"));
+    assert!(second.contains("不得回到只读探查"));
+    assert!(!second.contains("本轮不要修改文件"));
+}
+
 /// 回归测试：run_command 旗标/路径变体轮换必须聚合到命令族（2026-11-16 01:01
 /// 会话回归）。run_command 在 registry 里是 High 风险（is_readonly=false），
 /// 此前被 churn 的只读门整体排除，git diff 变体轮换 48 轮全程零告警。
@@ -5125,5 +5221,90 @@ async fn test_process_tool_calls_keeps_index_alignment_when_sandbox_asks() {
     assert!(
         agent.pending_permission_denied.is_empty(),
         "终结后必须清空队列，避免跨轮累积"
+    );
+}
+
+// =============================================================================
+// B1 回归：路由分支（GUI/TUI 生产主路径）必须注入用户开启的 extended_thinking
+// =============================================================================
+
+/// 回归 2026-11-20 GUI 会话发现的 B1：直连分支与子代理单轮都会注入
+/// extended_thinking，唯独路由主路径（GUI/TUI 都装 router）遗漏，导致用户
+/// 显式开启的 thinking 配置在生产路径始终不生效。
+///
+/// 关键校验点：能力判断必须用 route() 实际选出的 provider，而不是启动期默认
+/// provider——且用户显式选模型时 find_provider_for_model 成功路径不写
+/// last_route_info，所以这里从 route() 的返回值取 provider 名。
+#[tokio::test]
+async fn test_route_branch_injects_extended_thinking_from_actual_provider() {
+    use sinocode_models::error::ModelResult;
+    use sinocode_models::router::ModelRouter;
+    use sinocode_models::types::Usage;
+    use std::sync::Mutex;
+
+    #[derive(Clone)]
+    struct ThinkingCaptureProvider {
+        config: ProviderConfig,
+        seen: Arc<Mutex<Option<ChatRequest>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for ThinkingCaptureProvider {
+        async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+            *self.seen.lock().unwrap() = Some(request);
+            Ok(ChatResponse {
+                id: "mock".to_string(),
+                model: "m1".to_string(),
+                choices: vec![Choice {
+                    index: 0,
+                    message: ChatMessage::assistant("ok"),
+                    finish_reason: "stop".to_string(),
+                }],
+                usage: Usage::default(),
+                thinking: None,
+            })
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+        fn config(&self) -> &ProviderConfig {
+            &self.config
+        }
+    }
+
+    let mut config = ProviderConfig::openai("mock-key");
+    config.default_model = "m1".to_string();
+    config.available_models = vec!["m1".to_string()];
+    config.supports_extended_thinking = true;
+
+    let seen = Arc::new(Mutex::new(None));
+    let provider: Arc<dyn ModelProvider> = Arc::new(ThinkingCaptureProvider {
+        config,
+        seen: seen.clone(),
+    });
+
+    // 路由里只有这个「支持 thinking」的 provider；用户显式选 gw/m1，
+    // 走 find_provider_for_model 成功路径（该路径不写 last_route_info）。
+    let mut router = ModelRouter::new();
+    router.add_provider("gw", provider, None);
+    router.set_user_override(Some("gw/m1".to_string()));
+
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.set_router(router);
+    agent.extended_thinking.enabled = true;
+    agent.extended_thinking.budget_tokens = Some(1024);
+    agent.last_user_input = Some("test".to_string());
+    agent.messages.push(ChatMessage::user("test"));
+
+    let result = agent.step_infer().await;
+    assert!(result.is_ok(), "step_infer 失败: {:?}", result.err());
+
+    let captured = seen.lock().unwrap();
+    let captured = captured
+        .as_ref()
+        .expect("路由分支应调用实际 provider 的 chat()");
+    assert!(
+        captured.extended_thinking.is_some(),
+        "路由分支（GUI/TUI 生产主路径）必须注入用户开启的 extended_thinking"
     );
 }

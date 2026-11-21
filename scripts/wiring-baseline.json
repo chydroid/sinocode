@@ -24,6 +24,7 @@
   "crates/sinocode-core/src/lib.rs::tool_core",
   "crates/sinocode-core/src/task/mod.rs::sink",
   "crates/sinocode-evals/src/lib.rs::runner",
+  "crates/sinocode-evals/src/lib.rs::stress_tasks",
   "crates/sinocode-evals/src/lib.rs::tasks",
   "crates/sinocode-plugins/src/lib.rs::dependency",
   "crates/sinocode-plugins/src/lib.rs::import_config",

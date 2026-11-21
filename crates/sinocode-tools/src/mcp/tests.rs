@@ -838,6 +838,45 @@ async fn stdio_reader_eof_closes_pending_and_future_requests() {
     assert!(matches!(exit, super::stdio_reader::ReaderExit::Eof));
 }
 
+/// TOCTOU 回归：register 与 mark_closed 并发时，任何「注册成功」的请求都必须
+/// 能收到 Closed 广播（或 register 直接失败），绝不能出现注册成功但 rx 永远
+/// 收不到消息、空等 300s 的情形。旧实现 closed 检查与 pending insert 分处两把
+/// 锁，reader 恰好在两者之间 mark_closed 时 insert 的 tx 会错过广播。
+#[tokio::test]
+async fn stdio_reader_register_close_race_never_strands_request() {
+    for round in 0..200u64 {
+        let router = super::stdio_reader::ResponseRouter::new();
+        let id = round + 1;
+        let r1 = router.clone();
+        let reg = tokio::spawn(async move { r1.register(id).await });
+        let r2 = router.clone();
+        let close = tokio::spawn(async move {
+            r2.mark_closed("EOF-race".to_string()).await;
+        });
+        let (reg_res, _) = tokio::join!(reg, close);
+        match reg_res.unwrap() {
+            Ok(rx) => {
+                // 注册成功 → rx 必须很快收到 Closed，不能悬挂
+                let got = tokio::time::timeout(std::time::Duration::from_secs(1), rx)
+                    .await
+                    .expect("register 成功但 rx 悬挂（TOCTOU：错过 Closed 广播）");
+                assert!(
+                    matches!(got, Ok(super::stdio_reader::ReaderMessage::Closed(_))),
+                    "竞态下注册成功的请求应收到 Closed"
+                );
+            }
+            Err(_) => {
+                // register 直接失败也是合法结果（closed 检查命中）
+            }
+        }
+        assert_eq!(
+            router.pending_count().await,
+            0,
+            "竞态结束后不应残留在途请求"
+        );
+    }
+}
+
 /// 一行非 JSON 只让最早注册的那个请求失败，其余在途请求仍能收到自己的响应。
 #[tokio::test]
 async fn stdio_reader_parse_error_only_fails_oldest_request() {

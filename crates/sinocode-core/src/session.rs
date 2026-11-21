@@ -812,7 +812,17 @@ impl Session {
                             .map(|id| id.is_empty() || seen.contains(id))
                             .unwrap_or(true);
                     if needs_fix {
-                        m.id = Some(format!("{}/branch/{}/{}", data.id, bi, j));
+                        let base = format!("{}/branch/{}/{}", data.id, bi, j);
+                        let mut candidate = base.clone();
+                        let mut k = 0usize;
+                        // 派生出的 id 仍可能撞上活动路径里已有的消息（如存量
+                        // 坏数据把 `s/branch/0/0` 当普通消息 id），必须循环消歧，
+                        // 与 session_entry_log::from_session_data 同口径。
+                        while seen.contains(&candidate) {
+                            k += 1;
+                            candidate = format!("{base}#{k}");
+                        }
+                        m.id = Some(candidate);
                     }
                     if let Some(id) = &m.id {
                         seen.insert(id.clone());

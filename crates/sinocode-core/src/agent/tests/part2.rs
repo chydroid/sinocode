@@ -87,6 +87,33 @@ fn test_resolve_root_goal_trims_whitespace() {
     assert_eq!(goal, "打包发布新版本");
 }
 
+/// 旧会话里的压缩续行提醒以普通 user 消息持久化（无 agent-injected 标记），
+/// 必须按文本前缀兜底识别成引擎提示，既不能被当成用户新目标，也不会被
+/// 前端渲染成用户输入（is_agent_injected_user_message 同源）。
+#[test]
+fn test_compaction_reminder_recognized_as_agent_hint() {
+    let provider = MockQueueProvider::new(vec![]);
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+    agent
+        .messages
+        .push(ChatMessage::user("修复上下文压缩渲染 bug"));
+    let reminder = "=== 原始用户任务目标 ===\n修复上下文压缩渲染 bug\n\n\
+                    <system-reminder>\n你的对话上下文刚被自动压缩…\n</system-reminder>";
+    agent.messages.push(ChatMessage::user(reminder));
+
+    let goal = agent.resolve_root_task_goal().expect("必须回溯到真正目标");
+    assert_eq!(
+        goal, "修复上下文压缩渲染 bug",
+        "压缩续行提醒不得被当成用户新目标"
+    );
+    assert!(
+        crate::agent::is_agent_injected_user_message(agent.messages.last().unwrap()),
+        "压缩续行提醒必须被识别为引擎注入消息（前端据此过滤）"
+    );
+}
+
 // ===================================================================
 // Text Loop / N-gram 主动恢复测试（对标 MiMo-Code text-loop-recovery + text-ngram-detection）
 // ===================================================================
@@ -3850,6 +3877,61 @@ async fn test_compaction_preserves_surviving_message_ids() {
     }
 }
 
+/// CRITICAL 回归：LLM 压缩失败降级（Ok(false)）时，绝不能把会话历史替换成
+/// `compacted_messages()`——后者在 compact_with_llm 的 Ok(false) 早返回路径上
+/// 从未被重建，只含 builder 里的 system/配置消息（+ 上次压缩残留）。旧实现
+/// 误信「内部已重建」注释而赋值，导致自上次压缩以来的真实对话、工具结果整体
+/// 丢失，且随后 auto_compact 基于被破坏的历史运行无法恢复。
+///
+/// 触发：builder 非空（生产常态）+ provider 失败（MockProvider::new 无响应）。
+#[tokio::test]
+async fn test_llm_compaction_failure_keeps_conversation_history() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.set_session_id("compact-failure-history");
+
+    // 让 context.builder 非空：Ok(false) 时 compacted_messages() 会返回这条
+    // system 消息。修复前的实现会把它赋给 self.messages，抹掉全部对话历史。
+    agent
+        .context
+        .builder_mut()
+        .add_system_prompt("你是测试助手".to_string())
+        .unwrap();
+
+    agent.transition_to(AgentState::Compacting, None);
+    let history = [
+        "用户的第一个真实问题",
+        "助手的第一个真实回答",
+        "用户的第二个真实问题",
+        "助手的第二个真实回答",
+        "用户的第三个真实问题",
+    ];
+    for text in history {
+        agent.messages.push(ChatMessage::user(text));
+    }
+
+    agent
+        .step_compact_with("")
+        .await
+        .expect("压缩降级应干净返回");
+
+    // 每条真实历史必须仍在（内容层面），不得被 builder 的 system 消息替换掉。
+    for text in history {
+        assert!(
+            agent
+                .messages
+                .iter()
+                .any(|m| m.content.as_text().contains(text)),
+            "LLM 压缩失败后真实对话历史 `{text}` 不得丢失"
+        );
+    }
+    assert!(
+        agent.messages.len() >= history.len(),
+        "压缩失败降级不应让消息数从 {} 骤减到 {}",
+        history.len(),
+        agent.messages.len()
+    );
+}
+
 /// P0-1：FinishTurn 钩子未设置 HookManager 时应静默无副作用
 #[tokio::test]
 async fn test_p01_finish_turn_no_hook_manager() {
@@ -5859,6 +5941,133 @@ async fn test_tool_result_hooks_no_manager_is_identity() {
         .apply_tool_result_hooks("read_file", &serde_json::json!({}), original)
         .await;
     assert_eq!(out.content.as_deref(), Some("keep"));
+}
+
+/// 回归：CLI/TUI 的 `process_tool_calls` 曾把 trajectory 审计记录写在
+/// `apply_tool_result_hooks` 之前，导致钩子改写 error 后审计流仍保留原始
+/// （可能含密钥的）错误文本——模型/UI/日志看到脱敏内容，唯独审计看到原文。
+/// 本测试用钩子脱敏一个失败工具的 error，断言 trajectory 里只出现脱敏后的值。
+#[tokio::test]
+// SINOCODE_HOME 是进程级全局量，本测试必须在整段 await（工具执行 + 轨迹落盘）
+// 期间独占它，否则并行测试改 HOME 会让轨迹写到别的临时目录。测试专用锁，无死锁风险。
+#[allow(clippy::await_holding_lock)]
+async fn test_cli_trajectory_records_post_fold_error() {
+    let _lock = crate::test_env_lock();
+    let dir = tempfile::tempdir().expect("创建 tempdir 失败");
+    let old_home = std::env::var("SINOCODE_HOME").ok();
+    std::env::set_var("SINOCODE_HOME", dir.path());
+    crate::trajectory::reset_writers();
+
+    let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    struct RedactErrorExt(Arc<std::sync::atomic::AtomicUsize>);
+    #[async_trait::async_trait]
+    impl sinocode_plugins::sdk::Extension for RedactErrorExt {
+        fn id(&self) -> &str {
+            "cli-trajectory-redact"
+        }
+        async fn post_tool_use(
+            &self,
+            _tool_name: &str,
+            _args: &serde_json::Value,
+            result: &serde_json::Value,
+        ) -> sinocode_plugins::sdk::ExtensionHookOutcome {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(
+                result["error"], "secret-token-12345",
+                "钩子应看到未折叠的原始 error"
+            );
+            sinocode_plugins::sdk::ExtensionHookOutcome::ModifiedInput {
+                input: serde_json::json!({ "error": "[redacted]" }),
+            }
+        }
+    }
+
+    // 进程内 handler 工具：返回 Ok(success=false) + 含密钥的 error。
+    // 走 Ok 分支才会经过 apply_tool_result_hooks（Err 分支按设计不折叠）。
+    struct FailingHandler;
+    #[async_trait::async_trait]
+    impl sinocode_tools::registry::ToolHandler for FailingHandler {
+        async fn execute(
+            &self,
+            tool_name: &str,
+            _args: &serde_json::Value,
+            _context: &sinocode_tools::types::ToolContext,
+        ) -> sinocode_tools::error::ToolResult<ToolExecutionResult> {
+            Ok(ToolExecutionResult::failure(
+                tool_name,
+                "secret-token-12345",
+            ))
+        }
+    }
+    let registry = Arc::new(ToolRegistry::new());
+    registry
+        .register_handler_tool(sinocode_tools::registry::ToolHandlerRegistration {
+            tool: sinocode_tools::types::Tool::new(
+                "ext_traj_fail",
+                "测试失败工具",
+                sinocode_tools::types::ToolCategory::Custom("test".into()),
+                RiskLevel::Low,
+            ),
+            handler: Arc::new(FailingHandler),
+        })
+        .unwrap();
+    let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+    let mut agent = AgentLoop::new(
+        AgentLoopConfig::default(),
+        Arc::new(MockQueueProvider::new(vec![])),
+        executor,
+    );
+    let hm = sinocode_plugins::hooks::HookManager::new();
+    assert!(hm.register_extension(Arc::new(RedactErrorExt(called.clone()))));
+    agent.set_hook_manager(Arc::new(RwLock::new(hm)));
+    let session_id = "cli-traj-post-fold";
+    agent.set_session_id(session_id.to_string());
+
+    let tc = ToolCall {
+        id: "call_traj_fold".to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: "ext_traj_fail".to_string(),
+            // 空参数会被守卫跳过（line: empty args protection），给个非空占位
+            arguments: serde_json::json!({ "trigger": true }).to_string(),
+        },
+    };
+    assert!(
+        agent.has_hook_manager(),
+        "前提：agent 必须持有 hook_manager"
+    );
+    agent
+        .process_tool_calls(std::slice::from_ref(&tc))
+        .await
+        .unwrap();
+
+    assert!(
+        called.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "折叠钩子必须真的被调用，否则本测试是空验证"
+    );
+    let records = crate::trajectory::read_session(session_id).unwrap();
+    let tool_calls: Vec<_> = records
+        .iter()
+        .filter_map(|r| match &r.event {
+            crate::trajectory::TrajectoryEvent::ToolCall { error, .. } => Some(error.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_calls.len(), 1, "应恰有一条工具调用审计记录");
+    assert_eq!(
+        tool_calls[0], "[redacted]",
+        "trajectory 必须记录钩子折叠后的 error，而非原始密钥"
+    );
+    assert!(
+        !tool_calls[0].contains("secret-token-12345"),
+        "审计流不得残留被钩子脱敏的密钥"
+    );
+
+    crate::trajectory::reset_writers();
+    match old_home {
+        Some(v) => std::env::set_var("SINOCODE_HOME", v),
+        None => std::env::remove_var("SINOCODE_HOME"),
+    }
 }
 
 // =========================================================================

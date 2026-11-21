@@ -60,32 +60,28 @@ pub fn safe_compaction_cutoff_with_policy(
             return cutoff;
         }
 
-        // 向前回退，直到找到所有 missing ToolUse 或到达消息起点
-        // 找到第一个包含 missing id 的 ToolUse 消息，将 cutoff 移到该消息之前
+        // 向前回退，直到找齐所有 missing ToolUse 或到达消息起点。
+        // 关键：多个悬空 ToolResult 的 ToolUse 可能分散在**不同** assistant 消息里
+        // （如 asst(tools=[A]), asst(tools=[B]), tool(A), tool(B)）。必须跨消息
+        // 累积已找到的 id，而不是要求单条消息包含全部 missing。
         let mut new_cutoff = cutoff;
+        let mut found: HashSet<String> = HashSet::new();
         let mut found_all = false;
 
-        // 从 cutoff 向前扫描，找 missing_ids 对应的 ToolUse
+        // 从 cutoff 向前扫描，找 missing_ids 对应的 ToolUse。
+        // new_cutoff 取所有命中消息中**最靠前**的下标，保证保留段从最早的
+        // ToolUse 开始，覆盖全部配对。
         for i in (0..cutoff).rev() {
             if let Some(tool_calls) = &messages[i].tool_calls {
-                let has_missing_tool_use = tool_calls.iter().any(|tc| missing_ids.contains(&tc.id));
-                if has_missing_tool_use {
-                    new_cutoff = i;
-                    // 检查是否所有 missing 都已找到
-                    let newly_found: HashSet<String> = tool_calls
-                        .iter()
-                        .map(|tc| tc.id.clone())
-                        .filter(|id| missing_ids.contains(id))
-                        .collect();
-                    let remaining: HashSet<String> = missing_ids
-                        .iter()
-                        .filter(|id| !newly_found.contains(id.as_str()))
-                        .cloned()
-                        .collect();
-                    if remaining.is_empty() {
-                        found_all = true;
-                        break;
+                for tc in tool_calls {
+                    if missing_ids.contains(&tc.id) {
+                        found.insert(tc.id.clone());
+                        new_cutoff = new_cutoff.min(i);
                     }
+                }
+                if found.len() == missing_ids.len() {
+                    found_all = true;
+                    break;
                 }
             }
         }
@@ -307,6 +303,33 @@ mod tests {
 
         // cutoff=3: tool(B) 的 ToolUse 在 cutoff=3 之前（index=2）→ 悬空，回退到 2
         assert_eq!(cutoff(&messages, 3), 2);
+    }
+
+    #[test]
+    fn test_multiple_dangling_across_separate_assistants_rolls_back() {
+        // 两个悬空 ToolResult 的 ToolUse 分散在**不同** assistant 消息里：
+        // [asst(A)@0, asst(B)@1, tool(A)@2, tool(B)@3, user@4]
+        // cutoff=2 → 保留 [tool(A), tool(B), user]，missing={A,B}。
+        // 旧实现要求单条 assistant 消息同时含 A 和 B 才认「找齐」，于是判定
+        // unresolvable → KeepOriginal 返回 2（保留两个悬空结果）/ Abort 返回 0
+        // 放弃压缩。正确行为：跨消息累积找到 A@0、B@1，回退到最靠前的 0，
+        // 保留段 [asst(A), asst(B), tool(A), tool(B), user] 配对完整。
+        let messages = vec![
+            assistant_with_tool("A", "f"),
+            assistant_with_tool("B", "f"),
+            tool_result("A", "r"),
+            tool_result("B", "r"),
+            user("end"),
+        ];
+        assert_eq!(cutoff(&messages, 2), 0);
+        // 回退后的保留段必须配对完整：两个 ToolUse 与两个 ToolResult 都在
+        let kept = &messages[cutoff(&messages, 2)..];
+        assert!(kept
+            .iter()
+            .any(|m| m.tool_calls.as_ref().is_some_and(|c| c[0].id == "A")));
+        assert!(kept
+            .iter()
+            .any(|m| m.tool_calls.as_ref().is_some_and(|c| c[0].id == "B")));
     }
 
     #[test]

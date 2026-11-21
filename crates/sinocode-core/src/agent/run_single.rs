@@ -690,7 +690,8 @@ impl AgentLoop {
                          你最终的任务总结必须准确反映本次为上述任务目标实际完成的工作。\n\
                          </system-reminder>",
                     );
-                    self.messages.push(ChatMessage::user(&reminder));
+                    // 引擎注入的压缩容忍提醒：进 prompt 但不渲染成用户气泡
+                    self.messages.push(ChatMessage::user_injected(&reminder));
                     continue;
                 }
 

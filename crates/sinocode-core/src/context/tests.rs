@@ -3403,6 +3403,39 @@ fn soft_hard_microcompact_markers_are_worded_bytes() {
     assert!(!soft.contains("字符已省略"), "软裁剪不得再出现「字符」措辞");
 }
 
+/// 回归：入口阈值 2KB < head+tail(3072)。2KB-3KB 的输出其全部内容都落在
+/// head+tail 之内，没有可省略的中段，必须原样返回。
+/// 旧实现头尾各取 1536 字节，对 2500 字节输入会得到 [0..1536] + [964..2500]，
+/// 中段 [964..1536] 被拼出两次（破坏 JSON/代码结构），且 saturating_sub 把
+/// truncated 压成 0，误报「中间 0 字节已省略」。
+#[test]
+fn soft_trim_does_not_duplicate_content_near_threshold() {
+    // 用可定位的 ASCII 块，便于判断哪段字节被重复。
+    let content = format!(
+        "{}{}{}",
+        "A".repeat(MICROCOMPACT_SOFT_HEAD),
+        "M".repeat(400),
+        "Z".repeat(564)
+    );
+    assert_eq!(content.len(), 2500);
+    let soft = soft_trim_tool_output(&content);
+
+    assert_eq!(soft, content, "无中段可省略时应原样返回，不得拼出重复内容");
+
+    // 真正超过 head+tail 的输出仍应正常裁剪且省略量为正。
+    let big = format!(
+        "{}{}{}",
+        "A".repeat(MICROCOMPACT_SOFT_HEAD),
+        "M".repeat(200),
+        "Z".repeat(MICROCOMPACT_SOFT_TAIL)
+    );
+    let big_soft = soft_trim_tool_output(&big);
+    assert!(
+        big_soft.contains("[中间 200 字节已省略"),
+        "超阈值输出省略量应为 200，实际: {big_soft}"
+    );
+}
+
 /// 第 3 层硬截断（>12KB）：输出下一轮不得落入 soft 区间被二次裁剪，
 /// 且重复执行字节冻结（旧实现 ~9KB 会被再压成 ~3KB，信息持续流失）。
 #[test]

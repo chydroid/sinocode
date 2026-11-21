@@ -1190,8 +1190,11 @@ impl ContextManager {
         for summary in self.summary_hierarchy.iter() {
             // 提取并完整保留 <user_intents> 段
             if let Some(start) = summary.find("<user_intents>") {
-                if let Some(end) = summary.find("</user_intents>") {
-                    let end_tag = "</user_intents>";
+                let end_tag = "</user_intents>";
+                // find 返回各自第一个出现位置；LLM 生成的文本可能把闭合标签
+                // 写在开标签之前，此时 end + len < start，直接切片会 panic。
+                // 必须从开标签之后开始找闭合标签，并校验顺序。
+                if let Some(end) = summary[start..].find(end_tag).map(|p| start + p) {
                     let intent_chunk = &summary[start..end + end_tag.len()];
                     user_intents_block.push_str(intent_chunk);
                     user_intents_block.push('\n');
@@ -3757,7 +3760,12 @@ Keep each section concise. Preserve exact file paths, function names, and error 
                 );
                 let mut budget_used = section.chars().count();
                 let mut dropped_oldest = 0usize;
-                for (idx, msg_text) in user_msgs.iter().enumerate() {
+                // 必须从**最新往最旧**分配预算：最近的 RECENT_USER_KEEP 条优先级最高
+                // （配额也最大）。旧实现从最旧往最新遍历、超预算就 continue，导致
+                // 预算耗尽时被丢弃的恰是最新几条，却还标「更早的消息」——意图保真
+                // 完全反了。这里逆序贪心入选，最后反转回原文顺序输出。
+                let mut kept: Vec<(usize, String)> = Vec::new();
+                for (idx, msg_text) in user_msgs.iter().enumerate().rev() {
                     let max_chars = if n - idx <= RECENT_USER_KEEP {
                         RECENT_USER_CHARS
                     } else {
@@ -3770,6 +3778,10 @@ Keep each section concise. Preserve exact file paths, function names, and error 
                         continue;
                     }
                     budget_used += line_len;
+                    kept.push((idx, snippet));
+                }
+                kept.reverse();
+                for (_, snippet) in kept {
                     section.push_str(&format!("<msg>「{}」</msg>\n", snippet));
                 }
                 if dropped_oldest > 0 {

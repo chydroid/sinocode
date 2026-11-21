@@ -11,6 +11,7 @@ pub mod case;
 pub mod metrics;
 pub mod runner;
 pub mod scripted_provider;
+pub mod stress_tasks;
 pub mod tasks;
 pub mod transcript;
 

@@ -273,11 +273,19 @@ impl AgentLoop {
             // 先克隆用户输入，避免借用冲突
             let user_input_owned = self.last_user_input.clone().unwrap_or_default();
 
-            // 构建推理请求
-            let model = router
-                .route(&user_input_owned)
-                .map(|(_, m)| m)
-                .unwrap_or_else(|_| self.model_name().to_string());
+            // 构建推理请求：同时保留 route() 选出的 provider 名，供下方扩展思考
+            // 能力判断使用（B1：必须用**实际路由** provider，而非启动期默认 provider）。
+            // 不能读 get_last_route_info()——用户显式选模型时 find_provider_for_model
+            // 成功路径不写该字段，只有自动选择/回退才写，用它判断会漏掉常见场景。
+            let (route_provider_name, model) = match router.route(&user_input_owned) {
+                Ok((provider, model)) => (Some(provider), model),
+                Err(_) => (None, self.model_name().to_string()),
+            };
+            let route_provider_supports_thinking = route_provider_name
+                .as_deref()
+                .and_then(|name| router.get_provider(name))
+                .map(|p| p.supports_extended_thinking())
+                .unwrap_or_else(|| self.provider.supports_extended_thinking());
 
             // 检查是否发生了模型回退，如果有则通知用户（三b：故障切换可见）
             // 使用 ProviderFailoverPrompt 生成带预估 token 成本的中文提示。
@@ -331,6 +339,20 @@ impl AgentLoop {
             request = request.with_temperature(0.2);
             if let Some(effort) = self.effective_reasoning_effort() {
                 request = request.with_reasoning_effort(effort);
+            }
+
+            // B1 修复：路由分支是 GUI/TUI 生产主路径，用户开启 extended_thinking 后
+            // 此前只有直连分支（step_infer_with_provider）与子代理单轮会注入，路由
+            // 主路径静默忽略该配置——thinking 在生产路径始终不生效。这里与直连分支
+            // 同口径补齐注入，能力判断用上面 route() 解析出的实际 provider，避免把
+            // thinking 配置发给不支持的端点导致 400。enabled 默认 false，仅修改
+            // 显式开启 thinking 的用户请求，不改变其他用户行为。
+            if self.extended_thinking.enabled && route_provider_supports_thinking {
+                request = request.with_extended_thinking(self.extended_thinking.clone());
+                debug!(
+                    "路由分支已启用扩展思考, budget={:?}, level={:?}",
+                    self.extended_thinking.budget_tokens, self.extended_thinking.effort_level
+                );
             }
 
             // 尝试路由流式推理（带取消 + 超时包装）
@@ -620,14 +642,29 @@ impl AgentLoop {
                         // A2：真实缓存命中率观测。分母必须用协议感知口径：
                         // Anthropic 下 prompt_tokens 不含缓存命中部分，直接传会
                         // 让命中率被系统性算低（见 Usage::billable_input_tokens 注释）。
-                        let is_anthropic = self.provider.provider_type()
-                            == sinocode_models::provider::ProviderType::Anthropic;
+                        // B2：口径必须按**实际路由** provider，不能用默认 self.provider——
+                        // 路由分支可能落到另一协议/TTL 的 provider，用错会让分母口径
+                        // 与冷启动判据系统性失真。late_route_info 反映运行时回退，
+                        // route_provider_name 是请求前预选（显式选模型时 to_provider 空）。
+                        // 注意：这里不能复用外层 `router`（from line 258）——它在
+                        // self.sync_task_steps(&mut self) 之后仍被借用会触发 E0502。
+                        // 现取一次短 borrow，解析出 owned 的 type/ttl 后引用即结束。
+                        let observed_provider = self.resolve_cache_observation_provider(
+                            self.router.as_ref().expect("路由分支必有 router"),
+                            late_route_info
+                                .as_ref()
+                                .and_then(|i| i.to_provider.as_deref()),
+                            route_provider_name.as_deref(),
+                        );
+                        let observed_type = observed_provider.provider_type();
+                        let is_anthropic =
+                            observed_type == sinocode_models::provider::ProviderType::Anthropic;
                         let cache_ttl =
-                            crate::cache_tracker::cache_ttl_for_provider(self.provider.as_ref());
+                            crate::cache_tracker::cache_ttl_for_provider(observed_provider);
                         crate::cache_tracker::observe_cache_usage(
                             self.session_id.as_deref().unwrap_or("main"),
                             u.cache_read_input_tokens as u64,
-                            u.billable_input_tokens(self.provider.provider_type()),
+                            u.billable_input_tokens(observed_type),
                             u.cache_creation_input_tokens as u64,
                             is_anthropic,
                             cache_ttl,
@@ -653,6 +690,28 @@ impl AgentLoop {
             // 使用默认 provider 推理
             self.step_infer_with_provider().await
         }
+    }
+
+    /// 解析缓存命中率观测应使用的 provider（B2，2026-11-20 GUI 会话）。
+    ///
+    /// 路由分支实际调用的是 router 选出的 provider，`self.provider` 只是启动期
+    /// 默认 provider。两者协议不同时（如默认 OpenAI、路由到 Anthropic），
+    /// `billable_input_tokens` 分母、`is_anthropic`、`cache_ttl` 都会按错误协议
+    /// 计算，命中率被系统性算错。优先级：
+    ///   响应后实际 provider（运行时冷却/回退已写入 to_provider）
+    ///   → 请求前 route() 预选 provider（用户显式选模型时 to_provider 为空）
+    ///   → 默认 provider（兜底，直连分支本就正确）。
+    pub(super) fn resolve_cache_observation_provider<'a>(
+        &'a self,
+        router: &'a ModelRouter,
+        late_to_provider: Option<&str>,
+        preselected_provider: Option<&str>,
+    ) -> &'a dyn ModelProvider {
+        late_to_provider
+            .and_then(|name| router.get_provider(name))
+            .or_else(|| preselected_provider.and_then(|name| router.get_provider(name)))
+            .map(|arc| arc.as_ref())
+            .unwrap_or(self.provider.as_ref())
     }
 
     /// 记录本次请求的**线上前缀**哈希并归因（两条推理分支共用）。

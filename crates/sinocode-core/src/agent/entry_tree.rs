@@ -257,9 +257,25 @@ impl AgentLoop {
             ))
         })?;
 
+        // 目标分支用 id 而非下标跟踪：中间跳转 activate_branch_inner 会 push
+        // 一条保存后缀的新分支、并 remove 中间分支，branches 向量下标随之漂移。
+        // 每轮按 id 重新解析，避免陈旧 idx 指向错误分支。
+        let target_id = self.entry_tree.branches[idx].id.clone();
+
         // 解析分歧点：目标分支点不在当前路径时，先切到包含它的中间分支
         let mut hops = 0usize;
         loop {
+            let idx = self
+                .entry_tree
+                .branches
+                .iter()
+                .position(|b| b.id == target_id)
+                .ok_or_else(|| {
+                    CoreError::SessionError(format!(
+                        "目标分支 {} 在多级跳转中消失，无法切换",
+                        target_id
+                    ))
+                })?;
             let root_parent = self.entry_tree.branches[idx].root_parent.clone();
             let on_path = root_parent.is_empty()
                 || self
@@ -270,7 +286,7 @@ impl AgentLoop {
                 break;
             }
             let mid = self.entry_tree.branches.iter().position(|b| {
-                b.id != self.entry_tree.branches[idx].id
+                b.id != target_id
                     && b.messages
                         .iter()
                         .any(|m| m.id.as_deref() == Some(root_parent.as_str()))
@@ -278,7 +294,7 @@ impl AgentLoop {
             let Some(mid) = mid else {
                 return Err(CoreError::SessionError(format!(
                     "分支 {} 的分支点 {} 既不在当前活动路径上，也找不到可先切换的中间分支",
-                    self.entry_tree.branches[idx].id, root_parent
+                    target_id, root_parent
                 )));
             };
             hops += 1;
@@ -291,7 +307,16 @@ impl AgentLoop {
             self.activate_branch_inner(mid, false)?;
         }
 
-        self.activate_branch_inner(idx, true)
+        // 最终激活：下标需按 id 再解析一次（中间跳转可能已改变向量）
+        let final_idx = self
+            .entry_tree
+            .branches
+            .iter()
+            .position(|b| b.id == target_id)
+            .ok_or_else(|| {
+                CoreError::SessionError(format!("目标分支 {} 在切换前消失", target_id))
+            })?;
+        self.activate_branch_inner(final_idx, true)
     }
 
     /// 激活指定下标的分支（内部实现）。

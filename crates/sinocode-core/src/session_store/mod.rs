@@ -274,9 +274,21 @@ pub fn carry_over_message_ids(old: &[ChatMessage], new: &mut [ChatMessage]) {
     let mut new_idx = new.len();
     while old_idx > 0 && new_idx > 0 {
         let (prev, next) = (&old[old_idx - 1], &new[new_idx - 1]);
+        // 完整性判定必须覆盖 tool_calls 与多模态图片块：
+        // - as_text() 只拼文本块、忽略 Image 块；仅比较它会让「图片内容变了、
+        //   文本没变」的消息被误认未改动而继承旧 id。
+        // - tool_calls 完全没比较：role/tool_call_id/as_text 相同的两条 assistant
+        //   消息，即使 tool_calls 不同也会被认作同一条。
+        // 用序列化值比对完整 content（文本 + 所有 blocks），并显式比对 tool_calls。
+        let content_equal =
+            serde_json::to_value(&prev.content).ok() == serde_json::to_value(&next.content).ok();
+        // ToolCall 未实现 PartialEq，同样用序列化值比对（覆盖 id/call_type/function）
+        let tool_calls_equal = serde_json::to_value(&prev.tool_calls).ok()
+            == serde_json::to_value(&next.tool_calls).ok();
         let unchanged = prev.role == next.role
             && prev.tool_call_id == next.tool_call_id
-            && prev.content.as_text() == next.content.as_text();
+            && content_equal
+            && tool_calls_equal;
         if !unchanged {
             break;
         }

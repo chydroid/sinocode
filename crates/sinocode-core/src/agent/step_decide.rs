@@ -853,7 +853,8 @@ impl AgentLoop {
                 .event_tx
                 .send(AgentStreamEvent::Warning("压缩后继续任务".to_string()))
                 .await;
-            self.messages.push(ChatMessage::user(&reminder));
+            // 引擎注入的压缩恢复提醒：进 prompt 但不渲染成用户气泡
+            self.messages.push(ChatMessage::user_injected(&reminder));
             self.transition_to(AgentState::BuildingPrompt, None);
             return Ok(());
         }
