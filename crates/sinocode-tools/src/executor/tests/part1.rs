@@ -1717,6 +1717,45 @@ async fn test_edit_file_preserves_mixed_eol_crlf_segment_under_lf_majority() {
     );
 }
 
+/// 批量编辑：同一次 `edits[]` 里既要改 LF 段落、又要改 CRLF 段落时，
+/// 每条编辑必须**各按自己区间**的 EOL 写回，不能共用一个全文件口径。
+///
+/// 单编辑路径的回归已由上一条测试覆盖；此处锁的是 `execute_edit_file`
+/// 批量分支里逐条调用 `span_prefers_crlf` 的行为——若哪次重构把 EOL 判定
+/// 提到循环外按文件多数派算一次，这条会立刻失败。
+#[tokio::test]
+async fn test_edit_file_batch_preserves_each_span_eol() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("mixed_batch.txt");
+    // CRLF 4 处 / LF 2 处 → 全文件多数派是 CRLF，而第一条编辑落在 LF 段落。
+    let original = "a\r\nb\r\nx1\nx2\nc\r\nd\r\n";
+    tokio::fs::write(&file_path, original).await.unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "mixed_batch.txt",
+                "edits": [
+                    {"old_str": "x1\nx2", "new_str": "p1\np2"},
+                    {"old_str": "c\r\nd", "new_str": "q1\r\nq2"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(result.success, "两条编辑都应匹配: {:?}", result.error);
+
+    let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+    assert_eq!(
+        content, "a\r\nb\r\np1\np2\nq1\r\nq2\r\n",
+        "LF 段落保持 LF、CRLF 段落保持 CRLF，不得统一成文件多数派"
+    );
+}
+
 #[tokio::test]
 async fn test_edit_file_fuzzy_multiple_start_line_disambiguation() {
     // 同一片段整行空白容忍命中 2 处（缩进 4 / 6 空格不同），old_str 为 2 空格缩进：
