@@ -8,6 +8,43 @@
 
 ## [Unreleased] — 2026-11-21
 
+### 修复：撤销 `write_file` 会删除 GBK 既有文件（数据丢失）
+
+**现象**：GBK 编码的既有文件被 `write_file` 覆盖后执行 `/undo`，工具回报
+「已撤销 write_file: xxx (删除新创建的文件)」并**真的把用户原有文件删掉**。
+这是数据丢失级缺陷，比同批发现的编码保真问题更严重。
+
+**根因**：`read_file_for_undo` 用 `tokio::fs::read_to_string` 取撤销快照，
+GBK 字节解码失败返回 `None`——与「文件原本不存在」完全无法区分。
+`UndoAction::WriteFile { original_content: None }` 于是走「删除新创建的文件」分支。
+BOM 场景反而正常（BOM 是合法 UTF-8），所以旧测试全绿也没发现。
+
+**修复**：
+- `UndoAction::WriteFile.original_content: Option<String>` → `original_bytes: Option<Vec<u8>>`，
+  快照改存**原始字节**（`tokio::fs::read`）。恢复时原样写回，编码/BOM/EOL 全部保真，
+  且走 `atomic_write_file` 而非裸 `fs::write`。
+- `edit_file` 的 undo/redo 两侧改用新增的 `read_decoded_for_undo` /
+  `write_encoded_for_undo`，与编辑链路共用同一套编码 API。此前两侧都是
+  `read_to_string` + 裸 `fs::write`：GBK 文件直接报「读取文件失败」，
+  撤销/重做对非 UTF-8 文件完全不可用；带 BOM 的文件重做会丢 BOM。
+
+**实测证据**（临时探针跑真实 `write_file` + `undo_last`）：
+
+| 场景 | 修复前 | 修复后 |
+|---|---|---|
+| GBK「你好」+ CRLF 被覆盖后 undo | 文件被删除，字节 `[]` ❌ | 文件仍在，字节 `[C4 E3 BA C3 0D 0A]` 与原文件逐字节一致 ✅ |
+| BOM 文件 edit 后 undo | BOM 保留（本就正常） | 不变 ✅ |
+| BOM 文件 write 后 undo | BOM 保留 | 不变 ✅ |
+
+**验证**：
+- 新增 3 条回归测试：`test_undo_write_file_restores_gbk_bytes_without_deleting`
+  （断言不走删除分支 + 文件存在 + 逐字节相等）、`test_undo_write_file_restores_bom`、
+  `test_undo_redo_edit_file_preserves_gbk`（undo 回原字节、redo 仍是合法 GBK）。
+- **负向实证**：把 `read_file_for_undo` 临时退回 `read_to_string` 语义后，
+  防误删用例精确失败于 `part2.rs:1254`（「GBK 既有文件被撤销误删」），
+  确认断言真能拦下缺陷而非假通过；恢复修复后 11/11 通过。
+- `cargo test -p sinocode-tools --lib undo`：11 passed / 0 failed。
+
 ### 修复：`write_file` 覆盖既有文件时静默丢弃 BOM / 把 GBK 转成 UTF-8
 
 **现象**：`write_file` 直接写 `content.as_bytes()`，完全不看目标文件原有编码。

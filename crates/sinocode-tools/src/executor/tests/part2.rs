@@ -1225,6 +1225,111 @@ async fn test_undo_edit_file() {
     assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "hello world");
 }
 
+/// 撤销 `write_file` 覆盖 GBK 既有文件时，**绝不能把文件删掉**。
+///
+/// 2026-11-21 实测的数据丢失缺陷：`read_file_for_undo` 用 `read_to_string`，
+/// GBK 解码失败后返回 `None`，与「文件原本不存在」无法区分，于是撤销走
+/// 「删除新创建的文件」分支，把用户既有文件真的删了（工具还回报成功）。
+/// 修复后撤销快照存原始字节，恢复必须逐字节一致。
+#[cfg(windows)]
+#[tokio::test]
+async fn test_undo_write_file_restores_gbk_bytes_without_deleting() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("gbk.txt");
+    // 「你好」的 GBK 字节 + CRLF
+    let original: Vec<u8> = vec![0xC4, 0xE3, 0xBA, 0xC3, b'\r', b'\n'];
+    std::fs::write(&file_path, &original).unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+    executor
+        .execute(
+            "write_file",
+            &serde_json::json!({"file_path": "gbk.txt", "content": "replaced\n"}),
+        )
+        .await
+        .unwrap();
+
+    let msg = executor.undo_last().await.unwrap();
+    assert!(!msg.contains("删除"), "既有文件的撤销不得走删除分支: {msg}");
+    assert!(file_path.exists(), "GBK 既有文件被撤销误删（数据丢失）");
+    assert_eq!(
+        std::fs::read(&file_path).unwrap(),
+        original,
+        "撤销必须逐字节恢复原 GBK 内容"
+    );
+}
+
+/// 撤销 `write_file` 覆盖带 BOM 的文件后，BOM 与正文都要原样回来。
+#[tokio::test]
+async fn test_undo_write_file_restores_bom() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("bom.txt");
+    let original: Vec<u8> = vec![0xEF, 0xBB, 0xBF, b'a', b'\n'];
+    std::fs::write(&file_path, &original).unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+    executor
+        .execute(
+            "write_file",
+            &serde_json::json!({"file_path": "bom.txt", "content": "z\n"}),
+        )
+        .await
+        .unwrap();
+    executor.undo_last().await.unwrap();
+
+    assert_eq!(std::fs::read(&file_path).unwrap(), original);
+}
+
+/// 撤销 / 重做 `edit_file` 对 GBK 文件必须可用且保持编码。
+///
+/// 旧实现两侧都用 `read_to_string` + 裸 `fs::write`：GBK 文件直接报
+/// 「读取文件失败」，撤销/重做对非 UTF-8 文件完全不可用。
+#[cfg(windows)]
+#[tokio::test]
+async fn test_undo_redo_edit_file_preserves_gbk() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("gbk_edit.txt");
+    // 「你好」GBK + LF
+    let original: Vec<u8> = vec![0xC4, 0xE3, 0xBA, 0xC3, b'\n'];
+    std::fs::write(&file_path, &original).unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+    let edited = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "gbk_edit.txt",
+                "old_str": "你好",
+                "new_str": "世界"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(edited.success, "GBK 文件编辑应成功: {:?}", edited.error);
+
+    executor
+        .undo_last()
+        .await
+        .expect("GBK 文件的 edit_file 撤销不应失败");
+    assert_eq!(
+        std::fs::read(&file_path).unwrap(),
+        original,
+        "撤销后必须回到原 GBK 字节"
+    );
+
+    executor
+        .redo_last()
+        .await
+        .expect("GBK 文件的 edit_file 重做不应失败");
+    let bytes = std::fs::read(&file_path).unwrap();
+    let (decoded, _, had_errors) = encoding_rs::GBK.decode(&bytes);
+    assert!(!had_errors, "重做后仍须是合法 GBK: {:?}", bytes);
+    assert_eq!(decoded, "世界\n");
+}
+
 #[tokio::test]
 async fn test_shell_delete_not_undone() {
     // v1.0.405：delete_file 已移出工具集（删除走 run_command），原
@@ -2585,7 +2690,7 @@ async fn test_clone_isolated_separates_undo_stack() {
         let mut stack = executor.undo_stack.lock().await;
         stack.push(UndoAction::WriteFile {
             file_path: temp.path().join("dummy.rs").to_string_lossy().to_string(),
-            original_content: None,
+            original_bytes: None,
         });
     }
     assert_eq!(

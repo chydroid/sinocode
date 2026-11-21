@@ -630,10 +630,10 @@ impl ToolExecutor {
             "write_file" => {
                 let file_path = args.get("file_path").and_then(|v| v.as_str());
                 if let Some(fp) = file_path {
-                    let original_content = self.read_file_for_undo(fp).await;
+                    let original_bytes = self.read_file_for_undo(fp).await;
                     Some(UndoAction::WriteFile {
                         file_path: fp.to_string(),
-                        original_content,
+                        original_bytes,
                     })
                 } else {
                     None
@@ -665,7 +665,7 @@ impl ToolExecutor {
     /// 读取文件内容用于撤销（通过 resolve_path 解析路径）
     /// R11-F8: 改为 async 避免在 async 上下文中阻塞 tokio runtime
     /// R16-DEEP-050: 不再静默吞噬 I/O 错误，记录日志便于排查撤销失败
-    pub(super) async fn read_file_for_undo(&self, file_path: &str) -> Option<String> {
+    pub(super) async fn read_file_for_undo(&self, file_path: &str) -> Option<Vec<u8>> {
         let full_path = match resolve_path(file_path, &self.context) {
             Ok(p) => p,
             Err(e) => {
@@ -673,8 +673,12 @@ impl ToolExecutor {
                 return None;
             }
         };
-        match tokio::fs::read_to_string(&full_path).await {
-            Ok(content) => Some(content),
+        // 读**字节**而不是 `read_to_string`：GBK 等非 UTF-8 文件解码会失败，
+        // 旧实现把这种失败与 NotFound 同等对待（都返回 None），于是撤销时
+        // 走「删除新创建的文件」分支，把用户既有文件删掉（2026-11-21 实测）。
+        // 字节快照同时天然保住 BOM 与原编码。
+        match tokio::fs::read(&full_path).await {
+            Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
                 tracing::warn!(
@@ -762,9 +766,7 @@ impl ToolExecutor {
                 new_str,
             } => {
                 let full_path = resolve_path(&file_path, &self.context)?;
-                let content = tokio::fs::read_to_string(&full_path)
-                    .await
-                    .map_err(|e| ToolError::Internal(format!("读取文件失败: {}", e)))?;
+                let (content, encoding, has_bom) = read_decoded_for_undo(&full_path).await?;
                 // 将 new_str 替换回 old_str
                 if !content.contains(&new_str) {
                     return Err(ToolError::Internal(
@@ -772,19 +774,18 @@ impl ToolExecutor {
                     ));
                 }
                 let new_content = content.replacen(&new_str, &old_str, 1);
-                tokio::fs::write(&full_path, &new_content)
-                    .await
-                    .map_err(|e| ToolError::Internal(format!("写入文件失败: {}", e)))?;
+                write_encoded_for_undo(&full_path, &new_content, encoding, has_bom).await?;
                 Ok(format!("已撤销 edit_file: {} (恢复旧文本)", file_path))
             }
             UndoAction::WriteFile {
                 file_path,
-                original_content,
+                original_bytes,
             } => {
                 let full_path = resolve_path(&file_path, &self.context)?;
-                match original_content {
-                    Some(content) => {
-                        tokio::fs::write(&full_path, &content)
+                match original_bytes {
+                    Some(bytes) => {
+                        // 原样写回字节快照：编码/BOM/EOL 全部保真，不做任何转换。
+                        crate::atomic_write_file(&full_path, &bytes)
                             .await
                             .map_err(|e| ToolError::Internal(format!("恢复文件失败: {}", e)))?;
                         Ok(format!("已撤销 write_file: {} (恢复原始内容)", file_path))
@@ -815,9 +816,7 @@ impl ToolExecutor {
                 new_str,
             } => {
                 let full_path = resolve_path(&file_path, &self.context)?;
-                let content = tokio::fs::read_to_string(&full_path)
-                    .await
-                    .map_err(|e| ToolError::Internal(format!("读取文件失败: {}", e)))?;
+                let (content, encoding, has_bom) = read_decoded_for_undo(&full_path).await?;
                 // redo: 将 old_str 替换回 new_str（重新应用原始编辑）
                 if !content.contains(&old_str) {
                     return Err(ToolError::Internal(
@@ -825,18 +824,16 @@ impl ToolExecutor {
                     ));
                 }
                 let new_content = content.replacen(&old_str, &new_str, 1);
-                tokio::fs::write(&full_path, &new_content)
-                    .await
-                    .map_err(|e| ToolError::Internal(format!("写入文件失败: {}", e)))?;
+                write_encoded_for_undo(&full_path, &new_content, encoding, has_bom).await?;
                 Ok(format!("已重做 edit_file: {} (重新应用编辑)", file_path))
             }
             UndoAction::WriteFile {
                 file_path,
-                original_content,
+                original_bytes,
             } => {
                 let _full_path = resolve_path(&file_path, &self.context)?;
-                match original_content {
-                    Some(_content) => {
+                match original_bytes {
+                    Some(_bytes) => {
                         // redo: 重新写入新内容（但我们不知道"新内容"是什么）
                         // UndoAction::WriteFile 只保存了原始内容，redo 需要重新写入"新内容"
                         // 由于我们没有保存新内容，redo WriteFile 无法精确重做
@@ -1204,4 +1201,32 @@ impl ToolExecutor {
         }
         Ok(ToolExecutionResult::success("search_tools", output))
     }
+}
+
+/// 撤销/重做 `edit_file` 时读取文件：返回 (解码文本, 原编码, BOM 标记)。
+///
+/// 与 `write_edit.rs` 的编辑链路同一套编码 API。旧实现用 `read_to_string`，
+/// GBK 文件直接报「读取文件失败」——撤销/重做对非 UTF-8 文件完全不可用。
+async fn read_decoded_for_undo(
+    full_path: &std::path::Path,
+) -> ToolResult<(String, crate::FileEncoding, bool)> {
+    let bytes = tokio::fs::read(full_path)
+        .await
+        .map_err(|e| ToolError::Internal(format!("读取文件失败: {}", e)))?;
+    Ok(crate::decode_with_encoding(&bytes))
+}
+
+/// 撤销/重做 `edit_file` 时写回文件：按读入时的同一编码与 BOM 重新编码。
+///
+/// 走原子写入，避免撤销过程中崩溃留下半截文件（旧实现是裸 `fs::write`）。
+async fn write_encoded_for_undo(
+    full_path: &std::path::Path,
+    content: &str,
+    encoding: crate::FileEncoding,
+    has_bom: bool,
+) -> ToolResult<()> {
+    let bytes = crate::encode_with_encoding(content, encoding, has_bom);
+    crate::atomic_write_file(full_path, &bytes)
+        .await
+        .map_err(|e| ToolError::Internal(format!("写入文件失败: {}", e)))
 }

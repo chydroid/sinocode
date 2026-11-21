@@ -840,9 +840,14 @@ pub enum UndoAction {
         new_str: String,
     },
     /// 写入文件撤销：恢复原始内容（None 表示文件原本不存在）
+    ///
+    /// 存**原始字节**而非解码文本：GBK 等非 UTF-8 文件用 `read_to_string`
+    /// 会失败，旧实现把这种失败等同于「文件不存在」，撤销时直接删掉了
+    /// 用户的既有文件（2026-11-21 实测的数据丢失缺陷）。字节快照同时
+    /// 天然保住 BOM 与原编码，无需再猜。
     WriteFile {
         file_path: String,
-        original_content: Option<String>,
+        original_bytes: Option<Vec<u8>>,
     },
 }
 
