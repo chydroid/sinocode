@@ -6,6 +6,35 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [Unreleased] — 2026-11-21
+
+### 修复：压测 D4 暴露的 `edit_file` start_line 消歧死循环
+
+**现象**：同一行代码在相邻两个函数里重复出现（如两处 `println!("x");` 相隔 3 行）时，
+即使 `start_line` 精确指向其中一处，`edit_file` 仍报「不唯一」，且错误信息继续建议
+「传 start_line 消歧」——该建议本身无效，模型会在同一个报错上反复重试直到被 Doom Loop
+拦截，任务无法推进（`crates/sinocode-evals` 压测用例 D4 实证）。
+
+**根因**：`select_spans_for_request` 要求「`start_line` ±5 行窗口内恰好一处」。两处匹配
+相隔小于窗口宽度时，窗口恒含两处，`start_line` 再精确也无解；报错文案却把
+`start_line` 列为可行手段，形成自相矛盾的指引。
+
+**修复**（`crates/sinocode-tools/src/executor/write_edit.rs:570`）：窗口内改为取
+**距离 `start_line` 唯一最近**的一处；距离并列时仍报错（不猜位置，避免改错区域），
+并在错误信息里点明「其中 N 处与 start_line 距离相同」以及可用手段。`replace_all`
+与「窗口内 0 处」两个既有分支语义不变。
+
+**验证**：
+- 新增 `test_edit_file_start_line_disambiguates_adjacent_duplicates`：相邻重复片段用
+  `start_line` 精确命中且只改目标行；等距并列时报错且不写盘。
+- 既有 `test_edit_file_fuzzy_multiple_start_line_disambiguation` 四条断言全部保持通过
+  （窗口外消歧、窗口内 0 处提示文案未变）。
+- 压测集 11/11 通过（`cargo run -p sinocode-evals --example run_stress`），
+  `cargo test -p sinocode-evals --test harness` 6/6 通过。
+
+**顺带**：`stress_tasks.rs` 移除未使用导入；零引用基线经人工核实后移除
+`crates/sinocode-evals/src/lib.rs::tasks`（该模块已被 `stress_tasks` 真实调用）。
+
 ## [1.0.590] — 2026-11-21
 
 ### 修复：代码压测发现的 14 项正确性缺陷 + TUI/REPL 完成总结 + 压测集

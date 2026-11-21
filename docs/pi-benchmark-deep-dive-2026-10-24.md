@@ -302,7 +302,7 @@ SinoCode 的摘要在 `ContextManager.compacted_summary`（`context/mod.rs:346`�
 
 - 匹配三级：逐字精确 → 行尾容忍（LF/CRLF）→ 整行空白容忍并保留原缩进（v1.0.505 已扩为四级，中间插入 NFKC 模糊层：阶梯在 `write_edit.rs:462` `find_edit_matches`，容错提示在 `:270-285`）
 - 文件陈旧检测（`:146`）、最近不匹配提示（`:548`、`:1352`）、相似文件深搜（`:111`）
-- 多匹配消歧：`start_line ±5` 或 `replace_all`（`:486` `select_spans_for_request`）
+- 多匹配消歧：`start_line ±5` 行窗口内取距离唯一最近的一处（等距才报错）、或 `replace_all`（`write_edit.rs:570` `select_spans_for_request`）
 - 编码/BOM/CRLF 保留（`:108` 读、`:151` CRLF 多数派、`:745` 写）
 - 内容对齐 diff（`similar::TextDiff`，`:640` `generate_edit_diff_with_stats`；格式契约 `diff_view.rs`，§9.26）
 

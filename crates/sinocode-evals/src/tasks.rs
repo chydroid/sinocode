@@ -28,7 +28,7 @@ pub fn offline_suite() -> Vec<EvalCase> {
 
 // ─────────────────────────── 构造辅助 ───────────────────────────
 
-fn tool_call(id: &str, name: &str, arguments: serde_json::Value) -> ScriptedToolCall {
+pub(crate) fn tool_call(id: &str, name: &str, arguments: serde_json::Value) -> ScriptedToolCall {
     ScriptedToolCall {
         id: id.to_string(),
         name: name.to_string(),
@@ -36,7 +36,7 @@ fn tool_call(id: &str, name: &str, arguments: serde_json::Value) -> ScriptedTool
     }
 }
 
-fn tool_turn(calls: Vec<ScriptedToolCall>) -> ScriptedTurn {
+pub(crate) fn tool_turn(calls: Vec<ScriptedToolCall>) -> ScriptedTurn {
     ScriptedTurn {
         text: String::new(),
         tool_calls: calls,
@@ -45,7 +45,7 @@ fn tool_turn(calls: Vec<ScriptedToolCall>) -> ScriptedTurn {
     }
 }
 
-fn text_turn(text: &str) -> ScriptedTurn {
+pub(crate) fn text_turn(text: &str) -> ScriptedTurn {
     ScriptedTurn {
         text: text.to_string(),
         tool_calls: vec![],
@@ -54,7 +54,7 @@ fn text_turn(text: &str) -> ScriptedTurn {
     }
 }
 
-fn file_equals(path: &str, content: &str) -> FileExpectation {
+pub(crate) fn file_equals(path: &str, content: &str) -> FileExpectation {
     FileExpectation {
         path: path.into(),
         exists: Some(true),
@@ -64,7 +64,7 @@ fn file_equals(path: &str, content: &str) -> FileExpectation {
 }
 
 /// 期望 Done 且工具序列精确匹配的通用断言
-fn expect_sequence(sequence: &[&str]) -> Expectations {
+pub(crate) fn expect_sequence(sequence: &[&str]) -> Expectations {
     Expectations {
         expect_done: true,
         tool_sequence: sequence.iter().map(|s| s.to_string()).collect(),

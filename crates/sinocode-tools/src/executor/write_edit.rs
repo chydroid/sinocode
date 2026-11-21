@@ -125,7 +125,7 @@ async fn read_previous_content_for_diff(full_path: &std::path::Path) -> String {
 /// 批量语义对齐 Pi：所有编辑都对**原始内容**匹配（不是增量），每条必须唯一
 /// （或显式 replace_all）、彼此不重叠；全部校验通过后才一次性原子写盘，
 /// 避免「改了一半失败」的中间态。
-/// 多处命中：start_line ±5 行消歧，或 replace_all=true 全换。
+/// 多处命中：start_line ±5 行窗口内取距离唯一最近的一处，或 replace_all=true 全换。
 pub(super) async fn execute_edit_file(
     args: &serde_json::Value,
     context: &ToolContext,
@@ -560,7 +560,13 @@ fn find_edit_matches(content: &str, old_str: &str, use_crlf: bool) -> (Vec<EditS
 }
 
 /// 从全部命中中选定本次要替换的区间：唯一命中直接取；replace_all 全取；
-/// 否则要求 start_line ±5 行窗口内恰好一处。
+/// 否则在 start_line ±5 行窗口内选**距离 start_line 唯一最近**的一处。
+///
+/// 为什么不是「窗口内必须恰好一处」：相邻函数里出现同一行代码（如两处
+/// `println!("x");` 相隔 3 行）时，窗口内恒有多处，而错误信息又建议模型
+/// 「传 start_line 消歧」——建议本身无效，模型会在同一个报错上反复重试直到
+/// 被 Doom Loop 拦截（2026-11-21 压测 D4 实证）。取唯一最近处让 start_line
+/// 真正起到「我指的是这一行」的作用；距离并列时仍报错，避免猜错位置。
 fn select_spans_for_request(
     spans: &[EditSpan],
     start_line: Option<usize>,
@@ -585,16 +591,36 @@ fn select_spans_for_request(
         .filter(|s| s.line.abs_diff(sl) <= 5)
         .copied()
         .collect();
-    if win.len() != 1 {
-        return Err(format!(
-            "old_str 全文件匹配 {} 处，start_line={} 附近（±5 行）找到 {} 处。匹配所在行: {}",
+    match win.len() {
+        1 => Ok(win),
+        0 => Err(format!(
+            "old_str 全文件匹配 {} 处，start_line={} 附近（±5 行）找到 0 处。匹配所在行: {}",
             spans.len(),
             sl,
-            win.len(),
             lines
-        ));
+        )),
+        _ => {
+            let min_dist = win.iter().map(|s| s.line.abs_diff(sl)).min().unwrap_or(0);
+            let nearest: Vec<EditSpan> = win
+                .iter()
+                .filter(|s| s.line.abs_diff(sl) == min_dist)
+                .copied()
+                .collect();
+            if nearest.len() == 1 {
+                Ok(nearest)
+            } else {
+                Err(format!(
+                    "old_str 全文件匹配 {} 处，start_line={} 附近（±5 行）找到 {} 处，其中 {} 处与 start_line 距离相同（{} 行），无法确定目标。请用更长的上下文或 replace_all=true。匹配所在行: {}",
+                    spans.len(),
+                    sl,
+                    win.len(),
+                    nearest.len(),
+                    min_dist,
+                    lines
+                ))
+            }
+        }
     }
-    Ok(win)
 }
 
 /// 0 匹配时追加诊断：过期提示、读后改指引、start_line 预览、最接近位置对照。

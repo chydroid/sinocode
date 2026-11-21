@@ -1770,6 +1770,104 @@ fn beta() {
     assert!(err.contains("附近（±5 行）找到 0 处"), "{}", err);
 }
 
+/// 相邻重复片段（相隔 < ±5 行窗口）也必须能用 start_line 精确消歧。
+///
+/// 2026-11-21 压测 D4 实证：旧实现要求「窗口内恰好一处」，两处相隔 3 行时
+/// 窗口恒含两处 → 永远失败，而错误信息仍建议「传 start_line 消歧」，模型
+/// 会在同一报错上反复重试直到被 Doom Loop 拦截。
+#[tokio::test]
+async fn test_edit_file_start_line_disambiguates_adjacent_duplicates() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("adjacent.rs");
+    let original = "\
+fn a() {
+    println!(\"x\");
+}
+fn b() {
+    println!(\"x\");
+}
+";
+    tokio::fs::write(&file_path, original).await.unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+    // 1) 不传 start_line：两处命中 → 必须失败并列出两处行号
+    let err = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "adjacent.rs",
+                "old_str": "println!(\"x\");",
+                "new_str": "println!(\"y\");"
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("匹配 2 处"), "{}", err);
+    assert!(err.contains("2, 5"), "{}", err);
+
+    // 2) start_line=5 精确指向第二处：距离唯一最近 → 成功且只改第二处
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "adjacent.rs",
+                "old_str": "println!(\"x\");",
+                "new_str": "println!(\"y\");",
+                "start_line": 5
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        result.success,
+        "相邻重复片段应能用 start_line 消歧: {:?}",
+        result.error
+    );
+    let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+    assert_eq!(
+        content,
+        "fn a() {\n    println!(\"x\");\n}\nfn b() {\n    println!(\"y\");\n}\n"
+    );
+
+    // 3) 距离并列（两处与 start_line 等距）→ 仍报错，不猜位置。
+    // 两处匹配位于第 2 行与第 6 行，start_line=4 时距离同为 2。
+    let tie_path = temp_dir.path().join("tie.rs");
+    let tie_original = "\
+fn a() {
+    println!(\"x\");
+}
+// pad
+fn b() {
+    println!(\"x\");
+}
+";
+    tokio::fs::write(&tie_path, tie_original).await.unwrap();
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+    let err = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "tie.rs",
+                "old_str": "println!(\"x\");",
+                "new_str": "println!(\"z\");",
+                "start_line": 4
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("距离相同"), "{}", err);
+    // 等距时不得写盘
+    assert_eq!(
+        tokio::fs::read_to_string(&tie_path).await.unwrap(),
+        tie_original
+    );
+}
+
 // ── edit_file 批量编辑（edits[]）与 NFKC 模糊层 ──
 
 #[tokio::test]
