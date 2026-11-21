@@ -2737,8 +2737,9 @@ mod tests {
             .await
             .expect("GBK 文件的单文件 diff 不应报错");
         assert_eq!(one.diff_type, FileDiffType::Modified);
-        assert_eq!(one.lines_added, 1, "GBK 文件新增行数应为 1");
-        assert_eq!(one.lines_removed, 0, "GBK 文件删除行数应为 0");
+        // 基线是 1 行 hex 串，当前是 3 行文本：整段替换 → +3 -1
+        assert_eq!(one.lines_added, 3, "GBK 文件 hex 基线替换为 3 行文本应为 +3");
+        assert_eq!(one.lines_removed, 1, "GBK 文件 hex 基线替换应为 -1");
     }
 
     /// 会话变更：新增文件标记 was_new，且记录持久化后新实例能恢复
