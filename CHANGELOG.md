@@ -8,6 +8,24 @@
 
 ## [Unreleased] — 2026-11-21
 
+### 修复：`@file:` / `@folder:` 引用读不到 GBK 编码的用户文件
+
+**现象**：上下文引用（`@file:` / `@folder:` / `@symbol:` / `@docs:`）读取的都是**用户自己的文件**，
+中文 Windows 编辑器常把带中文的文件存成 GBK。`context_reference.rs` 里 `expand_file`、
+`expand_symbol`、`expand_docs`、`expand_folder` 全部用 `read_to_string`：解码失败时
+文件引用直接返回「读取文件失败」，符号/文档引用被静默跳过，目录引用在块里写「读取失败」，
+用户看不到自己引用的内容。
+
+**修复**：`crates/sinocode-core/src/context_reference.rs` 新增 `read_text_file`（`fs::read` +
+`sinocode_tools::decode_output`，与 `read_file` 工具口径一致），替换全部 4 处读取点；
+`expand_file` 的异步路径改为 `tokio::fs::read` 后解码。
+
+**验证**：
+- 新增 `test_expand_file_reference_decodes_gbk`、`test_expand_folder_reference_decodes_gbk`，
+  用真实 GBK 字节（「你好世界」）断言引用可读出且不含「读取失败」。
+- `cargo test -p sinocode-core --lib context_reference`：39 passed。
+- `cargo clippy -p sinocode-core --all-targets -- -D warnings`：通过。
+
 ### 修复：GBK 编码的 `SKILL.md` 与子代理文件被整份丢弃
 
 **现象**：技能与子代理都是用户手写的 Markdown（`~/.sinocode/skills/<name>/SKILL.md`、

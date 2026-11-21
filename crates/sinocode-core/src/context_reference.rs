@@ -36,6 +36,14 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tracing::debug;
 
+/// 按字节读取再解码：`@file:` / `@folder:` 等引用的是**用户文件**，中文 Windows
+/// 编辑器常把带中文的文件存成 GBK。直接 `read_to_string` 会整份失败——文件引用
+/// 直接报错，目录/符号/文档引用则被静默跳过，用户看不到自己引用的内容。
+fn read_text_file(path: &Path) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(sinocode_tools::decode_output(&bytes))
+}
+
 /// 引用类型
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReferenceType {
@@ -303,7 +311,10 @@ async fn expand_file(reference: &ContextReference, working_dir: &str) -> Expande
         };
     }
 
-    match tokio::fs::read_to_string(&full_path).await {
+    match tokio::fs::read(&full_path)
+        .await
+        .map(|bytes| sinocode_tools::decode_output(&bytes))
+    {
         Ok(content) => {
             let mut final_content = content;
             let mut truncated = false;
@@ -363,7 +374,7 @@ fn expand_symbol(reference: &ContextReference, working_dir: &str) -> ExpandedRef
         if matches.len() >= MAX_MATCHES {
             break;
         }
-        let Ok(content) = std::fs::read_to_string(path) else {
+        let Ok(content) = read_text_file(path) else {
             continue;
         };
         let lines: Vec<&str> = content.lines().collect();
@@ -424,7 +435,7 @@ fn expand_docs(reference: &ContextReference, working_dir: &str) -> ExpandedRefer
 
     let mut matches = Vec::new();
     'outer: for path in &files {
-        let Ok(content) = std::fs::read_to_string(path) else {
+        let Ok(content) = read_text_file(path) else {
             continue;
         };
         // 按空行分割段落
@@ -618,7 +629,7 @@ async fn expand_folder(reference: &ContextReference, working_dir: &str) -> Expan
             .to_string();
 
         // 同步读取（文件通常很小，避免 spawn 多个 tokio task）
-        match std::fs::read_to_string(f) {
+        match read_text_file(f) {
             Ok(text) => {
                 let lines: Vec<&str> = text.lines().take(MAX_PER_FILE_LINES).collect();
                 let head = lines.join("\n");
@@ -1091,6 +1102,47 @@ mod tests {
         let result = expand_reference(&reference, &working_dir).await;
         assert!(result.success);
         assert!(result.content.contains("pub fn hello"));
+    }
+
+    /// `@file:` 引用的是用户文件；中文 Windows 编辑器常把它存成 GBK。
+    /// 直接 `read_to_string` 会整份失败，用户引用不到自己的文件。
+    #[tokio::test]
+    async fn test_expand_file_reference_decodes_gbk() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("gbk.txt");
+        // GBK 字节：「你好世界」
+        let gbk: &[u8] = &[0xC4, 0xE3, 0xBA, 0xC3, 0xCA, 0xC0, 0xBD, 0xE7];
+        std::fs::write(&file_path, gbk).unwrap();
+
+        let reference = ContextReference {
+            ref_type: ReferenceType::File,
+            target: "gbk.txt".to_string(),
+            raw: "@file:gbk.txt".to_string(),
+        };
+        let working_dir = temp_dir.path().to_string_lossy().to_string();
+        let result = expand_reference(&reference, &working_dir).await;
+        assert!(result.success, "GBK 文件引用不应失败: {:?}", result.error);
+        assert!(result.content.contains("你好世界"));
+    }
+
+    /// 目录引用同样要能读出 GBK 文件，而不是在块里写「读取失败」。
+    #[tokio::test]
+    async fn test_expand_folder_reference_decodes_gbk() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        // GBK 字节：「你好世界」
+        let gbk: &[u8] = &[0xC4, 0xE3, 0xBA, 0xC3, 0xCA, 0xC0, 0xBD, 0xE7];
+        std::fs::write(temp_dir.path().join("notes.md"), gbk).unwrap();
+
+        let reference = ContextReference {
+            ref_type: ReferenceType::Folder,
+            target: ".".to_string(),
+            raw: "@folder:.".to_string(),
+        };
+        let working_dir = temp_dir.path().to_string_lossy().to_string();
+        let result = expand_reference(&reference, &working_dir).await;
+        assert!(result.success, "目录引用不应失败: {:?}", result.error);
+        assert!(result.content.contains("你好世界"));
+        assert!(!result.content.contains("读取失败"));
     }
 
     #[tokio::test]
