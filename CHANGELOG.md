@@ -8,6 +8,23 @@
 
 ## [Unreleased] — 2026-11-21
 
+### 修复：GBK 编码的既有文件让「文件变动」统计失真（会话基线读不出、diff 报错）
+
+**现象**：`/changes` 与任务完成总结里的「文件变动」依赖检查点会话基线（写操作前同步
+捕获的原文）。GBK 文件在两处都走 `read_to_string`：
+
+- `capture_session_baseline` 的 `.ok()` 把解码失败吞成 `None`，基线内容丢失，整份文件
+  被当成「新增」统计；
+- `diff_with_session_baseline` 读当前内容时直接返回
+  `stream did not contain valid UTF-8`，文件 diff 整体拿不到。
+
+**修复**（`crates/sinocode-core/src/checkpoint.rs`）：
+- 两处都改为读字节再 `sinocode_tools::decode_output` 多编码解码，与 `read_file` 工具口径一致。
+- 新增 `test_session_baseline_decodes_gbk_file`：用真实 GBK 字节断言基线内容被正确解码、
+  且 diff 统计为「改 1 行」而不是「整份新增」。
+
+**验证**：`cargo test -p sinocode-core --lib checkpoint::tests` 40 passed。
+
 ### 修复：GBK 编码的 `.mcp.json` 让 `/mcp add` 清空已有服务器
 
 **现象**：项目 `.mcp.json` 里写了中文备注（中文 Windows 编辑器常存成 GBK）时，

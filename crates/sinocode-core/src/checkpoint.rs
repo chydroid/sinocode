@@ -967,9 +967,12 @@ impl CheckpointManager {
         }
 
         let new_content = if new_exists {
-            tokio::fs::read_to_string(&full_path).await.map_err(|e| {
+            // 读字节再解码：文件可能是 GBK/Shift_JIS/Big5（中文 Windows 编辑器默认 GBK），
+            // 直接 read_to_string 会因非 UTF-8 报错，整个变更面板拿不到 diff。
+            let bytes = tokio::fs::read(&full_path).await.map_err(|e| {
                 CoreError::Internal(format!("读取文件 {} 失败: {}", full_path.display(), e))
-            })?
+            })?;
+            sinocode_tools::decode_output(&bytes)
         } else {
             String::new()
         };
@@ -1959,7 +1962,11 @@ impl CheckpointCallbackWrapper {
             const MAX_CAPTURE_BYTES: u64 = 4 * 1024 * 1024; // 4MiB
             match std::fs::metadata(self.inner.project_root().join(normalized)) {
                 Ok(m) if m.len() <= MAX_CAPTURE_BYTES => {
-                    std::fs::read_to_string(self.inner.project_root().join(normalized)).ok()
+                    // 同样按字节读再解码：GBK 文件用 read_to_string 会返回 None，
+                    // 基线内容丢失后变更面板会把整份文件当成新增。
+                    std::fs::read(self.inner.project_root().join(normalized))
+                        .ok()
+                        .map(|bytes| sinocode_tools::decode_output(&bytes))
                 }
                 _ => None,
             }
@@ -2611,6 +2618,62 @@ mod tests {
             .count();
         assert_eq!(added, 1, "非 git 下新增行数应为 1");
         assert_eq!(removed, 0, "非 git 下删除行数应为 0");
+    }
+
+    /// GBK 编码的既有文件：会话基线必须能读出内容，diff 也不能报错。
+    ///
+    /// 旧实现两处都用 `read_to_string`：捕获基线时静默返回 `None`（整份文件被当成
+    /// 新增），读取当前内容时直接报「stream did not contain valid UTF-8」。
+    #[tokio::test]
+    async fn test_session_baseline_decodes_gbk_file() {
+        let (project_dir, _storage_dir, manager) = create_test_manager();
+        let root = project_dir.path();
+        let file_path = "gbk.txt";
+
+        // GBK 字节："你好\n世界\n"
+        let gbk_old: &[u8] = &[0xC4, 0xE3, 0xBA, 0xC3, 0x0A, 0xCA, 0xC0, 0xBD, 0xE7, 0x0A];
+        tokio::fs::write(root.join(file_path), gbk_old)
+            .await
+            .unwrap();
+
+        let w = CheckpointCallbackWrapper::new(manager);
+        w.record_session_change(file_path, "cp_gbk_baseline");
+
+        let base = w.session_baseline(file_path).expect("写前基线应被同步捕获");
+        assert!(base.existed, "写前文件应已存在");
+        assert_eq!(
+            base.content.as_deref(),
+            Some("你好\n世界\n"),
+            "GBK 基线内容应被正确解码，而不是 None"
+        );
+
+        // 再写入 GBK 的 "你好\n世界\n新增\n"，多一行
+        let gbk_new: &[u8] = &[
+            0xC4, 0xE3, 0xBA, 0xC3, 0x0A, 0xCA, 0xC0, 0xBD, 0xE7, 0x0A, 0xD0, 0xC2, 0xD4, 0xF6,
+            0x0A,
+        ];
+        tokio::fs::write(root.join(file_path), gbk_new)
+            .await
+            .unwrap();
+
+        let diff = w
+            .manager()
+            .diff_with_session_baseline(file_path, base.existed, base.content)
+            .await
+            .expect("GBK 文件的会话基线 diff 不应报错")
+            .expect("GBK 文件也应能生成 diff");
+        assert_eq!(diff.diff_type, crate::checkpoint::FileDiffType::Modified);
+        let patch = diff.patch.unwrap_or_default();
+        let added = patch
+            .lines()
+            .filter(|l| l.starts_with('+') && !l.starts_with("+++ "))
+            .count();
+        let removed = patch
+            .lines()
+            .filter(|l| l.starts_with('-') && !l.starts_with("--- "))
+            .count();
+        assert_eq!(added, 1, "GBK 文件新增行数应为 1");
+        assert_eq!(removed, 0, "GBK 文件删除行数应为 0");
     }
 
     /// 会话变更：新增文件标记 was_new，且记录持久化后新实例能恢复
