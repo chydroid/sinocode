@@ -18,9 +18,13 @@ use crate::types::PermissionRules;
 /// 文件格式：`{"allow": [...], "deny": [...], "ask": [...]}`。
 /// 文件不存在或内容不是合法 JSON 时返回空规则集（全部走默认行为）。
 pub fn load_user_permission_rules(path: &Path) -> PermissionRules {
-    let Ok(content) = std::fs::read_to_string(path) else {
+    // 读字节再解码，而不是 read_to_string：GBK 等非 UTF-8 文件解码会失败，
+    // 旧实现直接返回空规则集，用户写下的 deny 一条都不生效（安全降级，
+    // 2026-11-21 实测）。与 read_file 主路径共用同一套解码阶梯。
+    let Ok(bytes) = std::fs::read(path) else {
         return PermissionRules::default();
     };
+    let content = crate::decode_output(&bytes);
     let value: serde_json::Value =
         serde_json::from_str(&content).unwrap_or(serde_json::Value::Null);
     PermissionRules::from_json(&value)
@@ -37,9 +41,12 @@ fn merge_settings_permissions(rules: &mut PermissionRules, project_dir: &Path) {
         project_dir.join(".sinocode").join("settings.json"),
     ];
     for path in candidates {
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        // 同 load_user_permission_rules：GBK 编码的 settings.json 不得被静默跳过，
+        // 否则项目级 deny 规则整体失效。
+        let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
+        let content = crate::decode_output(&bytes);
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) else {
             continue;
         };
@@ -154,5 +161,33 @@ mod tests {
         let rules = load_permission_rules(None, Some(&project));
 
         assert_eq!(rules.deny, vec!["bash".to_string()]);
+    }
+
+    /// 权限配置是非 UTF-8 编码（GBK）时，`deny` 规则不能静默丢失。
+    ///
+    /// 2026-11-21 排查：`load_user_permission_rules` / `merge_settings_permissions`
+    /// 都用 `read_to_string`，GBK 文件解码失败后 `let Ok(..) else { return default }`
+    /// 静默吞掉——用户写下的 `deny` 一条都不生效，属**安全降级**。
+    /// JSON 规范虽要求 UTF-8，但中文 Windows 编辑器默认存 GBK，实机上很容易发生。
+    #[cfg(windows)]
+    #[test]
+    fn gbk_encoded_permissions_are_not_silently_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("permissions.json");
+        // 规则值用中文工具名不现实，这里只让**中文注释性字符串**触发非 UTF-8：
+        // 内容为 {"deny":["write_file"],"note":"危险操作"} 的 GBK 字节。
+        let gbk = encoding_rs::GBK
+            .encode(r#"{"deny":["write_file"],"note":"危险操作"}"#)
+            .0
+            .into_owned();
+        std::fs::write(&path, &gbk).unwrap();
+
+        let rules = load_user_permission_rules(&path);
+
+        assert_eq!(
+            rules.deny,
+            vec!["write_file".to_string()],
+            "GBK 编码的 deny 规则不得被静默丢弃"
+        );
     }
 }

@@ -8,6 +8,29 @@
 
 ## [Unreleased] — 2026-11-21
 
+### 修复：GBK 编码的权限配置导致 `deny` 规则静默失效（安全降级）
+
+**现象**：`permissions.json` / 项目级 `.claude|.sinocode/settings.json` 若以 GBK 保存
+（中文 Windows 编辑器默认编码），其中配置的 `deny` 规则**一条都不生效**，且无任何提示。
+
+**根因**：`permission_io::load_user_permission_rules` 与 `merge_settings_permissions`
+都用 `std::fs::read_to_string`，非 UTF-8 直接 `Err`；两处都是
+`let Ok(..) else { return default / continue }`，把「解码失败」与「文件不存在」
+当成同一件事静默吞掉。JSON 规范要求 UTF-8，但实机上 GBK 存档很常见，
+失效方向又是**放宽**而非收紧，属安全降级。
+
+**修复**：两处均改为 `std::fs::read` + `crate::decode_output`（UTF-8 → GBK →
+Shift_JIS → Big5 的同一套解码阶梯，与 `read_file` 主路径一致）。文件不存在、
+JSON 非法时的降级行为保持不变。
+
+**验证**：
+- 新增 `gbk_encoded_permissions_are_not_silently_dropped`：把
+  `{"deny":["write_file"],"note":"危险操作"}` 以 GBK 字节写入 `permissions.json`，
+  断言 `deny` 仍含 `write_file`。
+- **修复前实测该用例失败**（`left: []`，规则被丢弃），修复后通过。
+- `cargo test -p sinocode-tools --lib`：747 passed / 0 failed；
+  `cargo clippy --workspace --all-targets -- -D warnings` 零告警。
+
 ### 修复：`rule://` 读不到 GBK 编码的规则文件
 
 **现象**：规则文件写成 GBK（中文 Windows 编辑器默认）时，`read_file("rule://<name>")`
