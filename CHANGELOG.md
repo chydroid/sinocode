@@ -58,6 +58,8 @@
   LF 占多数时改 CRLF 段落，写回仍为 CRLF。
 - 新增批量 `test_edit_file_batch_preserves_each_span_eol`：同一次 `edits[]` 里改 LF 与
   CRLF 两段，各自按区间换行写回（锁住批量分支不共用全文件口径）。
+- 新增 `test_edit_file_single_line_span_falls_back_to_file_majority_eol`：区间不含换行时，
+  新插入的换行回落文件多数派（锁住第三分支）。
 - 新增压测用例 D6 `deep-mixed-eol-segment` 与 D7 `deep-mixed-eol-batch`，
   压测集扩到 13 个用例并 13/13 通过。
 - `cargo test -p sinocode-tools --lib` 736 passed / 0 failed，既有 CRLF 保真用例未回归。

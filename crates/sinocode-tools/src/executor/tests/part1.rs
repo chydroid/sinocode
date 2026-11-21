@@ -1756,6 +1756,42 @@ async fn test_edit_file_batch_preserves_each_span_eol() {
     );
 }
 
+/// `span_prefers_crlf` 的第三分支：命中区间**不含换行**（单行编辑）时，
+/// 插入的新换行回落到全文件多数派。
+///
+/// 这条锁的是 `span_prefers_crlf` 的 `fallback_crlf` 分支——把一行改成两行时，
+/// 新插入的换行没有「该段落自身的 EOL」可依，只能沿用文件惯例。
+#[tokio::test]
+async fn test_edit_file_single_line_span_falls_back_to_file_majority_eol() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("mixed_single.txt");
+    // CRLF 3 处 / LF 1 处 → 多数派 CRLF；待编辑的 "x" 所在行是唯一 LF 行。
+    let original = "a\r\nb\r\nx\nc\r\n";
+    tokio::fs::write(&file_path, original).await.unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "mixed_single.txt",
+                "old_str": "x",
+                "new_str": "x1\nx2"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(result.success, "单行编辑应能匹配: {:?}", result.error);
+
+    let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+    assert_eq!(
+        content, "a\r\nb\r\nx1\r\nx2\nc\r\n",
+        "区间无换行时，新插入的换行应沿用文件多数派 CRLF"
+    );
+}
+
 #[tokio::test]
 async fn test_edit_file_fuzzy_multiple_start_line_disambiguation() {
     // 同一片段整行空白容忍命中 2 处（缩进 4 / 6 空格不同），old_str 为 2 空格缩进：
