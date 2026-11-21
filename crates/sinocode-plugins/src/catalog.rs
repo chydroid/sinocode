@@ -314,9 +314,12 @@ fn preserve_secrets(
     params: &mut HashMap<String, String>,
 ) -> PluginResult<()> {
     let servers_path = dest.join("mcp").join("servers.json");
-    let Ok(content) = std::fs::read_to_string(&servers_path) else {
+    // 用户会给 servers.json 加中文说明，中文 Windows 编辑器会存成 GBK；
+    // 直接 read_to_string 会让整份读取失败，重装时旧密钥被静默丢弃。
+    let Ok(bytes) = std::fs::read(&servers_path) else {
         return Ok(());
     };
+    let content = sinocode_tools::decode_output(&bytes);
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) else {
         return Ok(());
     };
@@ -836,6 +839,46 @@ mod tests {
         assert_eq!(
             v["mcpServers"]["openviking"]["headers"]["Authorization"],
             "Bearer secret-k"
+        );
+    }
+
+    /// 重装保留密钥：`mcp/servers.json` 被存成 GBK（用户加了中文说明）时，
+    /// 旧密钥不能被静默丢弃——读失败会让重装的必填校验直接报错。
+    ///
+    /// 2026-11-21 实测：`preserve_secrets` 用 `read_to_string` 读该文件，
+    /// 中文 Windows 编辑器存成 GBK 后整份读取失败，用户必须重新填一次密钥。
+    #[tokio::test]
+    async fn reinstall_preserves_secret_from_gbk_servers_json() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let entry = get_entry("tavily-search").unwrap();
+
+        let dest = install_builtin(
+            entry,
+            &p(&[("api_key", "tvly-secret")]),
+            "project",
+            Some(&project),
+        )
+        .await
+        .unwrap();
+
+        // 用 GBK 覆盖 servers.json：正文含中文说明（"中文说明" 的 GBK 字节）。
+        let servers_path = dest.join("mcp/servers.json");
+        let mut gbk: Vec<u8> = br#"{"mcpServers":{"tavily-search":{"description":""#.to_vec();
+        gbk.extend_from_slice(&[0xD6, 0xD0, 0xCE, 0xC4, 0xCB, 0xB5, 0xC3, 0xF7]);
+        gbk.extend_from_slice(br#"","env":{"TAVILY_API_KEY":"tvly-secret"}}}}"#);
+        std::fs::write(&servers_path, &gbk).unwrap();
+
+        // 重装：密钥留空 → 旧值应从 GBK 文件里读回来（不应静默丢失）
+        install_builtin(entry, &p(&[("api_key", "")]), "project", Some(&project))
+            .await
+            .unwrap();
+        let servers = std::fs::read_to_string(&servers_path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&servers).unwrap();
+        assert_eq!(
+            v["mcpServers"]["tavily-search"]["env"]["TAVILY_API_KEY"],
+            "tvly-secret"
         );
     }
 }

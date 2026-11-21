@@ -8,6 +8,28 @@
 
 ## [Unreleased] — 2026-11-21
 
+### 修复：重装内置插件时 GBK 编码的 `mcp/servers.json` 导致密钥丢失
+
+**现象**：`sinocode-plugins` 内置目录插件（Tavily / OpenViking 等）重装时会从旧的
+`mcp/servers.json` 按 `secret_pointer` 保留用户已填的密钥。用户在 `servers.json`
+里加中文说明后，中文 Windows 编辑器把它存成 GBK，`preserve_secrets` 的
+`std::fs::read_to_string` 直接失败并 `return Ok(())`，于是**旧密钥被静默丢弃**，
+重装后必须重新填写 API Key。
+
+**根因**：解码失败被当成「文件不存在」，与此前 `config.toml` / `.gitignore` /
+`compat.rs` / 权限配置的修复属同一类缺陷。
+
+**修复**：`crates/sinocode-plugins/src/catalog.rs` 的 `preserve_secrets` 改为
+`std::fs::read` + `sinocode_tools::decode_output`，与 `read_file` 工具的多编码口径一致
+（UTF-8 / GBK / Shift_JIS / Big5 / EUC-KR 依次尝试）。
+
+**验证**：
+- 新增 `reinstall_preserves_secret_from_gbk_servers_json`：写入真实 GBK 字节的
+  `mcp/servers.json`（含中文说明），重装后断言 `params["api_key"]` 仍为旧值。
+  修复前该用例失败（`缺少必填参数: Tavily API Key`），修复后通过。
+- `cargo test -p sinocode-plugins`：283 passed / 0 failed；`cargo clippy
+  -p sinocode-plugins --all-targets -- -D warnings` 与 `cargo fmt --all -- --check` 均通过。
+
 ### 修复：GBK 编码的项目指令 / Claude 兼容配置被静默丢弃
 
 **现象**：`SINOCODE.md` / `CLAUDE.md` 里写中文说明（中文 Windows 编辑器常存成 GBK）
