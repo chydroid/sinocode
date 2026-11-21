@@ -44,11 +44,14 @@ pub(crate) fn interactive_startup_confirm(
     // 不再弹出启动确认；只有首次打开（Unconfirmed）才需要交互。
     let initial_status =
         sinocode_core::workspace_trust_status(std::path::Path::new(project_dir.as_str()));
+    // 与欢迎横幅 / TUI 品牌行共用「小机器人」图标，让首启界面统一有图标。
+    let icon = crate::pixel_logo::compact_icon();
     if initial_status != sinocode_core::TrustStatus::Unconfirmed {
         println!();
         println!(
-            "{}",
-            cli_color("🔒 可信沙箱（沿用已有记录，跳过启动询问）", "\x1b[1;36m")
+            "{}  {}",
+            icon,
+            cli_color("可信沙箱（沿用已有记录，跳过启动询问）", "\x1b[1;36m")
         );
         println!("  操作系统: {}", os_display);
         println!("  项目根目录(沙箱根): {}", display_path);
@@ -66,7 +69,7 @@ pub(crate) fn interactive_startup_confirm(
     }
 
     println!();
-    println!("{}", cli_color("🔒 可信沙箱启动确认", "\x1b[1;36m"));
+    println!("{}  {}", icon, cli_color("可信沙箱启动确认", "\x1b[1;36m"));
     println!("  操作系统: {}", os_display);
     println!("  项目根目录(沙箱根): {}", display_path);
     println!("  沙箱内授予: 文件的完全 读/写/执行 访问权限");
@@ -211,11 +214,19 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
         }
     });
 
-    /// 渲染 REPL 提示符：`sinocode>` 着为青色，使输入区在运行期与输出区区分清晰。
-    /// 非 TTY 时退化为纯文本，避免在管道/重定向里混入转义序列。
+    /// REPL 提示符：传给 rustyline 的必须是**纯文本**。
+    ///
+    /// 2026-11-21 修复：此前把 ANSI 色码预烘焙进提示符字符串，而 rustyline 14
+    /// 在 Windows 控制台后端用 `calculate_position`（裸 unicode-width，不剥离
+    /// 转义序列）计算提示符宽度——`\x1b[1;36m` + `\x1b[0m` 被当成 9 个可见列
+    /// （`[` `1` `;` `3` `6` `m` `[` `0` `m`），光标落点比真实提示符末尾右移
+    /// 9 列（约 4~5 个汉字宽）。这段“空格”不在输入缓冲里，Backspace 自然删不掉。
+    /// 上色改由 `SlashCommandCompleter::highlight_prompt` 在渲染时注入：
+    /// rustyline 对 highlight 输出走剥转义的宽度计算，布局与光标不受影响；
+    /// 非 TTY / NO_COLOR 时 rustyline 不调用 highlighter，天然退化为纯文本。
     /// 多行块整块在同一 readline 缓冲里编辑（Validator 驱动），不再换提示符。
-    fn colored_repl_prompt() -> String {
-        cli_color("sinocode> ", "\x1b[1;36m")
+    fn repl_prompt() -> String {
+        "sinocode> ".to_string()
     }
 
     /// 主循环一次等待的结果：用户的输入事件，或后台工作到点。
@@ -298,7 +309,7 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
             // 自动安装提示同样在此独占控制台的时机打印（不打断输入/推理）
             drain_update_notes(&update_notes);
             println!("{}", divider);
-            reader.readline(colored_repl_prompt());
+            reader.readline(repl_prompt());
             awaiting_input = true;
         }
 

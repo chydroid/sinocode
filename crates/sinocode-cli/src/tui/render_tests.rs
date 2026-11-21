@@ -151,6 +151,52 @@ fn assert_fits(lines: &[String], max_width: usize, ctx: &str) {
     }
 }
 
+// ── 空态欢迎页 ──
+
+#[test]
+fn welcome_splash_shows_pixel_logo_beside_brand_text() {
+    // 空 App = 启动 / `/clear` 之后的空态：对话区画出「像素机器人在左、
+    // 三行文案在右」的并排欢迎页。这里渲染真实 ui() 管线守住布局：
+    // 1) 像素徽标（半块字符 ▀▄█）出现在文案左侧、同一行；
+    // 2) 名称/版本 + 双标语垂直居中在徽标右侧的第 2/3/4 行；
+    // 3) 整体 8 行徽标 + 引导，不折行丢字。
+    let mut a = app();
+    let (lines, _) = render(&mut a, 80, 24);
+
+    // 像素机器人用半块字符绘制，且位于文案左侧（同一物理行）。
+    // 状态栏也有 "SinoCode vX"，但它没有半块字符——用两者同时出现定位
+    // 欢迎页品牌行（中文在 TestBackend 里被渲染成「就 绪」带空格，不能靠它排除）。
+    let brand_row = lines
+        .iter()
+        .find(|l| l.contains("SinoCode") && (l.contains('▀') || l.contains('▄')))
+        .expect("含像素徽标的欢迎页品牌行可见");
+    let logo_end = brand_row
+        .chars()
+        .collect::<Vec<_>>()
+        .iter()
+        .rposition(|&c| c == '▀' || c == '▄' || c == '█')
+        .expect("徽标像素存在");
+    let name_start = brand_row.find("SinoCode").expect("名称在徽标右侧");
+    assert!(
+        logo_end < name_start,
+        "徽标应在文案左侧: 徽标末列 {logo_end} vs 名称起始 {name_start}"
+    );
+
+    let flat = squeezed(&lines.join(""));
+    assert!(
+        flat.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))),
+        "欢迎页应含版本号: {flat}"
+    );
+    assert!(
+        flat.contains("中国人的编码神器"),
+        "欢迎页应含主标语: {flat}"
+    );
+    assert!(
+        flat.contains("快·稳·懂你的编码伙伴"),
+        "欢迎页应含副标语: {flat}"
+    );
+}
+
 // ── CJK 折行 ──
 
 #[test]

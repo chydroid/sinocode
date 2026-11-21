@@ -492,10 +492,14 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
     }
 }
 
-/// 空态欢迎页：像素徽标 + 名称/标语/一行引导。
+/// 空态欢迎页：像素机器人（左）+ 三行提示（右）并排。
+///
+/// 与 REPL 横幅同款布局：左侧 8 行像素徽标，右侧三条提示垂直居中对准脸部，
+/// 整体 8 行——比旧的「8 行徽标 + 名称/标语各占一行」紧凑，且保留像素品牌。
+/// 右侧文案：名称/版本（青、粗）、主标语（琥珀 warn）、副标语（暗 muted）。
 ///
 /// 只在对话区零物理行时由 [`render_chat_area`] 调用。纯展示、不改 `App`；
-/// 小终端按高度退化（放不下徽标就只画文字，再小直接不画），绝不挤压布局。
+/// 终端放不下 8 行徽标时退化成旧的纯文字形态，绝不挤压布局。
 fn render_welcome_splash(f: &mut Frame, area: Rect, app: &App) {
     // 对话区只有上边框：内容从下一行开始
     let inner = Rect {
@@ -508,42 +512,63 @@ fn render_welcome_splash(f: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    let light = app.theme == theme::Theme::light();
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    // 徽标 8 行；高度不够时只留文字（窄/矮窗口优先保证可用性）
-    if inner.height >= 13 {
-        lines.extend(crate::pixel_logo::tui_lines(light));
-        lines.push(Line::from(""));
-    }
-    lines.push(Line::from(vec![
-        Span::styled(
-            "SinoCode",
-            Style::default()
-                .fg(app.theme.text)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("  v{}", env!("CARGO_PKG_VERSION")),
+    let accent = if app.theme == theme::Theme::light() {
+        Color::Rgb(13, 148, 136) // --accent，浅底下清晰
+    } else {
+        Color::Cyan
+    };
+
+    // 右侧三行（垂直居中到第 2/3/4 行，对准机器人脸部）。
+    let right = vec![
+        Line::from(vec![
+            Span::styled(
+                "SinoCode",
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  v{}", env!("CARGO_PKG_VERSION")),
+                Style::default().fg(app.theme.muted),
+            ),
+        ]),
+        Line::from(Span::styled(
+            crate::pixel_logo::TAGLINE_MAIN,
+            Style::default().fg(app.theme.warn),
+        )),
+        Line::from(Span::styled(
+            if inner.width >= 48 {
+                crate::pixel_logo::TAGLINE_SUB
+            } else {
+                crate::pixel_logo::TAGLINE_MIN
+            },
             Style::default().fg(app.theme.muted),
-        ),
-    ]));
-    lines.push(Line::from(Span::styled(
-        // 长标语约 46 显示列：窄终端改用短版，避免 Paragraph 折行后
-        // 实际高度超过 content_h 而被裁切（content_h 按逻辑行数计算）。
-        if inner.width >= 48 {
-            "中国人的编码神器 · 快 / 稳 / 懂你的编码伙伴"
-        } else if inner.width >= 30 {
-            "快 · 稳 · 懂你的编码伙伴"
-        } else {
-            "中国人的编码神器"
-        },
-        Style::default().fg(app.theme.muted),
-    )));
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "输入消息开始，或 /help 查看命令",
-        Style::default().fg(app.theme.muted),
-    )));
+        )),
+    ];
+
+    // 高度够、宽度能容下「图标 20 列 + 间隔 2 列 + 最长文案」才画并排徽标；
+    // 否则退化为无图标的纯文字（保留引导行），小终端优先保证可用。
+    let min_banner_width = (crate::pixel_logo::WIDTH + 2 + 30) as u16;
+    let lines = if inner.height >= crate::pixel_logo::BANNER_ROWS as u16 + 2
+        && inner.width >= min_banner_width
+    {
+        let mut banner = crate::pixel_logo::tui_banner(app.theme == theme::Theme::light(), &right);
+        banner.push(Line::from(""));
+        banner.push(Line::from(Span::styled(
+            "输入消息开始，或 /help 查看命令",
+            Style::default().fg(app.theme.muted),
+        )));
+        banner
+    } else {
+        vec![
+            right[0].clone(),
+            right[1].clone(),
+            right[2].clone(),
+            Line::from(""),
+            Line::from(Span::styled(
+                "输入消息开始，或 /help 查看命令",
+                Style::default().fg(app.theme.muted),
+            )),
+        ]
+    };
 
     let content_h = lines.len() as u16;
     let top = inner.y + inner.height.saturating_sub(content_h) / 2;

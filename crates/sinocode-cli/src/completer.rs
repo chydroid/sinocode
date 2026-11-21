@@ -253,6 +253,24 @@ impl Hinter for SlashCommandCompleter {
 }
 
 impl Highlighter for SlashCommandCompleter {
+    /// 提示符青色在**渲染时**注入，绝不能预烘焙进传给 `readline` 的字符串：
+    /// rustyline 14 的 Windows 控制台后端按裸 unicode-width 计算提示符占位
+    /// （不剥离 ANSI 转义），预烘焙会把 `\x1b[1;36m`+`\x1b[0m` 多算成 9 个
+    /// 可见列，光标落在提示符右侧 9 列的“幽灵空格”处且 Backspace 删不掉
+    /// （2026-11-21 用户反馈）。highlight 输出走剥转义的宽度计算，无此问题；
+    /// 非 TTY / NO_COLOR 时 rustyline 不调用本方法，提示符天然为纯文本。
+    fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
+        &'s self,
+        prompt: &'p str,
+        default: bool,
+    ) -> Cow<'b, str> {
+        if default && prompt.starts_with("sinocode>") {
+            Cow::Owned(format!("\x1b[1;36m{prompt}\x1b[0m"))
+        } else {
+            Cow::Borrowed(prompt)
+        }
+    }
+
     /// hint 与正文同色时容易被误认为已输入内容；显式染成暗灰。
     /// rustyline 只在终端启用颜色时调用本方法，重定向输出时不会带转义序列。
     fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
@@ -527,5 +545,28 @@ mod tests {
         assert_eq!(completer.hint("```\nhello", 4, &ctx), None);
         // 斜杠 hint 不受影响
         assert!(completer.hint("/hel", 4, &ctx).is_some());
+    }
+
+    /// 回归（2026-11-21）：提示符必须是纯文本，颜色只能由 highlight_prompt
+    /// 在渲染时注入。预烘焙 ANSI 会被 rustyline Windows 后端多算 9 个可见列，
+    /// 在提示符与首个输入字符之间留出删不掉的“幽灵空格”。
+    #[test]
+    fn repl_prompt_is_plain_text_and_highlight_injects_color() {
+        let completer = SlashCommandCompleter::new();
+        let prompt = "sinocode> ";
+        // 传给 readline 的字符串不得含任何转义序列（宽度 = 可见宽度 10）
+        assert!(!prompt.contains('\x1b'));
+        assert_eq!(prompt.chars().count(), 10);
+        // 默认提示符渲染时着青色，且剥掉转义后与原文逐字一致
+        let hl = completer.highlight_prompt(prompt, true);
+        assert_eq!(hl.as_ref(), "\x1b[1;36msinocode> \x1b[0m");
+        assert_eq!(hl.replace("\x1b[1;36m", "").replace("\x1b[0m", ""), prompt);
+        // 非默认提示符（如 reverse-i-search）原样透传，不误上色
+        assert_eq!(
+            completer.highlight_prompt("(search)`x': ", false),
+            "(search)`x': "
+        );
+        // 其它字符串即使 default=true 也不上色（只认 REPL 提示符前缀）
+        assert_eq!(completer.highlight_prompt("? ", true), "? ");
     }
 }

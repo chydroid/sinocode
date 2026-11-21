@@ -56,25 +56,6 @@ pub(crate) fn stdin_interactive() -> bool {
     std::io::stdin().is_terminal()
 }
 
-/// 计算字符串在终端中的显示宽度（CJK/全角/emoji 占 2 格，ASCII 占 1 格）
-pub(crate) fn cli_display_width(s: &str) -> usize {
-    s.chars()
-        .map(|c| if (c as u32) > 0x2E7F { 2 } else { 1 })
-        .sum()
-}
-
-/// 将字符串居中填充到指定显示宽度（不足则右侧补空格）
-pub(crate) fn cli_center(s: &str, width: usize) -> String {
-    let w = cli_display_width(s);
-    if w >= width {
-        return s.to_string();
-    }
-    let total = width - w;
-    let left = total / 2;
-    let right = total - left;
-    format!("{}{}{}", " ".repeat(left), s, " ".repeat(right))
-}
-
 /// 将字符串按指定显示宽度整体着色（转义序列不计入宽度，先定位后上色）
 pub(crate) fn cli_color(s: &str, code: &str) -> String {
     if cli_colors_enabled() && !code.is_empty() {

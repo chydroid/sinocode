@@ -447,37 +447,23 @@ async fn main_inner() -> anyhow::Result<()> {
         std::process::exit(code as i32);
     }
 
-    // ── 打印欢迎信息（美化彩色横幅：仅保留上下边框，避免左右框线在终端字体下对不齐） ──
+    // ── 打印欢迎信息（左右并排：像素机器人 + 右侧三行文案） ──
+    // 借鉴 TUI 空态欢迎页的并排排版：左侧 8 行像素徽标，右侧三条提示垂直居中
+    // 对准脸部，整体 8 行——比旧的「8 行徽标 + 3 行文案上下堆 11 行」紧凑。
     // 只在纯交互式 REPL 启动 + stdout 是终端时展示；headless / rpc / 子命令 /
     // 管道等路径一律不打，保证机器可读输出不被品牌横幅污染。
     if should_show_banner(&cli) {
-        let inner = 48usize; // 边框显示宽度
-        let border = cli_color(&"═".repeat(inner), "\x1b[1;36m");
-        let title_c = cli_color(
-            &cli_center(
-                &format!("🚀  SinoCode  v{}", env!("CARGO_PKG_VERSION")),
-                inner,
-            ),
-            "\x1b[1;36m",
-        );
-        let tagline_c = cli_color(&cli_center("中国人的编码神器", inner), "\x1b[33m");
-        let sub_c = cli_color(&cli_center("快 · 稳 · 懂你的编码伙伴", inner), "\x1b[2m");
-
-        // 像素徽标「小机器人」：8 行半块字符，居中在横幅宽度内。
-        // NO_COLOR / TERM=dumb 时退化为单色半块剪影；行宽与彩色模式一致，
-        // 居中口径不变。颜色开关与横幅文字共用 terminal::cli_colors_enabled()。
-        let logo = pixel_logo::ansi_lines(pixel_logo::cli_colors_enabled());
-        let logo_pad = " ".repeat(inner.saturating_sub(pixel_logo::WIDTH) / 2);
-        for line in &logo {
-            println!("{logo_pad}{line}");
+        let version = env!("CARGO_PKG_VERSION");
+        // 右侧三行：名称/版本（青）、主标语（琥珀）、副标语（暗）。
+        let right = vec![
+            cli_color(&format!("SinoCode  v{version}"), "\x1b[1;36m"),
+            cli_color(pixel_logo::TAGLINE_MAIN, "\x1b[33m"),
+            cli_color(pixel_logo::TAGLINE_SUB, "\x1b[2m"),
+        ];
+        let banner = pixel_logo::ansi_banner(pixel_logo::cli_colors_enabled(), &right);
+        for line in &banner {
+            println!("{line}");
         }
-        println!();
-
-        println!("{border}");
-        println!("{title_c}");
-        println!("{tagline_c}");
-        println!("{sub_c}");
-        println!("{border}");
         println!();
     }
 

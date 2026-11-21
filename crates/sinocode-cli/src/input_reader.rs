@@ -18,6 +18,7 @@
 // =============================================================================
 
 use crate::completer::SlashCommandCompleter;
+use rustyline::config::Configurer as _;
 use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
 use rustyline::Editor;
@@ -80,6 +81,13 @@ impl InputReader {
                         return;
                     }
                 };
+                // 与 CLI 统一的颜色判定对齐（NO_COLOR / TERM=dumb / 非 TTY）：
+                // rustyline 默认只认平台能力，不认 NO_COLOR。关闭颜色时连
+                // highlight_prompt / highlight_hint 一并停用，提示符与 hint
+                // 都退化为纯文本，与横幅等输出的无色行为保持一致。
+                if !crate::terminal::cli_colors_enabled() {
+                    rl.set_color_mode(rustyline::ColorMode::Disabled);
+                }
                 let completer = SlashCommandCompleter::new();
                 if !custom_commands.is_empty() {
                     completer.set_custom_commands(custom_commands);
