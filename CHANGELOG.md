@@ -8,6 +8,25 @@
 
 ## [Unreleased] — 2026-11-21
 
+### 修复：GBK 编码的 `SINOCODE.md` / `CLAUDE.md` 项目指令被静默丢弃
+
+**现象**：项目指令（`~/.sinocode/SINOCODE.md`、项目级 `SINOCODE.md` / `CLAUDE.md`、
+`SINOCODE.local.md`，以及它们 `@import` 引用的规则文件）都是用中文手写的 Markdown，
+中文 Windows 编辑器常存成 GBK。`context/instructions.rs` 里 5 处读取点全部用
+`read_to_string`，解码失败时上游 `if let Ok(...)` 直接跳过：用户写的项目指令等于不存在，
+且没有任何提示。
+
+**修复**：新增 `read_instructions_text`（`std::fs::read` + `sinocode_tools::decode_output`，
+与 `read_file` 工具口径一致），替换全局 / 项目 / 子目录 / 本地覆盖 / `@import` 全部 5 处读取点。
+
+**验证**：
+- 新增 `test_load_project_instructions_decodes_gbk`：用 GBK 字节构造 `SINOCODE.md`
+  与被 `@import` 的 `rules.md`，断言正文与引用内容都被解码、ASCII 部分保留。
+- `cargo test -p sinocode-core`：2442 passed / 0 failed（含新增用例）。
+- `cargo fmt --all -- --check`、`cargo clippy -p sinocode-core --all-targets -- -D warnings`、
+  `pwsh ./scripts/check-wiring.ps1`（65 条契约 0 失败、零引用 29 = 基线 29）、
+  `cargo metadata --locked` 全部通过。
+
 ### 修复：`@file:` / `@folder:` 引用读不到 GBK 编码的用户文件
 
 **现象**：上下文引用（`@file:` / `@folder:` / `@symbol:` / `@docs:`）读取的都是**用户自己的文件**，

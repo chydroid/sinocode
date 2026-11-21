@@ -7,6 +7,15 @@ use super::*;
 /// 指令文件的最大合并大小（字节）
 pub(super) const MAX_INSTRUCTIONS_SIZE: usize = 64 * 1024; // 64 KiB
 
+/// 读取指令文件：先读字节再按多编码解码（UTF-8 / GBK / Shift_JIS / Big5）。
+///
+/// 项目指令是用户手写的 Markdown，中文 Windows 编辑器常把它存成 GBK。
+/// 直接 `read_to_string` 会整份失败并被调用点静默跳过，指令等于不存在。
+fn read_instructions_text(path: &Path) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(sinocode_tools::decode_output(&bytes))
+}
+
 /// 在同一目录中查找指令文件，按优先级返回第一个找到的
 ///
 /// 优先级：AGENTS.override.md > SINOCODE.override.md > AGENTS.md > SINOCODE.md > CLAUDE.md
@@ -123,7 +132,7 @@ pub(super) fn process_imports(content: &str, base_dir: &Path, depth: u32) -> Str
                     continue;
                 }
             }
-            match std::fs::read_to_string(&resolved) {
+            match read_instructions_text(&resolved) {
                 Ok(imported) => {
                     let imported_dir = resolved.parent().unwrap_or(base_dir);
                     let processed = process_imports(&imported, imported_dir, depth + 1);
@@ -174,7 +183,7 @@ pub fn load_project_instructions_with_cwd(project_root: &Path, cwd: &Path) -> Op
 
     // 1. 全局指令
     if let Some(global_path) = find_global_instructions() {
-        if let Ok(content) = std::fs::read_to_string(&global_path) {
+        if let Ok(content) = read_instructions_text(&global_path) {
             let processed =
                 process_imports(&content, global_path.parent().unwrap_or(Path::new(".")), 0);
             total_size += processed.len();
@@ -185,7 +194,7 @@ pub fn load_project_instructions_with_cwd(project_root: &Path, cwd: &Path) -> Op
 
     // 2. 项目根指令
     if let Some(root_path) = find_instruction_file(project_root) {
-        if let Ok(content) = std::fs::read_to_string(&root_path) {
+        if let Ok(content) = read_instructions_text(&root_path) {
             let processed = process_imports(&content, project_root, 0);
             total_size += processed.len();
             parts.push(("项目根".to_string(), processed));
@@ -199,7 +208,7 @@ pub fn load_project_instructions_with_cwd(project_root: &Path, cwd: &Path) -> Op
         for component in relative.components() {
             current = current.join(component);
             if let Some(dir_path) = find_instruction_file(&current) {
-                if let Ok(content) = std::fs::read_to_string(&dir_path) {
+                if let Ok(content) = read_instructions_text(&dir_path) {
                     let processed = process_imports(&content, &current, 0);
                     total_size += processed.len();
                     parts.push(("子目录".to_string(), processed));
@@ -214,7 +223,7 @@ pub fn load_project_instructions_with_cwd(project_root: &Path, cwd: &Path) -> Op
     for name in &local_candidates {
         let local_path = cwd.join(name);
         if local_path.is_file() {
-            if let Ok(content) = std::fs::read_to_string(&local_path) {
+            if let Ok(content) = read_instructions_text(&local_path) {
                 let processed = process_imports(&content, cwd, 0);
                 total_size += processed.len();
                 parts.push(("本地覆盖".to_string(), processed));

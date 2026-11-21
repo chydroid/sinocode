@@ -1470,6 +1470,41 @@ fn test_load_project_instructions_imports() {
     let _ = std::fs::remove_dir(&tmp);
 }
 
+/// GBK 编码的 `SINOCODE.md` 与被 `@import` 的规则文件不能整份丢失。
+///
+/// 2026-11-21 实测：`read_instructions_text` 之前用 `read_to_string`，GBK 文件
+/// 直接报 `stream did not contain valid utf-8`，调用点 `if let Ok(...)` 静默跳过，
+/// 用户写的中文项目指令等于不存在。
+#[test]
+fn test_load_project_instructions_decodes_gbk() {
+    let tmp = std::env::temp_dir().join("sinocode_test_gbk_instructions");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // GBK 字节：正文「项目指令」与「引用规则」（ASCII 部分保持原样）
+    let main_file = tmp.join("SINOCODE.md");
+    std::fs::write(
+        &main_file,
+        b"# \xCF\xEE\xC4\xBF\xD6\xB8\xC1\xEE\n\n@rules.md\n\nend\n",
+    )
+    .unwrap();
+    let rules_file = tmp.join("rules.md");
+    std::fs::write(&rules_file, b"\xD2\xFD\xD3\xC3\xB9\xE6\xD4\xF2\n").unwrap();
+
+    let content = load_project_instructions(&tmp).expect("GBK 编码的 SINOCODE.md 不应被静默丢弃");
+    assert!(content.contains("项目指令"), "正文应被 GBK 解码: {content}");
+    assert!(
+        content.contains("引用规则"),
+        "@import 的 GBK 文件应被解码: {content}"
+    );
+    assert!(content.contains("end"), "ASCII 部分应保留: {content}");
+
+    // 清理
+    let _ = std::fs::remove_file(&main_file);
+    let _ = std::fs::remove_file(&rules_file);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 // =========================================================================
 // 4 层压缩管线测试
 // =========================================================================
