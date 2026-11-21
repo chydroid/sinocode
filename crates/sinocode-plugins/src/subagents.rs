@@ -76,8 +76,11 @@ impl CustomAgent {
     /// 文件名（去掉 .md）即为 Agent 名称。
     /// 文件可包含 YAML frontmatter（--- 分隔）和正文内容（系统提示词）。
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let content = std::fs::read_to_string(path)
+        // Agent 文件是用户手写的 Markdown；中文 Windows 编辑器可能存成 GBK，
+        // 不能把「非 UTF-8」当成「读失败」而丢掉整个子代理。
+        let bytes = std::fs::read(path)
             .map_err(|e| format!("读取 Agent 文件失败 {}: {}", path.display(), e))?;
+        let content = sinocode_tools::decode_output(&bytes);
 
         let name = path
             .file_stem()
@@ -335,5 +338,28 @@ mod tests {
         assert_eq!(agents.len(), 2);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// GBK 编码的子代理 Markdown 不能因为「非 UTF-8」而整个丢失。
+    #[test]
+    fn test_custom_agent_from_file_decodes_gbk() {
+        let tmp = std::env::temp_dir().join("sinocode_test_agent_gbk");
+        let _ = std::fs::create_dir_all(&tmp);
+        let agent_file = tmp.join("gbk-reviewer.md");
+
+        // GBK 字节：正文「你是一位资深的代码审查专家」
+        let mut bytes: Vec<u8> = b"---\nname: gbk-reviewer\ndescription: gbk agent\n---\n".to_vec();
+        bytes.extend_from_slice(&[
+            0xC4, 0xE3, 0xCA, 0xC7, 0xD2, 0xBB, 0xCE, 0xBB, 0xD7, 0xCA, 0xC9, 0xEE, 0xB5, 0xC4,
+            0xB4, 0xFA, 0xC2, 0xEB, 0xC9, 0xF3, 0xB2, 0xE9, 0xD7, 0xA8, 0xBC, 0xD2,
+        ]);
+        std::fs::write(&agent_file, &bytes).unwrap();
+
+        let agent = CustomAgent::from_file(&agent_file).expect("GBK agent 应能加载");
+        assert_eq!(agent.name, "gbk-reviewer");
+        assert!(agent.system_prompt.contains("代码审查专家"));
+
+        let _ = std::fs::remove_file(&agent_file);
+        let _ = std::fs::remove_dir(&tmp);
     }
 }

@@ -8,6 +8,22 @@
 
 ## [Unreleased] — 2026-11-21
 
+### 修复：GBK 编码的 `SKILL.md` 与子代理文件被整份丢弃
+
+**现象**：技能与子代理都是用户手写的 Markdown（`~/.sinocode/skills/<name>/SKILL.md`、
+`.sinocode/agents/<name>.md`）。中文 Windows 编辑器常把它们存成 GBK，而
+`SkillContent::load` / `CustomAgent::from_file` 都用 `std::fs::read_to_string`：
+解码失败被当成「读失败」，技能与子代理被静默丢弃，界面上只剩「没有可用技能」。
+
+**修复**：
+- `crates/sinocode-plugins/src/skills.rs`：`SkillContent::load` 改为读字节 +
+  `sinocode_tools::decode_output` 多编码解码（与 `read_file`、`compat.rs` 口径一致）。
+- `crates/sinocode-plugins/src/subagents.rs`：`CustomAgent::from_file` 同样改为读字节再解码。
+
+**验证**：新增 `test_skill_content_load_decodes_gbk_skill_md`、
+`test_custom_agent_from_file_decodes_gbk`（用硬编码 GBK 字节，不引入新依赖），
+`cargo test -p sinocode-plugins --lib` 285 passed / 0 failed。
+
 ### 修复：GBK 编码的既有文件让「文件变动」统计失真（会话基线读不出、diff 报错）
 
 **现象**：`/changes` 与任务完成总结里的「文件变动」依赖检查点会话基线（写操作前同步

@@ -119,7 +119,10 @@ impl SkillContent {
     ///
     /// 根据 metadata.file_path 读取 SKILL.md，解析 front matter 和正文。
     pub fn load(metadata: &SkillMetadata) -> std::io::Result<Self> {
-        let content = std::fs::read_to_string(&metadata.file_path)?;
+        // SKILL.md 是用户手写的 Markdown；中文 Windows 编辑器可能存成 GBK，
+        // 直接 read_to_string 会整份失败，技能被静默加载不到。
+        let bytes = std::fs::read(&metadata.file_path)?;
+        let content = sinocode_tools::decode_output(&bytes);
         let (front_matter, body) = parse_front_matter(&content);
 
         // 尝试从 front matter 解析元数据（覆盖传入的 metadata）
@@ -296,5 +299,28 @@ mod tests {
         assert_eq!(skill.metadata.name, "test");
         assert_eq!(skill.metadata.description, "Test description");
         assert!(skill.content.is_empty());
+    }
+
+    /// GBK 编码的 `SKILL.md` 不能被当成读失败而静默丢弃。
+    #[test]
+    fn test_skill_content_load_decodes_gbk_skill_md() {
+        let dir = std::env::temp_dir().join("sinocode_test_skill_gbk");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("SKILL.md");
+
+        // 真实 GBK 字节：「description: 中文描述」「# 说明」「帮助用户」
+        let gbk: &[u8] = b"---\nname: gbk-skill\ndescription: \xD6\xD0\xCE\xC4\xC3\xE8\xCA\xF6\n---\n# \xCB\xB5\xC3\xF7\n\xB0\xEF\xD6\xFA\xD3\xC3\xBB\xA7";
+        std::fs::write(&path, gbk).unwrap();
+
+        let meta = SkillMetadata {
+            file_path: path.clone(),
+            ..Default::default()
+        };
+        let loaded = SkillContent::load(&meta).expect("GBK SKILL.md 应能加载");
+        assert_eq!(loaded.metadata.name, "gbk-skill");
+        assert!(loaded.body.contains("帮助用户"));
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }
