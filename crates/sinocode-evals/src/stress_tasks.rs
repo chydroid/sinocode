@@ -18,12 +18,12 @@ use crate::case::{EvalCase, Expectations, FileExpectation};
 use crate::tasks;
 use serde_json::json;
 
-/// 复杂任务压测集（12 个确定性用例）。
+/// 复杂任务压测集（13 个确定性用例）。
 ///
 /// 前 6 个复用内置离线集里最复杂的用例（多轮工具编排、失败恢复、嵌套目录、
-/// 缺失文件编辑回退、搜索后编辑、覆盖写）；后 6 个（`deep_*`）是针对真实风险面
+/// 缺失文件编辑回退、搜索后编辑、覆盖写）；后 7 个（`deep_*`）是针对真实风险面
 /// 单独构造的深度用例：跨文件重命名、批量编辑原子性、CRLF 保真、多匹配消歧、
-/// 分页读取后远端编辑、混合换行段落保真。
+/// 分页读取后远端编辑、混合换行段落保真、批量编辑换行保真。
 pub fn stress_suite() -> Vec<EvalCase> {
     let mut cases = vec![
         tasks::multi_edit_case(),
@@ -38,6 +38,7 @@ pub fn stress_suite() -> Vec<EvalCase> {
         deep_ambiguous_match_disambiguation_case(),
         deep_paged_read_then_remote_edit_case(),
         deep_mixed_eol_segment_case(),
+        deep_mixed_eol_batch_case(),
     ];
     let total = cases.len();
     for (i, case) in cases.iter_mut().enumerate() {
@@ -384,6 +385,51 @@ fn deep_mixed_eol_segment_case() -> EvalCase {
             files: vec![tasks::file_equals(
                 "mixed.txt",
                 "alpha\r\ny1\ny2\nomega\r\n",
+            )],
+            max_iterations: Some(3),
+            ..tasks::expect_sequence(&["read_file", "edit_file"])
+        },
+    }
+}
+
+/// D7 混合换行 + 批量编辑：一次 `edits[]` 同时改 LF 段落与 CRLF 段落，
+/// 每条编辑各按自己区间的换行写回。
+///
+/// 压测点：单编辑路径已由 D6 覆盖；这里锁的是**批量分支**——若把 EOL 判定
+/// 提到循环外按文件多数派算一次，两条编辑里必有一条被改写成另一种换行。
+fn deep_mixed_eol_batch_case() -> EvalCase {
+    EvalCase {
+        id: "deep-mixed-eol-batch".to_string(),
+        description: "混合换行文件一次批量编辑两段，各自保持原有换行".to_string(),
+        prompt: "把 mixed_batch.txt 里的 x1/x2 改成 p1/p2，c/d 改成 q1/q2，各段换行风格保持不变。"
+            .to_string(),
+        fixture_files: vec![(
+            "mixed_batch.txt".to_string(),
+            "a\r\nb\r\nx1\nx2\nc\r\nd\r\n".to_string(),
+        )],
+        turns: vec![
+            tasks::tool_turn(vec![tasks::tool_call(
+                "d7-read",
+                "read_file",
+                json!({"file_path": "${WORKDIR}/mixed_batch.txt"}),
+            )]),
+            tasks::tool_turn(vec![tasks::tool_call(
+                "d7-edit",
+                "edit_file",
+                json!({
+                    "file_path": "${WORKDIR}/mixed_batch.txt",
+                    "edits": [
+                        {"old_str": "x1\nx2", "new_str": "p1\np2"},
+                        {"old_str": "c\r\nd", "new_str": "q1\r\nq2"}
+                    ]
+                }),
+            )]),
+            tasks::text_turn("已完成：两条编辑分别落在 LF / CRLF 段落，换行均保持原样。"),
+        ],
+        expect: Expectations {
+            files: vec![tasks::file_equals(
+                "mixed_batch.txt",
+                "a\r\nb\r\np1\np2\nq1\r\nq2\r\n",
             )],
             max_iterations: Some(3),
             ..tasks::expect_sequence(&["read_file", "edit_file"])

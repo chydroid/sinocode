@@ -54,8 +54,13 @@
 **验证**：
 - 新增 `test_edit_file_preserves_mixed_eol_segment`：CRLF/LF 各 2 处的文件里改 LF 段落，
   断言 LF 段落仍是 LF、CRLF 段落仍是 CRLF。
-- 新增压测用例 D6 `deep-mixed-eol-segment`，压测集扩到 12 个用例并 12/12 通过。
-- `cargo test -p sinocode-tools --lib` 734 passed / 0 failed，既有 CRLF 保真用例未回归。
+- 新增反方向 `test_edit_file_preserves_mixed_eol_crlf_segment_under_lf_majority`：
+  LF 占多数时改 CRLF 段落，写回仍为 CRLF。
+- 新增批量 `test_edit_file_batch_preserves_each_span_eol`：同一次 `edits[]` 里改 LF 与
+  CRLF 两段，各自按区间换行写回（锁住批量分支不共用全文件口径）。
+- 新增压测用例 D6 `deep-mixed-eol-segment` 与 D7 `deep-mixed-eol-batch`，
+  压测集扩到 13 个用例并 13/13 通过。
+- `cargo test -p sinocode-tools --lib` 736 passed / 0 failed，既有 CRLF 保真用例未回归。
 
 ## [1.0.590] — 2026-11-21
 

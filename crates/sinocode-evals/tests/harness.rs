@@ -178,7 +178,7 @@ async fn runner_error_is_isolated_to_single_case() {
 #[tokio::test]
 async fn stress_suite_passes() {
     let cases = stress_suite();
-    assert_eq!(cases.len(), 12, "压测集应含 12 个复杂用例");
+    assert_eq!(cases.len(), 13, "压测集应含 13 个复杂用例");
 
     let report = run_suite(&cases).await;
     assert!(
