@@ -8,6 +8,27 @@
 
 ## [Unreleased] — 2026-11-21
 
+### 修复：`write_file` 审批预览把 GBK 既有文件误显示为「新文件」
+
+**现象**：CLI 审批 `write_file` 时，若目标文件已存在且是 GBK 编码，预览显示
+「新文件 N 行」而不是「N 行新增 / M 行删除」——用户在被要求确认**覆盖已有文件**时
+看不到任何将被替换的内容，审批形同虚设。
+
+**根因**：`diff_preview::read_file_content` 用 `std::fs::read_to_string`，GBK 文件
+解码失败返回 `None`；`render_write_diff` 把 `None` 与「文件不存在」视为同一件事，
+走「新文件」分支。与同批发现的 `undo` / `rule://` / 权限配置是同一类缺陷：
+**解码失败被当成「不存在」**。
+
+**修复**：`read_file_content` 改为 `std::fs::read` + `sinocode_tools::decode_output`，
+与 `read_file` 工具共用同一套解码阶梯（UTF-8 → GBK → Shift_JIS → Big5）。
+文件确实不存在时仍返回 `None`，新文件预览语义不变。
+
+**验证**：
+- 新增 `test_read_file_content_decodes_gbk_existing_file`：GBK「你好」写入临时文件，
+  断言读出 `你好`，且端到端预览含「1 行新增」「1 行删除」、**不含**「新文件」。
+- **修复前实测该用例失败**于 `read_file_content(...).expect(...)`，确认是真实缺陷。
+- `cargo test -p sinocode-cli --bin sinocode`：545 passed / 0 failed。
+
 ### 修复：GBK 编码的权限配置导致 `deny` 规则静默失效（安全降级）
 
 **现象**：`permissions.json` / 项目级 `.claude|.sinocode/settings.json` 若以 GBK 保存

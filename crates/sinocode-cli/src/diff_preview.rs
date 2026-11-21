@@ -239,7 +239,11 @@ pub fn render_command_preview(command: &str) -> String {
 /// 用于 write_file 审批时获取现有文件内容以生成 diff
 pub fn read_file_content(path: &str) -> Option<String> {
     let expanded = expand_path(path);
-    std::fs::read_to_string(&expanded).ok()
+    // 读字节再解码：GBK 等非 UTF-8 文件用 read_to_string 会返回 None，
+    // 于是覆盖已有文件的审批预览被误当成「新文件」，用户看不到将被替换的内容
+    // （2026-11-21 实测）。与 read_file 工具共用同一套解码阶梯。
+    let bytes = std::fs::read(&expanded).ok()?;
+    Some(sinocode_tools::decode_output(&bytes))
 }
 
 /// 展开路径中的 ~ 和环境变量
@@ -527,5 +531,35 @@ mod tests {
     fn test_strip_ansi_for_width_handles_csi() {
         assert_eq!(strip_ansi_for_width("\x1b[31mred\x1b[0m"), "red");
         assert_eq!(strip_ansi_for_width("plain"), "plain");
+    }
+
+    /// `write_file` 审批预览必须能读出 GBK 编码的既有文件。
+    ///
+    /// 2026-11-21 实测：`read_file_content` 用 `read_to_string`，GBK 文件返回 `None`，
+    /// 于是 `render_write_diff` 走「新文件」分支——用户在**覆盖已有文件**的审批
+    /// 提示里看到的是「新文件」，看不到将要被替换的内容，等于审批时没有 diff。
+    #[cfg(windows)]
+    #[test]
+    fn test_read_file_content_decodes_gbk_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gbk.txt");
+        // 「你好」的 GBK 字节 + LF
+        std::fs::write(&path, vec![0xC4, 0xE3, 0xBA, 0xC3, b'\n']).unwrap();
+
+        let content = read_file_content(&path.to_string_lossy())
+            .expect("GBK 既有文件应可读出内容用于 diff 预览");
+        assert_eq!(content, "你好\n");
+
+        // 端到端：预览应走「覆盖」分支并展示删除/新增，而不是当成新文件
+        let preview = render_write_diff(&path.to_string_lossy(), Some(&content), "世界\n");
+        let plain = strip_ansi_for_width(&preview);
+        assert!(
+            plain.contains("1 行新增") && plain.contains("1 行删除"),
+            "覆盖 GBK 文件应展示真实 diff，实际: {plain}"
+        );
+        assert!(
+            !plain.contains("新文件"),
+            "不得把既有文件当成新文件，实际: {plain}"
+        );
     }
 }
