@@ -38,6 +38,11 @@
 - 新增 `test_write_file_preserves_utf8_bom`、`test_write_file_new_file_has_no_bom`、
   `test_write_file_preserves_gbk_encoding`（Windows）。
 - `cargo test -p sinocode-tools --lib write_file`：15 passed / 0 failed。
+- 新增压测用例 D9 `deep-write-preserves-bom`，压测集扩到 15 个并 15/15 通过。
+  为此给 `FileExpectation` 增加字节级 `has_bom` 断言（`content_equals` 走
+  `read_to_string`，BOM 会被当普通字符 U+FEFF 读进来，无法干净表达该期望）。
+  **负向实证**：临时把写回改回 `content.as_bytes()`，D9 精确报
+  「期望 UTF-8 BOM true，实际 false」；恢复后回到 PASS。
 
 ### 修复：单行改多行时新换行被文件多数派污染（混合换行文件）
 

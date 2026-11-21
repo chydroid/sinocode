@@ -305,6 +305,20 @@ fn check_file(expect: &FileExpectation, workdir: &Path) -> CheckResult {
         }
     }
 
+    if let Some(want_bom) = expect.has_bom {
+        let bytes = match std::fs::read(&full) {
+            Ok(b) => b,
+            Err(e) => return CheckResult::failed(name, format!("读取失败: {e}")),
+        };
+        let actual_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+        if want_bom != actual_bom {
+            return CheckResult::failed(
+                name,
+                format!("期望 UTF-8 BOM {want_bom}，实际 {actual_bom}"),
+            );
+        }
+    }
+
     if expect.content_contains.is_some() || expect.content_equals.is_some() {
         let content = match std::fs::read_to_string(&full) {
             Ok(c) => c,

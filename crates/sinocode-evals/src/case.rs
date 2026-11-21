@@ -112,4 +112,10 @@ pub struct FileExpectation {
     /// 期望文件内容与之完全相等
     #[serde(default)]
     pub content_equals: Option<String>,
+    /// 期望是否带 UTF-8 BOM（None 表示不检查）。
+    ///
+    /// `content_equals` 走 `read_to_string`，BOM 会被当作普通字符 U+FEFF 读进来，
+    /// 用它表达「BOM 必须保留」既绕又脆；这里直接按字节前缀判定，语义明确。
+    #[serde(default)]
+    pub has_bom: Option<bool>,
 }

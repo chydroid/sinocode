@@ -18,12 +18,13 @@ use crate::case::{EvalCase, Expectations, FileExpectation};
 use crate::tasks;
 use serde_json::json;
 
-/// 复杂任务压测集（14 个确定性用例）。
+/// 复杂任务压测集（15 个确定性用例）。
 ///
 /// 前 6 个复用内置离线集里最复杂的用例（多轮工具编排、失败恢复、嵌套目录、
-/// 缺失文件编辑回退、搜索后编辑、覆盖写）；后 7 个（`deep_*`）是针对真实风险面
-/// 单独构造的深度用例：跨文件重命名、批量编辑原子性、CRLF 保真、多匹配消歧、
-/// 分页读取后远端编辑、混合换行段落保真、批量编辑换行保真、单行改多行换行保真。
+/// 缺失文件编辑回退、搜索后编辑、覆盖写）；后 9 个（`deep_*`）是针对真实风险面
+/// 单独构造的深度用例：跳文件重命名、批量编辑原子性、CRLF 保真、多匹配消歧、
+/// 分页读取后远端编辑、混合换行段落保真、批量编辑换行保真、单行改多行换行保真、
+/// 覆盖写保留 UTF-8 BOM。
 pub fn stress_suite() -> Vec<EvalCase> {
     let mut cases = vec![
         tasks::multi_edit_case(),
@@ -40,6 +41,7 @@ pub fn stress_suite() -> Vec<EvalCase> {
         deep_mixed_eol_segment_case(),
         deep_mixed_eol_batch_case(),
         deep_single_line_split_eol_case(),
+        deep_write_preserves_bom_case(),
     ];
     let total = cases.len();
     for (i, case) in cases.iter_mut().enumerate() {
@@ -120,12 +122,14 @@ fn deep_cross_file_rename_case() -> EvalCase {
                     exists: Some(true),
                     content_contains: Some("pub fn new_name() -> u32 {".to_string()),
                     content_equals: None,
+                    has_bom: None,
                 },
                 FileExpectation {
                     path: "src/main.rs".into(),
                     exists: Some(true),
                     content_contains: Some("new_name());".to_string()),
                     content_equals: None,
+                    has_bom: None,
                 },
             ],
             max_iterations: Some(7),
@@ -294,6 +298,7 @@ fn deep_ambiguous_match_disambiguation_case() -> EvalCase {
                     "fn a() {\n    println!(\"x\");\n}\nfn b() {\n    println!(\"y\");\n}\n"
                         .to_string(),
                 ),
+                has_bom: None,
             }],
             max_iterations: Some(4),
             ..tasks::expect_sequence(&["read_file", "edit_file", "edit_file"])
@@ -344,6 +349,7 @@ fn deep_paged_read_then_remote_edit_case() -> EvalCase {
                 exists: Some(true),
                 content_contains: Some("line-2999-fixed".to_string()),
                 content_equals: None,
+                has_bom: None,
             }],
             max_iterations: Some(4),
             ..tasks::expect_sequence(&["read_file", "read_file", "edit_file"])
@@ -470,6 +476,43 @@ fn deep_single_line_split_eol_case() -> EvalCase {
             files: vec![tasks::file_equals("split.txt", "a\r\nb\r\nx1\nx2\nc\r\n")],
             max_iterations: Some(3),
             ..tasks::expect_sequence(&["read_file", "edit_file"])
+        },
+    }
+}
+
+/// D9 覆盖写保编码：带 UTF-8 BOM 的文件被 `write_file` 全文覆写后，
+/// BOM 必须仍在，且正文恰好是模型给的内容。
+///
+/// 压测点：旧实现直接写 `content.as_bytes()`，BOM 静默消失（依赖 BOM
+/// 判定编码的工具链随之误判）。这里用字节级 `has_bom` 断言锁定，
+/// 而不是靠 `content_equals` 里塞一个不可见的 U+FEFF。
+fn deep_write_preserves_bom_case() -> EvalCase {
+    EvalCase {
+        id: "deep-write-preserves-bom".to_string(),
+        description: "覆盖带 BOM 的文件时不得丢弃 UTF-8 BOM".to_string(),
+        prompt: "把 bom.txt 的内容整体改为两行 first 和 second，保留文件原有的编码标记。"
+            .to_string(),
+        fixture_files: vec![("bom.txt".to_string(), "\u{FEFF}old\n".to_string())],
+        turns: vec![
+            tasks::tool_turn(vec![tasks::tool_call(
+                "d9-read",
+                "read_file",
+                json!({"file_path": "${WORKDIR}/bom.txt"}),
+            )]),
+            tasks::tool_turn(vec![tasks::tool_call(
+                "d9-write",
+                "write_file",
+                json!({
+                    "file_path": "${WORKDIR}/bom.txt",
+                    "content": "first\nsecond\n"
+                }),
+            )]),
+            tasks::text_turn("已完成：内容已整体替换，原有 UTF-8 BOM 保留。"),
+        ],
+        expect: Expectations {
+            files: vec![tasks::file_with_bom("bom.txt", "first\nsecond\n")],
+            max_iterations: Some(3),
+            ..tasks::expect_sequence(&["read_file", "write_file"])
         },
     }
 }

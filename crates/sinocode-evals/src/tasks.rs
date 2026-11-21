@@ -60,6 +60,21 @@ pub(crate) fn file_equals(path: &str, content: &str) -> FileExpectation {
         exists: Some(true),
         content_contains: None,
         content_equals: Some(content.to_string()),
+        has_bom: None,
+    }
+}
+
+/// 期望文件带 UTF-8 BOM，且正文（剔除 BOM 后）恰好等于 `content`。
+///
+/// 用于锁定「覆盖既有文件不得丢 BOM」：单靠 `file_equals` 无法表达，
+/// 因为 `read_to_string` 会把 BOM 当普通字符读进来。
+pub(crate) fn file_with_bom(path: &str, content: &str) -> FileExpectation {
+    FileExpectation {
+        path: path.into(),
+        exists: Some(true),
+        content_contains: None,
+        content_equals: Some(format!("\u{FEFF}{content}")),
+        has_bom: Some(true),
     }
 }
 
@@ -122,6 +137,7 @@ pub fn create_then_read_case() -> EvalCase {
                 exists: Some(true),
                 content_contains: None,
                 content_equals: Some("hello evals\n".to_string()),
+                has_bom: None,
             }],
             max_iterations: Some(3),
             min_total_tokens: Some(400),
@@ -180,6 +196,7 @@ pub fn tool_failure_recovery_case() -> EvalCase {
                 exists: Some(true),
                 content_contains: None,
                 content_equals: Some("recovered\n".to_string()),
+                has_bom: None,
             }],
             max_iterations: Some(3),
             min_total_tokens: Some(300),
