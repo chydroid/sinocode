@@ -1756,27 +1756,26 @@ async fn test_edit_file_batch_preserves_each_span_eol() {
     );
 }
 
-/// `span_prefers_crlf` 的第三分支：命中区间**不含换行**（单行编辑）时，
-/// 插入的新换行回落到全文件多数派。
+/// 单行改多行：新插入的换行必须沿用**目标行所在段落**的 EOL，而不是文件多数派。
 ///
-/// 这条锁的是 `span_prefers_crlf` 的 `fallback_crlf` 分支——把一行改成两行时，
-/// 新插入的换行没有「该段落自身的 EOL」可依，只能沿用文件惯例。
+/// 2026-11-21 实测缺陷：CRLF 占多数的混合文件里改唯一的 LF 行，旧实现按多数派
+/// 插出 CRLF，在 LF 段落内部制造混排（反向同理）。修复后先看所在行行尾。
 #[tokio::test]
-async fn test_edit_file_single_line_span_falls_back_to_file_majority_eol() {
+async fn test_edit_file_single_line_span_uses_own_line_eol() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let file_path = temp_dir.path().join("mixed_single.txt");
-    // CRLF 3 处 / LF 1 处 → 多数派 CRLF；待编辑的 "x" 所在行是唯一 LF 行。
-    let original = "a\r\nb\r\nx\nc\r\n";
-    tokio::fs::write(&file_path, original).await.unwrap();
-
     let registry = Arc::new(ToolRegistry::default());
-    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
 
+    // CRLF 3 处 / LF 1 处 → 多数派 CRLF，但目标行是 LF：必须插 LF。
+    let lf_case = temp_dir.path().join("lf_target.txt");
+    tokio::fs::write(&lf_case, "a\r\nb\r\nx\nc\r\n")
+        .await
+        .unwrap();
+    let executor = ToolExecutor::new(registry.clone(), test_context(temp_dir.path()));
     let result = executor
         .execute(
             "edit_file",
             &serde_json::json!({
-                "file_path": "mixed_single.txt",
+                "file_path": "lf_target.txt",
                 "old_str": "x",
                 "new_str": "x1\nx2"
             }),
@@ -1784,11 +1783,92 @@ async fn test_edit_file_single_line_span_falls_back_to_file_majority_eol() {
         .await
         .unwrap();
     assert!(result.success, "单行编辑应能匹配: {:?}", result.error);
-
-    let content = tokio::fs::read_to_string(&file_path).await.unwrap();
     assert_eq!(
-        content, "a\r\nb\r\nx1\r\nx2\nc\r\n",
-        "区间无换行时，新插入的换行应沿用文件多数派 CRLF"
+        tokio::fs::read_to_string(&lf_case).await.unwrap(),
+        "a\r\nb\r\nx1\nx2\nc\r\n",
+        "LF 行内插入的换行必须是 LF，不得被文件多数派 CRLF 污染"
+    );
+
+    // 反方向：LF 占多数、目标行是 CRLF → 必须插 CRLF。
+    let crlf_case = temp_dir.path().join("crlf_target.txt");
+    tokio::fs::write(&crlf_case, "a\nb\nx\r\nc\n")
+        .await
+        .unwrap();
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "crlf_target.txt",
+                "old_str": "x",
+                "new_str": "x1\nx2"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(result.success, "单行编辑应能匹配: {:?}", result.error);
+    assert_eq!(
+        tokio::fs::read_to_string(&crlf_case).await.unwrap(),
+        "a\nb\nx1\r\nx2\r\nc\n",
+        "CRLF 行内插入的换行必须是 CRLF"
+    );
+}
+
+/// 末行没有结尾换行时，退回**上一行**的行尾风格（而不是文件多数派）。
+#[tokio::test]
+async fn test_edit_file_last_line_without_eol_uses_previous_line_eol() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("no_tail.txt");
+    // 上一行是 LF，文件多数派却是 CRLF。
+    tokio::fs::write(&file_path, "a\r\nb\r\nc\nx")
+        .await
+        .unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "no_tail.txt",
+                "old_str": "x",
+                "new_str": "x1\nx2"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(result.success, "末行编辑应能匹配: {:?}", result.error);
+    assert_eq!(
+        tokio::fs::read_to_string(&file_path).await.unwrap(),
+        "a\r\nb\r\nc\nx1\nx2",
+        "末行无换行时应沿用上一行的 LF"
+    );
+}
+
+/// 整个文件只有一行且无换行：没有任何行尾可依，才回落文件多数派口径。
+#[tokio::test]
+async fn test_edit_file_single_line_file_falls_back_to_majority() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("one_line.txt");
+    tokio::fs::write(&file_path, "x").await.unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "one_line.txt",
+                "old_str": "x",
+                "new_str": "x1\nx2"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(result.success, "单行文件编辑应能匹配: {:?}", result.error);
+    assert_eq!(
+        tokio::fs::read_to_string(&file_path).await.unwrap(),
+        "x1\nx2",
+        "无任何行尾线索时保持 new_str 原样（多数派为 LF）"
     );
 }
 

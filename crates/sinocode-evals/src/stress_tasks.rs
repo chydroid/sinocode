@@ -18,12 +18,12 @@ use crate::case::{EvalCase, Expectations, FileExpectation};
 use crate::tasks;
 use serde_json::json;
 
-/// 复杂任务压测集（13 个确定性用例）。
+/// 复杂任务压测集（14 个确定性用例）。
 ///
 /// 前 6 个复用内置离线集里最复杂的用例（多轮工具编排、失败恢复、嵌套目录、
 /// 缺失文件编辑回退、搜索后编辑、覆盖写）；后 7 个（`deep_*`）是针对真实风险面
 /// 单独构造的深度用例：跨文件重命名、批量编辑原子性、CRLF 保真、多匹配消歧、
-/// 分页读取后远端编辑、混合换行段落保真、批量编辑换行保真。
+/// 分页读取后远端编辑、混合换行段落保真、批量编辑换行保真、单行改多行换行保真。
 pub fn stress_suite() -> Vec<EvalCase> {
     let mut cases = vec![
         tasks::multi_edit_case(),
@@ -39,6 +39,7 @@ pub fn stress_suite() -> Vec<EvalCase> {
         deep_paged_read_then_remote_edit_case(),
         deep_mixed_eol_segment_case(),
         deep_mixed_eol_batch_case(),
+        deep_single_line_split_eol_case(),
     ];
     let total = cases.len();
     for (i, case) in cases.iter_mut().enumerate() {
@@ -431,6 +432,42 @@ fn deep_mixed_eol_batch_case() -> EvalCase {
                 "mixed_batch.txt",
                 "a\r\nb\r\np1\np2\nq1\r\nq2\r\n",
             )],
+            max_iterations: Some(3),
+            ..tasks::expect_sequence(&["read_file", "edit_file"])
+        },
+    }
+}
+
+/// D8 单行改多行：CRLF 占多数的混合文件里，把唯一的 LF 行拆成两行，
+/// 新插入的换行必须沿用**该行所在段落**的 LF。
+///
+/// 压测点：命中区间不含换行时旧实现直接用全文件多数派，会在 LF 段落
+/// 内部插出 CRLF（制造新的混排）；修复后优先看所在行行尾。
+fn deep_single_line_split_eol_case() -> EvalCase {
+    EvalCase {
+        id: "deep-single-line-split-eol".to_string(),
+        description: "混合换行文件里拆分 LF 行，新换行不得被文件多数派污染".to_string(),
+        prompt: "把 split.txt 里的 x 拆成两行 x1 和 x2，其它行与换行风格保持不变。".to_string(),
+        fixture_files: vec![("split.txt".to_string(), "a\r\nb\r\nx\nc\r\n".to_string())],
+        turns: vec![
+            tasks::tool_turn(vec![tasks::tool_call(
+                "d8-read",
+                "read_file",
+                json!({"file_path": "${WORKDIR}/split.txt"}),
+            )]),
+            tasks::tool_turn(vec![tasks::tool_call(
+                "d8-edit",
+                "edit_file",
+                json!({
+                    "file_path": "${WORKDIR}/split.txt",
+                    "old_str": "x",
+                    "new_str": "x1\nx2"
+                }),
+            )]),
+            tasks::text_turn("已完成：只拆分了 x 行，新换行沿用该行的 LF，CRLF 段落未变。"),
+        ],
+        expect: Expectations {
+            files: vec![tasks::file_equals("split.txt", "a\r\nb\r\nx1\nx2\nc\r\n")],
             max_iterations: Some(3),
             ..tasks::expect_sequence(&["read_file", "edit_file"])
         },

@@ -8,6 +8,46 @@
 
 ## [Unreleased] — 2026-11-21
 
+### 修复：单行改多行时新换行被文件多数派污染（混合换行文件）
+
+**现象**：混合换行文件里把一行拆成两行（`old_str` 不含换行、`new_str` 含换行）时，
+新插入的换行按**全文件多数派**决定，与目标行所在段落不一致，等于在段落内部
+制造新的混排。实测 5 组输入中 3 组出现该问题：
+
+| 原文 | 旧结果 | 期望 |
+|---|---|---|
+| `a\r\nb\r\nx\nc\r\n` | `…x1\r\nx2\n…` | `…x1\nx2\n…` |
+| `a\nb\nx\r\nc\n` | `…x1\nx2\r\n…` | `…x1\r\nx2\r\n…` |
+| `a\r\nb\r\nx`（末行无换行） | `…x1\r\nx2` | 沿用上一行风格 |
+
+纯 LF / 纯 CRLF 文件行为正确，故此前未被发现。
+
+**根因**：`span_prefers_crlf` 的第三分支（命中区间不含换行）直接返回全文件多数派
+`fallback_crlf`，完全没有参考目标行自身的行尾。
+
+**修复**（`crates/sinocode-tools/src/executor/write_edit.rs`）：第三分支改为三级判定——
+先看**所在行的行尾**（`line_eol_after`），末行无结尾换行时看**上一行行尾**
+（`line_eol_before`），两者都没有（单行且无换行的文件）才回落文件多数派。
+前两个分支（区间含 CRLF / 只含 LF）语义不变。
+
+**验证**：
+- 新增 `test_edit_file_single_line_span_uses_own_line_eol`：CRLF 多数派 + LF 目标行、
+  LF 多数派 + CRLF 目标行两个方向都断言按目标行 EOL 插入。
+- 新增 `test_edit_file_last_line_without_eol_uses_previous_line_eol`（末行无换行沿用上一行）、
+  `test_edit_file_single_line_file_falls_back_to_majority`（无任何行尾线索才回落）。
+- 原 `test_edit_file_single_line_span_falls_back_to_file_majority_eol` 锁的是旧的错误
+  行为，已按新语义重写（不是放宽断言）。
+- 新增压测用例 D8 `deep-single-line-split-eol`，压测集扩到 14 个并 **14/14 通过**。
+- `cargo test -p sinocode-tools --lib` 739 passed / 0 failed；既有混合换行/CRLF 保真用例未回归。
+
+### 重构：GUI diff 统计抽取为可测模块
+
+`computeDiffStats` / `longestCommonSubsequenceLength` 原内联在 2179 行的
+`gui/src/components/Editor.tsx` 里、零测试覆盖。抽到 `gui/src/utils/diffStats.ts`
+（逻辑逐字保留，含 >4000 行集合差集回退分支），新增 12 条用例覆盖 CRLF→LF 免疫、
+混合换行只改一行、混排风格互换、孤立 CR、超大文件回退分支等。
+前端 38 文件 / 488 passed，e2e 5 passed。
+
 ### 修复：压测 D4 暴露的 `edit_file` start_line 消歧死循环
 
 **现象**：同一行代码在相邻两个函数里重复出现（如两处 `println!("x");` 相隔 3 行）时，

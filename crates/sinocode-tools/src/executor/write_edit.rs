@@ -1626,20 +1626,43 @@ pub(super) fn build_line_tolerant_replacement(
 }
 
 /// 命中区间自身倾向的 EOL：区间含 CRLF → CRLF；只含 LF → LF；
-/// 区间内没有换行（单行编辑）→ 回落到全文件多数派 `fallback_crlf`。
+/// 区间内没有换行（单行编辑）→ 先看**所在行的行尾**，再看上一行行尾，
+/// 都没有（文件只有一行且无结尾换行）才回落到全文件多数派 `fallback_crlf`。
 ///
 /// 为什么不用全文件多数派：混合换行文件（常见于 Windows 上被不同工具
 /// 写过的文件）里，把 LF 段落改成 CRLF 会凭空制造整段 diff，也会让
 /// 「只改一行」的编辑污染同段其余行。
+///
+/// 为什么单行编辑要看行尾而不是直接用多数派：把一行改成两行时新插入的换行
+/// 落在**该行所属段落**里，用文件多数派会在段落内部制造混排
+/// （2026-11-21 实测：CRLF 占多数的文件里改唯一的 LF 行，插出 CRLF）。
 fn span_prefers_crlf(content: &str, span: &EditSpan, fallback_crlf: bool) -> bool {
     let slice = &content[span.start..span.end];
     if slice.contains("\r\n") {
-        true
-    } else if slice.contains('\n') {
-        false
-    } else {
-        fallback_crlf
+        return true;
     }
+    if slice.contains('\n') {
+        return false;
+    }
+    match line_eol_after(content, span.end).or_else(|| line_eol_before(content, span.start)) {
+        Some(crlf) => crlf,
+        None => fallback_crlf,
+    }
+}
+
+/// `pos` 之后到本行行尾之间的换行风格：CRLF → Some(true)，裸 LF → Some(false)，
+/// 直到文件结束都没有换行 → None。`pos` 落在行中间时只看该行剩余部分。
+fn line_eol_after(content: &str, pos: usize) -> Option<bool> {
+    let bytes = content.as_bytes();
+    let nl = bytes[pos..].iter().position(|b| *b == b'\n')? + pos;
+    Some(nl > 0 && bytes[nl - 1] == b'\r')
+}
+
+/// `pos` 之前最近一个换行的风格（用于末行无结尾换行的情形）。
+fn line_eol_before(content: &str, pos: usize) -> Option<bool> {
+    let bytes = content.as_bytes();
+    let nl = bytes[..pos].iter().rposition(|b| *b == b'\n')?;
+    Some(nl > 0 && bytes[nl - 1] == b'\r')
 }
 
 /// 将文本换行归一/转换为目标 EOL（先把 CRLF 归一为 LF 再转换，幂等）
