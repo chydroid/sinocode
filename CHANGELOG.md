@@ -8,6 +8,27 @@
 
 ## [Unreleased] — 2026-11-21
 
+### 修复：GBK 编码的 `.mcp.json` 让 `/mcp add` 清空已有服务器
+
+**现象**：项目 `.mcp.json` 里写了中文备注（中文 Windows 编辑器常存成 GBK）时，
+`/mcp add <name> <cmd>` 与 `/mcp remove <name>` 都用 `std::fs::read_to_string` 读取配置，
+GBK 解码失败被当成「配置文件不存在」，于是按空配置继续执行：`/mcp add` 写回时把
+**用户原有的全部 MCP 服务器清空**，只留下新加的那一个。
+
+**根因**：与 `repl/setup.rs` 启动阶段的 5 处读取是同一类缺陷——解码失败被当成「文件不存在」。
+启动路径早已改走 `read_config_text`，但 `/mcp` 斜杠命令的两处读取漏了。
+
+**修复**（`crates/sinocode-cli/src/slash/handlers.rs`）：
+- `/mcp add`、`/mcp remove` 统一改用 `crate::repl::setup::read_config_text`
+  （先读字节，再按 UTF-8 / GBK 等多编码解码），与启动阶段、`read_file` 工具口径一致。
+- `read_config_text` 提升为 `pub(crate)` 以便斜杠命令复用，避免再出现第二套读盘实现。
+- 新增 `slash::handlers::mcp_config_encoding_tests`：用真实 GBK 字节构造 `.mcp.json`，
+  断言解码后既有服务器与中文备注都完整保留（同时断言 `read_to_string` 在该样本上确实失败，
+  确保测到的是真实缺陷而非假阳性）。
+
+**验证**：`cargo test -p sinocode-cli --bin sinocode mcp_config_encoding_tests` 通过；
+`cargo fmt --check`、`cargo clippy -p sinocode-cli --all-targets -- -D warnings` 通过。
+
 ### 修复：GBK 编码的 `approval_rules.json` 让「始终允许」规则静默失效，保存时还会清空其他项目
 
 **现象**：`~/.sinocode/approval_rules.json` 由用户手工编辑（中文 Windows 编辑器常存成

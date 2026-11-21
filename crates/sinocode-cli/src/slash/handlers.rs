@@ -909,34 +909,40 @@ pub(crate) async fn handle_mcp_slash(args: &str, session: &mut ReplSession) {
 
             // 写入 .mcp.json
             let mcp_path = session.project_dir.join(".mcp.json");
-            let mut config: serde_json::Value = match std::fs::read_to_string(&mcp_path) {
-                Ok(content) => {
-                    match serde_json::from_str(&content) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            // 解析失败不静默重置：备份损坏的文件并警告用户
-                            // R13-DEEP-004: 不再丢弃备份写入错误并误导用户"已备份"。
-                            let backup_path = mcp_path.with_extension("json.bak");
-                            match std::fs::write(&backup_path, &content) {
-                                Ok(()) => {
-                                    println!("[警告] .mcp.json 解析失败: {}", e);
-                                    println!("  已将原文件备份至: {}", backup_path.display());
-                                    println!(
-                                        "  将以空配置重新开始，原有 MCP 配置已保留在备份文件中"
-                                    );
+            // 按字节读取再解码：GBK 的 `.mcp.json` 若被 read_to_string 读失败，
+            // 下面会把它当成「空配置」写回，用户已有的 MCP 服务器被静默清空。
+            let mut config: serde_json::Value =
+                match crate::repl::setup::read_config_text(&mcp_path) {
+                    Ok(content) => {
+                        match serde_json::from_str(&content) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                // 解析失败不静默重置：备份损坏的文件并警告用户
+                                // R13-DEEP-004: 不再丢弃备份写入错误并误导用户"已备份"。
+                                let backup_path = mcp_path.with_extension("json.bak");
+                                match std::fs::write(&backup_path, &content) {
+                                    Ok(()) => {
+                                        println!("[警告] .mcp.json 解析失败: {}", e);
+                                        println!("  已将原文件备份至: {}", backup_path.display());
+                                        println!(
+                                            "  将以空配置重新开始，原有 MCP 配置已保留在备份文件中"
+                                        );
+                                    }
+                                    Err(backup_err) => {
+                                        println!("[警告] .mcp.json 解析失败: {}", e);
+                                        println!(
+                                            "  ⚠ 备份失败: {}，原文件内容可能丢失",
+                                            backup_err
+                                        );
+                                        println!("  将以空配置重新开始");
+                                    }
                                 }
-                                Err(backup_err) => {
-                                    println!("[警告] .mcp.json 解析失败: {}", e);
-                                    println!("  ⚠ 备份失败: {}，原文件内容可能丢失", backup_err);
-                                    println!("  将以空配置重新开始");
-                                }
+                                serde_json::json!({})
                             }
-                            serde_json::json!({})
                         }
                     }
-                }
-                Err(_) => serde_json::json!({}),
-            };
+                    Err(_) => serde_json::json!({}),
+                };
             let servers = config
                 .as_object_mut()
                 .map(|o| {
@@ -982,7 +988,7 @@ pub(crate) async fn handle_mcp_slash(args: &str, session: &mut ReplSession) {
                 return;
             }
             let mcp_path = session.project_dir.join(".mcp.json");
-            let config: serde_json::Value = match std::fs::read_to_string(&mcp_path) {
+            let config: serde_json::Value = match crate::repl::setup::read_config_text(&mcp_path) {
                 Ok(content) => serde_json::from_str(&content).unwrap_or(serde_json::json!({})),
                 Err(_) => {
                     println!("ℹ️  .mcp.json 不存在，无可移除的 MCP 服务器");
@@ -1072,6 +1078,37 @@ mod model_choice_tests {
             parse_model_choice("custom-model", &f).as_deref(),
             Some("custom-model"),
             "自定义名交给 switch_model 做确认"
+        );
+    }
+}
+
+#[cfg(test)]
+mod mcp_config_encoding_tests {
+    /// `/mcp add` / `/mcp remove` 读取 `.mcp.json` 必须能处理 GBK。
+    ///
+    /// 旧实现用 `fs::read_to_string`：GBK 文件读取失败，`/mcp add` 会把整份
+    /// 配置当成空配置重写，用户原有的 MCP 服务器被静默清空。
+    #[test]
+    fn mcp_config_reads_gbk_json_so_add_keeps_existing_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".mcp.json");
+        let mut bytes = br#"{"mcpServers":{"existing":{"command":"node","note":""#.to_vec();
+        bytes.extend_from_slice(&[0xD6, 0xD0, 0xCE, 0xC4]); // “中文” 的 GBK 字节
+        bytes.extend_from_slice(br#""}}}"#);
+        std::fs::write(&path, &bytes).unwrap();
+
+        // 缺陷前提：这份文件用 `read_to_string` 必定读失败。
+        assert!(
+            std::fs::read_to_string(&path).is_err(),
+            "样本必须是 GBK，否则测不到缺陷"
+        );
+
+        let text = crate::repl::setup::read_config_text(&path).unwrap();
+        let config: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(config["mcpServers"]["existing"]["command"], "node");
+        assert_eq!(
+            config["mcpServers"]["existing"]["note"], "中文",
+            "GBK 中的中文备注不能被丢成乱码或空串"
         );
     }
 }

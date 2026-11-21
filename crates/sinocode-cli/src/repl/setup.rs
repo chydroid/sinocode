@@ -10,7 +10,7 @@ use super::*;
 /// 会整份失败，而各调用点普遍把「读失败」当作「文件不存在」，于是用户配好的 MCP
 /// 服务器被静默丢弃、且没有任何提示。这里统一走 `decode_output`，与 `read_file`
 /// 工具的解码口径保持一致。
-fn read_config_text(path: &std::path::Path) -> std::io::Result<String> {
+pub(crate) fn read_config_text(path: &std::path::Path) -> std::io::Result<String> {
     let bytes = std::fs::read(path)?;
     Ok(sinocode_tools::decode_output(&bytes))
 }
