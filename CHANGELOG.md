@@ -8,6 +8,37 @@
 
 ## [Unreleased] — 2026-11-21
 
+### 修复：`write_file` 覆盖既有文件时静默丢弃 BOM / 把 GBK 转成 UTF-8
+
+**现象**：`write_file` 直接写 `content.as_bytes()`，完全不看目标文件原有编码。
+带 UTF-8 BOM 的文件被覆盖后 BOM 消失；GBK 文件被写成 UTF-8 字节，原编辑器/编译器
+再按 GBK 打开即乱码。`edit_file` 早已通过 H2 编码对称修复保真，`write_file` 漏了这条路径。
+
+实测（临时探针跑真实 `write_file`）：
+
+| 原文 | 修复前 | 修复后 |
+|---|---|---|
+| `EF BB BF` + `a\n` | BOM 丢失 → `a\nB\n` | BOM 保留 ✅ |
+| GBK「你好」+ CRLF | UTF-8 字节，按 GBK 解码为「浣犲ソ涓栫晫」❌ | 仍是合法 GBK，解码回「你好世界」✅ |
+| 新建文件 | UTF-8 无 BOM | 不变 ✅ |
+
+**根因**：`read_previous_content_for_diff` 只为 diff 展示读旧内容，且用
+`read_to_string`（非 UTF-8 直接失败退化为空串），编码信息从未参与写回决策。
+
+**改动**：该函数改为 `read_previous_for_write`，返回 `(旧文本, FileEncoding, has_bom)`，
+与 diff 展示共用一次读取；写回改走 `encode_with_encoding(content, encoding, has_bom)`。
+不存在/不可读/超大文件仍按「新文件」处理（UTF-8 无 BOM）——超大文件不做编码探测是
+有意的：无法可靠判定原编码时宁可保持既有行为，也不猜一个 Legacy 编码把整份文件写坏。
+
+**边界（有意不改）**：`write_file` 是全文覆盖语义，EOL 一律按模型给的 `content` 原样写入，
+不做多数派推断——与 `edit_file` 的局部替换语义不同，实测确认纯 CRLF/LF/混合三种输入
+均按 content 落盘，符合工具契约。
+
+**验证**：
+- 新增 `test_write_file_preserves_utf8_bom`、`test_write_file_new_file_has_no_bom`、
+  `test_write_file_preserves_gbk_encoding`（Windows）。
+- `cargo test -p sinocode-tools --lib write_file`：15 passed / 0 failed。
+
 ### 修复：单行改多行时新换行被文件多数派污染（混合换行文件）
 
 **现象**：混合换行文件里把一行拆成两行（`old_str` 不含换行、`new_str` 含换行）时，

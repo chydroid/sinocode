@@ -62,9 +62,15 @@ pub(super) async fn execute_write_file(
     // write_file 此前只回一句「成功写入文件」，界面拿不到任何变更信息。
     // 读取失败（新文件 / 无权限 / 超大文件）一律当作「无旧内容」，
     // 绝不影响写入本身——diff 只是展示，不是写入的前置条件。
-    let previous = read_previous_content_for_diff(&full_path).await;
+    let (previous, encoding, has_bom) = read_previous_for_write(&full_path).await;
 
-    crate::atomic_write_file(&full_path, content.as_bytes())
+    // 覆盖既有文件时沿用原编码与 BOM（与 edit_file 的 H2 编码对称修复一致）。
+    //
+    // 2026-11-21 实测缺陷：此前直接写 `content.as_bytes()`，于是
+    // UTF-8 BOM 被静默丢弃、GBK 文件被转成 UTF-8——原编辑器/编译器再按 GBK
+    // 打开就是乱码（「你好世界」→「浣犲ソ涓栫晫」）。新建文件仍按 UTF-8 无 BOM。
+    let bytes = crate::encode_with_encoding(content, encoding, has_bom);
+    crate::atomic_write_file(&full_path, &bytes)
         .await
         // v1.0.437：权限不足转 PermissionDenied → 触发用户授权对话框
         .map_err(|e| file_io_error("write_file", "写入文件", &full_path.to_string_lossy(), &e))?;
@@ -105,15 +111,23 @@ pub fn normalize_edit_file_args(args: &serde_json::Value) -> Option<serde_json::
     Some(serde_json::Value::Object(normalized))
 }
 
-/// 读取写入前的旧内容；不存在/不可读/超大一律返回空串（新文件语义）。
-async fn read_previous_content_for_diff(full_path: &std::path::Path) -> String {
+/// 读取写入前的旧内容及其编码/BOM，供 diff 展示与**编码保真写回**共用。
+///
+/// 不存在/不可读/超大一律按「新文件」处理：空串 + UTF-8 + 无 BOM。
+/// 超大文件不做编码探测是有意的：此时无法可靠判定原编码，宁可保持
+/// 既有行为（UTF-8 直写），也不猜一个 Legacy 编码把整份文件写坏。
+async fn read_previous_for_write(
+    full_path: &std::path::Path,
+) -> (String, crate::FileEncoding, bool) {
+    let fresh = (String::new(), crate::FileEncoding::Utf8, false);
     match tokio::fs::metadata(full_path).await {
         Ok(meta) if meta.is_file() && meta.len() <= DIFF_PREVIOUS_CONTENT_LIMIT => {
-            tokio::fs::read_to_string(full_path)
-                .await
-                .unwrap_or_default()
+            match tokio::fs::read(full_path).await {
+                Ok(bytes) => crate::decode_with_encoding(&bytes),
+                Err(_) => fresh,
+            }
         }
-        _ => String::new(),
+        _ => fresh,
     }
 }
 

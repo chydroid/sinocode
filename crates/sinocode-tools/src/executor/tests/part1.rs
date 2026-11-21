@@ -1495,6 +1495,95 @@ async fn test_write_file_creates_parent_dirs() {
     assert_eq!(content, "nested");
 }
 
+/// 覆盖既有文件时必须保留 UTF-8 BOM。
+///
+/// 2026-11-21 实测缺陷：`write_file` 直接写 `content.as_bytes()`，带 BOM 的
+/// 文件（PowerShell `Set-Content -Encoding utf8BOM`、部分 Windows 工具链产物）
+/// 被覆盖后 BOM 静默消失，依赖 BOM 判定编码的工具随之误判。
+#[tokio::test]
+async fn test_write_file_preserves_utf8_bom() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("bom.txt");
+    tokio::fs::write(&file_path, [0xEF, 0xBB, 0xBF, b'a', b'\n'])
+        .await
+        .unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+    let result = executor
+        .execute(
+            "write_file",
+            &serde_json::json!({"file_path": "bom.txt", "content": "a\nB\n"}),
+        )
+        .await
+        .unwrap();
+    assert!(result.success, "覆盖写入应成功: {:?}", result.error);
+
+    let bytes = tokio::fs::read(&file_path).await.unwrap();
+    assert!(
+        bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
+        "原有 UTF-8 BOM 必须保留: {:?}",
+        bytes
+    );
+    assert_eq!(&bytes[3..], b"a\nB\n");
+}
+
+/// 新建文件不得凭空添加 BOM（保真只针对既有文件）。
+#[tokio::test]
+async fn test_write_file_new_file_has_no_bom() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+    executor
+        .execute(
+            "write_file",
+            &serde_json::json!({"file_path": "fresh.txt", "content": "hello"}),
+        )
+        .await
+        .unwrap();
+
+    let bytes = tokio::fs::read(temp_dir.path().join("fresh.txt"))
+        .await
+        .unwrap();
+    assert_eq!(bytes, b"hello", "新文件必须是 UTF-8 无 BOM");
+}
+
+/// 覆盖 GBK 文件时必须按 GBK 写回，而不是静默转成 UTF-8。
+///
+/// 2026-11-21 实测缺陷：原 GBK 文件被 `write_file` 覆盖后变成 UTF-8 字节，
+/// 原编辑器/编译器再按 GBK 打开即乱码（「你好世界」→「浣犲ソ涓栫晫」）。
+/// `edit_file` 早已通过 H2 编码对称修复保真，`write_file` 此前漏了这条路径。
+#[cfg(windows)]
+#[tokio::test]
+async fn test_write_file_preserves_gbk_encoding() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("gbk.txt");
+    // 「你好」的 GBK 字节 + CRLF
+    tokio::fs::write(&file_path, [0xC4, 0xE3, 0xBA, 0xC3, b'\r', b'\n'])
+        .await
+        .unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+    let result = executor
+        .execute(
+            "write_file",
+            &serde_json::json!({"file_path": "gbk.txt", "content": "你好世界\n"}),
+        )
+        .await
+        .unwrap();
+    assert!(result.success, "GBK 文件覆盖应成功: {:?}", result.error);
+
+    let bytes = tokio::fs::read(&file_path).await.unwrap();
+    let (decoded, _, had_errors) = encoding_rs::GBK.decode(&bytes);
+    assert!(!had_errors, "写回字节必须仍是合法 GBK: {:?}", bytes);
+    assert_eq!(decoded, "你好世界\n", "GBK 往返不得改变文本");
+    assert!(
+        !bytes.starts_with(&[0xE4, 0xBD, 0xA0]),
+        "不得被静默转成 UTF-8（「你」的 UTF-8 前缀）"
+    );
+}
+
 // ── edit_file 测试 ──
 
 #[tokio::test]
