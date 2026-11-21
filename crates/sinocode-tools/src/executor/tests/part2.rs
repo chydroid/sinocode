@@ -1330,6 +1330,35 @@ async fn test_undo_redo_edit_file_preserves_gbk() {
     assert_eq!(decoded, "世界\n");
 }
 
+/// `rule://` 读取规则文件必须支持非 UTF-8 编码（GBK）。
+///
+/// 2026-11-21 实测：`resolve_rule` 用 `read_to_string`，GBK 规则文件直接报
+/// 「读取规则文件失败」；而主 `read_file` 路径早已走 `decode_output` 支持
+/// GBK/Shift_JIS/Big5。同一工具的两条读取路径编码能力不一致。
+#[cfg(windows)]
+#[tokio::test]
+async fn test_read_rule_uri_decodes_gbk() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let rules = temp_dir.path().join(".sinocode").join("rules");
+    std::fs::create_dir_all(&rules).unwrap();
+    // 「你好」的 GBK 字节
+    std::fs::write(rules.join("gbk.md"), vec![0xC4, 0xE3, 0xBA, 0xC3]).unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+    let result = executor
+        .execute("read_file", &serde_json::json!({"path": "rule://gbk"}))
+        .await
+        .expect("GBK 规则文件应可读取");
+    assert!(result.success, "读取失败: {:?}", result.error);
+    assert!(
+        result.content.as_deref().unwrap_or("").contains("你好"),
+        "GBK 规则内容应正确解码，实际: {:?}",
+        result.content
+    );
+}
+
 #[tokio::test]
 async fn test_shell_delete_not_undone() {
     // v1.0.405：delete_file 已移出工具集（删除走 run_command），原

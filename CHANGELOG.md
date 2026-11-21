@@ -8,6 +8,25 @@
 
 ## [Unreleased] — 2026-11-21
 
+### 修复：`rule://` 读不到 GBK 编码的规则文件
+
+**现象**：规则文件写成 GBK（中文 Windows 编辑器默认）时，`read_file("rule://<name>")`
+直接失败：`读取规则文件失败: stream did not contain valid UTF-8`。中文规则一个字都读不到。
+
+**根因**：`uri_resolver::resolve_rule` 用 `tokio::fs::read_to_string` 读规则文件，
+而非 UTF-8 直接报错；而同一 `read_file` 工具的主路径早已改成「读字节 + `decode_output`」
+（支持 UTF-8 / GBK / Shift_JIS / Big5）。同一工具的两条读取路径编码能力不一致。
+
+**修复**：`resolve_rule` 改为 `tokio::fs::read` + `crate::decode_output`，与主路径共用
+同一套解码阶梯；读取失败的错误文案保持不变。
+
+**验证**：
+- 新增 `test_read_rule_uri_decodes_gbk`：GBK「你好」写入 `.sinocode/rules/gbk.md`，
+  断言 `rule://gbk` 能读出「你好」。
+- **修复前实测该用例失败**（`stream did not contain valid UTF-8`），修复后通过，
+  确认断言拦的是真实缺陷而非空跑。
+- `cargo test -p sinocode-tools --lib`：746 passed / 0 failed。
+
 ### 修复：撤销 `write_file` 会删除 GBK 既有文件（数据丢失）
 
 **现象**：GBK 编码的既有文件被 `write_file` 覆盖后执行 `/undo`，工具回报

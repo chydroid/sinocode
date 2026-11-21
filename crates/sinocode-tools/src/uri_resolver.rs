@@ -237,13 +237,16 @@ async fn resolve_rule(name: &str, context: &ToolContext) -> Result<ToolExecution
 
     for path in &candidates {
         if path.exists() {
-            let content =
-                tokio::fs::read_to_string(path)
-                    .await
-                    .map_err(|e| ToolError::ExecutionFailed {
-                        tool: "read_file".to_string(),
-                        message: format!("读取规则文件失败: {}", e),
-                    })?;
+            // 与主 read_file 路径一致：规则文件可能是 GBK/Shift_JIS/Big5 编码，
+            // 直接 read_to_string 会因非 UTF-8 报「stream did not contain valid UTF-8」，
+            // 导致 rule:// 读不到中文规则（2026-11-21 实测）。
+            let bytes = tokio::fs::read(path)
+                .await
+                .map_err(|e| ToolError::ExecutionFailed {
+                    tool: "read_file".to_string(),
+                    message: format!("读取规则文件失败: {}", e),
+                })?;
+            let content = crate::decode_output(&bytes);
             let mut result = ToolExecutionResult::success("read_file", content);
             result
                 .metadata
