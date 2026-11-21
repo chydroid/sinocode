@@ -21,6 +21,17 @@ use tracing::{debug, warn};
 /// 一次加载最多逐条报出多少处同名冲突，其余折叠成一条计数（避免刷屏）
 const CONFLICT_WARN_LIMIT: usize = 20;
 
+/// 读取文本配置文件：先读字节，再按多编码解码。
+///
+/// 项目指令（`SINOCODE.md` / `CLAUDE.md`）、`settings.json`、规则、hooks、
+/// MCP 配置都可能被中文 Windows 编辑器存成 GBK。直接 `read_to_string` 会整份
+/// 失败，而调用点普遍把它当作「文件不存在」静默跳过——用户的配置与项目指令
+/// 就此完全失效。这里统一走 `decode_output`，与 `read_file` 工具的解码口径一致。
+async fn read_text_file(path: &Path) -> std::io::Result<String> {
+    let bytes = tokio::fs::read(path).await?;
+    Ok(sinocode_tools::decode_output(&bytes))
+}
+
 /// 已安装插件包的简要元数据（R-FIX-2026-10-21：供 GUI 面板按包折叠）
 ///
 /// 由 `.claude-plugin/plugin.json` 解析而来，仅承载包级信息（名称/描述/版本），
@@ -484,7 +495,7 @@ impl PluginCompatLayer {
         // 优先查找 SINOCODE.md
         let sinocode_md = self.project_root.join("SINOCODE.md");
         if sinocode_md.exists() {
-            match tokio::fs::read_to_string(&sinocode_md).await {
+            match read_text_file(&sinocode_md).await {
                 Ok(content) => {
                     debug!("加载项目指令文件: SINOCODE.md");
                     return Some(content);
@@ -498,7 +509,7 @@ impl PluginCompatLayer {
         // 回退到 CLAUDE.md
         let claude_md = self.project_root.join("CLAUDE.md");
         if claude_md.exists() {
-            match tokio::fs::read_to_string(&claude_md).await {
+            match read_text_file(&claude_md).await {
                 Ok(content) => {
                     debug!("加载项目指令文件: CLAUDE.md");
                     return Some(content);
@@ -521,7 +532,7 @@ impl PluginCompatLayer {
             return Ok(None);
         }
 
-        let content = tokio::fs::read_to_string(&settings_path).await?;
+        let content = read_text_file(&settings_path).await?;
         let settings: ClaudeCodeSettings =
             serde_json::from_str(&content).map_err(|e| PluginError::InvalidConfig {
                 message: format!("解析 settings.json 失败: {}", e),
@@ -558,7 +569,7 @@ impl PluginCompatLayer {
                     .unwrap_or("unknown")
                     .to_string();
 
-                match tokio::fs::read_to_string(&path).await {
+                match read_text_file(&path).await {
                     Ok(content) => {
                         debug!("加载规则文件: {:?}", path);
                         rules.push(RuleFile {
@@ -638,7 +649,7 @@ impl PluginCompatLayer {
         if !manifest_path.exists() {
             return Vec::new();
         }
-        let content = match tokio::fs::read_to_string(&manifest_path).await {
+        let content = match read_text_file(&manifest_path).await {
             Ok(c) => c,
             Err(e) => {
                 warn!("读取插件包清单失败 {:?}: {}", manifest_path, e);
@@ -671,7 +682,7 @@ impl PluginCompatLayer {
         }
 
         // 读取 SKILL.md 内容以解析 front matter（仅用于元数据提取，不保留正文）
-        let content = tokio::fs::read_to_string(&skill_md).await.ok()?;
+        let content = read_text_file(&skill_md).await.ok()?;
         let skill_name = skill_dir
             .file_name()
             .and_then(|n| n.to_str())
@@ -810,7 +821,7 @@ impl PluginCompatLayer {
             return Ok(Vec::new());
         }
 
-        let content = tokio::fs::read_to_string(&hooks_path).await?;
+        let content = read_text_file(&hooks_path).await?;
         let hooks_file: HooksFile =
             serde_json::from_str(&content).map_err(|e| PluginError::HookParseFailed {
                 reason: format!("解析 hooks.json 失败: {}", e),
@@ -1006,7 +1017,7 @@ impl PluginCompatLayer {
                     .unwrap_or("unknown")
                     .to_string();
 
-                match tokio::fs::read_to_string(&path).await {
+                match read_text_file(&path).await {
                     Ok(content) => {
                         let command = self.parse_command_file(&name, &content);
                         debug!("加载斜杠命令: /{}", name);
@@ -1082,7 +1093,7 @@ impl PluginCompatLayer {
             }
 
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            let content = match tokio::fs::read_to_string(&path).await {
+            let content = match read_text_file(&path).await {
                 Ok(c) => c,
                 Err(e) => {
                     warn!("读取 Subagent 配置失败 {:?}: {}", path, e);
@@ -1160,7 +1171,7 @@ impl PluginCompatLayer {
         // 路径 1: plugin_dir/mcp/servers.json
         let servers_path = plugin_dir.join("mcp").join("servers.json");
         if servers_path.exists() {
-            let content = tokio::fs::read_to_string(&servers_path).await?;
+            let content = read_text_file(&servers_path).await?;
             let servers_file: McpServersFile =
                 serde_json::from_str(&content).map_err(|e| PluginError::InvalidConfig {
                     message: format!("解析 mcp/servers.json 失败: {}", e),
@@ -1177,7 +1188,7 @@ impl PluginCompatLayer {
         // 路径 2: project_root/.mcp.json（Claude Code 标准）
         let claude_mcp_path = self.project_root.join(".mcp.json");
         if claude_mcp_path.exists() {
-            let content = tokio::fs::read_to_string(&claude_mcp_path).await?;
+            let content = read_text_file(&claude_mcp_path).await?;
             let servers_file: McpServersFile =
                 serde_json::from_str(&content).map_err(|e| PluginError::InvalidConfig {
                     message: format!("解析 .mcp.json 失败: {}", e),
@@ -1194,7 +1205,7 @@ impl PluginCompatLayer {
         // 路径 3: project_root/.sinocode/mcp.json
         let sinocode_mcp_path = self.project_root.join(".sinocode").join("mcp.json");
         if sinocode_mcp_path.exists() {
-            let content = tokio::fs::read_to_string(&sinocode_mcp_path).await?;
+            let content = read_text_file(&sinocode_mcp_path).await?;
             let servers_file: McpServersFile =
                 serde_json::from_str(&content).map_err(|e| PluginError::InvalidConfig {
                     message: format!("解析 .sinocode/mcp.json 失败: {}", e),
@@ -1488,7 +1499,7 @@ impl PluginCompatLayer {
                 }
                 // 读取 .claude-plugin/plugin.json 元数据（name/description/version）
                 let manifest_path = path.join(".claude-plugin").join("plugin.json");
-                let manifest = match tokio::fs::read_to_string(&manifest_path).await {
+                let manifest = match read_text_file(&manifest_path).await {
                     Ok(c) => c,
                     Err(e) => {
                         warn!("读取插件包 {:?} 清单失败: {}", manifest_path, e);
@@ -1591,7 +1602,7 @@ impl PluginCompatLayer {
                 if !servers_path.exists() {
                     continue;
                 }
-                let content = match tokio::fs::read_to_string(&servers_path).await {
+                let content = match read_text_file(&servers_path).await {
                     Ok(c) => c,
                     Err(e) => {
                         warn!("读取插件 mcp/servers.json 失败 {:?}: {}", servers_path, e);
@@ -1708,7 +1719,7 @@ impl PluginCompatLayer {
         }
 
         debug!("加载全局 Hooks: {:?}", global_hooks_path);
-        let content = tokio::fs::read_to_string(&global_hooks_path).await?;
+        let content = read_text_file(&global_hooks_path).await?;
         let hooks_file: HooksFile =
             serde_json::from_str(&content).map_err(|e| PluginError::HookParseFailed {
                 reason: format!("解析全局 hooks.json 失败: {}", e),
@@ -1767,7 +1778,7 @@ pub async fn load_disabled_plugins() -> Vec<String> {
         Some(p) => p,
         None => return Vec::new(),
     };
-    match tokio::fs::read_to_string(&path).await {
+    match read_text_file(&path).await {
         Ok(content) => {
             #[derive(serde::Deserialize)]
             struct DisabledFile {
@@ -2107,6 +2118,42 @@ mod tests {
         assert!(instructions.is_some());
         // 只有 CLAUDE.md 时应回退到它
         assert!(instructions.unwrap().contains("Claude Instructions"));
+    }
+
+    /// GBK 编码的 `SINOCODE.md` 不能导致项目指令被静默丢弃。
+    ///
+    /// 中文 Windows 编辑器常把带中文的指令文件存成 GBK；旧实现用
+    /// `read_to_string` 读取，解码失败后只 warn 并回退到 CLAUDE.md / None，
+    /// 用户写下的项目指令就静默不生效。
+    #[tokio::test]
+    async fn test_gbk_project_instructions_are_decoded_not_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        // "# 中文指令" 的 GBK 字节
+        let gbk: Vec<u8> = vec![0x23, 0x20, 0xD6, 0xD0, 0xCE, 0xC4, 0xD6, 0xB8, 0xC1, 0xEE];
+        fs::write(dir.path().join("SINOCODE.md"), &gbk).unwrap();
+
+        let layer = PluginCompatLayer::new(dir.path().to_path_buf());
+        let instructions = layer.load_project_instructions().await;
+
+        assert_eq!(instructions.as_deref(), Some("# 中文指令"));
+    }
+
+    /// GBK 编码的 `settings.json` 同样不能被 `read_to_string` 拦下。
+    #[tokio::test]
+    async fn test_gbk_settings_json_is_decoded() {
+        let dir = tempfile::tempdir().unwrap();
+        let sinocode_dir = dir.path().join(".sinocode");
+        fs::create_dir_all(&sinocode_dir).unwrap();
+        // `{"model":"中文模型"}` 的 GBK 字节
+        let mut gbk: Vec<u8> = br#"{"model":""#.to_vec();
+        gbk.extend_from_slice(&[0xD6, 0xD0, 0xCE, 0xC4, 0xC4, 0xA3, 0xD0, 0xCD]);
+        gbk.extend_from_slice(br#""}"#);
+        fs::write(sinocode_dir.join("settings.json"), &gbk).unwrap();
+
+        let layer = PluginCompatLayer::new(dir.path().to_path_buf());
+        let settings = layer.load_settings(&sinocode_dir).await.unwrap();
+
+        assert_eq!(settings.and_then(|s| s.model).as_deref(), Some("中文模型"));
     }
 
     #[test]

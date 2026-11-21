@@ -8,6 +8,30 @@
 
 ## [Unreleased] — 2026-11-21
 
+### 修复：GBK 编码的项目指令 / Claude 兼容配置被静默丢弃
+
+**现象**：`SINOCODE.md` / `CLAUDE.md` 里写中文说明（中文 Windows 编辑器常存成 GBK）
+后，**项目指令完全不生效**；`.claude/settings.json`、`rules/*.md`、`hooks/hooks.json`、
+`.mcp.json` 同样是 GBK 时被整份跳过——兼容层什么都不加载，且没有任何提示。
+
+**根因**：`crates/sinocode-plugins/src/compat.rs` 的 16 处读取都走
+`tokio::fs::read_to_string`，非 UTF-8 直接报 `stream did not contain valid UTF-8`；
+调用点普遍写成 `.ok()` / `match ... else` 把它当作「文件不存在」，于是配置与项目
+指令静默消失。与此前修过的 `config.toml` / `.gitignore` / `rule://` / MCP 配置是同一类
+缺陷：**解码失败被当成「文件不存在」**。
+
+**修复**：16 处收敛到单一 `read_text_file()`（`tokio::fs::read` +
+`sinocode_tools::decode_output`，UTF-8 → GBK → Shift_JIS → Big5 同一阶梯，与
+`read_file` 工具口径一致）。I/O 错误仍以 `Err` 返回，保留调用方对「读失败」的既有分支。
+
+**验证**：
+- 新增 `test_gbk_project_instructions_are_decoded_not_dropped`：用真实 GBK 字节写
+  `CLAUDE.md`，断言 `load_project_instructions` 返回中文正文而非空。
+- 新增 `test_gbk_settings_json_is_decoded`：GBK 的 `.claude/settings.json` 解码后仍是
+  合法 JSON，`model` 等字段完整。
+- `cargo test -p sinocode-plugins compat::`：28 passed / 0 failed；crate 全量 282 passed；
+  `cargo fmt --all -- --check` 与 `cargo clippy -p sinocode-plugins --all-targets -D warnings` 均 0。
+
 ### 修复：GBK 编码的 MCP 配置导致服务器被静默丢弃
 
 **现象**：`.mcp.json` / `.sinocode/mcp.json` / 用户级 `mcp_servers.json` 里写了中文
