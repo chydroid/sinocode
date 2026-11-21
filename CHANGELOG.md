@@ -8,6 +8,30 @@
 
 ## [Unreleased] — 2026-11-21
 
+### 修复：GBK 编码的 `config.toml` 导致整份配置来源被静默跳过
+
+**现象**：中文 Windows 编辑器常把带中文注释的 `config.toml` 存成 GBK。此时
+`~/.sinocode/config.toml` 与项目级 `.sinocode/config.toml` 读取直接失败，
+`merge_file_into` 只打一条 `warn!` 就跳过**整个配置来源**——用户写的
+`default_model`、`providers`、`api_keys` 全部不生效，启动后表现成「配置没保存」。
+`--config <path>` 显式指定的路径同样失败。
+
+**根因**：`read_toml_value` 与 `SinoCodeConfig::load_from_file` 都用 `fs::read_to_string`，
+非 UTF-8 直接返回 `IoError("stream did not contain valid UTF-8")`。与同批修复的
+`undo` / `rule://` / 权限配置 / diff 预览 / `.gitignore` 是同一类缺陷：
+**解码失败被当成「文件不存在」或「没有内容」**。
+
+**修复**：两处改为 `fs::read` + `sinocode_tools::decode_output`（UTF-8 → GBK →
+Shift_JIS → Big5 同一套阶梯，与 `read_file` 共用）。解析失败时的 `*.toml.corrupt-<ts>`
+备份改存**原始字节**，避免把用户文件的编码在备份里改掉。
+
+**验证**：
+- 新增 `test_read_toml_value_decodes_gbk_config`：GBK 中文注释 + `default_model`，
+  断言配置项可读出。
+- **修复前实测该用例失败**（`IoError("stream did not contain valid UTF-8")`），
+  确认是真实缺陷；修复后通过。
+- `cargo test -p sinocode-core --lib config::`：79 passed / 0 failed。
+
 ### 修复：GBK 编码的 `.gitignore` 导致忽略规则全部静默失效
 
 **现象**：项目 `.gitignore` 里只要出现一行中文注释（中文 Windows 编辑器默认按 GBK

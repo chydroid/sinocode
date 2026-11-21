@@ -791,11 +791,15 @@ fn config_paths_with_trust_gate() -> ConfigPaths {
 fn read_toml_value(path: &Path) -> Result<toml::Value, ConfigError> {
     check_config_permissions(path);
 
-    let content = fs::read_to_string(path).map_err(|e| ConfigError::IoError(e.to_string()))?;
+    // 读字节再解码：中文 Windows 编辑器常把带中文注释的 config.toml 存成 GBK，
+    // 直接 `read_to_string` 会整份失败并被 `merge_file_into` 静默跳过该来源。
+    let bytes = fs::read(path).map_err(|e| ConfigError::IoError(e.to_string()))?;
+    let content = sinocode_tools::decode_output(&bytes);
     toml::from_str::<toml::Value>(&content).map_err(|e| {
         let backup =
             path.with_extension(format!("toml.corrupt-{}", chrono::Utc::now().timestamp()));
-        if let Err(backup_err) = fs::write(&backup, &content) {
+        // 备份原始字节，保留用户文件的真实编码
+        if let Err(backup_err) = fs::write(&backup, &bytes) {
             warn!("备份损坏的配置文件失败: {}", backup_err);
         } else {
             warn!("配置文件解析失败，已备份至: {:?}", backup);
@@ -1274,7 +1278,9 @@ impl SinoCodeConfig {
         // 检查配置文件权限（仅 Unix，保护 API Key 等敏感信息）
         check_config_permissions(path);
 
-        let content = fs::read_to_string(path).map_err(|e| ConfigError::IoError(e.to_string()))?;
+        // 与 `read_toml_value` 同一口径：按字节读取再解码，GBK 等非 UTF-8 配置不应直接失败
+        let bytes = fs::read(path).map_err(|e| ConfigError::IoError(e.to_string()))?;
+        let content = sinocode_tools::decode_output(&bytes);
         if let Ok(raw) = toml::from_str::<toml::Value>(&content) {
             warn_unknown_config_keys(path, &raw);
         }
@@ -1282,7 +1288,7 @@ impl SinoCodeConfig {
             // R9-F14: 配置解析失败时备份损坏文件，便于用户恢复
             let backup =
                 path.with_extension(format!("toml.corrupt-{}", chrono::Utc::now().timestamp()));
-            if let Err(backup_err) = fs::write(&backup, &content) {
+            if let Err(backup_err) = fs::write(&backup, &bytes) {
                 warn!("备份损坏的配置文件失败: {}", backup_err);
             } else {
                 warn!("配置文件解析失败，已备份至: {:?}", backup);
@@ -3704,6 +3710,31 @@ stream_options = true
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, content).unwrap();
         path
+    }
+
+    /// 配置文件含 GBK 中文注释时，整份配置不能被跳过。
+    ///
+    /// 2026-11-21 实测：旧实现 `read_toml_value` 用 `fs::read_to_string`，中文 Windows 编辑器
+    /// 默认把带中文注释的 `config.toml` 存成 GBK，读取直接失败，`merge_file_into`
+    /// 只打一条 warning 就跳过**整个配置来源**——用户写的 model / api_keys 全不生效。
+    #[test]
+    fn test_read_toml_value_decodes_gbk_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        // 「# 中文」的 GBK 字节 + 正常配置项
+        let mut bytes = vec![b'#', b' ', 0xD6, 0xD0, 0xCE, 0xC4, b'\n'];
+        bytes.extend_from_slice(b"[general]\ndefault_model = \"m1\"\n");
+        fs::write(&path, bytes).unwrap();
+
+        let value = read_toml_value(&path).expect("GBK 编码的配置应可读出");
+        assert_eq!(
+            value
+                .get("general")
+                .and_then(|g| g.get("default_model"))
+                .and_then(|v| v.as_str()),
+            Some("m1"),
+            "GBK 编码的配置项被整体丢弃了"
+        );
     }
 
     #[test]
