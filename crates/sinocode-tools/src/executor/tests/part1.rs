@@ -1646,6 +1646,42 @@ async fn test_edit_file_fuzzy_crlf() {
     assert_eq!(content, "line one\r\nline TWO");
 }
 
+/// 混合换行文件：编辑少数派 EOL 段落时，匹配与写回都按**该段落自身**的换行。
+///
+/// 2026-11-21 压测发现：旧实现按全文件多数派决定 EOL，LF 段落会被写成 CRLF，
+/// 「只改一行」的编辑因此污染同段其余行、凭空制造整段 diff。
+#[tokio::test]
+async fn test_edit_file_preserves_mixed_eol_segment() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("mixed.txt");
+    // CRLF 与 LF 各 2 处：多数派判定会落到 CRLF，而目标段落是 LF。
+    let original = "alpha\r\nx1\nx2\nomega\r\n";
+    tokio::fs::write(&file_path, original).await.unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+    // old_str 用 LF：多数派口径的 CRLF 针头打不中，需回退到少数派口径
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "mixed.txt",
+                "old_str": "x1\nx2",
+                "new_str": "y1\ny2"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(result.success, "混合换行段落应能被匹配: {:?}", result.error);
+
+    let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+    assert_eq!(
+        content, "alpha\r\ny1\ny2\nomega\r\n",
+        "LF 段落必须保持 LF，CRLF 段落必须保持 CRLF"
+    );
+}
+
 #[tokio::test]
 async fn test_edit_file_fuzzy_multiple_start_line_disambiguation() {
     // 同一片段整行空白容忍命中 2 处（缩进 4 / 6 空格不同），old_str 为 2 空格缩进：

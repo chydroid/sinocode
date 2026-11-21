@@ -18,12 +18,12 @@ use crate::case::{EvalCase, Expectations, FileExpectation};
 use crate::tasks;
 use serde_json::json;
 
-/// 复杂任务压测集（11 个确定性用例）。
+/// 复杂任务压测集（12 个确定性用例）。
 ///
 /// 前 6 个复用内置离线集里最复杂的用例（多轮工具编排、失败恢复、嵌套目录、
-/// 缺失文件编辑回退、搜索后编辑、覆盖写）；后 5 个（`deep_*`）是针对真实风险面
+/// 缺失文件编辑回退、搜索后编辑、覆盖写）；后 6 个（`deep_*`）是针对真实风险面
 /// 单独构造的深度用例：跨文件重命名、批量编辑原子性、CRLF 保真、多匹配消歧、
-/// 分页读取后远端编辑。
+/// 分页读取后远端编辑、混合换行段落保真。
 pub fn stress_suite() -> Vec<EvalCase> {
     let mut cases = vec![
         tasks::multi_edit_case(),
@@ -37,6 +37,7 @@ pub fn stress_suite() -> Vec<EvalCase> {
         deep_crlf_preservation_case(),
         deep_ambiguous_match_disambiguation_case(),
         deep_paged_read_then_remote_edit_case(),
+        deep_mixed_eol_segment_case(),
     ];
     let total = cases.len();
     for (i, case) in cases.iter_mut().enumerate() {
@@ -344,6 +345,48 @@ fn deep_paged_read_then_remote_edit_case() -> EvalCase {
             }],
             max_iterations: Some(4),
             ..tasks::expect_sequence(&["read_file", "read_file", "edit_file"])
+        },
+    }
+}
+
+/// D6 混合换行文件：多数派是 CRLF，但目标段落用 LF 时，
+/// 匹配与写回都必须按**该段落自身**的换行。
+///
+/// 压测点：旧实现按全文件多数派选 EOL，LF 段落会被写成 CRLF——
+/// 「只改一行」的编辑因此污染同段其余行、凭空制造整段 diff。
+fn deep_mixed_eol_segment_case() -> EvalCase {
+    EvalCase {
+        id: "deep-mixed-eol-segment".to_string(),
+        description: "混合换行文件只改 LF 段落，CRLF 段落与 LF 段落各自保真".to_string(),
+        prompt: "把 mixed.txt 里的 x1 和 x2 改成 y1 和 y2，其它行与换行风格保持不变。".to_string(),
+        fixture_files: vec![(
+            "mixed.txt".to_string(),
+            "alpha\r\nx1\nx2\nomega\r\n".to_string(),
+        )],
+        turns: vec![
+            tasks::tool_turn(vec![tasks::tool_call(
+                "d6-read",
+                "read_file",
+                json!({"file_path": "${WORKDIR}/mixed.txt"}),
+            )]),
+            tasks::tool_turn(vec![tasks::tool_call(
+                "d6-edit",
+                "edit_file",
+                json!({
+                    "file_path": "${WORKDIR}/mixed.txt",
+                    "old_str": "x1\nx2",
+                    "new_str": "y1\ny2"
+                }),
+            )]),
+            tasks::text_turn("已完成：只改了 x1/x2，LF 段落仍是 LF，CRLF 段落仍是 CRLF。"),
+        ],
+        expect: Expectations {
+            files: vec![tasks::file_equals(
+                "mixed.txt",
+                "alpha\r\ny1\ny2\nomega\r\n",
+            )],
+            max_iterations: Some(3),
+            ..tasks::expect_sequence(&["read_file", "edit_file"])
         },
     }
 }

@@ -277,7 +277,12 @@ pub(super) async fn execute_edit_file(
             }
             _ => edit.new_str.clone(),
         };
-        new_content.push_str(&adapt_eol(&repl, use_crlf));
+        // 换行符按**命中区间自身**的 EOL 决定，而不是全文件多数派：
+        // 混合换行文件里把 LF 段落改成 CRLF 会凭空制造整段 diff，
+        // 也会让「只改一行」的编辑污染同段其余行（2026-11-21 压测发现）。
+        // 区间内没有换行（单行编辑）时才回落到全文件多数派。
+        let repl_crlf = span_prefers_crlf(&content, &edit.span, use_crlf);
+        new_content.push_str(&adapt_eol(&repl, repl_crlf));
         cursor = edit.span.end;
     }
     new_content.push_str(&content[cursor..]);
@@ -544,6 +549,15 @@ fn find_edit_matches(content: &str, old_str: &str, use_crlf: bool) -> (Vec<EditS
     let eol_needle = adapt_eol(old_str, use_crlf);
     if eol_needle != old_str {
         let spans = find_substring_spans(content, &eol_needle);
+        if !spans.is_empty() {
+            return (spans, MatchMode::Eol);
+        }
+    }
+    // 混合换行文件：目标段落可能用「少数派」EOL。再试一次相反口径，
+    // 否则这类文件只能靠 NFKC 模糊层兜底，会把整段标成「容错匹配」。
+    let alt_needle = adapt_eol(old_str, !use_crlf);
+    if alt_needle != old_str && alt_needle != eol_needle {
+        let spans = find_substring_spans(content, &alt_needle);
         if !spans.is_empty() {
             return (spans, MatchMode::Eol);
         }
@@ -1609,6 +1623,23 @@ pub(super) fn build_line_tolerant_replacement(
         s.push('\n');
     }
     s
+}
+
+/// 命中区间自身倾向的 EOL：区间含 CRLF → CRLF；只含 LF → LF；
+/// 区间内没有换行（单行编辑）→ 回落到全文件多数派 `fallback_crlf`。
+///
+/// 为什么不用全文件多数派：混合换行文件（常见于 Windows 上被不同工具
+/// 写过的文件）里，把 LF 段落改成 CRLF 会凭空制造整段 diff，也会让
+/// 「只改一行」的编辑污染同段其余行。
+fn span_prefers_crlf(content: &str, span: &EditSpan, fallback_crlf: bool) -> bool {
+    let slice = &content[span.start..span.end];
+    if slice.contains("\r\n") {
+        true
+    } else if slice.contains('\n') {
+        false
+    } else {
+        fallback_crlf
+    }
 }
 
 /// 将文本换行归一/转换为目标 EOL（先把 CRLF 归一为 LF 再转换，幂等）

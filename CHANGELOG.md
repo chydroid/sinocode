@@ -29,11 +29,33 @@
   `start_line` 精确命中且只改目标行；等距并列时报错且不写盘。
 - 既有 `test_edit_file_fuzzy_multiple_start_line_disambiguation` 四条断言全部保持通过
   （窗口外消歧、窗口内 0 处提示文案未变）。
-- 压测集 11/11 通过（`cargo run -p sinocode-evals --example run_stress`），
+- 压测集 12/12 通过（`cargo run -p sinocode-evals --example run_stress`），
   `cargo test -p sinocode-evals --test harness` 6/6 通过。
 
 **顺带**：`stress_tasks.rs` 移除未使用导入；零引用基线经人工核实后移除
 `crates/sinocode-evals/src/lib.rs::tasks`（该模块已被 `stress_tasks` 真实调用）。
+
+### 修复：混合换行文件编辑时少数派 EOL 段落被统一
+
+**现象**：混合换行文件（CRLF 与 LF 并存，Windows 上被不同工具写过的文件很常见）
+里编辑 LF 段落时，该段落的换行会被改写成全文件多数派的 CRLF——「只改一行」的编辑
+凭空制造整段 diff，同段其余行也被污染（`crates/sinocode-evals` 压测用例 D6 实证）。
+
+**根因**：`execute_edit_file` 用**全文件**的 `crlf_count >= lf_total - crlf_count` 选 EOL，
+再对整段替换文本统一 `adapt_eol`；匹配侧也只按这一种口径生成针头。段落自身的换行
+倾向完全没有参与判定。
+
+**修复**（`crates/sinocode-tools/src/executor/write_edit.rs`）：
+- 新增 `span_prefers_crlf`：命中区间含 CRLF → 按 CRLF 写回，只含 LF → 按 LF 写回，
+  区间内没有换行（单行编辑）才回落到全文件多数派。
+- `find_edit_matches` 在多数派口径打不中时，再试一次相反口径，避免混合换行文件的
+  少数派段落只能落到 NFKC 模糊层、被整段标成「容错匹配」。
+
+**验证**：
+- 新增 `test_edit_file_preserves_mixed_eol_segment`：CRLF/LF 各 2 处的文件里改 LF 段落，
+  断言 LF 段落仍是 LF、CRLF 段落仍是 CRLF。
+- 新增压测用例 D6 `deep-mixed-eol-segment`，压测集扩到 12 个用例并 12/12 通过。
+- `cargo test -p sinocode-tools --lib` 734 passed / 0 failed，既有 CRLF 保真用例未回归。
 
 ## [1.0.590] — 2026-11-21
 
