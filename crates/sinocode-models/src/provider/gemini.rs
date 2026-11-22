@@ -855,6 +855,9 @@ impl GeminiSseStream {
         };
 
         Some(Ok(ChatStreamChunk {
+            prompt_token_ids: None,
+            completion_token_ids: None,
+            per_token_logps: None,
             id: String::new(),
             model: self.model.clone(),
             choices: vec![StreamChoice {

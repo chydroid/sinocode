@@ -519,6 +519,9 @@ impl WenxinSseStream {
         self.chunk_index += 1;
 
         let chunk = ChatStreamChunk {
+            prompt_token_ids: None,
+            completion_token_ids: None,
+            per_token_logps: None,
             id,
             model: self.model.clone(),
             choices: vec![StreamChoice {

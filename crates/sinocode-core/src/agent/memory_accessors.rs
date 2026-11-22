@@ -639,6 +639,14 @@ impl AgentLoop {
             per_tool_token_stats: self.state.per_tool_token_stats.clone(),
             iteration_count: self.state.iteration,
             elapsed_duration_ms: 0, // 实时查询时无法获取运行耗时，由事件传递最终耗时
+            // 正确性门控效率分：实时查询时任务可能尚未收尾，success 未知，
+            // 这里以「有效工作调用」为成功代理给出效率快照，供 evals / 观测消费。
+            efficiency: Some(crate::harness_intel::efficiency_snapshot(
+                self.state.work_tool_call_count > 0,
+                self.state.tool_call_count as u32,
+                self.state.work_tool_call_count as u32,
+                crate::harness_intel::DEFAULT_TOOL_BUDGET,
+            )),
         }
     }
 

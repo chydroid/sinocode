@@ -1393,6 +1393,12 @@ pub struct SessionStats {
     pub iteration_count: usize,
     /// 任务耗时（毫秒）
     pub elapsed_duration_ms: u64,
+    /// 正确性门控的工具效率快照（借鉴 HF harness adapters 配方）
+    ///
+    /// `#[serde(default)]` 保证旧的反序列化点（RPC / 事件快照测试）不因新字段失败；
+    /// `skip_serializing_if` 让未接线时字节保持不变，不影响 prompt 前缀缓存。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub efficiency: Option<crate::harness_intel::EfficiencySnapshot>,
 }
 
 /// E3: 按工具名聚合的 Token 成本统计

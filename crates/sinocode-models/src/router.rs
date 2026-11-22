@@ -3471,6 +3471,9 @@ mod direct_call_prefix_tests {
             }
             self.seen.lock().unwrap().push(request.model.clone());
             let chunk = ChatStreamChunk {
+                prompt_token_ids: None,
+                completion_token_ids: None,
+                per_token_logps: None,
                 id: "probe-id".to_string(),
                 model: request.model.clone(),
                 choices: vec![StreamChoice {

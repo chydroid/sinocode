@@ -682,6 +682,9 @@ impl BedrockSseStream {
                     let id = tool_use["toolUseId"].as_str().unwrap_or("").to_string();
                     let name = tool_use["name"].as_str().unwrap_or("").to_string();
                     Some(Ok(ChatStreamChunk {
+                        prompt_token_ids: None,
+                        completion_token_ids: None,
+                        per_token_logps: None,
                         id: self.message_id.clone(),
                         model: self.model.clone(),
                         choices: vec![StreamChoice {
@@ -713,6 +716,9 @@ impl BedrockSseStream {
                 // 文本增量
                 if let Some(text) = delta["text"].as_str() {
                     Some(Ok(ChatStreamChunk {
+                        prompt_token_ids: None,
+                        completion_token_ids: None,
+                        per_token_logps: None,
                         id: self.message_id.clone(),
                         model: self.model.clone(),
                         choices: vec![StreamChoice {
@@ -732,6 +738,9 @@ impl BedrockSseStream {
                 // 工具调用参数增量
                 else if let Some(input) = delta["toolUse"]["input"].as_str() {
                     Some(Ok(ChatStreamChunk {
+                        prompt_token_ids: None,
+                        completion_token_ids: None,
+                        per_token_logps: None,
                         id: self.message_id.clone(),
                         model: self.model.clone(),
                         choices: vec![StreamChoice {
@@ -764,6 +773,9 @@ impl BedrockSseStream {
                 let stop_reason = map_anthropic_finish_reason(parsed["stopReason"].as_str());
                 self.stop_reason = Some(stop_reason.clone());
                 Some(Ok(ChatStreamChunk {
+                    prompt_token_ids: None,
+                    completion_token_ids: None,
+                    per_token_logps: None,
                     id: self.message_id.clone(),
                     model: self.model.clone(),
                     choices: vec![StreamChoice {
@@ -793,6 +805,9 @@ impl BedrockSseStream {
                         "cache_creation_input_tokens",
                     ));
                 Some(Ok(ChatStreamChunk {
+                    prompt_token_ids: None,
+                    completion_token_ids: None,
+                    per_token_logps: None,
                     id: self.message_id.clone(),
                     model: self.model.clone(),
                     choices: vec![StreamChoice {

@@ -409,6 +409,26 @@ $contracts = @(
         # 都消费 turn_metrics；任何一端退回私有实现即口径漂移（GUI 对照信息面丢失）。
         id = 'turn-metrics-shared'; needle = 'turn_metrics::'; minFiles = 3
         note = 'TUI/REPL 完成总结的文件改动/耗时/token 格式化必须共用 turn_metrics；单端私有实现会让两端总结口径漂移'
+    },
+    @{
+        # TT-001（借鉴 HF harness adapters 的正确性门控效率分）
+        id = 'harness-efficiency'; needle = 'efficiency_snapshot('; minFiles = 3
+        note = '效率分必须在 harness_intel 定义、core SessionStats 与 evals 指标两处消费；退回裸数字会让正确性门控失效（零调用瞎猜拿满分）'
+    },
+    @{
+        # TT-002（safeagents 拦截可观测）：定义 + guard 暴露必须同时存在
+        id = 'audit-deny-stats'; needle = 'deny_stats('; minFiles = 2
+        note = '审计拒绝统计必须在 audit 聚合、guard 暴露；缺一处则生产仍只写不读，拦截率永远不可观测'
+    },
+    @{
+        # TT-004（OpenEnv 真实 token 捕获）：落盘 + 生产写入两处
+        id = 'token-capture-write'; needle = 'record_token_capture('; minFiles = 2
+        note = '真实 token 捕获必须在 trajectory 定义落盘、stream_inference 生产写入；缺写入则捕获能力是死代码'
+    },
+    @{
+        # TT-003（extra_body 透传）：配置注入 + provider 请求体合并两处
+        id = 'extra-body-passthrough'; needle = 'extra_body_json'; minFiles = 2
+        note = 'extra_body 必须经 config 注入 extra、provider 合并进请求体；缺一处则 LoRA adapter 配置静默失效'
     }
 )
 

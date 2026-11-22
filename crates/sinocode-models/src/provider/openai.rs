@@ -170,6 +170,28 @@ impl OpenAiProvider {
             "api.moonshot.cn",
             "api.moonshot.ai",
         ];
+        // TT-003: 合并用户配置的额外请求体（LoRA adapter / token 捕获参数）。
+        // 只补 body 中尚不存在的键——核心协议字段（model/messages/tools 等）
+        // 永远由本函数生成，用户配置不能覆盖，避免破坏请求语义。
+        // 未配置时 extra_body_json 不存在，请求体字节与旧版完全一致。
+        if let Some(extra_json) = self.config.extra.get("extra_body_json") {
+            match serde_json::from_str::<serde_json::Value>(extra_json) {
+                Ok(serde_json::Value::Object(map)) => {
+                    if let Some(body_obj) = body.as_object_mut() {
+                        for (key, value) in map {
+                            body_obj.entry(key).or_insert(value);
+                        }
+                    }
+                }
+                Ok(_) => {
+                    tracing::warn!("provider extra_body_json 不是 JSON object，已忽略");
+                }
+                Err(e) => {
+                    tracing::warn!("provider extra_body_json 解析失败，已忽略: {}", e);
+                }
+            }
+        }
+
         if stream {
             let host_allows_stream_usage = STREAM_USAGE_HOST_ALLOWLIST
                 .iter()
@@ -779,6 +801,59 @@ struct ParsedEvent {
     upstream_error: Option<String>,
 }
 
+/// TT-004: 从原始 SSE JSON 提取引擎返回的真实 token id / logprob。
+///
+/// 支持三种 vLLM/SGLang 形态（OpenEnv RFC 006 对齐）：
+/// - 顶层 `prompt_token_ids: [int]`（SGLang / 部分 vLLM 版本）
+/// - `choices[0].token_ids: [int]`（vLLM completion id）
+/// - `choices[0].logprobs.content[].token` 为 `"token_id:N"` 字符串时反解 N
+///   （仅作 token id 的**补充来源**；有整数 `token_ids` 时以整数为准，
+///   绝不把 token 文本交给本地 tokenizer 重编码）
+fn capture_engine_token_ids(value: &serde_json::Value, chunk: &mut ChatStreamChunk) {
+    // prompt token ids：顶层数组
+    if let Some(ids) = value.get("prompt_token_ids").and_then(|v| v.as_array()) {
+        let parsed: Vec<u32> = ids
+            .iter()
+            .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+            .collect();
+        if !parsed.is_empty() {
+            chunk.prompt_token_ids = Some(parsed);
+        }
+    }
+    // completion token ids + logprobs：取 choices[0]
+    if let Some(first) = value
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+    {
+        if let Some(ids) = first.get("token_ids").and_then(|v| v.as_array()) {
+            let parsed: Vec<u32> = ids
+                .iter()
+                .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+                .collect();
+            if !parsed.is_empty() {
+                chunk.completion_token_ids = Some(parsed);
+            }
+        }
+        // logprobs.content[].logprob，仅在带 token id 通道时才有训练意义
+        if chunk.completion_token_ids.is_some() {
+            if let Some(logps) = first
+                .get("logprobs")
+                .and_then(|l| l.get("content"))
+                .and_then(|c| c.as_array())
+            {
+                let parsed: Vec<f64> = logps
+                    .iter()
+                    .filter_map(|e| e.get("logprob").and_then(|v| v.as_f64()))
+                    .collect();
+                if !parsed.is_empty() {
+                    chunk.per_token_logps = Some(parsed);
+                }
+            }
+        }
+    }
+}
+
 fn payload_preview(data: &str) -> String {
     data.chars().take(300).collect()
 }
@@ -892,6 +967,10 @@ impl OpenAiSseStream {
                 }
             }
         }
+        // TT-004: 捕获引擎直接返回的真实 token id（OpenEnv RFC 006：绝不本地重分词）。
+        // 仅 vLLM/SGLang 以 --return-tokens-as-token-ids 启动时才有这些字段；
+        // 普通 provider 没有则保持 None，逐字节兼容既有流。
+        capture_engine_token_ids(&value, &mut chunk);
         PayloadKind::Chunk(Box::new(chunk))
     }
 
@@ -1672,5 +1751,79 @@ mod tests {
             OllamaProvider::new(c).unwrap().structured_output_support(),
             crate::structured_output::StructuredOutputSupport::Json
         );
+    }
+
+    /// TT-003: extra_body 中的 LoRA / token 捕获参数合并进请求体；
+    /// 核心协议字段（model/messages）不被覆盖；未配置时字节不变。
+    #[test]
+    fn extra_body_injected_without_overriding_core_fields() {
+        let extra = r#"{"lora":"pi-adapter","return_token_ids":true,"model":"HACKED"}"#;
+        let c = cfg("http://localhost:8000/v1", &[("extra_body_json", extra)]);
+        let provider = OpenAiProvider::new(c).unwrap();
+        let req = ChatRequest::new("qwen3.8-27b", vec![]);
+        let body = provider.build_request_body(&req, false);
+        assert_eq!(body["lora"], "pi-adapter");
+        assert_eq!(body["return_token_ids"], true);
+        // 核心字段由 build_request_body 生成，用户配置无法覆盖
+        assert_eq!(body["model"], "qwen3.8-27b");
+    }
+
+    /// TT-003: 未配置 extra_body 时请求体不含任何额外字段（缓存字节兼容）
+    #[test]
+    fn no_extra_body_keeps_request_body_clean() {
+        let c = cfg("http://localhost:8000/v1", &[]);
+        let provider = OpenAiProvider::new(c).unwrap();
+        let req = ChatRequest::new("m", vec![]);
+        let body = provider.build_request_body(&req, false);
+        assert!(body.get("lora").is_none());
+        assert!(body.get("return_token_ids").is_none());
+        assert!(body.get("extra_body_json").is_none());
+    }
+
+    /// TT-004: 从 vLLM SSE JSON 捕获真实 token id / logprob（绝不本地重分词）
+    #[test]
+    fn capture_engine_token_ids_from_vllm_payload() {
+        let json = serde_json::json!({
+            "prompt_token_ids": [10, 20, 30],
+            "choices": [{
+                "delta": {"content": "hi"},
+                "token_ids": [40, 50],
+                "logprobs": {"content": [
+                    {"token": "token_id:40", "logprob": -0.1},
+                    {"token": "token_id:50", "logprob": -0.25}
+                ]}
+            }],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+        });
+        let mut chunk = ChatStreamChunk {
+            prompt_token_ids: None,
+            completion_token_ids: None,
+            per_token_logps: None,
+            id: "x".into(),
+            model: "m".into(),
+            ..serde_json::from_value(serde_json::json!({"choices": [], "id": "x", "model": "m"}))
+                .unwrap()
+        };
+        capture_engine_token_ids(&json, &mut chunk);
+        assert_eq!(chunk.prompt_token_ids, Some(vec![10, 20, 30]));
+        assert_eq!(chunk.completion_token_ids, Some(vec![40, 50]));
+        assert_eq!(chunk.per_token_logps, Some(vec![-0.1, -0.25]));
+    }
+
+    /// TT-004: 普通 provider 无 token id 字段时保持 None（逐字节兼容）
+    #[test]
+    fn capture_engine_token_ids_absent_on_normal_provider() {
+        let json = serde_json::json!({
+            "choices": [{"delta": {"content": "hi"}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        });
+        let mut chunk: ChatStreamChunk = serde_json::from_value(serde_json::json!({
+            "id": "x", "model": "m", "choices": [{"index": 0, "delta": {"content": "hi"}}]
+        }))
+        .unwrap();
+        capture_engine_token_ids(&json, &mut chunk);
+        assert!(chunk.prompt_token_ids.is_none());
+        assert!(chunk.completion_token_ids.is_none());
+        assert!(chunk.per_token_logps.is_none());
     }
 }

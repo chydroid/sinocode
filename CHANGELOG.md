@@ -8,6 +8,35 @@
 
 ## [Unreleased]
 
+### 改进（TT-001~004）：把 harness 变成可观测的一层 —— 借鉴 Hugging Face harness adapters 配方
+
+**来源**：Hugging Face 2026-11-20 博客《harness-adapters-at-scale》及三个一手开源仓库
+（`huggingface/trl` 的 `examples/async_grpo_harbor`、`huggingface/safeagents`、
+`huggingface/OpenEnv` RFC 006），已克隆分析。严谨发现：新闻转述的效率奖励权重 0.1 / LR 2e-5
+与 TRL 源码不符（实际 `W_TOOL_EFFICIENCY=0.3`、默认 LR 1e-6），且 TRL 原式对「零工具调用
+恰好猜对」给满分——本实现对此加固，不照抄新闻数字。
+
+- **TT-001 正确性门控效率分**（`core/harness_intel.rs`）：`efficiency = clip(1 - n/15, 0, 1)`，
+  只在成功且有成功工具调用时计分。接线 `SessionStats.efficiency` + evals `EvalMetrics.efficiency`
+  （`compute_metrics` 从转录纯函数复算，保持 JSONL 重放一致），报告 Markdown 展示。
+- **TT-002 拦截可观测**：移植 safeagents host 来源校验——从对话**剔除 assistant 轮**后建
+  provenance 语料，模型自己写出的 host 不算来源；工具执行前只读观测（`sandbox.provenance`
+  target，默认不阻断）。审计从只写不读升级为 `AuditLogger::deny_stats()`（检查 N 次/拦截 M 次/
+  拒绝率/风险与操作分布），经 `SandboxGuard::query_deny_stats()` 暴露。
+- **TT-003 extra_body 透传**（`config.rs` + `provider/openai.rs`）：`[[general.providers]]
+  extra_body = { lora = "...", return_token_ids = true, ... }` 合并进 OpenAI 兼容请求体，
+  核心字段不可覆盖，未配置时请求体字节不变。支持挂载 HF harness adapter（vLLM `--enable-lora`）。
+- **TT-004 真实 token 捕获**（`models/types.rs` + `provider/openai.rs` + core `trajectory.rs` + CLI）：
+  借鉴 OpenEnv RFC 006，从 SSE JSON 直接提取引擎原生 `prompt_token_ids` / `token_ids` /
+  `logprobs`，**绝不本地重分词**；分级校验（flag 缺失/长度错位）显式告警。落盘新事件
+  `TrajectoryEvent::TokenCapture`；下游消费 = `/capture` 命令读取展示 + `harness.capture`
+  结构化日志。普通 provider 无 token id 时零开销、字节不变。
+
+**验证**：harness_intel 15 单测（含中文 UTF-8 语料下 host 提取不 panic 的回归）、
+openai token 捕获与 extra_body 单测、trajectory 往返单测、sandbox deny_stats 单测、
+evals 效率分与 JSONL 重放一致性测试通过；全量门禁（fmt / check / clippy / workspace tests /
+mcp_conformance / check-wiring / metadata / GUI typecheck / vitest / Playwright）全绿。
+
 ### 新增：TUI「回到底部」提示条支持鼠标点击（与 Ctrl+End 同效）
 
 **需求**：对话区右下角脱离跟随时出现的 ` ↓ Ctrl+End:最新 ` 提示条此前只认

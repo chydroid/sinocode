@@ -440,6 +440,18 @@ pub struct ProviderEntry {
     /// 未配置时不发送任何额外字段（保持各网关兼容性）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_routing_key: Option<String>,
+
+    /// 透传到 OpenAI 兼容请求体的额外 JSON 对象（TT-003：LoRA adapter / token 捕获）。
+    ///
+    /// 用途示例（vLLM `--enable-lora` 场景挂载 Hugging Face harness adapter）：
+    /// ```toml
+    /// extra_body = { lora = "pi-adapter", return_token_ids = true, logprobs = true }
+    /// ```
+    /// 字段会**原样合并**到 `/chat/completions` 请求体顶层；未配置（None）时
+    /// 请求体字节与旧版完全一致，不影响 prompt 前缀缓存，也不改变任何网关兼容性。
+    /// 只接受 JSON object，非 object 在配置加载时忽略并 `warn!`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_body: Option<serde_json::Value>,
 }
 
 impl ProviderEntry {
@@ -2213,6 +2225,22 @@ fn provider_config_with_cache(
             }
         }
     }
+    // TT-003: 透传额外请求体（LoRA adapter / token 捕获参数）。以紧凑 JSON
+    // 字符串存入 extra，由 provider 层在构造请求体时合并；非 object 值忽略。
+    if let Some(ref body) = entry.extra_body {
+        if body.is_object() {
+            if let Ok(json) = serde_json::to_string(body) {
+                provider_config
+                    .extra
+                    .insert("extra_body_json".to_string(), json);
+            }
+        } else {
+            warn!(
+                "提供商 {} 的 extra_body 不是 JSON object，已忽略",
+                entry.name
+            );
+        }
+    }
     apply_compat_switches(provider_config, entry)
 }
 
@@ -2884,6 +2912,7 @@ mod tests {
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            extra_body: None,
             compat: Default::default(),
         });
         // 无明文 key
@@ -2976,6 +3005,7 @@ poolprov = ["sk-first", "sk-second", "sk-first"]
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            extra_body: None,
             compat: Default::default(),
         });
         config.api_keys.insert(
@@ -3029,6 +3059,7 @@ poolprov = ["sk-first", "sk-second", "sk-first"]
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            extra_body: None,
             compat: Default::default(),
         };
 
@@ -3087,6 +3118,7 @@ poolprov = ["sk-first", "sk-second", "sk-first"]
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            extra_body: None,
             compat: Default::default(),
         };
         assert_eq!(
@@ -3265,6 +3297,7 @@ default_provider = "deepseek"
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            extra_body: None,
             compat: Default::default(),
         };
 
@@ -3325,6 +3358,7 @@ base_url = "https://api.custom.com/v1"
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            extra_body: None,
             compat: Default::default(),
         };
         // key 池路径需要配置里有明文 key；单 key 也走 api_keys 表
@@ -3470,6 +3504,7 @@ stream_options = true
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            extra_body: None,
             compat: Default::default(),
         };
         entry.compat.insert("stream_options".to_string(), false);
@@ -3518,6 +3553,7 @@ stream_options = true
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            extra_body: None,
             compat: Default::default(),
         });
 
@@ -3556,6 +3592,7 @@ stream_options = true
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            extra_body: None,
             compat: Default::default(),
         });
 
@@ -3632,6 +3669,7 @@ stream_options = true
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            extra_body: None,
             compat: Default::default(),
         });
 
@@ -3665,6 +3703,7 @@ stream_options = true
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            extra_body: None,
             compat: Default::default(),
         });
         config.general.providers.push(ProviderEntry {
@@ -3680,6 +3719,7 @@ stream_options = true
             send_stream_options: false,
             cache_ttl: None,
             cache_routing_key: None,
+            extra_body: None,
             compat: Default::default(),
         });
 

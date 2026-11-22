@@ -27,6 +27,13 @@ pub struct EvalMetrics {
     pub tool_error_rate: f64,
     /// 总耗时（毫秒，转录末事件时间戳）
     pub elapsed_ms: u64,
+    /// 正确性门控的工具效率分（借鉴 HF harness adapters 配方，TT-001）
+    ///
+    /// 由 `compute_metrics` 从转录纯函数复算，取值见
+    /// `sinocode_core::harness_intel::EfficiencySnapshot`。`Default` 下为 None，
+    /// 保证历史 JSON 报告的反序列化兼容。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub efficiency: Option<sinocode_core::harness_intel::EfficiencySnapshot>,
 }
 
 /// 单条断言结果
@@ -143,6 +150,16 @@ impl EvalReport {
                 rate = m.tool_error_rate * 100.0,
                 elapsed = m.elapsed_ms
             ));
+            // TT-001: 正确性门控效率分（只在 runner 计算后可观测）
+            if let Some(eff) = &m.efficiency {
+                md.push_str(&format!(
+                    "- 效率：工具效率 {tool_eff:.0}%（预算 {budget} 次），门控得分 {gated:.3}（成功={ok}，仅在成功且有成功工具调用时计分）\n",
+                    tool_eff = eff.tool_efficiency * 100.0,
+                    budget = eff.tool_budget,
+                    gated = eff.gated_efficiency,
+                    ok = eff.success,
+                ));
+            }
             for check in &case.checks {
                 let mark = if check.passed { "✓" } else { "✗" };
                 md.push_str(&format!(
@@ -166,6 +183,8 @@ pub fn compute_metrics(transcript: &Transcript) -> EvalMetrics {
     let mut tool_failures = 0usize;
     let mut tool_results = 0usize;
     let mut elapsed_ms = 0u64;
+    // TT-001: 终态决定正确性门控。转录以 Done 正常收尾视为成功，Error 或缺终态视为失败。
+    let mut ended_done = false;
 
     for event in &transcript.events {
         elapsed_ms = event.elapsed_ms;
@@ -186,6 +205,8 @@ pub fn compute_metrics(transcript: &Transcript) -> EvalMetrics {
                     tool_failures += 1;
                 }
             }
+            TranscriptEventKind::Done { .. } => ended_done = true,
+            TranscriptEventKind::Error { .. } => ended_done = false,
             _ => {}
         }
     }
@@ -198,6 +219,16 @@ pub fn compute_metrics(transcript: &Transcript) -> EvalMetrics {
         0.0
     };
 
+    // TT-001: 从转录复算正确性门控效率分——纯函数、可离线重放一致。
+    // 成功工具调用数用「总调用 - 失败」估算（转录中每次调用都有对应结果）。
+    let successful_calls = tool_calls.saturating_sub(tool_failures) as u32;
+    let efficiency = Some(sinocode_core::harness_intel::efficiency_snapshot(
+        ended_done,
+        tool_calls as u32,
+        successful_calls,
+        sinocode_core::harness_intel::DEFAULT_TOOL_BUDGET,
+    ));
+
     EvalMetrics {
         steps,
         input_tokens,
@@ -207,5 +238,98 @@ pub fn compute_metrics(transcript: &Transcript) -> EvalMetrics {
         tool_failures,
         tool_error_rate,
         elapsed_ms,
+        efficiency,
+    }
+}
+
+impl EvalMetrics {
+    /// 从转录复算并附带「正确性门控」效率分（TT-001）。
+    ///
+    /// `success` 由调用方（CaseOutcome 的 success）注入——效率分必须在任务
+    /// 成功门控之下计算，否则「零调用瞎猜」会拿满分（TRL 原式的已知漏洞）。
+    /// `compute_metrics` 签名保持不变以兼容既有调用，本方法供 runner 组装
+    /// CaseOutcome 时使用。
+    pub fn with_efficiency(mut self, success: bool, budget: u32) -> Self {
+        let successful = self.tool_calls.saturating_sub(self.tool_failures) as u32;
+        self.efficiency = Some(sinocode_core::harness_intel::efficiency_snapshot(
+            success,
+            self.tool_calls as u32,
+            successful,
+            budget,
+        ));
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_efficiency_is_correctness_gated() {
+        // 失败任务：效率分必须为 0，杜绝零调用瞎猜拿满分
+        let failed = EvalMetrics {
+            steps: 1,
+            tool_calls: 0,
+            tool_failures: 0,
+            ..Default::default()
+        }
+        .with_efficiency(false, 15);
+        let eff = failed.efficiency.expect("应带效率快照");
+        assert!(!eff.success);
+        assert_eq!(eff.gated_efficiency, 0.0);
+
+        // 成功 + 有成功工具调用：效率分 > 0
+        let passed = EvalMetrics {
+            steps: 3,
+            tool_calls: 2,
+            tool_failures: 0,
+            ..Default::default()
+        }
+        .with_efficiency(true, 15);
+        let eff = passed.efficiency.expect("应带效率快照");
+        assert!(eff.gated_efficiency > 0.0);
+        assert!((eff.tool_efficiency - (1.0 - 2.0 / 15.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn report_renders_efficiency_line() {
+        let m = EvalMetrics {
+            steps: 2,
+            tool_calls: 1,
+            ..Default::default()
+        }
+        .with_efficiency(true, 15);
+        let report = EvalReport::from_outcomes(vec![CaseOutcome {
+            case_id: "t".into(),
+            description: "d".into(),
+            success: true,
+            metrics: m,
+            checks: vec![],
+            error: None,
+            transcript: crate::transcript::Transcript { events: vec![] },
+        }]);
+        let md = report.to_markdown();
+        assert!(md.contains("效率"), "报告应展示效率分:\n{md}");
+        assert!(md.contains("门控得分"), "报告应展示门控得分:\n{md}");
+    }
+
+    #[test]
+    fn legacy_metrics_without_efficiency_still_renders() {
+        // 未计算效率的指标（如历史 JSON 反序列化）不应 panic
+        let m = EvalMetrics::default();
+        assert!(m.efficiency.is_none());
+        let report = EvalReport::from_outcomes(vec![CaseOutcome {
+            case_id: "t".into(),
+            description: "d".into(),
+            success: false,
+            metrics: m,
+            checks: vec![],
+            error: None,
+            transcript: crate::transcript::Transcript { events: vec![] },
+        }]);
+        let md = report.to_markdown();
+        assert!(md.contains("# SinoCode 离线评估报告"));
+        assert!(!md.contains("门控得分"));
     }
 }

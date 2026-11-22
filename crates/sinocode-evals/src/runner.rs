@@ -118,6 +118,9 @@ pub async fn run_case(case: &EvalCase) -> anyhow::Result<CaseOutcome> {
 
     let success = checks.iter().all(|c| c.passed);
 
+    // TT-001: 效率分由 compute_metrics 从转录纯函数复算（含终态正确性门控），
+    // 保证「写出 JSONL → 读回 → 复算指标一致」的离线重放契约不被破坏。
+
     Ok(CaseOutcome {
         case_id: case.id.clone(),
         description: case.description.clone(),

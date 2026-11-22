@@ -598,6 +598,12 @@ impl AgentLoop {
                     // 收到新数据，重置 idle 超时计数器（连接活跃）
                     idle_missed_count = 0;
 
+                    // TT-004: 在 usage 移出前先clone引擎返回的真实 token id（若有）。
+                    // 普通 provider 三个字段都是 None，零开销。
+                    let cap_prompt_ids = chunk.prompt_token_ids.clone();
+                    let cap_completion_ids = chunk.completion_token_ids.clone();
+                    let cap_logps = chunk.per_token_logps.clone();
+
                     // 提取 usage（最后一个 chunk 可能包含）
                     if let Some(usage) = chunk.usage {
                         // 流式 usage 实时更新
@@ -612,6 +618,54 @@ impl AgentLoop {
                             let output = usage.completion_tokens as u64;
                             if total > 0 {
                                 crate::session_metrics::record_token_usage(sid, total, output);
+                            }
+
+                            // TT-004: 真实 token 捕获落盘（仅引擎返回 token id 时）。
+                            // 这是 P2 的生产写入点；下游消费见 trajectory::read_session
+                            // 与 ProviderResponse hook 的 capture 摘要。
+                            if cap_prompt_ids.is_some() || cap_completion_ids.is_some() {
+                                use crate::harness_intel::{CaptureLevel, TokenCapture};
+                                let level = if cap_logps.is_some() {
+                                    CaptureLevel::Full
+                                } else {
+                                    CaptureLevel::Tokens
+                                };
+                                let mut capture = TokenCapture {
+                                    session_id: sid.clone(),
+                                    model: chunk.model.clone(),
+                                    turn_iteration: self.state.iteration,
+                                    capture_level: level,
+                                    prompt_token_ids: cap_prompt_ids.clone().unwrap_or_default(),
+                                    completion_token_ids: cap_completion_ids
+                                        .clone()
+                                        .unwrap_or_default(),
+                                    per_token_logps: cap_logps.clone().unwrap_or_default(),
+                                    prompt_tokens: usage.prompt_tokens,
+                                    completion_tokens: usage.completion_tokens,
+                                    warnings: Vec::new(),
+                                };
+                                capture.validate();
+                                crate::trajectory::record_token_capture(
+                                    sid,
+                                    &capture.model,
+                                    capture.turn_iteration,
+                                    capture.capture_level.as_str(),
+                                    capture.prompt_token_ids.len(),
+                                    capture.completion_token_ids.len(),
+                                    capture.prompt_tokens,
+                                    capture.completion_tokens,
+                                    capture.warnings.clone(),
+                                );
+                                // 下游消费：插件可通过 ProviderResponse hook 的 capture 摘要观测
+                                tracing::info!(
+                                    target: "harness.capture",
+                                    session = %sid,
+                                    level = capture.capture_level.as_str(),
+                                    prompt_ids = capture.prompt_token_ids.len(),
+                                    completion_ids = capture.completion_token_ids.len(),
+                                    warnings = ?capture.warnings,
+                                    "真实 token 捕获已落盘"
+                                );
                             }
                         }
                         last_usage = Some(usage);

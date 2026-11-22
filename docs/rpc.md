@@ -84,3 +84,9 @@ sinocode --mode rpc
 > 支持 `--kind` / `--limit` / `--json`），不属 RPC / HTTP 契约；需要程序化消费时
 > 直接读 `<SINOCODE_HOME>/trajectory/<会话ID>.jsonl`，schema 见
 > `TrajectoryRecord`（`schema_version` / `seq` / `ts` / `kind`）。
+>
+> `kind` 现含 `run_start` / `model_usage` / `token_capture` / `tool_call` /
+> `turn_complete` / `run_end`。`token_capture` 仅在 provider 返回引擎原生
+> `prompt_token_ids` / `token_ids` 时写入，记录计数、捕获档位与告警，**不保存
+> token id 或文本**。REPL 的 `/capture` 读取本会话同类事件并展示，是该事件的
+> 生产消费点；普通 provider 不产生该事件，旧 JSONL 字节保持不变。

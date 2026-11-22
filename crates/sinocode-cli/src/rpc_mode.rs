@@ -381,6 +381,9 @@ mod tests {
             match step {
                 Some(ScriptedStep::Turn { text }) => {
                     let chunk = ChatStreamChunk {
+                        prompt_token_ids: None,
+                        completion_token_ids: None,
+                        per_token_logps: None,
                         id: "x".into(),
                         model: "fake".into(),
                         choices: vec![StreamChoice {

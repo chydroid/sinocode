@@ -18,7 +18,7 @@ pub mod os_sandbox;
 pub mod permission;
 
 pub use approval_queue::{ApprovalQueue, QueueEntry};
-pub use audit::{AuditEntry, AuditFilter, AuditLogger};
+pub use audit::{AuditEntry, AuditFilter, AuditLogger, DenyStats};
 pub use config::SandboxConfig;
 pub use error::SandboxError;
 pub use guard::SandboxGuard;

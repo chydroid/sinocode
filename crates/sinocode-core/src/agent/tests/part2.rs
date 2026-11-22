@@ -1375,6 +1375,9 @@ async fn test_collect_stream_marks_interrupted_on_clean_end_without_finish_reaso
 
     fn text_chunk(content: &str, finish_reason: Option<&str>) -> ChatStreamChunk {
         ChatStreamChunk {
+            prompt_token_ids: None,
+            completion_token_ids: None,
+            per_token_logps: None,
             id: "chunk-1".to_string(),
             model: "mock-model".to_string(),
             choices: vec![sinocode_models::types::StreamChoice {
@@ -1394,6 +1397,9 @@ async fn test_collect_stream_marks_interrupted_on_clean_end_without_finish_reaso
 
     fn tool_call_chunk() -> ChatStreamChunk {
         ChatStreamChunk {
+            prompt_token_ids: None,
+            completion_token_ids: None,
+            per_token_logps: None,
             id: "chunk-2".to_string(),
             model: "mock-model".to_string(),
             choices: vec![sinocode_models::types::StreamChoice {
@@ -1479,6 +1485,9 @@ async fn test_collect_stream_marks_truncated_tool_arguments_as_batch_fail() {
 
     fn tc_chunk(args: &str, finish_reason: Option<&str>) -> ChatStreamChunk {
         ChatStreamChunk {
+            prompt_token_ids: None,
+            completion_token_ids: None,
+            per_token_logps: None,
             id: "chunk-tc".to_string(),
             model: "mock-model".to_string(),
             choices: vec![sinocode_models::types::StreamChoice {
@@ -1583,6 +1592,9 @@ async fn test_collect_stream_fails_empty_required_args_for_deferred_tools() {
 
     fn tc_chunk(name: &str, args: &str) -> ChatStreamChunk {
         ChatStreamChunk {
+            prompt_token_ids: None,
+            completion_token_ids: None,
+            per_token_logps: None,
             id: "chunk-tc".to_string(),
             model: "mock-model".to_string(),
             choices: vec![sinocode_models::types::StreamChoice {

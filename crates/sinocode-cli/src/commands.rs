@@ -1487,6 +1487,7 @@ fn trajectory_kind(event: &sinocode_core::trajectory::TrajectoryEvent) -> &'stat
     match event {
         E::RunStart { .. } => "run_start",
         E::ModelUsage { .. } => "model_usage",
+        E::TokenCapture { .. } => "token_capture",
         E::ToolCall { .. } => "tool_call",
         E::TurnComplete { .. } => "turn_complete",
         E::RunEnd { .. } => "run_end",
@@ -1510,6 +1511,23 @@ fn trajectory_summary(event: &sinocode_core::trajectory::TrajectoryEvent) -> Str
         } => format!(
             "{} in={} out={} cache_hit={} ${:.6}",
             model, prompt, completion, cache_hit, cost_usd
+        ),
+        E::TokenCapture {
+            model,
+            turn_iteration,
+            capture_level,
+            prompt_token_count,
+            completion_token_count,
+            warnings,
+            ..
+        } => format!(
+            "{} turn={} level={} prompt_ids={} completion_ids={} warnings={}",
+            model,
+            turn_iteration,
+            capture_level,
+            prompt_token_count,
+            completion_token_count,
+            warnings.len()
         ),
         E::ToolCall {
             name,

@@ -574,6 +574,13 @@ impl AgentLoop {
         tool_name: &str,
         args: &serde_json::Value,
     ) -> Result<(), SandboxDenial> {
+        // TT-002: host 来源校验（借鉴 safeagents policy.py）。在任何硬拦截之前
+        // 做**只读观测**：仅当工具参数含 URL/IP 且 host 不在「剔除 assistant 轮」
+        // 的对话上下文、也不在可信域时告警。默认不阻断（对齐 safeagents 的
+        // --log-only 推荐用法），避免误报破坏现有 harness 行为；拦截由既有的
+        // 网络白名单 / 危险命令机制负责。
+        self.observe_host_provenance(tool_name, args);
+
         let guard = match self.sandbox_guard {
             Some(ref g) => g.clone(),
             None => return Ok(()), // 未注入，回退到原行为
@@ -582,6 +589,40 @@ impl AgentLoop {
             SandboxVerdict::Allow => Ok(()),
             SandboxVerdict::Ask(reason) => Err(SandboxDenial::Ask(reason)),
             SandboxVerdict::Hard(reason) => Err(SandboxDenial::Hard(reason)),
+        }
+    }
+
+    /// TT-002: 工具调用外联 host 的只读来源观测。
+    ///
+    /// 先用 `extract_hosts` 快速筛选：无外联 host 立即返回，避免每次文件读写
+    /// 都序列化整段对话。命中后才构建 provenance 上下文（剔除 assistant 轮）。
+    /// 命中可疑 host 时以专用 target `sandbox.provenance` 记录 warn，供日志/审计
+    /// 系统消费；不改判 SandboxVerdict。
+    fn observe_host_provenance(&self, tool_name: &str, args: &serde_json::Value) {
+        let args_text = args.to_string();
+        if crate::harness_intel::extract_hosts(&args_text).is_empty()
+            && !["curl", "wget", "http", "fetch", "browse", "web"]
+                .iter()
+                .any(|k| tool_name.to_ascii_lowercase().contains(k))
+        {
+            return;
+        }
+        let messages_json = match serde_json::to_value(&self.messages) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let ctx = crate::harness_intel::build_provenance_context(&messages_json);
+        let extra: Vec<String> = Vec::new(); // 后续可由 config.allowed_hosts 注入
+        let verdict =
+            crate::harness_intel::check_tool_host_provenance(tool_name, &args_text, &ctx, &extra);
+        if !verdict.unsourced_hosts.is_empty() {
+            warn!(
+                target: "sandbox.provenance",
+                tool = %tool_name,
+                hosts = ?verdict.unsourced_hosts,
+                session = ?self.session_id,
+                "工具调用外联到未在对话中出现、且非可信域的 host（模型可能凭权重臆造外联目标）"
+            );
         }
     }
 

@@ -10,6 +10,43 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use uuid::Uuid;
 
+/// TT-002: 审计拒绝统计摘要（可消费，供 CLI / hook / 报告读取）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DenyStats {
+    /// 内存中的审计条目总数
+    pub total: usize,
+    /// 被拒绝（Denied）的条目数
+    pub denied: usize,
+    /// 拒绝率 = denied / total（total=0 时为 0）
+    pub deny_rate: f64,
+    /// 按风险等级聚合的拒绝数（键为 RiskLevel 的 Debug 名）
+    #[serde(default)]
+    pub denied_by_risk: Vec<(String, usize)>,
+    /// 按操作类型聚合的拒绝数（键为 OperationType 的 Debug 名）
+    #[serde(default)]
+    pub denied_by_operation: Vec<(String, usize)>,
+}
+
+impl DenyStats {
+    /// 人类可读摘要（对齐 safeagents「检查 N 次、拦截 M 次」的口径）。
+    pub fn summary(&self) -> String {
+        format!(
+            "审计: 检查 {} 次, 拦截 {} 次 (拒绝率 {:.1}%)",
+            self.total,
+            self.denied,
+            self.deny_rate * 100.0
+        )
+    }
+}
+
+fn increment_named(bucket: &mut Vec<(String, usize)>, key: String) {
+    if let Some((_, count)) = bucket.iter_mut().find(|(k, _)| *k == key) {
+        *count += 1;
+    } else {
+        bucket.push((key, 1));
+    }
+}
+
 /// 审计日志条目
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEntry {
@@ -437,6 +474,33 @@ impl AuditLogger {
         self.recent_entries.len()
     }
 
+    /// TT-002: 聚合审计日志中的拒绝统计（借鉴 Hugging Face safeagents 的
+    /// 「130 万次调用、拦截 647 次」可观测口径）。
+    ///
+    /// 「审计只写不读」是本项目长期缺口（生产代码只 flush、从不消费内容）。
+    /// 本方法把内存中的审计条目聚合成一份可消费的摘要：总数 / 拒绝数 /
+    /// 拒绝率 / 按风险等级与操作类型的分布，供上层（CLI / hook / 报告）读取。
+    pub fn deny_stats(&self) -> DenyStats {
+        let mut stats = DenyStats::default();
+        for entry in &self.recent_entries {
+            stats.total += 1;
+            if !entry.result.is_allowed() {
+                stats.denied += 1;
+                increment_named(&mut stats.denied_by_risk, format!("{:?}", entry.risk_level));
+                increment_named(
+                    &mut stats.denied_by_operation,
+                    format!("{:?}", entry.operation),
+                );
+            }
+        }
+        stats.deny_rate = if stats.total > 0 {
+            stats.denied as f64 / stats.total as f64
+        } else {
+            0.0
+        };
+        stats
+    }
+
     /// 获取日志文件路径
     pub fn log_file_path(&self) -> &PathBuf {
         &self.log_file
@@ -838,5 +902,64 @@ mod tests {
 
         // 应该只保留最后 3 条
         assert_eq!(logger.count(), 3);
+    }
+
+    /// TT-002: 拒绝统计聚合（检查 N 次、拦截 M 次口径）
+    #[tokio::test]
+    async fn test_deny_stats_aggregates_denials() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut logger = AuditLogger::new(dir.path().to_path_buf());
+
+        // 2 次放行 + 2 次拒绝（不同风险等级与操作类型）
+        for (op, risk, result) in [
+            (
+                OperationType::FileRead,
+                RiskLevel::Low,
+                ApprovalResult::Approved,
+            ),
+            (
+                OperationType::FileWrite,
+                RiskLevel::Medium,
+                ApprovalResult::AutoApproved,
+            ),
+            (
+                OperationType::CommandExecute,
+                RiskLevel::High,
+                ApprovalResult::Denied {
+                    reason: "sudo".into(),
+                },
+            ),
+            (
+                OperationType::FileDelete,
+                RiskLevel::Dangerous,
+                ApprovalResult::Denied {
+                    reason: "rm".into(),
+                },
+            ),
+        ] {
+            logger.log(make_entry(op, "target", risk, result)).await;
+        }
+
+        let stats = logger.deny_stats();
+        assert_eq!(stats.total, 4);
+        assert_eq!(stats.denied, 2);
+        assert!((stats.deny_rate - 0.5).abs() < 1e-9);
+        assert!(stats
+            .denied_by_risk
+            .iter()
+            .any(|(k, v)| k == "High" && *v == 1));
+        assert!(stats
+            .denied_by_operation
+            .iter()
+            .any(|(k, v)| k == "CommandExecute" && *v == 1));
+        assert!(stats.summary().contains("拦截 2 次"));
+    }
+
+    #[test]
+    fn test_deny_stats_empty() {
+        let stats = DenyStats::default();
+        assert_eq!(stats.total, 0);
+        assert_eq!(stats.deny_rate, 0.0);
+        assert!(stats.summary().contains("检查 0 次"));
     }
 }

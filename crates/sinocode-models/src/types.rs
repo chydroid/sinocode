@@ -1077,6 +1077,19 @@ pub struct ChatStreamChunk {
     /// 且必须随助手消息持久化、在下一轮原样回放（见 `ChatMessage.thinking_signature`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_signature: Option<String>,
+
+    /// TT-004: 引擎直接返回的真实 token id（借鉴 OpenEnv RFC 006，绝不本地重分词）。
+    ///
+    /// vLLM 以 `--return-tokens-as-token-ids` 启动时在 `choices[].token_ids` 返回
+    /// completion id，在顶层 `prompt_token_ids` 返回 prompt id；SGLang 形态类似。
+    /// 普通 provider 不含这些字段时为 None，逐字节兼容既有流。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_token_ids: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_token_ids: Option<Vec<u32>>,
+    /// 与 completion token id 对齐的 logprob（vLLM `logprobs.content[].logprob`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_token_logps: Option<Vec<f64>>,
 }
 
 /// 流式响应选项

@@ -3,7 +3,7 @@
 // =============================================================================
 // 统一的安全检查入口，整合权限管理和审计日志
 
-use crate::audit::{AuditEntry, AuditFilter, AuditLogger};
+use crate::audit::{AuditEntry, AuditFilter, AuditLogger, DenyStats};
 use crate::config::SandboxConfig;
 use crate::error::{SandboxError, SandboxResult};
 use crate::permission::{
@@ -284,6 +284,14 @@ impl SandboxGuard {
     /// 获取最近的高风险操作
     pub fn recent_high_risk(&self, count: usize) -> Vec<&AuditEntry> {
         self.audit_logger.recent_high_risk(count)
+    }
+
+    /// TT-002: 审计拒绝统计（「检查 N 次、拦截 M 次」口径）。
+    ///
+    /// 把长期「只写不读」的审计日志聚合成可消费的统计，供上层 CLI / hook /
+    /// 报告展示。内存视图，进程重启后由 `load_audit` 从 JSONL 重建。
+    pub fn query_deny_stats(&self) -> DenyStats {
+        self.audit_logger.deny_stats()
     }
 }
 

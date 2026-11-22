@@ -1001,6 +1001,9 @@ impl AnthropicSseStream {
                             .unwrap_or("")
                             .to_string();
                         Some(Ok(ChatStreamChunk {
+                            prompt_token_ids: None,
+                            completion_token_ids: None,
+                            per_token_logps: None,
                             id: self.message_id.clone(),
                             model: self.model.clone(),
                             choices: vec![StreamChoice {
@@ -1034,6 +1037,9 @@ impl AnthropicSseStream {
                     "text_delta" => {
                         let text = parsed["delta"]["text"].as_str().unwrap_or("").to_string();
                         Some(Ok(ChatStreamChunk {
+                            prompt_token_ids: None,
+                            completion_token_ids: None,
+                            per_token_logps: None,
                             id: self.message_id.clone(),
                             model: self.model.clone(),
                             choices: vec![StreamChoice {
@@ -1056,6 +1062,9 @@ impl AnthropicSseStream {
                             .unwrap_or("")
                             .to_string();
                         Some(Ok(ChatStreamChunk {
+                            prompt_token_ids: None,
+                            completion_token_ids: None,
+                            per_token_logps: None,
                             id: self.message_id.clone(),
                             model: self.model.clone(),
                             choices: vec![StreamChoice {
@@ -1083,6 +1092,9 @@ impl AnthropicSseStream {
                             .unwrap_or("")
                             .to_string();
                         Some(Ok(ChatStreamChunk {
+                            prompt_token_ids: None,
+                            completion_token_ids: None,
+                            per_token_logps: None,
                             id: self.message_id.clone(),
                             model: self.model.clone(),
                             choices: vec![StreamChoice {
@@ -1110,6 +1122,9 @@ impl AnthropicSseStream {
                             None
                         } else {
                             Some(Ok(ChatStreamChunk {
+                                prompt_token_ids: None,
+                                completion_token_ids: None,
+                                per_token_logps: None,
                                 id: self.message_id.clone(),
                                 model: self.model.clone(),
                                 choices: Vec::new(),
@@ -1160,6 +1175,9 @@ impl AnthropicSseStream {
                 }
 
                 Some(Ok(ChatStreamChunk {
+                    prompt_token_ids: None,
+                    completion_token_ids: None,
+                    per_token_logps: None,
                     id: self.message_id.clone(),
                     model: self.model.clone(),
                     choices: vec![StreamChoice {

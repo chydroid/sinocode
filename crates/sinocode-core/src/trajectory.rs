@@ -43,6 +43,20 @@ pub enum TrajectoryEvent {
         cache_miss: u32,
         cost_usd: f64,
     },
+    /// TT-004: 一次模型调用的真实 token 捕获（OpenEnv TrainingTrace 的落盘投影）
+    ///
+    /// 仅在 provider 返回引擎原生 token id（vLLM/SGLang）时记录；普通 provider
+    /// 不产生该事件，轨迹字节与旧版一致。
+    TokenCapture {
+        model: String,
+        turn_iteration: usize,
+        capture_level: String,
+        prompt_token_count: usize,
+        completion_token_count: usize,
+        prompt_tokens: u32,
+        completion_tokens: u32,
+        warnings: Vec<String>,
+    },
     /// 一次工具调用执行完成
     ToolCall {
         name: String,
@@ -209,6 +223,34 @@ pub fn record_model_usage(
             cache_hit,
             cache_miss,
             cost_usd,
+        },
+    );
+}
+
+/// TT-004: 便捷封装 —— 真实 token 捕获落盘
+#[allow(clippy::too_many_arguments)] // 字段与 TrajectoryEvent::TokenCapture 一一对应
+pub fn record_token_capture(
+    session_id: &str,
+    model: &str,
+    turn_iteration: usize,
+    capture_level: &str,
+    prompt_token_count: usize,
+    completion_token_count: usize,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    warnings: Vec<String>,
+) {
+    record(
+        session_id,
+        TrajectoryEvent::TokenCapture {
+            model: model.to_string(),
+            turn_iteration,
+            capture_level: capture_level.to_string(),
+            prompt_token_count,
+            completion_token_count,
+            prompt_tokens,
+            completion_tokens,
+            warnings,
         },
     );
 }
@@ -382,6 +424,46 @@ mod tests {
 
         // 没有轨迹文件是正常状态（新会话），不是错误
         assert!(read_session("never-existed").unwrap().is_empty());
+        teardown();
+    }
+
+    /// TT-004: 真实 token 捕获事件能写入并读回（P2 下游消费的基础）
+    #[test]
+    fn test_token_capture_roundtrip() {
+        let _lock = setup().0;
+        record_run_start("s-cap", "qwen3.8-27b", "capture");
+        record_token_capture(
+            "s-cap",
+            "qwen3.8-27b",
+            2,
+            "full",
+            100,
+            20,
+            100,
+            20,
+            vec!["logprob_misalign".to_string()],
+        );
+        record_run_end("s-cap", "done");
+
+        let records = read_session("s-cap").expect("读取轨迹");
+        assert_eq!(records.len(), 3);
+        match &records[1].event {
+            TrajectoryEvent::TokenCapture {
+                model,
+                capture_level,
+                prompt_token_count,
+                completion_token_count,
+                warnings,
+                ..
+            } => {
+                assert_eq!(model, "qwen3.8-27b");
+                assert_eq!(capture_level, "full");
+                assert_eq!(*prompt_token_count, 100);
+                assert_eq!(*completion_token_count, 20);
+                assert_eq!(warnings, &vec!["logprob_misalign".to_string()]);
+            }
+            other => panic!("期望 TokenCapture 事件，实际 {other:?}"),
+        }
         teardown();
     }
 

@@ -1373,6 +1373,61 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 println!("└──────────────────────────────────────┘");
             }
         }
+        "/capture" => {
+            // TT-004: 真实 token 捕获统计（读取本会话落盘的 TokenCapture 事件）。
+            // 这是 P2 的下游消费点：harness 侧只记录引擎原生 token id，
+            // 绝不本地重分词；本命令把捕获结果呈现给用户。
+            let sid = session.session_id.as_deref().unwrap_or("");
+            if sid.is_empty() {
+                println!("[信息] 当前会话尚无 id，无法读取 token 捕获轨迹。");
+            } else {
+                match sinocode_core::trajectory::read_session(sid) {
+                    Ok(records) => {
+                        let captures: Vec<_> = records
+                            .iter()
+                            .filter_map(|r| match &r.event {
+                                sinocode_core::trajectory::TrajectoryEvent::TokenCapture {
+                                    model,
+                                    capture_level,
+                                    prompt_token_count,
+                                    completion_token_count,
+                                    warnings,
+                                    ..
+                                } => Some((
+                                    model,
+                                    capture_level,
+                                    prompt_token_count,
+                                    completion_token_count,
+                                    warnings,
+                                )),
+                                _ => None,
+                            })
+                            .collect();
+                        if captures.is_empty() {
+                            println!("[信息] 本会话无真实 token 捕获。需在 vLLM/SGLang 启动时开启 --return-tokens-as-token-ids 并配置 extra_body.return_token_ids。");
+                        } else {
+                            println!(
+                                "┌─ 真实 token 捕获（{} 次模型调用）────────────┐",
+                                captures.len()
+                            );
+                            for (model, level, pcid, ccid, warnings) in &captures {
+                                let warn = if warnings.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" [告警: {}]", warnings.join(","))
+                                };
+                                println!(
+                                    "│ {} · {} · prompt {} / completion {} token id{}",
+                                    model, level, pcid, ccid, warn
+                                );
+                            }
+                            println!("└──────────────────────────────────────────┘");
+                        }
+                    }
+                    Err(e) => println!("[错误] 读取 token 捕获轨迹失败: {}", e),
+                }
+            }
+        }
         "/tools-audit" => {
             // E3: 工具 Token 成本审计
             if let Some(ref al) = session.agent_loop {

@@ -87,6 +87,7 @@ async fn main() {
             cache_ttl: None,
             cache_routing_key: None,
             compat: Default::default(),
+            extra_body: None,
         });
         config.api_keys.insert(
             "ecloud".to_string(),
