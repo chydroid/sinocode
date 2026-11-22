@@ -182,6 +182,29 @@ fn welcome_splash_shows_pixel_logo_beside_brand_text() {
         "徽标应在文案左侧: 徽标末列 {logo_end} vs 名称起始 {name_start}"
     );
 
+    // 关键回归：徽标各行不能**水平错位**——旧 bug 把徽标 span 与宽度不同的
+    // 文案拼进同一行、整行居中，每行偏移不同量，机器人被撕成散块。现在徽标
+    // 画在独立左对齐 Rect：所有半块像素都应落在连续的 WIDTH 列里（即徽标框），
+    // 不会被文案带着横向散开。用 fn 而非闭包，避免跨多次迭代被 move。
+    fn pixel_cols(line: &str) -> Vec<usize> {
+        // 按 char（=buffer cell）计列，不用 char_indices 的字节偏移
+        // （▀ 是 3 字节 UTF-8，会把列号放大 3 倍）。
+        line.chars()
+            .enumerate()
+            .filter(|(_, c)| *c == '▀' || *c == '▄' || *c == '█')
+            .map(|(i, _)| i)
+            .collect()
+    }
+    let badge_cols: Vec<usize> = lines.iter().flat_map(|l| pixel_cols(l)).collect();
+    assert!(!badge_cols.is_empty(), "欢迎页应有像素徽标");
+    let badge_min = *badge_cols.iter().min().unwrap();
+    let badge_max = *badge_cols.iter().max().unwrap();
+    assert!(
+        badge_max - badge_min < crate::pixel_logo::WIDTH,
+        "徽标像素应挤在 {} 列徽标框内（逐行错位会横向散开）: {badge_min}..{badge_max}",
+        crate::pixel_logo::WIDTH
+    );
+
     let flat = squeezed(&lines.join(""));
     assert!(
         flat.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))),

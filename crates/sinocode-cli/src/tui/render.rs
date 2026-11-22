@@ -494,12 +494,18 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
 
 /// 空态欢迎页：像素机器人（左）+ 三行提示（右）并排。
 ///
-/// 与 REPL 横幅同款布局：左侧 8 行像素徽标，右侧三条提示垂直居中对准脸部，
-/// 整体 8 行——比旧的「8 行徽标 + 名称/标语各占一行」紧凑，且保留像素品牌。
-/// 右侧文案：名称/版本（青、粗）、主标语（琥珀 warn）、副标语（暗 muted）。
+/// **与 REPL 刻意不同的布局**：REPL 是等宽文本流，徽标与文案拼进同一行即可；
+/// TUI 的 `Paragraph` 按每行显示宽度逐行居中，三行文案宽度不同会把拼在同一行
+/// 的徽标 span 逐行偏移不同量、撕成散块（实测截图）。因此 TUI 用两个独立 Rect：
+/// 徽标画在固定 `WIDTH` 列的左框（每行恰好 WIDTH 列，左对齐不失真），文案画在
+/// 右侧另一框（左对齐，三行起始 x 相同），两框之间留 `GAP` 列。整块作为一个
+/// 居中单元定位，图标与文字的相对位置永远固定。
+///
+/// 右侧文案：名称/版本（青、粗）、主标语（琥珀 warn）、副标语（暗 muted），
+/// 垂直居中到第 2/3/4 行对准机器人脸部。整体 8 行 + 1 空行 + 1 引导行。
 ///
 /// 只在对话区零物理行时由 [`render_chat_area`] 调用。纯展示、不改 `App`；
-/// 终端放不下 8 行徽标时退化成旧的纯文字形态，绝不挤压布局。
+/// 终端放不下时退化成纯文字，绝不挤压布局。
 fn render_welcome_splash(f: &mut Frame, area: Rect, app: &App) {
     // 对话区只有上边框：内容从下一行开始
     let inner = Rect {
@@ -518,67 +524,110 @@ fn render_welcome_splash(f: &mut Frame, area: Rect, app: &App) {
         Color::Cyan
     };
 
-    // 右侧三行（垂直居中到第 2/3/4 行，对准机器人脸部）。
-    let right = vec![
-        Line::from(vec![
-            Span::styled(
-                "SinoCode",
-                Style::default().fg(accent).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("  v{}", env!("CARGO_PKG_VERSION")),
-                Style::default().fg(app.theme.muted),
-            ),
-        ]),
-        Line::from(Span::styled(
-            crate::pixel_logo::TAGLINE_MAIN,
-            Style::default().fg(app.theme.warn),
-        )),
-        Line::from(Span::styled(
-            if inner.width >= 48 {
-                crate::pixel_logo::TAGLINE_SUB
-            } else {
-                crate::pixel_logo::TAGLINE_MIN
-            },
-            Style::default().fg(app.theme.muted),
-        )),
-    ];
-
-    // 高度够、宽度能容下「图标 20 列 + 间隔 2 列 + 最长文案」才画并排徽标；
-    // 否则退化为无图标的纯文字（保留引导行），小终端优先保证可用。
-    let min_banner_width = (crate::pixel_logo::WIDTH + 2 + 30) as u16;
-    let lines = if inner.height >= crate::pixel_logo::BANNER_ROWS as u16 + 2
-        && inner.width >= min_banner_width
-    {
-        let mut banner = crate::pixel_logo::tui_banner(app.theme == theme::Theme::light(), &right);
-        banner.push(Line::from(""));
-        banner.push(Line::from(Span::styled(
-            "输入消息开始，或 /help 查看命令",
-            Style::default().fg(app.theme.muted),
-        )));
-        banner
+    let tagline_sub = if inner.width >= 48 {
+        crate::pixel_logo::TAGLINE_SUB
     } else {
-        vec![
-            right[0].clone(),
-            right[1].clone(),
-            right[2].clone(),
-            Line::from(""),
-            Line::from(Span::styled(
-                "输入消息开始，或 /help 查看命令",
-                Style::default().fg(app.theme.muted),
-            )),
-        ]
+        crate::pixel_logo::TAGLINE_MIN
     };
+    // 右侧三行文案（各自独立，稍后放进自己的 Rect）。
+    let brand = Line::from(vec![
+        Span::styled(
+            "SinoCode",
+            Style::default().fg(accent).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  v{}", env!("CARGO_PKG_VERSION")),
+            Style::default().fg(app.theme.muted),
+        ),
+    ]);
+    let main_line = Line::from(Span::styled(
+        crate::pixel_logo::TAGLINE_MAIN,
+        Style::default().fg(app.theme.warn),
+    ));
+    let sub_line = Line::from(Span::styled(
+        tagline_sub,
+        Style::default().fg(app.theme.muted),
+    ));
+    let hint = Line::from(Span::styled(
+        "输入消息开始，或 /help 查看命令",
+        Style::default().fg(app.theme.muted),
+    ));
 
-    let content_h = lines.len() as u16;
-    let top = inner.y + inner.height.saturating_sub(content_h) / 2;
-    let rect = Rect {
-        x: inner.x,
-        y: top,
-        width: inner.width,
-        height: content_h.min(inner.height),
-    };
-    f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), rect);
+    // 高度够、宽度能容下「图标 + 间隔 + 最长文案」才画并排徽标；
+    // 否则退化为无图标的纯文字（保留引导行），小终端优先保证可用。
+    let text_w = [&brand, &main_line, &sub_line]
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.width()).sum::<usize>())
+        .max()
+        .unwrap_or(0);
+    let banner_rows = crate::pixel_logo::BANNER_ROWS as u16;
+    let gap = crate::pixel_logo::GAP as u16;
+    let banner_w = crate::pixel_logo::WIDTH as u16 + gap + text_w as u16;
+    let total_h = banner_rows + 2; // 8 行徽标 + 1 空行 + 1 引导行
+
+    if inner.height >= total_h && inner.width >= banner_w {
+        // 整块（图标+文案）作为居中单元的水平起点。
+        let block_x = inner.x + inner.width.saturating_sub(banner_w) / 2;
+        let block_y = inner.y + inner.height.saturating_sub(total_h) / 2;
+
+        // 左框：徽标。每行恰好 WIDTH 列，左对齐——绝不逐行居中，否则图标错位。
+        f.render_widget(
+            Paragraph::new(crate::pixel_logo::tui_lines(
+                app.theme == theme::Theme::light(),
+            ))
+            .alignment(Alignment::Left),
+            Rect {
+                x: block_x,
+                y: block_y,
+                width: crate::pixel_logo::WIDTH as u16,
+                height: banner_rows,
+            },
+        );
+
+        // 右框：文案。垂直居中到第 2/3/4 行（对准脸部）；左对齐保证三行
+        // 起始 x 相同。用空行补齐到 BANNER_ROWS，避免 Paragraph 自行居中。
+        let top = crate::pixel_logo::BANNER_ROWS.saturating_sub(3) / 2;
+        let mut right_lines: Vec<Line<'static>> = (0..crate::pixel_logo::BANNER_ROWS)
+            .map(|_| Line::from(""))
+            .collect();
+        right_lines[top] = brand;
+        right_lines[top + 1] = main_line;
+        right_lines[top + 2] = sub_line;
+        f.render_widget(
+            Paragraph::new(right_lines).alignment(Alignment::Left),
+            Rect {
+                x: block_x + crate::pixel_logo::WIDTH as u16 + gap,
+                y: block_y,
+                width: text_w as u16 + 1,
+                height: banner_rows,
+            },
+        );
+
+        // 引导行整行居中，跨整个对话区。
+        f.render_widget(
+            Paragraph::new(hint).alignment(Alignment::Center),
+            Rect {
+                x: inner.x,
+                y: block_y + banner_rows + 1,
+                width: inner.width,
+                height: 1,
+            },
+        );
+    } else {
+        // 放不下并排布局：退化为无图标的居中纯文字。
+        let fallback = vec![brand, main_line, sub_line, Line::from(""), hint];
+        let fallback_h = (fallback.len() as u16).min(inner.height);
+        let top = inner.y + inner.height.saturating_sub(fallback_h) / 2;
+        f.render_widget(
+            Paragraph::new(fallback).alignment(Alignment::Center),
+            Rect {
+                x: inner.x,
+                y: top,
+                width: inner.width,
+                height: fallback_h,
+            },
+        );
+    }
 }
 
 // ── 审批条内容（布局与渲染共用同一份：先定行数再定高度）──

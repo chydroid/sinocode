@@ -6,6 +6,94 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [Unreleased]
+
+### 修复：TUI 空态欢迎页像素徽标被逐行居中撕成散块
+
+**现象**：TUI 启动 / `/clear` 后的空态欢迎页，左侧像素机器人各行水平错位、
+被撕成散块（实测截图）。v1.0.591 的并排横幅把徽标 span 与右侧三行文案拼进
+**同一行**再整体 `Alignment::Center`——ratatui 的 `Paragraph` 按**每行显示宽度**
+逐行居中，三行文案宽度不同，每行被平移的量也不同，拼在行首的徽标跟着逐行漂移。
+REPL 是等宽文本流、无逐行居中，同款拼行布局在 REPL 正常，问题只在 TUI。
+
+**修复**（`crates/sinocode-cli/src/tui/render.rs::render_welcome_splash`）：
+徽标与文案改为**两个物理隔离的 Rect**——徽标画在固定 `WIDTH`(20) 列的左框
+（左对齐，每行恰好 20 列，永不失真），文案画在右侧独立框（左对齐，三行起始 x
+相同，空行补齐到 8 行、垂直居中对准脸部），两框间留 `GAP`(2) 列；整块
+（图标+间隔+最长文案）作为一个单元在对话区居中，引导行单独整行居中。
+终端放不下时仍退化为无图标纯文字，不挤压布局。
+配套：`pixel_logo::tui_banner`（拼行实现）连同其单测删除，`GAP` 改
+`pub(crate)` 供 render 计算框边界；全仓无其他调用点。
+回归：`welcome_splash_shows_pixel_logo_beside_brand_text` 新增「全部半块像素
+必须落在连续 WIDTH 列内」断言——逐行错位会让像素横向散开、当场断言失败。
+
+**验证**（2026-11-22 全量门禁，与下条守卫修复合并跑）：
+`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、
+`cargo clippy --workspace --all-targets -- -D warnings` 零告警；
+`cargo test --workspace` 4859 passed / 0 failed / 21 ignored（42 个测试目标，
+含本条回归与下条 4 条 core 回归逐名核对通过）；
+`cargo test -p sinocode-tools --test mcp_conformance` 1 passed；
+`pwsh ./scripts/check-wiring.ps1` 65 条契约 0 失败；`cargo metadata --locked` 通过；
+前端 `npm run typecheck` 通过、`npm run test` 38 文件 488 passed / 1 skipped、
+`npm run test:e2e` 5 passed（复用本机已装 Playwright Chromium，未新下载）。
+
+### 修复：「无实质进展循环」守卫在后台任务等待期误判 + 模型恢复「切换到自身」无限续命
+
+**现象**（2026-11-22 01:00–01:42 GUI 会话 `session_202611211044095260000` 实证）：
+发布脚本 `run_in_background:true` 转后台执行 16 分钟期间，模型按框架回执引导
+轮询日志（`Get-Content publish_1.0.591.log -Tail N; tasklist /FI "PID eq 47292"`），
+被「识别到模型可能陷入无实质进展循环」连打 **6 次 nudge + 5 次自动切模型**；
+这 5 次「切换」全是 `raccoon/sn-qwen4-max-p → magpie/raccoon/sn-qwen4-max-p`——
+剥前缀后是**同一个模型**，每次都报「顺序链第 1/3 轮」，停滞计数反复清零，
+守卫被无限续命。最终任务在路由推理超时重试耗尽后死亡，发布结果无人收口。
+
+**根因与修复**（三处，均有回归测试钉死）：
+
+1. **GUI 主循环后台看护接线在 Phase B 重构中被误删**
+   （`crates/sinocode-core/src/agent/async_tools/impl_finalize.rs`）。
+   v1.0.505（commit 3a506150）把串行/并发后处理合并进 `finalize_tool_call` 时，
+   删掉了 `maybe_spawn_background_watch` 调用，只剩 CLI 路径
+   （`tool_execution.rs`）还在接线。GUI 的 `step_execute` 走共享后处理，
+   后台命令从此无人看护：`async_tools` 恒空 → `awaiting_background_work`
+   恒 false → v1.0.577 加的「后台任务在飞时豁免轮询」条款在 GUI 完全失效；
+   进程结束后结果也不回填。修复：把接线补回共享后处理（占位阶段之前），
+   两条主循环口径重新一致。
+   回归：`test_finalize_tool_call_registers_background_watch`。
+
+2. **模型恢复接受「切换到自身」的假切换**
+   （`crates/sinocode-core/src/agent/construct.rs::try_model_recovery`）。
+   magpie 聚合网关目录被污染：`available_models` 同时含
+   `raccoon/sn-qwen4-max-p` 与 `magpie/raccoon/sn-qwen4-max-p`。
+   `api_model_name` 认领优先把链项归一成带前缀形态，与运行时裸名字符串不等
+   → `advance_model_chain` 判「没试过的备选」；实际路由剥前缀后落到同一
+   提供商同一模型。假切换被接受后停滞计数清零，每 8 轮空转就「恢复」一次，
+   永远走不到链上真正的下一个模型。修复：切换前用**实际路由结果**
+   （`resolve_provider_for_model` → (提供商, API 模型名)）做等值判定，
+   同路由的链项记入跨轮账本跳过，单调收敛到真正的备选或「无可用模型」。
+   回归：`test_model_recovery_skips_self_route_switch_on_polluted_catalog`、
+   `test_model_recovery_exhausts_when_only_self_route_variants_remain`。
+
+3. **nudge 文案轮数写死检查点常量**
+   （`crates/sinocode-core/src/agent/run_loop.rs`）。
+   v1.0.588 修复「nudge 后清空计数」时保留了 `nudge_at`（=阈值一半，恒 4）
+   作为文案轮数，计数爬到 5/6/7 轮仍报「连续 4 轮」，低报停滞程度。
+   修复：文案与 Warning 事件改用当前 `consecutive_no_content_iterations`。
+   回归：`test_progress_check_nudge_rounds_follow_actual_count`。
+
+**识别准确性的边界说明**：01:00–01:08 的 4 次 nudge + 1 次切模型打在
+git 状态查询同参连发（最长 9 轮完全同参）的真循环上，识别正确、
+升级路径（nudge→切模型）合理；同时段执行器层 Doom Loop 对同参 git 状态查询
+的 6 次拦截（01:02:15–01:08:15）也全部命中真循环，两层守卫在该阶段口径一致。
+01:08 之后发布等待期的 6 次 nudge + 5 次切模型全部是上述缺陷①②叠加的误判
+（该阶段 Doom Loop 层因「输出变化/主动间隔」信号未再拦截，行为正确）。
+
+**验证**：`cargo test --workspace` 全量 4859 passed / 0 failed；新增 4 条回归后
+`-p sinocode-core --lib` 复跑 2447 passed、`-p sinocode-tools --test mcp_conformance` 1 passed；
+`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、
+`cargo fmt --all -- --check`、`pwsh ./scripts/check-wiring.ps1`（65 条契约 0 失败）、
+`cargo metadata --locked`、前端 `npm run typecheck`、`npm run test`
+（38 文件 488 passed / 1 skipped）与 `npm run test:e2e`（5 passed）全部通过。
+
 ## [1.0.591] — 2026-11-21
 
 ### 修复：GBK 编码的既有文件让检查点 diff 整份报错（变更面板打不开）

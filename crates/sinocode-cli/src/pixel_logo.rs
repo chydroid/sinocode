@@ -3,12 +3,18 @@
 // =============================================================================
 // 一份 20×16 的像素网格 + 两套调色板，三处消费：
 //   1. REPL 启动横幅（`main.rs`）：`ansi_banner()` 左像素图标 + 右三行文案并排；
-//   2. TUI 空态欢迎页（`tui/render.rs`）：`tui_banner()` 同款左右并排；
+//   2. TUI 空态欢迎页（`tui/render.rs`）：`tui_lines()` 渲染徽标到**独立 Rect**，
+//      文案渲染到右侧另一个 Rect——两者物理隔离，避免同行居中导致图标错位；
 //   3. 可信沙箱确认标题（`interactive.rs`）：`compact_icon()` 简单图标。
 //
 // 并排布局：徽标渲染成 8 行半块字符，右侧文案垂直居中到第 2~5 行（对准脸部），
 // 整体正好 8 行——既保留像素机器人的品牌辨识度，又比旧的「8 行图标 + 3 行
 // 文案上下堆 11 行」紧凑。
+//
+// TUI 与 REPL 的差异：REPL 是普通文本流，所有字符等宽，拼进一行即可对齐；
+// TUI 的 `Paragraph` 会按**整行显示宽度**逐行居中，而三行文案宽度不同，
+// 徽标 span 拼进同一行时每行被居中偏移不同量，图标会被撕成散块。因此 TUI
+// 必须用两个独立 Rect 分渲染，各行绝对坐标对齐。
 //
 // 图形：上圆下方的头 + 两侧耳罩 + 两条短腿 + 两枚青眼 + 琥珀嘴栅。终端里深色
 // 实心身体不可见，所以网格版把头部画成轮廓线，耳朵与腿这两个小部件画实心
@@ -29,8 +35,8 @@ pub(crate) const WIDTH: usize = 20;
 /// 徽标高度（像素行）；渲染成 `HEIGHT / 2 = 8` 个半块字符行
 const HEIGHT: usize = 16;
 
-/// 并排时图标与文案之间的间隔列数
-const GAP: usize = 2;
+/// 并排时图标与文案之间的间隔列数（TUI 用它计算两个 Rect 的边界）
+pub(crate) const GAP: usize = 2;
 
 /// 像素网格：`.` 透明，其余字符为调色板下标：
 /// `E` 青（身体轮廓、耳罩、短腿、眼睛）· `M` 琥珀（嘴栅）
@@ -192,27 +198,6 @@ pub(crate) fn tui_lines(light: bool) -> Vec<Line<'static>> {
         y += 2;
     }
     out
-}
-
-/// TUI 横幅：像素徽标在左、文案在右并排，共 `BANNER_ROWS` 行。
-///
-/// 右侧每行是一个 `Line`（调用方已设好样式）；这里把徽标 span 与文案 span
-/// 拼进同一行，使两者水平对齐。
-pub(crate) fn tui_banner(light: bool, right: &[Line<'static>]) -> Vec<Line<'static>> {
-    let logo = tui_lines(light);
-    let top = text_top_row(right.len());
-    (0..logo.len())
-        .map(|i| {
-            let mut spans = logo[i].spans.clone();
-            spans.push(Span::raw(" ".repeat(GAP)));
-            if i >= top {
-                if let Some(line) = right.get(i - top) {
-                    spans.extend(line.spans.iter().cloned());
-                }
-            }
-            Line::from(spans)
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -405,27 +390,6 @@ mod tests {
             right[2]
         );
         assert_eq!(banner[0].chars().skip(WIDTH + GAP).collect::<String>(), "");
-    }
-
-    #[test]
-    fn tui_banner_puts_text_to_the_right_of_the_logo() {
-        let right = vec![
-            Line::from("SinoCode  v1"),
-            Line::from(TAGLINE_MAIN),
-            Line::from(TAGLINE_SUB),
-        ];
-        let banner = tui_banner(false, &right);
-        assert_eq!(banner.len(), BANNER_ROWS);
-        // 每行 = 徽标 span（半块字符/空格）+ 间隔 + 文案 span；剥掉徽标与间隔后
-        // 只剩右侧文案。徽标固定 WIDTH 列 + GAP 列，直接从拼接串尾部取文案部分。
-        let text_of = |line: &Line<'static>| -> String {
-            let all: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-            all.chars().skip(WIDTH + GAP).collect()
-        };
-        assert_eq!(text_of(&banner[2]), "SinoCode  v1");
-        assert!(text_of(&banner[3]).contains(TAGLINE_MAIN));
-        assert!(text_of(&banner[4]).contains(TAGLINE_SUB));
-        assert_eq!(text_of(&banner[0]), "", "首行只有图标无文案");
     }
 
     #[test]
