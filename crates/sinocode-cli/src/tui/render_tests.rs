@@ -98,13 +98,32 @@ fn pending_with_all_options() -> PendingApproval {
 /// 与真实主循环同路径：`draw` 前先 `sync_chat_cache`（内容变化才重建，
 /// §9.2 #5 增量渲染），渲染函数只读缓存。
 fn render(app: &mut App, width: u16, height: u16) -> (Vec<String>, Option<(u16, u16)>) {
+    let (lines, cursor, _) = render_with_info(app, width, height);
+    (lines, cursor)
+}
+
+/// 同 [`render`]，额外回报本帧几何（`FrameInfo`）并像真实主循环一样
+/// `note_frame` 存回 App——鼠标命中类测试必须走这条：点击命中的矩形
+/// 来自渲染回报，跳过 note_frame 会让「画了但点不到」的接线断裂漏测。
+fn render_with_info(
+    app: &mut App,
+    width: u16,
+    height: u16,
+) -> (Vec<String>, Option<(u16, u16)>, render::FrameInfo) {
     app.sync_chat_cache(render::chat_area_width(width, app.side_panel));
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    let mut info = render::FrameInfo {
+        viewport_rows: 0,
+        chat_inner: Rect::default(),
+        jump_hint: None,
+        input_view: render::InputView::default(),
+    };
     terminal
         .draw(|f| {
-            render::ui(f, app);
+            info = render::ui(f, app);
         })
         .unwrap();
+    app.note_frame(info);
 
     let lines: Vec<String> = {
         let buffer = terminal.backend().buffer();
@@ -116,7 +135,7 @@ fn render(app: &mut App, width: u16, height: u16) -> (Vec<String>, Option<(u16, 
             .collect()
     };
     let cursor = terminal.get_cursor_position().ok().map(|p| (p.x, p.y));
-    (lines, cursor)
+    (lines, cursor, info)
 }
 
 /// 去掉行内全部空白。
@@ -1363,6 +1382,115 @@ fn jump_hint_and_scrollbar_show_when_scrolled_away() {
         !squeezed(&lines.join("")).contains("最新"),
         "跟随底部不该出现提示: {lines:?}"
     );
+}
+
+#[test]
+fn clicking_jump_hint_matches_ctrl_end() {
+    // 端到端接线：渲染画出提示条 → FrameInfo 回报矩形 → note_frame 存回
+    // → 鼠标点击条身 = 按 Ctrl+End（同一个 follow_to_bottom）。
+    let mut a = app();
+    for i in 0..40 {
+        a.messages.push(ChatMessage::user(format!("消息{i}")));
+    }
+    a.scroll_offset = 5;
+    a.follow_bottom = false;
+
+    let (lines, _, info) = render_with_info(&mut a, 40, 12);
+    let hint = info
+        .jump_hint
+        .expect("脱离跟随且内容溢出：本帧应画出提示条并回报矩形");
+    assert_eq!(a.jump_hint, Some(hint), "note_frame 应把提示条矩形存回 App");
+    // 提示条在对话区最后一行、贴右缘；矩形里的字符就是提示文案本身
+    let row_text: String = lines[hint.y as usize]
+        .chars()
+        .skip(hint.x as usize)
+        .take(hint.width as usize)
+        .collect();
+    assert!(
+        squeezed(&row_text).contains("最新"),
+        "回报矩形应盖住提示条文案: {row_text:?}"
+    );
+
+    // 键盘基准：同一状态下按 Ctrl+End 的结果
+    let mut kb = app();
+    for i in 0..40 {
+        kb.messages.push(ChatMessage::user(format!("消息{i}")));
+    }
+    kb.scroll_offset = 5;
+    kb.follow_bottom = false;
+    let _ = render_with_info(&mut kb, 40, 12);
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    kb.handle_key_event(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL), &tx);
+
+    // 鼠标：点提示条中段（避开最右列——那是滚动条的领地）
+    a.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: hint.x + hint.width / 2,
+        row: hint.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(a.follow_bottom, "点提示条应恢复跟随（与 Ctrl+End 同效）");
+    assert_eq!(
+        a.scroll_offset, kb.scroll_offset,
+        "点提示条与 Ctrl+End 的落点必须一致"
+    );
+    assert_eq!(a.scroll_offset, a.max_scroll(), "落在文档底部");
+    assert!(a.selection.is_none() && !a.selecting, "点击不应残留选区");
+
+    // 回底后重渲染：提示条消失，矩形回报也归 None（下一帧点同一位置不再拦截）
+    let (_, _, info2) = render_with_info(&mut a, 40, 12);
+    assert!(info2.jump_hint.is_none(), "跟随底部后不画提示条");
+    assert!(a.jump_hint.is_none(), "note_frame 应清掉旧矩形");
+    a.scroll_offset = 3;
+    a.follow_bottom = false; // 再脱离跟随，但本帧未重渲染出提示条
+    a.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: hint.x + hint.width / 2,
+        row: hint.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(
+        !a.follow_bottom,
+        "提示条未展示时同一坐标应走内容选区，不误触发回底"
+    );
+    assert!(a.selection.is_some(), "未展示提示条的位置仍是正常选区交互");
+}
+
+#[test]
+fn jump_hint_not_clickable_when_covered_by_overlay() {
+    // 补全菜单等浮层盖住对话区底部时，提示条虽在底层画过，但用户看到的
+    // 是浮层——回报 None、点击不触发回底（看不见就不可点）。
+    let mut a = app();
+    for i in 0..40 {
+        a.messages.push(ChatMessage::user(format!("消息{i}")));
+    }
+    a.scroll_offset = 5;
+    a.follow_bottom = false;
+    a.input = "@f".to_string();
+    a.cursor_position = 2;
+    a.completion = Some(complete::Completion {
+        span: (0, 2),
+        candidates: vec![complete::Candidate {
+            label: "@file.txt".to_string(),
+            desc: String::new(),
+        }],
+        index: 0,
+    });
+
+    let (_, _, info) = render_with_info(&mut a, 40, 12);
+    assert!(
+        info.jump_hint.is_none(),
+        "补全菜单打开时提示条不可点（被浮层盖住）"
+    );
+    // 对话区最后一行中部（原提示条位置）：点击不得回底
+    let inner = info.chat_inner;
+    a.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: inner.x + inner.width - 5,
+        row: inner.y + inner.height - 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(!a.follow_bottom, "浮层盖住时点击不应触发回底");
 }
 
 #[test]

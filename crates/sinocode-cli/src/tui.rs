@@ -680,6 +680,9 @@ pub struct App {
     chat_viewport: usize,
     /// 最近一帧对话区内容矩形（滚动条拖拽/搜索定位命中测试用）
     chat_inner: Option<Rect>,
+    /// 最近一帧「回到底部」提示条矩形（渲染层回报；None = 本帧未展示。
+    /// 点击命中与渲染同一来源，键位重绑/窄屏裁剪后命中范围自动跟随）
+    jump_hint: Option<Rect>,
     /// 正在拖动滚动条（右缘贴条）
     scrollbar_drag: bool,
     /// 文本选区（拖动选中；Ctrl+C/Ctrl+Insert 复制，None = 无选区）
@@ -1118,6 +1121,7 @@ impl App {
             follow_bottom: true,
             chat_viewport: 0,
             chat_inner: None,
+            jump_hint: None,
             scrollbar_drag: false,
             selection: None,
             selecting: false,
@@ -1666,6 +1670,7 @@ impl App {
     fn note_frame(&mut self, info: render::FrameInfo) {
         self.chat_viewport = info.viewport_rows as usize;
         self.chat_inner = Some(info.chat_inner);
+        self.jump_hint = info.jump_hint;
         self.input_view = Some(info.input_view);
     }
 
@@ -1729,7 +1734,8 @@ impl App {
         self.scroll_offset = 0;
     }
 
-    /// 处理鼠标事件：滚轮滚动对话区，左键拖拽按行差滚动
+    /// 处理鼠标事件：滚轮滚动对话区，左键拖拽按行差滚动；
+    /// 左键点「回到底部」提示条 = 按 ScrollToBottom（默认 Ctrl+End）
     ///
     /// 鼠标捕获开启后终端不再把拖拽交给原生文本选择（这是让滚轮/拖拽可用的
     /// 必要代价；多数终端可按住 Shift 临时恢复选择）。其它按钮与移动忽略。
@@ -1754,6 +1760,16 @@ impl App {
                     self.clear_input_selection();
                     self.scrollbar_drag = true;
                     self.scrollbar_to_row(mouse.row);
+                } else if self.on_jump_hint(mouse) {
+                    // 「回到底部」提示条：点击 = 按 ScrollToBottom（默认
+                    // Ctrl+End），与键盘走同一个 follow_to_bottom。提示条
+                    // 压在滚动条底行之上，先判滚动条、后判提示条：点条身
+                    // 回底，点最右列仍是滚动条拖拽（两套交互不打架）。
+                    // 清掉进行中的选区状态，避免松键前残留拖选。
+                    self.selection = None;
+                    self.selecting = false;
+                    self.clear_input_selection();
+                    self.follow_to_bottom();
                 } else if let Some(offset) = self.input_offset_from_mouse(mouse, false) {
                     // 输入框文本区按下：开始输入选区（与对话选区互斥）。
                     // 点进输入框即聚焦编辑——否则用户点完还得再按 i 才能打字。
@@ -2039,6 +2055,23 @@ impl App {
             && mouse.column == inner.x + inner.width - 1
             && mouse.row >= inner.y
             && mouse.row < inner.y + inner.height
+    }
+
+    /// 命中测试：鼠标是否落在「回到底部」提示条上
+    ///
+    /// 矩形由渲染层回报（`FrameInfo.jump_hint`，只在真的画出提示条的那帧
+    /// 非 None）——命中与可见严格同源：跟随底部、内容不足一屏、窄屏放不下
+    /// 提示条时都不会误拦截；键位重绑改变文案宽度后命中范围自动跟随。
+    fn on_jump_hint(&self, mouse: MouseEvent) -> bool {
+        let Some(hint) = self.jump_hint else {
+            return false;
+        };
+        hint.width > 0
+            && hint.height > 0
+            && mouse.column >= hint.x
+            && mouse.column < hint.x + hint.width
+            && mouse.row >= hint.y
+            && mouse.row < hint.y + hint.height
     }
 
     /// 滚动条拖拽：把指针行映射到滚动比例（顶行=0，底行=max_scroll）
@@ -5298,6 +5331,7 @@ pub async fn run_tui(
             let mut frame_info = render::FrameInfo {
                 viewport_rows: 0,
                 chat_inner: Rect::default(),
+                jump_hint: None,
                 input_view: render::InputView::default(),
             };
             terminal.draw(|f| {

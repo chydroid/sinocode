@@ -8,6 +8,43 @@
 
 ## [Unreleased]
 
+### 新增：TUI「回到底部」提示条支持鼠标点击（与 Ctrl+End 同效）
+
+**需求**：对话区右下角脱离跟随时出现的 ` ↓ Ctrl+End:最新 ` 提示条此前只认
+键盘；鼠标点上去落进内容选区分支，毫无反应。现点击条身即回到最新输出并
+恢复跟随——与按 `ScrollToBottom`（默认 Ctrl+End，可重绑）走**同一个**
+`follow_to_bottom`，普通态/编辑态行为一致。
+
+**实现**（命中与可见严格同源，三处接线）：
+1. `tui/render.rs`：`render_chat_area` 回报本帧提示条矩形（没画时 None），
+   经 `FrameInfo.jump_hint` 传出；`ChatView` 因此退出 `Component` 统一签名
+   （与输入框同理——需要回报几何的组件走专用返回值）。补全菜单、会话/模型
+   选择器、搜索条、会话树等浮层打开时回报 None：**被盖住就不可点**。
+2. `tui.rs`：`App.jump_hint` 存最近一帧矩形（`note_frame` 接线）；新增
+   `on_jump_hint` 命中测试。矩形来自渲染回报，键位重绑改变文案宽度、
+   窄屏裁剪后命中范围自动跟随，不存在第二套几何计算。
+3. `tui.rs::handle_mouse_event`：左键 Down 分支在滚动条之后、输入框/内容
+   选区之前判提示条——点条身回底并清掉选区状态；**最右列仍归滚动条拖拽**
+   （提示条压在滚动条底行之上，先判滚动条，两套交互不打架）。
+
+**回归**（3 条新增）：
+- `clicking_jump_hint_matches_ctrl_end`：真实渲染→FrameInfo 回报→note_frame
+  →点击的端到端接线，与 Ctrl+End 的落点逐项相等；回底后矩形归 None、
+  同坐标再点不误触发；
+- `jump_hint_click_scrolls_to_bottom_like_ctrl_end`：状态机边界——编辑态
+  同效、最右列滚动条优先、未展示（None）不拦截；
+- `jump_hint_not_clickable_when_covered_by_overlay`：补全菜单盖住提示条时
+  不可点。
+
+**验证**（2026-11-22 全量门禁）：`cargo fmt --all -- --check`、
+`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`
+零告警；`cargo test --workspace` **4862 passed / 0 failed / 21 ignored**
+（42 个测试目标；上条 4859 + 本条 3 条新回归，逐名核对 ok，滚动条拖拽与
+鼠标端到端旧回归不受影响）；`cargo test -p sinocode-tools --test mcp_conformance`
+1 passed；`pwsh ./scripts/check-wiring.ps1` 65 条契约 0 失败；
+`cargo metadata --locked` 通过；前端 `npm run typecheck` 通过、
+`npm run test` 38 文件 488 passed / 1 skipped、`npm run test:e2e` 5 passed。
+
 ### 修复：TUI 空态欢迎页像素徽标被逐行居中撕成散块
 
 **现象**：TUI 启动 / `/clear` 后的空态欢迎页，左侧像素机器人各行水平错位、

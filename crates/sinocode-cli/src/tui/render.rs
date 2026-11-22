@@ -40,6 +40,9 @@ pub(super) struct FrameInfo {
     pub viewport_rows: u16,
     /// 对话区内容矩形（滚动条就贴在它最右列）
     pub chat_inner: Rect,
+    /// 「回到底部」提示条矩形（仅本帧真的画出时非 None；鼠标点击命中用，
+    /// 与渲染同一来源，键位重绑/窄屏裁剪后命中范围自动跟随）
+    pub jump_hint: Option<Rect>,
     /// 输入框内容区（鼠标拖选命中用）
     pub input_view: InputView,
 }
@@ -115,7 +118,7 @@ pub(super) fn ui(f: &mut Frame, app: &App) -> FrameInfo {
 
     // 各区域都是 `Component`：布局定矩形，组件只画（组件实现见下方）
     TitleBar.render(f, left_layout[0], app);
-    ChatView.render(f, left_layout[1], app);
+    let jump_hint = ChatView.render(f, left_layout[1], app);
     if show_approval {
         ApprovalBar.render(f, left_layout[2], app);
     }
@@ -179,6 +182,7 @@ pub(super) fn ui(f: &mut Frame, app: &App) -> FrameInfo {
             width: chat_area.width,
             height: chat_area.height.saturating_sub(1),
         },
+        jump_hint,
         input_view,
     }
 }
@@ -197,9 +201,23 @@ impl Component for TitleBar {
 }
 
 pub(super) struct ChatView;
-impl Component for ChatView {
-    fn render(&self, f: &mut Frame, area: Rect, app: &App) {
-        render_chat_area(f, area, app);
+impl ChatView {
+    /// 对话区渲染 + 回报「回到底部」提示条矩形（本帧没画时为 None）。
+    /// 不走 `Component`：与输入框同理，需要回报几何供鼠标命中（`FrameInfo.jump_hint`）。
+    /// 模态/浮层（补全菜单、会话/模型选择器、搜索条、会话树）盖住提示条时
+    /// 回报 None——条子看不见就不可点，点击仍归浮层背后的原有口径。
+    fn render(&self, f: &mut Frame, area: Rect, app: &App) -> Option<Rect> {
+        let hint = render_chat_area(f, area, app);
+        let covered = app.completion.is_some()
+            || app.session_picker.is_some()
+            || app.model_picker.is_some()
+            || app.search_overlay.is_some()
+            || app.session_tree.is_some();
+        if covered {
+            None
+        } else {
+            hint
+        }
     }
 }
 
@@ -366,7 +384,7 @@ fn visible_rows(total: usize, viewport: usize, offset: usize) -> std::ops::Range
 /// 缓存命中路径的渲染零字符串拷贝（自管行类型 `rows.rs`，`Cow::Borrowed`
 /// 借用缓存里的 `Rc<str>`）——每帧只剩每行一个 `Vec<Span>` 骨架分配
 ///（§9.14 边界 3 的自管行类型已落地）。
-fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
+fn render_chat_area(f: &mut Frame, area: Rect, app: &App) -> Option<Rect> {
     debug_assert_eq!(
         {
             let mut key = app.chat_cache_key(chat_area_width(f.area().width, app.side_panel));
@@ -439,6 +457,8 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
     // 滚动条 + 「回到底部」提示（借鉴 Pi ScrollView：auto 滚动条 + Jump to latest）
     // 只在内容溢出视口时画；提示只在脱离跟随（用户在翻历史）时出现，
     // 不遮挡「正在跟随最新输出」的常规视野。
+    // 返回值 = 本帧提示条矩形（没画时 None）：鼠标点击命中与渲染同一来源。
+    let mut jump_hint = None;
     if total_lines > visible_height {
         let inner = Rect {
             x: area.x,
@@ -487,9 +507,11 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
                         .style(Style::default().fg(Color::White).bg(Color::DarkGray)),
                     hint_area,
                 );
+                jump_hint = Some(hint_area);
             }
         }
     }
+    jump_hint
 }
 
 /// 空态欢迎页：像素机器人（左）+ 三行提示（右）并排。

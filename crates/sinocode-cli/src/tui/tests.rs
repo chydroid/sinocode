@@ -1458,6 +1458,69 @@ fn scrollbar_drag_jumps_to_proportional_position() {
 }
 
 #[test]
+fn jump_hint_click_scrolls_to_bottom_like_ctrl_end() {
+    // 状态机口径：点提示条 = follow_to_bottom（Ctrl+End 同一函数）；
+    // 编辑态同效；提示条未展示（None）时不拦截；最右列仍归滚动条。
+    let mut app = test_app();
+    seed_scroll(&mut app, 30, 10); // rows=30, viewport=10, max_scroll=20
+    app.chat_inner = Some(Rect {
+        x: 0,
+        y: 1,
+        width: 40,
+        height: 10,
+    });
+    // 模拟渲染层回报：提示条贴对话区最后一行右缘（y=10），宽 14
+    let hint = Rect {
+        x: 26,
+        y: 10,
+        width: 14,
+        height: 1,
+    };
+    app.jump_hint = Some(hint);
+    app.scroll_offset = 4;
+    app.follow_bottom = false;
+
+    // 编辑态点击也生效（Ctrl+End 在编辑态同样回到最新输出）
+    app.input_mode = InputMode::Editing;
+    app.handle_mouse_event(mouse_at(
+        MouseEventKind::Down(MouseButton::Left),
+        hint.x + 3,
+        hint.y,
+    ));
+    assert!(app.follow_bottom, "点提示条应恢复跟随");
+    assert_eq!(app.scroll_offset, 20, "落在 max_scroll（与 Ctrl+End 同效）");
+    assert!(app.selection.is_none() && !app.selecting);
+    assert!(
+        !app.scrollbar_drag,
+        "点条身不是滚动条拖拽（最右列才归滚动条）"
+    );
+
+    // 最右列（x=39）与提示条同行：滚动条优先，进拖拽而非直接回底
+    app.scroll_offset = 4;
+    app.follow_bottom = false;
+    app.handle_mouse_event(mouse_at(
+        MouseEventKind::Down(MouseButton::Left),
+        39,
+        hint.y,
+    ));
+    assert!(app.scrollbar_drag, "最右列仍归滚动条拖拽");
+    assert_eq!(app.scroll_offset, 20, "拖拽到底行 = 比例映射到 max");
+    app.handle_mouse_event(mouse_at(MouseEventKind::Up(MouseButton::Left), 39, hint.y));
+
+    // 提示条未展示（跟随底部时渲染层回报 None）：同一坐标不误触发回底
+    app.jump_hint = None;
+    app.scroll_offset = 4;
+    app.follow_bottom = false;
+    app.handle_mouse_event(mouse_at(
+        MouseEventKind::Down(MouseButton::Left),
+        hint.x + 3,
+        hint.y,
+    ));
+    assert!(!app.follow_bottom, "提示条未展示时点击应走内容选区");
+    assert!(app.selection.is_some(), "落回正常的内容选区交互");
+}
+
+#[test]
 fn mouse_event_sequence_end_to_end() {
     // 端到端：滚轮上滚 → 内容拖拽选中 → 滚动条拖到底，全程状态连贯
     let mut app = test_app();
