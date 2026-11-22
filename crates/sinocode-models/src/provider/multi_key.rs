@@ -407,6 +407,7 @@ mod tests {
             match next {
                 Some(message) => Err(ModelError::ApiError(message)),
                 None => Ok(ChatResponse {
+                    capture: Default::default(),
                     id: "faux".to_string(),
                     model: self.config.default_model.clone(),
                     choices: vec![],

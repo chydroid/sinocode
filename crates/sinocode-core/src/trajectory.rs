@@ -255,6 +255,73 @@ pub fn record_token_capture(
     );
 }
 
+/// TT-004/A2: 捕获结算的唯一写入口。
+///
+/// 流式主循环、子代理流式路径、非流式回退三条路都要做同样的事：先记计数轨迹，
+/// 再在 `SINOCODE_TRACE_FULL=1` 且捕获可训练时落训练轨迹侧车。此前这段逻辑在
+/// 前两条路上各抄了一遍，非流式回退压根没有——A2 补齐时抽成单一实现，避免三份
+/// 口径继续漂移（尤其「不可训练就跳过」这条门控，漏一处就等于往训练集里灌假样本）。
+pub fn settle_token_capture(
+    session_id: &str,
+    capture: &mut crate::harness_intel::TokenCapture,
+    adapter: Option<&str>,
+    source: &str,
+) {
+    if !capture.has_engine_data() {
+        return;
+    }
+    capture.validate();
+    record_token_capture(
+        session_id,
+        &capture.model,
+        capture.turn_iteration,
+        capture.capture_level.as_str(),
+        capture.prompt_token_ids.len(),
+        capture.completion_token_ids.len(),
+        capture.prompt_tokens,
+        capture.completion_tokens,
+        capture.warnings.clone(),
+    );
+    // P0: 完整训练轨迹侧车文件默认关闭，需 SINOCODE_TRACE_FULL=1。
+    // 只有 `is_trainable()` 的捕获才落盘：缺 token id / 有对齐告警的样本写进去
+    // 只会污染训练集，宁可少一条也不要假样本。
+    if std::env::var("SINOCODE_TRACE_FULL").as_deref() == Ok("1") {
+        if !capture.is_trainable() {
+            warn!(
+                target: "harness.capture",
+                session = %session_id,
+                level = capture.capture_level.as_str(),
+                warnings = ?capture.warnings,
+                "捕获不可训练，跳过训练轨迹落盘"
+            );
+        } else {
+            capture.metadata = serde_json::json!({
+                "session_id": session_id,
+                "turn_iteration": capture.turn_iteration,
+                "source": source,
+            });
+            // A1：把生效的 adapter 版本记进训练样本，训练侧据此区分 A/B。
+            if let Some(tag) = adapter {
+                capture.metadata["adapter"] = serde_json::json!(tag);
+            }
+            match crate::harness_intel::training_turn_from_capture(capture, None) {
+                Ok(turn) => crate::trace::record_training_turn(&turn),
+                Err(e) => warn!(target: "harness.capture", "训练轨迹构造失败: {e}"),
+            }
+        }
+    }
+    tracing::info!(
+        target: "harness.capture",
+        session = %session_id,
+        level = capture.capture_level.as_str(),
+        source = source,
+        prompt_ids = capture.prompt_token_ids.len(),
+        completion_ids = capture.completion_token_ids.len(),
+        warnings = ?capture.warnings,
+        "真实 token 捕获已落盘"
+    );
+}
+
 /// 便捷封装：ToolCall
 pub fn record_tool_call(
     session_id: &str,

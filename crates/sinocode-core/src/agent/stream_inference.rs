@@ -108,6 +108,30 @@ impl AgentLoop {
                     }
                 };
 
+                // A2: 非流式回退同样结算捕获。此前这条路的捕获恒为
+                // `CaptureLevel::Text`——`ChatResponse` 没有 token id 载体，
+                // provider 就算拿到引擎 id 也传不上来，训练侧一条样本都拿不到。
+                // 现在 provider 层把引擎 id 解析进 `ResponseCapture`，这里并进
+                // 同一个 `TokenCapture`，按主循环同一口径结算（含可训练门控）。
+                let mut fallback_capture = crate::harness_intel::TokenCapture {
+                    session_id: self.session_id.clone().unwrap_or_default(),
+                    model: response.model.clone(),
+                    turn_iteration: self.state.iteration,
+                    ..Default::default()
+                };
+                fallback_capture.absorb_response(&response.capture);
+                fallback_capture.prompt_tokens = response.usage.prompt_tokens;
+                fallback_capture.completion_tokens = response.usage.completion_tokens;
+                if let Some(sid) = &self.session_id {
+                    let adapter = self.provider.adapter_tag().map(str::to_string);
+                    crate::trajectory::settle_token_capture(
+                        sid,
+                        &mut fallback_capture,
+                        adapter.as_deref(),
+                        "fallback_nonstream",
+                    );
+                }
+
                 let choice = response
                     .choices
                     .into_iter()
@@ -1159,67 +1183,22 @@ impl AgentLoop {
         // 流式结束，终止心跳 task
         keepalive_handle.abort();
 
-        // TT-004: 真实 token 捕获统一落盘（生产写入点；跨 chunk 累积后在流
-        // 收尾时结算，兼容「usage 收尾块与 token 内容块分离」的真实 SSE 形态，
-        // 也覆盖取消/中断时已捕获的部分数据）。下游消费见 trajectory::read_session
-        // 与 REPL /capture 命令。普通 provider 无引擎数据时零开销、不产生事件。
-        if token_capture.has_engine_data() {
-            if let Some(sid) = &self.session_id {
-                if let Some(u) = &last_usage {
-                    token_capture.prompt_tokens = u.prompt_tokens;
-                    token_capture.completion_tokens = u.completion_tokens;
-                }
-                token_capture.validate();
-                crate::trajectory::record_token_capture(
-                    sid,
-                    &token_capture.model,
-                    token_capture.turn_iteration,
-                    token_capture.capture_level.as_str(),
-                    token_capture.prompt_token_ids.len(),
-                    token_capture.completion_token_ids.len(),
-                    token_capture.prompt_tokens,
-                    token_capture.completion_tokens,
-                    token_capture.warnings.clone(),
-                );
-                // P0: 完整训练轨迹侧车文件默认关闭，需 SINOCODE_TRACE_FULL=1。
-                // 只有 `is_trainable()` 的捕获才落盘：缺 token id / 有对齐告警的
-                // 样本写进去只会污染训练集，宁可少一条也不要假样本。
-                if std::env::var("SINOCODE_TRACE_FULL").as_deref() == Ok("1") {
-                    if !token_capture.is_trainable() {
-                        warn!(
-                            target: "harness.capture",
-                            session = %sid,
-                            level = token_capture.capture_level.as_str(),
-                            warnings = ?token_capture.warnings,
-                            "捕获不可训练，跳过训练轨迹落盘"
-                        );
-                    } else {
-                        token_capture.metadata = serde_json::json!({
-                            "session_id": sid,
-                            "turn_iteration": token_capture.turn_iteration,
-                            "source": "main_loop",
-                        });
-                        // A1：把生效的 adapter 版本记进训练样本，训练侧据此区分 A/B。
-                        if let Some(tag) = self.provider.adapter_tag() {
-                            token_capture.metadata["adapter"] = serde_json::json!(tag);
-                        }
-                        match crate::harness_intel::training_turn_from_capture(&token_capture, None)
-                        {
-                            Ok(turn) => crate::trace::record_training_turn(&turn),
-                            Err(e) => warn!(target: "harness.capture", "训练轨迹构造失败: {e}"),
-                        }
-                    }
-                }
-                tracing::info!(
-                    target: "harness.capture",
-                    session = %sid,
-                    level = token_capture.capture_level.as_str(),
-                    prompt_ids = token_capture.prompt_token_ids.len(),
-                    completion_ids = token_capture.completion_token_ids.len(),
-                    warnings = ?token_capture.warnings,
-                    "真实 token 捕获已落盘"
-                );
+        // TT-004/A2: 真实 token 捕获统一结算（计数轨迹 + 训练轨迹侧车）。
+        // 收尾点放在流结束之后：兼容「usage 收尾块与 token 内容块分离」的真实 SSE
+        // 形态，也覆盖取消/中断时已捕获的部分数据。普通 provider 无引擎数据时
+        // 零开销、不产生任何事件。
+        if let Some(sid) = &self.session_id {
+            if let Some(u) = &last_usage {
+                token_capture.prompt_tokens = u.prompt_tokens;
+                token_capture.completion_tokens = u.completion_tokens;
             }
+            let adapter = self.provider.adapter_tag().map(str::to_string);
+            crate::trajectory::settle_token_capture(
+                sid,
+                &mut token_capture,
+                adapter.as_deref(),
+                "main_loop",
+            );
         }
 
         // v1.0.444：持久化本轮累计思考内容（仅当确有思考时），供助手消息携带，

@@ -128,6 +128,14 @@ SINOCODE_EVAL_ADMISSION=1   # 跑之前先做静态准入检查
 在花 rollout 预算**之前**拒绝，被拒任务以「准入拒绝」出现在报告里而不是消失。
 默认关闭：新规则不该让存量任务集突然集体消失。
 
+开跑前会先打一条规模预估（`tracing::info!` 的「评测规模预估」），把要执行的
+case 数、世代数、prompt/completion token 总量一起算出来——组采样会把 token 需求
+乘上 `n_generations`，先让它可见，免得 `SINOCODE_EVAL_N_GENERATIONS=8` 一开才
+发现账单翻了八倍。预估只统计**通过准入**的任务，被拒的不计入。
+
+跑完之后按组内通过率判区分度：全过 = `太简单`、全不过 = `太难`，两者都没有梯度
+信号，需要从训练/门禁集里降级；有通过有不通过 = `适中`。这行结论渲染在报告里。
+
 
 ## 5. logprob 模式：processed vs raw
 
@@ -190,9 +198,18 @@ SINOCODE_ALLOW_UNREDACTED_EXPORT=1 sinocode trace export report.json --no-redact
 
 ## 8. 已知限制
 
-- **只覆盖流式 + OpenAI 兼容 provider**：非流式路径与其他 provider 目前没有
-  token 级捕获，导出时这些 case 会被跳过（不是静默产出错样本）。
+- **token 级捕获只对「引擎肯给 token id」的 provider 生效**：目前是 OpenAI 兼容
+  本地引擎（vLLM `--return-tokens-as-token-ids` / SGLang）。Anthropic、Gemini、
+  Bedrock、文心等托管 provider 的响应里没有 token id，捕获会停在
+  `CaptureLevel::Text`，`is_trainable()` 为假、不落训练轨迹（**降级而非伪造**）。
+  流式与非流式两条路都按同一口径处理（见下条）。
+- **非流式路径已补齐（A2）**：`ChatResponse.capture` 携带引擎 id，provider 用与流式
+  完全相同的解析器（同一套 `token_id:N` 哨兵配对/错位丢弃规则）填充；流式不可用
+  时的非流式回退也会结算捕获，source 记为 `fallback_nonstream`。
 - **采集需显式开 `SINOCODE_TRACE_FULL=1`**：默认关闭是为了不给正常使用加 IO 与
   请求体负担；忘记开会导致导出为空，`trace export` 会明确提示。
 - **`logprob_mode` 探测失败时为 `unknown`**：此时 `per_token_logps` 仍会落盘，
   但下游应先确认模式再训练。
+- **结算只有一处**：`trajectory::settle_token_capture` 是唯一写入口，主循环
+  （`main_loop`）、子代理（`subagent`）、非流式回退（`fallback_nonstream`）三条路
+  都过它。「不可训练就跳过」的门控也只在这里实现一次，避免口径漂移。

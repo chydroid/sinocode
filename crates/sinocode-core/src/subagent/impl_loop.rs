@@ -420,6 +420,7 @@ impl SubagentManager {
         };
 
         let response = ChatResponse {
+            capture: Default::default(),
             id: format!("subagent-{}", uuid::Uuid::new_v4()),
             model,
             choices: vec![Choice {

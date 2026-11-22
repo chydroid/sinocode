@@ -435,6 +435,7 @@ mod tests {
         ) -> sinocode_models::error::ModelResult<ChatResponse> {
             self.called.store(true, Ordering::SeqCst);
             Ok(ChatResponse {
+                capture: Default::default(),
                 id: "probe".into(),
                 model: "probe-model".into(),
                 choices: vec![Choice {

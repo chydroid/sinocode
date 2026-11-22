@@ -748,6 +748,7 @@ mod tests {
                 return Err(crate::error::ModelError::ApiError(err.clone()));
             }
             Ok(ChatResponse {
+                capture: Default::default(),
                 id: "faux-id".to_string(),
                 model: self.config.default_model.clone(),
                 choices: vec![],

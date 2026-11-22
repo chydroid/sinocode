@@ -213,6 +213,7 @@ impl ModelProvider for MockProvider {
     ) -> sinocode_models::error::ModelResult<ChatResponse> {
         // 返回简单的文本回复
         Ok(ChatResponse {
+            capture: Default::default(),
             id: "mock-id".to_string(),
             model: "mock-model".to_string(),
             choices: vec![Choice {
@@ -895,6 +896,7 @@ impl ModelProvider for KeywordDelayedProvider {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         }
         Ok(ChatResponse {
+            capture: Default::default(),
             id: "mock-id".to_string(),
             model: "mock-model".to_string(),
             choices: vec![Choice {
@@ -1237,6 +1239,7 @@ async fn test_empty_response_subagent_not_reported_success() {
             _request: ChatRequest,
         ) -> sinocode_models::error::ModelResult<ChatResponse> {
             Ok(ChatResponse {
+                capture: Default::default(),
                 id: "empty-id".to_string(),
                 model: "empty-model".to_string(),
                 choices: vec![Choice {
@@ -1317,6 +1320,7 @@ async fn test_aborted_subagent_keeps_completed_round_accounting() {
                 ));
             }
             Ok(ChatResponse {
+                capture: Default::default(),
                 id: "round1-id".to_string(),
                 model: "round1-model".to_string(),
                 choices: vec![Choice {
@@ -1556,6 +1560,7 @@ async fn test_subagent_inference_strips_unroutable_provider_prefix() {
         ) -> sinocode_models::error::ModelResult<ChatResponse> {
             self.seen.lock().unwrap().push(request.model.clone());
             Ok(ChatResponse {
+                capture: Default::default(),
                 id: "rec-id".to_string(),
                 model: request.model.clone(),
                 choices: vec![Choice {
@@ -1634,6 +1639,7 @@ async fn test_text_written_tool_call_subagent_not_reported_success() {
         ) -> sinocode_models::error::ModelResult<ChatResponse> {
             let close = concat!("<", "/", "｜DSML｜");
             Ok(ChatResponse {
+                capture: Default::default(),
                 id: "markup-id".to_string(),
                 model: "markup-model".to_string(),
                 choices: vec![Choice {
@@ -1706,6 +1712,7 @@ async fn test_self_authored_reasoning_block_not_returned_to_parent() {
             let open = "<system-reasoning>";
             let close = concat!("<", "/", "system-reasoning>");
             Ok(ChatResponse {
+                capture: Default::default(),
                 id: "leak-id".to_string(),
                 model: "leak-model".to_string(),
                 choices: vec![Choice {

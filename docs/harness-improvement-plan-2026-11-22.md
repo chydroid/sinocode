@@ -160,6 +160,7 @@ provenance/安全判定 **默认只告警**（`security_mode = "log_only"`，enf
 | E4 任务准入 | `evals/admission.rs` + runner 闸门 | 6 个单测；默认关闭，`SINOCODE_EVAL_ADMISSION=1` 生效 |
 | E4 复筛 | `admission::screen_scores` + 报告渲染 | `report_renders_group_screening_verdict` |
 | A1 adapter profile | `config.rs`、`provider/transport.rs`、两条推理路径 | 3 个配置单测（展开/覆盖/缺省版本）+ 接线契约 `adapter-profile-wired` |
+| E4 成本预估 | `admission::estimate_cost` + runner 开跑前日志 | 4 个单测（世代累乘/0 归一/接受过滤迭代器/空集）；接线契约 `eval-cost-estimate-wired` |
 | 报告细化 | `evals/metrics.rs` | `report_renders_unscored_count_and_tool_breakdown` |
 
 **一处与 TRL 的有意差异**：零方差组 TRL 会算出全员 0 的优势继续训练；本实现判定
@@ -172,4 +173,4 @@ provenance/安全判定 **默认只告警**（`security_mode = "log_only"`，enf
 | --- | --- |
 | P3 GUI/server 观测消费 | 需要 GUI 侧 typecheck + vitest + e2e 全套门禁，改动面大；CLI 侧（`sinocode trace`）已能完整消费同一份数据 |
 | A2 非流式与其他 provider 的 token 级捕获 | 当前是**显式降级**（`capture_level=Text` → `is_trainable()=false` → 跳过落盘并 warn），没有伪造样本；补真实捕获要改 `ChatResponse` 与回退路径，收益集中在 vLLM 且流式已覆盖 |
-| E4 成本预估 / canary 任务 | 需要先定预算口径（每 case token 上限？按历史均值？）；canary 依赖"已知必须通过"的任务集，属于运维资产不是代码 |
+| E4 canary 任务集 | 依赖"已知必须通过"的任务集，属于运维资产不是代码 |

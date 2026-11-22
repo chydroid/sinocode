@@ -33,6 +33,7 @@ impl MockProvider {
         Self {
             config: ProviderConfig::openai("mock-key"),
             response: Some(ChatResponse {
+                capture: Default::default(),
                 id: "mock-id".to_string(),
                 model: "mock-model".to_string(),
                 choices: vec![Choice {
@@ -56,6 +57,7 @@ impl MockProvider {
         Self {
             config: ProviderConfig::openai("mock-key"),
             response: Some(ChatResponse {
+                capture: Default::default(),
                 id: "mock-id".to_string(),
                 model: "mock-model".to_string(),
                 choices: vec![Choice {
@@ -122,6 +124,7 @@ impl MockQueueProvider {
 
     fn text_response(text: &str) -> ChatResponse {
         ChatResponse {
+            capture: Default::default(),
             id: "mock-id".to_string(),
             model: "mock-model".to_string(),
             choices: vec![Choice {
@@ -141,6 +144,7 @@ impl MockQueueProvider {
 
     fn ask_user_response() -> ChatResponse {
         ChatResponse {
+            capture: Default::default(),
             id: "mock-id".to_string(),
             model: "mock-model".to_string(),
             choices: vec![Choice {
@@ -171,6 +175,7 @@ impl MockQueueProvider {
 
     fn tool_call_response(tool_name: &str, args: &str) -> ChatResponse {
         ChatResponse {
+            capture: Default::default(),
             id: "mock-id".to_string(),
             model: "mock-model".to_string(),
             choices: vec![Choice {
@@ -248,6 +253,7 @@ fn multi_tool_call_response(calls: &[(&str, &str)]) -> ChatResponse {
         })
         .collect();
     ChatResponse {
+        capture: Default::default(),
         id: "mock-id".to_string(),
         model: "mock-model".to_string(),
         choices: vec![Choice {

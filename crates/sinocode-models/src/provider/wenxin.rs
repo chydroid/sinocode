@@ -311,6 +311,7 @@ impl ModelProvider for WenxinProvider {
         let usage = wenxin_response["usage"].clone();
 
         Ok(ChatResponse {
+            capture: Default::default(),
             id: wenxin_response["id"]
                 .as_str()
                 .unwrap_or("wenxin")

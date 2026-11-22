@@ -71,6 +71,41 @@
   用例级增加工具明细（调用/失败/耗时）与得分。
 - **接线门禁**：再新增 4 条契约（组优势/准入/复筛/adapter 版本）。
 
+### 改进（TT-014）：评测规模预估
+
+- **`admission::estimate_cost`**：按脚本轮次声明的 `prompt_tokens`/`completion_tokens`
+  估算一次套件运行的规模，返回 `CostEstimate{runs, prompt_tokens, completion_tokens}`。
+  `generations` 为 0 归一为 1（配置笔误不该算出"免费跑"），接受任意 `&EvalCase`
+  迭代器以便先过滤掉被准入拒绝的任务。
+- **接线**：`runner::run_suite_with_config` 在起调度器**之前**打一条「评测规模预估」
+  日志（case 数 / 世代数 / token 总量），组采样把 token 乘上 `n_generations`
+  这件事因此变得可见。新增接线契约 `eval-cost-estimate-wired`。
+
+### 改进（TT-015）：非流式路径的 token 级捕获（A2）
+
+此前非流式回路的捕获恒为 `CaptureLevel::Text`：`ChatResponse` 根本没有 token id
+载体，provider 就算从引擎响应里看到 `prompt_token_ids` / `choices[].token_ids` 也
+传不上来，训练侧一条样本都拿不到。本轮补齐整条链路：
+
+- **`models::types::ResponseCapture`**（新）+ `ChatResponse.capture`：
+  承载 `prompt_token_ids` / `completion_token_ids` / `per_token_logps` / 告警 /
+  `logprob_mode`。`#[serde(default)]` 保证存量 provider 响应体（无该字段）照旧解析，
+  空捕获不参与序列化，不改动任何既有响应 JSON。
+- **`openai.rs` 非流式解析**：改为一律先解析成 `serde_json::Value`，交给与流式
+  **完全相同**的 `capture_engine_token_ids`（同一套 `token_id:N` 哨兵逐位置配对、
+  错位时保留 id 丢弃整段 logprob、`return_token_ids` 未开时零开销），再取出响应本体。
+  流式与非流式不会出现两套抓取口径。
+- **`trajectory::settle_token_capture`**：把「计数轨迹 + `SINOCODE_TRACE_FULL=1` 且
+  可训练才落训练侧车」的结算逻辑抽成**唯一写入口**。此前主循环与子代理各抄了一遍，
+  非流式回退压根没有——三份口径迟早漂移，尤其「不可训练就跳过」这条门控漏一处就
+  等于往训练集灌假样本。三条路径现在都走它，`source` 分别为 `main_loop` /
+  `subagent` / `fallback_nonstream`。
+- **`TokenCapture::absorb_response`**：非流式一次到位并入捕获，档位仍按
+  「有 id → Tokens、有 logprob → Full」推导；托管 provider 的空捕获保持 `Text`
+  且不可训练（降级不伪造）。
+- **接线门禁**：新增 `nstream-capture-parsed` / `nstream-capture-wired` 两条契约；
+  `token-capture-write` 改为校验 `settle_token_capture(`（唯一写入口 + 三条路径）。
+
 ## [1.0.592] — 2026-11-22
 
 ### 改进（TT-001~004）：把 harness 变成可观测的一层 —— 借鉴 Hugging Face harness adapters 配方

@@ -421,9 +421,9 @@ $contracts = @(
         note = '审计拒绝统计必须在 audit 聚合、guard 暴露、CLI /capture 生产消费三处；缺消费端则「审计只写不读」的缺口并未闭上（本轮审查实测：原提交只有前两层，无任何读取方）'
     },
     @{
-        # TT-004（OpenEnv 真实 token 捕获）：落盘 + 生产写入两处
-        id = 'token-capture-write'; needle = 'record_token_capture('; minFiles = 3
-        note = '真实 token 捕获必须在 trajectory 定义落盘、stream_inference 与 run_single 两条推理路径生产写入；缺任一路径则该路径捕获是死代码（本轮审查实测：原提交漏了子代理路径，且只看单 chunk 导致 usage 收尾块与 token 内容块分离时永不触发）'
+        # TT-004/A2（OpenEnv 真实 token 捕获）：唯一写入口 + 三条生产路径
+        id = 'token-capture-write'; needle = 'settle_token_capture('; minFiles = 3
+        note = '真实 token 捕获必须在 trajectory 定义唯一写入口（settle_token_capture），并由 stream_inference（主循环 + 非流式回退）与 run_single（子代理）两个推理路径真实调用；缺任一路径则该路径捕获是死代码。A2 起落盘/可训练门控只在 settle 里实现一次，避免三份口径漂移'
     },
     @{
         # TT-003（extra_body 透传）：配置注入 + provider 请求体合并两处
@@ -470,6 +470,21 @@ $contracts = @(
         # A1 adapter profile：注入 + 透出 + 两条推理路径记进 trace
         id = 'adapter-profile-wired'; needle = 'adapter_tag'; minFiles = 3
         note = 'config 展开 profile 写 adapter_tag + ModelProvider 默认透出 + stream_inference/run_single 写进训练样本 metadata；缺任一处则 trace 无法区分 adapter A/B'
+    },
+    @{
+        # E4 成本预估：定义 + 套件运行前算规模
+        id = 'eval-cost-estimate-wired'; needle = 'estimate_cost('; minFiles = 2
+        note = 'admission.rs 定义 + runner 在起调度器前记录规模；不接线则组采样把 token 乘上世代数也没人看得见'
+    },
+    @{
+        # A2 非流式捕获：解析入口 + 并入捕获
+        id = 'nstream-capture-parsed'; needle = 'capture_engine_token_ids(&raw'; minFiles = 1
+        note = 'openai 非流式 chat() 必须用与流式相同的解析器提取引擎 token id；少了这一步 ChatResponse 里永远没有 capture，非流式回退恒为 Text 档'
+    },
+    @{
+        # A2 非流式捕获：TokenCapture 并入 + 推理路径消费
+        id = 'nstream-capture-wired'; needle = 'absorb_response('; minFiles = 2
+        note = 'harness_intel 定义 + stream_inference 非流式回退消费；只定义不接线则回退路径依旧拿不到训练样本'
     }
 )
 

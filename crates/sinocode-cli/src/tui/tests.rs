@@ -2258,6 +2258,7 @@ impl ScriptedProvider {
 
     fn response(message: ChatMessage) -> ChatResponse {
         ChatResponse {
+            capture: Default::default(),
             id: "scripted".to_string(),
             model: "fake-model".to_string(),
             choices: vec![sinocode_models::types::Choice {
@@ -2949,6 +2950,7 @@ impl ModelProvider for FlakyStreamProvider {
             "非流式只应被回退调用一次"
         );
         Ok(ChatResponse {
+            capture: Default::default(),
             id: "r1".into(),
             model: "fake".into(),
             choices: vec![sinocode_models::types::Choice {

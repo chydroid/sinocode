@@ -135,6 +135,7 @@ impl ModelProvider for ScriptedProvider {
             "tool_calls"
         };
         Ok(ChatResponse {
+            capture: Default::default(),
             id: format!("scripted-{}", self.call_count()),
             model: self.config.default_model.clone(),
             choices: vec![Choice {

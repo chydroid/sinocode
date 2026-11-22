@@ -251,6 +251,26 @@ pub async fn run_suite_with_config(cases: &[EvalCase], config: &SuiteConfig) -> 
                 .collect(),
         );
     }
+    // E4: 跑之前先算出规模——组采样会把 token 需求乘上世代数，先让它可见，
+    // 免得 `SINOCODE_EVAL_N_GENERATIONS=8` 一开才发现账单翻了八倍。
+    let estimate = crate::admission::estimate_cost(
+        cases
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !rejected.contains_key(idx))
+            .map(|(_, case)| case),
+        n_generations,
+    );
+    tracing::info!(
+        cases = cases.len() - rejected.len(),
+        rejected = rejected.len(),
+        generations = n_generations,
+        runs = estimate.runs,
+        prompt_tokens = estimate.prompt_tokens,
+        completion_tokens = estimate.completion_tokens,
+        total_tokens = estimate.total_tokens(),
+        "评测规模预估"
+    );
     let jobs = build_jobs(cases, n_generations, &rejected);
 
     let concurrency = config.max_concurrent.max(1);
@@ -309,8 +329,11 @@ pub async fn run_suite_with_config(cases: &[EvalCase], config: &SuiteConfig) -> 
             "连续 {} 个用例失败，熔断后未执行",
             config.max_consecutive_failures
         );
-        for idx in next..jobs.len() {
-            indexed.push((idx, isolation_failure(&jobs[idx].case, reason.clone())));
+        for (offset, job) in jobs[next..].iter().enumerate() {
+            indexed.push((
+                next + offset,
+                isolation_failure(&job.case, reason.clone()),
+            ));
         }
     }
     indexed.sort_by_key(|(idx, _)| *idx);
@@ -328,7 +351,7 @@ pub async fn run_suite_with_config(cases: &[EvalCase], config: &SuiteConfig) -> 
         })
         .collect();
     // 被准入拒掉的任务也要出现在报告里，否则「少了一个任务」会被误读成漏跑。
-    for (idx, _) in &rejected {
+    for idx in rejected.keys() {
         ordered.push((
             *idx,
             isolation_failure(&cases[*idx], admission_reason(&rejected, *idx)),

@@ -1034,66 +1034,20 @@ impl AgentLoop {
 
             // TT-004: 本次尝试的真实 token 捕获落盘（含 mid-stream retry 的每次
             // 尝试；引擎无数据时零开销）。校验告警显式落盘，不静默丢弃。
-            if token_capture.has_engine_data() {
-                if let Some(sid) = &self.session_id {
-                    if let Some(ref u) = last_usage {
-                        token_capture.prompt_tokens = u.prompt_tokens;
-                        token_capture.completion_tokens = u.completion_tokens;
-                    }
-                    token_capture.validate();
-                    crate::trajectory::record_token_capture(
-                        sid,
-                        &token_capture.model,
-                        token_capture.turn_iteration,
-                        token_capture.capture_level.as_str(),
-                        token_capture.prompt_token_ids.len(),
-                        token_capture.completion_token_ids.len(),
-                        token_capture.prompt_tokens,
-                        token_capture.completion_tokens,
-                        token_capture.warnings.clone(),
-                    );
-                    // P0: 完整训练轨迹侧车文件默认关闭，需 SINOCODE_TRACE_FULL=1。
-                    // 与主循环同一口径：只有可训练的捕获才落盘。
-                    if std::env::var("SINOCODE_TRACE_FULL").as_deref() == Ok("1") {
-                        if !token_capture.is_trainable() {
-                            warn!(
-                                target: "harness.capture",
-                                session = %sid,
-                                level = token_capture.capture_level.as_str(),
-                                warnings = ?token_capture.warnings,
-                                "子代理捕获不可训练，跳过训练轨迹落盘"
-                            );
-                        } else {
-                            token_capture.metadata = serde_json::json!({
-                                "session_id": sid,
-                                "turn_iteration": token_capture.turn_iteration,
-                                "source": "subagent",
-                            });
-                            // A1：adapter 版本随样本落盘，训练侧据此区分 A/B。
-                            if let Some(tag) = self.provider.adapter_tag() {
-                                token_capture.metadata["adapter"] = serde_json::json!(tag);
-                            }
-                            match crate::harness_intel::training_turn_from_capture(
-                                &token_capture,
-                                None,
-                            ) {
-                                Ok(turn) => crate::trace::record_training_turn(&turn),
-                                Err(e) => {
-                                    warn!(target: "harness.capture", "训练轨迹构造失败: {e}")
-                                }
-                            }
-                        }
-                    }
-                    tracing::info!(
-                        target: "harness.capture",
-                        session = %sid,
-                        level = token_capture.capture_level.as_str(),
-                        prompt_ids = token_capture.prompt_token_ids.len(),
-                        completion_ids = token_capture.completion_token_ids.len(),
-                        warnings = ?token_capture.warnings,
-                        "子代理真实 token 捕获已落盘"
-                    );
+            // TT-004/A2: 本次尝试的真实 token 捕获统一结算（含 mid-stream retry 的
+            // 每次尝试；引擎无数据时零开销）。
+            if let Some(sid) = &self.session_id {
+                if let Some(ref u) = last_usage {
+                    token_capture.prompt_tokens = u.prompt_tokens;
+                    token_capture.completion_tokens = u.completion_tokens;
                 }
+                let adapter = self.provider.adapter_tag().map(str::to_string);
+                crate::trajectory::settle_token_capture(
+                    sid,
+                    &mut token_capture,
+                    adapter.as_deref(),
+                    "subagent",
+                );
             }
 
             // 记下本次推理的真实 token 用量供 run 循环统计（累计 input/output 与 /cost）

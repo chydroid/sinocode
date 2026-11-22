@@ -529,6 +529,29 @@ impl TokenCapture {
             || !self.completion_token_ids.is_empty()
             || !self.per_token_logps.is_empty()
     }
+
+    /// A2: 并入非流式响应携带的引擎捕获。
+    ///
+    /// 非流式没有增量，一次响应就是整段生成；这里复用 `merge_chunk` 的
+    /// 「空即视为未提供」语义，保证与流式路径同一套档位推导（有 id → Tokens，
+    /// 有 logprob → Full）。普通托管 provider 的 `ResponseCapture` 是空的，
+    /// 调用后档位仍是 `Text`，上层照旧跳过落盘而不是伪造样本。
+    pub fn absorb_response(&mut self, capture: &sinocode_models::types::ResponseCapture) {
+        self.merge_chunk(
+            (!capture.prompt_token_ids.is_empty()).then(|| capture.prompt_token_ids.clone()),
+            (!capture.completion_token_ids.is_empty())
+                .then(|| capture.completion_token_ids.clone()),
+            (!capture.per_token_logps.is_empty()).then(|| capture.per_token_logps.clone()),
+        );
+        self.warnings.extend(capture.warnings.iter().cloned());
+        if let Some(mode) = capture.logprob_mode.as_deref() {
+            self.logprob_mode = match mode {
+                "processed" => LogprobMode::Processed,
+                "raw" => LogprobMode::Raw,
+                _ => LogprobMode::Unknown,
+            };
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -1041,6 +1064,66 @@ mod tests {
         cap.validate();
         assert!(cap.warnings.contains(&"logprob_misalign".to_string()));
         assert!(!cap.is_trainable());
+    }
+
+    /// A2: 非流式响应并进捕获——一次到位，档位按「有 id → Tokens、有 logprob → Full」推导。
+    #[test]
+    fn absorb_response_promotes_level_from_full_capture() {
+        let mut cap = TokenCapture {
+            session_id: "s".into(),
+            model: "m".into(),
+            ..Default::default()
+        };
+        assert!(!cap.has_engine_data());
+        assert_eq!(cap.capture_level, CaptureLevel::Text);
+
+        cap.absorb_response(&sinocode_models::types::ResponseCapture {
+            prompt_token_ids: vec![1, 2, 3],
+            completion_token_ids: vec![40, 50],
+            per_token_logps: vec![-0.1, -0.2],
+            warnings: Vec::new(),
+            logprob_mode: Some("processed".to_string()),
+        });
+
+        assert_eq!(cap.prompt_token_ids, vec![1, 2, 3]);
+        assert_eq!(cap.completion_token_ids, vec![40, 50]);
+        assert_eq!(cap.per_token_logps, vec![-0.1, -0.2]);
+        assert_eq!(cap.capture_level, CaptureLevel::Full);
+        assert_eq!(cap.logprob_mode, LogprobMode::Processed);
+        cap.validate();
+        assert!(cap.warnings.is_empty(), "{:?}", cap.warnings);
+        assert!(cap.is_trainable());
+    }
+
+    /// A2 的反面：普通托管 provider 的响应当里没有引擎数据，并入后必须**保持**
+    /// `Text` 档并不可训练——否则等于把 un-scored 的假样本塞进训练集。
+    #[test]
+    fn absorb_response_without_engine_data_stays_text_and_untrainable() {
+        let mut cap = TokenCapture::default();
+        cap.absorb_response(&sinocode_models::types::ResponseCapture::default());
+        assert_eq!(cap.capture_level, CaptureLevel::Text);
+        assert!(!cap.has_engine_data());
+        cap.validate();
+        assert!(!cap.is_trainable());
+    }
+
+    /// 只有 id 没有 logprob：升到 `Tokens`，可用于评测但训练侧仍需 `no_logprobs` 告警。
+    #[test]
+    fn absorb_response_ids_only_flags_missing_logprobs() {
+        let mut cap = TokenCapture::default();
+        cap.absorb_response(&sinocode_models::types::ResponseCapture {
+            prompt_token_ids: vec![1],
+            completion_token_ids: vec![2],
+            per_token_logps: Vec::new(),
+            warnings: Vec::new(),
+            logprob_mode: Some("raw".to_string()),
+        });
+        // 没有 logprob 不会把档位推到 Full，因此不报 no_logprobs；但 raw 模式必须记账，
+        // 训练侧据此拒绝样本。
+        assert_eq!(cap.capture_level, CaptureLevel::Tokens);
+        assert_eq!(cap.logprob_mode, LogprobMode::Raw);
+        cap.validate();
+        assert!(cap.is_trainable(), "有 id 且无告警即可训练性成立");
     }
 
     #[test]

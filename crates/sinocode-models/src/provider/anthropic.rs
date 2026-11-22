@@ -749,6 +749,7 @@ impl ModelProvider for AnthropicProvider {
         usage_final.log_cache_hit(&request.model, crate::provider::ProviderType::Anthropic);
 
         Ok(ChatResponse {
+            capture: Default::default(),
             id: response_id,
             model: request.model,
             choices: vec![Choice {

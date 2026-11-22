@@ -1990,6 +1990,7 @@ mod tests {
             Self {
                 config: ProviderConfig::openai("mock-key"),
                 response: ChatResponse {
+                    capture: Default::default(),
                     id: "mock-id".to_string(),
                     model: model.to_string(),
                     choices: vec![Choice {
@@ -2013,6 +2014,7 @@ mod tests {
             Self {
                 config,
                 response: ChatResponse {
+                    capture: Default::default(),
                     id: "mock-id".to_string(),
                     model: model.to_string(),
                     choices: vec![Choice {
@@ -3449,6 +3451,7 @@ mod direct_call_prefix_tests {
         async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
             self.seen.lock().unwrap().push(request.model.clone());
             Ok(ChatResponse {
+                capture: Default::default(),
                 id: "probe-id".to_string(),
                 model: request.model.clone(),
                 choices: vec![crate::types::Choice {

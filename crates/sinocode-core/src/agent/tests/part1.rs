@@ -5212,6 +5212,7 @@ async fn test_churn_convergence_hint_reaches_model_through_run_turn() {
     fn tool_resp(name: &str, args: &str) -> ChatResponse {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         ChatResponse {
+            capture: Default::default(),
             id: "m".into(),
             model: "mm".into(),
             choices: vec![Choice {
@@ -5253,6 +5254,7 @@ async fn test_churn_convergence_hint_reaches_model_through_run_turn() {
         responses.push(tool_resp("todo_write", todo_args));
     }
     responses.push(ChatResponse {
+        capture: Default::default(),
         id: "m".into(),
         model: "mm".into(),
         choices: vec![Choice {
@@ -5401,6 +5403,7 @@ async fn test_route_branch_injects_extended_thinking_from_actual_provider() {
         async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
             *self.seen.lock().unwrap() = Some(request);
             Ok(ChatResponse {
+                capture: Default::default(),
                 id: "mock".to_string(),
                 model: "m1".to_string(),
                 choices: vec![Choice {

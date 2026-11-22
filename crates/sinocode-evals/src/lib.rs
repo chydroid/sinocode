@@ -18,8 +18,8 @@ pub mod tasks;
 pub mod transcript;
 
 pub use admission::{
-    admit_case, admit_suite, screen_scores, AdmissionIssue, AdmissionVerdict, IssueKind,
-    ScreeningVerdict,
+    admit_case, admit_suite, estimate_cost, screen_scores, AdmissionIssue, AdmissionVerdict,
+    CostEstimate, IssueKind, ScreeningVerdict,
 };
 pub use case::{EvalCase, Expectations, FileExpectation, ScriptedToolCall, ScriptedTurn};
 pub use export::{

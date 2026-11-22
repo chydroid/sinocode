@@ -852,6 +852,45 @@ impl ChatRequest {
 // 模型推理响应
 // =============================================================================
 
+/// 非流式响应里携带的引擎级捕获数据（A2）。
+///
+/// 与 `ChatStreamChunk` 上的同名字段同一语义，区别只是**整段一次性到达**——
+/// 非流式没有增量，一次响应就是一次完整生成。普通托管 provider 不会填这些
+/// 字段（`has_engine_data()` 为 false），上层照旧按 `CaptureLevel::Text` 降级，
+/// 不做任何伪造；只有 vLLM/SGLang 这类开了 `return_token_ids` 的本地引擎会填。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResponseCapture {
+    /// 引擎返回的 prompt token id
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_token_ids: Vec<u32>,
+    /// 引擎返回的 completion token id
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completion_token_ids: Vec<u32>,
+    /// 与 completion token id 对齐的 logprob
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_token_logps: Vec<f64>,
+    /// 捕获质量告警（哨兵错位、模式不可用等）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// provider 探测到的 logprob 模式（processed / raw / unknown）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logprob_mode: Option<String>,
+}
+
+impl ResponseCapture {
+    /// 本次响应是否带有任何引擎级数据（决定是否值得落捕获）。
+    pub fn has_engine_data(&self) -> bool {
+        !self.prompt_token_ids.is_empty()
+            || !self.completion_token_ids.is_empty()
+            || !self.per_token_logps.is_empty()
+    }
+
+    /// 结构是否为空（用于 serde 跳过序列化）。
+    pub fn is_empty(&self) -> bool {
+        !self.has_engine_data() && self.warnings.is_empty() && self.logprob_mode.is_none()
+    }
+}
+
 /// 模型推理响应
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatResponse {
@@ -866,6 +905,10 @@ pub struct ChatResponse {
 
     /// 使用统计
     pub usage: Usage,
+
+    /// 引擎级 token 捕获（A2）。普通 provider 为空结构，不影响既有行为。
+    #[serde(default, skip_serializing_if = "ResponseCapture::is_empty")]
+    pub capture: ResponseCapture,
 
     /// 扩展思考内容（如果启用了 extended thinking）
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1052,7 +1095,7 @@ impl<'de> Deserialize<'de> for Usage {
 // =============================================================================
 
 /// 流式响应块
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatStreamChunk {
     /// 响应块 ID（部分聚合网关的增量块可能缺此字段，缺省时容忍为 ""，避免整条 chunk 被丢弃）
     #[serde(default)]
@@ -1399,6 +1442,60 @@ pub struct ToolChoiceFunction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A2 兼容性：既有的 provider 响应体里根本没有 `capture` 字段，反序列化必须
+    /// 照旧成功（`#[serde(default)]`），否则这次改动会打断所有 provider。
+    #[test]
+    fn chat_response_deserializes_without_capture_field() {
+        let json = serde_json::json!({
+            "id": "chatcmpl-1",
+            "model": "qwen",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "hi"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        });
+        let resp: ChatResponse = serde_json::from_value(json).expect("缺 capture 字段也应能解析");
+        assert!(!resp.capture.has_engine_data());
+        assert!(resp.capture.is_empty());
+    }
+
+    /// 空捕获不参与序列化：普通托管 provider 的响应 JSON 不该多出 `capture: {}`。
+    #[test]
+    fn response_capture_is_skipped_when_empty() {
+        let resp = ChatResponse {
+            id: "x".to_string(),
+            model: "m".to_string(),
+            choices: Vec::new(),
+            usage: Usage::default(),
+            capture: ResponseCapture::default(),
+            thinking: None,
+        };
+        let value = serde_json::to_value(&resp).expect("序列化");
+        assert!(
+            value.get("capture").is_none(),
+            "空捕获应被 skip_serializing_if 跳过，实际: {value}"
+        );
+    }
+
+    /// 有引擎数据时才写出 `capture`，且字段能原样往返。
+    #[test]
+    fn response_capture_roundtrips_when_populated() {
+        let capture = ResponseCapture {
+            prompt_token_ids: vec![1, 2, 3],
+            completion_token_ids: vec![4, 5],
+            per_token_logps: vec![-0.5, -1.25],
+            warnings: vec!["no_prompt_token_ids".to_string()],
+            logprob_mode: Some("processed".to_string()),
+        };
+        assert!(capture.has_engine_data());
+        assert!(!capture.is_empty());
+        let json = serde_json::to_string(&capture).expect("序列化");
+        let back: ResponseCapture = serde_json::from_str(&json).expect("反序列化");
+        assert_eq!(back, capture);
+    }
 
     #[test]
     fn test_chat_message_user() {

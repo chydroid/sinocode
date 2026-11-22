@@ -5603,6 +5603,7 @@ async fn test_effective_reasoning_effort_from_dynamic_catalog_capability() {
     impl ModelProvider for ReasoningCapableMock {
         async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
             Ok(ChatResponse {
+                capture: Default::default(),
                 id: "mock".to_string(),
                 model: "raccoon/sn-qwen4-max-p".to_string(),
                 choices: vec![Choice {

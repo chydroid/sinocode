@@ -4212,8 +4212,8 @@ adapter_profile = "nope"
             entry,
             &config.general.adapter_profiles,
         );
-        assert!(pc.extra.get("extra_body_json").is_none());
-        assert!(pc.extra.get("adapter_tag").is_none());
+        assert!(!pc.extra.contains_key("extra_body_json"));
+        assert!(!pc.extra.contains_key("adapter_tag"));
     }
 
     /// 未写 version 时按 1 处理（避免老配置反序列化失败）。

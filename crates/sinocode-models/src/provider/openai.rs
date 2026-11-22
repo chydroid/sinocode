@@ -458,8 +458,13 @@ impl ModelProvider for OpenAiProvider {
         )
         .await?;
 
-        // R16-DEEP-043: 为 body 读取添加超时，防止慢速滴注响应体导致挂起
-        let chat_response: ChatResponse = tokio::time::timeout(
+        // A2: 非流式同样要能拿到引擎 token id。裸 `response.json::<ChatResponse>()`
+        // 会把 vLLM/SGLang 附带的 `prompt_token_ids` / `choices[].token_ids` /
+        // `logprobs.content` 全部丢掉——非流式回退（provider 不支持流式时）因此
+        // 永远只能产生 `CaptureLevel::Text`，训练侧拿不到一条可用样本。
+        // 这里先解析成 `Value` 交给与流式完全相同的 `capture_engine_token_ids`
+        // （同一套哨兵配对/错位丢弃规则），再从中取出响应本体。
+        let raw: serde_json::Value = tokio::time::timeout(
             std::time::Duration::from_secs(BODY_READ_TIMEOUT_SECS),
             response.json(),
         )
@@ -468,6 +473,32 @@ impl ModelProvider for OpenAiProvider {
             ModelError::TimeoutError(format!("响应体读取超时（{}秒）", BODY_READ_TIMEOUT_SECS))
         })?
         .map_err(ModelError::HttpError)?;
+
+        let capture = if self.capture_enabled() {
+            let mut probe = ChatStreamChunk::default();
+            capture_engine_token_ids(&raw, &mut probe);
+            if probe.prompt_token_ids.is_some()
+                || probe.completion_token_ids.is_some()
+                || probe.per_token_logps.is_some()
+            {
+                let mode = self.logprob_mode().await;
+                crate::types::ResponseCapture {
+                    prompt_token_ids: probe.prompt_token_ids.unwrap_or_default(),
+                    completion_token_ids: probe.completion_token_ids.unwrap_or_default(),
+                    per_token_logps: probe.per_token_logps.unwrap_or_default(),
+                    warnings: probe.capture_warnings,
+                    logprob_mode: Some(mode.as_str().to_string()),
+                }
+            } else {
+                crate::types::ResponseCapture::default()
+            }
+        } else {
+            crate::types::ResponseCapture::default()
+        };
+
+        let mut chat_response: ChatResponse =
+            serde_json::from_value(raw).map_err(|e| ModelError::ParseError(e.to_string()))?;
+        chat_response.capture = capture;
         // 本解析路径属于 OpenAiProvider
         chat_response
             .usage

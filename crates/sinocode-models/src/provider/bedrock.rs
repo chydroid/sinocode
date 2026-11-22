@@ -485,6 +485,7 @@ impl ModelProvider for BedrockProvider {
         };
 
         Ok(ChatResponse {
+            capture: Default::default(),
             id: response_id,
             model,
             choices: vec![Choice {

@@ -160,6 +160,46 @@ pub fn admit_suite(cases: &[EvalCase]) -> Vec<AdmissionVerdict> {
     verdicts
 }
 
+/// 一次套件运行的规模预估（跑之前先让人知道要花多少）。
+///
+/// 数字来自脚本化轮次里声明的 `prompt_tokens` / `completion_tokens`——离线评估
+/// 里那就是"这次会请模型产出多少"，与实际账单口径一致（同一字段也进指标）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CostEstimate {
+    /// 总推理次数（case 数 × 世代数）
+    pub runs: usize,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+impl CostEstimate {
+    pub fn total_tokens(&self) -> u64 {
+        self.prompt_tokens + self.completion_tokens
+    }
+}
+
+/// 按脚本轮次估算运行规模。`generations` 是每个 case 的 rollout 次数。
+///
+/// 接受任意 `&EvalCase` 迭代器，调用方可以先过滤掉被准入拒绝的任务再估，
+/// 不必为此克隆整份 case 集。
+pub fn estimate_cost<'a>(
+    cases: impl IntoIterator<Item = &'a EvalCase>,
+    generations: usize,
+) -> CostEstimate {
+    let generations = generations.max(1);
+    let mut estimate = CostEstimate::default();
+    for case in cases {
+        estimate.runs += generations;
+        for turn in &case.turns {
+            estimate.prompt_tokens += u64::from(turn.prompt_tokens);
+            estimate.completion_tokens += u64::from(turn.completion_tokens);
+        }
+    }
+    estimate.prompt_tokens *= generations as u64;
+    estimate.completion_tokens *= generations as u64;
+    estimate
+}
+
 /// 组内通过率的区分度判定（复筛）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreeningVerdict {
@@ -305,5 +345,46 @@ mod tests {
             ScreeningVerdict::InsufficientData
         );
         assert_eq!(screen_scores(&[]), ScreeningVerdict::InsufficientData);
+    }
+
+    #[test]
+    fn cost_estimate_multiplies_by_generations() {
+        // 每个 case 一轮：prompt 100 / completion 50
+        let cases = vec![case("a"), case("b")];
+        let single = estimate_cost(&cases, 1);
+        assert_eq!(single.runs, 2);
+        assert_eq!(single.prompt_tokens, 200);
+        assert_eq!(single.completion_tokens, 100);
+        assert_eq!(single.total_tokens(), 300);
+
+        let quad = estimate_cost(&cases, 4);
+        assert_eq!(quad.runs, 8);
+        assert_eq!(quad.prompt_tokens, 800);
+        assert_eq!(quad.completion_tokens, 400);
+        assert_eq!(quad.total_tokens(), 1_200);
+    }
+
+    #[test]
+    fn cost_estimate_treats_zero_generations_as_one() {
+        // generations 为 0 是配置笔误，不该算出"免费跑"
+        let estimate = estimate_cost(&[case("a")], 0);
+        assert_eq!(estimate.runs, 1);
+        assert_eq!(estimate.prompt_tokens, 100);
+    }
+
+    #[test]
+    fn cost_estimate_accepts_filtered_iterators() {
+        // 调用方可以只把真正会执行的任务喂进来（runner 就是这么用的）
+        let cases = [case("keep"), case("reject")];
+        let estimate = estimate_cost(cases.iter().take(1), 2);
+        assert_eq!(estimate.runs, 2);
+        assert_eq!(estimate.prompt_tokens, 200);
+    }
+
+    #[test]
+    fn cost_estimate_of_empty_suite_is_zero() {
+        let estimate = estimate_cost(&[], 3);
+        assert_eq!(estimate, CostEstimate::default());
+        assert_eq!(estimate.total_tokens(), 0);
     }
 }

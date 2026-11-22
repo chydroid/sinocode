@@ -2804,6 +2804,7 @@ async fn test_compact_with_llm_cache_aligned_request_form() {
         ) -> sinocode_models::error::ModelResult<sinocode_models::types::ChatResponse> {
             self.captured.lock().unwrap().push(request);
             Ok(sinocode_models::types::ChatResponse {
+                capture: Default::default(),
                 id: "mock".to_string(),
                 model: "test-model".to_string(),
                 choices: vec![Choice {
@@ -2940,6 +2941,7 @@ async fn test_compact_with_llm_carries_tools() {
         ) -> sinocode_models::error::ModelResult<sinocode_models::types::ChatResponse> {
             self.captured.lock().unwrap().push(request.clone());
             Ok(sinocode_models::types::ChatResponse {
+                capture: Default::default(),
                 id: "mock".to_string(),
                 model: "mock".to_string(),
                 choices: vec![Choice {
@@ -3008,6 +3010,7 @@ async fn test_compact_with_llm_file_manifest_accumulates() {
         ) -> sinocode_models::error::ModelResult<sinocode_models::types::ChatResponse> {
             // 模型故意模仿输出清单标签（幻觉文件），宿主必须剥离并替换为权威清单
             Ok(sinocode_models::types::ChatResponse {
+                capture: Default::default(),
                 id: "mock".to_string(),
                 model: "mock".to_string(),
                 choices: vec![Choice {
@@ -3524,6 +3527,7 @@ impl sinocode_models::provider::ModelProvider for SummaryStubProvider {
         _request: sinocode_models::types::ChatRequest,
     ) -> sinocode_models::error::ModelResult<sinocode_models::types::ChatResponse> {
         Ok(sinocode_models::types::ChatResponse {
+            capture: Default::default(),
             id: "mock".to_string(),
             model: "mock".to_string(),
             choices: vec![sinocode_models::types::Choice {

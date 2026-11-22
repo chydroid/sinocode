@@ -438,6 +438,7 @@ impl GeminiProvider {
         };
 
         Ok(ChatResponse {
+            capture: Default::default(),
             id: response["id"]
                 .as_str()
                 .unwrap_or("gemini-unknown")
