@@ -156,6 +156,16 @@ pub enum Commands {
         action: SessionAction,
     },
 
+    /// 训练轨迹（Training Trace）管理
+    ///
+    /// 导出 TRL / OpenEnv 可消费的训练样本（JSONL），或查看某会话已落盘的
+    /// 全量 token 轨迹。采集需要 `SINOCODE_TRACE_FULL=1`（并按 provider 打开
+    /// `return_token_ids`），未开启时侧车目录为空。
+    Trace {
+        #[command(subcommand)]
+        action: TraceAction,
+    },
+
     /// 诊断检查（检查配置、API Key、网络、Git 等）
     Doctor,
 
@@ -374,4 +384,44 @@ pub enum SessionAction {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// 训练轨迹子命令
+#[derive(Subcommand, Debug)]
+pub enum TraceAction {
+    /// 从评测报告导出训练样本（默认脱敏）
+    ///
+    /// 报告由 `sinocode-evals` 产出（`EvalReport` JSON）。导出器按 `case_id`
+    /// 关联 `<SINOCODE_HOME>/trace/<case_id>.jsonl`，逐条校验后写出
+    /// `<case_id>.training_trace.jsonl`。`reward` 为 null 表示该样本未被评分，
+    /// 不会被写成 0。
+    ///
+    /// 示例：
+    ///   sinocode trace export report.json --out-dir ./training-traces
+    Export {
+        /// 评测报告 JSON 路径
+        report: String,
+        /// 输出目录
+        #[arg(long, default_value = "training-traces")]
+        out_dir: String,
+        /// 关闭脱敏（仅在受控环境、明确知情时使用）
+        #[arg(long)]
+        no_redact: bool,
+    },
+    /// 查看某会话已落盘的训练轨迹概览
+    ///
+    /// 示例：
+    ///   sinocode trace show my-session-id --limit 5
+    Show {
+        /// 会话 ID（与评测 case_id 一致）
+        session: String,
+        /// 最多显示多少轮（按写入顺序取最后 N 轮；0 = 全部）
+        #[arg(long, default_value = "10")]
+        limit: usize,
+        /// 输出原始 JSONL（每行一条），便于脚本消费
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查看 trace 目录与采集开关状态
+    Status,
 }

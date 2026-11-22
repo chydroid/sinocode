@@ -8,6 +8,45 @@
 
 ## [Unreleased]
 
+### 改进（TT-005~010）：训练数据闭环与安全硬化 —— 二轮复查后的 P0/P1 落地
+
+**来源**：按 `docs/harness-improvement-plan-2026-11-22.md` 的缺口矩阵（G1–G13），对
+`huggingface/trl@ba6fb01`、`huggingface/safeagents@dcf38e0`、`huggingface/OpenEnv@1f9a763`
+三个仓库做源码级复检后逐项对齐。此前 TT-004 只落了**计数**，训练侧拿不到 token/logprob。
+
+- **TT-005 完整训练轨迹**（`core/harness_intel.rs`、`core/trace.rs`）：
+  `TrainingTurn`（`node_id` / `prompt_token_ids` / `completion_token_ids` /
+  `per_token_logps` / `loss_mask` / `reward` / `request` / `response` / `metadata`）与
+  `TrainingTrace{schema_version=1}` 落地；`build_loss_mask` 强制 prompt 段全 0；
+  `validate_training_turn` 四类错误（mask 长度 / mask 非法值 / prompt 段非 0 / logprob 错位）。
+  侧车落盘 `<SINOCODE_HOME>/trace/<session>.jsonl`，逐行 flush、进程级 writer 缓存、
+  Unix 尽力 0600。**默认关闭**（`SINOCODE_TRACE_FULL=1` 才写），且只有 `is_trainable()`
+  的捕获才落盘——缺 token id 或 logprob 错位的样本不进训练集。
+- **TT-006 `reward=None` 语义**：未评分**绝不**被 coerce 成 0；导出时写 JSON `null`，
+  元信息里单独计数。
+- **TT-007 logprob 模式探测**（`models/provider/openai.rs`）：T=1/T=2 两次探测的 top-2
+  logprob gap 比值区分 `processed`(≈0.5) 与 `raw`(≈1.0)，结论随 chunk 下发并入捕获；
+  `raw` 只可用于评测。`token_id:N` 哨兵逐位置配对，错位时**保留 id、丢弃整段 logprob**
+  并记 `token_logprob_pairing_mismatch`。
+- **TT-008 评测可评分化**（`evals`）：新增 `Evaluation{score,success}` 转录事件，
+  `compute_metrics` 以它为准（无则回退终态）；`EvalMetrics` 增 `score` /
+  `tool_calls_by_name` / `tool_failures_by_name` / `tool_latency_ms_by_name` /
+  `tool_budget`；`SuiteConfig` 有界并发 + 单例超时 + 连续失败熔断；报告渲染套件级
+  「已评分/未评分/平均得分/工具汇总」与用例级工具明细。
+- **TT-009 训练轨迹导出**（`evals/export.rs`、CLI `sinocode trace`）：按 `case_id` 关联
+  侧车文件，逐条 `validate_training_turn` 后写 `<case>.training_trace.jsonl` +
+  `.meta.json`（含 `schema_version`）。**默认脱敏**：密钥扫描 + 邮箱/家目录路径/公网 IP/
+  Bearer 正则，替换后做残留二次扫描，仍残留则直接失败不写盘。关闭需
+  `SINOCODE_ALLOW_UNREDACTED_EXPORT=1`。新增子命令 `trace export|show|status`。
+- **TT-010 安全判定门**（`sandbox/security.rs` + `core/agent/security_gate.rs`）：
+  移植 safeagents 三段式判定链——self-protection（改证据日志）→ 无来源 host（承接
+  provenance 结论）→ 正则信号分级；`GuardPolicy` 新增到 `SandboxConfig`
+  （`security_mode` / `security_block_severity` / `security_journal_dir`）。
+  **默认 `log_only`**：只写 `<SINOCODE_HOME>/security/security_journal.jsonl`、不阻断；
+  切 `enforce` 才硬拒（不弹审批框，避免模型用弹窗把策略判定转成人工兜底）。
+- **接线门禁**：`check-wiring.ps1` 新增 4 条契约（trace 写入/导出/可训练门控/安全判定门），
+  防止「实现了但没接线」。
+
 ## [1.0.592] — 2026-11-22
 
 ### 改进（TT-001~004）：把 harness 变成可观测的一层 —— 借鉴 Hugging Face harness adapters 配方

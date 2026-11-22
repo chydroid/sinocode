@@ -1001,6 +1001,8 @@ impl AnthropicSseStream {
                             .unwrap_or("")
                             .to_string();
                         Some(Ok(ChatStreamChunk {
+                            capture_warnings: Vec::new(),
+                            capture_logprob_mode: None,
                             prompt_token_ids: None,
                             completion_token_ids: None,
                             per_token_logps: None,
@@ -1037,6 +1039,8 @@ impl AnthropicSseStream {
                     "text_delta" => {
                         let text = parsed["delta"]["text"].as_str().unwrap_or("").to_string();
                         Some(Ok(ChatStreamChunk {
+                            capture_warnings: Vec::new(),
+                            capture_logprob_mode: None,
                             prompt_token_ids: None,
                             completion_token_ids: None,
                             per_token_logps: None,
@@ -1062,6 +1066,8 @@ impl AnthropicSseStream {
                             .unwrap_or("")
                             .to_string();
                         Some(Ok(ChatStreamChunk {
+                            capture_warnings: Vec::new(),
+                            capture_logprob_mode: None,
                             prompt_token_ids: None,
                             completion_token_ids: None,
                             per_token_logps: None,
@@ -1092,6 +1098,8 @@ impl AnthropicSseStream {
                             .unwrap_or("")
                             .to_string();
                         Some(Ok(ChatStreamChunk {
+                            capture_warnings: Vec::new(),
+                            capture_logprob_mode: None,
                             prompt_token_ids: None,
                             completion_token_ids: None,
                             per_token_logps: None,
@@ -1122,6 +1130,8 @@ impl AnthropicSseStream {
                             None
                         } else {
                             Some(Ok(ChatStreamChunk {
+                                capture_warnings: Vec::new(),
+                                capture_logprob_mode: None,
                                 prompt_token_ids: None,
                                 completion_token_ids: None,
                                 per_token_logps: None,
@@ -1175,6 +1185,8 @@ impl AnthropicSseStream {
                 }
 
                 Some(Ok(ChatStreamChunk {
+                    capture_warnings: Vec::new(),
+                    capture_logprob_mode: None,
                     prompt_token_ids: None,
                     completion_token_ids: None,
                     per_token_logps: None,

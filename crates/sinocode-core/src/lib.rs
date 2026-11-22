@@ -108,6 +108,7 @@ pub mod token_counter;
 pub mod tool_cooldown;
 pub mod tool_core;
 pub mod tool_intent_log;
+pub mod trace;
 pub mod trajectory;
 pub mod turn_cancel_registry;
 pub mod usage_accounting;

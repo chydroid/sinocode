@@ -349,10 +349,11 @@ pub fn check_tool_host_provenance(
 // -----------------------------------------------------------------------------
 
 /// 捕获级别（OpenEnv `CAPTURE_LEVELS` 的等价档位）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureLevel {
     /// 只有文本与用量，无 token id（默认，兼容所有 provider）
+    #[default]
     Text,
     /// 含 completion token id
     Tokens,
@@ -400,6 +401,58 @@ pub struct TokenCapture {
     /// 捕获质量告警（flag 缺失、长度不匹配等）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+
+    // --- P0 训练数据闭环新增字段（全部带 default，避免破坏反序列化与构造点）---
+    /// 训练树节点 id；为空时落盘用 `session_id:turn_iteration` 生成
+    #[serde(default)]
+    pub node_id: String,
+    /// 训练树父节点 id
+    #[serde(default)]
+    pub parent_node_id: Option<String>,
+    /// 由 `build_loss_mask` 推导或上游提供的 loss mask；空表示未设置
+    #[serde(default)]
+    pub loss_mask: Vec<u8>,
+    /// logprob 来源档位
+    #[serde(default)]
+    pub logprob_mode: LogprobMode,
+    /// 原始请求 JSON（训练复现用），缺省为空对象
+    #[serde(default = "default_json_object")]
+    pub request: serde_json::Value,
+    /// 原始响应 JSON，缺省为空对象
+    #[serde(default = "default_json_object")]
+    pub response: serde_json::Value,
+    /// 附加元数据（如 session_id），缺省为空对象
+    #[serde(default = "default_json_object")]
+    pub metadata: serde_json::Value,
+}
+
+/// serde 缺省：训练 trace 的 JSON 字段用空对象而非 Null。
+fn default_json_object() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+impl Default for TokenCapture {
+    fn default() -> Self {
+        Self {
+            session_id: String::new(),
+            model: String::new(),
+            turn_iteration: 0,
+            capture_level: CaptureLevel::default(),
+            prompt_token_ids: Vec::new(),
+            completion_token_ids: Vec::new(),
+            per_token_logps: Vec::new(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            warnings: Vec::new(),
+            node_id: String::new(),
+            parent_node_id: None,
+            loss_mask: Vec::new(),
+            logprob_mode: LogprobMode::default(),
+            request: default_json_object(),
+            response: default_json_object(),
+            metadata: default_json_object(),
+        }
+    }
 }
 
 impl TokenCapture {
@@ -476,6 +529,209 @@ impl TokenCapture {
             || !self.completion_token_ids.is_empty()
             || !self.per_token_logps.is_empty()
     }
+}
+
+// -----------------------------------------------------------------------------
+// 4. P0 训练数据闭环：TrainingTrace / loss mask / 校验 / 构造
+// -----------------------------------------------------------------------------
+
+/// 训练 trace 的 schema 版本（字段布局变更时递增）。
+pub const TRAINING_TRACE_SCHEMA_VERSION: u32 = 1;
+
+/// logprob 来源档位（对齐 OpenEnv：raw / processed / 未知）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LogprobMode {
+    #[default]
+    Unknown,
+    Processed,
+    Raw,
+}
+
+/// 训练单轮（OpenEnv `TrainingTrace` 里一个 turn 的最小 Rust 投影）。
+///
+/// 与 [`TokenCapture`] 的差别：这里带 `reward` 与 `node_id` 等训练树语义，
+/// 是侧车落盘与下游训练消费的直接单元。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrainingTurn {
+    pub node_id: String,
+    pub parent_node_id: Option<String>,
+    pub prompt_token_ids: Vec<u32>,
+    pub completion_token_ids: Vec<u32>,
+    pub per_token_logps: Vec<f64>,
+    pub loss_mask: Vec<u8>,
+    pub reward: Option<f64>,
+    pub request: serde_json::Value,
+    pub response: serde_json::Value,
+    pub metadata: serde_json::Value,
+}
+
+/// 一条完整训练轨迹（schema_version = 1）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrainingTrace {
+    pub schema_version: u32,
+    pub turns: Vec<TrainingTurn>,
+}
+
+/// 训练 trace 构造 / 校验错误。保留一个 `String` 变体，Display 可读。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TraceError {
+    #[error("{0}")]
+    Message(String),
+}
+
+impl TraceError {
+    fn msg<S: Into<String>>(s: S) -> Self {
+        TraceError::Message(s.into())
+    }
+}
+
+/// 生成 loss mask：prompt 段全 0，completion 段默认全 1。
+///
+/// `usable_completion` 给出逐 token 是否可训练（如 logprob 被拒 / 环境输出
+/// 不可训练的位置置 false），长度必须等于 `completion_len`，否则报错。
+pub fn build_loss_mask(
+    prompt_len: usize,
+    completion_len: usize,
+    usable_completion: Option<&[bool]>,
+) -> Result<Vec<u8>, TraceError> {
+    if let Some(usable) = usable_completion {
+        if usable.len() != completion_len {
+            return Err(TraceError::msg(format!(
+                "usable_completion 长度 {} != completion_len {}",
+                usable.len(),
+                completion_len
+            )));
+        }
+    }
+    let mut mask = Vec::with_capacity(prompt_len + completion_len);
+    mask.resize(prompt_len, 0u8);
+    if let Some(usable) = usable_completion {
+        mask.extend(usable.iter().map(|&usable| if usable { 1u8 } else { 0u8 }));
+    } else {
+        mask.resize(prompt_len + completion_len, 1u8);
+    }
+    Ok(mask)
+}
+
+/// 校验单个训练 turn 的不变量（对齐 OpenEnv）。
+///
+/// 注意：`per_token_logps` 为空**不报错**——capture_level 非 Full 时这是
+/// 合法状态，只是不可训练；仅在非空时要求长度对齐 completion。
+pub fn validate_training_turn(turn: &TrainingTurn) -> Result<(), TraceError> {
+    let prompt_len = turn.prompt_token_ids.len();
+    let completion_len = turn.completion_token_ids.len();
+    let expected_len = prompt_len + completion_len;
+    if turn.loss_mask.len() != expected_len {
+        return Err(TraceError::msg(format!(
+            "node '{}' loss_mask 长度 {} != prompt+completion {}",
+            turn.node_id,
+            turn.loss_mask.len(),
+            expected_len
+        )));
+    }
+    if let Some(idx) = turn.loss_mask.iter().position(|&v| v > 1) {
+        return Err(TraceError::msg(format!(
+            "node '{}' loss_mask[{}] = {} 非法（仅允许 0/1）",
+            turn.node_id, idx, turn.loss_mask[idx]
+        )));
+    }
+    if turn.loss_mask[..prompt_len].iter().any(|&v| v != 0) {
+        return Err(TraceError::msg(format!(
+            "node '{}' prompt 段 loss_mask 必须全 0",
+            turn.node_id
+        )));
+    }
+    if !turn.per_token_logps.is_empty() && turn.per_token_logps.len() != completion_len {
+        return Err(TraceError::msg(format!(
+            "node '{}' per_token_logps 长度 {} != completion_len {}",
+            turn.node_id,
+            turn.per_token_logps.len(),
+            completion_len
+        )));
+    }
+    Ok(())
+}
+
+/// 校验整条轨迹：schema_version = 1、node_id 唯一、每条 turn 合法。
+pub fn validate_training_trace(trace: &TrainingTrace) -> Result<(), TraceError> {
+    if trace.schema_version != TRAINING_TRACE_SCHEMA_VERSION {
+        return Err(TraceError::msg(format!(
+            "schema_version {} != {}",
+            trace.schema_version, TRAINING_TRACE_SCHEMA_VERSION
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    for turn in &trace.turns {
+        if !seen.insert(turn.node_id.as_str()) {
+            return Err(TraceError::msg(format!("重复 node_id: '{}'", turn.node_id)));
+        }
+        validate_training_turn(turn)?;
+    }
+    Ok(())
+}
+
+/// 从一个 token 捕获构造训练 turn。
+///
+/// - `loss_mask` 为空时按 `build_loss_mask(prompt.len, completion.len, None)` 推导；
+/// - `node_id` 为空时用 `session_id:turn_iteration` 生成；
+/// - `reward = None` 原样保留（不 coerced 为 0）；
+/// - request/response/metadata 直接取捕获字段（缺省空对象）。
+pub fn training_turn_from_capture(
+    capture: &TokenCapture,
+    reward: Option<f64>,
+) -> Result<TrainingTurn, TraceError> {
+    let prompt_len = capture.prompt_token_ids.len();
+    let completion_len = capture.completion_token_ids.len();
+    let loss_mask = if capture.loss_mask.is_empty() {
+        build_loss_mask(prompt_len, completion_len, None)?
+    } else {
+        capture.loss_mask.clone()
+    };
+    let node_id = if capture.node_id.is_empty() {
+        format!("{}:{}", capture.session_id, capture.turn_iteration)
+    } else {
+        capture.node_id.clone()
+    };
+    let turn = TrainingTurn {
+        node_id,
+        parent_node_id: capture.parent_node_id.clone(),
+        prompt_token_ids: capture.prompt_token_ids.clone(),
+        completion_token_ids: capture.completion_token_ids.clone(),
+        per_token_logps: capture.per_token_logps.clone(),
+        loss_mask,
+        reward,
+        request: capture.request.clone(),
+        response: capture.response.clone(),
+        metadata: capture.metadata.clone(),
+    };
+    validate_training_turn(&turn)?;
+    Ok(turn)
+}
+
+/// 批量构造训练轨迹。`rewards` 长度必须与 `captures` 一致。
+pub fn build_training_trace(
+    captures: &[TokenCapture],
+    rewards: &[Option<f64>],
+) -> Result<TrainingTrace, TraceError> {
+    if captures.len() != rewards.len() {
+        return Err(TraceError::msg(format!(
+            "captures 长度 {} != rewards 长度 {}",
+            captures.len(),
+            rewards.len()
+        )));
+    }
+    let turns = captures
+        .iter()
+        .zip(rewards.iter())
+        .map(|(capture, reward)| training_turn_from_capture(capture, *reward))
+        .collect::<Result<Vec<_>, _>>()?;
+    let trace = TrainingTrace {
+        schema_version: TRAINING_TRACE_SCHEMA_VERSION,
+        turns,
+    };
+    validate_training_trace(&trace)?;
+    Ok(trace)
 }
 
 // =============================================================================
@@ -605,6 +861,7 @@ mod tests {
             prompt_tokens: 10,
             completion_tokens: 5,
             warnings: vec![],
+            ..Default::default()
         };
         cap.validate();
         assert!(cap.warnings.contains(&"no_prompt_token_ids".to_string()));
@@ -627,6 +884,7 @@ mod tests {
             prompt_tokens: 3,
             completion_tokens: 2,
             warnings: vec![],
+            ..Default::default()
         };
         cap.validate();
         assert!(cap.warnings.is_empty());
@@ -648,6 +906,7 @@ mod tests {
             prompt_tokens: 0,
             completion_tokens: 0,
             warnings: vec![],
+            ..Default::default()
         };
         assert!(!cap.has_engine_data());
         cap.merge_chunk(Some(vec![1, 2, 3]), Some(vec![40]), Some(vec![-0.1]));
@@ -677,6 +936,7 @@ mod tests {
             prompt_tokens: 1,
             completion_tokens: 2,
             warnings: vec![],
+            ..Default::default()
         };
         cap.merge_chunk(None, Some(vec![2]), Some(vec![-0.5]));
         cap.merge_chunk(None, Some(vec![3]), None);
@@ -698,8 +958,209 @@ mod tests {
             prompt_tokens: 1,
             completion_tokens: 2,
             warnings: vec![],
+            ..Default::default()
         };
         cap.validate();
         assert!(cap.warnings.contains(&"logprob_misalign".to_string()));
+    }
+
+    // --- P0 训练数据闭环 ---
+    fn valid_turn(node_id: &str) -> TrainingTurn {
+        TrainingTurn {
+            node_id: node_id.to_string(),
+            parent_node_id: None,
+            prompt_token_ids: vec![1, 2, 3],
+            completion_token_ids: vec![4, 5],
+            per_token_logps: vec![-0.1, -0.2],
+            loss_mask: vec![0, 0, 0, 1, 1],
+            reward: Some(1.0),
+            request: serde_json::json!({}),
+            response: serde_json::json!({}),
+            metadata: serde_json::json!({}),
+        }
+    }
+
+    fn full_capture(session: &str, iteration: usize) -> TokenCapture {
+        TokenCapture {
+            session_id: session.to_string(),
+            model: "m".to_string(),
+            turn_iteration: iteration,
+            capture_level: CaptureLevel::Full,
+            prompt_token_ids: vec![1, 2],
+            completion_token_ids: vec![3, 4, 5],
+            per_token_logps: vec![-0.1, -0.2, -0.3],
+            prompt_tokens: 2,
+            completion_tokens: 3,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn build_loss_mask_normal_partial_and_length_errors() {
+        // 正常：prompt 全 0，completion 全 1
+        let mask = build_loss_mask(3, 2, None).unwrap();
+        assert_eq!(mask, vec![0, 0, 0, 1, 1]);
+        assert_eq!(mask.len(), 5);
+
+        // 部分 0：logprob 被拒 / 环境输出的位置不可训练
+        let mask = build_loss_mask(2, 4, Some(&[true, false, true, false])).unwrap();
+        assert_eq!(mask, vec![0, 0, 1, 0, 1, 0]);
+
+        // 空 prompt / 空 completion 长度仍正确
+        assert_eq!(build_loss_mask(0, 2, None).unwrap(), vec![1, 1]);
+        assert_eq!(build_loss_mask(2, 0, None).unwrap(), vec![0, 0]);
+
+        // 非法 usable 长度（长度错误）
+        let err = build_loss_mask(2, 3, Some(&[true, false])).unwrap_err();
+        assert!(matches!(err, TraceError::Message(_)));
+        assert!(err.to_string().contains("usable_completion"));
+    }
+
+    #[test]
+    fn validate_training_turn_rejects_four_error_classes() {
+        // 1. loss_mask 长度错误
+        let mut t = valid_turn("n");
+        t.loss_mask = vec![0, 0, 0, 1];
+        assert!(validate_training_turn(&t)
+            .unwrap_err()
+            .to_string()
+            .contains("loss_mask 长度"));
+
+        // 2. 非法 mask 值（只能 0/1）
+        let mut t = valid_turn("n");
+        t.loss_mask[4] = 2;
+        assert!(validate_training_turn(&t)
+            .unwrap_err()
+            .to_string()
+            .contains("非法"));
+
+        // 3. prompt 段必须全 0（trainable_prompt）
+        let mut t = valid_turn("n");
+        t.loss_mask[0] = 1;
+        assert!(validate_training_turn(&t)
+            .unwrap_err()
+            .to_string()
+            .contains("prompt 段"));
+
+        // 4. logprob 长度必须对齐 completion
+        let mut t = valid_turn("n");
+        t.per_token_logps = vec![-0.1];
+        assert!(validate_training_turn(&t)
+            .unwrap_err()
+            .to_string()
+            .contains("per_token_logps"));
+
+        // 合法 turn 通过；空 logprob 不 fatal
+        assert!(validate_training_turn(&valid_turn("ok")).is_ok());
+        let mut t = valid_turn("ok");
+        t.per_token_logps.clear();
+        assert!(validate_training_turn(&t).is_ok());
+    }
+
+    #[test]
+    fn training_turn_from_capture_generates_node_id_and_loss_mask() {
+        let cap = full_capture("sess", 7);
+        let turn = training_turn_from_capture(&cap, None).unwrap();
+        assert_eq!(turn.node_id, "sess:7");
+        assert_eq!(turn.loss_mask, vec![0, 0, 1, 1, 1]);
+        assert_eq!(turn.reward, None, "None 不可被 coerced 为 0");
+        assert_eq!(turn.request, serde_json::json!({}));
+
+        // 显式 node_id / loss_mask / reward 优先原样保留
+        let mut cap2 = cap;
+        cap2.node_id = "custom".to_string();
+        cap2.loss_mask = vec![0, 0, 1, 0, 1];
+        cap2.metadata = serde_json::json!({"session_id": "sess"});
+        let turn2 = training_turn_from_capture(&cap2, Some(0.5)).unwrap();
+        assert_eq!(turn2.node_id, "custom");
+        assert_eq!(turn2.loss_mask, vec![0, 0, 1, 0, 1]);
+        assert_eq!(turn2.reward, Some(0.5));
+        assert_eq!(turn2.metadata, cap2.metadata);
+    }
+
+    #[test]
+    fn build_training_trace_checks_uniqueness_and_reward_length() {
+        let cap = full_capture("s", 0);
+        let mut cap2 = cap.clone();
+        cap2.node_id = "node-2".to_string();
+
+        let trace = build_training_trace(&[cap.clone(), cap2], &[Some(1.0), None]).unwrap();
+        assert_eq!(trace.schema_version, TRAINING_TRACE_SCHEMA_VERSION);
+        assert_eq!(trace.turns.len(), 2);
+        assert_eq!(trace.turns[1].reward, None);
+        assert!(validate_training_trace(&trace).is_ok());
+
+        // rewards 长度不等报错
+        assert!(build_training_trace(std::slice::from_ref(&cap), &[]).is_err());
+
+        // 重复 node_id 报错
+        let dup = build_training_trace(&[cap.clone(), cap], &[None, None]);
+        let err = dup.unwrap_err();
+        assert!(err.to_string().contains("重复 node_id"));
+    }
+
+    #[test]
+    fn logprob_mode_defaults_and_serde_rename() {
+        assert_eq!(LogprobMode::default(), LogprobMode::Unknown);
+        assert_eq!(
+            serde_json::to_string(&LogprobMode::Processed).unwrap(),
+            "\"processed\""
+        );
+        assert_eq!(
+            serde_json::to_string(&CaptureLevel::default()).unwrap(),
+            "\"text\""
+        );
+        assert_eq!(TokenCapture::default().capture_level, CaptureLevel::Text);
+        assert_eq!(TokenCapture::default().request, serde_json::json!({}));
+    }
+
+    #[test]
+    fn training_trace_sidecar_roundtrip() {
+        let _lock = crate::test_env_lock();
+        let dir = tempfile::tempdir().expect("创建 tempdir 失败");
+        std::env::set_var("SINOCODE_HOME", dir.path());
+        crate::trace::reset_writers();
+
+        let mut turn = valid_turn("trace-node");
+        turn.metadata = serde_json::json!({"session_id": "trace-session"});
+        crate::trace::record_training_turn(&turn);
+
+        let mut turn2 = valid_turn("trace-node-2");
+        turn2.metadata = serde_json::json!({"session_id": "trace-session"});
+        turn2.reward = None;
+        crate::trace::record_training_turn(&turn2);
+
+        let path = crate::trace::trace_dir().join("trace-session.jsonl");
+        assert!(path.exists(), "trace 侧车文件应存在");
+
+        let turns = crate::trace::read_session("trace-session").unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].node_id, "trace-node");
+        assert_eq!(turns[0].reward, Some(1.0));
+        assert_eq!(turns[0].loss_mask, vec![0, 0, 0, 1, 1]);
+        assert_eq!(turns[1].node_id, "trace-node-2");
+        assert_eq!(turns[1].reward, None);
+
+        // 缺 session_id 走缺省 "default"
+        crate::trace::reset_writers();
+        crate::trace::record_training_turn(&valid_turn("default-node"));
+        assert!(crate::trace::trace_dir().join("default.jsonl").exists());
+
+        // 坏行跳过，已有两行仍可读
+        let mut content = std::fs::read_to_string(&path).unwrap();
+        content.push_str("{\"node_id\":broken\n");
+        std::fs::write(&path, content).unwrap();
+        assert_eq!(
+            crate::trace::read_session("trace-session").unwrap().len(),
+            2
+        );
+
+        // 不存在的会话返回空表
+        assert!(crate::trace::read_session("never-existed")
+            .unwrap()
+            .is_empty());
+
+        crate::trace::reset_writers();
+        std::env::remove_var("SINOCODE_HOME");
     }
 }

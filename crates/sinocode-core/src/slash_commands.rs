@@ -76,6 +76,8 @@ pub enum SlashCommand {
     Test,
     /// 进度仪表盘（/progress）
     Progress,
+    /// 真实 token 捕获与沙箱拦截统计（/capture）
+    Capture,
     /// 消费账本查看（/cost [detail]，无参数显示汇总，detail 显示每 provider 明细）
     ///
     /// 接入 sinocode_models::provider_activity 读取 API，让 record_spend 写入的
@@ -148,6 +150,7 @@ impl SlashCommand {
             "redo" => Self::Redo,
             "verify" | "check" => Self::Verify,
             "progress" | "status" => Self::Progress,
+            "capture" | "trace-capture" => Self::Capture,
             "cost" | "spend" | "spending" => Self::Cost,
             "diagnostics" | "diag" | "check_code" => Self::Diagnostics,
             "compact" | "compress" | "distill_context" => Self::Compact,
@@ -191,6 +194,7 @@ impl SlashCommand {
             Self::Verify => "verify",
             Self::Test => "test",
             Self::Progress => "progress",
+            Self::Capture => "capture",
             Self::Cost => "cost",
             Self::Diagnostics => "diagnostics",
             Self::Compact => "compact",
@@ -232,6 +236,7 @@ impl SlashCommand {
             Self::Verify => "运行质量验证（clippy/test/tsc/doc）",
             Self::Test => "测试驱动修复循环：运行测试→失败→自动修复→重试（/test [max_iterations]）",
             Self::Progress => "显示项目进度仪表盘",
+            Self::Capture => "查看真实 token 捕获与沙箱拦截统计（/capture）",
             Self::Cost => "查看跨 provider 消费账本（/cost [detail] 显示明细）",
             Self::Diagnostics => "运行代码诊断检查（check_code 工具）",
             Self::Compact => "手动压缩当前会话上下文",
@@ -273,6 +278,7 @@ impl SlashCommand {
             Self::Verify,
             Self::Test,
             Self::Progress,
+            Self::Capture,
             Self::Cost,
             Self::Diagnostics,
             Self::Compact,
@@ -357,6 +363,10 @@ pub fn build_prompt(
         SlashCommand::Verify => build_verify_prompt(args),
         SlashCommand::Test => build_test_prompt(args),
         SlashCommand::Progress => build_progress_prompt(args),
+        SlashCommand::Capture => (
+            "查看当前会话的真实 token 捕获与沙箱拦截统计。".to_string(),
+            vec![],
+        ),
         SlashCommand::Cost => build_cost_prompt(args),
         SlashCommand::Diagnostics => build_diagnostics_prompt(args),
         SlashCommand::Compact => build_compact_prompt(args),
@@ -1143,6 +1153,7 @@ pub fn list_commands() -> Vec<(SlashCommand, &'static str)> {
                     "测试驱动修复循环（运行测试→失败→修复→重试；GUI 端为单次修复提示）"
                 }
                 SlashCommand::Progress => "进度仪表盘",
+                SlashCommand::Capture => "查看真实 token 捕获与沙箱拦截统计",
                 SlashCommand::Cost => "查看跨 provider 消费账本",
                 SlashCommand::Diagnostics => "代码诊断",
                 SlashCommand::Compact => "上下文压缩",
@@ -1204,6 +1215,7 @@ pub fn list_commands_with_category() -> Vec<CommandInfo> {
                 SlashCommand::Verify
                 | SlashCommand::Test
                 | SlashCommand::Progress
+                | SlashCommand::Capture
                 | SlashCommand::Cost
                 | SlashCommand::Diagnostics => "workflow",
                 SlashCommand::Compact => "utility",
@@ -1564,8 +1576,8 @@ mod tests {
     #[test]
     fn test_builtin_commands() {
         let cmds = SlashCommand::builtin_commands();
-        // 30 个既有命令 + P4 的 branch/tree/checkout/context-edit
-        assert_eq!(cmds.len(), 34);
+        // 30 个既有命令 + P4 的 branch/tree/checkout/context-edit + P0 的 capture
+        assert_eq!(cmds.len(), 35);
         assert!(cmds.contains(&SlashCommand::Tests));
         assert!(cmds.contains(&SlashCommand::Docs));
         assert!(cmds.contains(&SlashCommand::Fix));
@@ -1674,8 +1686,8 @@ mod tests {
     #[test]
     fn test_list_commands() {
         let cmds = list_commands();
-        // 30 个既有命令 + P4 的 branch/tree/checkout/context-edit
-        assert_eq!(cmds.len(), 34);
+        // 30 个既有命令 + P4 的 branch/tree/checkout/context-edit + P0 的 capture
+        assert_eq!(cmds.len(), 35);
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Tests));
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Clear));
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Save));
@@ -1801,7 +1813,7 @@ mod tests {
         assert!(cmds.contains(&SlashCommand::Tree));
         assert!(cmds.contains(&SlashCommand::Checkout));
         assert!(cmds.contains(&SlashCommand::ContextEdit));
-        assert_eq!(cmds.len(), 34);
+        assert_eq!(cmds.len(), 35);
     }
 
     #[test]

@@ -3360,6 +3360,7 @@ mod persistence_effort;
 mod review;
 mod run_loop;
 mod run_single;
+mod security_gate;
 mod state_machine;
 mod step_decide;
 mod step_infer;

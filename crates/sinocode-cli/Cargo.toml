@@ -77,6 +77,8 @@ sinocode-models = { workspace = true }
 sinocode-tools = { workspace = true }
 sinocode-sandbox = { workspace = true }
 sinocode-plugins = { workspace = true }
+# 训练轨迹导出（`sinocode trace export`）：复用 evals 的脱敏与校验逻辑
+sinocode-evals = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }

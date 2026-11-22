@@ -38,6 +38,8 @@ impl ModelProvider for FakeThinkingProvider {
     ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
     {
         let thinking_chunk = ChatStreamChunk {
+            capture_warnings: Vec::new(),
+            capture_logprob_mode: None,
             prompt_token_ids: None,
             completion_token_ids: None,
             per_token_logps: None,
@@ -57,6 +59,8 @@ impl ModelProvider for FakeThinkingProvider {
             thinking_signature: None,
         };
         let content_chunk = ChatStreamChunk {
+            capture_warnings: Vec::new(),
+            capture_logprob_mode: None,
             prompt_token_ids: None,
             completion_token_ids: None,
             per_token_logps: None,
@@ -108,6 +112,8 @@ impl ModelProvider for EmptyContentDeltaProvider {
     ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
     {
         let mk = |thinking: Option<&str>, content: Option<&str>| ChatStreamChunk {
+            capture_warnings: Vec::new(),
+            capture_logprob_mode: None,
             prompt_token_ids: None,
             completion_token_ids: None,
             per_token_logps: None,
@@ -2973,6 +2979,8 @@ impl ModelProvider for FlakyStreamProvider {
             return Err(ModelError::ApiError("模拟流创建失败".into()));
         }
         let chunk = ChatStreamChunk {
+            capture_warnings: Vec::new(),
+            capture_logprob_mode: None,
             prompt_token_ids: None,
             completion_token_ids: None,
             per_token_logps: None,
@@ -3081,6 +3089,8 @@ impl ModelProvider for MidStreamErrProvider {
     ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
     {
         let ok_chunk = ChatStreamChunk {
+            capture_warnings: Vec::new(),
+            capture_logprob_mode: None,
             prompt_token_ids: None,
             completion_token_ids: None,
             per_token_logps: None,
@@ -4574,6 +4584,8 @@ impl ModelProvider for RecordingProvider {
     {
         *self.seen.lock().unwrap() = Some(request.model);
         let chunk = ChatStreamChunk {
+            capture_warnings: Vec::new(),
+            capture_logprob_mode: None,
             prompt_token_ids: None,
             completion_token_ids: None,
             per_token_logps: None,

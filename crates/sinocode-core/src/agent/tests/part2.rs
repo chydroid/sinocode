@@ -1375,6 +1375,8 @@ async fn test_collect_stream_marks_interrupted_on_clean_end_without_finish_reaso
 
     fn text_chunk(content: &str, finish_reason: Option<&str>) -> ChatStreamChunk {
         ChatStreamChunk {
+            capture_warnings: Vec::new(),
+            capture_logprob_mode: None,
             prompt_token_ids: None,
             completion_token_ids: None,
             per_token_logps: None,
@@ -1397,6 +1399,8 @@ async fn test_collect_stream_marks_interrupted_on_clean_end_without_finish_reaso
 
     fn tool_call_chunk() -> ChatStreamChunk {
         ChatStreamChunk {
+            capture_warnings: Vec::new(),
+            capture_logprob_mode: None,
             prompt_token_ids: None,
             completion_token_ids: None,
             per_token_logps: None,
@@ -1485,6 +1489,8 @@ async fn test_collect_stream_marks_truncated_tool_arguments_as_batch_fail() {
 
     fn tc_chunk(args: &str, finish_reason: Option<&str>) -> ChatStreamChunk {
         ChatStreamChunk {
+            capture_warnings: Vec::new(),
+            capture_logprob_mode: None,
             prompt_token_ids: None,
             completion_token_ids: None,
             per_token_logps: None,
@@ -1592,6 +1598,8 @@ async fn test_collect_stream_fails_empty_required_args_for_deferred_tools() {
 
     fn tc_chunk(name: &str, args: &str) -> ChatStreamChunk {
         ChatStreamChunk {
+            capture_warnings: Vec::new(),
+            capture_logprob_mode: None,
             prompt_token_ids: None,
             completion_token_ids: None,
             per_token_logps: None,
@@ -6285,6 +6293,8 @@ impl ModelProvider for TokenIdStreamProvider {
     ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
     {
         let content_chunk = ChatStreamChunk {
+            capture_warnings: Vec::new(),
+            capture_logprob_mode: None,
             prompt_token_ids: Some(vec![1, 2, 3]),
             completion_token_ids: Some(vec![40]),
             per_token_logps: Some(vec![-0.1]),
@@ -6304,6 +6314,8 @@ impl ModelProvider for TokenIdStreamProvider {
             thinking_signature: None,
         };
         let tail_chunk = ChatStreamChunk {
+            capture_warnings: Vec::new(),
+            capture_logprob_mode: None,
             prompt_token_ids: None,
             completion_token_ids: Some(vec![50]),
             per_token_logps: Some(vec![-0.2]),
@@ -6324,6 +6336,8 @@ impl ModelProvider for TokenIdStreamProvider {
         };
         // 收尾块：只有 usage，无任何 token id（OpenAI include_usage 形态）
         let usage_chunk = ChatStreamChunk {
+            capture_warnings: Vec::new(),
+            capture_logprob_mode: None,
             prompt_token_ids: None,
             completion_token_ids: None,
             per_token_logps: None,

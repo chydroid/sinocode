@@ -586,6 +586,23 @@ pub struct SandboxConfig {
     /// 是否严格模式（所有操作需显式授权）
     #[serde(default = "default_strict_mode")]
     pub strict_mode: bool,
+
+    /// 安全判定模式（safeagents 三段式判定链）
+    ///
+    /// - `log_only`（默认）：只把非 Passed 的判定写进证据日志，不阻断工具调用；
+    /// - `enforce`：命中阻断阈值 / 无来源 host / self-protection 时硬拒。
+    ///
+    /// 默认 `log_only` 是有意的：新规则先观测一段时间确认误报率，再显式切换。
+    #[serde(default)]
+    pub security_mode: sinocode_sandbox::security::SecurityMode,
+
+    /// 判定为阻断的最低严重级别（仅 `enforce` 模式生效）
+    #[serde(default = "default_security_block_severity")]
+    pub security_block_severity: sinocode_sandbox::security::Severity,
+
+    /// 安全证据日志目录（缺省 `<SINOCODE_HOME>/security`）
+    #[serde(default)]
+    pub security_journal_dir: Option<String>,
 }
 
 impl Default for SandboxConfig {
@@ -593,8 +610,15 @@ impl Default for SandboxConfig {
         Self {
             network_enabled: default_network_enabled(),
             strict_mode: default_strict_mode(),
+            security_mode: sinocode_sandbox::security::SecurityMode::LogOnly,
+            security_block_severity: default_security_block_severity(),
+            security_journal_dir: None,
         }
     }
+}
+
+fn default_security_block_severity() -> sinocode_sandbox::security::Severity {
+    sinocode_sandbox::security::Severity::High
 }
 
 /// 服务器配置

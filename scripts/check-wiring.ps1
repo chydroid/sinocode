@@ -429,6 +429,27 @@ $contracts = @(
         # TT-003（extra_body 透传）：配置注入 + provider 请求体合并两处
         id = 'extra-body-passthrough'; needle = 'extra_body_json'; minFiles = 2
         note = 'extra_body 必须经 config 注入 extra、provider 合并进请求体；缺一处则 LoRA adapter 配置静默失效'
+    },
+    @{
+        # P0 训练数据闭环：侧车写入必须在两条推理路径上都存在
+        id = 'training-trace-write'; needle = 'record_training_turn('; minFiles = 3
+        note = 'trace.rs 定义 + stream_inference（主循环）与 run_single（子代理）两处真实写入；缺任一路径则该路径的训练样本静默丢失，导出时表现为「跑过但没有样本」'
+    },
+    @{
+        # P0 导出：定义 + CLI 生产入口
+        id = 'training-trace-export'; needle = 'export_training_traces('; minFiles = 2
+        note = 'export.rs 定义 + CLI `sinocode trace export` 调用；只有 example 不算接线（example 不进发布产物，用户拿不到）'
+    },
+    @{
+        # P0 可训练门控：不可训练的捕获不得落盘
+        # 定义行是 `fn is_trainable(&self)`，不带括号调用形式，所以这里按 2 处调用点计。
+        id = 'training-trace-trainable-gate'; needle = 'is_trainable()'; minFiles = 2
+        note = 'stream_inference 与 run_single 的落盘前判定；漏判会把「无 token id / logprob 错位」的样本写进训练集'
+    },
+    @{
+        # P1 安全判定门：定义 + 工具预检真实调用
+        id = 'security-gate-wired'; needle = 'security_gate::runtime()'; minFiles = 1
+        note = 'sandbox/security.rs 的判定链必须在 core 工具预检（check_sandbox_guard）里真实调用；只定义不接线等于安全能力不存在'
     }
 )
 

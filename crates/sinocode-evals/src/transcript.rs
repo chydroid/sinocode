@@ -58,6 +58,9 @@ pub enum TranscriptEventKind {
     Done { output: String },
     /// Agent 报错结束
     Error { message: String },
+    /// 评估器给出的最终评分（P0：None 表示 unscored，不可 coerced 为 0）。
+    /// 事件化写入保证 JSONL 重放后指标一致。
+    Evaluation { score: Option<f64>, success: bool },
 }
 
 impl TranscriptEventKind {
@@ -155,6 +158,17 @@ impl Transcript {
         )
     }
 
+    /// 追加评估结论（event 化保证 JSONL 重放后评分类指标一致）。
+    pub fn record_evaluation(&mut self, score: Option<f64>, success: bool) {
+        let seq = self.events.len() as u64;
+        let elapsed_ms = self.events.last().map(|e| e.elapsed_ms).unwrap_or(0);
+        self.events.push(TranscriptEvent {
+            seq,
+            elapsed_ms,
+            kind: TranscriptEventKind::Evaluation { score, success },
+        });
+    }
+
     /// 从转录事件复算指标（重放契约的核心）
     pub fn metrics(&self) -> crate::metrics::EvalMetrics {
         compute_metrics(self)
@@ -215,6 +229,15 @@ impl TranscriptRecorder {
                 kind,
             });
         }
+    }
+
+    /// 记录评估结论（runner 在断言求值后调用）。
+    pub fn record_evaluation(&mut self, score: Option<f64>, success: bool) {
+        self.events.push(TranscriptEvent {
+            seq: self.events.len() as u64,
+            elapsed_ms: self.start.elapsed().as_millis() as u64,
+            kind: TranscriptEventKind::Evaluation { score, success },
+        });
     }
 
     pub fn finish(self) -> Transcript {

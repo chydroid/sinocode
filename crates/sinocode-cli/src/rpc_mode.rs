@@ -381,6 +381,8 @@ mod tests {
             match step {
                 Some(ScriptedStep::Turn { text }) => {
                     let chunk = ChatStreamChunk {
+                        capture_warnings: Vec::new(),
+                        capture_logprob_mode: None,
                         prompt_token_ids: None,
                         completion_token_ids: None,
                         per_token_logps: None,

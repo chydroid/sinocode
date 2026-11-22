@@ -16,6 +16,7 @@ pub mod error;
 pub mod guard;
 pub mod os_sandbox;
 pub mod permission;
+pub mod security;
 
 pub use approval_queue::{ApprovalQueue, QueueEntry};
 pub use audit::{AuditEntry, AuditFilter, AuditLogger, DenyStats};
@@ -28,4 +29,8 @@ pub use os_sandbox::{
 pub use permission::{
     ActionTier, ApprovalResult, OperationRequest, OperationType, Permission, PermissionManager,
     PermissionNotifier, PermissionRequest, PermissionResult, RiskLevel,
+};
+pub use security::{
+    evaluate_call, redact, GuardPolicy, Rule, RuleSet, SecurityJournal, SecurityMode,
+    SecurityObservation, Severity, Signal, Verdict,
 };

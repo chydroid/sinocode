@@ -4,6 +4,27 @@
 
 use super::*;
 
+/// 引擎 logprob 模式（OpenEnv Harbor 启动探测的三态结论）。
+///
+/// `processed` 是 GRPO 重要性比需要的「采样分布 logprob」；`raw` 是
+/// temperature/top-p 之前的值，看起来完整但训练语义是错的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineLogprobMode {
+    Unknown,
+    Processed,
+    Raw,
+}
+
+impl EngineLogprobMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Processed => "processed",
+            Self::Raw => "raw",
+        }
+    }
+}
+
 /// OpenAI API 提供商
 ///
 /// 支持 OpenAI 的 Chat Completions API 和 Responses API。
@@ -28,6 +49,9 @@ pub struct OpenAiProvider {
     /// 结构化输出能力档位（构造时按端点声明；`chat`/`chat_stream` 入口据此
     /// 显式拒绝越档请求，`build_request_body` 只在档位覆盖时写 `response_format`）。
     structured_output_support: crate::structured_output::StructuredOutputSupport,
+
+    /// logprob 模式探测结果缓存：仅在请求显式开启 token 捕获时惰性探测一次。
+    logprob_mode: tokio::sync::OnceCell<EngineLogprobMode>,
 }
 
 impl OpenAiProvider {
@@ -378,6 +402,7 @@ impl OpenAiProvider {
             client,
             default_headers: headers,
             stream_options_ok: AtomicBool::new(true),
+            logprob_mode: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -464,6 +489,21 @@ impl ModelProvider for OpenAiProvider {
         // 条件性构建请求体（与 chat() 共用同一构造器：缓存路由键等字段不会
         // 因流式/非流式而分叉）。
         let mut body = self.build_request_body(&request, true);
+
+        // OpenEnv 配方：开启 token 捕获时先探测服务端 logprob 模式，
+        // 结果随每个 chunk 下传，训练侧据此拒绝 raw logprob 样本。
+        let capture_mode = if self.capture_enabled() {
+            let mode = self.logprob_mode().await;
+            if mode == EngineLogprobMode::Raw {
+                tracing::warn!(
+                    target: "harness.capture",
+                    "服务端返回 raw logprob（未配置 --logprobs-mode processed_logprobs）；该轨迹只能用于评测，不可用于训练"
+                );
+            }
+            Some(mode)
+        } else {
+            None
+        };
 
         tracing::debug!(
             "OpenAI API 流式请求 URL={} base={} tools={}",
@@ -574,7 +614,16 @@ impl ModelProvider for OpenAiProvider {
         let byte_stream = response.bytes_stream().boxed();
         let sse_stream = OpenAiSseStream::new(byte_stream);
 
-        Ok(Box::new(sse_stream))
+        if let Some(mode) = capture_mode {
+            Ok(Box::new(sse_stream.map(move |item| {
+                item.map(|mut chunk| {
+                    chunk.capture_logprob_mode = Some(mode.as_str().to_string());
+                    chunk
+                })
+            })))
+        } else {
+            Ok(Box::new(sse_stream))
+        }
     }
 
     fn provider_type(&self) -> ProviderType {
@@ -625,6 +674,134 @@ impl ModelProvider for OpenAiProvider {
 }
 
 impl OpenAiProvider {
+    /// 用户是否显式开启了引擎 token id 捕获（LoRA/torch 配方所需）。
+    pub fn capture_enabled(&self) -> bool {
+        self.config
+            .extra
+            .get("extra_body_json")
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .and_then(|v| v.get("return_token_ids").and_then(|b| b.as_bool()))
+            .unwrap_or(false)
+    }
+
+    /// 从一次探测响应中取 top-2 logprob 差值。
+    fn top2_logprob_gap(value: &serde_json::Value) -> Option<f64> {
+        let content = value
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("logprobs"))
+            .and_then(|l| l.get("content"))
+            .and_then(|c| c.as_array())?;
+        let mut values: Vec<f64> = content
+            .iter()
+            .filter_map(|e| e.get("logprob").and_then(|v| v.as_f64()))
+            .collect();
+        if values.len() < 2 {
+            return None;
+        }
+        values.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        Some(values[0] - values[1])
+    }
+
+    /// 根据 T=1/T=2 的 top-2 gap 判定 logprob 模式。
+    ///
+    /// processed logprob 是 `logsoftmax(logits/T)`，gap 随 1/T 缩放；
+    /// raw logprob 与 temperature 无关，gap 基本不变。
+    pub fn classify_logprob_mode(gap_t1: f64, gap_t2: f64) -> EngineLogprobMode {
+        if gap_t1 <= 0.0 || gap_t2 <= 0.0 {
+            return EngineLogprobMode::Unknown;
+        }
+        let ratio = gap_t2 / gap_t1;
+        if (ratio - 0.5).abs() < 0.15 {
+            EngineLogprobMode::Processed
+        } else if (ratio - 1.0).abs() < 0.02 {
+            EngineLogprobMode::Raw
+        } else {
+            EngineLogprobMode::Unknown
+        }
+    }
+
+    /// 发起两次非流式探测，返回探测出的 logprob 模式。
+    async fn probe_logprob_mode(&self) -> ModelResult<EngineLogprobMode> {
+        let url = format!(
+            "{}/chat/completions",
+            self.config.base_url.trim_end_matches('/')
+        );
+        let mut gaps = Vec::with_capacity(2);
+        for temperature in [1.0_f64, 2.0_f64] {
+            let mut body = serde_json::json!({
+                "model": self.config.default_model,
+                "messages": [{"role": "user", "content": "x"}],
+                "max_tokens": 4,
+                "temperature": temperature,
+                "logprobs": true,
+                "stream": false,
+            });
+            if let Some(extra) = self.config.extra.get("extra_body_json") {
+                if let Ok(serde_json::Value::Object(map)) =
+                    serde_json::from_str::<serde_json::Value>(extra)
+                {
+                    if let Some(obj) = body.as_object_mut() {
+                        for (k, v) in map {
+                            if k != "model" && k != "messages" {
+                                obj.entry(k.clone()).or_insert(v);
+                            }
+                        }
+                    }
+                }
+            }
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
+                request_with_retry(
+                    &self.client,
+                    &self.default_headers,
+                    self.client.post(&url).json(&body),
+                    1,
+                    false,
+                    None,
+                ),
+            )
+            .await
+            .map_err(|_| ModelError::TimeoutError("logprob 模式探测超时".to_string()))??;
+            if !response.status().is_success() {
+                return Err(ModelError::ApiError(format!(
+                    "logprob 模式探测返回 HTTP {}",
+                    response.status()
+                )));
+            }
+            let value: serde_json::Value = tokio::time::timeout(
+                std::time::Duration::from_secs(BODY_READ_TIMEOUT_SECS),
+                response.json(),
+            )
+            .await
+            .map_err(|_| ModelError::TimeoutError("logprob 探测响应读取超时".to_string()))?
+            .map_err(ModelError::HttpError)?;
+            gaps.push(Self::top2_logprob_gap(&value).ok_or_else(|| {
+                ModelError::ApiError("logprob 探测响应缺少至少两个 logprob".to_string())
+            })?);
+        }
+        Ok(Self::classify_logprob_mode(gaps[0], gaps[1]))
+    }
+
+    /// 惰性执行并缓存探测结果；失败一律降级 Unknown，不阻断正常推理。
+    pub async fn logprob_mode(&self) -> EngineLogprobMode {
+        if let Some(mode) = self.logprob_mode.get() {
+            return *mode;
+        }
+        match self
+            .logprob_mode
+            .get_or_try_init(|| self.probe_logprob_mode())
+            .await
+        {
+            Ok(mode) => *mode,
+            Err(e) => {
+                tracing::warn!("logprob 模式探测失败，降级为 unknown: {e}");
+                EngineLogprobMode::Unknown
+            }
+        }
+    }
+
     /// 拉取 `GET /models`，一次解析出模型名与推理能力声明。
     /// 解析规则见 [`parse_catalog_capabilities`]。
     async fn fetch_models_catalog(&self) -> ModelResult<(Vec<String>, Vec<String>)> {
@@ -835,19 +1012,48 @@ fn capture_engine_token_ids(value: &serde_json::Value, chunk: &mut ChatStreamChu
                 chunk.completion_token_ids = Some(parsed);
             }
         }
-        // logprobs.content[].logprob，仅在带 token id 通道时才有训练意义
-        if chunk.completion_token_ids.is_some() {
-            if let Some(logps) = first
-                .get("logprobs")
-                .and_then(|l| l.get("content"))
-                .and_then(|c| c.as_array())
-            {
-                let parsed: Vec<f64> = logps
-                    .iter()
-                    .filter_map(|e| e.get("logprob").and_then(|v| v.as_f64()))
-                    .collect();
-                if !parsed.is_empty() {
-                    chunk.per_token_logps = Some(parsed);
+        // logprobs.content[].logprob + `"token_id:N"` 哨兵逐位置配对。
+        // OpenEnv `_pairing_mismatch` 的教训：只看长度无法发现 token 通道与
+        // logprob 通道错位；错位时必须保留 id 作 context，丢弃整段 logprob。
+        if let Some(entries) = first
+            .get("logprobs")
+            .and_then(|l| l.get("content"))
+            .and_then(|c| c.as_array())
+        {
+            let mut parsed_logps = Vec::with_capacity(entries.len());
+            let mut sentinel_ids = Vec::with_capacity(entries.len());
+            let mut sentinel_count = 0usize;
+            for entry in entries {
+                if let Some(lp) = entry.get("logprob").and_then(|v| v.as_f64()) {
+                    parsed_logps.push(lp);
+                }
+                let token = entry.get("token").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(rest) = token.strip_prefix("token_id:") {
+                    sentinel_count += 1;
+                    sentinel_ids.push(rest.parse::<u32>().ok());
+                } else {
+                    sentinel_ids.push(None);
+                }
+            }
+            if chunk.completion_token_ids.is_none() && sentinel_count == entries.len() {
+                let ids: Vec<u32> = sentinel_ids.iter().filter_map(|v| *v).collect();
+                if ids.len() == entries.len() {
+                    chunk.completion_token_ids = Some(ids);
+                }
+            }
+            if let Some(ids) = &chunk.completion_token_ids {
+                let mismatched = entries.len() == ids.len()
+                    && sentinel_count == entries.len()
+                    && sentinel_ids
+                        .iter()
+                        .zip(ids.iter())
+                        .any(|(sentinel, id)| sentinel.is_some_and(|s| s != *id));
+                if mismatched {
+                    chunk
+                        .capture_warnings
+                        .push("token_logprob_pairing_mismatch".to_string());
+                } else if !parsed_logps.is_empty() {
+                    chunk.per_token_logps = Some(parsed_logps);
                 }
             }
         }
@@ -1796,6 +2002,8 @@ mod tests {
             "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
         });
         let mut chunk = ChatStreamChunk {
+            capture_warnings: Vec::new(),
+            capture_logprob_mode: None,
             prompt_token_ids: None,
             completion_token_ids: None,
             per_token_logps: None,
@@ -1825,5 +2033,44 @@ mod tests {
         assert!(chunk.prompt_token_ids.is_none());
         assert!(chunk.completion_token_ids.is_none());
         assert!(chunk.per_token_logps.is_none());
+    }
+
+    #[test]
+    fn logprob_mode_probe_distinguishes_processed_from_raw() {
+        assert_eq!(
+            OpenAiProvider::classify_logprob_mode(6.75, 3.375),
+            EngineLogprobMode::Processed
+        );
+        assert_eq!(
+            OpenAiProvider::classify_logprob_mode(6.75, 6.75),
+            EngineLogprobMode::Raw
+        );
+        assert_eq!(
+            OpenAiProvider::classify_logprob_mode(0.0, 0.0),
+            EngineLogprobMode::Unknown
+        );
+    }
+
+    #[test]
+    fn capture_drops_logprobs_on_token_sentinel_mismatch() {
+        let json = serde_json::json!({
+            "choices": [{
+                "token_ids": [40, 50],
+                "logprobs": {"content": [
+                    {"token": "token_id:40", "logprob": -0.1},
+                    {"token": "token_id:999", "logprob": -0.25}
+                ]}
+            }]
+        });
+        let mut chunk: ChatStreamChunk = serde_json::from_value(serde_json::json!({
+            "id": "x", "model": "m", "choices": [{"index": 0, "delta": {"content": "hi"}}]
+        }))
+        .unwrap();
+        capture_engine_token_ids(&json, &mut chunk);
+        assert_eq!(chunk.completion_token_ids, Some(vec![40, 50]));
+        assert!(chunk.per_token_logps.is_none(), "错位 logprob 必须丢弃");
+        assert!(chunk
+            .capture_warnings
+            .contains(&"token_logprob_pairing_mismatch".to_string()));
     }
 }

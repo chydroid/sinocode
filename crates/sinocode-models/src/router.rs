@@ -3471,6 +3471,8 @@ mod direct_call_prefix_tests {
             }
             self.seen.lock().unwrap().push(request.model.clone());
             let chunk = ChatStreamChunk {
+                capture_warnings: Vec::new(),
+                capture_logprob_mode: None,
                 prompt_token_ids: None,
                 completion_token_ids: None,
                 per_token_logps: None,

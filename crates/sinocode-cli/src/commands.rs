@@ -2169,3 +2169,184 @@ pub(crate) fn handle_tools() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// 处理训练轨迹子命令（`sinocode trace ...`）
+///
+/// 采集侧（`SINOCODE_TRACE_FULL=1`）把每轮完整 token 轨迹写到
+/// `<SINOCODE_HOME>/trace/<session>.jsonl`；本命令负责查看与导出，
+/// 导出默认脱敏，`reward` 为 null 表示未评分（不是 0 分）。
+pub(crate) async fn handle_trace(action: TraceAction) -> anyhow::Result<()> {
+    match action {
+        TraceAction::Export {
+            report,
+            out_dir,
+            no_redact,
+        } => {
+            let path = std::path::PathBuf::from(&report);
+            let content = match std::fs::read_to_string(&path) {
+                Ok(c) => c,
+                Err(e) => {
+                    println!("[错误] 读取报告失败 {}: {}", path.display(), e);
+                    return Ok(());
+                }
+            };
+            let parsed: sinocode_evals::metrics::EvalReport = match serde_json::from_str(&content) {
+                Ok(r) => r,
+                Err(e) => {
+                    println!("[错误] 报告不是合法的 EvalReport JSON: {}", e);
+                    return Ok(());
+                }
+            };
+            if out_dir.is_empty() {
+                println!("[错误] 输出目录不能为空");
+                return Ok(());
+            }
+            if no_redact && std::env::var("SINOCODE_ALLOW_UNREDACTED_EXPORT").as_deref() != Ok("1")
+            {
+                println!("[拒绝] 未脱敏导出需显式设置 SINOCODE_ALLOW_UNREDACTED_EXPORT=1");
+                return Ok(());
+            }
+            if !trace_capture_enabled() {
+                println!(
+                    "[提示] 未检测到 SINOCODE_TRACE_FULL=1：本次运行的评测可能没有落盘全量轨迹，\
+                     报告里多数 case 会被跳过。"
+                );
+            }
+            let options = sinocode_evals::export::ExportOptions {
+                out_dir: std::path::PathBuf::from(&out_dir),
+                redact: !no_redact,
+            };
+            match sinocode_evals::export::export_training_traces(&parsed, &options) {
+                Ok(summary) => {
+                    println!("📦 训练轨迹导出完成");
+                    println!("   输出目录: {}", out_dir);
+                    println!("   文件数:   {}", summary.files);
+                    println!("   样本轮数: {}", summary.turns);
+                    println!("   脱敏替换: {}", summary.redactions);
+                    println!("   未评分:   {}", summary.unscored);
+                    println!("   跳过非法: {}", summary.skipped_invalid);
+                    if summary.files == 0 {
+                        println!();
+                        println!(
+                            "提示：没有可导出的轨迹。确认评测时已设置 SINOCODE_TRACE_FULL=1，\
+                             且 provider 已开启 return_token_ids。"
+                        );
+                    }
+                }
+                Err(e) => println!("[错误] 导出失败: {:#}", e),
+            }
+        }
+        TraceAction::Show {
+            session,
+            limit,
+            json,
+        } => {
+            let turns = match sinocode_core::trace::read_session(&session) {
+                Ok(t) => t,
+                Err(e) => {
+                    println!("[错误] 读取会话轨迹失败 {}: {}", session, e);
+                    return Ok(());
+                }
+            };
+            if turns.is_empty() {
+                println!("📭 会话 {} 暂无训练轨迹", session);
+                println!("   目录: {}", sinocode_core::trace::trace_dir().display());
+                if !trace_capture_enabled() {
+                    println!("   采集开关: 未开启（需 SINOCODE_TRACE_FULL=1）");
+                }
+                return Ok(());
+            }
+            let start = if limit == 0 || limit >= turns.len() {
+                0
+            } else {
+                turns.len() - limit
+            };
+            let shown = &turns[start..];
+            if json {
+                for turn in shown {
+                    match serde_json::to_string(turn) {
+                        Ok(line) => println!("{}", line),
+                        Err(e) => println!("[错误] 序列化失败: {}", e),
+                    }
+                }
+                return Ok(());
+            }
+            println!(
+                "🧪 会话 {} 训练轨迹（共 {} 轮，显示 {} 轮）",
+                session,
+                turns.len(),
+                shown.len()
+            );
+            println!(
+                "{:<40} {:>8} {:>8} {:>9} {:>10} {:>8}",
+                "node_id", "prompt", "compl", "logprobs", "loss_mask", "reward"
+            );
+            println!("{}", "─".repeat(90));
+            for turn in shown {
+                let mask_on = turn.loss_mask.iter().filter(|v| **v == 1).count();
+                let reward = match turn.reward {
+                    Some(r) => format!("{:.4}", r),
+                    None => "null".to_string(),
+                };
+                println!(
+                    "{:<40} {:>8} {:>8} {:>9} {:>10} {:>8}",
+                    truncate_cell(&turn.node_id, 40),
+                    turn.prompt_token_ids.len(),
+                    turn.completion_token_ids.len(),
+                    turn.per_token_logps.len(),
+                    mask_on,
+                    reward
+                );
+            }
+        }
+        TraceAction::Status => {
+            println!("🔍 训练轨迹状态");
+            println!(
+                "   采集开关: {}",
+                if trace_capture_enabled() {
+                    "已开启（SINOCODE_TRACE_FULL=1）"
+                } else {
+                    "未开启（需 SINOCODE_TRACE_FULL=1）"
+                }
+            );
+            let dir = sinocode_core::trace::trace_dir();
+            println!("   目录:     {}", dir.display());
+            match std::fs::read_dir(&dir) {
+                Ok(entries) => {
+                    let files: Vec<_> = entries
+                        .filter_map(|e| e.ok())
+                        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("jsonl"))
+                        .collect();
+                    println!("   会话文件: {} 个", files.len());
+                    for f in files.iter().take(20) {
+                        let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+                        println!("     - {} ({} B)", f.file_name().to_string_lossy(), size);
+                    }
+                    if files.len() > 20 {
+                        println!("     ... 另有 {} 个", files.len() - 20);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    println!("   会话文件: 0 个（目录尚未创建）");
+                }
+                Err(e) => println!("[错误] 读取目录失败: {}", e),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 采集开关：与 stream_inference / run_single 的判定口径保持一致。
+fn trace_capture_enabled() -> bool {
+    std::env::var("SINOCODE_TRACE_FULL").as_deref() == Ok("1")
+}
+
+/// 表格单元格按字符数截断，避免中文/长 id 撑破列宽。
+fn truncate_cell(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max.saturating_sub(1)).collect();
+    format!("{head}…")
+}

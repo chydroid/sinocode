@@ -911,6 +911,7 @@ impl AgentLoop {
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 warnings: Vec::new(),
+                ..Default::default()
             };
 
             // ── 正文增量限流缓冲（§9-1，对标 Pi Progress 节流 / stream_inference 同款）──
@@ -962,6 +963,15 @@ impl AgentLoop {
                             chunk.completion_token_ids.take(),
                             chunk.per_token_logps.take(),
                         );
+                        // P0: provider 解析层的哨兵错位/模式探测结论并入捕获质量告警。
+                        token_capture.warnings.append(&mut chunk.capture_warnings);
+                        if let Some(mode) = chunk.capture_logprob_mode.as_deref() {
+                            token_capture.logprob_mode = match mode {
+                                "processed" => crate::harness_intel::LogprobMode::Processed,
+                                "raw" => crate::harness_intel::LogprobMode::Raw,
+                                _ => crate::harness_intel::LogprobMode::Unknown,
+                            };
+                        }
                         if !chunk.model.is_empty() {
                             token_capture.model = chunk.model.clone();
                         }
@@ -1042,6 +1052,34 @@ impl AgentLoop {
                         token_capture.completion_tokens,
                         token_capture.warnings.clone(),
                     );
+                    // P0: 完整训练轨迹侧车文件默认关闭，需 SINOCODE_TRACE_FULL=1。
+                    // 与主循环同一口径：只有可训练的捕获才落盘。
+                    if std::env::var("SINOCODE_TRACE_FULL").as_deref() == Ok("1") {
+                        if !token_capture.is_trainable() {
+                            warn!(
+                                target: "harness.capture",
+                                session = %sid,
+                                level = token_capture.capture_level.as_str(),
+                                warnings = ?token_capture.warnings,
+                                "子代理捕获不可训练，跳过训练轨迹落盘"
+                            );
+                        } else {
+                            token_capture.metadata = serde_json::json!({
+                                "session_id": sid,
+                                "turn_iteration": token_capture.turn_iteration,
+                                "source": "subagent",
+                            });
+                            match crate::harness_intel::training_turn_from_capture(
+                                &token_capture,
+                                None,
+                            ) {
+                                Ok(turn) => crate::trace::record_training_turn(&turn),
+                                Err(e) => {
+                                    warn!(target: "harness.capture", "训练轨迹构造失败: {e}")
+                                }
+                            }
+                        }
+                    }
                     tracing::info!(
                         target: "harness.capture",
                         session = %sid,

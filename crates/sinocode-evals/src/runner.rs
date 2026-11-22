@@ -18,7 +18,9 @@ use sinocode_tools::validation::AdditionalPropertiesPolicy;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use tempfile::TempDir;
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 /// 运行单个离线 case（每次运行使用独立临时目录，drop 即清理）
@@ -67,6 +69,8 @@ pub async fn run_case(case: &EvalCase) -> anyhow::Result<CaseOutcome> {
 
     let mut agent = AgentLoop::new(config, provider_dyn, executor);
     agent.set_project_root(workdir_path.clone());
+    // P0: 以 case_id 作为轨迹/训练侧车的 session id，便于导出器按 case 关联 reward。
+    agent.set_session_id(case.id.clone());
 
     // 5) 订阅事件并运行
     let receiver = agent.subscribe().expect("AgentLoop 事件接收器应可取用");
@@ -100,8 +104,7 @@ pub async fn run_case(case: &EvalCase) -> anyhow::Result<CaseOutcome> {
         Err(e) => Some(format!("Agent 任务 join 失败: {e}")),
     };
 
-    let transcript = recorder.finish();
-    let metrics = transcript.metrics();
+    let mut transcript = recorder.finish();
 
     // 6) 断言求值
     let mut checks = evaluate_expectations(&case.expect, &transcript, &workdir_path);
@@ -117,52 +120,148 @@ pub async fn run_case(case: &EvalCase) -> anyhow::Result<CaseOutcome> {
     }
 
     let success = checks.iter().all(|c| c.passed);
-
-    // TT-001（审查修复）：效率分由 compute_metrics 从转录纯函数复算（以终态
-    // Done/Error 门控），保证「写出 JSONL → 读回 → 复算指标一致」的离线重放
-    // 契约不被破坏。断言级 success 是比终态更强的正确性口径，但它不可从转录
-    // 复算——若在此覆写 efficiency 会让重放结果漂移（原提交的 with_efficiency
-    // 方法正因此零调用）。这里在报告检查项中显式呈现两者的差异，不静默混用。
-    if success != transcript.ended_done() {
-        // 终态 Done 但断言失败（或反之）：效率分维持转录口径，检查项已有失败记录
-        tracing::debug!(
-            case = %case.id,
-            checks_success = success,
-            transcript_done = transcript.ended_done(),
-            "断言口径与转录终态不一致；效率分按转录口径（可重放）计算"
-        );
-    }
+    // P0: 运行器错误视为 unscored（None），不是 0 分；0 分表示 verifier 跑过且失败。
+    let score = if run_error.is_some() {
+        None
+    } else {
+        Some(if success { 1.0 } else { 0.0 })
+    };
+    transcript.record_evaluation(score, success);
+    let metrics = transcript.metrics();
 
     Ok(CaseOutcome {
         case_id: case.id.clone(),
         description: case.description.clone(),
         success,
         metrics,
+        score,
         checks,
         error: run_error,
         transcript,
     })
 }
 
-/// 运行整个任务集并汇总报告
-///
-/// 单个用例的错误或 panic 不会中止整轮评估：每个用例在独立任务中运行，
-/// 失败被收敛为该用例的一条 `harness_error` 断言，其余用例照常执行。
-pub async fn run_suite(cases: &[EvalCase]) -> EvalReport {
-    let mut outcomes = Vec::with_capacity(cases.len());
-    for case in cases {
-        outcomes.push(run_case_isolated(case).await);
-    }
-    EvalReport::from_outcomes(outcomes)
+/// 套件运行配置（对标 TRL `max_concurrent_rollouts` / `agent_timeout` / 连续失败熔断）。
+#[derive(Debug, Clone)]
+pub struct SuiteConfig {
+    pub max_concurrent: usize,
+    pub case_timeout: Duration,
+    pub max_consecutive_failures: usize,
 }
 
-/// 隔离运行单个用例：把运行器错误与 panic 转成失败结果而非向上传播
+impl Default for SuiteConfig {
+    fn default() -> Self {
+        let max_concurrent = std::env::var("SINOCODE_EVAL_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(4);
+        let case_timeout = std::env::var("SINOCODE_EVAL_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .map(Duration::from_secs)
+            .unwrap_or_else(|| Duration::from_secs(300));
+        let max_consecutive_failures = std::env::var("SINOCODE_EVAL_MAX_FAILURES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(max_concurrent * 10);
+        Self {
+            max_concurrent,
+            case_timeout,
+            max_consecutive_failures,
+        }
+    }
+}
+
+/// 运行整个任务集并汇总报告（默认有界并发 + 超时 + 熔断）。
+pub async fn run_suite(cases: &[EvalCase]) -> EvalReport {
+    run_suite_with_config(cases, &SuiteConfig::default()).await
+}
+
+/// 可配置并发的套件运行：结果按输入顺序返回，避免改变报告契约。
+pub async fn run_suite_with_config(cases: &[EvalCase], config: &SuiteConfig) -> EvalReport {
+    if cases.is_empty() {
+        return EvalReport::from_outcomes(Vec::new());
+    }
+    let concurrency = config.max_concurrent.max(1);
+    let semaphore = Arc::new(Semaphore::new(concurrency));
+    // 每个任务把输入序号随结果带回，select_all 只需保留 future 本体。
+    // 用例内部的超时/panic 已由 run_case_isolated_with_timeout 收敛，这里不再额外 spawn，
+    // 避免 JoinError 分支丢失序号映射。
+    type CaseFuture =
+        std::pin::Pin<Box<dyn std::future::Future<Output = (usize, CaseOutcome)> + Send>>;
+    let mut handles: Vec<CaseFuture> = Vec::new();
+    let mut indexed: Vec<(usize, CaseOutcome)> = Vec::with_capacity(cases.len());
+    let mut next = 0usize;
+    let mut consecutive_failures = 0usize;
+    let mut tripped = false;
+
+    while next < cases.len() || !handles.is_empty() {
+        while next < cases.len() && handles.len() < concurrency && !tripped {
+            let idx = next;
+            next += 1;
+            let owned = cases[idx].clone();
+            let timeout = config.case_timeout;
+            let sem = semaphore.clone();
+            handles.push(Box::pin(async move {
+                let permit = match sem.acquire().await {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        return (
+                            idx,
+                            isolation_failure(&owned, "并发信号量已关闭".to_string()),
+                        );
+                    }
+                };
+                let outcome = run_case_isolated_with_timeout(&owned, timeout).await;
+                drop(permit);
+                (idx, outcome)
+            }));
+        }
+        if handles.is_empty() {
+            break;
+        }
+        let ((idx, outcome), _, remaining) = futures::future::select_all(handles).await;
+        handles = remaining;
+        if outcome.score.is_none() || !outcome.success {
+            consecutive_failures += 1;
+            if consecutive_failures >= config.max_consecutive_failures {
+                tripped = true;
+            }
+        } else {
+            consecutive_failures = 0;
+        }
+        indexed.push((idx, outcome));
+    }
+
+    if tripped {
+        let reason = format!(
+            "连续 {} 个用例失败，熔断后未执行",
+            config.max_consecutive_failures
+        );
+        for (idx, case) in cases.iter().enumerate().skip(next) {
+            indexed.push((idx, isolation_failure(case, reason.clone())));
+        }
+    }
+    indexed.sort_by_key(|(idx, _)| *idx);
+    EvalReport::from_outcomes(indexed.into_iter().map(|(_, o)| o).collect())
+}
+
+/// 隔离运行单个用例（默认超时）。
 pub async fn run_case_isolated(case: &EvalCase) -> CaseOutcome {
+    run_case_isolated_with_timeout(case, SuiteConfig::default().case_timeout).await
+}
+
+/// 隔离运行单个用例：超时、错误与 panic 都收敛为该用例的失败结果。
+pub async fn run_case_isolated_with_timeout(case: &EvalCase, timeout: Duration) -> CaseOutcome {
     let owned = case.clone();
-    match tokio::spawn(async move { run_case(&owned).await }).await {
-        Ok(Ok(outcome)) => outcome,
-        Ok(Err(error)) => isolation_failure(case, format!("运行器错误: {error:#}")),
-        Err(join_error) => {
+    let task = tokio::spawn(async move { run_case(&owned).await });
+    match tokio::time::timeout(timeout, task).await {
+        Ok(Ok(Ok(outcome))) => outcome,
+        Ok(Ok(Err(error))) => isolation_failure(case, format!("运行器错误: {error:#}")),
+        Ok(Err(join_error)) => {
             let detail = if join_error.is_panic() {
                 format!("用例 panic: {}", panic_payload(join_error.into_panic()))
             } else {
@@ -170,6 +269,7 @@ pub async fn run_case_isolated(case: &EvalCase) -> CaseOutcome {
             };
             isolation_failure(case, detail)
         }
+        Err(_) => isolation_failure(case, format!("用例超时（{} 秒）", timeout.as_secs())),
     }
 }
 
@@ -189,6 +289,7 @@ fn isolation_failure(case: &EvalCase, message: String) -> CaseOutcome {
         description: case.description.clone(),
         success: false,
         metrics: EvalMetrics::default(),
+        score: None,
         checks: vec![CheckResult::failed("harness_error", message.clone())],
         error: Some(message),
         transcript: Transcript { events: Vec::new() },

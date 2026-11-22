@@ -8,6 +8,7 @@
 // =============================================================================
 
 pub mod case;
+pub mod export;
 pub mod metrics;
 pub mod runner;
 pub mod scripted_provider;
@@ -16,6 +17,9 @@ pub mod tasks;
 pub mod transcript;
 
 pub use case::{EvalCase, Expectations, FileExpectation, ScriptedToolCall, ScriptedTurn};
+pub use export::{
+    collect_redactions, export_training_traces, scrub_value, ExportOptions, ExportSummary,
+};
 pub use metrics::{CaseOutcome, CheckResult, EvalMetrics, EvalReport};
 pub use runner::{run_case, run_case_isolated, run_suite};
 pub use scripted_provider::ScriptedProvider;

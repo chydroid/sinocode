@@ -586,7 +586,36 @@ impl AgentLoop {
         // 的对话上下文、也不在可信域时告警。默认不阻断（对齐 safeagents 的
         // --log-only 推荐用法），避免误报破坏现有 harness 行为；拦截由既有的
         // 网络白名单 / 危险命令机制负责。
-        self.observe_host_provenance(tool_name, args).await;
+        let provenance = self.evaluate_host_provenance(tool_name, args).await;
+        if !provenance.unsourced_hosts.is_empty() {
+            warn!(
+                target: "sandbox.provenance",
+                tool = %tool_name,
+                hosts = ?provenance.unsourced_hosts,
+                session = ?self.session_id,
+                "工具调用外联到未在对话中出现、且非可信域的 host（模型可能凭权重臆造外联目标）"
+            );
+        }
+
+        // P1: 安全判定门（self-protection + 无来源 host + 规则扫描）。
+        // 默认 LogOnly 只落证据不阻断；`security_mode = "enforce"` 才拦。
+        let runtime = crate::agent::security_gate::runtime();
+        let self_protection = crate::agent::security_gate::self_protection_reason(
+            tool_name,
+            args,
+            &runtime.journal_path(),
+        );
+        if let crate::agent::security_gate::GateDecision::Block(reason) = runtime.assess(
+            tool_name,
+            args,
+            self.session_id.as_deref(),
+            &provenance.unsourced_hosts,
+            self_protection,
+        ) {
+            // 安全策略命中是**不可覆盖**的硬拒：不弹审批框，直接把失败回给模型，
+            // 否则模型只要触发一次弹窗就能把策略判定转成人工兜底。
+            return Err(SandboxDenial::Hard(format!("安全策略拒绝: {reason}")));
+        }
 
         let guard = match self.sandbox_guard {
             Some(ref g) => g.clone(),
@@ -596,25 +625,6 @@ impl AgentLoop {
             SandboxVerdict::Allow => Ok(()),
             SandboxVerdict::Ask(reason) => Err(SandboxDenial::Ask(reason)),
             SandboxVerdict::Hard(reason) => Err(SandboxDenial::Hard(reason)),
-        }
-    }
-
-    /// TT-002: 工具调用外联 host 的只读来源观测。
-    ///
-    /// 先用 `extract_hosts` 快速筛选：无外联 host 立即返回，避免每次文件读写
-    /// 都序列化整段对话。命中后才构建 provenance 上下文（剔除 assistant 轮）。
-    /// 命中可疑 host 时以专用 target `sandbox.provenance` 记录 warn，供日志/审计
-    /// 系统消费；不改判 SandboxVerdict。
-    async fn observe_host_provenance(&self, tool_name: &str, args: &serde_json::Value) {
-        let obs = self.evaluate_host_provenance(tool_name, args).await;
-        if !obs.unsourced_hosts.is_empty() {
-            warn!(
-                target: "sandbox.provenance",
-                tool = %tool_name,
-                hosts = ?obs.unsourced_hosts,
-                session = ?self.session_id,
-                "工具调用外联到未在对话中出现、且非可信域的 host（模型可能凭权重臆造外联目标）"
-            );
         }
     }
 

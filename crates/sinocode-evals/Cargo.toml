@@ -23,6 +23,9 @@ anyhow = { workspace = true }
 # 日志
 tracing = { workspace = true }
 
+# 轨迹脱敏正则
+regex = { workspace = true }
+
 # workspace 内部 crate
 sinocode-core = { path = "../sinocode-core" }
 sinocode-models = { path = "../sinocode-models" }

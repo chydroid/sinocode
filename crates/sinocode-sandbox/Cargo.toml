@@ -14,6 +14,8 @@ tokio = { workspace = true }
 # 序列化
 serde = { workspace = true }
 serde_json = { workspace = true }
+# 安全规则匹配（P1 安全硬化）
+regex = { workspace = true }
 # 多编码解码（中文 Windows 编辑器常存 GBK）
 encoding_rs = "0.8"
 

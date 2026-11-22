@@ -165,6 +165,8 @@ impl ModelProvider for ScriptedProvider {
         // 1) 正文增量（有正文时）
         if !turn.text.is_empty() {
             chunks.push(Ok(ChatStreamChunk {
+                capture_warnings: Vec::new(),
+                capture_logprob_mode: None,
                 prompt_token_ids: None,
                 completion_token_ids: None,
                 per_token_logps: None,
@@ -188,6 +190,8 @@ impl ModelProvider for ScriptedProvider {
         // 2) 工具调用增量（每个工具调用一块）
         for (i, tc) in turn.tool_calls.iter().enumerate() {
             chunks.push(Ok(ChatStreamChunk {
+                capture_warnings: Vec::new(),
+                capture_logprob_mode: None,
                 prompt_token_ids: None,
                 completion_token_ids: None,
                 per_token_logps: None,
@@ -220,6 +224,8 @@ impl ModelProvider for ScriptedProvider {
             "tool_calls"
         };
         chunks.push(Ok(ChatStreamChunk {
+            capture_warnings: Vec::new(),
+            capture_logprob_mode: None,
             prompt_token_ids: None,
             completion_token_ids: None,
             per_token_logps: None,

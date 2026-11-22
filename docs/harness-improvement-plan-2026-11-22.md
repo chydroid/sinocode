@@ -54,6 +54,24 @@
 | G12 | TRL LoRA 配置含 rank/alpha/target modules、合并权重、模型版本随 weight sync 更新（`async_grpo_harbor.py:196-199,279-286`；`openenv_harness.py:218-223`） | 本项目只有 `extra_body` 原样透传；`rg "lora|gguf|merge weights|adapter registry" crates` 只命中注释/测试字符串 | 无法记录“这次 rollout 用的哪个 adapter”，无法做跨 profile A/B 与合并实验 | P2 |
 | G13 | safeagents 有实时 verdict 直方图、journal 查询、sink；OpenEnv UI 提供 training trace / capture audit 下载 | `/capture` 只是 `slash/mod.rs` 中的 ad-hoc 字符串分支，未进入 `core/slash_commands.rs::SlashCommand`；GUI/server 无消费；无 JSON/MD 导出；`DEFAULT_TOOL_BUDGET` 硬编码 15 | 观测结果不可跨会话聚合、不可导出、GUI 不可见；命令源不一致 | P2 |
 
+## 2.1 四仓深度复查补充结论
+
+四个并行源码审查代理的结论进一步细化了上述矩阵，以下为必须纳入实施的补充项：
+
+| 来源 | 补充缺口 | 实施含义 |
+|---|---|---|
+| OpenEnv RFC 006 / capture | `loss_mask` 覆盖 `prompt_token_ids + completion_token_ids`，prompt 段全 0；completion 段可部分 0（工具结果/环境输出、logprob 被拒）；无 logprob 时保留 token 但 mask=0，logprob 填 0.0 | T2 不能只做长度对齐，必须实现 `build_loss_mask` 与 `validate_training_turn` 的不变量 |
+| OpenEnv `upstream.py::_pairing_mismatch` | `token_id:N` 哨兵需逐位置核对 token 与 logprob 通道；不一致时丢弃该 turn 的 logprob 但保留 id 作 context | `capture_engine_token_ids` 增加配对检查，产生结构化 warning，而不是只看长度 |
+| OpenEnv `graph.py` | 多轮调用需按 `prompt_ids + sampled_ids` 最长前缀建图，识别尝试/重试/子 agent/压缩分支，`discarded_nodes()` 标记未继续分支 | P0 增加 `rollout_graph` 基础结构（node_id/parent_id/prefix/role/discarded），先支持线性链再扩展 fork |
+| OpenEnv `contract.py::measure_retokenization_skew` | 若任何路径用 `apply_chat_template` 重渲染 prompt，需量一次 exact-match；本项目不重分词，仅需诊断脚本兜底 | 加入诊断命令，不作为热路径 |
+| TRL `async_grpo_trainer.py` | group 层 `None→NaN`、全 NaN 丢弃、零方差组丢弃、优势归一化；连续不可评分熔断（默认 10×并发次数）+ 指数退避；版本化 adapter 原子发布 `{name}-v{N}` | E1/E2 与 A1 必须包含这些语义，否则只是“像 RL”的统计，不可与 TRL 对齐 |
+| TRL `launcher.py` | 三进程 supervisor、健康检查失败重启、串行 warm-up；HF sandbox tar ownership 补丁导致 reward 全 None | 作为长程可选，不纳入本轮 P0 实现；写入风险清单 |
+| safeagents `selfprotect.py` | 自我保护必须早于规则扫描，且不可被插件 allowance 豁免；对原始参数与 JSON 解码后文本双检 | S3 顺序与不可豁免语义写死在判定链中 |
+| safeagents `policy.py` | 未声明工具检测是 request-only 检查，独立于沙箱注册表；裸 IP 只在外联行计数，URL host 全文本计数；子域匹配 | S4 补齐 declared tools 与更细的 host 规范化 |
+| safeagents `journal.py` / `sinks.py` | journal 只记非 passed 调用，0600/0700 权限；sink 用有界队列、单 in-flight、250ms 软超时、不打印 payload | S1 与 A3 的审计出口按此设计，避免阻塞响应路径与二次泄露 |
+| safeagents `scrub.py` | 凭据/邮箱/home/公网 IP 五类脱敏，跨字符串传播，二次扫描确认 | T5 的验收以“二次扫描无残留”为准 |
+| SinoCode 代码审计 | `is_trainable()` 目前零生产消费；`with_efficiency()` 零生产调用；evals 效率分用 `ended_done` 而非断言成功，且不影响 case 通过判定 | P0 导出前调用 `is_trainable()`；B5 修正效率分成功信号与门控位置 |
+
 ## 3. 提升计划
 
 ### P0 · 训练数据闭环（最高优先，G1–G5）
@@ -66,7 +84,9 @@
 | T2 loss_mask 构造与校验 | `harness_intel.rs` | `build_loss_mask(prompt_len, completion_len, usable_positions)`；prompt 全 0；completion 支持部分 0；长度不等/非法值/训练 prompt 为 fatal；沿用 `validate()` 的 warning 语义但不静默丢数据 | 对齐 OpenEnv `validate_training_turn` 的 4 类错误；含截断/部分 logprob 用例 |
 | T3 logprob 模式探测 | `sinocode-models` provider 启动/健康检查路径 | 两次探测请求 T=1.0/2.0，比较 top-2 logprob gap；`processed` / `raw` / `unknown` 三态；raw 自动降级 EVAL 并写 warning；允许显式 override | 模拟 raw 与 processed 响应各一例；raw 不得生成 trainable trace |
 | T4 reward 与 unscored 语义、导出 | `sinocode-evals::{metrics,runner}`、新增 exporter | `CaseOutcome.score: Option<f64>`；`None=unscored`，与 `success=false` 分离；保留 group_id/task_id/seed；导出 TRL 可读 JSONL（turn 级 + reward 镜像） | 导出文件被本仓 validator 接受；unscored 不被计入成功率/效率分基线；JSONL 重放一致 |
-| T5 轨迹脱敏 | 复用 `sinocode-core::secrets_scan`，新增 `sinocode-cli` 导出子命令 | 凭据/邮箱/home/公网 IP 掩码；输出目录权限收紧；发现敏感信息时默认拒绝导出，需 `--force-redacted` | 含 `OPENAI_API_KEY=sk-...` 的样例轨迹导出后不含原值；CI gate 可用 |
+| T5 轨迹脱敏 | 复用 `sinocode-core::secrets_scan`，新增 `sinocode-cli` 导出子命令 | 凭据/邮箱/home/公网 IP 五类掩码，跨字符串传播；二次扫描无残留；输出目录权限收紧；发现敏感信息时默认拒绝导出，需 `--force-redacted` | 含 `OPENAI_API_KEY=sk-...` 的样例轨迹导出后不含原值；CI gate 可用 |
+| T6 trace 一致性与分支图 | `capture_engine_token_ids`、`harness_intel.rs` | `token_id:N` 哨兵逐位置配对；不一致时保留 id、丢弃 logprob 并标 warning；按 prompt 前缀建 rollout graph，支持 `discarded_nodes()` | 注入错位哨兵时不产生错误 logprob；分支轨迹可导出节点与父子关系 |
+| T7 trainable 门控生产消费 | 导出器与 `/capture` | 导出前必须调用 `is_trainable()`；trainable 与 eval-only 显式区分；`with_efficiency()` 若保留则必须接入生产，否则删除 | 非 trainable 样本不会产生训练导出；接线门禁覆盖 |
 
 ### P1 · 安全硬化（G6–G10）
 
@@ -76,13 +96,14 @@
 | S2 规则目录与判定链 | `harness_intel` 或新 `sinocode-guard` crate | severity 四档；request-only → 规则扫描 → 可选 judge；仅 judge 只能增加 block；allowance 只能豁免规则，不能豁免 self-protection；默认 log-only，配置可切 enforce | 误报样例（白名单 host、用户明确授权）不 block；高危样例 block；judge error 默认 fail-open 且记录 |
 | S3 自我保护 | `hooks_sandbox.rs` + 权限规则 | 保护 guard/audit/trace/config/provider base URL 环境变量与设置文件；对原始参数与 JSON 解码后文本都匹配；插件不可豁免 | 模拟“改配置关闭 guard”“删审计”“重定向 base URL”均被拦截/告警 |
 | S4 provenance 强化 | `harness_intel.rs`、`hooks_sandbox.rs` | 保留现有白名单注入；新增 enforce 模式、重定向链、host 规范化（子域/端口/IP）；只把用户与系统轮作为来源 | 白名单仍不误报；`attacker.xyz` 在 enforce 下阻断；重定向到无来源 host 被识别 |
+| S5 未声明工具与 judge | `guard.rs`、`hooks_sandbox.rs` | request-only 检查工具名是否在本轮请求声明集合中；judge 只允许增加 block；fail-open/ fail-closed 可配置；sink 有界队列+单 in-flight+250ms 软超时 | 未声明工具在 enforce 下拦截；judge error 不解除 block；sink 不阻塞工具执行 |
 
 ### P2 · 评测与 rollout 工程（G6、G7）
 
 | 任务 | 落点 | 关键设计 | 验收 |
 |---|---|---|---|
 | E1 有界并发与熔断 | `sinocode-evals/src/runner.rs` | `Semaphore` 限并发；case 级 timeout；连续失败阈值+指数退避；停止时清理在途任务 | 单 case 超时不影响其他 case；坏 provider 达阈值后快速失败 |
-| E2 group 采样语义 | `runner.rs`、`metrics.rs` | `group_id` + `n_generations` + 同 task seed；unscored 与失败分离；capture 校验失败（成功 rollout）视为致命，transport 失败视为 unscored | 与 TRL `harbor_reward` 的同组语义一致 |
+| E2 group 采样语义 | `runner.rs`、`metrics.rs` | `group_id` + `n_generations` + 同 task seed；`Option<f64>` 的 `None→NaN`、全 NaN 组丢弃、零方差组丢弃、优势归一化；unscored 与失败分离；capture 校验失败（成功 rollout）视为致命，transport 失败视为 unscored | 与 TRL `harbor_reward` / `async_grpo_trainer` 的同组语义一致 |
 | E3 细粒度指标 | `metrics.rs`、`transcript.rs` | 按工具名统计调用/失败/延迟；`tool_budget` 从配置读取，替换硬编码 15；预算耗尽告警 | 报告可读出哪个工具吃预算；效率分门控不变 |
 | E4 任务准入与复筛 | `sinocode-evals` 新子命令 | schema 校验、verifier 确定性、N 次重复抗抖动、去重/泄漏检查、canary 任务、成本预估，产出 report artifacts | 至少一套样例任务跑通并可解释为何入选/落选 |
 
@@ -90,7 +111,7 @@
 
 | 任务 | 落点 | 关键设计 | 验收 |
 |---|---|---|---|
-| A1 adapter profile | `config.rs`、`openai.rs`、trace metadata | 命名 profile：lora name/rank/alpha/target/merge weights；由 profile 生成 `extra_body`；每次调用记录 adapter 版本与模型版本 | 切换 profile 后请求体正确；trace 可区分 adapter A/B |
+| A1 adapter profile | `config.rs`、`openai.rs`、trace metadata | 命名 profile：lora name/rank/alpha/target/merge weights；由 profile 生成 `extra_body`；每次调用记录 adapter 版本与模型版本；采用 `{name}-v{N}` 原子发布，避免 rollout 读到半更新 adapter | 切换 profile 后请求体正确；trace 可区分 adapter A/B；版本发布原子可回退 |
 | A2 provider 覆盖与降级 | `types.rs`、各 provider | 非流式 OpenAI 也提取 token 字段；其他 provider 明确写入 `capture_level=text` + warning，不伪造 token id | 托管 provider 不产生假的 trainable 事件 |
 | A3 命令与 UI 消费 | `slash_commands.rs`、`commands.rs`、CLI trace 子命令、GUI | `/capture` 进入核心命令源；新增 `sinocode trace report/export` 支持 JSON/MD；GUI 展示捕获与拦截统计；补接线契约 | CLI/GUI 看到同一数据；无零引用死代码 |
 
@@ -109,3 +130,34 @@
 2. full token trace 是否默认关闭（建议：默认关闭，按 provider 显式开启）。
 3. provenance 是否保持默认只告警（建议：保持，enforce 由用户显式开启）。
 4. 是否本阶段就做 adapter 注册表与 GUI 面板，还是等 P0 trace 落地后再评估。
+
+## 6. 实施状态（2026-11-22 第二轮）
+
+决策确认：全量 P0–P3；full token trace **默认关闭**（按 provider 显式开 `return_token_ids`）；
+provenance/安全判定 **默认只告警**（`security_mode = "log_only"`，enforce 显式开）。
+
+### 已完成并有生产调用点
+
+| 任务 | 落点 | 验收证据 |
+| --- | --- | --- |
+| T1 完整 trace 落盘 | `core/harness_intel.rs`、`core/trace.rs` | 23 个 `harness_intel` 单测（含 `training_trace_sidecar_roundtrip`） |
+| T2 loss_mask | `build_loss_mask` / `validate_training_turn` | prompt 段全 0、长度/取值/错位四类错误各有断言 |
+| T3 logprob 模式探测 | `models/provider/openai.rs` | `logprob_mode_probe_distinguishes_processed_from_raw`、`capture_drops_logprobs_on_token_sentinel_mismatch` |
+| T4 reward / unscored | `TrainingTurn.reward: Option<f64>`、导出写 `null` | `export_writes_redacted_jsonl_and_keeps_unscored_reward_null` |
+| T5 轨迹脱敏 | `evals/export.rs` | `scrub_value_replaces_secrets_and_pii` + 残留二次扫描 |
+| T6 trace 一致性 | `validate_training_trace`（版本/唯一/逐条） | `build_training_trace_checks_uniqueness_and_reward_length` |
+| T7 trainable 门控 | 两条推理路径落盘前 `is_trainable()` | 接线契约 `training-trace-trainable-gate` |
+| CLI 入口 | `sinocode trace export/show/status` | 接线契约 `training-trace-export` |
+| P1 安全判定链 | `sandbox/security.rs` + `core/agent/security_gate.rs` | 7 + 5 个单测；接线契约 `security-gate-wired` |
+| P2 报告渲染 | `evals/metrics.rs` | `report_renders_unscored_count_and_tool_breakdown` |
+| 文档 | `docs/training-trace.md`、`CHANGELOG.md` | — |
+
+### 本轮未做（下一轮）
+
+| 项 | 为什么延后 |
+| --- | --- |
+| P2 group 采样语义（`None→NaN` / 零方差丢弃 / 优势归一化） | 需要**成组 rollout** 入口（同一 prompt 跑 n 次并共享 `group_id`）。只加纯函数不接线会立刻变成死代码，违反本项目的接线铁律；改动面覆盖 runner 的 session id 与侧车文件名，建议单独提测。 |
+| P2 任务准入与复筛管线 | 缺少明确定义（准入判据、复筛轮次、淘汰比例），需要先定策略再写代码。 |
+| P3 adapter profile / 版本原子发布 | 与 P0 trace 无依赖，收益独立，适合单独一轮。 |
+| P3 GUI/server 观测消费 | 需要 GUI 侧 typecheck + vitest + e2e 全套门禁，改动面大；CLI 侧已可完整消费同一数据。 |
+| 非流式与其他 provider 的 token 级捕获 | 当前是**显式降级**（`capture_level=Text` → `is_trainable()=false` → 跳过落盘并 warn），没有伪造样本；补真实捕获是增量工作。 |

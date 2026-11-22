@@ -157,6 +157,7 @@ sinocode-models = { path = "crates/sinocode-models" }
 sinocode-tools = { path = "crates/sinocode-tools" }
 sinocode-sandbox = { path = "crates/sinocode-sandbox" }
 sinocode-plugins = { path = "crates/sinocode-plugins" }
+sinocode-evals = { path = "crates/sinocode-evals" }
 
 # =============================================================================
 # 依赖补丁：tao Windows 事件循环共享句柄 Rc → Arc

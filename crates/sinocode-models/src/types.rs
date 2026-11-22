@@ -1090,6 +1090,14 @@ pub struct ChatStreamChunk {
     /// 与 completion token id 对齐的 logprob（vLLM `logprobs.content[].logprob`）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub per_token_logps: Option<Vec<f64>>,
+    /// 捕获质量告警（由 provider 解析层写入，例如 token/logprob 哨兵错位）。
+    /// 不参与文本渲染，仅用于训练轨迹质量门控。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capture_warnings: Vec<String>,
+    /// provider 探测到的 logprob 模式（processed / raw / unknown）。
+    /// 仅 OpenAI 兼容本地引擎提供；托管 provider 为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_logprob_mode: Option<String>,
 }
 
 /// 流式响应选项
