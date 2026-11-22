@@ -118,6 +118,24 @@
   取值，运行级错误（脚本耗尽、panic）优先——否则只会看到「断言失败」而掩盖真因。
 - **接线门禁**：新增 `eval-canary-wired` 契约。
 
+### 改进（TT-017）：安全证据日志的观测消费（P3）
+
+安全判定链此前是**只写不读**：`SecurityJournal::record` 每命中一次就落盘，
+却没有任何消费者——审计线索只能靠人拿编辑器翻 JSONL。
+
+- **`agent::observe_journal`**（core 公开只读门面）：`security_gate` 仍保持私有
+  （判定链细节不外泄），只再导出查询函数与摘要结构 `JournalSummary`
+  （`suspicious` / `flagged` / `blocked` 三档计数 + 最近 N 条明细 `JournalEntry`）。
+- **面板不承载敏感原文**：`JournalEntry` 结构里**没有** `arguments` 字段，只给
+  工具名与命中的规则 id。证据正文仍去 `security_journal.jsonl`（已脱敏）查——
+  面板是给人看趋势的，不是给人看命令正文的。
+- **统计口径有上限**：只扫最近 `SUMMARY_SCAN_CAP = 1000` 条。日志 append-only
+  无上限，全量扫描会让打开仪表盘变慢；面板要的是近期分布而非精确账本。
+- **GUI**：新增 `get_security_summary` 命令 + 仪表盘「安全证据」卡片（三档计数 +
+  最近命中规则）。该区块是**可选观测**：取数失败不算仪表盘错误（旧后端没有这条
+  命令），计数为 0 时不占版面。
+- **接线门禁**：新增 `security-journal-observed` 契约（82 条 0 失败）。
+
 ## [1.0.592] — 2026-11-22
 
 ### 改进（TT-001~004）：把 harness 变成可观测的一层 —— 借鉴 Hugging Face harness adapters 配方

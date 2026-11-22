@@ -11,10 +11,12 @@ import {
   FiMessageSquare,
   FiTool,
   FiRefreshCw,
+  FiShield,
   FiX,
 } from "react-icons/fi";
 import type {
   DashboardStats,
+  SecurityJournalSummary,
   SessionMetadata,
   UsageAccountingStats,
 } from "../types";
@@ -36,9 +38,16 @@ export function formatCost(n: number, currency: string): string {
   return `${symbol}${n.toFixed(2)}`;
 }
 
+// 安全判定档位的中文标签（与后端 verdict 字符串一一对应）
+const SECURITY_VERDICT_LABEL: Record<string, string> = {
+  suspicious: "可疑",
+  flagged: "已标记",
+  blocked: "已阻断",
+  passed: "放行",
+};
+
 // 任务状态图标
-function TaskStatusIcon({ status }: { status: string }) {
-  switch (status) {
+function TaskStatusIcon({ status }: { status: string }) {  switch (status) {
     case "active":
       return <FiClock className="w-4 h-4 text-info" />;
     case "completed":
@@ -140,6 +149,8 @@ export default function Dashboard({ onClose }: { onClose?: () => void }) {
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [usage, setUsage] = useState<UsageAccountingStats | null>(null);
   const [sessions, setSessions] = useState<SessionMetadata[]>([]);
+  // P3：安全证据日志摘要（只读观测）。失败时保持 null，不影响仪表盘其它区块。
+  const [security, setSecurity] = useState<SecurityJournalSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -161,11 +172,13 @@ export default function Dashboard({ onClose }: { onClose?: () => void }) {
     try {
       setLoading(true);
       // R7.3h: 并行加载仪表盘统计和会话列表，任一失败不影响另一个
-      const [statsResult, sessionsResult, usageResult] =
+      const [statsResult, sessionsResult, usageResult, securityResult] =
         await Promise.allSettled([
           invoke<DashboardStats>("get_dashboard_stats"),
           invoke<SessionMetadata[]>("list_sessions"),
           invoke<UsageAccountingStats>("get_dashboard_usage"),
+          // P3：安全证据日志只读摘要；失败不算错误（老版本后端没有该命令）
+          invoke<SecurityJournalSummary>("get_security_summary", { limit: 10 }),
         ]);
       if (!isMountedRef.current) return;
       let hasError = false;
@@ -184,6 +197,9 @@ export default function Dashboard({ onClose }: { onClose?: () => void }) {
       } else {
         hasError = true;
       }
+      // 安全摘要是可选的观测区块：失败只意味着「没有可展示的证据」，
+      // 不该让整个仪表盘报错（例如旧后端尚未注册该命令）。
+      setSecurity(securityResult.status === "fulfilled" ? securityResult.value : null);
       if (hasError) {
         const failedMsg = [
           statsResult.status === "rejected" ? `统计: ${statsResult.reason}` : null,
@@ -208,11 +224,12 @@ export default function Dashboard({ onClose }: { onClose?: () => void }) {
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      const [statsResult, sessionsResult, usageResult] =
+      const [statsResult, sessionsResult, usageResult, securityResult] =
         await Promise.allSettled([
           invoke<DashboardStats>("get_dashboard_stats"),
           invoke<SessionMetadata[]>("list_sessions"),
           invoke<UsageAccountingStats>("get_dashboard_usage"),
+          invoke<SecurityJournalSummary>("get_security_summary", { limit: 10 }),
         ]);
       if (!isMountedRef.current) return;
       let hasError = false;
@@ -231,6 +248,9 @@ export default function Dashboard({ onClose }: { onClose?: () => void }) {
       } else {
         hasError = true;
       }
+      // 安全摘要是可选的观测区块：失败只意味着「没有可展示的证据」，
+      // 不该让整个仪表盘报错（例如旧后端尚未注册该命令）。
+      setSecurity(securityResult.status === "fulfilled" ? securityResult.value : null);
       if (hasError) {
         const failedMsg = [
           statsResult.status === "rejected" ? `统计: ${statsResult.reason}` : null,
@@ -682,6 +702,63 @@ export default function Dashboard({ onClose }: { onClose?: () => void }) {
               </div>
             )}
           </div>
+
+          {/* 安全证据（P3）：证据日志此前只写不读，命中规则后只能靠人翻 JSONL */}
+          {security && security.total > 0 && (
+            <div className="bg-surface-secondary rounded-lg border border-border p-4">
+              <div className="flex items-center gap-2 mb-4">
+                <FiShield className="w-5 h-5 text-warning" />
+                <h3 className="text-base font-medium text-text">
+                  安全证据（近 {security.total} 条）
+                </h3>
+              </div>
+
+              <div className="grid grid-cols-3 gap-3 mb-4">
+                <div className="bg-surface-active rounded p-3 text-center">
+                  <p className="text-xs text-text-secondary mb-1">可疑</p>
+                  <p className="text-lg font-semibold text-text">{security.suspicious}</p>
+                </div>
+                <div className="bg-surface-active rounded p-3 text-center">
+                  <p className="text-xs text-text-secondary mb-1">已标记</p>
+                  <p className="text-lg font-semibold text-warning">{security.flagged}</p>
+                </div>
+                <div className="bg-surface-active rounded p-3 text-center">
+                  <p className="text-xs text-text-secondary mb-1">已阻断</p>
+                  <p className="text-lg font-semibold text-error">{security.blocked}</p>
+                </div>
+              </div>
+
+              {security.recent.length > 0 && (
+                <div className="space-y-2">
+                  {security.recent.map((entry, idx) => (
+                    <div
+                      key={`${entry.time}-${idx}`}
+                      className="flex items-center justify-between text-xs"
+                    >
+                      <span className="text-text-secondary">{entry.tool}</span>
+                      <span
+                        className={
+                          entry.verdict === "blocked"
+                            ? "text-error font-medium"
+                            : entry.verdict === "flagged"
+                              ? "text-warning font-medium"
+                              : "text-text-tertiary"
+                        }
+                      >
+                        {SECURITY_VERDICT_LABEL[entry.verdict] ?? entry.verdict}
+                        {entry.signals.length > 0 && `（${entry.signals.join(", ")}）`}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* 面板不承载参数原文：证据正文请在 security_journal.jsonl（已脱敏）查看 */}
+              <p className="text-xs text-text-tertiary mt-3">
+                参数原文不入面板，证据正文见 ~/.sinocode/security/security_journal.jsonl
+              </p>
+            </div>
+          )}
 
           {/* 用量核算（持久账本） */}
           {usage && (

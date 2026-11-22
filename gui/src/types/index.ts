@@ -207,6 +207,32 @@ export interface DashboardStats {
   tps?: number | null;
 }
 
+/// 安全证据日志中的一条观测摘要
+///
+/// 刻意不含 `arguments`：证据原文可能带路径/命令/令牌，面板不承载敏感原文。
+/// 需要原文时去 `~/.sinocode/security/security_journal.jsonl`（已脱敏）里查。
+export interface SecurityJournalEntry {
+  /** Unix 时间戳（秒，含小数） */
+  time: number;
+  tool: string;
+  /** suspicious / flagged / blocked */
+  verdict: "suspicious" | "flagged" | "blocked" | "passed";
+  /** 命中的规则 id（不含规则正文） */
+  signals: string[];
+  session_id?: string | null;
+}
+
+/// 安全证据日志摘要（P3）
+export interface SecurityJournalSummary {
+  /** 计入统计的条数（最多 1000 条，日志是 append-only 无上限） */
+  total: number;
+  suspicious: number;
+  flagged: number;
+  blocked: number;
+  /** 最近若干条，按时间正序（最新在最后） */
+  recent: SecurityJournalEntry[];
+}
+
 /// 单模型用量条目
 export interface ModelUsageEntry {
   model: string;

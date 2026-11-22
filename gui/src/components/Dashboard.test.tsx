@@ -186,4 +186,71 @@ describe("Dashboard 组件", () => {
     // 按模型条目（用量核算区块出现 deepseek-chat）
     expect(screen.getAllByText("deepseek-chat").length).toBeGreaterThan(0);
   });
+
+  it("安全摘要返回数据时展示三档计数与最近命中规则", async () => {
+    mockInvoke((cmd: string) => {
+      if (cmd === "get_security_summary") {
+        return Promise.resolve({
+          total: 3,
+          suspicious: 1,
+          flagged: 1,
+          blocked: 1,
+          recent: [
+            { time: 1.0, tool: "run_command", verdict: "suspicious", signals: ["curl_pipe_shell"], session_id: "s1" },
+            { time: 2.0, tool: "write_file", verdict: "flagged", signals: [], session_id: "s2" },
+            { time: 3.0, tool: "write_file", verdict: "blocked", signals: ["self_protection"], session_id: "s3" },
+          ],
+        });
+      }
+      if (cmd === "get_dashboard_stats") return Promise.resolve(mockStats);
+      if (cmd === "list_sessions") return Promise.resolve([]);
+      return Promise.resolve(undefined);
+    });
+    render(<Dashboard />);
+    await waitFor(() => {
+      expect(screen.getByText("安全证据（近 3 条）")).toBeInTheDocument();
+    });
+    // 三档标签与中文映射（计数卡片与明细条目都会出现，故用 getAllByText）
+    expect(screen.getAllByText("可疑").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("已标记").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("已阻断").length).toBeGreaterThan(0);
+    // 命中规则 id 随条目展示
+    expect(screen.getByText(/curl_pipe_shell/)).toBeInTheDocument();
+    // 参数原文不入面板
+    expect(
+      screen.getByText(/参数原文不入面板/)
+    ).toBeInTheDocument();
+  });
+
+  it("安全摘要为空时不渲染该区块（不占用版面）", async () => {
+    mockInvoke((cmd: string) => {
+      if (cmd === "get_security_summary") {
+        return Promise.resolve({ total: 0, suspicious: 0, flagged: 0, blocked: 0, recent: [] });
+      }
+      if (cmd === "get_dashboard_stats") return Promise.resolve(mockStats);
+      if (cmd === "list_sessions") return Promise.resolve([]);
+      return Promise.resolve(undefined);
+    });
+    render(<Dashboard />);
+    await waitFor(() => {
+      expect(screen.getAllByText("1.5K").length).toBeGreaterThan(0);
+    });
+    expect(screen.queryByText(/安全证据/)).not.toBeInTheDocument();
+  });
+
+  it("安全摘要接口失败不影响仪表盘其它区块", async () => {
+    mockInvoke((cmd: string) => {
+      if (cmd === "get_security_summary") return Promise.reject(new Error("未注册"));
+      if (cmd === "get_dashboard_stats") return Promise.resolve(mockStats);
+      if (cmd === "list_sessions") return Promise.resolve([]);
+      return Promise.resolve(undefined);
+    });
+    render(<Dashboard />);
+    await waitFor(() => {
+      expect(screen.getAllByText("1.5K").length).toBeGreaterThan(0);
+    });
+    // 不作为错误展示，也不渲染空区块
+    expect(screen.queryByText(/未注册/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/安全证据/)).not.toBeInTheDocument();
+  });
 });

@@ -490,6 +490,11 @@ $contracts = @(
         # E4 canary 冒烟集：定义 + CLI 入口
         id = 'eval-canary-wired'; needle = 'canary_suite('; minFiles = 2
         note = 'canary.rs 定义 + CLI `sinocode eval canary` 真实调用；只定义不接线则冒烟集永远没人跑'
+    },
+    @{
+        # P3 安全证据日志：只读门面 + GUI 仪表盘消费
+        id = 'security-journal-observed'; needle = 'observe_journal('; minFiles = 2
+        note = 'security_gate 定义只读摘要 + GUI get_security_summary 消费；缺消费则证据日志永远只写不读（命中规则后只能靠人翻 JSONL）'
     }
 )
 

@@ -1303,6 +1303,7 @@ Start-Sleep -Milliseconds 300
             // 仪表盘
             commands::dashboard::get_dashboard_stats,
             commands::dashboard::get_dashboard_usage,
+            commands::dashboard::get_security_summary,
             // MCP 服务器管理
             commands::mcp::get_mcp_server_status,
             commands::mcp::get_mcp_configs,

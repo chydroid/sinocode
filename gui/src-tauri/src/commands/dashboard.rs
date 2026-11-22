@@ -395,3 +395,23 @@ pub(crate) fn get_dashboard_usage() -> Result<UsageAccountingStats, String> {
         by_model: by_model_vec,
     })
 }
+
+/// 获取安全证据日志摘要（P3：把只写不读的 journal 变成可见能力）
+///
+/// 证据日志此前只有 `record`、没有消费者：命中规则后落盘的 JSONL 只能靠人
+/// 手动翻。这里给仪表盘一个只读入口，按判定档位（suspicious/flagged/blocked）
+/// 返回计数与最近若干条明细。
+///
+/// 刻意**不回传 `arguments` 原文**：证据原文可能含路径、命令、令牌，面板不该
+/// 承载；需要原文时去 `security_journal.jsonl`（已脱敏）里查。
+#[tauri::command]
+pub(crate) fn get_security_summary(
+    session_id: Option<String>,
+    limit: Option<usize>,
+) -> Result<sinocode_core::agent::JournalSummary, String> {
+    // limit 只影响 recent 明细条数，不影响计数
+    Ok(sinocode_core::agent::observe_journal(
+        session_id.as_deref(),
+        limit.unwrap_or(20),
+    ))
+}

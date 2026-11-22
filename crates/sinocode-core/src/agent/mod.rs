@@ -67,6 +67,10 @@ use sinocode_sandbox::permission::{
 // 沙箱预检结论类型：hooks_sandbox 是私有模块，经此处再导出给宿主（TUI 审批门
 // match 它的变体）；实现见 `hooks_sandbox::check_sandbox_for_tool`。
 pub use hooks_sandbox::SandboxVerdict;
+// P3：证据日志的**只读**观测门面。security_gate 是私有模块（判定链细节不该
+// 外泄），但「最近命中了哪些规则」是宿主（GUI 仪表盘 / CLI）需要的可观测性，
+// 因此只再导出查询函数与摘要结构。
+pub use security_gate::{observe_journal, JournalEntry, JournalSummary};
 use sinocode_tools::error::ToolError;
 use sinocode_tools::executor::ToolExecutor;
 use sinocode_tools::mcp::McpClient;

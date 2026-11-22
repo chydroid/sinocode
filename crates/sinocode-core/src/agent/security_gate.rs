@@ -188,6 +188,86 @@ pub(crate) fn runtime() -> &'static SecurityRuntime {
     })
 }
 
+/// 证据日志的可观测摘要（P3）。
+///
+/// 证据日志此前是**只写不读**的：`SecurityJournal::record` 每命中一次就落盘，
+/// 却没有任何消费者，等于审计线索只能靠人拿文本编辑器翻 JSONL。这里给它一个
+/// 只读门面，GUI 仪表盘与 CLI 都能用。
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct JournalSummary {
+    /// 计入统计的观测条数（最多 `SUMMARY_SCAN_CAP` 条，见 `journal_summary`）
+    pub total: usize,
+    pub suspicious: usize,
+    pub flagged: usize,
+    pub blocked: usize,
+    /// 最近若干条（按时间正序，最新的在最后）
+    pub recent: Vec<JournalEntry>,
+}
+
+/// 面板用的一条观测摘要。
+///
+/// 刻意**不带 `arguments`**：证据原文里可能有路径、命令、令牌，面板不该承载
+/// 敏感原文；需要原文时去 journal 文件里查，那里已脱敏。
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct JournalEntry {
+    /// Unix 时间戳（秒，含小数），由调用方自行格式化
+    pub time: f64,
+    pub tool: String,
+    /// `suspicious` / `flagged` / `blocked`
+    pub verdict: &'static str,
+    /// 命中的规则 id（不含规则正文）
+    pub signals: Vec<String>,
+    pub session_id: Option<String>,
+}
+
+/// 统计口径上限：证据日志可能很长，面板只需要"近期分布"，不做全量扫描。
+pub const SUMMARY_SCAN_CAP: usize = 1_000;
+
+impl SecurityRuntime {
+    /// 汇总证据日志：按判定档位计数 + 最近 N 条明细。
+    ///
+    /// 计数只覆盖最近 `SUMMARY_SCAN_CAP` 条（日志是 append-only，无上限）；
+    /// 面板要的是趋势而不是精确账本，全量扫描会让打开仪表盘变慢。
+    pub(crate) fn journal_summary(&self, session_id: Option<&str>, limit: usize) -> JournalSummary {
+        let observations = self.journal.query(session_id, None, SUMMARY_SCAN_CAP);
+        let mut summary = JournalSummary {
+            total: observations.len(),
+            ..Default::default()
+        };
+        for observation in &observations {
+            match observation.verdict {
+                Verdict::Suspicious => summary.suspicious += 1,
+                Verdict::Flagged => summary.flagged += 1,
+                Verdict::Blocked => summary.blocked += 1,
+                // Passed 不入日志（record 直接丢弃），这里只是穷尽匹配
+                Verdict::Passed => {}
+            }
+        }
+        let keep = limit.min(observations.len());
+        summary.recent = observations[observations.len() - keep..]
+            .iter()
+            .map(|observation| JournalEntry {
+                time: observation.time,
+                tool: observation.tool.clone(),
+                verdict: match observation.verdict {
+                    Verdict::Suspicious => "suspicious",
+                    Verdict::Flagged => "flagged",
+                    Verdict::Blocked => "blocked",
+                    Verdict::Passed => "passed",
+                },
+                signals: observation.signals.iter().map(|s| s.id.clone()).collect(),
+                session_id: observation.session_id.clone(),
+            })
+            .collect();
+        summary
+    }
+}
+
+/// 查询进程级证据日志摘要（P3 的只读入口）。
+pub fn observe_journal(session_id: Option<&str>, limit: usize) -> JournalSummary {
+    runtime().journal_summary(session_id, limit)
+}
+
 /// 证据日志默认目录：`<SINOCODE_HOME>/security`，缺省 `~/.sinocode/security`。
 fn default_journal_dir() -> PathBuf {
     if let Ok(home) = std::env::var("SINOCODE_HOME") {
@@ -275,5 +355,86 @@ mod tests {
 
         let other = json!({ "path": "src/main.rs", "content": "fn main() {}" });
         assert!(self_protection_reason("write_file", &other, &journal).is_none());
+    }
+
+    /// P3：证据日志摘要必须按档位计数，且只回传规则 id（不带 arguments 原文）。
+    #[test]
+    fn journal_summary_counts_verdicts_and_omits_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        // LogOnly：self-protection 降级为 Flagged（只记不拦）
+        let log_only = runtime_for(SecurityMode::LogOnly, dir.path().to_path_buf());
+        log_only.assess(
+            "write_file",
+            &json!({ "path": log_only.journal_path().to_string_lossy(), "content": "" }),
+            Some("s-2"),
+            &[],
+            Some("self-protection: 试图改动安全证据日志".to_string()),
+        );
+        // 同一目录下用 Enforce 再判定一次：同样的 self-protection 记为 Blocked。
+        // 注意两个 runtime 共用同一份日志文件，摘要因此同时覆盖两档。
+        let enforce = runtime_for(SecurityMode::Enforce, dir.path().to_path_buf());
+        enforce.assess(
+            "write_file",
+            &json!({ "path": enforce.journal_path().to_string_lossy(), "content": "" }),
+            Some("s-3"),
+            &[],
+            Some("self-protection: 试图改动安全证据日志".to_string()),
+        );
+        // 未命中任何规则：Passed 不入日志，不参与计数
+        log_only.assess(
+            "read_file",
+            &json!({ "path": "src/main.rs" }),
+            None,
+            &[],
+            None,
+        );
+
+        let summary = enforce.journal_summary(None, 10);
+        // 注：`SecurityJournal` 构造时把文件读进内存索引、之后只增量追加，
+        // 因此两个 runtime 实例各自的内存视图不同。生产里只有 `runtime()`
+        // 一个进程级实例，不存在这个问题；这里必须用后构造的 enforce 来查，
+        // 才能同时看到「文件里的旧记录 + 自己新写的记录」。
+        assert_eq!(summary.total, 2, "只有两条非 Passed 观测: {summary:?}");
+        assert_eq!(
+            summary.flagged, 1,
+            "LogOnly 下应降级为 Flagged: {summary:?}"
+        );
+        assert_eq!(summary.blocked, 1, "Enforce 下应记为 Blocked: {summary:?}");
+        assert_eq!(
+            summary.suspicious + summary.flagged + summary.blocked,
+            summary.total,
+            "三档之和应等于总数（Passed 不入日志）"
+        );
+        // 最近 N 条按时间正序：最后一条是 Enforce 那次 Blocked
+        let last = summary.recent.last().expect("应有 recent 明细");
+        assert_eq!(last.verdict, "blocked");
+        assert_eq!(last.tool, "write_file");
+        assert_eq!(last.session_id.as_deref(), Some("s-3"));
+        // 敏感原文不外泄：JournalEntry 结构里根本没有 arguments 字段，
+        // 序列化后也不该出现被判定参数里的路径正文
+        let json = serde_json::to_string(&summary).unwrap();
+        assert!(
+            !json.contains("src/main.rs") && !json.contains("security_journal.jsonl"),
+            "摘要不得带出原始参数: {json}"
+        );
+    }
+
+    /// limit 要真的截断，且保留的是**最近**的 N 条。
+    #[test]
+    fn journal_summary_respects_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime_for(SecurityMode::LogOnly, dir.path().to_path_buf());
+        for _ in 0..3 {
+            rt.assess(
+                "write_file",
+                &json!({ "path": rt.journal_path().to_string_lossy() }),
+                None,
+                &[],
+                Some("self-protection".to_string()),
+            );
+        }
+        let summary = rt.journal_summary(None, 1);
+        assert_eq!(summary.recent.len(), 1);
+        assert_eq!(summary.total, 3, "计数不受 limit 影响");
     }
 }
