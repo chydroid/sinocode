@@ -72,9 +72,64 @@ Windows 没有等价 POSIX 位，尽力而为。
 
 - `loss_mask` 覆盖 **prompt + completion 全长**，prompt 段必须全 0；
 - `reward: null` 表示这一轮**未被评分**，与 `0.0`（评分为 0）语义不同；
-- `metadata.source` 区分 `main_loop`（主循环）与 `subagent`（子代理）。
+- `metadata.source` 区分 `main_loop`（主循环）与 `subagent`（子代理）；
+- `metadata.adapter` 是生效的 LoRA adapter 版本标签（见 §4.1），未配置 adapter 时不出现；
+- `metadata.advantage` / `metadata.group_id` 是 GRPO 组内优势（见 §4.2），
+  只有组内产生有效信号时才出现——**丢弃的组不写这个字段**，而不是写 0。
 
-## 4. logprob 模式：processed vs raw
+## 4. 组采样（GRPO）与 adapter 版本
+
+### 4.1 adapter profile（`{name}-v{N}`）
+
+手写 `extra_body` 能挂 LoRA，但没法回答"这批轨迹是哪个 adapter 产的"。配置层加一层命名 profile：
+
+```toml
+[[general.adapter_profiles]]
+name = "reward"
+version = 3
+body = { lora = "reward_v3", return_token_ids = true, logprobs = true }
+
+[[general.providers]]
+name = "vllm"
+provider_type = "openai"
+api = "openai"
+model = "base"
+adapter_profile = "reward"          # 引用上面的 profile
+```
+
+- `body` **原样合并**进请求体顶层。SinoCode 不猜各家引擎的字段名（vLLM 认 `model`/`lora`，
+  SGLang 认 `lora_path`），由用户按自己的服务填。
+- 合并优先级：**profile 打底、手写 `extra_body` 覆盖**（显式覆盖优先）。
+- 版本标签 `{name}-v{version}` 记进 `metadata.adapter`，训练侧据此区分 A/B。
+- 原子性：profile 在 provider 构造期一次性解析成不可变快照，切 profile 只能重建 provider，
+  不存在"一半请求还在旧 adapter"的中间态。
+
+### 4.2 组采样与优势
+
+```bash
+SINOCODE_EVAL_N_GENERATIONS=4   # 同一个 case 跑 4 次，id 变 a#g0..a#g3
+```
+
+- 每次 rollout 用独立 session id，侧车 trace 也因此分开（否则 n 次写同一个文件）。
+- 跑完按原始 case id 归组算优势：均值/样本标准差只在**已评分**样本上算，
+  `advantage = (r - mean) / (std + 1e-4)`（对齐 TRL GRPOTrainer）。
+- 三种情况整组丢弃、优势留空：全部未评分、只有 1 个已评分（样本标准差无定义）、
+  零方差。零方差组 TRL 会算出全员 0 继续训练，这里直接丢弃——全 0 优势对策略梯度
+  没有贡献，留着只会烧 rollout 预算。
+- 报告里会渲染「任务区分度」：全过=太简单、全不过=太难，都没有梯度信号。
+
+### 4.3 任务准入与复筛
+
+```bash
+SINOCODE_EVAL_ADMISSION=1   # 跑之前先做静态准入检查
+```
+
+准入挡的是结构性坏任务（空 prompt、没有脚本轮次、fixture 路径越界、id 重复），
+在花 rollout 预算**之前**拒绝，被拒任务以「准入拒绝」出现在报告里而不是消失。
+默认关闭：新规则不该让存量任务集突然集体消失。
+
+
+## 5. logprob 模式：processed vs raw
 
 不同引擎对 `logprobs` 的解释不同：
 
@@ -85,14 +140,14 @@ Windows 没有等价 POSIX 位，尽力而为。
 比值**判别：`processed ≈ 0.5`、`raw ≈ 1.0`，结论写入 `logprob_mode` 字段。
 `raw` 只能用于评测，不能直接进训练。
 
-## 5. token / logprob 配对校验
+## 6. token / logprob 配对校验
 
 引擎返回里 token id 与 logprob 是两个独立数组，长度本应一致。实现按 OpenEnv
 `_pairing_mismatch` 的语义做**逐位置核对**：一旦错位，**保留 token id、丢弃整段
 logprob**，并记一条 `token_logprob_pairing_mismatch` 告警——宁可少一个训练信号，
 也不接受错位的训练信号。
 
-## 6. 导出
+## 7. 导出
 
 ```bash
 # 1) 先跑评测，得到 EvalReport JSON
@@ -133,7 +188,7 @@ JSONL 里每行都是**纯样本**，下游可直接喂；`schema_version` 放�
 SINOCODE_ALLOW_UNREDACTED_EXPORT=1 sinocode trace export report.json --no-redact
 ```
 
-## 7. 已知限制
+## 8. 已知限制
 
 - **只覆盖流式 + OpenAI 兼容 provider**：非流式路径与其他 provider 目前没有
   token 级捕获，导出时这些 case 会被跳过（不是静默产出错样本）。

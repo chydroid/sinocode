@@ -450,6 +450,26 @@ $contracts = @(
         # P1 安全判定门：定义 + 工具预检真实调用
         id = 'security-gate-wired'; needle = 'security_gate::runtime()'; minFiles = 1
         note = 'sandbox/security.rs 的判定链必须在 core 工具预检（check_sandbox_guard）里真实调用；只定义不接线等于安全能力不存在'
+    },
+    @{
+        # E2 GRPO 组内优势：定义 + 套件归组写入
+        id = 'grpo-group-advantage'; needle = 'group_advantages('; minFiles = 2
+        note = 'harness_intel 定义 + runner 归组写回 CaseOutcome.advantage；只定义不接线则优势永不落盘，n_generations 只是白跑'
+    },
+    @{
+        # E4 任务准入：定义 + 套件运行前的闸门
+        id = 'eval-admission-wired'; needle = 'admit_suite('; minFiles = 2
+        note = 'admission.rs 定义 + runner 在花 rollout 预算前调用（SINOCODE_EVAL_ADMISSION=1）；只定义不接线 = 准入规则形同虚设'
+    },
+    @{
+        # E4 复筛：定义 + 报告渲染区分度
+        id = 'eval-screening-wired'; needle = 'screen_scores('; minFiles = 2
+        note = 'admission.rs 定义 + EvalReport::to_markdown 渲染分组区分度；不渲染则「太简单/太难」的任务永远不会被人看见'
+    },
+    @{
+        # A1 adapter profile：注入 + 透出 + 两条推理路径记进 trace
+        id = 'adapter-profile-wired'; needle = 'adapter_tag'; minFiles = 3
+        note = 'config 展开 profile 写 adapter_tag + ModelProvider 默认透出 + stream_inference/run_single 写进训练样本 metadata；缺任一处则 trace 无法区分 adapter A/B'
     }
 )
 

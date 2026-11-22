@@ -671,6 +671,104 @@ pub fn validate_training_trace(trace: &TrainingTrace) -> Result<(), TraceError> 
     Ok(())
 }
 
+// -----------------------------------------------------------------------------
+// GRPO 组内优势（对齐 TRL GRPOTrainer 的 reduce/whiten 两步）
+// -----------------------------------------------------------------------------
+
+/// 组内优势被丢弃的原因。
+///
+/// 这三种情况下组内没有可用的相对信号，优势必须保持 `None`（而不是 0）：
+/// 写 0 会让下游误以为「这一组人人居中」，把无效 rollout 当有效样本训练。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupDropReason {
+    /// 组内全部未评分（transport 失败 / 未断言）
+    AllUnscored,
+    /// 只有 1 个已评分：样本标准差无定义（分母 n-1 = 0）
+    TooFewScored,
+    /// 已评分值完全相同：归一化后全员 0，无学习信号
+    ZeroVariance,
+}
+
+/// 一次组内优势计算的结果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupAdvantage {
+    /// 与输入等长；`None` = 该 rollout 未评分（或整组被丢弃）
+    pub advantages: Vec<Option<f64>>,
+    /// 组被丢弃的原因；`None` 表示这一组可用
+    pub dropped: Option<GroupDropReason>,
+    /// 组内已评分的数量
+    pub scored: usize,
+}
+
+/// TRL 在归一化时加的 epsilon：`advantages / (std + 1e-4)`。
+pub const GROUP_ADVANTAGE_EPS: f64 = 1e-4;
+
+/// 计算一个 prompt 的 n 次 rollout 的组内优势（GRPO）。
+///
+/// 口径与 TRL `GRPOTrainer` 一致：
+/// - 均值/标准差只在**已评分**样本上算，`None` 等价于 NaN 不参与统计；
+/// - 标准差用样本口径（分母 `n-1`，对齐 `torch.std` 默认 `unbiased=True`）；
+/// - `advantage_i = (r_i - mean) / (std + 1e-4)`，未评分样本保持 `None`。
+///
+/// 与 TRL 的一处**有意差异**：零方差组 TRL 会算出全员 0 并继续训练，
+/// 这里直接标记丢弃——全 0 优势的组对策略梯度没有任何贡献，留着只会浪费
+/// rollout 预算，还容易在日志里被误读成「这组学到了东西」。
+pub fn group_advantages(rewards: &[Option<f64>]) -> GroupAdvantage {
+    let scored_values: Vec<f64> = rewards.iter().filter_map(|r| *r).collect();
+    let scored = scored_values.len();
+
+    if scored == 0 {
+        return GroupAdvantage {
+            advantages: vec![None; rewards.len()],
+            dropped: Some(GroupDropReason::AllUnscored),
+            scored: 0,
+        };
+    }
+    if scored < 2 {
+        return GroupAdvantage {
+            advantages: vec![None; rewards.len()],
+            dropped: Some(GroupDropReason::TooFewScored),
+            scored,
+        };
+    }
+
+    let n = scored as f64;
+    let mean = scored_values.iter().sum::<f64>() / n;
+    // 样本方差（n-1）；scored >= 2 保证分母不为 0
+    let variance = scored_values
+        .iter()
+        .map(|r| {
+            let d = r - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / (n - 1.0);
+    let std = variance.sqrt();
+
+    // 浮点比较用相对阈值：直接 `std == 0.0` 在 1e-17 这种噪声上会误判为「有方差」，
+    // 除出天文数字的优势把整批梯度打爆。
+    let scale = scored_values.iter().map(|r| r.abs()).fold(0.0, f64::max);
+    let flat = std <= f64::EPSILON.max(scale * 1e-12);
+
+    if flat {
+        return GroupAdvantage {
+            advantages: vec![None; rewards.len()],
+            dropped: Some(GroupDropReason::ZeroVariance),
+            scored,
+        };
+    }
+
+    let denom = std + GROUP_ADVANTAGE_EPS;
+    GroupAdvantage {
+        advantages: rewards
+            .iter()
+            .map(|r| r.map(|value| (value - mean) / denom))
+            .collect(),
+        dropped: None,
+        scored,
+    }
+}
+
 /// 从一个 token 捕获构造训练 turn。
 ///
 /// - `loss_mask` 为空时按 `build_loss_mask(prompt.len, completion.len, None)` 推导；
@@ -1162,5 +1260,57 @@ mod tests {
 
         crate::trace::reset_writers();
         std::env::remove_var("SINOCODE_HOME");
+    }
+
+    // ---- GRPO 组内优势 ----
+
+    #[test]
+    fn group_advantages_normalizes_and_skips_unscored() {
+        let rewards = [Some(1.0), Some(0.0), None];
+        let result = group_advantages(&rewards);
+        assert_eq!(result.dropped, None);
+        assert_eq!(result.scored, 2);
+
+        // 均值 0.5，样本标准差 sqrt(0.5) ≈ 0.70711，优势 ±0.7070（eps 1e-4）
+        let up = result.advantages[0].expect("已评分应有优势");
+        let down = result.advantages[1].expect("已评分应有优势");
+        assert!(up > 0.0, "高于均值的样本优势应为正，实际 {up}");
+        assert!(down < 0.0, "低于均值的样本优势应为负，实际 {down}");
+        assert!((up + down).abs() < 1e-9, "优势应零均值，实际 {}", up + down);
+        assert!((up - 0.7070).abs() < 1e-3, "归一化幅值不对: {up}");
+        // unscored 必须保持 None，不能被算成 0
+        assert_eq!(result.advantages[2], None);
+    }
+
+    #[test]
+    fn group_advantages_drops_all_unscored() {
+        let result = group_advantages(&[None, None, None]);
+        assert_eq!(result.dropped, Some(GroupDropReason::AllUnscored));
+        assert_eq!(result.advantages, vec![None, None, None]);
+        assert_eq!(result.scored, 0);
+    }
+
+    #[test]
+    fn group_advantages_drops_zero_variance() {
+        let result = group_advantages(&[Some(1.0), Some(1.0), Some(1.0)]);
+        assert_eq!(result.dropped, Some(GroupDropReason::ZeroVariance));
+        assert!(result.advantages.iter().all(|a| a.is_none()));
+        assert_eq!(result.scored, 3);
+    }
+
+    #[test]
+    fn group_advantages_drops_single_scored() {
+        // 只有 1 个已评分：样本标准差分母为 0，不能硬算
+        let result = group_advantages(&[Some(1.0), None, None]);
+        assert_eq!(result.dropped, Some(GroupDropReason::TooFewScored));
+        assert!(result.advantages.iter().all(|a| a.is_none()));
+        assert_eq!(result.scored, 1);
+    }
+
+    #[test]
+    fn group_advantages_tolerates_tiny_numeric_noise() {
+        // 1e-17 级的抖动不算「有方差」，否则会除出天文数字的优势
+        let result = group_advantages(&[Some(1.0), Some(1.0 + 1e-17)]);
+        assert_eq!(result.dropped, Some(GroupDropReason::ZeroVariance));
     }
 }

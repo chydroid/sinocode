@@ -240,6 +240,10 @@ pub struct GeneralConfig {
     #[serde(default)]
     pub providers: Vec<ProviderEntry>,
 
+    /// 命名 LoRA adapter profile（A1）；由 `ProviderEntry.adapter_profile` 引用
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adapter_profiles: Vec<AdapterProfile>,
+
     /// 命令白名单（可选），用于限制 run_command 可执行的命令
     #[serde(default)]
     pub allowed_commands: Vec<String>,
@@ -452,6 +456,43 @@ pub struct ProviderEntry {
     /// 只接受 JSON object，非 object 在配置加载时忽略并 `warn!`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_body: Option<serde_json::Value>,
+
+    /// 引用 `[[general.adapter_profiles]]` 里的命名 adapter profile（A1）。
+    ///
+    /// 相比手写 `extra_body`，profile 多带一个**版本号**：请求体片段与版本绑定在一起，
+    /// 每次推理都会把 `{name}-v{version}` 记进训练轨迹的 metadata，训练侧据此区分
+    /// adapter A/B。切换 profile 是整体替换 provider（见 `resolve_adapter_profiles`），
+    /// 不会出现"一半请求还在旧 adapter"的中间态。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_profile: Option<String>,
+}
+
+/// 命名 LoRA adapter profile（A1）。
+///
+/// `body` 是**原样合并**进 `/chat/completions` 请求体顶层的片段。SinoCode 不猜
+/// 各家推理引擎的字段名（vLLM 认 `model`/`lora`，SGLang 认 `lora_path`，网关各不相同），
+/// 由用户按自己的服务填；这里负责的是「命名 + 版本 + 记录」，不是猜协议。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AdapterProfile {
+    /// profile 名（`ProviderEntry.adapter_profile` 引用它）
+    pub name: String,
+    /// 版本号，从 1 开始；发布新 adapter 时递增，旧轨迹仍能对上旧版本
+    #[serde(default = "default_adapter_version")]
+    pub version: u32,
+    /// 注入请求体的片段，必须是 JSON object
+    #[serde(default)]
+    pub body: serde_json::Value,
+}
+
+fn default_adapter_version() -> u32 {
+    1
+}
+
+impl AdapterProfile {
+    /// 写进日志与训练轨迹的标签：`{name}-v{version}`。
+    pub fn tag(&self) -> String {
+        format!("{}-v{}", self.name, self.version)
+    }
 }
 
 impl ProviderEntry {
@@ -553,6 +594,7 @@ impl Default for GeneralConfig {
             project_root: None,
             recent_projects: Vec::new(),
             providers: Vec::new(),
+            adapter_profiles: Vec::new(),
             allowed_commands: Vec::new(),
             theme: default_theme(),
             language: default_language(),
@@ -2222,6 +2264,7 @@ port = 9876
 fn provider_config_with_cache(
     mut provider_config: ProviderConfig,
     entry: &ProviderEntry,
+    profiles: &[AdapterProfile],
 ) -> ProviderConfig {
     if let Some(ref ttl) = entry.cache_ttl {
         let ttl = ttl.trim();
@@ -2265,7 +2308,76 @@ fn provider_config_with_cache(
             );
         }
     }
+    apply_adapter_profile(&mut provider_config, entry, profiles);
     apply_compat_switches(provider_config, entry)
+}
+
+/// A1：把命名 adapter profile 展开成请求体片段 + 版本标签。
+///
+/// 合并优先级：**profile 打底，手写 `extra_body` 覆盖**。手写值是用户对该端点
+/// 的显式覆盖（比如临时改 `lora` 名做 A/B），不能被 profile 悄悄顶掉。
+/// 版本标签 `{name}-v{version}` 写进 `extra.adapter_tag`，由 provider 的
+/// `adapter_tag()` 透出，最终落进训练轨迹 metadata——训练侧靠它区分 adapter A/B。
+fn apply_adapter_profile(
+    provider_config: &mut ProviderConfig,
+    entry: &ProviderEntry,
+    profiles: &[AdapterProfile],
+) {
+    let Some(name) = entry
+        .adapter_profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+
+    let Some(profile) = profiles.iter().find(|p| p.name == name) else {
+        warn!(
+            "提供商 {} 引用的 adapter profile '{}' 不存在，已忽略（可用 profile: {}）",
+            entry.name,
+            name,
+            if profiles.is_empty() {
+                "（未配置）".to_string()
+            } else {
+                profiles
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        );
+        return;
+    };
+
+    if !profile.body.is_object() {
+        warn!(
+            "adapter profile '{}' 的 body 不是 JSON object，已忽略",
+            profile.name
+        );
+        return;
+    }
+
+    let mut merged = profile.body.clone();
+    if let Some(existing) = provider_config
+        .extra
+        .get("extra_body_json")
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+    {
+        if let (Some(target), Some(source)) = (merged.as_object_mut(), existing.as_object()) {
+            for (key, value) in source {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    if let Ok(json) = serde_json::to_string(&merged) {
+        provider_config
+            .extra
+            .insert("extra_body_json".to_string(), json);
+    }
+    provider_config
+        .extra
+        .insert("adapter_tag".to_string(), profile.tag());
 }
 
 /// 把 `ProviderEntry.compat` 的白名单开关映射进 `ProviderConfig.extra`，
@@ -2315,6 +2427,10 @@ pub fn create_provider_from_entry(
     config: &SinoCodeConfig,
     entry: &ProviderEntry,
 ) -> Result<Arc<dyn ModelProvider>, String> {
+    // A1：命名 adapter profile（版本与请求体片段绑定）。整份配置在构造期一次性
+    // 解析成不可变快照，切换 profile 只能重建 provider——不存在"一半旧一半新"的
+    // 中间态，这是本轮要求的原子性落实点。
+    let profiles: &[AdapterProfile] = config.general.adapter_profiles.as_slice();
     // v1.0.557：存量坏数据自愈——entry.model 可能被历史版本写成「provider/
     // 限定值再包一层本提供商前缀」（实测 magpie 存过 magpie/magpie/auto/hy4free，
     // 目录真名 auto/hy4free）。is_model_available 的「default_model 恒可用」
@@ -2371,8 +2487,10 @@ pub fn create_provider_from_entry(
     if let Some(api) = entry.api.as_deref().map(str::trim) {
         let key = keys.first().cloned().unwrap_or_default();
         let mut provider_config = match api {
-            "openai" => provider_config_with_cache(ProviderConfig::openai(&key), entry),
-            "anthropic" => provider_config_with_cache(ProviderConfig::anthropic(&key), entry),
+            "openai" => provider_config_with_cache(ProviderConfig::openai(&key), entry, profiles),
+            "anthropic" => {
+                provider_config_with_cache(ProviderConfig::anthropic(&key), entry, profiles)
+            }
             other => {
                 return Err(format!(
                     "提供商 {} 的 api 声明 '{}' 无法识别（只支持 \"openai\" / \"anthropic\"）",
@@ -2406,7 +2524,7 @@ pub fn create_provider_from_entry(
                 .cloned()
                 .ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
             let mut provider_config =
-                provider_config_with_cache(ProviderConfig::openai(&key), entry);
+                provider_config_with_cache(ProviderConfig::openai(&key), entry, profiles);
             provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {
@@ -2424,7 +2542,7 @@ pub fn create_provider_from_entry(
                 .cloned()
                 .ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
             let mut provider_config =
-                provider_config_with_cache(ProviderConfig::anthropic(&key), entry);
+                provider_config_with_cache(ProviderConfig::anthropic(&key), entry, profiles);
             provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {
@@ -2441,7 +2559,7 @@ pub fn create_provider_from_entry(
                 .cloned()
                 .ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
             let mut provider_config =
-                provider_config_with_cache(ProviderConfig::deepseek(&key), entry);
+                provider_config_with_cache(ProviderConfig::deepseek(&key), entry, profiles);
             provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {
@@ -2457,7 +2575,8 @@ pub fn create_provider_from_entry(
                 .first()
                 .cloned()
                 .ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
-            let mut provider_config = provider_config_with_cache(ProviderConfig::qwen(&key), entry);
+            let mut provider_config =
+                provider_config_with_cache(ProviderConfig::qwen(&key), entry, profiles);
             provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {
@@ -2474,7 +2593,7 @@ pub fn create_provider_from_entry(
                 .cloned()
                 .ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
             let mut provider_config =
-                provider_config_with_cache(ProviderConfig::zhipu(&key), entry);
+                provider_config_with_cache(ProviderConfig::zhipu(&key), entry, profiles);
             provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {
@@ -2493,7 +2612,7 @@ pub fn create_provider_from_entry(
             let sk =
                 secret_key.ok_or_else(|| format!("提供商 {} 的 Secret Key 未配置", entry.name))?;
             let mut provider_config =
-                provider_config_with_cache(ProviderConfig::wenxin(&key, &sk), entry);
+                provider_config_with_cache(ProviderConfig::wenxin(&key, &sk), entry, profiles);
             provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             Arc::new(
@@ -2503,7 +2622,7 @@ pub fn create_provider_from_entry(
         }
         "ollama" => {
             let mut provider_config =
-                provider_config_with_cache(ProviderConfig::ollama(&entry.model), entry);
+                provider_config_with_cache(ProviderConfig::ollama(&entry.model), entry, profiles);
             provider_config.available_models = entry.available_models.clone();
             if let Some(ref base_url) = entry.base_url {
                 provider_config.base_url = base_url.clone();
@@ -2515,7 +2634,7 @@ pub fn create_provider_from_entry(
         }
         "lmstudio" => {
             let mut provider_config =
-                provider_config_with_cache(ProviderConfig::lmstudio(&entry.model), entry);
+                provider_config_with_cache(ProviderConfig::lmstudio(&entry.model), entry, profiles);
             provider_config.available_models = entry.available_models.clone();
             if let Some(ref base_url) = entry.base_url {
                 provider_config.base_url = base_url.clone();
@@ -2532,15 +2651,33 @@ pub fn create_provider_from_entry(
             // 内层 match 的所有分支已被外层 match 的 or 模式覆盖，
             // 但仍返回错误以防未来新增 provider_type 时遗漏同步内层 match
             let mut provider_config = match entry.provider_type.as_str() {
-                "mistral" => provider_config_with_cache(ProviderConfig::mistral(&key), entry),
-                "together" => provider_config_with_cache(ProviderConfig::together(&key), entry),
-                "fireworks" => provider_config_with_cache(ProviderConfig::fireworks(&key), entry),
-                "cohere" => provider_config_with_cache(ProviderConfig::cohere(&key), entry),
-                "moonshot" => provider_config_with_cache(ProviderConfig::moonshot(&key), entry),
-                "minimax" => provider_config_with_cache(ProviderConfig::minimax(&key), entry),
-                "baichuan" => provider_config_with_cache(ProviderConfig::baichuan(&key), entry),
-                "stepfun" => provider_config_with_cache(ProviderConfig::stepfun(&key), entry),
-                "vllm" => provider_config_with_cache(ProviderConfig::vllm(&entry.model), entry),
+                "mistral" => {
+                    provider_config_with_cache(ProviderConfig::mistral(&key), entry, profiles)
+                }
+                "together" => {
+                    provider_config_with_cache(ProviderConfig::together(&key), entry, profiles)
+                }
+                "fireworks" => {
+                    provider_config_with_cache(ProviderConfig::fireworks(&key), entry, profiles)
+                }
+                "cohere" => {
+                    provider_config_with_cache(ProviderConfig::cohere(&key), entry, profiles)
+                }
+                "moonshot" => {
+                    provider_config_with_cache(ProviderConfig::moonshot(&key), entry, profiles)
+                }
+                "minimax" => {
+                    provider_config_with_cache(ProviderConfig::minimax(&key), entry, profiles)
+                }
+                "baichuan" => {
+                    provider_config_with_cache(ProviderConfig::baichuan(&key), entry, profiles)
+                }
+                "stepfun" => {
+                    provider_config_with_cache(ProviderConfig::stepfun(&key), entry, profiles)
+                }
+                "vllm" => {
+                    provider_config_with_cache(ProviderConfig::vllm(&entry.model), entry, profiles)
+                }
                 other => {
                     return Err(format!(
                         "提供商 {} 的 provider_type '{}' 在内层 match 未匹配（外层 match 与内层不同步，请报告此 bug）",
@@ -2561,7 +2698,7 @@ pub fn create_provider_from_entry(
             // 其他类型默认使用 OpenAI 兼容接口
             let key = keys.first().cloned().unwrap_or_default();
             let mut provider_config =
-                provider_config_with_cache(ProviderConfig::openai(&key), entry);
+                provider_config_with_cache(ProviderConfig::openai(&key), entry, profiles);
             provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {
@@ -2937,6 +3074,7 @@ mod tests {
             cache_ttl: None,
             cache_routing_key: None,
             extra_body: None,
+            adapter_profile: None,
             compat: Default::default(),
         });
         // 无明文 key
@@ -3030,6 +3168,7 @@ poolprov = ["sk-first", "sk-second", "sk-first"]
             cache_ttl: None,
             cache_routing_key: None,
             extra_body: None,
+            adapter_profile: None,
             compat: Default::default(),
         });
         config.api_keys.insert(
@@ -3084,6 +3223,7 @@ poolprov = ["sk-first", "sk-second", "sk-first"]
             cache_ttl: None,
             cache_routing_key: None,
             extra_body: None,
+            adapter_profile: None,
             compat: Default::default(),
         };
 
@@ -3143,6 +3283,7 @@ poolprov = ["sk-first", "sk-second", "sk-first"]
             cache_ttl: None,
             cache_routing_key: None,
             extra_body: None,
+            adapter_profile: None,
             compat: Default::default(),
         };
         assert_eq!(
@@ -3322,6 +3463,7 @@ default_provider = "deepseek"
             cache_ttl: None,
             cache_routing_key: None,
             extra_body: None,
+            adapter_profile: None,
             compat: Default::default(),
         };
 
@@ -3383,6 +3525,7 @@ base_url = "https://api.custom.com/v1"
             cache_ttl: None,
             cache_routing_key: None,
             extra_body: None,
+            adapter_profile: None,
             compat: Default::default(),
         };
         // key 池路径需要配置里有明文 key；单 key 也走 api_keys 表
@@ -3494,7 +3637,7 @@ stream_options = true
         assert_eq!(entry.compat.get("reasoning_effort"), Some(&false));
         assert_eq!(entry.compat.get("stream_options"), Some(&true));
 
-        let pc = provider_config_with_cache(ProviderConfig::openai("sk-test"), entry);
+        let pc = provider_config_with_cache(ProviderConfig::openai("sk-test"), entry, &[]);
         assert_eq!(
             pc.extra.get("compat_reasoning_effort").map(String::as_str),
             Some("off"),
@@ -3529,13 +3672,14 @@ stream_options = true
             cache_ttl: None,
             cache_routing_key: None,
             extra_body: None,
+            adapter_profile: None,
             compat: Default::default(),
         };
         entry.compat.insert("stream_options".to_string(), false);
         entry.compat.insert("reasoning_effort".to_string(), true);
         entry.compat.insert("typo_key".to_string(), false);
 
-        let pc = provider_config_with_cache(ProviderConfig::openai("sk-test"), &entry);
+        let pc = provider_config_with_cache(ProviderConfig::openai("sk-test"), &entry, &[]);
         // stream_options=false → off（压过 send_stream_options 与白名单）
         assert_eq!(
             pc.extra.get("compat_stream_options").map(String::as_str),
@@ -3578,6 +3722,7 @@ stream_options = true
             cache_ttl: None,
             cache_routing_key: None,
             extra_body: None,
+            adapter_profile: None,
             compat: Default::default(),
         });
 
@@ -3617,6 +3762,7 @@ stream_options = true
             cache_ttl: None,
             cache_routing_key: None,
             extra_body: None,
+            adapter_profile: None,
             compat: Default::default(),
         });
 
@@ -3694,6 +3840,7 @@ stream_options = true
             cache_ttl: None,
             cache_routing_key: None,
             extra_body: None,
+            adapter_profile: None,
             compat: Default::default(),
         });
 
@@ -3728,6 +3875,7 @@ stream_options = true
             cache_ttl: None,
             cache_routing_key: None,
             extra_body: None,
+            adapter_profile: None,
             compat: Default::default(),
         });
         config.general.providers.push(ProviderEntry {
@@ -3744,6 +3892,7 @@ stream_options = true
             cache_ttl: None,
             cache_routing_key: None,
             extra_body: None,
+            adapter_profile: None,
             compat: Default::default(),
         });
 
@@ -3991,5 +4140,94 @@ available_models = ["gpt-4o", "__sinocode_auto__"]
             rewritten.contains("custom_note") || rewritten.contains("default_model"),
             "写回应保留文件的其余内容"
         );
+    }
+
+    /// A1：命名 adapter profile 展开成请求体片段，版本进 adapter_tag；
+    /// 手写 extra_body 覆盖 profile 生成的同名键。
+    #[test]
+    fn adapter_profile_expands_body_and_tags_version() {
+        let toml_str = r#"
+[general]
+default_provider = "vllm"
+
+[[general.adapter_profiles]]
+name = "reward"
+version = 3
+body = { lora = "reward_v3", return_token_ids = true, logprobs = false }
+
+[[general.providers]]
+name = "vllm"
+provider_type = "openai"
+api = "openai"
+model = "base"
+adapter_profile = "reward"
+
+[general.providers.extra_body]
+logprobs = true
+"#;
+        let config: SinoCodeConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.general.adapter_profiles.len(), 1);
+        let entry = &config.general.providers[0];
+        assert_eq!(entry.adapter_profile.as_deref(), Some("reward"));
+
+        let pc = provider_config_with_cache(
+            ProviderConfig::openai("sk-test"),
+            entry,
+            &config.general.adapter_profiles,
+        );
+        let body: serde_json::Value =
+            serde_json::from_str(pc.extra.get("extra_body_json").expect("应注入 extra_body"))
+                .unwrap();
+        assert_eq!(body["lora"], "reward_v3");
+        assert_eq!(body["return_token_ids"], true);
+        assert_eq!(
+            body["logprobs"], true,
+            "手写 extra_body 应覆盖 profile 的同名键"
+        );
+        assert_eq!(
+            pc.extra.get("adapter_tag").map(String::as_str),
+            Some("reward-v3"),
+            "版本标签必须是 {{name}}-v{{version}}"
+        );
+    }
+
+    /// 引用不存在的 profile 只 warn，不产生 body、不产生 tag，也不打断构造。
+    #[test]
+    fn adapter_profile_missing_is_ignored() {
+        let toml_str = r#"
+[general]
+default_provider = "vllm"
+
+[[general.providers]]
+name = "vllm"
+provider_type = "openai"
+api = "openai"
+model = "base"
+adapter_profile = "nope"
+"#;
+        let config: SinoCodeConfig = toml::from_str(toml_str).unwrap();
+        let entry = &config.general.providers[0];
+        let pc = provider_config_with_cache(
+            ProviderConfig::openai("sk-test"),
+            entry,
+            &config.general.adapter_profiles,
+        );
+        assert!(pc.extra.get("extra_body_json").is_none());
+        assert!(pc.extra.get("adapter_tag").is_none());
+    }
+
+    /// 未写 version 时按 1 处理（避免老配置反序列化失败）。
+    #[test]
+    fn adapter_profile_version_defaults_to_one() {
+        let toml_str = r#"
+[general]
+
+[[general.adapter_profiles]]
+name = "plain"
+body = { lora = "plain" }
+"#;
+        let config: SinoCodeConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.general.adapter_profiles[0].version, 1);
+        assert_eq!(config.general.adapter_profiles[0].tag(), "plain-v1");
     }
 }

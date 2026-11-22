@@ -791,6 +791,19 @@ pub trait ModelProvider: Send + Sync {
     /// 获取配置
     fn config(&self) -> &ProviderConfig;
 
+    /// 当前生效的 LoRA adapter 标签（`{profile}-v{version}`）。
+    ///
+    /// 默认从 `ProviderConfig.extra["adapter_tag"]` 读——配置层把命名 profile
+    /// 展开成请求体片段时顺手写入，模型层不需要每个 provider 各写一遍。
+    /// 上层把它记进训练轨迹 metadata，训练侧据此区分 adapter A/B。
+    fn adapter_tag(&self) -> Option<&str> {
+        self.config()
+            .extra
+            .get("adapter_tag")
+            .map(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+    }
+
     /// 获取当前生效的输入缓存 TTL（秒）。
     /// 默认使用 Anthropic ephemeral 的 5 分钟窗口；支持更长 TTL 的 provider
     /// 可覆盖此方法，并在运行时能力降级后返回实际生效值。

@@ -1199,6 +1199,10 @@ impl AgentLoop {
                             "turn_iteration": token_capture.turn_iteration,
                             "source": "main_loop",
                         });
+                        // A1：把生效的 adapter 版本记进训练样本，训练侧据此区分 A/B。
+                        if let Some(tag) = self.provider.adapter_tag() {
+                            token_capture.metadata["adapter"] = serde_json::json!(tag);
+                        }
                         match crate::harness_intel::training_turn_from_capture(&token_capture, None)
                         {
                             Ok(turn) => crate::trace::record_training_turn(&turn),

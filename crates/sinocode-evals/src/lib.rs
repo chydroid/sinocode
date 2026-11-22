@@ -7,6 +7,7 @@
 // workflow_dispatch）。
 // =============================================================================
 
+pub mod admission;
 pub mod case;
 pub mod export;
 pub mod metrics;
@@ -16,6 +17,10 @@ pub mod stress_tasks;
 pub mod tasks;
 pub mod transcript;
 
+pub use admission::{
+    admit_case, admit_suite, screen_scores, AdmissionIssue, AdmissionVerdict, IssueKind,
+    ScreeningVerdict,
+};
 pub use case::{EvalCase, Expectations, FileExpectation, ScriptedToolCall, ScriptedTurn};
 pub use export::{
     collect_redactions, export_training_traces, scrub_value, ExportOptions, ExportSummary,

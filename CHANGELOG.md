@@ -47,6 +47,30 @@
 - **接线门禁**：`check-wiring.ps1` 新增 4 条契约（trace 写入/导出/可训练门控/安全判定门），
   防止「实现了但没接线」。
 
+### 改进（TT-011~013）：组采样、任务准入与 adapter 版本 —— P2/P3 续做
+
+- **TT-011 GRPO 组内优势**（`core/harness_intel.rs` + `evals/runner.rs`）：
+  `group_advantages` 对齐 TRL `GRPOTrainer` 的 reduce/whiten——均值与样本标准差只算
+  已评分样本、`advantage = (r - mean) / (std + 1e-4)`、`None` 保持 `None`。
+  三种组整组丢弃：全未评分、只有 1 个已评分、零方差（TRL 会算出全员 0 继续训练，
+  这里判定全 0 优势对策略梯度无贡献，直接丢弃并 warn）。
+  `SuiteConfig.n_generations`（`SINOCODE_EVAL_N_GENERATIONS`）>1 时每个 case 以
+  `<id>#g<i>` 为 session id 跑 n 次（session id 决定侧车文件名，必须唯一），
+  跑完归组写 `CaseOutcome.advantage` / `group_id`，导出时进 `metadata.advantage`。
+- **TT-012 任务准入与复筛**（`evals/admission.rs`）：静态准入（空 id/prompt、无脚本轮次、
+  fixture 路径越界、id 重复）在花 rollout 预算**之前**拒绝，被拒任务以「准入拒绝」
+  出现在报告里而不是消失（`SINOCODE_EVAL_ADMISSION=1` 开启，默认关）；
+  复筛按组内通过率给区分度（太简单/太难/适中/样本不足），渲染进报告。
+- **TT-013 命名 adapter profile**（`config.rs` + `provider/transport.rs` + 两条推理路径）：
+  `[[general.adapter_profiles]]` 定义 `{name, version, body}`，provider 用
+  `adapter_profile = "<name>"` 引用；`body` 原样合并进请求体（profile 打底、手写
+  `extra_body` 覆盖），版本标签 `{name}-v{version}` 经 `ModelProvider::adapter_tag()`
+  记进训练样本 `metadata.adapter`。profile 在 provider 构造期解析成不可变快照，
+  切换只能重建 provider——不存在半新半旧请求。
+- **报告**：套件级增加「已评分/未评分/平均得分/工具调用汇总/任务区分度」，
+  用例级增加工具明细（调用/失败/耗时）与得分。
+- **接线门禁**：再新增 4 条契约（组优势/准入/复筛/adapter 版本）。
+
 ## [1.0.592] — 2026-11-22
 
 ### 改进（TT-001~004）：把 harness 变成可观测的一层 —— 借鉴 Hugging Face harness adapters 配方

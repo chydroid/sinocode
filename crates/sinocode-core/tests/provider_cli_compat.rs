@@ -57,6 +57,7 @@ fn entry(name: &str, model: &str) -> ProviderEntry {
         cache_ttl: None,
         cache_routing_key: None,
         extra_body: None,
+        adapter_profile: None,
         compat: Default::default(),
     }
 }

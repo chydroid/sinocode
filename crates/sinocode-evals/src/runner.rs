@@ -121,7 +121,14 @@ pub async fn run_case(case: &EvalCase) -> anyhow::Result<CaseOutcome> {
 
     let success = checks.iter().all(|c| c.passed);
     // P0: 运行器错误视为 unscored（None），不是 0 分；0 分表示 verifier 跑过且失败。
-    let score = if run_error.is_some() {
+    // E2: 成功 rollout 但训练样本校验失败 = 致命（scored 状态不可信），同样降为 unscored，
+    // 并把原因记进 error；transport 失败本来就是 unscored，两者在此分开。
+    let capture_fatal = if run_error.is_none() && success {
+        capture_fatal_reason(&case.id)
+    } else {
+        None
+    };
+    let score = if run_error.is_some() || capture_fatal.is_some() {
         None
     } else {
         Some(if success { 1.0 } else { 0.0 })
@@ -135,10 +142,36 @@ pub async fn run_case(case: &EvalCase) -> anyhow::Result<CaseOutcome> {
         success,
         metrics,
         score,
+        advantage: None,
+        group_id: None,
         checks,
-        error: run_error,
+        error: run_error.or(capture_fatal),
         transcript,
     })
+}
+
+/// 成功 rollout 之后的训练样本体检（E2「capture 校验失败视为致命」）。
+///
+/// 只采集开关打开时才检查：没开 `SINOCODE_TRACE_FULL` 就没有侧车，什么都不用判。
+/// 判据是「已经写下的样本能不能通过 `validate_training_turn`」——写不进去的样本
+/// 说明 token/logprob 通道对不上，这条 rollout 的分数也就不能当监督信号。
+fn capture_fatal_reason(case_id: &str) -> Option<String> {
+    if std::env::var("SINOCODE_TRACE_FULL").as_deref() != Ok("1") {
+        return None;
+    }
+    match sinocode_core::trace::read_session(case_id) {
+        Ok(turns) => turns.iter().enumerate().find_map(|(idx, turn)| {
+            sinocode_core::harness_intel::validate_training_turn(turn)
+                .err()
+                .map(|e| {
+                    format!(
+                        "第 {} 轮训练样本非法（该 rollout 降为未评分）: {e}",
+                        idx + 1
+                    )
+                })
+        }),
+        Err(e) => Some(format!("训练轨迹读取失败（该 rollout 降为未评分）: {e}")),
+    }
 }
 
 /// 套件运行配置（对标 TRL `max_concurrent_rollouts` / `agent_timeout` / 连续失败熔断）。
@@ -147,6 +180,8 @@ pub struct SuiteConfig {
     pub max_concurrent: usize,
     pub case_timeout: Duration,
     pub max_consecutive_failures: usize,
+    /// 同一个 case 跑几次（TRL 的 `num_generations`）。>1 时才计算组内优势。
+    pub n_generations: usize,
 }
 
 impl Default for SuiteConfig {
@@ -167,12 +202,25 @@ impl Default for SuiteConfig {
             .and_then(|v| v.parse().ok())
             .filter(|v| *v > 0)
             .unwrap_or(max_concurrent * 10);
+        let n_generations = std::env::var("SINOCODE_EVAL_N_GENERATIONS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(1);
         Self {
             max_concurrent,
             case_timeout,
             max_consecutive_failures,
+            n_generations,
         }
     }
+}
+
+/// 一次调度的执行单元：某个 case 的第 n 次 rollout。
+#[derive(Debug, Clone)]
+struct Job {
+    case_idx: usize,
+    case: EvalCase,
 }
 
 /// 运行整个任务集并汇总报告（默认有界并发 + 超时 + 熔断）。
@@ -181,28 +229,48 @@ pub async fn run_suite(cases: &[EvalCase]) -> EvalReport {
 }
 
 /// 可配置并发的套件运行：结果按输入顺序返回，避免改变报告契约。
+///
+/// `n_generations > 1` 时，每个 case 会以 `<id>#g<i>` 为 session id 跑 n 次
+/// （session id 直接决定侧车 trace 文件名，必须唯一，否则多次 rollout 会写同一个文件），
+/// 收集完后按原始 case id 归组算 GRPO 优势，写进 `CaseOutcome.advantage` / `group_id`。
 pub async fn run_suite_with_config(cases: &[EvalCase], config: &SuiteConfig) -> EvalReport {
     if cases.is_empty() {
         return EvalReport::from_outcomes(Vec::new());
     }
+    let n_generations = config.n_generations.max(1);
+    // E4: 准入检查在花 rollout 预算之前做。默认关闭（避免老任务集因为一条
+    // 新规则突然全被拒），`SINOCODE_EVAL_ADMISSION=1` 打开。
+    let rejected = admission_rejections(cases);
+    if rejected.len() == cases.len() {
+        // 全被拒：不必起调度器
+        return EvalReport::from_outcomes(
+            cases
+                .iter()
+                .enumerate()
+                .map(|(idx, case)| isolation_failure(case, admission_reason(&rejected, idx)))
+                .collect(),
+        );
+    }
+    let jobs = build_jobs(cases, n_generations, &rejected);
+
     let concurrency = config.max_concurrent.max(1);
     let semaphore = Arc::new(Semaphore::new(concurrency));
-    // 每个任务把输入序号随结果带回，select_all 只需保留 future 本体。
+    // 每个任务把任务序号随结果带回，select_all 只需保留 future 本体。
     // 用例内部的超时/panic 已由 run_case_isolated_with_timeout 收敛，这里不再额外 spawn，
     // 避免 JoinError 分支丢失序号映射。
     type CaseFuture =
         std::pin::Pin<Box<dyn std::future::Future<Output = (usize, CaseOutcome)> + Send>>;
     let mut handles: Vec<CaseFuture> = Vec::new();
-    let mut indexed: Vec<(usize, CaseOutcome)> = Vec::with_capacity(cases.len());
+    let mut indexed: Vec<(usize, CaseOutcome)> = Vec::with_capacity(jobs.len());
     let mut next = 0usize;
     let mut consecutive_failures = 0usize;
     let mut tripped = false;
 
-    while next < cases.len() || !handles.is_empty() {
-        while next < cases.len() && handles.len() < concurrency && !tripped {
+    while next < jobs.len() || !handles.is_empty() {
+        while next < jobs.len() && handles.len() < concurrency && !tripped {
             let idx = next;
             next += 1;
-            let owned = cases[idx].clone();
+            let owned = jobs[idx].case.clone();
             let timeout = config.case_timeout;
             let sem = semaphore.clone();
             handles.push(Box::pin(async move {
@@ -241,12 +309,121 @@ pub async fn run_suite_with_config(cases: &[EvalCase], config: &SuiteConfig) -> 
             "连续 {} 个用例失败，熔断后未执行",
             config.max_consecutive_failures
         );
-        for (idx, case) in cases.iter().enumerate().skip(next) {
-            indexed.push((idx, isolation_failure(case, reason.clone())));
+        for idx in next..jobs.len() {
+            indexed.push((idx, isolation_failure(&jobs[idx].case, reason.clone())));
         }
     }
     indexed.sort_by_key(|(idx, _)| *idx);
-    EvalReport::from_outcomes(indexed.into_iter().map(|(_, o)| o).collect())
+
+    // 按「原始 case 序 + 组内世代序」还原：稳定排序保证同一 case 的多次 rollout
+    // 保持输入顺序，`apply_group_advantages` 依赖这个顺序对号入座。
+    let mut ordered: Vec<(usize, CaseOutcome)> = indexed
+        .into_iter()
+        .map(|(job_idx, mut outcome)| {
+            let case_idx = jobs[job_idx].case_idx;
+            if n_generations > 1 {
+                outcome.group_id = Some(cases[case_idx].id.clone());
+            }
+            (case_idx, outcome)
+        })
+        .collect();
+    // 被准入拒掉的任务也要出现在报告里，否则「少了一个任务」会被误读成漏跑。
+    for (idx, _) in &rejected {
+        ordered.push((
+            *idx,
+            isolation_failure(&cases[*idx], admission_reason(&rejected, *idx)),
+        ));
+    }
+    ordered.sort_by_key(|(idx, _)| *idx);
+
+    let mut outcomes: Vec<CaseOutcome> = ordered.into_iter().map(|(_, o)| o).collect();
+    apply_group_advantages(&mut outcomes);
+    EvalReport::from_outcomes(outcomes)
+}
+
+/// 准入开关。默认关闭：新规则不该让存量任务集突然集体消失。
+fn admission_enabled() -> bool {
+    std::env::var("SINOCODE_EVAL_ADMISSION").as_deref() == Ok("1")
+}
+
+/// 返回 `case 下标 -> 拒绝原因`；未开启准入时为空表。
+fn admission_rejections(cases: &[EvalCase]) -> std::collections::BTreeMap<usize, String> {
+    let mut rejected = std::collections::BTreeMap::new();
+    if !admission_enabled() {
+        return rejected;
+    }
+    for (idx, verdict) in crate::admission::admit_suite(cases).iter().enumerate() {
+        if !verdict.admitted() {
+            let summary = verdict.summary();
+            tracing::warn!(case = %cases[idx].id, "任务未通过准入检查: {summary}");
+            rejected.insert(idx, summary);
+        }
+    }
+    rejected
+}
+
+fn admission_reason(rejected: &std::collections::BTreeMap<usize, String>, idx: usize) -> String {
+    match rejected.get(&idx) {
+        Some(reason) => format!("准入拒绝（未执行）: {reason}"),
+        None => "未执行".to_string(),
+    }
+}
+
+/// 展开调度单元：`n_generations > 1` 时每个 case 复制 n 份，session id 加 `#g<i>` 后缀。
+///
+/// 被准入拒掉的 case 不产生任务（`rejected` 按下标命中即跳过），`case_idx`
+/// 始终是**原始**下标，报告顺序据此还原。
+fn build_jobs(
+    cases: &[EvalCase],
+    n_generations: usize,
+    rejected: &std::collections::BTreeMap<usize, String>,
+) -> Vec<Job> {
+    let mut jobs = Vec::with_capacity(cases.len() * n_generations);
+    for (case_idx, case) in cases.iter().enumerate() {
+        if rejected.contains_key(&case_idx) {
+            continue;
+        }
+        for gen in 0..n_generations {
+            let mut owned = case.clone();
+            if n_generations > 1 {
+                // session id 同时是侧车 trace 的文件名（见 core/trace.rs），
+                // 不加后缀会让 n 次 rollout 互相覆盖。
+                owned.id = format!("{}#g{}", case.id, gen);
+            }
+            jobs.push(Job {
+                case_idx,
+                case: owned,
+            });
+        }
+    }
+    jobs
+}
+
+/// 按 `group_id` 归组并写入 GRPO 优势。
+///
+/// 单次 rollout（`group_id = None`）直接跳过——一组的优势恒为 0，算出来只会误导。
+pub(crate) fn apply_group_advantages(outcomes: &mut [CaseOutcome]) {
+    let mut groups: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
+    for (idx, outcome) in outcomes.iter().enumerate() {
+        if let Some(group_id) = &outcome.group_id {
+            groups.entry(group_id.clone()).or_default().push(idx);
+        }
+    }
+    for (group_id, idxs) in groups {
+        let rewards: Vec<Option<f64>> = idxs.iter().map(|&i| outcomes[i].score).collect();
+        let result = sinocode_core::harness_intel::group_advantages(&rewards);
+        if let Some(reason) = result.dropped {
+            tracing::warn!(
+                group = %group_id,
+                reason = ?reason,
+                scored = result.scored,
+                "GRPO 组内优势被丢弃（该组不产生训练信号）"
+            );
+        }
+        for (slot, &idx) in idxs.iter().enumerate() {
+            outcomes[idx].advantage = result.advantages[slot];
+        }
+    }
 }
 
 /// 隔离运行单个用例（默认超时）。
@@ -290,6 +467,8 @@ fn isolation_failure(case: &EvalCase, message: String) -> CaseOutcome {
         success: false,
         metrics: EvalMetrics::default(),
         score: None,
+        advantage: None,
+        group_id: None,
         checks: vec![CheckResult::failed("harness_error", message.clone())],
         error: Some(message),
         transcript: Transcript { events: Vec::new() },
@@ -458,4 +637,96 @@ fn check_file(expect: &FileExpectation, workdir: &Path) -> CheckResult {
     }
 
     CheckResult::passed(name, "OK")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outcome(id: &str, score: Option<f64>, group: Option<&str>) -> CaseOutcome {
+        CaseOutcome {
+            case_id: id.to_string(),
+            description: "d".to_string(),
+            success: score.is_some_and(|s| s >= 1.0),
+            metrics: EvalMetrics::default(),
+            score,
+            advantage: None,
+            group_id: group.map(str::to_string),
+            checks: Vec::new(),
+            error: None,
+            transcript: Transcript { events: Vec::new() },
+        }
+    }
+
+    fn sample_case(id: &str) -> EvalCase {
+        EvalCase {
+            id: id.to_string(),
+            description: "d".to_string(),
+            prompt: "p".to_string(),
+            fixture_files: Vec::new(),
+            turns: Vec::new(),
+            expect: Expectations::default(),
+        }
+    }
+
+    #[test]
+    fn build_jobs_expands_sessions_with_distinct_ids() {
+        let cases = vec![sample_case("a"), sample_case("b")];
+        let jobs = build_jobs(&cases, 3, &Default::default());
+        assert_eq!(jobs.len(), 6);
+        // session id 必须唯一，否则三次 rollout 会写同一个侧车 trace 文件
+        let ids: Vec<&str> = jobs.iter().map(|j| j.case.id.as_str()).collect();
+        let unique: std::collections::HashSet<&&str> = ids.iter().collect();
+        assert_eq!(
+            unique.len(),
+            6,
+            "rollout 的 session id 必须互不相同: {ids:?}"
+        );
+        assert_eq!(jobs[0].case.id, "a#g0");
+        assert_eq!(jobs[2].case.id, "a#g2");
+        assert_eq!(jobs[3].case.id, "b#g0");
+        assert_eq!(jobs[3].case_idx, 1);
+    }
+
+    #[test]
+    fn build_jobs_single_generation_keeps_original_id() {
+        let cases = vec![sample_case("a")];
+        let jobs = build_jobs(&cases, 1, &Default::default());
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].case.id, "a", "单次 rollout 不应改写 case id");
+    }
+
+    #[test]
+    fn apply_group_advantages_writes_normalized_values() {
+        let mut outcomes = vec![
+            outcome("a#g0", Some(1.0), Some("a")),
+            outcome("a#g1", Some(0.0), Some("a")),
+            outcome("b#g0", Some(1.0), Some("b")),
+            outcome("b#g1", Some(1.0), Some("b")),
+            outcome("solo", Some(1.0), None),
+        ];
+        apply_group_advantages(&mut outcomes);
+
+        let a0 = outcomes[0].advantage.expect("a 组应产生优势");
+        let a1 = outcomes[1].advantage.expect("a 组应产生优势");
+        assert!(a0 > 0.0 && a1 < 0.0);
+        assert!((a0 + a1).abs() < 1e-9, "组内优势应零均值");
+
+        // 零方差组被丢弃：advantage 保持 None，而不是 0
+        assert!(outcomes[2].advantage.is_none());
+        assert!(outcomes[3].advantage.is_none());
+
+        // 单次 rollout 不参与组计算
+        assert!(outcomes[4].advantage.is_none());
+    }
+
+    #[test]
+    fn apply_group_advantages_skips_unscored_groups() {
+        let mut outcomes = vec![
+            outcome("a#g0", None, Some("a")),
+            outcome("a#g1", None, Some("a")),
+        ];
+        apply_group_advantages(&mut outcomes);
+        assert!(outcomes.iter().all(|o| o.advantage.is_none()));
+    }
 }

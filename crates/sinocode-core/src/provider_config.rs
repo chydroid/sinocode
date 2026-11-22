@@ -346,6 +346,7 @@ pub fn upsert_provider(
                 cache_ttl: None,
                 cache_routing_key: None,
                 extra_body: None,
+                adapter_profile: None,
                 compat: Default::default(),
             });
         }
@@ -567,6 +568,7 @@ mod tests {
                 cache_ttl: None,
                 cache_routing_key: None,
                 extra_body: None,
+                adapter_profile: None,
                 compat: Default::default(),
             },
             ProviderEntry {
@@ -583,6 +585,7 @@ mod tests {
                 cache_ttl: None,
                 cache_routing_key: None,
                 extra_body: None,
+                adapter_profile: None,
                 compat: Default::default(),
             },
         ]

@@ -90,6 +90,15 @@ pub struct CaseOutcome {
     /// 与 `metrics.score` 同值，放在 outcome 顶层便于导出器读取。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
+    /// GRPO 组内优势（同一个 prompt 的 n 次 rollout 归一组后计算）。
+    ///
+    /// `None` 表示这一组被丢弃（全未评分 / 只有 1 个已评分 / 零方差），
+    /// **不是**"优势为 0"——写 0 会让下游把无效样本当有效样本训练。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advantage: Option<f64>,
+    /// 所属组（等于原始 case id）；仅 `n_generations > 1` 时写入
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
     pub checks: Vec<CheckResult>,
     /// 运行级错误（脚本耗尽/Agent panic 等），不参与断言命名
     pub error: Option<String>,
@@ -186,6 +195,29 @@ impl EvalReport {
                     })
                     .collect();
                 md.push_str(&format!("- 工具调用汇总：{}\n", parts.join("；")));
+            }
+            // E4 复筛：分组任务（n_generations>1）的区分度。全过=太简单、
+            // 全不过=太难，两者都没有梯度信号，需要从训练/门禁集里降级。
+            let mut groups: BTreeMap<&str, Vec<Option<f64>>> = BTreeMap::new();
+            for case in &self.cases {
+                if let Some(group_id) = case.group_id.as_deref() {
+                    groups.entry(group_id).or_default().push(case.score);
+                }
+            }
+            if !groups.is_empty() {
+                let parts: Vec<String> = groups
+                    .iter()
+                    .map(|(group_id, scores)| {
+                        let verdict = crate::admission::screen_scores(scores);
+                        let scored = scores.iter().filter(|s| s.is_some()).count();
+                        let passed = scores
+                            .iter()
+                            .filter(|s| s.is_some_and(|v| v >= 1.0))
+                            .count();
+                        format!("{group_id}={}（{passed}/{scored} 通过）", verdict.as_str())
+                    })
+                    .collect();
+                md.push_str(&format!("- 任务区分度：{}\n", parts.join("；")));
             }
             md.push('\n');
         }
@@ -421,6 +453,8 @@ mod tests {
             success: true,
             metrics: m,
             score: None,
+            advantage: None,
+            group_id: None,
             checks: vec![],
             error: None,
             transcript: crate::transcript::Transcript { events: vec![] },
@@ -441,6 +475,8 @@ mod tests {
             success: false,
             metrics: m,
             score: None,
+            advantage: None,
+            group_id: None,
             checks: vec![],
             error: None,
             transcript: crate::transcript::Transcript { events: vec![] },
@@ -471,6 +507,8 @@ mod tests {
                 ..Default::default()
             },
             score: Some(1.0),
+            advantage: None,
+            group_id: None,
             checks: vec![],
             error: None,
             transcript: crate::transcript::Transcript { events: vec![] },
@@ -481,6 +519,8 @@ mod tests {
             success: false,
             metrics: EvalMetrics::default(),
             score: None,
+            advantage: None,
+            group_id: None,
             checks: vec![],
             error: None,
             transcript: crate::transcript::Transcript { events: vec![] },
@@ -501,5 +541,31 @@ mod tests {
             md.contains("- 得分：（未评分）"),
             "未评分要被标记出来:\n{md}"
         );
+    }
+
+    #[test]
+    fn report_renders_group_screening_verdict() {
+        let mk = |id: &str, score: Option<f64>, group: &str| CaseOutcome {
+            case_id: id.to_string(),
+            description: "d".to_string(),
+            success: score.is_some_and(|s| s >= 1.0),
+            metrics: EvalMetrics::default(),
+            score,
+            advantage: None,
+            group_id: Some(group.to_string()),
+            checks: Vec::new(),
+            error: None,
+            transcript: crate::transcript::Transcript { events: vec![] },
+        };
+        let report = EvalReport::from_outcomes(vec![
+            mk("a#g0", Some(1.0), "a"),
+            mk("a#g1", Some(0.0), "a"),
+            mk("b#g0", Some(1.0), "b"),
+            mk("b#g1", Some(1.0), "b"),
+        ]);
+        let md = report.to_markdown();
+        assert!(md.contains("任务区分度"), "应渲染区分度:\n{md}");
+        assert!(md.contains("a=适中（1/2 通过）"), "实际:\n{md}");
+        assert!(md.contains("b=太简单（2/2 通过）"), "实际:\n{md}");
     }
 }

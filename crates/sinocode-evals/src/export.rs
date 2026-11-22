@@ -204,6 +204,19 @@ pub fn export_training_traces(
                 Some(score) => Value::from(score),
                 None => Value::Null,
             };
+            // GRPO 组内优势（E2）：只在该组产生了有效信号时写入；丢弃的组保持
+            // 字段缺失，下游据此排除而不是当成"优势 0"。
+            if outcome.advantage.is_some() || outcome.group_id.is_some() {
+                if !value.get("metadata").is_some_and(Value::is_object) {
+                    value["metadata"] = serde_json::json!({});
+                }
+                if let Some(advantage) = outcome.advantage {
+                    value["metadata"]["advantage"] = Value::from(advantage);
+                }
+                if let Some(group_id) = &outcome.group_id {
+                    value["metadata"]["group_id"] = Value::from(group_id.as_str());
+                }
+            }
             if options.redact {
                 let redactions = collect_redactions(&value);
                 summary.redactions += scrub_value(&mut value, &redactions);
@@ -227,6 +240,8 @@ pub fn export_training_traces(
             "schema_version": sinocode_core::harness_intel::TRAINING_TRACE_SCHEMA_VERSION,
             "case_id": outcome.case_id,
             "score": outcome.score,
+            "advantage": outcome.advantage,
+            "group_id": outcome.group_id,
             "turns": lines.len(),
             "redacted": options.redact,
             "exported_at": now_unix_seconds(),
@@ -266,6 +281,8 @@ mod tests {
             success: score.is_some_and(|s| s >= 1.0),
             metrics: EvalMetrics::default(),
             score,
+            advantage: None,
+            group_id: None,
             checks: Vec::new(),
             error: None,
             transcript: Transcript::default(),

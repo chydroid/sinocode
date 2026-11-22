@@ -152,12 +152,24 @@ provenance/安全判定 **默认只告警**（`security_mode = "log_only"`，enf
 | P2 报告渲染 | `evals/metrics.rs` | `report_renders_unscored_count_and_tool_breakdown` |
 | 文档 | `docs/training-trace.md`、`CHANGELOG.md` | — |
 
-### 本轮未做（下一轮）
+### 第二轮续做（同日，P2/P3）
+
+| 任务 | 落点 | 验收证据 |
+| --- | --- | --- |
+| E2 组采样语义 | `core/harness_intel.rs::group_advantages`、`evals/runner.rs` | 5 个优势单测（归一化/N 全空/零方差/单样本/浮点噪声）+ 4 个 runner 归组单测 |
+| E4 任务准入 | `evals/admission.rs` + runner 闸门 | 6 个单测；默认关闭，`SINOCODE_EVAL_ADMISSION=1` 生效 |
+| E4 复筛 | `admission::screen_scores` + 报告渲染 | `report_renders_group_screening_verdict` |
+| A1 adapter profile | `config.rs`、`provider/transport.rs`、两条推理路径 | 3 个配置单测（展开/覆盖/缺省版本）+ 接线契约 `adapter-profile-wired` |
+| 报告细化 | `evals/metrics.rs` | `report_renders_unscored_count_and_tool_breakdown` |
+
+**一处与 TRL 的有意差异**：零方差组 TRL 会算出全员 0 的优势继续训练；本实现判定
+「全 0 优势对策略梯度没有贡献」，直接丢弃并 warn，避免烧 rollout 预算还把无效组
+记成"学到了东西"。差异已写进 `group_advantages` 的文档注释。
+
+### 仍未做（下一轮）
 
 | 项 | 为什么延后 |
 | --- | --- |
-| P2 group 采样语义（`None→NaN` / 零方差丢弃 / 优势归一化） | 需要**成组 rollout** 入口（同一 prompt 跑 n 次并共享 `group_id`）。只加纯函数不接线会立刻变成死代码，违反本项目的接线铁律；改动面覆盖 runner 的 session id 与侧车文件名，建议单独提测。 |
-| P2 任务准入与复筛管线 | 缺少明确定义（准入判据、复筛轮次、淘汰比例），需要先定策略再写代码。 |
-| P3 adapter profile / 版本原子发布 | 与 P0 trace 无依赖，收益独立，适合单独一轮。 |
-| P3 GUI/server 观测消费 | 需要 GUI 侧 typecheck + vitest + e2e 全套门禁，改动面大；CLI 侧已可完整消费同一数据。 |
-| 非流式与其他 provider 的 token 级捕获 | 当前是**显式降级**（`capture_level=Text` → `is_trainable()=false` → 跳过落盘并 warn），没有伪造样本；补真实捕获是增量工作。 |
+| P3 GUI/server 观测消费 | 需要 GUI 侧 typecheck + vitest + e2e 全套门禁，改动面大；CLI 侧（`sinocode trace`）已能完整消费同一份数据 |
+| A2 非流式与其他 provider 的 token 级捕获 | 当前是**显式降级**（`capture_level=Text` → `is_trainable()=false` → 跳过落盘并 warn），没有伪造样本；补真实捕获要改 `ChatResponse` 与回退路径，收益集中在 vLLM 且流式已覆盖 |
+| E4 成本预估 / canary 任务 | 需要先定预算口径（每 case token 上限？按历史均值？）；canary 依赖"已知必须通过"的任务集，属于运维资产不是代码 |
