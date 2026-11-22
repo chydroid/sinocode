@@ -8,6 +8,8 @@
 
 ## [Unreleased]
 
+## [1.0.592] — 2026-11-22
+
 ### 改进（TT-001~004）：把 harness 变成可观测的一层 —— 借鉴 Hugging Face harness adapters 配方
 
 **来源**：Hugging Face 2026-11-20 博客《harness-adapters-at-scale》及三个一手开源仓库
