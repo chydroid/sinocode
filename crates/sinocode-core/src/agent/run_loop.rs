@@ -1238,12 +1238,14 @@ impl AgentLoop {
                         // ── 自适应推进守护：硬停前先注入一条保持 turn 存活的
                         //    进度检查提示（对齐 Reasonix todoProgressNudge）。
                         //    计数达到阈值一半时，把窗口重置，让模型有机会回应。──
-                        if let Some(nudge_at) = adaptive_stall_nudge_should_fire(
+                        if adaptive_stall_nudge_should_fire(
                             is_pathological,
                             consecutive_no_content_iterations,
                             max_no_content_iterations,
                             adaptive_nudge_done,
-                        ) {
+                        )
+                        .is_some()
+                        {
                             adaptive_nudge_done = true;
                             adaptive_nudge_count = adaptive_nudge_count.saturating_add(1);
                             // v1.0.588（2026-11-19 12:32 GUI 会话实证）：这里**不得**再清空
@@ -1253,7 +1255,10 @@ impl AgentLoop {
                             // 文案硬编码的「第 1 次」提示（实测 5 次），硬停阈值（8）永远够不到。
                             // 现在计数持续累加，本周期最多 nudge 一次，第 8 轮自然走顶部硬停
                             // （切备用模型 / 停止），形成真实的升级终点。
-                            let nudge = build_progress_check_nudge(adaptive_nudge_count, nudge_at);
+                            // v1.0.592：轮数如实报**当前计数**而非检查点 nudge_at——
+                            // 计数在 nudge 后继续爬升，文案再写死 nudge_at 会低报停滞程度。
+                            let rounds = consecutive_no_content_iterations;
+                            let nudge = build_progress_check_nudge(adaptive_nudge_count, rounds);
                             // 以 system 角色注入（与 step_decide 的 churn 收敛提示同款）：
                             // user 角色会被 resolve_root_task_goal 当作"最近一条用户指令"
                             // 回溯成「继续」包装器的目标——实测 2026-11-16 01:08 会话，
@@ -1263,12 +1268,12 @@ impl AgentLoop {
                                 .event_tx
                                 .send(AgentStreamEvent::Warning(format!(
                                     "识别到模型可能陷入无实质进展循环，已注入第 {} 次进度检查提示请其重评估并继续（连续 {} 轮无实质产出；若仍无进展将自动切换模型或停止）。",
-                                    adaptive_nudge_count, nudge_at
+                                    adaptive_nudge_count, rounds
                                 )))
                                 .await;
                             info!(
                                 "Turn 存活式自适应守护：连续无正文迭代达 {}，已注入第 {} 次进度检查 nudge（不清空计数，硬停阈值 {}）",
-                                nudge_at, adaptive_nudge_count, max_no_content_iterations
+                                rounds, adaptive_nudge_count, max_no_content_iterations
                             );
                         }
 

@@ -1112,6 +1112,19 @@ fn test_progress_check_nudge_reports_real_count() {
     }
 }
 
+/// 回归（2026-11-22 01:19 GUI 会话）：nudge 文案的轮数必须如实反映**当前**
+/// 连续计数，而不是检查点常量（half=4）。旧实现把 nudge_at 直接当轮数写进
+/// 文案，计数爬到 5/6/7 轮时仍报「连续 4 轮」，低报停滞程度；调用方现在
+/// 传 consecutive_no_content_iterations，同一 nudge_no 配不同轮数必须可区分。
+#[test]
+fn test_progress_check_nudge_rounds_follow_actual_count() {
+    let at_half = build_progress_check_nudge(1, 4);
+    let later = build_progress_check_nudge(1, 7);
+    assert!(at_half.contains("已连续 4 轮"));
+    assert!(later.contains("已连续 7 轮"));
+    assert_ne!(at_half, later, "轮数不同文案必须不同，不得写死检查点常量");
+}
+
 // =======================================================================
 // v1.0.417：step_execute 串/并行双路径补齐回归测试
 // =======================================================================
@@ -4894,6 +4907,141 @@ async fn test_model_recovery_walks_configured_chain_and_stops_after_three_rounds
     assert!(
         warnings.iter().any(|w| w.contains("无可用模型")),
         "轮次耗尽必须向用户报「无可用模型」，实际警告：{:?}",
+        warnings
+    );
+}
+
+/// 回归（2026-11-22 01:19 GUI 会话）：聚合网关目录被污染——magpie 的
+/// available_models 同时含 `raccoon/sn-qwen4-max-p` 与 `magpie/raccoon/sn-qwen4-max-p`。
+/// api_model_name 认领优先把链项归一成带前缀形态，与运行时裸名字符串不等，
+/// 旧实现据此判「没试过的备选」，实际路由剥前缀后仍是同一提供商同一模型：
+/// 「切换到自身」连发 5 次、每次报「顺序链第 1/3 轮」，停滞计数反复清零，
+/// 无进展循环被无限续命。修复后必须跳过假切换、切到链上真正的下一个模型。
+#[tokio::test]
+async fn test_model_recovery_skips_self_route_switch_on_polluted_catalog() {
+    use sinocode_models::router::{ModelRouter, RouterConfig};
+
+    let mut config = ProviderConfig::openai("mock-key");
+    config.default_model = "auto/fallback-x".to_string();
+    // 污染目录：裸名与带前缀形态并存（真实会话的 magpie 目录形态）
+    config.available_models = [
+        "raccoon/sn-qwen4-max-p",
+        "magpie/raccoon/sn-qwen4-max-p",
+        "auto/hy4flash-free",
+        "auto/fallback-x",
+    ]
+    .iter()
+    .map(|m| m.to_string())
+    .collect();
+    let provider: Arc<dyn ModelProvider> = Arc::new(MockProvider {
+        config,
+        response: None,
+    });
+    let mut router = ModelRouter::new();
+    router.add_provider("magpie", provider, None);
+    router.set_router_config(RouterConfig {
+        auto_select_models: ["magpie/raccoon/sn-qwen4-max-p", "magpie/auto/hy4flash-free"]
+            .iter()
+            .map(|m| m.to_string())
+            .collect(),
+        auto_fallback_model: "magpie/auto/fallback-x".to_string(),
+        ..Default::default()
+    });
+
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.set_router(router);
+    // 运行时记录的是路由剥前缀后的裸名（InferenceComplete.model_name 口径）
+    agent.last_inference_model = Some("raccoon/sn-qwen4-max-p".to_string());
+
+    assert!(
+        agent
+            .try_model_recovery("连续 8 次迭代未输出实际内容")
+            .await,
+        "链上还有真正不同的模型，必须能切换"
+    );
+    let chosen = agent
+        .router()
+        .and_then(|r| r.user_override())
+        .expect("切换后必须写入 user_override");
+    assert_eq!(
+        chosen, "magpie/auto/hy4flash-free",
+        "必须跳过与当前模型同路由的污染链项，切到真正的下一个模型"
+    );
+    // 实际路由结果必须不同于当前模型（这是「假切换」的判定口径）
+    let (p_new, m_new) = agent
+        .router()
+        .unwrap()
+        .resolve_provider_for_model(&chosen)
+        .expect("新模型必须可路由");
+    let (p_cur, m_cur) = agent
+        .router()
+        .unwrap()
+        .resolve_provider_for_model("raccoon/sn-qwen4-max-p")
+        .expect("当前模型必须可路由");
+    assert!(
+        (p_new.as_str(), m_new.as_str()) != (p_cur.as_str(), m_cur.as_str()),
+        "切换目标与当前模型的实际路由不得相同"
+    );
+}
+
+/// 回归（同上会话）：链上除当前模型外只剩「同路由的污染变体」时，
+/// 假切换不得被当成有效恢复反复接受——必须单调收敛到「无可用模型」并停止，
+/// 而不是每 8 轮空转就「切换」一次同一模型无限续命。
+#[tokio::test]
+async fn test_model_recovery_exhausts_when_only_self_route_variants_remain() {
+    use sinocode_models::router::{ModelRouter, RouterConfig};
+
+    let mut config = ProviderConfig::openai("mock-key");
+    config.default_model = "raccoon/sn-qwen4-max-p".to_string();
+    config.available_models = ["raccoon/sn-qwen4-max-p", "magpie/raccoon/sn-qwen4-max-p"]
+        .iter()
+        .map(|m| m.to_string())
+        .collect();
+    let provider: Arc<dyn ModelProvider> = Arc::new(MockProvider {
+        config,
+        response: None,
+    });
+    let mut router = ModelRouter::new();
+    router.add_provider("magpie", provider, None);
+    router.set_router_config(RouterConfig {
+        auto_select_models: ["magpie/raccoon/sn-qwen4-max-p"]
+            .iter()
+            .map(|m| m.to_string())
+            .collect(),
+        auto_fallback_model: String::new(),
+        ..Default::default()
+    });
+
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.set_router(router);
+    agent.last_inference_model = Some("raccoon/sn-qwen4-max-p".to_string());
+
+    // 连续多次恢复尝试：每次都必须失败（无真正备选），不得出现假切换
+    for i in 0..5 {
+        assert!(
+            !agent
+                .try_model_recovery("连续 8 次迭代未输出实际内容")
+                .await,
+            "第 {} 次：链上只有同路由变体，必须判无可用模型而不是假切换",
+            i + 1
+        );
+    }
+    let mut warnings = Vec::new();
+    if let Some(rx) = agent.event_rx.as_mut() {
+        while let Ok(event) = rx.try_recv() {
+            if let AgentStreamEvent::Warning(text) = event {
+                warnings.push(text);
+            }
+        }
+    }
+    assert!(
+        warnings.iter().any(|w| w.contains("无可用模型")),
+        "必须向用户报「无可用模型」，实际警告：{:?}",
+        warnings
+    );
+    assert!(
+        !warnings.iter().any(|w| w.contains("自动切换到")),
+        "不得发出任何「切换到自身」的假恢复通知，实际警告：{:?}",
         warnings
     );
 }

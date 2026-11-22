@@ -5307,6 +5307,62 @@ async fn test_background_command_registers_non_blocking_async_tool() {
     );
 }
 
+/// 回归（2026-11-22 01:09 GUI 会话）：GUI 主循环的共享后处理
+/// `finalize_tool_call` 在 v1.0.505 Phase B 重构时误删了
+/// `maybe_spawn_background_watch` 接线（只剩 CLI 路径还在调用）。
+/// 后果：publish 后台跑 16 分钟，agent.async_tools 恒空 →
+/// awaiting_background_work 恒 false，模型正常轮询日志被
+/// 「无实质进展循环」守卫连打 6 次 nudge + 5 次切模型。
+/// 本测试钉死：带 background_id 的结果走 finalize_tool_call 必须
+/// 登记异步任务并落占位 tool_result（不发 ToolCallFinished）。
+#[tokio::test]
+async fn test_finalize_tool_call_registers_background_watch() {
+    let provider = MockProvider::new_with_text_response("你好");
+    let mut agent = create_test_agent(provider);
+
+    let tc = ToolCall {
+        id: "call_bg_finalize".to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: "run_command".to_string(),
+            arguments: "{\"command\":\"publish\",\"run_in_background\":true}".to_string(),
+        },
+    };
+    let args: serde_json::Value = serde_json::from_str(&tc.function.arguments).unwrap();
+    let mut result = sinocode_tools::types::ToolExecutionResult::success(
+        "run_command",
+        "后台命令已启动 (ID: 9, PID: 47292)\n命令: publish\n输出日志: bg-9.log",
+    );
+    result.background_id = Some(9);
+
+    let outcome = agent.finalize_tool_call(&tc, &args, Ok(result)).await;
+    assert_eq!(outcome, FinalizeOutcome::Continue);
+    assert!(
+        agent.has_pending_async_tools(),
+        "finalize_tool_call 必须为 background_id 挂接看护并登记异步任务，\
+         否则后台任务在飞时 awaiting_background_work 恒 false，正常轮询被误判为无进展循环"
+    );
+    assert!(!agent.has_blocking_async_tools(), "后台命令不阻塞本轮收尾");
+    // 占位 tool_result 已落地（模型可见「后台执行中」而非悬空 tool_call）
+    let placeholders = tool_results_of(&agent, "call_bg_finalize");
+    assert_eq!(placeholders.len(), 1, "必须落一条占位 tool_result");
+    assert!(
+        placeholders[0].contains("后台命令已启动"),
+        "占位内容应保留启动回执（含 PID/日志路径），实际: {}",
+        placeholders[0]
+    );
+    // 占位阶段不发 ToolCallFinished（前端卡片保持运行中）
+    let mut finished = 0;
+    if let Some(rx) = agent.event_rx.as_mut() {
+        while let Ok(event) = rx.try_recv() {
+            if matches!(event, AgentStreamEvent::ToolCallFinished { .. }) {
+                finished += 1;
+            }
+        }
+    }
+    assert_eq!(finished, 0, "异步占位阶段不得发 ToolCallFinished");
+}
+
 /// v1.0.447：收尾必须连 **non-blocking** 任务一起收口。
 ///
 /// 后台长期命令（dev server）在 Responding 分支里不会被等待，若只在

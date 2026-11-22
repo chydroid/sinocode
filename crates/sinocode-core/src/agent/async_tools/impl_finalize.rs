@@ -45,6 +45,22 @@ impl AgentLoop {
 
         match result {
             Ok(mut exec_result) => {
+                // 后台看护接线（v1.0.592 修复回归）：run_command 转后台
+                // （run_in_background:true 或超时自动转后台）返回 background_id，
+                // 必须在这里挂接 60s 看护并登记异步任务。v1.0.505 的 Phase B
+                // 重构把本行从共享后处理中误删，只剩 CLI 路径还在调用——GUI
+                // 主循环（step_execute → 本方法）的后台命令从此**无人看护**：
+                // ① async_tools 恒空 → awaiting_background_work 恒 false，
+                //    发布/编译期间模型轮询日志被「无实质进展循环」守卫误判
+                //    （2026-11-22 01:09 会话实证：publish 后台跑 16 分钟，
+                //    6 次 nudge + 5 次切模型全部打在正常等待上）；
+                // ② 进程结束后结果不回填，模型只能自己 tail 日志；
+                // ③ handle.finished 无人刷新，Doom Loop 的后台轮询豁免依赖
+                //    check_doom_loop 的 try_wait 兜底才没有永久残留。
+                // 判定依据是工具自身产物 background_id，与调度方式无关：
+                // run_command 恒为 parallelizable(false)，并发组不会命中。
+                self.maybe_spawn_background_watch(tc, &mut exec_result);
+
                 // 异步工具「占位阶段」：主循环立刻继续，真实结果由
                 // `apply_async_completion` 在完成时就地回填到同一条消息。
                 if self

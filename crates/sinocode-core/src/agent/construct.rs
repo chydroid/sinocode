@@ -800,87 +800,140 @@ impl AgentLoop {
             .clone()
             .unwrap_or_else(|| self.model_name().to_string());
 
-        // 只读借用算出下一个模型；写回状态放到借用结束之后
-        let advance = {
-            let router = match self.router.as_ref() {
-                Some(r) => r,
-                None => return false,
-            };
+        if self.router.is_none() {
+            return false;
+        }
 
-            // 链来源：优先「让AI自行选择」顺序链（`auto_select_candidates` 已把
-            // 兜底模型排在末位）；没配这条链时才退回旧版 simple/complex 与
-            // 提供商回退链拼一条等效链。
-            let chain = {
-                let configured = router.auto_select_candidates();
-                if !configured.is_empty() {
-                    configured
-                } else {
-                    let config = router.router_config();
-                    let mut legacy: Vec<String> =
-                        vec![config.simple_model.clone(), config.complex_model.clone()];
-                    legacy.extend_from_slice(router.fallback_models());
-                    let mut seen: Vec<String> = Vec::new();
-                    legacy.retain(|m| {
-                        if m.trim().is_empty()
-                            || m == crate::config::AUTO_MODEL_SELECT
-                            || seen.iter().any(|s| s == m)
-                        {
-                            return false;
-                        }
-                        seen.push(m.clone());
-                        true
-                    });
-                    legacy
-                }
-            };
-
-            // 归一化与可用性判定都交给路由器，保证「链项（带 provider/ 前缀）」与
-            // 「运行时记录的当前模型（裸名）」能被认成同一个模型——此前两边直接
-            // 比较，位置永远查不到、链项永远算没试过，切换只在链首与第二项之间打转。
-            let api_name = |m: &str| router.api_model_name(m);
-            let is_known = |m: &str| router.is_model_known(m);
-            super::model_chain::advance_model_chain(
-                &chain,
-                &current_model,
-                &self.model_recovery_tried,
-                self.model_recovery_round,
-                &api_name,
-                &is_known,
-            )
+        // 链来源：优先「让AI自行选择」顺序链（`auto_select_candidates` 已把
+        // 兜底模型排在末位）；没配这条链时才退回旧版 simple/complex 与
+        // 提供商回退链拼一条等效链。
+        let chain = {
+            let router = self.router.as_ref().expect("router 已检查");
+            let configured = router.auto_select_candidates();
+            if !configured.is_empty() {
+                configured
+            } else {
+                let config = router.router_config();
+                let mut legacy: Vec<String> =
+                    vec![config.simple_model.clone(), config.complex_model.clone()];
+                legacy.extend_from_slice(router.fallback_models());
+                let mut seen: Vec<String> = Vec::new();
+                legacy.retain(|m| {
+                    if m.trim().is_empty()
+                        || m == crate::config::AUTO_MODEL_SELECT
+                        || seen.iter().any(|s| s == m)
+                    {
+                        return false;
+                    }
+                    seen.push(m.clone());
+                    true
+                });
+                legacy
+            }
         };
 
-        let (alt_model, tried, round) = match advance {
-            super::model_chain::ChainAdvance::Switch {
-                model,
-                tried,
-                round,
-            } => (model, tried, round),
-            super::model_chain::ChainAdvance::Exhausted { round } => {
-                warn!(
-                    "模型恢复: 顺序链已循环 {} 轮仍无可用模型，停止任务（原因：{}）",
-                    round, reason
-                );
-                let _ = self
-                    .event_tx
-                    .send(AgentStreamEvent::Warning(format!(
-                        "⛔ 无可用模型：已按自动选择顺序链循环 {} 轮（含兜底模型），每次都失败（最后原因：{}），任务停止。",
-                        round, reason
-                    )))
-                    .await;
-                return false;
+        // 归一化与可用性判定都交给路由器，保证「链项（带 provider/ 前缀）」与
+        // 「运行时记录的当前模型（裸名）」能被认成同一个模型。
+        //
+        // v1.0.592（2026-11-22 01:19 会话实证）：等值判定必须用**实际路由结果**
+        // （resolve_provider_for_model → (提供商, 发给 API 的模型名)），不能只用
+        // api_model_name 的字符串归一——聚合网关目录里混入带前缀的污染项
+        // （magpie 目录同时含 raccoon/sn-qwen4-max-p 与 magpie/raccoon/sn-qwen4-max-p）
+        // 时，认领优先的归一会把链项认成带前缀形态，与运行时裸名字符串不等，
+        // 但真实路由剥前缀后落到**同一个提供商的同一个模型**：「切换到自身」
+        // 毫无恢复效果，却把停滞计数清零，让无进展循环无限续命（实测连切 5 次、
+        // 每次都报「顺序链第 1/3 轮」）。这里把假备选记为已试并继续找下一个。
+        let route_key = |router: &sinocode_models::router::ModelRouter, m: &str| -> String {
+            match router.resolve_provider_for_model(m) {
+                Some((provider, bare)) => format!("{provider}\u{0}{bare}"),
+                // 解析不出提供商时退回字符串归一（保守：只拦完全同名）
+                None => router.api_model_name(m),
             }
-            super::model_chain::ChainAdvance::NoAlternative => {
-                warn!(
-                    "模型恢复: 自动选择链上没有除当前模型之外的可用模型，停止任务（原因：{}）",
-                    reason
-                );
-                let _ = self
-                    .event_tx
-                    .send(AgentStreamEvent::Warning(
-                        "⛔ 无可用模型：自动选择顺序链未配置、或链上除当前模型外没有认识的候选，任务停止。".to_string(),
-                    ))
-                    .await;
-                return false;
+        };
+        // 假备选账本：advance_model_chain 的 tried 存 api_model_name 归一键，
+        // 与真实路由键口径不同（污染目录里两者恰好不等，这正是假切换能反复
+        // 被选中的原因）。假备选的归一键记入 fake_api_keys，每次 advance 前
+        // 补进账本——回卷会清空 tried，只有跨轮保留的账本才能保证收敛。
+        let mut fake_api_keys: Vec<String> = Vec::new();
+        let mut tried = self.model_recovery_tried.clone();
+        let mut round = self.model_recovery_round;
+        let alt_model = loop {
+            for k in &fake_api_keys {
+                if !tried.contains(k) {
+                    tried.push(k.clone());
+                }
+            }
+            let advance = {
+                let router = self.router.as_ref().expect("router 已检查");
+                let api_name = |m: &str| router.api_model_name(m);
+                let is_known = |m: &str| router.is_model_known(m);
+                super::model_chain::advance_model_chain(
+                    &chain,
+                    &current_model,
+                    &tried,
+                    round,
+                    &api_name,
+                    &is_known,
+                )
+            };
+            match advance {
+                super::model_chain::ChainAdvance::Switch {
+                    model,
+                    tried: next_tried,
+                    round: next_round,
+                } => {
+                    let (next_key, cur_key) = {
+                        let router = self.router.as_ref().expect("router 已检查");
+                        (route_key(router, &model), route_key(router, &current_model))
+                    };
+                    if next_key != cur_key {
+                        tried = next_tried;
+                        round = next_round;
+                        break model;
+                    }
+                    warn!(
+                        "模型恢复: 链上备选 {} 与当前模型 {} 实际路由到同一模型，跳过假切换",
+                        model, current_model
+                    );
+                    tried = next_tried;
+                    round = next_round;
+                    // 假备选的归一键跨轮记账（advance 的 untried 按归一键判定），
+                    // 回卷清空账本后也不会再次选中它，保证收敛。
+                    let fake_api = {
+                        let router = self.router.as_ref().expect("router 已检查");
+                        router.api_model_name(&model)
+                    };
+                    if !fake_api_keys.contains(&fake_api) {
+                        fake_api_keys.push(fake_api);
+                    }
+                }
+                super::model_chain::ChainAdvance::Exhausted { round } => {
+                    warn!(
+                        "模型恢复: 顺序链已循环 {} 轮仍无可用模型，停止任务（原因：{}）",
+                        round, reason
+                    );
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::Warning(format!(
+                            "⛔ 无可用模型：已按自动选择顺序链循环 {} 轮（含兜底模型），每次都失败（最后原因：{}），任务停止。",
+                            round, reason
+                        )))
+                        .await;
+                    return false;
+                }
+                super::model_chain::ChainAdvance::NoAlternative => {
+                    warn!(
+                        "模型恢复: 自动选择链上没有除当前模型之外的可用模型，停止任务（原因：{}）",
+                        reason
+                    );
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::Warning(
+                            "⛔ 无可用模型：自动选择顺序链未配置、或链上除当前模型外没有认识的候选，任务停止。".to_string(),
+                        ))
+                        .await;
+                    return false;
+                }
             }
         };
 
