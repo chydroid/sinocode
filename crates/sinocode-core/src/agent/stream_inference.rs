@@ -530,6 +530,23 @@ impl AgentLoop {
             }
         });
 
+        // TT-004: 真实 token 捕获的跨 chunk 累积器（审查修复）。
+        // SSE 形态下 token id 随内容块到达、usage 只在收尾块（choices 为空），
+        // 原实现只看「当前 chunk 同时带 usage 和 token id」——真实 vLLM/SGLang
+        // 流几乎从不满足，捕获能力实际永不触发。这里按流累积，结束时统一落盘。
+        let mut token_capture = crate::harness_intel::TokenCapture {
+            session_id: self.session_id.clone().unwrap_or_default(),
+            model: self.model_name().to_string(),
+            turn_iteration: self.state.iteration,
+            capture_level: crate::harness_intel::CaptureLevel::Text,
+            prompt_token_ids: Vec::new(),
+            completion_token_ids: Vec::new(),
+            per_token_logps: Vec::new(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            warnings: Vec::new(),
+        };
+
         loop {
             let chunk_result = if let Some(timeout_dur) = idle_timeout {
                 tokio::select! {
@@ -594,15 +611,21 @@ impl AgentLoop {
             };
 
             match chunk_result {
-                Ok(chunk) => {
+                Ok(mut chunk) => {
                     // 收到新数据，重置 idle 超时计数器（连接活跃）
                     idle_missed_count = 0;
 
-                    // TT-004: 在 usage 移出前先clone引擎返回的真实 token id（若有）。
-                    // 普通 provider 三个字段都是 None，零开销。
-                    let cap_prompt_ids = chunk.prompt_token_ids.clone();
-                    let cap_completion_ids = chunk.completion_token_ids.clone();
-                    let cap_logps = chunk.per_token_logps.clone();
+                    // TT-004: 引擎返回的真实 token id 跨 chunk 累积（普通
+                    // provider 三个字段都是 None，零开销；usage 收尾块与
+                    // token 内容块分离也能正确合并）。
+                    token_capture.merge_chunk(
+                        chunk.prompt_token_ids.take(),
+                        chunk.completion_token_ids.take(),
+                        chunk.per_token_logps.take(),
+                    );
+                    if !chunk.model.is_empty() {
+                        token_capture.model = chunk.model.clone();
+                    }
 
                     // 提取 usage（最后一个 chunk 可能包含）
                     if let Some(usage) = chunk.usage {
@@ -618,54 +641,6 @@ impl AgentLoop {
                             let output = usage.completion_tokens as u64;
                             if total > 0 {
                                 crate::session_metrics::record_token_usage(sid, total, output);
-                            }
-
-                            // TT-004: 真实 token 捕获落盘（仅引擎返回 token id 时）。
-                            // 这是 P2 的生产写入点；下游消费见 trajectory::read_session
-                            // 与 ProviderResponse hook 的 capture 摘要。
-                            if cap_prompt_ids.is_some() || cap_completion_ids.is_some() {
-                                use crate::harness_intel::{CaptureLevel, TokenCapture};
-                                let level = if cap_logps.is_some() {
-                                    CaptureLevel::Full
-                                } else {
-                                    CaptureLevel::Tokens
-                                };
-                                let mut capture = TokenCapture {
-                                    session_id: sid.clone(),
-                                    model: chunk.model.clone(),
-                                    turn_iteration: self.state.iteration,
-                                    capture_level: level,
-                                    prompt_token_ids: cap_prompt_ids.clone().unwrap_or_default(),
-                                    completion_token_ids: cap_completion_ids
-                                        .clone()
-                                        .unwrap_or_default(),
-                                    per_token_logps: cap_logps.clone().unwrap_or_default(),
-                                    prompt_tokens: usage.prompt_tokens,
-                                    completion_tokens: usage.completion_tokens,
-                                    warnings: Vec::new(),
-                                };
-                                capture.validate();
-                                crate::trajectory::record_token_capture(
-                                    sid,
-                                    &capture.model,
-                                    capture.turn_iteration,
-                                    capture.capture_level.as_str(),
-                                    capture.prompt_token_ids.len(),
-                                    capture.completion_token_ids.len(),
-                                    capture.prompt_tokens,
-                                    capture.completion_tokens,
-                                    capture.warnings.clone(),
-                                );
-                                // 下游消费：插件可通过 ProviderResponse hook 的 capture 摘要观测
-                                tracing::info!(
-                                    target: "harness.capture",
-                                    session = %sid,
-                                    level = capture.capture_level.as_str(),
-                                    prompt_ids = capture.prompt_token_ids.len(),
-                                    completion_ids = capture.completion_token_ids.len(),
-                                    warnings = ?capture.warnings,
-                                    "真实 token 捕获已落盘"
-                                );
                             }
                         }
                         last_usage = Some(usage);
@@ -1173,6 +1148,40 @@ impl AgentLoop {
 
         // 流式结束，终止心跳 task
         keepalive_handle.abort();
+
+        // TT-004: 真实 token 捕获统一落盘（生产写入点；跨 chunk 累积后在流
+        // 收尾时结算，兼容「usage 收尾块与 token 内容块分离」的真实 SSE 形态，
+        // 也覆盖取消/中断时已捕获的部分数据）。下游消费见 trajectory::read_session
+        // 与 REPL /capture 命令。普通 provider 无引擎数据时零开销、不产生事件。
+        if token_capture.has_engine_data() {
+            if let Some(sid) = &self.session_id {
+                if let Some(u) = &last_usage {
+                    token_capture.prompt_tokens = u.prompt_tokens;
+                    token_capture.completion_tokens = u.completion_tokens;
+                }
+                token_capture.validate();
+                crate::trajectory::record_token_capture(
+                    sid,
+                    &token_capture.model,
+                    token_capture.turn_iteration,
+                    token_capture.capture_level.as_str(),
+                    token_capture.prompt_token_ids.len(),
+                    token_capture.completion_token_ids.len(),
+                    token_capture.prompt_tokens,
+                    token_capture.completion_tokens,
+                    token_capture.warnings.clone(),
+                );
+                tracing::info!(
+                    target: "harness.capture",
+                    session = %sid,
+                    level = token_capture.capture_level.as_str(),
+                    prompt_ids = token_capture.prompt_token_ids.len(),
+                    completion_ids = token_capture.completion_token_ids.len(),
+                    warnings = ?token_capture.warnings,
+                    "真实 token 捕获已落盘"
+                );
+            }
+        }
 
         // v1.0.444：持久化本轮累计思考内容（仅当确有思考时），供助手消息携带，
         // 避免推理模型在仅工具调用轮次里思考被整体丢失。

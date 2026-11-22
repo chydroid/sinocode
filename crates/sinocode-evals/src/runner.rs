@@ -118,8 +118,20 @@ pub async fn run_case(case: &EvalCase) -> anyhow::Result<CaseOutcome> {
 
     let success = checks.iter().all(|c| c.passed);
 
-    // TT-001: 效率分由 compute_metrics 从转录纯函数复算（含终态正确性门控），
-    // 保证「写出 JSONL → 读回 → 复算指标一致」的离线重放契约不被破坏。
+    // TT-001（审查修复）：效率分由 compute_metrics 从转录纯函数复算（以终态
+    // Done/Error 门控），保证「写出 JSONL → 读回 → 复算指标一致」的离线重放
+    // 契约不被破坏。断言级 success 是比终态更强的正确性口径，但它不可从转录
+    // 复算——若在此覆写 efficiency 会让重放结果漂移（原提交的 with_efficiency
+    // 方法正因此零调用）。这里在报告检查项中显式呈现两者的差异，不静默混用。
+    if success != transcript.ended_done() {
+        // 终态 Done 但断言失败（或反之）：效率分维持转录口径，检查项已有失败记录
+        tracing::debug!(
+            case = %case.id,
+            checks_success = success,
+            transcript_done = transcript.ended_done(),
+            "断言口径与转录终态不一致；效率分按转录口径（可重放）计算"
+        );
+    }
 
     Ok(CaseOutcome {
         case_id: case.id.clone(),

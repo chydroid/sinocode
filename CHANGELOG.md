@@ -21,8 +21,9 @@
   （`compute_metrics` 从转录纯函数复算，保持 JSONL 重放一致），报告 Markdown 展示。
 - **TT-002 拦截可观测**：移植 safeagents host 来源校验——从对话**剔除 assistant 轮**后建
   provenance 语料，模型自己写出的 host 不算来源；工具执行前只读观测（`sandbox.provenance`
-  target，默认不阻断）。审计从只写不读升级为 `AuditLogger::deny_stats()`（检查 N 次/拦截 M 次/
-  拒绝率/风险与操作分布），经 `SandboxGuard::query_deny_stats()` 暴露。
+  target，默认不阻断），沙箱网络白名单（`allowed_domains`）注入为合法来源。审计从只写不读
+  升级为 `AuditLogger::deny_stats()`（检查 N 次/拦截 M 次/拒绝率/风险与操作分布），
+  经 `SandboxGuard::query_deny_stats()` 暴露，REPL `/capture` 命令生产消费。
 - **TT-003 extra_body 透传**（`config.rs` + `provider/openai.rs`）：`[[general.providers]]
   extra_body = { lora = "...", return_token_ids = true, ... }` 合并进 OpenAI 兼容请求体，
   核心字段不可覆盖，未配置时请求体字节不变。支持挂载 HF harness adapter（vLLM `--enable-lora`）。
@@ -32,10 +33,29 @@
   `TrajectoryEvent::TokenCapture`；下游消费 = `/capture` 命令读取展示 + `harness.capture`
   结构化日志。普通 provider 无 token id 时零开销、字节不变。
 
-**验证**：harness_intel 15 单测（含中文 UTF-8 语料下 host 提取不 panic 的回归）、
-openai token 捕获与 extra_body 单测、trajectory 往返单测、sandbox deny_stats 单测、
-evals 效率分与 JSONL 重放一致性测试通过；全量门禁（fmt / check / clippy / workspace tests /
-mcp_conformance / check-wiring / metadata / GUI typecheck / vitest / Playwright）全绿。
+**发布前审查修复（同日，对上文四条的接线核查）**：
+1. **TT-004 捕获实际永不触发**：原实现只在「同一 chunk 同时带 usage 与 token id」时落盘，
+   而真实 vLLM/SGLang SSE 中 token id 随内容块到达、usage 只在收尾块（choices 为空）。
+   改为跨 chunk 累积（`TokenCapture::merge_chunk`：prompt 全量取最新、completion/logprob
+   按序追加）、流收尾统一结算落盘，取消/中断时已捕获数据同样保留。
+2. **TT-004 子代理路径漏接**：`run_single.rs::infer_stream`（第二条推理路径，含 mid-stream
+   retry）补同款累积与落盘；`token-capture-write` 接线契约 minFiles 2→3。
+3. **TT-002 审计统计仍无读取方**：`deny_stats()` 原只有 audit 聚合 + guard 暴露两层 API，
+   全仓零消费——「只写不读」缺口并未闭上。REPL `/capture` 补生产消费（拒绝率/风险/操作分布），
+   `audit-deny-stats` 契约 minFiles 2→3；`/capture` 同步进 `/help` 与补全器。
+4. **TT-002 白名单误报**：provenance 观测原写死空白名单，用户配置的 `allowed_domains`
+   内合法外联全部被告警。改为从沙箱守卫注入（`evaluate_host_provenance` 判定链可测试）。
+5. **TT-001 文档与实现不符**：`with_efficiency` 声称「供 runner 使用」但零调用；runner
+   实际用转录终态门控（这是**正确**选择——断言级 success 不可从转录复算，覆写会破坏
+   JSONL 重放一致性契约）。修正文档口径：该方法降级为离线分析入口，生产统一走
+   `compute_metrics` 终态门控；两种口径不一致时 runner 记 debug 日志而非静默混用。
+
+**验证**：harness_intel 17 单测（含 merge_chunk 跨块累积/部分 logprob 错位告警回归）、
+主循环与子代理两条路径的「token id 内容块 + usage 收尾块」落盘实证测试、白名单注入
+判定链回归、openai token 捕获与 extra_body 单测、trajectory 往返单测、sandbox deny_stats
+单测、evals 效率分与 JSONL 重放一致性测试通过；全量门禁（fmt / check / clippy /
+workspace tests / mcp_conformance / check-wiring / metadata / GUI typecheck / vitest /
+Playwright）全绿。
 
 ### 新增：TUI「回到底部」提示条支持鼠标点击（与 Ctrl+End 同效）
 

@@ -16,6 +16,13 @@ pub enum SandboxVerdict {
     Hard(String),
 }
 
+/// TT-002: host 来源校验的判定结果（供只读观测与回归测试共用同一判定链）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HostProvenanceObservation {
+    /// 既无对话来源、也不在可信域/白名单中的 host（空 = 无异常）
+    pub unsourced_hosts: Vec<String>,
+}
+
 impl AgentLoop {
     // ── provider 级只读观测（对标 Pi before_provider_request / after_provider_response）──
     //
@@ -579,7 +586,7 @@ impl AgentLoop {
         // 的对话上下文、也不在可信域时告警。默认不阻断（对齐 safeagents 的
         // --log-only 推荐用法），避免误报破坏现有 harness 行为；拦截由既有的
         // 网络白名单 / 危险命令机制负责。
-        self.observe_host_provenance(tool_name, args);
+        self.observe_host_provenance(tool_name, args).await;
 
         let guard = match self.sandbox_guard {
             Some(ref g) => g.clone(),
@@ -598,31 +605,55 @@ impl AgentLoop {
     /// 都序列化整段对话。命中后才构建 provenance 上下文（剔除 assistant 轮）。
     /// 命中可疑 host 时以专用 target `sandbox.provenance` 记录 warn，供日志/审计
     /// 系统消费；不改判 SandboxVerdict。
-    fn observe_host_provenance(&self, tool_name: &str, args: &serde_json::Value) {
+    async fn observe_host_provenance(&self, tool_name: &str, args: &serde_json::Value) {
+        let obs = self.evaluate_host_provenance(tool_name, args).await;
+        if !obs.unsourced_hosts.is_empty() {
+            warn!(
+                target: "sandbox.provenance",
+                tool = %tool_name,
+                hosts = ?obs.unsourced_hosts,
+                session = ?self.session_id,
+                "工具调用外联到未在对话中出现、且非可信域的 host（模型可能凭权重臆造外联目标）"
+            );
+        }
+    }
+
+    /// TT-002: 来源判定本体（无副作用）。测试直接断言判定结果，
+    /// 保证「白名单注入」这条修复被真实锁定，而不是只测纯函数。
+    pub(crate) async fn evaluate_host_provenance(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> HostProvenanceObservation {
         let args_text = args.to_string();
         if crate::harness_intel::extract_hosts(&args_text).is_empty()
             && !["curl", "wget", "http", "fetch", "browse", "web"]
                 .iter()
                 .any(|k| tool_name.to_ascii_lowercase().contains(k))
         {
-            return;
+            return HostProvenanceObservation {
+                unsourced_hosts: Vec::new(),
+            };
         }
         let messages_json = match serde_json::to_value(&self.messages) {
             Ok(v) => v,
-            Err(_) => return,
+            Err(_) => {
+                return HostProvenanceObservation {
+                    unsourced_hosts: Vec::new(),
+                }
+            }
         };
         let ctx = crate::harness_intel::build_provenance_context(&messages_json);
-        let extra: Vec<String> = Vec::new(); // 后续可由 config.allowed_hosts 注入
+        // 审查修复：用户显式配置的沙箱网络白名单就是「有来源」的 host——
+        // 原实现写死空列表，白名单内的合法外联全部被误报。守卫未注入时退回空表。
+        let extra: Vec<String> = match &self.sandbox_guard {
+            Some(g) => g.read().await.config().allowed_domains.clone(),
+            None => Vec::new(),
+        };
         let verdict =
             crate::harness_intel::check_tool_host_provenance(tool_name, &args_text, &ctx, &extra);
-        if !verdict.unsourced_hosts.is_empty() {
-            warn!(
-                target: "sandbox.provenance",
-                tool = %tool_name,
-                hosts = ?verdict.unsourced_hosts,
-                session = ?self.session_id,
-                "工具调用外联到未在对话中出现、且非可信域的 host（模型可能凭权重臆造外联目标）"
-            );
+        HostProvenanceObservation {
+            unsourced_hosts: verdict.unsourced_hosts,
         }
     }
 

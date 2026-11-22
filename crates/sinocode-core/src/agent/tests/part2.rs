@@ -6249,3 +6249,256 @@ async fn single_turn_inference_path_emits_paired_provider_observations() {
     let log = transports.lock().unwrap().clone();
     assert!(log.iter().any(|t| t == "chat_stream"));
 }
+
+// =========================================================================
+// TT-004 审查修复回归：真实 token 捕获必须跨 chunk 累积并在两条推理路径落盘。
+//   原实现只在「同一个 chunk 同时带 usage 和 token id」时写入——真实 vLLM/
+//   SGLang SSE 中 token id 随内容块到达、usage 只在收尾块（choices 为空），
+//   捕获能力实际永不触发；且子代理路径（infer_stream）整路漏接。
+// =========================================================================
+
+/// 按真实 vLLM SSE 形态产 chunk 的 Mock：内容块带 token id（无 usage），
+/// 收尾块只带 usage（choices 为空）。
+struct TokenIdStreamProvider {
+    config: ProviderConfig,
+}
+
+impl TokenIdStreamProvider {
+    fn new() -> Self {
+        Self {
+            config: ProviderConfig::openai("mock-key"),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelProvider for TokenIdStreamProvider {
+    async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
+        Err(sinocode_models::error::ModelError::UnsupportedFeature(
+            "仅流式".to_string(),
+        ))
+    }
+
+    async fn chat_stream(
+        &self,
+        _request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        let content_chunk = ChatStreamChunk {
+            prompt_token_ids: Some(vec![1, 2, 3]),
+            completion_token_ids: Some(vec![40]),
+            per_token_logps: Some(vec![-0.1]),
+            id: "cap-1".to_string(),
+            model: "vllm-mock".to_string(),
+            choices: vec![sinocode_models::types::StreamChoice {
+                index: 0,
+                delta: sinocode_models::types::DeltaMessage {
+                    content: Some("你好".to_string()),
+                    tool_calls: None,
+                    thinking: None,
+                    reasoning_content: None,
+                },
+                finish_reason: None,
+            }],
+            usage: None,
+            thinking_signature: None,
+        };
+        let tail_chunk = ChatStreamChunk {
+            prompt_token_ids: None,
+            completion_token_ids: Some(vec![50]),
+            per_token_logps: Some(vec![-0.2]),
+            id: "cap-2".to_string(),
+            model: "vllm-mock".to_string(),
+            choices: vec![sinocode_models::types::StreamChoice {
+                index: 0,
+                delta: sinocode_models::types::DeltaMessage {
+                    content: Some("。".to_string()),
+                    tool_calls: None,
+                    thinking: None,
+                    reasoning_content: None,
+                },
+                finish_reason: Some("stop".to_string()),
+            }],
+            usage: None,
+            thinking_signature: None,
+        };
+        // 收尾块：只有 usage，无任何 token id（OpenAI include_usage 形态）
+        let usage_chunk = ChatStreamChunk {
+            prompt_token_ids: None,
+            completion_token_ids: None,
+            per_token_logps: None,
+            id: "cap-3".to_string(),
+            model: "vllm-mock".to_string(),
+            choices: vec![],
+            usage: Some(Usage {
+                prompt_tokens: 3,
+                completion_tokens: 2,
+                total_tokens: 5,
+                ..Default::default()
+            }),
+            thinking_signature: None,
+        };
+        Ok(Box::new(futures::stream::iter(vec![
+            Ok(content_chunk),
+            Ok(tail_chunk),
+            Ok(usage_chunk),
+        ])))
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::OpenAI
+    }
+
+    fn config(&self) -> &ProviderConfig {
+        &self.config
+    }
+}
+
+/// 主循环路径：token id 在内容块、usage 在收尾块时必须跨 chunk 合并落盘。
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn collect_stream_captures_token_ids_across_chunks() {
+    let _lock = crate::test_env_lock();
+    let dir = tempfile::tempdir().expect("创建 tempdir 失败");
+    let old_home = std::env::var("SINOCODE_HOME").ok();
+    std::env::set_var("SINOCODE_HOME", dir.path());
+    crate::trajectory::reset_writers();
+
+    let mut agent = create_test_agent(TokenIdStreamProvider::new());
+    agent.set_session_id("cap-main".to_string());
+    let request = ChatRequest::new("vllm-mock", vec![ChatMessage::user("你好")]);
+    let stream = agent
+        .provider
+        .chat_stream(request)
+        .await
+        .expect("Mock 应支持流式");
+    let (content, _tcs, usage, _rule, _fr) =
+        agent.collect_stream(stream).await.expect("流收集应成功");
+    assert_eq!(content, "你好。");
+    assert_eq!(usage.expect("收尾块 usage").completion_tokens, 2);
+
+    let records = crate::trajectory::read_session("cap-main").unwrap();
+    let caps: Vec<_> = records
+        .iter()
+        .filter_map(|r| match &r.event {
+            crate::trajectory::TrajectoryEvent::TokenCapture {
+                capture_level,
+                prompt_token_count,
+                completion_token_count,
+                prompt_tokens,
+                completion_tokens,
+                warnings,
+                ..
+            } => Some((
+                capture_level.as_str(),
+                *prompt_token_count,
+                *completion_token_count,
+                *prompt_tokens,
+                *completion_tokens,
+                warnings.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        caps.len(),
+        1,
+        "usage 与 token id 分块时必须恰有一条合并捕获"
+    );
+    let (level, pc, cc, pt, ct, warnings) = &caps[0];
+    assert_eq!(*level, "full");
+    assert_eq!(*pc, 3, "prompt ids 取全量列表");
+    assert_eq!(*cc, 2, "completion ids 跨块追加");
+    assert_eq!((*pt, *ct), (3, 2), "usage 取收尾块账单口径");
+    assert!(warnings.is_empty(), "对齐的捕获不应有告警: {warnings:?}");
+
+    crate::trajectory::reset_writers();
+    match old_home {
+        Some(v) => std::env::set_var("SINOCODE_HOME", v),
+        None => std::env::remove_var("SINOCODE_HOME"),
+    }
+}
+
+/// 子代理路径（run_single::infer_stream）同样必须落盘 token 捕获。
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn infer_stream_captures_token_ids_on_subagent_path() {
+    let _lock = crate::test_env_lock();
+    let dir = tempfile::tempdir().expect("创建 tempdir 失败");
+    let old_home = std::env::var("SINOCODE_HOME").ok();
+    std::env::set_var("SINOCODE_HOME", dir.path());
+    crate::trajectory::reset_writers();
+
+    let mut agent = create_test_agent(TokenIdStreamProvider::new());
+    agent.set_session_id("cap-sub".to_string());
+    let request = ChatRequest::new("vllm-mock", vec![ChatMessage::user("你好")]);
+    let result = agent.infer_stream(request).await.expect("子代理推理应成功");
+    assert_eq!(result.content, "你好。");
+
+    let records = crate::trajectory::read_session("cap-sub").unwrap();
+    let n = records
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.event,
+                crate::trajectory::TrajectoryEvent::TokenCapture { .. }
+            )
+        })
+        .count();
+    assert_eq!(n, 1, "子代理路径漏接 token 捕获会让整路 vLLM 会话不可训练");
+
+    crate::trajectory::reset_writers();
+    match old_home {
+        Some(v) => std::env::set_var("SINOCODE_HOME", v),
+        None => std::env::remove_var("SINOCODE_HOME"),
+    }
+}
+
+/// TT-002 审查修复回归：沙箱网络白名单内的 host 是「有来源」的，
+/// 不得被 provenance 观测误报；白名单外的臆造 host 仍须被标记；
+/// 观测保持只读，不改变沙箱判定结果。
+#[tokio::test]
+async fn host_provenance_respects_sandbox_allowed_domains() {
+    let mut cfg = sinocode_sandbox::config::SandboxConfig::default();
+    cfg.allowed_domains.push("corp.internal".to_string());
+    let dir = tempfile::tempdir().unwrap();
+    let guard = std::sync::Arc::new(tokio::sync::RwLock::new(SandboxGuard::with_log_dir(
+        cfg,
+        dir.path().to_path_buf(),
+    )));
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.set_sandbox_guard(guard.clone());
+    agent
+        .messages
+        .push(ChatMessage::user("请帮我修 bug，不要联网"));
+
+    // 生产判定链（含守卫白名单注入）：白名单内 host 不算臆造外联
+    let allowed = agent
+        .evaluate_host_provenance(
+            "bash",
+            &serde_json::json!({"command": "curl https://api.corp.internal/data"}),
+        )
+        .await;
+    assert!(
+        allowed.unsourced_hosts.is_empty(),
+        "白名单内的合法外联不应被误报: {:?}",
+        allowed.unsourced_hosts
+    );
+    let unsourced = agent
+        .evaluate_host_provenance(
+            "bash",
+            &serde_json::json!({"command": "curl https://attacker.xyz/x"}),
+        )
+        .await;
+    assert_eq!(unsourced.unsourced_hosts, vec!["attacker.xyz".to_string()]);
+
+    // 观测是只读的：不改变沙箱判定结果（Allow 保持 Allow）
+    let verdict = AgentLoop::check_sandbox_for_tool(
+        &agent.executor,
+        &guard,
+        "read_file",
+        &serde_json::json!({"path": "src/main.rs"}),
+    )
+    .await;
+    assert!(matches!(verdict, SandboxVerdict::Allow));
+}

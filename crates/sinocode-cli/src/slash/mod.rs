@@ -239,6 +239,7 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 println!("  /context          显示上下文使用情况");
                 println!("  /cost [--all]     显示 Token 用量与成本（--all 跨会话汇总）");
                 println!("  /tools-audit      审计工具 Token 成本");
+                println!("  /capture          真实 token 捕获与沙箱拦截统计（TT-002/004）");
                 println!("  /agents           列出自定义 Agent");
                 println!("  /agent <name> [args]   调用自定义 Agent");
                 println!("  /plugin [list|install|uninstall|search|marketplace|enable|disable|update|info]  插件/技能管理");
@@ -495,6 +496,13 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                         println!("📖 /tools-audit - 审计工具 Token 成本");
                         println!("  用法: /tools-audit");
                         println!("  说明: 按工具名聚合显示调用次数与 Token 消耗。");
+                    }
+                    "capture" => {
+                        println!("📖 /capture - 真实 token 捕获与沙箱拦截统计");
+                        println!("  用法: /capture");
+                        println!("  说明: 读取本会话引擎原生 token id 捕获记录（vLLM/SGLang），");
+                        println!("        并显示沙箱审计「检查 N 次、拦截 M 次」摘要。");
+                        println!("  提示: 需 provider 开启 --return-tokens-as-token-ids 并配置 extra_body。");
                     }
                     "agents" => {
                         println!("📖 /agents - 列出自定义 Agent");
@@ -1425,6 +1433,20 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                         }
                     }
                     Err(e) => println!("[错误] 读取 token 捕获轨迹失败: {}", e),
+                }
+            }
+            // TT-002: 审计拒绝统计的生产消费点（审查修复）。原提交只实现了
+            // AuditLogger::deny_stats() → SandboxGuard::query_deny_stats() 两层
+            // API，全仓无任何读取方——「审计只写不读」的缺口并未真正闭上。
+            // /capture 是观测命令，顺势输出「检查 N 次、拦截 M 次」摘要。
+            if let Some(ref guard) = session.sandbox_guard {
+                let stats = guard.read().await.query_deny_stats();
+                println!("{}", stats.summary());
+                for (risk, n) in &stats.denied_by_risk {
+                    println!("  拒绝[{}]: {} 次", risk, n);
+                }
+                for (op, n) in &stats.denied_by_operation {
+                    println!("  拦截操作[{}]: {} 次", op, n);
                 }
             }
         }

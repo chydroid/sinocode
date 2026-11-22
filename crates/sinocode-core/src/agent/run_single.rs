@@ -897,6 +897,21 @@ impl AgentLoop {
             let mut chunk_content = String::new();
             let mut chunk_tool_calls: std::collections::HashMap<u32, ToolCall> =
                 std::collections::HashMap::new();
+            // TT-004: 子代理路径同样累积真实 token 捕获（与主循环
+            // collect_stream 同口径：跨 chunk 合并、流收尾统一落盘）。
+            // 原实现只接了主循环，子代理走 vLLM/SGLang 时整路漏捕获。
+            let mut token_capture = crate::harness_intel::TokenCapture {
+                session_id: self.session_id.clone().unwrap_or_default(),
+                model: request.model.clone(),
+                turn_iteration: self.state.iteration,
+                capture_level: crate::harness_intel::CaptureLevel::Text,
+                prompt_token_ids: Vec::new(),
+                completion_token_ids: Vec::new(),
+                per_token_logps: Vec::new(),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                warnings: Vec::new(),
+            };
 
             // ── 正文增量限流缓冲（§9-1，对标 Pi Progress 节流 / stream_inference 同款）──
             // infer_stream（子代理路径）此前每个 chunk 逐条 try_send Token 事件，
@@ -938,9 +953,18 @@ impl AgentLoop {
                     }
                 };
                 match chunk_result {
-                    Ok(chunk) => {
+                    Ok(mut chunk) => {
                         first_chunk_arrived.store(true, std::sync::atomic::Ordering::Relaxed);
                         waiting_notice.abort();
+                        // TT-004: 引擎 token id 跨 chunk 累积（普通 provider 为 None，零开销）
+                        token_capture.merge_chunk(
+                            chunk.prompt_token_ids.take(),
+                            chunk.completion_token_ids.take(),
+                            chunk.per_token_logps.take(),
+                        );
+                        if !chunk.model.is_empty() {
+                            token_capture.model = chunk.model.clone();
+                        }
                         // 捕获流式块的 usage（多数接口仅末块携带完整 usage，取最后一个非空即可）
                         if let Some(u) = chunk.usage {
                             last_usage = Some(u);
@@ -997,6 +1021,38 @@ impl AgentLoop {
             }
             // §9-1：循环退出（正常结束/取消/错误）后冲刷剩余缓冲，确保正文不丢
             flush_token(&mut token_buffer, &mut last_token_flush);
+
+            // TT-004: 本次尝试的真实 token 捕获落盘（含 mid-stream retry 的每次
+            // 尝试；引擎无数据时零开销）。校验告警显式落盘，不静默丢弃。
+            if token_capture.has_engine_data() {
+                if let Some(sid) = &self.session_id {
+                    if let Some(ref u) = last_usage {
+                        token_capture.prompt_tokens = u.prompt_tokens;
+                        token_capture.completion_tokens = u.completion_tokens;
+                    }
+                    token_capture.validate();
+                    crate::trajectory::record_token_capture(
+                        sid,
+                        &token_capture.model,
+                        token_capture.turn_iteration,
+                        token_capture.capture_level.as_str(),
+                        token_capture.prompt_token_ids.len(),
+                        token_capture.completion_token_ids.len(),
+                        token_capture.prompt_tokens,
+                        token_capture.completion_tokens,
+                        token_capture.warnings.clone(),
+                    );
+                    tracing::info!(
+                        target: "harness.capture",
+                        session = %sid,
+                        level = token_capture.capture_level.as_str(),
+                        prompt_ids = token_capture.prompt_token_ids.len(),
+                        completion_ids = token_capture.completion_token_ids.len(),
+                        warnings = ?token_capture.warnings,
+                        "子代理真实 token 捕获已落盘"
+                    );
+                }
+            }
 
             // 记下本次推理的真实 token 用量供 run 循环统计（累计 input/output 与 /cost）
             // 优先 API usage 总数，接口未返回时回退到字符估算
@@ -1074,6 +1130,8 @@ impl AgentLoop {
                         attempts,
                         MID_STREAM_MAX_RETRIES
                     );
+                    // TT-004: token_capture 声明在每次尝试的循环体内，continue
+                    // 回到循环头即自动重建——上一次尝试的捕获已落盘，不会串轮。
                     continue;
                 }
 

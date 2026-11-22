@@ -431,6 +431,51 @@ impl TokenCapture {
             && self.capture_level != CaptureLevel::Text
             && !self.completion_token_ids.is_empty()
     }
+
+    /// TT-004 修复：跨 chunk 合并同一次推理的捕获。
+    ///
+    /// SSE 形态下 usage 通常在收尾块（choices 为空），而 token id 在内容块；
+    /// 只看单个 chunk 会把「usage 块 + token 块」拆散导致永不落盘。这里按
+    /// OpenEnv 语义合并：prompt_token_ids 取最新完整列表（引擎返回的是全量
+    /// prompt，不是增量）；completion_token_ids / per_token_logps 按到达顺序
+    /// 追加（vLLM 逐块返回增量 id）。两侧 logprob 与 id 长度不对齐时由
+    /// `validate` 报 logprob_misalign，不静默丢弃。
+    pub fn merge_chunk(
+        &mut self,
+        prompt_ids: Option<Vec<u32>>,
+        completion_ids: Option<Vec<u32>>,
+        logps: Option<Vec<f64>>,
+    ) {
+        if let Some(ids) = prompt_ids {
+            if !ids.is_empty() {
+                self.prompt_token_ids = ids;
+                if matches!(self.capture_level, CaptureLevel::Text) {
+                    self.capture_level = CaptureLevel::Tokens;
+                }
+            }
+        }
+        if let Some(ids) = completion_ids {
+            if !ids.is_empty() {
+                self.completion_token_ids.extend(ids);
+                if matches!(self.capture_level, CaptureLevel::Text) {
+                    self.capture_level = CaptureLevel::Tokens;
+                }
+            }
+        }
+        if let Some(logps) = logps {
+            if !logps.is_empty() {
+                self.per_token_logps.extend(logps);
+                self.capture_level = CaptureLevel::Full;
+            }
+        }
+    }
+
+    /// 本次捕获是否含有任何引擎返回的数据（决定是否落盘）。
+    pub fn has_engine_data(&self) -> bool {
+        !self.prompt_token_ids.is_empty()
+            || !self.completion_token_ids.is_empty()
+            || !self.per_token_logps.is_empty()
+    }
 }
 
 // =============================================================================
@@ -586,6 +631,58 @@ mod tests {
         cap.validate();
         assert!(cap.warnings.is_empty());
         assert!(cap.is_trainable());
+    }
+
+    #[test]
+    fn merge_chunk_accumulates_ids_across_chunks() {
+        // 回归（TT-004 审查修复）：SSE 的 token id 在内容块、usage 在收尾块，
+        // 必须跨 chunk 累积；prompt ids 是全量列表取最新，completion ids 逐块追加。
+        let mut cap = TokenCapture {
+            session_id: "s".into(),
+            model: "m".into(),
+            turn_iteration: 0,
+            capture_level: CaptureLevel::Text,
+            prompt_token_ids: vec![],
+            completion_token_ids: vec![],
+            per_token_logps: vec![],
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            warnings: vec![],
+        };
+        assert!(!cap.has_engine_data());
+        cap.merge_chunk(Some(vec![1, 2, 3]), Some(vec![40]), Some(vec![-0.1]));
+        cap.merge_chunk(None, Some(vec![50]), Some(vec![-0.2]));
+        cap.merge_chunk(Some(vec![1, 2, 3]), None, None); // 收尾块重复 prompt 全量
+        assert_eq!(cap.prompt_token_ids, vec![1, 2, 3]);
+        assert_eq!(cap.completion_token_ids, vec![40, 50]);
+        assert_eq!(cap.per_token_logps, vec![-0.1, -0.2]);
+        assert_eq!(cap.capture_level, CaptureLevel::Full);
+        assert!(cap.has_engine_data());
+        cap.validate();
+        assert!(cap.warnings.is_empty());
+        assert!(cap.is_trainable());
+    }
+
+    #[test]
+    fn merge_chunk_partial_logprobs_flag_misalign() {
+        // 只有部分块带 logprob：合并后长度错位必须显式告警，不静默丢数据
+        let mut cap = TokenCapture {
+            session_id: "s".into(),
+            model: "m".into(),
+            turn_iteration: 0,
+            capture_level: CaptureLevel::Text,
+            prompt_token_ids: vec![1],
+            completion_token_ids: vec![],
+            per_token_logps: vec![],
+            prompt_tokens: 1,
+            completion_tokens: 2,
+            warnings: vec![],
+        };
+        cap.merge_chunk(None, Some(vec![2]), Some(vec![-0.5]));
+        cap.merge_chunk(None, Some(vec![3]), None);
+        cap.validate();
+        assert!(cap.warnings.contains(&"logprob_misalign".to_string()));
+        assert!(!cap.is_trainable());
     }
 
     #[test]

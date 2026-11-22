@@ -243,12 +243,13 @@ pub fn compute_metrics(transcript: &Transcript) -> EvalMetrics {
 }
 
 impl EvalMetrics {
-    /// 从转录复算并附带「正确性门控」效率分（TT-001）。
+    /// 以调用方判定的成功口径重算「正确性门控」效率分（TT-001）。
     ///
-    /// `success` 由调用方（CaseOutcome 的 success）注入——效率分必须在任务
-    /// 成功门控之下计算，否则「零调用瞎猜」会拿满分（TRL 原式的已知漏洞）。
-    /// `compute_metrics` 签名保持不变以兼容既有调用，本方法供 runner 组装
-    /// CaseOutcome 时使用。
+    /// **仅供离线分析/自定义 harness 使用**：`success` 由调用方注入（如
+    /// CaseOutcome 的断言结果）。生产 runner **刻意不调用**本方法——断言级
+    /// success 无法从转录复算，覆写会破坏「JSONL 写出 → 读回 → 指标一致」
+    /// 的重放契约；生产口径统一走 `compute_metrics` 的终态（Done/Error）门控。
+    /// 效率分的硬门控不变：失败或零成功工具调用时恒为 0（TRL 原式漏洞的加固）。
     pub fn with_efficiency(mut self, success: bool, budget: u32) -> Self {
         let successful = self.tool_calls.saturating_sub(self.tool_failures) as u32;
         self.efficiency = Some(sinocode_core::harness_intel::efficiency_snapshot(

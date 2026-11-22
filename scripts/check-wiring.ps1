@@ -417,13 +417,13 @@ $contracts = @(
     },
     @{
         # TT-002（safeagents 拦截可观测）：定义 + guard 暴露必须同时存在
-        id = 'audit-deny-stats'; needle = 'deny_stats('; minFiles = 2
-        note = '审计拒绝统计必须在 audit 聚合、guard 暴露；缺一处则生产仍只写不读，拦截率永远不可观测'
+        id = 'audit-deny-stats'; needle = 'deny_stats('; minFiles = 3
+        note = '审计拒绝统计必须在 audit 聚合、guard 暴露、CLI /capture 生产消费三处；缺消费端则「审计只写不读」的缺口并未闭上（本轮审查实测：原提交只有前两层，无任何读取方）'
     },
     @{
         # TT-004（OpenEnv 真实 token 捕获）：落盘 + 生产写入两处
-        id = 'token-capture-write'; needle = 'record_token_capture('; minFiles = 2
-        note = '真实 token 捕获必须在 trajectory 定义落盘、stream_inference 生产写入；缺写入则捕获能力是死代码'
+        id = 'token-capture-write'; needle = 'record_token_capture('; minFiles = 3
+        note = '真实 token 捕获必须在 trajectory 定义落盘、stream_inference 与 run_single 两条推理路径生产写入；缺任一路径则该路径捕获是死代码（本轮审查实测：原提交漏了子代理路径，且只看单 chunk 导致 usage 收尾块与 token 内容块分离时永不触发）'
     },
     @{
         # TT-003（extra_body 透传）：配置注入 + provider 请求体合并两处

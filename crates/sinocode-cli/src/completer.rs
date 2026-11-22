@@ -92,6 +92,7 @@ const CLI_EXTRAS: &[(&str, &str)] = &[
     ("/batch", "并行执行多个任务"),
     ("/context", "显示上下文使用情况"),
     ("/tools-audit", "审计工具 Token 成本"),
+    ("/capture", "真实 token 捕获与沙箱拦截统计"),
     ("/diff", "显示 Git 变更"),
     ("/changes", "显示当前会话修改的文件"),
     ("/agents", "列出自定义 Agent"),

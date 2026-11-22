@@ -88,5 +88,9 @@ sinocode --mode rpc
 > `kind` 现含 `run_start` / `model_usage` / `token_capture` / `tool_call` /
 > `turn_complete` / `run_end`。`token_capture` 仅在 provider 返回引擎原生
 > `prompt_token_ids` / `token_ids` 时写入，记录计数、捕获档位与告警，**不保存
-> token id 或文本**。REPL 的 `/capture` 读取本会话同类事件并展示，是该事件的
-> 生产消费点；普通 provider 不产生该事件，旧 JSONL 字节保持不变。
+> token id 或文本**。写入按**整次推理**结算：token id 跨 chunk 累积（prompt 全量
+> 取最新、completion/logprob 按序追加），流收尾时合并 usage 落盘——真实 SSE 中
+> token id 随内容块到达、usage 只在收尾块，二者分块不影响捕获。主循环与子代理
+> （run_single）两条推理路径均已接入。REPL 的 `/capture` 读取本会话同类事件并
+> 展示（同时输出沙箱审计「检查 N 次、拦截 M 次」摘要），是该事件的生产消费点；
+> 普通 provider 不产生该事件，旧 JSONL 字节保持不变。
