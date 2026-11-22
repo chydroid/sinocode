@@ -485,6 +485,11 @@ $contracts = @(
         # A2 非流式捕获：TokenCapture 并入 + 推理路径消费
         id = 'nstream-capture-wired'; needle = 'absorb_response('; minFiles = 2
         note = 'harness_intel 定义 + stream_inference 非流式回退消费；只定义不接线则回退路径依旧拿不到训练样本'
+    },
+    @{
+        # E4 canary 冒烟集：定义 + CLI 入口
+        id = 'eval-canary-wired'; needle = 'canary_suite('; minFiles = 2
+        note = 'canary.rs 定义 + CLI `sinocode eval canary` 真实调用；只定义不接线则冒烟集永远没人跑'
     }
 )
 

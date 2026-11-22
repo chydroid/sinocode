@@ -106,6 +106,18 @@
 - **接线门禁**：新增 `nstream-capture-parsed` / `nstream-capture-wired` 两条契约；
   `token-capture-write` 改为校验 `settle_token_capture(`（唯一写入口 + 三条路径）。
 
+### 改进（TT-016）：canary 冒烟集与 `sinocode eval canary`
+
+- **`evals::canary`**：canary 的定义是「故意很小、已知必须通过」——3 个确定性用例
+  （写文件→读回 / 编辑既有文件 / 纯文本收尾）覆盖工具主链路与无工具退路，零网络
+  零 API Key，几百毫秒出结论。用例直接调用构造函数而**不是**按字符串 id 过滤
+  `offline_suite`：任务被改名或删掉会直接编译失败，而按 id 过滤只会让 canary
+  静默变成空套件还报「通过」（`CanaryReport::is_ok()` 也显式拒绝零用例的"通过"）。
+- **`sinocode eval canary`**：真实生产入口。逐条打印 ✓/✗ 与耗时，任一失败即
+  非零退出码，可直接当 CI 门禁。失败原因按「运行级错误 → 失败断言 → 兜底」三级
+  取值，运行级错误（脚本耗尽、panic）优先——否则只会看到「断言失败」而掩盖真因。
+- **接线门禁**：新增 `eval-canary-wired` 契约。
+
 ## [1.0.592] — 2026-11-22
 
 ### 改进（TT-001~004）：把 harness 变成可观测的一层 —— 借鉴 Hugging Face harness adapters 配方

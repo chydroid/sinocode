@@ -161,6 +161,8 @@ provenance/安全判定 **默认只告警**（`security_mode = "log_only"`，enf
 | E4 复筛 | `admission::screen_scores` + 报告渲染 | `report_renders_group_screening_verdict` |
 | A1 adapter profile | `config.rs`、`provider/transport.rs`、两条推理路径 | 3 个配置单测（展开/覆盖/缺省版本）+ 接线契约 `adapter-profile-wired` |
 | E4 成本预估 | `admission::estimate_cost` + runner 开跑前日志 | 4 个单测（世代累乘/0 归一/接受过滤迭代器/空集）；接线契约 `eval-cost-estimate-wired` |
+| A2 非流式捕获 | `models::types::ResponseCapture`、`openai.rs` 非流式解析、`trajectory::settle_token_capture` | 3 个 `harness_intel` 单测（并入/空捕获降级/只有 id）+ 3 个 `types` 单测（缺字段兼容/空值不序列化/往返）；接线契约 `nstream-capture-parsed`、`nstream-capture-wired` |
+| E4 canary 冒烟集 | `evals/canary.rs` + CLI `sinocode eval canary` | 5 个单测（全过/运行级错误优先/断言失败/零用例不算通过/套件 id 与准入）；实测 `3/3 通过，337ms`；接线契约 `eval-canary-wired` |
 | 报告细化 | `evals/metrics.rs` | `report_renders_unscored_count_and_tool_breakdown` |
 
 **一处与 TRL 的有意差异**：零方差组 TRL 会算出全员 0 的优势继续训练；本实现判定
@@ -171,6 +173,5 @@ provenance/安全判定 **默认只告警**（`security_mode = "log_only"`，enf
 
 | 项 | 为什么延后 |
 | --- | --- |
-| P3 GUI/server 观测消费 | 需要 GUI 侧 typecheck + vitest + e2e 全套门禁，改动面大；CLI 侧（`sinocode trace`）已能完整消费同一份数据 |
-| A2 非流式与其他 provider 的 token 级捕获 | 当前是**显式降级**（`capture_level=Text` → `is_trainable()=false` → 跳过落盘并 warn），没有伪造样本；补真实捕获要改 `ChatResponse` 与回退路径，收益集中在 vLLM 且流式已覆盖 |
-| E4 canary 任务集 | 依赖"已知必须通过"的任务集，属于运维资产不是代码 |
+| P3 GUI/server 观测消费 | 需要 GUI 侧 typecheck + vitest + e2e 全套门禁，改动面大；CLI 侧（`sinocode trace`、`sinocode eval canary`）已能完整消费同一份数据 |
+| 其他托管 provider 的 token 级捕获 | 链路已通（`ChatResponse.capture` + `absorb_response`），但 Anthropic / Gemini / Bedrock / 文心的响应体里**没有 token id**，无从解析。硬凑只能靠本地重分词，而 RFC 006 明确禁止（会产出与引擎不一致的假样本）。因此保持 `CaptureLevel::Text` 降级，不伪造 |

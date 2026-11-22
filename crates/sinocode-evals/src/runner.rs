@@ -330,10 +330,7 @@ pub async fn run_suite_with_config(cases: &[EvalCase], config: &SuiteConfig) -> 
             config.max_consecutive_failures
         );
         for (offset, job) in jobs[next..].iter().enumerate() {
-            indexed.push((
-                next + offset,
-                isolation_failure(&job.case, reason.clone()),
-            ));
+            indexed.push((next + offset, isolation_failure(&job.case, reason.clone())));
         }
     }
     indexed.sort_by_key(|(idx, _)| *idx);

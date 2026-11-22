@@ -8,6 +8,7 @@
 // =============================================================================
 
 pub mod admission;
+pub mod canary;
 pub mod case;
 pub mod export;
 pub mod metrics;
@@ -21,6 +22,7 @@ pub use admission::{
     admit_case, admit_suite, estimate_cost, screen_scores, AdmissionIssue, AdmissionVerdict,
     CostEstimate, IssueKind, ScreeningVerdict,
 };
+pub use canary::{canary_suite, evaluate as evaluate_canary, CanaryFailure, CanaryReport};
 pub use case::{EvalCase, Expectations, FileExpectation, ScriptedToolCall, ScriptedTurn};
 pub use export::{
     collect_redactions, export_training_traces, scrub_value, ExportOptions, ExportSummary,

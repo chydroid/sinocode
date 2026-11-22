@@ -166,6 +166,15 @@ pub enum Commands {
         action: TraceAction,
     },
 
+    /// 离线评测（确定性、零网络）
+    ///
+    /// `canary` 是「故意很小、已知必须通过」的冒烟集：写完代码想确认 harness
+    /// 没被改坏时跑它，几秒出结论，任一用例失败即非零退出码。
+    Eval {
+        #[command(subcommand)]
+        action: EvalAction,
+    },
+
     /// 诊断检查（检查配置、API Key、网络、Git 等）
     Doctor,
 
@@ -424,4 +433,16 @@ pub enum TraceAction {
     },
     /// 查看 trace 目录与采集开关状态
     Status,
+}
+
+/// 离线评分子命令
+#[derive(Subcommand, Debug)]
+pub enum EvalAction {
+    /// 跑 canary 冒烟集（3 个确定性用例，全过才算通过）
+    ///
+    /// 用例覆盖「写文件 → 读回」「编辑既有文件」「纯文本收尾（无工具）」三条主链路，
+    /// 零网络、零 API Key。任一失败即非零退出码，可直接当 CI 门禁：
+    ///
+    ///   sinocode eval canary
+    Canary,
 }

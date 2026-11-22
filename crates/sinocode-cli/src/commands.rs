@@ -2175,6 +2175,39 @@ pub(crate) fn handle_tools() -> anyhow::Result<()> {
 /// 采集侧（`SINOCODE_TRACE_FULL=1`）把每轮完整 token 轨迹写到
 /// `<SINOCODE_HOME>/trace/<session>.jsonl`；本命令负责查看与导出，
 /// 导出默认脱敏，`reward` 为 null 表示未评分（不是 0 分）。
+/// 处理离线评分子命令。
+///
+/// canary 是「故意很小、已知必须通过」的冒烟集：3 个确定性用例覆盖写文件、
+/// 改文件、纯文本收尾三条主链路，零网络零 API Key，几秒出结论。任一失败即
+/// 非零退出码，可直接当 CI 门禁使用。
+pub(crate) async fn handle_eval(action: EvalAction) -> anyhow::Result<()> {
+    match action {
+        EvalAction::Canary => {
+            let suite = sinocode_evals::canary::canary_suite();
+            println!(
+                "🐤 canary 冒烟集：{} 个用例（确定性、零网络、零 API Key）",
+                suite.len()
+            );
+            let started = std::time::Instant::now();
+            let report = sinocode_evals::run_suite(&suite).await;
+            for case in &report.cases {
+                let mark = if case.success { "✓" } else { "✗" };
+                println!("   {mark} {}", case.case_id);
+            }
+            let canary = sinocode_evals::canary::evaluate(&report);
+            println!("{}", canary.summary());
+            println!("   耗时: {} ms", started.elapsed().as_millis());
+            if !canary.is_ok() {
+                anyhow::bail!(
+                    "canary 未通过（{} 个用例失败）",
+                    canary.total - canary.passed
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
 pub(crate) async fn handle_trace(action: TraceAction) -> anyhow::Result<()> {
     match action {
         TraceAction::Export {
