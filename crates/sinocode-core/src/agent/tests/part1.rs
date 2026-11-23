@@ -3749,6 +3749,19 @@ async fn test_progress_summary_uses_history_when_counters_reset() {
 }
 
 #[test]
+fn test_strategy_hint_asks_for_dependency_model() {
+    let hint = crate::agent::heuristics::generate_strategy_hint(&[
+        "改辅助注册表项".to_string(),
+        "重启后仍失效".to_string(),
+    ]);
+    assert!(
+        hint.contains("依赖模型不完整"),
+        "应提示补全依赖模型: {hint}"
+    );
+    assert!(hint.contains("依赖层"), "应要求列出依赖层: {hint}");
+}
+
+#[test]
 fn test_meta_feedback_is_not_a_task() {
     let positives = [
         "你可真是太蠢了",
@@ -3776,6 +3789,56 @@ fn test_meta_feedback_is_not_a_task() {
             "不应误判为元反馈: {n}"
         );
     }
+}
+
+#[tokio::test]
+async fn test_todo_verify_blocks_unverified_completion() {
+    let provider = MockProvider::new_with_text_response("好的");
+    let mut agent = create_test_agent(provider);
+    let args = serde_json::json!({
+        "todos": [{
+            "content": "改配置",
+            "status": "completed",
+            "verify": "Get-ItemProperty",
+            "expect": "0"
+        }]
+    });
+
+    // 没有验证证据 → 退回 in_progress，并注入提示。
+    agent.sync_task_steps_from_todo_write(&args).await;
+    assert_eq!(agent.state.task_step_statuses[0], "in_progress");
+    assert!(agent
+        .messages
+        .iter()
+        .any(|m| m.content.as_text().contains("验证命令: Get-ItemProperty")));
+
+    // 补上验证结果 → 允许 completed。
+    agent.messages.push(ChatMessage {
+        id: None,
+        role: "assistant".to_string(),
+        content: MessageContent::text("回读"),
+        tool_calls: Some(vec![ToolCall {
+            id: "tc_verify".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "run_command".to_string(),
+                arguments: serde_json::json!({
+                    "command": "(Get-ItemProperty 'HKLM:\\...\\Lsa').LsaCfgFlags"
+                })
+                .to_string(),
+            },
+        }]),
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+        thinking_signature: None,
+        timestamp_secs: None,
+    });
+    agent
+        .messages
+        .push(ChatMessage::tool_result("tc_verify", "0"));
+    agent.sync_task_steps_from_todo_write(&args).await;
+    assert_eq!(agent.state.task_step_statuses[0], "completed");
 }
 
 #[tokio::test]

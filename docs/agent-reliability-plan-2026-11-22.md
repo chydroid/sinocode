@@ -1047,7 +1047,10 @@ E1 的变更台账就是那根线。
 | D12 临时脚本提示 | `write_file` 新建校验脚本时附复用/清理提示 | `scratch_script_names_get_hint` |
 | E5 内联回读 | `run_command` 增加 `verify`/`expect`，主命令成功后自动回读并比对 | schema 回归 + 编译/全量单测 |
 | E4 持久性审计 | 未验证的 registry/bcd 变更提示里附 GPO/UEFI/更新回滚检查 | 随 E1 门禁测试覆盖 |
+| E2 todo 验证字段 | `todo_write` 支持 `verify`/`expect`；标记 completed 时检查历史证据，缺失则退回 in_progress 并注入验证命令 | `test_todo_schema_has_verify_fields`、`test_todo_verify_blocks_unverified_completion` |
+| E7 依赖模型提示 | 第二次同族失败提示"依赖模型不完整，先列依赖层" | `test_strategy_hint_asks_for_dependency_model` |
+| D11 路径可见性 | 写入 AppData 时回执附实际落点与桌面路径 | `appdata_path_gets_visibility_note` |
 
-尚未实施（保留在计划中）：**E2 todo 可验证字段**（需要 schema +
-`task_step_verifications` 持久化）、**E6 runbook**、**E7 失败依赖模型提示**。
-这三项均为 P2/增强项，不影响本次 P0/P1 的可靠性闭环。
+尚未实施：**E6 runbook**（新增公开 `/runbook` 命令，需同步枚举/解析/CLI 分发/
+`docs/rpc.md`/`docs/sdk.md` 与接线契约，单独一批做更稳）、**D9 可选矛盾观测**
+（纯 `warn!`，不影响行为）。

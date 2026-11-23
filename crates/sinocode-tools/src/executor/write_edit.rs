@@ -104,7 +104,28 @@ pub(super) async fn execute_write_file(
             receipt.push_str(note);
         }
     }
+    // 路径可见性提示：写进 AppData 等用户不易找到的目录时，明确告知实际落点。
+    if let Some(note) = path_visibility_note(&full_path) {
+        receipt.push_str(&note);
+    }
     Ok(ToolExecutionResult::success("write_file", receipt))
+}
+
+/// 写入用户不易找到的目录（如 AppData）时，附实际落点与桌面路径。
+fn path_visibility_note(path: &std::path::Path) -> Option<String> {
+    let lower = path.to_string_lossy().to_lowercase();
+    if !lower.contains("\\appdata\\") && !lower.contains("/appdata/") {
+        return None;
+    }
+    let desktop = dirs::desktop_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "<无法确定>".to_string());
+    Some(format!(
+        "\n[路径提示] 文件实际位于 {}；用户桌面为 {}。\
+         若让用户去桌面找，请改用桌面路径或明确告知实际位置。",
+        path.display(),
+        desktop
+    ))
 }
 
 /// 新建的"校验/探针"脚本提示（会话 B 实证：check/validate/validate2 反复创建，
@@ -2002,6 +2023,14 @@ mod scratch_note_tests {
             (FileEncoding::Utf8, false),
             "纯 ASCII 不强制 BOM"
         );
+    }
+
+    #[test]
+    fn appdata_path_gets_visibility_note() {
+        let p = std::path::Path::new(r"C:\Users\Administrator\AppData\Local\SinoCode\a.ps1");
+        assert!(path_visibility_note(p).is_some());
+        let d = std::path::Path::new(r"C:\Users\CY\Desktop\a.ps1");
+        assert!(path_visibility_note(d).is_none());
     }
 
     #[test]

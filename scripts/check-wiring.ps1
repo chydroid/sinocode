@@ -536,6 +536,18 @@ $contracts = @(
     @{
         id = 'run-command-inline-verify'; needle = 'apply_inline_verify'; minFiles = 1
         note = 'E5：run_command 两条返回路径共用内联回读'
+    },
+    @{
+        id = 'todo-verify-gate'; needle = 'has_verification_evidence'; minHits = 2
+        note = 'E2：review.rs 内定义 + todo 同步时调用'
+    },
+    @{
+        id = 'strategy-dependency-hint'; needle = '依赖模型不完整'; minFiles = 1
+        note = 'E7：第二次同族失败要求补全依赖层'
+    },
+    @{
+        id = 'appdata-path-note'; needle = 'path_visibility_note'; minHits = 2
+        note = 'D11：write_edit 内定义 + 回执调用'
     }
 )
 

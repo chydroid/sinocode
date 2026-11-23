@@ -3387,6 +3387,15 @@ async fn test_grep_fallback_over_limit_reports_definitive_truncation() {
 }
 
 #[test]
+fn test_todo_schema_has_verify_fields() {
+    let registry = ToolRegistry::default();
+    let tool = registry.get("todo_write").expect("todo_write 必须注册");
+    let items = &tool.parameters["properties"]["todos"]["items"]["properties"];
+    assert!(items.get("verify").is_some(), "缺少 verify 字段");
+    assert!(items.get("expect").is_some(), "缺少 expect 字段");
+}
+
+#[test]
 fn test_run_command_schema_has_inline_verify() {
     let registry = ToolRegistry::default();
     let tool = registry.get("run_command").expect("run_command 必须注册");

@@ -581,6 +581,57 @@ impl AgentLoop {
     /// todo_write 是任务列表的权威来源：每次调用后根据 todos 更新步骤与完成数，
     /// 确保进度条实时反映任务状态变化。此前仅依赖模型输出 `[task-step]` 标记，
     /// 模型调用 todo_write 后不再输出标记时进度条会停滞不更新。
+    /// E2：检查历史里是否有 `verify` 命令的成功结果（可选匹配 `expect`）。
+    ///
+    /// 只看 role=tool 的消息，并通过 tool_call_id 关联回 assistant 的 run_command，
+    /// 避免把"读了一个无关文件"当成验证。
+    fn has_verification_evidence(&self, verify: &str, expect: Option<&str>) -> bool {
+        let mut command_by_id: std::collections::HashMap<&str, String> =
+            std::collections::HashMap::new();
+        for msg in &self.messages {
+            let Some(calls) = msg.tool_calls.as_ref() else {
+                continue;
+            };
+            for tc in calls {
+                if tc.function.name != "run_command" {
+                    continue;
+                }
+                let Ok(args) = serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
+                else {
+                    continue;
+                };
+                if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
+                    command_by_id.insert(tc.id.as_str(), cmd.to_string());
+                }
+            }
+        }
+        for msg in self.messages.iter().rev() {
+            if msg.role != "tool" {
+                continue;
+            }
+            let Some(id) = msg.tool_call_id.as_deref() else {
+                continue;
+            };
+            let Some(cmd) = command_by_id.get(id) else {
+                continue;
+            };
+            if !cmd.contains(verify) {
+                continue;
+            }
+            let content = msg.content.as_text();
+            if content.contains("执行失败") || content.contains("参数校验失败") {
+                continue;
+            }
+            if let Some(expect) = expect {
+                if !content.contains(expect) {
+                    continue;
+                }
+            }
+            return true;
+        }
+        false
+    }
+
     pub(super) async fn sync_task_steps_from_todo_write(&mut self, args: &serde_json::Value) {
         // v1.0.457：这里拿到的是 agent 侧自己解析的原始参数，未经执行器的形态归一。
         // 模型把条目字段拍平到顶层时（{"content": ..., "status": ...}），
@@ -632,7 +683,13 @@ impl AgentLoop {
         // 同一份 todo 在两个视图里显示不同文字（会话实证：回执
         // 「派子代理并行深查三大区域」vs 任务栏「核心/UI/题库数据」），
         // 模型据此难以判断自己刚才到底写入了什么。
-        let mut entries: Vec<(String, String)> = Vec::new();
+        struct TodoEntry {
+            desc: String,
+            status: String,
+            verify: Option<String>,
+            expect: Option<String>,
+        }
+        let mut entries: Vec<TodoEntry> = Vec::new();
         for todo in todos {
             let desc = todo
                 .get("content")
@@ -648,10 +705,39 @@ impl AgentLoop {
                 .and_then(|v| v.as_str())
                 .unwrap_or("pending")
                 .to_string();
-            entries.push((desc, status));
+            let verify = todo
+                .get("verify")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let expect = todo
+                .get("expect")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            entries.push(TodoEntry {
+                desc,
+                status,
+                verify,
+                expect,
+            });
         }
         if entries.is_empty() {
             return;
+        }
+
+        // E2：带 verify 的条目标记 completed 时，必须在历史工具结果里找到
+        // 对应的成功验证；找不到就退回 in_progress，并注入具体验证命令。
+        let mut blocked: Vec<(String, String)> = Vec::new();
+        for entry in entries.iter_mut() {
+            if entry.status != "completed" {
+                continue;
+            }
+            if let Some(verify) = entry.verify.clone() {
+                if !self.has_verification_evidence(&verify, entry.expect.as_deref()) {
+                    entry.status = "in_progress".to_string();
+                    blocked.push((entry.desc.clone(), verify));
+                }
+            }
         }
 
         // merge=true 时与现有步骤合并（按描述匹配更新状态，新描述追加到末尾）
@@ -664,17 +750,17 @@ impl AgentLoop {
             while statuses.len() < steps.len() {
                 statuses.push("pending".to_string());
             }
-            for (desc, status) in entries {
-                if let Some(idx) = steps.iter().position(|s| s == &desc) {
-                    statuses[idx] = status.clone();
+            for entry in entries {
+                if let Some(idx) = steps.iter().position(|s| s == &entry.desc) {
+                    statuses[idx] = entry.status;
                 } else {
-                    steps.push(desc.clone());
-                    statuses.push(status.clone());
+                    steps.push(entry.desc);
+                    statuses.push(entry.status);
                 }
             }
         } else {
-            steps = entries.iter().map(|(d, _)| d.clone()).collect();
-            statuses = entries.iter().map(|(_, s)| s.clone()).collect();
+            steps = entries.iter().map(|e| e.desc.clone()).collect();
+            statuses = entries.iter().map(|e| e.status.clone()).collect();
         }
 
         let completed = statuses.iter().filter(|s| *s == "completed").count();
@@ -728,6 +814,20 @@ impl AgentLoop {
                     current: self.state.task_current,
                 })
                 .await;
+        }
+
+        // E2：被退回的条目给出具体验证命令，避免模型只改状态不补证据。
+        if !blocked.is_empty() {
+            let lines = blocked
+                .iter()
+                .map(|(desc, verify)| format!("- {desc}\n  验证命令: {verify}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.messages.push(ChatMessage::user_injected(format!(
+                "<system-reminder>\n以下待办被标记为 completed，但历史里找不到对应的验证证据，\
+                 已退回 in_progress：\n{lines}\n请先执行对应验证命令并确认输出，再重新标记完成。\n\
+                 </system-reminder>"
+            )));
         }
 
         // ── Plan-Boundary Compaction 检测 ──────────────────────────────────────

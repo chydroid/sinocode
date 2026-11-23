@@ -1459,7 +1459,9 @@ impl ToolRegistry {
                                 "content": {"type": "string", "description": "任务描述（推荐）"},
                                 "description": {"type": "string", "description": "任务描述（content 别名）"},
                                 "status": {"type": "string", "enum": ["pending", "in_progress", "completed"], "description": "状态"},
-                                "priority": {"type": "string", "enum": ["high", "medium", "low"], "description": "优先级"}
+                                "priority": {"type": "string", "enum": ["high", "medium", "low"], "description": "优先级"},
+                                "verify": {"type": "string", "description": "可选的验证命令；标记 completed 时系统会检查历史里是否有它的成功结果"},
+                                "expect": {"type": "string", "description": "验证命令输出应包含的子串（可选）"}
                             }
                         }
                     },

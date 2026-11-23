@@ -818,9 +818,17 @@ pub(super) fn build_progress_check_nudge(nudge_no: u32, rounds: u64) -> String {
 pub(super) fn generate_strategy_hint(failed_approaches: &[String]) -> String {
     let mut result = String::new();
     result.push_str("\n【策略调整提示】\n");
-    result.push_str("之前的尝试遇到了困难，请尝试不同的方法：\n");
+    result.push_str("之前的尝试遇到了困难。不要只换一个参数重试：\n");
     for (i, approach) in failed_approaches.iter().enumerate() {
         result.push_str(&format!("{}. {}\n", i + 1, approach));
+    }
+    // E7：两次以上同族失败，优先怀疑"依赖模型不完整"，而不是参数写错。
+    if failed_approaches.len() >= 2 {
+        result.push_str(
+            "注意：两次以上同族失败通常说明你的**依赖模型不完整**，不是某个参数写错。\n\
+             请先列出该问题的完整依赖层（底层前提 → 主开关 → 辅助项 → 反向覆盖源），\n\
+             逐层标『已确认/待确认/不适用』，再决定下一步。\n",
+        );
     }
     result.push_str("建议：\n");
     result.push_str("  - 如果文件操作失败，先检查文件是否存在或路径是否正确\n");
