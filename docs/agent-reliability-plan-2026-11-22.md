@@ -971,6 +971,11 @@ D13 / E3 / D1 都改 `run_command.rs` 或 `search_shell.rs`，建议按 0 → 1 
 背景/症状 → 依赖层 → 按序命令 → 每步验证结果 → 最终状态表 → 回滚方式。
 通过 `/runbook` 输出到会话目录（`session_dir/runbook.md`），并纳入会话导出。
 
+**2026-11-23 落地边界**：会话在本项目里是 `~/.sinocode/sessions/{id}.json` 平铺文件，
+没有独立会话目录，因此实际落盘为同目录的 `{id}.runbook.md`；台账是运行时字段，
+runbook 只承诺「当前进程/当前会话内刚发生的变更」，未新增持久化字段，也**未**并入
+会话导出（导出格式不变）。CLI/REPL 本地执行；GUI/TUI 暂未接入。
+
 **边界**：这是新增的对外命令，需同步 `docs/rpc.md`、`docs/sdk.md` 与
 `check-wiring.ps1` 契约；放在 P2，避免与 P0 抢工期。
 
@@ -1050,7 +1055,6 @@ E1 的变更台账就是那根线。
 | E2 todo 验证字段 | `todo_write` 支持 `verify`/`expect`；标记 completed 时检查历史证据，缺失则退回 in_progress 并注入验证命令 | `test_todo_schema_has_verify_fields`、`test_todo_verify_blocks_unverified_completion` |
 | E7 依赖模型提示 | 第二次同族失败提示"依赖模型不完整，先列依赖层" | `test_strategy_hint_asks_for_dependency_model` |
 | D11 路径可见性 | 写入 AppData 时回执附实际落点与桌面路径 | `appdata_path_gets_visibility_note` |
+| E6 runbook | `AgentLoop::render_runbook`（E1 台账 → Markdown：变更表 / 按序命令 + 回读 / 回滚提示 / 持久性检查），CLI `/runbook` 本地落盘 `~/.sinocode/sessions/{id}.runbook.md`，补 `slash_catalog` 与补全候选；GUI/TUI 本轮未接入 | `test_render_runbook_empty_ledger_has_explanation`、`test_render_runbook_contains_targets_readback_and_rollback`、`test_parse_runbook_command`、`write_runbook_file_persists_markdown_next_to_session` |
 
-尚未实施：**E6 runbook**（新增公开 `/runbook` 命令，需同步枚举/解析/CLI 分发/
-`docs/rpc.md`/`docs/sdk.md` 与接线契约，单独一批做更稳）、**D9 可选矛盾观测**
-（纯 `warn!`，不影响行为）。
+尚未实施：**D9 可选矛盾观测**（纯 `warn!`，不影响行为）。

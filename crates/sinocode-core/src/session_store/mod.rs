@@ -747,6 +747,11 @@ impl SessionStore {
         Ok(Self::new(storage_dir))
     }
 
+    /// 会话存储目录（供 `/runbook` 等与一次会话同目录落盘的产物复用）。
+    pub fn storage_dir(&self) -> &std::path::Path {
+        &self.storage_dir
+    }
+
     /// 确保存储目录存在
     async fn ensure_dir(&self) -> CoreResult<()> {
         if !self.storage_dir.exists() {

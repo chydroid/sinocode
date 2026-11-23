@@ -2476,6 +2476,7 @@ fn guidance_text(name: &str, args: &str) -> String {
             if args.is_empty() { "<PR编号>" } else { args }
         ),
         "privacy-settings" => "SinoCode 目前没有遥测/上报，也没有 config.toml 的 [privacy] 段（照抄该配置项会报未知键）。\n实际相关的本地数据：\n  - 会话记录  ~/.sinocode/sessions/       （sinocode session delete <ID> 可删）\n  - 运行日志  ~/.sinocode/logs/           （仅保留 7 天，自动清理）\n  - 输入历史  ~/.sinocode/tui_history.json（删除该文件即清空）\nAPI Key 只以环境变量名或明文写在 config.toml，不会外发。".to_string(),
+        "runbook" => "TUI 没有 /runbook：它从本进程内的系统变更台账生成 Markdown，需在 REPL 里执行。\n  不带 --tui 运行 sinocode，提示符里输入 /runbook\n  产物：~/.sinocode/sessions/<会话ID>.runbook.md（会打印绝对路径）\n台账是运行时字段，只覆盖当前进程/当前会话内刚发生的变更；重启或 GUI 重建引擎后清空。".to_string(),
         _ => format!("/{name} 需要 CLI 或外部基础设施，请在 CLI 模式使用；/help 查看 TUI 可用命令。"),
     }
 }

@@ -268,6 +268,68 @@ pub(crate) async fn handle_export_session(session: &ReplSession, args: &str) {
     }
 }
 
+/// `/runbook` 的落盘路径。
+///
+/// 会话在本项目里是 `~/.sinocode/sessions/{id}.json` 平铺文件，没有独立会话目录，
+/// 因此 runbook 与同名会话放在同一目录：`{id}.runbook.md`。文件名带会话 id，
+/// 避免多个会话互相覆盖；路径仍由 `SessionStore` 决定，不在这里重拼目录规则。
+pub(crate) fn runbook_path(storage_dir: &std::path::Path, session_id: &str) -> std::path::PathBuf {
+    storage_dir.join(format!("{session_id}.runbook.md"))
+}
+
+/// 写入 runbook（单独抽出来，便于不启动 AgentLoop 就能测落盘行为）。
+pub(crate) fn write_runbook_file(
+    storage_dir: &std::path::Path,
+    session_id: &str,
+    markdown: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    std::fs::create_dir_all(storage_dir)?;
+    let path = runbook_path(storage_dir, session_id);
+    std::fs::write(&path, markdown)?;
+    Ok(path)
+}
+
+/// `/runbook`：把当前 AgentLoop 的系统变更台账渲染成 Markdown 并落盘。
+///
+/// 只读 `system_mutations`（运行时字段），不持久化、不调用模型。GUI 本轮未接入：
+/// GUI 的命令分发在 `gui/src-tauri/src/commands/chat.rs`，本次刻意不修改。
+pub(crate) fn handle_runbook(session: &mut ReplSession) {
+    let markdown = match session.agent_loop.as_ref() {
+        Some(agent_loop) => agent_loop.render_runbook(),
+        None => {
+            println!(
+                "⚠ 当前没有 AgentLoop（简化循环模式），无法生成 runbook：\
+                 系统变更台账只在 AgentLoop 运行时采集。"
+            );
+            return;
+        }
+    };
+
+    let store = match SessionStore::default_path() {
+        Ok(store) => store,
+        Err(e) => {
+            println!("[错误] 无法初始化会话存储，runbook 未写入: {}", e);
+            return;
+        }
+    };
+    // 未保存过的会话也要有稳定文件名；与 `/save` 一样先生成并复用会话 ID，
+    // 之后 `/save` 会写同一个 `{id}.json`，runbook 不会变成孤儿。
+    let session_id = session
+        .session_id
+        .clone()
+        .unwrap_or_else(|| sinocode_core::generate_session_id(None));
+    session.session_id = Some(session_id.clone());
+
+    match write_runbook_file(store.storage_dir(), &session_id, &markdown) {
+        Ok(path) => {
+            let absolute = std::fs::canonicalize(&path).unwrap_or(path);
+            println!("✅ 系统变更 runbook 已写入 {}", absolute.display());
+            println!("   仅覆盖当前进程/当前会话内刚发生的系统变更（重启或 GUI 重建引擎后清空）。");
+        }
+        Err(e) => println!("[错误] 写入 runbook 失败: {}", e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,6 +373,21 @@ mod tests {
             entry_tree: tree,
             project_root: None,
         }
+    }
+
+    /// `/runbook` 落盘：文件名带会话 id，内容原样写入（不依赖 AgentLoop）。
+    #[test]
+    fn write_runbook_file_persists_markdown_next_to_session() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let markdown = "# SinoCode 系统变更 Runbook\n\n- 生成时间：2026-11-23\n";
+        let path =
+            write_runbook_file(dir.path(), "session_test_1", markdown).expect("写入 runbook");
+
+        assert_eq!(path, dir.path().join("session_test_1.runbook.md"));
+        assert!(path.is_absolute(), "落盘路径必须是绝对路径: {path:?}");
+        let written = std::fs::read_to_string(&path).expect("读回 runbook");
+        assert!(written.contains("# SinoCode 系统变更 Runbook"));
+        assert!(written.contains("生成时间"));
     }
 
     /// 新建会话：运行时树必须写进 SessionData（否则 `/branch` 重启即丢）

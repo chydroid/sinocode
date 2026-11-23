@@ -103,6 +103,11 @@ pub enum SlashCommand {
     Checkout,
     /// 追加式上下文编辑（P4 context_edit；/context-edit <目标> [--clear|<内容>|--undo <编辑ID>]）
     ContextEdit,
+    /// 从系统变更台账生成 Markdown runbook（E6）
+    ///
+    /// CLI 本地执行并发起落盘，不调用模型。GUI/TUI 本轮未接入：枚举里保留命令名，
+    /// 是为了让 `/runbook` 的解析、帮助与接线契约保持一致，后续接入无需再改协议。
+    Runbook,
     /// 自定义命令
     Custom(String),
 }
@@ -160,6 +165,7 @@ impl SlashCommand {
             "tree" | "branches" => Self::Tree,
             "checkout" | "co" | "switch-branch" => Self::Checkout,
             "context-edit" | "edit-ctx" | "ctx-edit" => Self::ContextEdit,
+            "runbook" => Self::Runbook,
             other => Self::Custom(other.to_string()),
         };
 
@@ -204,6 +210,7 @@ impl SlashCommand {
             Self::Tree => "tree",
             Self::Checkout => "checkout",
             Self::ContextEdit => "context-edit",
+            Self::Runbook => "runbook",
             Self::Custom(name) => name,
         }
     }
@@ -246,6 +253,7 @@ impl SlashCommand {
             Self::Tree => "查看分支与上下文编辑列表（运行时条目树）",
             Self::Checkout => "切换到指定分支（/checkout <分支ID>，支持前缀匹配）",
             Self::ContextEdit => "追加式上下文编辑：/context-edit <消息ID|#N> [--clear|<新内容>]，--undo <编辑ID> 撤销",
+            Self::Runbook => "生成系统变更 runbook（CLI 本地执行；GUI/TUI 暂未接入）",
             Self::Custom(_) => "自定义命令",
         }
     }
@@ -288,6 +296,7 @@ impl SlashCommand {
             Self::Tree,
             Self::Checkout,
             Self::ContextEdit,
+            Self::Runbook,
         ]
     }
 }
@@ -392,6 +401,14 @@ pub fn build_prompt(
         ),
         SlashCommand::ContextEdit => (
             "追加式上下文编辑：目标在未来请求中被移除或替换，原始历史不变。".to_string(),
+            vec![],
+        ),
+        // E6：CLI 在 `slash/mod.rs` 直接落盘并 return，不会走到这里；保留端中性兜底，
+        // 避免 GUI 等其它命令源引用 `build_prompt` 时缺分支。GUI/TUI 本轮未接入。
+        SlashCommand::Runbook => (
+            "生成系统变更 runbook 是 CLI 本地操作：请在 REPL 中执行 /runbook（不调用模型，\
+             GUI/TUI 暂未接入）。"
+                .to_string(),
             vec![],
         ),
         SlashCommand::Custom(name) => (
@@ -1165,6 +1182,7 @@ pub fn list_commands() -> Vec<(SlashCommand, &'static str)> {
                 SlashCommand::Tree => "查看分支与上下文编辑列表",
                 SlashCommand::Checkout => "切换到指定分支（支持前缀匹配）",
                 SlashCommand::ContextEdit => "追加式上下文编辑（未来请求生效，原始历史不变）",
+                SlashCommand::Runbook => "生成系统变更 runbook（CLI 本地执行；GUI/TUI 暂未接入）",
                 SlashCommand::Custom(_) => "",
             };
             (cmd, desc)
@@ -1225,6 +1243,7 @@ pub fn list_commands_with_category() -> Vec<CommandInfo> {
                 | SlashCommand::Tree
                 | SlashCommand::Checkout
                 | SlashCommand::ContextEdit => "utility",
+                SlashCommand::Runbook => "utility",
                 SlashCommand::Custom(_) => return None,
             };
             Some(CommandInfo {
@@ -1539,6 +1558,25 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_runbook_command() {
+        let (cmd, args) = SlashCommand::parse("/runbook").unwrap();
+        assert_eq!(cmd, SlashCommand::Runbook);
+        assert!(args.is_empty());
+        // 大小写不敏感，且命令面（名称/描述/清单/分类/补全候选）必须同步可见
+        let (cmd_upper, _) = SlashCommand::parse("/RUNBOOK").unwrap();
+        assert_eq!(cmd_upper, SlashCommand::Runbook);
+        assert_eq!(cmd.name(), "runbook");
+        assert!(cmd.description().contains("runbook"));
+        assert!(SlashCommand::builtin_commands().contains(&SlashCommand::Runbook));
+        assert!(candidate_command_names().contains("runbook"));
+        let info = list_commands_with_category()
+            .into_iter()
+            .find(|c| c.name == "runbook")
+            .expect("runbook 必须进入带分类的命令清单");
+        assert_eq!(info.category, "utility");
+    }
+
+    #[test]
     fn test_parse_aliases() {
         // D4: /test 现在指向 Test（测试驱动修复循环），不再是 Tests 的别名
         let (cmd, _) = SlashCommand::parse("/test").unwrap();
@@ -1577,7 +1615,8 @@ mod tests {
     fn test_builtin_commands() {
         let cmds = SlashCommand::builtin_commands();
         // 30 个既有命令 + P4 的 branch/tree/checkout/context-edit + P0 的 capture
-        assert_eq!(cmds.len(), 35);
+        // + E6 的 runbook
+        assert_eq!(cmds.len(), 36);
         assert!(cmds.contains(&SlashCommand::Tests));
         assert!(cmds.contains(&SlashCommand::Docs));
         assert!(cmds.contains(&SlashCommand::Fix));
@@ -1687,7 +1726,8 @@ mod tests {
     fn test_list_commands() {
         let cmds = list_commands();
         // 30 个既有命令 + P4 的 branch/tree/checkout/context-edit + P0 的 capture
-        assert_eq!(cmds.len(), 35);
+        // + E6 的 runbook
+        assert_eq!(cmds.len(), 36);
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Tests));
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Clear));
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Save));
@@ -1813,7 +1853,8 @@ mod tests {
         assert!(cmds.contains(&SlashCommand::Tree));
         assert!(cmds.contains(&SlashCommand::Checkout));
         assert!(cmds.contains(&SlashCommand::ContextEdit));
-        assert_eq!(cmds.len(), 35);
+        assert!(cmds.contains(&SlashCommand::Runbook));
+        assert_eq!(cmds.len(), 36);
     }
 
     #[test]

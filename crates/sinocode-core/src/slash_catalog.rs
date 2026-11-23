@@ -178,6 +178,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         CommandKind::Local,
     ),
     cmd(
+        "runbook",
+        &[],
+        Category::Session,
+        "从系统变更台账生成 Markdown runbook（CLI/REPL 本地执行；GUI/TUI 暂未接入）",
+        "runbook",
+        CommandKind::Guidance,
+    ),
+    cmd(
         "sessions",
         &["session-list"],
         Category::Session,

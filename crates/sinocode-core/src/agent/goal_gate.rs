@@ -14,30 +14,35 @@ use sinocode_models::structured_output::{
 /// 到 2 次：模型只要补出规范总结就不会再被问，之后按启发式原样放行。
 pub(super) const MAX_STOP_ARBITRATIONS: u32 = 2;
 
+/// 按变更类型生成只读回读命令。
+///
+/// Goal Gate 的确定性门禁与 `/runbook` 共用这一份映射，避免两处各写一套后
+/// 出现「门禁让跑 A、runbook 写 B」。认不出的类型退化为一句读取说明。
+pub(super) fn system_mutation_readback(kind: &str, target: &str) -> String {
+    match kind {
+        "registry" => {
+            let (path, value) = target.rsplit_once('\\').unwrap_or(("HKLM:\\...", target));
+            format!("(Get-ItemProperty '{}').{}", path, value)
+        }
+        "bcd" => format!(
+            "bcdedit /enum \"{{current}}\" | Select-String \"{}\"",
+            target
+        ),
+        "credential" => format!("cmdkey /list | Select-String \"{}\"", target),
+        "scheduled_task" => format!("schtasks /Query /TN \"{}\"", target),
+        "service" => format!("sc qc \"{}\"", target),
+        "firewall" => "netsh advfirewall firewall show rule name=all".to_string(),
+        _ => format!("读取并确认 {}", target),
+    }
+}
+
 impl AgentLoop {
     /// 系统变更回读门禁。
     ///
     /// 不依赖 `goal_judge_before_stop` 配置：这是确定性正确性检查，不是 LLM 判断。
     fn unverified_system_mutation_hint(&self) -> Option<String> {
         let m = self.system_mutations.iter().find(|m| !m.verified)?;
-        let readback = match m.kind.as_str() {
-            "registry" => {
-                let (path, value) = m
-                    .target
-                    .rsplit_once('\\')
-                    .unwrap_or(("HKLM:\\...", m.target.as_str()));
-                format!("(Get-ItemProperty '{}').{}", path, value)
-            }
-            "bcd" => format!(
-                "bcdedit /enum \"{{current}}\" | Select-String \"{}\"",
-                m.target
-            ),
-            "credential" => format!("cmdkey /list | Select-String \"{}\"", m.target),
-            "scheduled_task" => format!("schtasks /Query /TN \"{}\"", m.target),
-            "service" => format!("sc qc \"{}\"", m.target),
-            "firewall" => "netsh advfirewall firewall show rule name=all".to_string(),
-            _ => format!("读取并确认 {}", m.target),
-        };
+        let readback = system_mutation_readback(&m.kind, &m.target);
         let expect = m
             .expect
             .as_ref()

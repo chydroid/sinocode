@@ -3709,6 +3709,93 @@ async fn test_goal_gate_blocks_unverified_system_mutation() {
     assert_eq!(verdict, GoalGateVerdict::Completed);
 }
 
+#[test]
+fn test_render_runbook_empty_ledger_has_explanation() {
+    let agent = create_test_agent(MockProvider::new());
+    let runbook = agent.render_runbook();
+    assert!(runbook.contains("# SinoCode 系统变更 Runbook"));
+    assert!(
+        runbook.contains("本次会话没有可记录的系统变更"),
+        "空台账必须给出说明而不是空串: {runbook}"
+    );
+    assert!(
+        runbook.contains("仅当前进程/当前会话内"),
+        "必须写明运行时覆盖范围: {runbook}"
+    );
+}
+
+#[test]
+fn test_render_runbook_contains_targets_readback_and_rollback() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.root_goal = Some("修复 RDP 保存凭据".to_string());
+    agent.system_mutations.push(SystemMutation {
+        seq: 1,
+        kind: "registry".to_string(),
+        target: "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\LsaCfgFlags".to_string(),
+        expect: Some("0".to_string()),
+        verified: false,
+        needs_reboot: false,
+        command: "Set-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa' \
+                  -Name LsaCfgFlags -Value 0"
+            .to_string(),
+    });
+    agent.system_mutations.push(SystemMutation {
+        seq: 2,
+        kind: "bcd".to_string(),
+        target: "hypervisorlaunchtype".to_string(),
+        expect: Some("off".to_string()),
+        verified: true,
+        needs_reboot: true,
+        command: "bcdedit /set hypervisorlaunchtype off".to_string(),
+    });
+
+    let runbook = agent.render_runbook();
+    assert!(
+        runbook.contains("修复 RDP 保存凭据"),
+        "应带任务目标: {runbook}"
+    );
+    assert!(
+        runbook.contains("HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\LsaCfgFlags"),
+        "应带注册表目标: {runbook}"
+    );
+    assert!(
+        runbook.contains("hypervisorlaunchtype"),
+        "应带 BCD 目标: {runbook}"
+    );
+    assert!(runbook.contains("`0`"), "应带期望值: {runbook}");
+    assert!(runbook.contains("❌ 否"), "未回读状态必须可见: {runbook}");
+    assert!(runbook.contains("✅ 是"), "已回读状态必须可见: {runbook}");
+    assert!(
+        runbook.contains("(Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa')"),
+        "注册表回读命令缺失: {runbook}"
+    );
+    assert!(
+        runbook.contains("bcdedit /enum \"{current}\""),
+        "BCD 回读命令缺失: {runbook}"
+    );
+    assert!(runbook.contains("## 回滚方式"), "必须有回滚段: {runbook}");
+    assert!(
+        runbook.contains("没有记录变更前的旧值"),
+        "必须声明旧值未采集、禁止猜测回写: {runbook}"
+    );
+    assert!(
+        runbook.contains("## 持久性检查"),
+        "必须有持久性检查: {runbook}"
+    );
+    assert!(
+        runbook.contains("组策略"),
+        "registry/bcd 应提示 GPO: {runbook}"
+    );
+    assert!(
+        runbook.contains("UEFI"),
+        "registry/bcd 应提示固件锁: {runbook}"
+    );
+    assert!(
+        runbook.contains("pending reboot"),
+        "registry/bcd 应提示待生效更新: {runbook}"
+    );
+}
+
 #[tokio::test]
 async fn test_progress_summary_uses_history_when_counters_reset() {
     let provider = MockProvider::new_with_text_response("好的");

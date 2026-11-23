@@ -548,6 +548,14 @@ $contracts = @(
     @{
         id = 'appdata-path-note'; needle = 'path_visibility_note'; minHits = 2
         note = 'D11：write_edit 内定义 + 回执调用'
+    },
+    @{
+        id = 'runbook-render'; needle = 'render_runbook'; minFiles = 2
+        note = 'E6：core 渲染 + CLI /runbook 落盘调用；缺一处命令只有定义没有产出'
+    },
+    @{
+        id = 'runbook-slash'; needle = 'SlashCommand::Runbook'; minFiles = 2
+        note = 'E6：枚举/清单定义 + CLI 本地分发；缺一处 /runbook 会被当未知命令或发给模型'
     }
 )
 

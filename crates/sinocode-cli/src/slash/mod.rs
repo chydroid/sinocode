@@ -91,6 +91,11 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 handle_export_session(session, &slash_args).await;
                 return true;
             }
+            SlashCommand::Runbook => {
+                // E6：本地从系统变更台账生成并落盘，不进入模型。
+                handle_runbook(session);
+                return true;
+            }
             SlashCommand::Reload => {
                 // 对标 Pi `/reload`：hooks / 扩展 / skills / 提示词 / 项目配置
                 // 一次热重载，并按 SessionStop → 重建 → SessionStart 通知扩展。
@@ -608,6 +613,14 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                         println!("  示例: /export");
                         println!("         /export --json session.json");
                         println!("  说明: 导出当前会话为 Markdown 或 JSON 格式。");
+                    }
+                    "runbook" => {
+                        println!("📖 /runbook - 生成系统变更 runbook");
+                        println!("  用法: /runbook");
+                        println!("  说明: 从当前 AgentLoop 的系统变更台账生成 Markdown，");
+                        println!("        写入 ~/.sinocode/sessions/<会话ID>.runbook.md 并打印绝对路径。");
+                        println!("        仅覆盖当前进程/当前会话内刚发生的变更；不调用模型。");
+                        println!("        GUI/TUI 暂未接入。");
                     }
                     _ => {
                         // 检查是否为自定义命令
@@ -1924,6 +1937,7 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                         | SlashCommand::Progress
                         | SlashCommand::Clear
                         | SlashCommand::Save
+                        | SlashCommand::Runbook
                         | SlashCommand::Rewind
                         | SlashCommand::Undo
                         | SlashCommand::Redo

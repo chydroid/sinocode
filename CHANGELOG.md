@@ -6,7 +6,58 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
-## [Unreleased]
+## [1.0.593] — 2026-11-23
+
+### 修复（复杂任务可靠性 P0/P1）：把「改 → 回读 → 抗回滚」变成确定性门禁
+
+**来源**：三份真实失败会话复盘（`docs/agent-reliability-plan-2026-11-22.md` §4/§9）。
+核心问题不是模型不知道怎么做，而是 harness 在关键环节给出了错误信号：改了系统值
+没有回读就被当成完成、嵌套 shell 被外层展开成 `ParserError`、压缩把最后一句辱骂
+写成任务目标、工具输出中段被销毁且不可取回。
+
+- **D13 凭据命令守卫**：`cmdkey /generic|/add` 硬拒；凭据写入类命令检测
+  `你的密码` / `your password` / `TODO` 等占位符；`/delete` 前必须同链先 `/list`。
+- **E3 重启命令拦截**：`restart-computer` / `stop-computer` 与 `shutdown` 同档硬拒，
+  避免模型直接终止当前会话。
+- **E1 变更台账 + 回读门禁**：`run_command` 成功且被 `classify_system_mutation`
+  认出的 Windows 系统变更进入运行时台账；后续只读回读命中目标/期望值才标记 verified；
+  Goal Gate 在启发式之前拦截未回读变更并给出具体命令。
+- **D1 嵌套 PowerShell**：Windows PowerShell 家族统一改用 `-EncodedCommand`
+  （UTF-16LE + base64），外层不再二次展开脚本里的 `$变量`；同族解包保留，
+  跨族执行附语义提示。
+- **D2 描述参数容忍**：在校验前剥离 `intent` / `reason` / `thought` 等描述性白名单键，
+  只删白名单，拼写错误仍会报缺参。
+- **D5 工具输出可恢复**：微压缩覆盖前把原文存入 `tool_result_store` 并保护 id，
+  裁剪标记带 `read_tool_result` 指引；最近 2 条与含错误特征的输出不参与微压缩。
+- **D6 工具名回填**：压缩摘要与 digest 按 `tool_call_id` 回填真实工具名，
+  不再出现「未知工具」。
+- **D7 根目标保护**：`is_meta_feedback_message` 过滤情绪/元反馈，`root_goal` 只写首次
+  实质任务并随会话持久化；`effective_task_goal` 优先根目标。
+- **D8 续行条件化**：压缩后的强制续行改为「有具体未完成证据」才触发，配额 3 → 1。
+- **D10 累计计数器**：进度摘要优先用历史回推，GUI 每轮重建引擎后不再显示 0/200。
+- **D4 空路径**：`working_dir="."` 时相对路径不再被规范化成空串。
+- **D3 新文件编码**：新建 `.ps1` 含非 ASCII 默认 UTF-8+BOM，`.bat/.cmd` 默认 GBK，
+  回执标明编码。
+- **D12 临时脚本提示**：同一轮第 2 个 `check*/validate*/probe*` 脚本起提示复用/清理。
+- **E5 内联回读**：`run_command` 支持 `verify` / `expect`，主命令成功后自动回读比对，
+  不匹配即判本次调用失败。
+- **E4 持久性审计**：未验证的 registry/bcd 变更提示里附 GPO / UEFI 锁 /
+  待生效更新回滚 / 服务重写四项只读检查。
+- **E2 todo 验证字段**：`todo_write` 支持 `verify` / `expect`；带 verify 的条目标
+  completed 时必须在历史工具结果里找到对应成功证据，否则退回 in_progress 并注入命令。
+- **E7 依赖模型提示**：第二次同族失败不再只说「换方法」，要求先列完整依赖层
+  （底层前提 → 主开关 → 辅助项 → 反向覆盖源）。
+- **D11 路径可见性**：写入 AppData 等不易发现的目录时，回执附实际落点与桌面路径。
+- **E6 runbook**：`AgentLoop::render_runbook` 把 E1 台账渲染成 Markdown（变更清单 /
+  原始命令 + 回读命令 / 回滚方式 / 持久性检查）；CLI `/runbook` 本地落盘
+  `~/.sinocode/sessions/{会话ID}.runbook.md` 并打印绝对路径，不调用模型。
+  台账是运行时字段，只覆盖当前进程/当前会话；GUI/TUI 本轮未接入。
+
+**验证**：`cargo test -p sinocode-core` 2500+ 用例通过；`cargo test -p sinocode-cli
+--bin sinocode` 通过；`cargo clippy -p sinocode-core -p sinocode-cli --all-targets
+-- -D warnings` 零告警；`cargo fmt --all -- --check`；
+`pwsh ./scripts/check-wiring.ps1` 97 条契约 0 失败（新增 `runbook-render` /
+`runbook-slash`）；`cargo metadata --locked` 与锁文件一致。
 
 ### 改进（TT-005~010）：训练数据闭环与安全硬化 —— 二轮复查后的 P0/P1 落地
 

@@ -16,6 +16,63 @@ use super::*;
 // 调用方只负责「消息入历史」与「事件运输」，以及自身调度差异（GUI 的审批延后、
 // CLI 的剩余调用终止与轨迹记录）。新增检查只需改这里，不再需要同步两份代码。
 
+/// Markdown 表格单元格转义：`|` 会截断列，换行会截断行。
+fn md_table_cell(text: &str) -> String {
+    text.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
+/// 台账类型的中文标签（保留原始 kind，便于对回分类器）。
+fn runbook_kind_label(kind: &str) -> &'static str {
+    match kind {
+        "registry" => "registry（注册表）",
+        "bcd" => "bcd（启动配置）",
+        "scheduled_task" => "scheduled_task（计划任务）",
+        "credential" => "credential（凭据）",
+        "service" => "service（服务）",
+        "firewall" => "firewall（防火墙）",
+        _ => "other（其他系统变更）",
+    }
+}
+
+/// 按类型给出通用回滚方式。旧值未采集，统一要求先回读确认。
+fn runbook_rollback_hint(kind: &str, target: &str) -> String {
+    let readback = super::super::goal_gate::system_mutation_readback(kind, target);
+    match kind {
+        "registry" => format!(
+            "先执行 `{}` 读取当前值，确认旧值后用 `Set-ItemProperty` 或 `reg add` 写回；\
+             若该项由组策略下发，改本地值可能被覆盖。",
+            readback
+        ),
+        "bcd" => format!(
+            "先执行 `{}` 确认当前 BCD 项，再用 `bcdedit /set` 写回原值；BCD 变更通常需要重启生效。",
+            readback
+        ),
+        "scheduled_task" => format!(
+            "先执行 `{}` 确认任务存在与配置；新增任务可用 `schtasks /Delete /TN \"{}\" /F` 删除，\
+             修改过的既有任务需按原触发器/动作重建。",
+            readback, target
+        ),
+        "credential" => format!(
+            "先执行 `{}` 确认目标；新增或写错的凭据用 `cmdkey /delete:{}` 删除。\
+             密码必须由用户在本机重新输入，runbook 不保存任何凭据内容。",
+            readback, target
+        ),
+        "service" => format!(
+            "先执行 `{}` 读取当前启动类型/路径，再用 `sc config` 写回原值；服务变更通常需重启后完全生效。",
+            readback
+        ),
+        "firewall" => format!(
+            "先执行 `{}` 确认规则名与参数，再按规则名删除或按原参数重建；\
+             若改的是既有规则，需逐项恢复协议/端口/方向/动作。",
+            readback
+        ),
+        _ => format!(
+            "先执行 `{}` 确认当前状态，再按变更前的实际值回写。",
+            readback
+        ),
+    }
+}
+
 impl AgentLoop {
     /// 记录一条系统变更到台账（唯一入口：`record_tool_outcome` 的成功分支）。
     pub(crate) fn record_system_mutation(&mut self, command: &str) {
@@ -78,6 +135,138 @@ impl AgentLoop {
             m.verified = true;
             debug!("系统变更 #{} 已回读验证: {}", m.seq, m.target);
         }
+    }
+
+    /// 把系统变更台账渲染成可复现的 Markdown runbook。
+    ///
+    /// 数据源是 E1 的运行时台账（`system_mutations`）：GUI 每轮重建引擎、进程重启
+    /// 都会清空它，因此本文件只承诺「当前进程/当前会话内刚发生的变更」，不为此
+    /// 新增持久化字段。CLI `/runbook` 负责落盘；GUI 暂未接入。
+    pub fn render_runbook(&self) -> String {
+        let mut out = String::new();
+        out.push_str("# SinoCode 系统变更 Runbook\n\n");
+        out.push_str(&format!(
+            "- 生成时间：{}\n",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+        ));
+        let goal = self
+            .root_goal
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.effective_task_goal());
+        out.push_str(&format!(
+            "- 任务目标：{}\n",
+            if goal.trim().is_empty() {
+                "（当前会话未记录任务目标）"
+            } else {
+                goal.as_str()
+            }
+        ));
+        out.push_str(
+            "- 覆盖范围：仅当前进程/当前会话内刚发生的系统变更。GUI 每轮重建引擎或进程重启后\
+             台账会清空；历史变更请查看会话导出与运行轨迹。\n\n",
+        );
+
+        if self.system_mutations.is_empty() {
+            out.push_str("## 结论\n\n本次会话没有可记录的系统变更。\n");
+            return out;
+        }
+
+        out.push_str("## 变更清单\n\n");
+        out.push_str("| 序号 | 类型 | 目标 | 期望值 | 已回读 | 需重启 |\n");
+        out.push_str("| --- | --- | --- | --- | --- | --- |\n");
+        for m in &self.system_mutations {
+            let expect = m
+                .expect
+                .as_deref()
+                .map(|e| format!("`{}`", md_table_cell(e)))
+                .unwrap_or_else(|| "（未从命令中提取）".to_string());
+            out.push_str(&format!(
+                "| {} | {} | `{}` | {} | {} | {} |\n",
+                m.seq,
+                runbook_kind_label(&m.kind),
+                md_table_cell(&m.target),
+                expect,
+                if m.verified { "✅ 是" } else { "❌ 否" },
+                if m.needs_reboot { "是" } else { "否" },
+            ));
+        }
+
+        out.push_str("\n## 按序执行与回读验证\n\n");
+        for m in &self.system_mutations {
+            out.push_str(&format!(
+                "### {}. {} — `{}`\n\n",
+                m.seq,
+                runbook_kind_label(&m.kind),
+                m.target
+            ));
+            out.push_str("原始命令：\n\n```powershell\n");
+            out.push_str(m.command.trim());
+            out.push_str("\n```\n\n");
+            out.push_str("回读验证：\n\n```powershell\n");
+            out.push_str(&super::super::goal_gate::system_mutation_readback(
+                &m.kind, &m.target,
+            ));
+            out.push_str("\n```\n\n");
+            match &m.expect {
+                Some(expect) => out.push_str(&format!("- 期望：输出包含 `{}`\n", expect)),
+                None => out.push_str("- 期望：变更后的实际状态与任务目标一致\n"),
+            }
+            out.push_str(&format!(
+                "- 当前回读状态：{}\n",
+                if m.verified {
+                    "已回读并匹配"
+                } else {
+                    "尚未回读或未匹配"
+                }
+            ));
+            if m.needs_reboot {
+                out.push_str("- 该项需要重启后重新回读确认。\n");
+            }
+            out.push('\n');
+        }
+
+        out.push_str("## 回滚方式\n\n");
+        out.push_str(
+            "> **本 runbook 没有记录变更前的旧值。** 回滚前必须先执行上面对应的回读命令，\
+             读取并确认当前值/旧值，再决定写回内容；不要按猜测值直接回写。\n\n",
+        );
+        for m in &self.system_mutations {
+            out.push_str(&format!(
+                "- #{} {}（`{}`）：{}\n",
+                m.seq,
+                runbook_kind_label(&m.kind),
+                m.target,
+                runbook_rollback_hint(&m.kind, &m.target)
+            ));
+        }
+
+        out.push_str("\n## 持久性检查\n\n");
+        let needs_policy_audit = self
+            .system_mutations
+            .iter()
+            .any(|m| matches!(m.kind.as_str(), "registry" | "bcd"));
+        if needs_policy_audit {
+            out.push_str(
+                "本次包含注册表/BCD 变更，重启或策略刷新后可能被反向覆盖：\n\n\
+                 1. 组策略覆盖：`Test-Path \"HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\<组件>\"`；\
+                 存在策略键时本地改动可能无效。\n\
+                 2. 固件/UEFI 锁：检查是否存在 `SecConfig.efi` 或固件安全设置锁定；\
+                 存在则需用户在固件层解锁。\n\
+                 3. 待生效更新回滚：确认是否有 pending reboot 或待安装更新；\
+                 更新/重启可能重置该值。\n\
+                 4. 服务/驱动重写：确认是否有服务启动逻辑会重新写入该设置。\n",
+            );
+        } else {
+            out.push_str(
+                "本次变更不涉及注册表/BCD，无需 GPO / UEFI 专项检查；\
+                 仍建议重启后重新回读确认实际状态。\n",
+            );
+        }
+
+        out
     }
 
     /// GUI 主循环（`step_execute`）的工具后处理入口。

@@ -328,6 +328,7 @@ mod tests {
             "/clear",
             "/save",
             "/export",
+            "/runbook",
             "/rewind",
             "/branch",
             "/tree",
