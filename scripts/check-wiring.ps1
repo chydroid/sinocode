@@ -495,6 +495,11 @@ $contracts = @(
         # P3 安全证据日志：只读门面 + GUI 仪表盘消费
         id = 'security-journal-observed'; needle = 'observe_journal('; minFiles = 2
         note = 'security_gate 定义只读摘要 + GUI get_security_summary 消费；缺消费则证据日志永远只写不读（命中规则后只能靠人翻 JSONL）'
+    },
+    @{
+        # 官方 OpenAI 的 -9999.0 是「logprob 不可用」占位值，不是概率
+        id = 'logprob-sentinel-blocked'; needle = 'LOGPROB_UNAVAILABLE_SENTINEL'; minFiles = 2
+        note = 'openai 解析层跳过占位值 + harness_intel 校验层兜底；缺解析层则假 logprob 进样本，缺校验层则其他 provider/存量数据漏过'
     }
 )
 

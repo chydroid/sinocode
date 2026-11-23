@@ -47,6 +47,13 @@ pub const DEFAULT_TOOL_BUDGET: u32 = 15;
 /// 同尺度比较的标量，供 evals 报告与 hook 观测使用。
 pub const TOOL_EFFICIENCY_WEIGHT: f64 = 0.3;
 
+/// 官方 OpenAI 的「logprob 不可用」占位值。
+///
+/// token 不在 top-20 之内时官方 API 返回 `-9999.0`，语义是「不可用」而不是
+/// 「概率极低」。训练侧把它当真实对数概率会直接污染重要性采样，因此任何
+/// 出现该值的位置都必须让样本不可训练（`is_trainable()` 依赖告警为空）。
+pub const LOGPROB_UNAVAILABLE_SENTINEL: f64 = -9999.0;
+
 /// 一次任务的效率快照（正确性门控后）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EfficiencySnapshot {
@@ -476,6 +483,18 @@ impl TokenCapture {
         if self.capture_level == CaptureLevel::Full && self.per_token_logps.is_empty() {
             self.warnings.push("no_logprobs".to_string());
         }
+        // 官方 OpenAI 用 -9999.0 表示「该位置 logprob 不可用」（token 不在
+        // top-20 内），它不是真实对数概率。provider 解析层已跳过该位置，这里
+        // 再拦一道：其他路径（存量数据 / 其他 provider）万一漏过滤，仍然不能
+        // 把占位值当训练信号送出去。
+        if self
+            .per_token_logps
+            .iter()
+            .any(|lp| (*lp - LOGPROB_UNAVAILABLE_SENTINEL).abs() < 1e-3)
+        {
+            self.warnings
+                .push("logprob_unavailable_sentinel".to_string());
+        }
     }
 
     /// 是否存在阻断训练质量的告警（token id 缺失）。
@@ -671,6 +690,18 @@ pub fn validate_training_turn(turn: &TrainingTurn) -> Result<(), TraceError> {
             turn.node_id,
             turn.per_token_logps.len(),
             completion_len
+        )));
+    }
+    // 存量侧车文件可能是本修复之前落盘的：那时 `-9999.0` 会被当真实 logprob
+    // 写进来。导出与评测都经过这里，所以在这里拦一道，历史脏样本同样出不去。
+    if let Some(idx) = turn
+        .per_token_logps
+        .iter()
+        .position(|lp| (*lp - LOGPROB_UNAVAILABLE_SENTINEL).abs() < 1e-3)
+    {
+        return Err(TraceError::msg(format!(
+            "node '{}' per_token_logps[{}] 是 -9999.0 占位值（该位置 logprob 不可用），不能作训练信号",
+            turn.node_id, idx
         )));
     }
     Ok(())
@@ -1145,6 +1176,37 @@ mod tests {
         assert!(cap.warnings.contains(&"logprob_misalign".to_string()));
     }
 
+    /// 官方 OpenAI 的 -9999.0 是「不可用」占位值：即便某条路径漏了过滤，
+    /// `validate` 也必须把样本判为不可训练，绝不能当真实对数概率送进训练集。
+    #[test]
+    fn token_capture_rejects_unavailable_logprob_sentinel() {
+        let mut cap = TokenCapture {
+            session_id: "s".into(),
+            model: "m".into(),
+            turn_iteration: 0,
+            capture_level: CaptureLevel::Full,
+            prompt_token_ids: vec![1],
+            completion_token_ids: vec![2, 3],
+            // 长度是对齐的——单看长度根本发现不了，必须在取值上拦
+            per_token_logps: vec![-0.1, LOGPROB_UNAVAILABLE_SENTINEL],
+            prompt_tokens: 1,
+            completion_tokens: 2,
+            warnings: vec![],
+            ..Default::default()
+        };
+        cap.validate();
+        assert!(
+            cap.warnings
+                .contains(&"logprob_unavailable_sentinel".to_string()),
+            "实际告警: {:?}",
+            cap.warnings
+        );
+        assert!(
+            !cap.is_trainable(),
+            "含占位值的样本必须不可训练（warnings 非空即阻断）"
+        );
+    }
+
     // --- P0 训练数据闭环 ---
     fn valid_turn(node_id: &str) -> TrainingTurn {
         TrainingTurn {
@@ -1236,6 +1298,17 @@ mod tests {
         let mut t = valid_turn("ok");
         t.per_token_logps.clear();
         assert!(validate_training_turn(&t).is_ok());
+    }
+
+    /// 存量侧车里可能存着本修复之前落盘的 -9999.0：长度完全对齐，
+    /// 单看长度发现不了，必须在取值上拦。
+    #[test]
+    fn validate_training_turn_rejects_unavailable_logprob_sentinel() {
+        let mut t = valid_turn("n");
+        t.per_token_logps = vec![-0.1, LOGPROB_UNAVAILABLE_SENTINEL];
+        let err = validate_training_turn(&t).unwrap_err().to_string();
+        assert!(err.contains("-9999.0"), "实际: {err}");
+        assert!(err.contains("占位值"), "实际: {err}");
     }
 
     #[test]

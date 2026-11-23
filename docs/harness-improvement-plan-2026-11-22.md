@@ -165,6 +165,13 @@ provenance/安全判定 **默认只告警**（`security_mode = "log_only"`，enf
 | E4 canary 冒烟集 | `evals/canary.rs` + CLI `sinocode eval canary` | 5 个单测（全过/运行级错误优先/断言失败/零用例不算通过/套件 id 与准入）；实测 `3/3 通过，337ms`；接线契约 `eval-canary-wired` |
 | P3 安全观测消费 | `agent::observe_journal` + GUI `get_security_summary` + 仪表盘卡片 | 2 个 core 单测（三档计数与不泄露原文 / limit 只截断明细） + 3 个前端单测；接线契约 `security-journal-observed` |
 | 报告细化 | `evals/metrics.rs` | `report_renders_unscored_count_and_tool_breakdown` |
+| logprob 占位值过滤 | `openai.rs::capture_engine_token_ids` + `TokenCapture::validate` + `validate_training_turn` | 4 个单测（丢弃占位/全占位只留 id/对齐但含占位仍不可训练/存量脏样本导出被拒）；接线契约 `logprob-sentinel-blocked` |
+
+### 复检中发现的既有缺陷（非本轮计划内）
+
+| 缺陷 | 为什么算缺陷 | 修复 |
+| --- | --- | --- |
+| `-9999.0` 被当成真实 logprob | 官方 OpenAI 用该值表示「top-20 之外，logprob 不可用」。此前直接 `as_f64()` 收下，长度对齐、类型正确、`validate` 不报错，训练侧会把它当真实信号做重要性采样——正是 RFC 006 说的「格式完美但语义错误」 | 解析层跳过该位置 + 记 `logprob_unavailable_sentinel`；`validate` 再加一道取值兜底（覆盖非流式/其他 provider/存量数据）。不用 NaN 或 `-inf` 占位：前者污染统计，后者是合法的极端值 |
 
 **一处与 TRL 的有意差异**：零方差组 TRL 会算出全员 0 的优势继续训练；本实现判定
 「全 0 优势对策略梯度没有贡献」，直接丢弃并 warn，避免烧 rollout 预算还把无效组

@@ -136,6 +136,28 @@
   命令），计数为 0 时不占版面。
 - **接线门禁**：新增 `security-journal-observed` 契约（82 条 0 失败）。
 
+### 修复（TT-018）：`-9999.0` 是占位值，不是概率
+
+官方 OpenAI 文档规定：token 不在 top-20 之内时 `logprob` 返回 `-9999.0`，语义是
+「**该位置不可用**」。此前解析层直接 `as_f64()` 收下，于是 `per_token_logps` 里会
+出现一个"真实极低概率"：长度与 token 数完全对齐、类型正确、`validate()` 不报错，
+`is_trainable()` 放行——训练侧会拿这个假信号做重要性采样。这正是 RFC 006 说的
+「格式完美但语义错误」。
+
+- **解析层**（`openai`）：`capture_engine_token_ids` 遇到占位值**跳过该位置**，
+  并记 `logprob_unavailable_sentinel` 告警。跳过后 `per_token_logps` 短于 token 数，
+  与既有的 `logprob_misalign` 机制叠加，样本自动不可训练。
+- **校验层**（`harness_intel::TokenCapture::validate`）：再拦一道取值，覆盖非流式、
+  其他 provider 与存量数据——不管哪条路径漏了过滤，占位值都进不了训练集。
+- **存量硬拒**（`validate_training_turn`）：本修复之前落盘的侧车文件里可能已经带着
+  占位值，且长度完全对齐、光看长度发现不了。导出与评测都经过该函数，因此历史脏样本
+  同样被判非法拒绝，不会混进新训练集。
+- **不做的**：不用 `NaN` 或 `-inf` 占位对齐。`NaN` 会污染任何下游统计；`-inf` 在
+  重要性采样里是合法极端值，两者都比「少一条样本」更危险。
+- 单测 +4：解析层丢弃占位值（id 保留）、全占位时只留 id、校验层把对齐但含占位值
+  的样本判为不可训练、`validate_training_turn` 拒绝存量脏样本。接线契约
+  `logprob-sentinel-blocked`（83 条 0 失败）。
+
 ## [1.0.592] — 2026-11-22
 
 ### 改进（TT-001~004）：把 harness 变成可观测的一层 —— 借鉴 Hugging Face harness adapters 配方

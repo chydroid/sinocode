@@ -155,6 +155,25 @@ case 数、世代数、prompt/completion token 总量一起算出来——组采
 logprob**，并记一条 `token_logprob_pairing_mismatch` 告警——宁可少一个训练信号，
 也不接受错位的训练信号。
 
+### 6.1 `-9999.0`：占位值不是概率
+
+官方 OpenAI 文档规定：token 不在 top-20 之内时 `logprob` 返回 `-9999.0`，
+语义是「**该位置不可用**」，不是「概率极低」。把它当真实对数概率收下，训练侧
+会拿一个假信号做重要性采样——形式上长度对齐、类型正确，语义却是错的。
+
+处理：解析时**跳过该位置**，并记 `logprob_unavailable_sentinel` 告警。
+被跳过后 `per_token_logps` 会短于 token 数，下游 `logprob_misalign` + 告警非空
+双重把该样本挡在训练集外（`is_trainable() == false`，落盘时 warn 并跳过）。
+
+不用 `NaN` 或 `-inf` 占位对齐：NaN 会污染任何下游统计，而 `-inf` 在重要性
+采样里是合法的极端值，两者都比「缺一条样本」更危险。`TokenCapture::validate`
+里还有一道同样的取值兜底，覆盖非流式与其他路径。
+
+**存量数据**：本修复之前落盘的侧车文件里可能已经带着占位值（长度完全对齐，
+光看长度永远发现不了）。`validate_training_turn` 里也加了取值检查，因此
+`sinocode trace export` 与评测侧 `capture_fatal_reason` 都会把这类历史样本
+判为非法——宁可少导出，也不让旧的脏样本混进新训练集。
+
 ## 7. 导出
 
 ```bash

@@ -1009,6 +1009,20 @@ struct ParsedEvent {
     upstream_error: Option<String>,
 }
 
+/// 官方 OpenAI 约定的「该位置 logprob 不可用」占位值。
+///
+/// 官方文档原文：token 不在 top-20 之内时 `logprob` 返回 `-9999.0`，
+/// 用来表示「这个 token 概率极低」，而**不是一个真实的对数概率**。
+/// 把它当真实值收进训练样本，会让重要性采样拿到一个假信号——正是
+/// RFC 006 要避免的「格式完美但语义错误」。因此遇到即跳过该位置，
+/// 并记 `logprob_unavailable_sentinel` 告警（长度随之不齐 → 不可训练）。
+const LOGPROB_UNAVAILABLE_SENTINEL: f64 = -9999.0;
+
+/// 判定一个 logprob 是否为「不可用」占位值（留一点浮点余量）。
+fn is_logprob_sentinel(logprob: f64) -> bool {
+    (logprob - LOGPROB_UNAVAILABLE_SENTINEL).abs() < 1e-3
+}
+
 /// TT-004: 从原始 SSE JSON 提取引擎返回的真实 token id / logprob。
 ///
 /// 支持三种 vLLM/SGLang 形态（OpenEnv RFC 006 对齐）：
@@ -1054,9 +1068,15 @@ fn capture_engine_token_ids(value: &serde_json::Value, chunk: &mut ChatStreamChu
             let mut parsed_logps = Vec::with_capacity(entries.len());
             let mut sentinel_ids = Vec::with_capacity(entries.len());
             let mut sentinel_count = 0usize;
+            // -9999.0 占位值出现的位置数：不是真实概率，不能进 per_token_logps
+            let mut unavailable_logprobs = 0usize;
             for entry in entries {
                 if let Some(lp) = entry.get("logprob").and_then(|v| v.as_f64()) {
-                    parsed_logps.push(lp);
+                    if is_logprob_sentinel(lp) {
+                        unavailable_logprobs += 1;
+                    } else {
+                        parsed_logps.push(lp);
+                    }
                 }
                 let token = entry.get("token").and_then(|v| v.as_str()).unwrap_or("");
                 if let Some(rest) = token.strip_prefix("token_id:") {
@@ -1065,6 +1085,14 @@ fn capture_engine_token_ids(value: &serde_json::Value, chunk: &mut ChatStreamChu
                 } else {
                     sentinel_ids.push(None);
                 }
+            }
+            if unavailable_logprobs > 0 {
+                // 刻意不把占位值塞进 per_token_logps 占位对齐：NaN 会污染下游
+                // 统计，而「丢掉该位置」会让长度小于 token 数，正好由
+                // validate 的 logprob_misalign 机制把样本挡在训练集外。
+                chunk
+                    .capture_warnings
+                    .push("logprob_unavailable_sentinel".to_string());
             }
             if chunk.completion_token_ids.is_none() && sentinel_count == entries.len() {
                 let ids: Vec<u32> = sentinel_ids.iter().filter_map(|v| *v).collect();
@@ -2080,6 +2108,89 @@ mod tests {
             OpenAiProvider::classify_logprob_mode(0.0, 0.0),
             EngineLogprobMode::Unknown
         );
+    }
+
+    /// 官方 OpenAI 的 `-9999.0` 是「logprob 不可用」占位值，不是真实概率。
+    ///
+    /// 一旦把它当真实对数概率落盘，训练侧会拿假信号做重要性采样。这里必须
+    /// 丢掉该位置并记告警——长度随之小于 token 数，下游据此拒绝该样本。
+    #[test]
+    fn capture_drops_unavailable_logprob_sentinel() {
+        let json = serde_json::json!({
+            "prompt_token_ids": [10, 20],
+            "choices": [{
+                "delta": {"content": "hi"},
+                "token_ids": [40, 50, 60],
+                "logprobs": {"content": [
+                    {"token": "token_id:40", "logprob": -0.1},
+                    {"token": "token_id:50", "logprob": -9999.0},
+                    {"token": "token_id:60", "logprob": -0.3}
+                ]}
+            }]
+        });
+        let mut chunk = ChatStreamChunk {
+            capture_warnings: Vec::new(),
+            capture_logprob_mode: None,
+            prompt_token_ids: None,
+            completion_token_ids: None,
+            per_token_logps: None,
+            id: "x".into(),
+            model: "m".into(),
+            ..serde_json::from_value(serde_json::json!({"choices": [], "id": "x", "model": "m"}))
+                .unwrap()
+        };
+        capture_engine_token_ids(&json, &mut chunk);
+        // token id 照旧保留（它们是真的，可作 context）
+        assert_eq!(chunk.completion_token_ids, Some(vec![40, 50, 60]));
+        // 但 logprob 只剩真实的两条，不能与 3 个 token 对齐
+        assert_eq!(chunk.per_token_logps, Some(vec![-0.1, -0.3]));
+        assert!(
+            chunk
+                .capture_warnings
+                .contains(&"logprob_unavailable_sentinel".to_string()),
+            "必须记专属告警，实际: {:?}",
+            chunk.capture_warnings
+        );
+        assert!(
+            !chunk
+                .per_token_logps
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|lp| *lp <= -9999.0),
+            "占位值绝不能进 per_token_logps"
+        );
+    }
+
+    /// 全部位置都是占位值时：只保留 token id，不产出任何 logprob
+    #[test]
+    fn capture_all_sentinels_yields_tokens_without_logprobs() {
+        let json = serde_json::json!({
+            "choices": [{
+                "token_ids": [1, 2],
+                "logprobs": {"content": [
+                    {"token": "token_id:1", "logprob": -9999.0},
+                    {"token": "token_id:2", "logprob": -9999.0}
+                ]}
+            }]
+        });
+        let mut chunk = ChatStreamChunk {
+            capture_warnings: Vec::new(),
+            capture_logprob_mode: None,
+            prompt_token_ids: None,
+            completion_token_ids: None,
+            per_token_logps: None,
+            id: "x".into(),
+            model: "m".into(),
+            ..serde_json::from_value(serde_json::json!({"choices": [], "id": "x", "model": "m"}))
+                .unwrap()
+        };
+        capture_engine_token_ids(&json, &mut chunk);
+        assert_eq!(chunk.completion_token_ids, Some(vec![1, 2]));
+        assert!(chunk.per_token_logps.is_none(), "无一条真实 logprob");
+        assert!(chunk
+            .capture_warnings
+            .contains(&"logprob_unavailable_sentinel".to_string()));
     }
 
     #[test]
