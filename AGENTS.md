@@ -32,6 +32,19 @@ cd gui && npm run typecheck && npm run test
 cd gui && npx playwright install chromium && npm run test:e2e
 ```
 
+- **分层验证：局部改动先跑靶向，别一上来跑 workspace 全量**（2026-11-23 实测教训）。
+  `sinocode-core` 是 2500+ 单测的巨型 crate，`[profile.test]` 是 `opt-level = 1`，
+  `sinocode-tools` 又被单独设成 `opt-level = 3`。工作区里任一 crate 有改动，一次
+  `cargo test --workspace` 的编译成本就是 **1 小时量级**（实测：只改 core 一个函数，
+  全量跑 62 分钟仍未结束，被迫 kill），且跑不完会一直占着 `target/.cargo-build-lock`，
+  把后续所有验证堵死。按下述顺序递进：
+  1. `cargo check -p <crate>` —— 先确认能编
+  2. `cargo test -p <crate> --lib <模块过滤>` —— 只跑受影响模块，如
+     `cargo test -p sinocode-core --lib harness_intel`
+  3. `cargo test -p <crate>` —— 该 crate 全量（含集成测试）
+  4. 上面的完整序列 —— 提交前收尾跑一次，或交给 CI
+  改 core 的公共 API 会强制重编所有下游 rlib（实测约 20 分钟/次），因此**一次改完
+  再验证**，不要边改边逐个 crate 跑。前端 vitest 不受此影响，随时可跑。
 - 只改文档时跳过 Rust/前端编译，但仍要跑 `check-wiring.ps1`（文档可能改了契约说明）。
 - `cargo metadata --locked` **不要加 `--no-deps`**：实测它会跳过锁文件校验，
   把工作区版本从 `1.0.573` 改成 `1.0.574` 后，`--no-deps` 仍返回 0，完整解析才报
@@ -64,6 +77,20 @@ cd gui && npx playwright install chromium && npm run test:e2e
 - 提交格式：`<type>: <description>`（`feat/fix/refactor/docs/chore/test`）。
 - 多个 Agent 可能并行改同一工作树：**只提交本次自己改的文件**，`git add <path1> <path2>`；
   禁止 `git add -A` / `git add .`；提交前 `git status` 复核。
+- **同一文件里混有他人未提交改动时**（2026-11-23 实测）：`git add <file>` 会把整个
+  工作区版本入索引，把同事的改动一起带走——`scripts/check-wiring.ps1` 这类多人共用的
+  清单文件最容易中招（当时 `git add` 一整个文件带进了 3 条别人的契约）。正确做法是
+  用基线重建索引版本：
+  ```bash
+  git show HEAD:<file> > .tmp && <用脚本插入自己的改动> \
+    && HASH=$(git hash-object -w .tmp) \
+    && git update-index --cacheinfo 100644,$HASH,<file> && rm .tmp
+  ```
+  `git apply --cached` 在 `core.autocrlf=true` 下常报 `patch does not apply`，别用它。
+  暂存后必须 `git diff --cached <file>` 逐 hunk 核对，确认只含自己的改动。
+- 另注：`cargo fmt --all` 会顺手格式化工作树里他人未提交的代码，使其 diff 掺入格式化
+  噪音。只改自己文件时用 `rustfmt --edition 2021 <file>`，把 `cargo fmt --all --check`
+  留到收尾。
 - 禁止 `git reset --hard`、`git checkout .`、`git clean -fd`、`git stash`、`--no-verify`、
   force push。`publish.ps1` 会自行提交并打 tag。
 - 删除自己写出的源码/项目文件必须走 Windows 回收站（`Remove-ToRecycleBin`），
