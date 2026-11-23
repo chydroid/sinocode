@@ -1228,6 +1228,21 @@ impl ContextManager {
         );
     }
 
+    /// 从 assistant 的 tool_calls 建立 `tool_call_id -> 工具名` 映射。
+    ///
+    /// `ChatMessage::tool_result` 出于 wire 兼容把 `name` 设为 None；压缩摘要此前
+    /// 只能显示「未知工具」，105 次/会话，模型无法判断哪条结果来自哪个工具。
+    pub(crate) fn tool_name_by_call_id(
+        messages: &[ChatMessage],
+    ) -> std::collections::HashMap<&str, &str> {
+        messages
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .flat_map(|m| m.tool_calls.iter().flatten())
+            .map(|tc| (tc.id.as_str(), tc.function.name.as_str()))
+            .collect()
+    }
+
     /// 对中间消息生成结构化摘要
     ///
     /// 按角色分类提取关键信息：
@@ -1235,6 +1250,7 @@ impl ContextManager {
     /// - tool 消息：提取工具名和结果摘要（截断到 200 字符）
     /// - user 消息：保留完整内容（用户指令很重要）
     fn generate_summary(&self, messages: &[ChatMessage]) -> String {
+        let tool_names = Self::tool_name_by_call_id(messages);
         let mut actions: Vec<String> = Vec::new(); // 已完成操作
         let mut decisions: Vec<String> = Vec::new(); // 关键决策
         let mut narratives: Vec<String> = Vec::new(); // 未命中动词但重要的中文叙述碎片
@@ -1350,7 +1366,15 @@ impl ContextManager {
                 }
                 "tool" => {
                     // 提取工具名和结果摘要
-                    let tool_name = msg.name.as_deref().unwrap_or("未知工具");
+                    let tool_name = msg
+                        .name
+                        .as_deref()
+                        .or_else(|| {
+                            msg.tool_call_id
+                                .as_deref()
+                                .and_then(|id| tool_names.get(id).copied())
+                        })
+                        .unwrap_or("工具");
                     let summary = truncate_str(&msg.content.as_text(), 200);
                     tool_summaries.push(format!("{}: {}", tool_name, summary));
                 }
@@ -2792,8 +2816,10 @@ impl ContextManager {
     #[allow(clippy::ptr_arg)]
     pub fn microcompact_messages(messages: &mut Vec<ChatMessage>) -> usize {
         let mut total_saved = 0;
+        // 最近 2 条工具结果不参与微压缩：同一轮里的推理几乎总依赖最新输出。
+        let last_tool_idx = messages.iter().rposition(|m| m.role == "tool");
 
-        for msg in messages.iter_mut() {
+        for (idx, msg) in messages.iter_mut().enumerate() {
             if msg.role != "tool" {
                 continue;
             }
@@ -2804,8 +2830,34 @@ impl ContextManager {
                 continue; // 短结果不需要微压缩（原 2000 偏低，1000 覆盖中等长度工具输出）
             }
 
-            let compacted = microcompact_tool_output(&text);
+            // 错误栈的根因常在中段（会话 B/C 实证），含错误特征的输出不剪。
+            let looks_like_error = text.contains("ParserError")
+                || text.contains("Exception")
+                || text.contains("error:")
+                || text.contains("denied")
+                || text.contains("failed")
+                || text.contains("退出码: 1");
+            let is_recent = last_tool_idx.is_some_and(|last| idx + 2 > last);
+            if is_recent || looks_like_error {
+                continue;
+            }
+
+            let mut compacted = microcompact_tool_output(&text);
             if compacted.len() < original_len {
+                // 裁剪前把原文存入全局工具结果缓存，并附上确定性取回指引。
+                // 否则原文在 self.messages 里被原地覆盖，模型永远拿不回中段。
+                if let Some(id) = msg.tool_call_id.clone() {
+                    sinocode_tools::tool_result_store::store_result(&id, &text);
+                    sinocode_tools::tool_result_store::protect_ids(std::slice::from_ref(&id));
+                    if compacted.contains("字节已省略")
+                        || compacted.contains("字节因紧急压缩被截断")
+                    {
+                        compacted.push_str(&format!(
+                            "\n[完整内容可用 read_tool_result(tool_call_id=\"{}\") 分页取回]\n",
+                            id
+                        ));
+                    }
+                }
                 total_saved += original_len - compacted.len();
                 msg.content = MessageContent::text(compacted);
             }

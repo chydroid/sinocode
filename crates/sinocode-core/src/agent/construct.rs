@@ -224,6 +224,7 @@ impl AgentLoop {
             last_inference_reasoning_signature: None,
             last_user_input: None,
             task_goal: String::new(),
+            root_goal: None,
             extended_thinking,
             memory: None,
             pending_tool_calls: Vec::new(),
@@ -287,6 +288,8 @@ impl AgentLoop {
             write_failure_records: std::collections::HashMap::new(),
             write_success_records: std::collections::HashMap::new(),
             pending_failed_mutations: std::collections::HashMap::new(),
+            system_mutations: Vec::new(),
+            system_mutation_seq: 0,
         }
     }
 

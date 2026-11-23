@@ -212,12 +212,22 @@ impl AgentLoop {
     /// 优先级：消息历史中最近一条【非"继续"、非系统提示】的用户消息 > 会话使命记录的
     /// 原始目标 > 已捕获的非"继续" task_goal。
     pub(super) fn resolve_root_task_goal(&self) -> Option<String> {
+        // 0. 运行时根目标优先（首条实质消息捕获，不受后续情绪消息污染）
+        if let Some(root) = &self.root_goal {
+            if !root.trim().is_empty() {
+                return Some(root.trim().to_string());
+            }
+        }
         // 1. 向上扫描消息历史：跳过连续的"继续"式用户消息与系统提示，
         //    取最近一条带具体要求的用户指令作为真正目标。
         for m in self.messages.iter().rev() {
             if m.role == "user" {
                 let t = m.content.as_text();
                 if Self::is_agent_hint(&t) {
+                    continue;
+                }
+                // 情绪/元反馈不是目标（会话 B："你可真是太蠢了"）。
+                if super::heuristics::is_meta_feedback_message(&t) {
                     continue;
                 }
                 // v1.0.577：会话存储口径的"续跑提示"（含标点/括号变体与
@@ -304,8 +314,11 @@ impl AgentLoop {
         if objective.is_empty() {
             return;
         }
-        if Self::is_bare_continue_message(user_message) {
-            // 续做同一任务：保留原目标与检查点，避免把"继续"本身当成新目标。
+        if Self::is_bare_continue_message(user_message)
+            || super::heuristics::is_meta_feedback_message(user_message)
+        {
+            // 续做同一任务 / 情绪反馈：保留原目标与检查点，
+            // 不能把"继续"或"你可真是太蠢了"本身当成新目标。
             crate::mission::ensure_active(sid);
         } else {
             crate::mission::start_task(sid, objective);
@@ -619,7 +632,23 @@ impl AgentLoop {
         // 是"原始任务目标"的唯一可靠来源。此前从 self.messages 扫描首个 user 消息，
         // 会被 few-shot 示例/注入的项目上下文（如 SINOCODE.md）污染，导致压缩后
         // 模型无端输出与任务无关的旧总结（用户报告的"压缩后立即结束任务"）。
-        self.task_goal = truncate_str(&user_message, 600);
+        // 根目标保护：实质用户消息（新任务）才覆盖根目标；
+        // "继续"与"你可真是太蠢了"这类元反馈不能覆盖，否则压缩会把情绪当成
+        // "原始用户任务目标"（会话 B 实证）。
+        //
+        // GUI 每轮都会重建 AgentLoop，元反馈/继续消息到来时 root_goal 可能为空，
+        // 此时从历史回溯恢复（resolve_root_task_goal 已跳过元反馈）。
+        let is_meta = super::heuristics::is_meta_feedback_message(&user_message);
+        let is_continue = Self::is_bare_continue_message(&user_message);
+        if !is_meta && !is_continue {
+            self.root_goal = Some(crate::task::types::truncate_task_goal(&user_message));
+        } else if self.root_goal.is_none() {
+            self.root_goal = self.resolve_root_task_goal();
+        }
+        self.task_goal = self
+            .root_goal
+            .clone()
+            .unwrap_or_else(|| truncate_str(&user_message, 600));
 
         // R27-FIX: 同步到 ContextManager，LLM 压缩提示词强制保留任务目标，
         // 确保压缩后的摘要始终围绕真实任务展开（而非 few-shot/SINOCODE.md 等注入内容）。

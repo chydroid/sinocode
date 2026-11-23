@@ -4,6 +4,77 @@
 
 use super::*;
 
+/// `cmdkey /delete` 必须在同一条命令链里先出现 `cmdkey /list`。
+///
+/// 会话 A 实证：模型先删了两条可用凭据，再凭猜测写新凭据，用户被锁在门外。
+/// 这里做**无状态**前置（不追溯上一次调用）：简单、可预测，且足以避免"盲删"。
+fn cmdkey_delete_without_list(command: &str) -> bool {
+    let lower = command.to_lowercase();
+    let Some(del) = lower.find("cmdkey /delete") else {
+        return false;
+    };
+    !lower[..del].contains("cmdkey /list")
+}
+
+/// 主命令成功后再跑一条只读 `verify` 命令，并把 `expect` 比对结果并入回执。
+///
+/// 对标 DSH 文档的"每步写入后面紧跟读取同一键 + 期望值"：一次工具调用完成
+/// "改 + 验"，且"值没改对"不再被当成成功。递归调用会剥掉 verify/expect，
+/// 不会无限递归。
+async fn apply_inline_verify(
+    mut res: ToolExecutionResult,
+    args: &serde_json::Value,
+    context: &ToolContext,
+    executor: &ToolExecutor,
+) -> ToolResult<ToolExecutionResult> {
+    let Some(verify) = args.get("verify").and_then(|v| v.as_str()) else {
+        return Ok(res);
+    };
+    if !res.success {
+        return Ok(res);
+    }
+    let mut vmap = serde_json::Map::new();
+    vmap.insert(
+        "command".to_string(),
+        serde_json::Value::String(verify.to_string()),
+    );
+    if let Some(cwd) = args.get("cwd") {
+        vmap.insert("cwd".to_string(), cwd.clone());
+    }
+    let vargs = serde_json::Value::Object(vmap);
+    // async fn 直接自递归会让 future 无限大；Box::pin 打断（verify 参数已剥离，不会真递归）。
+    let vres = Box::pin(execute_run_command(&vargs, context, executor)).await?;
+    let out = vres.content.clone().unwrap_or_default();
+    let exit_ok = vres
+        .details
+        .as_ref()
+        .and_then(|d| d.get("exit_code"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        == 0;
+    let ok = exit_ok
+        && args
+            .get("expect")
+            .and_then(|v| v.as_str())
+            .map(|e| out.contains(e))
+            .unwrap_or(true);
+    let existing = res.content.take().unwrap_or_default();
+    res.content = Some(format!(
+        "{}\n[verify] {} (命令: {})\n{}",
+        existing,
+        if ok { "PASS" } else { "FAIL" },
+        verify,
+        out
+    ));
+    res.success = res.success && ok;
+    if !ok {
+        res.error = Some(format!(
+            "内联验证失败：输出不匹配或退出码非 0（verify: {verify}）"
+        ));
+    }
+    Ok(res)
+}
+
 /// 当 context.output_callback 可用时，使用流式输出模式（spawn + 逐行读取），
 /// 实时将 stdout/stderr 行通过回调发送；否则使用原来的 cmd.output() 等待全部输出。
 pub(super) async fn execute_run_command(
@@ -30,6 +101,16 @@ pub(super) async fn execute_run_command(
         None => (std::borrow::Cow::Borrowed(raw_command), None),
     };
     let command = command.as_ref();
+
+    // 凭据删除前置：必须先在同一条命令链里列出凭据，避免会话 A 那种"盲删"。
+    if cmdkey_delete_without_list(command) {
+        return Ok(ToolExecutionResult::failure(
+            "run_command",
+            "cmdkey /delete 前必须先在同一条命令链里执行 cmdkey /list。\
+             正确形态: cmdkey /list | Select-String TERMSRV; cmdkey /delete:<实际目标>"
+                .to_string(),
+        ));
+    }
 
     // 危险命令黑名单：破坏性命令（rm -rf /、format、黑名单等）硬拦截、绝不弹窗。
     // 必须先于白名单门校验，防止破坏性命令退化为用户审批弹窗。
@@ -131,7 +212,7 @@ pub(super) async fn execute_run_command(
             tracing::info!("OS 沙箱已启用，使用沙箱执行命令");
             // 将完整命令通过 shell 执行
             let (shell, mut shell_args) = run_command_shell();
-            shell_args.push(command.to_string());
+            shell_args.push(encoded_command_arg(&shell, command));
             let shell_args: Vec<&str> = shell_args.iter().map(|s| s.as_str()).collect();
 
             let sandbox_started = std::time::Instant::now();
@@ -209,7 +290,7 @@ pub(super) async fn execute_run_command(
                 None => note.trim_end().to_string(),
             });
         }
-        return Ok(res);
+        return apply_inline_verify(res, args, context, executor).await;
     }
 
     // 非流式模式：使用进程树隔离执行命令，Windows 通过 Job Object 保证超时后
@@ -226,7 +307,7 @@ pub(super) async fn execute_run_command(
     // 取消时 future 被 drop 但底层 spawn_blocking 任务会继续到完成（进程树在
     // timeout 后仍会被 Job Object 回收）。select! 让 Agent 立即响应取消。
     let mut cmd_args = shell_prefix;
-    cmd_args.push(command.to_string());
+    cmd_args.push(encoded_command_arg(&shell, command));
     let cmd_started = std::time::Instant::now();
     let cmd_result = tokio::select! {
         biased;
@@ -311,14 +392,15 @@ pub(super) async fn execute_run_command(
     content.push_str(&spill_note_for("stdout", stdout_full_path.as_deref()));
     content.push_str(&spill_note_for("stderr", stderr_full_path.as_deref()));
 
-    Ok(attach_command_contract(
+    let res = attach_command_contract(
         ToolExecutionResult::success("run_command", content),
         Some(exit_code),
         cmd_started.elapsed().as_millis() as u64,
         stdout_truncated || stderr_truncated,
         stdout_full_path.as_deref(),
         false,
-    ))
+    );
+    apply_inline_verify(res, args, context, executor).await
 }
 
 /// 流式执行命令：使用 spawn + 逐行读取，实时通过回调发送输出
@@ -428,7 +510,7 @@ pub(super) async fn execute_run_command_streaming(
     let started = std::time::Instant::now();
     let mut cmd = command_no_window(shell);
     cmd.args(shell_args)
-        .arg(command)
+        .arg(encoded_command_arg(shell, command))
         .current_dir(cwd)
         .kill_on_drop(true);
 
@@ -992,4 +1074,45 @@ pub(super) fn normalize_flat_subagent_args(
         );
     }
     Some(vec![serde_json::Value::Object(task)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoded_command_roundtrip() {
+        let raw = "$x=1; Write-Host $x";
+        if cfg!(windows) {
+            let encoded = encoded_command_arg("pwsh", raw);
+            assert_ne!(encoded, raw, "Windows 下必须走 -EncodedCommand");
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .expect("base64 可解码");
+            let units: Vec<u16> = bytes
+                .chunks(2)
+                .filter(|c| c.len() == 2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            assert_eq!(String::from_utf16(&units).unwrap(), raw);
+        } else {
+            assert_eq!(encoded_command_arg("sh", raw), raw);
+        }
+        // 非 PowerShell shell 原样传递。
+        assert_eq!(encoded_command_arg("sh", raw), raw);
+    }
+
+    #[test]
+    fn cmdkey_delete_requires_list_in_same_chain() {
+        assert!(cmdkey_delete_without_list("cmdkey /delete:TERMSRV/x"));
+        assert!(!cmdkey_delete_without_list(
+            "cmdkey /list | Select-String TERMSRV; cmdkey /delete:TERMSRV/x"
+        ));
+        // /list 出现在 /delete 之后不算前置。
+        assert!(cmdkey_delete_without_list("cmdkey /delete:x; cmdkey /list"));
+        // 普通命令不受影响。
+        assert!(!cmdkey_delete_without_list("cmdkey /list"));
+        assert!(!cmdkey_delete_without_list("git status"));
+    }
 }

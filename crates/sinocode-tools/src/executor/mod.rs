@@ -99,6 +99,46 @@ pub(crate) fn strip_mcp_undeclared_args(
     Some(serde_json::Value::Object(cleaned))
 }
 
+/// 模型常在工具参数里附加"这次调用想做什么"的描述字段。
+///
+/// 项目在 Strict 模式下会注入 `additionalProperties:false`（见 `validation.rs`），
+/// 于是 `run_command {"command":"...","intent":"..."}` 会直接被参数校验拒绝。
+/// 这不只是 MCP 工具的问题：会话 A/C 都卡在第一步。这里在 schema 校验之前
+/// 只剥离白名单里的**描述性**键；真实参数拼错（如 `comand`）仍然照常报错。
+pub(crate) fn strip_undeclared_descriptive_args(
+    args: &serde_json::Value,
+    schema: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    const DESCRIPTIVE_KEYS: &[&str] = &[
+        "intent",
+        "reason",
+        "explanation",
+        "thought",
+        "comment",
+        "note",
+        "purpose",
+        "why",
+        "summary",
+    ];
+
+    let obj = args.as_object()?;
+    let properties = schema.get("properties")?.as_object()?;
+    let removed: Vec<String> = obj
+        .keys()
+        .filter(|k| DESCRIPTIVE_KEYS.contains(&k.as_str()) && !properties.contains_key(*k))
+        .cloned()
+        .collect();
+    if removed.is_empty() {
+        return None;
+    }
+    let mut cleaned = obj.clone();
+    for k in &removed {
+        cleaned.remove(k);
+    }
+    warn!("已忽略 schema 未声明的描述性参数 {:?}", removed);
+    Some(serde_json::Value::Object(cleaned))
+}
+
 // =============================================================================
 // SinoCode Tools - 工具执行器
 // =============================================================================
@@ -880,7 +920,10 @@ pub use args_truncate::{
 pub use list_grep::normalize_todo_write_args;
 pub use misc_tools::fetch_url_for_context;
 pub use read_file::SCRIPT_SCAN_MAX_LINES;
-pub use search_shell::{dangerous_command_reason, is_dangerous_command, windows_shell_program};
+pub use search_shell::{
+    classify_system_mutation, dangerous_command_reason, encoded_command_arg, is_dangerous_command,
+    windows_shell_program, SystemMutationIntent,
+};
 pub use write_edit::{detect_binary_head_blocking, scan_lines_blocking, ScanStats};
 
 pub(crate) use format_helpers::resolve_path;

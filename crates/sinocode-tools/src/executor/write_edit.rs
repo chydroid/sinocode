@@ -62,7 +62,14 @@ pub(super) async fn execute_write_file(
     // write_file 此前只回一句「成功写入文件」，界面拿不到任何变更信息。
     // 读取失败（新文件 / 无权限 / 超大文件）一律当作「无旧内容」，
     // 绝不影响写入本身——diff 只是展示，不是写入的前置条件。
-    let (previous, encoding, has_bom) = read_previous_for_write(&full_path).await;
+    let (previous, mut encoding, mut has_bom) = read_previous_for_write(&full_path).await;
+    // 新建文件的编码按扩展名默认：PowerShell 5.1 按 ANSI 解码无 BOM 的 UTF-8，
+    // 含中文的 .ps1 会输出乱码（实测码点全错）。.ps1 默认带 BOM；.bat/.cmd 用 GBK。
+    if previous.is_empty() {
+        let (enc, bom) = default_encoding_for_new_file(&full_path, content);
+        encoding = enc;
+        has_bom = bom;
+    }
 
     // 覆盖既有文件时沿用原编码与 BOM（与 edit_file 的 H2 编码对称修复一致）。
     //
@@ -79,15 +86,47 @@ pub(super) async fn execute_write_file(
     record_file_fingerprint(context, &full_path, content);
 
     let (diff, added, removed) = generate_edit_diff_with_stats(&previous, content, 30);
-    Ok(ToolExecutionResult::success(
-        "write_file",
-        format!(
-            "成功写入文件: {}\n{}\n\n--- 变更 diff ---\n{}",
-            full_path.display(),
-            crate::diff_view::format_change_stats(added, removed),
-            diff
-        ),
-    ))
+    let encoding_label = match encoding {
+        crate::FileEncoding::Utf8 if has_bom => "UTF-8(BOM)",
+        crate::FileEncoding::Utf8 => "UTF-8",
+        crate::FileEncoding::Legacy(enc) => enc.name(),
+    };
+    let mut receipt = format!(
+        "成功写入文件: {}\n{}\n编码: {}\n\n--- 变更 diff ---\n{}",
+        full_path.display(),
+        crate::diff_view::format_change_stats(added, removed),
+        encoding_label,
+        diff
+    );
+    // 新建校验/探针脚本：轻量提示复用与清理，不做硬阻断。
+    if previous.is_empty() {
+        if let Some(note) = scratch_script_note(&full_path) {
+            receipt.push_str(note);
+        }
+    }
+    Ok(ToolExecutionResult::success("write_file", receipt))
+}
+
+/// 新建的"校验/探针"脚本提示（会话 B 实证：check/validate/validate2 反复创建，
+/// 真正的修复脚本从未执行）。只对新建文件、且文件名像临时脚本时提示。
+fn scratch_script_note(path: &std::path::Path) -> Option<&'static str> {
+    let name = path.file_name()?.to_string_lossy().to_lowercase();
+    let stem_ok = [
+        "check", "validate", "verify", "tmp", "test", "probe", "debug",
+    ]
+    .iter()
+    .any(|p| name.starts_with(p));
+    let ext_ok = [".ps1", ".bat", ".cmd", ".sh", ".py"]
+        .iter()
+        .any(|e| name.ends_with(e));
+    if stem_ok && ext_ok {
+        Some(
+            "\n\n[临时脚本提示] 若这只是校验脚本，请复用同一个；\
+             验证请用 `-File` 执行真实产物，结束前自行删除临时脚本。",
+        )
+    } else {
+        None
+    }
 }
 
 /// 变更 diff 的旧内容上限：超过就跳过 diff（避免把大文件读进内存再算 diff）。
@@ -116,6 +155,30 @@ pub fn normalize_edit_file_args(args: &serde_json::Value) -> Option<serde_json::
 /// 不存在/不可读/超大一律按「新文件」处理：空串 + UTF-8 + 无 BOM。
 /// 超大文件不做编码探测是有意的：此时无法可靠判定原编码，宁可保持
 /// 既有行为（UTF-8 直写），也不猜一个 Legacy 编码把整份文件写坏。
+/// 新建文件时的默认编码（只对含非 ASCII 的内容生效）。
+///
+/// 实测：UTF-8 无 BOM 的中文 `.ps1` 被 PowerShell 5.1 按 GBK 解码，
+/// 字符串字面量码点全错（4 个字变 6 个错误字符）。`.ps1` 默认 UTF-8+BOM；
+/// `.bat/.cmd` 由 cmd.exe 按 OEM 代码页解析，默认 GBK。
+fn default_encoding_for_new_file(
+    path: &std::path::Path,
+    content: &str,
+) -> (crate::FileEncoding, bool) {
+    if content.is_ascii() {
+        return (crate::FileEncoding::Utf8, false);
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "ps1" | "psm1" => (crate::FileEncoding::Utf8, true),
+        "bat" | "cmd" => (crate::FileEncoding::Legacy(encoding_rs::GBK), false),
+        _ => (crate::FileEncoding::Utf8, false),
+    }
+}
+
 async fn read_previous_for_write(
     full_path: &std::path::Path,
 ) -> (String, crate::FileEncoding, bool) {
@@ -1914,4 +1977,46 @@ pub(super) fn clamp_to_char_boundary(s: &str, pos: usize, prefer_start: bool) ->
         }
     }
     p
+}
+
+#[cfg(test)]
+mod scratch_note_tests {
+    use super::*;
+
+    #[test]
+    fn new_script_encoding_defaults() {
+        use crate::FileEncoding;
+        let p = std::path::Path::new;
+        assert_eq!(
+            default_encoding_for_new_file(p("a.ps1"), "# 中文"),
+            (FileEncoding::Utf8, true),
+            ".ps1 含中文必须带 BOM"
+        );
+        assert_eq!(
+            default_encoding_for_new_file(p("a.bat"), "echo 中文"),
+            (FileEncoding::Legacy(encoding_rs::GBK), false),
+            ".bat 含中文默认 GBK"
+        );
+        assert_eq!(
+            default_encoding_for_new_file(p("a.ps1"), "Write-Host ok"),
+            (FileEncoding::Utf8, false),
+            "纯 ASCII 不强制 BOM"
+        );
+    }
+
+    #[test]
+    fn scratch_script_names_get_hint() {
+        for p in ["check.ps1", "validate2.ps1", "test_x.py", "probe.cmd"] {
+            assert!(
+                scratch_script_note(std::path::Path::new(p)).is_some(),
+                "{p} 应触发临时脚本提示"
+            );
+        }
+        for p in ["Fix-Mstsc.ps1", "src/main.rs", "checkerboard.png"] {
+            assert!(
+                scratch_script_note(std::path::Path::new(p)).is_none(),
+                "{p} 不应触发临时脚本提示"
+            );
+        }
+    }
 }

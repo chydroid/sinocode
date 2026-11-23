@@ -268,6 +268,12 @@ pub(super) const DANGEROUS_COMMANDS: &[&str] = &[
     "del /s /q C:\\",
     "shutdown",
     "reboot",
+    // 会终止当前会话/主机，模型不能自己重启。与 shutdown/reboot 同档硬拒。
+    "restart-computer",
+    "stop-computer",
+    // 凭据写入：密码必须由用户在本机输入（sandbox 层还有占位符/审批兜底）。
+    "cmdkey /generic",
+    "cmdkey /add",
     "mkfs",
     "dd if=",
     ":(){ :|:& };:",
@@ -1086,11 +1092,31 @@ pub(super) fn run_command_shell() -> (String, Vec<String>) {
                 "-NonInteractive".to_string(),
                 "-ExecutionPolicy".to_string(),
                 "Bypass".to_string(),
-                "-Command".to_string(),
+                // 脚本通过 -EncodedCommand 传入：外层 PowerShell 不会再解析脚本文本，
+                // 因此嵌套 `powershell -Command "...$x..."` 里的 $变量不会被提前展开。
+                "-EncodedCommand".to_string(),
             ],
         )
     } else {
         ("sh".to_string(), vec!["-c".to_string()])
+    }
+}
+
+/// 把模型给出的命令转换为 shell 的最后一个 argv 参数。
+///
+/// Windows + PowerShell 家族 → UTF-16LE base64（配 `-EncodedCommand`）；
+/// POSIX sh → 原样（配 `-c`）。这样外层 shell 完全看不到脚本里的 `$`。
+pub fn encoded_command_arg(shell: &str, command: &str) -> String {
+    if cfg!(windows) && !shell.eq_ignore_ascii_case("sh") {
+        use base64::Engine;
+        let units: Vec<u16> = command.encode_utf16().collect();
+        let mut bytes = Vec::with_capacity(units.len() * 2);
+        for unit in units {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    } else {
+        command.to_string()
     }
 }
 
@@ -1326,6 +1352,131 @@ pub(super) fn is_command_allowed(context: &ToolContext, command: &str) -> Result
     Ok(())
 }
 
+/// 系统变更意图（供 core 的变更台账使用）。
+///
+/// 只认保守的一小类 Windows 系统变更命令：认不出的一律返回 None，
+/// 避免把普通 shell 命令误记成变更、产生无意义的回读门禁。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemMutationIntent {
+    pub kind: String,
+    pub target: String,
+    /// 能从命令里提取到的期望值（如注册表值 0）
+    pub expect: Option<String>,
+    /// 该变更是否需要重启才生效（BCD / 驱动 / 服务）
+    pub needs_reboot: bool,
+}
+
+fn clean_token(t: &str) -> String {
+    t.trim().trim_matches(['"', '\'']).to_string()
+}
+
+fn token_after(command: &str, flag: &str) -> Option<String> {
+    let mut it = command.split_whitespace();
+    while let Some(tok) = it.next() {
+        if tok.eq_ignore_ascii_case(flag) {
+            return it.next().map(clean_token);
+        }
+    }
+    None
+}
+
+fn token_after_prefix(command: &str, prefix: &str) -> Option<String> {
+    command
+        .split_whitespace()
+        .find(|t| t.to_ascii_lowercase().starts_with(prefix))
+        .map(|t| clean_token(&t[prefix.len()..]))
+}
+
+fn registry_target(command: &str) -> Option<String> {
+    let lower = command.to_ascii_lowercase();
+    let idx = [
+        "hklm:\\",
+        "hkcu:\\",
+        "hkey_local_machine\\",
+        "hkey_current_user\\",
+    ]
+    .iter()
+    .filter_map(|p| lower.find(p))
+    .min()?;
+    let rest = &command[idx..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+        .unwrap_or(rest.len());
+    let target = rest[..end].trim_matches(['"', '\'']).to_string();
+    if target.is_empty() {
+        None
+    } else {
+        Some(target)
+    }
+}
+
+/// 把一条成功执行的命令归类为「系统变更」。
+///
+/// 会话复盘证据：DSH 文档的每一步写入都紧跟一条读取同一键的命令与期望值；
+/// 而 SinoCode 的 `MUTATING_TOOL_NAMES` 只覆盖文件编辑，`run_command` 驱动的系统
+/// 变更连"发生过变更"都不算。这个函数是变更台账的唯一分类入口。
+pub fn classify_system_mutation(command: &str) -> Option<SystemMutationIntent> {
+    let lower = command.to_ascii_lowercase();
+
+    let (kind, target, expect, needs_reboot) = if lower.contains("set-itemproperty")
+        || lower.contains("new-itemproperty")
+        || lower.contains("reg add")
+    {
+        let mut target = registry_target(command).unwrap_or_else(|| "registry".to_string());
+        if let Some(name) = token_after(command, "-name").or_else(|| token_after(command, "/v")) {
+            target.push('\\');
+            target.push_str(&name);
+        }
+        let expect = token_after(command, "-value").or_else(|| token_after(command, "/d"));
+        ("registry", target, expect, false)
+    } else if lower.contains("bcdedit /set") {
+        let mut it = command
+            .split_whitespace()
+            .skip_while(|t| !t.eq_ignore_ascii_case("/set"))
+            .skip(1);
+        let target = it
+            .next()
+            .map(clean_token)
+            .unwrap_or_else(|| "bcdedit".to_string());
+        let expect = it.next().map(clean_token);
+        ("bcd", target, expect, true)
+    } else if lower.contains("schtasks /create") || lower.contains("schtasks /change") {
+        (
+            "scheduled_task",
+            token_after(command, "/tn").unwrap_or_else(|| "schtasks".to_string()),
+            None,
+            false,
+        )
+    } else if lower.contains("cmdkey /delete")
+        || lower.contains("cmdkey /generic")
+        || lower.contains("cmdkey /add")
+    {
+        let target = token_after_prefix(command, "/delete:")
+            .or_else(|| token_after_prefix(command, "/generic:"))
+            .or_else(|| token_after_prefix(command, "/add:"))
+            .unwrap_or_else(|| "cmdkey".to_string());
+        ("credential", target, None, false)
+    } else if lower.contains("sc config") {
+        (
+            "service",
+            token_after(command, "config").unwrap_or_else(|| "sc".to_string()),
+            None,
+            true,
+        )
+    } else if lower.contains("netsh") && lower.contains(" set ") {
+        ("firewall", "netsh".to_string(), None, false)
+    } else {
+        return None;
+    };
+
+    Some(SystemMutationIntent {
+        kind: kind.to_string(),
+        target,
+        expect,
+        needs_reboot,
+    })
+}
+
 #[cfg(all(test, windows))]
 mod nested_shell_tests {
     use super::*;
@@ -1384,5 +1535,42 @@ mod nested_shell_tests {
             unwrap_self_nested_shell(&format!("{name} -Command \"Write-Host \"x\"\"")),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod system_mutation_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_registry_set_item_property() {
+        let m = classify_system_mutation(
+            "Set-ItemProperty \"HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa\" -Name LsaCfgFlags -Value 0 -Type DWord",
+        )
+        .expect("应识别注册表写入");
+        assert_eq!(m.kind, "registry");
+        assert!(m.target.contains("LsaCfgFlags"));
+        assert_eq!(m.expect.as_deref(), Some("0"));
+        assert!(!m.needs_reboot);
+    }
+
+    #[test]
+    fn classifies_bcd_and_needs_reboot() {
+        let m = classify_system_mutation("bcdedit /set hypervisorlaunchtype off")
+            .expect("应识别 BCD 写入");
+        assert_eq!(m.kind, "bcd");
+        assert_eq!(m.target, "hypervisorlaunchtype");
+        assert_eq!(m.expect.as_deref(), Some("off"));
+        assert!(m.needs_reboot);
+    }
+
+    #[test]
+    fn classifies_credential_and_ignores_plain_commands() {
+        let m = classify_system_mutation("cmdkey /delete:Domain:target=TERMSRV/x")
+            .expect("应识别凭据操作");
+        assert_eq!(m.kind, "credential");
+        assert!(m.target.contains("TERMSRV/x"));
+        assert!(classify_system_mutation("git status").is_none());
+        assert!(classify_system_mutation("Get-ChildItem").is_none());
     }
 }

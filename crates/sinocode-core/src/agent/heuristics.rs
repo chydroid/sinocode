@@ -1565,3 +1565,52 @@ pub(super) fn parse_simplify_output(file_path: &str, output: &str) -> SimplifyRe
         lines_savable,
     }
 }
+
+/// 判断一条用户消息是否为「元反馈 / 情绪表达」而不是新任务。
+///
+/// 会话 B 实证：用户说 `你可真是太蠢了`，下一轮压缩把它写成
+/// `=== 原始用户任务目标 ===`，并据此续行 3 次。根目标不能被这类消息覆盖。
+/// 规则刻意保守：只认短消息里的明确情绪词或纯反馈短语；
+/// 长消息即使带情绪（"这个蠢设计怎么修"）仍视为真实任务。
+pub(super) fn is_meta_feedback_message(msg: &str) -> bool {
+    let t = msg.trim();
+    let chars: usize = t.chars().count();
+    if chars == 0 || chars > 30 {
+        return false;
+    }
+    // 带疑问/求解意图的长短句（"这个蠢设计怎么修？"）仍是真实任务，不是纯情绪。
+    if t.contains('?')
+        || t.contains('？')
+        || t.contains("怎么")
+        || t.contains("如何")
+        || t.contains("为什么")
+    {
+        return false;
+    }
+    const EMOTION: &[&str] = &[
+        "蠢",
+        "笨",
+        "垃圾",
+        "废物",
+        "傻子",
+        "你到底",
+        "搞什么",
+        "什么玩意",
+        "没用",
+        "不行",
+        "又不行",
+        "烦",
+        "气死",
+    ];
+    const FEEDBACK: &[&str] = &[
+        "不对",
+        "重来",
+        "你在干嘛",
+        "认真点",
+        "别问了",
+        "快点",
+        "真蠢",
+        "太蠢",
+    ];
+    EMOTION.iter().any(|k| t.contains(k)) || FEEDBACK.iter().any(|k| t.contains(k))
+}

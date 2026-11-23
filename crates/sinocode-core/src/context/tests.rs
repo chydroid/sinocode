@@ -1106,6 +1106,43 @@ fn test_generate_summary_fallback_when_sections_empty() {
 }
 
 #[test]
+fn test_generate_summary_resolves_tool_names() {
+    let budget = TokenBudget::default();
+    let ctx = ContextManager::new(budget, 150_000);
+    let messages = vec![
+        ChatMessage {
+            id: None,
+            role: "assistant".to_string(),
+            content: MessageContent::text("确认状态"),
+            tool_calls: Some(vec![ToolCall {
+                id: "tc_reg".to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name: "run_command".to_string(),
+                    arguments: r#"{"command":"cmdkey /list"}"#.to_string(),
+                },
+            }]),
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+            thinking_signature: None,
+            timestamp_secs: None,
+        },
+        ChatMessage::tool_result("tc_reg", "目标: TERMSRV/8.148.29.215"),
+    ];
+
+    let summary = ctx.generate_summary(&messages);
+    assert!(
+        summary.contains("run_command:"),
+        "摘要应使用真实工具名: {summary}"
+    );
+    assert!(
+        !summary.contains("未知工具"),
+        "不应再出现未知工具: {summary}"
+    );
+}
+
+#[test]
 fn test_generate_branch_summary_wraps_and_preserves_content() {
     // 差距二：分支摘要应包裹父分支 id，并复用结构化摘要管线。
     let budget = TokenBudget::default();
@@ -1935,9 +1972,12 @@ fn test_microcompact_messages_compresses_long_tool_output() {
         .collect::<Vec<_>>()
         .join("\n");
 
+    // 目标工具消息后追加两条短工具结果，使其不在"最近 2 条"保护窗口内。
     let mut messages = vec![
         ChatMessage::system("系统指令"),
         ChatMessage::tool_result("call_1", long_output.clone()),
+        ChatMessage::tool_result("call_recent_1", "短1"),
+        ChatMessage::tool_result("call_recent_2", "短2"),
     ];
 
     let saved = ContextManager::microcompact_messages(&mut messages);
@@ -3370,7 +3410,12 @@ fn legacy_budget_marker_is_frozen() {
 /// 第 3 层软裁剪（2KB-12KB）：重复执行字节冻结（旧实现标记数字每轮变）。
 #[test]
 fn soft_microcompaction_is_idempotent_fixed_point() {
-    let mut msgs = vec![plain_tool_msg(6_000)];
+    // 后两条工具消息模拟"最新输出"，保证目标不在最近 2 条保护窗口内。
+    let mut msgs = vec![
+        plain_tool_msg(6_000),
+        plain_tool_msg(10),
+        plain_tool_msg(10),
+    ];
     let first_saved = ContextManager::microcompact_messages(&mut msgs);
     assert!(first_saved > 0);
     let text = msgs[0].content.as_text();
@@ -3386,6 +3431,28 @@ fn soft_microcompaction_is_idempotent_fixed_point() {
             "第 {round} 轮软裁剪消息字节变化"
         );
     }
+}
+
+#[test]
+fn microcompact_keeps_recent_results_and_exposes_retrieval_hint() {
+    // 最近 2 条工具结果必须原样保留。
+    let mut recent_only = vec![plain_tool_msg(6_000), plain_tool_msg(6_000)];
+    assert_eq!(ContextManager::microcompact_messages(&mut recent_only), 0);
+    assert_eq!(recent_only[1].content.as_text().len(), 6_000);
+
+    // 较早的长输出被裁剪后，必须留下 read_tool_result 指引，且原文进 store。
+    let mut msgs = vec![
+        plain_tool_msg(6_000),
+        plain_tool_msg(10),
+        plain_tool_msg(10),
+    ];
+    msgs[0].tool_call_id = Some("call_retrievable".to_string());
+    assert!(ContextManager::microcompact_messages(&mut msgs) > 0);
+    let text = msgs[0].content.as_text();
+    assert!(text.contains("read_tool_result"), "缺少取回指引: {text}");
+    assert!(text.contains("call_retrievable"));
+    let stored = sinocode_tools::tool_result_store::get_result("call_retrievable");
+    assert!(stored.is_some(), "原文必须已存入工具结果缓存");
 }
 
 /// 回归：软裁剪/硬截断的省略量与保留量是以**字节**计的，标记措辞必须写「字节」。
@@ -3478,7 +3545,11 @@ fn soft_trim_does_not_duplicate_content_near_threshold() {
 /// 且重复执行字节冻结（旧实现 ~9KB 会被再压成 ~3KB，信息持续流失）。
 #[test]
 fn hard_microcompaction_not_soft_recompressed_and_frozen() {
-    let mut msgs = vec![plain_tool_msg(30_000)];
+    let mut msgs = vec![
+        plain_tool_msg(30_000),
+        plain_tool_msg(10),
+        plain_tool_msg(10),
+    ];
     let first_saved = ContextManager::microcompact_messages(&mut msgs);
     assert!(first_saved > 0);
     let text = msgs[0].content.as_text();
@@ -3499,7 +3570,12 @@ fn hard_microcompaction_not_soft_recompressed_and_frozen() {
 #[test]
 fn pipeline_layers_reach_stable_fixed_point_across_builds() {
     let budget = 80_000usize;
-    let mut msgs = vec![plain_tool_msg(200_000)];
+    // 后两条模拟"最新输出"，保证目标不在最近 2 条保护窗口内。
+    let mut msgs = vec![
+        plain_tool_msg(200_000),
+        plain_tool_msg(10),
+        plain_tool_msg(10),
+    ];
     // 第 1 轮构建
     ContextManager::apply_tool_result_budget(&mut msgs, budget);
     ContextManager::microcompact_messages(&mut msgs);

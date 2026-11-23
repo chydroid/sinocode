@@ -1793,9 +1793,9 @@ fn test_generate_progress_summary_includes_metadata() {
 
     let summary = agent.generate_progress_summary();
 
-    assert!(summary.contains("迭代进度: 5/"));
-    assert!(summary.contains("工具调用次数: 10"));
-    assert!(summary.contains("Token 使用: input=1000, output=500"));
+    assert!(summary.contains("本会话累计迭代: 5/"));
+    assert!(summary.contains("本会话累计工具调用次数: 10"));
+    assert!(summary.contains("本会话累计 Token: input=1000, output=500"));
 }
 
 // =========================================================================

@@ -3083,7 +3083,10 @@ async fn test_run_command_native_inline_php_quotes() {
 
     let (shell, mut args) = run_command_shell();
     // 与会话中失败命令同形态：单引号包裹、内嵌双引号的 PHP 一行代码
-    args.push(r#"php -r 'echo "pwsh-inline-ok" . PHP_EOL;'"#.to_string());
+    args.push(encoded_command_arg(
+        &shell,
+        r#"php -r 'echo "pwsh-inline-ok" . PHP_EOL;'"#,
+    ));
     let output = crate::process_tree::run_command_with_process_tree(
         &shell,
         &args,
@@ -3200,6 +3203,20 @@ fn test_dangerous_command_detects_newline_bypass() {
         dangerous_command_reason("echo ok\r\nshutdown -h now").is_some(),
         "CRLF 换行后的 shutdown 必须被识别"
     );
+}
+
+#[test]
+fn test_restart_computer_is_hard_denied() {
+    assert!(
+        dangerous_command_reason("Restart-Computer -Force").is_some(),
+        "Restart-Computer 会终止会话，必须硬拒"
+    );
+    assert!(
+        dangerous_command_reason("Stop-Computer -Force").is_some(),
+        "Stop-Computer 会终止会话，必须硬拒"
+    );
+    // 普通 PowerShell cmdlet 不应被误伤。
+    assert!(dangerous_command_reason("Get-ComputerInfo").is_none());
 }
 
 #[tokio::test]
@@ -3367,4 +3384,44 @@ async fn test_grep_fallback_over_limit_reports_definitive_truncation() {
         "超限应显示确定性截断提示: {}",
         &content[..content.len().min(400)]
     );
+}
+
+#[test]
+fn test_run_command_schema_has_inline_verify() {
+    let registry = ToolRegistry::default();
+    let tool = registry.get("run_command").expect("run_command 必须注册");
+    let props = tool.parameters.get("properties").unwrap();
+    assert!(props.get("verify").is_some(), "缺少 verify 字段");
+    assert!(props.get("expect").is_some(), "缺少 expect 字段");
+}
+
+#[test]
+fn test_strip_undeclared_descriptive_args() {
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {"command": {"type": "string"}},
+        "required": ["command"]
+    });
+    let args = serde_json::json!({
+        "command": "cmdkey /list",
+        "intent": "列出凭据",
+        "reason": "诊断"
+    });
+    let cleaned = strip_undeclared_descriptive_args(&args, &schema).expect("应剥离描述字段");
+    assert_eq!(cleaned["command"], "cmdkey /list");
+    assert!(cleaned.get("intent").is_none());
+    assert!(cleaned.get("reason").is_none());
+
+    // 真实参数拼错不能被静默吞掉。
+    let typo = serde_json::json!({"comand": "cmdkey /list", "intent": "x"});
+    let cleaned_typo = strip_undeclared_descriptive_args(&typo, &schema).expect("只剥离 intent");
+    assert!(cleaned_typo.get("comand").is_some());
+    assert!(cleaned_typo.get("intent").is_none());
+
+    // schema 显式声明了同名字段时不能删（同一次调用里其他描述字段仍会剥离）。
+    let schema_with_intent = serde_json::json!({
+        "type": "object",
+        "properties": {"intent": {"type": "string"}, "reason": {"type": "string"}}
+    });
+    assert!(strip_undeclared_descriptive_args(&args, &schema_with_intent).is_none());
 }

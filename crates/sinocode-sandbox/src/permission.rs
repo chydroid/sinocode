@@ -227,6 +227,13 @@ const WINDOWS_DANGEROUS_COMMANDS: &[&str] = &[
     "cmd /c del",
     "takeown /f",
     "icacls /grant",
+    // 凭据写入：密码只能由用户在本机输入，agent 代写必然要么用占位符、
+    // 要么把明文留在 argv 与审计日志里。/delete 走审批，不在这里硬拒。
+    "cmdkey /generic",
+    "cmdkey /add",
+    // 会终止当前会话/主机（tools 层 DANGEROUS_COMMANDS 同款，纵深防御）。
+    "restart-computer",
+    "stop-computer",
 ];
 
 // R10-DEEP-022: 命令模式匹配（token 边界）
@@ -316,6 +323,76 @@ fn token_matches(pattern_token: &str, cmd_token: &str) -> bool {
         }
     }
     false
+}
+
+/// 判断命令是否为「凭据写入」类命令。
+///
+/// 只对这类命令做占位符检查，避免把普通文档里的 `<token>` / `TODO` 误判成凭据值。
+fn is_credential_write_command(command_lower: &str) -> bool {
+    command_contains_pattern(command_lower, "cmdkey /generic")
+        || command_contains_pattern(command_lower, "cmdkey /add")
+        || command_lower.contains("new-storedcredential")
+}
+
+/// 检测命令里是否含有「占位符而不是真实值」的片段。
+///
+/// 会话 A 实证：`cmdkey /generic:... /U CHY 你的密码` 被 exit 0 执行，
+/// 密码字面量就是「你的密码」。这类命令必须在执行前硬拒，而不是靠提示模型。
+fn contains_placeholder_secret(command: &str) -> Option<&str> {
+    const LITERALS: &[&str] = &[
+        "你在这里粘贴",
+        "你的密码",
+        "your_password",
+        "your password",
+        "placeholder",
+        "chgme",
+        "change_me",
+    ];
+    let lower = command.to_lowercase();
+    for lit in LITERALS {
+        if lower.contains(lit) {
+            return Some(lit);
+        }
+    }
+    // <...> / {{...}} 包裹的说明性占位符
+    if let Some(start) = command.find('<') {
+        if let Some(end) = command[start + 1..].find('>') {
+            let inner = &command[start + 1..start + 1 + end];
+            if !inner.is_empty() && inner.chars().count() <= 40 {
+                return Some("<...>");
+            }
+        }
+    }
+    if let Some(start) = command.find("{{") {
+        if let Some(end) = command[start + 2..].find("}}") {
+            let inner = &command[start + 2..start + 2 + end];
+            if !inner.is_empty() && inner.chars().count() <= 40 {
+                return Some("{{...}}");
+            }
+        }
+    }
+    // xxxx / *** 这类明显占位串
+    let mut run_x = 0usize;
+    let mut run_star = 0usize;
+    for c in command.chars() {
+        if c == 'x' || c == 'X' {
+            run_x += 1;
+            if run_x >= 4 {
+                return Some("xxxx");
+            }
+        } else {
+            run_x = 0;
+        }
+        if c == '*' {
+            run_star += 1;
+            if run_star >= 3 {
+                return Some("***");
+            }
+        } else {
+            run_star = 0;
+        }
+    }
+    None
 }
 
 /// 规范化路径：去除 `.` 组件并折叠 `..` 组件（假设调用方已拒绝恶意 `..`）。
@@ -883,6 +960,14 @@ impl PermissionManager {
                 return true;
             }
         }
+        // 凭据写入 + 占位符 = 硬拒。
+        // guard.rs 用本函数区分「硬拒」与「询问」，只在 check_command 里 Denied
+        // 不够——那会降级成可审批的 ask。
+        if is_credential_write_command(&command_lower)
+            && contains_placeholder_secret(&command_lower).is_some()
+        {
+            return true;
+        }
         false
     }
 
@@ -922,6 +1007,19 @@ impl PermissionManager {
     pub fn check_command(&self, command: &str) -> ApprovalResult {
         let command_trimmed = command.trim();
         let command_lower = command_trimmed.to_lowercase();
+
+        // 0. 凭据写入 + 占位符：会话 A 实证 `cmdkey /generic ... 你的密码` 被 exit 0
+        // 执行，写进去的密码就是字面占位符。必须在执行前给出明确拒绝原因。
+        if is_credential_write_command(&command_lower) {
+            if let Some(ph) = contains_placeholder_secret(&command_lower) {
+                return ApprovalResult::Denied {
+                    reason: format!(
+                        "凭据写入命令包含占位符「{}」；密码必须由用户在本机输入，agent 不应代写",
+                        ph
+                    ),
+                };
+            }
+        }
 
         // 1. 检查危险命令模式
         // R10-DEEP-022: 改用 token 边界匹配，避免 substring 误报和绕过
@@ -1407,6 +1505,39 @@ mod tests {
         assert!(!pm.check_command("chmod 777 /etc/passwd").is_allowed());
         assert!(!pm.check_command("rm -rf /home").is_allowed());
         assert!(!pm.check_command("dd if=/dev/zero of=/dev/sda").is_allowed());
+    }
+
+    #[test]
+    fn test_credential_write_placeholder_is_hard_denied() {
+        let pm = PermissionManager::new(test_config());
+        // 会话 A 的原样事故命令：含占位符「你的密码」的凭据写入必须被拒。
+        let cmd = "cmdkey /generic:TERMSRV/8.148.29.215 /U CHY 你的密码";
+        assert!(!pm.check_command(cmd).is_allowed());
+        // 同时必须被归类为破坏性命令，否则 guard.rs 会降级成「询问」。
+        assert!(pm.is_destructive_command(cmd));
+        assert!(contains_placeholder_secret(cmd).is_some());
+        // 凭据写入即使没有占位符，也应被硬拒（密码不该进 argv）。
+        assert!(!pm
+            .check_command("cmdkey /generic:TERMSRV/x /U u realpass")
+            .is_allowed());
+        // /list 是只读诊断，必须放行。
+        assert!(pm.check_command("cmdkey /list").is_allowed());
+        assert!(!pm.is_destructive_command("cmdkey /list"));
+    }
+
+    #[test]
+    fn test_placeholder_detection_scope() {
+        // 普通命令里的 <token> / TODO 不应被当成凭据占位符误杀。
+        assert!(contains_placeholder_secret("echo <token> > out.txt").is_some());
+        // 但检查只应在凭据写入命令上启用（见 is_credential_write_command）。
+        assert!(!is_credential_write_command("echo <token> > out.txt"));
+        assert!(is_credential_write_command(
+            "cmdkey /generic:target /U u <password>"
+        ));
+        assert!(contains_placeholder_secret("cmdkey /generic:x /p ****").is_some());
+        assert!(contains_placeholder_secret("cmdkey /generic:x /p xxxxxx").is_some());
+        assert!(contains_placeholder_secret("cmdkey /generic:x /p {{secret}}").is_some());
+        assert!(contains_placeholder_secret("cmdkey /generic:x /p realpass").is_none());
     }
 
     #[test]

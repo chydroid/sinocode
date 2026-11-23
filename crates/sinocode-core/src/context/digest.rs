@@ -97,6 +97,14 @@ pub(super) fn serialize_conversation_for_compaction(messages: &[&ChatMessage]) -
     const TOOL_ARG_MAX_CHARS: usize = 200;
     const TOOL_ARGS_PER_CALL_MAX: usize = 5;
 
+    // 与 generate_summary 同口径：tool_result 的 name 为 None，按 tool_call_id 回填真实工具名。
+    let tool_name_by_call_id: std::collections::HashMap<&str, &str> = messages
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .flat_map(|m| m.tool_calls.iter().flatten())
+        .map(|tc| (tc.id.as_str(), tc.function.name.as_str()))
+        .collect();
+
     let is_critical_state = |content: &str| {
         content.contains("任务列表已更新")
             || (content.contains("[x]") && content.contains("[ ]") && content.contains("[~]"))
@@ -185,7 +193,15 @@ pub(super) fn serialize_conversation_for_compaction(messages: &[&ChatMessage]) -
                 }
             }
             "tool" => {
-                let name = msg.name.as_deref().unwrap_or("未知工具");
+                let name = msg
+                    .name
+                    .as_deref()
+                    .or_else(|| {
+                        msg.tool_call_id
+                            .as_deref()
+                            .and_then(|id| tool_name_by_call_id.get(id).copied())
+                    })
+                    .unwrap_or("工具");
                 if is_critical_state(trimmed) {
                     parts.push(format!("[工具结果 {}]: {}", name, trimmed));
                 } else {

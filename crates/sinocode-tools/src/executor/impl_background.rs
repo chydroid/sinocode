@@ -269,7 +269,7 @@ impl ToolExecutor {
         let mut child_cmd = command_no_window(&shell);
         child_cmd
             .args(&shell_args)
-            .arg(command)
+            .arg(encoded_command_arg(&shell, command))
             .current_dir(cwd)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

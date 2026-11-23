@@ -31,6 +31,11 @@ pub(super) fn arg_shape_hint(tool_name: &str) -> Option<&'static str> {
              「这次调用要做什么」写在正文里即可，不需要 intent 字段。\
              若只想修改文件的局部内容，请改用 edit_file（old_str/new_str），不要整体覆盖。",
         ),
+        "run_command" => Some(
+            "正确形态: {\"command\": \"...\", \"cwd\": \"...\", \"timeout_ms\": 600000}\n\
+             注意: 不要传 intent/reason 等描述字段（会被自动忽略）；\
+             多行脚本先 write_file 成 .ps1，再用 -File 执行，不要拼 powershell -Command。",
+        ),
         _ => None,
     }
 }

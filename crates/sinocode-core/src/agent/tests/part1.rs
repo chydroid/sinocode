@@ -3673,6 +3673,177 @@ async fn test_goal_gate_single_turn_skips_check() {
     assert_eq!(verdict, GoalGateVerdict::Completed);
 }
 
+#[tokio::test]
+async fn test_goal_gate_blocks_unverified_system_mutation() {
+    let provider = MockProvider::new_with_text_response("好的");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 50;
+    agent.state.iteration = 2;
+    agent.system_mutation_seq = 1;
+    agent.system_mutations.push(SystemMutation {
+        seq: 1,
+        kind: "registry".to_string(),
+        target: "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\LsaCfgFlags".to_string(),
+        expect: Some("0".to_string()),
+        verified: false,
+        needs_reboot: false,
+        command: "Set-ItemProperty ... -Name LsaCfgFlags -Value 0".to_string(),
+    });
+
+    let summary = "已完成全部系统配置修改，并已回读验证关键项的最终状态。";
+    let verdict = agent.goal_gate_check(summary).await;
+    match verdict {
+        GoalGateVerdict::NeedsMoreWork(hint) => {
+            assert!(
+                hint.contains("Get-ItemProperty"),
+                "提示应给出具体回读命令: {hint}"
+            );
+            assert!(hint.contains("LsaCfgFlags"), "提示应点名目标: {hint}");
+        }
+        other => panic!("应因未回读系统变更而继续，实际 {:?}", other),
+    }
+
+    // 回读验证后放行。
+    agent.system_mutations[0].verified = true;
+    let verdict = agent.goal_gate_check(summary).await;
+    assert_eq!(verdict, GoalGateVerdict::Completed);
+}
+
+#[tokio::test]
+async fn test_progress_summary_uses_history_when_counters_reset() {
+    let provider = MockProvider::new_with_text_response("好的");
+    let mut agent = create_test_agent(provider);
+    agent.state.iteration = 0;
+    agent.state.tool_call_count = 0;
+    agent.messages.push(ChatMessage {
+        id: None,
+        role: "assistant".to_string(),
+        content: MessageContent::text("查一下"),
+        tool_calls: Some(vec![ToolCall {
+            id: "tc_1".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "run_command".to_string(),
+                arguments: "{}".to_string(),
+            },
+        }]),
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+        thinking_signature: None,
+        timestamp_secs: None,
+    });
+    agent
+        .messages
+        .push(ChatMessage::tool_result("tc_1", "结果"));
+
+    let summary = agent.generate_progress_summary();
+    assert!(
+        !summary.contains("工具调用次数: 0"),
+        "不得谎报 0 次调用: {summary}"
+    );
+    assert!(
+        !summary.contains("累计迭代: 0/"),
+        "不得谎报 0 轮迭代: {summary}"
+    );
+}
+
+#[test]
+fn test_meta_feedback_is_not_a_task() {
+    let positives = [
+        "你可真是太蠢了",
+        "没用",
+        "你在干嘛",
+        "别问了",
+        "重来",
+        "真蠢",
+    ];
+    for p in positives {
+        assert!(
+            crate::agent::heuristics::is_meta_feedback_message(p),
+            "应识别为元反馈: {p}"
+        );
+    }
+    let negatives = [
+        "修复远程桌面保存凭据的问题",
+        "这个蠢设计怎么修？",
+        "帮我看看 Windows Defender",
+        "继续",
+    ];
+    for n in negatives {
+        assert!(
+            !crate::agent::heuristics::is_meta_feedback_message(n),
+            "不应误判为元反馈: {n}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_root_goal_recovered_from_history_when_engine_rebuilt() {
+    let provider = MockProvider::new_with_text_response("好的");
+    let mut agent = create_test_agent(provider);
+    // 模拟 GUI 每轮重建引擎：root_goal 为空、task_goal 为空，历史里有任务与辱骂。
+    agent.root_goal = None;
+    agent.task_goal = String::new();
+    agent.messages = vec![
+        ChatMessage::user("修复 RDP 保存凭据"),
+        ChatMessage::user("你可真是太蠢了"),
+    ];
+    assert_eq!(
+        agent.resolve_root_task_goal().as_deref(),
+        Some("修复 RDP 保存凭据")
+    );
+}
+
+#[tokio::test]
+async fn test_root_goal_survives_complaint() {
+    let provider = MockProvider::new_with_text_response("好的");
+    let mut agent = create_test_agent(provider);
+    agent.root_goal = Some("修复 RDP 保存凭据".to_string());
+    agent.task_goal = "你可真是太蠢了".to_string();
+    assert_eq!(agent.effective_task_goal(), "修复 RDP 保存凭据");
+    // resolve_root_task_goal 同样优先根目标。
+    assert_eq!(
+        agent.resolve_root_task_goal().as_deref(),
+        Some("修复 RDP 保存凭据")
+    );
+}
+
+#[tokio::test]
+async fn test_system_mutation_record_and_verify() {
+    let provider = MockProvider::new_with_text_response("好的");
+    let mut agent = create_test_agent(provider);
+    agent.record_system_mutation(
+        "Set-ItemProperty \"HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa\" -Name LsaCfgFlags -Value 0",
+    );
+    assert_eq!(agent.system_mutations.len(), 1);
+    assert!(!agent.system_mutations[0].verified);
+    assert_eq!(agent.system_mutations[0].expect.as_deref(), Some("0"));
+
+    // 无关命令不应标记验证。
+    agent.mark_system_mutation_verified(
+        &serde_json::json!({"command": "Get-ChildItem"}),
+        "some output",
+    );
+    assert!(!agent.system_mutations[0].verified);
+
+    // 回读命令 + 期望值匹配 → 验证通过。
+    agent.mark_system_mutation_verified(
+        &serde_json::json!({"command": "(Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa').LsaCfgFlags"}),
+        "0",
+    );
+    assert!(agent.system_mutations[0].verified);
+
+    // 期望值不匹配不应通过。
+    agent.record_system_mutation("reg add HKLM\\Software\\Test /v Flag /d 1");
+    let last = agent.system_mutations.len() - 1;
+    agent.mark_system_mutation_verified(
+        &serde_json::json!({"command": "reg query HKLM\\Software\\Test /v Flag"}),
+        "0",
+    );
+    assert!(!agent.system_mutations[last].verified);
+}
+
 /// 测试 Goal Gate 检测放弃信号
 ///
 /// 当模型表示无法完成时，应返回 Impossible。
@@ -4381,7 +4552,7 @@ fn test_progress_summary_includes_task_goal() {
     let summary = agent.generate_progress_summary();
     assert!(summary.contains("任务目标"));
     assert!(summary.contains("创建一个 hello.py"));
-    assert!(summary.contains("迭代进度: 5/50"));
+    assert!(summary.contains("本会话累计迭代: 5/50"));
 }
 
 /// 测试进度摘要生成：包含关键文件

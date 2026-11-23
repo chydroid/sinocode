@@ -500,6 +500,42 @@ $contracts = @(
         # 官方 OpenAI 的 -9999.0 是「logprob 不可用」占位值，不是概率
         id = 'logprob-sentinel-blocked'; needle = 'LOGPROB_UNAVAILABLE_SENTINEL'; minFiles = 2
         note = 'openai 解析层跳过占位值 + harness_intel 校验层兜底；缺解析层则假 logprob 进样本，缺校验层则其他 provider/存量数据漏过'
+    },
+    @{
+        id = 'encoded-command'; needle = '-EncodedCommand'; minFiles = 1
+        note = 'D1：run_command_shell 构造点；退回 -Command 会让嵌套 powershell 的 $var 被外层展开'
+    },
+    @{
+        id = 'extra-arg-tolerance'; needle = 'strip_undeclared_descriptive_args'; minFiles = 2
+        note = 'D2：executor/mod.rs 定义 + impl_core.rs 校验前调用；缺一处 run_command 带 intent 直接失败'
+    },
+    @{
+        id = 'new-file-encoding'; needle = 'default_encoding_for_new_file'; minFiles = 1
+        note = 'D3：新建 .ps1 含中文默认 UTF-8+BOM，避免 PowerShell 5.1 乱码'
+    },
+    @{
+        id = 'tool-result-retrievable-on-trim'; needle = 'protect_ids('; minFiles = 2
+        note = 'D5：微压缩覆盖前存原文并保护 id；缺了被剪中段不可恢复'
+    },
+    @{
+        id = 'compaction-tool-name-lookup'; needle = 'tool_name_by_call_id'; minFiles = 2
+        note = 'D6：压缩摘要按 tool_call_id 回填真实工具名'
+    },
+    @{
+        id = 'root-goal-guard'; needle = 'is_meta_feedback_message'; minFiles = 3
+        note = 'D7：heuristics 定义 + run_loop 写入/回溯 + effective_task_goal'
+    },
+    @{
+        id = 'cmdkey-placeholder-guard'; needle = 'contains_placeholder_secret'; minHits = 3
+        note = 'D13：permission.rs 定义 + is_destructive_command + check_command'
+    },
+    @{
+        id = 'mutation-ledger'; needle = 'classify_system_mutation'; minFiles = 2
+        note = 'E1：tools 分类器 + core record_tool_outcome 调用'
+    },
+    @{
+        id = 'run-command-inline-verify'; needle = 'apply_inline_verify'; minFiles = 1
+        note = 'E5：run_command 两条返回路径共用内联回读'
     }
 )
 

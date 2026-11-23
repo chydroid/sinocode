@@ -1060,9 +1060,19 @@ impl ToolExecutor {
         } else {
             None
         };
-        let args: &serde_json::Value = match &mcp_clean_args {
-            Some(clean) => clean,
-            None => args,
+        // 原生工具也容忍描述性参数（intent/reason/...），只在 schema 校验前剥离，
+        // 不影响真实拼写错误。MCP 已由上面的 strip_mcp_undeclared_args 全量处理。
+        let descriptive_clean_args = if !is_mcp_tool {
+            self.registry
+                .get(tool_name)
+                .and_then(|tool| strip_undeclared_descriptive_args(args, &tool.parameters))
+        } else {
+            None
+        };
+        let args: &serde_json::Value = match (&descriptive_clean_args, &mcp_clean_args) {
+            (Some(clean), _) => clean,
+            (None, Some(clean)) => clean,
+            (None, None) => args,
         };
 
         // 2. Plan Mode 检查：对所有工具生效（包括 MCP 工具）

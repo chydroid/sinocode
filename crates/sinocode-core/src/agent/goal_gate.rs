@@ -15,6 +15,53 @@ use sinocode_models::structured_output::{
 pub(super) const MAX_STOP_ARBITRATIONS: u32 = 2;
 
 impl AgentLoop {
+    /// 系统变更回读门禁。
+    ///
+    /// 不依赖 `goal_judge_before_stop` 配置：这是确定性正确性检查，不是 LLM 判断。
+    fn unverified_system_mutation_hint(&self) -> Option<String> {
+        let m = self.system_mutations.iter().find(|m| !m.verified)?;
+        let readback = match m.kind.as_str() {
+            "registry" => {
+                let (path, value) = m
+                    .target
+                    .rsplit_once('\\')
+                    .unwrap_or(("HKLM:\\...", m.target.as_str()));
+                format!("(Get-ItemProperty '{}').{}", path, value)
+            }
+            "bcd" => format!(
+                "bcdedit /enum \"{{current}}\" | Select-String \"{}\"",
+                m.target
+            ),
+            "credential" => format!("cmdkey /list | Select-String \"{}\"", m.target),
+            "scheduled_task" => format!("schtasks /Query /TN \"{}\"", m.target),
+            "service" => format!("sc qc \"{}\"", m.target),
+            "firewall" => "netsh advfirewall firewall show rule name=all".to_string(),
+            _ => format!("读取并确认 {}", m.target),
+        };
+        let expect = m
+            .expect
+            .as_ref()
+            .map(|e| format!("并确认输出包含 `{}`", e))
+            .unwrap_or_else(|| "并确认实际状态符合预期".to_string());
+        let reboot = if m.needs_reboot {
+            "；该项需要重启后重新验证"
+        } else {
+            ""
+        };
+        // E4：持久性审计（只对注册表/BCD 这类会被策略或固件覆盖的变更）。
+        let audit = if matches!(m.kind.as_str(), "registry" | "bcd") {
+            "\n持久性审计：确认无组策略覆盖（HKLM\\SOFTWARE\\Policies\\...）、\
+             无 UEFI 锁定（SecConfig.efi）、无待生效更新回滚。"
+        } else {
+            ""
+        };
+        Some(format!(
+            "系统变更台账 #{}：你执行了 `{}` 修改了 {}，但尚未回读验证{}\n\
+             请先执行 `{}` {}，再输出最终总结。{}",
+            m.seq, m.command, m.target, reboot, readback, expect, audit
+        ))
+    }
+
     /// Task Gate 检查（对标 MiMo-Code 的 task/gate.ts）
     ///
     /// 在 Goal Gate 之前执行，检查 task_tree 中是否有未完成任务。
@@ -134,6 +181,14 @@ impl AgentLoop {
     ///   LLM 调用失败或响应解析失败时降级：NeedMoreWork 路径保持原提示，
     ///   收尾仲裁路径保持放行，保证不会因 judge 故障而阻塞或拖住 Agent Loop。
     pub(super) async fn goal_gate_check(&mut self, content: &str) -> GoalGateVerdict {
+        // 确定性门禁：有未回读的系统变更时先补验证，不进入 LLM judge。
+        // 达到反应上限后放行，避免回读命令不可用时无限循环。
+        if self.state.goal_gate_react_count < MAX_GOAL_REACT {
+            if let Some(hint) = self.unverified_system_mutation_hint() {
+                self.state.goal_gate_react_count += 1;
+                return GoalGateVerdict::NeedsMoreWork(hint);
+            }
+        }
         let verdict = self.goal_gate_heuristic_check(content).await;
         match verdict {
             // 启发式拿不准：显式配置了 judge 模型时才评审（保持原语义）

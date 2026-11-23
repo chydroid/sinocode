@@ -1282,6 +1282,12 @@ impl AgentLoop {
     /// 但会跳过 few-shot 示例（name=="fewshot"）、工具结果（`[工具结果]` 前缀）与
     /// 注入的系统提示，避免把 SINOCODE.md 等项目上下文误当作任务目标。
     pub(crate) fn effective_task_goal(&self) -> String {
+        // 根目标优先：后续情绪/元反馈消息不得覆盖"原始用户任务目标"。
+        if let Some(root) = &self.root_goal {
+            if !root.trim().is_empty() {
+                return root.clone();
+            }
+        }
         if !self.task_goal.is_empty() {
             return self.task_goal.clone();
         }
@@ -1300,6 +1306,7 @@ impl AgentLoop {
                     && !t.starts_with("=== 原始用户任务目标 ===")
                     && !t.starts_with("<system-reminder>")
                     && !t.contains("# SINOCODE")
+                    && !crate::agent::heuristics::is_meta_feedback_message(t)
             })
             .map(|c| truncate_str(c.as_str(), 600))
             .unwrap_or_default()
@@ -1327,18 +1334,43 @@ impl AgentLoop {
     /// 不再扫描消息历史——历史中首个 user 消息可能是 few-shot 示例或注入的项目上下文
     /// （如 SINOCODE.md），会被误当作任务目标，导致压缩后总结与任务无关。
     pub(crate) fn generate_progress_summary(&self) -> String {
+        // GUI 每轮重建 AgentLoop 会把 per-turn 计数器清零（会话 B 实证 0/200、0 次）。
+        // 不能因此让摘要谎报"什么都没做"：优先用历史消息回推，token 用进程级累计。
+        let historical_tool_calls: u64 = self
+            .messages
+            .iter()
+            .filter_map(|m| m.tool_calls.as_ref())
+            .map(|calls| calls.len() as u64)
+            .sum();
+        let effective_tool_calls = self.state.tool_call_count.max(historical_tool_calls);
+        let historical_iterations = self
+            .messages
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .count();
+        let effective_iterations = self.state.iteration.max(historical_iterations);
+        let (in_tokens, out_tokens) = self
+            .session_id
+            .as_deref()
+            .and_then(crate::session_metrics::snapshot)
+            .map(|m| (m.cumulative_total_tokens, m.cumulative_output_tokens))
+            .unwrap_or((
+                self.state.total_input_tokens,
+                self.state.total_output_tokens,
+            ));
+
         let mut summary = String::new();
         summary.push_str("# 任务进度摘要（Checkpoint Rebuild）\n\n");
         summary.push_str(&format!(
             "> 系统在上下文压缩时自动生成，用于保留任务上下文。\n\
-             > 迭代进度: {}/{}\n\
-             > 工具调用次数: {}\n\
-             > Token 使用: input={}, output={}\n\n",
-            self.state.iteration,
+             > 本会话累计迭代: {}/{}\n\
+             > 本会话累计工具调用次数: {}\n\
+             > 本会话累计 Token: input={}, output={}\n\n",
+            effective_iterations,
             self.config.max_iterations,
-            self.state.tool_call_count,
-            self.state.total_input_tokens,
-            self.state.total_output_tokens
+            effective_tool_calls,
+            in_tokens,
+            out_tokens
         ));
 
         // 1. 任务目标：优先权威字段，回退到扫描历史（跳过 few-shot / 工具结果）
@@ -1973,7 +2005,7 @@ impl AgentLoop {
             // 引擎注入的压缩续行提示（user_injected：进 prompt 但不渲染成用户气泡）
             self.messages
                 .push(ChatMessage::user_injected(forced_continue_msg));
-            self.state.compaction_tolerance_remaining = if already_concluded { 0 } else { 3 };
+            self.state.compaction_tolerance_remaining = if already_concluded { 0 } else { 1 };
             self.stop_reminder_injected = false;
 
             // 压缩完成，回到 BuildingPrompt
@@ -2254,7 +2286,7 @@ impl AgentLoop {
         // 这解决了"压缩后 LLM 返回纯文本总结 → stop_reminder 给 1 次自省机会 →
         // 第二次还是纯文本就 break"的问题。
         // 已收尾时容忍归零：结论-压缩-结论循环的根因就是这 3 次强制续行。
-        self.state.compaction_tolerance_remaining = if already_concluded { 0 } else { 3 };
+        self.state.compaction_tolerance_remaining = if already_concluded { 0 } else { 1 };
 
         // 重置停止提醒标志，让 should_continue 逻辑可以再次生效
         self.stop_reminder_injected = false;

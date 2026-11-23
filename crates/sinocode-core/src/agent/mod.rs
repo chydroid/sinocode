@@ -2709,6 +2709,22 @@ struct PendingFailedMutation {
     error: String,
 }
 
+/// 一次运行内的系统变更台账条目。
+///
+/// 来源：`run_command` 成功且 `classify_system_mutation` 认出的 Windows 系统变更。
+/// 运行时字段，不进 `AgentLoopState` 快照：GUI 每轮用户消息都会重建 AgentLoop，
+/// 而回读门禁针对的是"本轮刚改完就宣称完成"，跨轮保留反而会误伤。
+#[derive(Debug, Clone)]
+struct SystemMutation {
+    seq: u64,
+    kind: String,
+    target: String,
+    expect: Option<String>,
+    verified: bool,
+    needs_reboot: bool,
+    command: String,
+}
+
 pub struct AgentLoop {
     /// 当前执行状态
     state: AgentLoopState,
@@ -2877,6 +2893,11 @@ pub struct AgentLoop {
     /// 误取 few-shot 示例或注入的项目上下文（如 SINOCODE.md）当作"原始任务目标"，
     /// 从而导致压缩后模型无端输出与任务无关的总结（用户报告的"压缩后立即结束任务"）。
     task_goal: String,
+
+    /// 会话根目标：只在首条实质用户消息写入，情绪/元反馈不能覆盖。
+    ///
+    /// 运行时字段（不进会话快照）；GUI 每轮重建引擎时由 `run_turn` 从历史重新解析。
+    root_goal: Option<String>,
 
     /// 扩展思考配置
     extended_thinking: ExtendedThinkingConfig,
@@ -3256,6 +3277,10 @@ pub struct AgentLoop {
     /// 同目标写成功即清除；收尾时若仍非空且模型声称完成，Goal Gate 拦回循环。
     /// 参数推不出路径时退化为 `"{tool_name}\u{0}"` 键，保证空参数调用同样留痕。
     pending_failed_mutations: std::collections::HashMap<String, PendingFailedMutation>,
+
+    /// 系统变更台账（运行时，见 `SystemMutation` 注释）
+    system_mutations: Vec<SystemMutation>,
+    system_mutation_seq: u64,
 }
 
 impl Drop for AgentLoop {

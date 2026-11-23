@@ -846,6 +846,21 @@ fn test_resolve_path_relative() {
 }
 
 #[test]
+fn test_resolve_path_dot_with_dot_working_dir() {
+    // GUI 未配置 project_root 时 working_dir 回退 "."；
+    // normalize_path(".") 会丢弃 CurDir 变成空路径，不能再给调用方空串。
+    let context = ToolContext {
+        working_dir: ".".to_string(),
+        ..Default::default()
+    };
+    let resolved = resolve_path(".", &context).expect("点路径必须可解析");
+    assert!(
+        !resolved.as_os_str().is_empty(),
+        "解析结果不能是空路径（会导致 list_directory 报 无法访问路径 ''）"
+    );
+}
+
+#[test]
 fn test_resolve_path_absolute_rejected() {
     let context = ToolContext {
         working_dir: "/home/user/project".to_string(),

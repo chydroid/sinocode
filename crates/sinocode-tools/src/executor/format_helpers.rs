@@ -703,8 +703,15 @@ pub(crate) fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult
         )));
     }
 
-    let full_path = normalize_path(&working_dir.join(path));
+    let mut full_path = normalize_path(&working_dir.join(path));
     let root_normalized = normalize_path(&working_dir);
+    // normalize_path 会丢弃 CurDir：`working_dir="."` + `path="."` 会得到空路径，
+    // 导致 list_directory 报 `无法访问路径 ''`（会话 B 事件日志实证）。
+    // 只把空结果回退为 "."，不改动 root_normalized 的既有语义
+    // （空根在 path_lexically_within 里是"真空真"的兜底，不能被替换成绝对 cwd）。
+    if full_path.as_os_str().is_empty() {
+        full_path = PathBuf::from(".");
+    }
 
     // 验证解析后的路径仍在工作目录内
     if !path_lexically_within(&full_path, &root_normalized) {

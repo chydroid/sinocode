@@ -17,6 +17,69 @@ use super::*;
 // CLI 的剩余调用终止与轨迹记录）。新增检查只需改这里，不再需要同步两份代码。
 
 impl AgentLoop {
+    /// 记录一条系统变更到台账（唯一入口：`record_tool_outcome` 的成功分支）。
+    pub(crate) fn record_system_mutation(&mut self, command: &str) {
+        let Some(intent) = sinocode_tools::executor::classify_system_mutation(command) else {
+            return;
+        };
+        self.system_mutation_seq += 1;
+        debug!(
+            "系统变更台账 #{} [{}] {} <- {}",
+            self.system_mutation_seq, intent.kind, intent.target, command
+        );
+        self.system_mutations.push(SystemMutation {
+            seq: self.system_mutation_seq,
+            kind: intent.kind,
+            target: intent.target,
+            expect: intent.expect,
+            verified: false,
+            needs_reboot: intent.needs_reboot,
+            command: command.to_string(),
+        });
+    }
+
+    /// 把后续成功的只读回读命令标记为对应变更的验证。
+    pub(crate) fn mark_system_mutation_verified(
+        &mut self,
+        args: &serde_json::Value,
+        content: &str,
+    ) {
+        let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let lower = command.to_lowercase();
+        let is_readback = lower.contains("get-itemproperty")
+            || lower.contains("reg query")
+            || lower.contains("bcdedit /enum")
+            || lower.contains("cmdkey /list")
+            || lower.contains("get-ciminstance")
+            || lower.contains("sc qc");
+        if !is_readback {
+            return;
+        }
+        for m in self.system_mutations.iter_mut().filter(|m| !m.verified) {
+            let target_lower = m.target.to_lowercase();
+            let leaf = m
+                .target
+                .rsplit('\\')
+                .next()
+                .unwrap_or(&m.target)
+                .to_lowercase();
+            // 回读命令常用 `(Get-ItemProperty 'HKLM:\...\Lsa').LsaCfgFlags` 这种形态，
+            // 不会原样包含完整 target，因此同时接受"末段（值名/键名）"匹配。
+            if !lower.contains(&target_lower) && (leaf.len() < 3 || !lower.contains(&leaf)) {
+                continue;
+            }
+            if let Some(expect) = &m.expect {
+                if !content.contains(expect) {
+                    continue;
+                }
+            }
+            m.verified = true;
+            debug!("系统变更 #{} 已回读验证: {}", m.seq, m.target);
+        }
+    }
+
     /// GUI 主循环（`step_execute`）的工具后处理入口。
     ///
     /// 串行与并发分支共用；CLI 的 `process_tool_calls` 直接在 Phase 3 调用下文的
@@ -328,6 +391,12 @@ impl AgentLoop {
             // 写成功 → 清除同文件的写失败熔断记录
             self.clear_write_failures_after_mutation(tool_name, args);
             self.clear_pending_failed_mutations(tool_name, args);
+            // 系统变更台账：run_command 的结构化系统写入也必须留痕。
+            if tool_name == "run_command" {
+                if let Some(command) = args.get("command").and_then(|v| v.as_str()) {
+                    self.record_system_mutation(command);
+                }
+            }
             self.record_write_success(tool_name, args);
             crate::tool_cooldown::record_success(tool_name);
             // I4：记录本轮已成功执行的只读调用（供后续同参数调用复用）
@@ -665,6 +734,10 @@ impl AgentLoop {
         content: &str,
         duration_ms: u64,
     ) {
+        // 系统变更台账：成功的只读回读命令标记对应变更为已验证。
+        if success && tool_name == "run_command" {
+            self.mark_system_mutation_verified(args, content);
+        }
         // E3: 工具 Token 成本审计
         self.record_tool_token_usage(tool_name, &tc.function.arguments, content);
 

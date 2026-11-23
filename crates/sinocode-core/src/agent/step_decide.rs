@@ -809,10 +809,14 @@ impl AgentLoop {
         // 「模型已把待办全部标记完成」才认为任务做完。
         let (_pending, _in_progress, completed_todos, total_todos) =
             self.extract_todo_write_status();
-        let task_fully_done = total_todos > 0 && completed_todos >= total_todos;
+        // 只有"有具体未完成证据"才强制续行：todo 仍有 pending/in_progress，
+        // 或存在未修复的写失败。旧逻辑用 `!task_fully_done`，
+        // 在模型从未调用 todo_write 时恒为 true → 无条件续行 3 次（会话 B 实证）。
+        let has_pending_work = (total_todos > 0 && completed_todos < total_todos)
+            || self.unresolved_mutation_reason().is_some();
         if classification == StepClassification::Final
             && self.state.compaction_tolerance_remaining > 0
-            && !task_fully_done
+            && has_pending_work
             // 2026-11-07 实测：模型已给出 <summary-start> 最终结论却被"压缩后
             // 继续任务"拖回循环 3+ 轮（结论-压缩-结论，重复验证烧 token）。
             // 最后一条 assistant 已是结论块时不再强制续行，走正常停止路径。

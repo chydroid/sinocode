@@ -1364,7 +1364,9 @@ impl ToolRegistry {
                     "cwd": {"type": "string", "description": "工作目录"},
                     "timeout_ms": {"type": "integer", "description": "前台执行时限（毫秒）。注意：到点后命令被转入后台继续运行、进程不终止，系统每 60 秒自动检查进度直到结束。长任务（编译/装依赖/跑测试）建议省略用默认值或显式设大（如 600000）。"},
                     "run_in_background": {"type": "boolean", "description": "后台运行，返回进程 ID", "default": false},
-                    "timeout_to_background": {"type": "boolean", "description": "超时后自动转后台", "default": false}
+                    "timeout_to_background": {"type": "boolean", "description": "超时后自动转后台", "default": false},
+                    "verify": {"type": "string", "description": "可选的只读回读命令；主命令成功后自动执行，与 expect 比对"},
+                    "expect": {"type": "string", "description": "verify 输出应包含的子串；不匹配则本次调用判为失败"}
                 },
                 "required": ["command"]
             }))
