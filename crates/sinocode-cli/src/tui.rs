@@ -4827,17 +4827,18 @@ fn pop_keyboard_enhancement() {
 }
 
 // =============================================================================
-// 输入光标形状（DECSCUSR）：默认竖线光标太细，改成占满字符格的方块光标
+// 输入光标形状（DECSCUSR）：细竖线光标，接近普通插入光标
 // =============================================================================
-// 2026-11-16 用户反馈：输入光标的竖线宽度太小，要设置成现在宽度约 5 倍。
-// 终端原生光标宽度不可调（DECSCUSR 只有竖线/方块/下划线三种形状），方块光标
-// 占满一个字符格，视觉宽度约为细竖线的 5 倍，且以反显方式盖住字符、不遮挡
-// 输入内容——这是终端里唯一能做到「更宽」的原生能力。
+// 2026-11-16 曾按用户要求改成占满字符格的方块光标（Ps=1），但 2026-11-24 用户
+// 反馈方块「太宽、像改写模式」，要求改回细光标、比普通插入光标略清晰即可。
+// 终端原生光标宽度不可调（DECSCUSR 只有竖线/下划线/方块三档，没有中间宽度），
+// 因此用「闪烁细竖线」（Ps=5）这一档——它就是现代终端标准的插入光标形状，
+// 视觉上足够细、不会再用反显方块盖住字符，读作插入而非改写。
 //
 // 与 keyboard enhancement 同款 best-effort：现代终端（Windows Terminal /
 // iTerm2 / kitty / xterm）识别 DECSCUSR，老控制台忽略未知序列，两者都无副作用。
 // 退出 / 挂起 / panic 时恢复用户默认形状，避免污染 shell。
-const CURSOR_BLOCK_ANSI: &str = "\x1b[1 q"; // 闪烁方块（DECSCUSR Ps=1）
+const CURSOR_THIN_ANSI: &str = "\x1b[5 q"; // 闪烁细竖线（DECSCUSR Ps=5，标准插入光标）
 const CURSOR_DEFAULT_ANSI: &str = "\x1b[0 q"; // 恢复默认用户形状
 
 /// 最佳努力地写光标形状序列（失败只记 debug，绝不 panic / 向上抛）
@@ -4847,11 +4848,11 @@ fn write_cursor_ansi(writer: &mut impl std::io::Write, bytes: &[u8]) {
     }
 }
 
-fn push_block_cursor() {
-    write_cursor_ansi(&mut io::stdout(), CURSOR_BLOCK_ANSI.as_bytes());
+fn push_thin_cursor() {
+    write_cursor_ansi(&mut io::stdout(), CURSOR_THIN_ANSI.as_bytes());
 }
 
-fn pop_block_cursor() {
+fn pop_thin_cursor() {
     write_cursor_ansi(&mut io::stdout(), CURSOR_DEFAULT_ANSI.as_bytes());
 }
 
@@ -4860,8 +4861,8 @@ fn suspend_terminal() -> anyhow::Result<()> {
     // 交出终端前清掉进度环/标签状态，避免编辑器期间卡在「working」
     clear_program_status();
     pop_keyboard_enhancement();
-    // 外部编辑器接管终端：把光标形状还给用户默认值，避免编辑器里也出现方块
-    pop_block_cursor();
+    // 外部编辑器接管终端：把光标形状还给用户默认值，避免编辑器里也出现细竖线
+    pop_thin_cursor();
     execute!(
         io::stdout(),
         LeaveAlternateScreen,
@@ -4882,8 +4883,8 @@ fn resume_terminal() -> anyhow::Result<()> {
         EnableMouseCapture,
     )?;
     push_keyboard_enhancement();
-    // 编辑器可能改过光标形状；回到 TUI 重新设成方块
-    push_block_cursor();
+    // 编辑器可能改过光标形状；回到 TUI 重新设成细竖线
+    push_thin_cursor();
     Ok(())
 }
 
@@ -5051,8 +5052,8 @@ impl TerminalGuard {
             EnableMouseCapture,
         )?;
         push_keyboard_enhancement();
-        // 输入光标：默认竖线太细，改方块（DECSCUSR best-effort，见上方常量注释）
-        push_block_cursor();
+        // 输入光标：设成细竖线/插入光标（DECSCUSR best-effort，见上方常量注释）
+        push_thin_cursor();
         Ok(Self)
     }
 }
@@ -5063,7 +5064,7 @@ impl Drop for TerminalGuard {
         // 退出备用屏后丢弃 OSC）；与 panic hook 的清理同源
         clear_program_status();
         pop_keyboard_enhancement();
-        pop_block_cursor();
+        pop_thin_cursor();
         // 恢复终端状态（顺序与 init 相反，鼠标捕获最后关闭）
         execute!(
             io::stdout(),
@@ -5142,7 +5143,7 @@ pub async fn run_tui(
             // 崩溃时先把进度环/标签状态清掉，再恢复终端（否则卡在 working）
             clear_program_status();
             pop_keyboard_enhancement();
-            pop_block_cursor();
+            pop_thin_cursor();
             let _ = crossterm::execute!(
                 std::io::stdout(),
                 crossterm::terminal::LeaveAlternateScreen,

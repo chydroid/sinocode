@@ -302,28 +302,24 @@ fn render_title_bar(f: &mut Frame, area: Rect, app: &App) {
         .unwrap_or_else(|| app.project_dir.to_string_lossy().into_owned());
 
     let title = Line::from(vec![
-        // 标题栏/快捷键栏是固定不动的信息条：终端不能逐行改字号，这里用
-        // 「去粗体 + DIM」把视觉权重压到比正文小一号的水平，正文保持原样。
-        Span::styled(
-            " SinoCode",
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM),
-        ),
+        // 标题栏/快捷键栏是固定信息条：终端不能逐行改字号。此前用 DIM 压暗，
+        // 但 DIM 在部分终端会把字渲得发虚（用户反馈「模糊」）；改为正常强度 +
+        // Gray 次要色，既要清爽又保证清晰可读。
+        Span::styled(" SinoCode", Style::default().fg(Color::Cyan)),
         Span::styled(
             format!(" v{}", env!("CARGO_PKG_VERSION")),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(Color::Gray),
         ),
         Span::raw(" │ "),
         Span::styled(&app.model_name, Style::default().fg(Color::Yellow)),
         Span::raw(" │ "),
         Span::styled(
             mode_str,
-            Style::default()
-                .fg(if app.plan_mode {
-                    Color::Magenta
-                } else {
-                    Color::Green
-                })
-                .add_modifier(Modifier::DIM),
+            Style::default().fg(if app.plan_mode {
+                Color::Magenta
+            } else {
+                Color::Green
+            }),
         ),
         Span::raw(" │ "),
         Span::styled(
@@ -336,7 +332,7 @@ fn render_title_bar(f: &mut Frame, area: Rect, app: &App) {
             }),
         ),
         Span::raw(" │ "),
-        Span::styled(project_label, Style::default().fg(Color::DarkGray)),
+        Span::styled(project_label, Style::default().fg(Color::Gray)),
     ]);
     // git 分支（启动时从 .git/HEAD 读一次）：Pi 的 footer 也带 branch
     let title = if let Some(branch) = &app.git_branch {
@@ -344,20 +340,15 @@ fn render_title_bar(f: &mut Frame, area: Rect, app: &App) {
         spans.push(Span::raw(" ⎇ "));
         spans.push(Span::styled(
             branch.clone(),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(Color::Gray),
         ));
         Line::from(spans)
     } else {
         title
     };
 
-    // 整条标题栏统一压暗（span 自带的前景色/修饰在此之上叠加）
-    let paragraph = Paragraph::new(title).style(
-        Style::default()
-            .fg(Color::White)
-            .add_modifier(Modifier::DIM),
-    );
-    f.render_widget(paragraph, area);
+    // 不再整条 DIM：DIM 在部分终端把文字渲得发虚，正常强度更清晰。
+    f.render_widget(Paragraph::new(title), area);
 }
 
 /// 可见窗口的物理行区间 `[start, end)`（纯函数，便于单测长历史偏移）
@@ -1383,9 +1374,9 @@ fn render_shortcut_bar(f: &mut Frame, area: Rect, app: &App) {
         None => shortcut_bar_text(app),
     };
 
-    let dim = Style::default()
-        .fg(Color::DarkGray)
-        .add_modifier(Modifier::DIM);
+    // 此前用 DarkGray + DIM，在部分终端把快捷键渲得发虚；改 Gray 正常强度，
+    // 清晰可读又不过分抢正文视线。
+    let faint = Style::default().fg(Color::Gray);
     // 新版本提示固定在本行最右端，放不下（窄终端）时整段让位。
     // 2026-11-17：打开期间自动装好（staging 完成）优先显示「已装·重启可应用」
     // （绿色）；仅「可用」提示（自动安装失败的回退态）保持旧样（青色）。
@@ -1404,12 +1395,12 @@ fn render_shortcut_bar(f: &mut Frame, area: Rect, app: &App) {
             let right_w = UnicodeWidthStr::width(right.as_str());
             let pad = (area.width as usize).saturating_sub(left_w + right_w);
             Line::from(vec![
-                Span::styled(shortcuts, dim),
+                Span::styled(shortcuts, faint),
                 Span::raw(" ".repeat(pad)),
                 Span::styled(right, Style::default().fg(color)),
             ])
         }
-        _ => Line::from(Span::styled(shortcuts, dim)),
+        _ => Line::from(Span::styled(shortcuts, faint)),
     };
     f.render_widget(Paragraph::new(line), area);
 }

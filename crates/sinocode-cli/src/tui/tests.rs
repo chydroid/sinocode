@@ -5674,23 +5674,23 @@ fn keyboard_enhancement_ansi_bytes_match_crossterm() {
 }
 
 // =============================================================================
-// 输入光标形状（DECSCUSR）：方块光标 best-effort，退出恢复默认
+// 输入光标形状（DECSCUSR）：细竖线光标 best-effort，退出恢复默认
 // =============================================================================
 
 /// 光标形状序列失败同样必须吞掉：旧控制台不支持 DECSCUSR，
-/// 不能让「光标变宽」这条纯增强把启动/退出路径拖垮。
+/// 不能让「设置光标形状」这条纯增强把启动/退出路径拖垮。
 #[test]
-fn block_cursor_write_is_best_effort_on_unsupported_terminal() {
+fn thin_cursor_write_is_best_effort_on_unsupported_terminal() {
     let mut w = FailingWriter;
-    write_cursor_ansi(&mut w, CURSOR_BLOCK_ANSI.as_bytes());
+    write_cursor_ansi(&mut w, CURSOR_THIN_ANSI.as_bytes());
     write_cursor_ansi(&mut w, CURSOR_DEFAULT_ANSI.as_bytes());
 }
 
-/// 钉住 DECSCUSR 字节：`ESC [ 1 SP q` = 方块（宽度约为细竖线的 5 倍），
+/// 钉住 DECSCUSR 字节：`ESC [ 5 SP q` = 闪烁细竖线（标准插入光标），
 /// `ESC [ 0 SP q` = 恢复用户默认形状。改常量等于改可见行为，必须留痕。
 #[test]
-fn block_cursor_ansi_bytes_are_decscusr_block_and_default() {
-    assert_eq!(CURSOR_BLOCK_ANSI.as_bytes(), b"\x1b[1 q");
+fn thin_cursor_ansi_bytes_are_decscusr_bar_and_default() {
+    assert_eq!(CURSOR_THIN_ANSI.as_bytes(), b"\x1b[5 q");
     assert_eq!(CURSOR_DEFAULT_ANSI.as_bytes(), b"\x1b[0 q");
 }
 
