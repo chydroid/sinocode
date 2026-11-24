@@ -244,7 +244,7 @@ if ($SkipChecks) {
 #   2) 跑 scripts\sync-version.ps1 同步 tauri.conf.json / package.json / README 徽章
 #      （sync-version.ps1 不覆盖 gui\package-lock.json）
 #   3) 单独按精确旧版本号替换 package-lock.json（顶层 + packages[""] 两处）
-#   4) 复核四处一致，不一致即中止
+#   4) 复核五处一致（含中英文 README），不一致即中止
 $cargoRaw = [System.IO.File]::ReadAllText((Join-Path $repoRoot "Cargo.toml"), [System.Text.Encoding]::UTF8)
 $cargoVer = [regex]::Match($cargoRaw, '(?s)\[workspace\.package\].*?version\s*=\s*"([^"]+)"').Groups[1].Value
 if (-not $cargoVer) { Die "Cargo.toml 缺少 [workspace.package].version" }
@@ -291,15 +291,16 @@ if ($WhatIf) {
     [System.IO.File]::WriteAllText($lockPath, $newLock, (New-Object System.Text.UTF8Encoding($false)))
     Ok "gui\package-lock.json 已同步为 $Version"
   }
-  # 复核四处一致
+  # 复核五处一致（README.md 英文 / README.zh-CN.md 中文）
   $chk1 = [regex]::Match([System.IO.File]::ReadAllText((Join-Path $repoRoot "Cargo.toml"), [System.Text.Encoding]::UTF8), '(?s)\[workspace\.package\].*?version\s*=\s*"([^"]+)"').Groups[1].Value
   $chk2 = [regex]::Match([System.IO.File]::ReadAllText((Join-Path $repoRoot "gui\src-tauri\tauri.conf.json"), [System.Text.Encoding]::UTF8), '"version"\s*:\s*"([^"]+)"').Groups[1].Value
   $chk3 = [regex]::Match([System.IO.File]::ReadAllText((Join-Path $repoRoot "gui\package.json"), [System.Text.Encoding]::UTF8), '"version"\s*:\s*"([^"]+)"').Groups[1].Value
-  $chk4 = [regex]::Match([System.IO.File]::ReadAllText((Join-Path $repoRoot "README.md"), [System.Text.Encoding]::UTF8), '当前版本\s*`([^`]+)`').Groups[1].Value
-  if ($chk1 -ne $Version -or $chk2 -ne $Version -or $chk3 -ne $Version -or $chk4 -ne $Version) {
-    Die "版本同步后仍不一致：Cargo=$chk1 tauri=$chk2 pkg=$chk3 README=$chk4（应为 $Version）"
+  $chk4 = [regex]::Match([System.IO.File]::ReadAllText((Join-Path $repoRoot "README.md"), [System.Text.Encoding]::UTF8), '(?:当前版本|Current version)\s*`([^`]+)`').Groups[1].Value
+  $chk5 = [regex]::Match([System.IO.File]::ReadAllText((Join-Path $repoRoot "README.zh-CN.md"), [System.Text.Encoding]::UTF8), '(?:当前版本|Current version)\s*`([^`]+)`').Groups[1].Value
+  if ($chk1 -ne $Version -or $chk2 -ne $Version -or $chk3 -ne $Version -or $chk4 -ne $Version -or $chk5 -ne $Version) {
+    Die "版本同步后仍不一致：Cargo=$chk1 tauri=$chk2 pkg=$chk3 README=$chk4 README.zh-CN=$chk5（应为 $Version）"
   }
-  Ok "版本四处一致（$Version）：Cargo.toml / tauri.conf.json / package.json / README"
+  Ok "版本五处一致（$Version）：Cargo.toml / tauri.conf.json / package.json / README.md / README.zh-CN.md"
 }
 
 # 改动文件清单（这些就是本次要提交的源文件；版本 bump 之后的清单才是准的）

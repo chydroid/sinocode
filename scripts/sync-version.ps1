@@ -1,7 +1,7 @@
 ﻿# =============================================================================
 # sync-version.ps1 - Single source of truth version sync (R32)
 # Reads version from root Cargo.toml [workspace.package].version,
-# syncs to tauri.conf.json / package.json / README.md
+# syncs to tauri.conf.json / package.json / README.md / README.zh-CN.md
 # Usage: .\scripts\sync-version.ps1
 # =============================================================================
 $ErrorActionPreference = "Stop"
@@ -45,18 +45,20 @@ function Sync-JsonVersion($filePath, $label) {
 
 function Sync-MdVersion($filePath, $label) {
     $md = [System.IO.File]::ReadAllText($filePath, [System.Text.Encoding]::UTF8)
-    $oldMatch = [regex]::Match($md, '当前版本 `([\d.]+)`')
+    # README.md 为英文（Current version），README.zh-CN.md 为中文（当前版本），两者都同步。
+    $oldMatch = [regex]::Match($md, '(当前版本|Current version) `([\d.]+)`')
     if (-not $oldMatch.Success) {
         Write-Warning ("  SKIP {0}: version pattern not found" -f $label)
         return
     }
-    $oldVer = $oldMatch.Groups[1].Value
+    $versionWord = $oldMatch.Groups[1].Value
+    $oldVer = $oldMatch.Groups[2].Value
     if ($oldVer -eq $VERSION) {
         Write-Output ("  OK   {0}: already {1}" -f $label, $VERSION)
         return
     }
-    $replacement = '当前版本 `' + $VERSION + '`'
-    $newMd = [regex]::Replace($md, '当前版本 `[\d.]+`', $replacement)
+    $replacement = $versionWord + ' `' + $VERSION + '`'
+    $newMd = [regex]::Replace($md, [regex]::Escape($versionWord) + ' `[\d.]+`', $replacement)
     [System.IO.File]::WriteAllText($filePath, $newMd, (New-Object System.Text.UTF8Encoding($false)))
     Write-Output ("  SYNC {0}: {1} -> {2}" -f $label, $oldVer, $VERSION)
 }
@@ -66,6 +68,7 @@ Write-Output "Sync targets:"
 Sync-JsonVersion (Join-Path $repoRoot "gui\src-tauri\tauri.conf.json") "tauri.conf.json"
 Sync-JsonVersion (Join-Path $repoRoot "gui\package.json") "package.json"
 Sync-MdVersion (Join-Path $repoRoot "README.md") "README.md"
+Sync-MdVersion (Join-Path $repoRoot "README.zh-CN.md") "README.zh-CN.md"
 
 Write-Output ""
 Write-Output ("Done. Single source: [workspace.package].version = `"" + $VERSION + "`"")
