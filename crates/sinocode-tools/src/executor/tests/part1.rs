@@ -1226,6 +1226,7 @@ async fn test_read_file_on_real_file_still_works_after_dir_guard() {
 ///
 /// 锁死分类函数本身 —— read_file 的目录前置判断已拦在前面，但其它读类工具
 /// 仍可能走到这里，函数级的错误分类要单独钉住。
+#[cfg(windows)]
 #[test]
 fn test_directory_eacces_is_not_treated_as_permission_denied() {
     let dir = tempfile::tempdir().unwrap();
@@ -2655,16 +2656,19 @@ fn test_path_lexically_within() {
     ));
     assert!(!super::path_lexically_within(Path::new("/"), root));
 
-    let root_w = Path::new("E:\\develop\\sinocode");
-    assert!(super::path_lexically_within(
-        Path::new("E:\\develop\\sinocode\\gui\\src\\App.tsx"),
-        root_w
-    ));
-    // Windows 大小写不敏感：SinoCode 应视为 sinocode
-    assert!(super::path_lexically_within(
-        Path::new("E:\\develop\\SinoCode"),
-        root_w
-    ));
+    #[cfg(windows)]
+    {
+        let root_w = Path::new("E:\\develop\\sinocode");
+        assert!(super::path_lexically_within(
+            Path::new("E:\\develop\\sinocode\\gui\\src\\App.tsx"),
+            root_w
+        ));
+        // Windows 大小写不敏感：SinoCode 应视为 sinocode
+        assert!(super::path_lexically_within(
+            Path::new("E:\\develop\\SinoCode"),
+            root_w
+        ));
+    }
 }
 
 /// `strip_prefix_compat` 必须与 `path_lexically_within` 同口径：
@@ -2690,14 +2694,17 @@ fn test_strip_prefix_compat_matches_within_semantics() {
     );
 
     // Windows 大小写不敏感：包含性为真时 strip 必须也成功
-    let root_w = Path::new("E:\\develop\\sinocode");
-    let full_w = Path::new("E:\\develop\\SinoCode\\gui\\src\\App.tsx");
-    assert!(super::path_lexically_within(full_w, root_w));
-    assert_eq!(
-        super::strip_prefix_compat(full_w, root_w),
-        Some(Path::new("gui/src/App.tsx").to_path_buf()),
-        "大小写不一致时 strip_prefix_compat 不应失去相对路径"
-    );
+    #[cfg(windows)]
+    {
+        let root_w = Path::new("E:\\develop\\sinocode");
+        let full_w = Path::new("E:\\develop\\SinoCode\\gui\\src\\App.tsx");
+        assert!(super::path_lexically_within(full_w, root_w));
+        assert_eq!(
+            super::strip_prefix_compat(full_w, root_w),
+            Some(Path::new("gui/src/App.tsx").to_path_buf()),
+            "大小写不一致时 strip_prefix_compat 不应失去相对路径"
+        );
+    }
 }
 
 // ── R13-DEEP-004 回归：空 root 的「空真」语义 ──

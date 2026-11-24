@@ -136,6 +136,19 @@ impl AgentLoop {
         )
     }
 
+    /// 当前上下文的完整计量快照（诊断/`/context` 用；不在每轮热路径调用）
+    ///
+    /// 与 `current_context_token_estimate` 同口径，额外给出每条消息的词法估算，
+    /// 让 `/context` 能指出最大消耗者；热路径仍只取总量，避免 Vec 分配。
+    pub fn measure_context(&self) -> crate::token_counter::TokenMeasurement {
+        let overhead = Self::injected_prefix_tokens(&self.messages);
+        crate::token_counter::measure_context(
+            &self.messages,
+            self.state.token_anchor.as_ref(),
+            overhead,
+        )
+    }
+
     /// v1.0.414：前缀发生结构性变更（压缩成功 / message_rewind / 历史重建）
     /// 后失效 token 锚点；指纹失配本身是第二道保险，这里宁错杀。
     pub(super) fn invalidate_token_anchor(&mut self) {

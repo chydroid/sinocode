@@ -184,11 +184,11 @@ async fn test_search_files_invalid_regex() {
 /// v1.0.448 新增 memory_search / memory_save 延迟工具 → 延迟池 9 个；
 /// v1.0.492 把 write_file / list_directory 也移入延迟池 → 活跃核心集 5 个、延迟池 11 个。
 /// 2026-11-23 新增 job_list / job_output / job_kill → 延迟池 14 个。
-/// 2026-11-24 新增 read_attachment 与 4 个子代理控制工具 → 延迟池 19 个。
+/// 2026-11-24 新增 read_attachment、4 个子代理控制工具与 3 个目标工具 → 延迟池 22 个。
 ///
 /// 判定点：
 /// - 活跃核心集 = 5（count 不含延迟池）
-/// - 延迟池 = 19
+/// - 延迟池 = 22
 /// - 关键工具（无论活跃还是延迟）都已注册，可用 registry.get 取到
 /// - 真正删除过的工具名（grep_search / delete_file / check_command …）任何池都不在
 #[test]
@@ -202,14 +202,14 @@ fn test_all_builtin_tools_registered() {
         "活跃核心工具应为 5 个，实际 {}",
         registry.count()
     );
-    // 延迟池 19 个（v1.0.448 加入 memory_search / memory_save，
+    // 延迟池 22 个（v1.0.448 加入 memory_search / memory_save，
     // v1.0.492 加入 write_file / list_directory，
     // 2026-11-23 加入 job_list / job_output / job_kill，
-    // 2026-11-24 加入 read_attachment 与 4 个子代理控制工具）
+    // 2026-11-24 加入 read_attachment、4 个子代理控制工具与 3 个目标工具）
     assert_eq!(
         registry.deferred_catalog().len(),
-        19,
-        "延迟工具应为 19 个，实际 {}",
+        22,
+        "延迟工具应为 22 个，实际 {}",
         registry.deferred_catalog().len()
     );
 
@@ -247,6 +247,9 @@ fn test_all_builtin_tools_registered() {
         "send_message",
         "wait_agent",
         "interrupt_agent",
+        "create_goal",
+        "get_goal",
+        "update_goal",
     ] {
         assert!(
             registered.iter().any(|n| n == expected),

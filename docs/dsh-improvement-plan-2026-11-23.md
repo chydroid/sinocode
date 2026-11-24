@@ -46,9 +46,9 @@
 
 | ID | 任务 | 落点 | 验收 |
 |---|---|---|---|
-| P2-1 | `exit_plan_mode` / goal / schedule 工具 | core 元工具 + 配置 | 计划模式可由模型退出并经用户确认 |
+| P2-1 | `exit_plan_mode` / goal / schedule 工具 | core 元工具 + 配置 | goal 3 工具已落地；`exit_plan_mode` 需宿主可批准 UI、schedule 需常驻调度器，均暂缓（强行接线会成死代码） | ✅ 部分 |
 | P2-2 | 交付物 `present` + worktree 工具 | tools + GUI | 交付物卡片可打开源文件 |
-| P2-3 | token surface 计量（节点定价 + usage 锚点） | `token_counter.rs` | 压缩触发按节点精确计价 |
+| P2-3 | token surface 计量（节点定价 + usage 锚点） | `token_counter.rs`、CLI/GUI `/context` | `measure_context` 与热路径同口径并给出每条消息价格；两个宿主共用 | ✅ |
 | P2-4 | 会话级审批策略持久化 | `session` + `guard` | 重启后策略保留 |
 | P2-5 | GUI 作业/计划/日程面板 | `gui/src/components` | 与 CLI 同数据 |
 | P2-6 | 会话渲染注册式节点 | `ChatPanel.tsx` 拆分 | 新工具卡不改核心 |
@@ -316,17 +316,19 @@ cargo test -p sinocode-core --lib agent::tests::replay   3 passed（6 个夹具�
 
 ### 9.2 门禁
 
-CI 新增 `Coverage (sandbox)`：
+CI 新增 `Coverage (sandbox + tools)`：
 
 ```yaml
 env:
   RUSTUP_TOOLCHAIN: stable-x86_64-unknown-linux-gnu
   RUSTFLAGS: ""
 run: cargo llvm-cov --target x86_64-unknown-linux-gnu -p sinocode-sandbox --summary-only --fail-under-lines 80
+run: cargo llvm-cov --target x86_64-unknown-linux-gnu -p sinocode-tools --summary-only --fail-under-lines 70
 ```
 
 必须显式覆盖仓库 `.cargo/config.toml` 的 Windows 默认 target 与 `crt-static`。
-门槛 80% 相对基线留 4.87 个百分点余量；后续按 crate 扩围再提高。
+`sandbox` 基线 84.87%（门槛 80%）、`tools` 基线 72.66%（门槛 70%），各留约 3-5pp 余量；
+后续按 crate 扩围再提高。
 
 ### 9.3 顺带修掉的跨平台缺陷
 
@@ -342,9 +344,11 @@ run: cargo llvm-cov --target x86_64-unknown-linux-gnu -p sinocode-sandbox --summ
 
 ### 9.4 边界
 
-- 目前只覆盖 `sinocode-sandbox`；`sinocode-tools`/`sinocode-core` 代码量大、构建重，
-  待基线测出后分批加入。
+- 目前覆盖 `sinocode-sandbox`（80%）与 `sinocode-tools`（70%）；`sinocode-core` 代码量最大、
+  构建最重，待单独测出基线后加入。
 - 覆盖率只证明「行被执行」，不证明行为正确；与 §7 的重放快照互补。
+- 本次扩围顺带修掉了 `sinocode-tools` 在 Linux 上的 11 个测试问题（3 个调用已删除 API +
+  8 个把 Windows 路径/权限语义写成跨平台断言），Ubuntu CI 现在可跑。
 
 ## 10. 第五阶段：附件仓库与恢复闭环
 
@@ -411,7 +415,47 @@ cargo test -p sinocode-tools --lib registry          42 passed
 测试覆盖：未知 id/空消息拒绝、收件箱投递与一次性取走、非活跃 id 的 wait 立即返回、
 已完成 id 的 cancel 报错、未启用 SubagentManager 时 4 个工具优雅失败。
 
-## 12. 回滚
+## 12. 第七阶段：目标工具与 token 计量
+
+### 12.1 目标工具（复用 `/goal` 与 Goal Gate）
+
+| 工具 | 行为 |
+|---|---|
+| `get_goal` | 返回 `root_goal` + `GoalCondition`（描述/成功条件/完成状态） |
+| `create_goal` | 已有目标时拒绝；否则写 root_goal + `GoalCondition::custom` |
+| `update_goal` | 改描述/条件（省略字段保留原值），`clear=true` 等价 `/goal clear` |
+
+执行点在 AgentLoop（`agent/goal_tools.rs`），与 `memory_*`、子代理控制同一拦截链路；
+Goal Gate 的收尾仲裁直接消费这份条件，因此不是「只写不读」的展示字段。
+
+**为什么暂缓 `exit_plan_mode` / `schedule_*`**：
+
+- `exit_plan_mode` 必须由**用户**批准才能真正退出只读模式。现有批准入口只有 CLI
+  `/approve`，GUI 没有审批 UI；模型侧自行退出会削弱 Plan Mode 的安全语义。
+  做成「返回等待用户 /approve」的工具又没有任何宿主消费，属于死代码。
+- `schedule_*` 的 `TaskScheduler` 是 **REPL 进程私有**（GUI 明确文档说明没有常驻调度器）。
+  在 core 内再建一个调度器会与 REPL 重复执行；把 REPL 的句柄注入 AgentLoop 需要
+  跨 crate 重构，收益与风险不匹配。两者都留待独立立项。
+
+### 12.2 token 计量（`/context` 与压缩触发同源）
+
+- `token_counter::measure_context` 返回 `{ total, per_message, anchor_used }`；
+  `total` 与热路径 `estimate_context_tokens` 完全同口径（锚点优先、缺失回退词法）。
+- `AgentLoop::measure_context()` 提供当前会话快照；CLI `/context` 用它显示
+  当前估算、压缩阈值、计量口径与最大消耗的 3 条消息。
+- GUI `/context` 从 `字符数 / 3` 改为调用同一函数，两个宿主口径一致。
+- 热路径不调用 `measure_context`（避免每轮多次的 per-message Vec 分配）。
+
+### 12.3 验证
+
+```text
+cargo test -p sinocode-core --lib goal_tools_create_get_update_clear   1 passed
+cargo test -p sinocode-core --lib measure_context_matches_estimate     1 passed
+cargo test -p sinocode-tools --lib registry                            42 passed
+cargo check -p sinocode-cli / -p sinocode-gui                          通过
+```
+
+## 13. 回滚
 
 - 审批：删除 `ApprovalPhase`/`decided_by`/`approval_policy` 相关改动；旧日志因
   `serde(default)` 仍可读，无需迁移。

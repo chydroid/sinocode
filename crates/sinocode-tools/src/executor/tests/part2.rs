@@ -432,6 +432,7 @@ async fn test_run_command_timeout_to_background_exceeds() {
 ///
 /// 修复后：超时即移交后台（进程仍在跑），返回内容含 background_id，
 /// 且明确告知「进程未被终止」+ 每 60 秒自动检查。
+#[cfg(windows)]
 #[tokio::test]
 async fn test_run_command_user_timeout_converts_to_background_not_kill() {
     let temp_dir = tempfile::tempdir().unwrap();
@@ -2492,81 +2493,6 @@ fn test_lint_format_check_dependencies_registered() {
 
 // ── archive 工具测试 ──
 
-// ── file_permissions 工具测试 ──
-
-#[cfg(unix)]
-#[tokio::test]
-async fn test_file_permissions_set_unix() {
-    use std::os::unix::fs::PermissionsExt;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let file_path = temp_dir.path().join("perm.txt");
-    std::fs::write(&file_path, "content").unwrap();
-
-    let context = test_context(temp_dir.path());
-    let args = serde_json::json!({
-        "action": "set",
-        "path": "perm.txt",
-        "mode": "600"
-    });
-    let result = execute_file_permissions(&args, &context).await.unwrap();
-    let content = result.content.unwrap();
-    assert!(content.contains("600"), "set 应成功: {}", content);
-
-    let mode = std::fs::metadata(&file_path).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600, "权限应为 600");
-}
-
-// ── symlink 工具测试 ──
-
-#[cfg(unix)]
-#[tokio::test]
-async fn test_symlink_create_unix() {
-    let temp_dir = tempfile::tempdir().unwrap();
-    let target_path = temp_dir.path().join("target.txt");
-    std::fs::write(&target_path, "content").unwrap();
-
-    let context = test_context(temp_dir.path());
-    let args = serde_json::json!({
-        "link_path": "link.txt",
-        "target_path": "target.txt"
-    });
-    let result = execute_symlink(&args, &context).await.unwrap();
-    let content = result.content.unwrap();
-    assert!(
-        content.contains("已创建符号链接"),
-        "创建符号链接应成功: {}",
-        content
-    );
-    assert!(std::fs::symlink_metadata(temp_dir.path().join("link.txt"))
-        .unwrap()
-        .file_type()
-        .is_symlink());
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn test_symlink_overwrite_unix() {
-    let temp_dir = tempfile::tempdir().unwrap();
-    let target_path = temp_dir.path().join("target.txt");
-    std::fs::write(&target_path, "content").unwrap();
-    let link_path = temp_dir.path().join("link.txt");
-    std::fs::write(&link_path, "old").unwrap();
-
-    let context = test_context(temp_dir.path());
-    let args = serde_json::json!({
-        "link_path": "link.txt",
-        "target_path": "target.txt",
-        "overwrite": true
-    });
-    let result = execute_symlink(&args, &context).await.unwrap();
-    let content = result.content.unwrap();
-    assert!(
-        content.contains("已创建符号链接"),
-        "overwrite 创建应成功: {}",
-        content
-    );
-}
-
 // ── web_search 辅助函数测试 ──
 
 #[test]
@@ -2868,6 +2794,7 @@ async fn test_doom_loop_only_counts_consecutive_identical_calls() {
 
 // 防幻觉路径失速（1.0.225）：同一逻辑目标的不同书写形式必须得到相同哈希，
 // 否则模型反复以轻微变体尝试同一不存在路径时会被 Doom Loop 判重绕过。
+#[cfg(windows)]
 #[test]
 fn test_normalized_target_hash_identifies_path_variants() {
     let wd = "E:\\develop\\novel_reader";

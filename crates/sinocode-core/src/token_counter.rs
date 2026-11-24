@@ -474,23 +474,52 @@ pub fn estimate_context_tokens(
     anchor: Option<&ContextTokenAnchor>,
     current_injected_tokens: usize,
 ) -> usize {
+    measure_context(messages, anchor, current_injected_tokens).total
+}
+
+/// 一次上下文计量的完整快照（诊断/展示用，不进入热路径）
+///
+/// `total` 与 [`estimate_context_tokens`] 完全同口径（锚点优先，缺失回退全量）；
+/// `per_message` 是按消息的词法估算，用于 `/context` 找出最大消耗者。
+/// 热路径（每轮多次触发）仍只调用 `estimate_context_tokens`，避免这里为
+/// per-message 表付出一次 Vec 分配。
+#[derive(Debug, Clone, Default)]
+pub struct TokenMeasurement {
+    /// 与 `estimate_context_tokens` 一致的总量
+    pub total: usize,
+    /// 每条消息的词法估算（与 messages 平行）
+    pub per_message: Vec<usize>,
+    /// 是否走了真实 usage 锚点（而非全量词法回退）
+    pub anchor_used: bool,
+}
+
+/// 计算上下文计量快照
+pub fn measure_context(
+    messages: &[sinocode_models::types::ChatMessage],
+    anchor: Option<&ContextTokenAnchor>,
+    current_injected_tokens: usize,
+) -> TokenMeasurement {
+    let per_message: Vec<usize> = messages.iter().map(count_chat_message_tokens).collect();
+
     if let Some(a) = anchor {
         if let Some(idx) = messages
             .iter()
             .rposition(|m| m.role == "assistant" && MessageFingerprint::of(m) == a.assistant)
         {
-            let trailing: usize = messages[idx + 1..]
-                .iter()
-                .map(count_chat_message_tokens)
-                .sum();
-            return a.history_total_tokens + trailing + current_injected_tokens;
+            let trailing: usize = per_message[idx + 1..].iter().sum();
+            return TokenMeasurement {
+                total: a.history_total_tokens + trailing + current_injected_tokens,
+                per_message,
+                anchor_used: true,
+            };
         }
     }
-    messages
-        .iter()
-        .map(count_chat_message_tokens)
-        .sum::<usize>()
-        + 3
+
+    TokenMeasurement {
+        total: per_message.iter().sum::<usize>() + 3,
+        per_message,
+        anchor_used: false,
+    }
 }
 
 // =============================================================================
@@ -923,5 +952,22 @@ mod tests {
         ];
         // idx=3（最后匹配），无 trailing → 恰好真实 total
         assert_eq!(estimate_context_tokens(&messages, Some(&anchor), 0), 3080);
+    }
+
+    /// 诊断计量必须与热路径估算同口径，并给出每条消息的价格
+    #[test]
+    fn measure_context_matches_estimate_and_prices_each_message() {
+        let messages = vec![
+            ChatMessage::user("hello world"),
+            ChatMessage::assistant("hi there"),
+        ];
+        let measurement = measure_context(&messages, None, 0);
+        assert_eq!(
+            measurement.total,
+            estimate_context_tokens(&messages, None, 0)
+        );
+        assert_eq!(measurement.per_message.len(), messages.len());
+        assert!(measurement.per_message.iter().all(|tokens| *tokens > 0));
+        assert!(!measurement.anchor_used);
     }
 }

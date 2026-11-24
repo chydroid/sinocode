@@ -3400,6 +3400,7 @@ mod entry_tree;
 mod failure_guard;
 mod git_snapshot;
 mod goal_gate;
+mod goal_tools;
 mod heuristics;
 mod hooks_sandbox;
 mod image_offload;

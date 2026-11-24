@@ -998,16 +998,11 @@ fn tool_definition_chars(state: &tauri::State<'_, Arc<AppState>>) -> Vec<(String
 
 /// `/context`：估算上下文占用与剩余空间
 async fn context_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
-    let chars: usize = state
-        .current_messages
-        .read()
-        .await
-        .iter()
-        .map(|m| m.content.as_text().chars().count())
-        .sum();
+    let messages = state.current_messages.read().await.clone();
+    let measurement = sinocode_core::token_counter::measure_context(&messages, None, 0);
     let tools = tool_definition_chars(state);
     let tool_chars: usize = tools.iter().map(|(_, chars)| chars).sum();
-    let estimate = (chars + tool_chars) / 3;
+    let estimate = measurement.total;
     let window = match state.get_default_provider().await {
         Some(provider) => provider.config().max_context_window,
         None => 0,
@@ -1020,7 +1015,8 @@ async fn context_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
         .map(|s| s.compaction_count)
         .unwrap_or(0);
     let mut s = format!(
-        "📊 上下文估算\n  消息字符：{chars}\n  工具定义字符：{tool_chars}（{} 个工具）\n  估算 Token：{estimate}\n  上下文窗口：{}\n",
+        "📊 上下文估算（词法）\n  消息数：{}\n  工具定义字符：{tool_chars}（{} 个工具）\n  估算 Token：{estimate}\n  上下文窗口：{}\n",
+        messages.len(),
         tools.len(),
         if window == 0 { "未知".to_string() } else { window.to_string() }
     );

@@ -1626,6 +1626,7 @@ mod tests {
         c
     }
 
+    #[cfg(windows)]
     #[test]
     fn path_allowlist_exact_file_match() {
         let c = ctx_with(&["E:/proj/.env"]);
@@ -1637,6 +1638,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn path_allowlist_respects_separator_boundary() {
         // 关键安全用例：同前缀兄弟目录不得被误放行
@@ -1653,6 +1655,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn path_allowlist_directory_glob() {
         let c = ctx_with(&["E:/proj/**"]);

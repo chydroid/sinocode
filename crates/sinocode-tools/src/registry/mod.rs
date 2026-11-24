@@ -1531,6 +1531,8 @@ impl ToolRegistry {
         self.register_subagent_tools()?;
         // 子代理控制工具：真正执行在 AgentLoop 层（SubagentManager 只在 core）。
         self.register_subagent_control_tools()?;
+        // 目标工具：执行在 AgentLoop 层，复用 root_goal + GoalCondition。
+        self.register_goal_tools()?;
         // 持久化记忆工具：无条件注册为延迟工具（真正执行在 agent 层拦截分派）。
         self.register_memory_tools()?;
         // 后台作业控制：复用执行器已有的后台进程表，延迟池。
@@ -1999,6 +2001,97 @@ impl ToolRegistry {
         )?;
 
         tracing::debug!("子代理控制工具（list_agents / send_message / wait_agent / interrupt_agent）已在延迟池就位");
+        Ok(())
+    }
+
+    /// 注册目标工具（create_goal / get_goal / update_goal）
+    ///
+    /// 执行在 AgentLoop 层（`agent/goal_tools.rs`），复用 `root_goal` 与
+    /// `GoalCondition`；与 CLI 的 `/goal set|clear|status` 操作同一份状态。
+    /// 延迟池 + 串行：低频，且会改 Goal Gate 的判定依据。
+    pub fn register_goal_tools(&self) -> ToolResult<()> {
+        fn register_or_skip(registry: &ToolRegistry, tool: Tool) -> ToolResult<()> {
+            if registry.contains(&tool.name) || registry.is_deferred(&tool.name) {
+                tracing::debug!("目标工具 '{}' 已注册，跳过", tool.name);
+                return Ok(());
+            }
+            registry.register(tool)
+        }
+
+        register_or_skip(
+            self,
+            Tool::new(
+                "get_goal",
+                "读取当前会话的根目标与成功条件。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }))
+            .with_system_prompt_snippet("读取当前目标（任务跑偏时对照目标）")
+            .with_deferred(),
+        )?;
+
+        register_or_skip(
+            self,
+            Tool::new(
+                "create_goal",
+                "为当前会话创建目标与成功条件（已存在目标时拒绝，需用 update_goal）。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(false)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "description": {"type": "string", "description": "目标描述（一句话说清要达成什么）"},
+                    "criteria": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选：成功条件列表，Goal Gate 收尾时逐条对照"
+                    }
+                },
+                "required": ["description"]
+            }))
+            .with_system_prompt_snippet("创建会话目标与成功条件（多步任务开工时用）")
+            .with_usage_guidelines([
+                "只在用户给出明确目标、且当前没有目标时调用",
+                "不要用目标工具替代 todo_write；todo 是步骤，goal 是验收标准"
+            ])
+            .with_deferred(),
+        )?;
+
+        register_or_skip(
+            self,
+            Tool::new(
+                "update_goal",
+                "更新当前目标描述/成功条件，或 clear=true 清除。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(false)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "description": {"type": "string", "description": "新的目标描述（省略则保留原描述）"},
+                    "criteria": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "新的成功条件（省略则保留原条件）"
+                    },
+                    "clear": {"type": "boolean", "description": "true = 清除目标（与 /goal clear 同义）", "default": false}
+                },
+                "required": []
+            }))
+            .with_system_prompt_snippet("更新/清除会话目标（用户改变验收标准时用）")
+            .with_deferred(),
+        )?;
+
+        tracing::debug!("目标工具（create_goal / get_goal / update_goal）已在延迟池就位");
         Ok(())
     }
 }

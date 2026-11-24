@@ -6546,3 +6546,62 @@ async fn agent_control_tools_require_subagent_manager() {
         "read_file"
     ));
 }
+
+/// 目标工具：create → get → update → clear，且复用 root_goal + GoalCondition。
+#[tokio::test]
+async fn goal_tools_create_get_update_clear() {
+    let mut agent = create_test_agent(MockProvider::new());
+
+    let r = agent
+        .execute_goal_tool("get_goal", &serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(r.success);
+    assert!(r.content.unwrap().contains("未注册目标"));
+
+    let r = agent
+        .execute_goal_tool(
+            "create_goal",
+            &serde_json::json!({"description": "修复登录", "criteria": ["测试通过"]}),
+        )
+        .await
+        .unwrap();
+    assert!(r.success, "create_goal 应成功: {:?}", r.error);
+    assert_eq!(agent.root_goal(), Some("修复登录"));
+    assert_eq!(
+        agent.goal_condition().unwrap().success_criteria,
+        vec!["测试通过".to_string()]
+    );
+
+    // 已存在目标时 create 必须拒绝，避免静默覆盖
+    let r = agent
+        .execute_goal_tool(
+            "create_goal",
+            &serde_json::json!({"description": "另一个目标"}),
+        )
+        .await
+        .unwrap();
+    assert!(!r.success);
+
+    // update 只改描述，省略 criteria 时保留原条件
+    let r = agent
+        .execute_goal_tool(
+            "update_goal",
+            &serde_json::json!({"description": "修复登录并回归"}),
+        )
+        .await
+        .unwrap();
+    assert!(r.success);
+    assert_eq!(agent.root_goal(), Some("修复登录并回归"));
+    assert_eq!(
+        agent.goal_condition().unwrap().success_criteria,
+        vec!["测试通过".to_string()]
+    );
+
+    let r = agent
+        .execute_goal_tool("update_goal", &serde_json::json!({"clear": true}))
+        .await
+        .unwrap();
+    assert!(r.success);
+    assert!(agent.goal_condition().is_none());
+}

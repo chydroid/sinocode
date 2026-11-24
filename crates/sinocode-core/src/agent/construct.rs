@@ -557,6 +557,19 @@ impl AgentLoop {
         self.goal_evaluator.as_ref().and_then(|e| e.goal())
     }
 
+    /// 当前会话的根目标（首条真实用户消息或模型显式设置）
+    pub fn root_goal(&self) -> Option<&str> {
+        self.root_goal.as_deref()
+    }
+
+    /// 设置根目标（模型 `create_goal` / `update_goal` 与宿主恢复路径共用）
+    pub fn set_root_goal(&mut self, goal: impl Into<String>) {
+        let goal = goal.into();
+        if !goal.trim().is_empty() {
+            self.root_goal = Some(goal);
+        }
+    }
+
     /// 设置初始消息列表（用于会话恢复）
     ///
     /// 恢复会话后，将之前保存的对话历史同步到 AgentLoop，

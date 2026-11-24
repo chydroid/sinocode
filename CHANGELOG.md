@@ -47,6 +47,31 @@
 - 优先级：环境变量 > 配置文件 > 默认 `ask`（环境变量仍用于临时排障）。
 - 新增配置解析与 CLI 映射两条测试；GUI 未加可视化开关，用户可手改 `config.toml`。
 
+### 新增：目标工具（create_goal / get_goal / update_goal）
+
+- 复用 `root_goal` 与 `GoalCondition`（CLI `/goal`、Goal Gate 的同一份状态），不新建目标存储。
+- `create_goal` 在已有目标时拒绝，避免静默覆盖用户目标；`update_goal` 可改描述/条件或 `clear`。
+- 执行在 AgentLoop 层拦截，registry 只登记元数据并进延迟池；新增 2 条接线契约。
+
+### 改进：token 计量统一（`/context`）
+
+- 新增 `token_counter::measure_context`：与热路径 `estimate_context_tokens` **完全同口径**
+  （usage 锚点优先、缺失回退词法），额外给出每条消息的价格与 `anchor_used`。
+- CLI `/context` 改为读取 `AgentLoop::measure_context()`，显示当前估算、压缩阈值、
+  计量口径与最大消耗的 3 条消息；不再只显示累计用量。
+- GUI `/context` 不再用 `字符数 / 3` 的粗估，改用同一套 core 计量。
+- 热路径保持原样：每轮多次触发仍只取 total，不付出 per-message Vec 分配。
+
+### 修复：`sinocode-tools` 的跨平台测试（ubuntu CI / 覆盖率编译失败）
+
+- `executor/tests/part2.rs` 中 3 个 `#[cfg(unix)]` 测试仍在调用早已删除的
+  `execute_file_permissions` / `execute_symlink`，Windows 上因 cfg 不编译而长期未暴露；
+  Ubuntu 上 `cargo test` 直接编译失败。
+- 另有 8 个测试把 Windows 路径/权限语义写成了跨平台断言（`E:/proj` 白名单、
+  `E:\` 大小写归一、读目录返回 PermissionDenied、shell 循环命令等），在 Linux 必失败。
+- 处理：删除 3 个失效测试；把 Windows 专属断言放回 `#[cfg(windows)]` 测试/代码块。
+  Linux 上 `sinocode-tools` 现为 **755 passed / 0 failed**。
+
 ## [1.0.594] — 2026-11-24
 
 ### 新增：后台作业控制工具（job_list / job_output / job_kill）

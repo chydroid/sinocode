@@ -1301,16 +1301,59 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
             }
         }
         "/context" => {
-            // 显示上下文使用情况
-            let total_tokens = session.total_prompt_tokens + session.total_completion_tokens;
+            // 显示上下文使用情况：有 AgentLoop 时用 core 的统一计量
+            // （锚点优先 + 每条消息词法估算），否则退回累计用量。
             println!("┌─ 上下文使用情况 ─────────────────────┐");
-            println!("│ 对话消息数: {:<24} │", session.messages.len());
-            println!("│ 累计输入 Token: {:<22} │", session.total_prompt_tokens);
-            println!(
-                "│ 累计输出 Token: {:<22} │",
-                session.total_completion_tokens
-            );
-            println!("│ 总 Token: {:<27} │", total_tokens);
+            if let Some(ref al) = session.agent_loop {
+                let measurement = al.measure_context();
+                let threshold = al.config().compaction_threshold;
+                println!("│ 当前估算 Token: {:<20} │", measurement.total);
+                println!("│ 压缩阈值: {:<26} │", threshold);
+                println!(
+                    "│ 计量口径: {:<26} │",
+                    if measurement.anchor_used {
+                        "真实 usage 锚点"
+                    } else {
+                        "词法估算（无锚点）"
+                    }
+                );
+                println!("│ 对话消息数: {:<24} │", measurement.per_message.len());
+                // 最大消耗者（前 3 条）：帮助判断该压缩还是该精简工具输出
+                let mut top: Vec<(usize, &sinocode_models::types::ChatMessage)> = al
+                    .messages()
+                    .iter()
+                    .zip(measurement.per_message.iter())
+                    .map(|(msg, tokens)| (*tokens, msg))
+                    .collect();
+                top.sort_by_key(|(tokens, _)| std::cmp::Reverse(*tokens));
+                for (tokens, msg) in top.into_iter().take(3) {
+                    if tokens == 0 {
+                        continue;
+                    }
+                    let text = msg.content.as_text();
+                    let preview: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let preview: String = preview.chars().take(28).collect();
+                    println!(
+                        "│ 大项: {:<8} token  {:<6} {:<14} │",
+                        tokens, msg.role, preview
+                    );
+                }
+                if measurement.total > threshold {
+                    println!("│ ⚠ 已超过压缩阈值，建议 /compact │");
+                }
+            } else {
+                let total_tokens = session.total_prompt_tokens + session.total_completion_tokens;
+                println!("│ 对话消息数: {:<24} │", session.messages.len());
+                println!("│ 累计输入 Token: {:<22} │", session.total_prompt_tokens);
+                println!(
+                    "│ 累计输出 Token: {:<22} │",
+                    session.total_completion_tokens
+                );
+                println!("│ 总 Token: {:<27} │", total_tokens);
+                if total_tokens > 100_000 {
+                    println!("│ 💡 上下文较大，建议 /compact │");
+                }
+            }
             println!("│ 当前模型: {:<25} │", session.current_model);
             println!(
                 "│ Plan Mode: {:<25} │",
@@ -1318,9 +1361,6 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
             );
             println!("│ 工具数量: {:<26} │", session.tools.len());
             println!("└──────────────────────────────────────┘");
-            if total_tokens > 100_000 {
-                println!("💡 提示: 上下文较大，建议使用 /compact 压缩");
-            }
         }
         "/cost" => {
             // /cost          显示当前会话用量

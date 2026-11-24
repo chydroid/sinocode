@@ -596,6 +596,14 @@ $contracts = @(
     @{
         id = 'subagent-control-registry'; needle = 'register_subagent_control_tools'; minHits = 2
         note = '子代理控制：registry 定义 + register_builtin_tools 调用；缺调用则模型看不到 4 个工具'
+    },
+    @{
+        id = 'goal-tool-dispatch'; needle = 'execute_goal_tool'; minFiles = 2
+        note = '目标工具：goal_tools 实现 + impl_step 拦截；缺拦截会当普通工具报未实现'
+    },
+    @{
+        id = 'goal-tool-registry'; needle = 'register_goal_tools'; minHits = 2
+        note = '目标工具：registry 定义 + register_builtin_tools 调用；缺调用则模型看不到 3 个工具'
     }
 )
 

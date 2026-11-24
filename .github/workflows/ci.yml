@@ -231,13 +231,13 @@ jobs:
           path: target/mcp-conformance-checks.json
           if-no-files-found: warn
 
-  # ── 覆盖率门禁（核心安全 crate）──
+  # ── 覆盖率门禁（核心安全与工具 crate）──
   # 本机 Windows GNU 工具链缺 profiler runtime，基线在 WSL(Ubuntu) 测得：
-  # sinocode-sandbox 行覆盖率 84.87%（3608 行，2026-11-24）。门槛先设 80%，
-  # 留出平台差异与小幅重构的余量；后续按 crate 扩大范围时再逐步提高。
+  # sinocode-sandbox 行覆盖率 84.87%、sinocode-tools 72.66%（2026-11-24）。
+  # 门槛分别设 80% / 70%，留出平台差异与小幅重构的余量。
   # 必须显式覆盖仓库的 Windows 默认 target / crt-static RUSTFLAGS。
   coverage:
-    name: Coverage (sandbox)
+    name: Coverage (sandbox + tools)
     runs-on: ubuntu-latest
     env:
       RUSTUP_TOOLCHAIN: stable-x86_64-unknown-linux-gnu
@@ -248,8 +248,10 @@ jobs:
         with:
           components: llvm-tools-preview
       - uses: taiki-e/install-action@cargo-llvm-cov
-      - name: 行覆盖率门禁（>= 80%）
+      - name: 行覆盖率门禁（sandbox >= 80%）
         run: cargo llvm-cov --target x86_64-unknown-linux-gnu -p sinocode-sandbox --summary-only --fail-under-lines 80
+      - name: 行覆盖率门禁（tools >= 70%）
+        run: cargo llvm-cov --target x86_64-unknown-linux-gnu -p sinocode-tools --summary-only --fail-under-lines 70
 
   # ── Feature 组合构建（§7.8：extension-wasm 默认关，门控代码不在默认测试面里）──
   # 默认的 clippy/test job 永远不编译 extension-wasm 门控代码——feature 坏了
