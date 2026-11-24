@@ -192,11 +192,13 @@ pub(crate) struct PreviewServerHandle {
 pub(crate) fn build_sandbox_config(
     network_enabled: bool,
     strict_mode: bool,
+    approval_policy: sinocode_sandbox::ApprovalPolicy,
     project_root: &str,
 ) -> SandboxConfig {
     let mut base = SandboxConfig {
         network_enabled,
         strict_mode,
+        approval_policy,
         allowed_paths: vec![std::path::PathBuf::from(".")],
         ..Default::default()
     };
@@ -481,6 +483,7 @@ impl AppState {
         let sandbox_config = build_sandbox_config(
             config.sandbox.network_enabled,
             config.sandbox.strict_mode,
+            config.sandbox.approval_policy,
             &startup_root,
         );
         let mut sandbox_guard = SandboxGuard::new(sandbox_config);
@@ -671,6 +674,7 @@ impl AppState {
                 let new_sandbox_config = build_sandbox_config(
                     new_config.sandbox.network_enabled,
                     new_config.sandbox.strict_mode,
+                    new_config.sandbox.approval_policy,
                     &reload_root,
                 );
                 {

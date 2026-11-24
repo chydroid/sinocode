@@ -194,8 +194,8 @@ cargo metadata --locked --format-version 1        通过
 
 ### 6.4 已知边界
 
-- `approval_policy` 目前只能通过 `SandboxConfig` 字段或 `SINOCODE_APPROVAL_POLICY`
-  环境变量设置；配置文件 `[sandbox].approval_policy` 尚未接线。
+- `approval_policy` 已支持配置文件（`[sandbox].approval_policy`）并在 CLI/GUI 构造路径接线；
+  GUI 暂未提供可视化开关，可手改 `config.toml`。
 - `job_*` 只管理**当前 executor** 的后台作业；跨会话不可见，跨进程子代理不可见。
 - 文档门禁只校验相对文件链接存在性，不校验锚点与跨仓 URL 可达性。
 - 审批 `asked` 会多一条审计记录；`recent_entries` 仍有 1000 条上限，环形缓冲行为不变。

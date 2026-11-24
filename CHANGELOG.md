@@ -39,6 +39,14 @@
   `send_message` 明确报不支持而不是静默丢消息。
 - 新增 3 条接线契约；延迟工具清单 15 → 19。
 
+### 配置：`approval_policy` 正式接线（config.toml / CLI / GUI）
+
+- `[sandbox].approval_policy = "ask" | "never"` 进入 `SinoCodeConfig`，默认 `ask`。
+- CLI 的 `build_sandbox_guard` 与 GUI 的 `build_sandbox_config` 都把它映射到运行时
+  `SandboxConfig`；不再是只能靠 `SINOCODE_APPROVAL_POLICY` 环境变量的隐藏开关。
+- 优先级：环境变量 > 配置文件 > 默认 `ask`（环境变量仍用于临时排障）。
+- 新增配置解析与 CLI 映射两条测试；GUI 未加可视化开关，用户可手改 `config.toml`。
+
 ## [1.0.594] — 2026-11-24
 
 ### 新增：后台作业控制工具（job_list / job_output / job_kill）

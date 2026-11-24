@@ -1173,6 +1173,7 @@ pub(crate) async fn set_config(
                     let new_sandbox_config = build_sandbox_config(
                         config.sandbox.network_enabled,
                         config.sandbox.strict_mode,
+                        config.sandbox.approval_policy,
                         &root,
                     );
                     let mut guard = state.sandbox_guard.write().await;
@@ -1406,6 +1407,7 @@ pub(crate) async fn set_config(
                 let new_sandbox_config = build_sandbox_config(
                     config.sandbox.network_enabled,
                     config.sandbox.strict_mode,
+                    config.sandbox.approval_policy,
                     &root,
                 );
                 let mut guard = state.sandbox_guard.write().await;
@@ -1435,6 +1437,7 @@ pub(crate) async fn set_config(
                 let new_sandbox_config = build_sandbox_config(
                     config.sandbox.network_enabled,
                     config.sandbox.strict_mode,
+                    config.sandbox.approval_policy,
                     &root,
                 );
                 let mut guard = state.sandbox_guard.write().await;

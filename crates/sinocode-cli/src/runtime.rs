@@ -275,6 +275,7 @@ pub(crate) fn build_sandbox_guard(
     let mut sandbox_config = sinocode_sandbox::SandboxConfig {
         network_enabled: config.sandbox.network_enabled,
         strict_mode: config.sandbox.strict_mode,
+        approval_policy: config.sandbox.approval_policy,
         ..Default::default()
     };
     if project_dir.is_empty() || project_dir == "." {
@@ -313,7 +314,8 @@ pub(crate) async fn apply_sandbox_settings_in_place(
 
 #[cfg(test)]
 mod tests {
-    use super::{add_persistent_allow_rule, save_permission_rules_to};
+    use super::{add_persistent_allow_rule, build_sandbox_guard, save_permission_rules_to};
+    use sinocode_core::SinoCodeConfig;
     use sinocode_tools::types::PermissionRules;
     use std::sync::{Arc, RwLock};
 
@@ -389,6 +391,18 @@ mod tests {
             rules.read().unwrap().allow,
             vec!["edit_file".to_string()],
             "写盘失败不该撤销本次会话已给出去的放行"
+        );
+    }
+
+    /// 配置文件的 approval_policy 必须真的传到运行时 SandboxConfig
+    #[test]
+    fn sandbox_guard_maps_approval_policy_from_config() {
+        let mut config = SinoCodeConfig::default();
+        config.sandbox.approval_policy = sinocode_sandbox::ApprovalPolicy::Never;
+        let guard = build_sandbox_guard(&config, ".");
+        assert_eq!(
+            guard.config().approval_policy,
+            sinocode_sandbox::ApprovalPolicy::Never
         );
     }
 }

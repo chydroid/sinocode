@@ -638,6 +638,15 @@ pub struct SandboxConfig {
     #[serde(default)]
     pub security_mode: sinocode_sandbox::security::SecurityMode,
 
+    /// 无应答者时的审批策略
+    ///
+    /// - `ask`（默认）：交给应答者；没有 UI/远程应答者时按既有策略回退（兼容）；
+    /// - `never`：没有应答者时**直接拒绝**（fail-closed），适合 headless/CI。
+    ///
+    /// 优先级：环境变量 `SINOCODE_APPROVAL_POLICY` > 本字段 > 默认 `ask`。
+    #[serde(default)]
+    pub approval_policy: sinocode_sandbox::ApprovalPolicy,
+
     /// 判定为阻断的最低严重级别（仅 `enforce` 模式生效）
     #[serde(default = "default_security_block_severity")]
     pub security_block_severity: sinocode_sandbox::security::Severity,
@@ -653,6 +662,7 @@ impl Default for SandboxConfig {
             network_enabled: default_network_enabled(),
             strict_mode: default_strict_mode(),
             security_mode: sinocode_sandbox::security::SecurityMode::LogOnly,
+            approval_policy: sinocode_sandbox::ApprovalPolicy::default(),
             security_block_severity: default_security_block_severity(),
             security_journal_dir: None,
         }
@@ -4229,5 +4239,22 @@ body = { lora = "plain" }
         let config: SinoCodeConfig = toml::from_str(toml_str).unwrap();
         assert_eq!(config.general.adapter_profiles[0].version, 1);
         assert_eq!(config.general.adapter_profiles[0].tag(), "plain-v1");
+    }
+
+    /// `[sandbox].approval_policy` 可被配置文件覆盖，默认 ask
+    #[test]
+    fn sandbox_approval_policy_config_roundtrip() {
+        let default: SinoCodeConfig = toml::from_str("[general]\n").unwrap();
+        assert_eq!(
+            default.sandbox.approval_policy,
+            sinocode_sandbox::ApprovalPolicy::Ask
+        );
+
+        let never: SinoCodeConfig =
+            toml::from_str("[sandbox]\napproval_policy = \"never\"\n").unwrap();
+        assert_eq!(
+            never.sandbox.approval_policy,
+            sinocode_sandbox::ApprovalPolicy::Never
+        );
     }
 }
