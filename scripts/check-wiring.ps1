@@ -242,8 +242,8 @@ $contracts = @(
     @{
         # P4：三个请求构造点（step_infer 路由/直连 + tool_execution 续写）都必须挂投影；
         # 缺任一路该路径上的请求就带着被用户移除的消息，与其它路径看到不同上下文
-        id = 'context-edit-projection'; needle = 'project_context_edits('; minFiles = 3
-        note = 'agent/entry_tree.rs 定义 + step_infer.rs 两路 + tool_execution.rs 续写；任意一路漏挂，context_edit 在该路径静默失效'
+        id = 'context-edit-projection'; needle = 'project_for_request('; minFiles = 3
+        note = 'agent/entry_tree.rs 定义（内部链 context_edit + 图片卸载）+ step_infer.rs 两路 + tool_execution.rs 续写；任意一路漏挂，编辑/卸载在该路径静默失效'
     },
     @{
         id = 'entry-tree-branch-op'; needle = 'switch_branch('; minFiles = 3
@@ -556,6 +556,22 @@ $contracts = @(
     @{
         id = 'runbook-slash'; needle = 'SlashCommand::Runbook'; minFiles = 2
         note = 'E6：枚举/清单定义 + CLI 本地分发；缺一处 /runbook 会被当未知命令或发给模型'
+    },
+    @{
+        id = 'job-tools-registry'; needle = 'register_job_tools'; minHits = 2
+        note = '后台作业工具：registry 内定义 + register_builtin_tools 调用；缺调用则工具永不注册'
+    },
+    @{
+        id = 'job-tools-dispatch'; needle = 'execute_job_list'; minFiles = 2
+        note = '后台作业工具：job_tools 定义 + format_helpers 分派；缺分派则调用报「未实现执行逻辑」'
+    },
+    @{
+        id = 'approval-asked-audit'; needle = '已发起审批，等待应答者决定'; minFiles = 1
+        note = '审批审计对：guard 在派发给应答者前先落 asked（崩溃后只剩这条即为未决证据）'
+    },
+    @{
+        id = 'approval-policy-never'; needle = 'ApprovalPolicy::Never =>'; minFiles = 1
+        note = '审批 fail-closed：无应答者时 Never 必须直接拒绝，不能回退 check_operation'
     }
 )
 

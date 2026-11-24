@@ -85,6 +85,19 @@ pub(super) fn default_goal_judge_before_stop() -> bool {
     true
 }
 
+/// `max_inline_images` 的默认值：单次请求最多内联 4 张图
+///
+/// 图片按 base64 计入上下文，一张 1MB 的 PNG 约占 1.33M 字符；超过 4 张后
+/// 旧图对当前任务的边际价值很低，把它们移出请求、保留原文在会话历史里。
+pub(super) fn default_max_inline_images() -> usize {
+    4
+}
+
+/// `max_inline_image_bytes` 的默认值：单次请求内联图片的 base64 总量上限 2MB
+pub(super) fn default_max_inline_image_bytes() -> usize {
+    2 * 1024 * 1024
+}
+
 /// 产出感知总超时触发后，自动「继续」续跑的最大次数（防真死时无限空转）。
 pub(super) const MAX_AUTO_CONTINUE_NUDGES: u32 = 1;
 

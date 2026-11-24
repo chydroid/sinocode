@@ -7,6 +7,34 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+/// 无应答者时的审批策略
+///
+/// 与 DSH 的 `ApprovalPolicy` 语义对齐：`ask` 走应答者链路，`never` 在没有任何
+/// 应答者时**确定性地拒绝**，避免无人值守环境静默放行需要审批的操作。
+///
+/// 默认 `Ask`，保持既有行为不变；切换为 `Never` 会改变 headless/CI 的行为，
+/// 因此需要显式开启（配置字段或 `SINOCODE_APPROVAL_POLICY=never`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalPolicy {
+    /// 交给应答者；无应答者时按既有策略回退（兼容）
+    #[default]
+    Ask,
+    /// 无应答者时直接拒绝（fail-closed）
+    Never,
+}
+
+impl ApprovalPolicy {
+    /// 从配置/环境变量文本解析；未知值返回 `None`，由调用方决定是否告警。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "ask" => Some(Self::Ask),
+            "never" => Some(Self::Never),
+            _ => None,
+        }
+    }
+}
+
 /// 沙箱配置
 ///
 /// 定义 Agent 的运行环境限制，包括文件系统、网络、进程等。
@@ -38,6 +66,10 @@ pub struct SandboxConfig {
 
     /// 命令执行超时（秒）
     pub command_timeout_secs: u64,
+
+    /// 无应答者时的审批策略（默认 `ask`）
+    #[serde(default)]
+    pub approval_policy: ApprovalPolicy,
 
     /// OS 级沙箱配置
     #[serde(default)]
@@ -177,6 +209,7 @@ impl Default for SandboxConfig {
             strict_mode: false,
             max_file_read_size: 10 * 1024 * 1024, // 10MB
             command_timeout_secs: 120,
+            approval_policy: ApprovalPolicy::default(),
             os_sandbox: OsSandboxConfig::default(),
         }
     }

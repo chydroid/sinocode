@@ -1,0 +1,75 @@
+{
+  "name": "todo_incomplete_blocks_summary",
+  "prompt": "只把一半工作加入任务清单",
+  "responses": [
+    {
+      "kind": "tool_call",
+      "call_id": "call_todo_half",
+      "name": "todo_write",
+      "arguments": {
+        "todos": [
+          {
+            "content": "已完成的准备",
+            "status": "completed",
+            "priority": "medium"
+          },
+          {
+            "content": "尚未完成的收尾",
+            "status": "pending",
+            "priority": "high"
+          }
+        ],
+        "merge": false
+      }
+    },
+    {
+      "kind": "text",
+      "text": "<summary-start>\n## 任务完成\n- 已完成一半工作。\n</summary-end>"
+    },
+    {
+      "kind": "text",
+      "text": "<summary-start>\n## 任务完成\n- 已确认剩余项「尚未完成的收尾」仍需继续。\n</summary-end>"
+    }
+  ],
+  "expect": {
+    "request_count": 3,
+    "messages": [
+      {
+        "role": "user",
+        "contains": "只把一半工作"
+      },
+      {
+        "role": "assistant",
+        "contains": ""
+      },
+      {
+        "role": "tool",
+        "contains": "尚未完成的收尾"
+      },
+      {
+        "role": "assistant",
+        "contains": "已完成一半工作"
+      },
+      {
+        "role": "user",
+        "contains": "Goal Gate"
+      },
+      {
+        "role": "assistant",
+        "contains": "尚未完成的收尾"
+      }
+    ],
+    "tool_results": [
+      {
+        "tool_call_id": "call_todo_half",
+        "contains": "尚未完成的收尾"
+      }
+    ],
+    "system_prompt_contains": [
+      "SinoCode"
+    ],
+    "tool_names_contains": [
+      "todo_write"
+    ]
+  }
+}

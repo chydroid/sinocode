@@ -3,13 +3,31 @@
 // =============================================================================
 // 统一的安全检查入口，整合权限管理和审计日志
 
-use crate::audit::{AuditEntry, AuditFilter, AuditLogger, DenyStats};
-use crate::config::SandboxConfig;
+use crate::audit::{ApprovalPhase, AuditEntry, AuditFilter, AuditLogger, DenyStats};
+use crate::config::{ApprovalPolicy, SandboxConfig};
 use crate::error::{SandboxError, SandboxResult};
 use crate::permission::{
     ActionTier, ApprovalResult, OperationRequest, OperationType, PermissionManager,
     PermissionRequest, PermissionResult,
 };
+
+/// 环境变量覆盖：`SINOCODE_APPROVAL_POLICY=ask|never`
+///
+/// 只由生产入口 `SandboxGuard::new` 调用；`with_log_dir`（测试/显式日志目录）
+/// 不读环境，保证单测结果与环境无关。配置文件的接线
+/// （`[sandbox].approval_policy`）留待后续版本，避免为新增字段触发
+/// `sinocode-core` 的级联重编。
+fn apply_env_overrides(config: &mut SandboxConfig) {
+    if let Ok(value) = std::env::var("SINOCODE_APPROVAL_POLICY") {
+        match ApprovalPolicy::parse(&value) {
+            Some(policy) => config.approval_policy = policy,
+            None => tracing::warn!(
+                "忽略未知的 SINOCODE_APPROVAL_POLICY 值 {:?}（仅支持 ask / never）",
+                value
+            ),
+        }
+    }
+}
 
 /// 沙箱守卫
 /// 统一的安全检查入口，整合权限管理和审计日志
@@ -33,6 +51,7 @@ impl SandboxGuard {
         // 否则 GUI/CLI 读 config() 展示的放行范围与实际判定不一致
         let mut config = config;
         config.absolutize_allowed_paths();
+        apply_env_overrides(&mut config);
 
         let audit_logger = AuditLogger::new(log_dir);
         let permission_manager = PermissionManager::new(config.clone());
@@ -105,7 +124,9 @@ impl SandboxGuard {
                         Some("用户已批准本次操作（会话内一次性授权）".to_string()),
                         Some(ActionTier::RequiresPermission),
                         None,
-                    );
+                    )
+                    .with_phase(ApprovalPhase::Decided)
+                    .with_decided_by("once_grant");
                     self.audit_logger.log(entry).await;
                     return Ok(());
                 }
@@ -121,7 +142,9 @@ impl SandboxGuard {
                     Some(reason.clone()),
                     Some(ActionTier::RequiresPermission),
                     None,
-                );
+                )
+                .with_phase(ApprovalPhase::Decided)
+                .with_decided_by("hard_deny");
                 self.audit_logger.log(entry).await;
                 return Err(SandboxError::ApprovalRequired(reason));
             }
@@ -135,7 +158,9 @@ impl SandboxGuard {
                 details,
                 Some(ActionTier::RequiresPermission),
                 None,
-            );
+            )
+            .with_phase(ApprovalPhase::Decided)
+            .with_decided_by("hard_deny");
             self.audit_logger.log(entry).await;
 
             return match check_result {
@@ -148,23 +173,45 @@ impl SandboxGuard {
         let tier = self.permission_manager.classify_action(&request);
 
         // 4. 根据 ActionTier 和 notifier 是否注入决定审批流程
-        let (final_result, permission_request_id) = match tier {
-            ActionTier::AutoAllowed => {
-                // 自动放行：低风险或持久化规则已批准
-                (ApprovalResult::AutoApproved, None)
-            }
+        //    元组第三项是决定来源，写入审计的 `decided_by`（用于复盘"谁放行的"）。
+        let (final_result, permission_request_id, decided_by) = match tier {
+            ActionTier::AutoAllowed => (ApprovalResult::AutoApproved, None, "policy.auto_allowed"),
             ActionTier::RequiresPermission => {
                 // 检查是否注入了 notifier
-                // 未注入时回退到 check_operation 的结果，保持向后兼容
+                // 未注入时按 approval_policy 决定：Ask 兼容回退，Never fail-closed
                 if !self.permission_manager.has_notifier() {
-                    // 回退：使用 check_operation 的结果（已通过硬性检查）
-                    // 若 auto_approve_low_risk 也匹配，标记为 AutoApproved
-                    let result = if self.permission_manager.auto_approve_low_risk(&request) {
-                        ApprovalResult::AutoApproved
-                    } else {
-                        check_result.clone()
-                    };
-                    (result, None)
+                    match self.config.approval_policy {
+                        ApprovalPolicy::Never => (
+                            ApprovalResult::Denied {
+                                reason: "无可用审批应答者（approval_policy=never），拒绝执行"
+                                    .to_string(),
+                            },
+                            None,
+                            "policy.never",
+                        ),
+                        ApprovalPolicy::Ask => {
+                            // 兼容路径：回退到 check_operation 的结果（已通过硬性检查）
+                            // 若 auto_approve_low_risk 也匹配，标记为 AutoApproved
+                            let result = if self.permission_manager.auto_approve_low_risk(&request)
+                            {
+                                ApprovalResult::AutoApproved
+                            } else {
+                                check_result.clone()
+                            };
+                            let by = if matches!(result, ApprovalResult::AutoApproved) {
+                                "policy.auto_approve_low_risk"
+                            } else {
+                                // 这条路径没有人工参与：显式记成回退，避免审计看起来像"用户批准"
+                                tracing::warn!(
+                                    "无审批应答者，按 check_operation 结果放行 {:?}: {}",
+                                    request.operation,
+                                    request.target
+                                );
+                                "policy.no_answerer_fallback"
+                            };
+                            (result, None, by)
+                        }
+                    }
                 } else {
                     // 已注入 notifier：构造 PermissionRequest 并通过 notifier 请求用户审批
                     let action_desc = format!("{:?}: {}", request.operation, request.target);
@@ -175,33 +222,54 @@ impl SandboxGuard {
                     );
                     let request_id = perm_request.id.clone();
 
+                    // 先落 `asked`：崩溃/被杀时只留下这条，即可证明"请求已发出但未决定"
+                    let asked = AuditLogger::create_entry_with_tier(
+                        request.operation.clone(),
+                        request.target.clone(),
+                        request.risk_level.clone(),
+                        ApprovalResult::Pending,
+                        Some("已发起审批，等待应答者决定".to_string()),
+                        Some(ActionTier::RequiresPermission),
+                        Some(request_id.clone()),
+                    )
+                    .with_phase(ApprovalPhase::Asked);
+                    self.audit_logger.log(asked).await;
+
                     let perm_result = self
                         .permission_manager
                         .request_permission(perm_request)
                         .await;
 
-                    // 将 PermissionResult 转换为 ApprovalResult
-                    let approval = match perm_result {
+                    // 将 PermissionResult 转换为 ApprovalResult + 决定来源
+                    let (approval, by) = match perm_result {
                         PermissionResult::Approved { message } => {
                             let _ = message; // 审批消息仅用于回显，不影响审计记录
-                            ApprovalResult::Approved
+                            (ApprovalResult::Approved, "user")
                         }
-                        PermissionResult::Denied { reason } => ApprovalResult::Denied { reason },
-                        PermissionResult::Timeout => ApprovalResult::Denied {
-                            reason: "审批超时，用户未响应".to_string(),
-                        },
+                        PermissionResult::Denied { reason } => {
+                            (ApprovalResult::Denied { reason }, "user")
+                        }
+                        PermissionResult::Timeout => (
+                            ApprovalResult::Denied {
+                                reason: "审批超时，用户未响应".to_string(),
+                            },
+                            "timeout",
+                        ),
                         PermissionResult::Queued { request_id } => {
                             // Queued 状态表示审批已入队但未决，在同步审批流程中视为拒绝
                             // （异步审批场景应由调用方轮询 check_approval 获取最终结果）
-                            ApprovalResult::Denied {
-                                reason: format!(
-                                    "审批请求已入队（id={}），但同步流程无法等待异步结果",
-                                    request_id
-                                ),
-                            }
+                            (
+                                ApprovalResult::Denied {
+                                    reason: format!(
+                                        "审批请求已入队（id={}），但同步流程无法等待异步结果",
+                                        request_id
+                                    ),
+                                },
+                                "queued",
+                            )
                         }
                     };
-                    (approval, Some(request_id))
+                    (approval, Some(request_id), by)
                 }
             }
         };
@@ -220,7 +288,9 @@ impl SandboxGuard {
             details,
             Some(tier.clone()),
             permission_request_id,
-        );
+        )
+        .with_phase(ApprovalPhase::Decided)
+        .with_decided_by(decided_by);
 
         // 6. 记录审计日志
         self.audit_logger.log(entry).await;
@@ -541,6 +611,23 @@ mod tests {
         })
     }
 
+    /// 取最终决定的审计条目（跳过 `asked` 阶段的中间记录）
+    fn decided(entries: &std::collections::VecDeque<AuditEntry>) -> &AuditEntry {
+        entries
+            .iter()
+            .rev()
+            .find(|e| e.approval_phase != Some(ApprovalPhase::Asked))
+            .expect("必须存在 decided 审计条目")
+    }
+
+    /// 取 `asked` 阶段的审计条目
+    fn asked(entries: &std::collections::VecDeque<AuditEntry>) -> &AuditEntry {
+        entries
+            .iter()
+            .find(|e| e.approval_phase == Some(ApprovalPhase::Asked))
+            .expect("必须存在 asked 审计条目")
+    }
+
     /// 验证 AutoAllowed 路径的审计日志：tier=AutoAllowed 且无 permission_request_id
     #[tokio::test]
     async fn test_guard_audit_tier_auto_allowed() {
@@ -556,10 +643,12 @@ mod tests {
 
         let entries = guard.audit_log().entries();
         assert_eq!(entries.len(), 1);
-        let entry = &entries[0];
+        let entry = decided(entries);
         assert_eq!(entry.action_tier, Some(ActionTier::AutoAllowed));
         assert!(entry.permission_request_id.is_none());
         assert!(matches!(entry.result, ApprovalResult::AutoApproved));
+        assert_eq!(entry.decided_by.as_deref(), Some("policy.auto_allowed"));
+        assert_eq!(entry.approval_phase, Some(ApprovalPhase::Decided));
     }
 
     /// 验证硬性拒绝路径的审计日志：tier=RequiresPermission 且无 permission_request_id
@@ -577,11 +666,12 @@ mod tests {
 
         let entries = guard.audit_log().entries();
         assert_eq!(entries.len(), 1);
-        let entry = &entries[0];
+        let entry = decided(entries);
         // 硬性拒绝归类为 RequiresPermission，但因未走审批流程故无 request_id
         assert_eq!(entry.action_tier, Some(ActionTier::RequiresPermission));
         assert!(entry.permission_request_id.is_none());
         assert!(matches!(entry.result, ApprovalResult::Denied { .. }));
+        assert_eq!(entry.decided_by.as_deref(), Some("hard_deny"));
     }
 
     /// 验证注入审批器后审批通过的审计日志
@@ -608,11 +698,17 @@ mod tests {
         assert!(result.is_ok());
 
         let entries = guard.audit_log().entries();
-        assert_eq!(entries.len(), 1);
-        let entry = &entries[0];
+        assert_eq!(entries.len(), 2);
+        let entry = decided(entries);
         assert_eq!(entry.action_tier, Some(ActionTier::RequiresPermission));
         assert!(entry.permission_request_id.is_some());
         assert!(matches!(entry.result, ApprovalResult::Approved));
+        assert_eq!(entry.decided_by.as_deref(), Some("user"));
+        // asked / decided 必须共享同一个 request id
+        assert_eq!(
+            asked(entries).permission_request_id,
+            entry.permission_request_id
+        );
     }
 
     /// 验证注入审批器后审批拒绝的审计日志
@@ -636,11 +732,12 @@ mod tests {
         assert!(result.is_err());
 
         let entries = guard.audit_log().entries();
-        assert_eq!(entries.len(), 1);
-        let entry = &entries[0];
+        assert_eq!(entries.len(), 2);
+        let entry = decided(entries);
         assert_eq!(entry.action_tier, Some(ActionTier::RequiresPermission));
         assert!(entry.permission_request_id.is_some());
         assert!(matches!(entry.result, ApprovalResult::Denied { .. }));
+        assert_eq!(entry.decided_by.as_deref(), Some("user"));
     }
 
     /// 验证注入审批器后审批超时的审计日志
@@ -662,12 +759,13 @@ mod tests {
         assert!(result.is_err());
 
         let entries = guard.audit_log().entries();
-        assert_eq!(entries.len(), 1);
-        let entry = &entries[0];
+        assert_eq!(entries.len(), 2);
+        let entry = decided(entries);
         assert_eq!(entry.action_tier, Some(ActionTier::RequiresPermission));
         assert!(entry.permission_request_id.is_some());
         // 超时转换为 Denied
         assert!(matches!(entry.result, ApprovalResult::Denied { .. }));
+        assert_eq!(entry.decided_by.as_deref(), Some("timeout"));
     }
 
     /// 验证未注入通知器时 RequiresPermission 操作回退到 check_operation 结果
@@ -693,12 +791,53 @@ mod tests {
 
         let entries = guard.audit_log().entries();
         assert_eq!(entries.len(), 1);
-        let entry = &entries[0];
+        let entry = decided(entries);
         // tier 仍为 RequiresPermission（因 RiskLevel::High），但未走审批流程故无 request_id
         assert_eq!(entry.action_tier, Some(ActionTier::RequiresPermission));
         assert!(entry.permission_request_id.is_none());
         // 回退到 check_operation 的 Approved 结果
         assert!(matches!(entry.result, ApprovalResult::Approved));
+        // 关键：必须显式标注这是"无应答者回退"，不能伪装成用户批准
+        assert_eq!(
+            entry.decided_by.as_deref(),
+            Some("policy.no_answerer_fallback")
+        );
+    }
+
+    /// `approval_policy = never` 时，无应答者必须 fail-closed
+    #[tokio::test]
+    async fn test_guard_no_notifier_never_policy_denies() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config();
+        config.approval_policy = ApprovalPolicy::Never;
+        let mut guard = SandboxGuard::with_log_dir(config, dir.path().to_path_buf());
+
+        let request = OperationRequest::new(
+            OperationType::CommandExecute,
+            "cargo build".to_string(),
+            RiskLevel::High,
+        );
+        let result = guard.guard_operation(request).await;
+        assert!(result.is_err(), "never 策略下无应答者必须拒绝");
+
+        let entries = guard.audit_log().entries();
+        assert_eq!(entries.len(), 1);
+        let entry = decided(entries);
+        assert_eq!(entry.action_tier, Some(ActionTier::RequiresPermission));
+        assert!(matches!(entry.result, ApprovalResult::Denied { .. }));
+        assert_eq!(entry.decided_by.as_deref(), Some("policy.never"));
+        assert_eq!(entry.approval_phase, Some(ApprovalPhase::Decided));
+    }
+
+    /// `ApprovalPolicy::parse` 只接受已知取值
+    #[test]
+    fn test_approval_policy_parse() {
+        assert_eq!(ApprovalPolicy::parse("ask"), Some(ApprovalPolicy::Ask));
+        assert_eq!(
+            ApprovalPolicy::parse(" NEVER "),
+            Some(ApprovalPolicy::Never)
+        );
+        assert_eq!(ApprovalPolicy::parse("auto"), None);
     }
 
     /// 验证审计日志的 permission_request_id 与 PermissionRequest.id 一致

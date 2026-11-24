@@ -1,0 +1,30 @@
+{
+  "name": "plain_answer",
+  "prompt": "用一句话说明这个仓库的用途",
+  "responses": [
+    {
+      "kind": "text",
+      "text": "这是一个用 Rust 写的 AI 编码框架。"
+    }
+  ],
+  "expect": {
+    "request_count": 1,
+    "messages": [
+      {
+        "role": "user",
+        "contains": "用一句话说明这个仓库的用途"
+      },
+      {
+        "role": "assistant",
+        "contains": "Rust 写的 AI 编码框架"
+      }
+    ],
+    "tool_results": [],
+    "system_prompt_contains": [
+      "SinoCode"
+    ],
+    "tool_names_contains": [
+      "read_file"
+    ]
+  }
+}

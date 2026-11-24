@@ -889,6 +889,7 @@ mod impl_background;
 mod impl_cache;
 mod impl_core;
 mod impl_mcp_undo;
+mod job_tools;
 mod list_grep;
 mod misc_tools;
 mod output_spool;

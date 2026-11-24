@@ -9,16 +9,17 @@
   AI 开发框架，支持 GUI 与 CLI 双界面，兼容 Claude Code 插件生态与 MCP 协议
 </p>
 
-🟢 **Stable** | 当前版本 `1.0.593`
+🟢 **Stable** | 当前版本 `1.0.594`
 
 ## 主要特性
 
 - **多模型适配**：OpenAI / Anthropic / DeepSeek / 通义千问 / 智谱 / 文心 / MiMo / Ollama / LM Studio / 自定义 OpenAI & Anthropic 端点；支持国内模型开箱即用
 - **Agent Loop 状态机**：分层上下文压缩、检查点/回退、超时熔断、自动重试与指数退避；工具完成后的检查/审计/封顶统一走单一共享实现（`finalize_tool_call`），串行与并行路径不再有两套逻辑
 - **`script` 沙箱脚本**：在受限沙箱内**批量调用其他工具并自行过滤结果**，只有摘要进入模型上下文——N 次调用的模型可见 token 从 O(N × 输出大小) 降为 O(1)，大输出不再先灌满上下文再被截断
-- **工具系统**：7 个核心内置工具（文件读写编辑 / 双模式搜索 / 命令执行 / 任务清单）每轮都携带完整 schema；另有 7 个**低频按需加载**工具（`script` / `web_search` / `web_fetch` / `read_tool_result` / 会话历史 / 子代理）—— 平时只在系统提示词留一行索引，模型按名字调用时当场装载，不占每轮输入 token；`sinocode tools` 可列出实时清单
+- **工具系统**：5 个核心内置工具（`read_file` / `edit_file` / `search_files` / `run_command` / `todo_write`）每轮携带完整 schema；另有 14 个**低频按需加载**工具（`script` / `web_search` / `web_fetch` / `read_tool_result` / `write_file` / 会话历史 / 记忆 / 子代理 / `job_*` 后台作业）—— 平时只在系统提示词留一行索引，模型按名字调用时当场装载，不占每轮输入 token；`sinocode tools` 可列出实时清单
 - **@ 引用上下文**：`@file:path` / `@symbol:name` / `@docs:keyword` / `@url:url`，进入上下文前自动展开
 - **精确 Token 计数**：词级别 BPE 模拟，ASCII 按词分组、CJK 每字符 1.5 token
+- **图片卸载**：请求只内联最近 4 张 / 2MB 图片，旧图自动移出上下文（会话历史仍保留原图），含图长会话不再被旧图撑爆 token
 - **安全沙箱**：域名白名单（防 SSRF）、路径防穿越、命令白名单、文件系统隔离与审计日志；**沙箱工具调用回调与模型直调同一套权限判定入口**，不存在旁路（需用户审批的工具在脚本内直接拒绝，不静默执行）
 - **插件生态**：兼容 Claude Code 的 Skills / Hooks / Subagents / Slash Commands（`.claude/`、`.mcp.json`、`AGENTS.md`）
 - **子代理系统**：支持多批并行与 3 层嵌套派生，每个子代理拥有独立上下文、MCP 实例和权限
@@ -38,10 +39,11 @@
 | 类别 | 工具 |
 |------|------|
 | 文件系统（核心） | `read_file`（大文件可分段读）、`write_file`、`edit_file`、`search_files`（文件名 glob / 内容 ripgrep 双模式）、`list_directory` |
-| 命令执行（核心） | `run_command`（支持后台运行与超时转后台；后台命令回执会给出 OS PID 与输出日志路径，查进度用 `read_file` 读日志，终止用 `taskkill` / `kill`） |
+| 命令执行（核心） | `run_command`（支持后台运行与超时转后台；后台命令回执会给出 OS PID 与输出日志路径，查进度用 `job_list` / `job_output` 或 `read_file` 读日志，终止用 `job_kill`） |
 | 项目管理（核心） | `todo_write` |
 | 网络（按需加载） | `web_search`、`web_fetch` |
 | 结果恢复（按需加载） | `read_tool_result`（按 `tool_call_id` 分页读取被截断/压缩前的完整结果） |
+| 后台作业（按需加载） | `job_list`、`job_output`、`job_kill`（列出/读取/终止后台命令，`job_kill` 回收整个进程树） |
 | 沙箱脚本（按需加载） | `script` |
 | 会话 / 子代理（按需加载） | `list_sessions`、`read_session_history`、`run_subagents_parallel` |
 
@@ -213,6 +215,8 @@ Tauri identifier 保留为 `com.cncoder.app`，因此 WebView2 用户数据（`%
 - [RPC 协议](docs/rpc.md) — `--mode rpc` 双向协议、请求/响应与事件约定
 - [SDK 与嵌入边界](docs/sdk.md) — HTTP/SSE 接口、库嵌入现状与未提供的稳定 SDK
 - [MCP 协议一致性门禁](docs/mcp-conformance.md) — 离线 conformance 套件、基线判定与官方套件接入条件
+- [对照 DSH 的差距分析](docs/dsh-gap-analysis-2026-11-23.md) — 与 DeepSeek Harness 的逐域对比、差距矩阵与不可照搬项
+- [对照 DSH 的提升方案](docs/dsh-improvement-plan-2026-11-23.md) — 分阶段路线图、三轮评审与实施记录
 - [安全政策](SECURITY.md) — 漏洞报告渠道、数据/权限边界与依赖可复现性约束
 
 ## 许可证

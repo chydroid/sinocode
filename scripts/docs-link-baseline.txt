@@ -1,0 +1,23 @@
+# 文档坏链基线（冻结历史，只能缩小）
+# 格式：<markdown 文件>|<原始链接目标>；匹配时不含行号。
+# 重新生成：pwsh ./scripts/check-docs.ps1 -WriteBaseline
+
+CHANGELOG.md|crates/cncoder-codegraph/src/background_indexer.rs
+CHANGELOG.md|crates/cncoder-codegraph/src/db/mod.rs
+CHANGELOG.md|crates/cncoder-codegraph/src/db/pool.rs
+CHANGELOG.md|crates/cncoder-codegraph/src/db/queries.rs
+CHANGELOG.md|crates/cncoder-codegraph/src/facade.rs
+CHANGELOG.md|crates/cncoder-core/src/agent.rs
+CHANGELOG.md|crates/cncoder-core/src/context.rs
+CHANGELOG.md|crates/cncoder-core/src/lib.rs
+CHANGELOG.md|crates/cncoder-core/src/restart_snapshot.rs
+CHANGELOG.md|crates/cncoder-core/src/subagent.rs
+CHANGELOG.md|crates/cncoder-core/src/trajectory.rs
+CHANGELOG.md|crates/cncoder-core/src/usage_accounting.rs
+CHANGELOG.md|crates/cncoder-tools/src/builtin_mcp.rs
+CHANGELOG.md|crates/cncoder-tools/src/codegraph_tools.rs
+CHANGELOG.md|crates/cncoder-tools/src/executor.rs
+CHANGELOG.md|crates/cncoder-tools/src/hashline.rs
+CHANGELOG.md|crates/cncoder-tools/src/patch.rs
+CHANGELOG.md|crates/cncoder-tools/src/registry.rs
+CHANGELOG.md|crates/cncoder-tools/tests/bugfix_test.rs

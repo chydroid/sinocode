@@ -438,6 +438,7 @@ mod part1;
 mod part2;
 mod part3;
 mod prompt_trajectory;
+mod replay;
 
 // =======================================================================
 // Git 快照：分支/脏净/最近提交的采集与降级

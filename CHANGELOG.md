@@ -6,6 +6,85 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.594] — 2026-11-24
+
+### 新增：后台作业控制工具（job_list / job_output / job_kill）
+
+**来源**：`docs/dsh-gap-analysis-2026-11-23.md` G8 —— 执行器早有后台进程表
+（`list_background_processes` / `check_background_process` / `kill_background_process`），
+但模型只能靠回执里的 PID + 日志路径手工 `read_file` + `taskkill`，作业容易丢。
+
+- `job_list`：列出当前会话 executor 下的后台作业（id / OS pid / 命令 / 运行状态 / 退出码）。
+- `job_output`：读取 stdout/stderr 与退出码，支持 `offset` / `max_bytes` 分页，
+  返回 `next_offset`；按 UTF-8 字符边界切分，不会切碎多字节字符。
+- `job_kill`：终止作业**整个进程树**（复用 Job Object / 进程组实现），幂等：
+  作业已结束时返回退出码而不是报错。
+- 三者全部注册进**延迟池**（`deferred`），不占每轮输入 token；首次调用时由执行器自动装载。
+  `registry/tests.rs` 的冻结清单同步更新（16 → 19 个内置工具，11 → 14 个按需工具）。
+- 接线契约新增 `job-tools-registry` / `job-tools-dispatch`，防止注册或分派被删。
+
+### 安全：审批审计对 + fail-closed 策略
+
+**来源**：同上 G2/G4 —— 无 UI 应答者时 `guard_operation` 会回退 `check_operation`
+（非 strict 模式下未知命令返回 `Approved`），属静默放行；审计只有一条终态，崩溃后无法复盘。
+
+- 新增审计字段 `approval_phase`（`asked` / `decided`）与 `decided_by`
+  （`user` / `timeout` / `queued` / `policy.auto_allowed` / `policy.auto_approve_low_risk` /
+  `policy.no_answerer_fallback` / `policy.never` / `hard_deny` / `once_grant`）。
+- 派发给应答者前先落 `asked`（`result = Pending`），与 `decided` 共享
+  `permission_request_id`；崩溃后「有 asked 无 decided」即为未决请求证据。
+- 新增 `SandboxConfig.approval_policy`（`ask` 默认 / `never`）。`never` 下无应答者时
+  **直接拒绝**，不再回退 `check_operation`。可用环境变量
+  `SINOCODE_APPROVAL_POLICY=never` 在 headless/CI 启用；默认行为不变。
+- `deny_stats` 只统计 `Denied`，`asked` 不计入检查次数；`AuditFilter` 新增 `phase` 过滤。
+- 旧审计日志因 `serde(default)` 仍可反序列化，CSV/JSONL 新列追加在末尾。
+
+### 工程：文档链接门禁（CI）
+
+- 新增 `scripts/check-docs.ps1`：只扫 `git ls-files` 的 `*.md`，校验相对链接目标存在；
+  跳过 URL/锚点/行内代码/代码块，处理 `%XX` 与 `\`→`/`。
+- 历史 `CHANGELOG.md` 的 `cncoder-*` 旧路径冻结进 `scripts/docs-link-baseline.txt`
+  （按「文件|目标」匹配，不含行号；只能缩小），新增坏链直接失败。
+- CI 新增 `Documentation Links` job。
+
+### 工程：会话级重放快照（keyless）
+
+**来源**：`docs/dsh-gap-analysis-2026-11-23.md` G1 —— DSH 有 369 个录制会话快照场景，
+本项目一个都没有，导致「单测绿、产品坏」的回归拦不住。
+
+- 新增 `crates/sinocode-core/src/agent/tests/replay.rs`：用夹具里的脚本化模型响应驱动
+  真实 AgentLoop，断言请求次数、消息角色序列、工具结果与模型可见面。
+- 新增 5 个夹具（`crates/sinocode-core/tests/fixtures/replay/`）：纯文本、读文件、
+  读缺失文件恢复、任务清单更新、Goal Gate 拦截不完整总结。
+- 不变量：每次请求以 `system` 开头并带 `user`；工具调用后的下一次请求必须带 `tool` 历史。
+- `SINOCODE_SNAPSHOT=update` 刷新断言片段，`SINOCODE_REPLAY_DEBUG=1` 打印实际消息链。
+- 边界：不联网、不实现真实模型重录；工具真实执行，夹具使用临时工作目录。
+- 已做负向实证：改错一条断言后测试精确报出夹具名/角色/索引/实际内容。
+
+### 优化：图片卸载（image offload），长会话不再被旧图撑爆
+
+**来源**：`docs/dsh-gap-analysis-2026-11-23.md` G11。图片以 base64 内联进请求，
+一张 1MB 的 PNG 约占 1.33M 字符；旧图对当前任务价值很低，却每轮重复计入输入。
+
+- 新增 `crates/sinocode-core/src/agent/image_offload.rs`：请求构建时从最新往前保留
+  图片，超出张数（默认 4）或字节预算（默认 2MB）后，把整条消息的图片替换为文本占位符。
+- **`messages` 永远保留原图**，投影只作用于请求；rewind / 导出 / UI 不受影响。
+- 三条请求路径统一走 `AgentLoop::project_for_request`（context_edit + 图片卸载），
+  新增接线契约 `image-offload-request-projection`。
+- 配置：`AgentLoopConfig.max_inline_images` / `max_inline_image_bytes`。
+- 端到端快照 `image_offload_keeps_newest`：真实读取 5 张图，断言每次请求图片张数为
+  `[0,1,2,3,4,4]`，证明第 6 次请求确实卸载了最旧一张。
+- 边界：尚未实现 content-addressed 附件存储；恢复原图仍需 `read_file` 重新读取。
+
+### 工程：覆盖率门禁（sinocode-sandbox ≥ 80%）
+
+- CI 新增 `Coverage (sandbox)`：WSL/Ubuntu 用 `cargo-llvm-cov` 测得基线 **84.87%**
+  （3608 行），先设 80% 门槛，留 4.87pp 余量，后续按 crate 扩围再提高。
+- 显式覆盖仓库 `.cargo/config.toml` 的 Windows 默认 target 与 `crt-static`。
+- **顺带修复跨平台缺陷**：`permission` 的「反斜杠尾部规范化」用例原来用
+  `C:\Users\...` 断言 Windows 路径语义，在 Ubuntu 上必失败；改为 POSIX 路径验证
+  尾部分隔符规范化，Windows 语义单独 `#[cfg(windows)]` 门控。
+
 ## [1.0.593] — 2026-11-23
 
 ### 修复（复杂任务可靠性 P0/P1）：把「改 → 回读 → 抗回滚」变成确定性门禁

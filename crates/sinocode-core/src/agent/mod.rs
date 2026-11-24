@@ -1937,6 +1937,21 @@ pub struct AgentLoopConfig {
     /// TUI/Server 这类「展示级历史 + 权威历史双副本」前端开启后由 adapter 整体替换。
     #[serde(default)]
     pub emit_messages_synced: bool,
+
+    /// 图片卸载：单次请求最多保留的内联图片数（0 = 全部卸载）
+    ///
+    /// 投影只作用于**请求**，`messages` 永远保留原始图片；所以卸载不会让
+    /// `/rewind`、导出或 UI 丢掉图片，只是旧图不再占每轮输入 token。
+    /// 默认 4；需要保留更多时显式调大。
+    #[serde(default = "default_max_inline_images")]
+    pub max_inline_images: usize,
+
+    /// 图片卸载：单次请求保留图片的 base64 总字节上限（默认 2MB）
+    ///
+    /// 与 `max_inline_images` 同时生效，先到者触发卸载；URL 图片按 0 字节计，
+    /// 但仍占用图片张数配额。
+    #[serde(default = "default_max_inline_image_bytes")]
+    pub max_inline_image_bytes: usize,
 }
 
 impl AgentLoop {
@@ -2030,6 +2045,8 @@ impl Default for AgentLoopConfig {
             strict_tool_param_validation: true,
             emit_tool_call_delta: false,
             emit_messages_synced: false,
+            max_inline_images: default_max_inline_images(),
+            max_inline_image_bytes: default_max_inline_image_bytes(),
         }
     }
 }
@@ -3382,6 +3399,7 @@ mod git_snapshot;
 mod goal_gate;
 mod heuristics;
 mod hooks_sandbox;
+mod image_offload;
 mod mcp_tools;
 mod memory_accessors;
 mod model_chain;

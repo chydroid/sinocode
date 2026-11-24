@@ -47,7 +47,7 @@ impl AgentLoop {
             // 构建续写请求（clone messages，避免后续借用冲突）
             // P4：context_edit 投影——续写请求与主推理同一投影语义
             let model = self.model_name().to_string();
-            let messages_snapshot = self.project_context_edits(self.messages.clone());
+            let messages_snapshot = self.project_for_request(self.messages.clone());
             let mut request = ChatRequest::new(model, messages_snapshot);
             // 续写请求同样是「同会话的下一段前缀」，必须携带会话稳定缓存路由键
             // （否则截断续写这一跳落在另一个缓存区，白付一次整段 prefill）。

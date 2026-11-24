@@ -161,6 +161,22 @@ impl AgentLoop {
         crate::session_tree::project_messages_with_edits(messages, &self.entry_tree.edits)
     }
 
+    /// 请求前的完整投影：条目树编辑 + 图片卸载。
+    ///
+    /// **三条请求构造路径必须都走这里**（step_infer 路由/直连 + tool_execution
+    /// 续写）：只做 context_edit 不卸载图片，长会话仍会因旧图爆上下文；只卸载
+    /// 图片不做 context_edit，删除/替换指令就失效。
+    ///
+    /// 投影只影响本次请求，`self.messages` 永远保留原始图片与原始历史。
+    pub(crate) fn project_for_request(&self, messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+        let projected = self.project_context_edits(messages);
+        super::image_offload::project_image_offload(
+            projected,
+            self.config.max_inline_images,
+            self.config.max_inline_image_bytes,
+        )
+    }
+
     // =========================================================================
     // 分支（branch_at / switch_branch）
     // =========================================================================

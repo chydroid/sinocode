@@ -1,0 +1,57 @@
+{
+  "name": "read_file_then_answer",
+  "prompt": "读取 notes.txt 并复述内容",
+  "working_files": [
+    {
+      "path": "notes.txt",
+      "content": "REPLAY-CONTENT-42\n"
+    }
+  ],
+  "responses": [
+    {
+      "kind": "tool_call",
+      "call_id": "call_read_1",
+      "name": "read_file",
+      "arguments": {
+        "file_path": "${WORKDIR}/notes.txt"
+      }
+    },
+    {
+      "kind": "text",
+      "text": "<summary-start>\n## 任务完成\n- 已读取 notes.txt，内容为 REPLAY-CONTENT-42。\n</summary-end>"
+    }
+  ],
+  "expect": {
+    "request_count": 2,
+    "messages": [
+      {
+        "role": "user",
+        "contains": "读取 notes.txt"
+      },
+      {
+        "role": "assistant",
+        "contains": ""
+      },
+      {
+        "role": "tool",
+        "contains": "REPLAY-CONTENT-42"
+      },
+      {
+        "role": "assistant",
+        "contains": "## 任务完成"
+      }
+    ],
+    "tool_results": [
+      {
+        "tool_call_id": "call_read_1",
+        "contains": "REPLAY-CONTENT-42"
+      }
+    ],
+    "system_prompt_contains": [
+      "SinoCode"
+    ],
+    "tool_names_contains": [
+      "read_file"
+    ]
+  }
+}

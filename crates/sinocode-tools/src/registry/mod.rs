@@ -1531,6 +1531,8 @@ impl ToolRegistry {
         self.register_subagent_tools()?;
         // 持久化记忆工具：无条件注册为延迟工具（真正执行在 agent 层拦截分派）。
         self.register_memory_tools()?;
+        // 后台作业控制：复用执行器已有的后台进程表，延迟池。
+        self.register_job_tools()?;
 
         tracing::info!(
             "已注册 {} 个内置工具（其中 {} 个为延迟工具，不占每轮上下文）",
@@ -1756,6 +1758,100 @@ impl ToolRegistry {
         )?;
 
         tracing::debug!("记忆工具（memory_search / memory_save）已在延迟池就位");
+        Ok(())
+    }
+
+    /// 注册后台作业控制工具（job_list / job_output / job_kill）
+    ///
+    /// 后端能力早已存在（`ToolExecutor::{list_background_processes,
+    /// check_background_process, kill_background_process}`），但此前只能靠
+    /// 回执里的 PID + 日志路径手工 `read_file` + `taskkill`。这三个工具把
+    /// 已有能力结构化成模型可调用的动作，对齐 DSH 的同名工具。
+    ///
+    /// 全部进延迟池：后台作业是低频场景，schema 不该占每轮输入 token。
+    /// 对已存在的同名工具跳过，重复调用安全。
+    pub fn register_job_tools(&self) -> ToolResult<()> {
+        fn register_or_skip(registry: &ToolRegistry, tool: Tool) -> ToolResult<()> {
+            if registry.contains(&tool.name) || registry.is_deferred(&tool.name) {
+                tracing::debug!("作业工具 '{}' 已注册，跳过", tool.name);
+                return Ok(());
+            }
+            registry.register(tool)
+        }
+
+        register_or_skip(
+            self,
+            Tool::new(
+                "job_list",
+                "列出当前会话启动的后台作业（id、OS pid、命令、运行状态、退出码）。",
+                ToolCategory::Command,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }))
+            .with_system_prompt_snippet("列出后台作业（run_in_background 启动的命令去哪了）")
+            .with_usage_guidelines([
+                "先 job_list 拿 id，再 job_output / job_kill；不要用 tasklist 猜",
+                "作业表只覆盖当前会话 executor，跨会话进程查不到",
+            ])
+            .with_deferred(),
+        )?;
+
+        register_or_skip(
+            self,
+            Tool::new(
+                "job_output",
+                "读取后台作业的 stdout/stderr 与退出码，支持按字节分页。",
+                ToolCategory::Command,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer", "description": "作业 id（来自 job_list）"},
+                    "offset": {"type": "integer", "description": "起始字节偏移（默认 0）", "default": 0},
+                    "max_bytes": {"type": "integer", "description": "stdout/stderr 各自最多返回的字节数（默认 65536，最大 4MB）", "default": 65536}
+                },
+                "required": ["id"]
+            }))
+            .with_system_prompt_snippet("读后台作业输出（不用自己拼日志路径）")
+            .with_usage_guidelines([
+                "输出很长时用返回的 next_offset 继续读",
+                "running=true 时读到的是当前已捕获的前缀，不是最终结果"
+            ])
+            .with_deferred(),
+        )?;
+
+        register_or_skip(
+            self,
+            Tool::new(
+                "job_kill",
+                "终止后台作业及其整个进程树（Windows 用 Job Object，Unix 杀进程组）。",
+                ToolCategory::Command,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer", "description": "作业 id（来自 job_list）"}
+                },
+                "required": ["id"]
+            }))
+            .with_system_prompt_snippet("终止后台作业（含子进程，避免留下孤儿进程）")
+            .with_usage_guidelines([
+                "只终止本会话 job_list 里存在的作业；系统进程用 run_command 明确处理",
+                "作业已结束时返回退出码，不会报错",
+            ])
+            .with_deferred(),
+        )?;
+
+        tracing::debug!("作业工具（job_list / job_output / job_kill）已在延迟池就位");
         Ok(())
     }
 }

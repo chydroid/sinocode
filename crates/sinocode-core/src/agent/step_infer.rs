@@ -308,7 +308,7 @@ impl AgentLoop {
             // P4：context_edit 投影——请求侧按稳定 id 删除/替换目标消息，
             // self.messages 保持原始历史（压缩/rewind/导出不受影响）
             let mut request =
-                ChatRequest::new(model, self.project_context_edits(self.messages.clone()));
+                ChatRequest::new(model, self.project_for_request(self.messages.clone()));
             request = request.with_prompt_cache_key(self.prompt_cache_key());
 
             // 如果有可用工具且默认 provider 支持工具调用，则附加工具定义
@@ -785,8 +785,7 @@ impl AgentLoop {
         self.notify_model_switch(&model).await;
         self.last_inference_model = Some(model.clone());
         // P4：context_edit 投影（直连分支，语义与上方路由分支一致）
-        let mut request =
-            ChatRequest::new(model, self.project_context_edits(self.messages.clone()));
+        let mut request = ChatRequest::new(model, self.project_for_request(self.messages.clone()));
         // 缓存路由键与路由分支同口径：本分支（无 router / 无可用路由时的直连）
         // 此前漏设，OpenAI `prompt_cache_key` / Anthropic `metadata.user_id` 缺省，
         // 同一会话的请求可能散列到不同缓存区。

@@ -1,0 +1,63 @@
+{
+  "name": "todo_write_then_answer",
+  "prompt": "把接下来的工作加入任务清单",
+  "responses": [
+    {
+      "kind": "tool_call",
+      "call_id": "call_todo_1",
+      "name": "todo_write",
+      "arguments": {
+        "todos": [
+          {
+            "content": "梳理与 DSH 的差距",
+            "status": "completed",
+            "priority": "high"
+          },
+          {
+            "content": "落地会话级重放快照",
+            "status": "completed",
+            "priority": "high"
+          }
+        ],
+        "merge": false
+      }
+    },
+    {
+      "kind": "text",
+      "text": "<summary-start>\n## 任务完成\n- 已更新任务清单：差距梳理与快照落地均已完成。\n</summary-end>"
+    }
+  ],
+  "expect": {
+    "request_count": 2,
+    "messages": [
+      {
+        "role": "user",
+        "contains": "任务清单"
+      },
+      {
+        "role": "assistant",
+        "contains": ""
+      },
+      {
+        "role": "tool",
+        "contains": "落地会话级重放快照"
+      },
+      {
+        "role": "assistant",
+        "contains": "## 任务完成"
+      }
+    ],
+    "tool_results": [
+      {
+        "tool_call_id": "call_todo_1",
+        "contains": "梳理与 DSH 的差距"
+      }
+    ],
+    "system_prompt_contains": [
+      "SinoCode"
+    ],
+    "tool_names_contains": [
+      "todo_write"
+    ]
+  }
+}

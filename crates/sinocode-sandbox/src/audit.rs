@@ -47,6 +47,23 @@ fn increment_named(bucket: &mut Vec<(String, usize)>, key: String) {
     }
 }
 
+/// 审批生命周期阶段
+///
+/// 一次需要用户审批的操作会在审计里留下两条记录：
+/// - `Asked`：已把请求交给应答者（UI / 远程审批），此时 `result = Pending`；
+/// - `Decided`：拿到最终决定（用户、超时、策略回退或 fail-closed）。
+///
+/// 两条共享同一个 `permission_request_id`。崩溃或进程被杀时只会留下 `Asked`，
+/// 因此「有 asked 无 decided」本身就是可检测的未决请求证据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalPhase {
+    /// 请求已发出，等待决定
+    Asked,
+    /// 已得到最终决定
+    Decided,
+}
+
 /// 审计日志条目
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEntry {
@@ -67,6 +84,39 @@ pub struct AuditEntry {
     /// 权限审批请求 ID（关联 PermissionRequest.id，便于追踪审批流程）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_request_id: Option<String>,
+    /// 审批阶段（asked / decided）。
+    ///
+    /// 旧日志没有该字段，反序列化为 `None`，语义等同「单条终态记录」。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_phase: Option<ApprovalPhase>,
+    /// 谁做出了决定。
+    ///
+    /// 取值约定：
+    /// - `user`：UI / 远程应答者明确批准或拒绝；
+    /// - `timeout`：应答超时（按拒绝处理）；
+    /// - `queued`：应答者排队中、同步路径无法等待（按拒绝处理）；
+    /// - `policy.auto_allowed`：动作分级为 AutoAllowed；
+    /// - `policy.auto_approve_low_risk`：无应答者时按低风险策略自动放行；
+    /// - `policy.no_answerer_fallback`：无应答者时回退 `check_operation`（兼容旧行为，需警惕）；
+    /// - `policy.never`：`approval_policy = never`，无应答者直接拒绝；
+    /// - `hard_deny`：命中硬性拒绝规则；
+    /// - `once_grant`：消费了一次性会话授权。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+}
+
+impl AuditEntry {
+    /// 标记审批阶段
+    pub fn with_phase(mut self, phase: ApprovalPhase) -> Self {
+        self.approval_phase = Some(phase);
+        self
+    }
+
+    /// 标记决定来源
+    pub fn with_decided_by(mut self, by: impl Into<String>) -> Self {
+        self.decided_by = Some(by.into());
+        self
+    }
 }
 
 /// 审计日志查询过滤器
@@ -78,6 +128,8 @@ pub struct AuditFilter {
     pub min_risk: Option<RiskLevel>,
     /// 只看被拒绝的操作
     pub denied_only: bool,
+    /// 只看某个审批阶段（`None` = 全部）
+    pub phase: Option<ApprovalPhase>,
     /// 时间范围起始
     pub from: Option<DateTime<Utc>>,
     /// 时间范围结束
@@ -211,6 +263,8 @@ impl AuditLogger {
             details,
             action_tier: None,
             permission_request_id: None,
+            approval_phase: None,
+            decided_by: None,
         }
     }
 
@@ -237,6 +291,8 @@ impl AuditLogger {
             details,
             action_tier,
             permission_request_id,
+            approval_phase: None,
+            decided_by: None,
         }
     }
 
@@ -259,9 +315,16 @@ impl AuditLogger {
                     }
                 }
 
-                // 只看被拒绝的操作
-                if filter.denied_only && entry.result.is_allowed() {
+                // 只看被拒绝的操作（Pending 是「等待中」，不算拒绝）
+                if filter.denied_only && !matches!(entry.result, ApprovalResult::Denied { .. }) {
                     return false;
+                }
+
+                // 按审批阶段过滤
+                if let Some(phase) = filter.phase {
+                    if entry.approval_phase != Some(phase) {
+                        return false;
+                    }
                 }
 
                 // 时间范围过滤
@@ -483,8 +546,13 @@ impl AuditLogger {
     pub fn deny_stats(&self) -> DenyStats {
         let mut stats = DenyStats::default();
         for entry in &self.recent_entries {
+            // `asked` 阶段是同一次检查的中间记录：计入 total 会把一次检查
+            // 统计成两次，抬高分母、稀释拒绝率。
+            if matches!(entry.result, ApprovalResult::Pending) {
+                continue;
+            }
             stats.total += 1;
-            if !entry.result.is_allowed() {
+            if matches!(entry.result, ApprovalResult::Denied { .. }) {
                 stats.denied += 1;
                 increment_named(&mut stats.denied_by_risk, format!("{:?}", entry.risk_level));
                 increment_named(
@@ -537,6 +605,8 @@ mod tests {
             details: None,
             action_tier: None,
             permission_request_id: None,
+            approval_phase: None,
+            decided_by: None,
         }
     }
 
@@ -961,5 +1031,95 @@ mod tests {
         assert_eq!(stats.total, 0);
         assert_eq!(stats.deny_rate, 0.0);
         assert!(stats.summary().contains("检查 0 次"));
+    }
+
+    /// `asked` 阶段（Pending）不能计入检查次数，也不能算拒绝
+    #[tokio::test]
+    async fn test_deny_stats_excludes_asked_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut logger = AuditLogger::new(dir.path().to_path_buf());
+
+        let asked = make_entry(
+            OperationType::CommandExecute,
+            "cargo build",
+            RiskLevel::High,
+            ApprovalResult::Pending,
+        )
+        .with_phase(ApprovalPhase::Asked);
+        logger.log(asked).await;
+
+        let decided = make_entry(
+            OperationType::CommandExecute,
+            "cargo build",
+            RiskLevel::High,
+            ApprovalResult::Denied {
+                reason: "用户拒绝".into(),
+            },
+        )
+        .with_phase(ApprovalPhase::Decided);
+        logger.log(decided).await;
+
+        let stats = logger.deny_stats();
+        // total 只算 decided（1），而不是把 asked 也算成一次检查
+        assert_eq!(stats.total, 1);
+        assert_eq!(stats.denied, 1);
+    }
+
+    /// 审批阶段可过滤：asked 与 decided 共享 request id
+    #[tokio::test]
+    async fn test_query_by_approval_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut logger = AuditLogger::new(dir.path().to_path_buf());
+
+        let asked = make_entry(
+            OperationType::CommandExecute,
+            "cargo build",
+            RiskLevel::High,
+            ApprovalResult::Pending,
+        )
+        .with_phase(ApprovalPhase::Asked);
+        logger.log(asked).await;
+
+        let decided = make_entry(
+            OperationType::CommandExecute,
+            "cargo build",
+            RiskLevel::High,
+            ApprovalResult::Approved,
+        )
+        .with_phase(ApprovalPhase::Decided)
+        .with_decided_by("user");
+        logger.log(decided).await;
+
+        let only_asked = logger.query(AuditFilter {
+            phase: Some(ApprovalPhase::Asked),
+            ..Default::default()
+        });
+        assert_eq!(only_asked.len(), 1);
+        assert!(matches!(only_asked[0].result, ApprovalResult::Pending));
+
+        let only_decided = logger.query(AuditFilter {
+            phase: Some(ApprovalPhase::Decided),
+            ..Default::default()
+        });
+        assert_eq!(only_decided.len(), 1);
+        assert_eq!(only_decided[0].decided_by.as_deref(), Some("user"));
+    }
+
+    /// 旧审计日志（没有 phase / decided_by）仍可反序列化
+    #[test]
+    fn test_audit_entry_backward_compatible_deserialize() {
+        let old = serde_json::json!({
+            "id": "legacy-1",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "operation": "FileRead",
+            "target": "src/main.rs",
+            "risk_level": "Low",
+            "result": "Approved",
+            "details": null
+        });
+        let entry: AuditEntry = serde_json::from_value(old).expect("旧日志必须可读");
+        assert!(entry.approval_phase.is_none());
+        assert!(entry.decided_by.is_none());
+        assert!(entry.permission_request_id.is_none());
     }
 }

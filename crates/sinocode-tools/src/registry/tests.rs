@@ -426,6 +426,9 @@ fn deferred_tool_inventory_is_frozen() {
 
     let names = deferred_names_sorted(&registry);
     let expected = vec![
+        "job_kill",
+        "job_list",
+        "job_output",
         "list_directory",
         "list_sessions",
         "memory_save",

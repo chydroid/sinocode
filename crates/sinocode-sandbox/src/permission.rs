@@ -165,8 +165,16 @@ impl OperationRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ApprovalResult {
     Approved,
-    Denied { reason: String },
+    Denied {
+        reason: String,
+    },
     AutoApproved,
+    /// 已发起审批、尚未得到决定。
+    ///
+    /// 只出现在审计的 `asked` 阶段（`ApprovalPhase::Asked`）+ 可选的持久化占位里；
+    /// `guard_operation` 的返回值不会是这个状态。`is_allowed()` 对它与 `Denied`
+    /// 一样返回 false，避免调用方误把「等待中」当成放行。
+    Pending,
 }
 
 impl ApprovalResult {
@@ -1326,6 +1334,10 @@ impl PermissionManager {
         match self.check_file_path(path, false) {
             ApprovalResult::Approved | ApprovalResult::AutoApproved => Ok(()),
             ApprovalResult::Denied { reason } => Err(SandboxError::FileSystemDenied(reason)),
+            // 等待审批 ≠ 放行；旧接口没有审批通道，按拒绝处理（fail-closed）
+            ApprovalResult::Pending => Err(SandboxError::FileSystemDenied(
+                "文件访问仍在等待审批，按拒绝处理".to_string(),
+            )),
         }
     }
 
@@ -1334,6 +1346,9 @@ impl PermissionManager {
         match self.check_network(domain) {
             ApprovalResult::Approved | ApprovalResult::AutoApproved => Ok(()),
             ApprovalResult::Denied { reason } => Err(SandboxError::NetworkDenied(reason)),
+            ApprovalResult::Pending => Err(SandboxError::NetworkDenied(
+                "网络访问仍在等待审批，按拒绝处理".to_string(),
+            )),
         }
     }
 }
@@ -1788,7 +1803,18 @@ mod tests {
             Path::new("/app/.git/config"),
             ".git/config"
         ));
-        // 反斜杠尾部也应被规范化
+        // 反斜杠尾部也应被规范化（用 POSIX 路径验证，避免依赖 Windows 路径语义）
+        assert!(path_matches_protected(
+            Path::new("/home/user/.ssh/id_rsa"),
+            ".ssh\\"
+        ));
+    }
+
+    /// Windows 反斜杠路径的分隔符语义只在 Windows 上成立（Linux 的 `Path`
+    /// 不把 `\` 当分隔符），所以单独门控，避免 ubuntu CI 假失败。
+    #[cfg(windows)]
+    #[test]
+    fn test_path_matches_protected_windows_backslashes() {
         assert!(path_matches_protected(
             Path::new("C:\\Users\\user\\.ssh\\id_rsa"),
             ".ssh\\"
