@@ -163,22 +163,9 @@ cd gui && npx tsc --noEmit
 
 Interactive mode supports 40+ built-in slash commands (`/help` for the full list) and custom commands from `.claude/commands/*.md`.
 
-## Upgrading from CnCoder
+## Legacy data migration
 
-This project was formerly named **CnCoder** and was renamed to SinoCode in October 2026. Upgrade steps:
-
-1. **Uninstall the old CnCoder first**: Control Panel → "CnCoder" → Uninstall. **Do not** select "keep local user data" during uninstall.
-   The new version installs to `%LOCALAPPDATA%\SinoCode\sinocode-gui.exe`. Windows treats it as a different application
-   (the NSIS uninstall key is derived from the product name), so it will **not** overwrite the old version — both will coexist if you skip this step.
-2. **Then install the new version**. A one-time migration runs automatically on first launch. Content is preserved as-is and no files are deleted:
-   - `~\.cncoder\` → `~\.sinocode\` (config, chat history, skills, plugins, usage ledger, etc.)
-   - `%APPDATA%\cncoder\` → `%APPDATA%\sinocode\` (logs, user-level MCP config)
-   - project-local `.cncoder\` → `.sinocode\`, instruction file `CNCODER.md` → `SINOCODE.md`
-   - `CNCODER_*` environment variables automatically fall back to the matching `SINOCODE_*` names (an explicitly set new name wins).
-3. **Do not launch the old `cncoder-gui.exe` after migration**: it will see that `~\.cncoder` is missing, create a fresh empty directory,
-   and split your data into two copies.
-
-The Tauri identifier remains `com.cncoder.app`, so WebView2 user data (`%LOCALAPPDATA%\com.cncoder.app\`) and the Windows notification AUMID are unchanged — login state and caches are preserved.
+User data from the previous product name is migrated automatically on first launch; no manual steps are needed. The Tauri / WebView2 application identifier is intentionally unchanged so login state and caches are preserved. See [CHANGELOG.md](CHANGELOG.md) for the rename history.
 
 ## Compatibility
 

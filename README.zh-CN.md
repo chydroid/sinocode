@@ -189,23 +189,9 @@ cd gui && npx tsc --noEmit
 
 交互模式支持 40+ 内置斜杠命令（`/help` 查看完整列表），并兼容 `.claude/commands/*.md` 自定义命令。
 
-## 从 CnCoder 升级
+## 旧版数据迁移
 
-本项目原名 **CnCoder**，2026-10 更名为 SinoCode。升级步骤：
-
-1. **先卸载旧版 CnCoder**：控制面板 →「CnCoder」→ 卸载，卸载时**不要勾选**「不保留本地用户数据」。
-   新版安装到 `%LOCALAPPDATA%\SinoCode\sinocode-gui.exe`，Windows 会把它当作另一个应用
-   （NSIS 卸载注册键按产品名生成），**不会**原地覆盖旧版，旧版不卸载就会两份并存。
-2. **再安装新版**。首次启动时自动完成一次性迁移，内容原样保留、不删除任何文件：
-   - `~\.cncoder\` → `~\.sinocode\`（配置、聊天记录、skills、plugins、用量账本等）
-   - `%APPDATA%\cncoder\` → `%APPDATA%\sinocode\`（日志、用户级 MCP 配置）
-   - 项目内 `.cncoder\` → `.sinocode\`，指令文件 `CNCODER.md` → `SINOCODE.md`
-   - 环境变量 `CNCODER_*` 自动回落到同名 `SINOCODE_*`（新名已显式设置时以新名为准）
-3. **迁移后不要再启动旧版 `cncoder-gui.exe`**：它会发现 `~\.cncoder` 不存在而新建一个空目录，
-   导致数据分叉成两份。
-
-Tauri identifier 保留为 `com.cncoder.app`，因此 WebView2 用户数据（`%LOCALAPPDATA%\com.cncoder.app\`）
-与 Windows 通知 AUMID 不变，登录态和缓存不丢。
+旧产品名称下的用户数据会在首次启动时自动迁移，无需手工操作。Tauri / WebView2 应用标识符刻意保持不变，以保留登录态与缓存。更名历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 兼容性
 
