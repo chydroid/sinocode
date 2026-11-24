@@ -833,21 +833,28 @@ def log(msg):
     print("[python-upload] " + text.replace(token, "***"), flush=True)
 
 
-class Paced:
-    """只读节流包装：让 -LimitRateKB 在 Python 主路径上也生效。
+class PacedBytes:
+    """固定长度的 multipart body 流，同时兼容 -LimitRateKB 节流。
 
-    seek/tell 必须继续转发给底层文件，否则 requests 算不出 Content-Length，
-    会退化成 chunked 请求体——网关对 chunked 的处理更差。
+    `__len__` 让 requests 写入 Content-Length，不再退化成 chunked。
+    2026-11-24 v1.0.595 实测：Gitee 网关会 RST / SEC_E_MESSAGE_ALTERED 掉
+    chunked 的 15-18MB 上传；改显式长度后直连一次 201 成功。
     """
 
-    def __init__(self, fh, bytes_per_sec):
-        self.fh = fh
+    def __init__(self, data, bytes_per_sec):
+        self.data = data
         self.bps = bytes_per_sec
         self.sent = 0
         self.clock = None
+        self.pos = 0
+
+    def __len__(self):
+        return len(self.data)
 
     def read(self, size=-1):
-        buf = self.fh.read(size)
+        end = len(self.data) if size is None or size < 0 else min(self.pos + size, len(self.data))
+        buf = self.data[self.pos:end]
+        self.pos = end
         if buf:
             if self.clock is None:
                 self.clock = time.monotonic()
@@ -856,15 +863,6 @@ class Paced:
             if wait > 0:
                 time.sleep(wait)
         return buf
-
-    def seek(self, *args):
-        return self.fh.seek(*args)
-
-    def tell(self):
-        return self.fh.tell()
-
-    def __getattr__(self, item):
-        return getattr(self.fh, item)
 
 
 size = os.path.getsize(path)
@@ -891,18 +889,31 @@ for i in range(1, attempts + 1):
     route = "direct" if i <= direct_budget else "proxy"
     sess = _sess_direct if route == "direct" else _sess_proxy
     try:
+        # 固定长度 multipart：Gitee 上传网关对 chunked 大文件不稳（10054 / bad record mac）。
         with open(path, "rb") as f:
-            body = Paced(f, rate_kbps * 1024) if rate_kbps > 0 else f
-            r = sess.post(
-                url,
-                files={"file": (name, body, "application/octet-stream")},
-                headers={
-                    "Authorization": "token " + token,
-                    "User-Agent": "Mozilla/5.0",
-                },
-                timeout=(write_to, read_to),
-                verify=verify,
-            )
+            raw = f.read()
+        boundary = "----sinocode-upload-" + str(int(time.time() * 1000))
+        head = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{name}"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+        ).encode("utf-8")
+        tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
+        body = head + raw + tail
+        stream = PacedBytes(body, rate_kbps * 1024) if rate_kbps > 0 else body
+        r = sess.post(
+            url,
+            data=stream,
+            headers={
+                "Authorization": "token " + token,
+                "User-Agent": "Mozilla/5.0",
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Content-Length": str(len(body)),
+                "Connection": "close",
+            },
+            timeout=(write_to, read_to),
+            verify=verify,
+        )
         dt = time.time() - t0
         log(f"attempt {i}/{attempts} [{route}] HTTP {r.status_code} in {dt:.1f}s {r.text[:300]}")
         if 200 <= r.status_code < 300:
