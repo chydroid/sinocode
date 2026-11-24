@@ -40,7 +40,7 @@
 | P1-7 | 持久终端工具 | 基于现有 `pty` 能力 | `terminal_open/send/read/close` |
 | P1-8 | 附件存储 + 图像卸载 | `tools/attachment_store.rs`、`core/agent/image_offload.rs`、`entry_tree.rs` | 卸载按张数+字节保留最新且投影不动历史；卸载时落内容寻址仓库，占位符带 id，`read_attachment` 可恢复 | ✅ |
 | P1-9 | 压缩持久锁/孤儿检测 | `compaction_event.rs` + 镜像 | 崩溃后 `start` 无 `end` 可检测，拒绝二次压缩 |
-| P1-10 | 子代理控制面 | `subagent/*` | `list_agents/send_message/wait_agent/interrupt_agent` |
+| P1-10 | 子代理控制面 | `subagent/impl_control.rs`、`agent/subagent_control.rs` | 4 个工具已落地；消息仅内联模式，Fork 进程模式明确不支持 | ✅ |
 
 ### P2 · 体验与架构
 
@@ -379,7 +379,39 @@ cargo test -p sinocode-core --lib agent::tests::replay   2 passed（6 夹具）
 - 仓库是**本地非加密**存储；敏感截图会落盘，需由用户/沙箱策略决定是否允许读图。
 - 保留策略只按文件数，不按总字节；超大图多时仍可能占较多磁盘。
 
-## 11. 回滚
+## 11. 第六阶段：子代理控制面
+
+### 11.1 融合点（没有新调度器）
+
+| 工具 | 复用的既有机制 |
+|---|---|
+| `list_agents` | `SubagentManager::list_active` + `active_agents` 活跃表 |
+| `send_message` | 新增 per-agent 无界收件箱；内联循环每轮开始 `try_recv` 注入 user 消息 |
+| `wait_agent` | 轮询 `active_agents`（100ms），默认 60s / 上限 600s |
+| `interrupt_agent` | 已有 `cancel()` + `ActiveSubagent.cancellation_token` |
+
+执行点在 `AgentLoop`（`agent/subagent_control.rs`），与 `run_subagents_parallel` /
+`memory_*` 同一拦截链路；registry 只登记元数据（延迟池），不复制执行逻辑。
+
+### 11.2 关键约束
+
+- **只在请求边界注入消息**：子代理下一轮推理前才读收件箱，因此不会在
+  tool_call/tool_result 配对中间插入 user 消息。
+- **Fork 进程模式不支持消息**：父进程没有子进程的活通道，`send_message` 返回明确错误；
+  不做「假装送达」。
+- `ActiveAgentGuard` 在 Drop 时同时清理活跃槽位与收件箱，覆盖正常/报错/panic/abort 四路。
+
+### 11.3 验证
+
+```text
+cargo test -p sinocode-core --lib subagent_control   1 passed
+cargo test -p sinocode-tools --lib registry          42 passed
+```
+
+测试覆盖：未知 id/空消息拒绝、收件箱投递与一次性取走、非活跃 id 的 wait 立即返回、
+已完成 id 的 cancel 报错、未启用 SubagentManager 时 4 个工具优雅失败。
+
+## 12. 回滚
 
 - 审批：删除 `ApprovalPhase`/`decided_by`/`approval_policy` 相关改动；旧日志因
   `serde(default)` 仍可读，无需迁移。

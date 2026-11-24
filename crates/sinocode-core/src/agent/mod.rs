@@ -3416,6 +3416,7 @@ mod step_decide;
 mod step_infer;
 mod step_prompt;
 mod stream_inference;
+mod subagent_control;
 mod task_completion;
 #[cfg(test)]
 mod tests;

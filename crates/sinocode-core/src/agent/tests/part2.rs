@@ -6517,3 +6517,32 @@ async fn host_provenance_respects_sandbox_allowed_domains() {
     .await;
     assert!(matches!(verdict, SandboxVerdict::Allow));
 }
+
+/// 子代理控制工具必须在没有 SubagentManager 时优雅失败，而不是 panic/误派发。
+#[tokio::test]
+async fn agent_control_tools_require_subagent_manager() {
+    let agent = create_test_agent(MockProvider::new());
+    for name in [
+        "list_agents",
+        "send_message",
+        "wait_agent",
+        "interrupt_agent",
+    ] {
+        let args = serde_json::json!({"id": "x", "message": "hi"});
+        let result = agent
+            .execute_agent_control_tool(name, &args)
+            .await
+            .expect("控制工具不应返回 Err");
+        assert!(!result.success, "{name} 在未启用子代理时应失败");
+        assert!(
+            result.error.unwrap_or_default().contains("未启用"),
+            "{name} 的错误应说明子代理未启用"
+        );
+    }
+    assert!(crate::agent::subagent_control::is_subagent_control_tool(
+        "list_agents"
+    ));
+    assert!(!crate::agent::subagent_control::is_subagent_control_tool(
+        "read_file"
+    ));
+}

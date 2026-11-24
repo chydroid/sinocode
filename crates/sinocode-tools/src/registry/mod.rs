@@ -1529,6 +1529,8 @@ impl ToolRegistry {
         self.register_session_tools()?;
         // 子代理工具：无条件注册为延迟工具（CLI 与 GUI 都已接线）。
         self.register_subagent_tools()?;
+        // 子代理控制工具：真正执行在 AgentLoop 层（SubagentManager 只在 core）。
+        self.register_subagent_control_tools()?;
         // 持久化记忆工具：无条件注册为延迟工具（真正执行在 agent 层拦截分派）。
         self.register_memory_tools()?;
         // 后台作业控制：复用执行器已有的后台进程表，延迟池。
@@ -1891,6 +1893,112 @@ impl ToolRegistry {
         )?;
 
         tracing::debug!("附件工具（read_attachment）已在延迟池就位");
+        Ok(())
+    }
+
+    /// 注册子代理控制工具（list_agents / send_message / wait_agent / interrupt_agent）
+    ///
+    /// 真正执行在 AgentLoop 层（`agent/subagent_control.rs`），因为
+    /// `SubagentManager` 只存在于 core；这里只登记元数据，与 `memory_*` 同构。
+    /// 全部延迟 + 串行：低频，且会读写活跃表/取消令牌。
+    pub fn register_subagent_control_tools(&self) -> ToolResult<()> {
+        fn register_or_skip(registry: &ToolRegistry, tool: Tool) -> ToolResult<()> {
+            if registry.contains(&tool.name) || registry.is_deferred(&tool.name) {
+                tracing::debug!("子代理控制工具 '{}' 已注册，跳过", tool.name);
+                return Ok(());
+            }
+            registry.register(tool)
+        }
+
+        register_or_skip(
+            self,
+            Tool::new(
+                "list_agents",
+                "列出当前运行中的子代理（id、名称、状态、嵌套深度）。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }))
+            .with_system_prompt_snippet("列出运行中的子代理（要追问/等待/中断某个子代理时先取 id）")
+            .with_deferred(),
+        )?;
+
+        register_or_skip(
+            self,
+            Tool::new(
+                "send_message",
+                "给运行中的内联子代理发一条补充消息（下一轮推理前生效）。",
+                ToolCategory::System,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "子代理 id（来自 list_agents）"},
+                    "message": {"type": "string", "description": "补充指令或纠正"}
+                },
+                "required": ["id", "message"]
+            }))
+            .with_system_prompt_snippet("给运行中的子代理补充指令（Fork 进程模式不支持）")
+            .with_usage_guidelines([
+                "只在子代理跑偏/需要补约束时用；不要用它替代正常的并行派发",
+                "消息在下一轮推理前生效，不打断当前推理",
+            ])
+            .with_deferred(),
+        )?;
+
+        register_or_skip(
+            self,
+            Tool::new(
+                "wait_agent",
+                "等待指定子代理结束（从活跃表消失）或超时。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(false)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "子代理 id（来自 list_agents）"},
+                    "timeout_secs": {"type": "integer", "description": "最长等待秒数（默认 60，范围 1-600）", "default": 60}
+                },
+                "required": ["id"]
+            }))
+            .with_system_prompt_snippet("等待某个子代理结束（默认 60s，最多 600s）")
+            .with_deferred(),
+        )?;
+
+        register_or_skip(
+            self,
+            Tool::new(
+                "interrupt_agent",
+                "中断指定子代理（触发取消令牌，停止其后续推理）。",
+                ToolCategory::System,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "子代理 id（来自 list_agents）"}
+                },
+                "required": ["id"]
+            }))
+            .with_system_prompt_snippet("中断子代理（跑偏/重复/不再需要时用）")
+            .with_usage_guidelines([
+                "只在确实要放弃该子代理时用；仅想纠偏优先 send_message",
+                "中断后该子代理的产出可能不完整，不要把它当成功结果",
+            ])
+            .with_deferred(),
+        )?;
+
+        tracing::debug!("子代理控制工具（list_agents / send_message / wait_agent / interrupt_agent）已在延迟池就位");
         Ok(())
     }
 }

@@ -584,6 +584,18 @@ $contracts = @(
     @{
         id = 'read-attachment-registry'; needle = 'register_attachment_tools'; minHits = 2
         note = '附件取回：registry 定义 + register_builtin_tools 调用；缺调用则工具永不注册'
+    },
+    @{
+        id = 'subagent-control-dispatch'; needle = 'execute_agent_control_tool'; minFiles = 2
+        note = '子代理控制：subagent_control 实现 + impl_step 拦截；缺拦截会被当普通工具报未实现'
+    },
+    @{
+        id = 'subagent-inbox-poll'; needle = 'take_inbox('; minFiles = 2
+        note = '父→子消息：impl_control 定义收件端 + 内联循环取走并注入；缺一处消息永远送不到'
+    },
+    @{
+        id = 'subagent-control-registry'; needle = 'register_subagent_control_tools'; minHits = 2
+        note = '子代理控制：registry 定义 + register_builtin_tools 调用；缺调用则模型看不到 4 个工具'
     }
 )
 

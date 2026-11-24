@@ -117,6 +117,11 @@ impl SubagentManager {
 
         let start_time = std::time::Instant::now();
 
+        // 内联模式注册父→子收件箱；Fork 是独立进程，没有活通道。
+        if config.execution_mode == SubagentExecutionMode::Inline {
+            self.register_inbox(&id);
+        }
+
         info!(
             "子代理 [{}] ({}) 开始执行任务: {}，嵌套深度: {}",
             id, config.name, task, config.nesting_level
@@ -127,6 +132,8 @@ impl SubagentManager {
         // 永久泄漏导致后续派发"已达到最大并行子代理数限制"的事故）
         let _active_guard = ActiveAgentGuard::register(
             self.active_agents.clone(),
+            self.inboxes.clone(),
+            self.inbox_receivers.clone(),
             ActiveSubagent {
                 id: id.clone(),
                 name: config.name.clone(),
@@ -587,6 +594,8 @@ impl SubagentManager {
             // `self.inference_timeouts` 会让 `&self` 的借用逃出方法体
             // （error[E0521]: borrowed data escapes outside of method）。
             let inference_timeouts = self.inference_timeouts.clone();
+            let inboxes = self.inboxes.clone();
+            let inbox_receivers = self.inbox_receivers.clone();
 
             join_set.spawn(async move {
                 // 在每个 tokio task 中创建独立的 SubagentManager
@@ -596,6 +605,8 @@ impl SubagentManager {
                     router,
                     executor,
                     active_agents,
+                    inboxes,
+                    inbox_receivers,
                     default_provider,
                     default_model,
                     blackboard,

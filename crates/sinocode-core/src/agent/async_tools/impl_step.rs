@@ -839,6 +839,9 @@ impl AgentLoop {
                 } else if tool_name == "memory_save" {
                     // v1.0.448：持久化记忆写入由 agent 层分派
                     self.execute_memory_save_tool(&args).await
+                } else if crate::agent::subagent_control::is_subagent_control_tool(&tool_name) {
+                    // 子代理控制：SubagentManager 只存在于 core，必须在这里拦截分派
+                    self.execute_agent_control_tool(&tool_name, &args).await
                 } else if self.executor.registry().get(&tool_name).is_some()
                     // v1.0.440：延迟工具此刻还在延迟池里（registry.get 查不到），
                     // 但它是真实存在的内置工具 —— 必须走标准路径，让 executor 在

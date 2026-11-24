@@ -840,6 +840,9 @@ struct ActiveSubagent {
 /// panic、task 被 abort 四种路径都保证回收。
 struct ActiveAgentGuard {
     active_agents: Arc<RwLock<Vec<ActiveSubagent>>>,
+    inboxes: Arc<std::sync::Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>>>,
+    inbox_receivers:
+        Arc<std::sync::Mutex<HashMap<String, tokio::sync::mpsc::UnboundedReceiver<String>>>>,
     id: String,
 }
 
@@ -847,6 +850,10 @@ impl ActiveAgentGuard {
     /// 注册一条 Running 记录并返回守卫；守卫 drop 时记录必被移除。
     async fn register(
         active_agents: Arc<RwLock<Vec<ActiveSubagent>>>,
+        inboxes: Arc<std::sync::Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>>>,
+        inbox_receivers: Arc<
+            std::sync::Mutex<HashMap<String, tokio::sync::mpsc::UnboundedReceiver<String>>>,
+        >,
         agent: ActiveSubagent,
     ) -> Self {
         let id = agent.id.clone();
@@ -854,7 +861,12 @@ impl ActiveAgentGuard {
             let mut agents = active_agents.write().await;
             agents.push(agent);
         }
-        Self { active_agents, id }
+        Self {
+            active_agents,
+            inboxes,
+            inbox_receivers,
+            id,
+        }
     }
 }
 
@@ -864,6 +876,14 @@ impl Drop for ActiveAgentGuard {
         // try_write 正常必中；竞态失败时降级为后台任务回收；连 runtime 都没有的
         // 极端场景由 execute_parallel_inner 末尾的批次僵尸清理兜底。
         let id = self.id.clone();
+        // 收件箱是同步 std::sync::Mutex，随手清掉；receiver 可能已被循环取走，
+        // 这里 remove 是幂等的。
+        if let Ok(mut map) = self.inboxes.lock() {
+            map.remove(&id);
+        }
+        if let Ok(mut map) = self.inbox_receivers.lock() {
+            map.remove(&id);
+        }
         match self.active_agents.try_write() {
             Ok(mut guard) => {
                 let before = guard.len();
@@ -957,6 +977,12 @@ pub struct SubagentManager {
     executor: Arc<ToolExecutor>,
     /// 活跃的子代理
     active_agents: Arc<tokio::sync::RwLock<Vec<ActiveSubagent>>>,
+    /// 父→子消息发送端（key=子代理 id）。仅 Inline 模式注册；
+    /// 进程隔离的 Fork 模式没有活通道，`send_message` 会明确报不支持。
+    inboxes: Arc<std::sync::Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>>>,
+    /// 子代理循环启动时取走的收件端（取走后 map 里只剩发送端）。
+    inbox_receivers:
+        Arc<std::sync::Mutex<HashMap<String, tokio::sync::mpsc::UnboundedReceiver<String>>>>,
     /// 默认提供商名称
     default_provider: String,
     /// 默认模型名称
@@ -1060,6 +1086,7 @@ pub fn general_subagent_toolset() -> Vec<String> {
     tools
 }
 
+mod impl_control;
 mod impl_core;
 mod impl_execute;
 mod impl_loop;

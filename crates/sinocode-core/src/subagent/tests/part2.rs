@@ -1208,3 +1208,32 @@ async fn test_scoped_expired_deadline_with_auto_split_keeps_all_slots() {
         "预算耗尽时任务应全部记为失败"
     );
 }
+
+// ── 父→子控制面（send_message / wait / interrupt） ──
+
+#[tokio::test]
+async fn subagent_control_inbox_roundtrip_and_errors() {
+    let manager = super::part1::create_test_manager();
+
+    // 未知 id / 空消息
+    assert!(manager.send_message("missing", "hi").is_err());
+    assert!(manager.send_message("x", "   ").is_err());
+
+    // 注册收件箱 → 投递 → 循环侧取走
+    manager.register_inbox("agent-1");
+    manager
+        .send_message("agent-1", "please check X")
+        .expect("投递应成功");
+    let mut rx = manager.take_inbox("agent-1").expect("收件端应可取走");
+    assert_eq!(rx.recv().await.unwrap(), "please check X");
+    assert!(manager.take_inbox("agent-1").is_none(), "只能取一次");
+
+    // 不在活跃表 = 已结束（或从未启动），wait 立即成功
+    manager
+        .wait_for_agent("agent-1", std::time::Duration::from_millis(50))
+        .await
+        .expect("不在活跃表应立即返回");
+
+    // 已完成/不存在的子代理无法 interrupt
+    assert!(manager.cancel("agent-1").await.is_err());
+}

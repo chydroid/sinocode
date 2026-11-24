@@ -526,6 +526,9 @@ impl SubagentManager {
         // v1.0.413：触发条件补充运行时长维度（距 worker 总超时 ≤120s）。
         let mut finalize_nudge_sent = false;
 
+        // 获取子代理的父→子收件箱（仅 Inline 模式会注册；取走后 map 只剩发送端）
+        let mut inbox = self.take_inbox(id);
+
         // Agent Loop 主循环
         loop {
             // 总执行超时检查（与 Fork 模式一致，防止长任务无限挂起）
@@ -549,6 +552,22 @@ impl SubagentManager {
                 warn!("子代理 [{}] 达到最大迭代次数 {}", id, config.max_iterations);
                 limit_reason = Some("迭代次数上限");
                 break;
+            }
+
+            // 父代理补充消息：在构建下一次请求前注入为 user 消息。
+            // 不打断进行中的推理，因此不会破坏 tool_call/tool_result 配对。
+            if let Some(receiver) = inbox.as_mut() {
+                while let Ok(message) = receiver.try_recv() {
+                    messages.push(ChatMessage::user(format!(
+                        "[父代理补充消息] {message}\n\
+                         （把它纳入当前任务继续执行，不需要单独回复确认。）"
+                    )));
+                    info!(
+                        "子代理 [{}] 收到父代理补充消息（{} 字符）",
+                        id,
+                        message.len()
+                    );
+                }
             }
 
             // 检查上下文预算：只看最近一次请求的上下文规模（见 last_context_tokens 注释）

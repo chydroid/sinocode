@@ -23,6 +23,22 @@
 - 三个真实消费点：卸载写入、工具取回、执行器分派；新增 3 条接线契约。
 - 快照 `image_offload_keeps_newest` 增加断言：请求文本里必须出现 `read_attachment`。
 
+### 新增：子代理控制面（list_agents / send_message / wait_agent / interrupt_agent）
+
+**来源**：差距矩阵 G13——此前只有 `run_subagents_parallel` 一次性派发，无法追问、
+等待或中断运行中的子代理。
+
+- `list_agents`：复用 `SubagentManager::list_active`，返回 id/名称/状态/嵌套深度。
+- `send_message`：新增父→子无界收件箱，消息在子代理**下一轮推理前**以 user 身份注入；
+  不打断进行中的推理，因此不会破坏 tool_call/tool_result 配对。
+- `wait_agent`：轮询活跃表直到子代理结束，默认 60s、最多 600s。
+- `interrupt_agent`：复用已有 `cancel()` 与取消令牌。
+- 执行在 AgentLoop 层拦截（`agent/subagent_control.rs`），与 `run_subagents_parallel`、
+  `memory_*` 同构；registry 只登记元数据，全部进延迟池。
+- **边界**：仅内联（Inline）子代理支持消息；Fork 进程模式没有活通道，
+  `send_message` 明确报不支持而不是静默丢消息。
+- 新增 3 条接线契约；延迟工具清单 15 → 19。
+
 ## [1.0.594] — 2026-11-24
 
 ### 新增：后台作业控制工具（job_list / job_output / job_kill）
