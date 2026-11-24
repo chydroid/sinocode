@@ -524,13 +524,6 @@ impl AgentLoop {
             placeholder
         };
         self.messages.push(ChatMessage::tool_result(&tc.id, &text));
-        self.log_entry(LogEntry::ToolResult {
-            tool_call_id: tc.id.clone(),
-            tool_name: tool_name.to_string(),
-            content: text.clone(),
-            success: true,
-            timestamp: chrono::Utc::now().to_rfc3339(),
-        });
         let _ = self
             .event_tx
             .send(AgentStreamEvent::ToolExecuted {
@@ -948,15 +941,6 @@ impl AgentLoop {
         if let Some(sid) = self.session_id.as_deref() {
             crate::event_bus::publish_tool_completed(sid, &tc.id, tool_name, success, duration_ms);
         }
-
-        // 追加工具结果日志
-        self.log_entry(LogEntry::ToolResult {
-            tool_call_id: tc.id.clone(),
-            tool_name: tool_name.to_string(),
-            content: content.to_string(),
-            success,
-            timestamp: chrono::Utc::now().to_rfc3339(),
-        });
 
         // G14: 软中断注入 + 手动压缩
         // 在工具执行后的安全点，检查是否有用户补充信息待注入。

@@ -253,6 +253,27 @@ jobs:
       - name: 行覆盖率门禁（tools >= 70%）
         run: cargo llvm-cov --target x86_64-unknown-linux-gnu -p sinocode-tools --summary-only --fail-under-lines 70
 
+  # ── 性能预算（P1-3）：把既有 `#[ignore]` 基准接进 CI ──
+  # 这些用例不是基准测试框架，而是带**硬上限**的回归护栏：50 并发 read_file、
+  # 10 并发 write_file、20 独立 executor 并发搜索、10k 行文件读/搜。
+  # 共享 runner 比开发机慢，用 SINOCODE_PERF_BUDGET_MULTIPLIER=3 放宽到 3 倍，
+  # 仍能拦住数量级回归（例如并发退化为串行、文本搜索退化为 O(n²)）。
+  perf-budgets:
+    name: Perf Budgets (tools)
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-unknown-linux-gnu
+      RUSTFLAGS: ""
+      SINOCODE_PERF_BUDGET_MULTIPLIER: "3"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: perf-tools
+      - name: 并发与 10k 行性能预算
+        run: cargo test --target x86_64-unknown-linux-gnu -p sinocode-tools --test perf_concurrent --test perf_large_file -- --ignored --nocapture
+
   # ── Feature 组合构建（§7.8：extension-wasm 默认关，门控代码不在默认测试面里）──
   # 默认的 clippy/test job 永远不编译 extension-wasm 门控代码——feature 坏了
   # CI 也不会红。此 job 把「开」的一面补进门禁：feature 全量 lint + WASM 沙箱

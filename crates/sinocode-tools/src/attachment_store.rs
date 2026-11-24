@@ -106,10 +106,23 @@ impl AttachmentStore {
                 "media_type": media_type,
                 "data": base64_data,
             });
-            // 先写临时文件再 rename，避免进程中断留下半截 JSON
-            let tmp = self.dir.join(format!("{id}.tmp"));
+            // 先写临时文件再 rename，避免进程中断留下半截 JSON。
+            // 临时名带 pid + 纳秒，避免两个进程/线程同时卸载同一张图时互相覆盖；
+            // rename 撞上「目标已存在」说明另一路已完成，按成功处理（内容寻址，内容相同）。
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp = self
+                .dir
+                .join(format!("{id}.{}.{nanos}.tmp", std::process::id()));
             std::fs::write(&tmp, serde_json::to_vec(&payload).unwrap_or_default())?;
-            std::fs::rename(&tmp, &path)?;
+            if let Err(e) = std::fs::rename(&tmp, &path) {
+                let _ = std::fs::remove_file(&tmp);
+                if !path.exists() {
+                    return Err(AttachmentError::Io(e));
+                }
+            }
             self.prune_to(DEFAULT_MAX_FILES)?;
         }
         Ok(id)

@@ -168,7 +168,11 @@ if ($SkipChecks) {
     return , $ranges
   }
 
-  $changedRs = @(Get-ChangedPaths | Where-Object { $_ -like '*.rs' })
+  # 已删除的 .rs 文件（如本次删除死代码 session_log.rs）也要从 rustfmt 检查里排除：
+  # rustfmt 对不存在的路径会报错，但删除本身没有「未格式化代码」可言。
+  $changedRs = @(Get-ChangedPaths | Where-Object {
+      $_ -like '*.rs' -and (Test-Path -LiteralPath $_ -PathType Leaf)
+    })
   if ($changedRs.Count -eq 0) {
     Ok "无改动的 .rs 文件，跳过 rustfmt 检查"
   } else {
@@ -471,7 +475,20 @@ if ($WhatIf) {
     Die "待提交文件中疑似含密钥/凭据，已中止：$($sensitive -join ', ')`n请移出仓库或加入 .gitignore 后重试"
   }
 
-  if ($stagePaths.Count -gt 0) { Inv-Git add -- @stagePaths }
+  # `git add -- <path>` 对「工作区已删除且索引里也已移除」的路径会报
+  # pathspec did not match any files。把已消失的路径单独走 `git add -u`，
+  # 并且只在它仍是已跟踪文件时才处理（已 `git rm` 过的删除无需再 add）。
+  $existingPaths = @($stagePaths | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+  $missingPaths = @($stagePaths | Where-Object { -not (Test-Path -LiteralPath $_) })
+  if ($existingPaths.Count -gt 0) { Inv-Git add -- @existingPaths }
+  if ($missingPaths.Count -gt 0) {
+    $deletedTracked = @()
+    foreach ($p in $missingPaths) {
+      & git ls-files --error-unmatch -- $p *> $null
+      if ($LASTEXITCODE -eq 0) { $deletedTracked += $p }
+    }
+    if ($deletedTracked.Count -gt 0) { Inv-Git add -u -- @deletedTracked }
+  }
   $staged = @(& git diff --cached --name-only)
   if ($staged.Count -gt 0) {
     $msg = "release v$Version"; if ($Note) { $msg += " — $Note" }

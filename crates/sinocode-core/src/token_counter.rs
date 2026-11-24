@@ -474,7 +474,26 @@ pub fn estimate_context_tokens(
     anchor: Option<&ContextTokenAnchor>,
     current_injected_tokens: usize,
 ) -> usize {
-    measure_context(messages, anchor, current_injected_tokens).total
+    // 热路径刻意不经过 `measure_context`：那条路径要为 `/context` 额外生成
+    // per-message 表（一次 Vec 分配）。这里只求和，口径与 `measure_context` 一致，
+    // 由 `measure_context_matches_estimate_and_prices_each_message` 锁死。
+    if let Some(a) = anchor {
+        if let Some(idx) = messages
+            .iter()
+            .rposition(|m| m.role == "assistant" && MessageFingerprint::of(m) == a.assistant)
+        {
+            let trailing: usize = messages[idx + 1..]
+                .iter()
+                .map(count_chat_message_tokens)
+                .sum();
+            return a.history_total_tokens + trailing + current_injected_tokens;
+        }
+    }
+    messages
+        .iter()
+        .map(count_chat_message_tokens)
+        .sum::<usize>()
+        + 3
 }
 
 /// 一次上下文计量的完整快照（诊断/展示用，不进入热路径）

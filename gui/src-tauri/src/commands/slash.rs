@@ -977,7 +977,8 @@ async fn provider_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
 }
 
 /// 工具定义的序列化字符数（估算口径与 TUI 一致：约 3 字符 1 token）
-fn tool_definition_chars(state: &tauri::State<'_, Arc<AppState>>) -> Vec<(String, usize)> {
+/// 工具定义（name/description/parameters）的 token 估算，与 `TokenCounter` 同口径
+fn tool_definition_tokens(state: &tauri::State<'_, Arc<AppState>>) -> Vec<(String, usize)> {
     state
         .executor
         .registry()
@@ -989,9 +990,11 @@ fn tool_definition_chars(state: &tauri::State<'_, Arc<AppState>>) -> Vec<(String
                 "description": tool.description.clone(),
                 "parameters": tool.parameters.clone(),
             }))
-            .map(|s| s.chars().count())
-            .unwrap_or(0);
-            (tool.name.clone(), json)
+            .unwrap_or_default();
+            (
+                tool.name.clone(),
+                sinocode_core::TokenCounter::count_tokens(&json),
+            )
         })
         .collect()
 }
@@ -1000,9 +1003,13 @@ fn tool_definition_chars(state: &tauri::State<'_, Arc<AppState>>) -> Vec<(String
 async fn context_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
     let messages = state.current_messages.read().await.clone();
     let measurement = sinocode_core::token_counter::measure_context(&messages, None, 0);
-    let tools = tool_definition_chars(state);
-    let tool_chars: usize = tools.iter().map(|(_, chars)| chars).sum();
+    let tools = tool_definition_tokens(state);
+    let tool_tokens: usize = tools.iter().map(|(_, tokens)| *tokens).sum();
+    // GUI 的 current_messages 只有聊天历史，没有系统提示/usage 锚点，所以这里
+    // 明确标注口径：消息词法 + 工具 schema，仍不含系统提示。CLI 侧的 /context
+    // 走 AgentLoop::measure_context（带锚点 + 头部注入段），两者数字不必相等。
     let estimate = measurement.total;
+    let request_estimate = estimate.saturating_add(tool_tokens);
     let window = match state.get_default_provider().await {
         Some(provider) => provider.config().max_context_window,
         None => 0,
@@ -1015,16 +1022,16 @@ async fn context_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
         .map(|s| s.compaction_count)
         .unwrap_or(0);
     let mut s = format!(
-        "📊 上下文估算（词法）\n  消息数：{}\n  工具定义字符：{tool_chars}（{} 个工具）\n  估算 Token：{estimate}\n  上下文窗口：{}\n",
+        "📊 上下文估算（消息词法 + 工具定义，不含系统提示）\n  消息数：{}\n  消息估算 Token：{estimate}\n  工具定义估算：{tool_tokens} Token（{} 个工具）\n  合计估算：{request_estimate}\n  上下文窗口：{}\n",
         messages.len(),
         tools.len(),
         if window == 0 { "未知".to_string() } else { window.to_string() }
     );
     if window > 0 {
-        let used = estimate as f64 / window as f64 * 100.0;
+        let used = request_estimate as f64 / window as f64 * 100.0;
         s.push_str(&format!(
-            "  估算占用：{used:.1}%\n  剩余约：{}\n",
-            window.saturating_sub(estimate)
+            "  估算占用：{used:.1}%（不含系统提示）\n  剩余约：{}\n",
+            window.saturating_sub(request_estimate)
         ));
     }
     s.push_str(&format!(
@@ -1123,10 +1130,7 @@ fn truncate(text: &str, max_chars: usize) -> String {
 
 /// `/tools-audit`：估算工具定义占用的上下文 Token
 fn tools_audit_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
-    let mut rows: Vec<(String, usize)> = tool_definition_chars(state)
-        .into_iter()
-        .map(|(name, chars)| (name, chars / 3))
-        .collect();
+    let mut rows: Vec<(String, usize)> = tool_definition_tokens(state);
     rows.sort_by_key(|row| std::cmp::Reverse(row.1));
     let total: usize = rows.iter().map(|(_, tokens)| *tokens).sum();
     let mut s = format!(

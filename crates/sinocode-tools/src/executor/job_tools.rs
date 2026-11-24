@@ -124,7 +124,7 @@ pub(super) async fn execute_job_output(
     let job = executor.check_background_process(id).await?;
 
     let (stdout, out_more, next_offset) = byte_window(&job.stdout, offset, max_bytes);
-    let (stderr, err_more, _) = byte_window(&job.stderr, offset, max_bytes);
+    let (stderr, err_more, stderr_next_offset) = byte_window(&job.stderr, offset, max_bytes);
 
     let mut text = format!(
         "作业 #{} pid={} 状态={} 退出码={:?} 已运行={}s\n命令: {}\ncwd: {}\n",
@@ -157,7 +157,10 @@ pub(super) async fn execute_job_output(
         if stderr.is_empty() { "(空)" } else { &stderr }
     ));
     if err_more {
-        text.push_str("\n[stderr 未读完，可提高 max_bytes 或分段读取]");
+        text.push_str(&format!(
+            "\n[stderr 未读完，下一次用 offset={} 继续]",
+            stderr_next_offset.unwrap_or(offset)
+        ));
     }
 
     // 文本里已经带了窗口内的内容；结构化部分只放元数据，
@@ -173,6 +176,8 @@ pub(super) async fn execute_job_output(
                 "cwd": job.cwd,
                 "stdout_has_more": out_more,
                 "next_offset": next_offset,
+                "stderr_has_more": err_more,
+                "stderr_next_offset": stderr_next_offset,
                 "stdout_total_bytes": job.stdout.len(),
                 "stderr_total_bytes": job.stderr.len(),
             }),

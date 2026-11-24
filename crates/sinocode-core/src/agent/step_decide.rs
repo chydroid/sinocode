@@ -468,13 +468,6 @@ impl AgentLoop {
                     )
                 };
                 self.messages.push(ChatMessage::tool_result(id, &feedback));
-                self.log_entry(LogEntry::ToolResult {
-                    tool_call_id: id.clone(),
-                    tool_name: name.clone(),
-                    content: feedback.clone(),
-                    success: false,
-                    timestamp: chrono::Utc::now().to_rfc3339(),
-                });
             }
             self.transition_to(AgentState::BuildingPrompt, None);
             return Ok(());

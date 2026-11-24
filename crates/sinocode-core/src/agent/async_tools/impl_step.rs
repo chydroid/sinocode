@@ -2220,16 +2220,7 @@ impl AgentLoop {
             })
             .await;
 
-        // 追加压缩事件日志
         let messages_removed = messages_before.saturating_sub(messages_after);
-        self.log_entry(LogEntry::Compaction {
-            summary: format!(
-                "上下文压缩: {} 条消息 → {} 条消息",
-                messages_before, messages_after
-            ),
-            messages_removed,
-            timestamp: chrono::Utc::now().to_rfc3339(),
-        });
 
         // R10-DEEP-015: 发布 ContextCompacted 事件到 EventBus
         // （此前 publish_context_compacted 从未被调用，事件孤岛）

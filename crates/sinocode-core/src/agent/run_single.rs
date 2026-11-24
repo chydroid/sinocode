@@ -190,12 +190,6 @@ impl AgentLoop {
             }
         }
 
-        // 追加用户消息日志
-        self.log_entry(LogEntry::UserMessage {
-            content: prompt,
-            timestamp: chrono::Utc::now().to_rfc3339(),
-        });
-
         let mut total_tokens = 0u64;
         let mut tool_call_count = 0u64;
         let mut final_message = String::new();
@@ -637,17 +631,6 @@ impl AgentLoop {
             if let Some(anchor) = self.last_usage_token_anchor() {
                 self.state.token_anchor = Some(anchor);
             }
-
-            // 追加助手消息日志
-            self.log_entry(LogEntry::AssistantMessage {
-                content: content.clone(),
-                tool_calls: if tool_calls.is_empty() {
-                    None
-                } else {
-                    Some(tool_calls.iter().map(ToolCallSnapshot::from).collect())
-                },
-                timestamp: chrono::Utc::now().to_rfc3339(),
-            });
 
             // 从模型本次输出中刷新任务步骤计划（首轮声明步骤、推进时更新当前步骤）
             self.sync_task_steps(&content).await;

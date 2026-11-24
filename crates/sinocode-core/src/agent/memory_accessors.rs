@@ -716,30 +716,6 @@ impl AgentLoop {
         }
     }
 
-    /// 设置 Append-only 会话日志
-    ///
-    /// 启用后，Agent 在关键事件时会追加日志条目，
-    /// 实现增量持久化，避免 JSON 全量覆盖写入。
-    pub fn set_session_log(&mut self, log: SessionLog) {
-        self.session_log = Some(log);
-    }
-
-    /// 获取会话日志引用
-    pub fn session_log(&self) -> Option<&SessionLog> {
-        self.session_log.as_ref()
-    }
-
-    /// 追加日志条目（如果已启用会话日志）
-    ///
-    /// 内部辅助方法，追加失败时仅记录警告，不中断 Agent 流程。
-    pub(super) fn log_entry(&self, entry: LogEntry) {
-        if let Some(ref log) = self.session_log {
-            if let Err(e) = log.append(&entry) {
-                warn!("追加会话日志失败: {}", e);
-            }
-        }
-    }
-
     /// 保存当前上下文快照到外部存储
     ///
     /// 在 agent.run() 的关键节点（如压缩后、返回前）调用，

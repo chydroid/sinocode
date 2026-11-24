@@ -14,6 +14,16 @@ fn ctx_in(dir: &std::path::Path) -> ToolContext {
     }
 }
 
+/// 性能预算倍率（共享 CI runner 比开发机慢；3x 仍能拦住数量级回归）
+fn budget_ms(base: u128) -> u128 {
+    std::env::var("SINOCODE_PERF_BUDGET_MULTIPLIER")
+        .ok()
+        .and_then(|v| v.parse::<u128>().ok())
+        .filter(|m| *m >= 1)
+        .unwrap_or(1)
+        .saturating_mul(base)
+}
+
 /// TC-6.1: 50 个并发 read_file 不应因锁竞争显著降级
 #[tokio::test]
 #[ignore = "并发性能测试"]
@@ -57,7 +67,7 @@ async fn perf_concurrent_read_file_50() {
     );
     assert_eq!(success, 50);
     assert!(
-        elapsed.as_millis() < 2000,
+        elapsed.as_millis() < budget_ms(2000),
         "并发 read_file 耗时过长: {:?}",
         elapsed
     );
@@ -102,7 +112,7 @@ async fn perf_concurrent_write_file_10() {
     );
     assert_eq!(success, 10);
     assert!(
-        elapsed.as_millis() < 2000,
+        elapsed.as_millis() < budget_ms(2000),
         "并发 write_file 耗时过长: {:?}",
         elapsed
     );
@@ -151,7 +161,7 @@ async fn perf_concurrent_search_files_20() {
     );
     assert_eq!(success, 20);
     assert!(
-        elapsed.as_millis() < 3000,
+        elapsed.as_millis() < budget_ms(3000),
         "并发 search_files 耗时过长: {:?}",
         elapsed
     );

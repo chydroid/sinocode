@@ -9,8 +9,11 @@
 //   使 Goal Gate 的收尾仲裁真的按用户目标判定；
 // - `get_goal` → 返回两者当前值。
 //
-// 边界：`create_goal` 不覆盖已有目标（避免模型静默改掉用户目标）；
-// 需要修改时走 `update_goal`。`clear: true` 与 `/goal clear` 同义。
+// 边界：`create_goal` 不覆盖**已显式注册的** GoalCondition（避免模型静默改掉
+// 用户通过 `/goal` 设置的目标）；`root_goal` 本身可能由首条用户消息自动派生，
+// 因此 create/update 会把它替换为模型显式声明的目标，这是预期行为。
+// 需要修改已有条件时走 `update_goal`。`clear: true` 与 `/goal clear` 同义：
+// 只清 GoalCondition，保留 root_goal 作为会话上下文。
 // =============================================================================
 
 use super::*;
@@ -80,7 +83,7 @@ impl AgentLoop {
                 if self.goal_condition().is_some() {
                     return Ok(ToolExecutionResult::failure(
                         tool_name,
-                        "已有目标条件；请用 update_goal 修改，避免静默覆盖用户目标",
+                        "已有显式目标条件；请用 update_goal 修改，避免静默覆盖用户设置",
                     ));
                 }
                 let Some(description) = description else {

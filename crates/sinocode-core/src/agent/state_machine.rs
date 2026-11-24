@@ -288,14 +288,6 @@ impl AgentLoop {
         let error_feedback = format!("工具执行失败: {}", error_msg);
         self.messages
             .push(ChatMessage::tool_result(&tc.id, &error_feedback));
-
-        self.log_entry(LogEntry::ToolResult {
-            tool_call_id: tc.id.clone(),
-            tool_name: tc.function.name.clone(),
-            content: error_feedback,
-            success: false,
-            timestamp: chrono::Utc::now().to_rfc3339(),
-        });
     }
 
     /// 重置 Agent 到初始状态

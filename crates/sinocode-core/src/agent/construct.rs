@@ -243,7 +243,6 @@ impl AgentLoop {
             project_context_applied: None,
             planned_steps: Vec::new(),
             plan_file_path: None,
-            session_log: None,
             stream_rules: crate::stream_rules::StreamRuleEngine::new(),
             task_tree: crate::task_tree::TaskTree::new(),
             stop_reminder_injected: false,

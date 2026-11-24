@@ -6,7 +6,66 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
-## [Unreleased]
+## [1.0.595] — 2026-11-24
+
+### 清理：删除死代码 `session_log.rs`（G24 / P1-5）
+
+**来源**：差距矩阵 G24——`set_session_log` 全仓零调用，`SessionLog::` 只出现在自身测试，
+因此 12 处 `log_entry(...)` 恒为 no-op，文档里「append-only 审计日志」能力名不副实。
+
+- 删除 `crates/sinocode-core/src/session_log.rs`（417 行）及其 `pub use`。
+- 删除 `AgentLoop.session_log` 字段、`set_session_log` / `session_log` / `log_entry`
+  三个访问器，以及 12 处调用点（用户/助手消息、工具结果、压缩事件）。
+- 运行时审计仍由 `sinocode-sandbox::audit`（审批审计对）与 `session_entry_log`
+  （条目树导出）承担，能力没有减少；`decision_journal` 的注释同步修正。
+- 注：该模块此前**没有**进零引用棘轮基线——`lib.rs` 的 `pub use session_log::…`
+  被扫描器当成引用，这正是「re-export 假阳性」的典型；删除后基线不变（29 条）。
+
+### 门禁：性能预算进 CI（P1-3）
+
+- 既有 `perf_concurrent`（50 并发读 / 10 并发写 / 20 独立 executor 搜索）与
+  `perf_large_file`（10k 行读/搜、HTML 转换）都是 `#[ignore]` 基准，此前**从不进 CI**。
+- 新增 `Perf Budgets (tools)` job，用 `--ignored` 跑这些带硬上限的用例；
+  预算可通过 `SINOCODE_PERF_BUDGET_MULTIPLIER` 缩放，CI 设 3 倍以适配共享 runner，
+  仍能拦住「并发退化为串行」「搜索退化为 O(n²)」这类数量级回归。
+
+### 修复：token 热路径回归（自己引入的）
+
+- `estimate_context_tokens` 之前改为委托 `measure_context`，导致**每轮热路径**
+  也生成 per-message `Vec`——与函数注释「热路径不付这份分配」相反。
+- 恢复热路径独立求和（与 `measure_context` 同口径），per-message 表只在
+  `/context` 诊断时生成；同口径由既有测试锁死。
+
+### 修复：目标工具语义与注释一致
+
+- `create_goal` 的拒绝条件只针对**已显式注册的 GoalCondition**；`root_goal` 会由首条
+  用户消息自动派生，因此 create/update 会把它替换为模型显式目标。原注释写成
+  「不覆盖已有目标」，与实际行为不符，现按真实语义修正并补充 CHANGELOG 说明。
+
+### 修复：`job_output` stderr 分页与附件写入竞态
+
+- `job_output` 现在同时返回 `stderr_has_more` / `stderr_next_offset`，文本提示可直接
+  接着读，不必靠猜；stdout/stderr 仍共用同一 `offset`（接口保持简单）。
+- `AttachmentStore::store_image` 的临时文件改为 `pid + 纳秒` 唯一名；rename 撞上
+  「目标已存在」按成功处理（内容寻址、内容相同），避免并发卸载同一张图时误报失败。
+
+### 修复：发布脚本对已删除 .rs 文件的两处误判
+
+- `publish.ps1` 的「只格式化本次改动」检查把 `git status` 中的**已删除文件**也送进
+  `rustfmt --check`，删除 `session_log.rs` 后预检直接失败；
+  提交阶段又把同一个已删除路径送给 `git add --`，报 `pathspec did not match`。
+- 改为：rustfmt 只检查仍存在的 `.rs`；已消失的路径只对仍在索引中的文件走
+  `git add -u`（已 `git rm` 的删除无需再 add）。
+
+### 修复：用量账本测试的跨模块并发污染
+
+- `cargo test --workspace --lib --bins` 偶发失败：`usage_accounting` 的「空账本」断言
+  被并发的 AgentLoop mock usage 写入污染（同一进程内另一个测试把 `SINOCODE_HOME`
+  指向自己的 tempdir，其它测试顺路写进去）。core 单测连跑 10 次可复现约 2 次失败。
+- 修复：core 单测构建加**线程局部写入闸门**，只有 `usage_accounting` 隔离用例
+  （`setup_isolated_home`）所在的线程允许 `record_usage` 落盘；其它测试的 mock usage
+  一律丢弃。同时让 `TempDir` 活到用例结束（原先 `.0` 取 guard 时立即删除目录）。
+- 验证：core 单测连续 15 次全绿，workspace `--lib --bins` 全绿。
 
 ### 新增：内容寻址附件仓库 + `read_attachment`（图片卸载的恢复闭环）
 
@@ -50,7 +109,9 @@
 ### 新增：目标工具（create_goal / get_goal / update_goal）
 
 - 复用 `root_goal` 与 `GoalCondition`（CLI `/goal`、Goal Gate 的同一份状态），不新建目标存储。
-- `create_goal` 在已有目标时拒绝，避免静默覆盖用户目标；`update_goal` 可改描述/条件或 `clear`。
+- `create_goal` 在已有**显式 GoalCondition** 时拒绝，避免静默覆盖用户 `/goal` 设置；
+  `root_goal` 可能由首条用户消息自动派生，create/update 会把它替换为模型显式目标。
+  `update_goal` 可改描述/条件或 `clear`。
 - 执行在 AgentLoop 层拦截，registry 只登记元数据并进延迟池；新增 2 条接线契约。
 
 ### 改进：token 计量统一（`/context`）
@@ -59,7 +120,9 @@
   （usage 锚点优先、缺失回退词法），额外给出每条消息的价格与 `anchor_used`。
 - CLI `/context` 改为读取 `AgentLoop::measure_context()`，显示当前估算、压缩阈值、
   计量口径与最大消耗的 3 条消息；不再只显示累计用量。
-- GUI `/context` 不再用 `字符数 / 3` 的粗估，改用同一套 core 计量。
+- GUI `/context` 不再用 `字符数 / 3` 的粗估，消息走同一套 core 词法计量；工具定义也改用
+  `TokenCounter::count_tokens`（`/tools-audit` 同步），并明确标注「不含系统提示」——
+  GUI 只有聊天历史、没有 AgentLoop 锚点，数字与 CLI 不必相等。
 - 热路径保持原样：每轮多次触发仍只取 total，不付出 per-message Vec 分配。
 
 ### 修复：`sinocode-tools` 的跨平台测试（ubuntu CI / 覆盖率编译失败）

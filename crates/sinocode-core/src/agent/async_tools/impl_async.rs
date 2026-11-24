@@ -211,14 +211,7 @@ impl AgentLoop {
             })
             .await;
 
-        // 5) 日志 + 攒一行提醒（下一次 step_build_prompt 注入）
-        self.log_entry(LogEntry::ToolResult {
-            tool_call_id: c.call_id.clone(),
-            tool_name: c.tool_name.clone(),
-            content: text.clone(),
-            success: c.outcome.success,
-            timestamp: chrono::Utc::now().to_rfc3339(),
-        });
+        // 5) 攒一行提醒（下一次 step_build_prompt 注入）
         let head = text.trim().lines().next().unwrap_or("").trim();
         let preview = if head.chars().count() > 120 {
             let h: String = head.chars().take(120).collect();

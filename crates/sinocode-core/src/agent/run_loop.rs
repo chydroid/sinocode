@@ -700,7 +700,6 @@ impl AgentLoop {
                 ChatMessage::user_multimodal(&effective_message, images)
             }
         };
-        let user_content = user_msg.content.as_text();
 
         self.messages.push(user_msg);
 
@@ -717,12 +716,6 @@ impl AgentLoop {
                 }
             }
         }
-
-        // 追加用户消息日志
-        self.log_entry(LogEntry::UserMessage {
-            content: user_content,
-            timestamp: chrono::Utc::now().to_rfc3339(),
-        });
 
         // 轮次回退：在 Agent 处理前创建"轮次检查点"，保存当前对话与文件状态，
         // 供前端"回退到本轮聊天之前的状态"按钮使用（对标 Claude Code /rewind）。

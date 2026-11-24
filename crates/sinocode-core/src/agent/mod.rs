@@ -44,7 +44,6 @@ use crate::error::{CoreError, CoreResult};
 use crate::goal_evaluator::{EvaluationEvidence, GoalEvaluator};
 use crate::memory::MemoryManager;
 use crate::prompt_cache::PromptCache;
-use crate::session_log::{LogEntry, SessionLog, ToolCallSnapshot};
 use crate::subagent::SubagentManager;
 use crate::task_tree::TaskNode;
 use crate::token_counter::TokenCounter;
@@ -3007,9 +3006,6 @@ pub struct AgentLoop {
 
     /// 最近一次生成的计划文件路径（项目相对路径，便于压缩后引用时省 token）
     plan_file_path: Option<String>,
-
-    /// Append-only 会话日志（可选，用于增量持久化）
-    session_log: Option<SessionLog>,
 
     /// 流式规则引擎（TTSR：正则匹配流式输出，触发时中止+注入+重试）
     stream_rules: crate::stream_rules::StreamRuleEngine,

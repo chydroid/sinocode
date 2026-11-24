@@ -87,7 +87,6 @@ pub mod session_backup_pruning;
 pub mod session_context;
 pub mod session_effort;
 pub mod session_entry_log;
-pub mod session_log;
 pub mod session_metrics;
 pub mod session_search;
 pub mod session_store;
@@ -281,7 +280,6 @@ pub use selfdev::{
     SelfDevPlanner, SelfDevProfile, SelfDevResult, SelfDevStep,
 };
 pub use session::{Session, SessionConfig, SessionId, SessionSnapshot, SessionStatus, SnapshotId};
-pub use session_log::{LogEntry, SessionConfigSnapshot, SessionLog, ToolCallSnapshot};
 pub use session_store::{
     generate_session_id, CostAggregate, MirrorAudit, SessionData, SessionMetadata, SessionStore,
 };

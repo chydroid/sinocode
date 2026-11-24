@@ -33,9 +33,9 @@
 |---|---|---|---|
 | P1-1 | 后台作业工具 `job_list/job_output/job_kill` | `sinocode-tools/src/registry/mod.rs`、`executor/` | 列表含 id/pid/命令/状态/退出码；输出可分页；kill 幂等；全部 deferred | ✅ |
 | P1-2 | 覆盖率门禁（核心 crate 增量） | `.github/workflows/ci.yml` | `sinocode-sandbox` 行覆盖 ≥80% 已落地；其余 crate 分批扩围 | ✅ 部分 |
-| P1-3 | 性能预算门禁 | `crates/sinocode-tools/tests/perf_*` 现有基准 → CI | 长会话/大文件阈值可回归 |
+| P1-3 | 性能预算门禁 | `crates/sinocode-tools/tests/perf_*` 现有基准 → CI | 长会话/大文件阈值可回归 | ✅ |
 | P1-4 | 文档链接/引用门禁 | `scripts/check-docs.ps1` + CI | 相对链接坏链失败；跳过 URL/anchor | ✅ |
-| P1-5 | 清理死代码 `session_log.rs` | `core/agent/*`、`session_log.rs` | 12 处 `log_entry` 调用点移除；`cargo check` 绿 |
+| P1-5 | 清理死代码 `session_log.rs` | `core/agent/*`、`session_log.rs` | 12 处 `log_entry` 调用点移除；`cargo check` 绿 | ✅ |
 | P1-6 | LSP 工具 | 新 crate/模块 + `lsp` deferred 工具 | 定义/引用/诊断三类查询 |
 | P1-7 | 持久终端工具 | 基于现有 `pty` 能力 | `terminal_open/send/read/close` |
 | P1-8 | 附件存储 + 图像卸载 | `tools/attachment_store.rs`、`core/agent/image_offload.rs`、`entry_tree.rs` | 卸载按张数+字节保留最新且投影不动历史；卸载时落内容寻址仓库，占位符带 id，`read_attachment` 可恢复 | ✅ |
@@ -443,7 +443,10 @@ Goal Gate 的收尾仲裁直接消费这份条件，因此不是「只写不读�
   `total` 与热路径 `estimate_context_tokens` 完全同口径（锚点优先、缺失回退词法）。
 - `AgentLoop::measure_context()` 提供当前会话快照；CLI `/context` 用它显示
   当前估算、压缩阈值、计量口径与最大消耗的 3 条消息。
-- GUI `/context` 从 `字符数 / 3` 改为调用同一函数，两个宿主口径一致。
+- GUI `/context` 从 `字符数 / 3` 改为调用同一套 core 词法计量，工具定义改用
+  `TokenCounter::count_tokens`（`/tools-audit` 同步）。**边界**：GUI 的
+  `current_messages` 只有聊天历史、没有 AgentLoop 的 usage 锚点与系统提示，
+  因此界面明确标注「不含系统提示」，两个宿主用同一计量函数但数字不必相等。
 - 热路径不调用 `measure_context`（避免每轮多次的 per-message Vec 分配）。
 
 ### 12.3 验证
@@ -455,7 +458,58 @@ cargo test -p sinocode-tools --lib registry                            42 passed
 cargo check -p sinocode-cli / -p sinocode-gui                          通过
 ```
 
-## 13. 回滚
+## 13. 第八阶段：死代码清理、性能门禁与自查修复（2026-11-24）
+
+### 13.1 清理 `session_log.rs`（P1-5）
+
+| 项 | 内容 |
+|---|---|
+| 证据 | `set_session_log` 全仓零调用；`SessionLog::` 只在本文件测试；12 处 `log_entry(...)` 恒为 no-op |
+| 删除 | `session_log.rs`（417 行）+ `lib.rs` 的 `pub mod` / `pub use` + `AgentLoop.session_log` 字段 + 三个访问器 |
+| 调用点 | 用户消息（`run_loop`/`run_single`）、助手消息（`run_single`/`step_infer`×2）、工具结果（`step_decide`/`state_machine`/`impl_async`/`impl_finalize`×2）、压缩事件（`impl_step`） |
+| 能力不减 | 审计仍由 `sinocode-sandbox::audit` 与 `session_entry_log` 承担；本模块从未产生过实际日志 |
+| 棘轮 | 该模块此前靠 `pub use` 被当成「有引用」，所以**不在**零引用基线里（re-export 假阳性的实例）；删除后基线 29 条不变 |
+
+### 13.2 性能预算进 CI（P1-3）
+
+既有 `perf_concurrent` / `perf_large_file` 是带硬上限的 `#[ignore]` 用例，但从未在 CI 跑。
+
+- 新增 `Perf Budgets (tools)` job：`--ignored` 跑 50 并发读、10 并发写、20 独立 executor
+  搜索、10k 行读/搜；本地实测 22ms / 20ms / 456ms / 4.4ms / 84ms。
+- 预算用 `SINOCODE_PERF_BUDGET_MULTIPLIER` 缩放，CI 设 **3x** 适配共享 runner；
+  仍能拦住数量级回归（并发退化、搜索退化）。
+- 门槛不是绝对性能承诺：只保证不去掉并发/不引入平方级扫描。
+
+### 13.3 本轮自查修掉的问题
+
+| 问题 | 影响 | 修复 |
+|---|---|---|
+| `estimate_context_tokens` 委托 `measure_context` | **每轮热路径**多分配一个 per-message Vec，与注释相反 | 恢复独立求和；同口径由测试锁死 |
+| `create_goal` 注释称「不覆盖已有目标」 | 实际 `root_goal` 会被自动派生并覆盖，注释误导 | 按真实语义改写注释/CHANGELOG；拒绝条件明确为「已有显式 GoalCondition」 |
+| `job_output` stderr 无下一页偏移 | 按 stdout 的 `next_offset` 续读会跳过 stderr 中段 | 增加 `stderr_has_more` / `stderr_next_offset` |
+| 附件写入用固定 `<id>.tmp` | 并发卸载同一张图时互相覆盖/rename 失败 | 临时名带 pid+纳秒；rename 目标已存在按成功处理 |
+| GUI `/context` 把「消息估算」标成总上下文 | GUI 没有系统提示/锚点，数字会明显偏小 | 界面标注「不含系统提示」，工具定义单列并用同一 `TokenCounter` 估算 |
+| `usage_accounting` 空账本草测偶发红 | 并发 AgentLoop mock usage 借别人的 `SINOCODE_HOME` 写账本 | 线程局部写入闸门 + TempDir 活到用例结束；core 连跑 15 次全绿 |
+
+### 13.4 仍未实施（独立立项，不宣称完成）
+
+| 项 | 为什么不在本轮硬做 |
+|---|---|
+| P0-4 Windows 写隔离 | 需要受限令牌 + capability SID + Low integrity 的完整设计与 Win32 实测，风险高 |
+| P1-6 LSP 工具 | 全新子系统（语言服务器生命周期、stdio/JSON-RPC、项目根发现），不是接线量级 |
+| P1-7 持久终端 | 仓库当前**没有** pty 依赖；引入 `portable-pty` + 会话管理需独立评审 |
+| P1-9 压缩锁/孤儿检测 | 需要持久化锁协议与崩溃恢复语义，且要避免与现有压缩三路冲突 |
+| P2-1 `exit_plan_mode` / `schedule_*` | 见 §12.1：前者缺宿主批准语义，后者缺常驻调度器，硬接即死代码 |
+| P2-2 `present` / worktree 工具 | 需要先有 GUI 交付物载体；CLI `/batch` 的 worktree 逻辑仍是进程内实现 |
+| P2-4 会话级审批策略 | 需要会话持久化字段 + 运行中 guard 重建 + GUI 开关，牵动三个宿主 |
+| P2-5 GUI 作业/计划面板 | 需要 GUI 数据源与渲染，当前只有 CLI 侧 |
+| P2-6 渲染注册式节点 | 前端重构（`ChatPanel` 拆分），与本轮 Rust 侧无耦合 |
+| P2-7 架构目录/重复代码检测 | 需要先定「生成物 + 基线 + 误报策略」，否则会变成噪声门禁 |
+
+**结论**：DSH 借鉴中「可融合、可验证」的条目已全部落地；以上 10 项均需要新子系统或
+跨宿主改造，继续塞进同一版本只会增加未验证代码，故明确留在路线图。
+
+## 14. 回滚
 
 - 审批：删除 `ApprovalPhase`/`decided_by`/`approval_policy` 相关改动；旧日志因
   `serde(default)` 仍可读，无需迁移。

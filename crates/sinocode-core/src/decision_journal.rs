@@ -3,8 +3,8 @@
 // =============================================================================
 
 // - 结构化记录 agent 每步推理决策的原因
-// - 持久化到会话日志，支持事后回溯"为什么选这个工具/为什么停止/为什么重试"
-// - 进程级内存缓冲 + 写入 session_log 持久化
+// - 进程级内存缓冲，供事后回溯"为什么选这个工具/为什么停止/为什么重试"
+//   （注入模型可见决策链见 `decision_brief`；这里只保留只读观测）
 // - 解决 StepClassification 仅运行时使用、未持久化的问题
 //
 // 解决的问题：
@@ -207,7 +207,7 @@ pub fn record_with_context(
     }
 }
 
-/// 获取会话的所有决策记录（用于持久化到 session_log）
+/// 获取会话的所有决策记录
 pub fn get_entries(session_id: &str) -> Vec<DecisionEntry> {
     ensure_init();
     let reg = lock_registry();

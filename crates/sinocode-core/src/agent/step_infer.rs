@@ -615,17 +615,6 @@ impl AgentLoop {
                         info!("工具调用: {:?}", tool_names);
                     }
 
-                    // 追加助手消息日志
-                    self.log_entry(LogEntry::AssistantMessage {
-                        content: content.clone(),
-                        tool_calls: if tool_calls.is_empty() {
-                            None
-                        } else {
-                            Some(tool_calls.iter().map(ToolCallSnapshot::from).collect())
-                        },
-                        timestamp: chrono::Utc::now().to_rfc3339(),
-                    });
-
                     // 从模型本次输出中刷新任务步骤计划（任务进度条数据源）
                     self.sync_task_steps(&content).await;
                     self.last_inference_content = Some(content);
@@ -1174,17 +1163,6 @@ impl AgentLoop {
                     ChatMessage::assistant_with_tools(&history_content, tool_calls.clone())
                 };
                 self.messages.push(assistant_msg);
-
-                // 追加助手消息日志
-                self.log_entry(LogEntry::AssistantMessage {
-                    content: content.clone(),
-                    tool_calls: if tool_calls.is_empty() {
-                        None
-                    } else {
-                        Some(tool_calls.iter().map(ToolCallSnapshot::from).collect())
-                    },
-                    timestamp: chrono::Utc::now().to_rfc3339(),
-                });
 
                 // 从模型本次输出中刷新任务步骤计划（任务进度条数据源）
                 self.sync_task_steps(&content).await;

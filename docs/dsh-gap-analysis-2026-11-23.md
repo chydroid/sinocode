@@ -168,8 +168,10 @@
 
 > **2026-11-24 实施状态**：G1（6 个重放夹具）、G2（`approval_policy=never` fail-closed）、
 > G4（asked/decided 审计对）、G5（sandbox 覆盖率 ≥80%）、G7（文档链接门禁）、
-> G8（job_* 工具）、G11（图片卸载）已落地；见 `docs/dsh-improvement-plan-2026-11-23.md`
-> §6–§9。其余条目仍按原优先级推进。
+> G8（job_* 工具）、G11（图片卸载）、G12（附件仓库）、G13（子代理控制面）、
+> G17（token 计量粒度）、G24（删除 `session_log.rs`）已落地；G5 的门槛已扩围到
+> `sinocode-tools`，G6 性能预算也已进 CI。见
+> `docs/dsh-improvement-plan-2026-11-23.md` §6–§13。其余条目仍按原优先级推进。
 
 ## 4. 本项目领先、不得为对齐而削弱
 

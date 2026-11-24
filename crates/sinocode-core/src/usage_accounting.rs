@@ -24,6 +24,17 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
 use tracing::warn;
 
+// 用量核算自测的写入闸门（仅 core 自己的单测构建存在）。
+//
+// 只靠 `SINOCODE_HOME` 判空不够：另一个测试把环境变量指向自己的 tempdir 时，
+// 并发的 AgentLoop 测试（mock usage）也会顺着这个路径写进去，污染「空账本」断言。
+// 因此只有显式进入隔离测试的线程才允许落盘。
+#[cfg(test)]
+thread_local! {
+    #[allow(clippy::missing_const_for_thread_local)]
+    static USAGE_TEST_ISOLATED: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
 /// 用量模式版本号（schema 变更时递增）
 pub const USAGE_SCHEMA_VERSION: i32 = 1;
 
@@ -324,6 +335,12 @@ fn append_record(rec: &DailyUsageRecord) -> Option<AppendReceipt> {
     // 生产构建不受 cfg(test) 影响。
     #[cfg(test)]
     if std::env::var("SINOCODE_HOME").is_err() {
+        return None;
+    }
+    // 并发的其它 core 单测（尤其重放/AgentLoop）也会顺手 record_usage；
+    // 它们没有进入本模块的隔离区，一律不落盘，避免写进别人的 tempdir。
+    #[cfg(test)]
+    if !USAGE_TEST_ISOLATED.with(|flag| flag.get()) {
         return None;
     }
 
@@ -723,11 +740,14 @@ mod tests {
         let lock = crate::test_env_lock();
         let dir = tempfile::tempdir().expect("创建 tempdir 失败");
         std::env::set_var("SINOCODE_HOME", dir.path());
+        // 只有本模块的用例允许写账本；其它并发测试的 mock usage 由 append_record 丢弃。
+        USAGE_TEST_ISOLATED.with(|flag| flag.set(true));
         reset_catalog();
         (lock, dir)
     }
 
     fn teardown_isolated_home() {
+        USAGE_TEST_ISOLATED.with(|flag| flag.set(false));
         reset_catalog();
         std::env::remove_var("SINOCODE_HOME");
     }
@@ -761,7 +781,7 @@ mod tests {
 
     #[test]
     fn test_record_usage_appends_jsonl() {
-        let _lock = setup_isolated_home().0;
+        let (_lock, _dir) = setup_isolated_home();
         let rec = record_usage("src", "deepseek-chat", "deepseek", 100, 50, 20, 80, 0.001);
         let rec = rec.expect("应能追加");
         assert!(rec.path.exists());
@@ -788,7 +808,7 @@ mod tests {
         assert!(!is_synthetic_model("auto/hy4free"));
         assert!(!is_synthetic_model("deepseek-chat"));
 
-        let _lock = setup_isolated_home().0;
+        let (_lock, _dir) = setup_isolated_home();
         let r = record_usage(
             "__default__",
             "scripted-model",
@@ -810,7 +830,7 @@ mod tests {
     /// 显式 `=0` 视为未禁用。
     #[test]
     fn test_usage_disable_env_gate() {
-        let _lock = setup_isolated_home().0;
+        let (_lock, _dir) = setup_isolated_home();
         std::env::set_var("SINOCODE_USAGE_DISABLE", "1");
         let blocked = record_usage("src", "deepseek-chat", "deepseek", 100, 50, 20, 80, 0.001);
         assert!(blocked.is_none(), "置位后不得写账本");
@@ -840,7 +860,7 @@ mod tests {
 
     #[test]
     fn test_append_multiple_dedup_projection() {
-        let _lock = setup_isolated_home().0;
+        let (_lock, _dir) = setup_isolated_home();
         for _ in 0..3 {
             record_usage("src", "deepseek-chat", "deepseek", 100, 50, 20, 80, 0.001);
         }
@@ -855,7 +875,7 @@ mod tests {
 
     #[test]
     fn test_query_range_filters_source_and_day() {
-        let _lock = setup_isolated_home().0;
+        let (_lock, _dir) = setup_isolated_home();
         record_usage("cli", "model-a", "prov", 10, 5, 0, 10, 0.0001);
         record_usage("gui", "model-b", "prov", 20, 10, 0, 20, 0.0002);
         let ranged = query_range("2000-01-01", "2100-01-01", "cli");
@@ -868,7 +888,7 @@ mod tests {
 
     #[test]
     fn test_totals_all_zeros_when_empty() {
-        let _lock = setup_isolated_home().0;
+        let (_lock, _dir) = setup_isolated_home();
         let t = totals();
         assert_eq!(t.all_input, 0);
         assert!(t.all_cost == 0.0);
@@ -877,7 +897,7 @@ mod tests {
 
     #[test]
     fn test_totals_accumulates() {
-        let _lock = setup_isolated_home().0;
+        let (_lock, _dir) = setup_isolated_home();
         record_usage(
             "src",
             "deepseek-chat",
@@ -901,7 +921,7 @@ mod tests {
 
     #[test]
     fn test_summary_text_empty() {
-        let _lock = setup_isolated_home().0;
+        let (_lock, _dir) = setup_isolated_home();
         assert!(summary_text().contains("暂无"));
         teardown_isolated_home();
     }
