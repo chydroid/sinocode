@@ -22,6 +22,7 @@ mod dto;
 mod events;
 mod feishu;
 mod fs_watch;
+mod identifier_migration;
 mod instance;
 mod persistence;
 mod plugin_catalog;
@@ -278,8 +279,8 @@ fn install_panic_hook() {
 }
 
 pub fn run() {
-    // CnCoder→SinoCode 更名迁移（env 回落 + 目录改名），必须最先执行
-    sinocode_core::legacy_compat::run_startup_migrations();
+    // Tauri identifier 切换后的数据迁移，必须早于 `tauri::Builder`（WebView2 启动前）。
+    identifier_migration::run();
 
     // ── 闪退取证通道（crash.log）──
     // 早于 tracing init：日志系统本身起不来时，这条通道仍然可用。
@@ -526,7 +527,7 @@ pub fn run() {
     ///
     /// Windows：通过 PowerShell 内联脚本调用 WinRT ToastNotificationManager 发 toast
     ///         + System.Media.SystemSounds 播系统提示音
-    ///         AUMID 统一为 com.cncoder.app（与 setup 里 SetCurrentProcessExplicitAppUserModelID 一致）
+    ///         AUMID 统一为 com.sinocode.app（与 setup 里 SetCurrentProcessExplicitAppUserModelID 一致）
     /// 把文本安全嵌进 toast 的 XML（WinRT ToastNotificationManager 要求合法 XML）。
     /// 只转义 `&` `<` `>`：单引号在双引号文本节点里无需转义，且本函数调用方
     /// 已先用 `replace('\'', "''")` 处理 PowerShell 单引号字符串断裂。
@@ -577,7 +578,7 @@ $t = '<toast><visual><binding template="ToastText02"><text id="1">{title}</text>
 $x = [Windows.Data.Xml.Dom.XmlDocument]::new()
 $x.LoadXml($t)
 $toast = [Windows.UI.Notifications.ToastNotification]::new($x)
-[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('com.cncoder.app').Show($toast)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('com.sinocode.app').Show($toast)
 Start-Sleep -Milliseconds 300
 {sound}
 "#,
@@ -934,7 +935,7 @@ Start-Sleep -Milliseconds 300
                 {
                     use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
                     // 与 tauri.conf.json 中安装后注册的 AUMID 保持一致
-                    let aumid = "com.cncoder.app";
+                    let aumid = "com.sinocode.app";
                     // 编码为 UTF-16 空结尾字符串
                     let mut utf16: Vec<u16> = aumid.encode_utf16().collect();
                     utf16.push(0);

@@ -1794,8 +1794,7 @@ impl HookManager {
             .current_dir(project_root)
             // 递归保护：设置环境变量标记当前进程是 Hook 执行，
             // 子进程中的 sinocode 检测到此变量后跳过 Hook 执行
-            .env("SINOCODE_HOOK_EVENT", "1")
-            .env("CNCODER_HOOK_EVENT", "1");
+            .env("SINOCODE_HOOK_EVENT", "1");
         // R12-F10: 补齐 CREATE_NO_WINDOW，避免 Hook 执行时闪窗
         #[cfg(target_os = "windows")]
         {
@@ -1851,9 +1850,7 @@ impl HookManager {
                     .kill_on_drop(true)
                     .current_dir(project_root)
                     .env("SINOCODE_HOOK_EVENT", "1")
-                    .env("CNCODER_HOOK_EVENT", "1")
-                    .env("SINOCODE_HOOK_CONTEXT", stdin_data)
-                    .env("CNCODER_HOOK_CONTEXT", stdin_data);
+                    .env("SINOCODE_HOOK_CONTEXT", stdin_data);
                 #[cfg(target_os = "windows")]
                 {
                     retry_cmd.creation_flags(0x08000000);

@@ -1,11 +1,11 @@
-> **更名说明**：本项目自 2026-10-15 起由 **CnCoder** 更名为 **SinoCode**（crate 前缀
-> `cncoder-*` → `sinocode-*`，二进制 `cncoder` → `sinocode`，环境变量 `CNCODER_*` →
-> `SINOCODE_*`，数据目录 `~/.cncoder/` → `~/.sinocode/`）。本文件更早的历史记录保留
-> 原名，不做改写。Tauri identifier `com.cncoder.app` 刻意保留，以维持 WebView2 用户数据目录
-> （`%LOCALAPPDATA%\com.cncoder.app`）与 Windows 通知 AUMID 的连续性。注意：NSIS 的卸载注册键
-> 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
-> `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
+## [Unreleased]
 
+### 改造：Tauri identifier 切换与数据迁移
+
+- 应用标识符切换为 `com.sinocode.app`，与当前品牌一致；同步更新 Windows 通知 AUMID 与 NSIS 卸载清理路径。
+- GUI 启动时（`tauri::Builder` 之前）新增应用数据目录迁移：旧目录不存在时整体改名，已存在时逐项合并且冲突保留新数据；迁移失败只告警、不阻断启动。
+- 移除历史品牌兼容迁移模块、进程入口调用与测试用旧环境变量注入。
+- README 英文版 / 中文版移除旧品牌升级章节，只保留「旧版数据自动迁移」的中性说明。
 ## [1.0.595] — 2026-11-24
 
 ### 清理：删除死代码 `session_log.rs`（G24 / P1-5）

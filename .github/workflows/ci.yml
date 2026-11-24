@@ -58,7 +58,7 @@ jobs:
         run: ./scripts/check-wiring.ps1
 
   # ── 文档完整性：Markdown 相对链接存在性 ──
-  # 对照 DSH 的 verify-md-links。历史 CHANGELOG 的 cncoder-* 旧路径冻结在
+  # 对照 DSH 的 verify-md-links。历史 CHANGELOG 中的旧路径冻结在
   # scripts/docs-link-baseline.txt（只能缩小），新增坏链直接失败。
   docs:
     name: Documentation Links

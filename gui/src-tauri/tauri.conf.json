@@ -2,7 +2,7 @@
   "$schema": "https://raw.githubusercontent.com/nicegui/nicegui/refs/heads/main/tauri/tauri.conf.schema.json",
   "productName": "SinoCode",
   "version": "1.0.595",
-  "identifier": "com.cncoder.app",
+  "identifier": "com.sinocode.app",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",

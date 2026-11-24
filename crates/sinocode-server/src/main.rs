@@ -118,9 +118,6 @@ async fn auth_middleware(
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // CnCoder→SinoCode 更名迁移（env 回落 + 目录改名），必须最先执行
-    sinocode_core::legacy_compat::run_startup_migrations();
-
     // ── 初始化日志 ──
     tracing_subscriber::registry()
         .with(fmt::layer().with_target(false))
@@ -141,7 +138,6 @@ async fn main() -> anyhow::Result<()> {
         .project_root
         .clone()
         .unwrap_or_else(|| ".".to_string());
-    sinocode_core::legacy_compat::migrate_legacy_project_dir(std::path::Path::new(&project_root));
 
     // ── 初始化会话存储 ──
     let session_store = SessionStore::default_path()?;

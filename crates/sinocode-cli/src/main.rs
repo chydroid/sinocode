@@ -109,9 +109,6 @@ pub(crate) use terminal::tty_enabled;
 async fn main() {
     // v1.0.388：CodeGraph 进程级 SQLite 连接池初始化已随 CodeGraph 整体下线移除。
 
-    // CnCoder→SinoCode 更名迁移（env 回落 + 目录改名），必须最先执行
-    sinocode_core::legacy_compat::run_startup_migrations();
-
     // ── Panic 钩子：捕获 panic 并暂停，防止双击闪退 ──
     let default_panic = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -418,8 +415,6 @@ async fn main_inner() -> anyhow::Result<()> {
     // absolutize_project_dir 注释）——保持 `.` 默认值会让 TUI/REPL 的绝对路径
     // 读取在 resolve_path 里被「规范化后为空」闸门硬拒。
     project_dir = absolutize_project_dir(&project_dir);
-    // 迁移旧 .cncoder/ 目录
-    sinocode_core::legacy_compat::migrate_legacy_project_dir(std::path::Path::new(&project_dir));
 
     // ── 处理子命令 ──
     // Completions 子命令需要纯净的 stdout 输出（重定向到 Shell 补全脚本文件），

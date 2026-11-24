@@ -5,8 +5,8 @@
 ;
 ; Tauri 默认卸载器在用户勾选“不保留本地用户数据”($DeleteAppDataCheckboxState=1)时，
 ; 只会删除基于应用标识符的目录：
-;   - $APPDATA\com.cncoder.app
-;   - $LOCALAPPDATA\com.cncoder.app
+;   - $APPDATA\com.sinocode.app
+;   - $LOCALAPPDATA\com.sinocode.app
 ;
 ; 但 SinoCode 真正的用户数据存放在以下自定义目录，需要额外清理：
 ;   - $USERPROFILE\.sinocode         主数据（会话/插件/技能/配置/记忆等）

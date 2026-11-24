@@ -305,8 +305,6 @@ impl AppState {
 
         // 创建插件运行时（需在 ToolContext 之前创建，以便注入 skill_loader）
         let project_root = std::path::PathBuf::from(&working_dir);
-        // 项目内旧版 .cncoder/ 目录（含 CNCODER.md）一次性改名
-        sinocode_core::legacy_compat::migrate_legacy_project_dir(&project_root);
         let workspace_trusted = sinocode_core::is_workspace_trusted(&project_root);
         let plugin_runtime = PluginRuntime::new(project_root.clone(), workspace_trusted)
             .await

@@ -44,7 +44,7 @@ $linkPattern = '\[[^\]]*\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)'
 $failures = [System.Collections.Generic.List[string]]::new()
 $checked = 0
 
-# 历史 CHANGELOG 条目引用了改名前的 cncoder-* 路径，属冻结历史，不能改写。
+# 历史 CHANGELOG 条目引用了早期 crate 路径，属冻结历史，不能改写。
 # 用 baseline 白名单（按「文件|目标」匹配，不含行号，避免顶部新增条目后失效）
 # 让既有坏链不阻塞，只拦截**新增**坏链。baseline 只允许缩小，不允许增长。
 $baselinePath = Join-Path $repoRoot 'scripts/docs-link-baseline.txt'
