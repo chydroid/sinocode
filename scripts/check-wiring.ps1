@@ -572,6 +572,18 @@ $contracts = @(
     @{
         id = 'approval-policy-never'; needle = 'ApprovalPolicy::Never =>'; minFiles = 1
         note = '审批 fail-closed：无应答者时 Never 必须直接拒绝，不能回退 check_operation'
+    },
+    @{
+        id = 'attachment-store-consumer'; needle = 'store_image('; minFiles = 2
+        note = '附件仓库：tools 内定义 + core 图片卸载写入；缺一处则占位符没有可恢复 id'
+    },
+    @{
+        id = 'read-attachment-dispatch'; needle = 'execute_read_attachment'; minFiles = 2
+        note = '附件取回：misc_tools 实现 + format_helpers 分派；缺分派则工具调用报未实现'
+    },
+    @{
+        id = 'read-attachment-registry'; needle = 'register_attachment_tools'; minHits = 2
+        note = '附件取回：registry 定义 + register_builtin_tools 调用；缺调用则工具永不注册'
     }
 )
 

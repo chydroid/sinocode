@@ -2758,6 +2758,9 @@ pub struct AgentLoop {
     /// 工具执行器
     executor: Arc<ToolExecutor>,
 
+    /// 内容寻址附件仓库：图片卸载时落盘，`read_attachment` 按 id 取回
+    attachment_store: sinocode_tools::attachment_store::AttachmentStore,
+
     /// 工具意图日志（差距一：可选的持久化意图 + 操作级工具记忆）。
     /// Some 时，每次工具执行前记录意图、完成后标记 Done；崩溃恢复时读取
     /// Pending 的写意图注入"中断标记"。None = 不启用（默认，零开销）。

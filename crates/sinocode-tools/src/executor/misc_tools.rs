@@ -3,6 +3,7 @@
 // =============================================================================
 
 use super::*;
+use crate::attachment_store::AttachmentStore;
 
 /// v1.0.457：参数校验失败时附带的「正确形态」示例。
 ///
@@ -222,5 +223,115 @@ pub(super) async fn run_then_run(
                 format!("[then_run:skipped] then_run 命令未执行: {}", e),
             ))
         }
+    }
+}
+
+/// 执行 read_attachment：按 attachment_id 取回被图片卸载移出上下文的原图。
+///
+/// 图片卸载（`agent/image_offload.rs`）先把原图写进内容寻址仓库，占位符里带
+/// `read_attachment(attachment_id=...)`。本工具是仓库的唯一读取消费者，
+/// 返回的图片以多模态内容重新进入上下文，而不是让模型去猜路径。
+pub(super) async fn execute_read_attachment(
+    args: &serde_json::Value,
+) -> ToolResult<ToolExecutionResult> {
+    let store = AttachmentStore::default_store();
+    execute_read_attachment_with_store(args, &store).await
+}
+
+/// 与 [`execute_read_attachment`] 相同，但显式指定仓库（测试/嵌入式场景）。
+pub(super) async fn execute_read_attachment_with_store(
+    args: &serde_json::Value,
+    store: &AttachmentStore,
+) -> ToolResult<ToolExecutionResult> {
+    let id = args
+        .get("attachment_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: "read_attachment".to_string(),
+            message: "缺少 attachment_id（从卸载占位符或 read_file 回执里取）".to_string(),
+        })?;
+
+    match store.load_image(id) {
+        Ok(image) => Ok(ToolExecutionResult::success(
+            "read_attachment",
+            format!(
+                "[ATTACHMENT_META: id={}, media_type={}, bytes={}]\n\
+                 附件已作为多模态内容随本次结果返回，可直接查看。",
+                id,
+                image.media_type,
+                image.data.len()
+            ),
+        )
+        .with_image(ToolImage::new(image.media_type, image.data))
+        .with_details(serde_json::json!({
+            "kind": "attachment",
+            "id": id,
+        }))),
+        Err(e) => Ok(ToolExecutionResult::failure(
+            "read_attachment",
+            format!("读取附件失败: {e}"),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod attachment_tool_tests {
+    use super::*;
+
+    fn temp_store() -> (AttachmentStore, std::path::PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sinocode-read-attachment-{}-{nanos}",
+            std::process::id()
+        ));
+        (AttachmentStore::with_dir(&dir), dir)
+    }
+
+    #[tokio::test]
+    async fn read_attachment_returns_multimodal_image() {
+        let (store, dir) = temp_store();
+        let id = store.store_image("image/png", "QUJD").unwrap();
+
+        let result =
+            execute_read_attachment_with_store(&serde_json::json!({"attachment_id": id}), &store)
+                .await
+                .unwrap();
+
+        assert!(result.success);
+        assert_eq!(result.images.len(), 1);
+        assert_eq!(result.images[0].media_type, "image/png");
+        assert_eq!(result.images[0].data, "QUJD");
+        assert!(result.content.unwrap().contains("ATTACHMENT_META"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn missing_attachment_id_is_argument_error() {
+        let (store, dir) = temp_store();
+        let err = execute_read_attachment_with_store(&serde_json::json!({}), &store)
+            .await
+            .unwrap_err();
+        assert!(format!("{err}").contains("attachment_id"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn unknown_attachment_id_is_structured_failure() {
+        let (store, dir) = temp_store();
+        let missing = "0".repeat(64);
+        let result = execute_read_attachment_with_store(
+            &serde_json::json!({"attachment_id": missing}),
+            &store,
+        )
+        .await
+        .unwrap();
+        assert!(!result.success);
+        assert!(result.error.unwrap().contains("附件不存在"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

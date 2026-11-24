@@ -192,6 +192,7 @@ impl AgentLoop {
             provider,
             router: None,
             executor,
+            attachment_store: sinocode_tools::attachment_store::AttachmentStore::default_store(),
             context,
             tool_intent_log: None,
             checkpoint_callback: None,

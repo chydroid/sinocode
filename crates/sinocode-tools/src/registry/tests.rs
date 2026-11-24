@@ -433,6 +433,7 @@ fn deferred_tool_inventory_is_frozen() {
         "list_sessions",
         "memory_save",
         "memory_search",
+        "read_attachment",
         "read_session_history",
         "read_tool_result",
         "run_subagents_parallel",

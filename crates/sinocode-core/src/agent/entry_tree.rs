@@ -174,6 +174,7 @@ impl AgentLoop {
             projected,
             self.config.max_inline_images,
             self.config.max_inline_image_bytes,
+            &self.attachment_store,
         )
     }
 

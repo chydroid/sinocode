@@ -344,6 +344,7 @@ pub(super) fn match_tool_and_execute_inner<'a>(
             "job_list" => crate::executor::job_tools::execute_job_list(executor).await,
             "job_output" => crate::executor::job_tools::execute_job_output(args, executor).await,
             "job_kill" => crate::executor::job_tools::execute_job_kill(args, executor).await,
+            "read_attachment" => execute_read_attachment(args).await,
             "run_subagents_parallel" => execute_run_subagents_parallel(args, context).await,
             "web_search" => execute_web_search(args, context).await,
             "web_fetch" => execute_web_fetch(args, context).await,

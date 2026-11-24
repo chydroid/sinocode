@@ -81,6 +81,9 @@ struct Expect {
     /// 每次请求里内联图片的**张数**（用于验证图片卸载投影）
     #[serde(default)]
     request_image_counts: Vec<usize>,
+    /// 所有请求的可见文本里必须出现的片段（用于验证占位符/提示确实进入请求）
+    #[serde(default)]
+    request_text_contains: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
@@ -105,6 +108,8 @@ struct RecordedRequest {
     message_roles: Vec<String>,
     tool_names: Vec<String>,
     image_count: usize,
+    /// 本次请求所有消息的可见文本（拼接，用于片段断言）
+    text: String,
 }
 
 /// 统计一组消息里的图片块数量
@@ -153,6 +158,12 @@ impl ReplayProvider {
             message_roles: request.messages.iter().map(|m| m.role.clone()).collect(),
             tool_names,
             image_count: count_images(&request.messages),
+            text: request
+                .messages
+                .iter()
+                .map(|m| m.content.as_text())
+                .collect::<Vec<_>>()
+                .join("\n"),
         };
         self.requests.lock().unwrap().push(recorded);
     }
@@ -241,6 +252,8 @@ struct Observed {
     request_roles: Vec<Vec<String>>,
     /// 每次请求的内联图片张数（验证图片卸载）
     request_image_counts: Vec<usize>,
+    /// 所有请求的可见文本拼接（验证占位符等确实进入请求）
+    request_text: String,
     message_roles: Vec<String>,
     message_texts: Vec<String>,
     /// (tool_call_id, 内容)
@@ -259,6 +272,11 @@ impl Observed {
             request_count: requests.len(),
             request_roles: requests.iter().map(|r| r.message_roles.clone()).collect(),
             request_image_counts: requests.iter().map(|r| r.image_count).collect(),
+            request_text: requests
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
             message_roles: messages.iter().map(|m| m.role.clone()).collect(),
             message_texts: messages.iter().map(|m| m.content.as_text()).collect(),
             tool_results: messages
@@ -508,6 +526,13 @@ fn assert_fixture(fixture: &Fixture, observed: &Observed) {
         );
     }
 
+    for marker in &expect.request_text_contains {
+        assert!(
+            observed.request_text.contains(marker),
+            "[{label}] 请求文本里缺少片段 {marker:?}（占位符/提示没有进入请求）"
+        );
+    }
+
     for expected in &expect.tool_results {
         let actual = observed
             .tool_results
@@ -581,6 +606,7 @@ fn update_expect(path: &Path, fixture: &Fixture, observed: &Observed) {
         system_prompt_contains: fixture.expect.system_prompt_contains.clone(),
         tool_names_contains: fixture.expect.tool_names_contains.clone(),
         request_image_counts: observed.request_image_counts.clone(),
+        request_text_contains: fixture.expect.request_text_contains.clone(),
     };
 
     let raw = std::fs::read_to_string(path).expect("读取夹具失败");

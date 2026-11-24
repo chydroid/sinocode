@@ -6,6 +6,23 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [Unreleased]
+
+### 新增：内容寻址附件仓库 + `read_attachment`（图片卸载的恢复闭环）
+
+**来源**：上一版图片卸载的已知边界——卸载后原图只能靠 `read_file` 重新读原文件，
+压缩/导出后可能再也找不回。
+
+- 新增 `crates/sinocode-tools/src/attachment_store.rs`：按
+  `sha256(base64)` 的内容寻址仓库（`<data_local>/sinocode/attachments/<id>.json`），
+  同一张图天然去重；`SINOCODE_ATTACHMENTS_DIR` 可改目录；写入后按文件数保留最近 512 个。
+- `image_offload` 卸载图片时先把原图写入仓库，占位符带
+  `read_attachment(attachment_id="<id>")`；写入失败则退化回「用 read_file 重读」提示。
+- 新增延迟工具 `read_attachment`：按 id 取回原图并以多模态内容返回；
+  非法/不存在的 id 返回结构化失败，不做路径穿越。
+- 三个真实消费点：卸载写入、工具取回、执行器分派；新增 3 条接线契约。
+- 快照 `image_offload_keeps_newest` 增加断言：请求文本里必须出现 `read_attachment`。
+
 ## [1.0.594] — 2026-11-24
 
 ### 新增：后台作业控制工具（job_list / job_output / job_kill）

@@ -184,10 +184,11 @@ async fn test_search_files_invalid_regex() {
 /// v1.0.448 新增 memory_search / memory_save 延迟工具 → 延迟池 9 个；
 /// v1.0.492 把 write_file / list_directory 也移入延迟池 → 活跃核心集 5 个、延迟池 11 个。
 /// 2026-11-23 新增 job_list / job_output / job_kill → 延迟池 14 个。
+/// 2026-11-24 新增 read_attachment → 延迟池 15 个。
 ///
 /// 判定点：
 /// - 活跃核心集 = 5（count 不含延迟池）
-/// - 延迟池 = 14
+/// - 延迟池 = 15
 /// - 关键工具（无论活跃还是延迟）都已注册，可用 registry.get 取到
 /// - 真正删除过的工具名（grep_search / delete_file / check_command …）任何池都不在
 #[test]
@@ -201,13 +202,14 @@ fn test_all_builtin_tools_registered() {
         "活跃核心工具应为 5 个，实际 {}",
         registry.count()
     );
-    // 延迟池 14 个（v1.0.448 加入 memory_search / memory_save，
+    // 延迟池 15 个（v1.0.448 加入 memory_search / memory_save，
     // v1.0.492 加入 write_file / list_directory，
-    // 2026-11-23 加入 job_list / job_output / job_kill）
+    // 2026-11-23 加入 job_list / job_output / job_kill，
+    // 2026-11-24 加入 read_attachment）
     assert_eq!(
         registry.deferred_catalog().len(),
-        14,
-        "延迟工具应为 14 个，实际 {}",
+        15,
+        "延迟工具应为 15 个，实际 {}",
         registry.deferred_catalog().len()
     );
 
@@ -240,6 +242,7 @@ fn test_all_builtin_tools_registered() {
         "job_list",
         "job_output",
         "job_kill",
+        "read_attachment",
     ] {
         assert!(
             registered.iter().any(|n| n == expected),

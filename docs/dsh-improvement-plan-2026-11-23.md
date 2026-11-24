@@ -38,7 +38,7 @@
 | P1-5 | 清理死代码 `session_log.rs` | `core/agent/*`、`session_log.rs` | 12 处 `log_entry` 调用点移除；`cargo check` 绿 |
 | P1-6 | LSP 工具 | 新 crate/模块 + `lsp` deferred 工具 | 定义/引用/诊断三类查询 |
 | P1-7 | 持久终端工具 | 基于现有 `pty` 能力 | `terminal_open/send/read/close` |
-| P1-8 | 附件存储 + 图像卸载 | `core/agent/image_offload.rs`、`entry_tree.rs` | 图像卸载已落地（按张数+字节保留最新，投影不动历史）；附件存储（content-addressed）待下一阶段 | ✅ 部分 |
+| P1-8 | 附件存储 + 图像卸载 | `tools/attachment_store.rs`、`core/agent/image_offload.rs`、`entry_tree.rs` | 卸载按张数+字节保留最新且投影不动历史；卸载时落内容寻址仓库，占位符带 id，`read_attachment` 可恢复 | ✅ |
 | P1-9 | 压缩持久锁/孤儿检测 | `compaction_event.rs` + 镜像 | 崩溃后 `start` 无 `end` 可检测，拒绝二次压缩 |
 | P1-10 | 子代理控制面 | `subagent/*` | `list_agents/send_message/wait_agent/interrupt_agent` |
 
@@ -346,7 +346,40 @@ run: cargo llvm-cov --target x86_64-unknown-linux-gnu -p sinocode-sandbox --summ
   待基线测出后分批加入。
 - 覆盖率只证明「行被执行」，不证明行为正确；与 §7 的重放快照互补。
 
-## 10. 回滚
+## 10. 第五阶段：附件仓库与恢复闭环
+
+### 10.1 设计（与已有图片链路融合，不新增并行实现）
+
+| 环节 | 实现 |
+|---|---|
+| 写入 | `image_offload` 卸载图片时调用 `AttachmentStore::store_image`，落 `<id>.json` |
+| id | `sha256(base64)` 的 64 位十六进制；同图去重；`load_image` 校验 id 防路径穿越 |
+| 占位符 | `[图片已移出上下文… read_attachment(attachment_id="<id>") 可重新查看]` |
+| 取回 | 延迟工具 `read_attachment` 读取仓库并以多模态图片返回 |
+| 失败降级 | 仓库写失败时占位符退化为「用 read_file 重读原文件」，不阻断请求 |
+| 保留 | 写入后按文件数保留最近 512 个，避免无限增长 |
+
+**没有新增平行模块**：写入点就是已有的 `project_image_offload`，取回点是现有
+executor/registry 的延迟工具机制，与 `job_*` 完全同构。
+
+### 10.2 验证
+
+```text
+cargo test -p sinocode-tools --lib attachment    7 passed
+cargo test -p sinocode-core --lib image_offload   5 passed
+cargo test -p sinocode-core --lib agent::tests::replay   2 passed（6 夹具）
+```
+
+快照 `image_offload_keeps_newest` 现在同时断言：请求图片张数 `[0,1,1]`，且请求文本
+里出现 `read_attachment`——证明占位符真的进入了模型可见请求。
+
+### 10.3 边界
+
+- 只存图片；其他二进制附件（PDF/Office）仍走各自工具。
+- 仓库是**本地非加密**存储；敏感截图会落盘，需由用户/沙箱策略决定是否允许读图。
+- 保留策略只按文件数，不按总字节；超大图多时仍可能占较多磁盘。
+
+## 11. 回滚
 
 - 审批：删除 `ApprovalPhase`/`decided_by`/`approval_policy` 相关改动；旧日志因
   `serde(default)` 仍可读，无需迁移。

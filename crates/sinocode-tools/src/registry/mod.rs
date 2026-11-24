@@ -1533,6 +1533,8 @@ impl ToolRegistry {
         self.register_memory_tools()?;
         // 后台作业控制：复用执行器已有的后台进程表，延迟池。
         self.register_job_tools()?;
+        // 附件取回：图片卸载的唯一恢复入口，延迟池。
+        self.register_attachment_tools()?;
 
         tracing::info!(
             "已注册 {} 个内置工具（其中 {} 个为延迟工具，不占每轮上下文）",
@@ -1852,6 +1854,43 @@ impl ToolRegistry {
         )?;
 
         tracing::debug!("作业工具（job_list / job_output / job_kill）已在延迟池就位");
+        Ok(())
+    }
+
+    /// 注册附件取回工具（read_attachment）
+    ///
+    /// 图片卸载把原图写进内容寻址仓库，占位符带 `attachment_id`；本工具是
+    /// 唯一读取入口，避免「卸载后无法恢复」的断链。延迟池：低频且 schema 很小。
+    pub fn register_attachment_tools(&self) -> ToolResult<()> {
+        if self.contains("read_attachment") || self.is_deferred("read_attachment") {
+            tracing::debug!("附件工具 'read_attachment' 已注册，跳过");
+            return Ok(());
+        }
+
+        self.register(
+            Tool::new(
+                "read_attachment",
+                "按 attachment_id 取回被图片卸载移出上下文的原图（以多模态内容返回）。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "attachment_id": {"type": "string", "description": "64 位十六进制附件 id（来自卸载占位符）"}
+                },
+                "required": ["attachment_id"]
+            }))
+            .with_system_prompt_snippet("按 id 取回被移出上下文的图片")
+            .with_usage_guidelines([
+                "只在占位符提示图片已移出且当前确实需要查看原图时调用",
+                "id 必须来自占位符；不要自行拼接或猜测",
+            ])
+            .with_deferred(),
+        )?;
+
+        tracing::debug!("附件工具（read_attachment）已在延迟池就位");
         Ok(())
     }
 }

@@ -19,6 +19,7 @@
 // =============================================================================
 
 use sinocode_models::types::{ChatMessage, ContentBlock, ImageSource, MessageContent};
+use sinocode_tools::attachment_store::AttachmentStore;
 
 /// 单张图片在请求里的近似字节数（base64 字符串长度；URL 记 0）
 fn image_wire_bytes(source: &ImageSource) -> usize {
@@ -41,15 +42,33 @@ fn describe(source: &ImageSource) -> String {
 
 /// 卸载后的占位文本
 ///
-/// 刻意说明「原图仍在历史里」，避免模型以为图片内容真的丢失而重复读取。
-fn placeholder(source: &ImageSource) -> String {
+/// 刻意说明「原图仍在历史里」，并给出 `read_attachment` 的 id，避免模型以为
+/// 图片内容真的丢失而重复读取；id 指向内容寻址仓库，压缩/导出后仍可取回。
+fn placeholder(source: &ImageSource, store: &AttachmentStore) -> String {
     let kib = image_wire_bytes(source) / 1024;
-    format!(
-        "[图片已移出上下文以控制请求体积（{}，约 {} KB）。原始图片仍保留在会话历史中；\
-         需要重新查看时，用 read_file 重新读取原文件。]",
-        describe(source),
-        kib
-    )
+    match source {
+        ImageSource::Base64 { media_type, data } => {
+            let store_hint = match store.store_image(media_type, data) {
+                Ok(id) => format!(
+                    "原始图片已存入附件仓库：调用 read_attachment(attachment_id=\"{id}\") 可重新查看。"
+                ),
+                Err(e) => {
+                    tracing::warn!("图片卸载时写入附件仓库失败（占位符将不含 id）: {e}");
+                    "原始图片仍在会话历史中；需要时用 read_file 重新读取原文件。".to_string()
+                }
+            };
+            format!(
+                "[图片已移出上下文以控制请求体积（{}，约 {} KB）。{store_hint}]",
+                describe(source),
+                kib
+            )
+        }
+        ImageSource::Url { .. } => format!(
+            "[图片已移出上下文以控制请求体积（{}，约 {} KB）。原始图片仍保留在会话历史中。]",
+            describe(source),
+            kib
+        ),
+    }
 }
 
 /// 请求构建期的图片卸载投影
@@ -62,6 +81,7 @@ pub(crate) fn project_image_offload(
     messages: Vec<ChatMessage>,
     max_images: usize,
     max_bytes: usize,
+    store: &AttachmentStore,
 ) -> Vec<ChatMessage> {
     let mut out = messages;
     let mut kept_images = 0usize;
@@ -99,7 +119,7 @@ pub(crate) fn project_image_offload(
         for block in blocks.iter_mut() {
             if let ContentBlock::Image { source } = block {
                 *block = ContentBlock::Text {
-                    text: placeholder(source),
+                    text: placeholder(source, store),
                 };
                 offloaded += 1;
             }
@@ -124,6 +144,14 @@ mod tests {
 
     fn image_message(caption: &str, data: &str) -> ChatMessage {
         ChatMessage::user_multimodal(caption, vec![("image/png".to_string(), data.to_string())])
+    }
+
+    fn test_store() -> AttachmentStore {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        AttachmentStore::with_dir(std::env::temp_dir().join(format!("sinocode-offload-{nanos}")))
     }
 
     fn image_count(messages: &[ChatMessage]) -> usize {
@@ -157,13 +185,22 @@ mod tests {
             image_message("new-2", "DDDD"),
         ];
 
-        let projected = project_image_offload(messages.clone(), 2, 0);
+        let store = test_store();
+        let projected = project_image_offload(messages.clone(), 2, 0, &store);
 
         assert_eq!(image_count(&projected), 2, "只应保留最新 2 张");
         assert!(
             contains_text(&projected, "图片已移出上下文"),
             "旧图应替换为文本占位符"
         );
+        // 原图必须已落进附件仓库，占位符带可恢复 id
+        let old_id = AttachmentStore::id_for("AAAA");
+        assert!(
+            contains_text(&projected, &format!("attachment_id=\"{old_id}\"")),
+            "占位符必须带 attachment_id"
+        );
+        assert!(contains_text(&projected, "read_attachment"));
+        assert_eq!(store.load_image(&old_id).unwrap().data, "AAAA");
         // 原始历史不受影响
         assert_eq!(image_count(&messages), 4, "投影不得修改原始 messages");
         assert!(contains_text(&messages, "old-1"), "原始 caption 必须保留");
@@ -173,7 +210,7 @@ mod tests {
     fn respects_byte_budget() {
         // 每张 4 字节；预算 4 字节只够保留最新 1 张
         let messages = vec![image_message("old", "AAAA"), image_message("new", "BBBB")];
-        let projected = project_image_offload(messages, 10, 4);
+        let projected = project_image_offload(messages, 10, 4, &test_store());
         assert_eq!(image_count(&projected), 1);
         assert!(contains_text(&projected, "图片已移出上下文"));
     }
@@ -181,7 +218,7 @@ mod tests {
     #[test]
     fn zero_limits_offload_everything() {
         let messages = vec![image_message("a", "AAAA"), image_message("b", "BBBB")];
-        let projected = project_image_offload(messages, 0, 0);
+        let projected = project_image_offload(messages, 0, 0, &test_store());
         assert_eq!(image_count(&projected), 0);
         assert_eq!(
             projected
@@ -198,7 +235,7 @@ mod tests {
             ChatMessage::user("普通文本"),
             ChatMessage::assistant("回复"),
         ];
-        let projected = project_image_offload(messages.clone(), 4, 2 * 1024 * 1024);
+        let projected = project_image_offload(messages.clone(), 4, 2 * 1024 * 1024, &test_store());
         assert_eq!(image_count(&projected), 0);
         assert!(contains_text(&projected, "普通文本"));
         assert!(!contains_text(&projected, "图片已移出上下文"));
@@ -217,7 +254,7 @@ mod tests {
         let messages = vec![with_url, image_message("new", "AAAA")];
 
         // 只保留 1 张：最新的是 image_message，URL 那张被卸载
-        let projected = project_image_offload(messages, 1, 0);
+        let projected = project_image_offload(messages, 1, 0, &test_store());
         assert_eq!(image_count(&projected), 1);
         assert!(contains_text(&projected, "url=https://example.com/a.png"));
     }
