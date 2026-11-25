@@ -1083,7 +1083,10 @@ fn title_and_shortcut_bar_use_muted_dark_gray() {
     assert!(
         visible.iter().all(|c| c.fg == Color::DarkGray),
         "底栏文字应全部为 DarkGray，实际: {:?}",
-        visible.iter().map(|c| c.fg).collect::<std::collections::HashSet<_>>()
+        visible
+            .iter()
+            .map(|c| c.fg)
+            .collect::<std::collections::HashSet<_>>()
     );
 }
 
