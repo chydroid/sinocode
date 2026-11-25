@@ -1,4 +1,4 @@
-## [Unreleased]
+## [1.0.596] — 2026-11-25
 
 ### 修复：DSH 对标细节回归（审批权威 / 后台作业 / 检索上下文 / 门禁）
 
@@ -172,6 +172,14 @@ GUI `tsc --noEmit` 与 `cargo check -p sinocode-gui` 通过。
 迭代兜底、High 封顶、None 不被复活、无信号不降档）。全量：models 418、core 2522、
 cli 553、tools 778 项全通过；`clippy --all-targets`、`cargo fmt --check` 干净；
 GUI `tsc --noEmit` 与 `cargo check -p sinocode-gui` 通过。
+
+### 修复：移除 `/think` 遗留的 `effort-changed` 事件
+
+状态栏「思考」选择器随自动定档一并删除后，前端不再有 `effort-changed` 监听分支，
+但后端 `apply_effort` 仍在发该事件。`gui/src/utils/slashUiBridge.test.ts` 逐条校验
+「后端发出的 slash-ui 动作在前端都有人接」，这条遗留直接让发布质量门失败——正是
+该测试要防的「发了没人接」。已删除该 `send_ui` 调用，回显由 `emit_system_event`
+承担。验证：前端全量 491 项通过，`tsc --noEmit` 干净。
 
 ## [1.0.595] — 2026-11-24
 
