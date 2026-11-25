@@ -584,11 +584,14 @@ fn render_welcome_splash(f: &mut Frame, area: Rect, app: &App) {
         let block_y = inner.y + inner.height.saturating_sub(total_h) / 2;
 
         // 左框：徽标。每行恰好 WIDTH 列，左对齐——绝不逐行居中，否则图标错位。
+        // 启动动画进行中按当前帧渲染（马赛克→跳→眨眼），静止即静态徽标。
+        let light = app.theme == theme::Theme::light();
+        let logo_lines = match app.splash.frame() {
+            Some(frame) => crate::pixel_logo::tui_animation_frame(frame, light),
+            None => crate::pixel_logo::tui_lines(light),
+        };
         f.render_widget(
-            Paragraph::new(crate::pixel_logo::tui_lines(
-                app.theme == theme::Theme::light(),
-            ))
-            .alignment(Alignment::Left),
+            Paragraph::new(logo_lines).alignment(Alignment::Left),
             Rect {
                 x: block_x,
                 y: block_y,

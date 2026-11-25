@@ -455,9 +455,35 @@ async fn main_inner() -> anyhow::Result<()> {
             cli_color(pixel_logo::TAGLINE_MAIN, "\x1b[33m"),
             cli_color(pixel_logo::TAGLINE_SUB, "\x1b[2m"),
         ];
-        let banner = pixel_logo::ansi_banner(pixel_logo::cli_colors_enabled(), &right);
-        for line in &banner {
-            println!("{line}");
+        let colored = pixel_logo::cli_colors_enabled();
+        let skip_anim = std::env::var_os("SINOCODE_NO_ANIM").is_some();
+        if skip_anim || !colored {
+            // 无色彩终端（NO_COLOR / dumb）或显式关闭：静态横幅，避免光标控制
+            // 在不认 ANSI 的终端上留下乱码。动画本身是纯展示，跳过不影响功能。
+            for line in &pixel_logo::ansi_banner(colored, &right) {
+                println!("{line}");
+            }
+        } else {
+            // 启动动画：逐帧打印 BANNER_ROWS 行，用光标上移回到横幅首行覆盖，
+            // 播完最后一帧（= 静态徽标）后光标自然停在横幅下方。总时长约 1.8s。
+            // 光标控制只在 tty 分支（should_show_banner 已保证）执行，机器可读
+            // 输出路径（headless/rpc/mcp/管道）一律不进这里。
+            let frames = pixel_logo::ansi_animation_banners(colored, &right);
+            let mut stdout = std::io::stdout();
+            for (i, frame) in frames.iter().enumerate() {
+                for line in frame {
+                    println!("{line}");
+                }
+                let _ = std::io::Write::flush(&mut stdout);
+                if i + 1 < frames.len() {
+                    // \x1b[{n}A = 光标上移 n 行；每帧打印后光标在横幅下方一行。
+                    print!("\x1b[{}A", pixel_logo::BANNER_ROWS);
+                    let _ = std::io::Write::flush(&mut stdout);
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        pixel_logo::ANIM_FRAME_MS,
+                    ));
+                }
+            }
         }
         println!();
     }

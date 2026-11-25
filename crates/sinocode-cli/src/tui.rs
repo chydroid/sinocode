@@ -784,6 +784,10 @@ pub struct App {
     /// 上次推进动画帧的时刻（用于 80ms 节流）
     animation_clock: std::time::Instant,
 
+    /// 启动徽标动画状态（马赛克→跳→眨眼；空态 3 分钟无输入重播）。
+    /// 与 `animation_frame`（思考 spinner）互不干扰：一个在欢迎页、一个在生成中。
+    splash: crate::pixel_logo::SplashAnim,
+
     // ── 本轮运行度量（状态行右侧括号内动态展示）──
     /// 本轮开始时刻；None 表示当前没有进行中的轮次
     turn_started_at: Option<std::time::Instant>,
@@ -1153,6 +1157,7 @@ impl App {
             diff_full: false,
             animation_frame: 0,
             animation_clock: std::time::Instant::now(),
+            splash: crate::pixel_logo::SplashAnim::new(std::time::Instant::now()),
             turn_started_at: None,
             turn_prompt_tokens: 0,
             turn_completion_tokens: 0,
@@ -1256,6 +1261,17 @@ impl App {
     /// 展示用消息条数（`ToolCallStart` 给卡片算挂靠下标）
     fn display_message_count(&self) -> usize {
         self.display_messages().count()
+    }
+
+    /// 对话区是否处于空态欢迎页——与 `render::render_chat_area` 里画欢迎页的
+    /// 判定同源（零物理行 / 无归档 / 非生成中 / 无流式输出与思考）。
+    /// 徽标的空闲重播只在此时发生，避免任务中离开 3 分钟后动画凭空出现。
+    fn is_welcome_state(&self) -> bool {
+        self.display_message_count() == 0
+            && self.archived_messages.is_empty()
+            && !self.is_generating
+            && self.current_output.is_empty()
+            && self.current_thinking.is_empty()
     }
 
     /// TUI 斜杠命令入口（命令目录与分发见 `tui/commands.rs`）
@@ -1741,6 +1757,8 @@ impl App {
     /// 鼠标捕获开启后终端不再把拖拽交给原生文本选择（这是让滚轮/拖拽可用的
     /// 必要代价；多数终端可按住 Shift 临时恢复选择）。其它按钮与移动忽略。
     fn handle_mouse_event(&mut self, mouse: MouseEvent) {
+        // 徽标空闲计时：滚动/点击也是用户输入，重置「3 分钟无输入」基准。
+        self.splash.note_input(std::time::Instant::now());
         // 全屏模态打开时鼠标不碰背后的对话区
         if self.session_tree.is_some() || self.search_overlay.is_some() {
             return;
@@ -2467,6 +2485,8 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return true;
         }
+        // 徽标空闲计时：任意有效按键重置「3 分钟无输入」基准。
+        self.splash.note_input(std::time::Instant::now());
         // 任意按键清除瞬时反馈（如「已复制」），提示栏回到快捷键
         self.status_flash = None;
 
@@ -3704,6 +3724,8 @@ impl App {
     /// [`tui_edit::PasteStore`]），发送时才展开——否则一次日志粘贴会把输入
     /// 视口撑爆，编辑光标也找不到位置。
     fn handle_paste(&mut self, text: String) {
+        // 徽标空闲计时：粘贴也是用户输入，重置「3 分钟无输入」基准。
+        self.splash.note_input(std::time::Instant::now());
         // 会话树浏览器打开时，粘贴内容进搜索串（不漏进输入框）
         if let Some(t) = &mut self.session_tree {
             let text = text.replace("\r\n", "\n");
@@ -5417,6 +5439,13 @@ pub async fn run_tui(
                 app.animation_clock = now;
                 dirty = true;
             }
+        }
+
+        // 启动徽标动画 tick（欢迎页）：按 90ms 推进帧；静止后若空态停留满 3 分钟
+        // 无输入，再播一次。`SplashAnim` 是纯状态机，这里只喂时钟与空态判定，
+        // 状态变化即置 dirty 让下一帧重绘。与思考 spinner 并行、互不干扰。
+        if app.splash.tick(std::time::Instant::now(), app.is_welcome_state()) {
+            dirty = true;
         }
     }
 

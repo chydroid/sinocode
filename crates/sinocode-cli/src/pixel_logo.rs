@@ -1,5 +1,5 @@
 // =============================================================================
-// SinoCode CLI - 像素徽标「小机器人」（Robot Buddy, v5）
+// SinoCode CLI - 像素徽标「小机器人」（Robot Buddy, v6）
 // =============================================================================
 // 一份 20×16 的像素网格 + 两套调色板，三处消费：
 //   1. REPL 启动横幅（`main.rs`）：`ansi_banner()` 左像素图标 + 右三行文案并排；
@@ -24,10 +24,19 @@
 //
 // 渲染用半块字符 `▀` / `▄`：一个字符格纵向承载 2 个像素，像素近似正方形
 // （终端字符通常 1:2），比整块 `██` 省一半宽高，也比纯 ASCII 更有像素感。
+//
+// 启动动画（本文件下半段 `animation_grid` / `SplashAnim`）：REPL 与 TUI 欢迎页
+// 共用同一份纯函数帧源，避免两端动画各写一套导致表现分叉。帧序列固定为：
+//   马赛克显现（8 帧，tile 逐个揭示 + 轮廓内确定性噪声闪烁）
+//   → 跳两下（6 帧，整体上移/落回）
+//   → 眨眼两下（5 帧，眼下方像素抹除成眯眼）
+//   → 静止（1 帧，等于原始 GRID）
+// 共 20 帧 / 90ms ≈ 1.8s。动画只影响展示，不碰任何状态机/输入路径。
 // =============================================================================
 
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
+use std::time::{Duration, Instant};
 
 /// 徽标宽度（字符列）
 pub(crate) const WIDTH: usize = 20;
@@ -111,13 +120,22 @@ fn text_top_row(text_rows: usize) -> usize {
     BANNER_ROWS.saturating_sub(text_rows) / 2
 }
 
-/// CLI 横幅用：输出 20 列 × 8 行的 ANSI 文本（每行 20 个显示列）。
-pub(crate) fn ansi_lines(colored: bool) -> Vec<String> {
+/// 像素网格类型：高度行、每行 `WIDTH` 字节，字符含义同 `GRID`。
+/// 动画帧与静态 GRID 共用此类型，让渲染管线只有一份。
+type Grid = [Vec<u8>; HEIGHT];
+
+/// 把静态 `GRID` 复制成可变网格（动画帧的默认基底）。
+fn static_grid() -> Grid {
+    std::array::from_fn(|y| GRID[y].as_bytes().to_vec())
+}
+
+/// 通用 ANSI 渲染：把任意 `Grid` 输出为 8 行 × 20 显示列的文本。
+fn render_ansi_grid(grid: &Grid, colored: bool) -> Vec<String> {
     let mut out = Vec::with_capacity(BANNER_ROWS);
     let mut y = 0;
     while y < HEIGHT {
-        let top = GRID[y].as_bytes();
-        let bottom = GRID.get(y + 1).map(|row| row.as_bytes());
+        let top = &grid[y];
+        let bottom = grid.get(y + 1);
         let mut line = String::with_capacity(WIDTH * 8);
         for x in 0..WIDTH {
             let t = pixel_index(top[x]);
@@ -128,6 +146,11 @@ pub(crate) fn ansi_lines(colored: bool) -> Vec<String> {
         y += 2;
     }
     out
+}
+
+/// CLI 横幅用：输出 20 列 × 8 行的 ANSI 文本（每行 20 个显示列）。
+pub(crate) fn ansi_lines(colored: bool) -> Vec<String> {
+    render_ansi_grid(&static_grid(), colored)
 }
 
 /// 单个字符格的 ANSI 渲染（上半像素 + 下半像素）
@@ -151,12 +174,13 @@ fn cell_ansi(top: Option<usize>, bottom: Option<usize>, colored: bool) -> String
     }
 }
 
-/// REPL 横幅：像素徽标在左、文案在右并排，共 `BANNER_ROWS` 行。
+/// 把已渲染的徽标行与右侧文案拼成 REPL 横幅（共 `BANNER_ROWS` 行）。
+/// 静态横幅与动画帧共用此排版，保证两者并排布局逐列一致。
 ///
+/// `logo` 是 `ansi_lines` 或 `ansi_animation_frame` 的输出（8 行 × 20 显示列）。
 /// `right` 的每一行已由调用方着色（ANSI 转义不计入显示宽度）；文案行数超过
 /// 图标行数时截断到 `BANNER_ROWS`，不足则垂直居中。
-pub(crate) fn ansi_banner(colored: bool, right: &[String]) -> Vec<String> {
-    let logo = ansi_lines(colored);
+pub(crate) fn ansi_banner_from_logo(logo: &[String], right: &[String]) -> Vec<String> {
     let top = text_top_row(right.len());
     let gap = " ".repeat(GAP);
     (0..logo.len())
@@ -171,14 +195,19 @@ pub(crate) fn ansi_banner(colored: bool, right: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// TUI 欢迎页用：输出 8 行 ratatui `Line`（每行 20 列，全是半块字符）。
-pub(crate) fn tui_lines(light: bool) -> Vec<Line<'static>> {
+/// REPL 横幅：像素徽标在左、文案在右并排，共 `BANNER_ROWS` 行。
+pub(crate) fn ansi_banner(colored: bool, right: &[String]) -> Vec<String> {
+    ansi_banner_from_logo(&ansi_lines(colored), right)
+}
+
+/// 通用 TUI 渲染：把任意 `Grid` 输出为 8 行 ratatui `Line`。
+fn render_tui_grid(grid: &Grid, light: bool) -> Vec<Line<'static>> {
     let palette: &[(u8, u8, u8); 2] = if light { &PALETTE_LIGHT } else { &PALETTE };
     let mut out = Vec::with_capacity(BANNER_ROWS);
     let mut y = 0;
     while y < HEIGHT {
-        let top = GRID[y].as_bytes();
-        let bottom = GRID.get(y + 1).map(|row| row.as_bytes());
+        let top = &grid[y];
+        let bottom = grid.get(y + 1);
         let mut spans = Vec::with_capacity(WIDTH);
         for x in 0..WIDTH {
             let t = pixel_index(top[x]);
@@ -198,6 +227,216 @@ pub(crate) fn tui_lines(light: bool) -> Vec<Line<'static>> {
         y += 2;
     }
     out
+}
+
+/// TUI 欢迎页用：输出 8 行 ratatui `Line`（每行 20 列，全是半块字符）。
+pub(crate) fn tui_lines(light: bool) -> Vec<Line<'static>> {
+    render_tui_grid(&static_grid(), light)
+}
+
+// =============================================================================
+// 启动动画：纯函数帧源
+// =============================================================================
+// 设计约束：
+//   - 帧是 `frame: usize` 的纯函数，无随机、无时钟、无 I/O——两端可复现、可单测；
+//   - 每帧网格尺寸恒为 20×16，渲染后恒为 8 行 × 20 显示列，REPL 覆盖重绘不残影；
+//   - 动画只改「哪些像素可见/什么颜色」，绝不改 WIDTH/HEIGHT/BANNER_ROWS 契约。
+
+/// 马赛克阶段帧数：tile 逐个揭示。
+const MOSAIC_FRAMES: usize = 8;
+/// 跳跃阶段帧数：整体上移再落回，重复两次。
+const BOUNCE_FRAMES: usize = 6;
+/// 眨眼阶段帧数：两次「闭—睁」。
+const BLINK_FRAMES: usize = 5;
+/// 静止阶段帧数：等于原始 GRID，作为动画收尾的稳定态。
+const STILL_FRAMES: usize = 1;
+
+/// 动画总帧数（20 帧）。
+pub(crate) const ANIM_FRAME_COUNT: usize =
+    MOSAIC_FRAMES + BOUNCE_FRAMES + BLINK_FRAMES + STILL_FRAMES;
+/// 每帧时长（毫秒）。20 帧 × 90ms ≈ 1.8s。
+pub(crate) const ANIM_FRAME_MS: u64 = 90;
+
+/// 马赛克 tile 尺寸（4×4 像素）：20×16 网格切成 5 列 × 4 行 = 20 个 tile。
+const TILE: usize = 4;
+const TILES_X: usize = WIDTH / TILE;
+const TILES_Y: usize = HEIGHT / TILE;
+const TILE_COUNT: usize = TILES_X * TILES_Y;
+
+/// tile 揭示顺序：一条固定的打散排列，视觉上「四处浮现」而非逐行扫描。
+/// 索引 0..19 各出现一次（测试校验）；马赛克第 f 帧揭示前 `n` 个。
+const TILE_ORDER: [usize; TILE_COUNT] = [
+    12, 3, 18, 7, 0, 14, 5, 10, 2, 16, 8, 19, 1, 11, 6, 15, 4, 13, 9, 17,
+];
+
+/// 跳跃阶段每帧的整体上移像素行数（正值 = 上移）。
+/// 两次「抬起—落下」：`1,2,1,0` + `1,2,0`。机器人顶边在 y=3，上移 2 行仍留白。
+const BOUNCE_LIFT: [usize; BOUNCE_FRAMES] = [1, 2, 1, 0, 1, 2];
+
+/// 眨眼阶段每帧是否闭眼：闭、睁、闭、睁、睁（两次眨眼，末帧睁眼过渡到静止）。
+const BLINK_CLOSED: [bool; BLINK_FRAMES] = [true, false, true, false, false];
+
+/// 眼睛所在的像素坐标（2×2 的两只青眼）：x=7..8 与 11..12，y=6..7。
+/// 闭眼时把这 4 列在 y=7 的下半像素抹成透明，半块渲染即「眯眼」。
+const EYE_X: [usize; 4] = [7, 8, 11, 12];
+const EYE_BOTTOM_Y: usize = 7;
+
+/// 生成第 `frame` 帧的像素网格。超界帧号钳到静止帧（防御调用方溢出）。
+///
+/// 阶段切分：
+///   frame < 8                        马赛克显现
+///   8 <= frame < 14                  跳两下
+///   14 <= frame < 19                 眨眼两下
+///   frame >= 19                      静止
+pub(crate) fn animation_grid(frame: usize) -> Grid {
+    let frame = frame.min(ANIM_FRAME_COUNT - 1);
+    let mut grid = static_grid();
+
+    if frame < MOSAIC_FRAMES {
+        // 马赛克：未揭示的 tile 区域里，所有「本应可见」的像素用确定性噪声
+        // 在青/琥珀间跳变（闪烁感）；已揭示 tile 恢复真实像素。
+        let revealed = if frame + 1 >= MOSAIC_FRAMES {
+            TILE_COUNT
+        } else {
+            (frame + 1) * TILE_COUNT / MOSAIC_FRAMES
+        };
+        let revealed_set: std::collections::HashSet<usize> =
+            TILE_ORDER[..revealed].iter().copied().collect();
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                if grid[y][x] == b'.' {
+                    continue; // 背景透明区始终是背景，不撒噪点
+                }
+                let tile = (y / TILE) * TILES_X + (x / TILE);
+                if !revealed_set.contains(&tile) {
+                    // 确定性伪随机：同一 (x, y, frame) 永远同一结果；相邻帧
+                    // 因 frame 参与而变，形成闪烁。用两种品牌色，不引入新色。
+                    let h = x
+                        .wrapping_mul(37)
+                        .wrapping_add(y.wrapping_mul(101))
+                        .wrapping_add(frame.wrapping_mul(13));
+                    grid[y][x] = if (h >> 2) & 1 == 0 { b'E' } else { b'M' };
+                }
+            }
+        }
+    } else if frame < MOSAIC_FRAMES + BOUNCE_FRAMES {
+        // 跳跃：整幅网格上移 lift 行，顶部空出透明行。
+        let lift = BOUNCE_LIFT[frame - MOSAIC_FRAMES];
+        let mut shifted = std::array::from_fn(|_| vec![b'.'; WIDTH]);
+        for y in lift..HEIGHT {
+            shifted[y - lift].copy_from_slice(&grid[y]);
+        }
+        grid = shifted;
+    } else if frame < MOSAIC_FRAMES + BOUNCE_FRAMES + BLINK_FRAMES {
+        // 眨眼：抹掉眼睛下半像素，2×2 的方眼变 1 行细线。
+        if BLINK_CLOSED[frame - MOSAIC_FRAMES - BOUNCE_FRAMES] {
+            for &x in &EYE_X {
+                grid[EYE_BOTTOM_Y][x] = b'.';
+            }
+        }
+    }
+    // 静止阶段：grid 就是 static_grid()，无需改动。
+    grid
+}
+
+/// REPL 动画帧：第 `frame` 帧的 8 行 ANSI 文本。
+pub(crate) fn ansi_animation_frame(frame: usize, colored: bool) -> Vec<String> {
+    render_ansi_grid(&animation_grid(frame), colored)
+}
+
+/// TUI 动画帧：第 `frame` 帧的 8 行 `Line`。
+pub(crate) fn tui_animation_frame(frame: usize, light: bool) -> Vec<Line<'static>> {
+    render_tui_grid(&animation_grid(frame), light)
+}
+
+/// REPL 动画的完整帧序列：每帧是 `BANNER_ROWS` 行横幅（徽标 + 右侧文案）。
+/// 调用方逐帧打印并用光标上移覆盖，播完最后一帧即为静态横幅。
+pub(crate) fn ansi_animation_banners(colored: bool, right: &[String]) -> Vec<Vec<String>> {
+    (0..ANIM_FRAME_COUNT)
+        .map(|frame| {
+            let logo = ansi_animation_frame(frame, colored);
+            ansi_banner_from_logo(&logo, right)
+        })
+        .collect()
+}
+
+/// 空态停留多久无用户输入后重播一次动画（3 分钟）。
+const IDLE_REPLAY: Duration = Duration::from_secs(180);
+
+/// 启动徽标的播放状态机（纯逻辑，不含 I/O，便于独立单测）。
+///
+/// 语义：
+///   - 构造即启动一次（`frame = Some(0)`）；
+///   - [`Self::tick`] 按 `ANIM_FRAME_MS` 推进帧，播完置 `frame = None`；
+///   - 静止后若「停留在欢迎页 + 距最后一次用户输入 ≥ 3 分钟」，再播一次；
+///   - 任意用户输入调 [`Self::note_input`] 重置空闲计时（不打断正在播的动画）。
+#[derive(Debug)]
+pub(crate) struct SplashAnim {
+    /// `Some(frame)` = 正在播放第 frame 帧；`None` = 静止（展示静态徽标）。
+    frame: Option<usize>,
+    /// 上次推进帧的时刻（90ms 节流）。
+    clock: Instant,
+    /// 最后一次用户输入的时刻（空闲重播基准）。
+    last_input: Instant,
+    /// 自动重播累计次数（诊断用，测试据此断言「只重播该重播的次数」）。
+    replays: u32,
+}
+
+impl SplashAnim {
+    /// 构造即启动首次动画。
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            frame: Some(0),
+            clock: now,
+            last_input: now,
+            replays: 0,
+        }
+    }
+
+    /// 当前应渲染的动画帧；`None` 表示展示静态徽标。
+    pub(crate) fn frame(&self) -> Option<usize> {
+        self.frame
+    }
+
+    /// 用户产生了输入（按键/粘贴/鼠标点击）：重置空闲计时。
+    /// 刻意不打断正在播放的动画——首次动画该完整播完，用户敲键只是任务开始，
+    /// 之后欢迎页因对话区非空而不再显示，动画自然收尾。
+    pub(crate) fn note_input(&mut self, now: Instant) {
+        self.last_input = now;
+    }
+
+    /// 推进一帧；返回 `true` 表示状态变化、需要重绘。
+    ///
+    /// `at_welcome`：当前对话区是否处于空态欢迎页。空闲重播只在此态下发生，
+    /// 避免用户离开任务 3 分钟后动画在对话区「凭空重播」。
+    pub(crate) fn tick(&mut self, now: Instant, at_welcome: bool) -> bool {
+        if let Some(frame) = self.frame {
+            if now.duration_since(self.clock) < Duration::from_millis(ANIM_FRAME_MS) {
+                return false;
+            }
+            let next = frame + 1;
+            if next >= ANIM_FRAME_COUNT {
+                self.frame = None; // 播完：静止，等下一次空闲触发
+            } else {
+                self.frame = Some(next);
+                self.clock = now;
+            }
+            true
+        } else if at_welcome && now.duration_since(self.last_input) >= IDLE_REPLAY {
+            self.frame = Some(0);
+            self.clock = now;
+            self.replays += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 自动重播次数（测试/诊断用）。
+    #[cfg(test)]
+    pub(crate) fn replays(&self) -> u32 {
+        self.replays
+    }
 }
 
 #[cfg(test)]
@@ -376,7 +615,6 @@ mod tests {
         ];
         let banner = ansi_banner(false, &right);
         assert_eq!(banner.len(), BANNER_ROWS, "并排后仍是 8 行");
-        // 3 行文案垂直居中到第 2/3/4 行
         assert_eq!(
             banner[2].chars().skip(WIDTH + GAP).collect::<String>(),
             right[0]
@@ -395,5 +633,225 @@ mod tests {
     #[test]
     fn compact_icon_is_a_single_robot_glyph() {
         assert_eq!(compact_icon(), "🤖");
+    }
+
+    // ── 启动动画帧源 ──
+
+    #[test]
+    fn every_frame_keeps_grid_dimensions_and_known_pixels() {
+        for frame in 0..ANIM_FRAME_COUNT {
+            let g = animation_grid(frame);
+            assert_eq!(g.len(), HEIGHT, "第 {frame} 帧高度不对");
+            for (y, row) in g.iter().enumerate() {
+                assert_eq!(row.len(), WIDTH, "第 {frame} 帧第 {y} 行宽度不对");
+                for &c in row {
+                    assert!(
+                        c == b'.' || pixel_index(c).is_some(),
+                        "第 {frame} 帧出现未知像素 {}",
+                        c as char
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tile_order_is_a_full_permutation() {
+        let mut seen = std::collections::HashSet::new();
+        for &t in &TILE_ORDER {
+            assert!(t < TILE_COUNT, "tile 越界: {t}");
+            assert!(seen.insert(t), "tile 重复: {t}");
+        }
+        assert_eq!(seen.len(), TILE_COUNT);
+    }
+
+    #[test]
+    fn mosaic_starts_noisy_and_ends_full() {
+        let base = static_grid();
+        let first = animation_grid(0);
+        let diff = first
+            .iter()
+            .zip(base.iter())
+            .flat_map(|(a, b)| a.iter().zip(b.iter()))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(diff > 0, "马赛克首帧应有像素被噪声改写: {diff}");
+
+        let second = animation_grid(1);
+        let frame_diff = first
+            .iter()
+            .zip(second.iter())
+            .flat_map(|(a, b)| a.iter().zip(b.iter()))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(frame_diff > 0, "相邻马赛克帧应看到闪烁变化: {frame_diff}");
+
+        assert_eq!(
+            animation_grid(MOSAIC_FRAMES - 1),
+            base,
+            "马赛克末帧应等于静态图案"
+        );
+    }
+
+    #[test]
+    fn bounce_lifts_the_whole_robot_then_lands() {
+        let base = static_grid();
+        let lifted = animation_grid(MOSAIC_FRAMES + 1);
+        let base_top = base
+            .iter()
+            .position(|r| r.iter().any(|&c| c != b'.'))
+            .unwrap();
+        let lift_top = lifted
+            .iter()
+            .position(|r| r.iter().any(|&c| c != b'.'))
+            .unwrap();
+        assert_eq!(
+            base_top - lift_top,
+            BOUNCE_LIFT[1],
+            "跳起帧应整体上移 lift 行"
+        );
+        let land_idx = BOUNCE_LIFT.iter().position(|&v| v == 0).unwrap();
+        assert_eq!(
+            animation_grid(MOSAIC_FRAMES + land_idx),
+            base,
+            "落地帧应回到静态图案"
+        );
+    }
+
+    #[test]
+    fn blink_hides_eye_bottom_then_restores() {
+        let closed = animation_grid(MOSAIC_FRAMES + BOUNCE_FRAMES);
+        let open = animation_grid(MOSAIC_FRAMES + BOUNCE_FRAMES + 1);
+        for &x in &EYE_X {
+            assert_eq!(closed[EYE_BOTTOM_Y][x], b'.', "闭眼帧应抹掉眼睛下半像素");
+            assert_ne!(open[EYE_BOTTOM_Y][x], b'.', "睁眼帧应恢复眼睛像素");
+        }
+        let mut closed_rest = closed.clone();
+        let mut open_rest = open.clone();
+        for row in [&mut closed_rest, &mut open_rest] {
+            for &x in &EYE_X {
+                row[EYE_BOTTOM_Y][x] = b'X';
+            }
+        }
+        assert_eq!(closed_rest, open_rest, "眨眼不应改动非眼睛区域");
+    }
+
+    #[test]
+    fn still_frame_equals_static_and_out_of_range_clamps() {
+        let base = static_grid();
+        assert_eq!(animation_grid(ANIM_FRAME_COUNT - 1), base);
+        assert_eq!(
+            animation_grid(ANIM_FRAME_COUNT + 999),
+            base,
+            "超界帧钳到静止帧"
+        );
+    }
+
+    #[test]
+    fn animation_render_routes_keep_shape() {
+        for frame in 0..ANIM_FRAME_COUNT {
+            let plain = ansi_animation_frame(frame, false);
+            assert_eq!(plain.len(), BANNER_ROWS);
+            for line in &plain {
+                assert_eq!(line.chars().count(), WIDTH);
+                assert!(!line.contains('\x1b'), "单色帧不得混入 ANSI 转义");
+            }
+            let tui = tui_animation_frame(frame, false);
+            assert_eq!(tui.len(), BANNER_ROWS);
+        }
+        assert_eq!(
+            ansi_animation_frame(ANIM_FRAME_COUNT - 1, true),
+            ansi_lines(true)
+        );
+    }
+
+    #[test]
+    fn repl_animation_banners_match_static_at_the_end() {
+        let right = vec![
+            "SinoCode  v1".to_string(),
+            TAGLINE_MAIN.to_string(),
+            TAGLINE_SUB.to_string(),
+        ];
+        let frames = ansi_animation_banners(true, &right);
+        assert_eq!(frames.len(), ANIM_FRAME_COUNT);
+        for frame in &frames {
+            assert_eq!(frame.len(), BANNER_ROWS, "每帧都是 8 行横幅");
+        }
+        assert_eq!(frames.last().unwrap(), &ansi_banner(true, &right));
+    }
+
+    #[test]
+    fn splash_plays_once_from_construction() {
+        let t0 = Instant::now();
+        let mut s = SplashAnim::new(t0);
+        assert_eq!(s.frame(), Some(0), "构造即启动首次动画");
+
+        let mut now = t0;
+        for expected in 1..ANIM_FRAME_COUNT {
+            now += Duration::from_millis(ANIM_FRAME_MS);
+            assert!(s.tick(now, true), "每帧推进都返回需重绘");
+            assert_eq!(s.frame(), Some(expected));
+        }
+        now += Duration::from_millis(ANIM_FRAME_MS);
+        assert!(s.tick(now, true), "收尾帧返回需重绘");
+        assert_eq!(s.frame(), None, "播完应静止");
+        assert_eq!(s.replays(), 0, "首次播放不算重播");
+    }
+
+    #[test]
+    fn splash_replays_after_three_minutes_idle_at_welcome() {
+        let t0 = Instant::now();
+        let mut s = SplashAnim::new(t0);
+        let mut now = t0 + Duration::from_millis((ANIM_FRAME_COUNT as u64) * ANIM_FRAME_MS);
+        while s.frame().is_some() {
+            s.tick(now, true);
+            now += Duration::from_millis(ANIM_FRAME_MS);
+        }
+
+        let just_before = t0 + Duration::from_secs(179);
+        assert!(!s.tick(just_before, true), "未满 3 分钟不重播");
+        assert_eq!(s.frame(), None);
+        assert!(
+            !s.tick(t0 + Duration::from_secs(200), false),
+            "非欢迎页不重播"
+        );
+        assert_eq!(s.frame(), None);
+
+        let at_180 = t0 + Duration::from_secs(180);
+        assert!(s.tick(at_180, true), "满 3 分钟应重播");
+        assert_eq!(s.frame(), Some(0));
+        assert_eq!(s.replays(), 1);
+
+        let mut now2 = at_180;
+        while s.frame().is_some() {
+            s.tick(now2, true);
+            now2 += Duration::from_millis(ANIM_FRAME_MS);
+        }
+        assert!(!s.tick(now2, true), "刚播完不该立刻再触发");
+        let at_next = at_180 + Duration::from_secs(181);
+        assert!(s.tick(at_next, true), "再次空闲满 3 分钟应再重播");
+        assert_eq!(s.replays(), 2);
+    }
+
+    #[test]
+    fn splash_input_resets_idle_clock() {
+        let t0 = Instant::now();
+        let mut s = SplashAnim::new(t0);
+        let now = t0 + Duration::from_millis((ANIM_FRAME_COUNT as u64) * ANIM_FRAME_MS);
+        while s.frame().is_some() {
+            s.tick(now, true);
+        }
+        assert_eq!(s.frame(), None);
+
+        s.note_input(t0 + Duration::from_secs(170));
+        assert!(
+            !s.tick(t0 + Duration::from_secs(180), true),
+            "输入重置计时后，第 180s 不应重播"
+        );
+        assert!(
+            s.tick(t0 + Duration::from_secs(350), true),
+            "距输入满 3 分钟应重播"
+        );
+        assert_eq!(s.replays(), 1);
     }
 }
