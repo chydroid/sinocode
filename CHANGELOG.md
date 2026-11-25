@@ -1,3 +1,19 @@
+## [1.0.598] — 2026-11-25
+
+### 优化：默认系统提示词 + 工具 schema 无损精简（首轮「你好」输入降约 193 本地 token）
+
+- **背景**（会话实证）：GUI 新会话只问「你好」，API 返回 `prompt_tokens=13705` / `completion_tokens=9`（见 `~/.sinocode/usage/2026-11-25.jsonl`），输入输出严重失衡。CHANGELOG v1.0.477 记录同场景不启用 MCP 时仅 5028，5 周涨约 2.7×。
+- **token 口径核对**：GUI 显示的输入数取自 API `prompt_tokens`（真实结算值），准确；本地 `TokenCounter` 反而低估约 1.3–1.6×（本地口径首轮合计 9012），故 13.7k 是真实输入、问题成立。
+- **MCP 排查**：用户级 `mcp_servers.json` 的 Tavily Search / Playwright 均为 `auto_connect: false`，`LazyUserMcpHub::set_configs` 只收 `auto_connect=true`，两者未连接、未注册工具，`<mcp_servers>` 段为空 —— 对 13.7k 零贡献，排除 MCP。
+- **改动**（全部语义等价，不弱化功能）：
+  - `context/prompt_sections.rs`：按「要求不变、表达更短」全量精简 `DEFAULT_SYSTEM_PROMPT` / `SUBAGENT_PARALLEL_SECTION` / `MEMORY_CONTRACT_SECTION` / `GUI_SURFACE_SECTION` / `PLAN_MODE_SECTION` / `PROJECT_INSTRUCTIONS_PREAMBLE`。修复两处实质回归：恢复安全硬禁令「**禁止** rm -rf /、curl|sh、eval 等高危**模式**」及 `DoS、大规模攻击`（用户草稿曾降级为「需用户明确授权」并收窄覆盖）；补回「**不要只留在中间过程**」契约。
+  - `registry/mod.rs`：压缩 `read_file` / `edit_file` / `search_files` / `run_command` / `todo_write` 五个活跃工具的 schema 描述与 usage 指南文案，保留全部参数、类型、必填约束与 `intent` 注入字段。
+  - `context/tests.rs`：9 处断言短语同步为新措辞，断言语义意图不变。
+  - `docs/system-prompt-contract.md`：回归用例标签「下一步建议」改「具体建议」。
+  - 新增 `tests/token_diagnostic.rs`：首轮基线预算守卫（本地口径上限 8400），防再次膨胀。
+- **未纳入（有据）**：英文化提示词未做 —— 实测 `cl100k_base` 省 30% / `o200k_base` 省 10%，但用户实际模型为 dots / agnes / ling / GLM / DeepSeek 等国产 tokenizer（中文更省），收益不确定且需重写 10+ 中文短语断言、有行为回归风险；工具延迟化未做 —— 用户选择保持全部工具常驻。故本次未承诺降到 8k，仅做无损压缩。
+- **验证**：`cargo check -p sinocode-core -p sinocode-tools`、`cargo clippy --all-targets -D warnings`（零告警）、`cargo test --lib context::tests` 160 通过、`cargo test --lib prompt_trajectory` 7 通过、`cargo test --test token_diagnostic` 通过、`check-wiring`（112 契约 0 失败）均通过；首轮基线本地口径 8585 → 8392 token。
+
 ## [1.0.597] — 2026-11-25
 
 ### 改进：TUI 顶栏/底栏次要文字调暗 + 自动更新改为退出时应用（一次重启生效）

@@ -2199,7 +2199,7 @@ async fn test_build_prompt_injects_memory_write_contract() {
         "契约应要求写入前查重"
     );
     assert!(
-        sys_prompt.contains("密钥与凭据"),
+        sys_prompt.contains("密钥凭据"),
         "契约应明确禁止保存敏感凭据"
     );
 

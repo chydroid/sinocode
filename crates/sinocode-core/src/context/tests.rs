@@ -203,11 +203,11 @@ fn test_system_prompt_summary_answers_questions_and_suggests_next_steps() {
         "总结应要求逐项回答用户提出的问题，不得只报工作量"
     );
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("下一步建议"),
+        DEFAULT_SYSTEM_PROMPT.contains("1-3 条具体建议"),
         "总结应要求必要时给出下一步建议"
     );
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("终端宿主（TUI/REPL）总结保持精简"),
+        DEFAULT_SYSTEM_PROMPT.contains("终端（TUI/REPL）总结用短句列表"),
         "总结应要求终端宿主保持精简（参考 GUI 但更简洁）"
     );
 }
@@ -216,7 +216,7 @@ fn test_system_prompt_summary_answers_questions_and_suggests_next_steps() {
 #[test]
 fn test_system_prompt_requires_all_required_args_before_tool_call() {
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("先备齐必备参数再调用"),
+        DEFAULT_SYSTEM_PROMPT.contains("先备齐必填参数再调用"),
         "系统提示词应包含调用工具前必须备齐全部必填参数的硬约束"
     );
     // v1.0.478：该条作为「工具使用铁律」之一列入「工具使用」段
@@ -225,8 +225,8 @@ fn test_system_prompt_requires_all_required_args_before_tool_call() {
         "系统提示词应把工具调用规则显式标注为「工具使用铁律」清单"
     );
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("先备齐必备参数再调用"),
-        "备齐必备参数应是「工具使用铁律」的第 1 条"
+        DEFAULT_SYSTEM_PROMPT.contains("先备齐必填参数再调用"),
+        "备齐必填参数应是「工具使用铁律」的第 1 条"
     );
 }
 
@@ -234,7 +234,7 @@ fn test_system_prompt_requires_all_required_args_before_tool_call() {
 #[test]
 fn test_system_prompt_requires_complete_final_message() {
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("最终一条消息必须自成完整答复"),
+        DEFAULT_SYSTEM_PROMPT.contains("最后一条消息须自成完整答复"),
         "系统提示词应要求最终消息包含结论/改动/验证结果"
     );
 }
@@ -243,7 +243,7 @@ fn test_system_prompt_requires_complete_final_message() {
 #[test]
 fn test_system_prompt_forbids_permission_seeking() {
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("不要用「要不要我…」"),
+        DEFAULT_SYSTEM_PROMPT.contains("不用「要不要我…」"),
         "系统提示词应禁止在任务明确时讨要确认"
     );
 }
@@ -252,7 +252,7 @@ fn test_system_prompt_forbids_permission_seeking() {
 #[test]
 fn test_system_prompt_denied_tool_not_retried() {
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("不要原样重试"),
+        DEFAULT_SYSTEM_PROMPT.contains("不原样重试"),
         "系统提示词应说明被拒绝的调用不要原样重试"
     );
 }
@@ -270,7 +270,7 @@ fn test_system_prompt_no_url_fabrication() {
 #[test]
 fn test_system_prompt_continues_after_compaction() {
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("自动摘要并接着往下走"),
+        DEFAULT_SYSTEM_PROMPT.contains("自动摘要续跑"),
         "系统提示词应说明压缩后继续任务"
     );
 }
@@ -286,11 +286,11 @@ fn test_project_instructions_declare_priority() {
 
     let (static_part, _, _) = builder.build_system_message_split();
     assert!(
-        static_part.contains("项目指令优先于本提示词的通用行为约定"),
+        static_part.contains("项目指令优先于本提示词的通用约定"),
         "项目指令前应有优先级声明，实际: {static_part}"
     );
     assert!(
-        static_part.contains("安全与如实汇报要求不可被覆盖"),
+        static_part.contains("安全与如实汇报不可被覆盖"),
         "优先级声明必须保留安全与如实汇报要求"
     );
     assert!(static_part.contains("<project_instructions>"));

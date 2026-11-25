@@ -1182,8 +1182,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "read_file",
-                "读取文件内容（默认一页 2000 行/256KB，更长时末尾给出 next_offset 续读位置）；\
-                 png/jpg/jpeg/gif/webp 图片直接作为多模态图片返回。",
+                "读文件（一页 2000 行/256KB，未读完给 next_offset）；图片直接以多模态返回。",
                 ToolCategory::FileSystem,
                 RiskLevel::Low,
             )
@@ -1192,19 +1191,19 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "文件绝对路径（必填）"},
-                    "offset": {"type": "integer", "description": "起始行号（0-based）"},
-                    "limit": {"type": "integer", "description": "读取行数（默认 2000）"},
-                    "with_hashes": {"type": "boolean", "description": "输出每行内容哈希"}
+                    "file_path": {"type": "string", "description": "绝对路径（必填）"},
+                    "offset": {"type": "integer", "description": "起始行（0-based）"},
+                    "limit": {"type": "integer", "description": "行数（默认 2000）"},
+                    "with_hashes": {"type": "boolean", "description": "输出每行哈希"}
                 },
                 "required": []
             }))
             .with_system_prompt_snippet("读取文件内容；改文件前必须先读")
             .with_usage_guidelines([
-                "见 [PAGING next_offset=N] 说明未读完，用 offset=N 续读",
-                "整份大文件改用 script 的 tools.read_all(path, max_pages)：自动翻页、只回摘要，比逐页读省",
-                "查特定内容先用 search_files 的 content 定位行号，再按范围读",
-                "看图片（png/jpg/jpeg/gif/webp）直接 read_file，不要用 script 读字节",
+                "见 [PAGING next_offset=N] 用 offset=N 续读",
+                "大文件改用 script 的 tools.read_all(path, max_pages)：自动翻页只回摘要",
+                "查特定内容先用 search_files 的 content 定位行号再按范围读",
+                "看图片直接 read_file，不要用 script 读字节",
             ]),
         )?;
 
@@ -1278,23 +1277,23 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "文件绝对路径（必填）"},
+                    "file_path": {"type": "string", "description": "绝对路径（必填）"},
                     "edits": {
                         "type": "array",
-                        "description": "批量编辑（与 old_str/new_str 二选一）：每条都基于原文件匹配，须唯一且互不重叠，全部校验通过后一次性原子写入。同一文件多处不相邻改动优先用本参数",
+                        "description": "批量编辑（与 old_str/new_str 二选一）：每条基于原文件匹配、须唯一且不重叠，全部校验通过后原子写入；同文件多处不相邻改动优先用本参数",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "old_str": {"type": "string", "description": "旧内容（逐字精确，含缩进空白换行，须在文件内唯一）"},
-                                "new_str": {"type": "string", "description": "新内容；删除该片段请显式传空字符串 \"\""},
+                                "old_str": {"type": "string", "description": "旧内容（逐字精确含缩进空白换行，须在文件内唯一）"},
+                                "new_str": {"type": "string", "description": "新内容；删除显式传空串 \"\""},
                                 "start_line": {"type": "integer", "description": "1-based 行号，多匹配时缩小范围"},
                                 "replace_all": {"type": "boolean", "description": "替换所有匹配（默认 false）"}
                             },
                             "required": ["old_str", "new_str"]
                         }
                     },
-                    "old_str": {"type": "string", "description": "单编辑的旧内容（与 edits 二选一，必填，逐字精确匹配含缩进空白换行，须在文件内唯一）"},
-                    "new_str": {"type": "string", "description": "单编辑的新内容（与 edits 二选一，必填）。省略即调用失败；删除这段请显式传空字符串 \"\""},
+                    "old_str": {"type": "string", "description": "单编辑旧内容（与 edits 二选一，必填，逐字精确含缩进空白换行，须在文件内唯一）"},
+                    "new_str": {"type": "string", "description": "单编辑新内容（与 edits 二选一，必填，省略即失败；删除显式传空串 \"\"）"},
                     "start_line": {"type": "integer", "description": "1-based 行号，多匹配时缩小范围"},
                     "replace_all": {"type": "boolean", "description": "替换所有匹配（默认 false）"},
                     "then_run": {"type": "object", "description": "替换后立即执行的命令（可选）", "properties": {"command": {"type": "string", "description": "命令"}, "timeout_ms": {"type": "integer", "description": "超时毫秒"}}}
@@ -1310,13 +1309,11 @@ impl ToolRegistry {
             }))
             // v1.0.414 S5：对标 Pi edit 指南（精确/最小唯一/对原文件匹配）
             .with_usage_guidelines([
-                "多处不相邻改动用一次 edit_file 传 edits[]，不要发多次调用（每次都有读写与中间态）",
-                "edits[] 每条都对**原文件**匹配，须唯一且互不重叠；相邻/重叠的改动合并成一条",
-                "old_str 须逐字一致（缩进/空白/换行）；匹配失败先重读文件，不要猜空白",
-                "old_str 在唯一前提下尽量短，只含最小片段加少量上下文",
-                "单编辑用 old_str + new_str；批量只填 edits[]，两种形态不混用",
-                "匹配依次尝试精确、LF/CRLF、NFKC 模糊、整行空白容忍、字符级近似（结果会标注 [近似匹配]）；命中后用 diff 确认",
-                "0 匹配时提示里会给出「可直接使用的 old_str」代码块：逐字复制，不要凭记忆重写",
+                "多处不相邻改动用一次 edits[]，勿发多次；每条对**原文件**匹配、唯一且不重叠，相邻/重叠合并成一条",
+                "old_str 逐字一致（缩进/空白/换行），唯一前提下尽量短；失配先重读文件，勿猜空白",
+                "单编辑用 old_str + new_str，批量只填 edits[]，两形态不混用",
+                "匹配依次尝试精确/LF-CRLF/NFKC 模糊/空白容忍/字符级近似（结果标注 [近似匹配]），命中后用 diff 确认",
+                "0 匹配时提示给出「可直接使用的 old_str」代码块：逐字复制，勿凭记忆重写",
                 "删除内容传 new_str 空串，不要省略"
             ]),
         )?;
@@ -1326,7 +1323,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "search_files",
-                "双模式搜索：pattern 做 glob 文件名匹配；content 做 ripgrep 内容搜索。",
+                "双模式搜索：pattern glob 匹配文件名；content ripgrep 搜内容。",
                 ToolCategory::FileSystem,
                 RiskLevel::Low,
             )
@@ -1336,16 +1333,16 @@ impl ToolRegistry {
                 "properties": {
                     "pattern": {"type": "string", "description": "【检索目标】glob 文件名模式，如 **/*.rs、*.toml（裸 *.rs 亦匹配任意层级）"},
                     "path": {"type": "string", "description": "搜索根目录（默认工作目录）"},
-                    "content": {"type": "string", "description": "【检索目标】ripgrep 正则；提供后切换为内容搜索"},
-                    "grep": {"type": "string", "description": "content 的别名（兼容）"},
-                    "file_pattern": {"type": "string", "description": "【仅过滤器】限定范围的文件 glob（别名 include/glob），仅在已给出 content 时有意义，不能替代 pattern/content 作为检索目标"},
+                    "content": {"type": "string", "description": "【检索目标】ripgrep 正则；提供后切为内容搜索"},
+                    "grep": {"type": "string", "description": "content 别名（兼容）"},
+                    "file_pattern": {"type": "string", "description": "【仅过滤器】限定文件 glob（别名 include/glob），仅 content 时有意义，不能替代 pattern/content"},
                     "case_insensitive": {"type": "boolean", "description": "内容搜索忽略大小写（-i）", "default": false}
                 }
             }))
             .with_system_prompt_snippet("glob 找文件 / ripgrep 搜内容（自动忽略 .git/node_modules/target，尊重 .gitignore）；不确定改哪个文件时先用")
             .with_usage_guidelines([
-                "结果过多时用 path / file_pattern 缩小范围，避免全仓库扫描",
-                "内容模式正则非法时会自动按字面量重试，无需自行转义"
+                "结果过多用 path / file_pattern 缩小范围，避免全仓库扫描",
+                "正则非法会自动按字面量重试，无需自行转义"
             ]),
         )?;
 
@@ -1353,7 +1350,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "run_command",
-                "执行 shell 命令（git、cargo、npm、pytest 等），支持后台与超时转后台；文件/目录的删除、移动、复制也用本工具，内容编辑用 write_file/edit_file。OS 与 shell 以「环境信息」段为准。",
+                "执行 shell 命令（git/cargo/npm/pytest 等），支持后台与超时转后台；文件/目录删除移动复制也用本工具，内容编辑用 write_file/edit_file。OS/shell 以「环境信息」段为准。",
                 ToolCategory::Command,
                 RiskLevel::High,
             )
@@ -1362,19 +1359,19 @@ impl ToolRegistry {
                 "properties": {
                     "command": {"type": "string", "description": "命令"},
                     "cwd": {"type": "string", "description": "工作目录"},
-                    "timeout_ms": {"type": "integer", "description": "前台执行时限（毫秒）。注意：到点后命令被转入后台继续运行、进程不终止，系统每 60 秒自动检查进度直到结束。长任务（编译/装依赖/跑测试）建议省略用默认值或显式设大（如 600000）。"},
+                    "timeout_ms": {"type": "integer", "description": "前台时限（毫秒）；到点命令转后台继续运行不终止，每 60s 自动查进度。长任务（编译/装依赖/测试）省略或设大（如 600000）"},
                     "run_in_background": {"type": "boolean", "description": "后台运行，返回进程 ID", "default": false},
                     "timeout_to_background": {"type": "boolean", "description": "超时后自动转后台", "default": false},
-                    "verify": {"type": "string", "description": "可选的只读回读命令；主命令成功后自动执行，与 expect 比对"},
-                    "expect": {"type": "string", "description": "verify 输出应包含的子串；不匹配则本次调用判为失败"}
+                    "verify": {"type": "string", "description": "可选只读回读命令；主命令成功后执行，与 expect 比对"},
+                    "expect": {"type": "string", "description": "verify 输出应含的子串；不匹配判失败"}
                 },
                 "required": ["command"]
             }))
             .with_parallelizable(false) // 可能有副作用，需串行
             .with_timeout(300)
             .with_usage_guidelines([
-                "删除/移动前先 search_files 确认路径；批量/递归操作用 shell 语法，不要逐文件循环调用",
-                "命令已由「环境信息」声明的 Shell 直接执行：不要嵌套 `pwsh -Command \"...\"`（外层会先展开内层双引号里的 $变量）；需要字面 $ 时用单引号字符串",
+                "删除/移动前先 search_files 确认路径；批量/递归用 shell 语法，勿逐文件循环调用",
+                "命令由「环境信息」的 Shell 直接执行：勿嵌套 `pwsh -Command \"...\"`（外层会展开 $变量）；字面 $ 用单引号",
             ])
             .with_output_schema(serde_json::json!({
                 "type": "object",
@@ -1452,16 +1449,16 @@ impl ToolRegistry {
                 "properties": {
                     "todos": {
                         "type": "array",
-                        "description": "任务条目数组（必填）。每条任务的字段写在这里的元素对象里，不要提到最外层。",
+                        "description": "任务数组（必填）；每条任务字段写在元素对象里，不要提到最外层",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "content": {"type": "string", "description": "任务描述（推荐）"},
-                                "description": {"type": "string", "description": "任务描述（content 别名）"},
+                                "description": {"type": "string", "description": "content 别名"},
                                 "status": {"type": "string", "enum": ["pending", "in_progress", "completed"], "description": "状态"},
                                 "priority": {"type": "string", "enum": ["high", "medium", "low"], "description": "优先级"},
-                                "verify": {"type": "string", "description": "可选的验证命令；标记 completed 时系统会检查历史里是否有它的成功结果"},
-                                "expect": {"type": "string", "description": "验证命令输出应包含的子串（可选）"}
+                                "verify": {"type": "string", "description": "可选验证命令；标 completed 时检查历史是否有其成功结果"},
+                                "expect": {"type": "string", "description": "verify 输出应含的子串（可选）"}
                             }
                         }
                     },
@@ -1469,14 +1466,10 @@ impl ToolRegistry {
                 },
                 "required": ["todos"]
             }))
-            // v1.0.457：把 canonical 形态写进指南。
-            // 根因实测：工具清单里绝大多数工具都是扁平的（{file_path} / {command}），
-            // 模型会把这套写法外推到 todo_write，直接输出 {"content": ..., "status": ...}
-            // （历史会话 690 次调用中 16 次如此，全部以 `todos is a required property` 失败）。
-            // 执行器侧已能自动归一兜底，这里补示例是为了**从源头降低复发率**。
+            // 保留 canonical 形态示例：实测模型易把字段写到最外层致 `todos is required` 失败。
             .with_usage_guidelines([
-                "必须写成 {\"todos\": [{\"content\": \"描述\", \"status\": \"pending\", \"priority\": \"high\"}]}：content/status/priority 是数组【元素】的字段",
-                "常见错误：content/status 写在最外层（缺 todos 包裹）；整批替换用 merge:false，追加/改单项用 merge:true",
+                "必须写成 {\"todos\": [{\"content\": \"描述\", \"status\": \"pending\", \"priority\": \"high\"}]}：字段在数组【元素】内",
+                "常见错误：content/status 写在最外层；整批替换 merge:false，追加/改单项 merge:true",
             ]),
         )?;
 

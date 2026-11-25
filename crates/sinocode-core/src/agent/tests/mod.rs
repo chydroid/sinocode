@@ -566,7 +566,7 @@ async fn test_build_prompt_injects_plan_mode_guidance() {
         "计划模式下应注入模式说明，实际: {sys_prompt}"
     );
     assert!(
-        sys_prompt.contains("只会被记录为计划步骤"),
+        sys_prompt.contains("只记为计划步骤"),
         "应说明变更类操作不会落地"
     );
 
