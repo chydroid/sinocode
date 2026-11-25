@@ -116,7 +116,27 @@ async fn main() {
         pause_before_exit("程序发生严重错误，按 Enter 键退出...");
     }));
 
-    if let Err(e) = main_inner().await {
+    let result = main_inner().await;
+
+    // ── 正常退出时应用 staged 更新（让「重启生效」只需一次）──
+    // 根因：旧实现只在**启动时** apply_pending_update——那次启动的进程已经把
+    // 旧 exe 映进内存，替换磁盘文件不会改变当前进程的版本号/代码，于是用户
+    // 退出再进仍是旧版，要再退一次才加载新版。改为在退出前（进程即将结束、
+    // 终端已恢复）应用：用户 /exit 时新版就落到磁盘，下一次启动直接是新版。
+    // 启动时的 apply 仍保留为崩溃/强杀兜底（那时没走到这里）。
+    // 只对交互式入口应用：headless/rpc/mcp 的 stdout 是机器协议，一行提示会
+    // 污染输出（口径与启动段同源，见 interactive_entry_for_update）。
+    if result.is_ok() {
+        if let Ok(cli) = Cli::try_parse() {
+            if interactive_entry_for_update(&cli) {
+                if let Some(applied) = updater::apply_pending_update() {
+                    println!("✅ SinoCode 已应用更新到 v{applied}，本次退出后下次启动即为新版");
+                }
+            }
+        }
+    }
+
+    if let Err(e) = result {
         eprintln!("\n[程序异常退出] {}", e);
         pause_before_exit("按 Enter 键退出...");
         std::process::exit(1);
@@ -187,6 +207,25 @@ fn enters_tui(cli: &Cli) -> bool {
         && !cli.auto_update
         && !cli.mcp_server
         && cli.mode.is_none()
+}
+
+/// 本次启动是否交互式入口（REPL / `--tui`）——pending 更新的应用门控。
+///
+/// 启动段与退出段共用此判据：headless / rpc / mcp-server / `-m` 的 stdout 是
+/// 机器协议或脚本可解析的输出，一行「已应用更新」提示会污染它；且这些模式
+/// 常被脚本并发拉起，运行中替换 exe 目录风险大。与 `should_show_banner` 的
+/// 口径一致，但不要求 tty（管道里的 REPL 也属交互会话）。
+fn interactive_entry_for_update(cli: &Cli) -> bool {
+    cli.tui
+        || (cli.command.is_none()
+            && cli.prompt.is_none()
+            && cli.headless.is_none()
+            && cli.message.is_none()
+            && !cli.stdin
+            && cli.mode.is_none()
+            && !cli.mcp_server
+            && !cli.check_update
+            && !cli.auto_update)
 }
 
 /// 是否打印欢迎横幅（含像素徽标）。
@@ -512,26 +551,19 @@ async fn main_inner() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // ── 应用 pending 自动更新（打开期间由 TUI/REPL 周期检查装好的新版）──
+    // ── 应用 pending 自动更新（启动兜底；主路径在 main() 退出钩子）──
     // 子命令（config/provider/session...）是工具动作，提前 return，不需要应用。
     // 只在**交互式入口**（REPL / --tui）应用：headless / rpc / mcp-server / -m
     // 的 stdout 是机器协议或脚本能解析的输出，一行人类提示会污染它；且这些
-    // 模式常被脚本并发拉起，运行中替换 exe 目录风险大。pending 保留到下次
-    // 交互启动再应用。无 pending 时是 no-op（目录不存在直接返回 None）。
-    // 口径与 should_show_banner 一致但不要求 tty：管道里的 REPL 也是交互会话。
-    let interactive_entry = cli.tui
-        || (cli.command.is_none()
-            && cli.prompt.is_none()
-            && cli.headless.is_none()
-            && cli.message.is_none()
-            && !cli.stdin
-            && cli.mode.is_none()
-            && !cli.mcp_server
-            && !cli.check_update
-            && !cli.auto_update);
-    if interactive_entry {
+    // 模式常被脚本并发拉起，运行中替换 exe 目录风险大。无 pending 时是 no-op
+    // （目录不存在直接返回 None）。判据见 interactive_entry_for_update。
+    // 启动时应用是**崩溃兜底**：上次会话被强杀没走退出钩子时，pending 会残留
+    // 到这里。正常退出路径由 main() 的退出钩子应用（那里替换后下次启动即新版）。
+    // 注意本路径应用的版本，当前进程内存里跑的仍是旧 exe——需再次启动才生效，
+    // 因此提示文案与退出段不同。
+    if interactive_entry_for_update(&cli) {
         if let Some(applied) = updater::apply_pending_update() {
-            println!("✅ SinoCode 已自动更新到 v{applied}（打开期间安装、本次启动应用）");
+            println!("✅ SinoCode 已自动更新到 v{applied}（上次异常退出遗留，请再次启动生效）");
         }
     }
 
@@ -1294,6 +1326,31 @@ mod tests {
     fn parse_cli(args: &[&str]) -> Cli {
         Cli::try_parse_from(std::iter::once("sinocode").chain(args.iter().copied()))
             .expect("参数应当解析成功")
+    }
+
+    #[test]
+    fn update_apply_gate_matches_interactive_entry() {
+        // pending 应用（启动兜底 + 退出主路径）只在交互式 REPL / --tui 上执行：
+        // 机器协议路径不能混进「已应用更新」提示，也不能被并发脚本替换 exe。
+        assert!(interactive_entry_for_update(&parse_cli(&[])));
+        assert!(interactive_entry_for_update(&parse_cli(&["--tui"])));
+        for args in [
+            &["-p", "hi"][..],
+            &["--headless", "hi"],
+            &["--stdin"],
+            &["-m", "hi"],
+            &["--mode", "rpc"],
+            &["--mcp-server"],
+            &["--check-update"],
+            &["--auto-update"],
+            &["doctor"],
+        ] {
+            let cli = parse_cli(args);
+            assert!(
+                !interactive_entry_for_update(&cli),
+                "{args:?} 不应应用 pending 更新"
+            );
+        }
     }
 
     #[test]

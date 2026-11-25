@@ -301,18 +301,20 @@ fn render_title_bar(f: &mut Frame, area: Rect, app: &App) {
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| app.project_dir.to_string_lossy().into_owned());
 
+    // 标题栏是固定信息条，只做展示：次要字段（版本/项目/分支）与分隔符统一用
+    // DarkGray，比正文的 Gray/White 暗一档，不会抢对话区视线。此前先 DIM（部分
+    // 终端渲得发虚）再改 Gray（用户反馈「太白、太凸现」），最终落到 DarkGray——
+    // 既是项目里通行的次要色，也在浅色主题映射到 LIGHT_MUTED。
+    let sep = || Span::styled(" │ ", Style::default().fg(Color::DarkGray));
     let title = Line::from(vec![
-        // 标题栏/快捷键栏是固定信息条：终端不能逐行改字号。此前用 DIM 压暗，
-        // 但 DIM 在部分终端会把字渲得发虚（用户反馈「模糊」）；改为正常强度 +
-        // Gray 次要色，既要清爽又保证清晰可读。
         Span::styled(" SinoCode", Style::default().fg(Color::Cyan)),
         Span::styled(
             format!(" v{}", env!("CARGO_PKG_VERSION")),
-            Style::default().fg(Color::Gray),
+            Style::default().fg(Color::DarkGray),
         ),
-        Span::raw(" │ "),
+        sep(),
         Span::styled(&app.model_name, Style::default().fg(Color::Yellow)),
-        Span::raw(" │ "),
+        sep(),
         Span::styled(
             mode_str,
             Style::default().fg(if app.plan_mode {
@@ -321,7 +323,7 @@ fn render_title_bar(f: &mut Frame, area: Rect, app: &App) {
                 Color::Green
             }),
         ),
-        Span::raw(" │ "),
+        sep(),
         Span::styled(
             status_str,
             Style::default().fg(match app.status {
@@ -331,16 +333,16 @@ fn render_title_bar(f: &mut Frame, area: Rect, app: &App) {
                 AppStatus::Error => Color::Red,
             }),
         ),
-        Span::raw(" │ "),
-        Span::styled(project_label, Style::default().fg(Color::Gray)),
+        sep(),
+        Span::styled(project_label, Style::default().fg(Color::DarkGray)),
     ]);
     // git 分支（启动时从 .git/HEAD 读一次）：Pi 的 footer 也带 branch
     let title = if let Some(branch) = &app.git_branch {
         let mut spans = title.spans;
-        spans.push(Span::raw(" ⎇ "));
+        spans.push(Span::styled(" ⎇ ", Style::default().fg(Color::DarkGray)));
         spans.push(Span::styled(
             branch.clone(),
-            Style::default().fg(Color::Gray),
+            Style::default().fg(Color::DarkGray),
         ));
         Line::from(spans)
     } else {
@@ -1377,9 +1379,10 @@ fn render_shortcut_bar(f: &mut Frame, area: Rect, app: &App) {
         None => shortcut_bar_text(app),
     };
 
-    // 此前用 DarkGray + DIM，在部分终端把快捷键渲得发虚；改 Gray 正常强度，
-    // 清晰可读又不过分抢正文视线。
-    let faint = Style::default().fg(Color::Gray);
+    // 快捷键是固定提示，不是正文：DarkGray 正常强度（不加 DIM，避免部分终端
+    // 渲得发虚），比正文暗一档。此前用 Gray 被反馈「太白、太凸现」。浅色主题
+    // 下 DarkGray 由 light_fg_override 映射到 LIGHT_MUTED，仍是次要灰。
+    let faint = Style::default().fg(Color::DarkGray);
     // 新版本提示固定在本行最右端，放不下（窄终端）时整段让位。
     // 2026-11-17：打开期间自动装好（staging 完成）优先显示「已装·重启可应用」
     // （绿色）；仅「可用」提示（自动安装失败的回退态）保持旧样（青色）。

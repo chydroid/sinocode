@@ -1046,6 +1046,48 @@ fn components_render_standalone() {
 }
 
 #[test]
+fn title_and_shortcut_bar_use_muted_dark_gray() {
+    // 顶栏/底栏是固定信息条：次要文字必须比正文暗一档。此前 DIM（发虚）→
+    // Gray（太白太凸现），最终统一 DarkGray。锁住颜色防回退。
+    use super::component::Component;
+    use super::render::{ShortcutBar, TitleBar};
+    let a = app();
+    let mut terminal = Terminal::new(TestBackend::new(120, 2)).unwrap();
+    terminal
+        .draw(|f| {
+            TitleBar.render(f, Rect::new(0, 0, 120, 1), &a);
+            ShortcutBar.render(f, Rect::new(0, 1, 120, 1), &a);
+        })
+        .unwrap();
+    let buf = terminal.backend().buffer().clone();
+
+    // 顶栏：版本号 " v…" 的起始字符与分隔符 "│" 均为 DarkGray（不再 Gray/白）。
+    let row0: String = (0..120).map(|x| buf[(x, 0)].symbol()).collect();
+    let ver_pos = row0.find(" v").expect("标题栏应含版本号");
+    assert_eq!(
+        buf[(ver_pos as u16 + 2, 0)].fg,
+        Color::DarkGray,
+        "版本号次要色应为 DarkGray: {row0}"
+    );
+    let sep_pos = row0.find('│').expect("标题栏应含分隔符");
+    assert_eq!(
+        buf[(sep_pos as u16, 0)].fg,
+        Color::DarkGray,
+        "分隔符应为 DarkGray: {row0}"
+    );
+
+    // 底栏：所有非空格字符（快捷键文案）均为 DarkGray。
+    let row1: Vec<_> = (0..120).map(|x| buf[(x, 1)].clone()).collect();
+    let visible: Vec<_> = row1.iter().filter(|c| c.symbol() != " ").collect();
+    assert!(!visible.is_empty(), "底栏不应为空");
+    assert!(
+        visible.iter().all(|c| c.fg == Color::DarkGray),
+        "底栏文字应全部为 DarkGray，实际: {:?}",
+        visible.iter().map(|c| c.fg).collect::<std::collections::HashSet<_>>()
+    );
+}
+
+#[test]
 fn running_card_renders_streaming_output_tail() {
     let mut a = app();
     a.messages.push(ChatMessage::assistant("带工具"));

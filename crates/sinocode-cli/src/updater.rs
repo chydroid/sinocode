@@ -1211,7 +1211,9 @@ pub(crate) fn apply_pending_update_at(current_exe: &Path) -> Option<String> {
         let _ = std::fs::remove_dir_all(&staging_root);
     }
 
-    tracing::info!("已应用 pending 更新 v{version}，新版在下次启动时生效（当前进程仍是旧版）");
+    // 注意区分两个调用时机：退出钩子调用时，当前进程即将结束，下次启动即新版；
+    // 启动兜底调用时，当前进程已映入旧 exe，需再启动一次才生效。
+    tracing::info!("已应用 pending 更新 v{version}（当前进程仍是旧映像，下次启动加载新版）");
     Some(version)
 }
 
