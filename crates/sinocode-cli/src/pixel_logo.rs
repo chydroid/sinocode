@@ -847,9 +847,15 @@ mod tests {
     fn splash_input_resets_idle_clock() {
         let t0 = Instant::now();
         let mut s = SplashAnim::new(t0);
-        let now = t0 + Duration::from_millis((ANIM_FRAME_COUNT as u64) * ANIM_FRAME_MS);
+        // 必须逐帧推进时间：`tick` 每次成功后会把 `clock = now`，连续传同一个
+        // `now` 时第二轮就因 `duration_since(clock) < ANIM_FRAME_MS` 返回 false，
+        // 帧永远停在第 1 帧——原来的 `while s.frame().is_some()` 于是死循环
+        // （实测空转 39 分钟 CPU 仍未退出，直接卡死整个 `cargo test`）。
+        let step = Duration::from_millis(ANIM_FRAME_MS);
+        let mut at = t0 + step;
         while s.frame().is_some() {
-            s.tick(now, true);
+            s.tick(at, true);
+            at += step;
         }
         assert_eq!(s.frame(), None);
 
