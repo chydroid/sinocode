@@ -181,6 +181,29 @@ GUI `tsc --noEmit` 与 `cargo check -p sinocode-gui` 通过。
 该测试要防的「发了没人接」。已删除该 `send_ui` 调用，回显由 `emit_system_event`
 承担。验证：前端全量 491 项通过，`tsc --noEmit` 干净。
 
+### 改进：REPL / TUI 徽标加入启动动画与空闲重播
+
+像素机器人徽标不再是纯静态图：启动时播放一次动画，按「马赛克逐块显现 →
+跳两下 → 眨眼两下 → 静止」收尾（20 帧，90ms/帧，约 1.8s）。
+
+- **统一帧源**：`pixel_logo::animation_grid(frame)` 生成纯函数帧，TUI 与 REPL
+  共用同一条渲染管线，静止帧与原有静态横幅逐字节一致（收尾无跳变）。
+  马赛克阶段未揭示的 tile 连背景一起填青/琥珀噪点，随 tile 揭示逐块溶解成
+  机器人——单色终端同样能看到显现过程，而不只是颜色闪烁。
+- **REPL**：`should_show_banner` 分支逐帧打印并用光标上移覆盖重绘，播完停在
+  静态横幅；无色彩终端（NO_COLOR / dumb）与设了 `SINOCODE_NO_ANIM` 时退回静态，
+  避免在机器可读输出路径留下光标控制乱码。
+- **TUI**：`App.splash: SplashAnim` 持有状态，欢迎页按当前帧渲染；事件循环在
+  空态下检测到「距上次输入满 3 分钟」自动重播一次，用户任意按键/粘贴/点击
+  即重置计时，动画播放期间的输入不打断当前播放。重播触发时同步刷新基准，
+  避免播完立刻循环重播。
+
+**验证**：帧生成器与状态机单测覆盖马赛克单调性、跳跃位移、眨眼闭合、静止帧
+等价、空闲重播与输入重置；`cargo check -p sinocode-cli --all-targets`、
+`cargo fmt --check`、`check-wiring`（112 条契约）通过，`cargo test -p sinocode-cli
+--bin sinocode` 564 项全通过。期间修复一处测试自身死循环（固定 `now` 驱动
+`tick` 致步长恒为 0）。
+
 ## [1.0.595] — 2026-11-24
 
 ### 清理：删除死代码 `session_log.rs`（G24 / P1-5）
