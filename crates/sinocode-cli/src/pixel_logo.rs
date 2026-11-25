@@ -293,8 +293,10 @@ pub(crate) fn animation_grid(frame: usize) -> Grid {
     let mut grid = static_grid();
 
     if frame < MOSAIC_FRAMES {
-        // 马赛克：未揭示的 tile 区域里，所有「本应可见」的像素用确定性噪声
-        // 在青/琥珀间跳变（闪烁感）；已揭示 tile 恢复真实像素。
+        // 马赛克：未揭示的 tile **整块**（含原本透明的背景）都填确定性噪声，
+        // 形成一片青/琥珀闪烁的色块阵；tile 逐个揭示时噪声退去、机器人浮现。
+        // 关键点：连背景也撒噪点，单色终端才能看到「方块逐块溶解成图案」的
+        // 过程；若只改原本非透明的像素，轮廓从头到尾都在，看起来就是静止。
         let revealed = if frame + 1 >= MOSAIC_FRAMES {
             TILE_COUNT
         } else {
@@ -304,9 +306,6 @@ pub(crate) fn animation_grid(frame: usize) -> Grid {
             TILE_ORDER[..revealed].iter().copied().collect();
         for y in 0..HEIGHT {
             for x in 0..WIDTH {
-                if grid[y][x] == b'.' {
-                    continue; // 背景透明区始终是背景，不撒噪点
-                }
                 let tile = (y / TILE) * TILES_X + (x / TILE);
                 if !revealed_set.contains(&tile) {
                     // 确定性伪随机：同一 (x, y, frame) 永远同一结果；相邻帧
@@ -679,6 +678,14 @@ mod tests {
             .filter(|(a, b)| a != b)
             .count();
         assert!(diff > 0, "马赛克首帧应有像素被噪声改写: {diff}");
+        // 未揭示 tile 连背景都填满噪声：首帧可见像素应远多于静态图案，
+        // 单色终端也能看到「整片色块阵逐块溶解」而非轮廓始终完整。
+        let first_visible = first.iter().flatten().filter(|&&c| c != b'.').count();
+        let base_visible = base.iter().flatten().filter(|&&c| c != b'.').count();
+        assert!(
+            first_visible > base_visible + 40,
+            "马赛克首帧应几乎铺满色块: {first_visible} vs 静态 {base_visible}"
+        );
 
         let second = animation_grid(1);
         let frame_diff = first
