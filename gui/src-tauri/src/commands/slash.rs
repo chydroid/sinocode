@@ -932,7 +932,10 @@ async fn apply_effort(
 ) -> Outcome {
     match crate::commands::effort::set_effort_level(state, level.to_string()).await {
         Ok(display) => {
-            send_ui(app, "effort-changed", None, Some(&display));
+            // v1.0.596：不再发 `effort-changed` —— 状态栏的「思考」选择器已随
+            // 「改为按任务难度自动定档」一并移除，前端没有任何监听分支。
+            // 保留事件会让 `slashUiBridge.test.ts`（逐条校验后端动作都有前端监听）
+            // 失败，也正是这条测试要防的「发了没人接」。
             emit_system_event(
                 app,
                 session_id,
