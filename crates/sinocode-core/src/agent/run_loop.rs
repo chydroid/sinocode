@@ -195,6 +195,7 @@ impl AgentLoop {
             || t.starts_with("请继续当前任务")
             || t.starts_with("你已达到最大迭代次数")
             || t.starts_with("【Task Gate】")
+            || t.starts_with("【Goal Gate】")
             || t.starts_with("[分支摘要]")
             || t.starts_with("<prepare-next-turn-context>")
             || t.starts_with("[Text Loop Recovery]")
@@ -223,7 +224,8 @@ impl AgentLoop {
         for m in self.messages.iter().rev() {
             if m.role == "user" {
                 let t = m.content.as_text();
-                if Self::is_agent_hint(&t) {
+                // 新数据带 agent-injected 标记；旧会话没有标记时退回文本前缀识别。
+                if m.is_user_injected() || Self::is_agent_hint(&t) {
                     continue;
                 }
                 // 情绪/元反馈不是目标（会话 B："你可真是太蠢了"）。

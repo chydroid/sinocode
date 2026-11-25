@@ -31,7 +31,9 @@ impl AgentLoop {
         let existing_tool_result_ids: HashSet<String> = self
             .messages
             .iter()
-            .filter(|m| m.role == "tool")
+            // few-shot 示例自带的假 tool 结果（name == "fewshot"）不是真实执行记录，
+            // 不应进入「已执行过」集合。
+            .filter(|m| m.role == "tool" && m.name.as_deref() != Some("fewshot"))
             .filter_map(|m| m.tool_call_id.clone())
             .collect();
         let tool_calls: Vec<ToolCall> = if existing_tool_result_ids.is_empty() {
@@ -1301,6 +1303,7 @@ impl AgentLoop {
             .iter()
             .filter(|m| {
                 m.role == "user"
+                    && !m.is_user_injected()
                     && m.name.as_deref() != Some("fewshot")
                     && m.name.as_deref() != Some("memory")
             })

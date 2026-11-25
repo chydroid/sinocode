@@ -11,7 +11,7 @@ use super::*;
 /// 判定很保守：先去掉空白与中英文标点、统一小写，再与已知寒暄词**精确**比对，
 /// 命中才算寒暄。像"继续""重试""往下""好的"这类短但语义明确的消息**不会**命中，
 /// 因此照常检索（这类续做指令最需要历史记忆）。
-fn is_greeting_only(user_message: &str) -> bool {
+pub(super) fn is_greeting_only(user_message: &str) -> bool {
     /// 已知纯寒暄/客套词（比较前已去掉空白与标点、转小写）。
     const GREETINGS: &[&str] = &[
         "你好",

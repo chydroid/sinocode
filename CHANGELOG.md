@@ -1,3 +1,12 @@
+## [1.0.597] — 2026-11-25
+
+### 修复：纯寒暄触发 Goal Gate 续写死循环（118k 输入 / 1.5k 输出）
+
+- **根因**：few-shot 示例自带 4 条 `role == "tool"` 假结果（统一 `name="fewshot"`），提示装配时被写入 `self.messages`；规则 2「首轮未做过工具工作」的豁免因此恒不成立，24 字符的礼貌反问被规则 6 判成「任务未完成」，同一会话连续注入 7 次续写提示（8 次推理、118,288 输入 / 1,486 输出、0 工具调用）。
+- **修法**：新增 `has_real_tool_work()` 统一排除 few-shot（规则 2 / `worked_in_session` / judge 证据 / `existing_tool_result_ids` 四处共用）；首轮豁免改为「无真实工具工作 + 纯寒暄/纯问答」，动作请求仍落到规则 7，避免「首轮只回『已完成』」被静默接受；新增纯寒暄短路（放在系统变更回读之后）；规则 5/6 接 `gate_block_repeat_without_progress()`，无新工具工作时第 2 次强制放行；注入改 `user_injected` + `【Goal Gate】` 前缀并接入 `is_agent_hint` / 目标回溯，文案补「寒暄/无需工具的问答直接一句话答完」出口。
+- **有意不变**：规则 5/6 维持字节口径；字节改字符会扩大拦截范围，未随本次修复一起改。
+- **验证**：`cargo test -p sinocode-core --lib` 2530 通过，`cargo clippy -p sinocode-core --all-targets -D warnings` 零告警，`cargo fmt --all -- --check`、`check-wiring`（112 条契约）、`cargo metadata --locked` 均通过。新增 8 用例，含真实 `run()` 全链路（1 次推理、0 条 Goal Gate 注入）。负向实证：临时恢复旧判据并关掉寒暄短路后该用例 `FAILED`（出现 `agent-injected` 提示与第 2 条 assistant），恢复后通过。
+
 ## [1.0.596] — 2026-11-25
 
 ### 修复：DSH 对标细节回归（审批权威 / 后台作业 / 检索上下文 / 门禁）

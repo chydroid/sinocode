@@ -1752,7 +1752,11 @@ impl AgentLoop {
                         "Goal Gate 判定任务未完成（第 {}/{} 次反应），注入续写提示（自愈合，不打扰用户）",
                         self.state.goal_gate_react_count, MAX_GOAL_REACT
                     );
-                    self.messages.push(ChatMessage::user(&hint));
+                    // user_injected：引擎注入，不是用户真实输入。前缀让
+                    // `is_agent_hint` 也能识别（旧会话/未带 name 的存量消息），
+                    // 避免模型把提示读成「用户在催」或把它当成新的任务目标。
+                    self.messages
+                        .push(ChatMessage::user_injected(format!("【Goal Gate】{hint}")));
                     self.transition_to(AgentState::BuildingPrompt, None);
                     return Ok(());
                 }

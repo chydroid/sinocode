@@ -4477,6 +4477,190 @@ async fn test_goal_gate_detects_missing_tool_calls() {
     }
 }
 
+/// 2026-11-25 14:49 回归：few-shot 里的假 tool 结果不能击穿首轮豁免。
+///
+/// 旧行为：`has_prior_tool_work` 把 few-shot 的 4 条 `role == "tool"` 当成
+/// 真实工具产出 → 规则 2 不放行 → 规则 6 把「你好！…有什么可以帮你的？」
+/// 判成未完成 → 连续注入 7 次续写提示。
+#[tokio::test]
+async fn test_goal_gate_first_turn_ignores_fewshot_tool_messages() {
+    let provider = MockProvider::new_with_text_response("你好！我是 SinoCode，有什么可以帮你的？");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 500;
+    agent.state.iteration = 0;
+    agent.state.tool_call_count = 0;
+    let fewshot = agent.context.builder().build_few_shot_messages();
+    agent.messages.extend(fewshot);
+    agent.messages.push(ChatMessage::user("你好"));
+    agent.task_goal = "你好".to_string();
+
+    let verdict = agent
+        .goal_gate_check("你好！我是 SinoCode，有什么可以帮你的？")
+        .await;
+    assert_eq!(verdict, GoalGateVerdict::Completed);
+    assert_eq!(agent.state.goal_gate_react_count, 0);
+}
+
+/// 全链路回归：走真实 `run()`（含 few-shot 装配）时，「你好」只产生一次推理。
+///
+/// 会话 `session_202611251449327000000` 的真实形态：用户只说「你好」，
+/// 模型回复 24 字符的礼貌反问，随后被注入 7 次续写提示（8 次推理、
+/// 118,288 输入 / 1,486 输出）。这里用同一个 24 字符回复驱动完整循环，
+/// 若寒暄短路缺失，`MockProvider` 会反复返回同一句并被规则 6 反复拦截，
+/// 真实用户/助手消息条数会明显多于 1。
+#[tokio::test]
+async fn test_run_greeting_produces_single_inference() {
+    let greeting_reply = "你好！我是 SinoCode，有什么可以帮你的？";
+    let provider = MockProvider::new_with_text_response(greeting_reply);
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 200;
+
+    let (output, messages) = agent.run("你好".to_string()).await.expect("run 应正常结束");
+
+    match output {
+        AgentOutput::Text(text) => assert_eq!(text, greeting_reply),
+        other => panic!("期望文本回复，得到 {:?}", other),
+    }
+    assert!(
+        !messages
+            .iter()
+            .any(|m| m.content.as_text().starts_with("【Goal Gate】")),
+        "不应注入任何 Goal Gate 续写提示: {:?}",
+        messages
+            .iter()
+            .map(|m| (m.role.clone(), m.name.clone()))
+            .collect::<Vec<_>>()
+    );
+    let real_user = messages
+        .iter()
+        .filter(|m| m.role == "user" && m.name.as_deref() != Some("fewshot"))
+        .count();
+    let real_assistant = messages
+        .iter()
+        .filter(|m| m.role == "assistant" && m.name.as_deref() != Some("fewshot"))
+        .count();
+    assert_eq!(real_user, 1, "真实用户消息应只有一条");
+    assert_eq!(real_assistant, 1, "真实助手回复应只有一条（推理一次）");
+}
+
+/// 首轮动作请求仍必须落到规则 7：首轮豁免不能把所有首轮都放行。
+///
+/// 若只过滤 few-shot 而不改规则 2 的豁免条件，`has_real_tool_work` 为 false
+/// 会直接 Completed，规则 7（请求需要工具但未调用）将永远不可达。
+#[tokio::test]
+async fn test_goal_gate_first_turn_action_request_still_blocked() {
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 500;
+    agent.state.iteration = 0;
+    agent.state.tool_call_count = 0;
+    let fewshot = agent.context.builder().build_few_shot_messages();
+    agent.messages.extend(fewshot);
+    agent
+        .messages
+        .push(ChatMessage::user("请创建一个 hello.py 文件"));
+    agent.task_goal = "请创建一个 hello.py 文件".to_string();
+
+    let verdict = agent
+        .goal_gate_check("我查看了项目结构，看起来不错。")
+        .await;
+    match verdict {
+        GoalGateVerdict::NeedsMoreWork(hint) => {
+            assert!(hint.contains("尚未调用工具"), "hint 应指出未调工具: {hint}");
+        }
+        other => panic!("首轮动作请求必须仍被规则 7 拦截，得到 {:?}", other),
+    }
+    assert_eq!(agent.state.goal_gate_react_count, 1);
+}
+
+/// 纯寒暄即使发生在做过工具工作的会话里，也不应被规则 5/6 拦。
+#[tokio::test]
+async fn test_goal_gate_greeting_short_circuits_after_prior_tool_work() {
+    let provider = MockProvider::new_with_text_response("好的。");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 500;
+    agent.state.iteration = 0;
+    agent.state.tool_call_count = 3;
+    agent
+        .messages
+        .push(ChatMessage::tool_result("call_prev", "上一轮工具结果"));
+    agent.messages.push(ChatMessage::user("你好"));
+    agent.task_goal = "你好".to_string();
+
+    let verdict = agent.goal_gate_check("好的。").await;
+    assert_eq!(verdict, GoalGateVerdict::Completed);
+    assert_eq!(agent.state.goal_gate_react_count, 0);
+}
+
+/// 负向：带真实请求的问候不能被寒暄短路放行。
+#[tokio::test]
+async fn test_goal_gate_greeting_with_request_not_short_circuited() {
+    let provider = MockProvider::new_with_text_response("好的。");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 500;
+    agent.state.iteration = 0;
+    agent.state.tool_call_count = 0;
+    agent
+        .messages
+        .push(ChatMessage::user("你好，帮我修下这个 bug"));
+    agent.task_goal = "你好，帮我修下这个 bug".to_string();
+
+    let verdict = agent.goal_gate_check("好的。").await;
+    match verdict {
+        GoalGateVerdict::NeedsMoreWork(_) => {}
+        other => panic!("带真实请求的问候不应被寒暄短路，得到 {:?}", other),
+    }
+}
+
+/// 规则 5 的重复拦截必须有确定性出口：第二次相同短回复直接放行。
+#[tokio::test]
+async fn test_goal_gate_repeated_short_reply_releases() {
+    let provider = MockProvider::new_with_text_response("好的");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 500;
+    agent.state.iteration = 2;
+    agent.state.tool_call_count = 0;
+
+    let first = agent.goal_gate_check("好的").await;
+    assert!(matches!(first, GoalGateVerdict::NeedsMoreWork(_)));
+    assert_eq!(agent.state.goal_gate_react_count, 1);
+
+    let second = agent.goal_gate_check("好的").await;
+    assert_eq!(second, GoalGateVerdict::Completed);
+}
+
+/// 规则 6 的重复拦截也必须有出口，避免零工具寒暄反复注入。
+#[tokio::test]
+async fn test_goal_gate_repeated_question_releases() {
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 500;
+    agent.state.iteration = 2;
+    agent.state.tool_call_count = 0;
+
+    let question = "你能提供更多关于项目结构的信息吗？";
+    let first = agent.goal_gate_check(question).await;
+    assert!(matches!(first, GoalGateVerdict::NeedsMoreWork(_)));
+    assert_eq!(agent.state.goal_gate_react_count, 1);
+
+    let second = agent.goal_gate_check(question).await;
+    assert_eq!(second, GoalGateVerdict::Completed);
+}
+
+/// P1 回归：注入型 user 消息不能被当成任务目标。
+#[test]
+fn test_effective_task_goal_skips_injected_user_messages() {
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent
+        .messages
+        .push(ChatMessage::user_injected("【Goal Gate】回复主要是提问。"));
+    agent.messages.push(ChatMessage::user("你好"));
+
+    assert_eq!(agent.effective_task_goal(), "你好");
+    assert!(AgentLoop::is_agent_hint("【Goal Gate】回复主要是提问。"));
+}
+
 /// 测试 Goal Gate 反应次数超限后强制停止
 ///
 /// 当 goal_gate_react_count >= MAX_GOAL_REACT 时，应直接返回 Completed。

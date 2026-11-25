@@ -169,6 +169,41 @@ impl AgentLoop {
         self.state.goal_gate_react_count += 1;
     }
 
+    /// 会话中是否出现过**真实**工具结果。
+    ///
+    /// 推理期间 `self.messages` 是「真实历史 + prompt 装配段」的混合体：
+    /// few-shot 示例里自带 4 条 `role == "tool"` 的假结果，统一带
+    /// `name == "fewshot"`（见 `context/prompt.rs::build_few_shot_messages`）。
+    /// 若把它们算作「干过活」，首轮豁免会被反向击穿——2026-11-25 14:49
+    /// 会话：用户只说「你好」，旧判据（扫 `role == "tool"`）因 few-shot 恒为
+    /// true，规则 6 把 24 字符的礼貌反问判成未完成，注入 7 次续写提示，消耗
+    /// 118,288 输入 / 1,486 输出。
+    ///
+    /// 注意：`self.state.tool_call_count` 是**会话累计**计数，不是每轮计数；
+    /// 需要判断「本轮是否动过手」时用 `self.turn_had_tool_call`。
+    pub(super) fn has_real_tool_work(&self) -> bool {
+        self.messages
+            .iter()
+            .any(|m| m.role == "tool" && m.name.as_deref() != Some("fewshot"))
+    }
+
+    /// 当前用户请求是否只是纯寒暄/纯问答，不需要执行型门禁。
+    ///
+    /// 只用于「首轮豁免」：动作请求（创建/修改/修复/运行…）必须继续走规则 7，
+    /// 否则「首轮无工具工作就放行」会让模型对真实任务只回一句「已完成」也通过。
+    fn is_pure_social_or_qa(goal: &str) -> bool {
+        let trimmed = goal.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if super::memory_accessors::is_greeting_only(trimmed) {
+            return true;
+        }
+        // 纯问句且不含动作关键词：如「什么是幂等性？」。带动作词的问句
+        // （「这个测试为什么失败？」）仍应让门禁推动模型去查。
+        (trimmed.ends_with('?') || trimmed.ends_with('？')) && !Self::request_needs_tools(trimmed)
+    }
+
     /// Goal Gate 检查（启发式 + LLM Judge 二级评估）
     ///
     /// 对标 MiMo-Code 的 goalGate() 机制（packages/opencode/src/session/goal.ts）。
@@ -372,14 +407,32 @@ impl AgentLoop {
             return GoalGateVerdict::Completed;
         }
 
-        // 2. 单轮对话或"会话尚未做过任何工具工作"的首轮迭代 → 不检查
+        // 1.9 纯寒暄轮次 → 不做执行型门禁。
+        // 2026-11-25 14:49 会话：用户只说「你好」，模型礼貌反问后被规则 6
+        // 判成「未完成」，注入 7 次续写提示。寒暄本身没有任务，执行型规则
+        // （过短/提问/未调工具）在这里只会制造死循环。系统变更回读（规则 0）
+        // 已在 goal_gate_check 入口执行，优先级高于本短路。
+        let current_goal = self.effective_task_goal();
+        if super::memory_accessors::is_greeting_only(&current_goal) {
+            info!("Goal Gate：本轮用户请求为纯寒暄，跳过执行型门禁");
+            return GoalGateVerdict::Completed;
+        }
+
+        // 2. 单轮对话，或「纯寒暄/纯问答」的首轮迭代 → 不检查
         // 单轮对话（max_iterations == 1）是问答模式，不做 Goal Gate。
         // 注意：不能只看 iteration == 0 —— 用户发「继续」后的续写轮次 iteration
         // 同样从 0 开始，但历史里已有大量工具产出。2026-10-21 会话实测：
         // 模型在该轮首迭代输出「继续收尾：写冒烟测试…」后停止，因本规则直接放行，
         // 任务未完成即结束，用户被迫再次发「继续」。
-        let has_prior_tool_work = self.messages.iter().any(|m| m.role == "tool");
-        if self.config.max_iterations <= 1 || (self.state.iteration == 0 && !has_prior_tool_work) {
+        //
+        // 判据必须是「真实工具结果」：few-shot 示例里的假 tool 消息带
+        // `name == "fewshot"`，不能算作干过活（否则首轮豁免永远失效）。
+        // 同时不能对所有首轮都放行：动作请求仍要落到规则 7，防止模型对
+        // 「创建文件」只回一句「已完成」就被静默接受。
+        let first_turn_without_work = self.state.iteration == 0 && !self.has_real_tool_work();
+        if self.config.max_iterations <= 1
+            || (first_turn_without_work && Self::is_pure_social_or_qa(&current_goal))
+        {
             return GoalGateVerdict::Completed;
         }
 
@@ -638,7 +691,21 @@ impl AgentLoop {
         // 完成总结应该明确说明完成的内容，过短可能是提前停止
         // （如只回复"好的"、"done"、"完成了"而无具体说明）
         if content_trimmed.len() < 30 {
-            self.state.goal_gate_react_count += 1;
+            if self.gate_block_repeat_without_progress() {
+                warn!(
+                    "Goal Gate[规则5]：短回复（{} 字节）拦截后无新工具工作，强制放行以避免死循环",
+                    content_trimmed.len()
+                );
+                return GoalGateVerdict::Completed;
+            }
+            self.record_summary_gate_block();
+            debug!(
+                "Goal Gate[规则5]：短回复拦截（{} 字节，react {}/{}，tool_call_count={}）",
+                content_trimmed.len(),
+                self.state.goal_gate_react_count,
+                MAX_GOAL_REACT,
+                self.state.tool_call_count
+            );
             return GoalGateVerdict::NeedsMoreWork(
                 "回复过短。请明确总结已完成的工作；\
                  任务未完成的，请继续用工具执行。"
@@ -683,10 +750,28 @@ impl AgentLoop {
                     info!("Goal Gate：模型向用户澄清信息（等待用户输入），允许停止");
                     return GoalGateVerdict::Completed;
                 }
-                self.state.goal_gate_react_count += 1;
+                if self.gate_block_repeat_without_progress() {
+                    warn!(
+                        "Goal Gate[规则6]：提问式回复拦截后无新工具工作，强制放行以避免死循环（react {}/{}）",
+                        self.state.goal_gate_react_count, MAX_GOAL_REACT
+                    );
+                    return GoalGateVerdict::Completed;
+                }
+                self.record_summary_gate_block();
+                debug!(
+                    "Goal Gate[规则6]：提问式回复拦截（{} 字节，question_count={}，ends_with_question={}，react {}/{}，tool_call_count={}）",
+                    content_trimmed.len(),
+                    question_count,
+                    ends_with_question,
+                    self.state.goal_gate_react_count,
+                    MAX_GOAL_REACT,
+                    self.state.tool_call_count
+                );
                 return GoalGateVerdict::NeedsMoreWork(
                     "回复主要是提问。请基于现有信息继续执行任务；\
-                     确实缺必要信息时，请说明缺什么、已尝试过什么。"
+                     确实缺必要信息时，请说明缺什么、已尝试过什么。\
+                     若本请求本身只是寒暄或无需工具即可完成的问答，\
+                     直接给出一句完整答复即可，不要再追问。"
                         .to_string(),
                 );
             }
@@ -781,7 +866,7 @@ impl AgentLoop {
         // 2026-10-21 会话实证：模型把「写冒烟测试…：」这类未完成计划当最终回复，
         // done 时 todo 清单里仍有 pending/in_progress 项。
         // 与强总结门控一致：同一用户轮次最多拦截一次，避免反复复读。
-        let worked_in_session = self.state.tool_call_count > 0 || has_prior_tool_work;
+        let worked_in_session = self.state.tool_call_count > 0 || self.has_real_tool_work();
         if worked_in_session {
             let (pending, in_progress, completed, total) = self.extract_todo_write_status();
             if total > 0 && (pending > 0 || in_progress > 0) {
@@ -1119,9 +1204,10 @@ impl AgentLoop {
             ..Default::default()
         };
 
-        // 提取最近的工具结果
+        // 提取最近的**真实**工具结果：跳过 few-shot 示例里的假 tool 消息，
+        // 否则 judge 会把「# 旧标题 / src/config.ini:12: TODO」当成真实证据。
         for msg in self.messages.iter().rev() {
-            if msg.role == "tool" {
+            if msg.role == "tool" && msg.name.as_deref() != Some("fewshot") {
                 evidence.last_tool_result = Some(msg.content.as_text());
                 break;
             }
