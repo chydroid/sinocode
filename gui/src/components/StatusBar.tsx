@@ -1,23 +1,14 @@
 import { useState, useCallback, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { FiZap, FiWifi, FiWifiOff, FiTerminal, FiSun, FiMoon, FiCpu, FiActivity } from "react-icons/fi";
+import { FiZap, FiWifi, FiWifiOff, FiTerminal, FiSun, FiMoon, FiCpu } from "react-icons/fi";
 import { useTheme } from "../hooks/useTheme";
 
 type Mode = "plan" | "act";
 
 type AgentMode = "Build" | "Plan" | "Compose" | "Review" | "Debug";
-type EffortLevel = "None" | "Low" | "Medium" | "High" | "XHigh";
 
 const AGENT_MODES: AgentMode[] = ["Build", "Plan", "Compose", "Review", "Debug"];
-const EFFORT_LEVELS: EffortLevel[] = ["None", "Low", "Medium", "High"];
-const EFFORT_LABELS: Record<EffortLevel, string> = {
-  None: "不推理",
-  Low: "浅推理",
-  Medium: "中等推理",
-  High: "深度推理",
-  XHigh: "极限推理",
-};
 const MODE_LABELS: Record<AgentMode, string> = {
   Build: "构建",
   Plan: "计划",
@@ -61,11 +52,9 @@ export default function StatusBar({
 }: StatusBarProps) {
   const [mode, setMode] = useState<Mode>(planMode ? "plan" : "act");
   const { theme, toggleTheme } = useTheme();
-  // R15-F6: AgentMode 和 EffortLevel 状态
+  // R15-F6: AgentMode 状态
   const [agentMode, setAgentMode] = useState<AgentMode>("Build");
-  const [effortLevel, setEffortLevel] = useState<EffortLevel>("Medium");
   const [showModePicker, setShowModePicker] = useState(false);
-  const [showEffortPicker, setShowEffortPicker] = useState(false);
   // 模式切换历史（基于 mode_history 命令）
   const [modeHistory, setModeHistory] = useState<Array<{
     from: string;
@@ -86,20 +75,7 @@ export default function StatusBar({
     setMode(planMode ? "plan" : "act");
   }, [planMode]);
 
-  // 回读后端的思考级别。唯一写入口是 effort::set_effort_level（含落盘与预算换算），
-  // 这里只负责让标签不落后于后端——/think 与 /ultra 那类斜杠命令也在后端改。
-  const refreshEffortLevel = useCallback(() => {
-    invoke<string>("get_effort_level").then((e) => {
-      if (!isMountedRef.current) return;
-      // 后端返回 "Low" / "Medium" / "High" / "XHigh"
-      const level = e.replace(/["']/g, "") as EffortLevel;
-      // 用标签表而不是 EFFORT_LEVELS 判定：后者是下拉候选，不含 XHigh，
-      // 否则 /ultra 改成功后状态栏仍显示旧档位。
-      if (EFFORT_LABELS[level]) setEffortLevel(level);
-    }).catch(() => {});
-  }, []);
-
-  // R15-F6: 初始化时加载当前 AgentMode 和 EffortLevel
+  // R15-F6: 初始化时加载当前 AgentMode
   const refreshAgentMode = useCallback(() => {
     // 后端 mode_get 回的是 snake_case（"plan"），这里的键表是 PascalCase（"Plan"）。
     // 不规范化就查不到 MODE_LABELS，芯片直接空掉——状态栏从此看不出当前模式。
@@ -113,8 +89,7 @@ export default function StatusBar({
 
   useEffect(() => {
     refreshAgentMode();
-    refreshEffortLevel();
-  }, [refreshAgentMode, refreshEffortLevel]);
+  }, [refreshAgentMode]);
 
   // 斜杠命令改到界面状态时同步回读/执行：级别回读，主题交给 ThemeContext
   useEffect(() => {
@@ -125,9 +100,7 @@ export default function StatusBar({
         unlisten = await listen<{ action: string }>("slash-ui", (e) => {
           if (!active || !isMountedRef.current) return;
           const action = e.payload?.action;
-          if (action === "effort-changed") {
-            refreshEffortLevel();
-          } else if (action === "mode-changed") {
+          if (action === "mode-changed") {
             // /plan 在后端改的是 mode_state（工具放行与否的唯一真相），
             // 这里只回读标签，否则模式芯片会一直显示切换前的模式。
             refreshAgentMode();
@@ -145,7 +118,7 @@ export default function StatusBar({
       active = false;
       unlisten?.();
     };
-  }, [refreshEffortLevel, refreshAgentMode, toggleTheme]);
+  }, [refreshAgentMode, toggleTheme]);
 
   // R15-F3: 打开模式选择器时加载切换历史（带 seq 保护防止旧结果覆盖新请求）
   useEffect(() => {
@@ -166,14 +139,13 @@ export default function StatusBar({
 
   // 点击外部关闭下拉框
   useEffect(() => {
-    if (!showModePicker && !showEffortPicker) return;
+    if (!showModePicker) return;
     const handleClickOutside = () => {
       setShowModePicker(false);
-      setShowEffortPicker(false);
     };
     document.addEventListener('click', handleClickOutside);
     return () => document.removeEventListener('click', handleClickOutside);
-  }, [showModePicker, showEffortPicker]);
+  }, [showModePicker]);
 
   // 切换 Plan/Act 模式并同步到后端配置（下一条消息生效）
   const handleToggleMode = useCallback(() => {
@@ -200,18 +172,6 @@ export default function StatusBar({
     });
   }, [agentMode]);
 
-  // R15-F6: 切换 EffortLevel
-  const handleSetEffortLevel = useCallback((l: EffortLevel) => {
-    const prev = effortLevel;
-    setEffortLevel(l);
-    setShowEffortPicker(false);
-    const apiLevel = l === "XHigh" ? "xhigh" : l.toLowerCase();
-    invoke("set_effort_level", { level: apiLevel }).catch((e) => {
-      console.error("切换 EffortLevel 失败:", e);
-      setEffortLevel(prev);
-    });
-  }, [effortLevel]);
-
   return (
     <div className="flex items-center justify-between px-3 py-0.5 bg-surface-secondary border-t border-divider text-xs text-text-secondary select-none">
       {/* 左侧信息 */}
@@ -234,7 +194,7 @@ export default function StatusBar({
         {/* R15-F6: AgentMode 选择器 */}
         <div className="relative">
           <button
-            onClick={() => { setShowModePicker(!showModePicker); setShowEffortPicker(false); }}
+            onClick={() => { setShowModePicker(!showModePicker); }}
             className="flex items-center gap-1 px-2 py-0.5 rounded hover:bg-surface-hover transition-colors"
             title="Agent 模式（影响工具白名单）"
           >
@@ -278,33 +238,6 @@ export default function StatusBar({
                   })}
                 </div>
               )}
-            </div>
-          )}
-        </div>
-
-        {/* R15-F6: EffortLevel 选择器 */}
-        <div className="relative">
-          <button
-            onClick={() => { setShowEffortPicker(!showEffortPicker); setShowModePicker(false); }}
-            className="flex items-center gap-1 px-2 py-0.5 rounded hover:bg-surface-hover transition-colors"
-            title="扩展思考级别（下一条消息生效）"
-          >
-            <FiActivity className="w-3 h-3" />
-            <span>思考:{EFFORT_LABELS[effortLevel]}</span>
-          </button>
-          {showEffortPicker && (
-            <div className="absolute bottom-full left-0 mb-1 bg-surface border border-border rounded shadow-lg z-50 min-w-[80px]">
-              {EFFORT_LEVELS.map((l) => (
-                <button
-                  key={l}
-                  onClick={() => handleSetEffortLevel(l)}
-                  className={`block w-full text-left px-3 py-1 hover:bg-surface-hover transition-colors ${
-                    l === effortLevel ? "text-accent font-semibold" : ""
-                  }`}
-                >
-                  {EFFORT_LABELS[l]}
-                </button>
-              ))}
             </div>
           )}
         </div>

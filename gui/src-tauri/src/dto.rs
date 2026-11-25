@@ -192,8 +192,12 @@ pub(crate) struct AppConfig {
     pub(crate) no_content_wall_clock_timeout_secs: u64,
     #[serde(default)]
     pub(crate) base_url: String,
+    /// v1.0.597：设置页的「扩展思考」开关已移除，本字段仅作只读回显
+    ///（配置文件中仍可手工/`/config set` 修改）。
     #[serde(default)]
     pub(crate) extended_thinking_enabled: bool,
+    /// v1.0.597：设置页的「思考深度」下拉已移除，改为按任务难度自动定档；
+    /// 本字段仅回显当前档位（`medium` 且预算未设置时表示「自动」）。
     #[serde(default)]
     pub(crate) thinking_effort_level: String,
     #[serde(default)]

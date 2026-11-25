@@ -6,6 +6,10 @@
 
 use super::*;
 
+// 任务复杂度枚举定义在 `agent_runtime`（与子代理侧的同名枚举是两套，
+// 语义与档位一致但归属不同；这里用主运行时这份）。
+use crate::agent_runtime::TaskComplexity;
+
 /// `no_content_timeout_secs` 的默认值（供 serde 属性使用）
 pub(super) fn default_no_content_timeout_secs() -> u64 {
     180
@@ -605,6 +609,194 @@ pub(super) fn parse_depends_on_indices(
         }
     }
     out
+}
+
+/// 按任务难度为用户首条消息定档思考强度（`none|low|medium|high` 的语义层）。
+///
+/// 设计要点：
+/// - **只做定档，不做越权**。返回值仅作为「期望档位」，仍要过
+///   `effective_thinking_config` 的模型能力门禁与预算夹取，绝不直接决定
+///   `budget_tokens`——否则又会回到「单值适配所有模型」的老问题。
+/// - 复用项目已有的中文优先关键词/否定语境判定（与子代理自动选模型同源），
+///   不引入新的启发式体系。
+/// - 保守取向：拿不准就 Medium。升档比降档危险（多花 token、更慢），
+///   故只有在明确命中架构/重构/跨模块等强信号时才给 High。
+///
+/// 档位映射：
+/// - 简单（格式化/重命名/查找/列出）→ Low
+/// - 中等 → Medium
+/// - 复杂（架构/重构/设计/多文件/全面）或明确的全项目审查 → High
+pub(super) fn effort_level_for_task(user_message: &str) -> sinocode_models::types::EffortLevel {
+    use sinocode_models::types::EffortLevel;
+
+    // 空输入（如恢复会话的首轮、程序性续跑）不猜测，走默认中档。
+    if user_message.trim().is_empty() {
+        return EffortLevel::Medium;
+    }
+
+    // 「全面检查整个项目」这类任务即使关键词打分不够，也明确需要深思考。
+    if is_broad_decomposable_task(user_message) {
+        return EffortLevel::High;
+    }
+
+    match estimate_task_complexity(user_message) {
+        TaskComplexity::Simple => EffortLevel::Low,
+        TaskComplexity::Moderate => EffortLevel::Medium,
+        TaskComplexity::Complex => EffortLevel::High,
+        TaskComplexity::Unknown => EffortLevel::Medium,
+    }
+}
+
+/// 按本轮实际表现闭环升档（adaptive effort）。
+///
+/// 输入是「已经按任务难度定好」的档位与运行期信号，输出可能更高的一档。
+///
+/// 设计要点：
+/// - **只升不降**。降档需要"任务变简单"的可靠证据，而现有信号
+///   （`consecutive_tool_failures` / `iteration`）只能说明"卡住了"，不能说明
+///   "变简单了"。宁可多花一点思考预算，也不要因为误降导致反复试错。
+/// - **阈值保守**。连续 3 次工具失败才升一档；同一目标反复失败才升第二档
+///   （由调用方传入的 `iteration` 兜底）。单次失败属正常试错，不该升档——
+///   否则每个任务都会迅速爬到 High，等于取消了这个机制。
+/// - **到达 High 即封顶**，不越 `XHigh`：`XHigh` 在 Claude 侧要 64K 输出额度，
+///   绝大多数模型会被夹取，收益递减而风险（400/成本）明显上升。
+pub(super) fn escalate_effort_on_stall(
+    base: sinocode_models::types::EffortLevel,
+    consecutive_tool_failures: u32,
+    iteration: usize,
+) -> sinocode_models::types::EffortLevel {
+    use sinocode_models::types::EffortLevel;
+
+    // 未处于可升档区间（None 表示用户主动关闭思考）直接返回。
+    if base == EffortLevel::None || base == EffortLevel::XHigh {
+        return base;
+    }
+
+    let mut level = base;
+
+    // 第一档：连续工具失败 ≥ 3 —— 明确卡住，加思考深度。
+    if consecutive_tool_failures >= 3 {
+        level = match level {
+            EffortLevel::None => EffortLevel::None,
+            EffortLevel::Low => EffortLevel::Medium,
+            EffortLevel::Medium => EffortLevel::High,
+            EffortLevel::High | EffortLevel::XHigh => EffortLevel::High,
+        };
+    }
+
+    // 第二档：连续失败 ≥ 6，或同一任务已迭代 ≥ 12 轮仍停在 Low/Medium
+    // —— 说明前一次升档没解决问题，再上一层（Medium → High）。
+    if consecutive_tool_failures >= 6 || iteration >= 12 {
+        level = match level {
+            EffortLevel::None => EffortLevel::None,
+            EffortLevel::Low | EffortLevel::Medium => EffortLevel::High,
+            EffortLevel::High | EffortLevel::XHigh => EffortLevel::High,
+        };
+    }
+
+    level
+}
+
+/// 任务复杂度打分（与 `subagent::impl_select::estimate_complexity` 同一套
+/// 加权关键词 + 否定语境 + 规模信号的判定口径）。
+///
+/// 为何不直接复用子代理那个实现：它是 `SubagentManager` 的方法，主 Agent
+/// 在 `step_infer` 里拿不到该实例；且子代理侧用 `Medium` 作默认档，主 Agent
+/// 侧用 `Moderate`（`TaskComplexity` 两个枚举本就不同）。这里做一份纯函数
+/// 实现，语义与阈值**严格对齐**，两边共用同一份关键词表与打分规则，避免
+/// 出现「子代理认为复杂、主 Agent 认为简单」的口径分裂。
+/// 若将来要真正合一，应把两侧的 `TaskComplexity` 也统一后再迁移。
+pub(super) fn estimate_task_complexity(description: &str) -> TaskComplexity {
+    let desc = description.to_lowercase();
+
+    const SIMPLE_KEYWORDS: &[(&str, u32)] = &[
+        ("格式化", 1),
+        ("重命名", 1),
+        ("查找", 1),
+        ("列出", 1),
+        ("简单", 1),
+        ("format", 1),
+        ("rename", 1),
+        ("find", 1),
+        ("list", 1),
+        ("simple", 1),
+    ];
+    const COMPLEX_KEYWORDS: &[(&str, u32)] = &[
+        ("架构", 3),
+        ("architect", 3),
+        ("重构", 3),
+        ("refactor", 3),
+        ("restructure", 3),
+        ("设计", 2),
+        ("design", 2),
+        ("优化", 2),
+        ("optimize", 2),
+        ("多文件", 2),
+        ("复杂", 2),
+        ("complex", 2),
+    ];
+    const SCALE_KEYWORDS: &[&str] = &[
+        "所有",
+        "整个",
+        "全部",
+        "跨模块",
+        "多个模块",
+        "全面",
+        "彻底",
+        "all",
+        "entire",
+        "whole",
+        "across modules",
+        "multiple files",
+        "comprehensive",
+        "throughout",
+    ];
+    const NEGATION_WORDS: &[&str] = &[
+        "不", "无需", "不要", "不用", "并非", "没有", "避免", "don't", "no need", "without", "not",
+        "never", "avoid",
+    ];
+
+    // 关键词命中是否处于否定语境（关键词前 8 个**字符**，按字符切片避免中文 panic）
+    let is_negated = |haystack: &str, keyword: &str| -> bool {
+        let Some(pos) = haystack.find(keyword) else {
+            return false;
+        };
+        let prefix: String = haystack[..pos]
+            .chars()
+            .rev()
+            .take(8)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        NEGATION_WORDS.iter().any(|neg| prefix.contains(neg))
+    };
+
+    let simple_score: u32 = SIMPLE_KEYWORDS
+        .iter()
+        .filter(|(kw, _)| desc.contains(kw) && !is_negated(&desc, kw))
+        .map(|(_, w)| *w)
+        .sum();
+
+    let mut complex_score: u32 = COMPLEX_KEYWORDS
+        .iter()
+        .filter(|(kw, _)| desc.contains(kw) && !is_negated(&desc, kw))
+        .map(|(_, w)| *w)
+        .sum();
+
+    let scale_hits = SCALE_KEYWORDS
+        .iter()
+        .filter(|kw| desc.contains(*kw) && !is_negated(&desc, kw))
+        .count() as u32;
+    complex_score += scale_hits * 2;
+
+    if complex_score >= 3 && complex_score > simple_score {
+        TaskComplexity::Complex
+    } else if simple_score > 0 && complex_score < 3 {
+        TaskComplexity::Simple
+    } else {
+        TaskComplexity::Moderate
+    }
 }
 
 pub(super) fn is_broad_decomposable_task(user_message: &str) -> bool {

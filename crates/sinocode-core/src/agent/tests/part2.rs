@@ -5587,6 +5587,394 @@ fn test_effective_reasoning_effort_none_for_non_openai_protocol() {
     assert_eq!(agent.effective_reasoning_effort(), None);
 }
 
+/// v1.0.597：闭环升档——只升不降、保守阈值、High 封顶。
+///
+/// 之所以要单独钉住这些边界：升档逻辑若过于激进，每个任务都会迅速爬到
+/// High，等于取消了「按难度定档」；若能在无证据时降档，又会因误降导致
+/// 反复试错、反而更慢更贵。
+#[test]
+fn test_escalate_effort_on_stall_bounds() {
+    use super::super::heuristics::escalate_effort_on_stall;
+    use sinocode_models::types::EffortLevel;
+
+    // 单次失败属正常试错，不升档
+    assert_eq!(
+        escalate_effort_on_stall(EffortLevel::Low, 1, 3),
+        EffortLevel::Low
+    );
+
+    // 连续 3 次失败 → 升一档
+    assert_eq!(
+        escalate_effort_on_stall(EffortLevel::Low, 3, 5),
+        EffortLevel::Medium
+    );
+    assert_eq!(
+        escalate_effort_on_stall(EffortLevel::Medium, 3, 5),
+        EffortLevel::High
+    );
+
+    // 连续 6 次失败 → Low 直接跳到 High（前一次升档没解决问题）
+    assert_eq!(
+        escalate_effort_on_stall(EffortLevel::Low, 6, 7),
+        EffortLevel::High
+    );
+
+    // 长时间无进展（≥12 迭代）→ 至少 High
+    assert_eq!(
+        escalate_effort_on_stall(EffortLevel::Medium, 0, 12),
+        EffortLevel::High
+    );
+
+    // High 封顶：不再往 XHigh 爬（64K 输出额度在多数模型上会被夹取）
+    assert_eq!(
+        escalate_effort_on_stall(EffortLevel::High, 20, 40),
+        EffortLevel::High
+    );
+
+    // 显式关闭（None）不被升档复活
+    assert_eq!(
+        escalate_effort_on_stall(EffortLevel::None, 20, 40),
+        EffortLevel::None
+    );
+
+    // 无任何信号时保持原档（不降档）
+    assert_eq!(
+        escalate_effort_on_stall(EffortLevel::High, 0, 1),
+        EffortLevel::High
+    );
+}
+
+/// v1.0.597：按任务难度自动定档思考强度。
+///
+/// 设计约束（与用户决策一致）：
+/// - 默认 `enabled=true`、`budget_tokens=None`（未显式定档）→ 按任务难度定档；
+/// - 一旦显式设过档位（`set_effort_level` 会同步写预算），自动定档**不得夺权**；
+/// - 显式 `None` 档位代表用户主动关闭，自动定档也不能把它重新打开。
+#[test]
+fn test_effort_level_for_task_maps_difficulty_to_level() {
+    use sinocode_models::types::EffortLevel;
+
+    // 简单任务 → Low
+    assert_eq!(
+        super::super::heuristics::effort_level_for_task("帮我格式化这个文件"),
+        EffortLevel::Low
+    );
+    assert_eq!(
+        super::super::heuristics::effort_level_for_task("rename this variable"),
+        EffortLevel::Low
+    );
+
+    // 复杂任务 → High（架构/重构是强信号）
+    assert_eq!(
+        super::super::heuristics::effort_level_for_task("重构整个模块的架构"),
+        EffortLevel::High
+    );
+
+    // 明确的全项目审查 → High（复用 is_broad_decomposable_task）
+    assert_eq!(
+        super::super::heuristics::effort_level_for_task("全面检查整个项目的代码质量"),
+        EffortLevel::High
+    );
+
+    // 无信号 → Medium；空输入不猜测
+    assert_eq!(
+        super::super::heuristics::effort_level_for_task("把这段文本粘贴到文件里"),
+        EffortLevel::Medium
+    );
+    assert_eq!(
+        super::super::heuristics::effort_level_for_task("   "),
+        EffortLevel::Medium
+    );
+
+    // 否定语境不计分："不用重构" 不应被判 High
+    assert_ne!(
+        super::super::heuristics::effort_level_for_task("不用重构，只改个变量名"),
+        EffortLevel::High
+    );
+}
+
+/// v1.0.597：自动定档只在「未显式定档」时生效，且不覆盖显式关闭。
+#[test]
+fn test_effective_thinking_level_respects_explicit_choice() {
+    use sinocode_models::types::{EffortLevel, ExtendedThinkingConfig};
+
+    let provider = sinocode_models::provider::AnthropicProvider::new(
+        sinocode_models::provider::ProviderConfig::anthropic("test-key"),
+    )
+    .expect("Anthropic provider 应能创建");
+    let mut agent = create_test_agent(provider);
+    agent.set_override_model(Some("claude-opus-4-6".to_string()));
+
+    // 未显式定档（budget=None）+ 简单任务 → Low
+    agent.extended_thinking = ExtendedThinkingConfig {
+        enabled: true,
+        budget_tokens: None,
+        effort_level: EffortLevel::Medium,
+    };
+    agent.last_user_input = Some("格式化这个文件".to_string());
+    assert_eq!(agent.effective_thinking_level(), EffortLevel::Low);
+
+    // 未显式定档 + 复杂任务 → High
+    agent.last_user_input = Some("重构整个项目的架构".to_string());
+    assert_eq!(agent.effective_thinking_level(), EffortLevel::High);
+
+    // 显式定档（set_effort_level 会写入派生预算）→ 自动定档不得夺权
+    agent.set_effort_level(EffortLevel::Low);
+    agent.last_user_input = Some("重构整个项目的架构".to_string());
+    assert_eq!(
+        agent.effective_thinking_level(),
+        EffortLevel::Low,
+        "显式定档后不得被自动定档覆盖"
+    );
+
+    // 显式关闭（None）→ 即便任务复杂也保持关闭
+    agent.extended_thinking = ExtendedThinkingConfig {
+        enabled: false,
+        budget_tokens: None,
+        effort_level: EffortLevel::None,
+    };
+    agent.last_user_input = Some("重构整个项目的架构".to_string());
+    assert_eq!(agent.effective_thinking_level(), EffortLevel::None);
+}
+
+/// v1.0.597：自动定档改到别的档位时，预算必须按**新档位**重新派生。
+///
+/// 回归点：若沿用显式定档遗留的 `budget_tokens`（如默认 Medium 的 10K），
+/// 会出现「档位 High 却只发 10K 预算」的错配。
+#[test]
+fn test_auto_level_derives_budget_from_new_level() {
+    use sinocode_models::types::{EffortLevel, ExtendedThinkingConfig};
+
+    let provider = sinocode_models::provider::AnthropicProvider::new(
+        sinocode_models::provider::ProviderConfig::anthropic("test-key"),
+    )
+    .expect("Anthropic provider 应能创建");
+    let mut agent = create_test_agent(provider);
+    agent.set_override_model(Some("claude-opus-4-6".to_string()));
+    agent.extended_thinking = ExtendedThinkingConfig {
+        enabled: true,
+        budget_tokens: None,
+        effort_level: EffortLevel::Medium,
+    };
+
+    // 简单任务 → Low，预算应为 Low 的 4K 而不是 Medium 的 10K
+    agent.last_user_input = Some("格式化这个文件".to_string());
+    let cfg = agent.effective_thinking_config(true).expect("应能注入");
+    assert_eq!(cfg.effort_level, EffortLevel::Low);
+    assert_eq!(
+        cfg.budget_tokens,
+        Some(4_000),
+        "自动定档到 Low 后预算必须按 Low 派生（4K）"
+    );
+
+    // 复杂任务 → High（claude-opus-4-6 上限 64K，32K 无需夹取）
+    agent.last_user_input = Some("重构整个项目的架构".to_string());
+    let cfg = agent.effective_thinking_config(true).expect("应能注入");
+    assert_eq!(cfg.effort_level, EffortLevel::High);
+    assert_eq!(
+        cfg.budget_tokens,
+        Some(32_000),
+        "自动定档到 High 后预算必须按 High 派生（32K）"
+    );
+}
+
+/// v1.0.596：`extended_thinking` 注入必须过模型级门禁 + 预算夹取。
+///
+/// 回归点：`supports_extended_thinking` 是 **provider 级**布尔值，对 Anthropic
+/// provider 恒为 true。此前只看它，导致同一 provider 下切到目录里 `reasoning=false`
+/// 的模型（`claude-haiku-3` / `claude-3-opus`）仍会注入 `thinking` → 服务端 400。
+/// 同时全局单值预算无法覆盖各模型输出上限差异（`claude-opus-4` 32K、
+/// `claude-haiku-3` 8K、`claude-3-opus` 4K），选高档位必越界。
+#[test]
+fn test_effective_thinking_config_gates_on_model_and_clamps_budget() {
+    use sinocode_models::types::{EffortLevel, ExtendedThinkingConfig};
+
+    let provider = sinocode_models::provider::AnthropicProvider::new(
+        sinocode_models::provider::ProviderConfig::anthropic("test-key"),
+    )
+    .expect("Anthropic provider 应能创建");
+    let mut agent = create_test_agent(provider);
+    agent.extended_thinking = ExtendedThinkingConfig {
+        enabled: true,
+        budget_tokens: Some(32_000),
+        effort_level: EffortLevel::High,
+    };
+
+    // ── 模型级门禁：目录声明不支持推理的模型必须跳过 ──
+    for model in ["claude-haiku-3", "claude-3-opus"] {
+        agent.set_override_model(Some(model.to_string()));
+        assert!(
+            agent.effective_thinking_config(true).is_none(),
+            "{model} 在能力目录中不支持推理，不得注入 thinking"
+        );
+    }
+
+    // ── 支持推理但输出的上限小于预算：必须夹取 ──
+    agent.set_override_model(Some("claude-opus-4".to_string()));
+    let cfg = agent
+        .effective_thinking_config(true)
+        .expect("claude-opus-4 支持推理，应能注入");
+    let budget = cfg.budget_tokens.expect("预算必须显式");
+    assert!(
+        budget < 32_000,
+        "claude-opus-4 max_tokens=32000，预算 32000 必须被夹小（实际 {budget}）"
+    );
+    assert_eq!(cfg.effort_level, EffortLevel::High, "档位本身不改");
+
+    // ── 大上限模型：预算原样保留 ──
+    agent.set_override_model(Some("claude-opus-4-6".to_string()));
+    let cfg = agent.effective_thinking_config(true).expect("应能注入");
+    assert_eq!(
+        cfg.budget_tokens,
+        Some(32_000),
+        "claude-opus-4-6 max_tokens=64000，32K 预算无需夹取"
+    );
+
+    // ── 未登记模型放行（自定义网关用户不能被目录缺失误伤）──
+    agent.set_override_model(Some("my-private-model".to_string()));
+    assert!(
+        agent.effective_thinking_config(true).is_some(),
+        "目录未登记不等于不支持，应放行"
+    );
+
+    // ── 关闭时不注入 ──
+    agent.extended_thinking.enabled = false;
+    assert!(agent.effective_thinking_config(true).is_none());
+}
+
+/// v1.0.596：`set_effort_level` 必须同步派生预算。
+///
+/// 回归点：GUI 每轮 `set_effort_level(state.effort_level)` 只改 level 不碰
+/// `budget_tokens`，而 Anthropic 请求构造器优先用 `budget_tokens`（缺省才按
+/// level 推导）→「显示 High、实际发旧预算」的静默错配。
+#[test]
+fn test_set_effort_level_syncs_budget_tokens() {
+    use sinocode_models::types::{EffortLevel, ExtendedThinkingConfig};
+
+    let provider = sinocode_models::provider::AnthropicProvider::new(
+        sinocode_models::provider::ProviderConfig::anthropic("test-key"),
+    )
+    .expect("Anthropic provider 应能创建");
+    let mut agent = create_test_agent(provider);
+    // 先塞一个与档位不符的旧预算，模拟「设置页改过、状态栏又改回」的错配现场
+    agent.extended_thinking = ExtendedThinkingConfig {
+        enabled: true,
+        budget_tokens: Some(4_000),
+        effort_level: EffortLevel::Low,
+    };
+
+    agent.set_effort_level(EffortLevel::High);
+    assert!(agent.extended_thinking.enabled);
+    assert_eq!(agent.extended_thinking.effort_level, EffortLevel::High);
+    assert_eq!(
+        agent.extended_thinking.budget_tokens,
+        Some(32_000),
+        "档位改为 High 后预算必须同步为 32K（默认派生值）"
+    );
+
+    // None 关思考时不留旧预算
+    agent.set_effort_level(EffortLevel::None);
+    assert!(!agent.extended_thinking.enabled);
+    assert_eq!(agent.extended_thinking.budget_tokens, None);
+}
+
+/// v1.0.596：`/think` 的显式覆盖必须真正进入请求。
+///
+/// 回归点：B4 引擎归一后，TUI 的 `/think` / `/fast` / `/normal` / `/high` /
+/// `/ultra` 只写 `App.reasoning_effort`（界面字段），而 `EngineTurnConfig`
+/// 未携带该值，`effective_reasoning_effort` 也从不读它——命令显示成功、
+/// 请求里却没有 `reasoning_effort`。本用例钉住两端接线：
+/// `AgentLoopConfig.reasoning_effort_override` → `ChatRequest.reasoning_effort`。
+///
+/// 同时验证优先级：显式覆盖高于 `agent_effort_level` 的四档映射，且清除后
+/// 回落（`/think auto`）。
+#[tokio::test]
+async fn test_reasoning_effort_override_reaches_request() {
+    use sinocode_models::effort::EffortLevel;
+    use sinocode_models::error::ModelResult;
+    use sinocode_models::reasoning_effort::ReasoningEffort;
+    use sinocode_models::types::Usage;
+    use std::sync::Mutex;
+
+    #[derive(Clone)]
+    struct EffortCaptureProvider {
+        config: ProviderConfig,
+        seen: Arc<Mutex<Option<ChatRequest>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for EffortCaptureProvider {
+        async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+            *self.seen.lock().unwrap() = Some(request);
+            Ok(ChatResponse {
+                capture: Default::default(),
+                id: "mock".to_string(),
+                model: "o3".to_string(),
+                choices: vec![Choice {
+                    index: 0,
+                    message: ChatMessage::assistant("ok"),
+                    finish_reason: "stop".to_string(),
+                }],
+                usage: Usage::default(),
+                thinking: None,
+            })
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+        fn config(&self) -> &ProviderConfig {
+            &self.config
+        }
+        // OpenAI 兼容 provider 才会写 `reasoning_effort` 字段
+        fn supports_reasoning_effort(&self) -> bool {
+            true
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(None));
+    let provider = EffortCaptureProvider {
+        config: ProviderConfig::openai("mock-key"),
+        seen: seen.clone(),
+    };
+
+    // o3 在静态目录里登记为推理模型；Ultra 映射到 Xhigh 作对照。
+    let mut agent = create_test_agent(provider);
+    agent.set_override_model(Some("o3".to_string()));
+    agent.set_agent_effort_level(EffortLevel::Ultra);
+    agent.last_user_input = Some("test".to_string());
+    agent.messages.push(ChatMessage::user("test"));
+
+    // 显式覆盖 Low：必须优先于 Ultra→Xhigh 的宏观映射。
+    agent.config.reasoning_effort_override = Some(ReasoningEffort::Low);
+    assert_eq!(
+        agent.effective_reasoning_effort(),
+        Some(ReasoningEffort::Low),
+        "显式覆盖必须优先于 agent_effort_level 映射"
+    );
+
+    let result = agent.step_infer().await;
+    assert!(result.is_ok(), "step_infer 失败: {:?}", result.err());
+    // 锁作用域收窄到断言内：guard 持着 Mutex 引用，显式 `drop(guard)` 对引用
+    // 无效（clippy::dropping_references），用块作用域释放更稳妥。
+    {
+        let captured = seen.lock().unwrap();
+        let captured = captured.as_ref().expect("应调用 provider 的 chat()");
+        assert_eq!(
+            captured.reasoning_effort,
+            Some(ReasoningEffort::Low),
+            "/think 的覆盖值必须真正写入 ChatRequest"
+        );
+    }
+
+    // 清除覆盖（「/think auto」）→ 回落到 Ultra→Xhigh。
+    agent.config.reasoning_effort_override = None;
+    assert_eq!(
+        agent.effective_reasoning_effort(),
+        Some(ReasoningEffort::Xhigh),
+        "清除覆盖后应回到 agent_effort_level 映射"
+    );
+}
+
 /// v1.0.588：网关动态目录声明推理能力后，静态目录未登记的模型也应能拿到
 /// reasoning_effort（端到端：mock provider 的 /v1/models 声明 → router 缓存 →
 /// effective_reasoning_effort）。这是"适应不同模型"的核心回归点。

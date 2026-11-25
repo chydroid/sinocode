@@ -1704,6 +1704,23 @@ pub struct AgentLoopConfig {
     #[serde(default)]
     pub agent_effort_level: AgentEffortLevel,
 
+    /// 推理强度显式覆盖（`reasoning_effort`）
+    ///
+    /// 与 `agent_effort_level`（Fast/Normal/High/Ultra 的宏观四档）不同，本字段
+    /// 承载 `none|minimal|low|medium|high|xhigh|max` 的完整阶梯，供 TUI `/think`
+    /// 之类「按单次会话直接指定强度」的入口使用。
+    ///
+    /// 设计取舍：放在 `AgentLoopConfig` 而不是只靠 `session_effort` 注册表，是因为
+    /// 注册表键是 `session_id`，而会话存储初始化失败时 TUI 的 `session_id` 为
+    /// `None`——此时注册表路径整条失效。字段随 config 走，「配置即状态」，不依赖
+    /// 进程外的会话标识。
+    ///
+    /// `None` = 不覆盖，沿用 `agent_effort_level` 映射（保持旧行为与默认序列化）。
+    /// `effective_reasoning_effort` 仍会做 provider/模型能力与阶梯夹取，非法值不会
+    /// 被直接发往端点。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort_override: Option<sinocode_models::reasoning_effort::ReasoningEffort>,
+
     /// 已信任的工具名称列表（跳过审批）
     #[serde(default)]
     pub trusted_tools: HashSet<String>,
@@ -2018,6 +2035,7 @@ impl Default for AgentLoopConfig {
             gui_surface: false,
             output_style: OutputStyle::Default,
             agent_effort_level: AgentEffortLevel::default(),
+            reasoning_effort_override: None,
             trusted_tools: HashSet::new(),
             tool_permissions: HashMap::new(),
             circuit_breaker_config: None,

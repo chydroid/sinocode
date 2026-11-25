@@ -20,8 +20,159 @@
 
 - 应用标识符切换为 `com.sinocode.app`，与当前品牌一致；同步更新 Windows 通知 AUMID 与 NSIS 卸载清理路径。
 - GUI 启动时（`tauri::Builder` 之前）新增应用数据目录迁移：旧目录不存在时整体改名，已存在时逐项合并且冲突保留新数据；迁移失败只告警、不阻断启动。
-- 移除历史品牌兼容迁移模块、进程入口调用与测试用旧环境变量注入。
+- 移除历史品牌兼容迁移模块、进程入口调用与测试用旧环境变量注入；旧品牌用户数据迁移已完成，相关代码不再需要。
 - README 英文版 / 中文版移除旧品牌升级章节，只保留「旧版数据自动迁移」的中性说明。
+
+### 修复：TUI 的 `/think` 推理强度从未进入请求
+
+**根因**：B4 引擎归一后，TUI 的 `/think [级别]` 与快捷命令 `/fast` `/normal` `/high`
+`/ultra` 只写 `App.reasoning_effort`（界面展示字段）。`EngineTurnConfig`
+（`tui/engine_adapter.rs`）没有该字段，`spawn_engine_turn` 也不读它；
+`_reasoning_effort` 只留在 `#[cfg(test)]` 的旧签名兼容层里带下划线未使用。
+core 的真实取值路径是 `AgentLoopConfig.agent_effort_level` 的四档映射（或
+`session_effort` 注册表），TUI 两条都没写。结果：命令回「已设为 high」，请求里
+没有 `reasoning_effort`。`CHANGELOG` 早期「已接入 `ChatRequest`」的描述与 B4
+之后的实现不符。`--effort` 启动参数在 TUI 下也被显式告警为「暂不读取」。
+
+**改动**：
+
+- `sinocode-core`：`AgentLoopConfig` 新增 `reasoning_effort_override: Option<ReasoningEffort>`
+  （`serde(skip_serializing_if = "Option::is_none")`，默认 `None` 保持旧序列化与旧行为）。
+  选它而非只靠 `session_effort`，是因为注册表键为 `session_id`，而 TUI 在会话存储
+  初始化失败时 `session_id` 为 `None`，整条路径失效；config 承载则「配置即状态」。
+  `effective_reasoning_effort` 优先级改为：显式覆盖 → 会话注册表 → `agent_effort_level`
+  映射，三重门槛（provider 会写字段 / 模型支持 / 阶梯夹取）保持不变。
+- `sinocode-cli`：`EngineTurnConfig` 增加 `reasoning_effort` 并透传到
+  `agent_config.reasoning_effort_override`；`tui.rs` 提交时传入 `self.reasoning_effort`；
+  `#[cfg(test)]` 兼容层把 `_reasoning_effort` 改成真实使用，旧签名测试同时覆盖该链路。
+- `/think auto|default|reset` 清除覆盖，回到 `agent_effort_level` 映射——覆盖值随
+  config 进引擎，没有出口就无法撤回。`/reload` 不再隐式把用户刚设的强度清空
+  （此前 `reload_config` 无条件置 `None`，注释却写「仅在配置显式声明时跟随」）。
+  `/help think` 用法与 `/think` 无参提示同步更新。
+- `main.rs`：`--effort` 在 TUI 下不再被忽略，按与 REPL/headless 相同的字符串映射写入
+  `config.agent.agent_effort_level` 后随 config 进引擎。
+
+**验证**：新增 `test_reasoning_effort_override_reaches_request`（mock provider 捕获
+`ChatRequest`，断言覆盖值 Low 优先于 Ultra→Xhigh 并真正写入请求；清除后回落 Xhigh）
+与 `think_auto_clears_override`（三个别名均清除覆盖）。`sinocode-core` lib 2514 项、
+`sinocode-cli` bin 553 项全通过，`clippy --all-targets` 与 `cargo fmt --check` 干净。
+
+### 修复：扩展思考（GUI 设置 + 全部宿主）三处必然 400 的缺陷
+
+**背景**：GUI「Agent 行为 → 扩展思考 / 思考深度」与 TUI `/think` 是两条互不相通的
+通道——前者写 `config.agent.extended_thinking`（Anthropic 的 `thinking.budget_tokens`），
+后者写 `reasoning_effort_override`（OpenAI 系 `reasoning_effort`）。`ladder_for`
+对 Anthropic 返回空阶梯，所以 `/think` 对 Claude 永远静默失效；反之 OpenAI 的
+`supports_extended_thinking` 为 false 且请求构造器不读该字段，扩展思考对 OpenAI 系
+也完全无效。本次修的是扩展思考这条通道上的三处缺陷。
+
+**缺陷 1（预算与档位脱钩）**：`set_effort_level` 只写 `enabled`/`effort_level`，不碰
+`budget_tokens`；而 Anthropic 请求构造器优先用 `budget_tokens`（缺省才按 level 推导）。
+GUI 每轮装配都调 `set_effort_level(state.effort_level)`，于是「显示 High、实际发旧预算」
+的静默错配可复现。→ 改为同步派生 `budget_tokens`（`None` 档位则清空）。
+
+**缺陷 2（`max_tokens` 与预算冲突）**：Anthropic 要求 `budget_tokens < max_tokens`，
+但 `max_tokens` 固定取 `request.max_tokens.unwrap_or(4096)`，与预算完全独立。按目录表
+实测：`claude-opus-4`(32K 上限) 配「高 32K」相等即 400；配「极高 64K」越界必 400；
+`claude-haiku-3`(8K) / `claude-3-opus`(4K) 选中/高档位全部炸。→ 新增
+`AnthropicProvider::reconcile_thinking_limits`（协议层最后一道保险，两处请求体共用）：
+预算下限 1024，上限 `max_tokens - 1`，必要时放大 `max_tokens` 而非牺牲思考深度。
+
+**缺陷 3（thinking 注入无模型级门禁）**：`supports_extended_thinking` 是 **provider
+级**布尔值，对 Anthropic provider 恒 true。同一 provider 下切到目录 `reasoning=false`
+的模型仍会注入 `thinking` → 400。对比 `effective_reasoning_effort` 的三重门禁
+（provider 会写 / 模型支持 / 阶梯夹取），thinking 这条通道完全缺失模型级判定。→ 新增
+`AgentLoop::effective_thinking_config`：模型目录判 `reasoning`（**未登记模型放行**，
+不误伤自定义网关用户）+ 预算按 `effective_max_output_tokens` 夹取 + 夹取时 `warn!`。
+三处注入点（`step_infer` 直连、`step_infer` 路由、`run_single`）统一改走该方法。
+
+**GUI 文案**：思考深度四档把硬编码的 `4K/10K/32K/64K，Opus 专用` 括号内容去掉——
+这些数值本就随模型上限变化（同一 Claude 系从 4K 到 64K 不等），写死会直接误导。
+说明改为「实际预算会按当前模型的最大输出自动调整」。
+
+**验证**：`sinocode-models` 新增 3 项（预算永不 ≥ `max_tokens`、关闭时不改动
+`max_tokens`、派生预算受上限约束）；`sinocode-core` 新增 2 项
+（`test_effective_thinking_config_gates_on_model_and_clamps_budget` 覆盖 4 个模型 +
+未登记放行，`test_set_effort_level_syncs_budget_tokens` 覆盖档位同步与 None 清空）。
+全量：models 418、core 2516、cli 553 项全通过；`clippy --all-targets` 与
+`cargo fmt --check` 干净；GUI `tsc --noEmit` 通过。
+
+### 改造：移除 GUI 思考强度控件，改为按任务难度自动定档
+
+**动机**：设置页同时摆着「努力级别」（Fast/Normal/High/Ultra，动子代理并发）与
+「扩展思考 + 思考深度」（Anthropic 的 thinking budget）两组控件，都叫「思考/努力」，
+且后者是**全局单值**。一个值适配所有模型必然越界——同是 Claude 系，输出上限从
+4K(`claude-3-opus`)到 64K(`claude-opus-4-6`)不等。用户无法理解差别，设了又可能报错。
+按用户决策：**删掉这两组控件，让思考强度按任务难度自动决定**。
+
+**改动**：
+
+- `Settings.tsx`：删除「扩展思考」开关与「思考深度」下拉（含联动条件渲染），
+  清理 `savingKey` 联合类型中的两个键。
+- `StatusBar.tsx`：删除「思考」选择器（它写的是同一份 `config.agent.extended_thinking`，
+  留着等于把"全局开关"换个地方继续误导），同步移除 `EffortLevel` 类型、
+  `EFFORT_LABELS`/`EFFORT_LEVELS`、回读与写入回调、`effort-changed` 监听分支、
+  点击外部关闭逻辑。
+- `ExtendedThinkingConfig::default()`：`enabled` 由 `false` 改为 `true`。
+  开关删掉后若默认仍关闭，Anthropic 系用户会**永久失去**扩展思考，而 OpenAI 系
+  经 `agent_effort_level` 默认就有 Medium 档——两条通道默认必须一致。
+  `budget_tokens` 保持 `None`，语义改为「未显式定档」。
+- 新增 `AgentLoop::effective_thinking_level()`：显式定档 > 按任务难度自动 > 配置默认。
+  以 `budget_tokens.is_none()` 区分「未定档」与「显式定档」（后者由
+  `set_effort_level` 同步写入派生预算）。
+- 新增 `heuristics::effort_level_for_task()` + `estimate_task_complexity()`：
+  复用项目已有的加权关键词/否定语境/规模信号判定，映射
+  Simple→Low / 中等→Medium / 复杂→High；「全面检查整个项目」这类经
+  `is_broad_decomposable_task` 直接判 High。**只定档不越权**——仍要过模型能力
+  门禁与上限夹取。
+- **修正一处真缺陷**：`effective_thinking_config` 原来直接读 `self.provider`
+  判协议能力，但路由分支实际用的是 `route()` 选出的 provider（二者可能不同，
+  正是 B1 修过的坑）。改为由调用点传入 `provider_supports_thinking`。
+- **修正一处预算错配**：自动定档改到 Low/High 时，原逻辑仍取显式定档遗留的
+  `budget_tokens`，会出现「档位 High 却发 10K」。改为自动定档一律按新档位重新派生。
+- `effort::set_effort_level` 新增 `auto` 档：清除显式定档、恢复自动定档。
+  斜杠命令提示同步（不再提「状态栏同步」）。
+
+**验证**：`sinocode-core` 新增 3 项——`test_effort_level_for_task_maps_difficulty_to_level`
+（简单/复杂/全项目审查/空输入/否定语境）、`test_effective_thinking_level_respects_explicit_choice`
+（自动定档不夺显式选择、不复活显式关闭）、`test_auto_level_derives_budget_from_new_level`
+（Low→4K、High→32K 且不被旧预算污染）。全量：models 418、core 2521、cli 553、
+tools 778 项全通过；`clippy --all-targets`、`cargo fmt --check` 干净；
+GUI `tsc --noEmit` 与 `cargo check -p sinocode-gui` 通过。
+
+### 补完：闭环升档 + 配置层显式定档语义
+
+**闭环升档**（前一批留的已知边界）：新增 `heuristics::escalate_effort_on_stall`，
+用已有的跨轮状态 `state.consecutive_tool_failures` 与 `state.iteration` 在自动
+定档基础上**只升不降**地加一档：
+
+- 连续工具失败 ≥3 → 升一档（Low→Medium、Medium→High）；
+- 连续失败 ≥6 或迭代 ≥12 → 至少 High；
+- **High 封顶**，不越 `XHigh`（Claude 侧 64K 输出额度在多数模型上会被夹取，
+  收益递减而 400/成本风险明显）；
+- 显式 `None`（用户主动关思考）不被升档复活。
+
+之所以只升不降：现有信号只能说明「卡住了」，不能说明「变简单了」；误降会导致
+反复试错，反而更慢更贵。单次失败不升档——那属正常试错，否则每个任务都会迅速
+爬到 High，等于取消该机制。
+
+**配置层显式定档语义**（本批发现的真缺陷，由自动定档引入后暴露）：
+`AgentLoop::effective_thinking_level` 用 `budget_tokens.is_some()` 区分「显式定档」
+与「未定档」。此前多处只写档位不写预算，设置会被自动定档**静默覆盖**：
+
+- `sinocode-cli` 的 `/config set agent.thinking_effort_level`：补齐派生预算写入，
+  新增 `auto` 清除显式定档。同时修正一处**会导致不落盘**的缺陷——原实现若在该
+  分支提前 `return`，会跳过 match 之后的统一 `save_to`。
+- GUI `set_config` 的 `thinking_effort_level`：同样补齐预算同步 + `auto`，
+  并在 `none` 档清空预算（避免「既定档又带预算」的矛盾态）。
+- GUI `set_config` 的 `extended_thinking_enabled`：**不再顺手写入 `budget_tokens`**
+  ——仅拨动开关不该把档位钉成固定值，否则自动定档从此失效；关闭时清空档位与预算。
+
+**验证**：新增 `test_escalate_effort_on_stall_bounds`（单次失败不升、3/6 次升档、
+迭代兜底、High 封顶、None 不被复活、无信号不降档）。全量：models 418、core 2522、
+cli 553、tools 778 项全通过；`clippy --all-targets`、`cargo fmt --check` 干净；
+GUI `tsc --noEmit` 与 `cargo check -p sinocode-gui` 通过。
+
 ## [1.0.595] — 2026-11-24
 
 ### 清理：删除死代码 `session_log.rs`（G24 / P1-5）

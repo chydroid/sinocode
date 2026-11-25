@@ -77,6 +77,33 @@ impl AnthropicProvider {
         })
     }
 
+    /// 把思考预算与 `max_tokens` 调整为彼此兼容的一对值。
+    ///
+    /// Anthropic 要求 `budget_tokens < max_tokens`（思考预算计入输出额度），
+    /// 且 `budget_tokens` 有最小值下限。上游（core 的 `effective_thinking_config`）
+    /// 已按模型输出上限夹过一次，这里是**协议层最后一道保险**：调用方可能直接
+    /// 构造请求（测试、子代理、未来新增入口），不能假定上游一定会夹。
+    ///
+    /// 返回 `(max_tokens, budget)`，两者同为 `None` 表示不启用思考。
+    fn reconcile_thinking_limits(
+        max_tokens: Option<u32>,
+        thinking: Option<&ExtendedThinkingConfig>,
+    ) -> (u32, Option<u32>) {
+        let max_tokens = max_tokens.unwrap_or(4096);
+        let Some(cfg) = thinking.filter(|c| c.enabled) else {
+            return (max_tokens, None);
+        };
+        let desired = cfg
+            .budget_tokens
+            .unwrap_or_else(|| ExtendedThinkingConfig::default_budget_for_level(&cfg.effort_level));
+        // 下限 1024（Anthropic 对 thinking 预算的最低要求）；上限 = max_tokens - 1。
+        // 若 max_tokens 本身太小（< 1025），放大 max_tokens 而不是压低预算——
+        // 预算过小时思考等于关闭，用户显式开启的意义就没了。
+        let budget = desired.max(1024);
+        let final_max = max_tokens.max(budget + 1);
+        (final_max, Some(budget))
+    }
+
     /// 读取配置的缓存断点 TTL 选项
     ///
     /// 来源为 `ProviderConfig.extra["cache_ttl"]`（由用户配置层的
@@ -595,9 +622,13 @@ impl ModelProvider for AnthropicProvider {
         Self::relocate_dynamic_system(&mut messages, &dynamic_text, cache_ttl);
 
         // 构建 Anthropic 请求体
+        // `max_tokens` 与思考预算必须成对协调（要求 budget < max_tokens），
+        // 见 `reconcile_thinking_limits`。
+        let (max_tokens, thinking_budget) =
+            Self::reconcile_thinking_limits(request.max_tokens, request.extended_thinking.as_ref());
         let mut body = serde_json::json!({
             "model": request.model,
-            "max_tokens": request.max_tokens.unwrap_or(4096),
+            "max_tokens": max_tokens,
             "messages": messages,
         });
 
@@ -628,18 +659,12 @@ impl ModelProvider for AnthropicProvider {
         }
 
         // 如果启用了扩展思考，添加 thinking 参数
-        if let Some(ref thinking_config) = request.extended_thinking {
-            if thinking_config.enabled {
-                let budget = thinking_config.budget_tokens.unwrap_or_else(|| {
-                    crate::types::ExtendedThinkingConfig::default_budget_for_level(
-                        &thinking_config.effort_level,
-                    )
-                });
-                body["thinking"] = serde_json::json!({
-                    "type": "enabled",
-                    "budget_tokens": budget,
-                });
-            }
+        // 预算来自 `reconcile_thinking_limits`（已保证 budget < max_tokens）
+        if let Some(budget) = thinking_budget {
+            body["thinking"] = serde_json::json!({
+                "type": "enabled",
+                "budget_tokens": budget,
+            });
         }
 
         tracing::debug!(
@@ -815,11 +840,14 @@ impl ModelProvider for AnthropicProvider {
         Self::relocate_dynamic_system(&mut messages, &dynamic_text, cache_ttl);
 
         // 构建请求体
+        // `max_tokens` 与思考预算成对协调（budget < max_tokens），同 chat()。
+        let (max_tokens, thinking_budget) =
+            Self::reconcile_thinking_limits(request.max_tokens, request.extended_thinking.as_ref());
         let mut body = serde_json::json!({
             "model": request.model,
             "messages": messages,
             "stream": true,
-            "max_tokens": request.max_tokens.unwrap_or(4096),
+            "max_tokens": max_tokens,
         });
 
         if !system_blocks.is_empty() {
@@ -847,16 +875,12 @@ impl ModelProvider for AnthropicProvider {
         }
 
         // 扩展思考
-        if let Some(ref thinking_config) = request.extended_thinking {
-            if thinking_config.enabled {
-                let budget = thinking_config.budget_tokens.unwrap_or_else(|| {
-                    ExtendedThinkingConfig::default_budget_for_level(&thinking_config.effort_level)
-                });
-                body["thinking"] = serde_json::json!({
-                    "type": "enabled",
-                    "budget_tokens": budget,
-                });
-            }
+        // 预算来自 `reconcile_thinking_limits`（已保证 budget < max_tokens）
+        if let Some(budget) = thinking_budget {
+            body["thinking"] = serde_json::json!({
+                "type": "enabled",
+                "budget_tokens": budget,
+            });
         }
 
         tracing::debug!(
@@ -1331,6 +1355,75 @@ mod signature_tests {
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":""}}"#,
         );
         assert!(result.is_none(), "空签名不应产生 chunk");
+    }
+}
+
+#[cfg(test)]
+mod thinking_budget_tests {
+    use super::*;
+
+    /// v1.0.596：Anthropic 要求 `budget_tokens < max_tokens`。
+    ///
+    /// 回归点：此前 `max_tokens` 固定取 `request.max_tokens.unwrap_or(4096)`，
+    /// 与思考预算完全独立。GUI 选「高 32K」而模型 `max_tokens` 只有 32K/4K 时，
+    /// budget 等于或超过 max_tokens → 服务端 400。
+    #[test]
+    fn budget_never_reaches_or_exceeds_max_tokens() {
+        let high = ExtendedThinkingConfig {
+            enabled: true,
+            budget_tokens: Some(32_000),
+            effort_level: crate::types::EffortLevel::High,
+        };
+
+        // 模型 max_tokens 恰好等于预算（旧实现会发出 32000 == 32000 → 400）
+        let (max_tokens, budget) =
+            AnthropicProvider::reconcile_thinking_limits(Some(32_000), Some(&high));
+        let budget = budget.expect("启用思考时必须给出预算");
+        assert!(
+            budget < max_tokens,
+            "budget({budget}) 必须严格小于 max_tokens({max_tokens})"
+        );
+
+        // 模型 max_tokens 小于预算（claude-3-opus 4096 配「高 32K」）
+        let (max_tokens, budget) =
+            AnthropicProvider::reconcile_thinking_limits(Some(4_096), Some(&high));
+        assert!(
+            budget.unwrap() < max_tokens,
+            "max_tokens 放大后仍需严格大于预算"
+        );
+        assert!(max_tokens > 32_000, "应放大 max_tokens 而非牺牲思考深度");
+    }
+
+    /// 未启用思考时不得凭空放大 `max_tokens`，保持调用方原值。
+    #[test]
+    fn disabled_thinking_keeps_max_tokens_untouched() {
+        let disabled = ExtendedThinkingConfig {
+            enabled: false,
+            budget_tokens: Some(64_000),
+            effort_level: crate::types::EffortLevel::XHigh,
+        };
+        let (max_tokens, budget) =
+            AnthropicProvider::reconcile_thinking_limits(Some(8_192), Some(&disabled));
+        assert_eq!(max_tokens, 8_192);
+        assert!(budget.is_none(), "disabled 时不应发出 thinking 字段");
+
+        let (max_tokens, budget) = AnthropicProvider::reconcile_thinking_limits(None, None);
+        assert_eq!(max_tokens, 4_096, "缺省仍为 4096，保持历史行为");
+        assert!(budget.is_none());
+    }
+
+    /// 预算缺省时按档位推导，且同样受 max_tokens 约束。
+    #[test]
+    fn derived_budget_respects_max_tokens() {
+        let medium = ExtendedThinkingConfig {
+            enabled: true,
+            budget_tokens: None,
+            effort_level: crate::types::EffortLevel::Medium,
+        };
+        let (max_tokens, budget) =
+            AnthropicProvider::reconcile_thinking_limits(Some(8_192), Some(&medium));
+        // 中档默认 10K > 8192，须夹到合法范围
+        assert!(budget.unwrap() < max_tokens);
     }
 }
 

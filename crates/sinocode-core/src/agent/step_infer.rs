@@ -347,12 +347,11 @@ impl AgentLoop {
             // 同口径补齐注入，能力判断用上面 route() 解析出的实际 provider，避免把
             // thinking 配置发给不支持的端点导致 400。enabled 默认 false，仅修改
             // 显式开启 thinking 的用户请求，不改变其他用户行为。
-            if self.extended_thinking.enabled && route_provider_supports_thinking {
-                request = request.with_extended_thinking(self.extended_thinking.clone());
-                debug!(
-                    "路由分支已启用扩展思考, budget={:?}, level={:?}",
-                    self.extended_thinking.budget_tokens, self.extended_thinking.effort_level
-                );
+            // provider 能力用 route() 实际选出的那个（B1 口径），不是启动期
+            // 默认 provider——二者可能不同。
+            if let Some(thinking) = self.effective_thinking_config(route_provider_supports_thinking)
+            {
+                request = request.with_extended_thinking(thinking);
             }
 
             // 尝试路由流式推理（带取消 + 超时包装）
@@ -810,13 +809,12 @@ impl AgentLoop {
             request = request.with_reasoning_effort(effort);
         }
 
-        // 如果启用了扩展思考且提供商支持，附加思考配置
-        if self.extended_thinking.enabled && self.provider.supports_extended_thinking() {
-            request = request.with_extended_thinking(self.extended_thinking.clone());
-            debug!(
-                "已启用扩展思考, budget={:?}, level={:?}",
-                self.extended_thinking.budget_tokens, self.extended_thinking.effort_level
-            );
+        // 如果启用了扩展思考且提供商/模型支持，附加思考配置。
+        // 直连分支用的就是 self.provider，故能力口径也取它。
+        if let Some(thinking) =
+            self.effective_thinking_config(self.provider.supports_extended_thinking())
+        {
+            request = request.with_extended_thinking(thinking);
         }
 
         // 尝试流式推理（使用配置的超时时间）

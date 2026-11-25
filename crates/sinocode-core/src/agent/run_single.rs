@@ -333,9 +333,12 @@ impl AgentLoop {
                 request = request.with_reasoning_effort(effort);
             }
 
-            // 如果启用了扩展思考，附加思考配置
-            if self.extended_thinking.enabled {
-                request = request.with_extended_thinking(self.extended_thinking.clone());
+            // 如果启用了扩展思考，附加思考配置。
+            // core 单轮直接走 self.provider，能力口径同它。
+            if let Some(thinking) =
+                self.effective_thinking_config(self.provider.supports_extended_thinking())
+            {
+                request = request.with_extended_thinking(thinking);
             }
 
             // 设置流式

@@ -1446,6 +1446,7 @@ impl App {
             user_message: user_message.clone(),
             tx: tx.clone(),
             skills_metadata: self.skills_metadata.clone(),
+            reasoning_effort: self.reasoning_effort,
         };
         let handle = engine_adapter::spawn_engine_turn(cfg);
         // 保存取消令牌供 stop_generation 优雅取消（替代 JoinHandle::abort()）。

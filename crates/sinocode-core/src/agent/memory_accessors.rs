@@ -597,11 +597,22 @@ impl AgentLoop {
             return None;
         }
 
+        // 优先级（高 → 低）：
+        // 1. `config.reasoning_effort_override`：显式指定的完整阶梯（TUI `/think`
+        //    等入口写入）。用 config 承载而非只查注册表，是为了 `session_id` 为
+        //    `None`（会话存储初始化失败）时依然生效。
+        // 2. 会话注册表（`session_effort`）：其它宿主按会话粒度做的用户覆盖。
+        // 3. `agent_effort_level` 的四档映射（Fast→Low / Normal→Medium /
+        //    High→High / Ultra→Xhigh），保持历史默认行为。
         let desired = self
-            .session_id
-            .as_deref()
-            .and_then(crate::session_effort::get_entry)
-            .map(|e| e.reasoning)
+            .config
+            .reasoning_effort_override
+            .or_else(|| {
+                self.session_id
+                    .as_deref()
+                    .and_then(crate::session_effort::get_entry)
+                    .map(|e| e.reasoning)
+            })
             .unwrap_or_else(|| ReasoningEffort::from_effort_level(&self.config.agent_effort_level));
 
         ladder
@@ -609,6 +620,144 @@ impl AgentLoop {
             .copied()
             .filter(|e| e.level() <= desired.level())
             .max_by_key(|e| e.level())
+    }
+
+    /// 本轮应使用的思考档位：显式指定 > 按任务难度自动 > 配置默认。
+    ///
+    /// 「显式」的判定：`extended_thinking.budget_tokens` 有值，且该值**不等于**
+    /// 当前档位的默认派生值——这区分了两种情况：
+    /// - 用户/宿主显式设过档位（`set_effort_level` 会同步写入派生预算），
+    ///   此时 `budget_tokens == default_budget_for_level(effort_level)`，
+    ///   **这是显式选择**（例如 GUI 状态栏切档、`/config set`）；
+    /// - 全新安装/未配置（`budget_tokens = None`），按任务难度定档。
+    ///
+    /// 之所以用「不覆盖显式档位」为默认取向：用户手动切档是明确意图，
+    /// 自动定档不该在下一轮把它悄悄改掉；而从未配置过的环境才有自动定档
+    /// 的意义。
+    pub(crate) fn effective_thinking_level(&self) -> sinocode_models::types::EffortLevel {
+        use sinocode_models::types::EffortLevel;
+
+        // 显式 None = 用户主动关闭思考。
+        if self.extended_thinking.effort_level == EffortLevel::None {
+            return EffortLevel::None;
+        }
+
+        // 未配置预算 = 从未显式定档 → 按任务难度自动定档，并按实际表现闭环升档。
+        if self.extended_thinking.budget_tokens.is_none() {
+            let base = super::heuristics::effort_level_for_task(
+                self.last_user_input.as_deref().unwrap_or_default(),
+            );
+            let level = super::heuristics::escalate_effort_on_stall(
+                base.clone(),
+                self.state.consecutive_tool_failures,
+                self.state.iteration,
+            );
+            debug!(
+                "自动定档: 基础={:?} 实际={:?}（连续工具失败={}, 迭代={}，任务片段={:?}）",
+                base,
+                level,
+                self.state.consecutive_tool_failures,
+                self.state.iteration,
+                self.last_user_input
+                    .as_deref()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(40)
+                    .collect::<String>()
+            );
+            return level;
+        }
+
+        // 显式定档：保持用户/宿主的选择（含 `set_effort_level` 同步写入的派生预算）。
+        self.extended_thinking.effort_level.clone()
+    }
+
+    /// 本轮请求应携带的扩展思考配置，不该携带时返回 `None`。
+    ///
+    /// `provider_supports_thinking` 由**调用点**传入，而不是在这里读
+    /// `self.provider`：路由分支实际用的是 `route()` 选出的 provider，二者可能
+    /// 不同（B1 修复过的坑），只有调用点知道本轮真实口径。直连分支传
+    /// `self.provider.supports_extended_thinking()`，路由分支传 route 解析结果。
+    ///
+    /// 与 `effective_reasoning_effort` 对称的三重门槛：
+    /// 1. 用户显式开启（`extended_thinking.enabled`）；
+    /// 2. **模型级**能力判定——`supports_extended_thinking` 是 provider 级布尔
+    ///    值，对 Anthropic provider 恒为 true，导致同一个 provider 下切到
+    ///    `claude-haiku-3`（目录 `reasoning=false`）仍会注入 `thinking`，服务端
+    ///    400。这里按模型目录再判一次；**未登记模型放行**，保持自定义网关用户
+    ///    的既有行为（目录查不到不等于不支持）。
+    /// 3. 预算夹取——Anthropic 要求 `budget_tokens < max_tokens`，而全局单值
+    ///    配置无法覆盖各模型输出上限的差异（`claude-opus-4` 32K、
+    ///    `claude-haiku-3` 8K、`claude-3-opus` 4K）。选「极高 64K」配小上限模型
+    ///    必炸。此处把预算夹到 `max_output - 1`（并设 1024 下限），夹取发生时
+    ///    记 warn，避免静默降级。
+    pub(crate) fn effective_thinking_config(
+        &self,
+        provider_supports_thinking: bool,
+    ) -> Option<sinocode_models::types::ExtendedThinkingConfig> {
+        use sinocode_models::types::{EffortLevel, ExtendedThinkingConfig};
+
+        // ── 门槛 0：provider 协议 ──
+        // 只有会写 `thinking` 字段的协议才值得注入。开启默认（`enabled=true`）后
+        // 这道门禁变得关键：OpenAI 系 provider 的 `supports_extended_thinking` 为
+        // false 且请求构造器根本不读该字段，不做判断就会给每个 OpenAI 请求都塞
+        // 一份无人消费的配置。
+        if !provider_supports_thinking {
+            return None;
+        }
+
+        if !self.extended_thinking.enabled {
+            return None;
+        }
+
+        // ── 门槛 2：模型级能力 ──
+        let model = self.model_name();
+        if sinocode_models::model_catalog::lookup(model).is_some_and(|m| !m.reasoning) {
+            debug!(
+                "模型 {} 在能力目录中不支持推理，跳过 extended_thinking 注入",
+                model
+            );
+            return None;
+        }
+
+        // ── 门槛 3：定档（显式 > 按任务难度自动 > 配置默认）──
+        // 用户显式设过档位时以他为准；否则按本轮任务难度定档。
+        // 这里只决定「期望档位」，预算仍要过下面的模型上限夹取。
+        let level = self.effective_thinking_level();
+        if level == EffortLevel::None {
+            // None 语义就是「不思考」，与 enabled 冲突时以 None 为准（与
+            // `set_effort_level` 的 `enabled = level != None` 同口径）。
+            return None;
+        }
+        // 预算与档位必须同源：自动定档改到 Low/High 时，旧实现仍取显式定档遗留的
+        // `budget_tokens`（例如默认 Medium 派生出的 10K），会出现「档位 High 却只
+        // 发 10K 预算」的错配。故仅在**档位与显式预算同源**（即显式定档）时才沿用
+        // 配置预算；自动定档一律按该档位重新派生。
+        let explicit_level = self.extended_thinking.budget_tokens.is_some();
+        let desired = if explicit_level {
+            self.extended_thinking
+                .budget_tokens
+                .unwrap_or_else(|| ExtendedThinkingConfig::default_budget_for_level(&level))
+        } else {
+            ExtendedThinkingConfig::default_budget_for_level(&level)
+        };
+        let upper = self.effective_max_output_tokens().saturating_sub(1);
+        let budget = desired.min(upper).max(1024);
+        if budget != desired {
+            warn!(
+                "思考预算按模型上限夹取: 模型={} 期望={} 实际={}（上限 max_tokens={}）",
+                model,
+                desired,
+                budget,
+                self.effective_max_output_tokens()
+            );
+        }
+
+        Some(ExtendedThinkingConfig {
+            enabled: true,
+            budget_tokens: Some(budget),
+            effort_level: level,
+        })
     }
 
     /// 注入 Skills 元数据到系统提示

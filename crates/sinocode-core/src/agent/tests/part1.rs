@@ -2733,14 +2733,18 @@ fn test_extended_thinking_config() {
     let provider = MockProvider::new_with_text_response("你好");
     let mut agent = create_test_agent(provider);
 
-    // 默认未启用
+    // v1.0.597：默认已开启（GUI 设置页开关移除后，默认值须与 OpenAI 系的
+    // Medium 档对齐），档位默认 Medium
+    assert!(agent.extended_thinking.enabled);
     assert_eq!(agent.effort_level(), &EffortLevel::Medium);
 
-    // 切换启用
+    // toggle 现在是「关闭 → 再开」，验证开关语义仍然可逆
+    agent.toggle_thinking();
+    assert!(!agent.extended_thinking.enabled);
     agent.toggle_thinking();
     assert!(agent.extended_thinking.enabled);
 
-    // 设置级别
+    // 设置级别（同步派生预算由 test_set_effort_level_syncs_budget_tokens 覆盖）
     agent.set_effort_level(EffortLevel::High);
     assert_eq!(agent.effort_level(), &EffortLevel::High);
 }

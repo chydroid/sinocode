@@ -62,6 +62,12 @@ pub(crate) struct EngineTurnConfig {
     pub tx: mpsc::UnboundedSender<AppEvent>,
     /// Skills 元数据（注入 core 系统提示，替代旧 build_tui_system_prompt）
     pub skills_metadata: String,
+    /// 用户显式指定的推理强度（`/think`、`/fast`、`/normal`、`/high`、`/ultra`）
+    ///
+    /// `None` = 未指定，跟随 `config.agent.agent_effort_level` 的四档映射。
+    /// `Some` = 直接写进 `AgentLoopConfig.reasoning_effort_override`，由 core 的
+    /// `effective_reasoning_effort` 做 provider/模型能力门槛与阶梯夹取。
+    pub reasoning_effort: Option<sinocode_models::reasoning_effort::ReasoningEffort>,
 }
 
 /// 一轮推理的句柄（替代旧的 `JoinHandle::abort()`）。
@@ -477,6 +483,7 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
         user_message,
         tx,
         skills_metadata,
+        reasoning_effort,
     } = cfg;
 
     // ── 1. 装配引擎（B0 唯一装配口：router + hook_manager 强制注入）──
@@ -487,6 +494,10 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
     // gui_surface 保持 false（与旧 build_tui_system_prompt 口径一致）。
     agent_config.gui_surface = false;
     agent_config.context_window_override = Some(config.general.context_window);
+    // `/think` 等 TUI 命令的显式指定：写进 config 后由 core 的
+    // `effective_reasoning_effort` 统一做「provider 会写字段 + 模型支持 + 阶梯夹取」
+    // 三门槛，非法或模型不支持时自然退化为 None（不发出该字段）。
+    agent_config.reasoning_effort_override = reasoning_effort;
 
     // system 提示：core 用 set_project_root 自行构建 PromptBuilder（Tier1/2/3 +
     // AGENTS.md + 技能元数据），不再由 TUI 手拼。若会话历史里带 system（旧会话
@@ -694,7 +705,7 @@ pub(crate) async fn run_agent_loop(
     _cache_key: String,
     _max_output_tokens: u32,
     max_iterations: usize,
-    _reasoning_effort: Option<sinocode_models::reasoning_effort::ReasoningEffort>,
+    reasoning_effort: Option<sinocode_models::reasoning_effort::ReasoningEffort>,
     tx: mpsc::UnboundedSender<AppEvent>,
     task_sink: Option<Arc<dyn TaskEventSink>>,
     _task_id: Option<String>,
@@ -773,6 +784,7 @@ pub(crate) async fn run_agent_loop(
         user_message,
         tx,
         skills_metadata: String::new(),
+        reasoning_effort,
     };
     let handle = spawn_engine_turn(cfg);
     let _ = handle.run.await;

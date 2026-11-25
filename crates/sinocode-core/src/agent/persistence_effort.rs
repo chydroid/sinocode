@@ -120,9 +120,20 @@ impl AgentLoop {
 
     /// 设置扩展思考的力度级别
     /// R20-FE-006: 当 level 为 None 时禁用扩展思考
+    ///
+    /// v1.0.596：**必须同步派生预算**。此前只改 `effort_level` 不动
+    /// `budget_tokens`，而 Anthropic 请求构造器优先用 `budget_tokens`（缺省才按
+    /// level 推导）——GUI 每轮 `set_effort_level(state.effort_level)` 会让
+    /// 「显示 High、实际发旧预算」静默错配。同步后 level 与 budget 恒一致。
     pub fn set_effort_level(&mut self, level: EffortLevel) {
+        use sinocode_models::types::ExtendedThinkingConfig;
         self.extended_thinking.enabled = level != EffortLevel::None;
-        self.extended_thinking.effort_level = level;
+        self.extended_thinking.effort_level = level.clone();
+        self.extended_thinking.budget_tokens = if level == EffortLevel::None {
+            None
+        } else {
+            Some(ExtendedThinkingConfig::default_budget_for_level(&level))
+        };
     }
 
     /// R15-F4: 设置当前 Agent 模式（用于工具白名单强制约束）

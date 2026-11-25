@@ -288,7 +288,12 @@ pub enum EffortLevel {
 impl Default for ExtendedThinkingConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            // v1.0.597：默认开启。GUI 设置页的「扩展思考」开关已移除，若默认仍为
+            // false，Anthropic 系用户将永久失去扩展思考，而 OpenAI 系经
+            // `agent_effort_level` 映射默认就有 Medium 档——两条通道默认不一致。
+            // 档位保持 `Medium`、`budget_tokens: None`（表示「未显式定档」，
+            // 由 `AgentLoop::effective_thinking_level` 按任务难度自动定档）。
+            enabled: true,
             budget_tokens: None,
             effort_level: EffortLevel::Medium,
         }
@@ -303,6 +308,47 @@ impl ExtendedThinkingConfig {
             budget_tokens: Some(budget_tokens),
             effort_level: EffortLevel::Medium,
         }
+    }
+
+    /// 由「级别字符串」构造配置，统一定档语义（CLI `/config set` 与 GUI
+    /// `set_config` 共用，避免两处各写一份而漂移）。
+    ///
+    /// 返回 `Option<Self>`：
+    /// - `None` = 该字符串表示 **auto**（清除显式定档，回到按任务难度自动定档）。
+    ///   调用方应据此把 `budget_tokens` 置 `None`（那是「未定档」的标记）。
+    /// - `Some(cfg)` = 显式定档，`budget_tokens` 已按档位派生。
+    ///
+    /// 支持 `auto|default|reset` 与 `none|low|medium|high|xhigh`。
+    /// 非法值返回 `Err`（调用方保留原始字符串以给出准确报错）。
+    pub fn from_level_str(value: &str) -> Result<Option<(EffortLevel, Self)>, String> {
+        let lowered = value.to_lowercase();
+        if matches!(lowered.as_str(), "auto" | "default" | "reset") {
+            return Ok(None);
+        }
+        let level = match lowered.as_str() {
+            "none" | "off" | "no" => EffortLevel::None,
+            "low" => EffortLevel::Low,
+            "medium" | "med" => EffortLevel::Medium,
+            "high" => EffortLevel::High,
+            "xhigh" | "x-high" | "x_high" | "extreme" => EffortLevel::XHigh,
+            _ => {
+                return Err(format!(
+                    "无效思考级别: {value}（可选 auto|none|low|medium|high|xhigh）"
+                ))
+            }
+        };
+        let cfg = Self {
+            enabled: level != EffortLevel::None,
+            // `none` 档不留预算：避免「档位=不思考 却带着预算」的矛盾态，
+            // 也让「budget=None 即未定档」这条判据保持唯一的含义。
+            budget_tokens: if level == EffortLevel::None {
+                None
+            } else {
+                Some(Self::default_budget_for_level(&level))
+            },
+            effort_level: level.clone(),
+        };
+        Ok(Some((level, cfg)))
     }
 
     /// 根据思考级别获取默认预算 Token 数
@@ -1543,9 +1589,63 @@ mod tests {
     #[test]
     fn test_extended_thinking_config_default() {
         let config = ExtendedThinkingConfig::default();
-        assert!(!config.enabled);
+        // v1.0.597：默认改为开启。GUI 设置页的开关已移除，若仍默认关闭，
+        // Anthropic 系用户会永久失去扩展思考；而 OpenAI 系经 agent_effort_level
+        // 默认就有 Medium 档，两条通道默认须一致。
+        // budget_tokens 仍为 None：语义是「未显式定档」，由
+        // AgentLoop::effective_thinking_level 按任务难度自动定档。
+        assert!(config.enabled);
         assert_eq!(config.effort_level, EffortLevel::Medium);
         assert_eq!(config.budget_tokens, None);
+    }
+
+    /// v1.0.597：CLI `/config set` 与 GUI `set_config` 共用的档位解析。
+    ///
+    /// 钉住三件容易漂移的事：
+    /// 1. `auto` 必须返回 `None`（清显式定档），而不是"某个档位"；
+    /// 2. 显式档位必须同时派生预算（`budget_tokens.is_some()` 是「显式定档」标记）；
+    /// 3. `none` 档必须**不留预算**——否则「档位=不思考 却带预算」矛盾，
+    ///    且 `budget=None` 这条判据会失去唯一含义。
+    #[test]
+    fn test_from_level_str_semantics() {
+        // auto 家族 → None（表示清除显式定档）
+        for s in ["auto", "default", "reset", "AUTO"] {
+            assert!(
+                ExtendedThinkingConfig::from_level_str(s).unwrap().is_none(),
+                "{s} 应表示 auto（清除定档）"
+            );
+        }
+
+        // 显式档位 → 预算按档位派生
+        let cases = [
+            ("low", EffortLevel::Low, 4_000),
+            ("medium", EffortLevel::Medium, 10_000),
+            ("med", EffortLevel::Medium, 10_000),
+            ("high", EffortLevel::High, 32_000),
+            ("xhigh", EffortLevel::XHigh, 64_000),
+            ("extreme", EffortLevel::XHigh, 64_000),
+        ];
+        for (s, want_level, want_budget) in cases {
+            let (level, cfg) = ExtendedThinkingConfig::from_level_str(s)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{s} 应是显式档位"));
+            assert_eq!(level, want_level, "{s} 档位");
+            assert_eq!(cfg.budget_tokens, Some(want_budget), "{s} 预算");
+            assert!(cfg.enabled, "{s} 应启用思考");
+        }
+
+        // none → 关闭 + 不留预算
+        let (level, cfg) = ExtendedThinkingConfig::from_level_str("none")
+            .unwrap()
+            .expect("none 是显式档位（关闭）");
+        assert_eq!(level, EffortLevel::None);
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.budget_tokens, None, "none 档不得残留预算");
+
+        // 非法值 → Err，且报错里带可选清单
+        let err = ExtendedThinkingConfig::from_level_str("疯狂").unwrap_err();
+        assert!(err.contains("无效思考级别"), "{err}");
+        assert!(err.contains("auto"), "报错应提示 auto 选项: {err}");
     }
 
     #[test]

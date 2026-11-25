@@ -803,7 +803,7 @@ async fn main_inner() -> anyhow::Result<()> {
     if cli.tui {
         // 互斥参数显式告警：以下参数的处理在 TUI 分支 return 之后，TUI 模式下
         // 不生效——静默忽略会让用户以为参数已起作用（--resume 进了空会话、
-        // -m 消息被丢弃、--effort 没应用）。--max-iterations 已传入 run_tui，不再告警。
+        // -m 消息被丢弃）。--max-iterations / --effort 已传入，不再告警。
         let mut ignored: Vec<&str> = Vec::new();
         if cli.resume.is_some() {
             ignored.push("--resume <id>（TUI 暂不支持会话恢复）");
@@ -811,11 +811,20 @@ async fn main_inner() -> anyhow::Result<()> {
         if cli.message.is_some() {
             ignored.push("-m <消息>（TUI 暂不支持启动即发送，进入界面后手动输入）");
         }
-        if cli.effort.is_some() {
-            ignored.push("--effort（TUI 暂不读取该参数）");
-        }
         for hint in &ignored {
             eprintln!("⚠️  TUI 模式忽略参数：{hint}");
+        }
+        // `--effort` 在 TUI 下不再是「忽略参数」：映射到 agent_effort_level 后
+        // 随 config 进引擎，由 `effective_reasoning_effort` 换算成 reasoning_effort
+        //（Fast→Low / Normal→Medium / High→High / Ultra→Xhigh，此处 high 与 xhigh
+        // 都落 High 档，与 REPL/headless 分支同一套映射，避免三处口径漂移）。
+        if let Some(ref effort) = cli.effort {
+            config.agent.agent_effort_level = match effort.to_lowercase().as_str() {
+                "fast" => AgentEffortLevel::Fast,
+                "high" | "xhigh" | "x-high" => AgentEffortLevel::High,
+                "ultra" => AgentEffortLevel::Ultra,
+                _ => AgentEffortLevel::Normal,
+            };
         }
         // 引擎归一 B4：TUI 不再把 router 折成单 provider。bound provider 仍按
         // 显式前缀解析一份给 App 做能力探测/标题栏展示，但完整 router 一并交给

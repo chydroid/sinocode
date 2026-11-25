@@ -78,8 +78,6 @@ type SettingKey =
   | "theme"
   | "language"
   | "project_root"
-  | "extended_thinking_enabled"
-  | "thinking_effort_level"
   | "auto_lint_after_edit"
   | "auto_test_after_edit"
   | "auto_commit_after_task"
@@ -3491,39 +3489,6 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                 ))}
               </select>
             </SettingField>
-
-            <SettingField
-              label="扩展思考"
-              description="启用模型的深度思考能力（需模型支持，如 Claude 3.5 Sonnet/Opus、DeepSeek-R1）"
-              saving={savingKey === "extended_thinking_enabled"}
-              saved={savedKey === "extended_thinking_enabled"}
-            >
-              <ToggleSwitch
-                checked={config.extended_thinking_enabled ?? false}
-                onChange={(v) => updateConfig("extended_thinking_enabled", v)}
-                label="扩展思考"
-              />
-            </SettingField>
-
-            {(config.extended_thinking_enabled ?? false) && (
-              <SettingField
-                label="思考深度"
-                description="思考预算级别：低（4K tokens）/ 中（10K）/ 高（32K）/ 极高（64K，Opus 专用）"
-                saving={savingKey === "thinking_effort_level"}
-                saved={savedKey === "thinking_effort_level"}
-              >
-                <select
-                  value={config.thinking_effort_level ?? "medium"}
-                  onChange={(e) => updateConfig("thinking_effort_level", e.target.value)}
-                  className="input w-full"
-                >
-                  <option value="low">低 - 快速响应（4K tokens）</option>
-                  <option value="medium">中 - 平衡（10K tokens）</option>
-                  <option value="high">高 - 深度（32K tokens）</option>
-                  <option value="xhigh">极高 - 最深度（64K tokens，Opus 专用）</option>
-                </select>
-              </SettingField>
-            )}
 
             <SettingField
               label={t("settings.agent.auto_lint")}

@@ -82,7 +82,9 @@ export interface AppConfig {
   thinking_only_timeout_secs?: number;
   no_content_wall_clock_timeout_secs?: number;
   base_url?: string;
+  /** v1.0.597：设置页开关已移除，仅作只读回显 */
   extended_thinking_enabled?: boolean;
+  /** v1.0.597：设置页下拉已移除，改为按任务难度自动定档；仅回显当前档位 */
   thinking_effort_level?: string;
   auto_lint_after_edit?: boolean;
   auto_test_after_edit?: boolean;

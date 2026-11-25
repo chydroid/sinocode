@@ -920,7 +920,10 @@ async fn think_action(
 }
 
 /// 写入推理强度：唯一写入口仍是 `effort::set_effort_level`（含落盘与预算换算），
-/// 这里只负责回显并通知状态栏重新读取，避免第二套持久化。
+/// 这里只负责回显，避免第二套持久化。
+///
+/// v1.0.597：状态栏的「思考」控件已移除，不再需要 `effort-changed` 回读通知；
+/// 事件仍保留（其它订阅方可能依赖），但前端不再有监听者。
 async fn apply_effort(
     state: tauri::State<'_, Arc<AppState>>,
     app: &tauri::AppHandle,
@@ -933,13 +936,15 @@ async fn apply_effort(
             emit_system_event(
                 app,
                 session_id,
-                format!("🧠 推理强度已设为 {display}，下一条消息生效（状态栏「思考」同步）。"),
+                format!("🧠 推理强度已设为 {display}，下一条消息生效。"),
             );
         }
         Err(e) => emit_system_event(
             app,
             session_id,
-            format!("❌ {e}\nGUI 的档位与状态栏一致：none / low / medium / high / xhigh。"),
+            format!(
+                "❌ {e}。可选档位：auto（按任务难度自动）/ none / low / medium / high / xhigh。"
+            ),
         ),
     }
     Outcome::Handled

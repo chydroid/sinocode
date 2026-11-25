@@ -279,18 +279,29 @@ pub(crate) fn handle_config(action: Option<ConfigAction>, quiet: bool) -> anyhow
                     })?;
                 }
                 "agent.thinking_effort_level" => {
-                    config.agent.extended_thinking.effort_level =
-                        match value.to_lowercase().as_str() {
-                            "none" => sinocode_models::types::EffortLevel::None,
-                            "low" => sinocode_models::types::EffortLevel::Low,
-                            "medium" => sinocode_models::types::EffortLevel::Medium,
-                            "high" => sinocode_models::types::EffortLevel::High,
-                            "xhigh" => sinocode_models::types::EffortLevel::XHigh,
-                            _ => anyhow::bail!(
-                                "无效思考级别: {}（可选 none|low|medium|high|xhigh）",
-                                value
-                            ),
-                        };
+                    // v1.0.597：`auto` 清除显式定档，回到按任务难度自动定档；
+                    // 显式档位必须**同时写派生预算**——`AgentLoop::effective_thinking_level`
+                    // 用 `budget_tokens.is_some()` 区分「显式定档」与「未定档」，
+                    // 只写档位不写预算会让这次设置被自动定档静默覆盖。
+                    // 语义与 GUI `set_config` 共用 `ExtendedThinkingConfig::from_level_str`，
+                    // 避免两处各写一份而漂移。
+                    // 注意：不能在此提前 `return`——`save_to` 在本 match 之后统一
+                    // 执行，提前返回会导致这次修改不落盘。
+                    match sinocode_models::types::ExtendedThinkingConfig::from_level_str(&value) {
+                        Ok(None) => {
+                            // auto：只清预算即可，档位回到默认中档
+                            config.agent.extended_thinking.enabled = true;
+                            config.agent.extended_thinking.budget_tokens = None;
+                            config.agent.extended_thinking.effort_level =
+                                sinocode_models::types::EffortLevel::Medium;
+                        }
+                        Ok(Some((level, cfg))) => {
+                            config.agent.extended_thinking.enabled = cfg.enabled;
+                            config.agent.extended_thinking.budget_tokens = cfg.budget_tokens;
+                            config.agent.extended_thinking.effort_level = level;
+                        }
+                        Err(e) => anyhow::bail!("{e}"),
+                    }
                 }
                 "agent.show_international_models" => {
                     config.agent.show_international_models = value == "true";

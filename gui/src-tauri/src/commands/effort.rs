@@ -9,12 +9,40 @@ use sinocode_models::types::EffortLevel;
 use crate::AppState;
 
 /// 设置思考级别
+///
+/// v1.0.597：GUI 设置页与状态栏的「思考」控件已移除，思考强度改为**按任务难度
+/// 自动定档**（`AgentLoop::effective_thinking_level`）。本命令保留为手动覆盖入口，
+/// 并新增 `auto` 档用于**解除**显式定档、回到自动定档。
+///
+/// 显式定档与自动定档的区分靠 `budget_tokens`：有值 = 显式（走本命令或
+/// `set_effort_level` 都会同步写入派生预算）；`None` = 未定档，按任务难度决定。
 #[tauri::command]
 pub(crate) async fn set_effort_level(
     state: tauri::State<'_, Arc<AppState>>,
     level: String,
 ) -> Result<String, String> {
-    let effort = match level.to_lowercase().as_str() {
+    let lowered = level.to_lowercase();
+
+    // `auto`：清除显式定档，恢复按任务难度自动定档。
+    if matches!(lowered.as_str(), "auto" | "default" | "reset") {
+        if let Err(e) = state
+            .mutate_config(|config| {
+                config.agent.extended_thinking.enabled = true;
+                config.agent.extended_thinking.effort_level = EffortLevel::Medium;
+                config.agent.extended_thinking.budget_tokens = None;
+                Ok(())
+            })
+            .await
+        {
+            tracing::warn!("思考档位恢复自动失败: {}", e);
+            return Err(format!("保存失败: {e}"));
+        }
+        // 运行时状态栏已移除该控件，但保留 effort_level 同步以兼容其它读取方。
+        *state.effort_level.write().await = EffortLevel::Medium;
+        return Ok("auto".to_string());
+    }
+
+    let effort = match lowered.as_str() {
         "none" | "off" | "no" => EffortLevel::None,
         "low" => EffortLevel::Low,
         "medium" | "med" => EffortLevel::Medium,
@@ -22,7 +50,7 @@ pub(crate) async fn set_effort_level(
         "xhigh" | "x-high" | "x_high" | "extreme" => EffortLevel::XHigh,
         _ => {
             return Err(format!(
-                "未知思考级别: {}。可选: none, low, medium, high, xhigh",
+                "未知思考级别: {}。可选: auto, none, low, medium, high, xhigh",
                 level
             ))
         }

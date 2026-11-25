@@ -1484,17 +1484,17 @@ pub(crate) async fn set_config(
             "extended_thinking_enabled" => {
                 config.agent.extended_thinking.enabled =
                     value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
-                // 启用时自动设置默认 budget
-                if config.agent.extended_thinking.enabled
-                    && config.agent.extended_thinking.budget_tokens.is_none()
-                {
-                    config.agent.extended_thinking.budget_tokens = Some(
-                        sinocode_models::types::ExtendedThinkingConfig::default_budget_for_level(
-                            &config.agent.extended_thinking.effort_level,
-                        ),
-                    );
+                // v1.0.597：**不再**在这里写入 `budget_tokens`。
+                // `AgentLoop::effective_thinking_level` 用 `budget_tokens.is_some()`
+                // 区分「显式定档」与「未定档，按任务难度自动定档」；仅拨动开关
+                // 不应顺手把档位钉成固定值，否则自动定档从此失效。
+                // 关闭时清空档位与预算，避免残留值在下次开启时被当成显式定档。
+                if !config.agent.extended_thinking.enabled {
+                    config.agent.extended_thinking.effort_level =
+                        sinocode_models::types::EffortLevel::Medium;
+                    config.agent.extended_thinking.budget_tokens = None;
                 }
-                // v1.0.410：同步状态栏运行时级别，避免下一轮发消息被旧值覆盖
+                // v1.0.410：同步运行时级别（状态栏控件已移除，保留给其它读取方）
                 let synced = if config.agent.extended_thinking.enabled {
                     config.agent.extended_thinking.effort_level.clone()
                 } else {
@@ -1503,24 +1503,23 @@ pub(crate) async fn set_config(
                 *state.effort_level.write().await = synced;
             }
             "thinking_effort_level" => {
-                config.agent.extended_thinking.effort_level = match value.to_lowercase().as_str() {
-                    "none" => sinocode_models::types::EffortLevel::None,
-                    "low" => sinocode_models::types::EffortLevel::Low,
-                    "medium" => sinocode_models::types::EffortLevel::Medium,
-                    "high" => sinocode_models::types::EffortLevel::High,
-                    "xhigh" => sinocode_models::types::EffortLevel::XHigh,
-                    _ => return Err(format!("无效的思考级别: {}", value)),
-                };
-                // 同步更新 budget_tokens 为该级别的默认值
-                config.agent.extended_thinking.budget_tokens = Some(
-                    sinocode_models::types::ExtendedThinkingConfig::default_budget_for_level(
-                        &config.agent.extended_thinking.effort_level,
-                    ),
-                );
-                // v1.0.410：显式选择具体深度即视为开启思考（None 关闭）
-                config.agent.extended_thinking.enabled =
-                    config.agent.extended_thinking.effort_level
-                        != sinocode_models::types::EffortLevel::None;
+                // v1.0.597：`auto` 清除显式定档，恢复按任务难度自动定档。
+                // 档位/预算语义与 CLI `/config set` 共用
+                // `ExtendedThinkingConfig::from_level_str`，避免两处漂移。
+                use sinocode_models::types::{EffortLevel, ExtendedThinkingConfig};
+                match ExtendedThinkingConfig::from_level_str(&value)? {
+                    None => {
+                        // auto：清预算即「未定档」，档位回默认中档
+                        config.agent.extended_thinking.enabled = true;
+                        config.agent.extended_thinking.budget_tokens = None;
+                        config.agent.extended_thinking.effort_level = EffortLevel::Medium;
+                    }
+                    Some((level, cfg)) => {
+                        config.agent.extended_thinking.enabled = cfg.enabled;
+                        config.agent.extended_thinking.budget_tokens = cfg.budget_tokens;
+                        config.agent.extended_thinking.effort_level = level;
+                    }
+                }
                 *state.effort_level.write().await =
                     config.agent.extended_thinking.effort_level.clone();
             }

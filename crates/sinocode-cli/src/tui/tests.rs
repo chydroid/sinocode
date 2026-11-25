@@ -3747,6 +3747,32 @@ fn think_sets_reasoning_effort_for_next_turn() {
     assert_eq!(app.reasoning_effort, Some(ReasoningEffort::Xhigh));
 }
 
+/// v1.0.596：`/think auto` 必须能撤回覆盖。
+///
+/// 覆盖值随 `AgentLoopConfig` 进引擎，没有这个出口就无法回到
+/// `agent_effort_level` 的四档映射；`/reload` 也不再隐式清空它。
+#[test]
+fn think_auto_clears_override() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    assert!(app.handle_tui_slash("/think high", &tx));
+    assert_eq!(app.reasoning_effort, Some(ReasoningEffort::High));
+
+    for alias in ["auto", "default", "reset"] {
+        assert!(app.handle_tui_slash(&format!("/think {alias}"), &tx));
+        let text = app.messages.last().unwrap().content.as_text().to_string();
+        assert!(
+            text.contains("覆盖已清除"),
+            "/think {alias} 应清除覆盖: {text}"
+        );
+        assert_eq!(
+            app.reasoning_effort, None,
+            "/think {alias} 后应回到未覆盖状态"
+        );
+    }
+}
+
 #[test]
 fn tab_completion_knows_new_session_commands() {
     let mut app = test_app();

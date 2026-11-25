@@ -905,16 +905,26 @@ impl App {
             let current = self
                 .reasoning_effort
                 .map(|effort| effort.as_str())
-                .unwrap_or("(跟随 provider 默认)");
+                .unwrap_or("(跟随 agent_effort_level 默认)");
             self.push_notice(&format!(
-                "当前推理强度：{current}\n用法：/think <none|minimal|low|medium|high|xhigh|max>\n快捷：/fast /normal /high /ultra"
+                "当前推理强度：{current}\n用法：/think <auto|none|minimal|low|medium|high|xhigh|max>\n快捷：/fast /normal /high /ultra\n说明：auto 清除覆盖，回到 agent.agent_effort_level 的四档映射。"
             ));
+            return;
+        }
+        // auto/default 清除显式覆盖：回到 config 里的 agent_effort_level 映射。
+        // 需要这个出口是因为覆盖值随 config 进引擎，没有它就没法「撤回」。
+        if matches!(level.to_lowercase().as_str(), "auto" | "default" | "reset") {
+            self.reasoning_effort = None;
+            self.push_notice(
+                "推理强度覆盖已清除，跟随 agent.agent_effort_level 映射（fast→low / normal→medium / high→high / ultra→xhigh），下一条消息生效。",
+            );
             return;
         }
         match ReasoningEffort::from_str(level) {
             Some(effort) => self.set_effort(effort, level),
-            None => self
-                .push_notice("未知推理强度。可选：none、minimal、low、medium、high、xhigh、max。"),
+            None => self.push_notice(
+                "未知推理强度。可选：auto、none、minimal、low、medium、high、xhigh、max。",
+            ),
         }
     }
 
@@ -1961,8 +1971,11 @@ impl App {
         self.context_window = cfg.general.context_window;
         self.plan_mode = cfg.agent.plan_mode;
         self.config = cfg.clone();
-        // 推理强度：仅在配置里显式声明了 effort 时跟随
-        self.reasoning_effort = None;
+        // 推理强度覆盖（`/think` 设置）不随配置重载清除。
+        // 配置里没有 reasoning-effort 的键（只有 `agent.thinking_effort_level` 走
+        // 扩展思考预算，与 `reasoning_effort` 是两条通道），故重载时没有可跟随的
+        // 值；此前这里无条件置 `None`，等于用户 `reload` 一次就丢掉刚设的强度。
+        // 需要回到 `agent_effort_level` 四档映射时，用 `/think auto` 显式清除。
         // 权限/沙箱规则已在各自命令里直接落盘，这里只刷新引用
     }
 

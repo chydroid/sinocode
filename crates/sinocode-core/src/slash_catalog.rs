@@ -342,8 +342,8 @@ pub const COMMANDS: &[CommandSpec] = &[
         "think",
         &["thinking"],
         Category::Model,
-        "查看/设置推理强度（none|minimal|low|medium|high|xhigh|max）",
-        "think [级别]",
+        "查看/设置推理强度（auto|none|minimal|low|medium|high|xhigh|max）",
+        "think [级别|auto]",
         CommandKind::Local,
     ),
     cmd(
