@@ -304,8 +304,8 @@ pub(crate) fn animation_grid(frame: usize) -> Grid {
         };
         let revealed_set: std::collections::HashSet<usize> =
             TILE_ORDER[..revealed].iter().copied().collect();
-        for y in 0..HEIGHT {
-            for x in 0..WIDTH {
+        for (y, row) in grid.iter_mut().enumerate() {
+            for (x, cell) in row.iter_mut().enumerate() {
                 let tile = (y / TILE) * TILES_X + (x / TILE);
                 if !revealed_set.contains(&tile) {
                     // 确定性伪随机：同一 (x, y, frame) 永远同一结果；相邻帧
@@ -314,7 +314,7 @@ pub(crate) fn animation_grid(frame: usize) -> Grid {
                         .wrapping_mul(37)
                         .wrapping_add(y.wrapping_mul(101))
                         .wrapping_add(frame.wrapping_mul(13));
-                    grid[y][x] = if (h >> 2) & 1 == 0 { b'E' } else { b'M' };
+                    *cell = if (h >> 2) & 1 == 0 { b'E' } else { b'M' };
                 }
             }
         }
