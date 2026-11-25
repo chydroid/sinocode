@@ -570,8 +570,8 @@ $contracts = @(
         note = '审批审计对：guard 在派发给应答者前先落 asked（崩溃后只剩这条即为未决证据）'
     },
     @{
-        id = 'approval-policy-never'; needle = 'ApprovalPolicy::Never =>'; minFiles = 1
-        note = '审批 fail-closed：无应答者时 Never 必须直接拒绝，不能回退 check_operation'
+        id = 'approval-policy-never'; needle = 'approval_policy == ApprovalPolicy::Never'; minFiles = 1
+        note = '审批 fail-closed：Never 必须在应答者派发前直接拒绝；旧 needle 指向已删除的 !has_notifier() 分支 match 臂'
     },
     @{
         id = 'attachment-store-consumer'; needle = 'store_image('; minFiles = 2
@@ -604,6 +604,18 @@ $contracts = @(
     @{
         id = 'goal-tool-registry'; needle = 'register_goal_tools'; minHits = 2
         note = '目标工具：registry 定义 + register_builtin_tools 调用；缺调用则模型看不到 3 个工具'
+    },
+    @{
+        id = 'job-kill-keeps-finished'; needle = 'let (already_finished, exit_code, running_handle)'; minFiles = 1
+        note = 'job_kill 必须先 try_wait 刷新并保留已结束句柄；否则误杀已退出作业且 job_output 拿不到输出'
+    },
+    @{
+        id = 'wait-agent-distinguishes-unknown'; needle = 'AgentWaitOutcome::NotActive'; minFiles = 2
+        note = 'wait_agent 必须区分「等到结束」与「id 不在活跃表」：impl_control 返回 + subagent_control 分派；缺一路会报假成功'
+    },
+    @{
+        id = 'session-search-context-before'; needle = 'context_before_for'; minFiles = 1
+        note = '检索结果的 context_before 必须由同会话前驱填充；缺调用该字段永远为 None'
     }
 )
 

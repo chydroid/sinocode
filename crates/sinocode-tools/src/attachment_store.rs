@@ -101,7 +101,26 @@ impl AttachmentStore {
         let id = Self::id_for(base64_data);
         std::fs::create_dir_all(&self.dir)?;
         let path = self.path_for(&id);
-        if !path.exists() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = self
+            .dir
+            .join(format!("{id}.{}.{nanos}.tmp", std::process::id()));
+
+        if path.exists() {
+            // 去重命中也要刷新 mtime：`prune_to` 按 `modified()` 淘汰最旧的
+            // 文件。早期卸载、仍被占位符引用的图片若因去重而永远保留旧 mtime，
+            // 会在约 512 张新图后被优先裁掉，违背「压缩/导出后仍可取回」。
+            // 重写原字节（不换 media_type，保持首次写入者的口径）即可刷新 mtime。
+            let bytes = std::fs::read(&path)?;
+            std::fs::write(&tmp, &bytes)?;
+            if let Err(e) = std::fs::rename(&tmp, &path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(AttachmentError::Io(e));
+            }
+        } else {
             let payload = serde_json::json!({
                 "media_type": media_type,
                 "data": base64_data,
@@ -109,13 +128,6 @@ impl AttachmentStore {
             // 先写临时文件再 rename，避免进程中断留下半截 JSON。
             // 临时名带 pid + 纳秒，避免两个进程/线程同时卸载同一张图时互相覆盖；
             // rename 撞上「目标已存在」说明另一路已完成，按成功处理（内容寻址，内容相同）。
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let tmp = self
-                .dir
-                .join(format!("{id}.{}.{nanos}.tmp", std::process::id()));
             std::fs::write(&tmp, serde_json::to_vec(&payload).unwrap_or_default())?;
             if let Err(e) = std::fs::rename(&tmp, &path) {
                 let _ = std::fs::remove_file(&tmp);
@@ -232,6 +244,40 @@ mod tests {
         assert_eq!(a, b, "同内容必须得到同一 id");
         let count = std::fs::read_dir(&dir).unwrap().count();
         assert_eq!(count, 1, "同内容只应落一个文件");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 去重命中必须刷新 mtime：`prune_to` 按 modified() 淘汰最旧的文件。
+    /// 早期卸载、仍被占位符引用的图片若因去重而永远保留旧 mtime，
+    /// 会在约 512 张新图后被优先裁掉，违背「压缩/导出后仍可取回」。
+    #[test]
+    fn dedup_refreshes_mtime_so_referenced_image_survives_prune() {
+        let dir = temp_dir();
+        let store = AttachmentStore::with_dir(&dir);
+
+        let pinned = store.store_image("image/png", "UElOTkVE").unwrap();
+        let pinned_path = dir.join(format!("{pinned}.json"));
+
+        // 先攒到上限（不触发裁剪），此时 pinned 是最旧的
+        for i in 0..(DEFAULT_MAX_FILES - 1) {
+            store.store_image("image/png", &format!("NEW{i}")).unwrap();
+        }
+
+        // 重新卸载同一张图（去重命中）→ 应变成最近修改
+        store.store_image("image/png", "UElOTkVE").unwrap();
+        let refreshed = std::fs::metadata(&pinned_path).unwrap().modified().unwrap();
+
+        // 再塞 2 张新图触发裁剪（总数 514 > 512）
+        for i in 0..2 {
+            store.store_image("image/png", &format!("TAIL{i}")).unwrap();
+        }
+
+        assert!(
+            store.load_image(&pinned).is_ok(),
+            "仍被占位符引用的图片不应被裁剪掉（去重命中应刷新 mtime）"
+        );
+        let final_mtime = std::fs::metadata(&pinned_path).unwrap().modified().unwrap();
+        assert!(final_mtime >= refreshed, "裁剪不应改动保留下来的文件");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

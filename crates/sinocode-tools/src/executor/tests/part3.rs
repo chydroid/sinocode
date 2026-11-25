@@ -2665,6 +2665,53 @@ async fn background_process_apis_reject_bad_input() {
     let _ = ex.check_background_process(u64::MAX).await;
 }
 
+/// v1.0.596 回归：`job_kill` 对「已退出但未被 check/list 轮询过」的作业不能误杀，
+/// 也不能删掉作业记录——否则 60s 保留期内的 `job_output(id)` 直接失败。
+#[tokio::test]
+async fn kill_finished_but_unpolled_job_keeps_output() {
+    let temp = TempDir::new().unwrap();
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), test_context(temp.path()));
+
+    let marker = temp.path().join("jobkill-done.marker");
+    let command = format!("echo done > \"{}\"", marker.to_string_lossy());
+    let launch = ex
+        .spawn_background_process(&command, temp.path())
+        .await
+        .expect("启动后台命令应成功");
+    let id = launch.id;
+
+    // 等命令真正跑完，但**不**调用 check/list——那两处会刷新 finished，
+    // 掩盖本 bug。用落盘标记判断，再留一点时间让子进程退出。
+    for _ in 0..100 {
+        if marker.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(marker.exists(), "后台命令应在 10s 内写出标记");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let killed = ex.kill_background_process(id).await.expect("kill 应成功");
+    assert!(
+        killed.contains("已结束") && killed.contains("退出码"),
+        "已退出作业应返回退出码而不是「已终止」，实际: {}",
+        killed
+    );
+
+    // 关键：作业记录仍在表里，输出仍可读
+    let info = ex
+        .check_background_process(id)
+        .await
+        .expect("kill 不应删除已结束作业的记录");
+    assert!(!info.running, "作业应处于已结束状态");
+    assert_eq!(info.exit_code, Some(0), "退出码应为 0");
+    assert!(
+        info.stdout.contains("done") || info.stdout.is_empty(),
+        "作业记录应仍可读（stdout 因重定向可能为空），实际: {:?}",
+        info.stdout
+    );
+}
+
 // ══════════════════════════════════════════════════════════════════
 // v1.0.505：审批门与授权落地
 //

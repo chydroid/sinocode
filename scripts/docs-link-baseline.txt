@@ -1,6 +1,13 @@
 # 文档坏链基线（冻结历史，只能缩小）
-# 格式：<markdown 文件>|<原始链接目标>；匹配时不含行号。
+# 格式：<文件>|<原始链接目标>；匹配时不含行号。
 # 重新生成：pwsh ./scripts/check-docs.ps1 -WriteBaseline
+#
+# 以下 4 条来自源码注释门禁的第二遍扫描（*.rs 里的 docs/*.md 引用）：
+# 都是「示例路径」或「其它项目的文档」，不是本仓契约文档，故不要求存在。
+crates/sinocode-core/src/agent/step_prompt.rs|docs/guide.md
+crates/sinocode-core/src/context/mod.rs|docs/guide.md
+crates/sinocode-tools/src/file_mutation_queue.rs|docs/notes.md
+gui/src-tauri/src/commands/chat.rs|docs/performance/streaming-tool-input-backpressure.md
 
 CHANGELOG.md|crates/cncoder-codegraph/src/background_indexer.rs
 CHANGELOG.md|crates/cncoder-codegraph/src/db/mod.rs

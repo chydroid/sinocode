@@ -82,16 +82,52 @@ impl SandboxGuard {
     ///
     /// 审批流程设计，整合 ActionTier 分级和 PermissionRequest 通知：
     /// 1. 先进行硬性安全检查（危险命令、黑名单、路径越界等），任何拒绝直接终止
-    /// 2. 硬性检查通过后，调用 `classify_action` 推导 ActionTier：
+    /// 2. `approval_policy=never`：在派发应答者之前确定性拒绝所有需审批操作（权威策略）
+    /// 3. 硬性检查通过后，调用 `classify_action` 推导 ActionTier：
     ///    - `AutoAllowed`：白名单内或低风险自动放行，记录审计 tier=AutoAllowed
     ///    - `RequiresPermission` 且已注入 notifier：构造 PermissionRequest 请求用户审批，
     ///      审计 tier=RequiresPermission 并关联 permission_request_id
     ///    - `RequiresPermission` 但未注入 notifier：回退到 check_operation 的结果
     ///      （保持向后兼容，避免未集成审批 UI 的调用方行为回退）
-    /// 3. 所有路径均记录审计日志，便于后续审计分析
+    /// 4. 所有路径均记录审计日志，便于后续审计分析
     pub async fn guard_operation(&mut self, request: OperationRequest) -> SandboxResult<()> {
         // 1. 先进行硬性安全检查（危险命令、黑名单、路径越界等）
         let check_result = self.permission_manager.check_operation(&request);
+
+        // approval_policy=never 是权威策略：必须在任何应答者派发之前确定性拒绝
+        // 所有需要审批的操作（对照 DSH 的审批子系统文档：never 先于 waterfall
+        // 派发生效，后注册的 answerer 也绕不过）。此前 never 只在
+        // `!has_notifier()` 分支里检查，GUI/CLI 注入 notifier 后会被完全忽略。
+        // 边界：AutoAllowed 与不可询问的硬拒（破坏性命令/受保护文件）保持原语义。
+        if self.config.approval_policy == ApprovalPolicy::Never {
+            let would_ask = if check_result.is_allowed() {
+                self.permission_manager.classify_action(&request) == ActionTier::RequiresPermission
+            } else {
+                // 硬性拒绝里只有「可询问命令」会进入审批链路；破坏性命令等不可询问。
+                matches!(request.operation, OperationType::CommandExecute)
+                    && !self
+                        .permission_manager
+                        .is_destructive_command(&request.target)
+            };
+            if would_ask {
+                let reason = "approval_policy=never：该操作需要审批，按策略确定性拒绝".to_string();
+                let entry = AuditLogger::create_entry_with_tier(
+                    request.operation.clone(),
+                    request.target.clone(),
+                    request.risk_level.clone(),
+                    ApprovalResult::Denied {
+                        reason: reason.clone(),
+                    },
+                    Some(reason.clone()),
+                    Some(ActionTier::RequiresPermission),
+                    None,
+                )
+                .with_phase(ApprovalPhase::Decided)
+                .with_decided_by("policy.never");
+                self.audit_logger.log(entry).await;
+                return Err(SandboxError::PermissionDenied(reason));
+            }
+        }
 
         // 2. 硬性检查拒绝：区分"不可覆盖的破坏性命令"与"权限不足但可询问"两类。
         //    破坏性命令（rm -rf /、format、黑名单等）直接硬拒、绝不弹窗；
@@ -180,38 +216,25 @@ impl SandboxGuard {
                 // 检查是否注入了 notifier
                 // 未注入时按 approval_policy 决定：Ask 兼容回退，Never fail-closed
                 if !self.permission_manager.has_notifier() {
-                    match self.config.approval_policy {
-                        ApprovalPolicy::Never => (
-                            ApprovalResult::Denied {
-                                reason: "无可用审批应答者（approval_policy=never），拒绝执行"
-                                    .to_string(),
-                            },
-                            None,
-                            "policy.never",
-                        ),
-                        ApprovalPolicy::Ask => {
-                            // 兼容路径：回退到 check_operation 的结果（已通过硬性检查）
-                            // 若 auto_approve_low_risk 也匹配，标记为 AutoApproved
-                            let result = if self.permission_manager.auto_approve_low_risk(&request)
-                            {
-                                ApprovalResult::AutoApproved
-                            } else {
-                                check_result.clone()
-                            };
-                            let by = if matches!(result, ApprovalResult::AutoApproved) {
-                                "policy.auto_approve_low_risk"
-                            } else {
-                                // 这条路径没有人工参与：显式记成回退，避免审计看起来像"用户批准"
-                                tracing::warn!(
-                                    "无审批应答者，按 check_operation 结果放行 {:?}: {}",
-                                    request.operation,
-                                    request.target
-                                );
-                                "policy.no_answerer_fallback"
-                            };
-                            (result, None, by)
-                        }
-                    }
+                    // 兼容路径：回退到 check_operation 的结果（已通过硬性检查）
+                    // 若 auto_approve_low_risk 也匹配，标记为 AutoApproved
+                    let result = if self.permission_manager.auto_approve_low_risk(&request) {
+                        ApprovalResult::AutoApproved
+                    } else {
+                        check_result.clone()
+                    };
+                    let by = if matches!(result, ApprovalResult::AutoApproved) {
+                        "policy.auto_approve_low_risk"
+                    } else {
+                        // 这条路径没有人工参与：显式记成回退，避免审计看起来像"用户批准"
+                        tracing::warn!(
+                            "无审批应答者，按 check_operation 结果放行 {:?}: {}",
+                            request.operation,
+                            request.target
+                        );
+                        "policy.no_answerer_fallback"
+                    };
+                    (result, None, by)
                 } else {
                     // 已注入 notifier：构造 PermissionRequest 并通过 notifier 请求用户审批
                     let action_desc = format!("{:?}: {}", request.operation, request.target);
@@ -825,6 +848,47 @@ mod tests {
         let entry = decided(entries);
         assert_eq!(entry.action_tier, Some(ActionTier::RequiresPermission));
         assert!(matches!(entry.result, ApprovalResult::Denied { .. }));
+        assert_eq!(entry.decided_by.as_deref(), Some("policy.never"));
+        assert_eq!(entry.approval_phase, Some(ApprovalPhase::Decided));
+    }
+
+    /// DSH 语义对齐：`never` 必须先于应答者派发生效——即使 GUI/CLI 已注入
+    /// notifier，也绝不能弹审批。旧实现只在 `!has_notifier()` 分支检查 never，
+    /// 注入 notifier 后策略被完全忽略（不是 fail-closed）。
+    #[tokio::test]
+    async fn test_guard_never_policy_beats_injected_notifier() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config();
+        config.approval_policy = ApprovalPolicy::Never;
+        let mut guard = SandboxGuard::with_log_dir(config, dir.path().to_path_buf());
+
+        let called = Arc::new(AtomicBool::new(false));
+        let called_clone = Arc::clone(&called);
+        let notifier: crate::permission::PermissionNotifier = Box::new(move |_req| {
+            called_clone.store(true, Ordering::SeqCst);
+            // 即便应答者返回批准也不该被派发
+            Box::pin(async move { PermissionResult::Approved { message: None } })
+        });
+        guard.permissions_mut().set_notifier(notifier);
+
+        let request = OperationRequest::new(
+            OperationType::CommandExecute,
+            "cargo build".to_string(),
+            RiskLevel::High,
+        );
+        let result = guard.guard_operation(request).await;
+        assert!(result.is_err(), "never 策略下即使有 notifier 也必须拒绝");
+        assert!(
+            !called.load(Ordering::SeqCst),
+            "never 策略下 notifier 绝不能被调用"
+        );
+
+        let entries = guard.audit_log().entries();
+        assert_eq!(entries.len(), 1, "只应有一条 decided 审计，不应有 asked");
+        let entry = decided(entries);
         assert_eq!(entry.decided_by.as_deref(), Some("policy.never"));
         assert_eq!(entry.approval_phase, Some(ApprovalPhase::Decided));
     }

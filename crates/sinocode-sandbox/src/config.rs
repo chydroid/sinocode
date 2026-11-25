@@ -7,12 +7,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-/// 无应答者时的审批策略
+/// 审批策略
 ///
-/// 与 DSH 的 `ApprovalPolicy` 语义对齐：`ask` 走应答者链路，`never` 在没有任何
-/// 应答者时**确定性地拒绝**，避免无人值守环境静默放行需要审批的操作。
+/// 与 DSH 的 `ApprovalPolicy` 语义对齐：`ask` 走应答者链路，`never` 在**派发
+/// 应答者之前**确定性地拒绝所有需要审批的操作——即使 GUI/CLI 已注入 notifier
+/// 也不会弹窗。这样无人值守环境不会静默放行，交互环境也不会绕过显式策略。
 ///
-/// 默认 `Ask`，保持既有行为不变；切换为 `Never` 会改变 headless/CI 的行为，
+/// 默认 `Ask`，保持既有行为不变；切换为 `Never` 会改变 GUI/CLI/headless 的行为，
 /// 因此需要显式开启（配置字段或 `SINOCODE_APPROVAL_POLICY=never`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -20,7 +21,7 @@ pub enum ApprovalPolicy {
     /// 交给应答者；无应答者时按既有策略回退（兼容）
     #[default]
     Ask,
-    /// 无应答者时直接拒绝（fail-closed）
+    /// 不询问任何应答者，所有需审批的操作直接拒绝（fail-closed，权威策略）
     Never,
 }
 

@@ -13,6 +13,7 @@
 // 因为 SubagentManager 只存在于 core，tools crate 拿不到它。
 
 use super::*;
+use crate::subagent::AgentWaitOutcome;
 use sinocode_tools::error::ToolResult;
 use sinocode_tools::types::ToolExecutionResult;
 use std::time::Duration;
@@ -92,10 +93,27 @@ impl AgentLoop {
                     .wait_for_agent(id, Duration::from_secs(timeout_secs))
                     .await
                 {
-                    Ok(()) => Ok(ToolExecutionResult::success(
+                    Ok(AgentWaitOutcome::Finished) => Ok(ToolExecutionResult::success(
                         tool_name,
-                        format!("子代理 {id} 已结束（或从未在活跃表中）。"),
+                        format!("子代理 {id} 已结束。"),
                     )),
+                    Ok(AgentWaitOutcome::NotActive) => {
+                        // 不能报「已结束」：id 拼错 / Fork 模式 / 早已清理时
+                        // 模型会基于假前提继续。给出当前活跃 id 让它自我纠正。
+                        let live: Vec<String> = manager
+                            .list_active()
+                            .await
+                            .into_iter()
+                            .map(|a| a.id)
+                            .collect();
+                        Ok(ToolExecutionResult::failure(
+                            tool_name,
+                            format!(
+                                "子代理 {id} 不在活跃表中（可能 id 有误、已结束被清理，或使用 Fork 模式）。当前活跃 id: {:?}；可用 list_agents 确认。",
+                                live
+                            ),
+                        ))
+                    }
                     Err(e) => Ok(ToolExecutionResult::failure(tool_name, e.to_string())),
                 }
             }

@@ -1,11 +1,12 @@
 # =============================================================================
-# SinoCode 文档门禁 —— Markdown 相对链接存在性
+# SinoCode 文档门禁 —— Markdown 相对链接 + 源码 docs/*.md 引用存在性
 # =============================================================================
-# 对照 DSH 的 scripts/verify-md-links.ts：文档里的相对链接一旦指向已删除/
-# 改名的文件，读者点开就是 404，而普通 CI 完全发现不了。
+# 对照 DSH 的 scripts/verify-md-links.ts / verify-doc-refs.ts：文档里的相对链接
+# 一旦指向已删除/改名的文件，读者点开就是 404，源码注释里的契约文档引用同样
+# 会腐化，而普通 CI 完全发现不了。
 #
 # 规则（刻意保守，避免误报）：
-# - 只扫 `git ls-files` 已跟踪的 *.md（新增文件先 git add，否则不参与）；
+# - 只扫 `git ls-files` 已跟踪的 *.md / *.rs（新增文件先 git add，否则不参与）；
 # - 只校验「相对文件链接」：
 #   * 跳过 http(s) / mailto / tel / data / ftp 等带 scheme 的链接；
 #   * 跳过纯锚点（`#section`）与空链接；
@@ -14,7 +15,11 @@
 # - 跳过 ``` / ~~~ 代码块内的内容与行内代码 `...`（示例路径不是真实链接）；
 # - 目录链接（以 / 结尾或无扩展名但目录存在）视为有效。
 #
-# 退出码：0 = 全部通过；1 = 存在坏链（打印文件:行号 + 目标）。
+# - 源码引用只校验「相对仓库根」的 docs/*.md 路径；跳过 URL 里的同名路径；
+#   夹具/示例里的虚构路径用同一 baseline 白名单排除。
+# - 空语料（没有任何已跟踪的 md 或 rs）视为失败——空扫描不能通过门禁。
+#
+# 退出码：0 = 全部通过；1 = 存在坏链或空语料（打印文件:行号 + 目标）。
 # =============================================================================
 
 param(
@@ -34,8 +39,13 @@ Set-Location $repoRoot
 
 $files = git ls-files -- '*.md'
 if (-not $files) {
-    Write-Host "没有找到已跟踪的 Markdown 文件"
-    exit 0
+    Write-Error "没有找到已跟踪的 Markdown 文件——空扫描不能通过门禁"
+    exit 1
+}
+$rsFiles = git ls-files -- '*.rs'
+if (-not $rsFiles) {
+    Write-Error "没有找到已跟踪的 Rust 文件——空扫描不能通过门禁"
+    exit 1
 }
 
 # [text](target) —— 忽略可选 title，target 不跨空白/右括号
@@ -129,13 +139,50 @@ foreach ($file in $files) {
     }
 }
 
-Write-Host ("扫描 {0} 个 Markdown 文件，校验 {1} 条相对链接" -f $files.Count, $checked)
+# ── 第二遍：源码注释/字符串里的 docs/*.md 引用 ──
+# DSH 的 verify-doc-refs.ts 扫 packages/**/*.ts 里的 docs 路径，防止源码悄悄
+# 引用已删除的契约文档。这里同口径：只做「文件存在性」，相对仓库根解析；
+# URL（GitHub blob 链接等）先剔除，避免把网页路径当仓库路径。
+$refPattern = '\bdocs/[A-Za-z0-9._/-]+\.md'
+$refChecked = 0
+foreach ($file in $rsFiles) {
+    $full = Join-Path $repoRoot $file
+    if (-not (Test-Path -LiteralPath $full)) { continue }
+
+    $lineNo = 0
+    foreach ($line in Get-Content -LiteralPath $full -Encoding utf8) {
+        $lineNo++
+        # 只看注释行：夹具字符串/测试输入里的虚构路径不是文档引用。
+        $trimmedLine = $line.TrimStart()
+        if (-not ($trimmedLine.StartsWith('//') -or $trimmedLine.StartsWith('/*') -or $trimmedLine.StartsWith('*'))) {
+            continue
+        }
+        $scanLine = $line -replace 'https?://\S+', ''
+        foreach ($m in [regex]::Matches($scanLine, $refPattern)) {
+            $target = $m.Value
+            $refChecked++
+            $resolved = Join-Path $repoRoot ($target -replace '/', '\')
+            if (-not (Test-Path -LiteralPath $resolved)) {
+                $key = ("{0}|{1}" -f $file, $target)
+                $badKeys.Add($key)
+                if ($baseline.ContainsKey($key)) {
+                    $knownHits[$key] = $true
+                }
+                else {
+                    $failures.Add(("{0}:{1} -> {2}" -f $file, $lineNo, $target))
+                }
+            }
+        }
+    }
+}
+
+Write-Host ("扫描 {0} 个 Markdown 文件（{1} 条相对链接）+ {2} 个 Rust 文件（{3} 条 docs 引用）" -f $files.Count, $checked, $rsFiles.Count, $refChecked)
 
 if ($WriteBaseline) {
     $unique = @($badKeys | Sort-Object -Unique)
     $header = @(
         '# 文档坏链基线（冻结历史，只能缩小）',
-        '# 格式：<markdown 文件>|<原始链接目标>；匹配时不含行号。',
+        '# 格式：<文件>|<原始链接目标>；匹配时不含行号。',
         '# 重新生成：pwsh ./scripts/check-docs.ps1 -WriteBaseline',
         ''
     )

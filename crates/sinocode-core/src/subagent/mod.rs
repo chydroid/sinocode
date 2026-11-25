@@ -1087,6 +1087,7 @@ pub fn general_subagent_toolset() -> Vec<String> {
 }
 
 mod impl_control;
+pub use impl_control::AgentWaitOutcome;
 mod impl_core;
 mod impl_execute;
 mod impl_loop;

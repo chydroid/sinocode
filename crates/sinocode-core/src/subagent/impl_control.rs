@@ -14,6 +14,18 @@
 use super::*;
 use std::time::Duration;
 
+/// `wait_agent` 的结果：区分「真的等到结束」与「id 根本不在活跃表」。
+///
+/// 后者可能是 id 拼错、Fork 模式（父进程没有活通道）、或早已结束被清理。
+/// 不能当成成功，否则模型会基于「子代理已完成」的假前提继续。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentWaitOutcome {
+    /// 调用时 id 在活跃表中，现已结束
+    Finished,
+    /// 调用时 id 不在活跃表中
+    NotActive,
+}
+
 impl SubagentManager {
     /// 注册一个父→子收件箱（仅 Inline 模式调用）
     pub(super) fn register_inbox(&self, id: &str) {
@@ -62,7 +74,23 @@ impl SubagentManager {
     }
 
     /// 等待指定子代理结束（从活跃表消失）或超时。
-    pub async fn wait_for_agent(&self, id: &str, timeout: Duration) -> CoreResult<()> {
+    ///
+    /// v1.0.596 修正：区分「调用时确实在跑、后来结束」与「调用时就不在活跃表」。
+    /// 旧实现对两者都返回 `Ok(())`，模型拼错 id（或 Fork 模式从未入表）时会收到
+    /// 「已结束」的假成功，基于错误前提继续。现在后者返回 `NotActive`，
+    /// 由工具层给出活跃 id 列表，让模型自我纠正。
+    pub async fn wait_for_agent(
+        &self,
+        id: &str,
+        timeout: Duration,
+    ) -> CoreResult<AgentWaitOutcome> {
+        {
+            let agents = self.active_agents.read().await;
+            if !agents.iter().any(|a| a.id == id) {
+                return Ok(AgentWaitOutcome::NotActive);
+            }
+        }
+
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let active = {
@@ -70,7 +98,7 @@ impl SubagentManager {
                 agents.iter().any(|a| a.id == id)
             };
             if !active {
-                return Ok(());
+                return Ok(AgentWaitOutcome::Finished);
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(CoreError::Internal(format!(

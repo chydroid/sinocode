@@ -227,8 +227,8 @@ impl ToolExecutor {
                         ToolExecutionResult::success(
                             "run_command",
                             format!(
-                                "命令已转后台执行 (ID: {})\n使用 check_command 工具查询状态。\n命令: {}",
-                                bg_id, command
+                                "命令已转后台执行 (ID: {})\n用 job_list 查看作业，job_output(id={}) 查询状态与输出。\n命令: {}",
+                                bg_id, bg_id, command
                             ),
                         ),
                         None,
@@ -826,23 +826,65 @@ impl ToolExecutor {
     }
 
     /// 终止后台进程
+    ///
+    /// v1.0.596 修正：先用 `try_wait` 刷新 `finished`（此前只有 `check/list`
+    /// 会刷新），否则「已退出但未被轮询过」的作业会被误判为运行中——既杀不掉
+    /// 进程、回不了退出码，又因提前 `remove` 让 60s 输出保留期内的
+    /// `job_output(id)` 直接失败。已结束的句柄**留在表里**。
     pub async fn kill_background_process(&self, id: u64) -> ToolResult<String> {
-        // 仅在持锁期间从 map 中移除句柄，随即释放锁，
-        // 避免在 kill/wait 期间阻塞所有并发后台进程操作。
-        let mut handle = {
+        // 阶段一：持锁做同步 try_wait 刷新状态。运行中的作业才移除句柄，
+        // 已结束的保留（其输出仍在 60s 保留期内，job_output 要能读到）。
+        let (already_finished, exit_code, running_handle) = {
             let mut processes = self.background_processes.lock().await;
-            processes
-                .remove(&id)
-                .ok_or_else(|| ToolError::Internal(format!("后台进程 {} 不存在", id)))?
+            let Some(handle) = processes.get_mut(&id) else {
+                let mut ids: Vec<u64> = processes.keys().copied().collect();
+                ids.sort_unstable();
+                let live = if ids.is_empty() {
+                    "当前没有任何后台作业。".to_string()
+                } else {
+                    format!("当前存活的作业 ID: {:?}。", ids)
+                };
+                return Err(ToolError::Internal(format!(
+                    "后台进程 {} 不存在。{}请先用 job_list 确认 id。",
+                    id, live
+                )));
+            };
+
+            if !handle.finished {
+                match handle.child.try_wait() {
+                    Ok(Some(status)) => {
+                        handle.finished = true;
+                        handle.finished_at = Some(Instant::now());
+                        handle.exit_code = status.code();
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        warn!("查询后台进程 {} 状态失败: {}", id, e);
+                    }
+                }
+            }
+
+            let finished = handle.finished;
+            let code = handle.exit_code;
+            if finished {
+                (true, code, None)
+            } else {
+                (
+                    false,
+                    None,
+                    Some(processes.remove(&id).expect("handle just borrowed")),
+                )
+            }
         };
 
-        if handle.finished {
+        if already_finished {
             return Ok(format!(
-                "进程 {} 已结束（退出码: {:?}）",
-                id, handle.exit_code
+                "进程 {} 已结束（退出码: {:?}），作业记录与输出仍保留，可用 job_output 读取。",
+                id, exit_code
             ));
         }
 
+        let mut handle = running_handle.expect("running 分支必然带 handle");
         // 终止进程树（此时已不持全局锁）
         // R14-DEEP-001: 使用 terminate_tree 杀死整个进程树（含孙子进程），
         // 而非仅 kill 直接子进程。

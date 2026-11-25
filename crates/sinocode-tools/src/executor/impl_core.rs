@@ -1521,7 +1521,7 @@ impl ToolExecutor {
 
         // 6.5b. 超时转后台执行：run_command 的 timeout_to_background 参数
         // 当命令超时后不终止进程，而是将其保留为后台进程，返回后台进程 ID。
-        // 用户可通过 check_command 工具查询后续输出。
+        // 用户/模型可通过 job_list / job_output 查询后续输出。
         if tool_name == "run_command" {
             if let Some(true) = args.get("timeout_to_background").and_then(|v| v.as_bool()) {
                 self.registry.record_usage(tool_name);

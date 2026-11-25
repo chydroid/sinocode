@@ -1821,7 +1821,7 @@ impl ToolRegistry {
                 "properties": {
                     "id": {"type": "integer", "description": "作业 id（来自 job_list）"},
                     "offset": {"type": "integer", "description": "起始字节偏移（默认 0）", "default": 0},
-                    "max_bytes": {"type": "integer", "description": "stdout/stderr 各自最多返回的字节数（默认 65536，最大 4MB）", "default": 65536}
+                    "max_bytes": {"type": "integer", "description": "stdout/stderr 各自最多返回的字节数（默认 65536，最大 1MB）", "default": 65536}
                 },
                 "required": ["id"]
             }))

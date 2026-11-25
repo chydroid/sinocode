@@ -269,6 +269,7 @@ impl SessionSearchIndex {
             entries.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
             entries.truncate(opts.max_per_session);
             for (entry, score) in entries {
+                let context_before = self.context_before_for(entry);
                 all_results.push(SearchResult {
                     session_id: entry
                         .metadata
@@ -279,7 +280,7 @@ impl SessionSearchIndex {
                     score,
                     role: entry.metadata.get("role").cloned().unwrap_or_default(),
                     timestamp: entry.metadata.get("timestamp").cloned().unwrap_or_default(),
-                    context_before: None,
+                    context_before,
                 });
             }
         }
@@ -292,6 +293,25 @@ impl SessionSearchIndex {
         });
         all_results.truncate(opts.top_n);
         all_results
+    }
+
+    /// 取同会话中紧邻 `target` 的前一条消息摘要，填充 `SearchResult.context_before`。
+    ///
+    /// v1.0.596：该字段此前恒为 `None`（声明了但从未填充）。这里只做元数据/文本
+    /// 读取，不触碰嵌入向量，也不改 `recall()` 的 wire 行为。用指针定位 target
+    /// 在 `entries` 中的位置，向前找第一条同会话消息；没有则 `None`。
+    fn context_before_for(&self, target: &EmbeddingEntry) -> Option<String> {
+        let sid = target.metadata.get("session_id")?.as_str();
+        let pos = self
+            .index
+            .entries
+            .iter()
+            .position(|e| std::ptr::eq(e, target))?;
+        self.index.entries[..pos]
+            .iter()
+            .rev()
+            .find(|e| e.metadata.get("session_id").map(|s| s.as_str()) == Some(sid))
+            .map(|prev| summarize_for_index(&prev.text, 160))
     }
 
     /// 清空索引
@@ -652,6 +672,53 @@ mod tests {
         assert!(!results.is_empty());
         // 最相关的应包含 rust
         assert!(results[0].text.contains("rust"));
+    }
+
+    /// v1.0.596：`context_before` 此前恒为 `None`。同会话有前驱时必须带上摘要，
+    /// 且中文 UTF-8 内容不能被截断破坏；会话第一条仍是 `None`。
+    #[test]
+    fn test_search_populates_context_before() {
+        let mut idx = SessionSearchIndex::new();
+        idx.add_message(make_msg(
+            "s1",
+            "user",
+            "上一次我们讨论了 Rust 的所有权与借用规则",
+        ));
+        idx.add_message(make_msg(
+            "s1",
+            "user",
+            "rust ownership and borrowing concepts are important",
+        ));
+        // 另一个会话的干扰项，不应被当成前驱
+        idx.add_message(make_msg("s2", "user", "cooking pasta with tomato sauce"));
+
+        let opts = SearchOptions {
+            top_n: 10,
+            max_per_session: 2,
+            min_score: 0.0,
+            session_filter: Some(vec!["s1".to_string()]),
+            include_tool_messages: false,
+        };
+        let results = idx.search("rust ownership", &opts);
+
+        let hit = results
+            .iter()
+            .find(|r| r.text.contains("ownership"))
+            .expect("应命中 rust ownership 那条");
+        let ctx = hit
+            .context_before
+            .as_deref()
+            .expect("同会话有前一条，context_before 不应为 None");
+        assert!(ctx.contains("所有权"), "前一条摘要应保留中文内容: {}", ctx);
+
+        let first = results
+            .iter()
+            .find(|r| r.text.contains("所有权"))
+            .expect("应能检索到会话第一条");
+        assert!(
+            first.context_before.is_none(),
+            "会话第一条不应有 context_before"
+        );
     }
 
     #[test]

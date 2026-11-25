@@ -6547,6 +6547,33 @@ async fn agent_control_tools_require_subagent_manager() {
     ));
 }
 
+/// v1.0.596：`wait_agent` 对不在活跃表的 id 必须失败并给出活跃 id 列表，
+/// 不能报「已结束」的假成功（模型会基于错误前提继续）。
+#[tokio::test]
+async fn wait_agent_unknown_id_reports_failure_with_live_ids() {
+    let mut agent = create_test_agent(MockProvider::new());
+    let provider: Arc<dyn sinocode_models::provider::ModelProvider> = Arc::new(MockProvider::new());
+    let executor = Arc::new(ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext::default(),
+    ));
+    let manager = Arc::new(SubagentManager::new(provider, executor));
+    agent.set_subagent_manager(manager);
+
+    let result = agent
+        .execute_agent_control_tool("wait_agent", &serde_json::json!({"id": "typo-id"}))
+        .await
+        .expect("控制工具不应返回 Err");
+    assert!(!result.success, "未知 id 不能报成功");
+    let text = result.error.unwrap_or_default();
+    assert!(text.contains("typo-id"), "错误应回显 id: {}", text);
+    assert!(
+        text.contains("list_agents"),
+        "错误应给出自我纠正路径: {}",
+        text
+    );
+}
+
 /// 目标工具：create → get → update → clear，且复用 root_goal + GoalCondition。
 #[tokio::test]
 async fn goal_tools_create_get_update_clear() {

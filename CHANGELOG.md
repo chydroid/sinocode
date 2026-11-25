@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+### 修复：DSH 对标细节回归（审批权威 / 后台作业 / 检索上下文 / 门禁）
+
+一批「小但对」的差距收口，全部带靶向或负向实证：
+
+- **`approval_policy=never` 改为权威策略**。此前 `never` 只在 `!has_notifier()` 分支检查，GUI/CLI 注入 notifier 后仍会弹审批，与 DSH「never 先于 answerer 派发」相反。现在在分派前确定性拒绝所有需审批操作，审计记 `decided_by=policy.never`、不落 `asked`。新增「注入 notifier + never → notifier 零调用」用例。**行为变更**：显式配置 `never` 的交互用户不再收到审批弹窗。
+- **`job_output` schema 与实现对账**：schema 写「最大 4MB」而实现 clamp 到 1MB（提升方案文档也记 1MB）；改为 1MB，避免模型按 4MB 请求后被静默截断。
+- **`job_kill` 不再误杀已退出作业**。此前先 `remove` 句柄再查 `finished`，而 `finished` 只有 `check/list` 会刷新——已退出但未轮询的作业被当成运行中杀掉，回不了退出码，且 60s 保留期内的 `job_output(id)` 直接失败。现在先 `try_wait` 刷新，已结束句柄留在表里；不存在 id 的错误附活跃 id 列表。
+- **清掉已删除工具的提示**：超时转后台回执不再让用户/模型调用 `check_command`，改指 `job_list` / `job_output`。
+- **`wait_agent` 不再报假成功**。对拼错或从未入表的 id，旧实现返回「已结束（或从未在活跃表中）」，模型会基于错误前提继续。现在区分 `Finished` / `NotActive`，后者返回失败并给出当前活跃 id，引导 `list_agents` 自我纠正。
+- **检索结果 `context_before` 不再恒为 `None`**：填充同会话前驱的 UTF-8 安全摘要，不改 embedding 与 wire 行为。
+- **附件去重刷新 mtime**。此前同内容重存直接短路、mtime 不更新，而裁剪恰好按 mtime 删最旧——仍被占位符引用的早期图片会在约 512 张新图后被优先淘汰，违背「压缩/导出后仍可取回」。现在去重命中时原子重写原字节以刷新 mtime。
+- **文档门禁补源码引用与空语料失败**：第二遍扫描 `*.rs` 注释里的 `docs/*.md`（对照 DSH `verify-doc-refs.ts`），虚构/跨仓路径走 baseline；空扫描从 `exit 0` 改为 `exit 1`，防止「扫不到任何东西也能通过」。
+- **重放夹具补字节预算场景**：新增 `image_offload_byte_budget`，用 14/16 字节 PNG 配 `max_inline_images=10` / `max_inline_image_bytes=20`，断言请求图片数 `[0,1,1]`——只按张数保留的实现会得到 `[0,1,2]` 而失败。
+
+**验证**：`cargo test -p sinocode-sandbox` 114 通过；工具侧 `attachment` 8、`job_kill` 回归 1 通过；core 靶向（`session_search` 31、`wait_agent` 2）通过，`cargo test -p sinocode-core --lib` 2517 通过（唯一失败来自并行未提交的 extended-thinking 改动，与本轮无关）；`cargo check -p sinocode-core --lib`、`check-docs`、`check-wiring`（112 条契约）均通过。负向实证：源码里制造坏链后门禁 exit 1；旧的 `job_kill` 先删句柄顺序下新用例必失败。
+
 ### 改造：Tauri identifier 切换与数据迁移
 
 - 应用标识符切换为 `com.sinocode.app`，与当前品牌一致；同步更新 Windows 通知 AUMID 与 NSIS 卸载清理路径。

@@ -1228,11 +1228,17 @@ async fn subagent_control_inbox_roundtrip_and_errors() {
     assert_eq!(rx.recv().await.unwrap(), "please check X");
     assert!(manager.take_inbox("agent-1").is_none(), "只能取一次");
 
-    // 不在活跃表 = 已结束（或从未启动），wait 立即成功
-    manager
+    // 不在活跃表不能当成「已结束」——那是假成功，模型会基于错误前提继续。
+    // v1.0.596：明确返回 NotActive，由工具层给出活跃 id 让模型自我纠正。
+    let outcome = manager
         .wait_for_agent("agent-1", std::time::Duration::from_millis(50))
         .await
         .expect("不在活跃表应立即返回");
+    assert_eq!(
+        outcome,
+        crate::subagent::AgentWaitOutcome::NotActive,
+        "从未进入活跃表的 id 必须返回 NotActive 而不是 Finished"
+    );
 
     // 已完成/不存在的子代理无法 interrupt
     assert!(manager.cancel("agent-1").await.is_err());
