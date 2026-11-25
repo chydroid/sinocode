@@ -1,5 +1,14 @@
 ## [1.0.597] — 2026-11-25
 
+### 改进：TUI 顶栏/底栏次要文字调暗 + 自动更新改为退出时应用（一次重启生效）
+
+- **样式**：顶栏次要字段（版本号/项目目录/git 分支）与 `│` 分隔符、底栏快捷键提示统一由 `Gray` 改为 `DarkGray`（正常强度、不加 DIM）。此前 DIM 在部分终端渲得发虚，改 Gray 后又被反馈「太白、太凸现」；DarkGray 是项目通行的次要色，浅色主题下由 `light_fg_override` 映射到 `LIGHT_MUTED`。新增渲染断言锁色防回退。
+- **更新重启两次根因**：`apply_pending_update` 只在**启动时**调用——那次进程已把旧 exe 映进内存，替换磁盘文件不改变当前进程的版本号与代码。用户看到「已装·重启可应用」后 `/exit` 再进，进程在启动时才应用 pending，所以仍是旧版；要再退一次才加载新版。
+- **修法**：在正常退出（`main_inner` 返回 Ok）时应用 pending——`/exit` 时新版即落盘，下一次启动直接加载新版。启动时的 apply 保留为崩溃/强杀兜底，提示文案区分两种时机。抽 `interactive_entry_for_update` 统一门控：headless / rpc / mcp-server / `-m` 等机器协议路径不应用、不提示，避免污染 stdout 与并发替换 exe。
+- **顺带**：消除 `pixel_logo::animation_grid` 马赛克循环的 clippy `needless_range_loop` 告警。
+
+**验证**：`cargo check -p sinocode-cli --all-targets`、`cargo clippy -p sinocode-cli --all-targets -D warnings`（零告警）、`cargo fmt --check`、`cargo test -p sinocode-cli --bin sinocode`（566 通过 / 1 ignored）、`check-wiring`（112 条）、`cargo metadata --locked` 均通过。
+
 ### 修复：纯寒暄触发 Goal Gate 续写死循环（118k 输入 / 1.5k 输出）
 
 - **根因**：few-shot 示例自带 4 条 `role == "tool"` 假结果（统一 `name="fewshot"`），提示装配时被写入 `self.messages`；规则 2「首轮未做过工具工作」的豁免因此恒不成立，24 字符的礼貌反问被规则 6 判成「任务未完成」，同一会话连续注入 7 次续写提示（8 次推理、118,288 输入 / 1,486 输出、0 工具调用）。
