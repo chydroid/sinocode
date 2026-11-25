@@ -5444,7 +5444,10 @@ pub async fn run_tui(
         // 启动徽标动画 tick（欢迎页）：按 90ms 推进帧；静止后若空态停留满 3 分钟
         // 无输入，再播一次。`SplashAnim` 是纯状态机，这里只喂时钟与空态判定，
         // 状态变化即置 dirty 让下一帧重绘。与思考 spinner 并行、互不干扰。
-        if app.splash.tick(std::time::Instant::now(), app.is_welcome_state()) {
+        if app
+            .splash
+            .tick(std::time::Instant::now(), app.is_welcome_state())
+        {
             dirty = true;
         }
     }

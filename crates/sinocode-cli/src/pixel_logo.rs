@@ -425,6 +425,9 @@ impl SplashAnim {
         } else if at_welcome && now.duration_since(self.last_input) >= IDLE_REPLAY {
             self.frame = Some(0);
             self.clock = now;
+            // 关键：重播本身把空闲基准推到当前时刻。否则 last_input 仍是启动
+            // 时刻，重播播完的下一帧又满足 ≥180s，导致「播完立刻再播」的死循环。
+            self.last_input = now;
             self.replays += 1;
             true
         } else {

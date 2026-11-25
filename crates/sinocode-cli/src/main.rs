@@ -479,9 +479,7 @@ async fn main_inner() -> anyhow::Result<()> {
                     // \x1b[{n}A = 光标上移 n 行；每帧打印后光标在横幅下方一行。
                     print!("\x1b[{}A", pixel_logo::BANNER_ROWS);
                     let _ = std::io::Write::flush(&mut stdout);
-                    std::thread::sleep(std::time::Duration::from_millis(
-                        pixel_logo::ANIM_FRAME_MS,
-                    ));
+                    std::thread::sleep(std::time::Duration::from_millis(pixel_logo::ANIM_FRAME_MS));
                 }
             }
         }
