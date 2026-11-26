@@ -101,13 +101,23 @@ pub fn derive_task_title(input: &str) -> String {
 
     let mut used = 0usize;
     let mut out = String::with_capacity(text.len());
+    let mut hit_limit = false;
     for ch in text.chars() {
         let units = if ch.is_ascii() { 1 } else { 2 };
         if used + units > MAX_TITLE_UNITS {
+            hit_limit = true;
             break;
         }
         out.push(ch);
         used += units;
+    }
+    // 英文/混合文本不要在单词中间截断：回退到最后一个空格（中文无空格，不受影响）。
+    if hit_limit && out.contains(' ') {
+        if let Some(pos) = out.rfind(' ') {
+            if pos > 0 {
+                out.truncate(pos);
+            }
+        }
     }
     let title = out.trim_end().to_string();
     if title.is_empty() {
@@ -135,6 +145,7 @@ mod tests {
         assert!(title.chars().count() <= 25, "{title}");
         assert!(title_units(&title) <= MAX_TITLE_UNITS);
         assert!(title.starts_with("Fix the login"));
+        assert_eq!(title, "Fix the login bug in the", "英文不应在单词中间截断");
     }
 
     #[test]
