@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+### 窗口标题跟随当前任务（TUI/REPL 终端标题 + GUI 桌面窗口标题）
+
+- **口径**：借鉴 DSH `session-title` 的确定性 fallback 思路，core 新增 `task_title::derive_task_title`：清理 OSC/CSI/控制字符 → 折叠空白 → 取首句 → 去客套前缀 → 按显示单元截断（ASCII 1 单元 / 非 ASCII 2 单元，预算 25 → 最多 12 汉字或 25 个英文字符含空格）。不调用模型，不增加推理 token。
+- **接线**：TUI `submit_message` 与 REPL `process_user_message` 在收到新任务时写 OSC 0 终端标题（`terminal_title.rs`，TUI/REPL 共用）；GUI `send_message` 在真正发送（非入队）时对 main webview `set_title`。三端共用同一份 core 纯函数。
+- **验证**：core 4 个标题测试（中文/英文/混合控制字符/空输入）、CLI 单元测试、check-wiring 132 契约 0 失败、`cargo check -p sinocode-{core,cli,gui} --all-targets` 通过。
+
 ### 新增：TUI 插话（Ctrl+X → Ctrl+S），与 GUI 的「插话」按钮同语义
 
 - **背景核查**：GUI 会话早已支持插话（`queue_user_steer` → `soft_interrupt` → core 迭代边界/工具后注入），`ChatPanel.steer.test.tsx` 3 个用例覆盖投递成功、失败回滚、跨会话定位，本轮实跑仍全绿。**TUI 只有排队**（`submit_message` 在 `is_generating` 时 `queue_push`，等本轮结束才发），没有任何「立即注入运行中任务」的路径——运行中想说一句话纠正方向，只能干等这一轮跑完。

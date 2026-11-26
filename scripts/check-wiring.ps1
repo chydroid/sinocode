@@ -688,6 +688,14 @@ $contracts = @(
     @{
         id = 'terminal-registry-shared'; needle = 'terminals: Arc::clone'; minHits = 2
         note = 'PTY 会话表必须跨 clone_isolated / fork 共享，否则子任务看不到主会话终端'
+    },
+    @{
+        id = 'task-title-shared'; needle = 'derive_task_title('; minFiles = 4
+        note = '任务标题：core 纯函数 + TUI / REPL 终端标题 + GUI 窗口标题；缺一路则某一端窗口标题不更新'
+    },
+    @{
+        id = 'task-title-terminal'; needle = 'set_terminal_title('; minFiles = 3
+        note = '终端标题：模块定义 + TUI + REPL；缺一路则交互式 CLI 的终端标签不跟随任务'
     }
 )
 

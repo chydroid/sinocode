@@ -77,6 +77,10 @@ impl ReplSession {
     /// 优先通过 AgentLoop 状态机引擎执行，获得完整的审批、压缩、检查点功能。
     /// 如果 AgentLoop 不可用，降级为简化循环。
     pub(crate) async fn process_user_message(&mut self, user_message: &str) -> anyhow::Result<()> {
+        // 终端窗口标题 = 当前任务精简描述（与 TUI 共用同一份 core 口径）。
+        crate::terminal_title::set_terminal_title(&sinocode_core::task_title::derive_task_title(
+            user_message,
+        ));
         // R3b-10: 使用 RAII 守卫确保 agent_running 在任何退出路径下都被复位
         self.agent_running.store(true, Ordering::Relaxed);
         let _guard = self.agent_running_guard();

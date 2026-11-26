@@ -6,7 +6,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use futures::FutureExt;
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 use tokio::sync::RwLock;
 
 use sinocode_core::agent::{AgentLoop, AgentOutput, AgentStreamEvent};
@@ -68,6 +68,13 @@ pub(crate) async fn send_message(
             return Ok(format!("queued:{}", queue_position));
         }
     };
+
+    // 桌面窗口标题 = 当前任务精简描述（与 TUI 终端标题共用 core 口径，
+    // 12 汉字 / 25 英文字符上限）。用户一眼能看到正在执行什么任务。
+    let task_title = sinocode_core::task_title::derive_task_title(&message);
+    if let Some(win) = app_handle.get_webview_window("main") {
+        let _ = win.set_title(&task_title);
+    }
 
     // 如果有正在运行的 Agent，先取消
     {
