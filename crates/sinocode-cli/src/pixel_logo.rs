@@ -105,10 +105,10 @@ pub(crate) fn compact_icon() -> &'static str {
 }
 
 /// 品牌文案（三行，右侧并排显示）。主/副标语与 TUI 共用同一份。
-pub(crate) const TAGLINE_MAIN: &str = "中国人的编码神器";
+pub(crate) const TAGLINE_MAIN: &str = "快 · 稳 · 强";
 pub(crate) const TAGLINE_SUB: &str = "快 · 稳 · 懂你的编码伙伴";
 /// 窄终端副标语退化（TUI 用）。
-pub(crate) const TAGLINE_MIN: &str = "中国人的编码神器";
+pub(crate) const TAGLINE_MIN: &str = "快 · 稳 · 强";
 
 /// 并排布局的图标行数（`HEIGHT` 的半块渲染）
 pub(crate) const BANNER_ROWS: usize = HEIGHT / 2;

@@ -1768,7 +1768,7 @@ pub(crate) fn handle_version() -> anyhow::Result<()> {
     println!("安全沙箱: sinocode-sandbox v{}", env!("CARGO_PKG_VERSION"));
     println!("插件系统: sinocode-plugins v{}", env!("CARGO_PKG_VERSION"));
     println!();
-    println!("SinoCode - 中国人的编码神器");
+    println!("SinoCode - 快 · 稳 · 强");
     Ok(())
 }
 

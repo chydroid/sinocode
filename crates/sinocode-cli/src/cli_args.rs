@@ -9,17 +9,17 @@ pub use crate::provider_cmd::ScopeArg;
 // CLI 参数定义
 // =============================================================================
 
-/// SinoCode - 中国人的编码神器
+/// SinoCode - 快 · 稳 · 强
 ///
-/// AI 开发框架，支持 GUI 和 CLI 双界面。
+/// AI 开发框架，提供 GUI 与 CLI（含 TUI/REPL）三种开发界面。
 /// 完全兼容 Claude Code 插件生态，支持多模型调用。
 #[derive(Parser, Debug)]
 #[command(
     name = "sinocode",
     version = env!("CARGO_PKG_VERSION"),
     author = "SinoCode Team",
-    about = "SinoCode - 中国人的编码神器",
-    long_about = "AI 开发框架，支持 GUI 和 CLI 双界面。\n完全兼容 Claude Code 插件生态，支持多模型调用。",
+    about = "SinoCode - 快 · 稳 · 强",
+    long_about = "AI 开发框架，提供 GUI 与 CLI（含 TUI/REPL）三种开发界面。\n完全兼容 Claude Code 插件生态，支持多模型调用。",
     disable_help_subcommand = true
 )]
 pub struct Cli {
