@@ -9,6 +9,20 @@
 - **未改动**：审批条、输入框、右侧面板、滚动/跳转提示、聚焦卡片态文案、浅色主题映射逻辑均不变。
 - **验证**：`cargo check -p sinocode-cli --all-targets`、`cargo clippy -p sinocode-cli --all-targets -D warnings`（零告警）、`rustfmt --check`、`cargo test -p sinocode-cli`（573 通过 / 1 ignored）、`check-wiring.ps1`（112 契约 0 失败）均通过。新增测试覆盖：合并后单行布局、左右两段贴边与填充、宽/中/极窄（8/12/20/33/40 列）三档丢弃顺序、权限值不重复、聚焦态文案不变、重绑/冲突后键位提示跟随生效表。
 
+## [1.0.600] — 2026-11-26
+
+### 对标 DSH 补齐细节能力：指令预算 / MCP 资源 / 错误码 / timed ask_user / schedule / worktree / 持久终端
+
+- **指令预算（根因：优先级反转 + 静默截断）**：`context/instructions.rs` 原先按「全局→项目根→子目录→本地覆盖」拼接后直接砍尾部，先丢掉最具体的本地覆盖，且只在日志里 `warn!`，模型毫不知情。改为 DSH 同款预算语义：超限时先丢最宽泛来源，保留更具体来源，并在模型可见的 `<system-reminder>` 里输出 `Workspace instruction budget N bytes: omitted ...; truncated ... from X to Y bytes`；未超限时输出字节与历史完全一致，不影响 prompt cache。
+- **MCP 资源接线（根因：客户端 API 零调用）**：`mcp/mod.rs` 早有 `list_resources`/`read_resource`，但全仓 grep 无任何模型工具触达。新增 `list_mcp_resources`/`read_mcp_resource` 两个 deferred 工具，复用同一 `mcp_clients`，找不到时明确失败而非空成功。
+- **结构化错误码**：`ToolExecutionResult` 新增 `error_code`（`serde(default)`，旧日志兼容）；`ToolError::code()`/`into_failure()` 提供显式通道，`infer_error_code` 兜底覆盖现存字符串失败路径；失败结果在模型可见文本追加 `[error_code: XXX]`，便于稳定自纠。
+- **timed ask_user 完整实现**：`ask_user` schema 广告含 `timeout_secs`；超时返回 `{"pending":true,"callId":"..."}` 并继续推理；迟到回答在 `run_turn` 入口与每轮迭代边界注入为 user 消息；GUI 卡片显示限时徽标（双语）。缺省阻塞行为不变。
+- **schedule 工具**：core 新增 `agent/schedule_tools.rs`（create/list/view/edit/cancel），复用 `TaskScheduler`；`ReplSession.scheduler` 改为 `SharedTaskScheduler`，模型与 REPL 空闲泵指向同一实例，初始创建与 `/model` 重建都注入；无调度器宿主（GUI/TUI）明确报错，不假装成功。测试证明模型登记的任务能被宿主 `tick` 触发。
+- **worktree 工具**：新增 `enter_worktree`/`exit_worktree`/`worktree_list`，复用 `/batch` 的 `.sinocode/worktrees` 约定；换根同时切 `project_root` 与执行器 `working_dir` 并重置 git 快照，退出精确还原原目录；名称做路径穿越校验；工作树与分支退出时不删除。
+- **持久终端 + TUI `!@`/`!!@`**：新增 `portable-pty` 依赖与 `terminal.rs` 会话表（owner 隔离、有界 scrollback、DSR 自动应答、进程树回收）；6 个 `terminal_*` 工具挂在 `ToolExecutor` 上，跨 clone/fork 共享；`terminal_open/send` 纳入沙箱 `CommandExecute` 检查，不绕过审批。TUI 的 `!cmd`/`!!cmd` 一次性语义不变，新增 `!@name cmd`/`!!@name cmd` 在同一 PTY 会话里执行并沿用既有记录/截断/上下文口径。
+- **验证**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -D warnings`、`cargo test --workspace`、`pwsh scripts/check-wiring.ps1`（130 契约 0 失败）、`cargo metadata --locked`、GUI typecheck + 491 测试全部通过。新增测试覆盖指令预算裁剪、MCP 资源路径、错误码、timed ask_user 迟到回答、schedule CRUD+tick、worktree 换根还原、PTY 会话生命周期与 owner 隔离。
+- **代价与边界**：17 个新 deferred 工具名使 greeting 本地估算从 8400 增至 8628 token（token_diagnostic 护栏同步抬到 8650）；ask_user 的跨进程重启投影持久化与前端 deadline claim 未做；worktree 状态随会话内存、不跨重启恢复；`terminal_signal` 仅支持 Ctrl-C。
+
 ## [1.0.599] — 2026-11-26
 
 ### 实验：默认系统提示词改为英文版（与 v1.0.598 中文版做 A/B 对比）
