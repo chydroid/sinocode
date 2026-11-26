@@ -1,0 +1,68 @@
+# =============================================================================
+# 换行归一化（line endings）
+# =============================================================================
+# 背景：仓库此前只设了 `core.autocrlf=true`、没有 .gitattributes，入库换行
+# 取决于每个文件「当初是怎么写进去的」——结果是 crates/sinocode-cli/src/tui/
+# chat_doc.rs 以 CRLF 入库、engine_adapter.rs 成了混合换行，而同目录其它文件
+# 是 LF。于是任何「读全文 → 改 → 写全文」的工具只要不还原换行，就会把一个
+# 几十行的真实改动放大成整文件 diff（曾经发生过：1011/949 行噪声掩盖 30 行改动）。
+#
+# 本文件把规则显式化：仓库内统一按 LF 存储，工作区按平台给出（Windows 检出为
+# CRLF）。这样 diff 只反映真实内容变化，换行不再随写入工具的默认值漂移。
+#
+# 注意：`.gitattributes` 只影响「文本」文件；下列二进制/资产类型显式标记为
+# binary，避免 git 试图对其做文本归一化（否则会损坏文件）。
+
+# ── 默认：文本按 LF 入库，工作区随平台 ─────────────────────────────────────
+* text=auto
+
+# ── 源码 / 配置 / 文档：强制 LF 入库 ──────────────────────────────────────
+*.rs      text eol=lf
+*.toml    text eol=lf
+*.json     text eol=lf
+*.jsonl   text eol=lf
+*.md      text eol=lf
+*.ts       text eol=lf
+*.tsx     text eol=lf
+*.js       text eol=lf
+*.jsx     text eol=lf
+*.css     text eol=lf
+*.html    text eol=lf
+*.yml     text eol=lf
+*.yaml    text eol=lf
+*.sql     text eol=lf
+*.sh      text eol=lf
+*.lock    text eol=lf
+
+# ── PowerShell / 批处理：Windows 上需要 CRLF 的工具链安全选择 ─────────────
+# .ps1 与 .cmd/.bat 在部分 Windows 环境（尤其 cmd.exe 解析标签与续行）对
+# 裸 LF 易出问题，故检出为 CRLF；仓库内仍以 LF 存储保持 diff 一致。
+*.ps1     text eol=crlf
+*.bat     text eol=crlf
+*.cmd     text eol=crlf
+
+# ── 二进制 / 资产：禁止文本归一化 ─────────────────────────────────────────
+*.png     binary
+*.jpg     binary
+*.jpeg    binary
+*.gif     binary
+*.ico     binary
+*.icns    binary
+*.webp    binary
+*.woff    binary
+*.woff2   binary
+*.ttf     binary
+*.otf     binary
+*.zip     binary
+*.gz      binary
+*.7z      binary
+*.exe     binary
+*.dll     binary
+*.pdb     binary
+*.lib     binary
+*.a       binary
+*.so      binary
+*.dylib   binary
+*.pdf     binary
+*.mp4     binary
+*.mp3     binary
