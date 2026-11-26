@@ -1119,6 +1119,19 @@ impl ToolExecutor {
             self.registry.record_usage(tool_name);
             return Ok(result.with_duration(duration));
         }
+        // MCP 资源：客户端 API 已有，这里把模型工具接到同一个 mcp_clients 上。
+        if tool_name == "list_mcp_resources" {
+            let result = self.execute_list_mcp_resources(args).await?;
+            let duration = start.elapsed().as_millis() as u64;
+            self.registry.record_usage(tool_name);
+            return Ok(result.with_duration(duration));
+        }
+        if tool_name == "read_mcp_resource" {
+            let result = self.execute_read_mcp_resource(args).await?;
+            let duration = start.elapsed().as_millis() as u64;
+            self.registry.record_usage(tool_name);
+            return Ok(result.with_duration(duration));
+        }
         // v1.0.477 方案 A：MCP 工具按需加载的检索/展开元工具。
         // MCP 工具默认停在服务器目录（schema 不占每轮 token），模型需要
         // 外部能力时先调本工具检索并展开对应服务器，之后直接按名调用。

@@ -26,6 +26,50 @@ impl AgentLoop {
         self.inject_soft_interrupts(interrupts);
     }
 
+    /// 把 timed ask_user 超时后的**迟到回答**注入对话。
+    ///
+    /// DSH 把超时问题标为 `continued`，用户稍后回答时由投影把答案并入消息。
+    /// 这里用 AgentLoop 内状态 + 用户输入 channel 实现同一效果：问题只在
+    /// 本进程会话内保持可回答；重启后不恢复（见 §边界）。
+    pub(super) fn drain_late_user_answers(&mut self) {
+        let Some(call_id) = self.pending_timed_question.clone() else {
+            return;
+        };
+        let Some(rx) = self.user_input_rx.as_mut() else {
+            self.pending_timed_question = None;
+            return;
+        };
+        let mut answers = Vec::new();
+        for _ in 0..8 {
+            match rx.try_recv() {
+                Ok(answer) if !answer.trim().is_empty() => answers.push(answer.trim().to_string()),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        if answers.is_empty() {
+            return;
+        }
+        info!(
+            "timed ask_user 收到迟到回答 {} 条: {}",
+            answers.len(),
+            call_id
+        );
+        for answer in &answers {
+            let _ = self.event_tx.try_send(AgentStreamEvent::User {
+                content: answer.clone(),
+                images: Vec::new(),
+                created_at: Some(chrono::Utc::now()),
+            });
+        }
+        let joined = answers.join("\n");
+        self.messages.push(ChatMessage::user(format!(
+            "[用户对之前超时的问题（call_id={call_id}）的迟到回答]\n{joined}\n\
+             [指令] 这是用户对该问题的补充回答，请据此继续处理，不要重复提问。"
+        )));
+        self.pending_timed_question = None;
+    }
+
     /// 将软中断（含 QueuedMessages steering 补充消息）统一注入为对话消息。
     ///
     /// 用户来源（UserMessage）以 `role: user` 注入，让模型把补充信息当作新一轮用户指令来回应；
@@ -363,6 +407,8 @@ impl AgentLoop {
         &mut self,
         user_message: String,
     ) -> CoreResult<(AgentOutput, Vec<ChatMessage>)> {
+        // timed ask_user：若上一轮超时后用户又补了回答，先注入再开新回合。
+        self.drain_late_user_answers();
         // A1 任务图接线：创建与收口**成对**放在最外层。
         //
         // 为何不散在主循环里：`run_inner` 有十余条提前退出路径（取消、总超时、
@@ -851,6 +897,8 @@ impl AgentLoop {
             // QueuedMessages: 迭代边界消费用户补充消息（steering），
             // 在每次推理前注入，确保非工具路径也能及时响应用户运行中发送的消息。
             self.drain_steering_queue().await;
+            // timed ask_user：同一轮内超时后用户迟到的回答，在下一个推理边界注入。
+            self.drain_late_user_answers();
 
             // E4: 取消令牌检查 — 允许外部优雅取消推理循环（GUI send_message 队列场景）
             if self.cancellation_token.is_cancelled() {
@@ -2095,61 +2143,119 @@ impl AgentLoop {
                         // ── ask_user 用户输入等待分支 ──
                         // 等待用户在 UI 上选择/输入回答，收到后注入 user 消息并继续循环。
                         // 与审批分支共用 WaitingApproval 状态，通过 pending_user_input 区分。
-                        let answer = if let Some(ref mut user_input_rx) = self.user_input_rx {
-                            // 使用 select! 同时监听用户输入通道和取消令牌，
-                            // 避免在 user_input_rx.recv().await 上无限阻塞
-                            // biased 确保取消信号优先于用户输入，保证取消即时性
-                            tokio::select! {
-                                biased;
-                                _ = self.cancellation_token.cancelled() => {
-                                    info!("ask_user 等待被取消（cancellation_token）");
-                                    None
+                        // 对标 DSH timed 模式：可选 timeout_secs 让等待有界。
+                        // biased 顺序：取消 > 用户回答 > 超时，保证取消即时、且
+                        // 已到达的回答不会被超时抢走。
+                        let timeout = self.pending_user_input_timeout.take();
+                        let (answer, timed_out) =
+                            if let Some(ref mut user_input_rx) = self.user_input_rx {
+                                if let Some(duration) = timeout {
+                                    tokio::select! {
+                                        biased;
+                                        _ = self.cancellation_token.cancelled() => {
+                                            info!("ask_user 等待被取消（cancellation_token）");
+                                            (None, false)
+                                        }
+                                        a = user_input_rx.recv() => (a, false),
+                                        _ = tokio::time::sleep(duration) => (None, true),
+                                    }
+                                } else {
+                                    (
+                                        tokio::select! {
+                                            biased;
+                                            _ = self.cancellation_token.cancelled() => {
+                                                info!("ask_user 等待被取消（cancellation_token）");
+                                                None
+                                            }
+                                            a = user_input_rx.recv() => a,
+                                        },
+                                        false,
+                                    )
                                 }
-                                a = user_input_rx.recv() => a,
-                            }
-                        } else {
-                            warn!("未设置用户输入通道，ask_user 自动取消");
-                            None
-                        };
+                            } else {
+                                warn!("未设置用户输入通道，ask_user 自动取消");
+                                (None, false)
+                            };
 
-                        match answer {
-                            Some(answer) => {
-                                let answer_trimmed = answer.trim().to_string();
-                                info!("收到 ask_user 用户输入: {}", answer_trimmed);
-                                // 发送工具调用完成事件（前端据此将卡片标记为已回答）
-                                let _ = self
-                                    .event_tx
-                                    .send(AgentStreamEvent::ToolCallFinished {
-                                        call_id: ask_call_id.clone(),
-                                        tool_name: "ask_user".to_string(),
-                                        success: true,
-                                        duration_ms: 0,
-                                        error_message: None,
-                                        recoverable: false,
-                                    })
-                                    .await;
-                                // 将用户回答作为 user 消息注入，模型据此继续
-                                self.messages.push(ChatMessage::user(&answer_trimmed));
-                                self.transition_to(AgentState::BuildingPrompt, None);
+                        if timed_out {
+                            // 超时返回 pending 结果（而不是失败）：问题仍可被用户
+                            // 稍后回答，模型应继续当前任务，不要重复提问。
+                            // 对标 DSH `TimedUserQuestionResult`：先给稳定的 JSON
+                            // `{"pending":true,"callId":...}`，再给自然语言说明。
+                            let pending_text = format!(
+                                "{{\"pending\":true,\"callId\":\"{}\"}}\n\
+                                 [ask_user 等待超时；问题仍可由用户稍后回答，模型应继续当前任务，不要重复提问。]",
+                                ask_call_id
+                            );
+                            self.pending_timed_question = Some(ask_call_id.clone());
+                            let mut replaced = false;
+                            for msg in &mut self.messages {
+                                if msg.role == "tool"
+                                    && msg.tool_call_id.as_deref() == Some(ask_call_id.as_str())
+                                {
+                                    msg.content = sinocode_models::types::MessageContent::text(
+                                        pending_text.clone(),
+                                    );
+                                    replaced = true;
+                                    break;
+                                }
                             }
-                            None => {
-                                // 用户取消或通道关闭：结束本轮（取消令牌已触发时，
-                                // 主循环顶部会检测到并优雅返回）
-                                info!("ask_user 等待被取消或通道关闭，结束本轮");
-                                let _ = self
-                                    .event_tx
-                                    .send(AgentStreamEvent::ToolCallFinished {
-                                        call_id: ask_call_id.clone(),
-                                        tool_name: "ask_user".to_string(),
-                                        success: false,
-                                        duration_ms: 0,
-                                        error_message: Some(
-                                            "ask_user 被取消或通道关闭".to_string(),
-                                        ),
-                                        recoverable: true,
-                                    })
-                                    .await;
-                                self.transition_to(AgentState::BuildingPrompt, None);
+                            if !replaced {
+                                self.messages.push(ChatMessage::user(pending_text));
+                            }
+                            info!("ask_user 超时返回 pending 结果: {}", ask_call_id);
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::ToolCallFinished {
+                                    call_id: ask_call_id.clone(),
+                                    tool_name: "ask_user".to_string(),
+                                    success: true,
+                                    duration_ms: 0,
+                                    error_message: None,
+                                    recoverable: false,
+                                })
+                                .await;
+                            self.transition_to(AgentState::BuildingPrompt, None);
+                        } else {
+                            match answer {
+                                Some(answer) => {
+                                    let answer_trimmed = answer.trim().to_string();
+                                    info!("收到 ask_user 用户输入: {}", answer_trimmed);
+                                    // 发送工具调用完成事件（前端据此将卡片标记为已回答）
+                                    let _ = self
+                                        .event_tx
+                                        .send(AgentStreamEvent::ToolCallFinished {
+                                            call_id: ask_call_id.clone(),
+                                            tool_name: "ask_user".to_string(),
+                                            success: true,
+                                            duration_ms: 0,
+                                            error_message: None,
+                                            recoverable: false,
+                                        })
+                                        .await;
+                                    // 将用户回答作为 user 消息注入，模型据此继续
+                                    self.messages.push(ChatMessage::user(&answer_trimmed));
+                                    self.transition_to(AgentState::BuildingPrompt, None);
+                                }
+                                None => {
+                                    // 用户取消或通道关闭：结束本轮（取消令牌已触发时，
+                                    // 主循环顶部会检测到并优雅返回）
+                                    info!("ask_user 等待被取消或通道关闭，结束本轮");
+                                    let _ = self
+                                        .event_tx
+                                        .send(AgentStreamEvent::ToolCallFinished {
+                                            call_id: ask_call_id.clone(),
+                                            tool_name: "ask_user".to_string(),
+                                            success: false,
+                                            duration_ms: 0,
+                                            error_message: Some(
+                                                "ask_user 被取消或通道关闭".to_string(),
+                                            ),
+                                            recoverable: true,
+                                        })
+                                        .await;
+                                    self.transition_to(AgentState::BuildingPrompt, None);
+                                }
                             }
                         }
                     } else {

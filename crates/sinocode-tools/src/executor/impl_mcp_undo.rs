@@ -50,6 +50,7 @@ impl ToolExecutor {
                     "内置 MCP 服务器 {} 已被移除，请通过 MCP 配置文件自行安装外部替代方案。",
                     server_name
                 )),
+                error_code: Some("NOT_FOUND".to_string()),
                 duration_ms: 0,
                 metadata: HashMap::new(),
                 details: None,
@@ -995,6 +996,139 @@ impl ToolExecutor {
         }
 
         Ok(ToolExecutionResult::success("list_mcp_servers", output))
+    }
+
+    /// 列出已连接 MCP 服务器暴露的资源。
+    ///
+    /// 对标 DSH `list_mcp_resources`：客户端 `list_resources` 此前零模型调用；
+    /// 这里把结果同时给模型可读文本与结构化数组。只读，失败逐服务器降级。
+    pub(super) async fn execute_list_mcp_resources(
+        &self,
+        args: &serde_json::Value,
+    ) -> ToolResult<ToolExecutionResult> {
+        let server_filter = args
+            .get("server")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty());
+        let mcp_clients = {
+            let guard = self.mcp_clients.read().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        let Some(clients) = mcp_clients else {
+            return Ok(ToolExecutionResult::success(
+                "list_mcp_resources",
+                "当前没有已连接的 MCP 服务器，因此没有可用资源。",
+            )
+            .with_structured_content(serde_json::json!({ "resources": [] })));
+        };
+
+        let clients_guard = clients.lock().await;
+        let mut entries: Vec<serde_json::Value> = Vec::new();
+        let mut text = String::new();
+        for client_arc in clients_guard.iter() {
+            let server_name = match client_arc.try_lock() {
+                Ok(guard) => guard.server_name().to_string(),
+                Err(_) => continue,
+            };
+            if server_filter.is_some_and(|filter| filter != server_name) {
+                continue;
+            }
+            let mut client = client_arc.lock().await;
+            match client.list_resources().await {
+                Ok(resources) => {
+                    for resource in resources {
+                        text.push_str(&format!(
+                            "- {server_name} | {} | {}\n",
+                            resource.uri, resource.name
+                        ));
+                        entries.push(serde_json::to_value(&resource).unwrap_or_default());
+                    }
+                }
+                Err(e) => {
+                    // 某服务器不支持 resources/list 时不拖垮整次列举。
+                    text.push_str(&format!("- {server_name} | 资源列表读取失败: {e}\n"));
+                }
+            }
+        }
+
+        if text.is_empty() {
+            text.push_str("当前没有可用的 MCP 资源。");
+        }
+        let output = format!("MCP 资源列表（{} 项）：\n{}", entries.len(), text);
+        Ok(ToolExecutionResult::success("list_mcp_resources", output)
+            .with_structured_content(serde_json::json!({ "resources": entries })))
+    }
+
+    /// 按 uri 读取 MCP 资源内容。
+    ///
+    /// 对标 DSH `read_mcp_resource`：找不到时明确失败，不返回空成功让模型
+    /// 误以为资源为空；多服务器按可选 server 收窄，逐个尝试直到命中。
+    pub(super) async fn execute_read_mcp_resource(
+        &self,
+        args: &serde_json::Value,
+    ) -> ToolResult<ToolExecutionResult> {
+        let uri = args.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+        if uri.trim().is_empty() {
+            return Ok(ToolExecutionResult::failure(
+                "read_mcp_resource",
+                "read_mcp_resource 需要非空 uri（来自 list_mcp_resources）",
+            ));
+        }
+        let server_filter = args
+            .get("server")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty());
+        let mcp_clients = {
+            let guard = self.mcp_clients.read().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        let Some(clients) = mcp_clients else {
+            return Ok(ToolExecutionResult::failure(
+                "read_mcp_resource",
+                "当前没有已连接的 MCP 服务器，无法读取资源",
+            ));
+        };
+
+        let clients_guard = clients.lock().await;
+        let mut contents: Vec<serde_json::Value> = Vec::new();
+        let mut text = String::new();
+        let mut matched_server = String::new();
+        for client_arc in clients_guard.iter() {
+            let server_name = match client_arc.try_lock() {
+                Ok(guard) => guard.server_name().to_string(),
+                Err(_) => continue,
+            };
+            if server_filter.is_some_and(|filter| filter != server_name) {
+                continue;
+            }
+            let mut client = client_arc.lock().await;
+            if let Ok(items) = client.read_resource(uri).await {
+                for item in items {
+                    if let Some(t) = item.text.as_deref() {
+                        text.push_str(t);
+                    } else if let Some(blob) = item.blob.as_deref() {
+                        text.push_str(&format!("[base64 blob] {blob}"));
+                    }
+                    contents.push(serde_json::to_value(&item).unwrap_or_default());
+                }
+                if !contents.is_empty() {
+                    matched_server = server_name;
+                    break;
+                }
+            }
+        }
+
+        if contents.is_empty() {
+            return Ok(ToolExecutionResult::failure(
+                "read_mcp_resource",
+                format!("未找到 MCP 资源 {uri}；请先用 list_mcp_resources 确认可用 uri"),
+            ));
+        }
+        Ok(
+            ToolExecutionResult::success("read_mcp_resource", text).with_structured_content(
+                serde_json::json!({ "uri": uri, "server": matched_server, "contents": contents }),
+            ),
+        )
     }
 
     /// 执行 search_tools 工具（v1.0.477 方案 A：MCP 工具按需加载）

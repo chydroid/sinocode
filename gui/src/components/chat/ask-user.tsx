@@ -130,6 +130,11 @@ export const AskUserCard = memo(function AskUserCard({
             <span className="text-warning subtle-pulse">{t("chat.tool.running")}</span>
           )}
           {item.status === "error" && <span className="text-error">{t("chat.tool.error")}</span>}
+          {item.timeoutSecs !== undefined && item.timeoutSecs > 0 && (
+            <span className="text-text-muted" title={t("chat.ask_user.timed_hint", { seconds: item.timeoutSecs })}>
+              {t("chat.ask_user.timed_badge", { seconds: item.timeoutSecs })}
+            </span>
+          )}
         </div>
         <div className="px-3 py-2.5">
           <div className="text-base text-text mb-2 leading-relaxed prose-sm"><MarkdownRenderer content={item.question || t("chat.ask_user.empty_question")} preprocess /></div>

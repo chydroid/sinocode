@@ -177,7 +177,17 @@ impl AgentLoop {
                     }
                 }
 
-                // 记录待处理的 ask_user 调用，WaitingApproval 分支等待用户输入
+                // 记录待处理的 ask_user 调用，WaitingApproval 分支等待用户输入。
+                // 对标 DSH timed `ask_user_question`：可选 `timeout_secs` 让等待有界，
+                // 超时返回 pending 结果并继续；缺省仍是阻塞式，行为不变。
+                let timeout_secs =
+                    serde_json::from_str::<serde_json::Value>(&ask_tc.function.arguments)
+                        .ok()
+                        .and_then(|v| v.get("timeout_secs").and_then(|n| n.as_u64()))
+                        .filter(|n| *n > 0);
+                self.pending_user_input_timeout = timeout_secs.map(std::time::Duration::from_secs);
+                // 新一轮提问取代旧问题：旧的"仍可回答"标记作废。
+                self.pending_timed_question = None;
                 self.pending_user_input = Some(ask_tc.id.clone());
                 self.transition_to(AgentState::WaitingApproval, None);
                 return Ok(());

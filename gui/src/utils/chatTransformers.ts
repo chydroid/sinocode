@@ -105,6 +105,8 @@ export type AskUserDisplayItem = {
   placeholder?: string;
   /** 结构化回填 schema（可选），提交时回填字段化对象 */
   submissionSchema?: Record<string, unknown>;
+  /** timed ask_user 的等待上限（秒）；超时后问题仍可回答 */
+  timeoutSecs?: number;
 };
 
 export type ChatDisplayItem = (
@@ -455,7 +457,7 @@ export function computeFileEditWarnings(
 ///（参数可能是 JSON 字符串或对象）
 export function parseAskUserArgs(
   args: unknown
-): { question: string; options: string[]; kind: AskUserKind; placeholder?: string; submissionSchema?: Record<string, unknown> } {
+): { question: string; options: string[]; kind: AskUserKind; placeholder?: string; submissionSchema?: Record<string, unknown>; timeoutSecs?: number } {
   let obj: Record<string, unknown> = {};
   if (typeof args === "string") {
     try {
@@ -478,7 +480,11 @@ export function parseAskUserArgs(
     obj.submission_schema && typeof obj.submission_schema === "object"
       ? (obj.submission_schema as Record<string, unknown>)
       : undefined;
-  return { question, options, kind, placeholder, submissionSchema };
+  const timeoutSecs =
+    typeof obj.timeout_secs === "number" && obj.timeout_secs > 0
+      ? Math.floor(obj.timeout_secs)
+      : undefined;
+  return { question, options, kind, placeholder, submissionSchema, timeoutSecs };
 }
 
 export function displayItemsFromMessages(
@@ -788,7 +794,7 @@ export function rebuildDisplayItemsFromEvents(
         const callId = event.call_id || "";
         if (toolName === "ask_user") {
           // ask_user 渲染为交互式提问卡片（含选项按钮），不再显示普通工具调用卡片
-          const { question, options, kind, placeholder, submissionSchema } = parseAskUserArgs(
+          const { question, options, kind, placeholder, submissionSchema, timeoutSecs } = parseAskUserArgs(
             (event as any).tool_args ?? (event as any).arguments
           );
           items.push({
@@ -799,6 +805,7 @@ export function rebuildDisplayItemsFromEvents(
             kind,
             placeholder,
             submissionSchema,
+            timeoutSecs,
             status: "running",
           });
           break;
@@ -1385,7 +1392,7 @@ export function appendEvents(
         }
         if (toolName === "ask_user") {
           // ask_user 渲染为交互式提问卡片（含选项按钮），不再显示普通工具调用卡片
-          const { question, options, kind, placeholder, submissionSchema } = parseAskUserArgs(
+          const { question, options, kind, placeholder, submissionSchema, timeoutSecs } = parseAskUserArgs(
             (event as any).tool_args ?? (event as any).arguments
           );
           if (previewIdx >= 0) {
@@ -1398,6 +1405,7 @@ export function appendEvents(
               kind,
               placeholder,
               submissionSchema,
+              timeoutSecs,
               status: "running",
             };
             toolIdx.set(callId, previewIdx);
@@ -1411,6 +1419,7 @@ export function appendEvents(
               kind,
               placeholder,
               submissionSchema,
+              timeoutSecs,
               status: "running",
             });
           }

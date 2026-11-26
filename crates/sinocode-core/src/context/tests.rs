@@ -1371,6 +1371,75 @@ fn test_load_project_instructions_found() {
     let _ = std::fs::remove_dir(&tmp);
 }
 
+/// 对标 DSH `agent-instructions`：超预算时保留更具体的来源，并在模型可见的
+/// 预算行里点名被省略的路径，而不是静默砍掉尾部（旧行为会先丢本地覆盖）。
+#[test]
+fn test_instruction_budget_keeps_specific_and_names_omitted() {
+    use std::io::Write;
+
+    let root = std::env::temp_dir().join("sinocode_test_instr_budget_root");
+    let sub = root.join("pkg");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&sub).unwrap();
+
+    // 项目根：超大的宽泛指令（应被省略）
+    let broad = format!("BROAD_ROOT_MARKER {}\n", "x".repeat(70 * 1024));
+    let mut f = std::fs::File::create(root.join("SINOCODE.md")).unwrap();
+    f.write_all(broad.as_bytes()).unwrap();
+
+    // 子目录 + 本地覆盖：具体指令（应保留）
+    std::fs::write(sub.join("AGENTS.md"), "SUBDIR_SPECIFIC_MARKER\n").unwrap();
+    std::fs::write(sub.join("SINOCODE.local.md"), "LOCAL_OVERRIDE_MARKER\n").unwrap();
+
+    let result = load_project_instructions_with_cwd(&root, &sub).expect("应有指令");
+    assert!(result.len() <= super::instructions::MAX_INSTRUCTIONS_SIZE);
+    assert!(
+        result.contains("<system-reminder>"),
+        "超预算时应有模型可见的预算标记: {result}"
+    );
+    assert!(
+        result.contains("Workspace instruction budget") && result.contains("omitted"),
+        "预算行应点名被省略来源: {result}"
+    );
+    assert!(
+        result.contains("SINOCODE.md"),
+        "预算行应给出被省略文件路径: {result}"
+    );
+    assert!(
+        result.contains("SUBDIR_SPECIFIC_MARKER") && result.contains("LOCAL_OVERRIDE_MARKER"),
+        "更具体的子目录/本地覆盖指令必须保留: {result}"
+    );
+    assert!(
+        !result.contains("BROAD_ROOT_MARKER"),
+        "宽泛的超大根指令应被省略: {result}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 单个最具体来源就超预算时：截断到预算内、UTF-8 安全，并点名 truncated。
+#[test]
+fn test_instruction_budget_truncates_most_specific_safely() {
+    let root = std::env::temp_dir().join("sinocode_test_instr_budget_truncate");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    // 多字节字符，确保二分截断落在 char_boundary 上，不 panic
+    let huge = "中".repeat(super::instructions::MAX_INSTRUCTIONS_SIZE + 100);
+    std::fs::write(root.join("SINOCODE.md"), huge).unwrap();
+
+    let result = load_project_instructions(&root).expect("应有指令");
+    assert!(result.len() <= super::instructions::MAX_INSTRUCTIONS_SIZE);
+    assert!(result.is_char_boundary(result.len()));
+    assert!(result.contains("truncated"), "应点名被截断来源: {result}");
+    assert!(
+        result.contains("Workspace instruction budget"),
+        "应有预算行: {result}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn test_load_project_instructions_priority() {
     use std::io::Write;

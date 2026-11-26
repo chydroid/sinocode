@@ -331,6 +331,7 @@ impl AgentLoop {
 
                 let success = exec_result.success;
                 let error_msg = exec_result.error.clone();
+                let error_code = exec_result.error_code.clone();
                 self.record_tool_outcome(&tc.id, tool_name, args, success, error_msg.as_deref())
                     .await;
 
@@ -365,10 +366,17 @@ impl AgentLoop {
                     )
                     .await;
                 // 结构化结果并入模型可见文本（形状见 Tool::output_schema）
-                let content = Self::merge_structured_content(
+                let mut content = Self::merge_structured_content(
                     content,
                     exec_result.structured_content.as_ref(),
                 );
+                // 对标 DSH `tool/result.error.code`：失败时把稳定码放进模型可见
+                // 文本，模型可据此自纠（而不是只能猜自然语言错误里的关键词）。
+                if !success {
+                    if let Some(code) = error_code.as_deref() {
+                        content.push_str(&format!("\n[error_code: {code}]"));
+                    }
+                }
 
                 // 引擎归一 B4：把「call_id + 结果正文」成对透出（TUI 结果卡片
                 // 按 call_id 精确匹配并解析 diff）。与 ToolCallFinished 互补：

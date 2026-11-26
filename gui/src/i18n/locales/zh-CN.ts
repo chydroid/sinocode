@@ -80,6 +80,8 @@ const zhCN = {
   "chat.ask_user.confirm": "确认",
   "chat.ask_user.cancel": "取消",
   "chat.ask_user.editor_placeholder": "请输入或编辑你的回答...",
+  "chat.ask_user.timed_badge": "限时 {seconds}s",
+  "chat.ask_user.timed_hint": "超时后会自动继续，问题仍可稍后回答",
   // R-v1.0.309: select/confirm 两阶段交互新增词条
   "chat.ask_user.selected": "已选择：",
   "chat.ask_user.note_optional": "补充说明（可选）",

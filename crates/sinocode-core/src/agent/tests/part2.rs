@@ -3276,6 +3276,91 @@ async fn test_run_ask_user_pause_and_resume() {
     );
 }
 
+/// 对标 DSH timed ask_user：带 timeout_secs 且用户不回答时，必须超时返回
+/// pending 结果并让 Agent 继续，不能无限阻塞。
+#[tokio::test]
+async fn test_run_ask_user_timed_returns_pending() {
+    let timed = ChatResponse {
+        capture: Default::default(),
+        id: "mock-timed".to_string(),
+        model: "mock-model".to_string(),
+        choices: vec![Choice {
+            index: 0,
+            message: ChatMessage::assistant_with_tools(
+                "",
+                vec![ToolCall {
+                    id: "call_ask_timed".to_string(),
+                    call_type: "function".to_string(),
+                    function: FunctionCall {
+                        name: "ask_user".to_string(),
+                        arguments: r#"{"question": "选一个", "timeout_secs": 1}"#.to_string(),
+                    },
+                }],
+            ),
+            finish_reason: "tool_calls".to_string(),
+        }],
+        usage: Usage {
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            total_tokens: 15,
+            ..Default::default()
+        },
+        thinking: None,
+    };
+    let provider = MockQueueProvider::new(vec![
+        timed,
+        MockQueueProvider::text_response("用户未回答，我继续当前任务。\n## 任务完成\n完成"),
+        MockQueueProvider::text_response("已收到迟到回答。\n## 任务完成\n完成"),
+    ]);
+    let mut agent = create_test_agent(provider);
+    let user_tx = agent
+        .user_input_sender()
+        .expect("应能获取 ask_user 用户输入发送端");
+    let _event_rx = agent.subscribe().unwrap();
+
+    // 第一轮：不带 UI 回答，必须超时返回 pending 并继续。
+    let run_result = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        agent.run_turn("请给出建议".to_string()),
+    )
+    .await
+    .expect("timed ask_user 必须超时继续，不能无限阻塞");
+    assert!(run_result.is_ok(), "run 应成功: {:?}", run_result.err());
+    let (_, messages) = run_result.unwrap();
+    let pending = messages
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("call_ask_timed"));
+    assert!(pending.is_some(), "应有 ask_user 的工具结果消息");
+    let pending_text = pending.unwrap().content.as_text();
+    assert!(
+        pending_text.contains("\"pending\":true") && pending_text.contains("call_ask_timed"),
+        "pending 结果应含稳定 JSON: {pending_text}"
+    );
+
+    // 第二轮：用户在超时后才点"发送回答"，迟到回答必须在迭代边界注入。
+    user_tx.send("方案B".to_string()).await.unwrap();
+    let second = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        agent.run_turn("继续".to_string()),
+    )
+    .await
+    .expect("第二轮应正常完成");
+    assert!(second.is_ok(), "第二轮 run 应成功: {:?}", second.err());
+    let (_, messages2) = second.unwrap();
+    assert!(
+        messages2.iter().any(|m| {
+            m.role == "user"
+                && m.content.as_text().contains("迟到回答")
+                && m.content.as_text().contains("方案B")
+        }),
+        "迟到回答应注入为 user 消息: {:?}",
+        messages2
+            .iter()
+            .map(|m| (&m.role, m.content.as_text()))
+            .collect::<Vec<_>>()
+    );
+}
+
 /// ask_user 在 Headless/子代理模式（无用户输入通道）下回退为普通工具执行，不暂停
 #[tokio::test]
 async fn test_run_ask_user_headless_no_pause() {
@@ -6960,6 +7045,40 @@ async fn wait_agent_unknown_id_reports_failure_with_live_ids() {
         "错误应给出自我纠正路径: {}",
         text
     );
+}
+
+/// 对标 DSH `list_agents`：结构化结果必须带 `running` / `limit` 容量，
+/// 文本首行也要给出容量，不能只给裸 agents 数组。
+#[tokio::test]
+async fn list_agents_reports_capacity() {
+    let mut agent = create_test_agent(MockProvider::new());
+    let provider: Arc<dyn sinocode_models::provider::ModelProvider> = Arc::new(MockProvider::new());
+    let executor = Arc::new(ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext::default(),
+    ));
+    let manager = Arc::new(SubagentManager::new(provider, executor));
+    agent.set_subagent_manager(manager.clone());
+
+    let result = agent
+        .execute_agent_control_tool("list_agents", &serde_json::json!({}))
+        .await
+        .expect("控制工具不应返回 Err");
+    assert!(result.success);
+
+    let text = result.content.unwrap_or_default();
+    assert!(
+        text.contains("running/limit") && text.contains("子代理容量"),
+        "文本应给出容量: {text}"
+    );
+    let structured = result.structured_content.expect("应有结构化结果");
+    assert_eq!(structured["running"], serde_json::json!(0), "{structured}");
+    assert_eq!(
+        structured["limit"],
+        serde_json::json!(manager.max_concurrent()),
+        "{structured}"
+    );
+    assert!(structured["agents"].is_array(), "{structured}");
 }
 
 /// 目标工具：create → get → update → clear，且复用 root_goal + GoalCondition。

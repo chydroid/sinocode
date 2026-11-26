@@ -1532,6 +1532,12 @@ impl ToolRegistry {
         self.register_job_tools()?;
         // 附件取回：图片卸载的唯一恢复入口，延迟池。
         self.register_attachment_tools()?;
+        // MCP 资源：客户端已有 resources/list|read，但此前没有模型可见工具；
+        // 对标 DSH 的 list_mcp_resources / read_mcp_resource，进延迟池不占每轮 token。
+        self.register_mcp_resource_tools()?;
+        // ask_user 的 schema 广告：真正执行在 AgentLoop 元工具层（有用户输入通道
+        // 时才会拦截）；这里只让模型看到参数，含 timed 模式的 timeout_secs。
+        self.register_ask_user_tool()?;
 
         tracing::info!(
             "已注册 {} 个内置工具（其中 {} 个为延迟工具，不占每轮上下文）",
@@ -1539,6 +1545,99 @@ impl ToolRegistry {
             self.deferred_catalog().len()
         );
         Ok(())
+    }
+
+    /// 注册 MCP 资源工具（对标 DSH `list_mcp_resources` / `read_mcp_resource`）
+    ///
+    /// 客户端层的 `list_resources` / `read_resource` 早已存在，但此前没有任何
+    /// 模型可见工具能触达它们（零调用）。这里只登记元数据；真正的执行复用
+    /// 执行器的 `mcp_clients`，与 `search_tools` / `list_mcp_servers` 同构。
+    /// 两者都是只读能力，进延迟池，不增加 Tier1 前缀字节。
+    pub fn register_mcp_resource_tools(&self) -> ToolResult<()> {
+        if self.contains("list_mcp_resources") || self.is_deferred("list_mcp_resources") {
+            return Ok(());
+        }
+        self.register(
+            Tool::new(
+                "list_mcp_resources",
+                "列出已连接 MCP 服务器暴露的资源（uri / 名称 / MIME 类型）。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string", "description": "可选：只看指定 MCP 服务器的资源"}
+                },
+                "required": []
+            }))
+            .with_system_prompt_snippet("列出 MCP 资源（需要读取服务器提供的文档/数据时）")
+            .with_usage_guidelines([
+                "先用本工具拿到资源 uri，再用 read_mcp_resource 读取内容",
+                "未连接 MCP 服务器时返回空列表",
+            ])
+            .with_deferred(),
+        )?;
+
+        self.register(
+            Tool::new(
+                "read_mcp_resource",
+                "按 uri 读取 MCP 资源内容（文本或 base64 blob）。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "uri": {"type": "string", "description": "资源 uri，来自 list_mcp_resources"},
+                    "server": {"type": "string", "description": "可选：指定 MCP 服务器（多服务器有同名 uri 时）"}
+                },
+                "required": ["uri"]
+            }))
+            .with_system_prompt_snippet("读取 MCP 资源内容（uri 来自 list_mcp_resources）")
+            .with_deferred(),
+        )?;
+        Ok(())
+    }
+
+    /// 注册 `ask_user` 的 schema 广告（对标 DSH `ask_user_question`）。
+    ///
+    /// 执行仍在 AgentLoop 元工具层：`impl_step` 在检测到本工具且存在用户输入
+    /// 通道时直接拦截；注册表条目只负责让模型在 `<deferred_tools>` 里看到
+    /// `question` / `options` / `timeout_secs`，不产生第二次执行。
+    pub fn register_ask_user_tool(&self) -> ToolResult<()> {
+        if self.contains("ask_user") || self.is_deferred("ask_user") {
+            return Ok(());
+        }
+        self.register(
+            Tool::new(
+                "ask_user",
+                "向用户提问并等待回答；带 timeout_secs 时超时返回 pending 结果并继续。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(false)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "要问用户的问题"},
+                    "options": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选：候选答案"
+                    },
+                    "timeout_secs": {
+                        "type": "integer",
+                        "description": "可选：等待秒数；超时后返回 pending 结果，问题仍可稍后回答"
+                    }
+                },
+                "required": ["question"]
+            }))
+            .with_system_prompt_snippet("向用户提问（需要用户决策时；可设 timeout_secs 限时）")
+            .with_deferred(),
+        )
     }
 
     /// 注册会话历史工具（v1.0.440 改为延迟工具，无条件注册）

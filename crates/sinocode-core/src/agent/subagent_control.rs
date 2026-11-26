@@ -43,21 +43,33 @@ impl AgentLoop {
         match tool_name {
             "list_agents" => {
                 let agents = manager.list_active().await;
+                // 对标 DSH `list_agents` 的 `{ running, limit, agents }`：
+                // running 是活跃槽位，limit 是并发上限；容量是观测值而非预留值。
+                // 边界：只统计本地 SubagentManager 活跃表，不含跨进程子代理。
+                let running = manager.active_count().await;
+                let limit = manager.max_concurrent();
+                let capacity = format!("子代理容量: {running}/{limit}（running/limit）");
                 if agents.is_empty() {
-                    return Ok(
-                        ToolExecutionResult::success(tool_name, "当前没有运行中的子代理。")
-                            .with_structured_content(serde_json::json!({ "agents": [] })),
-                    );
+                    return Ok(ToolExecutionResult::success(
+                        tool_name,
+                        format!("{capacity}\n当前没有运行中的子代理。"),
+                    )
+                    .with_structured_content(
+                        serde_json::json!({ "running": running, "limit": limit, "agents": [] }),
+                    ));
                 }
-                let mut text = format!("运行中的子代理 {} 个：\n", agents.len());
+                let mut text = format!("{capacity}\n运行中的子代理 {} 个：\n", agents.len());
                 for agent in &agents {
                     text.push_str(&format!(
                         "- {} | {} | {:?} | 嵌套深度 {}\n",
                         agent.id, agent.name, agent.status, agent.nesting_level
                     ));
                 }
-                Ok(ToolExecutionResult::success(tool_name, text)
-                    .with_structured_content(serde_json::json!({ "agents": agents })))
+                Ok(
+                    ToolExecutionResult::success(tool_name, text).with_structured_content(
+                        serde_json::json!({ "running": running, "limit": limit, "agents": agents }),
+                    ),
+                )
             }
             "send_message" => {
                 let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");

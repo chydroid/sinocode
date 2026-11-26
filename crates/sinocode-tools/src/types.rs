@@ -594,6 +594,14 @@ pub struct ToolExecutionResult {
     /// 错误信息（失败时）
     pub error: Option<String>,
 
+    /// 机器可读错误码（对标 DSH `tool/result` 的 `error.code`）。
+    ///
+    /// 失败路径自动从错误消息推断一个稳定码；也可用 `failure_with_code`
+    /// 显式覆盖。成功时为 `None`。旧日志/旧 RPC 无此字段，`serde(default)`
+    /// 保证兼容。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+
     /// 执行耗时（毫秒）
     pub duration_ms: u64,
 
@@ -660,6 +668,56 @@ pub struct AsyncPending {
     pub max_wait_secs: u64,
 }
 
+/// 从错误消息推断稳定机器码。
+///
+/// 对标 DSH 的 `INVALID_ARGS` / `FS_NOT_FOUND` / `PERMISSION_DENIED` 等
+/// `tool/result.error.code`。这是**兜底分类**：能拿到 `ToolError` 类型的
+/// 调用点应优先用 `failure_with_code` 显式指定；这里只服务大量现存的字符串
+/// 失败路径，避免一次改完所有失败点。
+pub fn infer_error_code(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("invalid arg")
+        || lower.contains("missing required")
+        || lower.contains("需要非空")
+        || lower.contains("参数")
+        || lower.contains("invalid json")
+    {
+        "INVALID_ARGS"
+    } else if lower.contains("rate limit")
+        || lower.contains("429")
+        || lower.contains("too many requests")
+    {
+        "RATE_LIMITED"
+    } else if lower.contains("timeout") || lower.contains("超时") || lower.contains("timed out") {
+        "TIMEOUT"
+    } else if lower.contains("cancel") || lower.contains("取消") {
+        "CANCELLED"
+    } else if lower.contains("permission")
+        || lower.contains("denied")
+        || lower.contains("拒绝")
+        || lower.contains("forbidden")
+        || lower.contains("unauthorized")
+        || lower.contains("sandbox")
+    {
+        "PERMISSION_DENIED"
+    } else if lower.contains("not found")
+        || lower.contains("不存在")
+        || lower.contains("no such file")
+        || lower.contains("未找到")
+    {
+        "NOT_FOUND"
+    } else if lower.contains("dns")
+        || lower.contains("connection refused")
+        || lower.contains("network")
+        || lower.contains("network unreachable")
+        || lower.contains("web fetch")
+    {
+        "NETWORK_ERROR"
+    } else {
+        "EXECUTION_FAILED"
+    }
+}
+
 impl ToolExecutionResult {
     /// 创建成功结果
     pub fn success(tool_name: impl Into<String>, content: impl Into<String>) -> Self {
@@ -668,6 +726,7 @@ impl ToolExecutionResult {
             tool_name: tool_name.into(),
             content: Some(content.into()),
             error: None,
+            error_code: None,
             duration_ms: 0,
             metadata: HashMap::new(),
             details: None,
@@ -680,13 +739,16 @@ impl ToolExecutionResult {
         }
     }
 
-    /// 创建失败结果
+    /// 创建失败结果，并从错误消息推断稳定错误码。
     pub fn failure(tool_name: impl Into<String>, error: impl Into<String>) -> Self {
+        let error = error.into();
+        let code = infer_error_code(&error);
         Self {
             success: false,
             tool_name: tool_name.into(),
             content: None,
-            error: Some(error.into()),
+            error: Some(error),
+            error_code: Some(code.to_string()),
             duration_ms: 0,
             metadata: HashMap::new(),
             details: None,
@@ -697,6 +759,26 @@ impl ToolExecutionResult {
             background_id: None,
             async_pending: None,
         }
+    }
+
+    /// 创建失败结果并显式指定错误码。
+    pub fn failure_with_code(
+        tool_name: impl Into<String>,
+        error: impl Into<String>,
+        code: impl Into<String>,
+    ) -> Self {
+        let mut result = Self::success(tool_name, "");
+        result.success = false;
+        result.content = None;
+        result.error = Some(error.into());
+        result.error_code = Some(code.into());
+        result
+    }
+
+    /// 覆盖错误码（用于推断不准确时显式指定）。
+    pub fn with_error_code(mut self, code: impl Into<String>) -> Self {
+        self.error_code = Some(code.into());
+        self
     }
 
     /// 设置执行耗时
@@ -1608,6 +1690,44 @@ pub fn sanitize_tool_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_infers_stable_error_codes() {
+        assert_eq!(
+            ToolExecutionResult::failure("edit_file", "missing required old_str").error_code,
+            Some("INVALID_ARGS".to_string())
+        );
+        assert_eq!(
+            ToolExecutionResult::failure("read_file", "文件不存在: x.rs").error_code,
+            Some("NOT_FOUND".to_string())
+        );
+        assert_eq!(
+            ToolExecutionResult::failure("run_command", "permission denied").error_code,
+            Some("PERMISSION_DENIED".to_string())
+        );
+        assert_eq!(
+            ToolExecutionResult::failure("web_fetch", "connection refused").error_code,
+            Some("NETWORK_ERROR".to_string())
+        );
+        assert_eq!(
+            ToolExecutionResult::failure("x", "unknown failure").error_code,
+            Some("EXECUTION_FAILED".to_string())
+        );
+        assert_eq!(ToolExecutionResult::success("x", "ok").error_code, None);
+    }
+
+    #[test]
+    fn tool_error_code_and_into_failure() {
+        use crate::error::ToolError;
+        let err = ToolError::InvalidArguments {
+            tool: "t".into(),
+            message: "bad".into(),
+        };
+        assert_eq!(err.code(), "INVALID_ARGS");
+        let result = err.into_failure("t");
+        assert!(!result.success);
+        assert_eq!(result.error_code, Some("INVALID_ARGS".to_string()));
+    }
 
     // ══════════════════════════════════════════════════════════════════
     // v1.0.437：路径白名单匹配（授权粒度从「工具名」细化到「路径」）

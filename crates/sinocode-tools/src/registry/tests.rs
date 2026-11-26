@@ -426,6 +426,7 @@ fn deferred_tool_inventory_is_frozen() {
 
     let names = deferred_names_sorted(&registry);
     let expected = vec![
+        "ask_user",
         "create_goal",
         "get_goal",
         "interrupt_agent",
@@ -434,10 +435,12 @@ fn deferred_tool_inventory_is_frozen() {
         "job_output",
         "list_agents",
         "list_directory",
+        "list_mcp_resources",
         "list_sessions",
         "memory_save",
         "memory_search",
         "read_attachment",
+        "read_mcp_resource",
         "read_session_history",
         "read_tool_result",
         "run_subagents_parallel",

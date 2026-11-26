@@ -174,20 +174,92 @@ pub fn load_project_instructions(project_root: &Path) -> Option<String> {
     load_project_instructions_with_cwd(project_root, project_root)
 }
 
+/// 一条已加载的指令来源。
+///
+/// 对标 DSH `agent-instructions` 的 `LoadedInstructionFile`：预算裁剪需要知道
+/// 每个来源的**路径**，才能在模型可见的预算行里点名被省略/截断的文件。
+/// `parts` 的顺序从最宽泛到最具体（全局 → 项目根 → 子目录 → 本地覆盖），
+/// 与 DSH 的 `files` 顺序一致：裁剪时优先丢弃**最不具体**的来源。
+struct InstructionPart {
+    #[allow(dead_code)] // label 保留给诊断；预算行用的是 path
+    label: String,
+    path: PathBuf,
+    content: String,
+}
+
+/// 把指令来源按稳定顺序拼成一段文本（与历史字节完全一致）。
+fn join_instruction_parts(parts: &[InstructionPart]) -> String {
+    let mut combined = String::new();
+    for part in parts {
+        if !combined.is_empty() {
+            combined.push_str("\n\n---\n\n");
+        }
+        combined.push_str(&part.content);
+    }
+    combined
+}
+
+/// 相对项目根展示指令路径；不在项目根下（如全局指令）时展示原路径。
+fn display_instruction_path(path: &Path, project_root: &Path) -> String {
+    let rel = path.strip_prefix(project_root).unwrap_or(path);
+    rel.to_string_lossy().replace('\\', "/")
+}
+
+/// 生成模型可见的预算标记。仅在发生裁剪时出现，未裁剪时输出与历史字节一致。
+///
+/// 对标 DSH `Workspace instruction budget N bytes: omitted ...; truncated ...
+/// from X to Y bytes`，让模型明确知道哪些指令没进入上下文，而不是静默丢失后
+/// 仍自信地引用被裁掉的规则。
+fn instruction_budget_marker(
+    max_bytes: usize,
+    omitted: &[InstructionPart],
+    truncated: Option<(&InstructionPart, usize, usize)>,
+    project_root: &Path,
+) -> String {
+    let mut details: Vec<String> = Vec::new();
+    if !omitted.is_empty() {
+        let names: Vec<String> = omitted
+            .iter()
+            .map(|p| display_instruction_path(&p.path, project_root))
+            .collect();
+        details.push(format!("omitted {}", names.join(", ")));
+    }
+    if let Some((part, original, included)) = truncated {
+        details.push(format!(
+            "truncated {} from {} to {} bytes",
+            display_instruction_path(&part.path, project_root),
+            original,
+            included
+        ));
+    }
+    format!(
+        "<system-reminder>\nWorkspace instruction budget {} bytes: {}\n</system-reminder>",
+        max_bytes,
+        details.join("; ")
+    )
+}
+
 /// 读取项目指令文件（带工作目录的层级发现）
 ///
 /// `cwd` 用于确定子目录层级发现的终点。
+///
+/// 预算语义（对标 DSH `agent-instructions`）：
+/// - 总大小不超限时原样返回，输出字节与历史完全一致（不破坏 prompt cache）；
+/// - 超限时**从最宽泛的来源开始丢弃**，保留更具体的子目录/本地覆盖指令；
+/// - 在模型可见的 `<system-reminder>` 预算行里点名被省略/截断的路径。
 pub fn load_project_instructions_with_cwd(project_root: &Path, cwd: &Path) -> Option<String> {
-    let mut parts: Vec<(String, String)> = Vec::new(); // (来源标签, 内容)
-    let mut total_size = 0usize;
+    let mut parts: Vec<InstructionPart> = Vec::new();
 
-    // 1. 全局指令
+    // 1. 全局指令（最宽泛）
     if let Some(global_path) = find_global_instructions() {
         if let Ok(content) = read_instructions_text(&global_path) {
             let processed =
                 process_imports(&content, global_path.parent().unwrap_or(Path::new(".")), 0);
-            total_size += processed.len();
-            parts.push(("全局".to_string(), processed));
+            parts.push(InstructionPart {
+                label: "全局".to_string(),
+                path: global_path.clone(),
+                content: processed,
+            });
             debug!("加载全局指令: {}", global_path.display());
         }
     }
@@ -196,8 +268,11 @@ pub fn load_project_instructions_with_cwd(project_root: &Path, cwd: &Path) -> Op
     if let Some(root_path) = find_instruction_file(project_root) {
         if let Ok(content) = read_instructions_text(&root_path) {
             let processed = process_imports(&content, project_root, 0);
-            total_size += processed.len();
-            parts.push(("项目根".to_string(), processed));
+            parts.push(InstructionPart {
+                label: "项目根".to_string(),
+                path: root_path.clone(),
+                content: processed,
+            });
             debug!("加载项目根指令: {}", root_path.display());
         }
     }
@@ -210,23 +285,29 @@ pub fn load_project_instructions_with_cwd(project_root: &Path, cwd: &Path) -> Op
             if let Some(dir_path) = find_instruction_file(&current) {
                 if let Ok(content) = read_instructions_text(&dir_path) {
                     let processed = process_imports(&content, &current, 0);
-                    total_size += processed.len();
-                    parts.push(("子目录".to_string(), processed));
+                    parts.push(InstructionPart {
+                        label: "子目录".to_string(),
+                        path: dir_path.clone(),
+                        content: processed,
+                    });
                     debug!("加载子目录指令: {}", dir_path.display());
                 }
             }
         }
     }
 
-    // 4. 本地覆盖文件（SINOCODE.local.md）
+    // 4. 本地覆盖文件（最具体，SINOCODE.local.md）
     let local_candidates = ["SINOCODE.local.md", "AGENTS.local.md", "CLAUDE.local.md"];
     for name in &local_candidates {
         let local_path = cwd.join(name);
         if local_path.is_file() {
             if let Ok(content) = read_instructions_text(&local_path) {
                 let processed = process_imports(&content, cwd, 0);
-                total_size += processed.len();
-                parts.push(("本地覆盖".to_string(), processed));
+                parts.push(InstructionPart {
+                    label: "本地覆盖".to_string(),
+                    path: local_path.clone(),
+                    content: processed,
+                });
                 debug!("加载本地覆盖指令: {}", local_path.display());
             }
             break;
@@ -237,35 +318,82 @@ pub fn load_project_instructions_with_cwd(project_root: &Path, cwd: &Path) -> Op
         return None;
     }
 
-    // 合并所有指令，带来源标签
-    let mut combined = String::new();
-    for (_label, content) in &parts {
-        if !combined.is_empty() {
-            combined.push_str("\n\n---\n\n");
-        }
-        combined.push_str(content);
+    let full = join_instruction_parts(&parts);
+    if full.len() <= MAX_INSTRUCTIONS_SIZE {
+        info!(
+            "加载项目指令: {} 个来源，总计 {} 字节",
+            parts.len(),
+            full.len()
+        );
+        return Some(full.trim().to_string());
     }
 
-    // 大小限制
-    if total_size > MAX_INSTRUCTIONS_SIZE {
-        warn!(
-            "项目指令总大小 {} 字节超过限制 {} 字节，将截断",
-            total_size, MAX_INSTRUCTIONS_SIZE
-        );
-        // 使用 char_boundary 安全截断，防止在 UTF-8 字符中间截断导致 panic
-        let mut end = MAX_INSTRUCTIONS_SIZE;
-        while end > 0 && !combined.is_char_boundary(end) {
+    warn!(
+        "项目指令总大小 {} 字节超过限制 {} 字节，按优先级裁剪（保留更具体来源）",
+        full.len(),
+        MAX_INSTRUCTIONS_SIZE
+    );
+
+    // 先尝试从前面丢弃最宽泛的来源，直到剩余（含预算行）能放进预算。
+    for start in 1..parts.len() {
+        let marker =
+            instruction_budget_marker(MAX_INSTRUCTIONS_SIZE, &parts[..start], None, project_root);
+        let candidate = format!("{}\n\n{}", marker, join_instruction_parts(&parts[start..]));
+        if candidate.len() <= MAX_INSTRUCTIONS_SIZE {
+            info!(
+                "项目指令裁剪: 省略 {} 个宽泛来源，保留 {} 个具体来源（{} 字节）",
+                start,
+                parts.len() - start,
+                candidate.len()
+            );
+            return Some(candidate.trim().to_string());
+        }
+    }
+
+    // 连最具体的单个来源都放不下：只保留它，截断内容到刚好装下预算行。
+    let most_specific = parts.last().expect("parts 非空");
+    let omitted = &parts[..parts.len() - 1];
+    let original_len = most_specific.content.len();
+    let content = &most_specific.content;
+    let mut low = 0usize;
+    let mut high = original_len;
+    let mut best = String::new();
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        let mut end = mid.min(original_len);
+        while end > 0 && !content.is_char_boundary(end) {
             end -= 1;
         }
-        combined.truncate(end);
+        let marker = instruction_budget_marker(
+            MAX_INSTRUCTIONS_SIZE,
+            omitted,
+            Some((most_specific, original_len, end)),
+            project_root,
+        );
+        let candidate = format!("{}\n\n{}", marker, &content[..end]);
+        if candidate.len() <= MAX_INSTRUCTIONS_SIZE {
+            best = candidate;
+            low = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            high = mid - 1;
+        }
     }
-
+    // 预算行本身极端情况下仍超限时，按字符边界兜底截断，绝不 panic。
+    if best.len() > MAX_INSTRUCTIONS_SIZE {
+        let mut end = MAX_INSTRUCTIONS_SIZE;
+        while end > 0 && !best.is_char_boundary(end) {
+            end -= 1;
+        }
+        best.truncate(end);
+    }
     info!(
-        "加载项目指令: {} 个来源，总计 {} 字节",
-        parts.len(),
-        combined.len()
+        "项目指令裁剪: 仅保留最具体来源并截断（{} → {} 字节）",
+        original_len,
+        best.len()
     );
-    Some(combined.trim().to_string())
+    Some(best.trim().to_string())
 }
 
 /// 生成初始 SINOCODE.md 文件内容

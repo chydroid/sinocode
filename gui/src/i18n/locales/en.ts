@@ -82,6 +82,8 @@ const en: TranslationDict = {
   "chat.ask_user.confirm": "Confirm",
   "chat.ask_user.cancel": "Cancel",
   "chat.ask_user.editor_placeholder": "Type or edit your answer...",
+  "chat.ask_user.timed_badge": "Limit {seconds}s",
+  "chat.ask_user.timed_hint": "The agent continues after timeout; you can still answer later",
   // R-v1.0.309: select/confirm two-phase interaction new keys
   "chat.ask_user.selected": "Selected: ",
   "chat.ask_user.note_optional": "Additional note (optional)",

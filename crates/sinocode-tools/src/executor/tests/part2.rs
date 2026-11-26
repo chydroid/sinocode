@@ -2231,6 +2231,70 @@ async fn test_list_mcp_servers_no_clients() {
     );
 }
 
+// ── MCP 资源工具（对标 DSH list_mcp_resources / read_mcp_resource） ──
+
+#[tokio::test]
+async fn test_list_mcp_resources_no_clients() {
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, ToolContext::default());
+
+    let result = executor
+        .execute("list_mcp_resources", &serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(result.success);
+    let content = result.content.unwrap();
+    assert!(content.contains("没有已连接的 MCP"), "{content}");
+    assert_eq!(
+        result.structured_content.unwrap()["resources"],
+        serde_json::json!([])
+    );
+}
+
+#[tokio::test]
+async fn test_mcp_resource_tools_reach_clients_path() {
+    // 设置空的共享客户端列表：list 应走到 mcp_clients 路径并返回「没有可用资源」，
+    // 而不是「没有已连接的 MCP」——证明工具真的接到了客户端，不是空转桩。
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, ToolContext::default());
+    let clients: crate::mcp::SharedMcpClients = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    executor.set_mcp_clients(clients);
+
+    let listed = executor
+        .execute("list_mcp_resources", &serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(listed.success);
+    assert!(
+        listed.content.unwrap().contains("没有可用的 MCP 资源"),
+        "应走 mcp_clients 分支"
+    );
+
+    // uri 缺失时必须明确失败，不给模型空成功。
+    let missing_uri = executor
+        .execute("read_mcp_resource", &serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(!missing_uri.success, "缺 uri 应失败");
+
+    // 有客户端但找不到 uri：明确失败并回显 uri，便于模型纠正。
+    let not_found = executor
+        .execute(
+            "read_mcp_resource",
+            &serde_json::json!({"uri": "file:///missing.md"}),
+        )
+        .await
+        .unwrap();
+    assert!(!not_found.success);
+    assert!(
+        not_found
+            .error
+            .unwrap_or_default()
+            .contains("file:///missing.md"),
+        "失败应回显 uri"
+    );
+}
+
 // ── is_dangerous_command 加固测试 ──
 
 #[test]

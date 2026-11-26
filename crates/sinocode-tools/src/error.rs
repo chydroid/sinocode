@@ -48,5 +48,32 @@ pub enum ToolError {
     RequestNotFound(String),
 }
 
+impl ToolError {
+    /// 稳定的机器可读错误码（对标 DSH `tool/result.error.code`）。
+    ///
+    /// 与展示文案解耦：文案可随时润色，码用于模型自纠与统计，承诺稳定。
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::ToolNotFound(_) => "TOOL_NOT_FOUND",
+            Self::InvalidArguments { .. } => "INVALID_ARGS",
+            Self::TimeoutError(_) => "TIMEOUT",
+            Self::PermissionDenied(_) | Self::RequiresApproval(_) => "PERMISSION_DENIED",
+            Self::RequestNotFound(_) => "NOT_FOUND",
+            Self::Cancelled => "CANCELLED",
+            Self::NameConflict(_) => "NAME_CONFLICT",
+            Self::ExecutionFailed { .. } | Self::Internal(_) => "EXECUTION_FAILED",
+        }
+    }
+
+    /// 转成带显式错误码的失败结果。
+    pub fn into_failure(self, tool_name: impl Into<String>) -> crate::types::ToolExecutionResult {
+        crate::types::ToolExecutionResult::failure_with_code(
+            tool_name,
+            self.to_string(),
+            self.code(),
+        )
+    }
+}
+
 /// 工具系统的 Result 类型别名
 pub type ToolResult<T> = Result<T, ToolError>;

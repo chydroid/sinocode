@@ -616,6 +616,38 @@ $contracts = @(
     @{
         id = 'session-search-context-before'; needle = 'context_before_for'; minFiles = 1
         note = '检索结果的 context_before 必须由同会话前驱填充；缺调用该字段永远为 None'
+    },
+    @{
+        id = 'instruction-budget-visibility'; needle = 'instruction_budget_marker('; minHits = 3
+        note = '指令超预算必须保留更具体来源并在模型可见预算行点名路径：定义 + 丢弃/截断两条裁剪路径；缺一路会静默丢本地覆盖'
+    },
+    @{
+        id = 'mcp-resource-list'; needle = 'execute_list_mcp_resources('; minHits = 2
+        note = 'MCP 资源列举：impl_mcp_undo 实现 + impl_core 分派；缺分派则工具存在但调用不通'
+    },
+    @{
+        id = 'mcp-resource-read'; needle = 'execute_read_mcp_resource('; minHits = 2
+        note = 'MCP 资源读取：impl_mcp_undo 实现 + impl_core 分派；缺分派则 uri 能力不可用'
+    },
+    @{
+        id = 'mcp-resource-registry'; needle = 'register_mcp_resource_tools'; minHits = 2
+        note = 'MCP 资源工具：registry 定义 + register_builtin_tools 调用；缺调用则模型看不到工具'
+    },
+    @{
+        id = 'tool-error-code'; needle = 'infer_error_code('; minHits = 2
+        note = '结构化错误码：类型定义 + failure 构造函数；缺调用则失败结果没有 error_code'
+    },
+    @{
+        id = 'ask-user-timed'; needle = 'pending_user_input_timeout'; minFiles = 4
+        note = 'timed ask_user：字段声明 + 构造初始化 + 参数解析 + 超时分派；缺一路会无限阻塞或不返回 pending'
+    },
+    @{
+        id = 'ask-user-late-answer'; needle = 'pending_timed_question'; minFiles = 4
+        note = 'timed ask_user 迟到回答：字段 + 初始化 + 新提问作废旧标记 + 超时置位/迭代边界注入；缺一路则超时后用户回答丢失'
+    },
+    @{
+        id = 'ask-user-schema'; needle = 'register_ask_user_tool'; minHits = 2
+        note = 'ask_user schema 广告：registry 定义 + register_builtin_tools 调用；缺调用则模型看不到 timeout_secs 参数'
     }
 )
 

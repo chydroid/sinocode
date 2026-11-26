@@ -3006,6 +3006,14 @@ pub struct AgentLoop {
     /// 待处理的 ask_user 工具调用 ID（WaitingApproval 处理时使用）
     pending_user_input: Option<String>,
 
+    /// 当前 ask_user 的可选等待时长（对标 DSH timed 模式）。
+    /// `None` 表示阻塞等用户；`Some` 表示超时后返回 pending 结果并继续。
+    pending_user_input_timeout: Option<std::time::Duration>,
+
+    /// 超时后仍可被用户回答的问题 id（对标 DSH `continued` 状态）。
+    /// 迟到回答在每个迭代边界注入为 user 消息，让模型在同一会话内看到答案。
+    pending_timed_question: Option<String>,
+
     /// 项目根目录（用于生成计划文件）
     project_root: PathBuf,
 
