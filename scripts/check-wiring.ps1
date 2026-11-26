@@ -648,6 +648,22 @@ $contracts = @(
     @{
         id = 'ask-user-schema'; needle = 'register_ask_user_tool'; minHits = 2
         note = 'ask_user schema 广告：registry 定义 + register_builtin_tools 调用；缺调用则模型看不到 timeout_secs 参数'
+    },
+    @{
+        id = 'schedule-tool-dispatch'; needle = 'execute_schedule_tool('; minHits = 2
+        note = '定时任务工具：schedule_tools 实现 + impl_step 拦截；缺拦截会当普通工具报未实现'
+    },
+    @{
+        id = 'schedule-tool-registry'; needle = 'register_schedule_tools'; minHits = 2
+        note = '定时任务工具：registry 定义 + register_builtin_tools 调用；缺调用则模型看不到 5 个工具'
+    },
+    @{
+        id = 'schedule-shared-handle'; needle = 'SharedTaskScheduler'; minFiles = 4
+        note = '共享调度句柄：core 类型 + AgentLoop 字段 + REPL 字段 + 注入接口；缺一处模型任务与执行泵会指向不同实例'
+    },
+    @{
+        id = 'schedule-injection'; needle = 'set_scheduler('; minFiles = 3
+        note = '调度器注入：AgentLoop setter + REPL 初始创建 + 重建回灌；缺一路则 /model 切换后任务失效'
     }
 )
 

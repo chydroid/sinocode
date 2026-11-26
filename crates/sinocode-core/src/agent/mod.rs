@@ -3003,6 +3003,10 @@ pub struct AgentLoop {
     /// ask_user 用户输入接收端
     user_input_rx: Option<mpsc::Receiver<String>>,
 
+    /// 宿主共享的定时任务调度器（REPL 有，GUI/TUI 可为 None）。
+    /// 模型侧 `schedule_*` 工具与宿主空闲泵必须指向同一个实例。
+    scheduler: Option<crate::scheduler::SharedTaskScheduler>,
+
     /// 待处理的 ask_user 工具调用 ID（WaitingApproval 处理时使用）
     pending_user_input: Option<String>,
 
@@ -3433,6 +3437,7 @@ mod persistence_effort;
 mod review;
 mod run_loop;
 mod run_single;
+mod schedule_tools;
 mod security_gate;
 mod state_machine;
 mod step_decide;

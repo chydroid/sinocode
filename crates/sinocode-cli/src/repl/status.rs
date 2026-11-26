@@ -13,7 +13,12 @@ impl ReplSession {
             .as_ref()
             .map(|al| al.checkpoint_count())
             .unwrap_or(0);
-        let task_count = self.scheduler.list_tasks().len();
+        let task_count = self
+            .scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list_tasks()
+            .len();
         let agent_loop_status = if self.agent_loop.is_some() {
             "已激活"
         } else {

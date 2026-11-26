@@ -1651,6 +1651,8 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
 
                 match session
                     .scheduler
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
                     .add_cron_task(command.clone(), &expression, command, None)
                 {
                     Ok(id) => {
@@ -1682,6 +1684,8 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 let command = parts[1].to_string();
                 match session
                     .scheduler
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
                     .add_interval_task(command.clone(), interval, command, None)
                 {
                     Ok(id) => {
@@ -1697,7 +1701,8 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
             }
         }
         "/tasks" => {
-            let tasks = session.scheduler.list_tasks();
+            let guard = session.scheduler.lock().unwrap_or_else(|e| e.into_inner());
+            let tasks = guard.list_tasks();
             if tasks.is_empty() {
                 println!("没有定时任务");
             } else {

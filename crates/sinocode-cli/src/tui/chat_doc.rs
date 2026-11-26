@@ -192,6 +192,41 @@ pub(super) fn build_live_tail(app: &App, width: usize) -> Vec<CachedRow> {
     let t = app.theme;
     let mut lines: Vec<CachedRow> = Vec::new();
 
+    // 本地命令（`!` / `!!`）执行记录：只做本端展示，`!!` 永不进模型上下文。
+    // 放在流式尾部最前——时间线上它们先于后续推理产出；`!` 的注入消息
+    // （user_injected）在历史段按标记跳过，这里画记录不会重复。
+    for rec in &app.local_commands {
+        let (badge, badge_color) = if rec.success {
+            (" ✓ ", Color::Green)
+        } else {
+            (" ✗ ", Color::Red)
+        };
+        lines.push(CachedRow::of(vec![
+            (Style::default().fg(Color::Cyan), "  ❯ ".to_string()),
+            (Style::default().fg(badge_color), badge.to_string()),
+            (Style::default().fg(t.code), format!("$ {}", rec.command)),
+            (
+                Style::default().fg(Color::DarkGray),
+                format!("({}ms)", rec.duration_ms),
+            ),
+        ]));
+        if rec.exclude_from_context {
+            lines.push(CachedRow::styled(
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::ITALIC),
+                "    · 不进入模型上下文（!!）",
+            ));
+        }
+        for line in rec.output.lines() {
+            lines.push(CachedRow::styled(
+                Style::default().fg(Color::DarkGray),
+                format!("    {line}"),
+            ));
+        }
+        lines.push(CachedRow::empty());
+    }
+
     // 流式增量阶段的工具调用预览：参数还在拼装，正式卡片要等 StreamDone
     // 之后由 ToolCallStart 创建，这里先给出「正在生成工具调用」的形态。
     for tc in &app.stream_tool_preview {

@@ -122,6 +122,8 @@ impl ReplSession {
                 if let Some(ref mgr) = self.subagent_manager {
                     new_agent_loop.set_subagent_manager(mgr.clone());
                 }
+                // 定时任务调度器随重建回灌：模型登记的任务必须仍能被执行泵触发。
+                new_agent_loop.set_scheduler(self.scheduler.clone());
                 // 沙箱守卫随重建回灌（漏挂 = /model 切换后沙箱静默失效）
                 self.attach_sandbox_guard(&mut new_agent_loop);
                 // 盲区 ③ 补齐：重建后的新引擎此前不带项目根——AGENTS.md 项目

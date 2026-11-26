@@ -64,6 +64,10 @@ impl ReplSession {
         // 引擎在压缩后 / 返回前写入此槽；会话保存时据此落盘，--resume 时据此恢复。
         let context_snapshot = Arc::new(RwLock::new(None));
 
+        // 定时任务调度器：/schedule、/loop 与模型 schedule_* 工具共享同一实例，
+        // 模型登记的任务才能被 REPL 空闲泵到点执行。
+        let scheduler = Arc::new(std::sync::Mutex::new(TaskScheduler::new()));
+
         // 尝试从路由器的默认提供商创建 AgentLoop（引擎归一 B2：注入 hooks）
         let hook_manager = plugin_runtime
             .try_read()
@@ -93,6 +97,11 @@ impl ReplSession {
         // 退出保存时据此落盘，--resume 时据此恢复压缩历史。
         if let Some(ref mut agent) = agent_loop {
             agent.set_context_snapshot_store(context_snapshot.clone());
+        }
+
+        // 定时任务接线：模型工具与宿主空闲泵共享同一个调度器实例。
+        if let Some(ref mut agent) = agent_loop {
+            agent.set_scheduler(scheduler.clone());
         }
 
         // 沙箱守卫接线：与 GUI 同一份语义（网络访问/严格模式/危险命令硬检）。
@@ -211,7 +220,7 @@ impl ReplSession {
             total_completion_tokens: 0,
             max_tool_iterations: max_iterations,
             extended_thinking,
-            scheduler: TaskScheduler::new(),
+            scheduler: scheduler.clone(),
             output_style: OutputStyle::Default,
             agent_effort_level: AgentEffortLevel::default(),
             agent_loop,

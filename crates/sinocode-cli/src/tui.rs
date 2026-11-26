@@ -62,6 +62,7 @@ pub(crate) mod engine_adapter;
 #[cfg(test)]
 pub(crate) use engine_adapter::run_agent_loop;
 pub(crate) mod keymap;
+mod local_command;
 mod render;
 mod render_card;
 mod rows;
@@ -157,6 +158,15 @@ pub(crate) enum AppEvent {
     CompactionNotice(String),
     /// 本地斜杠命令的异步结果（保存/列表/撤销/诊断等），以系统通知入对话
     CommandNotice(String),
+    /// 用户直连命令（`!` / `!!`）执行完毕
+    ///
+    /// `result` 是 `run_command` 的原始执行结果（`Box` 是因为错误分支较大，
+    /// 直接内联会让 `AppEvent` 的每个实例都变大）；`exclude_from_context`
+    /// 来自输入前缀，决定记录只做展示（`!!`）还是同时写入模型上下文（`!`）。
+    LocalCommandFinished {
+        exclude_from_context: bool,
+        result: Box<sinocode_tools::error::ToolResult<sinocode_tools::types::ToolExecutionResult>>,
+    },
     /// 打开期间周期检查已自动安装（staging 完成）：底栏提示「已装·重启可应用」，
     /// 同时推一条 toast（用户此刻在操作，必须有一次性可见确认）。
     UpdateInstalled { version: String },
@@ -552,6 +562,15 @@ pub struct App {
     /// 裁掉的是 `messages` 的前缀，归档追加在展示序列之前，保留段的行号
     /// 与工具卡片下标因此完全不变（滚动位置也不会跳）。
     archived_messages: Vec<ChatMessage>,
+    /// 本地命令（`!` / `!!`）的执行记录（只增不减）
+    ///
+    /// 与 `messages` 分离是刻意的：模型每轮由 core 重新装配历史
+    /// （`MessagesSynced` 整体替换 `messages`），若把记录塞进 `messages`，
+    /// 波次结束后它就会被权威历史冲掉——`!!` 的「看得见但模型看不见」
+    /// 也就无从保证。这里只做**本端展示**，渲染层按顺序插在实时段尾部；
+    /// `!!` 的记录一次也不会进入请求（`!` 的记录另以注入消息进 `messages`）。
+    /// 换会话/清屏时与 `messages` 一同清空。
+    local_commands: Vec<local_command::LocalCommandRecord>,
     /// 上下文压缩提示（只增不减，随会话存在）：每次压缩在对话流压缩点插入
     /// 一行系统提示（如「⟳ 上下文已压缩：42 → 12 条消息」）。
     ///
@@ -1081,6 +1100,7 @@ impl App {
             cursor_position: 0,
             messages: Vec::new(),
             archived_messages: Vec::new(),
+            local_commands: Vec::new(),
             compaction_notices: Vec::new(),
             sig_memo: RefCell::new(MsgSigMemo::default()),
             // 引擎归一 B4：缓存路由键由 core `AgentLoop::prompt_cache_key()`
@@ -1285,6 +1305,114 @@ impl App {
         self.handle_slash_command(input, tx)
     }
 
+    /// 执行用户直连命令（`!` / `!!`），结果只落本端展示与（可选）模型上下文
+    ///
+    /// 同步等待在独立任务里跑（`spawn_local` 不行，这里用 `tokio::spawn` +
+    /// 事件回送）：命令可能跑几十秒，阻塞主线程会让 TUI 卡死、Ctrl+C 无效。
+    /// 因此走与斜杠命令同一套「后台 + 事件回灌」的形状，不新造一套生命周期。
+    ///
+    /// 审批：用户亲手敲下的命令即视为授权，临时置 `skip_approval` 并立即还原。
+    /// 安全面不降级——执行层仍先做危险命令硬拦截与白名单/路径检查（见
+    /// `local_command` 模块头注释）。
+    fn run_bang_command(
+        &mut self,
+        cmd: local_command::LocalCommand,
+        tx: mpsc::UnboundedSender<AppEvent>,
+    ) {
+        // 生成中不允许直连执行：本端命令会与后台轮次抢同一份输出/终端，
+        // 且 `!!` 的「不进上下文」在轮次中途没有可靠的插入点。与 Pi 同口径
+        // （它是「已有 bash 在跑就先提示取消」），这里更严格地要求先结束本轮。
+        if self.is_generating {
+            self.push_notice(
+                "正在推理中，无法执行本地命令（`!` / `!!`）。请等本轮结束，或按 Esc 中断后再试。",
+            );
+            return;
+        }
+        // Plan 模式只读：`!` 的语义是「动手」，与只读契约冲突，直接拒绝而不是
+        // 悄悄执行（否则 Plan 模式形同虚设）。
+        if self.plan_mode {
+            self.push_notice("Plan 模式（只读）下不执行本地命令。按 Ctrl+P 退出 Plan 模式后再试。");
+            return;
+        }
+
+        let executor = self.executor.clone();
+        let command = cmd.command.clone();
+        let exclude = cmd.exclude_from_context;
+
+        // 命令头先入对话流（与 Pi 同款：先看到 `$ cmd`，输出随后补上）
+        self.local_commands.push(local_command::LocalCommandRecord {
+            command: command.clone(),
+            exclude_from_context: exclude,
+            success: true,
+            exit_code: None,
+            output: String::new(),
+            truncated: false,
+            duration_ms: 0,
+        });
+        self.follow_to_bottom();
+
+        tokio::spawn(async move {
+            // 用户亲手敲下的命令即视为授权：用执行器现成的「本次允许」守卫，
+            // 它同时处理工具级（runtime_overrides）与命令级
+            // （session_allowed_commands）两道门，drop 时自动撤销——不能改成
+            // 直接置 `skip_approval`，那会在会话里长期放宽后续模型调用的审批。
+            // 危险命令硬拦截与沙箱/路径检查都在执行层，仍在守卫之外生效。
+            let _grant = executor.approve_once("run_command", Some(&command));
+            let result = executor
+                .execute("run_command", &serde_json::json!({ "command": command }))
+                .await;
+            let _ = tx.send(AppEvent::LocalCommandFinished {
+                exclude_from_context: exclude,
+                result: Box::new(result),
+            });
+        });
+    }
+
+    /// 收尾一条本地命令：补全执行记录，并决定是否写入模型上下文
+    ///
+    /// 记录对象在提交时已入 `local_commands`（先显示 `$ cmd` 占位行），
+    /// 这里按 `run_command` 的真实结果**原地更新末条**，而不是再 push 一条——
+    /// 否则对话区会出现「命令头 + 命令头+输出」两条。
+    fn finish_local_command(
+        &mut self,
+        exclude_from_context: bool,
+        result: &sinocode_tools::error::ToolResult<sinocode_tools::types::ToolExecutionResult>,
+    ) {
+        let Some(record) = self.local_commands.last_mut() else {
+            // 没有占位记录（理论上不会发生）：说明本端状态被清过，不再补写
+            return;
+        };
+        match result {
+            Ok(r) => {
+                *record = local_command::LocalCommandRecord::from_result(
+                    &record.command,
+                    exclude_from_context,
+                    r,
+                );
+            }
+            Err(e) => {
+                // 被安全门拒绝/执行失败：同样要如实展示，不能静默吞掉
+                record.success = false;
+                record.output = e.to_string();
+            }
+        }
+        let record = record.clone();
+
+        // `!` 才进模型上下文；`!!` 只留在本端（连注入消息都不生成）
+        if !exclude_from_context {
+            self.messages
+                .push(local_command::to_context_message(&record));
+            self.sig_memo.borrow_mut().valid = false;
+        }
+        self.follow_to_bottom();
+        self.status = AppStatus::Idle;
+        self.status_flash = Some(if record.success {
+            format!("本地命令完成（{} ms）", record.duration_ms)
+        } else {
+            "本地命令失败，详见输出".to_string()
+        });
+    }
+
     /// 发送用户消息，启动后台推理任务
     ///
     /// 生成期间的提交进 follow-up 队列（`drain_follow_up` 负责在本轮结束后提交），
@@ -1304,6 +1432,17 @@ impl App {
             if quit {
                 self.quit_requested = true;
             }
+            return;
+        }
+        // 本地命令拦截（`!` / `!!`）：用户直连执行，不占一轮推理。
+        // 与斜杠命令同理——绝不把 "!xxx" 当普通文本发给模型（模型只会
+        // 把它读成一句带感叹号的请求，而不是「请在本机跑这条命令」）。
+        if let Some(cmd) = local_command::parse_local_command(&expanded) {
+            self.clear_input_selection();
+            self.input.clear();
+            self.cursor_position = 0;
+            self.remember_history(expanded.trim());
+            self.run_bang_command(cmd, tx);
             return;
         }
         let text = expanded.trim().to_string();
@@ -3858,6 +3997,7 @@ impl App {
         self.sig_memo.borrow_mut().valid = false;
         self.archived_messages.clear();
         self.compaction_notices.clear();
+        self.local_commands.clear();
         self.current_output.clear();
         self.tool_calls.clear();
         self.focused_card = None;
@@ -4173,6 +4313,12 @@ impl App {
             AppEvent::CommandNotice(text) => {
                 self.push_notice(&text);
             }
+            AppEvent::LocalCommandFinished {
+                exclude_from_context,
+                result,
+            } => {
+                self.finish_local_command(exclude_from_context, &result);
+            }
             AppEvent::UpdateInstalled { version } => {
                 // 打开期间周期检查已自动装好（staging 完成）。底栏常驻「已装·
                 // 重启可应用」，并推一次 toast——用户此刻在操作，必须有一次性
@@ -4213,6 +4359,8 @@ impl App {
                 // 换会话 = 换整套展示历史：上一个会话的压缩归档/提示不能带进来
                 self.archived_messages.clear();
                 self.compaction_notices.clear();
+                // 本地命令记录属于上一个会话的本端展示，不跨会话携带
+                self.local_commands.clear();
                 // 任务清单快照同样属于上一个会话；本会话下次 todo_write 会重灌
                 self.task_steps.clear();
                 self.task_current = 0;
@@ -4280,6 +4428,7 @@ impl App {
                 self.sig_memo.borrow_mut().valid = false;
                 self.archived_messages.clear();
                 self.compaction_notices.clear();
+                self.local_commands.clear();
                 self.task_steps.clear();
                 self.task_current = 0;
                 self.rebuild_tool_cards_from_messages();

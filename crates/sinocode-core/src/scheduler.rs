@@ -15,6 +15,12 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// 宿主与 AgentLoop 共享的调度器句柄。
+///
+/// REPL 的空闲泵负责到期执行，AgentLoop 的 `schedule_*` 工具负责登记/管理；
+/// 两者必须指向**同一个** TaskScheduler，否则模型登记的任务永远不会触发。
+pub type SharedTaskScheduler = Arc<std::sync::Mutex<TaskScheduler>>;
+
 /// 定时任务
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduledTask {
@@ -373,9 +379,65 @@ impl TaskScheduler {
         Ok(id)
     }
 
+    /// 添加一次性延迟任务（对标 DSH `schedule_create` 的 delay 形态）。
+    pub fn add_once_task(
+        &mut self,
+        name: String,
+        delay_seconds: u64,
+        command: String,
+        args: Option<String>,
+    ) -> Result<String, String> {
+        if delay_seconds == 0 {
+            return Err("delay_seconds 必须大于 0".to_string());
+        }
+        self.next_task_seq += 1;
+        let id = format!("once_{}", self.next_task_seq);
+        let now = Utc::now();
+        let next_run = now + chrono::Duration::seconds(delay_seconds as i64);
+        self.tasks.push(ScheduledTask {
+            id: id.clone(),
+            name,
+            schedule: ScheduleMode::Once { delay_seconds },
+            command,
+            args,
+            enabled: true,
+            last_run: None,
+            next_run: Some(next_run.to_rfc3339()),
+            run_count: 0,
+            created_at: now.to_rfc3339(),
+        });
+        Ok(id)
+    }
+
     /// 列出所有任务
     pub fn list_tasks(&self) -> &[ScheduledTask] {
         &self.tasks
+    }
+
+    /// 就地更新任务的可改字段；返回是否命中。
+    ///
+    /// 只开放 `name` / `command` / `enabled`：调度表达式一旦创建就不可变，
+    /// 改表达式等价于"取消旧任务 + 新建"，避免出现同一个 id 语义漂移。
+    pub fn update_task(
+        &mut self,
+        id: &str,
+        name: Option<String>,
+        command: Option<String>,
+        enabled: Option<bool>,
+    ) -> bool {
+        let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        if let Some(name) = name {
+            task.name = name;
+        }
+        if let Some(command) = command {
+            task.command = command;
+        }
+        if let Some(enabled) = enabled {
+            task.enabled = enabled;
+        }
+        true
     }
 
     /// 删除任务

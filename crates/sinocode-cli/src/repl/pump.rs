@@ -42,7 +42,11 @@ fn wake_instant(
 
 /// 所有待触发工作中最早的时刻（定时任务与各 ambient 会话取最小值）。
 pub(crate) fn earliest_due(session: &ReplSession) -> Option<chrono::DateTime<chrono::Utc>> {
-    let mut due = session.scheduler.next_due_at();
+    let mut due = session
+        .scheduler
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .next_due_at();
     for id in ambient::list_active_sessions() {
         if let Some(at) = ambient::next_due_at(&id) {
             due = Some(due.map_or(at, |cur| cur.min(at)));
@@ -114,7 +118,11 @@ fn plan_payload(command: &str, idle_wake: bool) -> Payload<'_> {
 /// 载荷是斜杠命令就按命令执行；自然语言则作为一条用户消息发给模型。返回触发条数
 /// （含被跳过的条数——任务状态已由 `tick` 推进，不会下一轮再问一次）。
 pub(crate) async fn fire_due_tasks(session: &mut ReplSession, idle_wake: bool) -> usize {
-    let events = session.scheduler.tick(chrono::Utc::now());
+    let events = session
+        .scheduler
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .tick(chrono::Utc::now());
     let count = events.len();
     for event in events {
         let SchedulerEvent::TaskTriggered { task_id, command } = event else {
@@ -383,11 +391,15 @@ mod tests {
         let mut session = offline_session("sched").await;
         let id = session
             .scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .add_interval_task("切换计划模式".to_string(), "1s", "/plan".to_string(), None)
             .unwrap();
         // 模拟「登记后一直没回到提示符，任务早已到期」
         session
             .scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .list_tasks_mut()
             .iter_mut()
             .find(|t| t.id == id)
@@ -407,9 +419,12 @@ mod tests {
 
         let task = session
             .scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .list_tasks()
             .iter()
             .find(|t| t.id == id)
+            .cloned()
             .unwrap();
         assert_eq!(task.run_count, 1);
         assert!(

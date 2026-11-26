@@ -229,10 +229,7 @@ fn welcome_splash_shows_pixel_logo_beside_brand_text() {
         flat.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))),
         "欢迎页应含版本号: {flat}"
     );
-    assert!(
-        flat.contains("中国人的编码神器"),
-        "欢迎页应含主标语: {flat}"
-    );
+    assert!(flat.contains("快·稳·强"), "欢迎页应含主标语: {flat}");
     assert!(
         flat.contains("快·稳·懂你的编码伙伴"),
         "欢迎页应含副标语: {flat}"
@@ -1012,13 +1009,13 @@ fn selection_highlight_shows_in_chat_area() {
 #[test]
 fn components_render_standalone() {
     use super::component::Component;
-    use super::render::{ShortcutBar, TitleBar};
+    use super::render::StatusBar;
     let a = app();
     // 单组件可脱离 ui() 独立渲染到 TestBackend（组件化收益：可单独测/组合）
     let mut terminal = Terminal::new(TestBackend::new(40, 3)).unwrap();
     terminal
         .draw(|f| {
-            TitleBar.render(
+            StatusBar.render(
                 f,
                 Rect {
                     x: 0,
@@ -1028,62 +1025,163 @@ fn components_render_standalone() {
                 },
                 &a,
             );
-            ShortcutBar.render(
-                f,
-                Rect {
-                    x: 0,
-                    y: 1,
-                    width: 40,
-                    height: 1,
-                },
-                &a,
-            );
         })
         .unwrap();
     let buf = terminal.backend().buffer();
     let row0: String = (0..40).map(|x| buf[(x, 0)].symbol()).collect();
-    assert!(row0.contains("SinoCode"), "标题栏组件独立渲染: {row0}");
+    // 40 列是极窄屏：状态栏按优先级丢掉品牌/模型/版本，先保「状态 + 权限」——
+    // 这正是合并后要守住的行为（用户首先要知道当前在干什么、放行级别是什么）。
+    assert!(
+        row0.contains("就 绪") || row0.contains("就绪"),
+        "窄屏仍报状态: {row0}"
+    );
+    assert!(row0.contains("recommended"), "窄屏仍报权限: {row0}");
+    assert!(!row0.contains("SinoCode"), "极窄屏先丢品牌: {row0}");
 }
 
 #[test]
-fn title_and_shortcut_bar_use_muted_dark_gray() {
-    // 顶栏/底栏是固定信息条：次要文字必须比正文暗一档。此前 DIM（发虚）→
+fn status_bar_keeps_brand_when_width_allows() {
+    // 宽屏不应丢品牌/模型/项目/分支——丢弃只在超预算时发生。
+    let mut a = app();
+    a.project_dir = std::path::PathBuf::from("/work/demo-proj");
+    a.git_branch = Some("main".to_string());
+    let bar = status_bar_drawn(&a, 200);
+    assert!(bar.contains("SinoCode"), "{bar}");
+    assert!(bar.contains("fake-model"), "{bar}");
+    assert!(bar.contains("demo-proj"), "项目名应可见: {bar}");
+    assert!(bar.contains("⎇main"), "分支应可见: {bar}");
+}
+
+#[test]
+fn status_bar_drops_decor_before_context_on_medium_width() {
+    // 100 列（常见终端）：项目/分支是提问上下文，必须还在；让位的是版本号
+    // 与两个切换键提示（都能在 /hotkeys 查到）。
+    let mut a = app();
+    a.project_dir = std::path::PathBuf::from("/work/demo-proj");
+    a.git_branch = Some("main".to_string());
+    let bar = status_bar_drawn(&a, 100);
+    assert!(bar.contains("demo-proj"), "100 列应保住项目名: {bar}");
+    assert!(bar.contains("⎇main"), "100 列应保住分支: {bar}");
+    assert!(bar.contains("就绪"), "状态永不让位: {bar}");
+    assert!(bar.contains("权限:recommended"), "权限永不让位: {bar}");
+    assert!(bar.contains("/hotkeys键位"), "键位表入口应保住: {bar}");
+}
+
+#[test]
+fn status_bar_survives_extreme_narrow_width() {
+    // 状态栏是固定 1 行；极窄（20 列）也必须只丢内容、不折行、不越界 panic，
+    // 且最后仍能画出状态与权限（丢弃按优先级，最后才动这两格）。
+    use super::component::Component;
+    use super::render::StatusBar;
+    let a = app();
+    for width in [8u16, 12, 20, 33] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 2)).unwrap();
+        terminal
+            .draw(|f| StatusBar.render(f, Rect::new(0, 0, width, 1), &a))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        // 第二行必须保持空白：折行会把输入框顶出屏幕，这里锁死「只有一行」
+        for x in 0..width {
+            assert_eq!(
+                buf[(x, 1)].symbol(),
+                " ",
+                "{width} 列下状态栏不应折到第二行（x={x}）"
+            );
+        }
+        // 最右列不许被写满到溢出：宽字符续格可能占住最后 1 列，只查不 panic
+        let _ = buf[(width - 1, 0)].symbol();
+    }
+}
+
+#[test]
+fn status_bar_right_segment_is_flush_right() {
+    // 右段（键位提示）贴最右缘：合并前底栏就是这个口径（更新提示固定在右端）。
+    let a = app();
+    let width: u16 = 160;
+    let bar = status_bar_drawn(&a, width);
+    assert!(
+        bar.ends_with("键位"),
+        "右段应贴右缘、不被 padding 截断: {bar}"
+    );
+    // 左段与右段之间必须留有填充空白（不是所有内容挤在一起）
+    let raw = {
+        use super::component::Component;
+        use super::render::StatusBar;
+        let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
+        terminal
+            .draw(|f| StatusBar.render(f, Rect::new(0, 0, width, 1), &a))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        (0..width).map(|x| buf[(x, 0)].symbol()).collect::<String>()
+    };
+    assert!(
+        raw.contains("     "),
+        "左右两段之间应有成片空白填充: {raw:?}"
+    );
+    // 状态栏刻意留 1 列空白再贴右缘（不让右段压死在最后一列），所以整行
+    // 内容宽度必落满 [width-2, width](末尾宽字符续格可能被 trim 掉 1 列)。
+    let drawn = physical_width(raw.trim_end());
+    assert!(
+        drawn >= width as usize - 2 && drawn <= width as usize,
+        "填充后整行应铺满终端宽度（允许 1 列留白）: {drawn} vs {width}, {raw:?}"
+    );
+}
+
+#[test]
+fn status_bar_uses_muted_dark_gray() {
+    // 状态栏是固定信息条：次要文字必须比正文暗一档。此前 DIM（发虚）→
     // Gray（太白太凸现），最终统一 DarkGray。锁住颜色防回退。
     use super::component::Component;
-    use super::render::{ShortcutBar, TitleBar};
+    use super::render::StatusBar;
     let a = app();
-    let mut terminal = Terminal::new(TestBackend::new(120, 2)).unwrap();
+    let width: u16 = 160;
+    let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
     terminal
-        .draw(|f| {
-            TitleBar.render(f, Rect::new(0, 0, 120, 1), &a);
-            ShortcutBar.render(f, Rect::new(0, 1, 120, 1), &a);
-        })
+        .draw(|f| StatusBar.render(f, Rect::new(0, 0, width, 1), &a))
         .unwrap();
     let buf = terminal.backend().buffer().clone();
+    // 按**终端列**取符号（CJK 占两格，不能用字符串字节偏移当列号）
+    let sym = |x: u16| buf[(x, 0)].symbol().to_string();
+    let cols: Vec<String> = (0..width).map(sym).collect();
+    let row: String = cols.concat();
 
-    // 顶栏：版本号 " v…" 的起始字符与分隔符 "│" 均为 DarkGray（不再 Gray/白）。
-    let row0: String = (0..120).map(|x| buf[(x, 0)].symbol()).collect();
-    let ver_pos = row0.find(" v").expect("标题栏应含版本号");
+    // 版本号 " v…" 的起始字符与分隔符 "│" 均为 DarkGray（不再 Gray/白）。
+    let ver_col = cols
+        .iter()
+        .position(|c| c == "v")
+        .expect("状态栏应含版本号") as u16;
     assert_eq!(
-        buf[(ver_pos as u16 + 2, 0)].fg,
+        buf[(ver_col, 0)].fg,
         Color::DarkGray,
-        "版本号次要色应为 DarkGray: {row0}"
+        "版本号次要色应为 DarkGray: {row}"
     );
-    let sep_pos = row0.find('│').expect("标题栏应含分隔符");
+    let sep_col = cols
+        .iter()
+        .position(|c| c == "│")
+        .expect("状态栏应含分隔符") as u16;
     assert_eq!(
-        buf[(sep_pos as u16, 0)].fg,
+        buf[(sep_col, 0)].fg,
         Color::DarkGray,
-        "分隔符应为 DarkGray: {row0}"
+        "分隔符应为 DarkGray: {row}"
     );
 
-    // 底栏：所有非空格字符（快捷键文案）均为 DarkGray。
-    let row1: Vec<_> = (0..120).map(|x| buf[(x, 1)].clone()).collect();
-    let visible: Vec<_> = row1.iter().filter(|c| c.symbol() != " ").collect();
-    assert!(!visible.is_empty(), "底栏不应为空");
+    // 右段的键位提示同样只能是 DarkGray，不许出现抢视线的亮色。
+    let hint_col = cols
+        .iter()
+        .position(|c| c == "/")
+        .expect("状态栏应含 /hotkeys 键位提示") as u16;
+    let hint_cells: Vec<_> = (hint_col..width)
+        .map(|x| buf[(x, 0)].clone())
+        .filter(|c| c.symbol() != " ")
+        .collect();
     assert!(
-        visible.iter().all(|c| c.fg == Color::DarkGray),
-        "底栏文字应全部为 DarkGray，实际: {:?}",
-        visible
+        !hint_cells.is_empty(),
+        "状态栏应含 /hotkeys 键位提示: {row}"
+    );
+    assert!(
+        hint_cells.iter().all(|c| c.fg == Color::DarkGray),
+        "键位提示应全部为 DarkGray，实际: {:?}",
+        hint_cells
             .iter()
             .map(|c| c.fg)
             .collect::<std::collections::HashSet<_>>()
@@ -1570,80 +1668,131 @@ fn focus_scrolls_exactly_to_the_card_physical_row() {
     );
 }
 
-// ═══ 提示条联动（§9.17 边界①收口）═══
-// 普通/编辑态只报「权限模式 + 切换键 + /hotkeys 入口」，完整键位表在
-// /hotkeys；聚焦卡片态是临时模态，整条保留并仍按生效键位表重排。
+/// 把状态栏单独渲染到 TestBackend，读回**已挤掉空白**的整行文本。
+///
+/// 断言一律走真实渲染像素而不是另建一份文案函数：合并后「左段+右段+填充」
+/// 的排版只能从 buffer 读出来，另写一份文案会在排版改动时与其漂移。
+/// TestBackend 里 CJK 占两格（第二格是续格空格），内容断言统一走 squeezed。
+fn status_bar_drawn(app: &App, width: u16) -> String {
+    use super::component::Component;
+    use super::render::StatusBar;
+    let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
+    terminal
+        .draw(|f| StatusBar.render(f, Rect::new(0, 0, width, 1), app))
+        .unwrap();
+    let buf = terminal.backend().buffer().clone();
+    let row: String = (0..width).map(|x| buf[(x, 0)].symbol()).collect();
+    squeezed(&row)
+}
+
+// ═══ 状态栏联动（§9.17 边界①收口：条上写的必须就是按了生效的）═══
+// 状态栏由顶栏与底栏合并而来：左段运行态（品牌/模型/模式/状态/权限），
+// 右段可操作提示（切换键 + /hotkeys 入口），分支与项目为可丢次要段。
+// 聚焦卡片态是临时模态，整行让位并仍按生效键位表重排。
 
 #[test]
-fn shortcut_bar_default_text_under_default_keymap() {
+fn status_bar_text_merges_title_and_shortcut_rows() {
     let mut a = app();
     // App 启动即 Editing（§9.14 的老坑）：三态逐个显式设置
     a.input_mode = InputMode::Normal;
-    assert_eq!(
-        render::shortcut_bar_text(&a),
-        " 权限:recommended  Shift+Tab:切换  Ctrl+P:Plan  /hotkeys 键位"
-    );
+    let bar = status_bar_drawn(&a, 160);
+    assert!(bar.contains("SinoCode"), "{bar}");
+    assert!(bar.contains("fake-model"), "模型名应可见: {bar}");
+    assert!(bar.contains("Code"), "模式应可见: {bar}");
+    assert!(bar.contains("权限:recommended"), "权限值应在左段: {bar}");
+    assert!(bar.contains("Shift+Tab:切换"), "切换键应在右段: {bar}");
+    assert!(bar.contains("Ctrl+P:Plan"), "{bar}");
+    assert!(bar.contains("/hotkeys键位"), "{bar}");
+    // 权限值只写一遍：合并前顶栏报模式、底栏报权限，各自独立；合并后同一行，
+    // 不许出现两次「权限:」
+    assert_eq!(bar.matches("权限:recommended").count(), 1, "{bar}");
 
-    // 编辑态与普通态同一条：键位串不再上下各写一遍
+    // 编辑态同一条：键位串不再上下各写一遍（权限值与键位提示都在同一行）
     a.input_mode = InputMode::Editing;
-    assert_eq!(
-        render::shortcut_bar_text(&a),
-        " 权限:recommended  Shift+Tab:切换  Ctrl+P:Plan  /hotkeys 键位"
-    );
+    let editing = status_bar_drawn(&a, 160);
+    assert!(editing.contains("权限:recommended"), "{editing}");
+    assert!(editing.contains("/hotkeys键位"), "{editing}");
+}
 
-    // 聚焦态：键位别处看不到，保持历史文案逐字节不变
-    a.input_mode = InputMode::Normal;
-    a.focused_card = Some("c1".to_string());
+#[test]
+fn status_bar_shows_single_line_after_title_bar_removed() {
+    // 顶栏不再独占首行：屏幕上第一行就是对话区上边框，状态栏在最底。
+    let mut a = app();
+    a.messages.push(ChatMessage::user("你好"));
+    a.input_mode = InputMode::Editing;
+    let (lines, _) = render(&mut a, 80, 24);
+    let text = squeezed(&lines.join(""));
+    assert!(text.contains("SinoCode"), "状态栏仍报品牌: {lines:?}");
+    // 首行不该是状态栏——合并后状态栏是最后一行的活
+    assert!(
+        !lines[0].contains("SinoCode"),
+        "首行应是对话区边框而非状态栏: {:?}",
+        lines[0]
+    );
     assert_eq!(
-        render::shortcut_bar_text(&a),
-        " ❯卡片  Enter/Space:展开/收起  o/O:切卡片  Esc:取消聚焦  ↑↓:滚动"
+        lines[0].chars().last(),
+        Some('─'),
+        "首行应是对话区顶边框: {:?}",
+        lines[0]
     );
 }
 
 #[test]
-fn shortcut_bar_reports_live_permission_mode() {
+fn status_bar_focused_card_keeps_historical_text() {
+    let mut a = app();
+    a.input_mode = InputMode::Normal;
+    a.focused_card = Some("c1".to_string());
+    // 聚焦态：键位别处看不到，保持历史文案逐字节不变（与合并前底栏一致）
+    assert_eq!(
+        status_bar_drawn(&a, 160),
+        squeezed(" ❯卡片  Enter/Space:展开/收起  o/O:切卡片  Esc:取消聚焦  ↑↓:滚动")
+    );
+}
+
+#[test]
+fn status_bar_reports_live_permission_mode() {
     let mut a = app();
     a.input_mode = InputMode::Editing;
-    // 底栏读的是生效值：热切换后立刻反映，不是启动快照
+    // 状态栏读的是生效值：热切换后立刻反映，不是启动快照
     for mode in ["strict", "recommended", "relaxed", "full"] {
         a.set_permission_mode(mode);
-        let bar = render::shortcut_bar_text(&a);
+        let bar = status_bar_drawn(&a, 160);
         assert!(bar.contains(&format!("权限:{mode}")), "{bar}");
     }
 }
 
 #[test]
-fn shortcut_bar_rerenders_rebound_cycle_key() {
+fn status_bar_rerenders_rebound_cycle_key() {
     let mut a = app();
     a.input_mode = InputMode::Editing;
     a.keymap
         .apply_overrides(r#"{"cycle_permission": ["ctrl+e"]}"#, "测试");
     a.keymap.detect_conflicts();
 
-    let bar = render::shortcut_bar_text(&a);
+    let bar = status_bar_drawn(&a, 160);
     assert!(bar.contains("Ctrl+E:切换"), "{bar}");
     assert!(!bar.contains("Shift+Tab"), "{bar}");
 }
 
 #[test]
-fn shortcut_bar_omits_cycle_key_removed_by_conflict() {
+fn status_bar_omits_cycle_key_removed_by_conflict() {
     let mut a = app();
     a.input_mode = InputMode::Normal;
     // clear_screen 被显式改绑到 Shift+Tab：覆盖动作优先登记，默认的
-    // cycle_permission 失去该键 → 底栏不得再写「Shift+Tab:切换」
+    // cycle_permission 失去该键 → 状态栏不得再写「Shift+Tab:切换」
     a.keymap
         .apply_overrides(r#"{"clear_screen": ["shift+tab"]}"#, "测试");
     a.keymap.detect_conflicts();
 
-    let bar = render::shortcut_bar_text(&a);
+    let bar = status_bar_drawn(&a, 160);
     assert!(!bar.contains("Shift+Tab"), "{bar}");
     assert!(!bar.contains(":切换"), "{bar}");
     assert!(bar.contains("权限:recommended"), "{bar}");
-    assert!(bar.contains("/hotkeys 键位"), "{bar}");
+    assert!(bar.contains("/hotkeys键位"), "{bar}");
 }
 
 #[test]
-fn shortcut_bar_focused_reflects_conflict_removal() {
+fn status_bar_focused_reflects_conflict_removal() {
     let mut a = app();
     a.input_mode = InputMode::Normal;
     a.focused_card = Some("c1".to_string());
@@ -1651,13 +1800,13 @@ fn shortcut_bar_focused_reflects_conflict_removal() {
     a.keymap.apply_overrides(r#"{"quit": ["o"]}"#, "测试");
     a.keymap.detect_conflicts();
 
-    let bar = render::shortcut_bar_text(&a);
+    let bar = status_bar_drawn(&a, 160);
     assert!(bar.contains("O:切卡片"), "{bar}");
     assert!(!bar.contains("o/O"), "{bar}");
 }
 
 #[test]
-fn shortcut_bar_focused_lists_all_expand_bindings() {
+fn status_bar_focused_lists_all_expand_bindings() {
     let mut a = app();
     a.input_mode = InputMode::Normal;
     a.focused_card = Some("c1".to_string());
@@ -1666,19 +1815,19 @@ fn shortcut_bar_focused_lists_all_expand_bindings() {
         .apply_overrides(r#"{"toggle_card_expand": ["ctrl+e", "space"]}"#, "测试");
     a.keymap.detect_conflicts();
 
-    let bar = render::shortcut_bar_text(&a);
+    let bar = status_bar_drawn(&a, 160);
     assert!(bar.contains("Ctrl+E/Space:展开/收起"), "{bar}");
 }
 
 #[test]
-fn shortcut_bar_focused_rerenders_rebound_scroll() {
+fn status_bar_focused_rerenders_rebound_scroll() {
     let mut a = app();
     a.input_mode = InputMode::Normal;
     a.focused_card = Some("c1".to_string());
     a.keymap.apply_overrides(r#"{"scroll_up": ["k"]}"#, "测试");
     a.keymap.detect_conflicts();
 
-    let bar = render::shortcut_bar_text(&a);
+    let bar = status_bar_drawn(&a, 160);
     // k 与 ↓ 都是单字形 → 密排；旧的 ↑↓ 提示必须消失
     assert!(bar.contains("k↓:滚动"), "{bar}");
     assert!(!bar.contains("↑↓:滚动"), "{bar}");
@@ -2346,4 +2495,24 @@ fn session_tree_renders_fullscreen_with_search_line() {
         joined.contains("Enter载入") || joined.contains("Esc退出"),
         "键位提示: {joined}"
     );
+}
+
+#[test]
+fn merged_status_bar_gives_chat_one_more_row() {
+    // 80x24、单行输入框：输入框 3 + 状态栏 1 → 对话区占 24 - 4 = 20 行，
+    // 可见行 = 20 - 2（上下各 1 行边框）= 18。合并前顶栏与底栏各占 1 行，
+    // 对话区只剩 19 行、可见 17 行。
+    let mut a = app();
+    a.input_mode = InputMode::Editing;
+    let (_, _, info) = render_with_info(&mut a, 80, 24);
+    // chat_inner 是内容区（已扣掉对话区自身的顶边框），所以 y=1。
+    assert_eq!(
+        info.chat_inner.y, 1,
+        "对话区内容从第 2 行起（第 1 行是顶边框）"
+    );
+    assert_eq!(
+        info.chat_inner.height, 19,
+        "内容区高 = 对话区 20 行减顶边框"
+    );
+    assert_eq!(info.viewport_rows, 18, "可见行应比合并前多 1 行（17 → 18）");
 }

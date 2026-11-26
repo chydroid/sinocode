@@ -51,8 +51,8 @@ pub(crate) struct ReplSession {
     /// 扩展思考配置
     pub(crate) extended_thinking: ExtendedThinkingConfig,
 
-    /// 定时任务调度器（用于 /schedule 和 /loop 命令）
-    pub(crate) scheduler: TaskScheduler,
+    /// 定时任务调度器（/schedule、/loop 与模型 schedule_* 工具共用同一实例）
+    pub(crate) scheduler: sinocode_core::scheduler::SharedTaskScheduler,
 
     /// 输出风格
     pub(crate) output_style: OutputStyle,

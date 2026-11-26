@@ -238,6 +238,7 @@ impl AgentLoop {
             approval_rx: Some(approval_rx),
             user_input_tx: Some(user_input_tx),
             user_input_rx: Some(user_input_rx),
+            scheduler: None,
             pending_user_input: None,
             pending_user_input_timeout: None,
             pending_timed_question: None,
@@ -1088,6 +1089,17 @@ impl AgentLoop {
     /// 获取子代理管理器引用（如果存在）
     pub fn subagent_manager(&self) -> Option<&Arc<SubagentManager>> {
         self.subagent_manager.as_ref()
+    }
+
+    /// 注入宿主共享的定时任务调度器（REPL 空闲泵 ↔ AgentLoop 工具同一实例）。
+    pub fn set_scheduler(&mut self, scheduler: crate::scheduler::SharedTaskScheduler) {
+        info!("Agent Loop 已接入共享定时任务调度器");
+        self.scheduler = Some(scheduler);
+    }
+
+    /// 是否已接入调度器（工具在无调度器宿主里应优雅失败）。
+    pub fn has_scheduler(&self) -> bool {
+        self.scheduler.is_some()
     }
 
     /// 设置 Hook 管理器

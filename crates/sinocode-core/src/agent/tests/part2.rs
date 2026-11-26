@@ -7139,3 +7139,122 @@ async fn goal_tools_create_get_update_clear() {
     assert!(r.success);
     assert!(agent.goal_condition().is_none());
 }
+
+// =============================================================================
+// schedule_* 工具（对标 DSH schedule_create/edit/list/view）
+// =============================================================================
+
+fn schedule_test_agent() -> (AgentLoop, crate::scheduler::SharedTaskScheduler) {
+    let mut agent = create_test_agent(MockProvider::new());
+    let scheduler: crate::scheduler::SharedTaskScheduler =
+        Arc::new(std::sync::Mutex::new(crate::scheduler::TaskScheduler::new()));
+    agent.set_scheduler(scheduler.clone());
+    (agent, scheduler)
+}
+
+#[tokio::test]
+async fn schedule_tools_crud_and_tick() {
+    let (mut agent, scheduler) = schedule_test_agent();
+
+    let created = agent
+        .execute_schedule_tool(
+            "schedule_create",
+            &serde_json::json!({"name": "每日审查", "command": "/review", "cron": "0 9 * * 1-5"}),
+        )
+        .await
+        .unwrap();
+    assert!(created.success, "cron 登记应成功");
+    let id = created.structured_content.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let listed = agent
+        .execute_schedule_tool("schedule_list", &serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(listed.success);
+    assert!(listed.content.unwrap().contains("每日审查"));
+
+    let view = agent
+        .execute_schedule_tool("schedule_view", &serde_json::json!({"id": id}))
+        .await
+        .unwrap();
+    assert!(view.success);
+    assert!(view.content.unwrap().contains("/review"));
+
+    let edited = agent
+        .execute_schedule_tool(
+            "schedule_edit",
+            &serde_json::json!({"id": id, "enabled": false, "name": "审查改名"}),
+        )
+        .await
+        .unwrap();
+    assert!(edited.success);
+    assert!(!scheduler.lock().unwrap().list_tasks()[0].enabled);
+
+    // 模型登记的任务必须能被宿主 tick 到，否则工具就是死代码。
+    {
+        let mut guard = scheduler.lock().unwrap();
+        guard.list_tasks_mut()[0].enabled = true;
+        guard.list_tasks_mut()[0].next_run =
+            Some((chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339());
+        let events = guard.tick(chrono::Utc::now());
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, crate::scheduler::SchedulerEvent::TaskTriggered { .. })));
+    }
+
+    let cancelled = agent
+        .execute_schedule_tool("schedule_cancel", &serde_json::json!({"id": id}))
+        .await
+        .unwrap();
+    assert!(cancelled.success);
+    assert!(scheduler.lock().unwrap().list_tasks().is_empty());
+}
+
+#[tokio::test]
+async fn schedule_tools_support_interval_and_delay() {
+    let (mut agent, _scheduler) = schedule_test_agent();
+    let interval = agent
+        .execute_schedule_tool(
+            "schedule_create",
+            &serde_json::json!({"name": "循环", "command": "/status", "interval": "5m"}),
+        )
+        .await
+        .unwrap();
+    assert!(interval.success);
+    let delay = agent
+        .execute_schedule_tool(
+            "schedule_create",
+            &serde_json::json!({"name": "一次性", "command": "检查 CI", "delay_secs": 60}),
+        )
+        .await
+        .unwrap();
+    assert!(delay.success);
+
+    // 三种模式互斥且必须唯一。
+    let bad = agent
+        .execute_schedule_tool(
+            "schedule_create",
+            &serde_json::json!({"name": "坏", "command": "x", "cron": "* * * * *", "delay_secs": 1}),
+        )
+        .await
+        .unwrap();
+    assert!(!bad.success, "cron 与 delay_secs 不能同时给");
+}
+
+#[tokio::test]
+async fn schedule_tools_fail_gracefully_without_scheduler() {
+    let mut agent = create_test_agent(MockProvider::new());
+    assert!(!agent.has_scheduler());
+    let result = agent
+        .execute_schedule_tool("schedule_list", &serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(!result.success);
+    assert!(
+        result.error.unwrap_or_default().contains("REPL"),
+        "无调度器宿主必须明确告知能力边界"
+    );
+}

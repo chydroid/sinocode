@@ -1538,6 +1538,8 @@ impl ToolRegistry {
         // ask_user 的 schema 广告：真正执行在 AgentLoop 元工具层（有用户输入通道
         // 时才会拦截）；这里只让模型看到参数，含 timed 模式的 timeout_secs。
         self.register_ask_user_tool()?;
+        // 定时任务：执行在 AgentLoop，写入宿主共享调度器；无调度器宿主优雅失败。
+        self.register_schedule_tools()?;
 
         tracing::info!(
             "已注册 {} 个内置工具（其中 {} 个为延迟工具，不占每轮上下文）",
@@ -1638,6 +1640,85 @@ impl ToolRegistry {
             .with_system_prompt_snippet("向用户提问（需要用户决策时；可设 timeout_secs 限时）")
             .with_deferred(),
         )
+    }
+
+    /// 注册定时任务工具（对标 DSH schedule_create/edit/list/view）。
+    ///
+    /// 执行在 AgentLoop 层，写入宿主共享的 `TaskScheduler`；注册表只负责
+    /// schema 广告。全部进延迟池，不占每轮 token。
+    pub fn register_schedule_tools(&self) -> ToolResult<()> {
+        let tools = [
+            (
+                "schedule_create",
+                "登记一个定时任务（cron / interval / delay_secs 三选一）。",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "任务名称"},
+                        "command": {"type": "string", "description": "到点执行的提示词或斜杠命令"},
+                        "cron": {"type": "string", "description": "简化 cron：分 时 日 月 周"},
+                        "interval": {"type": "string", "description": "固定间隔，如 5m / 1h"},
+                        "delay_secs": {"type": "integer", "description": "一次性延迟秒数"}
+                    },
+                    "required": ["name", "command"]
+                }),
+                "登记定时任务（仅 REPL 有执行端）",
+            ),
+            (
+                "schedule_list",
+                "列出当前已登记的定时任务。",
+                serde_json::json!({"type": "object", "properties": {}, "required": []}),
+                "列出定时任务",
+            ),
+            (
+                "schedule_view",
+                "按 id 查看一个定时任务的详情。",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {"id": {"type": "string", "description": "任务 ID"}},
+                    "required": ["id"]
+                }),
+                "查看定时任务详情",
+            ),
+            (
+                "schedule_edit",
+                "修改定时任务名称/命令/启用状态（调度表达式不可变）。",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "description": "任务 ID"},
+                        "name": {"type": "string"},
+                        "command": {"type": "string"},
+                        "enabled": {"type": "boolean"}
+                    },
+                    "required": ["id"]
+                }),
+                "修改定时任务",
+            ),
+            (
+                "schedule_cancel",
+                "按 id 取消定时任务。",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {"id": {"type": "string", "description": "任务 ID"}},
+                    "required": ["id"]
+                }),
+                "取消定时任务",
+            ),
+        ];
+        for (name, description, parameters, hint) in tools {
+            if self.contains(name) || self.is_deferred(name) {
+                continue;
+            }
+            self.register(
+                Tool::new(name, description, ToolCategory::System, RiskLevel::Low)
+                    .with_parallelizable(false)
+                    .with_parameters(parameters)
+                    .with_system_prompt_snippet(hint)
+                    .with_deferred(),
+            )?;
+        }
+        Ok(())
     }
 
     /// 注册会话历史工具（v1.0.440 改为延迟工具，无条件注册）
