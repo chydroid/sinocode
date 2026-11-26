@@ -38,7 +38,12 @@ pub(super) struct LocalCommand {
     pub command: String,
     /// 是否排除出模型上下文（`!!`）
     pub exclude_from_context: bool,
+    /// 持久终端会话名（`!@name cmd` / `!!@name cmd`），None 表示一次性执行
+    pub session: Option<String>,
 }
+
+/// TUI 用户直连的终端 owner（与模型侧 "agent" 隔离）
+pub(super) const TERMINAL_USER_OWNER: &str = "user";
 
 /// 解析 `!` / `!!` 前缀（纯函数，便于单测边界）
 ///
@@ -56,6 +61,18 @@ pub(super) fn parse_local_command(input: &str) -> Option<LocalCommand> {
         Some(rest) => (rest, true),
         None => (&trimmed[1..], false),
     };
+    let rest = rest.trim_start();
+    // 持久会话语法：`!@name cmd` / `!!@name cmd`。@ 后到空白为会话名。
+    let (rest, session) = if let Some(after_at) = rest.strip_prefix('@') {
+        let end = after_at.find(char::is_whitespace).unwrap_or(after_at.len());
+        let name = after_at[..end].trim();
+        if name.is_empty() {
+            return None;
+        }
+        (&after_at[end..], Some(name.to_string()))
+    } else {
+        (rest, None)
+    };
     let command = rest.trim();
     if command.is_empty() {
         return None;
@@ -63,6 +80,7 @@ pub(super) fn parse_local_command(input: &str) -> Option<LocalCommand> {
     Some(LocalCommand {
         command: command.to_string(),
         exclude_from_context,
+        session,
     })
 }
 
@@ -209,6 +227,21 @@ mod tests {
         let parsed = parse_local_command("!!git status").expect("应识别为本地命令");
         assert_eq!(parsed.command, "git status", "两个叹号都要剥掉");
         assert!(parsed.exclude_from_context, "双叹号应排除出上下文");
+    }
+
+    #[test]
+    fn parses_at_session_for_persistent_terminal() {
+        let parsed = parse_local_command("!@dev pwd").expect("应识别为持久终端命令");
+        assert_eq!(parsed.command, "pwd");
+        assert_eq!(parsed.session.as_deref(), Some("dev"));
+        assert!(!parsed.exclude_from_context);
+
+        let excluded = parse_local_command("!!@dev pwd").expect("应识别");
+        assert_eq!(excluded.command, "pwd");
+        assert_eq!(excluded.session.as_deref(), Some("dev"));
+        assert!(excluded.exclude_from_context);
+
+        assert!(parse_local_command("!@ pwd").is_none(), "空会话名不应执行");
     }
 
     #[test]

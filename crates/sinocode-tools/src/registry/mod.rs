@@ -1542,6 +1542,8 @@ impl ToolRegistry {
         self.register_schedule_tools()?;
         // worktree：把当前会话移入隔离工作树（复用 /batch 的目录约定），延迟池。
         self.register_worktree_tools()?;
+        // 持久终端：会话级 PTY，命令间保持 cwd/env，延迟池。
+        self.register_terminal_tools()?;
 
         tracing::info!(
             "已注册 {} 个内置工具（其中 {} 个为延迟工具，不占每轮上下文）",
@@ -1752,6 +1754,99 @@ impl ToolRegistry {
                 "列出当前仓库的 git worktree，并标出会话所在工作树。",
                 serde_json::json!({"type": "object", "properties": {}, "required": []}),
                 "列出 git worktree",
+            ),
+        ];
+        for (name, description, parameters, hint) in tools {
+            if self.contains(name) || self.is_deferred(name) {
+                continue;
+            }
+            self.register(
+                Tool::new(name, description, ToolCategory::System, RiskLevel::Medium)
+                    .with_parallelizable(false)
+                    .with_parameters(parameters)
+                    .with_system_prompt_snippet(hint)
+                    .with_deferred(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 注册持久终端工具（对标 DSH terminal_open/send/read/close/list/signal）。
+    ///
+    /// 真实执行在 ToolExecutor 的 PTY 会话表；沙箱由 core 的 hooks_sandbox
+    /// 把 open/send 映射为 CommandExecute 后统一裁决。
+    pub fn register_terminal_tools(&self) -> ToolResult<()> {
+        let tools = [
+            (
+                "terminal_open",
+                "打开一个持久 shell 会话（cwd/env 跨命令保持），返回会话 id。",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "可选：会话显示名"},
+                        "shell": {"type": "string", "description": "可选：shell 路径，缺省系统默认"},
+                        "rows": {"type": "integer", "description": "终端行数，默认 24"},
+                        "cols": {"type": "integer", "description": "终端列数，默认 80"}
+                    },
+                    "required": []
+                }),
+                "打开持久终端会话",
+            ),
+            (
+                "terminal_send",
+                "向持久终端写入一段输入（可含换行），返回这段时间的新输出。",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "description": "会话 id"},
+                        "input": {"type": "string", "description": "写入 stdin 的文本"},
+                        "wait_ms": {"type": "integer", "description": "等待输出的毫秒数，默认 800"}
+                    },
+                    "required": ["id", "input"]
+                }),
+                "向持久终端发送输入",
+            ),
+            (
+                "terminal_read",
+                "读取持久终端自上次 send/read 以来的增量输出。",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "description": "会话 id"},
+                        "limit_bytes": {"type": "integer", "description": "最多读取字节数，默认 8000"}
+                    },
+                    "required": ["id"]
+                }),
+                "读取持久终端输出",
+            ),
+            (
+                "terminal_close",
+                "关闭持久终端并回收 shell 进程。",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {"id": {"type": "string"}},
+                    "required": ["id"]
+                }),
+                "关闭持久终端",
+            ),
+            (
+                "terminal_list",
+                "列出当前会话的持久终端。",
+                serde_json::json!({"type": "object", "properties": {}, "required": []}),
+                "列出持久终端会话",
+            ),
+            (
+                "terminal_signal",
+                "向持久终端前台进程发送 Ctrl-C。",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "signal": {"type": "string", "description": "interrupt / ctrl-c"}
+                    },
+                    "required": ["id"]
+                }),
+                "向持久终端发送中断信号",
             ),
         ];
         for (name, description, parameters, hint) in tools {

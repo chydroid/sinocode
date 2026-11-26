@@ -11,6 +11,9 @@ repository = "https://github.com/sinocode-community/sinocode"
 # 异步运行时
 tokio = { workspace = true }
 tokio-util = "0.7"
+
+# 持久终端会话（PTY）：terminal_* 工具与 TUI `!@`/`!!@` 共用
+portable-pty = "0.9"
 async-trait = { workspace = true }
 futures = { workspace = true }
 

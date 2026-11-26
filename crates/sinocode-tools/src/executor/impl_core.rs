@@ -47,6 +47,9 @@ impl ToolExecutor {
             registry,
             context,
             mcp_clients: Arc::new(RwLock::new(None)),
+            terminals: Arc::new(std::sync::Mutex::new(
+                crate::terminal::TerminalRegistry::new(),
+            )),
             lazy_user_mcp: Arc::new(RwLock::new(None)),
             undo_stack: Arc::new(Mutex::new(Vec::new())),
             redo_stack: Arc::new(Mutex::new(Vec::new())),
@@ -94,6 +97,8 @@ impl ToolExecutor {
             context: self.context.clone(),
             // MCP 客户端：跨任务共享（避免每个批量任务重建连接）
             mcp_clients: Arc::clone(&self.mcp_clients),
+            // 终端会话跨任务共享（与 MCP 客户端同口径），否则子任务看不到主会话的 PTY
+            terminals: Arc::clone(&self.terminals),
             // v1.0.419：写锁队列**必须共享**而非新建——它是互斥机制，
             // 复制一份就会让同一文件出现两把互不相干的锁，互斥直接失效。
             file_queue: Arc::clone(&self.file_queue),
@@ -146,6 +151,7 @@ impl ToolExecutor {
             registry: Arc::clone(&self.registry),
             context: fresh_context,
             mcp_clients: Arc::clone(&self.mcp_clients),
+            terminals: Arc::clone(&self.terminals),
             lazy_user_mcp: Arc::clone(&self.lazy_user_mcp),
             // v1.0.419：同 clone_isolated —— 写锁队列必须共享而非新建，
             // 复制一份会让同一文件出现两把互不相干的锁，互斥失效。
@@ -439,6 +445,11 @@ impl ToolExecutor {
     /// 无论 ToolExecutor 的 Arc 引用计数多少都能正常工作。
     pub fn mcp_clients_handle(&self) -> Arc<RwLock<Option<crate::mcp::SharedMcpClients>>> {
         Arc::clone(&self.mcp_clients)
+    }
+
+    /// 持久终端会话表句柄（TUI `!@`/`!!@` 与 terminal_* 工具共用）。
+    pub fn terminals(&self) -> &Arc<std::sync::Mutex<crate::terminal::TerminalRegistry>> {
+        &self.terminals
     }
 
     /// 设置用户 MCP 按需连接中枢
@@ -1128,6 +1139,21 @@ impl ToolExecutor {
         }
         if tool_name == "read_mcp_resource" {
             let result = self.execute_read_mcp_resource(args).await?;
+            let duration = start.elapsed().as_millis() as u64;
+            self.registry.record_usage(tool_name);
+            return Ok(result.with_duration(duration));
+        }
+        // 持久终端：需要 executor 持有的 PTY 会话表，元工具直通。
+        if matches!(
+            tool_name,
+            "terminal_open"
+                | "terminal_send"
+                | "terminal_read"
+                | "terminal_close"
+                | "terminal_list"
+                | "terminal_signal"
+        ) {
+            let result = self.execute_terminal_tool(tool_name, args).await?;
             let duration = start.elapsed().as_millis() as u64;
             self.registry.record_usage(tool_name);
             return Ok(result.with_duration(duration));

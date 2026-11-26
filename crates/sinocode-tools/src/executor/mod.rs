@@ -508,6 +508,9 @@ pub struct ToolExecutor {
     /// 且引用计数 > 1，也能通过 `write()` 更新，避免 `Arc::get_mut` 静默失败。
     mcp_clients: Arc<RwLock<Option<crate::mcp::SharedMcpClients>>>,
 
+    /// 持久 PTY 终端会话表（跨任务共享；owner 隔离）。
+    terminals: Arc<std::sync::Mutex<crate::terminal::TerminalRegistry>>,
+
     /// 用户 MCP 按需连接中枢（可选）：设置后，受管服务器的工具调用在无存活
     /// 连接时触发冷启动，空闲超时后由中枢自动停用
     lazy_user_mcp: Arc<RwLock<Option<Arc<crate::lazy_user_mcp::LazyUserMcpHub>>>>,
@@ -889,6 +892,7 @@ mod impl_background;
 mod impl_cache;
 mod impl_core;
 mod impl_mcp_undo;
+mod impl_terminal;
 mod job_tools;
 mod list_grep;
 mod misc_tools;

@@ -21,6 +21,7 @@ pub mod permission_io;
 pub mod process_tree;
 pub mod registry;
 pub mod script;
+pub mod terminal;
 pub mod tool_result_store;
 pub mod types;
 pub mod uri_resolver;

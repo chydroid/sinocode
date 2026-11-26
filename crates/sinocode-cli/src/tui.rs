@@ -1338,6 +1338,7 @@ impl App {
         let executor = self.executor.clone();
         let command = cmd.command.clone();
         let exclude = cmd.exclude_from_context;
+        let session = cmd.session.clone();
 
         // 命令头先入对话流（与 Pi 同款：先看到 `$ cmd`，输出随后补上）
         self.local_commands.push(local_command::LocalCommandRecord {
@@ -1358,9 +1359,55 @@ impl App {
             // 直接置 `skip_approval`，那会在会话里长期放宽后续模型调用的审批。
             // 危险命令硬拦截与沙箱/路径检查都在执行层，仍在守卫之外生效。
             let _grant = executor.approve_once("run_command", Some(&command));
-            let result = executor
-                .execute("run_command", &serde_json::json!({ "command": command }))
-                .await;
+            let result = if let Some(session_name) = session {
+                // 持久终端：!@name / !!@name 在同一 shell 会话里执行，cwd/env 保持。
+                // 复用执行器的 PTY 会话表；`!!` 的上下文排除由 exclude 在收尾处处理。
+                let terminals = Arc::clone(executor.terminals());
+                let cwd = executor.context().working_dir.clone();
+                let owner = local_command::TERMINAL_USER_OWNER.to_string();
+                let line = format!("{command}\n");
+                tokio::task::spawn_blocking(move || {
+                    let mut registry = terminals.lock().unwrap_or_else(|e| e.into_inner());
+                    let id = registry
+                        .list(&owner)
+                        .into_iter()
+                        .find(|s| s.name.as_deref() == Some(session_name.as_str()))
+                        .map(|s| s.id)
+                        .or_else(|| {
+                            registry
+                                .open(&owner, Some(session_name.clone()), &cwd, None, 24, 80)
+                                .ok()
+                                .map(|info| info.id)
+                        });
+                    let Some(id) = id else {
+                        return sinocode_tools::types::ToolExecutionResult::failure(
+                            "terminal_send",
+                            format!("无法打开终端会话 {session_name}"),
+                        );
+                    };
+                    match registry.send(&owner, &id, &line, 800) {
+                        Ok((text, truncated)) => {
+                            let mut result = sinocode_tools::types::ToolExecutionResult::success(
+                                "terminal_send",
+                                text,
+                            );
+                            if truncated {
+                                result.error = Some("输出缓冲已淘汰部分旧内容".to_string());
+                            }
+                            result
+                        }
+                        Err(e) => {
+                            sinocode_tools::types::ToolExecutionResult::failure("terminal_send", e)
+                        }
+                    }
+                })
+                .await
+                .map_err(|e| sinocode_tools::error::ToolError::Internal(e.to_string()))
+            } else {
+                executor
+                    .execute("run_command", &serde_json::json!({ "command": command }))
+                    .await
+            };
             let _ = tx.send(AppEvent::LocalCommandFinished {
                 exclude_from_context: exclude,
                 result: Box::new(result),

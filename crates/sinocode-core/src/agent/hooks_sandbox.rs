@@ -829,9 +829,10 @@ impl AgentLoop {
             }
             // 与执行器 command_arg_of 的清单对齐（run_command / bash / shell）：
             // 漏 `shell` 会让该工具整体绕过沙箱的危险命令/白名单检查。
-            "run_command" | "bash" | "shell" => {
+            "run_command" | "bash" | "shell" | "terminal_open" | "terminal_send" => {
                 let target = args
                     .get("command")
+                    .or_else(|| args.get("input"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();

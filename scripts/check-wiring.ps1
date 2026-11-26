@@ -676,6 +676,18 @@ $contracts = @(
     @{
         id = 'worktree-session-state'; needle = 'worktree: None'; minFiles = 1
         note = 'worktree 状态必须在 AgentLoop 构造时初始化，否则进入/退出无法精确还原原目录'
+    },
+    @{
+        id = 'terminal-tool-dispatch'; needle = 'execute_terminal_tool('; minHits = 2
+        note = '持久终端工具：impl_terminal 实现 + impl_core 分派；缺分派则 6 个工具存在但调不通'
+    },
+    @{
+        id = 'terminal-tool-registry'; needle = 'register_terminal_tools'; minHits = 2
+        note = '持久终端工具：registry 定义 + register_builtin_tools 调用；缺调用则模型看不到工具'
+    },
+    @{
+        id = 'terminal-registry-shared'; needle = 'terminals: Arc::clone'; minHits = 2
+        note = 'PTY 会话表必须跨 clone_isolated / fork 共享，否则子任务看不到主会话终端'
     }
 )
 
