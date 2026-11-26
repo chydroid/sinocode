@@ -231,7 +231,7 @@ fn welcome_splash_shows_pixel_logo_beside_brand_text() {
     );
     assert!(flat.contains("快·稳·强"), "欢迎页应含主标语: {flat}");
     assert!(
-        flat.contains("快·稳·懂你的编码伙伴"),
+        flat.contains("懂你的编码伙伴"),
         "欢迎页应含副标语: {flat}"
     );
 }

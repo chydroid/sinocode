@@ -106,7 +106,7 @@ pub(crate) fn compact_icon() -> &'static str {
 
 /// 品牌文案（三行，右侧并排显示）。主/副标语与 TUI 共用同一份。
 pub(crate) const TAGLINE_MAIN: &str = "快 · 稳 · 强";
-pub(crate) const TAGLINE_SUB: &str = "快 · 稳 · 懂你的编码伙伴";
+pub(crate) const TAGLINE_SUB: &str = "懂你的编码伙伴";
 /// 窄终端副标语退化（TUI 用）。
 pub(crate) const TAGLINE_MIN: &str = "快 · 稳 · 强";
 
