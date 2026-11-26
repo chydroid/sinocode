@@ -114,7 +114,13 @@ impl AgentLoop {
                 + "\n[指令] 你刚收到上述用户插话。请优先处理并明确回应；"
                 + "若需调整行为立即调整。回应后继续完成原有未结束任务，"
                 + "不要因插话丢失进度，也不要直接结束本轮任务。";
-            self.messages.push(ChatMessage::user(&text));
+            // 用 `user_injected` 而非 `user`：这条消息的正文是**给模型看的协议文本**
+            // （`[用户补充信息]` 包装 + 指令 + 兜底），不是用户敲的字。展示层
+            // 若把它当真实用户输入渲染，用户会看到自己从未输入过的指令段落；
+            // 计入展示下标还会让工具卡片的 `msg_index` 整体漂移。
+            // 前端展示的原始插话走上面逐个 emit 的 `User` 事件；会话回放时
+            // 展示层可用 `soft_interrupt::parse_injected_message` 还原原话。
+            self.messages.push(ChatMessage::user_injected(&text));
         } else {
             self.messages.push(ChatMessage::system(&msg));
         }

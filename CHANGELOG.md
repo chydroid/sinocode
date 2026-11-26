@@ -1,5 +1,14 @@
 ## [Unreleased]
 
+### 新增：TUI 插话（Ctrl+X → Ctrl+S），与 GUI 的「插话」按钮同语义
+
+- **背景核查**：GUI 会话早已支持插话（`queue_user_steer` → `soft_interrupt` → core 迭代边界/工具后注入），`ChatPanel.steer.test.tsx` 3 个用例覆盖投递成功、失败回滚、跨会话定位，本轮实跑仍全绿。**TUI 只有排队**（`submit_message` 在 `is_generating` 时 `queue_push`，等本轮结束才发），没有任何「立即注入运行中任务」的路径——运行中想说一句话纠正方向，只能干等这一轮跑完。
+- **按键设计（chord 而非单键）**：编辑态 `Ctrl+X` 进入插话前缀态、紧接着 `Ctrl+S` 才真正插话；默认发送（Enter / 单独 Ctrl+S）仍是排队。两个键单独都有既有语义（Ctrl+X 剪切、Ctrl+S 发送），故只能用「前缀态 + 确认键」表达，与 Claude Code 的 interject 同构。细节：有输入选区时 Ctrl+X 仍是剪切（不抢既有语义）；中间按任何其它键即撤销前缀；前缀态在输入框标题上显示「插话待确认：Ctrl+S 立即注入」。
+- **语义与安全边界**：空闲时按和弦等同普通发送（并明确提示「当前无运行中的任务，已按普通消息发送」，不假装插话）；斜杠命令与 `!`/`!!` 本地命令一律不插话（退化为排队，与 GUI 禁用「插话」按钮同口径），避免把 `/resume` 当文本喂给模型；无 `session_id` 时退化为排队并提示（core 迭代边界不会消费无会话的队列）。
+- **展示：插话原话必须可见，但不得泄漏给模型的协议文本**。插话注入消息的正文是 `[用户补充信息]` + `[指令]…` + 兜底段（写给模型看的），原先以 `ChatMessage::user` 写入历史；TUI/GUI 的展示层会把它当成「用户说过的话」原样渲染——用户会看到自己从未输入过的指令段落，且这条消息计入展示下标会让工具卡片 `msg_index` 整体漂移（历史区成片「工具调用准备中…」）。改动：core `inject_soft_interrupts` 改用 `ChatMessage::user_injected`；新增 `soft_interrupt::parse_injected_message`（与 `format_injected_message` 严格对称，支持正文含换行、剔除 `(紧急)` 前缀与协议尾部）。TUI 在历史段/归档段用解析结果还原成「⇢ 插话」气泡、**不占展示下标**（卡片刻度不变）；流式期间另用本端回显让插话立刻可见（否则用户会以为没发出去而重发）。
+- **不丢消息的两个竞态窗口**：① 插话落在最后一次迭代边界之后——core 已不会再进入新迭代消费它，留在队列里无人问津；② 用户按 Esc 停止本轮——直接取消，同样没有下一个消费点。两处在 `MessagesSynced`（core 在所有退出路径含取消之后只发一次，且是唯一「不会随后被整体替换冲掉」的时机）统一收口：取出残留的 `UserMessage` 来源，历史里没有的按原话补成普通 user 消息；`SystemNotification` 来源留在队列等下一个安全点。停止路径同时立即保住本端回显。
+- **`/hotkeys` 可查**：插话是 chord，不适用「动作 → 绑定」一对多建模，故不进键位表，但追加到语义锚段落（含「有选区时 Ctrl+X 仍是剪切」「中间按其它键取消」两条边界），避免「Ctrl+S 会发送」成为唯一可知事实。
+- **验证**：`cargo fmt --all -- --check`、`cargo clippy -p sinocode-cli -p sinocode-core --all-targets -D warnings`（零告警）、`cargo test -p sinocode-cli`（597 通过 / 1 ignored）、`cargo test -p sinocode-core`（2542 + 62 + 14 + 5 + 1 + 3 全通过）、GUI `ChatPanel.steer.test.tsx`（3 通过）均通过。新增测试 12 项：core 的解析往返/含换行/`(紧急)` 前缀/拒绝误判 4 项；TUI 的和弦入队、空闲退化、有选区剪切优先、前缀态被其它键撤销、斜杠命令不插话、展示下标不移位、停止保留未消费插话、系统通知留队列、`MessagesSynced` 只补未消费项、渲染可见性与协议文本不泄漏 2 项、**端到端经真实引擎在工具边界消费**（断言带注入标记且可还原原话）。
 ### 文案：启动欢迎页副标语简化为「懂你的编码伙伴」
 
 - TUI / REPL 启动动画与静态欢迎页共用的副标语（`crates/sinocode-cli/src/pixel_logo.rs::TAGLINE_SUB`）由「快 · 稳 · 懂你的编码伙伴」改为「懂你的编码伙伴」；主标语「快 · 稳 · 强」与窄终端退化文案不变。同步更新欢迎页快照断言（`tui/render_tests.rs`）。

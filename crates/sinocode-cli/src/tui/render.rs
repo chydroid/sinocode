@@ -1239,6 +1239,12 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) -> InputView {
             app.queue_len()
         ));
     }
+    // 插话和弦已按下第一键：在输入框标题上明确「Ctrl+S 生效」，
+    // 否则用户看不到前缀态，会觉得 Ctrl+X 没反应（它本来是无选区的空操作）。
+    if app.interject_armed {
+        let sep = if title.is_empty() { " " } else { "· " };
+        title.push_str(&format!("{sep}插话待确认：Ctrl+S 立即注入 "));
+    }
 
     // 输入提示条（编辑态那条蓝字）同样压暗：终端字号是单一尺寸，这里用
     // DIM 降低视觉权重，让它看起来比上面的对话正文轻一档。

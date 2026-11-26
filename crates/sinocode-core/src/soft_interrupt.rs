@@ -370,6 +370,80 @@ pub fn format_injected_message(interrupts: &[SoftInterrupt]) -> Option<String> {
     Some(output)
 }
 
+/// 插话注入消息的头部标记（与 [`format_injected_message`] 的产物一致）
+pub const INJECTED_HEADER: &str = "[用户补充信息]";
+
+/// 注入消息尾部追加的「强提醒指令」前缀（见 `AgentLoop::inject_soft_interrupts`）
+const INJECTED_INSTRUCTION_PREFIX: &str = "[指令] 你刚收到上述用户插话";
+
+/// 注入消息尾部追加的「兜底指令」行首
+const INJECTED_FALLBACK_PREFIX: &str = "请在处理以上补充信息后，";
+
+/// 把 [`format_injected_message`] 生成的包装文本还原成用户原话（逐条）。
+///
+/// 包装文本是**模型可见**的协议：正文 + `[指令] …` 强提醒 + 兜底段落，
+/// 目的是让弱模型把插话当新指令回应。它不属于用户说过的话——展示层若原样
+/// 渲染，用户会看到自己从未输入过的指令段落，且同一句插话会出现两次
+/// （一次乐观气泡、一次包装消息）。
+///
+/// 返回 `None` 表示「这不是插话注入消息」，调用方按普通 user 消息处理。
+/// 正常消息一进函数就在头部判断失败返回，开销只有一次 `strip_prefix`。
+///
+/// 注：`content` 本身允许含换行，故按「序号行」切分、非序号行并回上一条；
+/// 尾部两段协议文本先按已知前缀截断，避免被误当成插话正文。
+pub fn parse_injected_message(text: &str) -> Option<Vec<String>> {
+    let rest = text.trim_start().strip_prefix(INJECTED_HEADER)?;
+    // 头部之后必须以换行收尾（`[用户补充信息]\n1. …`）
+    let rest = rest.strip_prefix('\n')?;
+
+    // 先截掉协议尾部：`[指令]` 段（含其后的任何内容）与兜底段
+    let body = match rest.find(INJECTED_INSTRUCTION_PREFIX) {
+        Some(pos) => {
+            // 回退到该行行首，别把上一条的正文尾巴一起切掉
+            let line_start = rest[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            &rest[..line_start]
+        }
+        None => rest,
+    };
+    let body = match body.find(INJECTED_FALLBACK_PREFIX) {
+        Some(pos) => {
+            let line_start = body[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            &body[..line_start]
+        }
+        None => body,
+    };
+
+    // 逐条收集：`N. (紧急) 正文`；正文含换行时并入上一条
+    let mut items: Vec<String> = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_new_item = trimmed
+            .split_once(". ")
+            .map(|(num, _)| num.chars().all(|c| c.is_ascii_digit()) && !num.is_empty())
+            .unwrap_or(false);
+        if is_new_item {
+            let mut content = trimmed.split_once(". ").map(|(_, c)| c).unwrap_or("");
+            if let Some(c) = content.strip_prefix("(紧急) ") {
+                content = c;
+            }
+            items.push(content.to_string());
+        } else {
+            // 头部之后不是序号行：不是本格式的产物，放弃解析
+            let last = items.last_mut()?;
+            last.push('\n');
+            last.push_str(trimmed);
+        }
+    }
+
+    if items.is_empty() {
+        return None;
+    }
+    Some(items)
+}
+
 // =============================================================================
 // 单元测试
 // =============================================================================
@@ -584,6 +658,72 @@ mod tests {
     fn test_restore_nonexistent() {
         let restored = restore_persisted_soft_interrupts("nonexistent_session_99999");
         assert_eq!(restored, 0);
+    }
+
+    /// 往返：format → （AgentLoop 追加指令尾部）→ parse 必须还原原始正文。
+    ///
+    /// 展示层靠这条对称性不把模型可见的协议文本渲染成用户输入。
+    #[test]
+    fn test_parse_injected_message_roundtrip() {
+        let interrupts = vec![
+            SoftInterrupt {
+                content: "改用 Python".to_string(),
+                urgent: false,
+                source: SoftInterruptSource::UserMessage,
+                enqueued_at: Utc::now(),
+            },
+            SoftInterrupt {
+                content: "加错误处理".to_string(),
+                urgent: false,
+                source: SoftInterruptSource::UserMessage,
+                enqueued_at: Utc::now(),
+            },
+        ];
+        let text = format_injected_message(&interrupts).unwrap()
+            + "\n[指令] 你刚收到上述用户插话。请优先处理并明确回应；"
+            + "若需调整行为立即调整。回应后继续完成原有未结束任务，"
+            + "不要因插话丢失进度，也不要直接结束本轮任务。";
+        let parsed = parse_injected_message(&text).expect("应识别为插话注入消息");
+        assert_eq!(parsed, vec!["改用 Python", "加错误处理"]);
+        // 协议文本不得泄漏进正文
+        assert!(!parsed.iter().any(|s| s.contains("[指令]")));
+        assert!(!parsed.iter().any(|s| s.contains("原有任务")));
+    }
+
+    #[test]
+    fn test_parse_injected_message_keeps_urgent_marker_out_of_content() {
+        let interrupts = vec![SoftInterrupt {
+            content: "立即停止".to_string(),
+            urgent: true,
+            source: SoftInterruptSource::UserMessage,
+            enqueued_at: Utc::now(),
+        }];
+        let text = format_injected_message(&interrupts).unwrap();
+        let parsed = parse_injected_message(&text).unwrap();
+        assert_eq!(parsed, vec!["立即停止"], "(紧急) 是协议前缀，不是正文");
+    }
+
+    /// 插话正文本身可以含换行：后续非序号行必须并回上一条，不能丢。
+    #[test]
+    fn test_parse_injected_message_preserves_multiline_content() {
+        let interrupts = vec![SoftInterrupt {
+            content: "第一行\n第二行".to_string(),
+            urgent: false,
+            source: SoftInterruptSource::UserMessage,
+            enqueued_at: Utc::now(),
+        }];
+        let text = format_injected_message(&interrupts).unwrap();
+        let parsed = parse_injected_message(&text).unwrap();
+        assert_eq!(parsed, vec!["第一行\n第二行"]);
+    }
+
+    /// 普通用户消息（含以 `[` 开头的正文）不能被误判成插话注入。
+    #[test]
+    fn test_parse_injected_message_rejects_plain_messages() {
+        assert!(parse_injected_message("帮我改一下这个函数").is_none());
+        assert!(parse_injected_message("[用户补充信息] 但格式不对").is_none());
+        assert!(parse_injected_message("[用户补充信息]\n没有序号行").is_none());
+        assert!(parse_injected_message("").is_none());
     }
 
     #[test]

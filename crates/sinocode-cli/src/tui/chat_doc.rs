@@ -112,6 +112,17 @@ pub(super) fn build_archived(app: &App, width: usize) -> ChatDocument {
         if msg.role != "user" && msg.role != "assistant" {
             continue;
         }
+        // 插话注入消息：不占展示下标（卡片刻度不变），但还原成原话展示
+        if msg.role == "user" {
+            if let Some(items) =
+                sinocode_core::soft_interrupt::parse_injected_message(&msg.content.as_text())
+            {
+                for item in items {
+                    push_interject_rows(&item, width, &app.theme, &mut lines);
+                }
+                continue;
+            }
+        }
         // 注入的 user 消息不占展示下标也不渲染（与 display_messages 同口径）
         if sinocode_core::agent::is_agent_injected_user_message(msg) {
             continue;
@@ -163,7 +174,21 @@ pub(super) fn build_live_history(app: &App, width: usize, msg_index_base: usize)
         if msg.role != "user" && msg.role != "assistant" {
             continue;
         }
-        // 注入的 user 消息不占展示下标也不渲染（与 display_messages 同口径）
+        // 插话注入消息：正文是给模型看的协议包装（`[用户补充信息]` + 指令 + 兜底），
+        // **不占展示下标**（否则工具卡片的 `msg_index` 会整体漂移），但要用解析出
+        // 的原始正文画一条插话气泡——那是用户真说过的话，不能因为它已经被包装
+        // 成给模型的指令就从界面上消失。
+        if msg.role == "user" {
+            if let Some(items) =
+                sinocode_core::soft_interrupt::parse_injected_message(&msg.content.as_text())
+            {
+                for item in items {
+                    push_interject_rows(&item, width, &app.theme, &mut lines);
+                }
+                continue;
+            }
+        }
+        // 其余注入的 user 消息不占展示下标也不渲染（与 display_messages 同口径）
         if sinocode_core::agent::is_agent_injected_user_message(msg) {
             continue;
         }
@@ -267,6 +292,25 @@ pub(super) fn build_live_tail(app: &App, width: usize) -> Vec<CachedRow> {
         if let Some(summary) = app.turn_summary.as_ref() {
             lines.extend(summary_rows(summary, &t));
         }
+    }
+
+    // 本端插话回显：用户按 Ctrl+X→Ctrl+S 注入运行中任务的原话。
+    // 权威历史里对应的是一条 `user_injected` 包装消息（`[用户补充信息]` + 指令），
+    // 展示层按注入标记跳过它，于是「我到底说了什么」只能靠这里画——否则插话
+    // 成功后对话区一片空白，用户会以为没发出去而重复发送。
+    for text in &app.interjections {
+        lines.push(CachedRow::styled(
+            Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
+            "  ⇢ 插话（已注入当前任务）".to_string(),
+        ));
+        for line in textutil::strip_ansi(text).lines() {
+            lines.extend(user_body_rows(
+                line,
+                width.saturating_sub(1),
+                Style::default().fg(t.user),
+            ));
+        }
+        lines.push(CachedRow::empty());
     }
 
     // 排队中的 follow-up 消息（可见，Pi QueuedMessages 同款）：让用户看得见
@@ -622,6 +666,24 @@ fn user_body_rows(text: &str, width: usize, user: Style) -> Vec<CachedRow> {
             CachedRow::of(vec![(Style::default(), " ".repeat(pad)), (user, body)])
         })
         .collect()
+}
+
+/// 插话气泡：用户插话（注入运行中任务）的原话。
+///
+/// 与普通用户消息同样用横线围框 + 靠右正文，但顶部标一行「⇢ 插话」——
+/// 插话是在任务执行中途追加的，视觉上要能区分于「这一轮的开头提问」。
+fn push_interject_rows(text: &str, width: usize, t: &Theme, lines: &mut Vec<CachedRow>) {
+    let w = width.saturating_sub(1);
+    let user = Style::default().fg(t.user);
+    lines.push(CachedRow::styled(
+        Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
+        "  ⇢ 插话（已注入当前任务）",
+    ));
+    for line in textutil::strip_ansi(text).lines() {
+        lines.extend(user_body_rows(line, w, user));
+    }
+    lines.push(CachedRow::styled(user, user_rule(w)));
+    lines.push(CachedRow::empty());
 }
 
 /// 逐行渲染一段 Markdown：围栏代码块语法高亮、HTML 注释隐藏、管道表格、

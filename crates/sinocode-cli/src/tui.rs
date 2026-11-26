@@ -371,6 +371,8 @@ struct ChatCacheKey {
     )>,
     /// 排队 follow-up 摘要：(条数, 总长)——排队消息在对话区可见，变动要触发重建
     queued: (usize, usize),
+    /// 本端插话回显摘要：(条数, 总长)——插话气泡在对话区可见，变动要触发重建
+    interjections: (usize, usize),
     /// 主题（明暗）——换主题要重建行（着色在构建期固化进 CachedRow）
     theme_light: bool,
     /// diff 全量开关（Ctrl+O）：卡片 diff 折叠态由它决定，漏列会让切换后
@@ -601,6 +603,20 @@ pub struct App {
     /// 生成期排队/steer 队列（`Arc<Mutex<..>>` 共享给 agent 循环：工具边界拉取注入）。
     /// 单一事实源——App 侧渲染/取回读它，后台循环在工具边界 drain 它（Pi steering）。
     follow_ups: Arc<Mutex<VecDeque<String>>>,
+    /// 插话和弦前缀态：编辑态按 `Ctrl+X`（且没有输入选区）后置位，
+    /// 下一键 `Ctrl+S` 才真正插话；按其它键即撤销（恢复成普通发送/排队）。
+    ///
+    /// 「按两次」不是多余的仪式：`Ctrl+X` 单独已经是剪切、`Ctrl+S` 单独已经是发送——
+    /// 只有当两者连起来、且任务正在跑时才表示「立刻注入」。不做前缀态就必然
+    /// 要牺牲其中一个既有键位（Claude Code 的 interject 同样是 chord）。
+    interject_armed: bool,
+    /// 已插话（注入运行中任务）的正文，本端展示用。
+    ///
+    /// 权威历史里的插话是 `user_injected` 协议包装文本（`[用户补充信息]` +
+    /// 指令 + 兜底），展示层按注入标记跳过、不能原样渲染。这里只存用户原话，
+    /// 按普通用户气泡画出来——插话者必须看得见自己说了什么，否则会怀疑
+    /// 「是不是没发出去」。与 `local_commands` 同属本端展示，换会话/清屏清空。
+    interjections: Vec<String>,
     /// 剪切环：`Ctrl+K` / `Ctrl+U` / `Ctrl+W` 剪掉的片段，`Ctrl+Y` 取回最近一条
     kill_ring: tui_edit::KillRing,
     /// 撤销栈：每个会改动文本的操作前压一帧
@@ -1112,6 +1128,8 @@ impl App {
             inference_task: None,
             pending_approval: None,
             follow_ups: Arc::new(Mutex::new(VecDeque::new())),
+            interject_armed: false,
+            interjections: Vec::new(),
             kill_ring: tui_edit::KillRing::default(),
             undo_stack: tui_edit::UndoStack::default(),
             pasted: tui_edit::PasteStore::default(),
@@ -1204,6 +1222,7 @@ impl App {
                     status: AppStatus::Idle,
                     turn_summary: None,
                     queued: (0, 0),
+                    interjections: (0, 0),
                     theme_light: false,
                     // 与 App 自身的初始态同源（上方字段初始化处）：并发会话
                     // 为 Ctrl+O diff 全量开关与思考动画帧补的键位维度
@@ -1499,6 +1518,61 @@ impl App {
         self.submit_message(text, true, tx);
     }
 
+    /// 插话：把输入框内容**立即注入正在运行的任务**（Ctrl+X → Ctrl+S）。
+    ///
+    /// 与 [`Self::send_message`] 的区别只在「生成中」：默认发送是 `queue_push`
+    /// 等本轮结束再发一条新消息；插话走 core 的 soft_interrupt 队列，Agent 在
+    /// 下一个迭代边界 / 工具执行后安全点把它作为 user 指令注入，**不打断当前
+    /// 工具执行、不新起一轮**。空闲时两者等价（插话直接当普通发送处理）。
+    ///
+    /// 斜杠命令与 `!` 本地命令一律不插话：它们是端上操作（`/resume`、`!ls`），
+    /// 当成文本注入只会让模型照字面回应，故与 GUI 同口径——排队到本轮结束后
+    /// 按命令执行。
+    fn interject_message(&mut self, tx: mpsc::UnboundedSender<AppEvent>) {
+        let expanded = self.pasted.expand(&self.input);
+        let text = expanded.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+
+        // 斜杠命令 / 本地命令不能插话：交回默认发送路径（生成中 → 排队，
+        // 空闲 → 立即执行），保证命令语义不被当成聊天文本。
+        if text.starts_with('/') || local_command::parse_local_command(&expanded).is_some() {
+            self.send_message(tx);
+            return;
+        }
+
+        // 空闲时没有「运行中任务」可注入：与普通发送完全一致
+        if !self.is_generating {
+            self.send_message(tx);
+            return;
+        }
+
+        self.clear_input_selection();
+        self.input.clear();
+        self.cursor_position = 0;
+        self.remember_history(&text);
+
+        // 会话 ID 缺失时 core 的迭代边界不会消费队列（与旧行为一致：无会话
+        // 存储时零开销），此时退化为排队，避免消息静默丢失。
+        let Some(sid) = self.session_id.clone() else {
+            self.queue_push(text.clone());
+            self.status_flash = Some("插话已排队（当前无会话标识，本轮结束后发送）".to_string());
+            return;
+        };
+
+        sinocode_core::soft_interrupt::queue_soft_interrupt(
+            &sid,
+            text.clone(),
+            false,
+            sinocode_core::soft_interrupt::SoftInterruptSource::UserMessage,
+        );
+        // 本端回显：插话者的原话必须看得见（权威历史里只是给模型的包装协议文本）
+        self.interjections.push(text);
+        self.status_flash = Some("已插话：将在下一个安全点注入当前任务".to_string());
+        self.follow_to_bottom();
+    }
+
     /// 把一条用户文本发给模型（启动后台推理）
     ///
     /// `record`：是否记入输入历史——用户键入的消息记（↑↓ 可翻），斜杠命令生成的
@@ -1709,6 +1783,17 @@ impl App {
         (q.len(), q.iter().map(|s| s.len()).sum())
     }
 
+    /// 插话回显的缓存签名：(条数, 总字节)
+    ///
+    /// 与 [`Self::queue_signature`] 同形——插话气泡是对话区可见内容，
+    /// 新增一条必须让缓存失效，否则界面停在上一帧。
+    fn interjection_signature(&self) -> (usize, usize) {
+        (
+            self.interjections.len(),
+            self.interjections.iter().map(|s| s.len()).sum(),
+        )
+    }
+
     /// 在持锁状态下只读访问队列，避免渲染时克隆整份队列。
     fn with_queue<R>(&self, f: impl FnOnce(&std::collections::VecDeque<String>) -> R) -> R {
         f(&self.queue())
@@ -1826,8 +1911,86 @@ impl App {
         self.current_output.clear();
         self.current_thinking.clear();
         self.stream_tool_preview.clear();
+        // 中断后仍可能留着未被消费的插话（本轮已不会有迭代边界去取它）。
+        // 这里只把它们并进本端回显，让用户立刻看见「这条还在」；真正落进
+        // 对话历史由随后的 `MessagesSynced` 统一收口（那时才不会被整体替换冲掉）。
+        if let Some(sid) = self.session_id.clone() {
+            let leftover = sinocode_core::soft_interrupt::take_source_soft_interrupt(
+                &sid,
+                sinocode_core::soft_interrupt::SoftInterruptSource::UserMessage,
+            );
+            for it in leftover {
+                if !self.interjections.contains(&it.content) {
+                    self.interjections.push(it.content);
+                }
+            }
+        }
         self.messages
             .push(ChatMessage::assistant("[本轮推理已被用户停止]"));
+        self.follow_to_bottom();
+    }
+
+    /// 收口插话：把「本轮没能注入成功」的插话落进对话历史，并清掉残留队列。
+    ///
+    /// 两个竞态窗口都要覆盖：
+    /// 1. 插话落在最后一次迭代边界之后 —— core 已不会再进入新迭代去消费它，
+    ///    消息会永远停在 soft_interrupt 队列里（与 GUI `preserve_unconsumed_steers`
+    ///    同一成因）；
+    /// 2. 用户按 Esc 停止本轮 —— 本轮直接取消，同样没有下一个消费点。
+    ///
+    /// 只在权威历史就位之后调用（`MessagesSynced`）：此处 `self.messages` 已是
+    /// core 的终态副本，补写进去的内容不会再被覆盖。
+    ///
+    /// 只取 `UserMessage` 来源：系统通知/工具建议不归用户发送语义，留在队列里
+    /// 交给下一个安全点自行消费。
+    fn finalize_interjections(&mut self) {
+        // 队列残留（用户来源）先整体取出：本轮已结束，再没有消费点会碰它们
+        if let Some(sid) = self.session_id.clone() {
+            let leftover = sinocode_core::soft_interrupt::take_source_soft_interrupt(
+                &sid,
+                sinocode_core::soft_interrupt::SoftInterruptSource::UserMessage,
+            );
+            for it in leftover {
+                if !self.interjections.contains(&it.content) {
+                    self.interjections.push(it.content);
+                }
+            }
+        }
+        if self.interjections.is_empty() {
+            return;
+        }
+
+        // 历史里已经有的（被 core 正常注入成包装消息）不再补写
+        let in_history: Vec<String> = self
+            .messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .filter_map(|m| {
+                sinocode_core::soft_interrupt::parse_injected_message(&m.content.as_text())
+            })
+            .flatten()
+            .collect();
+
+        let pending = std::mem::take(&mut self.interjections);
+        let mut appended = 0usize;
+        for text in pending {
+            let already = in_history.contains(&text)
+                || self
+                    .messages
+                    .iter()
+                    .any(|m| m.role == "user" && m.content.as_text() == text);
+            if already {
+                continue;
+            }
+            // 以普通 user 消息补进历史：原话留在对话区可见，也进入下一轮上下文。
+            // 不补成 `user_injected`——它不是引擎生成的提示，是用户真的说过的话。
+            self.messages.push(ChatMessage::user(&text));
+            appended += 1;
+        }
+        if appended > 0 {
+            self.sig_memo.borrow_mut().valid = false;
+            self.status_flash = Some("未及注入的插话已保留在对话中".to_string());
+        }
         self.follow_to_bottom();
     }
 
@@ -3007,6 +3170,7 @@ impl App {
                 )
             }),
             queued: self.queue_signature(),
+            interjections: self.interjection_signature(),
             theme_light: self.theme == theme::Theme::light(),
             diff_full: self.diff_full,
             animation_frame: self.animation_frame,
@@ -3589,8 +3753,40 @@ impl App {
         }
         if key.code == KeyCode::Char('x') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.invalidate_completion();
+            // 插话和弦的第一键：Ctrl+X。有选区时它仍是剪切（既有语义不能丢）；
+            // 没有选区时才进入前缀态，等下一个 Ctrl+S。
+            if self.input_selection_range().is_none() {
+                self.interject_armed = true;
+                self.status_flash =
+                    Some("插话：再按 Ctrl+S 立即注入当前任务（其它键取消）".to_string());
+                return true;
+            }
+            self.interject_armed = false;
             self.cut_input_selection();
             return true;
+        }
+        // 插话和弦的第二键：Ctrl+S。仅在 Ctrl+X 之后、且本轮正在跑时成立——
+        // 否则 Ctrl+S 保持既有「发送」语义（编辑态主发送键之一）。
+        if self.interject_armed
+            && key.code == KeyCode::Char('s')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+        {
+            self.interject_armed = false;
+            self.invalidate_completion();
+            if self.is_generating {
+                self.interject_message(tx.clone());
+            } else {
+                // 空闲没有可注入的任务：明确提示并退回普通发送，
+                // 不假装「已插话」（那会让用户以为消息发给了某个运行中进程）。
+                self.status_flash = Some("当前无运行中的任务，已按普通消息发送".to_string());
+                self.send_message(tx.clone());
+            }
+            return true;
+        }
+        // 前缀态是「一键有效」：任何其它按键都撤销它，恢复到普通编辑行为。
+        if self.interject_armed {
+            self.interject_armed = false;
         }
 
         if self.keymap.is(&key, TuiAction::Send) {
@@ -4045,6 +4241,8 @@ impl App {
         self.archived_messages.clear();
         self.compaction_notices.clear();
         self.local_commands.clear();
+        // 插话回显属于本端展示，清屏后不该继续挂在新对话上
+        self.interjections.clear();
         self.current_output.clear();
         self.tool_calls.clear();
         self.focused_card = None;
@@ -4345,6 +4543,9 @@ impl App {
                 // 重新对齐。
                 self.messages = msgs;
                 self.sig_memo.borrow_mut().valid = false;
+                // 插话收口：权威历史刚刚替换完，这是唯一可靠的收口点
+                // （core 在所有退出路径（含取消）之后只发一次 MessagesSynced）。
+                self.finalize_interjections();
             }
             AppEvent::MessagesArchived(dropped) => {
                 // 压缩裁掉的旧消息只进展示归档：它们已经不在下一轮请求里，
@@ -4408,6 +4609,8 @@ impl App {
                 self.compaction_notices.clear();
                 // 本地命令记录属于上一个会话的本端展示，不跨会话携带
                 self.local_commands.clear();
+                // 插话回显同理：跨会话残留会让用户在新会话里看到自己没说过的话
+                self.interjections.clear();
                 // 任务清单快照同样属于上一个会话；本会话下次 todo_write 会重灌
                 self.task_steps.clear();
                 self.task_current = 0;
@@ -4476,6 +4679,7 @@ impl App {
                 self.archived_messages.clear();
                 self.compaction_notices.clear();
                 self.local_commands.clear();
+                self.interjections.clear();
                 self.task_steps.clear();
                 self.task_current = 0;
                 self.rebuild_tool_cards_from_messages();

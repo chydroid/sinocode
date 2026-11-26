@@ -1840,6 +1840,12 @@ fn slash_hotkeys_lists_effective_bindings() {
     assert!(text.contains("空闲退出 TUI"), "普通态 Esc 退出语义: {text}");
     assert!(text.contains("停止本轮"), "普通态 Esc 停止语义: {text}");
     assert!(text.contains("回普通态"), "编辑态 Esc 语义: {text}");
+    // 插话是 chord，不在「动作 → 绑定」表里，但也必须可查——否则用户只
+    // 知道 Ctrl+S 会发送，不知道还有「立即注入当前任务」这条路径。
+    assert!(
+        text.contains("Ctrl+X") && text.contains("Ctrl+S") && text.contains("插话"),
+        "插话和弦必须能在 /hotkeys 里查到: {text}"
+    );
 }
 
 #[test]
@@ -5727,4 +5733,445 @@ fn keyboard_enhancement_writes_expected_sequence() {
     write_keyboard_ansi(&mut buf, KBD_PUSH_ANSI.as_bytes());
     write_keyboard_ansi(&mut buf, KBD_POP_ANSI.as_bytes());
     assert_eq!(buf, b"\x1b[>1u\x1b[<1u");
+}
+
+// ── 插话和弦（Ctrl+X → Ctrl+S）：生成中立即注入，否则排队 ──────────────────
+//
+// 语义与 GUI 的「插话」按钮一致：走 core 的 soft_interrupt 队列，Agent 在下一个
+// 安全点把它作为 user 指令注入，不打断当前工具执行、不新起一轮。默认发送
+// （Enter / Ctrl+S 单独按）仍然是「排队到本轮结束后再发」。
+
+/// 每个用例独占一个会话 id + 临时持久化目录：soft_interrupt 是进程级静态表，
+/// 并行测试共用 id 会互相偷走对方的插话。
+fn interject_session(tag: &str) -> String {
+    static DIR: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir =
+            std::env::temp_dir().join(format!("sinocode-tui-interject-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::env::set_var("SINOCODE_SOFT_INTERRUPT_DIR", &dir);
+    });
+    format!("tui-interject-{}-{}", std::process::id(), tag)
+}
+
+/// 生成中 Ctrl+X → Ctrl+S：入 soft_interrupt 队列，且不排 follow-up
+#[tokio::test]
+async fn interject_chord_enqueues_soft_interrupt_while_generating() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    let sid = interject_session("chord");
+    sinocode_core::soft_interrupt::clear_session(&sid);
+    app.session_id = Some(sid.clone());
+    app.is_generating = true;
+    app.input = "方向不对，改用 TypeScript".to_string();
+    app.cursor_position = app.input.len();
+
+    // 第一键：Ctrl+X（无选区）→ 只进入前缀态，不投递、不剪切
+    app.handle_key_event(ctrl(KeyCode::Char('x')), &tx);
+    assert!(app.interject_armed, "Ctrl+X 无选区时应进入插话前缀态");
+    assert!(
+        app.input == "方向不对，改用 TypeScript",
+        "前缀键不该吃掉输入"
+    );
+    assert_eq!(app.queue_len(), 0, "前缀键本身不入队");
+
+    // 第二键：Ctrl+S → 真正插话
+    app.handle_key_event(ctrl(KeyCode::Char('s')), &tx);
+    assert!(!app.interject_armed, "和弦完成后前缀态应复位");
+    assert!(app.input.is_empty(), "插话后输入框应清空");
+    assert_eq!(app.queue_len(), 0, "插话不是排队，不进 follow-up");
+    assert_eq!(
+        sinocode_core::soft_interrupt::pending_count(&sid),
+        1,
+        "插话必须进入 soft_interrupt 队列（由 core 在安全点注入）"
+    );
+    let taken = sinocode_core::soft_interrupt::take_post_tool_soft_interrupt(&sid);
+    assert_eq!(taken[0].content, "方向不对，改用 TypeScript");
+    assert_eq!(
+        taken[0].source,
+        sinocode_core::soft_interrupt::SoftInterruptSource::UserMessage,
+        "插话必须按用户消息来源注入"
+    );
+    assert!(app.is_generating, "插话不得打断当前任务");
+    assert!(!app.interjections.is_empty(), "本端应回显插话原话");
+    sinocode_core::soft_interrupt::clear_session(&sid);
+}
+
+/// 空闲时按和弦：没有可注入的任务 → 退回普通发送（新起一轮），不假装插话
+#[tokio::test]
+async fn interject_chord_falls_back_to_send_when_idle() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    let sid = interject_session("idle");
+    sinocode_core::soft_interrupt::clear_session(&sid);
+    app.session_id = Some(sid.clone());
+    app.is_generating = false;
+    app.input = "顺手补个测试".to_string();
+    app.cursor_position = app.input.len();
+
+    app.handle_key_event(ctrl(KeyCode::Char('x')), &tx);
+    app.handle_key_event(ctrl(KeyCode::Char('s')), &tx);
+
+    assert_eq!(
+        app.messages.last().map(|m| m.content.as_text()),
+        Some("顺手补个测试".to_string()),
+        "空闲时的和弦等于普通发送：消息要真的进入这一轮"
+    );
+    assert_eq!(
+        sinocode_core::soft_interrupt::pending_count(&sid),
+        0,
+        "空闲时不该往软中断队列里塞东西（没人会消费）"
+    );
+    assert!(app.is_generating, "发送应启动新一轮推理");
+    assert!(app.interjections.is_empty(), "空闲路径不产生「已注入」回显");
+    sinocode_core::soft_interrupt::clear_session(&sid);
+}
+
+/// 有输入选区时 Ctrl+X 仍是剪切（既有语义不能被插话借走）
+#[tokio::test]
+async fn ctrl_x_with_selection_still_cuts() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.is_generating = true;
+    app.input = "先全选再剪切".to_string();
+    app.cursor_position = app.input.len();
+
+    app.handle_key_event(ctrl(KeyCode::Char('a')), &tx); // Ctrl+A 全选
+    assert!(app.input_selection_range().is_some());
+
+    app.handle_key_event(ctrl(KeyCode::Char('x')), &tx);
+    assert!(!app.interject_armed, "有选区时 Ctrl+X 不进入插话前缀态");
+    assert!(app.input.is_empty(), "有选区时 Ctrl+X 必须执行剪切");
+    assert_eq!(app.queue_len(), 0);
+}
+
+/// 前缀态只对紧邻的那一键有效：中间按别的键就撤销
+#[tokio::test]
+async fn interject_arm_is_cancelled_by_any_other_key() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.is_generating = true;
+    app.input = "abc".to_string();
+    app.cursor_position = app.input.len();
+
+    app.handle_key_event(ctrl(KeyCode::Char('x')), &tx);
+    assert!(app.interject_armed);
+
+    // 打一个字：撤销前缀态，且正常插入字符
+    app.handle_key_event(key(KeyCode::Char('d')), &tx);
+    assert!(!app.interject_armed, "其它键应撤销插话前缀态");
+    assert_eq!(app.input, "abcd");
+
+    // 此后 Ctrl+S 回到既有「发送」语义（生成中 → 排队）
+    app.handle_key_event(ctrl(KeyCode::Char('s')), &tx);
+    assert_eq!(
+        app.queue_back().as_deref(),
+        Some("abcd"),
+        "前缀态撤销后 Ctrl+S 应恢复为普通发送/排队"
+    );
+}
+
+/// 斜杠命令不能插话：它是端上操作，必须按命令执行而不是当文本注入模型
+#[tokio::test]
+async fn interject_chord_defers_slash_commands_to_queue() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    let sid = interject_session("slash");
+    sinocode_core::soft_interrupt::clear_session(&sid);
+    app.session_id = Some(sid.clone());
+    app.is_generating = true;
+    app.input = "/resume".to_string();
+    app.cursor_position = app.input.len();
+
+    app.handle_key_event(ctrl(KeyCode::Char('x')), &tx);
+    app.handle_key_event(ctrl(KeyCode::Char('s')), &tx);
+
+    assert_eq!(
+        sinocode_core::soft_interrupt::pending_count(&sid),
+        0,
+        "斜杠命令不能被当成聊天文本注入运行中的模型"
+    );
+    assert!(app.interjections.is_empty());
+    sinocode_core::soft_interrupt::clear_session(&sid);
+}
+
+/// 插话包装消息不能占展示下标（否则工具卡片会整体错位）
+#[test]
+fn injected_interjection_does_not_shift_display_index() {
+    let mut app = test_app();
+    let sid = interject_session("index");
+    sinocode_core::soft_interrupt::clear_session(&sid);
+
+    // 权威历史形状：user → assistant(tool_call) → injected 插话 → tool 结果
+    let injected = ChatMessage::user_injected(
+        sinocode_core::soft_interrupt::format_injected_message(&[
+            sinocode_core::soft_interrupt::SoftInterrupt {
+                content: "改一下方向".to_string(),
+                urgent: false,
+                source: sinocode_core::soft_interrupt::SoftInterruptSource::UserMessage,
+                enqueued_at: chrono::Utc::now(),
+            },
+        ])
+        .unwrap(),
+    );
+    app.messages = vec![
+        ChatMessage::user("原始需求"),
+        ChatMessage::assistant_with_tools("", vec![]),
+        injected,
+        ChatMessage::assistant("已完成"),
+    ];
+    app.sig_memo.borrow_mut().valid = false;
+
+    assert_eq!(
+        app.display_message_count(),
+        3,
+        "插话包装消息不计入展示下标（user/assistant 各 2 + 最终回复 1）"
+    );
+    sinocode_core::soft_interrupt::clear_session(&sid);
+}
+
+/// 停止本轮时，未被 core 消费的插话不得丢失（并入对话历史）
+///
+/// 与 GUI `stop_inference` 的 `preserve_unconsumed_steers` 同口径：用户按 Esc
+/// 停止后，若插话还躺在软中断队列里，既不在历史里也不会再有人消费。
+#[tokio::test]
+async fn stop_generation_preserves_unconsumed_interjections() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    let sid = interject_session("stop");
+    sinocode_core::soft_interrupt::clear_session(&sid);
+    app.session_id = Some(sid.clone());
+    app.is_generating = true;
+    app.input = "别忘了跑测试".to_string();
+    app.cursor_position = app.input.len();
+
+    app.handle_key_event(ctrl(KeyCode::Char('x')), &tx);
+    app.handle_key_event(ctrl(KeyCode::Char('s')), &tx);
+    assert_eq!(
+        sinocode_core::soft_interrupt::pending_count(&sid),
+        1,
+        "前提：插话已入队且尚未被消费"
+    );
+
+    app.stop_generation();
+    assert_eq!(
+        sinocode_core::soft_interrupt::pending_count(&sid),
+        0,
+        "停止后队列里的用户插话应被收走，不能留到无人消费"
+    );
+    // 停止当下先保住本端回显（此刻权威历史还没到，写 messages 会被覆盖）
+    assert!(
+        app.interjections.iter().any(|s| s == "别忘了跑测试"),
+        "停止后插话必须仍可见，不能静默消失"
+    );
+
+    // core 在取消路径之后仍会发一次 MessagesSynced：收口落进历史
+    app.handle_app_event(AppEvent::MessagesSynced(app.messages.clone()));
+    assert!(
+        app.messages
+            .iter()
+            .any(|m| m.role == "user" && m.content.as_text() == "别忘了跑测试"),
+        "权威历史到达后，未及注入的插话要落进对话历史"
+    );
+    assert!(
+        !app.interjections.iter().any(|s| s == "别忘了跑测试"),
+        "已落进历史后，尾部临时回显应撤掉（避免重复）"
+    );
+    sinocode_core::soft_interrupt::clear_session(&sid);
+}
+
+/// 停止时只收用户来源：系统通知留在队列，不被误当作用户插话写进历史
+#[tokio::test]
+async fn stop_generation_leaves_system_notifications_in_queue() {
+    let mut app = test_app();
+    let sid = interject_session("stop-sys");
+    sinocode_core::soft_interrupt::clear_session(&sid);
+    app.session_id = Some(sid.clone());
+    app.is_generating = true;
+
+    sinocode_core::soft_interrupt::queue_soft_interrupt(
+        &sid,
+        "配置已外部修改".to_string(),
+        false,
+        sinocode_core::soft_interrupt::SoftInterruptSource::SystemNotification,
+    );
+
+    app.stop_generation();
+
+    assert_eq!(
+        sinocode_core::soft_interrupt::pending_count(&sid),
+        1,
+        "系统通知不属于用户插话，应留在队列等下一个安全点"
+    );
+    assert!(
+        !app.messages
+            .iter()
+            .any(|m| m.content.as_text().contains("配置已外部修改")),
+        "系统通知不得被写进用户对话历史"
+    );
+    sinocode_core::soft_interrupt::clear_session(&sid);
+}
+
+/// 本轮正常结束后，落在最后一次迭代边界之后的插话由 MessagesSynced 收口
+///
+/// core 在终态只发一次 MessagesSynced（含取消路径），这是唯一不会被
+/// 整体替换冲掉历史补写的时机。不补的话，插话会永远停在 soft_interrupt 队列。
+#[tokio::test]
+async fn finalize_interjections_appends_only_unconsumed_ones() {
+    let mut app = test_app();
+    let (_tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    let sid = interject_session("finalize");
+    sinocode_core::soft_interrupt::clear_session(&sid);
+    app.session_id = Some(sid.clone());
+    app.is_generating = true;
+
+    // 两条插话：一条会被 core 消费（历史里有包装消息），一条残留队列
+    let consumed = "已注入的插话";
+    let leftover = "最后时刻才到、没人消费的插话";
+    app.interjections = vec![consumed.to_string(), leftover.to_string()];
+
+    let wrapped = sinocode_core::soft_interrupt::format_injected_message(&[
+        sinocode_core::soft_interrupt::SoftInterrupt {
+            content: consumed.to_string(),
+            urgent: false,
+            source: sinocode_core::soft_interrupt::SoftInterruptSource::UserMessage,
+            enqueued_at: chrono::Utc::now(),
+        },
+    ])
+    .unwrap();
+    sinocode_core::soft_interrupt::queue_soft_interrupt(
+        &sid,
+        leftover.to_string(),
+        false,
+        sinocode_core::soft_interrupt::SoftInterruptSource::UserMessage,
+    );
+
+    // core 的终态历史：只有被注入的那条（包装形态）
+    let history = vec![
+        ChatMessage::user("原始需求"),
+        ChatMessage::user_injected(&wrapped),
+        ChatMessage::assistant("已完成"),
+    ];
+    app.handle_app_event(AppEvent::MessagesSynced(history));
+
+    assert_eq!(
+        sinocode_core::soft_interrupt::pending_count(&sid),
+        0,
+        "残留插话必须被取出，不能留在无人消费的队列里"
+    );
+    let user_texts: Vec<String> = app
+        .messages
+        .iter()
+        .filter(|m| m.role == "user")
+        .map(|m| m.content.as_text())
+        .collect();
+    assert!(
+        user_texts.iter().any(|t| t == leftover),
+        "未消费的插话要以原话落进历史: {user_texts:?}"
+    );
+    assert!(
+        !user_texts.iter().any(|t| t == consumed),
+        "已注入的插话不得再补写一份（历史里已有包装消息）: {user_texts:?}"
+    );
+    assert!(app.interjections.is_empty(), "收口后不应再有临时回显");
+    sinocode_core::soft_interrupt::clear_session(&sid);
+}
+
+/// 端到端：Ctrl+X → Ctrl+S 的插话经真实引擎在工具边界被消费
+///
+/// 与 `steer_injects_queued_message_at_tool_boundary` 走同一条 `run_agent_loop`
+/// 真实链路，但入口是**用户按键**而不是预置队列——覆盖「和弦 → soft_interrupt
+/// → 引擎迭代边界 → 模型看到」这整条线，避免只测入队不看消费。
+#[tokio::test]
+async fn interject_chord_is_consumed_by_the_real_engine() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "内容").unwrap();
+    let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
+    let context = sinocode_tools::types::ToolContext {
+        working_dir: dir.path().to_string_lossy().to_string(),
+        skip_approval: true,
+        ..Default::default()
+    };
+    let executor = Arc::new(ToolExecutor::new(registry, context));
+
+    // 迭代1：read_file；迭代2：收尾
+    let first = ScriptedProvider::response(ChatMessage::assistant_with_tools(
+        "",
+        vec![tool_call("read_file", r#"{"path":"notes.txt"}"#)],
+    ));
+    let second = ScriptedProvider::response(ChatMessage::assistant("收尾"));
+    let provider = Arc::new(ScriptedProvider::new(vec![first, second]));
+
+    // 按键发生在「生成中」：此时 session_id 已就绪，和弦应写入 soft_interrupt
+    let mut app = test_app();
+    let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+    let sid = interject_session("e2e");
+    sinocode_core::soft_interrupt::clear_session(&sid);
+    app.session_id = Some(sid.clone());
+    app.is_generating = true;
+    app.input = "改成读 notes.txt 再总结".to_string();
+    app.cursor_position = app.input.len();
+    app.handle_key_event(ctrl(KeyCode::Char('x')), &tx);
+    app.handle_key_event(ctrl(KeyCode::Char('s')), &tx);
+    assert_eq!(
+        sinocode_core::soft_interrupt::pending_count(&sid),
+        1,
+        "和弦应已写入软中断队列"
+    );
+
+    // 真实引擎消费（run_agent_loop 用独立的测试 session id，故这里直接把
+    // 队列里那条转交给它——等价于用户在那一轮里插话）
+    let steer_queue = Arc::new(Mutex::new(VecDeque::new()));
+    {
+        let taken = sinocode_core::soft_interrupt::take_post_tool_soft_interrupt(&sid);
+        let mut q = steer_queue.lock().unwrap();
+        for it in taken {
+            q.push_back(it.content);
+        }
+    }
+    run_agent_loop(
+        provider,
+        executor,
+        Vec::new(),
+        vec![ChatMessage::user("开始")],
+        "fake-model".to_string(),
+        "sinocode-test".to_string(),
+        1024,
+        5,
+        None,
+        tx,
+        None,
+        None,
+        steer_queue.clone(),
+        PermissionGateSettings::default(),
+        None,
+        false,
+    )
+    .await;
+
+    let mut final_msgs: Option<Vec<ChatMessage>> = None;
+    while let Ok(ev) = rx.try_recv() {
+        if let AppEvent::MessagesSynced(m) = ev {
+            final_msgs = Some(m);
+        }
+    }
+    let msgs = final_msgs.expect("应有 MessagesSynced");
+    let idx = msgs
+        .iter()
+        .position(|m| m.content.as_text().contains("改成读 notes.txt 再总结"))
+        .expect("插话必须被引擎消费并注入历史");
+    assert!(idx > 0, "插话注入点应在工具边界之后，而非历史开头");
+    assert!(steer_queue.lock().unwrap().is_empty(), "队列应被取空");
+
+    // 注入消息是给模型的协议包装 + 引擎注入标记（展示层据此跳过、再用
+    // parse_injected_message 还原原话）；不能是普通 user 消息
+    let injected = &msgs[idx];
+    assert!(
+        sinocode_core::agent::is_agent_injected_user_message(injected),
+        "插话注入消息必须带引擎注入标记，否则展示层会当成用户原话渲染"
+    );
+    let parsed = sinocode_core::soft_interrupt::parse_injected_message(&injected.content.as_text())
+        .expect("必须能还原成用户原话");
+    assert_eq!(parsed, vec!["改成读 notes.txt 再总结".to_string()]);
+    sinocode_core::soft_interrupt::clear_session(&sid);
 }

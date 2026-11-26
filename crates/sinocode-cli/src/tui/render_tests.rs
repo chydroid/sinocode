@@ -230,10 +230,7 @@ fn welcome_splash_shows_pixel_logo_beside_brand_text() {
         "欢迎页应含版本号: {flat}"
     );
     assert!(flat.contains("快·稳·强"), "欢迎页应含主标语: {flat}");
-    assert!(
-        flat.contains("懂你的编码伙伴"),
-        "欢迎页应含副标语: {flat}"
-    );
+    assert!(flat.contains("懂你的编码伙伴"), "欢迎页应含副标语: {flat}");
 }
 
 // ── CJK 折行 ──
@@ -2515,4 +2512,77 @@ fn merged_status_bar_gives_chat_one_more_row() {
         "内容区高 = 对话区 20 行减顶边框"
     );
     assert_eq!(info.viewport_rows, 18, "可见行应比合并前多 1 行（17 → 18）");
+}
+
+// ── 插话：对话区可见原话，且不把给模型的协议包装文本当成用户输入 ──────────
+
+/// 实时回显：插话后对话区立刻出现「⇢ 插话」标记与用户原话
+#[test]
+fn interjection_is_visible_in_chat_area() {
+    let mut a = app();
+    a.messages.push(ChatMessage::user("原始需求"));
+    a.is_generating = true;
+    a.interjections.push("方向不对，改用 Rust".to_string());
+    let (lines, _) = render(&mut a, 60, 24);
+
+    // `squeezed` 去掉所有空白，故断言同样按去空白口径比对
+    assert!(
+        lines.iter().any(|l| squeezed(l).contains("⇢插话")),
+        "插话必须有可见标记，否则用户不知道消息去哪了: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| squeezed(l).contains(&squeezed("方向不对，改用 Rust"))),
+        "插话原话必须出现在对话区: {lines:?}"
+    );
+}
+
+/// 历史回放：会话里的插话包装消息渲染成原话，包装里的指令文本不得泄漏
+#[test]
+fn injected_interjection_history_shows_original_text_only() {
+    let mut a = app();
+    let wrapped = sinocode_core::soft_interrupt::format_injected_message(&[
+        sinocode_core::soft_interrupt::SoftInterrupt {
+            content: "把测试也补上".to_string(),
+            urgent: false,
+            source: sinocode_core::soft_interrupt::SoftInterruptSource::UserMessage,
+            enqueued_at: chrono::Utc::now(),
+        },
+    ])
+    .unwrap()
+        + "\n[指令] 你刚收到上述用户插话。请优先处理并明确回应；"
+        + "若需调整行为立即调整。回应后继续完成原有未结束任务，"
+        + "不要因插话丢失进度，也不要直接结束本轮任务。";
+
+    a.messages.push(ChatMessage::user("原始需求"));
+    a.messages.push(ChatMessage::user_injected(&wrapped));
+    a.messages.push(ChatMessage::assistant("已补上"));
+    let (lines, _) = render(&mut a, 70, 30);
+
+    assert!(
+        lines.iter().any(|l| squeezed(l) == "把测试也补上"),
+        "历史里的插话要按原话渲染: {lines:?}"
+    );
+    // 协议文本一个字都不该出现在界面上
+    for forbidden in [
+        "[用户补充信息]",
+        "[指令]",
+        "不要直接结束本轮任务",
+        "请你优先处理",
+    ] {
+        assert!(
+            !lines.iter().any(|l| squeezed(l).contains(forbidden)),
+            "协议文本 {forbidden:?} 不得渲染给用户: {lines:?}"
+        );
+    }
+    // 插话原话只出现一次（历史气泡），不叠加尾部回显
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| squeezed(l) == "把测试也补上")
+            .count(),
+        1,
+        "同一句插话不得重复渲染: {lines:?}"
+    );
 }
