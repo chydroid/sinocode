@@ -59,7 +59,10 @@ async fn prompt_assembly_layers_follow_contract() {
         tier1.starts_with("# Session context"),
         "Tier1 应以 host 生成的 PolicyBlock 开头"
     );
-    assert!(tier1.contains("你是 SinoCode"), "Tier1 应含默认系统提示词");
+    assert!(
+        tier1.contains("You are SinoCode"),
+        "Tier1 应含默认系统提示词"
+    );
 
     // Tier3 必须打动态标记，供 provider 发送层重定位
     assert_eq!(
@@ -84,7 +87,7 @@ async fn prompt_assembly_layers_follow_contract() {
     assert!(!tier1.contains("=== 环境信息"), "环境信息不得进入 Tier1");
     assert!(!tier2.contains("[[当前模型]]"), "模型名不得进入 Tier2");
     assert!(
-        !tier3.contains("你是 SinoCode，专业 AI 编码助手"),
+        !tier3.contains("You are SinoCode, a professional AI coding assistant"),
         "动态后缀不得重复静态默认提示词"
     );
 
@@ -118,11 +121,11 @@ async fn tier1_bytes_stable_across_turns_while_tier3_changes() {
     assert_eq!(tier1_first, tier1_second, "Tier1 必须逐轮字节稳定");
     assert_ne!(tier3_first, tier3_second, "计划模式应改变 Tier3");
     assert!(
-        tier3_second.contains("计划模式（Plan Mode）"),
+        tier3_second.contains("=== Plan Mode ==="),
         "计划模式说明应在 Tier3"
     );
     assert!(
-        !tier1_second.contains("计划模式"),
+        !tier1_second.contains("Plan Mode"),
         "计划模式说明不得进入 Tier1"
     );
 
@@ -170,25 +173,25 @@ async fn conditional_sections_stay_in_their_tier() {
 
     // 记忆契约与 GUI 能力段属于 Tier2
     assert!(
-        tier2.contains("=== 长期记忆（跨会话"),
+        tier2.contains("=== Long-term memory (cross-session"),
         "记忆契约应落在 Tier2"
     );
     assert!(
-        tier2.contains("渲染环境（桌面 GUI）"),
+        tier2.contains("Rendering environment (desktop GUI)"),
         "GUI 段落应落在 Tier2"
     );
     assert!(
-        !tier2.contains("计划模式（Plan Mode）"),
+        !tier2.contains("=== Plan Mode ==="),
         "计划模式段不应出现在 Tier2"
     );
 
     // 计划模式段属于 Tier3
     assert!(
-        tier3.contains("计划模式（Plan Mode）"),
+        tier3.contains("=== Plan Mode ==="),
         "计划模式段应落在 Tier3"
     );
-    assert!(!tier3.contains("长期记忆（跨会话"));
-    assert!(!tier3.contains("渲染环境（桌面 GUI）"));
+    assert!(!tier3.contains("Long-term memory (cross-session"));
+    assert!(!tier3.contains("Rendering environment (desktop GUI)"));
 }
 
 #[tokio::test]
@@ -276,11 +279,11 @@ async fn subagent_section_tracks_tool_table() {
     build_once(&mut agent, "你好").await;
     let (tier1, tier2, tier3) = tiers(&agent);
     assert!(
-        tier1.contains("## 子代理并行"),
+        tier1.contains("## Parallel subagents"),
         "默认工具表含 run_subagents_parallel，应注入子代理指导段"
     );
-    assert!(!tier2.contains("## 子代理并行"));
-    assert!(!tier3.contains("## 子代理并行"));
+    assert!(!tier2.contains("## Parallel subagents"));
+    assert!(!tier3.contains("## Parallel subagents"));
 
     // 工具表收缩（如只读嵌入）：Tier1 重建后不再包含该段
     agent
@@ -290,7 +293,7 @@ async fn subagent_section_tracks_tool_table() {
     build_once(&mut agent, "再问一次").await;
     let (tier1_shrunk, _, _) = tiers(&agent);
     assert!(
-        !tier1_shrunk.contains("## 子代理并行"),
+        !tier1_shrunk.contains("## Parallel subagents"),
         "工具表无子代理工具时不得注入该段"
     );
 }

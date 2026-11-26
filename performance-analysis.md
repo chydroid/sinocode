@@ -306,7 +306,7 @@ per-message token 记忆化（阶段 3）、整会话序列化改流式 `to_writ
 ## 9. 跨模块/生命周期改造批次（2026-11-05，v1.0.549 之后）
 
 > 用户要求继续推进 4 项「跨模块/生命周期改造」并研究 Pi 的 code map。
-> **参考 Pi 实证后修正了 3 项口径**（详见各条目与 `docs/code-map-decision-2026-11-05.md`），
+> **参考 Pi 实证后修正了 3 项口径**（详见各条目与 CHANGELOG 对应版本），
 > 修正的依据是「Pi 怎么做」+「本项目现有实现是否已等价」，而不是照单实现字面要求。
 
 ### 9.1 三项口径修正（重要）
@@ -315,7 +315,7 @@ per-message token 记忆化（阶段 3）、整会话序列化改流式 `to_writ
 |---|---|---|---|
 | per-message token 记忆化（阶段 3） | **Pi 不做**：`estimate.ts:97-112` 用「最近 assistant 的真实 `usage` 作锚点 + 只估算尾部」；`compaction.ts:227-262` 在 context_edit/compaction 后丢弃锚点回退全扫；无 per-message 缓存字段 | `ContextTokenAnchor`（`token_counter.rs:398-494`）**已是同一套口径**；§7 早已决策不实施 S7。且 `observe_actual_tokens` 每次推理改全局校准因子，缓存终值下一轮即失效；`step_prompt.rs:669-673` 每轮重建整个向量；851 个构造点 + 手工 `Serialize` | **不往 `ChatMessage` 加字段**。改为把「按消息记账」限制在 `enforce_context_ceiling` 单次调用内：新增 `estimate_one_message_tokens` 作为唯一口径来源，维护与 messages 平行的 token 表，改写/丢弃时只更新那一条，把 6+ 次全量扫描降为 1 次建表 + O(改变量) 增量 |
 | set_project_root **文件监听**缓存 | **Pi 明确不 watch 指令文件**：`resource-loader.ts:678-687` 只在启动/显式 `reload()` 重读；`system-prompt.ts:216-228` `diffSystemPromptSections` 保证内容未变时不追加系统消息 | GUI 每条消息新建 `AgentLoop`（`chat.rs:341`），缓存放 AgentLoop 内必然失效；`fs_watch.rs` 还排除 `.sinocode`；`process_imports` 的 `@path` 可是根外绝对路径 | 改为**Pi 口径的幂等 + 显式 reload**：新增进程级 `context/project_context_cache.rs`（root + 指令/扩展清单 mtime 签名），`set_project_root` 加 `project_context_applied` 幂等快路径；失效挂到既有 `config_reload_listeners`；**TaskTree 刻意不缓存**（跨消息持久化进度 + `Utc::now()` 时间戳）。不新增 watcher |
-| 补齐 Pi 的 **code map** 功能 | **Pi 没有此功能**：无 `/map`、无 tree-sitter/LSP/符号索引、无结构概览注入；`README.md:19` 明说这类特性交给扩展 | v1.0.455 **刻意撤回**静态 `repo_map` 注入（前缀缓存击穿 + 快照不可追问）；`docs/pi-benchmark-deep-dive-2026-10-24.md` 全文无此主题；GUI `SymbolSearch`/`@symbol:` 是调已删除后端的死桩 | **不重新实现**。补一个**按需、无索引、不注入 prompt** 的 `search_symbols`（`fs.rs`），让两处 GUI 死桩可用；清理过时文档与注释；写决策记录 |
+| 补齐 Pi 的 **code map** 功能 | **Pi 没有此功能**：无 `/map`、无 tree-sitter/LSP/符号索引、无结构概览注入；`README.md:19` 明说这类特性交给扩展 | v1.0.455 **刻意撤回**静态 `repo_map` 注入（前缀缓存击穿 + 快照不可追问）；GUI `SymbolSearch`/`@symbol:` 是调已删除后端的死桩 | **不重新实现**。补一个**按需、无索引、不注入 prompt** 的 `search_symbols`（`fs.rs`），让两处 GUI 死桩可用；清理过时文档与注释；写决策记录 |
 
 ### 9.2 落地项与验证
 
@@ -325,7 +325,7 @@ per-message token 记忆化（阶段 3）、整会话序列化改流式 `to_writ
 | B2 | `html_to_markdown` 改单遍 index-based scanner（对照 Pi `syntax-highlight.ts:148-205` 的 index + 作用域栈）：标签栈、就地实体解码 `push_decoded`、跳过块深度计数、`collapse_blank_lines` 单遍压缩，替代 18 道 `replace_all` 全串拷贝与递归 `html_to_text` | 15 项既有断言 + 6 项新增 scanner 门禁全过；`perf_html_to_markdown_large` 0.02s（<500ms）；clippy 零告警 |
 | B3 | `enforce_context_ceiling` 单次建 token 表 + 增量记账（见 9.1）；`estimate_messages_tokens` 改为委托 `estimate_one_message_tokens`，保持唯一口径 | core 2347 passed / 0 failed；新增 `test_enforce_context_ceiling_incremental_tokens_match_full_scan`（覆盖 5 级 + 全量数值复核） |
 | B4 | `context/project_context_cache.rs` 进程级快照 + 显式 invalidate + `register_reload_hook`；`set_project_root` 幂等 | 4 项缓存单测 + 1 项幂等单测；core 2347 passed |
-| B5 | `search_symbols` 按需符号搜索（有界：2000 文件 / 256KB / 200 结果；无索引/不缓存/不注入 prompt）+ `SymbolInfo` DTO + `generate_handler!` 注册；`DEVELOPMENT.md` / `Cargo.toml` / `fs_watch.rs` 注释订正；`docs/code-map-decision-2026-11-05.md` 决策记录 | `symbol_search_tests` 3 项通过；GUI `cargo check` 通过 |
+| B5 | `search_symbols` 按需符号搜索（有界：2000 文件 / 256KB / 200 结果；无索引/不缓存/不注入 prompt）+ `SymbolInfo` DTO + `generate_handler!` 注册；`DEVELOPMENT.md` / `Cargo.toml` / `fs_watch.rs` 注释订正 | `symbol_search_tests` 3 项通过；GUI `cargo check` 通过 |
 
 ### 9.3 刻意不做（避免重演回归）
 
@@ -430,7 +430,7 @@ clippy `-D warnings`（既有 lint 白名单下）触及的 11 个文件零告�
 
 ### 10.5 结构性前提更新（引擎归一 B0–B3，2026-11-09）
 
-上面 §10 开头的「四个前端不共用同一条循环」已于引擎归一批次**部分收口**：GUI / REPL / Server 三端现在都经 core `build_engine`（`sinocode-core/src/agent/builder.rs`）装配、跑同一条 `run_turn` FSM（`agent/run_loop.rs`），hooks 与 ModelRouter failover 不再分前端生效；REPL 的 `run_single` 降级循环与 Server 的手写非流式循环已删除。详见 `docs/pi-benchmark-deep-dive-2026-10-24.md` §9.42 与 `CHANGELOG.md` [1.0.566]。
+上面 §10 开头的「四个前端不共用同一条循环」已于引擎归一批次**部分收口**：GUI / REPL / Server 三端现在都经 core `build_engine`（`sinocode-core/src/agent/builder.rs`）装配、跑同一条 `run_turn` FSM（`agent/run_loop.rs`），hooks 与 ModelRouter failover 不再分前端生效；REPL 的 `run_single` 降级循环与 Server 的手写非流式循环已删除。详见 `CHANGELOG.md` [1.0.566]。
 
 **仍未收口**：TUI（`tui.rs` 手写 `run_agent_loop`）与 `headless.rs` 两套手写循环（B4/B5，按用户决策后置）。因此本 §10 的生效矩阵对 **TUI 仍适用**，对 GUI/REPL/Server 已被「单一引擎」取代——后续做优化应先问「这条代码在 `run_turn` 里是否唯一一份」，而不是逐前端核查。
 

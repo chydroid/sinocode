@@ -14,7 +14,7 @@
 //! 2. 后台任务完成时，AgentLoop 把**同一条** tool_result 消息的内容就地替换为
 //!    真实结果 —— 协议上仍然只有一条消息，但内容是「最新的」。
 //!
-//! 详见 `docs/plan-async-tool-result.md`。
+//! 设计约束：同一 tool_call 只对应一条 tool 消息，故结果就地回填而非新增消息。
 
 use std::future::Future;
 use std::time::{Duration, Instant};

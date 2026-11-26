@@ -1,6 +1,6 @@
 //! 结构化输出（JSON / JSON Schema）请求约束与只读校验
 //!
-//! 职责边界（见 `docs/plan-structured-output-wiring.md` 末尾评审结论）：
+//! 职责边界（最小接线评审结论）：
 //! - 只生成 provider 的 `response_format`（OpenAI 兼容）与 `generationConfig`
 //!   片段（Gemini），并对响应做**只读**校验；不注入 system prompt、不改写
 //!   响应内容、不触发重试。

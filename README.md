@@ -13,7 +13,7 @@
   <a href="README.zh-CN.md">中文文档</a>
 </p>
 
-🟢 **Stable** | Current version `1.0.598`
+🟢 **Stable** | Current version `1.0.599`
 
 ## Key features
 
@@ -177,13 +177,10 @@ User data from the previous product name is migrated automatically on first laun
 
 - [Changelog](CHANGELOG.md) — release notes for every version
 - [Brand assets](resources/brand/brand-mark.svg) — vector source of the robot icon; [gen_brand.py](resources/brand/gen_brand.py) is the single geometric source. To change the icon, edit it and regenerate the full set (terminal grid / PNG / SVG / desktop icons)
-- [Script tool design](docs/plan-script-tool.md) — design trade-offs, the two-phase reverse control flow, and corrected post-mortems
 - [JSON output contract](docs/json.md) — JSON / JSONL event shapes for `--output-format`
 - [RPC protocol](docs/rpc.md) — `--mode rpc` bidirectional protocol, request/response and event conventions
 - [SDK and embedding boundary](docs/sdk.md) — HTTP/SSE interfaces, current library-embedding state and the absence of a stable SDK
 - [MCP conformance gate](docs/mcp-conformance.md) — offline conformance suite, baseline decisions and conditions for adopting the official suite
-- [DSH gap analysis](docs/dsh-gap-analysis-2026-11-23.md) — domain-by-domain comparison with DeepSeek Harness, gap matrix and items that must not be copied
-- [DSH improvement plan](docs/dsh-improvement-plan-2026-11-23.md) — phased roadmap, three review rounds and implementation records
 - [Security policy](SECURITY.md) — vulnerability reporting, data/permission boundaries and reproducible-dependency constraints
 
 ## License

@@ -1599,14 +1599,18 @@ impl AgentLoop {
         }
 
         // 2) 系统提示词回显：SinoCode 品牌指纹 + 至少一个内部结构指纹，且篇幅足够长。
-        //    单独一句"你是 SinoCode"式正常自我介绍不触发（要求 >600 字符 + 结构指纹）。
-        let has_brand = trimmed.contains("你是 SinoCode") || trimmed.contains("你是SinoCode");
+        //    单独一句正常自我介绍不触发（要求 >600 字符 + 结构指纹）。
+        //    品牌与结构指纹同时覆盖中英文提示词（英文默认提示词见 prompt_sections.rs）。
+        let has_brand = trimmed.contains("你是 SinoCode")
+            || trimmed.contains("你是SinoCode")
+            || trimmed.contains("You are SinoCode");
         let structure_markers: &[&str] = &[
             "tool_usage_guidelines",
             "<skills_metadata>",
             "## CodeGraph",
             "Session context",
             "专业 AI 编码助手",
+            "professional AI coding assistant",
         ];
         let marker_hits = structure_markers
             .iter()

@@ -289,8 +289,8 @@ pub enum ProtocolRequest {
     //
     // 本族的 `depends_on` 模型与 task graph 能力的 `waiting.on + JoinPolicy`
     // 是两套不同语义，**不得**作为 task graph 的落地形态。
-    // 落地设计、契约与阶段计划见 `docs/plan-task-graph-conversation-mapping.md`；
-    // 其 M0 裁决：保留本族为协议储备，但 M3 之前不得对外宣称可用。
+    // 落地设计见 `crate::task`（任务图会话映射）；M0 裁决：保留本族为协议储备，
+    // 在消费视图可用之前不得对外宣称完整调度能力。
     // ---------------------------------------------------------------------
     /// 播种 DAG 图（未接线，见上方说明）
     CommSeedGraph {

@@ -169,7 +169,7 @@ fn test_prompt_builder_add_system() {
 #[test]
 fn test_system_prompt_requires_exploration_before_planning() {
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("规划前先探索"),
+        DEFAULT_SYSTEM_PROMPT.contains("Explore before planning"),
         "系统提示词应包含「规划前先探索」规则"
     );
     assert!(
@@ -182,7 +182,7 @@ fn test_system_prompt_requires_exploration_before_planning() {
 #[test]
 fn test_system_prompt_requires_list_newline() {
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("列表每项独占一行"),
+        DEFAULT_SYSTEM_PROMPT.contains("each list item on its own line"),
         "系统提示词应要求列表每项独占一行"
     );
 }
@@ -195,19 +195,19 @@ fn test_system_prompt_requires_list_newline() {
 #[test]
 fn test_system_prompt_summary_answers_questions_and_suggests_next_steps() {
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("总结三件事缺一不可"),
+        DEFAULT_SYSTEM_PROMPT.contains("A summary must cover three things"),
         "系统提示词应包含总结内容三要素契约"
     );
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("多问必须逐问作答"),
+        DEFAULT_SYSTEM_PROMPT.contains("multiple questions must each be answered"),
         "总结应要求逐项回答用户提出的问题，不得只报工作量"
     );
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("1-3 条具体建议"),
+        DEFAULT_SYSTEM_PROMPT.contains("1-3 concrete suggestions"),
         "总结应要求必要时给出下一步建议"
     );
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("终端（TUI/REPL）总结用短句列表"),
+        DEFAULT_SYSTEM_PROMPT.contains("Terminal (TUI/REPL) summaries use a brief list"),
         "总结应要求终端宿主保持精简（参考 GUI 但更简洁）"
     );
 }
@@ -216,16 +216,16 @@ fn test_system_prompt_summary_answers_questions_and_suggests_next_steps() {
 #[test]
 fn test_system_prompt_requires_all_required_args_before_tool_call() {
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("先备齐必填参数再调用"),
+        DEFAULT_SYSTEM_PROMPT.contains("Gather all required parameters before calling"),
         "系统提示词应包含调用工具前必须备齐全部必填参数的硬约束"
     );
     // v1.0.478：该条作为「工具使用铁律」之一列入「工具使用」段
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("工具使用铁律"),
+        DEFAULT_SYSTEM_PROMPT.contains("Tool-use iron rules"),
         "系统提示词应把工具调用规则显式标注为「工具使用铁律」清单"
     );
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("先备齐必填参数再调用"),
+        DEFAULT_SYSTEM_PROMPT.contains("Gather all required parameters before calling"),
         "备齐必填参数应是「工具使用铁律」的第 1 条"
     );
 }
@@ -234,7 +234,7 @@ fn test_system_prompt_requires_all_required_args_before_tool_call() {
 #[test]
 fn test_system_prompt_requires_complete_final_message() {
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("最后一条消息须自成完整答复"),
+        DEFAULT_SYSTEM_PROMPT.contains("final message must be self-contained"),
         "系统提示词应要求最终消息包含结论/改动/验证结果"
     );
 }
@@ -243,7 +243,7 @@ fn test_system_prompt_requires_complete_final_message() {
 #[test]
 fn test_system_prompt_forbids_permission_seeking() {
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("不用「要不要我…」"),
+        DEFAULT_SYSTEM_PROMPT.contains("shall I"),
         "系统提示词应禁止在任务明确时讨要确认"
     );
 }
@@ -252,7 +252,7 @@ fn test_system_prompt_forbids_permission_seeking() {
 #[test]
 fn test_system_prompt_denied_tool_not_retried() {
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("不原样重试"),
+        DEFAULT_SYSTEM_PROMPT.contains("never retry unchanged"),
         "系统提示词应说明被拒绝的调用不要原样重试"
     );
 }
@@ -261,7 +261,7 @@ fn test_system_prompt_denied_tool_not_retried() {
 #[test]
 fn test_system_prompt_no_url_fabrication() {
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("不编造 URL"),
+        DEFAULT_SYSTEM_PROMPT.contains("Never fabricate URLs"),
         "系统提示词应禁止编造 URL 与引用"
     );
 }
@@ -270,7 +270,7 @@ fn test_system_prompt_no_url_fabrication() {
 #[test]
 fn test_system_prompt_continues_after_compaction() {
     assert!(
-        DEFAULT_SYSTEM_PROMPT.contains("自动摘要续跑"),
+        DEFAULT_SYSTEM_PROMPT.contains("auto-summarized and continues"),
         "系统提示词应说明压缩后继续任务"
     );
 }
@@ -286,11 +286,12 @@ fn test_project_instructions_declare_priority() {
 
     let (static_part, _, _) = builder.build_system_message_split();
     assert!(
-        static_part.contains("项目指令优先于本提示词的通用约定"),
+        static_part
+            .contains("Project instructions override the general conventions of this prompt"),
         "项目指令前应有优先级声明，实际: {static_part}"
     );
     assert!(
-        static_part.contains("安全与如实汇报不可被覆盖"),
+        static_part.contains("security and honest reporting cannot be overridden"),
         "优先级声明必须保留安全与如实汇报要求"
     );
     assert!(static_part.contains("<project_instructions>"));
@@ -303,7 +304,7 @@ fn test_subagent_section_gated_by_tool_table() {
     let builder = PromptBuilder::new(TokenBudget::default(), 150_000);
     let (static_part, _, _) = builder.build_system_message_split();
     assert!(
-        static_part.contains("## 子代理并行"),
+        static_part.contains("## Parallel subagents"),
         "未注入工具表时应保留子代理段落（向后兼容）"
     );
 
@@ -319,7 +320,7 @@ fn test_subagent_section_gated_by_tool_table() {
     );
     let (static_part, _, _) = builder.build_system_message_split();
     assert!(
-        static_part.contains("## 子代理并行"),
+        static_part.contains("## Parallel subagents"),
         "子代理工具可用时应注入并行指导"
     );
 
@@ -328,7 +329,7 @@ fn test_subagent_section_gated_by_tool_table() {
     builder.set_available_tools(["read_file".to_string()].into_iter().collect());
     let (static_part, _, _) = builder.build_system_message_split();
     assert!(
-        !static_part.contains("## 子代理并行"),
+        !static_part.contains("## Parallel subagents"),
         "子代理工具不可用时不得注入并行指导，实际: {static_part}"
     );
     assert!(
@@ -336,7 +337,7 @@ fn test_subagent_section_gated_by_tool_table() {
         "不得在提示词中提未注册的工具名"
     );
     // 与工具无关的规则保持不变
-    assert!(static_part.contains("## 工具使用铁律"));
+    assert!(static_part.contains("## Tool-use iron rules"));
 }
 
 #[test]

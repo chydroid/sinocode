@@ -32,8 +32,7 @@ sinocode/
 > tree-sitter / LSP / 符号索引，模型靠 `ls` / `find` / `grep` / `read` 按需探索
 > （`README.md:19` 明确把这类特性交给扩展）。本项目保持同一口径：结构发现由
 > `list_directory(recursive=true)`、`search_files`、`grep_content` 与 GUI 按需
-> `search_symbols` 完成，**不做预建索引、不注入系统提示**。详见
-> `docs/pi-benchmark-deep-dive-2026-10-24.md` 与本文件末的决策记录。
+> `search_symbols` 完成，**不做预建索引、不注入系统提示**。详见本文件末的决策记录。
 
 架构与模块划分的深入说明见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 

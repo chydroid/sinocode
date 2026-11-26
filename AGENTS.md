@@ -5,7 +5,7 @@
 
 ## 1. 第一原则：移植 → 接线 → 验证接线
 
-`docs/pi-gap-analysis-2026-10.md` §2 曾查出 7,724 行「实现了但全仓零调用」的死代码，
+历史上曾查出 7,724 行「实现了但全仓零调用」的死代码（详见 CHANGELOG 相关版本），
 其中两个模块明确标注「借鉴 Pi」。此后同类问题又出现过（一等扩展 `Extension::tools()`、
 `context_selector.rs`、`swarm.rs`；前者已接线，后两者于 2026-11-14 核实零引用后删除）。因此：
 
@@ -105,8 +105,7 @@ cd gui && npx playwright install chromium && npm run test:e2e
 - Rust：`clippy -D warnings` 零告警；`rustfmt` 默认格式；避免在 async 执行器上做同步阻塞 I/O。
 - `crates/sinocode-core/src/agent/` 已由巨型 `agent.rs` 拆成目录，改动仍要**小步 + 全量回归**；
   串行/并行工具后处理必须共用 `finalize_tool_call` 路径，不要再造第二套。
-- 工具结果有多层截断语义（执行器层 / 上下文兜底 / 历史上限），改阈值前先查
-  `docs/pi-gap-analysis-2026-10.md` §7 与 CHANGELOG 里的事故记录。
+- 工具结果有多层截断语义（执行器层 / 上下文兜底 / 历史上限），改阈值前先查 CHANGELOG 里的事故记录。
 - 前端：函数式组件 + Hooks，禁 `any`；`tsconfig.typecheck.json` 含测试文件，CI 用它。
 - 改前端 Tauri 调用、或升级 `@tauri-apps/api` 时，同步检查 `gui/e2e/mock-tauri.ts`：
   该 mock 必须提供 v2 的 `metadata.currentWindow` / `transformCallback` /
@@ -196,8 +195,8 @@ cd gui && npx playwright install chromium && npm run test:e2e
 |---|---|---|
 | ~~`context_selector.rs` / `swarm.rs`~~ | **已删除**（2026-11-14，共 1,549 行）：全仓核实除 `pub use` 重导出外零生产引用；`swarm` 曾被注释里的 `swarm:: API` 自述骗过扫描。防复发改由 §1 零引用棘轮承担 | `git show df380b98:<path>` 可完整恢复 |
 | MCP OAuth | 挂起，评估结论「现在不做」 | `docs/mcp-oauth-assessment.md:116` |
-| task graph 阻塞变化回调 | 未做，不宣称完整调度可用 | `docs/pi-gap-analysis-2026-10.md:511` |
-| `script` 会话级隔离 | 未实现；`tools.result_json` / `tools.search` / `tools.describe` 已落地 | `docs/plan-script-tool.md` §12 |
+| task graph 阻塞变化回调 | 未做，不宣称完整调度可用 | `task/sched.rs`（阻塞原因为无状态纯函数） |
+| `script` 会话级隔离 | 未实现；`tools.result_json` / `tools.search` / `tools.describe` 已落地 | `registry/mod.rs`、`script/host.rs` |
 | 官方 `@modelcontextprotocol/conformance` 未接入 | 需先协议升级 + OAuth 决策 + HTTP server 或 adapter；离线自建套件已进 CI | `docs/mcp-conformance.md` §3-4 |
 | `notifications/tools/list_changed` | **client 侧已接线**（代次 → 轮次边界刷新）；**server 侧已声明并下发**（响应后按代次补发、多次变更合并）。两侧同受 stdio 单流限制：空闲时推送要等下一条请求 | `docs/mcp-conformance.md` §6 |
 | ~~stdio 常驻 reader~~ | **已接线**（2026-11-15，v1.0.575 后）：`stdio_reader::drive_stdio_reader` 独占 stdout + `ResponseRouter` 按 id 投递 oneshot；空闲期下行可实时读到，`early_responses` / `MAX_MISMATCH` 已删。cancel / Drop / 300s 超时 / EOF 诊断语义保持，restart 换 router。**边界**：本项目自带 MCP server 仍只在响应后补发 list_changed；client 不重入 `tools/list`，刷新仍在轮次边界。27 条接线契约中 3 条专属且经三条负向实证 | `docs/mcp-conformance.md` §6、`mcp/stdio_reader.rs`、`mcp/mod.rs` |
@@ -211,12 +210,12 @@ cd gui && npx playwright install chromium && npm run test:e2e
 | ~~消息稳定 id / 会话存储迁移~~ | **已接线并补齐运行时重写路径**（2026-11-15，v1.0.575 后）：新构造器发 uuid、旧会话确定性回填（`ensure_message_ids`），协议 Serialize 不输出 id（wire 零变化），会话 JSON / 镜像 / 快照 / rewind 快照经持久化钩子注入，导出条目 id 取 `msg.id`。**整段重写也不丢 id**：压缩三路走 `carry_over_message_ids`（尾部未改动消息继承原 id、新消息即时 uuid），检查点快照走共用 `conversation_snapshot_json`。32 条接线契约中 5 条专属且逐条负向实证；旧会话兼容回放、跨进程稳定、provider wire 不含 id、压缩/rewind/checkpoint 保 id 均有测试 | `types.rs`、`session_store/mod.rs`、`session.rs`、`jsonl_mirror.rs`、`session_entry_log.rs`、`message_rewind.rs`、`agent/mod.rs` |
 | `Scheduler::evaluate_all` / `should_wake` / `sleep_remaining_ms` / `failed_dependencies` 零外部调用 | **不是「未接线的调度循环」，禁止为接线而接线**：规划 M4 明确定义 `Scheduler` 是只读派生视图 API；`run_loop.rs` 的 task 接线只 emit `AgentRun` 事件，项目**没有可执行任务队列**。硬接进轮次边界只会变成「调用后丢结果」的空调用（§1 明令禁止）。`evaluate` 已被 `consume.rs` 生产消费 | `task/sched.rs:10-14,118`、`agent/run_loop.rs:325`、`task/consume.rs:105` |
 | ~~provider 级观测钩子~~ | **已接线**（2026-11-15，v1.0.575 后）：`HookEvent::ProviderRequest/Response` 只读 Observer，两条推理路径各接一对请求/响应，24 条接线契约中 4 条专属且经三条负向实证。**边界**：core 拿不到 HTTP headers/status，刻意不开放 header 改写；goal_gate / review / digest / 连通性探测等辅助调用未覆盖，不宣称完整；stdout wire 未变 | `docs/sdk.md` §4、`agent/hooks_sandbox.rs`、`scripts/check-wiring.ps1` |
-| Virtual Models / per-model compaction overrides | 真实未覆盖，仍需独立立项：Virtual Models 要逐请求路由 + sticky cache + 分支状态（P4 条目树已提供分支状态基座，但模型路由切换条目 `model_change` 仍未进运行时）；compaction overrides 触碰事故驱动的阈值。会话内条目树**运行时已落地**（见上「context_edit 运行时化」行）。勿与传输层/存储迁移外的改动混做 | `docs/pi-gap-analysis-2026-10.md` §12、`D:\develop\pi\packages\coding-agent\docs\virtual-models.md` |
+| Virtual Models / per-model compaction overrides | 真实未覆盖，仍需独立立项：Virtual Models 要逐请求路由 + sticky cache + 分支状态（P4 条目树已提供分支状态基座，但模型路由切换条目 `model_change` 仍未进运行时）；compaction overrides 触碰事故驱动的阈值。会话内条目树**运行时已落地**（见上「context_edit 运行时化」行）。勿与传输层/存储迁移外的改动混做 | `D:\develop\pi\packages\coding-agent\docs\virtual-models.md` |
 | `HookEvent::default_mode()` 零生产调用 | **本轮新发现，未接线、勿当已生效**：全仓仅 `hooks/tests.rs` 调用；`parse_single_hook` 未指定 `mode` 时写死 `async_run: false`，`execute_hooks` 也只看 `async_run`，实际默认恒为 Gate。把 `effective_mode()` 最后一档改成 `event.default_mode()` 会改变 Observer 类 hook 的执行语义（可能让某些 deny 不再生效），属**行为变更**，须独立实测后再立；本轮只读性改由 `HookManager::observe` + SDK 净化保证，不依赖它 | `hooks/mod.rs:276,324`（`effective_mode` / `default_mode`）、`hooks/tests.rs` |
 
 ## 7. 对照 Pi 的口径
 
 Pi（`D:\develop\pi`）与本项目不是同类竞品，只取设计不抄代码。已证伪、不要再提的
-「差距」见 `docs/pi-gap-analysis-2026-10.md` §1：工具输出双限、provider 溢出模式、
-重试/熔断、卡死检测、崩溃恢复要么等价要么本项目更强。Pi 无内置权限系统
+「差距」：工具输出双限、provider 溢出模式、重试/熔断、卡死检测、崩溃恢复要么等价
+要么本项目更强（详见 CHANGELOG 对标记录）。Pi 无内置权限系统
 （其 `README.md:90`），本项目沙箱/审批/审计明显更强，不得为对齐而削弱。

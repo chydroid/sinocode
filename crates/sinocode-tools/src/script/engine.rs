@@ -22,7 +22,7 @@
 //! 脚本由模型编写，不能假设它是良性的（可能死循环、爆内存、爆栈）。
 //! [`ScriptLimits`] 集中管理全部上限，且**没有一条是"无限制"**。
 //!
-//! 详见 `docs/plan-script-tool.md`。
+//! 资源上限取值对齐 pi codemode 的约束口径。
 
 use std::time::Duration;
 

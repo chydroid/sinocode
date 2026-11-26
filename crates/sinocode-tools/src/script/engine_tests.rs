@@ -418,7 +418,7 @@ fn limits_have_no_unbounded_option() {
 #[test]
 fn default_limits_align_with_design_doc() {
     let l = ScriptLimits::default();
-    // 与 docs/plan-script-tool.md 承诺的一致
+    // 与设计承诺一致（对齐 pi codemode）
     assert_eq!(l.timeout_ms, 60_000, "默认超时应为 60s（对齐 pi codemode）");
     assert_eq!(
         l.max_string_size,

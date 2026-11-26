@@ -2190,16 +2190,16 @@ async fn test_build_prompt_injects_memory_write_contract() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        sys_prompt.contains("长期记忆（跨会话"),
+        sys_prompt.contains("Long-term memory (cross-session"),
         "接入记忆存储时应注入写入契约，实际内容:\n----\n{}\n----",
         sys_prompt
     );
     assert!(
-        sys_prompt.contains("memory_search 查重"),
+        sys_prompt.contains("check duplicates with memory_search"),
         "契约应要求写入前查重"
     );
     assert!(
-        sys_prompt.contains("密钥凭据"),
+        sys_prompt.contains("secrets/credentials"),
         "契约应明确禁止保存敏感凭据"
     );
 
@@ -2218,7 +2218,7 @@ async fn test_build_prompt_injects_memory_write_contract() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        !plain_sys.contains("长期记忆（跨会话"),
+        !plain_sys.contains("Long-term memory (cross-session"),
         "未接入存储时不应注入记忆契约"
     );
 }

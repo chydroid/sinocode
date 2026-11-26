@@ -1,3 +1,21 @@
+## [1.0.599] — 2026-11-26
+
+### 实验：默认系统提示词改为英文版（与 v1.0.598 中文版做 A/B 对比）
+
+- **目的**：同一份行为契约分别用中文（v1.0.598）与英文（本版）表达，供实际运行对比 token 消耗与模型遵循效果。仅替换 `context/prompt_sections.rs` 的 6 个段落常量；工具 schema、工具指南、few-shot 示例、工具名/参数名与 XML 标记均不变，保证对比只改一个变量。
+- **英文表达**：按「更精炼、准确」重写。逐条保留中文版全部行为契约（工作原则 7 条、工具铁律 5 条、节约 token 5 条、回复格式 8 条、子代理/记忆/GUI/计划模式各段），未删任何规则；品牌指纹、安全硬禁令（禁止 rm -rf /、curl|sh、eval；拒绝 DoS/大规模攻击/供应链投毒/规避检测）、「不要只留在中间过程」等关键约束全部等价保留。
+- **真实功能性修复（非仅测试）**：`task_completion.rs` 的 prompt_echo 异常检测此前只认中文品牌指纹「你是 SinoCode」+ 中文结构指纹「专业 AI 编码助手」，英文提示词下会漏检。现品牌增列 `You are SinoCode`、结构增列 `professional AI coding assistant`，中英文提示词均可检出；中文指纹保留，v1.0.598 行为不变。
+- **同步**：`context/tests.rs`、`agent/tests/{mod,part1,prompt_trajectory}.rs` 共 20+ 处断言短语由中文改为语义等价的英文；`docs/system-prompt-contract.md` 标注提示词语言与对比目的。
+- **验证**：`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -D warnings`、`cargo test --workspace`（全绿）、`check-wiring`（112 契约）、前端 typecheck + 491 测试均通过。
+
+### 清理：从仓库移除 18 份开发过程文档，docs 只留必要契约文档
+
+- **背景**：`docs/` 下积累的对标差距分析、提升方案、bug 审计、阶段计划、复盘/培训等开发过程文件不应随版本发布到远端。用户要求清理并今后不再上传。
+- **保留（6 份契约文档）**：`json.md`、`rpc.md`、`sdk.md`、`mcp-conformance.md`、`system-prompt-contract.md`、`mcp-oauth-assessment.md`。
+- **删除（18 份，`git rm`，可从 git 历史恢复）**：`agent-reliability-plan-2026-11-22`、`bug-audit-2026-11-19{,-round2}`、`bug_audit_20261116`、`code-map-decision-2026-11-05`、`dsh-gap-analysis-2026-11-23`、`dsh-improvement-plan-2026-11-23`、`goal-gate-greeting-loop-2026-11-25`、`harness-improvement-plan-2026-11-22`、`improvement-plan-2026-11-17`、`pi-benchmark-deep-dive-2026-10-24`、`pi-gap-analysis-2026-10`、`plan-async-tool-result`、`plan-script-tool`、`plan-structured-output-wiring`、`plan-task-graph-conversation-mapping`、`training-trace`、`tui-pi-improvement-plan`（均 `.md`）。
+- **引用清理**：README 中英文「文档」段移除 3 条指向已删文档的链接；`AGENTS.md` 6 处规则引用改为指向 `CHANGELOG` / 源码模块；12 处 Rust 注释的 `docs/*.md` 引用改为自包含描述；`DEVELOPMENT.md` / `performance-analysis.md` 各若干处同步清理。CHANGELOG 历史条目里的引用属冻结历史，不改写（docs 门禁 baseline 已覆盖）。
+- **验证**：`check-docs.ps1` 通过（26 md / 79 链接、558 rs / 16 docs 引用，23 条命中冻结 baseline，0 新增坏链）；除 CHANGELOG 外全仓无 `docs/<已删>` 引用。
+
 ## [1.0.598] — 2026-11-25
 
 ### 优化：默认系统提示词 + 工具 schema 无损精简（首轮「你好」输入降约 193 本地 token）

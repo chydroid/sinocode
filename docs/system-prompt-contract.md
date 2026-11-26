@@ -7,6 +7,7 @@
 - 段落文本：`crates/sinocode-core/src/context/prompt_sections.rs`（所有面向模型的长文案）
 - 分层构建：`crates/sinocode-core/src/context/prompt.rs`（`build_system_message_split`）
 - 回归用例：`crates/sinocode-core/src/agent/tests/`、`crates/sinocode-core/src/context/tests.rs`
+- 提示词语言：默认系统提示词为**英文**（v1.0.599 起，与 v1.0.598 中文版做 A/B 对比）；工具名、参数名与 XML/分节标记保持不变。回归断言按英文文案钉住语义等价短语。
 
 ## 1. 消息装配顺序
 

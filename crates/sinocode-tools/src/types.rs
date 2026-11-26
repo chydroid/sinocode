@@ -639,8 +639,7 @@ pub struct ToolExecutionResult {
 
     /// 异步工具标记（可选）。Some 表示本次调用已转入**后台执行**，
     /// `content` 只是给模型的**占位说明**，真正的结果会在后台任务完成时
-    /// 由 AgentLoop 就地回填到同一条 tool_result 消息（详见
-    /// `docs/plan-async-tool-result.md`）。
+    /// 由 AgentLoop 就地回填到同一条 tool_result 消息（见 `AsyncPending` 与 async_tool 模块）。
     ///
     /// 与设计约束的关系：OpenAI 兼容协议下，assistant 的每个 tool_call
     /// 必须有且仅有一条对应 tool 消息，所以「边跑边给模型发多条结果」

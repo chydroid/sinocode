@@ -3179,7 +3179,7 @@ pub struct AgentLoop {
     ///
     /// 工具返回带 `async_pending` 标记的结果时在此登记，主循环继续推进；
     /// 后台任务完成时把同一条 tool_result 的内容就地回填。
-    /// 详见 `crate::async_tool` 与 `docs/plan-async-tool-result.md`。
+    /// 详见 `crate::async_tool`。
     async_tools: crate::async_tool::AsyncToolRegistry,
 
     /// 待注入下一轮 prompt 的「后台任务完成提醒」。

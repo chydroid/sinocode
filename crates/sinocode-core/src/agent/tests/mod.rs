@@ -562,11 +562,11 @@ async fn test_build_prompt_injects_plan_mode_guidance() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        sys_prompt.contains("计划模式（Plan Mode）"),
+        sys_prompt.contains("=== Plan Mode ==="),
         "计划模式下应注入模式说明，实际: {sys_prompt}"
     );
     assert!(
-        sys_prompt.contains("只记为计划步骤"),
+        sys_prompt.contains("recorded only as plan steps"),
         "应说明变更类操作不会落地"
     );
 
@@ -584,7 +584,7 @@ async fn test_build_prompt_injects_plan_mode_guidance() {
         .map(|m| m.content.as_text())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(!plain_sys.contains("计划模式（Plan Mode）"));
+    assert!(!plain_sys.contains("=== Plan Mode ==="));
 }
 
 /// GUI 宿主：提示词应说明 Markdown 渲染能力（表格/mermaid），CLI 不注入。
@@ -606,12 +606,12 @@ async fn test_build_prompt_injects_gui_surface_guidance() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        sys_prompt.contains("渲染环境（桌面 GUI）"),
+        sys_prompt.contains("Rendering environment (desktop GUI)"),
         "GUI 宿主应注入呈现能力说明"
     );
     assert!(sys_prompt.contains("mermaid"), "应说明支持 mermaid 图");
     assert!(
-        sys_prompt.contains("Markdown 表格"),
+        sys_prompt.contains("Markdown tables"),
         "应建议用 Markdown 表格"
     );
 
@@ -628,7 +628,7 @@ async fn test_build_prompt_injects_gui_surface_guidance() {
         .map(|m| m.content.as_text())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(!cli_sys.contains("渲染环境（桌面 GUI）"));
+    assert!(!cli_sys.contains("Rendering environment (desktop GUI)"));
 }
 
 // =============================================================================

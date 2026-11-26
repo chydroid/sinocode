@@ -1144,8 +1144,7 @@ pub fn register_store_api(engine: &mut Engine) {
 /// text("hello");           // ❌ Function not found
 /// ```
 ///
-/// 这与 `tools.invoke(...)` 的写法差异（前者带 `sink.` 前缀）已在
-/// `docs/plan-script-tool.md` 的工具描述中明确告知模型。
+/// 这与 `tools.invoke(...)` 的写法差异（前者带 `sink.` 前缀）已在工具描述中明确告知模型。
 ///
 /// 若未来希望脚本写裸 `text(...)`，需改用 `rhai::module` 或
 /// `Engine::register_global_module` 包装 —— 那会引入新的生命周期约束，

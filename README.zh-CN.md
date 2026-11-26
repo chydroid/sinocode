@@ -13,7 +13,7 @@
   <a href="README.md">English documentation</a>
 </p>
 
-🟢 **Stable** | 当前版本 `1.0.598`
+🟢 **Stable** | 当前版本 `1.0.599`
 
 ## 主要特性
 
@@ -203,13 +203,10 @@ cd gui && npx tsc --noEmit
 
 - [变更历史](CHANGELOG.md) — 各版本更新记录
 - [品牌资产](resources/brand/brand-mark.svg) — 机器人图标的矢量源；[gen_brand.py](resources/brand/gen_brand.py) 是唯一几何源，改图标请改它再重新生成全套产物（终端网格 / PNG / SVG / 桌面图标）
-- [script 工具设计方案](docs/plan-script-tool.md) — 设计取舍、两阶段反向控制流、踩坑与归因更正记录
 - [JSON 输出契约](docs/json.md) — `--output-format` 的 JSON / JSONL 事件形状
 - [RPC 协议](docs/rpc.md) — `--mode rpc` 双向协议、请求/响应与事件约定
 - [SDK 与嵌入边界](docs/sdk.md) — HTTP/SSE 接口、库嵌入现状与未提供的稳定 SDK
 - [MCP 协议一致性门禁](docs/mcp-conformance.md) — 离线 conformance 套件、基线判定与官方套件接入条件
-- [对照 DSH 的差距分析](docs/dsh-gap-analysis-2026-11-23.md) — 与 DeepSeek Harness 的逐域对比、差距矩阵与不可照搬项
-- [对照 DSH 的提升方案](docs/dsh-improvement-plan-2026-11-23.md) — 分阶段路线图、三轮评审与实施记录
 - [安全政策](SECURITY.md) — 漏洞报告渠道、数据/权限边界与依赖可复现性约束
 
 ## 许可证
