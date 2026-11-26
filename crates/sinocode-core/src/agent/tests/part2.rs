@@ -7258,3 +7258,78 @@ async fn schedule_tools_fail_gracefully_without_scheduler() {
         "无调度器宿主必须明确告知能力边界"
     );
 }
+
+// =============================================================================
+// worktree 工具（对标 DSH enter_worktree / exit_worktree）
+// =============================================================================
+
+fn init_git_repo(root: &std::path::Path) {
+    let run = |args: &[&str]| {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success(),
+            "git {args:?} 失败"
+        );
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test"]);
+    std::fs::write(root.join("README.md"), "init\n").unwrap();
+    run(&["add", "README.md"]);
+    run(&["commit", "-q", "-m", "init"]);
+}
+
+#[tokio::test]
+async fn worktree_tools_enter_list_exit_restore_paths() {
+    let root = std::env::temp_dir().join("sinocode_worktree_tool_test");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    init_git_repo(&root);
+
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.set_project_root(root.clone());
+    let mut executor = (*agent.executor).clone();
+    executor.context_mut().working_dir = root.to_string_lossy().to_string();
+    agent.executor = Arc::new(executor);
+
+    let entered = agent
+        .execute_worktree_tool("enter_worktree", &serde_json::json!({"name": "feature"}))
+        .await
+        .unwrap();
+    assert!(entered.success, "进入工作树失败: {:?}", entered.error);
+    let wt_path = root.join(".sinocode").join("worktrees").join("feature");
+    assert!(wt_path.is_dir(), "应真实创建工作树目录");
+    assert_eq!(agent.project_root(), &wt_path);
+    assert_eq!(
+        agent.executor.context().working_dir,
+        wt_path.to_string_lossy()
+    );
+
+    let listed = agent
+        .execute_worktree_tool("worktree_list", &serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(listed.success);
+    assert!(listed.content.unwrap().contains("[当前会话]"));
+
+    let exited = agent
+        .execute_worktree_tool("exit_worktree", &serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(exited.success, "退出工作树失败: {:?}", exited.error);
+    assert_eq!(agent.project_root(), &root);
+    assert_eq!(agent.executor.context().working_dir, root.to_string_lossy());
+    assert!(wt_path.is_dir(), "退出不得删除工作树（结果保留）");
+
+    let bad = agent
+        .execute_worktree_tool("enter_worktree", &serde_json::json!({"name": "../escape"}))
+        .await
+        .unwrap();
+    assert!(!bad.success, "路径穿越名称必须被拒绝");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

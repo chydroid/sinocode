@@ -664,6 +664,18 @@ $contracts = @(
     @{
         id = 'schedule-injection'; needle = 'set_scheduler('; minFiles = 3
         note = '调度器注入：AgentLoop setter + REPL 初始创建 + 重建回灌；缺一路则 /model 切换后任务失效'
+    },
+    @{
+        id = 'worktree-tool-dispatch'; needle = 'execute_worktree_tool('; minHits = 2
+        note = 'worktree 工具：worktree_tools 实现 + impl_step 拦截；缺拦截会当普通工具报未实现'
+    },
+    @{
+        id = 'worktree-tool-registry'; needle = 'register_worktree_tools'; minHits = 2
+        note = 'worktree 工具：registry 定义 + register_builtin_tools 调用；缺调用则模型看不到 3 个工具'
+    },
+    @{
+        id = 'worktree-session-state'; needle = 'worktree: None'; minFiles = 1
+        note = 'worktree 状态必须在 AgentLoop 构造时初始化，否则进入/退出无法精确还原原目录'
     }
 )
 

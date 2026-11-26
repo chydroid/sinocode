@@ -428,6 +428,8 @@ fn deferred_tool_inventory_is_frozen() {
     let expected = vec![
         "ask_user",
         "create_goal",
+        "enter_worktree",
+        "exit_worktree",
         "get_goal",
         "interrupt_agent",
         "job_kill",
@@ -455,6 +457,7 @@ fn deferred_tool_inventory_is_frozen() {
         "wait_agent",
         "web_fetch",
         "web_search",
+        "worktree_list",
         "write_file",
     ];
 

@@ -70,10 +70,11 @@ fn greeting_baseline_stays_within_budget() {
     // Local counter underestimates API prompt_tokens by ~1.3-1.6x. Keep the local
     // subtotal bounded so the real greeting input stays well below the old 13700.
     // 2026-11-26：新增 8 个延迟工具名（MCP 资源 2 + ask_user + schedule 5）进入
-    // available-tools 清单，本地估算 +25 token（8400 → 8425）。这是有意的
-    // 能力扩展，非基础提示词膨胀，故把护栏抬到 8450，仍严防数量级回归。
+    // available-tools 清单，本地估算 +25 token（8400 → 8425）；同日再加入
+    // 3 个 worktree 工具名（+75 → 8500）。均为有意的能力扩展，非基础提示词
+    // 膨胀，故把护栏抬到 8525，仍严防数量级回归。
     assert!(
-        subtotal <= 8_450,
+        subtotal <= 8_525,
         "greeting baseline grew to {subtotal} local tokens; base prompt/tool schemas are ballooning again"
     );
     // MCP must be off in this baseline; a connected MCP server would blow the budget.

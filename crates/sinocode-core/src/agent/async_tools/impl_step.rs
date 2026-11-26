@@ -860,6 +860,9 @@ impl AgentLoop {
                 } else if crate::agent::schedule_tools::is_schedule_tool(&tool_name) {
                     // 定时任务：必须经共享调度器落到宿主空闲泵，不能走 executor
                     self.execute_schedule_tool(&tool_name, &args).await
+                } else if crate::agent::worktree_tools::is_worktree_tool(&tool_name) {
+                    // worktree：换根要同时切 project_root 与 executor 工作目录
+                    self.execute_worktree_tool(&tool_name, &args).await
                 } else if self.executor.registry().get(&tool_name).is_some()
                     // v1.0.440：延迟工具此刻还在延迟池里（registry.get 查不到），
                     // 但它是真实存在的内置工具 —— 必须走标准路径，让 executor 在

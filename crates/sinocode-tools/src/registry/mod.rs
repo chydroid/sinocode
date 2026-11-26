@@ -1540,6 +1540,8 @@ impl ToolRegistry {
         self.register_ask_user_tool()?;
         // 定时任务：执行在 AgentLoop，写入宿主共享调度器；无调度器宿主优雅失败。
         self.register_schedule_tools()?;
+        // worktree：把当前会话移入隔离工作树（复用 /batch 的目录约定），延迟池。
+        self.register_worktree_tools()?;
 
         tracing::info!(
             "已注册 {} 个内置工具（其中 {} 个为延迟工具，不占每轮上下文）",
@@ -1712,6 +1714,52 @@ impl ToolRegistry {
             }
             self.register(
                 Tool::new(name, description, ToolCategory::System, RiskLevel::Low)
+                    .with_parallelizable(false)
+                    .with_parameters(parameters)
+                    .with_system_prompt_snippet(hint)
+                    .with_deferred(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 注册 worktree 工具（对标 DSH enter_worktree / exit_worktree）。
+    ///
+    /// 执行在 AgentLoop 层：换根同时切 project_root 与 executor 工作目录。
+    /// 注册表只负责 schema 广告，三个工具都进延迟池。
+    pub fn register_worktree_tools(&self) -> ToolResult<()> {
+        let tools = [
+            (
+                "enter_worktree",
+                "把当前会话移入独立的 git worktree（从 HEAD 创建），后续工具在该目录执行。",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "工作树名称（字母数字与 - _ . +）"}
+                    },
+                    "required": ["name"]
+                }),
+                "进入隔离工作树（改动保留）",
+            ),
+            (
+                "exit_worktree",
+                "退出当前工作树，返回原项目目录（工作树内容不删除）。",
+                serde_json::json!({"type": "object", "properties": {}, "required": []}),
+                "退出隔离工作树并返回原目录",
+            ),
+            (
+                "worktree_list",
+                "列出当前仓库的 git worktree，并标出会话所在工作树。",
+                serde_json::json!({"type": "object", "properties": {}, "required": []}),
+                "列出 git worktree",
+            ),
+        ];
+        for (name, description, parameters, hint) in tools {
+            if self.contains(name) || self.is_deferred(name) {
+                continue;
+            }
+            self.register(
+                Tool::new(name, description, ToolCategory::System, RiskLevel::Medium)
                     .with_parallelizable(false)
                     .with_parameters(parameters)
                     .with_system_prompt_snippet(hint)

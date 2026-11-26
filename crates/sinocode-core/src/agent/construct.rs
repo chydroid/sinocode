@@ -239,6 +239,7 @@ impl AgentLoop {
             user_input_tx: Some(user_input_tx),
             user_input_rx: Some(user_input_rx),
             scheduler: None,
+            worktree: None,
             pending_user_input: None,
             pending_user_input_timeout: None,
             pending_timed_question: None,

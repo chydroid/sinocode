@@ -3007,6 +3007,9 @@ pub struct AgentLoop {
     /// 模型侧 `schedule_*` 工具与宿主空闲泵必须指向同一个实例。
     scheduler: Option<crate::scheduler::SharedTaskScheduler>,
 
+    /// 当前会话的 worktree 驻留状态（进入时记录原根与工作目录，退出时精确还原）。
+    worktree: Option<worktree_tools::WorktreeSession>,
+
     /// 待处理的 ask_user 工具调用 ID（WaitingApproval 处理时使用）
     pending_user_input: Option<String>,
 
@@ -3450,3 +3453,4 @@ mod task_completion;
 mod tests;
 mod tool_execution;
 mod tool_recovery;
+mod worktree_tools;
