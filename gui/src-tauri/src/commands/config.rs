@@ -1728,14 +1728,12 @@ pub(crate) async fn set_config(
                 }
                 config.general.gui_hotkeys = value;
             }
-            "send_enter_mode" => {
-                match value.as_str() {
-                    "enter" | "ctrl_enter" => config.general.send_enter_mode = value,
-                    _ => {
-                        return Err("无效的 send_enter_mode（须为 enter 或 ctrl_enter）".to_string());
-                    }
+            "send_enter_mode" => match value.as_str() {
+                "enter" | "ctrl_enter" => config.general.send_enter_mode = value,
+                _ => {
+                    return Err("无效的 send_enter_mode（须为 enter 或 ctrl_enter）".to_string());
                 }
-            }
+            },
             _ => {
                 return Err(format!("未知的配置项: {}", key));
             }
