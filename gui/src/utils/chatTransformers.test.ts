@@ -18,6 +18,7 @@ import {
   isTerminalCompletionContent,
   collapseCompletedProcesses,
   stampStableIds,
+  mergePendingQuestions,
 } from "./chatTransformers";
 import { splitSummaryContent, stripSummaryMarkers } from "./summary";
 import type { AgentStreamEvent } from "../hooks/useAgent";
@@ -2879,5 +2880,56 @@ describe("v1.0.433 子代理进度挂载到运行中的 run_subagents_parallel �
     ]);
     expect(turn.streaming?.reasoning).toContain("分析中");
     expect(turn.streaming?.content).toContain("已修复 3 处");
+  });
+});
+
+describe("timed ask_user 跨进程投影合并", () => {
+  const pending = {
+    call_id: "timed-1",
+    question: "继续吗？",
+    options: ["是", "否"],
+    kind: "select",
+    timeout_secs: 30,
+    state: "continued" as const,
+  };
+
+  it("已有 ask_user 卡片时清掉倒计时并标记 continued", () => {
+    const items: ChatDisplayItem[] = [
+      {
+        type: "ask_user",
+        call_id: "timed-1",
+        question: "继续吗？",
+        options: ["是", "否"],
+        status: "running",
+        kind: "select",
+        deadlineMs: Date.now() + 30_000,
+      },
+    ];
+    const merged = mergePendingQuestions(items, [pending]);
+    expect(merged).toHaveLength(1);
+    const card = merged[0];
+    expect(card.type).toBe("ask_user");
+    if (card.type === "ask_user") {
+      expect(card.continued).toBe(true);
+      expect(card.deadlineMs).toBeUndefined();
+    }
+  });
+
+  it("历史卡片缺失时补一张可回答卡片", () => {
+    const merged = mergePendingQuestions([{ type: "user", content: "继续" }], [pending]);
+    expect(merged).toHaveLength(2);
+    const card = merged[1];
+    expect(card.type).toBe("ask_user");
+    if (card.type === "ask_user") {
+      expect(card.call_id).toBe("timed-1");
+      expect(card.status).toBe("running");
+      expect(card.continued).toBe(true);
+    }
+  });
+
+  it("无待回答问题与空投影时原样返回", () => {
+    const items: ChatDisplayItem[] = [{ type: "user", content: "hi" }];
+    expect(mergePendingQuestions(items, undefined)).toBe(items);
+    expect(mergePendingQuestions(items, [])).toBe(items);
   });
 });

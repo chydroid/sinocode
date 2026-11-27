@@ -4,7 +4,7 @@
 // 行为与原实现完全一致，仅文件位置变更。
 
 import type { AgentStreamEvent } from "../hooks/useAgent";
-import type { SessionMessage } from "../types";
+import type { PendingQuestion, SessionMessage } from "../types";
 import {
   parseCompactionSummary,
   isTaskSummaryContent,
@@ -107,6 +107,10 @@ export type AskUserDisplayItem = {
   submissionSchema?: Record<string, unknown>;
   /** timed ask_user 的等待上限（秒）；超时后问题仍可回答 */
   timeoutSecs?: number;
+  /** 动态倒计时截止时间（epoch ms）。仅当前台等待正在进行时设置。 */
+  deadlineMs?: number;
+  /** 已超时但仍可回答（对标 DSH `continued`）：不再倒计时，保留交互。 */
+  continued?: boolean;
 };
 
 export type ChatDisplayItem = (
@@ -806,6 +810,7 @@ export function rebuildDisplayItemsFromEvents(
             placeholder,
             submissionSchema,
             timeoutSecs,
+            deadlineMs: timeoutSecs && timeoutSecs > 0 ? Date.now() + timeoutSecs * 1000 : undefined,
             status: "running",
           });
           break;
@@ -876,10 +881,15 @@ export function rebuildDisplayItemsFromEvents(
               );
             });
           if (askIdx !== undefined && items[askIdx].type === "ask_user") {
-            items[askIdx] = {
-              ...(items[askIdx] as AskUserDisplayItem),
-              status: event.success ? "success" : "error",
-            };
+            // 成功既可能是用户回答，也可能是 timed 超时。真正的「已回答」由
+            // ChatPanel 的 answeredAskUserIds 驱动；这里只在失败时标记 error，
+            // 否则保留 running 让倒计时/continued 徽标接管，避免超时被误画成已回答。
+            if (!event.success) {
+              items[askIdx] = {
+                ...(items[askIdx] as AskUserDisplayItem),
+                status: "error",
+              };
+            }
           }
           break;
         }
@@ -1406,6 +1416,7 @@ export function appendEvents(
               placeholder,
               submissionSchema,
               timeoutSecs,
+              deadlineMs: timeoutSecs && timeoutSecs > 0 ? Date.now() + timeoutSecs * 1000 : undefined,
               status: "running",
             };
             toolIdx.set(callId, previewIdx);
@@ -1420,6 +1431,7 @@ export function appendEvents(
               placeholder,
               submissionSchema,
               timeoutSecs,
+              deadlineMs: timeoutSecs && timeoutSecs > 0 ? Date.now() + timeoutSecs * 1000 : undefined,
               status: "running",
             });
           }
@@ -1462,18 +1474,17 @@ export function appendEvents(
         if (event.tool_name === "ask_user") {
           const idx = toolIdx.get(finishedCallId);
           if (idx !== undefined && newItems[idx]?.type === "ask_user") {
-            newItems[idx] = {
-              ...(newItems[idx] as AskUserDisplayItem),
-              status: event.success ? "success" : "error",
-            };
+            if (!event.success) {
+              newItems[idx] = {
+                ...(newItems[idx] as AskUserDisplayItem),
+                status: "error",
+              };
+            }
           } else {
             for (let i = newItems.length - 1; i >= 0; i--) {
               const item = newItems[i];
-              if (item.type === "ask_user" && item.status === "running") {
-                newItems[i] = {
-                  ...item,
-                  status: event.success ? "success" : "error",
-                };
+              if (item.type === "ask_user" && item.status === "running" && !event.success) {
+                newItems[i] = { ...item, status: "error" };
                 break;
               }
             }
@@ -2192,4 +2203,58 @@ export function collapseCompletedProcesses(
   }
 
   return result;
+}
+
+// =============================================================================
+// timed ask_user 跨进程投影
+// =============================================================================
+
+/**
+ * 把后端从持久化消息流投影出的「仍可回答」问题合并进显示项。
+ *
+ * - 已有同 call_id 的 ask_user 卡片：清掉前台倒计时并标记 `continued`
+ *   （重开会话后后台不再等待，DSH 语义下 continued 问题没有 deadline）；
+ * - 没有对应卡片（历史事件被裁剪/lazy load 掉）：在末尾补一张可回答卡片，
+ *   保证跨进程重启后用户仍能回答超时问题。
+ *
+ * @param items 由事件/消息重建出的显示项
+ * @param pending 后端 `get_session` 返回的 pendingQuestions
+ * @returns 合并后的显示项（无待回答问题时原样返回）
+ */
+export function mergePendingQuestions(
+  items: ChatDisplayItem[],
+  pending: PendingQuestion[] | undefined,
+): ChatDisplayItem[] {
+  if (!pending || pending.length === 0) return items;
+  const result = [...items];
+  const seen = new Set<string>();
+  for (const question of pending) {
+    seen.add(question.call_id);
+    const idx = result.findIndex(
+      (it) => it.type === "ask_user" && it.call_id === question.call_id,
+    );
+    const card: AskUserDisplayItem = {
+      type: "ask_user",
+      call_id: question.call_id,
+      question: question.question,
+      options: question.options ?? [],
+      kind: (["select", "confirm", "input", "editor"].includes(question.kind)
+        ? question.kind
+        : "select") as AskUserKind,
+      timeoutSecs: question.timeout_secs,
+      deadlineMs: undefined,
+      continued: true,
+      status: "running",
+    };
+    if (idx >= 0) {
+      result[idx] = card;
+    } else {
+      result.push(card);
+    }
+  }
+  // 事件里残留的、后端投影已判定 settled 的 ask_user 卡片不应再显示为可回答。
+  return result.filter(
+    (it) =>
+      it.type !== "ask_user" || seen.has(it.call_id) || it.status !== "running",
+  );
 }

@@ -311,6 +311,17 @@ export interface SessionMessage {
   toolCalls: unknown[] | null;
 }
 
+/** timed ask_user 跨进程投影（与后端 ask_user_projection::PendingQuestion 对齐） */
+export interface PendingQuestion {
+  call_id: string;
+  question: string;
+  options: string[];
+  kind: string;
+  timeout_secs?: number;
+  /** open=仍在等待；continued=已超时但问题仍可回答 */
+  state: "open" | "continued";
+}
+
 // 会话详情
 export interface SessionDetail {
   id: string;
@@ -320,6 +331,8 @@ export interface SessionDetail {
   status: string;
   messages: SessionMessage[];
   events?: AgentStreamEvent[];
+  /** 从持久化消息流投影出的、跨进程重启后仍可回答的 timed ask_user 问题 */
+  pendingQuestions?: PendingQuestion[];
   /** 该会话最近一次任务被中断的原因（重开后恢复中断提示） */
   interruptReason?: string | null;
   /** 会话已有消息的估算 Token 占用（后端 get_session 返回，用于打开时初始化 Ctx 进度） */

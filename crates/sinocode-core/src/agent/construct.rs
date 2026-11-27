@@ -351,6 +351,37 @@ impl AgentLoop {
         self.state.state
     }
 
+    /// 折叠当前消息流得到「仍可回答的 timed ask_user 问题」。
+    ///
+    /// 纯函数视图，供持久化（`Session::to_data`）与宿主 UI（`get_session`）共用。
+    pub fn pending_questions(&self) -> Vec<ask_user_projection::PendingQuestion> {
+        ask_user_projection::project_pending_questions(&self.messages)
+    }
+
+    /// 恢复后仍可接收迟到回答的 call_id（供测试与宿主诊断）。
+    pub fn late_answer_call_id(&self) -> Option<&str> {
+        self.pending_timed_question.as_deref()
+    }
+
+    /// 会话恢复后重新装配待回答问题。
+    ///
+    /// `user_input_rx` 是进程内 channel，无法跨进程恢复；但迟到回答标记已经
+    /// 写进消息流，投影能重建「仍可回答」集合。把最后一个 `continued` 问题的
+    /// call_id 挂回 `pending_timed_question`，让 `drain_late_user_answers` 在新
+    /// 一轮开始时把迟到回答注入对话（对标 DSH resumed continued question）。
+    pub fn restore_pending_questions(&mut self, saved: &[ask_user_projection::PendingQuestion]) {
+        let projected = if saved.is_empty() {
+            self.pending_questions()
+        } else {
+            saved.to_vec()
+        };
+        self.pending_timed_question = projected
+            .into_iter()
+            .rev()
+            .find(|q| q.state == ask_user_projection::PendingQuestionState::Continued)
+            .map(|q| q.call_id);
+    }
+
     /// 获取最近一次推理使用的模型名称
     pub fn last_inference_model(&self) -> Option<&str> {
         self.last_inference_model.as_deref()

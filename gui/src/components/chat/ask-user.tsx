@@ -2,7 +2,7 @@
 // SinoCode GUI - ChatPanel 子模块：ask_user 交互卡片
 // =============================================================================
 
-import { memo, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { FiMessageSquare, FiCheck } from "react-icons/fi";
 import { type AskUserDisplayItem } from "../../utils/chatTransformers";
 import { useI18n } from "../../i18n";
@@ -34,6 +34,26 @@ export const AskUserCard = memo(function AskUserCard({
   // Agent 暂停等待输入时 isRunning 为 true，但按钮应可点击；
   // 仅已回答或出错时禁用
   const disabled = answered || item.status === "error";
+
+  // timed 提问的客户端倒计时：由卡片持有的 deadline 驱动，而不是组件挂载时长，
+  // 因此面板隐藏/重渲染不会让等待越过后端截止时间（对标 DSH 的 carrier 口径）。
+  const [remainingSecs, setRemainingSecs] = useState<number | undefined>(undefined);
+  useEffect(() => {
+    if (item.deadlineMs === undefined || item.continued === true || answered) {
+      setRemainingSecs(undefined);
+      return;
+    }
+    const tick = () =>
+      setRemainingSecs(Math.max(0, Math.ceil((item.deadlineMs! - Date.now()) / 1000)));
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [item.deadlineMs, item.continued, answered]);
+
+  // 倒计时归零或后端投影标记为 continued：问题已超时但依然可回答。
+  const isContinued =
+    item.continued === true || (item.deadlineMs !== undefined && remainingSecs === 0);
+
   const kind = item.kind ?? "select";
   const schemaEntries = item.submissionSchema
     ? Object.entries(item.submissionSchema).map(([key, label]) => ({ key, label: String(label) }))
@@ -130,7 +150,17 @@ export const AskUserCard = memo(function AskUserCard({
             <span className="text-warning subtle-pulse">{t("chat.tool.running")}</span>
           )}
           {item.status === "error" && <span className="text-error">{t("chat.tool.error")}</span>}
-          {item.timeoutSecs !== undefined && item.timeoutSecs > 0 && (
+          {item.deadlineMs !== undefined && !isContinued && !answered && remainingSecs !== undefined && (
+            <span className="text-warning" title={t("chat.ask_user.timed_hint", { seconds: item.timeoutSecs ?? 0 })}>
+              {t("chat.ask_user.countdown", { seconds: remainingSecs })}
+            </span>
+          )}
+          {isContinued && !answered && (
+            <span className="text-text-muted" title={t("chat.ask_user.timed_hint", { seconds: item.timeoutSecs ?? 0 })}>
+              {t("chat.ask_user.continued")}
+            </span>
+          )}
+          {item.timeoutSecs !== undefined && item.timeoutSecs > 0 && item.deadlineMs === undefined && !isContinued && (
             <span className="text-text-muted" title={t("chat.ask_user.timed_hint", { seconds: item.timeoutSecs })}>
               {t("chat.ask_user.timed_badge", { seconds: item.timeoutSecs })}
             </span>

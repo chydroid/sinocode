@@ -46,6 +46,7 @@ import {
   markStaleRunningTools,
   collapseCompletedProcesses,
   stampStableIds,
+  mergePendingQuestions,
 } from "../utils/chatTransformers";
 import {
   generateMockReasoningEvents,
@@ -1604,6 +1605,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       } else {
         displayItems = displayItemsFromMessages(session.messages || []);
       }
+      // timed ask_user：跨进程投影出的待回答问题在 /resume 后仍可回答，
+      // 且不再有前台倒计时（continued 语义）。
+      displayItems = mergePendingQuestions(displayItems, session.pendingQuestions);
       // v1.0.404：历史消息时间回填。事件重建只透传后端 created_at 真实时间，
       // 缺失（旧会话事件）时为 undefined；本回填仅给缺失项从持久化 messages
       // （timestamp_secs 已映射为真实 RFC3339）补时间，已有事件真实 created_at
@@ -2275,9 +2279,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [agent.isRunning, handleStopInference]);
 
-  // 发送消息
-  const handleSend = async () => {
-    const trimmed = input.trim();
+  // 发送消息。textOverride：非输入框来源（如快捷键派发 /compact）直接指定发送文本，
+  // 避免与输入框 state 竞态；缺省时从 input state 读取（正常 Enter 发送路径）。
+  const handleSend = async (textOverride?: string) => {
+    const source = textOverride !== undefined ? textOverride : input;
+    const trimmed = source.trim();
     if (!trimmed && pastedImages.length === 0) return;
 
     // 辅助函数：在对话窗口中显示错误消息（不仅仅是 toast）
@@ -3089,18 +3095,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     toggleAllProcesses,
     handleStopInference,
     isRunning: agent.isRunning,
-    setInput,
-    setPastedImages,
-    textareaRef,
     handleSend,
   });
   hotkeyActionsRef.current = {
     toggleAllProcesses,
     handleStopInference,
     isRunning: agent.isRunning,
-    setInput,
-    setPastedImages,
-    textareaRef,
     handleSend,
   };
   useEffect(() => {
@@ -3111,14 +3111,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       }
     };
     const onCompact = () => {
-      // 等价于在输入框输入 /compact 并发送：先设置 input 并清理图片/textarea，
-      // 再调用 handleSend 走正常 compact 分支（回显、运行中排队、空闲压缩）。
-      hotkeyActionsRef.current.setInput("/compact");
-      hotkeyActionsRef.current.setPastedImages([]);
-      if (hotkeyActionsRef.current.textareaRef.current) {
-        hotkeyActionsRef.current.textareaRef.current.style.height = "auto";
-      }
-      void hotkeyActionsRef.current.handleSend();
+      // 等价于在输入框输入 /compact 并发送：用 textOverride 直接传 "/compact"，
+      // 不碰输入框 state（避免与用户已输入内容竞态）；走正常 compact 分支
+      // （回显、运行中排队、空闲压缩），并由该分支清理输入框/图片。
+      void hotkeyActionsRef.current.handleSend("/compact");
     };
     window.addEventListener("sinocode:toggle-all-processes", onToggleAll);
     window.addEventListener("sinocode:stop-inference", onStop);
@@ -3288,7 +3284,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     }
     try {
       // Agent 正暂停在 WaitingApproval 等待输入，直接提交回答让其恢复执行
-      await agent.submitUserInput(text);
+      await agent.submitUserInput(text, callId);
     } catch (err) {
       console.error("发送 ask_user 回答失败:", err);
       const errMsg = err instanceof Error ? err.message : String(err);
@@ -4718,7 +4714,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               </button>
               {/* 发送按钮（始终显示） */}
               <button
-                onClick={replay ? stopReplay : handleSend}
+                onClick={replay ? stopReplay : () => void handleSend()}
                 disabled={!replay && !input.trim() && pastedImages.length === 0}
                 className={replay ? "btn-danger p-1.5" : "btn-primary p-1.5"}
                 title={

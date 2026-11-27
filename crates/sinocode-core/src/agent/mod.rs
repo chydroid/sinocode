@@ -3422,6 +3422,7 @@ fn extract_pending_command(tc: &ToolCall) -> Option<String> {
 
 use heuristics::*;
 
+pub mod ask_user_projection;
 mod async_tools;
 pub mod builder;
 mod construct;

@@ -881,6 +881,9 @@ impl Session {
                 let mut loop_ = AgentLoop::new(agent_config, provider, executor);
                 // 同步消息到 AgentLoop，否则恢复的 AgentLoop 消息为空
                 loop_.set_messages(data.messages.clone());
+                // timed ask_user：从已持久化的消息流重建「仍可回答」集合（对标 DSH
+                // userQuestions projection 由 Session 日志折叠，不额外落盘等待状态）。
+                loop_.restore_pending_questions(&[]);
                 // P4：恢复运行时条目树（分支 + context_edit 投影）
                 if let Some(tree) = data.entry_tree.clone() {
                     loop_.set_entry_tree(tree);
@@ -1492,5 +1495,46 @@ mod tests {
             .unwrap();
         assert_eq!(sw.restored_count, 1);
         assert_eq!(restored.messages().len(), 3);
+    }
+
+    /// timed ask_user 的待回答状态跨进程恢复：只由已落盘消息流投影，不额外落盘等待状态。
+    #[test]
+    fn from_data_restores_timed_ask_user_pending_projection() {
+        use crate::agent::ask_user_projection::PendingQuestionState;
+        use sinocode_models::types::{ChatMessage, FunctionCall, MessageContent, ToolCall};
+
+        let mut ask = ChatMessage::assistant("");
+        ask.tool_calls = Some(vec![ToolCall {
+            id: "timed-call-1".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "ask_user".to_string(),
+                arguments: r#"{"question":"继续吗？","options":["是","否"],"timeout_secs":30}"#
+                    .to_string(),
+            },
+        }]);
+        let pending_result = {
+            let mut m = ChatMessage::tool_result(
+                "timed-call-1",
+                r#"{"pending":true,"callId":"timed-call-1"}"#,
+            );
+            m.content = MessageContent::text(r#"{"pending":true,"callId":"timed-call-1"}"#);
+            m
+        };
+
+        let mut data = SessionData::empty("ask-user-resume");
+        data.messages = vec![ask, pending_result];
+        let (provider, executor) = fresh_runtime();
+        let restored = Session::from_data(data, provider, executor);
+
+        let pending = restored.agent_loop().pending_questions();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].call_id, "timed-call-1");
+        assert_eq!(pending[0].state, PendingQuestionState::Continued);
+        // 迟到回答通道挂回：新一轮开始后能把补充回答注入对话。
+        assert_eq!(
+            restored.agent_loop().late_answer_call_id(),
+            Some("timed-call-1")
+        );
     }
 }

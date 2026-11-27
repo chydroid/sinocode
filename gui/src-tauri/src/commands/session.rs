@@ -218,6 +218,12 @@ pub(crate) async fn get_session(
             .collect::<Vec<_>>()
     });
 
+    // timed ask_user：从已持久化的消息流投影出「仍可回答」的问题，供前端在
+    // /resume 后渲染可回答卡片。与 DSH 的 userQuestions projection 同口径：
+    // 等待状态/deadline 不落盘，只由 tool_call / tool_result / 迟到回答折叠。
+    let pending_questions =
+        sinocode_core::agent::ask_user_projection::project_pending_questions(&data.messages);
+
     // 估算会话已有消息的 Token 占用：正文 + 工具调用参数/结果 + 推理内容。
     // 用于打开软件时初始化 Ctx 进度（否则尚无推理前恒为 0%）；第一次真实推理后
     // 会被 API 返回的 prompt_tokens 覆盖。
@@ -259,6 +265,7 @@ pub(crate) async fn get_session(
         "status": data.status,
         "messages": messages,
         "events": events,
+        "pendingQuestions": pending_questions,
         "interruptReason": data.interrupt_reason,
         "tokenCount": token_count,
         "totalRounds": total_rounds,

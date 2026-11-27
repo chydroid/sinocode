@@ -2227,6 +2227,22 @@ impl AgentLoop {
                                 Some(answer) => {
                                     let answer_trimmed = answer.trim().to_string();
                                     info!("收到 ask_user 用户输入: {}", answer_trimmed);
+                                    // 把回答写回 tool_result，替代 `[等待用户输入]` 占位。
+                                    // 这既让本轮模型看到结构化答案，也让跨进程投影
+                                    // （ask_user_projection）据此判定问题已 settled，
+                                    // 重开会话后不会再显示为可回答卡片。
+                                    for msg in &mut self.messages {
+                                        if msg.role == "tool"
+                                            && msg.tool_call_id.as_deref()
+                                                == Some(ask_call_id.as_str())
+                                        {
+                                            msg.content =
+                                                sinocode_models::types::MessageContent::text(
+                                                    answer_trimmed.clone(),
+                                                );
+                                            break;
+                                        }
+                                    }
                                     // 发送工具调用完成事件（前端据此将卡片标记为已回答）
                                     let _ = self
                                         .event_tx

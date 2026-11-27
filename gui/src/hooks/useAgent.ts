@@ -744,9 +744,24 @@ export function useAgent() {
 
   // 提交 ask_user 用户回答：Agent 暂停等待输入时，将回答发送给后端恢复执行。
   // answer 支持字符串或结构化对象（A3：携带 submission_schema 的提问回填字段化对象）。
-  const submitUserInput = useCallback(async (answer: string | Record<string, unknown>) => {
-    await invoke("submit_user_input", { answer });
-  }, []);
+  const submitUserInput = useCallback(
+    async (answer: string | Record<string, unknown>, callId?: string) => {
+      try {
+        await invoke("submit_user_input", { answer });
+      } catch (err) {
+        // 跨进程重启后 resumed 的 continued 问题没有存活的 user_input_tx。
+        // 此时按 DSH `user-question-reply` 的口径把回答作为带标记的新一轮
+        // 用户消息送出，让模型在同一会话里看到并继续，而不是静默丢答。
+        if (!callId) throw err;
+        const text = typeof answer === "string" ? answer : JSON.stringify(answer);
+        await sendMessage(
+          `[用户对之前超时的问题（call_id=${callId}）的迟到回答]\n${text}\n\
+[指令] 这是用户对该问题的补充回答，请据此继续处理，不要重复提问。`,
+        );
+      }
+    },
+    [sendMessage],
+  );
 
   // 手动上下文压缩（/compact 命令 + 压缩按钮）：
   // 统一走后端 compress_context——运行中的 Agent 入队 ManualCompact 软中断走 step_compact，

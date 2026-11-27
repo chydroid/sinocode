@@ -86,6 +86,8 @@ const en: TranslationDict = {
   "chat.ask_user.editor_placeholder": "Type or edit your answer...",
   "chat.ask_user.timed_badge": "Limit {seconds}s",
   "chat.ask_user.timed_hint": "The agent continues after timeout; you can still answer later",
+  "chat.ask_user.countdown": "Continuing in {seconds}s",
+  "chat.ask_user.continued": "Work continued — you can still answer",
   // R-v1.0.309: select/confirm two-phase interaction new keys
   "chat.ask_user.selected": "Selected: ",
   "chat.ask_user.note_optional": "Additional note (optional)",
