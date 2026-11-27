@@ -1800,7 +1800,8 @@ impl ToolRegistry {
                     "properties": {
                         "id": {"type": "string", "description": "会话 id"},
                         "input": {"type": "string", "description": "写入 stdin 的文本"},
-                        "wait_ms": {"type": "integer", "description": "等待输出的毫秒数，默认 800"}
+                        "wait_ms": {"type": "integer", "description": "等待输出的毫秒数，默认 800"},
+                        "include_in_context": {"type": "boolean", "description": "默认 true。设为 false 时输出仍写入终端缓冲（可用 terminal_read 读取），但返回给模型的只是极简回执——对标用户侧 !!@ 的「不喂给模型」语义"}
                     },
                     "required": ["id", "input"]
                 }),
