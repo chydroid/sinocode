@@ -43,7 +43,11 @@ pub async fn send_text(kind: ChannelKind, webhook: &str, text: &str) -> Result<S
     if !lower.starts_with("https://") && !lower.starts_with("http://127.0.0.1") {
         return Err("Webhook 地址必须使用 HTTPS".to_string());
     }
-    let client = reqwest::Client::new();
+    // Webhook 服务端无响应时必须有界，否则通知循环会挂住整个事件消费任务。
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
     let response = client
         .post(webhook)
         .json(&json!({ "msgtype": "text", "text": { "content": text } }))

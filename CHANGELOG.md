@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+### 修复：第二轮复核再修三处
+
+- worktree 注册路径比较前去掉 Windows `\\?\` / `//?/` 前缀，避免 canonicalize 后的路径与 `git worktree list` 普通盘符路径比对失败、误拒合法工作树。
+- PTY 的 DSR 应答从固定 60ms 单次探测改为最多 500ms 轮询，慢机器上不再错过 cmd.exe 的光标查询。
+- Webhook 客户端加 10 秒超时，避免渠道服务端无响应时挂住事件消费任务。
+
 ### 修复：复核本轮代码发现的三个细节问题
 
 - **worktree 残留目录误判**：`enter_worktree` 原先只判断目录是否存在就复用，上次创建失败的残留普通目录会被当成完整工作区切入（`read_file` 全报不存在）。改为用 `git worktree list --porcelain` 校验注册状态，未注册则拒绝进入且**不改变当前项目根**；补回归测试。

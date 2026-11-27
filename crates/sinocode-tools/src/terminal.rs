@@ -158,15 +158,19 @@ impl TerminalRegistry {
 
         // Windows cmd.exe 启动时会发 DSR（`ESC[6n`）查询光标位置；PTY 没有终端
         // 应答就会卡在提示符前。这里自动回一个固定位置，首批输出才可用。
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        let boot_bytes: Vec<u8> = {
-            let queue = scrollback.lock().unwrap_or_else(|e| e.into_inner());
-            queue.iter().copied().collect()
-        };
-        let boot = String::from_utf8_lossy(&boot_bytes);
-        if boot.contains("\x1b[6n") {
-            let _ = writer.write_all(b"\x1b[1;1R");
-            let _ = writer.flush();
+        // 最多等 500ms，Poll 到 DSR 就应答；单次 60ms 固定 sleep 在慢机器上
+        // 经常早于 cmd 启动，导致应答错过、首批输出永远等不到。
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let boot_bytes: Vec<u8> = {
+                let queue = scrollback.lock().unwrap_or_else(|e| e.into_inner());
+                queue.iter().copied().collect()
+            };
+            if String::from_utf8_lossy(&boot_bytes).contains("\x1b[6n") {
+                let _ = writer.write_all(b"\x1b[1;1R");
+                let _ = writer.flush();
+                break;
+            }
         }
 
         self.next_id += 1;

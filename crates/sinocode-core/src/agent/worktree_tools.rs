@@ -138,7 +138,10 @@ impl AgentLoop {
             let listed = git_output(&original_root, &["worktree", "list", "--porcelain"])
                 .await
                 .unwrap_or_default();
-            let wanted = path.to_string_lossy().replace('\\', "/");
+            let raw = path.to_string_lossy().replace('\\', "/");
+            // Windows canonicalize 可能给 \\?\ 前缀（这里已换成 //?/），
+            // git worktree list 输出的是普通盘符路径，比较前必须去掉。
+            let wanted = raw.strip_prefix("//?/").unwrap_or(&raw).to_string();
             let registered = listed.lines().any(|line| {
                 line.strip_prefix("worktree ")
                     .is_some_and(|p| p.trim().replace('\\', "/") == wanted)
