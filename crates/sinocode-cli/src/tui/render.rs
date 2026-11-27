@@ -11,7 +11,7 @@ use sinocode_tools::diff_view::parse_target_path;
 use super::component::Component;
 use super::*;
 use ratatui::layout::Alignment;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// 右侧面板（Token/Diff）的固定宽度（布局与折行宽度共用，单一来源）
 pub(super) const SIDE_PANEL_WIDTH: u16 = 35;
@@ -296,6 +296,59 @@ impl BarCell {
     }
 }
 
+/// 上滚时首行固定的用户指令：取「视口顶部已经越过的最后一条用户输入」。
+///
+/// `prompt_rows` 与这里筛出的用户消息一一对应（归档段 + 实时段，顺序一致；
+/// 插话/引擎注入消息不在 prompt_rows 里，也不该当普通指令固定显示）。
+pub(super) fn sticky_prompt_text(app: &App, scroll: usize) -> Option<String> {
+    if !app.sticky_prompt || app.follow_bottom || scroll == 0 {
+        return None;
+    }
+    let mut texts: Vec<String> = Vec::new();
+    for msg in app.archived_messages.iter().chain(app.messages.iter()) {
+        if msg.role != "user" {
+            continue;
+        }
+        if sinocode_core::soft_interrupt::parse_injected_message(&msg.content.as_text()).is_some() {
+            continue;
+        }
+        if sinocode_core::agent::is_agent_injected_user_message(msg) {
+            continue;
+        }
+        texts.push(msg.content.as_text());
+    }
+    let mut chosen = None;
+    for (row, text) in app.chat_cache.doc.prompt_rows.iter().zip(texts.iter()) {
+        if *row < scroll {
+            chosen = Some(text.clone());
+        } else {
+            break;
+        }
+    }
+    chosen
+}
+
+/// 权限单元格：`FULL Shift+Tab切换`（键位提示内嵌在权限值里，右段不再重复）。
+pub(super) fn permission_cell(mode: &str) -> String {
+    format!("{} Shift+Tab切换", mode.to_ascii_uppercase())
+}
+
+/// 权限颜色：full 红、relaxed 深绿、recommended 深黄、strict 保持原深灰。
+/// 用 `Color::Dark*` 对应「深黄 / 深绿」；严格模式沿用原来的 faint 色不改动。
+pub(super) fn permission_style(mode: &str, strict_style: Style) -> Style {
+    let color = match mode {
+        "full" => Some(Color::Red),
+        // ratatui 没有 DarkGreen/DarkYellow 变体，用 ANSI 深色的等价 RGB。
+        "relaxed" => Some(Color::Rgb(0, 128, 0)),
+        "recommended" => Some(Color::Rgb(128, 128, 0)),
+        _ => None,
+    };
+    match color {
+        Some(c) => Style::default().fg(c),
+        None => strict_style,
+    }
+}
+
 /// 状态栏左段固定的运行态单元格（品牌 / 版本 / 模型 / 模式 / 状态 / 权限）
 ///
 /// 优先级按「用户此刻需要什么」排：
@@ -332,8 +385,8 @@ fn status_bar_cells(app: &App) -> Vec<BarCell> {
         ),
         BarCell::new(status_str, Style::default().fg(status_color), 12),
         BarCell::new(
-            format!("权限:{}", app.config.agent.permission_mode),
-            faint,
+            permission_cell(app.config.agent.permission_mode.as_str()),
+            permission_style(app.config.agent.permission_mode.as_str(), faint),
             11,
         ),
     ]
@@ -595,6 +648,38 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) -> Option<Rect> {
     let paragraph = Paragraph::new(lines).block(chat_block);
 
     f.render_widget(paragraph, area);
+
+    // 上滚时在首行固定显示「视口顶部刚越过的那条用户输入」（Claude Code 同款）：
+    // 继续上滚越过更早的指令时自动切换；下滚 / 回到底部即消失。
+    if let Some(text) = sticky_prompt_text(app, effective_scroll) {
+        let header = Rect {
+            x: area.x.saturating_add(1),
+            y: area.y.saturating_add(1),
+            width: area.width.saturating_sub(3).max(1),
+            height: 1,
+        };
+        if header.y < area.y.saturating_add(area.height) && header.width > 4 {
+            let budget = (header.width as usize).saturating_sub(4);
+            let mut label = String::new();
+            let mut used = 0usize;
+            for ch in text.chars() {
+                let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+                if used + w > budget {
+                    break;
+                }
+                used += w;
+                label.push(ch);
+            }
+            let line = Line::from(vec![Span::styled(
+                format!("↱ {label}"),
+                Style::default().fg(Color::White),
+            )]);
+            f.render_widget(
+                Paragraph::new(line).style(Style::default().bg(Color::DarkGray)),
+                header,
+            );
+        }
+    }
 
     // 空态欢迎页：对话区没有任何物理行（启动 / `/clear` 之后）才画。
     // 生成中、有流式输出或思考时 total_lines 必然非 0，天然不会盖住内容。
@@ -1521,9 +1606,7 @@ fn key_hint_segs(app: &App) -> Vec<String> {
     use keymap::TuiAction;
 
     let mut segs: Vec<String> = Vec::new();
-    if let Some(k) = primary_label(app, TuiAction::CyclePermission) {
-        segs.push(format!("{k}:切换"));
-    }
+    // 权限切换键已内嵌在左段的 `FULL Shift+Tab切换` 里，这里不再重复。
     if let Some(k) = primary_label(app, TuiAction::TogglePlan) {
         segs.push(format!("{k}:Plan"));
     }

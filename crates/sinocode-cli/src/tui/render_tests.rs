@@ -1032,7 +1032,7 @@ fn components_render_standalone() {
         row0.contains("就 绪") || row0.contains("就绪"),
         "窄屏仍报状态: {row0}"
     );
-    assert!(row0.contains("recommended"), "窄屏仍报权限: {row0}");
+    assert!(row0.contains("RECOMMENDED"), "窄屏仍报权限: {row0}");
     assert!(!row0.contains("SinoCode"), "极窄屏先丢品牌: {row0}");
 }
 
@@ -1060,7 +1060,10 @@ fn status_bar_drops_decor_before_context_on_medium_width() {
     assert!(bar.contains("demo-proj"), "100 列应保住项目名: {bar}");
     assert!(bar.contains("⎇main"), "100 列应保住分支: {bar}");
     assert!(bar.contains("就绪"), "状态永不让位: {bar}");
-    assert!(bar.contains("权限:recommended"), "权限永不让位: {bar}");
+    assert!(
+        bar.contains("RECOMMENDEDShift+Tab切换"),
+        "权限永不让位: {bar}"
+    );
     assert!(bar.contains("/hotkeys键位"), "键位表入口应保住: {bar}");
 }
 
@@ -1696,18 +1699,20 @@ fn status_bar_text_merges_title_and_shortcut_rows() {
     assert!(bar.contains("SinoCode"), "{bar}");
     assert!(bar.contains("fake-model"), "模型名应可见: {bar}");
     assert!(bar.contains("Code"), "模式应可见: {bar}");
-    assert!(bar.contains("权限:recommended"), "权限值应在左段: {bar}");
-    assert!(bar.contains("Shift+Tab:切换"), "切换键应在右段: {bar}");
+    assert!(
+        bar.contains("RECOMMENDEDShift+Tab切换"),
+        "权限值与切换提示应内嵌在左段: {bar}"
+    );
     assert!(bar.contains("Ctrl+P:Plan"), "{bar}");
     assert!(bar.contains("/hotkeys键位"), "{bar}");
     // 权限值只写一遍：合并前顶栏报模式、底栏报权限，各自独立；合并后同一行，
     // 不许出现两次「权限:」
-    assert_eq!(bar.matches("权限:recommended").count(), 1, "{bar}");
+    assert_eq!(bar.matches("RECOMMENDEDShift+Tab切换").count(), 1, "{bar}");
 
     // 编辑态同一条：键位串不再上下各写一遍（权限值与键位提示都在同一行）
     a.input_mode = InputMode::Editing;
     let editing = status_bar_drawn(&a, 160);
-    assert!(editing.contains("权限:recommended"), "{editing}");
+    assert!(editing.contains("RECOMMENDEDShift+Tab切换"), "{editing}");
     assert!(editing.contains("/hotkeys键位"), "{editing}");
 }
 
@@ -1754,7 +1759,10 @@ fn status_bar_reports_live_permission_mode() {
     for mode in ["strict", "recommended", "relaxed", "full"] {
         a.set_permission_mode(mode);
         let bar = status_bar_drawn(&a, 160);
-        assert!(bar.contains(&format!("权限:{mode}")), "{bar}");
+        assert!(
+            bar.contains(&format!("{}Shift+Tab切换", mode.to_uppercase())),
+            "{bar}"
+        );
     }
 }
 
@@ -1767,8 +1775,9 @@ fn status_bar_rerenders_rebound_cycle_key() {
     a.keymap.detect_conflicts();
 
     let bar = status_bar_drawn(&a, 160);
-    assert!(bar.contains("Ctrl+E:切换"), "{bar}");
-    assert!(!bar.contains("Shift+Tab"), "{bar}");
+    // 权限切换提示已是左段固定文案，不再随键位重绑变化、也不在右段重复。
+    assert!(!bar.contains("Ctrl+E:切换"), "{bar}");
+    assert!(bar.contains("RECOMMENDEDShift+Tab切换"), "{bar}");
 }
 
 #[test]
@@ -1782,9 +1791,9 @@ fn status_bar_omits_cycle_key_removed_by_conflict() {
     a.keymap.detect_conflicts();
 
     let bar = status_bar_drawn(&a, 160);
-    assert!(!bar.contains("Shift+Tab"), "{bar}");
+    assert!(!bar.contains("Shift+Tab:切换"), "{bar}");
     assert!(!bar.contains(":切换"), "{bar}");
-    assert!(bar.contains("权限:recommended"), "{bar}");
+    assert!(bar.contains("RECOMMENDEDShift+Tab切换"), "{bar}");
     assert!(bar.contains("/hotkeys键位"), "{bar}");
 }
 
@@ -1849,9 +1858,12 @@ fn input_box_drops_duplicated_key_hint_wall() {
     ] {
         assert!(!all.contains(gone), "不该再常驻提示 {gone}: {lines:?}");
     }
-    // 底栏仍报权限模式与键位表入口
-    assert!(all.contains("权限:recommended"), "{lines:?}");
-    assert!(all.contains("/hotkeys键位"), "{lines:?}");
+    // 底栏仍报权限模式；权限文案变长后，80 列下 /hotkeys 入口按优先级让位，
+    // 宽屏仍必须保留（键位表唯一入口）。
+    assert!(all.contains("RECOMMENDEDShift+Tab切换"), "{lines:?}");
+    let (wide, _) = render(&mut a, 160, 24);
+    let wide_all = squeezed(&wide.join("\n"));
+    assert!(wide_all.contains("/hotkeys键位"), "{wide:?}");
 }
 
 #[test]
@@ -2584,5 +2596,81 @@ fn injected_interjection_history_shows_original_text_only() {
             .count(),
         1,
         "同一句插话不得重复渲染: {lines:?}"
+    );
+}
+
+// ── 状态栏权限显示 ──
+
+#[test]
+fn permission_cell_shows_mode_and_toggle_key() {
+    use super::render::{permission_cell, permission_style};
+    assert_eq!(permission_cell("full"), "FULL Shift+Tab切换");
+    assert_eq!(permission_cell("relaxed"), "RELAXED Shift+Tab切换");
+
+    let faint = ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray);
+    assert_eq!(
+        permission_style("full", faint),
+        ratatui::style::Style::default().fg(ratatui::style::Color::Red)
+    );
+    assert_eq!(
+        permission_style("recommended", faint),
+        ratatui::style::Style::default().fg(ratatui::style::Color::Rgb(128, 128, 0))
+    );
+    assert_eq!(
+        permission_style("relaxed", faint),
+        ratatui::style::Style::default().fg(ratatui::style::Color::Rgb(0, 128, 0))
+    );
+    assert_eq!(permission_style("strict", faint), faint, "严格模式颜色不变");
+}
+
+// ── 上滚固定显示上一次用户输入 ──
+
+#[test]
+fn sticky_prompt_follows_scrolled_past_user_inputs() {
+    use sinocode_models::types::ChatMessage;
+
+    let mut app = app();
+    app.messages = vec![
+        ChatMessage::user("第一条任务"),
+        ChatMessage::assistant("完成"),
+        ChatMessage::user("第二条任务"),
+    ];
+    app.chat_cache.doc.prompt_rows = vec![2, 9];
+    app.sticky_prompt = true;
+    app.follow_bottom = false;
+
+    assert_eq!(super::render::sticky_prompt_text(&app, 0), None);
+    assert_eq!(
+        super::render::sticky_prompt_text(&app, 2),
+        None,
+        "尚未越过该行"
+    );
+    assert_eq!(
+        super::render::sticky_prompt_text(&app, 3).as_deref(),
+        Some("第一条任务")
+    );
+    assert_eq!(
+        super::render::sticky_prompt_text(&app, 10).as_deref(),
+        Some("第二条任务"),
+        "刚上滚时显示最新一次输入"
+    );
+    assert_eq!(
+        super::render::sticky_prompt_text(&app, 5).as_deref(),
+        Some("第一条任务"),
+        "继续上滚越过更新的指令后切换到更上一次"
+    );
+
+    app.sticky_prompt = false;
+    assert_eq!(
+        super::render::sticky_prompt_text(&app, 5),
+        None,
+        "下滚后消失"
+    );
+    app.sticky_prompt = true;
+    app.follow_bottom = true;
+    assert_eq!(
+        super::render::sticky_prompt_text(&app, 5),
+        None,
+        "回到底部后消失"
     );
 }

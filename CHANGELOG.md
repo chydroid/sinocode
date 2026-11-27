@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+### TUI 状态栏权限显示与上滚固定输入提示
+
+- **权限段**：状态栏左段权限从「权限:recommended」改为内嵌键位的「RECOMMENDED Shift+Tab切换」（固定文案，右段不再重复）。颜色：`full` 红（`Color::Red`）、`relaxed` 深绿（`Rgb(0,128,0)`）、`recommended` 深黄（`Rgb(128,128,0)`），`strict` 保持原深灰不变。
+- **上滚固定提示**：用户上滚（滚轮/PageUp/Ctrl+Home）时在对话区首行固定显示「视口顶部刚越过的那条用户输入」；继续上滚越过更新的指令后自动切换到更上一次；下滚或回到底部即消失。复用 `ChatDocument.prompt_rows` 与用户消息顺序一一对应，不渲染引擎注入消息/插话协议文本。
+- **验证**：`cargo test -p sinocode-cli --bin sinocode` 601 passed、`cargo clippy -p sinocode-cli --all-targets -D warnings` 零告警、`cargo fmt --all -- --check` 通过。
+
 ## [1.0.601] — 2026-11-27
 
 ### 改进：CLI 默认入口改为 TUI，`--repl` 显式进入经典 REPL；TUI/REPL/GUI 会话历史按项目分组

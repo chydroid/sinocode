@@ -711,6 +711,8 @@ pub struct App {
     scroll_offset: usize,
     /// 是否跟随最新输出（默认开启）：流式输出只钉住底部，不覆盖用户的上滚
     follow_bottom: bool,
+    /// 上滚时在首行固定显示「用户上一次输入指令」；下滚/回到底部即消失
+    sticky_prompt: bool,
     /// 最近一帧对话区可见行数（渲染层 `ui` 回报，滚动边界/步进共用）
     chat_viewport: usize,
     /// 最近一帧对话区内容矩形（滚动条拖拽/搜索定位命中测试用）
@@ -1161,6 +1163,7 @@ impl App {
             current_task_id: None,
             scroll_offset: 0,
             follow_bottom: true,
+            sticky_prompt: false,
             chat_viewport: 0,
             chat_inner: None,
             jump_hint: None,
@@ -2018,6 +2021,7 @@ impl App {
     /// 回到并保持跟随最新输出
     fn follow_to_bottom(&mut self) {
         self.follow_bottom = true;
+        self.sticky_prompt = false;
         self.scroll_offset = self.max_scroll();
     }
 
@@ -2032,7 +2036,11 @@ impl App {
             self.scroll_offset = self.scroll_offset.min(max);
             if self.selection.is_none() && self.scroll_offset >= max {
                 self.follow_bottom = true;
+                self.sticky_prompt = false;
             }
+        }
+        if self.follow_bottom {
+            self.sticky_prompt = false;
         }
     }
 
@@ -2054,6 +2062,7 @@ impl App {
         }
         if !self.follow_bottom && self.scroll_offset >= self.max_scroll() {
             self.follow_bottom = true;
+            self.sticky_prompt = false;
         }
     }
 
@@ -2069,6 +2078,8 @@ impl App {
             self.scroll_offset.min(max)
         };
         self.scroll_offset = current.saturating_sub(lines);
+        // 上滚即启用首行固定提示（具体显示哪条由渲染层按视口越过哪条用户指令决定）
+        self.sticky_prompt = true;
         // 内容不足一屏时「上滚」没有意义，保持跟随
         self.follow_bottom = self.scroll_offset >= max;
     }
@@ -2085,6 +2096,7 @@ impl App {
             self.scroll_offset.min(max)
         };
         self.scroll_offset = current.saturating_add(lines).min(max);
+        self.sticky_prompt = false;
         self.follow_bottom = self.scroll_offset >= max;
     }
 
@@ -2101,6 +2113,7 @@ impl App {
     /// 滚到对话开头（脱离跟随；滚回底部由 [`Self::scroll_down`] 恢复跟随）
     fn scroll_to_top(&mut self) {
         self.follow_bottom = false;
+        self.sticky_prompt = true;
         self.scroll_offset = 0;
     }
 
