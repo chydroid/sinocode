@@ -1310,9 +1310,12 @@ pub(crate) async fn send_message(
                                 Some(event) => {
                                     // 任务完成：向已启用的 Webhook 渠道群发通知（失败只记日志）。
                                     if matches!(event, AgentStreamEvent::Done { .. }) {
-                                        let cfg = ec_state.config.read().await;
-                                        let _ = crate::message_channels::notify_enabled(
-                                            &cfg,
+                                        let targets = {
+                                            let cfg = ec_state.config.read().await;
+                                            crate::message_channels::ChannelTarget::from_config(&cfg)
+                                        };
+                                        let _ = crate::message_channels::notify_targets(
+                                            targets,
                                             "SinoCode 任务已完成",
                                         )
                                         .await;

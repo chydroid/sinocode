@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+### 修复：复核本轮代码发现的三个细节问题
+
+- **worktree 残留目录误判**：`enter_worktree` 原先只判断目录是否存在就复用，上次创建失败的残留普通目录会被当成完整工作区切入（`read_file` 全报不存在）。改为用 `git worktree list --porcelain` 校验注册状态，未注册则拒绝进入且**不改变当前项目根**；补回归测试。
+- **任务标题误截版本号**：标题句读原先按裸 `.` 切分，`v1.0.2 的构建失败` 会变成 `v1`。改为英文句末标点仅在其后为空白/结尾时断句，补测试。
+- **消息渠道发送期间持有配置读锁**：`notify_enabled` 原先在整个网络发送循环中持有 `SinoCodeConfig` 读锁，会阻塞配置写入。改为先从配置提取拥有 webhook 的 `ChannelTarget` 列表、释放锁后再异步发送（`notify_targets`）。
+
 ### GUI：外观高亮色自定义 + 设置菜单「消息渠道」
 
 - **高亮色**：「设置 → 外观」新增高亮色选择器（`<input type="color">` + #RRGGBB 回显 + 「恢复默认」），默认色沿用当前青色 `#0d9488`。配置键 `accent_color`（空串 = 回退主题默认，后端只接受 #RRGGBB），前端 `services/accentColor.ts` 派生 `--accent` / `--accent-rgb` / `--accent-hover` / `--accent-muted`，启动时按后端配置应用、改动即时生效。

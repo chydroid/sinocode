@@ -70,34 +70,50 @@ pub async fn send_text(kind: ChannelKind, webhook: &str, text: &str) -> Result<S
     Ok(format!("{}已发送", kind.label()))
 }
 
-/// 读取配置并向所有已启用的 Webhook 渠道群发文本；返回成功渠道数。
-pub async fn notify_enabled(config: &sinocode_core::config::SinoCodeConfig, text: &str) -> usize {
-    let general = &config.general;
-    let targets: [(ChannelKind, bool, &str); 3] = [
-        (
-            ChannelKind::DingTalk,
-            general.dingtalk_enabled,
-            &general.dingtalk_webhook,
-        ),
-        (
-            ChannelKind::WeCom,
-            general.wecom_enabled,
-            &general.wecom_webhook,
-        ),
-        (
-            ChannelKind::ClawBot,
-            general.clawbot_enabled,
-            &general.clawbot_webhook,
-        ),
-    ];
+/// 已启用渠道的发送目标（拥有 webhook 字符串，避免在 async 里持有配置读锁）。
+pub struct ChannelTarget {
+    pub kind: ChannelKind,
+    pub webhook: String,
+}
+
+impl ChannelTarget {
+    /// 从配置快照中提取启用的渠道；调用方 clone 后应释放配置锁再发送。
+    pub fn from_config(config: &sinocode_core::config::SinoCodeConfig) -> Vec<Self> {
+        let general = &config.general;
+        [
+            (
+                ChannelKind::DingTalk,
+                general.dingtalk_enabled,
+                &general.dingtalk_webhook,
+            ),
+            (
+                ChannelKind::WeCom,
+                general.wecom_enabled,
+                &general.wecom_webhook,
+            ),
+            (
+                ChannelKind::ClawBot,
+                general.clawbot_enabled,
+                &general.clawbot_webhook,
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, enabled, _)| *enabled)
+        .map(|(kind, _, webhook)| ChannelTarget {
+            kind,
+            webhook: webhook.clone(),
+        })
+        .collect()
+    }
+}
+
+/// 向已提取的目标群发文本；返回成功渠道数。
+pub async fn notify_targets(targets: Vec<ChannelTarget>, text: &str) -> usize {
     let mut sent = 0usize;
-    for (kind, enabled, webhook) in targets {
-        if !enabled {
-            continue;
-        }
-        match send_text(kind, webhook, text).await {
+    for target in targets {
+        match send_text(target.kind, &target.webhook, text).await {
             Ok(_) => sent += 1,
-            Err(e) => tracing::warn!("[message_channels] {} 发送失败: {e}", kind.label()),
+            Err(e) => tracing::warn!("[message_channels] {} 发送失败: {e}", target.kind.label()),
         }
     }
     sent

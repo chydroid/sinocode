@@ -71,6 +71,23 @@ fn clean(input: &str) -> String {
 
 const POLITE_PREFIXES: &[&str] = &["请帮我", "麻烦帮我", "帮我", "请", "麻烦", "帮忙"];
 
+/// 取首句：中句读立即断；英文 `. ! ?` 只在句末（后接空白或结尾）断，
+/// 否则 `v1.0.2 的构建失败` 会被截成 `v1`。
+fn first_sentence(input: &str) -> &str {
+    for (i, ch) in input.char_indices() {
+        if matches!(ch, '。' | '！' | '？' | '；' | ';' | '\n') {
+            return input[..i].trim();
+        }
+        if matches!(ch, '.' | '!' | '?') {
+            let after = &input[i + ch.len_utf8()..];
+            if after.is_empty() || after.chars().next().is_some_and(char::is_whitespace) {
+                return input[..i].trim();
+            }
+        }
+    }
+    input.trim()
+}
+
 /// 从用户输入推导当前任务的精简描述。
 ///
 /// 规则：控制字符清理 → 取第一句（中英文句末/换行）→ 去客套前缀 →
@@ -82,11 +99,7 @@ pub fn derive_task_title(input: &str) -> String {
     }
 
     // 首句：标点或换行后的一段就是当前任务，后面的约束/补充不进标题。
-    let first = cleaned
-        .split(['。', '！', '？', ';', '；', '.', '!', '?', '\n'])
-        .find(|part| !part.trim().is_empty())
-        .unwrap_or(&cleaned)
-        .trim();
+    let first = first_sentence(&cleaned);
 
     let mut text = first;
     for prefix in POLITE_PREFIXES {
@@ -154,6 +167,15 @@ mod tests {
         assert!(title.contains("review"));
         assert!(!title.chars().any(|c| c.is_control()));
         assert!(title_units(&title) <= MAX_TITLE_UNITS);
+    }
+
+    #[test]
+    fn version_numbers_are_not_cut_at_the_dot() {
+        let title = derive_task_title("帮我修复 v1.0.2 的构建失败问题");
+        assert!(
+            title.contains("v1.0.2"),
+            "版本号不应被句读规则切断: {title}"
+        );
     }
 
     #[test]

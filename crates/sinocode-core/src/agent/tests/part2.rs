@@ -7331,5 +7331,15 @@ async fn worktree_tools_enter_list_exit_restore_paths() {
         .unwrap();
     assert!(!bad.success, "路径穿越名称必须被拒绝");
 
+    // 残留的普通目录不能当 worktree 切入（否则会话会落进空目录）。
+    let stray = root.join(".sinocode").join("worktrees").join("stray");
+    std::fs::create_dir_all(&stray).unwrap();
+    let stray_result = agent
+        .execute_worktree_tool("enter_worktree", &serde_json::json!({"name": "stray"}))
+        .await
+        .unwrap();
+    assert!(!stray_result.success, "未注册的残留目录必须被拒绝");
+    assert!(agent.project_root() == &root, "失败不得改变当前项目根");
+
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -27,6 +27,9 @@ pub(crate) async fn message_channel_notify(
     state: State<'_, Arc<AppState>>,
     text: String,
 ) -> Result<usize, String> {
-    let config = state.config.read().await;
-    Ok(crate::message_channels::notify_enabled(&config, &text).await)
+    let targets = {
+        let config = state.config.read().await;
+        crate::message_channels::ChannelTarget::from_config(&config)
+    };
+    Ok(crate::message_channels::notify_targets(targets, &text).await)
 }

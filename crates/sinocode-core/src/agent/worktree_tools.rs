@@ -131,6 +131,28 @@ impl AgentLoop {
             .join(".sinocode")
             .join("worktrees")
             .join(&name);
+        if path.is_dir() {
+            // 目录存在 ≠ 已注册 worktree：失败残留的普通目录也会命中 is_dir()。
+            // 用 `git worktree list --porcelain` 校验注册状态，否则后续会把空目录
+            // 当成完整项目切入（read_file 全报不存在）。路径统一成斜杠比较。
+            let listed = git_output(&original_root, &["worktree", "list", "--porcelain"])
+                .await
+                .unwrap_or_default();
+            let wanted = path.to_string_lossy().replace('\\', "/");
+            let registered = listed.lines().any(|line| {
+                line.strip_prefix("worktree ")
+                    .is_some_and(|p| p.trim().replace('\\', "/") == wanted)
+            });
+            if !registered {
+                return Ok(ToolExecutionResult::failure(
+                    "enter_worktree",
+                    format!(
+                        "目录 {} 已存在但未注册为 git worktree（可能是上次创建失败的残留）；请清理后重试或换一个名称",
+                        path.display()
+                    ),
+                ));
+            }
+        }
         if !path.is_dir() {
             if let Err(parent) = std::fs::create_dir_all(path.parent().expect("worktree 有父目录"))
             {
