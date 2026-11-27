@@ -94,3 +94,29 @@ sinocode --mode rpc
 > （run_single）两条推理路径均已接入。REPL 的 `/capture` 读取本会话同类事件并
 > 展示（同时输出沙箱审计「检查 N 次、拦截 M 次」摘要），是该事件的生产消费点；
 > 普通 provider 不产生该事件，旧 JSONL 字节保持不变。
+
+---
+
+## 3. ask_user 交互与跨进程待回答投影
+
+`ask_user` 不引入新的协议事件：复用流式 `tool_call_started`（参数含
+`question` / `options` / `timeout_secs` / `ask_kind`）与 `tool_call_finished`。
+带 `timeout_secs` 的提问超时后，工具结果正文为稳定 JSON
+`{"pending":true,"callId":"…"}`，Agent 继续当前任务；用户稍后的回答作为
+带标记的 user 消息进入下一轮。
+
+- **GUI Tauri 命令** `submit_user_input(answer)` 把回答送入当前 Agent 的输入通道；
+  重开会话后没有存活通道时，前端改走 `send_message` 发送带
+  `[用户对之前超时的问题（call_id=…）的迟到回答]` 标记的消息。
+- **`get_session` 响应新增 `pendingQuestions`**（向后兼容，旧会话为空数组）：
+  `{call_id, question, options, kind, timeout_secs, state}`，`state` 取 `open`
+  或 `continued`。该字段由 `crate::agent::ask_user_projection::project_pending_questions`
+  从已持久化的消息流**纯函数折叠**得到，与 DSH 的 `userQuestions` Session
+  projection 同口径：等待状态与 deadline 不落盘，重开后 continued 问题仍可回答，
+  但不再有前台倒计时。
+- 前端 `AskUserCard` 的倒计时是客户端本地的绝对 deadline；`tool_call_finished`
+  成功不再等同于「已回答」，真正的已答状态由 UI 提交记录驱动。
+
+> 边界：stdio RPC / HTTP SSE 不含 ask_user 专用端点；`pendingQuestions` 仅由
+> GUI 的 `get_session` 命令暴露。库嵌入侧可调用
+> `AgentLoop::pending_questions()` 读取同一投影。

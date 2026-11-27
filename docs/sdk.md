@@ -144,3 +144,20 @@ Pi 提供 `createAgentSession()` / `AgentSession` / `RpcClient` 的 TS SDK、
 若要做，建议顺序：① 先把 `EngineSpec` + `HeadlessEvent` 固化成公开 API 并有快照测试
 （本轮已补文档与快照）；② 抽 `sinocode-sdk` crate 包装装配；③ 再谈跨语言绑定。
 不建议在 API 尚未稳定前发布 SDK 包。
+
+---
+
+## 6. timed ask_user 的会话投影（库嵌入）
+
+`AgentLoop` 暴露两个只读/恢复 API，供宿主按 DSH `userQuestions` 的口径重建
+跨进程待回答问题：
+
+- `AgentLoop::pending_questions() -> Vec<PendingQuestion>`：从当前 `messages`
+  纯函数折叠出仍可回答的 timed `ask_user` 调用（call_id / 问题 / 选项 /
+  `timeout_secs` / `open|continued`）。
+- `AgentLoop::restore_pending_questions(&[PendingQuestion])`：会话恢复后把最后
+  一个 `continued` 问题挂回迟到回答通道；`Session::from_data` 已自动调用它。
+
+等待状态与 deadline 不进入 `AgentLoopState` / `SessionData` 的序列化字节，
+因此该能力的跨进程恢复只依赖已有的消息历史，旧会话文件零迁移。契约与
+GUI `get_session.pendingQuestions` 字段见 [rpc.md](rpc.md) §3。

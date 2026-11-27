@@ -26,6 +26,13 @@
 
 ## [1.0.602] — 2026-11-27
 
+### 改进：timed ask_user 跨进程投影与倒计时
+
+- **跨进程恢复**：新增 `agent::ask_user_projection` 纯函数投影，从已持久化的消息流折叠出仍可回答的 timed `ask_user` 问题（`open` / `continued`），与 DSH 的 `userQuestions` Session projection 同口径。等待状态与 deadline 不落盘，旧会话零迁移。`Session::from_data` 自动把 continued 问题挂回迟到回答通道；`get_session` 新增 `pendingQuestions` 字段，重开会话后仍可回答。
+- **前端倒计时**：`AskUserCard` 以绝对 deadline 驱动本地倒计时（秒级刷新），超时后显示「已继续工作，仍可回答」而非误标为已回答；跨进程投影出的卡片保留可回答性。回答 resumed 问题时前端回退到带 call_id 标记的新一轮消息，避免丢答。
+- **对称输出控制**：模型侧 `terminal_send` 新增 `include_in_context`（默认 true），false 时输出留在终端 scrollback 而只给模型极简回执，对齐用户侧 `!!@` 语义。
+- **复核再修**：worktree 注册路径比较改为大小写/相对路径不敏感的归一化；`worktree_list` 只列出真正注册的工作树；任务标题修复版本号/混排空格下的过度截断并恢复换行断句；PTY DSR 轮询改为 10ms×20 且逐条应答；Webhook 群发改为后台任务，不再串行阻塞 GUI 事件循环。
+
 ### 改进：仓库体积闸门阈值由 50 GB 放宽到 80 GB
 
 - **背景**：上一版发布构建后仓库体积 69.23 GB 超 50 GB 阈值，脚本按档位清理了 incremental + debug 共 30.52 GB。代价是随后的构建退化为全量编译（1 小时量级）。当前开发机空间充裕，无谓的缓存清理比保留缓存更昂贵。
