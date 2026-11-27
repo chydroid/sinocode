@@ -8,7 +8,7 @@
 //   热切换）+ 后端 set_config("gui_hotkeys")（跨机迁移，随 config.toml）。
 // - 「恢复默认」一键清空全部自定义。
 
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { FiX, FiAlertCircle, FiRefreshCw } from "react-icons/fi";
 import { toast } from "./Toast";
 import {
@@ -49,6 +49,13 @@ export function HotkeysPanel({ initialBindings, onPersist }: HotkeysPanelProps) 
   const [recording, setRecording] = useState<string | null>(null);
   const [conflictIds, setConflictIds] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState("");
+  // 录制态的 window keydown 监听器在 recording 变化时重新挂载，
+  // 此时若用函数式 setBindings(prev => ...) 会读到上一次挂载时的闭包值；
+  // 用 ref 持有最新 bindings 才能让 Backspace 删除与重新绑定基于最新状态。
+  const bindingsRef = useRef(bindings);
+  bindingsRef.current = bindings;
+  const onPersistRef = useRef(onPersist);
+  onPersistRef.current = onPersist;
 
   const conflicts = useMemo(() => findConflicts(bindings), [bindings]);
   useEffect(() => {
@@ -71,10 +78,10 @@ export function HotkeysPanel({ initialBindings, onPersist }: HotkeysPanelProps) 
       if (e.key === "Backspace") {
         // 删除该 action 的绑定（录制态本身也是输入，需同步清 localStorage，
         // 否则下次打开设置页时 loadHotkeys 会把旧绑定读回来）
-        const next0: HotkeyBindings = { ...bindings };
+        const next0: HotkeyBindings = { ...bindingsRef.current };
         delete next0[id];
         commitHotkeyBindings(next0);
-        onPersist?.(next0);
+        onPersistRef.current?.(next0);
         setBindings(next0);
         setRecording(null);
         return;
@@ -84,9 +91,9 @@ export function HotkeysPanel({ initialBindings, onPersist }: HotkeysPanelProps) 
         toast("warning", "无效的组合键：至少需要包含 Ctrl/Cmd/Alt 修饰键");
         return;
       }
-      const nextRec: HotkeyBindings = { ...bindings, [id]: chord };
+      const nextRec: HotkeyBindings = { ...bindingsRef.current, [id]: chord };
       commitHotkeyBindings(nextRec);
-      onPersist?.(nextRec);
+      onPersistRef.current?.(nextRec);
       setBindings(nextRec);
       setRecording(null);
     };
