@@ -21,6 +21,28 @@ use sinocode_tools::error::ToolResult;
 use sinocode_tools::types::ToolExecutionResult;
 use std::path::{Path, PathBuf};
 
+/// 把 worktree 路径归一到可比较形式：相对路径按进程 cwd 展开，canonicalize
+/// 去掉 `.` / `..` 与 Windows `\\?\` 前缀；Windows 盘符大小写不敏感。
+///
+/// `git worktree list` 输出绝对路径且盘符大小写由 git 决定，而 `project_root`
+/// 可能来自配置（小写盘符）或 GUI 默认值（相对路径 `"."`）。逐字比较会把已
+/// 注册的工作树误判成「未注册残留目录」，这里统一口径。
+fn normalized_worktree_path(path: &Path) -> String {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let canonical = std::fs::canonicalize(&absolute).unwrap_or(absolute);
+    let raw = canonical.to_string_lossy().replace('\\', "/");
+    let trimmed = raw.strip_prefix("//?/").unwrap_or(&raw);
+    if cfg!(windows) {
+        trimmed.to_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// 当前会话的工作树驻留状态。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct WorktreeSession {
@@ -138,13 +160,10 @@ impl AgentLoop {
             let listed = git_output(&original_root, &["worktree", "list", "--porcelain"])
                 .await
                 .unwrap_or_default();
-            let raw = path.to_string_lossy().replace('\\', "/");
-            // Windows canonicalize 可能给 \\?\ 前缀（这里已换成 //?/），
-            // git worktree list 输出的是普通盘符路径，比较前必须去掉。
-            let wanted = raw.strip_prefix("//?/").unwrap_or(&raw).to_string();
+            let wanted = normalized_worktree_path(&path);
             let registered = listed.lines().any(|line| {
                 line.strip_prefix("worktree ")
-                    .is_some_and(|p| p.trim().replace('\\', "/") == wanted)
+                    .is_some_and(|p| normalized_worktree_path(Path::new(p.trim())) == wanted)
             });
             if !registered {
                 return Ok(ToolExecutionResult::failure(
@@ -243,18 +262,26 @@ impl AgentLoop {
             .map(|s| s.original_root.clone())
             .unwrap_or_else(|| self.project_root.clone());
         let mut paths = Vec::new();
+        let mut normalized_paths = Vec::new();
         if let Ok(list) = git_output(&root, &["worktree", "list", "--porcelain"]).await {
             for line in list.lines() {
                 if let Some(path) = line.strip_prefix("worktree ") {
-                    paths.push(path.trim().to_string());
+                    let p = path.trim();
+                    normalized_paths.push(normalized_worktree_path(Path::new(p)));
+                    paths.push(p.to_string());
                 }
             }
         }
-        // /batch 留下来的工作树同样列出（git worktree list 已包含它们，去重即可）。
+        // 只列出真正注册的工作树：失败残留的普通目录不能被当作可用工作树展示
+        // （enter_worktree 也会拒绝它们，两处口径必须一致）。
         let pool = root.join(".sinocode").join("worktrees");
         if let Ok(entries) = std::fs::read_dir(&pool) {
             for entry in entries.flatten() {
                 if entry.path().is_dir() {
+                    let candidate = normalized_worktree_path(&entry.path());
+                    if !normalized_paths.contains(&candidate) {
+                        continue;
+                    }
                     let p = entry.path().to_string_lossy().to_string();
                     if !paths.contains(&p) {
                         paths.push(p);
@@ -272,14 +299,15 @@ impl AgentLoop {
         let active = self
             .worktree
             .as_ref()
-            .map(|s| s.path.to_string_lossy().to_string());
+            .map(|s| normalized_worktree_path(&s.path));
         let mut text = format!("已登记 {} 个工作树：\n", paths.len());
         for path in &paths {
-            let marker = if active.as_deref() == Some(path.as_str()) {
-                " [当前会话]"
-            } else {
-                ""
-            };
+            let marker =
+                if active.as_deref() == Some(normalized_worktree_path(Path::new(path)).as_str()) {
+                    " [当前会话]"
+                } else {
+                    ""
+                };
             text.push_str(&format!("- {path}{marker}\n"));
         }
         Ok(ToolExecutionResult::success("worktree_list", text)

@@ -111,14 +111,20 @@ impl ChannelTarget {
     }
 }
 
-/// 向已提取的目标群发文本；返回成功渠道数。
-pub async fn notify_targets(targets: Vec<ChannelTarget>, text: &str) -> usize {
-    let mut sent = 0usize;
+/// 向已提取的目标群发文本；**不阻塞调用方**，返回已排队的发送数。
+///
+/// 串行 `await` 会让三条 webhook 各自用满 10s 超时，直接卡住 GUI 事件排空
+/// 循环（完成通知就发在这一路径上）。这里把每条发送交给运行时后台任务，
+/// 单条仍有 10s 总超时兜底；调用方无需等待，事件循环只承担一次 spawn 开销。
+pub fn notify_targets(targets: Vec<ChannelTarget>, text: &str) -> usize {
+    let scheduled = targets.len();
     for target in targets {
-        match send_text(target.kind, &target.webhook, text).await {
-            Ok(_) => sent += 1,
-            Err(e) => tracing::warn!("[message_channels] {} 发送失败: {e}", target.kind.label()),
-        }
+        let text = text.to_string();
+        tokio::spawn(async move {
+            if let Err(e) = send_text(target.kind, &target.webhook, &text).await {
+                tracing::warn!("[message_channels] {} 发送失败: {e}", target.kind.label());
+            }
+        });
     }
-    sent
+    scheduled
 }

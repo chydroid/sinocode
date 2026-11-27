@@ -53,6 +53,16 @@ fn clean(input: &str) -> String {
             }
             continue;
         }
+        // 换行是句子边界（取首句规则），保留为句读符号；在 first_sentence
+        // 处被截断，不会出现在最终标题里。其余控制字符（含 \r）一律丢弃。
+        if ch == '\n' {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push('。');
+            continue;
+        }
         if ch.is_control() {
             continue;
         }
@@ -124,11 +134,23 @@ pub fn derive_task_title(input: &str) -> String {
         out.push(ch);
         used += units;
     }
-    // 英文/混合文本不要在单词中间截断：回退到最后一个空格（中文无空格，不受影响）。
+    // 英文/混合文本不要在**单词中间**截断：只有截断处两侧都是 ASCII 单词字符
+    // 时才回退到上一个空格。中文按显示单元逐字截断即可；此前无条件 rfind(' ')
+    // 会把「修复 v1.0.2 的构建失败问题」砍成「修复 v1.0.2」，丢掉真正的任务描述。
     if hit_limit && out.contains(' ') {
-        if let Some(pos) = out.rfind(' ') {
-            if pos > 0 {
-                out.truncate(pos);
+        let cut_inside_ascii_word = text
+            .chars()
+            .nth(out.chars().count())
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+            && out
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        if cut_inside_ascii_word {
+            if let Some(pos) = out.rfind(' ') {
+                if pos > 0 {
+                    out.truncate(pos);
+                }
             }
         }
     }
@@ -176,6 +198,18 @@ mod tests {
             title.contains("v1.0.2"),
             "版本号不应被句读规则切断: {title}"
         );
+        // 不能因为混排空格就回退到「修复 v1.0.2」，丢掉真正的任务描述。
+        assert!(
+            title.contains("构建失败"),
+            "混排标题不应在 ASCII 单词边界被过度截断: {title}"
+        );
+    }
+
+    #[test]
+    fn newline_breaks_first_sentence() {
+        let title = derive_task_title("修复登录崩溃\n补充回归测试");
+        assert_eq!(title, "修复登录崩溃");
+        assert!(!title.contains("补充"));
     }
 
     #[test]

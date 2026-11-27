@@ -160,16 +160,33 @@ impl TerminalRegistry {
         // 应答就会卡在提示符前。这里自动回一个固定位置，首批输出才可用。
         // 最多等 500ms，Poll 到 DSR 就应答；单次 60ms 固定 sleep 在慢机器上
         // 经常早于 cmd 启动，导致应答错过、首批输出永远等不到。
-        for _ in 0..10 {
-            std::thread::sleep(std::time::Duration::from_millis(50));
+        // 10ms 粒度轮询 20 次（总 200ms）：比原先单次 60ms 更能覆盖慢机器上的
+        // cmd 启动，又不会像 500ms 版本那样久占全局 terminals 锁。逐个应答本
+        // 窗口内出现的每一条 DSR（cmd 或提示工具可能发多次），避免只回一次后
+        // 后续查询继续卡住提示符。
+        let mut answered = 0usize;
+        let mut grace_after_answer = 0u8;
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
             let boot_bytes: Vec<u8> = {
                 let queue = scrollback.lock().unwrap_or_else(|e| e.into_inner());
                 queue.iter().copied().collect()
             };
-            if String::from_utf8_lossy(&boot_bytes).contains("\x1b[6n") {
+            let dsr_count = String::from_utf8_lossy(&boot_bytes)
+                .matches("\x1b[6n")
+                .count();
+            while answered < dsr_count {
                 let _ = writer.write_all(b"\x1b[1;1R");
+                answered += 1;
+            }
+            if answered > 0 {
                 let _ = writer.flush();
-                break;
+                // 回答后再留 30ms 收集紧随其后的第二条 DSR，然后提前退出，
+                // 避免每次 open 都固定占用 200ms 全局锁。
+                grace_after_answer += 1;
+                if grace_after_answer >= 3 {
+                    break;
+                }
             }
         }
 

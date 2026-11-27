@@ -74,5 +74,5 @@ pub(crate) async fn message_channel_notify(
         let config = state.config.read().await;
         crate::message_channels::ChannelTarget::from_config(&config)
     };
-    Ok(crate::message_channels::notify_targets(targets, &text).await)
+    Ok(crate::message_channels::notify_targets(targets, &text))
 }

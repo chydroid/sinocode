@@ -1318,11 +1318,11 @@ pub(crate) async fn send_message(
                                             let cfg = ec_state.config.read().await;
                                             crate::message_channels::ChannelTarget::from_config(&cfg)
                                         };
+                                        // 后台发送：单条 10s 超时不会卡住事件排空循环。
                                         let _ = crate::message_channels::notify_targets(
                                             targets,
                                             "SinoCode 任务已完成",
-                                        )
-                                        .await;
+                                        );
                                     }
                                     // v1.0.202：事件数据构造提取为 build_agent_event_data，
                                     // 与排空模式共用，避免两处构造逻辑漂移（排空模式曾因此
