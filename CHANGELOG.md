@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [1.0.601] — 2026-11-27
+
 ### 改进：CLI 默认入口改为 TUI，`--repl` 显式进入经典 REPL；TUI/REPL/GUI 会话历史按项目分组
 
 - **CLI 默认入口**：`sinocode` 不带参数（stdin 为终端）时直接进入 TUI，`--tui` 保持显式语义不变；`--repl` 显式进入经典 REPL，stdin 为管道/重定向时自动回退 REPL（脚本输入依赖行读取），避免默认 TUI 误吞管道输入。同步更新 `--help`、`/help` 文案与 README（中英）。
@@ -21,6 +23,7 @@
 - **不丢消息的两个竞态窗口**：① 插话落在最后一次迭代边界之后——core 已不会再进入新迭代消费它，留在队列里无人问津；② 用户按 Esc 停止本轮——直接取消，同样没有下一个消费点。两处在 `MessagesSynced`（core 在所有退出路径含取消之后只发一次，且是唯一「不会随后被整体替换冲掉」的时机）统一收口：取出残留的 `UserMessage` 来源，历史里没有的按原话补成普通 user 消息；`SystemNotification` 来源留在队列等下一个安全点。停止路径同时立即保住本端回显。
 - **`/hotkeys` 可查**：插话是 chord，不适用「动作 → 绑定」一对多建模，故不进键位表，但追加到语义锚段落（含「有选区时 Ctrl+X 仍是剪切」「中间按其它键取消」两条边界），避免「Ctrl+S 会发送」成为唯一可知事实。
 - **验证**：`cargo fmt --all -- --check`、`cargo clippy -p sinocode-cli -p sinocode-core --all-targets -D warnings`（零告警）、`cargo test -p sinocode-cli`（597 通过 / 1 ignored）、`cargo test -p sinocode-core`（2542 + 62 + 14 + 5 + 1 + 3 全通过）、GUI `ChatPanel.steer.test.tsx`（3 通过）均通过。新增测试 12 项：core 的解析往返/含换行/`(紧急)` 前缀/拒绝误判 4 项；TUI 的和弦入队、空闲退化、有选区剪切优先、前缀态被其它键撤销、斜杠命令不插话、展示下标不移位、停止保留未消费插话、系统通知留队列、`MessagesSynced` 只补未消费项、渲染可见性与协议文本不泄漏 2 项、**端到端经真实引擎在工具边界消费**（断言带注入标记且可还原原话）。
+
 ### 文案：启动欢迎页副标语简化为「懂你的编码伙伴」
 
 - TUI / REPL 启动动画与静态欢迎页共用的副标语（`crates/sinocode-cli/src/pixel_logo.rs::TAGLINE_SUB`）由「快 · 稳 · 懂你的编码伙伴」改为「懂你的编码伙伴」；主标语「快 · 稳 · 强」与窄终端退化文案不变。同步更新欢迎页快照断言（`tui/render_tests.rs`）。
