@@ -5,6 +5,7 @@
 - 根因：消息渠道新增的 `dingtalk-stream` 依赖 `reqwest 0.13` 默认 TLS（`default-tls → rustls → aws-lc-rs → aws-lc-sys`）；本项目 Windows 发布走 `x86_64-pc-windows-gnu`，而本机 MinGW 工具链的 winpthreads 不提供 `nanosleep` 符号，`aws-lc-sys` 的 `thread_pthread.c` 在 X86_64 分支直接调用它，链接期报 `undefined symbol: nanosleep64`，GUI/NSIS 打包无法产出安装包。
 - 修法：按仓库已有的 `tao-patched` 先例，在 `third_party/dingtalk-stream-patched` 本地补丁中将该 `reqwest` 改为 `rustls-no-provider` + 直接 `rustls(ring)`，与项目其余 `reqwest 0.12` 的 `rustls-tls(ring)` 一致；根 `Cargo.toml` 新增 `[patch.crates-io] dingtalk-stream`，补丁说明见 `third_party/dingtalk-stream-patched/SinoCode-PATCH.diff`。
 - 验证：`cargo metadata --locked` 解析后 `Cargo.lock` 不再含 `aws-lc`；完整验证序列与 GUI typecheck/test/e2e 均通过；`.sinocode/nsis_build.ps1` 真实 GNU 构建成功产出 `SinoCode_1.0.603_x64-setup.exe`，证明链接错误已消除。
+- 发布修订：首次发布脚本的 `Get-ChangedPaths` 用默认 `git status --porcelain`（untracked=normal），只报告未跟踪目录本身，而暂存阶段又只收 leaf 文件，导致 `v1.0.603` 首个 tag 漏掉整个本地补丁目录、源码包无法构建。已改为显式 `-uall`，并把 28 个补丁文件 + 脚本修复补进 `release v1.0.603` 提交、前移 tag 与 Gitee release 的 `target_commitish`；历史 release 与全部附件均保留。新克隆 `v1.0.603` 后 `cargo metadata --locked` 已通过。
 
 ### 修复：GUI 会话「验证型空转」（17:17–17:43 共 208 次工具调用、73 次 git status、0 次写入）
 
