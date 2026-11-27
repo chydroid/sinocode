@@ -1,0 +1,188 @@
+// =============================================================================
+// SinoCode 设置页 - 消息渠道
+// =============================================================================
+// 飞书用独立 SDK 长连接（沿用原配置面板）；钉钉 / 企业微信 / 微信 ClawBot
+// 用群机器人 Webhook，配置最少、无需公网回调。每个渠道独立启用与测试。
+// =============================================================================
+
+import { useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import type { AppConfig } from "../types";
+import { useI18n, type TranslationKey } from "../i18n";
+import { toast } from "./Toast";
+import FeishuSettingsSection from "./FeishuSettingsSection";
+
+interface Props {
+  config: AppConfig | null;
+  onFieldChange: (key: string, value: string | boolean | number) => void;
+  onSave: () => Promise<void>;
+}
+
+type ChannelId = "feishu" | "dingtalk" | "wecom" | "clawbot";
+
+const WEBHOOK_CHANNELS: Array<{
+  id: Exclude<ChannelId, "feishu">;
+  nameKey: TranslationKey;
+  descKey: TranslationKey;
+  enabledKey: keyof AppConfig;
+  webhookKey: keyof AppConfig;
+}> = [
+  {
+    id: "dingtalk",
+    nameKey: "settings.channels.dingtalk_name",
+    descKey: "settings.channels.dingtalk_desc",
+    enabledKey: "dingtalk_enabled",
+    webhookKey: "dingtalk_webhook",
+  },
+  {
+    id: "wecom",
+    nameKey: "settings.channels.wecom_name",
+    descKey: "settings.channels.wecom_desc",
+    enabledKey: "wecom_enabled",
+    webhookKey: "wecom_webhook",
+  },
+  {
+    id: "clawbot",
+    nameKey: "settings.channels.clawbot_name",
+    descKey: "settings.channels.clawbot_desc",
+    enabledKey: "clawbot_enabled",
+    webhookKey: "clawbot_webhook",
+  },
+];
+
+export default function MessageChannelsSettingsSection({ config, onFieldChange, onSave }: Props) {
+  const { t } = useI18n();
+  const [active, setActive] = useState<ChannelId | null>(null);
+  const [testing, setTesting] = useState<string | null>(null);
+
+  const testWebhook = async (id: Exclude<ChannelId, "feishu">) => {
+    const item = WEBHOOK_CHANNELS.find((c) => c.id === id)!;
+    const webhook = String(config?.[item.webhookKey] ?? "");
+    if (!webhook.trim()) {
+      toast("error", t("settings.channels.webhook_required"), 4000);
+      return;
+    }
+    setTesting(id);
+    try {
+      const result = await invoke<string>("message_channel_test", {
+        channel: id,
+        webhook,
+        probeText: `SinoCode 渠道测试 - ${new Date().toLocaleString()}`,
+      });
+      toast("success", `${t("settings.channels.test_ok")}: ${result}`, 5000);
+      await onSave();
+    } catch (err) {
+      toast("error", `${t("settings.channels.test")}: ${err}`, 6000);
+    } finally {
+      setTesting(null);
+    }
+  };
+
+  if (active === "feishu") {
+    return (
+      <div className="space-y-3">
+        <button
+          type="button"
+          onClick={() => setActive(null)}
+          className="text-xs text-accent hover:underline"
+        >
+          ← {t("settings.channels.back")}
+        </button>
+        <FeishuSettingsSection config={config} onFieldChange={onFieldChange} onSave={onSave} />
+      </div>
+    );
+  }
+
+  const webhookChannel = WEBHOOK_CHANNELS.find((c) => c.id === active);
+
+  return (
+    <div className="space-y-4">
+      <p className="text-sm text-text-secondary">{t("settings.channels.desc")}</p>
+
+      <div className="space-y-3">
+        <div className="flex items-center justify-between gap-3 p-3 rounded-lg border border-border bg-surface">
+          <div className="flex items-start gap-3">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-accent/15 text-accent font-semibold">
+              飞
+            </span>
+            <div>
+              <div className="text-sm font-medium text-text">{t("settings.channels.feishu_name")}</div>
+              <div className="text-xs text-text-tertiary">{t("settings.channels.feishu_desc")}</div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActive("feishu")}
+            className="px-3 py-1.5 text-xs rounded bg-accent/20 text-accent hover:bg-accent/30 transition-colors"
+          >
+            {t("settings.channels.config")}
+          </button>
+        </div>
+
+        {WEBHOOK_CHANNELS.map((item) => (
+          <div
+            key={item.id}
+            className="flex items-center justify-between gap-3 p-3 rounded-lg border border-border bg-surface"
+          >
+            <div className="flex items-start gap-3">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-accent/15 text-accent font-semibold">
+                {item.id === "dingtalk" ? "钉" : item.id === "wecom" ? "企" : "微"}
+              </span>
+              <div>
+                <div className="text-sm font-medium text-text">{t(item.nameKey)}</div>
+                <div className="text-xs text-text-tertiary">{t(item.descKey)}</div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActive(item.id)}
+              className="px-3 py-1.5 text-xs rounded bg-accent/20 text-accent hover:bg-accent/30 transition-colors"
+            >
+              {t("settings.channels.config")}
+            </button>
+          </div>
+        ))}
+      </div>
+
+      {webhookChannel && (
+        <div className="space-y-4 p-4 rounded-lg border border-accent/30 bg-accent/5">
+          <button
+            type="button"
+            onClick={() => setActive(null)}
+            className="text-xs text-accent hover:underline"
+          >
+            ← {t("settings.channels.back")}
+          </button>
+          <h4 className="text-sm font-medium text-text">{t(webhookChannel.nameKey)}</h4>
+          <label className="flex items-center gap-2 text-sm text-text">
+            <input
+              type="checkbox"
+              checked={Boolean(config?.[webhookChannel.enabledKey])}
+              onChange={(e) => onFieldChange(webhookChannel.enabledKey, e.target.checked)}
+            />
+            {t("settings.channels.enabled")}
+          </label>
+          <label className="block space-y-1.5">
+            <span className="text-sm text-text">{t("settings.channels.webhook")}</span>
+            <input
+              type="url"
+              value={String(config?.[webhookChannel.webhookKey] ?? "")}
+              onChange={(e) => onFieldChange(webhookChannel.webhookKey, e.target.value)}
+              placeholder="https://..."
+              className="input w-full"
+            />
+            <span className="block text-xs text-text-tertiary">{t("settings.channels.webhook_hint")}</span>
+          </label>
+          <button
+            type="button"
+            disabled={testing !== null}
+            onClick={() => void testWebhook(webhookChannel.id)}
+            className="px-3 py-1.5 text-xs rounded bg-accent text-white hover:bg-accent-hover transition-colors disabled:opacity-50"
+          >
+            {testing === webhookChannel.id ? t("settings.feishu.testing") : t("settings.channels.test")}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

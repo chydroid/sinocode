@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+### GUI：外观高亮色自定义 + 设置菜单「消息渠道」
+
+- **高亮色**：「设置 → 外观」新增高亮色选择器（`<input type="color">` + #RRGGBB 回显 + 「恢复默认」），默认色沿用当前青色 `#0d9488`。配置键 `accent_color`（空串 = 回退主题默认，后端只接受 #RRGGBB），前端 `services/accentColor.ts` 派生 `--accent` / `--accent-rgb` / `--accent-hover` / `--accent-muted`，启动时按后端配置应用、改动即时生效。
+- **消息渠道**：设置菜单「飞书通知」改为「消息渠道」，新增钉钉机器人 / 企业微信机器人 / 微信 ClawBot 三个 Webhook 渠道卡片与独立配置面板（启用开关 + Webhook 地址 + 测试连接）。飞书沿用原 SDK 长连接面板。后端 `message_channels.rs` 用统一 text 消息体发送，任务完成事件触发已启用渠道群发；Webhook 仅接受 HTTPS（本地回环除外）。
+- **验证**：`cargo check -p sinocode-gui --all-targets` 通过、`cargo fmt --all --check` 通过、`accentColor.test.ts` 3 passed；GUI typecheck 仍被同事未提交的 hotkeys 改动阻塞（3 个未使用变量错误，与本改动无关）。
+
 ## [1.0.602] — 2026-11-27
 
 ### 改进：仓库体积闸门阈值由 50 GB 放宽到 80 GB

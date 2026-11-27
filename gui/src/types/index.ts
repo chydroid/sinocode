@@ -95,12 +95,25 @@ export interface AppConfig {
   reasoning_preview_len?: number;
   /** 任务完成后自动折叠本轮执行过程（仅保留任务完成总结），默认关闭 */
   collapse_completed_process?: boolean;
+  /** 自定义高亮色（#RRGGBB）；空串表示默认青色 #0d9488 */
+  accent_color?: string;
+  /** 聊天发送键：enter = Enter 发送、Shift+Enter 换行（默认）；ctrl_enter = Ctrl/Cmd+Enter 发送、Enter 换行 */
+  send_enter_mode?: "enter" | "ctrl_enter";
+  /** GUI 自定义快捷键：action id → 组合键字符串（如 "Ctrl+Shift+P"）；空串/缺省 = 未设置 */
+  gui_hotkeys?: Record<string, string>;
   // R-v1.0.309: 飞书双向通知
   feishu_enabled?: boolean;
   feishu_app_id?: string;
   feishu_app_secret?: string;
   feishu_target_open_id?: string;
   feishu_timeout_minutes?: number;
+  // 消息渠道（Webhook 机器人）
+  dingtalk_enabled?: boolean;
+  dingtalk_webhook?: string;
+  wecom_enabled?: boolean;
+  wecom_webhook?: string;
+  clawbot_enabled?: boolean;
+  clawbot_webhook?: string;
 }
 
 // 工具信息

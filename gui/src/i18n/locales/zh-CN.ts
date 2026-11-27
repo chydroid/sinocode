@@ -4,6 +4,8 @@ const zhCN = {
   "chat.title": "AI 助手",
   "chat.placeholder": "向 AI 助手提问",
   "chat.send.hint": "Ctrl+Enter 发送消息",
+  "chat.send.hint_enter": "Enter 发送消息，Shift+Enter 换行",
+  "chat.send.hint_ctrl_enter": "Ctrl+Enter 发送消息，Enter 换行",
   "chat.thinking": "思考中...",
   "chat.review.running": "正在自动审查：{dimension}（第 {index} 项），完成后自动结束…",
   "chat.new_session": "新对话",
@@ -92,6 +94,26 @@ const zhCN = {
   "chat.compact.requested": "正在压缩上下文...",
 
   // R-v1.0.309: 飞书双向通知
+  // 消息渠道
+  "settings.channels.title": "消息渠道",
+  "settings.channels.desc": "外部消息将由本机 AI 执行并回复。",
+  "settings.channels.feishu_name": "飞书机器人",
+  "settings.channels.feishu_desc": "注册飞书应用以通过飞书接收和回复消息。",
+  "settings.channels.dingtalk_name": "钉钉机器人",
+  "settings.channels.dingtalk_desc": "注册钉钉企业内部应用，通过 Stream 模式接收和回复消息。",
+  "settings.channels.wecom_name": "企业微信机器人",
+  "settings.channels.wecom_desc": "独立扫码绑定企业微信 AIBot，以接收和回复消息。",
+  "settings.channels.clawbot_name": "微信 ClawBot",
+  "settings.channels.clawbot_desc": "扫码授权微信 ClawBot 以接收和回复消息。",
+  "settings.channels.config": "配置",
+  "settings.channels.back": "返回列表",
+  "settings.channels.enabled": "启用该渠道",
+  "settings.channels.webhook": "Webhook 地址",
+  "settings.channels.webhook_hint": "群机器人 Webhook（HTTPS）；留空即不发送。",
+  "settings.channels.webhook_required": "请先填写 Webhook 地址",
+  "settings.channels.test": "测试连接",
+  "settings.channels.test_ok": "测试成功",
+
   "settings.feishu.title": "飞书双向通知",
   "settings.feishu.enabled": "启用飞书通知",
   "settings.feishu.enabled_desc": "Agent 完成任务或 ask_user 等待超时 30 分钟时发送飞书消息",
@@ -232,9 +254,10 @@ const zhCN = {
   "settings.tab.hooks": "Hooks",
   "settings.tab.server": "服务器",
   "settings.tab.appearance": "外观",
+  "settings.tab.shortcuts": "快捷键",
   "settings.tab.project": "项目",
   "settings.tab.update": "更新",
-  "settings.tab.feishu": "飞书通知",
+  "settings.tab.channels": "消息渠道",
   "settings.tab.environment": "环境变量",
 
   // Settings - Agent 行为
@@ -250,6 +273,9 @@ const zhCN = {
   // Settings - 外观
   "settings.appearance.theme": "主题",
   "settings.appearance.theme_desc": "应用界面主题",
+  "settings.appearance.accent": "高亮色",
+  "settings.appearance.accent_desc": "自定义按钮、链接与选中态的强调色；留空或点「恢复默认」使用内置青色 #0d9488",
+  "settings.appearance.accent_reset": "恢复默认",
   "settings.appearance.language": "语言",
   "settings.appearance.language_desc": "应用界面语言",
   "settings.appearance.reasoning_preview_len": "思考折叠预览字符数",

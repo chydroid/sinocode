@@ -6,6 +6,8 @@ const en: TranslationDict = {
   "chat.title": "AI Assistant",
   "chat.placeholder": "Ask the AI assistant",
   "chat.send.hint": "Ctrl+Enter to send",
+  "chat.send.hint_enter": "Enter to send, Shift+Enter for new line",
+  "chat.send.hint_ctrl_enter": "Ctrl+Enter to send, Enter for new line",
   "chat.thinking": "Thinking...",
   "chat.review.running": "Auto-reviewing: {dimension} ({index}). Finishing soon...",
   "chat.new_session": "New Chat",
@@ -94,6 +96,26 @@ const en: TranslationDict = {
   "chat.compact.requested": "Compacting context...",
 
   // R-v1.0.309: Feishu two-way notification
+  // Message channels
+  "settings.channels.title": "Message Channels",
+  "settings.channels.desc": "External messages are handled and answered by the local AI.",
+  "settings.channels.feishu_name": "Feishu Bot",
+  "settings.channels.feishu_desc": "Register a Feishu app to receive and reply to messages.",
+  "settings.channels.dingtalk_name": "DingTalk Bot",
+  "settings.channels.dingtalk_desc": "Register an internal DingTalk app; receive and reply via Stream mode.",
+  "settings.channels.wecom_name": "WeCom Bot",
+  "settings.channels.wecom_desc": "Bind a WeCom AIBot by QR code to receive and reply to messages.",
+  "settings.channels.clawbot_name": "WeChat ClawBot",
+  "settings.channels.clawbot_desc": "Authorize WeChat ClawBot by QR code to receive and reply to messages.",
+  "settings.channels.config": "Configure",
+  "settings.channels.back": "Back to list",
+  "settings.channels.enabled": "Enable this channel",
+  "settings.channels.webhook": "Webhook URL",
+  "settings.channels.webhook_hint": "Group bot webhook (HTTPS); leave empty to disable sending.",
+  "settings.channels.webhook_required": "Enter a webhook URL first",
+  "settings.channels.test": "Test connection",
+  "settings.channels.test_ok": "Test succeeded",
+
   "settings.feishu.title": "Feishu Two-way Notifications",
   "settings.feishu.enabled": "Enable Feishu notifications",
   "settings.feishu.enabled_desc": "Send Feishu messages when Agent finishes a task or ask_user waits > 30 minutes",
@@ -233,9 +255,10 @@ const en: TranslationDict = {
   "settings.tab.hooks": "Hooks",
   "settings.tab.server": "Server",
   "settings.tab.appearance": "Appearance",
+  "settings.tab.shortcuts": "Shortcuts",
   "settings.tab.project": "Project",
   "settings.tab.update": "Update",
-  "settings.tab.feishu": "Feishu Notifications",
+  "settings.tab.channels": "Message Channels",
   "settings.tab.environment": "Environment",
 
   // Settings - Agent behavior
@@ -251,6 +274,9 @@ const en: TranslationDict = {
   // Settings - Appearance
   "settings.appearance.theme": "Theme",
   "settings.appearance.theme_desc": "Application UI theme",
+  "settings.appearance.accent": "Accent color",
+  "settings.appearance.accent_desc": "Custom color for buttons, links and selection; leave empty or click Reset to use the built-in cyan #0d9488",
+  "settings.appearance.accent_reset": "Reset",
   "settings.appearance.language": "Language",
   "settings.appearance.language_desc": "Application UI language",
   "settings.appearance.reasoning_preview_len": "Reasoning Preview Length",

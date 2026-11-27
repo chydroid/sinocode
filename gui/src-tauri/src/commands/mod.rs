@@ -5,6 +5,7 @@
 pub(crate) mod approval;
 pub(crate) mod catalog;
 pub(crate) mod changes;
+pub(crate) mod channels;
 pub(crate) mod chat;
 pub(crate) mod config;
 pub(crate) mod context;

@@ -1075,6 +1075,10 @@ pub(crate) async fn send_message(
         }
     };
 
+    // 事件消费任务内需要在任务完成时向已启用的消息渠道推送通知。
+    // 必须在 move 进 spawn 之前克隆，否则 state 被移走后无法再借用。
+    let ec_state = (*state).clone();
+
     let handle = tauri::async_runtime::spawn(async move {
         let session_id = session_id_clone.clone();
 
@@ -1304,6 +1308,15 @@ pub(crate) async fn send_message(
                         event = rx.recv() => {
                             match event {
                                 Some(event) => {
+                                    // 任务完成：向已启用的 Webhook 渠道群发通知（失败只记日志）。
+                                    if matches!(event, AgentStreamEvent::Done { .. }) {
+                                        let cfg = ec_state.config.read().await;
+                                        let _ = crate::message_channels::notify_enabled(
+                                            &cfg,
+                                            "SinoCode 任务已完成",
+                                        )
+                                        .await;
+                                    }
                                     // v1.0.202：事件数据构造提取为 build_agent_event_data，
                                     // 与排空模式共用，避免两处构造逻辑漂移（排空模式曾因此
                                     // 丢失 InferenceComplete 完整正文）。

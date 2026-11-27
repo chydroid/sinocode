@@ -19,6 +19,28 @@ use crate::dto::*;
 use crate::state::build_sandbox_config;
 use crate::AppState;
 
+/// 校验 #RRGGBB 高亮色格式（空串由调用方单独处理）。
+fn is_hex_color(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 7
+        && bytes[0] == b'#'
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_digit() || (*b >= b'a' && *b <= b'f') || (*b >= b'A' && *b <= b'F'))
+}
+
+/// 消息渠道 webhook 只接受 https（本地开发允许 http://127.0.0.1/），避免明文外发。
+fn validate_webhook_url(value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Ok(());
+    }
+    let lower = value.trim().to_ascii_lowercase();
+    if !lower.starts_with("https://") && !lower.starts_with("http://127.0.0.1") {
+        return Err("Webhook 地址必须使用 HTTPS".to_string());
+    }
+    Ok(())
+}
+
 /// 获取应用版本号
 ///
 /// 返回 Cargo.toml 中定义的版本号（与 tauri.conf.json 保持一致）。
@@ -1478,6 +1500,14 @@ pub(crate) async fn set_config(
             "language" => {
                 config.general.language = value;
             }
+            "accent_color" => {
+                // 空串 = 回到默认青色；只接受 #RRGGBB，避免把任意 CSS 注入前端。
+                let v = value.trim().to_string();
+                if !v.is_empty() && !is_hex_color(&v) {
+                    return Err("高亮色必须是 #RRGGBB 格式".to_string());
+                }
+                config.general.accent_color = v;
+            }
             "custom_instructions" => {
                 // 前端展示字段，后端暂不持久化
             }
@@ -1650,6 +1680,27 @@ pub(crate) async fn set_config(
                 let clamped = n.clamp(5, 1440);
                 config.general.feishu_timeout_minutes = clamped;
             }
+            // ── 消息渠道（Webhook 机器人）──
+            "dingtalk_enabled" | "wecom_enabled" | "clawbot_enabled" => {
+                let v: bool = value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                match key.as_str() {
+                    "dingtalk_enabled" => config.general.dingtalk_enabled = v,
+                    "wecom_enabled" => config.general.wecom_enabled = v,
+                    _ => config.general.clawbot_enabled = v,
+                }
+            }
+            "dingtalk_webhook" => {
+                validate_webhook_url(&value)?;
+                config.general.dingtalk_webhook = value;
+            }
+            "wecom_webhook" => {
+                validate_webhook_url(&value)?;
+                config.general.wecom_webhook = value;
+            }
+            "clawbot_webhook" => {
+                validate_webhook_url(&value)?;
+                config.general.clawbot_webhook = value;
+            }
             // ── [memory] 持久记忆配置 ──
             "memory.auto_capture" => {
                 let v: bool = value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
@@ -1660,6 +1711,23 @@ pub(crate) async fn set_config(
                     .parse()
                     .map_err(|e| format!("无效的字符预算: {}", e))?;
                 config.memory.recall_budget_chars = n.clamp(100, 20_000);
+            }
+            // ── GUI 快捷键 ──
+            "gui_hotkeys" => {
+                // 存 JSON 字符串（Record<action, chord>），空串表示恢复默认。
+                if !value.is_empty() {
+                    let _parsed: serde_json::Value = serde_json::from_str(&value)
+                        .map_err(|e| format!("无效的 gui_hotkeys JSON: {}", e))?;
+                }
+                config.general.gui_hotkeys = value;
+            }
+            "send_enter_mode" => {
+                match value.as_str() {
+                    "enter" | "ctrl_enter" => config.general.send_enter_mode = value,
+                    _ => {
+                        return Err("无效的 send_enter_mode（须为 enter 或 ctrl_enter）".to_string());
+                    }
+                }
             }
             _ => {
                 return Err(format!("未知的配置项: {}", key));

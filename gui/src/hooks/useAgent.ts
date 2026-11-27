@@ -7,6 +7,7 @@ import {
   notifyTaskComplete,
   notifyQuestion,
 } from "../services/notification";
+import { applyAccentColor } from "../services/accentColor";
 
 // Agent event types matching backend AgentStreamEvent
 export interface AgentEvent {
@@ -83,6 +84,8 @@ export function useAgent() {
   const loadMaxIterFromConfig = useCallback(async () => {
     try {
       const cfg = await invoke<AppConfig>("get_config");
+      // 高亮色属于全局外观：启动时按后端配置应用一次（空串 = 主题默认青色）。
+      applyAccentColor(cfg.accent_color);
       if (isMountedRef.current && typeof cfg.max_iterations === "number" && cfg.max_iterations > 0) {
         setMaxIterations(cfg.max_iterations);
       }

@@ -256,6 +256,10 @@ pub struct GeneralConfig {
     #[serde(default = "default_language")]
     pub language: String,
 
+    /// UI 自定义高亮色（#RRGGBB）；空字符串表示使用内置默认青色 #0d9488。
+    #[serde(default)]
+    pub accent_color: String,
+
     /// 模型回退链（主模型失败时按顺序尝试）
     #[serde(default)]
     pub fallback_models: Vec<String>,
@@ -307,6 +311,28 @@ pub struct GeneralConfig {
     pub feishu_target_open_id: String,
     #[serde(default)]
     pub feishu_timeout_minutes: u64,
+
+    // ── 消息渠道：钉钉 / 企业微信 / 微信 ClawBot（Webhook 机器人） ──
+    #[serde(default)]
+    pub dingtalk_enabled: bool,
+    #[serde(default)]
+    pub dingtalk_webhook: String,
+    #[serde(default)]
+    pub wecom_enabled: bool,
+    #[serde(default)]
+    pub wecom_webhook: String,
+    #[serde(default)]
+    pub clawbot_enabled: bool,
+    #[serde(default)]
+    pub clawbot_webhook: String,
+
+    // ── GUI 快捷键 ──
+    /// 全局快捷键自定义绑定（JSON 字符串，Record<action, chord>）；空串表示恢复默认。
+    #[serde(default)]
+    pub gui_hotkeys: String,
+    /// 聊天发送键模式：enter = Enter 发送 / Shift+Enter 换行（默认）；ctrl_enter = Ctrl/Cmd+Enter 发送 / Enter 换行。
+    #[serde(default = "default_send_enter_mode")]
+    pub send_enter_mode: String,
 }
 
 /// "让AI自行选择" 模型哨兵值
@@ -585,6 +611,10 @@ pub fn with_key_pool(
     }
 }
 
+fn default_send_enter_mode() -> String {
+    "enter".to_string()
+}
+
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
@@ -598,6 +628,7 @@ impl Default for GeneralConfig {
             allowed_commands: Vec::new(),
             theme: default_theme(),
             language: default_language(),
+            accent_color: String::new(),
             fallback_models: Vec::new(),
             simple_model: String::new(),
             complex_model: String::new(),
@@ -612,6 +643,14 @@ impl Default for GeneralConfig {
             feishu_app_secret: String::new(),
             feishu_target_open_id: String::new(),
             feishu_timeout_minutes: 30,
+            dingtalk_enabled: false,
+            dingtalk_webhook: String::new(),
+            wecom_enabled: false,
+            wecom_webhook: String::new(),
+            clawbot_enabled: false,
+            clawbot_webhook: String::new(),
+            gui_hotkeys: String::new(),
+            send_enter_mode: default_send_enter_mode(),
         }
     }
 }

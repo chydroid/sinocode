@@ -43,8 +43,11 @@ import { useTheme } from "../hooks/useTheme";
 import { parseOutputStyle } from "../utils/settingsParsers";
 import { buildSelectModelGroups } from "../utils/modelGroups";
 import { useI18n, type Language, type TranslationKey } from "../i18n";
-import FeishuSettingsSection from "./FeishuSettingsSection";
+import MessageChannelsSettingsSection from "./MessageChannelsSettingsSection";
+import { applyAccentColor, DEFAULT_ACCENT, normalizeAccent } from "../services/accentColor";
 import { ProviderKeyPool, AddKeyButton, keyPoolOf, withFirstKey } from "./ProviderKeyPool";
+import { HotkeysPanel } from "./HotkeysPanel";
+import type { HotkeyBindings } from "../utils/hotkeys";
 
 interface SettingsProps {
   onClose: () => void;
@@ -85,9 +88,12 @@ type SettingKey =
   | "permission_mode"
   | "show_international_models"
   | "reasoning_preview_len"
-  | "collapse_completed_process";
+  | "collapse_completed_process"
+  | "accent_color"
+  | "send_enter_mode"
+  | "gui_hotkeys";
 
-type TabId = "model" | "agent" | "security" | "tools" | "server" | "appearance" | "project" | "mcp" | "plugins" | "hooks" | "update" | "feishu" | "environment";
+type TabId = "model" | "agent" | "security" | "tools" | "server" | "appearance" | "project" | "mcp" | "plugins" | "hooks" | "update" | "channels" | "shortcuts" | "environment";
 
 interface TabDef {
   id: TabId;
@@ -107,7 +113,8 @@ const TABS: TabDef[] = [
   { id: "appearance", labelKey: "settings.tab.appearance", icon: <FiEye className="w-4 h-4" /> },
   { id: "project", labelKey: "settings.tab.project", icon: <FiFolder className="w-4 h-4" /> },
   { id: "update", labelKey: "settings.tab.update", icon: <FiArrowDown className="w-4 h-4" /> },
-  { id: "feishu", labelKey: "settings.tab.feishu", icon: <FiMessageCircle className="w-4 h-4" /> },
+  { id: "channels", labelKey: "settings.tab.channels", icon: <FiMessageCircle className="w-4 h-4" /> },
+  { id: "shortcuts", labelKey: "settings.tab.shortcuts", icon: <FiKey className="w-4 h-4" /> },
   { id: "environment", labelKey: "settings.tab.environment", icon: <FiSettings className="w-4 h-4" /> },
 ];
 
@@ -3822,6 +3829,39 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
           </div>
         );
 
+      case "shortcuts":
+        return (
+          <div className="space-y-5">
+            {/* 发送消息快捷键 */}
+            <SettingField
+              label="发送消息快捷键"
+              description="聊天输入框中按下该组合键发送消息；「Enter 发送」模式下 Enter 发送、Shift+Enter 换行，「Ctrl+Enter 发送」模式下 Ctrl+Enter（Mac 为 Cmd+Enter）发送、Enter 换行"
+              saving={savingKey === "send_enter_mode"}
+              saved={savedKey === "send_enter_mode"}
+            >
+              <select
+                value={config.send_enter_mode ?? "enter"}
+                onChange={(e) => updateConfig("send_enter_mode", e.target.value)}
+                className="input w-full"
+              >
+                <option value="enter">Enter 发送（Shift+Enter 换行）</option>
+                <option value="ctrl_enter">Ctrl+Enter 发送（Enter 换行）</option>
+              </select>
+            </SettingField>
+
+            {/* 全局快捷键 */}
+            <SettingField
+              label="全局快捷键"
+              description="点击右侧组合键可录制新绑定；点击 ✕ 删除绑定恢复默认；「恢复默认」清空全部自定义。修改即时生效"
+            >
+              <HotkeysPanel
+                initialBindings={config.gui_hotkeys}
+                onPersist={(bindings: HotkeyBindings) => updateConfig("gui_hotkeys", bindings)}
+              />
+            </SettingField>
+          </div>
+        );
+
       case "appearance":
         return (
           <div className="space-y-5">
@@ -3850,6 +3890,40 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                   </option>
                 ))}
               </select>
+            </SettingField>
+
+            <SettingField
+              label={t("settings.appearance.accent")}
+              description={t("settings.appearance.accent_desc")}
+              saving={savingKey === "accent_color"}
+              saved={savedKey === "accent_color"}
+            >
+              <div className="flex items-center gap-2">
+                <input
+                  type="color"
+                  aria-label={t("settings.appearance.accent")}
+                  value={normalizeAccent(config.accent_color) || DEFAULT_ACCENT}
+                  onChange={(e) => {
+                    const color = normalizeAccent(e.target.value);
+                    applyAccentColor(color);
+                    updateConfig("accent_color", color);
+                  }}
+                  className="h-9 w-12 cursor-pointer rounded border border-border bg-transparent p-0.5"
+                />
+                <code className="flex-1 rounded border border-border bg-surface-active px-3 py-1.5 text-sm text-text">
+                  {normalizeAccent(config.accent_color) || DEFAULT_ACCENT}
+                </code>
+                <button
+                  type="button"
+                  className="px-3 py-1.5 text-xs rounded border border-border text-text-secondary hover:text-text hover:bg-surface-hover transition-colors"
+                  onClick={() => {
+                    applyAccentColor("");
+                    updateConfig("accent_color", "");
+                  }}
+                >
+                  {t("settings.appearance.accent_reset")}
+                </button>
+              </div>
             </SettingField>
 
             <SettingField
@@ -4453,23 +4527,22 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
         );
       case "update":
         return <UpdateSettings />;
-      case "feishu":
+      case "channels":
         return (
           <div className="space-y-4">
             <div className="border border-border rounded-lg p-4 space-y-4">
               <div className="flex items-center gap-2 pb-3 border-b border-border">
                 <FiMessageCircle className="w-4 h-4 text-accent" />
-                <h3 className="text-sm font-medium text-text">飞书双向通知</h3>
-                <span className="text-xs text-text-tertiary">Feishu Two-Way Notification</span>
+                <h3 className="text-sm font-medium text-text">{t("settings.channels.title")}</h3>
               </div>
-              <FeishuSettingsSection
+              <MessageChannelsSettingsSection
                 config={config}
                 onFieldChange={(key, value) => {
-                  void invoke('set_config', { key, value: String(value) });
+                  void invoke("set_config", { key, value: String(value) });
                   setConfig((prev) => prev ? { ...prev, [key]: value } : prev);
                 }}
                 onSave={async () => {
-                  // 字段已通过 onFieldChange → set_config 即时持久化，这里保留接口供"发送测试消息"前 await，直接返回即可。
+                  // 字段已通过 onFieldChange → set_config 即时持久化，保留接口供测试按钮等待。
                 }}
               />
             </div>

@@ -24,6 +24,7 @@ mod feishu;
 mod fs_watch;
 mod identifier_migration;
 mod instance;
+mod message_channels;
 mod persistence;
 mod plugin_catalog;
 mod rawlog;
@@ -1356,6 +1357,8 @@ Start-Sleep -Milliseconds 300
             commands::feishu::feishu_test_connection,
             commands::feishu::feishu_last_sender_open_id,
             commands::feishu::feishu_send_test_message,
+            commands::channels::message_channel_test,
+            commands::channels::message_channel_notify,
         ])
         .build(tauri::generate_context!());
     let app = match app {
