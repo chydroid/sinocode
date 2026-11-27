@@ -696,6 +696,43 @@ $contracts = @(
     @{
         id = 'task-title-terminal'; needle = 'set_terminal_title('; minFiles = 3
         note = '终端标题：模块定义 + TUI + REPL；缺一路则交互式 CLI 的终端标签不跟随任务'
+    },
+    @{
+        # 2026-11-27 GUI 空转（R2）：Git 快照必须按工具事件失效，否则同轮内
+        # commit/编辑后快照文字永不更新，模型每轮读到「快照 vs 实测不一致」→
+        # 反复 git status（实证 73 次）。置位点必须在共享后处理里（GUI/CLI 同源）。
+        id = 'git-snapshot-invalidated-on-finalize'; needle = 'tool_name == "run_command" || self.is_file_edit_tool(tool_name)'; minFiles = 1
+        note = 'run_loop 新用户轮次复位 + finalize_tool_call 工具成功后失效；缺后一处则退回「按用户轮次只采一次」，快照永久化石'
+    },
+    @{
+        # R4：编辑后检查必须按**被编辑文件**所属子项目判定，不得退回整仓 run_tests
+        id = 'post-edit-tests-per-file'; needle = 'run_tests_for_file('; minFiles = 2
+        note = 'post_edit 定义 + failure_guard.run_post_edit_hooks 真实调用；缺调用则退回「Rust 根编辑 .tsx 跑全量 cargo test」'
+    },
+    @{
+        # R4：无关文件的错误必须被过滤，不能原样回给模型
+        id = 'post-edit-error-scoped-to-file'; needle = 'filter_errors_by_file('; minHits = 2
+        note = 'run_tests_for_file 的 Rust/JS 两条分支都要用；缺则他人未提交代码的编译错误会被当成「本次编辑引入」'
+    },
+    @{
+        # R3：只读取证命令必须计入低产出轮，否则 git status 每轮清零计数器
+        id = 'readonly-probe-low-output'; needle = 'is_low_output_iteration_with('; minFiles = 2
+        note = 'heuristics 定义 + run_loop 调用（传 readonly_probes）；缺则 run_command(High) 恒非只读，守卫在 26 分钟空转里全程沉默'
+    },
+    @{
+        # R3：cd 前缀必须从命令族剥掉，否则 cd X; git status 与 git status 不同族
+        id = 'readonly-probe-full-command'; needle = 'is_readonly_probe_command('; minFiles = 2
+        note = 'heuristics 定义 + run_loop 用完整命令判定（不是命令族）；按命令族判定会把 git branch -D / git diff --output 误判为只读，允许模型用带副作用的命令刷掉低产出计数'
+    },
+    @{
+        # R1：摘要「本区间末尾进展」必须只取实质陈述
+        id = 'collapse-substantive-progress'; needle = 'is_substantive_progress('; minHits = 3
+        note = 'is_substantive_progress 定义 + 折叠分支筛选/回落两处使用；缺则摘要进展退回「我继续复核…」待办句'
+    },
+    @{
+        # P1-3：验证型任务的完成判据必须真实注入系统提示
+        id = 'verification-scope-injected'; needle = 'VERIFICATION_SCOPE_SECTION'; minFiles = 2
+        note = 'prompt_sections 定义 + step_prompt 按 is_verification_task 注入；缺则验证型任务没有停止判据'
     }
 )
 

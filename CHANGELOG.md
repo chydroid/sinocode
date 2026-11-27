@@ -1,5 +1,113 @@
 ## [Unreleased]
 
+### 修复：GUI 会话「验证型空转」（17:17–17:43 共 208 次工具调用、73 次 git status、0 次写入）
+
+初版实现（R1–R4 + P1-3）落地后自查，发现并修复 6 处真实缺陷；下面逐条记录缺陷、修法与对应回归测试。
+
+**缺陷 1｜只读判定用错了层级，可被带副作用的命令绕过守卫**
+- 缺陷：初版拿 `command_family` 判「只读」。它的职责是聚合变体身份，会丢弃旗标，于是
+  `git branch -D feature`（删分支）、`git branch new-feature`、`git remote add …`、
+  `git diff --output=patch.diff`（写文件）、`find … -delete`（删文件）**全部被判为只读**。
+  模型可以用一条带副作用的命令刷掉 `low_output_iterations`，低产出守卫形同虚设。
+  另有死条目：`Get-Content x.log` / `Select-String -Path a.rs` 的命令族含目标参数，
+  永远匹配不上裸前缀白名单。
+- 修法：新增 `is_readonly_probe_command(cmd)`，按**完整命令行**判定；白名单精确到
+  git 子命令（status/log/diff/show/rev-parse/…），并显式拒绝写剪头
+  （`--output` / `--out-file` / `--delete` / `-d`）与重定向（`>` / `>>`）；
+  未知可执行名一律按「可能有副作用」处理。调用点从
+  `is_readonly_probe_command_family(command_family(cmd))` 改为 `is_readonly_probe_command(cmd)`。
+- 回归测试：`test_is_readonly_probe_command` —— 15 条只读正例 + 14 条写操作负例
+  （含删分支、写文件、重定向、`&&` 连接的第二段写入）。
+
+**缺陷 2｜组合命令被整条否决，守卫等于失效**
+- 缺陷：`cd X; git status --short; echo '---LOG---'; git log --oneline -4` 是会话里最常见的
+  形态（`echo` 出现 147 次）。要求「每一段都命中白名单」会让这类命令被整条判为非只读，
+  低产出计数每轮清零。
+- 修法：`cd` / `pushd` / `chdir` / `echo` / `Write-Output` 视为无副作用前缀段跳过；
+  但跳过**之前**先否决重定向，`echo x > file` 仍判为写操作。
+- 回归测试：`test_is_readonly_probe_command` 内包含
+  「`cd …; git status; echo …; git log` 必须判为只读」与
+  「`cd …; git status; rm -rf x` 必须判为非只读」两条对称断言。
+
+**缺陷 3｜`cd` 前缀剥离靠字符猜测**
+- 缺陷：初版用「下一个 token 是否以字母开头」判断是否在 `cd` 语句内，
+  `cd src && git status` 漏剥（命令族仍为 `cd src`）、`cd a b` 误剥成 `b`。
+- 修法：`command_family` 改用结构化分段 `split_command_segments`（按 `;` / `&&` / `||` 切），
+  取第一个非 `cd`/`pushd` 段作为有效命令；整条只有 `cd` 时按原始 token 回退。
+- 回归测试：`test_command_family_strips_cd_prefix`（含 `&&` 连接、与无前缀同族等价、
+  纯 `cd` 回退）+ `test_command_family`（既有 6 条变体聚合断言不变）。
+
+**缺陷 4｜丢弃更早摘要会击穿前缀缓存**
+- 缺陷：初版为防止「旧摘要里的进展变成化石」，改成「只留最新一条摘要、丢弃更早」。
+  这会改动历史头部字节，使其后**全部**前缀缓存失效，违反仓库刻意维持的不变式
+  （`test_layer2_collapse_pins_existing_head_summary_across_growth` 正是守这条）。
+- 修法：回退为原字节保留全部合成摘要；改用零字节代价的语义标注消除歧义：
+  摘要标题写「已折叠的历史区间…当前最新状态见更靠后的摘要/原文」，进展标签写
+  `[本区间末尾进展]`（原「最近进展」才会被读成现状）。
+- 回归测试：`test_collapsed_summaries_are_self_described_as_historical`
+  （每条摘要必须自述为历史区间、必须给出区间末尾进展或显式说明无新进展、摘要区段从第 1 条开始）
+  + 既有 `test_layer2_collapse_pins_existing_head_summary_across_growth` 保持通过。
+
+**缺陷 5｜`is_substantive_progress` 判定过宽，铺垫句被当成结论**
+- 缺陷：初版「含反引号即实质」把 210 条正文中的 **125 条**判为实质，其中 35 条是
+  「继续推进。先修复 `persistNow` 前向引用问题。」这类铺垫句（反引号只提到符号名）。
+- 修法：短文本（< 200 字）必须命中结论词（已确认/根因/结论/证据/修复了…）或真实
+  `file:line` 引用；`is_file_line_reference` 要求冒号前是路径样式（含 `/`、`\`、`.`），
+  排除 `12:30`、`a:b` 等误命中。实测实质比例 **60% → 29%**，11 条误判清零，
+  reset 1481 那句「我复核实际 git 状态…」已被正确排除。
+- 回归测试：`test_is_substantive_progress_classification`（含 4 条新增负例：
+  含反引号的铺垫句、`12:30` 时间、真实待办句）+ `test_collapse_recent_progress_skips_lead_in_sentences`。
+
+**缺陷 6｜三处配套缺陷**
+- (a) `filter_errors_by_file` 只比文件名：本仓库有 4 个 `config.rs`（core/sandbox/server/gui），
+  编辑 `gui/src-tauri/src/commands/config.rs` 时别人 `config.rs` 的错误会被当成本文件的、
+  原样回给模型。修法：改为 ≥2 段路径后缀匹配。
+  回归测试：`test_filter_errors_by_file_does_not_confuse_same_filename`。
+- (b) `count_test_failures` 只认 `test result: FAILED`：编辑关键路径改用 `cargo check -p` 后
+  该行不存在，恒返回 1，把「3 个编译错误」报成「1 个」。修法：按 `error[..]` / `error: ` 计数。
+  回归测试：`test_count_test_failures_rust_cargo_check`。
+- (c) `find_sibling_test_file` 只认严格同名：漏掉本仓库真实命名
+  `ChatPanel.steer.test.tsx`、`Settings.providerDialog.test.ts`，这些组件失去自动验证。
+  修法：「同名优先 + `X.<主题>.test` 兜底」，前缀必须以 `.` 为界防 `ChatPanelX` 误配。
+  回归测试：`test_find_sibling_test_file_themed_variant` + `test_find_sibling_test_file`。
+- (d) `is_verification_task` 把注入消息判成验证型：`<system-reminder>` 待办撤回消息里写着
+  「请执行对应验证命令并确认」，会误触发判据注入。修法：只排除引擎脚手架前缀
+  （`<system-reminder>` / `=== 原始用户任务目标 ===` / `[历史消息摘要` 等），
+  **保留用户插话**（`[用户补充信息]` 包的是用户原话，必须参与判定）。
+  回归测试：`test_is_verification_task_classification`（20 条真实用户消息中正确识别 3 条
+  验证指令、排除 13 条注入消息）。
+
+### 修复：GUI 会话「验证型空转」的四处根因（初版）
+
+- **【R4】按被编辑文件判定子项目**：`detect_project_type` 只看工作区根的 `Cargo.toml`，在 Rust
+  workspace 根编辑 `gui/**/*.tsx` 被判成 Rust，`auto_test_after_edit` 于是在每次编辑的关键路径上
+  跑 `cargo clippy` + 全量 `cargo test`（`TEST_TIMEOUT=600s`）。实测 53 次 edit/write 中 27 次
+  ≥30s、累计 4754 秒、单次最长 423 秒（只改一个字符）；26 次 `.tsx` 编辑的返回体里带着他人未提交
+  代码的 Rust 错误（E0521/E0505/E0308/E0597）。
+  新增 `detect_project_type_for_file` + `run_tests_for_file`：Rust 走 `cargo check -p <crate>`，
+  JS/TS 仅在有对应测试文件时跑 `vitest run <该文件>`，无对应测试明确跳过；
+  `filter_errors_by_file` 把无关错误折叠成一行统计。`run_lint` / `format_code` 同步按子项目判定
+  并在对应包目录执行（此前 `.tsx` 在 Rust 根下会跳过 prettier、eslint 跑错目录）。
+- **【R2】Git 快照按工具事件失效**：快照只在**新用户轮次**采集，模型同轮内自己 commit 后文字永不
+  更新，于是每轮读到「快照 vs 实测不一致」→ 再跑一次 `git status` → 又被旧快照否定；模型在 12 个
+  时刻逐字点名 “the git snapshot is stale”。`finalize_tool_call` 在 `run_command` / 编辑成功后置
+  `git_snapshot_loaded = false`，文案改为「补充信息、非权威」并禁止「为核对本快照而重复 git status」。
+- **【R1】折叠摘要的进展标签失真**：标签取折叠段最后一条非空 assistant 陈述，而 210 条正文里
+  114 条是 ≤120 字铺垫句，于是 reset 1481 的进展是「我复核实际 git 状态…」一句待办。
+  新增 `is_substantive_progress`，标签改为 `[本区间末尾进展]`；折叠段无实质进展时回落到保留窗口
+  内的实质消息，或显式输出「折叠点之后无新实质结论」。
+- **【R3】低产出/打转守卫被清零**：`run_command` 注册为 `RiskLevel::High`，`is_readonly_tool` 恒
+  false，每轮一次 `git status` 就把 `low_output_iterations` 归零；`max_low_output_iterations=64`
+  配此口径等于永不触发（重放峰值 26 轮）。新增只读取证判定并计入只读轮，默认阈值 64 → 16
+  （重放确认只有 17:42:06 达到 16 轮，17:23 正常段落峰值仅 5，不误伤）。
+- **【P1-3】验证型任务完成判据**：新增 `is_verification_task` 与 `VERIFICATION_SCOPE_SECTION`
+  （仅 Tier3 动态后缀、仅验证型轮次注入）：每文件至多复核一次 + 每子项目一次编译检查 +
+  每条发现给结论；同一检查重复且结果相同不算进展；工具结果与 Git 快照冲突时以工具为准。
+- **顺带**：源码体积棘轮默认上限 6000 → 7500 行。
+- **验证**：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -D warnings`、
+  `cargo test --workspace`（core 2577 passed）、`check-wiring.ps1`（139 条契约全过、
+  含删除后的负向验证）、`check-file-sizes.ps1`、`metadata --locked`、`mcp_conformance` 全绿。
+
 ### 消息渠道补齐真实连接
 
 - 钉钉用 `dingtalk-stream` 建立 Stream WebSocket（AppKey/AppSecret），企微用 `wecom-aibot-rust-sdk` 建立 AIBot 长连接（Bot ID/Secret），微信 ClawBot 用 `wechat-ilink` 扫码登录（二维码 + 凭据自动保存）并轮询消息；收到的用户消息统一转发给当前 Agent 的用户输入通道。

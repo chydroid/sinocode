@@ -463,6 +463,20 @@ impl AgentLoop {
             dynamic_parts.push(format!("\n\n{}", prompt_sections::PLAN_MODE_SECTION));
         }
 
+        // 验证/复核型任务：给出**一次性完成判据**。这类任务本来有天然的完成边界，
+        // 但实测（2026-11-27 GUI 会话 17:17–17:43）模型没有判据可言，把"确认代码
+        // 是否正确"做成了 208 次工具的开放式探索（73 次 git status、0 次写入 26 分钟），
+        // 自己写下 "I need to stop this meaningless repeated reading" 却停不下来。
+        // 放在 Tier3 动态后缀：只在验证型轮次出现，不污染常驻前缀缓存。
+        if super::heuristics::is_verification_task(
+            self.last_user_input.as_deref().unwrap_or_default(),
+        ) {
+            dynamic_parts.push(format!(
+                "\n\n{}",
+                prompt_sections::VERIFICATION_SCOPE_SECTION
+            ));
+        }
+
         // 不在系统提示词中硬编码项目专属的构建/打包规则（否则易被模型原文引用而泄漏
         // 系统提示）；确有约定时写入项目记忆或按需加载的 Skill。
 

@@ -876,7 +876,7 @@ impl AgentLoop {
         original_content: &str,
         _args: &serde_json::Value,
     ) -> String {
-        use crate::post_edit::{format_code, format_feedback, run_lint, run_tests};
+        use crate::post_edit::{format_code, format_feedback, run_lint, run_tests_for_file};
 
         let mut results = Vec::new();
         let working_dir = self.project_root.clone();
@@ -997,9 +997,16 @@ impl AgentLoop {
                 .iter()
                 .all(|r| r.check_type != "lint" || r.passed || r.skipped);
             if lint_passed {
-                debug!("编辑后自动运行测试");
-                let test_result = run_tests(&working_dir).await;
-                if !test_result.passed {
+                // 按**被编辑文件**所属子项目执行最小范围检查（详见
+                // `run_tests_for_file` 的说明）：旧实现走整仓 `run_tests`，
+                // 在 Rust workspace 根编辑 `gui/**/*.tsx` 会跑全量 `cargo test`
+                // 并把无关文件的编译错误挂到本次编辑结果上——2026-11-27 会话
+                // 27 次慢编辑累计 4754 秒、26 次 tsx 编辑带 Rust 错误的主因。
+                debug!("编辑后自动运行测试（按被编辑文件判定子项目）: {edited_file}");
+                let test_result = run_tests_for_file(&working_dir, edited_file).await;
+                // skipped 是"未执行"而非"失败"：不应按失败计错误数，也不该
+                // 让模型以为需要修复（`format_feedback` 会把 skipped 归入中性附注）。
+                if !test_result.passed && !test_result.skipped {
                     warn!("测试失败: {} 个错误", test_result.error_count);
                 }
                 results.push(test_result);

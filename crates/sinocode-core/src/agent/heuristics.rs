@@ -42,11 +42,23 @@ pub(super) fn default_max_consecutive_no_content_iterations() -> u64 {
     8
 }
 
-/// `max_low_output_iterations` 的默认值（供 serde 属性使用）
-/// v1.0.352：从 16 提至 64，收敛提示在一半（32 轮）触发，
-/// 给复杂任务足够探索时间。原 8 轮提示过于激进，频繁干预正常探索流程。
+/// `max_low_output_iterations` 的默认值（供 serde 属性使用）。
+///
+/// v1.0.352：从 16 提至 64，想给复杂任务足够探索时间。
+///
+/// **v1.0.603 回调至 16**：实证 64 这个值配上"只读轮判定口径"等于永不触发。
+/// 2026-11-27 GUI 会话 17:30–17:43 共 94 次工具调用、**0 次文件改动**（34 次
+/// git status），按旧口径重放最长连续低产出只有 26 轮 —— 够不到 64 的硬停，
+/// 也够不到 32 轮的 stage-0 提示，26 分钟里零干预。同一会话的收敛提示
+/// （churn）出现时模型立刻止住了重复读取（"我直接停止重复读取，基于已有信息
+/// 做决定"），说明模型接收这类信号是有效的，缺的只是**信号本身**。
+///
+/// 16 的依据：合法探索（读 4~5 段大文件 + 少量命令）不会连续 16 轮既无写入
+/// 又无正文；超过 16 轮无产出在任何真实任务里都已是打转。stage-0 提示因此
+/// 落在第 8 轮（`max/2`），比 64 时的第 32 轮早得多，且仍可由
+/// `max_consecutive_no_content_iterations` 等其余守卫兜底。
 pub(super) fn default_max_low_output_iterations() -> u64 {
-    64
+    16
 }
 
 /// `no_content_wall_clock_timeout_secs` 的默认值（供 serde 属性使用）
@@ -182,16 +194,204 @@ fn run_command_family_arg(tool_name: &str, args_json: &str) -> Option<String> {
 /// - `Get-Content a.log -Tail 4` → `Get-Content a.log`（按目标文件区分，不同文件不同族）
 /// - `rg foo src` / `Select-String -Path a.rs pattern` → 按首个非旗标实参区分
 pub(super) fn command_family(cmd: &str) -> String {
-    let mut tokens = cmd.split_whitespace();
-    let Some(first) = tokens.next() else {
-        return String::new();
-    };
-    let second = tokens.find(|t| !t.starts_with('-')).unwrap_or_default();
+    // v1.0.603：先剥掉纯粹的 `cd <dir>` 前缀段。
+    // 实测（2026-11-27 GUI 会话）模型大量写 `cd D:\develop\sinocode; git status ...`、
+    // `cd gui && npx tsc ...`。旧实现取「首词 + 首个非旗标参数」，于是
+    // `cd X; git status` 与 `git status` 被归成两个族（`cd D:\develop\sinocode;`
+    // 与 `git status`），40 次 git status 被拆散、churn 计数凑不满阈值。
+    // `cd` 只改变工作目录，不改变"在做什事"，应视为前缀丢弃。
+    //
+    // 用结构化分段（而不是「下一个 token 是否以字母开头」这类猜测）：同时覆盖
+    // `;` 与 `&&` 两种连接符，且不会误判 `cd a b` 这类缺少分隔符的写法。
+    let segments = split_command_segments(cmd);
+    let effective = segments
+        .iter()
+        .find(|seg| {
+            let first = seg.split_whitespace().next().unwrap_or("");
+            !(first == "cd" || first.eq_ignore_ascii_case("pushd"))
+        })
+        .map(|s| s.as_str())
+        .unwrap_or("");
+
+    let tokens: Vec<&str> = effective.split_whitespace().collect();
+    if tokens.is_empty() {
+        // 整条命令只有 cd：保持旧行为（按首词 + 目标给出命令族，便于诊断）。
+        // 注意必须取原始 token 而不是分段结果，否则 `cd D:\develop` 会被当成
+        // "cd + 无目标"（反斜杠路径在分段后仍是一个 token，但 effective 为空）。
+        let raw: Vec<&str> = cmd.split_whitespace().collect();
+        return match raw.as_slice() {
+            [] => String::new(),
+            [only] => only.to_string(),
+            [first, second, ..] => format!("{first} {second}"),
+        };
+    }
+    let first = tokens[0];
+    let second = tokens[1..]
+        .iter()
+        .find(|t| !t.starts_with('-'))
+        .copied()
+        .unwrap_or_default();
     if second.is_empty() {
         first.to_string()
     } else {
         format!("{first} {second}")
     }
+}
+
+/// 判断一条 `run_command` 命令是否属于「只读取证」（低产出守卫据此把它计入只读轮）。
+///
+/// 【为什么必须看完整命令而不是只看命令族】`command_family` 的职责是「把同一次
+/// 调查动作的不同变体聚合成一个身份键」，它会刻意丢弃旗标与路径。用它来做
+/// 「是否有副作用」的安全判定是错的：`git branch` 家族既包含 `git branch`（只读）
+/// 也包含 `git branch -D feature`（**删分支**），`git diff` 家族包含
+/// `git diff --output=patch.diff`（**写文件**）。一旦把这类调用计入只读轮，
+/// 模型完全可以用带副作用的命令"刷掉"低产出计数，守卫被绕过。
+///
+/// 因此本函数对**完整命令行**做保守判定：
+/// - 先剥掉可安全忽略的前缀（`cd <dir>` 与 `&&` / `;` 连接符）；
+/// - 只认白名单里的**纯读取子命令**；只要出现写剪头（`-D`/`--delete`/`--output`/
+///   `--set-upstream`/`rm`/`mv`/`>` 重定向等）一律判为「非只读」；
+/// - 多段命令（`a; b`、`a && b`）要求**每一段**都是纯读取，任一段有副作用即整条否决。
+///
+/// 宁可漏判（少计一次只读轮、守卫晚一点触发）也不能误判（把写操作当只读、
+/// 让守卫被绕过）。
+pub(super) fn is_readonly_probe_command(cmd: &str) -> bool {
+    let mut any_segment = false;
+    for segment in split_command_segments(cmd) {
+        let tokens: Vec<&str> = segment.split_whitespace().collect();
+        let Some(first) = tokens.first() else {
+            continue;
+        };
+        // 无副作用的「前缀/分隔」段直接跳过，它们不构成"要做的事"：
+        // - `cd <dir>`：只切换工作目录；
+        // - `echo`：只打印分隔标题。会话实证它出现 147 次（
+        //   `git status --short; echo '---LOG---'; git log ...`），若要求"每段都
+        //   命中白名单"，所有这种最典型的组合命令都会被整条否决，守卫等于失效。
+        //
+        // 但 `echo x > file` / `echo x >> file` 是真实写操作，必须先否决重定向。
+        if tokens
+            .iter()
+            .any(|t| *t == ">" || *t == ">>" || t.starts_with('>'))
+        {
+            return false;
+        }
+        if *first == "cd"
+            || first.eq_ignore_ascii_case("pushd")
+            || first.eq_ignore_ascii_case("chdir")
+            || first.to_lowercase() == "echo"
+            || first.to_lowercase() == "write-output"
+        {
+            continue;
+        }
+        any_segment = true;
+        if !is_readonly_probe_segment(&tokens) {
+            return false;
+        }
+    }
+    any_segment
+}
+
+/// 把命令行拆成「原子段」：按 `;`、`&&`、`||` 切分，逐段判定。
+///
+/// 管道 `|` 刻意**不**拆：`git log --oneline | head -5` 整体仍是纯读取，
+/// 拆开反而要求"每一段都命中白名单"（`head` 也在白名单里，但这样会因
+/// `head -5` 这类参数形态而抖动）。管道只影响数据流向，不产生写副作用；
+/// 真正的写（重定向 `>`）在 `is_readonly_probe_segment` 里单独否决。
+fn split_command_segments(cmd: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for serial in cmd.split(';') {
+        for and_part in serial.split("&&") {
+            for or_part in and_part.split("||") {
+                let seg = or_part.trim();
+                if !seg.is_empty() {
+                    out.push(seg.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 单个原子段是否为纯读取。
+fn is_readonly_probe_segment(tokens: &[&str]) -> bool {
+    let Some(first) = tokens.first().copied() else {
+        return false;
+    };
+    // 重定向即写入：`git log > out.txt`、`cmd >> log`
+    if tokens
+        .iter()
+        .any(|t| *t == ">" || *t == ">>" || t.starts_with('>'))
+    {
+        return false;
+    }
+
+    // 白名单按「可执行名 + 允许的子命令/模式」精确匹配（拒绝死条目与误判）。
+    match first.to_lowercase().as_str() {
+        "git" => is_readonly_git(tokens),
+        "rg" | "find" | "grep" | "ls" | "dir" | "cat" | "head" | "tail" | "wc" | "tree"
+        | "type" | "where" | "which" | "get-childitem" | "get-content" | "select-string" => {
+            // 这些工具的写剪头显式排除（PowerShell 的 -delete / -Remove 等）
+            !tokens.iter().any(|t| {
+                let t = t.to_lowercase();
+                t == "-delete"
+                    || t == "-remove"
+                    || t == "-force"
+                    || t.starts_with("--output")
+                    || t.starts_with("--out")
+            })
+        }
+        _ => false,
+    }
+}
+
+/// git 子命令级白名单：只认纯读取子命令，并排除带写剪头的变体。
+fn is_readonly_git(tokens: &[&str]) -> bool {
+    // 取第一个非旗标参数作为子命令
+    let Some(sub) = tokens
+        .iter()
+        .skip(1)
+        .find(|t| !t.starts_with('-'))
+        .map(|t| t.to_lowercase())
+    else {
+        return false;
+    };
+    const READONLY_SUBCOMMANDS: &[&str] = &[
+        "status",
+        "log",
+        "diff",
+        "show",
+        "rev-parse",
+        "describe",
+        "blame",
+        "grep",
+        "ls-files",
+        "ls-tree",
+        "cat-file",
+        "shortlog",
+        "whatchanged",
+        "for-each-ref",
+        "count-objects",
+        "stash", // 仅 `git stash list` 见下方额外校验
+    ];
+    if !READONLY_SUBCOMMANDS.contains(&sub.as_str()) {
+        return false;
+    }
+    // `git stash list` 只读；`git stash drop/apply/save` 不是。
+    if sub == "stash" {
+        let has_list = tokens
+            .iter()
+            .skip(2)
+            .any(|t| t.eq_ignore_ascii_case("list"));
+        if !has_list {
+            return false;
+        }
+    }
+    // 带写剪头的变体一律否决：`git diff --output=...`、`git log --output=...`、
+    // `git branch`（已不在白名单）、`git rev-parse` 无写剪头。
+    !tokens.iter().any(|t| {
+        let t = t.to_lowercase();
+        t.starts_with("--output") || t.starts_with("--out-file") || t == "--delete" || t == "-d"
+    })
 }
 
 /// 会实际改变工作区状态的工具名单。
@@ -799,6 +999,77 @@ pub(super) fn estimate_task_complexity(description: &str) -> TaskComplexity {
     }
 }
 
+/// 是否为「验证/复核型」任务：用户要求确认已写代码是否正确、有无问题。
+///
+/// 这类任务有天然的完成边界（把改动文件各看一眼 + 跑一次编译/类型检查），
+/// 但实测模型会把它当成开放式探索：2026-11-27 GUI 会话 17:17–17:43 共 208 次
+/// 工具调用、73 次 `git status`、74 次 read_file、**5 次写入**，其中
+/// 17:30–17:43 是 94 次调用 0 次写入。模型在 17:40:41 已写下
+/// "I need to stop this meaningless repeated reading"，说明它知道该停，
+/// 缺的是**停的判据**。本判定用于注入一次性完成判据（见
+/// `prompt_sections::VERIFICATION_SCOPE_SECTION`）。
+pub(super) fn is_verification_task(user_message: &str) -> bool {
+    // 只排除**引擎注入**的脚手架文本，不排除用户插话。
+    //
+    // 会话实证：`<system-reminder>`（待办撤回 / 压缩恢复）与
+    // `=== 原始用户任务目标 ===`（压缩续行提醒）里也写着「请执行对应验证命令
+    // 并确认」，若参与判定会把普通编码轮次误标成验证型、并把判据注入进无关任务。
+    //
+    // 但 `[用户补充信息]` 是**用户的原话**（`name=agent-injected` 只是包装标记），
+    // 其中「你现在只要确认你写的代码是否有问题」正是本会话空转的起点，必须
+    // 参与判定 —— 不能因为看到 `[` 前缀就整体排除。
+    let trimmed = user_message.trim_start();
+    const SCAFFOLD_PREFIXES: &[&str] = &[
+        "<system-reminder>",
+        "<prepare-next-turn-context>",
+        "=== 原始用户任务目标 ===",
+        "[历史消息摘要",
+        "（系统提示）",
+        "(系统提示)",
+        "[系统提示",
+        "进度检查：",
+        "请继续当前任务",
+        "【Task Gate】",
+        "【Goal Gate】",
+        "[分支摘要]",
+        "[Text Loop Recovery]",
+    ];
+    if SCAFFOLD_PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
+        return false;
+    }
+    const VERIFY_VERBS: &[&str] = &[
+        "确认",
+        "检查",
+        "复核",
+        "审查",
+        "核对",
+        "验证",
+        "看一下",
+        "verify",
+        "confirm",
+        "review",
+        "double-check",
+        "make sure",
+    ];
+    const CODE_TARGETS: &[&str] = &[
+        "代码",
+        "实现",
+        "改动",
+        "修改",
+        "问题",
+        "bug",
+        "是否正确",
+        "有没有问题",
+        "是否有问题",
+        "code",
+        "implementation",
+        "change",
+        "issue",
+    ];
+    let msg = user_message.to_lowercase();
+    VERIFY_VERBS.iter().any(|w| msg.contains(w)) && CODE_TARGETS.iter().any(|w| msg.contains(w))
+}
+
 pub(super) fn is_broad_decomposable_task(user_message: &str) -> bool {
     /// 范围词：表明任务覆盖整个项目/多个模块，而非单个文件
     const SCOPE_WORDS: &[&str] = &[
@@ -845,13 +1116,37 @@ pub(super) fn is_broad_decomposable_task(user_message: &str) -> bool {
 ///
 /// 纯思考轮（无工具调用）不在此计数：那属于 `max_consecutive_no_content_iterations`
 /// 的职责，避免同一现象被两条守卫重复处罚。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn is_low_output_iteration(tools: &[(&str, bool)], content_chars: usize) -> bool {
+    is_low_output_iteration_with(tools, content_chars, &[])
+}
+
+/// 与 [`is_low_output_iteration`] 同义，但把调用方指定的「纯只读取证命令」也视为
+/// 只读。
+///
+/// 【为什么需要】`run_command` 注册为 `RiskLevel::High`（可能含写副作用），因此
+/// `is_readonly_tool("run_command")` 恒为 false。模型每轮跑一次 `git status` 这类
+/// 纯读取命令，都会把 `low_output_iterations` 归零，低产出守卫因此永不计数：
+/// 2026-11-27 GUI 会话 17:30–17:43 共 94 次调用、0 次写入，按现行口径重放最长
+/// 连续低产出只有 26 轮，够不到 64 的硬停，26 分钟没有任何收敛提示。
+///
+/// - `tools`：本轮全部工具调用，元素为 `(工具名, 是否只读工具)`；
+/// - `readonly_probes`：本轮**经参数确认**为纯只读取证的调用下标集合
+///   （由调用方用 [`is_readonly_probe_command`] 判定后传入）。
+pub(super) fn is_low_output_iteration_with(
+    tools: &[(&str, bool)],
+    content_chars: usize,
+    readonly_probes: &[usize],
+) -> bool {
     if tools.is_empty() {
         return false;
     }
     let has_mutation = tools.iter().any(|(n, _)| MUTATING_TOOL_NAMES.contains(n));
     let has_todo = tools.iter().any(|(n, _)| *n == "todo_write");
-    let all_readonly = tools.iter().all(|(_, readonly)| *readonly);
+    let all_readonly = tools
+        .iter()
+        .enumerate()
+        .all(|(i, (_, readonly))| *readonly || readonly_probes.contains(&i));
     !has_mutation && !has_todo && all_readonly && content_chars < LOW_OUTPUT_CONTENT_THRESHOLD
 }
 

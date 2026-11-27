@@ -72,7 +72,7 @@ pub(super) async fn collect_git_snapshot(root: &Path) -> Option<String> {
     };
 
     let mut block = format!(
-        "\n\n=== Git 快照（本轮开始采集，可能已过时）===\n\
+        "\n\n=== Git 快照（补充信息，非权威，可能已过时）===\n\
          分支: {} | {}\n",
         branch, status_line
     );
@@ -102,6 +102,10 @@ pub(super) async fn collect_git_snapshot(root: &Path) -> Option<String> {
         }
     }
 
-    block.push_str("提交/推送前用 git status/diff 复核；提交信息风格参照最近提交。");
+    block.push_str(
+        "本段只是省一次 git status 的补充信息。**与工具实测冲突时一律以工具输出为准**；\
+         **不要为了核对本快照而重复执行 git status**（同一状态查第二次即为浪费）。\
+         提交/推送前用 git status/diff 复核；提交信息风格参照最近提交。",
+    );
     Some(block)
 }

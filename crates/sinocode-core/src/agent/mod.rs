@@ -1890,7 +1890,9 @@ pub struct AgentLoopConfig {
     /// 反复重读、同一 bug 结论在 iter 34→49→70→71 反复复述，全程无任何干预）。
     /// 本字段只认"本轮是否真的产生实质产出"，与工具参数无关。
     /// 达到该值一半时先注入收敛提示（可恢复），达到该值硬停。
-    /// 默认 16，0 表示禁用（仅依赖其余超时/循环检测）。
+    /// 默认 16（v1.0.603 由 64 回调：实证 64 使本会话 26 分钟空转零干预，
+    /// 详见 `heuristics::default_max_low_output_iterations` 的说明），
+    /// 0 表示禁用（仅依赖其余超时/循环检测）。
     #[serde(default = "default_max_low_output_iterations")]
     pub max_low_output_iterations: u64,
 

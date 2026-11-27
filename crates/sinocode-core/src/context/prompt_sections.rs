@@ -73,6 +73,26 @@ pub(crate) const GUI_SURFACE_SECTION: &str = r#"=== Rendering environment (deskt
 - Links are clickable; write absolute paths for local files, do not disguise them as links.
 - No terminal-style space alignment or ASCII tables; use Markdown tables."#;
 
+/// Verification-task completion criteria (Tier3, injected only when the user asks to
+/// confirm/review existing code): gives the model an explicit stop line so it does not
+/// keep re-running the same read-only probes.
+///
+/// 【实证】2026-11-27 GUI 会话：用户只说「确认你写的代码是否有问题」，模型在
+/// 17:17–17:43 做了 208 次工具调用（73 次 git status、74 次 read_file、仅 5 次写入），
+/// 17:30 之后 94 次调用 0 次写入。它在 17:40:41 已写下 "I need to stop this
+/// meaningless repeated reading"，却没有停 —— 因为上下文里从来没有"验到什么程度
+/// 算完成"的判据，而 Git 快照又反复提示"可能已过时"。
+pub(crate) const VERIFICATION_SCOPE_SECTION: &str = r#"=== Verification-scope guidance (applies while you are verifying) ===
+When you are confirming whether code is correct, use these completion criteria instead of open-ended exploration:
+- Each file you changed this session is reviewed at most once (one `git diff` or one `read_file` range).
+- One compile/typecheck run per affected subproject (tsc / cargo check / eslint).
+- A conclusion per finding: confirmed problem (with file:line evidence) or explicitly unverified.
+- If you confirmed a real problem, act on it: fix the file when the task asks for fixes, otherwise report it with evidence.
+Loop guards (these do NOT forbid fixing):
+- Running the same check twice with the same result IS NOT progress — do not repeat `git status` / `git diff` / identical reads.
+- If a tool result contradicts the injected Git snapshot, the TOOL result wins; do not re-run to "confirm the snapshot".
+- Once findings are resolved (fixed or reported), output the final report and stop; do not re-read files you already reviewed."#;
+
 /// Plan Mode behavior (Tier3, injected only when plan_mode is on): the model must know
 /// writes do not land and when to wait for approval, so it does not retry recorded steps.
 pub(crate) const PLAN_MODE_SECTION: &str = r#"=== Plan Mode ===

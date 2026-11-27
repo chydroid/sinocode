@@ -3943,3 +3943,204 @@ fn post_compaction_ceiling_matches_finalize_formula() {
         }
     }
 }
+
+// =======================================================================
+// v1.0.603（2026-11-27 GUI 会话空转）回归：摘要钉住与「最近进展」选取
+// =======================================================================
+
+/// 回归：头部只允许保留**一条**折叠摘要，更早的必须被吸收，否则摘要条数
+/// 只增不减、且最早那条的「最近进展」永远是旧待办。
+///
+/// 会话实证：reset 918/1252/1481 里最前部那条摘要长度均为 1416、sha 完全相同，
+/// 其 `[最近进展]` 是 40 分钟前早已完成的一句 "I'll fix it by wrapping a
+/// compact send handler"。模型每轮读它 → 继续 `git status` 复核（17:17–17:43
+/// 共 73 次）。
+/// 回归（v1.0.603）：多条摘要并存时，**最新一条必须紧跟锚定摘要之后**，且每条
+/// 都自述为「历史区间」，让模型不会把旧区间的 `[本区间末尾进展]` 当成当前状态。
+///
+/// 会话实证：reset 1481 里 3 条摘要全部自称「保留关键结论与最近进展」，最早那条
+/// 的进展是 40 分钟前早已完成的一句 "I'll fix it by wrapping a compact send
+/// handler"，模型据此在 17:17–17:43 做了 73 次 git status 复核。
+///
+/// 注：保留 2 条（锚定旧摘要 + 本轮新摘要）是**既有刻意设计**
+/// （`test_layer2_collapse_pins_existing_head_summary_across_growth` 要求旧摘要字节
+/// 不变、新摘要追加），用于保护前缀缓存；这里不改该契约，只锁死语义标注。
+#[test]
+fn test_collapsed_summaries_are_self_described_as_historical() {
+    fn rounds(start: usize, n: usize) -> Vec<ChatMessage> {
+        let mut msgs = Vec::new();
+        for i in start..start + n {
+            msgs.push(ChatMessage::assistant(format!(
+                "第{}轮结论：已完成第{}项，证据见 file.rs:{}",
+                i, i, i
+            )));
+            msgs.push(ChatMessage::tool_result(
+                format!("call_p{}", i),
+                format!("输出{}：{}", i, "数据".repeat(40)),
+            ));
+        }
+        msgs
+    }
+
+    let mut msgs: Vec<ChatMessage> = vec![ChatMessage::system("系统指令")];
+    msgs.extend(rounds(0, 14));
+    assert!(ContextManager::snip_compact_if_needed(&mut msgs, 20, 4, 1));
+
+    for cycle in 0..3 {
+        msgs.extend(rounds(14 + cycle * 10, 10));
+        assert!(ContextManager::snip_compact_if_needed(&mut msgs, 20, 4, 1));
+    }
+
+    let summaries: Vec<String> = msgs
+        .iter()
+        .map(|m| m.content.as_text().to_string())
+        .filter(|t| t.starts_with(COLLAPSED_SUMMARY_MARKER))
+        .collect();
+    assert!(
+        !summaries.is_empty(),
+        "折叠后必须存在摘要，实际={}",
+        summaries.len()
+    );
+    // 摘要条数随折叠次数线性增加是**既有设计**（每轮追加一条、旧摘要字节不变），
+    // 用前缀缓存换"信息不丢"。本测试不改变该契约，只锁死语义标注（见下）。
+    for s in &summaries {
+        assert!(
+            s.contains("已折叠的历史区间"),
+            "每条摘要都必须自述为历史区间，否则旧区间的进展会被当成现状: {}",
+            s.chars().take(80).collect::<String>()
+        );
+        assert!(
+            s.contains("本区间末尾进展") || s.contains("折叠点之后的进展"),
+            "摘要必须显式给出区间末尾进展或说明无新进展（不得沉默）: {}",
+            s.chars().take(80).collect::<String>()
+        );
+    }
+    // 最新摘要必须位于摘要区段的最末（紧跟锚定摘要），而不是被挤到历史中段。
+    let summary_positions: Vec<usize> = msgs
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.content.as_text().starts_with(COLLAPSED_SUMMARY_MARKER))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        summary_positions.first().copied(),
+        Some(1),
+        "摘要区段必须从第 1 条（system 之后）开始，实际={summary_positions:?}"
+    );
+}
+
+/// 回归：「最近进展」必须取**实质结论**，不能取「我继续复核…」这类开场白。
+///
+/// 会话实证：210 条有正文的 assistant 消息里 114 条是 ≤120 字铺垫句，而 reset
+/// 1481 第 3 条摘要的 `[最近进展]` 恰好是「我复核实际 git 状态，并检查本次会话
+/// 所写代码是否有遗留问题。」——一句待办。模型据此继续复核并自我续写。
+#[test]
+fn test_collapse_recent_progress_skips_lead_in_sentences() {
+    let mut msgs: Vec<ChatMessage> = vec![ChatMessage::system("系统指令")];
+    // 实质结论（含 file:line 与结论词）
+    msgs.push(ChatMessage::assistant(
+        "已确认 sendEnterMode 真正接管了按键：ChatPanel.tsx:2784 的 Enter 分支改为读取配置。",
+    ));
+    msgs.push(ChatMessage::tool_result("call_a1", "ok"));
+    // 大量中段填充
+    for i in 0..12 {
+        msgs.push(ChatMessage::assistant(format!(
+            "中间分析 {}：{}",
+            i,
+            "细节".repeat(60)
+        )));
+        msgs.push(ChatMessage::tool_result(
+            format!("call_m{}", i),
+            format!("结果{}：{}", i, "数据".repeat(40)),
+        ));
+    }
+    // 结尾是纯开场白（待办句），不得被选为「最近进展」
+    msgs.push(ChatMessage::assistant(
+        "我继续复核当前 git 状态，然后逐个检查本会话写的代码。",
+    ));
+    msgs.push(ChatMessage::tool_result("call_z", "ok"));
+
+    assert!(ContextManager::snip_compact_if_needed(&mut msgs, 20, 4, 1));
+    let summary = msgs
+        .iter()
+        .find(|m| m.content.as_text().starts_with(COLLAPSED_SUMMARY_MARKER))
+        .map(|m| m.content.as_text().to_string())
+        .expect("应产生折叠摘要");
+
+    // `pushed_cap` 的输出格式是「标签:」换行「正文」，因此正文在标签后的下一行。
+    // 两种可接受结果（都不得是"沉默"或"待办句"）：
+    // ① 有实质进展 → 「[最近进展] 实质结论」；
+    // ② 折叠点之后只有开场白/探查 → 明确写出「[折叠点之后的进展] 无新结论」。
+    let has_progress = summary.contains("[本区间末尾进展]:");
+    let has_explicit_gap = summary.contains("[折叠点之后的进展]:");
+    assert!(
+        has_progress || has_explicit_gap,
+        "摘要必须显式给出进展或说明无新进展，不能沉默（否则模型会把旧方案当最新状态）: {summary}"
+    );
+    if has_progress {
+        let prog = summary
+            .split("[本区间末尾进展]:\n")
+            .nth(1)
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim();
+        assert!(
+            !prog.contains("我继续复核当前 git 状态"),
+            "开场白待办句不得成为最近进展，实际={prog:?}"
+        );
+    }
+    // 无论哪种分支，摘要都不得把开场白当成进展原样写入。
+    assert!(
+        !summary.contains("[本区间末尾进展]:\n我继续复核当前 git 状态"),
+        "开场白不得作为最近进展写入摘要: {summary}"
+    );
+}
+
+/// 回归：`is_substantive_progress` 的判定口径（防止后续调参把铺垫句当结论）。
+#[test]
+fn test_is_substantive_progress_classification() {
+    // 短铺垫句 → 非实质
+    assert!(!ContextManager::is_substantive_progress(
+        "我继续复核当前 git 状态，然后逐个检查本会话写的代码。"
+    ));
+    assert!(!ContextManager::is_substantive_progress(
+        "I need to check how Enter is handled in the textarea."
+    ));
+    // 含结论词 → 实质
+    assert!(ContextManager::is_substantive_progress(
+        "根因已确认：闭包陈旧导致删除失效。"
+    ));
+    // 含可核验证据（file:line）→ 实质
+    assert!(ContextManager::is_substantive_progress(
+        "见 `ChatPanel.tsx:2784`"
+    ));
+    assert!(ContextManager::is_substantive_progress(
+        "ChatPanel.tsx:4713 处类型不匹配"
+    ));
+    // 长正文 → 实质
+    assert!(ContextManager::is_substantive_progress(&"细节".repeat(120)));
+
+    // v1.0.603 收紧口径：**单靠反引号不算实质**。会话实证：草稿版「含反引号即
+    // 实质」会把 125/210 条判为实质，其中 35 条正是「继续推进。先修复
+    // `persistNow` 前向引用问题。」这类铺垫句（反引号只提到符号名，不是结论）。
+    assert!(!ContextManager::is_substantive_progress(
+        "继续推进。先修复 `persistNow` 前向引用问题。"
+    ));
+    assert!(!ContextManager::is_substantive_progress(
+        "继续实施。现在创建统一分发器 `useHotkeys.ts`。"
+    ));
+    // 但 `file:line`（路径样式 + 行号）仍算实质
+    assert!(ContextManager::is_substantive_progress(
+        "改在 src/components/ChatPanel.tsx:2279 这一行"
+    ));
+    // 非路径样式的冒号不算（时间、键值），避免把 `12:30` 当行号引用
+    assert!(!ContextManager::is_substantive_progress(
+        "大约 12:30 再复核一次"
+    ));
+    // reset 1481 的真实待办句必须被排除（本会话空转的直接诱因）
+    assert!(!ContextManager::is_substantive_progress(
+        "我复核实际 git 状态，并检查本次会话所写代码是否有遗留问题。"
+    ));
+}

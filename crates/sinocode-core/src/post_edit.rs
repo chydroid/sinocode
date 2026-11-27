@@ -202,6 +202,92 @@ pub fn detect_project_type(working_dir: &Path) -> ProjectType {
     ProjectType::Unknown
 }
 
+/// 按**被编辑文件自身所属的子项目**判定项目类型（而非整个工作区根）。
+///
+/// 【为什么必须分文件判定】旧实现只看 `working_dir/Cargo.toml`：本仓库是 Rust
+/// workspace，根目录有 `Cargo.toml`，于是编辑 `gui/src/components/ChatPanel.tsx`
+/// 也会被判成 Rust 项目，进而 `auto_test_after_edit` 在编辑关键路径上跑
+/// `cargo test`（`TEST_TIMEOUT=600s`）。2026-11-27 17:1x–17:29 GUI 会话实证：
+/// 53 次 edit/write 中 27 次耗时 ≥30s、累计 4754 秒，单次最长 423 秒，只改了一个
+/// 字符。更糟的是 `cargo test` 的失败输出挂在「编辑后检查发现问题」下返回给模型，
+/// 而错误全在别人未提交的 Rust 代码里（E0521/E0505/E0308/E0597），模型据此怀疑
+/// 自己的 `.tsx` 改动、反复重读文件核对 —— 26 分钟 94 次调用零写入的空转燃料。
+///
+/// 判定顺序：从被编辑文件所在目录开始向上查找，**最近的**标志文件所属语言即
+/// 该文件的项目类型（`gui/package.json` 比根 `Cargo.toml` 更近 → JavaScript）。
+/// 找不到任何标志文件时退回工作区根判定，保持旧行为不破坏单语言仓库。
+pub fn detect_project_type_for_file(working_dir: &Path, edited_file: &str) -> ProjectType {
+    // 语言与项目类型的映射：先由扩展名给出语言，再用最近的标志文件确认该语言可信。
+    // 扩展名无法识别时（如 .md/.json）不做项目级检查，避免拿全量测试去验证无关文件。
+    let Some(language) = detect_language_from_file(edited_file) else {
+        return ProjectType::Unknown;
+    };
+
+    // 定位被编辑文件所在目录（相对路径以工作区根为基准）。
+    let path = Path::new(edited_file);
+    let mut cursor = if path.is_absolute() {
+        path.parent().map(Path::to_path_buf)
+    } else {
+        let joined = working_dir.join(path);
+        joined.parent().map(Path::to_path_buf)
+    };
+
+    while let Some(dir) = cursor {
+        if let Some(kind) = project_type_at(&dir) {
+            // 只接受与文件语言一致的项目类型：`.tsx` 落在 Rust 子目录里时不跑 cargo。
+            if language_matches_project(language, &kind) {
+                return kind;
+            }
+            // 不匹配（例如被编辑的是 .md、或子目录里的 package.json 但文件是 .rs）
+            // 继续向上找，最终退回根判定。
+        }
+        if dir == working_dir || dir.parent().is_none() {
+            break;
+        }
+        cursor = dir.parent().map(Path::to_path_buf);
+    }
+
+    // 兜底：根目录判定，但同样要求与文件语言一致；不一致则视为 Unknown（跳过
+    // 项目级检查），宁可少跑一次全量测试，也不要把无关项目的错误塞给模型。
+    let root_kind = detect_project_type(working_dir);
+    if language_matches_project(language, &root_kind) {
+        root_kind
+    } else {
+        ProjectType::Unknown
+    }
+}
+
+/// 读取单个目录下的标志文件，返回该目录的项目类型（无标志文件返回 None）。
+fn project_type_at(dir: &Path) -> Option<ProjectType> {
+    if dir.join("Cargo.toml").exists() {
+        return Some(ProjectType::Rust);
+    }
+    if dir.join("pyproject.toml").exists()
+        || dir.join("setup.py").exists()
+        || dir.join("requirements.txt").exists()
+    {
+        return Some(ProjectType::Python);
+    }
+    if dir.join("package.json").exists() {
+        return Some(ProjectType::JavaScript);
+    }
+    if dir.join("go.mod").exists() {
+        return Some(ProjectType::Go);
+    }
+    None
+}
+
+/// 文件语言与项目类型是否一致（决定该文件是否适合用该项目级命令验证）。
+fn language_matches_project(language: &str, project: &ProjectType) -> bool {
+    matches!(
+        (language, project),
+        ("rust", ProjectType::Rust)
+            | ("python", ProjectType::Python)
+            | ("javascript", ProjectType::JavaScript)
+            | ("go", ProjectType::Go)
+    )
+}
+
 /// 根据文件扩展名检测语言
 pub fn detect_language_from_file(file_path: &str) -> Option<&'static str> {
     let path = Path::new(file_path);
@@ -228,10 +314,12 @@ pub fn detect_language_from_file(file_path: &str) -> Option<&'static str> {
 /// - JS/TS: npx --no-install eslint
 /// - Go: go vet ./...
 pub async fn run_lint(working_dir: &Path, _edited_file: &str) -> PostEditResult {
-    let project_type = detect_project_type(working_dir);
+    // 按被编辑文件所属子项目判定（见 detect_project_type_for_file 的说明）：
+    // 在 Rust 根目录编辑 gui/ 下的 .tsx 时，必须跑 eslint 而不是 cargo clippy。
+    let project_type = detect_project_type_for_file(working_dir, _edited_file);
     debug!("运行 lint 检查，项目类型: {:?}", project_type);
 
-    let (program, args) = match project_type {
+    let (program, args, command_dir) = match project_type {
         ProjectType::Rust => (
             "cargo",
             vec![
@@ -240,19 +328,52 @@ pub async fn run_lint(working_dir: &Path, _edited_file: &str) -> PostEditResult 
                 "-D".to_string(),
                 "warnings".to_string(),
             ],
+            nearest_cargo_package(working_dir, _edited_file)
+                .map(|(_, dir)| dir)
+                .unwrap_or_else(|| working_dir.to_path_buf()),
         ),
-        ProjectType::Python => ("ruff", vec!["check".to_string(), ".".to_string()]),
+        // v1.0.603：Python 同样只检查被编辑文件（`ruff check .` 是整目录扫描，
+        // 在编辑关键路径上既慢又会把无关文件的问题算到本次编辑）。
+        ProjectType::Python => (
+            "ruff",
+            vec!["check".to_string(), _edited_file.to_string()],
+            nearest_dir_with(working_dir, _edited_file, "pyproject.toml")
+                .or_else(|| nearest_dir_with(working_dir, _edited_file, "setup.py"))
+                .or_else(|| nearest_dir_with(working_dir, _edited_file, "requirements.txt"))
+                .unwrap_or_else(|| working_dir.to_path_buf()),
+        ),
         // --no-install：npx 默认会在包缺失时交互式询问是否安装（CI/无 TTY 下会挂起），
         // 也可能在用户不知情时把包装进缓存。自动检查只应使用项目已有的 eslint。
-        ProjectType::JavaScript => (
-            "npx",
-            vec![
-                "--no-install".to_string(),
-                "eslint".to_string(),
-                ".".to_string(),
-            ],
+        //
+        // v1.0.603：只检查**被编辑的那个文件**，不再对 `eslint .` 做整目录扫描。
+        // 编辑关键路径上的 lint 必须是 O(单文件)：整目录 eslint 在本仓库要数十秒，
+        // 且会把他人未提交文件的问题算到本次编辑上（与 auto_test 的同类缺陷）。
+        ProjectType::JavaScript => {
+            let package_dir = nearest_dir_with(working_dir, _edited_file, "package.json")
+                .unwrap_or_else(|| working_dir.to_path_buf());
+            // 相对该包根的文件路径（eslint 在包根下按相对路径解析）
+            let rel = Path::new(_edited_file);
+            let abs = if rel.is_absolute() {
+                rel.to_path_buf()
+            } else {
+                working_dir.join(rel)
+            };
+            let rel_owned = abs
+                .strip_prefix(&package_dir)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| _edited_file.replace('\\', "/"));
+            (
+                "npx",
+                vec!["--no-install".to_string(), "eslint".to_string(), rel_owned],
+                package_dir,
+            )
+        }
+        ProjectType::Go => (
+            "go",
+            vec!["vet".to_string(), "./...".to_string()],
+            nearest_dir_with(working_dir, _edited_file, "go.mod")
+                .unwrap_or_else(|| working_dir.to_path_buf()),
         ),
-        ProjectType::Go => ("go", vec!["vet".to_string(), "./...".to_string()]),
         ProjectType::Unknown => {
             info!("未知项目类型，跳过 lint 检查");
             // 未知项目类型时并未真正运行 lint，不能误报 passed；但这不是代码缺陷，
@@ -266,7 +387,7 @@ pub async fn run_lint(working_dir: &Path, _edited_file: &str) -> PostEditResult 
         }
     };
 
-    match run_command(program, &args, working_dir, LINT_TIMEOUT).await {
+    match run_command(program, &args, &command_dir, LINT_TIMEOUT).await {
         Ok((exit_code, stdout, stderr)) => {
             if exit_code == 0 {
                 PostEditResult::lint_passed()
@@ -326,7 +447,175 @@ pub async fn run_tests(working_dir: &Path) -> PostEditResult {
         }
     };
 
-    match run_command(program, &args, working_dir, TEST_TIMEOUT).await {
+    run_test_command(project_type, working_dir, program, args).await
+}
+
+/// 编辑关键路径上的测试入口：按**被编辑文件**所属子项目选择命令，并把命令限制
+/// 在「与本次编辑相关的最小范围」。
+///
+/// 【为什么不能沿用 `run_tests`】`run_tests` 是整仓语义（`cargo test` 全量、
+/// `npm test` 全量），适合显式验证步骤，绝不能放在每次编辑的关键路径上：
+/// 2026-11-27 GUI 会话实证，27 次慢编辑累计 4754 秒，其中 423 秒只是为一个字符
+/// 的改动在跑全量 Rust 测试。
+///
+/// 分级策略：
+/// - **Rust**：`cargo check -p <crate>`（编译校验），不做全量 `cargo test`。
+/// - **JS/TS**：仅当存在同名测试文件时跑 `vitest run <该测试文件>`；没有则明确跳过。
+/// - **Python / Go**：`pytest -x <file>` / `go build ./...`。
+/// - 无法判定所属子项目 → 跳过并说明（不拿全量测试兜底）。
+pub async fn run_tests_for_file(working_dir: &Path, edited_file: &str) -> PostEditResult {
+    let project_type = detect_project_type_for_file(working_dir, edited_file);
+    if project_type == ProjectType::Unknown {
+        // 无法判定所属项目：明确跳过，避免把无关项目的全量测试结果糊到本次编辑上。
+        return PostEditResult::test_skipped(format!(
+            "未能由被编辑文件判定所属子项目（{edited_file}），未执行自动测试；\
+             可按需手动运行该文件所属项目的测试"
+        ));
+    }
+
+    match project_type {
+        ProjectType::Rust => {
+            let Some((crate_name, crate_dir)) = nearest_cargo_package(working_dir, edited_file)
+            else {
+                return PostEditResult::test_skipped(format!(
+                    "未能定位 {edited_file} 所属的 Cargo 包，未执行自动编译校验"
+                ));
+            };
+            info!("编辑后编译校验: cargo check -p {crate_name}");
+            let args = vec![
+                "check".to_string(),
+                "-p".to_string(),
+                crate_name,
+                "--message-format=short".to_string(),
+            ];
+            let result = run_test_command(ProjectType::Rust, &crate_dir, "cargo", args).await;
+            // 只有错误出现在**被编辑文件**里才算本次编辑引入的回归，其余降级为统计，
+            // 避免把工作区里他人未提交代码的错误当成"请修复"塞给模型。
+            PostEditResult {
+                check_type: "test".to_string(),
+                passed: result.passed,
+                output: filter_errors_by_file(&result.output, edited_file),
+                error_count: result.error_count,
+                skipped: result.skipped,
+            }
+        }
+        ProjectType::JavaScript => {
+            let Some(test_file) = find_sibling_test_file(working_dir, edited_file) else {
+                return PostEditResult::test_skipped(format!(
+                    "未找到 {edited_file} 对应的测试文件（同目录 *.test.ts(x)/*.spec.ts(x) 或 \
+                     __tests__/），未执行自动测试；不要为此新建无关测试文件"
+                ));
+            };
+            let Some(package_dir) = nearest_dir_with(working_dir, edited_file, "package.json")
+            else {
+                return PostEditResult::test_skipped(format!(
+                    "未能定位 {edited_file} 所属的 package.json，未执行自动测试"
+                ));
+            };
+            // 只跑与该文件对应的测试，绝不跑全量（全量 vitest 在本仓库约 40s+）。
+            let rel = test_file
+                .strip_prefix(&package_dir)
+                .unwrap_or(test_file.as_path())
+                .to_string_lossy()
+                .replace('\\', "/");
+            info!("编辑后单文件测试: vitest run {rel}");
+            let args = vec!["vitest".to_string(), "run".to_string(), rel];
+            let result = run_test_command(ProjectType::JavaScript, &package_dir, "npx", args).await;
+            PostEditResult {
+                check_type: "test".to_string(),
+                passed: result.passed,
+                output: filter_errors_by_file(&result.output, edited_file),
+                error_count: result.error_count,
+                skipped: result.skipped,
+            }
+        }
+        ProjectType::Python => {
+            let args = vec!["-x".to_string(), edited_file.to_string()];
+            return run_test_command(ProjectType::Python, working_dir, "pytest", args).await;
+        }
+        ProjectType::Go => {
+            let args = vec!["build".to_string(), "./...".to_string()];
+            return run_test_command(ProjectType::Go, working_dir, "go", args).await;
+        }
+        ProjectType::Unknown => unreachable!("Unknown 已在上方提前返回"),
+    }
+}
+
+/// 由被编辑文件向上定位最近的 Cargo 包，返回 `(包名, 包目录)`。
+///
+/// 包名取自该目录 `Cargo.toml` 的 `[package].name`；workspace 根只有
+/// `[workspace]` 没有 `[package]`，因此会自动命中真正的 crate 目录。
+fn nearest_cargo_package(
+    working_dir: &Path,
+    edited_file: &str,
+) -> Option<(String, std::path::PathBuf)> {
+    let mut cursor = Some(containing_dir(working_dir, edited_file)?);
+    while let Some(dir) = cursor {
+        let manifest = dir.join("Cargo.toml");
+        if manifest.exists() {
+            if let Ok(content) = std::fs::read_to_string(&manifest) {
+                if let Ok(value) = toml::from_str::<toml::Value>(&content) {
+                    if let Some(name) = value
+                        .get("package")
+                        .and_then(|p| p.get("name"))
+                        .and_then(|n| n.as_str())
+                    {
+                        return Some((name.to_string(), dir));
+                    }
+                }
+            }
+        }
+        if dir == working_dir || dir.parent().is_none() {
+            break;
+        }
+        cursor = dir.parent().map(Path::to_path_buf);
+    }
+    None
+}
+
+/// 由被编辑文件向上定位最近一个包含指定标志文件的目录。
+fn nearest_dir_with(
+    working_dir: &Path,
+    edited_file: &str,
+    marker: &str,
+) -> Option<std::path::PathBuf> {
+    let mut cursor = Some(containing_dir(working_dir, edited_file)?);
+    while let Some(dir) = cursor {
+        if dir.join(marker).exists() {
+            return Some(dir);
+        }
+        if dir == working_dir || dir.parent().is_none() {
+            break;
+        }
+        cursor = dir.parent().map(Path::to_path_buf);
+    }
+    None
+}
+
+/// 被编辑文件所在的绝对目录（相对路径以工作区根为基准补全）。
+fn containing_dir(working_dir: &Path, edited_file: &str) -> Option<std::path::PathBuf> {
+    let path = Path::new(edited_file);
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        working_dir.join(path)
+    };
+    // 文件可能尚不存在（如新建），此时用父目录。
+    if abs.is_dir() {
+        Some(abs)
+    } else {
+        abs.parent().map(Path::to_path_buf)
+    }
+}
+
+/// 执行测试/编译校验命令并归类结果（`run_tests` 与 `run_tests_for_file` 共用）。
+async fn run_test_command(
+    project_type: ProjectType,
+    cwd: &Path,
+    program: &str,
+    args: Vec<String>,
+) -> PostEditResult {
+    match run_command(program, &args, cwd, TEST_TIMEOUT).await {
         Ok((exit_code, stdout, stderr)) => {
             if exit_code == 0 {
                 PostEditResult::test_passed()
@@ -358,6 +647,207 @@ pub async fn run_tests(working_dir: &Path) -> PostEditResult {
     }
 }
 
+/// 查找与被编辑源文件相关的测试文件。
+///
+/// 覆盖工程里真实使用的三种布局（实测 `gui/src/components/`）：
+/// - 同目录 `X.test.ts(x)` / `X.spec.ts(x)`（严格同名）；
+/// - 同目录 `X.<主题>.test.ts(x)`（如 `ChatPanel.steer.test.tsx`、
+///   `Settings.providerDialog.test.ts`）——组件名后跟 `.<段>.test`；
+/// - 同目录 `__tests__/X.test.ts(x)`。
+///
+/// 找不到返回 None（调用方据此跳过，而不是退回全量测试）。
+fn find_sibling_test_file(working_dir: &Path, edited_file: &str) -> Option<std::path::PathBuf> {
+    let path = Path::new(edited_file);
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        working_dir.join(path)
+    };
+    let dir = abs.parent()?;
+    let stem = abs.file_stem()?.to_string_lossy().to_string();
+    // 编辑测试文件自身时不再找"它的测试"，避免自我递归。
+    if stem.ends_with(".test") || stem.ends_with(".spec") {
+        return None;
+    }
+
+    // 1) 严格同名优先（最相关）
+    const EXTS: [&str; 4] = ["ts", "tsx", "js", "jsx"];
+    for ext in EXTS {
+        for suffix in [".test", ".spec"] {
+            let candidate = dir.join(format!("{stem}{suffix}.{ext}"));
+            if candidate.exists() {
+                return Some(candidate);
+            }
+            let nested = dir.join("__tests__").join(format!("{stem}{suffix}.{ext}"));
+            if nested.exists() {
+                return Some(nested);
+            }
+        }
+    }
+
+    // 2) `X.<主题>.test.ts(x)`：必须以下一个字符是 `.` 为界，避免把
+    //    `ChatPanelX.test.tsx` 误配给 `ChatPanel.tsx`。
+    let prefix = format!("{stem}.");
+    let mut themed: Option<std::path::PathBuf> = None;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut candidates: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                    return false;
+                };
+                // 只取文件，不递归子目录
+                if !p.is_file() || !name.starts_with(&prefix) {
+                    return false;
+                }
+                EXTS.iter().any(|ext| {
+                    name.ends_with(&format!(".test.{ext}"))
+                        || name.ends_with(&format!(".spec.{ext}"))
+                })
+            })
+            .collect();
+        // 命多个时取字典序第一个（稳定、可预期），不随机挑
+        candidates.sort();
+        themed = candidates.into_iter().next();
+    }
+    themed
+}
+
+/// 从检查输出里剔除非被编辑文件的错误行，只保留与该文件相关的部分。
+///
+/// `cargo check -p` / `vitest` 的输出都可能包含其它文件的既有问题（尤其多 Agent
+/// 并行改同一工作树时）。旧实现把这些错误原样挂在「编辑后检查发现问题，请修复」
+/// 下返回，模型会误以为是自己引入的，转而修改无关文件——2026-11-27 会话中 26 次
+/// `.tsx` 编辑都带着别人未提交代码的 Rust 错误，正是空转的主要燃料之一。
+fn filter_errors_by_file(output: &str, edited_file: &str) -> String {
+    if output.trim().is_empty() {
+        return String::new();
+    }
+    let normalized = edited_file.replace('\\', "/");
+    let normalized = normalized.trim_start_matches("./");
+
+    // 归属判定不能只用**文件名**：本仓库有 4 个 `config.rs`
+    // （core / sandbox / server / gui commands），只比文件名会把别人的错误留下。
+    // 用「路径后缀」判定：从被编辑文件的相对路径逐级加长后缀，取最长匹配，
+    // 至少要求 2 段（`src/config.rs`），避免仅凭 `config.rs` 命中同名的无关文件。
+    let segments: Vec<&str> = normalized.split('/').collect();
+    let candidates: Vec<String> = if segments.len() >= 2 {
+        (2..=segments.len())
+            .map(|n| segments[segments.len() - n..].join("/"))
+            .collect()
+    } else {
+        vec![normalized.to_string()]
+    };
+
+    // 先把输出切成「错误块」再判定归属：cargo 的一条错误往往是
+    // `error[E0308]: ...` + ` --> path:line:col` + 若干 `  |` 行，
+    // 只有块头含文件路径；逐行判定会把续行误留或误删，归属不清。
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    for line in output.lines() {
+        let starts_block = line.starts_with("error")
+            || line.starts_with("warning")
+            || line.contains(": error ")
+            || line.starts_with("FAILED")
+            || line.contains("FAILED");
+        if starts_block || blocks.is_empty() {
+            blocks.push(vec![line]);
+        } else if let Some(last) = blocks.last_mut() {
+            last.push(line);
+        }
+    }
+
+    let mut relevant: Vec<String> = Vec::new();
+    let mut unrelated = 0usize;
+    let mut unrelated_files: Vec<String> = Vec::new();
+
+    for block in blocks {
+        let joined = block.join("\n");
+        let joined_normalized = joined.replace('\\', "/");
+        // 该块是否提到被编辑文件（按最长后缀优先）
+        let belongs = candidates
+            .iter()
+            .any(|suffix| joined_normalized.contains(suffix.as_str()));
+        if belongs {
+            relevant.push(joined);
+            continue;
+        }
+        // 与本文件无关：只统计，不把正文回给模型（否则模型会去修无关文件）。
+        if joined.contains("error") || joined.contains("ERROR") || joined.contains("FAILED") {
+            unrelated += 1;
+            if let Some(path) = extract_error_path(&joined) {
+                if !unrelated_files.contains(&path) {
+                    unrelated_files.push(path);
+                }
+            }
+        } else if joined.trim().is_empty() {
+            continue;
+        } else {
+            // 既非错误也非空白（如 vitest 的统计行）：保留，避免吞掉有用信息。
+            relevant.push(joined);
+        }
+    }
+
+    let mut out = relevant.join("\n\n");
+    if unrelated > 0 {
+        let files_note = if unrelated_files.is_empty() {
+            String::new()
+        } else {
+            format!("，涉及 {}", truncate_files(&unrelated_files))
+        };
+        out.push_str(&format!(
+            "\n\n[已省略 {unrelated} 段与本次编辑无关的错误{files_note}。\
+             这些不是本次改动引入的，不要为此修改无关文件。]"
+        ));
+    }
+    out
+}
+
+/// 从一个错误块里提取出错文件路径。
+///
+/// 覆盖三种真实格式：
+/// - ` --> crates/x/src/lib.rs:12:3`（rustc）
+/// - `src/a.ts(12,3): error TS2322`（tsc）
+/// - `File "x.py", line 3, in`（pytest）
+fn extract_error_path(block: &str) -> Option<String> {
+    if let Some(pos) = block.find("--> ") {
+        let tail = &block[pos + 4..];
+        let path = tail.split(':').next().unwrap_or(tail).trim();
+        if !path.is_empty() {
+            return Some(path.to_string());
+        }
+    }
+    if let Some(pos) = block.find(": error ") {
+        let head = &block[..pos];
+        let path = head.split('(').next().unwrap_or(head).trim();
+        let looks_like_path = !path.is_empty()
+            && (path.contains('/') || path.ends_with(".ts") || path.ends_with(".tsx"));
+        if looks_like_path {
+            return Some(path.to_string());
+        }
+    }
+    if let Some(pos) = block.find("File \"") {
+        let tail = &block[pos + 6..];
+        if let Some(end) = tail.find('"') {
+            let path = &tail[..end];
+            if !path.is_empty() {
+                return Some(path.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 无关文件清单的有界展示（最多 3 个，避免反馈膨胀）。
+fn truncate_files(files: &[String]) -> String {
+    let head: Vec<&str> = files.iter().take(3).map(String::as_str).collect();
+    if files.len() > 3 {
+        format!("{} 等 {} 个文件", head.join("、"), files.len())
+    } else {
+        head.join("、")
+    }
+}
+
 /// 格式化代码（运行 formatter）
 ///
 /// 在 lint 之前先格式化代码，减少因格式问题导致的 lint 错误。
@@ -369,12 +859,13 @@ pub async fn run_tests(working_dir: &Path) -> PostEditResult {
 /// - Rust 直接调用 rustfmt（`cargo fmt` 无法把作用域限定到单文件），edition 从
 ///   最近的 Cargo.toml 读取，避免 rustfmt 默认按 2015 版解析新版语法。
 pub async fn format_code(working_dir: &Path, edited_file: &str) -> PostEditResult {
-    let project_type = detect_project_type(working_dir);
-
     if edited_file.trim().is_empty() {
         return PostEditResult::lint_skipped("未识别到被编辑文件，跳过格式化".to_string());
     }
 
+    // 与 lint/test 一致：按被编辑文件所属子项目判定。旧实现只看工作区根的
+    // `Cargo.toml`，Rust workspace 根下编辑 `gui/**/*.tsx` 会直接跳过 prettier。
+    let project_type = detect_project_type_for_file(working_dir, edited_file);
     let expected_language = match project_type {
         ProjectType::Rust => "rust",
         ProjectType::Python => "python",
@@ -392,10 +883,14 @@ pub async fn format_code(working_dir: &Path, edited_file: &str) -> PostEditResul
         ));
     }
 
-    let file_path = working_dir.join(edited_file);
+    let file_path = if Path::new(edited_file).is_absolute() {
+        Path::new(edited_file).to_path_buf()
+    } else {
+        working_dir.join(edited_file)
+    };
     let file_arg = file_path.to_string_lossy().to_string();
 
-    let (program, args) = match project_type {
+    let (program, args, command_dir) = match project_type {
         ProjectType::Rust => (
             "rustfmt",
             vec![
@@ -403,8 +898,18 @@ pub async fn format_code(working_dir: &Path, edited_file: &str) -> PostEditResul
                 detect_rust_edition(&file_path),
                 file_arg,
             ],
+            nearest_cargo_package(working_dir, edited_file)
+                .map(|(_, dir)| dir)
+                .unwrap_or_else(|| working_dir.to_path_buf()),
         ),
-        ProjectType::Python => ("ruff", vec!["format".to_string(), file_arg]),
+        ProjectType::Python => (
+            "ruff",
+            vec!["format".to_string(), file_arg],
+            nearest_dir_with(working_dir, edited_file, "pyproject.toml")
+                .or_else(|| nearest_dir_with(working_dir, edited_file, "setup.py"))
+                .or_else(|| nearest_dir_with(working_dir, edited_file, "requirements.txt"))
+                .unwrap_or_else(|| working_dir.to_path_buf()),
+        ),
         ProjectType::JavaScript => (
             "npx",
             vec![
@@ -414,12 +919,19 @@ pub async fn format_code(working_dir: &Path, edited_file: &str) -> PostEditResul
                 "--write".to_string(),
                 file_arg,
             ],
+            nearest_dir_with(working_dir, edited_file, "package.json")
+                .unwrap_or_else(|| working_dir.to_path_buf()),
         ),
-        ProjectType::Go => ("gofmt", vec!["-w".to_string(), file_arg]),
+        ProjectType::Go => (
+            "gofmt",
+            vec!["-w".to_string(), file_arg],
+            nearest_dir_with(working_dir, edited_file, "go.mod")
+                .unwrap_or_else(|| working_dir.to_path_buf()),
+        ),
         ProjectType::Unknown => unreachable!("未知项目类型已在上方提前返回"),
     };
 
-    match run_command(program, &args, working_dir, FORMAT_TIMEOUT).await {
+    match run_command(program, &args, &command_dir, FORMAT_TIMEOUT).await {
         Ok((exit_code, stdout, stderr)) => {
             if exit_code == 0 {
                 PostEditResult::lint_passed()
@@ -594,7 +1106,18 @@ fn count_test_failures(output: &str, project_type: &ProjectType) -> usize {
                     return 1;
                 }
             }
-            1
+            // v1.0.603：编辑关键路径用的是 `cargo check -p`（不是 cargo test），
+            // 失败输出里没有 "test result: FAILED"，而是 `error[E0308]: ...` +
+            // `error: could not compile ...`。按错误条数计数，否则永远返回 1、
+            // 把"3 个编译错误"显示成"1 个错误"，误导模型判断修复进度。
+            let compile_errors = output
+                .lines()
+                .filter(|l| {
+                    let t = l.trim_start();
+                    t.starts_with("error[") || t.starts_with("error: ")
+                })
+                .count();
+            compile_errors.max(1)
         }
         ProjectType::Python => {
             // pytest: "X failed, Y passed"
@@ -879,6 +1402,26 @@ mod tests {
         assert!(doc.output.contains("跳过格式化"));
     }
 
+    /// v1.0.603 回归：`cargo check -p` 的编译错误必须按条数计数。
+    ///
+    /// 编辑关键路径从全量 `cargo test` 改成 `cargo check -p` 后，失败输出里
+    /// 没有 `test result: FAILED`（旧实现只认这个），会一路落到 `return 1`，
+    /// 把"3 个编译错误"报成"1 个错误"，误导模型判断修复进度。
+    #[test]
+    fn test_count_test_failures_rust_cargo_check() {
+        let out = "error[E0308]: mismatched types
+ --> crates/x/src/a.rs:10:9
+error[E0425]: cannot find value `y` in this scope
+ --> crates/x/src/b.rs:3:5
+error: could not compile `sinocode-core` (lib) due to 2 previous errors
+";
+        assert_eq!(
+            count_test_failures(out, &ProjectType::Rust),
+            3,
+            "两条 error[] + 一条 error: 汇总行"
+        );
+    }
+
     /// v1.0.481：spawn 失败必须被标记为"工具不可用"，以便调用方给出
     /// "请确认已安装"而不是"代码有问题"的反馈。
     #[tokio::test]
@@ -894,5 +1437,251 @@ mod tests {
         .unwrap_err();
         assert!(err.is_unavailable());
         assert!(err.to_string().contains("无法启动命令"));
+    }
+
+    /// R4 回归（2026-11-27 空转会话）：Rust workspace 根目录下编辑 `gui/` 里的
+    /// `.tsx` 必须判成 JavaScript（跑 eslint / 相关 vitest），**不得**判成 Rust
+    /// 后在编辑关键路径上跑 `cargo clippy` + 全量 `cargo test`（单次可达数分钟）。
+    ///
+    /// 复核补强：格式化同样按被编辑文件判定；Rust workspace 根下的 `.tsx` 必须
+    /// 走 prettier，且 eslint / prettier 都在最近的 `package.json` 目录执行。
+    #[test]
+    fn test_detect_project_type_for_file_prefers_nearest_subproject() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        // 模拟本仓库结构：根是 Rust workspace，gui/ 是独立 npm 包。
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        std::fs::create_dir_all(root.join("gui/src/components")).unwrap();
+        std::fs::write(root.join("gui/package.json"), "{\"name\":\"gui\"}").unwrap();
+
+        let tsx = "gui/src/components/ChatPanel.tsx";
+        assert_eq!(
+            detect_project_type_for_file(root, tsx),
+            ProjectType::JavaScript,
+            "gui 下的 .tsx 必须按最近的 package.json 判成 JavaScript"
+        );
+
+        // 同仓库里的 .rs 仍应是 Rust。
+        std::fs::create_dir_all(root.join("crates/core/src")).unwrap();
+        std::fs::write(
+            root.join("crates/core/Cargo.toml"),
+            "[package]\nname = \"sinocode-core\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_project_type_for_file(root, "crates/core/src/lib.rs"),
+            ProjectType::Rust
+        );
+
+        // 语言与子项目不匹配时必须跳过，而不是退回根判定跑全量测试。
+        assert_eq!(
+            detect_project_type_for_file(root, "README.md"),
+            ProjectType::Unknown
+        );
+    }
+
+    /// 复核回归：`format_code` 必须在子包目录执行 JS formatter，不能因为工作区
+    /// 根有 `Cargo.toml` 就跳过 `.tsx` 的 prettier。
+    #[tokio::test]
+    async fn test_format_code_uses_subproject_for_tsx() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        std::fs::create_dir_all(root.join("gui/src/components")).unwrap();
+        std::fs::write(root.join("gui/package.json"), "{\"name\":\"gui\"}").unwrap();
+
+        let result = format_code(root, "gui/src/components/Lonely.tsx").await;
+        assert!(
+            !result.output.contains("不是 Rust 项目的源文件"),
+            "不得按工作区根把 .tsx 判成 Rust 源文件：{}",
+            result.output
+        );
+        // 本机预装了 prettier 时命令会成功；未安装时只应中性跳过，不能误报代码错误。
+        assert!(
+            result.passed || result.skipped,
+            "formatter 缺失只能是跳过，不能变成代码错误：{:?}",
+            result
+        );
+    }
+
+    /// R4 回归：由被编辑文件向上定位 Cargo 包名，供 `cargo check -p` 限定范围。
+    #[test]
+    fn test_nearest_cargo_package_resolves_crate_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        std::fs::create_dir_all(root.join("crates/core/src")).unwrap();
+        std::fs::write(
+            root.join("crates/core/Cargo.toml"),
+            "[package]\nname = \"my-core\"\n",
+        )
+        .unwrap();
+
+        let (name, dir) =
+            nearest_cargo_package(root, "crates/core/src/lib.rs").expect("应能定位 crate");
+        assert_eq!(name, "my-core");
+        assert_eq!(dir, root.join("crates/core"));
+
+        // workspace 根只有 [workspace]，没有包名 → 必须继续向上/命中真实 crate，
+        // 不能把根 manifest 当成包。
+        assert!(nearest_cargo_package(root, "crates/missing/src/lib.rs").is_none());
+    }
+
+    /// R4 回归：同目录测试文件能被找到（`X.test.tsx` / `__tests__/X.test.ts`）。
+    #[test]
+    fn test_find_sibling_test_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join("gui/src/components");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("HotkeysPanel.tsx"), "export {}").unwrap();
+        std::fs::write(dir.join("HotkeysPanel.test.tsx"), "").unwrap();
+
+        let found = find_sibling_test_file(root, "gui/src/components/HotkeysPanel.tsx")
+            .expect("应找到同名测试文件");
+        assert!(found.ends_with("HotkeysPanel.test.tsx"));
+
+        // 没有对应测试时必须返回 None（调用方据此跳过，而不是跑全量）。
+        std::fs::write(dir.join("NoTest.tsx"), "export {}").unwrap();
+        assert!(find_sibling_test_file(root, "gui/src/components/NoTest.tsx").is_none());
+
+        // 编辑测试文件自身不应递归找"它的测试"。
+        assert!(find_sibling_test_file(root, "gui/src/components/HotkeysPanel.test.tsx").is_none());
+    }
+
+    /// R4 回归：`X.<主题>.test.tsx` 形式的测试文件必须能被找到。
+    ///
+    /// 本仓库实测命名：`ChatPanel.steer.test.tsx`、`Settings.providerDialog.test.ts`。
+    /// 旧实现只做 `X.test.tsx` 严格同名匹配，这些组件会被判为"无对应测试"而跳过
+    /// 检查（或退回全量），等于该组件的编辑失去自动验证。
+    #[test]
+    fn test_find_sibling_test_file_themed_variant() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join("gui/src/components");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ChatPanel.tsx"), "export {}").unwrap();
+        std::fs::write(dir.join("ChatPanel.steer.test.tsx"), "").unwrap();
+        std::fs::write(dir.join("Settings.tsx"), "export {}").unwrap();
+        std::fs::write(dir.join("Settings.providerDialog.test.ts"), "").unwrap();
+
+        let found = find_sibling_test_file(root, "gui/src/components/ChatPanel.tsx")
+            .expect("应找到 ChatPanel.steer.test.tsx");
+        assert!(
+            found.ends_with("ChatPanel.steer.test.tsx"),
+            "实际={found:?}"
+        );
+
+        let found = find_sibling_test_file(root, "gui/src/components/Settings.tsx")
+            .expect("应找到 Settings.providerDialog.test.ts");
+        assert!(
+            found.ends_with("Settings.providerDialog.test.ts"),
+            "实际={found:?}"
+        );
+
+        // 前缀必须以下一个字符 `.` 为界：`ChatPanelX.test.tsx` 不得配给 ChatPanel.tsx
+        std::fs::write(dir.join("ChatPanelX.test.tsx"), "").unwrap();
+        let found = find_sibling_test_file(root, "gui/src/components/ChatPanel.tsx").unwrap();
+        assert!(
+            found.ends_with("ChatPanel.steer.test.tsx"),
+            "不得误配 ChatPanelX.test.tsx，实际={found:?}"
+        );
+    }
+
+    /// P1-2 回归：与本文件无关的错误必须折叠成一行统计，不能让模型以为是自己引入的。
+    #[test]
+    fn test_filter_errors_by_file_drops_unrelated() {
+        let output = "\
+error[E0308]: mismatched types
+ --> gui/src-tauri/src/commands/chat.rs:749:28
+  |
+749 |         .set_user_input_tx(user_input_tx)
+  |          ^^^^^^^^^^^^^^^^^ expected `Option<UnboundedSender<String>>`
+";
+        let filtered = filter_errors_by_file(output, "gui/src/components/ChatPanel.tsx");
+        assert!(
+            filtered.contains("与本次编辑无关的错误"),
+            "无关错误必须折叠：{filtered}"
+        );
+        assert!(
+            !filtered.contains("expected `Option<UnboundedSender<String>>`"),
+            "无关错误的正文不得原样回给模型：{filtered}"
+        );
+        assert!(filtered.contains("chat.rs"), "应点出无关文件：{filtered}");
+    }
+
+    /// P1-2 回归：**同名文件不得互相误认**。
+    ///
+    /// 本仓库有 4 个 `config.rs`（core / sandbox / server / gui commands）。
+    /// 旧实现只比文件名，编辑 `gui/src-tauri/src/commands/config.rs` 时，
+    /// `crates/sinocode-core/src/config.rs` 的错误会被误判为"本文件"而原样回给
+    /// 模型 → 模型去改别人的文件。改用路径后缀（≥2 段）判定。
+    #[test]
+    fn test_filter_errors_by_file_does_not_confuse_same_filename() {
+        let output = "error[E0308]: mismatched types
+ --> crates/sinocode-core/src/config.rs:120:9
+  |
+120 |     let x: u32 = \"s\";
+  |            ^^^ expected `u32`, found `&str`
+";
+        let filtered = filter_errors_by_file(output, "gui/src-tauri/src/commands/config.rs");
+        assert!(
+            !filtered.contains("expected `u32`"),
+            "同名但不同路径的错误不得被当成本文件错误：{filtered}"
+        );
+        assert!(
+            filtered.contains("与本次编辑无关") || filtered.trim().is_empty(),
+            "应折叠为无关统计：{filtered}"
+        );
+
+        // 本文件（同名且路径匹配）的错误仍必须保留
+        let own = "error[E0308]: mismatched types
+ --> gui/src-tauri/src/commands/config.rs:88:5
+";
+        let kept = filter_errors_by_file(own, "gui/src-tauri/src/commands/config.rs");
+        assert!(
+            kept.contains("config.rs:88:5"),
+            "本文件错误必须保留：{kept}"
+        );
+    }
+
+    /// P1-2 回归：本文件自身的错误必须保留（不能被过滤掉）。
+    #[test]
+    fn test_filter_errors_by_file_keeps_own_errors() {
+        let output = "\
+src/components/ChatPanel.tsx(4713,17): error TS2322: Type '(...) => Promise<void>' is not assignable
+";
+        let filtered = filter_errors_by_file(output, "gui/src/components/ChatPanel.tsx");
+        assert!(
+            filtered.contains("error TS2322"),
+            "本文件错误必须保留：{filtered}"
+        );
+        assert!(!filtered.contains("与本次编辑无关"), "{filtered}");
+    }
+
+    /// R4 回归：`.tsx` 的自动测试必须是「单文件 vitest 或无对应测试即跳过」，
+    /// 绝不能落到 Rust 全量 `cargo test` 上。
+    #[tokio::test]
+    async fn test_run_tests_for_file_tssx_never_runs_cargo() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        std::fs::create_dir_all(root.join("gui/src/components")).unwrap();
+        std::fs::write(root.join("gui/package.json"), "{\"name\":\"gui\"}").unwrap();
+        std::fs::write(root.join("gui/src/components/Lonely.tsx"), "export {}").unwrap();
+
+        let result = run_tests_for_file(root, "gui/src/components/Lonely.tsx").await;
+        // 没有同名测试 → 跳过，且原因必须点明"未找到测试文件"，不能是 cargo 输出。
+        assert!(result.skipped, "无对应测试时应跳过：{:?}", result);
+        assert!(
+            result.output.contains("未找到") && result.output.contains("测试文件"),
+            "跳过原因必须明确：{}",
+            result.output
+        );
+        assert!(
+            !result.output.contains("cargo") && !result.output.contains("Compiling"),
+            "绝不能在 .tsx 编辑路径上跑 cargo：{}",
+            result.output
+        );
     }
 }

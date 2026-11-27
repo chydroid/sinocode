@@ -774,6 +774,146 @@ fn test_command_family() {
     assert_eq!(command_family(""), "");
 }
 
+/// v1.0.603 回归：`cd <dir>; <command>` 组合命令必须归到**真实动作**的命令族。
+///
+/// 会话实证（2026-11-27 GUI）：模型大量写
+/// `cd D:\develop\sinocode\gui; npx tsc --noEmit ...` 与
+/// `cd D:\develop\sinocode; git status --short; ...`。旧实现取「首词+首个非旗标」，
+/// `cd X; git status` 归成 `cd D:\develop\sinocode;`，与纯 `git status` 分属
+/// 两个命令族 —— 40 次 git status 被拆散，churn 计数凑不满阈值。
+#[test]
+fn test_command_family_strips_cd_prefix() {
+    assert_eq!(
+        command_family(
+            r"cd D:\develop\sinocode; git status --short; echo '---LOG---'; git log --oneline -4"
+        ),
+        "git status"
+    );
+    assert_eq!(
+        command_family(r"cd D:\develop\sinocode\gui; npx tsc --noEmit -p tsconfig.json"),
+        "npx tsc"
+    );
+    // 与不带 cd 的同一条命令必须是同一族（否则计数被拆散）
+    assert_eq!(
+        command_family(r"cd D:\develop\sinocode; git diff --stat"),
+        command_family("git diff --stat")
+    );
+    // 纯 cd 命令保持原样（没有真实动作）
+    assert_eq!(command_family("cd D:\\develop"), "cd D:\\develop");
+}
+
+/// v1.0.603 回归：只读取证判定必须基于**完整命令**，且拒绝带写副作用的变体。
+///
+/// 自查发现的真实误判（按命令族判定的旧实现）：
+/// - `git branch -D feature`（删分支）/ `git branch new-feature`（建分支）被当成
+///   `git branch` 家族 → 误判为只读；
+/// - `git diff --output=patch.diff`（写文件）被当成 `git diff` 家族 → 误判为只读；
+/// - `Get-Content x.log`、`Select-String -Path a.rs` 因命令族含目标而**永远匹配不上**
+///   白名单（死条目）。
+///
+/// 任何一条都会让模型用"带副作用的命令"刷掉低产出计数，或让守卫漏计。
+#[test]
+fn test_is_readonly_probe_command() {
+    // 纯读取：应判为只读
+    for c in [
+        "git status --short",
+        "git log --oneline -4",
+        "git diff --stat",
+        "git show 78a3f146 --stat",
+        "git rev-parse HEAD",
+        "git stash list",
+        "rg pattern src/",
+        "grep -rn foo .",
+        "ls -la",
+        "cat README.md",
+        "Get-Content .sinocode/nsis_build.log -Tail 4",
+        "Select-String -Path a.rs 'needle'",
+        r"cd D:\develop\sinocode; git status --short; echo '---LOG---'; git log --oneline -4",
+        "git log --oneline | head -5",
+    ] {
+        // `grep -rn` / `rg` 只读；但 `find ... -delete` 有副作用，见下方负例。
+        assert!(is_readonly_probe_command(c), "应判为只读取证: {c}");
+    }
+
+    // 有副作用：必须判为非只读（防"刷计数器"绕过守卫）
+    for c in [
+        "git branch -D feature",
+        "git branch new-feature",
+        "git remote add origin https://x",
+        "git diff --output=patch.diff",
+        "git add -A",
+        "git commit -m x",
+        "git stash drop",
+        "cargo build --release",
+        "cargo test -p sinocode-core",
+        "npm install",
+        "rm -rf x",
+        "mv a b",
+        "find . -name '*.tmp' -delete",
+        "git log --oneline > out.txt",
+        r"cd D:\develop\sinocode; git status --short; rm -rf x",
+        // 非白名单可执行名（任何未知命令都按"可能有副作用"处理）
+        r"cd D:\develop\sinocode\gui && npx tsc --noEmit",
+    ] {
+        assert!(
+            !is_readonly_probe_command(c),
+            "带副作用的命令不得判为只读: {c}"
+        );
+    }
+
+    // 只有 cd：没有任何真实动作 → 非只读（避免空命令刷计数器）
+    assert!(!is_readonly_probe_command("cd D:\\develop"));
+}
+
+/// v1.0.603 回归：带只读探测标记时，`run_command(git status)` 也算只读轮。
+///
+/// 会话实证：17:30–17:43 共 94 次调用、0 次写入（34 次 git status），但
+/// `run_command` 注册为 High，`is_readonly_tool` 恒 false，导致每轮都清零
+/// `low_output_iterations`，低产出守卫全程沉默。
+#[test]
+fn test_is_low_output_iteration_with_readonly_probe() {
+    // 未标探测时：run_command 不算只读（保持既有语义）
+    assert!(!is_low_output_iteration_with(
+        &[("run_command", false)],
+        0,
+        &[]
+    ));
+    // 已标为只读取证时：算只读轮 → 计入低产出
+    assert!(is_low_output_iteration_with(
+        &[("run_command", false)],
+        0,
+        &[0]
+    ));
+    // 正文足够长（已交付内容）→ 不算低产出
+    assert!(!is_low_output_iteration_with(
+        &[("run_command", false)],
+        LOW_OUTPUT_CONTENT_THRESHOLD,
+        &[0]
+    ));
+    // 同轮出现编辑 → 有实质产出，即便标了探测也不算
+    assert!(!is_low_output_iteration_with(
+        &[("run_command", false), ("edit_file", false)],
+        0,
+        &[0]
+    ));
+    // todo_write → 有实质产出
+    assert!(!is_low_output_iteration_with(
+        &[("run_command", false), ("todo_write", false)],
+        0,
+        &[0]
+    ));
+}
+
+/// v1.0.603 回归：默认阈值从 64 回调到 16（64 使 26 分钟空转零干预）。
+#[test]
+fn test_default_max_low_output_iterations_is_actionable() {
+    let max = default_max_low_output_iterations();
+    assert_eq!(max, 16, "默认阈值必须能让真实空转在合理轮数内触发");
+    // stage-0 提示应在第 8 轮出现（而不是 32 轮）
+    assert_eq!(low_output_nudge_checkpoint(max, 0), Some(8));
+    assert_eq!(low_output_nudge_checkpoint(max, 1), Some(12));
+}
+
 /// 回归测试：低产出（只读空转）判定——与工具调用参数签名无关。
 ///
 /// 现场事故：模型靠"换文件/换行范围"让 `consecutive_no_content_iterations`
@@ -2123,6 +2263,127 @@ async fn test_normal_flow() {
 /// 测试：系统提示注入真实模型名，避免模型虚构身份
 ///
 /// 用户询问"当前使用的模型名"时，模型应能如实回答。此测试驱动
+/// P1-3 回归（2026-11-27 空转会话）：验证型任务必须注入**一次性完成判据**，
+/// 让模型知道"验到什么程度算完成"，并明确禁止重复执行同一检查。
+///
+/// 会话实证：用户只说「确认你写的代码是否有问题」，模型在 17:17–17:43 做了
+/// 208 次工具调用（73 次 git status、74 次 read_file、仅 5 次写入），
+/// 17:30 之后 94 次调用 0 次写入。它在 17:40:41 已写下
+/// "I need to stop this meaningless repeated reading"，却停不下来——
+/// 上下文里从未出现"完成判据"。
+#[tokio::test]
+async fn test_verification_task_gets_completion_criteria() {
+    let provider = MockProvider::new_with_text_response("ok");
+    let mut agent = create_test_agent(provider);
+
+    // `last_user_input` 由 `run_turn` 写入（本测试不走完整 turn），直接赋值模拟同口径。
+    agent.last_user_input = Some("确认你写的代码是否有问题，有问题就修复".to_string());
+    agent
+        .handle_event(AgentEvent::UserMessage(
+            "确认你写的代码是否有问题，有问题就修复".to_string(),
+        ))
+        .await
+        .unwrap();
+    agent.step_build_prompt().await.unwrap();
+
+    let sys_prompt: String = agent
+        .messages
+        .iter()
+        .filter(|m| m.role == "system")
+        .map(|m| m.content.as_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(
+        sys_prompt.contains("Verification-scope guidance"),
+        "验证型任务必须注入完成判据段: {sys_prompt}"
+    );
+    assert!(
+        sys_prompt.contains("Running the same check twice with the same result IS NOT progress"),
+        "必须明确「同一检查重复执行不算进展」"
+    );
+    assert!(
+        sys_prompt.contains("the TOOL result wins"),
+        "必须声明工具实测优先于注入的 Git 快照"
+    );
+}
+
+/// 非验证型任务不得注入完成判据（避免污染普通编码任务的上下文）。
+#[tokio::test]
+async fn test_non_verification_task_has_no_completion_criteria() {
+    let provider = MockProvider::new_with_text_response("ok");
+    let mut agent = create_test_agent(provider);
+
+    agent.last_user_input = Some("把设置页的按钮颜色改成蓝色".to_string());
+    agent
+        .handle_event(AgentEvent::UserMessage(
+            "把设置页的按钮颜色改成蓝色".to_string(),
+        ))
+        .await
+        .unwrap();
+    agent.step_build_prompt().await.unwrap();
+
+    let sys_prompt: String = agent
+        .messages
+        .iter()
+        .filter(|m| m.role == "system")
+        .map(|m| m.content.as_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(
+        !sys_prompt.contains("Verification-scope guidance"),
+        "普通任务不应注入验证判据: {sys_prompt}"
+    );
+}
+
+/// `is_verification_task` 判定口径（防止后续调词表把普通任务误判成验证型）。
+#[test]
+fn test_is_verification_task_classification() {
+    // 会话里真实的两条用户指令
+    assert!(is_verification_task(
+        "检查一下你的全部实现代码是否有问题，有问题就修复"
+    ));
+    assert!(is_verification_task("确认你写的代码是否有问题"));
+    // 其他真实变体
+    assert!(is_verification_task("复核一下这些改动"));
+    assert!(is_verification_task(
+        "verify your implementation, fix if broken"
+    ));
+    // 非验证型：纯实现/纯问答
+    assert!(!is_verification_task("给设置页增加一个快捷键 Tab"));
+    assert!(!is_verification_task("打包发布新版本"));
+    assert!(!is_verification_task("顺便优化一下这里"));
+    // 只有动作词没有代码目标 → 不算（避免「检查天气」这类误判）
+    assert!(!is_verification_task("检查一下明天的天气"));
+
+    // v1.0.603：注入的脚手架消息不得触发判据（它们同样含「确认/验证/问题」）。
+    // 会话实证：`<system-reminder>` 待办撤回消息里写着「请先执行对应验证命令并确认…」，
+    // 若参与判定会把普通编码轮次误标为验证型。
+    for injected in [
+        "<system-reminder>
+以下待办被标记为 completed，但历史里找不到对应的验证证据…
+请先执行对应验证命令并确认",
+        "[历史消息摘要: 中段消息已折叠…]
+验证：cargo check 后端 + tsc typecheck",
+        "=== 原始用户任务目标 ===
+请确认代码是否有问题",
+    ] {
+        assert!(
+            !is_verification_task(injected),
+            "引擎注入的脚手架消息不得触发验证判据: {injected}"
+        );
+    }
+    // 但**用户插话**（[用户补充信息] 包装的是用户原话）必须触发：
+    // 本会话空转正是从「你现在只要确认你写的代码是否有问题」开始。
+    assert!(
+        is_verification_task(
+            "1. 同事正在修改他的代码，你不用管，你现在只要确认你写的代码是否有问题"
+        ),
+        "用户插话中的验证意图必须被识别"
+    );
+}
+
 /// step_build_prompt 构建 Prompt，断言系统提示中注入当前模型名标记。
 #[tokio::test]
 async fn test_build_prompt_injects_current_model_name() {

@@ -496,6 +496,21 @@ async fn git_snapshot_reports_branch_dirty_and_recent_commits() {
         snap.contains("feat: 初始提交"),
         "应包含最近提交信息: {snap}"
     );
+    // R2 回归（2026-11-27 空转会话）：快照必须是"非权威补充信息"，并明确禁止
+    // 为核对快照而重复 git status。旧文案只写"可能已过时"，模型据此每轮都去
+    // 执行一次 git status 核对，17:17–17:43 累计 73 次。
+    assert!(
+        snap.contains("非权威") || snap.contains("补充信息"),
+        "快照必须自述为补充信息而非权威: {snap}"
+    );
+    assert!(
+        snap.contains("以工具输出为准") || snap.contains("以工具实测为准"),
+        "快照必须声明冲突时以工具实测为准: {snap}"
+    );
+    assert!(
+        snap.contains("不要为了核对本快照而重复执行 git status"),
+        "快照必须显式禁止为核对而重复 git status: {snap}"
+    );
 }
 
 #[tokio::test]

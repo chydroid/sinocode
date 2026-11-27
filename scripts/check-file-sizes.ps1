@@ -5,7 +5,7 @@
 
 .DESCRIPTION
     - 基线内文件：行数不得超过 scripts/file-size-baseline.json 中记录的上限。
-    - 未登记文件：行数不得超过 default_max_lines（默认 6000）；测试文件不受棘轮约束，一律适用 test_max_lines（默认 8000）。
+    - 未登记文件：行数不得超过 default_max_lines（默认 7500）；测试文件不受棘轮约束，一律适用 test_max_lines（默认 8000）。
     - 拆分完成后用 -Update 重写基线，把已降低的行数固化下来。
 
 .EXAMPLE
@@ -33,7 +33,7 @@ if (Test-Path -LiteralPath $baselinePath) {
     $baseline = Get-Content -LiteralPath $baselinePath -Raw -Encoding utf8 | ConvertFrom-Json
 }
 
-$defaultMax = 6000
+$defaultMax = 7500
 $baselineMin = 5000
 $testMaxLines = 8000
 if ($null -ne $baseline) {

@@ -1418,6 +1418,35 @@ impl AgentLoop {
                                     .collect()
                             })
                             .unwrap_or_default();
+                        // v1.0.603：`run_command` 跑纯只读取证命令（git status/diff/log、
+                        // grep、cat 等）时也算"只读轮"。否则模型每轮跑一次 git status
+                        // 就把 low_output_iterations 归零，低产出守卫永不计数
+                        // （2026-11-27 会话 17:30–17:43 共 94 次调用 0 次写入，
+                        // 其中 34 次 git status，重放最长只有 26 轮，够不到 64）。
+                        let readonly_probes: Vec<usize> = self
+                            .last_inference_tool_calls
+                            .as_ref()
+                            .map(|tcs| {
+                                tcs.iter()
+                                    .enumerate()
+                                    .filter(|(_, tc)| {
+                                        if tc.function.name != "run_command" {
+                                            return false;
+                                        }
+                                        let args: serde_json::Value =
+                                            serde_json::from_str(&tc.function.arguments)
+                                                .unwrap_or(serde_json::Value::Null);
+                                        args.get("command")
+                                            .and_then(|c| c.as_str())
+                                            .map(|cmd| {
+                                                super::heuristics::is_readonly_probe_command(cmd)
+                                            })
+                                            .unwrap_or(false)
+                                    })
+                                    .map(|(i, _)| i)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         let content_chars = self
                             .last_inference_content
                             .as_deref()
@@ -1432,7 +1461,11 @@ impl AgentLoop {
                         if iter_polling_only {
                             low_output_iterations = 0;
                             low_output_nudge_stage = 0;
-                        } else if is_low_output_iteration(&iter_tools, content_chars) {
+                        } else if is_low_output_iteration_with(
+                            &iter_tools,
+                            content_chars,
+                            &readonly_probes,
+                        ) {
                             low_output_iterations += 1;
                         } else {
                             low_output_iterations = 0;

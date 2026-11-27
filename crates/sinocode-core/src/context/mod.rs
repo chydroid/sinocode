@@ -2143,6 +2143,72 @@ impl ContextManager {
     /// - 命中关键词的行原样保留（单行截断到 `FINDING_LINE_CAP`），单条消息最多
     ///   摘 `MAX_FINDINGS_PER_MESSAGE` 行，避免长报告把清单撑爆；
     /// - 一行都没命中时退回保留首个非空行，保证不空手。
+    ///
+    /// 判定一条助手陈述是否属于「实质进展」（可作为折叠摘要的区间末尾进展）。
+    ///
+    /// 【要解决的问题】折叠摘要的「最近进展」被模型当作"我上一步做到哪了"。若它
+    /// 是「我继续复核…」「先确认…」这类**开场白/待办句**，模型就会为这句待办继续
+    /// 找证据，形成自我续写的空转环。2026-11-27 GUI 会话实证：210 条有正文的
+    /// assistant 消息里 114 条是这种 ≤120 字的铺垫句，而摘要恰好在 3 次连续压缩里
+    /// 都选中了其中一句（reset 1481 第 3 条摘要的 `[最近进展]` =
+    /// 「我复核实际 git 状态，并检查本次会话所写代码是否有遗留问题。」），
+    /// 之后 26 分钟 94 次工具调用零写入。
+    ///
+    /// 【口径必须严】会话 210 条正文里 114 条是 ≤120 字铺垫句。草稿版「含反引号
+    /// 即实质」会把 125 条判为实质，其中 35 条正是「继续推进。先修复 `persistNow`
+    /// 前向引用问题。」这类铺垫句（反引号只提到符号名，不是结论）。
+    /// 因此：短文本（< 200 字）必须命中结论词或真实 `file:line` 行号引用，
+    /// 单靠反引号不算实质。
+    fn is_substantive_progress(text: &str) -> bool {
+        const SUBSTANTIVE_MIN_CHARS: usize = 200;
+        let trimmed = text.trim();
+        if trimmed.chars().count() >= SUBSTANTIVE_MIN_CHARS {
+            return true;
+        }
+        const CONCLUSION_WORDS: &[&str] = &[
+            "已确认",
+            "已完成",
+            "已修复",
+            "已提交",
+            "已通过",
+            "根因",
+            "结论",
+            "证据",
+            "修复了",
+            "问题在于",
+            "confirmed",
+            "concluded",
+            "root cause",
+            "verified",
+        ];
+        if CONCLUSION_WORDS.iter().any(|w| trimmed.contains(w)) {
+            return true;
+        }
+        trimmed.split_whitespace().any(Self::is_file_line_reference)
+    }
+
+    /// 是否为 `file:line` 形式的行号引用（`README.md:12`、`src/a/b.ts:7`）。
+    ///
+    /// 要求冒号前 token 形如路径（含 `/`、`\`、`.` 扩展名，或带反引号包裹），
+    /// 冒号后是纯数字；两者都满足才算。用于排除 `12:30`、`a:b`、`E0308:xxx`
+    /// 这类误命中。
+    fn is_file_line_reference(token: &str) -> bool {
+        let cleaned = token.trim_matches(|c: char| {
+            c == '`' || c == '(' || c == ')' || c == ',' || c == '。' || c == '，' || c == ':'
+        });
+        let Some((left, right)) = cleaned.rsplit_once(':') else {
+            return false;
+        };
+        if left.is_empty() || right.is_empty() {
+            return false;
+        }
+        if !right.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        // 左侧必须是路径样式：含分隔符、含扩展名点，或本身是已知文件名。
+        left.contains('/') || left.contains('\\') || left.contains('.')
+    }
+
     fn collect_findings(text: &str, out: &mut Vec<String>) {
         const KEYWORDS: &[&str] = &[
             "bug", "问题", "缺陷", "根因", "原因", "结论", "发现", "修复", "P0", "P1", "P2",
@@ -2235,6 +2301,18 @@ impl ContextManager {
         // 递归嵌进新摘要（摘录上限 900 字符），文件 META 清单也只增不减——头部
         // 字节每轮裁剪都变，其后全部前缀缓存作废。这里把连续出现在最前部的合成
         // 消息整体摘出、原字节保留，新摘要只描述本轮新增的中段并追加在其后。
+        //
+        // v1.0.603（2026-11-27 GUI 会话空转实证）：**不能丢弃更早的摘要**。
+        // 会话里堆了 3 条摘要（16:58 / 17:23 / 17:39），最早那条的进展标签写的是
+        // 40 分钟前早已完成的一句 "I'll fix it by wrapping a compact send handler"。
+        // 曾试图靠"只留最新一条、丢弃更早"来消除这条化石，但那会改动历史头部字节，
+        // 击穿其后**全部**前缀缓存（本仓库刻意维持的前缀稳定不变式，见
+        // `test_layer2_collapse_pins_existing_head_summary_across_growth`）。
+        //
+        // 改用零字节代价的语义修复：每条摘要都自述为「已折叠的历史区间」，
+        // 且进展标签写成「本区间末尾进展」——模型据此知道它描述的是**该区间**、
+        // 不是当前状态（当前状态在更靠后的摘要与原文里）。旧标签「最近进展」
+        // 才是把化石误读成现状的根源。
         let mut pinned_msgs: Vec<ChatMessage> = Vec::new();
         let mut pinned_text = String::new();
         {
@@ -2453,7 +2531,19 @@ impl ContextManager {
                         if first_assistant_text.is_none() {
                             first_assistant_text = Some(t.clone());
                         }
-                        last_assistant_text = Some(t);
+                        // v1.0.603：`[最近进展]` 必须取**实质结论**，而不是套路铺垫句。
+                        // 2026-11-27 GUI 会话实证：210 条有正文的 assistant 消息里 114 条
+                        // 是「我继续复核/先确认/继续完成…」这类 ≤120 字的开场白。旧实现
+                        // 只要非空就覆盖，于是折叠摘要的「最近进展」常常是
+                        // 「我复核实际 git 状态，并检查本次会话所写代码是否有遗留问题。」
+                        // —— 一句待办，而不是结论；模型读到它便继续"复核"，自我续写空转。
+                        //
+                        // 口径：遇到实质消息就记录；遇到铺垫句**不覆盖**已有记录，
+                        // 只在从未记录过时兜底使用（保证标签非空）。这样"最后一条是
+                        // 开场白"时，最近进展仍指向最近一条真正的结论。
+                        if Self::is_substantive_progress(&t) || last_assistant_text.is_none() {
+                            last_assistant_text = Some(t.clone());
+                        }
                         // 折叠时只保留 first/last 助手陈述会丢掉中间轮次的结论，
                         // 导致模型重新推导同一结论；这里顺手把关键行摘出来备用。
                         Self::collect_findings(&text, &mut middle_findings);
@@ -2598,8 +2688,16 @@ impl ContextManager {
             // 该计数每轮随新增消息递增，而折叠摘要位于历史前部，一旦数字变化，
             // 其后所有消息的前缀缓存全部作废（openai 协议对前缀字节零容忍）。
             // 改用定性的「已折叠」表述：信息量不减，字节跨轮稳定。
+            //
+            // v1.0.603：标题必须**声明自身是历史区间摘要**，并指向更靠后的最新摘要。
+            // 会话里同时存在多条摘要（锚定的旧摘要 + 本轮新增）时，旧摘要的
+            // `[最近进展]` 指的是"它的区间末尾"，不是"当前最新状态"。旧标题
+            // 「保留关键结论与最近进展」让模型把历史区间当成现状，于是拿 40 分钟前
+            // 那句待办继续复核（17:17–17:43 共 73 次 git status）。
             let mut summary = String::from(COLLAPSED_SUMMARY_MARKER);
-            summary.push_str("中段消息已折叠, 保留关键结论与最近进展]");
+            summary.push_str(
+                "已折叠的历史区间, 仅代表该区间内的结论；当前最新状态见更靠后的摘要/原文]",
+            );
             // v1.0.495：子代理派发状态声明——折叠摘要里若混杂了「子代理超时/轮询/回填」
             // 之类的历史叙述，模型容易泛化成「子代理结果已拿到、别再派」，从而在后续
             // 需要派发时只口头复述旧结论而不实际调用 run_subagents_parallel（会话
@@ -2665,9 +2763,48 @@ impl ContextManager {
                 );
             }
             // 最近的进展/总结 + 最近用户指令（避免与上面重复输出）
+            //
+            // v1.0.603：折叠段的"最近进展"与"最早方案"可能是同一条（折叠段只剩
+            // 一条实质消息时），此时旧实现会整段跳过、导致**「最近进展」标签缺失**
+            // —— 模型看到的是只有"最早方案"的摘要，于是把那句旧方案当成最新状态继续
+            // 推进。这里改为：折叠段无可用的最新进展时，先回落到**保留窗口里**
+            // （原文就在下文）最近一条实质消息，并明确标注它已在原文里；仍无则
+            // 明确说明"折叠点之后是工具调用与只读探查，无新的实质结论"，
+            // 而不是沉默或输出空标签。
+            let mut recent_progress_written = false;
             if let Some(ref a) = last_assistant_text {
                 if Some(a) != first_assistant_text.as_ref() {
-                    pushed_cap("[最近进展（助手最近陈述）]", a);
+                    // v1.0.603：标签写明「本区间」，避免模型把历史区间的进展当成当前状态。
+                    pushed_cap("[本区间末尾进展]", a);
+                    recent_progress_written = true;
+                }
+            }
+            if !recent_progress_written {
+                // 反向找最近一条**实质** assistant 陈述（保留窗口里往往是"最后
+                // 一条是开场白、实质结论在它前一条"的形态）。
+                let fallback = recent_msgs
+                    .iter()
+                    .rev()
+                    .filter(|m| m.role == "assistant")
+                    .map(|m| m.content.as_text().to_string())
+                    .find(|t| Self::is_substantive_progress(t));
+                match fallback {
+                    Some(t) => {
+                        let mut note = t;
+                        note.push_str(
+                            "\n（此条出自折叠点之后的原文，原文仍在下方上下文里，\
+                             可直接引用，不要据本摘要重新推导）",
+                        );
+                        pushed_cap("[本区间末尾进展]", &note);
+                    }
+                    None => {
+                        // 折叠点之后没有实质结论：显式说明，避免模型把旧方案当最新状态。
+                        pushed_cap(
+                            "[折叠点之后的进展]",
+                            "折叠点之后主要是工具调用与只读探查，没有产生新的实质结论；\
+                             如需了解细节请阅读下方原文，不要回到重新推导已完成的结论。",
+                        );
+                    }
                 }
             }
             if let Some(ref u) = last_user_text {
@@ -2735,7 +2872,6 @@ impl ContextManager {
         messages.extend(pinned_msgs);
         messages.extend(compressed_middle);
         messages.extend(recent_msgs);
-
         // 后置清理：移除压缩后产生的孤立 tool_result
         // 压缩可能删除了 assistant(tool_calls) 但保留了对应的 tool_result，
         // 导致 API 400 "tool role without previous assistant tool call"

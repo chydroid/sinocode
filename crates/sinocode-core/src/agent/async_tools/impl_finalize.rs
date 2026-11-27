@@ -866,6 +866,24 @@ impl AgentLoop {
             }
         }
 
+        // Git 快照按「工具事件」失效（v1.0.603 空转修复）。
+        //
+        // 旧实现只在**新用户轮次**复位 `git_snapshot_loaded`，同轮内一切命令都不会
+        // 让快照重建。后果是自维持的空转环：用户在 17:17 插话 → 采集快照（记的是
+        // 8b169710、2 个改动文件）→ 模型在同一轮里 commit 了 0438da6f/655f71c9、
+        // 工作区变成 7 个改动文件 → 快照文字永不更新 → 模型每轮读到「快照 vs 实测
+        // 不一致」→ 判定「快照过时、须复核」→ 再跑一次 git status → 实测又被下一轮
+        // 同一份旧快照否定。2026-11-27 GUI 会话实证：17:17–17:43 共 208 次工具调用，
+        // 其中 73 次是 git status，模型在 12 个时刻逐字点名 “the git snapshot is stale”。
+        //
+        // 任何可能改变仓库状态的命令成功后都让快照失效，下一轮构建提示词时重采
+        // （采集成本约几十毫秒，远低于一次 git status 往返 + 一轮 LLM）。
+        // `run_command` 覆盖 git/cargo/npm 等全部命令类工具；文件编辑类工具在
+        // `is_file_edit_tool` 名下单独判定（两者可能有交集，重复置位无害）。
+        if success && (tool_name == "run_command" || self.is_file_edit_tool(tool_name)) {
+            self.git_snapshot_loaded = false;
+        }
+
         // 编辑后钩子：自动 lint / 自动 test
         // 文件修改后自动检查代码质量，形成"编辑→检查→修复"闭环。
         // 判定依据是工具名（is_file_edit_tool），与调度方式无关：文件编辑类工具
