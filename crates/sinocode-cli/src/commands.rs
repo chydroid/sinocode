@@ -1203,22 +1203,26 @@ pub(crate) async fn handle_session(action: SessionAction) -> anyhow::Result<()> 
                         println!("📋 历史会话: (暂无)");
                     } else {
                         println!("📋 历史会话 (共 {} 个):", sessions.len());
-                        println!(
-                            "{:<36} {:<20} {:<8} {:<15} 标题",
-                            "ID", "更新时间", "消息数", "状态"
-                        );
-                        println!("{}", "─".repeat(100));
-                        for s in &sessions {
-                            let time_str = s.updated_at.format("%m-%d %H:%M").to_string();
-                            let title = s.title.as_deref().unwrap_or("未命名");
-                            println!(
-                                "{:<36} {:<20} {:<8} {:<15} {}",
-                                s.id,
-                                time_str,
-                                s.message_count,
-                                format!("{:?}", s.status),
-                                title
-                            );
+                        let mut seq = 0usize;
+                        for group in
+                            sinocode_core::session_store::group_sessions_by_project(&sessions)
+                        {
+                            let folder = group
+                                .label
+                                .rsplit(['/', '\\'])
+                                .find(|seg| !seg.is_empty())
+                                .unwrap_or(&group.label)
+                                .to_string();
+                            println!("📁 {}", folder);
+                            for s in &group.sessions {
+                                seq += 1;
+                                let time_str = s.updated_at.format("%m-%d %H:%M").to_string();
+                                let title = s.title.as_deref().unwrap_or("未命名");
+                                println!(
+                                    "  {:>3}. {:<36} {:<16} {:>4} 条  {}",
+                                    seq, s.id, time_str, s.message_count, title
+                                );
+                            }
                         }
                         println!();
                         println!("使用 sinocode --resume <ID> 恢复会话");
@@ -1777,7 +1781,8 @@ pub(crate) fn handle_help() -> anyhow::Result<()> {
     println!("SinoCode - 使用帮助");
     println!();
     println!("基本用法:");
-    println!("  sinocode                             交互模式");
+    println!("  sinocode                             TUI 模式（默认）");
+    println!("  sinocode --repl                      经典 REPL 交互模式");
     println!("  sinocode -p \"修复所有 clippy 警告\"   非交互模式");
     println!("  sinocode -m \"消息\"                  单次任务模式");
     println!("  sinocode --stdin                     从标准输入读取（管道模式）");
@@ -1803,7 +1808,7 @@ pub(crate) fn handle_help() -> anyhow::Result<()> {
     println!("  -h, --help              帮助信息");
     println!();
     println!("示例:");
-    println!("  sinocode                             交互模式");
+    println!("  sinocode                             TUI 模式（默认）");
     println!("  sinocode -p \"修复所有 clippy 警告\"   非交互模式");
     println!("  git diff | sinocode --stdin          管道模式");
     println!("  sinocode -e fast -p \"解释这个函数\"   快速模式");

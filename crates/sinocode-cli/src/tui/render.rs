@@ -1565,31 +1565,52 @@ fn render_session_picker(f: &mut Frame, area: Rect, app: &App) {
     };
 
     let mut lines: Vec<Line> = Vec::with_capacity(total);
-    for (i, m) in sessions.iter().enumerate() {
-        let title = m.title.as_deref().unwrap_or("(无标题)");
-        let time = m.updated_at.format("%m-%d %H:%M");
-        let id: String = m.id.chars().take(8).collect();
-        let count = m.message_count;
-        let marker = if i == cursor { "▸ " } else { "  " };
-        let idx = format!("{:>4}", i + 1);
-        // 标题截断按显示宽度（CJK 占 2 列），给时间/条数留出固定位。
-        // 40 列 = 20 个中文字符，比旧值多 6 个中文（12 个英文）——28 列时
-        // 中文标题只剩 14 字，用户认不出要恢复的是哪个会话。
-        let title_clip: String = clip_display_width(title, 40);
-        let row_text = format!(
-            "{marker}{idx}  {}  {}  [{:>3} 条]  {}",
-            id, time, count, title_clip
-        );
-        if i == cursor {
-            lines.push(Line::from(Span::styled(
-                row_text,
-                Style::default()
-                    .fg(Color::Cyan)
-                    .bg(Color::DarkGray)
-                    .add_modifier(Modifier::BOLD),
-            )));
-        } else {
-            lines.push(Line::from(Span::raw(row_text)));
+    let mut rendered = 0usize;
+    for (group_index, group) in sinocode_core::session_store::group_sessions_by_project(sessions)
+        .iter()
+        .enumerate()
+    {
+        let folder = group
+            .label
+            .rsplit(['/', '\\'])
+            .find(|seg| !seg.is_empty())
+            .unwrap_or(&group.label)
+            .to_string();
+        lines.push(Line::from(Span::styled(
+            format!("📁 {}", folder),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )));
+        rendered += 1;
+        for m in group.sessions.iter() {
+            let i = rendered - 1;
+            let title = m.title.as_deref().unwrap_or("(无标题)");
+            let time = m.updated_at.format("%m-%d %H:%M");
+            let id: String = m.id.chars().take(8).collect();
+            let count = m.message_count;
+            let marker = if i == cursor { "▸ " } else { "  " };
+            let idx = format!("{:>4}", i + 1 - group_index);
+            // 标题截断按显示宽度（CJK 占 2 列），给时间/条数留出固定位。
+            // 40 列 = 20 个中文字符，比旧值多 6 个中文（12 个英文）——28 列时
+            // 中文标题只剩 14 字，用户认不出要恢复的是哪个会话。
+            let title_clip: String = clip_display_width(title, 40);
+            let row_text = format!(
+                "{marker}{idx}  {}  {}  [{:>3} 条]  {}",
+                id, time, count, title_clip
+            );
+            if i == cursor {
+                lines.push(Line::from(Span::styled(
+                    row_text,
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .bg(Color::DarkGray)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            } else {
+                lines.push(Line::from(Span::raw(row_text)));
+            }
+            rendered += 1;
         }
     }
 

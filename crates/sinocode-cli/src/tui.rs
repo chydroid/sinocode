@@ -1611,9 +1611,9 @@ impl App {
 
         let user_message = text;
         // 终端窗口标题 = 当前任务精简描述（12 汉字 / 25 英文字符上限）。
-        crate::terminal_title::set_terminal_title(
-            &sinocode_core::task_title::derive_task_title(&user_message),
-        );
+        crate::terminal_title::set_terminal_title(&sinocode_core::task_title::derive_task_title(
+            &user_message,
+        ));
         // 「继续」不是新任务：新会话的首句是续跑提示时，接管上一会话的消息与 ID。
         // 否则用户看到的是一条从半截开始、模型也没有前文可接的新会话。
         if self.messages.is_empty()

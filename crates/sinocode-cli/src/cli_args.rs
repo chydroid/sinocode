@@ -67,9 +67,13 @@ pub struct Cli {
     #[arg(long, global = true, default_value_t = false)]
     pub debug: bool,
 
-    /// 启动 TUI 界面
+    /// 显式启动 TUI 界面（sinocode 不带参数时已默认进入 TUI）
     #[arg(long = "tui", default_value_t = false)]
     pub tui: bool,
+
+    /// 启动经典 REPL（行编辑提示符界面；默认入口是 TUI）
+    #[arg(long = "repl", default_value_t = false)]
+    pub repl: bool,
 
     /// Headless 模式：非交互式执行（用于 CI/CD）
     #[arg(long = "headless")]

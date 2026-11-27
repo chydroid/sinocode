@@ -158,7 +158,7 @@ pub(crate) async fn handle_save_session(session: &mut ReplSession) {
                     return;
                 }
             };
-            let data = build_session_data(
+            let mut data = build_session_data(
                 existing,
                 session_id.clone(),
                 title,
@@ -167,6 +167,9 @@ pub(crate) async fn handle_save_session(session: &mut ReplSession) {
                 runtime_entry_tree(session),
                 sinocode_core::session::SessionStatus::WaitingForUser,
             );
+            if data.project_root.is_none() {
+                data.project_root = Some(session.project_dir.to_string_lossy().into_owned());
+            }
             match store.save_data(&data).await {
                 Ok(_) => {
                     session.session_id = Some(session_id.clone());

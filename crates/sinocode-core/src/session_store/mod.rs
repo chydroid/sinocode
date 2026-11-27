@@ -481,6 +481,51 @@ pub struct SessionMetadata {
     pub project_root: Option<String>,
 }
 
+/// 会话历史的项目分组视图：组内保留输入顺序（调用方一般已按时间排序），
+/// 组间按「出现顺序」排列，未知项目集中到「未知项目」组，便于历史列表
+/// 按会话所在项目折叠辨认。
+#[derive(Debug, Clone)]
+pub struct ProjectSessionGroup {
+    /// 分组标题（项目根路径；无法归属时为「未知项目」）
+    pub label: String,
+    /// 该组内的会话元数据
+    pub sessions: Vec<SessionMetadata>,
+}
+
+/// 把会话元数据按所属项目根分组。
+///
+/// 分组键用 `normalize_project_root`，避免 `E:\proj` 与 `e:/proj/` 被拆成
+/// 两份；标题保留原始路径首段写法。无 `project_root` 的旧会话集中到
+/// 「未知项目」，不出现在任何项目组里。
+pub fn group_sessions_by_project(sessions: &[SessionMetadata]) -> Vec<ProjectSessionGroup> {
+    let mut groups: Vec<ProjectSessionGroup> = Vec::new();
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    const UNKNOWN: &str = "未知项目";
+
+    for session in sessions {
+        let raw_root = session.project_root.as_deref().unwrap_or(UNKNOWN);
+        let key = if raw_root == UNKNOWN {
+            UNKNOWN.to_string()
+        } else {
+            normalize_project_root(raw_root)
+        };
+        let position = match index.get(&key) {
+            Some(pos) => *pos,
+            None => {
+                groups.push(ProjectSessionGroup {
+                    label: raw_root.to_string(),
+                    sessions: Vec::new(),
+                });
+                index.insert(key.clone(), groups.len() - 1);
+                groups.len() - 1
+            }
+        };
+        groups[position].sessions.push(session.clone());
+    }
+
+    groups
+}
+
 /// 跨会话费用与 Token 用量聚合结果
 ///
 /// 由 `SessionStore::aggregate_costs()` 返回，用于 `/cost --all` 命令

@@ -144,7 +144,7 @@ cd gui && npm install && npm run tauri build
 ### 运行
 
 ```bash
-# CLI 交互模式
+# CLI 交互模式（默认进入 TUI，`--repl` 进入经典 REPL）
 cargo run -p sinocode-cli
 
 # CLI 单次执行（Headless）

@@ -83,7 +83,7 @@ pub fn derive_task_title(input: &str) -> String {
 
     // 首句：标点或换行后的一段就是当前任务，后面的约束/补充不进标题。
     let first = cleaned
-        .split(|c: char| matches!(c, '。' | '！' | '？' | ';' | '；' | '.' | '!' | '?' | '\n'))
+        .split(['。', '！', '？', ';', '；', '.', '!', '?', '\n'])
         .find(|part| !part.trim().is_empty())
         .unwrap_or(&cleaned)
         .trim();

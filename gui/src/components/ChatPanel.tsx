@@ -22,6 +22,7 @@ import {
   FiDownload,
   FiServer,
   FiMenu,
+  FiFolder,
 } from "react-icons/fi";
 import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
 import { toast } from "./Toast";
@@ -1867,6 +1868,26 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     document.addEventListener("mousedown", onDocClick);
     return () => document.removeEventListener("mousedown", onDocClick);
   }, [historyOpen]);
+
+  // 历史下拉按项目分组：后端已按项目隔离，这里只是把「当前项目」的
+  // 会话按 folder 折叠展示（一般只有一组），旧会话无 projectFolder 时
+  // 归入「未知项目」，避免直接平铺成一长串。
+  const groupedHistorySessions = useMemo(() => {
+    const groups: { label: string; sessions: SessionMetadata[] }[] = [];
+    const index = new Map<string, number>();
+    for (const meta of historySessions) {
+      const raw = meta.projectFolder ?? "未知项目";
+      const key = raw.toLowerCase();
+      const position = index.get(key);
+      if (position !== undefined) {
+        groups[position].sessions.push(meta);
+      } else {
+        index.set(key, groups.length);
+        groups.push({ label: raw, sessions: [meta] });
+      }
+    }
+    return groups;
+  }, [historySessions]);
 
   // R4.3g: 切换会话时保存旧会话输入草稿，恢复新会话草稿
   // R16-DEEP-032: 持久化到 localStorage，组件卸载（切换到仪表盘等）也不丢失
@@ -3742,20 +3763,31 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               ) : historySessions.length === 0 ? (
                 <div className="px-3 py-3 text-xs text-text-tertiary text-center">{t("chat.history.empty")}</div>
               ) : (
-                historySessions.map((meta) => (
-                  <button
-                    key={meta.id}
-                    type="button"
-                    onClick={() => handleLoadFromHistory(meta)}
-                    className={`flex flex-col gap-0.5 w-full px-3 py-2 text-left hover:bg-surface-hover transition-colors ${
-                      meta.id === activeSessionId ? "bg-surface-active" : ""
-                    }`}
-                  >
-                    <span className="text-xs text-text truncate">{meta.title || t("chat.new_session")}</span>
-                    <span className="text-2xs text-text-tertiary">
-                      {meta.messageCount} {t("chat.history.messages")} · {formatHistoryTime(meta.updatedAt)}
-                    </span>
-                  </button>
+                groupedHistorySessions.map((group) => (
+                  <div key={group.label}>
+                    <div className="px-3 py-1 text-2xs font-medium text-warning bg-surface-active/60 border-b border-border/40 flex items-center gap-1.5">
+                      <FiFolder className="w-3 h-3 flex-shrink-0" />
+                      <span className="truncate" title={`项目：${group.label}`}>
+                        {group.label}
+                      </span>
+                      <span className="text-text-tertiary">({group.sessions.length})</span>
+                    </div>
+                    {group.sessions.map((meta) => (
+                      <button
+                        key={meta.id}
+                        type="button"
+                        onClick={() => handleLoadFromHistory(meta)}
+                        className={`flex flex-col gap-0.5 w-full px-3 py-2 text-left hover:bg-surface-hover transition-colors ${
+                          meta.id === activeSessionId ? "bg-surface-active" : ""
+                        }`}
+                      >
+                        <span className="text-xs text-text truncate">{meta.title || t("chat.new_session")}</span>
+                        <span className="text-2xs text-text-tertiary">
+                          {meta.messageCount} {t("chat.history.messages")} · {formatHistoryTime(meta.updatedAt)}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
                 ))
               )}
             </div>

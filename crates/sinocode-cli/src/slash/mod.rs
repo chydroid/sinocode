@@ -1091,21 +1091,35 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                                 } else {
                                     println!("📂 已保存的会话 (共 {} 个):", sessions.len());
                                     println!("{}", "─".repeat(80));
-                                    for (i, meta) in sessions.iter().enumerate() {
-                                        let title = meta.title.as_deref().unwrap_or("(未命名)");
-                                        let time = meta.updated_at.format("%Y-%m-%d %H:%M");
-                                        // 按字符截断：会话 ID 理论上可能含非 ASCII
-                                        // （用户自定义/导入），按字节 &id[..8] 会 panic
-                                        let preview_id: String = meta.id.chars().take(8).collect();
-                                        println!(
-                                            "  {:>3}. [{}] {} ({} 条消息, {:?}) {}",
-                                            i + 1,
-                                            preview_id,
-                                            truncate_str(title, 40),
-                                            meta.message_count,
-                                            meta.status,
-                                            time
-                                        );
+                                    let mut seq = 0usize;
+                                    for group in
+                                        sinocode_core::session_store::group_sessions_by_project(
+                                            &sessions,
+                                        )
+                                    {
+                                        let folder = group
+                                            .label
+                                            .rsplit(['/', '\\'])
+                                            .find(|seg| !seg.is_empty())
+                                            .unwrap_or(&group.label)
+                                            .to_string();
+                                        println!("📁 {}", folder);
+                                        for meta in &group.sessions {
+                                            seq += 1;
+                                            let title = meta.title.as_deref().unwrap_or("(未命名)");
+                                            let time = meta.updated_at.format("%Y-%m-%d %H:%M");
+                                            let preview_id: String =
+                                                meta.id.chars().take(8).collect();
+                                            println!(
+                                                "  {:>3}. [{}] {} ({} 条消息, {:?}) {}",
+                                                seq,
+                                                preview_id,
+                                                truncate_str(title, 40),
+                                                meta.message_count,
+                                                meta.status,
+                                                time
+                                            );
+                                        }
                                     }
                                     println!("{}", "─".repeat(80));
                                     println!("💡 使用 /preview <id> 查看会话详情");
@@ -2272,23 +2286,42 @@ fn draw_session_picker(
 
     write!(out, "📂 恢复会话（{} 个）：\r\n", list.len())?;
     write!(out, "{}\r\n", "─".repeat(72))?;
-    for (i, m) in list.iter().enumerate().skip(scroll).take(rows) {
-        let title = m.title.as_deref().unwrap_or("(无标题)");
-        let time = m.updated_at.format("%m-%d %H:%M");
-        let id: String = m.id.chars().take(8).collect();
-        let marker = if i == cursor { "▸ " } else { "  " };
-        let idx = format!("{:>3}", i + 1);
-        let title_clip = truncate_str(title, 34);
-        if i == cursor {
-            queue!(out, SetAttribute(Attribute::Reverse))?;
+    let mut rendered = 0usize;
+    for group in sinocode_core::session_store::group_sessions_by_project(list) {
+        let folder = group
+            .label
+            .rsplit(['/', '\\'])
+            .find(|seg| !seg.is_empty())
+            .unwrap_or(&group.label)
+            .to_string();
+        if rendered >= scroll && rendered < scroll.saturating_add(rows) {
+            write!(out, "📁 {}\r\n", folder)?;
         }
-        write!(
-            out,
-            "{marker}{idx}  {}  {}  [{:>3} 条]  {}\r\n",
-            id, time, m.message_count, title_clip
-        )?;
-        if i == cursor {
-            queue!(out, SetAttribute(Attribute::Reset))?;
+        rendered += 1;
+        for m in group.sessions.iter() {
+            if rendered < scroll || rendered >= scroll.saturating_add(rows) {
+                rendered += 1;
+                continue;
+            }
+            let i = rendered - 1;
+            let title = m.title.as_deref().unwrap_or("(无标题)");
+            let time = m.updated_at.format("%m-%d %H:%M");
+            let id: String = m.id.chars().take(8).collect();
+            let marker = if i == cursor { "▸ " } else { "  " };
+            let idx = format!("{:>3}", i + 1);
+            let title_clip = truncate_str(title, 34);
+            if i == cursor {
+                queue!(out, SetAttribute(Attribute::Reverse))?;
+            }
+            write!(
+                out,
+                "{marker}{idx}  {}  {}  [{:>3} 条]  {}\r\n",
+                id, time, m.message_count, title_clip
+            )?;
+            if i == cursor {
+                queue!(out, SetAttribute(Attribute::Reset))?;
+            }
+            rendered += 1;
         }
     }
     write!(out, "{}\r\n", "─".repeat(72))?;

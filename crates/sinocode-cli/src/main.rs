@@ -194,12 +194,30 @@ fn absolutize_project_dir(dir: &str) -> String {
 
 /// 这次启动是否**真的**会进入 TUI 界面。
 ///
+/// 默认入口改为 TUI：无任何模式参数的普通启动（`sinocode`）且 stdin 是终端时
+/// 进入 TUI；stdin 被管道/重定向时保持 REPL（脚本输入依赖行读取）。显式
+/// `--repl` 永远走 REPL；显式 `--tui` 保持旧语义。
+///
 /// 日志层的挂载与 TUI 分支必须在同一个判据上：`main_inner` 里子命令、更新检查、
-/// MCP Server、`--mode rpc`、headless 都在 TUI 分支之前 `return`，只看 `--tui`
+/// MCP Server、`--mode rpc`、headless 都在 TUI 分支之前 `return`，只看「想进 TUI」
 /// 会把 `sinocode --tui doctor` 这类「带 --tui 但走别的分支」的启动也当成 TUI，
 /// 连带关掉 stdout 日志（用户看不到 doctor 的 tracing 输出）。
+fn wants_default_tui(cli: &Cli) -> bool {
+    !cli.tui
+        && !cli.repl
+        && cli.command.is_none()
+        && cli.prompt.is_none()
+        && cli.headless.is_none()
+        && cli.message.is_none()
+        && !cli.stdin
+        && cli.mode.is_none()
+        && !cli.check_update
+        && !cli.auto_update
+        && !cli.mcp_server
+}
+
 fn enters_tui(cli: &Cli) -> bool {
-    cli.tui
+    let explicit_tui = cli.tui
         && !cli.stdin
         && cli.prompt.is_none()
         && cli.headless.is_none()
@@ -208,6 +226,8 @@ fn enters_tui(cli: &Cli) -> bool {
         && !cli.auto_update
         && !cli.mcp_server
         && cli.mode.is_none()
+        && !cli.repl;
+    explicit_tui || (wants_default_tui(cli) && std::io::stdin().is_terminal())
 }
 
 /// 本次启动是否交互式入口（REPL / `--tui`）——pending 更新的应用门控。
@@ -218,6 +238,7 @@ fn enters_tui(cli: &Cli) -> bool {
 /// 口径一致，但不要求 tty（管道里的 REPL 也属交互会话）。
 fn interactive_entry_for_update(cli: &Cli) -> bool {
     cli.tui
+        || cli.repl
         || (cli.command.is_none()
             && cli.prompt.is_none()
             && cli.headless.is_none()
@@ -245,6 +266,7 @@ fn should_show_banner(cli: &Cli) -> bool {
         && cli.message.is_none()
         && !cli.stdin
         && !cli.tui
+        && (cli.repl || !std::io::stdin().is_terminal())
         && cli.mode.is_none()
         && !cli.mcp_server
         && !cli.check_update
@@ -857,7 +879,7 @@ async fn main_inner() -> anyhow::Result<()> {
     }
 
     // ── TUI 模式 ──
-    if cli.tui {
+    if enters_tui(&cli) {
         // 互斥参数显式告警：以下参数的处理在 TUI 分支 return 之后，TUI 模式下
         // 不生效——静默忽略会让用户以为参数已起作用（--resume 进了空会话、
         // -m 消息被丢弃）。--max-iterations / --effort 已传入，不再告警。
@@ -1360,6 +1382,18 @@ mod tests {
     }
 
     #[test]
+    fn default_launch_is_tui_when_stdin_is_a_terminal() {
+        // 判定只关心参数形态；tty 分支在当前测试进程里必然不成立，这里
+        // 只断言「无模式参数的启动不会被判成 REPL 专属形态」。
+        assert!(wants_default_tui(&parse_cli(&[])));
+        assert!(!wants_default_tui(&parse_cli(&["--repl"])));
+        assert!(!wants_default_tui(&parse_cli(&["--tui"])));
+        assert!(!wants_default_tui(&parse_cli(&["doctor"])));
+        assert!(!wants_default_tui(&parse_cli(&["-p", "hi"])));
+        assert!(!wants_default_tui(&parse_cli(&["--stdin"])));
+    }
+
+    #[test]
     fn enters_tui_is_false_when_another_mode_wins() {
         // 这些分支都在 TUI 分支之前 return：日志仍应走 stdout，
         // 否则 `sinocode --tui doctor` 的 tracing 输出会凭空消失。
@@ -1382,8 +1416,10 @@ mod tests {
     }
 
     #[test]
-    fn enters_tui_is_false_without_the_tui_flag() {
-        assert!(!enters_tui(&parse_cli(&[])));
+    fn explicit_repl_never_enters_tui() {
+        assert!(!enters_tui(&parse_cli(&["--repl"])));
+        // 组合参数同样不能误判（--tui 显式声明 + --repl 互相冲突时以 --repl 为准）
+        assert!(!enters_tui(&parse_cli(&["--tui", "--repl"])));
     }
 
     #[test]
@@ -1393,6 +1429,7 @@ mod tests {
         // 因此断言恒为 false——这里同时守住「纯交互启动也不该在这些参数下打」。
         for args in [
             &["-p", "hi"][..],
+            &["--repl"],
             &["--headless", "hi"],
             &["--stdin"],
             &["-m", "hi"],

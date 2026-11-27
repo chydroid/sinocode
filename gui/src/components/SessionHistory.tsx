@@ -370,6 +370,25 @@ export default function SessionHistory({
     [filteredSessions]
   );
 
+  // 项目分组视图：保持会话按更新时间排序，仅按所属项目根折叠展示。
+  // 无法归属（旧会话无 project_root）集中到「未知项目」。
+  const projectGroups = useMemo(() => {
+    const groups: { label: string; sessions: SessionMetadata[] }[] = [];
+    const index = new Map<string, number>();
+    for (const session of sortedSessions) {
+      const raw = session.projectFolder ?? "未知项目";
+      const key = raw.toLowerCase();
+      const position = index.get(key);
+      if (position !== undefined) {
+        groups[position].sessions.push(session);
+      } else {
+        index.set(key, groups.length);
+        groups.push({ label: raw, sessions: [session] });
+      }
+    }
+    return groups;
+  }, [sortedSessions]);
+
   // 处理会话点击展开预览
   const handleSessionClick = (session: SessionMetadata) => {
     if (expandedId === session.id) {
@@ -794,8 +813,19 @@ export default function SessionHistory({
         {sortedSessions.length > 0 && (
           <div className="flex-1 min-h-0">
             <Virtuoso
-              data={sortedSessions}
-              itemContent={(_, session) => renderSessionItem(session)}
+              data={projectGroups}
+              itemContent={(_, group) => (
+                <div>
+                  <div className="px-3 py-1.5 text-2xs font-medium text-warning bg-surface-active/60 border-b border-border/40 flex items-center gap-1.5">
+                    <FiFolder className="w-3 h-3 flex-shrink-0" />
+                    <span className="truncate" title={`项目：${group.label}`}>
+                      {group.label}
+                    </span>
+                    <span className="text-text-tertiary">({group.sessions.length})</span>
+                  </div>
+                  {group.sessions.map((session) => renderSessionItem(session))}
+                </div>
+              )}
               style={{ height: "100%" }}
             />
           </div>

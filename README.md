@@ -118,7 +118,7 @@ cd gui && npm install && npm run tauri build
 ### Run
 
 ```bash
-# Interactive CLI
+# Interactive CLI (TUI by default, `--repl` for classic REPL)
 cargo run -p sinocode-cli
 
 # One-shot CLI (headless)

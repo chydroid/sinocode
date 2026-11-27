@@ -390,21 +390,35 @@ impl App {
             list.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
             let total = list.len();
             let mut s = format!("已保存会话（共 {total} 个，显示最近 {limit} 个）：\n");
-            for meta in list.iter().take(limit) {
-                let title = meta.title.as_deref().unwrap_or("(无标题)");
-                let parent = meta
-                    .parent_session_id
-                    .as_deref()
-                    .map(|p| format!(" ← {}", short_id(p)))
-                    .unwrap_or_default();
-                s.push_str(&format!(
-                    "  {}  {}  [{} 条]{}  {}\n",
-                    short_id(&meta.id),
-                    meta.updated_at.format("%m-%d %H:%M"),
-                    meta.message_count,
-                    parent,
-                    title
-                ));
+            let mut shown = 0usize;
+            for group in sinocode_core::session_store::group_sessions_by_project(&list) {
+                if shown >= limit {
+                    break;
+                }
+                let folder = group
+                    .label
+                    .rsplit(['/', '\\'])
+                    .find(|seg| !seg.is_empty())
+                    .unwrap_or(&group.label)
+                    .to_string();
+                s.push_str(&format!("📁 {}\n", folder));
+                for meta in group.sessions.iter().take(limit - shown) {
+                    let title = meta.title.as_deref().unwrap_or("(无标题)");
+                    let parent = meta
+                        .parent_session_id
+                        .as_deref()
+                        .map(|p| format!(" ← {}", short_id(p)))
+                        .unwrap_or_default();
+                    s.push_str(&format!(
+                        "  {}  {}  [{} 条]{}  {}\n",
+                        short_id(&meta.id),
+                        meta.updated_at.format("%m-%d %H:%M"),
+                        meta.message_count,
+                        parent,
+                        title
+                    ));
+                }
+                shown = shown.saturating_add(group.sessions.len().min(limit - shown));
             }
             s.push_str("恢复：/resume <ID|last>");
             s
@@ -2443,18 +2457,18 @@ fn guidance_text(name: &str, args: &str) -> String {
         "approve" | "reject" | "showplan" => format!(
             "/{name} 依赖 REPL 的计划审批通道；TUI 目前只支持 /plan 切换只读模式。\n请在 CLI/REPL 模式中使用该命令。"
         ),
-        "batch" => "/batch 需要 git worktree 隔离，仅在 REPL（默认交互模式）内可用：\n  1. 退出 TUI 后直接运行 sinocode（不带 --tui）\n  2. 在提示符输入：/batch 任务1 | 任务2 | 任务3\nTUI 中可依次发送多个任务（生成期消息会进入队列，但不会并行隔离）。".to_string(),
+        "batch" => "/batch 需要 git worktree 隔离，仅在 REPL（`sinocode --repl`）内可用：\n  1. 退出 TUI 后运行 sinocode --repl\n  2. 在提示符输入：/batch 任务1 | 任务2 | 任务3\nTUI 中可依次发送多个任务（生成期消息会进入队列，但不会并行隔离）。".to_string(),
         "plugins" => format!(
             "插件/技能管理请用 CLI（`plugin install` 从 git 装时必须显式加 --git）：\n  sinocode plugin list\n  sinocode plugin search <关键词>\n  sinocode plugin install <技能名|名称@市场>\n  sinocode plugin install <git URL> --git\n  sinocode plugin install <本地目录> --path\n  sinocode plugin update [名称]\n  sinocode plugin rollback <名称>\n{}\nTUI 的 /agents 可查看项目内自定义 Agent。",
             if args.is_empty() { String::new() } else { format!("（你输入了：{args}）") }
         ),
-        "task-graph" => "/task-graph 由 REPL 与 GUI 提供，TUI 没有本地任务图渲染。\n  REPL：不带 --tui 直接运行 sinocode，在提示符里 /task-graph\n  GUI：工具菜单的「任务图」面板（也可在里面输入 /task-graph）\n任务数据本身照常写进会话记录，切到上述任一端都能看到。".to_string(),
-        "skills" => "TUI 没有 /skills。已安装技能来自 ~/.sinocode/skills/、项目 .sinocode/skills/ 与插件包内的 skills/。\n列出与安装：\n  sinocode plugin list\n  sinocode plugin search <关键词>\n  sinocode plugin install <技能名|名称@市场>\n  sinocode plugin install <git URL> --git\n  sinocode plugin install <本地目录> --path\nREPL（不带 --tui 运行 sinocode）里可用 /skills 直接列出全部技能名。".to_string(),
-        "preview" => "TUI 没有 /preview。看会话列表与打开会话用：\n  /sessions            列出本项目会话（ID / 标题 / 更新时间 / 消息数）\n  /resume <序号>       直接打开其中一条（会切换当前会话）\n只想预览不切换：不带 --tui 运行 sinocode 在 REPL 里 /preview <会话ID前缀>，或在 GUI 的对话里输入同一条命令。".to_string(),
-        "recap" => "TUI 没有 /recap（它要另起一次模型调用做总结）。\n  REPL：不带 --tui 运行 sinocode，提示符里 /recap\n  GUI：对话里 /recap，结果作为系统消息回到时间线\nTUI 里的等价做法：直接发「请回顾本会话：主要话题 / 已完成 / 未完成任务 / 重要结论」。".to_string(),
-        "simplify" => "TUI 没有 /simplify（REPL 用只读子代理跑核心 AgentLoop::execute_simplify）。\n  本端可用：/review <文件> 做多维度审查，结果已含可维护性维度\n  要专门的简化建议：不带 --tui 运行 sinocode，在提示符里 /simplify <文件路径>".to_string(),
-        "agent" => "TUI 没有 /agent。调用自定义 Agent 要按定义切模型与工具集，这条链只在 REPL 里跑：\n  不带 --tui 运行 sinocode，然后 /agent <名称> [参数]\n本端可先用 /agents 查看已加载的 Agent 与定义目录（项目 .sinocode/agents、.claude/agents、~/.sinocode/agents）；一次性任务也能用 sinocode -p \"<提示词>\"。".to_string(),
-        "schedule" => "TUI 没有 /schedule，也没有常驻调度器，TUI 里不会触发。REPL（不带 --tui 运行 sinocode）里到点的任务会真跑：载荷是斜杠命令就按命令执行、否则当作一条用户消息发给模型；默认在你这一轮结束回到提示符时触发，--yes 会话按墙钟即时触发；任务只活在当次进程，退出即失效。\n要跨进程定时执行：用系统计划任务（Windows 任务计划程序 / crontab）按点调用 sinocode -p \"<提示词>\"。\n注意 TUI 的 /tasks 是任务树拆解（发给模型），不是定时器。".to_string(),
+        "task-graph" => "/task-graph 由 REPL 与 GUI 提供，TUI 没有本地任务图渲染。\n  REPL：sinocode --repl，在提示符里 /task-graph\n  GUI：工具菜单的「任务图」面板（也可在里面输入 /task-graph）\n任务数据本身照常写进会话记录，切到上述任一端都能看到。".to_string(),
+        "skills" => "TUI 没有 /skills。已安装技能来自 ~/.sinocode/skills/、项目 .sinocode/skills/ 与插件包内的 skills/。\n列出与安装：\n  sinocode plugin list\n  sinocode plugin search <关键词>\n  sinocode plugin install <技能名|名称@市场>\n  sinocode plugin install <git URL> --git\n  sinocode plugin install <本地目录> --path\nREPL（sinocode --repl）里可用 /skills 直接列出全部技能名。".to_string(),
+        "preview" => "TUI 没有 /preview。看会话列表与打开会话用：\n  /sessions            列出本项目会话（ID / 标题 / 更新时间 / 消息数）\n  /resume <序号>       直接打开其中一条（会切换当前会话）\n只想预览不切换：sinocode --repl 在 REPL 里 /preview <会话ID前缀>，或在 GUI 的对话里输入同一条命令。".to_string(),
+        "recap" => "TUI 没有 /recap（它要另起一次模型调用做总结）。\n  REPL：sinocode --repl，提示符里 /recap\n  GUI：对话里 /recap，结果作为系统消息回到时间线\nTUI 里的等价做法：直接发「请回顾本会话：主要话题 / 已完成 / 未完成任务 / 重要结论」。".to_string(),
+        "simplify" => "TUI 没有 /simplify（REPL 用只读子代理跑核心 AgentLoop::execute_simplify）。\n  本端可用：/review <文件> 做多维度审查，结果已含可维护性维度\n  要专门的简化建议：sinocode --repl，在提示符里 /simplify <文件路径>".to_string(),
+        "agent" => "TUI 没有 /agent。调用自定义 Agent 要按定义切模型与工具集，这条链只在 REPL 里跑：\n  sinocode --repl，然后 /agent <名称> [参数]\n本端可先用 /agents 查看已加载的 Agent 与定义目录（项目 .sinocode/agents、.claude/agents、~/.sinocode/agents）；一次性任务也能用 sinocode -p \"<提示词>\"。".to_string(),
+        "schedule" => "TUI 没有 /schedule，也没有常驻调度器，TUI 里不会触发。REPL（sinocode --repl）里到点的任务会真跑：载荷是斜杠命令就按命令执行、否则当作一条用户消息发给模型；默认在你这一轮结束回到提示符时触发，--yes 会话按墙钟即时触发；任务只活在当次进程，退出即失效。\n要跨进程定时执行：用系统计划任务（Windows 任务计划程序 / crontab）按点调用 sinocode -p \"<提示词>\"。\n注意 TUI 的 /tasks 是任务树拆解（发给模型），不是定时器。".to_string(),
         "loop" => "TUI 没有 /loop，TUI 里不会触发。它与 /schedule 共用 REPL 进程内的 TaskScheduler：到点按间隔重复执行载荷，一轮推理进行中会排队等它结束；任务只活在当次进程，退出即失效。\n固定间隔重复执行若要跨进程，交给系统计划任务（Windows 任务计划程序 / crontab），里面写 sinocode -p \"<提示词>\"；想立刻跑一次，直接把内容发进对话即可。".to_string(),
         "ambient" => "TUI 没有 /ambient，TUI 里不会触发。REPL 的那条启动后台自主循环：到点的一轮把目标注入会话让模型推进一步，受轮次/时长/成本/连续错误四类上限约束，状态只活在当次进程。\n要「等条件成立再继续」：把判定条件写进消息，让模型用工具去查；要跨进程周期性巡检：用系统计划任务按点调用 sinocode -p \"<提示词>\"。".to_string(),
         "vim" => "TUI 已内置两种模式：Normal（滚动/聚焦卡片）与 Editing（输入）。\nEsc 在两种模式间切换；键位可用 ~/.sinocode/keybindings.json 覆盖，/hotkeys 查看。".to_string(),
@@ -2489,7 +2503,7 @@ fn guidance_text(name: &str, args: &str) -> String {
             if args.is_empty() { "<PR编号>" } else { args }
         ),
         "privacy-settings" => "SinoCode 目前没有遥测/上报，也没有 config.toml 的 [privacy] 段（照抄该配置项会报未知键）。\n实际相关的本地数据：\n  - 会话记录  ~/.sinocode/sessions/       （sinocode session delete <ID> 可删）\n  - 运行日志  ~/.sinocode/logs/           （仅保留 7 天，自动清理）\n  - 输入历史  ~/.sinocode/tui_history.json（删除该文件即清空）\nAPI Key 只以环境变量名或明文写在 config.toml，不会外发。".to_string(),
-        "runbook" => "TUI 没有 /runbook：它从本进程内的系统变更台账生成 Markdown，需在 REPL 里执行。\n  不带 --tui 运行 sinocode，提示符里输入 /runbook\n  产物：~/.sinocode/sessions/<会话ID>.runbook.md（会打印绝对路径）\n台账是运行时字段，只覆盖当前进程/当前会话内刚发生的变更；重启或 GUI 重建引擎后清空。".to_string(),
+        "runbook" => "TUI 没有 /runbook：它从本进程内的系统变更台账生成 Markdown，需在 REPL 里执行。\n  sinocode --repl，提示符里输入 /runbook\n  产物：~/.sinocode/sessions/<会话ID>.runbook.md（会打印绝对路径）\n台账是运行时字段，只覆盖当前进程/当前会话内刚发生的变更；重启或 GUI 重建引擎后清空。".to_string(),
         _ => format!("/{name} 需要 CLI 或外部基础设施，请在 CLI 模式使用；/help 查看 TUI 可用命令。"),
     }
 }

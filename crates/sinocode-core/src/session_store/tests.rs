@@ -193,6 +193,42 @@ async fn test_delete_nonexistent() {
     assert!(result.is_err());
 }
 
+fn group_meta(id: &str, project_root: Option<&str>) -> SessionMetadata {
+    SessionMetadata {
+        id: id.to_string(),
+        title: Some(id.to_string()),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        status: SessionStatus::Completed,
+        message_count: 1,
+        model: "test-model".to_string(),
+        parent_session_id: None,
+        project_root: project_root.map(|s| s.to_string()),
+    }
+}
+
+#[test]
+fn group_sessions_by_project_merges_equivalent_roots() {
+    let sessions = vec![
+        group_meta("a", Some("E:\\proj")),
+        group_meta("b", Some("e:/proj/")),
+        group_meta("c", Some("E:/other")),
+        group_meta("d", None),
+    ];
+    let groups = group_sessions_by_project(&sessions);
+    let labels: Vec<&str> = groups.iter().map(|g| g.label.as_str()).collect();
+    assert_eq!(labels, vec!["E:\\proj", "E:/other", "未知项目"]);
+    assert_eq!(
+        groups[0]
+            .sessions
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a", "b"]
+    );
+    assert_eq!(groups[2].sessions.len(), 1);
+}
+
 /// 测试导出 Markdown
 #[test]
 fn test_export_markdown() {

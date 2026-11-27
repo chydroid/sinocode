@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+### 改进：CLI 默认入口改为 TUI，`--repl` 显式进入经典 REPL；TUI/REPL/GUI 会话历史按项目分组
+
+- **CLI 默认入口**：`sinocode` 不带参数（stdin 为终端）时直接进入 TUI，`--tui` 保持显式语义不变；`--repl` 显式进入经典 REPL，stdin 为管道/重定向时自动回退 REPL（脚本输入依赖行读取），避免默认 TUI 误吞管道输入。同步更新 `--help`、`/help` 文案与 README（中英）。
+- **会话历史按项目分组**：core 新增 `group_sessions_by_project`（归一化项目根合并 `E:\proj` / `e:/proj/`，无法归属的旧会话集中到「未知项目」），TUI `/sessions`、TUI `/resume` 选择器、REPL `/resume` 选择器、REPL `/sessions`、CLI `session list`、GUI 顶栏「会话历史」面板与 ChatPanel「对话历史」下拉全部按项目分组展示。CLI `/save` 与退出自动保存补盖 `project_root`，保证新会话能归组。
+- **验证**：`cargo fmt --all -- --check`、`cargo check -p sinocode-cli --all-targets`、`cargo test -p sinocode-core --lib session_store::tests::group_sessions`、`cargo test -p sinocode-cli --bin sinocode`（enters/default_launch/banner 系列）、`pwsh scripts/check-wiring.ps1`（132 契约 0 失败）、`cargo metadata --locked`、GUI `npm run typecheck` + 全量 `npm run test`（491 通过）均通过。注：`cargo clippy` 暴露 `task_title.rs` 既有 `manual_pattern_char_comparison` 告警，与本改动无关、未在本轮修复。
+
 ### 窗口标题跟随当前任务（TUI/REPL 终端标题 + GUI 桌面窗口标题）
 
 - **口径**：借鉴 DSH `session-title` 的确定性 fallback 思路，core 新增 `task_title::derive_task_title`：清理 OSC/CSI/控制字符 → 折叠空白 → 取首句 → 去客套前缀 → 按显示单元截断（ASCII 1 单元 / 非 ASCII 2 单元，预算 25 → 最多 12 汉字或 25 个英文字符含空格）。不调用模型，不增加推理 token。

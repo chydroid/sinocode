@@ -526,7 +526,7 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
                         _ => None,
                     })
                     .or_else(|| Some("未命名会话".to_string()));
-                let session_data = crate::slash::session::build_session_data(
+                let mut session_data = crate::slash::session::build_session_data(
                     existing,
                     session_id.clone(),
                     title,
@@ -535,6 +535,10 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
                     crate::slash::session::runtime_entry_tree(session),
                     sinocode_core::session::SessionStatus::Completed,
                 );
+                if session_data.project_root.is_none() {
+                    session_data.project_root =
+                        Some(session.project_dir.to_string_lossy().into_owned());
+                }
                 match store.save_data(&session_data).await {
                     Ok(_) => println!("[会话已自动保存，ID: {}]", session_id),
                     Err(e) => eprintln!("[警告] 自动保存会话失败: {}", e),
