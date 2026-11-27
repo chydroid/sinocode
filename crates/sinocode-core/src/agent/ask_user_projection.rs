@@ -23,10 +23,11 @@ use serde::{Deserialize, Serialize};
 use sinocode_models::types::ChatMessage;
 
 /// 可回答状态（对标 DSH `UserQuestionState`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PendingQuestionState {
     /// 等待用户回答（foreground wait 仍在进行）。
+    #[default]
     Open,
     /// 已超时但问题仍可回答（对标 DSH `continued`）。
     Continued,
@@ -51,12 +52,6 @@ pub struct PendingQuestion {
     /// 当前可回答状态。
     #[serde(default)]
     pub state: PendingQuestionState,
-}
-
-impl Default for PendingQuestionState {
-    fn default() -> Self {
-        Self::Open
-    }
 }
 
 /// `[等待用户输入]` 占位符：ask_user 拦截时写入，表示问题仍在等待。
