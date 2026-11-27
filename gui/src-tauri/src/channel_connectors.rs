@@ -10,14 +10,14 @@ use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tauri::{Emitter, AppHandle};
+use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, Mutex, RwLock};
 
 use dingtalk_stream::{
     AckMessage, CallbackHandler, ChatbotMessage, Credential, DingTalkStreamClient, MessageBody,
 };
-use wecom_aibot_rust_sdk::{WSClient, WSClientOptions};
 use wechat_ilink::{Credentials, LoginQrEvent, WechatEvent, WechatIlinkClient};
+use wecom_aibot_rust_sdk::{WSClient, WSClientOptions};
 
 #[derive(Default, Clone, serde::Serialize)]
 pub struct ConnectorStatus {
@@ -30,7 +30,12 @@ pub struct ConnectorManager {
     user_input_tx: RwLock<Option<mpsc::Sender<String>>>,
     dingtalk: Mutex<Option<tokio::task::JoinHandle<()>>>,
     wecom: Mutex<Option<(WSClient, tokio::task::JoinHandle<()>)>>,
-    clawbot: Mutex<Option<(std::sync::Arc<WechatIlinkClient>, tokio::task::JoinHandle<()>)>>,
+    clawbot: Mutex<
+        Option<(
+            std::sync::Arc<WechatIlinkClient>,
+            tokio::task::JoinHandle<()>,
+        )>,
+    >,
     status: RwLock<ConnectorStatus>,
 }
 
@@ -187,7 +192,10 @@ pub async fn start_wecom(bot_id: &str, secret: &str) -> Result<(), String> {
             }
         })
         .await;
-    client.connect().await.map_err(|e| format!("企微连接失败: {e}"))?;
+    client
+        .connect()
+        .await
+        .map_err(|e| format!("企微连接失败: {e}"))?;
 
     let keep = client.clone();
     let handle = tokio::spawn(async move {
@@ -244,9 +252,7 @@ pub async fn clawbot_start_login(app: AppHandle) -> Result<String, String> {
             let _ = tx.send(Err("二维码流提前结束".to_string()));
         }
     });
-    qr_rx
-        .await
-        .map_err(|_| "扫码任务启动失败".to_string())?
+    qr_rx.await.map_err(|_| "扫码任务启动失败".to_string())?
 }
 
 /// 用已保存的 iLink 凭据启动消息轮询，收到文本即转发给当前 Agent。
@@ -254,8 +260,8 @@ pub async fn start_clawbot(credentials_json: &str) -> Result<(), String> {
     if credentials_json.trim().is_empty() {
         return Err("尚未扫码绑定微信 ClawBot".to_string());
     }
-    let credentials: Credentials = serde_json::from_str(credentials_json)
-        .map_err(|e| format!("ClawBot 凭据格式错误: {e}"))?;
+    let credentials: Credentials =
+        serde_json::from_str(credentials_json).map_err(|e| format!("ClawBot 凭据格式错误: {e}"))?;
     let client = std::sync::Arc::new(WechatIlinkClient::builder().build());
     client.set_credentials(credentials).await;
     let mut events = client.clone().events_from_cursor(None);

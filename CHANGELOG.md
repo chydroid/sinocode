@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+### 消息渠道补齐真实连接
+
+- 钉钉用 `dingtalk-stream` 建立 Stream WebSocket（AppKey/AppSecret），企微用 `wecom-aibot-rust-sdk` 建立 AIBot 长连接（Bot ID/Secret），微信 ClawBot 用 `wechat-ilink` 扫码登录（二维码 + 凭据自动保存）并轮询消息；收到的用户消息统一转发给当前 Agent 的用户输入通道。
+- 设置页新增三类渠道的凭证配置、连接/断开、状态显示与扫码入口；出站通知仍复用之前的 Webhook 群发路径。
+- 验证：`cargo clippy -p sinocode-gui -p sinocode-core --all-targets -D warnings`、`cargo fmt --all --check`、GUI typecheck + 494 测试均通过。
+
 ### 修复：第二轮复核再修三处
 
 - worktree 注册路径比较前去掉 Windows `\\?\` / `//?/` 前缀，避免 canonicalize 后的路径与 `git worktree list` 普通盘符路径比对失败、误拒合法工作树。
