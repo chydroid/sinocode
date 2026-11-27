@@ -30,7 +30,7 @@ resolver = "2"
 # 下次发版只改这里一行
 # =============================================================================
 [workspace.package]
-version = "1.0.602"
+version = "1.0.603"
 edition = "2021"
 authors = ["SinoCode Team"]
 license = "Apache-2.0"
@@ -176,8 +176,23 @@ sinocode-evals = { path = "crates/sinocode-evals" }
 #   EventLoopRunner 内部仍只被事件循环线程使用，补丁只把引用计数变成原子，
 #   不引入任何跨线程数据访问。
 # 摘除条件：上游合并 tauri#15411 并发布可升级版本后，删除本段与 third_party/tao-patched。
+#
+# =============================================================================
+# 依赖补丁：dingtalk-stream 的 reqwest TLS 提供方 aws-lc-rs → ring
+# =============================================================================
+# 打包失败根因：dingtalk-stream 0.1.7 声明 reqwest 0.13 默认 TLS
+# （default-tls → rustls → aws-lc-rs → aws-lc-sys）。本项目 Windows 发布走
+# x86_64-pc-windows-gnu（WinLibs UCRT MinGW），而 aws-lc-sys 的
+# thread_pthread.c 在 X86_64 下直接调用 nanosleep，本机 winpthreads 不提供
+# nanosleep 符号，链接期报 undefined symbol: nanosleep64，GUI NSIS 无法产出
+# 安装包。补丁把该 reqwest 改为 rustls-no-provider + 直接 rustls(ring)，
+# 与项目其余 reqwest 0.12 的 rustls-tls(ring) 一致，不再引入 aws-lc-sys。
+# 补丁内容：third_party/dingtalk-stream-patched/SinoCode-PATCH.diff。
+# 摘除条件：上游 dingtalk-stream 默认改用 ring（或提供不依赖 aws-lc-rs 的
+# feature）并发布后，删除本条目与 third_party/dingtalk-stream-patched。
 [patch.crates-io]
 tao = { path = "third_party/tao-patched" }
+dingtalk-stream = { path = "third_party/dingtalk-stream-patched" }
 
 # =============================================================================
 # 全局 Profile 配置

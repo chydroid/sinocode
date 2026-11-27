@@ -1,0 +1,37 @@
+# dingtalk-stream 0.1.7 → SinoCode 本地补丁
+#
+# 内容：reqwest 依赖由默认 TLS（default-tls → rustls → aws-lc-rs → aws-lc-sys）
+#       改为 rustls-no-provider + 直接 rustls(ring) 提供方。
+# 目的：本项目 Windows 发布走 x86_64-pc-windows-gnu（WinLibs UCRT MinGW）。
+#       aws-lc-sys 在 MinGW 的 thread_pthread.c 里对 X86_64 直接调用 nanosleep，
+#       而本机 MinGW 工具链（winpthreads）不提供 nanosleep 符号，链接期报
+#       undefined symbol: nanosleep64，GUI NSIS 打包无法产出安装包。
+#       改用 ring 提供方（与项目其余 reqwest 0.12 的 rustls-tls 一致）后
+#       不再引入 aws-lc-sys，GNU 链接通过。
+# 影响：仅 TLS 提供方由 aws-lc-rs 换成 ring，均为 rustls 合法后端，
+#       对钉钉 Stream SDK 的 HTTPS 请求无功能差异。
+# 摘除条件：上游 dingtalk-stream 将 reqwest 的 TLS 默认改为 ring（或提供
+#       不依赖 aws-lc-rs 的 feature）并发布后，删除本目录与根 Cargo.toml 的
+#       [patch.crates-io] 中对应条目。
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -60,10 +60,16 @@
+ [dependencies.reqwest]
+ version = "0.13"
++default-features = false
+ features = [
+     "json",
+     "multipart",
+     "stream",
++    "http2",
++    "charset",
++    "rustls-no-provider",
+ ]
++
++[dependencies.rustls]
++version = "0.23"
++default-features = false
++features = ["std", "tls12", "ring"]
+ 
+ [dependencies.serde]
+ version = "1.0"

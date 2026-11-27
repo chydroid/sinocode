@@ -115,7 +115,11 @@ function Inv-Git {
 # 返回工作树中所有改动/新增文件的路径（重命名取新路径）。
 # core.quotepath=false：否则中文路径会被 git 转义成 "\344\270\255" 形式，无法再传给 git add。
 function Get-ChangedPaths {
-  $lines = @(& git -c core.quotepath=false status --porcelain)
+  # -uall 必须显式：默认 untracked=normal 只报告未跟踪目录本身（如
+  # third_party/dingtalk-stream-patched/），而 staging 用 -PathType Leaf 过滤
+  # 会把它整棵丢掉——v1.0.603 首发布就因此让 tag 缺整个本地补丁目录，
+  # Cargo.toml 指向的 path patch 在 tag 上不存在，源码包无法构建。
+  $lines = @(& git -c core.quotepath=false -c status.showUntrackedFiles=all status --porcelain)
   @($lines | ForEach-Object {
       $line = $_.TrimEnd()
       if ($line.Length -lt 4) { return }
@@ -297,10 +301,12 @@ if ($WhatIf) {
   $chk3 = [regex]::Match([System.IO.File]::ReadAllText((Join-Path $repoRoot "gui\package.json"), [System.Text.Encoding]::UTF8), '"version"\s*:\s*"([^"]+)"').Groups[1].Value
   $chk4 = [regex]::Match([System.IO.File]::ReadAllText((Join-Path $repoRoot "README.md"), [System.Text.Encoding]::UTF8), '(?:当前版本|Current version)\s*`([^`]+)`').Groups[1].Value
   $chk5 = [regex]::Match([System.IO.File]::ReadAllText((Join-Path $repoRoot "README.zh-CN.md"), [System.Text.Encoding]::UTF8), '(?:当前版本|Current version)\s*`([^`]+)`').Groups[1].Value
-  if ($chk1 -ne $Version -or $chk2 -ne $Version -or $chk3 -ne $Version -or $chk4 -ne $Version -or $chk5 -ne $Version) {
-    Die "版本同步后仍不一致：Cargo=$chk1 tauri=$chk2 pkg=$chk3 README=$chk4 README.zh-CN=$chk5（应为 $Version）"
+  $chk6 = [regex]::Match([System.IO.File]::ReadAllText((Join-Path $repoRoot "gui\package-lock.json"), [System.Text.Encoding]::UTF8), '"version":\s*"([^"]+)"').Groups[1].Value
+  if ($chk1 -ne $Version -or $chk2 -ne $Version -or $chk3 -ne $Version -or
+      $chk4 -ne $Version -or $chk5 -ne $Version -or $chk6 -ne $Version) {
+    Die "版本同步后仍不一致：Cargo=$chk1 tauri=$chk2 pkg=$chk3 README=$chk4 README.zh-CN=$chk5 lock=$chk6（应为 $Version）"
   }
-  Ok "版本五处一致（$Version）：Cargo.toml / tauri.conf.json / package.json / README.md / README.zh-CN.md"
+  Ok "版本六处一致（$Version）：Cargo.toml / tauri.conf.json / package.json / package-lock.json / README.md / README.zh-CN.md"
 }
 
 # 改动文件清单（这些就是本次要提交的源文件；版本 bump 之后的清单才是准的）
@@ -409,12 +415,27 @@ if (-not (Test-Path $cleanCacheScript)) {
 } elseif ($WhatIf) {
   Warn "WhatIf：将执行 clean-build-cache.ps1 -Guard -LimitGB $MaxRepoSizeGB（未超阈值则不动任何东西）"
 } else {
+  # 体积闸门必须在本次构建产物复制/哈希**之后**运行，且只能清缓存。
+  # 2026-11-27 实测：仓库 87 GB > 80 GB，闸门第三档会清 target-gnu-gui 的
+  # release/deps（30.78 GB）；若在此之前构建或复用 NSIS 产物，下一次构建会
+  # 从零全量重编且 link 阶段依赖 aws-lc-sys 的中间产物。先确保产物已就位，
+  # 再清缓存；清理后立刻复核产物和校验和仍在，缺失则中止，绝不带着坏产物推送。
+  $assetPaths = @($cliExe, $rgExe, $nsisExe, $sumsPath)
+  $assetSizesBefore = @{}
+  foreach ($p in $assetPaths) {
+    if (-not (Test-Path -LiteralPath $p)) { Die "体积闸门前产物缺失：$p" }
+    $assetSizesBefore[$p] = (Get-Item -LiteralPath $p).Length
+  }
   & pwsh -NoProfile -ExecutionPolicy Bypass -File $cleanCacheScript -Guard -LimitGB $MaxRepoSizeGB
   if ($LASTEXITCODE -ne 0) { Warn "体积闸门执行失败（exit=$LASTEXITCODE）；不阻断发布，请事后手工核查磁盘" }
   # 闸门只该删缓存。若产物因此消失，说明清理逻辑被改坏了 —— 立刻中止，
   # 别让它拖到第 6 步 git push 之后才以「附件找不到」的形式炸出来。
-  if (-not (Test-Path $cliExe))  { Die "体积闸门之后 CLI 产物消失：$cliExe —— 检查 clean-build-cache.ps1 的保留规则" }
-  if (-not (Test-Path $nsisExe)) { Die "体积闸门之后 NSIS 安装包消失：$nsisExe —— 检查 clean-build-cache.ps1 的保留规则" }
+  foreach ($p in $assetPaths) {
+    if (-not (Test-Path -LiteralPath $p)) { Die "体积闸门之后产物消失：$p —— 检查 clean-build-cache.ps1 的保留规则" }
+    if ((Get-Item -LiteralPath $p).Length -ne $assetSizesBefore[$p]) {
+      Die "体积闸门之后产物大小变化：$p —— 产物被意外改写，请停止发布"
+    }
+  }
 }
 
 # ── 6. git 提交 / tag / 推送 ────────────────────────────────────────────────
