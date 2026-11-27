@@ -27,6 +27,12 @@ serde_json = { workspace = true }
 toml = { workspace = true }
 tokio = { workspace = true }
 tokio-util = "0.7"
+async-trait = { workspace = true }
+
+# 消息渠道真实连接（Stream / WebSocket / 扫码）
+dingtalk-stream = "0.1"
+wecom-aibot-rust-sdk = "1.0"
+wechat-ilink = "0.6"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tracing-appender = { workspace = true }

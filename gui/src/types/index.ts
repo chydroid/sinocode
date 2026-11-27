@@ -114,6 +114,12 @@ export interface AppConfig {
   wecom_webhook?: string;
   clawbot_enabled?: boolean;
   clawbot_webhook?: string;
+  // 长连接凭证
+  dingtalk_client_id?: string;
+  dingtalk_client_secret?: string;
+  wecom_bot_id?: string;
+  wecom_bot_secret?: string;
+  clawbot_credentials?: string;
 }
 
 // 工具信息

@@ -5,8 +5,9 @@
 // 用群机器人 Webhook，配置最少、无需公网回调。每个渠道独立启用与测试。
 // =============================================================================
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type { AppConfig } from "../types";
 import { useI18n, type TranslationKey } from "../i18n";
 import { toast } from "./Toast";
@@ -54,6 +55,49 @@ export default function MessageChannelsSettingsSection({ config, onFieldChange, 
   const { t } = useI18n();
   const [active, setActive] = useState<ChannelId | null>(null);
   const [testing, setTesting] = useState<string | null>(null);
+  const [connected, setConnected] = useState<Record<string, boolean>>({});
+  const [qrContent, setQrContent] = useState("");
+
+  const refreshStatus = () => {
+    invoke<Record<string, boolean>>("message_channel_status")
+      .then((s) => setConnected(s))
+      .catch(() => undefined);
+  };
+
+  useEffect(() => {
+    refreshStatus();
+    let unlisten: (() => void) | undefined;
+    listen<string>("clawbot-login-result", (event) => {
+      const payload = event.payload;
+      if (payload.startsWith("ERROR:")) {
+        toast("error", payload, 6000);
+        return;
+      }
+      void invoke("set_config", { key: "clawbot_credentials", value: payload }).then(() => {
+        toast("success", t("settings.channels.clawbot_name"), 4000);
+      });
+    }).then((fn) => { unlisten = fn; });
+    return () => unlisten?.();
+  }, []);
+
+  const connect = async (id: Exclude<ChannelId, "feishu">) => {
+    try {
+      const result = await invoke<string>("message_channel_connect", { channel: id });
+      toast("success", result, 4000);
+      refreshStatus();
+    } catch (err) {
+      toast("error", `${t("settings.channels.connect")}: ${err}`, 6000);
+    }
+  };
+
+  const startQr = async () => {
+    try {
+      const content = await invoke<string>("clawbot_start_login");
+      setQrContent(content);
+    } catch (err) {
+      toast("error", `${t("settings.channels.clawbot_qr")}: ${err}`, 6000);
+    }
+  };
 
   const testWebhook = async (id: Exclude<ChannelId, "feishu">) => {
     const item = WEBHOOK_CHANNELS.find((c) => c.id === id)!;
@@ -162,6 +206,77 @@ export default function MessageChannelsSettingsSection({ config, onFieldChange, 
             />
             {t("settings.channels.enabled")}
           </label>
+          {webhookChannel.id === "dingtalk" && (
+            <div className="grid grid-cols-2 gap-2">
+              <label className="block space-y-1.5">
+                <span className="text-sm text-text">{t("settings.channels.dingtalk_client_id")}</span>
+                <input
+                  className="input w-full"
+                  value={String(config?.dingtalk_client_id ?? "")}
+                  onChange={(e) => onFieldChange("dingtalk_client_id", e.target.value)}
+                />
+              </label>
+              <label className="block space-y-1.5">
+                <span className="text-sm text-text">{t("settings.channels.dingtalk_client_secret")}</span>
+                <input
+                  type="password"
+                  className="input w-full"
+                  value={String(config?.dingtalk_client_secret ?? "")}
+                  onChange={(e) => onFieldChange("dingtalk_client_secret", e.target.value)}
+                />
+              </label>
+            </div>
+          )}
+          {webhookChannel.id === "wecom" && (
+            <div className="grid grid-cols-2 gap-2">
+              <label className="block space-y-1.5">
+                <span className="text-sm text-text">{t("settings.channels.wecom_bot_id")}</span>
+                <input
+                  className="input w-full"
+                  value={String(config?.wecom_bot_id ?? "")}
+                  onChange={(e) => onFieldChange("wecom_bot_id", e.target.value)}
+                />
+              </label>
+              <label className="block space-y-1.5">
+                <span className="text-sm text-text">{t("settings.channels.wecom_bot_secret")}</span>
+                <input
+                  type="password"
+                  className="input w-full"
+                  value={String(config?.wecom_bot_secret ?? "")}
+                  onChange={(e) => onFieldChange("wecom_bot_secret", e.target.value)}
+                />
+              </label>
+            </div>
+          )}
+          {webhookChannel.id === "clawbot" && (
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => void startQr()}
+                className="px-3 py-1.5 text-xs rounded bg-accent/20 text-accent hover:bg-accent/30"
+              >
+                {t("settings.channels.clawbot_qr")}
+              </button>
+              <p className="text-xs text-text-tertiary">{t("settings.channels.clawbot_qr_hint")}</p>
+              {qrContent && (
+                <div className="space-y-1">
+                  <p className="text-xs text-text-secondary">{t("settings.channels.clawbot_qr_ready")}</p>
+                  <code className="block break-all rounded border border-border bg-surface-active p-2 text-xs text-text">
+                    {qrContent}
+                  </code>
+                </div>
+              )}
+              <label className="block space-y-1.5">
+                <span className="text-sm text-text">{t("settings.channels.credentials")}</span>
+                <textarea
+                  rows={3}
+                  className="input w-full font-mono text-xs"
+                  value={String(config?.clawbot_credentials ?? "")}
+                  onChange={(e) => onFieldChange("clawbot_credentials", e.target.value)}
+                />
+              </label>
+            </div>
+          )}
           <label className="block space-y-1.5">
             <span className="text-sm text-text">{t("settings.channels.webhook")}</span>
             <input
@@ -181,6 +296,27 @@ export default function MessageChannelsSettingsSection({ config, onFieldChange, 
           >
             {testing === webhookChannel.id ? t("settings.feishu.testing") : t("settings.channels.test")}
           </button>
+          <div className="flex items-center gap-2 border-t border-border pt-3">
+            <span className="text-xs text-text-secondary">
+              {t("settings.channels.status")}: {connected[webhookChannel.id] ? t("settings.channels.connected") : t("settings.channels.disconnected")}
+            </span>
+            <button
+              type="button"
+              onClick={() => void connect(webhookChannel.id)}
+              className="px-3 py-1.5 text-xs rounded bg-accent text-white hover:bg-accent-hover"
+            >
+              {t("settings.channels.connect")}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                void invoke("message_channel_disconnect").then(() => refreshStatus());
+              }}
+              className="px-3 py-1.5 text-xs rounded border border-border text-text-secondary hover:text-text"
+            >
+              {t("settings.channels.disconnect")}
+            </button>
+          </div>
         </div>
       )}
     </div>

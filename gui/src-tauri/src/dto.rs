@@ -222,6 +222,12 @@ pub(crate) struct AppConfig {
     pub(crate) reasoning_preview_len: usize,
     #[serde(default)]
     pub(crate) collapse_completed_process: bool,
+    /// GUI 全局快捷键自定义绑定（JSON 字符串，Record<action, chord>）；空串表示恢复默认。
+    #[serde(default)]
+    pub(crate) gui_hotkeys: String,
+    /// 聊天发送键模式：enter / ctrl_enter
+    #[serde(default)]
+    pub(crate) send_enter_mode: String,
 }
 
 /// 聊天请求（前端格式）

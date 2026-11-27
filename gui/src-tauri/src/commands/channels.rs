@@ -21,6 +21,49 @@ pub(crate) async fn message_channel_test(
     crate::message_channels::send_text(kind, &webhook, &text).await
 }
 
+/// 启动某个渠道的真实连接（凭证来自当前配置）。
+#[tauri::command]
+pub(crate) async fn message_channel_connect(
+    state: State<'_, Arc<AppState>>,
+    channel: String,
+) -> Result<String, String> {
+    let config = state.config.read().await;
+    let general = &config.general;
+    let result = match channel.as_str() {
+        "dingtalk" => {
+            crate::channel_connectors::start_dingtalk(
+                &general.dingtalk_client_id,
+                &general.dingtalk_client_secret,
+            )
+            .await
+        }
+        "wecom" => {
+            crate::channel_connectors::start_wecom(&general.wecom_bot_id, &general.wecom_bot_secret)
+                .await
+        }
+        "clawbot" => crate::channel_connectors::start_clawbot(&general.clawbot_credentials).await,
+        other => return Err(format!("未知消息渠道: {other}")),
+    };
+    result.map(|_| format!("{channel} 已连接"))
+}
+
+#[tauri::command]
+pub(crate) async fn message_channel_disconnect() -> Result<(), String> {
+    crate::channel_connectors::manager().disconnect_all().await;
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn message_channel_status(
+) -> Result<crate::channel_connectors::ConnectorStatus, String> {
+    Ok(crate::channel_connectors::manager().status().await)
+}
+
+#[tauri::command]
+pub(crate) async fn clawbot_start_login(app_handle: tauri::AppHandle) -> Result<String, String> {
+    crate::channel_connectors::clawbot_start_login(app_handle).await
+}
+
 /// 用已保存且启用的渠道群发一条消息（任务完成通知复用同一路径）。
 #[tauri::command]
 pub(crate) async fn message_channel_notify(

@@ -25,6 +25,7 @@ import { useI18n } from "../i18n";
 import type { SessionDetail, AppConfig } from "../types";
 import { AUTO_MODEL_SELECT, AUTO_MODEL_SELECT_LABEL, SETTINGS_TAB_STORAGE_KEY } from "../types";
 import { clampPref, loadStartupLayoutPrefs, saveLayoutPrefs } from "../services/layoutPrefs";
+import { useHotkeys } from "../hooks/useHotkeys";
 
 // 面板最小宽度
 const MIN_PANEL_WIDTH = 200;
@@ -106,6 +107,11 @@ export default function Layout() {
       terminalHeight,
     });
   }, [fileTreeCollapsed, fileTreeWidth, chatPanelWidth, rightPanelCollapsed, terminalHeight]);
+
+  // 全局快捷键分发器：把按键命中 action 时派发的 sinocode:* 事件消费掉。
+  // 增量层：未接管的动作仍走原硬编码监听（下方 useEffect），本 hook 只负责
+  // 「自定义键位改绑后仍能触发」，默认键位不在此重复注册（避免双触发）。
+  useHotkeys({ withDefaults: false, onAction: () => {} });
 
   // Agent 状态（单一实例，与 ChatPanel 共享，避免双实例状态不同步）
   const agent = useAgent();
@@ -491,6 +497,44 @@ export default function Layout() {
       return next;
     });
   }, []);
+
+  // 消费 useHotkeys 分发器派发的全局事件（Layout 是这些事件的唯一常驻消费方；
+  // 必须放在 toggleDiffViewer / handleToggleFocusMode 声明之后）
+  useEffect(() => {
+    const onOpenPalette = () => setCommandPaletteOpen(true);
+    const onToggleFocusMode = () => handleToggleFocusMode();
+    const onToggleDashboard = () => setDashboardVisible((prev) => !prev);
+    const onToggleDiffViewer = () => toggleDiffViewer();
+    const onToggleFileTree = () => setFileTreeCollapsed((prev) => !prev);
+    const onToggleTerminal = () =>
+      setBottomPanel((prev) => (prev === "terminal" ? null : "terminal"));
+    const onSearch = (e: Event) => {
+      const mode = (e as CustomEvent<{ mode: string }>).detail?.mode;
+      if (mode === "files" || mode === "content" || mode === "replace") {
+        setSearchInitialMode(mode);
+      }
+      setShowSearchPanel(true);
+    };
+    const onSymbolSearch = () => setShowSymbolSearch(true);
+    window.addEventListener("sinocode:open-palette", onOpenPalette);
+    window.addEventListener("sinocode:toggle-focus-mode", onToggleFocusMode);
+    window.addEventListener("sinocode:toggle-dashboard", onToggleDashboard);
+    window.addEventListener("sinocode:toggle-diff-viewer", onToggleDiffViewer);
+    window.addEventListener("sinocode:toggle-filetree", onToggleFileTree);
+    window.addEventListener("sinocode:toggle-terminal", onToggleTerminal);
+    window.addEventListener("sinocode:search", onSearch);
+    window.addEventListener("sinocode:symbol-search", onSymbolSearch);
+    return () => {
+      window.removeEventListener("sinocode:open-palette", onOpenPalette);
+      window.removeEventListener("sinocode:toggle-focus-mode", onToggleFocusMode);
+      window.removeEventListener("sinocode:toggle-dashboard", onToggleDashboard);
+      window.removeEventListener("sinocode:toggle-diff-viewer", onToggleDiffViewer);
+      window.removeEventListener("sinocode:toggle-filetree", onToggleFileTree);
+      window.removeEventListener("sinocode:toggle-terminal", onToggleTerminal);
+      window.removeEventListener("sinocode:search", onSearch);
+      window.removeEventListener("sinocode:symbol-search", onSymbolSearch);
+    };
+  }, [handleToggleFocusMode, toggleDiffViewer]);
 
   // 会话恢复处理
   const [loadedSession, setLoadedSession] = useState<SessionDetail | null>(null);

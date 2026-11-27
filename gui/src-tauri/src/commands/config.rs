@@ -129,6 +129,8 @@ pub(crate) async fn get_config(
         auto_fallback_model: config.general.auto_fallback_model.clone(),
         reasoning_preview_len: config.general.reasoning_preview_len,
         collapse_completed_process: config.general.collapse_completed_process,
+        gui_hotkeys: config.general.gui_hotkeys.clone(),
+        send_enter_mode: config.general.send_enter_mode.clone(),
     })
 }
 
@@ -1701,6 +1703,11 @@ pub(crate) async fn set_config(
                 validate_webhook_url(&value)?;
                 config.general.clawbot_webhook = value;
             }
+            "dingtalk_client_id" => config.general.dingtalk_client_id = value,
+            "dingtalk_client_secret" => config.general.dingtalk_client_secret = value,
+            "wecom_bot_id" => config.general.wecom_bot_id = value,
+            "wecom_bot_secret" => config.general.wecom_bot_secret = value,
+            "clawbot_credentials" => config.general.clawbot_credentials = value,
             // ── [memory] 持久记忆配置 ──
             "memory.auto_capture" => {
                 let v: bool = value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;

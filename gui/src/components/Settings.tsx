@@ -732,6 +732,16 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     (key: SettingKey, value: string | boolean | number | string[] | Record<string, string>) => {
       const strValue = typeof value === "string" ? value : JSON.stringify(value);
       setConfig(prev => prev ? { ...prev, [key]: value } : prev);
+      // GUI 快捷键相关配置同步写 localStorage（ChatPanel 热同步依赖）
+      if (key === "send_enter_mode" || key === "gui_hotkeys") {
+        try { localStorage.setItem(`sinocode:${key}`, strValue); } catch { /* ignore */ }
+        // 派发对应事件让各组件立即生效
+        if (key === "send_enter_mode") {
+          window.dispatchEvent(new CustomEvent("sinocode:config-changed"));
+        } else {
+          window.dispatchEvent(new CustomEvent("sinocode:hotkeys-changed"));
+        }
+      }
       saveConfig(key, strValue);
     },
     [saveConfig]

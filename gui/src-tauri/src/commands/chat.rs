@@ -742,6 +742,10 @@ pub(crate) async fn send_message(
     }
     state
         .feishu_bridge
+        .set_user_input_tx(user_input_sender.clone())
+        .await;
+    // 消息渠道长连接（钉钉/企微/ClawBot）复用同一个用户输入通道。
+    crate::channel_connectors::manager()
         .set_user_input_tx(user_input_sender)
         .await;
 

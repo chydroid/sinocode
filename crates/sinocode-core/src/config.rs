@@ -326,6 +326,19 @@ pub struct GeneralConfig {
     #[serde(default)]
     pub clawbot_webhook: String,
 
+    // ── 消息渠道长连接凭证（Stream / AIBot / iLink 扫码） ──
+    #[serde(default)]
+    pub dingtalk_client_id: String,
+    #[serde(default)]
+    pub dingtalk_client_secret: String,
+    #[serde(default)]
+    pub wecom_bot_id: String,
+    #[serde(default)]
+    pub wecom_bot_secret: String,
+    /// 微信 ClawBot 扫码登录后的凭据（JSON，来自 wechat-ilink Credentials）。
+    #[serde(default)]
+    pub clawbot_credentials: String,
+
     // ── GUI 快捷键 ──
     /// 全局快捷键自定义绑定（JSON 字符串，Record<action, chord>）；空串表示恢复默认。
     #[serde(default)]
@@ -649,6 +662,11 @@ impl Default for GeneralConfig {
             wecom_webhook: String::new(),
             clawbot_enabled: false,
             clawbot_webhook: String::new(),
+            dingtalk_client_id: String::new(),
+            dingtalk_client_secret: String::new(),
+            wecom_bot_id: String::new(),
+            wecom_bot_secret: String::new(),
+            clawbot_credentials: String::new(),
             gui_hotkeys: String::new(),
             send_enter_mode: default_send_enter_mode(),
         }

@@ -164,6 +164,28 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   ]);
   const [activeSessionId, setActiveSessionId] = useState("default");
   const [input, setInput] = useState("");
+  // 发送键模式：enter = Enter 发送、Shift+Enter 换行（默认）；ctrl_enter = Ctrl/Cmd+Enter 发送、Enter 换行。
+  // 从 localStorage 读取（由设置页保存时写入），支持热切换（sinocode:config-changed 事件）。
+  const [sendEnterMode, setSendEnterMode] = useState<"enter" | "ctrl_enter">(() => {
+    try {
+      const v = localStorage.getItem("sinocode:send_enter_mode");
+      return v === "ctrl_enter" ? "ctrl_enter" : "enter";
+    } catch {
+      return "enter";
+    }
+  });
+  useEffect(() => {
+    const sync = () => {
+      try {
+        const v = localStorage.getItem("sinocode:send_enter_mode");
+        setSendEnterMode(v === "ctrl_enter" ? "ctrl_enter" : "enter");
+      } catch {
+        /* ignore */
+      }
+    };
+    window.addEventListener("sinocode:config-changed", sync);
+    return () => window.removeEventListener("sinocode:config-changed", sync);
+  }, []);
   // R4.3g: 输入草稿，切换会话时保存/恢复未发送的输入，避免误清空
   // R16-DEEP-032: 持久化到 localStorage，切换面板（组件卸载）时也不丢失
   const INPUT_DRAFTS_KEY = "sinocode:input-drafts";
@@ -2759,13 +2781,21 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       }
     }
 
-    // 发送快捷键：Enter 发送（与主流 AI Coding 工具一致）；Shift+Enter 换行。
-    // 若 Shift 按下则不接管，textarea 走默认行为（插入换行）。
-    // @引用 / 斜杠补全弹窗打开时，Enter 已在上面分支用于选中补全并 return，
+    // 发送快捷键：按 send_enter_mode 配置决定。
+    // enter 模式：Enter 发送、Shift+Enter 换行；ctrl_enter 模式：Ctrl/Cmd+Enter 发送、Enter 换行。
+    // 若 @ 引用 / 斜杠补全弹窗打开，Enter 已在上面分支用于选中补全并 return，
     // 落到这里说明不在补全导航态，可安全发送。
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      handleSend();
+    if (sendEnterMode === "enter") {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        handleSend();
+      }
+    } else {
+      // ctrl_enter 模式：Ctrl/Cmd+Enter 发送；裸 Enter 走默认行为（换行）
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        handleSend();
+      }
     }
   };
 
@@ -3047,6 +3077,57 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     };
     window.addEventListener("sinocode:new-session", handler);
     return () => window.removeEventListener("sinocode:new-session", handler);
+  }, []);
+
+  // 消费 useHotkeys 分发器派发的三个聊天动作事件（快捷键绑定的消费方）：
+  // - sinocode:toggle-all-processes：一键切换全部执行过程折叠/展开
+  // - sinocode:stop-inference：停止当前任务（让用户可改绑；硬编码
+  //   Ctrl+Shift+S 监听保留，两者并存不冲突）
+  // - sinocode:compact-session：等价于在输入框输入 /compact 并发送
+  // 用 ref 持有最新闭包，监听器只注册一次（与上方 new-session 同模式）。
+  const hotkeyActionsRef = useRef({
+    toggleAllProcesses,
+    handleStopInference,
+    isRunning: agent.isRunning,
+    setInput,
+    setPastedImages,
+    textareaRef,
+    handleSend,
+  });
+  hotkeyActionsRef.current = {
+    toggleAllProcesses,
+    handleStopInference,
+    isRunning: agent.isRunning,
+    setInput,
+    setPastedImages,
+    textareaRef,
+    handleSend,
+  };
+  useEffect(() => {
+    const onToggleAll = () => hotkeyActionsRef.current.toggleAllProcesses();
+    const onStop = () => {
+      if (hotkeyActionsRef.current.isRunning) {
+        hotkeyActionsRef.current.handleStopInference();
+      }
+    };
+    const onCompact = () => {
+      // 等价于在输入框输入 /compact 并发送：先设置 input 并清理图片/textarea，
+      // 再调用 handleSend 走正常 compact 分支（回显、运行中排队、空闲压缩）。
+      hotkeyActionsRef.current.setInput("/compact");
+      hotkeyActionsRef.current.setPastedImages([]);
+      if (hotkeyActionsRef.current.textareaRef.current) {
+        hotkeyActionsRef.current.textareaRef.current.style.height = "auto";
+      }
+      void hotkeyActionsRef.current.handleSend();
+    };
+    window.addEventListener("sinocode:toggle-all-processes", onToggleAll);
+    window.addEventListener("sinocode:stop-inference", onStop);
+    window.addEventListener("sinocode:compact-session", onCompact);
+    return () => {
+      window.removeEventListener("sinocode:toggle-all-processes", onToggleAll);
+      window.removeEventListener("sinocode:stop-inference", onStop);
+      window.removeEventListener("sinocode:compact-session", onCompact);
+    };
   }, []);
 
   // 斜杠命令的后端分发需要前端接手时的动作总线。会话标签、历史面板只在前端有
@@ -3817,7 +3898,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             <div className="text-center">
               <FiMessageSquare className="w-8 h-8 mx-auto mb-2 text-text-tertiary" />
               <p>{t("chat.placeholder")}</p>
-              <p className="text-xs mt-1 text-text-tertiary">{t("chat.send.hint")}</p>
+              <p className="text-xs mt-1 text-text-tertiary">
+                {sendEnterMode === "enter" ? t("chat.send.hint_enter") : t("chat.send.hint_ctrl_enter")}
+              </p>
             </div>
           </div>
         ) : (

@@ -17,6 +17,7 @@ use tracing_subscriber::prelude::*;
 mod alloc_guard;
 mod commands;
 mod config_store;
+mod channel_connectors;
 mod crash_log;
 mod dto;
 mod events;
@@ -1359,6 +1360,10 @@ Start-Sleep -Milliseconds 300
             commands::feishu::feishu_send_test_message,
             commands::channels::message_channel_test,
             commands::channels::message_channel_notify,
+            commands::channels::message_channel_connect,
+            commands::channels::message_channel_disconnect,
+            commands::channels::message_channel_status,
+            commands::channels::clawbot_start_login,
         ])
         .build(tauri::generate_context!());
     let app = match app {
