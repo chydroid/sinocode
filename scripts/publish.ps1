@@ -19,7 +19,7 @@
 #   3. CHANGELOG / README 已在编辑阶段写好，这里只校验版本一致性
 #   4. 清理临时分析文件（.sinocode 下的 dump/analysis 脚本，gitignore，不入库）
 #   5. 构建（可选）：GNU 工具链增量构建 CLI + GUI + NSIS；复用模式直接取现成产物
-#   5.5 仓库体积闸门：构建后测整仓体积，超过 -MaxRepoSizeGB（默认 50 GB）就调
+#   5.5 仓库体积闸门：构建后测整仓体积，超过 -MaxRepoSizeGB（默认 80 GB）就调
 #      clean-build-cache.ps1 -Guard 逐级清构建缓存（只删缓存，不碰 release 产物）
 #   6. 精确暂存本次改动 → commit → tag → push（禁止 git add -A）
 #   7. Gitee Release：创建/更新 + 上传附件（幂等覆盖同名）
@@ -38,7 +38,7 @@ param(
   [switch]$NoPrune,        # 兼容旧参数：等价于默认行为（保留历史）
   [switch]$SkipChecks,     # 跳过质量门（fmt/clippy/test），仅紧急发布使用
   [int]$LimitRateKB = 0,   # 附件上传限速（KB/s），0 = 不限速（原全速路径）
-  [double]$MaxRepoSizeGB = 50,  # 仓库体积上限（GB）；构建后超过即触发清理
+  [double]$MaxRepoSizeGB = 80,  # 仓库体积上限（GB）；构建后超过即触发清理
   [switch]$WhatIf,
   [string]$Branch = "master"
 )
@@ -398,7 +398,7 @@ if (-not $WhatIf) {
 # <root>\debug 路径删，等于没删 —— 实测 target 一路涨到 176 GB，其中
 # debug\incremental 单目录 85 GB / 901 个会话目录（增量缓存只增不收）。
 #
-# 阈值默认 50 GB：超过才动手，由 clean-build-cache.ps1 -Guard 逐级升档
+# 阈值默认 80 GB：超过才动手，由 clean-build-cache.ps1 -Guard 逐级升档
 # （增量缓存 → debug 全树 → release 的 deps/build），每档后复测，达标即停。
 # 三档都不碰 release\bundle\ 与 release\*.exe，所以本次要发布的产物不会被删。
 # 测量为表观体积（硬链接按名计数），比 du 高约 9%，用于阈值判断无影响。
@@ -1187,7 +1187,7 @@ if ($WhatIf) {
 #     -Build             强制全量重编 CLI + GUI + NSIS（即使版本未变）
 #     -PruneHistory      发布后删除 Gitee 历史 release（默认保留）
 #     -SkipChecks        跳过 fmt/clippy/test 质量门（仅紧急发布）
-#     -MaxRepoSizeGB 50  仓库体积上限；构建后超过则自动逐级清理 target*/ 缓存
+#     -MaxRepoSizeGB 80  仓库体积上限；构建后超过则自动逐级清理 target*/ 缓存
 #     -Note "说明"       附到 commit 与 release 正文末尾
 #     -WhatIf            干跑演练
 #

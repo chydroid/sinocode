@@ -7,7 +7,7 @@
 #                 各 crate（几分钟），不重编全部依赖。
 #   -Deep         默认基础上再清整个 debug/ 目录树（含 70G 级 deps）。
 #   -Aggressive   整个 target 根目录全清（cargo clean 语义，连 release 产物一起删）。
-#   -Guard        仓库总体积超过 -LimitGB（默认 50）时按 默认 → Deep → release
+#   -Guard        仓库总体积超过 -LimitGB（默认 80）时按 默认 → Deep → release
 #                 中间产物 逐级升档清理，每档后重新测量，达标即停。
 #                 publish.ps1 构建完就调这个模式。
 #
@@ -40,7 +40,7 @@ param(
     [switch]$Deep,          # 深度清理：连 debug/ 整目录一起清（含 deps）
     [switch]$Aggressive,    # 激进模式：target 根目录全清（连 release 产物）
     [switch]$Guard,         # 体积闸门：超过 -LimitGB 才动手，逐级升档
-    [double]$LimitGB = 50,  # -Guard 阈值（GB）
+    [double]$LimitGB = 80,  # -Guard 阈值（GB）
     [string[]]$Roots = @(), # 覆盖默认 target 根清单（一般不用传）
     [switch]$DryRun         # 只列出将要删除的目录和体积，不实际删除
 )

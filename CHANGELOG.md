@@ -1,5 +1,14 @@
 ## [Unreleased]
 
+## [1.0.602] — 2026-11-27
+
+### 改进：仓库体积闸门阈值由 50 GB 放宽到 80 GB
+
+- **背景**：上一版发布构建后仓库体积 69.23 GB 超 50 GB 阈值，脚本按档位清理了 incremental + debug 共 30.52 GB。代价是随后的构建退化为全量编译（1 小时量级）。当前开发机空间充裕，无谓的缓存清理比保留缓存更昂贵。
+- **改动**：`scripts/publish.ps1` 的 `-MaxRepoSizeGB` 默认值 50 → 80（含两处注释与用法说明）；`scripts/clean-build-cache.ps1` 的 `-Guard -LimitGB` 默认值 50 → 80（含文件头说明）。两处必须同改：`publish.ps1` 把阈值透传给该脚本，但脚本被直接调用时用的是自己的默认值。
+- **行为**：仓库体积 ≤ 80 GB 时完全不清理，缓存保留；超过 80 GB 才按「增量缓存 → debug 全树 → release 中间产物」逐级升档，且三档都不碰 `release\bundle\` 与 `release\*.exe`，发布产物安全。
+- **验证**：`pwsh scripts/clean-build-cache.ps1 -Guard -DryRun` 实测输出「仓库 43.76 GB / 阈值 80 GB，未超过，无需清理」；全仓无 `LimitGB = 50` / `MaxRepoSizeGB = 50` / 「默认 50」残留。
+
 ### TUI 状态栏权限显示与上滚固定输入提示
 
 - **权限段**：状态栏左段权限从「权限:recommended」改为内嵌键位的「RECOMMENDED Shift+Tab切换」（固定文案，右段不再重复）。颜色：`full` 红（`Color::Red`）、`relaxed` 深绿（`Rgb(0,128,0)`）、`recommended` 深黄（`Rgb(128,128,0)`），`strict` 保持原深灰不变。
