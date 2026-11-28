@@ -331,7 +331,11 @@ const en: TranslationDict = {
   // Editor-only theme options
   "editor_theme.follow": "Follow app theme",
   "editor_theme.one-dark": "One Dark (dark)",
+  "editor_theme.github-dark": "GitHub Dark (dark)",
+  "editor_theme.dracula": "Dracula (dark)",
+  "editor_theme.monokai": "Monokai (dark)",
   "editor_theme.solarized-light": "Solarized Light (light)",
+  "editor_theme.github-light": "GitHub Light (light)",
 
   // Language options
   "language.zh-CN": "简体中文",

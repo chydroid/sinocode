@@ -330,7 +330,11 @@ const zhCN = {
   // 编辑器独立主题选项
   "editor_theme.follow": "跟随应用主题",
   "editor_theme.one-dark": "One Dark（深色）",
+  "editor_theme.github-dark": "GitHub Dark（深色）",
+  "editor_theme.dracula": "Dracula（深色）",
+  "editor_theme.monokai": "Monokai（深色）",
   "editor_theme.solarized-light": "Solarized Light（浅色）",
+  "editor_theme.github-light": "GitHub Light（浅色）",
 
   // 语言选项
   "language.zh-CN": "简体中文",

@@ -85,9 +85,12 @@ test("切换编辑器独立主题不产生运行时错误", async ({ page }) => 
     "one-dark"
   );
 
-  // 切到浅色编辑器主题，验证两款主题都能被 Monaco 注册与 setTheme
-  await select.selectOption("solarized-light");
-  await expect(select).toHaveValue("solarized-light");
+  // 依次切换六款固定主题，验证都能被 Monaco 注册与 setTheme
+  for (const id of ["github-dark", "dracula", "monokai", "solarized-light", "github-light"]) {
+    await select.selectOption(id);
+    await expect(select).toHaveValue(id);
+    expect(await page.evaluate(() => localStorage.getItem("sinocode-editor-theme"))).toBe(id);
+  }
   await page.waitForTimeout(300);
   expect(errors, `切换编辑器主题后页面运行时错误:\n${errors.join("\n")}`).toEqual([]);
 });
