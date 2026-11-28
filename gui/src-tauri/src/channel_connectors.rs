@@ -62,6 +62,18 @@ impl ConnectorManager {
         *self.user_input_tx.write().await = tx;
     }
 
+    /// 把渠道收到的消息转发给当前 Agent 的用户输入通道。
+    ///
+    /// 【必须非阻塞】`user_input_tx` 是容量 4 的 `mpsc::Sender`，而接收端
+    /// （`AgentLoop::run` 的 ask_user 分支）**只在等待用户输入时才 recv**。
+    /// 用一个会 `await` 的 `send` 意味着：Agent 不在等待状态时，第 5 条渠道消息
+    /// 就会永久阻塞调用它的任务——
+    /// - 企微那侧是 `tokio::spawn`，影响可控；
+    /// - **ClawBot 那侧在事件轮询循环里直接 `mgr.forward(...).await`**，
+    ///   一旦阻塞，整个 iLink 事件流停止消费（登录过期、二维码状态都不再更新）。
+    ///
+    /// 这些是"用户临时在外部渠道说话"的低频消息，没有必须排队的语义：
+    /// 通道满说明 Agent 正忙且已有积压，直接丢弃并告警比卡死连接正确。
     async fn forward(&self, text: &str, channel: &str) {
         let text = text.trim();
         if text.is_empty() {
@@ -69,11 +81,15 @@ impl ConnectorManager {
         }
         let tx = self.user_input_tx.read().await.clone();
         match tx {
-            Some(tx) => {
-                if tx.send(text.to_string()).await.is_err() {
+            Some(tx) => match tx.try_send(text.to_string()) {
+                Ok(()) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    tracing::warn!("[{channel}] 用户输入通道已满（Agent 忙碌），本条消息已丢弃");
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                     tracing::warn!("[{channel}] 用户回答通道已关闭");
                 }
-            }
+            },
             None => tracing::warn!("[{channel}] 无活动 Agent，消息未注入"),
         }
     }
@@ -284,4 +300,65 @@ pub async fn start_clawbot(credentials_json: &str) -> Result<(), String> {
     *manager().clawbot.lock().await = Some((client, handle));
     manager().status.write().await.clawbot = true;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// 回归（2026-11-27 复核发现的阻断缺陷）：钉钉渠道的 HTTP 客户端构建**不得 panic**。
+    ///
+    /// 本仓库把 dingtalk-stream 的 reqwest 打成 `rustls-no-provider`（避开 MinGW 下
+    /// aws-lc-sys 缺 nanosleep64 的链接失败）。reqwest 0.13 在该 feature 且未启用
+    /// `__rustls-aws-lc-rs` 时，`Client::builder().build()` 会直接
+    /// `panic!("No rustls crypto provider is configured...")`，而钉钉的
+    /// `HttpClient::with_timeout` 又 `.expect("Failed to build HTTP client")` ——
+    /// 结果是 `start_dingtalk` 必崩、钉钉消息渠道完全不可用。
+    ///
+    /// 修复：钉钉 SDK 侧 `ensure_rustls_provider()` 在构建 client 前安装 ring provider。
+    #[test]
+    fn dingtalk_http_client_build_does_not_panic() {
+        let built = std::panic::catch_unwind(|| {
+            let _client = dingtalk_stream::transport::http::HttpClient::new();
+        });
+        assert!(
+            built.is_ok(),
+            "HttpClient::new() panic：rustls provider 未安装（钉钉渠道将不可用）"
+        );
+    }
+
+    /// 回归：渠道转发在用户输入通道**已满**时必须立即返回，绝不阻塞调用任务。
+    ///
+    /// 缺陷背景：`forward` 原先用 `tx.send(...).await`，而 `user_input_tx` 容量只有 4、
+    /// 接收端只在 ask_user 等待时才 recv。ClawBot 在事件轮询循环里直接 await
+    /// `forward`，通道一满整个 iLink 事件流就停止消费。改为 `try_send` + 满即丢弃。
+    #[tokio::test]
+    async fn forward_does_not_block_when_user_input_channel_full() {
+        let mgr = super::manager();
+        // 容量 4 的通道；不消费 receiver，制造"满"。
+        let (tx, _rx) = tokio::sync::mpsc::channel::<String>(4);
+        mgr.set_user_input_tx(Some(tx)).await;
+        for i in 0..4 {
+            mgr.forward(&format!("msg-{i}"), "test").await;
+        }
+        // 第 5 条会命中 Full：必须在有限时间内返回（不能挂起）。
+        let overflow = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            mgr.forward("msg-overflow", "test"),
+        )
+        .await;
+        assert!(
+            overflow.is_ok(),
+            "通道满时 forward 阻塞了调用任务（ClawBot 事件循环会被卡死）"
+        );
+        mgr.set_user_input_tx(None).await;
+    }
+
+    /// 构造 client 之后，进程内必须已有 provider（证明 install_default 生效）。
+    #[test]
+    fn dingtalk_client_build_installs_rustls_provider() {
+        let _client = dingtalk_stream::transport::http::HttpClient::new();
+        assert!(
+            rustls::crypto::CryptoProvider::get_default().is_some(),
+            "构造后仍无 rustls provider：ensure_rustls_provider 未生效"
+        );
+    }
 }

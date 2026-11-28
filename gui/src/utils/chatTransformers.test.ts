@@ -472,6 +472,27 @@ describe("rebuildDisplayItemsFromEvents", () => {
     });
   });
 
+  // 2026-11-27 复核发现的真实缺陷：历史重放（/resume 后从事件流重建）曾用
+  // `Date.now() + timeout` 重算 ask_user 的 deadline，于是一个早已超时的历史问题
+  // 会重新开始倒计时。重放路径必须不预设 deadline（由后端投影的
+  // mergePendingQuestions 决定 open/continued 语义）。
+  it("重放路径不为历史 ask_user 重算 deadline（避免已超时问题重新倒计时）", () => {
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({
+        type: "tool_call_started",
+        call_id: "ask-1",
+        tool_name: "ask_user",
+        tool_args: { question: "选一个？", options: ["A", "B"], timeout_secs: 30 },
+      }),
+    ]);
+    const ask = items.find((it) => it.type === "ask_user") as
+      | { deadlineMs?: number; timeoutSecs?: number }
+      | undefined;
+    expect(ask).toBeDefined();
+    expect(ask!.timeoutSecs).toBe(30);
+    expect(ask!.deadlineMs).toBeUndefined();
+  });
+
   it("tool_call_finished 配对更新 tool_call 状态为 success", () => {
     const items = rebuildDisplayItemsFromEvents([
       makeEvent({

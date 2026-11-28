@@ -4,6 +4,35 @@ use crate::error::{Error, Result};
 use reqwest::header::{HeaderMap, HeaderValue};
 use url::form_urlencoded;
 
+/// 确保进程内已安装 rustls 的 ring CryptoProvider。
+///
+/// 【必须做，否则钉钉渠道一启动就 panic】本仓库把本 crate 的 reqwest 依赖打补丁
+/// 成 `rustls-no-provider`（见 third_party/dingtalk-stream-patched/SinoCode-PATCH.diff：
+/// 避开 MinGW 下 aws-lc-sys 缺 nanosleep64 的链接失败）。而 reqwest 0.13 在
+/// `rustls-no-provider` 且未启用 `__rustls-aws-lc-rs` 时的实现是：
+///
+/// ```text
+/// fn default_rustls_crypto_provider() -> Arc<CryptoProvider> {
+///     #[cfg(not(feature = "__rustls-aws-lc-rs"))]
+///     panic!("No rustls crypto provider is configured. ...");
+/// }
+/// ```
+///
+/// 即：只要没人在进程里先 `install_default()`，`reqwest::Client::builder().build()`
+/// 就直接 panic（实测 reqwest 0.13.5 / Windows，独立 crate 复现 PANICKED）。
+/// 本 crate 的 `HttpClient::with_timeout` 又用 `.expect("Failed to build HTTP client")`，
+/// 于是 `start_dingtalk` 必崩、钉钉消息渠道完全不可用。
+///
+/// `install_default()` 重复调用是安全的：第二次返回 Err（AlreadyInstalled），
+/// 因此这里忽略返回值，不与宿主（如 GUI 启动时）争抢首次安装。
+fn ensure_rustls_provider() {
+    // 已有进程级默认（宿主已装，或其它依赖已装）时不重复安装。
+    if rustls::crypto::CryptoProvider::get_default().is_some() {
+        return;
+    }
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// 默认 OpenAPI 端点
 const DEFAULT_OPENAPI_ENDPOINT: &str = "https://api.dingtalk.com";
 /// 文件上传端点
@@ -30,6 +59,9 @@ impl HttpClient {
     pub fn with_timeout(connect_timeout_secs: u64, request_timeout_secs: u64) -> Self {
         let openapi_endpoint = std::env::var("DINGTALK_OPENAPI_ENDPOINT")
             .unwrap_or_else(|_| DEFAULT_OPENAPI_ENDPOINT.to_owned());
+        // 先装 rustls provider：reqwest 0.13 在 rustls-no-provider 下构建 Client
+        // 会直接 panic（详见 ensure_rustls_provider 的说明）。
+        ensure_rustls_provider();
         let client = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(connect_timeout_secs))
             .timeout(std::time::Duration::from_secs(request_timeout_secs))

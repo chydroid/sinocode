@@ -65,6 +65,10 @@ pub(crate) async fn clawbot_start_login(app_handle: tauri::AppHandle) -> Result<
 }
 
 /// 用已保存且启用的渠道群发一条消息（任务完成通知复用同一路径）。
+///
+/// 返回**已排队**的渠道数（不是"已成功送达"数）：`notify_targets` 把每条发送
+/// 交给后台任务，以不阻塞 GUI 事件循环，单条失败只写日志。调用方不得用该值
+/// 判断投递成败——需要确认结果时看日志或各渠道侧的送达回执。
 #[tauri::command]
 pub(crate) async fn message_channel_notify(
     state: State<'_, Arc<AppState>>,

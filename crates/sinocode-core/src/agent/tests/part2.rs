@@ -7264,28 +7264,47 @@ async fn schedule_tools_fail_gracefully_without_scheduler() {
 // =============================================================================
 
 fn init_git_repo(root: &std::path::Path) {
-    let run = |args: &[&str]| {
-        assert!(
-            std::process::Command::new("git")
-                .args(args)
+    // 允许"无变更"：目录若因上一轮 remove_dir_all 失败而残留（Windows 上 git
+    // 句柄未释放时很常见），README 与 HEAD 完全相同 → `git commit` 返回 1 而
+    // **不是**失败。旧写法把它断言成 `git ["commit", ...] 失败`，全量并行测试
+    // 偶发红灯（2026-11-27 复核实测）。
+    let run_allow_noop = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .status()
+            .unwrap();
+        if !status.success() {
+            // 非零退出码可能是"没有内容可提交"，用工作区状态复核。
+            let clean = std::process::Command::new("git")
+                .args(["status", "--porcelain"])
                 .current_dir(root)
-                .status()
-                .unwrap()
-                .success(),
-            "git {args:?} 失败"
-        );
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().is_empty())
+                .unwrap_or(false);
+            assert!(clean, "git {args:?} 失败（且工作区不干净）");
+        }
     };
-    run(&["init", "-q"]);
-    run(&["config", "user.email", "test@example.com"]);
-    run(&["config", "user.name", "Test"]);
+    run_allow_noop(&["init", "-q"]);
+    run_allow_noop(&["config", "user.email", "test@example.com"]);
+    run_allow_noop(&["config", "user.name", "Test"]);
     std::fs::write(root.join("README.md"), "init\n").unwrap();
-    run(&["add", "README.md"]);
-    run(&["commit", "-q", "-m", "init"]);
+    run_allow_noop(&["add", "README.md"]);
+    run_allow_noop(&["commit", "-q", "-m", "init"]);
 }
 
 #[tokio::test]
 async fn worktree_tools_enter_list_exit_restore_paths() {
-    let root = std::env::temp_dir().join("sinocode_worktree_tool_test");
+    // 唯一目录：旧实现用固定名，并发/残留会让两个用例互相踩踏，且
+    // `remove_dir_all` 失败会把旧仓库状态带进来（Windows 句柄未释放时常见）。
+    let root = std::env::temp_dir().join(format!(
+        "sinocode_worktree_tool_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     init_git_repo(&root);

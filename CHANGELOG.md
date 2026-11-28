@@ -1,3 +1,75 @@
+## [1.0.604] — 2026-11-28
+
+### 复核：近 20 次提交的代码检查（正确性与功能完整性）
+
+对 `57ae258a..HEAD` 共 20 次提交（97 文件 / +10840 / −524）做了完整复核。全量门禁本身
+是绿的（`cargo fmt --check`、`clippy --workspace --all-targets -D warnings`、
+`cargo test --workspace` 43 套件、`check-wiring.ps1` 139 条契约、`check-file-sizes.ps1`、
+`metadata --locked`、`mcp_conformance`），但逐个 diff 审读与实测发现 5 处真实缺陷，
+均已修复并各自补了可失败的回归。
+
+- **【阻断级】钉钉消息渠道一启动就 panic**（`third_party/dingtalk-stream-patched/src/transport/http.rs`）
+  - 缺陷：`717fe4be`/`2f5ae387` 为解决 MinGW 下 `aws-lc-sys` 缺 `nanosleep64` 的链接失败，
+    把钉钉 SDK 的 reqwest 补成 `rustls-no-provider`。但 reqwest 0.13 在该 feature 且未启用
+    `__rustls-aws-lc-rs` 时，`Client::builder().build()` 实现为
+    `panic!("No rustls crypto provider is configured...")`；而 SDK 的
+    `HttpClient::with_timeout` 又 `.expect("Failed to build HTTP client")`。
+    链路是 `start_dingtalk → DingTalkStreamClient::builder().build() → HttpClient::new()
+    → panic`。全仓没有任何 `install_default()` 调用点（已 grep 确认）。
+  - 实测：独立 crate 复刻该构造 → `PANICKED`；加上 `install_default()` 后 → `CLIENT_OK`。
+    `reqwest` 的 resolved features 确认为 `rustls-no-provider` 且依赖图里已无 `aws-lc-sys`。
+  - 修法：在 vendored SDK 内加 `ensure_rustls_provider()`（先查 `get_default()`，无则
+    `rustls::crypto::ring::default_provider().install_default()`），在构造 client 前调用。
+    把修复放在补丁内部而非 GUI 启动处，与本 crate 的 feature 选择原因（局部问题局部修）一致，
+    且重复调用安全（第二次返回 `AlreadyInstalled`）。
+  - 回归：`channel_connectors::tests::dingtalk_http_client_build_does_not_panic`、
+    `dingtalk_client_build_installs_rustls_provider`。已做负向验证：删掉那行调用后两条
+    均 FAILED 并打印出 reqwest 的 panic 文本。
+  - 影响面：仅 GUI（`gui/src-tauri` 是唯一依赖钉钉的 crate）。企微用 reqwest 0.11、
+    微信 `wechat-ilink` 用 `native-tls`，不受影响（已查依赖表确认）。
+
+- **【功能】ClawBot 事件循环可被用户输入通道卡死**（`gui/src-tauri/src/channel_connectors.rs`）
+  - 缺陷：`forward()` 用 `tx.send(...).await`，而 `user_input_tx` 是**容量 4** 的 mpsc、
+    接收端（`AgentLoop::run` 的 ask_user 分支）只在等待用户输入时才 `recv`。
+    ClawBot 在 iLink 事件轮询循环里直接 `mgr.forward(...).await`——Agent 不在等待状态时
+    第 5 条渠道消息就会永久阻塞，整个事件流停止消费（登录过期/二维码状态都不再刷新）。
+  - 修法：改用 `try_send`；`Full` 时丢弃并告警（该通道是"用户临时在外部渠道说话"的低频
+    注入，通道满说明 Agent 正忙且已有积压，丢一条比卡死连接正确）。
+  - 回归：`channel_connectors::tests::forward_does_not_block_when_user_input_channel_full`
+    （容量 4 灌满后第 5 条必须在 500ms 内返回）。负向验证：退回 `send().await` 后该测试 FAILED。
+
+- **【显示】历史重放让已超时的 ask_user 重新倒计时**（`gui/src/utils/chatTransformers.ts`）
+  - 缺陷：`rebuildDisplayItemsFromEvents`（`/resume` 后从事件流重建历史）用
+    `deadlineMs = Date.now() + timeout` 重算，于是一个早已超时的历史问题会重新开始倒计时，
+    而不是显示 `continued`。`answeredAskUserIds` 是内存态，重放时为空，卡片还会保持 `running`。
+  - 修法：重放路径不预设 `deadlineMs`（重放时无法得知原始墙钟时刻）；开放/超时语义交给
+    后端投影 `mergePendingQuestions`（它一律置 `continued: true` + `deadlineMs: undefined`），
+    已 settled 的卡片由同一函数过滤。实时流（`appendEvents`）保持重算，行为不变。
+  - 回归：`chatTransformers.test.ts` 新增「重放路径不为历史 ask_user 重算 deadline」。
+
+- **【语义】`message_channel_notify` 把"已排队"当成"已送达"**（`gui/src-tauri/src/commands/channels.rs`）
+  - 缺陷：`1a3ee039` 把 `notify_targets` 改成后台 spawn 后，返回值语义变成"已排队数"，
+    但命令层仍 `Ok(...)` 原样返回，注释与调用语义都像是"成功渠道数"。前端当前未调用该命令
+    （已 grep 确认），故无现网影响，但属将来误用隐患。
+  - 修法：补文档明确"返回已排队数、不得用于判断投递成败"。
+
+- **【测试】worktree 用例不幂等，全量并行偶发红灯**（`crates/sinocode-core/src/agent/tests/part2.rs`）
+  - 缺陷：用例用**固定**目录 `temp_dir()/sinocode_worktree_tool_test`；Windows 上
+    `remove_dir_all` 常因 git 句柄未释放而失败（返回值被 `let _ =` 丢弃），于是旧仓库被复用，
+    `git add README.md` + `git commit` 因**无变更**返回 1，被断言成
+    `git ["commit","-q","-m","init"] 失败`。首次全量测试即命中（单独跑通过）。
+  - 修法：目录名加 `pid + 纳秒时间戳` 保证唯一；`init_git_repo` 允许"无变更提交"
+    （非零退出码时用 `git status --porcelain` 复核工作区是否干净）。
+  - 验证：连续两次单跑通过；模拟残留仓库（`commit rc=1` 但 clean）确认新逻辑放行。
+
+- **复核中确认无问题的部分**（记录以免重复立项）：`ask_user` 跨进程投影（纯函数、7 个单测、
+  `late_answer_call_id` 与生产写法逐字同源）、`Default` 派生重构（等价）、
+  `Settings.tsx` 拆出 `ToolBrowserTab`（纯搬运、typecheck 通过）、TUI `sticky_prompt_text`
+  与 `prompt_rows` 的筛选口径一致（都跳过 interject/injected）、
+  worktree 路径归一化（`1a3ee039` 已补 `canonicalize` + 去 `//?/` + Windows 小写化，
+  实测 `git worktree list` 输出正斜杠可比）、`include_in_context`（默认 true 行为不变）、
+  `task_title` 单词边界回退（`out` 是 `text` 的前缀，索引正确）。
+
 ## [1.0.603] — 2026-11-27
 
 ### 修复：GNU 发布构建被 `aws-lc-sys` 的 `nanosleep64` 链接错误阻断

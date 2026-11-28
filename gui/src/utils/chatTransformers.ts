@@ -810,7 +810,12 @@ export function rebuildDisplayItemsFromEvents(
             placeholder,
             submissionSchema,
             timeoutSecs,
-            deadlineMs: timeoutSecs && timeoutSecs > 0 ? Date.now() + timeoutSecs * 1000 : undefined,
+            // 历史重放（/resume 后从事件流重建）不得用 `Date.now()` 重算 deadline：
+            // 那会让一个早已超时的问题重新开始倒计时（真实缺陷，2026-11-27 复核发现）。
+            // 重放时无法知原始墙钟时刻，故不预设 deadline —— 后台投影会把仍可回答
+            // 的问题覆盖成 `continued`（mergePendingQuestions），已 settled 的则由
+            // mergePendingQuestions 过滤掉，都不会错误显示倒计时。
+            deadlineMs: undefined,
             status: "running",
           });
           break;

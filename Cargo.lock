@@ -6337,7 +6337,7 @@ checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "sinocode-cli"
-version = "1.0.603"
+version = "1.0.604"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6431,7 +6431,7 @@ dependencies = [
 
 [[package]]
 name = "sinocode-gui"
-version = "1.0.603"
+version = "1.0.604"
 dependencies = [
  "async-trait",
  "axum",
@@ -6449,6 +6449,7 @@ dependencies = [
  "notify",
  "regex",
  "reqwest 0.12.28",
+ "rustls",
  "serde",
  "serde_json",
  "sinocode-core",
@@ -6610,7 +6611,7 @@ dependencies = [
 
 [[package]]
 name = "sinocode-watchdog"
-version = "1.0.603"
+version = "1.0.604"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
