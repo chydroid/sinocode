@@ -253,15 +253,17 @@ export default function MessageChannelsSettingsSection({ config, onFieldChange, 
           >
             ← {t("settings.channels.back")}
           </button>
-          <h4 className="text-sm font-medium text-text">{t(webhookChannel.nameKey)}</h4>
-          <button
-            type="button"
-            onClick={() => setActiveGuide((id) => (id === webhookChannel.id ? null : webhookChannel.id))}
-            className="flex items-center gap-1 text-2xs text-text-secondary hover:text-accent transition-colors"
-          >
-            <FiInfo className="w-3 h-3" />
-            {t("settings.channels.guide_title")}
-          </button>
+          <div className="flex items-center justify-between gap-2">
+            <h4 className="text-sm font-medium text-text">{t(webhookChannel.nameKey)}</h4>
+            <button
+              type="button"
+              onClick={() => setActiveGuide((id) => (id === webhookChannel.id ? null : webhookChannel.id))}
+              className="flex items-center gap-1 text-2xs text-text-secondary hover:text-accent transition-colors"
+            >
+              <FiInfo className="w-3 h-3" />
+              {t("settings.channels.guide_title")}
+            </button>
+          </div>
           {activeGuide === webhookChannel.id && (
             <div className="p-3 rounded bg-accent/5 border border-accent/20 text-2xs text-text-secondary leading-relaxed">
               <div className="space-y-0.5">
