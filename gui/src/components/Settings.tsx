@@ -39,6 +39,8 @@ import { invoke } from "@tauri-apps/api/core";
 import type { AppConfig, ToolInfo } from "../types";
 import { SETTINGS_TAB_STORAGE_KEY } from "../types";
 import { useTheme } from "../hooks/useTheme";
+import { useEditorTheme } from "../hooks/useEditorTheme";
+import { EDITOR_THEME_IDS, type EditorThemeId } from "../utils/editorThemes";
 import { parseOutputStyle } from "../utils/settingsParsers";
 import { buildSelectModelGroups } from "../utils/modelGroups";
 import { useI18n, type Language, type TranslationKey } from "../i18n";
@@ -338,6 +340,7 @@ const HOOK_EVENTS = [
 
 export default function Settings({ onClose }: SettingsProps) {
   const { setTheme: applyTheme } = useTheme();
+  const [editorTheme, setEditorTheme] = useEditorTheme();
   const { t, language, setLanguage } = useI18n();
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -3900,6 +3903,24 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                       : th.value === "light"
                       ? t("theme.light")
                       : t("theme.high_contrast")}
+                  </option>
+                ))}
+              </select>
+            </SettingField>
+
+            <SettingField
+              label={t("settings.appearance.editor_theme")}
+              description={t("settings.appearance.editor_theme_desc")}
+            >
+              <select
+                value={editorTheme}
+                onChange={(e) => setEditorTheme(e.target.value as EditorThemeId)}
+                className="input w-full"
+                aria-label={t("settings.appearance.editor_theme")}
+              >
+                {EDITOR_THEME_IDS.map((id) => (
+                  <option key={id} value={id}>
+                    {t(`editor_theme.${id}` as TranslationKey)}
                   </option>
                 ))}
               </select>

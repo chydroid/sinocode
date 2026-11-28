@@ -10,7 +10,9 @@ import { FiX, FiCircle, FiCode, FiCheck, FiXCircle, FiFolder, FiSearch, FiTermin
 import { toast } from "./Toast";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { useInlineCompletion } from "../hooks/useInlineCompletion";
-import { useTheme } from "../hooks/useTheme";
+import { useTheme, type Theme } from "../hooks/useTheme";
+import { useEditorTheme } from "../hooks/useEditorTheme";
+import { resolveMonacoTheme, registerEditorThemes } from "../utils/editorThemes";
 import { accessibleClick } from "../utils/a11y";
 import { InlineEditInput, InlineEditDiff } from "./InlineEditInput";
 import { MarkdownRenderer } from "./MarkdownRenderer";
@@ -264,6 +266,7 @@ export default function EditorPanel() {
   const { requestCompletionDirect, dismissCompletion } =
     useInlineCompletion();
   const { isDark, isHighContrast } = useTheme();
+  const [editorTheme] = useEditorTheme();
   // 编辑器字号状态（支持 Ctrl+= / Ctrl+- / Ctrl+0 缩放）
   const [fontSize, setFontSize] = useState(14);
   // Diff 视图模式：split（分屏对比）或 inline（内联 +/- 标记）
@@ -1323,6 +1326,9 @@ export default function EditorPanel() {
       editorRef.current = editor;
       monacoRef.current = monacoInstance;
 
+      // 固定编辑器主题在启动时已注册；这里再注册一次，兜住热更新/多实例场景。
+      registerEditorThemes(monacoInstance);
+
       // 定义深色主题。颜色从 CSS 变量派生（而非硬编码十六进制），
       // 使编辑器与周边面板在深色 / 高对比度两套主题下保持同一套配色。
       // 高对比度主题的 --surface 为纯黑、--border 更亮，若仍复用普通深色值，
@@ -1447,8 +1453,10 @@ export default function EditorPanel() {
   // 固定标签排在左侧，其余保持打开顺序
   const sortedTabs = useMemo(() => sortTabsForDisplay(tabs), [tabs]);
 
-  // Monaco 主题跟随应用主题（深色 / 高对比度使用从 CSS 变量派生的自定义主题）
-  const monacoTheme = isDark || isHighContrast ? "vs-dark-black" : "vs";
+  // Monaco 主题：默认跟随应用主题（深色 / 高对比度用从 CSS 变量派生的自定义主题），
+  // 也可以在设置里固定为 One Dark / Solarized Light（只在编辑器内生效，不影响整个 UI）。
+  const appTheme: Theme = isHighContrast ? "high-contrast" : isDark ? "dark" : "light";
+  const monacoTheme = resolveMonacoTheme(appTheme, editorTheme);
 
   // 主题切换后必须重新定义主题并通知 Monaco 重绘。
   // 主题只在 mount 时定义一次的话，切到高对比度后编辑器仍停留在旧的深色配色，

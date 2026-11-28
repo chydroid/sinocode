@@ -67,3 +67,27 @@ test("点击设置按钮打开设置面板", async ({ page }) => {
     timeout: 10_000,
   });
 });
+
+test("切换编辑器独立主题不产生运行时错误", async ({ page }) => {
+  const errors = collectRuntimeErrors(page);
+  await page.goto("/");
+  await expect(page.getByText("SinoCode", { exact: true }).first()).toBeVisible({
+    timeout: 10_000,
+  });
+  await page.locator('button[aria-label="设置"]').click();
+  await page.getByText("外观", { exact: true }).click();
+
+  const select = page.locator('select[aria-label="编辑器主题"]');
+  await expect(select).toBeVisible({ timeout: 10_000 });
+  await select.selectOption("one-dark");
+  await expect(select).toHaveValue("one-dark");
+  expect(await page.evaluate(() => localStorage.getItem("sinocode-editor-theme"))).toBe(
+    "one-dark"
+  );
+
+  // 切到浅色编辑器主题，验证两款主题都能被 Monaco 注册与 setTheme
+  await select.selectOption("solarized-light");
+  await expect(select).toHaveValue("solarized-light");
+  await page.waitForTimeout(300);
+  expect(errors, `切换编辑器主题后页面运行时错误:\n${errors.join("\n")}`).toEqual([]);
+});

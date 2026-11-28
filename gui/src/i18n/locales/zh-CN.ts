@@ -309,6 +309,8 @@ const zhCN = {
   // Settings - 外观
   "settings.appearance.theme": "主题",
   "settings.appearance.theme_desc": "应用界面主题",
+  "settings.appearance.editor_theme": "编辑器主题",
+  "settings.appearance.editor_theme_desc": "仅作用于内置代码编辑器与 Diff 视图；默认跟随应用主题",
   "settings.appearance.accent": "高亮色",
   "settings.appearance.accent_desc": "自定义按钮、链接与选中态的强调色；留空或点「恢复默认」使用内置青色 #0d9488",
   "settings.appearance.accent_reset": "恢复默认",
@@ -324,6 +326,11 @@ const zhCN = {
   "theme.dark": "深色",
   "theme.light": "浅色",
   "theme.high_contrast": "高对比度",
+
+  // 编辑器独立主题选项
+  "editor_theme.follow": "跟随应用主题",
+  "editor_theme.one-dark": "One Dark（深色）",
+  "editor_theme.solarized-light": "Solarized Light（浅色）",
 
   // 语言选项
   "language.zh-CN": "简体中文",

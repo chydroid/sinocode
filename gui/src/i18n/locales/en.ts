@@ -310,6 +310,8 @@ const en: TranslationDict = {
   // Settings - Appearance
   "settings.appearance.theme": "Theme",
   "settings.appearance.theme_desc": "Application UI theme",
+  "settings.appearance.editor_theme": "Editor Theme",
+  "settings.appearance.editor_theme_desc": "Applies only to the built-in code editor and diff view; follows the app theme by default",
   "settings.appearance.accent": "Accent color",
   "settings.appearance.accent_desc": "Custom color for buttons, links and selection; leave empty or click Reset to use the built-in cyan #0d9488",
   "settings.appearance.accent_reset": "Reset",
@@ -325,6 +327,11 @@ const en: TranslationDict = {
   "theme.dark": "Dark",
   "theme.light": "Light",
   "theme.high_contrast": "High Contrast",
+
+  // Editor-only theme options
+  "editor_theme.follow": "Follow app theme",
+  "editor_theme.one-dark": "One Dark (dark)",
+  "editor_theme.solarized-light": "Solarized Light (light)",
 
   // Language options
   "language.zh-CN": "简体中文",
