@@ -1,3 +1,36 @@
+## [1.0.607] — 2026-11-28
+
+### 新增：编辑器独立主题（6 套 + 跟随 GUI）
+
+- 新增 `utils/editorThemes.ts` 定义 6 套 Monaco 主题：One Dark、GitHub Dark、
+  GitHub Light、Dracula、Monokai、Solarized Light，外加 `follow`（跟随 GUI 明暗）。
+  主题定义集中在 `EDITOR_THEME_MONACO_NAMES` 一处，注册在 `defineEditorThemes`。
+- 新增 `hooks/useEditorTheme.ts` 统一持久化与切换：选择写入 localStorage，
+  重启与页面切换后恢复；`follow` 模式跟随 GUI 主题实时联动。
+- 设置页新增编辑器主题选择项，中英文案同步（`i18n/locales/{zh-CN,en}.ts`）。
+- **文案显式映射**：主题选项文案改为显式键值映射而非拼接字符串键
+  （`Settings.tsx`），恢复 i18n 键的编译期校验——拼接键在缺翻译时不会报错，
+  会静默回落成原始 key。
+- **验证**：`editorThemes.test.ts` / `useEditorTheme.test.ts` 覆盖注册表完整性、
+  持久化与 follow 联动；`smoke.spec.ts` 新增主题切换用例。
+
+### 变更：桌面端视觉系统细化
+
+- 统一顶栏 / 底栏 / 侧栏的高度、圆角与间距刻度（`h-7`、`rounded-md`、
+  `px-3.5` 等），下拉浮层引入 `bg-surface/95 + backdrop-blur + shadow-floating`，
+  在深色背景上分层更清楚。
+- `index.css` 重排语义色变量与阴影定义，`tailwind.config.js` 补对应 token；
+  既有语义色名（含 `--warning-strong`）保持不变，不破坏已接线的用法。
+- **验证**：`npm run typecheck`、全量单测、Playwright e2e 通过。
+
+### 修复：消息渠道指南按钮与渠道名被挤成两行
+
+- **根因**：指南入口与渠道标题同处一个 `flex` 行内，标题稍长时按钮被压到
+  下一行，两者都折行，标题与「平台配置步骤」入口错位。
+- **修复**：标题与按钮包进 `justify-between` 容器——标题占左侧、指南按钮固定
+  贴右，长标题不再把按钮挤下去。
+- **验证**：前端 typecheck 与单测通过。
+
 ## [1.0.606] — 2026-11-28
 
 ### 修复：消息渠道配置步骤与真实连接可靠性
