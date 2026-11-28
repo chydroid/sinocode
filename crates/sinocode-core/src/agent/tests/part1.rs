@@ -1816,6 +1816,85 @@ async fn test_cross_iteration_poll_dedup_suppresses_unchanged_reads() {
     );
 }
 
+/// v1.0.565：批次已收口后，重复轮询的抑制文案不得再宣称「仍在运行、结果尚未生成」。
+/// 该假前提会让父代理停止取回真实聚合结果并结束会话。
+#[tokio::test]
+async fn test_poll_suppression_reports_closed_batch() {
+    let _guard = crate::test_batch_lock().await;
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+    let provider = Arc::new(MockQueueProvider::new(vec![]));
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), provider, executor);
+
+    let batch_id = "batch-closed-poll";
+    sinocode_tools::tool_result_store::clear_batches();
+    sinocode_tools::tool_result_store::register_batch(
+        batch_id,
+        "call-closed-poll",
+        vec![sinocode_tools::tool_result_store::BatchChild {
+            id: "child-closed-poll".to_string(),
+            name: "general-4".to_string(),
+            description: "验证收口后轮询文案".to_string(),
+        }],
+    );
+    sinocode_tools::tool_result_store::complete_batch(
+        "call-closed-poll",
+        true,
+        "聚合结果：验证完成",
+    );
+
+    let args: serde_json::Value =
+        serde_json::from_str(&format!("{{\"tool_call_id\":\"{batch_id}\"}}")).unwrap();
+    let ok = |c: &str| {
+        Ok(sinocode_tools::types::ToolExecutionResult::success(
+            "read_tool_result",
+            c,
+        ))
+    };
+    let tc1 = ToolCall {
+        id: "call_closed_poll_1".to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: "read_tool_result".to_string(),
+            arguments: args.to_string(),
+        },
+    };
+    agent
+        .finalize_tool_call(
+            &tc1,
+            &args,
+            ok("【批次进度】批次 batch-closed-poll 正在后台运行（已运行约 10 秒）：已完成 0/1。"),
+        )
+        .await;
+    let tc2 = ToolCall {
+        id: "call_closed_poll_2".to_string(),
+        ..tc1.clone()
+    };
+    agent
+        .finalize_tool_call(
+            &tc2,
+            &args,
+            ok("【批次进度】批次 batch-closed-poll 正在后台运行（已运行约 11 秒）：已完成 0/1。"),
+        )
+        .await;
+
+    let results = tool_results_of(&agent, "call_closed_poll_2");
+    assert_eq!(results.len(), 1);
+    assert!(results[0].contains("重复轮询已抑制"), "{}", results[0]);
+    assert!(
+        results[0].contains("批次已收口"),
+        "收口后不得宣称仍在运行: {}",
+        results[0]
+    );
+    assert!(
+        !results[0].contains("仍在运行，结果尚未生成"),
+        "不得给父代理假前提: {}",
+        results[0]
+    );
+
+    sinocode_tools::tool_result_store::clear_batches();
+}
+
 /// v1.0.464：`normalize_poll_volatile` 只吞掉批次进度的运行秒数，
 /// 不得误伤分页头（「页 3/15」）等其它含数字的语义字段。
 #[test]

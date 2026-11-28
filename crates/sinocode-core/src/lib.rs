@@ -451,3 +451,12 @@ pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()
 pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
     TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+/// 进程级工具结果/批次 store 的跨模块测试串行锁。
+/// tools crate 的同款锁仅 crate 内可见，core 的异步工具、控制工具与后处理
+/// 用例都会 clear_batches/clear_results，必须共用本锁避免互相清空。
+#[cfg(test)]
+pub(crate) async fn test_batch_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    static BATCH_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    BATCH_TEST_LOCK.lock().await
+}

@@ -297,6 +297,83 @@ fn tool_results_of(agent: &AgentLoop, call_id: &str) -> Vec<String> {
         .collect()
 }
 
+/// v1.0.565：后台批次完成时，聚合结果必须自行收口批次 store，
+/// 不能依赖父轮次仍在运行并调用 `apply_async_completion`。
+/// 这是「父进程结束会话 → 子代理结果无人回填」的根因回归。
+#[tokio::test]
+async fn batch_collector_finalizes_store_without_parent_loop() {
+    let _guard = crate::test_batch_lock().await;
+    struct NoopSink;
+    impl crate::task::TaskEventSink for NoopSink {
+        fn allocate_task_id(&self) -> Option<String> {
+            Some("task-test".to_string())
+        }
+        fn emit_event(&self, _task_id: &str, _event: &crate::task::TaskEvent) -> bool {
+            true
+        }
+    }
+
+    let batch_id = "batch-finalizer-test";
+    let call_id = "call-finalizer-test";
+    sinocode_tools::tool_result_store::clear_batches();
+    sinocode_tools::tool_result_store::register_batch(
+        batch_id,
+        call_id,
+        vec![sinocode_tools::tool_result_store::BatchChild {
+            id: "child-finalizer-1".to_string(),
+            name: "review-1".to_string(),
+            description: "验证聚合任务独立收口".to_string(),
+        }],
+    );
+
+    let provider: Arc<dyn sinocode_models::provider::ModelProvider> = Arc::new(MockProvider::new());
+    let executor = Arc::new(ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext::default(),
+    ));
+    let manager = Arc::new(SubagentManager::new(provider, executor));
+    let nodes = crate::agent::heuristics::SubagentTaskNodes {
+        sink: Arc::new(NoopSink),
+        ids: vec![None],
+        deps: vec![vec![]],
+    };
+    let configs = vec![(
+        crate::subagent::SubagentConfig {
+            name: "review-1".to_string(),
+            ..crate::subagent::SubagentManager::builtin_configs()
+                .into_iter()
+                .find(|c| c.agent_type == crate::subagent::SubagentType::General)
+                .expect("builtin general config")
+        },
+        "验证结果落库".to_string(),
+    )];
+
+    // 不持有 AgentLoop，也不调用 apply_async_completion：模拟父会话已结束。
+    let outcome = crate::agent::heuristics::collect_subagent_batch_with_call_id(
+        manager,
+        None,
+        configs,
+        vec!["验证聚合任务独立收口".to_string()],
+        Some(nodes),
+        call_id.to_string(),
+    )
+    .await;
+
+    let snapshot = sinocode_tools::tool_result_store::get_batch(batch_id).expect("批次应仍可查询");
+    assert!(!snapshot.running, "聚合任务必须自行把批次收口");
+    assert_eq!(
+        snapshot.result.as_deref(),
+        Some(outcome.model_text().as_str())
+    );
+    assert!(
+        sinocode_tools::tool_result_store::get_result(call_id).is_some(),
+        "聚合结果应按 tool_call_id 落库，供父会话重新进入时取回"
+    );
+
+    sinocode_tools::tool_result_store::clear_batches();
+    sinocode_tools::tool_result_store::clear_results();
+}
+
 /// 共享后处理后的可观测状态快照——用于逐项比对两条路径的产出。
 struct Snapshot {
     tool_results: Vec<String>,

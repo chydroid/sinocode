@@ -497,6 +497,12 @@ impl AsyncToolRegistry {
                     };
                 }
                 let elapsed = started_at.elapsed().as_millis() as u64;
+                if tool_name == "run_subagents_parallel" {
+                    // 放弃等待不等于批次仍在运行。若不收口，模型从
+                    // read_tool_result(批次id) 读到的永远是「运行中 k/N」，与
+                    // list_agents 的 0 running 自相矛盾，并误判结果尚未生成。
+                    sinocode_tools::tool_result_store::close_unfinished_batch(&call_id);
+                }
                 let zombie_call_id = call_id.clone();
                 let zombie_tool_name = tool_name.clone();
                 tokio::spawn(async move {
@@ -879,6 +885,7 @@ mod tests {
     /// 本测试精确失败于「聚合结果应被写入批次记录」。
     #[tokio::test]
     async fn abandon_all_preserves_later_aggregate_via_tool_result_store() {
+        let _guard = crate::test_batch_lock().await;
         sinocode_tools::tool_result_store::register_batch(
             "batch-zombie-test",
             "call_zombie_test",
@@ -927,6 +934,45 @@ mod tests {
             "聚合结果应可取回，实际: {}",
             result
         );
+        sinocode_tools::tool_result_store::clear_batches();
+    }
+
+    /// v1.0.565：被放弃的批次必须立刻停止报告「运行中」，同时僵尸收集器
+    /// 仍保留后续真实聚合结果的回填能力。此前只有 rx 被丢弃时挂收集器，
+    /// 批次 store 的 running 标志永远不清除，父代理读到的进度与
+    /// list_agents 的 0 running 自相矛盾并提前结束会话。
+    #[tokio::test]
+    async fn abandon_all_closes_batch_running_state_immediately() {
+        let _guard = crate::test_batch_lock().await;
+        sinocode_tools::tool_result_store::register_batch(
+            "batch-abandon-close",
+            "call_abandon_close",
+            vec![sinocode_tools::tool_result_store::BatchChild {
+                id: "child-abandon-1".to_string(),
+                name: "explore-1".to_string(),
+                description: "测试子任务：验证放弃时收口".to_string(),
+            }],
+        );
+        let mut reg = AsyncToolRegistry::new();
+        reg.spawn(
+            AsyncTaskMeta {
+                call_id: "call_abandon_close".to_string(),
+                tool_name: "run_subagents_parallel".to_string(),
+                label: "1 个子代理并行执行".to_string(),
+                max_wait_secs: 60,
+                total: 1,
+                blocking: true,
+            },
+            std::future::pending::<AsyncToolOutcome>(),
+        );
+
+        let abandoned = reg.abandon_all("任务已收尾");
+        assert_eq!(abandoned.len(), 1);
+        let snap = sinocode_tools::tool_result_store::get_batch("batch-abandon-close")
+            .expect("批次应仍可查询");
+        assert!(!snap.running, "放弃后不得继续报告运行中");
+        assert!(snap.result.is_none(), "放弃等待时不应伪造聚合结果");
+
         sinocode_tools::tool_result_store::clear_batches();
     }
 }

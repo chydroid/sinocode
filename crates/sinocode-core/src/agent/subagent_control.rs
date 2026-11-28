@@ -49,7 +49,44 @@ impl AgentLoop {
                 let running = manager.active_count().await;
                 let limit = manager.max_concurrent();
                 let capacity = format!("子代理容量: {running}/{limit}（running/limit）");
+                // v1.0.565：活跃表只反映**推理 worker 槽位**。批次墙钟到点后 worker
+                // 会被 abort 并从活跃表移除，但 `collect_subagent_batch` 可能还要做
+                // 汇总/任务图收尾；此时 `read_tool_result(批次id)` 仍显示「运行中 k/N」。
+                // 若 list_agents 只报 0/4，父代理会误判「所有结果都拿不到」而提前
+                // 结束会话（2026-11-28 10:32 会话实证）。这里把仍在运行的批次作为
+                // 一条虚拟条目并列展示，口径与 read_tool_result 一致。
+                let running_batches: Vec<_> =
+                    sinocode_tools::tool_result_store::list_running_batches()
+                        .into_iter()
+                        .map(|b| {
+                            serde_json::json!({
+                                "batch_id": b.batch_id,
+                                "completed": b.completed_count(),
+                                "total": b.total_count(),
+                                "elapsed_secs": b.elapsed_secs,
+                            })
+                        })
+                        .collect();
                 if agents.is_empty() {
+                    if !running_batches.is_empty() {
+                        let mut text = format!(
+                            "{capacity}\n没有运行中的子代理槽位，但仍有 {} 个批次在后台收尾：\n",
+                            running_batches.len()
+                        );
+                        for batch in &running_batches {
+                            text.push_str(&format!(
+                                "- 批次 {}：已完成 {}/{}；取回键 read_tool_result(tool_call_id=\"{}\")。\n",
+                                batch["batch_id"].as_str().unwrap_or("?"),
+                                batch["completed"],
+                                batch["total"],
+                                batch["batch_id"].as_str().unwrap_or("?")
+                            ));
+                        }
+                        text.push_str("请等待自动回填或取回已完成子代理结论，勿据此结束会话。\n");
+                        return Ok(ToolExecutionResult::success(tool_name, text).with_structured_content(
+                            serde_json::json!({ "running": running, "limit": limit, "agents": [], "running_batches": running_batches }),
+                        ));
+                    }
                     return Ok(ToolExecutionResult::success(
                         tool_name,
                         format!("{capacity}\n当前没有运行中的子代理。"),
@@ -65,9 +102,24 @@ impl AgentLoop {
                         agent.id, agent.name, agent.status, agent.nesting_level
                     ));
                 }
+                if !running_batches.is_empty() {
+                    text.push_str(&format!(
+                        "另有 {} 个批次在后台收尾：\n",
+                        running_batches.len()
+                    ));
+                    for batch in &running_batches {
+                        text.push_str(&format!(
+                            "- 批次 {}：已完成 {}/{}；取回键 read_tool_result(tool_call_id=\"{}\")。\n",
+                            batch["batch_id"].as_str().unwrap_or("?"),
+                            batch["completed"],
+                            batch["total"],
+                            batch["batch_id"].as_str().unwrap_or("?")
+                        ));
+                    }
+                }
                 Ok(
                     ToolExecutionResult::success(tool_name, text).with_structured_content(
-                        serde_json::json!({ "running": running, "limit": limit, "agents": agents }),
+                        serde_json::json!({ "running": running, "limit": limit, "agents": agents, "running_batches": running_batches }),
                     ),
                 )
             }

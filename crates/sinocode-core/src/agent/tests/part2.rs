@@ -7081,6 +7081,51 @@ async fn list_agents_reports_capacity() {
     assert!(structured["agents"].is_array(), "{structured}");
 }
 
+/// v1.0.565：`list_agents` 必须与 `read_tool_result(批次id)` 口径一致。
+/// 批次尚在聚合收尾时即使 worker 槽位为 0，也不能回答「没有运行中的子代理」——
+/// 父代理会据此结束会话并丢失子代理结论（2026-11-28 10:32 会话实证）。
+#[tokio::test]
+async fn list_agents_reports_running_batch_without_worker_slots() {
+    let _guard = crate::test_batch_lock().await;
+    let mut agent = create_test_agent(MockProvider::new());
+    let provider: Arc<dyn sinocode_models::provider::ModelProvider> = Arc::new(MockProvider::new());
+    let executor = Arc::new(ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext::default(),
+    ));
+    let manager = Arc::new(SubagentManager::new(provider, executor));
+    agent.set_subagent_manager(manager);
+
+    sinocode_tools::tool_result_store::clear_batches();
+    sinocode_tools::tool_result_store::register_batch(
+        "batch-list-agents",
+        "call-list-agents",
+        vec![sinocode_tools::tool_result_store::BatchChild {
+            id: "child-list-agents".to_string(),
+            name: "general-4".to_string(),
+            description: "审查 CLI/TUI 与脚本".to_string(),
+        }],
+    );
+
+    let result = agent
+        .execute_agent_control_tool("list_agents", &serde_json::json!({}))
+        .await
+        .expect("控制工具不应返回 Err");
+    let text = result.content.unwrap_or_default();
+    assert!(
+        text.contains("batch-list-agents"),
+        "应列出仍在收尾的批次: {text}"
+    );
+    assert!(
+        !text.contains("当前没有运行中的子代理"),
+        "不得在批次仍运行时给出相反结论: {text}"
+    );
+    let structured = result.structured_content.expect("应有结构化结果");
+    assert!(structured["running_batches"].is_array(), "{structured}");
+
+    sinocode_tools::tool_result_store::clear_batches();
+}
+
 /// 目标工具：create → get → update → clear，且复用 root_goal + GoalCondition。
 #[tokio::test]
 async fn goal_tools_create_get_update_clear() {

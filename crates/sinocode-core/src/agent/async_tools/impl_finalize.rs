@@ -816,6 +816,12 @@ impl AgentLoop {
             let count = repeat.unwrap_or(1);
             self.poll_repeat_state
                 .insert(pid.to_string(), (fingerprint, count));
+            // v1.0.565：抑制文案必须区分「真在跑」与「批次已收口但旧占位仍留在上下文」。
+            // 后者说明后台结果已落库或已放弃等待，继续说「结果尚未生成」会让父代理
+            // 停止轮询、结束会话，把已完成子代理的结论留在 store 里无人消费
+            // （2026-11-28 10:32 会话实证）。
+            let batch_closed =
+                sinocode_tools::tool_result_store::get_batch(pid).is_some_and(|b| !b.running);
             if repeat.is_some() {
                 // v1.0.478：第 2 次起把文案升级为硬指令。实测父代理会连续
                 // 33 次轮询同一批次的占位结果（每次内容逐字一致），仅靠
@@ -826,7 +832,14 @@ impl AgentLoop {
                 // 生成且已读走」→ 接着误判「结果已丢失、不可恢复」→ 重派任务
                 // （2026-11-16 21:02 会话 22:49 实证，白耗 4 轮）。新文案把
                 // 「批次仍在跑、结果尚未生成、并非丢失」说透。
-                result_content = if count >= 2 {
+                result_content = if batch_closed {
+                    format!(
+                        "[重复轮询已抑制（同一 tool_call_id={pid}）。该批次已收口，\
+                         本条为重复的旧进度占位，不是最新结果。\
+                         请改用 read_tool_result(tool_call_id=\"{pid}\", page=0) 读取完成后的正文；\
+                         若正文说明聚合未完成，可按批次进度里列出的子代理 id 分别取回已落盘结论。]"
+                    )
+                } else if count >= 2 {
                     format!(
                         "[重复轮询已抑制（同一 tool_call_id={} 已第 {} 次读到逐字相同的占位内容）。\
                          该后台批次**仍在运行，结果尚未生成**：此前每次读取拿到的都是同一段进度占位，\

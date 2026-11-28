@@ -497,10 +497,46 @@ pub fn complete_batch(tool_call_id: &str, success: bool, result: &str) {
     }
 }
 
+/// 关闭一个未产出聚合结果的批次（后台任务被丢弃 / 墙钟卡死的兜底）。
+///
+/// 与 `complete_batch` 的区别：这里不伪造聚合结论，只把 `running` 置 false 并
+/// 把未完成的子代理标成失败，使 `read_tool_result(批次id)` 不再宣称「仍在运行」，
+/// 同时保留已落盘的各子代理结论供父代理单独取回。
+pub fn close_unfinished_batch(tool_call_id: &str) {
+    let mut inner = batch_store().lock().unwrap_or_else(|e| e.into_inner());
+    for record in inner.map.values_mut() {
+        if record.tool_call_id != tool_call_id || !record.running {
+            continue;
+        }
+        record.running = false;
+        record.batch_success = false;
+        for state in record.children.iter_mut() {
+            if state.success.is_none() {
+                state.success = Some(false);
+            }
+        }
+        // 不写 `record.result`：那会让 read_tool_result(批次id) 返回这段说明，
+        // 掩盖已完成子代理的真实结论。running=false + result=None 由父代理
+        // 按批次进度中列出的子代理 id 分别取回。
+    }
+}
+
 /// 按批次 id 查询批次状态
 pub fn get_batch(batch_id: &str) -> Option<BatchSnapshot> {
     let inner = batch_store().lock().unwrap_or_else(|e| e.into_inner());
     inner.map.get(batch_id).map(|r| r.snapshot())
+}
+
+/// 所有仍在运行的批次快照（供 `list_agents` 与轮询去重对齐口径）。
+pub fn list_running_batches() -> Vec<BatchSnapshot> {
+    let inner = batch_store().lock().unwrap_or_else(|e| e.into_inner());
+    inner
+        .order
+        .iter()
+        .filter_map(|id| inner.map.get(id))
+        .filter(|r| r.running)
+        .map(|r| r.snapshot())
+        .collect()
 }
 
 /// 最近登记的批次 id（字面量 "run_subagents_parallel" 查询用）
@@ -816,6 +852,39 @@ mod tests {
             Some("A 结果")
         );
 
+        clear_batches();
+    }
+
+    /// 聚合任务永远不返回时，父轮次结束必须能把批次收口为「非运行中」，
+    /// 否则 `read_tool_result(批次id)` 永远宣称「仍在运行 k/N」，父代理据此
+    /// 误判还有子代理在跑并提前结束会话（2026-11-28 10:32 会话实证）。
+    #[test]
+    fn test_close_unfinished_batch_stops_reporting_running() {
+        let _guard = test_batch_lock();
+        clear_batches();
+
+        register_batch(
+            "batch-stalled",
+            "call-stalled",
+            vec![make_child(1), make_child(2)],
+        );
+        mark_batch_child_done("call-stalled", "child-id-1", true);
+        assert!(list_running_batches()
+            .iter()
+            .any(|b| b.batch_id == "batch-stalled"));
+
+        close_unfinished_batch("call-stalled");
+
+        let snap = get_batch("batch-stalled").unwrap();
+        assert!(!snap.running, "未返回聚合结果的批次也必须收口");
+        assert!(!list_running_batches()
+            .iter()
+            .any(|b| b.batch_id == "batch-stalled"));
+        assert_eq!(snap.completed_count(), 2, "未完成子项应显式标失败");
+        assert!(
+            snap.result.is_none(),
+            "未产出聚合结果时不得伪造聚合正文，掩盖子代理真实结论"
+        );
         clear_batches();
     }
 

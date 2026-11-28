@@ -579,7 +579,59 @@ pub(super) async fn collect_subagent_batch(
             }
         };
     };
+    run_subagent_waves(manager, router, configs, descriptions, nodes, started).await
+}
 
+/// 与 [`collect_subagent_batch`] 相同，但把聚合结果按 `call_id` 强制收口到批次 store。
+///
+/// 即使 `apply_async_completion` 因父轮次结束而没有运行，本函数仍保证
+/// `read_tool_result(批次id)` 取到的是**真实聚合结果**而非「运行中 k/N」占位。
+pub(super) async fn collect_subagent_batch_with_call_id(
+    manager: std::sync::Arc<crate::subagent::SubagentManager>,
+    router: Option<ModelRouter>,
+    configs: Vec<(crate::subagent::SubagentConfig, String)>,
+    descriptions: Vec<String>,
+    nodes: Option<SubagentTaskNodes>,
+    call_id: String,
+) -> crate::async_tool::AsyncToolOutcome {
+    // 聚合结果无论走哪条返回分支，都必须收口批次登记：否则 `read_tool_result(批次id)`
+    // 会永远停在「运行中 k/N」，父代理据此误判子代理仍在跑并提前结束会话。
+    // 用 guard 覆盖成功、失败、提前 break 与 panic 之外的全部正常出口。
+    struct BatchFinalizer {
+        call_id: String,
+        outcome: Option<crate::async_tool::AsyncToolOutcome>,
+    }
+    impl Drop for BatchFinalizer {
+        fn drop(&mut self) {
+            let Some(outcome) = self.outcome.take() else {
+                return;
+            };
+            let text = outcome.model_text();
+            sinocode_tools::tool_result_store::store_result(&self.call_id, &text);
+            sinocode_tools::tool_result_store::complete_batch(
+                &self.call_id,
+                outcome.success,
+                &text,
+            );
+        }
+    }
+    let mut finalizer = BatchFinalizer {
+        call_id,
+        outcome: None,
+    };
+    let outcome = collect_subagent_batch(manager, router, configs, descriptions, nodes).await;
+    finalizer.outcome = Some(outcome.clone());
+    outcome
+}
+
+async fn run_subagent_waves(
+    manager: std::sync::Arc<crate::subagent::SubagentManager>,
+    router: Option<ModelRouter>,
+    configs: Vec<(crate::subagent::SubagentConfig, String)>,
+    descriptions: Vec<String>,
+    nodes: SubagentTaskNodes,
+    started: std::time::Instant,
+) -> crate::async_tool::AsyncToolOutcome {
     // A2：按 `depends_on` 分波执行。同一波内的子任务互不依赖，一起并行；
     // 波的边界由「依赖是否全部完成」决定。这样任务图上的子任务不再是
     // 「全部同时 Running」，而是真实反映「谁在等谁」。

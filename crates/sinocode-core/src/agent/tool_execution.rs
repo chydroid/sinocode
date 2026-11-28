@@ -1250,12 +1250,13 @@ impl AgentLoop {
                 total: task_count,
                 blocking: true,
             },
-            collect_subagent_batch(
+            crate::agent::heuristics::collect_subagent_batch_with_call_id(
                 manager_for_task,
                 router_for_task,
                 configs,
                 task_descriptions,
                 subagent_tasks,
+                call_id.to_string(),
             ),
         );
 
