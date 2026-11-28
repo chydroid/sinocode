@@ -9,6 +9,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import QRCode from "qrcode";
+import { FiInfo } from "react-icons/fi";
 import type { AppConfig } from "../types";
 import { useI18n, type TranslationKey } from "../i18n";
 import { toast } from "./Toast";
@@ -59,6 +60,7 @@ export default function MessageChannelsSettingsSection({ config, onFieldChange, 
   const [connected, setConnected] = useState<Record<string, boolean>>({});
   const [qrContent, setQrContent] = useState("");
   const [qrImage, setQrImage] = useState("");
+  const [activeGuide, setActiveGuide] = useState<Exclude<ChannelId, "feishu"> | null>(null);
 
   const refreshStatus = () => {
     invoke<Record<string, boolean>>("message_channel_status")
@@ -166,6 +168,33 @@ export default function MessageChannelsSettingsSection({ config, onFieldChange, 
 
   const webhookChannel = WEBHOOK_CHANNELS.find((c) => c.id === active);
 
+  const channelGuideKeys: Record<Exclude<ChannelId, "feishu">, TranslationKey[]> = {
+    dingtalk: [
+      "settings.channels.dingtalk_guide_1",
+      "settings.channels.dingtalk_guide_2",
+      "settings.channels.dingtalk_guide_3",
+      "settings.channels.dingtalk_guide_4",
+      "settings.channels.dingtalk_guide_5",
+      "settings.channels.dingtalk_guide_6",
+    ],
+    wecom: [
+      "settings.channels.wecom_guide_1",
+      "settings.channels.wecom_guide_2",
+      "settings.channels.wecom_guide_3",
+      "settings.channels.wecom_guide_4",
+      "settings.channels.wecom_guide_5",
+      "settings.channels.wecom_guide_6",
+    ],
+    clawbot: [
+      "settings.channels.clawbot_guide_1",
+      "settings.channels.clawbot_guide_2",
+      "settings.channels.clawbot_guide_3",
+      "settings.channels.clawbot_guide_4",
+      "settings.channels.clawbot_guide_5",
+      "settings.channels.clawbot_guide_6",
+    ],
+  };
+
   return (
     <div className="space-y-4">
       <p className="text-sm text-text-secondary">{t("settings.channels.desc")}</p>
@@ -225,6 +254,23 @@ export default function MessageChannelsSettingsSection({ config, onFieldChange, 
             ← {t("settings.channels.back")}
           </button>
           <h4 className="text-sm font-medium text-text">{t(webhookChannel.nameKey)}</h4>
+          <button
+            type="button"
+            onClick={() => setActiveGuide((id) => (id === webhookChannel.id ? null : webhookChannel.id))}
+            className="flex items-center gap-1 text-2xs text-text-secondary hover:text-accent transition-colors"
+          >
+            <FiInfo className="w-3 h-3" />
+            {t("settings.channels.guide_title")}
+          </button>
+          {activeGuide === webhookChannel.id && (
+            <div className="p-3 rounded bg-accent/5 border border-accent/20 text-2xs text-text-secondary leading-relaxed">
+              <div className="space-y-0.5">
+                {channelGuideKeys[webhookChannel.id].map((key) => (
+                  <div key={key}>{t(key)}</div>
+                ))}
+              </div>
+            </div>
+          )}
           <label className="flex items-center gap-2 text-sm text-text">
             <input
               type="checkbox"

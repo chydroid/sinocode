@@ -66,3 +66,41 @@ describe("ClawBot 扫码绑定", () => {
     consoleError.mockRestore();
   });
 });
+
+describe("消息渠道配置步骤", () => {
+  beforeEach(() => {
+    mockInvoke((cmd) => {
+      if (cmd === "message_channel_status") return Promise.resolve({});
+      if (cmd === "get_config") return Promise.resolve({ language: "zh-CN" });
+      return Promise.resolve(undefined);
+    });
+  });
+
+  async function openChannel(index: number) {
+    render(
+      <I18nProvider>
+        <MessageChannelsSettingsSection
+          config={null}
+          onFieldChange={() => {}}
+          onSave={() => Promise.resolve()}
+        />
+      </I18nProvider>
+    );
+    fireEvent.click(screen.getAllByText("配置")[index]);
+  }
+
+  it.each([
+    [1, "1. 打开 open.dingtalk.com → 开发者后台 → 创建企业内部应用（或使用已有机器人应用）。"],
+    [2, "1. 打开 developer.work.weixin.qq.com → 进入企业微信开发者中心，使用管理员账号登录。"],
+    [3, "1. 点本页「扫码绑定」，页面会显示二维码；用微信扫码并在手机上确认授权。"],
+  ])("渠道 %i 的步骤默认收起，点击后才展开", async (index, firstStep) => {
+    await openChannel(index);
+    expect(screen.queryByText(firstStep)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByText("平台配置步骤"));
+    expect(screen.getByText(firstStep)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText("平台配置步骤"));
+    expect(screen.queryByText(firstStep)).not.toBeInTheDocument();
+  });
+});

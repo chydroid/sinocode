@@ -20,7 +20,7 @@ export default function FeishuSettingsSection({ config, onFieldChange, onSave }:
   const [testing, setTesting] = useState(false);
   const [sending, setSending] = useState(false);
   const [filling, setFilling] = useState(false);
-  const [guideOpen, setGuideOpen] = useState(true);
+  const [guideOpen, setGuideOpen] = useState(false);
 
   const enabled = config?.feishu_enabled ?? false;
   const appId = config?.feishu_app_id ?? "";
@@ -111,9 +111,6 @@ export default function FeishuSettingsSection({ config, onFieldChange, onSave }:
 
       {guideOpen && (
         <div className="mb-4 p-3 rounded bg-accent/5 border border-accent/20 text-2xs text-text-secondary leading-relaxed">
-          <div className="font-medium text-text mb-1.5">
-            {t("settings.feishu.guide_title")}
-          </div>
           <div className="space-y-0.5">
             <div>{t("settings.feishu.guide_1")}</div>
             <div>{t("settings.feishu.guide_2")}</div>

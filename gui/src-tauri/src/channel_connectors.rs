@@ -153,6 +153,12 @@ pub async fn start_dingtalk(client_id: &str, client_secret: &str) -> Result<(), 
     let mut client = DingTalkStreamClient::builder(credential)
         .register_callback_handler(ChatbotMessage::TOPIC, DingForward { tx })
         .build();
+    if let Err(e) = client.get_access_token().await {
+        forward.abort();
+        return Err(format!(
+            "钉钉凭证校验失败（AppKey / AppSecret 或应用未发布）: {e}"
+        ));
+    }
     let handle = tokio::spawn(async move {
         if let Err(e) = client.start().await {
             tracing::error!("[dingtalk] Stream 退出: {e}");
@@ -220,9 +226,20 @@ pub async fn start_wecom(bot_id: &str, secret: &str) -> Result<(), String> {
 
     let keep = client.clone();
     let handle = tokio::spawn(async move {
-        // SDK 自己维护心跳与重连；这里只保活，直到宿主退出。
-        tokio::signal::ctrl_c().await.ok();
-        keep.disconnect();
+        // SDK 在断线/心跳超时后只退出接收循环，不会自动重建连接。
+        // 这里周期性检查连接状态并重连；connect() 内部会维护认证帧与心跳，
+        // 重复调用在已连接时是幂等的。
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            if !keep.is_connected() {
+                tracing::warn!("[wecom] WebSocket 已断开，尝试重连");
+                if let Err(e) = keep.connect().await {
+                    tracing::warn!("[wecom] 重连失败: {e}");
+                }
+            }
+        }
     });
     // 重复 connect 前先清理旧连接（abort 任务 + 断开 client），避免泄漏。
     if let Some((old_client, old_handle)) = manager().wecom.lock().await.take() {
@@ -238,6 +255,10 @@ pub async fn start_wecom(bot_id: &str, secret: &str) -> Result<(), String> {
 
 /// 发起扫码登录：立即返回二维码内容供前端展示；确认后凭据通过事件回传。
 pub async fn clawbot_start_login(app: AppHandle) -> Result<String, String> {
+    if let Some((client, handle)) = manager().clawbot.lock().await.take() {
+        handle.abort();
+        client.stop().await;
+    }
     // LoginQrStream 借用 client，因此 client 必须和流在同一个 task 里存活；
     // 用 oneshot 把第一个二维码内容回传给命令，后续确认事件继续在同一 task 消费。
     let (qr_tx, qr_rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
@@ -288,6 +309,9 @@ pub async fn start_clawbot(credentials_json: &str) -> Result<(), String> {
     }
     let credentials: Credentials =
         serde_json::from_str(credentials_json).map_err(|e| format!("ClawBot 凭据格式错误: {e}"))?;
+    if credentials.token.trim().is_empty() || credentials.base_url.trim().is_empty() {
+        return Err("ClawBot 凭据缺少 token 或 baseUrl，请重新扫码绑定".to_string());
+    }
     let client = std::sync::Arc::new(WechatIlinkClient::builder().build());
     client.set_credentials(credentials).await;
     let mut events = client.clone().events_from_cursor(None);

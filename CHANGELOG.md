@@ -1,5 +1,14 @@
 ## [1.0.606] — 2026-11-28
 
+### 修复：消息渠道配置步骤与真实连接可靠性
+
+- **飞书配置步骤默认收起**；只有点击「飞书开放平台配置步骤」按钮才展开，避免打开设置页时被长步骤淹没。
+- **钉钉 / 企业微信 / 微信 ClawBot 补齐配置步骤**：三个渠道配置面板新增「平台配置步骤」按钮，步骤内容与飞书一致，默认收起、点击切换。
+- **钉钉凭证真实校验**：`start_dingtalk` 在 Spawn Stream 循环前向 iLink/OpenAPI 凭证端点请求 access token；AppKey/Secret 错误或应用未发布时立即返回可读错误，不再只显示「已连接」假成功。
+- **企业微信断线恢复**：SDK 的 WebSocket 接收循环退出后不会自动重建连接，原保活任务只等 `Ctrl+C`；改为每 30 秒检查 `is_connected()`，断开时重新 `connect()`，避免一次心跳超时后渠道永久离线。
+- **ClawBot 绑定/连接防呆**：扫码绑定时先停止旧轮询任务，避免重绑后旧连接继续存活；连接前校验凭据含 `token` 与 `baseUrl`，无效 JSON 不再被当成已连接。
+- **验证**：前端 typecheck、514 个单测、Playwright e2e 5/5；`cargo check -p sinocode-gui --lib`；`cargo test -p sinocode-gui --lib channel_connectors` 3/3；`check-wiring.ps1` 139 条契约通过。钉钉 token 端点实测可返回 `invalidClientIdOrSecret` 作为校验依据。
+
 ### 修复：微信 ClawBot 扫码绑定不显示二维码
 
 - **根因**：`wechat-ilink 0.6` 的 `LoginQrEvent::QrCode.content` 实际是服务端返回的
