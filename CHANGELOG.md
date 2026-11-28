@@ -1,3 +1,49 @@
+## [1.0.605] — 2026-11-28
+
+### 变更：发版默认只保留最新 Gitee release
+
+- **变更（维护者确认）**：`scripts/publish.ps1` 默认清理 Gitee 上其它版本的 release
+  及其附件，发布页只呈现当前版本。**`git tag` 不删**，本地 `release/<版本>/` 产物与
+  `CHANGELOG` 历史段一律保留；仅放开「Gitee release」这一处归档。
+- **逃生阀**：`-KeepHistory`（旧别名 `-NoPrune`）本次保留全部历史。
+  未用 `[bool]$PruneHistory = $true`：实测 `pwsh -File ... -PruneHistory:$false`
+  会被绑定成 `True`（`-File` 模式不接受 `:值` 写法），语义会反掉；改用正向 `[switch]`。
+- **规则同步**：`AGENTS.md` §3 原「禁止 `-PruneHistory`」硬约束改写为新策略并写明范围限定；
+  `DEVELOPMENT.md` 三处过时描述（参数说明、发布流程、清理硬约束）同步更正。
+- **验证**：`-WhatIf` 双向确认——默认打印「将删除以下 13 个历史 release（保留 v1.0.605）」，
+  `-KeepHistory` / `-NoPrune` 均为「本次保留全部」；两参数同时给出时告警一次并保留。
+
+### 修复：子代理批次结果回填与状态口径不一致
+
+**根因**：并行子代理批次的结果回填依赖父轮次仍在运行并调用 `apply_async_completion`。
+当父进程提前结束会话（或批次被放弃等待）时，该路径不执行，批次登记一直停留在
+「运行中 k/N」；同时 `list_agents` 只统计推理 worker 活跃槽位，会在批次仍收尾时
+报「0/4 运行中，没有运行中的子代理」。两个口径互相矛盾，导致主代理误判
+「结果不会回填、子代理已全部结束」并结束会话，未取回的子代理结论被留在
+`tool_result_store` 中无人消费。
+
+**证据**：2026-11-28 10:02 会话 `session_202611280955369270000` 实证。10:03 派出的
+4 个审查子代理中，general-1/2/3 的结论被主代理取回并用于修复；10:32 主代理看到
+`list_agents` 返回 `0/4`，据此结束会话，而同一时刻
+`read_tool_result(批次id)` 仍显示 general-4「运行中」。重复轮询抑制文案在批次已收口
+后仍宣称「结果尚未生成」，进一步阻止父代理取回结果。
+
+**修复**：
+
+- 新增 `collect_subagent_batch_with_call_id`，在后台批次任务返回时按 `call_id`
+  自行收口批次 store，不再依赖父轮次存活。
+- 放弃等待时立即关闭批次 `running` 状态，僵尸收集器仍保留后续真实结果覆盖。
+- `list_agents` 增加 `running_batches` 字段与展示，与 `read_tool_result` 口径一致。
+- 批次已收口后的重复轮询提示改为引导读取完成结果，不再给出错误前提。
+- 新增 5 个回归测试，覆盖无父循环收口、放弃时收口、批次感知 `list_agents`、
+  关闭后的轮询提示与批次 store 生命周期。
+
+**验证**：`cargo fmt --check`、`cargo check --workspace --all-targets`、
+`cargo clippy --workspace --all-targets -D warnings`、`cargo test --workspace`
+（core 2582 单测通过）、`mcp_conformance`、`check-wiring.ps1`（139 条契约）、
+`cargo metadata --locked`、前端 `npm run typecheck` 与 498 个单测、Playwright
+e2e 5/5 全部通过。
+
 ## [1.0.604] — 2026-11-28
 
 ### 复核：近 20 次提交的代码检查（正确性与功能完整性）
