@@ -36,7 +36,10 @@ cd gui && npx playwright install chromium && npm run test:e2e
 - 版本号**唯一源**是根 `Cargo.toml` 的 `[workspace.package].version`；其余由 `scripts/sync-version.ps1` 同步，禁止手改 `tauri.conf.json` / `package.json` / README。
 - 发版只走 `pwsh scripts/publish.ps1 -Version X.Y.Z`；先 `-WhatIf` 核对「待提交改动」清单。脚本内建版本回读与产物名校验，不要跳过。
 - 每个发布版本在 `CHANGELOG.md` **顶部**新开 `## [X.Y.Z] — 日期` 段，写根因/证据/验证结果。
-- **硬约束**：任何以释放配额、腾空间为目的的清理，都不得删除历史 release 目录、Gitee 历史 release 及其附件。禁止 `-PruneHistory`。
+- **发布策略（2026-11-28 起由维护者确认变更）**：默认**只保留最新 release**。`publish.ps1` 无需额外参数即会在发布后删除 Gitee 上其它版本的 release 及其附件（幂等，失败可重跑续删）。
+  - 范围限定：仅清理 **Gitee release**（含附件）。**git tag 不删**，`git ls-remote --tags` 仍可追溯每个版本；`release/<历史版本>/` 构建产物目录与 `CHANGELOG.md` 历史段一律保留，不受本条影响。
+  - 例外仍保留旧约束：不以「释放磁盘配额 / 腾空间」为由删除**本地**历史产物目录或 CHANGELOG 历史段——本条只放开 Gitee release 这一处。
+  - 变更原因：维护者要求发布页只呈现当前版本，避免用户在历史条目中下载到旧构建。
 
 ## 4. Git 与文件安全
 

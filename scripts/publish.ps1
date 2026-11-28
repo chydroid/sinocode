@@ -7,7 +7,8 @@
 #   pwsh scripts/publish.ps1 -SkipBuild          # 默认即跳过构建（复用 target-gnu-* 产物）
 #   pwsh scripts/publish.ps1 -Build              # 强制重新构建 CLI + GUI + NSIS（GNU 工具链）
 #   pwsh scripts/publish.ps1 -WhatIf             # 只读演练：打印计划，不改任何文件/不发布
-#   pwsh scripts/publish.ps1 -PruneHistory       # 发布并删除 Gitee 历史 release（默认保留全部历史）
+#   pwsh scripts/publish.ps1                     # 默认发布并只保留最新 release（删除 Gitee 历史 release）
+#   pwsh scripts/publish.ps1 -KeepHistory        # 本次保留全部历史 release（不删除）
 #   pwsh scripts/publish.ps1 -SkipChecks         # 跳过质量门（fmt/clippy/test），仅紧急发布使用
 #   pwsh scripts/publish.ps1 -LimitRateKB 400    # 附件限速上传（KB/s）。注意 2026-10-30 实测
 #                                                #   限速救不了网关掐断；上传已默认「直连优先」
@@ -34,8 +35,12 @@ param(
   [string]$Version = "",       # 留空 = 自动取 Cargo.toml 当前版本（唯一事实源），避免默认值写死导致版本回退
   [string]$Note = "",
   [switch]$Build,          # 默认不构建；加 -Build 才重新编译
-  [switch]$PruneHistory,   # 删除 Gitee 历史 release（默认保留全部历史）
-  [switch]$NoPrune,        # 兼容旧参数：等价于默认行为（保留历史）
+  # 2026-11-28：默认只保留最新 release（维护者确认的策略变更，见 AGENTS.md §3）。
+  # 用「switch 反向开关」而非 `[bool]$PruneHistory = $true`：实测 `pwsh -File ... -PruneHistory:$false`
+  # 会被绑定成 True（PowerShell 的 bool 参数在 -File 模式下不接受 `:值` 写法），
+  # 导致"想保留却仍然删历史"。这里只保留一个正向逃生阀 -KeepHistory，语义不会歧义。
+  [switch]$KeepHistory,     # 保留全部历史 release（默认不保留：发布后清理其它版本）
+  [switch]$NoPrune,         # 兼容旧参数：等价于 -KeepHistory
   [switch]$SkipChecks,     # 跳过质量门（fmt/clippy/test），仅紧急发布使用
   [int]$LimitRateKB = 0,   # 附件上传限速（KB/s），0 = 不限速（原全速路径）
   [double]$MaxRepoSizeGB = 80,  # 仓库体积上限（GB）；构建后超过即触发清理
@@ -1132,13 +1137,15 @@ public sealed class ThrottledStream : Stream {
   $releaseUrl = $verify.html_url
 }
 
-# ── 8. 历史 release 清理（默认保留；仅 -PruneHistory 才删除） ────────────────
-if ($PruneHistory -and $NoPrune) {
-  Die "参数冲突：-PruneHistory（删除历史）与 -NoPrune（保留历史）不能同时使用"
+# ── 8. 历史 release 清理（2026-11-28 起默认「只保留最新」） ──────────────────
+# 策略变更由维护者确认（AGENTS.md §3）：默认只清理 Gitee release 及其附件；
+# **git tag 不删**，本地 release/<版本>/ 产物与 CHANGELOG 历史段也不受影响。
+# 逃生阀：-KeepHistory（或旧别名 -NoPrune）本次保留全部历史。
+if ($KeepHistory -and $NoPrune) {
+  Warn "-KeepHistory 与 -NoPrune 语义相同，忽略其中一个"
 }
-if (-not $PruneHistory) {
-  Ok "默认保留 Gitee 历史 release（如需只保留最新，显式指定 -PruneHistory）"
-  if ($NoPrune) { Warn "-NoPrune 已等价于默认行为，可省略" }
+if ($KeepHistory -or $NoPrune) {
+  Ok "本次保留全部 Gitee 历史 release（-KeepHistory）"
 } else {
   Step "清理历史 release（保留 $tag）"
   if (-not $WhatIf -and -not $token) { Warn "无 token，无法列出远端 release，跳过清理" }
@@ -1201,12 +1208,13 @@ if ($WhatIf) {
 #        - 生成 CLI zip（sinocode.exe + bin\rg.exe）
 #        - 精确暂存本次改动（禁止 git add -A；疑似密钥文件直接中止）
 #        - Gitee Release 双附件幂等上传
-#        - 默认保留全部历史 release；-PruneHistory 才只留最新）
+#        - 默认只保留最新 release（删除 Gitee 其余 release 及其附件；git tag 不删）
+#          需要保留时加 -KeepHistory）
 #
 #   常用参数：
 #     -Version 1.0.465    指定目标版本（默认取 Cargo.toml 当前版本）
 #     -Build             强制全量重编 CLI + GUI + NSIS（即使版本未变）
-#     -PruneHistory      发布后删除 Gitee 历史 release（默认保留）
+#     -KeepHistory       本次保留全部历史 release（默认只保留最新）
 #     -SkipChecks        跳过 fmt/clippy/test 质量门（仅紧急发布）
 #     -MaxRepoSizeGB 80  仓库体积上限；构建后超过则自动逐级清理 target*/ 缓存
 #     -Note "说明"       附到 commit 与 release 正文末尾

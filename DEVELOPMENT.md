@@ -79,7 +79,7 @@ SinoCode 对代码质量有严格要求，任何提交合入前都应满足以�
 
 > `build.ps1` 已退役：日常本地编译走 `.sinocode\cli_gnu_build.ps1` / `.sinocode\nsis_build.ps1`，发版全流程走 `publish.ps1`，不再需要手动提交、手动创建 Gitee Release、手动推 tag。
 >
-> 可选参数：`-PruneHistory`（删除历史 release；⚠ 用户约定：任何以释放配额为目的的清理都不得删历史 release 及其文件，禁止为此使用该参数，见下方硬约束）、`-NoPrune`（兼容旧参数，等价默认保留历史 release）、`-Note "说明"`（附到 commit 与 release 正文）、`-Build`（强制全量重编）。
+> 可选参数：`-KeepHistory`（本次保留全部历史 release；**默认不保留**——脚本自 2026-11-28 起默认只保留最新 release，见 AGENTS.md §3）、`-NoPrune`（兼容旧参数，等价 `-KeepHistory`）、`-Note "说明"`（附到 commit 与 release 正文）、`-Build`（强制全量重编）。
 >
 > 幂等：重跑同一命令不会重复创建 release/tag/附件；上传中断直接重跑即可续传。
 
@@ -87,9 +87,11 @@ SinoCode 对代码质量有严格要求，任何提交合入前都应满足以�
 
 #### 释放配额 / 清理时的硬约束（用户约定）
 
-**任何以释放配额、腾磁盘/仓库空间、清理为目的的操作，都不得删除历史 release 目录中的文件。** 各版本发布产物（NSIS 安装包、CLI zip、Gitee 历史 release 及其附件）属发布归档、不可再生，一律保留。
+**任何以释放配额、腾磁盘/仓库空间、清理为目的的操作，都不得删除本地历史 release 目录中的文件。** 各版本发布产物（NSIS 安装包、CLI zip）属发布归档、不可再生，一律保留。
+唯一例外（2026-11-28 维护者确认）：发版脚本默认清理 **Gitee 上的其它版本 release 及其附件**，目的是让发布页只呈现当前版本；本地归档与 git tag 不受影响。
 
-- 发布流程：默认保留全部历史 release；不得为腾 Gitee 附件配额而用 `-PruneHistory` 删除历史 release。
+- 发布流程（2026-11-28 变更）：默认**只保留最新 release**，发版后删除 Gitee 上其它 release 及其附件（幂等，可重跑续删）；`git tag` 不删，本地 `release/<版本>/` 产物与 `CHANGELOG` 历史段仍一律保留。需要保留全部时加 `-KeepHistory`。
+- 仍然禁止：以「腾 Gitee 附件配额 / 清仓库空间」为**目的**去删除 release 归档；本条只放开「发布页只呈现当前版本」这一策略，不等于允许为省空间而清理归档。
 - 本地清理：`clean-build-cache.ps1` 已保护 `release/bundle/`（NSIS 包）与 release 根下 `*.exe`；`-Aggressive`（清空整个 target 根）和 `Invoke-ReleaseClean` 会触及 release 目录，执行前必须排除历史 release 产物，不得删其中文件。
 - 清空回收站 / 手动清理：若含历史 release 产物，须先恢复，不得一并永久删除。
 
