@@ -131,6 +131,23 @@ pub(crate) async fn get_config(
         collapse_completed_process: config.general.collapse_completed_process,
         gui_hotkeys: config.general.gui_hotkeys.clone(),
         send_enter_mode: config.general.send_enter_mode.clone(),
+        accent_color: config.general.accent_color.clone(),
+        feishu_enabled: config.general.feishu_enabled,
+        feishu_app_id: config.general.feishu_app_id.clone(),
+        feishu_app_secret: config.general.feishu_app_secret.clone(),
+        feishu_target_open_id: config.general.feishu_target_open_id.clone(),
+        feishu_timeout_minutes: config.general.feishu_timeout_minutes,
+        dingtalk_enabled: config.general.dingtalk_enabled,
+        dingtalk_webhook: config.general.dingtalk_webhook.clone(),
+        wecom_enabled: config.general.wecom_enabled,
+        wecom_webhook: config.general.wecom_webhook.clone(),
+        clawbot_enabled: config.general.clawbot_enabled,
+        clawbot_webhook: config.general.clawbot_webhook.clone(),
+        dingtalk_client_id: config.general.dingtalk_client_id.clone(),
+        dingtalk_client_secret: config.general.dingtalk_client_secret.clone(),
+        wecom_bot_id: config.general.wecom_bot_id.clone(),
+        wecom_bot_secret: config.general.wecom_bot_secret.clone(),
+        clawbot_credentials: config.general.clawbot_credentials.clone(),
     })
 }
 

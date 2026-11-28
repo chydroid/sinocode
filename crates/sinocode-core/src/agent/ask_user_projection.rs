@@ -61,11 +61,18 @@ const WAITING_PLACEHOLDER: &str = "[等待用户输入]";
 pub const LATE_ANSWER_MARKER: &str = "用户对之前超时的问题（call_id=";
 
 /// 判断一段工具结果正文是否为 timed ask_user 的 pending 载荷。
+///
+/// 生产写入的载荷是「稳定 JSON + 换行 + 中文说明」（见 `run_loop` 的 pending_text），
+/// 不能用 `from_str` 解析整段——尾部说明会让解析必然失败，导致超时问题在跨进程
+/// 投影中被误判为「真实答案」而消失。这里只取首个 JSON 值。
 pub fn is_pending_result(text: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
-        return false;
-    };
-    matches!(value.get("pending"), Some(serde_json::Value::Bool(true)))
+    let first = serde_json::Deserializer::from_str(text)
+        .into_iter::<serde_json::Value>()
+        .next();
+    match first {
+        Some(Ok(value)) => matches!(value.get("pending"), Some(serde_json::Value::Bool(true))),
+        _ => false,
+    }
 }
 
 /// 从迟到回答消息里提取 call_id。
@@ -268,5 +275,22 @@ mod tests {
             late_answer_call_id("[用户对之前超时的问题（call_id=call-9）的迟到回答]\nA"),
             Some("call-9")
         );
+    }
+
+    #[test]
+    fn pending_result_with_trailing_explanation_marks_continued() {
+        // 回归：run_loop 生产写入的 pending_text 是「稳定 JSON + 换行 + 中文说明」。
+        // 旧实现用 from_str 解析整段必然失败，超时问题在跨进程投影中被误判为
+        // 「真实答案」而消失，GUI 重开会话后不再显示可回答卡片。
+        let real_payload = "{\"pending\":true,\"callId\":\"c1\"}\n\
+                            [ask_user 等待超时；问题仍可由用户稍后回答，模型应继续当前任务，不要重复提问。]";
+        assert!(is_pending_result(real_payload));
+        let messages = vec![
+            assistant_ask("c1", TIMED_ARGS),
+            tool_result("c1", real_payload),
+        ];
+        let pending = project_pending_questions(&messages);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].state, PendingQuestionState::Continued);
     }
 }

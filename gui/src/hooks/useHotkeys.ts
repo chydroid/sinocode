@@ -71,13 +71,21 @@ export function useHotkeys(opts: UseHotkeysOptions = {}): () => void {
         const chord = effectiveChord(action, bindings);
         if (!chord || !eventMatchesChord(e, chord)) continue;
         const handler = handlersRef.current[action.id];
+        // 自定义改绑（生效组合键与出厂默认不同）必须由本 hook 接管：默认键位由
+        // Layout 的硬编码监听处理，改绑后没有硬编码兜底，若不在此派发默认动作，
+        // 用户自定义快捷键将完全失效。
+        const custom = bindings[action.id];
+        const isCustom = !!custom && custom !== action.default;
+        // 无 handler、非自定义改绑、且未启用默认动作时，本 hook 不拦截该按键：
+        // 否则 terminal.copy/paste/clear（Ctrl+C/V/L）会被静默 preventDefault，
+        // 吞掉浏览器原生的复制/粘贴/清屏。
+        if (!handler && !isCustom && !withDefaults) continue;
         e.preventDefault();
         onAction(action.id, e);
         if (handler) {
           handler(e);
           return;
         }
-        if (!withDefaults) return;
         runDefaultAction(action.id);
         return;
       }

@@ -228,6 +228,44 @@ pub(crate) struct AppConfig {
     /// 聊天发送键模式：enter / ctrl_enter
     #[serde(default)]
     pub(crate) send_enter_mode: String,
+    /// UI 自定义高亮色（#RRGGBB）；空串表示默认青色
+    #[serde(default)]
+    pub(crate) accent_color: String,
+    // ── 飞书双向通知 ──
+    #[serde(default)]
+    pub(crate) feishu_enabled: bool,
+    #[serde(default)]
+    pub(crate) feishu_app_id: String,
+    #[serde(default)]
+    pub(crate) feishu_app_secret: String,
+    #[serde(default)]
+    pub(crate) feishu_target_open_id: String,
+    #[serde(default)]
+    pub(crate) feishu_timeout_minutes: u64,
+    // ── 消息渠道（Webhook 机器人）──
+    #[serde(default)]
+    pub(crate) dingtalk_enabled: bool,
+    #[serde(default)]
+    pub(crate) dingtalk_webhook: String,
+    #[serde(default)]
+    pub(crate) wecom_enabled: bool,
+    #[serde(default)]
+    pub(crate) wecom_webhook: String,
+    #[serde(default)]
+    pub(crate) clawbot_enabled: bool,
+    #[serde(default)]
+    pub(crate) clawbot_webhook: String,
+    // ── 消息渠道长连接凭证 ──
+    #[serde(default)]
+    pub(crate) dingtalk_client_id: String,
+    #[serde(default)]
+    pub(crate) dingtalk_client_secret: String,
+    #[serde(default)]
+    pub(crate) wecom_bot_id: String,
+    #[serde(default)]
+    pub(crate) wecom_bot_secret: String,
+    #[serde(default)]
+    pub(crate) clawbot_credentials: String,
 }
 
 /// 聊天请求（前端格式）

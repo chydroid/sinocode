@@ -166,8 +166,12 @@ export function parseChord(chord: string): ParsedChord | null {
 export function eventMatchesChord(e: KeyboardEvent, chord: string): boolean {
   const p = parseChord(chord);
   if (!p) return false;
-  // 修饰键必须与组合键声明一致（避免 Alt+Shift 误伤 Shift 组合）
-  if (e.ctrlKey !== p.ctrl || e.shiftKey !== p.shift || e.altKey !== p.alt) return false;
+  // 主修饰键（Ctrl/Cmd）必须与组合键声明一致：parseChord 把 ctrl/cmd/meta 统一
+  // 折叠成 p.ctrl，Mac 上按 Cmd 时 e.ctrlKey=false、e.metaKey=true，若只比 ctrlKey
+  // 则所有 Cmd 组合（含录制得到的 Cmd+ 绑定）永远匹配不上。
+  if ((e.ctrlKey || e.metaKey) !== p.ctrl || e.shiftKey !== p.shift || e.altKey !== p.alt) {
+    return false;
+  }
   if (p.key === " ") {
     if (e.key !== " ") return false;
   } else {
