@@ -1213,7 +1213,9 @@ export function appendEvents(
     tool_call_count: number;
     iteration_count: number;
     elapsed_duration_ms?: number;
-  }
+  },
+  /** 回放历史时不重算 ask_user 倒计时（与 rebuildDisplayItemsFromEvents 一致） */
+  replayMode = false
 ): { items: ChatDisplayItem[]; streaming: StreamingAssistant | null } {
   const newItems = items.slice();
   // 内部用 builder（数组）累积，避免长会话流式时 += 的 O(n²) 复制。
@@ -1421,7 +1423,7 @@ export function appendEvents(
               placeholder,
               submissionSchema,
               timeoutSecs,
-              deadlineMs: timeoutSecs && timeoutSecs > 0 ? Date.now() + timeoutSecs * 1000 : undefined,
+              deadlineMs: !replayMode && timeoutSecs && timeoutSecs > 0 ? Date.now() + timeoutSecs * 1000 : undefined,
               status: "running",
             };
             toolIdx.set(callId, previewIdx);
@@ -1436,7 +1438,7 @@ export function appendEvents(
               placeholder,
               submissionSchema,
               timeoutSecs,
-              deadlineMs: timeoutSecs && timeoutSecs > 0 ? Date.now() + timeoutSecs * 1000 : undefined,
+              deadlineMs: !replayMode && timeoutSecs && timeoutSecs > 0 ? Date.now() + timeoutSecs * 1000 : undefined,
               status: "running",
             });
           }

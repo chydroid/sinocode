@@ -5,7 +5,7 @@
 // 用群机器人 Webhook，配置最少、无需公网回调。每个渠道独立启用与测试。
 // =============================================================================
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { AppConfig } from "../types";
@@ -64,20 +64,34 @@ export default function MessageChannelsSettingsSection({ config, onFieldChange, 
       .catch(() => undefined);
   };
 
+  // t 用 ref 持有最新值，避免空依赖 [] 闭包在切换语言后使用旧翻译。
+  const tRef = useRef(t);
+  tRef.current = t;
   useEffect(() => {
     refreshStatus();
     let unlisten: (() => void) | undefined;
+    let cancelled = false;
     listen<string>("clawbot-login-result", (event) => {
+      if (cancelled) return;
       const payload = event.payload;
       if (payload.startsWith("ERROR:")) {
         toast("error", payload, 6000);
         return;
       }
       void invoke("set_config", { key: "clawbot_credentials", value: payload }).then(() => {
-        toast("success", t("settings.channels.clawbot_name"), 4000);
+        if (cancelled) return;
+        toast("success", tRef.current("settings.channels.clawbot_name"), 4000);
       });
-    }).then((fn) => { unlisten = fn; });
-    return () => unlisten?.();
+    }).then((fn) => {
+      // 组件在 listen 的 promise resolve 前卸载时，cleanup 拿不到 unlisten；
+      // 这里补一次取消，避免监听器永久残留并在卸载后执行 toast/setState。
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
   }, []);
 
   const connect = async (id: Exclude<ChannelId, "feishu">) => {

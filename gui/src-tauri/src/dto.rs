@@ -222,9 +222,10 @@ pub(crate) struct AppConfig {
     pub(crate) reasoning_preview_len: usize,
     #[serde(default)]
     pub(crate) collapse_completed_process: bool,
-    /// GUI 全局快捷键自定义绑定（JSON 字符串，Record<action, chord>）；空串表示恢复默认。
+    /// GUI 全局快捷键自定义绑定（JSON 对象，Record<action, chord>）；空对象表示恢复默认。
+    /// 后端存储为 JSON 字符串，但 IPC 返回已解析的对象，与前端 `Record<string,string>` 对齐。
     #[serde(default)]
-    pub(crate) gui_hotkeys: String,
+    pub(crate) gui_hotkeys: serde_json::Value,
     /// 聊天发送键模式：enter / ctrl_enter
     #[serde(default)]
     pub(crate) send_enter_mode: String,

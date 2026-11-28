@@ -1608,6 +1608,25 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       // timed ask_user：跨进程投影出的待回答问题在 /resume 后仍可回答，
       // 且不再有前台倒计时（continued 语义）。
       displayItems = mergePendingQuestions(displayItems, session.pendingQuestions);
+      // 恢复已回答的 ask_user：后端投影只保留「待回答」问题，历史中不在投影里的
+      // ask_user 卡片即已 settled（用户已回答/失败）。answeredAskUserIds 是内存态，
+      // 重开会话后为空，若不恢复，历史卡片按钮可再次点击重复提交。
+      if (session.pendingQuestions) {
+        const pendingIds = new Set(session.pendingQuestions.map((q) => q.call_id));
+        const answeredIds: string[] = [];
+        for (const it of displayItems) {
+          if (it.type === "ask_user" && !pendingIds.has(it.call_id)) {
+            answeredIds.push(it.call_id);
+          }
+        }
+        if (answeredIds.length > 0) {
+          setAnsweredAskUserIds((prev) => {
+            const next = new Set(prev);
+            for (const id of answeredIds) next.add(id);
+            return next;
+          });
+        }
+      }
       // v1.0.404：历史消息时间回填。事件重建只透传后端 created_at 真实时间，
       // 缺失（旧会话事件）时为 undefined；本回填仅给缺失项从持久化 messages
       // （timestamp_secs 已映射为真实 RFC3339）补时间，已有事件真实 created_at
@@ -3559,7 +3578,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             session.displayItems,
             session.streamingAssistant,
             toolCallIndexRef.current,
-            [nextEvent]
+            [nextEvent],
+            undefined,
+            true // 回放历史提问不重算 deadline，避免重新倒计时
           );
           return {
             ...session,

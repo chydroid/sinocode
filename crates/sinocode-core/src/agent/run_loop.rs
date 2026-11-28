@@ -105,6 +105,16 @@ impl AgentLoop {
                     created_at: Some(chrono::Utc::now()),
                 });
             }
+            // 用户插话是新的用户输入：更新 last_user_input，使基于用户意图的判定
+            // （如 is_verification_task）能识别插话内容，而非停留在上一轮原始任务。
+            // 否则用户插话「验证一下 X」后，验证型完成判据仍按旧任务判定，判据不生效。
+            self.last_user_input = Some(
+                interrupts
+                    .iter()
+                    .map(|i| i.content.clone())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
             // 用户插话（纠偏/补充）统一以 user role 注入，并内嵌一条明确指令，
             // 让弱模型把这条 user 消息识别为"用户新指令"并立即回应，而非沿惯性收尾。
             // 单条 user 消息自包含（正文 + 指令 + 兜底），不再拆出独立 system 消息

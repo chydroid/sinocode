@@ -35,10 +35,20 @@ fn validate_webhook_url(value: &str) -> Result<(), String> {
         return Ok(());
     }
     let lower = value.trim().to_ascii_lowercase();
-    if !lower.starts_with("https://") && !lower.starts_with("http://127.0.0.1") {
-        return Err("Webhook 地址必须使用 HTTPS".to_string());
+    if lower.starts_with("https://") {
+        return Ok(());
     }
-    Ok(())
+    // 本地开发仅允许 http://127.0.0.1（可带端口/路径），必须精确匹配主机：
+    // 前缀匹配会让 http://127.0.0.1.evil.com 这类地址绕过校验，把明文 webhook
+    // 发往外部域名。取 scheme 后的 authority，去掉端口后与 127.0.0.1 精确比对。
+    if let Some(rest) = lower.strip_prefix("http://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = authority.split(':').next().unwrap_or("");
+        if host == "127.0.0.1" {
+            return Ok(());
+        }
+    }
+    Err("Webhook 地址必须使用 HTTPS".to_string())
 }
 
 /// 获取应用版本号
@@ -129,7 +139,8 @@ pub(crate) async fn get_config(
         auto_fallback_model: config.general.auto_fallback_model.clone(),
         reasoning_preview_len: config.general.reasoning_preview_len,
         collapse_completed_process: config.general.collapse_completed_process,
-        gui_hotkeys: config.general.gui_hotkeys.clone(),
+        gui_hotkeys: serde_json::from_str(&config.general.gui_hotkeys)
+            .unwrap_or(serde_json::Value::Object(serde_json::Map::new())),
         send_enter_mode: config.general.send_enter_mode.clone(),
         accent_color: config.general.accent_color.clone(),
         feishu_enabled: config.general.feishu_enabled,

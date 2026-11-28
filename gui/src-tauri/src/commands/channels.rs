@@ -27,21 +27,24 @@ pub(crate) async fn message_channel_connect(
     state: State<'_, Arc<AppState>>,
     channel: String,
 ) -> Result<String, String> {
-    let config = state.config.read().await;
-    let general = &config.general;
+    // 先把连接所需字段 clone 出来并释放读锁，再进入网络 await：
+    // tokio RwLock 写者优先，若持读锁跨 start_* 的网络连接（可能数秒/超时），
+    // 期间所有 set_config（需写锁）都会被阻塞，设置保存会卡住。
+    let (client_id, client_secret, bot_id, bot_secret, credentials) = {
+        let config = state.config.read().await;
+        let general = &config.general;
+        (
+            general.dingtalk_client_id.clone(),
+            general.dingtalk_client_secret.clone(),
+            general.wecom_bot_id.clone(),
+            general.wecom_bot_secret.clone(),
+            general.clawbot_credentials.clone(),
+        )
+    };
     let result = match channel.as_str() {
-        "dingtalk" => {
-            crate::channel_connectors::start_dingtalk(
-                &general.dingtalk_client_id,
-                &general.dingtalk_client_secret,
-            )
-            .await
-        }
-        "wecom" => {
-            crate::channel_connectors::start_wecom(&general.wecom_bot_id, &general.wecom_bot_secret)
-                .await
-        }
-        "clawbot" => crate::channel_connectors::start_clawbot(&general.clawbot_credentials).await,
+        "dingtalk" => crate::channel_connectors::start_dingtalk(&client_id, &client_secret).await,
+        "wecom" => crate::channel_connectors::start_wecom(&bot_id, &bot_secret).await,
+        "clawbot" => crate::channel_connectors::start_clawbot(&credentials).await,
         other => return Err(format!("未知消息渠道: {other}")),
     };
     result.map(|_| format!("{channel} 已连接"))

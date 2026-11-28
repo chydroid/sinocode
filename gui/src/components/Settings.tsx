@@ -734,7 +734,10 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
       setConfig(prev => prev ? { ...prev, [key]: value } : prev);
       // GUI 快捷键相关配置同步写 localStorage（ChatPanel 热同步依赖）
       if (key === "send_enter_mode" || key === "gui_hotkeys") {
-        try { localStorage.setItem(`sinocode:${key}`, strValue); } catch { /* ignore */ }
+        // gui_hotkeys 的权威键由 HotkeysPanel/saveHotkeys 写入 sinocode.guiHotkeys；
+        // 写 sinocode:gui_hotkeys 是无人读取的冗余键，改为写正确键让 loadHotkeys 能读到。
+        const storageKey = key === "gui_hotkeys" ? "sinocode.guiHotkeys" : `sinocode:${key}`;
+        try { localStorage.setItem(storageKey, strValue); } catch { /* ignore */ }
         // 派发对应事件让各组件立即生效
         if (key === "send_enter_mode") {
           window.dispatchEvent(new CustomEvent("sinocode:config-changed"));

@@ -158,6 +158,11 @@ pub async fn start_dingtalk(client_id: &str, client_secret: &str) -> Result<(), 
             tracing::error!("[dingtalk] Stream 退出: {e}");
         }
     });
+    // 重复 connect 前先清理旧连接：否则旧 handle 泄漏、旧 client 仍在收消息，
+    // 造成任务与连接双重泄漏（同一渠道反复点连接即可复现）。
+    if let Some(old) = manager().dingtalk.lock().await.take() {
+        old.abort();
+    }
     *manager().dingtalk.lock().await = Some(handle);
     drop(forward);
     manager().status.write().await.dingtalk = true;
@@ -219,6 +224,11 @@ pub async fn start_wecom(bot_id: &str, secret: &str) -> Result<(), String> {
         tokio::signal::ctrl_c().await.ok();
         keep.disconnect();
     });
+    // 重复 connect 前先清理旧连接（abort 任务 + 断开 client），避免泄漏。
+    if let Some((old_client, old_handle)) = manager().wecom.lock().await.take() {
+        old_handle.abort();
+        old_client.disconnect();
+    }
     *manager().wecom.lock().await = Some((client, handle));
     manager().status.write().await.wecom = true;
     Ok(())
@@ -297,6 +307,11 @@ pub async fn start_clawbot(credentials_json: &str) -> Result<(), String> {
             }
         }
     });
+    // 重复 connect 前先清理旧连接（abort 任务 + 停止 client），避免泄漏。
+    if let Some((old_client, old_handle)) = manager().clawbot.lock().await.take() {
+        old_handle.abort();
+        old_client.stop().await;
+    }
     *manager().clawbot.lock().await = Some((client, handle));
     manager().status.write().await.clawbot = true;
     Ok(())
