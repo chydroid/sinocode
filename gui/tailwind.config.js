@@ -69,6 +69,7 @@ export default {
         },
         success: 'rgb(var(--success-rgb) / <alpha-value>)',
         warning: 'rgb(var(--warning-rgb) / <alpha-value>)',
+        'warning-strong': 'rgb(var(--warning-strong-rgb) / <alpha-value>)',
         error: 'rgb(var(--error-rgb) / <alpha-value>)',
         info: 'rgb(var(--info-rgb) / <alpha-value>)',
       },

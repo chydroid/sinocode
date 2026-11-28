@@ -40,6 +40,11 @@
   --success-rgb: 74 222 128;
   --warning: #facc15;
   --warning-rgb: 250 204 21;
+  /* 深黄：比 warning 深一档，用于「已偏高但尚未危险」的进度提示（如 Ctx > 60%）。
+     深色背景下纯黄偏刺眼，压暗后才能和 warning 拉开层级。
+     取 #c78a00：对 #141414 仍有 6.2:1 对比度（不影响可读），与亮黄 ΔE≈19 足以区分 */
+  --warning-strong: #c78a00;
+  --warning-strong-rgb: 199 138 0;
   --error: #f87171;
   --error-rgb: 248 113 113;
   --info: #38bdf8;
@@ -98,6 +103,10 @@
   --success-rgb: 64 160 43;
   --warning: #df8e1d;
   --warning-rgb: 223 142 29;
+  /* 深黄：浅色主题下再压暗一档，白底上 #df8e1d 只有 2.25:1 对比度，
+     深黄对 #ebeef3 达 4.5:1，让「偏高」这档本身也能看清，且与红色差异足够 */
+  --warning-strong: #96600a;
+  --warning-strong-rgb: 150 96 10;
   --error: #d20f39;
   --error-rgb: 210 15 57;
   --info: #1e66f5;
@@ -155,6 +164,9 @@
   --success-rgb: 0 255 0;
   --warning: #ffff00;
   --warning-rgb: 255 255 0;
+  /* 深黄：高对比主题下压到暗黄，仍保证黑底上可读且与纯黄可分 */
+  --warning-strong: #b8b800;
+  --warning-strong-rgb: 184 184 0;
   --error: #ff4444;
   --error-rgb: 255 68 68;
   --info: #4488ff;

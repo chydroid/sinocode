@@ -4596,7 +4596,7 @@ impl App {
             }
             AppEvent::UpdateInstallFailed { version, reason } => {
                 // 自动安装失败：底栏保留「可用」提示，toast 给失败原因 + 手动更新入口。
-                // 下个周期（10 分钟）自动重试；用户也可自行从 release 页下载安装。
+                // 下个周期（25 分钟）自动重试；用户也可自行从 release 页下载安装。
                 if version.trim_start_matches('v') != env!("CARGO_PKG_VERSION") {
                     self.update_notice = Some(version.clone());
                     self.push_notice(&format!(
@@ -5715,7 +5715,7 @@ pub async fn run_tui(
     app.event_tx = Some(tx.clone());
 
     // 后台版本检查（2026-11-17 起：打开期间周期检查 + 自动安装，不再只查启动那一次）：
-    // 首次检查立即执行，之后每 10 分钟一次（UPDATE_CHECK_INTERVAL_SECS）。
+    // 首次检查立即执行，之后每 25 分钟一次（UPDATE_CHECK_INTERVAL_SECS）。
     // 发现更新即自动「下载 + SHA256 校验 + 解包到 exe 同目录 staging」，
     // 装好经 UpdateInstalled 回灌（底栏「已装·重启可应用」+ toast），重启时
     // main.rs 的 apply_pending_update 就地替换生效。安装失败回退 UpdateInstallFailed
@@ -5727,6 +5727,9 @@ pub async fn run_tui(
             use crate::updater::{check_and_auto_install, UPDATE_CHECK_INTERVAL_SECS};
             let mut interval =
                 tokio::time::interval(std::time::Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS));
+            // 单轮检查最长受后端 30s 超时约束，远小于 1 小时周期；即使网络异常
+            // 拖长，也不允许 tokio 补跑积压的 tick（默认 Burst 会连续触发多次检查）。
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // 首次 tick 立即返回 → 启动即检查一次（对齐旧启动检查时机）
             interval.tick().await;
             loop {

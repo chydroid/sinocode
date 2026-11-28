@@ -105,6 +105,12 @@ let _downloadState: {
   error: string;
   exePath: string;
   exeSize: number;
+  /**
+   * 后端已确认「有比当前更新的版本」，但安装包尚未下载就绪。
+   * 用于标题栏徽章在「仅发现（未下载）」时也能给反馈——自动更新关闭、
+   * 或本轮只检测不下载时，`phase` 会一直是 idle，光看 phase 用户什么也看不到。
+   */
+  updateAvailable: boolean;
 } = {
   phase: "idle",
   currentVersion: "",
@@ -113,7 +119,18 @@ let _downloadState: {
   error: "",
   exePath: "",
   exeSize: 0,
+  updateAvailable: false,
 };
+
+/**
+ * 最近一次检查结果。周期检查与设置页「检查更新」共用它，避免周期检测到的
+ * 新版本在设置页里看不到（旧实现 checkResult 只是 UpdateSettings 的局部 state）。
+ */
+let _lastCheckResult: UpdateCheckResult | null = null;
+
+export function getLastCheckResult(): UpdateCheckResult | null {
+  return _lastCheckResult;
+}
 
 type Listener = (s: typeof _downloadState) => void;
 const _listeners = new Set<Listener>();
@@ -151,11 +168,37 @@ export function getCurrentVersion(): string {
 export async function checkUpdate(
   currentVersion: string,
 ): Promise<UpdateCheckResult> {
+  // 下载进行中时直接返回上次结果：周期检查不该把「下载中 45%」打回 checking，
+  // 否则设置页的进度条会消失、下载结束前的进度无从显示。
+  if (_downloadState.phase === "downloading") {
+    if (_lastCheckResult) return _lastCheckResult;
+  }
+
+  // 请求级去重：周期检测与用户在设置页点「检查更新」可能撞在同一时刻。
+  // 共用同一个 Promise，避免对 Gitee 发两次同样的请求（匿名限流很敏感）。
+  if (_checkInFlightPromise) return _checkInFlightPromise;
+
   setState({ phase: "checking", currentVersion, error: "" });
+  // 先建 task 再赋值：若 runCheckRequest 在首个 await 之前同步抛出，
+  // 上面的 catch 会先把 phase 置成 error，随后再赋值就等于用一个已 rejected
+  // 的 Promise 覆盖掉错误态（后续调用还会从它读到同一个错误）。
+  const task = runCheckRequest(currentVersion);
+  _checkInFlightPromise = task;
+  try {
+    return await task;
+  } finally {
+    if (_checkInFlightPromise === task) _checkInFlightPromise = null;
+  }
+}
+
+async function runCheckRequest(
+  currentVersion: string,
+): Promise<UpdateCheckResult> {
   try {
     const result = await invoke<UpdateCheckResult>("update_check", {
       currentVersion,
     });
+    _lastCheckResult = result;
 
     // 若该版本安装包已在本地就绪（持久化），则保持 ready，避免页面切换后
     // 再次"检查更新"把状态重置回 idle、让用户误以为要重新下载。
@@ -170,6 +213,7 @@ export async function checkUpdate(
       currentVersion: result.current_version,
       exePath: alreadyReady ? ready!.exePath : "",
       exeSize: alreadyReady ? ready!.exeSize : 0,
+      updateAvailable: result.update_available,
     });
     return result;
   } catch (e: any) {
@@ -184,6 +228,13 @@ export async function downloadUpdate(
   expectedSize: number,
   latestVersion: string,
 ): Promise<string> {
+  // 并发守卫：周期检测与用户手动点「下载」都可能触发下载。重复进入会把
+  // 同一次下载重来一遍（重置 percent、多一个进度监听、后完成者覆盖前者）。
+  // 已在下载时直接返回当前进度对应的路径（未完成则返回空串，调用方按需处理）。
+  if (_downloadState.phase === "downloading") {
+    return _downloadState.exePath;
+  }
+
   setState({
     phase: "downloading",
     latestVersion,
@@ -238,7 +289,8 @@ export async function installUpdate(
   exePath: string,
   exeSize: number,
 ): Promise<void> {
-  setState({ phase: "idle" });
+  // 安装已发起：一并清掉「可用」标记，否则标题栏徽章会在退出前闪回「可下载」
+  setState({ phase: "idle", updateAvailable: false });
   clearReadyDownload(); // 安装已发起，清除就绪标记
   await invoke("update_install", { version, exePath, exeSize });
 }
@@ -302,6 +354,42 @@ export async function setupUpdateEventListeners(): Promise<UnlistenFn[]> {
 // =============================================================================
 
 /**
+ * 一次「检查 → 按需下载」的组合。启动流程与周期检测共用它，
+ * 避免两条路径在「要不要下载」「已就绪就不再下」上出现分叉。
+ *
+ * 返回是否发现有可用新版（无论最终有没有下载）。
+ */
+async function checkAndMaybeDownload(): Promise<boolean> {
+  // 开关关闭 → 完全不做后台检查（开关语义是「自动检查 + 自动下载」，
+  // 只关一半会让用户以为关了却仍在联网请求 Gitee）。
+  // 手动「检查更新」走 checkUpdate，不受此开关影响。
+  if (!isAutoUpdateEnabled()) return false;
+
+  // 安装包已就绪或正在下载：本周期无事可做。重复检查会把「下载中 45%」
+  // 打回 checking，进度条直接消失。
+  if (_downloadState.phase === "ready" || _downloadState.phase === "downloading") {
+    return false;
+  }
+
+  const result = await checkUpdate(getCurrentVersion());
+  if (!result.update_available) return false;
+
+  if (!result.exe_url) {
+    // 没有 GUI 安装包 → 跳过（可能只是 CLI 更新）
+    console.log("[Update] New version but no GUI EXE asset, skip");
+    return true;
+  }
+
+  // 后台自动下载（不阻塞调用方）
+  downloadUpdate(result.exe_url, result.exe_size, result.latest_version).catch(
+    (e) => {
+      console.warn("[Update] Auto-download failed:", e);
+    },
+  );
+  return true;
+}
+
+/**
  * 应用启动时的完整自动更新流程：
  * 1. 读 pending 标记 → 有则提示"更新成功" → 清除标记
  * 2. 检查 Gitee 最新版本
@@ -320,36 +408,114 @@ export async function runAutoUpdateFlow(): Promise<void> {
     // 忽略（后端可能还没 build）
   }
 
-  // ── 第二步：用户是否允许自动更新 ──
-  if (!isAutoUpdateEnabled()) return;
-
-  // ── 第三步：检查 Gitee 最新版本 ──
+  // ── 第二步 + 第三步：检查并按需下载 ──
   try {
-    const currentVersion = getCurrentVersion();
-    const result = await checkUpdate(currentVersion);
-
-    if (!result.update_available) {
-      // 已是最新
-      return;
-    }
-
-    if (!result.exe_url) {
-      // 没有 GUI 安装包 → 跳过（可能只是 CLI 更新）
-      console.log("[Update] New version but no GUI EXE asset, skip");
-      return;
-    }
-
-    // ── 第四步：后台自动下载（不阻塞启动）──
-    // 用 fire-and-forget，让 UI 继续初始化
-    downloadUpdate(
-      result.exe_url,
-      result.exe_size,
-      result.latest_version,
-    ).catch((e) => {
-      console.warn("[Update] Auto-download failed:", e);
-    });
+    await checkAndMaybeDownload();
   } catch (e) {
     // 检查失败不影响主流程
     console.warn("[Update] Check failed:", e);
   }
+}
+
+// =============================================================================
+// 周期检测（GUI 长期开着时，启动那一次检查早就过期了）
+// =============================================================================
+
+/**
+ * 周期检测间隔：25 分钟。
+ *
+ * 为什么不是更短：GUI 与 TUI/REPL 共用同一口径（`UPDATE_CHECK_INTERVAL_SECS`），
+ * 用户在不同入口感知新版本的时效必须一致。Gitee 匿名请求有限流（见后端
+ * update.rs 的 403 兜底），25 分钟约合每小时 2.4 次，是「发布当天想升级」
+ * 与「别把匿名额度耗光」之间的折中。
+ */
+export const UPDATE_CHECK_INTERVAL_MS = 25 * 60 * 1000;
+
+/** 周期检测的停止函数（防止重复启动多个定时器） */
+let _periodicStop: (() => void) | null = null;
+
+/** 正在飞行的检查请求；周期检测与手动点击共用它做请求级去重 */
+let _checkInFlightPromise: Promise<UpdateCheckResult> | null = null;
+
+/**
+ * 启动周期检测，返回停止函数。
+ *
+ * 用「跑完再排下一次」的链式 setTimeout，而不是 setInterval：
+ * 单次检查最长 15s（后端超时），setInterval 在慢网络下会让请求堆叠，
+ * 且上一轮没回来时又发下一轮，状态互相覆盖。链式调度还有一层好处——
+ * 机器休眠/挂起导致的定时器漂移只表现为「这一轮晚到」，不会像 setInterval
+ * 那样唤醒后一次性补跑积压的多轮。
+ *
+ * 窗口长时间在后台时不空转：靠 document.visibilityState，切回前台立刻
+ * 检查一次而不是干等下一个整点（用户回来时最想知道有没有新版本）。
+ *
+ * 重复调用是幂等的：已有定时器时先停掉再起新的，不会出现两个循环。
+ */
+export function startPeriodicUpdateCheck(
+  intervalMs: number = UPDATE_CHECK_INTERVAL_MS,
+): () => void {
+  _periodicStop?.();
+
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const schedule = () => {
+    if (stopped) return;
+    timer = setTimeout(runOnce, intervalMs);
+  };
+
+  const runOnce = async () => {
+    if (stopped) return;
+    timer = null;
+    try {
+      // 与手动检查撞车时由 checkUpdate 的请求级去重合并成一次请求，
+      // 这里不需要再判「是否正在检查」。
+      await checkAndMaybeDownload();
+    } catch (e) {
+      // 周期检测失败必须静默：这是后台行为，弹错误只会制造噪音。
+      // 网络恢复后下一轮自然成功。
+      console.warn("[Update] Periodic check failed:", e);
+    } finally {
+      schedule();
+    }
+  };
+
+  const stop = () => {
+    stopped = true;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (typeof document !== "undefined" && document.removeEventListener) {
+      document.removeEventListener("visibilitychange", onVisibility);
+    }
+  };
+
+  // 切回前台：把等待中的定时器换成「立即检查」。
+  // 只在真正有定时器在等的时候换（正在下载/检查时不打断）；
+  // `document.hidden` 为 false 才是回到前台。
+  const onVisibility = () => {
+    if (stopped || document.visibilityState !== "visible") return;
+    if (timer === null) return; // 已经在一轮里跑，不加塞
+    clearTimeout(timer);
+    timer = setTimeout(runOnce, 0);
+  };
+
+  if (typeof document !== "undefined" && document.addEventListener) {
+    document.addEventListener("visibilitychange", onVisibility);
+  }
+
+  const wrappedStop = () => {
+    stop();
+    if (_periodicStop === wrappedStop) _periodicStop = null;
+  };
+  _periodicStop = wrappedStop;
+  schedule();
+  return wrappedStop;
+}
+
+/** 停止周期检测（应用卸载时调用） */
+export function stopPeriodicUpdateCheck(): void {
+  _periodicStop?.();
+  _periodicStop = null;
 }

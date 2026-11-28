@@ -22,6 +22,7 @@ import {
   subscribeUpdate,
   getDownloadState,
   getReadyDownload,
+  getLastCheckResult,
   type UpdateCheckResult,
 } from "../services/update";
 
@@ -49,13 +50,15 @@ function buildReadyCheckResult(
 
 export function UpdateSettings({ onClose: _onClose }: UpdateSettingsProps) {
   const [autoEnabled, setAutoEnabled] = useState(isAutoUpdateEnabled());
-  // 初始化 from: 全局内存态 + 持久化就绪信息（页面切换后 checkResult 不丢）
+  // 初始化 from: 持久化就绪信息 → 全局最近一次检查结果。
+  // 后者是周期检测的落点：没有它，后台周期检测到的新版本进设置页就看不见，
+  // 用户还得自己再点一次「检查更新」。
   const [checkResult, setCheckResult] = useState<UpdateCheckResult | null>(() => {
     const ready = getReadyDownload();
     if (ready && getDownloadState().phase === "ready") {
       return buildReadyCheckResult(ready, getCurrentVersion());
     }
-    return null;
+    return getLastCheckResult();
   });
   const [state, setState] = useState(getDownloadState());
 
@@ -64,6 +67,19 @@ export function UpdateSettings({ onClose: _onClose }: UpdateSettingsProps) {
     const unsub = subscribeUpdate((s) => setState(s));
     return unsub;
   }, []);
+
+  // 设置页打开期间可能正好被周期检测命中：只订阅下载状态的话，后台查到的
+  // 新版本要退出设置页再进来才看得见。这里跟随全局结果同步刷新。
+  // 用全局结果做等价比较，避免每次进度事件（percent 变化）都重置 checkResult。
+  const [stateLatestVersion, setStateLatestVersion] = useState(getDownloadState().latestVersion);
+  useEffect(() => {
+    if (state.latestVersion === stateLatestVersion) return;
+    setStateLatestVersion(state.latestVersion);
+    const latest = getLastCheckResult();
+    if (latest && latest.latest_version === state.latestVersion) {
+      setCheckResult(latest);
+    }
+  }, [state.latestVersion, stateLatestVersion]);
 
   const [checking, setChecking] = useState(false);
 
@@ -152,8 +168,8 @@ export function UpdateSettings({ onClose: _onClose }: UpdateSettingsProps) {
         <div className="flex-1">
           <div className="text-sm font-medium">允许自动更新</div>
           <div className="text-xs text-text-tertiary mt-1 leading-relaxed">
-            启动时自动检查 Gitee 最新版本，发现新版后后台下载安装包。
-            下载完成后帮助菜单右侧会出现绿色徽章提示。
+            启动时自动检查 Gitee 最新版本，程序持续运行期间每 25 分钟再查一次，
+            发现新版后后台下载安装包。下载完成后帮助菜单右侧会出现绿色徽章提示。
           </div>
         </div>
         <button

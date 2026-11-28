@@ -7,7 +7,16 @@ import { WorkspaceTrustGate } from "./components/WorkspaceTrustGate";
 import { useConfigReload } from "./hooks/useConfigReload";
 import { useRepoMapInvalidation } from "./hooks/useRepoMapInvalidation";
 import { ensureNotificationPermission } from "./services/notification";
-import { runAutoUpdateFlow, readPending, clearPending, readSuccess, clearSuccess, readFailed, clearFailed } from "./services/update";
+import {
+  runAutoUpdateFlow,
+  startPeriodicUpdateCheck,
+  readPending,
+  clearPending,
+  readSuccess,
+  clearSuccess,
+  readFailed,
+  clearFailed,
+} from "./services/update";
 
 export default function App() {
   // G6: 监听后端配置热重载事件（外部编辑 config.toml 触发），
@@ -68,8 +77,15 @@ export default function App() {
       })
       .catch(() => {});
 
-    // 4) 自动更新检查 + 后台下载
+    // 4) 启动时自动更新检查 + 后台下载
     runAutoUpdateFlow().catch(() => {});
+
+    // 5) 周期检测（25 分钟）：GUI 常开数天，启动那一次检查早就过期了。
+    //    先跑启动检查再起定时器，避免两者同时请求同一接口。
+    const stopPeriodic = startPeriodicUpdateCheck();
+    return () => {
+      stopPeriodic();
+    };
   }, []);
 
   return (

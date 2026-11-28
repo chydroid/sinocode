@@ -789,9 +789,11 @@ pub async fn download_and_install(
 // 写新文件，全程不需要在旧进程退出后补跑任何脚本。
 // =============================================================================
 
-/// 打开期间的更新检查间隔（秒）。10 分钟一次（2026-11-17 用户要求）：发布当天
-/// 打开的会话最迟 10 分钟感知到新版本；Gitee API 限速宽松，频率无压力。
-pub const UPDATE_CHECK_INTERVAL_SECS: u64 = 10 * 60;
+/// 打开期间的更新检查间隔（秒）。25 分钟一次（2026-11-28 用户要求，与 GUI 统一）：
+/// 长期挂着的会话最迟约半小时内感知到新版本。Gitee 匿名请求有限流
+/// （见 `check_for_updates` 的 403 兜底），25 分钟对单机单入口无压力，
+/// 但不要更密——每小时 2.4 次已经是「发布当天想升级」场景的合理上限。
+pub const UPDATE_CHECK_INTERVAL_SECS: u64 = 25 * 60;
 
 /// 相对 exe 所在目录的 pending 暂存根目录名。
 pub const PENDING_DIR_NAME: &str = ".sinocode-update-pending";
@@ -1736,6 +1738,19 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 周期检查间隔必须与 GUI 一致（25 分钟）。
+    ///
+    /// 这条断言的价值不在数字本身，而在「口径统一」：GUI 与 TUI/REPL 若各用
+    /// 一个间隔，用户在不同入口感知更新的时效会不一致，而这类偏差没人会主动发现。
+    #[test]
+    fn test_update_check_interval_matches_gui() {
+        assert_eq!(
+            UPDATE_CHECK_INTERVAL_SECS,
+            25 * 60,
+            "周期检查间隔须为 25 分钟（与 GUI 的 UPDATE_CHECK_INTERVAL_MS 对齐）"
+        );
+    }
 
     #[test]
     fn test_sanitize_version_for_filename() {

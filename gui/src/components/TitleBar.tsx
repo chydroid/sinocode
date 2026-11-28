@@ -81,17 +81,32 @@ export default function TitleBar({
   }, []);
 
   // 订阅更新状态，决定是否显示"帮助"按钮右侧徽章
+  // ready（已下载就绪）→ 绿色实心 1；仅发现新版未下载 → 青色描边 1。
+  // 周期检测会让「仅发现」成为常见状态（自动更新关闭时），只认 ready
+  // 就等于关掉开关的用户永远看不到提示。
   const [updateReady, setUpdateReady] = useState(false);
+  const [updateAvailable, setUpdateAvailable] = useState(false);
+  const [updateVersion, setUpdateVersion] = useState("");
   const [hoverHelp, setHoverHelp] = useState(false);
   useEffect(() => {
     const unsub = subscribeUpdate((s) => {
       setUpdateReady(s.phase === "ready");
+      setUpdateAvailable(s.updateAvailable);
+      setUpdateVersion(s.latestVersion);
     });
     // 初始状态检查（如果应用启动时自动下载已经完成）
     const init = getDownloadState();
     if (init.phase === "ready") setUpdateReady(true);
+    setUpdateAvailable(init.updateAvailable);
+    setUpdateVersion(init.latestVersion);
     return unsub;
   }, []);
+
+  // 徽章是否显示 + 对应文案
+  const showUpdateBadge = updateReady || updateAvailable;
+  const updateBadgeHint = updateReady
+    ? `更新 ${updateVersion ? "v" + updateVersion + " " : ""}已就绪，重启本项目更新`
+    : `发现新版本${updateVersion ? " v" + updateVersion : ""}，可在设置中下载安装`;
 
   // 点击外部关闭下拉菜单 + 关于弹窗
   useEffect(() => {
@@ -424,10 +439,14 @@ export default function TitleBar({
                 data-no-drag="true"
               >
                 帮助
-                {updateReady && (
+                {showUpdateBadge && (
                   <span
-                    className="absolute -top-0.5 -right-0.5 w-4 h-4 bg-green-500 text-white text-2xs leading-4 rounded-full flex items-center justify-center font-bold shadow-sm ring-2 ring-surface"
-                    title="更新已就绪，重启本项目更新"
+                    className={`absolute -top-0.5 -right-0.5 w-4 h-4 text-2xs leading-4 rounded-full flex items-center justify-center font-bold shadow-sm ring-2 ring-surface ${
+                      updateReady
+                        ? "bg-green-500 text-white"
+                        : "bg-accent text-white"
+                    }`}
+                    title={updateBadgeHint}
                   >
                     1
                   </span>
@@ -435,9 +454,13 @@ export default function TitleBar({
                 <FiChevronDown className="w-3 h-3" />
               </button>
               {/* hover 提示气泡 */}
-              {updateReady && hoverHelp && !showHelpMenu && (
-                <div className="absolute top-full left-1/2 -translate-x-1/2 mt-1 px-2.5 py-1 text-2xs bg-green-500 text-white rounded shadow-lg whitespace-nowrap z-40">
-                  更新已就绪，重启本项目更新
+              {showUpdateBadge && hoverHelp && !showHelpMenu && (
+                <div
+                  className={`absolute top-full left-1/2 -translate-x-1/2 mt-1 px-2.5 py-1 text-2xs text-white rounded shadow-lg whitespace-nowrap z-40 ${
+                    updateReady ? "bg-green-500" : "bg-accent"
+                  }`}
+                >
+                  {updateBadgeHint}
                 </div>
               )}
             </div>

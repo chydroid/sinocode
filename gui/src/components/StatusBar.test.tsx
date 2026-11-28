@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, cleanup } from "@testing-library/react";
-import StatusBar from "./StatusBar";
+import StatusBar, { contextLevel, formatUsagePct, iterationLevel } from "./StatusBar";
 import { ThemeProvider } from "../contexts/ThemeContext";
 
 function renderWithTheme(ui: React.ReactElement) {
@@ -58,5 +58,90 @@ describe("StatusBar", () => {
   it("planMode=true 时显示 plan 模式", () => {
     renderWithTheme(<StatusBar planMode={true} />);
     expect(screen.getByText("plan")).toBeInTheDocument();
+  });
+
+  describe("Ctx 分级：>60% 深黄，>80% 红", () => {
+    it("阈值是「超过」，恰好 60% 仍为常态、恰好 80% 已是深黄（尚未红）", () => {
+      expect(contextLevel(0)).toBe("normal");
+      expect(contextLevel(0.6)).toBe("normal");
+      expect(contextLevel(0.8)).toBe("warning");
+    });
+
+    it("分级与显示的百分比同一口径，避免「显示 80% 却标红」", () => {
+      // 80.01% 显示仍是「80%」，因此不能提前判红（80.5% 才越线）
+      expect(formatUsagePct(0.8001)).toBe("80");
+      expect(contextLevel(0.8001)).toBe("warning");
+      expect(formatUsagePct(0.805)).toBe("80.5");
+      expect(contextLevel(0.805)).toBe("danger");
+    });
+
+    it("60% 与 80% 之上逐级升高", () => {
+      expect(contextLevel(0.605)).toBe("warning");
+      expect(contextLevel(0.75)).toBe("warning");
+      expect(contextLevel(0.805)).toBe("danger");
+      expect(contextLevel(1)).toBe("danger");
+    });
+
+    it("渲染后项上带出对应分级（接线断言，非纯函数断言）", () => {
+      renderWithTheme(<StatusBar contextUsage={0.65} />);
+      const ctx = document.querySelector('[data-gauge="ctx"]');
+      expect(ctx?.getAttribute("data-gauge-level")).toBe("warning");
+      // 深黄是本项目独有的语义色，只有挂上 text-warning-strong 才会变深黄
+      expect(ctx?.className).toContain("text-warning-strong");
+      expect(ctx?.className).not.toContain("text-warning ");
+    });
+
+    it("超过 80% 的 Ctx 渲染为红色", () => {
+      renderWithTheme(<StatusBar contextUsage={0.85} />);
+      const ctx = document.querySelector('[data-gauge="ctx"]');
+      expect(ctx?.getAttribute("data-gauge-level")).toBe("danger");
+      expect(ctx?.className).toContain("text-error");
+      expect(screen.getByText("85%")).toBeInTheDocument();
+    });
+
+    it("常态下不额外上色，保持次级文本色", () => {
+      renderWithTheme(<StatusBar contextUsage={0.3} />);
+      const ctx = document.querySelector('[data-gauge="ctx"]');
+      expect(ctx?.getAttribute("data-gauge-level")).toBe("normal");
+      expect(ctx?.className).not.toContain("text-error");
+      expect(ctx?.className).not.toContain("text-warning-strong");
+    });
+  });
+
+  describe("Iter 分级：>80% 深黄，>90% 红", () => {
+    it("按 current/max 比例分级", () => {
+      expect(iterationLevel(80, 100)).toBe("normal");
+      expect(iterationLevel(81, 100)).toBe("warning");
+      expect(iterationLevel(85, 100)).toBe("warning");
+      expect(iterationLevel(90, 100)).toBe("warning");
+      expect(iterationLevel(91, 100)).toBe("danger");
+      expect(iterationLevel(200, 200)).toBe("danger");
+      // 默认上限 200 时判级口径：160 仍是常态，162 进黄，181 进红
+      expect(iterationLevel(160, 200)).toBe("normal");
+      expect(iterationLevel(162, 200)).toBe("warning");
+      expect(iterationLevel(181, 200)).toBe("danger");
+    });
+
+    it("max 非正时按常态，避免除零放大成误报红色", () => {
+      expect(iterationLevel(5, 0)).toBe("normal");
+      expect(iterationLevel(5, -1)).toBe("normal");
+    });
+
+    it("渲染后项上带出对应分级", () => {
+      renderWithTheme(<StatusBar currentIteration={85} maxIterations={100} />);
+      const iter = document.querySelector('[data-gauge="iter"]');
+      expect(iter?.getAttribute("data-gauge-level")).toBe("warning");
+      // Iter 与 Ctx 共用同一深黄，状态栏里两项变色语义一致
+      expect(iter?.className).toContain("text-warning-strong");
+      expect(iter?.className).not.toContain("text-warning ");
+      expect(screen.getByText("85/100")).toBeInTheDocument();
+    });
+
+    it("超过 90% 的 Iter 渲染为红色", () => {
+      renderWithTheme(<StatusBar currentIteration={95} maxIterations={100} />);
+      const iter = document.querySelector('[data-gauge="iter"]');
+      expect(iter?.getAttribute("data-gauge-level")).toBe("danger");
+      expect(iter?.className).toContain("text-error");
+    });
   });
 });

@@ -22,6 +22,29 @@
 - **验证**：`npm run typecheck`、`npm run build`、`npm run test`（500 passed）、
   `npm run test:e2e`（5 passed）、`check-wiring.ps1`（139 条契约通过）。
 
+### 变更：GUI / CLI / TUI 更新检查周期统一为 25 分钟，补齐周期检测与状态反馈
+
+- **周期口径统一**：CLI/TUI/REPL 的 `UPDATE_CHECK_INTERVAL_SECS` 由 10 分钟改为 25 分钟，与 GUI 的 `UPDATE_CHECK_INTERVAL_MS` 对齐；两处 tokio interval 均设 `MissedTickBehavior::Delay`，禁止慢网络或休眠唤醒后补跑积压 tick。新增断言锁定两端 25 分钟口径，防止再次分叉。
+- **GUI 周期检测**：新增 `startPeriodicUpdateCheck`（链式 setTimeout，跑完再排下一次），避免 setInterval 在慢网络下堆叠请求；切回前台（`visibilitychange`）立即检查一次；重复调用幂等。启动检查与周期检查共用 `checkAndMaybeDownload`，去重逻辑只有一份。
+- **请求 / 下载去重**：`checkUpdate` 增加 in-flight Promise 合并，周期检测与手动点「检查更新」撞车时只发一次 Gitee 请求；下载中周期检查不再把进度打回 checking；`downloadUpdate` 增加并发守卫。
+- **状态反馈闭环**：新增全局 `getLastCheckResult`，设置页不再只认局部 state——后台周期检测到的新版进设置页即可见；标题栏徽章区分「已就绪（绿）」与「仅发现新版（青）」，关闭自动更新的用户也能看到提示；安装发起时清掉「可用」标记，避免退出前徽章闪回。
+- **验证**：前端 typecheck、526 个单测、Playwright e2e 5/5；`cargo check -p sinocode-cli --all-targets`、`rustfmt --check` 改动文件；`check-wiring.ps1` 139 条契约通过；源码体积棘轮 725 文件 / 15 预警通过。
+
+### 变更：状态栏上下文 / 迭代占用分级配色
+
+- Ctx 占用 >60% 深黄、>80% 红；Iter >80% 深黄、>90% 红。阈值按「显示口径」（保留一位小数）判断，避免「显示 80% 却标红」的错位。
+- 新增 `--warning-strong` 主题变量（深色 / 浅色 / 高对比三套），tailwind 接入 `warning-strong`；悬停提示补充「上下文偏高 / 接近上限」「迭代偏高 / 接近强制收尾」。
+- 验证：`StatusBar.test.tsx` 新增分级断言，前端全量单测通过。
+
+### 重构：Monaco 语言检测与注册拆分为独立模块
+
+- `detectLanguage`（文件名 → 语言 ID）从 `Editor.tsx` 抽出为 `utils/detectLanguage.ts`；自定义 Monarch 语言注册从 `main.tsx` 抽出为 `utils/monacoLanguages.ts`，逐语言 try/catch 的黑屏兜底语义不变。
+- 新增模块各自带单测：`detectLanguage.test.ts` / `monacoLanguages.test.ts`；前端 typecheck 与全量单测通过。
+
+### 变更：文件预览页标语对齐 TUI 口径
+
+- 无打开文件时编辑器空状态副标语由「中国人的编码神器 - AI 驱动的开发框架」改为「快稳强懂你的编码助手」，与 TUI 的 `快 · 稳 · 强` / `懂你的编码伙伴` 口径一致。
+
 ## [1.0.605] — 2026-11-28
 
 ### 变更：发版默认只保留最新 Gitee release

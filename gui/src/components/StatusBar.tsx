@@ -8,6 +8,59 @@ type Mode = "plan" | "act";
 
 type AgentMode = "Build" | "Plan" | "Compose" | "Review" | "Debug";
 
+/** 进度提示分级：normal 常态 / warning 深黄 / danger 红 */
+type GaugeLevel = "normal" | "warning" | "danger";
+
+/**
+ * 状态的百分比文本：保留一位小数，去掉多余的 .0（避免会话占比较小时被
+ * Math.round 误显示为 0%）。分级也走这一口径，否则会出现「显示 80% 却标红」
+ * 的错位——例如 80.04% 显示成「80%」但按精确值已经越过了 80% 的红线。
+ */
+export function formatUsagePct(usage: number): string {
+  return String(Number((usage * 100).toFixed(1)));
+}
+
+/**
+ * 上下文占用分级：>60% 深黄，>80% 红。
+ * 阈值是「超过」而非「达到」：恰好 60% 仍是常态，恰好 80% 停在深黄。
+ */
+export function contextLevel(usage: number): GaugeLevel {
+  const pct = Number((usage * 100).toFixed(1));
+  if (pct > 80) return "danger";
+  if (pct > 60) return "warning";
+  return "normal";
+}
+
+/**
+ * 迭代进度分级：>80% 深黄，>90% 红。
+ * 同样按显示口径取整：max 非正（未取到配置）时比例失真，一律按常态处理。
+ */
+export function iterationLevel(current: number, max: number): GaugeLevel {
+  if (!(max > 0)) return "normal";
+  const pct = Number(((current / max) * 100).toFixed(1));
+  if (pct > 90) return "danger";
+  if (pct > 80) return "warning";
+  return "normal";
+}
+
+/**
+ * 分级 → 项文本色。Ctx 与 Iter 共用同一套配色：中间档统一是「深黄」，
+ * 危险档是红。差异只在触发阈值，颜色本身就是同一个语义（偏高 / 危险）。
+ * normal 档不覆盖色，沿用父容器的 text-text-secondary。
+ */
+const GAUGE_STYLE: Record<GaugeLevel, string> = {
+  normal: "",
+  warning: "text-warning-strong font-medium",
+  danger: "text-error font-medium",
+};
+
+/** 分级 → 左侧标签色，让整项（标签+数值）一起变色，避免只有数字变色显得零散 */
+const GAUGE_LABEL: Record<GaugeLevel, string> = {
+  normal: "text-text-tertiary",
+  warning: "text-warning-strong",
+  danger: "text-error",
+};
+
 const AGENT_MODES: AgentMode[] = ["Build", "Plan", "Compose", "Review", "Debug"];
 const MODE_LABELS: Record<AgentMode, string> = {
   Build: "构建",
@@ -269,40 +322,56 @@ export default function StatusBar({
           </span>
         )}
 
-        {/* 上下文使用率 */}
-        {contextUsage !== undefined && (
-          <span
-            className={`flex items-center gap-1 ${
-              contextUsage > 0.8 ? "text-warning" : ""
-            }`}
-            title={(() => {
-              // 悬停显示具体 Token 用量，以 k 为单位，格式 "已用/总容量"
-              const used = Math.round(contextUsage * contextWindow);
-              const fmtK = (n: number) => (n / 1000).toFixed(1) + "k";
-              return `上下文: ${fmtK(used)} / ${fmtK(contextWindow)}`;
-            })()}
-          >
-            <span className="text-text-tertiary">Ctx:</span>
-          {(() => {
-            // 保留一位小数，避免会话占比较小时（<0.5%）被 Math.round 误显示为 0%
-            const pct = (contextUsage * 100).toFixed(1).replace(/\.0$/, "");
-            return <span>{pct}%</span>;
-          })()}
-          </span>
-        )}
-
-        {/* 迭代进度 */}
-        {currentIteration !== undefined && maxIterations !== undefined && (
-          <span
-            className="flex items-center gap-1"
-            title={`迭代次数：${currentIteration}/${maxIterations}`}
-          >
-            <span className="text-text-tertiary">Iter:</span>
-            <span>
-              {currentIteration}/{maxIterations}
+        {/* 上下文使用率：>60% 深黄、>80% 红 */}
+        {contextUsage !== undefined && (() => {
+          const level = contextLevel(contextUsage);
+          return (
+            <span
+              className={`flex items-center gap-1 ${GAUGE_STYLE[level]}`}
+              data-gauge="ctx"
+              data-gauge-level={level}
+              title={(() => {
+                // 悬停显示具体 Token 用量，以 k 为单位，格式 "已用/总容量"
+                const used = Math.round(contextUsage * contextWindow);
+                const fmtK = (n: number) => (n / 1000).toFixed(1) + "k";
+                const warn =
+                  level === "danger"
+                    ? "，已接近上限，建议压缩上下文"
+                    : level === "warning"
+                    ? "，上下文偏高"
+                    : "";
+                return `上下文: ${fmtK(used)} / ${fmtK(contextWindow)}${warn}`;
+              })()}
+            >
+              <span className={GAUGE_LABEL[level]}>Ctx:</span>
+              <span>{formatUsagePct(contextUsage)}%</span>
             </span>
-          </span>
-        )}
+          );
+        })()}
+
+        {/* 迭代进度：>80% 深黄、>90% 红 */}
+        {currentIteration !== undefined && maxIterations !== undefined && (() => {
+          const level = iterationLevel(currentIteration, maxIterations);
+          return (
+            <span
+              className={`flex items-center gap-1 ${GAUGE_STYLE[level]}`}
+              data-gauge="iter"
+              data-gauge-level={level}
+              title={`迭代次数：${currentIteration}/${maxIterations}${
+                level === "danger"
+                  ? "（接近上限，下一轮可能被强制收尾）"
+                  : level === "warning"
+                  ? "（迭代次数偏高）"
+                  : ""
+              }`}
+            >
+              <span className={GAUGE_LABEL[level]}>Iter:</span>
+              <span>
+                {currentIteration}/{maxIterations}
+              </span>
+            </span>
+          );
+        })()}
 
         {/* 终端切换按钮 */}
         {onToggleTerminal && (

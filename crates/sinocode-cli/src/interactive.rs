@@ -252,7 +252,7 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
     let mut awaiting_input = false;
 
     // 打开期间周期检查 + 自动安装（与 TUI 同一套 staging 机制）：首次立即检查，
-    // 之后每 10 分钟一次。装好（staging 完成）或安装失败都会把一条提示写进
+    // 之后每 25 分钟一次。装好（staging 完成）或安装失败都会把一条提示写进
     // `update_notes`，由下方提示符边界排空打印——不打断正在进行的输入/推理。
     let update_notes: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -265,6 +265,8 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
             };
             let mut interval =
                 tokio::time::interval(std::time::Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS));
+            // 不允许补跑积压 tick（默认 Burst 会让慢网络下的失败累积成连查多次）
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // 首次 tick 立即返回 → 启动即检查一次
             interval.tick().await;
             loop {
@@ -281,7 +283,7 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
                                 "⚠ SinoCode v{version} 自动安装失败（{reason}）。可手动更新：https://gitee.com/chydroid/sinocode/releases"
                             ));
                         }
-                        // 安装失败下个周期（10 分钟）自动重试
+                        // 安装失败下个周期（25 分钟）自动重试
                     }
                     // 无更新 / 网络静默失败 → 不打扰
                     Ok(None) | Err(_) => {}
