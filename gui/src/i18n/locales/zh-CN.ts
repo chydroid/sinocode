@@ -126,7 +126,9 @@ const zhCN = {
   "settings.channels.wecom_bot_secret": "Bot Secret",
   "settings.channels.clawbot_qr": "扫码绑定",
   "settings.channels.clawbot_qr_hint": "点击后显示二维码，用微信扫码并在手机上确认；凭据会自动保存。",
+  "settings.channels.clawbot_qr_label": "微信绑定二维码",
   "settings.channels.clawbot_qr_ready": "二维码内容（可复制到微信打开）：",
+  "settings.channels.clawbot_qr_failed": "二维码生成失败，请展开下方内容并复制到微信打开。",
   "settings.channels.credentials": "登录凭据（JSON）",
 
   "settings.feishu.title": "飞书双向通知",

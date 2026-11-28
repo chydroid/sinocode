@@ -128,7 +128,9 @@ const en: TranslationDict = {
   "settings.channels.wecom_bot_secret": "Bot Secret",
   "settings.channels.clawbot_qr": "Scan to bind",
   "settings.channels.clawbot_qr_hint": "Click to show a QR code, scan with WeChat and confirm; credentials are saved automatically.",
+  "settings.channels.clawbot_qr_label": "WeChat binding QR code",
   "settings.channels.clawbot_qr_ready": "QR content (copy into WeChat to open):",
+  "settings.channels.clawbot_qr_failed": "Failed to render the QR code. Expand the content below and copy it into WeChat.",
   "settings.channels.credentials": "Login credentials (JSON)",
 
   "settings.feishu.title": "Feishu Two-way Notifications",

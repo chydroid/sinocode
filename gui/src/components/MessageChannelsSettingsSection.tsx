@@ -8,6 +8,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import QRCode from "qrcode";
 import type { AppConfig } from "../types";
 import { useI18n, type TranslationKey } from "../i18n";
 import { toast } from "./Toast";
@@ -57,6 +58,7 @@ export default function MessageChannelsSettingsSection({ config, onFieldChange, 
   const [testing, setTesting] = useState<string | null>(null);
   const [connected, setConnected] = useState<Record<string, boolean>>({});
   const [qrContent, setQrContent] = useState("");
+  const [qrImage, setQrImage] = useState("");
 
   const refreshStatus = () => {
     invoke<Record<string, boolean>>("message_channel_status")
@@ -108,6 +110,17 @@ export default function MessageChannelsSettingsSection({ config, onFieldChange, 
     try {
       const content = await invoke<string>("clawbot_start_login");
       setQrContent(content);
+      try {
+        const dataUrl = await QRCode.toDataURL(content, {
+          margin: 2,
+          width: 220,
+          errorCorrectionLevel: "M",
+        });
+        setQrImage(dataUrl);
+      } catch (err) {
+        setQrImage("");
+        console.error("[clawbot] 二维码生成失败", err);
+      }
     } catch (err) {
       toast("error", `${t("settings.channels.clawbot_qr")}: ${err}`, 6000);
     }
@@ -274,10 +287,23 @@ export default function MessageChannelsSettingsSection({ config, onFieldChange, 
               <p className="text-xs text-text-tertiary">{t("settings.channels.clawbot_qr_hint")}</p>
               {qrContent && (
                 <div className="space-y-1">
-                  <p className="text-xs text-text-secondary">{t("settings.channels.clawbot_qr_ready")}</p>
-                  <code className="block break-all rounded border border-border bg-surface-active p-2 text-xs text-text">
-                    {qrContent}
-                  </code>
+                  <p className="text-xs text-text-secondary">{t("settings.channels.clawbot_qr_label")}</p>
+                  {qrImage ? (
+                    <img
+                      src={qrImage}
+                      alt={t("settings.channels.clawbot_qr_label")}
+                      title={t("settings.channels.clawbot_qr_label")}
+                      className="h-56 w-56 rounded border border-border bg-white p-2"
+                    />
+                  ) : (
+                    <p className="text-xs text-error">{t("settings.channels.clawbot_qr_failed")}</p>
+                  )}
+                  <details className="text-xs text-text-tertiary">
+                    <summary className="cursor-pointer">{t("settings.channels.clawbot_qr_ready")}</summary>
+                    <code className="mt-1 block break-all rounded border border-border bg-surface-active p-2 text-xs text-text">
+                      {qrContent}
+                    </code>
+                  </details>
                 </div>
               )}
               <label className="block space-y-1.5">

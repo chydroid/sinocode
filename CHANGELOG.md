@@ -1,3 +1,18 @@
+## [1.0.606] — 2026-11-28
+
+### 修复：微信 ClawBot 扫码绑定不显示二维码
+
+- **根因**：`wechat-ilink 0.6` 的 `LoginQrEvent::QrCode.content` 实际是服务端返回的
+  `qrcode_img_content` 图片链接（实测 `get_bot_qrcode` 返回
+  `https://liteapp.weixin.qq.com/q/...`），但设置页只把它写入 `<code>` 文本，
+  用户点击「扫码绑定」后看不到可扫描的二维码。
+- **修复**：`MessageChannelsSettingsSection` 返回链接后用 `qrcode` 本地生成二维码
+  data URL 并渲染 `<img>`；生成失败时保留错误提示和可展开的原文链接作为兜底。
+  新增 `MessageChannelsSettingsSection.test.tsx`，覆盖成功渲染二维码图片、
+  失败兜底两条路径。
+- **验证**：`npm run typecheck`、`npm run build`、`npm run test`（500 passed）、
+  `npm run test:e2e`（5 passed）、`check-wiring.ps1`（139 条契约通过）。
+
 ## [1.0.605] — 2026-11-28
 
 ### 变更：发版默认只保留最新 Gitee release

@@ -1,0 +1,68 @@
+import { describe, it, expect, beforeEach, vi } from "vitest";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import QRCode from "qrcode";
+import MessageChannelsSettingsSection from "./MessageChannelsSettingsSection";
+import { I18nProvider } from "../i18n";
+import { mockInvoke } from "../test/setup";
+
+vi.mock("qrcode", () => ({
+  default: { toDataURL: vi.fn() },
+}));
+
+const QR_URL = "https://liteapp.weixin.qq.com/q/abc?qrcode=test";
+const QR_DATA_URL = "data:image/png;base64,AAAA";
+
+describe("ClawBot 扫码绑定", () => {
+  beforeEach(() => {
+    const toDataUrl = vi.mocked(QRCode.toDataURL);
+    toDataUrl.mockReset();
+    toDataUrl.mockImplementation(() => Promise.resolve(QR_DATA_URL));
+    mockInvoke((cmd) => {
+      if (cmd === "message_channel_status") return Promise.resolve({});
+      if (cmd === "get_config") return Promise.resolve({ language: "zh-CN" });
+      if (cmd === "clawbot_start_login") return Promise.resolve(QR_URL);
+      return Promise.resolve(undefined);
+    });
+  });
+
+  async function openClawBotConfig() {
+    render(
+      <I18nProvider>
+        <MessageChannelsSettingsSection
+          config={null}
+          onFieldChange={() => {}}
+          onSave={() => Promise.resolve()}
+        />
+      </I18nProvider>
+    );
+    fireEvent.click(screen.getAllByText("配置")[2]);
+    await screen.findByText("微信 ClawBot");
+    const configButtons = screen.getAllByText("配置");
+    fireEvent.click(configButtons[3]);
+    await screen.findByText("扫码绑定");
+  }
+
+  it("点击扫码绑定后渲染二维码图片并保留原内容", async () => {
+    await openClawBotConfig();
+    fireEvent.click(screen.getByText("扫码绑定"));
+
+    await waitFor(() => {
+      expect(QRCode.toDataURL).toHaveBeenCalledWith(QR_URL, expect.any(Object));
+      expect(screen.getByRole("img", { name: "微信绑定二维码" })).toHaveAttribute("src", QR_DATA_URL);
+    });
+    expect(screen.getByText(QR_URL)).toBeInTheDocument();
+  });
+
+  it("二维码生成失败时显示可复制内容兜底", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.mocked(QRCode.toDataURL).mockRejectedValueOnce(new Error("bad payload"));
+    await openClawBotConfig();
+    fireEvent.click(screen.getByText("扫码绑定"));
+
+    await waitFor(() => {
+      expect(screen.getByText("二维码生成失败，请展开下方内容并复制到微信打开。")).toBeInTheDocument();
+    });
+    expect(screen.getByText(QR_URL)).toBeInTheDocument();
+    consoleError.mockRestore();
+  });
+});
