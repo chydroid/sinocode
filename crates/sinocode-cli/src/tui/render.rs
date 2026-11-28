@@ -1648,11 +1648,10 @@ fn render_session_picker(f: &mut Frame, area: Rect, app: &App) {
     };
 
     let mut lines: Vec<Line> = Vec::with_capacity(total);
-    let mut rendered = 0usize;
-    for (group_index, group) in sinocode_core::session_store::group_sessions_by_project(sessions)
-        .iter()
-        .enumerate()
-    {
+    // 会话序号与 tui.rs 重排后的 `picker.sessions` 扁平顺序一致：folder 行只做
+    // 视觉分组，不参与光标/编号计数，否则跨项目时高亮会落到错误会话上。
+    let mut session_idx = 0usize;
+    for group in sinocode_core::session_store::group_sessions_by_project(sessions).iter() {
         let folder = group
             .label
             .rsplit(['/', '\\'])
@@ -1665,15 +1664,14 @@ fn render_session_picker(f: &mut Frame, area: Rect, app: &App) {
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         )));
-        rendered += 1;
         for m in group.sessions.iter() {
-            let i = rendered - 1;
+            let i = session_idx;
             let title = m.title.as_deref().unwrap_or("(无标题)");
             let time = m.updated_at.format("%m-%d %H:%M");
             let id: String = m.id.chars().take(8).collect();
             let count = m.message_count;
             let marker = if i == cursor { "▸ " } else { "  " };
-            let idx = format!("{:>4}", i + 1 - group_index);
+            let idx = format!("{:>4}", i + 1);
             // 标题截断按显示宽度（CJK 占 2 列），给时间/条数留出固定位。
             // 40 列 = 20 个中文字符，比旧值多 6 个中文（12 个英文）——28 列时
             // 中文标题只剩 14 字，用户认不出要恢复的是哪个会话。
@@ -1693,7 +1691,7 @@ fn render_session_picker(f: &mut Frame, area: Rect, app: &App) {
             } else {
                 lines.push(Line::from(Span::raw(row_text)));
             }
-            rendered += 1;
+            session_idx += 1;
         }
     }
 

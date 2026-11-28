@@ -4654,8 +4654,15 @@ impl App {
                 if sessions.is_empty() {
                     self.push_notice("暂无可恢复的历史会话。用 /save 保存当前会话后可再 /resume。");
                 } else {
+                    // 渲染按项目分组展示，光标/数字跳选/回车加载必须都按同一顺序：
+                    // 这里先按分组扁平化重排，否则分组后高亮项与回车加载项错位。
+                    let ordered: Vec<_> =
+                        sinocode_core::session_store::group_sessions_by_project(&sessions)
+                            .into_iter()
+                            .flat_map(|g| g.sessions)
+                            .collect();
                     self.session_picker = Some(SessionPicker {
-                        sessions,
+                        sessions: ordered,
                         cursor: 0,
                         num: 0,
                     });

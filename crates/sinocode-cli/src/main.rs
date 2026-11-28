@@ -196,7 +196,8 @@ fn absolutize_project_dir(dir: &str) -> String {
 ///
 /// 默认入口改为 TUI：无任何模式参数的普通启动（`sinocode`）且 stdin 是终端时
 /// 进入 TUI；stdin 被管道/重定向时保持 REPL（脚本输入依赖行读取）。显式
-/// `--repl` 永远走 REPL；显式 `--tui` 保持旧语义。
+/// `--repl` 永远走 REPL；显式 `--tui` 保持旧语义。显式 `--resume <id>` 也走
+/// REPL 恢复路径——TUI 分支会忽略该参数，吞进去等于让用户的恢复意图失效。
 ///
 /// 日志层的挂载与 TUI 分支必须在同一个判据上：`main_inner` 里子命令、更新检查、
 /// MCP Server、`--mode rpc`、headless 都在 TUI 分支之前 `return`，只看「想进 TUI」
@@ -205,6 +206,7 @@ fn absolutize_project_dir(dir: &str) -> String {
 fn wants_default_tui(cli: &Cli) -> bool {
     !cli.tui
         && !cli.repl
+        && cli.resume.is_none()
         && cli.command.is_none()
         && cli.prompt.is_none()
         && cli.headless.is_none()
@@ -1391,6 +1393,9 @@ mod tests {
         assert!(!wants_default_tui(&parse_cli(&["doctor"])));
         assert!(!wants_default_tui(&parse_cli(&["-p", "hi"])));
         assert!(!wants_default_tui(&parse_cli(&["--stdin"])));
+        // 显式恢复会话不能被默认 TUI 吞掉（否则 --resume 进空会话）
+        assert!(!wants_default_tui(&parse_cli(&["--resume", "last"])));
+        assert!(!wants_default_tui(&parse_cli(&["--resume", "abc123"])));
     }
 
     #[test]
