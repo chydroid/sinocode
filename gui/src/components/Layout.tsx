@@ -1059,7 +1059,7 @@ export default function Layout() {
           <>
             <div
               style={{ width: fileTreeWidth }}
-              className="flex-shrink-0 bg-surface-secondary overflow-auto transition-all duration-200"
+              className="flex-shrink-0 bg-surface-secondary/80 overflow-auto transition-all duration-200"
             >
               <FileTree />
             </div>
@@ -1097,7 +1097,7 @@ export default function Layout() {
                   className="flex-shrink-0 overflow-hidden flex flex-col transition-all duration-200"
                 >
                   {/* 标签切换 */}
-                  <div className="flex items-center border-b border-divider bg-surface-secondary flex-shrink-0">
+                  <div className="flex items-center border-b border-divider bg-surface-secondary/80 flex-shrink-0">
                     <button
                       onClick={() => setBottomPanel("terminal")}
                       className={`flex items-center gap-1 px-3 py-1 text-xs transition-colors ${
@@ -1160,7 +1160,7 @@ export default function Layout() {
               } ${
                 focusMode
                   ? "flex-1 overflow-hidden flex flex-col"
-                  : "flex-shrink-0 bg-surface-secondary overflow-hidden flex flex-col transition-all duration-200"
+                  : "flex-shrink-0 bg-surface-secondary/80 overflow-hidden flex flex-col transition-all duration-200"
               }`}
             >
               {renderRightPanel()}

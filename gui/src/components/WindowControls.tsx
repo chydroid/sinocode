@@ -47,6 +47,7 @@ export default function WindowControls() {
       <button
         onClick={handleMinimize}
         className="window-control-btn"
+        data-window-control="minimize"
         aria-label="最小化"
       >
         <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
@@ -56,6 +57,7 @@ export default function WindowControls() {
       <button
         onClick={handleToggleMaximize}
         className="window-control-btn"
+        data-window-control="maximize"
         aria-label={isMaximized ? "还原" : "最大化"}
       >
         {isMaximized ? (
@@ -73,6 +75,7 @@ export default function WindowControls() {
       <button
         onClick={handleClose}
         className="window-control-btn hover:bg-error/80 hover:text-white"
+        data-window-control="close"
         aria-label="关闭"
       >
         <svg width="12" height="12" viewBox="0 0 12 12" fill="none">

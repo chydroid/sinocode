@@ -384,14 +384,17 @@ export default function Dashboard({ onClose }: { onClose?: () => void }) {
   const avgResponseMin = avgResponseMs != null ? avgResponseMs / 60000 : 0;
 
   return (
-    <div className="h-full overflow-auto p-6 bg-surface">
-      <div className="flex items-center justify-between mb-6">
-        <h2 className="text-xl font-semibold text-text">项目仪表盘</h2>
+    <div className="h-full overflow-auto p-7 bg-surface">
+      <div className="flex items-center justify-between mb-7">
+        <div>
+          <p className="text-2xs font-semibold uppercase tracking-[0.16em] text-accent mb-1">Overview</p>
+          <h2 className="text-xl font-semibold tracking-[-0.02em] text-text">项目仪表盘</h2>
+        </div>
         <div className="flex items-center gap-1">
           <button
             onClick={handleRefresh}
             disabled={refreshing}
-            className="p-2 text-text-secondary hover:text-text hover:bg-surface-hover rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+            className="rounded-md p-2 text-text-secondary hover:text-text hover:bg-surface-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
             title="刷新数据"
             aria-label="刷新数据"
           >
@@ -400,7 +403,7 @@ export default function Dashboard({ onClose }: { onClose?: () => void }) {
           {onClose && (
             <button
               onClick={onClose}
-              className="p-2 text-text-secondary hover:text-text hover:bg-surface-hover rounded-lg transition-colors"
+              className="rounded-md p-2 text-text-secondary hover:text-text hover:bg-surface-hover transition-colors"
               title="关闭仪表盘"
               aria-label="关闭仪表盘"
             >
@@ -414,7 +417,7 @@ export default function Dashboard({ onClose }: { onClose?: () => void }) {
         {/* 左列：任务进度 + 最近活动 */}
         <div className="w-[400px] flex-shrink-0 space-y-6">
           {/* 任务进度 */}
-          <div className="bg-surface-secondary rounded-lg border border-border p-4">
+          <div className="bg-surface-secondary/75 rounded-xl border border-border p-5 shadow-panel">
             <div className="flex items-center gap-2 mb-4">
               <FiActivity className="w-5 h-5 text-success" />
               <h3 className="text-base font-medium text-text">任务进度</h3>
@@ -465,7 +468,7 @@ export default function Dashboard({ onClose }: { onClose?: () => void }) {
           </div>
 
           {/* 最近活动 */}
-          <div className="bg-surface-secondary rounded-lg border border-border p-4">
+          <div className="bg-surface-secondary/75 rounded-xl border border-border p-5 shadow-panel">
             <div className="flex items-center gap-2 mb-4">
               <FiClock className="w-5 h-5 text-info" />
               <h3 className="text-base font-medium text-text">最近活动</h3>
@@ -509,7 +512,7 @@ export default function Dashboard({ onClose }: { onClose?: () => void }) {
         {/* 右列：其余5项 */}
         <div className="flex-1 space-y-6">
           {/* Token 使用统计 */}
-          <div className="bg-surface-secondary rounded-lg border border-border p-4">
+          <div className="bg-surface-secondary/75 rounded-xl border border-border p-5 shadow-panel">
             <div className="flex items-center gap-2 mb-4">
               <FiTrendingUp className="w-5 h-5 text-accent" />
               <h3 className="text-base font-medium text-text">Token 使用统计</h3>
@@ -652,7 +655,7 @@ export default function Dashboard({ onClose }: { onClose?: () => void }) {
           </div>
 
           {/* 成本估算 */}
-          <div className="bg-surface-secondary rounded-lg border border-border p-4">
+          <div className="bg-surface-secondary/75 rounded-xl border border-border p-5 shadow-panel">
             <div className="flex items-center gap-2 mb-4">
               <FiDollarSign className="w-5 h-5 text-warning" />
               <h3 className="text-base font-medium text-text">成本估算</h3>
@@ -705,7 +708,7 @@ export default function Dashboard({ onClose }: { onClose?: () => void }) {
 
           {/* 安全证据（P3）：证据日志此前只写不读，命中规则后只能靠人翻 JSONL */}
           {security && security.total > 0 && (
-            <div className="bg-surface-secondary rounded-lg border border-border p-4">
+          <div className="bg-surface-secondary/75 rounded-xl border border-border p-5 shadow-panel">
               <div className="flex items-center gap-2 mb-4">
                 <FiShield className="w-5 h-5 text-warning" />
                 <h3 className="text-base font-medium text-text">
@@ -762,7 +765,7 @@ export default function Dashboard({ onClose }: { onClose?: () => void }) {
 
           {/* 用量核算（持久账本） */}
           {usage && (
-            <div className="bg-surface-secondary rounded-lg border border-border p-4">
+          <div className="bg-surface-secondary/75 rounded-xl border border-border p-5 shadow-panel">
               <div className="flex items-center gap-2 mb-4">
                 <FiActivity className="w-5 h-5 text-accent" />
                 <h3 className="text-base font-medium text-text">用量核算（持久账本）</h3>
@@ -861,7 +864,7 @@ export default function Dashboard({ onClose }: { onClose?: () => void }) {
           )}
 
           {/* 会话概览 */}
-          <div className="bg-surface-secondary rounded-lg border border-border p-4">
+          <div className="bg-surface-secondary/75 rounded-xl border border-border p-5 shadow-panel">
             <div className="flex items-center gap-2 mb-4">
               <FiMessageSquare className="w-5 h-5 text-info" />
               <h3 className="text-base font-medium text-text">会话概览</h3>
@@ -885,7 +888,7 @@ export default function Dashboard({ onClose }: { onClose?: () => void }) {
           </div>
 
           {/* 工具使用统计 */}
-          <div className="bg-surface-secondary rounded-lg border border-border p-4">
+          <div className="bg-surface-secondary/75 rounded-xl border border-border p-5 shadow-panel">
             <div className="flex items-center gap-2 mb-4">
               <FiTool className="w-5 h-5 text-accent" />
               <h3 className="text-base font-medium text-text">工具使用 Top 5</h3>
@@ -913,7 +916,7 @@ export default function Dashboard({ onClose }: { onClose?: () => void }) {
           </div>
 
           {/* 效率指标 */}
-          <div className="bg-surface-secondary rounded-lg border border-border p-4">
+          <div className="bg-surface-secondary/75 rounded-xl border border-border p-5 shadow-panel">
             <div className="flex items-center gap-2 mb-4">
               <FiTrendingUp className="w-5 h-5 text-success" />
               <h3 className="text-base font-medium text-text">效率指标</h3>

@@ -226,13 +226,13 @@ export default function StatusBar({
   }, [agentMode]);
 
   return (
-    <div className="flex items-center justify-between px-3 py-0.5 bg-surface-secondary border-t border-divider text-xs text-text-secondary select-none">
+    <div className="flex h-7 items-center justify-between px-3.5 bg-surface-secondary/95 border-t border-divider text-[11px] text-text-secondary select-none">
       {/* 左侧信息 */}
       <div className="flex items-center gap-4">
         {/* 模式切换 */}
         <button
           onClick={handleToggleMode}
-          className={`flex items-center gap-1 px-2 py-0.5 rounded transition-colors ${
+          className={`flex items-center gap-1 px-2 py-0.5 rounded-md transition-colors ${
             mode === "plan"
               ? "bg-warning/15 text-warning"
               : "bg-success/15 text-success"
@@ -255,12 +255,12 @@ export default function StatusBar({
             <span>{MODE_LABELS[agentMode]}</span>
           </button>
           {showModePicker && (
-            <div className="absolute bottom-full left-0 mb-1 bg-surface border border-border rounded shadow-lg z-50 min-w-[120px]">
+            <div className="absolute bottom-full left-0 mb-1.5 bg-surface/95 backdrop-blur border border-border rounded-lg shadow-floating z-50 min-w-[120px] py-1">
               {AGENT_MODES.map((m) => (
                 <button
                   key={m}
                   onClick={() => handleSetAgentMode(m)}
-                  className={`block w-full text-left px-3 py-1 hover:bg-surface-hover transition-colors ${
+                  className={`block w-full text-left px-3 py-1.5 text-xs hover:bg-surface-hover transition-colors ${
                     m === agentMode ? "text-accent font-semibold" : ""
                   }`}
                 >
@@ -377,7 +377,7 @@ export default function StatusBar({
         {onToggleTerminal && (
           <button
             onClick={onToggleTerminal}
-            className={`flex items-center gap-1 px-2 py-0.5 rounded transition-colors ${
+            className={`flex items-center gap-1 px-2 py-0.5 rounded-md transition-colors ${
               terminalOpen
                 ? "bg-accent/15 text-accent"
                 : "hover:bg-surface-hover"
@@ -393,7 +393,7 @@ export default function StatusBar({
         {/* 主题切换按钮 */}
         <button
           onClick={toggleTheme}
-          className="flex items-center gap-1 px-2 py-0.5 rounded hover:bg-surface-hover transition-colors"
+          className="flex items-center gap-1 px-2 py-0.5 rounded-md hover:bg-surface-hover transition-colors"
           title={`当前主题: ${theme === "dark" ? "深色" : theme === "light" ? "浅色" : "高对比度"}`}
         >
           {theme === "light" ? (

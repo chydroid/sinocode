@@ -4648,14 +4648,14 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
       {/* Body: sidebar + content */}
       <div className="flex-1 flex overflow-hidden">
           {/* Left sidebar tabs */}
-          <nav className="w-[140px] flex-shrink-0 border-r border-border py-2 overflow-y-auto">
+          <nav className="w-[148px] flex-shrink-0 border-r border-divider bg-surface-secondary/55 py-3 overflow-y-auto">
             {TABS.map((tab) => (
               <button
                 key={tab.id}
                 onClick={() => setActiveTab(tab.id)}
-                className={`w-full flex items-center gap-2 px-3 py-2 text-xs text-left transition-colors ${
+                className={`w-full flex items-center gap-2.5 px-3.5 py-2.5 text-xs text-left transition-colors ${
                   activeTab === tab.id
-                    ? "bg-accent/10 text-accent font-medium"
+                    ? "bg-accent/15 text-accent font-semibold shadow-[inset_2px_0_0_var(--accent)]"
                     : "text-text-secondary hover:bg-surface-hover hover:text-text"
                 }`}
               >
@@ -4666,7 +4666,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
           </nav>
 
           {/* Right content area */}
-          <div className="flex-1 overflow-y-auto px-5 py-4">
+          <div className="flex-1 overflow-y-auto px-6 py-5">
             {isLoading && (
               <div className="flex flex-col items-center justify-center py-12 text-text-tertiary" role="status" aria-live="polite">
                 <FiLoader className="w-6 h-6 animate-spin mb-2" />
@@ -4703,21 +4703,21 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
           故遮罩层不带任何 onClick；内容区的 stopPropagation 也一并移除
           （父层没有点击处理时它已无意义，留着会让人误以为遮罩可点）。 */}
       {showProviderDialog && (
-        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
-          <div className="bg-surface border border-border rounded-lg w-full max-w-md mx-4 shadow-xl">
-            <div className="flex items-center justify-between px-4 py-3 border-b border-border">
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50">
+          <div className="bg-surface/95 backdrop-blur border border-border rounded-2xl w-full max-w-md mx-4 shadow-floating">
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-divider">
               <h3 className="text-sm font-medium text-text">
                 {editingProvider ? "编辑提供商" : "添加提供商"}
               </h3>
               <button
                 type="button"
                 onClick={closeProviderDialog}
-                className="p-1 rounded text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors"
+                className="rounded-md p-1.5 text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors"
               >
                 <FiX className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-4 space-y-4">
+            <div className="p-5 space-y-4">
               {/* 提供商类型 */}
               <div>
                 <label className="block text-xs text-text-secondary mb-1">提供商类型</label>

@@ -77,6 +77,10 @@ export default {
         sans: ['Inter', 'Noto Sans SC', 'system-ui', '-apple-system', 'sans-serif'],
         mono: ['JetBrains Mono', 'Fira Code', 'Consolas', 'monospace'],
       },
+      boxShadow: {
+        panel: '0 1px 2px rgb(0 0 0 / 8%), 0 8px 28px rgb(0 0 0 / 10%)',
+        floating: '0 12px 36px rgb(0 0 0 / 24%), 0 1px 0 rgb(255 255 255 / 4%) inset',
+      },
       fontSize: {
         '2xs': ['0.625rem', { lineHeight: '0.875rem' }],
       },

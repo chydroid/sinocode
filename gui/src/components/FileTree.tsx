@@ -322,7 +322,7 @@ const FileTreeNode = memo(function FileTreeNode({
   return (
     <div key={entry.path}>
       <div
-        className="flex items-center gap-1 px-2 py-0.5 cursor-pointer hover:bg-surface-hover text-sm select-none"
+        className="group flex items-center gap-1.5 px-2 py-[3px] cursor-pointer text-[13px] text-text-secondary hover:bg-surface-hover hover:text-text rounded-md mx-1 select-none transition-colors"
         style={{ paddingLeft: `${depth * 16 + 8}px` }}
         aria-expanded={entry.is_dir ? isExpanded : undefined}
         {...accessibleClick(() => {
@@ -351,7 +351,7 @@ const FileTreeNode = memo(function FileTreeNode({
             {getFileIcon(entry.name)}
           </>
         )}
-        <span className="truncate ml-1 text-text">{entry.name}</span>
+        <span className="truncate ml-1 text-text group-hover:text-text">{entry.name}</span>
       </div>
       {/* 递归渲染子目录 */}
       {entry.is_dir && isExpanded && dirChildren.has(entry.path) && (
@@ -1003,11 +1003,11 @@ export default function FileTree() {
   return (
     <div className="flex flex-col h-full">
       {/* 标题栏 */}
-      <div className="flex items-center justify-between px-3 py-2 border-b border-border panel-title">
+      <div className="panel-header">
         <span>资源管理器</span>
         <div className="flex gap-1">
           <button
-            className="p-1 hover:bg-surface-active rounded"
+            className="rounded-md p-1.5 text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors"
             title="新建文件"
             aria-label="新建文件"
             onClick={() => handleNewFile()}
@@ -1015,7 +1015,7 @@ export default function FileTree() {
             <FiPlus className="w-3.5 h-3.5" />
           </button>
           <button
-            className="p-1 hover:bg-surface-active rounded"
+            className="rounded-md p-1.5 text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors"
             title="新建文件夹"
             aria-label="新建文件夹"
             onClick={() => handleNewFolder()}
@@ -1023,7 +1023,7 @@ export default function FileTree() {
             <FiFolderPlus className="w-3.5 h-3.5" />
           </button>
           <button
-            className={`p-1 hover:bg-surface-active rounded ${refreshing ? "opacity-50 cursor-not-allowed" : ""}`}
+            className={`rounded-md p-1.5 text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors ${refreshing ? "opacity-50 cursor-not-allowed" : ""}`}
             title="刷新文件树"
             aria-label="刷新文件树"
             onClick={refreshTree}
@@ -1032,7 +1032,7 @@ export default function FileTree() {
             <FiRefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
           </button>
           <button
-            className="p-1 hover:bg-surface-active rounded"
+            className="rounded-md p-1.5 text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors"
             title="打开项目文件夹"
             aria-label="打开项目"
             onClick={handleOpenFolder}
@@ -1041,7 +1041,7 @@ export default function FileTree() {
           </button>
           <button
             ref={historyBtnRef}
-            className="p-1 hover:bg-surface-active rounded relative"
+            className="relative rounded-md p-1.5 text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors"
             title="从历史项目中打开"
             aria-label="从历史项目中打开"
             aria-expanded={showHistory}
@@ -1052,11 +1052,11 @@ export default function FileTree() {
         </div>
       </div>
       {/* 文件树内容 */}
-      <div className="flex-1 overflow-auto py-1">
+      <div className="flex-1 overflow-auto py-1.5">
         {/* 项目根目录路径（第一行） */}
         {rootPath && (
           <div
-            className="flex items-center gap-2 px-3 py-1.5 text-xs text-text-secondary mb-1 cursor-default"
+            className="mx-1 mb-1 flex items-center gap-2 rounded-md bg-surface/70 px-2.5 py-2 text-xs text-text-secondary cursor-default"
             title={rootPath}
           >
             <FiFolder className="w-3.5 h-3.5 text-accent shrink-0" />
@@ -1096,7 +1096,7 @@ export default function FileTree() {
       {/* 从历史项目中打开 下拉菜单 */}
       {showHistory && (
         <div
-          className="fixed bg-surface-secondary border border-border rounded-lg shadow-lg py-1 z-50 min-w-[220px]"
+          className="fixed bg-surface/95 backdrop-blur border border-border rounded-xl shadow-floating py-1.5 z-50 min-w-[220px]"
           style={{ left: historyPos.x, top: historyPos.y }}
           onClick={(e) => e.stopPropagation()}
         >
@@ -1119,7 +1119,7 @@ export default function FileTree() {
               return (
                 <button
                   key={path}
-                  className="flex items-center gap-2 w-full px-3 py-1.5 text-xs text-text hover:bg-surface-hover transition-colors text-left"
+                  className="flex items-center gap-2 w-full px-3.5 py-2 text-xs text-text hover:bg-surface-hover transition-colors text-left"
                   title={path}
                   onClick={() => handleOpenHistoryProject(path)}
                 >
@@ -1134,7 +1134,7 @@ export default function FileTree() {
       {/* 右键菜单 */}
       {contextMenu && (
         <div
-          className="fixed bg-surface-secondary border border-border rounded-lg shadow-lg py-1 z-50 min-w-[180px]"
+          className="fixed bg-surface/95 backdrop-blur border border-border rounded-xl shadow-floating py-1.5 z-50 min-w-[180px]"
           style={{ left: contextMenu.x, top: contextMenu.y }}
         >
           {getContextMenuItems().map((item, idx) =>
@@ -1150,7 +1150,7 @@ export default function FileTree() {
                   }
                 }}
                 disabled={item.disabled}
-                className={`flex items-center gap-2 w-full px-3 py-1.5 text-xs transition-colors ${
+                className={`flex items-center gap-2 w-full px-3.5 py-2 text-xs transition-colors ${
                   item.disabled
                     ? "text-text-tertiary cursor-not-allowed opacity-50"
                     : item.danger
@@ -1173,7 +1173,7 @@ export default function FileTree() {
           onClick={() => setNewItemDialog(null)}
         >
           <div
-            className="bg-surface border border-border rounded-xl shadow-2xl p-6 max-w-sm w-full mx-4 animate-slide-up"
+            className="bg-surface/95 backdrop-blur border border-border rounded-2xl shadow-floating p-6 max-w-sm w-full mx-4 animate-slide-up"
             onClick={(e) => e.stopPropagation()}
           >
             <h3 className="text-text font-semibold text-base">
@@ -1213,7 +1213,7 @@ export default function FileTree() {
           onClick={() => setRenameDialog(null)}
         >
           <div
-            className="bg-surface border border-border rounded-xl shadow-2xl p-6 max-w-sm w-full mx-4 animate-slide-up"
+            className="bg-surface/95 backdrop-blur border border-border rounded-2xl shadow-floating p-6 max-w-sm w-full mx-4 animate-slide-up"
             onClick={(e) => e.stopPropagation()}
           >
             <h3 className="text-text font-semibold text-base">

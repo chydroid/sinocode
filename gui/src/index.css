@@ -11,14 +11,14 @@
 [data-theme="dark"] {
   /* 背景色：纯中性灰/黑色系，无紫蓝色调 */
   --surface: #1a1a1a;
-  --surface-secondary: #141414;
-  --surface-tertiary: #0d0d0d;
-  --surface-hover: #262626;
-  --surface-active: #333333;
+  --surface-secondary: #161616;
+  --surface-tertiary: #111111;
+  --surface-hover: #242424;
+  --surface-active: #303030;
   --surface-middle: #000000;
 
   /* 边框：整体调淡一档，降低条块割裂感；保留 hover/active 供交互与 focus 态使用 */
-  --border: #303030;
+  --border: #2b2b2b;
   --border-hover: #3f3f3f;
   --border-active: #525252;
 
@@ -31,10 +31,10 @@
   --text-inverse: #1a1a1a;
 
   /* 强调色：深青色 (Teal) */
-  --accent: #0d9488;
-  --accent-rgb: 13 148 136;
-  --accent-hover: #0f766e;
-  --accent-muted: rgba(13, 148, 136, 0.15);
+  --accent: #14b8a6;
+  --accent-rgb: 20 184 166;
+  --accent-hover: #2dd4bf;
+  --accent-muted: rgba(20, 184, 166, 0.15);
 
   --success: #4ade80;
   --success-rgb: 74 222 128;
@@ -61,14 +61,14 @@
   --terminal-text: #e0e0e0;
 
   /* Markdown 代码块 */
-  --code-bg: #141414;
+  --code-bg: #161616;
   --code-inline-bg: #262626;
   --code-inline-color: #5eead4;
   --code-border: #333333;
 
   /* 滚动条 */
-  --scrollbar-thumb: #333333;
-  --scrollbar-thumb-hover: #4a4a4a;
+  --scrollbar-thumb: #303030;
+  --scrollbar-thumb-hover: #454545;
 }
 
 /* 浅色主题 */
@@ -94,10 +94,10 @@
   --text-inverse: #f5f6f8;
 
   /* 强调色：深青色（与深色主题一致） */
-  --accent: #0d9488;
-  --accent-rgb: 13 148 136;
-  --accent-hover: #0f766e;
-  --accent-muted: rgba(13, 148, 136, 0.12);
+  --accent: #0f766e;
+  --accent-rgb: 15 118 110;
+  --accent-hover: #0d9488;
+  --accent-muted: rgba(15, 118, 110, 0.12);
 
   --success: #40a02b;
   --success-rgb: 64 160 43;
@@ -129,8 +129,8 @@
   --code-border: #bcc0cc;
 
   /* 滚动条 */
-  --scrollbar-thumb: #bcc0cc;
-  --scrollbar-thumb-hover: #9ca0ac;
+  --scrollbar-thumb: #b8bfca;
+  --scrollbar-thumb-hover: #969eac;
 }
 
 /* 高对比度主题 */
@@ -155,10 +155,10 @@
   --text-tertiary: #b0b0b0;
   --text-inverse: #000000;
 
-  --accent: #0d9488;
-  --accent-rgb: 13 148 136;
-  --accent-hover: #14b8a6;
-  --accent-muted: rgba(13, 148, 136, 0.2);
+  --accent: #14b8a6;
+  --accent-rgb: 20 184 166;
+  --accent-hover: #2dd4bf;
+  --accent-muted: rgba(20, 184, 166, 0.2);
 
   --success: #00ff00;
   --success-rgb: 0 255 0;
@@ -215,6 +215,20 @@ body {
   font-family: "Inter", "Noto Sans SC", system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  font-feature-settings: "cv02", "cv03", "cv04", "tnum";
+  background: var(--surface);
+  color: var(--text);
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+}
+
+button {
+  -webkit-tap-highlight-color: transparent;
 }
 
 /* =============================================================================
@@ -232,7 +246,7 @@ body {
 
 ::-webkit-scrollbar-thumb {
   background: var(--scrollbar-thumb);
-  border-radius: 4px;
+  border-radius: 8px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
@@ -256,13 +270,13 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 46px;
-  height: 36px;
+  width: 44px;
+  height: 38px;
   border: none;
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease;
+  transition: background 160ms ease, color 160ms ease;
   outline: none;
 }
 
@@ -277,6 +291,11 @@ body {
 
 .window-control-btn:focus-visible {
   box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.window-control-btn[data-window-control="close"]:hover {
+  background: color-mix(in srgb, var(--error) 82%, transparent);
+  color: #ffffff;
 }
 
 /* 双击标题栏最大化 */
@@ -303,13 +322,15 @@ body {
 [data-tooltip]::after {
   content: attr(data-tooltip);
   position: absolute;
-  top: calc(100% + 4px);
+  top: calc(100% + 6px);
   left: 50%;
   transform: translateX(-50%);
   background: var(--surface-active);
   color: var(--text);
-  padding: 3px 8px;
-  border-radius: 4px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 24%);
   font-size: 11px;
   line-height: 1.4;
   white-space: nowrap;
@@ -317,8 +338,8 @@ body {
   opacity: 0;
   pointer-events: none;
   z-index: 9999;
-  transition: opacity 0.15s ease;
-  transition-delay: 0.15s; /* 150ms 延迟，远低于原生 title 的 ~500ms-1s */
+  transition: opacity 140ms ease;
+  transition-delay: 120ms; /* 快速反馈，同时避免工具栏扫过时闪烁 */
 }
 
 /* 长文本 tooltip 支持换行 */
@@ -339,9 +360,10 @@ body {
 .prose pre {
   background: var(--code-bg);
   border: 1px solid var(--code-border);
-  border-radius: 6px;
-  padding: 12px;
+  border-radius: 8px;
+  padding: 14px;
   overflow-x: auto;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 3%);
 }
 
 .prose code {
@@ -351,9 +373,10 @@ body {
 
 .prose :not(pre) > code {
   background: var(--code-inline-bg);
-  padding: 2px 6px;
-  border-radius: 4px;
+  padding: 2px 7px;
+  border-radius: 5px;
   color: var(--code-inline-color);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border) 70%, transparent);
 }
 
 /* =============================================================================
@@ -363,17 +386,17 @@ body {
 @layer components {
   /* 输入框基础样式 */
   .input {
-    @apply bg-surface-hover text-text text-sm border-2 border-border rounded-lg px-3 py-2 outline-none focus:border-transparent focus:ring-2 focus:ring-accent placeholder:text-text-tertiary transition-colors focus:bg-surface;
+    @apply bg-surface text-text text-sm border border-border rounded-lg px-3 py-2 outline-none focus:border-accent/60 focus:ring-2 focus:ring-accent/15 placeholder:text-text-tertiary transition-colors focus:bg-surface;
   }
 
   /* 主按钮 */
   .btn-primary {
-    @apply px-3 py-1.5 text-xs bg-accent hover:bg-accent-hover text-white rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-surface;
+    @apply px-3 py-1.5 text-xs font-medium bg-accent hover:bg-accent-hover text-white rounded-lg shadow-sm transition-colors disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-surface;
   }
 
   /* 次要按钮 */
   .btn-secondary {
-    @apply px-3 py-1.5 text-xs text-text-secondary hover:text-text border border-border hover:border-border-hover rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-surface;
+    @apply px-3 py-1.5 text-xs text-text-secondary hover:text-text border border-border bg-surface hover:bg-surface-hover hover:border-border-hover rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-surface;
   }
 
   /* 危险按钮 */
@@ -387,7 +410,7 @@ body {
 
   /* 幽灵按钮（图标按钮） */
   .btn-ghost {
-    @apply p-1.5 text-text-secondary hover:text-text hover:bg-surface-hover rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-1 focus-visible:ring-offset-surface;
+    @apply p-1.5 text-text-secondary hover:text-text hover:bg-surface-hover rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-1 focus-visible:ring-offset-surface;
   }
 
   /* 成功按钮 */
@@ -402,12 +425,12 @@ body {
 
   /* 面板头部：底部分隔线改用更柔和的 divider，避免头部骨线过硬造成割裂感 */
   .panel-header {
-    @apply flex items-center justify-between px-3 py-2 border-b border-divider;
+    @apply flex items-center justify-between px-3.5 py-2.5 border-b border-divider bg-surface-secondary;
   }
 
   /* 面板标题 */
   .panel-title {
-    @apply text-sm font-medium text-text;
+    @apply text-[13px] font-semibold tracking-[0.01em] text-text;
   }
 }
 
@@ -450,7 +473,7 @@ body {
   to { opacity: 1; transform: translateY(0); }
 }
 .fade-in {
-  animation: fade-in 0.2s ease-out;
+  animation: fade-in 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 /* 滑入动画：工具栏/面板出现 */
@@ -459,7 +482,7 @@ body {
   to { opacity: 1; max-height: 200px; }
 }
 .slide-down {
-  animation: slide-down 0.25s ease-out;
+  animation: slide-down 220ms cubic-bezier(0.16, 1, 0.3, 1);
   overflow: hidden;
 }
 
@@ -519,7 +542,7 @@ select option {
 button:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--accent);
-  border-radius: 4px;
+  border-radius: 8px;
 }
 
 button:not(:disabled):focus-visible {

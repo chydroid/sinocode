@@ -1491,7 +1491,7 @@ export default function EditorPanel() {
       {/* 标签栏 —— 容器带 border-b，与 ChatPanel 会话标签栏 / Layout 底部面板
           保持同一条分隔线；标签激活态统一用 border-b-2 border-b-accent 叠加在其上 */}
       <div
-        className="flex items-center bg-surface-secondary border-b border-divider overflow-x-auto"
+        className="flex items-center bg-surface-secondary/80 border-b border-divider overflow-x-auto"
         role="tablist"
         aria-label="打开的文件标签页"
       >
@@ -1502,7 +1502,7 @@ export default function EditorPanel() {
           return (
             <div
               key={tab.path}
-              className={`flex items-center gap-1.5 px-3 py-1.5 text-sm cursor-pointer select-none whitespace-nowrap ${
+              className={`flex items-center gap-1.5 px-3.5 py-2.5 text-[13px] cursor-pointer select-none whitespace-nowrap transition-colors ${
                 isActive
                   ? "bg-surface text-text border-b-2 border-b-accent"
                   : "bg-surface-secondary text-text-tertiary hover:bg-surface-hover"
@@ -1586,7 +1586,7 @@ export default function EditorPanel() {
       {currentTab?.isDiffMode && (() => {
         const stats = computeDiffStats(currentTab.diffOriginalContent || "", currentTab.content);
         return (
-        <div className="flex items-center gap-2 px-3 py-1.5 bg-surface-secondary border-b border-border">
+        <div className="flex items-center gap-2 px-3.5 py-2 bg-surface-secondary/80 border-b border-divider">
           <span className="text-xs text-accent font-medium flex items-center gap-1">
             <FiCode className="w-3.5 h-3.5" />
             Diff
@@ -1642,7 +1642,7 @@ export default function EditorPanel() {
 
       {/* 面包屑导航栏 + 字号控制 */}
       {currentTab && (
-        <div className="flex items-center px-3 py-1 bg-surface-secondary border-b border-divider text-xs text-text-secondary overflow-x-auto">
+        <div className="flex items-center px-3.5 py-1.5 bg-surface-secondary/80 border-b border-divider text-xs text-text-secondary overflow-x-auto">
           <div className="flex items-center gap-0.5 flex-1 min-w-0 overflow-hidden">
             {currentTab.path.split(/[/\\]/).map((segment, idx, arr) => (
               <span key={idx} className="flex items-center gap-0.5 whitespace-nowrap">
@@ -1904,10 +1904,10 @@ export default function EditorPanel() {
         {/* Python 运行输出面板 */}
         {runOutput && (
           <div
-            className="border-t border-divider bg-surface-secondary flex flex-col flex-shrink-0"
+            className="border-t border-divider bg-surface-secondary/80 flex flex-col flex-shrink-0"
             style={{ height: 200 }}
           >
-            <div className="flex items-center justify-between px-3 py-1 text-xs text-text-secondary border-b border-border flex-shrink-0">
+            <div className="flex items-center justify-between px-3.5 py-1.5 text-xs text-text-secondary border-b border-divider flex-shrink-0">
               <span className="flex items-center gap-1.5">
                 <FiTerminal className="w-3 h-3" />
                 Python 输出

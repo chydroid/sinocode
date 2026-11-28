@@ -269,14 +269,14 @@ export default function TitleBar({
   return (
     <>
       <div
-        className="flex items-center h-9 bg-surface-secondary border-b border-divider select-none"
+        className="flex items-center h-11 bg-surface-secondary/95 border-b border-divider shadow-sm select-none"
         onMouseDown={handleMouseDown}
         onDoubleClick={handleDoubleClick}
       >
         {/* 左侧：Logo + SinoCode */}
-        <div className="flex items-center gap-2 shrink-0 pl-3 pr-0">
+        <div className="flex items-center gap-2.5 shrink-0 pl-3.5 pr-0">
           <img src="/logo.png" alt="SinoCode" className="w-5 h-5 object-contain" />
-          <span className="text-sm font-bold text-text tracking-wide">SinoCode</span>
+          <span className="text-[13px] font-semibold text-text tracking-[0.02em]">SinoCode</span>
         </div>
 
         {/* 品牌与工具栏之间的间隔：用常规间距档（原 w-[50px] 死白，
@@ -287,9 +287,9 @@ export default function TitleBar({
         <div className="flex items-center gap-1 shrink-0 px-2">
           <button
             onClick={onToggleFileTree}
-            className={`p-1.5 rounded transition-colors ${
+            className={`rounded-md p-2 transition-colors ${
               !fileTreeCollapsed
-                ? "bg-surface-active text-text"
+                ? "bg-accent/15 text-accent"
                 : "text-text-secondary hover:bg-surface-hover hover:text-text"
             }`}
             data-tooltip={fileTreeCollapsed ? "显示文件树" : "隐藏文件树"}
@@ -300,9 +300,9 @@ export default function TitleBar({
           </button>
           <button
             onClick={onToggleChatPanel}
-            className={`p-1.5 rounded transition-colors ${
+            className={`rounded-md p-2 transition-colors ${
               !chatPanelCollapsed
-                ? "bg-surface-active text-text"
+                ? "bg-accent/15 text-accent"
                 : "text-text-secondary hover:bg-surface-hover hover:text-text"
             }`}
             data-tooltip={chatPanelCollapsed ? "显示 AI 面板" : "隐藏 AI 面板"}
@@ -313,9 +313,9 @@ export default function TitleBar({
           </button>
           <button
             onClick={onToggleFocusMode}
-            className={`p-1.5 rounded transition-colors ${
+            className={`rounded-md p-2 transition-colors ${
               focusMode
-                ? "bg-accent/30 text-accent"
+                ? "bg-accent/15 text-accent"
                 : "text-text-secondary hover:bg-surface-hover hover:text-text"
             }`}
             data-tooltip={focusMode ? "退出纯交互模式 (Ctrl+Shift+M)" : "纯交互模式 (Ctrl+Shift+M)"}
@@ -327,7 +327,7 @@ export default function TitleBar({
           <div className="w-px h-4 bg-divider mx-0.5" />
           <button
             onClick={handleOpenSettings}
-            className="p-1.5 rounded text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
+            className="rounded-md p-2 text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
             data-tooltip="设置 (Ctrl+,)"
             aria-label="设置"
           >
@@ -340,7 +340,7 @@ export default function TitleBar({
           {/* 工具菜单：不常用工具统一收在这里，工具栏只保留高频开关 */}
           <div className="relative" ref={toolsMenuRef}>
             <button
-              className="flex items-center gap-1 px-3 h-9 text-xs text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
+              className="flex items-center gap-1.5 px-3.5 h-11 text-xs text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
               onClick={() => {
                 setShowToolsMenu((v) => !v);
                 setShowHelpMenu(false);
@@ -355,7 +355,7 @@ export default function TitleBar({
             </button>
             {showToolsMenu && (
               <div
-                className="absolute top-full right-0 mt-0 bg-surface-secondary border border-border rounded-lg shadow-lg py-1 z-[60] min-w-[250px]"
+                className="absolute top-full right-0 mt-1 bg-surface/95 backdrop-blur border border-border rounded-xl shadow-floating py-1.5 z-[60] min-w-[250px]"
                 role="menu"
                 aria-label="工具"
               >
@@ -428,7 +428,7 @@ export default function TitleBar({
               onMouseLeave={() => setHoverHelp(false)}
             >
               <button
-                className="relative flex items-center gap-1 px-3 h-9 text-xs text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
+                className="relative flex items-center gap-1.5 px-3.5 h-11 text-xs text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
                 onClick={() => {
                   setShowHelpMenu((v) => !v);
                   setShowToolsMenu(false);
@@ -466,7 +466,7 @@ export default function TitleBar({
             </div>
             {showHelpMenu && (
               <div
-                className="absolute top-full right-0 mt-0 bg-surface-secondary border border-border rounded-lg shadow-lg py-1 z-[60] min-w-[210px]"
+                className="absolute top-full right-0 mt-1 bg-surface/95 backdrop-blur border border-border rounded-xl shadow-floating py-1.5 z-[60] min-w-[210px]"
                 role="menu"
                 aria-label="帮助"
               >
@@ -500,7 +500,7 @@ function MenuItem({ icon, label, shortcut, onClick }: {
 }) {
   return (
     <button
-      className="flex items-center gap-3 w-full px-3 py-1.5 text-xs text-text-secondary hover:bg-surface-hover hover:text-text transition-colors text-left"
+      className="flex items-center gap-3 w-full px-3.5 py-2 text-xs text-text-secondary hover:bg-surface-hover hover:text-text transition-colors text-left"
       onClick={onClick}
     >
       {icon && <span className="shrink-0">{icon}</span>}
