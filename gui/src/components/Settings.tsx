@@ -275,6 +275,18 @@ const THEMES = [
   { value: "high-contrast", label: "高对比度 (High Contrast)" },
 ];
 
+// 编辑器主题的显示文案用显式映射，而不是 `editor_theme.${id}` 强转：
+// 这样新增主题 ID 时若漏配中/英文案，会在编译期报错（TranslationKey / TranslationDict 双语对齐）。
+const EDITOR_THEME_LABEL_KEYS: Record<EditorThemeId, TranslationKey> = {
+  follow: "editor_theme.follow",
+  "one-dark": "editor_theme.one-dark",
+  "github-dark": "editor_theme.github-dark",
+  dracula: "editor_theme.dracula",
+  monokai: "editor_theme.monokai",
+  "solarized-light": "editor_theme.solarized-light",
+  "github-light": "editor_theme.github-light",
+};
+
 const LANGUAGES = [
   { value: "zh-CN", label: "简体中文" },
   { value: "en", label: "English" },
@@ -3920,7 +3932,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
               >
                 {EDITOR_THEME_IDS.map((id) => (
                   <option key={id} value={id}>
-                    {t(`editor_theme.${id}` as TranslationKey)}
+                    {t(EDITOR_THEME_LABEL_KEYS[id])}
                   </option>
                 ))}
               </select>
