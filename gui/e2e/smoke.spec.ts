@@ -94,3 +94,14 @@ test("切换编辑器独立主题不产生运行时错误", async ({ page }) => 
   await page.waitForTimeout(300);
   expect(errors, `切换编辑器主题后页面运行时错误:\n${errors.join("\n")}`).toEqual([]);
 });
+
+test("底部栏 Agent 模式芯片点击后展开下拉", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByText("SinoCode", { exact: true }).first()).toBeVisible({
+    timeout: 10_000,
+  });
+  await page.getByRole("button", { name: /模式:/ }).click();
+  await expect(page.getByText("编排", { exact: true })).toBeVisible({ timeout: 5_000 });
+  await page.getByText("编排", { exact: true }).click();
+  await expect(page.getByRole("button", { name: /模式: 编排/ })).toBeVisible();
+});

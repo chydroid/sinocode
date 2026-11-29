@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, cleanup, fireEvent } from "@testing-library/react";
 import StatusBar, { contextLevel, formatUsagePct, iterationLevel } from "./StatusBar";
 import { ThemeProvider } from "../contexts/ThemeContext";
+import { invoke } from "@tauri-apps/api/core";
 
 function renderWithTheme(ui: React.ReactElement) {
   return render(<ThemeProvider>{ui}</ThemeProvider>);
@@ -9,6 +10,7 @@ function renderWithTheme(ui: React.ReactElement) {
 
 describe("StatusBar", () => {
   beforeEach(() => {
+    vi.clearAllMocks();
     window.matchMedia = vi.fn().mockImplementation((query: string) => ({
       matches: false,
       media: query,
@@ -63,6 +65,22 @@ describe("StatusBar", () => {
   it("Agent 模式标签显式带「模式」前缀，不被误读成构建动作", () => {
     renderWithTheme(<StatusBar />);
     expect(screen.getByText("模式: 构建")).toBeInTheDocument();
+  });
+
+  it("点击模式芯片应展开模式下拉（构建/计划/编排/审查/调试）", () => {
+    renderWithTheme(<StatusBar />);
+    fireEvent.click(screen.getByText("模式: 构建"));
+    expect(screen.getByText("编排")).toBeInTheDocument();
+    expect(screen.getByText("审查")).toBeInTheDocument();
+  });
+
+  it("点击 ACT/PLAN 会把 plan_mode 持久化到后端", () => {
+    renderWithTheme(<StatusBar planMode={false} />);
+    fireEvent.click(screen.getByText("act"));
+    expect(invoke).toHaveBeenCalledWith("set_config", {
+      key: "plan_mode",
+      value: "true",
+    });
   });
 
   it("终端按钮切换状态并触发回调", () => {

@@ -117,6 +117,7 @@ export default function StatusBar({
   }>>([]);
   const isMountedRef = useRef(true);
   const modeHistorySeqRef = useRef(0);
+  const modePickerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -190,14 +191,17 @@ export default function StatusBar({
     }
   }, [showModePicker]);
 
-  // 点击外部关闭下拉框
+  // 点击外部关闭下拉框。必须排除下拉框自身：真实浏览器里打开它的那次点击
+  // 也会冒泡到 document，若直接无条件关闭，下拉刚展开就被同一次点击收掉
+  // （jsdom 的 effect 时序不同，单测看不出这个回归）。
   useEffect(() => {
     if (!showModePicker) return;
-    const handleClickOutside = () => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (modePickerRef.current?.contains(e.target as Node)) return;
       setShowModePicker(false);
     };
-    document.addEventListener('click', handleClickOutside);
-    return () => document.removeEventListener('click', handleClickOutside);
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
   }, [showModePicker]);
 
   // 切换 Plan/Act 模式并同步到后端配置（下一条消息生效）
@@ -245,7 +249,7 @@ export default function StatusBar({
         </button>
 
         {/* R15-F6: AgentMode 选择器 */}
-        <div className="relative">
+        <div className="relative" ref={modePickerRef}>
           <button
             onClick={() => { setShowModePicker(!showModePicker); }}
             className="flex items-center gap-1 px-2 py-0.5 rounded hover:bg-surface-hover transition-colors"
