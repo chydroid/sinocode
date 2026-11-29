@@ -537,6 +537,7 @@ struct MsgSigMemo {
 struct InputRowsMemo {
     input: String,
     mode: InputMode,
+    theme: crate::tui::theme::Theme,
     selection: Option<(usize, usize)>,
     rows: Vec<rows::CachedRow>,
 }

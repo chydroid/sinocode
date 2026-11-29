@@ -1206,6 +1206,33 @@ fn running_card_renders_streaming_output_tail() {
     assert!(text.contains("错误行"), "stderr 尾部应显示: {lines:?}");
 }
 
+/// 进行中徽标底色走主题 warn（浅色主题下不再黑字黄底刺眼），
+/// 与「思考中」徽标同源。
+#[test]
+fn running_card_badge_uses_theme_warn() {
+    let mut a = app();
+    a.messages.push(ChatMessage::assistant("带工具"));
+    let mut c = card("t0:0", 0);
+    c.name = "run_command".to_string();
+    a.tool_calls.push(c);
+    a.theme = super::theme::Theme::light();
+
+    // 直接断言卡片行构造：进行中徽标 span 的底色必须是主题 warn（渲染
+    // buffer 里 CJK 会被测试后端逐格拆开，文本断言不可靠）。
+    let card = &a.tool_calls[0];
+    let rows = super::render_card::card_rows(card, false, false, false, a.theme);
+    let badge = rows[0]
+        .spans
+        .iter()
+        .find(|s| s.text.as_ref().contains('●'))
+        .expect("进行中徽标 span");
+    assert_eq!(
+        badge.style.bg,
+        Some(super::theme::Theme::light().warn),
+        "进行中徽标底色应走主题 warn"
+    );
+}
+
 // ── 输入框光标：列号按显示宽度，不按字符数 ──
 
 #[test]
@@ -2608,19 +2635,24 @@ fn permission_cell_shows_mode_and_toggle_key() {
     assert_eq!(permission_cell("relaxed"), "RELAXED Shift+Tab切换");
 
     let faint = ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray);
+    let dark = super::theme::Theme::dark();
     assert_eq!(
-        permission_style("full", faint),
+        permission_style("full", faint, dark),
         ratatui::style::Style::default().fg(ratatui::style::Color::Red)
     );
     assert_eq!(
-        permission_style("recommended", faint),
-        ratatui::style::Style::default().fg(ratatui::style::Color::Rgb(128, 128, 0))
+        permission_style("recommended", faint, dark),
+        ratatui::style::Style::default().fg(dark.warn)
     );
     assert_eq!(
-        permission_style("relaxed", faint),
-        ratatui::style::Style::default().fg(ratatui::style::Color::Rgb(0, 128, 0))
+        permission_style("relaxed", faint, dark),
+        ratatui::style::Style::default().fg(dark.ok)
     );
-    assert_eq!(permission_style("strict", faint), faint, "严格模式颜色不变");
+    assert_eq!(
+        permission_style("strict", faint, dark),
+        faint,
+        "严格模式颜色不变"
+    );
 }
 
 // ── 上滚固定显示上一次用户输入 ──

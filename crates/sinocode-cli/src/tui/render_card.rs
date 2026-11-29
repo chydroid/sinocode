@@ -93,34 +93,40 @@ pub(super) fn card_rows(
     expanded: bool,
     focused: bool,
     diff_full: bool,
+    theme: Theme,
 ) -> Vec<CachedRow> {
     let focus_mark = if focused { "❯ " } else { "  " };
 
     // 进行中：无结果可展开，固定单行 + 流式输出尾部（命令类工具逐行产出）
     if !card.completed {
         let mut rows = vec![CachedRow::of(vec![
-            (Style::default().fg(Color::Cyan), focus_mark.to_string()),
             (
-                Style::default().fg(Color::Black).bg(Color::Yellow),
+                Style::default().fg(if focused {
+                    theme.code_number
+                } else {
+                    theme.muted
+                }),
+                focus_mark.to_string(),
+            ),
+            (
+                Style::default().fg(Color::Black).bg(theme.warn),
                 " ● ".to_string(),
             ),
             (
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
                 format!(" {} ", card.name),
             ),
             (
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme.muted),
                 format!("({})… 执行中", clip(&card.args_summary, ARGS_CLIP)),
             ),
         ])];
         // 流式输出尾部：stdout 灰、stderr 红，只画末尾若干行（有界）
         for (stream_type, line) in &card.output_tail {
             let style = if stream_type == "stderr" {
-                Style::default().fg(Color::Red)
+                Style::default().fg(theme.error)
             } else {
-                Style::default().fg(Color::DarkGray)
+                Style::default().fg(theme.muted)
             };
             rows.push(CachedRow::styled(style, format!("    {}", clip(line, 120))));
         }
@@ -130,30 +136,37 @@ pub(super) fn card_rows(
     // 状态徽标：不带背景块——带底色的方框会与相邻卡片上下连成一片，
     // 显得臃肿。改成 Claude 同款的纯色字形（绿✓/红✗），紧凑又规整。
     let (badge, badge_style) = if card.success {
-        (" ✓ ", Style::default().fg(Color::Green))
+        (" ✓ ", Style::default().fg(theme.ok))
     } else {
-        (" ✗ ", Style::default().fg(Color::Red))
+        (" ✗ ", Style::default().fg(theme.error))
     };
     let mut rows = Vec::new();
 
     // 头行：聚焦标 + 状态徽标 + 工具名 + 耗时 + 参数摘要
     let name_style = if focused {
         Style::default()
-            .fg(Color::Cyan)
+            .fg(theme.code_number)
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::Yellow)
+        Style::default().fg(theme.warn)
     };
     rows.push(CachedRow::of(vec![
-        (Style::default().fg(Color::Cyan), focus_mark.to_string()),
+        (
+            Style::default().fg(if focused {
+                theme.code_number
+            } else {
+                theme.muted
+            }),
+            focus_mark.to_string(),
+        ),
         (badge_style, badge.to_string()),
         (name_style, format!(" {} ", card.name)),
         (
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme.muted),
             format!("({}ms)", card.duration_ms),
         ),
         (
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme.muted),
             format!(" · {}", clip(&card.args_summary, ARGS_CLIP)),
         ),
     ]));
@@ -171,6 +184,7 @@ pub(super) fn card_rows(
         } else {
             DIFF_CLIP
         },
+        theme,
     );
     if has_diff {
         // diff 结束后空一行：+/- 内容与后续的参数行/结果正文/下一张卡片隔开
@@ -184,7 +198,7 @@ pub(super) fn card_rows(
     // 展开体：参数行 + 结果全文（diff 段已在上方着色渲染，正文里剥掉，
     // 否则同一份改动会在卡片里出现两遍）
     rows.push(CachedRow::styled(
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(theme.muted),
         format!("    参数: {}", textutil::strip_ansi(&card.args_summary)),
     ));
     // 统计行与 diff 段都已在卡片上方渲染过，正文里去掉避免重复
@@ -207,9 +221,9 @@ pub(super) fn card_rows(
         textutil::strip_ansi(&result_text)
     };
     let body_style = if card.success {
-        Style::default().fg(Color::White)
+        Style::default().fg(theme.text)
     } else {
-        Style::default().fg(Color::Red)
+        Style::default().fg(theme.error)
     };
     for text_line in text.lines() {
         rows.push(CachedRow::styled(body_style, format!("    {}", text_line)));
@@ -237,6 +251,7 @@ fn push_change_diff(
     rows: &mut Vec<CachedRow>,
     card: &super::ToolCallStatus,
     max_lines: usize,
+    theme: Theme,
 ) -> bool {
     if card.diff.is_empty() && card.diff_stats.is_none() {
         return false;
@@ -259,11 +274,9 @@ fn push_change_diff(
         "Update"
     };
     rows.push(CachedRow::of(vec![
-        (Style::default().fg(Color::DarkGray), " ⏺ ".to_string()),
+        (Style::default().fg(theme.muted), " ⏺ ".to_string()),
         (
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
             format!("{verb}({target})"),
         ),
     ]));
@@ -285,16 +298,16 @@ fn push_change_diff(
     // 一句话说清改动量（对齐截图里的 `⎿ Added 7 lines, removed 1 line`），
     // 数字着色区分方向，不再额外重复 `+N / -M`
     rows.push(CachedRow::of(vec![
-        (Style::default().fg(Color::DarkGray), " ⎿ ".to_string()),
+        (Style::default().fg(theme.muted), " ⎿ ".to_string()),
         (
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.ok).add_modifier(Modifier::BOLD),
             format!("新增 {added} 行"),
         ),
-        (Style::default().fg(Color::DarkGray), ", ".to_string()),
+        (Style::default().fg(theme.muted), ", ".to_string()),
         (
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme.error)
+                .add_modifier(Modifier::BOLD),
             format!("删除 {removed} 行"),
         ),
     ]));
@@ -362,10 +375,10 @@ fn push_change_diff(
                     .map(|n| format!("{n:>DIFF_NO_WIDTH$} "))
                     .unwrap_or_else(|| " ".repeat(DIFF_NO_WIDTH + 1));
                 rows.push(CachedRow::of(vec![
-                    (Style::default().fg(Color::DarkGray), no),
+                    (Style::default().fg(theme.muted), no),
                     (
                         Style::default()
-                            .fg(Color::Cyan)
+                            .fg(theme.code_number)
                             .add_modifier(Modifier::BOLD),
                         content,
                     ),
@@ -385,13 +398,13 @@ fn push_change_diff(
                     .unwrap_or_else(|| " ".repeat(DIFF_NO_WIDTH + 1));
                 let style = if muted {
                     Style::default()
-                        .fg(Color::DarkGray)
+                        .fg(theme.muted)
                         .add_modifier(Modifier::ITALIC)
                 } else {
-                    Style::default().fg(Color::Gray)
+                    Style::default().fg(theme.text)
                 };
                 rows.push(CachedRow::of(vec![
-                    (Style::default().fg(Color::DarkGray), no),
+                    (Style::default().fg(theme.muted), no),
                     // 6 空格与增删行标记列（" +    "）对齐，代码列上下不错位
                     (style, format!("      {content}")),
                 ]));
@@ -403,12 +416,12 @@ fn push_change_diff(
     if card.diff.len() > shown {
         rows.push(CachedRow::of(vec![
             (
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme.muted),
                 " ".repeat(DIFF_NO_WIDTH + 1),
             ),
             (
                 Style::default()
-                    .fg(Color::DarkGray)
+                    .fg(theme.muted)
                     .add_modifier(Modifier::ITALIC),
                 format!(
                     "      …（diff 共 {} 行，已截断显示前 {shown} 行，展开卡片看完整结果）",
@@ -460,7 +473,13 @@ mod tests {
 
     #[test]
     fn in_flight_card_is_a_single_line() {
-        let rows = card_rows(&card("run_command", "{}"), false, false, false);
+        let rows = card_rows(
+            &card("run_command", "{}"),
+            false,
+            false,
+            false,
+            Theme::dark(),
+        );
         assert_eq!(rows.len(), 1, "进行中只有一行");
         let text = text_of(&rows[0]);
         assert!(text.contains("run_command"), "实际: {text}");
@@ -475,7 +494,7 @@ mod tests {
         c.duration_ms = 123;
         c.result_full = "机密内容".to_string();
 
-        let rows = card_rows(&c, false, false, false);
+        let rows = card_rows(&c, false, false, false, Theme::dark());
         let text = text_of(&rows[0]);
         assert!(text.contains("✓"), "实际: {text}");
         assert!(text.contains("123ms"), "实际: {text}");
@@ -491,7 +510,7 @@ mod tests {
         c.success = true;
         c.result_full = "第一行\n第二行".to_string();
 
-        let rows = card_rows(&c, true, false, false);
+        let rows = card_rows(&c, true, false, false, Theme::dark());
         let joined: String = rows.iter().map(text_of).collect::<Vec<_>>().join("\n");
         assert!(
             joined.contains("第一行") && joined.contains("第二行"),
@@ -502,7 +521,7 @@ mod tests {
         let mut huge = card("run_command", "{}");
         huge.completed = true;
         huge.result_full = "x".repeat(RESULT_CLIP + 500);
-        let rows = card_rows(&huge, true, false, false);
+        let rows = card_rows(&huge, true, false, false, Theme::dark());
         let total: usize = rows.iter().map(|r| text_of(r).chars().count()).sum();
         assert!(
             total < RESULT_CLIP + 200,
@@ -525,7 +544,7 @@ mod tests {
         ];
         c.diff_stats = Some((1, 1));
 
-        let rows = card_rows(&c, true, false, false);
+        let rows = card_rows(&c, true, false, false, Theme::dark());
         let dark = super::super::theme::Theme::dark();
         use crate::tui::rows::CachedSpan;
         fn find_span<'a>(row: &'a CachedRow, text: &str) -> &'a CachedSpan {
@@ -573,7 +592,7 @@ mod tests {
         ];
         c.diff_stats = Some((1, 1));
 
-        let rows = card_rows(&c, true, false, false);
+        let rows = card_rows(&c, true, false, false, Theme::dark());
         let joined: String = rows.iter().map(text_of).collect::<Vec<_>>().join("\n");
         assert!(
             joined.contains("Update(/tmp/a.rs)"),
@@ -599,7 +618,7 @@ mod tests {
         ];
         c.diff_stats = Some((1, 1));
 
-        let rows = card_rows(&c, true, false, false);
+        let rows = card_rows(&c, true, false, false, Theme::dark());
         let added_row = rows
             .iter()
             .find(|r| text_of(r).contains("let y = 1;"))
@@ -646,7 +665,7 @@ mod tests {
         c.diff_stats = Some((1, 0));
 
         // 折叠态：diff 是卡片最后一段，末行必须是空行
-        let collapsed = card_rows(&c, false, false, false);
+        let collapsed = card_rows(&c, false, false, false, Theme::dark());
         assert!(
             text_of(collapsed.last().unwrap()).trim().is_empty(),
             "折叠态 diff 末尾应有空行: {:?}",
@@ -654,7 +673,7 @@ mod tests {
         );
 
         // 展开态：diff 与参数行之间也要隔开
-        let expanded = card_rows(&c, true, false, false);
+        let expanded = card_rows(&c, true, false, false, Theme::dark());
         let diff_end = expanded
             .iter()
             .position(|r| text_of(r).contains("hello"))
@@ -669,7 +688,7 @@ mod tests {
         let mut plain = card("read_file", r#"{"path":"a.txt"}"#);
         plain.completed = true;
         plain.success = true;
-        let collapsed_plain = card_rows(&plain, false, false, false);
+        let collapsed_plain = card_rows(&plain, false, false, false, Theme::dark());
         assert_eq!(
             collapsed_plain.len(),
             1,
@@ -695,7 +714,7 @@ mod tests {
             .collect();
 
         // 折叠态：只渲染前 DIFF_CLIP 行 + 截断提示
-        let rows = card_rows(&c, false, false, false);
+        let rows = card_rows(&c, false, false, false, Theme::dark());
         let joined: String = rows.iter().map(text_of).collect::<Vec<_>>().join("\n");
         assert!(
             joined.contains(&format!("diff 共 {} 行", DIFF_CLIP + 10)),
@@ -712,7 +731,7 @@ mod tests {
         );
 
         // 展开态：全量渲染，不再有「展开卡片看完整结果」的空话
-        let expanded_rows = card_rows(&c, true, false, false);
+        let expanded_rows = card_rows(&c, true, false, false, Theme::dark());
         let expanded_line_count = expanded_rows
             .iter()
             .map(text_of)
@@ -746,7 +765,7 @@ mod tests {
         ];
         c.diff_stats = Some((7, 1));
 
-        let rows = card_rows(&c, false, false, false);
+        let rows = card_rows(&c, false, false, false, Theme::dark());
         let joined: String = rows.iter().map(text_of).collect::<Vec<_>>().join("\n");
 
         assert!(
@@ -808,7 +827,7 @@ mod tests {
         let mut c = card("read_file", r#"{"path":"a.txt"}"#);
         c.completed = true;
         c.success = true;
-        let rows = card_rows(&c, false, false, false);
+        let rows = card_rows(&c, false, false, false, Theme::dark());
         assert_eq!(rows.len(), 1, "无变更时仍是一行摘要");
         assert!(!text_of(&rows[0]).contains("⎿"));
     }
@@ -825,7 +844,7 @@ mod tests {
         c.diff = vec![diff_line(Some(1), super::super::DiffLineType::Added, "a")];
         c.diff_stats = Some((1, 0));
 
-        let joined: String = card_rows(&c, false, false, false)
+        let joined: String = card_rows(&c, false, false, false, Theme::dark())
             .iter()
             .map(text_of)
             .collect::<Vec<_>>()
@@ -849,7 +868,7 @@ mod tests {
         ];
         c.diff_stats = Some((1, 1));
 
-        let rows = card_rows(&c, true, false, false);
+        let rows = card_rows(&c, true, false, false, Theme::dark());
         let texts: Vec<String> = rows.iter().map(text_of).collect();
         let raw_diff_rows = texts
             .iter()
@@ -869,8 +888,8 @@ mod tests {
         c.completed = true;
         c.success = false;
 
-        let plain = text_of(&card_rows(&c, false, false, false)[0]);
-        let focused = text_of(&card_rows(&c, false, true, false)[0]);
+        let plain = text_of(&card_rows(&c, false, false, false, Theme::dark())[0]);
+        let focused = text_of(&card_rows(&c, false, true, false, Theme::dark())[0]);
         assert!(plain.contains("✗"), "实际: {plain}");
         assert!(focused.starts_with("❯"), "聚焦标应在行首: {focused}");
         assert!(!plain.starts_with("❯"), "未聚焦不应有聚焦标: {plain}");

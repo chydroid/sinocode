@@ -10,6 +10,7 @@ use sinocode_tools::diff_view::parse_target_path;
 
 use super::component::Component;
 use super::*;
+use crate::tui::theme::{self, Theme};
 use ratatui::layout::Alignment;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -260,7 +261,7 @@ impl Component for TaskGraphPanel {
 fn render_task_graph_panel(f: &mut Frame, area: Rect, app: &App) {
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
+        .border_style(Style::default().fg(app.theme.border))
         .title(" 任务图 ");
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -334,13 +335,13 @@ pub(super) fn permission_cell(mode: &str) -> String {
 }
 
 /// 权限颜色：full 红、relaxed 深绿、recommended 深黄、strict 保持原深灰。
-/// 用 `Color::Dark*` 对应「深黄 / 深绿」；严格模式沿用原来的 faint 色不改动。
-pub(super) fn permission_style(mode: &str, strict_style: Style) -> Style {
+/// 颜色走主题语义字段（浅色主题下经 `light_fg_override` 统一压深），
+/// 不再写死 ANSI 深色 RGB。
+pub(super) fn permission_style(mode: &str, strict_style: Style, theme: Theme) -> Style {
     let color = match mode {
-        "full" => Some(Color::Red),
-        // ratatui 没有 DarkGreen/DarkYellow 变体，用 ANSI 深色的等价 RGB。
-        "relaxed" => Some(Color::Rgb(0, 128, 0)),
-        "recommended" => Some(Color::Rgb(128, 128, 0)),
+        "full" => Some(theme.error),
+        "relaxed" => Some(theme.ok),
+        "recommended" => Some(theme.warn),
         _ => None,
     };
     match color {
@@ -386,7 +387,7 @@ fn status_bar_cells(app: &App) -> Vec<BarCell> {
         BarCell::new(status_str, Style::default().fg(status_color), 12),
         BarCell::new(
             permission_cell(app.config.agent.permission_mode.as_str()),
-            permission_style(app.config.agent.permission_mode.as_str(), faint),
+            permission_style(app.config.agent.permission_mode.as_str(), faint, app.theme),
             11,
         ),
     ]
@@ -445,7 +446,10 @@ fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
     // 与固定信息抢位置只会让用户错过反馈。下次输入即被清除。
     if let Some(flash) = &app.status_flash {
         f.render_widget(
-            Paragraph::new(Line::from(Span::styled(format!(" ✓ {flash}"), faint))),
+            Paragraph::new(Line::from(Span::styled(
+                format!(" ✓ {flash}"),
+                Style::default().fg(app.theme.ok),
+            ))),
             area,
         );
         return;
@@ -778,7 +782,7 @@ fn render_welcome_splash(f: &mut Frame, area: Rect, app: &App) {
     }
 
     let accent = if app.theme == theme::Theme::light() {
-        Color::Rgb(13, 148, 136) // --accent，浅底下清晰
+        theme::LIGHT_CYAN
     } else {
         Color::Cyan
     };
@@ -1181,15 +1185,19 @@ fn input_logical_rows(app: &App) -> Vec<rows::CachedRow> {
     {
         let memo = app.input_rows_memo.borrow();
         if let Some(c) = memo.as_ref() {
-            if c.input == app.input && c.mode == app.input_mode && c.selection == selection {
+            if c.input == app.input
+                && c.mode == app.input_mode
+                && c.theme == app.theme
+                && c.selection == selection
+            {
                 return c.rows.clone();
             }
         }
     }
 
     let style = match app.input_mode {
-        InputMode::Normal => Style::default().fg(Color::DarkGray),
-        InputMode::Editing => Style::default().fg(Color::White),
+        InputMode::Normal => Style::default().fg(app.theme.muted),
+        InputMode::Editing => Style::default().fg(app.theme.text),
     };
     let label_style = Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM);
     let selection_owned = selection.map(|(s, e)| s..e);
@@ -1213,6 +1221,7 @@ fn input_logical_rows(app: &App) -> Vec<rows::CachedRow> {
         *memo = Some(super::InputRowsMemo {
             input: app.input.clone(),
             mode: app.input_mode,
+            theme: app.theme,
             selection,
             rows: out.clone(),
         });
@@ -1708,7 +1717,7 @@ fn render_session_picker(f: &mut Frame, area: Rect, app: &App) {
     let block = Block::bordered()
         .title(top)
         .title_bottom(hint)
-        .border_style(Style::default().fg(Color::Cyan))
+        .border_style(Style::default().fg(app.theme.border))
         .style(Style::default().bg(Color::Reset));
 
     let paragraph = Paragraph::new(lines).scroll((scroll_top, 0)).block(block);
@@ -1744,7 +1753,7 @@ fn clip_display_width(s: &str, max: u16) -> String {
 fn render_token_panel(f: &mut Frame, area: Rect, app: &App) {
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
+        .border_style(Style::default().fg(app.theme.border))
         .title(" Token 监控 ");
 
     let inner = block.inner(area);
@@ -1905,7 +1914,7 @@ fn render_diff_panel(f: &mut Frame, area: Rect, app: &App) {
         Some(_) => {
             let block = Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan))
+                .border_style(Style::default().fg(app.theme.border))
                 .title(" Diff 预览 ");
             let inner = block.inner(area);
             f.render_widget(block, area);
@@ -1931,7 +1940,7 @@ fn render_diff_panel(f: &mut Frame, area: Rect, app: &App) {
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
+        .border_style(Style::default().fg(app.theme.border))
         .title(title);
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -2049,6 +2058,10 @@ fn render_completion_menu(f: &mut Frame, input_view: InputView, app: &App) {
     let rows = total.min(MENU_MAX_ROWS).min(rect.y as usize).max(1) as u16;
     let y = rect.y - rows;
     let area = Rect::new(rect.x, y, rect.width, rows);
+    // 细底线画在候选区**上方**一整行（`y-1`），既不占候选行也不靠 Clear
+    // 把边框擦掉；`y` 恒 ≥1（`rows ≤ rect.y`），不会越界。浅色画布上给
+    // 浮层一条收边，深色下与对话区顶线同色，选中行反色仍是主层次。
+    let underline = Rect::new(rect.x, y - 1, rect.width, 1);
 
     // 滚动窗口：选中项始终可见（与 Paragraph::scroll 的行口径一致）
     let visible = rows as usize;
@@ -2066,7 +2079,7 @@ fn render_completion_menu(f: &mut Frame, input_view: InputView, app: &App) {
         let idx = start + i;
         let selected = idx == session.index;
         let mut spans: Vec<Span> = Vec::new();
-        let mut style = Style::default().fg(Color::White);
+        let mut style = Style::default().fg(app.theme.text);
         if selected {
             style = style.add_modifier(Modifier::REVERSED);
         }
@@ -2089,10 +2102,10 @@ fn render_completion_menu(f: &mut Frame, input_view: InputView, app: &App) {
                 desc,
                 if selected {
                     Style::default()
-                        .fg(Color::White)
+                        .fg(app.theme.text)
                         .add_modifier(Modifier::REVERSED)
                 } else {
-                    Style::default().fg(Color::DarkGray)
+                    Style::default().fg(app.theme.muted)
                 },
             ));
         }
@@ -2100,13 +2113,18 @@ fn render_completion_menu(f: &mut Frame, input_view: InputView, app: &App) {
             spans.push(Span::styled(
                 indicator,
                 Style::default()
-                    .fg(Color::White)
+                    .fg(app.theme.text)
                     .add_modifier(Modifier::REVERSED),
             ));
         }
         lines.push(Line::from(spans));
     }
 
+    f.render_widget(
+        Paragraph::new("─".repeat(rect.width as usize))
+            .style(Style::default().fg(app.theme.border)),
+        underline,
+    );
     f.render_widget(Clear, area);
     f.render_widget(Paragraph::new(lines), area);
 }
@@ -2164,7 +2182,7 @@ fn render_model_picker(f: &mut Frame, area: Rect, app: &App) {
     let block = Block::default()
         .borders(Borders::ALL)
         .title(" 选择模型（↑↓/数字，Enter 切换，Esc 取消） ")
-        .style(Style::default().fg(Color::Cyan));
+        .style(Style::default().fg(app.theme.border));
     let inner = block.inner(picker_box);
     f.render_widget(Clear, picker_box);
     f.render_widget(block, picker_box);
@@ -2225,7 +2243,7 @@ fn render_search_overlay(f: &mut Frame, area: Rect, app: &App) {
     let block = Block::default()
         .borders(Borders::ALL)
         .title(" 搜索（实时） ")
-        .style(Style::default().fg(Color::Cyan));
+        .style(Style::default().fg(app.theme.border));
     let inner = block.inner(box_area);
     f.render_widget(Clear, box_area);
     f.render_widget(block, box_area);
@@ -2244,7 +2262,7 @@ fn render_session_tree(f: &mut Frame, area: Rect, app: &App) {
     let block = Block::default()
         .borders(Borders::ALL)
         .title(" 会话树（输入即搜索） ")
-        .style(Style::default().fg(Color::Cyan));
+        .style(Style::default().fg(app.theme.border));
     let inner = block.inner(area);
     f.render_widget(Clear, area);
     f.render_widget(block, area);

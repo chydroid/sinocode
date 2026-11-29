@@ -1,5 +1,13 @@
 ## [1.0.607] — 2026-11-28
 
+### 改进：TUI 视觉一致性 / 可读性 / 精致度（P1–P4）
+
+- **P1 视觉一致性**：进行中工具卡徽标底色由写死 `Color::Yellow` 改为 `theme.warn`；卡片头行/参数/结果/diff 统计等 30 余处 `Color::*` 字面量改走 `Theme` 语义字段（`muted`/`text`/`ok`/`error`/`warn`/`code_number`），浅色主题下经 `light_fg_override` 统一压深，不再出现「黑字黄底刺眼」「深绿深黄 Rgb 不成体系」。状态栏权限段 `permission_style` 由硬编码 `Rgb(0,128,0)/(128,128,0)` 改为 `theme.ok/warn`，并新增 `theme` 参数。
+- **P2 信息密度**：补全下拉浮层顶部加一条 `theme.border` 细底线（画在候选区上方 `y-1`，不占候选行、不靠 `Clear` 擦除），浅色画布上浮层有收边、深色下与对话区顶线同色。
+- **P3 模态与窄终端**：会话选择器 / Token 面板 / Diff 面板 / 模型选择器 / 搜索条 / 会话树 / 任务图面板的边框统一由 `Color::Cyan` 改为 `theme.border`；欢迎页浅色 accent 由写死 `Rgb(13,148,136)` 收敛到 `theme::LIGHT_CYAN`；输入框普通态/编辑态文字改走 `theme.muted`/`theme.text`，普通态不再与状态栏次要文字同色而「消失」。
+- **P4 状态反馈**：状态栏 `status_flash`（「已复制」等）由 `DarkGray` 改为 `theme.ok`，反馈更明确；`InputRowsMemo` 缓存 key 增加 `theme` 字段，避免切主题后命中旧投影。
+- **验证**：`cargo check -p sinocode-cli --bin sinocode`、`cargo test -p sinocode-cli --bin sinocode`（603 通过 / 1 ignored）、`cargo clippy -p sinocode-cli --all-targets -D warnings`（零告警）、`rustfmt --check`、`check-wiring.ps1`（139 契约 0 失败）均通过。新增 `running_card_badge_uses_theme_warn` 断言徽标底色走主题。
+
 ### 新增：编辑器独立主题（6 套 + 跟随 GUI）
 
 - 新增 `utils/editorThemes.ts` 定义 6 套 Monaco 主题：One Dark、GitHub Dark、

@@ -256,7 +256,13 @@ pub(super) fn build_live_tail(app: &App, width: usize) -> Vec<CachedRow> {
     // 之后由 ToolCallStart 创建，这里先给出「正在生成工具调用」的形态。
     for tc in &app.stream_tool_preview {
         if !tc.name.is_empty() {
-            lines.extend(render_card::card_rows(tc, false, false, app.diff_full));
+            lines.extend(render_card::card_rows(
+                tc,
+                false,
+                false,
+                app.diff_full,
+                app.theme,
+            ));
         }
     }
 
@@ -608,6 +614,7 @@ fn push_message_rows(
                         expanded,
                         focused,
                         app.diff_full,
+                        app.theme,
                     ));
                 }
             }

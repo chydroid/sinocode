@@ -15,16 +15,16 @@ use ratatui::style::{Color, Style};
 // （Solarized light 的 #FDF6E3，不刺眼），前景全部换成在浅底上可读的
 // 深色系；渲染层还有大量为深底写死的颜色字面量，由
 // [`light_fg_override`] / [`light_bg_override`] 在整帧落盘前集中兜底。
-const LIGHT_BG: Color = Color::Rgb(253, 246, 227);
-const LIGHT_TEXT: Color = Color::Rgb(32, 34, 38);
-const LIGHT_MUTED: Color = Color::Rgb(110, 112, 116);
-const LIGHT_BLUE: Color = Color::Rgb(38, 90, 180);
-const LIGHT_CYAN: Color = Color::Rgb(0, 110, 120);
-const LIGHT_GREEN: Color = Color::Rgb(20, 110, 50);
-const LIGHT_RED: Color = Color::Rgb(175, 30, 30);
-const LIGHT_AMBER: Color = Color::Rgb(140, 100, 0);
-const LIGHT_MAGENTA: Color = Color::Rgb(150, 40, 140);
-const LIGHT_BORDER: Color = Color::Rgb(170, 170, 170);
+pub(super) const LIGHT_BG: Color = Color::Rgb(253, 246, 227);
+pub(super) const LIGHT_TEXT: Color = Color::Rgb(32, 34, 38);
+pub(super) const LIGHT_MUTED: Color = Color::Rgb(110, 112, 116);
+pub(super) const LIGHT_BLUE: Color = Color::Rgb(38, 90, 180);
+pub(super) const LIGHT_CYAN: Color = Color::Rgb(0, 110, 120);
+pub(super) const LIGHT_GREEN: Color = Color::Rgb(20, 110, 50);
+pub(super) const LIGHT_RED: Color = Color::Rgb(175, 30, 30);
+pub(super) const LIGHT_AMBER: Color = Color::Rgb(140, 100, 0);
+pub(super) const LIGHT_MAGENTA: Color = Color::Rgb(150, 40, 140);
+pub(super) const LIGHT_BORDER: Color = Color::Rgb(170, 170, 170);
 
 /// TUI 语义配色表
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
