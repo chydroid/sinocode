@@ -74,7 +74,6 @@ export const HOTKEY_ACTIONS: HotkeyAction[] = [
   { id: "search.symbols", group: "navigation", label: "工作区符号", default: "Ctrl+T" },
   { id: "search.replace", group: "navigation", label: "在文件中替换", default: "Ctrl+H" },
   { id: "sidenav.filetree", group: "navigation", label: "文件树", default: "Ctrl+B" },
-  { id: "terminal.toggle", group: "navigation", label: "终端", default: "Ctrl+`" },
   // ── 聊天 ──
   {
     id: "chat.toggleProcess",
@@ -104,6 +103,13 @@ export const HOTKEY_ACTIONS: HotkeyAction[] = [
     default: null,
   },
   // ── 终端 ──
+  {
+    id: "terminal.toggle",
+    group: "terminal",
+    label: "终端",
+    default: "Ctrl+`",
+    note: "打开/关闭终端（同一快捷键切换）",
+  },
   {
     id: "terminal.copy",
     group: "terminal",

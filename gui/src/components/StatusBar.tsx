@@ -252,7 +252,8 @@ export default function StatusBar({
             title="Agent 模式（影响工具白名单）"
           >
             <FiCpu className="w-3 h-3" />
-            <span>{MODE_LABELS[agentMode]}</span>
+            {/* 显式写「模式」，避免被误读成「编译/构建」动作按钮 */}
+            <span>模式: {MODE_LABELS[agentMode]}</span>
           </button>
           {showModePicker && (
             <div className="absolute bottom-full left-0 mb-1.5 bg-surface/95 backdrop-blur border border-border rounded-lg shadow-floating z-50 min-w-[120px] py-1">
@@ -294,6 +295,23 @@ export default function StatusBar({
             </div>
           )}
         </div>
+
+        {/* 终端切换（放在 Agent 模式右侧，与模式切换相邻） */}
+        {onToggleTerminal && (
+          <button
+            onClick={onToggleTerminal}
+            className={`flex items-center gap-1 px-2 py-0.5 rounded-md transition-colors ${
+              terminalOpen
+                ? "bg-accent/15 text-accent"
+                : "hover:bg-surface-hover"
+            }`}
+            title="切换终端 (Ctrl+`)"
+            aria-pressed={terminalOpen}
+          >
+            <FiTerminal className="w-3 h-3" />
+            <span>终端</span>
+          </button>
+        )}
 
         {/* 当前模型（已在聊天框底部显示，此处移除避免重复） */}
       </div>
@@ -372,23 +390,6 @@ export default function StatusBar({
             </span>
           );
         })()}
-
-        {/* 终端切换按钮 */}
-        {onToggleTerminal && (
-          <button
-            onClick={onToggleTerminal}
-            className={`flex items-center gap-1 px-2 py-0.5 rounded-md transition-colors ${
-              terminalOpen
-                ? "bg-accent/15 text-accent"
-                : "hover:bg-surface-hover"
-            }`}
-            title="切换终端 (Ctrl+`)"
-            aria-pressed={terminalOpen}
-          >
-            <FiTerminal className="w-3 h-3" />
-            <span>终端</span>
-          </button>
-        )}
 
         {/* 主题切换按钮 */}
         <button

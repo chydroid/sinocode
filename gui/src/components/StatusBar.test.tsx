@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, cleanup } from "@testing-library/react";
+import { render, screen, cleanup, fireEvent } from "@testing-library/react";
 import StatusBar, { contextLevel, formatUsagePct, iterationLevel } from "./StatusBar";
 import { ThemeProvider } from "../contexts/ThemeContext";
 
@@ -58,6 +58,22 @@ describe("StatusBar", () => {
   it("planMode=true 时显示 plan 模式", () => {
     renderWithTheme(<StatusBar planMode={true} />);
     expect(screen.getByText("plan")).toBeInTheDocument();
+  });
+
+  it("Agent 模式标签显式带「模式」前缀，不被误读成构建动作", () => {
+    renderWithTheme(<StatusBar />);
+    expect(screen.getByText("模式: 构建")).toBeInTheDocument();
+  });
+
+  it("终端按钮切换状态并触发回调", () => {
+    const onToggleTerminal = vi.fn();
+    renderWithTheme(
+      <StatusBar terminalOpen={false} onToggleTerminal={onToggleTerminal} />
+    );
+    const btn = screen.getByRole("button", { name: "终端" });
+    expect(btn).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(btn);
+    expect(onToggleTerminal).toHaveBeenCalledTimes(1);
   });
 
   describe("Ctx 分级：>60% 深黄，>80% 红", () => {

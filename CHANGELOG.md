@@ -1,5 +1,15 @@
 ## [Unreleased] — 2026-11-29
 
+### GUI 底部栏：确认模式开关、澄清「构建」、终端按钮与快捷键
+
+- **ACT/PLAN 开关确认有效**（`StatusBar.tsx:204-215`、`gui/src-tauri/src/commands/config.rs:1330-1343`）：点击会持久化 `plan_mode` 并同步执行器上下文，影响下一条消息的计划约束与工具放行，不是纯视觉标签。
+- **「构建」不是构建按钮，予以澄清而非删除**（`StatusBar.tsx:247-256`）：它是 AgentMode（构建/计划/编排/审查/调试）模式选择器，点击展开下拉，`mode_set` 会改工具白名单与模式提示词（内核 `agent_mode.rs`）。为避免再被误读成编译动作，状态栏标签显式写成「模式: 构建」。
+- **终端按钮移到 Agent 模式右侧**（`StatusBar.tsx`、`Layout.tsx`）：原来在状态栏最右侧，现与模式切换相邻；点击仍 `toggle` 底部终端面板。
+- **终端输入草稿只留内存**（`Layout.tsx`、`Terminal.tsx`）：草稿提升到常驻 Layout 的 state，关闭面板后 Terminal 卸载但草稿仍在，重开原样恢复；不写 localStorage、不进 layoutPrefs，App 重启后不保留。
+- **终端快捷键可双向切换并纠正分类**（`hotkeys.ts`、`useHotkeys.ts`、`Layout.tsx`）：`Ctrl+\`` 改由 `useHotkeys` 的 `terminal.toggle` handler 在 capture 阶段处理，终端 textarea 自动聚焦时也能按下关闭；删除硬编码分支避免双触发。`terminal.toggle` 从「搜索导航」移到「终端」分类第一项。
+
+验证：新增 4 个回归用例（终端分类首位 / 草稿跨卸载重挂保留且不写盘 / 终端按钮回调 / Ctrl+` 在 TEXTAREA 内触发 handler）；GUI typecheck 干净、`npm run test`、`npm run test:e2e` 通过。
+
 ### 修复：子代理批次结束后任务图/工具卡片仍显示 in-progress
 
 根因：异步批次的 `ToolCallFinished` 若丢失或落在 GUI 事件收集窗口（`chat.rs:1469-1512`，仅 2 秒）之外，聊天里 `run_subagents_parallel` 卡片就永远停在 `running`；`subagent_step` 记下的「当前动作」在完成后从不清空（`chatTransformers.ts:1332`）。任务图面板又用全局 `get_last_session_id` 而非当前标签页会话（`TaskGraphPanel.tsx:103`），切换会话后可能显示上一次会话的未收口节点。后端侧节点终态只在批次 future 内部写，future 被取消时没有兜底（`heuristics.rs` 的 `BatchFinalizer::drop` 原样返回）。

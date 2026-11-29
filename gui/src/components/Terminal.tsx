@@ -5,9 +5,12 @@ import { useTerminal } from "../hooks/useTerminal";
 
 interface TerminalProps {
   onClose: () => void;
+  /** 终端输入草稿（由 Layout 在内存中持有，关闭面板后重开仍保留） */
+  input: string;
+  onInputChange: (value: string) => void;
 }
 
-export default function Terminal({ onClose }: TerminalProps) {
+export default function Terminal({ onClose, input, onInputChange }: TerminalProps) {
   // R14-F3: 移除多标签 UI（原实现所有标签共享同一 useTerminal 实例，
   // 切换标签时输出/历史/运行状态不会隔离，造成用户困惑）
   const [appVersion, setAppVersion] = useState("...");
@@ -22,7 +25,6 @@ export default function Terminal({ onClose }: TerminalProps) {
   const { outputs, isRunning, executeCommand, clearOutputs, navigateHistory } =
     useTerminal();
 
-  const [input, setInput] = useState("");
   const outputRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -42,9 +44,9 @@ export default function Terminal({ onClose }: TerminalProps) {
   const handleSubmit = useCallback(() => {
     const cmd = input.trim();
     if (!cmd || isRunning) return;
-    setInput("");
+    onInputChange("");
     executeCommand(cmd);
-  }, [input, isRunning, executeCommand]);
+  }, [input, isRunning, executeCommand, onInputChange]);
 
   // 键盘事件处理
   const handleKeyDown = useCallback(
@@ -60,7 +62,7 @@ export default function Terminal({ onClose }: TerminalProps) {
       if (e.key === "c" && e.ctrlKey) {
         e.preventDefault();
         if (isRunning) {
-          setInput("");
+          onInputChange("");
         }
         return;
       }
@@ -76,7 +78,7 @@ export default function Terminal({ onClose }: TerminalProps) {
       if (e.key === "ArrowUp" && e.currentTarget.selectionStart === 0) {
         e.preventDefault();
         const prev = navigateHistory("up");
-        if (prev !== null) setInput(prev);
+        if (prev !== null) onInputChange(prev);
         return;
       }
 
@@ -84,11 +86,11 @@ export default function Terminal({ onClose }: TerminalProps) {
       if (e.key === "ArrowDown" && e.currentTarget.selectionStart === input.length) {
         e.preventDefault();
         const next = navigateHistory("down");
-        if (next !== null) setInput(next);
+        if (next !== null) onInputChange(next);
         return;
       }
     },
-    [handleSubmit, isRunning, clearOutputs, navigateHistory, input.length]
+    [handleSubmit, isRunning, clearOutputs, navigateHistory, input.length, onInputChange]
   );
 
   return (
@@ -187,7 +189,7 @@ export default function Terminal({ onClose }: TerminalProps) {
         <textarea
           ref={inputRef}
           value={input}
-          onChange={(e) => setInput(e.target.value)}
+          onChange={(e) => onInputChange(e.target.value)}
           onKeyDown={handleKeyDown}
           disabled={isRunning}
           rows={3}

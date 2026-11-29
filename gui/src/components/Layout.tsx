@@ -82,6 +82,10 @@ export default function Layout() {
   const [diffViewerVisible, setDiffViewerVisible] = useState(false);
   // 底部面板状态（终端 / 问题）
   const [bottomPanel, setBottomPanel] = useState<"terminal" | "problems" | null>(null);
+  // 终端输入草稿：只存在于本组件内存。面板关闭时 Terminal 会卸载，但草稿留在
+  // Layout 中，重新打开时原样恢复；不写 localStorage / 不进 layoutPrefs，
+  // 因此 App 重启后不会保留（用户明确要求）。
+  const [terminalInput, setTerminalInput] = useState("");
   const [terminalHeight, setTerminalHeight] = useState(() =>
     clampPref(savedLayout.terminalHeight, 100, Number.MAX_SAFE_INTEGER, TERMINAL_DEFAULT_HEIGHT)
   );
@@ -109,9 +113,18 @@ export default function Layout() {
   }, [fileTreeCollapsed, fileTreeWidth, chatPanelWidth, rightPanelCollapsed, terminalHeight]);
 
   // 全局快捷键分发器：把按键命中 action 时派发的 sinocode:* 事件消费掉。
-  // 增量层：未接管的动作仍走原硬编码监听（下方 useEffect），本 hook 只负责
-  // 「自定义键位改绑后仍能触发」，默认键位不在此重复注册（避免双触发）。
-  useHotkeys({ withDefaults: false, onAction: () => {} });
+  // 增量层：未接管的动作仍走原硬编码监听（下方 useEffect）。
+  // terminal.toggle 单独交给本 hook：它在 capture 阶段允许 Ctrl+ 在输入框内触发，
+  // 这样终端 textarea 自动聚焦时同一个键既能打开也能关闭（硬编码监听在输入框
+  // 守卫之后，之前关不掉）。handler 优先于内置默认动作，不会双触发。
+  useHotkeys({
+    withDefaults: false,
+    onAction: () => {},
+    handlers: {
+      "terminal.toggle": () =>
+        window.dispatchEvent(new CustomEvent("sinocode:toggle-terminal")),
+    },
+  });
 
   // Agent 状态（单一实例，与 ChatPanel 共享，避免双实例状态不同步）
   const agent = useAgent();
@@ -705,11 +718,8 @@ export default function Layout() {
         e.preventDefault();
         setFileTreeCollapsed((prev) => !prev);
       }
-      // Ctrl+` - 切换终端
-      if (e.ctrlKey && e.key === "`") {
-        e.preventDefault();
-        setBottomPanel((prev) => (prev === "terminal" ? null : "terminal"));
-      }
+      // Ctrl+` - 切换终端：已交给 useHotkeys 的 terminal.toggle handler 处理，
+      // 此处不再重复，避免同一次按键触发两次开关。
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
@@ -1129,7 +1139,11 @@ export default function Layout() {
                   {/* 面板内容 */}
                   <div className="flex-1 overflow-hidden">
                     {bottomPanel === "terminal" ? (
-                      <Terminal onClose={() => setBottomPanel(null)} />
+                      <Terminal
+                        onClose={() => setBottomPanel(null)}
+                        input={terminalInput}
+                        onInputChange={setTerminalInput}
+                      />
                     ) : (
                       <ProblemsPanel
                         diagnostics={diagnostics}
