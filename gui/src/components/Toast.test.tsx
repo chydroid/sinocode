@@ -10,12 +10,14 @@ import {
   getToastHistory,
   setToastTaskProgress,
 } from "./Toast";
+import { resetChatAreaTopForTest, setChatAreaTop } from "../utils/chatAnchor";
 
 describe("Toast", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     clearToastHistory();
     setToastTaskProgress(null);
+    resetChatAreaTopForTest();
   });
 
   afterEach(() => {
@@ -318,8 +320,11 @@ describe("Toast", () => {
     // 默认不展开完整清单
     expect(screen.queryByTestId("task-steps-list")).not.toBeInTheDocument();
 
-    // 悬停 toast 条：展开完整步骤，文本可选中复制
+    // 悬停 toast 条：停留满 100ms 才展开完整步骤（hover-intent），文本可选中复制
     fireEvent.mouseEnter(region);
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
     const list = screen.getByTestId("task-steps-list");
     expect(list).toHaveTextContent("读取文件");
     expect(list).toHaveTextContent("修改代码");
@@ -339,6 +344,63 @@ describe("Toast", () => {
     expect(screen.queryByTestId("task-steps-list")).not.toBeInTheDocument();
   });
 
+  it("悬停不足 100ms 不展开（鼠标路过/想点关闭按钮时不弹整份清单）", () => {
+    render(<ToastContainer />);
+    act(() => {
+      setToastTaskProgress({
+        steps: ["读取文件", "修改代码", "运行测试"],
+        current: 1,
+        running: true,
+      });
+    });
+
+    const region = screen.getByTestId("toast-task-progress-region");
+    fireEvent.mouseEnter(region);
+    // 99ms 时还不该展开
+    act(() => {
+      vi.advanceTimersByTime(99);
+    });
+    expect(screen.queryByTestId("task-steps-list")).not.toBeInTheDocument();
+
+    // 未满就移出：待展开必须被撤销，之后即使时间过去也一次都不出现
+    fireEvent.mouseLeave(region);
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(screen.queryByTestId("task-steps-list")).not.toBeInTheDocument();
+  });
+
+  it("展开后收起等待期内重新进入，不需要再等 100ms", () => {
+    // 已展开的状态下移进移出（例如在清单里选文字）应保持展开，不该重新计入延迟
+    render(<ToastContainer />);
+    act(() => {
+      setToastTaskProgress({
+        steps: ["步骤一", "步骤二"],
+        current: 1,
+        running: false,
+      });
+    });
+
+    const region = screen.getByTestId("toast-task-progress-region");
+    fireEvent.mouseEnter(region);
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
+    expect(screen.getByTestId("task-steps-list")).toBeInTheDocument();
+
+    fireEvent.mouseLeave(region);
+    act(() => {
+      vi.advanceTimersByTime(600);
+    });
+    // 重新进入：取消隐藏定时器，且无需再等展开延迟（立刻仍可见）
+    fireEvent.mouseEnter(region);
+    expect(screen.getByTestId("task-steps-list")).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(600);
+    });
+    expect(screen.getByTestId("task-steps-list")).toBeInTheDocument();
+  });
+
   it("移出后 1 秒内重新进入会取消收起", () => {
     render(<ToastContainer />);
     act(() => {
@@ -351,6 +413,9 @@ describe("Toast", () => {
 
     const region = screen.getByTestId("toast-task-progress-region");
     fireEvent.mouseEnter(region);
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
     expect(screen.getByTestId("task-steps-list")).toBeInTheDocument();
 
     fireEvent.mouseLeave(region);
@@ -363,5 +428,58 @@ describe("Toast", () => {
       vi.advanceTimersByTime(600);
     });
     expect(screen.getByTestId("task-steps-list")).toBeInTheDocument();
+  });
+
+  // ── TODO 条的位置与图层（用户反馈：位置跑高 / 打开仪表盘后被压住）──
+
+  it("TODO 条顶边贴齐聊天内容区上边缘，不会高过它", () => {
+    resetChatAreaTopForTest();
+    render(<ToastContainer />);
+    act(() => {
+      setToastTaskProgress({ steps: ["第一步", "第二步"], current: 1, running: true });
+      // ChatPanel 实测：标题栏 44 + 标签行 34 + 对话名行 44 = 122
+      setChatAreaTop(122);
+    });
+
+    const region = screen.getByTestId("toast-task-progress-region");
+    // 容器钉在标题栏下方 48px；卡片偏移必须正好是 122 - 48 = 74px，
+    // 这样卡片顶边（48 + 74 = 122）才是聊天区上边缘。
+    expect(region.style.marginTop).toBe("74px");
+  });
+
+  it("锚点变高（如出现回放进度条）时卡片跟着下移，不留旧值", () => {
+    resetChatAreaTopForTest();
+    render(<ToastContainer />);
+    act(() => {
+      setToastTaskProgress({ steps: ["第一步"], current: 0, running: true });
+      setChatAreaTop(162);
+    });
+    expect(screen.getByTestId("toast-task-progress-region").style.marginTop).toBe("114px");
+
+    act(() => {
+      setChatAreaTop(122);
+    });
+    expect(screen.getByTestId("toast-task-progress-region").style.marginTop).toBe("74px");
+  });
+
+  it("锚点缺失时退回 96px（与 v1.0.517 行为一致，不做惊喜式跳动）", () => {
+    resetChatAreaTopForTest();
+    render(<ToastContainer />);
+    act(() => {
+      setToastTaskProgress({ steps: ["第一步"], current: 0, running: true });
+    });
+    // 96 - 48 = 48
+    expect(screen.getByTestId("toast-task-progress-region").style.marginTop).toBe("48px");
+  });
+
+  it("TODO 条单独占一层，层级高于标题栏下拉菜单与面板弹层", () => {
+    render(<ToastContainer />);
+    act(() => {
+      setToastTaskProgress({ steps: ["第一步"], current: 0, running: true });
+    });
+    // 标题栏「工具 / 帮助」菜单与右侧面板弹层都是 z-[60]，卡片必须在其上，
+    // 否则菜单展开时会被卡片压住（v1.0.529 的回归）。
+    const layer = screen.getByTestId("toast-task-progress").parentElement?.parentElement;
+    expect(layer?.className).toContain("z-[80]");
   });
 });

@@ -61,6 +61,7 @@ pub(crate) mod engine_adapter;
 // core 引擎（不再是第二套实现）。仅测试构建可见。
 #[cfg(test)]
 pub(crate) use engine_adapter::run_agent_loop;
+mod input_draft;
 pub(crate) mod keymap;
 mod local_command;
 mod render;
@@ -751,6 +752,14 @@ pub struct App {
     /// 是否把历史写盘（测试置 false：避免污染真实用户的 tui_history.json）
     history_persist: bool,
 
+    // ── 未发送输入草稿（跨进程重启保留）──
+    /// 草稿落盘位置；None 表示禁用（测试：不碰真实用户目录）
+    draft_path: Option<std::path::PathBuf>,
+    /// 上次落盘的时间（周期节流：变化后至少隔 [`input_draft::DRAFT_FLUSH_INTERVAL`] 再写）
+    draft_flushed_at: std::time::Instant,
+    /// 上次落盘时的草稿原文（内容没变就不重复写盘，方向键/滚轮触发的脏标记零成本）
+    draft_saved_text: String,
+
     // ── Tab 补全 ──
     /// 当前补全会话（Tab 循环切换；输入变化即失效）
     completion: Option<complete::Completion>,
@@ -1181,6 +1190,9 @@ impl App {
             history_index: None,
             history_draft: String::new(),
             history_persist: true,
+            draft_path: input_draft::input_draft_path(),
+            draft_flushed_at: std::time::Instant::now(),
+            draft_saved_text: String::new(),
             completion: None,
             at_pool_cache: std::cell::RefCell::new(None),
             input_rows_memo: std::cell::RefCell::new(None),
@@ -1496,9 +1508,7 @@ impl App {
         // 斜杠命令拦截：本地处理，绝不把 "/xxx" 当普通文本发给模型
         if expanded.trim_start().starts_with('/') {
             let quit = !self.handle_tui_slash(expanded.trim(), &tx);
-            self.clear_input_selection();
-            self.input.clear();
-            self.cursor_position = 0;
+            self.clear_input_after_send();
             if quit {
                 self.quit_requested = true;
             }
@@ -1508,17 +1518,13 @@ impl App {
         // 与斜杠命令同理——绝不把 "!xxx" 当普通文本发给模型（模型只会
         // 把它读成一句带感叹号的请求，而不是「请在本机跑这条命令」）。
         if let Some(cmd) = local_command::parse_local_command(&expanded) {
-            self.clear_input_selection();
-            self.input.clear();
-            self.cursor_position = 0;
+            self.clear_input_after_send();
             self.remember_history(expanded.trim());
             self.run_bang_command(cmd, tx);
             return;
         }
         let text = expanded.trim().to_string();
-        self.clear_input_selection();
-        self.input.clear();
-        self.cursor_position = 0;
+        self.clear_input_after_send();
         self.submit_message(text, true, tx);
     }
 
@@ -1552,9 +1558,7 @@ impl App {
             return;
         }
 
-        self.clear_input_selection();
-        self.input.clear();
-        self.cursor_position = 0;
+        self.clear_input_after_send();
         self.remember_history(&text);
 
         // 会话 ID 缺失时 core 的迭代边界不会消费队列（与旧行为一致：无会话
@@ -2478,6 +2482,95 @@ impl App {
     /// 滚轮加速的单调时钟（毫秒）
     fn wheel_ms(&self) -> u64 {
         self.wheel_clock.elapsed().as_millis() as u64
+    }
+
+    // ── 未发送输入草稿（跨进程重启保留）──
+    //
+    // 输入历史只记「发出去过」的消息；还没发的那半句只活在 `input` 里，进程一
+    // 退就没了（用户反馈「任务还没执行就重启，输入内容消失」）。这里给输入框
+    // 单独做一份草稿落盘：主循环按 [`input_draft::DRAFT_FLUSH_INTERVAL`] 检查一次，
+    // 内容与上次落盘不同才写，退出/发送时立即落盘或清除。
+    //
+    // 为什么不在每个「改动 input」的地方埋脏标记：这类调用点有十来处
+    // （插入/粘贴/删除/撤销/历史还原/补全应用/编辑器回读……），漏一个就会
+    // 静默丢草稿。改为「按内容比对」后，任何改动都自动覆盖，没有接入遗漏面。
+
+    /// 当前输入框的草稿原文（折叠的粘贴在这里展开）
+    ///
+    /// 必须展开：缓冲里的占位标记带**会话随机口令**，重启后 `PasteStore` 是空的，
+    /// 标记还原不成原文，会在输入框里留下一串私用区乱码。
+    fn current_draft_text(&self) -> String {
+        self.pasted.expand(&self.input)
+    }
+
+    /// 主循环周期调用：到间隔且内容有变化时落盘
+    ///
+    /// 50ms 轮询保证「最多等 DRAFT_FLUSH_INTERVAL」，不需要额外定时器。
+    fn tick_input_draft(&mut self) {
+        if self.draft_flushed_at.elapsed() < input_draft::DRAFT_FLUSH_INTERVAL {
+            return;
+        }
+        let text = self.current_draft_text();
+        if text == self.draft_saved_text {
+            // 内容没变（方向键/滚轮/翻历史又还原）：不写盘，只重置节流时钟
+            self.draft_flushed_at = std::time::Instant::now();
+            return;
+        }
+        self.write_input_draft(&text);
+    }
+
+    /// 把给定草稿原文写盘（空内容 = 清空草稿文件）
+    fn write_input_draft(&mut self, text: &str) {
+        if let Some(path) = self.draft_path.clone() {
+            if text.trim().is_empty() {
+                input_draft::clear_draft_at(&path);
+            } else {
+                let project_root = self.project_dir.to_string_lossy().into_owned();
+                input_draft::save_draft_to(
+                    &path,
+                    &input_draft::InputDraft::new(project_root, text),
+                );
+            }
+        }
+        // 无论是否真的写盘都要推进基线：测试/禁用场景（draft_path=None）靠它
+        // 避免每帧重新展开粘贴并比对同一份内容。
+        self.draft_saved_text = text.to_string();
+        self.draft_flushed_at = std::time::Instant::now();
+    }
+
+    /// 立即落盘当前输入草稿（退出前 / 发送成功后 / 切换会话前调用）
+    fn flush_input_draft(&mut self) {
+        let text = self.current_draft_text();
+        if text == self.draft_saved_text {
+            self.draft_flushed_at = std::time::Instant::now();
+            return;
+        }
+        self.write_input_draft(&text);
+    }
+
+    /// 启动时恢复上次未发送的输入（仅当草稿属于当前项目、且输入框还是空的）
+    ///
+    /// 返回是否恢复成功（供启动提示与测试断言）。
+    fn restore_input_draft(&mut self) -> bool {
+        if !self.input.is_empty() {
+            return false;
+        }
+        let Some(path) = self.draft_path.clone() else {
+            return false;
+        };
+        let Some(draft) = input_draft::load_draft_from(&path) else {
+            return false;
+        };
+        let project_root = self.project_dir.to_string_lossy().into_owned();
+        if !input_draft::draft_belongs_to(&draft, &project_root) {
+            return false;
+        }
+        self.input = draft.text;
+        // 光标落末尾（字节偏移；中文按字节，不能用字符数）
+        self.cursor_position = self.input.len();
+        // 记下基线：恢复出来的内容与磁盘一致，不该被下一轮节流再写一次
+        self.draft_saved_text = self.input.clone();
+        true
     }
 
     // ── 输入历史（借鉴 Pi editor-component 的 History 约定）──
@@ -4063,6 +4156,18 @@ impl App {
             self.input = text;
             self.cursor_position = cursor;
         }
+    }
+
+    /// 发送成功后清空输入框，并同步清掉磁盘上的草稿
+    ///
+    /// 只把 `input` 清空还不够：节流窗口内的旧内容可能已经写进了草稿文件，
+    /// 重启后会「恢复」一条早就发出去的指令。这里立即写空（= 删草稿文件）。
+    fn clear_input_after_send(&mut self) {
+        self.clear_input_selection();
+        self.input.clear();
+        self.cursor_position = 0;
+        // 折叠粘贴的原文寄存同步丢弃：草稿已作废，占位块没有别处要用
+        self.write_input_draft("");
     }
 
     /// 在光标位置插入字符（有选区时替换选区，单帧撤销）
@@ -5660,6 +5765,14 @@ pub async fn run_tui(
         tracing::warn!("键位配置: {}", d);
     }
 
+    // 恢复上次没发送出去的输入：任务还没执行就关闭/更新重启时，输入框里的
+    // 半句话必须还在（用户反馈的问题 1，与 GUI 侧同一语义）。
+    // 只在本项目、且输入框仍为空时恢复；必须有可见提示，否则用户会以为
+    // 自己误触了什么（`status_flash` 走底栏，不占对话区）。
+    if app.restore_input_draft() {
+        app.status_flash = Some("已恢复上次未发送的输入草稿".to_string());
+    }
+
     // 任务图消费端（规划 M5「对外暴露」→ TUI 接入）。
     // 与 CLI 侧对齐：SessionStore + TaskEventHost + 订阅推送。
     // 事件生产侧由 core `run_turn` 经 `install_task_event_sink` 注入，
@@ -5820,6 +5933,10 @@ pub async fn run_tui(
             dirty = true;
         }
 
+        // 未发送输入草稿：按节流间隔检查变化并落盘（最多 800ms 一次同步写）。
+        // 放在事件处理之后，保证「刚敲进去的这一帧」有机会被写下来。
+        app.tick_input_draft();
+
         // /quit 请求：处理完本轮事件后退出（走统一的收尾：中止推理、恢复终端）
         if app.quit_requested {
             break;
@@ -5887,6 +6004,9 @@ pub async fn run_tui(
     // 再落盘本轮对话：TUI 此前只有显式 /save 才写会话文件，退出即丢失，
     // 导致 /resume 里看不到 TUI 的聊天记录。空对话不写，避免产生空壳会话。
     app.persist_session_on_exit().await;
+
+    // 未发送的输入草稿同理：退出是最后一道保障（节流期内没写到的改动在这里补齐）
+    app.flush_input_draft();
 
     // TerminalGuard 的 Drop 会自动恢复终端
     Ok(())

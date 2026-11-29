@@ -69,6 +69,12 @@ import { SummaryChangesCard, type SessionChangesDto } from "./chat/cards";
 import { formatHistoryTime } from "./chat/time";
 import { isFileEditingTool } from "../utils/toolRegistry";
 import { DEFAULT_REASONING_PREVIEW_LEN } from "./chat/markdown";
+import { setChatAreaTop } from "../utils/chatAnchor";
+import {
+  readInputDrafts,
+  saveInputDraft,
+  flushInputDrafts,
+} from "../utils/inputDrafts";
 
 // 供既有测试与外部使用方从 ChatPanel 导入。
 export { ReasoningBlocks } from "./chat/markdown";
@@ -189,7 +195,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   }, []);
   // R4.3g: 输入草稿，切换会话时保存/恢复未发送的输入，避免误清空
   // R16-DEEP-032: 持久化到 localStorage，切换面板（组件卸载）时也不丢失
-  const INPUT_DRAFTS_KEY = "sinocode:input-drafts";
+  // v1.0.609: 改为**实时+退出前 flush**落盘（见 utils/inputDrafts.ts）。
+  // 旧实现只在卸载时写盘，「敲完还没发就关闭/更新重启」的草稿从未落盘，
+  // 重启后必然丢（用户反馈的问题 1）。
   const inputDraftsRef = useRef<Map<string, string>>(new Map());
   const prevActiveSessionIdRef = useRef<string>(activeSessionId);
   // R16-DEEP-033: 历史输入记录，输入框为空时按上下箭头浏览
@@ -274,6 +282,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const historyRef = useRef<HTMLDivElement>(null);
   const [pastedImages, setPastedImages] = useState<PastedImage[]>([]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  // 聊天内容区（消息列表容器）的引用：右上角任务进度条按它的上边缘定位
+  const chatAreaRef = useRef<HTMLDivElement>(null);
   // 隐藏的"选择图片上传"文件输入：点击工具栏图片图标时触发，实现从本地选择图片
   const imageInputRef = useRef<HTMLInputElement>(null);
   const runningSessionIdRef = useRef<string | null>(null);
@@ -1938,24 +1948,19 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // R16-DEEP-032: 持久化到 localStorage，组件卸载（切换到仪表盘等）也不丢失
   // 组件挂载时从 localStorage 恢复草稿 Map
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem(INPUT_DRAFTS_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved) as Record<string, string>;
-        inputDraftsRef.current = new Map(Object.entries(parsed));
-        // 恢复当前会话的草稿
-        const draft = inputDraftsRef.current.get(activeSessionId) ?? "";
-        if (draft) setInput(draft);
-      }
-    } catch (e) {
-      console.warn("恢复输入草稿失败:", e);
-    }
+    inputDraftsRef.current = readInputDrafts();
+    // 恢复当前会话的草稿。必须在 sessions/activeSessionId 初始化之前不覆盖
+    // 已有内容：只在输入框还是空的时候回填，避免与「启动恢复历史会话」竞争。
+    const draft = inputDraftsRef.current.get(activeSessionId) ?? "";
+    if (draft) setInput((prev) => prev || draft);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // input 变化时实时保存到 inputDraftsRef（不再等会话切换才保存）
+  // input 变化时实时保存到 inputDraftsRef 并（防抖）落盘
+  // 旧实现只更新内存 Map，落盘发生在卸载时 —— 关闭/重启时 React 不会卸载，
+  // 草稿就此丢失。现在每次变化都排一次防抖写入，退出钩子在 pagehide 时 flush。
   useEffect(() => {
-    inputDraftsRef.current.set(activeSessionId, input);
+    saveInputDraft(inputDraftsRef.current, activeSessionId, input);
   }, [input, activeSessionId]);
 
   // 会话切换时从 inputDraftsRef 恢复草稿
@@ -1970,17 +1975,37 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSessionId]);
 
-  // 组件卸载时持久化草稿到 localStorage（切换到仪表盘等场景）
+  // 组件卸载时也立即落盘（切换到仪表盘等面板会卸载聊天面板，不等防抖）
   useEffect(() => {
     return () => {
-      try {
-        const obj = Object.fromEntries(inputDraftsRef.current);
-        localStorage.setItem(INPUT_DRAFTS_KEY, JSON.stringify(obj));
-      } catch (e) {
-        console.warn("保存输入草稿失败:", e);
-      }
+      flushInputDrafts();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 发布「聊天内容区上边缘」给右上角任务进度条（utils/chatAnchor.ts）。
+  // 位置依赖多种布局变化：会话标签行高度、对话名行、回放进度条出现/消失、
+  // 右侧面板折叠、窗口缩放/DPI 变化。元素自身的 ResizeObserver 覆盖高度变化，
+  // window resize 覆盖等比缩放；两者都只是「重新量一次 top」。
+  useEffect(() => {
+    const el = chatAreaRef.current;
+    if (!el) return;
+
+    const publish = () => {
+      const rect = el.getBoundingClientRect();
+      // display:none / 面板被隐藏时 rect 退化为全 0，setChatAreaTop 会忽略，
+      // 保留上一次的有效值（否则卡片会跳到标题栏下方盖住菜单）。
+      setChatAreaTop(rect.height > 0 ? rect.top : null);
+    };
+
+    publish();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(publish) : null;
+    ro?.observe(el);
+    window.addEventListener("resize", publish);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", publish);
+    };
   }, []);
 
   // 会话切换/加载时自动滚动到底部
@@ -3204,9 +3229,13 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       toast("error", t("chat.session.close_running"));
       return;
     }
-    // 清理该会话关联的 ref 数据，避免内存泄漏
+    // 清理该会话关联的 ref 数据，避免内存泄漏。
+    // 草稿同样删掉并立即落盘：标签关闭后重启再把那段文字恢复出来是错的
+    // （对应的会话已经不存在，用户会以为草稿被丢到了别的对话里）。
     sessionEventsRef.current.delete(sessionId);
     inputDraftsRef.current.delete(sessionId);
+    saveInputDraft(inputDraftsRef.current, sessionId, "");
+    flushInputDrafts();
     const remaining = sessions.filter((s) => s.id !== sessionId);
     setSessions(remaining);
     if (activeSessionId === sessionId && remaining.length > 0) {
@@ -3893,8 +3922,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         </div>
       </div>
 
-      {/* 消息列表（Virtuoso 虚拟化，支持长对话性能） */}
-      <div className="relative flex-1">
+      {/* 消息列表（Virtuoso 虚拟化，支持长对话性能）
+          ref 供发布「聊天内容区上边缘」锚点：右上角任务进度条用它定位，
+          保证顶边刚好贴齐而不会压住上面的标签行（见 utils/chatAnchor.ts） */}
+      <div ref={chatAreaRef} className="relative flex-1">
         {/* v1.0.199：上滚渲染历史消息时的顶部占位提示（动态图标 + 文案），掩盖虚拟化测量抖动 */}
         {loadingOlderMessages && (
           <div

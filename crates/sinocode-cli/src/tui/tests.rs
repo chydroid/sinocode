@@ -220,6 +220,9 @@ fn test_app() -> App {
     // 清掉 `App::new` 载入的条目，并关闭落盘。
     app.history.clear();
     app.history_persist = false;
+    // 草稿同理：默认用例不碰真实用户的 `~/.sinocode/tui_input_draft.json`
+    app.draft_path = None;
+    app.draft_saved_text.clear();
     app
 }
 
@@ -3843,6 +3846,184 @@ fn editing_home_end_move_to_current_line_bounds() {
     assert_eq!(app.cursor_position, 0, "首行 Home 到缓冲开头");
     app.handle_key_event(key(KeyCode::End), &tx);
     assert_eq!(app.cursor_position, 3, "首行 End 停在换行符前");
+}
+
+// ── 未发送输入草稿：任务没执行就重启，输入内容不丢 ──
+
+/// 给 App 指定临时草稿路径（不碰真实用户目录）
+fn with_draft_path(app: &mut App, path: &std::path::Path, project_root: &str) {
+    app.draft_path = Some(path.to_path_buf());
+    app.project_dir = std::path::PathBuf::from(project_root);
+}
+
+fn draft_temp_path(tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "sinocode-tui-draft-flow-{tag}-{}-{}.json",
+        std::process::id(),
+        nanos
+    ))
+}
+
+#[test]
+fn unsent_input_survives_process_restart() {
+    // 场景：用户打了半句话还没发，进程被关闭/更新重启 —— 再打开时必须还在。
+    let path = draft_temp_path("restart");
+
+    // 进程 1：键入（不发送），退出前 flush
+    let mut app1 = test_app();
+    with_draft_path(&mut app1, &path, "/proj/a");
+    set_input(&mut app1, "帮我改一下 TODO 条的位置", 8);
+    app1.flush_input_draft();
+
+    // 进程 2：重启后从同一份文件恢复
+    let mut app2 = test_app();
+    with_draft_path(&mut app2, &path, "/proj/a");
+    assert!(app2.restore_input_draft(), "重启后必须能恢复未发送的草稿");
+    assert_eq!(app2.input, "帮我改一下 TODO 条的位置");
+    assert_eq!(
+        app2.cursor_position,
+        app2.input.len(),
+        "光标应落在草稿末尾（字节偏移）"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn sent_message_clears_the_draft_so_restart_does_not_resurrect_it() {
+    // 反例保护：发出去的消息若还留在草稿里，重启后会「恢复」一条已发送的指令。
+    let path = draft_temp_path("sent");
+    let mut app = test_app();
+    with_draft_path(&mut app, &path, "/proj/a");
+
+    set_input(&mut app, "这条已经发出去了", 8);
+    app.flush_input_draft();
+    assert!(path.exists(), "前提：草稿确实已落盘");
+
+    // 发送路径清空输入框时同步清草稿（send_message 内部的 helper）
+    app.clear_input_after_send();
+    assert_eq!(app.input, "");
+    assert!(!path.exists(), "发送成功后草稿文件必须被删除");
+
+    let mut restarted = test_app();
+    with_draft_path(&mut restarted, &path, "/proj/a");
+    assert!(!restarted.restore_input_draft(), "不该恢复已发送的内容");
+}
+
+#[test]
+fn draft_is_not_restored_across_projects() {
+    // TUI 常在项目间切换：A 项目里的半句话不能出现在 B 项目里。
+    let path = draft_temp_path("project-scope");
+    let mut writer = test_app();
+    with_draft_path(&mut writer, &path, "/proj/a");
+    set_input(&mut writer, "只属于 A 项目的草稿", 4);
+    writer.flush_input_draft();
+
+    let mut other = test_app();
+    with_draft_path(&mut other, &path, "/proj/b");
+    assert!(
+        !other.restore_input_draft(),
+        "换项目不能串草稿（会被误读成 B 项目的输入）"
+    );
+    assert_eq!(other.input, "");
+
+    // 回到 A 项目：草稿仍在
+    let mut back = test_app();
+    with_draft_path(&mut back, &path, "/proj/a");
+    assert!(back.restore_input_draft());
+    assert_eq!(back.input, "只属于 A 项目的草稿");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn folded_paste_draft_persists_expanded_text() {
+    // 大段粘贴在缓冲里只是占位标记（带会话随机口令）。草稿必须存**展开后的原文**，
+    // 否则重启后 PasteStore 是空的，输入框里会留下一串私用区乱码。
+    let path = draft_temp_path("paste");
+    let mut app = test_app();
+    with_draft_path(&mut app, &path, "/proj/a");
+
+    let big = "第一行\n第二行\n第三行\n第四行";
+    app.handle_paste(big.to_string());
+    assert!(
+        app.input.len() < big.len(),
+        "前提：大段粘贴确实被折成占位标记（实有 {:?}）",
+        app.input
+    );
+
+    app.flush_input_draft();
+    let draft = crate::tui::input_draft::load_draft_from(&path).expect("草稿应存在");
+    assert_eq!(draft.text, big, "草稿必须是展开后的原文，不能是占位标记");
+
+    let mut restarted = test_app();
+    with_draft_path(&mut restarted, &path, "/proj/a");
+    assert!(restarted.restore_input_draft());
+    assert_eq!(restarted.input, big, "重启后恢复原文");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn draft_tick_throttles_writes_and_skips_unchanged_content() {
+    // 节流：同一份内容不重复写盘；内容变化后才写。
+    let path = draft_temp_path("throttle");
+    let mut app = test_app();
+    with_draft_path(&mut app, &path, "/proj/a");
+
+    set_input(&mut app, "第一版", 3);
+    app.draft_flushed_at =
+        std::time::Instant::now() - crate::tui::input_draft::DRAFT_FLUSH_INTERVAL * 2;
+    app.tick_input_draft();
+    assert!(path.exists(), "到间隔且内容变化应落盘");
+    assert_eq!(app.draft_saved_text, "第一版");
+
+    // 内容没变：不写（用修改时间无法稳定断言，改为核对基线文本未被动过）
+    let before = std::fs::read_to_string(&path).unwrap();
+    app.draft_flushed_at =
+        std::time::Instant::now() - crate::tui::input_draft::DRAFT_FLUSH_INTERVAL * 2;
+    app.tick_input_draft();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+    // 间隔未到：不写
+    set_input(&mut app, "第二版", 3);
+    app.draft_flushed_at = std::time::Instant::now();
+    app.tick_input_draft();
+    assert_eq!(
+        app.draft_saved_text, "第一版",
+        "间隔未到不应写盘（避免逐字同步写拖慢输入）"
+    );
+
+    // 间隔到了：写入新内容
+    app.draft_flushed_at =
+        std::time::Instant::now() - crate::tui::input_draft::DRAFT_FLUSH_INTERVAL * 2;
+    app.tick_input_draft();
+    assert_eq!(app.draft_saved_text, "第二版");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn restore_does_not_clobber_a_partially_typed_input() {
+    // 恢复只填空输入框：若用户启动后已经敲了字（例如 shell 里带着参数），
+    // 不能被磁盘上的旧草稿覆盖。
+    let path = draft_temp_path("no-clobber");
+    let mut writer = test_app();
+    with_draft_path(&mut writer, &path, "/proj/a");
+    set_input(&mut writer, "磁盘上的旧草稿", 3);
+    writer.flush_input_draft();
+
+    let mut app = test_app();
+    with_draft_path(&mut app, &path, "/proj/a");
+    set_input(&mut app, "刚敲的新内容", 3);
+    assert!(!app.restore_input_draft(), "输入框非空时不恢复");
+    assert_eq!(app.input, "刚敲的新内容");
+
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]

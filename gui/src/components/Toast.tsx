@@ -12,6 +12,7 @@ import {
   FiList,
 } from 'react-icons/fi';
 import { TaskStepsList } from "./chat/task-progress";
+import { subscribeChatAreaTop, getChatAreaTop } from "../utils/chatAnchor";
 
 export type ToastType = 'success' | 'error' | 'warning' | 'info';
 
@@ -287,15 +288,35 @@ export const toastApi = {
 // R4.3f: Toast 堆叠上限，防止错误风暴时 Toast 遮挡全屏
 const MAX_TOASTS = 5;
 
+/// 提示容器固定贴在标题栏正下方（标题栏 h-11 = 44px + 4px 缓冲）
+const TOAST_CONTAINER_TOP_PX = 48;
+/// 聊天区锚点缺失时的任务进度卡片顶边（保持 v1.0.517 的 96px，不做惊喜式跳动）
+const TASK_PROGRESS_FALLBACK_TOP_PX = 96;
+
+/// 展开延迟：鼠标**停留**满这么久才展开完整清单
+///
+/// 旧实现 `onMouseEnter` 立刻 `setExpanded(true)`：鼠标在右上角只是路过/想点
+/// 关闭按钮时，整份清单会瞬间弹出盖住聊天内容（用户反馈「展开太快」）。
+/// 现在要求 hover-intent——进入后停留满 100ms 才展开；未满就离开不展开。
+/// 与收起延迟（1000ms）配合，形成「扫过不弹、停留要看、移出渐隐」的手感。
+const EXPAND_DELAY_MS = 100;
+
 /// 右上角常驻的任务进度卡片
 ///
 /// 需求：把 todo_list（后端由 todo_write 同步为 task_steps）的完成情况
 /// 纳入提示区域。默认只展示**已完成的条目**，避免右上角被整份清单撑满；
-/// 鼠标悬停时在下方展开完整步骤清单，离开 1s 后收起（可移入清单选中复制）。
+/// 鼠标停留满 [`EXPAND_DELAY_MS`] 后在下方展开完整步骤清单，离开 1s 后收起
+/// （可移入清单选中复制）。
+///
+/// `topOffset`：卡片相对提示容器顶部的偏移。容器钉在标题栏下方，偏移量由
+/// 「聊天内容区上边缘」锚点算出——卡片顶边必须**刚好**贴齐聊天区上边缘，
+/// 不能压住上面的会话标签行 / 对话名行，也不能与仪表盘的刷新/关闭按钮叠在
+/// 一起（见 utils/chatAnchor.ts 的成因说明）。
 const TaskProgressCard: React.FC<{
   progress: TaskProgressSnapshot;
   onDismiss: () => void;
-}> = ({ progress, onDismiss }) => {
+  topOffset: number;
+}> = ({ progress, onDismiss, topOffset }) => {
   const total = progress.steps.length;
   const done = Math.max(0, Math.min(progress.current, total));
   const completed = progress.steps.slice(0, done);
@@ -305,9 +326,11 @@ const TaskProgressCard: React.FC<{
   const allDone = done >= total;
 
   // 悬停展开：toast 条与下方清单同属一个 hover 区域，鼠标可在两者之间移动以选中复制；
+  // 进入后**停留满 100ms 才展开**（hover-intent，避免鼠标路过就弹开整份清单），
   // 离开整个区域 1s 后才收起，期间重新进入会取消收起。
   const [expanded, setExpanded] = useState(false);
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const expandTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const cancelHide = () => {
     if (hideTimerRef.current !== null) {
@@ -315,21 +338,38 @@ const TaskProgressCard: React.FC<{
       hideTimerRef.current = null;
     }
   };
-  // 卸载时清掉待执行的隐藏定时器，避免对已卸载组件 setState
+  const cancelExpand = () => {
+    if (expandTimerRef.current !== null) {
+      clearTimeout(expandTimerRef.current);
+      expandTimerRef.current = null;
+    }
+  };
+  // 卸载时清掉待执行的展开/隐藏定时器，避免对已卸载组件 setState
   useEffect(() => {
     return () => {
       if (hideTimerRef.current !== null) {
         clearTimeout(hideTimerRef.current);
         hideTimerRef.current = null;
       }
+      if (expandTimerRef.current !== null) {
+        clearTimeout(expandTimerRef.current);
+        expandTimerRef.current = null;
+      }
     };
   }, []);
 
   const handleEnter = () => {
     cancelHide();
-    setExpanded(true);
+    // 已展开（或正在等展开）：无需重排定时器，避免在清单内移动鼠标反复触发
+    if (expanded || expandTimerRef.current !== null) return;
+    expandTimerRef.current = setTimeout(() => {
+      expandTimerRef.current = null;
+      setExpanded(true);
+    }, EXPAND_DELAY_MS);
   };
   const handleLeave = () => {
+    // 未满 100ms 就离开：撤销待展开，整份清单一次都不出现（这就是「路过不弹」）
+    cancelExpand();
     cancelHide();
     hideTimerRef.current = setTimeout(() => {
       hideTimerRef.current = null;
@@ -339,7 +379,8 @@ const TaskProgressCard: React.FC<{
 
   return (
     <div
-      className="pointer-events-auto mt-12 w-full max-w-[508px] flex flex-col"
+      className="pointer-events-auto w-full max-w-[508px] flex flex-col"
+      style={{ marginTop: topOffset }}
       onMouseEnter={handleEnter}
       onMouseLeave={handleLeave}
       data-testid="toast-task-progress-region"
@@ -388,6 +429,13 @@ export const ToastContainer: React.FC = () => {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const timerIdsRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const progress = useToastTaskProgress();
+  // 聊天内容区上边缘（视口坐标）：任务进度卡片的顶边必须贴齐它。
+  // 订阅模块级锚点而非读 DOM——Toast 与 ChatPanel 是兄弟节点，不共享 ref。
+  const chatTop = React.useSyncExternalStore(
+    subscribeChatAreaTop,
+    getChatAreaTop,
+    getChatAreaTop,
+  );
   // 用户手动隐藏后，只有任务进度本身发生变化才重新出现
   const [dismissedProgressKey, setDismissedProgressKey] = useState<string | null>(null);
 
@@ -426,6 +474,14 @@ export const ToastContainer: React.FC = () => {
     : '';
   const showProgress = progress !== null && dismissedProgressKey !== progressKey;
 
+  // 卡片相对容器顶部的偏移：容器贴标题栏下方，锚点给出聊天区上边缘，
+  // 两者相减即卡片应停的高度。锚点缺失（尚未测量/聊天面板从未挂载）时
+  // 退回 96px（旧值），此时行为与 v1.0.517 完全一致。
+  const progressTopOffset =
+    chatTop !== null
+      ? Math.max(0, chatTop - TOAST_CONTAINER_TOP_PX)
+      : TASK_PROGRESS_FALLBACK_TOP_PX - TOAST_CONTAINER_TOP_PX;
+
   // 空容器也会渲染（aria-live 需要常驻）；无内容时不占位
   return (
     // R4.3f: 添加 aria-live 让屏幕阅读器能感知 Toast 内容变化
@@ -435,11 +491,18 @@ export const ToastContainer: React.FC = () => {
       aria-live="polite"
       aria-atomic="false"
     >
+      {/* 任务进度单独一层：`z-[80]` 高于标题栏下拉菜单（`z-[60]`）与右侧
+          面板弹层，保证仪表盘/工具 Tab 打开时它仍在最上层，不会被面板内容
+          或下拉菜单的遮罩压住。容器本身 `pointer-events-none`，不拦截点击；
+          卡片恢复 `pointer-events-auto`（悬停展开需要）。 */}
       {showProgress && progress && (
-        <TaskProgressCard
-          progress={progress}
-          onDismiss={() => setDismissedProgressKey(progressKey)}
-        />
+        <div className="relative z-[80] flex flex-col">
+          <TaskProgressCard
+            progress={progress}
+            onDismiss={() => setDismissedProgressKey(progressKey)}
+            topOffset={progressTopOffset}
+          />
+        </div>
       )}
       {toasts.map(t => {
         const icon =
