@@ -64,12 +64,12 @@ describe("PermissionApprovalCard", () => {
     expect(screen.getByText("允许")).not.toBeDisabled();
   });
 
-  it("有目标路径时按路径放行预填目录通配（不再从参数猜路径）", () => {
+  it("受保护类型文件：知情告知 + 勾选确认后才能按路径授权（两步）", () => {
     const onApproval = renderCard(
       makeItem([
         {
           tool_name: "read_file",
-          reason: "访问受保护文件被拒绝",
+          reason: "禁止访问受保护类型文件: E:/proj/.env (匹配: .env)",
           args: '{"file_path":"E:/proj/.env"}',
           can_grant: false,
           path_target: "E:/proj/.env",
@@ -77,12 +77,21 @@ describe("PermissionApprovalCard", () => {
       ]),
     );
 
+    // 粗粒度「允许」对受保护文件禁用，只能按精确路径放行
+    expect(screen.getByText("允许")).toBeDisabled();
     fireEvent.click(screen.getByText("加入白名单"));
-    // 建议路径由后端给的权威目标路径推出（目录通配），不再从参数里猜 key
+
     const input = screen.getByPlaceholderText("E:/proj/**") as HTMLInputElement;
     expect(input).toBeInTheDocument();
+    expect(screen.getByText(/可能包含密钥、口令等敏感信息/)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByText("确认加入白名单"));
+    // 第一步：未勾选风险确认时按钮不可用
+    const confirm = screen.getByText("确认授权访问");
+    expect(confirm).toBeDisabled();
+    fireEvent.click(screen.getByText("我已知晓风险，确需访问该文件"));
+    // 第二步：勾选后才可按路径授权
+    expect(confirm).not.toBeDisabled();
+    fireEvent.click(confirm);
     expect(onApproval).toHaveBeenCalledWith(true, false, "E:/proj/**", "perm-1");
   });
 

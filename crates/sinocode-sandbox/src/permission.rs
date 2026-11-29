@@ -185,6 +185,20 @@ impl ApprovalResult {
             ApprovalResult::Approved | ApprovalResult::AutoApproved
         )
     }
+
+    /// 是否因命中受保护文件/目录而被拒（可询问类硬拒）。
+    ///
+    /// 与破坏性命令不同，受保护文件属于「用户知情后可按精确路径放行」的类别：
+    /// 界面要先客观告知文件可能含密钥/口令，再让用户二次确认按路径授权。
+    /// 判定依据是本模块 `check_file_path` 生成的稳定前缀（两端同源，避免另造状态）。
+    pub fn is_protected_file_denial(&self) -> bool {
+        matches!(
+            self,
+            ApprovalResult::Denied { reason }
+                if reason.starts_with("禁止访问受保护类型文件")
+                    || reason.starts_with("禁止访问受保护目录")
+        )
+    }
 }
 
 /// 权限条目
@@ -1121,8 +1135,18 @@ impl PermissionManager {
         // 以及规范化路径是否以 protected（作为路径后缀）结尾。
         for protected in &self.config.protected_files {
             if path_matches_protected(path_buf, protected) {
+                // 2026-11-29 修正：`.env` / `.git/config` 是按**文件名/类型**匹配，
+                // 不是按目录路径匹配。旧文案一律写「受保护路径」，用户据此以为
+                // 是目录越界，实际是文件类型被保护。目录型条目（`.ssh/`、`.aws/`）
+                // 仍如实写「受保护目录」。
+                let is_directory = protected.ends_with('/') || protected.ends_with('\\');
+                let kind = if is_directory {
+                    "受保护目录"
+                } else {
+                    "受保护类型文件"
+                };
                 return ApprovalResult::Denied {
-                    reason: format!("禁止访问受保护路径: {} (匹配: {})", path, protected),
+                    reason: format!("禁止访问{kind}: {} (匹配: {})", path, protected),
                 };
             }
         }
@@ -1754,8 +1778,21 @@ mod tests {
     #[test]
     fn test_check_file_path_protected() {
         let pm = PermissionManager::new(test_config());
-        // 受保护路径应该被拒绝
-        assert!(!pm.check_file_path(".env", false).is_allowed());
+        // 受保护路径应该被拒绝，且文案区分「文件类型」与「目录」
+        let denied = pm.check_file_path(".env", false);
+        assert!(!denied.is_allowed());
+        assert!(
+            matches!(&denied, ApprovalResult::Denied { reason }
+                if reason.starts_with("禁止访问受保护类型文件")),
+            ".env 是按文件名/类型匹配，不能误报成受保护路径：{denied:?}"
+        );
+        assert!(denied.is_protected_file_denial());
+        let dir_denied = pm.check_file_path("/home/user/.ssh/id_rsa", false);
+        assert!(
+            matches!(&dir_denied, ApprovalResult::Denied { reason }
+                if reason.starts_with("禁止访问受保护目录")),
+            ".ssh/ 是目录型条目：{dir_denied:?}"
+        );
         assert!(!pm.check_file_path(".git/config", false).is_allowed());
         assert!(!pm
             .check_file_path("/home/user/.ssh/id_rsa", false)

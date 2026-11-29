@@ -22,6 +22,114 @@ pub(super) const PLAN_MODE_READONLY_TOOLS: &[&str] = &[
     "search_tools",
 ];
 
+/// 把 registry 原始 schema 压成一行「字段名(类型,必填/可选，简述)」，供缺参回执引用。
+///
+/// 延迟工具的 schema 不在模型可见清单里（`<deferred_tools>` 只有名字+一句用途），
+/// 因此拦截-call 的反馈必须把字段名**直接写出来**，否则模型只能凭猜测写
+/// `agent_id` 之类的错名，反复撞同一堵墙（2026-11-29 wait_agent 实测）。
+/// `intent` 是框架注入的展示字段，不是业务参数，不写进说明。
+pub(super) fn format_param_spec(schema: Option<&serde_json::Value>) -> String {
+    let Some(schema) = schema else {
+        return String::new();
+    };
+    let Some(props) = schema.get("properties").and_then(|p| p.as_object()) else {
+        return String::new();
+    };
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(|r| r.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str())
+                .filter(|k| *k != "intent")
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut parts = Vec::new();
+    for (key, val) in props {
+        if key == "intent" {
+            continue;
+        }
+        let ty = val.get("type").and_then(|t| t.as_str()).unwrap_or("any");
+        let mark = if required.contains(&key.as_str()) {
+            "必填"
+        } else {
+            "可选"
+        };
+        let desc = val
+            .get("description")
+            .and_then(|d| d.as_str())
+            .map(|d| d.chars().take(48).collect::<String>())
+            .unwrap_or_default();
+        parts.push(if desc.is_empty() {
+            format!("{key}({ty},{mark})")
+        } else {
+            format!("{key}({ty},{mark}：{desc})")
+        });
+    }
+    parts.join("，")
+}
+
+/// 缺参/错参回执：区分「JSON 文本被流式截断」与「字段名写错/漏填」。
+///
+/// 旧文案对两者一律说「参数在生成/传输过程中被整段截断」，并把「对照 JSON
+/// Schema 补齐字段」当修法——对延迟工具这是死指令：schema 此时并不在模型
+/// 可见清单里，模型只能再猜一个错名字。这里按原始 arguments 分流，合法 JSON
+/// 缺字段时直接给出正确字段名清单（由调用方从 registry 传入 `spec`）。
+pub(super) fn invalid_arguments_feedback(
+    name: &str,
+    raw: &str,
+    missing: &[String],
+    spec: &str,
+) -> String {
+    let structurally_broken = sinocode_models::types::check_finished_tool_arguments(raw).is_err();
+    if structurally_broken {
+        let preview: String = raw.chars().take(120).collect();
+        return format!(
+            "【系统提示】工具调用 \"{name}\" 未执行：参数 JSON 在流式传输中被截断/损坏（原文：{preview}）。\
+             这是文本没传完整，不是字段名问题。请重新发起：① 一次只调用 1 个工具；\
+             ② 大段内容先写文件头部再用 edit_file 分多次追加；③ 确保 JSON 完整闭合后再提交。"
+        );
+    }
+    // 本调用参数本身没问题，只是同批另一条被整批失败化带累（batch-fail 是
+    // 批次级动作）。不能说「缺少必填字段（）」——括号里空空如也会误导模型。
+    if missing.is_empty() {
+        return format!(
+            "【系统提示】工具调用 \"{name}\" 本轮未执行：同批其它调用的参数不完整或缺必填字段，\
+             本批已整批失败化。请确认本调用参数后重新发起。"
+        );
+    }
+    let provided: Vec<String> = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .map(|obj| {
+            obj.keys()
+                .filter(|k| k.as_str() != "intent")
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let provided_text = if provided.is_empty() {
+        "无（空对象，或只传了 intent）".to_string()
+    } else {
+        provided.join(", ")
+    };
+    let spec_text = if spec.is_empty() {
+        "该工具的字段定义见工具清单".to_string()
+    } else {
+        spec.to_string()
+    };
+    format!(
+        "【系统提示】工具调用 \"{name}\" 未执行：参数校验失败，缺少必填字段（{}）。\
+         这不是传输截断——参数 JSON 是完整的，问题是字段名写错或漏填：你这次提供的字段是（{}）。\
+         请严格按以下字段名重发，不要凭猜测写别名：{}。\
+         重新发起时一次只调用 1 个工具，不要原样重发上一组参数。",
+        missing.join(", "),
+        provided_text,
+        spec_text
+    )
+}
+
 impl AgentLoop {
     /// 本批工具调用是否全部为 Plan Mode 允许执行的只读工具
     ///
@@ -433,38 +541,58 @@ impl AgentLoop {
                 "输出被截断（finish_reason={:?}，参数截断={}），同批 {} 个工具调用全部失败化、均不执行",
                 finish_reason, arguments_truncated, total
             );
-            let snapshot: Vec<(String, String)> = tool_calls
+            let snapshot: Vec<(String, String, String)> = tool_calls
                 .iter()
-                .map(|tc| (tc.id.clone(), tc.function.name.clone()))
+                .map(|tc| {
+                    (
+                        tc.id.clone(),
+                        tc.function.name.clone(),
+                        tc.function.arguments.clone(),
+                    )
+                })
                 .collect();
-            for (id, name) in &snapshot {
-                let short_reason = if arguments_truncated {
-                    format!("工具 {name} 的参数为空、不完整或缺必填字段，未执行")
-                } else {
-                    format!("响应在输出长度上限处被截断，参数可能不完整，工具 {name} 未执行")
-                };
+            for (id, name, raw) in &snapshot {
+                let schema = self.executor.registry().get(name).map(|t| t.parameters);
+                let spec = format_param_spec(schema.as_ref());
+                let missing: Vec<String> = serde_json::from_str::<serde_json::Value>(raw)
+                    .ok()
+                    .map(|v| self.missing_business_required_params(name, &v))
+                    .unwrap_or_default();
+                let structurally_broken =
+                    sinocode_models::types::check_finished_tool_arguments(raw).is_err();
+                let short_reason =
+                    if arguments_truncated && !structurally_broken && !missing.is_empty() {
+                        // 合法 JSON 缺字段：明确告诉模型是字段名问题，别再笼统说
+                        // 「为空、不完整」——它据此反复原样重发（wait_agent 实测）。
+                        format!(
+                            "工具 {name} 参数校验失败：缺少必填字段（{}），未执行",
+                            missing.join(", ")
+                        )
+                    } else if arguments_truncated && !structurally_broken {
+                        format!("工具 {name} 因同批其它调用参数异常未执行")
+                    } else if arguments_truncated {
+                        format!("工具 {name} 的参数在流式传输中被截断，未执行")
+                    } else {
+                        format!("响应在输出长度上限处被截断，参数可能不完整，工具 {name} 未执行")
+                    };
                 self.emit_tool_finished_failed(id, name, short_reason, true)
                     .await;
                 let feedback = if arguments_truncated {
-                    // 【归因必须中性】会话实证 session_202611060915358590001：13 次
-                    // `run_subagents_parallel {}` 里模型自己的 reasoning 明确写着
-                    // 「漏了 tasks 参数」；旧文案硬断言「不是你漏传了参数，是数据没传完」
-                    // 反而劝它「拆小重发」，把模型推回同一个 `{}` 并形成新死循环。
-                    // 这里同时覆盖两种成因，并明确要求补齐必填字段后重发。
-                    format!(
-                        "【系统提示】工具调用 \"{name}\" 未执行：上一轮该调用的 arguments 为空、不完整，或缺少必填参数。\
-这可能是流式传输中途被截断，也可能是本次调用确实漏填了参数——两种情况的修法相同：\
-请对照该工具的 JSON Schema **补齐全部必填字段**后重新发起，不要原样重发上一组参数。\
-本批共 {total} 个调用因此整批未执行，请勿假设任何调用已经生效。\
-重新发起时：① 单次只调用 1 个工具；② 写大段内容先用一次调用写文件头部，再用 edit_file 分多次追加，\
-避免把整篇文档塞进一次 write_file 的 content；③ 确保参数 JSON 完整闭合、必填字段齐全后再提交。"
-                    )
+                    // 反馈由 invalid_arguments_feedback 按原始 arguments 分流：
+                    // 结构性截断说「没传完」，合法 JSON 缺字段则直接点名正确字段名。
+                    // 旧文案让模型「对照 JSON Schema」——延迟工具的 schema 此时
+                    // 并不在模型可见清单里，等于给了条无法执行的指令（wait_agent 实测）。
+                    let mut f = invalid_arguments_feedback(name, raw, &missing, &spec);
+                    f.push_str(&format!(
+                        " 本批共 {total} 个调用因此整批未执行，请勿假设任何调用已经生效。"
+                    ));
+                    f
                 } else {
                     format!(
                         "【系统提示】工具调用 \"{name}\" 未执行：上一轮响应命中输出长度上限（finish_reason=length），\
-同批共 {total} 个调用的参数都可能被截断（即使 JSON 看似完整也可能静默缺参），因此本批全部未执行，\
-请勿假设任何调用已经生效。请重新发起：① 一次只发最关键的调用、减少同批数量；\
-② 大段内容先用 write_file 落盘而不是塞进参数；③ 确保参数完整后再提交。"
+ 同批共 {total} 个调用的参数都可能被截断（即使 JSON 看似完整也可能静默缺参），因此本批全部未执行，\
+ 请勿假设任何调用已经生效。请重新发起：① 一次只发最关键的调用、减少同批数量；\
+ ② 大段内容先用 write_file 落盘而不是塞进参数；③ 确保参数完整后再提交。"
                     )
                 };
                 self.messages.push(ChatMessage::tool_result(id, &feedback));
@@ -503,7 +631,7 @@ impl AgentLoop {
         // 这里逐调用判定：缺必填字段的那条补失败回执并剔除，其余照常执行。
         // 只有全部被剔除时才回到 BuildingPrompt 让模型重发。
         let before_reject = tool_calls.len();
-        let mut rejected: Vec<(String, String, Vec<String>)> = Vec::new();
+        let mut rejected: Vec<(String, String, Vec<String>, String)> = Vec::new();
         let mut kept: Vec<ToolCall> = Vec::with_capacity(before_reject);
         for tc in tool_calls.drain(..) {
             let raw = tc.function.arguments.trim();
@@ -531,11 +659,16 @@ impl AgentLoop {
             if missing.is_empty() {
                 kept.push(tc);
             } else {
-                rejected.push((tc.id.clone(), tc.function.name.clone(), missing));
+                rejected.push((
+                    tc.id.clone(),
+                    tc.function.name.clone(),
+                    missing,
+                    raw.to_string(),
+                ));
             }
         }
         tool_calls = kept;
-        for (id, name, missing) in &rejected {
+        for (id, name, missing, raw) in &rejected {
             warn!(
                 "工具 '{}'（{}）参数缺少必填字段 {:?}，已拦截并回执",
                 name, id, missing
@@ -556,16 +689,10 @@ impl AgentLoop {
             );
             self.emit_tool_finished_failed(id, name, short_reason, true)
                 .await;
-            self.messages.push(ChatMessage::tool_result(
-                id,
-                format!(
-                    "【系统提示】工具调用 \"{name}\" 未执行：arguments 缺少必填字段（{}）。\
-这通常不是你有意省略，而是参数在生成/传输过程中被整段截断——网关的流式与非流式回退都可能发生。\
-请重新发起本次调用，完整写出全部必填字段的键与值；写大段内容时先写文件头部，再用 edit_file 分多次追加。\
-不要原样重发上一组参数。",
-                    missing.join(", ")
-                ),
-            ));
+            let schema = self.executor.registry().get(name).map(|t| t.parameters);
+            let spec = format_param_spec(schema.as_ref());
+            let feedback = invalid_arguments_feedback(name, raw, missing, &spec);
+            self.messages.push(ChatMessage::tool_result(id, &feedback));
         }
         if tool_calls.is_empty() && before_reject > 0 {
             // 全批坏调用：已逐条回执，让模型据此重发。

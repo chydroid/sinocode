@@ -479,6 +479,30 @@ fn deferred_tool_inventory_is_frozen() {
     );
 }
 
+/// 回归 2026-11-29 10:07 GUI 会话：延迟工具 wait_agent 的索引文案只有一句用途、
+/// 没有参数名，模型只能猜（实测连发 `{}` 与 `{"agent_id":...}` 两次都被参数闸门
+/// 拦下）。延迟索引是模型调用前唯一能看到的说明——schema 只在成功装载后才进入
+/// 工具清单，而被坏参数拦下的调用永远不会触发装载。因此必须把参数形状写进 snippet。
+#[test]
+fn subagent_control_deferred_hints_include_required_field_names() {
+    let registry = ToolRegistry::default();
+    let section = registry.deferred_tools_section();
+    for name in ["wait_agent", "send_message", "interrupt_agent"] {
+        let row = section
+            .lines()
+            .find(|line| line.starts_with(&format!("- {name}:")))
+            .unwrap_or_else(|| panic!("deferred 索引缺少 {name}：{section}"));
+        assert!(
+            row.contains("id"),
+            "{name} 的延迟索引必须点名必填参数 id，实际：{row}"
+        );
+    }
+    assert!(
+        section.contains("wait_agent") && section.contains("timeout_secs"),
+        "wait_agent 索引应含可选参数形状：{section}"
+    );
+}
+
 /// v1.0.440：延迟工具必须能被装载，装载后进入模型可见清单且不再延迟。
 ///
 /// 这是整套延迟机制的契约测试：只进不出（装载不回来）的池子等于

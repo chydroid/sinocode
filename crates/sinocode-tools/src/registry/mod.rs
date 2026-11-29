@@ -2264,7 +2264,9 @@ impl ToolRegistry {
                 },
                 "required": ["id", "message"]
             }))
-            .with_system_prompt_snippet("给运行中的子代理补充指令（Fork 进程模式不支持）")
+            .with_system_prompt_snippet(
+                "给运行中的子代理补充指令：必填 id（来自 list_agents）、message（Fork 进程模式不支持）",
+            )
             .with_usage_guidelines([
                 "只在子代理跑偏/需要补约束时用；不要用它替代正常的并行派发",
                 "消息在下一轮推理前生效，不打断当前推理",
@@ -2289,7 +2291,15 @@ impl ToolRegistry {
                 },
                 "required": ["id"]
             }))
-            .with_system_prompt_snippet("等待某个子代理结束（默认 60s，最多 600s）")
+            .with_system_prompt_snippet(
+                "等待子代理结束：必填 id（子代理 id，来自 list_agents），可选 timeout_secs 整数秒（默认60最多600）；\
+                 run_subagents_parallel 的批次请直接结束本轮等自动回填，不要用本工具轮询",
+            )
+            .with_usage_guidelines([
+                "必须传 id（来自 list_agents），不传会被参数闸门整批拦下",
+                "timeout_secs 必须是整数（不是字符串），默认 60、上限 600",
+                "run_subagents_parallel 派发的批次用 read_tool_result / 结束本轮等待自动回填，不要用本工具轮询",
+            ])
             .with_deferred(),
         )?;
 
@@ -2309,7 +2319,9 @@ impl ToolRegistry {
                 },
                 "required": ["id"]
             }))
-            .with_system_prompt_snippet("中断子代理（跑偏/重复/不再需要时用）")
+            .with_system_prompt_snippet(
+                "中断子代理（跑偏/重复/不再需要时用）：必填 id（来自 list_agents）",
+            )
             .with_usage_guidelines([
                 "只在确实要放弃该子代理时用；仅想纠偏优先 send_message",
                 "中断后该子代理的产出可能不完整，不要把它当成功结果",

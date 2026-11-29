@@ -1080,6 +1080,13 @@ impl AgentLoop {
         // `tool_arguments_truncated`（已登记进 `TRUNCATED_FINISH_REASONS`），
         // `step_decide` 会为同批每个调用补失败 tool_result、不执行任何调用，
         // 并明确提示模型「参数没传完、拆小调用重发」，从根上打断重试死循环。
+        //
+        // 2026-11-29 10:07 修正（wait_agent `{}` / `{"agent_id":...}`）：
+        // 「JSON 文本被截断」与「合法 JSON 缺必填字段」是两种成因，原来都被
+        // 贴上「参数在流式传输中被截断/损坏」并弹黄色诊断，后者其实是模型
+        // 字段名写错/漏填（尤其延迟工具：schema 不在模型清单里，它只能猜）。
+        // 这里只给前者弹传输故障诊断；两者仍整批失败化，但由 step_decide
+        // 按原始 arguments 给出可执行的字段名纠错提示。
         let mut arg_diags: Vec<String> = Vec::new();
         let mut arguments_truncated = false;
         for tc in &tool_calls {
@@ -1087,7 +1094,7 @@ impl AgentLoop {
             // 使用 models 层的**共享**判定，避免本处与执行层各自漂移。
             // 空串 / 非对象 / 非法 JSON 都算「传输中被截断或模型没给全」。
             let args_check = sinocode_models::types::check_finished_tool_arguments(raw);
-            // 判定「数据确实丢了」的两条互不依赖工具快照的充分条件：
+            // 判定「JSON 文本本身没传完」的两条互不依赖工具快照的充分条件：
             // ① 该工具本应带参数（properties 非空）却拿到空/残缺参数；
             // ② 参数文本以 `{`/`[` 开头却解析失败——这必然是被截断/损坏的
             //    JSON 结构，与工具是否需要参数无关（工具清单为空/未同步时
@@ -1096,13 +1103,13 @@ impl AgentLoop {
             let looks_like_object = raw.starts_with('{') || raw.starts_with('[');
             let accepts_parameters = self.tool_accepts_parameters(&tc.function.name);
             // 语法合法的对象若缺**业务必填参数**（排除框架注入的 intent），
-            // 说明参数在流式传输中整段丢失、或模型确实漏填。两种情形都不该
-            // 原样执行：执行器只会报「缺少 tasks/content」这类症状错误，模型
-            // 据此反复重发同一组坏参数（会话实证 session_202611060915358590001
-            // 里 run_subagents_parallel 连发 14 次、session_202611060100134580000
-            // 里 write_file 空参）。覆盖 `{}` 与 `{"intent":...}` 等非空缺参形态。
-            // 用 registry 原始 schema 的 required（剔除 intent）判定，避免误伤
-            // list_directory / read_file / search_files 这类允许空参调用的工具。
+            // 说明模型字段名写错或漏填。仍要整批失败化以免执行坏调用、打断
+            // 「原样重发同一组坏参数」的死循环（会话实证
+            // session_202611060915358590001 里 run_subagents_parallel 连发 14 次），
+            // 但这是**模型侧参数错误，不是传输截断**：不弹黄色的「被截断/损坏」
+            // 诊断，也不把 SSE 丢包算到它头上。具体缺哪个字段、正确字段名是什么
+            // 由 step_decide 对照原始 arguments 给出（对延迟工具尤其重要——
+            // 反馈里那句「对照 JSON Schema」在模型侧根本无法执行）。
             let missing_required = if args_check.is_ok() {
                 serde_json::from_str::<serde_json::Value>(raw)
                     .ok()
@@ -1111,21 +1118,20 @@ impl AgentLoop {
             } else {
                 Vec::new()
             };
-            let data_lost = match &args_check {
-                Err(_) => accepts_parameters || looks_like_object,
-                Ok(()) => !missing_required.is_empty(),
-            };
-            if data_lost {
+
+            // 只有 JSON 文本**结构性**没传完才弹截断诊断；合法 JSON 缺字段是
+            // 模型笔误，给用户弹「流式传输中被截断」等于把模型笔误误报成系统 bug。
+            if let Err(e) = &args_check {
+                if accepts_parameters || looks_like_object {
+                    arguments_truncated = true;
+                    let preview: String = raw.chars().take(120).collect();
+                    arg_diags.push(format!(
+                        "{} 参数在流式传输中被截断/损坏（{}），原始片段：{}",
+                        tc.function.name, e, preview
+                    ));
+                }
+            } else if !missing_required.is_empty() {
                 arguments_truncated = true;
-                let reason = match &args_check {
-                    Err(e) => e.clone(),
-                    Ok(()) => format!("参数对象缺少必填字段: {}", missing_required.join(", ")),
-                };
-                let preview: String = raw.chars().take(120).collect();
-                arg_diags.push(format!(
-                    "{} 参数在流式传输中被截断/损坏（{}），原始片段：{}",
-                    tc.function.name, reason, preview
-                ));
             }
         }
         let sse_drops =

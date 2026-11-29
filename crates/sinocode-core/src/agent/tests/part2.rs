@@ -1687,6 +1687,186 @@ async fn test_collect_stream_fails_empty_required_args_for_deferred_tools() {
     );
 }
 
+/// 回归 2026-11-29 10:07 GUI 会话（session_202611290955444620002）：
+/// 模型派发 3 个子代理后连着两次调用 `wait_agent` —— 第一次 `{}`，第二次
+/// `{"agent_id":"3fd5a8c5-...","timeout_secs":"600"}`。两段 arguments 都是
+/// **语法完整的 JSON**，属于字段名写错/漏填，不是流式截断。旧实现把两者都
+/// 弹成黄色的「参数在流式传输中被截断/损坏」，把模型笔误误报成系统 bug；
+/// 回执又让模型「对照 JSON Schema」，而 wait_agent 是延迟工具、schema 根本
+/// 不在模型可见清单里，于是它继续猜 `agent_id`，连撞两堵墙。
+/// 修复后：仍整批失败化（不执行坏调用），但不再弹传输截断诊断。
+#[tokio::test]
+async fn test_collect_stream_valid_json_missing_field_is_not_transport_diagnostic() {
+    use sinocode_models::error::ModelError;
+
+    fn tc_chunk(args: &str) -> ChatStreamChunk {
+        ChatStreamChunk {
+            capture_warnings: Vec::new(),
+            capture_logprob_mode: None,
+            prompt_token_ids: None,
+            completion_token_ids: None,
+            per_token_logps: None,
+            id: "chunk-tc".to_string(),
+            model: "mock-model".to_string(),
+            choices: vec![sinocode_models::types::StreamChoice {
+                index: 0,
+                delta: sinocode_models::types::DeltaMessage {
+                    content: None,
+                    tool_calls: Some(vec![sinocode_models::types::ToolCallDelta {
+                        index: 0,
+                        id: Some("call_wait_1".to_string()),
+                        name: Some("wait_agent".to_string()),
+                        arguments: Some(args.to_string()),
+                    }]),
+                    thinking: None,
+                    reasoning_content: None,
+                },
+                finish_reason: Some("tool_calls".to_string()),
+            }],
+            usage: None,
+            thinking_signature: None,
+        }
+    }
+
+    type TestStream = Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>;
+    let provider = MockProvider::new_with_text_response("test");
+    let mut agent = create_test_agent(provider);
+
+    for args in [
+        "{}",
+        r#"{"agent_id":"3fd5a8c5-0e7a-4290-9a89-199a45649ae8","timeout_secs":"600"}"#,
+    ] {
+        let stream: TestStream = Box::new(futures::stream::iter(vec![Ok::<_, ModelError>(
+            tc_chunk(args),
+        )]));
+        let (_content, _tool_calls, _usage, _rule, finish_reason) =
+            agent.collect_stream(stream).await.expect("流收集应成功");
+        assert_eq!(
+            finish_reason.as_deref(),
+            Some("tool_arguments_truncated"),
+            "缺必填字段仍须整批失败化，不能放行坏调用：{args:?}"
+        );
+    }
+
+    let mut warnings = Vec::new();
+    if let Some(rx) = agent.event_rx.as_mut() {
+        while let Ok(event) = rx.try_recv() {
+            if let AgentStreamEvent::Warning(text) = event {
+                warnings.push(text);
+            }
+        }
+    }
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w.contains("wait_agent 参数在流式传输中被截断/损坏")),
+        "合法 JSON 缺字段是模型笔误，不应误报为流式截断，实际警告：{warnings:?}"
+    );
+}
+
+/// 反向对照：JSON 文本真的被截断时，黄色诊断仍须照常弹出。
+#[tokio::test]
+async fn test_collect_stream_still_warns_on_structurally_broken_arguments() {
+    use sinocode_models::error::ModelError;
+
+    let chunk = ChatStreamChunk {
+        capture_warnings: Vec::new(),
+        capture_logprob_mode: None,
+        prompt_token_ids: None,
+        completion_token_ids: None,
+        per_token_logps: None,
+        id: "chunk-tc".to_string(),
+        model: "mock-model".to_string(),
+        choices: vec![sinocode_models::types::StreamChoice {
+            index: 0,
+            delta: sinocode_models::types::DeltaMessage {
+                content: None,
+                tool_calls: Some(vec![sinocode_models::types::ToolCallDelta {
+                    index: 0,
+                    id: Some("call_write_1".to_string()),
+                    name: Some("write_file".to_string()),
+                    arguments: Some(r##"{"file_path":"D:/x.md","content":"# 未闭合"##.to_string()),
+                }]),
+                thinking: None,
+                reasoning_content: None,
+            },
+            finish_reason: Some("tool_calls".to_string()),
+        }],
+        usage: None,
+        thinking_signature: None,
+    };
+    type TestStream = Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>;
+    let provider = MockProvider::new_with_text_response("test");
+    let mut agent = create_test_agent(provider);
+    let stream: TestStream = Box::new(futures::stream::iter(vec![Ok::<_, ModelError>(chunk)]));
+    let (_content, _tool_calls, _usage, _rule, finish_reason) =
+        agent.collect_stream(stream).await.expect("流收集应成功");
+    assert_eq!(finish_reason.as_deref(), Some("tool_arguments_truncated"));
+
+    let mut warnings = Vec::new();
+    if let Some(rx) = agent.event_rx.as_mut() {
+        while let Ok(event) = rx.try_recv() {
+            if let AgentStreamEvent::Warning(text) = event {
+                warnings.push(text);
+            }
+        }
+    }
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("write_file 参数在流式传输中被截断/损坏")),
+        "结构性截断必须保留黄色诊断，实际警告：{warnings:?}"
+    );
+}
+
+/// 缺参回执必须给出**正确字段名**，不能只说「补齐必填字段」让模型继续猜别名。
+#[test]
+fn test_invalid_arguments_feedback_names_correct_wait_agent_field() {
+    use sinocode_tools::registry::ToolRegistry;
+
+    let registry = ToolRegistry::default();
+    let schema = registry.get("wait_agent").map(|t| t.parameters);
+    let spec = super::step_decide::format_param_spec(schema.as_ref());
+    assert!(spec.contains("id"), "参数说明必须点名 id，实际：{spec}");
+    assert!(
+        spec.contains("timeout_secs"),
+        "参数说明应包含 timeout_secs，实际：{spec}"
+    );
+    assert!(!spec.contains("intent"), "框架字段 intent 不应出现在说明里");
+
+    let feedback = super::step_decide::invalid_arguments_feedback(
+        "wait_agent",
+        r#"{"agent_id":"3fd5a8c5-0e7a-4290-9a89-199a45649ae8","timeout_secs":"600"}"#,
+        &["id".to_string()],
+        &spec,
+    );
+    assert!(
+        feedback.contains("不是传输截断"),
+        "合法 JSON 缺字段必须澄清不是截断，实际：{feedback}"
+    );
+    assert!(feedback.contains("缺少必填字段（id）"), "实际：{feedback}");
+    assert!(
+        feedback.contains("agent_id, timeout_secs"),
+        "应回显模型实际提供的字段名以便对照，实际：{feedback}"
+    );
+    assert!(
+        feedback.contains("不要凭猜测写别名"),
+        "必须阻止模型继续猜别名，实际：{feedback}"
+    );
+
+    // 同批里参数完好的调用被批次失败化带累时，不得输出空括号的
+    // 「缺少必填字段（）」——那会让模型去修一条本来没问题的调用。
+    let bystander = super::step_decide::invalid_arguments_feedback("list_agents", "{}", &[], "");
+    assert!(
+        bystander.contains("同批其它调用"),
+        "需说明是被同批坏调用带累，实际：{bystander}"
+    );
+    assert!(
+        !bystander.contains("缺少必填字段（）"),
+        "不得输出空括号缺参提示，实际：{bystander}"
+    );
+}
+
 /// 回归 session_202611062313529260001（2026-11-06 23:32，本机安装版 1.0.555）：
 /// 6 次 `write_file` 调用 arguments 全为空对象 `{}`，全部直达执行器，只被
 /// `"content" is a required property` 这一症状错误挡回；模型 reasoning 三次写

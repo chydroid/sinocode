@@ -44,6 +44,14 @@ export const PermissionApprovalCard = ({
   const [showWhitelistInput, setShowWhitelistInput] = useState(false);
   const [pathPattern, setPathPattern] = useState("");
   const [submitted, setSubmitted] = useState(false);
+  const [ack, setAck] = useState(false);
+
+  // 受保护类型文件（.env 等）：后端拒绝原因带稳定前缀。这类拒绝必须走
+  // 「客观告知可能含敏感信息 → 用户勾选确认 → 再确认按路径授权」两步，
+  // 不能点一下「允许」就整工具放行。
+  const sensitive = item.tools.some((tool) =>
+    /受保护(类型文件|目录|文件)/.test(tool.reason),
+  );
 
   // ── 放行能力：判定权在执行器 ──
   // 老事件没有 can_grant / path_target 字段 → 按旧行为处理（按钮可点、不猜路径）
@@ -78,7 +86,8 @@ export const PermissionApprovalCard = ({
   const done = resolved === true || submitted;
   const blocked = !isRunning || done;
   // 「允许」（本次/本会话放行）能不能解开这次拒绝：执行器说不行就是不行
-  const approveDisabled = blocked || !canGrant;
+  // 受保护文件不允许「整工具允许」这种粗粒度放行，只能按精确路径授权
+  const approveDisabled = blocked || !canGrant || sensitive;
   // 「加入白名单」有两条路：给了目标路径 → 按路径放行（路径授权独立于 can_grant，
   // 受保护文件这类拒绝正是靠它解开）；没给目标路径 → 退化为工具名白名单，
   // 那条路与「允许」同源，需要 can_grant。
@@ -128,11 +137,27 @@ export const PermissionApprovalCard = ({
             <div className="mt-1 text-2xs text-text-tertiary leading-relaxed">
               {t("chat.approval.path_pattern_hint")}
             </div>
+            {sensitive && (
+              <div className="mt-2 p-2 rounded bg-warning/10 border border-warning/30 text-2xs text-warning leading-relaxed">
+                {t("chat.permission.sensitive_warning")}
+                <label className="flex items-center gap-1.5 mt-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={ack}
+                    onChange={(e) => setAck(e.target.checked)}
+                    disabled={blocked}
+                    className="accent-warning"
+                  />
+                  {t("chat.permission.sensitive_ack")}
+                </label>
+              </div>
+            )}
             <div className="flex gap-2 mt-2">
               <button
                 onClick={() => {
                   setShowWhitelistInput(false);
                   setPathPattern("");
+                  setAck(false);
                 }}
                 className="px-2 py-1 text-xs bg-surface-hover text-text-secondary rounded hover:bg-surface-hover/70"
               >
@@ -148,12 +173,15 @@ export const PermissionApprovalCard = ({
                     onApproval(true, true, undefined, item.id);
                   }
                   setPathPattern("");
+                  setAck(false);
                   setSubmitted(true);
                 }}
-                disabled={blocked}
+                disabled={blocked || (sensitive && !ack)}
                 className="px-2 py-1 text-xs bg-primary/20 text-primary rounded hover:bg-primary/30 disabled:opacity-50"
               >
-                {t("chat.approval.confirm_whitelist")}
+                {sensitive
+                  ? t("chat.permission.confirm_sensitive")
+                  : t("chat.approval.confirm_whitelist")}
               </button>
             </div>
           </div>
@@ -194,6 +222,8 @@ export const PermissionApprovalCard = ({
                     setShowWhitelistInput(true);
                     return;
                   }
+                  // 受保护文件没有精确目标路径时绝不退化成整工具放行
+                  if (sensitive) return;
                   onApproval(true, true, undefined, item.id);
                   setSubmitted(true);
                 }}

@@ -210,6 +210,10 @@ const en: TranslationDict = {
   "chat.permission.title": "Permission Request:",
   "chat.permission.reason": "Denial Reason",
   "chat.permission.cannot_unblock": "Approval cannot lift this denial (change the tool or the safety config)",
+  // Protected file types (.env etc.): informed disclosure + second confirmation
+  "chat.permission.sensitive_warning": "This file may contain sensitive data such as API keys or passwords. A path grant allows reading it in this and future sessions. Confirm you really need access and accept the risk.",
+  "chat.permission.sensitive_ack": "I understand the risk and still need access",
+  "chat.permission.confirm_sensitive": "Confirm access",
 
   // Session management
   "chat.session.close_running": "Agent is running, cannot close this session",

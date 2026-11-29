@@ -1,3 +1,39 @@
+## [Unreleased] — 2026-11-29
+
+### 修复：GUI 子代理等待时 wait_agent 连续失败 + 两条误报的黄色工具诊断
+
+触发点：2026-11-29 10:07 GUI 会话（`session_202611290955444620002`）。`run_subagents_parallel` 派出 3 个子代理后，模型连发 `wait_agent({})` 与 `wait_agent({"agent_id":"3fd5a8c5-…","timeout_secs":"600"})`，两次都被参数闸门整批拦下，聊天区弹出两条黄色 `[工具参数诊断] wait_agent 参数在流式传输中被截断/损坏（参数对象缺少必填字段: id）`。
+
+根因（三层叠加）：
+
+1. **延迟工具的参数名对模型不可见**（`crates/sinocode-tools/src/registry/mod.rs`）：`wait_agent` 停在延迟池，`<deferred_tools>` 索引只有一句用途、没有 `id`；完整 schema 只在「成功执行 → executor 装载 → `sync_deferred_tools`」后才进入模型清单。而坏参数在装载前就被拦下，于是模型陷入「反馈让它对照 JSON Schema，但 schema 不在清单里」的死循环，只能凭猜测写出 `agent_id`。
+2. **诊断把模型笔误误报成传输故障**（`crates/sinocode-core/src/agent/stream_inference.rs`）：参数闸门把「JSON 文本真的被截断」与「合法 JSON 缺必填字段」合并成同一个 `arguments_truncated` 分支，后者也打上「在流式传输中被截断/损坏」并弹黄色诊断。会话里两段 arguments 都是**语法完整的 JSON**，不存在任何流式截断。
+3. **回执没有可执行纠错信息**（`crates/sinocode-core/src/agent/step_decide.rs`）：旧文案一律说「可能被截断，请对照 JSON Schema 补齐字段」，既没点明字段名写错，也没给出正确字段名，模型据此继续原样重发。
+
+修复：
+
+- `wait_agent` / `send_message` / `interrupt_agent` 的延迟索引文案补上参数形状（`id` 必填、`timeout_secs` 类型与范围），并明确「`run_subagents_parallel` 批次直接结束本轮等自动回填，不要用 wait_agent 轮询」——模型调用前即可看到正确参数名，不再需要装载后的 schema。
+- `collect_stream` 的参数闸门分流：只有 `check_finished_tool_arguments` 判 **Err**（空串/半截 JSON/非对象）才弹黄色「流式传输中被截断/损坏」诊断并把 SSE 丢包作为归因；合法 JSON 缺字段仍整批失败化（不执行坏调用、不打断重试死循环），但不再弹传输故障诊断。
+- `step_decide` 的流式整批失败与非流式逐调用拦截两处回执，改为按原始 arguments 分流：结构性截断说「文本没传完」，合法 JSON 缺字段则明确「这不是传输截断，是字段名写错/漏填」，回显模型实际提供的字段，并从 registry schema 生成「字段名(类型,必填/可选)」清单要求严格照填，杜绝继续猜别名。
+
+验证：`cargo test -p sinocode-tools --lib registry::tests`（35 通过，新增延迟索引参数形状断言）；`cargo test -p sinocode-core --lib`（新增 3 个回归用例：合法 JSON 缺字段不弹截断诊断 / 结构性截断仍弹诊断 / 回执点名 `id` 并回显 `agent_id`；`test_collect_stream*` 5 项、`wait_agent` 2 项、`step_decide_gate` 1 项均通过）。
+
+### 改进：子代理调度提示不再被模型复述给用户
+
+同会话 10:07 模型在派发后输出「按指示不空转轮询…本轮结束，等待子代理结果」。用户反馈两点：`按指示不空转轮询` 是内部调度细节不必让用户知道；`本轮结束` 会被误读成会话结束（`等待子代理结果` 本身要保留）。模型并非凭空写这句话，而是把 `run_subagents_parallel` 工具结果里的调度指令原样复述——那段文字既是给模型的指令又对用户可见。
+
+- `crates/sinocode-core/src/agent/tool_execution.rs`、`crates/sinocode-tools/src/tool_result_store.rs`：把两段文案拆成「【内部调度提示 — 只给你自己看，不要写进给用户的回复】」与「【给用户的回复】只说一句简短进度」两层，明确禁止复述轮询/token 等内部细节，并只禁「本轮结束」措辞（保留「等待子代理结果」）。
+
+### 修复：受保护类型文件拒绝文案不准 + 增加知情授权途径
+
+同会话 10:15 模型读 `D:/develop/gifts_delivery/.env` 失败，界面显示「权限不足: 禁止访问受保护路径: … (匹配: .env)」。`.env` 是按**文件名/类型**匹配，并非目录路径越界，文案误导；且旧实现把受保护文件一律硬拒、连审批条都不弹，用户没有任何授权途径。
+
+- `crates/sinocode-sandbox/src/permission.rs`：`path_matches_protected` 的文件名/类型命中改为「禁止访问受保护类型文件」，目录型条目（`.ssh/`、`.aws/`）仍写「受保护目录」；`ApprovalResult::is_protected_file_denial()` 供上层统一识别。
+- `crates/sinocode-sandbox/src/guard.rs`：受保护文件从「硬拒且不弹窗」改为**可询问类拒绝**（`ApprovalRequired`），破坏性命令与 `approval_policy=never` 仍保持硬拒。
+- `gui/src/components/chat/permission.tsx` + i18n：受保护文件的权限卡片新增客观风险告知（「可能包含密钥、口令等敏感信息」），并把授权做成两步——先勾选「我已知晓风险，确需访问该文件」，再确认按精确路径放行；粗粒度「允许」按钮对此类拒绝禁用，避免整工具放行。沿用既有 `ApprovedWithPath` → `allow_path` 持久化路径白名单通道，可随时撤销。
+
+验证：`cargo test -p sinocode-sandbox --lib`（115 通过，新增受保护文件文案与可询问性断言）；`cargo test -p sinocode-tools --lib`（786 通过 / 1 跳过）；`cargo test -p sinocode-core --lib`（2585 全过）；GUI `npm run typecheck` 干净、`npm run test`（592 通过 / 1 跳过，更新权限卡片两步确认用例）；`cargo fmt --all -- --check`、三个 crate 的 `clippy -- -D warnings`、`check-wiring.ps1`（139 契约 0 失败）均通过。
+
 ## [1.0.607] — 2026-11-28
 
 ### 改进：TUI 视觉一致性 / 可读性 / 精致度（P1–P4）

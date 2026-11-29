@@ -208,6 +208,10 @@ const zhCN = {
   "chat.permission.title": "权限请求：",
   "chat.permission.reason": "拒绝原因",
   "chat.permission.cannot_unblock": "授权无法解除该拒绝（需调整工具本身或安全配置）",
+  // 受保护类型文件（.env 等）：知情告知 + 二次确认
+  "chat.permission.sensitive_warning": "该文件可能包含密钥、口令等敏感信息。按路径授权后，本会话及后续会话都可读取它，请确认你确实需要访问，并自行承担泄露风险。",
+  "chat.permission.sensitive_ack": "我已知晓风险，确需访问该文件",
+  "chat.permission.confirm_sensitive": "确认授权访问",
 
   // 会话管理
   "chat.session.close_running": "Agent 运行中，无法关闭此会话",

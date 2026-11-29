@@ -103,11 +103,13 @@ impl SandboxGuard {
             let would_ask = if check_result.is_allowed() {
                 self.permission_manager.classify_action(&request) == ActionTier::RequiresPermission
             } else {
-                // 硬性拒绝里只有「可询问命令」会进入审批链路；破坏性命令等不可询问。
-                matches!(request.operation, OperationType::CommandExecute)
-                    && !self
-                        .permission_manager
-                        .is_destructive_command(&request.target)
+                // 硬性拒绝里「可询问命令」与「受保护文件（知情后按路径放行）」
+                // 会进入审批链路；破坏性命令等不可询问。
+                check_result.is_protected_file_denial()
+                    || (matches!(request.operation, OperationType::CommandExecute)
+                        && !self
+                            .permission_manager
+                            .is_destructive_command(&request.target))
             };
             if would_ask {
                 let reason = "approval_policy=never：该操作需要审批，按策略确定性拒绝".to_string();
@@ -138,19 +140,25 @@ impl SandboxGuard {
                 ApprovalResult::Denied { reason } => Some(reason.clone()),
                 _ => None,
             };
-            // 是否可询问：命令操作且非破坏性 → 可询问；文件/网络等其他操作保持原硬拒语义
+            // 是否可询问：命令操作且非破坏性，或受保护文件/目录（用户知情后
+            // 可按精确路径放行）。其余文件/网络操作保持原硬拒语义。
+            // 受保护文件过去一律硬拒、连审批条都不弹，用户既看不到「为什么」也
+            // 没有授权途径（2026-11-29 `.env` 实测）；现在改为可询问，由界面
+            // 做敏感信息告知 + 二次确认后按路径放行。
             let is_askable_command = matches!(request.operation, OperationType::CommandExecute)
                 && !self
                     .permission_manager
                     .is_destructive_command(&request.target);
-            if is_askable_command {
+            let is_protected_file = check_result.is_protected_file_denial();
+            if is_askable_command || is_protected_file {
                 // 用户在上一轮审批条里已经「本次允许」过同一操作：这次放行并消费授权。
                 // 没有这一步，执行器的 approve_once 守卫解不开沙箱门，批准完下一轮
-                // 还会再弹一遍（v1.0.538 修的死循环）。只覆盖可询问类拒绝，
-                // 破坏性命令/受保护文件等硬拒走不到这里，依然拦得住。
-                if self
-                    .permission_manager
-                    .take_once_grant(&request.operation, &request.target)
+                // 还会再弹一遍（v1.0.538 修的死循环）。只覆盖可询问命令，
+                // 受保护文件走按路径授权（持久化白名单），不走一次性授权。
+                if is_askable_command
+                    && self
+                        .permission_manager
+                        .take_once_grant(&request.operation, &request.target)
                 {
                     let entry = AuditLogger::create_entry_with_tier(
                         request.operation.clone(),
@@ -168,7 +176,12 @@ impl SandboxGuard {
                 }
                 let reason = match &check_result {
                     ApprovalResult::Denied { reason } => reason.clone(),
-                    _ => "命令权限不足，需要用户确认".to_string(),
+                    _ => "权限不足，需要用户确认".to_string(),
+                };
+                let decided_by = if is_protected_file {
+                    "protected_file.askable"
+                } else {
+                    "hard_deny"
                 };
                 let entry = AuditLogger::create_entry_with_tier(
                     request.operation.clone(),
@@ -180,7 +193,7 @@ impl SandboxGuard {
                     None,
                 )
                 .with_phase(ApprovalPhase::Decided)
-                .with_decided_by("hard_deny");
+                .with_decided_by(decided_by);
                 self.audit_logger.log(entry).await;
                 return Err(SandboxError::ApprovalRequired(reason));
             }
@@ -421,6 +434,33 @@ mod tests {
             RiskLevel::Dangerous,
         );
         assert!(guard.guard_operation(request).await.is_err());
+    }
+
+    /// 2026-11-29：受保护类型文件不再是「硬拒且无途径」，而是可询问类拒绝——
+    /// 界面先告知可能含敏感信息，再由用户二次确认按精确路径放行。
+    #[tokio::test]
+    async fn test_guard_protected_file_is_askable_denial() {
+        use crate::error::SandboxError;
+        let dir = tempfile::tempdir().unwrap();
+        let mut guard = SandboxGuard::with_log_dir(test_config(), dir.path().to_path_buf());
+
+        let request = OperationRequest::new(
+            OperationType::FileRead,
+            "D:/proj/.env".to_string(),
+            RiskLevel::Low,
+        );
+        match guard.guard_operation(request).await {
+            Err(SandboxError::ApprovalRequired(reason)) => {
+                assert!(
+                    reason.starts_with("禁止访问受保护类型文件"),
+                    "拒绝原因必须准确指向文件类型，实际: {reason}"
+                );
+            }
+            other => panic!(
+                "受保护类型文件应返回 ApprovalRequired（可询问），实际: {:?}",
+                other
+            ),
+        }
     }
 
     /// v1.0.279 回归：破坏性命令 → 硬性 PermissionDenied（绝不弹窗审批）
