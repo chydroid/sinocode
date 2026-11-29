@@ -1351,7 +1351,10 @@ pub(super) fn adaptive_stall_nudge_should_fire(
 /// 决策门。模型可以直接挑"改代码"执行——该会话在 18:23 试修 B1，18:38 又回滚，
 /// 多耗约 15 分钟。分两阶段把"交付结论并明确决策"与"按决策行动"拆开：
 ///
-/// - stage 0：硬停阈值的一半（默认 32 轮）——只要求写结论 + 明确决策，**本轮不改文件**；
+/// - stage 0：**最多 16 轮**（旧口径是硬停阈值的一半，历史配置里 `max=64` 时
+///   要等到第 32 轮才提示；2026-11-29 15:50 会话前 10 轮重复搜索零干预，
+///   第 32 轮才出第一条提醒，太晚）。取 `min(max/2, 16)`：默认 `max=16` 仍是
+///   第 8 轮，历史配置 `max=64` 提前到第 16 轮。
 /// - stage 1：硬停阈值的 3/4（默认 48 轮）——要求按已声明的决策立即行动或收尾，
 ///   不再重新探查；
 /// - stage >= 2：不再提示，交给硬停兜底。
@@ -1362,7 +1365,7 @@ pub(super) fn low_output_nudge_checkpoint(max_consecutive: u64, stage: u8) -> Op
         return None;
     }
     match stage {
-        0 => Some((max_consecutive / 2).max(1)),
+        0 => Some((max_consecutive / 2).clamp(1, 16)),
         1 => Some((max_consecutive * 3 / 4).max(1)),
         _ => None,
     }

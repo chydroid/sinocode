@@ -1079,9 +1079,11 @@ fn test_resolve_cache_observation_provider_uses_actual_route() {
 /// 低产出空转的分阶段收敛提示检查点。
 #[test]
 fn test_low_output_nudge_checkpoint_stages() {
-    assert_eq!(low_output_nudge_checkpoint(64, 0), Some(32));
+    // 2026-11-29：历史配置 max=64 的 stage-0 从 32 轮提前到 16 轮。
+    assert_eq!(low_output_nudge_checkpoint(64, 0), Some(16));
     assert_eq!(low_output_nudge_checkpoint(64, 1), Some(48));
     assert_eq!(low_output_nudge_checkpoint(64, 2), None);
+    assert_eq!(low_output_nudge_checkpoint(32, 0), Some(16));
     assert_eq!(low_output_nudge_checkpoint(8, 0), Some(4));
     assert_eq!(low_output_nudge_checkpoint(8, 1), Some(6));
     assert_eq!(low_output_nudge_checkpoint(1, 0), None);
