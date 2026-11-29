@@ -14,6 +14,39 @@
 验证：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test -p sinocode-core --lib`（2593 passed）、`cargo test -p sinocode-tools --lib`（790 passed / 1 ignored）、`mcp_conformance`、`check-wiring.ps1`（139/139）、`cargo metadata --locked`、GUI `npm run typecheck` / `npm run test`（621 passed）/ `npm run test:e2e`（7 passed）均通过。
 
 
+## [1.0.610] — 2026-11-30
+
+### 复核 21 点后会话：修复批次参数哨兵、路径别名 schema 与目标状态恢复
+
+发布前再次复核 `session_202611292108397500000` 的修复后确认三处残余风险：
+
+- `step_decide` 的整批失败化入口此前只认 `TRUNCATED_FINISH_REASONS`，
+  `collect_stream` 新设的 `tool_arguments_invalid` 哨兵未进入该分支；同批里一条
+  坏参数调用和一条好参数调用会分开处理，好参数仍可能执行。现在批次入口显式
+  放行 `is_tool_arguments_invalid()`，但保持该哨兵不属于「截断」集合，避免污染
+  流式截断语义。
+- `write_file` 的 schema 曾把 `file_path` 硬塞进通用 `required`，而执行器同时
+  接受 `path` / `file_path` / `file`；这会让模型用合法别名时被前置闸门拒绝。
+  现在用 `anyOf` 表达「三个路径别名任一必填」，通用 `required` 仅保留
+  `content`；核心层 `missing_business_required_params` 同步消费 `anyOf`，
+  `format_param_spec` 将别名标为「任一必填」，反馈与真实 schema 一致。
+- `restore_goal_condition_from_history` 以前只看 assistant 的 `create_goal`
+  tool_call，不核对配对 tool_result 是否成功。现在先收集「已创建目标」成功的
+  call_id，只从这些调用恢复 Custom 目标；失败的 create 不再被复活。
+
+另补回一条 UI 回归文案：底部栏 Agent 模式芯片已直接显示模式名（不再带
+「模式:」前缀），e2e 断言同步更新；独立复跑与全量 e2e 均通过。
+
+**验证**：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、
+`cargo clippy --workspace --all-targets -- -D warnings`、
+`cargo test -p sinocode-tools --lib`（791 passed / 1 ignored）、
+`cargo test -p sinocode-core --lib`（2596 passed）、
+`cargo test -p sinocode-tools --test mcp_conformance`、
+`pwsh ./scripts/check-wiring.ps1`（139/139）、
+`cargo metadata --locked --format-version 1`、
+`cd gui && npm run typecheck && npm run test`（621 passed / 1 skipped）、
+`cd gui && npm run test:e2e`（7 passed）全部通过。
+
 ## [1.0.609] — 2026-11-29
 
 ### 调整：低产出空转的首轮收敛提示提前到 16 轮
