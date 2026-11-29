@@ -5916,6 +5916,19 @@ fn keyboard_enhancement_writes_expected_sequence() {
     assert_eq!(buf, b"\x1b[>1u\x1b[<1u");
 }
 
+/// 回归（2026-11-29）：Windows 的 crossterm 0.28 不解析 CSI-u，开启 DISAMBIGUATE
+/// 会让 Ctrl+P 变成输入框里的字面 `[112;5u`（用户实测）。平台门控必须让
+/// Windows 彻底不推送该 flag；Unix 仍保留以增强 Shift+Enter 识别。
+#[test]
+fn keyboard_enhancement_is_disabled_on_windows_only() {
+    assert_eq!(keyboard_enhancement_enabled(), cfg!(not(windows)));
+    #[cfg(windows)]
+    assert!(
+        !keyboard_enhancement_enabled(),
+        "Windows 不得启用 kitty DISAMBIGUATE：crossterm 无 CSI-u 解码"
+    );
+}
+
 // ── 插话和弦（Ctrl+X → Ctrl+S）：生成中立即注入，否则排队 ──────────────────
 //
 // 语义与 GUI 的「插话」按钮一致：走 core 的 soft_interrupt 队列，Agent 在下一个

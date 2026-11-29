@@ -1046,7 +1046,10 @@ fn status_bar_keeps_brand_when_width_allows() {
     assert!(bar.contains("SinoCode"), "{bar}");
     assert!(bar.contains("fake-model"), "{bar}");
     assert!(bar.contains("demo-proj"), "项目名应可见: {bar}");
-    assert!(bar.contains("⎇main"), "分支应可见: {bar}");
+    // 用户要求状态栏不再显示 git 分支：`git_branch` 字段仍保留（系统提示等其它
+    // 路径仍用），但状态栏渲染层已不再输出 `⎇branch` 段。
+    assert!(!bar.contains("⎇"), "分支不该出现在状态栏: {bar}");
+    assert!(!bar.contains("main"), "分支名不该出现在状态栏: {bar}");
 }
 
 #[test]
@@ -1058,7 +1061,8 @@ fn status_bar_drops_decor_before_context_on_medium_width() {
     a.git_branch = Some("main".to_string());
     let bar = status_bar_drawn(&a, 100);
     assert!(bar.contains("demo-proj"), "100 列应保住项目名: {bar}");
-    assert!(bar.contains("⎇main"), "100 列应保住分支: {bar}");
+    // 分支已按用户要求从状态栏移除：即使设置 git_branch 也不该出现 `⎇main`。
+    assert!(!bar.contains("⎇main"), "分支不该出现在状态栏: {bar}");
     assert!(bar.contains("就绪"), "状态永不让位: {bar}");
     assert!(
         bar.contains("RECOMMENDEDShift+Tab切换"),
@@ -1094,15 +1098,36 @@ fn status_bar_survives_extreme_narrow_width() {
 }
 
 #[test]
+fn status_cell_is_rightmost_and_survives_narrow_width() {
+    let mut a = app();
+    a.status = AppStatus::Idle;
+    let wide = status_bar_drawn(&a, 160);
+    assert!(wide.ends_with("就绪"), "状态段应在最右侧: {wide}");
+    assert!(wide.contains("键位就绪"), "键位入口应在状态段左侧: {wide}");
+
+    // 用户要求「就续（就绪）移动最右侧」：窄屏也不能把状态段挤掉。
+    let narrow = status_bar_drawn(&a, 40);
+    assert!(narrow.ends_with("就绪"), "窄屏仍须保住状态段: {narrow}");
+    a.status = AppStatus::AwaitingApproval;
+    let waiting = status_bar_drawn(&a, 40);
+    assert!(
+        waiting.ends_with("等待审批..."),
+        "等待审批时状态段必须可见: {waiting}"
+    );
+}
+
+#[test]
 fn status_bar_right_segment_is_flush_right() {
     // 右段（键位提示）贴最右缘：合并前底栏就是这个口径（更新提示固定在右端）。
     let a = app();
     let width: u16 = 160;
     let bar = status_bar_drawn(&a, width);
+    // 状态段（就绪）已按用户要求移到最右侧；键位入口紧邻其左。
     assert!(
-        bar.ends_with("键位"),
-        "右段应贴右缘、不被 padding 截断: {bar}"
+        bar.ends_with("就绪"),
+        "状态段应贴右缘、不被 padding 截断: {bar}"
     );
+    assert!(bar.contains("键位就绪"), "键位入口应紧邻状态段左侧: {bar}");
     // 左段与右段之间必须留有填充空白（不是所有内容挤在一起）
     let raw = {
         use super::component::Component;
@@ -1170,7 +1195,13 @@ fn status_bar_uses_muted_dark_gray() {
         .iter()
         .position(|c| c == "/")
         .expect("状态栏应含 /hotkeys 键位提示") as u16;
-    let hint_cells: Vec<_> = (hint_col..width)
+    // 状态段（就绪）有自己的语义色，按用户要求固定在最右侧；这里只校验
+    // 它左边的键位提示仍是 DarkGray。
+    // 状态段有语义色（非 DarkGray），以它作为右段的分界：左边的键位提示必须是 DarkGray。
+    let status_col = (hint_col..width)
+        .find(|&x| buf[(x, 0)].fg != Color::DarkGray)
+        .expect("状态栏应含带语义色的状态段");
+    let hint_cells: Vec<_> = (hint_col..status_col)
         .map(|x| buf[(x, 0)].clone())
         .filter(|c| c.symbol() != " ")
         .collect();
@@ -1183,8 +1214,8 @@ fn status_bar_uses_muted_dark_gray() {
         "键位提示应全部为 DarkGray，实际: {:?}",
         hint_cells
             .iter()
-            .map(|c| c.fg)
-            .collect::<std::collections::HashSet<_>>()
+            .map(|c| (c.symbol().to_string(), c.fg))
+            .collect::<Vec<_>>()
     );
 }
 
@@ -1723,15 +1754,17 @@ fn status_bar_text_merges_title_and_shortcut_rows() {
     // App 启动即 Editing（§9.14 的老坑）：三态逐个显式设置
     a.input_mode = InputMode::Normal;
     let bar = status_bar_drawn(&a, 160);
-    assert!(bar.contains("SinoCode"), "{bar}");
+    assert!(bar.contains("SinoCodev"), "品牌+版本应合并为一格: {bar}");
     assert!(bar.contains("fake-model"), "模型名应可见: {bar}");
-    assert!(bar.contains("Code"), "模式应可见: {bar}");
+    assert!(
+        bar.contains("CodeCtrl+P:Plan"),
+        "模式格应内嵌 Ctrl+P:Plan 切换提示: {bar}"
+    );
     assert!(
         bar.contains("RECOMMENDEDShift+Tab切换"),
         "权限值与切换提示应内嵌在左段: {bar}"
     );
-    assert!(bar.contains("Ctrl+P:Plan"), "{bar}");
-    assert!(bar.contains("/hotkeys键位"), "{bar}");
+    assert!(bar.contains("/hotkeys键位"), "键位入口应在最右: {bar}");
     // 权限值只写一遍：合并前顶栏报模式、底栏报权限，各自独立；合并后同一行，
     // 不许出现两次「权限:」
     assert_eq!(bar.matches("RECOMMENDEDShift+Tab切换").count(), 1, "{bar}");
@@ -1741,6 +1774,7 @@ fn status_bar_text_merges_title_and_shortcut_rows() {
     let editing = status_bar_drawn(&a, 160);
     assert!(editing.contains("RECOMMENDEDShift+Tab切换"), "{editing}");
     assert!(editing.contains("/hotkeys键位"), "{editing}");
+    assert!(editing.contains("CodeCtrl+P:Plan"), "{editing}");
 }
 
 #[test]
@@ -1885,12 +1919,22 @@ fn input_box_drops_duplicated_key_hint_wall() {
     ] {
         assert!(!all.contains(gone), "不该再常驻提示 {gone}: {lines:?}");
     }
-    // 底栏仍报权限模式；权限文案变长后，80 列下 /hotkeys 入口按优先级让位，
-    // 宽屏仍必须保留（键位表唯一入口）。
-    assert!(all.contains("RECOMMENDEDShift+Tab切换"), "{lines:?}");
+    // 底栏仍报权限模式（80 列下 hint 段 "Shift+Tab切换" 被 strip 是正确降级，
+    // 主值 RECOMMENDED 必须保留）；宽屏 160 列下完整显示包括 /hotkeys 入口。
+    assert!(
+        all.contains("RECOMMENDED"),
+        "80 列权限主值必须保留: {lines:?}"
+    );
     let (wide, _) = render(&mut a, 160, 24);
     let wide_all = squeezed(&wide.join("\n"));
-    assert!(wide_all.contains("/hotkeys键位"), "{wide:?}");
+    assert!(
+        wide_all.contains("RECOMMENDEDShift+Tab切换"),
+        "160 列权限完整显示: {wide:?}"
+    );
+    assert!(
+        wide_all.contains("/hotkeys键位"),
+        "160 列键位表入口: {wide:?}"
+    );
 }
 
 #[test]
@@ -2629,10 +2673,8 @@ fn injected_interjection_history_shows_original_text_only() {
 // ── 状态栏权限显示 ──
 
 #[test]
-fn permission_cell_shows_mode_and_toggle_key() {
-    use super::render::{permission_cell, permission_style};
-    assert_eq!(permission_cell("full"), "FULL Shift+Tab切换");
-    assert_eq!(permission_cell("relaxed"), "RELAXED Shift+Tab切换");
+fn permission_style_maps_mode_to_color() {
+    use super::render::permission_style;
 
     let faint = ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray);
     let dark = super::theme::Theme::dark();

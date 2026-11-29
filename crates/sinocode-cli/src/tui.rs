@@ -5371,12 +5371,27 @@ fn write_keyboard_ansi(writer: &mut impl std::io::Write, bytes: &[u8]) {
     }
 }
 
+/// 是否启用 kitty keyboard DISAMBIGUATE。
+///
+/// crossterm 0.28.1 的 **Unix** 事件源会解析 `CSI … u`（Ctrl+P → `ESC[112;5u`），
+/// 但 **Windows** 事件源走 Win32 `InputRecord`，完全没有 CSI-u 解码：开启该 flag 后
+/// 终端按协议发出的 `ESC[112;5u` 会被拆成普通字符事件，编辑态把它们插进输入框，
+/// 用户实测就是输入 `[112;5u` 且 Ctrl+P 不切换。故 Windows 下不启用，
+/// 退回传统按键投递（Shift+Enter 降级为普通 Enter，与不支持该协议的终端一致）。
+fn keyboard_enhancement_enabled() -> bool {
+    !cfg!(windows)
+}
+
 fn push_keyboard_enhancement() {
-    write_keyboard_ansi(&mut io::stdout(), KBD_PUSH_ANSI.as_bytes());
+    if keyboard_enhancement_enabled() {
+        write_keyboard_ansi(&mut io::stdout(), KBD_PUSH_ANSI.as_bytes());
+    }
 }
 
 fn pop_keyboard_enhancement() {
-    write_keyboard_ansi(&mut io::stdout(), KBD_POP_ANSI.as_bytes());
+    if keyboard_enhancement_enabled() {
+        write_keyboard_ansi(&mut io::stdout(), KBD_POP_ANSI.as_bytes());
+    }
 }
 
 // =============================================================================
@@ -5745,7 +5760,8 @@ pub async fn run_tui(
     app.provider_name = provider_name;
     // 工作目录：标题栏显示其文件夹名，与系统提示/路径白名单同源
     app.project_dir = project_dir.clone();
-    // git 分支：标题栏展示（读 .git/HEAD 一次，不派生进程）
+    // git 分支：状态栏已按用户要求不显示（读 .git/HEAD 一次，不派生进程）；
+    // 字段暂留供其它展示/诊断路径使用，渲染层不再消费。
     app.git_branch = detect_git_branch(&project_dir);
     // 权限设置互通：App 持有启动配置副本，`/permissions` 的修改经
     // `save_to_user_dir()` 落盘到 ~/.sinocode/config.toml，GUI 设置页读同一份

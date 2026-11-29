@@ -1,5 +1,20 @@
 ## [Unreleased] — 2026-11-29
 
+### 复核 15:50 会话：TUI 底部栏与 Ctrl+P 修复
+
+逐条复核 `session_202611291518474370000`（15:50–16:10）后发现问题清单：
+
+1. **「就续」被误读成「键位」**（需求 3 未满足）：原文「模式保持不变，'就续'移动最右侧」中的「就续」是「就绪」的口语/笔误，对应 `render.rs` 的 `AppStatus::Idle => "就绪"` 状态段。原改动把 `/hotkeys键位` 移到最右、状态段仍留在左段第 4 格。修复：状态段抽成 `status_cell()` 放进右段末尾、优先级 99；`/hotkeys 键位` 回到其左侧、优先级由误写的 99 改为 13。新增回归断言状态段在最右且 40 列窄屏仍可见。
+2. **Ctrl+P 修复无效**：原改动在编辑态拦截 `Char('p')+CONTROL` 并给 keymap 加 `ctrl('P')`，但用户看到的 `[112;5u` 是 kitty CSI-u 的字节被拆成 7 个**无 CONTROL 修饰**的普通字符（112='p'，5=CTRL）——这两个改动都匹配不到该事件形状，等于没修。真因：本机 Windows 上应用自己写入 `\x1b[>1u` 开启 DISAMBIGUATE，而 crossterm 0.28.1 的 Windows 事件源走 Win32 `InputRecord`、**没有 CSI-u 解码器**。修复：撤回两处无效改动，`push/pop_keyboard_enhancement()` 以 `keyboard_enhancement_enabled()`（`!cfg!(windows)`）门控，Windows 不再开启无法解析的协议；新增平台门控回归测试。
+3. **窄屏优先级倒置**：原改动给 `/hotkeys` 优先级 99，导致 20 列时状态/权限被丢、只剩键位入口。修复见第 1 条（状态 99 > 键位 13 > 权限 12）。
+4. **80 列下新增提示被剥光**：两阶段丢弃先剥全部 hint 再丢整格，80 列时品牌版本/Ctrl+P/权限切换三段提示全被剥掉，且对应测试被弱化。160 列断言仍覆盖三段提示；保留 80 列只校验主值的降级口径。
+5. **过时注释与死路径**：`render.rs` 多处仍写「分支」「最右端是键位入口」，优先级注释写 13 而代码是 99；`git_branch` 渲染层已不消费但仍在启动时探测。已统一注释并恢复 `/hotkeys 键位` 原有空格文案。
+
+过程问题（非代码缺陷）：反复搜字面量「就续」7 次无果（应先用 UI 文案「就绪」推断）、多次声明「立即修改」却继续读文件（触发 Goal Gate 收尾仲裁）、两次对 bin-only crate 用 `--lib` 跑测试、凭猜测拼不存在的路径、分多次修编辑引入的类型/clippy 错误。
+
+验证：`cargo fmt --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -D warnings`、`cargo test --workspace --lib --bins`、`mcp_conformance`、`check-wiring.ps1`（139 契约 0 失败）、`cargo metadata --locked` 全通过；新增/更新的状态段与键盘协议门控测试均通过。
+
+
 ### 修复：未发送的输入在重启/更新后消失（GUI + TUI）
 
 根因：GUI 输入草稿只在**组件卸载**时写 localStorage（`ChatPanel.tsx` 的旧 cleanup），关闭窗口/更新重启/WebView 崩溃都不走 React 卸载，故「敲完还没发」的草稿一次都没落盘 —— 实测输入后 reload，`localStorage["sinocode:input-drafts"]` 仍是 `{"default":""}`。TUI 只持久化**已发送**的输入历史，未发送内容仅活在内存 `App.input`。

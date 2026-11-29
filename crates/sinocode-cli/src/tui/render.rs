@@ -197,7 +197,7 @@ pub(super) fn ui(f: &mut Frame, app: &App) -> FrameInfo {
 /// 此前是两条固定信息条：顶栏放品牌/模型/模式/状态/项目/分支，底栏放
 /// 权限模式/切换键/更新提示。两条各占一行、信息互补但有重复（模式与状态
 /// 分居两端），窄屏下反而挤压对话区。现在合成一条：左侧放「运行态」
-/// （品牌/模型/模式/状态/权限），中段放项目/分支，最右放更新与键位表提示。
+/// （品牌/模型/模式/权限），中段放项目，右段放更新/键位提示，最右放状态段。
 pub(super) struct StatusBar;
 impl Component for StatusBar {
     fn render(&self, f: &mut Frame, area: Rect, app: &App) {
@@ -278,11 +278,13 @@ fn render_task_graph_panel(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(paragraph, inner);
 }
 
-/// 状态栏一格：文案 + 样式 + 窄屏丢弃优先级（越大越不该丢）
+/// 状态栏一格：文案 + 样式 + 可选内嵌提示段 + 窄屏丢弃优先级（越大越不该丢）
 #[derive(Clone, Debug)]
 struct BarCell {
     text: String,
     style: Style,
+    /// 内嵌在 text 之后的提示段；窄屏时 hint 段可独立降级（先丢 hint 保留主值）
+    hint: Option<(String, Style)>,
     /// 丢弃优先级：0 = 最先丢，数值越大越晚丢
     priority: u8,
 }
@@ -292,8 +294,29 @@ impl BarCell {
         Self {
             text: text.into(),
             style,
+            hint: None,
             priority,
         }
+    }
+
+    /// 带内嵌提示段（提示段可独立降级：窄屏时先丢 hint 保留主值）
+    fn with_hint(mut self, hint: String, style: Style) -> Self {
+        self.hint = Some((hint, style));
+        self
+    }
+
+    fn width(&self) -> usize {
+        let h = self
+            .hint
+            .as_ref()
+            .map(|(t, _)| UnicodeWidthStr::width(t.as_str()))
+            .unwrap_or(0);
+        UnicodeWidthStr::width(self.text.as_str()) + h
+    }
+
+    /// 丢弃 hint 段（保留主值）
+    fn strip_hint(&mut self) {
+        self.hint = None;
     }
 }
 
@@ -329,11 +352,6 @@ pub(super) fn sticky_prompt_text(app: &App, scroll: usize) -> Option<String> {
     chosen
 }
 
-/// 权限单元格：`FULL Shift+Tab切换`（键位提示内嵌在权限值里，右段不再重复）。
-pub(super) fn permission_cell(mode: &str) -> String {
-    format!("{} Shift+Tab切换", mode.to_ascii_uppercase())
-}
-
 /// 权限颜色：full 红、relaxed 深绿、recommended 深黄、strict 保持原深灰。
 /// 颜色走主题语义字段（浅色主题下经 `light_fg_override` 统一压深），
 /// 不再写死 ANSI 深色 RGB。
@@ -350,16 +368,57 @@ pub(super) fn permission_style(mode: &str, strict_style: Style, theme: Theme) ->
     }
 }
 
-/// 状态栏左段固定的运行态单元格（品牌 / 版本 / 模型 / 模式 / 状态 / 权限）
+/// 状态栏左段固定的运行态单元格（品牌 / 版本 / 模型 / 模式 / 权限）
 ///
 /// 优先级按「用户此刻需要什么」排：
-/// - 状态 / 权限最高：等待审批时首先要知道该不该按 y，而不是跑的是哪个模型；
-/// - 项目 / 分支次之：这是提问上下文，旧顶栏一直常驻显示，不该因为合并而丢；
+/// - 权限最高：等待审批时首先要知道该不该按 y（状态段已移到最右侧，见 status_cell）；
+/// - 项目次之：这是提问上下文，旧顶栏一直常驻显示，不该因为合并而丢；
 /// - 模型 / 模式再次：切模型后确认一眼有用，但 `/model` 随时可查；
 /// - 品牌 / 版本最低：纯装饰，窄屏最先让位。
 fn status_bar_cells(app: &App) -> Vec<BarCell> {
     let faint = Style::default().fg(Color::DarkGray);
     let mode_str = if app.plan_mode { "Plan" } else { "Code" };
+    // 品牌与版本合并为一格（用户要求）：主名青色、版本号 faint 两段，同一格渲染。
+    // 版本作为可剥离的 hint：窄屏先丢版本，再丢整格。
+    let brand_text = " SinoCode".to_string();
+    let brand_hint = format!(" v{}", env!("CARGO_PKG_VERSION"));
+    // 模式格内嵌 Ctrl+P:Plan 切换提示（用户要求）：模式值保留原色（Plan 紫 / Code 绿），
+    // 切换键提示段用 faint（与普通文字一致，不再继承模式色）。提示文案取自生效
+    // 键位表（`TuiAction::TogglePlan` 首选绑定），无绑定时只报模式值不报提示。
+    let plan_key_hint = primary_label(app, keymap::TuiAction::TogglePlan)
+        .map(|k| format!("{k}:Plan"))
+        .unwrap_or_default();
+    let mode_color = if app.plan_mode {
+        Color::Magenta
+    } else {
+        Color::Green
+    };
+    // 权限值与切换提示拆两段：值用权限色（full 红 / relaxed 深绿 / recommended 深黄 /
+    // strict 灰），提示段 ` Shift+Tab切换` 用 faint（与普通文字一致，不再被权限色带色）。
+    let perm_mode = app.config.agent.permission_mode.as_str();
+    let perm_value = perm_mode.to_ascii_uppercase();
+    let perm_style = permission_style(perm_mode, faint, app.theme);
+    vec![
+        // 品牌（青色）+ 版本（faint）内嵌；丢弃优先级 6（低于项目 8，
+        // 40 列极窄屏先丢品牌与版本，保住项目/模型/模式/权限/状态/键位）。
+        BarCell::new(brand_text, Style::default().fg(Color::Cyan), 6).with_hint(brand_hint, faint),
+        BarCell::new(
+            app.model_name.clone(),
+            Style::default().fg(Color::Yellow),
+            9,
+        ),
+        // 模式值（mode_color）+ 内嵌 Ctrl+P:Plan 提示（faint）
+        BarCell::new(mode_str, Style::default().fg(mode_color), 10).with_hint(plan_key_hint, faint),
+        // 权限值（权限色）+ 内嵌 Shift+Tab切换 提示（faint）。
+        // 状态段（就绪/推理中/等待审批等）已按用户要求移到最右侧，见 status_cell。
+        BarCell::new(perm_value.to_string(), perm_style, 12)
+            .with_hint("Shift+Tab切换".to_string(), faint),
+    ]
+}
+
+/// 状态段（用户口语里的「就续」=「就绪」）：固定在状态栏**最右侧**，
+/// 优先级最高，窄屏时最后才让位——等待审批时这是最该被看见的信息。
+fn status_cell(app: &App) -> BarCell {
     let (status_str, status_color) = match app.status {
         AppStatus::Idle => ("就绪", Color::Green),
         AppStatus::Generating => ("推理中...", Color::Yellow),
@@ -367,37 +426,13 @@ fn status_bar_cells(app: &App) -> Vec<BarCell> {
         AppStatus::AwaitingApproval => ("等待审批...", Color::LightRed),
         AppStatus::Error => ("错误", Color::Red),
     };
-    vec![
-        BarCell::new(" SinoCode", Style::default().fg(Color::Cyan), 6),
-        BarCell::new(format!(" v{}", env!("CARGO_PKG_VERSION")), faint, 3),
-        BarCell::new(
-            app.model_name.clone(),
-            Style::default().fg(Color::Yellow),
-            9,
-        ),
-        BarCell::new(
-            mode_str,
-            Style::default().fg(if app.plan_mode {
-                Color::Magenta
-            } else {
-                Color::Green
-            }),
-            10,
-        ),
-        BarCell::new(status_str, Style::default().fg(status_color), 12),
-        BarCell::new(
-            permission_cell(app.config.agent.permission_mode.as_str()),
-            permission_style(app.config.agent.permission_mode.as_str(), faint, app.theme),
-            11,
-        ),
-    ]
+    BarCell::new(status_str, Style::default().fg(status_color), 99)
 }
 
-/// 状态栏可丢的次要段（项目目录、git 分支）
+/// 状态栏可丢的次要段（项目目录）
 ///
-/// 项目与分支是提问上下文，旧顶栏一直常驻显示；优先级高于装饰性字段，
-/// 但低于「状态 / 权限」，也低于「键位表入口」——那是撤掉常驻键位串后的
-/// 唯一指路。分支先于项目让位（同属上下文，项目名更常被用来确认在哪干活）。
+/// 项目是提问上下文，旧顶栏一直常驻显示；优先级高于装饰性字段，
+/// 但低于「状态 / 权限 / 键位表入口」。git 分支已按用户要求从状态栏移除。
 fn status_bar_optional(app: &App) -> Vec<BarCell> {
     let faint = Style::default().fg(Color::DarkGray);
     // 工作区文件夹名：取 `project_dir` 的末段（run_tui 已规范化为绝对路径），
@@ -408,14 +443,11 @@ fn status_bar_optional(app: &App) -> Vec<BarCell> {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| app.project_dir.to_string_lossy().into_owned());
-    let mut optional: Vec<BarCell> = vec![BarCell::new(project_label, faint, 8)];
-    if let Some(branch) = &app.git_branch {
-        optional.push(BarCell::new(format!("⎇ {branch}"), faint, 7));
-    }
-    optional
+    // 用户要求状态栏不显示 git 分支（`master` 等），只保留工作区文件夹名。
+    vec![BarCell::new(project_label, faint, 8)]
 }
 
-/// 新版本提示（固定在最右端，放不下时整段让位）
+/// 新版本提示（在右段键位提示之后、状态段之前，放不下时最先让位）
 ///
 /// 2026-11-17：打开期间自动装好（staging 完成）优先显示「已装·重启可应用」
 /// （绿色）；仅「可用」提示（自动安装失败的回退态）保持旧样（青色）。
@@ -429,16 +461,16 @@ fn status_bar_notice(app: &App) -> Option<(String, Color)> {
     }
 }
 
-/// 渲染状态栏（屏幕最后一行：运行态 + 权限 + 项目/分支 + 键位提示）
+/// 渲染状态栏（屏幕最后一行：运行态 + 权限 + 项目 + 键位提示 + 最右侧状态段）
 ///
 /// 合并前的两条固定信息条：顶栏（品牌/模型/模式/状态/项目/分支）占第一行，
 /// 底栏（权限模式/切换键/键位表入口）占最后一行。两条都在报「现在是什么状态」，
 /// 分居屏幕两端让用户来回扫两眼，窄屏还白吃一行对话区。现在合成一条状态栏，
-/// 一次看完：左段运行态、中段项目/分支、右段可操作的键位提示。
+/// 一次看完：左段运行态、中段项目、右段可操作的键位提示，最右侧是状态段。
 ///
-/// 宽度不足时按 [`BarCell::priority`] 从低到高逐格丢弃（分支 → 项目 → 版本 →
-/// 切换键提示），状态与权限最后才让位；不折行——状态栏是固定高度的信息条，
-/// 折行会把输入框顶出屏幕。
+/// 宽度不足时按 [`BarCell::priority`] 从低到高逐格丢弃（版本 → 品牌 → 项目 →
+/// 权限 → 键位提示），状态段优先级最高、最后才让位；不折行——状态栏是固定
+/// 高度的信息条，折行会把输入框顶出屏幕。
 fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
     let faint = Style::default().fg(Color::DarkGray);
 
@@ -470,47 +502,73 @@ fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
     // 终端渲得发虚）再改 Gray（用户反馈「太白、太凸现」），最终落到 DarkGray——
     // 既是项目里通行的次要色，也在浅色主题映射到 LIGHT_MUTED。
     //
-    // 左段按阅读顺序排列（品牌→版本→模型→模式→状态→权限→项目→分支），
-    // 但丢弃按 priority：等待审批时宁可少显示模型名也要留住状态与权限。
+    // 左段按阅读顺序排列（品牌→版本→模型→模式→权限→项目），
+    // 状态段（就绪等）已按用户要求移到右段最末端。
     let mut left: Vec<BarCell> = status_bar_cells(app);
     left.extend(status_bar_optional(app));
 
-    // 右段：可操作提示（键名取自生效键位表）。`/hotkeys 键位` 是撤下常驻
-    // 键位串后的唯一入口，优先级高于另外两个切换键提示。
+    // 右段：键位表入口优先级 13（高于权限 12），更新通知最低（2）。
+    // 状态段固定在**最右端**且优先级 99：窄屏时先丢通知/键位/项目/品牌，
+    // 最后才动状态——等待审批时这是最该被看见的信息。
     let mut hints: Vec<BarCell> = key_hint_segs(app)
         .into_iter()
-        .map(|s| {
-            // 键位提示都能在 `/hotkeys`（`/help` 已指过去）查到，故整体早于
-            // 项目/分支让位；「键位表入口」那一格相对更该留。
-            let priority = if s.starts_with("/hotkeys") { 5 } else { 4 };
-            BarCell::new(s, faint, priority)
-        })
+        .map(|s| BarCell::new(s, faint, 13))
         .collect();
     if let Some((text, color)) = status_bar_notice(app) {
         hints.push(BarCell::new(text, Style::default().fg(color), 2));
     }
+    hints.push(status_cell(app));
 
     // 宽度求解：左段各格用 ` │ ` 连接（3 列），右段各格用两个空格。
+    // 带内嵌 hint 的格（品牌/模式/权限）hint 段紧跟主格、不加分隔符，
+    // 宽度按 `BarCell::width()` 计算（主 + hint 合计）。
     const SEP_W: usize = 3;
-    let w = |c: &BarCell| UnicodeWidthStr::width(c.text.as_str());
     let left_width = |cells: &[BarCell]| -> usize {
-        let text: usize = cells.iter().map(w).sum();
+        let text: usize = cells.iter().map(|c| c.width()).sum();
         let seps = SEP_W * cells.len().saturating_sub(1);
         text + seps
     };
     let right_width = |cells: &[BarCell]| -> usize {
-        let text: usize = cells.iter().map(w).sum();
+        let text: usize = cells.iter().map(|c| c.width()).sum();
         let gaps = 2 * cells.len().saturating_sub(1);
         text + gaps
     };
 
-    // 从最低优先级开始丢；同优先级先丢左段（右段是按键提示，更即时可用）。
+    // 宽度不足时的丢弃策略（两阶段）：
+    // 1. 先丢 hint 段（保留主值）：从最低优先级的格开始，strip hint 直到放下；
+    // 2. 仍放不下再整格丢弃：从最低优先级开始，丢整格直到放下。
     let budget = area.width as usize;
     let fits = |l: &[BarCell], r: &[BarCell]| -> bool {
-        // 留 1 列空白，避免右段贴死在最右缘；两侧都有内容时加 1 列间隔
         let gap = if !l.is_empty() && !r.is_empty() { 1 } else { 0 };
         left_width(l) + gap + right_width(r) < budget
     };
+    // 阶段一：丢 hint 段（从最低优先级开始）
+    while !fits(&left, &hints) {
+        // 找左段中最低优先级且有 hint 的格下标
+        let left_idx: Option<usize> = left
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.hint.is_some())
+            .min_by_key(|(_, c)| c.priority)
+            .map(|(i, _)| i);
+        if let Some(i) = left_idx {
+            left[i].strip_hint();
+            continue;
+        }
+        // 左段没有可 strip 的 hint，看右段
+        let right_idx: Option<usize> = hints
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.hint.is_some())
+            .min_by_key(|(_, c)| c.priority)
+            .map(|(i, _)| i);
+        if let Some(i) = right_idx {
+            hints[i].strip_hint();
+            continue;
+        }
+        break; // 没有 hint 可丢了，进入阶段二
+    }
+    // 阶段二：整格丢弃
     while !fits(&left, &hints) {
         let left_min = left.iter().map(|c| c.priority).min();
         let right_min = hints.iter().map(|c| c.priority).min();
@@ -527,7 +585,7 @@ fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
             (None, Some(_)) => {
                 remove_lowest(&mut hints);
             }
-            (None, None) => break, // 全空：交给 Paragraph 裁掉（极窄屏）
+            (None, None) => break,
         }
     }
 
@@ -537,6 +595,9 @@ fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
             line.push(Span::styled(" │ ", faint));
         }
         line.push(Span::styled(c.text.clone(), c.style));
+        if let Some((hint_text, hint_style)) = &c.hint {
+            line.push(Span::styled(hint_text.clone(), *hint_style));
+        }
     }
     let used = left_width(&left) + right_width(&hints);
     let gap = if left.is_empty() || hints.is_empty() {
@@ -1607,20 +1668,12 @@ pub(super) fn focused_bar_text(app: &App) -> String {
     format!(" {}", segs.join("  "))
 }
 
-/// 状态栏右段：可操作的键位提示（权限模式的**值**在左段，这里只报切换键）
+/// 状态栏右段的键位表入口。它紧邻最右侧状态段左侧，优先级高于权限与项目，
+/// 但低于状态段（等待审批时状态必须可见）。
 ///
-/// 键名一律取自生效键位表（重绑/摘键后不写假提示），无绑定的动作整段省略。
-/// 窄屏时右段先于左段让位——这些键位在 `/hotkeys` 里都能查到。
-fn key_hint_segs(app: &App) -> Vec<String> {
-    use keymap::TuiAction;
-
-    let mut segs: Vec<String> = Vec::new();
-    // 权限切换键已内嵌在左段的 `FULL Shift+Tab切换` 里，这里不再重复。
-    if let Some(k) = primary_label(app, TuiAction::TogglePlan) {
-        segs.push(format!("{k}:Plan"));
-    }
-    segs.push("/hotkeys 键位".to_string());
-    segs
+/// `Ctrl+P:Plan` 与权限切换键都已内嵌进左段对应格，这里不再重复。
+fn key_hint_segs(_app: &App) -> Vec<String> {
+    vec!["/hotkeys 键位".to_string()]
 }
 
 /// 渲染 `/resume`（无参）会话选择器——居中模态覆盖层（Claude 同款）。
