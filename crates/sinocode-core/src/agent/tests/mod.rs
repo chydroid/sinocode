@@ -332,11 +332,11 @@ async fn batch_collector_finalizes_store_without_parent_loop() {
         ToolContext::default(),
     ));
     let manager = Arc::new(SubagentManager::new(provider, executor));
-    let nodes = crate::agent::heuristics::SubagentTaskNodes {
-        sink: Arc::new(NoopSink),
-        ids: vec![None],
-        deps: vec![vec![]],
-    };
+    let nodes = crate::agent::heuristics::SubagentTaskNodes::new(
+        Arc::new(NoopSink),
+        vec![None],
+        vec![vec![]],
+    );
     let configs = vec![(
         crate::subagent::SubagentConfig {
             name: "review-1".to_string(),
@@ -372,6 +372,67 @@ async fn batch_collector_finalizes_store_without_parent_loop() {
 
     sinocode_tools::tool_result_store::clear_batches();
     sinocode_tools::tool_result_store::clear_results();
+}
+
+/// 2026-11-29：批次 future 被取消时，任务图节点必须被兜底写成 failed，
+/// 否则任务图面板会永久显示 running(in-progress)。
+#[test]
+fn batch_cancel_finalizes_unfinished_task_nodes() {
+    #[derive(Clone)]
+    struct RecordingSink {
+        events: Arc<std::sync::Mutex<Vec<(String, crate::task::TaskEvent)>>>,
+    }
+    impl crate::task::TaskEventSink for RecordingSink {
+        fn allocate_task_id(&self) -> Option<String> {
+            Some("task-finalize-test".to_string())
+        }
+        fn emit_event(&self, task_id: &str, event: &crate::task::TaskEvent) -> bool {
+            self.events
+                .lock()
+                .unwrap()
+                .push((task_id.to_string(), event.clone()));
+            true
+        }
+    }
+
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let nodes = crate::agent::heuristics::SubagentTaskNodes::new(
+        Arc::new(RecordingSink {
+            events: events.clone(),
+        }),
+        vec![
+            Some("task-finalize-test".to_string()),
+            Some("task-finalize-test-2".to_string()),
+        ],
+        vec![vec![], vec![]],
+    );
+
+    // 先正常收口第 0 个节点，再兜底：未收口的必须写 failed，已收口的不得重复写。
+    nodes.emit_outcome(0, crate::task::TaskOutcome::completed());
+    nodes.finalize_unfinished("批次被取消");
+
+    let outcomes_of = || -> Vec<crate::task::TaskOutcome> {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(_, e)| match e {
+                crate::task::TaskEvent::Outcome { outcome } => Some(outcome.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let outcomes = outcomes_of();
+    assert_eq!(outcomes.len(), 2, "两个节点都应有终态");
+    assert_eq!(outcomes[0].status, crate::task::OutcomeStatus::Completed);
+    assert_eq!(
+        outcomes[1].status,
+        crate::task::OutcomeStatus::Failed,
+        "未收口节点必须兜底为 failed"
+    );
+
+    nodes.finalize_unfinished("批次被取消"); // 幂等
+    assert_eq!(outcomes_of().len(), 2, "重复兜底不得再写 Outcome");
 }
 
 /// 共享后处理后的可观测状态快照——用于逐项比对两条路径的产出。

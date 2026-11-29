@@ -499,13 +499,31 @@ pub(super) fn should_inject_parallel_hint(
 ///
 /// `ids[i]` / `deps[i]` 与提交顺序对齐；`deps[i]` 是**同批内**的 0-based 下标。
 /// 由 `AgentLoop::spawn_subagent_task_nodes` 构造，交给后台批次函数分波执行。
+#[derive(Clone)]
 pub(super) struct SubagentTaskNodes {
     pub(super) sink: std::sync::Arc<dyn crate::task::TaskEventSink>,
     pub(super) ids: Vec<Option<String>>,
     pub(super) deps: Vec<Vec<usize>>,
+    /// 已写过 Outcome 的下标。批次 future 被取消时据此只补未收口的节点，
+    /// 避免对已终态任务重复写事件（会被回放校验拒绝，徒增日志噪音）。
+    finished: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
 }
 
 impl SubagentTaskNodes {
+    pub(super) fn new(
+        sink: std::sync::Arc<dyn crate::task::TaskEventSink>,
+        ids: Vec<Option<String>>,
+        deps: Vec<Vec<usize>>,
+    ) -> Self {
+        let finished = vec![false; ids.len()];
+        Self {
+            sink,
+            ids,
+            deps,
+            finished: std::sync::Arc::new(std::sync::Mutex::new(finished)),
+        }
+    }
+
     /// 推进某个子任务的状态（`id` 缺失时静默跳过）。
     fn emit_state(&self, idx: usize, state: crate::task::TaskState) {
         let Some(Some(id)) = self.ids.get(idx) else {
@@ -518,13 +536,35 @@ impl SubagentTaskNodes {
     }
 
     /// 子任务收口（`completed` / `failed`）。
-    fn emit_outcome(&self, idx: usize, outcome: crate::task::TaskOutcome) {
+    pub(super) fn emit_outcome(&self, idx: usize, outcome: crate::task::TaskOutcome) {
         let Some(Some(id)) = self.ids.get(idx) else {
             return;
         };
+        if let Ok(mut finished) = self.finished.lock() {
+            if let Some(flag) = finished.get_mut(idx) {
+                *flag = true;
+            }
+        }
         let _ = self
             .sink
             .emit_event(id, &crate::task::TaskEvent::Outcome { outcome });
+    }
+
+    /// 兜底收口：批次被取消 / 异常中止、正常分波逻辑没跑到终态的写入时，
+    /// 把仍非终态的子任务全部写成 failed，避免任务图永久停在 running。
+    pub(super) fn finalize_unfinished(&self, reason: &str) {
+        let pending: Vec<usize> = match self.finished.lock() {
+            Ok(finished) => finished
+                .iter()
+                .enumerate()
+                .filter(|(idx, done)| !**done && self.ids.get(*idx).is_some_and(|id| id.is_some()))
+                .map(|(idx, _)| idx)
+                .collect(),
+            Err(_) => return,
+        };
+        for idx in pending {
+            self.emit_outcome(idx, crate::task::TaskOutcome::failed(reason));
+        }
     }
 }
 
@@ -600,10 +640,16 @@ pub(super) async fn collect_subagent_batch_with_call_id(
     struct BatchFinalizer {
         call_id: String,
         outcome: Option<crate::async_tool::AsyncToolOutcome>,
+        /// 批次被取消 / future 提前销毁时的兜底：任务图节点没有正常收到 Outcome，
+        /// 这里补写 failed，避免面板永久显示 running(in-progress)。
+        nodes: Option<SubagentTaskNodes>,
     }
     impl Drop for BatchFinalizer {
         fn drop(&mut self) {
             let Some(outcome) = self.outcome.take() else {
+                if let Some(nodes) = &self.nodes {
+                    nodes.finalize_unfinished("子代理批次被取消或异常中止，未产出结果");
+                }
                 return;
             };
             let text = outcome.model_text();
@@ -618,6 +664,7 @@ pub(super) async fn collect_subagent_batch_with_call_id(
     let mut finalizer = BatchFinalizer {
         call_id,
         outcome: None,
+        nodes: nodes.clone(),
     };
     let outcome = collect_subagent_batch(manager, router, configs, descriptions, nodes).await;
     finalizer.outcome = Some(outcome.clone());

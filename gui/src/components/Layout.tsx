@@ -1080,7 +1080,7 @@ export default function Layout() {
               ) : diffViewerVisible ? (
                 <DiffViewer />
               ) : (
-                <Editor />
+                <Editor activeSessionId={loadedSession?.id} />
               )}
             </div>
 

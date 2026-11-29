@@ -695,6 +695,48 @@ function staleMaxAgeMsOf(item: ToolCallDisplayItem, defaultMaxAgeMs: number): nu
   );
 }
 
+type SubagentProgressView = NonNullable<ToolCallDisplayItem["subagentProgress"]>;
+
+/** 工具终态到达后，清掉不再准确的「某子代理正在做 X」动作提示。 */
+function clearSubagentAction(item: ToolCallDisplayItem): ToolCallDisplayItem {
+  if (!item.subagentProgress?.action) return item;
+  return {
+    ...item,
+    subagentProgress: { ...item.subagentProgress, action: undefined },
+  };
+}
+
+/**
+ * 子代理全部完成时把仍 running 的批次卡片就地收口，并清掉「当前动作」。
+ *
+ * 后端对异步批次只在整批收尾时发一次 ToolCallFinished；若该事件丢失 / 落在
+ * GUI 事件收集窗口之外，卡片会一直停在 running，且 subagent_step 记下的
+ * action 从不被清空 —— 看起来就是「三个子代理还在 in-progress」。
+ * SubagentProgress 本身已持久化且带 completed/total，足以独立判定终态。
+ */
+function settleSubagentProgress(
+  item: ToolCallDisplayItem,
+  entries: SubagentProgressView["entries"],
+  completed: number,
+  total: number,
+  action: SubagentProgressView["action"],
+): ToolCallDisplayItem {
+  const allDone = total > 0 && completed >= total;
+  const allSucceeded = entries.length > 0 && entries.every((e) => e.success);
+  return {
+    ...item,
+    ...(allDone && item.status === "running"
+      ? { status: allSucceeded ? ("success" as const) : ("error" as const) }
+      : {}),
+    subagentProgress: {
+      entries,
+      completed,
+      total,
+      action: allDone ? undefined : action,
+    },
+  };
+}
+
 export function markStaleRunningTools(
   items: ChatDisplayItem[],
   maxAgeMs: number
@@ -864,10 +906,13 @@ export function rebuildDisplayItemsFromEvents(
             typeof event.subagent_completed === "number"
               ? event.subagent_completed
               : entries.length;
-          items[i] = {
-            ...it,
-            subagentProgress: { entries, completed, total, action: prev?.action },
-          } as ToolCallDisplayItem;
+          items[i] = settleSubagentProgress(
+            it as ToolCallDisplayItem,
+            entries,
+            completed,
+            total,
+            prev?.action,
+          );
           break;
         }
         break;
@@ -911,7 +956,7 @@ export function rebuildDisplayItemsFromEvents(
           });
         if (lastToolCallIdx !== undefined) {
           const oldItem = items[lastToolCallIdx] as ToolCallDisplayItem;
-          items[lastToolCallIdx] = {
+          items[lastToolCallIdx] = clearSubagentAction({
             ...oldItem,
             status: event.success ? "success" : "error",
             // 失败时透传后端失败原因；成功时清空
@@ -920,7 +965,7 @@ export function rebuildDisplayItemsFromEvents(
             // v1.0.436：重放路径同步回填真实耗时（与实时路径 appendEvents 对齐），
             // 否则重开会话后工具卡片丢失「已用 Ns」。
             durationMs: typeof event.duration_ms === "number" ? event.duration_ms : undefined,
-          };
+          });
         }
         break;
       }
@@ -1323,15 +1368,13 @@ export function appendEvents(
             typeof subCompleted === "number" ? subCompleted : (prev?.completed ?? 0);
           const total =
             typeof subTotal === "number" ? subTotal : (prev?.total ?? (entries.length || 1));
-          newItems[i] = {
-            ...it,
-            subagentProgress: {
-              entries,
-              completed,
-              total,
-              action: subAction ? { name: subName, action: subAction } : prev?.action,
-            },
-          };
+          newItems[i] = settleSubagentProgress(
+            it as ToolCallDisplayItem,
+            entries,
+            completed,
+            total,
+            subAction ? { name: subName, action: subAction } : prev?.action,
+          );
           break;
         }
         break;
@@ -1500,14 +1543,14 @@ export function appendEvents(
         }
         const idx = toolIdx.get(finishedCallId);
         if (idx !== undefined && newItems[idx]?.type === "tool_call") {
-          newItems[idx] = {
+          newItems[idx] = clearSubagentAction({
             ...newItems[idx],
             status: event.success ? "success" : "error",
             errorReason: event.success ? undefined : (event.error_message || "").trim() || undefined,
             recoverable: event.success ? undefined : (event.recoverable === true),
             // v1.0.436：回填真实耗时，让「已用 Ns」在工具结束后按权威值冻结
             durationMs: typeof event.duration_ms === "number" ? event.duration_ms : undefined,
-          } as ToolCallDisplayItem;
+          } as ToolCallDisplayItem);
         } else {
           for (let i = newItems.length - 1; i >= 0; i--) {
             const item = newItems[i];
@@ -1516,14 +1559,14 @@ export function appendEvents(
               item.tool_name === event.tool_name &&
               item.status === "running"
             ) {
-              newItems[i] = {
+              newItems[i] = clearSubagentAction({
                 ...item,
                 status: event.success ? "success" : "error",
                 errorReason: event.success ? undefined : (event.error_message || "").trim() || undefined,
                 recoverable: event.success ? undefined : (event.recoverable === true),
                 // v1.0.436：回填真实耗时
                 durationMs: typeof event.duration_ms === "number" ? event.duration_ms : undefined,
-              };
+              });
               break;
             }
           }

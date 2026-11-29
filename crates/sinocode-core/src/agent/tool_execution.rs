@@ -1350,7 +1350,7 @@ impl AgentLoop {
             );
         }
 
-        Some(SubagentTaskNodes { sink, ids, deps })
+        Some(SubagentTaskNodes::new(sink, ids, deps))
     }
 
     /// 并行子代理批次的**聚合文本**（文案与历史版本保持一致）

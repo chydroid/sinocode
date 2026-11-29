@@ -246,7 +246,7 @@ export function extractFilePaths(args: unknown): string[] {
   return [];
 }
 
-export default function EditorPanel() {
+export default function EditorPanel({ activeSessionId }: { activeSessionId?: string | null }) {
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [activeTab, setActiveTab] = useState<string | null>(null);
   // 待关闭确认的标签页路径数组（用于弹窗确认未保存修改后再关闭，支持批量）
@@ -1739,7 +1739,10 @@ export default function EditorPanel() {
                   <AgentViewPanel onClose={() => requestCloseTabs([currentTab.path])} />
                 )}
                 {currentTab.toolComponent === "TaskGraphPanel" && (
-                  <TaskGraphPanel onClose={() => requestCloseTabs([currentTab.path])} />
+                  <TaskGraphPanel
+                    onClose={() => requestCloseTabs([currentTab.path])}
+                    sessionId={activeSessionId}
+                  />
                 )}
                 {currentTab.toolComponent === "ToolBrowser" && (
                   <ToolBrowser onClose={() => requestCloseTabs([currentTab.path])} />

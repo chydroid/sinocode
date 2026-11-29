@@ -1,4 +1,5 @@
 import { render, screen, waitFor } from "@testing-library/react";
+import { invoke } from "@tauri-apps/api/core";
 import TaskGraphPanel from "./TaskGraphPanel";
 import { mockInvoke } from "../test/setup";
 
@@ -46,5 +47,24 @@ describe("TaskGraphPanel", () => {
       expect(screen.getByText("task-1")).toBeInTheDocument();
     });
     expect(screen.getByText("任务图")).toBeInTheDocument();
+  });
+
+  it("传入 sessionId 时用当前会话查任务图，不读全局 last-session", async () => {
+    mockInvoke((cmd: string) => {
+      if (cmd === "get_task_graph") {
+        return Promise.resolve({
+          total: 0, pending: 0, running: 0, waiting: 0, sleeping: 0,
+          completing: 0, terminal: 0, blocked: 0, skipped: 0, lines: [],
+        });
+      }
+      return Promise.resolve(undefined);
+    });
+
+    render(<TaskGraphPanel onClose={vi.fn()} sessionId="sess-active" />);
+
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("get_task_graph", { sessionId: "sess-active" });
+    });
+    expect(invoke).not.toHaveBeenCalledWith("get_last_session_id");
   });
 });

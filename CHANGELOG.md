@@ -1,3 +1,15 @@
+## [Unreleased] — 2026-11-29
+
+### 修复：子代理批次结束后任务图/工具卡片仍显示 in-progress
+
+根因：异步批次的 `ToolCallFinished` 若丢失或落在 GUI 事件收集窗口（`chat.rs:1469-1512`，仅 2 秒）之外，聊天里 `run_subagents_parallel` 卡片就永远停在 `running`；`subagent_step` 记下的「当前动作」在完成后从不清空（`chatTransformers.ts:1332`）。任务图面板又用全局 `get_last_session_id` 而非当前标签页会话（`TaskGraphPanel.tsx:103`），切换会话后可能显示上一次会话的未收口节点。后端侧节点终态只在批次 future 内部写，future 被取消时没有兜底（`heuristics.rs` 的 `BatchFinalizer::drop` 原样返回）。
+
+- `gui/src/utils/chatTransformers.ts`：新增 `settleSubagentProgress`——`SubagentProgress` 已持久化且带 `completed/total`，全部完成时即使没有 `ToolCallFinished` 也把仍 running 的批次卡片收口为 success/error，并清掉「当前动作」；实时与重放两条路径都接入，`tool_call_finished` 到达时同样清动作。
+- `gui/src/components/{Editor,Layout,TaskGraphPanel}.tsx`：把当前打开会话 ID 从 Layout 经 Editor 传入任务图面板，缺失时才回退全局 last-session，避免看错会话。
+- `crates/sinocode-core/src/agent/heuristics.rs`：`SubagentTaskNodes` 记录已写 Outcome 的下标；批次 future 被取消 / 异常中止时由 `BatchFinalizer::drop` 兜底把未收口节点写成 failed，重复兜底幂等。
+
+验证：新增 3 个回归用例（全部完成时卡片收口且清动作 / 重放路径不卡 running / 任务图用当前会话 ID / 节点兜底终态幂等）；`cargo test -p sinocode-core --lib`（新增 1 项，2586 全过）、GUI `chatTransformers.test.ts` + `TaskGraphPanel.test.tsx`（166 通过）、`npm run typecheck` 干净。
+
 ## [1.0.608] — 2026-11-29
 
 ### 修复：GUI 子代理等待时 wait_agent 连续失败 + 两条误报的黄色工具诊断

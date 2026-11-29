@@ -2736,6 +2736,36 @@ describe("v1.0.433 子代理进度挂载到运行中的 run_subagents_parallel �
     expect(prog.action).toMatchObject({ name: "调研B", action: "grep TODO" });
   });
 
+  it("子代理全部完成时即使 tool_call_finished 丢失，卡片也收口且清掉当前动作", () => {
+    const toolIdx = new Map<string, number>();
+    let turn = appendEvents([], null, toolIdx, [
+      makeEvent({ type: "tool_call_started", tool_name: "run_subagents_parallel", call_id: "c1" }),
+    ]);
+    turn = appendEvents(turn.items, null, toolIdx, [
+      makeSubEvent("subagent_step", { name: "explore-1", action: "read_file a.php", total: 3 }),
+      makeSubEvent("subagent_progress", { name: "explore-1", completed: 1, total: 3, success: true }),
+      makeSubEvent("subagent_progress", { name: "explore-2", completed: 2, total: 3, success: true }),
+      makeSubEvent("subagent_progress", { name: "explore-3", completed: 3, total: 3, success: true }),
+    ]);
+    const card: any = turn.items[0];
+    expect(card.status).toBe("success");
+    expect(card.subagentProgress.completed).toBe(3);
+    expect(card.subagentProgress.action).toBeUndefined();
+  });
+
+  it("重放路径：progress 齐全时卡片不会停在 running", () => {
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({ type: "tool_call_started", tool_name: "run_subagents_parallel", call_id: "c1" }),
+      makeSubEvent("subagent_progress", { name: "explore-1", completed: 1, total: 3, success: true }),
+      makeSubEvent("subagent_progress", { name: "explore-2", completed: 2, total: 3, success: true }),
+      makeSubEvent("subagent_progress", { name: "explore-3", completed: 3, total: 3, success: true }),
+    ]);
+    const card: any = items[0];
+    expect(card.type).toBe("tool_call");
+    expect(card.status).toBe("success");
+    expect(card.subagentProgress.entries).toHaveLength(3);
+  });
+
   it("progress 事件补齐 completed；超过 30 条时只保留最近 30 条", () => {
     const toolIdx = new Map<string, number>();
     const turn = appendEvents([], null, toolIdx, [

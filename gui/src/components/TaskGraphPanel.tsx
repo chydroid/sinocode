@@ -82,9 +82,11 @@ function blockedLabel(reason?: string): string {
 
 interface TaskGraphPanelProps {
   onClose: () => void;
+  /** 当前打开会话；缺失时才回退到后端 last-session（启动恢复场景） */
+  sessionId?: string | null;
 }
 
-export default function TaskGraphPanel({ onClose }: TaskGraphPanelProps) {
+export default function TaskGraphPanel({ onClose, sessionId }: TaskGraphPanelProps) {
   const [data, setData] = useState<TaskGraphData | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -100,11 +102,15 @@ export default function TaskGraphPanel({ onClose }: TaskGraphPanelProps) {
     setLoading(true);
     setError(null);
     try {
-      const sessionId = await invoke<string | null>("get_last_session_id");
-      if (!sessionId) {
+      // 优先用当前标签页会话，而不是全局 last-session：后者在切换/恢复会话后
+      // 可能仍指向旧会话，面板就会显示上一次会话里未收口的节点（看起来像
+      // 「三个子代理还在 in-progress」）。
+      const effectiveSessionId =
+        sessionId || (await invoke<string | null>("get_last_session_id"));
+      if (!effectiveSessionId) {
         if (isMountedRef.current) setData({ total: 0, pending: 0, running: 0, waiting: 0, sleeping: 0, completing: 0, terminal: 0, blocked: 0, skipped: 0, lines: [] });
       } else {
-        const result = await invoke<TaskGraphData>("get_task_graph", { sessionId });
+        const result = await invoke<TaskGraphData>("get_task_graph", { sessionId: effectiveSessionId });
         if (isMountedRef.current) setData(result);
       }
     } catch (e) {
@@ -113,7 +119,7 @@ export default function TaskGraphPanel({ onClose }: TaskGraphPanelProps) {
       if (isMountedRef.current) setLoading(false);
       isRefreshingRef.current = false;
     }
-  }, []);
+  }, [sessionId]);
 
   // 初次加载 + 轮询兜底
   useEffect(() => {
