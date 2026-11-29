@@ -100,10 +100,10 @@ test("底部栏 Agent 模式芯片点击后展开下拉", async ({ page }) => {
   await expect(page.getByText("SinoCode", { exact: true }).first()).toBeVisible({
     timeout: 10_000,
   });
-  await page.getByRole("button", { name: /模式:/ }).click();
+  await page.getByRole("button", { name: "构建", exact: true }).click();
   await expect(page.getByText("审查", { exact: true })).toBeVisible({ timeout: 5_000 });
   await expect(page.getByText(/只做代码审查不改代码/)).toBeVisible();
   await expect(page.getByText("编排", { exact: true })).toHaveCount(0);
   await page.getByText("审查", { exact: true }).click();
-  await expect(page.getByRole("button", { name: /模式: 审查/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: "审查", exact: true })).toBeVisible();
 });
