@@ -155,13 +155,12 @@ function setState(partial: Partial<typeof _downloadState>) {
 
 /** 读取当前应用版本（从 package.json import.meta.env） */
 export function getCurrentVersion(): string {
-  // Tauri Vite 构建时可以通过 import.meta.env.VITE_APP_VERSION 读取
-  // 也可以在运行时从 window.__TAURI__ 读取
-  // 这里用兜底：先试 env，再试硬编码
-  return (
-    (import.meta as any).env?.VITE_APP_VERSION ||
-    "1.0.168"
-  );
+  // Vite define 注入 import.meta.env.VITE_APP_VERSION（见 vite.config.ts:19，
+  // 从 self package.json 读，由 scripts/sync-version.ps1 同步）。
+  // 兜底改为空串：未知版本不应硬编码"旧版本号"——一旦与后端版本脱节，
+  // checkUpdate 会拿 1.0.168 比 Gitee 最新版，永远判定"有更新"，诱导
+  // 自动下载覆盖已是最新的安装。空串让后端走默认版本比较路径。
+  return (import.meta as any).env?.VITE_APP_VERSION || "";
 }
 
 /** 检查 Gitee 上是否有新版本 */

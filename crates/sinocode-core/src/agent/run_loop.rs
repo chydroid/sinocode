@@ -2057,13 +2057,25 @@ impl AgentLoop {
                                 // - 普通「允许 / 允许该路径」：approve_once 守卫存入 approval_grants，
                                 //   step_execute 结束时 drop 撤销（R16-DEEP-041 的生命周期由守卫承载）；
                                 // - ApprovedAll：approve_for_session（不撤销），工具另进 trusted_tools。
+                                // - ApprovedCommand { command }：按 2422-2431 同口径——
+                                //   工具 approve_once(name, None) + 会话放行命令（不落持久化规则），
+                                //   避免用户确认过的命令被 is_command_allowed 再次拦下（B0 语义）。
+                                // - ApprovedSession：同 ApprovedAll 的会话放行，但不进 trusted_tools。
+                                // - ApprovedWithPath：approve_once(name, None)（路径白名单已独立写入）。
                                 // Executor 的 check_doom_loop 在 runtime_overrides 检查之后，
                                 // 放行后不再拦截。
-                                let is_approved_all =
-                                    matches!(decision, Some(ApprovalDecision::ApprovedAll));
+                                let decision_kind = match decision {
+                                    Some(ApprovalDecision::ApprovedAll) | Some(ApprovalDecision::ApprovedSession) => "session",
+                                    Some(ApprovalDecision::ApprovedCommand { ref command }) => {
+                                        // 把用户确认过的这条命令写进会话放行集（不落规则）
+                                        self.executor.approve_command_for_session(Some(command));
+                                        "once"
+                                    }
+                                    _ => "once",
+                                };
                                 for tc in &self.pending_tool_calls {
                                     let name = tc.function.name.clone();
-                                    if is_approved_all {
+                                    if decision_kind == "session" {
                                         self.executor.approve_for_session(&name, None);
                                     } else {
                                         self.approval_grants
@@ -2406,6 +2418,9 @@ impl AgentLoop {
                                     // 跨会话持久化仍是本分支自己的事。
                                     // 收集需持久化的命令，await 前不持写锁，
                                     // 避免持 std::sync::RwLockWriteGuard 跨 await 导致 future !Send
+                                    // 去重 + 过滤空串：同一命令多次出现只写一条规则，
+                                    // 空串写进 permissions.json 会成为通配规则（沙箱 check_command
+                                    // 命中即放行），等价于绕过命令审批。
                                     let mut persist_commands: Vec<String> = Vec::new();
                                     for tc in &self.pending_tool_calls {
                                         let tool_name = tc.function.name.clone();
@@ -2414,7 +2429,11 @@ impl AgentLoop {
                                         self.executor
                                             .approve_for_session(&tool_name, cmd.as_deref());
                                         if let Some(cmd) = cmd {
-                                            persist_commands.push(cmd);
+                                            if !cmd.trim().is_empty()
+                                                && !persist_commands.iter().any(|c| c == &cmd)
+                                            {
+                                                persist_commands.push(cmd);
+                                            }
                                         }
                                     }
                                     // 持久化审批规则：跨会话生效，

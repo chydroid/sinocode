@@ -209,11 +209,24 @@ pub const TRUNCATED_FINISH_REASONS: [&str; 6] = [
     "tool_arguments_truncated",
 ];
 
+/// 工具参数语义不完整（合法 JSON 缺业务必填字段）。
+///
+/// 与 `tool_arguments_truncated` 不同，这表示参数文本本身完整，只是模型把
+/// 字段名写错/漏填。两者都要整批失败化，但只有前者属于流式传输截断；
+/// 分开登记可避免把模型笔误误报成系统故障。
+pub const TOOL_ARGUMENTS_INVALID_FINISH_REASON: &str = "tool_arguments_invalid";
+
 pub fn is_output_truncated_stop(reason: Option<&str>) -> bool {
     let Some(reason) = reason.map(str::to_ascii_lowercase) else {
         return false;
     };
     TRUNCATED_FINISH_REASONS.contains(&reason.as_str())
+}
+
+pub fn is_tool_arguments_invalid(reason: Option<&str>) -> bool {
+    reason
+        .map(|value| value.eq_ignore_ascii_case(TOOL_ARGUMENTS_INVALID_FINISH_REASON))
+        .unwrap_or(false)
 }
 
 /// 可恢复的 length 截断：输出在到达调用方期望的输出上限之前就被截断，

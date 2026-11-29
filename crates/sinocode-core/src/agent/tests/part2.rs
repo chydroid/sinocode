@@ -1629,19 +1629,23 @@ async fn test_collect_stream_fails_empty_required_args_for_deferred_tools() {
     let provider = MockProvider::new_with_text_response("test");
     let mut agent = create_test_agent(provider);
 
-    for (name, args) in [
+    for (name, args, expected) in [
         // 完全空串：模型本轮一个参数 delta 都没发出来
-        ("write_file", ""),
-        ("run_subagents_parallel", ""),
+        ("run_subagents_parallel", "", "tool_arguments_truncated"),
         // 历史清洗归一后的合法空对象
-        ("write_file", "{}"),
-        ("run_subagents_parallel", "{}"),
+        ("write_file", "{}", "tool_arguments_invalid"),
+        ("run_subagents_parallel", "{}", "tool_arguments_invalid"),
         // 非空但缺必填字段（会话实证 L874：只有 intent 没有 tasks）
         (
             "run_subagents_parallel",
             r#"{"intent":"并行派发 4 个子代理"}"#,
+            "tool_arguments_invalid",
         ),
-        ("write_file", r#"{"file_path":"D:/x.md","intent":"写文件"}"#),
+        (
+            "write_file",
+            r#"{"intent":"写文件"}"#,
+            "tool_arguments_invalid",
+        ),
     ] {
         let stream: TestStream = Box::new(futures::stream::iter(vec![Ok::<_, ModelError>(
             tc_chunk(name, args),
@@ -1650,7 +1654,7 @@ async fn test_collect_stream_fails_empty_required_args_for_deferred_tools() {
             agent.collect_stream(stream).await.expect("流收集应成功");
         assert_eq!(
             finish_reason.as_deref(),
-            Some("tool_arguments_truncated"),
+            Some(expected),
             "{name} 的参数 {args:?} 丢失必须整批失败化"
         );
     }
@@ -1682,7 +1686,7 @@ async fn test_collect_stream_fails_empty_required_args_for_deferred_tools() {
         agent.collect_stream(stream).await.expect("流收集应成功");
     assert_eq!(
         finish_reason.as_deref(),
-        Some("tool_arguments_truncated"),
+        Some("tool_arguments_invalid"),
         "活跃工具缺 command 必须整批失败化"
     );
 }
@@ -1743,8 +1747,8 @@ async fn test_collect_stream_valid_json_missing_field_is_not_transport_diagnosti
             agent.collect_stream(stream).await.expect("流收集应成功");
         assert_eq!(
             finish_reason.as_deref(),
-            Some("tool_arguments_truncated"),
-            "缺必填字段仍须整批失败化，不能放行坏调用：{args:?}"
+            Some(sinocode_models::overflow_detect::TOOL_ARGUMENTS_INVALID_FINISH_REASON),
+            "缺必填字段仍须整批失败化，但不能误标为流式截断：{args:?}"
         );
     }
 
@@ -1867,6 +1871,27 @@ fn test_invalid_arguments_feedback_names_correct_wait_agent_field() {
     );
 }
 
+/// write_file 的路径别名用 schema.anyOf 表达；参数说明必须把三个别名都
+/// 标成「任一必填」，否则模型只看 required 会误以为 file_path 是唯一合法键。
+#[test]
+fn test_invalid_arguments_feedback_names_write_file_path_aliases() {
+    use sinocode_tools::registry::ToolRegistry;
+
+    let registry = ToolRegistry::default();
+    let schema = registry.get("write_file").map(|tool| tool.parameters);
+    let spec = super::step_decide::format_param_spec(schema.as_ref());
+    for alias in ["file_path", "path", "file"] {
+        assert!(
+            spec.contains(&format!("{alias}(string,任一必填")),
+            "路径别名必须在参数说明中标为任一必填，实际：{spec}"
+        );
+    }
+    assert!(
+        spec.contains("content(string,必填"),
+        "content 仍是通用必填字段，实际：{spec}"
+    );
+}
+
 /// 回归 session_202611062313529260001（2026-11-06 23:32，本机安装版 1.0.555）：
 /// 6 次 `write_file` 调用 arguments 全为空对象 `{}`，全部直达执行器，只被
 /// `"content" is a required property` 这一症状错误挡回；模型 reasoning 三次写
@@ -1899,7 +1924,8 @@ fn test_step_decide_gate_rejects_calls_missing_required_args() {
     // 有业务必填字段的工具：空对象必须被判缺参
     assert_eq!(
         required_of(&registry, "write_file"),
-        vec!["content".to_string()]
+        vec!["content".to_string()],
+        "file_path/path/file 是别名，路径约束由 schema.anyOf 表达"
     );
     assert_eq!(
         required_of(&registry, "run_subagents_parallel"),
@@ -2506,6 +2532,54 @@ async fn test_length_truncated_batch_all_failed_not_executed() {
     // ④ 决策缓存已被 take（不会有任何调用流入执行器）
     assert!(agent.last_inference_tool_calls.is_none());
     // ⑤ 失败化不递增执行失败计数（调用根本没执行，模型重发即可）
+    assert_eq!(agent.state.consecutive_tool_failures, 0);
+}
+
+/// `tool_arguments_invalid` 是独立的参数哨兵，不属于截断集合；step_decide
+/// 必须显式放行它进入同一整批失败分支，否则 collect_stream 标记为无效后，
+/// 同批里的好参数调用仍会被执行。
+#[tokio::test]
+async fn test_invalid_arguments_batch_all_failed_not_executed() {
+    let provider = MockProvider::new_with_text_response("unused");
+    let mut agent = create_test_agent(provider);
+
+    let tool_calls = vec![
+        ToolCall {
+            id: "call_invalid".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "write_file".to_string(),
+                arguments: r#"{"intent":"写文件"}"#.to_string(),
+            },
+        },
+        ToolCall {
+            id: "call_valid".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "read_file".to_string(),
+                arguments: r#"{"path":"Cargo.toml"}"#.to_string(),
+            },
+        },
+    ];
+
+    agent
+        .messages
+        .push(ChatMessage::assistant_with_tools("", tool_calls.clone()));
+    agent.last_inference_tool_calls = Some(tool_calls);
+    agent.last_inference_content = Some(String::new());
+    agent.last_finish_reason = Some("tool_arguments_invalid".to_string());
+
+    agent.step_decide().await.expect("step_decide 应正常返回");
+
+    assert_eq!(agent.state.state, AgentState::BuildingPrompt);
+    let result_ids: Vec<String> = agent
+        .messages
+        .iter()
+        .filter(|m| m.role == "tool")
+        .map(|m| m.tool_call_id.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(result_ids, vec!["call_invalid", "call_valid"]);
+    assert!(agent.last_inference_tool_calls.is_none());
     assert_eq!(agent.state.consecutive_tool_failures, 0);
 }
 
@@ -7363,6 +7437,182 @@ async fn goal_tools_create_get_update_clear() {
         .unwrap();
     assert!(r.success);
     assert!(agent.goal_condition().is_none());
+}
+
+/// 回归 session_202611292108397500000：GUI 每轮重建 AgentLoop 后，显式目标只
+/// 存在于历史里（create_goal 工具的 assistant.tool_calls + 成功 tool_result）。
+/// 21:41 的 update_goal 因新实例看不到 GoalCondition 而失败。这里确认目标
+/// 工具入口能从历史恢复，并把模型常见的 stringified criteria 归一成数组。
+#[tokio::test]
+async fn goal_tools_recover_condition_from_history_and_normalize_criteria() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.messages.push(ChatMessage {
+        id: None,
+        role: "assistant".to_string(),
+        content: MessageContent::text(""),
+        tool_calls: Some(vec![ToolCall {
+            id: "call_create_goal".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "create_goal".to_string(),
+                arguments: serde_json::json!({
+                    "description": "全面审查项目并修复",
+                    "criteria": ["跑完全部门禁"]
+                })
+                .to_string(),
+            },
+        }]),
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+        thinking_signature: None,
+        timestamp_secs: None,
+    });
+    agent.messages.push(ChatMessage::tool_result(
+        "call_create_goal",
+        "已创建目标：全面审查项目并修复",
+    ));
+
+    assert!(agent.goal_condition().is_none());
+    let result = agent
+        .execute_goal_tool(
+            "update_goal",
+            &serde_json::json!({
+                "description": "全面审查项目并完成修复",
+                "criteria": "[\"跑完全部门禁\", \"提交审计报告\"]"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(result.success, "update_goal 应从历史恢复目标: {result:?}");
+    assert_eq!(agent.root_goal(), Some("全面审查项目并完成修复"));
+    assert_eq!(
+        agent.goal_condition().unwrap().success_criteria,
+        vec!["跑完全部门禁".to_string(), "提交审计报告".to_string()]
+    );
+}
+
+/// 回归 session_202611292108397500000 的首次 create_goal 失败：
+/// 模型只传了 `success_criteria`（stringified array）和 `type`，没传
+/// `description`。不能凭空编造描述，因此仍应失败；但 stringified criteria
+/// 一旦配合合法 description 出现，必须被目标工具接受，不能静默丢失。
+#[tokio::test]
+async fn goal_tools_accepts_stringified_criteria_from_session() {
+    let mut agent = create_test_agent(MockProvider::new());
+    let result = agent
+        .execute_goal_tool(
+            "create_goal",
+            &serde_json::json!({
+                "description": "全面审计 SinoCode 项目",
+                "criteria": "[\"每处确认 bug 含 file:line 与根因\", \"所有门禁通过\"]"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(result.success, "stringified criteria 必须归一: {result:?}");
+    assert_eq!(
+        agent.goal_condition().unwrap().success_criteria,
+        vec![
+            "每处确认 bug 含 file:line 与根因".to_string(),
+            "所有门禁通过".to_string()
+        ]
+    );
+}
+
+/// `/goal clear` 后不能被历史里的旧 create_goal 复活。
+#[tokio::test]
+async fn goal_tools_do_not_restore_cleared_goal() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.messages.push(ChatMessage {
+        id: None,
+        role: "assistant".to_string(),
+        content: MessageContent::text(""),
+        tool_calls: Some(vec![ToolCall {
+            id: "call_create_goal".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "create_goal".to_string(),
+                arguments: serde_json::json!({"description": "旧目标"}).to_string(),
+            },
+        }]),
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+        thinking_signature: None,
+        timestamp_secs: None,
+    });
+    agent.messages.push(ChatMessage::tool_result(
+        "call_create_goal",
+        "已创建目标：旧目标",
+    ));
+    agent.messages.push(ChatMessage {
+        id: None,
+        role: "assistant".to_string(),
+        content: MessageContent::text(""),
+        tool_calls: Some(vec![ToolCall {
+            id: "call_clear_goal".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "update_goal".to_string(),
+                arguments: serde_json::json!({"clear": true}).to_string(),
+            },
+        }]),
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+        thinking_signature: None,
+        timestamp_secs: None,
+    });
+    agent.messages.push(ChatMessage::tool_result(
+        "call_clear_goal",
+        "已清除目标条件。",
+    ));
+
+    let result = agent
+        .execute_goal_tool("get_goal", &serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(result.success);
+    assert!(agent.goal_condition().is_none(), "clear 后的旧目标不得复活");
+}
+
+/// 历史恢复只能采信真正成功的 create_goal；失败的工具调用不能被当成
+/// 已注册目标，否则后续 update_goal 会作用于一个从未创建过的条件。
+#[tokio::test]
+async fn goal_tools_do_not_restore_failed_create_goal() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.messages.push(ChatMessage {
+        id: None,
+        role: "assistant".to_string(),
+        content: MessageContent::text(""),
+        tool_calls: Some(vec![ToolCall {
+            id: "call_failed_create".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "create_goal".to_string(),
+                arguments: serde_json::json!({"description": "失败目标"}).to_string(),
+            },
+        }]),
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+        thinking_signature: None,
+        timestamp_secs: None,
+    });
+    agent.messages.push(ChatMessage::tool_result(
+        "call_failed_create",
+        "参数校验失败：缺少 description",
+    ));
+
+    let result = agent
+        .execute_goal_tool("get_goal", &serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(result.success);
+    assert!(
+        agent.goal_condition().is_none(),
+        "失败的 create_goal 不得被历史恢复"
+    );
 }
 
 // =============================================================================

@@ -922,7 +922,7 @@ pub use args_truncate::{
     truncate_output_smart_v2, TruncationResult, TRUNCATE_BODY_BYTES, TRUNCATE_DEFAULT_MAX_BYTES,
     TRUNCATE_DEFAULT_MAX_LINES,
 };
-pub use list_grep::normalize_todo_write_args;
+pub use list_grep::{normalize_goal_tool_args, normalize_todo_write_args, normalize_tool_args};
 pub use misc_tools::fetch_url_for_context;
 pub use read_file::SCRIPT_SCAN_MAX_LINES;
 pub use search_shell::{

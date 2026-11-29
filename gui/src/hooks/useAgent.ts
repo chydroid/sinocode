@@ -623,7 +623,9 @@ export function useAgent() {
       // 本地执行的斜杠命令：后端同步处理完就返回，没有 Agent 轮次也没有 done
       // 事件。不复位的话 isRunning 会一直停在 true，下一条输入（含 / 命令）
       // 被 handleSend 当成「运行中的新指令」塞进排队队列。
-      if (result.startsWith("slash:")) {
+      // 类型守卫：invoke 在 mock/e2e 或后端契约变化下可能返回 null/对象，
+      // 直接 startsWith 会抛 TypeError 导致 isRunning 永远卡 true。
+      if (typeof result === "string" && result.startsWith("slash:")) {
         isRunningRef.current = false;
         setIsRunning(false);
         return;

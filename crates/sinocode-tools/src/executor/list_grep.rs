@@ -832,6 +832,8 @@ pub fn normalize_todo_write_args(args: &serde_json::Value) -> Option<serde_json:
 /// # 边界
 /// - 已含 `content` → 返回 `None`（不改写，保持幂等）；
 /// - 只接受字符串型同义字段，且要求非空，避免把结构化数据误当正文；
+/// - 只有路径字段且无任何正文别名时，按「创建空文件」处理；这不会凭空
+///   捏造正文，也避免模型因忘记必填 `content` 而白白浪费一轮；
 /// - `file_path` 等其他参数原样保留。
 pub fn normalize_write_file_args(args: &serde_json::Value) -> Option<serde_json::Value> {
     let obj = args.as_object()?;
@@ -842,11 +844,112 @@ pub fn normalize_write_file_args(args: &serde_json::Value) -> Option<serde_json:
     let content = CONTENT_ALIASES
         .iter()
         .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty());
     let mut normalized = obj.clone();
+    // 会话实证 session_202611292108397500000：模型只传了 file_path 就调用
+    // write_file，被核心层前置闸门拦下。创建空文件是唯一可无损推断的语义。
     normalized.insert(
         "content".to_string(),
-        serde_json::Value::String(content.to_string()),
+        serde_json::Value::String(content.unwrap_or("").to_string()),
     );
     Some(serde_json::Value::Object(normalized))
+}
+
+/// 统一工具参数归一入口。
+///
+/// 执行器与 Agent 层前置参数闸门共用，避免「执行器认识别名、前置闸门却把
+/// 调用拦掉」的规则漂移（session_202611292108397500000 的 create_goal
+/// 与 write_file 失败都暴露了这个问题）。`Some` 表示调用方应改用归一后的
+/// 参数；错误反馈里的「原始参数」仍保留，方便模型看清自己写错了什么。
+pub fn normalize_tool_args(tool_name: &str, args: &serde_json::Value) -> Option<serde_json::Value> {
+    match tool_name {
+        "todo_write" => normalize_todo_write_args(args),
+        "write_file" => normalize_write_file_args(args),
+        "edit_file" => normalize_edit_file_args(args),
+        "create_goal" | "update_goal" => normalize_goal_tool_args(args),
+        _ => None,
+    }
+}
+
+/// 目标工具字段别名归一。
+///
+/// 只做无损改写：`criteria` 被二次序列化成 JSON 字符串数组时拆回数组；
+/// 模型用 `goal/task/name/title` 代替 `description` 时映射到描述字段；
+/// 完全缺描述时，复用 `criteria` 第一条（用户自己写的条件，不凭空编造）。
+/// `type` 不是目标工具参数，留给既有全工具描述性字段清洗处理，不在此猜测语义。
+pub fn normalize_goal_tool_args(args: &serde_json::Value) -> Option<serde_json::Value> {
+    let obj = args.as_object()?;
+    let mut normalized = obj.clone();
+    let mut changed = false;
+
+    if !normalized.contains_key("criteria") {
+        if let Some(criteria) = obj.get("success_criteria").and_then(goal_criteria_values) {
+            normalized.insert("criteria".to_string(), criteria);
+            changed = true;
+        }
+    } else if let Some(criteria) = goal_criteria_values(&normalized["criteria"]) {
+        normalized.insert("criteria".to_string(), criteria);
+        changed = true;
+    }
+
+    if !normalized.contains_key("description") {
+        for alias in ["goal", "task", "name", "title"] {
+            if let Some(description) = obj
+                .get(alias)
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                normalized.insert(
+                    "description".to_string(),
+                    serde_json::Value::String(description.to_string()),
+                );
+                changed = true;
+                break;
+            }
+        }
+    }
+    if !normalized.contains_key("description") {
+        if let Some(description) = normalized
+            .get("criteria")
+            .and_then(|value| value.as_array())
+            .and_then(|values| values.first())
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            normalized.insert(
+                "description".to_string(),
+                serde_json::Value::String(description.to_string()),
+            );
+            changed = true;
+        }
+    }
+    changed.then_some(serde_json::Value::Object(normalized))
+}
+
+fn goal_criteria_values(value: &serde_json::Value) -> Option<serde_json::Value> {
+    match value {
+        serde_json::Value::Array(values) => {
+            let normalized = values
+                .iter()
+                .filter_map(|value| match value {
+                    serde_json::Value::String(text) => {
+                        Some(serde_json::Value::String(text.clone()))
+                    }
+                    serde_json::Value::Number(number) => {
+                        Some(serde_json::Value::String(number.to_string()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            (normalized.len() == values.len() && !normalized.is_empty())
+                .then_some(serde_json::Value::Array(normalized))
+        }
+        serde_json::Value::String(text) => {
+            let parsed = serde_json::from_str::<serde_json::Value>(text).ok()?;
+            goal_criteria_values(&parsed)
+        }
+        _ => None,
+    }
 }

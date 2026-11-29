@@ -1089,10 +1089,12 @@ impl AgentLoop {
         // 按原始 arguments 给出可执行的字段名纠错提示。
         let mut arg_diags: Vec<String> = Vec::new();
         let mut arguments_truncated = false;
+        let mut arguments_invalid = false;
         for tc in &tool_calls {
             let raw = tc.function.arguments.trim();
             // 使用 models 层的**共享**判定，避免本处与执行层各自漂移。
             // 空串 / 非对象 / 非法 JSON 都算「传输中被截断或模型没给全」。
+            let accepts_parameters = self.tool_accepts_parameters(&tc.function.name);
             let args_check = sinocode_models::types::check_finished_tool_arguments(raw);
             // 判定「JSON 文本本身没传完」的两条互不依赖工具快照的充分条件：
             // ① 该工具本应带参数（properties 非空）却拿到空/残缺参数；
@@ -1101,7 +1103,6 @@ impl AgentLoop {
             //    也能拦住，避免像旧逻辑那样悄悄补 `}` 后照常执行）。
             // 零参数工具偶然出现的 `"null"` / 纯文本等不会被误报。
             let looks_like_object = raw.starts_with('{') || raw.starts_with('[');
-            let accepts_parameters = self.tool_accepts_parameters(&tc.function.name);
             // 语法合法的对象若缺**业务必填参数**（排除框架注入的 intent），
             // 说明模型字段名写错或漏填。仍要整批失败化以免执行坏调用、打断
             // 「原样重发同一组坏参数」的死循环（会话实证
@@ -1113,7 +1114,14 @@ impl AgentLoop {
             let missing_required = if args_check.is_ok() {
                 serde_json::from_str::<serde_json::Value>(raw)
                     .ok()
-                    .map(|v| self.missing_business_required_params(&tc.function.name, &v))
+                    .map(|v| {
+                        let current = if raw == "{}" {
+                            v
+                        } else {
+                            sinocode_tools::normalize_tool_args(&tc.function.name, &v).unwrap_or(v)
+                        };
+                        self.missing_business_required_params(&tc.function.name, &current)
+                    })
                     .unwrap_or_default()
             } else {
                 Vec::new()
@@ -1131,7 +1139,7 @@ impl AgentLoop {
                     ));
                 }
             } else if !missing_required.is_empty() {
-                arguments_truncated = true;
+                arguments_invalid = true;
             }
         }
         let sse_drops =
@@ -1160,17 +1168,27 @@ impl AgentLoop {
                 warn!("[工具参数诊断] 事件通道已满，仅记入日志: {}", summary);
             }
         }
-        if arguments_truncated {
-            // 复用 `step_decide` 的「输出被截断，同批工具调用全部失败化」分支。
-            // 只在本轮确实产出过工具调用时覆盖 finish_reason——没有工具调用就
-            // 没有需要拦下的执行，正常正文收尾不应被误标成中断。
-            if !tool_calls.is_empty() {
+        // 复用 `step_decide` 的「输出被截断，同批工具调用全部失败化」分支。
+        // 只在本轮确实产出过工具调用时覆盖 finish_reason——没有工具调用就
+        // 没有需要拦下的执行，正常正文收尾不应被误标成中断。
+        if !tool_calls.is_empty() {
+            if arguments_truncated {
                 warn!(
                     "检测到 {} 个工具调用的参数在流式传输中被截断，整批失败化、均不执行（原 finish_reason={:?}）",
                     tool_calls.len(),
                     finish_reason
                 );
                 finish_reason = Some("tool_arguments_truncated".to_string());
+            } else if arguments_invalid {
+                warn!(
+                    "检测到 {} 个工具调用的参数 JSON 完整但缺少必填字段，整批失败化、均不执行（原 finish_reason={:?}）",
+                    tool_calls.len(),
+                    finish_reason
+                );
+                finish_reason = Some(
+                    sinocode_models::overflow_detect::TOOL_ARGUMENTS_INVALID_FINISH_REASON
+                        .to_string(),
+                );
             }
         }
 
@@ -1257,16 +1275,47 @@ impl AgentLoop {
             return Vec::new();
         };
         let schema = Self::tool_schema(name, &self.tools, &self.executor);
-        let Some(required) = schema
-            .as_ref()
-            .and_then(|s| s.get("required"))
-            .and_then(|r| r.as_array())
-        else {
+        let Some(schema) = schema.as_ref() else {
             return Vec::new();
         };
+        let mut required: Vec<&str> = schema
+            .get("required")
+            .and_then(|r| r.as_array())
+            .map(|values| values.as_slice())
+            .into_iter()
+            .flatten()
+            .filter_map(|value| value.as_str())
+            .collect();
+        // JSON Schema `anyOf: [{"required":["path"]}, ...]` 表达的是
+        // 「别名至少给一个」；核心层必须把它读成`未满足的分支`，
+        // 否则 write_file 只声明 content required 时，路径别名约束会被静默忽略。
+        if let Some(alternatives) = schema.get("anyOf").and_then(|value| value.as_array()) {
+            let satisfied = alternatives.iter().any(|alternative| {
+                alternative
+                    .get("required")
+                    .and_then(|value| value.as_array())
+                    .map(|keys| {
+                        keys.iter()
+                            .filter_map(|value| value.as_str())
+                            .all(|key| obj.contains_key(key))
+                    })
+                    .unwrap_or(false)
+            });
+            if !satisfied {
+                for alternative in alternatives {
+                    let keys: Vec<&str> = alternative
+                        .get("required")
+                        .and_then(|value| value.as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|value| value.as_str())
+                        .collect();
+                    required.extend(keys);
+                }
+            }
+        }
         required
-            .iter()
-            .filter_map(|v| v.as_str())
+            .into_iter()
             // intent 是框架注入的展示字段，不是业务参数；模型漏填它不该被当成丢参。
             .filter(|key| *key != "intent")
             .filter(|key| !obj.contains_key(*key))

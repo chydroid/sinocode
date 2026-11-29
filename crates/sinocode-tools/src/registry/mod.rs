@@ -329,33 +329,36 @@ impl ToolRegistry {
     ///
     /// # 错误
     /// - `ToolError::NameConflict`: 工具名称已存在
+    ///
+    /// # 并发安全
+    /// 工具表与分类索引在**同一把写锁**内完成插入 + push，避免
+    /// 「tools 检查 → drop → category_index push」窗口里并发注册同名工具
+    /// 双双通过 `contains_key` 检查的竞态（两次写锁间存在无锁窗口）。
     pub fn register(&self, tool: Tool) -> ToolResult<()> {
         // v1.0.440：延迟工具不进活跃表，停入延迟池（schema 不占每轮输入 token）
         if tool.deferred {
             return self.register_deferred(tool);
         }
-        let mut tools = self.tools.write().unwrap_or_else(|e| e.into_inner());
-        if tools.contains_key(&tool.name) {
-            return Err(ToolError::NameConflict(format!(
-                "工具 '{}' 已经注册",
-                tool.name
-            )));
-        }
-
         let name = tool.name.clone();
         let category = tool.category.clone();
 
-        tools.insert(name.clone(), tool);
-        drop(tools); // 释放写锁，避免同时持有两把写锁
+        // 单锁窗口：检查 + 插入工具表 + push 分类索引全部在 tools 写锁内完成，
+        // category_index 用嵌套读锁（RwLock 读锁不阻塞其他读，且 push 是
+        // 内存 O(1) 操作，不跨 await，不会让写锁持有时间膨胀）。
+        {
+            let mut tools = self.tools.write().unwrap_or_else(|e| e.into_inner());
+            if tools.contains_key(&name) {
+                return Err(ToolError::NameConflict(format!("工具 '{}' 已经注册", name)));
+            }
+            tools.insert(name.clone(), tool);
+            self.category_index
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(category)
+                .or_default()
+                .push(name.clone());
+        }
         self.bump_tool_list_generation();
-
-        self.category_index
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(category)
-            .or_default()
-            .push(name.clone());
-
         tracing::debug!("注册工具: {}", name);
         Ok(())
     }
@@ -1251,11 +1254,18 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "文件绝对路径（必填）"},
+                    "file_path": {"type": "string", "description": "文件绝对路径；file_path/path/file 任一即可"},
+                    "path": {"type": "string", "description": "file_path 的别名"},
+                    "file": {"type": "string", "description": "file_path 的别名"},
                     "content": {"type": "string", "description": "完整文件内容"},
                     "then_run": {"type": "object", "description": "写后立即执行的命令（可选）", "properties": {"command": {"type": "string", "description": "命令"}, "timeout_ms": {"type": "integer", "description": "超时毫秒"}}}
                 },
-                "required": ["content"]
+                "required": ["content"],
+                "anyOf": [
+                    {"required": ["file_path"]},
+                    {"required": ["path"]},
+                    {"required": ["file"]}
+                ]
             }))
             .with_usage_guidelines([
                 "覆盖前先 read_file 确认现有内容，防止误删"

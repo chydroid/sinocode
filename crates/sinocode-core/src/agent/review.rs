@@ -585,9 +585,16 @@ impl AgentLoop {
     ///
     /// 只看 role=tool 的消息，并通过 tool_call_id 关联回 assistant 的 run_command，
     /// 避免把"读了一个无关文件"当成验证。
+    ///
+    /// 2026-11-29 会话实证：模型写的 verify 常是复合命令（`&&` 连接，如
+    /// `grep -c ... && grep -c ...`、`cargo fmt ... && echo OK`）。旧实现要求
+    /// 历史命令完整包含整条 verify 串，而执行器是按分段跑的，几乎必然失配，
+    /// 导致已完成的 todo 被批量退回 in_progress → 模型反复重写 todo 并重复总结。
+    /// 改为按 shell 分隔符拆片段后逐段匹配：任一核心片段有成功证据即算验证通过。
     fn has_verification_evidence(&self, verify: &str, expect: Option<&str>) -> bool {
         let mut command_by_id: std::collections::HashMap<&str, String> =
             std::collections::HashMap::new();
+        let mut failed_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for msg in &self.messages {
             let Some(calls) = msg.tool_calls.as_ref() else {
                 continue;
@@ -605,6 +612,21 @@ impl AgentLoop {
                 }
             }
         }
+        // 会话镜像 replace/reset 会让同一 tool_call_id 出现多条 tool 结果；
+        // 必须先扫全部结果收集明确失败，再倒序找成功证据，否则倒序会先
+        // 看到后面的成功副本并提前返回，把失败证据洗白。
+        for msg in &self.messages {
+            if msg.role != "tool" {
+                continue;
+            }
+            if let Some(id) = msg.tool_call_id.as_deref() {
+                let content = msg.content.as_text();
+                if content.contains("执行失败") || content.contains("参数校验失败") {
+                    failed_ids.insert(id);
+                }
+            }
+        }
+
         for msg in self.messages.iter().rev() {
             if msg.role != "tool" {
                 continue;
@@ -612,24 +634,53 @@ impl AgentLoop {
             let Some(id) = msg.tool_call_id.as_deref() else {
                 continue;
             };
+            // 同一 tool_call_id 可能在会话镜像的 replace/reset 记录里出现
+            // 多次；只要有一条结果明确失败，就不能拿后面的成功副本当验证证据。
+            let content = msg.content.as_text();
+            if failed_ids.contains(id) {
+                continue;
+            }
             let Some(cmd) = command_by_id.get(id) else {
                 continue;
             };
-            if !cmd.contains(verify) {
-                continue;
-            }
-            let content = msg.content.as_text();
-            if content.contains("执行失败") || content.contains("参数校验失败") {
-                continue;
-            }
             if let Some(expect) = expect {
                 if !content.contains(expect) {
                     continue;
                 }
             }
-            return true;
+            if Self::verification_matches(verify, cmd) {
+                return true;
+            }
         }
         false
+    }
+
+    /// 判断 verify 命令是否被某条历史命令覆盖。
+    ///
+    /// 按 shell 分隔符把 verify 拆成子命令，只保留「核心片段」（排除
+    /// `echo`/`true`/`cd` 等纯标记），任一核心片段被历史命令包含即算通过——
+    /// 这样复合 verify（`cargo fmt ... && echo OK`）的核心命令单独跑过也算证据。
+    /// 纯标记没有核心片段时直接返回 false（不能凭空算验证）。只做精确子串，
+    /// 不做模糊关键词匹配，避免把无关命令误判成验证证据。
+    fn verification_matches(verify: &str, history_cmd: &str) -> bool {
+        let history = Self::collapse_whitespace(history_cmd);
+        verify
+            .split([';', '\n', '&', '|'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter(|s| {
+                let lower = s.to_ascii_lowercase();
+                !(matches!(lower.as_str(), "echo" | "true" | "cd")
+                    || lower.starts_with("echo ")
+                    || lower.starts_with("cd "))
+            })
+            .any(|fragment| {
+                history.contains(fragment) || history.contains(&Self::collapse_whitespace(fragment))
+            })
+    }
+
+    fn collapse_whitespace(value: &str) -> String {
+        value.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
     pub(super) async fn sync_task_steps_from_todo_write(&mut self, args: &serde_json::Value) {

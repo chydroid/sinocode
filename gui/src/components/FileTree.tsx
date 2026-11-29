@@ -475,7 +475,8 @@ export default function FileTree() {
   // 加载根目录文件列表
   const loadRootFiles = useCallback(async (path: string) => {
     const entries = await invoke<FileEntry[]>("list_files", { path });
-    setFiles(entries);
+    // 类型守卫：后端契约变化或 mock 返回 null/对象时 setFiles 后 map 会崩
+    setFiles(Array.isArray(entries) ? entries : []);
   }, []);
 
   // 刷新整棵树：根目录 + 所有已展开目录

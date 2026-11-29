@@ -950,43 +950,12 @@ impl ToolExecutor {
         let sanitized = sanitize_tool_name(tool_name);
         let tool_name: &str = sanitized.as_str();
 
-        // v1.0.457：todo_write 拍平参数归一。
-        //
-        // 必须在步骤 3.6 的 schema 校验【之前】生效——否则
-        // `{"content": ...}` 会先被 `required: ["todos"]` 拦下，
-        // 本归一永远捞不到执行机会（详见 `normalize_todo_write_args` 注释里的
-        // 「为什么它不是死代码」）。位置与改写写法沿用上方的 `legacy_search_args`。
-        let normalized_todo_args: Option<serde_json::Value> = if tool_name == "todo_write" {
-            normalize_todo_write_args(args)
-        } else {
-            None
-        };
-        let args: &serde_json::Value = match &normalized_todo_args {
-            Some(v) => v,
-            None => args,
-        };
-
-        // 2026-10-21：write_file 参数别名归一（缺 content 时兼容 new_str/text 等），
-        // 同样必须在 schema 校验之前生效。真实会话：模型沿用 edit_file 的
-        // `new_str` 调 write_file，被 required 校验拦下导致收尾中断。
-        let normalized_write_args: Option<serde_json::Value> = if tool_name == "write_file" {
-            normalize_write_file_args(args)
-        } else {
-            None
-        };
-        let args: &serde_json::Value = match &normalized_write_args {
-            Some(v) => v,
-            None => args,
-        };
-
-        // v1.0.555：edit_file 的 edits 数组被二次序列化成 JSON 字符串时，
-        // 必须在 schema 校验之前拆包（否则裸校验文案会让模型反复重发）。
-        let normalized_edit_args: Option<serde_json::Value> = if tool_name == "edit_file" {
-            normalize_edit_file_args(args)
-        } else {
-            None
-        };
-        let args: &serde_json::Value = match &normalized_edit_args {
+        // 工具参数归一统一入口：必须在步骤 3.6 的 schema 校验【之前】生效，
+        // 否则 `{"content": ...}` 会先被 `required: ["todos"]` 拦下，归一
+        // 永远捞不到执行机会。Core 的前置参数闸门也调用同一函数，避免两边
+        // 别名规则漂移（session_202611292108397500000 实测）。
+        let normalized_args = normalize_tool_args(tool_name, args);
+        let args: &serde_json::Value = match &normalized_args {
             Some(v) => v,
             None => args,
         };
@@ -1661,9 +1630,19 @@ impl ToolExecutor {
     pub(super) fn format_deferred_load_notice(tool: &crate::types::Tool) -> String {
         let mut s = String::new();
         s.push_str(&format!(
-            "\n\n[工具 {} 已装载] 完整参数说明：{}\n",
+            "\n\n[工具 {} 已装载] 参数说明：{}\n",
             tool.name, tool.description
         ));
+        // 会话实证：后台命令的装载说明没有写清「不要重复发起同类命令」，
+        // 模型随后连发多个 cargo check/test 抢同一把 build lock。指南只有
+        // 一句时仍补一条通用约束，不改变 Tier1 字节。
+        if !tool
+            .usage_guidelines
+            .iter()
+            .any(|g| g.contains("不要重复") || g.contains("勿重复"))
+        {
+            s.push_str("- 调用成功后不要重复发起同类操作；后台任务用 read_file 看日志或 read_tool_result 取结果\n");
+        }
         if !tool.usage_guidelines.is_empty() {
             s.push_str("使用要点：\n");
             for g in &tool.usage_guidelines {

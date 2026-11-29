@@ -1,9 +1,17 @@
-import { useState, useEffect, useCallback } from "react";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useState, useEffect, useCallback, useRef } from "react";
+import { getCurrentWindow, type Window } from "@tauri-apps/api/window";
 
 export default function WindowControls() {
   const [isMaximized, setIsMaximized] = useState(false);
-  const appWindow = getCurrentWindow();
+  // getCurrentWindow() 每次调用都返回新的包装对象（引用不稳定），
+  // 直接当 effect 依赖会让监听器反复 re-register。用 ref 缓存一次结果，
+  // 稳定标识为 Window 类型（调用语义与组件体调用等价，e2e mock 已提供
+  // metadata.currentWindow，不会抛 TypeError）。
+  const appWindowRef = useRef<Window | null>(null);
+  if (appWindowRef.current === null) {
+    appWindowRef.current = getCurrentWindow();
+  }
+  const appWindow = appWindowRef.current;
 
   useEffect(() => {
     let cancelled = false;

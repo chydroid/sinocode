@@ -1043,7 +1043,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           const lastReasoning = (last as any).reasoning || "";
           // 流式内容是已 flush 内容的子串（done 注入 <summary-start> 会加长）
           const contentAlreadyFlushed = saContent.length > 0 && lastContent.includes(saContent.slice(0, Math.min(40, saContent.length))) && lastContent.length >= saContent.length;
-          const reasoningAlreadyFlushed = saReasoning.length > 0 && lastReasoning.includes(saReasoning);
+          // 与 content 判定对齐：reasoning 流式期持续增长，lastReasoning 是上次
+          // flush 的快照；若快照已包含本次新增片段但比它短，说明只是中间片段
+          // 重叠（"已 flush" 误判），不应把整条 reasoning 气泡吞掉。
+          const reasoningAlreadyFlushed = saReasoning.length > 0 && lastReasoning.includes(saReasoning) && lastReasoning.length >= saReasoning.length;
           if ((saContent && contentAlreadyFlushed) || (saReasoning && reasoningAlreadyFlushed)) {
             return collapsedBase;
           }

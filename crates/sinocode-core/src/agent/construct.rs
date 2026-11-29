@@ -596,6 +596,88 @@ impl AgentLoop {
         self.root_goal.as_deref()
     }
 
+    /// 从对话历史恢复显式注册的目标条件。
+    ///
+    /// GUI 每轮重建 `AgentLoop`：`root_goal` 能从真实用户消息重新派生，但
+    /// `goal_condition` 只存在于 `GoalEvaluator` 内存里。原会话在 21:09 创建
+    /// 目标，21:41 收到 Goal Gate 的继续提示后再调用 `update_goal`，新实例
+    /// 因看不到显式目标而报「当前没有目标；请先用 create_goal 创建」。
+    /// 这里只恢复由 `create_goal` 产生的 Custom 目标，不覆盖宿主显式调用
+    /// `set_goal_condition` 写入的状态，也不改变 `/goal clear` 的语义。
+    pub fn restore_goal_condition_from_history(&mut self) {
+        if self.goal_condition().is_some() {
+            return;
+        }
+        // `/goal clear` 的结果也在历史里；它之后的 create_goal 才应恢复。
+        // 否则 clear 后每次 update_goal 入口都会把旧目标复活。
+        let mut cleared_after_last_create = false;
+        let mut successful_create_ids: std::collections::HashSet<&str> =
+            std::collections::HashSet::new();
+        for message in &self.messages {
+            if message.role != "tool" {
+                continue;
+            }
+            let Some(id) = message.tool_call_id.as_deref() else {
+                continue;
+            };
+            if message.content.as_text().starts_with("已创建目标") {
+                successful_create_ids.insert(id);
+            }
+        }
+        for message in self.messages.iter().rev() {
+            let Some(tool_calls) = &message.tool_calls else {
+                continue;
+            };
+            for tool_call in tool_calls {
+                if tool_call.function.name == "update_goal"
+                    && serde_json::from_str::<serde_json::Value>(&tool_call.function.arguments)
+                        .ok()
+                        .and_then(|args| args.get("clear").and_then(|value| value.as_bool()))
+                        == Some(true)
+                {
+                    cleared_after_last_create = true;
+                    break;
+                }
+                if tool_call.function.name != "create_goal" {
+                    continue;
+                }
+                if !successful_create_ids.contains(tool_call.id.as_str()) {
+                    continue;
+                }
+                if cleared_after_last_create {
+                    return;
+                }
+                let Ok(args) =
+                    serde_json::from_str::<serde_json::Value>(&tool_call.function.arguments)
+                else {
+                    continue;
+                };
+                let Some(description) = args
+                    .get("description")
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                else {
+                    continue;
+                };
+                let criteria = args
+                    .get("criteria")
+                    .and_then(|value| value.as_array())
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(|value| value.as_str().map(str::to_string))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let goal = crate::goal_evaluator::GoalCondition::custom(description, criteria);
+                self.set_root_goal(description);
+                self.set_goal_condition(goal);
+                return;
+            }
+        }
+    }
+
     /// 设置根目标（模型 `create_goal` / `update_goal` 与宿主恢复路径共用）
     pub fn set_root_goal(&mut self, goal: impl Into<String>) {
         let goal = goal.into();

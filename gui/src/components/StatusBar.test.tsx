@@ -62,15 +62,15 @@ describe("StatusBar", () => {
     expect(screen.getByText("plan")).toBeInTheDocument();
   });
 
-  it("Agent 模式标签显式带「模式」前缀，不被误读成构建动作", () => {
+  it("Agent 模式标签直接显示模式名（不带「模式」前缀）", () => {
     renderWithTheme(<StatusBar />);
-    expect(screen.getByText("模式: 构建")).toBeInTheDocument();
+    expect(screen.getByText("构建")).toBeInTheDocument();
   });
 
   it("点击模式芯片展开下拉，且已下线的「编排」不再出现", () => {
     renderWithTheme(<StatusBar />);
-    fireEvent.click(screen.getByText("模式: 构建"));
-    for (const label of ["构建", "计划", "审查", "调试"]) {
+    fireEvent.click(screen.getByText("构建"));
+    for (const label of ["计划", "审查", "调试"]) {
       expect(screen.getByText(label)).toBeInTheDocument();
     }
     expect(screen.queryByText("编排")).not.toBeInTheDocument();
@@ -81,9 +81,9 @@ describe("StatusBar", () => {
 
   it("当前模式下不允许直接跳转的目标会被禁用（Plan→Debug）", () => {
     renderWithTheme(<StatusBar />);
-    fireEvent.click(screen.getByText("模式: 构建"));
+    fireEvent.click(screen.getByText("构建"));
     fireEvent.click(screen.getByText("计划"));
-    fireEvent.click(screen.getByText("模式: 计划"));
+    fireEvent.click(screen.getByText("计划"));
     const debug = screen.getByText("调试").closest("button") as HTMLButtonElement;
     expect(debug).toBeDisabled();
     const review = screen.getByText("审查").closest("button") as HTMLButtonElement;

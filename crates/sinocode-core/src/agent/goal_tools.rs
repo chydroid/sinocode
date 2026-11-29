@@ -32,16 +32,24 @@ impl AgentLoop {
         tool_name: &str,
         args: &serde_json::Value,
     ) -> ToolResult<ToolExecutionResult> {
+        // GUI 每轮重建引擎时 GoalEvaluator 不随会话恢复；在目标工具入口按
+        // 历史里的 create_goal 成功记录恢复一次，避免 update_goal 误报
+        // 「当前没有目标」。无历史目标时保持原行为。
+        self.restore_goal_condition_from_history();
+        let normalized_args = sinocode_tools::normalize_goal_tool_args(args);
+        let args = normalized_args.as_ref().unwrap_or(args);
         let description = args
             .get("description")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let criteria: Option<Vec<String>> =
-            args.get("criteria").and_then(|v| v.as_array()).map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str())
-                    .map(str::to_string)
+        let criteria: Option<Vec<String>> = args
+            .get("criteria")
+            .and_then(|value| value.as_array())
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|value| value.as_str().map(str::to_string))
                     .collect()
             });
 

@@ -503,6 +503,51 @@ fn subagent_control_deferred_hints_include_required_field_names() {
     );
 }
 
+/// 回归 session_202611292108397500000：write_file 的 file_path 描述写「必填」
+/// 但 schema.required 只有 content，缺参回执因此把 file_path 标成可选，直接
+/// 误导模型。执行器同时接受 file_path/path/file，schema 必须用 anyOf 表达
+/// 路径别名约束，不能把 file_path 硬塞进 required。
+#[test]
+fn write_file_schema_declares_path_aliases_without_forcing_file_path() {
+    let registry = ToolRegistry::default();
+    let schema = registry
+        .get("write_file")
+        .expect("write_file 应在延迟池注册")
+        .parameters;
+    let required = schema
+        .get("required")
+        .and_then(|value| value.as_array())
+        .expect("write_file schema 应有 required 数组");
+    let required: Vec<&str> = required.iter().filter_map(|value| value.as_str()).collect();
+    assert_eq!(
+        required,
+        vec!["content"],
+        "write_file 的通用 required 只能放所有别名共享的字段"
+    );
+
+    let any_of = schema
+        .get("anyOf")
+        .and_then(|value| value.as_array())
+        .expect("write_file schema 应用 anyOf 声明路径别名");
+    let alternatives: Vec<Vec<&str>> = any_of
+        .iter()
+        .map(|alternative| {
+            alternative
+                .get("required")
+                .and_then(|value| value.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|value| value.as_str())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        alternatives,
+        vec![vec!["file_path"], vec!["path"], vec!["file"]],
+        "write_file 的路径别名必须全部可通过 schema 校验"
+    );
+}
+
 /// v1.0.440：延迟工具必须能被装载，装载后进入模型可见清单且不再延迟。
 ///
 /// 这是整套延迟机制的契约测试：只进不出（装载不回来）的池子等于

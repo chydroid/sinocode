@@ -505,17 +505,32 @@ fn validate_mcp_stdio_command(command: &str, args: &[String]) -> ToolResult<()> 
             command
         )));
     }
-    // 阻止路径遍历
-    if command.contains("..") {
+    // 阻止路径遍历：按路径分量判定（Windows `..` 段 / Unix `../` 前缀），
+    // 而非子串匹配 `..`（误杀 `./mcp-server`、`C:\tools\..\x` 等合法路径）。
+    let path = std::path::PathBuf::from(command);
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         return Err(ToolError::Internal(format!(
             "MCP 启动命令包含路径遍历: {}",
             command
         )));
     }
-    // 阻止空参数
+    // 阻止空参数与参数内路径遍历
     for arg in args {
         if arg.is_empty() {
             return Err(ToolError::Internal("MCP 启动参数不能为空".to_string()));
+        }
+        let arg_path = std::path::PathBuf::from(arg);
+        if arg_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(ToolError::Internal(format!(
+                "MCP 启动参数包含路径遍历: {}",
+                arg
+            )));
         }
     }
     Ok(())

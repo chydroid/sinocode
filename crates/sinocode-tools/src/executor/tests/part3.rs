@@ -2545,13 +2545,82 @@ fn normalize_edit_file_unwraps_stringified_edits_array() {
 fn normalize_write_file_is_idempotent_and_safe() {
     let canonical = serde_json::json!({"file_path": "a.txt", "content": "x"});
     assert!(super::normalize_write_file_args(&canonical).is_none());
+    let only_path = super::normalize_write_file_args(&serde_json::json!({"file_path": "a.txt"}))
+        .expect("只给 file_path 应归一为创建空文件");
+    assert_eq!(
+        only_path.get("content").and_then(|x| x.as_str()),
+        Some(""),
+        "空内容必须显式写入，不能再让核心层前置闸门拦截"
+    );
+}
+
+/// 统一归一入口必须在执行器 schema 校验前修好历史失败形态。
+#[tokio::test]
+async fn normalize_tool_args_accepts_session_failure_shapes() {
+    let ex = todo_write_executor();
+    let path = "empty-normalized-test.md";
+    let _ = std::fs::remove_file(path);
+    let write = ex
+        .execute("write_file", &serde_json::json!({"file_path": path}))
+        .await
+        .unwrap();
+    let file_was_created = std::path::Path::new(path).exists();
+    let _ = std::fs::remove_file(path);
     assert!(
-        super::normalize_write_file_args(&serde_json::json!({
-            "file_path": "a.txt",
-            "new_str": ""
-        }))
-        .is_none(),
-        "空字符串不能被当成正文"
+        write.success,
+        "只给 file_path 应被归一为创建空文件: {:?}",
+        write.error
+    );
+    assert!(file_was_created, "归一后应真实落盘空文件");
+}
+
+/// 目标工具的 success_criteria 别名与 stringified criteria 必须归一。
+#[test]
+fn normalize_tool_args_normalizes_goal_fields() {
+    let args = serde_json::json!({
+        "goal": "修复登录",
+        "success_criteria": "[\"测试通过\", \"无回归\"]",
+        "type": "feature"
+    });
+    let normalized =
+        super::normalize_tool_args("create_goal", &args).expect("目标工具别名必须归一");
+    assert_eq!(
+        normalized.get("description").and_then(|x| x.as_str()),
+        Some("修复登录")
+    );
+    assert_eq!(
+        normalized
+            .get("criteria")
+            .and_then(|x| x.as_array())
+            .map(Vec::len),
+        Some(2)
+    );
+    assert!(
+        normalized.get("type").is_some(),
+        "非目标字段仍保留给既有清洗逻辑"
+    );
+}
+
+/// 会话中的真实首次调用只给了 success_criteria + type；归一后必须同时有
+/// description 与 criteria，不能再因缺 description 整轮失败。
+#[test]
+fn normalize_tool_args_recovers_session_create_goal_call() {
+    let args = serde_json::json!({
+        "success_criteria": "[\"完成分片审查并产出审计报告\", \"每个确认 bug 先补回归测试\"]",
+        "type": "feature"
+    });
+    let normalized =
+        super::normalize_tool_args("create_goal", &args).expect("会话失败形态必须能归一");
+    assert_eq!(
+        normalized.get("description").and_then(|x| x.as_str()),
+        Some("完成分片审查并产出审计报告")
+    );
+    assert_eq!(
+        normalized
+            .get("criteria")
+            .and_then(|x| x.as_array())
+            .map(Vec::len),
+        Some(2)
     );
 }
 

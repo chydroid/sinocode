@@ -1,3 +1,19 @@
+## [1.0.610] — 2026-11-30
+
+### 修复：21 点后工作会话的重复总结、工具参数失败与目标状态丢失
+
+证据：`C:\Users\CY\.sinocode\sessions\session_202611292108397500000.jsonl`（21:08–21:42，154 条 assistant 消息、167 次工具调用）。分析结论见 `docs/session-runtime-issues-2026-11-29.md`；同批全面 bug 审计见 `docs/bug-audit-2026-11-29.md`。
+
+- **重复总结 / todo 批量回退**：Goal Gate 的 `verify` 证据匹配要求历史命令完整包含整条复合命令，而执行器按 shell 分段执行，`cargo fmt ... && echo OK` 这类 verify 永远失配，已完成的 todo 被退回 `in_progress`，模型反复重写清单并重复总结。`review.rs` 改为先收集同 tool_call_id 的失败结果，再按 `&&`/`;`/`|`/换行拆出核心片段做精确匹配；失败不会被后续成功副本洗白，纯 `echo`/`cd` 不算验证证据。
+- **工具参数失败根治**：核心层参数闸门与工具执行器共用 `normalize_tool_args`。`write_file` 只给路径时按创建空文件归一（裸 `{}` 仍由核心闸门拦截，防止流中丢参被误判成空文件）；`create_goal`/`update_goal` 支持 `success_criteria → criteria`、stringified array 拆包、描述别名，并用第一条用户自述成功条件兜底描述。`write_file` schema 显式声明路径字段别名和 `anyOf`，不再出现“描述说必填、required 却标可选”的自相矛盾。
+- **错误归因与回执**：区分 `tool_arguments_truncated`（JSON 真被截断）与 `tool_arguments_invalid`（JSON 完整但字段写错/漏填）。后者不再弹“流式传输被截断”黄色诊断，首轮失败回执直接列出正确字段名和参数形态，避免模型继续猜别名、原样重发。
+- **目标状态跨轮恢复**：GUI 每轮重建 `AgentLoop` 后，目标工具入口按历史成功的 `create_goal` 恢复 `GoalCondition`；`/goal clear` 之后的旧目标不再复活，宿主显式设置的目标不被覆盖。
+- **长命令转后台提示**：延迟工具首轮提示补充禁令——后台命令启动后不要重复发起同类命令，应读取日志或 `read_tool_result` 等待完成，减少 cargo 多进程互抢 `target/.cargo-build-lock` 与手动 `taskkill` 的噪声。
+- **全面 bug 审计修复（13 项）**：GUI mock 启动期返回值形状、版本号兜底、窗口监听重复注册、reasoning 气泡吞没、`useAgent`/`FileTree` 类型守卫、iframe 沙箱；核心层审批放行集与规则去重/空串过滤、UTF-8 标识符字节边界、MCP 路径 `..` 误杀、工具注册表并发注册竞态。误判和设计取舍记入审计文档，未硬修。
+
+验证：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test -p sinocode-core --lib`（2593 passed）、`cargo test -p sinocode-tools --lib`（790 passed / 1 ignored）、`mcp_conformance`、`check-wiring.ps1`（139/139）、`cargo metadata --locked`、GUI `npm run typecheck` / `npm run test`（621 passed）/ `npm run test:e2e`（7 passed）均通过。
+
+
 ## [1.0.609] — 2026-11-29
 
 ### 调整：低产出空转的首轮收敛提示提前到 16 轮

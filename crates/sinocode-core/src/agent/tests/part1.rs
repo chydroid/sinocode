@@ -4274,6 +4274,140 @@ async fn test_todo_verify_blocks_unverified_completion() {
     assert_eq!(agent.state.task_step_statuses[0], "completed");
 }
 
+/// 2026-11-29 会话实证：verify 写成复合命令（`&& echo OK`），执行器只跑核心
+/// 命令单条。旧实现 `cmd.contains(verify)` 要求完整包含整条串 → 永远失配 →
+/// 已完成的 todo 被批量退回 in_progress，模型反复重写 todo 并重复总结。
+#[tokio::test]
+async fn test_todo_verify_accepts_compound_command_core() {
+    let provider = MockProvider::new_with_text_response("好的");
+    let mut agent = create_test_agent(provider);
+    let args = serde_json::json!({
+        "todos": [{
+            "content": "格式检查",
+            "status": "completed",
+            "verify": "cargo fmt --all -- --check && echo FMT_OK"
+        }]
+    });
+
+    agent.messages.push(ChatMessage {
+        id: None,
+        role: "assistant".to_string(),
+        content: MessageContent::text("fmt"),
+        tool_calls: Some(vec![ToolCall {
+            id: "tc_fmt".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "run_command".to_string(),
+                arguments: serde_json::json!({
+                    "command": "cargo fmt --all -- --check"
+                })
+                .to_string(),
+            },
+        }]),
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+        thinking_signature: None,
+        timestamp_secs: None,
+    });
+    agent.messages.push(ChatMessage::tool_result("tc_fmt", ""));
+
+    agent.sync_task_steps_from_todo_write(&args).await;
+    assert_eq!(
+        agent.state.task_step_statuses[0], "completed",
+        "复合 verify 的核心命令已成功执行，不应退回 in_progress"
+    );
+}
+
+/// 否定对照：verify 只有 `echo OK` 这类纯标记时，不能凭空找到证据。
+#[tokio::test]
+async fn test_todo_verify_rejects_echo_only_fragment() {
+    let provider = MockProvider::new_with_text_response("好的");
+    let mut agent = create_test_agent(provider);
+    let args = serde_json::json!({
+        "todos": [{
+            "content": "空验证",
+            "status": "completed",
+            "verify": "echo OK"
+        }]
+    });
+    agent.messages.push(ChatMessage {
+        id: None,
+        role: "assistant".to_string(),
+        content: MessageContent::text("noop"),
+        tool_calls: Some(vec![ToolCall {
+            id: "tc_noop".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "run_command".to_string(),
+                arguments: serde_json::json!({ "command": "echo OK" }).to_string(),
+            },
+        }]),
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+        thinking_signature: None,
+        timestamp_secs: None,
+    });
+    agent
+        .messages
+        .push(ChatMessage::tool_result("tc_noop", "OK"));
+
+    agent.sync_task_steps_from_todo_write(&args).await;
+    assert_eq!(
+        agent.state.task_step_statuses[0], "in_progress",
+        "纯 echo 标记不构成验证证据"
+    );
+}
+
+/// 会话镜像 replace/reset 会让同一 tool_call_id 有多条 tool 结果；任何一条
+/// 明确失败都不能被后面的成功副本洗白成验证证据。
+#[tokio::test]
+async fn test_todo_verify_rejects_duplicate_failed_result() {
+    let provider = MockProvider::new_with_text_response("好的");
+    let mut agent = create_test_agent(provider);
+    let args = serde_json::json!({
+        "todos": [{
+            "content": "格式检查",
+            "status": "completed",
+            "verify": "cargo fmt --all -- --check"
+        }]
+    });
+
+    agent.messages.push(ChatMessage {
+        id: None,
+        role: "assistant".to_string(),
+        content: MessageContent::text("fmt"),
+        tool_calls: Some(vec![ToolCall {
+            id: "tc_duplicate".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "run_command".to_string(),
+                arguments: serde_json::json!({ "command": "cargo fmt --all -- --check" })
+                    .to_string(),
+            },
+        }]),
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+        thinking_signature: None,
+        timestamp_secs: None,
+    });
+    agent.messages.push(ChatMessage::tool_result(
+        "tc_duplicate",
+        "命令退出码: 1 | 执行失败",
+    ));
+    agent
+        .messages
+        .push(ChatMessage::tool_result("tc_duplicate", ""));
+
+    agent.sync_task_steps_from_todo_write(&args).await;
+    assert_eq!(
+        agent.state.task_step_statuses[0], "in_progress",
+        "重复成功结果不能覆盖失败证据"
+    );
+}
+
 #[tokio::test]
 async fn test_root_goal_recovered_from_history_when_engine_rebuilt() {
     let provider = MockProvider::new_with_text_response("好的");

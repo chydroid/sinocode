@@ -45,6 +45,28 @@ pub(super) fn format_param_spec(schema: Option<&serde_json::Value>) -> String {
                 .collect()
         })
         .unwrap_or_default();
+    // `anyOf: [{"required":["file_path"]}, {"required":["path"]}, ...]`
+    // 表示字段别名至少给一个；反馈里必须把它写成「任一必填」，
+    // 否则模型会误以为只有 required 数组里的字段才重要。
+    let any_of: Vec<Vec<&str>> = schema
+        .get("anyOf")
+        .and_then(|value| value.as_array())
+        .map(|alternatives| {
+            alternatives
+                .iter()
+                .map(|alternative| {
+                    alternative
+                        .get("required")
+                        .and_then(|value| value.as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|value| value.as_str())
+                        .filter(|key| *key != "intent")
+                        .collect()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let mut parts = Vec::new();
     for (key, val) in props {
         if key == "intent" {
@@ -53,6 +75,8 @@ pub(super) fn format_param_spec(schema: Option<&serde_json::Value>) -> String {
         let ty = val.get("type").and_then(|t| t.as_str()).unwrap_or("any");
         let mark = if required.contains(&key.as_str()) {
             "必填"
+        } else if any_of.iter().any(|keys| keys.contains(&key.as_str())) {
+            "任一必填"
         } else {
             "可选"
         };
@@ -114,19 +138,28 @@ pub(super) fn invalid_arguments_feedback(
     } else {
         provided.join(", ")
     };
+    // 延迟工具首轮失败时完整 schema 还没装载，模型只看得到索引里的一句
+    // 用途。核心层的前置闸门又发生在执行器装载之前，因此这里必须把字段
+    // 形状直接交给模型，否则「对照 JSON Schema」和装载提示都拿不到。
     let spec_text = if spec.is_empty() {
-        "该工具的字段定义见工具清单".to_string()
+        "（延迟工具首轮装载前暂无完整 schema）".to_string()
     } else {
         spec.to_string()
+    };
+    let first_use_hint = if spec.is_empty() {
+        ""
+    } else {
+        " 这是延迟工具首次装载前的校验；正确参数形态已列在上方，请照字段名重发，勿再猜别名。"
     };
     format!(
         "【系统提示】工具调用 \"{name}\" 未执行：参数校验失败，缺少必填字段（{}）。\
          这不是传输截断——参数 JSON 是完整的，问题是字段名写错或漏填：你这次提供的字段是（{}）。\
          请严格按以下字段名重发，不要凭猜测写别名：{}。\
-         重新发起时一次只调用 1 个工具，不要原样重发上一组参数。",
+         重新发起时一次只调用 1 个工具，不要原样重发上一组参数。{}",
         missing.join(", "),
         provided_text,
-        spec_text
+        spec_text,
+        first_use_hint
     )
 }
 
@@ -527,8 +560,12 @@ impl AgentLoop {
         // 保留 assistant.tool_calls，为每个调用补配对的失败 tool 结果，直接回
         // BuildingPrompt 让模型以更少/更小的调用重发。stop_sequence 不在此列
         // （命中配置的停止串是协议内正常结束，参数未被长度切断）。
+        let arguments_invalid =
+            sinocode_models::overflow_detect::is_tool_arguments_invalid(finish_reason.as_deref());
         if !tool_calls.is_empty()
-            && sinocode_models::overflow_detect::is_output_truncated_stop(finish_reason.as_deref())
+            && (sinocode_models::overflow_detect::is_output_truncated_stop(
+                finish_reason.as_deref(),
+            ) || arguments_invalid)
         {
             let total = tool_calls.len();
             // 工具参数截断是比「输出长度上限」更精确的归因：参数在流式传输中
@@ -538,8 +575,8 @@ impl AgentLoop {
             // 里连续 47 次）。
             let arguments_truncated = finish_reason.as_deref() == Some("tool_arguments_truncated");
             warn!(
-                "输出被截断（finish_reason={:?}，参数截断={}），同批 {} 个工具调用全部失败化、均不执行",
-                finish_reason, arguments_truncated, total
+                "工具批次被拦截（finish_reason={:?}，参数截断={}，参数无效={}），同批 {} 个工具调用全部失败化、均不执行",
+                finish_reason, arguments_truncated, arguments_invalid, total
             );
             let snapshot: Vec<(String, String, String)> = tool_calls
                 .iter()
@@ -556,28 +593,33 @@ impl AgentLoop {
                 let spec = format_param_spec(schema.as_ref());
                 let missing: Vec<String> = serde_json::from_str::<serde_json::Value>(raw)
                     .ok()
-                    .map(|v| self.missing_business_required_params(name, &v))
+                    .map(|v| {
+                        let normalized = sinocode_tools::normalize_tool_args(name, &v).unwrap_or(v);
+                        self.missing_business_required_params(name, &normalized)
+                    })
                     .unwrap_or_default();
                 let structurally_broken =
                     sinocode_models::types::check_finished_tool_arguments(raw).is_err();
-                let short_reason =
-                    if arguments_truncated && !structurally_broken && !missing.is_empty() {
-                        // 合法 JSON 缺字段：明确告诉模型是字段名问题，别再笼统说
-                        // 「为空、不完整」——它据此反复原样重发（wait_agent 实测）。
-                        format!(
-                            "工具 {name} 参数校验失败：缺少必填字段（{}），未执行",
-                            missing.join(", ")
-                        )
-                    } else if arguments_truncated && !structurally_broken {
-                        format!("工具 {name} 因同批其它调用参数异常未执行")
-                    } else if arguments_truncated {
-                        format!("工具 {name} 的参数在流式传输中被截断，未执行")
-                    } else {
-                        format!("响应在输出长度上限处被截断，参数可能不完整，工具 {name} 未执行")
-                    };
+                let short_reason = if (arguments_truncated || arguments_invalid)
+                    && !structurally_broken
+                    && !missing.is_empty()
+                {
+                    // 合法 JSON 缺字段：明确告诉模型是字段名问题，别再笼统说
+                    // 「为空、不完整」——它据此反复原样重发（wait_agent 实测）。
+                    format!(
+                        "工具 {name} 参数校验失败：缺少必填字段（{}），未执行",
+                        missing.join(", ")
+                    )
+                } else if (arguments_truncated || arguments_invalid) && !structurally_broken {
+                    format!("工具 {name} 因同批其它调用参数异常未执行")
+                } else if arguments_truncated {
+                    format!("工具 {name} 的参数在流式传输中被截断，未执行")
+                } else {
+                    format!("响应在输出长度上限处被截断，参数可能不完整，工具 {name} 未执行")
+                };
                 self.emit_tool_finished_failed(id, name, short_reason, true)
                     .await;
-                let feedback = if arguments_truncated {
+                let feedback = if arguments_truncated || arguments_invalid {
                     // 反馈由 invalid_arguments_feedback 按原始 arguments 分流：
                     // 结构性截断说「没传完」，合法 JSON 缺字段则直接点名正确字段名。
                     // 旧文案让模型「对照 JSON Schema」——延迟工具的 schema 此时
@@ -636,6 +678,13 @@ impl AgentLoop {
         for tc in tool_calls.drain(..) {
             let raw = tc.function.arguments.trim();
             let parsed: Option<serde_json::Value> = serde_json::from_str(raw).ok();
+            let normalized = if raw == "{}" {
+                None
+            } else {
+                parsed
+                    .as_ref()
+                    .and_then(|value| sinocode_tools::normalize_tool_args(&tc.function.name, value))
+            };
             let missing: Vec<String> = self
                 .executor
                 .registry()
@@ -649,15 +698,22 @@ impl AgentLoop {
                 // 都被 `tool_to_definition` 追加过它，漏填不能算丢参。
                 .filter(|key| key != "intent")
                 .filter(|key| {
-                    parsed
+                    normalized
                         .as_ref()
-                        .and_then(|p| p.as_object())
-                        .map(|obj| !obj.contains_key(key))
+                        .or(parsed.as_ref())
+                        .and_then(|value| value.as_object())
+                        .map(|obj| !obj.contains_key(key.as_str()))
                         .unwrap_or(false)
                 })
                 .collect();
             if missing.is_empty() {
-                kept.push(tc);
+                // 前置闸门必须把归一后的参数继续往下传，否则执行器虽然认识
+                // 别名，却永远拿不到调用机会（session_202611292108397500000）。
+                let mut kept_call = tc;
+                if let Some(value) = normalized {
+                    kept_call.function.arguments = value.to_string();
+                }
+                kept.push(kept_call);
             } else {
                 rejected.push((
                     tc.id.clone(),

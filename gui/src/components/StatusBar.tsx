@@ -291,8 +291,7 @@ export default function StatusBar({
             title={`Agent 模式：${MODE_DESCRIPTIONS[agentMode]}`}
           >
             <FiCpu className="w-3 h-3" />
-            {/* 显式写「模式」，避免被误读成「编译/构建」动作按钮 */}
-            <span>模式: {MODE_LABELS[agentMode]}</span>
+            <span>{MODE_LABELS[agentMode]}</span>
           </button>
           {showModePicker && (
             <div className="absolute bottom-full left-0 mb-1.5 bg-surface/95 backdrop-blur border border-border rounded-lg shadow-floating z-50 w-[290px] py-1">

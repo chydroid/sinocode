@@ -194,8 +194,7 @@ pub fn parse_references(text: &str) -> Vec<ContextReference> {
         for caps in re.captures_iter(&cleaned) {
             let match_start = caps.get(0).map(|m| m.start()).unwrap_or(0);
             // @ 前的字符不能是字母数字或下划线（避免匹配邮箱、标识符中间的 @）
-            let before_ok =
-                match_start == 0 || !is_ident_char(cleaned.as_bytes()[match_start - 1] as char);
+            let before_ok = match_start == 0 || !is_ident_char(cleaned.as_bytes()[match_start - 1]);
             if !before_ok {
                 continue;
             }
@@ -695,9 +694,14 @@ fn safe_truncate(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-/// 判断字符是否为标识符字符（字母、数字、下划线）
-fn is_ident_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_'
+/// 判断字节是否为标识符字符（字母、数字、下划线）
+///
+/// 接受 byte 而非 char：UTF-8 多字节字符（如中文）的字节边界落在字符中间时，
+/// 半字节（0x80-0xBF）不是 ASCII 字母数字，按标识符判定会误判为「是」，
+/// 导致 `@symbol:` 匹配静默失败。按 ASCII 范围判定：
+/// 0x41-0x5A (A-Z)、0x61-0x7A (a-z)、0x30-0x39 (0-9)、0x5F (_)。
+fn is_ident_char(b: u8) -> bool {
+    matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_')
 }
 
 /// 检查符号名是否在行中作为完整单词出现（前后为非标识符字符）
@@ -705,10 +709,9 @@ fn is_word_boundary_match(line: &str, name: &str) -> bool {
     let mut start = 0;
     while let Some(pos) = line[start..].find(name) {
         let abs_pos = start + pos;
-        let before_ok = abs_pos == 0 || !is_ident_char(line.as_bytes()[abs_pos - 1] as char);
+        let before_ok = abs_pos == 0 || !is_ident_char(line.as_bytes()[abs_pos - 1]);
         let after_pos = abs_pos + name.len();
-        let after_ok =
-            after_pos >= line.len() || !is_ident_char(line.as_bytes()[after_pos] as char);
+        let after_ok = after_pos >= line.len() || !is_ident_char(line.as_bytes()[after_pos]);
         if before_ok && after_ok {
             return true;
         }
