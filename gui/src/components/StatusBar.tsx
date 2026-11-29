@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { FiZap, FiWifi, FiWifiOff, FiTerminal, FiSun, FiMoon, FiCpu } from "react-icons/fi";
 import { useTheme } from "../hooks/useTheme";
+import { toast } from "./Toast";
 
 type Mode = "plan" | "act";
 
@@ -75,9 +76,19 @@ const MODE_LABELS: Record<AgentMode, string> = {
 const MODE_DESCRIPTIONS: Record<AgentMode, string> = {
   Build: "读写文件、执行命令、跑测试；默认全功能，直接实现改动。",
   Plan: "只读分析，不改文件也不执行有副作用的命令；产出计划后再切回构建。",
-  Compose: "按 Spec→Plan→Execute→Review→Verify→Merge 分阶段推进，每阶段验证后再进下一步。",
+  Compose: "读写文件但不执行命令；提示词引导分阶段推进（暂无独立阶段推进工具，靠模型自觉）。",
   Review: "只做代码审查不改代码；按严重度给出问题位置、说明与修复建议。",
   Debug: "复现→定位→假设→验证→修复；小步改动、每改一步就验证，并补复现测试。",
+};
+
+/// 各模式允许直接切换到的目标，和内核 `agent_mode.rs::allowed_transitions` 一致。
+/// 后端会拒绝不在此表中的跳转，界面上直接禁用，避免「点了没反应」。
+const ALLOWED_MODE_TRANSITIONS: Record<AgentMode, AgentMode[]> = {
+  Build: ["Plan", "Compose", "Review", "Debug"],
+  Plan: ["Build", "Compose", "Review"],
+  Compose: ["Build", "Plan", "Review"],
+  Review: ["Build", "Plan", "Debug"],
+  Debug: ["Build", "Plan", "Review"],
 };
 
 interface StatusBarProps {
@@ -230,12 +241,17 @@ export default function StatusBar({
 
   // R15-F6: 切换 AgentMode
   const handleSetAgentMode = useCallback((m: AgentMode) => {
+    if (m !== agentMode && !ALLOWED_MODE_TRANSITIONS[agentMode].includes(m)) {
+      toast("warning", `当前模式不能直接切换到${MODE_LABELS[m]}，请先切回构建模式。`);
+      return;
+    }
     const prev = agentMode;
     setAgentMode(m);
     setShowModePicker(false);
     invoke("mode_set", { target: m.toLowerCase() }).catch((e) => {
       console.error("切换 AgentMode 失败:", e);
       setAgentMode(prev);
+      toast("error", `切换 AgentMode 失败：${String(e)}`);
     });
   }, [agentMode]);
 
@@ -271,22 +287,28 @@ export default function StatusBar({
           </button>
           {showModePicker && (
             <div className="absolute bottom-full left-0 mb-1.5 bg-surface/95 backdrop-blur border border-border rounded-lg shadow-floating z-50 w-[290px] py-1">
-              {AGENT_MODES.map((m) => (
-                <button
-                  key={m}
-                  onClick={() => handleSetAgentMode(m)}
-                  className={`block w-full text-left px-3 py-1.5 hover:bg-surface-hover transition-colors ${
-                    m === agentMode ? "bg-accent/10" : ""
-                  }`}
-                >
-                  <span className={`block text-xs ${m === agentMode ? "text-accent font-semibold" : ""}`}>
-                    {MODE_LABELS[m]}
-                  </span>
-                  <span className="block text-2xs text-text-tertiary leading-snug mt-0.5">
-                    {MODE_DESCRIPTIONS[m]}
-                  </span>
-                </button>
-              ))}
+              {AGENT_MODES.map((m) => {
+                const reachable =
+                  m === agentMode || ALLOWED_MODE_TRANSITIONS[agentMode].includes(m);
+                return (
+                  <button
+                    key={m}
+                    onClick={() => handleSetAgentMode(m)}
+                    disabled={!reachable}
+                    title={reachable ? undefined : "请先切回构建模式再切换"}
+                    className={`block w-full text-left px-3 py-1.5 transition-colors ${
+                      m === agentMode ? "bg-accent/10" : ""
+                    } ${reachable ? "hover:bg-surface-hover" : "opacity-40 cursor-not-allowed"}`}
+                  >
+                    <span className={`block text-xs ${m === agentMode ? "text-accent font-semibold" : ""}`}>
+                      {MODE_LABELS[m]}
+                    </span>
+                    <span className="block text-2xs text-text-tertiary leading-snug mt-0.5">
+                      {MODE_DESCRIPTIONS[m]}
+                    </span>
+                  </button>
+                );
+              })}
               {/* R15-F3: 模式切换历史 */}
               {modeHistory.length > 0 && (
                 <div className="border-t border-border mt-1 pt-1 px-3 py-1">

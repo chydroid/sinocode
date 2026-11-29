@@ -1,9 +1,37 @@
 ## [Unreleased] — 2026-11-29
 
+### 修复：未发送的输入在重启/更新后消失（GUI + TUI）
+
+根因：GUI 输入草稿只在**组件卸载**时写 localStorage（`ChatPanel.tsx` 的旧 cleanup），关闭窗口/更新重启/WebView 崩溃都不走 React 卸载，故「敲完还没发」的草稿一次都没落盘 —— 实测输入后 reload，`localStorage["sinocode:input-drafts"]` 仍是 `{"default":""}`。TUI 只持久化**已发送**的输入历史，未发送内容仅活在内存 `App.input`。
+
+- 新增 `gui/src/utils/inputDrafts.ts`：输入变化即更新内存表并防抖（300ms）落盘；`pagehide` / `blur` / `visibilitychange(hidden)` 三处强制 flush（窗口关闭前浏览器唯一保证会调用的钩子）。发送、关闭标签页时同步删除草稿并立即落盘，避免重启后「复活」已发出去的指令。
+- 新增 `crates/sinocode-cli/src/tui/input_draft.rs`：每项目一份 `~/.sinocode/tui_input_draft.json`；折叠粘贴存**展开后原文**（缓冲占位标记带会话随机口令，重启后不可还原会留私用区乱码）。`tui.rs` 新增 `restore_input_draft`（仅空输入框、仅本项目，恢复后提示）、`tick_input_draft`（800ms 节流，按内容比对而非埋脏标记，避免漏接入点）、`clear_input_after_send`、退出前 `flush_input_draft`。
+
+验证：GUI 复现脚本改前 `reload` 后为空、改后恢复成功；新增 `inputDrafts.test.ts` 8 项。TUI 新增 11 项（重启恢复 / 已发送不复活 / 跨项目不串 / 折叠粘贴存原文 / 节流不重复写 / 不覆盖已输入内容），`cargo test -p sinocode-cli` 全过。
+
+### 修复：右上角 TODO 条位置偏高、图层被面板压住
+
+根因：卡片位置 = `fixed top-12`(48px) + 自身 `mt-12`(48px) = 固定 96px，而聊天消息区上边缘实测为 122px（标题栏 44 + 会话标签行 34 + 对话名行 44），**高了 26px**，压住「对话名」行。图层上卡片与标题栏菜单、仪表盘控件同为 `z-50`，靠 DOM 顺序勉强压住菜单；实测其下沿压住仪表盘右上角刷新/关闭按钮的点击区域。
+
+- 新增 `gui/src/utils/chatAnchor.ts`：模块级锚点 store；面板被 CSS 隐藏时测出 0/NaN 会**保留上次有效值**，避免卡片跳到标题栏下方。
+- `ChatPanel.tsx`：消息区容器加 `chatAreaRef`，用 `ResizeObserver` + `window.resize` 发布上边缘（覆盖回放进度条出现、折行变化、DPI 缩放）。
+- `Toast.tsx`：卡片按锚点算 `marginTop`（`chatTop - 48`），锚点缺失退回 96px 保持旧行为；TODO 条单独包一层 `relative z-[80]`，明确高于 `z-[60]` 的标题栏下拉菜单与面板弹层。
+
+验证：Chromium 实测 1000/1200/1440 三种宽度下卡片顶边均为 122px、与消息区上边缘齐平，采样点遮挡为 0，仪表盘关闭按钮可点；缩窗与悬停展开（2310 采样点）同样 0 遮挡。逐行扫描确认右侧面板分段为标签行 44–78、对话名行 79–121、消息区自 122 起。新增 `chatAnchor.test.ts` 3 项、`Toast.test.tsx` 4 项。
+
+### 优化：TODO 条悬停改为 hover-intent（停留 100ms 才展开）
+
+旧实现 `onMouseEnter` 立刻展开，鼠标路过右上角或想点关闭按钮时整份清单瞬间弹出盖住聊天内容。
+
+- `Toast.tsx`：新增 `EXPAND_DELAY_MS = 100`；进入后停留满 100ms 才 `setExpanded(true)`，未满就离开则 `cancelExpand()` 撤销，清单一次都不出现。已展开时在区域内移动不重排定时器；卸载时一并清理展开/隐藏两个定时器。
+- `Toast.test.tsx`：原两条悬停用例补 100ms 推进，新增「悬停不足 100ms 不展开且移出后仍不出现」「已展开后重新进入无需再等 100ms」两项。
+
+验证：`Toast.test.tsx` 27 项全过；真实浏览器实测 40ms 扫过不展开、85ms 停留后离开不展开、130ms 停留展开。
+
 ### GUI 底部栏：确认模式开关、澄清「构建」、终端按钮与快捷键
 
 - **ACT/PLAN 开关确认有效**（`StatusBar.tsx:204-215`、`gui/src-tauri/src/commands/config.rs:1330-1343`）：点击会持久化 `plan_mode` 并同步执行器上下文，影响下一条消息的计划约束与工具放行，不是纯视觉标签。
-- **「构建」不是构建按钮，予以澄清而非删除**（`StatusBar.tsx:247-256`）：它是 AgentMode（构建/计划/编排/审查/调试）模式选择器，`mode_set` 会改工具白名单与模式提示词（内核 `agent_mode.rs`）。为避免再被误读成编译动作，状态栏标签显式写成「模式: 构建」。实测点击后下拉**一闪即关**：document 上的 click-outside 监听把「打开它的那次点击」也当成外部点击（jsdom 的 effect 时序不同，单测发现不了）；改为监听 `mousedown` 并排除下拉框自身节点，真实浏览器 e2e 确认下拉展开且可切换模式。五个选项各附一行简短说明（按内核 `agent_mode.rs` 的提示词与工具白名单语义撰写），芯片悬停也显示当前模式说明。
+- **「构建」不是构建按钮，予以澄清而非删除**（`StatusBar.tsx:247-256`）：它是 AgentMode（构建/计划/编排/审查/调试）模式选择器，`mode_set` 会改工具白名单与模式提示词（内核 `agent_mode.rs`）。为避免再被误读成编译动作，状态栏标签显式写成「模式: 构建」。实测点击后下拉**一闪即关**：document 上的 click-outside 监听把「打开它的那次点击」也当成外部点击（jsdom 的 effect 时序不同，单测发现不了）；改为监听 `mousedown` 并排除下拉框自身节点，真实浏览器 e2e 确认下拉展开且可切换模式。五个选项各附一行简短说明（按内核 `agent_mode.rs` 的提示词与工具白名单语义撰写），芯片悬停也显示当前模式说明。复核确认：Plan/Review/Debug 的工具白名单在主推理循环（`tool_execution.rs:1753`）与 GUI 直接执行（`tools.rs:103`）两处强制生效，模式提示段注入每次请求（`chat.rs:1032`）；Build 为无限制基线；**Compose  advertised 的分阶段工作流未接线**（无 `compose_advance` 工具、`compose_mode.rs` 无生产调用），故说明改为如实描述「引导分阶段推进、暂无独立阶段推进工具」，不再承诺不存在的流程。另按内核转换图禁用当前模式不可直达的目标（如 Plan→Debug），越级选择改为 toast 提示而非静默回滚。
 - **终端按钮移到 Agent 模式右侧**（`StatusBar.tsx`、`Layout.tsx`）：原来在状态栏最右侧，现与模式切换相邻；点击仍 `toggle` 底部终端面板。
 - **终端输入草稿只留内存**（`Layout.tsx`、`Terminal.tsx`）：草稿提升到常驻 Layout 的 state，关闭面板后 Terminal 卸载但草稿仍在，重开原样恢复；不写 localStorage、不进 layoutPrefs，App 重启后不保留。
 - **终端快捷键可双向切换并纠正分类**（`hotkeys.ts`、`useHotkeys.ts`、`Layout.tsx`）：`Ctrl+\`` 改由 `useHotkeys` 的 `terminal.toggle` handler 在 capture 阶段处理，终端 textarea 自动聚焦时也能按下关闭；删除硬编码分支避免双触发。`terminal.toggle` 从「搜索导航」移到「终端」分类第一项。

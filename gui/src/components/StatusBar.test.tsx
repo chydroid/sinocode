@@ -77,6 +77,17 @@ describe("StatusBar", () => {
     expect(screen.getByText(/只做代码审查不改代码/)).toBeInTheDocument();
   });
 
+  it("当前模式下不允许直接跳转的目标会被禁用（Plan→Debug）", () => {
+    renderWithTheme(<StatusBar />);
+    fireEvent.click(screen.getByText("模式: 构建"));
+    fireEvent.click(screen.getByText("计划"));
+    fireEvent.click(screen.getByText("模式: 计划"));
+    const debug = screen.getByText("调试").closest("button") as HTMLButtonElement;
+    expect(debug).toBeDisabled();
+    const review = screen.getByText("审查").closest("button") as HTMLButtonElement;
+    expect(review).not.toBeDisabled();
+  });
+
   it("点击 ACT/PLAN 会把 plan_mode 持久化到后端", () => {
     renderWithTheme(<StatusBar planMode={false} />);
     fireEvent.click(screen.getByText("act"));
