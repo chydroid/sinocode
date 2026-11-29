@@ -398,6 +398,14 @@ fn status_bar_cells(app: &App) -> Vec<BarCell> {
     let perm_mode = app.config.agent.permission_mode.as_str();
     let perm_value = perm_mode.to_ascii_uppercase();
     let perm_style = permission_style(perm_mode, faint, app.theme);
+    // 用户若摘掉了 TogglePlan 绑定，就不挂空 hint（空段没有宽度却会白占一次
+    // 降级循环，也让「无绑定不写假提示」的契约在内部不自洽）。
+    let mode_cell = BarCell::new(mode_str, Style::default().fg(mode_color), 10);
+    let mode_cell = if plan_key_hint.is_empty() {
+        mode_cell
+    } else {
+        mode_cell.with_hint(plan_key_hint, faint)
+    };
     vec![
         // 品牌（青色）+ 版本（faint）内嵌；丢弃优先级 6（低于项目 8，
         // 40 列极窄屏先丢品牌与版本，保住项目/模型/模式/权限/状态/键位）。
@@ -408,7 +416,7 @@ fn status_bar_cells(app: &App) -> Vec<BarCell> {
             9,
         ),
         // 模式值（mode_color）+ 内嵌 Ctrl+P:Plan 提示（faint）
-        BarCell::new(mode_str, Style::default().fg(mode_color), 10).with_hint(plan_key_hint, faint),
+        mode_cell,
         // 权限值（权限色）+ 内嵌 Shift+Tab切换 提示（faint）。
         // 状态段（就绪/推理中/等待审批等）已按用户要求移到最右侧，见 status_cell。
         BarCell::new(perm_value.to_string(), perm_style, 12)

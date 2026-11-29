@@ -9,10 +9,12 @@
 3. **窄屏优先级倒置**：原改动给 `/hotkeys` 优先级 99，导致 20 列时状态/权限被丢、只剩键位入口。修复见第 1 条（状态 99 > 键位 13 > 权限 12）。
 4. **80 列下新增提示被剥光**：两阶段丢弃先剥全部 hint 再丢整格，80 列时品牌版本/Ctrl+P/权限切换三段提示全被剥掉，且对应测试被弱化。160 列断言仍覆盖三段提示；保留 80 列只校验主值的降级口径。
 5. **过时注释与死路径**：`render.rs` 多处仍写「分支」「最右端是键位入口」，优先级注释写 13 而代码是 99；`git_branch` 渲染层已不消费但仍在启动时探测。已统一注释并恢复 `/hotkeys 键位` 原有空格文案。
+6. **空绑定产生空 hint**（第二轮复核发现）：用户摘掉 `TogglePlan` 绑定后 `plan_key_hint` 为空，仍会给模式格挂一个零宽度 hint，白占一次降级循环、也违背「无绑定不写假提示」契约。修复：空串时不挂 hint。
+7. **压缩摘要把记忆注入块当根任务**（第二轮复核发现，15:58 会话实证）：`context/mod.rs` 采集折叠段最早/最近用户消息时直接用 `msg.content.as_text()`，未剥离 `<retrieved_context>…</retrieved_context>`。结果折叠摘要把一条 39 天前的 provider 配置记忆标成「根任务（最早用户指令）」，模型随后围绕错误根任务自证。修复：采集前统一走 `strip_retrieved_context_blocks()`；新增回归测试断言注入块不进摘要、真实指令保留。
 
-过程问题（非代码缺陷）：反复搜字面量「就续」7 次无果（应先用 UI 文案「就绪」推断）、多次声明「立即修改」却继续读文件（触发 Goal Gate 收尾仲裁）、两次对 bin-only crate 用 `--lib` 跑测试、凭猜测拼不存在的路径、分多次修编辑引入的类型/clippy 错误。
+过程问题（非代码缺陷）：反复搜字面量「就续」7 次无果（应先用 UI 文案「就绪」推断）、多次声明「立即修改」却继续读文件（两次触发 Goal Gate 收尾仲裁）、两次对 bin-only crate 用 `--lib` 跑测试、凭猜测拼不存在的路径、分多次修编辑引入的类型/clippy 错误、16:05 处出现自相矛盾的按键解码推理却仍坚持错误修复方案。
 
-验证：`cargo fmt --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -D warnings`、`cargo test --workspace --lib --bins`、`mcp_conformance`、`check-wiring.ps1`（139 契约 0 失败）、`cargo metadata --locked` 全通过；新增/更新的状态段与键盘协议门控测试均通过。
+验证：`cargo fmt --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -D warnings`、`cargo test -p sinocode-core --lib`（2587 通过）、`cargo test -p sinocode-cli --bin sinocode`（615 通过 / 1 忽略）、`mcp_conformance`、`check-wiring.ps1`（139 契约 0 失败）、`cargo metadata --locked` 全通过；新增/更新的状态段、键盘协议门控、压缩摘要剥离记忆注入块测试均通过。注：`cargo test --workspace --lib --bins` 在本机遇到系统页面文件不足（`os error 1455`），分 crate 跑全绿，非代码回归。
 
 
 ### 修复：未发送的输入在重启/更新后消失（GUI + TUI）

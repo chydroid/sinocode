@@ -1691,6 +1691,45 @@ fn test_collect_findings_keeps_key_lines() {
     assert!(out3[0].chars().count() <= 161);
 }
 
+/// 2026-11-29 15:58 会话实证：折叠摘要把 `<retrieved_context>` 里的旧记忆
+/// 标成了「根任务（最早用户指令）」，后续全程围绕错误的根任务自证。
+/// 注入块不是用户意图，必须在采集 first/last user 文本时剥掉。
+#[test]
+fn test_collapse_summary_strips_retrieved_context_from_root_task() {
+    let mut msgs: Vec<ChatMessage> = vec![ChatMessage::system("系统指令")];
+    msgs.push(ChatMessage::user(
+        "<retrieved_context>\n[持久记忆-相关]\n- [decision] 旧任务：配置 provider\n</retrieved_context>\n\n本轮真实任务：修复状态栏布局"
+            .to_string(),
+    ));
+    for i in 0..12 {
+        msgs.push(ChatMessage::assistant(format!(
+            "第{}轮分析：{}",
+            i,
+            "内容".repeat(40)
+        )));
+        msgs.push(ChatMessage::tool_result(
+            format!("call_{}", i),
+            format!("输出{}：{}", i, "数据".repeat(30)),
+        ));
+    }
+
+    assert!(ContextManager::snip_compact_if_needed(&mut msgs, 20, 4, 1));
+    let summary = msgs
+        .iter()
+        .find(|m| m.content.as_text().starts_with(COLLAPSED_SUMMARY_MARKER))
+        .expect("应产出折叠摘要")
+        .content
+        .as_text();
+    assert!(
+        !summary.contains("旧任务：配置 provider"),
+        "记忆注入块不得被当作根任务：{summary}"
+    );
+    assert!(
+        summary.contains("本轮真实任务：修复状态栏布局"),
+        "真实用户指令必须保留：{summary}"
+    );
+}
+
 /// 记录第 2 层裁剪两个出口的实际可达性与前缀稳定性（v1.0.454）。
 ///
 /// 【背景】openai 协议的前缀缓存对前缀字节改动零容忍——历史中部任何一条消息的字节

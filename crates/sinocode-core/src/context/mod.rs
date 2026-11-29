@@ -2489,15 +2489,21 @@ impl ContextManager {
             match msg.role.as_str() {
                 "user" => {
                     let user_raw = msg.content.as_text().to_string();
+                    // 记忆检索注入的 `<retrieved_context>…</retrieved_context>` 不是用户
+                    // 意图，压缩摘要里必须剥掉，否则会被标成「根任务（最早用户指令）」——
+                    // 2026-11-29 15:58 会话就因此把一条 39 天前的 provider 配置记忆
+                    // 当成本轮任务，后续全程围绕错误的根任务自证。
+                    let user_plain =
+                        crate::session_store::strip_retrieved_context_blocks(&user_raw);
                     // 合成摘要不是用户意图：跳过采集，避免「摘要的摘要」递归。
                     // 头部合成消息已在前面钉住，这里防御的是不在最前部的残留。
-                    let is_synthetic = user_raw.starts_with(COLLAPSED_SUMMARY_MARKER)
-                        || user_raw.starts_with(META_SUMMARY_MARKER);
+                    let is_synthetic = user_plain.starts_with(COLLAPSED_SUMMARY_MARKER)
+                        || user_plain.starts_with(META_SUMMARY_MARKER);
                     if !is_synthetic {
                         if first_user_text.is_none() {
-                            first_user_text = Some(user_raw.clone());
+                            first_user_text = Some(user_plain.clone());
                         }
-                        last_user_text = Some(user_raw);
+                        last_user_text = Some(user_plain);
                     }
                     // 用户指令完整保留（永不截断）。用户消息是任务意图的唯一来源，
                     // 一旦截断丢失，模型就忘了"P0/P1/P2 共 32 个问题"这种关键清单，
