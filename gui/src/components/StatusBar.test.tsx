@@ -67,12 +67,14 @@ describe("StatusBar", () => {
     expect(screen.getByText("模式: 构建")).toBeInTheDocument();
   });
 
-  it("点击模式芯片应展开模式下拉（构建/计划/编排/审查/调试）", () => {
+  it("点击模式芯片展开下拉，且已下线的「编排」不再出现", () => {
     renderWithTheme(<StatusBar />);
     fireEvent.click(screen.getByText("模式: 构建"));
-    expect(screen.getByText("编排")).toBeInTheDocument();
-    expect(screen.getByText("审查")).toBeInTheDocument();
-    // 每个模式都要有简短说明，避免用户面对五个名字无从选择
+    for (const label of ["构建", "计划", "审查", "调试"]) {
+      expect(screen.getByText(label)).toBeInTheDocument();
+    }
+    expect(screen.queryByText("编排")).not.toBeInTheDocument();
+    // 每个可见模式都要有简短说明，避免用户面对几个名字无从选择
     expect(screen.getByText(/只读分析，不改文件/)).toBeInTheDocument();
     expect(screen.getByText(/只做代码审查不改代码/)).toBeInTheDocument();
   });

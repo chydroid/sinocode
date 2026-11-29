@@ -7,7 +7,10 @@ import { toast } from "./Toast";
 
 type Mode = "plan" | "act";
 
-type AgentMode = "Build" | "Plan" | "Compose" | "Review" | "Debug";
+// Compose（编排）已从界面下线：其分阶段工作流未接线，仅剩一段提示词，
+// 留着会让用户误以为有阶段推进能力。后端枚举仍保留它，故 mode_get 回传
+// compose 时按「未知模式」回退到 Build（见 refreshAgentMode）。
+type AgentMode = "Build" | "Plan" | "Review" | "Debug";
 
 /** 进度提示分级：normal 常态 / warning 深黄 / danger 红 */
 type GaugeLevel = "normal" | "warning" | "danger";
@@ -62,11 +65,10 @@ const GAUGE_LABEL: Record<GaugeLevel, string> = {
   danger: "text-error",
 };
 
-const AGENT_MODES: AgentMode[] = ["Build", "Plan", "Compose", "Review", "Debug"];
+const AGENT_MODES: AgentMode[] = ["Build", "Plan", "Review", "Debug"];
 const MODE_LABELS: Record<AgentMode, string> = {
   Build: "构建",
   Plan: "计划",
-  Compose: "编排",
   Review: "审查",
   Debug: "调试",
 };
@@ -76,19 +78,19 @@ const MODE_LABELS: Record<AgentMode, string> = {
 const MODE_DESCRIPTIONS: Record<AgentMode, string> = {
   Build: "读写文件、执行命令、跑测试；默认全功能，直接实现改动。",
   Plan: "只读分析，不改文件也不执行有副作用的命令；产出计划后再切回构建。",
-  Compose: "读写文件但不执行命令；提示词引导分阶段推进（暂无独立阶段推进工具，靠模型自觉）。",
   Review: "只做代码审查不改代码；按严重度给出问题位置、说明与修复建议。",
   Debug: "复现→定位→假设→验证→修复；小步改动、每改一步就验证，并补复现测试。",
 };
 
 /// 各模式允许直接切换到的目标，和内核 `agent_mode.rs::allowed_transitions` 一致。
 /// 后端会拒绝不在此表中的跳转，界面上直接禁用，避免「点了没反应」。
+// 这里只列界面可见的模式；后端仍保留 Compose，但从 Build 可直达其余四种，
+// 从 Plan/Review/Debug 也都可直达 Build，因此隐藏 Compose 不会造成困在子模式。
 const ALLOWED_MODE_TRANSITIONS: Record<AgentMode, AgentMode[]> = {
-  Build: ["Plan", "Compose", "Review", "Debug"],
-  Plan: ["Build", "Compose", "Review"],
-  Compose: ["Build", "Plan", "Review"],
-  Review: ["Build", "Plan", "Debug"],
-  Debug: ["Build", "Plan", "Review"],
+  Build: ["Plan", "Review", "Debug"],
+  Plan: ["Build", "Review"],
+  Review: ["Build", "Debug"],
+  Debug: ["Build", "Review"],
 };
 
 interface StatusBarProps {
@@ -158,7 +160,14 @@ export default function StatusBar({
       if (!isMountedRef.current) return;
       const raw = m.replace(/["']/g, "");
       const label = (raw.charAt(0).toUpperCase() + raw.slice(1).toLowerCase()) as AgentMode;
-      if (MODE_LABELS[label]) setAgentMode(label);
+      if (MODE_LABELS[label]) {
+        setAgentMode(label);
+      } else {
+        // 后端仍在 compose（或未知值）而界面已下线该模式：回退到构建并同步后端，
+        // 避免芯片停在旧模式、却没有任何可点选项能把它切回来。
+        setAgentMode("Build");
+        invoke("mode_set", { target: "build" }).catch(() => {});
+      }
     }).catch(() => {});
   }, []);
 

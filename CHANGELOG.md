@@ -31,12 +31,13 @@
 ### GUI 底部栏：确认模式开关、澄清「构建」、终端按钮与快捷键
 
 - **ACT/PLAN 开关确认有效**（`StatusBar.tsx:204-215`、`gui/src-tauri/src/commands/config.rs:1330-1343`）：点击会持久化 `plan_mode` 并同步执行器上下文，影响下一条消息的计划约束与工具放行，不是纯视觉标签。
-- **「构建」不是构建按钮，予以澄清而非删除**（`StatusBar.tsx:247-256`）：它是 AgentMode（构建/计划/编排/审查/调试）模式选择器，`mode_set` 会改工具白名单与模式提示词（内核 `agent_mode.rs`）。为避免再被误读成编译动作，状态栏标签显式写成「模式: 构建」。实测点击后下拉**一闪即关**：document 上的 click-outside 监听把「打开它的那次点击」也当成外部点击（jsdom 的 effect 时序不同，单测发现不了）；改为监听 `mousedown` 并排除下拉框自身节点，真实浏览器 e2e 确认下拉展开且可切换模式。五个选项各附一行简短说明（按内核 `agent_mode.rs` 的提示词与工具白名单语义撰写），芯片悬停也显示当前模式说明。复核确认：Plan/Review/Debug 的工具白名单在主推理循环（`tool_execution.rs:1753`）与 GUI 直接执行（`tools.rs:103`）两处强制生效，模式提示段注入每次请求（`chat.rs:1032`）；Build 为无限制基线；**Compose  advertised 的分阶段工作流未接线**（无 `compose_advance` 工具、`compose_mode.rs` 无生产调用），故说明改为如实描述「引导分阶段推进、暂无独立阶段推进工具」，不再承诺不存在的流程。另按内核转换图禁用当前模式不可直达的目标（如 Plan→Debug），越级选择改为 toast 提示而非静默回滚。
+- **「构建」不是构建按钮，予以澄清而非删除**（`StatusBar.tsx`）：它是 AgentMode 模式选择器，`mode_set` 会改工具白名单与模式提示词（内核 `agent_mode.rs`）。为避免再被误读成编译动作，状态栏标签显式写成「模式: 构建」。实测点击后下拉**一闪即关**：document 的 click-outside 监听把「打开它的那次点击」也当成外部点击（jsdom 的 effect 时序不同，单测发现不了）；改为监听 `mousedown` 并排除下拉框自身节点，真实浏览器 e2e 确认下拉展开且可切换模式。每个选项附一行简短说明（按内核 `agent_mode.rs` 的提示词与工具白名单撰写），芯片悬停显示当前模式说明。
+- **模式有效性复核与「编排」下线**：确认 Plan/Review/Debug 的工具白名单在主推理循环（`tool_execution.rs:1753`）与 GUI 直接执行（`tools.rs:103`）两处强制生效，模式提示段每次请求注入（`chat.rs:1032`），Build 为无限制基线。**Compose（编排）的分阶段工作流未接线**（无 `compose_advance` 工具、`compose_mode.rs` 零生产调用），故从界面下拉移除；后端枚举仍保留，GUI 读到 compose 时回退到构建并同步后端。另按内核转换图禁用当前模式不可直达的目标（如 Plan→Debug），越级选择 toast 提示而非静默回滚。
 - **终端按钮移到 Agent 模式右侧**（`StatusBar.tsx`、`Layout.tsx`）：原来在状态栏最右侧，现与模式切换相邻；点击仍 `toggle` 底部终端面板。
 - **终端输入草稿只留内存**（`Layout.tsx`、`Terminal.tsx`）：草稿提升到常驻 Layout 的 state，关闭面板后 Terminal 卸载但草稿仍在，重开原样恢复；不写 localStorage、不进 layoutPrefs，App 重启后不保留。
 - **终端快捷键可双向切换并纠正分类**（`hotkeys.ts`、`useHotkeys.ts`、`Layout.tsx`）：`Ctrl+\`` 改由 `useHotkeys` 的 `terminal.toggle` handler 在 capture 阶段处理，终端 textarea 自动聚焦时也能按下关闭；删除硬编码分支避免双触发。`terminal.toggle` 从「搜索导航」移到「终端」分类第一项。
 
-验证：新增 4 个回归用例（终端分类首位 / 草稿跨卸载重挂保留且不写盘 / 终端按钮回调 / Ctrl+` 在 TEXTAREA 内触发 handler）；GUI typecheck 干净、`npm run test`、`npm run test:e2e` 通过。
+验证：新增回归用例覆盖终端分类首位、草稿跨卸载重挂保留且不写盘、终端按钮回调、Ctrl+` 在 TEXTAREA 内触发、模式下拉展开与说明、越级跳转禁用、ACT/PLAN 落盘；GUI typecheck 干净、`npm run test`、`npm run test:e2e` 通过。
 
 ### 修复：子代理批次结束后任务图/工具卡片仍显示 in-progress
 
@@ -46,7 +47,7 @@
 - `gui/src/components/{Editor,Layout,TaskGraphPanel}.tsx`：把当前打开会话 ID 从 Layout 经 Editor 传入任务图面板，缺失时才回退全局 last-session，避免看错会话。
 - `crates/sinocode-core/src/agent/heuristics.rs`：`SubagentTaskNodes` 记录已写 Outcome 的下标；批次 future 被取消 / 异常中止时由 `BatchFinalizer::drop` 兜底把未收口节点写成 failed，重复兜底幂等。
 
-验证：新增 3 个回归用例（全部完成时卡片收口且清动作 / 重放路径不卡 running / 任务图用当前会话 ID / 节点兜底终态幂等）；`cargo test -p sinocode-core --lib`（新增 1 项，2586 全过）、GUI `chatTransformers.test.ts` + `TaskGraphPanel.test.tsx`（166 通过）、`npm run typecheck` 干净。
+验证：新增 4 个回归用例（全部完成时卡片收口且清动作 / 重放路径不卡 running / 任务图用当前会话 ID / 节点兜底终态幂等）；`cargo test -p sinocode-core --lib`（新增 1 项，2586 全过）、GUI `chatTransformers.test.ts` + `TaskGraphPanel.test.tsx`（166 通过）、`npm run typecheck` 干净。
 
 ## [1.0.608] — 2026-11-29
 
