@@ -102,6 +102,7 @@ test("底部栏 Agent 模式芯片点击后展开下拉", async ({ page }) => {
   });
   await page.getByRole("button", { name: /模式:/ }).click();
   await expect(page.getByText("编排", { exact: true })).toBeVisible({ timeout: 5_000 });
+  await expect(page.getByText(/Spec→Plan→Execute/)).toBeVisible();
   await page.getByText("编排", { exact: true }).click();
   await expect(page.getByRole("button", { name: /模式: 编排/ })).toBeVisible();
 });

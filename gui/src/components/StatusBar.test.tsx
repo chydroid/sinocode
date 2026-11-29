@@ -72,6 +72,9 @@ describe("StatusBar", () => {
     fireEvent.click(screen.getByText("模式: 构建"));
     expect(screen.getByText("编排")).toBeInTheDocument();
     expect(screen.getByText("审查")).toBeInTheDocument();
+    // 每个模式都要有简短说明，避免用户面对五个名字无从选择
+    expect(screen.getByText(/只读分析，不改文件/)).toBeInTheDocument();
+    expect(screen.getByText(/只做代码审查不改代码/)).toBeInTheDocument();
   });
 
   it("点击 ACT/PLAN 会把 plan_mode 持久化到后端", () => {

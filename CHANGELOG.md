@@ -3,7 +3,7 @@
 ### GUI 底部栏：确认模式开关、澄清「构建」、终端按钮与快捷键
 
 - **ACT/PLAN 开关确认有效**（`StatusBar.tsx:204-215`、`gui/src-tauri/src/commands/config.rs:1330-1343`）：点击会持久化 `plan_mode` 并同步执行器上下文，影响下一条消息的计划约束与工具放行，不是纯视觉标签。
-- **「构建」不是构建按钮，予以澄清而非删除**（`StatusBar.tsx:247-256`）：它是 AgentMode（构建/计划/编排/审查/调试）模式选择器，`mode_set` 会改工具白名单与模式提示词（内核 `agent_mode.rs`）。为避免再被误读成编译动作，状态栏标签显式写成「模式: 构建」。实测点击后下拉**一闪即关**：document 上的 click-outside 监听把「打开它的那次点击」也当成外部点击（jsdom 的 effect 时序不同，单测发现不了）；改为监听 `mousedown` 并排除下拉框自身节点，真实浏览器 e2e 确认下拉展开且可切换模式。
+- **「构建」不是构建按钮，予以澄清而非删除**（`StatusBar.tsx:247-256`）：它是 AgentMode（构建/计划/编排/审查/调试）模式选择器，`mode_set` 会改工具白名单与模式提示词（内核 `agent_mode.rs`）。为避免再被误读成编译动作，状态栏标签显式写成「模式: 构建」。实测点击后下拉**一闪即关**：document 上的 click-outside 监听把「打开它的那次点击」也当成外部点击（jsdom 的 effect 时序不同，单测发现不了）；改为监听 `mousedown` 并排除下拉框自身节点，真实浏览器 e2e 确认下拉展开且可切换模式。五个选项各附一行简短说明（按内核 `agent_mode.rs` 的提示词与工具白名单语义撰写），芯片悬停也显示当前模式说明。
 - **终端按钮移到 Agent 模式右侧**（`StatusBar.tsx`、`Layout.tsx`）：原来在状态栏最右侧，现与模式切换相邻；点击仍 `toggle` 底部终端面板。
 - **终端输入草稿只留内存**（`Layout.tsx`、`Terminal.tsx`）：草稿提升到常驻 Layout 的 state，关闭面板后 Terminal 卸载但草稿仍在，重开原样恢复；不写 localStorage、不进 layoutPrefs，App 重启后不保留。
 - **终端快捷键可双向切换并纠正分类**（`hotkeys.ts`、`useHotkeys.ts`、`Layout.tsx`）：`Ctrl+\`` 改由 `useHotkeys` 的 `terminal.toggle` handler 在 capture 阶段处理，终端 textarea 自动聚焦时也能按下关闭；删除硬编码分支避免双触发。`terminal.toggle` 从「搜索导航」移到「终端」分类第一项。

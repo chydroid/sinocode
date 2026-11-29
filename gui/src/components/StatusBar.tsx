@@ -70,6 +70,16 @@ const MODE_LABELS: Record<AgentMode, string> = {
   Debug: "调试",
 };
 
+/// 每种模式的简短说明，与内核 agent_mode.rs 的 system_prompt_segment /
+/// tool_whitelist 语义保持一致。下拉里直接给出，省得用户猜各模式能做什么。
+const MODE_DESCRIPTIONS: Record<AgentMode, string> = {
+  Build: "读写文件、执行命令、跑测试；默认全功能，直接实现改动。",
+  Plan: "只读分析，不改文件也不执行有副作用的命令；产出计划后再切回构建。",
+  Compose: "按 Spec→Plan→Execute→Review→Verify→Merge 分阶段推进，每阶段验证后再进下一步。",
+  Review: "只做代码审查不改代码；按严重度给出问题位置、说明与修复建议。",
+  Debug: "复现→定位→假设→验证→修复；小步改动、每改一步就验证，并补复现测试。",
+};
+
 interface StatusBarProps {
   isConnected?: boolean;
   /** 连接失败时的错误信息（连接成功时为 null） */
@@ -253,23 +263,28 @@ export default function StatusBar({
           <button
             onClick={() => { setShowModePicker(!showModePicker); }}
             className="flex items-center gap-1 px-2 py-0.5 rounded hover:bg-surface-hover transition-colors"
-            title="Agent 模式（影响工具白名单）"
+            title={`Agent 模式：${MODE_DESCRIPTIONS[agentMode]}`}
           >
             <FiCpu className="w-3 h-3" />
             {/* 显式写「模式」，避免被误读成「编译/构建」动作按钮 */}
             <span>模式: {MODE_LABELS[agentMode]}</span>
           </button>
           {showModePicker && (
-            <div className="absolute bottom-full left-0 mb-1.5 bg-surface/95 backdrop-blur border border-border rounded-lg shadow-floating z-50 min-w-[120px] py-1">
+            <div className="absolute bottom-full left-0 mb-1.5 bg-surface/95 backdrop-blur border border-border rounded-lg shadow-floating z-50 w-[290px] py-1">
               {AGENT_MODES.map((m) => (
                 <button
                   key={m}
                   onClick={() => handleSetAgentMode(m)}
-                  className={`block w-full text-left px-3 py-1.5 text-xs hover:bg-surface-hover transition-colors ${
-                    m === agentMode ? "text-accent font-semibold" : ""
+                  className={`block w-full text-left px-3 py-1.5 hover:bg-surface-hover transition-colors ${
+                    m === agentMode ? "bg-accent/10" : ""
                   }`}
                 >
-                  {MODE_LABELS[m]}
+                  <span className={`block text-xs ${m === agentMode ? "text-accent font-semibold" : ""}`}>
+                    {MODE_LABELS[m]}
+                  </span>
+                  <span className="block text-2xs text-text-tertiary leading-snug mt-0.5">
+                    {MODE_DESCRIPTIONS[m]}
+                  </span>
                 </button>
               ))}
               {/* R15-F3: 模式切换历史 */}
