@@ -14,6 +14,8 @@ gui/.vite/
 gui/test-results/
 # Playwright MCP 运行时页面快照产物
 .playwright-mcp/
+# 仅供本机 e2e 验证的临时配置（不是交付物）
+gui/playwright.local-verify.config.ts
 # Tauri
 gui/src-tauri/target/
 # 看门狗 sidecar 产物：由 .sinocode/nsis_build.ps1 从 cargo 产物拷入
