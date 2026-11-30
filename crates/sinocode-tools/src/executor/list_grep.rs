@@ -756,8 +756,30 @@ pub(super) async fn execute_list_sessions(
 /// 已含 `todos` 的参数直接返回 `None`（不改写），因此重复调用安全 ——
 /// agent 侧（`sync_task_steps_from_todo_write`）与执行器入口都会调用它。
 pub fn normalize_todo_write_args(args: &serde_json::Value) -> Option<serde_json::Value> {
-    // 已是规范形态 → 原样返回 None，避免二次改写破坏 merge 语义。
-    if args.get("todos").is_some() {
+    // 2026-11-30 15:55 会话实证：模型把整条 todos 数组序列化成字符串塞进
+    // `"todos": "[{...}, {...}]"`。旧实现见到 todos 键就早退，随后 coerce_args
+    // 按 schema 把字符串包成 `["[{...}]"]`，校验报
+    // `/todos/0: "..." is not of type "object"`。edit_file 的 edits 早就有同样的
+    // 拆包逻辑（normalize_edit_file_args），todo 这条漏了。
+    // 只接受**能解析成 JSON 数组/对象**的字符串；裸文本（如 "abc"）交回 schema
+    // 报错，锁定 todo_write_validates_args_at_the_right_layer 的分层契约。
+    let mut parsed_todos: Option<serde_json::Value> = None;
+    if let Some(serde_json::Value::String(text)) = args.get("todos") {
+        let mut cur = text.clone();
+        for _ in 0..3 {
+            match serde_json::from_str::<serde_json::Value>(&cur) {
+                Ok(serde_json::Value::String(next)) if next != cur => cur = next,
+                Ok(parsed) => {
+                    parsed_todos = Some(parsed);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    // 已是规范形态（数组 / 对象等）→ 原样返回 None，避免二次改写破坏 merge 语义。
+    if args.get("todos").is_some() && parsed_todos.is_none() {
         return None;
     }
 
@@ -768,7 +790,12 @@ pub fn normalize_todo_write_args(args: &serde_json::Value) -> Option<serde_json:
     // 候选条目：
     // - 顶层直接是数组 → 模型把 todos 数组本身当成了参数体；
     // - 顶层是对象 → 模型把「一条任务」当成了参数体（最常见）。
-    let candidates: Vec<&serde_json::Value> = if let Some(arr) = args.as_array() {
+    let candidates: Vec<&serde_json::Value> = if let Some(ref parsed) = parsed_todos {
+        match parsed {
+            serde_json::Value::Array(arr) => arr.iter().collect(),
+            single => vec![single],
+        }
+    } else if let Some(arr) = args.as_array() {
         arr.iter().collect()
     } else {
         let obj = args.as_object()?;
@@ -803,7 +830,13 @@ pub fn normalize_todo_write_args(args: &serde_json::Value) -> Option<serde_json:
         };
         items.push(item);
     }
-    if items.is_empty() {
+    // 解析出的空数组是显式意图（清空列表），不该被当成「无法归一化」交回字符串形态；
+    // 其余空候选仍返回 None，避免从无关参数编造任务。
+    let explicit_empty = parsed_todos
+        .as_ref()
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| arr.is_empty());
+    if items.is_empty() && !explicit_empty {
         return None;
     }
 

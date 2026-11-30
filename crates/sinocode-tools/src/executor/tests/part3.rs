@@ -2446,6 +2446,76 @@ async fn todo_write_accepts_bare_array_at_top_level() {
     assert!(c.contains("任务A") && c.contains("任务B"), "实际: {}", c);
 }
 
+/// 2026-11-30 15:55 会话实证：模型把整条 todos 数组序列化成字符串塞进 `todos`。
+/// 旧 normalize 见 todos 键就早退，coerce 把字符串包成 `["[{...}]"]`，
+/// schema 报 `/todos/0: ... is not of type "object"`。必须就地拆包并保留 merge。
+#[test]
+fn normalize_todo_write_unwraps_stringified_todos_array() {
+    let todos = serde_json::json!([
+        {"content": "定位 TUI 信息行源码", "status": "in_progress", "priority": "high", "verify": "read_file"},
+        {"content": "改为带空格的文案", "status": "pending", "priority": "high"}
+    ]);
+    let encoded = serde_json::to_string(&todos).unwrap();
+    let v = super::normalize_todo_write_args(&serde_json::json!({
+        "merge": true,
+        "todos": encoded
+    }))
+    .expect("字符串化数组必须被拆包");
+    let arr = v
+        .get("todos")
+        .and_then(|x| x.as_array())
+        .expect("todos 应是数组");
+    assert_eq!(arr.len(), 2, "两条任务都要保留: {v}");
+    assert_eq!(
+        arr[0].get("content").and_then(|x| x.as_str()),
+        Some("定位 TUI 信息行源码")
+    );
+    assert_eq!(
+        v.get("merge").and_then(|x| x.as_bool()),
+        Some(true),
+        "merge 不能丢"
+    );
+}
+
+/// 套娃式二次编码最多拆三层；裸文本仍交回 schema 报错（分层契约不变）。
+#[test]
+fn normalize_todo_write_unwraps_double_encoded_but_rejects_plain_text() {
+    let todos = serde_json::json!([{"content": "任务A", "status": "pending"}]);
+    let once = serde_json::to_string(&todos).unwrap();
+    let twice = serde_json::to_string(&once).unwrap();
+    let v = super::normalize_todo_write_args(&serde_json::json!({"todos": twice}))
+        .expect("二次编码也应拆包");
+    assert_eq!(
+        v.get("todos").and_then(|x| x.as_array()).map(|a| a.len()),
+        Some(1)
+    );
+    // 裸文本不是合法 JSON 结构，保持原样交 schema 拦下。
+    assert!(super::normalize_todo_write_args(&serde_json::json!({"todos": "abc"})).is_none());
+}
+
+#[tokio::test]
+async fn todo_write_accepts_stringified_todos_array() {
+    let ex = todo_write_executor();
+    let todos = serde_json::json!([
+        {"content": "定位源码", "status": "in_progress", "priority": "high"},
+        {"content": "改文案", "status": "pending", "priority": "high"}
+    ]);
+    let r = ex
+        .execute(
+            "todo_write",
+            &serde_json::json!({"merge": true, "todos": serde_json::to_string(&todos).unwrap()}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        r.success,
+        "字符串化 todos 必须被归一接受，实际: {:?}",
+        r.error
+    );
+    let c = r.content.unwrap_or_default();
+    assert!(c.contains("定位源码") && c.contains("改文案"), "实际: {c}");
+}
+
 /// merge 语义必须被保留（顶层 merge 不能随归一丢失）
 #[test]
 fn normalize_todo_write_preserves_merge_flag() {
