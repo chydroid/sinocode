@@ -75,15 +75,31 @@ tool 消息 117 条、工具调用 117 次）。可检索转写：`%TEMP%\openco
    - `crates/sinocode-tools/src/executor/list_grep.rs:838`
    - 回归断言 `crates/sinocode-tools/src/executor/tests/part3.rs`
 
+ 7. **15:54 会话（L263–L324）的重复空转与总结漂移**：
+    - A：`read_file` 重叠窗口提示（阈值 3、重叠 ≥50%、写操作推进世代重置），补上
+      `find_readonly_churn` 阈值 6 与合法分块读之间的空档；
+      `heuristics::{parse_read_range, ranges_overlap_half}` + `shape_tool_result_content`。
+    - B：`todo_write` 回执由 core 补权威全量进度快照，并识别逐字重复的清单提交；
+      根治 `misc_tools.rs` 注释里记录的"连写 8 次"事故。
+    - C/D/E：Goal Gate 总结 sanity——校验 `文件:行号` 引用、拦未验证猜测、
+      中文用户配纯英文总结。
+    - `crates/sinocode-core/src/agent/{heuristics.rs,goal_gate.rs,mod.rs,construct.rs,
+      async_tools/impl_finalize.rs,tests/part1.rs,tests/mod.rs}`
+ 8. **todo_write 字符串化数组**：`normalize_todo_write_args` 早退导致
+    `"todos": "[{...}]"` 被 coerce 包成 `["[{...}]"]` 并报 `/todos/0 not object`。
+    现先解析字符串再归一（最多三层，裸文本仍交 schema），保留 merge；
+    `crates/sinocode-tools/src/executor/list_grep.rs`。
+
 ## 4. 验证
 
-- `cargo test -p sinocode-cli --bin sinocode status_bar -- --nocapture`（目标状态栏测试）
-- `cargo test -p sinocode-tools --lib executor::run_command::tests::command_form_hint_covers_common_cargo_mistakes`
-- `cargo test -p sinocode-core --lib verification_command_classifier_covers_build_test_lint_only`
-- `cargo test -p sinocode-core --lib test_goal_gate_blocks_completion_after_failed_verification`
+- `cargo test -p sinocode-cli --bin sinocode`（617 passed）
+- `cargo test -p sinocode-core --lib`（2605 passed）
+- `cargo test -p sinocode-tools`（全绿，含 mcp_conformance）
+- `cargo fmt --all -- --check`、`cargo clippy -p sinocode-core/-p sinocode-tools/-p sinocode-cli --all-targets -- -D warnings`
+- `pwsh ./scripts/check-wiring.ps1`
 
-## 5. 仍需跟进（未实施，属模型行为/架构层）
+## 5. 仍需跟进（未实施）
 
-- C2/C4：把"同一文件同一区域已读"做成轮次内提示，并在续写提示里强制引用失败工具输出的具体行。
 - D1：`reset`/压缩摘要应保留"本轮失败工具输出原文"，不能只留结论性摘要。
 - B1 的后台路径：`apply_async_completion` 拿不到原始命令文本，后台 `cargo test` 失败暂不进门禁。
+- 产品层：待重启生效时通知 agent"用户可能仍在跑旧版本"（用户 15:54 说"没完成"的真实诱因）。

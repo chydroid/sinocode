@@ -629,6 +629,12 @@ impl AgentLoop {
                     );
                 }
 
+                // 检查 4: 总结 sanity（语言一致性 / 文件:行号引用 / 未验证猜测）
+                if let Some(issue) = self.summary_sanity_issue(content_trimmed) {
+                    should_block = true;
+                    block_reason.push_str(&issue);
+                }
+
                 // ── v1.0.478 / 2026-10-23：防复读但仍保护未完成长任务 ──
                 // v1.0.478 曾改为「同一用户轮次最多拦截一次」，实测（2026-10-16
                 // 20:26）能避免模型输出 10 份重复总结。但一次性闩锁在长用户轮次
@@ -712,6 +718,18 @@ impl AgentLoop {
                      确实无法通过的，请在总结里明说未通过的原因与残留问题。"
                         .to_string(),
                 );
+            }
+
+            if let Some(issue) = self.summary_sanity_issue(content_trimmed) {
+                if self.gate_block_repeat_without_progress() {
+                    warn!("Goal Gate：总结 sanity 拦截后无新工具工作，强制放行以避免重复总结");
+                    return GoalGateVerdict::Completed;
+                }
+                self.record_summary_gate_block();
+                warn!("Goal Gate：总结 sanity 未通过，拦截弱完成信号: {issue}");
+                return GoalGateVerdict::NeedsMoreWork(format!(
+                    "【Goal Gate】{issue}\n请修正后只输出一次最终总结。"
+                ));
             }
 
             return GoalGateVerdict::Completed;
@@ -1249,6 +1267,151 @@ impl AgentLoop {
     /// 查找原始用户请求（首个非系统 user message）
     ///
     /// Goal Gate 用它判断用户请求是否需要工具操作。
+    /// 最终总结的确定性 sanity 检查：语言一致性 / 文件:行号引用 / 未验证猜测。
+    ///
+    /// 系统提示里其实已有「用用户语言」「不要编造路径」「不要猜测」等规则
+    /// （prompt_sections.rs），但 2026-11-30 15:54 会话证明提示无效：模型用英文
+    /// 续写、总结引用了工作树不存在的 `mode_text`、并把"可能是旧二进制"当结论。
+    /// 这里改成确定性门禁，拦截后仍保留无新工作的复读闩锁防死循环。
+    pub(super) fn summary_sanity_issue(&self, content: &str) -> Option<String> {
+        let is_cjk = |c: char| matches!(c, '\u{3400}'..='\u{9fff}');
+        let user_goal = self.effective_task_goal();
+        if user_goal.chars().any(is_cjk)
+            && content.chars().count() >= 40
+            && !content.chars().any(is_cjk)
+        {
+            return Some(
+                "用户使用中文，但最终总结没有任何中文。请用用户语言（中文）输出总结，\
+                 专有名词与代码可保留原文。"
+                    .to_string(),
+            );
+        }
+
+        // 引用校验：只认反引号里的 `path.ext:NN`，避免把 v1.0.612 之类误判。
+        // 文件大小护栏：总结里的路径是模型给的，超大文件跳过校验，不阻塞收尾。
+        const MAX_REF_FILE_BYTES: u64 = 8 * 1024 * 1024;
+        let mut counts: std::collections::HashMap<String, Option<usize>> =
+            std::collections::HashMap::new(); // Some(n)=行数；None=超大跳过
+        let mut missing: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let bytes = content.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                if let Some(rel) = content[i + 1..].find('`') {
+                    let token = &content[i + 1..i + 1 + rel];
+                    if let Some((path, line)) = Self::split_file_line_ref(token) {
+                        if !counts.contains_key(&path) && !missing.contains(&path) {
+                            let full = if std::path::Path::new(&path).is_absolute() {
+                                std::path::PathBuf::from(&path)
+                            } else {
+                                self.project_root.join(&path)
+                            };
+                            match std::fs::metadata(&full) {
+                                Ok(meta) if meta.is_file() && meta.len() <= MAX_REF_FILE_BYTES => {
+                                    match std::fs::read_to_string(&full)
+                                        .ok()
+                                        .map(|text| text.lines().count())
+                                    {
+                                        Some(n) => {
+                                            counts.insert(path.clone(), Some(n));
+                                        }
+                                        None => {
+                                            missing.insert(path.clone());
+                                        }
+                                    }
+                                }
+                                Ok(_) => {
+                                    counts.insert(path.clone(), None);
+                                }
+                                Err(_) => {
+                                    missing.insert(path.clone());
+                                }
+                            }
+                        }
+                        if missing.contains(&path) {
+                            return Some(format!(
+                                "总结引用了不存在的文件 `{token}`；\
+                                 请只引用本轮工具结果中出现过且真实存在的文件与行号。"
+                            ));
+                        }
+                        if counts
+                            .get(&path)
+                            .copied()
+                            .flatten()
+                            .is_some_and(|n| line > n)
+                        {
+                            return Some(format!(
+                                "总结引用的文件行号越界 `{token}`；\
+                                 请只引用本轮工具结果中出现过且真实存在的文件与行号。"
+                            ));
+                        }
+                    }
+                    i += rel + 2;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+
+        // 未验证猜测：只在「同一句里既含猜测词又含完成断言」时拦截。
+        // 仅凭「可能是」就拦会误伤正常的方案讨论（如"选项 B 可能更合适"）。
+        let speculative = [
+            "可能是",
+            "也许是",
+            "大概是",
+            "推测",
+            "估计是",
+            "probably",
+            "might be",
+        ];
+        let completion = [
+            "已完成",
+            "已确认",
+            "已修复",
+            "已验证",
+            "已通过",
+            "已实现",
+            "已改",
+            "完成依据",
+            "done",
+            "completed",
+            "passed",
+        ];
+        let speculation_as_conclusion = content
+            .split(['。', '！', '？', '；', '\n', '.', '!', '?', ';'])
+            .any(|sentence| {
+                let s = sentence.to_lowercase();
+                speculative.iter().any(|p| s.contains(p))
+                    && completion.iter().any(|p| s.contains(p))
+            });
+        if speculation_as_conclusion {
+            return Some(
+                "总结里用「可能是…」这类未验证猜测支撑了完成结论。\
+                 请把猜测改成一次可执行的确认动作，或明确标注为未验证假设。"
+                    .to_string(),
+            );
+        }
+        None
+    }
+
+    /// 从反引号片段里拆出 `path.ext:NN`（或 `NN-MM`），非代码路径返回 None。
+    fn split_file_line_ref(token: &str) -> Option<(String, usize)> {
+        const EXTS: &[&str] = &[
+            "rs", "ts", "tsx", "js", "jsx", "json", "toml", "md", "yml", "yaml", "py", "go",
+            "java", "c", "cpp", "h", "sh", "ps1",
+        ];
+        let colon = token.rfind(':')?;
+        let (path, rest) = token.split_at(colon);
+        if path.is_empty() || !path.contains('.') {
+            return None;
+        }
+        if !EXTS.contains(&path.rsplit('.').next()?) {
+            return None;
+        }
+        let line = rest[1..].split('-').next()?.parse::<usize>().ok()?;
+        (line > 0).then_some((path.to_string(), line))
+    }
+
     pub(super) fn find_original_user_request(&self) -> Option<String> {
         // 优先权威目标：消息历史里的首条 user 消息可能是 few-shot 示例或注入的
         // 项目上下文（含"创建/修改/测试"等词），会把纯问答任务误判成"需要工具"，

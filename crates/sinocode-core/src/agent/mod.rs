@@ -2918,6 +2918,16 @@ pub struct AgentLoop {
     /// 仅内存态、不随会话持久化：恢复会话后最坏是少拦一次，不会误拦。
     last_verification_failed: bool,
 
+    /// `read_file` 重叠窗口记账：path -> (start, end, repeat_count, mutation_epoch)。
+    /// 只用于注入「别再重复读」提示，不吞真实输出。
+    read_window_state: std::collections::HashMap<String, (usize, usize, u32, u64)>,
+
+    /// 成功写操作的世代号；读窗口检测据此判断「期间内容是否可能变了」。
+    mutation_epoch: u64,
+
+    /// 上一次成功 `todo_write` 的规范参数指纹，用于识别无变化的重复同步。
+    last_todo_write_fingerprint: Option<String>,
+
     /// 最近一次已落盘的任务阶段名（缺口 1：阶段去重用）。
     ///
     /// `emit_state_change` 每轮迭代都会被调用多次，同一 phase 会反复出现；

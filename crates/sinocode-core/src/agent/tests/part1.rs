@@ -6510,3 +6510,104 @@ async fn test_goal_gate_allows_completion_after_successful_verification() {
         verdict
     );
 }
+
+// ── 重复读 / 总结 sanity（2026-11-30 15:54 会话回归） ──
+
+#[test]
+fn read_range_meta_parser_and_overlap() {
+    use crate::agent::heuristics::{parse_read_range, ranges_overlap_half};
+    let meta = "[FILE_READ_META: file='render.rs', total_lines=100, read_range=350-429, status=PARTIAL]\nbody";
+    assert_eq!(parse_read_range(meta), Some((350, 429)));
+    // 空文件的倒置区间无效。
+    assert_eq!(
+        parse_read_range("[FILE_READ_META: read_range=200001-200000]"),
+        None
+    );
+    assert!(ranges_overlap_half((350, 429), (370, 450)));
+    assert!(!ranges_overlap_half((350, 429), (1000, 1050)));
+}
+
+#[test]
+fn summary_sanity_flags_language_bad_ref_and_speculation() {
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent.task_goal = "修复状态栏空格".to_string();
+    agent.project_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("crate 目录应在仓库内")
+        .to_path_buf();
+
+    let english =
+        "The status bar now renders Code Ctrl+P correctly and all the targeted tests pass.";
+    assert!(
+        agent
+            .summary_sanity_issue(english)
+            .is_some_and(|s| s.contains("中文")),
+        "中文用户配纯英文总结必须被拦"
+    );
+
+    let bad_ref = "<summary-start> 已完成：见 `crates/sinocode-cli/src/tui/render.rs:99999` 的改动。 </summary-end>";
+    assert!(
+        agent
+            .summary_sanity_issue(bad_ref)
+            .is_some_and(|s| s.contains("越界")),
+        "越界行号必须被拦"
+    );
+
+    let missing_ref =
+        "<summary-start> 已完成：见 `docs/not-exist-2026.rs:12` 的说明。 </summary-end>";
+    assert!(
+        agent
+            .summary_sanity_issue(missing_ref)
+            .is_some_and(|s| s.contains("不存在")),
+        "不存在的文件必须被拦"
+    );
+
+    let speculation =
+        "<summary-start> 已完成状态栏改动，你之前没看到效果可能是跑的旧二进制。 </summary-end>";
+    assert!(
+        agent
+            .summary_sanity_issue(speculation)
+            .is_some_and(|s| s.contains("猜测")),
+        "用未验证猜测支撑完成结论必须被拦"
+    );
+
+    // 反例：方案讨论里的"可能是"不该被当成完成结论；合法引用不该误拦。
+    let benign_speculation =
+        "<summary-start> 已完成状态栏改动；下一步方案 B 可能是更好的选择，供参考。 </summary-end>";
+    assert!(
+        agent.summary_sanity_issue(benign_speculation).is_none(),
+        "方案讨论里的猜测不该误拦"
+    );
+    let benign_ref =
+        "<summary-start> 已完成状态栏改动，见 `Cargo.toml:33` 的版本号，测试通过。 </summary-end>";
+    assert!(
+        agent.summary_sanity_issue(benign_ref).is_none(),
+        "真实存在的合法引用不该误拦"
+    );
+
+    let good = "<summary-start> 已完成状态栏改动，见 `crates/sinocode-cli/src/tui/render.rs:389`，测试通过。 </summary-end>";
+    assert!(
+        agent.summary_sanity_issue(good).is_none(),
+        "真实存在的引用不应误拦"
+    );
+}
+
+#[tokio::test]
+async fn test_goal_gate_blocks_english_summary_for_chinese_goal() {
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 50;
+    agent.task_goal = "修复状态栏空格".to_string();
+    let verdict = agent
+        .goal_gate_check(
+            "<summary-start>\nThe status bar now renders Code Ctrl+P correctly and all targeted tests pass.\n</summary-end>",
+        )
+        .await;
+    assert!(
+        matches!(verdict, GoalGateVerdict::NeedsMoreWork(_)),
+        "中文任务下的英文总结必须被 Goal Gate 拦截: {:?}",
+        verdict
+    );
+}

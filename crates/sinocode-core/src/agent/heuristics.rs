@@ -1129,6 +1129,33 @@ pub(super) fn is_verification_command(command: &str) -> bool {
     NEEDLES.iter().any(|needle| lower.contains(needle))
 }
 
+/// 从 `read_file` 结果的机器元信息行解析精确行区间。
+///
+/// 形如 `[FILE_READ_META: file='x.rs', total_lines=100, read_range=350-429, status=PARTIAL]`。
+/// 空文件可能报倒置区间 `read_range=200001-200000`，视为无效。
+pub(super) fn parse_read_range(content: &str) -> Option<(usize, usize)> {
+    let head = content
+        .lines()
+        .find(|l| l.starts_with("[FILE_READ_META:"))?;
+    let tail = head.split("read_range=").nth(1)?;
+    let dash = tail.find('-')?;
+    let start = tail[..dash].trim().parse::<usize>().ok()?;
+    let end = tail[dash + 1..]
+        .split([',', ']'])
+        .next()?
+        .trim()
+        .parse::<usize>()
+        .ok()?;
+    (start <= end).then_some((start, end))
+}
+
+/// 两个闭区间是否重叠至少一半（以较短者为准）。用于识别"同一区间重读"。
+pub(super) fn ranges_overlap_half(a: (usize, usize), b: (usize, usize)) -> bool {
+    let overlap = a.1.min(b.1).saturating_sub(a.0.max(b.0));
+    let shorter = (a.1 - a.0).min(b.1 - b.0);
+    shorter == 0 || overlap.saturating_mul(2) >= shorter
+}
+
 /// 是否为「验证/复核型」任务：用户要求确认已写代码是否正确、有无问题。
 ///
 /// 这类任务有天然的完成边界（把改动文件各看一眼 + 跑一次编译/类型检查），

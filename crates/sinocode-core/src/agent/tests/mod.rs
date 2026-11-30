@@ -226,11 +226,18 @@ impl ModelProvider for MockQueueProvider {
 }
 
 /// 创建测试用的 AgentLoop
-fn create_test_agent<P: ModelProvider + Send + Sync + 'static>(provider: P) -> AgentLoop {
+pub(super) fn create_test_agent<P: ModelProvider + Send + Sync + 'static>(
+    provider: P,
+) -> AgentLoop {
     let registry = Arc::new(ToolRegistry::default());
     let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
     let config = AgentLoopConfig::default();
     AgentLoop::new(config, Arc::new(provider), executor)
+}
+
+/// 同模块外的测试只需要一个默认 mock agent，不必接触 MockProvider 的构造细节。
+pub(super) fn create_default_test_agent() -> AgentLoop {
+    create_test_agent(MockProvider::new())
 }
 
 /// 构造一条含**多个** tool_call 的助手响应。
