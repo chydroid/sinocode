@@ -107,3 +107,41 @@ test("底部栏 Agent 模式芯片点击后展开下拉", async ({ page }) => {
   await page.getByText("审查", { exact: true }).click();
   await expect(page.getByRole("button", { name: "审查", exact: true })).toBeVisible();
 });
+
+// 回归：Editor 曾被条件渲染（Diff 查看器/仪表盘打开时卸载），open-tool-tab 事件
+// 在卸载窗口期派发会静默丢失——「打开 Diff 查看器后再点会话历史」只关掉 Diff、
+// 目标面板没打开。修复后 Editor 常驻挂载，仅 CSS 切换显隐。
+test("Diff 查看器打开后点会话历史：Diff 关闭且会话历史 Tab 打开", async ({ page }) => {
+  const errors = collectRuntimeErrors(page);
+  await page.goto("/");
+  await expect(page.getByText("SinoCode", { exact: true }).first()).toBeVisible({
+    timeout: 10_000,
+  });
+
+  // 1. 工具菜单 → 检查点 & Diff 查看器
+  await page.locator('button[aria-label="工具菜单"]').click();
+  await page
+    .getByRole("menu", { name: "工具" })
+    .getByText("检查点 & Diff 查看器", { exact: true })
+    .click();
+  // DiffViewer 检查点模式挂载后加载列表（mock 返回 []）→ 空态文案
+  //（空态标题与说明文字在同一个容器里，不能用 exact 整串匹配）
+  await expect(page.getByText("暂无检查点")).toBeVisible({
+    timeout: 10_000,
+  });
+
+  // 2. 再点「会话历史」——事故场景：此前这里只关掉 Diff，Tab 不出现
+  await page.locator('button[aria-label="工具菜单"]').click();
+  await page
+    .getByRole("menu", { name: "工具" })
+    .getByText("会话历史", { exact: true })
+    .click();
+
+  // Diff 视图关闭
+  await expect(page.getByText("暂无检查点")).toHaveCount(0);
+  // 会话历史工具 Tab 真正创建并激活（Editor 的 tablist 中）
+  const tablist = page.getByRole("tablist", { name: "打开的文件标签页" });
+  const toolTab = tablist.locator('[aria-selected="true"]', { hasText: "会话历史" });
+  await expect(toolTab).toBeVisible({ timeout: 10_000 });
+  expect(errors, `视图切换后页面运行时错误:\n${errors.join("\n")}`).toEqual([]);
+});

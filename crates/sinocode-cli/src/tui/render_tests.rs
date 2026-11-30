@@ -2042,6 +2042,136 @@ fn input_placeholder_shows_only_when_empty_and_editing() {
     );
 }
 
+// ═══ 本地命令输入态（`!` / `!!`）的输入框反馈 ═══
+
+/// `!cmd`：绿色边框 + 「CLI 命令」标题 + 底部说明「结果进入模型上下文」，
+/// 引导符换成 `❯`；输入文本本身不改（`!` 前缀仍由发送路径解析）。
+#[test]
+fn shell_input_context_mode_styles_the_box_and_explains_context() {
+    let mut a = app();
+    a.input_mode = InputMode::Editing;
+    a.input = "!git status".to_string();
+    a.cursor_position = a.input.len();
+
+    let (lines, _) = render(&mut a, 60, 20);
+    let all = squeezed(&lines.join("\n"));
+    assert!(all.contains("CLI命令"), "标题应标明 CLI 命令: {lines:?}");
+    assert!(
+        all.contains("结果进入模型上下文"),
+        "底部应说明结果去向: {lines:?}"
+    );
+    assert!(
+        !all.contains("仅本端可见"),
+        "单个 ! 不该出现 !! 的提示: {lines:?}"
+    );
+
+    // 输入框内容行：x=0 是引导符、x=2 起是原文（y 取渲染回报的几何）
+    let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+    let mut input_rect = Rect::default();
+    terminal
+        .draw(|f| {
+            input_rect = render::ui(f, &a).input_view.text_rect;
+        })
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    let y = input_rect.y;
+    assert_eq!(buf[(0, y)].symbol(), "❯", "CLI 输入态引导符应为 ❯");
+    assert_eq!(
+        buf[(0, y)].fg,
+        super::theme::Theme::dark().ok,
+        "! 输入态应用主题成功色"
+    );
+    assert_eq!(buf[(2, y)].symbol(), "!", "输入原文（含 ! 前缀）应原样显示");
+}
+
+/// `!!cmd`：琥珀色边框 + 「仅本端可见」标题 + 底部说明「不进入模型上下文」。
+#[test]
+fn shell_input_local_only_mode_warns_about_excluded_context() {
+    let mut a = app();
+    a.input_mode = InputMode::Editing;
+    a.input = "!!rm -rf target".to_string();
+    a.cursor_position = a.input.len();
+
+    let (lines, _) = render(&mut a, 60, 20);
+    let all = squeezed(&lines.join("\n"));
+    assert!(all.contains("CLI命令"), "{lines:?}");
+    assert!(all.contains("仅本端可见"), "!! 应明确仅本端可见: {lines:?}");
+    assert!(
+        all.contains("结果不进入模型上下文"),
+        "!! 底部应说明不进上下文: {lines:?}"
+    );
+
+    let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+    let mut input_rect = Rect::default();
+    terminal
+        .draw(|f| {
+            input_rect = render::ui(f, &a).input_view.text_rect;
+        })
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    let y = input_rect.y;
+    assert_eq!(buf[(0, y)].symbol(), "❯");
+    assert_eq!(
+        buf[(0, y)].fg,
+        super::theme::Theme::dark().warn,
+        "!! 输入态应用主题警告色"
+    );
+}
+
+/// 只有 `!` / `!!` 时仍算 CLI 输入态（用户还在敲命令），但不该影响发送路径；
+/// 行尾的感叹号（如 `echo hi!`）不算本地命令。
+#[test]
+fn shell_input_detection_uses_prefix_only() {
+    let mut a = app();
+    a.input_mode = InputMode::Editing;
+
+    for input in ["!", "!!", "  !ls"] {
+        a.input = input.to_string();
+        a.cursor_position = a.input.len();
+        let (lines, _) = render(&mut a, 60, 20);
+        assert!(
+            squeezed(&lines.join("\n")).contains("CLI命令"),
+            "{input:?} 应显示 CLI 输入态: {lines:?}"
+        );
+    }
+
+    a.input = "echo hi!".to_string();
+    a.cursor_position = a.input.len();
+    let (lines, _) = render(&mut a, 60, 20);
+    let all = squeezed(&lines.join("\n"));
+    assert!(
+        !all.contains("CLI命令"),
+        "行尾感叹号不是本地命令: {lines:?}"
+    );
+    let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+    let mut input_rect = Rect::default();
+    terminal
+        .draw(|f| {
+            input_rect = render::ui(f, &a).input_view.text_rect;
+        })
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    assert_eq!(
+        buf[(0, input_rect.y)].symbol(),
+        ">",
+        "普通输入保持 > 引导符"
+    );
+}
+
+/// Normal 态输入框里残留 `!cmd` 时仍显示 CLI 语义，同时保留「按 i 编辑」入口。
+#[test]
+fn shell_input_normal_mode_keeps_edit_hint() {
+    let mut a = app();
+    a.input_mode = InputMode::Normal;
+    a.input = "!ls".to_string();
+    a.cursor_position = a.input.len();
+
+    let (lines, _) = render(&mut a, 60, 20);
+    let all = squeezed(&lines.join("\n"));
+    assert!(all.contains("CLI命令"), "{lines:?}");
+    assert!(all.contains("按i编辑"), "普通态入口提示不能丢: {lines:?}");
+}
+
 #[test]
 fn input_normal_title_follows_rebound_enter_edit() {
     let mut a = app();

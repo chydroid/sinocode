@@ -810,6 +810,22 @@ impl AppState {
         tracing::debug!("GUI AppHandle 已注入 AppState");
     }
 
+    /// 任务栏窗口名 = 当前会话名（见 `window_title` 模块头的需求说明）。
+    ///
+    /// 会话切换（resume/switch）、新会话首个名字产生（send_message 增量落盘）、
+    /// 改名（/name）都必须经此同步；`session_title` 为 `None`/空白时保持现有
+    /// 窗口标题不变（新会话还没名字 → 沿用「原来的名字」）。
+    pub(crate) fn sync_session_window_title(&self, session_title: Option<&str>) {
+        let handle = self
+            .app_handle
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(app) = handle {
+            crate::window_title::apply_session_window_title(&app, session_title);
+        }
+    }
+
     /// 取一份「磁盘最新」的配置副本（用户级 → 项目级 → 环境变量覆盖）
     ///
     /// 供需要先做异步准备、再改配置的命令使用（典型：`set_config` 里路径

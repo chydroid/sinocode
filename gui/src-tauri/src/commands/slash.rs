@@ -807,6 +807,8 @@ async fn rename_text(
     if let Some(meta) = state.current_session_meta.write().await.as_mut() {
         meta.title = Some(title.to_string());
     }
+    // 任务栏窗口名同步为新会话名
+    state.sync_session_window_title(Some(title));
     send_ui(app, "rename-session", Some(&id), Some(title));
     format!("✏️ 会话已命名为「{title}」。")
 }

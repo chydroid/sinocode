@@ -1340,10 +1340,58 @@ fn input_row(
     rows::CachedRow::of(spans)
 }
 
-/// 输入引导符占用的列数：最左列固定的 `>`（1 列）+ 一个半角空格（1 列）。
+/// 输入框当前是否处于本地命令（`!` / `!!`）输入态。
+///
+/// 与 `local_command::parse_local_command` 的区别：这里只做**视觉反馈**，
+/// 单独输入 `!` / `!!` 也算 CLI 输入态（用户还在敲命令）；是否真正执行仍由
+/// 解析器决定。`!!` 必须先于 `!` 判断。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShellInputKind {
+    /// `!cmd`：本机执行，结果进入模型上下文
+    ModelContext,
+    /// `!!cmd`：本机执行，结果仅本端可见
+    LocalOnly,
+}
+
+impl ShellInputKind {
+    fn from_input(input: &str) -> Option<Self> {
+        let trimmed = input.trim_start();
+        if trimmed.starts_with("!!") {
+            Some(Self::LocalOnly)
+        } else if trimmed.starts_with('!') {
+            Some(Self::ModelContext)
+        } else {
+            None
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::ModelContext => "CLI 命令",
+            Self::LocalOnly => "CLI 命令 · 仅本端可见",
+        }
+    }
+
+    fn footer(self) -> &'static str {
+        match self {
+            Self::ModelContext => "结果进入模型上下文",
+            Self::LocalOnly => "结果不进入模型上下文（!!）",
+        }
+    }
+
+    fn color(self, theme: Theme) -> Color {
+        match self {
+            Self::ModelContext => theme.ok,
+            Self::LocalOnly => theme.warn,
+        }
+    }
+}
+
+/// 输入引导符占用的列数：最左列固定的 `>` / `❯`（1 列）+ 一个半角空格（1 列）。
 ///
 /// 2026-11-16 用户反馈：第一输入位置要跟最左侧的「>」保持一个半角空格的距离。
-/// 内容区从 `area.x + INPUT_LEAD` 起，`>` 画在 `area.x`，中间空出 `area.x + 1`。
+/// 内容区从 `area.x + INPUT_LEAD` 起，引导符画在 `area.x`，中间空出
+/// `area.x + 1`。本地命令态只换字形/颜色，列宽不变。
 const INPUT_LEAD: u16 = 2;
 /// 输入内容右侧内边距（与历史左右各 1 列的观感一致）
 const INPUT_RIGHT_PAD: u16 = 1;
@@ -1387,15 +1435,24 @@ fn input_cursor_phys(app: &App, width: usize, mapping: &[usize]) -> (usize, usiz
 
 /// 画输入框；返回文本区几何（鼠标命中/选区拖拽要用与渲染同源的坐标）
 fn render_input_box(f: &mut Frame, area: Rect, app: &App) -> InputView {
+    let shell_input = ShellInputKind::from_input(&app.input);
     // 边框不再写键位串（完整键位表在 `/hotkeys`，底栏只报权限模式与切换键）。
     // 普通态保留「按 i 编辑」：vim 式双模式的唯一入口提示，删了新用户不知道
     // 怎么开始打字。键名取自生效键位表，重绑后不写假提示。
     let mut title = match app.input_mode {
-        InputMode::Normal => format!(
-            " 按 {} 编辑 ",
-            primary_label(app, keymap::TuiAction::EnterEdit).unwrap_or_else(|| "i".to_string())
-        ),
-        InputMode::Editing => String::new(),
+        InputMode::Normal => {
+            let edit_hint = format!(
+                "按 {} 编辑",
+                primary_label(app, keymap::TuiAction::EnterEdit).unwrap_or_else(|| "i".to_string())
+            );
+            match shell_input {
+                Some(kind) => format!(" {} · {edit_hint} ", kind.title()),
+                None => format!(" {edit_hint} "),
+            }
+        }
+        InputMode::Editing => shell_input
+            .map(|kind| format!(" {} ", kind.title()))
+            .unwrap_or_default(),
     };
     if !app.queue_is_empty() {
         let sep = if title.is_empty() { " " } else { "· " };
@@ -1413,11 +1470,15 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) -> InputView {
 
     // 输入提示条（编辑态那条蓝字）同样压暗：终端字号是单一尺寸，这里用
     // DIM 降低视觉权重，让它看起来比上面的对话正文轻一档。
-    let title_style = match app.input_mode {
-        InputMode::Normal => Style::default()
+    // 本地命令输入态整框换语义色（`!` 绿 / `!!` 琥珀），并在底部边框说明
+    // 结果去向——这是与普通聊天输入最直接的区分。
+    let shell_color = shell_input.map(|kind| kind.color(app.theme));
+    let title_style = match (app.input_mode, shell_color) {
+        (_, Some(color)) => Style::default().fg(color).add_modifier(Modifier::DIM),
+        (InputMode::Normal, None) => Style::default()
             .fg(Color::DarkGray)
             .add_modifier(Modifier::DIM),
-        InputMode::Editing => Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM),
+        (InputMode::Editing, None) => Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM),
     };
     // 上下两条边框、不封闭（2026-11-16 用户反馈）：左右边框去掉后，
     // 最左列改放固定的「>」输入引导符（见下方 glyph 渲染）。
@@ -1433,11 +1494,19 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) -> InputView {
             top: 0,
             bottom: 0,
         })
-        .border_style(match app.input_mode {
-            InputMode::Normal => Style::default().fg(Color::DarkGray),
-            InputMode::Editing => Style::default().fg(Color::Cyan),
+        .border_style(match (app.input_mode, shell_color) {
+            (_, Some(color)) => Style::default().fg(color),
+            (InputMode::Normal, None) => Style::default().fg(Color::DarkGray),
+            (InputMode::Editing, None) => Style::default().fg(Color::Cyan),
         })
-        .title(Line::from(Span::styled(title, title_style)));
+        .title(Line::from(Span::styled(title, title_style)))
+        .title_bottom(match (shell_input, shell_color) {
+            (Some(kind), Some(color)) => Line::from(Span::styled(
+                format!(" {} ", kind.footer()),
+                Style::default().fg(color).add_modifier(Modifier::DIM),
+            )),
+            _ => Line::default(),
+        });
 
     // 内容区几何：横向内缩 [`INPUT_LEAD`] 列（`>` + 半角空格），纵向与 area 等高
     // （上下边框在 `visible` 里单独扣除）。不要退回对称的 `area.inner(Margin)`：
@@ -1472,14 +1541,16 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) -> InputView {
 
     f.render_widget(input, area);
 
-    // 输入引导符：最左列固定的「>」（后画，盖住该列的任何残留）。
-    // 编辑态亮青色、普通态压暗；仅画内容首行——多行输入延续行留空即可。
-    let glyph_style = match app.input_mode {
-        InputMode::Editing => Style::default().fg(Color::Cyan),
-        InputMode::Normal => Style::default().fg(Color::DarkGray),
+    // 输入引导符：最左列固定的「>」；本地命令态换成「❯」并跟随语义色。
+    // 后画盖住该列的任何残留；仅画内容首行——多行输入延续行留空即可。
+    let glyph = if shell_input.is_some() { "❯" } else { ">" };
+    let glyph_style = match (app.input_mode, shell_color) {
+        (_, Some(color)) => Style::default().fg(color),
+        (InputMode::Editing, None) => Style::default().fg(Color::Cyan),
+        (InputMode::Normal, None) => Style::default().fg(Color::DarkGray),
     };
     f.render_widget(
-        Paragraph::new(">").style(glyph_style),
+        Paragraph::new(glyph).style(glyph_style),
         Rect {
             x: area.x,
             y: input_area.y + 1,

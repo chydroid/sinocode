@@ -306,7 +306,7 @@ describe("Toast", () => {
     expect(screen.queryByTestId("toast-task-progress")).not.toBeInTheDocument();
   });
 
-  it("悬停任务进度 toast 展开完整步骤清单，移出 1 秒后收起", () => {
+  it("悬停任务进度 toast 展开完整步骤清单，移出 100ms 后向上收缩收起", () => {
     render(<ToastContainer />);
     act(() => {
       setToastTaskProgress({
@@ -329,15 +329,32 @@ describe("Toast", () => {
     expect(list).toHaveTextContent("读取文件");
     expect(list).toHaveTextContent("修改代码");
     expect(list).toHaveTextContent("运行测试");
+    // 展开方向：从顶边向下展开（纵向），不再复用横向的 slide-in
+    const expandedPanel = list.parentElement;
+    expect(expandedPanel?.className).toContain("animate-expand-down");
+    expect(expandedPanel?.className).toContain("origin-top");
+    expect(expandedPanel?.className).not.toContain("animate-slide-in");
 
-    // 移出后 1 秒内仍显示（留出时间移入清单复制）
+    // 移出后 100ms 延迟内仍完整显示（重新进入可取消收起）
     fireEvent.mouseLeave(region);
     act(() => {
-      vi.advanceTimersByTime(999);
+      vi.advanceTimersByTime(99);
     });
     expect(screen.queryByTestId("task-steps-list")).toBeInTheDocument();
 
-    // 满 1 秒后收起
+    // 满 100ms：进入向上收缩的收起动画（100ms），清单还在 DOM 里
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    const closingList = screen.getByTestId("task-steps-list");
+    expect(closingList.parentElement?.className).toContain("animate-collapse-up");
+    expect(closingList.parentElement?.className).toContain("origin-top");
+
+    // 动画播完（再 100ms）才真正卸载
+    act(() => {
+      vi.advanceTimersByTime(99);
+    });
+    expect(screen.queryByTestId("task-steps-list")).toBeInTheDocument();
     act(() => {
       vi.advanceTimersByTime(1);
     });
@@ -390,18 +407,18 @@ describe("Toast", () => {
 
     fireEvent.mouseLeave(region);
     act(() => {
-      vi.advanceTimersByTime(600);
+      vi.advanceTimersByTime(50);
     });
     // 重新进入：取消隐藏定时器，且无需再等展开延迟（立刻仍可见）
     fireEvent.mouseEnter(region);
     expect(screen.getByTestId("task-steps-list")).toBeInTheDocument();
     act(() => {
-      vi.advanceTimersByTime(600);
+      vi.advanceTimersByTime(300);
     });
     expect(screen.getByTestId("task-steps-list")).toBeInTheDocument();
   });
 
-  it("移出后 1 秒内重新进入会取消收起", () => {
+  it("移出后 100ms 内重新进入会取消收起", () => {
     render(<ToastContainer />);
     act(() => {
       setToastTaskProgress({
@@ -420,12 +437,49 @@ describe("Toast", () => {
 
     fireEvent.mouseLeave(region);
     act(() => {
-      vi.advanceTimersByTime(600);
+      vi.advanceTimersByTime(50);
     });
     // 重新进入：取消待执行的隐藏定时器
     fireEvent.mouseEnter(region);
     act(() => {
-      vi.advanceTimersByTime(600);
+      vi.advanceTimersByTime(300);
+    });
+    expect(screen.getByTestId("task-steps-list")).toBeInTheDocument();
+  });
+
+  it("收起动画进行中重新进入：撤销卸载，清单恢复完整显示", () => {
+    render(<ToastContainer />);
+    act(() => {
+      setToastTaskProgress({
+        steps: ["步骤一", "步骤二"],
+        current: 1,
+        running: false,
+      });
+    });
+
+    const region = screen.getByTestId("toast-task-progress-region");
+    fireEvent.mouseEnter(region);
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
+    expect(screen.getByTestId("task-steps-list")).toBeInTheDocument();
+
+    // 移出满 100ms：进入收起动画
+    fireEvent.mouseLeave(region);
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
+    expect(
+      screen.getByTestId("task-steps-list").parentElement?.className,
+    ).toContain("animate-collapse-up");
+
+    // 动画中途重新进入：收起动画被撤销，清单不会在之后被卸载
+    fireEvent.mouseEnter(region);
+    expect(
+      screen.getByTestId("task-steps-list").parentElement?.className,
+    ).not.toContain("animate-collapse-up");
+    act(() => {
+      vi.advanceTimersByTime(500);
     });
     expect(screen.getByTestId("task-steps-list")).toBeInTheDocument();
   });

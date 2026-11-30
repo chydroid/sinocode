@@ -6,7 +6,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use futures::FutureExt;
-use tauri::{Emitter, Manager};
+use tauri::Emitter;
 use tokio::sync::RwLock;
 
 use sinocode_core::agent::{AgentLoop, AgentOutput, AgentStreamEvent};
@@ -69,12 +69,9 @@ pub(crate) async fn send_message(
         }
     };
 
-    // 桌面窗口标题 = 当前任务精简描述（与 TUI 终端标题共用 core 口径，
-    // 12 汉字 / 25 英文字符上限）。用户一眼能看到正在执行什么任务。
-    let task_title = sinocode_core::task_title::derive_task_title(&message);
-    if let Some(win) = app_handle.get_webview_window("main") {
-        let _ = win.set_title(&task_title);
-    }
+    // 任务栏窗口名 = 当前会话名（window_title 模块）：不再把「最近一次用户
+    // 输入」的任务摘要写进窗口标题（用户反馈这不是想要的效果）。会话名在下方
+    // 增量落盘后经 sync_session_window_title 同步；新会话还没有名字时保持原名。
 
     // 如果有正在运行的 Agent，先取消
     {
@@ -124,6 +121,10 @@ pub(crate) async fn send_message(
     };
 
     // 增量持久化：在推理开始前立即保存用户消息，防止进程崩溃导致数据丢失
+    // 首轮 AI 命名判定输入：本轮开始前会话是否已有正文（有 → 不是首轮，跳过
+    // AI 命名，避免每轮都发起概括调用）。在写入本轮用户消息**之前**读取。
+    let had_prior_history = !state.current_messages.read().await.is_empty();
+    let auto_title_first_message = message.clone();
     {
         let messages_snapshot = state.current_messages.read().await.clone();
         let now = chrono::Utc::now();
@@ -233,6 +234,16 @@ pub(crate) async fn send_message(
         if let Err(e) = state.session_store.save_data(&session_data).await {
             tracing::warn!("增量保存会话失败（用户消息阶段）: {}", e);
         }
+        // 任务栏窗口名跟随当前会话名：新会话首条消息落盘时由存储层派生出
+        // 标题（title_from_messages / 随机名兜底），回读后同步到窗口标题；
+        // 仍无名字时 sync 内部保持原标题不变。
+        let persisted_title = state
+            .session_store
+            .load(&session_id)
+            .await
+            .ok()
+            .and_then(|d| d.title);
+        state.sync_session_window_title(persisted_title.as_deref());
     }
 
     // 记录用户事件到会话事件流，并立即推送到前端
@@ -1082,6 +1093,10 @@ pub(crate) async fn send_message(
     // 事件消费任务内需要在任务完成时向已启用的消息渠道推送通知。
     // 必须在 move 进 spawn 之前克隆，否则 state 被移走后无法再借用。
     let ec_state = (*state).clone();
+    // 首轮回复完成后 AI 概括会话名（长首条指令）：spawn 内不能借用 state，
+    // 单独克隆一份 AppState（内部全是 Arc，克隆廉价）。
+    let title_state = (*state).clone();
+    let title_app_handle = app_handle.clone();
 
     let handle = tauri::async_runtime::spawn(async move {
         let session_id = session_id_clone.clone();
@@ -1610,6 +1625,18 @@ pub(crate) async fn send_message(
                     spawn_project_root.clone(),
                 )
                 .await;
+
+                // 首轮回复完成 → 长首条指令用 AI 概括会话名（15~25 汉字 /
+                // 30~50 英文字符）。best-effort：失败/超时保留既有截取标题，
+                // 不阻塞首轮收尾与排队消息处理。
+                maybe_auto_title_session(
+                    &title_state,
+                    &title_app_handle,
+                    &session_id_clone,
+                    &auto_title_first_message,
+                    had_prior_history,
+                )
+                .await;
             }
             Err(e) => {
                 tracing::error!("Agent 运行失败: {}", e);
@@ -1666,6 +1693,120 @@ pub(crate) async fn send_message(
     }
 
     Ok(session_id)
+}
+
+/// 首轮回复完成后：长首条指令用 AI 概括会话名（借鉴主流 AI Agent 做法）。
+///
+/// 触发条件（全部满足才调用模型）：
+/// - 本轮是该会话的**首轮**（发送前无历史正文）；
+/// - 首条指令超过 30 汉字 / 60 英文字符（`session_title_ai::needs_ai_summary`）；
+/// - 会话当前标题仍是自动截取/随机名（用户 /name 命名绝不覆盖）。
+///
+/// best-effort：模型调用带 30s 预算，失败/超时/输出为空一律保留既有标题，
+/// 只记日志，不影响首轮收尾。成功后落盘 + 同步窗口标题 + 通知前端标签改名。
+async fn maybe_auto_title_session(
+    state: &Arc<AppState>,
+    app: &tauri::AppHandle,
+    session_id: &str,
+    first_user_message: &str,
+    had_prior_history: bool,
+) {
+    if had_prior_history {
+        return;
+    }
+    let cleaned = sinocode_core::session_store::strip_retrieved_context_blocks(first_user_message);
+    if !sinocode_core::session_title_ai::needs_ai_summary(&cleaned) {
+        return;
+    }
+    let Ok(data) = state.session_store.load(session_id).await else {
+        return;
+    };
+    // 用户已命名（/name、/save <标题>）不覆盖：只认「随机名」或「与本条指令
+    // 的自动截取一致」的标题（send_message 的 take(50) 与存储层
+    // title_from_messages 的折叠空白 + take(48)+… 两种口径都要认）。
+    let one_line = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut folded_trunc: String = one_line.chars().take(48).collect();
+    if one_line.chars().count() > 48 {
+        folded_trunc.push('…');
+    }
+    let raw_trunc: String = first_user_message.chars().take(50).collect();
+    let is_auto_title = |t: &str| {
+        sinocode_core::memorable_name::is_memorable_name(t) || t == raw_trunc || t == folded_trunc
+    };
+    if !data.title.as_deref().is_none_or(is_auto_title) {
+        return;
+    }
+    let title_before = data.title.clone();
+
+    let (system, user) = sinocode_core::session_title_ai::summary_messages(&cleaned);
+    let model = state.config.read().await.general.default_model.clone();
+    let request = ChatRequest::new(
+        if model.is_empty() { "default" } else { &model },
+        vec![
+            ModelChatMessage::system(&system),
+            ModelChatMessage::user(&user),
+        ],
+    )
+    .with_max_tokens(512);
+
+    const TITLE_BUDGET_SECS: u64 = 30;
+    let response = match tokio::time::timeout(
+        std::time::Duration::from_secs(TITLE_BUDGET_SECS),
+        gated_gui_chat(state, request),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            tracing::warn!("AI 概括会话名失败（保留截取标题）: {}", e);
+            return;
+        }
+        Err(_) => {
+            tracing::warn!("AI 概括会话名超时（{}s，保留截取标题）", TITLE_BUDGET_SECS);
+            return;
+        }
+    };
+    let raw = response
+        .choices
+        .first()
+        .map(|c| c.message.content.as_text())
+        .unwrap_or_default();
+    let Some(title) = sinocode_core::session_title_ai::sanitize_ai_title(&raw) else {
+        tracing::warn!("AI 概括会话名输出为空（保留截取标题）");
+        return;
+    };
+
+    // 落盘前重读 + 只改标题：模型调用期间用户可能已 /name（标题变了→放弃），
+    // 也可能已发下一条消息（正文变了→必须保留最新正文，只覆盖 title 字段）。
+    let Ok(mut latest) = state.session_store.load(session_id).await else {
+        return;
+    };
+    if latest.title != title_before {
+        return;
+    }
+    latest.title = Some(title.clone());
+    if let Err(e) = state.session_store.save_data(&latest).await {
+        tracing::warn!("AI 会话名落盘失败（保留截取标题）: {}", e);
+        return;
+    }
+    // 只有本会话仍是当前会话时才改窗口标题（用户可能已切走）。
+    if state.current_session_id.read().await.as_deref() == Some(session_id) {
+        state.sync_session_window_title(Some(&title));
+        if let Some(meta) = state.current_session_meta.write().await.as_mut() {
+            meta.title = Some(title.clone());
+        }
+    }
+    // 前端标签同步改名（复用 /name 的 rename-session 动作）。
+    use tauri::Emitter;
+    let _ = app.emit(
+        "slash-ui",
+        serde_json::json!({
+            "action": "rename-session",
+            "sessionId": session_id,
+            "title": title,
+        }),
+    );
+    tracing::info!("AI 概括会话名已确定: {}", title);
 }
 
 /// E4: 获取待处理消息队列

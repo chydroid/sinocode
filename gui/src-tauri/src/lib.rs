@@ -32,6 +32,7 @@ mod rawlog;
 mod state;
 mod update;
 mod window_registry;
+mod window_title;
 
 /// 分配器级取证：0xC0000409 这类 fast-fail 绕过全部异常处理器与 WER，
 /// 只有分配器自身还能在进程消失前留下 ALLOC_FAIL / ALLOC_DOUBLE_FREE 证据。
@@ -703,24 +704,16 @@ Start-Sleep -Milliseconds 300
                             hwnd
                         );
 
-                        // v1.0.371: 启动时设置初始窗口标题
-                        // 有有效项目路径 → 文件夹名-SinoCode；没有 → 请打开项目或文件夹-SinoCode
+                        // 启动基线窗口标题（「原来的名字」）：
+                        // 有有效项目路径 → 文件夹名-SinoCode；没有 → 新会话。
+                        // 之后当前会话有名字时由 sync_session_window_title 覆盖为会话名。
                         // 标题与 get_config 的暴露口径保持一致：第二实例打开项目前
                         // 根是占位临时目录，不能拿它当项目名显示。
                         let display_root = crate::state::expose_project_root(
                             app_state_for_setup.is_second_instance,
                             &current_root,
                         );
-                        let initial_title = if display_root.is_empty() {
-                            "请打开项目或文件夹-SinoCode".to_string()
-                        } else {
-                            let folder = std::path::Path::new(&display_root)
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("项目");
-                            format!("{}-SinoCode", folder)
-                        };
-                        let _ = win.set_title(&initial_title);
+                        crate::window_title::apply_base_window_title(app.handle(), &display_root);
                     }
                 }
 
@@ -922,13 +915,9 @@ Start-Sleep -Milliseconds 300
                     tracing::debug!("后台会话维护任务已启动（压缩超大文件 + 回填随机名）");
                 }
 
-                // 原生窗口标题：SinoCode - AI编码助手-v版本号
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.set_title(&format!(
-                        "SinoCode - AI编码助手-v{}",
-                        env!("CARGO_PKG_VERSION")
-                    ));
-                }
+                // 窗口标题不再写「SinoCode - AI编码助手-v版本号」：任务栏窗口名
+                // 由上方基线（项目名/新会话）+ 会话名同步（window_title）接管，
+                // 这里再写品牌名会把基线覆盖掉（历史遗留的第二处写入）。
 
                 // Windows：为 toast 通知显式设置进程 AppUserModelID（AUMID）。
                 // Tauri 的通知插件在 Windows 上调用 WinRT ToastNotificationManager 时，
@@ -1203,6 +1192,7 @@ Start-Sleep -Milliseconds 300
             commands::config::list_available_models,
             commands::config::refresh_model_catalog,
             commands::config::list_configured_providers,
+            commands::config::select_model_provider,
             commands::config::model_supports_images,
             commands::config::reorder_providers,
             commands::config::add_custom_provider,

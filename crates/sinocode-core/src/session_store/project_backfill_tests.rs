@@ -167,3 +167,46 @@ async fn backfill_never_overwrites_existing_assignment() {
     );
     assert_eq!(alpha[0].id, "authoritative");
 }
+
+/// 项目查询已有结果时不应触发全量 JSON 回填。
+///
+/// 启动期 `list_by_project` 是 TUI 首帧前的热路径；若因库里残留未归属记录
+/// 每个新进程都全量解析会话 JSON，会直接拖慢启动。只有空查询仍需要回填。
+#[tokio::test]
+async fn list_by_project_skips_backfill_when_result_is_non_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+    let mut modern = SessionData::empty("modern");
+    modern.project_root = Some(normalize_project_root("E:/develop/alpha"));
+    modern.messages = vec![ChatMessage::user("新任务")];
+    store.save_data(&modern).await.unwrap();
+    let mut unassigned = SessionData::empty("unassigned");
+    unassigned.messages = vec![ChatMessage::user("遗留索引记录")];
+    store.save_data(&unassigned).await.unwrap();
+    write_legacy_session(dir.path(), "legacy", "E:\\develop\\beta");
+
+    let alpha = store.list_by_project("E:/develop/alpha").await.unwrap();
+    assert_eq!(alpha.len(), 1);
+    assert_eq!(alpha[0].id, "modern");
+
+    assert!(
+        !store.project_backfill_done.load(Ordering::Relaxed),
+        "有结果的查询不应消耗进程级回填机会"
+    );
+    let stats = store
+        .sqlite_index
+        .as_ref()
+        .unwrap()
+        .assignment_stats()
+        .unwrap();
+    assert_eq!(
+        stats,
+        (2, 1),
+        "非空查询应跳过 JSON 全扫，保留进程级回填机会"
+    );
+
+    let beta = store.list_by_project("E:/develop/beta").await.unwrap();
+    assert_eq!(beta.len(), 1, "后续空项目查询仍应触发一次回填并救回老会话");
+    assert_eq!(beta[0].id, "legacy");
+    assert!(store.project_backfill_done.load(Ordering::Relaxed));
+}

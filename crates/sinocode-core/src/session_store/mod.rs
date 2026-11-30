@@ -1494,12 +1494,16 @@ impl SessionStore {
                     //
                     // 这里不加区分地直接返回，会让回填永远等不到触发条件
                     //（list() 只在索引为空时才 rebuild，而索引并不为空）。
-                    // 故：仅当**全库仍有未归属会话**时才做一次性回填扫描，
-                    // 完成后置标记，同一进程内不再重复。
-                    if !list.is_empty() || !self.project_backfill_done.load(Ordering::Relaxed) {
+                    // 故：仅当**当前项目查询为空**且本进程尚未做过回填时才扫描。
+                    // 有结果时直接返回：启动期候选列表、GUI 下拉等高频路径不能
+                    // 因库里存在个别老残留记录而每次进程都全量解析会话 JSON。
+                    // 此处**不置 done 标记**：将来某次空查询仍有机会回填救老会话。
+                    if list.is_empty() && !self.project_backfill_done.load(Ordering::Relaxed) {
                         self.backfill_project_roots_from_json().await;
                     }
-                    self.project_backfill_done.store(true, Ordering::Relaxed);
+                    if list.is_empty() {
+                        self.project_backfill_done.store(true, Ordering::Relaxed);
+                    }
                     if !list.is_empty() {
                         debug!(
                             "项目 {} 下有 {} 条会话（SQLite 索引）",

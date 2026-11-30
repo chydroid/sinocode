@@ -319,6 +319,8 @@ impl ReplSession {
         &mut self,
         user_message: &str,
     ) -> anyhow::Result<()> {
+        // 首轮 AI 命名的「是否首轮」基线：必须在任何本轮消息写入前读取。
+        let messages_before_turn = self.messages.clone();
         // 检查 AgentLoop 是否可用
         let use_agent_loop = self.agent_loop.is_some();
 
@@ -445,6 +447,9 @@ impl ReplSession {
             // run_turn 直接返回 Err 时不一定发过 Error 事件；完成总结不能把它
             // 报成「✅ 本轮完成」。先把失败事实记进事件侧标记。
             let turn_errored = inner_result.is_err();
+            // 首轮 AI 命名判定输入：本轮开始前是否已有正文（进入 run 前取，
+            // self.messages 在收尾时已被本轮结果替换）。
+            let had_prior_history = !messages_before_turn.is_empty();
             match inner_result {
                 Ok((output, messages)) => {
                     // run_turn 返回的是本轮结束时的历史克隆（不再抽空引擎内部），
@@ -488,6 +493,39 @@ impl ReplSession {
                 }
             }
 
+            // 每轮收尾落盘（成功/失败都保存）：与 GUI 的「首轮 Completed 最终
+            // 保存」同语义。此前 REPL 只在 /save 与退出时写盘，进程中途崩溃/
+            // 被杀整轮对话全丢，且 AI 命名因会话文件不存在而永远跳过。
+            // 空对话不写（避免 /resume 出现 0 条内容的空壳）；--no-save 跳过。
+            self.persist_turn_to_store().await;
+
+            // 首轮回复完成 → 长首条指令用 AI 概括会话名（与 GUI/TUI 同一
+            // core 口径；短指令/非首轮/已人工命名时零开销跳过）。
+            // 仅在本轮真正完成时触发：出错/被中断的轮次不命名。
+            // 必须在上方落盘**之后**：概括函数只认已存在的会话文件。
+            // best-effort：失败保留截取标题，不影响本轮收尾。
+            if !self.no_save && !events.had_error && !events.interrupted && !turn_errored {
+                let hook_manager = self
+                    .plugin_runtime
+                    .try_read()
+                    .map(|rt| rt.hook_manager().clone())
+                    .ok();
+                if let Some(title) = crate::session_auto_title::auto_title_after_first_turn(
+                    &self.router,
+                    hook_manager.as_ref(),
+                    self.session_id.as_deref(),
+                    &self.current_model,
+                    user_message,
+                    had_prior_history,
+                )
+                .await
+                {
+                    // 终端标题跟随会话名（与 GUI 窗口名同语义）
+                    crate::terminal_title::set_terminal_title(&title);
+                    println!("[会话] 已命名：{title}");
+                }
+            }
+
             // 本轮完成总结：放在最终输出之后，避免「总结盖在答案前面」。
             // 数据 = 一轮前后 session_stats 的差值（token/费用/工具数/迭代）
             // + 事件侧计数（失败数/错误标记）。与 TUI 的 summary_rows 同源语义。
@@ -499,6 +537,65 @@ impl ReplSession {
             // 明确报错，避免「hooks/router 静默失效」的假象。
             println!("[AgentLoop] 核心引擎未装配，无法执行（请检查模型提供商/API Key 配置）");
             Ok(())
+        }
+    }
+
+    /// 每轮收尾把当前对话落盘（成功/失败路径共用，与 GUI 首轮 Completed
+    /// 最终保存同语义）。
+    ///
+    /// 复用 `/save` 的 load-merge-save 构造（`build_session_data`）：保留
+    /// 已有会话的创建时间/快照栈/任务事件流/条目树，只覆盖消息与上下文快照。
+    /// 空对话不写（避免 /resume 出现 0 条内容的空壳）；`--no-save` 跳过；
+    /// 文件存在但读不动时中止（与 /save 同款防覆盖护栏）。失败仅告警，
+    /// 不影响本轮收尾。
+    pub(crate) async fn persist_turn_to_store(&mut self) {
+        if self.no_save || self.messages.is_empty() {
+            return;
+        }
+        let Ok(store) = SessionStore::default_path() else {
+            tracing::warn!("无法初始化会话存储，跳过本轮落盘");
+            return;
+        };
+        let session_id = self
+            .session_id
+            .clone()
+            .unwrap_or_else(|| sinocode_core::generate_session_id(None));
+        self.session_id = Some(session_id.clone());
+        let existing = match store.load_existing(&session_id).await {
+            Ok(existing) => existing,
+            Err(e) => {
+                tracing::warn!("会话 {session_id} 存在但读取失败，跳过本轮落盘以免覆盖: {e}");
+                return;
+            }
+        };
+        // 标题：已有会话保留原标题（build_session_data 内处理）；新会话用
+        // 首条用户消息截取（与 /save 同口径），AI 概括随后按条件替换。
+        let title = self
+            .messages
+            .iter()
+            .find(|m| m.role == "user")
+            .map(|m| {
+                let text = sinocode_core::session_store::strip_retrieved_context_blocks(
+                    &m.content.as_text(),
+                );
+                let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                one_line.chars().take(50).collect::<String>()
+            })
+            .filter(|t: &String| !t.trim().is_empty());
+        let mut data = crate::slash::session::build_session_data(
+            existing,
+            session_id.clone(),
+            title,
+            self.messages.clone(),
+            self.current_context_snapshot().await,
+            crate::slash::session::runtime_entry_tree(self),
+            sinocode_core::session::SessionStatus::WaitingForUser,
+        );
+        if data.project_root.is_none() {
+            data.project_root = Some(self.project_dir.to_string_lossy().into_owned());
+        }
+        if let Err(e) = store.save_data(&data).await {
+            tracing::warn!("本轮会话落盘失败（{session_id}）: {e}");
         }
     }
 

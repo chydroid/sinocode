@@ -1081,16 +1081,27 @@ export default function Layout() {
           </>
         )}
 
-        {/* 中间区域：编辑器或仪表盘或 DiffViewer + 终端
-            —— 始终挂载（保证 Editor Tab 容器监听 open-tool-tab 事件），focusMode 时用 CSS 隐藏 */}
+        {/* 中间区域：编辑器 / 仪表盘 / DiffViewer 三者**同时挂载**，用 CSS 切换显隐。
+            Editor 绝不能条件卸载：open-tool-tab / open-file / agent diff 等 window
+            事件监听都长在它内部，卸载期间派发的事件会静默丢失——曾导致「打开 Diff
+            查看器后再点会话历史，只关掉了 Diff、目标面板没打开」。
+            隐藏用 absolute + invisible（而非 display:none），保持布局尺寸，
+            Monaco automaticLayout 不会把编辑器量成 0×0。
+            focusMode 时整个中间区域同样只用 CSS 隐藏。 */}
         <div className={`flex-1 flex flex-col overflow-hidden bg-surface-middle ${focusMode ? "hidden" : ""}`}>
-            <div className="flex-1 overflow-hidden">
-              {dashboardVisible ? (
-                <Dashboard onClose={() => setDashboardVisible(false)} />
-              ) : diffViewerVisible ? (
-                <DiffViewer />
-              ) : (
+            <div className="flex-1 overflow-hidden relative">
+              <div className={`absolute inset-0 ${dashboardVisible || diffViewerVisible ? "invisible pointer-events-none" : ""}`}>
                 <Editor activeSessionId={loadedSession?.id} />
+              </div>
+              {dashboardVisible && (
+                <div className="absolute inset-0 bg-surface-middle">
+                  <Dashboard onClose={() => setDashboardVisible(false)} />
+                </div>
+              )}
+              {diffViewerVisible && (
+                <div className="absolute inset-0 bg-surface-middle">
+                  <DiffViewer />
+                </div>
               )}
             </div>
 

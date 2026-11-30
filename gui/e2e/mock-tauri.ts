@@ -71,7 +71,13 @@ export async function mockTauriAPI(page: Page) {
       },
       health_check: true,
       list_plugins: [],
+      list_installed_packages: [],
       list_skills: [],
+      // Diff 查看器 / 会话历史面板的启动期命令：返回 null 会让组件对 null 取 .map
+      list_checkpoints: [],
+      list_all_sessions: [],
+      search_sessions: [],
+      git_diff_files: [],
       "plugin:window|is_maximized": false,
       // 启动期同步调用的命令：返回 null 会让前端直接对 null 取 .length / .map
       // 而落到错误边界（实测 FileTree.tsx 的 files.length）。逐项给真实形状。

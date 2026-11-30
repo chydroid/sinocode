@@ -298,14 +298,21 @@ const TASK_PROGRESS_FALLBACK_TOP_PX = 96;
 /// 旧实现 `onMouseEnter` 立刻 `setExpanded(true)`：鼠标在右上角只是路过/想点
 /// 关闭按钮时，整份清单会瞬间弹出盖住聊天内容（用户反馈「展开太快」）。
 /// 现在要求 hover-intent——进入后停留满 100ms 才展开；未满就离开不展开。
-/// 与收起延迟（1000ms）配合，形成「扫过不弹、停留要看、移出渐隐」的手感。
+/// 与收起延迟（100ms）配合，形成「扫过不弹、停留要看、移出即收」的手感。
 const EXPAND_DELAY_MS = 100;
+
+/// 收起延迟：离开整个 hover 区域后等这么久开始收起（期间重新进入会取消）
+const COLLAPSE_DELAY_MS = 100;
+/// 收起动画时长：向上收缩 + 渐隐（tailwind `animate-collapse-up`），
+/// 动画播完才把清单从 DOM 卸载。两处数值必须一致。
+const COLLAPSE_ANIM_MS = 100;
 
 /// 右上角常驻的任务进度卡片
 ///
 /// 需求：把 todo_list（后端由 todo_write 同步为 task_steps）的完成情况
 /// 纳入提示区域。默认只展示**已完成的条目**，避免右上角被整份清单撑满；
-/// 鼠标停留满 [`EXPAND_DELAY_MS`] 后在下方展开完整步骤清单，离开 1s 后收起
+/// 鼠标停留满 [`EXPAND_DELAY_MS`] 后在下方展开完整步骤清单，离开
+/// [`COLLAPSE_DELAY_MS`] 后以 [`COLLAPSE_ANIM_MS`] 的向上收缩动画收起
 /// （可移入清单选中复制）。
 ///
 /// `topOffset`：卡片相对提示容器顶部的偏移。容器钉在标题栏下方，偏移量由
@@ -327,10 +334,13 @@ const TaskProgressCard: React.FC<{
 
   // 悬停展开：toast 条与下方清单同属一个 hover 区域，鼠标可在两者之间移动以选中复制；
   // 进入后**停留满 100ms 才展开**（hover-intent，避免鼠标路过就弹开整份清单），
-  // 离开整个区域 1s 后才收起，期间重新进入会取消收起。
+  // 离开整个区域 100ms 后开始收起（向上收缩动画 100ms），期间重新进入会取消收起。
   const [expanded, setExpanded] = useState(false);
+  // 收起动画进行中：清单仍在 DOM 里播 `animate-collapse-up`，播完才卸载
+  const [closing, setClosing] = useState(false);
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const expandTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const cancelHide = () => {
     if (hideTimerRef.current !== null) {
@@ -344,7 +354,14 @@ const TaskProgressCard: React.FC<{
       expandTimerRef.current = null;
     }
   };
-  // 卸载时清掉待执行的展开/隐藏定时器，避免对已卸载组件 setState
+  const cancelClose = () => {
+    if (closeTimerRef.current !== null) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    setClosing(false);
+  };
+  // 卸载时清掉待执行的展开/隐藏/收起动画定时器，避免对已卸载组件 setState
   useEffect(() => {
     return () => {
       if (hideTimerRef.current !== null) {
@@ -355,11 +372,17 @@ const TaskProgressCard: React.FC<{
         clearTimeout(expandTimerRef.current);
         expandTimerRef.current = null;
       }
+      if (closeTimerRef.current !== null) {
+        clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
     };
   }, []);
 
   const handleEnter = () => {
     cancelHide();
+    // 收起动画中重新进入：撤销卸载定时器，清单立刻恢复完整显示
+    cancelClose();
     // 已展开（或正在等展开）：无需重排定时器，避免在清单内移动鼠标反复触发
     if (expanded || expandTimerRef.current !== null) return;
     expandTimerRef.current = setTimeout(() => {
@@ -373,8 +396,14 @@ const TaskProgressCard: React.FC<{
     cancelHide();
     hideTimerRef.current = setTimeout(() => {
       hideTimerRef.current = null;
-      setExpanded(false);
-    }, 1000);
+      // 先播向上收缩动画，动画结束才真正卸载清单
+      setClosing(true);
+      closeTimerRef.current = setTimeout(() => {
+        closeTimerRef.current = null;
+        setClosing(false);
+        setExpanded(false);
+      }, COLLAPSE_ANIM_MS);
+    }, COLLAPSE_DELAY_MS);
   };
 
   return (
@@ -417,7 +446,11 @@ const TaskProgressCard: React.FC<{
         </div>
       </div>
       {expanded && (
-        <div className="mt-1 rounded-lg shadow-lg bg-[#1f2937] text-white border border-white/10 animate-slide-in">
+        <div
+          className={`mt-1 rounded-lg shadow-lg bg-[#1f2937] text-white border border-white/10 origin-top ${
+            closing ? "animate-collapse-up pointer-events-none" : "animate-expand-down"
+          }`}
+        >
           <TaskStepsList steps={progress.steps} done={done} />
         </div>
       )}

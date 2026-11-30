@@ -691,7 +691,31 @@ $contracts = @(
     },
     @{
         id = 'task-title-shared'; needle = 'derive_task_title('; minFiles = 4
-        note = '任务标题：core 纯函数 + TUI / REPL 终端标题 + GUI 窗口标题；缺一路则某一端窗口标题不更新'
+        note = '任务标题：core 纯函数 + TUI / REPL 终端标题（GUI 窗口标题已改为会话名，见 window-title-session）'
+    },
+    @{
+        id = 'window-title-session'; needle = 'sync_session_window_title('; minHits = 5
+        note = '任务栏窗口名 = 当前会话名：state 定义 + send_message 首名产生 + resume/switch 切换 + /name 改名；缺一路则该场景窗口名不跟随会话'
+    },
+    @{
+        id = 'session-title-ai-summary'; needle = 'maybe_auto_title_session('; minHits = 2
+        note = '长首条指令 AI 概括会话名：函数定义 + send_message 首轮 Completed 保存后调用；缺调用则长指令会话名退回原文截取'
+    },
+    @{
+        id = 'session-title-ai-sanitize'; needle = 'sanitize_ai_title('; minFiles = 2
+        note = 'AI 会话名清洗兜底：core 纯函数 + GUI 命名路径调用；缺调用则模型输出的引号/超长文本直接落盘'
+    },
+    @{
+        id = 'session-title-ai-cli'; needle = 'auto_title_after_first_turn('; minHits = 3
+        note = 'CLI/TUI 会话命名与 GUI 同口径：共享编排函数定义 + REPL run.rs 首轮收尾 + TUI maybe_spawn_auto_title；缺一路则该端长指令仍用原文截取'
+    },
+    @{
+        id = 'cli-turn-persist'; needle = 'persist_turn_to_store('; minHits = 2
+        note = 'REPL 每轮收尾落盘：函数定义 + run.rs 轮次收尾调用；缺调用则回到「只在 /save 与退出时写盘」，崩溃丢整轮且 AI 命名因文件不存在跳过'
+    },
+    @{
+        id = 'tui-turn-persist'; needle = 'persist_turn_blocking('; minHits = 2
+        note = 'TUI 每轮收尾落盘：函数定义 + MessagesSynced 收口调用；缺调用则 TUI 崩溃丢整轮，且与 AI 概括的文件存在性顺序失守'
     },
     @{
         id = 'task-title-terminal'; needle = 'set_terminal_title('; minFiles = 3

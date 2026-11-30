@@ -75,6 +75,8 @@ import {
   saveInputDraft,
   flushInputDrafts,
 } from "../utils/inputDrafts";
+import { resolveWindowSessionTitle } from "../utils/windowTitle";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 // 供既有测试与外部使用方从 ChatPanel 导入。
 export { ReasoningBlocks } from "./chat/markdown";
@@ -684,6 +686,22 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     streamingAssistant: null,
     isLoading: false,
   };
+
+  // 任务栏窗口名 = 当前会话名（需求见 utils/windowTitle.ts 模块头）。
+  // 后端在 resume/switch/send_message//name 已同步 OS 标题；这里兜底覆盖
+  // 后端拿不到名字的路径（启动恢复 skipResume 的标签、本地占位名过滤）。
+  // 会话还没有名字（占位名/空名）时保持原窗口标题；切换会话时标题跟着变。
+  useEffect(() => {
+    const name = resolveWindowSessionTitle(activeSession.title);
+    if (!name) return;
+    try {
+      void getCurrentWindow().setTitle(name).catch(() => {
+        // 非 Tauri 环境（测试/纯浏览器）静默忽略
+      });
+    } catch {
+      // getCurrentWindow 在无 Tauri internals 时可能同步抛错，忽略
+    }
+  }, [activeSession.title, activeSessionId]);
 
   // 组件卸载时标记，防止异步回调 setState
   useEffect(() => {
@@ -1431,21 +1449,28 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   }, []);
 
   // 把选中值同时落到 UI 与配置（default_model + 归属 provider）。下拉点击与
-  // /model 共用这一条路径，避免两处各写一份持久化逻辑。
+  // /model 共用这一条路径；后端一次原子落盘，绝不并行写两个 set_config。
   const applyModelSelection = useCallback(
     (value: string, provider: string) => {
       setSelectedModel(value);
       setModelDropdownOpen(false);
       onModelChange?.(value);
-      invoke("set_config", { key: "default_model", value }).catch((e) => {
-        console.error("持久化默认模型失败:", e);
-        toast("error", `设置默认模型失败：${String(e)}`, 4000);
-      });
-      if (provider) {
-        invoke("set_config", { key: "default_provider", value: provider }).catch((e) => {
-          console.error("持久化默认提供商失败:", e);
+      if (!provider || value === AUTO_MODEL_SELECT) {
+        invoke("set_config", { key: "default_model", value }).catch((e) => {
+          console.error("持久化默认模型失败:", e);
+          toast("error", `设置默认模型失败：${String(e)}`, 4000);
         });
+        return;
       }
+      const bare = value.startsWith(`${provider}/`)
+        ? value.slice(provider.length + 1)
+        : value;
+      Promise.resolve(invoke("select_model_provider", { provider, model: bare }))
+        .then(() => window.dispatchEvent(new CustomEvent("config-changed")))
+        .catch((e) => {
+          console.error("持久化模型与分组失败:", e);
+          toast("error", `设置默认模型失败：${String(e)}`, 4000);
+        });
     },
     [onModelChange]
   );
@@ -1456,11 +1481,13 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const resolveModelChoice = useCallback(
     (raw: string): { value: string; provider: string } | null => {
       if (raw === AUTO_MODEL_SELECT) return { value: raw, provider: "" };
+      // 只把第一段精确等于已配置分组名的斜杠串解释为限定值；
+      // `baidu/ernie-...` 这类上游前缀必须留给分组目录去匹配。
       const slash = raw.indexOf("/");
       if (slash > 0) {
         const provider = raw.slice(0, slash);
         const bare = raw.slice(slash + 1);
-        if (providerModelsMap.get(provider)?.includes(bare)) return { value: raw, provider };
+        if (providerModelsMap.has(provider) && providerModelsMap.get(provider)?.includes(bare)) return { value: raw, provider };
       }
       for (const [provider, models] of providerModelsMap) {
         if (models.includes(raw)) return { value: `${provider}/${raw}`, provider };

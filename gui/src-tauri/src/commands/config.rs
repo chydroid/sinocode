@@ -5,8 +5,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tauri::Manager;
-
 use sinocode_core::config::{ApiKeyValues, ProviderEntry};
 use sinocode_models::provider::create_provider;
 use sinocode_models::router::AUTO_MODEL_SELECT;
@@ -367,6 +365,30 @@ pub(crate) async fn list_configured_providers(
     drop(config);
     drop(router);
     Ok(result)
+}
+
+/// 原子切换“下拉框里选中的模型”及其归属分组。
+///
+/// 之前前端并行下发 `default_model` 与 `default_provider`，而 `set_config` 内部
+/// 又会按模型字符串猜归属，两个写入互相覆盖，最终把别的分组模型名写进当前
+/// 分组的 `model` / `available_models`。这里一次修改整份配置快照并落盘。
+#[tauri::command]
+pub(crate) async fn select_model_provider(
+    state: tauri::State<'_, Arc<AppState>>,
+    provider: String,
+    model: String,
+) -> Result<(), String> {
+    state
+        .mutate_config(move |config| {
+            sinocode_core::model_selection::select_qualified_model(
+                &mut config.general,
+                &provider,
+                &model,
+            )
+        })
+        .await?;
+    state.rebuild_router().await;
+    Ok(())
 }
 
 /// 调整提供商顺序（排在前面的优先使用）
@@ -1312,18 +1334,11 @@ pub(crate) async fn set_config(
                     // v1.0.371: 同步更新跨进程窗口注册表
                     crate::window_registry::update_project_root(canonical_str.clone());
 
-                    // v1.0.371: 动态更新窗口标题 → 项目文件夹名-SinoCode
-                    let folder_name = std::path::Path::new(&canonical_str)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("项目")
-                        .to_string();
-                    let new_title = format!("{}-SinoCode", folder_name);
+                    // 切项目重置了会话（新会话还没有名字）：窗口标题回到基线
+                    // 「项目文件夹名-SinoCode」，作为后续「保持原名」的兜底。
                     if let Some(handle) = state.app_handle.read().unwrap().clone() {
-                        if let Some(win) = handle.get_webview_window("main") {
-                            let _ = win.set_title(&new_title);
-                            tracing::info!("窗口标题已更新: {}", new_title);
-                        }
+                        crate::window_title::apply_base_window_title(&handle, &canonical_str);
+                        tracing::info!("窗口标题已重置为项目基线: {}", canonical_str);
                     }
                 }
             }

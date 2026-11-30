@@ -870,13 +870,16 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
       // 连接测试成功
       toast("success", `连接测试成功：${testResult}`, 4000);
 
-      // 保存所有模型配置 — 使用 Promise.allSettled 确保所有请求都被发出，避免部分保存
+      // default_model + default_provider 必须一次原子落盘：并行 set_config 会让
+      // 后端 default_model 分支的归属推断与显式 provider 写入互相覆盖。
       const providerKey = modelDraft.default_provider;
+      await invoke("select_model_provider", {
+        provider: providerKey,
+        model: modelDraft.default_model,
+      });
       const configEntries: Array<[string, string]> = [
-        ["default_provider", providerKey],
         [`api_key.${providerKey}`, modelDraft.api_key],
         ["base_url", modelDraft.base_url],
-        ["default_model", modelDraft.default_model],
         ["context_window", String(modelDraft.context_window)],
         ["inference_timeout_secs", String(modelDraft.inference_timeout_secs)],
         ["agent_timeout_secs", String(modelDraft.agent_timeout_secs)],

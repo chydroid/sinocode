@@ -220,6 +220,8 @@ fn test_app() -> App {
     // 清掉 `App::new` 载入的条目，并关闭落盘。
     app.history.clear();
     app.history_persist = false;
+    // 会话落盘同理：默认用例不碰真实用户的 `~/.sinocode/sessions/`
+    app.session_persist = false;
     // 草稿同理：默认用例不碰真实用户的 `~/.sinocode/tui_input_draft.json`
     app.draft_path = None;
     app.draft_saved_text.clear();
@@ -2622,23 +2624,22 @@ async fn agent_loop_path_grant_unblocks_only_the_named_file() {
 async fn continuation_first_message_adopts_previous_session() {
     let mut app = test_app();
     let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
-    app.continuation_candidate = Some((
-        "prev-session".to_string(),
-        Some("上一个任务".to_string()),
-        vec![
-            ChatMessage::user("原任务"),
-            ChatMessage::assistant("进行中"),
-        ],
-    ));
+    app.continuation_candidate = Some(("prev-session".to_string(), Some("上一个任务".to_string())));
 
     app.submit_message("继续".to_string(), false, tx);
 
-    assert_eq!(app.session_id.as_deref(), Some("prev-session"));
-    assert_eq!(app.session_title.as_deref(), Some("上一个任务"));
-    assert_eq!(app.messages[0].content.as_text(), "原任务");
+    assert!(
+        app.session_id.is_none(),
+        "启动只加载元数据，候选目标在后台读完前不得立即接管"
+    );
+    assert!(app.messages.is_empty(), "全文载入前不得启动新任务");
+    assert!(!app.is_generating, "懒加载等待期不得显示推理状态");
     assert_eq!(
-        app.messages.last().map(|m| m.content.as_text()).as_deref(),
-        Some("继续")
+        app.pending_continuation
+            .as_ref()
+            .map(|(message, regenerate)| (message.as_str(), *regenerate)),
+        Some(("继续", false)),
+        "用户输入应延后到上一会话载入完成"
     );
     assert!(
         app.continuation_candidate.is_none(),
@@ -2651,17 +2652,64 @@ async fn continuation_first_message_adopts_previous_session() {
 async fn normal_first_message_keeps_new_session() {
     let mut app = test_app();
     let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
-    app.continuation_candidate = Some((
-        "prev-session".to_string(),
-        Some("上一个任务".to_string()),
-        vec![ChatMessage::user("原任务")],
-    ));
+    app.continuation_candidate = Some(("prev-session".to_string(), Some("上一个任务".to_string())));
 
     app.submit_message("新任务：修一个 bug".to_string(), false, tx);
 
     assert!(app.session_id.is_none(), "普通首句不得篡改成上一会话的 ID");
     assert_eq!(app.messages.len(), 1, "只应有本条用户消息");
     assert!(app.continuation_candidate.is_some());
+}
+
+/// 后台载入完成后接管上一会话，并重放被延后的「继续」
+#[tokio::test]
+async fn continuation_loaded_adopts_session_and_resumes_message() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.event_tx = Some(tx.clone());
+    app.session_id = Some("startup-session".to_string());
+    app.pending_continuation = Some(("继续".to_string(), false));
+    app.continuation_candidate = Some(("prev-session".to_string(), Some("上一个任务".to_string())));
+
+    app.handle_app_event(AppEvent::ContinuationLoaded {
+        session_id: "prev-session".to_string(),
+        title: Some("上一个任务".to_string()),
+        messages: vec![
+            ChatMessage::user("原任务"),
+            ChatMessage::assistant("进行中"),
+        ],
+    });
+
+    assert_eq!(app.session_id.as_deref(), Some("prev-session"));
+    assert_eq!(app.session_title.as_deref(), Some("上一个任务"));
+    assert_eq!(app.messages[0].content.as_text(), "原任务");
+    assert_eq!(
+        app.messages.last().map(|m| m.content.as_text()).as_deref(),
+        Some("继续")
+    );
+    assert!(app.is_generating, "重放后应立即启动推理");
+    assert!(app.pending_continuation.is_none());
+    assert!(
+        app.continuation_candidate.is_none(),
+        "载入完成后候选应清除，避免重复接续"
+    );
+}
+
+/// 上一会话载入失败时按普通新消息发送，不吞掉用户输入
+#[tokio::test]
+async fn continuation_load_failure_sends_as_normal_message() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.event_tx = Some(tx.clone());
+    app.pending_continuation = Some(("继续".to_string(), true));
+
+    app.handle_app_event(AppEvent::ContinuationLoadFailed(
+        "会话文件不存在".to_string(),
+    ));
+
+    assert!(app.messages.iter().any(|m| m.content.as_text() == "继续"));
+    assert!(app.is_generating);
+    assert!(app.pending_continuation.is_none());
 }
 
 /// Enter 在生成中不再被吞掉，而是入队并清空输入框
@@ -4873,6 +4921,8 @@ async fn send_message_sends_the_bare_model_to_the_bound_provider() {
     app.provider_name = "magpie".to_string();
     app.history.clear();
     app.history_persist = false;
+    // 会话落盘同理：默认用例不碰真实用户的 `~/.sinocode/sessions/`
+    app.session_persist = false;
 
     let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
     set_input(&mut app, "你好", 6);
@@ -5989,6 +6039,156 @@ async fn interject_chord_enqueues_soft_interrupt_while_generating() {
     assert!(app.is_generating, "插话不得打断当前任务");
     assert!(!app.interjections.is_empty(), "本端应回显插话原话");
     sinocode_core::soft_interrupt::clear_session(&sid);
+}
+
+// ── /resume 恢复会话时切换项目根 ──
+//
+// 会话文件里的历史属于它自己的项目；只换消息不换工作目录，后续工具调用
+// 仍会落在启动时的仓库，等于「看着 A 项目的记录改 B 项目的文件」。
+
+fn session_loaded(app: &mut App, project_root: Option<String>) {
+    app.handle_app_event(AppEvent::SessionLoaded {
+        session_id: "sess-switch".to_string(),
+        title: Some("别的项目".to_string()),
+        messages: vec![ChatMessage::user("改一下 README")],
+        project_root,
+    });
+}
+
+#[test]
+fn resume_switches_project_root_and_runtime_bindings() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let target = temp.path().join("target-project");
+    std::fs::create_dir_all(&target).unwrap();
+    let pattern = target.join("allowed.txt").to_string_lossy().into_owned();
+    sinocode_core::path_allowlist::save(&target, std::slice::from_ref(&pattern)).unwrap();
+
+    let mut app = test_app();
+    app.project_dir = temp.path().to_path_buf();
+    let old_executor = app.executor.clone();
+
+    session_loaded(&mut app, Some(target.to_string_lossy().into_owned()));
+
+    let expected =
+        std::path::PathBuf::from(crate::absolutize_project_dir(&target.to_string_lossy()));
+    assert_eq!(app.project_dir, expected, "工作根必须切到会话所属项目");
+    assert_eq!(
+        app.executor.context().working_dir,
+        expected.to_string_lossy(),
+        "执行器工作目录必须同步切换，否则工具仍操作旧仓库"
+    );
+    assert!(
+        app.executor
+            .context()
+            .path_allowlist_snapshot()
+            .iter()
+            .any(|p| p == &pattern),
+        "新项目的路径白名单必须重新加载"
+    );
+    assert!(
+        !Arc::ptr_eq(&old_executor, &app.executor),
+        "必须换新执行器，不能在在途轮次还持有的旧实例上就地改"
+    );
+    assert!(
+        app.messages
+            .iter()
+            .any(|m| m.content.as_text().contains("工作目录已切换到")),
+        "切换必须对用户可见"
+    );
+}
+
+#[test]
+fn resume_keeps_current_root_when_session_project_is_missing() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let mut app = test_app();
+    app.project_dir = temp.path().to_path_buf();
+
+    let missing = temp.path().join("gone-project");
+    session_loaded(&mut app, Some(missing.to_string_lossy().into_owned()));
+
+    assert_eq!(
+        app.project_dir,
+        temp.path().to_path_buf(),
+        "目录不存在时不能把执行器指过去"
+    );
+    assert!(
+        app.messages
+            .iter()
+            .any(|m| m.content.as_text().contains("保持当前工作目录")),
+        "必须提示为什么没切"
+    );
+}
+
+#[test]
+fn resume_without_project_root_keeps_current_root() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let mut app = test_app();
+    app.project_dir = temp.path().to_path_buf();
+    let old_executor = app.executor.clone();
+
+    session_loaded(&mut app, None);
+
+    assert_eq!(app.project_dir, temp.path().to_path_buf());
+    assert!(
+        Arc::ptr_eq(&old_executor, &app.executor),
+        "旧会话没有项目根记录时不该重建执行器"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn resume_accepts_verbatim_prefixed_session_path() {
+    // 真实会话文件里 project_root 常写成 `\\?\D:\...`：不去掉前缀会破坏
+    // 沙箱/白名单按字符串前缀的匹配。
+    let temp = tempfile::TempDir::new().unwrap();
+    let mut app = test_app();
+    app.project_dir = std::env::temp_dir();
+
+    let verbatim = format!(r"\\?\{}", temp.path().to_string_lossy());
+    session_loaded(&mut app, Some(verbatim));
+
+    assert!(
+        !app.project_dir.to_string_lossy().starts_with(r"\\?\"),
+        "verbatim 前缀必须被剥掉: {}",
+        app.project_dir.display()
+    );
+    assert_eq!(
+        std::fs::canonicalize(&app.project_dir).unwrap(),
+        std::fs::canonicalize(temp.path()).unwrap()
+    );
+}
+
+#[test]
+fn session_project_root_prefers_recorded_project_over_config() {
+    let mut data = super::commands::make_session_data(
+        "s1",
+        None,
+        vec![ChatMessage::user("hi")],
+        "m",
+        "D:/recorded",
+    );
+    data.config.root_path = Some("D:/config-root".to_string());
+    data.config.working_dir = Some("D:/working".to_string());
+    assert_eq!(
+        super::commands::resolve_session_project_root(&data).as_deref(),
+        Some("D:/recorded")
+    );
+
+    // 权威字段为空串才往后找；不做「路径不存在就换下一个」的猜测。
+    data.project_root = Some("   ".to_string());
+    assert_eq!(
+        super::commands::resolve_session_project_root(&data).as_deref(),
+        Some("D:/config-root")
+    );
+
+    data.config.root_path = None;
+    assert_eq!(
+        super::commands::resolve_session_project_root(&data).as_deref(),
+        Some("D:/working")
+    );
+
+    data.config.working_dir = None;
+    assert!(super::commands::resolve_session_project_root(&data).is_none());
 }
 
 /// 空闲时按和弦：没有可注入的任务 → 退回普通发送（新起一轮），不假装插话

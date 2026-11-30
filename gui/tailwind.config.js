@@ -95,6 +95,8 @@ export default {
         'slide-down': 'slideDown 0.2s ease-out',
         'slide-in': 'slideIn 0.2s ease-out',
         'slide-in-right': 'slideInRight 0.25s cubic-bezier(0.16, 1, 0.3, 1)',
+        'expand-down': 'expandDown 0.18s ease-out',
+        'collapse-up': 'collapseUp 0.1s ease-in forwards',
         'pulse-subtle': 'pulseSubtle 2s ease-in-out infinite',
       },
       keyframes: {
@@ -117,6 +119,16 @@ export default {
         slideInRight: {
           '0%': { opacity: '0', transform: 'translateX(24px)' },
           '100%': { opacity: '1', transform: 'translateX(0)' },
+        },
+        // TODO 清单收起：向上收缩（scaleY 折向顶边）+ 渐隐，100ms 内完成
+        collapseUp: {
+          '0%': { opacity: '1', transform: 'scaleY(1)' },
+          '100%': { opacity: '0', transform: 'scaleY(0)' },
+        },
+        // TODO 清单展开：从顶边向下展开（scaleY 由 0 拉到 1）+ 渐显，180ms 内完成
+        expandDown: {
+          '0%': { opacity: '0', transform: 'scaleY(0)' },
+          '100%': { opacity: '1', transform: 'scaleY(1)' },
         },
         pulseSubtle: {
           '0%, 100%': { opacity: '1' },

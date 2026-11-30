@@ -159,6 +159,9 @@ pub(crate) enum AppEvent {
     CompactionNotice(String),
     /// 本地斜杠命令的异步结果（保存/列表/撤销/诊断等），以系统通知入对话
     CommandNotice(String),
+    /// 首轮 AI 概括会话名完成（后台任务回投）：更新标题栏会话名与终端标题。
+    /// 失败/超时不发本事件（保留截取标题，零打扰）。
+    SessionAutoTitled { session_id: String, title: String },
     /// 用户直连命令（`!` / `!!`）执行完毕
     ///
     /// `result` 是 `run_command` 的原始执行结果（`Box` 是因为错误分支较大，
@@ -185,7 +188,21 @@ pub(crate) enum AppEvent {
         session_id: String,
         title: Option<String>,
         messages: Vec<ChatMessage>,
+        /// 会话归属的项目根：`/resume` 后工作目录要跟着切过去。
+        /// None = 会话文件没记录（旧文件），保持当前目录不动。
+        project_root: Option<String>,
     },
+    /// 「继续」命中的上一会话全文载入完毕：先接管会话，再重放被延后的用户输入。
+    ///
+    /// TUI 启动只保留候选元数据，不预读会话全文（大历史目录会拖慢首帧）。
+    /// 真正发送「继续」时才后台读盘，本事件只读一次。
+    ContinuationLoaded {
+        session_id: String,
+        title: Option<String>,
+        messages: Vec<ChatMessage>,
+    },
+    /// 「继续」目标读取失败：回退成普通新消息，不再静默吞掉用户输入。
+    ContinuationLoadFailed(String),
     /// `/resume`（无参）打开了会话选择器：列出历史会话，用户 ↑/↓/数字/回车选中后载入
     SessionPickerReady {
         sessions: Vec<sinocode_core::session_store::SessionMetadata>,
@@ -684,6 +701,11 @@ pub struct App {
     reasoning_effort: Option<ReasoningEffort>,
     /// 会话标题（/name 设置，/save 持久化）
     session_title: Option<String>,
+    /// 首轮 AI 概括会话名：待处理的首条指令（submit_message 判定首轮+超长后
+    /// 写入；InferenceComplete 收口时 spawn 概括任务并 take 消费，恰好一次）。
+    pending_auto_title: Option<String>,
+    /// AI 概括任务在途标记（防重复 spawn；SessionAutoTitled 回投时清零）
+    auto_title_inflight: bool,
     /// 是否 Plan 模式
     plan_mode: bool,
     /// 右侧面板
@@ -692,12 +714,14 @@ pub struct App {
     // ── 任务图消费端（规划 M5「对外暴露」→ TUI 接入）──
     /// 会话 ID（任务图面板标题用；None = 未启用会话保存）
     session_id: Option<String>,
-    /// 「继续」类首句的接续目标：上一会话的 (id, 标题, 消息)。
+    /// 「继续」类首句的接续目标：上一会话的 (id, 标题)。
     ///
     /// 新会话里用户只发一句「继续」时，语义是接着上一会话做，而不是从空白
     /// 历史重新开始。启动时预载最近一条可恢复会话，首句命中续跑提示就接管
     /// 它的消息与 ID，不再产生一条从中间开始的「继续」会话。
-    continuation_candidate: Option<(String, Option<String>, Vec<ChatMessage>)>,
+    continuation_candidate: Option<(String, Option<String>)>,
+    /// 已开始后台载入、等待续接完成的用户输入 `(文本, 是否记入历史)`。
+    pending_continuation: Option<(String, bool)>,
     /// 只读消费视图（等价 Pi `watchTaskGraph`）；None = 未装配
     task_consume: Option<TaskConsumeView>,
     /// 增量流订阅接收端（规划 §M3 验收第 3 条：成功推进推新快照）
@@ -751,6 +775,9 @@ pub struct App {
     history_draft: String,
     /// 是否把历史写盘（测试置 false：避免污染真实用户的 tui_history.json）
     history_persist: bool,
+    /// 是否把每轮收尾的会话写盘（测试置 false：避免污染真实用户的
+    /// `~/.sinocode/sessions/`；与 history_persist 同款隔离语义）
+    session_persist: bool,
 
     // ── 未发送输入草稿（跨进程重启保留）──
     /// 草稿落盘位置；None 表示禁用（测试：不碰真实用户目录）
@@ -1163,10 +1190,13 @@ impl App {
             git_branch: None,
             reasoning_effort: None,
             session_title: None,
+            pending_auto_title: None,
+            auto_title_inflight: false,
             plan_mode,
             side_panel: SidePanel::Hidden,
             session_id: None,
             continuation_candidate: None,
+            pending_continuation: None,
             task_consume: None,
             task_rx: None,
             task_host: None,
@@ -1190,6 +1220,7 @@ impl App {
             history_index: None,
             history_draft: String::new(),
             history_persist: true,
+            session_persist: true,
             draft_path: input_draft::input_draft_path(),
             draft_flushed_at: std::time::Instant::now(),
             draft_saved_text: String::new(),
@@ -1624,20 +1655,57 @@ impl App {
         ));
         // 「继续」不是新任务：新会话的首句是续跑提示时，接管上一会话的消息与 ID。
         // 否则用户看到的是一条从半截开始、模型也没有前文可接的新会话。
+        // 会话全文改为异步加载：启动只留候选元数据，大历史目录不再拖慢首帧。
         if self.messages.is_empty()
             && sinocode_core::session_store::is_continuation_prompt(&user_message)
         {
-            if let Some((id, title, messages)) = self.continuation_candidate.take() {
-                self.messages = messages;
-                self.sig_memo.borrow_mut().valid = false;
-                self.session_id = Some(id);
-                self.session_title = title;
-                self.rebuild_tool_cards_from_messages();
-                self.push_notice("已接续上一会话（「继续」= 延续前一任务，不新开会话）。");
+            if let Some((session_id, _)) = self.continuation_candidate.take() {
+                self.pending_continuation = Some((user_message.clone(), record));
+                self.status_flash = Some("正在载入上一会话…".to_string());
+
+                let task_tx = tx.clone();
+                tokio::spawn(async move {
+                    let result: Result<(String, Option<String>, Vec<ChatMessage>), String> =
+                        async {
+                            let store = sinocode_core::session_store::SessionStore::default_path()
+                                .map_err(|e| format!("无法初始化会话存储：{e}"))?;
+                            let data = store
+                                .load_with_continuations(&session_id)
+                                .await
+                                .map_err(|e| format!("恢复上一会话失败（{session_id}）：{e}"))?;
+                            Ok((session_id, data.title, data.messages))
+                        }
+                        .await;
+
+                    match result {
+                        Ok((session_id, title, messages)) => {
+                            let _ = task_tx.send(AppEvent::ContinuationLoaded {
+                                session_id,
+                                title,
+                                messages,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = task_tx.send(AppEvent::ContinuationLoadFailed(e));
+                        }
+                    }
+                });
+                return;
             }
         }
         if record {
             self.remember_history(&user_message);
+        }
+        // 首轮 AI 命名候选：本轮开始前无正文（首轮）且指令超长（>30 汉字 /
+        // 60 英文字符）且未人工命名时记下首条指令，MessagesSynced 收口落盘后
+        // spawn 概括任务（与 GUI/REPL 同一 core 口径）。短指令零开销跳过。
+        if self.messages.is_empty()
+            && self.session_title.is_none()
+            && sinocode_core::session_title_ai::needs_ai_summary(
+                &sinocode_core::session_store::strip_retrieved_context_blocks(&user_message),
+            )
+        {
+            self.pending_auto_title = Some(user_message.clone());
         }
         self.messages.push(ChatMessage::user(&user_message));
         self.is_generating = true;
@@ -1905,6 +1973,115 @@ impl App {
             lines_removed: self.turn_files.line_stats().1,
             task_done: (self.task_current as u32).min(task_total),
             task_total,
+        });
+    }
+
+    /// 每轮收尾把权威历史落盘（同步等待写盘完成，毫秒级本地 IO）。
+    ///
+    /// 与退出保存共用 load-merge-save 口径，但这里只能拿快照（`&mut self`
+    /// 不能跨 await 借给渲染循环）。**必须同步完成**：随后的 AI 概括只认
+    /// 已存在的会话文件，独立 spawn 无顺序保证会让概括偶发跳过。
+    /// 空对话跳过；落盘失败仅记日志，不影响本轮收尾。
+    fn persist_turn_blocking(&mut self) {
+        if !self.session_persist || self.messages.is_empty() {
+            return;
+        }
+        let Some(id) = self.session_id.clone() else {
+            return;
+        };
+        let messages = self.messages.clone();
+        let title = self.session_title.clone();
+        let model = self.model_name.clone();
+        let project_root = self.project_dir.to_string_lossy().into_owned();
+        // 与 tick_input_draft 同款：同步写盘走 spawn_blocking + 专用
+        // current-thread runtime，不用 block_in_place（后者在 current_thread
+        // runtime / 单测环境会 panic）。毫秒级本地 IO，join 等待保证顺序：
+        // 随后的 AI 概括只认已存在的会话文件。
+        let persist = std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                tracing::warn!("TUI 本轮落盘：无法创建临时 runtime");
+                return;
+            };
+            rt.block_on(async move {
+                use crate::tui::commands::{default_title, make_session_data};
+                use sinocode_core::session_store::SessionStore;
+                let Ok(store) = SessionStore::default_path() else {
+                    tracing::warn!("TUI 本轮落盘：无法初始化会话存储");
+                    return;
+                };
+                let mut data = match store.load_existing(&id).await {
+                    Ok(Some(data)) => data,
+                    _ => make_session_data(
+                        &id,
+                        title.clone(),
+                        messages.clone(),
+                        &model,
+                        &project_root,
+                    ),
+                };
+                data.messages = messages;
+                // 已有会话保留原标题（含 AI 概括结果）；新会话用截取/人工标题。
+                if data.title.is_none() {
+                    data.title = title.or_else(|| default_title(&data.messages));
+                }
+                data.model = Some(model);
+                data.updated_at = chrono::Utc::now();
+                if data.project_root.is_none() {
+                    data.project_root = Some(project_root);
+                }
+                if let Err(e) = store.save_data(&data).await {
+                    tracing::warn!("TUI 本轮落盘会话 {id} 失败: {e}");
+                }
+            });
+        });
+        let _ = persist.join();
+    }
+
+    /// 首轮回复完成后 spawn AI 概括会话名（与 GUI/REPL 同一 core 口径）。
+    ///
+    /// 候选由 `submit_message` 判定（首轮 + 超长 + 未人工命名）；这里 take
+    /// 消费保证恰好一次。后台任务经 `SessionAutoTitled` 回投主循环，渲染
+    /// 不被模型调用阻塞；失败/超时静默保留截取标题。
+    fn maybe_spawn_auto_title(&mut self) {
+        if self.auto_title_inflight {
+            return;
+        }
+        let Some(first_message) = self.pending_auto_title.take() else {
+            return;
+        };
+        let Some(session_id) = self.session_id.clone() else {
+            return;
+        };
+        let Some(tx) = self.event_tx.clone() else {
+            return;
+        };
+        let router = self.router.clone();
+        let hook_manager = self.hook_manager.clone();
+        let model = api_model_name(&self.provider, &self.provider_name, &self.model_name);
+        self.auto_title_inflight = true;
+        tokio::spawn(async move {
+            if let Some(title) = crate::session_auto_title::auto_title_after_first_turn(
+                &router,
+                Some(&hook_manager),
+                Some(&session_id),
+                &model,
+                &first_message,
+                false,
+            )
+            .await
+            {
+                let _ = tx.send(AppEvent::SessionAutoTitled { session_id, title });
+            } else {
+                // 失败/超时也要回投清 inflight（title 为空表示未命名成功，
+                // 主循环只清标记不改标题）。
+                let _ = tx.send(AppEvent::SessionAutoTitled {
+                    session_id,
+                    title: String::new(),
+                });
+            }
         });
     }
 
@@ -2570,6 +2747,89 @@ impl App {
         self.cursor_position = self.input.len();
         // 记下基线：恢复出来的内容与磁盘一致，不该被下一轮节流再写一次
         self.draft_saved_text = self.input.clone();
+        true
+    }
+
+    /// `/resume` 载入历史会话后，把工作根目录切到该会话所属项目。
+    ///
+    /// 返回是否真的切换了（供调用方决定是否追加提示）。切换必须成套做：
+    /// 工作目录、路径白名单、沙箱守卫、子代理管理器、项目级键位表都是
+    /// 「按项目根装配」的，只改 `project_dir` 会让后续工具调用仍落在旧仓库。
+    ///
+    /// 会话文件里的路径可能来自另一台机器/已删除目录：校验失败就保持当前
+    /// 目录并提示，绝不把执行器指到一个不存在的根上。
+    fn switch_project_root(&mut self, raw: Option<&str>) -> bool {
+        let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let root = std::path::PathBuf::from(crate::absolutize_project_dir(raw));
+        if !root.is_dir() {
+            self.push_notice(&format!(
+                "会话记录的项目目录不存在（{raw}），保持当前工作目录 {}。",
+                self.project_dir.display()
+            ));
+            return false;
+        }
+        if root == self.project_dir {
+            return false;
+        }
+
+        // 旧项目的草稿先按旧根落盘，再切根；切完不清新项目的草稿文件
+        // （清空写盘会顺手删掉用户在新项目里的半句话）。
+        self.flush_input_draft();
+
+        let root_string = root.to_string_lossy().into_owned();
+        // 克隆而不是就地改：正在跑的一轮可能还持有旧 Arc 的白名单句柄，
+        // 就地清空会打断在途工具的路径判定。
+        let mut executor = (*self.executor).clone();
+        executor.context_mut().working_dir = root_string.clone();
+        executor.context_mut().path_allowlist = Arc::new(std::sync::RwLock::new(Vec::new()));
+        for pattern in sinocode_core::path_allowlist::load(&root) {
+            executor.context().allow_path(&pattern);
+        }
+        self.executor = Arc::new(executor);
+
+        self.project_dir = root.clone();
+        self.git_branch = detect_git_branch(&root);
+
+        if self.sandbox_guard.is_some() {
+            self.sandbox_guard = Some(crate::runtime::create_sandbox_guard(
+                &self.config,
+                &root_string,
+            ));
+        }
+        if self.subagent_manager.is_some() {
+            self.subagent_manager = Some(Arc::new(
+                sinocode_core::subagent::SubagentManager::with_router(
+                    self.provider.clone(),
+                    self.executor.clone(),
+                    sinocode_core::fork_router(&self.router, None),
+                ),
+            ));
+        }
+        self.keymap = keymap::Keymap::load(dirs::home_dir().as_deref(), &root);
+
+        // 这些状态都绑定旧项目：续跑候选是旧项目的历史、补全池是旧目录树、
+        // 待概括标题属于旧会话。
+        self.continuation_candidate = None;
+        self.pending_continuation = None;
+        self.pending_auto_title = None;
+        self.completion = None;
+        *self.at_pool_cache.borrow_mut() = None;
+        self.at_pool_scan_inflight.set(false);
+        *self.input_rows_memo.borrow_mut() = None;
+
+        self.input.clear();
+        self.cursor_position = 0;
+        self.clear_input_selection();
+        // 新项目自己的草稿：恢复成功会同步基线；失败则把基线置空，
+        // 避免下一次节流把空内容写盘删掉别的项目的草稿。
+        if !self.restore_input_draft() {
+            self.draft_saved_text.clear();
+            self.draft_flushed_at = std::time::Instant::now();
+        }
+
+        self.status_flash = Some(format!("工作目录已切换到 {}", self.project_dir.display()));
         true
     }
 
@@ -4620,6 +4880,16 @@ impl App {
                 self.is_generating = false;
                 self.status = AppStatus::Idle;
             }
+            AppEvent::SessionAutoTitled { session_id, title } => {
+                self.auto_title_inflight = false;
+                // 空 title = 后台失败/超时的清标记回投，不改标题。
+                // 会话可能已切走：只认仍是当前会话的结果。
+                if !title.is_empty() && self.session_id.as_deref() == Some(session_id.as_str()) {
+                    self.session_title = Some(title.clone());
+                    crate::terminal_title::set_terminal_title(&title);
+                    self.push_notice(&format!("✏️ 会话已命名：{title}"));
+                }
+            }
             AppEvent::Usage {
                 prompt_tokens,
                 completion_tokens,
@@ -4669,6 +4939,18 @@ impl App {
                 // 插话收口：权威历史刚刚替换完，这是唯一可靠的收口点
                 // （core 在所有退出路径（含取消）之后只发一次 MessagesSynced）。
                 self.finalize_interjections();
+                // 每轮收尾落盘（权威历史就位后，成功/失败/取消都保存）：
+                // 与 GUI/REPL 的轮次收尾保存同语义。此前 TUI 只在 /save 与
+                // 退出时写盘，进程中途崩溃/被杀整轮对话全丢。
+                // 必须 spawn_blocking + block_on 同步等写盘完成（与 REPL
+                // 同序）：随后的 AI 概括 spawn 只认已存在的会话文件，
+                // 两个独立 tokio::spawn 无顺序保证会让概括偶发跳过。
+                // 写盘是毫秒级本地 IO，不显著阻塞渲染。
+                self.persist_turn_blocking();
+                // AI 概括会话名在落盘之后触发（而非 InferenceComplete）：
+                // 权威历史已就位，会话文件已存在（首条 user 消息在压缩/
+                // 续接场景下以权威历史为准）。
+                self.maybe_spawn_auto_title();
             }
             AppEvent::MessagesArchived(dropped) => {
                 // 压缩裁掉的旧消息只进展示归档：它们已经不在下一轮请求里，
@@ -4724,6 +5006,7 @@ impl App {
                 session_id,
                 title,
                 messages,
+                project_root,
             } => {
                 self.messages = messages;
                 self.sig_memo.borrow_mut().valid = false;
@@ -4750,11 +5033,73 @@ impl App {
                 self.session_id = Some(session_id.clone());
                 self.session_title = title.clone();
                 self.follow_to_bottom();
+                // 会话归属的项目根与当前目录不同时，整套运行时（executor /
+                // 白名单 / 沙箱 / 子代理 / 键位）都要跟着切——否则恢复出来的
+                // 历史属于 A 项目，后续工具调用却还落在 B 项目。
+                let switched = self.switch_project_root(project_root.as_deref());
                 let title = title.unwrap_or_else(|| "(无标题)".to_string());
-                self.push_notice(&format!(
+                let mut notice = format!(
                     "已恢复会话 {session_id}（{title}，{} 条消息）。",
                     self.messages.len()
+                );
+                if switched {
+                    notice.push_str(&format!(
+                        "\n工作目录已切换到 {}。",
+                        self.project_dir.display()
+                    ));
+                }
+                self.push_notice(&notice);
+            }
+            AppEvent::ContinuationLoaded {
+                session_id,
+                title,
+                messages,
+            } => {
+                self.continuation_candidate = None;
+                self.messages = messages;
+                self.sig_memo.borrow_mut().valid = false;
+                self.archived_messages.clear();
+                self.compaction_notices.clear();
+                self.local_commands.clear();
+                self.interjections.clear();
+                self.task_steps.clear();
+                self.task_current = 0;
+                self.rebuild_tool_cards_from_messages();
+                self.stream_tool_preview.clear();
+                self.diff_content.clear();
+                self.current_output.clear();
+                self.current_thinking.clear();
+                self.clear_search();
+                self.selection = None;
+                self.session_id = Some(session_id.clone());
+                self.session_title = title.clone();
+                self.follow_to_bottom();
+                self.push_notice(&format!(
+                    "已接续上一会话 {session_id}（{} 条消息）。",
+                    self.messages.len()
                 ));
+
+                let Some((text, record)) = self.pending_continuation.take() else {
+                    return;
+                };
+                let tx = match self.event_tx.clone() {
+                    Some(tx) => tx,
+                    None => return,
+                };
+                self.submit_message(text, record, tx);
+            }
+            AppEvent::ContinuationLoadFailed(error) => {
+                self.push_notice(&format!(
+                    "载入上一会话失败，已按新任务发送：{error}。可改用 /resume 手动恢复。"
+                ));
+                let Some((text, record)) = self.pending_continuation.take() else {
+                    return;
+                };
+                let tx = match self.event_tx.clone() {
+                    Some(tx) => tx,
+                    None => return,
+                };
+                self.submit_message(text, record, tx);
             }
             AppEvent::SessionPickerReady { sessions } => {
                 if sessions.is_empty() {
@@ -5812,9 +6157,7 @@ pub async fn run_tui(
         });
         candidates.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
         if let Some(meta) = candidates.first() {
-            if let Ok(data) = store.load_with_continuations(&meta.id).await {
-                app.continuation_candidate = Some((meta.id.clone(), data.title, data.messages));
-            }
+            app.continuation_candidate = Some((meta.id.clone(), meta.title.clone()));
         }
         let session_id = sinocode_core::generate_session_id(None);
         // 不在启动期预落盘空会话文件：0 条消息的空壳会污染 /resume 列表并

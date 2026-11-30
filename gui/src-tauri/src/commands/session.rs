@@ -544,6 +544,9 @@ pub(crate) async fn resume_session(
         });
     }
 
+    // 任务栏窗口名跟随切换后的会话名（无名字时保持原标题）
+    state.sync_session_window_title(data.title.as_deref());
+
     // R21-FIX-004/001: 恢复 iteration_count 和 tool_call_decisions 到 AppState
     {
         *state.current_iteration_count.write().await = data.iteration_count;
@@ -632,6 +635,15 @@ pub(crate) async fn switch_session(
     crate::persistence::discard_messages_mirror(&state.agent_messages_mirror).await;
     *state.current_session_id.write().await = Some(session_id.clone());
     save_last_session_id(&session_id).await;
+    // 任务栏窗口名跟随切换后的会话名：轻量切换不重载历史，标题从存储元数据读；
+    // 会话尚未落盘（新标签还没发消息）时无名字 → 保持原标题。
+    let new_title = state
+        .session_store
+        .load(&session_id)
+        .await
+        .ok()
+        .and_then(|d| d.title);
+    state.sync_session_window_title(new_title.as_deref());
     Ok(())
 }
 

@@ -2253,7 +2253,7 @@ impl App {
     }
 }
 
-fn make_session_data(
+pub(crate) fn make_session_data(
     id: &str,
     title: Option<String>,
     messages: Vec<ChatMessage>,
@@ -2286,7 +2286,7 @@ fn make_session_data(
     }
 }
 
-fn default_title(messages: &[ChatMessage]) -> Option<String> {
+pub(crate) fn default_title(messages: &[ChatMessage]) -> Option<String> {
     messages
         .iter()
         .find(|m| m.role == "user")
@@ -2304,6 +2304,9 @@ fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
 
+/// 后台读盘的会话载入结果：`(session_id, title, messages, project_root)`
+type LoadedSession = (String, Option<String>, Vec<ChatMessage>, Option<String>);
+
 /// 按会话 ID 载入历史会话（后台读盘 + 发 [`AppEvent::SessionLoaded` 的异步路径）
 ///
 /// 供会话选择器（`/resume` 无参）回车后调用，与 `cmd_resume` 的显式 ID 路径共用
@@ -2311,22 +2314,24 @@ fn short_id(id: &str) -> &str {
 pub(crate) fn spawn_load_session_into(tx: &mpsc::UnboundedSender<AppEvent>, session_id: String) {
     let tx = tx.clone();
     tokio::spawn(async move {
-        let result: Result<(String, Option<String>, Vec<ChatMessage>), String> = async {
+        let result: Result<LoadedSession, String> = async {
             let store =
                 SessionStore::default_path().map_err(|e| format!("无法初始化会话存储：{e}"))?;
             let data = store
                 .load_with_continuations(&session_id)
                 .await
                 .map_err(|e| format!("恢复会话失败（{session_id}）：{e}"))?;
-            Ok((session_id, data.title, data.messages))
+            let project_root = resolve_session_project_root(&data);
+            Ok((session_id, data.title, data.messages, project_root))
         }
         .await;
         match result {
-            Ok((session_id, title, messages)) => {
+            Ok((session_id, title, messages, project_root)) => {
                 let _ = tx.send(AppEvent::SessionLoaded {
                     session_id,
                     title,
                     messages,
+                    project_root,
                 });
             }
             Err(e) => {
@@ -2334,6 +2339,26 @@ pub(crate) fn spawn_load_session_into(tx: &mpsc::UnboundedSender<AppEvent>, sess
             }
         }
     });
+}
+
+/// 会话归属的项目根目录（优先级与 core `SessionStore::resolve_project_root` 一致）
+///
+/// 1. 顶层 `project_root`（v1.0.438+ 的权威字段，非空即采用）
+/// 2. `config.root_path`（老会话回填来源）
+/// 3. `config.working_dir`（更老的会话可能只记了工作目录，作为兜底）
+///
+/// 权威字段存在但为空串才继续往后找；不做「路径不存在就换下一个」的猜测——
+/// 路径是否可用由 `App::switch_project_root` 校验，失败时保持当前目录并提示。
+pub(super) fn resolve_session_project_root(data: &SessionData) -> Option<String> {
+    let pick = |s: &Option<String>| {
+        s.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    pick(&data.project_root)
+        .or_else(|| pick(&data.config.root_path))
+        .or_else(|| pick(&data.config.working_dir))
 }
 
 fn render_tree_node(

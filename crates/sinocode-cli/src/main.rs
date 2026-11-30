@@ -82,6 +82,7 @@ mod logging;
 mod markdown_table;
 mod repl;
 mod runtime;
+mod session_auto_title;
 mod slash;
 mod syntax_highlight;
 mod terminal;
