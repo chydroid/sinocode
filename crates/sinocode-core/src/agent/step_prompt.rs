@@ -237,6 +237,27 @@ impl AgentLoop {
         let pipeline_result = self
             .context
             .compact_pipeline_with_estimate(&mut self.messages, Some(estimated));
+        // 4 层管线的 snip 折叠会原地移除中段旧消息；与完整 step_compact 一样
+        // 发 CompactionPerformed，让 TUI 能把被移除的原始消息放进上滚归档。
+        // 只报告实际移除的消息，避免把仍可见的历史重复归档。
+        let archived_count = pipeline_result.archived.len();
+        if pipeline_result.snip_compacted && archived_count > 0 {
+            let archived = pipeline_result
+                .archived
+                .iter()
+                .map(crate::agent::CompactionArchivedMsg::from_message)
+                .collect();
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::CompactionPerformed {
+                    messages_before: archived_count,
+                    messages_after: 0,
+                    summary: None,
+                    source: Vec::new(),
+                    archived,
+                })
+                .await;
+        }
         // v1.0.318：从全清改成智能保留——只清 tool_call_id 已从 messages 完全消失的条目。
         // 旧代码直接 clear_results() 会导致截断消息里的 read_tool_result 引用悬空（消息还在但存储没了）
         // live id 来源有两类：① tool 结果消息的 tool_call_id；② assistant 工具调用消息

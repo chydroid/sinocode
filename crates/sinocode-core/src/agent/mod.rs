@@ -518,6 +518,13 @@ impl ToolErrorClass {
     pub fn from_error_message(msg: &str) -> Self {
         let lower = msg.to_lowercase();
 
+        // 内联 verify 失败：主命令成功但期望值没对上，属于确定性的验证失败。
+        // 旧版归为 Unknown → "建议: 未知错误，请检查错误信息"，而错误文本里
+        // 其实已经带了 verify 输出，等于把证据浪费掉（2026-11-30 会话实证）。
+        if lower.contains("内联验证失败") || lower.contains("verify 输出") {
+            return Self::Persistent;
+        }
+
         // 工具不存在（需在 FileNotFound 之前检查，因为 "tool not found" 包含 "not found"）
         // 匹配 ToolError::ToolNotFound 的 Display "工具未注册: {0}"
         if lower.contains("tool not found")
@@ -651,7 +658,7 @@ impl ToolErrorClass {
             Self::Timeout => "操作超时，请尝试减少操作范围或增加超时时间",
             Self::ToolNotFound => "工具不存在，请检查工具名称或使用 list_tools 查看可用工具",
             Self::Transient => "瞬时错误，建议重试",
-            Self::Persistent => "持久错误，请换一种方法",
+            Self::Persistent => "持久错误，请先读取上面的原始输出定位失败原因，换一种方法并在改动后重跑验证",
             Self::Unknown => "未知错误，请检查错误信息",
         }
     }
@@ -930,6 +937,58 @@ pub struct CompactionSourceMsg {
     pub content: String,
 }
 
+/// 一次压缩从权威历史中移除的完整原始消息。
+///
+/// `CompactionSourceMsg` 是给 UI 懒加载查看的截断快照；本结构保留稳定的
+/// `name` / `tool_calls` / `tool_call_id`，供 TUI 原样放进展示归档。
+/// 与稳定消息 id 相同，这些字段不进入 provider 请求体——只在进程内事件里流通。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactionArchivedMsg {
+    pub role: String,
+    pub content: MessageContent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl CompactionArchivedMsg {
+    pub fn from_message(message: &ChatMessage) -> Self {
+        Self {
+            role: message.role.clone(),
+            content: message.content.clone(),
+            tool_calls: message.tool_calls.clone(),
+            tool_call_id: message.tool_call_id.clone(),
+            name: message.name.clone(),
+        }
+    }
+
+    /// 仅归档对话区会渲染的 user/assistant 消息；system 与 tool 结果不进 UI。
+    pub fn from_displayable(messages: &[ChatMessage]) -> Vec<Self> {
+        messages
+            .iter()
+            .filter(|m| m.role == "user" || m.role == "assistant")
+            .map(Self::from_message)
+            .collect()
+    }
+
+    pub fn into_chat_message(self) -> ChatMessage {
+        ChatMessage {
+            role: self.role,
+            content: self.content,
+            tool_calls: self.tool_calls,
+            tool_call_id: self.tool_call_id,
+            name: self.name,
+            reasoning_content: None,
+            thinking_signature: None,
+            timestamp_secs: None,
+            id: None,
+        }
+    }
+}
+
 // `Done` 变体携带完整 `AgentOutput`（约 368 B），远大于其余变体。这里刻意保留
 // 值语义：事件流中 `Done` 只出现一次，Box 化省下的栈空间可忽略，却会改动 20+ 处
 // 跨 crate 的模式匹配与构造（GUI / SSE / CLI / evals），属于破坏性 API 变更。
@@ -1106,6 +1165,10 @@ pub enum AgentStreamEvent {
         /// 前端默认不展示，点击"查看被压缩的原始消息"时按需渲染。
         #[serde(default)]
         source: Vec<CompactionSourceMsg>,
+        /// 压缩从权威历史中移除的完整原始消息，供 TUI 上滚归档。
+        /// 只有 user/assistant，内容与工具字段原样保留。
+        #[serde(default)]
+        archived: Vec<CompactionArchivedMsg>,
     },
 
     /// 迭代进度
@@ -2843,6 +2906,17 @@ pub struct AgentLoop {
     /// 当前 run 的主任务 ID（由 sink 同步分配；收尾/失败事件指向它）。
     /// 每次 run 开始时重新分配，未注入 sink 时为 None。
     current_task_id: Option<String>,
+
+    /// 最近一次「验证类命令」（cargo test/check/clippy、npm test 等）是否以
+    /// 非 0 退出码结束。
+    ///
+    /// `run_command` 即使退出码非 0 也返回 `success = true`（退出码在结构化
+    /// 契约的 `exit_code` 里），因此不能只看 `success`。Goal Gate 收尾时读
+    /// 本标记：验证失败且此后没有成功的同类命令 → 拦截「已完成」总结。
+    ///
+    /// 刻意只记构建/测试/lint 命令，`rg` 无匹配返回 1 属正常语义，不参与。
+    /// 仅内存态、不随会话持久化：恢复会话后最坏是少拦一次，不会误拦。
+    last_verification_failed: bool,
 
     /// 最近一次已落盘的任务阶段名（缺口 1：阶段去重用）。
     ///

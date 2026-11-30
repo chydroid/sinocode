@@ -156,12 +156,11 @@ fn approval_fields(
     )
 }
 
-/// 计算被压缩裁掉的旧消息前缀（TUI 上滚归档用）。
+/// 计算被压缩裁掉的旧消息前缀（旧 core 兼容用）。
 ///
-/// core 只发 `CompactionPerformed.source`（截断到 600 字的尾部快照）和
-/// `MessagesSynced`（终态历史），不保留整份 before。这里用 messages_mirror
-/// 的上一轮快照与新历史做尾部逐字比对，得到被移出的前缀——与旧
-/// `compacted_away_prefix` 完全同一口径。
+/// 新 core 在 `CompactionPerformed.archived` 里直接给出完整归档；此函数只
+/// 留给没有该字段的旧事件源，避免尾部逐字比对成为生产归档的唯一依据。
+#[allow(dead_code)]
 fn archived_prefix(before: &[ChatMessage], after: &[ChatMessage]) -> Vec<ChatMessage> {
     let mut keep = 0usize;
     let max = before.len().min(after.len());
@@ -181,6 +180,36 @@ fn archived_prefix(before: &[ChatMessage], after: &[ChatMessage]) -> Vec<ChatMes
         .collect()
 }
 
+/// 把软中断插话的模型包装还原成用户原话；其它注入消息不在此处理。
+fn is_tui_engine_injected_user_message(m: &ChatMessage) -> bool {
+    if m.role != "user" {
+        return false;
+    }
+    // 插话包装虽带 agent-injected 标记，但原话是用户说的：交给下面的
+    // unwrap 还原成普通 user 消息，保留在 App.messages 供展示与下一轮。
+    if sinocode_core::soft_interrupt::parse_injected_message(&m.content.as_text()).is_some() {
+        return false;
+    }
+    sinocode_core::agent::is_agent_injected_user_message(m)
+}
+
+fn unwrap_injected_interjections(messages: &mut [ChatMessage]) {
+    for message in messages.iter_mut() {
+        if message.role != "user" {
+            continue;
+        }
+        let Some(items) =
+            sinocode_core::soft_interrupt::parse_injected_message(&message.content.as_text())
+        else {
+            continue;
+        };
+        if let Some(first) = items.into_iter().next() {
+            *message = ChatMessage::user(first);
+        }
+    }
+}
+
+#[allow(dead_code)]
 fn same_message(a: &ChatMessage, b: &ChatMessage) -> bool {
     if a.role != b.role || a.tool_call_id != b.tool_call_id {
         return false;
@@ -227,7 +256,6 @@ async fn handle_event(
     streamed_any: &mut bool,
     pending: &mut Option<(oneshot::Receiver<TuiApproval>, Option<String>)>,
     pump_cancel: &CancellationToken,
-    compacted: &mut bool,
     approval_tx: &Option<mpsc::Sender<ApprovalDecision>>,
     pending_calls: &mut Vec<(String, String)>,
 ) -> bool {
@@ -350,12 +378,19 @@ async fn handle_event(
         AgentStreamEvent::CompactionPerformed {
             messages_before,
             messages_after,
+            archived,
             ..
         } => {
-            // B5 全量复查：core 的 source 是 600 字截断快照，且 MessagesSynced
-            // 到来时还会再做一次前缀比对会重复归档。归档标志仍由 MessagesSynced
-            // 统一处理（避免双重 + 首轮误归档）。
-            *compacted = true;
+            // core 直接透传被移除的完整 user/assistant 消息：4 层管线与常规
+            // step_compact 都走这条路径，不再依赖尾部逐字比对（注入续行消息、
+            // tool 降级都会让比对提前失配）。
+            if !archived.is_empty() {
+                let dropped = archived
+                    .into_iter()
+                    .map(|m| m.into_chat_message())
+                    .collect();
+                let _ = tx.send(AppEvent::MessagesArchived(dropped));
+            }
             // 压缩提示独立于归档：即使归档前缀为空，也要在对话流留下可见的一行。
             // 落到 App.compaction_notices，不随 MessagesSynced 整体替换丢失。
             let _ = tx.send(AppEvent::CompactionNotice(format!(
@@ -370,23 +405,23 @@ async fn handle_event(
             // few-shot 示例（name=="fewshot"）。这些是给模型看的临时层，绝不能
             // 替换进 App.messages（否则虚构示例会当成真实对话渲染、下一轮又被
             // 重新灌回、无限膨胀）。这里只保留真实对话消息。
-            let clean: Vec<ChatMessage> = new_history
+            let mut clean: Vec<ChatMessage> = new_history
                 .iter()
-                .filter(|m| m.role != "system" && m.name.as_deref() != Some("fewshot"))
+                .filter(|m| {
+                    m.role != "system"
+                        && m.name.as_deref() != Some("fewshot")
+                        && !is_tui_engine_injected_user_message(m)
+                })
                 .cloned()
                 .collect();
-            // 只有真正发生过压缩才算归档；首轮 MessagesSynced 与 before 做尾部
-            // 比对会得出「整段被移出」的错误结论（core 每轮都会注入新的系统层）。
-            if *compacted {
-                let dropped = archived_prefix(last_history, &clean);
-                if !dropped.is_empty() {
-                    let _ = tx.send(AppEvent::MessagesArchived(dropped));
-                }
-                *compacted = false;
-            }
+            // legacy 兼容：老 core 或测试若只在 MessagesSynced 里带 archived，
+            // 这里照单全收；新 core 的完整归档由 CompactionPerformed 直接下发。
             if !archived.is_empty() {
                 let _ = tx.send(AppEvent::MessagesArchived(archived));
             }
+            // 插话是用户真实说过的话：core 注入的协议包装只用于模型 prompt，
+            // 回灌到 App 时还原原话，否则下一轮会把它当成引擎提示反复发送。
+            unwrap_injected_interjections(&mut clean);
             let _ = tx.send(AppEvent::MessagesSynced(clean.clone()));
             *last_history = clean;
         }
@@ -569,7 +604,7 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
     let pump_system_prompt = system_prompt;
     let pump = tokio::spawn(async move {
         let Some(mut rx) = event_rx else { return };
-        // 上一轮权威历史（用于压缩归档的前缀比对）
+        // 上一轮权威历史（旧 core 的 MessagesSynced.archived 兼容路径）
         let mut last_history: Vec<ChatMessage> = messages.clone();
         let mut streamed_any = false;
         // 当前等待用户作答的审批：oneshot 接收端 + 该次拒绝的 path_target
@@ -577,8 +612,6 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
         // 引擎主任务已结束：进入排空模式（core 的 MessagesSynced 在 Done 之后发）。
         let mut done_rx = Some(done_rx);
         let mut draining = false;
-        // 只有真正 CompactionPerformed 过才在 MessagesSynced 时算归档前缀。
-        let mut compacted = false;
         let mut pending_calls: Vec<(String, String)> = Vec::new();
 
         loop {
@@ -595,7 +628,6 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
                             &mut streamed_any,
                             &mut pending,
                             &pump_cancel,
-                            &mut compacted,
                             &approval_tx,
                             &mut pending_calls,
                         )
@@ -655,7 +687,6 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
                 &mut streamed_any,
                 &mut pending,
                 &pump_cancel,
-                &mut compacted,
                 &approval_tx,
                 &mut pending_calls,
             )
@@ -678,7 +709,7 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
         let _ = pump_system_prompt;
     });
 
-    let _ = mirror; // 镜像由 core 维护；归档比对走 MessagesSynced 的 last_history。
+    let _ = mirror; // 镜像由 core 维护；旧 core 归档比对走 last_history。
     EngineTurnHandle { cancel, pump, run }
 }
 
@@ -879,6 +910,88 @@ mod tests {
         assert!(archived_prefix(&history, &history).is_empty());
     }
 
+    #[tokio::test]
+    async fn compaction_event_archives_without_tail_matching() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+        let mut history = vec![user("旧问题"), ChatMessage::assistant("旧回答")];
+        let mut streamed = false;
+        let mut pending = None;
+        let cancel = CancellationToken::new();
+        let mut pending_calls = Vec::new();
+
+        handle_event(
+            AgentStreamEvent::CompactionPerformed {
+                messages_before: 4,
+                messages_after: 2,
+                summary: None,
+                source: Vec::new(),
+                archived: vec![
+                    sinocode_core::agent::CompactionArchivedMsg::from_displayable(&history)
+                        .into_iter()
+                        .next()
+                        .expect("测试历史非空"),
+                ],
+            },
+            &tx,
+            &mut history,
+            &mut streamed,
+            &mut pending,
+            &cancel,
+            &None,
+            &mut pending_calls,
+        )
+        .await;
+
+        let mut archived = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let AppEvent::MessagesArchived(msgs) = ev {
+                archived = Some(msgs);
+            }
+        }
+        let archived = archived.expect("压缩事件必须直接归档被移除的消息");
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].content.as_text(), "旧问题");
+    }
+
+    #[tokio::test]
+    async fn messages_synced_filters_engine_injected_user_messages() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+        let mut history = Vec::new();
+        let mut streamed = false;
+        let mut pending = None;
+        let cancel = CancellationToken::new();
+        let mut pending_calls = Vec::new();
+
+        handle_event(
+            AgentStreamEvent::MessagesSynced {
+                messages: vec![
+                    ChatMessage::system("[已压缩历史摘要] 折叠"),
+                    user("真实问题"),
+                    ChatMessage::user_injected("<system-reminder>继续</system-reminder>"),
+                ],
+                archived: Vec::new(),
+            },
+            &tx,
+            &mut history,
+            &mut streamed,
+            &mut pending,
+            &cancel,
+            &None,
+            &mut pending_calls,
+        )
+        .await;
+
+        let mut synced = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let AppEvent::MessagesSynced(msgs) = ev {
+                synced = Some(msgs);
+            }
+        }
+        let synced = synced.expect("应回灌权威历史");
+        assert_eq!(synced.len(), 1);
+        assert_eq!(synced[0].content.as_text(), "真实问题");
+    }
+
     #[test]
     fn same_message_compares_tool_calls() {
         let tc = ToolCall {
@@ -916,7 +1029,6 @@ mod tests {
         let mut streamed = false;
         let mut pending = None;
         let cancel = CancellationToken::new();
-        let mut compacted = false;
         let mut pending_calls: Vec<(String, String)> = vec![("c1".into(), "edit_file".into())];
         let stop = handle_event(
             AgentStreamEvent::ToolCallResult {
@@ -930,7 +1042,6 @@ mod tests {
             &mut streamed,
             &mut pending,
             &cancel,
-            &mut compacted,
             &None,
             &mut pending_calls,
         )
@@ -967,7 +1078,6 @@ mod tests {
         let mut streamed = false;
         let mut pending = None;
         let cancel = CancellationToken::new();
-        let mut compacted = false;
         let mut pending_calls: Vec<(String, String)> = Vec::new();
         handle_event(
             AgentStreamEvent::PermissionRequired {
@@ -986,7 +1096,6 @@ mod tests {
             &mut streamed,
             &mut pending,
             &cancel,
-            &mut compacted,
             &None,
             &mut pending_calls,
         )
@@ -1013,7 +1122,6 @@ mod tests {
         let mut streamed = false;
         let mut pending = None;
         let cancel = CancellationToken::new();
-        let mut compacted = false;
         let mut pending_calls: Vec<(String, String)> = Vec::new();
         handle_event(
             AgentStreamEvent::ApprovalRequired {
@@ -1028,7 +1136,6 @@ mod tests {
             &mut streamed,
             &mut pending,
             &cancel,
-            &mut compacted,
             &None,
             &mut pending_calls,
         )
@@ -1056,7 +1163,6 @@ mod tests {
     #[tokio::test]
     async fn inference_complete_only_ends_turn_on_final_reply() {
         let cancel = CancellationToken::new();
-        let mut compacted = false;
         let mut pending_calls: Vec<(String, String)> = Vec::new();
         let mut streamed = false;
         let mut history = Vec::new();
@@ -1082,7 +1188,6 @@ mod tests {
             &mut streamed,
             &mut pending,
             &cancel,
-            &mut compacted,
             &None,
             &mut pending_calls,
         )
@@ -1117,7 +1222,6 @@ mod tests {
             &mut streamed,
             &mut pending,
             &cancel,
-            &mut compacted,
             &None,
             &mut pending_calls,
         )

@@ -16,6 +16,46 @@ fn cmdkey_delete_without_list(command: &str) -> bool {
     !lower[..del].contains("cmdkey /list")
 }
 
+/// 常见「命令形态写错」的定向诊断。
+///
+/// 这些报错的原始 stderr 只说"参数不认识"，模型不知道下一步该写什么，实测
+/// 会反复重试同一条错误命令：2026-11-30 09:38 会话里 `cargo test --lib`（包
+/// 只有 bin）、`cargo clean --tests`、把用例名塞进 `--test` 各错一次。
+/// 把正确形态直接写进工具结果，让模型一次改对。
+fn command_form_hint(output: &str) -> Option<&'static str> {
+    let lower = output.to_lowercase();
+    if lower.contains("no library targets found in package") {
+        return Some(
+            "[命令形态提示] 该包没有 lib target（只有 bin / 集成测试）。\
+             过滤用例用位置参数：`cargo test -p <包名> <用例名过滤>`；\
+             指定二进制目标用 `cargo test -p <包名> --bin <bin名>`。不要加 `--lib`。",
+        );
+    }
+    if lower.contains("unexpected argument '--tests'") {
+        return Some(
+            "[命令形态提示] `cargo clean` 不接受 `--tests`。\
+             只清理一个包用 `cargo clean -p <包名>`。",
+        );
+    }
+    if lower.contains("usage: cargo")
+        && lower.contains("test [options]")
+        && lower.contains("unexpected argument")
+    {
+        return Some(
+            "[命令形态提示] `--test` 后面只能跟集成测试目标名，不是用例名。\
+             过滤用例请用位置参数：`cargo test -p <包名> <用例名过滤>`。",
+        );
+    }
+    None
+}
+
+fn with_command_form_hint(content: String) -> String {
+    match command_form_hint(&content) {
+        Some(hint) => format!("{content}\n{hint}"),
+        None => content,
+    }
+}
+
 /// 主命令成功后再跑一条只读 `verify` 命令，并把 `expect` 比对结果并入回执。
 ///
 /// 对标 DSH 文档的"每步写入后面紧跟读取同一键 + 期望值"：一次工具调用完成
@@ -68,8 +108,21 @@ async fn apply_inline_verify(
     ));
     res.success = res.success && ok;
     if !ok {
+        // 关键：error 里必须带上真实输出。AgentLoop 失败回执只用 error_msg
+        // 生成模型可见文本（build_tool_failure_content 不看 content），
+        // 只写「输出不匹配」会让模型在完全没有证据的情况下盲试。
+        let tail: String = out
+            .chars()
+            .rev()
+            .take(2000)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
         res.error = Some(format!(
-            "内联验证失败：输出不匹配或退出码非 0（verify: {verify}）"
+            "内联验证失败：输出不匹配或退出码非 0（verify: {verify}）。\n\
+             [verify 输出]\n{tail}\n\
+             请按输出修正后重跑，不要把失败当成功或只改测试文案。"
         ));
     }
     Ok(res)
@@ -248,7 +301,7 @@ pub(super) async fn execute_run_command(
             return Ok(attach_command_contract(
                 ToolExecutionResult::success(
                     "run_command",
-                    format!("{}{}", cwd_fallback_note, result_content),
+                    with_command_form_hint(format!("{}{}", cwd_fallback_note, result_content)),
                 ),
                 output.exit_code,
                 sandbox_started.elapsed().as_millis() as u64,
@@ -391,6 +444,7 @@ pub(super) async fn execute_run_command(
     let mut content = format!("{}{}", cwd_fallback_note, result_content);
     content.push_str(&spill_note_for("stdout", stdout_full_path.as_deref()));
     content.push_str(&spill_note_for("stderr", stderr_full_path.as_deref()));
+    let content = with_command_form_hint(content);
 
     let res = attach_command_contract(
         ToolExecutionResult::success("run_command", content),
@@ -950,7 +1004,7 @@ pub(super) async fn execute_run_command_streaming(
             exit_code, stdout_rendered, stderr_rendered
         )
     };
-    let result_content = format!("{}{}", result_content, full_path_notes);
+    let result_content = with_command_form_hint(format!("{}{}", result_content, full_path_notes));
 
     // 即使命令执行失败（非零退出码），也返回成功的结果，将错误信息包含在内容中
     Ok(attach_command_contract(
@@ -1114,5 +1168,33 @@ mod tests {
         // 普通命令不受影响。
         assert!(!cmdkey_delete_without_list("cmdkey /list"));
         assert!(!cmdkey_delete_without_list("git status"));
+    }
+
+    #[test]
+    fn command_form_hint_covers_common_cargo_mistakes() {
+        let cases = [
+            (
+                "error: no library targets found in package `sinocode-cli`",
+                "--lib",
+            ),
+            (
+                "error: unexpected argument '--tests' found\nUsage: cargo.exe clean --package",
+                "--tests",
+            ),
+            (
+                "error: unexpected argument 'tui::render_tests::foo' found\n\
+                 Usage: cargo.exe test [OPTIONS] [TESTNAME] [-- [ARGS]...]",
+                "位置参数",
+            ),
+        ];
+        for (output, expected) in cases {
+            let hint = command_form_hint(output).unwrap_or_else(|| panic!("未给出提示: {output}"));
+            assert!(
+                hint.contains(expected),
+                "提示应含正确形态 {expected}: {hint}"
+            );
+        }
+        // 正常输出不追加噪声提示。
+        assert!(command_form_hint("running 1 test\ntest result: ok. 1 passed").is_none());
     }
 }

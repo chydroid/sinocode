@@ -196,6 +196,9 @@ pub struct PipelineCompactionResult {
     pub llm_compacted: bool,
     /// 压缩后的文本摘要（用于质量验证）
     pub summary: Option<String>,
+    /// 第 2 层裁剪实际移除的 user/assistant 原始消息（供 UI 上滚归档）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archived: Vec<ChatMessage>,
 }
 
 /// v1.0.394：确定性上下文天花板裁剪报告
@@ -1618,6 +1621,9 @@ impl ContextManager {
     ) -> PipelineCompactionResult {
         let mut result = PipelineCompactionResult::default();
         let budget = self.builder.budget().clone();
+        // 轻量管线归档快照：只在可能触发第 2 层裁剪（消息数超过上限）时克隆，
+        // 避免每步 prompt 构建都深拷贝整段历史。
+        let pipeline_before = (messages.len() > budget.max_messages).then(|| messages.clone());
 
         // 第 1 层：工具结果预算
         result.tool_result_truncated =
@@ -1662,6 +1668,9 @@ impl ContextManager {
                 pressure,
             );
             if result.snip_compacted {
+                if let Some(before) = pipeline_before.as_ref() {
+                    result.archived = Self::removed_prefix_for_display(before, messages);
+                }
                 debug!(
                     "第 2 层压缩（历史消息裁剪）: 消息数裁剪到 {}",
                     messages.len()
@@ -1738,6 +1747,32 @@ impl ContextManager {
         }
 
         result
+    }
+
+    /// 从裁剪前后列表里取被移除的 user/assistant 前缀。
+    ///
+    /// 第 2 层只折叠中段、保留最近 N 条原样；从后往前逐字比对，保留段之后的
+    /// 前缀就是被折叠进摘要的原始消息。system / tool 结果不进 UI 归档。
+    fn removed_prefix_for_display(
+        before: &[ChatMessage],
+        after: &[ChatMessage],
+    ) -> Vec<ChatMessage> {
+        let mut keep = 0usize;
+        while keep < before.len()
+            && keep < after.len()
+            && before[before.len() - 1 - keep].role == after[after.len() - 1 - keep].role
+            && before[before.len() - 1 - keep].content.as_text()
+                == after[after.len() - 1 - keep].content.as_text()
+            && before[before.len() - 1 - keep].tool_call_id
+                == after[after.len() - 1 - keep].tool_call_id
+        {
+            keep += 1;
+        }
+        before[..before.len().saturating_sub(keep)]
+            .iter()
+            .filter(|m| m.role == "user" || m.role == "assistant")
+            .cloned()
+            .collect()
     }
 
     /// 估算消息列表的总 Token 数

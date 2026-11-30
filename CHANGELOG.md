@@ -1,3 +1,14 @@
+## [1.0.611] — 2026-11-30
+
+### 复核最近 6 次提交与 TUI 压缩归档修复
+
+- 复核最近 6 次提交：Rust 与 GUI 修复未发现阻断性回归；合并 `1.0.610` 重复发布段。
+- `FileTree` 的 `list_files` 返回值在初始加载、根目录刷新、子目录展开三处统一走数组守卫，避免契约变化或 mock 返回对象/null 时渲染崩溃。
+- 修复 TUI 上下文压缩后把压缩摘要/续行提醒回灌成用户输入的问题：`MessagesSynced` 只回灌真实对话，插话协议包装还原为用户原话。
+- 修复 TUI 上滚看不到压缩前聊天记录的问题：core 在压缩事件中透传被移除的完整 user/assistant 消息，TUI 直接归档，不再依赖尾部逐字比对；4 层管线 snip 折叠也发归档事件。
+
+验证：`cargo fmt --all -- --check`、`cargo clippy -p sinocode-cli --bins --tests -- -D warnings`、`cargo clippy -p sinocode-core --lib -- -D warnings`、`cargo test -p sinocode-cli --bin sinocode tui::`、`cargo test -p sinocode-core --lib context::tests::test_compact_pipeline_reports_removed_display_messages`、`pwsh ./scripts/check-wiring.ps1`、`cargo metadata --locked --format-version 1`、`cd gui && npm run typecheck && npm run test` 均通过。
+
 ## [1.0.610] — 2026-11-30
 
 ### 修复：21 点后工作会话的重复总结、工具参数失败与目标状态丢失
@@ -13,8 +24,6 @@
 
 验证：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test -p sinocode-core --lib`（2593 passed）、`cargo test -p sinocode-tools --lib`（790 passed / 1 ignored）、`mcp_conformance`、`check-wiring.ps1`（139/139）、`cargo metadata --locked`、GUI `npm run typecheck` / `npm run test`（621 passed）/ `npm run test:e2e`（7 passed）均通过。
 
-
-## [1.0.610] — 2026-11-30
 
 ### 复核 21 点后会话：修复批次参数哨兵、路径别名 schema 与目标状态恢复
 

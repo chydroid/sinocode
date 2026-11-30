@@ -492,8 +492,8 @@ impl AgentLoop {
         let result = self.run_inner(user_message).await;
 
         if let (Some(tx), Ok((_, messages))) = (sync_tx.as_ref(), &result) {
-            // archived 由前端按 CompactionPerformed 事件自行累积（core 只发截断
-            // 快照，不重复搬运整份历史）；这里留空不影响历史替换语义。
+            // 压缩归档由 core 在 CompactionPerformed 事件里直接透传；这里
+            // 不再重复搬运，避免 TUI 与 GUI/headless 同时收到两份归档。
             let _ = tx.try_send(AgentStreamEvent::MessagesSynced {
                 messages: messages.clone(),
                 archived: Vec::new(),

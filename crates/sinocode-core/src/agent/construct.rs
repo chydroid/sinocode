@@ -207,6 +207,7 @@ impl AgentLoop {
             entry_tree: crate::session_tree::RuntimeEntryTree::default(),
             task_event_sink: None,
             current_task_id: None,
+            last_verification_failed: false,
             last_emitted_task_phase: std::sync::Mutex::new(None),
             initial_images: Vec::new(),
             tools,

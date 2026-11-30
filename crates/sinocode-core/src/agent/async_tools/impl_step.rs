@@ -1913,6 +1913,10 @@ impl AgentLoop {
     pub(crate) async fn step_compact_with(&mut self, directives: &str) -> CoreResult<()> {
         trace!("步骤: 压缩上下文");
 
+        // 压缩前的权威历史快照：常规摘要路径递归调用 auto_compact 时也会
+        // 重建 self.messages，必须在最外层保留一次，供 UI 原样上滚归档。
+        let messages_before_compaction = self.messages.clone();
+
         // PreCompact hook：在压缩开始前触发。引擎归一 B5：PreCompact 声明为
         // Gate（hooks/mod.rs default_mode），此前这里只 execute_hooks 丢弃结果，
         // deny 形同虚设。现在真正执行判定：被拒则跳过压缩、发一条可读提示，并
@@ -2236,6 +2240,9 @@ impl AgentLoop {
                 messages_after,
                 summary: self.context.compacted_summary.clone(),
                 source: source_msgs,
+                archived: crate::agent::CompactionArchivedMsg::from_displayable(
+                    &messages_before_compaction,
+                ),
             })
             .await;
 

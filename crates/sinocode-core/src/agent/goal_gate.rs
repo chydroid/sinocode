@@ -616,6 +616,19 @@ impl AgentLoop {
                     }
                 }
 
+                // 检查 3: 最近一次验证类命令是否失败。
+                // run_command 的非 0 退出码只在输出文本里，不体现在 success 上；
+                // 没有这条检查，模型可以在 `cargo test` FAILED 之后直接写总结并以
+                // Completed 收尾（2026-11-30 09:38 会话实证：113 轮、宣称完成但
+                // 目标测试仍红）。
+                if self.last_verification_failed {
+                    should_block = true;
+                    block_reason.push_str(
+                        "最近一次构建/测试/检查命令以非 0 退出码结束，验证尚未通过。\
+                         请先按命令输出修复失败项并重跑通过，不要只改测试文案或宣称完成。",
+                    );
+                }
+
                 // ── v1.0.478 / 2026-10-23：防复读但仍保护未完成长任务 ──
                 // v1.0.478 曾改为「同一用户轮次最多拦截一次」，实测（2026-10-16
                 // 20:26）能避免模型输出 10 份重复总结。但一次性闩锁在长用户轮次
@@ -680,6 +693,23 @@ impl AgentLoop {
                         （构建成功≠产物可用：入口文件/路径/依赖缺失时，产物可能一运行就崩溃退出）\n\
                      确有未完成的工作，请继续用工具执行。\n\
                      完成全部工作并验证后，再输出最终总结。"
+                        .to_string(),
+                );
+            }
+
+            // 弱完成信号同样要过「最近一次验证是否通过」这一关。
+            // 与强信号分支不同，这里没有 todo 覆盖率等其它拦截原因，单独处理。
+            if self.last_verification_failed {
+                if self.gate_block_repeat_without_progress() {
+                    warn!("Goal Gate：验证失败拦截后无新工具工作，强制放行以避免重复总结");
+                    return GoalGateVerdict::Completed;
+                }
+                self.record_summary_gate_block();
+                warn!("Goal Gate：最近一次验证命令失败，拦截弱完成信号");
+                return GoalGateVerdict::NeedsMoreWork(
+                    "你输出了完成信号，但最近一次构建/测试/检查命令以非 0 退出码结束。\n\
+                     请先查看该命令输出、修复失败项并重跑通过，再输出最终总结；\
+                     确实无法通过的，请在总结里明说未通过的原因与残留问题。"
                         .to_string(),
                 );
             }

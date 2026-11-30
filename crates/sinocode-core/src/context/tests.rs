@@ -2154,6 +2154,39 @@ fn test_compact_pipeline_all_layers() {
 }
 
 #[test]
+fn test_compact_pipeline_reports_removed_display_messages() {
+    let budget = TokenBudget {
+        max_messages: 6,
+        keep_recent_count: 2,
+        ..Default::default()
+    };
+    let mut ctx = ContextManager::new(budget, 100);
+
+    let mut messages: Vec<ChatMessage> = (0..5)
+        .flat_map(|i| {
+            vec![
+                ChatMessage::user(format!("旧问题 {i}")),
+                ChatMessage::assistant(format!("旧回答 {i}")),
+            ]
+        })
+        .collect();
+    messages.push(ChatMessage::user("最近问题"));
+    messages.push(ChatMessage::assistant("最近回答"));
+    let before = messages.clone();
+
+    let result = ctx.compact_pipeline(&mut messages);
+
+    assert!(result.snip_compacted, "第 2 层应执行消息裁剪");
+    assert_eq!(
+        result.archived.len(),
+        before.len() - 2,
+        "只归档被折叠的中段，不含保留的最近消息"
+    );
+    assert_eq!(result.archived[0].content.as_text(), "旧问题 0");
+    assert!(messages.iter().any(|m| m.content.as_text() == "最近问题"));
+}
+
+#[test]
 fn test_microcompact_tool_output_search_meta_never_compressed() {
     // R35：search 结果带 [FILE_SEARCH_META: 标记，属于结构化输出，
     // 由 TOOL_OUTPUT_SKIP_MARKERS 保护，永不压缩（旧策略1曾按行压缩）。

@@ -6357,15 +6357,12 @@ async fn interject_chord_is_consumed_by_the_real_engine() {
     assert!(idx > 0, "插话注入点应在工具边界之后，而非历史开头");
     assert!(steer_queue.lock().unwrap().is_empty(), "队列应被取空");
 
-    // 注入消息是给模型的协议包装 + 引擎注入标记（展示层据此跳过、再用
-    // parse_injected_message 还原原话）；不能是普通 user 消息
-    let injected = &msgs[idx];
-    assert!(
-        sinocode_core::agent::is_agent_injected_user_message(injected),
-        "插话注入消息必须带引擎注入标记，否则展示层会当成用户原话渲染"
+    // TUI 适配层把插话还原成用户原话：它确实是用户说的，不是压缩摘要/守卫
+    // 提醒；后者才必须保留 agent-injected 标记并被过滤。
+    assert_eq!(
+        msgs[idx].content.as_text(),
+        "改成读 notes.txt 再总结",
+        "插话必须还原成用户原话，供展示层保留"
     );
-    let parsed = sinocode_core::soft_interrupt::parse_injected_message(&injected.content.as_text())
-        .expect("必须能还原成用户原话");
-    assert_eq!(parsed, vec!["改成读 notes.txt 再总结".to_string()]);
     sinocode_core::soft_interrupt::clear_session(&sid);
 }

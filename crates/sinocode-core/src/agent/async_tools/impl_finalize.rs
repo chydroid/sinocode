@@ -329,6 +329,10 @@ impl AgentLoop {
                     .apply_tool_result_hooks(tool_name, args, exec_result)
                     .await;
 
+                // 验证类命令的成败要单独记账：run_command 非 0 退出码仍是
+                // success=true，Goal Gate 收尾时靠这份记录拦住「测试失败却宣称完成」。
+                self.record_verification_outcome(tool_name, args, &exec_result);
+
                 let success = exec_result.success;
                 let error_msg = exec_result.error.clone();
                 let error_code = exec_result.error_code.clone();
@@ -545,6 +549,43 @@ impl AgentLoop {
         true
     }
 
+    /// 记录「验证类命令」的最近成败，供 Goal Gate 收尾门禁使用。
+    ///
+    /// `run_command` 即使退出码非 0 也返回 `success = true`（退出码在结构化
+    /// 契约的 `exit_code` 里），所以不能只看 `exec_result.success`。只对
+    /// 构建/测试/lint 命令记账：`rg` 无匹配返回 1 属正常语义，记成失败会让
+    /// 正常收尾被拦。
+    pub(crate) fn record_verification_outcome(
+        &mut self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        exec_result: &ToolExecutionResult,
+    ) {
+        if tool_name != "run_command" {
+            return;
+        }
+        let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
+            return;
+        };
+        if !crate::agent::heuristics::is_verification_command(command) {
+            return;
+        }
+        let exit_ok = exec_result
+            .details
+            .as_ref()
+            .and_then(|d| d.get("exit_code"))
+            .and_then(|v| v.as_i64())
+            .map(|code| code == 0)
+            .unwrap_or(exec_result.success);
+        self.last_verification_failed = !exit_ok;
+        if !exit_ok {
+            warn!(
+                "验证命令失败（退出码非 0），收尾门禁将要求重跑通过: {}",
+                command
+            );
+        }
+    }
+
     /// 统一记账（成功 / 失败都走这里）。
     ///
     /// 涵盖：断路器、连续失败计数、防幻觉失速、失败方案、写成功/失败熔断表、
@@ -712,6 +753,18 @@ impl AgentLoop {
             );
         }
 
+        // edit_file 的 0 匹配诊断本身已带「最接近位置 + 差异行 + 可直接使用的
+        // old_str」（见 write_edit.rs），再整文件回读只会用无关头部把上下文灌满、
+        // 反而盖住关键差异（2026-11-30 会话实证：每次锚点失败都自动回读 2000 行）。
+        // 已有定位证据时直接返回诊断，让模型基于那几行改锚点。
+        if error_msg.contains("最接近位置") || error_msg.contains("可直接使用的 old_str")
+        {
+            return format!(
+                "编辑失败: {error_msg}\n\n提示: 上面已给出最接近位置与可直接使用的 old_str，\
+                 请直接基于该片段修正，不要整文件重读后再猜测。"
+            );
+        }
+
         // 复用 extract_affected_files 提取受影响的第一个文件
         let file_path = Self::extract_affected_files(tool_name, args, &self.project_root)
             .into_iter()
@@ -782,8 +835,27 @@ impl AgentLoop {
         let mut result_content = if success {
             raw_content
         } else {
-            self.build_tool_failure_content(tool_name, args, error_msg.unwrap_or("未知错误"))
-                .await
+            let base = self
+                .build_tool_failure_content(tool_name, args, error_msg.unwrap_or("未知错误"))
+                .await;
+            // 失败时工具常已带回真实 stdout/stderr（最典型的是 run_command 的
+            // "命令退出码: N / [stderr]"），而 build_tool_failure_content 只拿到
+            // error_msg，会把这些证据整段丢掉，模型只剩「建议: 未知错误」可看，
+            // 于是反复重跑同一条命令（2026-11-30 会话实证）。这里把原始输出补回。
+            let raw = raw_content.trim();
+            if raw.is_empty() || base.contains(raw) {
+                base
+            } else {
+                let capped: String = raw.chars().take(4000).collect();
+                format!(
+                    "{base}\n\n[工具原始输出（失败时证据，先看这里再改）]\n{capped}{}",
+                    if raw.chars().count() > 4000 {
+                        "\n...[已截断，完整输出见工具结果详情页]"
+                    } else {
+                        ""
+                    }
+                )
+            }
         };
 
         // v1.0.463 跨迭代「轮询去重」：`read_tool_result` 反复读取同一个

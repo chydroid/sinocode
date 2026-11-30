@@ -382,11 +382,12 @@ fn status_bar_cells(app: &App) -> Vec<BarCell> {
     // 版本作为可剥离的 hint：窄屏先丢版本，再丢整格。
     let brand_text = " SinoCode".to_string();
     let brand_hint = format!(" v{}", env!("CARGO_PKG_VERSION"));
-    // 模式格内嵌 Ctrl+P:Plan 切换提示（用户要求）：模式值保留原色（Plan 紫 / Code 绿），
-    // 切换键提示段用 faint（与普通文字一致，不再继承模式色）。提示文案取自生效
-    // 键位表（`TuiAction::TogglePlan` 首选绑定），无绑定时只报模式值不报提示。
+    // 模式格内嵌 Ctrl+P切换 提示（用户要求）：模式值保留原色（Plan 紫 / Code 绿），
+    // 切换键提示段用 faint（与普通文字一致，不再继承模式色），提示前留一个空格
+    // 与模式值分开。提示文案取自生效键位表（`TuiAction::TogglePlan` 首选绑定），
+    // 无绑定时只报模式值不报提示。
     let plan_key_hint = primary_label(app, keymap::TuiAction::TogglePlan)
-        .map(|k| format!("{k}:Plan"))
+        .map(|k| format!(" {k}切换"))
         .unwrap_or_default();
     let mode_color = if app.plan_mode {
         Color::Magenta
@@ -394,7 +395,8 @@ fn status_bar_cells(app: &App) -> Vec<BarCell> {
         Color::Green
     };
     // 权限值与切换提示拆两段：值用权限色（full 红 / relaxed 深绿 / recommended 深黄 /
-    // strict 灰），提示段 ` Shift+Tab切换` 用 faint（与普通文字一致，不再被权限色带色）。
+    // strict 灰），提示段 ` Shift+Tab切换` 用 faint（与普通文字一致，不再被权限色带色），
+    // 提示前留一个空格与权限值分开。
     let perm_mode = app.config.agent.permission_mode.as_str();
     let perm_value = perm_mode.to_ascii_uppercase();
     let perm_style = permission_style(perm_mode, faint, app.theme);
@@ -415,12 +417,12 @@ fn status_bar_cells(app: &App) -> Vec<BarCell> {
             Style::default().fg(Color::Yellow),
             9,
         ),
-        // 模式值（mode_color）+ 内嵌 Ctrl+P:Plan 提示（faint）
+        // 模式值（mode_color）+ 内嵌 Ctrl+P切换 提示（faint）
         mode_cell,
         // 权限值（权限色）+ 内嵌 Shift+Tab切换 提示（faint）。
         // 状态段（就绪/推理中/等待审批等）已按用户要求移到最右侧，见 status_cell。
         BarCell::new(perm_value.to_string(), perm_style, 12)
-            .with_hint("Shift+Tab切换".to_string(), faint),
+            .with_hint(" Shift+Tab切换".to_string(), faint),
     ]
 }
 
@@ -1679,7 +1681,7 @@ pub(super) fn focused_bar_text(app: &App) -> String {
 /// 状态栏右段的键位表入口。它紧邻最右侧状态段左侧，优先级高于权限与项目，
 /// 但低于状态段（等待审批时状态必须可见）。
 ///
-/// `Ctrl+P:Plan` 与权限切换键都已内嵌进左段对应格，这里不再重复。
+/// `Ctrl+P切换` 与权限切换键都已内嵌进左段对应格，这里不再重复。
 fn key_hint_segs(_app: &App) -> Vec<String> {
     vec!["/hotkeys 键位".to_string()]
 }

@@ -1059,16 +1059,25 @@ fn status_bar_drops_decor_before_context_on_medium_width() {
     let mut a = app();
     a.project_dir = std::path::PathBuf::from("/work/demo-proj");
     a.git_branch = Some("main".to_string());
-    let bar = status_bar_drawn(&a, 100);
-    assert!(bar.contains("demo-proj"), "100 列应保住项目名: {bar}");
-    // 分支已按用户要求从状态栏移除：即使设置 git_branch 也不该出现 `⎇main`。
-    assert!(!bar.contains("⎇main"), "分支不该出现在状态栏: {bar}");
-    assert!(bar.contains("就绪"), "状态永不让位: {bar}");
+    let bar_spaces = status_bar_drawn_with_spaces(&a, 100);
     assert!(
-        bar.contains("RECOMMENDEDShift+Tab切换"),
-        "权限永不让位: {bar}"
+        bar_spaces.contains("demo-proj"),
+        "100 列应保住项目名: {bar_spaces}"
     );
-    assert!(bar.contains("/hotkeys键位"), "键位表入口应保住: {bar}");
+    // 分支已按用户要求从状态栏移除：即使设置 git_branch 也不该出现 `⎇main`。
+    assert!(
+        !bar_spaces.contains("⎇main"),
+        "分支不该出现在状态栏: {bar_spaces}"
+    );
+    assert!(bar_spaces.contains("就绪"), "状态永不让位: {bar_spaces}");
+    assert!(
+        bar_spaces.contains("RECOMMENDED Shift+Tab切换"),
+        "权限永不让位: {bar_spaces}"
+    );
+    assert!(
+        bar_spaces.contains("/hotkeys 键位"),
+        "键位表入口应保住: {bar_spaces}"
+    );
 }
 
 #[test]
@@ -1743,6 +1752,35 @@ fn status_bar_drawn(app: &App, width: u16) -> String {
     squeezed(&row)
 }
 
+fn status_bar_drawn_with_spaces(app: &App, width: u16) -> String {
+    use super::component::Component;
+    use super::render::StatusBar;
+    let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
+    terminal
+        .draw(|f| StatusBar.render(f, Rect::new(0, 0, width, 1), app))
+        .unwrap();
+    let buf = terminal.backend().buffer().clone();
+    let row: String = (0..width).map(|x| buf[(x, 0)].symbol()).collect();
+    squeeze_width_spaces(&row)
+}
+
+fn squeeze_width_spaces(row: &str) -> String {
+    // CJK 在 TestBackend 占两格：第二格是不可见续格；空格断言需保留真实 ASCII 空格，
+    // 同时丢弃紧跟宽字符的续格空格，避免把“切换”读成“切 换”。
+    let mut out = String::new();
+    let mut prev_wide = false;
+    for ch in row.chars() {
+        let wide = UnicodeWidthChar::width(ch).unwrap_or(0) >= 2;
+        if ch == ' ' && prev_wide {
+            prev_wide = false;
+            continue;
+        }
+        out.push(ch);
+        prev_wide = wide;
+    }
+    out
+}
+
 // ═══ 状态栏联动（§9.17 边界①收口：条上写的必须就是按了生效的）═══
 // 状态栏由顶栏与底栏合并而来：左段运行态（品牌/模型/模式/状态/权限），
 // 右段可操作提示（切换键 + /hotkeys 入口），分支与项目为可丢次要段。
@@ -1754,27 +1792,44 @@ fn status_bar_text_merges_title_and_shortcut_rows() {
     // App 启动即 Editing（§9.14 的老坑）：三态逐个显式设置
     a.input_mode = InputMode::Normal;
     let bar = status_bar_drawn(&a, 160);
+    let bar_spaces = status_bar_drawn_with_spaces(&a, 160);
     assert!(bar.contains("SinoCodev"), "品牌+版本应合并为一格: {bar}");
     assert!(bar.contains("fake-model"), "模型名应可见: {bar}");
     assert!(
-        bar.contains("CodeCtrl+P:Plan"),
-        "模式格应内嵌 Ctrl+P:Plan 切换提示: {bar}"
+        bar_spaces.contains("Code Ctrl+P切换"),
+        "模式格应内嵌 Ctrl+P 切换提示: {bar_spaces}"
     );
     assert!(
-        bar.contains("RECOMMENDEDShift+Tab切换"),
-        "权限值与切换提示应内嵌在左段: {bar}"
+        bar_spaces.contains("RECOMMENDED Shift+Tab切换"),
+        "权限值与切换提示应内嵌在左段: {bar_spaces}"
     );
-    assert!(bar.contains("/hotkeys键位"), "键位入口应在最右: {bar}");
+    assert!(
+        squeezed(&bar_spaces).contains("/hotkeys键位"),
+        "键位入口应在最右: {bar_spaces}"
+    );
     // 权限值只写一遍：合并前顶栏报模式、底栏报权限，各自独立；合并后同一行，
     // 不许出现两次「权限:」
-    assert_eq!(bar.matches("RECOMMENDEDShift+Tab切换").count(), 1, "{bar}");
+    assert_eq!(
+        bar_spaces.matches("RECOMMENDED Shift+Tab切换").count(),
+        1,
+        "{bar_spaces}"
+    );
 
     // 编辑态同一条：键位串不再上下各写一遍（权限值与键位提示都在同一行）
     a.input_mode = InputMode::Editing;
-    let editing = status_bar_drawn(&a, 160);
-    assert!(editing.contains("RECOMMENDEDShift+Tab切换"), "{editing}");
-    assert!(editing.contains("/hotkeys键位"), "{editing}");
-    assert!(editing.contains("CodeCtrl+P:Plan"), "{editing}");
+    let editing_spaces = status_bar_drawn_with_spaces(&a, 160);
+    assert!(
+        editing_spaces.contains("RECOMMENDED Shift+Tab切换"),
+        "{editing_spaces}"
+    );
+    assert!(
+        squeezed(&editing_spaces).contains("/hotkeys键位"),
+        "{editing_spaces}"
+    );
+    assert!(
+        editing_spaces.contains("Code Ctrl+P切换"),
+        "{editing_spaces}"
+    );
 }
 
 #[test]
@@ -1819,10 +1874,10 @@ fn status_bar_reports_live_permission_mode() {
     // 状态栏读的是生效值：热切换后立刻反映，不是启动快照
     for mode in ["strict", "recommended", "relaxed", "full"] {
         a.set_permission_mode(mode);
-        let bar = status_bar_drawn(&a, 160);
+        let bar_spaces = status_bar_drawn_with_spaces(&a, 160);
         assert!(
-            bar.contains(&format!("{}Shift+Tab切换", mode.to_uppercase())),
-            "{bar}"
+            bar_spaces.contains(&format!("{} Shift+Tab切换", mode.to_uppercase())),
+            "{bar_spaces}"
         );
     }
 }
@@ -1835,10 +1890,16 @@ fn status_bar_rerenders_rebound_cycle_key() {
         .apply_overrides(r#"{"cycle_permission": ["ctrl+e"]}"#, "测试");
     a.keymap.detect_conflicts();
 
-    let bar = status_bar_drawn(&a, 160);
+    let bar_spaces = status_bar_drawn_with_spaces(&a, 160);
     // 权限切换提示已是左段固定文案，不再随键位重绑变化、也不在右段重复。
-    assert!(!bar.contains("Ctrl+E:切换"), "{bar}");
-    assert!(bar.contains("RECOMMENDEDShift+Tab切换"), "{bar}");
+    assert!(
+        !squeezed(&bar_spaces).contains("Ctrl+E:切换"),
+        "{bar_spaces}"
+    );
+    assert!(
+        bar_spaces.contains("RECOMMENDED Shift+Tab切换"),
+        "{bar_spaces}"
+    );
 }
 
 #[test]
@@ -1851,11 +1912,20 @@ fn status_bar_omits_cycle_key_removed_by_conflict() {
         .apply_overrides(r#"{"clear_screen": ["shift+tab"]}"#, "测试");
     a.keymap.detect_conflicts();
 
-    let bar = status_bar_drawn(&a, 160);
-    assert!(!bar.contains("Shift+Tab:切换"), "{bar}");
-    assert!(!bar.contains(":切换"), "{bar}");
-    assert!(bar.contains("RECOMMENDEDShift+Tab切换"), "{bar}");
-    assert!(bar.contains("/hotkeys键位"), "{bar}");
+    let bar_spaces = status_bar_drawn_with_spaces(&a, 160);
+    assert!(
+        !squeezed(&bar_spaces).contains("Shift+Tab:切换"),
+        "{bar_spaces}"
+    );
+    assert!(!squeezed(&bar_spaces).contains(":切换"), "{bar_spaces}");
+    assert!(
+        bar_spaces.contains("RECOMMENDED Shift+Tab切换"),
+        "{bar_spaces}"
+    );
+    assert!(
+        squeezed(&bar_spaces).contains("/hotkeys键位"),
+        "{bar_spaces}"
+    );
 }
 
 #[test]
@@ -1927,8 +1997,9 @@ fn input_box_drops_duplicated_key_hint_wall() {
     );
     let (wide, _) = render(&mut a, 160, 24);
     let wide_all = squeezed(&wide.join("\n"));
+    let wide_spaces: String = wide.iter().map(|line| squeeze_width_spaces(line)).collect();
     assert!(
-        wide_all.contains("RECOMMENDEDShift+Tab切换"),
+        wide_spaces.contains("RECOMMENDED Shift+Tab切换"),
         "160 列权限完整显示: {wide:?}"
     );
     assert!(

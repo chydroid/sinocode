@@ -1098,6 +1098,37 @@ pub(super) fn estimate_task_complexity(description: &str) -> TaskComplexity {
     }
 }
 
+/// 是否是「验证类」命令：构建 / 测试 / lint / 类型检查。
+///
+/// 只用于 Goal Gate 的收尾门禁记账（`last_verification_failed`）。刻意**不**
+/// 收录 `grep`/`rg`/`git status` 这类探索命令：`rg` 无匹配返回 1 是正常语义，
+/// 把它记成"验证失败"会让模型在正常收尾时被无谓拦截。
+///
+/// 2026-11-30 会话实证：`cargo test` 已 FAILED，模型仍输出"已完成"总结并以
+/// Completed 结束；失败退出码只存在于命令输出里，没有任何收尾门禁读取它。
+pub(super) fn is_verification_command(command: &str) -> bool {
+    let lower = command.to_lowercase();
+    const NEEDLES: &[&str] = &[
+        "cargo test",
+        "cargo check",
+        "cargo clippy",
+        "cargo build",
+        "npm test",
+        "npm run test",
+        "npm run typecheck",
+        "npm run lint",
+        "npx tsc",
+        "vitest",
+        "playwright test",
+        "pytest",
+        "go test",
+        "dotnet test",
+        "mvn test",
+        "gradle test",
+    ];
+    NEEDLES.iter().any(|needle| lower.contains(needle))
+}
+
 /// 是否为「验证/复核型」任务：用户要求确认已写代码是否正确、有无问题。
 ///
 /// 这类任务有天然的完成边界（把改动文件各看一眼 + 跑一次编译/类型检查），

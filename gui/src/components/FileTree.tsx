@@ -41,6 +41,9 @@ import {
 } from "react-icons/fi";
 import type { FileEntry, AppConfig } from "../types";
 
+const normalizeFileEntries = (value: unknown): FileEntry[] =>
+  Array.isArray(value) ? (value as FileEntry[]) : [];
+
 // 根据文件扩展名/文件名获取彩色图标
 // 按文件类型分配鲜明颜色，便于在文件树中快速识别
 function getFileIcon(filename: string) {
@@ -474,9 +477,9 @@ export default function FileTree() {
 
   // 加载根目录文件列表
   const loadRootFiles = useCallback(async (path: string) => {
-    const entries = await invoke<FileEntry[]>("list_files", { path });
+    const entries = normalizeFileEntries(await invoke("list_files", { path }));
     // 类型守卫：后端契约变化或 mock 返回 null/对象时 setFiles 后 map 会崩
-    setFiles(Array.isArray(entries) ? entries : []);
+    setFiles(entries);
   }, []);
 
   // 刷新整棵树：根目录 + 所有已展开目录
@@ -490,7 +493,7 @@ export default function FileTree() {
       const dirs = Array.from(expandedDirsRef.current);
       const results = await Promise.allSettled(
         dirs.map(async (dir) => {
-          const entries = await invoke<FileEntry[]>("list_files", { path: dir });
+          const entries = normalizeFileEntries(await invoke("list_files", { path: dir }));
           return { dir, entries } as { dir: string; entries: FileEntry[] };
         })
       );
@@ -519,7 +522,7 @@ export default function FileTree() {
     setDirChildren(new Map());
     (async () => {
       try {
-        const entries = await invoke<FileEntry[]>("list_files", { path: rootPath });
+        const entries = normalizeFileEntries(await invoke("list_files", { path: rootPath }));
         if (!cancelled) setFiles(entries);
       } catch (e) {
         if (!cancelled) {
@@ -596,7 +599,7 @@ export default function FileTree() {
       // 展开时加载子目录内容
       if (!isExpanded && !dirChildrenRef.current.has(path)) {
         try {
-          const entries = await invoke<FileEntry[]>("list_files", { path });
+          const entries = normalizeFileEntries(await invoke("list_files", { path }));
           setDirChildren((prev) => {
             const next = new Map(prev);
             next.set(path, entries);

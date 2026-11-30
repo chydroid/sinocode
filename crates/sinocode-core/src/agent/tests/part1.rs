@@ -6444,3 +6444,69 @@ async fn test_route_branch_injects_extended_thinking_from_actual_provider() {
         "路由分支（GUI/TUI 生产主路径）必须注入用户开启的 extended_thinking"
     );
 }
+
+// ── 验证失败后不得宣称完成（2026-11-30 09:38 会话回归） ──
+
+#[test]
+fn verification_command_classifier_covers_build_test_lint_only() {
+    use crate::agent::heuristics::is_verification_command;
+    for cmd in [
+        "cargo test -p sinocode-cli --bin sinocode foo",
+        "cargo check --workspace",
+        "cargo clippy --all-targets",
+        "npm test -- --run",
+        "npx playwright test",
+        "pytest -q",
+    ] {
+        assert!(is_verification_command(cmd), "应识别为验证命令: {cmd}");
+    }
+    // 探索类命令无匹配返回 1 是正常语义，不能算验证失败。
+    for cmd in [
+        "rg -n 'foo' crates",
+        "git status --short",
+        "git diff --stat",
+        "cat README.md",
+    ] {
+        assert!(!is_verification_command(cmd), "不应识别为验证命令: {cmd}");
+    }
+}
+
+#[tokio::test]
+async fn test_goal_gate_blocks_completion_after_failed_verification() {
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 50;
+    agent.last_verification_failed = true;
+    // 强总结信号也不能绕过「验证还没通过」这一关。
+    let verdict = agent
+        .goal_gate_check(
+            "<summary-start>\n已完成状态栏空格调整，相关改动都已验证通过。\n</summary-end>",
+        )
+        .await;
+    match verdict {
+        GoalGateVerdict::NeedsMoreWork(hint) => {
+            assert!(
+                hint.contains("非 0") && hint.contains("重跑"),
+                "拦截提示应明确指出验证失败并要求重跑: {hint}"
+            );
+        }
+        other => panic!("最近一次验证失败时必须拦截完成，得到 {:?}", other),
+    }
+}
+
+#[tokio::test]
+async fn test_goal_gate_allows_completion_after_successful_verification() {
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 50;
+    // 默认 last_verification_failed = false：验证通过/无需验证的正常收尾不被拦。
+    agent.last_verification_failed = false;
+    let verdict = agent
+        .goal_gate_check("<summary-start>\n已完成状态栏空格调整，测试已全部通过。\n</summary-end>")
+        .await;
+    assert!(
+        matches!(verdict, GoalGateVerdict::Completed),
+        "验证通过时不应被新门禁误拦: {:?}",
+        verdict
+    );
+}
