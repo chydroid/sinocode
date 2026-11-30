@@ -1489,6 +1489,14 @@ error: could not compile `sinocode-core` (lib) due to 2 previous errors
         std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
         std::fs::create_dir_all(root.join("gui/src/components")).unwrap();
         std::fs::write(root.join("gui/package.json"), "{\"name\":\"gui\"}").unwrap();
+        // 必须先写出目标文件：本机 npm 缓存里有 prettier 时 npx 会真的执行格式化，
+        // 对不存在的文件报 "No files matching the pattern"，把「formatter 缺失应跳过」
+        // 的断言变成环境依赖型 flaky（发布前 npm ci 后稳定失败）。
+        std::fs::write(
+            root.join("gui/src/components/Lonely.tsx"),
+            "const lonely = 1;\n",
+        )
+        .unwrap();
 
         let result = format_code(root, "gui/src/components/Lonely.tsx").await;
         assert!(
