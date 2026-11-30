@@ -67,6 +67,13 @@ tool 消息 117 条、工具调用 117 次）。可检索转写：`%TEMP%\openco
 5. **C1（本任务的真实根因）**：测试断言 `/hotkeys键位` 改为 `/hotkeys 键位`；
    移除 render.rs 里为"让空格显形"而误加的 ` mode_text` 前导空格（空格由 hint 段提供）。
    - `crates/sinocode-cli/src/tui/render.rs`、`render_tests.rs`
+6. **附带修复（复核时发现的既有失败）**：`test_write_file_missing_content_error_teaches_correct_shape`
+   稳定失败——`normalize_write_file_args` 对任何缺 `content` 的对象都注入 `content: ""`，
+   连 `{"file_path","intent"}` 也被静默建成空文件，使 schema 的 `required: [content]`
+   与 v1.0.511 的「正确形态」教学文案同时失效。按 CHANGELOG v1.0.610 记录的意图
+   （「只传了 file_path 才推断空文件」）收窄：夹带未知字段时交回 schema 报错教学。
+   - `crates/sinocode-tools/src/executor/list_grep.rs:838`
+   - 回归断言 `crates/sinocode-tools/src/executor/tests/part3.rs`
 
 ## 4. 验证
 

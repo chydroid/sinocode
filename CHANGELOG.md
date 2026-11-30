@@ -1,3 +1,18 @@
+## [1.0.612] — 2026-11-30
+
+### 修复：验证失败仍宣称完成、工具失败丢失证据、write_file 参数教学失效
+
+证据：`C:\Users\CY\.sinocode\sessions\session_202611300938284540000.jsonl`（09:38 起，113 轮推理 / 117 次工具调用；末态 `Completed`，但目标测试 `status_bar_drops_decor_before_context_on_medium_width` 仍 FAILED）。完整分类与证据见 `docs/session-analysis-2026-11-30.md`。
+
+- **Goal Gate 验证门禁**：`AgentLoop` 新增 `last_verification_failed`，从 `ToolExecutionResult.details.exit_code` 读取真实退出码（`run_command` 非 0 退出仍返回 success=true，旧门禁读不到）。只对 `cargo test/check/clippy/build`、`npm test`、`pytest` 等构建/测试/lint 命令记账，`rg` 无匹配返回 1 不误判；强/弱两条完成分支在验证失败且未重跑通过时拦截总结，保留「拦截后无新工作」闩锁防复读。
+- **失败回执附上真实证据**：`apply_inline_verify` 把 verify 输出尾部写进 error；`shape_tool_result_content` 失败时附回工具原始 stdout/stderr（截断 4000 字），不再只剩「建议: 未知错误」导致盲试；「内联验证失败」归为 `Persistent` 并给出可操作恢复提示。
+- **命令形态定向提示**：`cargo test --lib`（包只有 bin）、`cargo clean --tests`、`--test <用例名>` 三类高频误用直接给出正确命令形态，省去反复猜错参数。
+- **编辑失败回读降噪**：`edit_file` 已有「最接近位置 + 差异行」诊断时不再整文件自动回读，避免关键差异被无关头部淹没。
+- **状态栏任务收口**：测试断言改为保留真实 ASCII 空格（`/hotkeys 键位`），移除上一会话误加的 `mode_text` 前导空格；15 个状态栏测试全绿。
+- **既有失败修复**：`normalize_write_file_args` 收窄——空文件推断只适用于纯路径调用；夹带 `intent` 等未知字段时交回 schema 的 `required: [content]` 报错与 v1.0.511「正确形态」教学，`test_write_file_missing_content_error_teaches_correct_shape` 恢复通过。
+
+验证：`cargo fmt --all -- --check`、`cargo clippy -p sinocode-tools/-p sinocode-core/-p sinocode-cli --all-targets -- -D warnings`、`cargo test -p sinocode-cli --bin sinocode`（615 passed）、`cargo test -p sinocode-core --lib`（2600 passed）、`cargo test -p sinocode-tools`（全绿）、`mcp_conformance`、`check-wiring.ps1`（139/139）均通过。
+
 ## [1.0.611] — 2026-11-30
 
 ### 复核最近 6 次提交与 TUI 压缩归档修复

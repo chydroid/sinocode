@@ -845,6 +845,23 @@ pub fn normalize_write_file_args(args: &serde_json::Value) -> Option<serde_json:
         .iter()
         .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
         .filter(|s| !s.is_empty());
+    if content.is_none() {
+        // 没有任何正文别名时才走「创建空文件」推断。
+        //
+        // v1.0.511 会话实证（session_202610271017554360000）：模型把想写的内容
+        // 放在 `intent` 里、只传了 file_path。若照样注入 content=""，就会把一次
+        // 明显的参数写错**静默变成空文件覆盖**，schema 的 `required: [content]`
+        // 与带正确形态的教学文案（misc_tools.rs::arg_shape_hint）同时失效。
+        // 这里只在调用里除路径别名/then_run 外没有其它键时推断；夹带未知字段时
+        // 交回 schema 校验，让模型一次看到正确形态并自纠。
+        //
+        // 与 CHANGELOG v1.0.610 记录的意图一致：「只传了 file_path 就调用
+        // write_file」，创建空文件是唯一可无损推断的语义。
+        const HARMLESS_KEYS: [&str; 4] = ["file_path", "path", "file", "then_run"];
+        if obj.keys().any(|k| !HARMLESS_KEYS.contains(&k.as_str())) {
+            return None;
+        }
+    }
     let mut normalized = obj.clone();
     // 会话实证 session_202611292108397500000：模型只传了 file_path 就调用
     // write_file，被核心层前置闸门拦下。创建空文件是唯一可无损推断的语义。

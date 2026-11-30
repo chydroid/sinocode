@@ -2552,6 +2552,10 @@ fn normalize_write_file_is_idempotent_and_safe() {
         Some(""),
         "空内容必须显式写入，不能再让核心层前置闸门拦截"
     );
+    // v1.0.511 事故形态：正文被写进未知字段 intent 时不得静默建空文件，
+    // 必须交回 schema 的 required: [content] 让带正确形态的教学文案生效。
+    let mistaken = serde_json::json!({"file_path": "a.txt", "intent": "新建 TUI 子代理模块"});
+    assert!(super::normalize_write_file_args(&mistaken).is_none());
 }
 
 /// 统一归一入口必须在执行器 schema 校验前修好历史失败形态。
