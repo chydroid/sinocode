@@ -1080,7 +1080,9 @@ impl AgentLoop {
         self.model_recovery_original_model = Some(current_model.clone());
 
         if let Some(ref mut router) = self.router {
-            router.set_user_override(Some(alt_model.clone()));
+            // 自动恢复不是用户显式选择：只写「先试这个模型」，不继承
+            // 豁免冷却/钉住提供商的显式语义（否则恢复候选会打回刚失败的网关）。
+            router.set_auto_recovery_override(Some(alt_model.clone()));
         }
 
         warn!(

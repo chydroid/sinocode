@@ -113,6 +113,7 @@ impl ReplSession {
         let saved_model = self.current_model.clone();
         let saved_tools = self.tools.clone();
         let saved_override = self.router.user_override();
+        let saved_override_explicit = self.router.user_override_is_explicit();
 
         // 4. 应用 Agent 配置
         // 4a. 注入 system 消息
@@ -166,7 +167,10 @@ impl ReplSession {
         // 6. 恢复状态
         self.current_model = saved_model;
         self.tools = saved_tools;
-        self.router.set_user_override(saved_override);
+        // 连同显式语义一起还原：命令临时换的模型撤销后，自动恢复写入的
+        // override 不能因此被当成用户显式选择（会绕过提供商冷却）。
+        self.router
+            .restore_user_override(saved_override, saved_override_explicit);
         // 模型切换时重建过引擎，恢复覆盖值后再重建一次，绑定回原提供商
         if rebuilt {
             self.rebuild_agent_loop();

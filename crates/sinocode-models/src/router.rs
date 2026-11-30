@@ -236,6 +236,17 @@ pub struct ModelRouter {
     /// 最近一次路由决策信息（用于通知用户模型切换）
     last_route_info: Mutex<Option<RouteInfo>>,
 
+    /// `config.user_override` 是否来自**用户显式选择**（聊天框/设置页/启动参数）。
+    ///
+    /// `user_override` 有两个写入方：用户显式选模型，以及
+    /// [`Self::try_model_recovery`] 之外的自动恢复（`AgentLoop` 的顺序链切换）。
+    /// 后者只是「当前先试哪个模型」的运行期状态，不具备「用户明确要求这个
+    /// 提供商」的语义。此前两者共用一个字段，自动恢复因此继承了显式选择的
+    /// 两项特权（豁免提供商冷却 + 钉住路由提供商）：恢复候选一旦落在刚超时
+    /// 冷却的网关上，冷却被绕过、请求再次打到同一个坏网关，再失败再恢复，
+    /// 形成跨轮来回切换（2026-11-30 21:53 会话实证）。
+    user_override_is_explicit: bool,
+
     /// P1-1：各 provider 的动态模型目录缓存（provider 名称 → 缓存条目）
     ///
     /// 用 `Arc<Mutex<..>>` 包裹使 [ModelRouter::clone] 出来的路由器（子代理等）
@@ -262,6 +273,9 @@ impl Clone for ModelRouter {
         }
         cloned.set_router_config(self.config.clone());
         cloned.set_fallback_models(self.fallback_models.clone());
+        // set_router_config 会按 `config.user_override` 是否具体模型推断「显式」，
+        // 无法区分自动恢复写入的值；这里显式复制原始语义。
+        cloned.user_override_is_explicit = self.user_override_is_explicit;
         // P1-1：克隆体共享动态目录缓存（同 providers、同鉴权，缓存可安全复用）
         cloned.catalog_cache = self.catalog_cache.clone();
         cloned
@@ -278,6 +292,7 @@ impl ModelRouter {
             provider_configs: HashMap::new(),
             fallback_models: Vec::new(),
             last_route_info: Mutex::new(None),
+            user_override_is_explicit: false,
             catalog_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -316,12 +331,19 @@ impl ModelRouter {
             .iter()
             .filter(|(name, p)| self.provider_claims_model(name, p, model.as_str()))
             .collect();
+        // 先按「分层优先级 → 名称」排序再前置显式提供商：`providers` 是 HashMap，
+        // 随机遍历顺序会让「多个提供商认领同一裸模型」的故障转移链跨进程/跨实例
+        // 漂移（不同网关的 prompt cache 命名空间彼此独立，每次改派都要冷启动）。
+        // 分层必须与 `route()` 相同，否则 route() 报 A、请求实际落到 B。
+        self.sort_claiming_candidates(&mut candidates, model.as_str());
         // 显式前缀指向的提供商置于候选首位（同 find_provider_for_model 第零轮的
         // 「显式意图优先」）；其余认领裸名的提供商仍留在链里做故障转移。
         if let Some(name) = explicit_provider.as_deref() {
             if let Some(idx) = candidates.iter().position(|(n, _)| n.as_str() == name) {
                 if idx > 0 {
-                    candidates.swap(0, idx);
+                    // rotate 而不是 swap：把显式提供商提到首位的同时，保持其余
+                    // 候选原有的「分层 → 名称」顺序，故障转移链才不会被打乱。
+                    candidates[..=idx].rotate_right(1);
                 }
             }
         }
@@ -329,7 +351,10 @@ impl ModelRouter {
 
         let mut last_err: Option<ModelError> = None;
         for (name, provider) in &candidates {
-            if crate::provider_health::should_skip_provider(name) {
+            // 显式 `provider/model` 指向的提供商即使处于冷却期也必须真触达：
+            // 子代理与父会话同口径，不能把用户的明确选择静默换成别的网关。
+            let pinned = explicit_provider.as_deref() == Some(name.as_str());
+            if !pinned && crate::provider_health::should_skip_provider(name) {
                 tracing::info!("流式推理跳过冷却中的提供商 {}", name);
                 continue;
             }
@@ -382,7 +407,10 @@ impl ModelRouter {
             model,
             self.default_provider
         );
-        for (name, provider) in &self.providers {
+        let mut all_providers: Vec<(&String, &Arc<dyn ModelProvider>)> =
+            self.providers.iter().collect();
+        all_providers.sort_by(|a, b| a.0.cmp(b.0));
+        for (name, provider) in all_providers {
             if crate::provider_health::should_skip_provider(name) {
                 continue;
             }
@@ -447,8 +475,12 @@ impl ModelRouter {
         // 入口解析与 chat_stream_for_model 同口径：provider 不支持流式而回退到这里时，
         // 带 `provider/` 前缀的保存值同样必须剥掉，否则非流式路径仍是硬 404。
         // chat_with_model 自身保持 v1.0.536 口径（它拿到的是已剥前缀的真名，不再二次解释）。
-        if let Some((_, wire)) = self.resolve_direct_call_target(&request.model) {
+        if let Some((provider, wire)) = self.resolve_direct_call_target(&request.model) {
             request.model = wire;
+            if crate::provider_health::should_skip_provider(&provider) {
+                // 显式模型 + 提供商冷却：钉住所选提供商，不静默换模型。
+                return self.chat_with_routed_provider(&provider, request).await;
+            }
         }
         self.chat_with_model(request).await
     }
@@ -536,11 +568,45 @@ impl ModelRouter {
     /// 用户手动指定模型（覆盖自动路由）
     pub fn set_user_override(&mut self, model: Option<String>) {
         self.config.user_override = model;
+        self.user_override_is_explicit = true;
+    }
+
+    /// 写入**自动恢复**的模型覆盖（顺序链在失败后切换候选）。
+    ///
+    /// 与 [`Self::set_user_override`] 的唯一区别是不授予「用户显式选择」的
+    /// 特权：该模型仍受提供商级冷却约束，选路结果也不会被钉住。自动恢复本来
+    /// 就是「这个模型不行，换下一个试试」，若继承显式语义就会绕过冷却、把请求
+    /// 重新打回刚失败的网关，与恢复目的相反。
+    pub fn set_auto_recovery_override(&mut self, model: Option<String>) {
+        self.config.user_override = model;
+        self.user_override_is_explicit = false;
+    }
+
+    /// 还原一次「临时覆盖」之前保存的 override，**连同其显式语义**一起还原。
+    ///
+    /// `/agent` 单次调用与自定义命令会临时把 override 换成命令自带的模型，
+    /// 执行完再还原。旧实现用 [`Self::set_user_override`] 还原，会把「自动恢复
+    /// 写入的模型」重新标记成用户显式选择——此后该模型豁免提供商冷却、并被钉住
+    /// 提供商，等于用一次命令调用悄悄撤销了自动恢复的健康约束（2026-11-30
+    /// 21:53 会话里「换模型也无效、每轮来回切」的同类路径）。
+    ///
+    /// `explicit` 必须取自保存时的 [`Self::user_override_is_explicit`]。
+    pub fn restore_user_override(&mut self, model: Option<String>, explicit: bool) {
+        self.config.user_override = model;
+        self.user_override_is_explicit = explicit;
     }
 
     /// 获取当前的用户模型覆盖设置
     pub fn user_override(&self) -> Option<String> {
         self.config.user_override.clone()
+    }
+
+    /// 当前 `user_override` 是否代表**用户显式选择**（而非自动恢复写入）。
+    ///
+    /// 供上层诊断/提示使用：自动恢复的模型不享受「豁免提供商冷却 + 钉住提供
+    /// 商」两项特权。
+    pub fn user_override_is_explicit(&self) -> bool {
+        self.user_override_is_explicit
     }
 
     /// 设置模型回退链（主模型失败时按顺序尝试）
@@ -555,9 +621,14 @@ impl ModelRouter {
     pub fn set_router_config(&mut self, config: RouterConfig) {
         // 保留现有的 user_override（如果已设置）
         let existing_override = self.config.user_override.take();
+        let existing_explicit = self.user_override_is_explicit;
         self.config = config;
         if existing_override.is_some() {
             self.config.user_override = existing_override;
+            self.user_override_is_explicit = existing_explicit;
+        } else {
+            // 新配置自带的 user_override（配置文件里的选择）按显式选择处理。
+            self.user_override_is_explicit = self.config.user_override.is_some();
         }
     }
 
@@ -582,6 +653,50 @@ impl ModelRouter {
         model: &str,
     ) -> bool {
         provider.is_model_available(model) || self.is_model_known_for(name, model)
+    }
+
+    /// 候选提供商的**分层优先级**：显式登记(0) → 动态目录(1) → 来者不拒(2)。
+    ///
+    /// `route()` 用这套分层挑选承接模型的首选提供商；`chat_with_model` /
+    /// `chat_stream_with_model_fallback` 是同一轮的**第二次**选路，必须用完全
+    /// 相同的规则，否则两处会各自挑到不同网关：route() 报 A、请求实际落到 B，
+    /// 上层再按 B 的响应改「当前模型」，下一轮又从 A 开始——表现就是模型在
+    /// 两个网关之间每轮来回切换（2026-11-30 21:53 会话的另一条同源路径）。
+    fn claim_tier(&self, name: &str, provider: &dyn ModelProvider, model: &str) -> u8 {
+        if provider.is_model_available(model) {
+            let cfg = provider.config();
+            // 目录为空且默认模型不是它 = 「来者不拒」，优先级最低：
+            // 否则一个不填目录的聚合网关会劫持任意模型。
+            if cfg.available_models.is_empty() && cfg.default_model != model {
+                2
+            } else {
+                0
+            }
+        } else if self.is_model_known_for(name, model) {
+            // 静态不可用但动态目录命中 = 仅由 /v1/models 声明
+            1
+        } else {
+            // 调用方已用 provider_claims_model 过滤；走到这里说明不认领，
+            // 排到最后，避免被误当成首选。
+            u8::MAX
+        }
+    }
+
+    /// 按「分层优先级 → 提供商名」排序候选，供所有选路入口共用。
+    ///
+    /// `providers` 是 HashMap，遍历顺序由 RandomState 决定，跨进程/跨实例都不同；
+    /// 只按名称排序只能保证「同一层内」稳定，无法保证「分层」一致——所以排序键
+    /// 必须是 `(层, 名称)`。显式 `provider/model` 指向的提供商由调用方再前置。
+    fn sort_claiming_candidates(
+        &self,
+        candidates: &mut Vec<(&String, &Arc<dyn ModelProvider>)>,
+        model: &str,
+    ) {
+        candidates.sort_by(|a, b| {
+            self.claim_tier(a.0, a.1.as_ref(), model)
+                .cmp(&self.claim_tier(b.0, b.1.as_ref(), model))
+                .then_with(|| a.0.cmp(b.0))
+        });
     }
 
     /// 解析模型值里的显式提供商前缀：`provider/model` → `(provider, model)`。
@@ -628,15 +743,35 @@ impl ModelRouter {
         &self,
         model: &str,
     ) -> Result<(String, String), crate::error::ModelError> {
+        self.find_provider_for_model_with_policy(model, false)
+    }
+
+    /// 查找支持指定模型的提供商，并显式控制是否允许命中冷却期的提供商。
+    ///
+    /// `allow_cooling_provider` 只用于**用户显式选择**的模型：提供商级冷却
+    /// 是自动选路的健康门控，不能反过来否定用户明确指定的模型。否则冷却期间
+    /// 同提供商的任何模型都会被判成「不在任何已注册提供商的可用模型列表中」，
+    /// 用户改选同组另一个模型也无效，随后每轮自动路由按冷却状态来回换候选
+    /// （2026-11-30 会话实测：magpie 冷却后 `magpie/auto/hy4flash` 每轮报
+    /// 「当前不可用」，实际却在 auto/hy4flash 与 OpenRouter 之间反复切换）。
+    ///
+    /// 自动选择链 / 默认路由仍走 [`Self::find_provider_for_model`]（false），
+    /// 保持「冷却期跳过该提供商、换下一个候选」的原有语义。
+    fn find_provider_for_model_with_policy(
+        &self,
+        model: &str,
+        allow_cooling_provider: bool,
+    ) -> Result<(String, String), crate::error::ModelError> {
         // 第零轮（v1.0.536）：显式 `provider/model` 前缀优先——与 chat_with_model
         // 同口径。设置页/顺序链的带前缀模型名是用户的显式意图（AGNES 提供商的
         // agnes-3.0-flash），必须优先于「整串被别的提供商认领」的污染口径，否则
         // AgentLoop 绑定的提供商与 chat 实际路由的提供商分叉。前缀提供商在冷却
-        // 期时不在此轮返回，交由后续轮次与默认兜底（与原有降级语义一致）。
+        // 期时仅自动选路跳过；用户显式选择（allow_cooling_provider）仍在此轮返回。
         if let Some((prefix, bare)) = self.explicit_provider_prefix(model) {
             if let Some(provider) = self.providers.get(prefix) {
                 if self.provider_claims_model(prefix, provider, bare)
-                    && !crate::provider_health::should_skip_provider(prefix)
+                    && (allow_cooling_provider
+                        || !crate::provider_health::should_skip_provider(prefix))
                 {
                     return Ok((prefix.to_string(), bare.to_string()));
                 }
@@ -686,11 +821,36 @@ impl ModelRouter {
             .collect();
         cooling.sort();
         if let Some(name) = cooling.first() {
+            if !allow_cooling_provider {
+                // 自动选路**不能**降级使用冷却中的提供商：chat_with_model 会按
+                // 健康门控跳过它、改由默认提供商兜底，于是 route() 报 A、实际
+                // 请求落到 B，每轮都触发一次「模型已切换」；冷却到期后又切回 A。
+                // 这里如实报「冷却中」，让顺序链换下一个候选（2026-11-30
+                // 21:55–22:08 会话里 magpie 与 OpenRouter 的来回跳即此路径）。
+                let remaining = crate::provider_health::cooldown_remaining(name)
+                    .map(|d| format!("，剩余 {} 秒", d.as_secs()))
+                    .unwrap_or_default();
+                return Err(crate::error::ModelError::ApiError(format!(
+                    "模型 '{}' 的提供商 '{}' 处于冷却期{}",
+                    model, name, remaining
+                )));
+            }
             tracing::warn!(
                 "所有支持模型 '{}' 的 provider 都在冷却期，降级使用 {}",
                 model,
                 name
             );
+            // 降级路径同样不能把 `provider/model` 整串当真名发 API：显式前缀
+            // 归属的提供商认领裸名时，wire 必须是裸名（2026-11-30 会话里
+            // `magpie/auto/hy4flash` 冷却降级后被原样发出 → 404，下一轮归一
+            // 又变回裸名，制造一次真实「模型已切换」）。
+            if let Some((prefix, bare)) = self.explicit_provider_prefix(model) {
+                if let Some(provider) = self.providers.get(prefix) {
+                    if self.provider_claims_model(prefix, provider, bare) {
+                        return Ok((prefix.to_string(), bare.to_string()));
+                    }
+                }
+            }
             return Ok(((*name).clone(), model.to_string()));
         }
         // 第三轮：显式 `provider/model` 形式按前缀精确路由（同轮 1 口径：
@@ -699,6 +859,14 @@ impl ModelRouter {
             let provider = &self.providers[prefix];
             if self.provider_claims_model(prefix, provider, bare_model) {
                 if crate::provider_health::should_skip_provider(prefix) {
+                    if allow_cooling_provider {
+                        tracing::info!(
+                            "显式指定提供商 '{}' 的模型 '{}' 处于冷却期，按用户选择继续使用",
+                            prefix,
+                            bare_model
+                        );
+                        return Ok((prefix.to_string(), bare_model.to_string()));
+                    }
                     tracing::warn!(
                         "显式指定提供商 '{}' 的模型 '{}' 处于冷却期，视为本轮不可用",
                         prefix,
@@ -720,7 +888,8 @@ impl ModelRouter {
             if let Some((prefix, _)) = self.explicit_provider_prefix(model) {
                 if let Some(p) = self.providers.get(prefix) {
                     if self.provider_claims_model(prefix, p, &healed)
-                        && !crate::provider_health::should_skip_provider(prefix)
+                        && (allow_cooling_provider
+                            || !crate::provider_health::should_skip_provider(prefix))
                     {
                         tracing::warn!(
                             "模型值 '{}' 带冗余提供商前缀，已归一为 '{}'",
@@ -740,7 +909,8 @@ impl ModelRouter {
                 .iter()
                 .filter(|(n, p)| {
                     self.provider_claims_model(n, p, &healed)
-                        && !crate::provider_health::should_skip_provider(n)
+                        && (allow_cooling_provider
+                            || !crate::provider_health::should_skip_provider(n))
                 })
                 .map(|(n, _)| n)
                 .collect();
@@ -748,6 +918,16 @@ impl ModelRouter {
             if let Some(name) = claimers.first() {
                 tracing::warn!("模型值 '{}' 带冗余提供商前缀，已归一为 '{}'", model, healed);
                 return Ok(((*name).clone(), healed));
+            }
+        }
+        if let Some((prefix, _)) = self.explicit_provider_prefix(model) {
+            if let Some(remaining) = crate::provider_health::cooldown_remaining(prefix) {
+                return Err(crate::error::ModelError::ApiError(format!(
+                    "模型 '{}' 的提供商 '{}' 处于冷却期（剩余 {} 秒）",
+                    model,
+                    prefix,
+                    remaining.as_secs()
+                )));
             }
         }
         Err(crate::error::ModelError::ApiError(format!(
@@ -766,7 +946,9 @@ impl ModelRouter {
     /// 的 `magpie/…` 式模型名、openrouter 的 `deepseek/deepseek-chat`）返回 `None` 并原样
     /// 发送，保持 v1.0.536「不做二次前缀解释，否则会被同名提供商劫持」的口径。
     fn resolve_direct_call_target(&self, model: &str) -> Option<(String, String)> {
-        let (provider, wire) = self.find_provider_for_model(model).ok()?;
+        // 直连入口拿到的是设置页/子代理的显式模型值，与用户显式选择同口径：
+        // 提供商级冷却不能把「这个模型属于谁」改写成不可用。
+        let (provider, wire) = self.find_provider_for_model_with_policy(model, true).ok()?;
         (wire != model).then_some((provider, wire))
     }
 
@@ -791,7 +973,11 @@ impl ModelRouter {
     pub fn resolve_agent_provider_name(&self) -> Option<String> {
         if let Some(user_model) = self.config.user_override.as_deref() {
             if user_model != AUTO_MODEL_SELECT {
-                if let Ok((name, _)) = self.find_provider_for_model(user_model) {
+                // 与 route() 同口径：只有用户显式选择才豁免冷却；自动恢复写入的
+                // override 仍按健康门控解析，否则 AgentLoop 会绑定到冷却中的网关。
+                if let Ok((name, _)) = self
+                    .find_provider_for_model_with_policy(user_model, self.user_override_is_explicit)
+                {
                     tracing::info!(
                         "AgentLoop 绑定提供商: {}（用户覆盖模型 {}）",
                         name,
@@ -838,7 +1024,16 @@ impl ModelRouter {
             }
 
             // ── 模式 2：用户指定了具体模型 ──
-            match self.find_provider_for_model(user_model) {
+            // 用户显式选择的模型不受提供商级冷却限制：冷却只应影响自动选路，
+            // 不能把「用户选的模型」判成不存在并每轮换候选。
+            //
+            // 但**自动恢复**写入的 override 不是用户选择（见
+            // `user_override_is_explicit`）：它必须照常受冷却约束，否则恢复
+            // 候选正好是刚冷却的提供商时会绕过健康门控、再次打到坏网关，
+            // 失败后再次恢复，形成跨轮来回切换。
+            match self
+                .find_provider_for_model_with_policy(user_model, self.user_override_is_explicit)
+            {
                 Ok(result) => Ok(result),
                 Err(err) => {
                     // 用户指定的模型不在任何提供商的可用列表中。
@@ -1325,8 +1520,87 @@ impl ModelRouter {
 
         tracing::info!("路由推理: 提供商={}, 模型={}", provider_name, request.model);
 
+        // 用户显式选定的模型：必须真正送达 route() 解析出的提供商。
+        // ① 提供商冷却时不能把明确选择改写成默认提供商/自动链（否则用户看到
+        //   「选了 A，实际跑 B」，且改选同组另一模型也无效）；
+        // ② 保存值是 `provider/model` 时，同一裸模型可能被多个提供商认领，
+        //   chat_with_model 会按 HashMap 顺序重新选，导致显式归属被送进另一个
+        //   网关。带前缀的显式选择一律钉住归属。
+        if self.should_pin_routed_provider(&provider_name) {
+            return self
+                .chat_with_routed_provider(&provider_name, request)
+                .await;
+        }
+
         // 使用带回退的聊天请求（主模型失败时按回退链尝试）
         self.chat_with_fallback(request).await
+    }
+
+    /// 当前是否由用户显式选定了具体模型（而非「让AI自行选择」/未指定）。
+    fn has_explicit_user_model(&self) -> bool {
+        // 自动恢复写进来的 override 只是运行期「先试这个」，不是用户意图：
+        // 若按显式处理，恢复结果会被钉住提供商并绕过冷却，见字段注释。
+        self.user_override_is_explicit
+            && self
+                .config
+                .user_override
+                .as_deref()
+                .is_some_and(|model| model != AUTO_MODEL_SELECT)
+    }
+
+    /// 显式选路结果是否必须钉住（不允许 chat_with_model 再按健康状态/哈希顺序改派）。
+    fn should_pin_routed_provider(&self, provider_name: &str) -> bool {
+        if !self.has_explicit_user_model() {
+            return false;
+        }
+        // `route()` 已经因为「用户所选模型确实不存在」回退到自动链时，本次结果
+        // 不是用户的显式选择：继续交给 chat_with_fallback 走完整回退链，保留
+        // 原有的容错能力。只钉住「route() 真正解析出用户所选模型」的情形。
+        if self
+            .get_last_route_info()
+            .is_some_and(|info| info.fallback_occurred)
+        {
+            return false;
+        }
+        if crate::provider_health::should_skip_provider(provider_name) {
+            return true;
+        }
+        self.config
+            .user_override
+            .as_deref()
+            .is_some_and(|model| self.explicit_provider_prefix(model).is_some())
+    }
+
+    /// 直接把请求交给 `route()` 选出的提供商。
+    ///
+    /// 只用于用户显式选定模型的路径：提供商级冷却是自动选路的健康门控，
+    /// 不能把用户的明确选择改写成别的模型或别的网关。失败时如实返回错误，
+    /// 由上层决定提示/重试，不做静默替换。
+    async fn chat_with_routed_provider(
+        &self,
+        provider_name: &str,
+        request: ChatRequest,
+    ) -> ModelResult<ChatResponse> {
+        let provider = self.providers.get(provider_name).ok_or_else(|| {
+            crate::error::ModelError::ApiError(format!("提供商 {} 未注册", provider_name))
+        })?;
+        let result = provider.chat(request).await;
+        match &result {
+            Ok(_) => crate::provider_health::record_success(provider_name),
+            Err(e) => {
+                let decision = classify_failover_error_message(&format!("{}", e));
+                if decision.should_mark_unavailable() {
+                    // 与既有确定性故障口径一致：连续记 3 次触发冷却，供自动
+                    // 选路避开该提供商；显式选择本身仍不受冷却拦截。
+                    crate::provider_health::record_failure(provider_name);
+                    crate::provider_health::record_failure(provider_name);
+                    crate::provider_health::record_failure(provider_name);
+                } else {
+                    crate::provider_health::record_failure(provider_name);
+                }
+            }
+        }
+        result
     }
 
     /// 使用指定模型调用推理（查找支持该模型的提供商）
@@ -1350,11 +1624,21 @@ impl ModelRouter {
 
         // 收集声明支持该模型的提供商（静态列表 ∪ 动态目录）
         // 跳过处于冷却期的提供商
-        let claiming: Vec<(&String, &std::sync::Arc<dyn ModelProvider>)> = self
+        //
+        // 必须按「分层优先级 → 名称」排序：`providers` 是 HashMap，遍历顺序由
+        // RandomState 决定。`find_provider_for_model` 已经为此显式分层排序（见其
+        // 注释：不同网关的 prompt cache 命名空间彼此独立，跨轮换网关等于每次
+        // 冷启动），但本函数是 `route()` 之后的**第二次**选路——多个提供商同时
+        // 认领同一裸模型时（聚合网关 + 直连、配置污染），route() 选中的 A 会被
+        // 这里改派给 B，请求实际落点与回退提示不一致，且每轮可能不同。排序规则
+        // 必须与 `route()` 完全一致（只按名称排会在「来者不拒」与「显式登记」
+        // 之间再次分叉），才能保证两次选路落到同一提供商。
+        let mut claiming: Vec<(&String, &std::sync::Arc<dyn ModelProvider>)> = self
             .providers
             .iter()
             .filter(|(name, p)| self.provider_claims_model(name.as_str(), p, model.as_str()))
             .collect();
+        self.sort_claiming_candidates(&mut claiming, model.as_str());
 
         // 实际尝试过、但失败/被跳过的提供商。用于在最终改由默认提供商兜底时
         // 记录 from→to，让上层能向用户提示「模型/提供商被替换了」。
@@ -1658,6 +1942,26 @@ impl ModelRouter {
             request.model
         );
 
+        // 用户显式选定的模型：钉住所选提供商（含冷却期直连）。自动选路仍按
+        // 健康门控换候选。
+        if self.should_pin_routed_provider(&provider_name) {
+            let result = provider.chat_stream(request).await;
+            match &result {
+                Ok(_) => {}
+                Err(e) => {
+                    let decision = classify_failover_error_message(&format!("{}", e));
+                    if decision.should_mark_unavailable() {
+                        crate::provider_health::record_failure(&provider_name);
+                        crate::provider_health::record_failure(&provider_name);
+                        crate::provider_health::record_failure(&provider_name);
+                    } else {
+                        crate::provider_health::record_failure(&provider_name);
+                    }
+                }
+            }
+            return result;
+        }
+
         // 检查 per-provider 健康状态
         // 若主提供商处于冷却期，尝试找到支持同模型的替代提供商
         if crate::provider_health::should_skip_provider(&provider_name) {
@@ -1667,9 +1971,16 @@ impl ModelRouter {
             );
             // 搜索支持同模型的替代提供商
             // R14-FIX-002: 使用 is_model_available() 替代直接访问 available_models
-            for (alt_name, alt_provider) in &self.providers {
+            let mut alts: Vec<(&String, &Arc<dyn ModelProvider>)> = self
+                .providers
+                .iter()
+                .filter(|(n, p)| self.provider_claims_model(n, p, model_name.as_str()))
+                .collect();
+            // 与 route() 同口径：显式登记 → 动态目录 → 来者不拒，层内按名称。
+            // 只按名称排会让「来者不拒」的空目录聚合网关排到显式登记者前面。
+            self.sort_claiming_candidates(&mut alts, model_name.as_str());
+            for (alt_name, alt_provider) in alts {
                 if alt_name != &provider_name
-                    && self.provider_claims_model(alt_name, alt_provider, model_name.as_str())
                     && !crate::provider_health::should_skip_provider(alt_name)
                 {
                     tracing::info!(
@@ -1751,10 +2062,17 @@ impl ModelRouter {
         skip_provider: Option<&str>,
     ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
     {
-        for (name, provider) in &self.providers {
-            if Some(name.as_str()) == skip_provider
-                || !self.provider_claims_model(name, provider, model_name)
-            {
+        // 与其它选路入口同口径：按「分层优先级 → 名称」排序，避免 HashMap 随机
+        // 顺序让同一模型在多个认领者之间跨轮漂移（不同网关的 prompt cache 互不
+        // 共享），也避免「来者不拒」者抢在显式登记者前面。
+        let mut candidates: Vec<(&String, &Arc<dyn ModelProvider>)> = self
+            .providers
+            .iter()
+            .filter(|(n, p)| self.provider_claims_model(n, p, model_name))
+            .collect();
+        self.sort_claiming_candidates(&mut candidates, model_name);
+        for (name, provider) in candidates {
+            if Some(name.as_str()) == skip_provider {
                 continue;
             }
             if crate::provider_health::should_skip_provider(name) {
@@ -1856,6 +2174,23 @@ impl ModelRouter {
         let default_model = provider.config().default_model.trim().to_string();
         if default_model.is_empty() {
             return default_model;
+        }
+        // v1.0.614：本提供商自己的前缀冗余时先归一。污染目录（历史写入）里
+        // 同时有 `x` 与 `provider/x`，下面的 contains 早退会把带前缀值原样
+        // 放行，于是默认兜底轮发出 `provider/x`、响应 model_name 也是它，
+        // 下一轮 route() 又给 `x` → 每轮「模型已切换」前缀/裸名横跳
+        // （2026-11-30 会话 21:55–21:57 实测）。
+        // 只在**本提供商**认领裸名时剥：目录里前缀即身份的模型（0.5折
+        // `magpie/dots3/…`）不会被误伤。
+        //
+        // 目录为空是「来者不拒」语义，没有比对基准，不剥（与下方兜底一致）。
+        let catalog_is_empty = provider.config().available_models.is_empty();
+        if !catalog_is_empty {
+            if let Some(bare) = default_model.strip_prefix(&format!("{name}/")) {
+                if !bare.is_empty() && self.is_model_known_for(name, bare) {
+                    return bare.to_string();
+                }
+            }
         }
         if provider
             .config()
@@ -2990,6 +3325,269 @@ mod tests {
         );
     }
 
+    /// 回归（2026-11-30 会话根因）：提供商连续失败进入冷却后，用户显式选择的
+    /// 模型不得被判定为「不在任何已注册提供商的可用模型列表中」。否则每轮
+    /// route() 都回退自动链，冷却到期又切回链首，形成模型来回跳。
+    #[test]
+    fn test_route_explicit_model_survives_provider_cooldown() {
+        let provider_name = "cooldown-explicit-test";
+        crate::provider_health::reset_provider(provider_name);
+
+        let mut config = ProviderConfig::openai("mock-key");
+        config.default_model = "auto/hy4flash".to_string();
+        config.available_models = vec![
+            "auto/hy4flash".to_string(),
+            "loomy/deepseek-v4-flash-1017".to_string(),
+        ];
+        let mut router = ModelRouter::new();
+        router.add_provider(
+            provider_name,
+            Arc::new(MockProvider::with_config(config, "auto/hy4flash", "回复")),
+            None,
+        );
+        // 自动链配成会落到另一家（模拟冷却时旧实现的假回退）
+        let mut other = ProviderConfig::openai("mock-key");
+        other.default_model = "baidu/ernie-5.5-flash-preview:free".to_string();
+        other.available_models = vec!["baidu/ernie-5.5-flash-preview:free".to_string()];
+        router.add_provider(
+            "cooldown-explicit-other",
+            Arc::new(MockProvider::with_config(
+                other,
+                "baidu/ernie-5.5-flash-preview:free",
+                "回复",
+            )),
+            None,
+        );
+        router.set_router_config(RouterConfig {
+            auto_select_models: vec![
+                format!("{provider_name}/auto/hy4flash"),
+                "cooldown-explicit-other/baidu/ernie-5.5-flash-preview:free".to_string(),
+            ],
+            auto_fallback_model: "cooldown-explicit-other/baidu/ernie-5.5-flash-preview:free"
+                .to_string(),
+            ..Default::default()
+        });
+        router.set_user_override(Some(format!("{provider_name}/auto/hy4flash")));
+
+        crate::provider_health::record_failure(provider_name);
+        crate::provider_health::record_failure(provider_name);
+        crate::provider_health::record_failure(provider_name);
+        assert!(
+            crate::provider_health::should_skip_provider(provider_name),
+            "前置条件：提供商应处于冷却期"
+        );
+
+        let (provider, model) = router.route("hi").expect("显式模型必须仍可解析");
+        assert_eq!(provider, provider_name);
+        assert_eq!(model, "auto/hy4flash");
+        assert!(
+            router.get_last_route_info().is_none(),
+            "显式选择不应产生任何回退提示"
+        );
+
+        crate::provider_health::reset_provider(provider_name);
+        crate::provider_health::reset_provider("cooldown-explicit-other");
+    }
+
+    /// 同一场景换中文提供商名（`WY-国模按次/claude-haiku-5-5`），验证前缀解析
+    /// 与冷却策略不依赖 ASCII 名称。
+    #[test]
+    fn test_route_explicit_model_survives_cooldown_for_chinese_provider() {
+        let provider_name = "WY-国模按次";
+        crate::provider_health::reset_provider(provider_name);
+
+        let mut config = ProviderConfig::openai("mock-key");
+        config.default_model = "claude-haiku-5-5".to_string();
+        config.available_models = vec!["claude-haiku-5-5".to_string()];
+        let mut router = ModelRouter::new();
+        router.add_provider(
+            provider_name,
+            Arc::new(MockProvider::with_config(
+                config,
+                "claude-haiku-5-5",
+                "回复",
+            )),
+            None,
+        );
+        router.set_user_override(Some(format!("{provider_name}/claude-haiku-5-5")));
+
+        crate::provider_health::record_failure(provider_name);
+        crate::provider_health::record_failure(provider_name);
+        crate::provider_health::record_failure(provider_name);
+
+        let (provider, model) = router.route("hi").expect("显式模型必须仍可解析");
+        assert_eq!(provider, provider_name);
+        assert_eq!(model, "claude-haiku-5-5");
+
+        crate::provider_health::reset_provider(provider_name);
+    }
+
+    /// 自动恢复写入的 override **不是**用户显式选择：不得豁免冷却，也不得钉住
+    /// 提供商。否则顺序链把模型切到刚超时冷却的网关后，下一轮会绕过健康门控
+    /// 再打回同一个坏网关，失败后再次恢复——2026-11-30 21:53 会话里模型在
+    /// magpie / OpenRouter 之间来回跳就是这条路径。
+    #[test]
+    fn test_auto_recovery_override_is_not_explicit_selection() {
+        let cooling = "auto-recovery-cooling-test";
+        let other = "auto-recovery-other-test";
+        crate::provider_health::reset_provider(cooling);
+        crate::provider_health::reset_provider(other);
+
+        let mut cooling_config = ProviderConfig::openai("mock-key");
+        cooling_config.default_model = "model-a".to_string();
+        cooling_config.available_models = vec!["model-a".to_string()];
+        let mut other_config = ProviderConfig::openai("mock-key");
+        other_config.default_model = "model-a".to_string();
+        other_config.available_models = vec!["model-a".to_string()];
+
+        let mut router = ModelRouter::new();
+        router.add_provider(
+            cooling,
+            Arc::new(MockProvider::with_config(cooling_config, "model-a", "回复")),
+            None,
+        );
+        router.add_provider(
+            other,
+            Arc::new(MockProvider::with_config(other_config, "model-a", "回复")),
+            None,
+        );
+        router.set_auto_recovery_override(Some(format!("{cooling}/model-a")));
+
+        crate::provider_health::record_failure(cooling);
+        crate::provider_health::record_failure(cooling);
+        crate::provider_health::record_failure(cooling);
+        assert!(
+            crate::provider_health::should_skip_provider(cooling),
+            "前置条件：恢复目标提供商应处于冷却期"
+        );
+
+        assert!(
+            !router.has_explicit_user_model(),
+            "自动恢复的 override 不是用户显式选择"
+        );
+        let (provider, model) = router.route("hi").expect("应回退到健康提供商");
+        assert_eq!(
+            provider, other,
+            "自动恢复必须尊重冷却，不能在冷却期打回原提供商"
+        );
+        assert_eq!(model, "model-a");
+        assert!(
+            !router.should_pin_routed_provider(&provider),
+            "自动恢复的结果不得钉住提供商"
+        );
+
+        // 对照：用户显式选择同一模型时仍享受两项特权
+        router.set_user_override(Some(format!("{cooling}/model-a")));
+        assert!(router.has_explicit_user_model());
+        let (provider, _) = router.route("hi").expect("显式选择必须仍可解析");
+        assert_eq!(provider, cooling, "显式选择不受提供商冷却拦截");
+        assert!(
+            router.should_pin_routed_provider(&provider),
+            "显式选择必须钉住所选提供商"
+        );
+
+        crate::provider_health::reset_provider(cooling);
+        crate::provider_health::reset_provider(other);
+    }
+
+    /// 克隆（子代理 / per-turn 副本）必须继承 override 的「显式/自动恢复」语义，
+    /// 否则自动恢复出来的副本会重新获得显式特权。
+    #[test]
+    fn test_clone_preserves_override_explicitness() {
+        let mut router = ModelRouter::new();
+        router.add_provider(
+            "clone-explicit-test",
+            Arc::new(MockProvider::new("m1", "回复")),
+            None,
+        );
+
+        router.set_auto_recovery_override(Some("m1".to_string()));
+        assert!(
+            !router.clone().has_explicit_user_model(),
+            "自动恢复语义必须随克隆保留"
+        );
+
+        router.set_user_override(Some("m1".to_string()));
+        assert!(
+            router.clone().has_explicit_user_model(),
+            "显式选择语义必须随克隆保留"
+        );
+    }
+
+    /// 命令临时换模型后的还原必须保持原语义：`/agent` 与自定义命令执行前保存
+    /// override、执行后还原，若用 `set_user_override` 还原，会把自动恢复写入的
+    /// 模型升级成「用户显式选择」，从此绕过提供商冷却。
+    #[test]
+    fn test_restore_user_override_keeps_auto_recovery_semantics() {
+        let mut router = ModelRouter::new();
+        router.add_provider(
+            "restore-semantics-test",
+            Arc::new(MockProvider::new("m1", "回复")),
+            None,
+        );
+
+        router.set_auto_recovery_override(Some("m1".to_string()));
+        let saved_model = router.user_override();
+        let saved_explicit = router.user_override_is_explicit();
+
+        // 命令执行期间临时换成显式模型
+        router.set_user_override(Some("m1".to_string()));
+        assert!(router.has_explicit_user_model());
+
+        router.restore_user_override(saved_model, saved_explicit);
+        assert!(
+            !router.user_override_is_explicit(),
+            "还原自动恢复值后不得被标记为用户显式选择"
+        );
+        assert!(
+            !router.has_explicit_user_model(),
+            "还原后必须继续受提供商冷却约束"
+        );
+
+        // 对照：原本就是用户显式选择时，还原后仍保持显式
+        router.set_user_override(Some("m1".to_string()));
+        let saved_model = router.user_override();
+        let saved_explicit = router.user_override_is_explicit();
+        router.set_auto_recovery_override(Some("m2".to_string()));
+        router.restore_user_override(saved_model, saved_explicit);
+        assert!(
+            router.has_explicit_user_model(),
+            "用户显式选择在还原后必须仍是显式选择"
+        );
+    }
+
+    /// 冷却期错误文案必须说「提供商冷却中」，不能误导成「模型不存在」。
+    #[test]
+    fn test_route_unknown_model_reports_cooldown_not_missing_model() {
+        let provider_name = "cooldown-message-test";
+        crate::provider_health::reset_provider(provider_name);
+
+        let mut config = ProviderConfig::openai("mock-key");
+        config.default_model = "m1".to_string();
+        config.available_models = vec!["m1".to_string()];
+        let mut router = ModelRouter::new();
+        router.add_provider(
+            provider_name,
+            Arc::new(MockProvider::with_config(config, "m1", "回复")),
+            None,
+        );
+
+        crate::provider_health::record_failure(provider_name);
+        crate::provider_health::record_failure(provider_name);
+        crate::provider_health::record_failure(provider_name);
+
+        let err = router
+            .find_provider_for_model(&format!("{provider_name}/not-listed"))
+            .expect_err("目录里没有的模型仍应报错");
+        let text = err.to_string();
+        assert!(
+            text.contains("冷却期"),
+            "应提示提供商冷却而非模型不存在: {text}"
+        );
+
+        crate::provider_health::reset_provider(provider_name);
+    }
+
     /// 测试：动态目录刷新出来的模型必须可被路由（下拉框会展示它们），
     /// 否则用户选中动态模型后会被静默替换成自动路由的结果。
     #[tokio::test]
@@ -3638,6 +4236,340 @@ mod direct_call_prefix_tests {
             gw.models(),
             vec!["deepseek/deepseek-chat".to_string()],
             "非提供商前缀必须原样保留"
+        );
+    }
+
+    /// 接线回归（2026-11-30 模型反复切换）：`route_and_chat` 拿到 `route()` 结果后
+    /// 必须把请求交给选出的提供商，不能再进 `chat_with_fallback` → `chat_with_model`
+    /// 按名称排序重新挑候选。两个提供商都认领同一裸模型时，旧实现会把显式选择
+    /// `pin-owner/auto/hy4free` 改派给排序更靠前的 `pin-hijack`。
+    #[tokio::test]
+    async fn route_and_chat_pins_explicit_provider_without_reassignment() {
+        let owner_name = "dcpp6-owner";
+        let hijack_name = "dcpp6-hijack";
+        crate::provider_health::reset_provider(owner_name);
+        crate::provider_health::reset_provider(hijack_name);
+
+        let owner = probe(false, &["auto/hy4free"]);
+        let hijack = probe(false, &["auto/hy4free"]);
+        let mut router = ModelRouter::new();
+        router.add_provider(owner_name.to_string(), owner.clone(), None);
+        router.add_provider(hijack_name.to_string(), hijack.clone(), None);
+        router.set_default_provider(hijack_name);
+        router.set_user_override(Some(format!("{owner_name}/auto/hy4free")));
+
+        let response = router
+            .route_and_chat("hi", request("ignored"))
+            .await
+            .expect("显式选择应路由成功");
+
+        assert_eq!(response.model, "auto/hy4free");
+        assert_eq!(
+            owner.models(),
+            vec!["auto/hy4free".to_string()],
+            "请求必须送达用户显式选择的提供商"
+        );
+        assert_eq!(
+            hijack.models(),
+            Vec::<String>::new(),
+            "不得按 HashMap 顺序改派给同模型的其他提供商"
+        );
+    }
+
+    /// 同上，但所选提供商处于冷却期：显式选择仍须真正触达该提供商，
+    /// 而不是被 `chat_with_model` 的健康门控改写。
+    #[tokio::test]
+    async fn route_and_chat_pins_explicit_provider_during_cooldown() {
+        let owner_name = "dcpp7-owner";
+        let hijack_name = "dcpp7-hijack";
+        crate::provider_health::reset_provider(owner_name);
+        crate::provider_health::reset_provider(hijack_name);
+
+        let owner = probe(false, &["auto/hy4free"]);
+        let hijack = probe(false, &["auto/hy4free"]);
+        let mut router = ModelRouter::new();
+        router.add_provider(owner_name.to_string(), owner.clone(), None);
+        router.add_provider(hijack_name.to_string(), hijack.clone(), None);
+        router.set_default_provider(hijack_name);
+        router.set_user_override(Some(format!("{owner_name}/auto/hy4free")));
+
+        crate::provider_health::record_failure(owner_name);
+        crate::provider_health::record_failure(owner_name);
+        crate::provider_health::record_failure(owner_name);
+        assert!(
+            crate::provider_health::should_skip_provider(owner_name),
+            "前置条件：提供商应处于冷却期"
+        );
+
+        router
+            .route_and_chat("hi", request("ignored"))
+            .await
+            .expect("冷却期内的显式选择仍应触达所选提供商");
+
+        assert_eq!(
+            owner.models(),
+            vec!["auto/hy4free".to_string()],
+            "冷却期不得把显式选择改写成其他提供商"
+        );
+        assert_eq!(hijack.models(), Vec::<String>::new());
+
+        crate::provider_health::reset_provider(owner_name);
+    }
+
+    /// 流式路径同一接线：`route_and_chat_stream` 也不得二次改派。
+    #[tokio::test]
+    async fn route_and_chat_stream_pins_explicit_provider_without_reassignment() {
+        use futures::StreamExt;
+
+        let owner_name = "dcpp8-owner";
+        let hijack_name = "dcpp8-hijack";
+        crate::provider_health::reset_provider(owner_name);
+        crate::provider_health::reset_provider(hijack_name);
+
+        let owner = probe(true, &["auto/hy4free"]);
+        let hijack = probe(true, &["auto/hy4free"]);
+        let mut router = ModelRouter::new();
+        router.add_provider(owner_name.to_string(), owner.clone(), None);
+        router.add_provider(hijack_name.to_string(), hijack.clone(), None);
+        router.set_default_provider(hijack_name);
+        router.set_user_override(Some(format!("{owner_name}/auto/hy4free")));
+
+        let mut stream = router
+            .route_and_chat_stream("hi", request("ignored"))
+            .await
+            .expect("显式选择的流式路由应成功");
+        while stream.next().await.is_some() {}
+
+        assert_eq!(
+            owner.models(),
+            vec!["auto/hy4free".to_string()],
+            "流式请求必须送达用户显式选择的提供商"
+        );
+        assert_eq!(hijack.models(), Vec::<String>::new());
+    }
+
+    /// 冷却降级轮（所有认领者都在冷却期）也必须剥掉显式前缀再发 API：
+    /// 目录里同时登记 `magpie/...` 带前缀项时，降级轮会把整串当 wire 名，
+    /// 网关 404 → 下一轮归一成裸名 → 一次真实「模型已切换」。
+    ///
+    /// 注意：显式选择（`allow_cooling_provider=true`）才走降级；自动选路在冷却期
+    /// 必须报「冷却中」，否则 route() 选出的 A 会被 chat_with_model 跳过、
+    /// 实际请求落到 B，每轮制造一次假的模型切换。
+    #[tokio::test]
+    async fn cooling_fallback_strips_explicit_prefix_before_calling_api() {
+        let name = "dcpp9-owner";
+        crate::provider_health::reset_provider(name);
+
+        let owner = probe(false, &["auto/hy4flash", "dcpp9-owner/auto/hy4flash"]);
+        let mut router = ModelRouter::new();
+        router.add_provider(name.to_string(), owner.clone(), None);
+        router.set_default_provider(name);
+
+        crate::provider_health::record_failure(name);
+        crate::provider_health::record_failure(name);
+        crate::provider_health::record_failure(name);
+        assert!(
+            crate::provider_health::should_skip_provider(name),
+            "前置条件：提供商应处于冷却期"
+        );
+
+        // 显式选择口径（allow_cooling_provider=true）：走第二轮降级；发出去的必须是裸名。
+        let (provider, wire) = router
+            .find_provider_for_model_with_policy("dcpp9-owner/auto/hy4flash", true)
+            .expect("显式选择的冷却降级应返回候选");
+        assert_eq!(provider, name);
+        assert_eq!(wire, "auto/hy4flash", "降级不得把提供商前缀发去 API");
+
+        // 自动选路口径（allow_cooling_provider=false）：不得降级使用冷却中的提供商。
+        let err = router
+            .find_provider_for_model("dcpp9-owner/auto/hy4flash")
+            .expect_err("自动选路不应降级到冷却中的提供商");
+        assert!(
+            err.to_string().contains("冷却期"),
+            "应如实报冷却中，而不是返回一个随后被 chat_with_model 跳过的候选: {err}"
+        );
+
+        crate::provider_health::reset_provider(name);
+    }
+
+    /// 默认提供商兜底轮不得把「本提供商自己的前缀」原样发出（2026-11-30
+    /// 21:55–21:57 会话）：污染目录里同时有 `x` 与 `provider/x` 时，
+    /// `normalize_provider_default_model` 的 contains 早退会让带前缀值直达网关，
+    /// 响应 model_name 也是带前缀值，下一轮 route() 又给裸名 → 每轮
+    /// 「模型已切换」前缀/裸名横跳。
+    #[tokio::test]
+    async fn default_provider_fallback_strips_own_prefix_even_when_listed() {
+        let name = "dcpp10-owner";
+        crate::provider_health::reset_provider(name);
+
+        let owner = probe(false, &["auto/hy4flash", "dcpp10-owner/auto/hy4flash"]);
+        let mut router = ModelRouter::new();
+        router.add_provider(name.to_string(), owner.clone(), None);
+        router.set_default_provider(name);
+
+        // 无用户指定模型、默认路由模型为空 → fallback_to_default_provider
+        let (provider, wire) = router.route("hi").expect("默认兜底应成功");
+        assert_eq!(provider, name);
+        assert_eq!(
+            wire, "auto/hy4flash",
+            "默认兜底轮不得把本提供商前缀当真名发 API"
+        );
+
+        // 裸名不在目录、只有带前缀形态时（0.5折 `magpie/dots3/…` 一类），
+        // 前缀即身份，必须原样保留。
+        let only_prefixed = "dcpp11-owner";
+        crate::provider_health::reset_provider(only_prefixed);
+        let prefixed = probe(false, &["dcpp11-owner/magpie/dots3/dots3-note-prev"]);
+        let mut router = ModelRouter::new();
+        router.add_provider(only_prefixed.to_string(), prefixed.clone(), None);
+        router.set_default_provider(only_prefixed);
+
+        let (_, wire) = router.route("hi").expect("默认兜底应成功");
+        assert_eq!(
+            wire, "dcpp11-owner/magpie/dots3/dots3-note-prev",
+            "目录只有带前缀形态时不得凭前缀猜测剥离"
+        );
+    }
+
+    /// 回归（2026-11-30 会话「模型不断切换」的同源缺陷）：`chat_with_model`
+    /// 是 `route()` 之后的**第二次**选路，`providers` 是 HashMap，若按遍历
+    /// 顺序挑候选，同一裸模型在多个认领者之间每轮可能落到不同网关（prompt
+    /// cache 命名空间互不共享，且回退提示与真实落点不一致）。
+    #[tokio::test]
+    async fn chat_with_model_picks_claiming_provider_deterministically() {
+        // 目录里同时登记裸名的两个提供商：名称排序靠前者必须稳定胜出。
+        let first = probe(false, &["shared/model-x"]);
+        let second = probe(false, &["shared/model-x"]);
+        let mut router = ModelRouter::new();
+        router.add_provider("dcpp12-a-first", first.clone(), None);
+        router.add_provider("dcpp12-b-second", second.clone(), None);
+        router.set_default_provider("dcpp12-b-second");
+
+        for _ in 0..3 {
+            let response = router
+                .chat_with_model(request("shared/model-x"))
+                .await
+                .expect("模型应能路由");
+            assert_eq!(response.model, "shared/model-x");
+        }
+
+        assert_eq!(
+            first.models(),
+            vec!["shared/model-x".to_string(); 3],
+            "多个认领者必须按名称确定性选路，不得随 HashMap 顺序漂移"
+        );
+        assert_eq!(
+            second.models(),
+            Vec::<String>::new(),
+            "排序靠后的认领者不应被随机选中"
+        );
+    }
+
+    /// 流式候选链同理：`chat_stream_for_model` 的故障转移顺序也必须确定。
+    #[tokio::test]
+    async fn stream_for_model_candidates_are_deterministically_ordered() {
+        use futures::StreamExt;
+
+        let first = probe(true, &["shared/model-y"]);
+        let second = probe(true, &["shared/model-y"]);
+        let mut router = ModelRouter::new();
+        router.add_provider("dcpp13-a-first", first.clone(), None);
+        router.add_provider("dcpp13-b-second", second.clone(), None);
+        router.set_default_provider("dcpp13-b-second");
+
+        for _ in 0..3 {
+            let mut stream = router
+                .chat_stream_for_model(request("shared/model-y"))
+                .await
+                .expect("流式模型应能路由");
+            while stream.next().await.is_some() {}
+        }
+
+        assert_eq!(
+            first.models(),
+            vec!["shared/model-y".to_string(); 3],
+            "流式候选链首必须稳定"
+        );
+        assert_eq!(second.models(), Vec::<String>::new());
+    }
+
+    /// 回归（2026-11-30 模型反复切换）：`route()` 按「显式登记 → 动态目录 →
+    /// 来者不拒」分层挑首选，而 `chat_with_model` / `chat_stream_for_model` 是同一
+    /// 轮的第二次选路。只按名称排序时，名称更靠前的「来者不拒」空目录网关会抢走
+    /// 显式登记者：route() 报 A、请求实际落 B，响应模型被记为 B，下一轮又从 A
+    /// 开始——用户看到的就是每轮来回切换。三处必须落到同一个提供商。
+    #[tokio::test]
+    async fn route_and_chat_agree_on_tiered_candidate_order() {
+        use futures::StreamExt;
+
+        let accept_all_name = "dcpp14-a-accept-all";
+        let listed_name = "dcpp14-z-listed";
+        crate::provider_health::reset_provider(accept_all_name);
+        crate::provider_health::reset_provider(listed_name);
+
+        let accept_all = Arc::new(ProbeProvider::with_empty_catalog(true));
+        let listed = probe(true, &["shared/model-z"]);
+        let mut router = ModelRouter::new();
+        router.add_provider(accept_all_name.to_string(), accept_all.clone(), None);
+        router.add_provider(listed_name.to_string(), listed.clone(), None);
+        router.set_default_provider(accept_all_name);
+        router.set_user_override(Some("shared/model-z".to_string()));
+
+        let (provider, wire) = router.route("hi").expect("显式模型应路由成功");
+        assert_eq!(provider, listed_name, "显式登记必须优先于来者不拒");
+        assert_eq!(wire, "shared/model-z");
+
+        let response = router
+            .chat_with_model(request("shared/model-z"))
+            .await
+            .expect("非流式请求应成功");
+        assert_eq!(response.model, "shared/model-z");
+        assert_eq!(
+            listed.models(),
+            vec!["shared/model-z".to_string()],
+            "第二次选路必须与 route() 落到同一个显式登记者"
+        );
+        assert_eq!(
+            accept_all.models(),
+            Vec::<String>::new(),
+            "来者不拒的空目录网关不得劫持显式登记的模型"
+        );
+
+        let mut stream = router
+            .chat_stream_for_model(request("shared/model-z"))
+            .await
+            .expect("流式请求应成功");
+        while stream.next().await.is_some() {}
+        assert_eq!(
+            listed.models(),
+            vec!["shared/model-z".to_string(); 2],
+            "流式候选链首同样必须是显式登记者"
+        );
+        assert_eq!(accept_all.models(), Vec::<String>::new());
+    }
+
+    /// 存量污染目录经 sanitize 后，`api_model_name` 必须把带前缀保存值归一成裸名：
+    /// 这是 `normalize_claimed_model` 保持「认领优先」仍能消除抖动的前提——
+    /// 认领优先只在目录本身干净时成立。
+    #[test]
+    fn api_model_name_strips_prefix_after_catalog_sanitize() {
+        let mut router = ModelRouter::new();
+        router.add_provider(
+            "magpie",
+            probe(
+                false,
+                &["workbuddy-ai/gpt-6.2-sol", "workbuddy-ai/hy4flash-free"],
+            ),
+            None,
+        );
+
+        assert_eq!(
+            router.api_model_name("magpie/workbuddy-ai/gpt-6.2-sol"),
+            "workbuddy-ai/gpt-6.2-sol"
+        );
+        assert_eq!(
+            router.api_model_name("magpie/workbuddy-ai/hy4flash-free"),
+            "workbuddy-ai/hy4flash-free"
         );
     }
 }

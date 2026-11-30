@@ -1910,6 +1910,24 @@ impl SinoCodeConfig {
                 entry.available_models = filtered;
                 migrated = true;
             }
+            // 1b. 清掉「同一目录里同时有 `本提供商/模型` 与 `模型`」的重复登记。
+            // 带前缀那条会被整串认领成模型真名发 API（404），下一轮归一又变回
+            // 裸名，制造「模型已切换」假象。仅当裸名也在目录里时才删，避免误伤
+            // 0.5折 的 `magpie/dots3/...` 这类前缀即模型身份的合法值。
+            //
+            // 这里**不置 `migrated`**：去重只影响路由判断，不改变用户意图。若置位，
+            // `sanitize_source_in_place` 会用 `toml::to_string_pretty` 把整份
+            // config.toml 重写一遍（字段重排、注释丢失），而这是加载期副作用，
+            // 用户并未做任何修改。真正需要落盘时（设置页 `upsert_provider`、
+            // 显式 save）自会持久化清洗结果；`from_merged_value` 也会再跑一次
+            // 本方法，内存中的目录同样干净。
+            let deduped = crate::provider_config::sanitize_available_models(
+                &entry.name,
+                &entry.available_models,
+            );
+            if deduped != entry.available_models {
+                entry.available_models = deduped;
+            }
 
             // 2. model 字段不能是内部标记；为空时回退到第一个可用模型
             if entry.model == AUTO_MODEL_SELECT || entry.model.is_empty() {
@@ -4206,6 +4224,46 @@ available_models = ["gpt-4o", "__sinocode_auto__"]
         assert!(
             rewritten.contains("custom_note") || rewritten.contains("default_model"),
             "写回应保留文件的其余内容"
+        );
+    }
+
+    /// 回归（2026-11-30 会话）：目录去重只影响路由，不得在**加载期**重写用户
+    /// config.toml。旧实现把去重算作迁移，导致每次启动都用 `to_string_pretty`
+    /// 重排整份文件（注释丢失、字段字母序），而用户并没有做任何修改。
+    #[test]
+    fn test_catalog_dedup_does_not_rewrite_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = r#"# 用户手写注释，必须保留
+[general]
+default_provider = "magpie"
+default_model = "magpie/workbuddy-ai/gpt-6.2-sol"
+custom_note = "keep-me"
+
+[[general.providers]]
+name = "magpie"
+provider_type = "openai"
+model = "magpie/workbuddy-ai/gpt-6.2-sol"
+available_models = ["workbuddy-ai/gpt-6.2-sol", "magpie/workbuddy-ai/gpt-6.2-sol"]
+"#;
+        let path = write_temp_config(dir.path(), "config.toml", original);
+
+        let config = SinoCodeConfig::load_merged_from_paths(std::slice::from_ref(&path));
+        let provider = config
+            .general
+            .providers
+            .iter()
+            .find(|p| p.name == "magpie")
+            .unwrap();
+        assert_eq!(
+            provider.available_models,
+            vec!["workbuddy-ai/gpt-6.2-sol".to_string()],
+            "内存中的目录应已去重"
+        );
+
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            original,
+            "仅去重不应在加载期重写用户配置文件"
         );
     }
 

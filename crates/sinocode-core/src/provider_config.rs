@@ -124,6 +124,41 @@ pub fn sanitize_model_list(models: &[String]) -> Vec<String> {
     out
 }
 
+/// 清洗「同一目录里同时登记了带本提供商前缀与裸名」的重复模型。
+///
+/// 历史版本把设置页的限定值原样写进了 `available_models`，实测 magpie 目录
+/// 同时存在 `workbuddy-ai/gpt-6.2-sol` 与 `magpie/workbuddy-ai/gpt-6.2-sol`。
+/// 两条都算「已登记」，路由的整串认领会把带前缀的那条当成模型真名发给网关
+/// （404），下一轮归一后又变回裸名，制造一次真实的「模型已切换」。
+///
+/// 口径：**只有剥前缀后的名字也在同一目录里时才删除带前缀条目**。若目录里
+/// 只有带前缀形态，它可能是模型身份的一部分（0.5折 的 `magpie/dots3/...`），
+/// 不能凭前缀猜测删除。
+pub fn sanitize_available_models(provider_name: &str, models: &[String]) -> Vec<String> {
+    let cleaned = sanitize_model_list(models);
+    let own_prefix = format!("{}/", provider_name.trim());
+    if own_prefix.len() <= 1 {
+        return cleaned;
+    }
+    cleaned
+        .iter()
+        .filter(|model| {
+            let mut cur = model.as_str();
+            while let Some(bare) = cur.strip_prefix(&own_prefix) {
+                if bare.is_empty() {
+                    break;
+                }
+                if cleaned.iter().any(|candidate| candidate == bare) {
+                    return false;
+                }
+                cur = bare;
+            }
+            true
+        })
+        .cloned()
+        .collect()
+}
+
 /// 把存量坏数据的 default_model 归一到提供商目录真名（v1.0.557）。
 ///
 /// 历史版本曾把 `provider/` 限定值再包一层提供商前缀写进 ProviderEntry.model
@@ -235,6 +270,8 @@ pub fn upsert_provider(
     validate_provider_name(&name)?;
 
     let (resolved_model, models) = resolve_default_model(&req.model, &req.available_models)?;
+    let models = sanitize_available_models(&name, &models);
+    let resolved_model = normalize_entry_model(&name, &resolved_model, &models);
     let base_url = {
         let b = req.base_url.trim();
         if b.is_empty() {
@@ -672,6 +709,46 @@ mod tests {
             " claude ".to_string(),
         ]);
         assert_eq!(got, vec!["gpt-4".to_string(), "claude".to_string()]);
+    }
+
+    /// 回归（2026-11-30 会话）：magpie 目录同时登记 `workbuddy-ai/gpt-6.2-sol`
+    /// 与 `magpie/workbuddy-ai/gpt-6.2-sol`，整串认领把带前缀值当真名发 API，
+    /// 下一轮归一又变回裸名 → 一次真实「模型已切换」。
+    #[test]
+    fn sanitize_available_models_drops_redundant_own_prefix_duplicates() {
+        let got = sanitize_available_models(
+            "magpie",
+            &[
+                "workbuddy-ai/gpt-6.2-sol".to_string(),
+                "magpie/workbuddy-ai/gpt-6.2-sol".to_string(),
+                "loomy/deepseek-v4-flash-1017".to_string(),
+                "magpie/loomy/deepseek-v4-flash-1017".to_string(),
+            ],
+        );
+        assert_eq!(
+            got,
+            vec![
+                "workbuddy-ai/gpt-6.2-sol".to_string(),
+                "loomy/deepseek-v4-flash-1017".to_string(),
+            ],
+            "裸名存在时，带本提供商前缀的重复项应删除"
+        );
+    }
+
+    /// 只有带前缀形态时不得删除：前缀可能是模型身份的一部分（0.5折 的
+    /// `magpie/dots3/dots3-note-prev` 就靠整串认领送达网关）。
+    #[test]
+    fn sanitize_available_models_keeps_prefixed_only_entries() {
+        let got = sanitize_available_models("0.5折", &["magpie/dots3/dots3-note-prev".to_string()]);
+        assert_eq!(got, vec!["magpie/dots3/dots3-note-prev".to_string()]);
+
+        let got =
+            sanitize_available_models("magpie", &["magpie/workbuddy-ai/gpt-6.2-sol".to_string()]);
+        assert_eq!(
+            got,
+            vec!["magpie/workbuddy-ai/gpt-6.2-sol".to_string()],
+            "没有裸名基准时不得凭前缀猜测删除"
+        );
     }
 
     #[test]

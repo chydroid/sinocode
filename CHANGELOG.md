@@ -1,3 +1,22 @@
+## [1.0.614] — 2026-12-01
+
+### 修复：模型在多个提供商之间反复切换（冷却被误判成模型不存在）；TUI 命令行输入态与 `/resume` 根目录
+
+证据：会话 `C:\Users\CY\.sinocode\sessions\session_202611302132447890000.jsonl`、用量账本 `C:\Users\CY\.sinocode\usage\2026-11-30.jsonl`、应用日志 `C:\Users\CY\AppData\Roaming\sinocode\logs\app_2026-W49.log`。完整时间线与根因见 `docs/model-failover-2026-11-30.md`。
+
+- **模型反复切换根治**：提供商连续失败后进入**提供商级**冷却，`find_provider_for_model` 在冷却期把该提供商整体剔除，于是它的任何模型都被判成「不在任何已注册提供商的可用模型列表中」，`route()` 遂回退自动链；冷却到期又切回，再超时再冷却。用户换同家模型时判定的是同一句错误，所以「切了也不行」。现新增 `find_provider_for_model_with_policy(model, allow_cooling_provider)`：**用户显式选择**豁免冷却并钉住提供商（失败如实报错、不静默改派），**自动恢复**写入的 override 不继承该特权（`user_override_is_explicit`），避免「恢复候选正好是刚冷却的提供商」→ 再失败 → 再恢复的死循环。
+- **自动选路不再降级**：所有认领该模型的提供商都在冷却期时直接报「处于冷却期（剩余 N 秒）」，交由顺序链换下一个候选，不再出现「`route()` 报 A、请求实际落到 B」。
+- **两次选路统一**：`route()` 与 `chat_with_model` / `chat_stream_for_model` 共用 `claim_tier`（显式登记 → 动态目录 → 来者不拒）+ 名称排序，消除 `providers` HashMap 随机顺序造成的跨轮/跨进程漂移与 prompt cache 冷启动。
+- **模型名污染**：冷却降级剥离 `provider/model` 前缀（`magpie/auto/hy4flash` 不再整串发 API）；`sanitize_available_models` 去重、`normalize_provider_default_model` 归一，避免配置加载期重写 `config.toml`。
+- **不再误报切换**：删除 `step_infer.rs` 请求前那次 `notify_route_fallback`，只保留响应后的真实回退提示。
+- **非推理路径一致**：`/model`、`/config set` 同步 router override（`tui/commands.rs:896`），修掉 `/think` 推理强度提示、`/doctor`、`/resume` 后重建的子代理、会话自动命名仍按启动模型解析提供商的问题；`/resume` 切换与保存 override 时用 `restore_user_override(model, explicit)` 保留显式语义。
+- **子代理工具别名**：`resolve_tool_name` 增加 `exec|execute` 别名，修掉日志中「工具 'exec' 不在子代理的允许列表中」。
+- **TUI 命令行输入态**：输入 `!` / `!!` 进入命令行时，输入框切换边框、提示符与占位文案，明确当前在输入 CLI 命令而不是对话消息。
+- **GUI TODO 条动画**：展开由「从右向左」改为**自上而下**（`origin-top`），鼠标移出 100ms 后**自下向上**收起，方向与展开相反。
+- **TUI `/resume` 根目录**：选择 Session 后调用 `switch_project_root`，工作根目录同步切换为该 Session 所在目录。
+
+验证：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy -p sinocode-models -p sinocode-core -p sinocode-tools -p sinocode-cli --all-targets -- -D warnings`、`cargo test -p sinocode-models --lib`（434 passed）、`cargo test -p sinocode-cli --bin sinocode tui::`（397 passed）、GUI `npm run typecheck` / `npm run test`（635 passed）、`pwsh ./scripts/check-wiring.ps1`（145/145）、`cargo metadata --locked` 均通过。
+
 ## [1.0.613] — 2026-11-30
 
 ### 修复：会话 15:54 段暴露的重复空转、todo 参数失败与总结失真；新增会话自动标题

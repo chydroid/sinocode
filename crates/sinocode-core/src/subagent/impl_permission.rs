@@ -50,6 +50,9 @@ impl SubagentManager {
         tool_name: &str,
         args: &serde_json::Value,
     ) -> CoreResult<()> {
+        // 先归一到规范名再做风险等级查表：否则别名（`exec` 等）在 registry 里
+        // 查不到，风险检查会被静默跳过，等于绕过只读/受限写入子代理的安全边界。
+        let tool_name = sinocode_tools::types::resolve_tool_name(tool_name);
         match &config.permission {
             SubagentPermission::ReadOnly => {
                 // 只读代理：只允许低风险工具
@@ -169,7 +172,14 @@ impl SubagentManager {
         tool_name: &str,
     ) -> CoreResult<()> {
         if let Some(ref allowed) = config.allowed_tools {
-            if !allowed.contains(&tool_name.to_string()) {
+            // 两边都按 `resolve_tool_name` 归一后再比较：允许列表里存的是规范名
+            // （`run_command`），模型可能给别名（`exec`/`bash`）。只比原始字符串
+            // 会让同一工具「门禁拒绝、执行器却认识」，且不同调用点结论不一致。
+            let canonical = sinocode_tools::types::resolve_tool_name(tool_name);
+            let permitted = allowed
+                .iter()
+                .any(|entry| sinocode_tools::types::resolve_tool_name(entry) == canonical);
+            if !permitted {
                 return Err(CoreError::ToolError(format!(
                     "工具 '{}' 不在子代理的允许列表中",
                     tool_name

@@ -1136,7 +1136,9 @@ pub fn resolve_tool_name(name: &str) -> &str {
         "list_files" | "ls" => "list_directory",
 
         // 命令执行工具
-        "Bash" | "bash" | "shell" | "shell_exec" | "Command" | "command" => "run_command",
+        "Bash" | "bash" | "shell" | "shell_exec" | "Command" | "command" | "exec" | "execute" => {
+            "run_command"
+        }
         // 无专用工具的能力统一走 run_command
         "run_python" | "run_javascript" | "run_js" | "run_node" => "run_command",
         "copy_file" | "cp" | "create_directory" | "create_dir" | "create_folder" | "mkdir" => {
@@ -1183,7 +1185,9 @@ fn tool_aliases(tool_name: &str) -> Vec<&str> {
         "read_file" => aliases.extend_from_slice(&["Read", "read"]),
         "write_file" => aliases.extend_from_slice(&["Write", "write"]),
         "edit_file" => aliases.extend_from_slice(&["Edit", "edit"]),
-        "run_command" => aliases.extend_from_slice(&["Bash", "bash", "Command", "command"]),
+        "run_command" => aliases.extend_from_slice(&[
+            "Bash", "bash", "Command", "command", "shell", "exec", "execute",
+        ]),
         "search_files" => aliases.extend_from_slice(&["Grep", "grep"]),
         "web_search" => aliases.extend_from_slice(&["WebSearch", "websearch"]),
         "list_available_tools" => {
@@ -2183,6 +2187,10 @@ mod tests {
             "mkdir",
             "Bash",
             "shell",
+            // 2026-11-30 会话：explore 子代理输出 `exec`，门禁按原始名比对允许列表
+            // 直接拒绝，而 executor 与 hooks_sandbox 早已把 `exec` 当 run_command。
+            "exec",
+            "execute",
             // v1.0.405：文件删除/移动不再有专用工具，旧名/习惯名走 run_command
             // v1.0.405：delete_file/move_file 已下线，与 copy_file 同口径改写到 run_command
             "delete_file",

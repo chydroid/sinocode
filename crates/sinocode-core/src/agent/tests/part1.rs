@@ -5896,6 +5896,38 @@ async fn test_model_recovery_walks_configured_chain_and_stops_after_three_rounds
     );
 }
 
+/// 回归（2026-11-30 21:53 会话根因）：自动恢复写入的 `user_override` 不得被当成
+/// 用户显式选择。
+///
+/// 显式选择会获得两项特权（豁免提供商冷却 + 钉住路由提供商）。恢复链把模型切到
+/// 刚超时冷却的网关时，若继承显式语义，下一轮请求会绕过健康门控再次打回同一个
+/// 坏网关，再失败再恢复——模型就在该网关与自动链其它候选之间无限来回切换
+///（usage 日志 21:55→22:08 每轮前缀/裸名与提供商横跳即此路径）。
+#[tokio::test]
+async fn test_model_recovery_writes_non_explicit_override() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.set_router(auto_select_chain_router());
+    agent.last_inference_model = Some("m1".to_string());
+
+    assert!(
+        agent
+            .try_model_recovery("连续 8 次迭代未输出实际内容")
+            .await,
+        "链上有可用备选时应切换成功"
+    );
+
+    let router = agent.router().expect("路由器仍在");
+    assert_eq!(
+        router.user_override().as_deref(),
+        Some("gw/m2"),
+        "恢复目标应写入 override"
+    );
+    assert!(
+        !router.user_override_is_explicit(),
+        "自动恢复的 override 不得被标记为用户显式选择（否则绕过冷却/钉住提供商）"
+    );
+}
+
 /// 回归（2026-11-22 01:19 GUI 会话）：聚合网关目录被污染——magpie 的
 /// available_models 同时含 `raccoon/sn-qwen4-max-p` 与 `magpie/raccoon/sn-qwen4-max-p`。
 /// api_model_name 认领优先把链项归一成带前缀形态，与运行时裸名字符串不等，

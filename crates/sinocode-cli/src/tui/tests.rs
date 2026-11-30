@@ -3357,6 +3357,36 @@ fn model_command_switches_model_name() {
     assert_eq!(app.model_name, "gpt-x", "/model 应切换模型名");
 }
 
+#[test]
+fn model_command_syncs_router_override_for_non_inference_paths() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    assert_eq!(
+        app.router.user_override().as_deref(),
+        Some("fake-model"),
+        "前置条件：启动模型已在路由器里"
+    );
+
+    app.handle_tui_slash("/model gpt-x", &tx);
+
+    assert_eq!(
+        app.router.user_override().as_deref(),
+        Some("gpt-x"),
+        "/model 必须同步路由器 override：/think、/doctor、/resume 重建的子代理、\
+         会话自动命名读的都是 self.router 而不是 self.model_name"
+    );
+    assert!(
+        app.router.user_override_is_explicit(),
+        "/model 是用户显式选择，应获得显式语义（豁免冷却 + 钉住提供商）"
+    );
+    assert_eq!(
+        app.router.resolve_agent_provider_name().as_deref(),
+        Some("tui"),
+        "切换后非推理路径必须能按新模型解析出提供商"
+    );
+}
+
 // ── /todolist（别名 /todo）：todo_write 任务清单只读展示（TaskSteps 事件回灌）──
 
 #[test]

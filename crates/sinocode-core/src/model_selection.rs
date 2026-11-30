@@ -46,21 +46,13 @@ pub fn select_qualified_model(
     {
         entry.available_models.push(model.to_string());
     }
-    for item in general
-        .auto_select_models
-        .iter_mut()
-        .chain(general.fallback_models.iter_mut())
-    {
-        if item.starts_with(&format!("{provider_name}/")) {
-            *item = format!("{provider_name}/{model}");
-        }
-    }
-    if general
-        .auto_fallback_model
-        .starts_with(&format!("{provider_name}/"))
-    {
-        general.auto_fallback_model = format!("{provider_name}/{model}");
-    }
+    // 只改「当前选中模型」，不得改写自动选择链/回退链。
+    //
+    // 旧实现把链里所有同提供商条目都替换成刚选的模型（含 auto_fallback_model），
+    // 选一次模型就把 [magpie/A, magpie/B, OpenRouter/C] 压成
+    // [magpie/D, magpie/D, OpenRouter/C]，链首与兜底同模型，失去候选多样性；
+    // 冷却时链首不可用又没有等价兜底，路由只能在剩余候选间来回跳。
+    // 链是用户单独配置的降级策略，选模型不是编辑降级策略。
     Ok(())
 }
 
@@ -139,5 +131,49 @@ mod tests {
             config.general.providers[0].available_models,
             vec!["agnes-3.0-flash".to_string()]
         );
+    }
+
+    #[test]
+    fn selecting_model_preserves_auto_select_and_fallback_chains() {
+        let mut config = SinoCodeConfig::default();
+        config.general.providers = vec![
+            provider("magpie", "loomy/a", &["loomy/a", "loomy/b"]),
+            provider("OpenRouter", "baidu/ernie:free", &["baidu/ernie:free"]),
+        ];
+        config.general.auto_select_models = vec![
+            "magpie/loomy/a".to_string(),
+            "magpie/loomy/b".to_string(),
+            "OpenRouter/baidu/ernie:free".to_string(),
+        ];
+        config.general.auto_fallback_model = "OpenRouter/baidu/ernie:free".to_string();
+        config.general.fallback_models = vec![
+            "magpie/loomy/a".to_string(),
+            "OpenRouter/baidu/ernie:free".to_string(),
+        ];
+
+        select_qualified_model(&mut config.general, "magpie", "loomy/c").unwrap();
+
+        assert_eq!(
+            config.general.auto_select_models,
+            vec![
+                "magpie/loomy/a".to_string(),
+                "magpie/loomy/b".to_string(),
+                "OpenRouter/baidu/ernie:free".to_string(),
+            ],
+            "选模型不得把自动选择链压成同一模型"
+        );
+        assert_eq!(
+            config.general.auto_fallback_model, "OpenRouter/baidu/ernie:free",
+            "选模型不得改写兜底模型"
+        );
+        assert_eq!(
+            config.general.fallback_models,
+            vec![
+                "magpie/loomy/a".to_string(),
+                "OpenRouter/baidu/ernie:free".to_string(),
+            ],
+            "选模型不得改写回退链"
+        );
+        assert_eq!(config.general.default_model, "magpie/loomy/c");
     }
 }

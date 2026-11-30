@@ -868,6 +868,7 @@ impl App {
     /// 应用模型切换（`/model <名>` 与选择器 Enter 共用）：切换 + 推理强度提示
     pub(super) fn apply_model_choice(&mut self, name: &str) {
         self.model_name = name.to_string();
+        self.sync_router_model_override();
         // v1.0.588：静态目录 ∪ 网关动态能力声明（与 core 的 effective_reasoning_effort 同口径）
         let dynamic = self
             .router
@@ -882,6 +883,21 @@ impl App {
             ""
         };
         self.push_notice(&format!("已切换到模型「{name}」，下一条消息生效。{note}"));
+    }
+
+    /// 把会话里当前展示的模型同步进路由器 override。
+    ///
+    /// 推理主路径每轮都会 `fork_router(&self.router, Some(bare_model))` 重新注入，
+    /// 但**非推理路径**读的是 `self.router` 自身的 override：`/think` 的推理强度
+    /// 提示、`/doctor` 自检、`/resume` 后重建的 `SubagentManager`
+    /// （`fork_router(&self.router, None)`）以及会话自动命名。只改 `self.model_name`
+    /// 会让这些路径仍按启动时的模型判断提供商——用户切到另一家后，`/think`
+    /// 提示与子代理仍用旧提供商的能力声明。
+    fn sync_router_model_override(&mut self) {
+        if self.model_name.is_empty() {
+            return;
+        }
+        self.router.set_user_override(Some(self.model_name.clone()));
     }
 
     fn models_text(&self) -> String {
@@ -1982,6 +1998,9 @@ impl App {
         if self.model_name == cfg.general.default_model || self.model_name.is_empty() {
             self.model_name = cfg.general.default_model.clone();
         }
+        // 同上：`/config set` 改了默认模型时，路由器 override 必须一起跟上，
+        // 否则非推理路径与子代理仍按旧模型解析提供商。
+        self.sync_router_model_override();
         self.context_window = cfg.general.context_window;
         self.plan_mode = cfg.agent.plan_mode;
         self.config = cfg.clone();

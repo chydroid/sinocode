@@ -643,6 +643,13 @@ fn test_check_permission_readonly() {
     assert!(manager
         .check_permission(&config, "run_command", &empty_args)
         .is_err());
+    // 别名必须在风险查表前归一，否则 registry 查不到会静默放行
+    assert!(manager
+        .check_permission(&config, "exec", &empty_args)
+        .is_err());
+    assert!(manager
+        .check_permission(&config, "bash", &empty_args)
+        .is_err());
 }
 
 #[test]
@@ -719,6 +726,26 @@ fn test_check_tool_allowed() {
 
     assert!(manager.check_tool_allowed(&config, "read_file").is_ok());
     assert!(manager.check_tool_allowed(&config, "write_file").is_err());
+}
+
+/// 回归（2026-11-30 会话）：允许列表存规范名 `run_command`，模型输出别名
+/// `exec` 时门禁必须放行——executor 与 hooks_sandbox 早已把它当 run_command。
+#[test]
+fn test_check_tool_allowed_accepts_canonical_alias() {
+    let manager = create_test_manager();
+    let config = SubagentConfig {
+        agent_type: SubagentType::General,
+        allowed_tools: Some(vec!["run_command".to_string()]),
+        ..Default::default()
+    };
+
+    assert!(manager.check_tool_allowed(&config, "exec").is_ok());
+    assert!(manager.check_tool_allowed(&config, "execute").is_ok());
+    assert!(manager.check_tool_allowed(&config, "bash").is_ok());
+    assert!(
+        manager.check_tool_allowed(&config, "write_file").is_err(),
+        "别名归一不得放宽真正的越权调用"
+    );
 }
 
 #[test]

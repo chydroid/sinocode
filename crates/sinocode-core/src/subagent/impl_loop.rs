@@ -914,7 +914,14 @@ impl SubagentManager {
 
             // 执行工具调用
             for tc in &tool_calls {
-                let tool_name = tc.function.name.clone();
+                // 与主循环同口径：先经 `resolve_tool_name` 归一别名/旧名，再进
+                // 权限与允许列表门禁。此前直接拿模型给的原始名做 `allowed.contains`，
+                // 模型输出 `exec` 时会被判「不在允许列表」，而 executor 后续本会把它
+                // 改写成 run_command——门禁与执行器对同一名字给出相反结论（2026-11-30
+                // 会话实测：explore 子代理调用 `exec` 被拒）。风险等级查询同样按原始名
+                // 查表，`exec` 查不到会静默跳过风险检查，属安全缺口。
+                let tool_name =
+                    sinocode_tools::types::resolve_tool_name(&tc.function.name).to_string();
                 let call_id = tc.id.clone();
 
                 // 解析工具参数：失败必须显式回错给模型，不允许静默回退空对象——

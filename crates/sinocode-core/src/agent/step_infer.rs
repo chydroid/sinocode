@@ -287,16 +287,6 @@ impl AgentLoop {
                 .map(|p| p.supports_extended_thinking())
                 .unwrap_or_else(|| self.provider.supports_extended_thinking());
 
-            // 检查是否发生了模型回退，如果有则通知用户（三b：故障切换可见）
-            // 使用 ProviderFailoverPrompt 生成带预估 token 成本的中文提示。
-            // v1.0.536：去重已移除——每次实际替换都提示（用户要求不许静默兜底）。
-            if let Some(route_info) = router.get_last_route_info() {
-                if route_info.fallback_occurred {
-                    self.notify_route_fallback(&route_info, &user_input_owned)
-                        .await;
-                }
-            }
-
             // v1.0.325：任务执行中途模型发生变化时，明确告知用户 from→to + 当前时间。
             // v1.0.536：通知**不再在请求前发**——此处拿到的只是「选定模型」，而
             // 路由兜底（提供商冷却/默认兜底）后实际用的是另一个模型，响应后才会
@@ -304,6 +294,9 @@ impl AgentLoop {
             // dots」的每个迭代都误报一条「模型已切换：dots → agnes」（实测
             // v1.0.535 会话 50 秒刷 4 条，实际每轮都在用 dots）。通知统一挪到
             // 响应后按**实际模型**发（见下方 late_route_info 同步处）。
+            // 请求前那次 `notify_route_fallback` 已删除：route() 预检的回退在
+            // 响应后会被 `get_last_route_info()` 再读一次，两处都发就是同一条
+            // 提示连发两次（2026-11-30 会话事件 [46]/[47] 实测）。
             self.last_inference_model = Some(model.clone());
             // P4：context_edit 投影——请求侧按稳定 id 删除/替换目标消息，
             // self.messages 保持原始历史（压缩/rewind/导出不受影响）

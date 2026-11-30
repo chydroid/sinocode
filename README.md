@@ -13,7 +13,7 @@
   <a href="README.zh-CN.md">中文文档</a>
 </p>
 
-🟢 **Stable** | Current version `1.0.613`
+🟢 **Stable** | Current version `1.0.614`
 
 ## Key features
 
@@ -181,6 +181,7 @@ User data from the previous product name is migrated automatically on first laun
 - [RPC protocol](docs/rpc.md) — `--mode rpc` bidirectional protocol, request/response and event conventions
 - [SDK and embedding boundary](docs/sdk.md) — HTTP/SSE interfaces, current library-embedding state and the absence of a stable SDK
 - [MCP conformance gate](docs/mcp-conformance.md) — offline conformance suite, baseline decisions and conditions for adopting the official suite
+- [Model failover analysis](docs/model-failover-2026-11-30.md) — why a provider cooldown used to look like "model not found" and how routing now resolves it
 - [Security policy](SECURITY.md) — vulnerability reporting, data/permission boundaries and reproducible-dependency constraints
 
 ## License

@@ -13,7 +13,7 @@
   <a href="README.md">English documentation</a>
 </p>
 
-🟢 **Stable** | 当前版本 `1.0.613`
+🟢 **Stable** | 当前版本 `1.0.614`
 
 ## 主要特性
 
@@ -207,6 +207,7 @@ cd gui && npx tsc --noEmit
 - [RPC 协议](docs/rpc.md) — `--mode rpc` 双向协议、请求/响应与事件约定
 - [SDK 与嵌入边界](docs/sdk.md) — HTTP/SSE 接口、库嵌入现状与未提供的稳定 SDK
 - [MCP 协议一致性门禁](docs/mcp-conformance.md) — 离线 conformance 套件、基线判定与官方套件接入条件
+- [模型反复切换复盘](docs/model-failover-2026-11-30.md) — 提供商冷却为何被误判成「模型不存在」，以及现在的选路口径
 - [安全政策](SECURITY.md) — 漏洞报告渠道、数据/权限边界与依赖可复现性约束
 
 ## 许可证

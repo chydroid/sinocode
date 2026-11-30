@@ -105,10 +105,28 @@ impl Default for HealthConfig {
 }
 
 /// 进程级全局健康注册表：provider_key -> ProviderHealthRecord
+#[cfg(not(test))]
 static REGISTRY: OnceLock<Mutex<HashMap<String, ProviderHealthRecord>>> = OnceLock::new();
 
+#[cfg(not(test))]
 fn registry() -> &'static Mutex<HashMap<String, ProviderHealthRecord>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 测试构建下注册表按线程隔离。
+///
+/// 生产语义必须是进程级共享（跨会话记住冷却），但单测并行跑在同一进程里：
+/// `provider_health` 自己的用例会 `record_failure("deepseek")` 等常见提供商名，
+/// 而 `router` 的用例同时读同一张表，于是「上一个测试留下的冷却」会让无关用例
+/// 偶发失败（实测 `test_route_auto_select_*` 5 例随机挂、单跑必过）。用线程本地
+/// 注册表后每个测试线程从干净状态开始，且不需要给每个用例加全局锁。
+#[cfg(test)]
+fn registry() -> &'static Mutex<HashMap<String, ProviderHealthRecord>> {
+    thread_local! {
+        static REGISTRY: &'static Mutex<HashMap<String, ProviderHealthRecord>> =
+            Box::leak(Box::new(Mutex::new(HashMap::new())));
+    }
+    REGISTRY.with(|registry| *registry)
 }
 
 /// 锁定 REGISTRY 并处理 Mutex 中毒。

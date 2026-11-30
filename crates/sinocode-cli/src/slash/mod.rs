@@ -2031,6 +2031,7 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 let saved_model = session.current_model.clone();
                 let saved_tools = session.tools.clone();
                 let saved_override = session.router.user_override();
+                let saved_override_explicit = session.router.user_override_is_explicit();
 
                 // 应用命令配置
                 let mut rebuilt = false;
@@ -2063,7 +2064,11 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 // 恢复状态
                 session.current_model = saved_model;
                 session.tools = saved_tools;
-                session.router.set_user_override(saved_override);
+                // 连同显式语义一起还原：自动恢复写入的 override 不因命令还原
+                // 而被重新标记成用户显式选择（否则会绕过提供商冷却）。
+                session
+                    .router
+                    .restore_user_override(saved_override, saved_override_explicit);
                 if rebuilt {
                     // 恢复覆盖值后重建，绑定回原提供商
                     session.rebuild_agent_loop();
