@@ -1,3 +1,19 @@
+## [1.0.613] — 2026-11-30
+
+### 修复：会话 15:54 段暴露的重复空转、todo 参数失败与总结失真；新增会话自动标题
+
+证据：`session_202611300938284540000.jsonl` L263–L324（用户反馈"没完成"后的 30 秒内 5 次重叠读 render.rs、9 次 todo_write、1 次参数校验失败，最后仍出现引用不存在代码的总结）。完整分析见 `docs/session-analysis-2026-11-30.md`。
+
+- **`todo_write` 参数失败根治**：`normalize_todo_write_args` 见到 `todos` 键就早退，字符串化数组被 coerce 包成 `["[{...}]"]` 并报 `/todos/0 is not of type "object"`。现先解析字符串再归一（最多三层；裸文本仍交 schema 报错，分层契约不变），保留 merge。
+- **重复读取提示**：`read_file` 结果里的 `[FILE_READ_META: read_range=...]` 解析行区间；同路径重叠 ≥50%、期间无成功写操作时计数，第 3 次起注入"别再重复读"提示，写操作推进世代重置。补上 `find_readonly_churn` 阈值 6 与合法分块读之间的空档。
+- **todo 回执权威性**：core 在回执补 `[当前任务进度 1/3]` 全量快照，并识别逐字重复提交的清单；根治"模型看不出进度、连写 8 次"的事故。
+- **Goal Gate 总结 sanity**：拦中文任务配纯英文总结；校验总结里 `文件:行号` 引用是否真实存在且未越界（超大文件跳过，不放宽也不阻断）；仅当同一句用"可能是…"支撑完成结论时才拦未验证猜测，避免误伤方案讨论。
+- **验证门禁增强**（上一版已发）：验证类命令非 0 退出码拦截收尾；失败回执附真实 stdout/stderr；常见 cargo 命令形态错误给正确写法；编辑失败已有「最接近位置」时不再整文件回读。
+- **既有 flaky 修复**：`test_format_code_uses_subproject_for_tsx` 改为先写出目标文件，避免本机 npm 缓存里有 prettier 时因格式化不存在文件而失败。
+- **新特性**：会话自动标题（CLI/TUI/GUI 接线）、动态窗口标题、模型选择配置与相关回归测试。
+
+验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --lib --bins -j 2`、`cargo test -p sinocode-core --lib`（2609 passed）、GUI `npm run typecheck` / `npm run test`（635 passed）、`pwsh ./scripts/check-wiring.ps1`（145/145）、`cargo metadata --locked` 均通过。
+
 ## [1.0.612] — 2026-11-30
 
 ### 修复：验证失败仍宣称完成、工具失败丢失证据、write_file 参数教学失效
