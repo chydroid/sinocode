@@ -1848,7 +1848,7 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
               <h1 className="text-2xl font-bold text-text mb-2">SinoCode</h1>
               <p className="text-sm text-text-secondary mb-8">
                 <span className="block mb-1">快 · 稳 · 强</span>
-                <span className="block">懂你的编码伙伴</span>
+                <span className="block">懂您的编码伙伴</span>
               </p>
 
               {/* 快捷键 */}
