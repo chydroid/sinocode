@@ -113,6 +113,49 @@ pub fn sanitize_ai_title(raw: &str) -> Option<String> {
     }
 }
 
+/// 标题是否仍是「自动命名」（可被 AI 概括替换）。
+///
+/// 三端（GUI / REPL / TUI）落盘时写入的自动标题形态各不相同，任何一处漏认
+/// 都会把「自动截取」误判成「用户人工命名」而静默跳过改名：
+/// - `raw_take50`：对**原始首条消息**按字符 take(50)（GUI send_message、
+///   REPL 轮次落盘）；
+/// - `folded_take50`：折叠空白后 take(50)（REPL 轮次落盘）；
+/// - `folded_take48_ellipsis`：折叠空白后 take(48) + `…`（存储层
+///   `title_from_messages`）；
+/// - 随机可记忆名（`memorable_name`，惰性落盘的空壳会话旧名）。
+///
+/// 其余（用户 `/name`、`/save <标题>`、AI 已概括过的短名）一律视为人工命名，
+/// 返回 false，绝不覆盖。
+pub fn title_is_auto(
+    title: Option<&str>,
+    first_user_message: &str,
+    cleaned_first_message: &str,
+) -> bool {
+    let Some(t) = title else {
+        return true;
+    };
+    if crate::memorable_name::is_memorable_name(t) {
+        return true;
+    }
+    let raw_trunc: String = first_user_message.chars().take(50).collect();
+    if t == raw_trunc {
+        return true;
+    }
+    let one_line = cleaned_first_message
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let folded50: String = one_line.chars().take(50).collect();
+    if t == folded50 {
+        return true;
+    }
+    let mut folded48: String = one_line.chars().take(48).collect();
+    if one_line.chars().count() > 48 {
+        folded48.push('…');
+    }
+    t == folded48
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,5 +279,54 @@ mod tests {
         assert!(system.contains("15 到 25 个汉字"));
         assert!(system.contains("30 到 50 个字符"));
         assert_eq!(user, "请修复登录崩溃并补充测试");
+    }
+
+    /// 三端落盘写入的自动标题形态都必须被识别为「可改名」：漏认任何一种，
+    /// 该端就会把自动截取误判成人工命名而永不更新会话名。
+    #[test]
+    fn title_is_auto_recognizes_all_auto_shapes() {
+        let long = "请帮我修复登录接口在并发场景下偶发的空指针崩溃问题，并补充完整的回归测试用例，还要覆盖多窗口与会话恢复场景";
+        let cleaned = strip_for(long);
+        // 无标题（惰性落盘的空壳）：可改名
+        assert!(title_is_auto(None, long, &cleaned));
+        // raw take(50)
+        assert!(title_is_auto(
+            Some(&long.chars().take(50).collect::<String>()),
+            long,
+            &cleaned
+        ));
+        // folded take(50)
+        assert!(title_is_auto(
+            Some(&cleaned.chars().take(50).collect::<String>()),
+            long,
+            &cleaned
+        ));
+        // folded take(48) + …
+        assert!(title_is_auto(
+            Some(&format!(
+                "{}…",
+                cleaned.chars().take(48).collect::<String>()
+            )),
+            long,
+            &cleaned
+        ));
+        // 随机可记忆名
+        let name = crate::memorable_name::memorable_name_from_session_id("session_x");
+        assert!(title_is_auto(Some(&name), long, &cleaned));
+    }
+
+    #[test]
+    fn title_is_auto_rejects_user_named_and_ai_named() {
+        let long = "请帮我修复登录接口在并发场景下偶发的空指针崩溃问题，并补充完整的回归测试用例";
+        let cleaned = strip_for(long);
+        // 用户 /name、/save <标题>
+        assert!(!title_is_auto(Some("我的登录修复任务"), long, &cleaned));
+        // AI 已概括过的短名（非自动截取形态）
+        assert!(!title_is_auto(Some("修复登录并发崩溃"), long, &cleaned));
+    }
+
+    /// 与 GUI 侧 strip_retrieved_context_blocks + 折叠空白同口径的测试辅助。
+    fn strip_for(text: &str) -> String {
+        str::replace(text, "  ", " ")
     }
 }

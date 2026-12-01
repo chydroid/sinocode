@@ -90,6 +90,22 @@ pub(crate) async fn send_message(
     )
     .await;
 
+    // 首轮 AI 命名判定输入：本轮开始前会话是否已有**真实对话正文**（有 → 不是
+    // 首轮，跳过 AI 命名，避免每轮都发起概括调用）。
+    //
+    // 必须在 push 本轮用户消息**之前**读取：旧实现放在 push 之后，读到的
+    // 消息永远包含本轮 user 消息 → `had_prior_history` 恒为 true，AI 命名
+    // 第一步就 return，表现为「会话名从不更新」（2026-12-01 用户反馈）。
+    // 只计 user/assistant：system 提示与 fewshot 教学消息不算首轮前正文。
+    // mirror 回填不算：它是同一会话中断轮次的进度回填。
+    let had_prior_history = state
+        .current_messages
+        .read()
+        .await
+        .iter()
+        .any(|m| matches!(m.role.as_str(), "user" | "assistant"));
+    let auto_title_first_message = message.clone();
+
     // 添加用户消息到历史（支持多模态：有图像时使用 user_multimodal）
     {
         let mut messages = state.current_messages.write().await;
@@ -121,10 +137,6 @@ pub(crate) async fn send_message(
     };
 
     // 增量持久化：在推理开始前立即保存用户消息，防止进程崩溃导致数据丢失
-    // 首轮 AI 命名判定输入：本轮开始前会话是否已有正文（有 → 不是首轮，跳过
-    // AI 命名，避免每轮都发起概括调用）。在写入本轮用户消息**之前**读取。
-    let had_prior_history = !state.current_messages.read().await.is_empty();
-    let auto_title_first_message = message.clone();
     {
         let messages_snapshot = state.current_messages.read().await.clone();
         let now = chrono::Utc::now();
@@ -1721,25 +1733,27 @@ async fn maybe_auto_title_session(
     let Ok(data) = state.session_store.load(session_id).await else {
         return;
     };
-    // 用户已命名（/name、/save <标题>）不覆盖：只认「随机名」或「与本条指令
-    // 的自动截取一致」的标题（send_message 的 take(50) 与存储层
-    // title_from_messages 的折叠空白 + take(48)+… 两种口径都要认）。
-    let one_line = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut folded_trunc: String = one_line.chars().take(48).collect();
-    if one_line.chars().count() > 48 {
-        folded_trunc.push('…');
-    }
-    let raw_trunc: String = first_user_message.chars().take(50).collect();
-    let is_auto_title = |t: &str| {
-        sinocode_core::memorable_name::is_memorable_name(t) || t == raw_trunc || t == folded_trunc
-    };
-    if !data.title.as_deref().is_none_or(is_auto_title) {
+    // 用户已命名（/name、/save <标题>）不覆盖：统一走 core 的自动标题识别
+    // （三端落盘写入的 raw/折叠 take(50)/折叠 take(48)+… /随机名 全部认）。
+    if !sinocode_core::session_title_ai::title_is_auto(
+        data.title.as_deref(),
+        first_user_message,
+        &cleaned,
+    ) {
         return;
     }
     let title_before = data.title.clone();
 
     let (system, user) = sinocode_core::session_title_ai::summary_messages(&cleaned);
-    let model = state.config.read().await.general.default_model.clone();
+    let raw_model = state.config.read().await.general.default_model.clone();
+    // 发给 API 必须是裸模型名：default_model 存的是设置页选中值，形如
+    // `provider/model`，部分上游网关（Magpie 等）不认前缀会 404/拒答，
+    // 概括静默失败。口径与 optimize_prompt / health_check / TUI 一致，
+    // 都走路由的前缀归一化（api_model_name）。
+    let model = {
+        let router = state.router.read().await;
+        router.api_model_name(&raw_model)
+    };
     let request = ChatRequest::new(
         if model.is_empty() { "default" } else { &model },
         vec![

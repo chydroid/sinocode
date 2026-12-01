@@ -47,14 +47,26 @@ pub(crate) async fn auto_title_after_first_turn(
     // 会话文件必须已存在：REPL/TUI 均在首轮收尾先落盘再调用本函数；
     // 不存在时不抢建（避免绕过宿主的空壳/防覆盖护栏），保留截取标题。
     let data = store.load_existing(session_id).await.ok()??;
-    if !title_is_auto(&data.title, first_user_message, &cleaned) {
+    if !sinocode_core::session_title_ai::title_is_auto(
+        data.title.as_deref(),
+        first_user_message,
+        &cleaned,
+    ) {
         return None;
     }
     let title_before = data.title.clone();
 
     let (system, user) = sinocode_core::session_title_ai::summary_messages(&cleaned);
+    // 发给 API 必须是裸模型名：调用方传入的可能是 `provider/model`（REPL 的
+    // current_model 就是配置口径的限定名），部分网关不认前缀会拒答，命名
+    // 静默失败。统一走路由的前缀归一化（与 GUI/TUI 同口径）。
+    let model = if model.trim().is_empty() {
+        "default".to_string()
+    } else {
+        router.api_model_name(model)
+    };
     let request = ChatRequest::new(
-        if model.is_empty() { "default" } else { model },
+        &model,
         vec![ChatMessage::system(&system), ChatMessage::user(&user)],
     )
     .with_max_tokens(512);
@@ -98,44 +110,20 @@ pub(crate) async fn auto_title_after_first_turn(
     Some(title)
 }
 
-/// 标题是否仍是「自动命名」（可被 AI 概括替换）。
-///
-/// 与 GUI 同口径：随机可记忆名、首条指令原文截取（take(50)）、
-/// 折叠空白 + take(48)+… 三种自动形态都认；其余（用户 /name、/save <标题>）
-/// 一律视为人工命名，绝不覆盖。
-pub(crate) fn title_is_auto(
-    title: &Option<String>,
-    first_user_message: &str,
-    cleaned: &str,
-) -> bool {
-    let Some(t) = title.as_deref() else {
-        return true;
-    };
-    if sinocode_core::memorable_name::is_memorable_name(t) {
-        return true;
-    }
-    let raw_trunc: String = first_user_message.chars().take(50).collect();
-    if t == raw_trunc {
-        return true;
-    }
-    let one_line = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut folded_trunc: String = one_line.chars().take(48).collect();
-    if one_line.chars().count() > 48 {
-        folded_trunc.push('…');
-    }
-    t == folded_trunc
-}
+// 自动标题识别已统一到 core 的 `session_title_ai::title_is_auto`（三端共用，
+// 覆盖 raw/折叠 take(50)/折叠 take(48)+… /随机名全部形态），本模块不再维护
+// 第二份实现——重复实现在重构时容易分叉（旧本地版本漏认「折叠 take(50)」）。
 
 #[cfg(test)]
 mod tests {
-    use super::title_is_auto;
+    use sinocode_core::session_title_ai::title_is_auto;
 
     const LONG: &str =
         "请帮我修复登录接口在并发场景下偶发的空指针崩溃问题，并补充完整的回归测试用例";
 
     #[test]
     fn none_title_is_auto() {
-        assert!(title_is_auto(&None, LONG, LONG));
+        assert!(title_is_auto(None, LONG, LONG));
     }
 
     #[test]
@@ -144,21 +132,24 @@ mod tests {
         let long = format!("{LONG}，覆盖会话恢复与多窗口并发场景");
         let cleaned = long.split_whitespace().collect::<Vec<_>>().join(" ");
         let raw: String = long.chars().take(50).collect();
-        assert!(title_is_auto(&Some(raw), &long, &cleaned));
+        assert!(title_is_auto(Some(&raw), &long, &cleaned));
         assert!(cleaned.chars().count() > 48);
         let mut folded: String = cleaned.chars().take(48).collect();
         folded.push('…');
-        assert!(title_is_auto(&Some(folded), &long, &cleaned));
+        assert!(title_is_auto(Some(&folded), &long, &cleaned));
+        // REPL 轮次落盘写的是「折叠 take(50)」（无省略号）
+        let folded50: String = cleaned.chars().take(50).collect();
+        assert!(title_is_auto(Some(&folded50), &long, &cleaned));
     }
 
     #[test]
     fn memorable_name_is_auto() {
         let name = sinocode_core::memorable_name::memorable_name_from_session_id("session_test");
-        assert!(title_is_auto(&Some(name), LONG, LONG));
+        assert!(title_is_auto(Some(&name), LONG, LONG));
     }
 
     #[test]
     fn user_named_title_is_not_auto() {
-        assert!(!title_is_auto(&Some("我的登录修复任务".into()), LONG, LONG));
+        assert!(!title_is_auto(Some("我的登录修复任务"), LONG, LONG));
     }
 }

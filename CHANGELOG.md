@@ -1,3 +1,20 @@
+## [1.0.616] — 2026-12-01
+
+### 修复：会话自动命名从不生效（四处叠加缺陷）；复核最近 5 次提交
+
+用户反馈「会话名字更新没实现」。逐段核查触发链路后确认是四处缺陷叠加，已全部修复。
+
+- **首轮判定恒为「非首轮」（GUI，致命）**：`send_message` 的 `had_prior_history` 在**把本轮用户消息 push 进历史之后**才读取，永远为 `true`，`maybe_auto_title_session` 第一行即 `return`，命中率为零。现移到 push 之前读取。
+- **首轮判定口径过宽（GUI/REPL/TUI）**：改为只计 `user`/`assistant` 真实对话正文。REPL 启动会把记忆注入成 `system` 消息，旧判定 `messages.is_empty()` 恒为 false，真正的首轮被误判成续聊，命名永远跳过。
+- **自动标题形态漏认（三端）**：原判定只认「原文 take(50)」与「折叠 take(48)+…」，但轮次落盘写的是「折叠 take(50)」（无省略号），自动截取被误判成用户人工命名而跳过改名。识别逻辑上收到 core 的 `session_title_ai::title_is_auto` 单点共用，四种形态（含随机名）全认；GUI 与 CLI 的本地重复实现删除。
+- **概括请求模型名带提供商前缀**：`default_model` 形如 `provider/model`，部分上游网关不认前缀会 404，概括静默失败。三端统一改走 `router.api_model_name` 归一（与 `optimize_prompt` / `health_check` / TUI 同口径）。
+- **字数口径（用户同日要求调整）**：触发阈值定为**超过 30 汉字 / 60 英文**才概括；名字目标 **15~25 汉字 / 30~50 英文字符**（提示词引导，上限 25 汉字/50 英文硬截断，下限不硬卡以免丢掉达意的短名）。
+- **CLI/TUI 轮次落盘**：REPL 新增 `persist_turn_to_store`、TUI 新增 `persist_turn_blocking`，每轮收尾（含失败/取消）都把会话落盘，与 GUI 轮次收尾保存同语义；此前只在 `/save` 与退出时写盘，进程中途崩溃会整轮丢失。AI 概括排在落盘之后调用，消除「会话文件不存在而跳过命名」的缺口。空对话不写、`--no-save` 跳过、读失败不覆盖原数据三道护栏保留。
+
+复核最近 5 次提交（`601dcada`..`f122dd64`）：router 冷却/claim 分层选路、子代理工具别名归一、TUI 状态栏优先级、`ChatPanel` 的 `agentRef` 镜像与 effect 依赖收敛均未发现阻断性回归；本次顺带删除重构后遗留的无调用 `title_is_auto` 副本（`clippy -D warnings` 已拦下）。
+
+验证：`cargo check`（core/cli/gui）、`cargo clippy -p sinocode-core -p sinocode-cli -p sinocode-gui --all-targets -- -D warnings`、`cargo test -p sinocode-core --lib session_title_ai`（13 passed）、`cargo test -p sinocode-models --lib`（434 passed）、`cargo test -p sinocode-cli --bin sinocode tui::`（399 passed）、`cargo test -p sinocode-cli --bin sinocode repl`（27 passed）、GUI `npm run typecheck` / `npm run test`（635 passed）、`pwsh ./scripts/check-wiring.ps1`（145/145）。
+
 ## [1.0.615] — 2026-12-01
 
 ### 修复：TUI 状态栏「新版本安装提醒」的显示优先级过低

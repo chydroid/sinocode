@@ -323,8 +323,14 @@ impl ReplSession {
         &mut self,
         user_message: &str,
     ) -> anyhow::Result<()> {
-        // 首轮 AI 命名的「是否首轮」基线：必须在任何本轮消息写入前读取。
-        let messages_before_turn = self.messages.clone();
+        // 首轮 AI 命名的「是否首轮」基线：必须在任何本轮消息写入前读取，
+        // 且只计**真实对话正文**（user/assistant）。启动时可能已注入
+        // system 记忆提示，直接看 `is_empty()` 会把首轮误判成非首轮，
+        // 会话名永远不更新（2026-12-01 排查）。
+        let had_prior_history = self
+            .messages
+            .iter()
+            .any(|m| matches!(m.role.as_str(), "user" | "assistant"));
         // 检查 AgentLoop 是否可用
         let use_agent_loop = self.agent_loop.is_some();
 
@@ -451,9 +457,6 @@ impl ReplSession {
             // run_turn 直接返回 Err 时不一定发过 Error 事件；完成总结不能把它
             // 报成「✅ 本轮完成」。先把失败事实记进事件侧标记。
             let turn_errored = inner_result.is_err();
-            // 首轮 AI 命名判定输入：本轮开始前是否已有正文（进入 run 前取，
-            // self.messages 在收尾时已被本轮结果替换）。
-            let had_prior_history = !messages_before_turn.is_empty();
             match inner_result {
                 Ok((output, messages)) => {
                     // run_turn 返回的是本轮结束时的历史克隆（不再抽空引擎内部），

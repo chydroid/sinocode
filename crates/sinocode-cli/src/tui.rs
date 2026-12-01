@@ -1696,10 +1696,16 @@ impl App {
         if record {
             self.remember_history(&user_message);
         }
-        // 首轮 AI 命名候选：本轮开始前无正文（首轮）且指令超长（>30 汉字 /
-        // 60 英文字符）且未人工命名时记下首条指令，MessagesSynced 收口落盘后
-        // spawn 概括任务（与 GUI/REPL 同一 core 口径）。短指令零开销跳过。
-        if self.messages.is_empty()
+        // 首轮 AI 命名候选：本轮开始前无**真实对话正文**（首轮）且指令超长
+        // （>30 汉字 / 60 英文字符）且未人工命名时记下首条指令，
+        // MessagesSynced 收口落盘后 spawn 概括任务（与 GUI/REPL 同一 core 口径）。
+        // 判定只看 user/assistant：与 REPL 同口径（system 记忆提示不算首轮前正文）。
+        // 短指令零开销跳过。
+        let has_prior_dialogue = self
+            .messages
+            .iter()
+            .any(|m| matches!(m.role.as_str(), "user" | "assistant"));
+        if !has_prior_dialogue
             && self.session_title.is_none()
             && sinocode_core::session_title_ai::needs_ai_summary(
                 &sinocode_core::session_store::strip_retrieved_context_blocks(&user_message),
