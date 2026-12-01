@@ -19,7 +19,6 @@ mod channel_connectors;
 mod commands;
 mod config_store;
 mod crash_log;
-mod secret_store;
 mod dto;
 mod events;
 mod feishu;
@@ -31,6 +30,7 @@ mod persistence;
 mod plugin_catalog;
 mod qq;
 mod rawlog;
+mod secret_store;
 mod state;
 mod update;
 mod window_registry;
@@ -701,6 +701,18 @@ Start-Sleep -Milliseconds 300
             let cli_open_path = cli_project_root.clone();
             move |app| {
                 app_state_for_setup.set_app_handle(app.handle().clone());
+
+                // 消息渠道连接状态事件：把 AppHandle 注入飞书/QQ 桥与渠道连接器，
+                // 使它们能在连接建立/断开时 emit 事件到前端（前端监听
+                // feishu-conn-state / qq-conn-state / channel-status-changed）。
+                {
+                    let handle = app.handle().clone();
+                    tauri::async_runtime::block_on(async {
+                        app_state_for_setup.feishu_bridge.set_app_handle(handle.clone()).await;
+                        app_state_for_setup.qq_bridge.set_app_handle(handle.clone()).await;
+                        crate::channel_connectors::set_app_handle(handle);
+                    });
+                }
 
                 // v1.0.371: 注册本窗口到跨进程注册表
                 // 初始 project_root 从 AppState 读（第一实例为上次打开的项目，

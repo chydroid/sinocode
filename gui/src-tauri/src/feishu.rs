@@ -11,11 +11,13 @@
 // =============================================================================
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use larksuite_oapi_sdk_rs::{
     error::LarkError, service::im::v1::CreateMessageReqBody, EventDispatcher, LarkClient,
     RequestOption,
 };
+use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, RwLock};
 use tracing::{error, info, warn};
 
@@ -84,6 +86,8 @@ pub struct FeishuBridge {
     /// 设置页可用它一键回填「接收方」——用户只要先给机器人发一条消息，
     /// 就能拿到自己的 open_id，不必再去 API 调试台或日志检索里翻。
     last_sender_open_id: RwLock<Option<String>>,
+    /// Tauri AppHandle（setup 钩子注入），用于 emit 连接状态事件到前端
+    app_handle: RwLock<Option<AppHandle>>,
 }
 
 impl FeishuBridge {
@@ -95,12 +99,32 @@ impl FeishuBridge {
             ws_control: RwLock::new(None),
             user_input_tx: RwLock::new(None),
             last_sender_open_id: RwLock::new(None),
+            app_handle: RwLock::new(None),
         }
     }
 
     /// 最近一次收到消息的发送者 open_id（未收到过则为 None）
     pub async fn last_sender_open_id(&self) -> Option<String> {
         self.last_sender_open_id.read().await.clone()
+    }
+
+    /// 注入 Tauri AppHandle（setup 钩子调用），用于 emit 连接状态事件
+    pub async fn set_app_handle(&self, handle: AppHandle) {
+        *self.app_handle.write().await = Some(handle);
+    }
+
+    /// emit 连接状态到前端（前端监听 "feishu-conn-state" 事件）
+    async fn emit_conn_state(&self, connected: bool, reason: &str) {
+        let handle = self.app_handle.read().await.clone();
+        if let Some(app) = handle {
+            let _ = app.emit(
+                "feishu-conn-state",
+                serde_json::json!({
+                    "connected": connected,
+                    "reason": reason,
+                }),
+            );
+        }
     }
 
     // ── 热重载 ──
@@ -119,10 +143,33 @@ impl FeishuBridge {
                 self.rebuild_client(&new_cfg.app_id, &new_cfg.app_secret)
                     .await;
                 // 启动 WS 长连接（需要 Arc<Self>）
+                // DSH core/ws.ts:52-65：首连失败按退避重试，不永久丢失连接
                 let this = Arc::clone(self);
                 tokio::spawn(async move {
-                    if let Err(e) = this.start_ws().await {
-                        error!("[feishu] WS start failed: {:?}", e);
+                    let mut backoff = Duration::from_secs(2);
+                    loop {
+                        let enabled = this.config.read().await.enabled;
+                        if !enabled {
+                            info!("[feishu] disabled during WS retry, stopping");
+                            break;
+                        }
+                        match this.start_ws().await {
+                            Ok(()) => {
+                                info!("[feishu] WS started successfully");
+                                this.emit_conn_state(true, "WS started").await;
+                                break;
+                            }
+                            Err(e) => {
+                                error!(
+                                    "[feishu] WS start failed: {:?}, retrying in {backoff:?}",
+                                    e
+                                );
+                                this.emit_conn_state(false, &format!("WS start failed: {:?}", e))
+                                    .await;
+                                tokio::time::sleep(backoff).await;
+                                backoff = (backoff * 2).min(Duration::from_secs(60));
+                            }
+                        }
                     }
                 });
             }
@@ -284,11 +331,22 @@ impl FeishuBridge {
         *self.ws_control.write().await = Some(control);
 
         // spawn 长连接任务
+        let this_for_exit = Arc::clone(self);
         let handle = tokio::spawn(async move {
             info!("[feishu] WS starting...");
             match ws_client.start().await {
-                Ok(()) => info!("[feishu] WS exited normally"),
-                Err(e) => error!("[feishu] WS exited with error: {:?}", e),
+                Ok(()) => {
+                    info!("[feishu] WS exited normally");
+                    this_for_exit
+                        .emit_conn_state(false, "WS exited normally")
+                        .await;
+                }
+                Err(e) => {
+                    error!("[feishu] WS exited with error: {:?}", e);
+                    this_for_exit
+                        .emit_conn_state(false, &format!("WS exited with error: {:?}", e))
+                        .await;
+                }
             }
         });
 

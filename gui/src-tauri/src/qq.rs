@@ -27,11 +27,12 @@
 //     平台按 (msg_id, msg_seq) 去重（DEDUPE_CODE=40054005）
 // =============================================================================
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
+use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{error, info, warn};
@@ -58,6 +59,24 @@ impl Default for QQConfig {
             timeout_minutes: 30,
         }
     }
+}
+
+// -----------------------------------------------------------------------------
+// 连接层纯逻辑（从 DSH vendor/im/adapter-qq 逐行移植，独立成函数以便单测）
+
+/// 网关重连退避：翻倍，封顶 60s（DSH core/ws.ts:52-65）。
+fn next_gateway_backoff(current: Duration) -> Duration {
+    (current * 2).min(Duration::from_secs(60))
+}
+
+/// 重连抖动：[0, 500)ms，防多实例同步重连风暴（DSH core/ws.ts:52-65）。
+fn reconnect_jitter(epoch_ms: u128) -> Duration {
+    Duration::from_millis((epoch_ms % 500) as u64)
+}
+
+/// 心跳 miss 判定：上一拍心跳未收到 ACK 即连接假死（DSH ws.ts:222-238）。
+fn heartbeat_missed(acked: &AtomicBool) -> bool {
+    !acked.load(Ordering::SeqCst)
 }
 
 // -----------------------------------------------------------------------------
@@ -140,6 +159,8 @@ pub struct QQBridge {
     last_sender_open_id: RwLock<Option<String>>,
     /// 最近一次入站消息的被动回复上下文（Agent 完成通知 / 测试发送用）
     last_passive: RwLock<Option<Arc<PassiveCtx>>>,
+    /// Tauri AppHandle（setup 钩子注入），用于 emit 连接状态事件到前端
+    app_handle: RwLock<Option<AppHandle>>,
 }
 
 impl QQBridge {
@@ -155,12 +176,32 @@ impl QQBridge {
             user_input_tx: RwLock::new(None),
             last_sender_open_id: RwLock::new(None),
             last_passive: RwLock::new(None),
+            app_handle: RwLock::new(None),
         }
     }
 
     /// 最近一次收到消息的发送者 open_id（未收到过则为 None）
     pub async fn last_sender_open_id(&self) -> Option<String> {
         self.last_sender_open_id.read().await.clone()
+    }
+
+    /// 注入 Tauri AppHandle（setup 钩子调用），用于 emit 连接状态事件
+    pub async fn set_app_handle(&self, handle: AppHandle) {
+        *self.app_handle.write().await = Some(handle);
+    }
+
+    /// emit 连接状态到前端（前端监听 "qq-conn-state" 事件）
+    async fn emit_conn_state(&self, connected: bool, reason: &str) {
+        let handle = self.app_handle.read().await.clone();
+        if let Some(app) = handle {
+            let _ = app.emit(
+                "qq-conn-state",
+                serde_json::json!({
+                    "connected": connected,
+                    "reason": reason,
+                }),
+            );
+        }
     }
 
     // ── 热重载 ──
@@ -263,23 +304,34 @@ impl QQBridge {
 
     // ── WS 网关 ──
 
-    /// 网关循环：连接失败按退避重试；配置被禁用时退出。
+    /// 网关循环：连接失败按退避（带抖动）重试；配置被禁用时退出。
     async fn run_gateway_loop(self: &Arc<Self>) -> Result<(), String> {
         let mut backoff = Duration::from_secs(2);
         loop {
             if !self.config.read().await.enabled {
                 info!("[qq] disabled, gateway loop exits");
+                self.emit_conn_state(false, "disabled").await;
                 return Ok(());
             }
             info!("[qq] connecting gateway...");
             match self.run_gateway_once().await {
                 Ok(()) => {
                     backoff = Duration::from_secs(2);
+                    self.emit_conn_state(true, "gateway session ended").await;
                 }
                 Err(e) => {
                     error!("[qq] gateway session ended: {e}");
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(Duration::from_secs(60));
+                    self.emit_conn_state(false, &format!("gateway session ended: {e}"))
+                        .await;
+                    // DSH core/ws.ts:52-65：退避加抖动，防多实例同步重连风暴
+                    let jitter = reconnect_jitter(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis())
+                            .unwrap_or(0),
+                    );
+                    tokio::time::sleep(backoff + jitter).await;
+                    backoff = next_gateway_backoff(backoff);
                 }
             }
         }
@@ -317,6 +369,8 @@ impl QQBridge {
         // 会话状态：session_id/seq 用于 RESUME（DSH ws.ts:118-121）
         let mut session_id: Option<String> = None;
         let mut seq: Option<u64> = None;
+        // DSH ws.ts:222-238：心跳 ACK 状态，用于 miss 判定
+        let heartbeat_acked = AtomicBool::new(true);
         let mut heartbeat =
             tokio::time::interval(Duration::from_millis(DEFAULT_HEARTBEAT_INTERVAL));
 
@@ -378,8 +432,10 @@ impl QQBridge {
                                         seq = Some(s);
                                     }
                                 }
-                                // HEARTBEAT_ACK
-                                11 => { /* 心跳确认，无需处理 */ }
+                                // HEARTBEAT_ACK：标记心跳已确认（DSH ws.ts:238）
+                                11 => {
+                                    heartbeat_acked.store(true, Ordering::SeqCst);
+                                }
                                 // INVALID_SESSION：会话失效，清状态后重连重新 identify
                                 // （DSH ws.ts:248-253：dropSession + close，由重连循环重跑 prepare）
                                 9 => {
@@ -398,6 +454,12 @@ impl QQBridge {
                     }
                 }
                 _ = heartbeat.tick() => {
+                    // DSH ws.ts:222-238：上次心跳未收到 ACK 即断开重连，防半开连接假死
+                    if heartbeat_missed(&heartbeat_acked) {
+                        warn!("[qq] heartbeat not acknowledged, disconnecting to reconnect");
+                        return Err("心跳未被确认，断开重连".to_string());
+                    }
+                    heartbeat_acked.store(false, Ordering::SeqCst);
                     // 心跳携带最近 seq（DSH ws.ts:219-230）
                     let _ = self
                         .send_frame(
@@ -677,5 +739,42 @@ mod tests {
         };
         assert_eq!(ctx.seq.fetch_add(1, Ordering::SeqCst), 2);
         assert_eq!(ctx.seq.fetch_add(1, Ordering::SeqCst), 3);
+    }
+
+    /// 接线回归：重连退避必须翻倍并封顶 60s（生产 run_gateway_loop 调用）。
+    #[test]
+    fn gateway_backoff_doubles_and_caps() {
+        assert_eq!(
+            next_gateway_backoff(Duration::from_secs(2)),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            next_gateway_backoff(Duration::from_secs(30)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            next_gateway_backoff(Duration::from_secs(60)),
+            Duration::from_secs(60)
+        );
+    }
+
+    /// 接线回归：抖动限定 [0,500)ms 且由 epoch 确定性推导（生产 run_gateway_loop 调用）。
+    #[test]
+    fn reconnect_jitter_is_bounded() {
+        assert_eq!(reconnect_jitter(0), Duration::from_millis(0));
+        assert_eq!(reconnect_jitter(499), Duration::from_millis(499));
+        assert_eq!(reconnect_jitter(500), Duration::from_millis(0));
+        assert_eq!(reconnect_jitter(123_456), Duration::from_millis(456));
+    }
+
+    /// 接线回归：心跳 miss 仅在 ACK 未置位时为真（生产 run_gateway_once 调用）。
+    #[test]
+    fn heartbeat_miss_detects_only_unacked() {
+        let acked = AtomicBool::new(true);
+        assert!(!heartbeat_missed(&acked));
+        acked.store(false, Ordering::SeqCst);
+        assert!(heartbeat_missed(&acked));
+        acked.store(true, Ordering::SeqCst);
+        assert!(!heartbeat_missed(&acked));
     }
 }

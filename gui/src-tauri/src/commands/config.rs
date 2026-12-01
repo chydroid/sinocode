@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use sinocode_core::config::{ApiKeyValues, ProviderEntry};
+use sinocode_core::config::{ApiKeyValues, GeneralConfig, ProviderEntry};
 use sinocode_models::provider::create_provider;
 use sinocode_models::router::AUTO_MODEL_SELECT;
 use sinocode_models::types::{ChatMessage as ModelChatMessage, ChatRequest, ChatStreamChunk};
@@ -16,6 +16,25 @@ use crate::commands::session::save_last_session_id;
 use crate::dto::*;
 use crate::state::build_sandbox_config;
 use crate::AppState;
+
+/// 应用 QQ 渠道配置项到 GeneralConfig（set_config 的 qq_* 分支调用）。
+/// 独立成纯函数以便单测证明「前端 QQ 配置能持久化」这条接线，
+/// 避免 set_config 依赖 AppState 无法在单测里构造。
+fn apply_qq_config_field(
+    general: &mut GeneralConfig,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    match key {
+        "qq_enabled" => {
+            general.qq_enabled = value.parse().map_err(|e| format!("无效的布尔值: {e}"))?;
+        }
+        "qq_app_id" => general.qq_app_id = value.to_string(),
+        "qq_app_secret" => general.qq_app_secret = value.to_string(),
+        _ => {}
+    }
+    Ok(())
+}
 
 /// 校验 #RRGGBB 高亮色格式（空串由调用方单独处理）。
 fn is_hex_color(value: &str) -> bool {
@@ -1728,6 +1747,15 @@ pub(crate) async fn set_config(
                 let clamped = n.clamp(5, 1440);
                 config.general.feishu_timeout_minutes = clamped;
             }
+            // ── QQ 官方机器人配置项 ──
+            // 与 feishu_* 同因：这些 key 自 QQ 渠道上线（a3844a89）起就在
+            // GeneralConfig 中存在，但 set_config 的 match 遗漏了处理，前端
+            // void invoke() 吞掉 Err，QQ 配置永不持久化，ConfigWatcher 热重载
+            // 读不到 qq_enabled=true，QQ 桥永远无法通过 UI 启用。补上分支后
+            // 前端设置页的 QQ 配置修改才能真正生效并触发热重载。
+            "qq_enabled" | "qq_app_id" | "qq_app_secret" => {
+                apply_qq_config_field(&mut config.general, key.as_str(), &value)?;
+            }
             // ── 消息渠道（Webhook 机器人）──
             "dingtalk_enabled" | "wecom_enabled" | "clawbot_enabled" => {
                 let v: bool = value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
@@ -1926,4 +1954,29 @@ pub(crate) async fn get_pending_project_root(
     // 读后清空，防止下次轮询重复触发
     *pending = None;
     Ok(val)
+}
+
+#[cfg(test)]
+mod channel_config_tests {
+    use super::*;
+
+    /// 接线回归：QQ 三项配置经 apply_qq_config_field 写入 GeneralConfig。
+    /// 这是「前端设置页能真正启用 QQ 渠道」的关键链路：set_config 的 qq_* 分支
+    /// 调用本函数，缺任一分支前端 invoke 的 Err 被 void 吞掉，QQ 永不持久化。
+    #[test]
+    fn qq_config_fields_are_persisted() {
+        let mut general = GeneralConfig::default();
+        apply_qq_config_field(&mut general, "qq_enabled", "true").unwrap();
+        assert!(general.qq_enabled);
+        apply_qq_config_field(&mut general, "qq_app_id", "app-123").unwrap();
+        assert_eq!(general.qq_app_id, "app-123");
+        apply_qq_config_field(&mut general, "qq_app_secret", "sec-456").unwrap();
+        assert_eq!(general.qq_app_secret, "sec-456");
+        // 关闭与非法布尔值
+        apply_qq_config_field(&mut general, "qq_enabled", "false").unwrap();
+        assert!(!general.qq_enabled);
+        assert!(apply_qq_config_field(&mut general, "qq_enabled", "not-bool").is_err());
+        // 非 QQ key 不受影响
+        assert!(apply_qq_config_field(&mut general, "other_key", "x").is_ok());
+    }
 }

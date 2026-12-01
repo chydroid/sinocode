@@ -52,6 +52,13 @@ impl Default for ConnectorManager {
 }
 
 static MANAGER: OnceLock<ConnectorManager> = OnceLock::new();
+static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+
+/// 注入 Tauri AppHandle（setup 钩子调用），用于 emit 渠道状态事件到前端
+pub fn set_app_handle(handle: AppHandle) {
+    let _ = APP_HANDLE.set(handle);
+}
+
 pub fn manager() -> &'static ConnectorManager {
     MANAGER.get_or_init(ConnectorManager::default)
 }
@@ -96,6 +103,19 @@ impl ConnectorManager {
 
     pub async fn status(&self) -> ConnectorStatus {
         self.status.read().await.clone()
+    }
+
+    /// emit 渠道连接状态变化到前端（前端监听 "channel-status-changed" 事件）
+    async fn emit_status_changed(&self, channel: &str, connected: bool) {
+        if let Some(app) = APP_HANDLE.get() {
+            let _ = app.emit(
+                "channel-status-changed",
+                serde_json::json!({
+                    "channel": channel,
+                    "connected": connected,
+                }),
+            );
+        }
     }
 
     pub async fn disconnect_all(&self) {
@@ -162,6 +182,9 @@ pub async fn start_dingtalk(client_id: &str, client_secret: &str) -> Result<(), 
     let handle = tokio::spawn(async move {
         if let Err(e) = client.start().await {
             tracing::error!("[dingtalk] Stream 退出: {e}");
+            // DSH：连接退出后必须回写状态，否则前端误报「已连接」
+            manager().status.write().await.dingtalk = false;
+            manager().emit_status_changed("dingtalk", false).await;
         }
     });
     // 重复 connect 前先清理旧连接：否则旧 handle 泄漏、旧 client 仍在收消息，
@@ -229,14 +252,35 @@ pub async fn start_wecom(bot_id: &str, secret: &str) -> Result<(), String> {
         // SDK 在断线/心跳超时后只退出接收循环，不会自动重建连接。
         // 这里周期性检查连接状态并重连；connect() 内部会维护认证帧与心跳，
         // 重复调用在已连接时是幂等的。
+        // DSH core/ws.ts:52-65：重连退避加抖动，防多实例同步重连风暴。
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
         ticker.tick().await;
+        let mut wecom_backoff = std::time::Duration::from_secs(30);
         loop {
             ticker.tick().await;
             if !keep.is_connected() {
                 tracing::warn!("[wecom] WebSocket 已断开，尝试重连");
                 if let Err(e) = keep.connect().await {
                     tracing::warn!("[wecom] 重连失败: {e}");
+                    // DSH：重连失败后状态回写，避免前端误报「已连接」
+                    manager().status.write().await.wecom = false;
+                    manager().emit_status_changed("wecom", false).await;
+                    // 退避：基础间隔 + 抖动，指数增长至封顶 300s
+                    let jitter = std::time::Duration::from_millis(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64 % 1000)
+                            .unwrap_or(0),
+                    );
+                    let wait = wecom_backoff + jitter;
+                    tracing::warn!("[wecom] 退避 {:?} 后重试", wait);
+                    tokio::time::sleep(wait).await;
+                    wecom_backoff = (wecom_backoff * 2).min(std::time::Duration::from_secs(300));
+                } else {
+                    // 重连成功，状态回写 + 退避重置
+                    manager().status.write().await.wecom = true;
+                    manager().emit_status_changed("wecom", true).await;
+                    wecom_backoff = std::time::Duration::from_secs(30);
                 }
             }
         }
